@@ -7,6 +7,7 @@ package org.chromium.components.browser_ui.modaldialog;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
@@ -35,6 +36,7 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
 import org.chromium.components.browser_ui.widget.BoundedLinearLayout;
+import org.chromium.components.browser_ui.widget.DualControlLayout;
 import org.chromium.components.browser_ui.widget.FadingEdgeScrollView;
 import org.chromium.ui.UiUtils;
 import org.chromium.ui.base.DeviceFormFactor;
@@ -66,6 +68,7 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
     private ImageView mTitleEndIcon;
     private int mTitleEndIconGravity;
     private int mTitleDefaultHorizontalPadding;
+    private int mTitleDefaultTopPadding;
     private ImageButton mTitleBackButton;
     private ImageButton mTitleCloseButton;
     private ListMenuButton mTitleMoreButton;
@@ -75,7 +78,7 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
     private LinearLayout mMenuItemsContainer;
     private ViewGroup mCustomViewContainer;
     private ViewGroup mCustomButtonBarViewContainer;
-    private View mButtonBar;
+    private DualControlLayout mButtonBar;
     private LinearLayout mButtonGroup;
     private Button mPositiveButton;
     private Button mNegativeButton;
@@ -105,6 +108,9 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
 
     private int mHorizontalMargin = NOT_SPECIFIED;
     private int mVerticalMargin = NOT_SPECIFIED;
+
+    // Padding around the content on desktop, or NOT_SPECIFIED to keep the padding from the layout.
+    private int mDesktopContentPadding = NOT_SPECIFIED;
 
     /** Constructor for inflating from XML. */
     public ModalDialogView(Context context, AttributeSet attrs) {
@@ -177,6 +183,7 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
         mTitleIcon = mTitleContainer.findViewById(R.id.title_icon);
         mTitleEndIcon = mTitleContainer.findViewById(R.id.title_end_icon);
         mTitleDefaultHorizontalPadding = mTitleContainer.getPaddingLeft();
+        mTitleDefaultTopPadding = mTitleContainer.getPaddingTop();
         mTitleBackButton = mTitleContainer.findViewById(R.id.title_back);
         mTitleCloseButton = mTitleContainer.findViewById(R.id.title_close_button);
         mTitleMoreButton = mTitleContainer.findViewById(R.id.title_more_button);
@@ -199,18 +206,32 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
                 SemanticColorUtils.getColorSurfaceContainerLow(getContext()));
         mDialogBottomSpacer = findViewById(R.id.dialog_bottom_spacer);
 
+        if (ModalDialogFeatureMap.sModalDialogUiPolish.isEnabled()) {
+            applyTitleAndButtonBarSpacing();
+        }
+        if (ModalDialogFeatureMap.isDesktopUiEnabled(getContext())) {
+            mDesktopContentPadding =
+                    getResources()
+                            .getDimensionPixelSize(R.dimen.modal_dialog_content_padding_desktop);
+            mTitleDefaultHorizontalPadding = mDesktopContentPadding;
+            mTitleDefaultTopPadding = mDesktopContentPadding;
+            applyDesktopPadding();
+        }
+
         updateContentVisibility();
         updateCheckboxVisibility();
         updateButtonVisibility();
 
-        // If the scroll view can not be scrolled, make the scroll view not focusable so that the
-        // focusing behavior for hardware keyboard is less confusing.
+        // If a scroll view can not be scrolled, make it not focusable so that the focusing
+        // behavior for hardware keyboard is less confusing.
         // See https://codereview.chromium.org/2939883002.
-        mTitleScrollView.addOnLayoutChangeListener(
+        View.OnLayoutChangeListener focusableOnlyWhenScrollable =
                 (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
                     boolean isScrollable = v.canScrollVertically(-1) || v.canScrollVertically(1);
                     v.setFocusable(isScrollable);
-                });
+                };
+        mTitleScrollView.addOnLayoutChangeListener(focusableOnlyWhenScrollable);
+        mModalDialogScrollView.addOnLayoutChangeListener(focusableOnlyWhenScrollable);
     }
 
     @VisibleForTesting
@@ -622,6 +643,7 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
                                     false);
             paragraphView.setText(paragraphText);
             UiUtils.maybeSetLinkMovementMethod(paragraphView);
+            maybeApplyDesktopPadding(paragraphView);
             mMessageParagraphsContainer.addView(paragraphView);
         }
         updateContentVisibility();
@@ -665,6 +687,7 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
             itemView.setCompoundDrawablesRelativeWithIntrinsicBounds(
                     item.getIcon(), null, null, null);
             itemView.setOnClickListener((v) -> item.getCallback().run());
+            maybeApplyDesktopPadding(itemView);
             mMenuItemsContainer.addView(itemView);
         }
         updateContentVisibility();
@@ -871,10 +894,24 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
         } else {
             titleHorizontalPadding = mTitleDefaultHorizontalPadding;
         }
+        // The close button's 48dp box is larger than its icon. With it, smaller top and end
+        // paddings keep the icon at the content padding and vertically centered with the title.
+        int titleTopPadding = mTitleDefaultTopPadding;
+        int titleEndPadding = mTitleDefaultHorizontalPadding;
+        // TODO(crbug.com/552592781): Drop the flag check once ModalDialogUiPolish is removed.
+        if (mTitleCloseButtonVisible && ModalDialogFeatureMap.sModalDialogUiPolish.isEnabled()) {
+            Resources resources = getResources();
+            titleTopPadding -=
+                    resources.getDimensionPixelSize(
+                            R.dimen.modal_dialog_title_close_button_top_inset);
+            titleEndPadding -=
+                    resources.getDimensionPixelSize(
+                            R.dimen.modal_dialog_title_close_button_end_inset);
+        }
         mTitleContainer.setPaddingRelative(
                 titleHorizontalPadding,
-                mTitleContainer.getPaddingTop(),
-                mTitleContainer.getPaddingEnd(),
+                titleTopPadding,
+                titleEndPadding,
                 mTitleContainer.getPaddingBottom());
         // The title is the row's only weighted view. Keep it INVISIBLE while the row is shown, so
         // views after it, like the close button, stay at the end.
@@ -936,6 +973,81 @@ public class ModalDialogView extends BoundedLinearLayout implements View.OnClick
         mNegativeButton.setVisibility(negativeButtonVisible ? View.VISIBLE : View.GONE);
         mButtonBar.setVisibility(defaultButtonBarVisible ? View.VISIBLE : View.GONE);
         updateContentVisibility();
+    }
+
+    /**
+     * Sets the title row and button bar spacing, replacing the values from the layout.
+     *
+     * <p>TODO(crbug.com/552592781): Move these values into modal_dialog_title.xml and
+     * modal_dialog_view.xml, and remove this method, once ModalDialogUiPolish is removed.
+     */
+    private void applyTitleAndButtonBarSpacing() {
+        Resources resources = getResources();
+        mTitleDefaultTopPadding =
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_title_top_padding);
+
+        int iconSize = resources.getDimensionPixelSize(R.dimen.modal_dialog_title_icon_size);
+        int iconEndMargin =
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_title_icon_end_margin);
+        applyTitleIconLayout(mTitleIcon, iconSize, iconEndMargin);
+        View scrollableTitleContainer = findViewById(R.id.scrollable_title_container);
+        if (scrollableTitleContainer != null) {
+            ImageView scrollableTitleIcon = scrollableTitleContainer.findViewById(R.id.title_icon);
+            if (scrollableTitleIcon != null) {
+                applyTitleIconLayout(scrollableTitleIcon, iconSize, iconEndMargin);
+            }
+        }
+
+        int buttonBarHorizontalPadding =
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_button_bar_horizontal_padding);
+        mButtonBar.setPaddingRelative(
+                buttonBarHorizontalPadding,
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_button_bar_top_padding),
+                buttonBarHorizontalPadding,
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_button_bar_bottom_padding));
+        mButtonBar.setHorizontalMarginBetweenViews(
+                resources.getDimensionPixelSize(R.dimen.modal_dialog_button_bar_spacing));
+    }
+
+    private static void applyTitleIconLayout(ImageView icon, int size, int endMargin) {
+        MarginLayoutParams params = (MarginLayoutParams) icon.getLayoutParams();
+        params.width = size;
+        params.height = size;
+        params.setMarginEnd(endMargin);
+        icon.setLayoutParams(params);
+    }
+
+    /**
+     * Applies the tighter desktop spacing to the rows below the title. The title row takes its
+     * padding from {@link #updateContentVisibility}.
+     */
+    private void applyDesktopPadding() {
+        int padding = mDesktopContentPadding;
+        setHorizontalPadding(mButtonGroup, padding);
+        setHorizontalPadding(mFooterMessageView, padding);
+
+        MarginLayoutParams checkboxParams = (MarginLayoutParams) mCheckboxView.getLayoutParams();
+        checkboxParams.setMarginStart(padding);
+        checkboxParams.setMarginEnd(padding);
+        mCheckboxView.setLayoutParams(checkboxParams);
+
+        mButtonBar.setPaddingRelative(
+                padding,
+                mButtonBar.getPaddingTop(),
+                padding,
+                getResources()
+                        .getDimensionPixelSize(
+                                R.dimen.modal_dialog_button_bar_bottom_padding_desktop));
+    }
+
+    /** Applies the desktop horizontal padding to a row added after inflation, if needed. */
+    private void maybeApplyDesktopPadding(View view) {
+        if (mDesktopContentPadding == NOT_SPECIFIED) return;
+        setHorizontalPadding(view, mDesktopContentPadding);
+    }
+
+    private static void setHorizontalPadding(View view, int padding) {
+        view.setPaddingRelative(padding, view.getPaddingTop(), padding, view.getPaddingBottom());
     }
 
     public static void disableButtonTapProtectionForTesting() {

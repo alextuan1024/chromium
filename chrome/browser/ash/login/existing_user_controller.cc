@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -63,7 +64,7 @@
 #include "chrome/browser/ash/policy/core/device_local_account.h"
 #include "chrome/browser/ash/policy/core/device_local_account_policy_service.h"
 #include "chrome/browser/ash/policy/handlers/minimum_version_policy_handler.h"
-#include "chrome/browser/ash/system/device_disabling_manager.h"
+#include "chrome/browser/ash/system/device_disabled_state_tracker.h"
 #include "chrome/browser/enterprise/browser_management/management_identity.h"
 #include "chrome/browser/policy/profile_policy_connector.h"
 #include "chrome/browser/profiles/profile.h"
@@ -482,6 +483,10 @@ void ExistingUserController::UpdateLoginDisplay(
   if (LoginScreen::Get()) {
     LoginScreen::Get()->SetAllowLoginAsGuest(
         user_manager::UserManager::Get()->IsGuestSessionAllowed());
+    // TODO(b/587297440): Only show the button if the device is targeted for
+    // the migration.
+    LoginScreen::Get()->ShowOsMigrationButton(
+        features::IsDeviceOsMigrationEnabled());
   }
 
   if (LoginDisplayHostMojo::Get()) {
@@ -1348,7 +1353,7 @@ void ExistingUserController::LoginAsPublicSessionWhenPolicyAvailable(
       const base::ListValue& list =
           entry->value(base::Value::Type::LIST)->GetList();
       if (!list.empty() && list[0].is_string()) {
-        locale = list[0].GetString();
+        locale = list[0].GetStr();
         new_user_context.SetPublicSessionLocale(locale);
       }
     }
@@ -1579,9 +1584,9 @@ void ExistingUserController::SetPublicSessionKeyboardLayoutAndLogin(
   for (auto& entry : keyboard_layouts) {
     base::DictValue& entry_dict = entry.GetDict();
     if (entry_dict.FindBool("selected").value_or(false)) {
-      const std::string* keyboard_layout_ptr = entry_dict.FindString("value");
-      if (keyboard_layout_ptr) {
-        keyboard_layout = *keyboard_layout_ptr;
+      if (std::optional<std::string_view> maybe_keyboard_layout =
+              entry_dict.FindStr("value")) {
+        keyboard_layout = *maybe_keyboard_layout;
       }
       break;
     }
@@ -1714,9 +1719,10 @@ void ExistingUserController::ContinueLoginIfDeviceNotDisabled(
     return;
   }
 
-  if (system::DeviceDisablingManager::IsDeviceDisabledDuringNormalOperation()) {
+  if (system::DeviceDisabledStateTracker::
+          IsDeviceDisabledDuringNormalOperation()) {
     // If the device is disabled, bail out. A device disabled screen will be
-    // shown by the DeviceDisablingManager.
+    // shown by DeviceDisablingEnforcer.
 
     // Re-enable clicking on other windows and the status area. Do not start the
     // auto-login timer though. On a disabled device, no auto-login can succeed.
@@ -1785,8 +1791,7 @@ void ExistingUserController::DoLogin(const UserContext& user_context,
       guest_mode_url_ = GURL(specifics.guest_mode_url);
       if (specifics.guest_mode_url_append_locale) {
         guest_mode_url_ = google_util::AppendGoogleLocaleParam(
-            guest_mode_url_,
-            std::string(application_locale_storage_->GetTag().tag_string()));
+            guest_mode_url_, application_locale_storage_->GetTag());
       }
     }
     LoginAsGuest();

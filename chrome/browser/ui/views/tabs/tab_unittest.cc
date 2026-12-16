@@ -18,6 +18,7 @@
 #include "chrome/browser/ui/layout_constants.h"
 #include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_tab_data.h"
+#include "chrome/browser/ui/tabs/tab_accessibility.h"
 #include "chrome/browser/ui/tabs/tab_style.h"
 #include "chrome/browser/ui/tabs/tab_types.h"
 #include "chrome/browser/ui/ui_features.h"
@@ -25,14 +26,16 @@
 #include "chrome/browser/ui/views/tabs/fake_tab_slot_controller.h"
 #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
 #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
-#include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_close_button.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_title.h"
 #include "chrome/browser/ui/views/tabs/tab_slot_controller.h"
 #include "chrome/browser/ui/views/tabs/tab_strip.h"
 #include "chrome/browser/ui/views/tabs/tab_style_views.h"
+#include "chrome/grit/theme_resources.h"
+#include "chrome/test/base/test_theme_provider.h"
 #include "chrome/test/base/testing_profile.h"
+#include "chrome/test/views/chrome_test_widget.h"
 #include "chrome/test/views/chrome_views_test_base.h"
 #include "components/collaboration/public/messaging/message.h"
 #include "components/tabs/public/mock_tab_interface.h"
@@ -42,8 +45,10 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/pointer/touch_ui_controller.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
+#include "ui/gfx/canvas.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/favicon_size.h"
+#include "ui/gfx/image/image_skia.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/label.h"
@@ -76,6 +81,26 @@ PersistentMessage CreateMessage(std::string given_name,
 
   return message;
 }
+
+// Provides a custom toolbar image, so active tabs paint a theme image fill.
+class ToolbarImageThemeProvider : public TestThemeProvider {
+ public:
+  ToolbarImageThemeProvider() {
+    SkBitmap bitmap;
+    bitmap.allocN32Pixels(16, 16);
+    bitmap.eraseColor(SK_ColorRED);
+    image_ = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
+  }
+
+  // TestThemeProvider:
+  gfx::ImageSkia* GetImageSkiaNamed(int id) const override {
+    return id == IDR_THEME_TOOLBAR ? &image_ : nullptr;
+  }
+  bool HasCustomImage(int id) const override { return id == IDR_THEME_TOOLBAR; }
+
+ private:
+  mutable gfx::ImageSkia image_;
+};
 
 }  // namespace
 
@@ -129,8 +154,7 @@ class TabTest : public ChromeViewsTestBase {
       EXPECT_FALSE(tab.title_->GetVisible());
       EXPECT_FALSE(tab.showing_close_button_);
     } else if (tab.IsActive() &&
-               !(features::IsTabStripDeclutterEnabled() &&
-                 features::kTabStripDeclutterActiveTabCloseHideEnabled.Get())) {
+               !features::IsTabStripDeclutterActiveTabCloseHideEnabled()) {
       EXPECT_TRUE(tab.showing_close_button_);
       switch (VisibleIconCount(tab)) {
         case 1:
@@ -317,6 +341,8 @@ class TabContentsTest : public ChromeViewsTestBase {
 
   void TearDown() override {
     // All windows need to be closed before tear down.
+    controller_ = nullptr;
+    tab_strip_ = nullptr;
     widget_.reset();
 
     ChromeViewsTestBase::TearDown();
@@ -369,8 +395,8 @@ class TabContentsTest : public ChromeViewsTestBase {
   TestingProfile* profile() { return &profile_; }
 
   // Owned by TabStrip.
-  raw_ptr<FakeBaseTabStripController, DanglingUntriaged> controller_ = nullptr;
-  raw_ptr<TabStrip, DanglingUntriaged> tab_strip_ = nullptr;
+  raw_ptr<FakeBaseTabStripController> controller_ = nullptr;
+  raw_ptr<TabStrip> tab_strip_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
 
   TestingProfile profile_;
@@ -467,7 +493,7 @@ TEST_F(TabTest, LayoutAndVisibilityOfElements) {
             << (alert_state ? static_cast<int>(alert_state.value()) : -1));
 
         data.pinned = is_pinned_tab;
-        controller->set_active_tab(is_active_tab ? tab : nullptr);
+        controller->SetActiveTab(is_active_tab ? tab : nullptr);
         data.alert_state = alert_state;
         tab->SetDataForTesting(data);
         StopFadeAnimationIfNecessary(*tab);
@@ -690,7 +716,7 @@ TEST_F(TabTest, FaviconDoesntMoveWhenShowingAlertIndicator) {
   for (bool is_active_tab : {false, true}) {
     Tab* tab = widget->SetContentsView(
         std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
-    controller->set_active_tab(is_active_tab ? tab : nullptr);
+    controller->SetActiveTab(is_active_tab ? tab : nullptr);
     tab->SizeToPreferredSize();
 
     views::View* icon = GetTabIcon(tab);
@@ -709,8 +735,7 @@ TEST_F(TabTest, SmallTabsHideCloseButton) {
   Tab* tab = widget->SetContentsView(
       std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
   const bool use_declutter_threshold =
-      features::IsTabStripDeclutterEnabled() &&
-      features::kTabStripDeclutterInactiveTabCloseHideEnabled.Get();
+      features::IsTabStripDeclutterInactiveTabCloseHideEnabled();
   const int width =
       tab->tab_style_views()->GetContentsInsets().width() +
       (use_declutter_threshold
@@ -728,7 +753,8 @@ TEST_F(TabTest, SmallTabsHideCloseButton) {
 
 TEST_F(TabTest, CloseButtonVisibilityInDeclutteredState) {
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kTabStripDeclutter);
+  feature_list.InitWithFeatures(
+      {features::kTabStripDeclutter, features::kTabStripDeclutterFollowUp}, {});
 
   auto controller = std::make_unique<FakeTabSlotController>();
   std::unique_ptr<views::Widget> widget =
@@ -803,7 +829,7 @@ TEST_F(TabTest, CloseButtonVisibilityInDeclutteredState) {
   EXPECT_FALSE(close->GetVisible());
 
   // Active tab should show close button at decluttered width.
-  controller->set_active_tab(tab);
+  controller->SetActiveTab(tab);
   tab->InvalidateLayout();
   LayoutTab(tab);
   EXPECT_TRUE(close->GetVisible());
@@ -811,14 +837,15 @@ TEST_F(TabTest, CloseButtonVisibilityInDeclutteredState) {
 
 TEST_F(TabTest, ActiveTabFaviconSwapWithCloseOnHover) {
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kTabStripDeclutter);
+  feature_list.InitWithFeatures(
+      {features::kTabStripDeclutter, features::kTabStripDeclutterFollowUp}, {});
 
   auto controller = std::make_unique<FakeTabSlotController>();
   std::unique_ptr<views::Widget> widget =
       CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   Tab* tab = widget->SetContentsView(
       std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
-  controller->set_active_tab(tab);
+  controller->SetActiveTab(tab);
 
   tabs::TabData data;
   data.should_display_favicon = true;
@@ -864,16 +891,19 @@ TEST_F(TabTest, ActiveTabFaviconSwapWithCloseOnHover) {
 
 TEST_F(TabTest, ActiveTabCloseHideDisabledByParam) {
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      features::kTabStripDeclutter,
-      {{features::kTabStripDeclutterActiveTabCloseHideEnabled.name, "false"}});
+  feature_list.InitWithFeaturesAndParameters(
+      {{features::kTabStripDeclutter, {}},
+       {features::kTabStripDeclutterFollowUp,
+        {{features::kTabStripDeclutterActiveTabCloseHideEnabled.name,
+          "false"}}}},
+      {});
 
   auto controller = std::make_unique<FakeTabSlotController>();
   std::unique_ptr<views::Widget> widget =
       CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   Tab* tab = widget->SetContentsView(
       std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
-  controller->set_active_tab(tab);
+  controller->SetActiveTab(tab);
 
   tabs::TabData data;
   data.should_display_favicon = true;
@@ -904,9 +934,11 @@ TEST_F(TabTest, ActiveTabCloseHideDisabledByParam) {
 
 TEST_F(TabTest, CloseButtonVisibilityCustomMaxTabWidthParam) {
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      features::kTabStripDeclutter,
-      {{features::kTabStripDeclutterMaxTabWidthForCloseHide.name, "120"}});
+  feature_list.InitWithFeaturesAndParameters(
+      {{features::kTabStripDeclutter, {}},
+       {features::kTabStripDeclutterFollowUp,
+        {{features::kTabStripDeclutterMaxTabWidthForCloseHide.name, "120"}}}},
+      {});
 
   auto controller = std::make_unique<FakeTabSlotController>();
   std::unique_ptr<views::Widget> widget =
@@ -937,10 +969,12 @@ TEST_F(TabTest, CloseButtonVisibilityCustomMaxTabWidthParam) {
 
 TEST_F(TabTest, InactiveTabCloseHideDisabledByParam) {
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      features::kTabStripDeclutter,
-      {{features::kTabStripDeclutterInactiveTabCloseHideEnabled.name,
-        "false"}});
+  feature_list.InitWithFeaturesAndParameters(
+      {{features::kTabStripDeclutter, {}},
+       {features::kTabStripDeclutterFollowUp,
+        {{features::kTabStripDeclutterInactiveTabCloseHideEnabled.name,
+          "false"}}}},
+      {});
 
   auto controller = std::make_unique<FakeTabSlotController>();
   std::unique_ptr<views::Widget> widget =
@@ -973,7 +1007,7 @@ TEST_F(TabTest, CloseButtonOnlyIconShowingOnHoverAndCentered) {
       CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   Tab* tab = widget->SetContentsView(
       std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
-  controller->set_active_tab(tab);
+  controller->SetActiveTab(tab);
 
   tabs::TabData data;
   data.should_display_favicon = true;
@@ -1034,7 +1068,7 @@ TEST_F(TabTest, ExtraAlertPaddingNotShownOnSmallActiveTab) {
       CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   Tab* tab = widget->SetContentsView(
       std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
-  controller->set_active_tab(tab);
+  controller->SetActiveTab(tab);
   tabs::TabData data;
   data.alert_state = {tabs::TabAlert::kAudioPlaying};
   tab->SetDataForTesting(data);
@@ -1045,8 +1079,7 @@ TEST_F(TabTest, ExtraAlertPaddingNotShownOnSmallActiveTab) {
   const views::View* alert = GetAlertIndicator(tab);
   const int original_spacing = close->x() - alert->bounds().right();
 
-  if (features::IsTabStripDeclutterEnabled() &&
-      features::kTabStripDeclutterActiveTabCloseHideEnabled.Get()) {
+  if (features::IsTabStripDeclutterActiveTabCloseHideEnabled()) {
     tab->SetBounds(0, 0, 90, 50);
     EXPECT_TRUE(GetTabIcon(tab)->GetVisible());
     EXPECT_TRUE(close->GetVisible());
@@ -1136,7 +1169,7 @@ TEST_F(TabTest, TitleTextHasSufficientContrast) {
     tab->GetColorProvider()->SetColorForTesting(
         kColorTabForegroundInactiveFrameInactive, colors.fg_inactive);
     for (TabActive active : {TabActive::kInactive, TabActive::kActive}) {
-      controller->set_active_tab(active == TabActive::kActive ? tab : nullptr);
+      controller->SetActiveTab(active == TabActive::kActive ? tab : nullptr);
       tab->UpdateForegroundColors();
       const SkColor fg_color = tab->title_->GetEnabledColor();
       const SkColor bg_color = TabStyle::Get()->GetTabBackgroundColor(
@@ -1148,6 +1181,24 @@ TEST_F(TabTest, TitleTextHasSufficientContrast) {
       EXPECT_GE(contrast, color_utils::kMinimumReadableContrastRatio);
     }
   }
+}
+
+// Painting an active tab with a custom theme image must not crash when the
+// tab has no BrowserView to align the image to.
+TEST_F(TabTest, PaintActiveTabWithThemeImageWithoutBrowserView) {
+  FakeTabSlotController controller;
+  ASSERT_FALSE(controller.GetBrowserWindowInterface());
+  auto widget = std::make_unique<ChromeTestWidget>();
+  widget->Init(CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                            views::Widget::InitParams::TYPE_WINDOW_FRAMELESS));
+  widget->SetThemeProvider(std::make_unique<ToolbarImageThemeProvider>());
+  Tab* tab = widget->SetContentsView(
+      std::make_unique<Tab>(tabs::TabHandle(1), &controller));
+  controller.SetActiveTab(tab);
+  tab->SetBounds(0, 0, 100, GetLayoutConstant(LayoutConstant::kTabHeight));
+
+  gfx::Canvas canvas(tab->size(), 1.0f, false);
+  tab->tab_style_views()->PaintTab(&canvas);
 }
 
 TEST_F(TabTest, GlassFrameTabBackgroundColors) {
@@ -1459,7 +1510,7 @@ TEST_F(TabTest, SingleElementCentering) {
     tab->SetDataForTesting(data);
     StopFadeAnimationIfNecessary(*tab);
     // Inactive tab doesn't show close button by default if small.
-    controller->set_active_tab(nullptr);
+    controller->SetActiveTab(nullptr);
     // Small width to hide title, but large enough for favicon.
     tab->SetBounds(0, 0, 40, 50);
     LayoutTab(tab);
@@ -1494,7 +1545,7 @@ TEST_F(TabTest, SingleElementCentering) {
     tab->SetDataForTesting(data);
     StopFadeAnimationIfNecessary(*tab);
     // Active tab always shows close button.
-    controller->set_active_tab(tab);
+    controller->SetActiveTab(tab);
     tab->ActiveStateChanged();
     // Width small enough that favicon/alert wouldn't fit, and title is hidden.
     tab->SetBounds(0, 0, 40, 50);
@@ -1517,7 +1568,7 @@ TEST_F(TabTest, SingleElementCentering) {
     data.alert_state = std::nullopt;
     tab->SetDataForTesting(data);
     StopFadeAnimationIfNecessary(*tab);
-    controller->set_active_tab(nullptr);
+    controller->SetActiveTab(nullptr);
     tab->ActiveStateChanged();
     tab->OnMouseExited(ui::MouseEvent(ui::EventType::kMouseMoved, gfx::Point(),
                                       gfx::Point(), base::TimeTicks(), 0, 0));

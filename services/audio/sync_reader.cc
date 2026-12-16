@@ -71,7 +71,7 @@ SyncReader::SyncReader(
   if (shared_memory_region_.IsValid() && shared_memory_mapping_.IsValid() &&
       base::CancelableSyncSocket::CreatePair(&socket_, foreign_socket)) {
     trace_flow_base_id_ =
-        media::GetAudioTraceFlowBaseId(shared_memory_region_.GetGUID());
+        media::GetAudioSharedMemoryTraceId(shared_memory_region_.GetGUID());
 
     auto buffer_span = shared_memory_mapping_.GetMemoryAsSpan<uint8_t>();
     auto audio_data =
@@ -84,13 +84,11 @@ SyncReader::SyncReader(
     buffer->params.cumulative_glitch_duration_us = 0;
     buffer->params.cumulative_glitch_count = 0;
 
-    output_bus_ = media::AudioBus::WrapMemory(params, audio_data);
-    output_bus_->Zero();
-#if BUILDFLAG(ENABLE_PASSTHROUGH_AUDIO_CODECS)
-    output_bus_->set_is_bitstream_format(params.IsBitstreamFormat());
-#else
+#if !BUILDFLAG(ENABLE_PASSTHROUGH_AUDIO_CODECS)
     CHECK(!params.IsBitstreamFormat());
 #endif
+    output_bus_ = media::AudioBus::WrapMemory(params, audio_data);
+    output_bus_->Zero();
   }
 }
 

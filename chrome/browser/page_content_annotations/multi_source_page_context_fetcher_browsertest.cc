@@ -5,10 +5,13 @@
 #include "chrome/browser/page_content_annotations/multi_source_page_context_fetcher.h"
 
 #include <optional>
+#include <tuple>
 #include <variant>
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/path_service.h"
 #include "base/strings/strcat.h"
 #include "base/test/gmock_expected_support.h"
@@ -23,6 +26,9 @@
 #include "chrome/common/chrome_paths.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/autofill/content/browser/content_autofill_driver.h"
+#include "components/autofill/core/browser/foundations/test_autofill_manager_waiter.h"
+#include "components/autofill/core/common/autofill_test_util.h"
 #include "components/optimization_guide/content/browser/no_response_ai_page_content_agent.h"
 #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
 #include "components/optimization_guide/content/browser/page_content_proto_util.h"
@@ -138,6 +144,31 @@ class MultiSourcePageContextFetcherBrowserTest : public InProcessBrowserTest {
                    R"(");)",
                })));
   }
+
+  void NavigateToURLAndWaitForCopyableView(const GURL& url) {
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+    content::WaitForCopyableViewInWebContents(web_contents());
+  }
+
+  void NavigateToURLAndWaitForAutofillForms(const GURL& url) {
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+    // Payment and OTP redaction rely on
+    // `AutofillManager::FindCachedFormById()`, which is populated
+    // asynchronously after form parsing completes.
+    auto* autofill_driver =
+        autofill::ContentAutofillDriver::GetForRenderFrameHost(
+            web_contents()->GetPrimaryMainFrame());
+    ASSERT_NE(autofill_driver, nullptr);
+    ASSERT_NE(autofill::WaitForMatchingForm(
+                  &autofill_driver->GetAutofillManager(),
+                  base::BindRepeating(
+                      [](const autofill::FormStructure&) { return true; })),
+              nullptr);
+    content::WaitForCopyableViewInWebContents(web_contents());
+  }
+
+ private:
+  autofill::test::AutofillBrowserTestEnvironment autofill_test_environment_;
 };
 
 class ScreenshotBackendMultiSourcePageContextFetcherBrowserTest
@@ -623,8 +654,8 @@ IN_PROC_BROWSER_TEST_P(
     PasswordRedactionMultiSourcePageContextFetcherBrowserTest,
     BasicRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
-                                           GetURL(kHostA, "/password.html")));
+  ASSERT_NO_FATAL_FAILURE(
+      NavigateToURLAndWaitForCopyableView(GetURL(kHostA, "/password.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -662,8 +693,8 @@ IN_PROC_BROWSER_TEST_P(
     PasswordRedactionMultiSourcePageContextFetcherBrowserTest,
     DownscaledScreenshotRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
-                                           GetURL(kHostA, "/password.html")));
+  ASSERT_NO_FATAL_FAILURE(
+      NavigateToURLAndWaitForCopyableView(GetURL(kHostA, "/password.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -762,22 +793,12 @@ IN_PROC_BROWSER_TEST_P(
                                 true, 1);
 }
 
-#if BUILDFLAG(IS_LINUX) || defined(ADDRESS_SANITIZER) || \
-    defined(MEMORY_SANITIZER)
-// TODO(crbug.com/515405394): Fix ASAN/MSAN/Linux failures.
-#define MAYBE_RedactionWhenScreenshotReceivedFirst \
-  DISABLED_RedactionWhenScreenshotReceivedFirst
-#else
-#define MAYBE_RedactionWhenScreenshotReceivedFirst \
-  RedactionWhenScreenshotReceivedFirst
-#endif
 IN_PROC_BROWSER_TEST_P(
     PasswordRedactionMultiSourcePageContextFetcherBrowserTest,
-    MAYBE_RedactionWhenScreenshotReceivedFirst) {
+    RedactionWhenScreenshotReceivedFirst) {
   base::HistogramTester histograms;
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
-                                           GetURL(kHostA, "/password.html")));
+  ASSERT_NO_FATAL_FAILURE(
+      NavigateToURLAndWaitForCopyableView(GetURL(kHostA, "/password.html")));
 
   optimization_guide::NoResponseAIPageContentAgent interceptor(
       web_contents()->GetPrimaryMainFrame());
@@ -880,8 +901,8 @@ IN_PROC_BROWSER_TEST_P(
     SensitivePaymentRedactionMultiSourcePageContextFetcherBrowserTest,
     BasicRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GetURL(kHostA, "/optimization_guide/credit_card.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForAutofillForms(
+      GetURL(kHostA, "/optimization_guide/credit_card.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -923,8 +944,8 @@ IN_PROC_BROWSER_TEST_P(
     SensitivePaymentRedactionMultiSourcePageContextFetcherBrowserTest,
     DownscaledScreenshotRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GetURL(kHostA, "/optimization_guide/credit_card.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForAutofillForms(
+      GetURL(kHostA, "/optimization_guide/credit_card.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -1031,22 +1052,12 @@ IN_PROC_BROWSER_TEST_P(
                                 true, 1);
 }
 
-#if BUILDFLAG(IS_LINUX) || defined(ADDRESS_SANITIZER) || \
-    defined(MEMORY_SANITIZER)
-// TODO(crbug.com/515405394): Fix ASAN/MSAN/Linux failures.
-#define MAYBE_RedactionWhenScreenshotReceivedFirst \
-  DISABLED_RedactionWhenScreenshotReceivedFirst
-#else
-#define MAYBE_RedactionWhenScreenshotReceivedFirst \
-  RedactionWhenScreenshotReceivedFirst
-#endif
 IN_PROC_BROWSER_TEST_P(
     SensitivePaymentRedactionMultiSourcePageContextFetcherBrowserTest,
-    MAYBE_RedactionWhenScreenshotReceivedFirst) {
+    RedactionWhenScreenshotReceivedFirst) {
   base::HistogramTester histograms;
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GetURL(kHostA, "/optimization_guide/credit_card.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForAutofillForms(
+      GetURL(kHostA, "/optimization_guide/credit_card.html")));
 
   optimization_guide::NoResponseAIPageContentAgent interceptor(
       web_contents()->GetPrimaryMainFrame());
@@ -1193,10 +1204,8 @@ IN_PROC_BROWSER_TEST_P(
     ElementCSSRedactionMultiSourcePageContextFetcherBrowserTest,
     BasicRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(),
-      GetURL(kHostA,
-             "/optimization_guide/div_with_webkit_text_security.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForCopyableView(GetURL(
+      kHostA, "/optimization_guide/div_with_webkit_text_security.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -1230,10 +1239,8 @@ IN_PROC_BROWSER_TEST_P(
     ElementCSSRedactionMultiSourcePageContextFetcherBrowserTest,
     DownscaledScreenshotRedaction) {
   base::HistogramTester histograms;
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(),
-      GetURL(kHostA,
-             "/optimization_guide/div_with_webkit_text_security.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForCopyableView(GetURL(
+      kHostA, "/optimization_guide/div_with_webkit_text_security.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -1508,9 +1515,8 @@ class OtpRedactionMultiSourcePageContextFetcherBrowserTest
 IN_PROC_BROWSER_TEST_F(OtpRedactionMultiSourcePageContextFetcherBrowserTest,
                        BasicRedaction) {
   base::HistogramTester histograms;
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GetURL(kHostA, "/optimization_guide/otp_redaction.html")));
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForAutofillForms(
+      GetURL(kHostA, "/optimization_guide/otp_redaction.html")));
 
   base::test::TestFuture<FetchPageContextResultCallbackArg> future;
 
@@ -1542,6 +1548,87 @@ IN_PROC_BROWSER_TEST_F(OtpRedactionMultiSourcePageContextFetcherBrowserTest,
   // 220px, height: 48px. So (150, 64) is well inside the redaction region.
   EXPECT_THAT(bitmap.getColor(150, 64),
               IsColorWithinTolerance(SK_ColorRED, 0x20));
+
+  histograms.ExpectUniqueSample("Glic.PageContextFetcher.ScreenshotRedacted",
+                                true, 1);
+}
+
+// Regression test for crbug.com/593895757. Verifies OTP redaction still maps
+// accurately when the input's LayoutObject is re-attached without PrePaint
+// running before synchronous default-mode APC extraction.
+IN_PROC_BROWSER_TEST_F(OtpRedactionMultiSourcePageContextFetcherBrowserTest,
+                       RedactionAfterLayoutObjectReattach) {
+  base::HistogramTester histograms;
+  ASSERT_NO_FATAL_FAILURE(NavigateToURLAndWaitForAutofillForms(
+      GetURL(kHostA, "/optimization_guide/otp_redaction.html")));
+
+  // Re-attach the OTP input's LayoutObject in place after each frame so the
+  // document stays layout-dirty without pre-paint when synchronous APC
+  // extraction runs.
+  ASSERT_TRUE(content::ExecJs(web_contents(), R"JS(
+    (() => {
+      window.__stopReattach = false;
+      const otp = document.getElementById('otp');
+      const ch = new MessageChannel();
+      const reattach = () => {
+        if (window.__stopReattach) return;
+        otp.style.display = 'none';
+        otp.offsetTop;
+        otp.style.display = 'block';
+      };
+      ch.port1.onmessage = reattach;
+      const tick = () => {
+        if (window.__stopReattach) return;
+        ch.port2.postMessage(0);
+        requestAnimationFrame(tick);
+      };
+      reattach();
+      requestAnimationFrame(tick);
+    })();
+  )JS"));
+
+  base::ScopedClosureRunner stop_reattach(base::BindOnce(
+      [](content::WebContents* contents) {
+        std::ignore =
+            content::ExecJs(contents, "window.__stopReattach = true;");
+      },
+      web_contents()));
+
+  base::test::TestFuture<FetchPageContextResultCallbackArg> future;
+
+  FetchPageContextOptions options;
+  options.annotated_page_content_options =
+      optimization_guide::DefaultAIPageContentOptions(true);
+  options.screenshot_options = ScreenshotOptions::ViewportOnly(
+      /*paint_preview_options=*/std::nullopt,
+      /*screenshot_collection_options=*/std::nullopt);
+  options.screenshot_options->set_redaction_color_for_testing(SkColors::kRed);
+  FetchPageContext(*web_contents(), options, nullptr, future.GetCallback());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FetchPageContextResult> result,
+                       future.Take());
+  stop_reattach.RunAndReset();
+
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->screenshot_result.has_value());
+
+  ScreenshotResult& screenshot = *result->screenshot_result;
+  EXPECT_FALSE(screenshot.dimensions.IsZero());
+  ASSERT_GT(screenshot.screenshot_data.size(), 0u);
+  EXPECT_EQ(screenshot.mime_type, "image/jpeg");
+
+  SkBitmap bitmap = gfx::JPEGCodec::Decode(screenshot.screenshot_data);
+  ASSERT_FALSE(bitmap.isNull());
+  ASSERT_FALSE(bitmap.empty());
+  ASSERT_GT(bitmap.width(), 150);
+  ASSERT_GT(bitmap.height(), 64);
+
+  // The OTP input field is styled at left: 40px, top: 40px, width: 220px,
+  // height: 48px. Verify the redaction box covers the field rather than (0, 0).
+  EXPECT_THAT(bitmap.getColor(150, 64),
+              IsColorWithinTolerance(SK_ColorRED, 0x20));
+  EXPECT_THAT(bitmap.getColor(10, 10),
+              IsColorWithinTolerance(SK_ColorWHITE, 0x20));
 
   histograms.ExpectUniqueSample("Glic.PageContextFetcher.ScreenshotRedacted",
                                 true, 1);

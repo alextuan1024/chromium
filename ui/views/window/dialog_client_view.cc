@@ -21,7 +21,6 @@
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/ui_base_types.h"
 #include "ui/color/color_id.h"
-#include "ui/color/color_provider.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/background.h"
@@ -36,6 +35,7 @@
 #include "ui/views/style/platform_style.h"
 #include "ui/views/view_class_properties.h"
 #include "ui/views/view_guard.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/view_observer.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/view_utils.h"
@@ -196,22 +196,21 @@ void DialogClientView::VisibilityChanged(View* starting_from, bool is_visible) {
   input_protector_->VisibilityChanged(is_visible);
 }
 
-#if BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
 
 void DialogClientView::UpdateWindowRoundedCorners(
     const gfx::RoundedCornersF& window_radii) {
   CHECK(GetWidget(), base::NotFatalUntil::M163);
 
-  // ChromeOS has rounded windows. A dialog can use native frame i.e look like
-  // a top-level window. For ChromeOS, dialogs use `FrameViewAsh`
-  // as native frame. The top corners will be rounded by the frame_view and
-  // client-view is responsible for rounding the bottom corners.
+  // Top-level dialogs on ChromeOS and Linux can use rounded client-side frames.
+  // The top corners are rounded by the frame view and the client view is
+  // responsible for rounding the bottom corners.
   const gfx::RoundedCornersF background_radii(0, 0, window_radii.lower_right(),
                                               window_radii.lower_left());
   SetBackgroundRadii(background_radii);
 }
 
-#endif  // BUILDFLAG(IS_CHROMEOS)
+#endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
 
 ProposedLayout DialogClientView::CalculateProposedLayout(
     const SizeBounds& size_bounds) const {
@@ -276,6 +275,7 @@ void DialogClientView::ViewHierarchyChanged(
   if (details.is_add) {
     if (child == this) {
       UpdateDialogButtons();
+      UpdateBackground();
       GetDialogDelegate()->AddObserver(this);
     }
     return;
@@ -297,12 +297,6 @@ void DialogClientView::ViewHierarchyChanged(
   } else if (child == extra_view_) {
     extra_view_ = nullptr;
   }
-}
-
-void DialogClientView::OnThemeChanged() {
-  ClientView::OnThemeChanged();
-
-  UpdateBackground();
 }
 
 void DialogClientView::UpdateInputProtectorTimeStamp() {
@@ -337,13 +331,17 @@ void DialogClientView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
 }
 
 void DialogClientView::UpdateBackground() {
+  if (!GetWidget()) {
+    return;
+  }
+
   // The old dialog style needs an explicit background color, while the new
   // dialog style simply inherits the bubble's frame view color.
   const DialogDelegate* dialog = GetDialogDelegate();
 
   if (dialog && !dialog->use_custom_frame()) {
-    SetBackground(views::CreateRoundedRectBackground(
-        GetColorProvider()->GetColor(background_color_id_), background_radii_));
+    SetBackground(views::CreateRoundedRectBackground(background_color_id_,
+                                                     background_radii_));
   }
 }
 

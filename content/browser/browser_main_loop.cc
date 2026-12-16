@@ -76,6 +76,7 @@
 #include "components/services/storage/dom_storage/storage_area_impl.h"
 #include "components/tracing/common/tracing_switches.h"
 #include "components/variations/fake_crash.h"
+#include "components/viz/common/features.h"
 #include "components/viz/host/compositing_mode_reporter_impl.h"
 #include "components/viz/host/gpu_host_impl.h"
 #include "components/viz/host/host_frame_sink_manager.h"
@@ -180,7 +181,7 @@
 #include "ui/gfx/switches.h"
 
 #if BUILDFLAG(ENABLE_VRP_FLAGS)
-#include "components/vrp_flags/vrp_flags.h"  // nogncheck
+#include "components/vrp_flags/vrp_flags.h"
 #endif
 
 #if defined(USE_AURA) || BUILDFLAG(IS_MAC)
@@ -195,6 +196,7 @@
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/jni_android.h"
 #include "components/input/android/input_token_forwarder.h"
+#include "components/memory_pressure/system_memory_pressure_evaluator_android.h"
 #include "components/tracing/common/graphics_memory_dump_provider_android.h"
 #include "content/browser/android/browser_startup_controller.h"
 #include "content/browser/android/input_token_forwarder_manager.h"
@@ -202,6 +204,7 @@
 #include "content/browser/android/tracing_controller_android.h"
 #include "content/browser/font_unique_name_lookup/font_unique_name_lookup_android.h"
 #include "content/browser/memory_pressure/user_level_memory_pressure_signal_generator.h"
+#include "content/browser/renderer_host/compositor_dependencies_android.h"
 #include "content/browser/screen_orientation/screen_orientation_delegate_android.h"
 #include "media/base/android/media_drm_bridge_client.h"
 #include "ui/android/screen_android.h"
@@ -401,9 +404,12 @@ CreateMemoryPressureMonitor(const base::CommandLine& command_line) {
     monitor->MaybeStartPlatformVoter();
 
 #if BUILDFLAG(IS_ANDROID)
-  if (auto evaluator = UserLevelMemoryPressureSignalGenerator::MaybeCreate(
-          monitor->CreateVoter())) {
-    monitor->SetSystemEvaluator(std::move(evaluator));
+  if (!base::FeatureList::IsEnabled(
+          memory_pressure::features::kAndroidMemoryPressureEvaluator)) {
+    if (auto evaluator = UserLevelMemoryPressureSignalGenerator::MaybeCreate(
+            monitor->CreateVoter())) {
+      monitor->SetSystemEvaluator(std::move(evaluator));
+    }
   }
 #endif
 
@@ -1374,6 +1380,14 @@ void BrowserMainLoop::ShutdownThreadsAndCleanUp() {
     ResetThread_IO(std::move(io_thread_));
   }
 
+  // Must be done before ThreadPool shutdown since the in-process
+  // `NetworkService` and its `NetworkContext`s post `BLOCK_SHUTDOWN` tasks
+  // (e.g. closing SQLite stores) to the ThreadPool during teardown.
+  {
+    TRACE_EVENT0("shutdown", "BrowserMainLoop::Subsystem:NetworkServiceThread");
+    StopNetworkServiceDedicatedThread();
+  }
+
   // Must be done before ThreadPool shutdown since the trace report database
   // lives on the ThreadPool.
   {
@@ -1493,10 +1507,26 @@ void BrowserMainLoop::PostCreateThreadsImpl() {
   bool always_uses_gpu = true;
   bool establish_gpu_channel = false;
 #if BUILDFLAG(IS_ANDROID)
-  // TODO(crbug.com/40396955): This should be set to |true|.
-  establish_gpu_channel = false;
   always_uses_gpu = ShouldStartGpuProcessOnBrowserStartup();
+  // Pre-establish the browser GPU channel and Viz FrameSinkManager connection
+  // during PostCreateThreadsImpl so cold-startup compositing does not serialize
+  // GPU/Viz setup behind SurfaceView creation. Require `always_uses_gpu` (false
+  // on WebView and background startups that defer GPU initialization) and honor
+  // --disable-gpu / --disable-gpu-early-init before querying the feature flag
+  // so ineligible startups do not enroll in the trial.
+  // TODO(crbug.com/587590886): Remove the feature gate once
+  // kAndroidEarlyGpuChannelAndCompositorPrewarm launches.
+  const bool prewarm_gpu_and_viz =
+      always_uses_gpu &&
+      !parsed_command_line_->HasSwitch(switches::kDisableGpu) &&
+      !parsed_command_line_->HasSwitch(switches::kDisableGpuEarlyInit) &&
+      base::FeatureList::IsEnabled(
+          ::features::kAndroidEarlyGpuChannelAndCompositorPrewarm);
+  establish_gpu_channel = prewarm_gpu_and_viz;
   BrowserGpuChannelHostFactory::Initialize(establish_gpu_channel);
+  if (prewarm_gpu_and_viz) {
+    CompositorDependenciesAndroid::Get().TryEstablishVizConnectionIfNeeded();
+  }
 #else
   establish_gpu_channel = true;
   if (parsed_command_line_->HasSwitch(switches::kDisableGpu) ||

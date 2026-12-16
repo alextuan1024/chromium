@@ -33,7 +33,6 @@
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
-#include "ui/views/widget/widget_observer.h"
 #include "ui/views/window/hit_test_utils.h"
 #include "ui/wm/public/activation_change_observer.h"
 #include "ui/wm/public/tooltip_observer.h"
@@ -63,7 +62,6 @@ class ShellSurfaceBase : public SurfaceTreeHost,
                          public aura::WindowObserver,
                          public aura::client::CaptureClientObserver,
                          public views::WidgetDelegate,
-                         public views::WidgetObserver,
                          public views::View,
                          public wm::ActivationChangeObserver,
                          public wm::TooltipObserver {
@@ -310,9 +308,6 @@ class ShellSurfaceBase : public SurfaceTreeHost,
   void GetWidgetHitTestMask(SkPath* mask) const override;
   views::ClientView* CreateClientView(views::Widget* widget) override;
 
-  // views::WidgetObserver:
-  void OnWidgetClosing(views::Widget* widget) override;
-
   // views::View:
   gfx::Size CalculatePreferredSize(
       const views::SizeBounds& available_size) const override;
@@ -394,6 +389,9 @@ class ShellSurfaceBase : public SurfaceTreeHost,
 
  protected:
   bool has_frame_colors() const { return has_frame_colors_; }
+  const std::optional<std::string>& application_id() const {
+    return application_id_;
+  }
 
   // Creates the |widget_| for |surface_|. |show_state| is the initial state
   // of the widget (e.g. maximized).
@@ -456,7 +454,7 @@ class ShellSurfaceBase : public SurfaceTreeHost,
   void StartCapture();
 
   const gfx::Rect& geometry() const { return geometry_; }
-  aura::Window* parent() const { return parent_; }
+  aura::Window* parent() { return parent_; }
 
   // Install custom window targeter. Used to restore window targeter.
   void InstallCustomWindowTargeter();

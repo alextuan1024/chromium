@@ -4,18 +4,22 @@
 
 #include "chrome/browser/enterprise/connectors/analysis/content_analysis_info.h"
 
+#include <utility>
+
+#include "base/check.h"
 #include "base/containers/fixed_flat_set.h"
 #include "base/feature_list.h"
 #include "base/strings/string_number_conversions.h"
+#include "chrome/browser/enterprise/connectors/common.h"
 #include "chrome/browser/enterprise/connectors/referrer_cache_utils.h"
 #include "chrome/browser/enterprise/connectors/reporting/event_initiator_utils.h"
-#include "chrome/browser/safe_browsing/download_protection/download_protection_util.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "components/download/public/common/download_item.h"
 #include "components/enterprise/connectors/core/cloud_content_scanning/deep_scanning_utils.h"
 #include "components/enterprise/connectors/core/content_area_user_provider.h"
 #include "components/enterprise/connectors/core/features.h"
 #include "components/enterprise/connectors/core/reporting_utils.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/signin/public/identity_manager/accounts_in_cookie_jar_info.h"
@@ -25,7 +29,15 @@
 #include "net/base/url_util.h"
 #include "third_party/re2/src/re2/re2.h"
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "chrome/browser/safe_browsing/download_protection/download_protection_util.h"
+#endif
+
 namespace enterprise_connectors {
+
+ContentAnalysisInfo::ContentAnalysisInfo() = default;
+
+ContentAnalysisInfo::~ContentAnalysisInfo() = default;
 
 void ContentAnalysisInfo::InitializeRequest(
     BinaryUploadRequest* request,
@@ -38,11 +50,36 @@ std::string ContentAnalysisInfo::GetContentAreaAccountEmail() const {
     return "";
   }
 
-  std::string email = GetActiveContentAreaUser(identity_manager(), tab_url());
-  if (!email.empty()) {
-    return email;
+  if (base::FeatureList::IsEnabled(kEnterpriseActiveAccountMetaTag)) {
+    if (!content_area_account_email_) {
+      // An empty result is kept too. A later call that found an account would
+      // make a report name an account that the request didn't.
+      std::optional<UrlHeuristicAccount> account = GetUrlHeuristicAccount();
+      content_area_account_email_ =
+          account ? std::move(account->email) : std::string();
+    }
+    return *content_area_account_email_;
   }
 
+  std::optional<UrlHeuristicAccount> account = GetUrlHeuristicAccount();
+  if (!account) {
+    return "";
+  }
+  return std::move(account->email);
+}
+
+std::optional<UrlHeuristicAccount> ContentAnalysisInfo::GetUrlHeuristicAccount()
+    const {
+  DCHECK(CanRetrieveActiveUser(tab_url()));
+
+  using Step = ContentAreaAccountUrlHeuristicStep;
+
+  if (std::optional<UrlHeuristicAccount> account =
+          GetActiveContentAreaAccount(identity_manager(), tab_url())) {
+    return account;
+  }
+
+  std::string email;
   if (web_contents()) {
     web_contents()->GetOutermostWebContents()->ForEachRenderFrameHost(
         [&email, this](content::RenderFrameHost* rfh) {
@@ -54,7 +91,7 @@ std::string ContentAnalysisInfo::GetContentAreaAccountEmail() const {
   }
 
   if (!email.empty()) {
-    return email;
+    return UrlHeuristicAccount{std::move(email), Step::kOgsFrame};
   }
 
   auto referrers = referrer_chain();
@@ -64,12 +101,16 @@ std::string ContentAnalysisInfo::GetContentAreaAccountEmail() const {
       email = GetActiveContentAreaUser(identity_manager(), referrer_url);
 
       if (!email.empty()) {
-        return email;
+        return UrlHeuristicAccount{std::move(email), Step::kReferrerChain};
       }
     }
   }
 
-  return GetDefaultActiveUser(identity_manager(), tab_url());
+  email = GetDefaultActiveUser(identity_manager(), tab_url());
+  if (!email.empty()) {
+    return UrlHeuristicAccount{std::move(email), Step::kDefaultAccount};
+  }
+  return std::nullopt;
 }
 
 std::optional<::safe_browsing::ExtensionTelemetryReportRequest::ExtensionInfo>
@@ -180,10 +221,12 @@ DownloadContentAreaUserProvider::DownloadContentAreaUserProvider(
                     &download_item)
                     ->GetWeakPtr()
               : nullptr) {
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   if (base::FeatureList::IsEnabled(safe_browsing::kEnhancedFieldsForSecOps)) {
     referrer_chain_ =
         safe_browsing::GetOrIdentifyReferrerChainForEnterprise(download_item);
   }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   frame_url_chain_ = enterprise_connectors::CollectFrameUrls(
       web_contents_.get(), enterprise_connectors::DeepScanAccessPoint::DOWNLOAD,
       std::make_optional(

@@ -18,9 +18,7 @@
 #include "components/omnibox/common/input_state.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "third_party/omnibox_proto/input_type.pb.h"
-#include "third_party/omnibox_proto/model_mode.pb.h"
 #include "third_party/omnibox_proto/searchbox_config.pb.h"
-#include "third_party/omnibox_proto/tool_mode.pb.h"
 
 class GURL;
 class PrefService;
@@ -28,9 +26,7 @@ namespace contextual_search {
 
 using omnibox::InputState;
 using omnibox::InputType;
-using omnibox::ModelMode;
 using omnibox::SearchboxConfig;
-using omnibox::ToolMode;
 
 // Enum values are persisted to preferences (as integers). Do not reorder,
 // delete, or reuse values.
@@ -76,8 +72,9 @@ class InputStateModel {
   // Returns the tools from `config` that should be offered to the user, i.e.
   // the tools that end up in `InputState::allowed_tools`. This is independent
   // of any session state, so it can be used by surfaces that need to know
-  // which tools are available before a session is started.
-  static std::vector<ToolMode> GetAllowedTools(
+  // which tools are available before a session is started. Expects `config`
+  // to already have had `omnibox::FillMissingKeys()` applied.
+  static std::vector<omnibox::ToolKey> GetAllowedTools(
       const omnibox::SearchboxConfig& config,
       bool is_off_the_record);
 
@@ -92,9 +89,9 @@ class InputStateModel {
   void Initialize();
 
   // Updates the searchbox configuration. If `config` contains new or updated
-  // configuration, repopulates allowed tools, models, and inputs, and notifies
-  // subscribers. Returns true if the configuration changed and subscribers
-  // were notified.
+  // configuration, or clears a previously populated configuration, repopulates
+  // allowed tools, models, and inputs, and notifies subscribers. Returns true
+  // if the configuration changed and subscribers were notified.
   bool UpdateConfig(const omnibox::SearchboxConfig& config);
 
   // Updates the identity state and re-evaluates allowed and disabled inputs
@@ -102,11 +99,17 @@ class InputStateModel {
   void SetIdentityState(bool is_signed_in,
                         bool browser_identity_matches_aim_identity);
 
+  // Sets whether the embedder can show a Drive picker (true by default) and
+  // re-evaluates allowed and disabled inputs.
+  // TODO(crbug.com/594104452): See if Drive eligibility can be server-driven
+  // so clients cannot override server-side eligibility.
+  void SetDrivePickerAvailable(bool available);
+
   // Set a new tool.
-  void SetActiveTool(ToolMode tool);
+  void SetActiveTool(omnibox::ToolKey tool);
 
   // Set a new model.
-  void SetActiveModel(ModelMode model);
+  void SetActiveModel(omnibox::ModelKey model);
   void UpdateStateFromUrl(const GURL& url);
 
   // Called when an input of type `InputType` is added or deleted.
@@ -118,7 +121,7 @@ class InputStateModel {
   bool IsSmartTabSharingActive() const { return is_smart_tab_sharing_active_; }
 
   // Sets the tools that should be forced to be disabled.
-  void SetPermanentlyDisabledTools(const std::vector<ToolMode>& tools);
+  void SetPermanentlyDisabledTools(const std::vector<omnibox::ToolKey>& tools);
 
   // Sets the input types that should be forced to be disabled.
   void SetPermanentlyDisabledInputTypes(
@@ -150,6 +153,11 @@ class InputStateModel {
   std::optional<SrpInputMode> server_srp_input_mode() const {
     return server_srp_input_mode_;
   }
+
+  // Returns whether the current attachments may go to SRP under the SRP input
+  // mode in effect, regardless of AI Mode, tools and models. Always false
+  // without dynamic AIM fulfillment.
+  bool CanAttachmentsGoToSrp() const;
 
   // Enters AI Mode without picking a model, e.g. for the Omnibox AI Mode
   // button. With dynamic AIM fulfillment, routing then shows the default model,
@@ -185,7 +193,7 @@ class InputStateModel {
   const std::optional<LensCrop>& lens_crop() const { return lens_crop_; }
   uint64_t lens_crop_sequence() const { return lens_crop_sequence_; }
 
-  // Gets the `PrefService`.
+  // Sets the `PrefService`.
   void SetPrefService(PrefService* pref_service);
 
   // Returns the effective input types. This includes explicitly uploaded
@@ -198,7 +206,7 @@ class InputStateModel {
   void NotifySubscribers();
 
   // Update the current value of `state_` based on new tool or model.
-  void UpdateSelectedState(ToolMode tool, ModelMode model);
+  void UpdateSelectedState(omnibox::ToolKey tool, omnibox::ModelKey model);
 
   // Recomputes routing (`state_.will_fulfill_in_aim` and the shown model), then
   // the allowed input types and the disabled tools, models, and inputs.
@@ -207,6 +215,13 @@ class InputStateModel {
   // Updates `state_.will_fulfill_in_aim`, `aim_mode_active_` and the shown
   // model. Called by `UpdateDisabledState()`.
   void RecomputeRouting();
+
+  // Returns the session's attachments counted by kind.
+  AttachmentCounts GetAttachmentCounts() const;
+
+  // Returns the server's SRP input mode if it's used, otherwise the
+  // `srp_input_mode` param.
+  SrpInputMode GetSrpInputMode() const;
 
   //  Helper method to update `disabled_tools` based on `rule_set_`.
   void UpdateDisabledTools();
@@ -237,15 +252,15 @@ class InputStateModel {
   void UpdateHintText();
 
   // Returns the rule for a given `model`.
-  const omnibox::ModelRule* GetModelRule(ModelMode model) const;
+  const omnibox::ModelRule* GetModelRule(omnibox::ModelKey model) const;
 
   // Returns the model whose rule limits tools and inputs. With dynamic AIM
   // fulfillment and no model shown (headed to SRP), that's the default model,
   // since routing picks it when the query switches to AI Mode.
-  ModelMode GetModelForRules() const;
+  omnibox::ModelKey GetModelForRules() const;
 
   // Returns a rule for a given `tool`.
-  const omnibox::ToolRule* GetToolRule(ToolMode tool) const;
+  const omnibox::ToolRule* GetToolRule(omnibox::ToolKey tool) const;
 
   // Repopulates rules, tools, and models from `config`.
   void PopulateConfig(const omnibox::SearchboxConfig& config);
@@ -265,6 +280,8 @@ class InputStateModel {
   // Default and personalized hint texts from the `SearchboxConfig`.
   std::string default_hint_text_;
   std::string personalized_hint_text_;
+
+  bool is_drive_picker_available_ = true;
   bool has_valid_config_ = false;
   GURL current_url_;
 
@@ -273,7 +290,7 @@ class InputStateModel {
 
   // Stores tools that are permanently disabled by an external trigger and must
   // persist through state updates. Persists after Initialize() is called.
-  std::vector<ToolMode> permanently_disabled_tools_;
+  std::vector<omnibox::ToolKey> permanently_disabled_tools_;
   // Stores input_types that are permanently disabled by an external trigger and
   // must persist through state updates. Persists after Initialize() is called.
   std::vector<InputType> permanently_disabled_input_types_;

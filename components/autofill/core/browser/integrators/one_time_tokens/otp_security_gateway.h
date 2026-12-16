@@ -29,14 +29,11 @@ class OtpSecurityGateway {
 
   struct ProactiveTriggerContext {
     // Defaults to fail-closed values that suppress proactive triggering if a
-    // caller omits a field, except `is_keyboard_visible` until Android
-    // soft-keyboard visibility is plumbed (crbug.com/451991285).
+    // caller omits a field.
     bool target_field_exists = false;
     bool frame_active = false;
     bool is_otp_field_focused = false;
-    // TODO(crbug.com/451991285): Plumb real Android soft-keyboard visibility
-    // signal into `is_keyboard_visible` and flip this default to `false`.
-    bool is_keyboard_visible = true;
+    bool is_keyboard_visible = false;
     bool has_non_otp_focus_anywhere = true;
     bool any_otp_field_has_typed_input = true;
   };
@@ -56,7 +53,7 @@ class OtpSecurityGateway {
   // Evaluates synchronous policy checks for proactive triggering of a
   // `candidate` that has already passed `ValidateDelivery` for `target`. Fails
   // closed if `candidate.verified_frame != target.frame` or if live consent,
-  // origin, WebOTP, or UX preconditions are not met.
+  // origin, secure context, WebOTP, or UX preconditions are not met.
   OtpDeliveryPolicy::Decision EvaluateProactiveTrigger(
       const OtpTarget& target,
       const OtpCandidate& candidate,
@@ -65,7 +62,7 @@ class OtpSecurityGateway {
   // Evaluates synchronous eligibility for serving a `candidate` on a reactive
   // UI request after it has already passed `ValidateDelivery` for `target`.
   // Fails closed if `candidate.verified_frame != target.frame` or if live
-  // consent, origin, or WebOTP preconditions are not met.
+  // consent, origin, secure context, or WebOTP preconditions are not met.
   OtpDeliveryPolicy::Decision EvaluateReactiveServing(
       const OtpTarget& target,
       const OtpCandidate& candidate) const;

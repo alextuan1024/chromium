@@ -154,6 +154,10 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
   // the new WebContents manages the started host, and `this`
   // PrerenderHostRegistry manages PrerenderNewTabHandle that owns the
   // WebContents (see `prerender_new_tab_handle_by_id_`).
+  // If starting the host fails while `this` is alive and its WebContents is
+  // not being destroyed, destruction of the created PrerenderNewTabHandle
+  // (and its WebContents) is deferred to a non-nestable posted task and
+  // bounded by `~PrerenderHostRegistry()` (guarded by a kill switch).
   PrerenderHostId CreateAndStartHostForNewTab(
       const PrerenderAttributes& attributes,
       const PreloadingPredictor& creating_predictor,
@@ -184,18 +188,26 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
   // NavigationRequest. Returns the PrerenderHostId of the prerendered page.
   // This doesn't reserve the host so it can be destroyed or activated by
   // another navigation. This also cancels all the prerender hosts except the
-  // one to be activated. See also comments on ReserveHostToActivate().
+  // one to be activated (or the candidate host if activation is disallowed),
+  // which may synchronously run observers and destroy `navigation_request`
+  // (returning an invalid `PrerenderHostId` in that case). Callers must verify
+  // `navigation_request` is still alive upon return.
+  // See also comments on `ReserveHostToActivate()`.
   PrerenderHostId FindPotentialHostToActivate(
       NavigationRequest& navigation_request);
 
   // For activators. Reserves the host to activate for a navigation for the
   // given NavigationRequest.
   // Returns a valid ReservedPrerenderHostInfo, which has the valid
-  // PrerenderHostId of the prerendered page. Returns nullopt if it's not found
-  // or not ready for activation yet.
-  // The caller is responsible for calling OnActivationFinished() with the id to
-  // release the reserved host. This also cancels all the prerender hosts except
-  // the one to be activated.
+  // `PrerenderHostId` of the prerendered page. Returns `std::nullopt` if it's
+  // not found, not ready for activation yet, or if `navigation_request` or
+  // `expected_host_id` is destroyed/cancelled during the check.
+  // The caller is responsible for verifying `navigation_request` is still alive
+  // upon return (since cancelling hosts may synchronously run observers and
+  // destroy `navigation_request`), and for calling `OnActivationFinished()`
+  // with the id to release the reserved host when a non-`std::nullopt` value is
+  // returned. This also cancels all the prerender hosts except the one to be
+  // activated.
   std::optional<ReservedPrerenderHostInfo> ReserveHostToActivate(
       NavigationRequest& navigation_request,
       PrerenderHostId expected_host_id);
@@ -348,6 +360,10 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
 
   void DeleteAbandonedHosts();
 
+  void ScheduleToDeleteAbandonedNewTabHandle(
+      std::unique_ptr<PrerenderNewTabHandle> handle);
+  void DeleteAbandonedNewTabHandles();
+
   void NotifyTrigger(const GURL& url);
   void NotifyRetriggerable(PrerenderHostId host_id,
                            const PrerenderCancellationReason& reason);
@@ -359,6 +375,16 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
   // function starts prerendering for the id. Returns starting PrerenderHostId
   // when it succeeds, and returns an invalid PrerenderHostId if it's cancelled.
   PrerenderHostId StartPrerendering(PrerenderHostId prerender_host_id);
+
+  // Posts a task to start the pending prerender at the head of
+  // `pending_prerenders_`, unless such a task is already scheduled. Called from
+  // `OnVisibilityChanged()` and `CancelHosts()`.
+  void StartPendingPrerenderingAsync();
+
+  // Called by the task posted by `StartPendingPrerenderingAsync()`. Starts the
+  // pending prerender at the head of `pending_prerenders_` if there is no
+  // running prerender.
+  void StartPendingPrerendering();
 
   // Cancels the existing hosts that were triggered by `trigger_types`.
   void CancelHostsForTriggers(std::vector<PreloadingTriggerType> trigger_types,
@@ -404,7 +430,8 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
                                             const GURL& navigation_url);
 
   // Find a prerender host that is marked as reusable and under the
-  // same site as attributes.prerendering_url.
+  // same site as attributes.prerendering_url. With kPrerender2ScopedHostReuse,
+  // only embedder triggers may reuse a host, and it must be same-origin.
   std::unique_ptr<PrerenderHost> FindAndTakePrerenderHostToReuse(
       const PrerenderAttributes& attributes);
 
@@ -455,6 +482,12 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
   // of the registry) and results in UAF.
   std::vector<std::unique_ptr<PrerenderHost>> to_be_deleted_hosts_;
 
+  // Unstarted PrerenderNewTabHandles scheduled for asynchronous destruction.
+  // Owned here rather than passed to DeleteSoon() so `~PrerenderHostRegistry()`
+  // destroys them before BrowserContext teardown.
+  std::vector<std::unique_ptr<PrerenderNewTabHandle>>
+      to_be_deleted_new_tab_handles_;
+
   // The list of hosts which are scheduled to be deleted when
   // `DeletePendingDeletionHosts` is called. This list is for avoiding
   // the PrerenderHost being deleted prematurely before IPC calls are completed.
@@ -481,6 +514,9 @@ class CONTENT_EXPORT PrerenderHostRegistry : public WebContentsObserver,
   std::optional<base::MemoryConsumerRegistration> memory_consumer_registration_;
 
   bool is_starting_prerendering_ = false;
+
+  // True while a task posted by `StartPendingPrerenderingAsync()` is pending.
+  bool is_start_pending_prerendering_scheduled_ = false;
 
   base::ObserverList<Observer> observers_;
 

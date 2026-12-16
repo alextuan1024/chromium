@@ -34,6 +34,7 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/timer/elapsed_timer.h"
+#include "base/unguessable_token.h"
 #include "net/base/net_errors.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/single_request_url_loader_factory.h"
@@ -44,6 +45,7 @@
 #include "third_party/blink/renderer/core/css/css_identifier_value.h"
 #include "third_party/blink/renderer/core/css/css_property_value_set.h"
 #include "third_party/blink/renderer/core/css/css_value.h"
+#include "third_party/blink/renderer/core/css/properties/css_property.h"
 #include "third_party/blink/renderer/core/css_value_keywords.h"
 #include "third_party/blink/renderer/core/dom/cdata_section.h"
 #include "third_party/blink/renderer/core/dom/child_list_mutation_scope.h"
@@ -58,6 +60,8 @@
 #include "third_party/blink/renderer/core/editing/editing_utilities.h"
 #include "third_party/blink/renderer/core/editing/editor.h"
 #include "third_party/blink/renderer/core/editing/ephemeral_range.h"
+#include "third_party/blink/renderer/core/editing/iterators/text_iterator.h"
+#include "third_party/blink/renderer/core/editing/selection_template.h"
 #include "third_party/blink/renderer/core/editing/serializers/markup_accumulator.h"
 #include "third_party/blink/renderer/core/editing/serializers/styled_markup_serializer.h"
 #include "third_party/blink/renderer/core/editing/visible_selection.h"
@@ -530,7 +534,7 @@ DocumentFragment* CreateFragmentFromMarkupWithContext(
   tagged_markup.Append(markup.DeprecatedSubstring(fragment_end));
 
   DocumentFragment* tagged_fragment = CreateFragmentFromMarkup(
-      document, tagged_markup.ToString(), base_url, parser_content_policy);
+      document, tagged_markup.ReleaseString(), base_url, parser_content_policy);
 
   Comment* node_before_context = nullptr;
   Comment* node_after_context = nullptr;
@@ -619,12 +623,12 @@ static void FillContainerFromString(ContainerNode* paragraph,
 
     // there is a tab after every entry, except the last entry
     // (if the last character is a tab, the list gets an extra empty entry)
-    if (i + 1 != num_entries)
+    if (i + 1 != num_entries) {
       tab_text.Append('\t');
-    else if (!tab_text.empty())
+    } else if (!tab_text.empty()) {
       paragraph->AppendChild(
-          CreateTabSpanElement(document, tab_text.ToString()));
-
+          CreateTabSpanElement(document, tab_text.ReleaseString()));
+    }
     first = false;
   }
 }
@@ -697,9 +701,14 @@ DocumentFragment* CreateFragmentFromText(const EphemeralRange& context,
   // Break string into paragraphs. Extra line breaks turn into empty paragraphs.
   Element* block =
       EnclosingBlock(context.StartPosition().NodeAsRangeFirstNode());
+  // Cloning a table cell per line nests invalid markup inside the cell
+  // (https://crbug.com/41170588); use default paragraph elements instead.
   bool use_clones_of_enclosing_block =
       block && !IsA<HTMLBodyElement>(block) && !IsA<HTMLHtmlElement>(block) &&
-      block != RootEditableElementOf(context.StartPosition());
+      block != RootEditableElementOf(context.StartPosition()) &&
+      !(RuntimeEnabledFeatures::
+            PasteMultilineTextIntoTableCellAsBlocksEnabled() &&
+        IsA<HTMLTableCellElement>(block));
 
   // `list` will contain empty strings.
   Vector<StringView> list = StringView(string).Split('\n');
@@ -842,7 +851,6 @@ static Document* CreateStagingDocumentForMarkupSanitization(
 
   page->GetSettings().SetScriptEnabled(false);
   page->GetSettings().SetPluginsEnabled(false);
-  page->GetSettings().SetAcceleratedCompositingEnabled(false);
   page->GetSettings().SetParserScriptingFlagPolicy(
       ParserScriptingFlagPolicy::kEnabled);
 
@@ -864,6 +872,7 @@ static Document* CreateStagingDocumentForMarkupSanitization(
   frame->SetView(frame_view);
   // TODO(https://crbug.com/1355751) Initialize `storage_key`.
   frame->Init(/*opener=*/nullptr, DocumentToken(),
+              /*devtools_navigation_token=*/base::UnguessableToken::Create(),
               /*initiator_state_token=*/InitiatorStateToken(),
               /*policy_container=*/nullptr, StorageKey(),
               /*document_ukm_source_id=*/ukm::kInvalidSourceId,
@@ -1015,6 +1024,54 @@ String CreateStrictlyProcessedMarkupWithContext(
   }
   staging_document->GetPage()->WillBeDestroyed();
   return final_markup;
+}
+
+String ComputePlainTextForRenderingHolder(const Element& holder) {
+  const EphemeralRange range =
+      CreateVisibleSelection(
+          SelectionInDomTree::Builder().SelectAllChildren(holder).Build())
+          .ToNormalizedEphemeralRange();
+  const TextIteratorBehavior behavior = TextIteratorBehavior::Builder()
+                                            .SetEmitsOriginalText(true)
+                                            .SetIgnoresStyleVisibility(true)
+                                            .Build();
+  return PlainText(range, behavior);
+}
+
+String ComputePlainTextForRenderingInIsolatedDocument(
+    Document& document,
+    const DocumentFragment& fragment,
+    const Element& root_editable_element) {
+  if (!document.GetFrame()) {
+    return fragment.textContent(/*convert_brs_to_newlines=*/true);
+  }
+  Document* staging_document = CreateStagingDocumentForMarkupSanitization(
+      *document.GetFrame()->GetFrameScheduler()->GetAgentGroupScheduler());
+  auto* holder = MakeGarbageCollected<HTMLDivElement>(*staging_document);
+  if (const ComputedStyle* style = root_editable_element.GetComputedStyle()) {
+    for (CSSPropertyID property_id :
+         {CSSPropertyID::kWebkitUserModify, CSSPropertyID::kWhiteSpaceCollapse,
+          CSSPropertyID::kTextWrapMode}) {
+      if (const CSSValue* value =
+              CSSProperty::Get(property_id)
+                  .CSSValueFromComputedStyle(*style, /*layout_object=*/nullptr,
+                                             /*allow_visited_style=*/false,
+                                             CSSValuePhase::kComputedValue)) {
+        holder->SetInlineStyleProperty(property_id, *value);
+      }
+    }
+  }
+  if (Node* imported =
+          staging_document->importNode(const_cast<DocumentFragment*>(&fragment),
+                                       /*deep=*/true, IGNORE_EXCEPTION)) {
+    holder->AppendChild(imported);
+  }
+  staging_document->body()->AppendChild(holder);
+  staging_document->UpdateStyleAndLayout(DocumentUpdateReason::kEditing);
+
+  String text = ComputePlainTextForRenderingHolder(*holder);
+  staging_document->GetPage()->WillBeDestroyed();
+  return text;
 }
 
 DocumentFragment* CreateStrictlyProcessedFragmentFromMarkupWithContext(

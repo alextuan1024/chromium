@@ -5,7 +5,10 @@
 #include "components/password_manager/content/browser/content_password_manager_driver.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -14,14 +17,19 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/mock_callback.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "base/types/optional_ref.h"
 #include "components/autofill/content/common/mojom/autofill_agent.mojom.h"
 #include "components/autofill/core/browser/logging/stub_log_manager.h"
 #include "components/autofill/core/common/aliases.h"
+#include "components/autofill/core/common/password_form_fill_data.h"
 #include "components/autofill/core/common/signatures.h"
 #include "components/autofill/core/common/unique_ids.h"
 #include "components/password_manager/content/browser/form_meta_data.h"
+#include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/mock_password_form_cache.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_form_cache.h"
@@ -31,19 +39,28 @@
 #include "components/password_manager/core/browser/stub_password_manager_client.h"
 #include "components/safe_browsing/buildflags.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/ssl_status.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_renderer_host.h"
+#include "content/public/test/test_utils.h"
 #include "content/public/test/web_contents_tester.h"
 #include "content/test/test_render_frame_host.h"
 #include "mojo/public/cpp/bindings/associated_receiver.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "mojo/public/cpp/bindings/message.h"
+#include "mojo/public/cpp/system/functions.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/features.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 using autofill::ParsingResult;
 using autofill::PasswordFormFillData;
@@ -70,8 +87,14 @@ class MockPasswordManagerClient : public StubPasswordManagerClient {
       delete;
   ~MockPasswordManagerClient() override = default;
 
+  using StubPasswordManagerClient::IsFillingEnabled;
   MOCK_METHOD(autofill::LogManager*, GetCurrentLogManager, (), (override));
   MOCK_METHOD(PasswordManager*, GetPasswordManager, (), (const, override));
+  MOCK_METHOD(bool,
+              IsFillingEnabled,
+              (const url::Origin&, base::optional_ref<const GURL>),
+              (const, override));
+  MOCK_METHOD(url::Origin, GetLastCommittedOrigin, (), (const, override));
 #if BUILDFLAG(SAFE_BROWSING_DB_LOCAL)
   MOCK_METHOD(void,
               CheckSafeBrowsingReputation,
@@ -88,6 +111,15 @@ class FakePasswordAutofillAgent
         mojo::PendingAssociatedReceiver<autofill::mojom::PasswordAutofillAgent>(
             std::move(handle)));
   }
+
+  void FlushForTesting() {
+    ASSERT_TRUE(receiver_.is_bound());
+    receiver_.FlushForTesting();
+  }
+
+  bool is_bound() const { return receiver_.is_bound(); }
+
+  void ResetReceiverForTesting() { receiver_.reset(); }
 
   bool called_set_logging_state() { return called_set_logging_state_; }
 
@@ -298,6 +330,14 @@ MATCHER(WerePasswordsCleared, "Passwords not cleared") {
   return true;
 }
 
+void BindFakePasswordAutofillAgent(content::RenderFrameHost* rfh,
+                                   FakePasswordAutofillAgent& agent) {
+  rfh->GetRemoteAssociatedInterfaces()->OverrideBinderForTesting(
+      autofill::mojom::PasswordAutofillAgent::Name_,
+      base::BindRepeating(&FakePasswordAutofillAgent::BindPendingReceiver,
+                          base::Unretained(&agent)));
+}
+
 }  // namespace
 
 class ContentPasswordManagerDriverTest
@@ -308,17 +348,21 @@ class ContentPasswordManagerDriverTest
     content::RenderViewHostTestHarness::SetUp();
     ON_CALL(password_manager_client_, GetCurrentLogManager())
         .WillByDefault(Return(&log_manager_));
+    ON_CALL(password_manager_client_, IsFillingEnabled(_, _))
+        .WillByDefault(Return(true));
+    ON_CALL(password_manager_client_, GetLastCommittedOrigin())
+        .WillByDefault([this] { return main_rfh()->GetLastCommittedOrigin(); });
 
-    blink::AssociatedInterfaceProvider* remote_interfaces =
-        web_contents()->GetPrimaryMainFrame()->GetRemoteAssociatedInterfaces();
-    remote_interfaces->OverrideBinderForTesting(
-        autofill::mojom::PasswordAutofillAgent::Name_,
-        base::BindRepeating(&FakePasswordAutofillAgent::BindPendingReceiver,
-                            base::Unretained(&fake_agent_)));
-    remote_interfaces->OverrideBinderForTesting(
-        autofill::mojom::PasswordGenerationAgent::Name_,
-        base::BindRepeating(&FakePasswordGenerationAgent::BindPendingReceiver,
-                            base::Unretained(&fake_generation_agent_)));
+    BindFakePasswordAutofillAgent(web_contents()->GetPrimaryMainFrame(),
+                                  fake_agent_);
+    web_contents()
+        ->GetPrimaryMainFrame()
+        ->GetRemoteAssociatedInterfaces()
+        ->OverrideBinderForTesting(
+            autofill::mojom::PasswordGenerationAgent::Name_,
+            base::BindRepeating(
+                &FakePasswordGenerationAgent::BindPendingReceiver,
+                base::Unretained(&fake_generation_agent_)));
   }
 
   bool WasLoggingActivationMessageSent(bool* activation_flag) {
@@ -334,11 +378,76 @@ class ContentPasswordManagerDriverTest
     return true;
   }
 
+  // Appends a child iframe to `parent_rfh`, commits a navigation to `url` in
+  // it, and routes its `PasswordAutofillAgent` requests to `agent`.
+  content::RenderFrameHost* AppendChildFrame(
+      content::RenderFrameHost* parent_rfh,
+      const GURL& url,
+      FakePasswordAutofillAgent& agent,
+      bool credentialless = false) {
+    content::RenderFrameHostTester* tester =
+        content::RenderFrameHostTester::For(parent_rfh);
+    content::RenderFrameHost* child_rfh =
+        credentialless ? tester->AppendCredentiallessChild("credentialless")
+                       : tester->AppendChild("subframe");
+    auto navigation =
+        content::NavigationSimulator::CreateRendererInitiated(url, child_rfh);
+    navigation->Commit();
+    child_rfh = navigation->GetFinalRenderFrameHost();
+    BindFakePasswordAutofillAgent(child_rfh, agent);
+    return child_rfh;
+  }
+
+  // Navigates to `https://a.test/`, creates a driver bound to `agent`, and
+  // navigates cross-site to `https://b.test/` so the returned RFH enters
+  // BFCache and becomes inactive.
+  std::pair<content::RenderFrameHostWrapper,
+            std::unique_ptr<ContentPasswordManagerDriver>>
+  CreateBackForwardCachedDriver(FakePasswordAutofillAgent& agent) {
+    NavigateAndCommit(GURL("https://a.test/"));
+    content::RenderFrameHostWrapper old_rfh(main_rfh());
+    BindFakePasswordAutofillAgent(old_rfh.get(), agent);
+    auto driver = std::make_unique<ContentPasswordManagerDriver>(
+        old_rfh.get(), &password_manager_client_);
+
+    NavigateAndCommit(GURL("https://b.test/"));
+    EXPECT_TRUE(old_rfh);
+    EXPECT_EQ(old_rfh->GetLifecycleState(),
+              content::RenderFrameHost::LifecycleState::kInBackForwardCache);
+    EXPECT_FALSE(old_rfh->IsActive());
+    return {std::move(old_rfh), std::move(driver)};
+  }
+
  protected:
   NiceMock<MockLogManager> log_manager_;
   NiceMock<MockPasswordManagerClient> password_manager_client_;
   FakePasswordAutofillAgent fake_agent_;
   FakePasswordGenerationAgent fake_generation_agent_;
+};
+
+class ContentPasswordManagerDriverBackForwardCacheTest
+    : public ContentPasswordManagerDriverTest {
+ public:
+  ContentPasswordManagerDriverBackForwardCacheTest() {
+    scoped_feature_list_.InitWithFeaturesAndParameters(
+        content::GetDefaultEnabledBackForwardCacheFeaturesForTesting(),
+        content::GetDefaultDisabledBackForwardCacheFeaturesForTesting());
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+class ContentPasswordManagerDriverKillSwitchDisabledTest
+    : public ContentPasswordManagerDriverTest {
+ public:
+  ContentPasswordManagerDriverKillSwitchDisabledTest() {
+    scoped_feature_list_.InitAndDisableFeature(
+        features::kPasswordCheckFillingEnabledBeforeFill);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 TEST_P(ContentPasswordManagerDriverTest, SendLoggingStateInCtor) {
@@ -392,6 +501,98 @@ TEST_F(ContentPasswordManagerDriverTest, ClearPasswordsOnAutofill) {
 }
 
 TEST_F(ContentPasswordManagerDriverTest,
+       PropagateFillDataFiltersGroupedCredentialsForRenderer) {
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+
+  auto propagate_and_receive =
+      [&](const PasswordFormFillData& fill_data) -> PasswordFormFillData {
+    base::test::TestFuture<PasswordFormFillData> future;
+    EXPECT_CALL(fake_agent_, ApplyFillDataOnParsingCompletion)
+        .WillOnce(base::test::InvokeFuture(future));
+    driver.PropagateFillDataOnParsingCompletion(fill_data);
+    return future.Take();
+  };
+
+  auto make_base_fill_data = []() {
+    PasswordFormFillData fill_data;
+    fill_data.form_renderer_id = autofill::FormRendererId(42);
+    fill_data.url = GURL("https://site.example/login");
+    fill_data.username_element_renderer_id = autofill::FieldRendererId(10);
+    fill_data.password_element_renderer_id = autofill::FieldRendererId(20);
+    fill_data.wait_for_username = false;
+    return fill_data;
+  };
+
+  auto make_grouped_login = [](std::u16string username, std::string realm) {
+    autofill::PasswordAndMetadata login;
+    login.username_value = std::move(username);
+    login.password_value = u"grouped_password";
+    login.realm = std::move(realm);
+    login.is_grouped_affiliation = true;
+    return login;
+  };
+
+  // Case 1: Only grouped credentials exist. Even with
+  // `wait_for_username` == false, the renderer receives empty credentials,
+  // `wait_for_username` == true, and `has_omitted_credentials` == true while
+  // preserving form/field renderer IDs.
+  {
+    PasswordFormFillData fill_data = make_base_fill_data();
+    fill_data.preferred_login =
+        make_grouped_login(u"grouped_user", "https://grouped.example/");
+    fill_data.additional_logins.push_back(make_grouped_login(
+        u"grouped_user_2", "https://grouped-other.example/"));
+
+    PasswordFormFillData received_fill_data = propagate_and_receive(fill_data);
+
+    EXPECT_EQ(received_fill_data.preferred_login,
+              autofill::PasswordAndMetadata());
+    EXPECT_TRUE(received_fill_data.additional_logins.empty());
+    EXPECT_TRUE(received_fill_data.wait_for_username);
+    EXPECT_TRUE(received_fill_data.has_omitted_credentials);
+    EXPECT_EQ(received_fill_data.form_renderer_id,
+              autofill::FormRendererId(42));
+    EXPECT_EQ(received_fill_data.username_element_renderer_id,
+              autofill::FieldRendererId(10));
+    EXPECT_EQ(received_fill_data.password_element_renderer_id,
+              autofill::FieldRendererId(20));
+  }
+
+  // Case 2: Exact preferred login with PSL and grouped additional logins. Only
+  // the grouped additional login is omitted before crossing Mojo IPC.
+  {
+    PasswordFormFillData fill_data = make_base_fill_data();
+    fill_data.preferred_login.username_value = u"local_user@example.com";
+    fill_data.preferred_login.password_value = u"local_password";
+
+    autofill::PasswordAndMetadata psl_login;
+    psl_login.username_value = u"psl_user@example.com";
+    psl_login.password_value = u"psl_password";
+    psl_login.realm = "https://sub.site.example/";
+    fill_data.additional_logins.push_back(std::move(psl_login));
+    fill_data.additional_logins.push_back(
+        make_grouped_login(u"grouped_user", "https://grouped.example/"));
+
+    PasswordFormFillData received_fill_data = propagate_and_receive(fill_data);
+
+    EXPECT_FALSE(received_fill_data.wait_for_username);
+    EXPECT_TRUE(received_fill_data.has_omitted_credentials);
+    EXPECT_EQ(received_fill_data.preferred_login.username_value,
+              u"local_user@example.com");
+    EXPECT_EQ(received_fill_data.preferred_login.password_value,
+              u"local_password");
+    ASSERT_EQ(received_fill_data.additional_logins.size(), 1u);
+    EXPECT_EQ(received_fill_data.additional_logins[0].username_value,
+              u"psl_user@example.com");
+    EXPECT_EQ(received_fill_data.additional_logins[0].realm,
+              "https://sub.site.example/");
+    EXPECT_TRUE(received_fill_data.additional_logins[0].password_value.empty());
+    EXPECT_FALSE(
+        received_fill_data.additional_logins[0].is_grouped_affiliation);
+  }
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
        GeneratedPasswordIsSerializedToRenderer) {
   ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
   const PasswordString password(u"generated_password");
@@ -410,15 +611,21 @@ TEST_F(ContentPasswordManagerDriverTest,
 
 TEST_F(ContentPasswordManagerDriverTest,
        ChangePasswordFormPasswordsAreSerializedToRenderer) {
-  NavigateAndCommit(GURL("https://example.com"));
+  const GURL url("https://example.com");
+  NavigateAndCommit(url);
   ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
   const PasswordString old_password(u"old_password");
   const PasswordString new_password(u"new_password");
   const autofill::FieldRendererId old_password_id(1);
   const autofill::FieldRendererId new_password_id(2);
   const autofill::FieldRendererId confirmation_id(3);
+  base::HistogramTester histogram_tester;
   base::test::TestFuture<const std::optional<autofill::FormData>&> future;
 
+  EXPECT_CALL(
+      password_manager_client_,
+      IsFillingEnabled(url::Origin::Create(url), testing::Optional(url)))
+      .WillOnce(Return(true));
   EXPECT_CALL(fake_agent_, FillChangePasswordForm(
                                old_password_id, new_password_id,
                                confirmation_id, std::u16string(u"old_password"),
@@ -431,6 +638,468 @@ TEST_F(ContentPasswordManagerDriverTest,
   EXPECT_FALSE(future.Get());
   EXPECT_EQ(old_password, u"old_password");
   EXPECT_EQ(new_password, u"new_password");
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kAllowed, 1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       FillSuggestionPasswordIsSerializedToRenderer) {
+  NavigateAndCommit(GURL("https://example.com"));
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+  const PasswordString password(u"secret_password");
+  base::test::TestFuture<bool> suggestion_filled;
+
+  EXPECT_CALL(fake_agent_,
+              FillPasswordSuggestion(std::u16string(u"username"),
+                                     std::u16string(u"secret_password"), _))
+      .WillOnce(base::test::RunOnceCallback<2>(true));
+  driver.FillSuggestion(u"username", password, suggestion_filled.GetCallback());
+  EXPECT_TRUE(suggestion_filled.Get());
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       FillSuggestionByIdPasswordIsSerializedToRenderer) {
+  NavigateAndCommit(GURL("https://example.com"));
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+  const PasswordString password(u"secret_password");
+  const autofill::FieldRendererId username_id(1);
+  const autofill::FieldRendererId password_id(2);
+  base::test::TestFuture<void> suggestion_filled;
+
+  EXPECT_CALL(
+      fake_agent_,
+      FillPasswordSuggestionById(
+          username_id, password_id, std::u16string(u"username"),
+          std::u16string(u"secret_password"),
+          autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords))
+      .WillOnce([&suggestion_filled] { suggestion_filled.SetValue(); });
+  driver.FillSuggestionById(
+      username_id, password_id, u"username", password,
+      autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords);
+  ASSERT_TRUE(suggestion_filled.Wait());
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormNotSerializedWhenFillingDisabled) {
+  const GURL url("https://example.com");
+  NavigateAndCommit(url);
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+  const PasswordString old_password(u"old_password");
+  const PasswordString new_password(u"new_password");
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+
+  EXPECT_CALL(
+      password_manager_client_,
+      IsFillingEnabled(url::Origin::Create(url), testing::Optional(url)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(fake_agent_, FillChangePasswordForm).Times(0);
+
+  driver.FillChangePasswordForm(autofill::FieldRendererId(1),
+                                autofill::FieldRendererId(2),
+                                autofill::FieldRendererId(3), old_password,
+                                new_password, future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  // Flush Mojo so that a message sent in error would reach the fake agent.
+  fake_agent_.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kTargetFrameDisabled,
+      1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormSerializedInSubframeWhenBothFramesFillingEnabled) {
+  const GURL main_url("https://example.com");
+  const GURL subframe_url("https://accounts.example.com");
+  NavigateAndCommit(main_url);
+
+  FakePasswordAutofillAgent child_fake_agent;
+  content::RenderFrameHost* child_rfh =
+      AppendChildFrame(main_rfh(), subframe_url, child_fake_agent);
+
+  ContentPasswordManagerDriver driver(child_rfh, &password_manager_client_);
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(subframe_url),
+                               testing::Optional(subframe_url)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(main_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(child_fake_agent,
+              FillChangePasswordForm(
+                  autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+                  autofill::FieldRendererId(3), std::u16string(u"old_password"),
+                  std::u16string(u"new_password"), _))
+      .WillOnce(base::test::RunOnceCallback<5>(std::nullopt));
+
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kAllowed, 1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormNotSerializedInSubframeWhenMainFrameFillingDisabled) {
+  const GURL main_url("https://example.com");
+  const GURL subframe_url("https://accounts.example.com");
+  NavigateAndCommit(main_url);
+
+  FakePasswordAutofillAgent child_fake_agent;
+  content::RenderFrameHost* child_rfh =
+      AppendChildFrame(main_rfh(), subframe_url, child_fake_agent);
+
+  ContentPasswordManagerDriver driver(child_rfh, &password_manager_client_);
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(subframe_url),
+                               testing::Optional(subframe_url)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(main_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(child_fake_agent, FillChangePasswordForm).Times(0);
+
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  // Flush Mojo so that a message sent in error would reach the fake agent.
+  child_fake_agent.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kMainFrameDisabled,
+      1);
+}
+
+TEST_F(
+    ContentPasswordManagerDriverTest,
+    ChangePasswordFormNotSerializedWhenIntermediateCrossOriginAncestorDisabled) {
+  const GURL main_url("https://a.test");
+  const GURL middle_url("https://b.test");
+  const GURL leaf_url("https://c.test");
+  NavigateAndCommit(main_url);
+
+  FakePasswordAutofillAgent middle_fake_agent;
+  content::RenderFrameHost* middle_rfh =
+      AppendChildFrame(main_rfh(), middle_url, middle_fake_agent);
+  FakePasswordAutofillAgent leaf_fake_agent;
+  content::RenderFrameHost* leaf_rfh =
+      AppendChildFrame(middle_rfh, leaf_url, leaf_fake_agent);
+
+  ContentPasswordManagerDriver driver(leaf_rfh, &password_manager_client_);
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(leaf_url),
+                               testing::Optional(leaf_url)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(main_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(middle_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(leaf_fake_agent, FillChangePasswordForm).Times(0);
+
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  leaf_fake_agent.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::
+          kIntermediateAncestorDisabled,
+      1);
+}
+
+TEST_F(
+    ContentPasswordManagerDriverTest,
+    ChangePasswordFormNotSerializedWhenSameOriginLeafHasDisabledCrossOriginParent) {
+  const GURL main_url("https://a.test");
+  const GURL middle_url("https://b.test");
+  const GURL leaf_url("https://a.test/change");
+  NavigateAndCommit(main_url);
+
+  FakePasswordAutofillAgent middle_fake_agent;
+  content::RenderFrameHost* middle_rfh =
+      AppendChildFrame(main_rfh(), middle_url, middle_fake_agent);
+  FakePasswordAutofillAgent leaf_fake_agent;
+  content::RenderFrameHost* leaf_rfh =
+      AppendChildFrame(middle_rfh, leaf_url, leaf_fake_agent);
+
+  ContentPasswordManagerDriver driver(leaf_rfh, &password_manager_client_);
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(leaf_url),
+                               testing::Optional(leaf_url)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(middle_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(leaf_fake_agent, FillChangePasswordForm).Times(0);
+
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  leaf_fake_agent.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::
+          kIntermediateAncestorDisabled,
+      1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormSerializedWhenAllCrossOriginAncestorsEnabled) {
+  const GURL main_url("https://a.test");
+  const GURL middle_url("https://b.test");
+  const GURL leaf_url("https://c.test");
+  NavigateAndCommit(main_url);
+
+  FakePasswordAutofillAgent middle_fake_agent;
+  content::RenderFrameHost* middle_rfh =
+      AppendChildFrame(main_rfh(), middle_url, middle_fake_agent);
+  FakePasswordAutofillAgent leaf_fake_agent;
+  content::RenderFrameHost* leaf_rfh =
+      AppendChildFrame(middle_rfh, leaf_url, leaf_fake_agent);
+
+  ContentPasswordManagerDriver driver(leaf_rfh, &password_manager_client_);
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(leaf_url),
+                               testing::Optional(leaf_url)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(main_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(password_manager_client_,
+              IsFillingEnabled(url::Origin::Create(middle_url),
+                               testing::Eq(std::nullopt)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(leaf_fake_agent,
+              FillChangePasswordForm(
+                  autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+                  autofill::FieldRendererId(3), std::u16string(u"old_password"),
+                  std::u16string(u"new_password"), _))
+      .WillOnce(base::test::RunOnceCallback<5>(std::nullopt));
+
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kAllowed, 1);
+}
+
+TEST_F(ContentPasswordManagerDriverBackForwardCacheTest,
+       ChangePasswordFormNotSerializedWhenFrameInactive) {
+  FakePasswordAutofillAgent old_fake_agent;
+  auto [old_rfh, driver] = CreateBackForwardCachedDriver(old_fake_agent);
+  ASSERT_TRUE(old_rfh);
+  ASSERT_FALSE(old_rfh->IsActive());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(old_fake_agent, FillChangePasswordForm).Times(0);
+
+  driver->FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  // Flush Mojo so that a message sent in error would reach the fake agent.
+  old_fake_agent.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kFrameInactive, 1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormNotSerializedWhenFramePendingCommit) {
+  NavigateAndCommit(GURL("https://a.test/"));
+  auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://b.test/"), web_contents());
+  navigation->ReadyToCommit();
+  content::RenderFrameHost* pending_rfh = navigation->GetFinalRenderFrameHost();
+  ASSERT_EQ(pending_rfh->GetLifecycleState(),
+            content::RenderFrameHost::LifecycleState::kPendingCommit);
+  ASSERT_FALSE(pending_rfh->IsActive());
+
+  FakePasswordAutofillAgent pending_fake_agent;
+  BindFakePasswordAutofillAgent(pending_rfh, pending_fake_agent);
+  ContentPasswordManagerDriver driver(pending_rfh, &password_manager_client_);
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(pending_fake_agent, FillChangePasswordForm).Times(0);
+
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kFrameInactive, 1);
+}
+
+// The driver has no bound agent for frames that
+// `IsRenderFrameHostSupported()` rejects, such as credentialless iframes. The
+// callback must still run so that callers do not wait for a reply forever.
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormCallbackRunsForUnsupportedFrame) {
+  NavigateAndCommit(GURL("https://example.com"));
+  FakePasswordAutofillAgent credentialless_fake_agent;
+  content::RenderFrameHost* credentialless_rfh =
+      AppendChildFrame(main_rfh(), GURL("https://example.com/credentialless"),
+                       credentialless_fake_agent, /*credentialless=*/true);
+  ContentPasswordManagerDriver driver(credentialless_rfh,
+                                      &password_manager_client_);
+  ASSERT_FALSE(driver.IsRenderFrameHostSupported());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(credentialless_fake_agent, FillChangePasswordForm).Times(0);
+
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  // Flush Mojo so that a message sent in error would reach the fake agent.
+  credentialless_fake_agent.FlushForTesting();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kAgentUnavailable,
+      1);
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       ChangePasswordFormCallbackRunsWhenAgentDisconnected) {
+  NavigateAndCommit(GURL("https://example.com"));
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+  ASSERT_TRUE(base::test::RunUntil([&] { return fake_agent_.is_bound(); }));
+  fake_agent_.ResetReceiverForTesting();
+  // Wait for `driver`'s `PasswordAutofillAgent` remote to observe the
+  // disconnect before triggering `FillChangePasswordForm()`.
+  base::test::TestFuture<bool> disconnect_observed;
+  driver.CheckViewAreaVisible(autofill::FieldRendererId(1),
+                              mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                                  disconnect_observed.GetCallback(), false));
+  ASSERT_FALSE(disconnect_observed.Get());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(fake_agent_, FillChangePasswordForm).Times(0);
+
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm",
+      ContentPasswordManagerDriver::DriverFillCheckResult::kAgentUnavailable,
+      1);
+}
+
+TEST_F(ContentPasswordManagerDriverKillSwitchDisabledTest,
+       ChangePasswordFormSerializedWhenKillSwitchDisabled) {
+  const GURL url("https://example.com");
+  NavigateAndCommit(url);
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+  const PasswordString old_password(u"old_password");
+  const PasswordString new_password(u"new_password");
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(fake_agent_,
+              FillChangePasswordForm(
+                  autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+                  autofill::FieldRendererId(3), std::u16string(u"old_password"),
+                  std::u16string(u"new_password"), _))
+      .WillOnce(base::test::RunOnceCallback<5>(std::nullopt));
+
+  driver.FillChangePasswordForm(autofill::FieldRendererId(1),
+                                autofill::FieldRendererId(2),
+                                autofill::FieldRendererId(3), old_password,
+                                new_password, future.GetCallback());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectTotalCount(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm", 0);
+}
+
+// Running the callback for an unsupported frame does not depend on the kill
+// switch: with it disabled the driver still reports `std::nullopt` instead of
+// dropping the callback, and never consults `IsFillingEnabled()`.
+TEST_F(ContentPasswordManagerDriverKillSwitchDisabledTest,
+       ChangePasswordFormCallbackRunsForUnsupportedFrame) {
+  NavigateAndCommit(GURL("https://example.com"));
+  FakePasswordAutofillAgent credentialless_fake_agent;
+  content::RenderFrameHost* credentialless_rfh =
+      AppendChildFrame(main_rfh(), GURL("https://example.com/credentialless"),
+                       credentialless_fake_agent, /*credentialless=*/true);
+  ContentPasswordManagerDriver driver(credentialless_rfh,
+                                      &password_manager_client_);
+  ASSERT_FALSE(driver.IsRenderFrameHostSupported());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<const std::optional<autofill::FormData>&> future;
+  EXPECT_CALL(password_manager_client_, IsFillingEnabled).Times(0);
+  EXPECT_CALL(credentialless_fake_agent, FillChangePasswordForm).Times(0);
+
+  driver.FillChangePasswordForm(
+      autofill::FieldRendererId(1), autofill::FieldRendererId(2),
+      autofill::FieldRendererId(3), PasswordString(u"old_password"),
+      PasswordString(u"new_password"), future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  // Flush Mojo so that a message sent in error would reach the fake agent.
+  credentialless_fake_agent.FlushForTesting();
+  histogram_tester.ExpectTotalCount(
+      "PasswordManager.DriverFillCheckResult.FillChangePasswordForm", 0);
 }
 
 TEST_F(ContentPasswordManagerDriverTest, SetFrameAndFormMetaDataOfForm) {
@@ -671,6 +1340,31 @@ TEST_F(ContentPasswordManagerDriverTest, FillIntoFocusedField) {
       .WillOnce(base::test::RunClosure(run_loop.QuitClosure()));
   driver.FillIntoFocusedField(/*is_password=*/true, u"secret");
   run_loop.Run();
+}
+
+TEST_F(ContentPasswordManagerDriverTest,
+       BindPendingReceiverWhenAlreadyBoundReportsBadMessage) {
+  base::MockRepeatingCallback<void(const std::string&)> bad_message_callback;
+  mojo::ScopedDefaultProcessErrorHandlerForTesting error_handler(
+      bad_message_callback.Get());
+  // ReportBadMessage() requires an active MessageDispatchContext.
+  mojo::Message dummy_message(0, 0, 0, 0, nullptr);
+  mojo::internal::MessageDispatchContext context(&dummy_message);
+
+  EXPECT_CALL(bad_message_callback,
+              Run("PasswordManagerDriver is already bound."));
+
+  ContentPasswordManagerDriver driver(main_rfh(), &password_manager_client_);
+
+  mojo::AssociatedRemote<autofill::mojom::PasswordManagerDriver> remote1;
+  driver.BindPendingReceiver(remote1.BindNewEndpointAndPassDedicatedReceiver());
+
+  mojo::AssociatedRemote<autofill::mojom::PasswordManagerDriver> remote2;
+  driver.BindPendingReceiver(remote2.BindNewEndpointAndPassDedicatedReceiver());
+
+  base::RunLoop().RunUntilIdle();
+  EXPECT_TRUE(remote1.is_connected());
+  EXPECT_FALSE(remote2.is_connected());
 }
 
 }  // namespace password_manager

@@ -12,6 +12,7 @@
 #include "base/at_exit.h"
 #include "base/debug/invalid_access_win.h"
 #include "base/process/kill.h"
+#include "base/process/process_handle.h"
 #include "base/test/multiprocess_test.h"
 #include "base/test/test_timeouts.h"
 #include "base/threading/platform_thread.h"
@@ -29,6 +30,9 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include "base/base_paths.h"
+#include "base/files/file_path.h"
+#include "base/path_service.h"
 #include "base/win/base_win_buildflags.h"
 #include "base/win/windows_version.h"
 #endif
@@ -314,6 +318,27 @@ TEST_F(ProcessTest, WaitForExitOrEventWithEventSet) {
   EXPECT_EQ(kDummyExitCode, exit_code);
 
   process.Terminate(kDummyExitCode, false);
+}
+
+TEST_F(ProcessTest, GetProcessExecutablePath) {
+  FilePath exe;
+  ASSERT_TRUE(PathService::Get(FILE_EXE, &exe));
+  const FilePath path = GetProcessExecutablePath(GetCurrentProcessHandle());
+  ASSERT_FALSE(path.empty());
+  // Compare base names only, because the full paths can differ in 8.3 short
+  // names or substituted drives.
+  EXPECT_TRUE(FilePath::CompareEqualIgnoreCase(path.BaseName().value(),
+                                               exe.BaseName().value()));
+}
+
+TEST_F(ProcessTest, GetProcessExecutablePathPreservesQueryError) {
+  Process process = Process::OpenWithAccess(GetCurrentProcId(), SYNCHRONIZE);
+  ASSERT_TRUE(process.IsValid());
+  ::SetLastError(ERROR_SUCCESS);
+  const FilePath path = GetProcessExecutablePath(process.Handle());
+  const DWORD error = ::GetLastError();
+  EXPECT_TRUE(path.empty());
+  EXPECT_EQ(DWORD{ERROR_ACCESS_DENIED}, error);
 }
 #endif  // BUILDFLAG(IS_WIN)
 

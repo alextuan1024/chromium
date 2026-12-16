@@ -55,7 +55,7 @@ class SVGBoolean final : public SVGPropertyBase {
   void CalculateAnimatedValue(
       const SMILAnimationEffectParameters&,
       float percentage,
-      unsigned repeat_count,
+      wtf_size_t repeat_count,
       const SVGPropertyBase* from,
       const SVGPropertyBase* to,
       const SVGPropertyBase* to_at_end_of_duration_value,
@@ -65,6 +65,7 @@ class SVGBoolean final : public SVGPropertyBase {
 
   bool Value() const { return value_; }
   void SetValue(bool value) { value_ = value; }
+  void SetInitial() { value_ = false; }
 
   static AnimatedPropertyType ClassType() { return kAnimatedBoolean; }
   AnimatedPropertyType GetType() const override { return ClassType(); }

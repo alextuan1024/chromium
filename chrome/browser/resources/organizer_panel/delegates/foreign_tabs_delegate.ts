@@ -8,9 +8,9 @@ import type {TemplateResult} from '//resources/lit/v3_0/lit.rollup.js';
 
 import type {BrowserProxy, ForeignTab} from '../foreign_tabs.mojom-webui.js';
 import {browserProxyFactory} from '../foreign_tabs.mojom-webui.js';
-import type {OrganizerAction, OrganizerListSectionClient, OrganizerListSectionDelegate} from '../organizer_list_section_delegate.js';
+import type {OrganizerListSectionClient, OrganizerListSectionDelegate} from '../organizer_list_section_delegate.js';
 import type {OrganizerListSectionItem} from '../organizer_list_section_item.js';
-import {SectionId} from '../organizer_panel.mojom-webui.js';
+import {Action, SectionId} from '../organizer_panel.mojom-webui.js';
 
 import {getCompactZeroState, getHostnameOrUrl, getTabPrefixIcon} from './tab_delegate_utils.js';
 
@@ -42,17 +42,19 @@ export class ForeignTabsDelegate implements
 
     this.shouldHide_ = tabs.length === 0 && !canShowCrossDeviceSignInPromo;
 
-    return tabs.map(
-        tab => ({
-          title: [tab.title],
-          description: [
-            {text: tab.lastActiveElapsedText, matchable: false},
-            {text: tab.deviceName},
-          ],
-          extraSearchTerms: tab.url ? [getHostnameOrUrl(tab.url)] : undefined,
-          prefixIcon: getTabPrefixIcon(tab.url),
-          data: tab,
-        }));
+    return tabs.map(tab => {
+      return {
+        id: `${tab.sessionTag}#${tab.sessionTabId}`,
+        title: [tab.title],
+        description: [
+          {text: tab.lastActiveElapsedText, matchable: false},
+          {text: tab.deviceName},
+        ],
+        extraSearchTerms: tab.url ? [getHostnameOrUrl(tab.url)] : undefined,
+        prefixIcon: getTabPrefixIcon(tab.url),
+        data: tab,
+      };
+    });
   }
 
   getZeroState(): TemplateResult {
@@ -61,14 +63,15 @@ export class ForeignTabsDelegate implements
         this.onShowCrossDeviceSignInPromoClick_);
   }
 
-  onItemClick(item: OrganizerListSectionItem<ForeignTab>) {
+  onItemClick(item: OrganizerListSectionItem<ForeignTab>): Promise<void> {
     chrome.metricsPrivate.recordUserAction('OrganizerPanel.OpenCrossDeviceTab');
     const data = item.data;
     assert(data);
-    this.browserProxy_.handler.openTab(data.sessionTag, data.sessionTabId);
+    return this.browserProxy_.handler.openTab(
+        data.sessionTag, data.sessionTabId);
   }
 
-  getItemClickAction(): OrganizerAction {
-    return 'OpenCrossDeviceTab';
+  getItemClickAction(): Action {
+    return Action.kOpenCrossDeviceTab;
   }
 }

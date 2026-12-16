@@ -94,19 +94,19 @@ TEST_F(AwBrowserContextTest, SetAllowedPrerenderingCount) {
             kDefaultAllowedPrerenderingCount);
 
   // Set to 1.
-  context.SetAllowedPrerenderingCount(nullptr, 1);
+  context.SetAllowedPrerenderingCount(1);
   EXPECT_EQ(context.AllowedPrerenderingCount(), 1);
 
   // Set to 3 (max).
-  context.SetAllowedPrerenderingCount(nullptr, 3);
+  context.SetAllowedPrerenderingCount(3);
   EXPECT_EQ(context.AllowedPrerenderingCount(), kMaxAllowedPrerenderingCount);
 
   // Set to 4 (should be capped at 3).
-  context.SetAllowedPrerenderingCount(nullptr, 4);
+  context.SetAllowedPrerenderingCount(4);
   EXPECT_EQ(context.AllowedPrerenderingCount(), kMaxAllowedPrerenderingCount);
 
   // Clear the prerenders(should go back to default 2).
-  context.ClearAllowedPrerenderingCount(nullptr);
+  context.ClearAllowedPrerenderingCount();
   EXPECT_EQ(context.AllowedPrerenderingCount(),
             kDefaultAllowedPrerenderingCount);
 }
@@ -178,6 +178,29 @@ TEST_F(AwBrowserContextTest, CreateAwPrefetchManagerDurationHistogramRecorded) {
   // Wait until all pending tasks are processed before the browser context is
   // destroyed.
   task_environment_.RunUntilIdle();
+}
+
+TEST_F(AwBrowserContextTest, PersistTransportSecurityFlag) {
+  AwBrowserContext context(
+      AwBrowserContextStore::kDefaultContextName,
+      base::FilePath(AwBrowserContextStore::kDefaultContextPath),
+      /*is_default=*/true);
+
+  auto get_filename = [&](bool in_memory) {
+    network::mojom::NetworkContextParams params;
+    cert_verifier::mojom::CertVerifierCreationParams cert_params;
+    context.ConfigureNetworkContextParams(in_memory, base::FilePath(), &params,
+                                          &cert_params);
+    return params.file_paths->transport_security_persister_file_name;
+  };
+
+  EXPECT_FALSE(get_filename(/*in_memory=*/false).has_value());
+
+  base::test::ScopedFeatureList scoped_feature_list(
+      features::kWebViewPersistTransportSecurity);
+  EXPECT_EQ(get_filename(/*in_memory=*/false),
+            base::FilePath(FILE_PATH_LITERAL("TransportSecurity")));
+  EXPECT_FALSE(get_filename(/*in_memory=*/true).has_value());
 }
 
 }  // namespace android_webview

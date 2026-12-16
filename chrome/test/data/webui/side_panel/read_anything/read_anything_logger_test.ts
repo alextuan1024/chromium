@@ -5,7 +5,7 @@
 import 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 
 import type {ReadAnythingLogger} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
-import {LinkStatus, ReadAloudSettingsChange, ReadAnythingMathMlDistillationStatus, ReadAnythingSettingsAction, ReadAnythingSettingsChange, ReadAnythingVoiceType, SpeechControls, TimeFrom} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import {HighlightGranularity, LinkStatus, ReadAloudSettingsChange, ReadAnythingMathMlDistillationStatus, ReadAnythingSettingsAction, ReadAnythingSettingsChange, ReadAnythingVoiceType, ReadAnythingWebUiOwner, SpeechControls, TimeFrom} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import {assertEquals, assertGT, assertLE, assertNotEquals, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 
 import {createSpeechSynthesisVoice, setupTestEnvironment} from './common.js';
@@ -81,8 +81,8 @@ suite('Logger', () => {
   });
 
   test('highlight granularity change', () => {
-    logger.logHighlightGranularity(0);
-    logger.logHighlightGranularity(4);
+    logger.logHighlightGranularity(HighlightGranularity.kOn);
+    logger.logHighlightGranularity(HighlightGranularity.kSentence);
 
     assertEquals(2, metrics.getCallCount('recordHighlightGranularity'));
   });
@@ -169,14 +169,14 @@ suite('Logger', () => {
   });
 
   test('when hidden does not log new page', () => {
-    logger.setHidden(true);
+    visualBrowserProxy.setIsShown.callListeners(false);
     logger.logNewPage(false);
     logger.logNewPage(true);
 
     assertEquals(0, metrics.getCallCount('recordNewPage'));
     assertEquals(0, metrics.getCallCount('recordNewPageWithSpeech'));
 
-    logger.setHidden(false);
+    visualBrowserProxy.setIsShown.callListeners(true);
     logger.logNewPage(false);
     logger.logNewPage(true);
 
@@ -185,12 +185,12 @@ suite('Logger', () => {
   });
 
   test('when hidden does not log empty state', () => {
-    logger.setHidden(true);
+    visualBrowserProxy.setIsShown.callListeners(false);
     logger.logEmptyState();
 
     assertEquals(0, metrics.getCallCount('recordEmptyState'));
 
-    logger.setHidden(false);
+    visualBrowserProxy.setIsShown.callListeners(true);
     logger.logEmptyState();
 
     assertEquals(1, metrics.getCallCount('recordEmptyState'));
@@ -311,8 +311,8 @@ suite('Logger', () => {
         const startTime = Date.now();
 
         visualBrowserProxy.pdf = false;
-        visualBrowserProxy.activePresentationState =
-            visualBrowserProxy.inImmersiveOverlayPresentationState;
+        visualBrowserProxy.webUiOwner =
+            ReadAnythingWebUiOwner.kImmersiveOverlay;
         logger.logSpeechPlaySession(startTime, null);
         let args = await metrics.whenCalled('recordSpeechPlaybackLength');
         assertEquals(
@@ -320,8 +320,7 @@ suite('Logger', () => {
             args[0]);
 
         metrics.reset();
-        visualBrowserProxy.activePresentationState =
-            visualBrowserProxy.inSidePanelPresentationState;
+        visualBrowserProxy.webUiOwner = ReadAnythingWebUiOwner.kSidePanel;
         logger.logSpeechPlaySession(startTime, null);
         args = await metrics.whenCalled('recordSpeechPlaybackLength');
         assertEquals(
@@ -333,23 +332,23 @@ suite('Logger', () => {
         logger.logSpeechPlaySession(startTime, null);
         args = await metrics.whenCalled('recordSpeechPlaybackLength');
         assertEquals(
-            'Accessibility.ReadAnything.SpeechPlaybackSession.PDFInSidePanel',
+            'Accessibility.ReadAnything.SpeechPlaybackSession.PdfInSidePanel',
             args[0]);
 
         metrics.reset();
-        visualBrowserProxy.activePresentationState =
-            visualBrowserProxy.inImmersiveOverlayPresentationState;
+        visualBrowserProxy.webUiOwner =
+            ReadAnythingWebUiOwner.kImmersiveOverlay;
         logger.logSpeechPlaySession(startTime, null);
         args = await metrics.whenCalled('recordSpeechPlaybackLength');
         assertEquals(
-            'Accessibility.ReadAnything.SpeechPlaybackSession.PDFInFullPage',
+            'Accessibility.ReadAnything.SpeechPlaybackSession.PdfInFullPage',
             args[0]);
       });
 
   test('logSpeechPlaySession does not record with invalid page type', () => {
     const startTime = Date.now();
     visualBrowserProxy.pdf = false;
-    visualBrowserProxy.activePresentationState = 10000;
+    visualBrowserProxy.webUiOwner = null;
 
     logger.logSpeechPlaySession(startTime, null);
 
@@ -415,7 +414,7 @@ suite('Logger', () => {
     });
 
     test('when hidden does not log', () => {
-      logger.setHidden(true);
+      visualBrowserProxy.setIsShown.callListeners(false);
       container.appendChild(document.createElement('h1'));
       container.appendChild(document.createElement('p'));
       logger.logDistilledPageStructure(container);
@@ -651,9 +650,10 @@ suite('Logger', () => {
       assertTrue(!!pMetric);
       assertEquals(30, pMetric[1]);
 
-      const ratioMetric = countCalls.find(
-          args => args[0] ===
-              'Accessibility.ReadAnything.Pdf.HeadingToParagraphRatio');
+      const ratioMetric = countCalls.find(args => {
+        return args[0] ===
+            'Accessibility.ReadAnything.Pdf.HeadingToParagraphRatio';
+      });
       assertTrue(!!ratioMetric);
       assertNotEquals(0, ratioMetric[1]);
     });
@@ -672,9 +672,12 @@ suite('Logger', () => {
     logger.logDistilledPageStructure(container);
 
     const booleanMetrics1 = metrics.getArgs('recordBoolean');
-    const inReadingModeMetric1 = booleanMetrics1.find(
-        (args: [string, boolean]) => args[0] ===
-            'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsInReadingMode');
+    const inReadingModeMetric1 = booleanMetrics1.find((args: [
+                                                        string, boolean
+                                                      ]) => {
+      return args[0] ===
+          'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsInReadingMode';
+    });
     assertTrue(!!inReadingModeMetric1);
     assertEquals(false, inReadingModeMetric1[1]);
 
@@ -694,16 +697,20 @@ suite('Logger', () => {
 
     // Verify true because of 'the bottom line'
     const booleanMetrics2 = metrics.getArgs('recordBoolean');
-    const inReadingModeMetric2 = booleanMetrics2.find(
-        (args: [string, boolean]) => args[0] ===
-            'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsInReadingMode');
+    const inReadingModeMetric2 = booleanMetrics2.find((args: [
+                                                        string, boolean
+                                                      ]) => {
+      return args[0] ===
+          'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsInReadingMode';
+    });
     assertTrue(!!inReadingModeMetric2);
     assertEquals(true, inReadingModeMetric2[1]);
 
     // Verify OnPage is also logged
-    const onPageMetric = booleanMetrics2.find(
-        (args: [string, boolean]) => args[0] ===
-            'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsOnPage');
+    const onPageMetric = booleanMetrics2.find((args: [string, boolean]) => {
+      return args[0] ===
+          'Accessibility.ReadAnything.PageStructure.EnglishKeyPointsOnPage';
+    });
     assertTrue(!!onPageMetric);
     assertEquals(true, onPageMetric[1]);
   });

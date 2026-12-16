@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -490,8 +491,9 @@ void ManagedDisplayInfo::Copy(const ManagedDisplayInfo& native_info) {
 }
 
 void ManagedDisplayInfo::SetBounds(const gfx::Rect& new_bounds_in_native) {
-  CHECK_NE(new_bounds_in_native.width(), new_bounds_in_native.height(),
-           base::NotFatalUntil::M163);
+  // TODO(crbug.com/587702761): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_NE(new_bounds_in_native.width(), new_bounds_in_native.height());
 
   bounds_in_native_ = new_bounds_in_native;
   size_in_pixel_ = new_bounds_in_native.size();
@@ -543,9 +545,8 @@ void ManagedDisplayInfo::UpdateZoomFactorToMatchTargetDPI() {
     CHECK(std::is_sorted(avaialble_zoom_factors.begin(),
                          avaialble_zoom_factors.end()),
           base::NotFatalUntil::M163);
-    for (size_t i = 0; i < avaialble_zoom_factors.size() - 1; i++) {
-      const float left_bound = avaialble_zoom_factors[i];
-      const float right_bound = avaialble_zoom_factors[i + 1];
+    for (auto [left_bound, right_bound] :
+         std::views::pairwise(avaialble_zoom_factors)) {
       if (target_zoom_factor >= right_bound) {
         continue;
       }

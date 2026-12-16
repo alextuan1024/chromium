@@ -23,10 +23,24 @@ chromium-metrics-reviews@google.com.
 <histograms>
 
 <histogram name="DevTools.ActionTaken" enum="DevToolsAction"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>yangguo@google.com</owner>
   <owner>bmeurer@google.com</owner>
   <summary>Specified DevTools action has been taken.</summary>
+</histogram>
+
+<histogram name="DevTools.AiAssistance.OptIn" enum="DevToolsAiAssistanceOptIn"
+    expires_after="2027-11-01">
+  <owner>jacktfranklin@google.com</owner>
+  <owner>victorporof@google.com</owner>
+  <component>1633102</component>
+  <summary>
+    Records the UI path (Settings toggle vs. inline first-prompt consent dialog)
+    through which a user opts in to DevTools AI Assistance. Recorded each time a
+    user enables AI Assistance from a disabled state in Settings or by
+    confirming the first-prompt consent dialog. This is a strictly categorical
+    counter and logs no prompt text or inspected page identifiers.
+  </summary>
 </histogram>
 
 <histogram name="DevTools.AiClient.RequestResult{Surface}"
@@ -84,13 +98,16 @@ chromium-metrics-reviews@google.com.
     Recorded together with DevTools.BlockedByPolicy, i.e. each time the
     &quot;Your organization has blocked the use of DevTools on this page&quot;
     dialog is shown. The bucket is the specific check that blocked DevTools for
-    the tab: the DeveloperToolsAvailability policy being set to Disallowed, the
-    URL-based DeveloperToolsAvailabilityAllowlist/Blocklist policies, the tab
+    the tab or, for a blocked view-source load, for the page being viewed: the
+    DeveloperToolsAvailability policy being set to Disallowed, the URL-based
+    DeveloperToolsAvailabilityAllowlist/Blocklist policies, the context
     belonging to a restricted extension or web app while the policy has its
     default value, or the DevTools UI being unavailable for the profile. Blocks
     reported for a component extension or for the URL lists while the policy has
-    its default value are the ones to investigate when the volume rises. Desktop
-    only.
+    its default value are the ones to investigate when the volume rises. Before
+    M160, blocked view-source loads were often recorded as &quot;Not blocked
+    (unexpected)&quot;, because the reason was recomputed from the tab showing
+    the dialog instead of the page being viewed. Desktop only.
   </summary>
 </histogram>
 
@@ -103,7 +120,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="DevTools.CDPCommandFrom{ClientType}" enum="CDPCommands"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>wolfi@google.com</owner>
   <owner>danilsomsikov@google.com</owner>
   <owner>yangguo@google.com</owner>
@@ -279,16 +296,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="DevTools.ExtensionEvalTarget"
-    enum="DevToolsExtensionEvalTarget" expires_after="2026-12-16">
-  <owner>danilsomsikov@google.com</owner>
-  <owner>devtools-dev@chromium.org</owner>
-  <summary>
-    Tracks the target page type of chrome.devtools.inspectedWindow.eval calls.
-    Used to measure cross-extension debugging frequency for crbug.com/375959766.
-  </summary>
-</histogram>
-
 <histogram name="DevTools.Freestyler.EvalResponseSize" units="count"
     expires_after="2026-11-11">
   <owner>ergunsh@google.com</owner>
@@ -311,7 +318,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="DevTools.FrontendLocation" enum="DevToolsFrontendLocation"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>dsv@chromium.org</owner>
   <owner>chrome-devtools@google.com</owner>
   <summary>
@@ -477,7 +484,6 @@ chromium-metrics-reviews@google.com.
 <histogram name="DevTools.KeybindSetSettingChanged" enum="DevToolsKeybindSets"
     expires_after="M160">
   <owner>bmeurer@google.com</owner>
-  <owner>jalyn@microsoft.com</owner>
   <owner>leo.lee@microsoft.com</owner>
   <summary>
     Recorded when the user changes which keyboard shortcut presets they are
@@ -488,7 +494,6 @@ chromium-metrics-reviews@google.com.
 <histogram name="DevTools.KeyboardShortcutFired"
     enum="DevToolsKeyboardShortcutAction" expires_after="M160">
   <owner>bmeurer@google.com</owner>
-  <owner>jalyn@microsoft.com</owner>
   <owner>leo.lee@microsoft.com</owner>
   <summary>
     Recorded when a DevTools keyboard shortcut has been processed and
@@ -585,8 +590,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="DevTools.OpenedByAction" enum="DevToolsOpenedByAction"
-    expires_after="2027-01-18">
-  <owner>changhaohan@google.com</owner>
+    expires_after="2028-01-18">
+  <owner>dsv@chromium.org</owner>
   <owner>yangguo@google.com</owner>
   <owner>mathiasb@google.com</owner>
   <summary>
@@ -595,7 +600,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="DevTools.PanelShown" enum="DevToolsPanel"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>yangguo@google.com</owner>
   <owner>bmeurer@google.com</owner>
   <summary>Specified DevTools panel was shown.</summary>
@@ -727,7 +732,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="DevTools.VisualLogging.ProcessingTime" units="ms"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>danilsomsikov@google.com</owner>
   <owner>hablich@google.com</owner>
   <summary>

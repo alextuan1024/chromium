@@ -57,19 +57,23 @@ export class ThemesElement extends ThemesElementBase {
 
   static override get properties() {
     return {
+      hideHeading: {type: Boolean},
       selectedCollection: {type: Object},
       header_: {type: String},
-      imageErrorDetectionEnabled_: {type: Boolean},
       isRefreshToggleChecked_: {type: Boolean},
       theme_: {type: Object},
       themes_: {type: Array},
     };
   }
 
+  // Whether the side panel header shows the heading and the back button of
+  // this page instead. The heading is hidden, not removed, because
+  // `firstUpdated()` registers a help bubble on its back button.
+  accessor hideHeading: boolean = false;
   accessor selectedCollection: BackgroundCollection|null = null;
 
   protected accessor header_: string = '';
-  private accessor imageErrorDetectionEnabled_: boolean =
+  private readonly imageErrorDetectionEnabled_: boolean =
       loadTimeData.getBoolean('imageErrorDetectionEnabled');
   protected accessor isRefreshToggleChecked_: boolean = false;
   private accessor theme_: Theme|undefined;
@@ -111,7 +115,8 @@ export class ThemesElement extends ThemesElementBase {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.registerHelpBubble(
         CHROME_THEME_BACK_ELEMENT_ID, this.$.heading.getBackButton());
   }

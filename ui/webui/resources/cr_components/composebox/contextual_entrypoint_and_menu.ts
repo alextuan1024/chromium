@@ -70,7 +70,6 @@ export class ContextualEntrypointAndMenuElement extends
       searchboxLayoutMode: {type: String},
       disableAutoReposition: {type: Boolean},
       isSidePanel: {type: Boolean},
-      usePecApi: {type: Boolean},
       energyEffectAnimationEnabled: {type: Boolean, reflect: true},
       disableFallbackGlifAnimation: {type: Boolean},
       recentTabId: {type: Number},
@@ -80,7 +79,24 @@ export class ContextualEntrypointAndMenuElement extends
         type: Boolean,
         attribute: 'unbounded-menu-enabled',
       },
+      // Forwarded to the entrypoint button. Reflected so that hosts can style
+      // this element the same way they style a bare entrypoint button.
+      applyContextButtonBackground: {type: Boolean, reflect: true},
+      isOblongShape: {type: Boolean, reflect: true},
+      // Keeps the menu open when the window resizes, for hosts that resize
+      // their window to make room for the menu.
+      keepOpenOnResize: {type: Boolean},
       sharedTabs: {type: Array},
+      // Forwarded to the entrypoint button, for hosts that move focus
+      // virtually, e.g. with the arrow keys in the omnibox popup. Reflected so
+      // that hosts can style this element like a bare entrypoint button.
+      hasVirtualFocus: {type: Boolean, reflect: true},
+
+      // =========================================================================
+      // Protected properties
+      // =========================================================================
+      // Reflected so hosts can style the open state.
+      menuOpen_: {type: Boolean, reflect: true, attribute: 'menu-open'},
     };
   }
 
@@ -102,6 +118,11 @@ export class ContextualEntrypointAndMenuElement extends
   accessor recentTabId: number|null = null;
   accessor shareTabsFlyoutOpen: boolean = false;
   accessor unboundedMenuEnabled: boolean = false;
+  accessor applyContextButtonBackground: boolean = false;
+  accessor isOblongShape: boolean = false;
+  accessor hasVirtualFocus: boolean = false;
+  accessor keepOpenOnResize: boolean = false;
+  protected accessor menuOpen_: boolean = false;
   accessor tabSuggestionsState: TabSuggestionsState =
       TabSuggestionsState.NOT_STARTED;
   menuOpenDelayMs: number = 200;
@@ -111,7 +132,6 @@ export class ContextualEntrypointAndMenuElement extends
   accessor hasImageFiles: boolean = false;
   accessor searchboxLayoutMode: string = '';
   accessor disableAutoReposition: boolean = false;
-  accessor usePecApi: boolean = false;
   accessor energyEffectAnimationEnabled: boolean = false;
   accessor isSidePanel: boolean = false;
   accessor disableFallbackGlifAnimation: boolean = false;
@@ -122,6 +142,22 @@ export class ContextualEntrypointAndMenuElement extends
   openMenuForMultiSelection() {
     this.shouldOpenMenuForMultiSelection_ = true;
     this.requestUpdate();
+  }
+
+  /**
+   * Resolves to the `#entrypoint` button once this element and its button child
+   * have finished rendering, or null if no entrypoint is rendered. Use
+   * `getMenuAnchor()` when the caller only needs the already-rendered anchor
+   * synchronously.
+   */
+  async getEntrypoint(): Promise<HTMLElement|null> {
+    await this.updateComplete;
+    const {entrypointButton} = this.getEntrypointElements_();
+    if (!entrypointButton) {
+      return null;
+    }
+    await entrypointButton.updateComplete;
+    return this.getMenuAnchor();
   }
 
   private getEntrypointElements_(): EntrypointElements {
@@ -159,8 +195,8 @@ export class ContextualEntrypointAndMenuElement extends
       const {entrypointButton, entrypoint} = this.getEntrypointElements_();
       // Clear the flag if the entrypoint is fully or partially rendered, or if
       // inputState is truthy (valid) but the entrypoint is not rendered
-      // (ex: because `hasAllowedInputs()` returned false based on
-      // `usePecApi` or disabled inputs) to prevent a delayed pop open.
+      // (ex: because `hasAllowedInputs()` returned false due to disabled
+      // inputs) to prevent a delayed pop open.
       if (entrypoint || entrypointButton || this.inputState) {
         this.shouldOpenMenuForMultiSelection_ = false;
       }
@@ -178,14 +214,51 @@ export class ContextualEntrypointAndMenuElement extends
   }
 
   closeMenu() {
+    if (this.openTimeoutId_ !== null) {
+      window.clearTimeout(this.openTimeoutId_);
+      this.openTimeoutId_ = null;
+      this.onMenuClose_();
+    }
+    const wasMenuOpen = this.$.menu.open;
     this.$.menu.close();
+    if (!wasMenuOpen && this.menuOpen_) {
+      this.onMenuClose_();
+    }
+  }
+
+  /** Opens the menu as if the entrypoint button was clicked. */
+  openMenu() {
+    this.onContextMenuEntrypointClick_();
+  }
+
+  /** The label screen readers narrate for the entrypoint button. */
+  getA11yLabel(): string {
+    return this.getMenuAnchor()?.getAttribute('aria-label') || '';
+  }
+
+  /**
+   * Synchronously returns the `#entrypoint` button the menu is anchored to, or
+   * null if not rendered yet. Prefer `getEntrypoint()` when awaiting initial
+   * render.
+   */
+  getMenuAnchor(): HTMLElement|null {
+    return this.getEntrypointElements_().entrypoint || null;
+  }
+
+  /**
+   * Re-runs the menu placement against the current viewport, e.g. after the
+   * host grew the viewport to make room for the menu.
+   */
+  repositionMenu() {
+    const anchor = this.getMenuAnchor();
+    if (!anchor || !this.$.menu.open) {
+      return;
+    }
+    this.$.menu.reposition(anchor);
   }
 
   protected onMenuClose_() {
-    const {entrypointButton} = this.getEntrypointElements_();
-    if (entrypointButton) {
-      entrypointButton.classList.remove('menu-open');
-    }
+    this.menuOpen_ = false;
     this.fire('context-menu-closed');
   }
 
@@ -214,12 +287,18 @@ export class ContextualEntrypointAndMenuElement extends
   private async showMenuAtEntrypoint_() {
     const {entrypointButton, entrypoint} = this.getEntrypointElements_();
     if (entrypointButton && entrypoint) {
-      entrypointButton.classList.add('menu-open');
+      // Set before the menu renders, so the button shows its open state
+      // while the menu opens.
+      this.menuOpen_ = true;
       await this.updateComplete;
       await this.$.menu.updateComplete;
       if (!this.$.menu.open) {
         this.$.menu.showAt(entrypoint);
-        this.fire('context-menu-opened');
+        if (this.$.menu.open || this.unboundedMenuEnabled) {
+          this.fire('context-menu-opened');
+        } else {
+          this.menuOpen_ = false;
+        }
       }
     }
   }

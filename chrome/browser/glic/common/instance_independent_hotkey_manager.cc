@@ -13,11 +13,13 @@
 #include "chrome/browser/background/glic/glic_launcher_configuration.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/glic/common/application_hotkey_delegate.h"
+#include "chrome/browser/glic/glic_enums.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/public/glic_feature.h"
 #include "chrome/browser/glic/public/glic_invoke_options.h"
+#include "chrome/browser/glic/public/glic_provider_metrics.h"
 #include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
 #include "chrome/browser/glic/widget/browser_conditions.h"
@@ -25,8 +27,10 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "components/prefs/pref_service.h"
+#include "ui/base/accelerators/accelerator.h"
 
 #if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/background/glic/glic_background_mode_manager.h"
 #include "chrome/browser/glic/glic_selection_observer.h"
 #include "chrome/browser/glic/public/glic_side_panel_coordinator.h"
 #include "chrome/browser/glic/selection/selection_overlay.mojom.h"
@@ -50,6 +54,15 @@ namespace {
 bool SupportsOsEntryPoints(Profile* profile) {
   return GetGlicProviderSpec(profile).SupportsFeature(
       GlicFeature::kOsEntryPoints);
+}
+
+// Whether instance-independent hotkeys can be registered for `profile` once
+// Glic is enabled and consented: always for providers without OS-level entry
+// points, otherwise only with local hotkey scope or the launcher icon on.
+bool IsHotkeyRegistrationAllowed(Profile* profile) {
+  return !SupportsOsEntryPoints(profile) ||
+         base::FeatureList::IsEnabled(features::kGlicHotkeyLocalScope) ||
+         GlicLauncherConfiguration::IsLauncherIconEnabled();
 }
 
 // Whether `profile`'s panel toggle hotkey is scoped globally, i.e. registered
@@ -84,6 +97,21 @@ BrowserWindowInterface* GetLastActiveBrowser(Profile* profile) {
   return collection ? collection->GetLastActiveBrowser() : nullptr;
 }
 #endif
+
+void MaybeMigrateLegacyLauncherPref([[maybe_unused]] PrefService& local_state) {
+#if BUILDFLAG(IS_ANDROID)
+  // TODO(b/531824318): Remove after 2027-11 once Android users have migrated
+  // from `kGlicLauncherEnabled` to `kGlicLauncherHotkey`. Note `HasPrefPath`
+  // checks whether a non-default store (e.g. `USER_STORE`) holds a value,
+  // regardless of whether that value matches the `false` default.
+  if (local_state.HasPrefPath(prefs::kGlicLauncherEnabled)) {
+    if (!local_state.GetBoolean(prefs::kGlicLauncherEnabled)) {
+      local_state.SetString(prefs::kGlicLauncherHotkey, "");
+    }
+    local_state.ClearPref(prefs::kGlicLauncherEnabled);
+  }
+#endif
+}
 }  // namespace
 
 InstanceIndependentHotkeyManager::InstanceIndependentHotkeyManager(
@@ -93,6 +121,7 @@ InstanceIndependentHotkeyManager::InstanceIndependentHotkeyManager(
     : coordinator_(coordinator), profile_(profile) {
   // g_browser_process->local_state() can be null in some test environments.
   if (PrefService* local_state = g_browser_process->local_state()) {
+    MaybeMigrateLegacyLauncherPref(*local_state);
     pref_registrar_.Init(local_state);
     pref_registrar_.Add(
         prefs::kGlicLauncherEnabled,
@@ -126,12 +155,25 @@ bool InstanceIndependentHotkeyManager::IsGlobalHotkeySupported() {
 #endif
 }
 
+// static
+ui::Accelerator InstanceIndependentHotkeyManager::GetActiveToggleHotkey(
+    Profile* profile) {
+  if (!IsHotkeyRegistrationAllowed(profile) ||
+      !GlicEnabling::IsEnabledAndConsentForProfile(profile)) {
+    return ui::Accelerator();
+  }
+#if !BUILDFLAG(IS_ANDROID)
+  if (IsPanelToggleHotkeyGlobal(profile)) {
+    GlicBackgroundModeManager* manager =
+        GlicBackgroundModeManager::GetInstance();
+    return manager ? manager->GetHotkeyToShow() : ui::Accelerator();
+  }
+#endif
+  return GlicLauncherConfiguration::GetToggleHotkey();
+}
+
 void InstanceIndependentHotkeyManager::UpdateHotkeyRegistration() {
-  const bool registration_allowed =
-      !SupportsOsEntryPoints(profile_) ||
-      base::FeatureList::IsEnabled(features::kGlicHotkeyLocalScope) ||
-      GlicLauncherConfiguration::IsLauncherIconEnabled();
-  if (registration_allowed &&
+  if (IsHotkeyRegistrationAllowed(profile_) &&
       GlicEnabling::IsEnabledAndConsentForProfile(profile_)) {
     if (!hotkey_manager_) {
       std::vector<LocalHotkeyManager::Command> supported_commands = {
@@ -207,6 +249,17 @@ void InstanceIndependentHotkeyManager::RequestCaptureRegion() {
 
 bool InstanceIndependentHotkeyManager::AcceleratorPressed(
     LocalHotkeyManager::Command command) {
+  ui::Accelerator accelerator;
+  if (command == LocalHotkeyManager::Command::kPanelToggle &&
+      g_browser_process && g_browser_process->local_state()) {
+    accelerator = LocalHotkeyManager::GetConfigurableAccelerator(command);
+  }
+  return AcceleratorPressed(command, accelerator);
+}
+
+bool InstanceIndependentHotkeyManager::AcceleratorPressed(
+    LocalHotkeyManager::Command command,
+    const ui::Accelerator& accelerator) {
   switch (command) {
     case LocalHotkeyManager::Command::kPanelToggle: {
       // If the hotkey is scoped globally, let this local manager pass through
@@ -221,6 +274,15 @@ bool InstanceIndependentHotkeyManager::AcceleratorPressed(
       coordinator_->Toggle(GetActiveGlicEligibleBrowser(profile_),
                            /*prevent_close=*/false,
                            mojom::InvocationSource::kOsHotkey);
+      if (!accelerator.IsEmpty()) {
+        const ui::Accelerator default_hotkey =
+            LocalHotkeyManager::GetDefaultAccelerator(
+                LocalHotkeyManager::Command::kPanelToggle);
+        GlicMetricReporter(profile_).RecordEnumeration(
+            "Usage.Hotkey", accelerator == default_hotkey
+                                ? HotkeyUsage::kDefault
+                                : HotkeyUsage::kCustom);
+      }
       return true;
     }
 #if !BUILDFLAG(IS_ANDROID)

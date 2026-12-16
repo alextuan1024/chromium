@@ -734,9 +734,7 @@ public class AccessibilityStateTest {
     @Test
     public void testIsSamsungTalkBackEnabled_false() {
         AccessibilityServiceInfo googleTalkBack =
-                new BuilderForTests()
-                        .setId(AccessibilityState.KNOWN_SCREEN_READER_SERVICE_IDS)
-                        .build();
+                new BuilderForTests().setId(AccessibilityState.GOOGLE_TALKBACK_SERVICE_ID).build();
         startTestWithService(googleTalkBack);
 
         mDelegate.updateAccessibilityServices();
@@ -857,6 +855,39 @@ public class AccessibilityStateTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         Assert.assertFalse(AccessibilityState.isSamsungTalkBackEnabled());
+    }
+
+    @Config(sdk = Build.VERSION_CODES.S)
+    @Test
+    public void testPrefersBoldText_normalization() {
+        // Fresh delegate with no initializeOnStartup() or updateAccessibilityServices():
+        // prefersBoldText() reads live from Configuration.
+        AccessibilityState.setDelegateForTesting(null);
+        Configuration config = mContext.getResources().getConfiguration();
+
+        config.fontWeightAdjustment = 0;
+        assertThat(AccessibilityState.prefersBoldText()).isFalse();
+
+        config.fontWeightAdjustment = -100;
+        assertThat(AccessibilityState.prefersBoldText()).isFalse();
+
+        config.fontWeightAdjustment = 1;
+        assertThat(AccessibilityState.prefersBoldText()).isTrue();
+
+        config.fontWeightAdjustment = 300;
+        assertThat(AccessibilityState.prefersBoldText()).isTrue();
+
+        config.fontWeightAdjustment = Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED;
+        assertThat(AccessibilityState.prefersBoldText()).isFalse();
+
+        config.fontWeightAdjustment = 400;
+        assertThat(AccessibilityState.prefersBoldText()).isTrue();
+    }
+
+    @Config(sdk = Build.VERSION_CODES.R)
+    @Test
+    public void testPrefersBoldText_preAndroidS() {
+        assertThat(AccessibilityState.prefersBoldText()).isFalse();
     }
 
     private void startTestWithService(AccessibilityServiceInfo newService) {

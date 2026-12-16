@@ -20,6 +20,7 @@
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "base/test/scoped_feature_list.h"
+#import "base/test/test_future.h"
 #import "components/captive_portal/core/captive_portal_detector.h"
 #import "components/content_settings/core/browser/host_content_settings_map.h"
 #import "components/enterprise/net/core/enterprise_proxy_error_data.h"
@@ -37,6 +38,9 @@
 #import "components/search_engines/template_url_service.h"
 #import "components/security_interstitials/core/unsafe_resource.h"
 #import "components/strings/grit/components_strings.h"
+#import "components/supervised_user/core/browser/supervised_user_url_filtering_service.h"
+#import "components/supervised_user/core/browser/supervised_user_utils.h"
+#import "components/supervised_user/core/common/features.h"
 #import "components/sync/base/features.h"
 #import "components/universal_optout/features.h"
 #import "components/universal_optout/prefs.h"
@@ -46,16 +50,21 @@
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error_service_factory_ios.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_service_factory_ios.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_control_state.h"
 #import "ios/chrome/browser/reading_list/model/reading_list_model_factory.h"
 #import "ios/chrome/browser/reading_list/model/reading_list_test_utils.h"
-#import "ios/chrome/browser/safe_browsing/model/client_side_detection/client_side_detection_java_script_feature.h"
 #import "ios/chrome/browser/safe_browsing/model/safe_browsing_blocking_page.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
+#import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
+#import "ios/chrome/browser/shared/public/commands/parent_access_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/features/system_flags.h"
 #import "ios/chrome/browser/ssl/model/captive_portal_tab_helper.h"
+#import "ios/chrome/browser/supervised_user/model/supervised_user_error.h"
+#import "ios/chrome/browser/supervised_user/model/supervised_user_error_container.h"
 #import "ios/chrome/browser/sync/model/tab_context_decryption_token_java_script_feature.h"
 #import "ios/chrome/browser/web/model/error_page_util.h"
 #import "ios/chrome/browser/web_extension/model/extension_service.h"
@@ -92,7 +101,9 @@
 #import "testing/gtest_mac.h"
 #import "testing/platform_test.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
+#import "third_party/ocmock/gtest_support.h"
 #import "ui/base/l10n/l10n_util.h"
+#import "url/gurl.h"
 
 using base::test::ios::kWaitForActionTimeout;
 using base::test::ios::WaitUntilConditionOrTimeout;
@@ -111,7 +122,7 @@ const char kExampleSearchEngineTemplateURL[] =
     "https://www.exampleSE.com/search?q={searchTerms}";
 const char kExampleSearchEngineSearchURL[] =
     "https://www.exampleSE.com/search?q=test";
-const char kExampleSearcheEngineRootURL[] = "https://www.exampleSE.com/";
+const char kExampleSearchEngineRootURL[] = "https://www.exampleSE.com/";
 const char kNonDSEURL[] = "https://www.example.com/";
 
 // Error used to test PrepareErrorPage method.
@@ -131,6 +142,69 @@ constexpr char kEnterpriseProxyUrl[] = "https://proxy.example.com/";
 // Any code works, as `PrepareErrorPage()` only looks at the domain of the
 // enterprise proxy error.
 constexpr NSInteger kEnterpriseProxyErrorCode = 1;
+
+// Creates a `FakeWebState` associated with `profile` and attaches the tab
+// helpers required for supervised user interstitial error pages.
+std::unique_ptr<web::FakeWebState> CreateSupervisedUserWebState(
+    ProfileIOS* profile) {
+  auto web_state = std::make_unique<web::FakeWebState>();
+  web_state->SetBrowserState(profile);
+  SupervisedUserErrorContainer::CreateForWebState(web_state.get());
+  security_interstitials::IOSBlockingPageTabHelper::CreateForWebState(
+      web_state.get());
+  return web_state;
+}
+
+// Populates `web_state`'s `SupervisedUserErrorContainer` with a blocked
+// main-frame filtering result for `url`.
+void SetBlockedMainFrameErrorInfo(web::WebState* web_state, const GURL& url) {
+  supervised_user::WebFilteringResult result = {
+      .url = url,
+      .behavior = supervised_user::FilteringBehavior::kBlock,
+      .reason = supervised_user::FilteringBehaviorReason::DEFAULT,
+  };
+  SupervisedUserErrorContainer::FromWebState(web_state)
+      ->SetSupervisedUserErrorInfo(
+          std::make_unique<
+              SupervisedUserErrorContainer::SupervisedUserErrorInfo>(result));
+}
+
+// Calls `ChromeWebClient::PrepareErrorPage()` on `web_state` for a supervised
+// user interstitial error at `url` and returns the generated HTML.
+NSString* PrepareSupervisedUserErrorPageForWebState(web::WebState* web_state,
+                                                    const GURL& url,
+                                                    int64_t navigation_id = 0) {
+  ChromeWebClient web_client;
+  NSError* error =
+      [NSError errorWithDomain:kSupervisedUserInterstitialErrorDomain
+                          code:kSupervisedUserInterstitialErrorCode
+                      userInfo:nil];
+  base::test::TestFuture<NSString*> future;
+  web_client.PrepareErrorPage(web_state, url, error, /*is_post=*/false,
+                              /*is_off_the_record=*/false,
+                              /*info=*/std::nullopt, navigation_id,
+                              future.GetCallback());
+  return future.Get();
+}
+
+// Prepares a supervised user interstitial error page for `profile` with an
+// optional `parent_access_handler`, returning the generated HTML after tearing
+// down the temporary `WebState` so teardown calls on `parent_access_handler`
+// complete before `EXPECT_OCMOCK_VERIFY`.
+NSString* PrepareSupervisedUserErrorPage(
+    ProfileIOS* profile,
+    id<ParentAccessCommands> parent_access_handler) {
+  std::unique_ptr<web::FakeWebState> web_state =
+      CreateSupervisedUserWebState(profile);
+  if (parent_access_handler) {
+    SupervisedUserErrorContainer::FromWebState(web_state.get())
+        ->SetParentAccessBottomSheetHandler(parent_access_handler);
+  }
+  const GURL blocked_url(kTestUrl);
+  SetBlockedMainFrameErrorInfo(web_state.get(), blocked_url);
+  return PrepareSupervisedUserErrorPageForWebState(web_state.get(),
+                                                   blocked_url);
+}
 
 }  // namespace
 
@@ -152,6 +226,31 @@ class ChromeWebClientTest : public PlatformTest {
   ~ChromeWebClientTest() override = default;
 
   ProfileIOS* profile() { return profile_.get(); }
+
+  // Sets `prefs::kAllowDinosaurEasterEgg` to `enabled`, calls
+  // `PrepareErrorPage()` for a generic net error and verifies the returned
+  // page matches `GetErrorPage()` for the same dinosaur easter egg state.
+  void VerifyPrepareErrorPageForDinoEasterEgg(bool enabled) {
+    profile()->GetPrefs()->SetBoolean(prefs::kAllowDinosaurEasterEgg, enabled);
+    ChromeWebClient web_client;
+    NSError* error = CreateTestError();
+    base::test::TestFuture<NSString*> future;
+    web::FakeWebState web_state;
+    web_state.SetBrowserState(profile());
+    web_client.PrepareErrorPage(&web_state, GURL(kTestUrl), error,
+                                /*is_post=*/false,
+                                /*is_off_the_record=*/false,
+                                /*info=*/std::nullopt,
+                                /*navigation_id=*/0, future.GetCallback());
+    NSString* page = future.Get();
+    EXPECT_NSEQ(GetErrorPage(GURL(kTestUrl), error, /*is_post=*/false,
+                             /*is_off_the_record=*/false,
+                             /*is_dino_easter_egg_enabled=*/enabled),
+                page);
+    const bool has_disabled_message = [page
+        containsString:l10n_util::GetNSString(IDS_ERRORPAGE_FUN_DISABLED)];
+    EXPECT_EQ(!enabled, has_disabled_message);
+  }
 
  protected:
   web::WebTaskEnvironment environment_{
@@ -214,6 +313,7 @@ TEST_F(ChromeWebClientTest, PrepareErrorPageNonPostNonOtr) {
         page = error_html;
       });
   web::FakeWebState web_state;
+  web_state.SetBrowserState(profile());
   web_client.PrepareErrorPage(&web_state, GURL(kTestUrl), error,
                               /*is_post=*/false,
                               /*is_off_the_record=*/false,
@@ -224,7 +324,8 @@ TEST_F(ChromeWebClientTest, PrepareErrorPageNonPostNonOtr) {
     return callback_called;
   }));
   EXPECT_NSEQ(GetErrorPage(GURL(kTestUrl), error, /*is_post=*/false,
-                           /*is_off_the_record=*/false),
+                           /*is_off_the_record=*/false,
+                           /*is_dino_easter_egg_enabled=*/true),
               page);
 }
 
@@ -240,6 +341,7 @@ TEST_F(ChromeWebClientTest, PrepareErrorPagePostNonOtr) {
         page = error_html;
       });
   web::FakeWebState web_state;
+  web_state.SetBrowserState(profile());
   web_client.PrepareErrorPage(&web_state, GURL(kTestUrl), error,
                               /*is_post=*/true,
                               /*is_off_the_record=*/false,
@@ -250,7 +352,8 @@ TEST_F(ChromeWebClientTest, PrepareErrorPagePostNonOtr) {
     return callback_called;
   }));
   EXPECT_NSEQ(GetErrorPage(GURL(kTestUrl), error, /*is_post=*/true,
-                           /*is_off_the_record=*/false),
+                           /*is_off_the_record=*/false,
+                           /*is_dino_easter_egg_enabled=*/true),
               page);
 }
 
@@ -266,6 +369,7 @@ TEST_F(ChromeWebClientTest, PrepareErrorPageNonPostOtr) {
         page = error_html;
       });
   web::FakeWebState web_state;
+  web_state.SetBrowserState(profile());
   web_client.PrepareErrorPage(&web_state, GURL(kTestUrl), error,
                               /*is_post=*/false,
                               /*is_off_the_record=*/true,
@@ -276,7 +380,8 @@ TEST_F(ChromeWebClientTest, PrepareErrorPageNonPostOtr) {
     return callback_called;
   }));
   EXPECT_NSEQ(GetErrorPage(GURL(kTestUrl), error, /*is_post=*/false,
-                           /*is_off_the_record=*/true),
+                           /*is_off_the_record=*/true,
+                           /*is_dino_easter_egg_enabled=*/true),
               page);
 }
 
@@ -292,6 +397,7 @@ TEST_F(ChromeWebClientTest, PrepareErrorPagePostOtr) {
         page = error_html;
       });
   web::FakeWebState web_state;
+  web_state.SetBrowserState(profile());
   web_client.PrepareErrorPage(&web_state, GURL(kTestUrl), error,
                               /*is_post=*/true,
                               /*is_off_the_record=*/true,
@@ -302,8 +408,19 @@ TEST_F(ChromeWebClientTest, PrepareErrorPagePostOtr) {
     return callback_called;
   }));
   EXPECT_NSEQ(GetErrorPage(GURL(kTestUrl), error, /*is_post=*/true,
-                           /*is_off_the_record=*/true),
+                           /*is_off_the_record=*/true,
+                           /*is_dino_easter_egg_enabled=*/true),
               page);
+}
+
+// Tests `PrepareErrorPage()` when dinosaur easter egg is disabled via pref.
+TEST_F(ChromeWebClientTest, PrepareErrorPageWithDinoDisabled) {
+  VerifyPrepareErrorPageForDinoEasterEgg(/*enabled=*/false);
+}
+
+// Tests `PrepareErrorPage()` when dinosaur easter egg is enabled via pref.
+TEST_F(ChromeWebClientTest, PrepareErrorPageWithDinoEnabled) {
+  VerifyPrepareErrorPageForDinoEasterEgg(/*enabled=*/true);
 }
 
 // Tests PrepareErrorPage with SSLInfo, which results in an SSL committed
@@ -646,6 +763,70 @@ TEST_F(ChromeWebClientTest, PrepareErrorPageForHttpsOnlyModeError) {
       << base::SysNSStringToUTF8(page);
 }
 
+// Tests `PrepareErrorPage()` for a supervised user error without a
+// `ParentAccessCommands` handler disables local web approvals.
+TEST_F(ChromeWebClientTest,
+       PrepareErrorPageForSupervisedUserErrorWithoutHandler) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(supervised_user::kLocalWebApprovals);
+
+  NSString* page = PrepareSupervisedUserErrorPage(profile(), nil);
+  ASSERT_TRUE(page);
+  EXPECT_TRUE([page containsString:@"\"isLocalWebApprovalsEnabled\":false"]);
+}
+
+// Tests `PrepareErrorPage()` for a supervised user error with a
+// `ParentAccessCommands` handler enables local web approvals.
+TEST_F(ChromeWebClientTest, PrepareErrorPageForSupervisedUserErrorWithHandler) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(supervised_user::kLocalWebApprovals);
+
+  id mock_parent_access_handler =
+      OCMStrictProtocolMock(@protocol(ParentAccessCommands));
+  OCMExpect([mock_parent_access_handler hideParentAccessBottomSheet]);
+
+  NSString* page =
+      PrepareSupervisedUserErrorPage(profile(), mock_parent_access_handler);
+  ASSERT_TRUE(page);
+  EXPECT_TRUE([page containsString:@"\"isLocalWebApprovalsEnabled\":true"]);
+  EXPECT_OCMOCK_VERIFY(mock_parent_access_handler);
+}
+
+// Tests that `PrepareErrorPage()` returns `nil` without crashing when no
+// supervised user error info is stored.
+TEST_F(ChromeWebClientTest,
+       PrepareErrorPageForSupervisedUserErrorWithoutPendingErrorInfo) {
+  std::unique_ptr<web::FakeWebState> web_state =
+      CreateSupervisedUserWebState(profile());
+  EXPECT_NSEQ(PrepareSupervisedUserErrorPageForWebState(web_state.get(),
+                                                        GURL(kTestUrl)),
+              nil);
+}
+
+// Tests that `PrepareErrorPage()` reads supervised user error info
+// non-destructively so a subsequent lookup still renders the error page.
+TEST_F(ChromeWebClientTest,
+       PrepareErrorPageForSupervisedUserErrorPreservesErrorInfo) {
+  std::unique_ptr<web::FakeWebState> web_state =
+      CreateSupervisedUserWebState(profile());
+  const GURL blocked_url(kTestUrl);
+  SetBlockedMainFrameErrorInfo(web_state.get(), blocked_url);
+
+  for (int64_t navigation_id : {1, 2}) {
+    NSString* page = PrepareSupervisedUserErrorPageForWebState(
+        web_state.get(), blocked_url, navigation_id);
+    ASSERT_TRUE(page);
+    EXPECT_TRUE([page containsString:@"\"isMainFrame\":true"]);
+  }
+
+  SupervisedUserErrorContainer* container =
+      SupervisedUserErrorContainer::FromWebState(web_state.get());
+  ASSERT_TRUE(container);
+  ASSERT_TRUE(container->supervised_user_error_info());
+  EXPECT_EQ(container->supervised_user_error_info()->filtering_result().url,
+            blocked_url);
+}
+
 // Fixture with the enterprise proxy services that the enterprise proxy error
 // page needs.
 class ChromeWebClientEnterpriseProxyTest : public PlatformTest {
@@ -785,28 +966,6 @@ TEST_F(ChromeWebClientTest, IsPointingToSameDocumentEmpty) {
   GURL online_url = GURL("http://chromium.org/foo");
 
   EXPECT_FALSE(web_client.IsPointingToSameDocument(GURL(), online_url));
-}
-
-// Tests that GetJavaScriptFeatures includes or excludes
-// ClientSideDetectionJavaScriptFeature based on the feature flag.
-TEST_F(ChromeWebClientTest, GetJavaScriptFeatures_ClientSideDetection) {
-  ChromeWebClient web_client;
-  {
-    base::test::ScopedFeatureList scoped_feature_list;
-    scoped_feature_list.InitAndEnableFeature(
-        safe_browsing::kClientSideDetectionEnabledIos);
-    auto features = web_client.GetJavaScriptFeatures(profile());
-    EXPECT_TRUE(std::ranges::contains(
-        features, ClientSideDetectionJavaScriptFeature::GetInstance()));
-  }
-  {
-    base::test::ScopedFeatureList scoped_feature_list;
-    scoped_feature_list.InitAndDisableFeature(
-        safe_browsing::kClientSideDetectionEnabledIos);
-    auto features = web_client.GetJavaScriptFeatures(profile());
-    EXPECT_FALSE(std::ranges::contains(
-        features, ClientSideDetectionJavaScriptFeature::GetInstance()));
-  }
 }
 
 // Tests that GetJavaScriptFeatures includes AimCobrowseJavaScriptFeature when
@@ -958,14 +1117,19 @@ TEST_F(ChromeWebClientTest, GetExtensionController) API_AVAILABLE(ios(18.4)) {
             web_client.GetExtensionController(profile_with_service.get()));
 }
 
-// Test that `ShouldBlockUniversalLinksForURL` returns true for URLs matching
+// Tests that `ShouldBlockUniversalLinksForURL` returns true for URLs matching
 // the Default Search Engine's domain or host and false otherwise.
 TEST_F(ChromeWebClientTest, ShouldBlockUniversalLinksForURL) {
   ChromeWebClient web_client;
+  web::FakeWebState web_state;
 
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
       nullptr, GURL(kGoogleSearchURL)));
-  EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(profile(), GURL()));
+  EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
+      &web_state, GURL(kGoogleSearchURL)));
+
+  web_state.SetBrowserState(profile());
+  EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(&web_state, GURL()));
 
   TemplateURLService* template_url_service =
       ios::TemplateURLServiceFactory::GetForProfile(profile());
@@ -982,21 +1146,21 @@ TEST_F(ChromeWebClientTest, ShouldBlockUniversalLinksForURL) {
   template_url_service->SetUserSelectedDefaultSearchProvider(google_url);
 
   EXPECT_TRUE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleSearchURL)));
-  EXPECT_TRUE(web_client.ShouldBlockUniversalLinksForURL(profile(),
+      &web_state, GURL(kGoogleSearchURL)));
+  EXPECT_TRUE(web_client.ShouldBlockUniversalLinksForURL(&web_state,
                                                          GURL(kGoogleRootURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleMapsSubdomainURL)));
+      &web_state, GURL(kGoogleMapsSubdomainURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleMapsPathURL)));
+      &web_state, GURL(kGoogleMapsPathURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleDriveURL)));
+      &web_state, GURL(kGoogleDriveURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleDocsURL)));
+      &web_state, GURL(kGoogleDocsURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kExampleSearchEngineSearchURL)));
+      &web_state, GURL(kExampleSearchEngineSearchURL)));
   EXPECT_FALSE(
-      web_client.ShouldBlockUniversalLinksForURL(profile(), GURL(kNonDSEURL)));
+      web_client.ShouldBlockUniversalLinksForURL(&web_state, GURL(kNonDSEURL)));
 
   TemplateURLData example_search_engine_data;
   example_search_engine_data.SetShortName(u"ExampleSearchEngine");
@@ -1009,39 +1173,61 @@ TEST_F(ChromeWebClientTest, ShouldBlockUniversalLinksForURL) {
       example_search_engine_url);
 
   EXPECT_TRUE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kExampleSearchEngineSearchURL)));
+      &web_state, GURL(kExampleSearchEngineSearchURL)));
   EXPECT_TRUE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kExampleSearcheEngineRootURL)));
+      &web_state, GURL(kExampleSearchEngineRootURL)));
   EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
-      profile(), GURL(kGoogleSearchURL)));
+      &web_state, GURL(kGoogleSearchURL)));
 }
 
-// Tests that GetExtensionController returns the controller from
-// ExtensionService when kUniversalOptOutExtensionSilent is enabled.
-TEST_F(ChromeWebClientTest, GetExtensionControllerSilentFlag)
-API_AVAILABLE(ios(18.4)) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeature(
-      universal_optout::features::kUniversalOptOutExtensionSilent);
-
+// Tests that `ShouldBlockUniversalLinksForURL` blocks Universal Links for
+// HTTP(S) URLs only on tabs actively controlled by the actor.
+TEST_F(ChromeWebClientTest,
+       ShouldBlockUniversalLinksForURLWhenActorControlled) {
   ChromeWebClient web_client;
-  TestProfileIOS::Builder builder;
-  builder.AddTestingFactory(
-      ExtensionServiceFactory::GetInstance(),
-      base::BindOnce([](ProfileIOS& profile) {
-        auto service = std::make_unique<ExtensionServiceImpl>(
-            CHECK_DEREF(profile.GetPrefs()),
-            web::ExtensionController::Create());
-        service->Initialize(web::UniversalOptOutState::kNotEligible);
-        return service;
-      }));
-  auto profile_with_service = std::move(builder).Build();
-  ExtensionService* service =
-      ExtensionServiceFactory::GetForProfile(profile_with_service.get());
-  ASSERT_TRUE(service);
-  EXPECT_NE(nullptr, service->GetExtensionController());
-  EXPECT_EQ(service->GetExtensionController(),
-            web_client.GetExtensionController(profile_with_service.get()));
+  web::FakeWebState actor_web_state;
+  actor_web_state.SetBrowserState(profile());
+  ActorTabHelper::CreateForWebState(&actor_web_state);
+  ActorTabHelper* actor_tab_helper =
+      ActorTabHelper::FromWebState(&actor_web_state);
+  ASSERT_NE(nullptr, actor_tab_helper);
+
+  web::FakeWebState other_web_state;
+  other_web_state.SetBrowserState(profile());
+  ActorTabHelper::CreateForWebState(&other_web_state);
+
+  const GURL target_url("https://www.linkedin.com/in/example");
+
+  EXPECT_FALSE(
+      web_client.ShouldBlockUniversalLinksForURL(&actor_web_state, target_url));
+  EXPECT_FALSE(
+      web_client.ShouldBlockUniversalLinksForURL(&other_web_state, target_url));
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  EXPECT_TRUE(
+      web_client.ShouldBlockUniversalLinksForURL(&actor_web_state, target_url));
+  // Non-HTTP(S) schemes are handled outside Universal Links.
+  EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(
+      &actor_web_state, GURL("linkedin://profile/example")));
+  // Unrelated tabs are unaffected.
+  EXPECT_FALSE(
+      web_client.ShouldBlockUniversalLinksForURL(&other_web_state, target_url));
+
+  // Pausing (user takeover) and stopping restore normal Universal Links.
+  actor_tab_helper->SetControlState(actor::ActorControlState::kUserControlled);
+  EXPECT_FALSE(
+      web_client.ShouldBlockUniversalLinksForURL(&actor_web_state, target_url));
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kInactive);
+  EXPECT_FALSE(
+      web_client.ShouldBlockUniversalLinksForURL(&actor_web_state, target_url));
+
+  // Unrealized WebStates safely fall through without crashing or blocking.
+  web::FakeWebState unrealized_web_state;
+  unrealized_web_state.SetBrowserState(profile());
+  unrealized_web_state.SetIsRealized(false);
+  EXPECT_FALSE(web_client.ShouldBlockUniversalLinksForURL(&unrealized_web_state,
+                                                          target_url));
 }
 
 // Tests that `GetJavaScriptFeatures` includes or excludes

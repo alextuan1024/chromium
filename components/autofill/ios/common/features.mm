@@ -11,6 +11,9 @@ BASE_FEATURE(kAutofillAllowDefaultPreventedSubmission,
              base::FEATURE_ENABLED_BY_DEFAULT);
 // LINT.ThenChange(/components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_allow_default_prevented_submission)
 
+BASE_FEATURE(kAutofillClearLastInteractedFormInAllFramesIos,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 // LINT.IfChange(autofill_count_form_submission_in_renderer)
 BASE_FEATURE(kAutofillCountFormSubmissionInRenderer,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -50,7 +53,30 @@ BASE_FEATURE(kAutofillReportFormSubmissionErrors,
              base::FEATURE_DISABLED_BY_DEFAULT);
 // LINT.ThenChange(/components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_report_form_submission_errors)
 
+// LINT.IfChange(autofill_report_hidden_forms_ios)
+BASE_FEATURE(kAutofillReportHiddenFormsIos, base::FEATURE_ENABLED_BY_DEFAULT);
+// LINT.ThenChange(//components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_report_hidden_forms_ios)
+
+// LINT.IfChange(autofill_scope_form_activity_to_focused_field_ios)
+BASE_FEATURE(kAutofillScopeFormActivityToFocusedFieldIos,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+// LINT.ThenChange(//components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_scope_form_activity_to_focused_field_ios)
+
 BASE_FEATURE(kAutofillStickyInfobarIos, base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kAutofillSubmissionDetectionFormSnapshotIos,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kAutofillSubmissionDetectionHiddenFormsIos,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// LINT.IfChange(autofill_submission_detection_iframes_ios)
+BASE_FEATURE(kAutofillSubmissionDetectionIframesIos,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+// LINT.ThenChange(//components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_submission_detection_iframes_ios)
+
+BASE_FEATURE(kAutofillSubmissionDetectionNavigationIos,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kAutofillSuggestionPipelineIOS, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -71,11 +97,24 @@ BASE_FEATURE(kAutofillSupportContentEditableIos,
              base::FEATURE_DISABLED_BY_DEFAULT);
 // LINT.ThenChange(//components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_support_content_editable_ios)
 
+// The Wallet private passes integration is only launched outside these
+// countries.
+// LINT.IfChange(WalletUnsupportedCountries)
+#define WALLET_UNSUPPORTED_COUNTRIES                                          \
+  "ao", "at", "au", "be", "bg", "br", "ca", "ch", "cy", "cz", "de", "dk",     \
+      "dz", "ee", "es", "fi", "fr", "gb", "gr", "hr", "hu", "id", "ie", "in", \
+      "is", "it", "jp", "kr", "li", "lt", "lu", "lv", "md", "mk", "ml", "mt", \
+      "nl", "no", "om", "pl", "pt", "ro", "se", "si", "sk", "th"
+// LINT.ThenChange(
+//     //components/autofill/core/common/autofill_features.cc:WalletUnsupportedCountries,
+//     //components/sync/base/features.cc:WalletUnsupportedCountries
+// )
 // LINT.IfChange(autofill_support_date_input)
 BASE_FEATURE_WITH_COUNTRY_RESTRICTIONS(kAutofillSupportDateInput,
-                                       base::FEATURE_ENABLED_FOR_COUNTRIES,
-                                       "us");
+                                       base::FEATURE_DISABLED_FOR_COUNTRIES,
+                                       WALLET_UNSUPPORTED_COUNTRIES);
 // LINT.ThenChange(//components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_support_date_input)
+#undef WALLET_UNSUPPORTED_COUNTRIES
 
 BASE_FEATURE(kAutofillThrottleDocumentFormScanIos,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -87,13 +126,11 @@ extern const base::FeatureParam<int> kAutofillDocumentFormScanPeriodMs = {
 BASE_FEATURE(kAutofillThrottleDocumentFormScanForceFirstScanIos,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-// LINT.IfChange(autofill_track_password_fields_ios)
-BASE_FEATURE(kAutofillTrackPasswordFieldsIos, base::FEATURE_ENABLED_BY_DEFAULT);
-// LINT.ThenChange(/components/autofill/ios/form_util/resources/autofill_form_features.ts:autofill_track_password_fields_ios)
-
 BASE_FEATURE(kAutofillThrottleFilteredDocumentFormScanIos,
              base::FEATURE_DISABLED_BY_DEFAULT);
 // Minimal period of time between the filtered document form scanning batches.
 extern const base::FeatureParam<int> kAutofillFilteredDocumentFormScanPeriodMs =
     {&kAutofillThrottleFilteredDocumentFormScanIos,
      /*name=*/"period-ms", /*default_value=*/250};
+
+BASE_FEATURE(kAutofillUseInputEventManager, base::FEATURE_DISABLED_BY_DEFAULT);

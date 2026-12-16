@@ -201,6 +201,10 @@ PERFETTO_DEFINE_CATEGORIES_IN_NAMESPACE_WITH_ATTRS(
       "etc."),
     perfetto::Category("offline_pages"),
     perfetto::Category("omnibox"),
+    perfetto::Category("on_device_translation").SetDescription(
+        "Events of the Translator API: availability and translator creation "
+        "in the browser, and the TranslateKit library and model loads in the "
+        "on-device translation service."),
     perfetto::Category("oobe"),
     perfetto::Category("openscreen"),
 
@@ -422,6 +426,9 @@ PERFETTO_DEFINE_CATEGORIES_IN_NAMESPACE_WITH_ATTRS(
     perfetto::Category(TRACE_DISABLED_BY_DEFAULT("network")).SetTags("slow"),
     perfetto::Category(TRACE_DISABLED_BY_DEFAULT("paint-worklet"))
         .SetTags("slow"),
+    perfetto::Category(TRACE_DISABLED_BY_DEFAULT("partition_alloc"))
+        .SetTags("slow")
+        .SetDescription("PartitionAlloc scheduler-loop quarantine events."),
     perfetto::Category(TRACE_DISABLED_BY_DEFAULT("power"))
         .SetTags("slow"),
     perfetto::Category(TRACE_DISABLED_BY_DEFAULT("system_metrics"))

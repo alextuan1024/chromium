@@ -24,7 +24,7 @@ class OutlierDetector {
  public:
   OutlierDetector();
   OutlierDetector(const OutlierDetector&) = delete;
-  const OutlierDetector& operator=(const OutlierDetector&) = delete;
+  OutlierDetector& operator=(const OutlierDetector&) = delete;
   ~OutlierDetector();
 
   // Incorporates |sample| into mean and standard deviation.
@@ -58,7 +58,7 @@ class BinaryDataHistogram {
  public:
   BinaryDataHistogram();
   BinaryDataHistogram(const BinaryDataHistogram&) = delete;
-  const BinaryDataHistogram& operator=(const BinaryDataHistogram&) = delete;
+  BinaryDataHistogram& operator=(const BinaryDataHistogram&) = delete;
   ~BinaryDataHistogram();
 
   // Attempts to compute the histogram, returns true iff successful.
@@ -73,7 +73,7 @@ class BinaryDataHistogram {
   double Distance(const BinaryDataHistogram& other) const;
 
  private:
-  enum { kNumBins = 1 << (sizeof(uint16_t) * 8) };
+  static constexpr size_t kNumBins = 1 << (sizeof(uint16_t) * 8);
   static_assert(kNumBins == 65536, "Incorrect constant computation.");
 
   // Size, in bytes, of the data over which the histogram was computed.

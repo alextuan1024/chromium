@@ -8,14 +8,18 @@
 #include <d3d9.h>
 #include <dxva2api.h>
 
+#include "base/check_op.h"
 #include "base/feature_list.h"
+#include "base/functional/function_ref.h"
 #include "media/base/media_log.h"
 #include "media/base/media_switches.h"
 #include "media/base/video_codecs.h"
 #include "media/base/win/mf_helpers.h"
 #include "media/gpu/windows/av1_guids.h"
+#include "media/gpu/windows/d3d12_helpers.h"
 #include "media/gpu/windows/d3d_status.h"
 #include "media/gpu/windows/supported_profile_helpers.h"
+#include "media/media_buildflags.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gl/direct_composition_support.h"
 
@@ -62,55 +66,56 @@ GUID GetD3D11DecoderGUID(const VideoCodecProfile& profile,
   }
 }
 
-}  // namespace
-
-D3DDecoderConfigurator::D3DDecoderConfigurator(
-    DXGI_FORMAT decoder_output_dxgifmt,
-    GUID decoder_guid,
-    gfx::Size coded_size,
-    bool supports_swap_chain)
-    : dxgi_format_(decoder_output_dxgifmt),
-      decoder_guid_(decoder_guid),
-      supports_swap_chain_(supports_swap_chain) {
-  SetUpD3D11DecoderDescriptor(coded_size);
-  SetUpD3D11TextureDescriptor();
-}
-
-// static
-std::unique_ptr<D3DDecoderConfigurator> D3DDecoderConfigurator::Create(
-    const gpu::GpuPreferences& gpu_preferences,
-    const gpu::GpuDriverBugWorkarounds& workarounds,
-    const VideoDecoderConfig& config,
-    uint8_t bit_depth,
-    VideoChromaSampling chroma_sampling,
-    MediaLog* media_log,
-    ComD3D11Device device) {
-  // Whether the decode swap chain is supported on this device. Note that the
-  // shared handle decision is not known here; decoder swap chains do not
-  // support shared resources (https://crbug.com/911847), so shared handle
-  // textures take precedence in CreateD3D11OutputTexture() when it is set.
-  const bool supports_nv12_decode_swap_chain =
-      gl::DirectCompositionDecodeSwapChainSupported();
-
-  DXGI_FORMAT decoder_dxgi_format =
-      GetOutputDXGIFormat(bit_depth, chroma_sampling);
-  if (decoder_dxgi_format == DXGI_FORMAT_UNKNOWN) {
+// Returns the default output format for `bit_depth` and `chroma_sampling`, or
+// DXGI_FORMAT_UNKNOWN if they are unsupported.
+DXGI_FORMAT GetDefaultOutputFormat(uint8_t bit_depth,
+                                   VideoChromaSampling chroma_sampling,
+                                   MediaLog* media_log) {
+  const DXGI_FORMAT format = GetOutputDXGIFormat(bit_depth, chroma_sampling);
+  if (format == DXGI_FORMAT_UNKNOWN) {
     MEDIA_LOG(WARNING, media_log)
         << "D3DVideoDecoder does not support bit depth "
         << base::strict_cast<int>(bit_depth)
         << " with chroma subsampling format "
         << VideoChromaSamplingToString(chroma_sampling);
-    return nullptr;
+  }
+  return format;
+}
+
+// Returns the output format for `decoder_guid`, starting from
+// `decoder_dxgi_format` (which must not be DXGI_FORMAT_UNKNOWN), or
+// DXGI_FORMAT_UNKNOWN if `decoder_guid` is unsupported. `get_vendor_id` is
+// only called when the GPU vendor affects the output format.
+DXGI_FORMAT GetDecoderOutputFormat(const VideoDecoderConfig& config,
+                                   uint8_t bit_depth,
+                                   VideoChromaSampling chroma_sampling,
+                                   DXGI_FORMAT decoder_dxgi_format,
+                                   const GUID& decoder_guid,
+                                   base::FunctionRef<UINT()> get_vendor_id,
+                                   MediaLog* media_log) {
+  CHECK_NE(decoder_dxgi_format, DXGI_FORMAT_UNKNOWN);
+  if (decoder_guid == GUID()) {
+    if (config.profile() == HEVCPROFILE_REXT) {
+      MEDIA_LOG(INFO, media_log)
+          << "D3DVideoDecoder does not support HEVC range extension "
+          << config.codec() << " with chroma subsampling format "
+          << VideoChromaSamplingToString(chroma_sampling) << " and bit depth "
+          << base::strict_cast<int>(bit_depth);
+    } else {
+      MEDIA_LOG(INFO, media_log)
+          << "D3DVideoDecoder does not support codec " << config.codec();
+    }
+    return DXGI_FORMAT_UNKNOWN;
   }
 
-  GUID decoder_guid =
-      GetD3D11DecoderGUID(config.profile(), bit_depth, chroma_sampling, device);
+  // Note that D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN12 and
+  // D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE1 have the same GUID values as
+  // DXVA_ModeHEVC_VLD_Main12 and DXVA_ModeAV1_VLD_Profile1 respectively, so
+  // the following assignments work for D3D11 and D3D12.
 #if BUILDFLAG(ENABLE_HEVC_PARSER_AND_HW_DECODER)
   if (decoder_guid == DXVA_ModeHEVC_VLD_Main12) {
     constexpr UINT kNVIDIADeviceId = 0x10DE;
-    ComDXGIDevice dxgi_device;
-    if (SUCCEEDED(device.As(&dxgi_device)) &&
-        GetGPUVendorID(dxgi_device) == kNVIDIADeviceId) {
+    if (get_vendor_id() == kNVIDIADeviceId) {
       // NVIDIA driver requires output format to be P010 for HEVC 12b420 range
       // extension profile.
       decoder_dxgi_format = DXGI_FORMAT_P010;
@@ -125,27 +130,100 @@ std::unique_ptr<D3DDecoderConfigurator> D3DDecoderConfigurator::Create(
       decoder_dxgi_format = DXGI_FORMAT_Y410;
     }
   }
-  if (decoder_guid == GUID()) {
-    if (config.profile() == HEVCPROFILE_REXT) {
-      MEDIA_LOG(INFO, media_log)
-          << "D3DVideoDecoder does not support HEVC range extension "
-          << config.codec() << " with chroma subsampling format "
-          << VideoChromaSamplingToString(chroma_sampling) << " and bit depth "
-          << base::strict_cast<int>(bit_depth);
-    } else {
-      MEDIA_LOG(INFO, media_log)
-          << "D3DVideoDecoder does not support codec " << config.codec();
-    }
-    return nullptr;
-  }
 
   MEDIA_LOG(INFO, media_log)
       << "D3DVideoDecoder is using " << GetProfileName(config.profile())
       << " / " << VideoChromaSamplingToString(chroma_sampling);
 
+  return decoder_dxgi_format;
+}
+
+}  // namespace
+
+D3DDecoderConfigurator::D3DDecoderConfigurator(
+    DXGI_FORMAT decoder_output_dxgifmt,
+    GUID decoder_guid,
+    gfx::Size coded_size,
+    bool supports_swap_chain)
+    : dxgi_format_(decoder_output_dxgifmt),
+      decoder_guid_(decoder_guid),
+      supports_swap_chain_(supports_swap_chain) {
+  SetUpD3D11DecoderDescriptor(coded_size);
+  SetUpD3D11TextureDescriptor();
+}
+
+D3DDecoderConfigurator::D3DDecoderConfigurator(
+    DXGI_FORMAT decoder_output_dxgifmt,
+    GUID decoder_guid)
+    : dxgi_format_(decoder_output_dxgifmt),
+      decoder_guid_(decoder_guid),
+      supports_swap_chain_(false) {}
+
+// static
+std::unique_ptr<D3DDecoderConfigurator> D3DDecoderConfigurator::CreateForD3D11(
+    const VideoDecoderConfig& config,
+    uint8_t bit_depth,
+    VideoChromaSampling chroma_sampling,
+    MediaLog* media_log,
+    ComD3D11Device device) {
+  DXGI_FORMAT decoder_dxgi_format =
+      GetDefaultOutputFormat(bit_depth, chroma_sampling, media_log);
+  if (decoder_dxgi_format == DXGI_FORMAT_UNKNOWN) {
+    return nullptr;
+  }
+
+  const GUID decoder_guid =
+      GetD3D11DecoderGUID(config.profile(), bit_depth, chroma_sampling, device);
+  decoder_dxgi_format = GetDecoderOutputFormat(
+      config, bit_depth, chroma_sampling, decoder_dxgi_format, decoder_guid,
+      [&device]() -> UINT {
+        ComDXGIDevice dxgi_device;
+        if (device && SUCCEEDED(device.As(&dxgi_device))) {
+          return GetGPUVendorID(dxgi_device);
+        }
+        return 0;
+      },
+      media_log);
+  if (decoder_dxgi_format == DXGI_FORMAT_UNKNOWN) {
+    return nullptr;
+  }
+
+  // Whether the decode swap chain is supported on this device. Note that the
+  // shared handle decision is not known here; decoder swap chains do not
+  // support shared resources (https://crbug.com/911847), so shared handle
+  // textures take precedence in CreateD3D11OutputTexture() when it is set.
+  const bool supports_nv12_decode_swap_chain =
+      gl::DirectCompositionDecodeSwapChainSupported();
+
   return std::make_unique<D3DDecoderConfigurator>(
       decoder_dxgi_format, decoder_guid, config.coded_size(),
       supports_nv12_decode_swap_chain);
+}
+
+// static
+std::unique_ptr<D3DDecoderConfigurator> D3DDecoderConfigurator::CreateForD3D12(
+    const VideoDecoderConfig& config,
+    uint8_t bit_depth,
+    VideoChromaSampling chroma_sampling,
+    MediaLog* media_log,
+    ComD3D12Device device) {
+  DXGI_FORMAT decoder_dxgi_format =
+      GetDefaultOutputFormat(bit_depth, chroma_sampling, media_log);
+  if (decoder_dxgi_format == DXGI_FORMAT_UNKNOWN) {
+    return nullptr;
+  }
+
+  const GUID decoder_guid =
+      GetD3D12VideoDecodeGUID(config.profile(), bit_depth, chroma_sampling);
+  decoder_dxgi_format = GetDecoderOutputFormat(
+      config, bit_depth, chroma_sampling, decoder_dxgi_format, decoder_guid,
+      [&device]() { return GetGPUVendorID(device); }, media_log);
+  if (decoder_dxgi_format == DXGI_FORMAT_UNKNOWN) {
+    return nullptr;
+  }
+
+  return std::make_unique<D3DDecoderConfigurator>(decoder_dxgi_format,
+                                                  decoder_guid);
 }
 
 bool D3DDecoderConfigurator::SupportsD3D11Device(

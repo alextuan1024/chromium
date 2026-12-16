@@ -29,6 +29,7 @@
 #include "third_party/blink/renderer/core/layout/svg/transform_helper.h"
 #include "third_party/blink/renderer/core/layout/svg/transformed_hit_test_location.h"
 #include "third_party/blink/renderer/core/paint/clip_path_clipper.h"
+#include "third_party/blink/renderer/core/paint/frame_paint_security_origin.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
 #include "third_party/blink/renderer/core/svg/svg_clip_path_element.h"
 #include "third_party/blink/renderer/core/svg/svg_geometry_element.h"
@@ -55,7 +56,7 @@ ClipStrategy ModifyStrategyForClipPath(const LayoutObject& layout_object,
   }
   // PathFromElement() would flatten a 3D transform.
   // TODO(crbug.com/41310059): Support 3D transforms on clip path content.
-  if (TransformHelper::HasCss3DTransform(layout_object)) {
+  if (transform_helper::HasCss3DTransform(layout_object)) {
     return ClipStrategy::kMask;
   }
   return strategy;
@@ -208,7 +209,7 @@ PaintRecord LayoutSVGResourceClipper::CreatePaintRecord(
   if (cached_paint_record_)
     return *cached_paint_record_;
 
-  PaintRecordBuilder builder;
+  PaintRecordBuilder builder(PaintFrameSecurityOriginForFrame(*GetFrame()));
   // Switch to a paint behavior where all children of this <clipPath> will be
   // laid out using special constraints:
   // - fill-opacity/stroke-opacity/opacity set to 1
@@ -321,8 +322,9 @@ bool LayoutSVGResourceClipper::FindCycleFromSelf() const {
     // The resource can be null if the reference is external but external
     // references are not allowed.
     if (SVGResource* resource = reference_clip->Resource()) {
-      if (resource->FindCycle(*SVGResources::GetClient(*this)))
+      if (resource->FindCycle(*SVGElementResourceClient::From(*this))) {
         return true;
+      }
     }
   }
   return LayoutSVGResourceContainer::FindCycleFromSelf();

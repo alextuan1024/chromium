@@ -13,9 +13,11 @@
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/containers/adapters.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
@@ -54,6 +56,7 @@
 #include "ui/views/background.h"
 #include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/bubble_histograms_variant.h"
+#include "ui/views/controls/button/button.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/interaction/view_subregion_anchor.h"
@@ -240,9 +243,7 @@ class BubbleDialogDelegate::AnchorViewObserver : public ViewObserver {
   AnchorViewObserver(const AnchorViewObserver&) = delete;
   AnchorViewObserver& operator=(const AnchorViewObserver&) = delete;
 
-  ~AnchorViewObserver() override {
-    RemoveFromAnchorVector();
-  }
+  ~AnchorViewObserver() override { RemoveFromAnchorVector(); }
 
   View* anchor_view() const { return anchor_view_; }
 
@@ -355,7 +356,13 @@ class BubbleDialogDelegate::AnchorWidgetObserver : public WidgetObserver,
   void OnWidgetThemeChanged(Widget* widget) override {
     // TODO(dfried): Consider merging BubbleWidget with ThemeCopyingWidget
     // instead of observing the theme here.
-    owner_->GetWidget()->ThemeChanged();
+    //
+    // `bubble_widget` can be null or closed because the anchor widget is
+    // observed before the bubble's widget is created and after it closes.
+    Widget* const bubble_widget = owner_->GetWidget();
+    if (bubble_widget && !bubble_widget->IsClosed()) {
+      bubble_widget->ThemeChanged();
+    }
   }
 
 #if !BUILDFLAG(IS_MAC)
@@ -402,11 +409,6 @@ class BubbleDialogDelegate::BubbleWidgetObserver : public WidgetObserver {
   }
   ~BubbleWidgetObserver() override = default;
 
-  void OnWidgetClosing(Widget* widget) override {
-    owner_->OnBubbleWidgetClosing();
-    owner_->OnWidgetClosing(widget);
-  }
-
   void OnWidgetDestroying(Widget* widget) override {
     owner_->OnWidgetDestroying(widget);
   }
@@ -414,6 +416,8 @@ class BubbleDialogDelegate::BubbleWidgetObserver : public WidgetObserver {
   void OnWidgetDestroyed(Widget* widget) override {
     CHECK(observation_.IsObservingSource(widget), base::NotFatalUntil::M163);
     observation_.Reset();
+    // Backstop if a subclass skips `WidgetDelegate::WindowClosing()`.
+    owner_->HandleBubbleWidgetClosing();
     owner_->OnWidgetDestroyed(widget);
   }
 
@@ -531,7 +535,23 @@ BubbleDialogDelegate::BubbleDialogDelegate(BubbleAnchor anchor,
                 bubble_created_time));
       },
       base::Unretained(this), *bubble_created_time_));
+  // Run close cleanup synchronously on `Widget::Close()`, or during
+  // `WindowClosing()` on `Widget::CloseNow()` and native teardown.
+  // SAFETY: `WidgetDelegate` owns both callbacks.
+  RegisterWindowWillCloseCallback(
+      RegisterWillCloseCallbackPassKey(),
+      base::BindOnce(&BubbleDialogDelegate::HandleBubbleWidgetClosing,
+                     base::Unretained(this)));
+  RegisterWindowClosingCallback(
+      base::BindOnce(&BubbleDialogDelegate::HandleBubbleWidgetClosing,
+                     base::Unretained(this)));
 }
+
+BubbleDialogDelegate::BubbleDialogDelegate(BubbleAnchor anchor)
+    : BubbleDialogDelegate(anchor, BubbleBorder::TOP_LEFT) {}
+
+BubbleDialogDelegate::BubbleDialogDelegate(View* anchor_view)
+    : BubbleDialogDelegate(BubbleAnchor(anchor_view)) {}
 
 BubbleDialogDelegate::BubbleDialogDelegate(View* anchor_view,
                                            BubbleBorder::Arrow arrow,
@@ -592,6 +612,40 @@ Widget* BubbleDialogDelegate::CreateBubbleDeprecated(
 }
 
 // static
+ScopedWidget BubbleDialogDelegate::CreateScopedBubble(
+    std::unique_ptr<BubbleDialogDelegate> delegate,
+    ScopedWidget::OnCloseCallback on_close) {
+  CHECK(delegate);
+  CHECK(!delegate->owned_by_widget())
+      << "BubbleDialogDelegate is already owned by Widget.";
+
+  if (delegate->AsView(WidgetDelegate::AsViewPassKey())) {
+    // The bubble widget's View tree takes ownership of View-derived delegates.
+    return CreateScopedBubbleWithUnownedDelegate(delegate.release(),
+                                                 std::move(on_close));
+  }
+
+  std::unique_ptr<Widget> widget = base::WrapUnique(CreateBubbleInternal(
+      delegate.get(), Widget::InitParams::CLIENT_OWNS_WIDGET));
+
+  return ScopedWidget::Adopt(ScopedWidget::AdoptPassKey(), std::move(widget),
+                             std::move(delegate), std::move(on_close));
+}
+
+// static
+ScopedWidget BubbleDialogDelegate::CreateScopedBubbleWithUnownedDelegate(
+    BubbleDialogDelegate* delegate,
+    ScopedWidget::OnCloseCallback on_close) {
+  CHECK(delegate);
+
+  std::unique_ptr<Widget> widget = base::WrapUnique(
+      CreateBubbleInternal(delegate, Widget::InitParams::CLIENT_OWNS_WIDGET));
+
+  return ScopedWidget::AdoptWithUnownedDelegate(
+      ScopedWidget::AdoptPassKey(), std::move(widget), std::move(on_close));
+}
+
+// static
 std::unique_ptr<Widget> BubbleDialogDelegate::CreateBubble(
     BubbleDialogDelegate* delegate,
     base::OnceCallback<void(Widget::ClosedReason)> on_close) {
@@ -605,6 +659,9 @@ Widget* BubbleDialogDelegateView::CreateBubble(
     Widget::InitParams::Ownership ownership) {
   return CreateBubble(base::WrapUnique(delegate_view), ownership);
 }
+
+BubbleDialogDelegateView::BubbleDialogDelegateView(BubbleAnchor anchor)
+    : BubbleDialogDelegateView(anchor, BubbleBorder::TOP_LEFT) {}
 
 BubbleDialogDelegateView::BubbleDialogDelegateView(BubbleAnchor anchor,
                                                    BubbleBorder::Arrow arrow,
@@ -638,8 +695,7 @@ std::unique_ptr<FrameView> BubbleDialogDelegate::CreateFrameView(
   const FrameMargins& margin = frame_margins();
   auto frame = std::make_unique<BubbleDialogFrameView>(margin.title);
 
-  frame->SetFootnoteMargins(margin.footnote);
-  frame->SetFootnoteView(DisownFootnoteView());
+  ConfigureBubbleFrameView(frame.get());
   frame->set_use_anchor_window_bounds(use_anchor_window_bounds_);
   if (available_screen_bounds_callback_) {
     frame->set_available_screen_bounds_callback(
@@ -693,6 +749,19 @@ View* BubbleDialogDelegateView::GetContentsView() {
   return this;
 }
 
+const View* BubbleDialogDelegateView::AsView(AsViewPassKey) const {
+  return this;
+}
+
+void BubbleDialogDelegate::HandleBubbleWidgetClosing() {
+  if (bubble_widget_closing_handled_) {
+    return;
+  }
+
+  bubble_widget_closing_handled_ = true;
+  OnBubbleWidgetClosing();
+}
+
 void BubbleDialogDelegate::OnBubbleWidgetClosing() {
   // To prevent keyboard focus traversal issues, the anchor view's
   // kAnchoredDialogKey property is cleared immediately upon Close(). This
@@ -742,6 +811,12 @@ void BubbleDialogDelegate::OnAnchorWidgetBoundsChanged() {
   if (GetBubbleFrameView()) {
     SizeToContents();
   }
+}
+
+void BubbleDialogDelegate::SetAutosize(bool autosize) {
+  CHECK(!GetWidget())
+      << "SetAutosize() must be called before the bubble's widget is created.";
+  autosize_ = autosize;
 }
 
 BubbleBorder::Shadow BubbleDialogDelegate::GetShadow() const {
@@ -816,11 +891,11 @@ void BubbleDialogDelegate::SetResolvedHighlightedElement(
 }
 
 void BubbleDialogDelegate::SetBackgroundColor(ui::ColorVariant color) {
-  if (color_ == color) {
+  if (background_color_ == color) {
     return;
   }
 
-  color_ = color;
+  background_color_ = color;
   if (GetWidget()) {
     UpdateFrameColor();
   }
@@ -900,13 +975,13 @@ gfx::Size BubbleDialogDelegate::GetMaxAvailableScreenSpaceToPlaceBubble(
     BubbleAnchor anchor,
     BubbleBorder::Arrow arrow,
     bool adjust_if_offscreen,
-    BubbleFrameView::PreferredArrowAdjustment arrow_adjustment) {
+    BubbleBorder::PreferredArrowAdjustment arrow_adjustment) {
   // TODO(sanchit.abrol@microsoft.com): Implement for other arrows.
   CHECK(arrow == BubbleBorder::TOP_LEFT || arrow == BubbleBorder::TOP_RIGHT ||
             arrow == BubbleBorder::BOTTOM_RIGHT ||
             arrow == BubbleBorder::BOTTOM_LEFT,
         base::NotFatalUntil::M163);
-  CHECK_EQ(arrow_adjustment, BubbleFrameView::PreferredArrowAdjustment::kMirror,
+  CHECK_EQ(arrow_adjustment, BubbleBorder::PreferredArrowAdjustment::kMirror,
            base::NotFatalUntil::M163);
 
 #if BUILDFLAG(IS_OZONE)
@@ -1075,8 +1150,15 @@ gfx::Rect BubbleDialogDelegate::GetBubbleBounds() {
   gfx::Rect anchor_rect = GetAnchorRect();
   bool has_anchor = GetAnchorView() || anchor_rect != gfx::Rect();
 
+  // Even on platforms where `PlatformStyle::kAdjustBubbleIfOffscreen` is false
+  // (Linux), a bubble hosted inside another widget's root window (e.g. X11) is
+  // clipped to that window and should adjust unless explicitly disabled.
+  const bool adjust_hosted_bubble =
+      !adjust_if_offscreen_explicitly_set_ &&
+      GetBubbleFrameView()->GetHostedRootWindowBounds().has_value();
   bool adjust_to_fix_available_bounds =
-      adjust_if_offscreen_ && !anchor_minimized && has_anchor;
+      (adjust_if_offscreen_ || adjust_hosted_bubble) && !anchor_minimized &&
+      has_anchor;
 
   return GetBubbleFrameView()->GetUpdatedWindowBounds(
       anchor_rect, arrow(), GetWidget()->client_view()->GetPreferredSize({}),
@@ -1272,23 +1354,7 @@ BubbleDialogDelegate* BubbleDialogDelegate::GetAnchoredDialog(
 }
 
 bool BubbleDialogDelegate::IsSameAnchor(BubbleAnchor anchor) const {
-  // Normalize `anchor` similar to how SetAnchor would.
-  if (ui::TrackedElement* tracked_element = anchor.GetIfElement()) {
-    if (auto* element_views = tracked_element->AsA<TrackedElementViews>()) {
-      anchor = BubbleAnchor(element_views->view());
-    }
-  }
-
-  BubbleAnchor lhs = GetAnchor();
-
-  if (ui::TrackedElement* rhs_element = anchor.GetIfElement()) {
-    return rhs_element == lhs.GetIfElement();
-  } else if (views::View* rhs_view = anchor.GetIfView()) {
-    return rhs_view == lhs.GetIfView();
-  } else {
-    CHECK(anchor.IsNull(), base::NotFatalUntil::M163);
-    return lhs.IsNull();
-  }
+  return GetAnchor().IsSameAnchor(anchor);
 }
 
 void BubbleDialogDelegate::SetUseAnchorWindowBounds(bool use_anchor_bounds) {
@@ -1518,16 +1584,17 @@ void BubbleDialogDelegate::UpdateHighlightedButton(bool highlighted) {
   if (highlight_button_when_shown_) {
     if (highlighted && (button || element)) {
       if (button) {
-        button_anchor_highlight_ = button->AddAnchorHighlight();
+        button_anchor_highlight_ = base::ScopedClosureRunner(
+            base::DoNothingWithBoundArgs(button->AddAnchorHighlight()));
         element_anchor_highlight_.reset();
       } else {
         element_anchor_highlight_ =
             ui::ElementHighlighter::GetElementHighlighter()->AddHighlight(
                 element);
-        button_anchor_highlight_.reset();
+        button_anchor_highlight_.RunAndReset();
       }
     } else {
-      button_anchor_highlight_.reset();
+      button_anchor_highlight_.RunAndReset();
       element_anchor_highlight_.reset();
     }
   }

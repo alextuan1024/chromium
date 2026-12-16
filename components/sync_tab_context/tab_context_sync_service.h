@@ -14,6 +14,8 @@
 #include "components/sync_tab_context/container_id.h"
 #include "components/sync_tab_context/upload_outcome.h"
 
+class GaiaId;
+
 namespace syncer {
 class DataTypeControllerDelegate;
 }  // namespace syncer
@@ -39,6 +41,16 @@ class TabContextSyncService : public KeyedService {
   TabContextSyncService(const TabContextSyncService&) = delete;
   TabContextSyncService& operator=(const TabContextSyncService&) = delete;
 
+  // Returns the obfuscated Gaia ID of the account currently tracked by tab
+  // context sync, or an empty `GaiaId` if sync metadata is not currently being
+  // tracked (e.g. Sync is disabled, signed out, or metadata has not been
+  // loaded/initialized yet).
+  // Note that because container metadata is persisted on disk, this can return
+  // a non-empty `GaiaId` even when Sync is not currently active (most
+  // importantly during deferred Sync startup or while Sync is paused due to a
+  // persistent auth error).
+  virtual GaiaId GetTrackedGaiaId() const = 0;
+
   // Creates a new container that can later be used to upload entries into.
   // Returns `std::nullopt` in case of failure (e.g. if Trusted Vault encryption
   // is not active).
@@ -55,6 +67,8 @@ class TabContextSyncService : public KeyedService {
   // `container_id`. `entry_id` acts as uniqueness key within the container.
   // Invokes `callback` with `UploadOutcome::kSucceeded` once the item is
   // committed to the server, or `UploadOutcome::kFailed` on failure.
+  // `callback` must be non-null and is never invoked synchronously from within
+  // `UploadPageContext()`.
   virtual void UploadPageContext(
       const ContainerId& container_id,
       const std::string& entry_id,
@@ -73,10 +87,6 @@ class TabContextSyncService : public KeyedService {
   GetSyncControllerDelegateForContainer() = 0;
   virtual base::WeakPtr<syncer::DataTypeControllerDelegate>
   GetSyncControllerDelegateForItem() = 0;
-
-  // Returns true if the service's underlying bridges are ready and tracking
-  // sync metadata. Intended for test synchronization.
-  virtual bool IsActiveForTesting() const = 0;
 };
 
 }  // namespace sync_tab_context

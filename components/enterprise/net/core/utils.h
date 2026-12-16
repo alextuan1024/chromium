@@ -45,13 +45,23 @@ net::ProxyServer::Scheme ParseProvisioningDomainProxyProtocol(
 // Supported variable placeholders:
 //   - `${profile_id}`
 //   - `${accept_language}`
+//   - `${is_isolated_mode}`
 //
 // If a `kVariable` header contains unsupported/unrecognized variable
 // placeholders, it will be dropped.
 net::HttpRequestHeaders ResolveExtraHeadersWithValues(
     const std::vector<ProxyExtraHeader>& extra_headers,
     const std::string& profile_id,
-    const std::string& accept_languages);
+    const std::string& accept_languages,
+    bool is_isolated_mode);
+
+// Returns true if `pvd_id` is a valid bare authority (`host` or `host:port`)
+// without a URL scheme, path, query, fragment, userinfo, percent-encoding, or
+// whitespace, whose host is either an IP literal or a DNS-compliant hostname.
+// `ProvisioningDomainFetcher` unconditionally prepends `"https://"` and
+// resolves `"/.well-known/pvd"`, so inputs like `"https://example.com"` would
+// otherwise resolve to `"https://https/.well-known/pvd"`.
+bool IsValidProvisioningDomainId(std::string_view pvd_id);
 
 // Parses a single "ProxyProvisioningDomains" policy entry dictionary into
 // a ProvisioningDomainConfig struct.
@@ -75,6 +85,10 @@ std::optional<ProvisioningDomainProxyConfig> ParseProvisioningDomainConfig(
 // `destination_url` and `proxy_chain`. This is used during 407 Proxy
 // Authentication handling to look up the authentication configuration
 // (`ProxyAuthConfig`) and extra headers for a request.
+// On iOS, a single trailing FQDN dot on `destination_url`'s hostname (e.g.
+// `https://example.com.`) is stripped when matching so auth classification
+// agrees with WebKit's proxy routing (crbug.com/587911253; see
+// crbug.com/590523095 for the cross-platform discrepancy).
 // Returns nullptr if no matching route or endpoint is found.
 const ProvisioningDomainProxyConfig::ProxyEndpoint* FindMatchingProxyEndpoint(
     const ProvisioningDomainProxyConfig& config,
@@ -107,7 +121,8 @@ base::DictValue ProvisioningDomainProxyConfigToDict(
 // add the bare domain, the rule matches both `<host>` and its subdomains. See
 // crbug.com/567512841.
 std::optional<ProvisioningDomainProxyConfig::RoutingRule> ParseRoutingRule(
-    const base::DictValue& match_dict);
+    const base::DictValue& match_dict,
+    std::string_view pvd_id = {});
 
 // Returns true if Secure Gateway is enabled and its privacy disclosure
 // should be displayed (currently applicable on Android and iOS).

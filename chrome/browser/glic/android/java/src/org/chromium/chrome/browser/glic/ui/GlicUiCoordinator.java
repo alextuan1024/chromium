@@ -4,6 +4,8 @@
 
 package org.chromium.chrome.browser.glic.ui;
 
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.app.Activity;
 import android.view.ViewStub;
 
@@ -20,6 +22,8 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.actor.ActorTaskHelper;
 import org.chromium.chrome.browser.actor.notifications.ActorExternalTriggerSnackbarController;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationEnablingMessageController;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationEnablingTaskObserver;
 import org.chromium.chrome.browser.actor.ui.ActorOverlayCoordinator;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsVisibilityManager;
 import org.chromium.chrome.browser.layouts.LayoutManager;
@@ -27,11 +31,15 @@ import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.TabObscuringHandler;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.chrome.browser.ui.floating_pill.FloatingPillLayer;
 import org.chromium.chrome.browser.ui.messages.snackbar.Snackbar;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManagerProvider;
 import org.chromium.chrome.browser.ui.side_ui.SideUiStateProvider;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandlerRegistry;
+import org.chromium.components.messages.DismissReason;
+import org.chromium.components.messages.MessageDispatcher;
+import org.chromium.components.messages.MessageDispatcherProvider;
 import org.chromium.ui.base.WindowAndroid;
 
 /**
@@ -49,6 +57,8 @@ public class GlicUiCoordinator implements Destroyable {
     private final ActorOverlayCoordinator mActorOverlayCoordinator;
     private final ActorTaskHelper mActorTaskHelper;
     private final ActorExternalTriggerSnackbarController mExternalTriggerSnackbarController;
+    private final ActorNotificationEnablingMessageController mNotificationEnablingMessageController;
+    private final ActorNotificationEnablingTaskObserver mNotificationEnablingTaskObserver;
 
     /**
      * Constructs a new {@link GlicUiCoordinator}.
@@ -58,6 +68,7 @@ public class GlicUiCoordinator implements Destroyable {
      * @param profileSupplier Supplier for the current {@link Profile}.
      * @param tabModelSelectorSupplier Supplier for the {@link TabModelSelector}.
      * @param browserControlsVisibilityManager Manager for browser controls visibility.
+     * @param floatingPillLayer Places floating pills against the browser controls.
      * @param tabObscuringHandler Handler for obscuring tabs.
      * @param snackbarManager Manager for showing snackbars.
      * @param backPressHandlerRegistry Registry for back press handlers.
@@ -73,6 +84,7 @@ public class GlicUiCoordinator implements Destroyable {
             MonotonicObservableSupplier<Profile> profileSupplier,
             MonotonicObservableSupplier<TabModelSelector> tabModelSelectorSupplier,
             BrowserControlsVisibilityManager browserControlsVisibilityManager,
+            FloatingPillLayer floatingPillLayer,
             TabObscuringHandler tabObscuringHandler,
             SnackbarManager snackbarManager,
             BackPressHandlerRegistry backPressHandlerRegistry,
@@ -89,6 +101,7 @@ public class GlicUiCoordinator implements Destroyable {
                         overlayStub,
                         tabModelSelectorSupplier.asNonNull().get(),
                         browserControlsVisibilityManager,
+                        floatingPillLayer,
                         tabObscuringHandler,
                         snackbarManager,
                         backPressHandlerRegistry,
@@ -107,6 +120,19 @@ public class GlicUiCoordinator implements Destroyable {
         mExternalTriggerSnackbarController =
                 new ActorExternalTriggerSnackbarController(
                         mActivity, snackbarManager, profileSupplier, activityLifecycleDispatcher);
+
+        MessageDispatcher messageDispatcher =
+                assumeNonNull(MessageDispatcherProvider.from(mWindowAndroid));
+        mNotificationEnablingMessageController =
+                new ActorNotificationEnablingMessageController(
+                        mActivity, mWindowAndroid, profileSupplier, messageDispatcher);
+        ActorNotificationEnablingMessageController.attach(
+                mWindowAndroid, mNotificationEnablingMessageController);
+        mNotificationEnablingTaskObserver =
+                new ActorNotificationEnablingTaskObserver(
+                        profileSupplier,
+                        tabModelSelectorSupplier,
+                        mNotificationEnablingMessageController);
 
         KEY.attachToHost(mWindowAndroid.getUnownedUserDataHost(), this);
     }
@@ -138,6 +164,8 @@ public class GlicUiCoordinator implements Destroyable {
     @Override
     public void destroy() {
         KEY.detachFromHost(mWindowAndroid.getUnownedUserDataHost());
+        mNotificationEnablingTaskObserver.destroy();
+        mNotificationEnablingMessageController.destroy();
         mExternalTriggerSnackbarController.destroy();
         mActorOverlayCoordinator.destroy();
         mActorTaskHelper.destroy();
@@ -146,9 +174,12 @@ public class GlicUiCoordinator implements Destroyable {
     /**
      * Notifies the snackbar controller that a pending actor task trigger was received (either from
      * an external-trigger fallback intent or when showing/accepting the experimental opt-in
-     * dialog).
+     * dialog). Also dismisses any active notification opt-in message without suppressing it for
+     * the upcoming task.
      */
     public void onPendingActorTaskTrigger() {
+        mNotificationEnablingMessageController.dismissActiveMessage(
+                DismissReason.DISMISSED_BY_FEATURE);
         mExternalTriggerSnackbarController.onPendingActorTaskTrigger();
     }
 

@@ -59,6 +59,7 @@
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
+#include "third_party/blink/renderer/platform/heap/prefinalizer.h"
 #include "ui/gfx/geometry/transform.h"
 
 namespace blink {
@@ -70,6 +71,7 @@ class Element;
 class HitTestResult;
 class LayoutBox;
 class LayoutCustomScrollbarPart;
+class LocalFrameView;
 struct PaintInvalidatorContext;
 class PaintLayer;
 class ScrollingCoordinator;
@@ -153,9 +155,13 @@ struct CORE_EXPORT PaintLayerScrollableAreaRareData final
 class CORE_EXPORT PaintLayerScrollableArea final
     : public GarbageCollected<PaintLayerScrollableArea>,
       public ScrollableArea {
+  USING_PRE_FINALIZER(PaintLayerScrollableArea, WillSweep);
+
   friend class Internals;
+  friend class PaintLayerScrollableAreaTest;
 
  private:
+  void WillSweep();
   class ScrollbarManager {
     DISALLOW_NEW();
 
@@ -214,6 +220,11 @@ class CORE_EXPORT PaintLayerScrollableArea final
  public:
   // If a FreezeScrollbarScope object is alive, updateAfterLayout() will not
   // recompute the existence of overflow:auto scrollbars.
+  //
+  // TODO(crbug.com/589094220): This state is static, so it is shared by all
+  // frames in the process, but the lifecycle of another frame (e.g. an
+  // SVGImage's) can run inside this one's. Keep it per frame, as
+  // PaintLayerScrollableArea::DelayScrollOffsetClampScope does.
   class FreezeScrollbarsScope {
     STACK_ALLOCATED();
 
@@ -250,26 +261,31 @@ class CORE_EXPORT PaintLayerScrollableArea final
     std::optional<FreezeScrollbarsScope> freezer_;
   };
 
-  // If a DelayScrollOffsetClampScope object is alive, UpdateAfterLayout() will
-  // not clamp scroll offsets to ensure they are in the valid range.  When the
-  // last DelayScrollOffsetClampScope object is destructed, all
-  // PaintLayerScrollableArea's that delayed clamping their offsets will
+  // If a DelayScrollOffsetClampScope object is alive for a LocalFrameView,
+  // UpdateAfterLayout() will not clamp the scroll offsets of that frame's
+  // scrollable areas to ensure they are in the valid range. When the last
+  // DelayScrollOffsetClampScope object for the frame view is destructed, all
+  // of its PaintLayerScrollableAreas that delayed clamping their offsets will
   // immediately clamp them.
+  //
+  // The state is kept on LocalFrameView, not in statics, because the
+  // lifecycle of another frame view (e.g. an SVGImage's) can run inside this
+  // frame's lifecycle, e.g. from custom scrollbar or container query style
+  // resolution.
   class CORE_EXPORT DelayScrollOffsetClampScope {
     STACK_ALLOCATED();
 
    public:
-    DelayScrollOffsetClampScope();
+    explicit DelayScrollOffsetClampScope(LocalFrameView&);
     ~DelayScrollOffsetClampScope();
 
-    static bool ClampingIsDelayed() { return count_; }
+    static bool ClampingIsDelayed(const PaintLayerScrollableArea&);
     static void SetNeedsClamp(PaintLayerScrollableArea*);
 
    private:
-    static void ClampScrollableAreas();
-    static HeapVector<Member<PaintLayerScrollableArea>>& NeedsClampList();
+    static LocalFrameView* FrameViewOf(const PaintLayerScrollableArea&);
 
-    static int count_;
+    LocalFrameView* frame_view_;
   };
 
   // FIXME: We should pass in the LayoutBox but this opens a window
@@ -544,6 +560,7 @@ class CORE_EXPORT PaintLayerScrollableArea final
       ScrollbarOrientation orientation) const;
 
   void DidUpdateVisualViewport() override;
+  void UpdateScrollbarProportions() override;
 
   bool HasHorizontalOverflow() const;
   bool HasVerticalOverflow() const;
@@ -591,7 +608,8 @@ class CORE_EXPORT PaintLayerScrollableArea final
   void SetSnappedQueryTargetIds(
       std::optional<cc::TargetSnapAreaElementIds>) override;
 
-  void DisposeImpl() override;
+  void Dispose();
+  bool HasBeenDisposed() const override { return has_been_disposed_; }
 
   void SetPendingHistoryRestoreScrollOffset(
       const HistoryItem::ViewState& view_state,
@@ -705,9 +723,6 @@ class CORE_EXPORT PaintLayerScrollableArea final
   void UpdateScrollbarEnabledState(bool is_horizontal_scrollbar_frozen = false,
                                    bool is_vertical_scrollbar_frozen = false);
 
-  // Update the proportions used for thumb rect dimensions.
-  void UpdateScrollbarProportions();
-
   void UpdateScrollOffset(const ScrollOffset&,
                           mojom::blink::ScrollType,
                           cc::ScrollSourceType) override;
@@ -787,10 +802,10 @@ class CORE_EXPORT PaintLayerScrollableArea final
   bool UsedColorSchemeScrollbarsChanged(const ComputedStyle* old_style) const;
   bool IsGlobalRootNonOverlayScroller() const override;
 
-  // Helper function to map element ids to Node* pointers. Used by both event
+  // Helper function to map element ids to Element* pointers. Used by both event
   // dispatching and container queries.
-  Node* GetSnapTargetAlongAxis(cc::TargetSnapAreaElementIds,
-                               cc::SnapAxis) const;
+  Element* GetSnapTargetAlongAxis(cc::TargetSnapAreaElementIds,
+                                  cc::SnapAxis) const;
 
   // Get the current target for a snap event of |type| (either
   // "scrollsnapchange" or scrollsnapchanging) along axis |axis|.
@@ -834,6 +849,7 @@ class CORE_EXPORT PaintLayerScrollableArea final
   unsigned is_scrollbar_freeze_root_ : 1;
   unsigned is_horizontal_scrollbar_frozen_ : 1;
   unsigned is_vertical_scrollbar_frozen_ : 1;
+  unsigned has_been_disposed_ : 1;
 
   // There are 6 possible combinations of writing mode and direction. Scroll
   // origin will be non-zero in the x or y axis if there is any reversed

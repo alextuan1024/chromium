@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <memory>
 #include <ranges>
+#include <string>
 #include <utility>
 
 #include "base/functional/callback_helpers.h"
@@ -165,6 +166,14 @@ void MultiBufferDataSource::CreateResourceLoader_Locked(
   UpdateBufferSizes();
 }
 
+const std::string& MultiBufferDataSource::GetMimeType() const {
+  return url_data_->mime_type();
+}
+
+bool MultiBufferDataSource::HasNoSniff() const {
+  return url_data_->has_nosniff();
+}
+
 void MultiBufferDataSource::Initialize(InitializeCB init_cb) {
   DCHECK(render_task_runner_->BelongsToCurrentThread());
   DCHECK(init_cb);
@@ -269,6 +278,9 @@ void MultiBufferDataSource::SetPreload(media::DataSource::Preload preload) {
 void MultiBufferDataSource::SetTaintedCallback(
     media::DataSource::EventCb callback) {
   notify_tainted_cb_ = std::move(callback);
+  if (notify_tainted_cb_ && WouldTaintOrigin()) {
+    std::move(notify_tainted_cb_).Run(this);
+  }
 }
 
 bool MultiBufferDataSource::PassedTimingAllowOriginCheck() {
@@ -376,6 +388,10 @@ GURL MultiBufferDataSource::GetUrlDataOrigin() const {
     return GURL(*url_data_->data_origin());
   }
   return GetUrlAfterRedirects();
+}
+
+bool MultiBufferDataSource::HasOpaqueServiceWorkerSubstitution() const {
+  return url_data_->HasOpaqueServiceWorkerSubstitution();
 }
 
 void MultiBufferDataSource::Read(int64_t position,
@@ -793,6 +809,7 @@ void MultiBufferDataSource::Factory::Create(
     const GURL& uri,
     media::DataSource::CacheMode cache_mode,
     media::DataSource::EncodingMode encoding_mode,
+    media::DataSource::CorsMode cors_mode,
     base::OnceCallback<void(std::unique_ptr<media::CrossOriginDataSource>)>
         cb) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
@@ -808,7 +825,7 @@ void MultiBufferDataSource::Factory::Create(
 #endif
 
   get_url_data_.Run(
-      uri, cache_mode, encoding_mode,
+      uri, cache_mode, encoding_mode, cors_mode,
       blink::BindOnce(&Factory::OnUrlData, weak_factory_.GetWeakPtr(),
                       std::move(cb), std::move(download_cb)));
 }

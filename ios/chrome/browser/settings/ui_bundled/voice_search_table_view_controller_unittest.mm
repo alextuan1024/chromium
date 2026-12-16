@@ -5,9 +5,11 @@
 #import "ios/chrome/browser/settings/ui_bundled/voice_search_table_view_controller.h"
 
 #import <memory>
+#import <optional>
 
 #import "base/apple/foundation_util.h"
 #import "base/files/file_path.h"
+#import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/task_environment.h"
 #import "components/prefs/pref_member.h"
@@ -18,6 +20,7 @@
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_switch_item.h"
 #import "ios/chrome/browser/shared/ui/table_view/legacy_chrome_table_view_controller_test.h"
 #import "ios/chrome/browser/voice/model/speech_input_locale_config_impl.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/browser/voice/model/voice_search_prefs.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "testing/gtest/include/gtest/gtest.h"
@@ -32,7 +35,10 @@ class VoiceSearchTableViewControllerTest
  protected:
   VoiceSearchTableViewControllerTest()
       : task_environment_(base::test::TaskEnvironment::MainThreadType::UI) {
-    feature_list_.InitAndDisableFeature(kVoiceSearchEvolutionPhase1);
+    feature_list_.InitWithFeatures(
+        /*enabled_features=*/{},
+        /*disabled_features=*/{kVoiceSearchEvolutionPhase1,
+                               kVoiceSearchRemoveTextToSpeech});
   }
 
   void SetUp() override {
@@ -41,8 +47,25 @@ class VoiceSearchTableViewControllerTest
   }
 
   LegacyChromeTableViewController* InstantiateController() override {
+    if (source_) {
+      return [[VoiceSearchTableViewController alloc]
+          initWithPrefs:pref_service_.get()
+                 source:*source_];
+    }
     return [[VoiceSearchTableViewController alloc]
         initWithPrefs:pref_service_.get()];
+  }
+
+  // Simulates the user flipping the Auto-Search switch to `on`, the same way
+  // the switch cell forwards its value-changed action to the controller.
+  void ToggleAutoSearchSwitch(bool on) {
+    TableViewSwitchItem* switch_item = GetTableViewItem(0, 0);
+    UISwitch* switch_view = [[UISwitch alloc] init];
+    [switch_view addTarget:switch_item.target
+                    action:switch_item.selector
+          forControlEvents:UIControlEventValueChanged];
+    switch_view.on = on;
+    [switch_view sendActionsForControlEvents:UIControlEventValueChanged];
   }
 
   std::unique_ptr<PrefService> CreateLocalState() {
@@ -57,6 +80,9 @@ class VoiceSearchTableViewControllerTest
   base::test::TaskEnvironment task_environment_;
   base::test::ScopedFeatureList feature_list_;
   std::unique_ptr<PrefService> pref_service_;
+  // Source passed to `-initWithPrefs:source:`. When unset, the legacy
+  // `-initWithPrefs:` initializer is used.
+  std::optional<VoiceSearchSettingsSource> source_;
 };
 
 TEST_F(VoiceSearchTableViewControllerTest, NumberOfSectionsAndItems) {
@@ -243,6 +269,145 @@ TEST_F(VoiceSearchTableViewControllerTest, AutoSubmitPrefToggled) {
   autoSubmitEnabled.SetValue(true);
   EXPECT_TRUE(switchItem.isOn);
   EXPECT_TRUE(switchItem.isEnabled);
+}
+
+// Tests that the TTS section is hidden when `kVoiceSearchRemoveTextToSpeech` is
+// enabled, leaving only the languages section.
+TEST_F(VoiceSearchTableViewControllerTest, TTSRemoved) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kVoiceSearchRemoveTextToSpeech);
+
+  CreateController();
+  CheckController();
+
+  EXPECT_EQ(1, NumberOfSections());
+  const std::vector<voice::SpeechInputLocale>& locales =
+      voice::SpeechInputLocaleConfig::GetInstance()->GetAvailableLocales();
+  // Add one to the available locale list size to account for the default locale
+  // preference.
+  EXPECT_EQ(locales.size() + 1,
+            static_cast<unsigned int>(NumberOfItemsInSection(0)));
+}
+
+// Tests that changing the language does not crash when the TTS section is
+// removed, since language changes used to refresh the TTS switch.
+TEST_F(VoiceSearchTableViewControllerTest, TTSRemovedLanguageChanged) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kVoiceSearchRemoveTextToSpeech);
+  StringPrefMember selectedLanguage;
+  selectedLanguage.Init(prefs::kVoiceSearchLocale, pref_service_.get());
+  selectedLanguage.SetValue("");
+
+  CreateController();
+  TableViewDetailTextItem* defaultLanguageItem = GetTableViewItem(0, 0);
+  EXPECT_EQ(defaultLanguageItem.accessoryType,
+            UITableViewCellAccessoryCheckmark);
+
+  // Selects the last language via the pref, then the default via a tap.
+  const std::vector<voice::SpeechInputLocale>& locales =
+      voice::SpeechInputLocaleConfig::GetInstance()->GetAvailableLocales();
+  TableViewDetailTextItem* lastLanguageItem =
+      GetTableViewItem(0, locales.size());
+  selectedLanguage.SetValue(locales.back().code);
+  EXPECT_EQ(defaultLanguageItem.accessoryType, UITableViewCellAccessoryNone);
+  EXPECT_EQ(lastLanguageItem.accessoryType, UITableViewCellAccessoryCheckmark);
+
+  [controller() tableView:[controller() tableView]
+      didSelectRowAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]];
+  EXPECT_EQ(defaultLanguageItem.accessoryType,
+            UITableViewCellAccessoryCheckmark);
+  EXPECT_EQ(lastLanguageItem.accessoryType, UITableViewCellAccessoryNone);
+}
+
+// Tests that with `kVoiceSearchEvolutionPhase1` enabled and TTS removed, only
+// the auto-submit and languages sections are shown.
+TEST_F(VoiceSearchTableViewControllerTest, TTSRemovedWithPhase1) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{kVoiceSearchEvolutionPhase1,
+                            kVoiceSearchRemoveTextToSpeech},
+      /*disabled_features=*/{});
+
+  CreateController();
+  EXPECT_EQ(2, NumberOfSections());
+  CheckSwitchCellStateAndTextWithId(
+      YES, IDS_IOS_VOICE_SEARCH_SETTING_AUTO_SUBMIT, 0, 0);
+
+  const std::vector<voice::SpeechInputLocale>& locales =
+      voice::SpeechInputLocaleConfig::GetInstance()->GetAvailableLocales();
+  EXPECT_EQ(locales.size() + 1,
+            static_cast<unsigned int>(NumberOfItemsInSection(1)));
+
+  // Selecting a language must not touch the removed TTS switch.
+  [controller() tableView:[controller() tableView]
+      didSelectRowAtIndexPath:[NSIndexPath indexPathForItem:locales.size()
+                                                  inSection:1]];
+  TableViewDetailTextItem* lastLanguageItem =
+      GetTableViewItem(1, locales.size());
+  EXPECT_EQ(lastLanguageItem.accessoryType, UITableViewCellAccessoryCheckmark);
+}
+
+// Tests that Auto-Search toggles in a screen presented from Chrome Settings are
+// recorded with the Chrome Settings buckets.
+TEST_F(VoiceSearchTableViewControllerTest,
+       AutoSearchToggleRecordedFromChromeSettings) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kVoiceSearchEvolutionPhase1);
+  source_ = VoiceSearchSettingsSource::kChromeSettings;
+  base::HistogramTester histogram_tester;
+
+  CreateController();
+  ToggleAutoSearchSwitch(false);
+  EXPECT_FALSE(pref_service_->GetBoolean(prefs::kVoiceSearchAutoSubmit));
+  histogram_tester.ExpectUniqueSample(
+      kVoiceSearchAutoSearchToggleActionHistogram,
+      VoiceSearchAutoSearchToggleAction::kChromeSettingsTurnedOff, 1);
+
+  ToggleAutoSearchSwitch(true);
+  EXPECT_TRUE(pref_service_->GetBoolean(prefs::kVoiceSearchAutoSubmit));
+  histogram_tester.ExpectBucketCount(
+      kVoiceSearchAutoSearchToggleActionHistogram,
+      VoiceSearchAutoSearchToggleAction::kChromeSettingsTurnedOn, 1);
+  histogram_tester.ExpectTotalCount(kVoiceSearchAutoSearchToggleActionHistogram,
+                                    2);
+}
+
+// Tests that Auto-Search toggles in a screen presented from the Voice Plate are
+// recorded with the Voice Plate Settings buckets.
+TEST_F(VoiceSearchTableViewControllerTest,
+       AutoSearchToggleRecordedFromVoicePlate) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kVoiceSearchEvolutionPhase1);
+  source_ = VoiceSearchSettingsSource::kVoicePlate;
+  base::HistogramTester histogram_tester;
+
+  CreateController();
+  ToggleAutoSearchSwitch(false);
+  histogram_tester.ExpectUniqueSample(
+      kVoiceSearchAutoSearchToggleActionHistogram,
+      VoiceSearchAutoSearchToggleAction::kVoicePlateSettingsTurnedOff, 1);
+
+  ToggleAutoSearchSwitch(true);
+  histogram_tester.ExpectBucketCount(
+      kVoiceSearchAutoSearchToggleActionHistogram,
+      VoiceSearchAutoSearchToggleAction::kVoicePlateSettingsTurnedOn, 1);
+  histogram_tester.ExpectTotalCount(kVoiceSearchAutoSearchToggleActionHistogram,
+                                    2);
+}
+
+// Tests that Auto-Search pref changes made outside this screen are not
+// recorded.
+TEST_F(VoiceSearchTableViewControllerTest, AutoSearchPrefChangeNotRecorded) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kVoiceSearchEvolutionPhase1);
+  source_ = VoiceSearchSettingsSource::kChromeSettings;
+  base::HistogramTester histogram_tester;
+
+  CreateController();
+  pref_service_->SetBoolean(prefs::kVoiceSearchAutoSubmit, false);
+  pref_service_->SetBoolean(prefs::kVoiceSearchAutoSubmit, true);
+  histogram_tester.ExpectTotalCount(kVoiceSearchAutoSearchToggleActionHistogram,
+                                    0);
 }
 
 }  // namespace

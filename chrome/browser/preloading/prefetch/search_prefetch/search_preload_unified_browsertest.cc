@@ -6,6 +6,7 @@
 #include <string>
 
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/path_service.h"
@@ -49,6 +50,7 @@
 #include "components/search_engines/template_url_service.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/preloading.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_features.h"
@@ -83,7 +85,12 @@
 #include "chrome/browser/ui/omnibox/omnibox_view.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
-#endif  // BUILDFLAG(IS_ANDROID)
+#else
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 namespace page_load_metrics {
 
@@ -371,8 +378,9 @@ class SearchPreloadUnifiedBrowserTest : public PlatformBrowserTest,
         original_query, search_terms, prerender_hint, prefetch_hint);
     AutocompleteResult autocomplete_result;
     autocomplete_result.AppendMatches({autocomplete_match});
-    search_prefetch_service()->OnResultChanged(GetActiveWebContents(),
-                                               autocomplete_result);
+    search_prefetch_service()->OnResultChanged(
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/GetActiveWebContents(), autocomplete_result);
   }
 
   void WaitUntilStatusChangesTo(
@@ -552,7 +560,7 @@ class SearchPreloadUnifiedBrowserTest : public PlatformBrowserTest,
 // Tests that the SearchSuggestionService can trigger prerendering after the
 // corresponding prefetch request succeeds.
 // TODO(crbug.com/40943413): enable the flaky test.
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_LINUX)
 #define MAYBE_PrerenderHintReceivedBeforeSucceed \
   DISABLED_PrerenderHintReceivedBeforeSucceed
 #else
@@ -688,16 +696,8 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
 
 // Tests that the SearchSuggestionService can trigger prerendering if it
 // receives prerender hints after the previous prefetch request succeeds.
-// TODO(crbug.com/578809890): Deflake and re-enable on Android.
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_PrerenderHintReceivedAfterSucceed \
-  DISABLED_PrerenderHintReceivedAfterSucceed
-#else
-#define MAYBE_PrerenderHintReceivedAfterSucceed \
-  PrerenderHintReceivedAfterSucceed
-#endif
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
-                       MAYBE_PrerenderHintReceivedAfterSucceed) {
+                       PrerenderHintReceivedAfterSucceed) {
   base::HistogramTester histogram_tester;
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(GetActiveWebContents());
@@ -1112,6 +1112,51 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest, ChunkedResponseBody) {
   EXPECT_EQ(1, prerender_helper().GetRequestCount(expected_prefetch_url));
 }
 
+#if BUILDFLAG(IS_ANDROID)
+// Verifies that prerender activation succeeds when
+// `ContentSettingsType::REQUEST_DESKTOP_SITE` is explicitly allowed for the
+// search URL (which triggers a User-Agent override on Android).
+//
+// Regression test for crbug.com/590448781.
+IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
+                       ActivateWithRequestDesktopSite) {
+  const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(GetActiveWebContents());
+  ASSERT_TRUE(content::NavigateToURL(GetActiveWebContents(), kInitialUrl));
+  SetUpContext();
+
+  std::string search_query = "pre";
+  std::string prerender_query = "prerender";
+  GURL expected_prerender_url =
+      GetSearchUrl(prerender_query, UrlType::kPrerender);
+
+  HostContentSettingsMap* content_settings =
+      HostContentSettingsMapFactory::GetForProfile(GetProfile());
+  ASSERT_TRUE(content_settings);
+  content_settings->SetContentSettingDefaultScope(
+      expected_prerender_url, expected_prerender_url,
+      ContentSettingsType::REQUEST_DESKTOP_SITE, CONTENT_SETTING_ALLOW);
+
+  content::test::PrerenderHostRegistryObserver registry_observer(
+      *GetActiveWebContents());
+  ChangeAutocompleteResult(search_query, prerender_query,
+                           PrerenderHint::kEnabled, PrefetchHint::kEnabled);
+  registry_observer.WaitForTrigger(expected_prerender_url);
+  content::test::PrerenderHostObserver prerender_observer(
+      *GetActiveWebContents(), expected_prerender_url);
+
+  NavigateToPrerenderedResult(expected_prerender_url);
+  prerender_observer.WaitForActivation();
+
+  content::NavigationEntry* committed_entry =
+      GetActiveWebContents()->GetController().GetLastCommittedEntry();
+  ASSERT_TRUE(committed_entry);
+  EXPECT_EQ(base::FeatureList::IsEnabled(
+                features::kPreloadingRespectUserAgentOverride),
+            committed_entry->GetIsOverridingUserAgent());
+}
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Tests prerender is cancelled after SearchPrefetchService cancels prefetch
 // requests.
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest, DoNotRefetchSameTerms) {
@@ -1378,8 +1423,15 @@ INSTANTIATE_TEST_SUITE_P(All,
                          testing::Bool());
 
 // Test back or forward navigations can use the HTTP Cache.
+// TODO(crbug.com/586997613): Re-enable on Android once prerender activation
+// first contentful paint flakiness is resolved.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_BackwardHitHttpCache DISABLED_BackwardHitHttpCache
+#else
+#define MAYBE_BackwardHitHttpCache BackwardHitHttpCache
+#endif
 IN_PROC_BROWSER_TEST_P(HTTPCacheSearchPreloadUnifiedBrowserTest,
-                       BackwardHitHttpCache) {
+                       MAYBE_BackwardHitHttpCache) {
   base::HistogramTester histogram_tester;
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(GetActiveWebContents());
@@ -1448,47 +1500,56 @@ IN_PROC_BROWSER_TEST_P(HTTPCacheSearchPreloadUnifiedBrowserTest,
       CacheAliasSearchPrefetchURLLoader::FallbackReason::kNoFallback, 1);
   histogram_tester.ExpectTotalCount(
       "Omnibox.SearchPrefetch.CacheAliasElapsedTimeToFallback", 0);
-  histogram_tester.ExpectUniqueSample("PreloadServingMetrics.Backward.All",
-                                      1 /* kPrefetch */, 0);
+  histogram_tester.ExpectUniqueSample(
+      "PreloadServingMetrics.UsedInstantLoad.InitiatedByBackward.ToAll",
+      1 /* kPrefetch */, 0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadAll",
       3);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.NoInstantLoadDiskCache",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadNoneButDiskCache",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrerender",
       2);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.Backward.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByBackward.ToAll."
+      "InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.Backward.All.NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByBackward.ToAll."
+      "InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.Backward.All.NoInstantLoadDiskCache",
+      "NavigationToFirstContentfulPaint.InitiatedByBackward.ToAll."
+      "InstantLoadNoneButDiskCache",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.Backward.All.Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByBackward.ToAll."
+      "InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.Backward.All.Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByBackward.ToAll."
+      "InstantLoadPrerender",
       0);
 }
 
@@ -1659,17 +1720,8 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
 
 // Tests prerender is not cancelled after SearchPrefetchService cancels prefetch
 // requests.
-// TODO(crbug.com/584572708): Fails consistently on
-// android-14-tablet-landscape-arm64-rel.
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_SuggestionChangeAfterStartPrerender \
-  DISABLED_SuggestionChangeAfterStartPrerender
-#else
-#define MAYBE_SuggestionChangeAfterStartPrerender \
-  SuggestionChangeAfterStartPrerender
-#endif
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
-                       MAYBE_SuggestionChangeAfterStartPrerender) {
+                       SuggestionChangeAfterStartPrerender) {
   base::HistogramTester histogram_tester;
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(GetActiveWebContents());
@@ -1845,14 +1897,8 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
 
 // Tests that prefetched response can be served to prerender client
 // successfully.
-// TODO(crbug.com/370067813): enable the flaky test.
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_FetchPrerenderActivated DISABLED_FetchPrerenderActivated
-#else
-#define MAYBE_FetchPrerenderActivated FetchPrerenderActivated
-#endif
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
-                       MAYBE_FetchPrerenderActivated) {
+                       FetchPrerenderActivated) {
   base::HistogramTester histogram_tester;
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   const GURL kNavigatedUrl = embedded_test_server()->GetURL("/title1.html");
@@ -1908,16 +1954,8 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
 
 // Tests that the SearchSuggestionService can trigger prerendering if it
 // receives prerender hints after the previous prefetch request succeeds.
-// TODO(crbug.com/442469525): Deflake and re-enable on Android.
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_PrerenderHintReceivedAfterCompletion \
-  DISABLED_PrerenderHintReceivedAfterCompletion
-#else
-#define MAYBE_PrerenderHintReceivedAfterCompletion \
-  PrerenderHintReceivedAfterCompletion
-#endif
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
-                       MAYBE_PrerenderHintReceivedAfterCompletion) {
+                       PrerenderHintReceivedAfterCompletion) {
   base::HistogramTester histogram_tester;
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(GetActiveWebContents());
@@ -2148,16 +2186,8 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
 
 // Edge case: when the prerendering navigation is still reading from the cache,
 // the loader would not be deleted until finishing reading.
-//  TODO(crbug.com/498955649): Flaky on Android device Pixel Tablet
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_ServingToPrerenderingUntilCompletion \
-  DISABLED_ServingToPrerenderingUntilCompletion
-#else
-#define MAYBE_ServingToPrerenderingUntilCompletion \
-  ServingToPrerenderingUntilCompletion
-#endif
 IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
-                       MAYBE_ServingToPrerenderingUntilCompletion) {
+                       ServingToPrerenderingUntilCompletion) {
   base::HistogramTester histogram_tester;
   set_service_deferral_type(
       SearchPreloadTestResponseDeferralType::kDeferChunkedResponseBody);
@@ -2670,18 +2700,8 @@ IN_PROC_BROWSER_TEST_F(SearchPrefetchActivationBeaconBrowserTest,
   WaitForActivationBeacon();
 }
 
-// TODO(crbug.com/393195683): Same as the FetchPrerenderActivated test, the
-// user agent mismatch will cause the test to fail on Android desktop.
-#if BUILDFLAG(IS_DESKTOP_ANDROID)
-#define MAYBE_SearchPrefetchToPrerenderUpgradeActivationBeaconSent \
-  DISABLED_SearchPrefetchToPrerenderUpgradeActivationBeaconSent
-#else
-#define MAYBE_SearchPrefetchToPrerenderUpgradeActivationBeaconSent \
-  SearchPrefetchToPrerenderUpgradeActivationBeaconSent
-#endif
-IN_PROC_BROWSER_TEST_F(
-    SearchPrefetchActivationBeaconBrowserTest,
-    MAYBE_SearchPrefetchToPrerenderUpgradeActivationBeaconSent) {
+IN_PROC_BROWSER_TEST_F(SearchPrefetchActivationBeaconBrowserTest,
+                       SearchPrefetchToPrerenderUpgradeActivationBeaconSent) {
   const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(content::NavigateToURL(GetActiveWebContents(), kInitialUrl));
   SetUpContext();
@@ -2835,42 +2855,46 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
       content::NavigateToURL(GetActiveWebContents(), GURL("about:blank")));
 
   histogram_tester.ExpectUniqueSample(
-      "PreloadServingMetrics.OmniboxDefaultSearchEngine.All", 1 /* kPrefetch */,
+      "PreloadServingMetrics.UsedInstantLoad."
+      "InitiatedByOmniboxDefaultSearchEngine.ToAll",
+      1 /* kPrefetch */, 1);
+  histogram_tester.ExpectTotalCount(
+      "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.All",
-      1);
-  histogram_tester.ExpectTotalCount(
-      "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrefetch",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrerender",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrefetch",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrerender",
       0);
 }
 
@@ -2957,42 +2981,46 @@ IN_PROC_BROWSER_TEST_F(
       content::NavigateToURL(GetActiveWebContents(), GURL("about:blank")));
 
   histogram_tester.ExpectUniqueSample(
-      "PreloadServingMetrics.OmniboxDefaultSearchEngine.All",
+      "PreloadServingMetrics.UsedInstantLoad."
+      "InitiatedByOmniboxDefaultSearchEngine.ToAll",
       0 /* kNoInstantLoad */, 1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadNone",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrerender",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadNone",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrerender",
       0);
 }
 
@@ -3077,42 +3105,46 @@ IN_PROC_BROWSER_TEST_F(SearchPreloadUnifiedBrowserTest,
   // (BFCache -> Prerender -> Prefetch -> NoInstantLoad), so it records
   // kPrerender here.
   histogram_tester.ExpectUniqueSample(
-      "PreloadServingMetrics.OmniboxDefaultSearchEngine.All",
+      "PreloadServingMetrics.UsedInstantLoad."
+      "InitiatedByOmniboxDefaultSearchEngine.ToAll",
       2 /* kPrerender */, 1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.All.All.Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByAll.ToAll."
+      "InstantLoadPrerender",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All.All",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadAll",
       1);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "NoInstantLoad",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadNone",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prefetch",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrefetch",
       0);
   histogram_tester.ExpectTotalCount(
       "PreloadServingMetrics.PageLoad.Clients.PaintTiming."
-      "NavigationToFirstContentfulPaint.OmniboxDefaultSearchEngine.All."
-      "Prerender",
+      "NavigationToFirstContentfulPaint.InitiatedByOmniboxDefaultSearchEngine."
+      "ToAll.InstantLoadPrerender",
       1);
 }
 

@@ -121,6 +121,7 @@
 يُرجى الانتظار بضع دقائق قبل تبديل الحسابات. إذا بدّلت الحساب الآن، فسيتم حذف هذه البيانات.</translation>
 <translation id="3440830787838130530">‏يتيح لك "مدير كلمات المرور في Google" الآن مشاركة أي كلمة مرور مع مجموعة عائلتك بسهولة وأمان</translation>
 <translation id="3445351634096573377">‏يمكنك فتح الروابط من الرسائل والمستندات مباشرةً في Chromium.</translation>
+<translation id="3452692166512968448">‏يستخدم "Gemini في Chromium" ميزة التصفّح التلقائي للعمل في علامات التبويب وإكمال المهام المطلوبة منه. <ph name="BEGIN_LINK" />مزيد من المعلومات<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">‏غير متاح على Chromium Canary</translation>
 <translation id="347967311580159871">‏للوصول إلى الإعدادات الإضافية التي تستخدم البيانات لتحسين تجربة استخدام Chromium، انتقِل إلى <ph name="BEGIN_LINK" />خدمات Google<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">‏لم تتم مشاركة كلمة المرور. يُرجى التحقّق من اتصالك بالإنترنت وأنّك سجَّلت الدخول إلى Chromium. ثم أعِد المحاولة.</translation>
@@ -286,11 +287,11 @@
 <translation id="6680609900732453726">‏للحفاظ على خصوصية بيانات التصفُّح المتخفي، ننصحك بتفعيل خيار مصادقة الجهاز عند إغلاق Chromium</translation>
 <translation id="6696512128741076907">‏يمكنك ضبط Chromium كمتصفّح تلقائي لفتح الروابط على الفور من التطبيقات الأخرى.</translation>
 <translation id="6752854822223394465">‏تعمل مؤسستك حاليًا على إعداد Chromium...</translation>
-<translation id="6777348401413221846">‏فيديو بملء الشاشة حول طريقة ضبط Chromium كمتصفِّح تلقائي: يُرجى فتح إعدادات Chromium في نظام التشغيل iOS، ثم النقر على "تطبيق المتصفِّح التلقائي" (Default Browser App) واختيار Chromium.</translation>
 <translation id="6794054469102824109">‏يؤدي هذا الاختصار إلى فتح لعبة الديناصور في Chromium.</translation>
 <translation id="6820823224820483452">‏تعذّر على متصفِّح Chromium التحقُّق من جميع كلمات المرور. يُرجى إعادة المحاولة غدًا.</translation>
 <translation id="6830782797004194206">‏يمكنك تسجيل الدخول بشكل أسرع باستخدام ميزة "الملء التلقائي" في Chromium</translation>
 <translation id="6831043979455480757">ترجمة</translation>
+<translation id="6832746847700888936">‏تجربة "Gemini في Chromium"</translation>
 <translation id="6852419005633611413">‏الوصول إلى Chromium بشكل أسرع من خلال شريط التطبيقات في الشاشة الرئيسية</translation>
 <translation id="6852799557929001644">‏يمكنك الوصول إلى كلمات مرورك على Chromium وغيرها في التطبيقات الأخرى على هذا الجهاز.</translation>
 <translation id="6911341667534646387">‏مواصلة استخدام بيانات Chromium في حسابك على Google</translation>
@@ -321,6 +322,7 @@
 <translation id="7531461704633548377">‏من Chromium</translation>
 <translation id="7554983317097061001">‏نصيحة من Chromium: انقُل Chromium إلى شريط التطبيقات</translation>
 <translation id="7576863740961052505">‏إدارة إعدادات Chromium</translation>
+<translation id="7656340475565475526">‏ما رأيك بالاستفادة من قدرات Chromium في التصفّح؟</translation>
 <translation id="7674213385180944843">‏افتح الإعدادات &gt; الخصوصية &gt; الكاميرا &gt; Chromium وشغِّل الكاميرا.</translation>
 <translation id="7733418656985455268">‏نصيحة من Chromium: البحث باستخدام "عدسة Google"</translation>
 <translation id="7747820849741499258">‏البحث في Chromium</translation>

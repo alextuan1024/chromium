@@ -11,12 +11,15 @@
 
 #include "base/dcheck_is_on.h"
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
 #include "base/i18n/rtl.h"
+#include "base/location.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/focus/browser_focus_controller.h"
 #include "chrome/browser/ui/views/autofill/popup/custom_cursor_suppressor.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_view_utils.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
@@ -40,11 +43,15 @@
 #include "ui/views/bubble/bubble_border.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/layout/layout_provider.h"
-#include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
 
 #if DCHECK_IS_ON()
 #include "base/containers/fixed_flat_set.h"
+#endif
+
+#if defined(USE_AURA)
+#include "chrome/browser/ui/views/autofill/popup/html_form_popup_observer.h"
+#include "ui/aura/env.h"
 #endif
 
 namespace autofill {
@@ -164,7 +171,7 @@ class PopupBaseView::Widget : public views::Widget {
 
   // views::Widget:
   const ui::ThemeProvider* GetThemeProvider() const override {
-    if (!popup_base_view() || popup_base_view()->GetBrowser()) {
+    if (!popup_base_view() || !popup_base_view()->GetBrowser()) {
       return nullptr;
     }
 
@@ -290,12 +297,20 @@ BrowserWindowInterface* PopupBaseView::GetBrowser() {
       web_contents);
 }
 
-bool PopupBaseView::DoShow() {
+bool PopupBaseView::DoShow(bool show_inactive) {
   if (base::FeatureList::IsEnabled(features::kAutofillPopupUseDeleteSoon) &&
       is_hiding_) {
     return false;
   }
   if (!delegate_) {
+    return false;
+  }
+
+  // Do not show an inactive popup when the parent window is already in the
+  // background. No deactivation event will fire, so on Windows and macOS the
+  // `ZOrderLevel::kSecuritySurface` popup would float over other apps.
+  if (show_inactive && parent_widget_ && !parent_widget_->IsActive()) {
+    HideController(SuggestionHidingReason::kFocusChanged);
     return false;
   }
 
@@ -324,15 +339,40 @@ bool PopupBaseView::DoShow() {
     return false;
   }
 
-  if (GetWebContents()) {
-    custom_cursor_suppressor_.Start(
-        /*max_dimension_dips=*/kMaximumAllowedCustomCursorDimension + 1);
-  } else {
+  if (!GetWebContents()) {
     // `delegate_` is already gone and `WebContents` is destroying itself.
     return false;
   }
 
-  GetWidget()->Show();
+  custom_cursor_suppressor_.Start(
+      /*max_dimension_dips=*/kMaximumAllowedCustomCursorDimension + 1);
+  // On macOS (non-Aura), `PopupBaseView::Widget` uses
+  // `ui::ZOrderLevel::kSecuritySurface`, which already stacks above renderer
+  // popups (`NSPopUpMenuWindowLevel`).
+#if defined(USE_AURA)
+  if (!html_form_popup_observer_ &&
+      base::FeatureList::IsEnabled(
+          features::kAutofillPopupDisallowSimultaneousHtmlFormPopup)) {
+    // `base::Unretained(this)` is safe because `this` owns
+    // `html_form_popup_observer_`, which cancels pending tasks on
+    // destruction.
+    html_form_popup_observer_ = std::make_unique<HtmlFormPopupObserver>(
+        *GetWebContents(),
+        base::BindRepeating(&PopupBaseView::OnHtmlFormPopupShown,
+                            base::Unretained(this)));
+  }
+#endif
+
+  shown_inactive_ = show_inactive;
+  if (show_inactive) {
+    if (new_widget_activatable_ ==
+        views::Widget::InitParams::Activatable::kYes) {
+      GetWidget()->SetProperty(kFocusInactivePopupForAccessibilityKey, true);
+    }
+    GetWidget()->ShowInactive();
+  } else {
+    GetWidget()->Show();
+  }
 
   // Showing the widget can change native focus (which would result in an
   // immediate hiding of the popup). Only start observing after shown.
@@ -352,44 +392,56 @@ void PopupBaseView::DoHide() {
     is_hiding_ = true;
   }
 
+#if defined(USE_AURA)
+  html_form_popup_observer_.reset();
+#endif
+
   if (is_ax_menu_start_event_fired_) {
     // Fire menu end event.
     // The menu start event is delayed until the user
     // navigates into the menu, otherwise some screen readers will ignore
     // any focus events outside of the menu, including a focus event on
     // the form control itself.
-    if (!TrackAndRun(
-            this,
-            [this]() {
-              NotifyAccessibilityEventDeprecated(
-                  ax::mojom::Event::kMenuPopupEnd, true);
-            },
-            [this]() {
-              NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuEnd,
-                                                 true);
-            },
-            [this]() { GetViewAccessibility().EndPopupFocusOverride(); },
-            [this]() {
-              if (parent_widget_) {
-                if (views::FocusManager* focus_manager =
-                        parent_widget_->GetFocusManager()) {
-                  if (View* focused_view = focus_manager->GetFocusedView()) {
-                    focused_view->GetViewAccessibility()
-                        .FireFocusAfterMenuClose();
-                  }
-                }
-              }
-            })) {
-      return;
+    NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuPopupEnd, true);
+    NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuEnd, true);
+    GetViewAccessibility().EndPopupFocusOverride();
+
+    // Also fire an accessible focus event on what currently has focus,
+    // typically the widget associated with this popup.
+    if (parent_widget_) {
+      if (views::FocusManager* focus_manager =
+              parent_widget_->GetFocusManager()) {
+        if (View* focused_view = focus_manager->GetFocusedView()) {
+          focused_view->GetViewAccessibility().FireFocusAfterMenuClose();
+        }
+      }
     }
   }
 
   // The controller is no longer valid after it hides us.
   delegate_ = nullptr;
 
+  hide_if_inactive_closure_.Cancel();
   RemoveWidgetObservers();
 
   if (GetWidget()) {
+#if defined(USE_AURA)
+    // Pause Aura's `WindowOcclusionTracker` until the next task so `Close()`
+    // cannot synchronously trigger occlusion recomputation and destroy callers
+    // up the stack (crbug.com/591913148).
+    // TODO(crbug.com/592511776): Remove once visibility-triggered reloads are
+    // asynchronous.
+    if (base::FeatureList::IsEnabled(
+            features::kAutofillPopupPauseOcclusionOnHide)) {
+      aura::Env::GetInstance()->PauseWindowOcclusionTracking();
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce([] {
+            if (aura::Env::HasInstance()) {
+              aura::Env::GetInstance()->UnpauseWindowOcclusionTracking();
+            }
+          }));
+    }
+#endif
     // Don't call CloseNow() because some of the functions higher up the stack
     // assume the the widget is still valid after this point.
     // http://crbug.com/40312043
@@ -404,35 +456,17 @@ void PopupBaseView::DoHide() {
 }
 
 void PopupBaseView::NotifyAXSelection(views::View& selected_view) {
-  views::ViewTracker selected_view_tracker(&selected_view);
   if (!is_ax_menu_start_event_fired_) {
     // Fire the menu start event once, right before the first item is selected.
     // By firing these and the matching kMenuEnd events, we are telling screen
     // readers that the focus is only changing temporarily, and the screen
     // reader will restore the focus back to the appropriate textfield when the
     // menu closes.
-    if (!TrackAndRun(
-            this,
-            [this]() {
-              NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuStart,
-                                                 true);
-            },
-            [this]() {
-              NotifyAccessibilityEventDeprecated(
-                  ax::mojom::Event::kMenuPopupStart, true);
-            })) {
-      return;
-    }
+    // TODO(crbug.com/514228954): Consider removing accessibility event calls.
+    NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuStart, true);
+    NotifyAccessibilityEventDeprecated(ax::mojom::Event::kMenuPopupStart, true);
 
     is_ax_menu_start_event_fired_ = true;
-  }
-
-  // Ensure the selected view was not destroyed, as e.g. firing native
-  // accessibility events on Windows can synchronously re-enter the browser
-  // thread and destroy the view.
-  // TODO(crbug.com/514228954): Consider removing accessibility event calls.
-  if (!selected_view_tracker.view()) {
-    return;
   }
 
   selected_view.GetViewAccessibility().SetPopupFocusOverride();
@@ -442,8 +476,7 @@ void PopupBaseView::NotifyAXSelection(views::View& selected_view) {
        "PopupSeparatorView", "PopupWarningView", "PopupBaseView",
        "PasswordGenerationPopupViewViews::GeneratedPasswordBox", "PopupRowView",
        "PopupRowWithButtonView", "PopupRowContentView", "MdTextButton",
-       "PopupBnplFootnoteView", "PopupFooterWithLinkView", "PopupNoticeView",
-       "LinkFragment"});
+       "PopupBnplFootnoteView", "PopupNoticeView", "LinkFragment"});
   DCHECK(kDerivedClasses.contains(selected_view.GetClassName()))
       << "If you add a new derived class from AutofillPopupRowView, add it "
          "here and to onSelection(evt) in "
@@ -453,6 +486,24 @@ void PopupBaseView::NotifyAXSelection(views::View& selected_view) {
          "announces the item when selected. Missing class: "
       << selected_view.GetClassName();
 #endif
+}
+
+void PopupBaseView::OnWidgetActivationChanged(views::Widget* widget,
+                                              bool active) {
+  CHECK(widget == parent_widget_ || widget == GetWidget());
+  if (widget == GetWidget() && active) {
+    // Cancel any hide deferred from parent blur or deactivation.
+    hide_if_inactive_closure_.Cancel();
+    return;
+  }
+  if (widget == parent_widget_ && !active && shown_inactive_ &&
+      new_widget_activatable_ == views::Widget::InitParams::Activatable::kYes &&
+      GetWidget() && !GetWidget()->IsActive()) {
+    // On Aura, moving to another window from a focused web page deactivates the
+    // parent window without firing `OnNativeFocusChanged`. Defer hiding so
+    // clicking the popup can still activate it and cancel the hide.
+    ScheduleHideIfInactive();
+  }
 }
 
 void PopupBaseView::OnWidgetBoundsChanged(views::Widget* widget,
@@ -472,13 +523,9 @@ void PopupBaseView::OnWidgetDestroying(views::Widget* widget) {
 
   // Normally this happens at destruct-time or hide-time, but because it depends
   // on |parent_widget_| (which is about to go away), it needs to happen sooner
-  // in this case.
+  // in this case. This also clears |parent_widget_| so it is not accessed
+  // during destruction.
   RemoveWidgetObservers();
-
-  // Because the parent widget is about to be destroyed, we null out the weak
-  // reference to it and protect against possibly accessing it during
-  // destruction (e.g., by attempting to remove observers).
-  parent_widget_ = nullptr;
 
   HideController(SuggestionHidingReason::kWidgetChanged);
 }
@@ -486,11 +533,17 @@ void PopupBaseView::OnWidgetDestroying(views::Widget* widget) {
 void PopupBaseView::RemoveWidgetObservers() {
   if (parent_widget_) {
     parent_widget_->RemoveObserver(this);
+    // Clear `parent_widget_` so it cannot dangle if the parent is destroyed
+    // before asynchronous deletion (`Close()` or `DeleteSoon()`) completes.
+    parent_widget_ = nullptr;
   }
   if (views::Widget* widget = GetWidget()) {
     widget->RemoveObserver(this);
   }
   focus_observation_.Reset();
+#if defined(USE_AURA)
+  html_form_popup_observer_.reset();
+#endif
 }
 
 void PopupBaseView::UpdateClipPath() {
@@ -634,14 +687,9 @@ bool PopupBaseView::DoUpdateBoundsAndRedrawPopup() {
       element_bounds, max_bounds_for_popup, preferred_size,
       kDefaultPreferredPopupSides);
 
-  if (OverlapsWithAnotherPrompt(popup_bounds)) {
-    HideController(SuggestionHidingReason::kOverlappingWithAnotherPrompt);
-    return false;
-  }
-
-  if (BoundsOverlapWithPictureInPictureWindow(popup_bounds)) {
-    HideController(
-        SuggestionHidingReason::kOverlappingWithPictureInPictureWindow);
+  if (std::optional<SuggestionHidingReason> hiding_reason =
+          GetOverlappingPromptHidingReason(popup_bounds)) {
+    HideController(*hiding_reason);
     return false;
   }
 
@@ -655,41 +703,92 @@ bool PopupBaseView::DoUpdateBoundsAndRedrawPopup() {
   return true;
 }
 
-bool PopupBaseView::OverlapsWithAnotherPrompt(
+std::optional<SuggestionHidingReason>
+PopupBaseView::GetOverlappingPromptHidingReason(
     const gfx::Rect& popup_bounds) const {
-  content::WebContents* web_contents = GetWebContents();
-  if (!web_contents) {
-    return false;
+  if (content::WebContents* web_contents = GetWebContents()) {
+    if (BoundsOverlapWithAnyOpenPrompt(popup_bounds, web_contents)) {
+      return SuggestionHidingReason::kOverlappingWithAnotherPrompt;
+    }
+    // On Windows, due to platform-specific implementation details, the previous
+    // check isn't reliable, and fails to detect open prompts. Since the most
+    // critical bubble is the permission bubble, we check for that specifically.
+    if (BoundsOverlapWithOpenPermissionsPrompt(popup_bounds, web_contents)) {
+      return SuggestionHidingReason::kOverlappingWithAnotherPrompt;
+    }
+    const bool blocked_by_html_form_popup =
+        base::FeatureList::IsEnabled(
+            features::kAutofillPopupDisallowSimultaneousHtmlFormPopup)
+            ? HasOpenHtmlFormPopup(web_contents)
+            : BoundsOverlapWithHtmlFormPopup(popup_bounds, web_contents);
+    if (blocked_by_html_form_popup) {
+      return SuggestionHidingReason::kOverlappingWithHtmlFormPopup;
+    }
   }
 
-  if (BoundsOverlapWithAnyOpenPrompt(popup_bounds, web_contents)) {
-    return true;
-  }
-  // On Windows, due to platform-specific implementation details, the previous
-  // check isn't reliable, and fails to detect open prompts. Since the most
-  // critical bubble is the permission bubble, we check for that specifically.
-  if (BoundsOverlapWithOpenPermissionsPrompt(popup_bounds, web_contents)) {
-    return true;
+  // The PiP surface is given the most preference while rendering. So, the
+  // autofill popup should not be shown when the picture in picture window
+  // hides the autofill form behind it.
+  // For more details on how this can happen, see crbug.com/40060742.
+  if (BoundsOverlapWithPictureInPictureWindow(popup_bounds)) {
+    return SuggestionHidingReason::kOverlappingWithPictureInPictureWindow;
   }
 
-  if (BoundsOverlapWithHtmlFormPopup(popup_bounds, web_contents)) {
-    return true;
-  }
-
-  return false;
+  return std::nullopt;
 }
 
+#if defined(USE_AURA)
+void PopupBaseView::OnHtmlFormPopupShown() {
+  if (is_hiding_ || !delegate_ || !GetWidget() || GetWidget()->IsClosed()) {
+    return;
+  }
+  HideController(SuggestionHidingReason::kHtmlFormPopupOpened);
+}
+#endif
+
 void PopupBaseView::OnNativeFocusChanged(gfx::NativeView focused_now) {
+  if (!GetWidget()) {
+    return;
+  }
+
   // TODO(crbug.com/330303918): The focus change is triggered sometimes
   // (reproduced on a Linux release build, on a debug one - no) with
   // `focused_now` == `nullptr` during activatable popup opening, no other
   // widget gets focus then and this widget remains active.
-  // The `!GetWidget()->IsActive()` piece handles this case and prevents
+  // The `GetWidget()->IsActive()` piece handles this case and prevents
   // immediate popup closing.
   // Investigate the reason and either fix it on the appropriate side or make
   // this TODO a regular comment if it works as intended.
-  if (GetWidget() && GetWidget()->GetNativeView() != focused_now &&
-      !GetWidget()->IsActive()) {
+  if (GetWidget()->GetNativeView() == focused_now || GetWidget()->IsActive()) {
+    hide_if_inactive_closure_.Cancel();
+    return;
+  }
+
+  // On Windows and macOS, an inactive activatable popup is a separate top-level
+  // window. Activating it blurs the parent (`focused_now == gfx::NativeView()`)
+  // before the OS activates the popup. Defer hiding until activation settles so
+  // focusing the popup does not dismiss it.
+  if (shown_inactive_ &&
+      new_widget_activatable_ == views::Widget::InitParams::Activatable::kYes &&
+      focused_now == gfx::NativeView()) {
+    ScheduleHideIfInactive();
+    return;
+  }
+
+  HideController(SuggestionHidingReason::kFocusChanged);
+}
+
+void PopupBaseView::ScheduleHideIfInactive() {
+  if (hide_if_inactive_closure_.IsCancelled()) {
+    hide_if_inactive_closure_.Reset(
+        base::BindOnce(&PopupBaseView::HideIfInactive, base::Unretained(this)));
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, hide_if_inactive_closure_.callback());
+  }
+}
+
+void PopupBaseView::HideIfInactive() {
+  if (GetWidget() && !GetWidget()->IsActive()) {
     HideController(SuggestionHidingReason::kFocusChanged);
   }
 }

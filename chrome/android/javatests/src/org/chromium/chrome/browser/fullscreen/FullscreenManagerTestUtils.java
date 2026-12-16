@@ -4,6 +4,7 @@
 
 package org.chromium.chrome.browser.fullscreen;
 
+import android.graphics.RectF;
 import android.os.SystemClock;
 
 import org.hamcrest.Matchers;
@@ -19,6 +20,7 @@ import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.browser_controls.BrowserStateBrowserControlsVisibilityDelegate;
+import org.chromium.chrome.browser.compositor.CompositorViewHolder;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.content_public.browser.RenderCoordinates;
 import org.chromium.content_public.browser.test.util.TouchCommon;
@@ -28,6 +30,51 @@ import java.util.concurrent.TimeoutException;
 
 /** Utility methods for testing the {@link BrowserControlsManager}. */
 public class FullscreenManagerTestUtils {
+    private static final long DRAG_DURATION_MS = 500;
+    private static final int DRAG_DISPATCH_INTERVAL_MS = 16;
+
+    // Slower debug and emulator builds can exceed CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL while
+    // browser controls animate to their target position.
+    private static final long WAIT_FOR_POSITION_TIMEOUT_MS = 5000L;
+
+    /**
+     * Performs a vertical wall-clock drag inside the visible web-content viewport.
+     *
+     * <p>Coordinates are derived from {@link CompositorViewHolder#getVisibleViewport(RectF)} so the
+     * drag stays below the status bar, display cutout, and shown top controls, and above bottom
+     * controls and system navigation bars.
+     *
+     * @param activity The ChromeActivity to drag in.
+     * @param dragDown True to drag downward (top to bottom); false to drag upward (bottom to top).
+     */
+    public static void dragVerticallyInVisibleViewport(ChromeActivity activity, boolean dragDown) {
+        CompositorViewHolder compositorViewHolder = activity.getCompositorViewHolderForTesting();
+        RectF visibleViewport = new RectF();
+        int[] location = new int[2];
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    compositorViewHolder.getVisibleViewport(visibleViewport);
+                    compositorViewHolder.getLocationOnScreen(location);
+                });
+        float x = location[0] + visibleViewport.centerX();
+        float margin = visibleViewport.height() * 0.1f;
+        float topY = location[1] + visibleViewport.top + margin;
+        float bottomY = location[1] + visibleViewport.bottom - margin;
+        float fromY = dragDown ? topY : bottomY;
+        float toY = dragDown ? bottomY : topY;
+        // Drag in real wall-clock time so renderer scroll resampling and DidOverscroll callbacks
+        // process incremental MOVE events instead of coalescing simulated-time bursts.
+        TouchCommon.performWallClockDrag(
+                activity,
+                x,
+                x,
+                fromY,
+                toY,
+                DRAG_DURATION_MS,
+                DRAG_DISPATCH_INTERVAL_MS,
+                /* preventFling= */ true);
+    }
+
     /**
      * Scrolls the underlying web page to show or hide the browser controls.
      *
@@ -44,9 +91,10 @@ public class FullscreenManagerTestUtils {
 
         float dragX = 50f;
         // Use a larger scroll range than the height of the browser controls to ensure we overcome
-        // the delay in a scroll start being sent.
-        float dragStartY = browserControlsHeight * 3;
-        float dragEndY = dragStartY - browserControlsHeight * 2;
+        // the delay in a scroll start being sent, and keep the start coordinate below the status
+        // bar / cutout region when scrolling controls back into view.
+        float dragStartY = browserControlsHeight * 3.5f;
+        float dragEndY = browserControlsHeight * 1.5f;
         int expectedPosition = -browserControlsHeight;
 
         // The top back button toolbar will still be shown on automotive, even in fullscreen mode.
@@ -58,8 +106,17 @@ public class FullscreenManagerTestUtils {
                 dragEndY = tempDragStartY;
             }
         }
-        long downTime = SystemClock.uptimeMillis();
-        TouchCommon.performDragNoFling(activity, dragX, dragX, dragStartY, dragEndY, 100, downTime);
+        // Drag in real wall-clock time so the renderer's scroll resampler does not coalesce
+        // simulated-time events or drop trailing deltas and under-scroll.
+        TouchCommon.performWallClockDrag(
+                activity,
+                dragX,
+                dragX,
+                dragStartY,
+                dragEndY,
+                DRAG_DURATION_MS,
+                DRAG_DISPATCH_INTERVAL_MS,
+                /* preventFling= */ true);
         waitForBrowserControlsPosition(activity, expectedPosition);
     }
 
@@ -77,7 +134,9 @@ public class FullscreenManagerTestUtils {
                     Criteria.checkThat(
                             browserControlsStateProvider.getTopControlOffset(),
                             Matchers.is(position));
-                });
+                },
+                WAIT_FOR_POSITION_TIMEOUT_MS,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
     }
 
     /**
@@ -138,6 +197,8 @@ public class FullscreenManagerTestUtils {
     public static void waitForBrowserControlsToBeMoveable(
             ChromeActivity activity, boolean showControls) {
         waitForBrowserControlsPosition(activity, 0);
+        waitForPageToBeScrollable(
+                ThreadUtils.runOnUiThreadBlocking(() -> activity.getActivityTab()));
 
         final CallbackHelper contentMovedCallback = new CallbackHelper();
         final BrowserControlsStateProvider browserControlsStateProvider =
@@ -180,10 +241,16 @@ public class FullscreenManagerTestUtils {
         for (int i = 0; i < 10; i++) {
             float dragEndY = dragStartY - browserControlsStateProvider.getTopControlsHeight();
 
-            long downTime = SystemClock.uptimeMillis();
             // Avoid fling so that the next drag has the chance to start with a non-moving content.
-            TouchCommon.performDragNoFling(
-                    activity, dragX, dragX, dragStartY, dragEndY, 100, downTime);
+            TouchCommon.performWallClockDrag(
+                    activity,
+                    dragX,
+                    dragX,
+                    dragStartY,
+                    dragEndY,
+                    DRAG_DURATION_MS,
+                    DRAG_DISPATCH_INTERVAL_MS,
+                    /* preventFling= */ true);
 
             try {
                 contentMovedCallback.waitForCallback(0, 1, 500, TimeUnit.MILLISECONDS);

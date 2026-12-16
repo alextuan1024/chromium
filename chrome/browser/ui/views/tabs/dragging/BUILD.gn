@@ -32,7 +32,6 @@ source_set("dragging") {
     "//components/saved_tab_groups/public",
     "//components/tab_groups",
     "//components/tabs:public",
-    "//components/webapps/common",
     "//content/public/browser",
     "//ui/base",
     "//ui/base/dragdrop/mojom",
@@ -66,7 +65,6 @@ source_set("impl") {
     "//chrome/browser/ui:browser_init_state",
     "//chrome/browser/ui:layout_constants",
     "//chrome/browser/ui:sad_tab",
-    "//chrome/browser/ui:ui_features",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/browser_window:create_browser_window",
     "//chrome/browser/ui/omnibox",
@@ -84,7 +82,6 @@ source_set("impl") {
     "//chrome/browser/ui/web_applications",
     "//chrome/browser/ui/web_applications:launch_utils",
     "//chrome/browser/ui/window_feature_controller",
-    "//chrome/browser/web_applications",
     "//components/tab_groups",
     "//components/tabs:public",
     "//components/viz/common",
@@ -115,7 +112,10 @@ source_set("impl") {
   }
 
   if (is_mac) {
-    deps += [ "//components/remote_cocoa/browser" ]
+    deps += [
+      "//components/remote_cocoa/app_shim:features",
+      "//components/remote_cocoa/browser",
+    ]
   }
 }
 
@@ -161,7 +161,7 @@ source_set("browser_tests") {
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/views/frame:browser_view_header",
     "//chrome/browser/ui/views/tabs:tab_strip",
-    "//chrome/test:test_support",
+    "//chrome/test/base:in_process_browser_test",
     "//components/tabs:public",
     "//content/test:test_support",
     "//ui/base",
@@ -197,14 +197,21 @@ if (!is_chromeos_device) {
       "//chrome/browser/ui/views/frame:browser_native_widget_factory",
       "//chrome/browser/ui/views/frame:browser_view_header",
       "//chrome/browser/ui/views/interaction",
+      "//chrome/browser/ui/views/location_bar",
       "//chrome/browser/ui/views/omnibox",
       "//chrome/browser/ui/views/tabs:tab",
       "//chrome/browser/ui/views/tabs:tab_strip",
+      "//chrome/browser/ui/waap",
+      "//chrome/browser/ui/waap:waap_utils",
+      "//chrome/browser/ui/waap:window_metrics_manager",
       "//chrome/browser/ui/web_applications/test:test_support_ui",
       "//chrome/browser/web_applications",
       "//chrome/browser/web_applications:web_applications_test_support",
       "//chrome/common:constants",
-      "//chrome/test:test_support",
+      "//chrome/test/base:in_process_browser_test",
+      "//chrome/test/base:interactive_test_utils",
+      "//chrome/test/base:ui_test_utils",
+      "//chrome/test/interaction",
       "//components/constrained_window",
       "//components/prefs",
       "//components/split_tabs",
@@ -247,6 +254,14 @@ if (!is_chromeos_device) {
         "//chrome/common:non_code_constants",
         "//ui/base/dragdrop:types",
         "//ui/linux:linux_ui",
+      ]
+    }
+
+    if (is_mac) {
+      deps += [
+        "//chrome/browser/ui:view_ids",
+        "//chrome/browser/ui/location_bar",
+        "//components/remote_cocoa/app_shim:features",
       ]
     }
 

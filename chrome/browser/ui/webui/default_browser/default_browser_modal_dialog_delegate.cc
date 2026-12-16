@@ -5,42 +5,30 @@
 #include "chrome/browser/ui/webui/default_browser/default_browser_modal_dialog_delegate.h"
 
 #include <memory>
+#include <utility>
 
-#include "base/task/single_thread_task_runner.h"
-#include "build/branding_buildflags.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/dialogs/browser_dialogs.h"
 #include "chrome/browser/ui/views/web_dialogs/chrome_webui_dialog.h"
 #include "chrome/browser/ui/webui/default_browser/default_browser_modal_ui.h"
+#include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
 #include "chrome/common/webui_url_constants.h"
-#include "components/constrained_window/constrained_window_views.h"
-#include "content/public/browser/web_contents.h"
-#include "content/public/browser/web_ui.h"
-#include "default_browser_modal_dialog_delegate.h"
 #include "net/base/url_util.h"
 #include "ui/base/interaction/element_identifier.h"
-#include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
-#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/size.h"
-#include "ui/views/controls/native/native_view_host.h"
-#include "ui/views/controls/webview/webview.h"
-#include "ui/views/layout/fill_layout.h"
-#include "ui/views/layout/layout_provider.h"
-#include "ui/views/view_class_properties.h"
-#include "ui/views/widget/unique_widget_ptr.h"
-#include "ui/views/widget/widget.h"
+#include "ui/views/widget/scoped_widget.h"
 #include "url/gurl.h"
 
 namespace default_browser {
 
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kDefaultBrowserModalDialogId);
 
-std::unique_ptr<views::Widget> Show(Profile* profile,
-                                    gfx::NativeWindow parent,
-                                    bool use_settings_illustration,
-                                    bool can_pin_to_taskbar,
-                                    bool activate_on_show) {
+views::ScopedWidget Show(Profile* profile,
+                         gfx::NativeWindow parent,
+                         bool use_settings_illustration,
+                         bool can_pin_to_taskbar,
+                         bool activate_on_show,
+                         views::ScopedWidget::OnCloseCallback on_close) {
   GURL url(chrome::kChromeUIDefaultBrowserModalURL);
   if (use_settings_illustration) {
     url = net::AppendQueryParameter(url, "illustration", "true");
@@ -68,7 +56,7 @@ std::unique_ptr<views::Widget> Show(Profile* profile,
   spec.activate_on_show = activate_on_show;
 
   return webui_dialog::ChromeWebUIDialog::Show(
-      parent, std::move(contents_wrapper), spec);
+      parent, std::move(contents_wrapper), spec, std::move(on_close));
 }
 
 }  // namespace default_browser

@@ -85,6 +85,7 @@ class DevToolsFileHelper {
 
   ~DevToolsFileHelper();
 
+  using CanConnectCallback = base::RepeatingCallback<bool()>;
   using CanceledCallback = base::OnceClosure;
   using ConnectCallback = base::OnceCallback<void(bool)>;
   using SaveCallback = base::OnceCallback<void(const std::string&)>;
@@ -117,6 +118,13 @@ class DevToolsFileHelper {
   void Append(const std::string& url,
               const std::string& content,
               base::OnceClosure callback);
+
+  // Restricts Save and Append to files the user picks in a Save As dialog
+  // from now on: forgets files associated with URLs so far, makes every Save
+  // show the Save As dialog, and neither reads nor stores the URL to path
+  // mapping in prefs. Used for remote (untrusted) DevTools frontends. This
+  // cannot be undone.
+  void RestrictToUserMediatedSaves();
 
   // Opens a folder selector dialog, asking the user to select a folder
   // on the local file system to be added as file system with the given
@@ -157,12 +165,15 @@ class DevToolsFileHelper {
   // |add_if_missing| is true, the user will be asked to grant permission to do
   // so, and upon confirming, the |file_system_path| will be remembered in the
   // profile.
+  // Re-checks `can_connect_callback` before connecting and across async steps
+  // so the connection is rejected if the session is no longer allowed.
   // Invokes |connect_callback| with the result.
   void ConnectAutomaticFileSystem(
       const std::string& file_system_path,
       const base::Uuid& file_system_uuid,
       bool add_if_missing,
       const HandlePermissionsCallback& show_info_bar_callback,
+      CanConnectCallback can_connect_callback,
       ConnectCallback connect_callback);
 
   // Disconnects the automatically connected |file_system_path|.
@@ -192,7 +203,9 @@ class DevToolsFileHelper {
   void SaveToFileSelected(const std::string& url,
                           std::string content,
                           bool is_base64,
+                          bool expected_user_mediated_saves_only,
                           SaveCallback callback,
+                          CanceledCallback canceled_callback,
                           const ui::SelectedFileInfo& file_info);
   void InnerAddFileSystem(
       const HandlePermissionsCallback& show_info_bar_callback,
@@ -206,18 +219,21 @@ class DevToolsFileHelper {
       const base::Uuid& file_system_uuid,
       bool add_if_missing,
       const HandlePermissionsCallback& handle_permissions_callback,
+      CanConnectCallback can_connect_callback,
       ConnectCallback connect_callback,
       content::FileSystemAccessPermissionContext::SensitiveEntryResult result);
   void ConnectMissingAutomaticFileSystem(
       const std::string& file_system_path,
       const base::Uuid& file_system_uuid,
       const HandlePermissionsCallback& handle_permissions_callback,
+      CanConnectCallback can_connect_callback,
       ConnectCallback connect_callback,
       bool directory_exists);
   void ConnectUserConfirmedAutomaticFileSystem(
-      ConnectCallback connect_callback,
       const std::string& file_system_path,
       const base::Uuid& file_system_uuid,
+      CanConnectCallback can_connect_callback,
+      ConnectCallback connect_callback,
       bool allowed);
   bool IsUserConfirmedAutomaticFileSystem(
       const std::string& file_system_path,
@@ -236,6 +252,7 @@ class DevToolsFileHelper {
   raw_ptr<DevToolsFileHelper::Storage> storage_;
   typedef std::map<std::string, ui::SelectedFileInfo> SelectedFileInfoMap;
   SelectedFileInfoMap saved_files_;
+  bool user_mediated_saves_only_ = false;
   PrefChangeRegistrar pref_change_registrar_;
   PathToType file_system_paths_;
   std::set<std::string> connected_automatic_file_systems_;

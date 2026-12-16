@@ -14,7 +14,6 @@
 #include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/debug/dump_without_crashing.h"
-#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/json/values_util.h"
@@ -24,7 +23,6 @@
 #include "base/not_fatal_until.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/one_shot_event.h"
-#include "base/strings/string_split.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/to_string.h"
 #include "base/task/sequenced_task_runner.h"
@@ -62,8 +60,6 @@
 #include "chrome/browser/ui/web_applications/web_app_launch_navigation_handle_user_data.h"
 #include "chrome/browser/ui/web_applications/web_app_launch_process.h"
 #include "chrome/browser/ui/web_applications/web_app_tabbed_utils.h"
-#include "chrome/browser/web_applications/link_capturing_features.h"
-#include "chrome/browser/web_applications/locks/app_lock.h"
 #include "chrome/browser/web_applications/mojom/user_display_mode.mojom-shared.h"
 #include "chrome/browser/web_applications/os_integration/os_integration_manager.h"
 #include "chrome/browser/web_applications/web_app_command_scheduler.h"
@@ -73,7 +69,6 @@
 #include "chrome/browser/web_applications/web_app_install_utils.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
-#include "chrome/browser/web_applications/web_app_sync_bridge.h"
 #include "chrome/browser/web_applications/web_app_tab_helper.h"
 #include "chrome/browser/web_applications/web_app_ui_manager.h"
 #include "chrome/browser/web_applications/web_app_utils.h"
@@ -89,7 +84,6 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/site_instance.h"
 #include "content/public/browser/web_contents.h"
-#include "content/public/common/content_features.h"
 #include "extensions/buildflags/buildflags.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom-shared.h"
@@ -111,7 +105,6 @@
 #include "chrome/browser/ash/app_mode/kiosk_web_app_browser_controller.h"
 #include "chrome/browser/ash/system_web_apps/system_web_app_manager.h"
 #include "chrome/browser/ui/ash/system_web_apps/system_web_app_ui_utils.h"
-#include "chrome/browser/web_applications/chromeos_web_app_experiments.h"
 #include "chromeos/ash/experiences/system_web_apps/types/system_web_app_delegate.h"
 #include "chromeos/components/kiosk/kiosk_utils.h"
 #include "chromeos/constants/chromeos_features.h"
@@ -244,51 +237,6 @@ base::DictValue ToDebugDict(const apps::AppLaunchParams& params) {
             params.protocol_handler_launch_url.value_or(GURL()).spec());
   value.Set("omit_from_session_restore", params.omit_from_session_restore);
   return value;
-}
-
-bool IsNavigationCapturingReimplExperimentEnabled(
-    const std::optional<webapps::AppId>& current_browser_app_id,
-    const GURL& url,
-    const std::optional<webapps::AppId>& controlling_app_id,
-    const std::optional<blink::mojom::DisplayMode>& display_mode) {
-  if (display_mode &&
-      !WebAppRegistrar::IsSupportedDisplayModeForNavigationCapture(
-          *display_mode)) {
-    return false;
-  }
-  // Enabling the generic flag turns it on for all navigations.
-  if (base::FeatureList::IsEnabled(features::kPwaNavigationCapturing)) {
-    if (!features::kForcedOffCapturingAppsOnFirstNavigation.Get().empty() &&
-        controlling_app_id.has_value()) {
-      std::vector<std::string> forced_capturing_off_app_ids = base::SplitString(
-          features::kForcedOffCapturingAppsOnFirstNavigation.Get(), ",",
-          base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
-      for (const std::string& forced_capturing_off_app_id :
-           forced_capturing_off_app_ids) {
-        if (controlling_app_id == forced_capturing_off_app_id) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-#if BUILDFLAG(IS_CHROMEOS)
-  // Check application-specific flags.
-  if (controlling_app_id.has_value() &&
-      ::web_app::ChromeOsWebAppExperiments::
-          IsNavigationCapturingReimplEnabledForTargetApp(*controlling_app_id)) {
-    return true;
-  }
-  if (current_browser_app_id.has_value() &&
-      ::web_app::ChromeOsWebAppExperiments::
-          IsNavigationCapturingReimplEnabledForSourceApp(
-              *current_browser_app_id, url)) {
-    return true;
-  }
-#endif
-
-  return false;
 }
 
 void RecordDiyOrCraftedAppLaunch(const WebApp& web_app) {
@@ -602,10 +550,7 @@ BrowserWindowInterface* ReparentWebContentsIntoAppBrowser(
   blink::mojom::DisplayMode display_mode =
       registrar.GetAppEffectiveDisplayMode(app_id);
 
-  // The current browser, in this situation, is a browser tab, so std::nullopt
-  // is appropriate for `current_browser_app_id`.
-  if (IsNavigationCapturingReimplExperimentEnabled(
-          /*current_browser_app_id=*/std::nullopt, launch_url, app_id,
+  if (WebAppRegistrar::IsSupportedDisplayModeForNavigationCapture(
           display_mode)) {
     // The Intent Picker needs to respect kFocusExisting and kNavigateExisting,
     // by focusing such apps in the background instead of re-parenting the
@@ -787,6 +732,9 @@ BrowserWindowInterface* CreateWebAppWindowMaybeWithHomeTab(
   const bool is_popup =
       params.type == BrowserWindowInterface::Type::TYPE_APP_POPUP;
   BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
+  if (!browser) {
+    return nullptr;
+  }
   CHECK(GenerateApplicationNameFromAppId(app_id) ==
         BrowserInitState::From(browser)->create_params().app_name);
   if (!is_popup) {
@@ -881,8 +829,8 @@ void UpdateLaunchMetricsAndStats(const webapps::AppId& app_id,
       Profile::FromBrowserContext(web_contents->GetBrowserContext());
 
   WebAppProvider::GetForLocalAppsUnchecked(profile)
-      ->sync_bridge_unsafe()
-      .SetAppLastLaunchTime(app_id, base::Time::Now());
+      ->scheduler()
+      .RecordAppLaunch(app_id, base::Time::Now());
 
 #if BUILDFLAG(IS_CHROMEOS)
   if (ash::GetSystemWebAppTypeForAppId(profile, app_id)) {

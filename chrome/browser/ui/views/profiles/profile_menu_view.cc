@@ -18,6 +18,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/time/time.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
@@ -43,7 +44,6 @@
 #include "chrome/browser/signin/signin_hats_util.h"
 #include "chrome/browser/signin/signin_promo_util.h"
 #include "chrome/browser/signin/signin_ui_util.h"
-#include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/sync/sync_ui_util.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -77,6 +77,7 @@
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/feature_engagement/public/feature_constants.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/signin/core/browser/account_preview_data_service.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_metrics.h"
@@ -84,6 +85,7 @@
 #include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/identity_utils.h"
 #include "components/signin/public/identity_manager/primary_account_mutator.h"
 #include "components/subscription_eligibility/ai_subscription_tier_names.h"
 #include "components/sync/service/sync_service.h"
@@ -103,6 +105,10 @@
 #include "ui/views/widget/widget.h"
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+#include "base/memory/weak_ptr.h"
+#include "chrome/browser/signin/account_switching_manager.h"
+#include "chrome/browser/signin/account_switching_manager_factory.h"
+#include "chrome/browser/signin/account_switching_metrics.h"
 #include "chrome/browser/signin/cross_device_signin_promo_manager.h"
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
@@ -254,21 +260,28 @@ void ProfileMenuView::OnManageGoogleAccountButtonClicked() {
 
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(&profile());
-  CHECK(identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin),
-        base::NotFatalUntil::M162);
+  // TODO(crbug.com/591403451): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   NavigateToGoogleAccountPage(
       &profile(),
       identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
           .email);
 }
 
-void ProfileMenuView::OnGuestProfileButtonClicked() {
+void ProfileMenuView::OnGuestProfileButtonClicked(const ui::Event& event) {
   OnActionableItemClicked(ActionableItem::kGuestProfileButton);
   if (!perform_menu_actions()) {
     return;
   }
-  CHECK(profiles::IsGuestModeEnabled(profile()), base::NotFatalUntil::M162);
-  profiles::SwitchToGuestProfile();
+  // TODO(crbug.com/590230957): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(profiles::IsGuestModeEnabled(profile()));
+  const base::TimeTicks trigger_time = event.type() == ui::EventType::kUnknown
+                                           ? base::TimeTicks()
+                                           : event.time_stamp();
+  profiles::SwitchToGuestProfile(
+      base::OnceCallback<void(BrowserWindowInterface*)>(), trigger_time);
 }
 
 void ProfileMenuView::OnExitProfileButtonClicked() {
@@ -436,8 +449,8 @@ void ProfileMenuView::OnSignoutButtonClicked() {
               kUserMenu_SignOutAllAccounts);
 }
 
-void ProfileMenuView::OnOtherProfileSelected(
-    const base::FilePath& profile_path) {
+void ProfileMenuView::OnOtherProfileSelected(const base::FilePath& profile_path,
+                                             const ui::Event& event) {
   OnActionableItemClicked(ActionableItem::kOtherProfileButton);
   if (!perform_menu_actions()) {
     return;
@@ -447,6 +460,9 @@ void ProfileMenuView::OnOtherProfileSelected(
     GetWidget()->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
     // Switch to the selected profile and launch a HaTS survey for the
     // associated non-webapp browser.
+    const base::TimeTicks trigger_time = event.type() == ui::EventType::kUnknown
+                                             ? base::TimeTicks()
+                                             : event.time_stamp();
     profiles::SwitchToProfile(
         profile_path, /*always_create=*/false,
         base::BindOnce([](BrowserWindowInterface* browser) {
@@ -456,7 +472,8 @@ void ProfileMenuView::OnOtherProfileSelected(
           signin::LaunchHatsSurveyForProfile(
               kHatsSurveyTriggerIdentitySwitchProfileFromProfileMenu,
               browser->GetProfile());
-        }));
+        }),
+        /*open_command_line_urls=*/false, trigger_time);
   } else {
     // Open the same web app for another profile.
     // On non-macOS the only allowlisted case is PasswordManager WebApp, which
@@ -512,7 +529,10 @@ void ProfileMenuView::OnEditProfileButtonClicked() {
   if (!perform_menu_actions()) {
     return;
   }
-  chrome::ShowSettingsSubPage(&browser(), chrome::kManageProfileSubPage);
+  // Closing the menu may delete `this`.
+  BrowserWindowInterface* browser_ptr = &browser();
+  GetWidget()->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
+  chrome::ShowEditProfile(browser_ptr);
 }
 
 void ProfileMenuView::OnYourSavedInfoSettingsButtonClicked() {
@@ -577,9 +597,9 @@ void ProfileMenuView::SetMenuTitleForAccessibility() {
   AccountInfo account_info =
       identity_manager->FindExtendedAccountInfo(core_account_info);
 
-  switch (signin_util::GetSignedInState(identity_manager)) {
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn: {
+  switch (signin::GetSignedInState(identity_manager)) {
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn: {
       std::string profile_user_display_name, profile_user_email;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
       profile_user_display_name = profile().GetPrefs()->GetString(
@@ -593,14 +613,14 @@ void ProfileMenuView::SetMenuTitleForAccessibility() {
               : base::UTF8ToUTF16(profile_user_display_name);
       menu_subtitle_ = base::UTF8ToUTF16(profile_user_email);  // Often empty.
     } break;
-    case signin_util::SignedInState::kSyncPaused:
-    case signin_util::SignedInState::kSignInPending:
+    case signin::SignedInState::kSyncPaused:
+    case signin::SignedInState::kSignInPending:
       menu_title_ = base::UTF8ToUTF16(account_info.GetFullName().value_or(""));
       menu_subtitle_ =
           l10n_util::GetStringUTF16(IDS_PROFILES_LOCAL_PROFILE_STATE);
       break;
-    case signin_util::SignedInState::kSyncing:
-    case signin_util::SignedInState::kSignedIn:
+    case signin::SignedInState::kSyncing:
+    case signin::SignedInState::kSignedIn:
       menu_title_ = base::UTF8ToUTF16(account_info.GetFullName().value_or(""));
       menu_subtitle_ = base::UTF8ToUTF16(account_info.GetEmail());
       break;
@@ -744,9 +764,9 @@ ProfileMenuView::GetIdentitySectionParams(const ProfileAttributesEntry& entry) {
   ActionableItem button_type = ActionableItem::kSigninAccountButton;
   signin_metrics::AccessPoint access_point =
       signin_metrics::AccessPoint::kProfileMenuPrimaryButton;
-  switch (signin_util::GetSignedInState(identity_manager)) {
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn: {
+  switch (signin::GetSignedInState(identity_manager)) {
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn: {
       if (!signin::CanOfferSignInForPromos(profile())) {
         break;
       }
@@ -758,9 +778,9 @@ ProfileMenuView::GetIdentitySectionParams(const ProfileAttributesEntry& entry) {
       }
       signin::AccountPreviewDataService* account_preview_data_service =
           AccountPreviewDataServiceFactory::GetForProfile(&profile());
-      AccountInfo account_info_for_promos =
-          signin_ui_util::GetSingleAccountForPromos(
-              identity_manager, account_preview_data_service);
+      AccountInfo account_info_for_promos = signin::GetSingleAccountForPromos(
+          identity_manager, account_preview_data_service,
+          g_browser_process->local_state());
       signin_metrics::LogSignInOffered(
           access_point,
           account_info_for_promos.IsEmpty()
@@ -830,7 +850,7 @@ ProfileMenuView::GetIdentitySectionParams(const ProfileAttributesEntry& entry) {
               /*height=*/kIdentityImageSizeForButton, profiles::SHAPE_CIRCLE));
       break;
     }
-    case signin_util::SignedInState::kSignedIn:
+    case signin::SignedInState::kSignedIn:
       if (promo_info_.type.has_value()) {
         switch (promo_info_.type.value()) {
           case signin::ProfileMenuAvatarButtonPromoInfo::Type::
@@ -896,14 +916,14 @@ ProfileMenuView::GetIdentitySectionParams(const ProfileAttributesEntry& entry) {
         params.email_subtitle = base::UTF8ToUTF16(primary_account_info.email);
       }
       break;
-    case signin_util::SignedInState::kSyncing:
+    case signin::SignedInState::kSyncing:
       // No button.
       params.email_subtitle = base::UTF8ToUTF16(primary_account_info.email);
       break;
-    case signin_util::SignedInState::kSignInPending:
+    case signin::SignedInState::kSignInPending:
     // Only reachable when the sync service is not available, so it is treated
     // as `kSignInPending`.
-    case signin_util::SignedInState::kSyncPaused:
+    case signin::SignedInState::kSyncPaused:
       button_type = ActionableItem::kSigninReauthButton;
       params.subtitle = l10n_util::GetStringFUTF16(
           IDS_SETTINGS_PENDING_STATE_DESCRIPTION,
@@ -992,14 +1012,14 @@ void ProfileMenuView::MaybeBuildChromeAccountSettingsButton() {
   }
 
   // Show the settings button only when signed in to Chrome or pending sign in.
-  switch (signin_util::GetSignedInState(identity_manager)) {
-    case signin_util::SignedInState::kSignInPending:
-    case signin_util::SignedInState::kSignedIn:
+  switch (signin::GetSignedInState(identity_manager)) {
+    case signin::SignedInState::kSignInPending:
+    case signin::SignedInState::kSignedIn:
       break;
-    case signin_util::SignedInState::kSyncPaused:
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn:
-    case signin_util::SignedInState::kSyncing:
+    case signin::SignedInState::kSyncPaused:
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn:
+    case signin::SignedInState::kSyncing:
       return;
   }
 
@@ -1037,8 +1057,8 @@ void ProfileMenuView::MaybeBuildChromeAccountSettingsButtonWithSync() {
       &(features::IsRoundedIconsEnabled()
             ? vector_icons::kSettingsIcon
             : vector_icons::kSettingsChromeRefreshOldIcon);
-  if (signin_util::GetSignedInState(identity_manager) ==
-      signin_util::SignedInState::kSyncing) {
+  if (signin::GetSignedInState(identity_manager) ==
+      signin::SignedInState::kSyncing) {
     // Indicates clearly that Sync is ON.
     message_id = IDS_PROFILES_OPEN_SYNC_SETTINGS_BUTTON;
     icon = &(features::IsRoundedIconsEnabled() ? vector_icons::kSyncIcon
@@ -1084,15 +1104,15 @@ void ProfileMenuView::MaybeBuildManageGoogleAccountButton() {
     return;
   }
 
-  switch (signin_util::GetSignedInState(identity_manager)) {
-    case signin_util::SignedInState::kSignInPending:
-    case signin_util::SignedInState::kSyncPaused:
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn:
+  switch (signin::GetSignedInState(identity_manager)) {
+    case signin::SignedInState::kSignInPending:
+    case signin::SignedInState::kSyncPaused:
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn:
       // Do not show the button.
       return;
-    case signin_util::SignedInState::kSignedIn:
-    case signin_util::SignedInState::kSyncing:
+    case signin::SignedInState::kSignedIn:
+    case signin::SignedInState::kSyncing:
       // Show the button.
       break;
   }
@@ -1246,6 +1266,76 @@ void ProfileMenuView::OnCrossDeviceSigninButtonClicked() {
                                 CrossDeviceSigninPromoEntryPoint::kProfileMenu,
                                 base::DoNothing());
 }
+
+void ProfileMenuView::MaybeBuildSwitchAccountButton() {
+  CHECK(!profile().IsGuestSession());
+  signin::AccountSwitchingManager* account_switching_manager =
+      AccountSwitchingManagerFactory::GetForProfile(&profile());
+  if (!account_switching_manager) {
+    return;
+  }
+
+  std::optional<AccountInfo> target_account =
+      account_switching_manager->GetSwitchBackTargetAccount();
+  if (!target_account.has_value()) {
+    return;
+  }
+
+  AddProfileManagementFeatureButton(
+      features::IsRoundedIconsEnabled() ? vector_icons::kUndoIcon
+                                        : vector_icons::kUndoOldIcon,
+      signin::GetAccountSwitchingProfileMenuButtonLabel(
+          target_account->GetEmail()),
+      base::BindRepeating(&ProfileMenuView::OnSwitchAccountButtonClicked,
+                          base::Unretained(this)));
+  signin::RecordAccountSwitchingSwitchBackEvent(
+      signin::AccountSwitchingSwitchBackEvent::kRowShown);
+}
+
+void ProfileMenuView::OnSwitchAccountButtonClicked() {
+  OnActionableItemClicked(ActionableItem::kSwitchAccountButton);
+  if (!perform_menu_actions()) {
+    return;
+  }
+  // Closing the menu may delete `this`.
+  BrowserWindowInterface* browser_ptr = &browser();
+  Profile* profile_ptr = &profile();
+  GetWidget()->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
+  signin::AccountSwitchingManager* account_switching_manager =
+      AccountSwitchingManagerFactory::GetForProfile(profile_ptr);
+  SigninViewController* signin_view_controller =
+      SigninViewController::From(browser_ptr);
+  if (!account_switching_manager || !signin_view_controller) {
+    signin::RecordAccountSwitchingSwitchBackConfirmationDialogEvent(
+        signin::AccountSwitchingSwitchBackConfirmationDialogEvent::
+            kNotDisplayed);
+    return;
+  }
+
+  std::optional<AccountInfo> target_account =
+      account_switching_manager->GetSwitchBackTargetAccount();
+  if (!target_account.has_value()) {
+    signin::RecordAccountSwitchingSwitchBackConfirmationDialogEvent(
+        signin::AccountSwitchingSwitchBackConfirmationDialogEvent::
+            kNotDisplayed);
+    return;
+  }
+
+  signin_view_controller->ShowAccountSwitchingSwitchBackConfirmationDialog(
+      target_account->GetCoreAccountInfo(),
+      base::BindOnce(
+          [](base::WeakPtr<Profile> profile) {
+            if (!profile) {
+              return;
+            }
+            if (signin::AccountSwitchingManager* manager =
+                    AccountSwitchingManagerFactory::GetForProfile(
+                        profile.get())) {
+              manager->SwitchBackAccount();
+            }
+          },
+          profile_ptr->GetWeakPtr()));
+}
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 void ProfileMenuView::GetProfilesForOtherProfilesSection(
@@ -1357,4 +1447,8 @@ void ProfileMenuView::BuildProfileManagementFeatureButtons() {
       l10n_util::GetStringUTF16(IDS_PROFILE_MENU_MANAGE_PROFILES),
       base::BindRepeating(&ProfileMenuView::OnManageProfilesButtonClicked,
                           base::Unretained(this)));
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  MaybeBuildSwitchAccountButton();
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 }

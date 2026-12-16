@@ -21,11 +21,11 @@ import org.mockito.Spy;
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.transit.Station;
 import org.chromium.base.test.transit.TravelException;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
-import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.Restriction;
@@ -41,7 +41,6 @@ import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.transit.settings.SettingsStation;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.test.util.DeviceRestriction;
 
@@ -167,7 +166,6 @@ public class UmaActivityObserverTest {
 
     @Test
     @LargeTest
-    @DisabledTest(message = "https://crbug.com/584826340")
     public void testSessionPreservedInSettings() throws Exception {
         // When settings are shown in a tab, the settings "activity" is the tabbed activity itself.
         boolean settingsInTab = SettingsInTab.shouldOpenSettingsInTab();
@@ -181,7 +179,8 @@ public class UmaActivityObserverTest {
         mInOrder.verify(mUmaSessionStatsJniSpy, Mockito.times(0)).umaEndSession();
 
         // Open settings, preserving the session.
-        SettingsStation settingsStation = pageInFirstWindow.openRegularTabAppMenu().openSettings();
+        Station<?> settingsStation =
+                pageInFirstWindow.openRegularTabAppMenu().openSettings().getHostStation();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     Assert.assertEquals(
@@ -200,7 +199,9 @@ public class UmaActivityObserverTest {
             CriteriaHelper.pollUiThread(
                     () ->
                             ApplicationStatus.getStateForActivity(settingsStation.getActivity())
-                                    == ActivityState.STOPPED);
+                                    == ActivityState.STOPPED,
+                    10000L,
+                    CriteriaHelper.DEFAULT_POLLING_INTERVAL);
             mInOrder.verify(mUmaSessionStatsJniSpy, Mockito.times(0)).umaResumeSession();
             mInOrder.verify(mUmaSessionStatsJniSpy, Mockito.times(1)).umaEndSession();
         } finally {

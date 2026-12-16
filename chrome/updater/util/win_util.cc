@@ -21,6 +21,7 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,6 +49,7 @@
 #include "base/process/kill.h"
 #include "base/process/launch.h"
 #include "base/process/process.h"
+#include "base/process/process_handle.h"
 #include "base/process/process_iterator.h"
 #include "base/scoped_native_library.h"
 #include "base/strings/cstring_view.h"
@@ -60,6 +62,7 @@
 #include "base/synchronization/waitable_event.h"
 #include "base/system/sys_info.h"
 #include "base/time/time.h"
+#include "base/types/expected.h"
 #include "base/types/expected_macros.h"
 #include "base/uuid.h"
 #include "base/version.h"
@@ -452,6 +455,19 @@ std::wstring GetAppClientsKey(const std::wstring& app_id) {
   return base::StrCat({CLIENTS_KEY, SanitizeAppId(app_id)});
 }
 
+bool AppClientsKeyExists(UpdaterScope scope, const std::string& app_id) {
+  const HKEY root = UpdaterScopeToHKeyRoot(scope);
+  const std::wstring app_clients_key = GetAppClientsKey(app_id);
+  for (const REGSAM access_mask : {KEY_WOW64_32KEY, KEY_WOW64_64KEY}) {
+    if (base::win::RegKey().Open(root, app_clients_key.c_str(),
+                                 KEY_READ | access_mask) !=
+        ERROR_FILE_NOT_FOUND) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::wstring GetAppClientStateKey(const std::string& app_id) {
   return GetAppClientStateKey(base::UTF8ToWide(app_id));
 }
@@ -712,6 +728,13 @@ HResultOr<DWORD> ShellExecuteAndWait(const base::FilePath& file_path,
           << ", parameters:" << parameters << ", verb:" << verb;
   CHECK(!file_path.empty());
 
+  base::FilePath system_dir;
+  if (!base::PathService::Get(base::DIR_SYSTEM, &system_dir)) {
+    const HRESULT hr = HRESULTFromLastError();
+    VPLOG(1) << __func__ << ": Failed to get DIR_SYSTEM";
+    return base::unexpected(hr);
+  }
+
   const HWND hwnd = CreateForegroundParentWindowForUAC();
   const absl::Cleanup destroy_window = [&] {
     if (hwnd) {
@@ -728,7 +751,7 @@ HResultOr<DWORD> ShellExecuteAndWait(const base::FilePath& file_path,
   shell_execute_info.lpVerb = verb.c_str();
   shell_execute_info.lpFile = file_path.value().c_str();
   shell_execute_info.lpParameters = parameters.c_str();
-  shell_execute_info.lpDirectory = NULL;
+  shell_execute_info.lpDirectory = system_dir.value().c_str();
   shell_execute_info.nShow = SW_SHOW;
   shell_execute_info.hInstApp = NULL;
 
@@ -900,7 +923,7 @@ bool IsServiceRunning(const std::wstring& service_name) {
   }
 
   VLOG(1) << "IsServiceRunning. service_name: " << service_name
-          << ", status: " << std::hex << status.dwCurrentState;
+          << ", status: " << absl::StreamFormat("%#x", status.dwCurrentState);
   return status.dwCurrentState == SERVICE_RUNNING ||
          status.dwCurrentState == SERVICE_START_PENDING;
 }
@@ -945,6 +968,14 @@ bool EnableSecureDllLoading() {
 #endif
 
   return ::SetDefaultDllDirectories(kDirectoryFlags);
+}
+
+bool SetCurrentDirectoryToSystem() {
+  std::array<wchar_t, MAX_PATH> system_dir = {};
+  const UINT len = ::GetSystemDirectory(system_dir.data(),
+                                        static_cast<UINT>(system_dir.size()));
+  return len > 0 && len < system_dir.size() &&
+         ::SetCurrentDirectory(system_dir.data()) != 0;
 }
 
 bool EnableProcessHeapMetadataProtection() {
@@ -1027,14 +1058,9 @@ void StopProcessesUnderPath(const base::FilePath& path,
         return false;
       }
 
-      DWORD path_len = MAX_PATH;
-      wchar_t path_string[MAX_PATH];
-      if (!::QueryFullProcessImageName(process.Handle(), 0, path_string,
-                                       &path_len)) {
-        return false;
-      }
-
-      return path_prefix_.IsParent(base::FilePath(path_string));
+      const base::FilePath path =
+          base::GetProcessExecutablePath(process.Handle());
+      return !path.empty() && path_prefix_.IsParent(path);
     }
 
    private:
@@ -1564,16 +1590,6 @@ std::wstring StringFromGuid(const GUID& guid) {
   return guid_string;
 }
 
-bool StoreRunTimeEnrollmentToken(const std::string& enrollment_token) {
-  VLOG(1) << __func__ << ": " << enrollment_token;
-  return base::win::RegKey(HKEY_LOCAL_MACHINE,
-                           GetAppClientsKey(kUpdaterAppId).c_str(),
-                           Wow6432(KEY_SET_VALUE))
-             .WriteValue(kRegValueCloudManagementEnrollmentToken,
-                         base::SysUTF8ToWide(enrollment_token).c_str()) ==
-         ERROR_SUCCESS;
-}
-
 std::optional<base::FilePath> GetBundledEnterpriseCompanionExecutablePath(
     UpdaterScope scope) {
   std::optional<base::FilePath> install_dir =
@@ -1679,9 +1695,8 @@ void LogComCaller(base::cstring_view caller_func) {
   Microsoft::WRL::ComPtr<ICallingProcessInfo> calling_proc_info;
   HRESULT hr = ::CoGetCallContext(IID_PPV_ARGS(&calling_proc_info));
   if (FAILED(hr)) {
-    VLOG(2) << caller_func
-            << ": Unable to get ICallingProcessInfo interface: " << std::hex
-            << hr;
+    VLOG(2) << caller_func << ": Unable to get ICallingProcessInfo interface: "
+            << absl::StreamFormat("%#x", hr);
     return;
   }
 
@@ -1694,7 +1709,7 @@ void LogComCaller(base::cstring_view caller_func) {
   if (FAILED(hr)) {
     VLOG(2) << caller_func
             << ": ICallingProcessInfo::OpenCallerProcessHandle failed: "
-            << std::hex << hr;
+            << absl::StreamFormat("%#x", hr);
     return;
   }
 
@@ -1727,6 +1742,28 @@ std::optional<base::win::AccessToken> GetLoggedOnUserToken() {
   return base::win::AccessToken::FromProcess(
       process.Handle(), /*impersonation=*/false,
       TOKEN_IMPERSONATE | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE);
+}
+
+namespace internal {
+
+bool IsInteractiveMedium(DWORD session_id,
+                         DWORD integrity_level,
+                         bool is_app_container) {
+  return session_id != 0 && session_id != MAXDWORD &&
+         integrity_level == SECURITY_MANDATORY_MEDIUM_RID && !is_app_container;
+}
+
+}  // namespace internal
+
+bool IsInteractiveMediumToken(const base::win::AccessToken& token) {
+  return internal::IsInteractiveMedium(
+      token.SessionId(), token.IntegrityLevel(), token.IsAppContainer());
+}
+
+bool IsCurrentProcessInteractiveMedium() {
+  const std::optional<base::win::AccessToken> token =
+      base::win::AccessToken::FromCurrentProcess();
+  return token && IsInteractiveMediumToken(*token);
 }
 
 void DismissAppStartingCursor() {

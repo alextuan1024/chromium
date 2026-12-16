@@ -25,7 +25,6 @@
 #include "services/metrics/public/cpp/ukm_source.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "third_party/blink/public/common/features.h"
-#include "third_party/blink/public/common/fingerprinting_protection/noise_token.h"
 #include "third_party/blink/public/mojom/css/preferred_color_scheme.mojom.h"
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 #include "third_party/blink/public/mojom/media/capture_handle_config.mojom.h"
@@ -39,6 +38,7 @@
 #endif
 
 namespace cc {
+struct BrowserControlsAnimationParams;
 struct BrowserControlsOffsetTagModifications;
 }  // namespace cc
 
@@ -202,6 +202,11 @@ class CONTENT_EXPORT PageImpl : public Page {
       const std::optional<cc::BrowserControlsOffsetTagModifications>&
           offset_tag_modifications);
 
+  // Starts an animation of the browser controls visible heights in the
+  // renderer of this Page's main frame. ControlsInBrowser must be enabled.
+  void StartBrowserControlsAnimation(
+      const cc::BrowserControlsAnimationParams& params);
+
   float GetPageScaleFactor() const;
 
   void set_load_progress(double load_progress) {
@@ -351,16 +356,6 @@ class CONTENT_EXPORT PageImpl : public Page {
   // Whether the first visually non-empty paint has occurred.
   bool did_first_visually_non_empty_paint_ = false;
 
-  // A 64 bit token used as the initial hash value for canvas noising per page,
-  // where nullopt indicates canvas noising should not be enabled for the page.
-  // The initial hash value will be a combination of the main frame's origin and
-  // the browser context (see
-  // content/browser/fingerprinting_protection/canvas_noise_token_data.h for
-  // more details). Modifying the token value must happen prior to the commit of
-  // the page's main frame navigation and will be communicated to the renderer
-  // process during commit via CommitNavigationParams.
-  std::optional<blink::NoiseToken> canvas_noise_token_ = std::nullopt;
-
   // The theme color for the underlying document as specified
   // by theme-color meta tag.
   std::optional<SkColor> main_document_theme_color_;
@@ -429,9 +424,11 @@ class CONTENT_EXPORT PageImpl : public Page {
   // Whether the page is overriding the user agent or not.
   bool is_overriding_user_agent_ = false;
 
-  // This is used to re-commit when restoring a page from the BackForwardCache
-  // or when activating a prerendered page, with the same params as the original
-  // navigation.
+  // Saved commit parameters used as a base for BFCache and prerender
+  // activation. Fields such as insecure_request_policy and
+  // insecure_navigations_set can become stale when updated by dynamic CSP after
+  // the original navigation commits. Refresh mutable state from the activation
+  // snapshot or history entry before recommitting.
   mojom::DidCommitProvisionalLoadParamsPtr last_commit_params_;
 
   // Token used to deterministically generate the opaque origin for the

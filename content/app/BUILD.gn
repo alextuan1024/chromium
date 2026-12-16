@@ -16,6 +16,7 @@ content_app_deps = [
   "//base:i18n",
   "//content:export",
   "//content:sandbox_helper_win",
+  "//content/public/app:app_interface",
   "//content/public/common:common_sources",
   "//crypto",
   "//mojo/core/embedder",
@@ -172,6 +173,7 @@ if (is_mac) {
     deps = [
       "//base:compiler_specific",
       "//base/allocator:early_zone_registration_apple",
+      "//content/public/app:aperitif_headers",
       "//sandbox/mac:seatbelt",
     ]
     visibility = [ "//content/public/app:aperitif" ]

@@ -59,7 +59,7 @@ export function getHtml(this: ReadAnythingToolbarElement) {
   ${this.isAiPlaybackUiEnabled_ ? html`
     <cr-icon-button
         class="toolbar-button ${this.isAiPlaybackActive ? 'active' : ''}"
-        id="ai-playback-toggle"
+        id="ai-playback-toggle" ?disabled="${!this.hasContent}"
         aria-label="${this.isAiPlaybackActive ?
             this.i18n('aiPlaybackTurnOff') :
             this.i18n('aiPlaybackTurnOn')}"
@@ -100,7 +100,7 @@ export function getHtml(this: ReadAnythingToolbarElement) {
       @open-settings-submenu="${this.onOpenSettingsSubmenu_}">
   </settings-menu>
   <presentation-menu id="presentationMenu" class="settings-submenu"
-      .presentationState="${this.presentationState}"
+      .webUiOwner="${this.webUiOwner}"
       @close-all-menus="${this.onCloseAllMenus_}">
   </presentation-menu>
   <font-size-menu id="fontSizeMenu" .fontSize="${this.fontSize}">
@@ -130,10 +130,11 @@ export function getHtml(this: ReadAnythingToolbarElement) {
       .nonModal="${true}" .lineFocusStyle="${this.lineFocusStyle}"
       .lineFocusEnabled="${this.lineFocusEnabled}"
       .lineFocusMovement="${this.lineFocusMovement}"
+      .canTranslate="${this.canTranslate}"
       @close-all-menus="${this.onCloseAllMenus_}">
   </line-focus-menu>
   <appearance-menu id="appearanceMenu" class="settings-submenu" non-modal
-      .theme="${this.theme}" .presentationState="${this.presentationState}"
+      .theme="${this.theme}" .webUiOwner="${this.webUiOwner}"
       @close-all-menus="${this.onCloseAllMenus_}">
   </appearance-menu>
   <audio-menu id="audioMenu" class="settings-submenu" non-modal

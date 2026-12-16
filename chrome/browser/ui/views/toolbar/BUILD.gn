@@ -248,6 +248,7 @@ source_set("impl") {
     "//chrome/browser:flags",
     "//chrome/browser:primitives",
     "//chrome/browser:resources",
+    "//chrome/browser/background/glic",
     "//chrome/browser/bookmarks",
     "//chrome/browser/extensions",
     "//chrome/browser/external_protocol",
@@ -267,7 +268,6 @@ source_set("impl") {
     "//chrome/browser/profiles:profile_manager",
     "//chrome/browser/profiles:profile_util",
     "//chrome/browser/search",
-    "//chrome/browser/sharing_hub",
     "//chrome/browser/signin",
     "//chrome/browser/sync",
     "//chrome/browser/sync:factories",
@@ -400,10 +400,18 @@ source_set("impl") {
     deps += [ "//chrome/browser/ui/views/zoom" ]
   }
 
+  if (is_mac) {
+    deps += [ "//chrome/browser/renderer_host:delegate_options" ]
+  }
+
   if (is_win || is_mac || is_linux || is_chromeos) {
     deps += [ "//chrome/browser/ui/ai_overlay_dialog" ]
   }
   deps += [ "//chrome/browser/ui/views/extensions:extensions_toolbar_desktop" ]
+  deps += [
+    "//chrome/browser/agents",
+    "//chrome/browser/ui/views/agents",
+  ]
 }
 
 if (!is_android) {
@@ -412,13 +420,16 @@ if (!is_android) {
     public = [ "test_support/webui_element_test_support.h" ]
     sources = [ "test_support/webui_element_test_support.cc" ]
     public_deps = [
+      "//base",
+      "//content/test:test_support",
+      "//skia",
       "//testing/gtest",
       "//ui/base/interaction",
       "//ui/base/interaction:test_support",
     ]
     deps = [
       ":toolbar",
-      "//base",
+      "//chrome/browser/ui:browser_element_identifiers",
       "//chrome/browser/ui/browser_window",
       "//chrome/browser/ui/interaction",
       "//chrome/browser/ui/views/frame",
@@ -426,7 +437,7 @@ if (!is_android) {
       "//chrome/browser/ui/views/frame:toolbar_button_provider",
       "//chrome/browser/ui/webui/webui_toolbar",
       "//content/public/browser",
-      "//content/test:test_support",
+      "//content/public/common",
       "//ui/views",
       "//ui/views/controls/webview",
       "//ui/views/interaction:test_support",
@@ -512,6 +523,7 @@ if (!is_android) {
       "//base/test:test_support",
       "//chrome/browser:flags",
       "//chrome/browser/glic",
+      "//chrome/browser/performance_manager/public/user_tuning",
       "//chrome/browser/signin",
       "//chrome/browser/ui:browser_actions",
       "//chrome/browser/ui:browser_command_controller",
@@ -522,6 +534,7 @@ if (!is_android) {
       "//chrome/browser/ui:ui_features",
       "//chrome/browser/ui/actions",
       "//chrome/browser/ui/browser_web_contents_delegate",
+      "//chrome/browser/ui/fullscreen",
       "//chrome/browser/ui/hats:test_support",
       "//chrome/browser/ui/profiles",
       "//chrome/browser/ui/safety_hub:test_support",
@@ -549,6 +562,7 @@ if (!is_android) {
       "//chrome/test/permissions",
       "//components/commerce/core:feature_list",
       "//components/contextual_tasks/public",
+      "//components/enterprise/isolated_mode:test_support",
       "//components/prefs",
       "//components/translate/content/browser:test_support",
       "//components/user_education/views",
@@ -589,6 +603,10 @@ if (!is_android) {
         deps += [ "//chrome/browser/ui/views/profiles:profile_menu_view" ]
       }
 
+      if (is_mac) {
+        deps += [ "//chrome/browser/renderer_host:delegate_options" ]
+      }
+
       if (is_win) {
         # Accessibility event tests rely on Aura APIs (EventGenerator,
         # TooltipControllerTestHelper).
@@ -599,19 +617,29 @@ if (!is_android) {
       }
 
       deps += [
+        "//chrome/browser:chained_back_navigation_tracker",
+        "//chrome/browser/agents",
+        "//chrome/browser/profiles:profile_util",
         "//chrome/browser/ui:toolbar_controller_util",
         "//chrome/browser/ui/ai_overlay_dialog",
+        "//chrome/browser/ui/color:color_headers",
         "//chrome/browser/ui/global_media_controls",
+        "//chrome/browser/ui/views/agents",
         "//chrome/browser/ui/views/contextual_tasks",
         "//chrome/browser/ui/views/frame:browser_view_layout",
         "//chrome/browser/ui/views/global_media_controls",
+        "//chrome/browser/ui/views/page_action:page_action_test_support",
         "//chrome/browser/ui/views/performance_controls",
         "//chrome/browser/ui/views/profiles:avatar_toolbar_button",
         "//chrome/browser/ui/views/profiles:profile_menu_coordinator",
         "//chrome/browser/ui/views/profiles:profile_menu_view_base",
         "//chrome/browser/ui/webui:webui_util",
         "//chrome/browser/ui/webui/webui_toolbar:test_support",
+        "//components/signin/public/base",
+        "//components/subscription_eligibility",
+        "//ui/color",
         "//ui/gfx",
+        "//ui/native_theme:test_support",
       ]
     }
 
@@ -686,7 +714,10 @@ if (!is_android && !is_chromeos_device) {
       "//chrome/browser/devtools",
       "//chrome/browser/extensions",
       "//chrome/browser/glic",
+      "//chrome/browser/glic/browser_ui/activity_list_bubble:controller",
+      "//chrome/browser/glic/browser_ui/activity_list_bubble:ui",
       "//chrome/browser/history",
+      "//chrome/browser/performance_manager/public/user_tuning",
       "//chrome/browser/preloading",
       "//chrome/browser/profiles:misc",
       "//chrome/browser/profiles:profile",
@@ -707,12 +738,14 @@ if (!is_android && !is_chromeos_device) {
       "//chrome/browser/ui/location_bar",
       "//chrome/browser/ui/omnibox",
       "//chrome/browser/ui/side_panel:side_panel_views_dependent",
+      "//chrome/browser/ui/signin",
       "//chrome/browser/ui/tabs:features",
       "//chrome/browser/ui/tabs:tab_menu",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/tabs:test_support",
       "//chrome/browser/ui/translate:test_support",
       "//chrome/browser/ui/views:find_bar_views",
+      "//chrome/browser/ui/views/app_menu",
       "//chrome/browser/ui/views/extensions:extension_popup",
       "//chrome/browser/ui/views/extensions:extensions_menu_coordinator",
       "//chrome/browser/ui/views/extensions:extensions_toolbar_button",
@@ -743,6 +776,8 @@ if (!is_android && !is_chromeos_device) {
       "//components/strings:components_strings",
       "//components/strings:components_strings_grit",
       "//components/sync:test_support",
+      "//components/sync_device_info",
+      "//components/sync_device_info:test_support",
       "//components/sync_sessions",
       "//components/user_education/views",
       "//content/test:test_support",
@@ -858,6 +893,7 @@ if (toolkit_views) {
       "//ui/base",
       "//ui/base:features",
       "//ui/base/dragdrop:types",
+      "//ui/base/interaction:test_support",
       "//ui/base/mojom",
       "//ui/compositor",
       "//ui/events",
@@ -875,8 +911,11 @@ if (toolkit_views) {
         "//ash/constants",
         "//chrome/browser/ash/ownership",
         "//chrome/browser/ash/settings",
+        "//chrome/browser/performance_manager:test_support",
         "//chromeos/ash/components/cryptohome",
         "//chromeos/ash/components/dbus/session_manager",
+        "//components/performance_manager",
+        "//components/prefs:test_support",
         "//components/user_manager",
       ]
     }

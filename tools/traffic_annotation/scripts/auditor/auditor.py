@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from xml.dom import minidom
 from functools import partial
 from enum import Enum, auto
-from google.protobuf import text_format
 from pathlib import Path
 from typing import (
   NewType,
@@ -44,6 +43,10 @@ from typing import (
 from error import AuditorError, ErrorType
 import util
 from util import UniqueId, HashCode, extract_annotation_id
+
+# Imported after `util`, which configures sys.path for in-tree
+# //third_party/protobuf/python.
+from google.protobuf import text_format
 
 from datetime import datetime
 
@@ -84,13 +87,17 @@ NO_ANNOTATION_ID = UniqueId("undefined")
 RESERVED_IDS = TEST_IDS + [MISSING_ID, NO_ANNOTATION_ID]
 
 # Host platforms that support running auditor.py.
-SUPPORTED_PLATFORMS = ["linux", "windows", "android", "chromeos"]
+SUPPORTED_PLATFORMS = ["linux", "windows", "android", "chromeos", "mac"]
 
 # These platforms populate the "os_list" field in annotations.xml for
 # newly-added annotations (i.e., assume they're present on these platforms).
 #
 # ChromeOS isn't completely supported yet, so exclude it for now.
-DEFAULT_OS_LIST = ["linux", "windows", "android"]
+#
+# Mac is included because most annotations are compiled there. Unlike the other
+# entries, no bot runs the auditor on Mac yet, so nothing corrects this guess
+# for a new annotation that isn't compiled on Mac.
+DEFAULT_OS_LIST = ["linux", "windows", "android", "mac"]
 
 # Earliest valid milestone for added_in_milestone in annotations.xml.
 MIN_MILESTONE = 62
@@ -734,6 +741,22 @@ class Annotation:
         )
       ]
 
+    return []
+
+  def check_static_content_format(self) -> List[AuditorError]:
+    """If static_content field is populated, checks that its value is true."""
+    if (
+      self.proto.semantics.WhichOneof("api_identifier") == "static_content"
+      and not self.proto.semantics.static_content
+    ):
+      return [
+        AuditorError(
+          ErrorType.INVALID_STATIC_CONTENT,
+          "",
+          self.file,
+          self.line,
+        )
+      ]
     return []
 
   def has_policy(self) -> bool:
@@ -2185,6 +2208,9 @@ class Auditor:
     if not errors:
       errors = annotation.check_legacy_api_url_format()
 
+    if not errors:
+      errors = annotation.check_static_content_format()
+
     return errors
 
   def check_annotation_contents(self) -> List[AuditorError]:
@@ -2424,15 +2450,19 @@ class AuditorUI:
     self.skip_compdb = skip_compdb
     self.skip_stale_build_check = skip_stale_build_check
 
+    # Created before importing the proto: build directories for unsupported
+    # platforms (e.g. iOS) never contain the proto, and should be reported as
+    # unsupported rather than as not built.
+    self.auditor = Auditor(
+      util.get_current_platform(self.build_path), self.no_filtering
+    )
+
     # Exposed for testing.
     global traffic_annotation_pb2
     global traffic_annotation
     traffic_annotation_pb2 = util.import_compiled_proto(self.build_path)
     traffic_annotation = traffic_annotation_pb2.NetworkTrafficAnnotation
     self.traffic_annotation = traffic_annotation
-    self.auditor = Auditor(
-      util.get_current_platform(self.build_path), self.no_filtering
-    )
 
   def main(self) -> int:
     if not self.skip_stale_build_check and self.is_stale_build(self.build_path):

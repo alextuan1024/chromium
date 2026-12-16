@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "base/check.h"
+#include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
@@ -37,11 +38,13 @@
 #include "components/password_manager/core/browser/password_bubble_experiment.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_form_digest.h"
+#include "components/password_manager/core/browser/password_form_manager_for_ui.h"
 #include "components/password_manager/core/browser/password_generation_frame_helper.h"
 #include "components/password_manager/core/browser/password_manager.h"
 #include "components/password_manager/core/browser/password_manager_client.h"
 #include "components/password_manager/core/browser/password_manager_driver.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
+#include "components/password_manager/core/browser/password_save_manager_impl.h"
 #include "components/password_manager/core/browser/password_store/actionable_error.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/password_store_interface.h"
@@ -56,6 +59,8 @@
 #include "components/sync/service/sync_service.h"
 #include "crypto/process_bound_string.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 #include "url/url_util.h"
 
 #if BUILDFLAG(IS_ANDROID)
@@ -98,6 +103,22 @@ bool IsBetterMatchStored(const StoredCredential& lhs,
 bool IsEligibleForEmptyUsernameMatching(const PasswordForm& submitted_form) {
   return submitted_form.username_value.empty() &&
          submitted_form.type != PasswordForm::Type::kApi;
+}
+
+bool IsFillingEnabledForDriver(
+    const password_manager::PasswordManagerClient& client,
+    const password_manager::PasswordManagerDriver& driver) {
+  const url::Origin& frame_origin = driver.GetLastCommittedOrigin();
+  const GURL& frame_url = driver.GetLastCommittedURL();
+  // TODO(crbug.com/523735038): Remove the `url` fallback once
+  // `kPasswordBlockOpaqueOrigins` is cleaned up.
+  // Match `GetURLFromRenderFrameHost()`: `about:blank` / `about:srcdoc`
+  // documents inherit their origin, while `CanShowBubbleOnURL()` rejects
+  // `about:` URLs when `kPasswordBlockOpaqueOrigins` is disabled.
+  if (frame_url.SchemeIs(url::kAboutScheme)) {
+    return client.IsFillingEnabled(frame_origin, frame_origin.GetURL());
+  }
+  return client.IsFillingEnabled(frame_origin, frame_url);
 }
 }  // namespace
 
@@ -271,6 +292,36 @@ GetRecoverableErrorBlockingPasswordSavingOnDesktop(
 
 }  // namespace
 
+bool IsLocalPasswordUpdate(
+    const password_manager::PasswordFormManagerForUI* form_manager) {
+  if (!form_manager) {
+    return false;
+  }
+  if (form_manager->IsPasswordUpdate()) {
+    return !form_manager->IsUpdateAffectingPasswordsStoredInTheGoogleAccount();
+  }
+  const base::span<const StoredCredential> best_matches =
+      form_manager->GetBestMatches();
+  if (best_matches.empty()) {
+    return false;
+  }
+  const PasswordForm& pending_credentials =
+      form_manager->GetPendingCredentials();
+  if (pending_credentials.type == PasswordForm::Type::kGenerated) {
+    return false;
+  }
+  if (GetMatchForUpdating(pending_credentials,
+                          password_manager::AccountStoreMatches(best_matches),
+                          /*username_updated_in_bubble=*/true)) {
+    return false;
+  }
+  const StoredCredential* profile_match = GetMatchForUpdating(
+      pending_credentials, password_manager::ProfileStoreMatches(best_matches),
+      /*username_updated_in_bubble=*/true);
+  return profile_match != nullptr &&
+         profile_match->password_value == pending_credentials.password_value;
+}
+
 std::optional<password_manager::ActionableError>
 GetRecoverableErrorBlockingPasswordSaving(
     const password_manager::PasswordManagerClient* client,
@@ -284,8 +335,7 @@ GetRecoverableErrorBlockingPasswordSaving(
 
   // The updates of the locally stored passwords should not be blocked by
   // password store errors.
-  if (form_manager && form_manager->IsPasswordUpdate() &&
-      !form_manager->IsUpdateAffectingPasswordsStoredInTheGoogleAccount()) {
+  if (IsLocalPasswordUpdate(form_manager)) {
     return std::nullopt;
   }
 
@@ -314,8 +364,7 @@ bool IsSavingBlockedByRecoverableError(
   }
   // The updates of the locally stored passwords should not be blocked by
   // recoverable errors.
-  if (form_manager && form_manager->IsPasswordUpdate() &&
-      !form_manager->IsUpdateAffectingPasswordsStoredInTheGoogleAccount()) {
+  if (IsLocalPasswordUpdate(form_manager)) {
     return false;
   }
   const password_manager::PasswordStoreInterface* account_store =
@@ -335,7 +384,8 @@ bool IsSavingBlockedByRecoverableError(
 }
 
 bool ShouldShowTrustedVaultErrorInAutofill(
-    const password_manager::PasswordManagerClient* client) {
+    const password_manager::PasswordManagerClient* client,
+    const password_manager::PasswordManagerDriver* driver) {
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
     BUILDFLAG(IS_CHROMEOS)
   if (!base::FeatureList::IsEnabled(
@@ -353,12 +403,16 @@ bool ShouldShowTrustedVaultErrorInAutofill(
     return false;
   }
 
-  const GURL& url = client->GetLastCommittedURL();
-  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+  auto is_eligible_url = [](const GURL& url) {
+    return url.is_valid() && url.SchemeIsHTTPOrHTTPS() &&
+           !google_util::IsGoogleDomainUrl(
+               url, google_util::ALLOW_SUBDOMAIN,
+               google_util::ALLOW_NON_STANDARD_PORTS);
+  };
+  if (!is_eligible_url(client->GetLastCommittedURL())) {
     return false;
   }
-  if (google_util::IsGoogleDomainUrl(url, google_util::ALLOW_SUBDOMAIN,
-                                     google_util::ALLOW_NON_STANDARD_PORTS)) {
+  if (driver && !is_eligible_url(driver->GetLastCommittedOrigin().GetURL())) {
     return false;
   }
 
@@ -517,7 +571,7 @@ const PasswordForm* FindFormByUsername(base::span<const PasswordForm> forms,
 }
 
 const PasswordForm* FindFormByUsername(
-    const std::vector<raw_ptr<const PasswordForm, VectorExperimental>>& forms,
+    const std::vector<raw_ptr<const PasswordForm>>& forms,
     const std::u16string& username_value) {
   for (const PasswordForm* form : forms) {
     if (form->username_value == username_value) {
@@ -539,8 +593,7 @@ const StoredCredential* FindCredentialByUsername(
 }
 
 const StoredCredential* FindCredentialByUsername(
-    const std::vector<raw_ptr<const StoredCredential, VectorExperimental>>&
-        forms,
+    const std::vector<raw_ptr<const StoredCredential>>& forms,
     const std::u16string& username_value) {
   for (const StoredCredential* form : forms) {
     if (form->username_value == username_value) {
@@ -565,8 +618,7 @@ const password_manager::StoredCredential* FindChangedPasswordLoginWithBackup(
 
 const StoredCredential* GetMatchForUpdating(
     const PasswordForm& submitted_form,
-    const std::vector<raw_ptr<const StoredCredential, VectorExperimental>>&
-        credentials,
+    const std::vector<raw_ptr<const StoredCredential>>& credentials,
     bool username_updated_in_bubble) {
   // This is the case for the credential management API. It should not depend on
   // form managers. Once that's the case, this should be turned into a DCHECK.
@@ -783,6 +835,27 @@ std::u16string GetHumanReadableRealm(const std::string& signon_realm) {
     return base::UTF8ToUTF16(realm.GetHost());
   }
   return base::UTF8ToUTF16(signon_realm);
+}
+
+FrameFillingStatus CheckFillingEnabledForFrame(
+    const password_manager::PasswordManagerClient& client,
+    const password_manager::PasswordManagerDriver& driver) {
+  if (!IsFillingEnabledForDriver(client, driver)) {
+    return FrameFillingStatus::kTargetFrameDisabled;
+  }
+  const url::Origin main_frame_origin = client.GetLastCommittedOrigin();
+  if (!driver.GetLastCommittedOrigin().IsSameOriginWith(main_frame_origin) &&
+      !client.IsFillingEnabled(main_frame_origin)) {
+    return FrameFillingStatus::kMainFrameDisabled;
+  }
+  return FrameFillingStatus::kAllowed;
+}
+
+bool IsFillingEnabledForFrame(
+    const password_manager::PasswordManagerClient& client,
+    const password_manager::PasswordManagerDriver& driver) {
+  return CheckFillingEnabledForFrame(client, driver) ==
+         FrameFillingStatus::kAllowed;
 }
 
 }  // namespace password_manager_util

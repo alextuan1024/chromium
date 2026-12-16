@@ -32,7 +32,6 @@ import org.chromium.chrome.browser.ephemeraltab.EphemeralTabCoordinator;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.feedback.FeedbackPolicyManager;
 import org.chromium.chrome.browser.feedback.HelpAndFeedbackLauncherImpl;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.merchant_viewer.PageInfoStoreInfoController;
 import org.chromium.chrome.browser.merchant_viewer.PageInfoStoreInfoController.StoreInfoActionHandler;
 import org.chromium.chrome.browser.offlinepages.OfflinePageItem;
@@ -286,13 +285,16 @@ public class ChromePageInfoControllerDelegate extends PageInfoControllerDelegate
         Collection<PageInfoSubpageController> controllers = new ArrayList<>();
 
         // Add history row.
-        final Tab tab = TabUtils.fromWebContents(mWebContents);
-        var historyRow = new PageInfoRowView(rowWrapper.getContext(), null);
-        historyRow.setId(PageInfoHistoryController.HISTORY_ROW_ID);
-        rowWrapper.addView(historyRow);
-        controllers.add(
-                new PageInfoHistoryController(
-                        mainController, historyRow, this, SupplierUtils.of(tab)));
+        if (!isIncognito()) {
+            final Tab tab = TabUtils.fromWebContents(mWebContents);
+            PageInfoRowView historyRow =
+                    new PageInfoRowView(rowWrapper.getContext(), /* attrs= */ null);
+            historyRow.setId(PageInfoHistoryController.HISTORY_ROW_ID);
+            rowWrapper.addView(historyRow);
+            controllers.add(
+                    new PageInfoHistoryController(
+                            mainController, historyRow, this, SupplierUtils.of(tab)));
+        }
 
         if (PageInfoAboutThisSiteController.isFeatureEnabled()
                 && (mEphemeralTabCoordinatorSupplier != null || mTabCreator != null)) {
@@ -394,12 +396,6 @@ public class ChromePageInfoControllerDelegate extends PageInfoControllerDelegate
     @Override
     public boolean isIncognito() {
         return mProfile.isOffTheRecord();
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public boolean isHttpsFirstDialogUiEnabled() {
-        return ChromeFeatureList.isEnabled(ChromeFeatureList.HTTPS_FIRST_DIALOG_UI);
     }
 
     private PageInfoRowView.ViewParams getAppInfoRowParams(

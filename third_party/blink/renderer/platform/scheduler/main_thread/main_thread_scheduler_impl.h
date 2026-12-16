@@ -90,6 +90,9 @@ FORWARD_DECLARE_TEST(MainThreadSchedulerImplTest,
 
 PLATFORM_EXPORT BASE_DECLARE_FEATURE(kLowerPriorityForCompositorGestures);
 PLATFORM_EXPORT BASE_DECLARE_FEATURE(kBusyLoopAggressiveAfterCommittedLoad);
+#if BUILDFLAG(IS_ANDROID)
+PLATFORM_EXPORT BASE_DECLARE_FEATURE(kRendererNeverLittleAffinity);
+#endif
 
 class AgentGroupSchedulerImpl;
 class CPUTimeBudgetPool;
@@ -151,6 +154,12 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
   };
 
   struct SchedulingSettings {
+    struct CrossOriginScrollThrottlingSettings {
+      base::TimeDelta wake_up_interval;
+      bool skip_user_activated = true;
+      bool skip_large_frames = false;
+    };
+
     SchedulingSettings();
 
     // If enabled, base::SingleThreadTaskRunner::GetCurrentDefault() and
@@ -164,6 +173,12 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
     // std::nullopt.
     std::optional<features::TaskDeferralPolicy>
         discrete_input_task_deferral_policy;
+
+    // Cached parameters for `kThrottleCrossOriginFrameTasksOnScroll`.
+    // Set when the feature is enabled with a positive wake-up interval,
+    // std::nullopt otherwise.
+    std::optional<CrossOriginScrollThrottlingSettings>
+        cross_origin_scroll_throttling_settings;
   };
 
   static const char* RAILModeToString(RAILMode rail_mode);
@@ -323,6 +338,13 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
                                 bool is_reload,
                                 bool is_outermost_main_frame);
 
+#if BUILDFLAG(IS_ANDROID)
+  // Notifies the scheduler that a visible ordinary outermost main frame has
+  // committed a cross-document navigation so `kRendererNeverLittleAffinity`
+  // can extend its page-load window. Must be called on the main thread.
+  void OnVisibleOutermostMainFrameLoad();
+#endif
+
   // Note that the main's thread policy should be upto date to compute
   // the correct priority.
   TaskPriority ComputePriority(MainThreadTaskQueue* task_queue) const;
@@ -372,6 +394,8 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
 
   UseCase current_use_case() const;
 
+  bool IsLocalScrollInProgress() const;
+
   const SchedulingSettings& scheduling_settings() const;
 
   void OnWebSchedulingTaskQueuePriorityChanged(MainThreadTaskQueue*);
@@ -394,11 +418,6 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
   base::TimeTicks CurrentTaskStartTime() const {
     return main_thread_only().current_task_start_time;
   }
-
-  // TODO(crbug.com/470337728): Remove these functions when
-  // kWebRtcUseMediaThreadTypes is enabled by default.
-  void IncreaseDefaultThreadTypeUsageCount();
-  void DecreaseDefaultThreadTypeUsageCount();
 
  protected:
   // ThreadSchedulerBase implementation:
@@ -627,7 +646,24 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
       const base::sequence_manager::TaskQueue::TaskTiming&);
 
 #if BUILDFLAG(IS_ANDROID)
-  void ApplyPerformanceState(bool prefer_efficient_scheduling);
+  // Sets the renderer main thread's CPU core affinity to match `state` and
+  // returns true if the OS accepted the change. `use_core_affinity_policy` is
+  // true when `kRendererNeverLittleAffinity` is active.
+  bool ApplyPerformanceState(bool use_core_affinity_policy,
+                             PerformanceHelper::State state);
+
+  // Returns whether foreground/visible/unpaused conditions permit applying
+  // `PerformanceHelper::State::kHighPerformance`.
+  bool IsHighPerformanceAffinityAllowed() const;
+
+  // Syncs foreground/visible/unpaused eligibility into `performance_helper_`
+  // and immediately re-evaluates the affinity state. Must be called on the main
+  // thread.
+  void UpdateHighPerformanceAffinityAllowed(
+      std::optional<base::TimeTicks> now = std::nullopt);
+#else
+  void UpdateHighPerformanceAffinityAllowed(
+      std::optional<base::TimeTicks> now = std::nullopt) {}
 #endif
 
   // Computes the priority for compositing based on the current use case.
@@ -655,6 +691,9 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
 
   // Updates the thread type lease based on the current use case.
   void MaybeUpdateThreadTypeLease();
+
+  // Re-evaluates page/frame throttling policies when scroll state transitions.
+  void UpdatePagePoliciesForScroll();
 
   // This controller should be initialized before any TraceableVariables
   // because they require one to initialize themselves.
@@ -900,7 +939,6 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
 
   std::optional<base::PlatformThread::RaiseThreadTypeLease>
       raise_thread_type_lease_;
-  size_t default_thread_type_usage_count_ = 0;
 
   // This is accessed from both the main and IO (IPC) threads. It's incremented
   // when an urgent IPC task is posted and decremented when that IPC task runs

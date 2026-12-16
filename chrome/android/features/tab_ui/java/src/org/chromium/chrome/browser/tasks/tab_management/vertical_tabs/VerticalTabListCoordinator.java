@@ -297,12 +297,12 @@ public class VerticalTabListCoordinator {
     private class VerticalTabListClickHandler implements TabListItemOnClickListenerProvider {
         @Override
         public @Nullable TabActionListener onTabGroupClicked(Tab tab) {
-            Token tabGroupId = tab.getTabGroupId();
+            TabGroupId tabGroupId = tab.getTabGroupId();
             if (tabGroupId == null) return null;
             return new TabActionListener() {
                 @Override
                 public void run(View view, int tabId, @Nullable MotionEventInfo triggeringMotion) {
-                    mMediator.toggleTabGroupExpansion(tabGroupId);
+                    mMediator.toggleTabGroupExpansion(tabGroupId.getToken());
                 }
 
                 @Override
@@ -337,7 +337,7 @@ public class VerticalTabListCoordinator {
                 Tab tab,
                 PropertyModel model,
                 Supplier<TabActionListener> defaultOverflowListenerSupplier) {
-            Token tabGroupId = tab.getTabGroupId();
+            Token tabGroupId = TabGroupId.toOptionalToken(tab.getTabGroupId());
             if (tabGroupId == null) {
                 return null;
             }
@@ -598,16 +598,6 @@ public class VerticalTabListCoordinator {
         // ViewGroup#findFrontmostDroppableChildAt and would take LOCATION and DROP away from here.
         mContainerView.setOnDragListener(this::onRailDrag);
 
-        setupItemTouchHelper(activity, recyclerView, mModelList, tabModelSelector);
-
-        mSpineDecoration =
-                new VerticalTabGroupSpineDecoration(
-                        activity, recyclerView::postInvalidate, mModelList, tabModelSelector);
-        recyclerView.addItemDecoration(mSpineDecoration);
-
-        mDropIndicatorDecoration = new VerticalTabDropIndicatorDecoration(activity);
-        recyclerView.addItemDecoration(mDropIndicatorDecoration);
-
         mDataProvider =
                 TabUiFeatureUtilities.isTabUiDataVirtualizationEnabled(TabListLayoutType.NESTED)
                         ? new GroupedTabListDataProvider(
@@ -615,6 +605,20 @@ public class VerticalTabListCoordinator {
                                         tabModelSelector.getCurrentTabModelSupplier()),
                                 /* supportsGroupExpansion= */ true)
                         : null;
+
+        setupItemTouchHelper(activity, recyclerView, mModelList, tabModelSelector);
+
+        mSpineDecoration =
+                new VerticalTabGroupSpineDecoration(
+                        activity,
+                        recyclerView::postInvalidate,
+                        mModelList,
+                        tabModelSelector,
+                        mDataProvider);
+        recyclerView.addItemDecoration(mSpineDecoration);
+
+        mDropIndicatorDecoration = new VerticalTabDropIndicatorDecoration(activity);
+        recyclerView.addItemDecoration(mDropIndicatorDecoration);
         TabListConfig tabListConfig =
                 new TabListConfig.Builder(TabListLayoutType.NESTED)
                         .setSupportsTabGroups(/* supportsTabGroups= */ true)
@@ -965,6 +969,7 @@ public class VerticalTabListCoordinator {
         mMediator.destroy();
         mRecyclerView.setAdapter(null);
         mModelList.clear();
+        mSpineDecoration.destroy();
         if (mDataProvider != null) mDataProvider.destroy();
         mTabModelSelector.removeObserver(mTabModelSelectorObserver);
         mTabModelSelector.getCurrentTabModelSupplier().removeObserver(mCurrentTabModelObserver);
@@ -994,7 +999,6 @@ public class VerticalTabListCoordinator {
             mTabGroupContextMenuCoordinator = null;
         }
 
-        mSpineDecoration.destroy();
         mTabModelSelectorTabModelObserver.destroy();
         mVerticalTabsActiveSupplier.removeObserver(mActiveObserver);
         // The drag handler is destroyed without ending an in-progress drag through its listener,
@@ -1353,12 +1357,14 @@ public class VerticalTabListCoordinator {
 
                     boolean isGroupHeader = TabProperties.isTabGroupHeader(model);
                     @Nullable Tab tab = null;
-                    @Nullable Token tabGroupId = null;
+                    @Nullable TabGroupId tabGroupId = null;
                     @Nullable Tab firstGroupTab = null;
                     if (isGroupHeader) {
-                        tabGroupId = assumeNonNull(model.get(TabProperties.TAB_GROUP_HEADER_ID));
-                        List<Tab> groupTabs =
-                                tabModel.getTabsInGroup(TabGroupId.fromOptionalToken(tabGroupId));
+                        tabGroupId =
+                                TabGroupId.fromRawToken(
+                                        assumeNonNull(
+                                                model.get(TabProperties.TAB_GROUP_HEADER_ID)));
+                        List<Tab> groupTabs = tabModel.getTabsInGroup(tabGroupId);
                         if (groupTabs.isEmpty()) return;
                         firstGroupTab = groupTabs.get(0);
                     } else {
@@ -1370,9 +1376,7 @@ public class VerticalTabListCoordinator {
 
                         // Do not allow dragging out the last tab in a group.
                         // (To be handled when dragging out tab groups is enabled).
-                        if (tabModel.getTabCountForGroup(
-                                        TabGroupId.fromOptionalToken(tab.getTabGroupId()))
-                                == 1) {
+                        if (tabModel.getTabCountForGroup(tab.getTabGroupId()) == 1) {
                             return;
                         }
                     }
@@ -2173,7 +2177,7 @@ public class VerticalTabListCoordinator {
                             /* reorderFunction= */ (groupId, toPrevious) ->
                                     TabUiUtils.reorderTabGroup(
                                             mTabModelSelector.getCurrentModel(),
-                                            groupId,
+                                            groupId.getToken(),
                                             toPrevious),
                             TabClosingSource.VERTICAL_TAB_STRIP,
                             TabStripLayoutType.VERTICAL,
@@ -2181,7 +2185,7 @@ public class VerticalTabListCoordinator {
         }
         mTabItemHoverController.hideHoverCard();
         dismissActiveContextMenus();
-        mTabGroupContextMenuCoordinator.showMenu(rectProvider, tabGroupId);
+        mTabGroupContextMenuCoordinator.showMenu(rectProvider, TabGroupId.fromRawToken(tabGroupId));
         return true;
     }
 
@@ -2209,7 +2213,7 @@ public class VerticalTabListCoordinator {
             TabGroupCreationCallback tabGroupCreationCallback =
                     (newTabGroupId) -> {
                         if (newTabGroupId != null) {
-                            showTabGroupHeaderContextMenuForGroupId(newTabGroupId);
+                            showTabGroupHeaderContextMenuForGroupId(newTabGroupId.getToken());
                         }
                     };
 

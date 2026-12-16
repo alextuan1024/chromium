@@ -4,6 +4,7 @@
 
 #include "components/autofill/core/browser/payments/payments_window_manager_util.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -90,10 +91,14 @@ UnmaskRequestDetails CreateUnmaskRequestDetailsForVcn3ds(
   request_details.risk_data = context.risk_data;
   request_details.context_token = context.context_token;
 
+  // Unlike the card unmask authenticators, this flow continues without a
+  // merchant domain if the origin is opaque: the user has already completed 3DS
+  // with the issuer in the pop-up, and `UnmaskCardRequest` never sends an
+  // opaque origin as the merchant domain.
   if (const url::Origin& origin =
           client.GetLastCommittedPrimaryMainFrameOrigin();
       !origin.opaque()) {
-    request_details.last_committed_primary_main_frame_origin = origin.GetURL();
+    request_details.last_committed_primary_main_frame_origin = origin;
   }
 
   request_details.selected_challenge_option = context.challenge_option;
@@ -114,7 +119,7 @@ CreateVcn3dsAuthenticationResponseFromServerResult(
     card.SetNumber(base::UTF8ToUTF16(response_details.real_pan));
     card.SetExpirationMonthFromString(
         base::UTF8ToUTF16(response_details.expiration_month),
-        /*app_locale=*/std::string());
+        /*app_locale=*/std::nullopt);
     card.SetExpirationYearFromString(
         base::UTF8ToUTF16(response_details.expiration_year));
     card.set_cvc(base::UTF8ToUTF16(response_details.dcvv));

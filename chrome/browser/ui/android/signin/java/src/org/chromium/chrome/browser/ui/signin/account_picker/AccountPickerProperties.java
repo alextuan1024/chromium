@@ -74,8 +74,8 @@ class AccountPickerProperties {
         int EXISTING_ACCOUNT_ROW = 1;
 
         /**
-         * Item type for models created with {@link AddAccountRowProperties#createModel} and
-         * use {@link OnClickListenerViewBinder} for view setup.
+         * Item type for models created with {@link AddAccountRowProperties#createModel} and use
+         * {@link AccountPickerCoordinator} for view setup.
          */
         int ADD_ACCOUNT_ROW = 2;
     }

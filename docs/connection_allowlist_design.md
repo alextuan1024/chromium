@@ -26,6 +26,27 @@ applied **restrictively and additively**. A request must satisfy **all**
 applicable security policies to proceed; if any policy blocks the request, the
 request is blocked.
 
+## Threat Model
+
+Connection Allowlist is designed to mitigate **web-level data exfiltration**
+(for example, untrusted script running in an uncompromised renderer
+process) by restricting the destinations a document or worker can connect to.
+
+Connection Allowlist is **not** a process-isolated security boundary and does
+**not** defend against a compromised renderer process (see [Threat Model and
+Defenses Against Compromised Renderers](security/compromised-renderers.md)):
+
+* Chromium's process model (`ProcessLock` / `SiteInfo`) isolates renderer
+  processes by site/origin and specific isolation properties, **not** by
+  `Connection-Allowlist` response headers. A single renderer process can
+  therefore co-host a document or worker with a `Connection-Allowlist`
+  alongside same-site contexts without one (or with a less restrictive
+  allowlist).
+* A compromised renderer with arbitrary native code execution can bypass a
+  restricted document's allowlist by reusing network capabilities (such as a
+  `URLLoaderFactory`) belonging to a co-hosted unrestricted context, or by
+  bypassing Blink-side checks (such as Service Worker fetch interception).
+
 ## Design
 
 ### Network service integration
@@ -34,14 +55,13 @@ The network service is the primary layer where network requests are handled and
 dispatched. The majority of Connection Allowlist enforcement occurs here.
 * **Responsibilities:**
   * Intercept and filter outgoing network requests.
-  * Apply allowlist rules at the URLLoader level (including document-initiated
-    prefetches which are associated with the document's
-    `network_restrictions_id`).
+  * Apply allowlist rules at the URLLoader level for subresources (including
+    `<link rel="prefetch">`) and workers associated with a context's
+    `network_restrictions_id` (navigations and Speculation Rules prefetches are
+    enforced in the browser process).
   * Enforce allowlists for other networking APIs like WebSockets, DNS Prefetch,
     and WebTransport.
 * **Benefits:**
-  * **Defense-in-Depth:** Since enforcement occurs in the Network Service
-    process, compromised renderer processes cannot bypass these checks.
   * **Centralized Enforcement:** The Network Service handles HTTP/HTTPS
     requests, WebSockets, and WebTransport. Enforcing allowlists at this level
     provides a single, uniform point of control across different network
@@ -49,7 +69,7 @@ dispatched. The majority of Connection Allowlist enforcement occurs here.
   * **Semantic Consistency:** Once registered, allowlist matching happens
     within the Network Service process. This ensures that the same set of
     rules is applied to all requests regardless of where they originated
-    (e.g. fetch, fetch redirects, prefetch, worker, etc.).
+    (e.g. fetch, fetch redirects, worker, etc.).
   * **Extensibility:** The token-based mapping (`network_restrictions_id`) is
     highly extensible. Other future security features or JS-based network
     restriction APIs (similar to the dynamic
@@ -89,11 +109,32 @@ the `network_restrictions_id` (a `base::UnguessableToken`).
     `network_restrictions_ids_`. In case of a Network Service crash, this map
     is used to restore the network restrictions on the new `NetworkContext`.
 * **Lifetime & Cleanup**:
-  * When a document's `DocumentAssociatedData` or worker is destroyed, if it
-    holds the last reference to the ref-counted `network_restrictions_id`, it
-    schedules a cleanup of the restriction mapping from the Network Service
-    and `StoragePartitionImpl` using
-    `StoragePartitionImpl::ClearNetworkRestrictionsAfterDelay`.
+  * Every registered `network_restrictions_id` has a clear owner responsible for
+    scheduling cleanup via
+    `StoragePartitionImpl::ClearNetworkRestrictionsAfterDelay` (which only sends
+    `NetworkContext::ClearNetworkRestrictions` IPCs for IDs actually present in
+    `StoragePartitionImpl::network_restrictions_ids_`):
+    * **Pre-commit navigations**: `NavigationRequest` tracks the
+      `StoragePartitionImpl` where its `network_restrictions_id` was registered
+      and clears it if the navigation fails (`OnRequestFailedInternal`, e.g.,
+      before committing an error page) or is destroyed without committing.
+    * **Committed documents**: `DocumentAssociatedData` clears its
+      ref-counted `network_restrictions_id` when the last document holding a
+      reference is destroyed (checking
+      `StoragePartitionImpl::HasNetworkRestrictions` first so unrestricted
+      documents do not queue delayed tasks).
+    * **Workers**: `DedicatedWorkerHost`, `SharedWorkerHost`, and
+      `ServiceWorkerVersion` clear their `network_restrictions_id` on
+      destruction (`ServiceWorkerVersion` and `ServiceWorkerRegisterJob` check
+      `StoragePartitionImpl::HasNetworkRestrictions` first so unrestricted
+      workers do not queue delayed tasks). During Service Worker registration
+      and update checks, `ServiceWorkerRegisterJob` clears
+      `creator_network_restrictions_id_` in its destructor. Script update checks
+      restrict script fetches via `creator_network_restrictions_id_` without
+      pre-registering a candidate worker ID; only when an update (`kDifferent`)
+      creates a new `ServiceWorkerVersion` does `StartWorker()` register that
+      version's `network_restrictions_id` via
+      `MaybeRegisterNetworkRestrictions()`.
   * **Selecting the ID at Calling Sites**:
     When a calling site initiates a request or creates a connection (e.g.
     WebSocket, WebTransport) that expects a `network_restrictions_id`, it
@@ -101,11 +142,12 @@ the `network_restrictions_id` (a `base::UnguessableToken`).
     * **The context's ID**: If the request/connection is associated with a
       specific context (document, dedicated worker, shared worker, or service
       worker), use that context's `network_restrictions_id`.
-    * **`network::GetNoOpNetworkRestrictionsId()`**: When no network
-      restrictions should be applied, bypassing restrictions entirely. This
-      should be used carefully as it bypasses the Connection Allowlist (e.g.,
-      for browser-initiated requests that do not have an associated
-      frame/context).
+    * **`network::GetNoOpNetworkRestrictionsId()`**: When no Network Service
+      restrictions should be applied, bypassing Network Service enforcement.
+      This should be used carefully—either for requests that do not have an
+      associated frame/context (e.g., browser-initiated requests) or when the
+      browser process enforces the Connection Allowlist itself (navigations and
+      Speculation Rules prefetches; see "Browser process checks" below).
     * **`network::GetTestNetworkRestrictionsId()`**: In tests that require a
       valid network restrictions ID but do not test Connection Allowlist
       behavior.
@@ -117,19 +159,28 @@ policies.
 * **Responsibilities:**
   * Store and manage Connection Allowlists as part of the `PolicyContainerHost`
     associated with each document.
-  * Intercept and validate navigations in the browser process before they are
-    sent to the network service using the
-    `NavigationRequest::IsAllowedByConnectionAllowlist` function. This function
-    enforces allowlist policies during key phases of navigation (such as
-    initial request start and handling redirects).
+  * Intercept and validate navigations and document-initiated Speculation Rules
+    prefetches in the browser process before they are sent to the network
+    service using `NavigationRequest::IsAllowedByConnectionAllowlist` and
+    `PrefetchService::CheckEligibilityOfPrefetch` (respectively). These enforce
+    allowlist policies during initial request start and redirect handling, while
+    their `URLLoaderFactory`s pass `network::GetNoOpNetworkRestrictionsId()`.
+  * Enforce WebRTC blocking when disallowed by a document's Connection
+    Allowlist by binding no-op Mojo implementations (`NoOpP2PSocketManager` in
+    `BindSocketManager` and `NoOpMdnsResponder` in
+    `RenderFrameHostImpl::CreateMdnsResponder`) instead of the real Network
+    Service interfaces.
 
 ### Blink checks
 
 Blink is the rendering engine running in the renderer process.
 * **Responsibilities:**
   * Enforce Connection Allowlists in the renderer process for:
-    1. WebRTC connections. These checks are also validated in the network
-       service to handle compromised renderers.
+    1. WebRTC connections (filtering ICE servers and preventing remote
+       candidates). Because Blink does not gate every per-request WebRTC
+       networking path, the browser process also enforces this by binding no-op
+       `P2PSocketManager` and `MdnsResponder` interfaces for disallowed
+       documents.
     2. Requests initiated via `fetch()` when they will be intercepted by a
        Service Worker. This is done in blink because the renderer directly
        talks to the Service Worker URLLoaderFactory in these cases, not giving

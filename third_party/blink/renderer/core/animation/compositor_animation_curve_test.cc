@@ -7,13 +7,14 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/core/animation/animation.h"
 #include "third_party/blink/renderer/core/animation/compositor_animation_color_curve.h"
+#include "third_party/blink/renderer/core/animation/deferred_compositing_data.h"
 #include "third_party/blink/renderer/core/animation/document_timeline.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
-#include "third_party/blink/renderer/core/animation/native_paint_worklet_data.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/dom_token_list.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
@@ -214,6 +215,112 @@ TEST_F(CompositorAnimationCurveTest, SampleAndIntervalCacheForwardAndBackward) {
   EXPECT_EQ(sampled, SkColors::kGreen);
 }
 
+TEST_F(CompositorAnimationCurveTest, DuplicateKeyframeOffsets) {
+  // Interior duplicate at 0.5: [0, 0.5) interpolates red -> green,
+  // [0.5, 1] interpolates blue -> white.
+  const auto interior_curve = CompositorAnimationColorCurve::CreateForTesting(
+      {Color(255, 0, 0), Color(0, 255, 0), Color(0, 0, 255),
+       Color(255, 255, 255)},
+      {0.0, 0.5, 0.5, 1.0}, CSSPropertyName(CSSPropertyID::kBackgroundColor));
+  SkColor4f sampled = SkColors::kTransparent;
+  EXPECT_EQ(interior_curve->ComputeKeyframeIndex(0.0), 0u);
+  interior_curve->Sample(0.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kRed);
+
+  EXPECT_EQ(interior_curve->ComputeKeyframeIndex(0.5), 2u);
+  interior_curve->Sample(0.5f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kBlue);
+
+  EXPECT_EQ(interior_curve->ComputeKeyframeIndex(1.0), 2u);
+  interior_curve->Sample(1.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kWhite);
+
+  // Backward scan to the duplicate interior offset must also pick index 2.
+  EXPECT_EQ(interior_curve->ComputeKeyframeIndex(0.5), 2u);
+  interior_curve->Sample(0.5f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kBlue);
+
+  // Endpoint duplicates at 0 and 1: (-inf, 0) holds red, [0, 1) interpolates
+  // green -> blue, [1, +inf) holds white, with no division by zero.
+  const auto endpoint_curve = CompositorAnimationColorCurve::CreateForTesting(
+      {Color(255, 0, 0), Color(0, 255, 0), Color(0, 0, 255),
+       Color(255, 255, 255)},
+      {0.0, 0.0, 1.0, 1.0}, CSSPropertyName(CSSPropertyID::kBackgroundColor));
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(-0.1), 0u);
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIntervalProgress(0, -0.1), 0.0);
+  endpoint_curve->Sample(-0.1f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kRed);
+
+  // Forward transition from 0 -> 1 at progress == 0.
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(0.0), 1u);
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIntervalProgress(1, 0.0), 0.0);
+  endpoint_curve->Sample(0.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kGreen);
+
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(1.0), 2u);
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIntervalProgress(2, 1.0), 1.0);
+  endpoint_curve->Sample(1.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kWhite);
+
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(1.2), 2u);
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIntervalProgress(2, 1.2), 1.0);
+  endpoint_curve->Sample(1.2f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kWhite);
+
+  // Backward transition from 2 -> 1 at progress == 0.
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(0.0), 1u);
+  endpoint_curve->Sample(0.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kGreen);
+
+  EXPECT_EQ(endpoint_curve->ComputeKeyframeIndex(-0.1), 0u);
+  endpoint_curve->Sample(-0.1f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kRed);
+}
+
+TEST_F(CompositorAnimationCurveTest, DuplicateEndpointOffsetsBypassEasing) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      @keyframes colorize {
+        0% {
+          background-color: rgb(255, 0, 0);
+          animation-timing-function: steps(1, jump-start);
+        }
+        0% {
+          background-color: rgb(0, 255, 0);
+          animation-timing-function: linear;
+        }
+        100% {
+          background-color: rgb(0, 0, 255);
+          animation-timing-function: linear(0, 0);
+        }
+        100% {
+          background-color: rgb(255, 255, 255);
+        }
+      }
+      #target {
+        width: 100px;
+        height: 100px;
+        animation: colorize 1s linear;
+      }
+    </style>
+    <div id="target"></div>
+  )HTML");
+  scoped_refptr<CompositorAnimationColorCurve> curve =
+      ExtractColorCurve(CSSPropertyID::kBackgroundColor);
+  ASSERT_TRUE(curve);
+  ASSERT_EQ(curve->Size(), 4u);
+
+  SkColor4f sampled = SkColors::kTransparent;
+  curve->Sample(-0.1f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kRed);
+  curve->Sample(0.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kGreen);
+  curve->Sample(1.0f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kWhite);
+  curve->Sample(1.1f, &sampled);
+  EXPECT_EQ(sampled, SkColors::kWhite);
+}
+
 TEST_F(CompositorAnimationCurveTest,
        UpdateKeyframeSnapshotDuringSlotReassignment) {
   SetBodyInnerHTML(R"HTML(
@@ -255,63 +362,106 @@ TEST_F(CompositorAnimationCurveTest,
   Animation* target_animation = GetAnimation("target");
   ASSERT_TRUE(target_animation);
   scoped_refptr<CompositorAnimationColorCurve> target_curve =
-      ExtractColorCurve(CSSPropertyID::kBackgroundColor, "target");
+      CompositorAnimationColorCurve::Create(
+          target_animation, CSSPropertyName(CSSPropertyID::kBackgroundColor));
   ASSERT_TRUE(target_curve);
   EXPECT_TRUE(target_curve->HasStyleDependency());
   EXPECT_EQ(target_curve->GetTypedKeyframe(0).value, Color(10, 20, 30));
 
-  NativePaintWorkletData* npw_data =
-      target->EnsureElementAnimations().EnsureBackgroundColorNpwData(target);
-  ASSERT_TRUE(npw_data);
-  npw_data->SetStatus(
-      NativePaintWorkletData::CompositedPaintStatus::kComposited);
-  npw_data->SetAnimation(target_animation);
-  npw_data->SetAnimationCurve(std::move(target_curve));
-  npw_data->SetNeedsKeyframeSnapshot();
-
-  // Reassigning the slot marks slot assignment dirty without immediately
-  // detaching `target`'s layout tree. Resolving `currentcolor` inside
-  // `GetAnimationCurve()` -> `UpdateKeyframeSnapshot()` triggers slot
-  // assignment recalculation, detaching `target` and canceling its animation.
-  target->setAttribute(html_names::kSlotAttr, AtomicString("b"));
-  UpdateAllLifecyclePhasesForTest();
-
-  scoped_refptr<CompositorAnimationCurve> result_curve =
-      npw_data->GetAnimationCurve();
-  EXPECT_FALSE(result_curve);
-  EXPECT_FALSE(target->GetComputedStyle());
-  EXPECT_EQ(npw_data->GetCompositedPaintStatus(),
-            NativePaintWorkletData::CompositedPaintStatus::kNoAnimation);
-  EXPECT_FALSE(npw_data->NeedsKeyframeSnapshotUpdate());
-
-  // Verify that the remaining slotted element continues to update its
-  // style-dependent keyframe snapshot normally.
-  scoped_refptr<CompositorAnimationColorCurve> sibling_curve =
-      ExtractColorCurve(CSSPropertyID::kBackgroundColor, "sibling");
-  ASSERT_TRUE(sibling_curve);
-  EXPECT_EQ(sibling_curve->GetTypedKeyframe(0).value, Color(10, 20, 30));
-
-  wrapper->classList().add({"updated"}, ASSERT_NO_EXCEPTION);
-  UpdateAllLifecyclePhasesForTest();
-
   Animation* sibling_animation = GetAnimation("sibling");
   ASSERT_TRUE(sibling_animation);
+  scoped_refptr<CompositorAnimationColorCurve> initial_sibling_curve =
+      CompositorAnimationColorCurve::Create(
+          sibling_animation, CSSPropertyName(CSSPropertyID::kBackgroundColor));
+  ASSERT_TRUE(initial_sibling_curve);
+
+  DeferredCompositingData* deferred_compositing_data =
+      target->EnsureElementAnimations()
+          .EnsureBackgroundColorDeferredCompositingData(target);
+  deferred_compositing_data->SetStatus(
+      DeferredCompositingData::CompositedPaintStatus::kComposited);
+  deferred_compositing_data->SetAnimation(target_animation);
+  deferred_compositing_data->SetAnimationCurve(std::move(target_curve));
+  deferred_compositing_data->SetNeedsKeyframeSnapshot();
+
+  DeferredCompositingData* sibling_deferred_compositing_data =
+      sibling->EnsureElementAnimations()
+          .EnsureBackgroundColorDeferredCompositingData(sibling);
+  sibling_deferred_compositing_data->SetStatus(
+      DeferredCompositingData::CompositedPaintStatus::kComposited);
+  sibling_deferred_compositing_data->SetAnimation(sibling_animation);
+  sibling_deferred_compositing_data->SetAnimationCurve(
+      std::move(initial_sibling_curve));
+  sibling_deferred_compositing_data->SetNeedsKeyframeSnapshot();
+
+  // Reassigning `target`'s slot marks slot assignment (and layout tree update)
+  // dirty without immediately detaching `target`. `GetAnimationCurve()` marks
+  // both `target` and `sibling` `kNotComposited` for the current lifecycle and
+  // schedules a microtask reset rather than calling `StyleResolver` on a dirty
+  // tree.
+  target->setAttribute(html_names::kSlotAttr, AtomicString("b"));
+
+  EXPECT_FALSE(deferred_compositing_data->GetAnimationCurve());
+  EXPECT_FALSE(sibling_deferred_compositing_data->GetAnimationCurve());
+  EXPECT_TRUE(GetDocument().IsSlotAssignmentDirty());
+  EXPECT_TRUE(target->GetComputedStyle());
+  EXPECT_EQ(deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNotComposited);
+  EXPECT_EQ(sibling_deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNotComposited);
+  EXPECT_FALSE(deferred_compositing_data->NeedsKeyframeSnapshotUpdate());
+
+  // Running the microtask checkpoint resets status to `kNeedsRepaint` and
+  // invalidates paint. After style and layout clean slot assignments, `target`
+  // detaches (`kNoAnimation`) while `sibling` remains slotted in
+  // `kNeedsRepaint` awaiting a fresh paint decision.
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  EXPECT_EQ(deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNeedsRepaint);
+  EXPECT_EQ(sibling_deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNeedsRepaint);
+  EXPECT_TRUE(sibling->GetLayoutObject()->ShouldDoFullPaintInvalidation());
+
+  wrapper->classList().add({"updated"}, ASSERT_NO_EXCEPTION);
+  GetDocument().View()->UpdateLifecycleToCompositingInputsClean(
+      DocumentUpdateReason::kTest);
+  EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
+  EXPECT_FALSE(target->GetComputedStyle());
+  EXPECT_EQ(deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNoAnimation);
+  EXPECT_EQ(sibling_deferred_compositing_data->GetCompositedPaintStatus(),
+            DeferredCompositingData::CompositedPaintStatus::kNeedsRepaint);
+
+  UpdateAllLifecyclePhasesForTest();
+  scoped_refptr<CompositorAnimationColorCurve> sibling_curve =
+      CompositorAnimationColorCurve::Create(
+          sibling_animation, CSSPropertyName(CSSPropertyID::kBackgroundColor));
+  ASSERT_TRUE(sibling_curve);
+  EXPECT_EQ(sibling_curve->GetTypedKeyframe(0).value, Color(40, 50, 60));
+
+  wrapper->classList().remove({"updated"}, ASSERT_NO_EXCEPTION);
+  UpdateAllLifecyclePhasesForTest();
+
   scoped_refptr<CompositorAnimationCurve> updated_sibling_curve =
       sibling_curve->UpdateKeyframeSnapshot(sibling_animation);
   ASSERT_TRUE(updated_sibling_curve);
   EXPECT_NE(sibling_curve.get(), updated_sibling_curve.get());
   auto* updated_color_curve =
       static_cast<CompositorAnimationColorCurve*>(updated_sibling_curve.get());
-  EXPECT_EQ(updated_color_curve->GetTypedKeyframe(0).value, Color(40, 50, 60));
+  EXPECT_EQ(updated_color_curve->GetTypedKeyframe(0).value, Color(10, 20, 30));
 
-  // Direct `UpdateKeyframeSnapshot` when a slot reassignment detaches the
-  // element mid-resolution should also return nullptr rather than a stale
-  // curve, and `Create` on the detached element should return nullptr.
+  // Direct `UpdateKeyframeSnapshot` and `Create` when slot assignment is dirty
+  // must bail out without triggering lazy slot assignment recalculation, and
+  // also return nullptr once the lifecycle update detaches the element.
   sibling->setAttribute(html_names::kSlotAttr, AtomicString("b"));
-  UpdateAllLifecyclePhasesForTest();
-
   EXPECT_FALSE(
       updated_sibling_curve->UpdateKeyframeSnapshot(sibling_animation));
+  EXPECT_FALSE(CompositorAnimationColorCurve::Create(
+      sibling_animation, CSSPropertyName(CSSPropertyID::kBackgroundColor)));
+  EXPECT_TRUE(GetDocument().IsSlotAssignmentDirty());
+  EXPECT_TRUE(sibling->GetComputedStyle());
+
+  UpdateAllLifecyclePhasesForTest();
   EXPECT_FALSE(sibling->GetComputedStyle());
   EXPECT_FALSE(CompositorAnimationColorCurve::Create(
       sibling_animation, CSSPropertyName(CSSPropertyID::kBackgroundColor)));

@@ -47,6 +47,7 @@
 #include "components/autofill/core/browser/metrics/form_events/address_form_event_logger.h"
 #include "components/autofill/core/browser/metrics/form_events/credit_card_form_event_logger.h"
 #include "components/autofill/core/browser/metrics/form_events/loyalty_card_form_event_logger.h"
+#include "components/autofill/core/browser/metrics/web_otp_metrics_logger.h"
 #include "components/autofill/core/browser/payments/full_card_request.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/single_field_fillers/single_field_fill_router.h"
@@ -123,20 +124,13 @@ class BrowserAutofillManager : public AutofillManager {
     autofill_metrics::OtpFormEventLogger otp_form_event_logger;
     autofill_metrics::AutocompleteKeyMetricsLogger
         autocomplete_key_metrics_logger;
+    autofill_metrics::WebOtpMetricsLogger web_otp_metrics_logger;
 
     // Have we logged whether Autofill is enabled for this page load?
     bool has_logged_autofill_enabled = false;
     // Has the user manually edited at least one form field among the
     // autofillable ones?
     bool user_did_type = false;
-
-    // TODO(crbug.com/354043809): Move out of BAM.
-    // Does |this| have any parsed forms?
-    bool has_parsed_forms = false;
-    // Is there a field with autocomplete="one-time-code" observed?
-    bool has_observed_one_time_code_field = false;
-    // Is there a field with phone number collection observed?
-    bool has_observed_phone_number_field = false;
 
     // Should be set at the beginning of the interaction and reused
     // throughout the context of this manager.
@@ -374,8 +368,6 @@ class BrowserAutofillManager : public AutofillManager {
 
   // AutofillManager:
   bool ShouldParseForms() override;
-  void OnBeforeProcessParsedForms() override;
-  void OnFormProcessed(const FormStructure& form) override;
 
  private:
   friend class BrowserAutofillManagerTestApi;
@@ -400,7 +392,10 @@ class BrowserAutofillManager : public AutofillManager {
       const FormData& form,
       const FieldGlobalId& field_id,
       const std::u16string& old_value) override;
-  void OnLoadedServerPredictionsImpl(
+  void OnFieldTypesDeterminedImpl(base::span<const FormGlobalId> forms,
+                                  FieldTypeSource source,
+                                  bool triggered_by_forms_seen) override;
+  void HandleLoadedServerPredictionsForAutofillAi(
       base::span<const raw_ref<FormStructure>> forms) override;
   void OnDidDetectJavaScriptAutofillImpl(
       const FormData& form,
@@ -418,8 +413,6 @@ class BrowserAutofillManager : public AutofillManager {
   void OnTextFieldValueChangedImpl(const FormData& form,
                                    const FieldGlobalId& field_id,
                                    const base::TimeTicks timestamp) override;
-  void OnTextFieldDidScrollImpl(const FormData& form,
-                                const FieldGlobalId& field_id) override {}
   void OnAskForValuesToFillImpl(
       const FormData& form,
       const FieldGlobalId& field_id,
@@ -443,6 +436,12 @@ class BrowserAutofillManager : public AutofillManager {
   // Updates event loggers with information about data stored for Autofill. Some
   // loggers require a form of interest, and `form` specifies that.
   void UpdateLoggersReadinessData(const FormStructure* form);
+
+  // Clones the cached `FormStructure` matching `form.global_id()` and updates
+  // it with `form`'s latest field data, preserving query-time form signatures.
+  // Returns `nullptr` if `form` is not in the cache.
+  std::unique_ptr<FormStructure> CloneAndUpdateCachedForm(
+      const FormData& form) const;
 
   // Creates a FormStructure using the FormData received from the renderer. Will
   // return an empty scoped_ptr if the data should not be processed for upload
@@ -675,21 +674,10 @@ class BrowserAutofillManager : public AutofillManager {
                                AutofillTriggerSource trigger_source,
                                bool is_refill);
 
-  // Updates Autofill Ai's model cache after server predictions were loaded.
-  void HandleLoadedServerPredictionsForAutofillAi(
-      base::span<const raw_ref<FormStructure>> forms);
-
-  // Retrieves the Autofill AI predictions for `form` in `cache` and adds them
-  // to `form`'s fields, then runs rationalization and sectioning.
-  void AddCachedAutofillAiPredictions(const AutofillAiModelCache& cache,
-                                      FormStructure& form);
-
-  // Calls `OnDidIdentifyForms()` on all appropriate form event loggers,
+  // Calls `OnDidIdentifyForm()` on all appropriate form event loggers,
   // depending on the form types of the `form_structure`.
-  void OnDidIdentifyFormForMetrics(
-      const FormStructure& form_structure,
-      autofill_metrics::FormEventLoggerBase::FormIdentificationTime
-          identification_time);
+  void OnDidIdentifyFormForMetrics(const FormStructure& form_structure,
+                                   FieldTypeSource source);
 
   // Populates `suggestion_generators_` with those capable of producing
   // suggestions for field.
@@ -697,10 +685,6 @@ class BrowserAutofillManager : public AutofillManager {
       AutofillSuggestionTriggerSource trigger_source,
       FormGlobalId form_id,
       const FormFieldData& field);
-
-  // Reports whether a document collects phone numbers, uses one time code, uses
-  // WebOTP.
-  void ReportAutofillWebOtpMetrics();
 
   // Delegates to perform external processing (display, selection) on
   // our behalf.

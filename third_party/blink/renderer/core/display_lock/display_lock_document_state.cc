@@ -7,20 +7,27 @@
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/trace_event/trace_event.h"
+#include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_context.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
-#include "third_party/blink/renderer/core/dom/slot_assignment_engine.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_in_progress_scope.h"
+#include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/inspector/console_message.h"
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observer.h"
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observer_entry.h"
 #include "third_party/blink/renderer/core/layout/layout_block.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
-#include "third_party/blink/renderer/core/view_transition/view_transition.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
+#include "third_party/blink/renderer/platform/heap/member.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace {
 
@@ -35,6 +42,18 @@ constexpr unsigned kMaxConsoleMessages = 500;
 
 namespace blink {
 
+namespace {
+
+bool IsOutsideInterleavingRoot(const Element& element,
+                               const Element* interleaving_root) {
+  return interleaving_root &&
+         (&element == interleaving_root ||
+          !FlatTreeTraversal::ContainsIncludingPseudoElement(*interleaving_root,
+                                                             element));
+}
+
+}  // namespace
+
 DisplayLockDocumentState::DisplayLockDocumentState(Document* document)
     : document_(document) {}
 
@@ -42,23 +61,145 @@ void DisplayLockDocumentState::Trace(Visitor* visitor) const {
   visitor->Trace(document_);
   visitor->Trace(intersection_observer_);
   visitor->Trace(display_lock_contexts_);
+  visitor->Trace(focused_display_lock_contexts_);
+  visitor->Trace(view_transition_display_lock_contexts_);
+  visitor->Trace(pending_containment_validation_contexts_);
   visitor->Trace(forced_node_infos_);
   visitor->Trace(forced_range_infos_);
 }
 
 void DisplayLockDocumentState::AddDisplayLockContext(
     DisplayLockContext* context) {
-  display_lock_contexts_.insert(context);
+  CHECK(context);
+  auto result = display_lock_contexts_.insert(context);
+  CHECK(result.is_new_entry);
+  if (context->SubtreeHasFocus()) {
+    auto focused_result = focused_display_lock_contexts_.insert(context);
+    CHECK(focused_result.is_new_entry);
+  } else {
+    CHECK(!focused_display_lock_contexts_.Contains(context));
+  }
+  if (context->DescendantIsViewTransitionElement()) {
+    auto vt_result = view_transition_display_lock_contexts_.insert(context);
+    CHECK(vt_result.is_new_entry);
+  } else {
+    CHECK(!view_transition_display_lock_contexts_.Contains(context));
+  }
   context->SetShouldUnlockAutoForPrint(printing_);
 }
 
 void DisplayLockDocumentState::RemoveDisplayLockContext(
     DisplayLockContext* context) {
-  display_lock_contexts_.erase(context);
+  CHECK(context);
+  auto it = display_lock_contexts_.find(context);
+  CHECK(it != display_lock_contexts_.end());
+  display_lock_contexts_.erase(it);
+
+  auto focused_it = focused_display_lock_contexts_.find(context);
+  CHECK_EQ(focused_it != focused_display_lock_contexts_.end(),
+           context->SubtreeHasFocus());
+  if (focused_it != focused_display_lock_contexts_.end()) {
+    focused_display_lock_contexts_.erase(focused_it);
+  }
+  auto vt_it = view_transition_display_lock_contexts_.find(context);
+  CHECK_EQ(vt_it != view_transition_display_lock_contexts_.end(),
+           context->DescendantIsViewTransitionElement());
+  if (vt_it != view_transition_display_lock_contexts_.end()) {
+    view_transition_display_lock_contexts_.erase(vt_it);
+  }
+  pending_containment_validation_contexts_.erase(context);
 }
+
+void DisplayLockDocumentState::AddPendingContainmentValidation(
+    DisplayLockContext* context) {
+  pending_containment_validation_contexts_.insert(context);
+}
+
+void DisplayLockDocumentState::RemovePendingContainmentValidation(
+    DisplayLockContext* context) {
+  pending_containment_validation_contexts_.erase(context);
+}
+
+HeapVector<Member<DisplayLockContext>>
+DisplayLockDocumentState::TakePendingContainmentValidation() {
+  HeapVector<Member<DisplayLockContext>> pending_contexts(
+      pending_containment_validation_contexts_);
+  pending_containment_validation_contexts_.clear();
+  return pending_contexts;
+}
+
+void DisplayLockDocumentState::AddFocusedDisplayLockContext(
+    DisplayLockContext* context) {
+  CHECK(context);
+  CHECK(context->SubtreeHasFocus());
+  CHECK(display_lock_contexts_.Contains(context));
+  auto result = focused_display_lock_contexts_.insert(context);
+  CHECK(result.is_new_entry);
+}
+
+void DisplayLockDocumentState::RemoveFocusedDisplayLockContext(
+    DisplayLockContext* context) {
+  CHECK(context);
+  CHECK(!context->SubtreeHasFocus());
+  CHECK(display_lock_contexts_.Contains(context));
+  auto it = focused_display_lock_contexts_.find(context);
+  CHECK(it != focused_display_lock_contexts_.end());
+  focused_display_lock_contexts_.erase(it);
+}
+
+void DisplayLockDocumentState::AddViewTransitionDisplayLockContext(
+    DisplayLockContext* context) {
+  CHECK(context);
+  CHECK(context->DescendantIsViewTransitionElement());
+  CHECK(display_lock_contexts_.Contains(context));
+  auto result = view_transition_display_lock_contexts_.insert(context);
+  CHECK(result.is_new_entry);
+}
+
+void DisplayLockDocumentState::RemoveViewTransitionDisplayLockContext(
+    DisplayLockContext* context) {
+  CHECK(context);
+  CHECK(!context->DescendantIsViewTransitionElement());
+  CHECK(display_lock_contexts_.Contains(context));
+  auto it = view_transition_display_lock_contexts_.find(context);
+  CHECK(it != view_transition_display_lock_contexts_.end());
+  view_transition_display_lock_contexts_.erase(it);
+}
+
+#if DCHECK_IS_ON()
+void DisplayLockDocumentState::VerifyDisplayLockContextBookkeeping() const {
+  wtf_size_t focused_count = 0;
+  wtf_size_t view_transition_count = 0;
+  for (DisplayLockContext* context : display_lock_contexts_) {
+    DCHECK(context);
+    DCHECK_EQ(focused_display_lock_contexts_.Contains(context),
+              context->SubtreeHasFocus());
+    if (context->SubtreeHasFocus()) {
+      ++focused_count;
+    }
+    DCHECK_EQ(view_transition_display_lock_contexts_.Contains(context),
+              context->DescendantIsViewTransitionElement());
+    if (context->DescendantIsViewTransitionElement()) {
+      ++view_transition_count;
+    }
+  }
+  DCHECK_EQ(focused_display_lock_contexts_.size(), focused_count);
+  DCHECK_EQ(view_transition_display_lock_contexts_.size(),
+            view_transition_count);
+}
+#endif
 
 int DisplayLockDocumentState::DisplayLockCount() const {
   return display_lock_contexts_.size();
+}
+
+int DisplayLockDocumentState::FocusedDisplayLockCount() const {
+  return focused_display_lock_contexts_.size();
+}
+
+int DisplayLockDocumentState::
+    DescendantIsViewTransitionElementDisplayLockCount() const {
+  return view_transition_display_lock_contexts_.size();
 }
 
 void DisplayLockDocumentState::AddLockedDisplayLock() {
@@ -201,16 +342,62 @@ bool DisplayLockDocumentState::ActivatableDisplayLocksForced(
                  : non_auto_display_locks_forced_ > 0;
 }
 
+bool DisplayLockDocumentState::ShouldDeferFlatTreeTraversal() const {
+  return SlotAssignmentRecalcInProgressScope::IsActive() ||
+         (SlotAssignmentRecalcForbiddenScope::IsForbidden() &&
+          document_->IsSlotAssignmentDirty());
+}
+
+bool DisplayLockDocumentState::IsInStyleOrLayout() const {
+  return document_->InStyleRecalc() ||
+         document_->GetStyleEngine().InRebuildLayoutTree() ||
+         (document_->View() && document_->View()->IsInPerformLayout());
+}
+
+bool DisplayLockDocumentState::ShouldDeferTopLayerUpdate() const {
+  return ShouldDeferFlatTreeTraversal() || IsInStyleOrLayout();
+}
+
+void DisplayLockDocumentState::ScheduleTopLayerChecks() {
+  if (display_lock_contexts_.empty()) {
+    return;
+  }
+  for (auto context : display_lock_contexts_) {
+    // If making every DisplayLockContext check whether its in the top layer
+    // is too slow, then we could actually repeat
+    // MarkAncestorContextsHaveTopLayerElement in the next frame instead.
+    context->ScheduleTopLayerCheck();
+  }
+  // DisplayLockContext::ScheduleTopLayerCheck() calls
+  // PageAnimator::ScheduleVisualUpdate(), which drops requests while a
+  // lifecycle update for painting is active. Schedule directly on the view
+  // when deferring during style or layout so WillStartLifecycleUpdate() runs
+  // on the next frame.
+  if (IsInStyleOrLayout()) {
+    ScheduleAnimation();
+  }
+}
+
+bool DisplayLockDocumentState::NeedsNodeMoveUpdate() const {
+  return !display_lock_contexts_.empty() &&
+         (!document_->TopLayerElements().empty() ||
+          document_->FocusedElement() ||
+          !focused_display_lock_contexts_.empty() ||
+          ViewTransitionUtils::HasAnyActiveTransition(*document_) ||
+          !view_transition_display_lock_contexts_.empty());
+}
+
 void DisplayLockDocumentState::ElementAddedToTopLayer(Element* element) {
-  // If slot assignment is dirty, then we need to schedule an event to do this
-  // work later.
-  if (document_->GetSlotAssignmentEngine().HasPendingSlotAssignmentRecalc()) {
-    for (auto context : display_lock_contexts_) {
-      // If making every DisplayLockContext check whether its in the top layer
-      // is too slow, then we could actually repeat
-      // MarkAncestorContextsHaveTopLayerElement in the next frame instead.
-      context->ScheduleTopLayerCheck();
-    }
+  // ::backdrop is added to the top layer alongside or after its originating
+  // element, which already owns top-layer display-lock state. Updating locks
+  // when ::backdrop is created during style recalc would mutate unrelated locks
+  // while `CanDirtyStyle()` is false.
+  if (display_lock_contexts_.empty() || element->IsBackdropPseudoElement()) {
+    return;
+  }
+
+  if (ShouldDeferTopLayerUpdate()) {
+    ScheduleTopLayerChecks();
     return;
   }
 
@@ -223,42 +410,107 @@ void DisplayLockDocumentState::ElementAddedToTopLayer(Element* element) {
   }
 
   if (MarkAncestorContextsHaveTopLayerElement(element)) {
+    auto detaching_scope = ScopedDetachingTopLayerElements();
     StyleEngine& style_engine = document_->GetStyleEngine();
-    StyleEngine::DetachLayoutTreeScope detach_scope(style_engine);
+    std::optional<StyleEngine::DetachLayoutTreeScope> detach_scope;
+    if (!document_->InStyleRecalc() && !style_engine.InDetachLayoutTree()) {
+      detach_scope.emplace(style_engine);
+    }
     element->DetachLayoutTree();
+    style_engine.UpdateStyleRecalcRootAfterDetach();
   }
 }
 
-void DisplayLockDocumentState::ElementRemovedFromTopLayer(Element*) {
-  // If slot assignment is dirty, then we need to schedule an event to do this
-  // work later.
-  if (document_->GetSlotAssignmentEngine().HasPendingSlotAssignmentRecalc()) {
-    for (auto context : display_lock_contexts_) {
-      // If making every DisplayLockContext check whether its in the top layer
-      // is too slow, then we could actually repeat
-      // MarkAncestorContextsHaveTopLayerElement in the next frame instead.
-      context->ScheduleTopLayerCheck();
-    }
+void DisplayLockDocumentState::ElementRemovedFromTopLayer(Element* element) {
+  // Suppress re-entrant updates while detaching top-layer layout trees.
+  if (detaching_top_layer_elements_) {
+    return;
+  }
+  // ::backdrop is disposed during style recalc and is removed from the top
+  // layer before its originating element notifies here. Recomputing locks for
+  // ::backdrop would risk unlocking an unrelated lock mid-recalc.
+  if (element->IsBackdropPseudoElement()) {
+    return;
+  }
+  UpdateTopLayerElementAncestorLocks();
+}
+
+void DisplayLockDocumentState::UpdateTopLayerElementAncestorLocks() {
+  if (display_lock_contexts_.empty()) {
+    return;
+  }
+  if (ShouldDeferTopLayerUpdate()) {
+    ScheduleTopLayerChecks();
     return;
   }
 
-  for (auto context : display_lock_contexts_)
-    context->ClearHasTopLayerElement();
-  // We don't use the given element here, but rather all elements that are still
-  // in the top layer.
-  for (auto element : document_->TopLayerElements())
-    MarkAncestorContextsHaveTopLayerElement(element.Get());
+  HeapHashSet<Member<DisplayLockContext>> contexts_with_top_layer;
+  HeapVector<Member<Element>> elements_to_detach;
+  // Make a copy since FlatTreeTraversal in
+  // MarkAncestorContextsHaveTopLayerElement() can trigger a pending slot
+  // assignment recalc that mutates Document::TopLayerElements().
+  HeapVector<Member<Element>> top_layer_elements =
+      document_->TopLayerElements();
+  for (auto& element : top_layer_elements) {
+    // FlatTreeTraversal in a prior iteration can trigger a slot assignment
+    // recalc that removes another element from the top layer.
+    if (!element->IsInTopLayer()) {
+      continue;
+    }
+    // ::backdrop's originating element is already in `TopLayerElements()` and
+    // owns top-layer display-lock state.
+    if (element->IsBackdropPseudoElement()) {
+      continue;
+    }
+    if (auto* context = element->GetDisplayLockContext()) {
+      contexts_with_top_layer.insert(context);
+      context->NotifyHasTopLayerElement();
+    }
+    if (MarkAncestorContextsHaveTopLayerElement(element.Get(),
+                                                &contexts_with_top_layer) &&
+        (element->GetLayoutObject() || element->GetComputedStyle())) {
+      elements_to_detach.push_back(element.Get());
+    }
+  }
+
+  for (auto context : display_lock_contexts_) {
+    if (!contexts_with_top_layer.Contains(context)) {
+      context->ClearHasTopLayerElement();
+    }
+  }
+
+  if (!elements_to_detach.empty()) {
+    auto detaching_scope = ScopedDetachingTopLayerElements();
+    StyleEngine& style_engine = document_->GetStyleEngine();
+    std::optional<StyleEngine::DetachLayoutTreeScope> detach_scope;
+    if (!document_->InStyleRecalc() && !style_engine.InDetachLayoutTree()) {
+      detach_scope.emplace(style_engine);
+    }
+    for (auto& element : elements_to_detach) {
+      if (element->IsInTopLayer() &&
+          (element->GetLayoutObject() || element->GetComputedStyle())) {
+        element->DetachLayoutTree();
+        style_engine.UpdateStyleRecalcRootAfterDetach();
+      }
+    }
+  }
 }
 
 bool DisplayLockDocumentState::MarkAncestorContextsHaveTopLayerElement(
-    Element* element) {
-  if (display_lock_contexts_.empty())
+    Element* element,
+    HeapHashSet<Member<DisplayLockContext>>* contexts_with_top_layer) {
+  CHECK(!element->IsBackdropPseudoElement());
+  if (display_lock_contexts_.empty()) {
     return false;
+  }
 
   bool had_locked_ancestor = false;
   auto* ancestor = element;
   while ((ancestor = FlatTreeTraversal::ParentElement(*ancestor))) {
     if (auto* context = ancestor->GetDisplayLockContext()) {
+      if (contexts_with_top_layer) {
+        contexts_with_top_layer->insert(context);
+      }
       context->NotifyHasTopLayerElement();
       had_locked_ancestor |= context->IsLocked();
     }
@@ -266,35 +518,127 @@ bool DisplayLockDocumentState::MarkAncestorContextsHaveTopLayerElement(
   return had_locked_ancestor;
 }
 
-void DisplayLockDocumentState::NotifyViewTransitionPseudoTreeChanged() {
-  // Reset the view transition element flag.
-  // TODO(vmpstr): This should be optimized to keep track of elements that
-  // actually have this flag set.
-  HeapVector<Member<DisplayLockContext>> contexts(display_lock_contexts_);
-  for (auto& context : contexts) {
-    context->ResetDescendantIsViewTransitionElement();
+void DisplayLockDocumentState::UpdateFocusInclusiveAncestorLocks() {
+  if (display_lock_contexts_.empty()) {
+    CHECK(focused_display_lock_contexts_.empty());
+    return;
+  }
+  if (ShouldDeferFlatTreeTraversal()) {
+    for (DisplayLockContext* context : display_lock_contexts_) {
+      context->ScheduleSubtreeChecks();
+    }
+    return;
   }
 
-  // Process the view transition elements to check if their ancestors are
-  // locks that need to be made relevant.
-  UpdateViewTransitionElementAncestorLocks();
-}
+  HeapHashSet<Member<DisplayLockContext>> focus_contexts;
+  if (Element* focused = document_->FocusedElement();
+      focused && focused->isConnected() && document_->View()) {
+    DisplayLockUtilities::CollectInclusiveAncestorDisplayLocks(*focused,
+                                                               focus_contexts);
+  }
 
-void DisplayLockDocumentState::UpdateViewTransitionElementAncestorLocks() {
-  auto* transition = ViewTransitionUtils::GetTransition(*document_);
-  if (!transition)
-    return;
-
-  const auto& transitioning_elements = transition->GetTransitioningElements();
-  for (auto element : transitioning_elements) {
-    auto* ancestor = element.Get();
-    // When the element which has c-v:auto is itself a view transition element,
-    // we keep it locked. So start with the parent.
-    while ((ancestor = FlatTreeTraversal::ParentElement(*ancestor))) {
-      if (auto* context = ancestor->GetDisplayLockContext())
-        context->SetDescendantIsViewTransitionElement();
+  for (DisplayLockContext* context : focus_contexts) {
+    context->NotifySubtreeGainedFocus();
+  }
+  if (!focused_display_lock_contexts_.empty()) {
+    HeapVector<Member<DisplayLockContext>> contexts(
+        focused_display_lock_contexts_);
+    for (DisplayLockContext* context : contexts) {
+      CHECK(display_lock_contexts_.Contains(context));
+      CHECK(context->SubtreeHasFocus());
+      if (!focus_contexts.Contains(context)) {
+        context->NotifySubtreeLostFocus();
+      }
     }
   }
+  CHECK_EQ(focused_display_lock_contexts_.size(), focus_contexts.size());
+#if DCHECK_IS_ON()
+  VerifyDisplayLockContextBookkeeping();
+#endif
+}
+
+void DisplayLockDocumentState::NotifyViewTransitionPseudoTreeChanged() {
+  if (display_lock_contexts_.empty()) {
+    CHECK(view_transition_display_lock_contexts_.empty());
+    return;
+  }
+
+  // Fast-path when no view transition is active and no display lock has
+  // `kDescendantIsViewTransitionElement` set. Checking the tracked set in
+  // addition to `HasAnyActiveTransition()` is defensive: if an
+  // end-of-transition notification was deferred while slot assignment was
+  // dirty, a synchronous style update before the next frame's
+  // `WillStartLifecycleUpdate()` still clears stale flags.
+  if (!ViewTransitionUtils::HasAnyActiveTransition(*document_) &&
+      view_transition_display_lock_contexts_.empty()) {
+    return;
+  }
+
+  if (ShouldDeferFlatTreeTraversal()) {
+    for (DisplayLockContext* context : display_lock_contexts_) {
+      context->ScheduleSubtreeChecks();
+    }
+    return;
+  }
+
+  // Keep in sync with
+  // DisplayLockContext::DetermineIfDescendantIsViewTransitionElement().
+  // A content-visibility: auto display lock should unlock for an active view
+  // transition when a participating element of any active transition
+  // (document-level or element-scoped) is a strict flat-tree descendant of the
+  // lock. When the locked element itself is a participating element, it stays
+  // locked.
+  //
+  // Participants are not discovered inside already-locked subtrees, so this
+  // prevents an ancestor lock from locking if its state changes after capture
+  // (e.g. scrolling offscreen or gaining content-visibility: auto) and unlocks
+  // an ancestor when an active participant moves into a locked subtree via
+  // moveBefore() or slot reassignment.
+  //
+  // TODO(https://github.com/w3c/csswg-drafts/issues/14969): For now, treat all
+  // strict flat-tree ancestors (including a scoped transition's scope and its
+  // ancestors) as relevant to the user while a capture is active. Revisit if
+  // the CSSWG decides locks at or above a scoped transition root should remain
+  // locked.
+  HeapHashSet<Member<DisplayLockContext>>
+      new_view_transition_display_lock_contexts;
+  if (document_->View()) {
+    ViewTransitionUtils::ForEachTransitioningElement(
+        *document_, [&](Element& transitioning_element) {
+          for (Element* ancestor =
+                   FlatTreeTraversal::ParentElement(transitioning_element);
+               ancestor;
+               ancestor = FlatTreeTraversal::ParentElement(*ancestor)) {
+            if (ancestor->IsPseudoElement()) {
+              continue;
+            }
+            if (auto* context = ancestor->GetDisplayLockContext()) {
+              new_view_transition_display_lock_contexts.insert(context);
+            }
+          }
+        });
+  }
+
+  HeapVector<Member<DisplayLockContext>> contexts_to_reset;
+  for (DisplayLockContext* context : view_transition_display_lock_contexts_) {
+    CHECK(display_lock_contexts_.Contains(context));
+    CHECK(context->DescendantIsViewTransitionElement());
+    if (!new_view_transition_display_lock_contexts.Contains(context)) {
+      contexts_to_reset.push_back(context);
+    }
+  }
+  for (DisplayLockContext* context : contexts_to_reset) {
+    context->ResetDescendantIsViewTransitionElement();
+  }
+  for (DisplayLockContext* context :
+       new_view_transition_display_lock_contexts) {
+    context->SetDescendantIsViewTransitionElement();
+  }
+  CHECK_EQ(view_transition_display_lock_contexts_.size(),
+           new_view_transition_display_lock_contexts.size());
+#if DCHECK_IS_ON()
+  VerifyDisplayLockContextBookkeeping();
+#endif
 }
 
 void DisplayLockDocumentState::NotifySelectionRemoved() {
@@ -429,6 +773,105 @@ DisplayLockDocumentState::ScopedForceActivatableDisplayLocks::
     CHECK_GT(state->non_auto_display_locks_forced_, 0);
     --state->non_auto_display_locks_forced_;
   }
+}
+
+DisplayLockDocumentState::ValidationLoopScope::ValidationLoopScope(
+    Document& document)
+    : document_(document),
+      enabled_(
+          RuntimeEnabledFeatures::DisplayLockLayoutObjectEligibilityEnabled()) {
+  if (!enabled_) {
+    return;
+  }
+  // `ValidationLoopScope` instances may nest (for example, post-layout
+  // validation in `LocalFrameView::UpdateStyleAndLayoutInternal()` wraps the
+  // per-rebuild loop in `StyleEngine::RecalcStyleAndRebuildLayoutTree()`),
+  // but a new scope must never be created re-entrantly while
+  // `ValidatePendingDisplayLocks()` is actively running.
+  CHECK(!document_.GetDisplayLockDocumentState().InContainmentValidation());
+}
+
+DisplayLockDocumentState::ValidationLoopScope::~ValidationLoopScope() {
+  if (!enabled_) {
+    return;
+  }
+  CHECK(!is_retrying_)
+      << "ValidationLoopScope destroyed while a validation retry is pending";
+}
+
+bool DisplayLockDocumentState::ValidationLoopScope::ValidateAndContinue(
+    Element* interleaving_root) {
+  if (!enabled_) {
+    return false;
+  }
+  DisplayLockDocumentState& state = document_.GetDisplayLockDocumentState();
+  CHECK(!state.InContainmentValidation());
+
+  const bool needs_retry =
+      document_.IsActive() && ValidatePendingDisplayLocks(interleaving_root);
+  if (needs_retry) {
+    if (!is_retrying_) {
+      ++state.containment_validation_retry_count_;
+      is_retrying_ = true;
+    }
+    // Each retry must resolve at least one `DisplayLockContext`; bound
+    // conservatively by `2 * DisplayLockCount() + 1` to guard against an
+    // unbounded loop even if a context toggles twice (e.g. via ancestor
+    // reattachment).
+    const size_t max_iterations =
+        static_cast<size_t>(state.DisplayLockCount()) * 2 + 1;
+    CHECK_LE(++iterations_, max_iterations);
+    return true;
+  }
+
+  if (is_retrying_) {
+    CHECK_GT(state.containment_validation_retry_count_, 0);
+    --state.containment_validation_retry_count_;
+    is_retrying_ = false;
+  }
+  return false;
+}
+
+bool DisplayLockDocumentState::ValidationLoopScope::ValidatePendingDisplayLocks(
+    Element* interleaving_root) {
+  StyleEngine& style_engine = document_.GetStyleEngine();
+  CHECK(!style_engine.InRebuildLayoutTree());
+  DisplayLockDocumentState& state = document_.GetDisplayLockDocumentState();
+  if (!state.HasPendingContainmentValidation() ||
+      !RuntimeEnabledFeatures::DisplayLockLayoutObjectEligibilityEnabled()) {
+    return false;
+  }
+
+  base::AutoReset<bool> validation_scope(&state.in_containment_validation_,
+                                         true);
+
+  HeapVector<Member<DisplayLockContext>> pending_contexts =
+      state.TakePendingContainmentValidation();
+  bool did_dirty_style = false;
+  for (DisplayLockContext* context : pending_contexts) {
+    Element* element = context->GetElement();
+    if (!element) {
+      continue;
+    }
+    if (IsOutsideInterleavingRoot(*element, interleaving_root)) {
+      // Defer entries outside `interleaving_root` (for example,
+      // `interleaving_root` itself during out-of-flow @position-try recalc, or
+      // ::scroll-marker pseudo-elements attached during layout) so the owning
+      // or post-layout update validates them later.
+      state.AddPendingContainmentValidation(context);
+      continue;
+    }
+    if (context->ValidateContainment()) {
+      element->SetNeedsStyleRecalc(kLocalStyleChange,
+                                   StyleChangeReasonForTracing::Create(
+                                       style_change_reason::kDisplayLock));
+      did_dirty_style = true;
+    }
+  }
+  if (!did_dirty_style) {
+    return false;
+  }
+  return style_engine.NeedsStyleRecalc();
 }
 
 void DisplayLockDocumentState::NotifyPrintingOrPreviewChanged() {

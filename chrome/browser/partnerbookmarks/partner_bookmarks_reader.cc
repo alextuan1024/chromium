@@ -76,8 +76,8 @@ const BookmarkNode* GetNodeByID(const BookmarkNode* parent, int64_t id) {
   if (parent->id() == id) {
     return parent;
   }
-  for (const auto& child : parent->children()) {
-    const BookmarkNode* result = GetNodeByID(child.get(), id);
+  for (const BookmarkNode* child : parent->children()) {
+    const BookmarkNode* result = GetNodeByID(child, id);
     if (result) {
       return result;
     }
@@ -281,6 +281,7 @@ void PartnerBookmarksReader::OnGetFaviconFromCacheFinished(
             "particular partner bookmark."
           data: "Page URL and desired icon size."
           destination: GOOGLE_OWNED_SERVICE
+          static_content: true
           internal {
             contacts {
               email: "wylieb@google.com"

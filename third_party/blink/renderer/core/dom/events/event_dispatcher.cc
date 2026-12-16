@@ -36,9 +36,9 @@
 #include "build/build_config.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
-#include "third_party/blink/public/web/web_local_frame_client.h"
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
 #include "third_party/blink/renderer/core/ad_tracker/ad_tracker.h"
+#include "third_party/blink/renderer/core/dom/active_template_mutation_scope.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/dom/events/event_dispatch_forbidden_scope.h"
 #include "third_party/blink/renderer/core/dom/events/event_dispatch_result.h"
@@ -55,22 +55,27 @@
 #include "third_party/blink/renderer/core/events/pointer_event_context.h"
 #include "third_party/blink/renderer/core/events/simulated_event_util.h"
 #include "third_party/blink/renderer/core/events/text_event.h"
+#include "third_party/blink/renderer/core/events/touch_event.h"
+#include "third_party/blink/renderer/core/events/touch_event_context.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/local_frame_client.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_select_element.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
+#include "third_party/blink/renderer/core/input/touch_list.h"
 #include "third_party/blink/renderer/core/inspector/inspector_trace_events.h"
 #include "third_party/blink/renderer/core/keywords.h"
 #include "third_party/blink/renderer/core/layout/layout_shift_tracker.h"
-#include "third_party/blink/renderer/core/timing/event_timing.h"
+#include "third_party/blink/renderer/core/timing/event_timing/event_timing.h"
 #include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/keyboard_codes.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 #include "third_party/blink/renderer/platform/wtf/wtf.h"
 #include "ui/events/keycodes/dom/keycode_converter.h"
 namespace blink {
@@ -110,6 +115,28 @@ Node* FindActivationTarget(Node& node, Event& event) {
   return nullptr;
 }
 
+// Sets Event::IsInDispatchPostProcess() for the lifetime of the scope, and
+// restores the previous value when it ends.
+class ScopedInDispatchPostProcess {
+  STACK_ALLOCATED();
+
+ public:
+  ScopedInDispatchPostProcess(Event& event, bool value)
+      : event_(event), previous_value_(event.IsInDispatchPostProcess()) {
+    event_.SetIsInDispatchPostProcess(value);
+  }
+  ScopedInDispatchPostProcess(const ScopedInDispatchPostProcess&) = delete;
+  ScopedInDispatchPostProcess& operator=(const ScopedInDispatchPostProcess&) =
+      delete;
+  ~ScopedInDispatchPostProcess() {
+    event_.SetIsInDispatchPostProcess(previous_value_);
+  }
+
+ private:
+  Event& event_;
+  const bool previous_value_;
+};
+
 }  // namespace
 
 DispatchEventResult EventDispatcher::DispatchEvent(Node& node, Event& event) {
@@ -120,6 +147,7 @@ DispatchEventResult EventDispatcher::DispatchEvent(Node& node, Event& event) {
 #endif
   SlotAssignmentRecalcInProgressScope::CheckNotActive(
       SlotAssignmentInvariant::kNoScriptOrEventDispatch);
+  ActiveTemplateMutationScope::SuspendScope suspend_active_template;
   EventDispatcher dispatcher(node, event);
   return event.DispatchEvent(dispatcher);
 }
@@ -279,6 +307,11 @@ DispatchEventResult EventDispatcher::Dispatch() {
   DCHECK(!EventDispatchForbiddenScope::IsEventDispatchForbidden());
 #endif
   DCHECK(event_->RawTarget());
+  // Script can re-dispatch `event_` from a default event handler of an outer
+  // dispatch of it (see DispatchEventPostProcess()), so this dispatch's
+  // listeners run with the state cleared, and the outer state is restored once
+  // this dispatch is done.
+  ScopedInDispatchPostProcess not_in_dispatch_post_process(*event_, false);
   DEVTOOLS_TIMELINE_TRACE_EVENT("EventDispatch",
                                 inspector_event_dispatch_event::Data, *event_,
                                 document.GetAgent().isolate());
@@ -402,6 +435,13 @@ inline void EventDispatcher::DispatchEventPostProcess(
     Node* activation_target,
     EventDispatchHandlingState* pre_dispatch_event_handler_result) {
   event_->SetTarget(&EventPath::EventTargetRespectingTargetRules(*node_));
+  // Until `target_` is retargeted below, have Event::targetForBindings()
+  // return the value it will be set to, as script can run in between. After
+  // that, no script runs and targetForBindings() returns `target_` unchanged.
+  CHECK(!event_->IsInDispatchPostProcess());
+  ScopedInDispatchPostProcess in_dispatch_post_process(
+      *event_, RuntimeEnabledFeatures::
+                   RetargetEventTargetInDefaultEventHandlersEnabled());
   // This is a continuation of
   // https://dom.spec.whatwg.org/#concept-event-dispatch.
 
@@ -410,6 +450,7 @@ inline void EventDispatcher::DispatchEventPostProcess(
 
   // 8. Set event's currentTarget attribute to null.
   event_->SetCurrentTarget(nullptr);
+  event_->ClearPseudoElementTarget();
 
   // 10. Unset event's dispatch flag, stop propagation flag, and stop immediate
   // propagation flag.
@@ -587,12 +628,34 @@ inline void EventDispatcher::DispatchEventPostProcess(
   }
   // 16. If target's root is a shadow root, then set event's target attribute
   // and event's relatedTarget to null.
-  event_->SetTarget(event_->GetEventPath().GetWindowEventContext().Target());
-  if (RuntimeEnabledFeatures::RetargetEventsInPointerEventListsEnabled()) {
+  // The window event context can be missing if a nested dispatch of `event_`
+  // from a default event handler returned early before
+  // EnsureWindowEventContext().
+  WindowEventContext* window_event_context =
+      event_->GetEventPath().HasWindowEventContext()
+          ? &event_->GetEventPath().GetWindowEventContext()
+          : nullptr;
+  event_->SetTarget(window_event_context ? window_event_context->Target()
+                                         : nullptr);
+  if (event_->IsTouchEvent() &&
+      RuntimeEnabledFeatures::RetargetTouchEventListsEnabled()) {
+    if (TouchEventContext* touch_event_context =
+            window_event_context ? window_event_context->GetTouchEventContext()
+                                 : nullptr) {
+      touch_event_context->HandleLocalEvents(*event_);
+    } else if (!event_->RawTarget() && event_->isTrusted()) {
+      auto* touch_event = To<TouchEvent>(event_);
+      touch_event->SetTouches(TouchList::Create());
+      touch_event->SetTargetTouches(TouchList::Create());
+      touch_event->SetChangedTouches(TouchList::Create());
+    }
+  } else if (event_->IsPointerEvent() &&
+             RuntimeEnabledFeatures::
+                 RetargetEventsInPointerEventListsEnabled()) {
     if (PointerEventContext* pointer_event_context =
-            event_->GetEventPath()
-                .GetWindowEventContext()
-                .GetPointerEventContext()) {
+            window_event_context
+                ? window_event_context->GetPointerEventContext()
+                : nullptr) {
       pointer_event_context->HandleLocalEvents(*event_);
     }
   }

@@ -24,6 +24,7 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/pdfium/public/fpdf_edit.h"
 #include "ui/accessibility/accessibility_features.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rect_conversions.h"
@@ -98,18 +99,18 @@ std::string AccessibilityStructureElementToString(
   return element_str;
 }
 
-float GetExpectedBoundsWidth(bool using_test_fonts, size_t i, float expected) {
-  return (using_test_fonts && i == 0) ? 85.333336f : expected;
-}
-
 double GetExpectedCharWidth(bool using_test_fonts, size_t i, double expected) {
-  if (using_test_fonts) {
-    if (i == 25)
-      return 13.333343;
-    if (i == 26)
-      return 6.666656;
+  if (!using_test_fonts) {
+    return expected;
   }
-  return expected;
+  static constexpr auto kTestFontCharWidths = std::to_array<double>({
+      11.647999, 7.008003,  4.447998,  4.608002,  8.431995,  3.104008,
+      4.335999,  11.680000, 7.615997,  5.552002,  4.575996,  9.648003,
+      3.248009,  0.0,       0.0,       16.320000, 11.861336, 11.861336,
+      12.352005, 10.858658, 11.285332, 12.864006, 4.074661,  6.229332,
+      15.850670, 12.757339, 6.890671,  4.053329,  13.034668, 2.069336,
+  });
+  return kTestFontCharWidths[i];
 }
 
 // NOTE: This test is sensitive to font metrics from the underlying platform.
@@ -132,6 +133,11 @@ TEST_P(AccessibilityTest, GetAccessibilityPage) {
       std::to_array<ExpectedTextRuns>({
           {15, 12, 26.666666f, 189.333328f, 84.000008f, 13.333344f},
           {15, 16, 28.000000f, 117.333334f, 152.000000f, 19.999992f},
+      });
+  static constexpr auto kTestFontExpectedTextRuns =
+      std::to_array<ExpectedTextRuns>({
+          {15, 12, 26.970669f, 189.07202f, 84.384003f, 13.167999f},
+          {15, 16, 27.690666f, 117.61069f, 152.36267f, 20.266663f},
       });
   static_assert(std::size(kExpectedTextRuns) == kExpectedTextRunCount,
                 "Bad test expectation count");
@@ -169,18 +175,21 @@ TEST_P(AccessibilityTest, GetAccessibilityPage) {
   EXPECT_EQ(chars.size(), page_info.char_count);
 
   bool using_test_fonts = UsingTestFonts();
+  const auto& expected_runs =
+      using_test_fonts ? kTestFontExpectedTextRuns : kExpectedTextRuns;
+  // Native platform fonts have sub-point differences without rounding.
+  const double tolerance = using_test_fonts ? 0.001 : 1.5;
 
   ASSERT_EQ(kExpectedTextRunCount, text_runs.size());
   for (size_t i = 0; i < kExpectedTextRunCount; ++i) {
-    const auto& expected = kExpectedTextRuns[i];
+    const auto& expected = expected_runs[i];
     EXPECT_EQ(expected.len, text_runs[i].len) << i;
     EXPECT_FLOAT_EQ(expected.font_size, text_runs[i].style.font_size) << i;
-    EXPECT_FLOAT_EQ(expected.bounds_x, text_runs[i].bounds.x()) << i;
-    EXPECT_FLOAT_EQ(expected.bounds_y, text_runs[i].bounds.y()) << i;
-    float expected_bounds_w =
-        GetExpectedBoundsWidth(using_test_fonts, i, expected.bounds_w);
-    EXPECT_FLOAT_EQ(expected_bounds_w, text_runs[i].bounds.width()) << i;
-    EXPECT_FLOAT_EQ(expected.bounds_h, text_runs[i].bounds.height()) << i;
+    EXPECT_NEAR(expected.bounds_x, text_runs[i].bounds.x(), tolerance) << i;
+    EXPECT_NEAR(expected.bounds_y, text_runs[i].bounds.y(), tolerance) << i;
+    EXPECT_NEAR(expected.bounds_w, text_runs[i].bounds.width(), tolerance) << i;
+    EXPECT_NEAR(expected.bounds_h, text_runs[i].bounds.height(), tolerance)
+        << i;
     EXPECT_EQ(AccessibilityTextDirection::kLeftToRight, text_runs[i].direction);
   }
 
@@ -190,7 +199,7 @@ TEST_P(AccessibilityTest, GetAccessibilityPage) {
     EXPECT_EQ(expected.unicode_character, chars[i].unicode_character) << i;
     double expected_char_width =
         GetExpectedCharWidth(using_test_fonts, i, expected.char_width);
-    EXPECT_NEAR(expected_char_width, chars[i].char_width, 0.001) << i;
+    EXPECT_NEAR(expected_char_width, chars[i].char_width, tolerance) << i;
   }
 }
 
@@ -740,7 +749,7 @@ class NavigationEnabledTestClient : public TestClient {
   ~NavigationEnabledTestClient() override = default;
 
   void NavigateTo(const std::string& url,
-                  WindowOpenDisposition disposition) override {
+                  ui::mojom::WindowOpenDisposition disposition) override {
     url_ = url;
     disposition_ = disposition;
   }
@@ -759,7 +768,7 @@ class NavigationEnabledTestClient : public TestClient {
   }
 
   const std::string& url() const { return url_; }
-  WindowOpenDisposition disposition() const { return disposition_; }
+  ui::mojom::WindowOpenDisposition disposition() const { return disposition_; }
   int page() const { return page_; }
   int x_in_pixels() const { return x_in_pixels_; }
   int y_in_pixels() const { return y_in_pixels_; }
@@ -767,7 +776,8 @@ class NavigationEnabledTestClient : public TestClient {
 
  private:
   std::string url_;
-  WindowOpenDisposition disposition_ = WindowOpenDisposition::kUnknown;
+  ui::mojom::WindowOpenDisposition disposition_ =
+      ui::mojom::WindowOpenDisposition::kUnknown;
   int page_ = -1;
   float x_in_pixels_ = 0;
   float y_in_pixels_ = 0;
@@ -787,7 +797,8 @@ TEST_P(AccessibilityTest, WebLinkClickActionHandling) {
   action_data.annotation_index = 0;
   engine->HandleAccessibilityAction(action_data);
   EXPECT_EQ("http://yahoo.com", client.url());
-  EXPECT_EQ(WindowOpenDisposition::kCurrentTab, client.disposition());
+  EXPECT_EQ(ui::mojom::WindowOpenDisposition::kCurrentTab,
+            client.disposition());
 }
 
 TEST_P(AccessibilityTest, InternalLinkClickActionHandling) {
@@ -993,12 +1004,12 @@ TEST_P(AccessibilityTest, SetSelectionAndScroll) {
   struct TestCase {
     Selection action;
     Selection expected_result;
-    gfx::Vector2d scroll_offset;
+    bool expect_scroll;
   };
 
   static constexpr TestCase kTestCases[] = {
-      {{{0, 15}, {0, 15}}, {{0, 15}, {0, 15}}, {0, 0}},
-      {{{1, 15}, {1, 15}}, {{1, 15}, {1, 15}}, {28, 517}},
+      {{{0, 15}, {0, 15}}, {{0, 15}, {0, 15}}, /*expect_scroll=*/false},
+      {{{1, 15}, {1, 15}}, {{1, 15}, {1, 15}}, /*expect_scroll=*/true},
   };
 
   ScrollEnabledTestClient client(/*use_skia_renderer=*/GetParam());
@@ -1033,7 +1044,13 @@ TEST_P(AccessibilityTest, SetSelectionAndScroll) {
               expected_selection.end.page_index);
     EXPECT_EQ(actual_selection->end.char_index,
               expected_selection.end.char_index);
-    EXPECT_EQ(test_case.scroll_offset, client.GetScrollRequestDelta());
+    const gfx::Vector2d expected_scroll_offset =
+        test_case.expect_scroll ? action_data.target_rect.OffsetFromOrigin()
+                                : gfx::Vector2d();
+    if (test_case.expect_scroll && UsingTestFonts()) {
+      EXPECT_EQ(gfx::Vector2d(27, 517), expected_scroll_offset);
+    }
+    EXPECT_EQ(expected_scroll_offset, client.GetScrollRequestDelta());
     index++;
   }
 }

@@ -75,7 +75,7 @@ interface Performance : EventTarget {
 
     // Event Timing
     [Exposed=Window, SameObject, SaveSameObject] readonly attribute EventCounts eventCounts;
-    [Exposed=Window, RuntimeEnabled=EventTimingInteractionCount] readonly attribute unsigned long long interactionCount;
+    [Exposed=Window] readonly attribute unsigned long long interactionCount;
 
     [Exposed=Window, RuntimeEnabled=UserDefinedEntryPointTiming] Function bind(Function innerFunction, optional any thisArg, any... args);
 
@@ -83,5 +83,5 @@ interface Performance : EventTarget {
     // https://github.com/yoavweiss/speculative_load_measurement
     [Exposed=Window, RuntimeEnabled=SpeculationMeasurement, MeasureAs=SpeculationMeasurement] SpeculationData getSpeculations();
 
-    [CallWith=ScriptState, ImplementedAs=toJSONForBinding] object toJSON();
+    [Affects=Nothing, CallWith=ScriptState, ImplementedAs=toJSONForBinding] object toJSON();
 };

@@ -16,6 +16,9 @@
 #include "chrome/browser/contextual_tasks/contextual_tasks_ui_post_rearchitecture.h"
 #include "chrome/browser/glic/selection/selection_overlay_untrusted_ui.h"
 #include "chrome/browser/history_clusters/history_clusters_service_factory.h"
+#include "chrome/browser/launchpad/features.h"
+#include "chrome/browser/launchpad/mojom/launchpad.mojom.h"
+#include "chrome/browser/new_tab_page/modules/chrome_shortcuts/chrome_shortcuts.mojom.h"
 #include "chrome/browser/new_tab_page/modules/file_suggestion/microsoft_files.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/calendar/outlook_calendar.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/tab_groups/tab_groups.mojom.h"
@@ -23,16 +26,19 @@
 #include "chrome/browser/ui/lens/lens_overlay_untrusted_ui.h"
 #include "chrome/browser/ui/lens/lens_side_panel_untrusted_ui.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/browser/ui/views/side_panel/history/history_side_panel_coordinator.h"
-#include "chrome/browser/ui/views/side_panel/tabs_from_other_devices/tabs_from_other_devices_side_panel_coordinator.h"
 #include "chrome/browser/ui/webui/access_code_cast/access_code_cast.mojom.h"
 #include "chrome/browser/ui/webui/access_code_cast/access_code_cast_ui.h"
+#include "chrome/browser/ui/webui/actor_task/side_panel/actor_task_side_panel.mojom.h"
+#include "chrome/browser/ui/webui/actor_task/side_panel/actor_task_side_panel_ui.h"
+#include "chrome/browser/ui/webui/agents_flyout/agents_flyout.mojom.h"
+#include "chrome/browser/ui/webui/agents_flyout/agents_flyout_ui.h"
 #include "chrome/browser/ui/webui/app_service_internals/app_service_internals.mojom.h"
 #include "chrome/browser/ui/webui/app_service_internals/app_service_internals_ui.h"
 #include "chrome/browser/ui/webui/autofill_ml_internals/autofill_ml_internals_ui.h"
 #include "chrome/browser/ui/webui/bookmarks/bookmarks_ui.h"
 #include "chrome/browser/ui/webui/color_pipeline_internals/color_pipeline_internals_ui.h"
 #include "chrome/browser/ui/webui/commerce/shopping_insights_side_panel_ui.h"
+#include "chrome/browser/ui/webui/context_hub/context_hub_ui.h"
 #include "chrome/browser/ui/webui/customize_buttons/customize_buttons.mojom.h"
 #include "chrome/browser/ui/webui/data_sharing/data_sharing.mojom.h"
 #include "chrome/browser/ui/webui/data_sharing/data_sharing_ui.h"
@@ -73,19 +79,18 @@
 #include "chrome/browser/ui/webui/password_manager/password_manager_ui.h"
 #include "chrome/browser/ui/webui/search_engine_choice/search_engine_choice.mojom.h"  // nogncheck crbug.com/40147906
 #include "chrome/browser/ui/webui/search_engine_choice/search_engine_choice_ui.h"
+#include "chrome/browser/ui/webui/settings/agents/mojom/agents.mojom.h"
 #include "chrome/browser/ui/webui/settings/search/mojom/settings_search.mojom.h"
 #include "chrome/browser/ui/webui/settings/settings_ui.h"
 #include "chrome/browser/ui/webui/side_panel/bookmarks/bookmarks_side_panel_ui.h"
-#include "chrome/browser/ui/webui/side_panel/comments/comments.mojom.h"
-#include "chrome/browser/ui/webui/side_panel/comments/comments_side_panel_ui.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome.mojom.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_ui.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/wallpaper_search/wallpaper_search.mojom.h"
-#include "chrome/browser/ui/webui/side_panel/history/history_side_panel_ui.h"
 #include "chrome/browser/ui/webui/side_panel/history_clusters/history_clusters_side_panel_ui.h"
 #include "chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_ui.h"
 #include "chrome/browser/ui/webui/side_panel/reading_list/reading_list.mojom.h"
 #include "chrome/browser/ui/webui/side_panel/reading_list/reading_list_ui.h"
+#include "chrome/browser/ui/webui/side_panel/tabs_from_other_devices/tabs_from_other_devices.mojom.h"
 #include "chrome/browser/ui/webui/side_panel/tabs_from_other_devices/tabs_from_other_devices_side_panel_ui.h"
 #include "chrome/browser/ui/webui/tab_search/tab_search.mojom.h"
 #include "chrome/browser/ui/webui/tab_search/tab_search_ui.h"
@@ -112,13 +117,11 @@
 #include "components/notebooks/internals/webui/notebooks_internals.mojom.h"
 #include "components/notebooks/internals/webui/notebooks_internals_ui.h"
 #include "components/omnibox/browser/searchbox.mojom.h"
-#include "components/omnibox/common/omnibox_features.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/page_image_service/mojom/page_image_service.mojom.h"
 #include "components/privacy_sandbox/privacy_sandbox_features.h"
 #include "components/search/ntp_features.h"
 #include "components/signin/public/base/signin_buildflags.h"
-#include "components/user_education/common/user_education_features.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
@@ -154,7 +157,6 @@
 #include "chrome/browser/ui/webui/intro/sign_in_celebration.mojom.h"  // nogncheck
 #include "chrome/browser/ui/webui/intro/sign_in_promo.mojom.h"  // nogncheck
 #include "chrome/browser/ui/webui/intro/welcome.mojom.h"  // nogncheck
-#include "chrome/browser/ui/webui/on_device_translation_internals/on_device_translation_internals_ui.h"
 #include "chrome/browser/ui/webui/signin/history_sync_optin/history_sync_optin.mojom.h"
 #include "chrome/browser/ui/webui/signin/history_sync_optin/history_sync_optin_ui.h"
 #include "chrome/browser/ui/webui/signin/profile_customization_ui.h"
@@ -238,29 +240,13 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
         actor::ui::ActorOverlayUI>(map);
   }
 
-  if (user_education::features::GetNtpBrowserPromoType() !=
-      user_education::features::NtpBrowserPromoType::kNone) {
-    RegisterWebUIControllerInterfaceBinder<
-        ntp_promo::mojom::NtpPromoHandlerFactory, NewTabPageUI>(map);
-  }
+  RegisterWebUIControllerInterfaceBinder<
+      ntp_promo::mojom::NtpPromoHandlerFactory, NewTabPageUI>(map);
 
-  if (HistorySidePanelCoordinator::IsSupported()) {
-    RegisterWebUIControllerInterfaceBinder<history::mojom::PageHandler,
-                                           HistorySidePanelUI, HistoryUI>(map);
-  } else {
-    RegisterWebUIControllerInterfaceBinder<history::mojom::PageHandler,
-                                           HistoryUI>(map);
-  }
-  if (TabsFromOtherDevicesSidePanelCoordinator::IsSupported(
-          Profile::FromBrowserContext(
-              render_frame_host->GetBrowserContext()))) {
-    RegisterWebUIControllerInterfaceBinder<
-        history::mojom::ForeignSessionPageHandlerFactory, HistoryUI,
-        TabsFromOtherDevicesSidePanelUI>(map);
-  } else {
-    RegisterWebUIControllerInterfaceBinder<
-        history::mojom::ForeignSessionPageHandlerFactory, HistoryUI>(map);
-  }
+  RegisterWebUIControllerInterfaceBinder<history::mojom::PageHandler,
+                                         HistoryUI>(map);
+  RegisterWebUIControllerInterfaceBinder<
+      history::mojom::ForeignSessionPageHandlerFactory, HistoryUI>(map);
 
   RegisterWebUIControllerInterfaceBinder<
       infobar_internals::mojom::PageHandlerFactory, InfoBarInternalsUI>(map);
@@ -274,26 +260,14 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
           render_frame_host->GetProcess()->GetBrowserContext());
   if (history_clusters_service &&
       history_clusters_service->is_journeys_feature_flag_enabled()) {
-    if (HistorySidePanelCoordinator::IsSupported()) {
-      RegisterWebUIControllerInterfaceBinder<
-          history_clusters::mojom::PageHandlerFactory, HistoryUI,
-          HistorySidePanelUI>(map);
-    } else {
-      RegisterWebUIControllerInterfaceBinder<
-          history_clusters::mojom::PageHandlerFactory, HistoryUI,
-          HistoryClustersSidePanelUI>(map);
-    }
+    RegisterWebUIControllerInterfaceBinder<
+        history_clusters::mojom::PageHandlerFactory, HistoryUI,
+        HistoryClustersSidePanelUI>(map);
   }
 
-  if (HistorySidePanelCoordinator::IsSupported()) {
-    RegisterWebUIControllerInterfaceBinder<
-        page_image_service::mojom::PageImageServiceHandler, HistoryUI,
-        HistorySidePanelUI, NewTabPageUI, BookmarksSidePanelUI>(map);
-  } else {
-    RegisterWebUIControllerInterfaceBinder<
-        page_image_service::mojom::PageImageServiceHandler, HistoryUI,
-        HistoryClustersSidePanelUI, NewTabPageUI, BookmarksSidePanelUI>(map);
-  }
+  RegisterWebUIControllerInterfaceBinder<
+      page_image_service::mojom::PageImageServiceHandler, HistoryUI,
+      HistoryClustersSidePanelUI, NewTabPageUI, BookmarksSidePanelUI>(map);
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   RegisterWebUIControllerInterfaceBinder<whats_new::mojom::PageHandlerFactory,
@@ -373,6 +347,24 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
                                            NewTabPageUI>(map);
   }
 
+  if (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+      ntp_features::kNtpWidgetPlatformChromeShortcutsParam.Get()) {
+    RegisterWebUIControllerInterfaceBinder<
+        ntp::chrome_shortcuts::mojom::PageHandler, NewTabPageUI>(map);
+  }
+
+  if (base::FeatureList::IsEnabled(launchpad::features::kLaunchpad)) {
+    if (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+        ntp_features::kNtpWidgetPlatformLaunchpadParam.Get()) {
+      RegisterWebUIControllerInterfaceBinder<
+          launchpad::mojom::PageHandlerFactory, NewTabPageUI, ContextHubUI>(
+          map);
+    } else {
+      RegisterWebUIControllerInterfaceBinder<
+          launchpad::mojom::PageHandlerFactory, ContextHubUI>(map);
+    }
+  }
+
   if (IsOutlookCalendarModuleEnabledForProfile(Profile::FromBrowserContext(
           render_frame_host->GetBrowserContext()))) {
     RegisterWebUIControllerInterfaceBinder<
@@ -392,8 +384,6 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
       map);
   RegisterWebUIControllerInterfaceBinder<bookmarks_api::mojom::BookmarksService,
                                          BookmarksUI>(map);
-  RegisterWebUIControllerInterfaceBinder<comments::mojom::PageHandlerFactory,
-                                         CommentsSidePanelUI>(map);
 
   RegisterWebUIControllerInterfaceBinder<
       shopping_service::mojom::ShoppingServiceHandlerFactory,
@@ -483,22 +473,9 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
       plural_string::mojom::PluralStringProvider, NewTabPageUI,
       ContextualTasksUI, OmniboxPopupUI, OmniboxEverywhereUI>(map);
 
-  if (DrivePickerHostUIConfig::IsEnabled()) {
-    RegisterWebUIControllerInterfaceBinder<
-        drive_picker_host::mojom::DrivePickerHostHandler, DrivePickerHostUI>(
-        map);
-    RegisterWebUIControllerInterfaceBinder<
-        drive_picker_host_untrusted::mojom::PageHandlerFactory,
-        DrivePickerUntrustedHostUI>(map);
-  }
-
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   RegisterWebUIControllerInterfaceBinder<
       app_management::mojom::PageHandlerFactory, WebAppSettingsUI>(map);
-
-  RegisterWebUIControllerInterfaceBinder<
-      on_device_translation_internals::mojom::PageHandlerFactory,
-      OnDeviceTranslationInternalsUI>(map);
 
   RegisterWebUIControllerInterfaceBinder<
       history_sync_optin::mojom::PageHandlerFactory, HistorySyncOptinUI>(map);
@@ -590,9 +567,12 @@ void PopulateChromeWebUIFrameInterfaceBrokersTrustedPartsDesktop(
         .Add<help_bubble::mojom::HelpBubbleHandlerFactory>();
   }
 
-  if (DrivePickerHostUIConfig::IsEnabled()) {
-    registry.ForWebUI<DrivePickerHostUI>()
-        .Add<drive_picker_host::mojom::DrivePickerHostHandler>();
+  registry.ForWebUI<DrivePickerHostUI>()
+      .Add<drive_picker_host::mojom::DrivePickerHostHandler>();
+
+  if (base::FeatureList::IsEnabled(features::kAgents)) {
+    registry.ForWebUI<AgentsFlyoutUI>()
+        .Add<agents_flyout::mojom::PageHandlerFactory>();
   }
 
   registry
@@ -605,6 +585,7 @@ void PopulateChromeWebUIFrameInterfaceBrokersTrustedPartsDesktop(
       .Add<customize_color_scheme_mode::mojom::
                CustomizeColorSchemeModeHandlerFactory>()
       .Add<help_bubble::mojom::HelpBubbleHandlerFactory>()
+      .Add<settings_agents::mojom::AgentsHandlerFactory>()
       .Add<settings_search::mojom::SettingsSearchHandlerFactory>();
 
   if (webui_browser::IsWebUIBrowserEnabled()) {
@@ -625,6 +606,17 @@ void PopulateChromeWebUIFrameInterfaceBrokersTrustedPartsDesktop(
         .Add<browser_controls_api::mojom::BrowserControlsService>()
         .Add<toolbar_ui_api::mojom::ToolbarUIService>()
         .Add<help_bubble::mojom::HelpBubbleHandlerFactory>();
+  }
+
+  if (base::FeatureList::IsEnabled(features::kActorTaskUi)) {
+    registry.ForWebUI<ActorTaskSidePanelUI>()
+        .Add<actor_task_side_panel::mojom::PageHandlerFactory>();
+  }
+
+  if (base::FeatureList::IsEnabled(features::kTabsFromOtherDevicesSidePanel)) {
+    registry.ForWebUI<TabsFromOtherDevicesSidePanelUI>()
+        .Add<history::mojom::ForeignSessionPageHandlerFactory>()
+        .Add<tabs_from_other_devices::mojom::PageHandlerFactory>();
   }
 
   // TODO(crbug.com/452983498): Migrate all remaining
@@ -665,10 +657,8 @@ void PopulateChromeWebUIFrameInterfaceBrokersUntrustedPartsDesktop(
   registry.ForWebUI<glic::SelectionOverlayUntrustedUI>()
       .Add<glic::selection::SelectionOverlayPageHandlerFactory>();
 
-  if (DrivePickerHostUIConfig::IsEnabled()) {
-    registry.ForWebUI<DrivePickerUntrustedHostUI>()
-        .Add<drive_picker_host_untrusted::mojom::PageHandlerFactory>();
-  }
+  registry.ForWebUI<DrivePickerUntrustedHostUI>()
+      .Add<drive_picker_host_untrusted::mojom::PageHandlerFactory>();
 }
 
 }  // namespace chrome::internal

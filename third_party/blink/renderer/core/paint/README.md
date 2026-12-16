@@ -560,18 +560,37 @@ information.
     and descendants with the `drawable` attribute establish a containing block
     for fixed and absolute positioned descendants via
     `LayoutObject::ComputeIsFixedContainer`.
-*   **Element and LayoutObject helpers**: `Element` and `LayoutObject` provide
-    DOM-based helpers `IsCanvasOrInCanvasSubtree()` and `IsInCanvasSubtree()`
-    (true for any flat-tree descendant of a `<canvas>`, including non-drawable
-    and top-layer elements), as well as `Element::CanvasForDrawing()` and
-    `LayoutObject::CanvasForDrawingLayoutObject()` to retrieve the target
+*   **ComputedStyle, Element, and LayoutObject helpers**: `ComputedStyle` and
+    `LayoutObject` provide `IsInCanvasSubtree()`, and `Element` provides
+    `HasInCanvasSubtreeStyle()` (true for any styled/layout descendant in the
+    flat-tree subtree of a `<canvas>`, including non-drawable and top-layer
+    elements). `Element::CanvasForDrawing()` and
+    `LayoutObject::CanvasForDrawingLayoutObject()` (which also excludes
+    elements that escape their canvas into the top layer) retrieve the target
     `<canvas content=drawable>` for `[drawable]` elements. During PrePaint and
     paint, `EffectPaintPropertyNode::IsInDrawableCanvasSubtree()` tracks
     whether an object is actually within a painted `[drawable]` subtree
-    (excluding non-drawable canvas subtrees and top-layer elements).
+    (excluding non-drawable canvas subtrees, descendants of SVG hidden
+    containers, and elements—along with their subtrees—that escape their canvas
+    into the top layer, unless under a nested `<canvas content=drawable>`; a
+    top-layer element inside an iframe under an outer `[drawable]` canvas
+    remains in that outer drawable subtree).
+*   **`display: none` and `ComputedStyle`**: Ordinary `display: none` subtrees
+    do not store `ComputedStyle` during style recalc (`Element::GetComputedStyle()`
+    is null), though `display: none` elements that store style via
+    `Element::ShouldStoreComputedStyle` (such as SVG `<stop>` or closed `<select>`
+    pickers) or styles materialized on-demand via `Element::EnsureComputedStyle`
+    (e.g., for `getComputedStyle()`) still compute `IsInCanvasSubtree()` as
+    true. An `<iframe>` without a `LayoutEmbeddedContent` (for example,
+    `display: none`, display-locked, or inside a `<canvas>` without
+    `content=drawable`) does not propagate `IsInCanvasSubtree()` to its child
+    `LocalFrame`.
+*   Direct children rendered in the top layer are excluded from static
+    positioning/blockification as canvas children since they are reparented to
+    LayoutView.
 
 ### Canvas Transform
-*   **Canvas transform**: `getElementTransform()` on `CanvasRenderingContext2D` returns
+*   **Canvas transform**: `getElementTransform()` on `HTMLCanvasElement` returns
     the transform applied to an element mapping its border box, before CSS
     transforms, to the canvas coordinate space. Canvas transforms are set via
     `canvas.updateElementGeometry(element, { canvasTransform })` (or automatically
@@ -594,14 +613,26 @@ information.
         sensitive information (such as cross-origin iframe/image data, visited
         links, spelling markers, or system themes) is exposed during canvas
         drawing or invalidations.
-*   **Cross-origin defense-in-depth**: To guard against cross-origin image pixel
-    leaks even if `PaintFlag::kReadBackAllowedRendering` is bypassed (e.g., due
-    to a stale `Element::IsInCanvasSubtree()` bit), non-CORS-same-origin images,
-    cross-origin SVG images and masks, CSS Paint API images, and tainted
-    canvases mark their painted output with a read-back disallowed bit that
-    propagates through paint operations. `GetCanvasDrawablePaintRecord` omits
-    any read-back disallowed content before returning the recording to canvas
-    drawing APIs.
+*   **Cross-origin image defense-in-depth**: Even if
+    `PaintFlag::kReadBackAllowedRendering` is bypassed (for example, due to
+    stale canvas-subtree tracking), non-CORS-same-origin images, cross-origin
+    SVG images and masks, CSS Paint API images, and tainted canvases mark their
+    painted output as read-back disallowed, which propagates through paint
+    operations and is omitted by `GetCanvasDrawablePaintRecord`. The goal is
+    only to block image data not already readable by JavaScript (for example, an
+    image fetched same-origin in a same-origin frame and moved via
+    `adoptNode()` is already readable via `drawImage()`).
+*   **Cross-origin frame defense-in-depth**: Painted chunks and canvas drawables
+    record a `PaintFrameSecurityOrigin` identifying their same-origin frame
+    transitive closure (defined by `CanPaintSubframeForReadBack()`). Unlike
+    images, which can share a `PaintChunk` and `DrawingDisplayItem` and
+    therefore need `PaintOp`-level tracking, frame-origin changes force a new
+    `PaintChunk`, so mismatched chunks can be skipped directly during
+    `PaintChunksToCcLayer` conversion. `GetCanvasSnapshot` does not re-check
+    frame origins: cross-origin placeholders are already dropped with their
+    `PaintChunk`, and moving a canvas across frames after paint requires
+    existing script access, so there would be no security benefit to checking
+    origins again.
 *   **Non-drawable subtrees**: In `PaintLayerPainter::Paint`, self-painting
     layers inside a canvas subtree that are not in a `[drawable]` subtree
     (`!Effect().Unalias().IsInDrawableCanvasSubtree()`) skip painting their own

@@ -61,8 +61,7 @@
           },
           "hard_timeout": 1800,
           "io_timeout": 1800,
-          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 2
+          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
         },
         "test": "gl_tests",
         "test_id_prefix": "ninja://gpu:gl_tests/"
@@ -82,7 +81,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -163,7 +164,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -252,7 +255,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -425,7 +430,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -758,8 +765,7 @@
           },
           "hard_timeout": 1800,
           "io_timeout": 1800,
-          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 2
+          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
         },
         "test": "gl_tests",
         "test_id_prefix": "ninja://gpu:gl_tests/"
@@ -811,7 +817,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1012,7 +1020,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1061,7 +1071,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1110,7 +1122,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1285,7 +1299,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1334,7 +1350,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -1383,7 +1401,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,

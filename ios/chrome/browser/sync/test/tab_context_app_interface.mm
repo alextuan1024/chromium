@@ -115,9 +115,8 @@ constexpr base::TimeDelta kUploadTimeout = base::Seconds(30);
     if (specifics.container_id() == expectedContainerID &&
         specifics.item_id() == expectedEntryID &&
         specifics.has_encrypted_content()) {
-      const std::string serialized =
-          specifics.encrypted_content().SerializeAsString();
-      return [NSData dataWithBytes:serialized.data() length:serialized.size()];
+      const std::string& encrypted = specifics.encrypted_content();
+      return [NSData dataWithBytes:encrypted.data() length:encrypted.size()];
     }
   }
   return nil;

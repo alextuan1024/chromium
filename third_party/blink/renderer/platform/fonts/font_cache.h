@@ -36,6 +36,7 @@
 #include <string>
 
 #include "base/gtest_prod_util.h"
+#include "base/memory/stack_allocated.h"
 #include "build/build_config.h"
 #include "third_party/blink/renderer/platform/fonts/font_cache_client.h"
 #include "third_party/blink/renderer/platform/fonts/font_data_cache.h"
@@ -54,6 +55,10 @@
 #include "third_party/skia/include/core/SkFontMgr.h"
 #include "third_party/skia/include/core/SkRefCnt.h"
 #include "third_party/skia/include/core/SkTypeface.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "third_party/blink/renderer/platform/fonts/android/character_fallback_cache_android.h"
+#endif
 
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
 #include "ui/gfx/font_fallback_linux.h"
@@ -135,7 +140,14 @@ class PLATFORM_EXPORT FontCache final {
 
   void AddClient(FontCacheClient*);
 
+  // Invalidates all font caches and notifies registered FontCacheClients. Use
+  // when the set of available system fonts changes.
   void Invalidate();
+
+  // Releases strong non-document font pins and unbounded negative lookup caches
+  // under memory pressure without notifying FontCacheClients. Unreferenced
+  // entries in weak maps are reclaimed on the next Oilpan GC.
+  void ReleaseMemory();
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
   static WebFontPrewarmer* GetFontPrewarmer() { return prewarmer_; }
@@ -189,7 +201,9 @@ class PLATFORM_EXPORT FontCache final {
                                    int32_t font_height);
   static int32_t MenuFontHeight() { return menu_font_height_; }
   static const AtomicString& MenuFontFamily() {
-    return *menu_font_family_name_;
+    // TODO(crbug.com/585429637): `menu_font_family_name_` is used before
+    // caching a valid family name.
+    return menu_font_family_name_ ? *menu_font_family_name_ : g_null_atom;
   }
   static int32_t SmallCaptionFontHeight() { return small_caption_font_height_; }
   static const AtomicString& SmallCaptionFontFamily() {
@@ -289,6 +303,55 @@ class PLATFORM_EXPORT FontCache final {
                                    const FontFaceCreationParams&,
                                    std::string& name);
 
+#if BUILDFLAG(IS_ANDROID)
+  struct CharacterFallbackLookupResult {
+    STACK_ALLOCATED();
+
+   public:
+    bool hit = false;
+    const SimpleFontData* font = nullptr;
+  };
+
+  // Returns the GMSCore emoji font when `kGMSCoreEmoji` is enabled and it
+  // covers `c`, or nullptr otherwise.
+  const SimpleFontData* TryGMSCoreEmojiFallback(
+      const FontDescription& font_description,
+      UChar32 c);
+
+  // Converts a cached `typeface` into a cache hit, mapping nullptr to
+  // `GetLastResortFallbackFont()`.
+  CharacterFallbackLookupResult ResolveCachedTypeface(
+      const FontDescription& font_description,
+      sk_sp<SkTypeface> typeface);
+
+  // Looks up or seeds the script-shared fallback cache; returns `hit == true`
+  // when the character is resolved by the primary font or exemplar last-resort
+  // fallback.
+  CharacterFallbackLookupResult LookupOrSeedScriptSharedFallback(
+      const FontDescription& font_description,
+      const char* generic_family_name,
+      const SkFontStyle& skia_style,
+      Bcp47Vector& locales,
+      const AndroidCharacterFallbackKey& exact_key,
+      FontFallbackPriority fallback_priority,
+      wtf_size_t max_entries);
+
+  // Looks up `exact_key` in the exact cache; returns `hit == true` on a hit
+  // (with `font == nullptr` if last-resort fallback returns null).
+  CharacterFallbackLookupResult LookupExactCharacterFallbackCache(
+      const FontDescription& font_description,
+      const AndroidCharacterFallbackKey& exact_key);
+  wtf_size_t AndroidCharacterFallbackCacheSizeForTesting() const {
+    return android_character_fallback_cache_.size();
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+
+#if !BUILDFLAG(IS_MAC)
+  static const FontPlatformData* CreateFontPlatformDataForTypeface(
+      sk_sp<SkTypeface>,
+      const FontDescription&);
+#endif
+
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
   // SkFontMgr_FCI::onMatchFamilyStyleCharacter always crashes.
   static const FontPlatformData* CreateFontPlatformDataForCharacter(
@@ -354,6 +417,10 @@ class PLATFORM_EXPORT FontCache final {
 
   Member<FontFallbackMap> font_fallback_map_;
 
+#if BUILDFLAG(IS_ANDROID)
+  AndroidCharacterFallbackCache android_character_fallback_cache_;
+#endif
+
 #if BUILDFLAG(IS_MAC)
   CharacterFallbackCache character_fallback_cache_;
   HashSet<AtomicString> unavailable_font_families_;
@@ -362,6 +429,7 @@ class PLATFORM_EXPORT FontCache final {
   friend class SimpleFontData;  // For fontDataFromFontPlatformData
   friend class FontFallbackList;
   friend class FontPlatformDataCache;
+  friend class FontCacheAndroidTest;
   friend class FontCacheMacTest;
   friend class FontCacheTest;
   FRIEND_TEST_ALL_PREFIXES(FontCacheAndroidTest, LocaleSpecificTypeface);

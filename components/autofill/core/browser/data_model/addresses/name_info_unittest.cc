@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "base/i18n/language_tag.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/gmock_expected_support.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -40,8 +41,10 @@ using ::testing::Values;
 using ::testing::ValuesIn;
 using ::testing::WithParamInterface;
 
-constexpr char kLocale[] = "en-US";
-constexpr char kJapaneseLocale[] = "ja";
+constexpr base::i18n::LanguageTag kLocale =
+    base::i18n::GetKnownLanguageTag("en-US");
+constexpr base::i18n::LanguageTag kJapaneseLocale =
+    base::i18n::GetKnownLanguageTag("ja");
 
 struct FullNameTestCase {
   std::string full_name_input;
@@ -63,15 +66,16 @@ TEST_P(SetFullNameTest, SetFullName) {
   SCOPED_TRACE(test_case.full_name_input);
 
   NameInfo name(/*alternative_names_supported=*/false);
-  name.SetInfo(NAME_FULL, ASCIIToUTF16(test_case.full_name_input), "en-US");
+  name.SetInfo(NAME_FULL, ASCIIToUTF16(test_case.full_name_input),
+               base::i18n::GetKnownLanguageTag("en-US"));
   EXPECT_TRUE(name.FinalizeAfterImport());
-  EXPECT_EQ(name.GetInfo(NAME_FIRST, "en-US"),
+  EXPECT_EQ(name.GetInfo(NAME_FIRST, kLocale),
             ASCIIToUTF16(test_case.given_name_output));
-  EXPECT_EQ(name.GetInfo(NAME_MIDDLE, "en-US"),
+  EXPECT_EQ(name.GetInfo(NAME_MIDDLE, kLocale),
             ASCIIToUTF16(test_case.middle_name_output));
-  EXPECT_EQ(name.GetInfo(NAME_LAST, "en-US"),
+  EXPECT_EQ(name.GetInfo(NAME_LAST, kLocale),
             ASCIIToUTF16(test_case.family_name_output));
-  EXPECT_EQ(name.GetInfo(NAME_FULL, "en-US"),
+  EXPECT_EQ(name.GetInfo(NAME_FULL, kLocale),
             ASCIIToUTF16(test_case.full_name_input));
 }
 
@@ -83,13 +87,14 @@ TEST_P(SetFullAlternativeNameTest, SetFullAlternativeName) {
   SCOPED_TRACE(test_case.full_name_input);
 
   NameInfo name(/*alternative_names_supported=*/true);
-  name.SetInfo(ALTERNATIVE_FULL_NAME, test_case.full_name_input, "ja");
+  name.SetInfo(ALTERNATIVE_FULL_NAME, test_case.full_name_input,
+               base::i18n::GetKnownLanguageTag("ja"));
   EXPECT_TRUE(name.FinalizeAfterImport());
-  EXPECT_EQ(name.GetInfo(ALTERNATIVE_GIVEN_NAME, "ja"),
+  EXPECT_EQ(name.GetInfo(ALTERNATIVE_GIVEN_NAME, kJapaneseLocale),
             test_case.given_name_output);
-  EXPECT_EQ(name.GetInfo(ALTERNATIVE_FAMILY_NAME, "ja"),
+  EXPECT_EQ(name.GetInfo(ALTERNATIVE_FAMILY_NAME, kJapaneseLocale),
             test_case.family_name_output);
-  EXPECT_EQ(name.GetInfo(ALTERNATIVE_FULL_NAME, "ja"),
+  EXPECT_EQ(name.GetInfo(ALTERNATIVE_FULL_NAME, kJapaneseLocale),
             test_case.full_name_input);
 }
 
@@ -210,11 +215,13 @@ TEST_F(NameInfoTest, GetMatchingTypes) {
   test::VerifyFormGroupValues(name, expectation);
 
   FieldTypeSet matching_types;
-  name.GetMatchingTypes(u"Ruiz", "US", &matching_types);
+  name.GetMatchingTypes(u"Ruiz", base::i18n::GetKnownLanguageTag("en-US"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({NAME_LAST_FIRST}));
 
   // The honorific prefix is ignored.
-  name.GetMatchingTypes(u"Mr.", "US", &matching_types);
+  name.GetMatchingTypes(u"Mr.", base::i18n::GetKnownLanguageTag("en-US"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({NAME_LAST_FIRST}));
 }
 
@@ -269,20 +276,24 @@ TEST_F(NameInfoTest, FinalizeAfterImportWithAlternativeName) {
 
   // Both "あおい" and "アオイ" are semantically equal.
   FieldTypeSet matching_types;
-  name.GetMatchingTypes(u"あおい", "JP", &matching_types);
+  name.GetMatchingTypes(u"あおい", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_GIVEN_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"アオイ", "JP", &matching_types);
+  name.GetMatchingTypes(u"アオイ", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_GIVEN_NAME}));
   matching_types.clear();
 
   // Both "やまもと" and "ヤマモト" are semantically equal.
-  name.GetMatchingTypes(u"やまもと", "JP", &matching_types);
+  name.GetMatchingTypes(u"やまもと", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FAMILY_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"ヤマモト", "JP", &matching_types);
+  name.GetMatchingTypes(u"ヤマモト", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FAMILY_NAME}));
 }
 
@@ -336,17 +347,20 @@ TEST_F(NameInfoTest, FinalizeAfterImportWithNameAndIncompleteAlternativeName1) {
   test::VerifyFormGroupValues(name, expectation);
 
   FieldTypeSet matching_types;
-  name.GetMatchingTypes(u"葵", "JP", &matching_types);
+  name.GetMatchingTypes(u"葵", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({NAME_FIRST}));
   matching_types.clear();
 
   // Both "やまもと" and "ヤマモト" are semantically equal.
-  name.GetMatchingTypes(u"やまもと", "JP", &matching_types);
+  name.GetMatchingTypes(u"やまもと", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types,
             FieldTypeSet({ALTERNATIVE_FAMILY_NAME, ALTERNATIVE_FULL_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"ヤマモト", "JP", &matching_types);
+  name.GetMatchingTypes(u"ヤマモト", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types,
             FieldTypeSet({ALTERNATIVE_FAMILY_NAME, ALTERNATIVE_FULL_NAME}));
 
@@ -402,11 +416,15 @@ TEST_F(NameInfoTest, FinalizeAfterImportWithNameAndIncompleteAlternativeName2) {
 
   FieldTypeSet matching_types;
   // Both "やまもと あおい" and "ヤマモト アオイ" are semantically equal.
-  name.GetMatchingTypes(u"やまもと あおい", "JP", &matching_types);
+  name.GetMatchingTypes(u"やまもと あおい",
+                        base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FULL_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"ヤマモト アオイ", "JP", &matching_types);
+  name.GetMatchingTypes(u"ヤマモト アオイ",
+                        base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FULL_NAME}));
 }
 
@@ -454,32 +472,41 @@ TEST_F(NameInfoTest, FinalizeAfterImportWithIncompleteNameAndAlternativeName) {
   test::VerifyFormGroupValues(name, expectation);
 
   FieldTypeSet matching_types;
-  name.GetMatchingTypes(u"葵", "JP", &matching_types);
+  name.GetMatchingTypes(u"葵", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({NAME_FULL, NAME_FIRST}));
   matching_types.clear();
 
   // Both "やまもと あおい" and "ヤマモト アオイ" are semantically equal.
-  name.GetMatchingTypes(u"あおい", "JP", &matching_types);
+  name.GetMatchingTypes(u"あおい", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_GIVEN_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"アオイ", "JP", &matching_types);
+  name.GetMatchingTypes(u"アオイ", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_GIVEN_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"やまもと", "JP", &matching_types);
+  name.GetMatchingTypes(u"やまもと", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FAMILY_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"ヤマモト", "JP", &matching_types);
+  name.GetMatchingTypes(u"ヤマモト", base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FAMILY_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"やまもと あおい", "JP", &matching_types);
+  name.GetMatchingTypes(u"やまもと あおい",
+                        base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FULL_NAME}));
   matching_types.clear();
 
-  name.GetMatchingTypes(u"ヤマモト アオイ", "JP", &matching_types);
+  name.GetMatchingTypes(u"ヤマモト アオイ",
+                        base::i18n::GetKnownLanguageTag("ja-JP"),
+                        &matching_types);
   EXPECT_EQ(matching_types, FieldTypeSet({ALTERNATIVE_FULL_NAME}));
 }
 
@@ -1126,146 +1153,122 @@ struct IsNameVariantOfTestCase {
 
 class NameInfoIsNameVariantOfTest
     : public NameInfoTest,
-      public testing::WithParamInterface<
-          std::tuple<bool, IsNameVariantOfTestCase>> {
- public:
-  NameInfoIsNameVariantOfTest() {
-    scoped_feature_list_.InitWithFeatureState(
-        features::kAutofillOptimizeIsNormalizedNameVariantOf,
-        IsOptimizationEnabled());
-  }
-
-  bool IsOptimizationEnabled() const { return std::get<0>(GetParam()); }
-  const IsNameVariantOfTestCase& GetTestCase() const {
-    return std::get<1>(GetParam());
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
+      public WithParamInterface<IsNameVariantOfTestCase> {};
 
 TEST_P(NameInfoIsNameVariantOfTest, NameVariants) {
-  const IsNameVariantOfTestCase& test_case = GetTestCase();
+  const IsNameVariantOfTestCase& test_case = GetParam();
   NameInfo name_info =
       CreateNameInfo(u"", u"", u"", test_case.full_name.c_str());
-  EXPECT_EQ(name_info.IsNameVariantOf(test_case.other_full_name, kLocale),
+  EXPECT_EQ(name_info.IsNameVariantOf(test_case.other_full_name,
+                                      base::i18n::GetKnownLanguageTag("en-US")),
             test_case.are_variant);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     NameVariants,
     NameInfoIsNameVariantOfTest,
-    testing::Combine(
-        testing::Bool(),
-        testing::ValuesIn(std::vector<IsNameVariantOfTestCase>{
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"timothe noel etienne perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"t noel etienne perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"timothe perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"t perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"noel perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"t n etienne perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"tn perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"te perier"},
-            {.full_name = u"Timothe Noël Etienne Perier",
-             .other_full_name = u"etienne noel perier",
-             .are_variant = false},
-            {.full_name = u"Mary Jane Watson", .other_full_name = u"MJ Watson"},
-            {.full_name = u"Mary Jane Watson",
-             .other_full_name = u"M.J. Watson"},
-            {.full_name = u"Mary Jane Watson",
-             .other_full_name = u"MJW",
-             .are_variant = false},
-            {.full_name = u"John Smith",
-             .other_full_name = u"John S",
-             .are_variant = false},
-            {.full_name = u"John Smith Jr", .other_full_name = u"John Smith"},
-            {.full_name = u"John Smith",
-             .other_full_name = u"John Smith Jr",
-             .are_variant = false},
-            {.full_name = u"John Quincy Public",
-             .other_full_name = u"J Q Public"},
-            {.full_name = u"Ludwig van Beethoven",
-             .other_full_name = u"van",
-             .are_variant = false},
-            {.full_name = u"Петров Иван Николаевич",
-             .other_full_name = u"Петров И."},
-            {.full_name = u"Jane 이", .other_full_name = u"J 이"},
-            {.full_name = u"Mary Jane Watson", .other_full_name = u""},
-            {.full_name = u"",
-             .other_full_name = u"Mary Jane Watson",
-             .are_variant = false},
-            {.full_name = u"", .other_full_name = u""},
-            {.full_name = u"   ", .other_full_name = u"  "},
-            {.full_name = u"-", .other_full_name = u" "},
-            {.full_name = u"-, -", .other_full_name = u""},
-        })));
+    ValuesIn(std::vector<IsNameVariantOfTestCase>{
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"timothe noel etienne perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"t noel etienne perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"timothe perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"t perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"noel perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"t n etienne perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"tn perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"te perier"},
+        {.full_name = u"Timothe Noël Etienne Perier",
+         .other_full_name = u"etienne noel perier",
+         .are_variant = false},
+        {.full_name = u"Mary Jane Watson", .other_full_name = u"MJ Watson"},
+        {.full_name = u"Mary Jane Watson", .other_full_name = u"M.J. Watson"},
+        {.full_name = u"Mary Jane Watson",
+         .other_full_name = u"MJW",
+         .are_variant = false},
+        {.full_name = u"John Smith",
+         .other_full_name = u"John S",
+         .are_variant = false},
+        {.full_name = u"John Smith Jr", .other_full_name = u"John Smith"},
+        {.full_name = u"John Smith",
+         .other_full_name = u"John Smith Jr",
+         .are_variant = false},
+        {.full_name = u"John Quincy Public", .other_full_name = u"J Q Public"},
+        {.full_name = u"Ludwig van Beethoven",
+         .other_full_name = u"van",
+         .are_variant = false},
+        {.full_name = u"Петров Иван Николаевич",
+         .other_full_name = u"Петров И."},
+        {.full_name = u"Jane 이", .other_full_name = u"J 이"},
+        {.full_name = u"Mary Jane Watson", .other_full_name = u""},
+        {.full_name = u"",
+         .other_full_name = u"Mary Jane Watson",
+         .are_variant = false},
+        {.full_name = u"", .other_full_name = u""},
+        {.full_name = u"   ", .other_full_name = u"  "},
+        {.full_name = u"-", .other_full_name = u" "},
+        {.full_name = u"-, -", .other_full_name = u""},
+    }));
 
 // Verifies that `IsNameVariantOf` works correctly with CJK names where one is
 // the same as the other.
 INSTANTIATE_TEST_SUITE_P(
     CJKNamesAreVariantOfThemselves,
     NameInfoIsNameVariantOfTest,
-    testing::Combine(
-        testing::Bool(),
-        testing::ValuesIn(std::vector<IsNameVariantOfTestCase>{
-            {.full_name = u"王磊", .other_full_name = u"王磊"},
-            {.full_name = u"王 磊", .other_full_name = u"王 磊"},
-            {.full_name = u"王", .other_full_name = u"王"},
-            {.full_name = u"ワ　タシ", .other_full_name = u"ワ　タシ"},
-            {.full_name = u"ワ・タシ", .other_full_name = u"ワ・タシ"},
-            {.full_name = u"이영호", .other_full_name = u"이영호"},
-            {.full_name = u"이 영호", .other_full_name = u"이 영호"},
-            {.full_name = u"이", .other_full_name = u"이"}})));
+    ValuesIn(std::vector<IsNameVariantOfTestCase>{
+        {.full_name = u"王磊", .other_full_name = u"王磊"},
+        {.full_name = u"王 磊", .other_full_name = u"王 磊"},
+        {.full_name = u"王", .other_full_name = u"王"},
+        {.full_name = u"ワ　タシ", .other_full_name = u"ワ　タシ"},
+        {.full_name = u"ワ・タシ", .other_full_name = u"ワ・タシ"},
+        {.full_name = u"이영호", .other_full_name = u"이영호"},
+        {.full_name = u"이 영호", .other_full_name = u"이 영호"},
+        {.full_name = u"이", .other_full_name = u"이"}}));
 
 // Verifies that `IsNameVariantOf` works correctly with CJK names.
 INSTANTIATE_TEST_SUITE_P(
     CJKNamesVariants,
     NameInfoIsNameVariantOfTest,
-    testing::Combine(testing::Bool(),
-                     testing::ValuesIn(std::vector<IsNameVariantOfTestCase>{
-                         {.full_name = u"王磊", .other_full_name = u"王"},
-                         {.full_name = u"王磊", .other_full_name = u"磊"},
-                         {.full_name = u"王 磊", .other_full_name = u"王"},
-                         {.full_name = u"王 磊", .other_full_name = u"磊"},
-                         {.full_name = u"王 磊", .other_full_name = u"王磊"},
-                         {.full_name = u"王磊", .other_full_name = u"王 磊"},
-                         {.full_name = u"ワ　タシ", .other_full_name = u"ワ"},
-                         {.full_name = u"ワ　タシ", .other_full_name = u"タシ"},
-                         {.full_name = u"ワ・タシ", .other_full_name = u"ワ"},
-                         {.full_name = u"ワ・タシ", .other_full_name = u"タシ"},
-                         {.full_name = u"이영호", .other_full_name = u"이"},
-                         {.full_name = u"이영호", .other_full_name = u"영호"},
-                         {.full_name = u"이영호", .other_full_name = u"이영"},
-                         {.full_name = u"이영호", .other_full_name = u"영"},
-                         {.full_name = u"이영호",
-                          .other_full_name = u"이호",
-                          .are_variant = false},
-                         {.full_name = u"이영호",
-                          .other_full_name = u"호",
-                          .are_variant = false},
-                         {.full_name = u"이 영호", .other_full_name = u"영호"},
-                         {.full_name = u"이 영호", .other_full_name = u"이"},
-                         {.full_name = u"이 영호",
-                          .other_full_name = u"이호",
-                          .are_variant = false},
-                         {.full_name = u"이 영호",
-                          .other_full_name = u"호",
-                          .are_variant = false},
-                         {.full_name = u"王", .other_full_name = u""},
-                         {.full_name = u"王", .other_full_name = u"  "},
-                         {.full_name = u"王", .other_full_name = u"・  ・"},
-                         {.full_name = u"・",
-                          .other_full_name = u"王",
-                          .are_variant = false},
-                         {.full_name = u"・", .other_full_name = u""}})));
+    ValuesIn(std::vector<IsNameVariantOfTestCase>{
+        {.full_name = u"王磊", .other_full_name = u"王"},
+        {.full_name = u"王磊", .other_full_name = u"磊"},
+        {.full_name = u"王 磊", .other_full_name = u"王"},
+        {.full_name = u"王 磊", .other_full_name = u"磊"},
+        {.full_name = u"王 磊", .other_full_name = u"王磊"},
+        {.full_name = u"王磊", .other_full_name = u"王 磊"},
+        {.full_name = u"ワ　タシ", .other_full_name = u"ワ"},
+        {.full_name = u"ワ　タシ", .other_full_name = u"タシ"},
+        {.full_name = u"ワ・タシ", .other_full_name = u"ワ"},
+        {.full_name = u"ワ・タシ", .other_full_name = u"タシ"},
+        {.full_name = u"이영호", .other_full_name = u"이"},
+        {.full_name = u"이영호", .other_full_name = u"영호"},
+        {.full_name = u"이영호", .other_full_name = u"이영"},
+        {.full_name = u"이영호", .other_full_name = u"영"},
+        {.full_name = u"이영호",
+         .other_full_name = u"이호",
+         .are_variant = false},
+        {.full_name = u"이영호",
+         .other_full_name = u"호",
+         .are_variant = false},
+        {.full_name = u"이 영호", .other_full_name = u"영호"},
+        {.full_name = u"이 영호", .other_full_name = u"이"},
+        {.full_name = u"이 영호",
+         .other_full_name = u"이호",
+         .are_variant = false},
+        {.full_name = u"이 영호",
+         .other_full_name = u"호",
+         .are_variant = false},
+        {.full_name = u"王", .other_full_name = u""},
+        {.full_name = u"王", .other_full_name = u"  "},
+        {.full_name = u"王", .other_full_name = u"・  ・"},
+        {.full_name = u"・", .other_full_name = u"王", .are_variant = false},
+        {.full_name = u"・", .other_full_name = u""}}));
 
 TEST_F(NameInfoTest, HaveMergeableNames) {
   NameInfo empty = CreateNameInfo(u"", u"", u"", u"");
@@ -1448,6 +1451,22 @@ TEST_F(NameInfoTest, MergingNotSupportedAlternativeNames) {
   EXPECT_THAT(result.GetRawInfo(ALTERNATIVE_GIVEN_NAME), IsEmpty());
   EXPECT_THAT(result.GetRawInfo(ALTERNATIVE_FAMILY_NAME), IsEmpty());
   EXPECT_THAT(result.GetRawInfo(ALTERNATIVE_FULL_NAME), IsEmpty());
+}
+
+// Tests that `IsSettableType()` is false for the types that the name can't
+// store, including the types of other groups.
+TEST_F(NameInfoTest, IsSettableType) {
+  const NameInfo name(/*alternative_names_supported=*/false);
+  EXPECT_TRUE(name.IsSettableType(NAME_FULL));
+  EXPECT_TRUE(name.IsSettableType(NAME_LAST_SECOND));
+  EXPECT_FALSE(name.IsSettableType(NAME_HONORIFIC_PREFIX));
+  EXPECT_FALSE(name.IsSettableType(ALTERNATIVE_FULL_NAME));
+  EXPECT_FALSE(name.IsSettableType(ADDRESS_HOME_CITY));
+  EXPECT_FALSE(name.IsSettableType(UNKNOWN_TYPE));
+
+  const NameInfo name_with_alternative(/*alternative_names_supported=*/true);
+  EXPECT_TRUE(name_with_alternative.IsSettableType(ALTERNATIVE_FULL_NAME));
+  EXPECT_FALSE(name_with_alternative.IsSettableType(ADDRESS_HOME_CITY));
 }
 
 TEST_F(NameInfoTest, AssigningNameInfoWithAlternativeName) {

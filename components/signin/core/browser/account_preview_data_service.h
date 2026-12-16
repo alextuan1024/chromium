@@ -94,15 +94,40 @@ class AccountPreviewDataService : public KeyedService {
   virtual std::optional<AccountPreviewPreference>
   GetPreferredAccountForSwitching() const = 0;
 
-  // Computes the preview preference for a single account specified by
-  // `gaia_id`. If data is already cached or the account is invalid/tokens
-  // unloaded, `callback` is invoked synchronously with the result. Otherwise, a
-  // network fetch is started and `callback` is invoked asynchronously upon
-  // completion.
+  // Asynchronously returns the preferred account for switching. Unlike
+  // `GetPreferredAccountForSigninAsync()`, this never triggers a new network
+  // fetch: if a preference is already stored, it is returned via a posted task;
+  // otherwise, if a batch fetch is in progress, waits up to `timeout` for it to
+  // finish before returning the result (or `std::nullopt` on timeout,
+  // cancellation, or shutdown).
+  virtual void GetPreferredAccountForSwitchingWhenReady(
+      base::OnceCallback<void(std::optional<AccountPreviewPreference>)>
+          callback,
+      base::TimeDelta timeout) = 0;
+
+  // Retrieves the preview preference for a single account specified by
+  // `gaia_id`. If data is already cached in memory or stored in prefs (as the
+  // preferred signin or switching account), or if sign-in is disallowed/the
+  // feature is disabled/the account is invalid/tokens are
+  // unloaded/rate-limited, `callback` is invoked synchronously with the result.
+  // Otherwise, attaches to an ongoing fetch if one exists or starts a new
+  // network fetch (without computing preferred/switching accounts), and invokes
+  // `callback` asynchronously upon completion.
   virtual void GetPreviewPreferenceForAccount(
       const GaiaId& gaia_id,
       base::OnceCallback<void(std::optional<AccountPreviewPreference>)>
           callback) = 0;
+
+  // Retrieves the preview data (including exact counts per data type and device
+  // previews) for a single account specified by `gaia_id`. If data is already
+  // cached or sign-in is disallowed/the account is invalid/tokens are
+  // unloaded/rate-limited, `callback` is invoked synchronously with the result.
+  // Otherwise, attaches to an ongoing fetch if one exists or starts a new
+  // network fetch (without computing preferred/switching accounts), and invokes
+  // `callback` asynchronously upon completion.
+  virtual void GetPreviewDataForAccount(
+      const GaiaId& gaia_id,
+      base::OnceCallback<void(std::optional<AccountPreviewData>)> callback) = 0;
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
   // Asynchronous version of `GetPreferredAccountForSignin()`, which returns the

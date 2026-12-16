@@ -89,6 +89,8 @@ export class SettingsSearchEngineMoreEnginesDialogElement extends
 
       /** `engines_` matching `query_`. */
       filteredEngines_: {type: Array},
+
+      settingsRefresh2026Enabled_: {type: Boolean},
     };
   }
 
@@ -97,6 +99,8 @@ export class SettingsSearchEngineMoreEnginesDialogElement extends
   private accessor query_: string = '';
   protected accessor selectedId_: string = '';
   protected accessor filteredEngines_: SearchEngine[] = [];
+  protected accessor settingsRefresh2026Enabled_: boolean =
+      loadTimeData.getString('settingsRefresh2026') !== '';
 
   private browserProxy_: SearchEnginesBrowserProxy =
       SearchEnginesBrowserProxyImpl.getInstance();
@@ -124,7 +128,8 @@ export class SettingsSearchEngineMoreEnginesDialogElement extends
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.$.dialog.setTitleAriaLabel(
         loadTimeData.getString('searchEnginesMoreEngines'));
   }
@@ -178,7 +183,7 @@ export class SettingsSearchEngineMoreEnginesDialogElement extends
     assert(searchEngine);
 
     this.browserProxy_.setDefaultSearchEngine(
-        searchEngine.id, ChoiceMadeLocation.SEARCH_SETTINGS,
+        searchEngine.id, ChoiceMadeLocation.SEARCH_SETTINGS_MORE_ENGINES,
         this.saveGuestChoice);
 
     this.fire('search-engine-changed', {searchEngine});

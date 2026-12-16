@@ -106,6 +106,16 @@ class Manager(object):
 
     def run(self, args):
         """Runs the tests and return a RunDetails object with the results."""
+        try:
+            return self._run(args)
+        finally:
+            # Close the sink only at the very end, so that files written to the
+            # results directory after the tests finish can still be uploaded.
+            if self._sink:
+                _log.debug('Closing sink')
+                self._sink.close()
+
+    def _run(self, args):
         start_time = time.time()
         self._printer.write_update('Collecting tests ...')
         running_all_tests = False
@@ -242,6 +252,7 @@ class Manager(object):
             self._copy_results_html_file(
                 self._artifacts_directory, 'results.html'
             )
+            self._upload_results()
             if (
                 initial_results.interrupt_reason
                 is test_run_results.InterruptReason.EXTERNAL_SIGNAL
@@ -552,9 +563,6 @@ class Manager(object):
         sys.stderr.flush()
         _log.debug('Cleaning up port')
         self._port.clean_up_test_run()
-        if self._sink:
-            _log.debug('Closing sink')
-            self._sink.close()
 
     def _look_for_new_crash_logs(self, run_results, start_time):
         """Looks for and writes new crash logs, at the end of the test run.
@@ -725,18 +733,33 @@ class Manager(object):
 
     def _copy_results_html_file(self, destination_dir, filename):
         """Copies a file from the template directory to the results directory."""
-        files_to_copy = [filename, filename + ".version"]
         template_dir = self._path_finder.path_from_blink_tools(
             'blinkpy', 'web_tests'
         )
-        for filename in files_to_copy:
-            source_path = self._filesystem.join(template_dir, filename)
-            destination_path = self._filesystem.join(destination_dir, filename)
-            # Note that the results.html template file won't exist when
-            # we're using a MockFileSystem during unit tests, so make sure
-            # it exists before we try to copy it.
-            if self._filesystem.exists(source_path):
-                self._filesystem.copyfile(source_path, destination_path)
+        source_path = self._filesystem.join(template_dir, filename)
+        destination_path = self._filesystem.join(destination_dir, filename)
+        # Note that the results.html template file won't exist when
+        # we're using a MockFileSystem during unit tests, so make sure
+        # it exists before we try to copy it.
+        if self._filesystem.exists(source_path):
+            self._filesystem.copyfile(source_path, destination_path)
+
+    def _upload_results(self):
+        if not self._sink:
+            return
+        artifacts = {}
+        for name, content_type in [
+            ('results.html', 'text/html'),
+            ('full_results.json', 'application/json'),
+        ]:
+            path = self._filesystem.join(self._artifacts_directory, name)
+            if self._filesystem.exists(path):
+                artifacts[name] = {
+                    'filePath': path,
+                    'contentType': content_type,
+                }
+        if artifacts:
+            self._sink.report_invocation_level_artifacts(artifacts)
 
     def _stats_trie(self, initial_results):
         def _worker_number(worker_name):

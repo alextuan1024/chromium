@@ -5,6 +5,7 @@
 #include "components/signin/public/base/signin_prefs_accessor.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -285,6 +286,44 @@ void PruneMultipleAccountsPrefs(
   });
 }
 
+// Replaces the deprecated `shown_after_dismissal` flag of the cross-device
+// history promo with an explicit `dismissed_count`, so that the promo stays
+// capped (after 2 dismissals) for users who already reached the previous limit
+// (shown once after a dismissal), and the past dismissal counts for users who
+// dismissed it once.
+void MigrateCrossDeviceHistoryPromoShownAfterDismissal(
+    base::DictValue& account_dict) {
+  base::DictValue* promo_dict =
+      account_dict.FindDict(signin::internal::kCrossDevicePromoPrefs);
+  base::DictValue* history_dict =
+      promo_dict ? promo_dict->FindDict(
+                       signin::internal::kCrossDevicePromoHistoryDictKey)
+                 : nullptr;
+  if (!history_dict) {
+    return;
+  }
+  std::optional<base::Value> shown_after_dismissal = history_dict->Extract(
+      signin::internal::kDeprecatedCrossDevicePromoShownAfterDismissalKey);
+  if (!shown_after_dismissal.has_value()) {
+    return;
+  }
+  int migrated_dismissed_count = 0;
+  if (shown_after_dismissal->GetIfBool().value_or(false)) {
+    migrated_dismissed_count = 2;
+  } else if (history_dict->contains(
+                 signin::internal::kCrossDevicePromoLastDismissedTimeKey)) {
+    migrated_dismissed_count = 1;
+  }
+  const int dismissed_count =
+      history_dict
+          ->FindInt(signin::internal::kCrossDevicePromoDismissedCountKey)
+          .value_or(0);
+  if (migrated_dismissed_count > dismissed_count) {
+    history_dict->Set(signin::internal::kCrossDevicePromoDismissedCountKey,
+                      migrated_dismissed_count);
+  }
+}
+
 }  // namespace
 
 SigninPrefsAccessor::SigninPrefsAccessor(PrefService& pref_service, PassKey)
@@ -322,6 +361,7 @@ void SigninPrefsAccessor::MigrateObsoleteAccountPrefs() {
          signin::internal::kDeprecatedSigninPrefs) {
       account_dict->Remove(deprecated_pref);
     }
+    MigrateCrossDeviceHistoryPromoShownAfterDismissal(*account_dict);
   }
   for (std::string_view corrupted_account_key : corrupted_account_keys) {
     scoped_update->Remove(corrupted_account_key);
@@ -450,6 +490,20 @@ bool SigninPrefsAccessor::GetBooleanPref(
       pref_service_->GetDict(kSigninAccountPrefs).FindDict(gaia_id.ToString()),
       parents);
   return dict ? dict->FindBool(key).value_or(false) : false;
+}
+
+void SigninPrefsAccessor::SetStringPref(
+    const GaiaId& gaia_id,
+    std::string_view key,
+    std::string_view value,
+    base::span<const std::string_view> parents) {
+  CHECK(!gaia_id.empty());
+  CheckRegisteredPrefType(base::PassKey<SigninPrefsAccessor>(), parents, key,
+                          base::Value::Type::STRING);
+  ScopedDictPrefUpdate scoped_update(&pref_service_.get(), kSigninAccountPrefs);
+  base::DictValue* dict =
+      EnsureNestedDict(*scoped_update->EnsureDict(gaia_id.ToString()), parents);
+  dict->Set(key, value);
 }
 
 void SigninPrefsAccessor::SetTimePref(
@@ -630,6 +684,83 @@ bool SigninPrefsAccessor::GetMultipleAccountsBooleanPref(
   const base::DictValue* dict =
       FindMultipleAccountsPrefsDict(*pref_service_, gaia_ids);
   return dict ? dict->FindBool(key).value_or(false) : false;
+}
+
+void SigninPrefsAccessor::SetMultipleAccountsTimePref(
+    const base::flat_set<GaiaId>& gaia_ids,
+    std::string_view key,
+    base::Time value) {
+  ValidateMultipleAccountsKey(gaia_ids);
+  CheckRegisteredPrefType(base::PassKey<SigninPrefsAccessor>(), {}, key,
+                          base::Value::Type::STRING,
+                          /*expected_is_timestamp=*/true,
+                          /*expected_is_multiple_accounts=*/true);
+  ScopedListPrefUpdate scoped_update(&pref_service_.get(),
+                                     kMultipleAccountsMetadataList);
+  base::DictValue* dict =
+      EnsureMultipleAccountsPrefsDict(*scoped_update, gaia_ids);
+  dict->Set(key, base::TimeToValue(value));
+}
+
+std::optional<base::Time> SigninPrefsAccessor::GetMultipleAccountsTimePref(
+    const base::flat_set<GaiaId>& gaia_ids,
+    std::string_view key) const {
+  ValidateMultipleAccountsKey(gaia_ids);
+  CheckRegisteredPrefType(base::PassKey<SigninPrefsAccessor>(), {}, key,
+                          base::Value::Type::STRING,
+                          /*expected_is_timestamp=*/true,
+                          /*expected_is_multiple_accounts=*/true);
+  const base::DictValue* dict =
+      FindMultipleAccountsPrefsDict(*pref_service_, gaia_ids);
+  if (!dict) {
+    return std::nullopt;
+  }
+  const base::Value* value = dict->Find(key);
+  return value ? base::ValueToTime(value) : std::nullopt;
+}
+
+size_t SigninPrefsAccessor::ClearMultipleAccountsPrefForAllEntries(
+    std::string_view key) {
+  RequireRegisteredPref(base::PassKey<SigninPrefsAccessor>(), {}, key,
+                        /*expected_is_multiple_accounts=*/true);
+  if (!pref_service_->FindPreference(kMultipleAccountsMetadataList)
+           ->IsUserControlled()) {
+    return 0;
+  }
+
+  bool has_match = false;
+  for (const base::Value& entry_value :
+       pref_service_->GetList(kMultipleAccountsMetadataList)) {
+    const base::DictValue* entry_dict = entry_value.GetIfDict();
+    const base::DictValue* prefs_dict =
+        entry_dict ? entry_dict->FindDict(kMultiAccountPrefsKey) : nullptr;
+    if (prefs_dict && prefs_dict->contains(key)) {
+      has_match = true;
+      break;
+    }
+  }
+  if (!has_match) {
+    return 0;
+  }
+
+  size_t removed_count = 0;
+  ScopedListPrefUpdate scoped_update(&pref_service_.get(),
+                                     kMultipleAccountsMetadataList);
+  for (base::Value& entry_value : *scoped_update) {
+    base::DictValue* entry_dict = entry_value.GetIfDict();
+    base::DictValue* prefs_dict =
+        entry_dict ? entry_dict->FindDict(kMultiAccountPrefsKey) : nullptr;
+    if (prefs_dict && prefs_dict->Remove(key)) {
+      ++removed_count;
+    }
+  }
+  scoped_update->EraseIf([](const base::Value& entry_value) {
+    const base::DictValue* entry_dict = entry_value.GetIfDict();
+    const base::DictValue* prefs_dict =
+        entry_dict ? entry_dict->FindDict(kMultiAccountPrefsKey) : nullptr;
+    return prefs_dict && prefs_dict->empty();
+  });
+  return removed_count;
 }
 
 void SigninPrefsAccessor::SetDeprecatedPrefForTesting(const GaiaId& gaia_id) {

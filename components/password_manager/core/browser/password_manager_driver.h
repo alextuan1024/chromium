@@ -107,7 +107,14 @@ class PasswordManagerDriver {
   // Tells the renderer to fill and submit a change password form, specifically
   // `password_element_id` with `old_password` and `new_password_element_id`,
   // `confirm_password_element_id` with `new_password`. Upon completion
-  // asynchronously returns `form_data` with filled values.
+  // asynchronously invokes `form_data_callback` with filled `form_data`, or
+  // `std::nullopt` if filling fails or is skipped because the frame is
+  // inactive, unsupported, disconnected, or filling is disabled for the frame,
+  // its outermost main frame, or an intermediate cross-origin ancestor.
+  // Pre-IPC rejections may still run `form_data_callback` after driver
+  // destruction or document reset; the callback may be dropped on no-op
+  // implementations, on IPC disconnect, or if the frame becomes inactive,
+  // navigates, or is destroyed while the IPC is in flight.
   // Keep the passwords protected until serializing them for the renderer.
   virtual void FillChangePasswordForm(
       autofill::FieldRendererId password_element_id,
@@ -120,20 +127,22 @@ class PasswordManagerDriver {
 
   // Tells the driver to fill the currently focused form with the `username` and
   // `password`.
+  // Keep the password protected until serializing it for the renderer.
   virtual void FillSuggestion(
       const std::u16string& username,
-      const std::u16string& password,
+      const PasswordString& password,
       base::OnceCallback<void(bool)> success_callback) = 0;
 
   // Similar to `FillSuggestion` but also passes the FieldRendererIds of the
   // elements to be filled.
   // Also includes the `suggestion_source`, used to update the
   // `FieldPropertiesMask` of the filled field.
+  // Keep the password protected until serializing it for the renderer.
   virtual void FillSuggestionById(
       autofill::FieldRendererId username_element_id,
       autofill::FieldRendererId password_element_id,
       const std::u16string& username,
-      const std::u16string& password,
+      const PasswordString& password,
       autofill::AutofillSuggestionTriggerSource suggestion_source) = 0;
 
   // Tells the renderer to fill the given credential into the focused element.

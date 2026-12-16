@@ -27,7 +27,7 @@ import '../settings_vars.css.js';
 
 import type {CrInputElement} from '//resources/ash/common/cr_elements/cr_input/cr_input.js';
 import {WebUiListenerMixin} from '//resources/ash/common/cr_elements/web_ui_listener_mixin.js';
-import {assert, assertNotReached} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import type {IronCollapseElement} from '//resources/polymer/v3_0/iron-collapse/iron-collapse.js';
 import {PolymerElement} from '//resources/polymer/v3_0/polymer/polymer_bundled.min.js';
 import type {SyncBrowserProxy, SyncPrefs, SyncStatus} from '/shared/settings/people_page/sync_browser_proxy.js';
@@ -471,9 +471,10 @@ export class OsSettingsSyncSubpageElement extends
     }
 
     this.browserProxy_.setDecryptionPassphrase(this.existingPassphrase_)
-        .then(
-            sucessfullySet => this.handlePageStatusChanged_(
-                this.computePageStatusAfterPassphraseChange_(sucessfullySet)));
+        .then(sucessfullySet => {
+          this.handlePageStatusChanged_(
+              this.computePageStatusAfterPassphraseChange_(sucessfullySet));
+        });
 
     this.existingPassphrase_ = '';
   }
@@ -522,7 +523,7 @@ export class OsSettingsSyncSubpageElement extends
         }
         return;
       default:
-        assertNotReached();
+        assertNotReachedCase(pageStatus);
     }
   }
 

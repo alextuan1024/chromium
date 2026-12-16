@@ -12,6 +12,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "cc/input/browser_controls_snap_hint.h"
 #include "cc/layers/deadline_policy.h"
 #include "cc/slim/layer.h"
 #include "components/input/render_input_router.mojom.h"
@@ -22,6 +23,7 @@
 #include "content/browser/renderer_host/mock_render_widget_host.h"
 #include "content/browser/renderer_host/mojo_render_input_router_delegate_impl.h"
 #include "content/browser/renderer_host/render_view_host_delegate_view.h"
+#include "content/browser/renderer_host/unbounded_surface_window_android.h"
 #include "content/browser/site_instance_group.h"
 #include "content/browser/site_instance_impl.h"
 #include "content/common/features.h"
@@ -30,6 +32,7 @@
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/test/mock_render_widget_host_delegate.h"
+#include "content/test/stub_render_widget_host_owner_delegate.h"
 #include "content/test/test_render_view_host.h"
 #include "content/test/test_web_contents.h"
 #include "mojo/public/cpp/system/functions.h"
@@ -39,6 +42,7 @@
 #include "ui/android/delegated_frame_host_android.h"
 #include "ui/android/test_view_android_delegate.h"
 #include "ui/android/view_android.h"
+#include "ui/android/view_android_observer.h"
 #include "ui/android/window_android.h"
 #include "ui/events/android/motion_event_android_factory.h"
 #include "ui/events/android/motion_event_android_java.h"
@@ -410,6 +414,39 @@ TEST_F(RenderWidgetHostViewAndroidTest,
   // 3. Transition back to hidden/occluded (capture finishes).
   rwhva->WasOccluded();
   EXPECT_FALSE(rwhva->IsShowing());
+}
+
+// Tests that a browser controls snap hint from the renderer reaches the Java
+// ViewAndroidDelegate through JNI.
+TEST_F(RenderWidgetHostViewAndroidTest,
+       BrowserControlsSnapHintForwardedToJava) {
+  ui::TestViewAndroidDelegate test_view_android_delegate;
+  test_view_android_delegate.SetupTestDelegate(GetNativeView());
+
+  cc::BrowserControlsSnapHint hint;
+  hint.action = cc::BrowserControlsSnapHint::Action::kCanHide;
+  hint.slowness = 0.25f;
+  hint.is_scroll_end_or_inertial = true;
+  render_widget_host_view_android()->OnReportBrowserControlsSnapHint(hint);
+
+  EXPECT_EQ(1, test_view_android_delegate.GetSnapHintChangedCount());
+  EXPECT_EQ(static_cast<int>(cc::BrowserControlsSnapHint::Action::kCanHide),
+            test_view_android_delegate.GetLastSnapHintAction());
+  EXPECT_FLOAT_EQ(0.25f, test_view_android_delegate.GetLastSnapHintSlowness());
+  EXPECT_TRUE(
+      test_view_android_delegate.GetLastSnapHintIsScrollEndOrInertial());
+
+  hint.action = cc::BrowserControlsSnapHint::Action::kMustShow;
+  hint.slowness = 1.0f;
+  hint.is_scroll_end_or_inertial = false;
+  render_widget_host_view_android()->OnReportBrowserControlsSnapHint(hint);
+
+  EXPECT_EQ(2, test_view_android_delegate.GetSnapHintChangedCount());
+  EXPECT_EQ(static_cast<int>(cc::BrowserControlsSnapHint::Action::kMustShow),
+            test_view_android_delegate.GetLastSnapHintAction());
+  EXPECT_FLOAT_EQ(1.0f, test_view_android_delegate.GetLastSnapHintSlowness());
+  EXPECT_FALSE(
+      test_view_android_delegate.GetLastSnapHintIsScrollEndOrInertial());
 }
 
 // Tests insetting the Visual Viewport.
@@ -2360,6 +2397,62 @@ TEST_F(RenderWidgetHostViewAndroidTest, DeferredTeardownSafety) {
   }
 }
 
+// Verifies that if host()->GotFocus() re-entrantly destroys the view during
+// RenderWidgetHostViewAndroid::GotFocus(), it returns without touching `this`.
+TEST_F(RenderWidgetHostViewAndroidTest, DestroyDuringGotFocus) {
+  class DestroyingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    explicit DestroyingOwnerDelegate(base::OnceClosure on_got_focus)
+        : on_got_focus_(std::move(on_got_focus)) {}
+    void RenderWidgetGotFocus() override {
+      if (on_got_focus_) {
+        std::move(on_got_focus_).Run();
+      }
+    }
+
+   private:
+    base::OnceClosure on_got_focus_;
+  };
+
+  RenderWidgetHostViewAndroid* rwhva = render_widget_host_view_android();
+  DestroyingOwnerDelegate owner_delegate(base::BindLambdaForTesting([&]() {
+    rwhva->host()->set_owner_delegate(nullptr);
+    ResetViewForTesting();
+    rwhva->DestroyOrDefer();
+  }));
+  rwhva->host()->set_owner_delegate(&owner_delegate);
+
+  rwhva->GotFocus();
+}
+
+// Verifies that if host()->LostFocus() re-entrantly destroys the view during
+// RenderWidgetHostViewAndroid::LostFocus(), it returns without touching `this`.
+TEST_F(RenderWidgetHostViewAndroidTest, DestroyDuringLostFocus) {
+  class DestroyingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    explicit DestroyingOwnerDelegate(base::OnceClosure on_lost_focus)
+        : on_lost_focus_(std::move(on_lost_focus)) {}
+    void RenderWidgetLostFocus() override {
+      if (on_lost_focus_) {
+        std::move(on_lost_focus_).Run();
+      }
+    }
+
+   private:
+    base::OnceClosure on_lost_focus_;
+  };
+
+  RenderWidgetHostViewAndroid* rwhva = render_widget_host_view_android();
+  DestroyingOwnerDelegate owner_delegate(base::BindLambdaForTesting([&]() {
+    rwhva->host()->set_owner_delegate(nullptr);
+    ResetViewForTesting();
+    rwhva->DestroyOrDefer();
+  }));
+  rwhva->host()->set_owner_delegate(&owner_delegate);
+
+  rwhva->LostFocus();
+}
+
 // OS-level keyboard capture on Android also captures system shortcuts such as
 // Alt+Tab, so it should only be requested when all keys or a modifier key is
 // locked.
@@ -2393,6 +2486,82 @@ TEST(RenderWidgetHostViewAndroidKeyboardLockTest, ShouldCaptureSystemKeys) {
     EXPECT_TRUE(RenderWidgetHostViewAndroid::ShouldCaptureSystemKeys(
         Codes({ui::DomCode::ESCAPE, modifier})));
   }
+}
+
+namespace {
+
+class TestDipScaleViewAndroid : public ui::ViewAndroid {
+ public:
+  explicit TestDipScaleViewAndroid(float dip_scale)
+      : ui::ViewAndroid(LayoutType::kNormal), dip_scale_(dip_scale) {}
+  float GetDipScale() override { return dip_scale_; }
+
+ private:
+  float dip_scale_;
+};
+
+class ContentOffsetXObserver : public ui::ViewAndroidObserver {
+ public:
+  void OnContentOffsetXChanged() override { ++change_count_; }
+  int change_count() const { return change_count_; }
+
+ private:
+  int change_count_ = 0;
+};
+
+}  // namespace
+
+// Verifies that UnboundedSurfaceWindowAndroid adds the top browser controls
+// offset (`ViewAndroid::content_offset()`, in DIPs) and accumulated horizontal
+// content offset (`ViewAndroid::GetTotalContentOffsetX()`, in pixels) when
+// computing the SurfaceControl position relative to the container view, and
+// that changing `content_offset_x` on an ancestor or attaching/detaching a
+// child notifies observers.
+TEST(UnboundedSurfaceWindowAndroidTest,
+     ComputeOriginInParentViewPixelsIncludesBrowserControlsOffset) {
+  ui::ViewAndroid grandparent_view(ui::ViewAndroid::LayoutType::kNormal);
+  ui::ViewAndroid parent_view(ui::ViewAndroid::LayoutType::kNormal);
+  TestDipScaleViewAndroid child_view(/*dip_scale=*/2.0f);
+  grandparent_view.AddChild(&parent_view);
+  parent_view.AddChild(&child_view);
+  ContentOffsetXObserver observer;
+  child_view.AddObserver(&observer);
+
+  EXPECT_EQ(gfx::Point(20, 40),
+            UnboundedSurfaceWindowAndroid::ComputeOriginInParentViewPixels(
+                &child_view, gfx::Point(10, 20), /*dsf=*/2.0f));
+
+  // Simulate 193px top browser controls (96.5 DIP at 2x scale) and horizontal
+  // content offsets across multiple ancestor ViewAndroids.
+  child_view.UpdateFrameInfo(
+      {gfx::SizeF(400.f, 600.f), /*content_offset=*/96.5f});
+  grandparent_view.set_content_offset_x(10.f);
+  EXPECT_EQ(1, observer.change_count());
+  parent_view.set_content_offset_x(14.f);
+  EXPECT_EQ(2, observer.change_count());
+  // Setting the same value again should not re-notify observers.
+  parent_view.set_content_offset_x(14.f);
+  EXPECT_EQ(2, observer.change_count());
+
+  EXPECT_EQ(24.f, child_view.GetTotalContentOffsetX());
+  EXPECT_EQ(gfx::Point(44, 233),
+            UnboundedSurfaceWindowAndroid::ComputeOriginInParentViewPixels(
+                &child_view, gfx::Point(10, 20), /*dsf=*/2.0f));
+
+  // Adding a new child under an ancestor with a non-zero offset notifies its
+  // observers, and detaching it notifies them again.
+  ui::ViewAndroid late_child(ui::ViewAndroid::LayoutType::kNormal);
+  ContentOffsetXObserver late_observer;
+  late_child.AddObserver(&late_observer);
+  parent_view.AddChild(&late_child);
+  EXPECT_EQ(1, late_observer.change_count());
+  EXPECT_EQ(24.f, late_child.GetTotalContentOffsetX());
+  late_child.RemoveFromParent();
+  EXPECT_EQ(2, late_observer.change_count());
+  EXPECT_EQ(0.f, late_child.GetTotalContentOffsetX());
+
+  late_child.RemoveObserver(&late_observer);
+  child_view.RemoveObserver(&observer);
 }
 
 }  // namespace content

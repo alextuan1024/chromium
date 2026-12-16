@@ -11,7 +11,6 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
-#include "base/notreached.h"
 #include "base/run_loop.h"
 #include "base/strings/stringprintf.h"
 #include "build/build_config.h"
@@ -86,15 +85,6 @@ class TestFlowControllerMixin : public BaseFlowController,
     Observe(nullptr);
     DCHECK(initial_step_load_finished_closure_);
     std::move(initial_step_load_finished_closure_).Run();
-  }
-
-  void CancelSigninFlow() override { NOTREACHED(); }
-
-  void PickProfile(
-      const base::FilePath& profile_path,
-      ProfilePicker::ProfilePickingArgs args,
-      base::OnceCallback<void(bool)> pick_profile_complete_callback) override {
-    NOTREACHED();
   }
 
   ProfileManagementFlowController::Step step_;

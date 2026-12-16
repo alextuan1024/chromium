@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "base/check_deref.h"
+#include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -37,6 +38,7 @@
 #include "components/autofill/core/common/autofill_prefs.h"
 #include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/form_data_test_api.h"
+#include "components/autofill/core/common/unique_ids.h"
 #include "components/one_time_tokens/core/browser/fake_gmail_otp_service.h"
 #include "components/one_time_tokens/core/browser/fake_sms_otp_service.h"
 #include "components/one_time_tokens/core/browser/one_time_token.h"
@@ -76,9 +78,7 @@ using ::one_time_tokens::OneTimeTokenRetrievalError;
 using ::one_time_tokens::OneTimeTokenType;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
-using ::testing::NiceMock;
 using ::testing::Property;
-using ::testing::Return;
 using ::testing::Test;
 
 constexpr char kTestUrl[] = "https://example.test";
@@ -189,22 +189,32 @@ class TestFrameObserver : public OtpCoordinator::Observer {
   base::OnceClosure on_otp_available_;
 };
 
-class MockAutofillDriver : public TestAutofillDriver {
+// Single-threaded test spy counting `IsContextSecure()` evaluations.
+class CountingAutofillClient : public TestAutofillClient {
  public:
-  using TestAutofillDriver::TestAutofillDriver;
-  MOCK_METHOD(bool, DocumentUsedWebOtp, (), (const, override));
+  // AutofillClient:
+  bool IsContextSecure() const override {
+    ++is_context_secure_calls_;
+    return TestAutofillClient::IsContextSecure();
+  }
+
+  size_t is_context_secure_calls() const { return is_context_secure_calls_; }
+  void reset_is_context_secure_calls() { is_context_secure_calls_ = 0; }
+
+ private:
+  mutable size_t is_context_secure_calls_ = 0;
 };
 
 class OtpCoordinatorTest
     : public Test,
-      public WithTestAutofillClientDriverManager<TestAutofillClient,
-                                                 NiceMock<MockAutofillDriver>> {
+      public WithTestAutofillClientDriverManager<CountingAutofillClient> {
  protected:
   void SetUp() override {
     InitAutofillClient();
     prefs::SetAutofillGmailOtpFillingEnabled(autofill_client().GetPrefs(),
                                              true);
     autofill_client().set_last_committed_primary_main_frame_url(GURL(kTestUrl));
+    autofill_client().set_is_soft_keyboard_visible(true);
 
     auto sms_service = std::make_unique<one_time_tokens::FakeSmsOtpService>();
     sms_otp_service_ = sms_service.get();
@@ -219,8 +229,7 @@ class OtpCoordinatorTest
     gmail_service_ = gmail_service.get();
     autofill_client().set_gmail_otp_service(std::move(gmail_service));
 
-    CreateAutofillDriver();
-    ActivateAutofillDriver(autofill_driver());
+    CreateAndActivateAutofillDriver();
     coordinator_ = std::make_unique<OtpCoordinator>(&autofill_client());
     frame_observer_ = std::make_unique<TestFrameObserver>(&autofill_manager(),
                                                           coordinator_.get());
@@ -237,6 +246,15 @@ class OtpCoordinatorTest
 
   OtpCoordinatorTestApi test_api_coordinator() const {
     return OtpCoordinatorTestApi(*coordinator_);
+  }
+
+  // `TestAutofillClient::IsContextSecure()` keys off the primary main frame's
+  // URL scheme while `OtpFieldDetector::IsOtpField()` already rejects `http://`
+  // forms. Switching only the client URL lets tests keep HTTPS forms and
+  // isolate `IsContextSecure()` behavior.
+  void SetClientContextSecure(bool secure) {
+    autofill_client().set_last_committed_primary_main_frame_url(
+        secure ? GURL(kTestUrl) : GURL("http://other.test"));
   }
 
   std::vector<OtpTarget> AddOtpForm(size_t fields = 1,
@@ -271,12 +289,11 @@ class OtpCoordinatorTest
         autofill_manager().FindCachedFormById(form_id);
     std::vector<OtpTarget> targets;
     for (size_t i = 0; i < fields; ++i) {
-      const OtpTarget target = BuildOtpTarget(autofill_manager(), *cached_form,
-                                              *cached_form->field(i));
-      if (listen) {
-        coordinator_->StartListeningForOtp(target);
-      }
-      targets.push_back(target);
+      targets.push_back(BuildOtpTarget(autofill_manager(), *cached_form,
+                                       *cached_form->field(i)));
+    }
+    if (listen) {
+      coordinator_->UpdateListeningForForm(form_id, targets);
     }
     return targets;
   }
@@ -323,7 +340,8 @@ TEST_F(OtpCoordinatorTest, IgnoresIneligibleTargets) {
   OtpTarget ineligible_target(
       url::Origin::Create(GURL(kTestUrl)), autofill_driver().GetFrameToken(),
       FormGlobalId(), FieldGlobalId(), autofill_driver().GetFrameToken());
-  coordinator_->StartListeningForOtp(ineligible_target);
+  coordinator_->UpdateListeningForForm(ineligible_target.form,
+                                       base::span_from_ref(ineligible_target));
   EXPECT_THAT(coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(
                   ineligible_target),
               IsEmpty());
@@ -350,7 +368,7 @@ TEST_F(OtpCoordinatorTest, RenewsSmsSubscriptionAfterError) {
   // A backend error ends the SMS subscription but keeps the OTP deliveries.
   EXPECT_EQ(test_api_coordinator().deliveries().size(), 2u);
 
-  coordinator_->StartListeningForOtp(targets[0]);
+  coordinator_->UpdateListeningForForm(targets[0].form, targets);
   EXPECT_EQ(sms_otp_service_->num_subscribers(), 1u);
 }
 
@@ -453,7 +471,7 @@ TEST_F(OtpCoordinatorTest,
   // in flight does not queue redundant checks, while a strictly newer candidate
   // queues a follow-up check.
   SendGmailOtp("111111", t0 + base::Seconds(10), t1_arrival);
-  coordinator_->StartListeningForOtp(targets[0]);
+  coordinator_->UpdateListeningForForm(targets[0].form, targets);
   EXPECT_EQ(phish_guard_delegate_->held_callbacks().size(), 1u);
 
   SendGmailOtp("222222", t0 + base::Seconds(20));
@@ -557,7 +575,8 @@ TEST_F(OtpCoordinatorTest, ServesCommandLineMockOtpWithoutStartingSources) {
 
   OtpCoordinator mock_coordinator(&autofill_client());
   TestFrameObserver mock_observer(&autofill_manager(), &mock_coordinator);
-  mock_coordinator.StartListeningForOtp(target);
+  mock_coordinator.UpdateListeningForForm(target.form,
+                                          base::span_from_ref(target));
   EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
   EXPECT_THAT(
       mock_coordinator.RenewSubscriptionsAndRetrieveAvailableTokens(target),
@@ -637,7 +656,8 @@ TEST_F(OtpCoordinatorTest,
   EXPECT_THAT(
       coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(site1_target),
       IsEmpty());
-  coordinator_->StartListeningForOtp(site1_target);
+  coordinator_->UpdateListeningForForm(site1_target.form,
+                                       base::span_from_ref(site1_target));
   EXPECT_THAT(
       coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(site1_target),
       IsEmpty());
@@ -658,7 +678,7 @@ TEST_F(OtpCoordinatorTest,
   test_api(split_form).field(0).set_value(u"4");
   test_api(split_form).field(1).set_value(u"2");
   coordinator_->OnOtpFormSubmitted(split_form);
-  coordinator_->StartListeningForOtp(site2_targets[0]);
+  coordinator_->UpdateListeningForForm(site2_targets[0].form, site2_targets);
   sms_otp_service_->SimulateOtpArrived(
       OneTimeToken(OneTimeTokenType::kSmsOtp, "42", base::TimeTicks::Now()));
   EXPECT_THAT(coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(
@@ -713,7 +733,9 @@ TEST_F(OtpCoordinatorTest,
   EXPECT_EQ(gmail_service_->num_callbacks(), 1u);
   coordinator_->StopListeningForForm(site2_after_submit_target.form);
   EXPECT_EQ(gmail_service_->num_callbacks(), 0u);
-  coordinator_->StartListeningForOtp(site2_after_submit_target);
+  coordinator_->UpdateListeningForForm(
+      site2_after_submit_target.form,
+      base::span_from_ref(site2_after_submit_target));
   EXPECT_EQ(gmail_service_->num_callbacks(), 1u);
 }
 
@@ -769,8 +791,8 @@ TEST_F(OtpCoordinatorTest,
   coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(),
                                second_form_targets[1].form,
                                second_form_targets[1].field);
-  coordinator_->StartListeningForOtp(second_form_targets[0]);
-  coordinator_->StartListeningForOtp(second_form_targets[1]);
+  coordinator_->UpdateListeningForForm(second_form_targets[0].form,
+                                       second_form_targets);
   EXPECT_EQ(frame_observer_->otp_available_notifications(), 2u);
   EXPECT_THAT(frame_observer_->triggered_fields(),
               ElementsAre(second_form_targets[1].field));
@@ -840,7 +862,8 @@ TEST_F(OtpCoordinatorTest, SuppressesProactiveTriggerOnNonOtpFocus) {
       AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false)[0];
   coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(),
                                new_target.form, new_target.field);
-  coordinator_->StartListeningForOtp(new_target);
+  coordinator_->UpdateListeningForForm(new_target.form,
+                                       base::span_from_ref(new_target));
   EXPECT_THAT(
       coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(new_target),
       HasValue("888999"));
@@ -899,7 +922,8 @@ TEST_F(OtpCoordinatorTest,
       autofill_manager().FindCachedFormById(form_id);
   const OtpTarget otp_target =
       BuildOtpTarget(autofill_manager(), *cached_form, *cached_form->field(1));
-  coordinator_->StartListeningForOtp(otp_target);
+  coordinator_->UpdateListeningForForm(otp_target.form,
+                                       base::span_from_ref(otp_target));
   coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(),
                                otp_target.form, otp_target.field);
 
@@ -1028,6 +1052,95 @@ TEST_F(OtpCoordinatorTest,
       kProactiveTriggerSuppressionReasonHistogram, kExpectedReason, 1);
 }
 
+// Tests that proactive triggers are gated on soft-keyboard visibility on
+// Android (suppressing with `kKeyboardNotVisibleOnAndroid` while keeping
+// reactive retrieval available, and triggering for a subsequent OTP once
+// visible) and are unaffected on other platforms.
+TEST_F(OtpCoordinatorTest, ProactiveTriggerRespectsSoftKeyboardVisibility) {
+  const OtpTarget target = AddOtpForm()[0];
+  coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(), target.form,
+                               target.field);
+
+  autofill_client().set_is_soft_keyboard_visible(false);
+  SendGmailOtp("111222", base::Time::Now());
+  phish_guard_delegate_->WaitForChecks();
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      HasValue("111222"));
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+  histogram_tester_.ExpectUniqueSample(kProactiveTriggerOutcomeHistogram,
+                                       OtpProactiveTriggerOutcome::kSuppressed,
+                                       1);
+  histogram_tester_.ExpectUniqueSample(
+      kProactiveTriggerSuppressionReasonHistogram,
+      OtpProactiveTriggerSuppressionReason::kKeyboardNotVisibleOnAndroid, 1);
+
+  autofill_client().set_is_soft_keyboard_visible(true);
+  SendGmailOtp("333444", base::Time::Now() + base::Seconds(10));
+  phish_guard_delegate_->WaitForChecks();
+  EXPECT_THAT(frame_observer_->triggered_fields(), ElementsAre(target.field));
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      HasValue("333444"));
+  coordinator_->OnOtpSuggestionsShown(target.field, "333444");
+  histogram_tester_.ExpectBucketCount(
+      kProactiveTriggerOutcomeHistogram,
+      OtpProactiveTriggerOutcome::kTriggeredAndSuggestionsShown, 1);
+  histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 2);
+#else
+  EXPECT_THAT(frame_observer_->triggered_fields(), ElementsAre(target.field));
+  histogram_tester_.ExpectTotalCount(
+      kProactiveTriggerSuppressionReasonHistogram, 0);
+  coordinator_->OnOtpSuggestionsShown(target.field, "111222");
+  histogram_tester_.ExpectUniqueSample(
+      kProactiveTriggerOutcomeHistogram,
+      OtpProactiveTriggerOutcome::kTriggeredAndSuggestionsShown, 1);
+#endif  // BUILDFLAG(IS_ANDROID)
+}
+
+// Tests that retrying a deferred proactive trigger while the soft keyboard is
+// hidden suppresses and consumes it on Android (while leaving reactive
+// retrieval available), and fires it normally on other platforms.
+TEST_F(OtpCoordinatorTest,
+       DeferredProactiveTriggerRespectsSoftKeyboardVisibility) {
+  const OtpTarget target = AddOtpForm()[0];
+  coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(), target.form,
+                               target.field);
+  coordinator_->OnTabVisibilityChanged(false);
+  SendGmailOtp("555666", base::Time::Now());
+  phish_guard_delegate_->WaitForChecks();
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+  histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 0);
+
+  autofill_client().set_is_soft_keyboard_visible(false);
+  coordinator_->OnTabVisibilityChanged(true);
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      HasValue("555666"));
+  histogram_tester_.ExpectUniqueSample(kProactiveTriggerOutcomeHistogram,
+                                       OtpProactiveTriggerOutcome::kSuppressed,
+                                       1);
+  histogram_tester_.ExpectUniqueSample(
+      kProactiveTriggerSuppressionReasonHistogram,
+      OtpProactiveTriggerSuppressionReason::kKeyboardNotVisibleOnAndroid, 1);
+
+  // The pending trigger was consumed; showing the soft keyboard and toggling
+  // tab visibility again does not re-fire it.
+  autofill_client().set_is_soft_keyboard_visible(true);
+  coordinator_->OnTabVisibilityChanged(false);
+  coordinator_->OnTabVisibilityChanged(true);
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+  histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 1);
+#else
+  EXPECT_THAT(frame_observer_->triggered_fields(), ElementsAre(target.field));
+  histogram_tester_.ExpectTotalCount(
+      kProactiveTriggerSuppressionReasonHistogram, 0);
+#endif  // BUILDFLAG(IS_ANDROID)
+}
+
 // Tests that if WebOTP becomes active while a proactive trigger is deferred
 // (because the tab was hidden when the OTP arrived), retrying the deferred
 // trigger when the tab becomes visible suppresses it with `kWebOtpBlocked`.
@@ -1047,7 +1160,7 @@ TEST_F(OtpCoordinatorTest,
   histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 0);
 
   // WebOTP becomes active before the tab becomes visible again.
-  ON_CALL(autofill_driver(), DocumentUsedWebOtp).WillByDefault(Return(true));
+  autofill_manager().OnDocumentUsedWebOtp();
   coordinator_->OnTabVisibilityChanged(true);
   EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
   histogram_tester_.ExpectUniqueSample(kProactiveTriggerOutcomeHistogram,
@@ -1142,7 +1255,8 @@ TEST_F(OtpCoordinatorTest,
 
   coordinator_->StopListeningForForm(target.form);
   frame_observer_->clear_triggered_fields();
-  coordinator_->StartListeningForOtp(target);
+  coordinator_->UpdateListeningForForm(target.form,
+                                       base::span_from_ref(target));
   EXPECT_THAT(frame_observer_->triggered_fields(), ElementsAre(target.field));
   coordinator_->OnOtpSuggestionsShown(target.field, "135790");
   histogram_tester_.ExpectUniqueSample(
@@ -1177,7 +1291,8 @@ TEST_F(OtpCoordinatorTest,
   coordinator_->OnTabVisibilityChanged(false);
   const OtpTarget late_target =
       AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false)[0];
-  coordinator_->StartListeningForOtp(late_target);
+  coordinator_->UpdateListeningForForm(late_target.form,
+                                       base::span_from_ref(late_target));
   coordinator_->OnTabVisibilityChanged(true);
   histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 0);
 
@@ -1208,7 +1323,7 @@ TEST_F(OtpCoordinatorTest, ReactivePopupsAreNotLoggedAsProactivelyShown) {
   // `targets[1]` has focus, so no new proactive trigger is dispatched.
   coordinator_->StopListeningForForm(targets[0].form,
                                      /*except=*/{targets[1].field});
-  coordinator_->StartListeningForOtp(targets[0]);
+  coordinator_->UpdateListeningForForm(targets[0].form, targets);
   EXPECT_THAT(frame_observer_->triggered_fields(),
               ElementsAre(targets[0].field));
   coordinator_->OnFocusChanged(autofill_driver().GetFrameToken(),
@@ -1240,7 +1355,8 @@ TEST_F(OtpCoordinatorTest,
   coordinator_->OnTabVisibilityChanged(false);
   const OtpTarget late_target =
       AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false)[0];
-  coordinator_->StartListeningForOtp(late_target);
+  coordinator_->UpdateListeningForForm(late_target.form,
+                                       base::span_from_ref(late_target));
   coordinator_->OnTabVisibilityChanged(true);
   histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 0);
 }
@@ -1282,7 +1398,8 @@ TEST_F(OtpCoordinatorTest,
   // Re-registering `target` re-evaluates the Gmail copy, which is suppressed
   // again but not recorded again.
   coordinator_->StopListeningForForm(target.form);
-  coordinator_->StartListeningForOtp(target);
+  coordinator_->UpdateListeningForForm(target.form,
+                                       base::span_from_ref(target));
   histogram_tester_.ExpectTotalCount(kProactiveTriggerOutcomeHistogram, 2);
 
   // Once the Gmail copy is gone and the OTP field is cleared, re-adding
@@ -1293,7 +1410,8 @@ TEST_F(OtpCoordinatorTest,
   coordinator_->StopListeningForForm(target.form);
   coordinator_->StopListeningForForm(peer_target.form);
   frame_observer_->clear_triggered_fields();
-  coordinator_->StartListeningForOtp(target);
+  coordinator_->UpdateListeningForForm(target.form,
+                                       base::span_from_ref(target));
   phish_guard_delegate_->WaitForChecks();
   EXPECT_THAT(frame_observer_->triggered_fields(), ElementsAre(target.field));
   coordinator_->OnOtpSuggestionsShown(target.field, "424242");
@@ -1321,7 +1439,8 @@ TEST_F(OtpCoordinatorTest, RecordsDeduplicationOfAlreadyShownCandidate) {
   coordinator_->OnTabVisibilityChanged(false);
   const OtpTarget late_target =
       AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false)[0];
-  coordinator_->StartListeningForOtp(late_target);
+  coordinator_->UpdateListeningForForm(late_target.form,
+                                       base::span_from_ref(late_target));
   coordinator_->OnTabVisibilityChanged(true);
   EXPECT_THAT(frame_observer_->triggered_fields(),
               ElementsAre(targets[0].field));
@@ -1368,7 +1487,9 @@ TEST_F(OtpCoordinatorTest, OnFrameBecameInactiveDropsDeliveries) {
       coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
       HasValue("111111"));
 
-  autofill_driver().SetIsActive(false);
+  // Deactivating the sole driver leaves no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
   coordinator_->OnFrameBecameInactive(autofill_driver().GetFrameToken());
   EXPECT_THAT(test_api_coordinator().deliveries(), IsEmpty());
   EXPECT_THAT(
@@ -1389,7 +1510,9 @@ TEST_F(OtpCoordinatorTest, OnFrameBecameInactiveDropsLoggedProactiveOutcomes) {
   ASSERT_FALSE(
       test_api_coordinator().logged_proactive_outcomes_by_field().empty());
 
-  autofill_driver().SetIsActive(false);
+  // Deactivating the sole driver leaves no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
   coordinator_->OnFrameBecameInactive(autofill_driver().GetFrameToken());
   EXPECT_THAT(test_api_coordinator().logged_proactive_outcomes_by_field(),
               IsEmpty());
@@ -1494,6 +1617,247 @@ TEST_F(OtpCoordinatorTest,
   EXPECT_THAT(
       coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
       HasValue("666777"));
+}
+
+// Verifies that `UpdateListeningForForm()` does not create a delivery or
+// subscribe to OTP sources while the client context is insecure.
+TEST_F(OtpCoordinatorTest, UpdateListeningForFormDoesNotSubscribeWhenInsecure) {
+  SetClientContextSecure(false);
+  const std::vector<OtpTarget> targets =
+      AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false);
+  coordinator_->UpdateListeningForForm(targets.front().form, targets);
+
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 0u);
+}
+
+// Verifies that `UpdateListeningForForm()` does not peer-offer an existing
+// token or trigger proactively on a newly added same-site form while the client
+// context is insecure.
+TEST_F(OtpCoordinatorTest, UpdateListeningForFormDoesNotPeerOfferWhenInsecure) {
+  AddOtpForm();
+  sms_otp_service_->SimulateOtpArrived(OneTimeToken(
+      OneTimeTokenType::kSmsOtp, "111111", base::TimeTicks::Now()));
+  phish_guard_delegate_->WaitForChecks();
+  ASSERT_EQ(frame_observer_->otp_available_notifications(), 1u);
+  frame_observer_->clear_triggered_fields();
+
+  // Add a second same-site form without listening yet, focus its field, and
+  // switch the client context to insecure before calling
+  // `UpdateListeningForForm()`.
+  const OtpTarget second_form_target =
+      AddOtpForm(/*fields=*/1, GURL(kTestUrl), /*listen=*/false).front();
+  coordinator_->OnFocusChanged(second_form_target.frame,
+                               second_form_target.form,
+                               second_form_target.field);
+  SetClientContextSecure(false);
+  coordinator_->UpdateListeningForForm(second_form_target.form,
+                                       base::span_from_ref(second_form_target));
+
+  EXPECT_FALSE(
+      test_api_coordinator().deliveries().contains(second_form_target.field));
+  EXPECT_EQ(frame_observer_->otp_available_notifications(), 1u);
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+}
+
+// Verifies that `ReconcileListeningState()` short-circuits without evaluating
+// `IsContextSecure()` when idle and evaluates `IsContextSecure()` once across
+// all eligible targets on a multi-field OTP form.
+TEST_F(OtpCoordinatorTest,
+       ReconcileListeningStateShortCircuitsWhenIdleAndChecksContextOnce) {
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->ReconcileListeningState();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 0u);
+
+  AddOtpForm(/*fields=*/3, GURL(kTestUrl), /*listen=*/false);
+  ASSERT_TRUE(test_api_coordinator().deliveries().empty());
+
+  // With eligible targets and no deliveries, reconciling while insecure checks
+  // `IsContextSecure()` once and does not subscribe.
+  SetClientContextSecure(false);
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->ReconcileListeningState();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 0u);
+
+  SetClientContextSecure(true);
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->ReconcileListeningState();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_EQ(test_api_coordinator().deliveries().size(), 3u);
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 1u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 1u);
+
+  // Reconciling again while deliveries are already active and context remains
+  // secure evaluates `IsContextSecure()` once and does not restart already
+  // active deliveries (e.g. an expired SMS subscription stays unsubscribed).
+  task_environment_.FastForwardBy(base::Minutes(1) + base::Seconds(1));
+  ASSERT_EQ(sms_otp_service_->num_subscribers(), 0u);
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->ReconcileListeningState();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+}
+
+// Verifies that `ReconcileListeningState()` drops active deliveries, stops SMS
+// and Gmail subscriptions, invalidates in-flight PhishGuard checks when
+// insecure, and resumes listening once the context becomes secure again.
+TEST_F(OtpCoordinatorTest,
+       ReconcileListeningStateDropsWhenInsecureAndResumesWhenSecure) {
+  const OtpTarget target = AddOtpForm().front();
+  coordinator_->OnFocusChanged(target.frame, target.form, target.field);
+  ASSERT_EQ(test_api_coordinator().deliveries().size(), 1u);
+  ASSERT_EQ(sms_otp_service_->num_subscribers(), 1u);
+  ASSERT_EQ(gmail_service_->num_callbacks(), 1u);
+
+  phish_guard_delegate_->HoldCallbacks();
+  sms_otp_service_->SimulateOtpArrived(OneTimeToken(
+      OneTimeTokenType::kSmsOtp, "111111", base::TimeTicks::Now()));
+  ASSERT_NO_FATAL_FAILURE(phish_guard_delegate_->WaitForHeldCallbacks(1));
+
+  SetClientContextSecure(false);
+  coordinator_->ReconcileListeningState();
+
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 0u);
+
+  // Resolving the stale in-flight verdict after teardown does not deliver or
+  // trigger proactively even if the context later becomes secure again.
+  SetClientContextSecure(true);
+  OtpPhishGuardDelegate::VerdictCallback sms_cb =
+      std::move(phish_guard_delegate_->held_callbacks().back());
+  phish_guard_delegate_->held_callbacks().pop_back();
+  std::move(sms_cb).Run(OneTimeTokensPhishGuardVerdict::kNotPhishing);
+
+  EXPECT_EQ(frame_observer_->otp_available_notifications(), 0u);
+  EXPECT_THAT(frame_observer_->triggered_fields(), IsEmpty());
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      IsEmpty());
+
+  // Reconciling once secure resumes SMS and Gmail subscriptions.
+  coordinator_->ReconcileListeningState();
+  EXPECT_EQ(test_api_coordinator().deliveries().size(), 1u);
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 1u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 1u);
+}
+
+// Verifies that `UpdateListeningForForm()` evaluates `IsContextSecure()` once
+// per form update on a multi-field split OTP form, starting all fields when
+// secure and dropping all deliveries when insecure.
+TEST_F(OtpCoordinatorTest,
+       UpdateListeningForFormChecksContextOnceForMultiFieldForm) {
+  const std::vector<OtpTarget> targets =
+      AddOtpForm(/*fields=*/3, GURL(kTestUrl), /*listen=*/false);
+  const FormGlobalId form_id = targets.front().form;
+
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->UpdateListeningForForm(form_id, targets);
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_EQ(test_api_coordinator().deliveries().size(), 3u);
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 1u);
+
+  SetClientContextSecure(false);
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->UpdateListeningForForm(form_id, targets);
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+}
+
+// Verifies that `UpdateListeningForForm()` drops deliveries for removed fields
+// while keeping remaining active fields, and short-circuits without checking
+// `IsContextSecure()` when passed an empty span.
+TEST_F(OtpCoordinatorTest,
+       UpdateListeningForFormDropsRemovedFieldsAndShortCircuitsWhenEmpty) {
+  const std::vector<OtpTarget> targets =
+      AddOtpForm(/*fields=*/3, GURL(kTestUrl), /*listen=*/false);
+  const FormGlobalId form_id = targets.front().form;
+
+  coordinator_->UpdateListeningForForm(form_id, targets);
+  ASSERT_EQ(test_api_coordinator().deliveries().size(), 3u);
+
+  // Passing a strict subset drops the removed field's delivery while keeping
+  // the remaining two fields active.
+  coordinator_->UpdateListeningForForm(form_id, base::span(targets).first(2u));
+  EXPECT_EQ(test_api_coordinator().deliveries().size(), 2u);
+  EXPECT_TRUE(test_api_coordinator().deliveries().contains(targets[0].field));
+  EXPECT_TRUE(test_api_coordinator().deliveries().contains(targets[1].field));
+  EXPECT_FALSE(test_api_coordinator().deliveries().contains(targets[2].field));
+
+  // Passing an empty span drops all deliveries for the form without calling
+  // `IsContextSecure()`.
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->UpdateListeningForForm(form_id, {});
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 0u);
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+}
+
+// Verifies that `StopListeningIfContextInsecure()` returns in O(1) without
+// checking `IsContextSecure()` when idle, leaves active deliveries untouched
+// while secure, and drops all deliveries when insecure.
+TEST_F(
+    OtpCoordinatorTest,
+    StopListeningIfContextInsecureShortCircuitsWhenIdleAndDropsWhenInsecure) {
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->StopListeningIfContextInsecure();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 0u);
+
+  AddOtpForm();
+  ASSERT_EQ(sms_otp_service_->num_subscribers(), 1u);
+  ASSERT_EQ(gmail_service_->num_callbacks(), 1u);
+
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->StopListeningIfContextInsecure();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 1u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 1u);
+
+  SetClientContextSecure(false);
+  autofill_client().reset_is_context_secure_calls();
+  coordinator_->StopListeningIfContextInsecure();
+  EXPECT_EQ(autofill_client().is_context_secure_calls(), 1u);
+  EXPECT_TRUE(test_api_coordinator().deliveries().empty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+  EXPECT_EQ(gmail_service_->num_callbacks(), 0u);
+}
+
+// Verifies that `RenewSubscriptionsAndRetrieveAvailableTokens()` does not renew
+// an expired subscription while the client context is insecure.
+TEST_F(OtpCoordinatorTest,
+       RenewSubscriptionsDoesNotRenewExpiredSubscriptionWhenContextInsecure) {
+  const OtpTarget target = AddOtpForm().front();
+  ASSERT_EQ(sms_otp_service_->num_subscribers(), 1u);
+
+  task_environment_.FastForwardBy(base::Minutes(1) + base::Seconds(1));
+  ASSERT_EQ(sms_otp_service_->num_subscribers(), 0u);
+
+  SetClientContextSecure(false);
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      IsEmpty());
+  EXPECT_EQ(sms_otp_service_->num_subscribers(), 0u);
+}
+
+// Verifies that `RenewSubscriptionsAndRetrieveAvailableTokens()` does not
+// return `--mock-otp-value` while the client context is insecure.
+TEST_F(OtpCoordinatorTest,
+       RenewSubscriptionsDoesNotReturnMockOtpWhenContextInsecure) {
+  const OtpTarget target = AddOtpForm().front();
+
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->AppendSwitchASCII(
+      one_time_tokens::switches::kMockOtpValue, "999999");
+  SetClientContextSecure(false);
+
+  EXPECT_THAT(
+      coordinator_->RenewSubscriptionsAndRetrieveAvailableTokens(target),
+      IsEmpty());
 }
 
 }  // namespace

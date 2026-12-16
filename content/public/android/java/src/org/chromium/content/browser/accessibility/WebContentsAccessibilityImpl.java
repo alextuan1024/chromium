@@ -65,8 +65,12 @@ import static org.chromium.content.browser.accessibility.AccessibilityNodeInfoBu
 import static org.chromium.content_public.browser.ContentFeatureList.ACCESSIBILITY_MANAGE_BROADCAST_RECEIVER_ON_BACKGROUND;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.Application;
+import android.app.Application.ActivityLifecycleCallbacks;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ReceiverCallNotAllowedException;
@@ -98,6 +102,8 @@ import org.jni_zero.CalledByNative;
 import org.jni_zero.JNINamespace;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.base.ActivityLifecycleCallbacksAdapter;
+import org.chromium.base.CommandLine;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.Log;
 import org.chromium.base.ResettersForTesting;
@@ -121,6 +127,7 @@ import org.chromium.content.browser.input.ImeAdapterImpl;
 import org.chromium.content.browser.webcontents.WebContentsImpl;
 import org.chromium.content_public.browser.ContentFeatureList;
 import org.chromium.content_public.browser.ContentFeatureMap;
+import org.chromium.content_public.browser.Page;
 import org.chromium.content_public.browser.Visibility;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContents.UserDataFactory;
@@ -130,6 +137,7 @@ import org.chromium.content_public.common.ContentFeatures;
 import org.chromium.ui.accessibility.AccessibilityFeatures;
 import org.chromium.ui.accessibility.AccessibilityFeaturesMap;
 import org.chromium.ui.accessibility.AccessibilityState;
+import org.chromium.ui.accessibility.AccessibilitySwitches;
 import org.chromium.ui.base.ViewAndroidDelegate;
 import org.chromium.ui.base.WindowAndroid;
 
@@ -340,6 +348,8 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
     }
 
     private static @Nullable UserDataFactory<WebContentsAccessibilityImpl> sFactoryForTesting;
+    private static @Nullable Boolean sHasEnabledAutofillServices;
+    private static @Nullable ActivityLifecycleCallbacks sActivityLifecycleCallbacks;
 
     /**
      * Overrides the factory that {@link #fromWebContents} uses to create the instance for a
@@ -350,6 +360,69 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
             @Nullable UserDataFactory<WebContentsAccessibilityImpl> factory) {
         sFactoryForTesting = factory;
         ResettersForTesting.register(() -> sFactoryForTesting = null);
+    }
+
+    /**
+     * Returns whether an Autofill service is enabled via {@code autofillManager}. When an {@link
+     * Application} is available and {@link ContentFeatureList#sClankStartupOptimizations} is
+     * enabled, caches the result across instances and clears the cache on {@link Activity} pause or
+     * resume.
+     */
+    @VisibleForTesting
+    static boolean hasEnabledAutofillServices(AutofillManager autofillManager) {
+        Application application = getApplication();
+        if (application == null || !ContentFeatureList.sClankStartupOptimizations.isEnabled()) {
+            return autofillManager.hasEnabledAutofillServices();
+        }
+        if (sHasEnabledAutofillServices != null) {
+            return sHasEnabledAutofillServices;
+        }
+        boolean hasEnabledServices = autofillManager.hasEnabledAutofillServices();
+        registerAutofillCacheInvalidation(application);
+        sHasEnabledAutofillServices = hasEnabledServices;
+        return hasEnabledServices;
+    }
+
+    private static void registerAutofillCacheInvalidation(Application application) {
+        if (sActivityLifecycleCallbacks != null) return;
+        sActivityLifecycleCallbacks =
+                new ActivityLifecycleCallbacksAdapter() {
+                    @Override
+                    public void onActivityPaused(Activity activity) {
+                        sHasEnabledAutofillServices = null;
+                    }
+
+                    @Override
+                    public void onActivityResumed(Activity activity) {
+                        sHasEnabledAutofillServices = null;
+                    }
+                };
+        application.registerActivityLifecycleCallbacks(sActivityLifecycleCallbacks);
+        ResettersForTesting.register(
+                WebContentsAccessibilityImpl::resetHasEnabledAutofillServicesForTesting);
+    }
+
+    private static @Nullable Application getApplication() {
+        Context context = ContextUtils.getApplicationContext();
+        while (context instanceof ContextWrapper wrapper) {
+            if (context instanceof Application application) {
+                return application;
+            }
+            context = wrapper.getBaseContext();
+        }
+        return null;
+    }
+
+    /** Resets the cached Autofill service state and unregisters lifecycle callbacks. */
+    static void resetHasEnabledAutofillServicesForTesting() {
+        sHasEnabledAutofillServices = null;
+        if (sActivityLifecycleCallbacks != null) {
+            Application application = getApplication();
+            if (application != null) {
+                application.unregisterActivityLifecycleCallbacks(sActivityLifecycleCallbacks);
+            }
+            sActivityLifecycleCallbacks = null;
+        }
     }
 
     public static @Nullable WebContentsAccessibilityImpl fromWebContents(WebContents webContents) {
@@ -555,7 +628,7 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
                 AutofillManager autofillManager = mContext.getSystemService(AutofillManager.class);
                 if (autofillManager != null
                         && autofillManager.isEnabled()
-                        && autofillManager.hasEnabledAutofillServices()) {
+                        && hasEnabledAutofillServices(autofillManager)) {
                     // Native accessibility is usually initialized when getAccessibilityNodeProvider
                     // is called, but the Autofill compatibility bridge only calls that method after
                     // it has received the first accessibility events. To solve the chicken-and-egg
@@ -769,6 +842,16 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         WebContentsAccessibilityImplJni.get().signalEndOfTestForTesting(mNativeObj);
     }
 
+    /**
+     * Returns whether all expected child accessibility trees (e.g., for iframes) are attached and
+     * finished loading.
+     */
+    public boolean areAllChildTreesLoadedForTesting() {
+        if (!isNativeInitialized()) return false;
+        return WebContentsAccessibilityImplJni.get()
+                .areAllChildTreesLoadedForTesting(mNativeObj); // IN-TEST
+    }
+
     public void resetEventStateForTesting() {
         mEventDispatcher.resetForTesting();
         mHistogramRecorder.resetForTesting();
@@ -832,6 +915,17 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         }
     }
 
+    /** Should the AccessibilityNodeInfo cache be cleared on cross-document navigation? */
+    private boolean doClearNodeInfoCacheOnCrossDocumentNav() {
+        // Constant-time, zero-JNI check to avoid enrolling non-accessibility or cache-disabled
+        // clients in the Finch study.
+        if (!isNativeInitialized() || mIsCurrentlyAutoDisabled || !isNodeInfoCacheEnabled()) {
+            return false;
+        }
+
+        return AccessibilityFeaturesMap.sClearCacheOnCrossDocumentNav.isEnabled();
+    }
+
     // WebContentsObserver
 
     private void registerWebContentsObserver(WebContents webContents) {
@@ -839,6 +933,14 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
 
         mWebContentsObserver =
                 new WebContentsObserver(webContents) {
+                    @Override
+                    public void primaryPageChanged(Page page) {
+                        // Clear obsolete virtual nodes when a new primary page commits.
+                        if (doClearNodeInfoCacheOnCrossDocumentNav()) {
+                            clearNodeInfoCache();
+                        }
+                    }
+
                     @Override
                     public void onVisibilityChanged(@Visibility int visibility) {
                         if (visibility == Visibility.VISIBLE) {
@@ -1141,7 +1243,8 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
             // If accessibility was auto-disabled, then we do not want to restart a new timer.
             if (mIsCurrentlyAutoDisabled) return;
 
-            if (!AccessibilityState.isAnyAccessibilityServiceEnabled()) {
+            if (!AccessibilityState.isAnyAccessibilityServiceEnabled()
+                    && !isForceRendererAccessibilityEnabled()) {
                 mAutoDisableAccessibilityHandler.cancelDisableTimer();
                 mAutoDisableAccessibilityHandler.startDisableTimer(
                         NO_ACCESSIBILITY_SERVICES_ENABLED_DELAY_MS);
@@ -1174,8 +1277,8 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         if (shouldPreventNativeEngineUse()) return null;
 
         // On auto-disable candidates, do not initialize or re-enable renderer accessibility when
-        // neither an accessibility service nor a password manager is enabled (e.g. only
-        // UiAutomation is connected).
+        // neither an accessibility service, a password manager, nor --force-renderer-accessibility
+        // is enabled (e.g. only UiAutomation is connected).
         //
         // Note: isOnlyPasswordManagersEnabled() must be called first because it populates
         // AccessibilityState's internal State via updateAccessibilityServices() when uninitialized,
@@ -1183,7 +1286,8 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         // (which is true when UiAutomation is connected) if State has not been populated yet.
         if (mIsAutoDisableAccessibilityCandidate
                 && !AccessibilityState.isOnlyPasswordManagersEnabled()
-                && !AccessibilityState.isAnyAccessibilityServiceEnabled()) {
+                && !AccessibilityState.isAnyAccessibilityServiceEnabled()
+                && !isForceRendererAccessibilityEnabled()) {
             return null;
         }
 
@@ -1219,6 +1323,12 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         }
 
         return this;
+    }
+
+    private static boolean isForceRendererAccessibilityEnabled() {
+        CommandLine commandLine = CommandLine.getInstance();
+        return commandLine.hasSwitch(AccessibilitySwitches.FORCE_RENDERER_ACCESSIBILITY)
+                && !commandLine.hasSwitch(AccessibilitySwitches.DISABLE_RENDERER_ACCESSIBILITY);
     }
 
     protected void initializeNativeWithAXTreeUpdate(long nativeAxTree) {
@@ -1342,10 +1452,15 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         // ArrayMaps of objects, but ArrayMap is sorted by hash code, and hash codes of equal
         // objects should be equal in the same program run).
         Parcel aParcel = Parcel.obtain();
-        a.unwrap().writeToParcel(aParcel, 0);
         Parcel bParcel = Parcel.obtain();
-        b.unwrap().writeToParcel(bParcel, 0);
-        return Arrays.equals(aParcel.marshall(), bParcel.marshall());
+        try {
+            a.unwrap().writeToParcel(aParcel, 0);
+            b.unwrap().writeToParcel(bParcel, 0);
+            return Arrays.equals(aParcel.marshall(), bParcel.marshall());
+        } finally {
+            bParcel.recycle();
+            aParcel.recycle();
+        }
     }
 
     // TODO(crbug.com/485227837): Remove experiment's methods
@@ -2567,6 +2682,10 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
 
     @CalledByNative
     private void handleNavigate(int newRootId) {
+        // Clear previous page virtual nodes upon navigation commit.
+        if (doClearNodeInfoCacheOnCrossDocumentNav()) {
+            clearNodeInfoCache();
+        }
         mAccessibilityFocusId = View.NO_ID;
         mLastAccessibilityFocusId = View.NO_ID;
         mCurrentRootId = newRootId;
@@ -3084,6 +3203,9 @@ public class WebContentsAccessibilityImpl extends AccessibilityNodeProviderCompa
         void signalEndOfTestForTesting(long nativeWebContentsAccessibilityBase);
 
         boolean hasScopedAXModeForTesting( // IN-TEST
+                long nativeWebContentsAccessibilityBase);
+
+        boolean areAllChildTreesLoadedForTesting( // IN-TEST
                 long nativeWebContentsAccessibilityBase);
 
         void setAllowImageDescriptions(

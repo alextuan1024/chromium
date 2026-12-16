@@ -5,6 +5,8 @@
 #ifndef COMPONENTS_SEARCH_ENGINES_TEMPLATE_URL_DATA_H_
 #define COMPONENTS_SEARCH_ENGINES_TEMPLATE_URL_DATA_H_
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -84,8 +86,12 @@ struct TemplateURLData {
   void SetURL(const std::string& url);
   const std::string& url() const { return url_; }
 
+  // A versioned SHA-256 hash of data within this TemplateURL (1 version byte +
+  // 32-byte digest).
+  using Hash = std::array<uint8_t, 33>;
+
   // Generate the deterministic hash of data within this TemplateURL.
-  std::vector<uint8_t> GenerateHash() const;
+  Hash GenerateHash() const;
 
   // Retrieve builtin image resource ID for this engine.
   std::string GetBuiltinImageResourceId() const;
@@ -244,8 +250,7 @@ struct TemplateURLData {
   std::vector<std::string> alternate_urls;
 
   // A list of regulatory extensions, keyed by extension variant.
-  base::flat_map<RegulatoryExtensionType,
-                 raw_ptr<const RegulatoryExtension, CtnExperimental>>
+  base::flat_map<RegulatoryExtensionType, raw_ptr<const RegulatoryExtension>>
       regulatory_extensions;
 
   // Whether a connection to |url_| should regularly be established when this is

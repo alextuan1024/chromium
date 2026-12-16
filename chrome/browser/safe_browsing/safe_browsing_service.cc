@@ -313,7 +313,8 @@ network::mojom::NetworkContext* SafeBrowsingServiceImpl::GetNetworkContext(
     content::BrowserContext* browser_context) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M162);
   NetworkContextService* service =
-      NetworkContextServiceFactory::GetForBrowserContext(browser_context);
+      NetworkContextServiceFactory::GetForBrowserContext(
+          browser_context, /*use_same_instance_in_off_the_record=*/true);
   if (!service) {
     return nullptr;
   }
@@ -330,7 +331,8 @@ SafeBrowsingServiceImpl::GetURLLoaderFactory(
   }
 
   NetworkContextService* service =
-      NetworkContextServiceFactory::GetForBrowserContext(browser_context);
+      NetworkContextServiceFactory::GetForBrowserContext(
+          browser_context, /*use_same_instance_in_off_the_record=*/true);
   if (!service) {
     return nullptr;
   }
@@ -341,7 +343,8 @@ SafeBrowsingServiceImpl::GetURLLoaderFactory(
 void SafeBrowsingServiceImpl::FlushNetworkInterfaceForTesting(
     content::BrowserContext* browser_context) {
   NetworkContextService* service =
-      NetworkContextServiceFactory::GetForBrowserContext(browser_context);
+      NetworkContextServiceFactory::GetForBrowserContext(
+          browser_context, /*use_same_instance_in_off_the_record=*/true);
   if (!service) {
     return;
   }
@@ -560,7 +563,7 @@ void SafeBrowsingServiceImpl::OnProfileAdded(Profile* profile) {
 
   SafeBrowsingMetricsCollectorFactory::GetForProfile(profile)->StartLogging();
 
-  CreateServicesForProfile(profile);
+  observed_profiles_.AddObservation(profile);
 
   // If the user was migrated to the enhanced security bundle, show the toast.
   content::BrowserThread::GetTaskRunnerForThread(content::BrowserThread::UI)
@@ -588,21 +591,15 @@ void SafeBrowsingServiceImpl::OnProfileAdded(Profile* profile) {
 
 void SafeBrowsingServiceImpl::OnOffTheRecordProfileCreated(
     Profile* off_the_record) {
-  CreateServicesForProfile(off_the_record);
+  observed_profiles_.AddObservation(off_the_record);
 }
 
 void SafeBrowsingServiceImpl::OnProfileWillBeDestroyed(Profile* profile) {
   observed_profiles_.RemoveObservation(profile);
-  services_delegate_->RemoveTelemetryService(profile);
   services_delegate_->OnProfileWillBeDestroyed(profile);
 
   CHECK(profile->GetPrefs(), base::NotFatalUntil::M162);
   profile_states_.erase(profile);
-}
-
-void SafeBrowsingServiceImpl::CreateServicesForProfile(Profile* profile) {
-  services_delegate_->CreateTelemetryService(profile);
-  observed_profiles_.AddObservation(profile);
 }
 
 base::CallbackListSubscription SafeBrowsingServiceImpl::RegisterStateCallback(

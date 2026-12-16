@@ -7,7 +7,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include "chrome/browser/ui/views/app_menu/app_menu_context_menu_delegate.h"
 #include "chrome/browser/ui/views/app_menu/app_menu_drag_and_drop_delegate.h"
 #include "ui/actions/action_id.h"
 #include "ui/actions/actions.h"
@@ -20,9 +22,10 @@
 
 DEFINE_UI_CLASS_PROPERTY_TYPE(AppMenuActionItem::DisplayType)
 DEFINE_UI_CLASS_PROPERTY_TYPE(AppMenuActionItem::ItemHeight)
+DEFINE_UI_CLASS_PROPERTY_TYPE(AppMenuContextMenuDelegate*)
 DEFINE_UI_CLASS_PROPERTY_TYPE(AppMenuDragAndDropDelegate*)
 DEFINE_UI_CLASS_PROPERTY_TYPE(const base::Feature*)
-DEFINE_UI_CLASS_PROPERTY_TYPE(gfx::Range*)
+DEFINE_UI_CLASS_PROPERTY_TYPE(std::vector<gfx::Range>*)
 DEFINE_UI_CLASS_PROPERTY_TYPE(ui::ImageModel*)
 DEFINE_UI_CLASS_PROPERTY_TYPE(ui::MenuSeparatorType)
 
@@ -44,6 +47,7 @@ DEFINE_UI_CLASS_PROPERTY_KEY(ui::MenuSeparatorType,
 
 DEFINE_UI_CLASS_PROPERTY_KEY(bool, kAppMenuIsCheckableInternal, false)
 DEFINE_UI_CLASS_PROPERTY_KEY(bool, kAppMenuIsSubmenuInternal, false)
+DEFINE_UI_CLASS_PROPERTY_KEY(bool, kAppMenuSupportsMiddleClickInternal, false)
 DEFINE_UI_CLASS_PROPERTY_KEY(AppMenuActionItem::ItemHeight,
                              kAppMenuItemHeightInternal,
                              AppMenuActionItem::ItemHeight::kCompact)
@@ -52,12 +56,16 @@ DEFINE_UI_CLASS_PROPERTY_KEY(const base::Feature*,
                              nullptr)
 DEFINE_UI_CLASS_PROPERTY_KEY(bool, kAppMenuIsAlertedInternal, false)
 DEFINE_UI_CLASS_PROPERTY_KEY(int, kAppMenuActionParamInternal, -1)
+DEFINE_UI_CLASS_PROPERTY_KEY(AppMenuContextMenuDelegate*,
+                             kAppMenuContextMenuDelegateInternal,
+                             nullptr)
 DEFINE_UI_CLASS_PROPERTY_KEY(AppMenuDragAndDropDelegate*,
                              kAppMenuDragAndDropDelegateInternal,
                              nullptr)
 
 DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(std::u16string, kAppMenuTextOverrideInternal)
-DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(gfx::Range, kAppMenuHighlightRangeInternal)
+DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(std::vector<gfx::Range>,
+                                   kAppMenuHighlightRangesInternal)
 DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(ui::ImageModel, kAppMenuIconOverrideInternal)
 DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(ui::ImageModel, kAppMenuMinorIconInternal)
 DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(std::u16string, kAppMenuMinorTextInternal)
@@ -79,8 +87,8 @@ const ui::ClassProperty<ui::ColorId>* const
 const ui::ClassProperty<std::u16string*>* const
     AppMenuActionItem::kTextOverrideKey = kAppMenuTextOverrideInternal;
 
-const ui::ClassProperty<gfx::Range*>* const
-    AppMenuActionItem::kHighlightRangeKey = kAppMenuHighlightRangeInternal;
+const ui::ClassProperty<std::vector<gfx::Range>*>* const
+    AppMenuActionItem::kHighlightRangesKey = kAppMenuHighlightRangesInternal;
 
 const ui::ClassProperty<ui::ImageModel*>* const
     AppMenuActionItem::kIconOverrideKey = kAppMenuIconOverrideInternal;
@@ -109,6 +117,10 @@ const ui::ClassProperty<bool>* const AppMenuActionItem::kIsCheckableKey =
 const ui::ClassProperty<bool>* const AppMenuActionItem::kIsSubmenuKey =
     kAppMenuIsSubmenuInternal;
 
+const ui::ClassProperty<bool>* const
+    AppMenuActionItem::kSupportsMiddleClickKey =
+        kAppMenuSupportsMiddleClickInternal;
+
 const ui::ClassProperty<AppMenuActionItem::ItemHeight>* const
     AppMenuActionItem::kItemHeightKey = kAppMenuItemHeightInternal;
 
@@ -120,6 +132,10 @@ const ui::ClassProperty<bool>* const AppMenuActionItem::kIsAlertedKey =
 
 const ui::ClassProperty<int>* const AppMenuActionItem::kActionParamKey =
     kAppMenuActionParamInternal;
+
+const ui::ClassProperty<AppMenuContextMenuDelegate*>* const
+    AppMenuActionItem::kContextMenuDelegateKey =
+        kAppMenuContextMenuDelegateInternal;
 
 const ui::ClassProperty<AppMenuDragAndDropDelegate*>* const
     AppMenuActionItem::kDragAndDropDelegateKey =

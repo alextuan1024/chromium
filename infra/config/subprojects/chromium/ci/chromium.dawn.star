@@ -18,6 +18,16 @@ load("//lib/gpu.star", "gpu")
 load("//lib/siso.star", "siso")
 load("//project.star", "settings")
 
+# The following throttling rules apply to these builders in order to reduce
+# load on the hardware fleets (crbug.com/592278537):
+#
+# * ToT CI builders are throttled all of the time (in practice, only on the main
+#   branch since they are not branched) since they primarily exist to have
+#   trybots mirrored for use on the Dawn CQ.
+# * DEPS CI builders are throttled on release branches. CLs merged back to
+#   release branches must bake on the main branch for at least 24 hours and make
+#   it through the branch CQ, so branch-only CI failures are unlikely to occur.
+
 ci.defaults.set(
     executable = ci_constants.DEFAULT_EXECUTABLE,
     builder_group = "chromium.dawn",
@@ -94,6 +104,7 @@ shared_gpu.ci.linux_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     # This builder shouldn't be actually compiling anything, but it does need
     # GN args set in order to generate and isolate targets.
@@ -146,6 +157,7 @@ shared_gpu.ci.linux_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -165,6 +177,7 @@ shared_gpu.ci.linux_builder(
         category = "ToT|Linux|Builder",
         short_name = "x64",
     ),
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.linux_builder(
@@ -186,6 +199,7 @@ shared_gpu.ci.linux_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -210,6 +224,7 @@ shared_gpu.ci.linux_builder(
         short_name = "x64",
     ),
     cq_mirrors_console_view = "mirrors",
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 shared_gpu.ci.linux_builder(
@@ -233,6 +248,7 @@ shared_gpu.ci.linux_builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -252,6 +268,7 @@ shared_gpu.ci.linux_builder(
         short_name = "arm",
     ),
     siso_remote_jobs = siso.remote_jobs.HIGH_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 shared_gpu.ci.linux_builder(
@@ -275,6 +292,7 @@ shared_gpu.ci.linux_builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -293,6 +311,7 @@ shared_gpu.ci.linux_builder(
         short_name = "a64",
     ),
     siso_remote_jobs = siso.remote_jobs.HIGH_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 ci.thin_tester(
@@ -638,6 +657,14 @@ ci.thin_tester(
             "linux_nvidia_gtx_1660_stable",
         ],
         per_test_modifications = {
+            "webgpu_cts_compat_min_es31_tests": targets.mixin(
+                # CI-only since `webgpu_cts_compat_tests` largely provides the
+                # same test coverage and this hardware configuration is over
+                # capacity.
+                # TODO(crbug.com/559526702): Remove this if sufficient capacity
+                # becomes available again.
+                ci_only = True,
+            ),
             "webgpu_cts_tests": targets.mixin(
                 # Mostly equivalent test coverage is provided by the version
                 # with backend validation enabled and the GTX 1660 fleet is
@@ -720,6 +747,7 @@ shared_gpu.ci.linux_builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -739,6 +767,7 @@ shared_gpu.ci.linux_builder(
         short_name = "arm",
     ),
     siso_remote_jobs = siso.remote_jobs.HIGH_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.linux_builder(
@@ -763,6 +792,7 @@ shared_gpu.ci.linux_builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -781,6 +811,7 @@ shared_gpu.ci.linux_builder(
         short_name = "a64",
     ),
     siso_remote_jobs = siso.remote_jobs.HIGH_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 ci.thin_tester(
@@ -1442,6 +1473,14 @@ ci.thin_tester(
             "linux_nvidia_gtx_1660_stable",
         ],
         per_test_modifications = {
+            "webgpu_cts_compat_min_es31_tests": targets.mixin(
+                # CI-only since `webgpu_cts_compat_tests` largely provides the
+                # same test coverage and this hardware configuration is over
+                # capacity.
+                # TODO(crbug.com/559526702): Remove this if sufficient capacity
+                # becomes available again.
+                ci_only = True,
+            ),
             "webgpu_cts_tests": targets.mixin(
                 # Mostly equivalent test coverage is provided by the version
                 # with backend validation enabled and the GTX 1660 fleet is
@@ -1519,6 +1558,7 @@ shared_gpu.ci.mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1537,6 +1577,7 @@ shared_gpu.ci.mac_builder(
         category = "ToT|Mac|Builder",
         short_name = "arm64",
     ),
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.mac_builder(
@@ -1557,6 +1598,7 @@ shared_gpu.ci.mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1579,6 +1621,7 @@ shared_gpu.ci.mac_builder(
         category = "DEPS|Mac|Builder",
         short_name = "arm64",
     ),
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 ci.thin_tester(
@@ -1746,6 +1789,7 @@ shared_gpu.ci.mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -1765,6 +1809,7 @@ shared_gpu.ci.mac_builder(
         category = "ToT|Mac|Builder",
         short_name = "x64",
     ),
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.mac_builder(
@@ -1785,6 +1830,7 @@ shared_gpu.ci.mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -1809,6 +1855,7 @@ shared_gpu.ci.mac_builder(
         short_name = "x64",
     ),
     cq_mirrors_console_view = "mirrors",
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 # Note that the Mac testers are all thin Linux VMs, triggering jobs on the
@@ -2263,8 +2310,6 @@ ci.thin_tester(
 shared_gpu.ci.windows_builder(
     name = "Dawn Win10 x64 ASAN Builder",
     description_html = "Builds Windows x64 binaries with ASan enabled using ToT Dawn",
-    # One build every 2 hours.
-    schedule = "0 */2 * * *",
     builder_spec = builder_config.builder_spec(
         gclient_config = builder_config.gclient_config(
             config = "chromium",
@@ -2281,6 +2326,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2304,6 +2350,7 @@ shared_gpu.ci.windows_builder(
     # Can hit the default build timeout when building with clean cache.
     execution_timeout = 5 * time.hour,
     siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 ci.thin_tester(
@@ -2331,11 +2378,14 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_webgpu_cts_asan",
         ],
         mixins = [
+            # TODO(crbug.com/581458341): Remove the limited capacity mixin if
+            # we ever manage to get the fleet usage under control.
+            "limited_capacity_bot",
             "win10_intel_uhd_630_stable",
         ],
         per_test_modifications = {
@@ -2409,7 +2459,7 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_webgpu_cts_asan",
         ],
@@ -2459,6 +2509,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -2480,6 +2531,7 @@ shared_gpu.ci.windows_builder(
         short_name = "x64",
     ),
     siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.windows_builder(
@@ -2499,6 +2551,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -2525,6 +2578,7 @@ shared_gpu.ci.windows_builder(
     ),
     cq_mirrors_console_view = "mirrors",
     siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 shared_gpu.ci.windows_builder(
@@ -2547,6 +2601,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2579,6 +2634,7 @@ shared_gpu.ci.windows_builder(
         category = "ToT|Windows|Builder",
         short_name = "arm64",
     ),
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.windows_builder(
@@ -2599,6 +2655,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2631,6 +2688,7 @@ shared_gpu.ci.windows_builder(
         category = "DEPS|Windows|Builder",
         short_name = "arm64",
     ),
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 ci.thin_tester(
@@ -2659,6 +2717,9 @@ ci.thin_tester(
             "dawn_chromium_isolated_scripts",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
+            # Software test coverage kept on this config since there are no
+            # Win/ARM64 GCE instances.
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
         ],
         mixins = [
             "win11_qualcomm_snapdragon_x_elite_stable",
@@ -2717,6 +2778,9 @@ ci.thin_tester(
             "dawn_chromium_isolated_scripts",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
+            # Software test coverage kept on this config since there are no
+            # Win/ARM64 GCE instances.
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
         ],
         mixins = [
             "win11_qualcomm_snapdragon_x_elite_stable",
@@ -2775,11 +2839,14 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
         ],
         mixins = [
+            # TODO(crbug.com/581458341): Remove the limited capacity mixin if
+            # we ever manage to get the fleet usage under control.
+            "limited_capacity_bot",
             "win10_intel_uhd_630_stable",
         ],
         per_test_modifications = {
@@ -2796,9 +2863,6 @@ ci.thin_tester(
                 reason = "We only need coverage on one GPU per OS, so remove from lower capacity configs.",
             ),
             "webgpu_cts_with_validation_tests": targets.remove(
-                reason = "Remove from bots where capacity is constrained.",
-            ),
-            "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
                 reason = "Remove from bots where capacity is constrained.",
             ),
         },
@@ -2837,7 +2901,7 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
         ],
@@ -2888,7 +2952,10 @@ ci.thin_tester(
         run_tests_serially = True,
     ),
     targets = targets.bundle(
-        targets = [],
+        targets = [
+            "dawn_chromium_isolated_scripts_software",
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
+        ],
         mixins = [
             "gpu_win_gce_stable",
         ],
@@ -2952,9 +3019,6 @@ ci.thin_tester(
             # "webgpu_cts_with_validation_tests": targets.remove(
             #     reason = "Remove from bots where capacity is constrained.",
             # ),
-            # "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
-            #     reason = "Remove from bots where capacity is constrained.",
-            # ),
         },
     ),
     targets_settings = targets.settings(
@@ -2991,11 +3055,14 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
         ],
         mixins = [
+            # TODO(crbug.com/581458341): Remove the limited capacity mixin if
+            # we ever manage to get the fleet usage under control.
+            "limited_capacity_bot",
             "win10_intel_uhd_630_stable",
         ],
         per_test_modifications = {
@@ -3012,9 +3079,6 @@ ci.thin_tester(
                 reason = "We only need coverage on one GPU per OS, so remove from lower capacity configs.",
             ),
             "webgpu_cts_with_validation_tests": targets.remove(
-                reason = "Remove from bots where capacity is constrained.",
-            ),
-            "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
                 reason = "Remove from bots where capacity is constrained.",
             ),
         },
@@ -3051,9 +3115,9 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
+            "gpu_common_gtests_passthrough",
             "gpu_dawn_telemetry_win_x64_tests",
-            "gpu_dawn_integration_gtests_passthrough_win_x64",
-            "gpu_dawn_isolated_scripts",
+            "gpu_dawn_isolated_scripts_hardware",
         ],
         mixins = [
             "win10_intel_uhd_770_stable",
@@ -3066,18 +3130,6 @@ ci.thin_tester(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/win.uhd_770.gl_tests_passthrough.filter",
                 ],
-            ),
-            # TODO(crbug.com/453705239): Extra shards are needed here because UHD 770 bots are
-            # unexpectedly slow compared to UHD 630. Fix this and remove these modifications.
-            "dawn_end2end_validation_layers_tests": targets.mixin(
-                swarming = targets.swarming(
-                    shards = 16,
-                ),
-            ),
-            "dawn_end2end_no_dxc_validation_layers_tests": targets.mixin(
-                swarming = targets.swarming(
-                    shards = 16,
-                ),
             ),
         },
     ),
@@ -3161,7 +3213,7 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
             "gpu_dawn_webgpu_cts_default_features",
             targets.bundle(
@@ -3225,7 +3277,10 @@ ci.thin_tester(
         run_tests_serially = True,
     ),
     targets = targets.bundle(
-        targets = [],
+        targets = [
+            "dawn_chromium_isolated_scripts_software",
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
+        ],
         mixins = [
             "gpu_win_gce_stable",
         ],
@@ -3259,6 +3314,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 32,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -3279,6 +3335,7 @@ shared_gpu.ci.windows_builder(
         short_name = "x86",
     ),
     siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_always_throttle_args
 )
 
 shared_gpu.ci.windows_builder(
@@ -3298,6 +3355,7 @@ shared_gpu.ci.windows_builder(
             target_bits = 32,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
         run_tests_serially = True,
     ),
     gn_args = gn_args.config(
@@ -3323,6 +3381,7 @@ shared_gpu.ci.windows_builder(
     ),
     cq_mirrors_console_view = "mirrors",
     siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+    **gpu.ci.parent_builder_branch_only_throttle_args
 )
 
 # Note that the Win testers are all thin Linux VMs, triggering jobs on the
@@ -3350,11 +3409,14 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
-            "gpu_dawn_telemetry_tests_fxc",
+            "gpu_dawn_webgpu_cts_fxc",
         ],
         mixins = [
+            # TODO(crbug.com/581458341): Remove the limited capacity mixin if
+            # we ever manage to get the fleet usage under control.
+            "limited_capacity_bot",
             "win10_intel_uhd_630_stable",
         ],
         per_test_modifications = {
@@ -3363,9 +3425,6 @@ ci.thin_tester(
                     "Disable testing with validation on x86 where they frequently OOM.",
                     "See crbug.com/1444815.",
                 ],
-            ),
-            "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
-                reason = "Remove from bots where capacity is constrained.",
             ),
         },
     ),
@@ -3403,31 +3462,19 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
-            "gpu_dawn_telemetry_tests_fxc",
+            "gpu_dawn_webgpu_cts_fxc",
         ],
         mixins = [
             "win10_nvidia_gtx_1660_stable",
         ],
         per_test_modifications = {
-            "webgpu_blink_web_tests": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
-            "webgpu_blink_web_tests_with_backend_validation": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
             "webgpu_cts_fxc_with_validation_tests": targets.remove(
                 reason = [
                     "Disable testing with validation on x86 where they frequently OOM.",
                     "See crbug.com/1444815.",
                 ],
-            ),
-            "webgpu_swiftshader_blink_web_tests": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
-            "webgpu_swiftshader_blink_web_tests_with_backend_validation": targets.remove(
-                reason = "crbug.com/570690123",
             ),
         },
     ),
@@ -3464,7 +3511,10 @@ ci.thin_tester(
         run_tests_serially = True,
     ),
     targets = targets.bundle(
-        targets = [],
+        targets = [
+            "dawn_chromium_isolated_scripts_software",
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
+        ],
         mixins = [
             "gpu_win_gce_stable",
         ],
@@ -3528,9 +3578,6 @@ ci.thin_tester(
             # "webgpu_cts_shared_worker_tests": targets.remove(
             #     reason = "We only need coverage on one GPU per OS, so remove from lower capacity configs.",
             # ),
-            # "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
-            #     reason = "Remove from bots where capacity is constrained.",
-            # ),
         },
     ),
     targets_settings = targets.settings(
@@ -3572,7 +3619,7 @@ ci.thin_tester(
         # (NVIDIA)'.
         targets = [
             targets.bundle(
-                targets = "gpu_dawn_telemetry_tests_fxc",
+                targets = "gpu_dawn_webgpu_cts_fxc",
                 mixins = [
                     targets.mixin(
                         args = [
@@ -3584,7 +3631,7 @@ ci.thin_tester(
                 ],
             ),
             "gpu_dawn_integration_gtests_passthrough",
-            "gpu_dawn_isolated_scripts",
+            "gpu_dawn_isolated_scripts_hardware",
         ],
         mixins = [
             "limited_capacity_bot",
@@ -3636,11 +3683,14 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
-            "gpu_dawn_telemetry_tests_fxc",
+            "gpu_dawn_webgpu_cts_fxc",
         ],
         mixins = [
+            # TODO(crbug.com/581458341): Remove the limited capacity mixin if
+            # we ever manage to get the fleet usage under control.
+            "limited_capacity_bot",
             "win10_intel_uhd_630_stable",
         ],
         per_test_modifications = {
@@ -3649,9 +3699,6 @@ ci.thin_tester(
                     "Disable testing with validation on x86 where they frequently OOM.",
                     "See crbug.com/1444815.",
                 ],
-            ),
-            "webgpu_swiftshader_web_platform_cts_with_validation_tests": targets.remove(
-                reason = "Remove from bots where capacity is constrained.",
             ),
         },
     ),
@@ -3687,31 +3734,19 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "dawn_chromium_isolated_scripts",
+            "dawn_chromium_isolated_scripts_hardware",
             "gpu_common_gtests_passthrough",
-            "gpu_dawn_telemetry_tests_fxc",
+            "gpu_dawn_webgpu_cts_fxc",
         ],
         mixins = [
             "win10_nvidia_gtx_1660_stable",
         ],
         per_test_modifications = {
-            "webgpu_blink_web_tests": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
-            "webgpu_blink_web_tests_with_backend_validation": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
             "webgpu_cts_fxc_with_validation_tests": targets.remove(
                 reason = [
                     "Disable testing with validation on x86 where they frequently OOM.",
                     "See crbug.com/1444815.",
                 ],
-            ),
-            "webgpu_swiftshader_blink_web_tests": targets.remove(
-                reason = "crbug.com/570690123",
-            ),
-            "webgpu_swiftshader_blink_web_tests_with_backend_validation": targets.remove(
-                reason = "crbug.com/570690123",
             ),
         },
     ),
@@ -3746,7 +3781,10 @@ ci.thin_tester(
         run_tests_serially = True,
     ),
     targets = targets.bundle(
-        targets = [],
+        targets = [
+            "dawn_chromium_isolated_scripts_software",
+            "gpu_dawn_web_platform_webgpu_cts_force_swiftshader",
+        ],
         mixins = [
             "gpu_win_gce_stable",
         ],

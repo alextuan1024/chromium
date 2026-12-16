@@ -9,10 +9,13 @@
 #include <array>
 
 #include "base/check.h"
+#include "base/containers/span.h"
 #include "base/test/bind.h"
 #include "build/build_config.h"
+#include "build/buildflag.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/renderer/platform/fonts/buildflags.h"
 #include "third_party/blink/renderer/platform/fonts/custom_font_data.h"
 #include "third_party/blink/renderer/platform/fonts/font.h"
 #include "third_party/blink/renderer/platform/fonts/font_cache.h"
@@ -21,11 +24,16 @@
 #include "third_party/blink/renderer/platform/fonts/font_selector.h"
 #include "third_party/blink/renderer/platform/fonts/font_test_utilities.h"
 #include "third_party/blink/renderer/platform/fonts/font_variant_emoji.h"
+#include "third_party/blink/renderer/platform/fonts/opentype/font_settings.h"
+#include "third_party/blink/renderer/platform/fonts/resolved_font_features.h"
+#include "third_party/blink/renderer/platform/fonts/shaping/font_features.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/shape_result_run.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/shape_result_spacing.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/shape_result_test_info.h"
 #include "third_party/blink/renderer/platform/fonts/shaping/shape_result_view.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
+#include "third_party/blink/renderer/platform/heap/persistent.h"
+#include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/testing/font_test_base.h"
 #include "third_party/blink/renderer/platform/testing/font_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
@@ -33,7 +41,6 @@
 #include "third_party/blink/renderer/platform/text/text_break_iterator.h"
 #include "third_party/blink/renderer/platform/text/text_run.h"
 #include "third_party/blink/renderer/platform/web_test_support.h"
-#include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 
@@ -2469,14 +2476,24 @@ class FakeIftFont final : public CustomFontData {
     return extension_requests_;
   }
 
+  // The feature tags of each subset extension the shaper requested, in request
+  // order.
+  const Vector<Vector<FontFeatureTag>>& FeatureTagRequests() const {
+    return feature_tag_requests_;
+  }
+
   // The font data the shaper reports for runs shaped with this font. Set by
   // `HarfBuzzShaperIftTest::AddFont`.
   const SimpleFontData* FontData() const { return font_data_.Get(); }
   void SetFontData(const SimpleFontData* font_data) { font_data_ = font_data; }
 
   // CustomFontData:
-  bool IftRequireSubset(const StringView& text) const override {
+  bool IsIftFont() const override { return true; }
+  bool IftRequireSubset(
+      const StringView& text,
+      base::span<const FontFeatureTag> feature_tags) const override {
     extension_requests_.push_back(text.ToString());
+    feature_tag_requests_.emplace_back(feature_tags);
     return extension_succeeds_;
   }
 
@@ -2490,6 +2507,7 @@ class FakeIftFont final : public CustomFontData {
   // `IftRequireSubset` is const, but recording what it was asked for is the
   // whole point of this fake.
   mutable Vector<String> extension_requests_;
+  mutable Vector<Vector<FontFeatureTag>> feature_tag_requests_;
   Member<const SimpleFontData> font_data_;
 };
 
@@ -2498,13 +2516,14 @@ class IftTestFontSelector final : public FontSelector {
   SimpleFontData* AddFont(const FontDescription& font_description,
                           const AtomicString& family_name,
                           const String& font_path,
-                          CustomFontData* custom_font_data) {
+                          CustomFontData* custom_font_data,
+                          const ResolvedFontFeatures& resolved_features = {}) {
     std::optional<Vector<char>> data = test::ReadFromFile(font_path);
     CHECK(data);
-    scoped_refptr<SharedBuffer> buffer = SharedBuffer::Create(std::move(*data));
     String ots_parse_message;
     FontCustomPlatformData* custom_platform_data =
-        FontCustomPlatformData::Create(buffer.get(), ots_parse_message);
+        FontCustomPlatformData::Create(base::as_byte_span(*data),
+                                       ots_parse_message);
     CHECK(custom_platform_data) << ots_parse_message;
     FontSelectionCapabilities normal_capabilities(
         {kNormalWidthValue, kNormalWidthValue},
@@ -2516,7 +2535,7 @@ class IftTestFontSelector final : public FontSelector {
             font_description.AdjustedSpecifiedSize(), false, false, false,
             font_description.GetFontSelectionRequest(), normal_capabilities,
             font_description.FontOpticalSizing(),
-            font_description.TextRendering(), {},
+            font_description.TextRendering(), resolved_features,
             font_description.Orientation());
     auto* font_data =
         MakeGarbageCollected<SimpleFontData>(platform_data, custom_font_data);
@@ -2582,11 +2601,12 @@ class HarfBuzzShaperIftTest : public HarfBuzzShaperTest {
   // according to `extension_succeeds`.
   FakeIftFont& AddFont(const char* family_name,
                        const char* font_path,
-                       bool extension_succeeds) {
+                       bool extension_succeeds,
+                       const ResolvedFontFeatures& resolved_features = {}) {
     auto* font = MakeGarbageCollected<FakeIftFont>(extension_succeeds);
-    font->SetFontData(
-        selector_->AddFont(font_description, AtomicString(family_name),
-                           test::PlatformTestDataPath(font_path), font));
+    font->SetFontData(selector_->AddFont(
+        font_description, AtomicString(family_name),
+        test::PlatformTestDataPath(font_path), font, resolved_features));
     family_names_.push_back(AtomicString(family_name));
     return *font;
   }
@@ -2710,5 +2730,182 @@ TEST_F(HarfBuzzShaperIftTest, ShapesWithLastFontEvenWhenExtensionFails) {
               ElementsAre(unmappable_text_, unmappable_text_));
   EXPECT_THAT(GetRunFonts(result), ElementsAre(primary.FontData()));
 }
+
+TEST_F(HarfBuzzShaperIftTest, FeatureSettingsEnableDisableAndLastWins) {
+  ScopedIncrementalFontTransferForTest scoped_ift(true);
+  font_description.SetKerning(FontDescription::kNoneKerning);
+  scoped_refptr<FontFeatureSettings> settings = FontFeatureSettings::Create();
+  // Enable `ss01`, disable `smcp` via last-wins, re-enable `kern` via
+  // last-wins, and enable `salt` with non-boolean value 2.
+  settings->Append(FontFeature(AtomicString("ss01"), 1));
+  settings->Append(FontFeature(AtomicString("smcp"), 1));
+  settings->Append(FontFeature(AtomicString("smcp"), 0));
+  settings->Append(FontFeature(AtomicString("kern"), 1));
+  settings->Append(FontFeature(AtomicString("salt"), 2));
+  font_description.SetFeatureSettings(settings);
+
+  FakeIftFont& primary =
+      AddFont("PrimaryFont", kFontCoveringA, /*extension_succeeds=*/true);
+
+  Font* font = CreateFont();
+  HarfBuzzShaper shaper("a");
+  shaper.Shape(font, TextDirection::kLtr);
+
+  ASSERT_EQ(primary.FeatureTagRequests().size(), 1u);
+  const Vector<FontFeatureTag>& tags = primary.FeatureTagRequests()[0];
+  EXPECT_THAT(tags, testing::IsSupersetOf({
+                        FontFeatureTag('s', 's', '0', '1'),
+                        FontFeatureTag('k', 'e', 'r', 'n'),
+                        FontFeatureTag('s', 'a', 'l', 't'),
+                    }));
+  EXPECT_THAT(tags, testing::Not(
+                        testing::Contains(FontFeatureTag('s', 'm', 'c', 'p'))));
+}
+
+TEST_F(HarfBuzzShaperIftTest, RequestsHighLevelCssFontVariantFeatures) {
+  ScopedIncrementalFontTransferForTest scoped_ift(true);
+  FontDescription::VariantLigatures ligatures;
+  ligatures.discretionary = FontDescription::kEnabledLigaturesState;
+  ligatures.historical = FontDescription::kEnabledLigaturesState;
+  font_description.SetVariantLigatures(ligatures);
+  FontVariantNumeric numeric;
+  numeric.SetNumericFigure(FontVariantNumeric::kOldstyleNums);
+  numeric.SetNumericSpacing(FontVariantNumeric::kTabularNums);
+  numeric.SetNumericFraction(FontVariantNumeric::kDiagonalFractions);
+  numeric.SetOrdinal(FontVariantNumeric::kOrdinalOn);
+  numeric.SetSlashedZero(FontVariantNumeric::kSlashedZeroOn);
+  font_description.SetVariantNumeric(numeric);
+  FontVariantEastAsian east_asian;
+  east_asian.SetForm(FontVariantEastAsian::kJis04);
+  east_asian.SetWidth(FontVariantEastAsian::kFullWidth);
+  east_asian.SetRuby(true);
+  font_description.SetVariantEastAsian(east_asian);
+  font_description.SetVariantPosition(FontDescription::kSuperVariantPosition);
+  font_description.SetWidthVariant(FontWidthVariant::kHalf);
+
+  FakeIftFont& primary =
+      AddFont("PrimaryFont", kFontCoveringA, /*extension_succeeds=*/true);
+
+  Font* font = CreateFont();
+  HarfBuzzShaper shaper("a");
+  shaper.Shape(font, TextDirection::kLtr);
+
+  ASSERT_EQ(primary.FeatureTagRequests().size(), 1u);
+  EXPECT_THAT(primary.FeatureTagRequests()[0],
+              testing::IsSupersetOf({
+                  FontFeatureTag('d', 'l', 'i', 'g'),
+                  FontFeatureTag('h', 'l', 'i', 'g'),
+                  FontFeatureTag('o', 'n', 'u', 'm'),
+                  FontFeatureTag('t', 'n', 'u', 'm'),
+                  FontFeatureTag('f', 'r', 'a', 'c'),
+                  FontFeatureTag('o', 'r', 'd', 'n'),
+                  FontFeatureTag('z', 'e', 'r', 'o'),
+                  FontFeatureTag('j', 'p', '0', '4'),
+                  FontFeatureTag('f', 'w', 'i', 'd'),
+                  FontFeatureTag('r', 'u', 'b', 'y'),
+                  FontFeatureTag('s', 'u', 'p', 's'),
+                  FontFeatureTag('h', 'w', 'i', 'd'),
+              }));
+}
+
+TEST_F(HarfBuzzShaperIftTest, ResolvedFeaturesAndPrecedence) {
+  ScopedIncrementalFontTransferForTest scoped_ift(true);
+  // `ResolvedFeatures` has lower precedence than CSS `font-feature-settings`.
+  scoped_refptr<FontFeatureSettings> settings = FontFeatureSettings::Create();
+  settings->Append(FontFeature(AtomicString("ss02"), 0));
+  settings->Append(FontFeature(AtomicString("ss03"), 1));
+  font_description.SetFeatureSettings(settings);
+
+  ResolvedFontFeatures resolved = {
+      FontFeatureValue{{'s', 's', '0', '1'}, 1},
+      FontFeatureValue{{'s', 's', '0', '2'}, 1},
+      FontFeatureValue{{'s', 's', '0', '3'}, 0},
+  };
+  FakeIftFont& primary = AddFont("PrimaryFont", kFontCoveringA,
+                                 /*extension_succeeds=*/true, resolved);
+
+  Font* font = CreateFont();
+  HarfBuzzShaper shaper("a");
+  shaper.Shape(font, TextDirection::kLtr);
+
+  ASSERT_EQ(primary.FeatureTagRequests().size(), 1u);
+  const Vector<FontFeatureTag>& tags = primary.FeatureTagRequests()[0];
+  EXPECT_THAT(tags, testing::IsSupersetOf({
+                        FontFeatureTag('s', 's', '0', '1'),
+                        FontFeatureTag('s', 's', '0', '3'),
+                    }));
+  EXPECT_THAT(tags, testing::Not(
+                        testing::Contains(FontFeatureTag('s', 's', '0', '2'))));
+}
+
+#if BUILDFLAG(ENABLE_HARFRUST)
+TEST_F(HarfBuzzShaperTest, RuntimeSwitchBetweenHarfBuzzAndHarfRust) {
+  FontDescription::VariantLigatures ligatures;
+  ligatures.common = FontDescription::kEnabledLigaturesState;
+  ligatures.discretionary = FontDescription::kEnabledLigaturesState;
+
+  // Exercise HarfBuzzFace/HarfBuzzFontCache, PooledHarfBuzzBuffer, and
+  // LayoutLocale language handles across runtime toggles.
+  Persistent<Font> megalopolis = blink::test::CreateTestFont(
+      AtomicString("MEgalopolis"),
+      blink::test::PlatformTestDataPath(
+          "third_party/MEgalopolis/MEgalopolisExtra.woff"),
+      16, &ligatures, FontVariantEmoji::kNormal, [](FontDescription* desc) {
+        desc->SetLocale(LayoutLocale::Get(AtomicString("en-US")));
+      });
+
+  FontDescription ja_desc = font_description;
+  ja_desc.SetLocale(LayoutLocale::Get(AtomicString("ja")));
+  Persistent<Font> locale_font = MakeGarbageCollected<Font>(ja_desc);
+
+  String text(u"ffi RADDAYoVaDD");
+  HarfBuzzShaper shaper(text);
+
+  Vector<ShapeResultTestGlyphInfo> hb_glyphs;
+  float hb_width = 0;
+  Vector<wtf_size_t> hb_safe_breaks;
+  {
+    ScopedHarfRustShapingForTest scoped_off(false);
+    const ShapeResult* hb_result =
+        shaper.Shape(megalopolis.Get(), TextDirection::kLtr);
+    hb_width = hb_result->Width();
+    ComputeGlyphResults(*hb_result, &hb_glyphs);
+    for (wtf_size_t i = 0; i <= text.length(); ++i) {
+      hb_safe_breaks.push_back(hb_result->NextSafeToBreakOffset(i));
+    }
+    // Also exercise locale language lookup under HarfBuzz.
+    EXPECT_TRUE(shaper.Shape(locale_font.Get(), TextDirection::kLtr));
+  }
+
+  {
+    ScopedHarfRustShapingForTest scoped_on(true);
+    const ShapeResult* hr_result =
+        shaper.Shape(megalopolis.Get(), TextDirection::kLtr);
+    EXPECT_FLOAT_EQ(hb_width, hr_result->Width());
+
+    Vector<ShapeResultTestGlyphInfo> hr_glyphs;
+    ComputeGlyphResults(*hr_result, &hr_glyphs);
+    ASSERT_EQ(hb_glyphs.size(), hr_glyphs.size());
+    EXPECT_TRUE(
+        CompareResultGlyphs(hr_glyphs, hb_glyphs, 0u, hb_glyphs.size()));
+
+    for (wtf_size_t i = 0; i <= text.length(); ++i) {
+      EXPECT_EQ(hb_safe_breaks[i], hr_result->NextSafeToBreakOffset(i)) << i;
+    }
+    // Exercise the same LayoutLocale instance under HarfRust.
+    EXPECT_TRUE(shaper.Shape(locale_font.Get(), TextDirection::kLtr));
+  }
+
+  // Toggle back to HarfBuzz and force Oilpan GC while HarfRustShaping is false
+  // to verify HarfRust handles cached during the inner scope are destroyed
+  // with the matching backend destructor.
+  {
+    ScopedHarfRustShapingForTest scoped_off(false);
+    megalopolis.Clear();
+    ThreadState::Current()->CollectAllGarbageForTesting();
+    EXPECT_TRUE(shaper.Shape(locale_font.Get(), TextDirection::kLtr));
+  }
+}
+#endif  // BUILDFLAG(ENABLE_HARFRUST)
 
 }  // namespace blink

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <memory>
 #include <string>
 
 #include "base/command_line.h"
@@ -21,6 +22,8 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "net/http/http_status_code.h"
+#include "net/test/embedded_test_server/controllable_http_response.h"
 #include "third_party/blink/public/common/switches.h"
 #include "ui/gl/gl_switches.h"
 
@@ -32,6 +35,7 @@ using content::WebContents;
 const char kCapturingPage[] = "/webrtc/conditional_focus_capturing_page.html";
 // Captured page.
 const char kCapturedPage[] = "/webrtc/conditional_focus_captured_page.html";
+const char kHangUrl[] = "/webrtc/hang";
 
 // The tab to be captured is detected using this string, which is hard-coded
 // in the HTML file.
@@ -69,20 +73,30 @@ class ConditionalFocusInteractiveUiTest : public WebRtcTestBase {
   void SetUpInProcessBrowserTestFixture() override {
     WebRtcTestBase::SetUpInProcessBrowserTestFixture();
     DetectErrorsInJavaScript();
-    ASSERT_TRUE(embedded_test_server()->Start());
   }
 
   void SetUpOnMainThread() override {
     WebRtcTestBase::SetUpOnMainThread();
+    hang_response_ =
+        std::make_unique<net::test_server::ControllableHttpResponse>(
+            embedded_test_server(), kHangUrl);
+    ASSERT_TRUE(embedded_test_server()->Start());
     ASSERT_TRUE(ui_test_utils::BringBrowserWindowToFront(browser()));
 
     base::RunLoop run_loop;
     content::GetIOThreadTaskRunner({})->PostTaskAndReply(
         FROM_HERE, base::BindOnce([]() {
-          content::SetConditionalFocusWindowForTesting(base::Seconds(5));
+          content::SetConditionalFocusWindowForTesting(base::Hours(1));
         }),
         run_loop.QuitClosure());
     run_loop.Run();
+  }
+
+  void TearDownOnMainThread() override {
+    if (capture_blocked_) {
+      UnblockCapture();
+    }
+    WebRtcTestBase::TearDownOnMainThread();
   }
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
@@ -90,11 +104,17 @@ class ConditionalFocusInteractiveUiTest : public WebRtcTestBase {
         switches::kEnableExperimentalWebPlatformFeatures);
     command_line->AppendSwitchASCII(
         switches::kAutoSelectTabCaptureSourceByTitle, kCapturedPageTitle);
-    // MSan and GL do not get along so avoid using the GPU with MSan.
+#if defined(MEMORY_SANITIZER) && !BUILDFLAG(IS_CHROMEOS)
+    // Force software rendering to avoid SwiftShader stalling tab capture
+    // startup past the capture start timeout on slow MSan bots.
+    // ChromeOS is excluded as it requires GPU acceleration even under MSan.
+    command_line->AppendSwitch(switches::kDisableGpu);
+#else
     // TODO(crbug.com/40260482): Remove this after fixing feature
     // detection in 0c tab capture path as it'll no longer be needed.
-#if !BUILDFLAG(IS_CHROMEOS) && !defined(MEMORY_SANITIZER)
+#if !BUILDFLAG(IS_CHROMEOS)
     command_line->AppendSwitch(switches::kUseGpuInTests);
+#endif
 #endif
   }
 
@@ -127,45 +147,35 @@ class ConditionalFocusInteractiveUiTest : public WebRtcTestBase {
   // Performs the following actions, in order:
   // 1. Calls navigator.mediaDevices.getDisplayMedia(). The test fixture
   //    is set to simulate the user selecting |captured_tab_|. Expects success.
-  // 2. getDisplayMedia() returns a Promise<MediaStream> which resolves in
-  //    a microtask. We hold up the main thread for |busy_wait_ms| so as to
-  //    simulate either (a) an application which performs some non-trivial
-  //    computation on that task, (b) intentional delay by the app or
-  //    (c) random CPU delays.
-  // 3. Avoids calling setFocusBehavior() or does so with the appropriate
+  // 2. Avoids calling setFocusBehavior() or does so with the appropriate
   //    value, depending on |focus_enum_value|.
   // If !on_correct_microtask, calling setFocusBehavior() is done
   // from a task that is scheduled to be executed later.
-  void Capture(int busy_wait_ms,
-               FocusEnumValue focus_enum_value,
+  void Capture(FocusEnumValue focus_enum_value,
                bool on_correct_microtask = true,
                const std::string& expected_result = "capture-success") {
     EXPECT_EQ(content::EvalJs(
                   capturing_tab_->GetPrimaryMainFrame(),
-                  base::StringPrintf("captureOtherTab(%d, '%s', %s);",
-                                     busy_wait_ms, ToString(focus_enum_value),
+                  base::StringPrintf("captureOtherTab('%s', %s);",
+                                     ToString(focus_enum_value),
                                      base::ToString(on_correct_microtask))),
               expected_result);
   }
 
-  void Wait(base::TimeDelta timeout) {
-    base::RunLoop run_loop;
-    base::OneShotTimer timer;
-    timer.Start(FROM_HERE, timeout, run_loop.QuitClosure());
-    run_loop.Run();
-    timer.Stop();
+  void StartBlockingCapture(FocusEnumValue focus_enum_value) {
+    content::ExecuteScriptAsync(
+        capturing_tab_->GetPrimaryMainFrame(),
+        base::StringPrintf("captureOtherTabBlocking('%s', '%s');", kHangUrl,
+                           ToString(focus_enum_value)));
+    hang_response_->WaitForRequest();
+    capture_blocked_ = true;
   }
 
-  // Repeatedly polls until a focus-switch to the captured tab is detected.
-  // If a switch is detected within 10s, returns true; otherwise, returns false.
-  bool WaitForFocusSwitchToCapturedTab() {
-    for (int i = 0; i < 20; ++i) {
-      if (ActiveTab() == Tab::kCapturedTab) {
-        return true;
-      }
-      Wait(base::Milliseconds(500));
-    }
-    return (ActiveTab() == Tab::kCapturedTab);
+  void UnblockCapture() {
+    CHECK(capture_blocked_);
+    capture_blocked_ = false;
+    hang_response_->Send(net::HTTP_OK, "text/plain", "ok");
+    hang_response_->Done();
   }
 
   void CallFocusAndExpectError(const std::string& expected_error) {
@@ -190,36 +200,26 @@ class ConditionalFocusInteractiveUiTest : public WebRtcTestBase {
  protected:
   raw_ptr<WebContents, AcrossTasksDanglingUntriaged> captured_tab_ = nullptr;
   raw_ptr<WebContents, AcrossTasksDanglingUntriaged> capturing_tab_ = nullptr;
+  std::unique_ptr<net::test_server::ControllableHttpResponse> hang_response_;
+  bool capture_blocked_ = false;
 };
 
-// Flaky on Win bots and on linux release bots http://crbug.com/40203510
-#if BUILDFLAG(IS_WIN) || (BUILDFLAG(IS_LINUX) && defined(NDEBUG))
-#define MAYBE_CapturedTabFocusedIfNoExplicitCallToFocus \
-  DISABLED_CapturedTabFocusedIfNoExplicitCallToFocus
-#else
-#define MAYBE_CapturedTabFocusedIfNoExplicitCallToFocus \
-  CapturedTabFocusedIfNoExplicitCallToFocus
-#endif
 IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
-                       MAYBE_CapturedTabFocusedIfNoExplicitCallToFocus) {
+                       CapturedTabFocusedIfNoExplicitCallToFocus) {
   SetUpTestTabs();
-  Capture(0, FocusEnumValue::kNoValue);
-  EXPECT_TRUE(WaitForFocusSwitchToCapturedTab());
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  Capture(FocusEnumValue::kNoValue);
+  focus_waiter.Wait();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }
 
-// Flaky on Win bots and on linux release bots http://crbug.com/40203510
-#if BUILDFLAG(IS_WIN) || (BUILDFLAG(IS_LINUX) && defined(NDEBUG))
-#define MAYBE_CapturedTabFocusedIfExplicitlyCallingFocus \
-  DISABLED_CapturedTabFocusedIfExplicitlyCallingFocus
-#else
-#define MAYBE_CapturedTabFocusedIfExplicitlyCallingFocus \
-  CapturedTabFocusedIfExplicitlyCallingFocus
-#endif
 IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
-                       MAYBE_CapturedTabFocusedIfExplicitlyCallingFocus) {
+                       CapturedTabFocusedIfExplicitlyCallingFocus) {
   SetUpTestTabs();
-  Capture(0, FocusEnumValue::kFocusCapturedSurface);
-  EXPECT_TRUE(WaitForFocusSwitchToCapturedTab());
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  Capture(FocusEnumValue::kFocusCapturedSurface);
+  focus_waiter.Wait();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }
 
 // This class only uses the values of FocusEnumValue that lead to the capturing
@@ -248,62 +248,41 @@ IN_PROC_BROWSER_TEST_P(
     ConditionalFocusInteractiveUiTestWithFocusCapturingApplication,
     CapturedTabNotFocusedIfExplicitlyCallingNoFocus) {
   SetUpTestTabs();
-  Capture(0, focus_behavior_);
-  // Whereas calls to Wait() in previous tests served to minimize flakiness,
-  // this one is to prove no false-positives. Namely, we allow enough time
-  // for the focus-change, yet it does not occur.
-  Wait(base::Seconds(10));
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  Capture(focus_behavior_);
+  focus_waiter.Wait();
+  content::FireConditionalFocusTimersForTesting();
   EXPECT_EQ(ActiveTab(), Tab::kCapturingTab);
 }
 
-// TODO(crbug.com/40913269): Flaky on a TSan and MSan bot.
-#if BUILDFLAG(IS_LINUX) && \
-    (defined(THREAD_SANITIZER) || defined(MEMORY_SANITIZER))
-#define MAYBE_CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus \
-  DISABLED_CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus
-#else
-#define MAYBE_CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus \
-  CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus
-#endif
 IN_PROC_BROWSER_TEST_P(
     ConditionalFocusInteractiveUiTestWithFocusCapturingApplication,
-    MAYBE_CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus) {
+    CapturedTabFocusedIfAppWaitsTooLongBeforeCallingFocus) {
   SetUpTestTabs();
-  Capture(15000, focus_behavior_);
-  EXPECT_TRUE(WaitForFocusSwitchToCapturedTab());
+  StartBlockingCapture(focus_behavior_);
+  content::FireConditionalFocusTimersForTesting();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  UnblockCapture();
+  focus_waiter.Wait();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }
 
 // This ensures that we don't have to wait for the entire duration of the
 // conditional focus window before focus occurs. Rather, that is just the
 // hard-limit that is employed in case the application attempts abuse by
 // blocking the main thread for too long.
-//
-// TODO(crbug.com/40913269): Flaky on Linux MSan.
-#if BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-#define MAYBE_FocusTriggeredByMicrotask DISABLED_FocusTriggeredByMicrotask
-#else
-#define MAYBE_FocusTriggeredByMicrotask FocusTriggeredByMicrotask
-#endif
 IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
-                       MAYBE_FocusTriggeredByMicrotask) {
+                       FocusTriggeredByMicrotask) {
   SetUpTestTabs();
-  Capture(0, FocusEnumValue::kNoValue);
-  // Recall that the test fixture set the conditional focus window to 5s.
-  Wait(base::Seconds(2));
-  // Focus-change occurs before 5s elapse.
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  Capture(FocusEnumValue::kNoValue);
+  focus_waiter.Wait();
   EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }
 
-// TODO(crbug.com/40913269): Flaky on Linux MSan.
-#if BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-#define MAYBE_UserFocusChangeSuppressesFocusDecision \
-  DISABLED_UserFocusChangeSuppressesFocusDecision
-#else
-#define MAYBE_UserFocusChangeSuppressesFocusDecision \
-  UserFocusChangeSuppressesFocusDecision
-#endif
 IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
-                       MAYBE_UserFocusChangeSuppressesFocusDecision) {
+                       UserFocusChangeSuppressesFocusDecision) {
   SetUpTestTabs();
 
   // Recall that tab 0 is neither the capturing nor captured tab,
@@ -311,32 +290,24 @@ IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
   ASSERT_NE(browser()->tab_strip_model()->GetWebContentsAt(0), captured_tab_);
   ASSERT_NE(browser()->tab_strip_model()->GetWebContentsAt(0), capturing_tab_);
 
-  // Start capturing, but give some time for a manual focus-switch by the user.
-  Capture(2500, FocusEnumValue::kFocusCapturedSurface);
+  StartBlockingCapture(FocusEnumValue::kFocusCapturedSurface);
 
   // Simulated manual user change of active tab.
   browser()->tab_strip_model()->ActivateTabAt(0);
 
-  // No additional focus-change - user activity has suppressed that.
-  Wait(base::Milliseconds(7500));
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
+  UnblockCapture();
+  focus_waiter.Wait();
+  content::FireConditionalFocusTimersForTesting();
   EXPECT_EQ(browser()->tab_strip_model()->GetActiveWebContents(),
             browser()->tab_strip_model()->GetWebContentsAt(0));
 }
 
-// TODO(crbug.com/40913269): Flaky on Linux MSan.
-#if BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-#define MAYBE_ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes \
-  DISABLED_ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes
-#else
-#define MAYBE_ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes \
-  ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes
-#endif
-IN_PROC_BROWSER_TEST_F(
-    ConditionalFocusInteractiveUiTest,
-    MAYBE_ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes) {
+IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
+                       ExceptionRaisedIfFocusCalledAfterMicrotaskExecutes) {
   // Setup.
   SetUpTestTabs();
-  Capture(0, FocusEnumValue::kFocusCapturedSurface,
+  Capture(FocusEnumValue::kFocusCapturedSurface,
           /*on_correct_microtask=*/false,
           /*expected_result=*/
           "InvalidStateError: Failed to execute 'setFocusBehavior' on "
@@ -344,39 +315,24 @@ IN_PROC_BROWSER_TEST_F(
           "is closed.");
 }
 
-// TODO(crbug.com/40913269): Flaky on Linux MSan.
-#if BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-#define MAYBE_FocusBeforeCapture DISABLED_FocusBeforeCapture
-#else
-#define MAYBE_FocusBeforeCapture FocusBeforeCapture
-#endif
-IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest,
-                       MAYBE_FocusBeforeCapture) {
+IN_PROC_BROWSER_TEST_F(ConditionalFocusInteractiveUiTest, FocusBeforeCapture) {
   // Setup.
   SetUpTestTabs();
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
   CallSetFocusBehaviorBeforeCapture(FocusEnumValue::kFocusCapturedSurface);
-  EXPECT_TRUE(WaitForFocusSwitchToCapturedTab());
+  focus_waiter.Wait();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }
 
-// TODO(crbug.com/40913269): Flaky on TSan, MSan, and mac bots.
-// TODO(crbug.com/570576679): Flaky on Linux ChromiumOS MSan bots.
-#if (BUILDFLAG(IS_LINUX) &&                                       \
-     (defined(THREAD_SANITIZER) || defined(MEMORY_SANITIZER))) || \
-    (BUILDFLAG(IS_CHROMEOS) && defined(MEMORY_SANITIZER)) || BUILDFLAG(IS_MAC)
-#define MAYBE_NoFocusBeforeCapture DISABLED_NoFocusBeforeCapture
-#else
-#define MAYBE_NoFocusBeforeCapture NoFocusBeforeCapture
-#endif
 IN_PROC_BROWSER_TEST_P(
     ConditionalFocusInteractiveUiTestWithFocusCapturingApplication,
-    MAYBE_NoFocusBeforeCapture) {
+    NoFocusBeforeCapture) {
   // Setup.
   SetUpTestTabs();
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
   CallSetFocusBehaviorBeforeCapture(focus_behavior_);
-  // Whereas calls to Wait() in previous tests served to minimize flakiness,
-  // this one is to prove no false-positives. Namely, we allow enough time
-  // for the focus-change, yet it does not occur.
-  Wait(base::Seconds(10));
+  focus_waiter.Wait();
+  content::FireConditionalFocusTimersForTesting();
   EXPECT_EQ(ActiveTab(), Tab::kCapturingTab);
 }
 
@@ -385,30 +341,22 @@ IN_PROC_BROWSER_TEST_P(
     NoFocusAfterCaptureOverrideFocusBeforeCapture) {
   // Setup.
   SetUpTestTabs();
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
   CallSetFocusBehaviorBeforeCapture(FocusEnumValue::kFocusCapturedSurface,
                                     focus_behavior_);
-  // Whereas calls to Wait() in previous tests served to minimize flakiness,
-  // this one is to prove no false-positives. Namely, we allow enough time
-  // for the focus-change, yet it does not occur.
-  Wait(base::Seconds(10));
+  focus_waiter.Wait();
+  content::FireConditionalFocusTimersForTesting();
   EXPECT_EQ(ActiveTab(), Tab::kCapturingTab);
 }
 
-// TODO(crbug.com/40913269): Flaky on a TSan and MSan bot.
-#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && \
-    (defined(THREAD_SANITIZER) || defined(MEMORY_SANITIZER))
-#define MAYBE_FocusAfterCaptureOverrideNoFocusBeforeCapture \
-  DISABLED_FocusAfterCaptureOverrideNoFocusBeforeCapture
-#else
-#define MAYBE_FocusAfterCaptureOverrideNoFocusBeforeCapture \
-  FocusAfterCaptureOverrideNoFocusBeforeCapture
-#endif
 IN_PROC_BROWSER_TEST_P(
     ConditionalFocusInteractiveUiTestWithFocusCapturingApplication,
-    MAYBE_FocusAfterCaptureOverrideNoFocusBeforeCapture) {
+    FocusAfterCaptureOverrideNoFocusBeforeCapture) {
   // Setup.
   SetUpTestTabs();
+  content::MediaConditionalFocusDecisionWaiter focus_waiter;
   CallSetFocusBehaviorBeforeCapture(focus_behavior_,
                                     FocusEnumValue::kFocusCapturedSurface);
-  EXPECT_TRUE(WaitForFocusSwitchToCapturedTab());
+  focus_waiter.Wait();
+  EXPECT_EQ(ActiveTab(), Tab::kCapturedTab);
 }

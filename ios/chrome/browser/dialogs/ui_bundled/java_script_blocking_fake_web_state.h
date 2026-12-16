@@ -5,13 +5,11 @@
 #ifndef IOS_CHROME_BROWSER_DIALOGS_UI_BUNDLED_JAVA_SCRIPT_BLOCKING_FAKE_WEB_STATE_H_
 #define IOS_CHROME_BROWSER_DIALOGS_UI_BUNDLED_JAVA_SCRIPT_BLOCKING_FAKE_WEB_STATE_H_
 
-#import <memory>
-
 #import "base/memory/raw_ptr.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
+#import "ui/base/page_transition_types.h"
 
 namespace web {
-class NavigationItem;
 class FakeNavigationManager;
 }  // namespace web
 
@@ -21,15 +19,27 @@ class JavaScriptBlockingFakeWebState : public web::FakeWebState {
   JavaScriptBlockingFakeWebState();
   ~JavaScriptBlockingFakeWebState() override;
 
-  // Simulates a navigation by sending a WebStateObserver callback.
-  void SimulateNavigationStarted(bool renderer_initiated,
-                                 bool same_document,
-                                 ui::PageTransition transition,
-                                 bool change_last_committed_item);
+  // Simulates a committed navigation finishing by sending
+  // `DidFinishNavigation()`. If `change_last_committed_item` is true, commits a
+  // new `NavigationItem` before sending the callback.
+  void SimulateCommittedNavigation(bool renderer_initiated,
+                                   bool same_document,
+                                   ui::PageTransition transition,
+                                   bool change_last_committed_item);
+
+  // Simulates an uncommitted navigation finishing by sending
+  // `DidFinishNavigation()` with `HasCommitted() == false`.
+  void SimulateUncommittedNavigation(bool renderer_initiated,
+                                     bool same_document,
+                                     ui::PageTransition transition);
 
  private:
+  void FinishNavigation(bool renderer_initiated,
+                        bool same_document,
+                        ui::PageTransition transition,
+                        bool has_committed);
+
   raw_ptr<web::FakeNavigationManager> manager_ = nullptr;
-  std::unique_ptr<web::NavigationItem> last_committed_item_;
 };
 
 #endif  // IOS_CHROME_BROWSER_DIALOGS_UI_BUNDLED_JAVA_SCRIPT_BLOCKING_FAKE_WEB_STATE_H_

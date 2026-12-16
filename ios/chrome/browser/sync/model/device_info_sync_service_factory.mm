@@ -8,7 +8,6 @@
 #import <utility>
 
 #import "base/check.h"
-#import "base/containers/flat_set.h"
 #import "base/feature_list.h"
 #import "base/features.h"
 #import "base/functional/bind.h"
@@ -30,7 +29,6 @@
 #import "components/sync_device_info/device_info_sync_service_impl.h"
 #import "components/sync_device_info/local_device_info_provider_impl.h"
 #import "google_apis/gaia/gaia_id.h"
-#import "ios/chrome/browser/intelligence/bwg/utils/gemini_prefs.h"
 #import "ios/chrome/browser/personal_context/model/ios_personal_context_eligibility_service_factory.h"
 #import "ios/chrome/browser/push_notification/model/push_notification_client_id.h"
 #import "ios/chrome/browser/push_notification/model/push_notification_service.h"
@@ -139,7 +137,13 @@ class DeviceInfoSyncClient : public syncer::DeviceInfoSyncClient {
 
   // syncer::DeviceInfoSyncClient:
   bool GetDesktopToIOSPromoReceivingEnabled() const override {
-    return MobilePromoOnDesktopEnabled();
+    // The legacy boolean only represents the original promos (ESB and
+    // Autofill/Passwords, or kAllPromos) for backwards compatibility with
+    // older Desktop clients.
+    return GetDesktopToIOSPromoReceivingTypes().HasAny(
+        {MobilePromoOnDesktopPromoType::kAllPromos,
+         MobilePromoOnDesktopPromoType::kAutofillPromo,
+         MobilePromoOnDesktopPromoType::kESBPromo});
   }
 
   // syncer::DeviceInfoSyncClient:
@@ -160,33 +164,14 @@ class DeviceInfoSyncClient : public syncer::DeviceInfoSyncClient {
   }
 
   // syncer::DeviceInfoSyncClient:
-  syncer::DeviceInfo::GlicExperimentalTriggeringState
-  GetGlicExperimentalTriggeringState() const override {
-    return syncer::DeviceInfo::GlicExperimentalTriggeringState::kUnavailable;
-  }
-
-  // syncer::DeviceInfoSyncClient:
-  std::optional<int> GetGlicExperimentalTriggeringVersion() const override {
-    return std::nullopt;
-  }
-
-  // syncer::DeviceInfoSyncClient:
-  base::flat_set<std::string> GetGlicExperimentalTriggeringCapabilities()
-      const override {
-    return {};
+  syncer::DeviceInfo::GlicExperimentalTriggeringInfo::StatusOrInfo
+  GetGlicExperimentalTriggeringInfo() const override {
+    return syncer::DeviceInfo::GlicExperimentalTriggeringInfo();
   }
 
   // syncer::DeviceInfoSyncClient:
   syncer::DeviceInfo::PersonalContextInfo::StatusOrInfo
   GetLocalPersonalContextInfo() const override {
-    // `PersonalContextEligibilityServiceImpl` in `//components/` only checks
-    // `kGlicCompletedFre` on non-iOS platforms (`!BUILDFLAG(IS_IOS)`). On iOS,
-    // Gemini consent is tracked via `prefs::kIOSBwgConsent` in `//ios/`, so it
-    // must be checked explicitly here before sharing local personal context
-    // encryption keys.
-    if (!gemini::DidUserConsentToGemini(prefs_)) {
-      return syncer::DeviceInfo::PersonalContextInfo::NotEligible();
-    }
     return personal_context::PersonalContextKeyManager::
         GetLocalPersonalContextInfo(prefs_,
                                     personal_context_eligibility_service_);

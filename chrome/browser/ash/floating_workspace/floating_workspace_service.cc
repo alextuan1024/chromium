@@ -36,7 +36,6 @@
 #include "chrome/browser/ash/floating_workspace/floating_workspace_util.h"
 #include "chrome/browser/ash/login/session/user_session_manager.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/ash/desks/desks_client.h"
 #include "chrome/browser/ui/ash/multi_user/multi_user_util.h"
 #include "chrome/browser/ui/webui/ash/floating_workspace/floating_workspace_dialog.h"
@@ -327,7 +326,7 @@ void FloatingWorkspaceService::UpdateUiStateIfNeeded() {
 }
 
 void FloatingWorkspaceService::SuspendImminent(
-    power_manager::SuspendImminent::Reason reason) {
+    power_manager::SuspendImminent_Reason reason) {
   timestamp_before_suspend_ = base::Time::Now();
 }
 

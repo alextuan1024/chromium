@@ -13,9 +13,9 @@ import static org.chromium.components.data_sharing.SharedGroupTestHelper.GROUP_M
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.components.tab_group_sync.LocalTabGroupId;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.url.JUnitTestGURLs;
 
 /** Unit tests for {@link MessageUtils}. */
@@ -23,7 +23,7 @@ import org.chromium.url.JUnitTestGURLs;
 public class MessageUtilsUnitTest {
     private static final String MESSAGE_ID = "Message ID";
     private static final int TAB_ID = 1;
-    private static final Token TAB_GROUP_ID = new Token(1L, 2L);
+    private static final TabGroupId TAB_GROUP_ID = TabGroupId.generateNew();
     private static final String TAB_GROUP_TITLE = "Group Title";
     private static final String TAB_GROUP_SYNC_ID = "Group Sync ID";
 

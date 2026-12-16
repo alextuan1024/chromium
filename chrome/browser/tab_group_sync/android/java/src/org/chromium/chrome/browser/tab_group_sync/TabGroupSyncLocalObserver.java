@@ -9,7 +9,6 @@ import static org.chromium.build.NullUtil.assertNonNull;
 import android.util.Pair;
 
 import org.chromium.base.Log;
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -87,6 +86,11 @@ public final class TabGroupSyncLocalObserver {
     public void destroy() {
         mTabModel.removeTabGroupObserver(mTabGroupObserver);
         mTabModel.removeObserver(mTabModelObserver);
+    }
+
+    /** Returns whether local tab group observation is enabled. */
+    public boolean isObserving() {
+        return mIsObserving;
     }
 
     /**
@@ -191,14 +195,15 @@ public final class TabGroupSyncLocalObserver {
     private TabGroupObserver createTabGroupObserver() {
         return new TabGroupObserver() {
             @Override
-            public void didChangeTabGroupColor(Token tabGroupId, @TabGroupColorId int newColor) {
+            public void didChangeTabGroupColor(
+                    TabGroupId tabGroupId, @TabGroupColorId int newColor) {
                 if (!mIsObserving) return;
                 LogUtils.log(TAG, "didChangeTabGroupColor, tabGroupId = " + tabGroupId);
                 updateVisualData(tabGroupId);
             }
 
             @Override
-            public void didChangeTabGroupTitle(Token tabGroupId, String newTitle) {
+            public void didChangeTabGroupTitle(TabGroupId tabGroupId, String newTitle) {
                 if (!mIsObserving) return;
                 LogUtils.log(TAG, "didChangeTabGroupTitle, tabGroupId = " + tabGroupId);
                 updateVisualData(tabGroupId);
@@ -247,8 +252,7 @@ public final class TabGroupSyncLocalObserver {
                                 Locale.getDefault(),
                                 "movedTab positionInGroup %d out of %d",
                                 positionInGroup,
-                                mTabModel.getTabCountForGroup(
-                                        TabGroupId.fromRawToken(localTabGroupId.tabGroupId))));
+                                mTabModel.getTabCountForGroup(localTabGroupId.tabGroupId)));
                 mRemoteTabGroupMutationHelper.moveTab(
                         localTabGroupId, movedTab.getId(), positionInGroup);
             }
@@ -265,7 +269,7 @@ public final class TabGroupSyncLocalObserver {
             }
 
             @Override
-            public void onTabGroupCreated(Token tabGroupId) {
+            public void onTabGroupCreated(TabGroupId tabGroupId) {
                 if (!mIsObserving) return;
                 LogUtils.log(TAG, "onTabGroupCreated");
                 LocalTabGroupId localTabGroupId = new LocalTabGroupId(tabGroupId);
@@ -275,7 +279,7 @@ public final class TabGroupSyncLocalObserver {
             }
 
             @Override
-            public void willCloseTabGroup(Token tabGroupId, boolean isHiding) {
+            public void willCloseTabGroup(TabGroupId tabGroupId, boolean isHiding) {
                 if (!mIsObserving) return;
                 String builder =
                         "willCloseTabGroup, tabGroupId = "
@@ -290,7 +294,7 @@ public final class TabGroupSyncLocalObserver {
 
             @Override
             public void didRemoveTabGroup(
-                    Token oldTabGroupId, @DidRemoveTabGroupReason int removalReason) {
+                    TabGroupId oldTabGroupId, @DidRemoveTabGroupReason int removalReason) {
                 if (!mIsObserving) return;
                 LogUtils.log(TAG, "didRemoveTabGroup, oldTabGroupId = " + oldTabGroupId);
                 LocalTabGroupId localTabGroupId = new LocalTabGroupId(oldTabGroupId);
@@ -302,10 +306,10 @@ public final class TabGroupSyncLocalObserver {
         };
     }
 
-    private void updateVisualData(Token tabGroupId) {
+    private void updateVisualData(TabGroupId tabGroupId) {
         // During group creation from sync, we set the title and color before the group is actually
         // created.
-        if (!mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(tabGroupId))) return;
+        if (!mTabModel.containsTabGroup(tabGroupId)) return;
         mRemoteTabGroupMutationHelper.updateVisualData(new LocalTabGroupId(tabGroupId));
     }
 

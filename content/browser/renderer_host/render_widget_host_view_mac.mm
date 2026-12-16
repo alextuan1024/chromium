@@ -14,7 +14,6 @@
 #include <utility>
 
 #include "base/apple/foundation_util.h"
-#include "base/apple/owned_objc.h"
 #include "base/apple/scoped_cftyperef.h"
 #include "base/auto_reset.h"
 #include "base/command_line.h"
@@ -88,6 +87,7 @@
 #include "ui/events/gesture_detection/gesture_provider_config_helper.h"
 #include "ui/events/keycodes/dom/dom_code.h"
 #include "ui/events/keycodes/dom/dom_keyboard_layout_map.h"
+#include "ui/gfx/apple/owned_objc.h"
 #include "ui/gfx/geometry/dip_util.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/transform.h"
@@ -564,7 +564,11 @@ void RenderWidgetHostViewMac::Hide() {
   is_visible_ = false;
   ns_view_->SetVisible(is_visible_);
   browser_compositor_->SetViewVisible(is_visible_);
+  auto weak_this = weak_factory_.GetWeakPtr();
   WasOccluded();
+  if (!weak_this) {
+    return;
+  }
 
   if (base::FeatureList::IsEnabled(::features::kHideDelegatedFrameHostMac)) {
     browser_compositor_->GetDelegatedFrameHost()->WasHidden(
@@ -631,7 +635,11 @@ void RenderWidgetHostViewMac::WasOccluded() {
     return;
   }
 
+  auto weak_this = weak_factory_.GetWeakPtr();
   host()->WasHidden();
+  if (!weak_this) {
+    return;
+  }
   browser_compositor_->SetRenderWidgetHostIsHidden(true);
 
   // Headless mode forces focus change propagation inside Focus(), since there
@@ -897,8 +905,11 @@ void RenderWidgetHostViewMac::OnTextSelectionChanged(
   if (!selection)
     return;
 
-  ns_view_->SetTextSelection(selection->text(), selection->offset(),
-                             selection->range());
+  // Omit masked password text so AppKit and app shims never receive it,
+  // while keeping the offset and range intact.
+  ns_view_->SetTextSelection(
+      selection->is_masked() ? std::u16string() : selection->text(),
+      selection->offset(), selection->range());
 }
 
 void RenderWidgetHostViewMac::OnGestureEvent(
@@ -993,6 +1004,9 @@ void RenderWidgetHostViewMac::ShutdownAndDisconnect() {
   }
 
   // Destroy the local and remote bridges to the NSView.
+  if (cursor_manager_) {
+    cursor_manager_->ViewBeingDestroyed(this);
+  }
   ns_view_ = nullptr;
   in_process_ns_view_bridge_.reset();
   remote_ns_view_client_receiver_.reset();
@@ -1152,7 +1166,9 @@ void RenderWidgetHostViewMac::GetPageTextForSpeech(SpeechCallback callback) {
 void RenderWidgetHostViewMac::SpeakSelection() {
   const TextInputManager::TextSelection* selection = GetTextSelection();
   if (selection && !selection->selected_text().empty()) {
-    ui::TextServicesContextMenu::SpeakText(selection->selected_text());
+    if (!selection->is_masked()) {
+      ui::TextServicesContextMenu::SpeakText(selection->selected_text());
+    }
     return;
   }
 
@@ -1831,13 +1847,24 @@ void RenderWidgetHostViewMac::ShutdownHost() {
 }
 
 void RenderWidgetHostViewMac::SetActive(bool active) {
+  auto weak_this = RenderWidgetHostViewBase::GetWeakPtr();
   if (host()) {
     UpdateActiveState(active);
+    if (!weak_this) {
+      return;
+    }
     if (active) {
-      if (HasFocus())
+      if (HasFocus()) {
         host()->GotFocus();
+        if (!weak_this) {
+          return;
+        }
+      }
     } else {
       host()->LostFocus();
+      if (!weak_this) {
+        return;
+      }
     }
   }
   // Always deactivate text input when becoming inactive, so that Secure Event
@@ -2046,9 +2073,17 @@ void RenderWidgetHostViewMac::OnFirstResponderChanged(bool is_first_responder) {
   //   - When the widget is currently focused. The widget can be the main
   //   frame's widget, or a guest view's widget.
   //   This prevents duplicate LostFocus notifications.
+  if (destroy_pending()) {
+    return;
+  }
+
+  auto weak_this = RenderWidgetHostViewBase::GetWeakPtr();
   if (is_first_responder_) {
     if (IsHeadless() || is_getting_focus_ || is_window_key_) {
       host()->GotFocus();
+      if (!weak_this) {
+        return;
+      }
       SetTextInputActive(true);
     }
   } else {
@@ -2058,6 +2093,9 @@ void RenderWidgetHostViewMac::OnFirstResponderChanged(bool is_first_responder) {
         host()->delegate()->GetRenderWidgetHostWithPageFocus()->is_focused();
     if (IsHeadless() || has_focused_widget) {
       SetTextInputActive(false);
+      if (!weak_this) {
+        return;
+      }
       host()->LostFocus();
     }
   }
@@ -2070,6 +2108,7 @@ void RenderWidgetHostViewMac::OnWindowIsKeyChanged(bool is_key) {
   accessibility_focus_overrider_.SetWindowIsKey(is_window_key_);
   if (!is_window_key_) {
     DismissUnboundedSurface();
+    SetTooltipText(std::u16string());
   }
   if (is_first_responder_)
     SetActive(is_key);
@@ -2090,8 +2129,12 @@ void RenderWidgetHostViewMac::OnBoundsInWindowChanged(
     view_bounds_in_window_dip_.set_size(view_bounds_in_window_dip.size());
   }
 
-  if (view_size_changed)
+  if (view_size_changed) {
     UpdateScreenInfo();
+    if (cursor_manager_ && !destroy_pending()) {
+      cursor_manager_->RefreshCursor();
+    }
+  }
 }
 
 void RenderWidgetHostViewMac::OnWindowFrameInScreenChanged(
@@ -2179,6 +2222,12 @@ void RenderWidgetHostViewMac::RouteOrProcessMouseEvent(
     host()->GetInputEventRouter()->RouteMouseEvent(this, &web_event,
                                                    latency_info);
   } else {
+    if (!IsPointerLocked() && GetRootView() == this) {
+      if (input::CursorManager* cursor_manager = GetCursorManager();
+          cursor_manager && !cursor_manager->HasViewUnderCursorOverride()) {
+        cursor_manager->UpdateCursorPositionForMouseEvent(web_event);
+      }
+    }
     ProcessMouseEvent(web_event, latency_info);
   }
 
@@ -2352,18 +2401,19 @@ void RenderWidgetHostViewMac::LookUpDictionaryOverlayAtPoint(
     return;
   }
 
-  // With zoom-for-dsf, RenderWidgetHost coordinate system is physical points,
-  // which means we have to scale the point by device scale factor.
-  gfx::PointF root_point = root_point_in_dips;
-  root_point.Scale(GetDeviceScaleFactor());
-
+  // The hit test takes and returns DIPs.
   gfx::PointF transformed_point;
   auto* view =
       host()->GetInputEventRouter()->GetRenderWidgetHostViewInputAtPoint(
-          this, root_point, &transformed_point);
+          this, root_point_in_dips, &transformed_point);
   if (!view) {
     return;
   }
+
+  // The renderer's coordinate system is physical pixels, so convert from
+  // points. This has to happen after the hit test above, which takes points.
+  transformed_point = gfx::ConvertPointToPixels(transformed_point,
+                                                view->GetDeviceScaleFactor());
 
   RenderWidgetHostImpl* widget_host = RenderWidgetHostImpl::From(
       static_cast<RenderWidgetHostViewBase*>(view)->GetRenderWidgetHost());
@@ -2393,6 +2443,7 @@ bool RenderWidgetHostViewMac::SyncGetCharacterIndexAtPoint(
     return true;
   }
 
+  // The hit test takes and returns DIPs.
   gfx::PointF transformed_point;
   auto* view =
       host()->GetInputEventRouter()->GetRenderWidgetHostViewInputAtPoint(
@@ -2400,6 +2451,11 @@ bool RenderWidgetHostViewMac::SyncGetCharacterIndexAtPoint(
   if (!view) {
     return true;
   }
+
+  // The renderer's coordinate system is physical pixels, so convert from point
+  // points; see LookUpDictionaryOverlayAtPoint().
+  transformed_point = gfx::ConvertPointToPixels(transformed_point,
+                                                view->GetDeviceScaleFactor());
 
   RenderWidgetHostImpl* widget_host = RenderWidgetHostImpl::From(
       static_cast<RenderWidgetHostViewBase*>(view)->GetRenderWidgetHost());
@@ -2654,7 +2710,7 @@ void RenderWidgetHostViewMac::ForwardKeyboardEventWithCommands(
   // native event serialization to reconstruct the NSEvent.
   // https://crbug.com/919167,943197,964052
   native_event.os_event =
-      base::apple::OwnedNSEvent(ui::EventFromData(native_event_data));
+      ui::OwnedNSEvent(ui::EventFromData(native_event_data));
   ForwardKeyboardEventWithCommands(native_event, input_event->latency_info(),
                                    std::move(edit_commands));
 }
@@ -2750,10 +2806,8 @@ void RenderWidgetHostViewMac::OnGotStringForDictionaryOverlay(
     ui::mojom::AttributedStringPtr attributed_string,
     const gfx::Point& baseline_point_in_layout_space) {
   if (!attributed_string || attributed_string->string.empty()) {
-    // The PDF plugin does not support getting the attributed string at point.
-    // Until it does, use NSPerformService(), which opens Dictionary.app.
-    // TODO(shuchen): Support GetStringAtPoint() & GetStringFromRange() for PDF.
-    // https://crbug.com/152438
+    // The renderer has no attributed string for the point or the range. Use
+    // NSPerformService(), which opens Dictionary.app.
     // This often just opens a blank dictionary, not the definition of |string|.
     // https://crbug.com/830047
     // This path will be taken, inappropriately, when a lookup gesture was
@@ -2761,6 +2815,9 @@ void RenderWidgetHostViewMac::OnGotStringForDictionaryOverlay(
     // selected.
     // https://crbug.com/830906
     if (auto* selection = GetTextSelection()) {
+      if (selection->is_masked()) {
+        return;
+      }
       const std::u16string& selected_text = selection->selected_text();
       NSString* ns_selected_text = base::SysUTF16ToNSString(selected_text);
       if ([ns_selected_text length] == 0)

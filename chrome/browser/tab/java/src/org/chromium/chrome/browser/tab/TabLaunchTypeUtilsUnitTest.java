@@ -10,8 +10,12 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 
 import org.chromium.base.FeatureOverrides;
 import org.chromium.base.SysUtils;
@@ -85,7 +89,7 @@ public class TabLaunchTypeUtilsUnitTest {
                     Map.entry(TabLaunchType.FROM_EXTERNAL_APP, "ExternalApp"),
                     Map.entry(TabLaunchType.FROM_CHROME_UI, "ChromeUI"),
                     Map.entry(TabLaunchType.FROM_RESTORE, "Restore"),
-                    Map.entry(TabLaunchType.FROM_LONGPRESS_FOREGROUND, "LongressForeground"),
+                    Map.entry(TabLaunchType.FROM_LONGPRESS_FOREGROUND, "LongpressForeground"),
                     Map.entry(TabLaunchType.FROM_LONGPRESS_BACKGROUND, "LongpressBackground"),
                     Map.entry(TabLaunchType.FROM_REPARENTING, "Reparenting"),
                     Map.entry(TabLaunchType.FROM_LAUNCHER_SHORTCUT, "LauncherShortcut"),
@@ -121,20 +125,21 @@ public class TabLaunchTypeUtilsUnitTest {
                     Map.entry(TabLaunchType.FROM_REPARENTING_BACKGROUND, "ReparentingBackground"),
                     Map.entry(
                             TabLaunchType.FROM_HISTORY_NAVIGATION_BACKGROUND,
-                            "HistoryNavigationBackground"),
+                            "HistoryNavigationBackgroundOnly"),
                     Map.entry(
                             TabLaunchType.FROM_HISTORY_NAVIGATION_FOREGROUND,
-                            "HistoryNavigationBackground"),
+                            "HistoryNavigationForeground"),
                     Map.entry(
                             TabLaunchType.FROM_LONGPRESS_FOREGROUND_IN_GROUP,
                             "LongpressForegroundInGroup"),
                     Map.entry(TabLaunchType.FROM_TAB_LIST_INTERFACE, "TabListInterface"),
-                    Map.entry(TabLaunchType.FROM_LINK_CREATING_NEW_WINDOW, "LinkToNewWindow"),
+                    Map.entry(TabLaunchType.FROM_LINK_CREATING_NEW_WINDOW, "LinkCreatingNewWindow"),
                     Map.entry(TabLaunchType.FROM_TIPS_NOTIFICATIONS, "TipsNotifications"),
                     Map.entry(
                             TabLaunchType.FROM_TAB_LIST_INTERFACE_BACKGROUND,
                             "TabListInterfaceBackground"),
-                    Map.entry(TabLaunchType.FROM_UNDO_CLOSURE, "UndoClosure"));
+                    Map.entry(TabLaunchType.FROM_UNDO_CLOSURE, "UndoClosure"),
+                    Map.entry(TabLaunchType.FROM_AUTO_TOPLEVEL, "AutoToplevel"));
 
     private static final Set<Integer> OMNIBOX_TRANSITION_TYPES =
             Set.of(TabLaunchType.FROM_OMNIBOX, TabLaunchType.FROM_OMNIBOX_BACKGROUND);
@@ -149,6 +154,7 @@ public class TabLaunchTypeUtilsUnitTest {
     private static final Set<Integer> AUTO_TOPLEVEL_TRANSITION_TYPES =
             Set.of(
                     TabLaunchType.FROM_CHROME_UI,
+                    TabLaunchType.FROM_AUTO_TOPLEVEL,
                     TabLaunchType.FROM_TAB_SWITCHER_UI,
                     TabLaunchType.FROM_RESTORE_TABS_UI,
                     TabLaunchType.FROM_TAB_GROUP_UI,
@@ -217,7 +223,10 @@ public class TabLaunchTypeUtilsUnitTest {
                     TabLaunchType.FROM_RECENT_TABS_FOREGROUND);
 
     private static final Set<Integer> PARENT_DEPENDENT_CLOSE_ON_BACK_PRESS_TYPES =
-            Set.of(TabLaunchType.FROM_CHROME_UI, TabLaunchType.FROM_RESTORE);
+            Set.of(
+                    TabLaunchType.FROM_CHROME_UI,
+                    TabLaunchType.FROM_AUTO_TOPLEVEL,
+                    TabLaunchType.FROM_RESTORE);
 
     private static final Set<Integer> BYPASSES_INSERTION_ORDER_TYPES =
             Set.of(TabLaunchType.FROM_BROWSER_ACTIONS, TabLaunchType.FROM_RECENT_TABS);
@@ -241,10 +250,17 @@ public class TabLaunchTypeUtilsUnitTest {
                     TabLaunchType.FROM_REPARENTING_BACKGROUND,
                     TabLaunchType.FROM_STARTUP);
 
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
+
     @Test
     public void testEnumSizeConstant() {
-        assertEquals("TabLaunchType.SIZE is expected to be 38", 38, TabLaunchType.SIZE);
-        assertEquals("Expected 38 histogram key mappings", 38, EXPECTED_HISTOGRAM_KEYS.size());
+        assertEquals("TabLaunchType.SIZE is expected to be 39", 39, TabLaunchType.SIZE);
+        assertEquals("Expected 39 histogram key mappings", 39, EXPECTED_HISTOGRAM_KEYS.size());
+        assertEquals(
+                "Histogram keys must be unique",
+                EXPECTED_HISTOGRAM_KEYS.size(),
+                Set.copyOf(EXPECTED_HISTOGRAM_KEYS.values()).size());
     }
 
     @Test

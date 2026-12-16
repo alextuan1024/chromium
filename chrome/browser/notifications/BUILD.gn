@@ -272,6 +272,7 @@ source_set("impl") {
       "//chrome/browser/web_applications",
       "//chrome/browser/web_applications/proto",
       "//components/actor/core",
+      "//components/webapps/isolated_web_apps:scheme",
     ]
 
     if (!is_chromeos) {
@@ -335,6 +336,7 @@ source_set("impl") {
 
       deps += [
         "//chrome/app/theme:chrome_unscaled_resources_grit",
+        "//chrome/browser:shell_integration_linux",
         "//chrome/browser/themes",
       ]
 
@@ -461,6 +463,8 @@ source_set("unit_tests") {
     "//chrome/test:test_support",
     "//chrome/test/base:chrome_render_view_host_test_harness",
     "//chrome/test/base:testing_browser_process",
+    "//components/content_settings/browser",
+    "//components/content_settings/browser:test_support",
     "//components/content_settings/core/test:test_support",
     "//components/optimization_guide/core:model_execution_test_support",
     "//components/safe_browsing:buildflags",
@@ -485,6 +489,7 @@ source_set("unit_tests") {
   if (!is_android) {
     sources += [
       "muted_notification_handler_unittest.cc",
+      "non_persistent_notification_handler_unittest.cc",
       "screen_capture_notification_blocker_unittest.cc",
     ]
     deps += [
@@ -545,11 +550,18 @@ source_set("unit_tests") {
   }
 
   if (is_linux) {
+    sources += [ "notification_platform_bridge_delegator_unittest.cc" ]
     if (use_dbus) {
       sources += [ "notification_platform_bridge_linux_unittest.cc" ]
       deps += [
+        "//chrome/app:branded_strings",
+        "//chrome/browser:shell_integration_linux",
+        "//chrome/browser/lifetime:termination_notification",
+        "//chrome/browser/ui:ui_features",
+        "//chrome/common:constants",
         "//components/dbus",
         "//dbus:test_support",
+        "//ui/base",
         "//ui/linux:test_support",
       ]
 
@@ -666,6 +678,7 @@ if (is_android) {
       "android/java/src/org/chromium/chrome/browser/notifications/channels/ChromeChannelDefinitions.java",
       "android/java/src/org/chromium/chrome/browser/notifications/channels/LocaleChangedBroadcastReceiver.java",
       "android/java/src/org/chromium/chrome/browser/notifications/channels/SiteChannelsManager.java",
+      "android/java/src/org/chromium/chrome/browser/notifications/permissions/NotificationPermissionChangeNotifier.java",
       "android/java/src/org/chromium/chrome/browser/notifications/permissions/NotificationPermissionChangeReceiver.java",
       "android/java/src/org/chromium/chrome/browser/notifications/permissions/NotificationPermissionController.java",
       "android/java/src/org/chromium/chrome/browser/notifications/permissions/NotificationPermissionRationaleDialogController.java",
@@ -752,12 +765,10 @@ if (is_android) {
       "//chrome/browser/preferences:java",
       "//chrome/browser/profiles/android:java",
       "//chrome/browser/ui/android/signin:java_resources",
-      "//chrome/test/android:chrome_java_unit_test_support",
       "//components/browser_ui/bottomsheet/android:java",
       "//components/browser_ui/notifications/android:java",
       "//components/browser_ui/notifications/android:utils_java",
       "//components/feature_engagement/public:public_java",
-      "//components/url_formatter/android:url_formatter_java",
       "//third_party/android_deps:espresso_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/androidx:androidx_test_core_java",

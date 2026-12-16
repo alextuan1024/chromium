@@ -5,6 +5,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_WIDGET_FRAME_WIDGET_H_
 #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_WIDGET_FRAME_WIDGET_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom-blink.h"
 #include "third_party/blink/public/platform/web_text_input_info.h"
 #include "third_party/blink/public/platform/web_text_input_type.h"
+#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/platform_export.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "ui/base/ime/mojom/text_input_state.mojom-blink.h"
@@ -67,7 +69,22 @@ class LocalFrame;
 // compositor thread and proxies calls to this class.
 class PLATFORM_EXPORT FrameWidget {
  public:
+  // Notified immediately before this widget's compositor commit state is
+  // snapshotted, while compositor animation state can still be updated.
+  class PLATFORM_EXPORT CommitObserver : public GarbageCollectedMixin {
+   public:
+    virtual void WillSnapshotCommitState() = 0;
+
+   protected:
+    virtual ~CommitObserver() = default;
+  };
+
   virtual ~FrameWidget();
+
+  // Observers only see commits of this widget, not of other widgets in the
+  // same page.
+  virtual void RegisterForCommitObservation(CommitObserver* observer) = 0;
+  virtual void UnregisterFromCommitObservation(CommitObserver* observer) = 0;
 
   // Returns the compositors's AnimationHost for the widget.
   virtual cc::AnimationHost* AnimationHost() const = 0;
@@ -366,6 +383,16 @@ class PLATFORM_EXPORT FrameWidget {
   // other parameters are recorded earlier).
   virtual AnimationFrameTimingInfo* RecordRenderingUpdateEndTime(
       base::TimeTicks) = 0;
+
+  // Render start time for the active unpaused, non-nested BeginMainFrame
+  // rendering update, or null when context-paused or outside a real
+  // post-animate lifecycle update (e.g. while BeginMainFrame is on the stack
+  // or during synchronous non-BeginMainFrame paints).
+  virtual base::TimeTicks CurrentRenderStartTime() const = 0;
+
+  // Most recent non-zero BeginFrameId::source_id observed by an unpaused,
+  // non-nested BeginMainFrame, or 0 if none has been observed yet.
+  virtual uint64_t LastBeginMainFrameSourceId() const = 0;
   // https://github.com/MicrosoftEdge/MSEdgeExplainers/blob/main/ConditionalTracing/explainer-for-loaf.md
   // `window` is the window creating the entry. Its origin restricts access to
   // the mark or measure, and its identity scopes which marks a measure can

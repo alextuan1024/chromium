@@ -7,6 +7,7 @@ package org.chromium.chrome.browser.omnibox.fusebox;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
 import org.jni_zero.CalledByNative;
+import org.jni_zero.CalledByNativeForTesting;
 import org.jni_zero.JniPtr;
 import org.jni_zero.JniType;
 import org.jni_zero.JniTypeToken;
@@ -68,6 +69,7 @@ public class ComposeboxQueryControllerBridge {
     private @Nullable JniUniquePtr<NativeComposeboxQueryControllerBridge> mNativeInstance;
     private @Nullable ContextUploadObserver mContextUploadObserver;
 
+    @CalledByNativeForTesting
     private ComposeboxQueryControllerBridge() {}
 
     /**
@@ -214,12 +216,6 @@ public class ComposeboxQueryControllerBridge {
         return ComposeboxQueryControllerBridgeJni.get().isFuseboxEligibleForProfile(profile);
     }
 
-    /** Returns whether the user is eligible for PDF uploads. */
-    boolean isPdfUploadEligible() {
-        return ComposeboxQueryControllerBridgeJni.get()
-                .isPdfUploadEligible(assumeNonNull(mNativeInstance));
-    }
-
     /**
      * @param toolMode The active tool to set.
      */
@@ -234,6 +230,15 @@ public class ComposeboxQueryControllerBridge {
     public void setActiveModel(@ModelMode int modelMode) {
         ComposeboxQueryControllerBridgeJni.get()
                 .setActiveModel(assumeNonNull(mNativeInstance), modelMode);
+    }
+
+    /**
+     * Enters AI Mode explicitly, e.g. from the AI Mode button. To leave it, clear the model with
+     * {@link #setActiveModel} and {@code MODEL_MODE_UNSPECIFIED}.
+     */
+    public void enterExplicitAimMode() {
+        ComposeboxQueryControllerBridgeJni.get()
+                .enterExplicitAimMode(assumeNonNull(mNativeInstance));
     }
 
     /**
@@ -322,14 +327,14 @@ public class ComposeboxQueryControllerBridge {
 
         boolean isFuseboxEligibleForProfile(@JniType("Profile*") Profile profile);
 
-        boolean isPdfUploadEligible(JniPtr<NativeComposeboxQueryControllerBridge> self);
-
         void setActiveTool(
                 JniPtr<NativeComposeboxQueryControllerBridge> self,
-                @ToolMode @JniType("omnibox::ToolMode") int toolMode);
+                @ToolMode @JniType("omnibox::ToolKey") int toolMode);
 
         void setActiveModel(
                 JniPtr<NativeComposeboxQueryControllerBridge> self,
-                @ModelMode @JniType("omnibox::ModelMode") int modelMode);
+                @ModelMode @JniType("omnibox::ModelKey") int modelMode);
+
+        void enterExplicitAimMode(JniPtr<NativeComposeboxQueryControllerBridge> self);
     }
 }

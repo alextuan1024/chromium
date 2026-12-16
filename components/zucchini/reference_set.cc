@@ -8,6 +8,7 @@
 #include <iterator>
 
 #include "base/check_op.h"
+#include "components/zucchini/image_utils.h"
 #include "components/zucchini/target_pool.h"
 
 namespace zucchini {
@@ -27,10 +28,10 @@ bool IsReferenceListSorted(const std::vector<Reference>& refs) {
 ReferenceSet::ReferenceSet(const ReferenceTypeTraits& traits,
                            const TargetPool& target_pool)
     : traits_(traits), target_pool_(target_pool) {}
-ReferenceSet::ReferenceSet(ReferenceSet&&) = default;
+ReferenceSet::ReferenceSet(ReferenceSet&&) noexcept = default;
 ReferenceSet::~ReferenceSet() = default;
 
-void ReferenceSet::InitReferences(ReferenceReader&& ref_reader) {
+void ReferenceSet::InitReferences(ReferenceReader& ref_reader) {
   DCHECK(references_.empty());
   for (auto ref = ref_reader.GetNext(); ref.has_value();
        ref = ref_reader.GetNext()) {

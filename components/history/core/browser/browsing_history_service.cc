@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -25,6 +26,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/default_clock.h"
 #include "base/time/time.h"
+#include "base/timer/elapsed_timer.h"
 #include "base/types/optional_ref.h"
 #include "base/values.h"
 #include "build/build_config.h"
@@ -42,6 +44,7 @@
 #include "components/sync/service/sync_user_settings.h"
 #include "components/sync_device_info/device_info.h"
 #include "components/sync_device_info/device_name_util.h"
+#include "net/base/backoff_entry.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "ui/base/l10n/l10n_util.h"
 
@@ -76,9 +79,31 @@ enum QuerySourceStatus {
 };
 
 bool CanRetry(QuerySourceStatus status) {
-  // TODO(skym): Should we be retrying on FAILURE?
+  // `FAILURE` and `TIMED_OUT` may have more results. With
+  // `kBrowsingHistoryRetryWebHistory`, a page that makes no progress because of
+  // them is retried by the service itself (see `ShouldRetryWebHistory()`).
   return status == UNINITIALIZED || status == MORE_RESULTS ||
          status == FAILURE || status == TIMED_OUT;
+}
+
+bool RemoteFailedOrTimedOut(QuerySourceStatus status) {
+  return status == FAILURE || status == TIMED_OUT;
+}
+
+net::BackoffEntry::Policy CreateWebHistoryRetryPolicy() {
+  return {
+      .num_errors_to_ignore = 0,
+      .initial_delay_ms =
+          kBrowsingHistoryRetryWebHistoryInitialDelay.Get().InMilliseconds(),
+      .multiply_factor = 2.0,
+      // Shortens each delay by a random amount of up to 20%, so clients that
+      // fail at the same time don't retry in sync.
+      .jitter_factor = 0.2,
+      .maximum_backoff_ms =
+          kBrowsingHistoryRetryWebHistoryMaxDelay.Get().InMilliseconds(),
+      .entry_lifetime_ms = -1,
+      .always_use_initial_delay = false,
+  };
 }
 
 // Returns whether remote (Web History) results can ever be part of a query
@@ -145,6 +170,15 @@ struct BrowsingHistoryService::QueryHistoryState
   std::u16string search_text;
   QueryOptions original_options;
   base::TimeTicks query_start_time;
+  // How long the current query pass spent fetching results, from
+  // `query_start_time` until all history sources replied or timed out. Set
+  // once fetching is done, and reset once the History.BrowsingHistory.*Duration
+  // metrics are recorded.
+  // TODO(crbug.com/593385543): `QueryHistoryInternal()` restarts
+  //   `query_start_time` when it's called again after local history is used up
+  //   (to query Web History, or to return right away), so for that pass this
+  //   doesn't include the local query.
+  std::optional<base::TimeDelta> fetch_duration;
 
   QuerySourceStatus local_status = UNINITIALIZED;
   // Should always be sorted in reverse chronological order.
@@ -155,6 +189,13 @@ struct BrowsingHistoryService::QueryHistoryState
   // Should always be sorted in reverse chronological order.
   std::vector<HistoryEntry> remote_results;
   base::Time remote_end_time_for_continuation;
+
+  // Whether the current page is a continuation (not the first page).
+  bool is_continuation = false;
+  // End times at the start of the current continuation. If neither moved by
+  // the time the page completes, the continuation made no progress.
+  base::Time local_end_time_at_page_start;
+  base::Time remote_end_time_at_page_start;
 
  private:
   friend class base::RefCounted<BrowsingHistoryService::QueryHistoryState>;
@@ -192,6 +233,7 @@ BrowsingHistoryService::HistoryEntry::HistoryEntry(
   all_timestamps[url].insert(time);
   if (visit_id != kInvalidVisitID) {
     all_visit_ids.push_back(visit_id);
+    visit_times.emplace(visit_id, time);
   }
 }
 
@@ -281,6 +323,8 @@ void BrowsingHistoryService::WebHistoryTimeout(
 
 void BrowsingHistoryService::QueryHistory(const std::u16string& search_text,
                                           const QueryOptions& options) {
+  CancelWebHistoryRetry();
+
   scoped_refptr<QueryHistoryState> state =
       base::MakeRefCounted<QueryHistoryState>();
   state->search_text = search_text;
@@ -290,6 +334,74 @@ void BrowsingHistoryService::QueryHistory(const std::u16string& search_text,
   QueryHistoryInternal(std::move(state));
 }
 
+void BrowsingHistoryService::ContinueQuery(
+    scoped_refptr<QueryHistoryState> state) {
+  state->is_continuation = true;
+  state->local_end_time_at_page_start = state->local_end_time_for_continuation;
+  state->remote_end_time_at_page_start =
+      state->remote_end_time_for_continuation;
+  QueryHistoryInternal(std::move(state));
+}
+
+// static
+bool BrowsingHistoryService::ShouldRetryWebHistory(
+    const QueryHistoryState& state,
+    const std::vector<HistoryEntry>& results) {
+  if (!base::FeatureList::IsEnabled(kBrowsingHistoryRetryWebHistory)) {
+    return false;
+  }
+  if (!results.empty() || !RemoteFailedOrTimedOut(state.remote_status)) {
+    return false;
+  }
+  if (!state.is_continuation) {
+    // First pages don't record `*_at_page_start`, and switching from local to
+    // remote history can move `remote_end_time_for_continuation` even with no
+    // results, so skip the end-time progress check below.
+    return kBrowsingHistoryRetryWebHistoryEmptyFirstPage.Get();
+  }
+  // Look at the end times, not just whether the page is empty: an empty page
+  // that still moved an end time is progress and is returned as before.
+  return state.local_end_time_for_continuation ==
+             state.local_end_time_at_page_start &&
+         state.remote_end_time_for_continuation ==
+             state.remote_end_time_at_page_start;
+}
+
+void BrowsingHistoryService::ScheduleWebHistoryRetry(
+    scoped_refptr<QueryHistoryState> state) {
+  if (!retry_backoff_) {
+    retry_policy_ = CreateWebHistoryRetryPolicy();
+    retry_backoff_ = std::make_unique<net::BackoffEntry>(&retry_policy_);
+  }
+  retry_backoff_->InformOfRequest(/*succeeded=*/false);
+  // Local history is already used up for this query, so this only re-queries
+  // Web History. Calls `QueryHistoryInternal()` (not `ContinueQuery()`) to keep
+  // the end times recorded at the start of the page.
+  retry_timer_.Start(
+      FROM_HERE, retry_backoff_->GetTimeUntilRelease(),
+      base::BindOnce(&BrowsingHistoryService::QueryHistoryInternal,
+                     weak_factory_.GetWeakPtr(), std::move(state)));
+}
+
+void BrowsingHistoryService::CancelWebHistoryRetry() {
+  retry_timer_.Stop();
+  if (retry_backoff_) {
+    retry_backoff_->Reset();
+  }
+}
+
+void BrowsingHistoryService::RetryPendingWebHistoryNow() {
+  // Nothing to do if no retry is waiting, e.g. because the last page made
+  // progress or a request is already in flight.
+  if (!retry_timer_.IsRunning()) {
+    return;
+  }
+  CHECK(retry_backoff_);
+  // Start over at the initial delay if this retry fails too.
+  retry_backoff_->Reset();
+  retry_timer_.FireNow();
+}
+
 void BrowsingHistoryService::QueryHistoryInternal(
     scoped_refptr<QueryHistoryState> state) {
   state->query_start_time = base::TimeTicks::Now();
@@ -297,6 +409,11 @@ void BrowsingHistoryService::QueryHistoryInternal(
   // Anything in-flight is invalid.
   query_task_tracker_.TryCancelAll();
   web_history_request_.reset();
+  // Otherwise a pending timeout from a previous query would deliver its stale
+  // results, and would keep this query's local results from being returned.
+  if (web_history_timer_) {
+    web_history_timer_->Stop();
+  }
   critical_actions_weak_factory_.InvalidateWeakPtrs();
 
   bool should_return_results_immediately = true;
@@ -350,8 +467,11 @@ void BrowsingHistoryService::QueryHistoryInternal(
               trigger:
                 "Synced history is downloaded when user opens the history "
                 "page, searches on the history page, or scrolls down the "
-                "history page to see more results. This is only the case if "
-                "the user is signed in and history sync is enabled."
+                "history page to see more results. If a request fails or "
+                "times out, it is retried with exponential backoff (up to "
+                "every 4 hours) while the history page is open. This is only "
+                "the case if the user is signed in and history sync is "
+                "enabled."
               data:
                 "The history query text (or empty strings if all results are "
                 "to be fetched), the begin and end timestamps, and the maximum "
@@ -565,6 +685,7 @@ void BrowsingHistoryService::Shutdown() {
   delete_task_tracker_.TryCancelAll();
   web_history_request_.reset();
   web_history_timer_.reset();
+  CancelWebHistoryRetry();
   critical_actions_weak_factory_.InvalidateWeakPtrs();
 
   history_service_observation_.Reset();
@@ -730,6 +851,8 @@ void BrowsingHistoryService::MergeDuplicateResults(
       matching_entry->all_visit_ids.insert(matching_entry->all_visit_ids.end(),
                                            entry.all_visit_ids.begin(),
                                            entry.all_visit_ids.end());
+      matching_entry->visit_times.insert(entry.visit_times.begin(),
+                                         entry.visit_times.end());
 
       if (matching_entry->entry_type != entry.entry_type) {
         matching_entry->entry_type = HistoryEntry::COMBINED_ENTRY;
@@ -846,6 +969,8 @@ BrowsingHistoryService::GroupSimilarVisits(QueryHistoryState* state) {
       matching_entry->all_visit_ids.insert(matching_entry->all_visit_ids.end(),
                                            entry.all_visit_ids.begin(),
                                            entry.all_visit_ids.end());
+      matching_entry->visit_times.insert(entry.visit_times.begin(),
+                                         entry.visit_times.end());
 
       if (matching_entry->entry_type != entry.entry_type) {
         matching_entry->entry_type = HistoryEntry::COMBINED_ENTRY;
@@ -905,6 +1030,16 @@ void BrowsingHistoryService::QueryComplete(
           std::min(state->remote_end_time_for_continuation, OldestTime(output));
     }
 
+    // Remote queries cover `[begin_time, remote_end_time_for_continuation)`.
+    // If clamping above pushed `remote_end_time_for_continuation` to or before
+    // `begin_time` (e.g. a recent time-period filter), no remote visits can
+    // match, so mark remote done instead of querying an empty/inverted range.
+    if (!state->original_options.begin_time.is_null() &&
+        state->original_options.begin_time >=
+            state->remote_end_time_for_continuation) {
+      state->remote_status = REACHED_BEGINNING;
+    }
+
     // Note: QueryHistoryInternal() checks whether a remote request is actually
     // possible and necessary, and returns immediately if not.
     QueryHistoryInternal(std::move(state));
@@ -928,35 +1063,25 @@ void BrowsingHistoryService::AssembleAndReturnResults(
     return;
   }
 
-  std::vector<HistoryEntry> results;
-  bool group_visits =
-      base::FeatureList::IsEnabled(kBrowsingHistorySimilarVisitsGrouping);
-
-  if (group_visits) {
-    results = GroupSimilarVisits(state.get());
-  } else {
-    // Always merge: Web History does not deduplicate, local results may
-    // contain same-day duplicates (e.g. with `KEEP_ALL_DUPLICATES`), and
-    // entries held back from the previous page may duplicate new results.
-    MergeDuplicateResults(state.get(), &results);
-  }
-
-  RecordResultsMetrics(results, clock_->Now());
-
-  // Recorded here so that it only covers the main history query, not the
-  // (conditional) critical actions lookup that may follow, which is recorded
-  // separately in HistoryPage.CriticalActionsQueryTime.
+  // All history sources have replied or timed out, so fetching is done. Saved
+  // for the History.BrowsingHistory.*Duration metrics, which are recorded once
+  // the results are combined, after the critical actions lookup below.
   if (!state->query_start_time.is_null()) {
-    base::UmaHistogramTimes("History.BrowsingHistory.QueryDuration",
-                            base::TimeTicks::Now() - state->query_start_time);
+    state->fetch_duration = base::TimeTicks::Now() - state->query_start_time;
     state->query_start_time = base::TimeTicks();
   }
 
   if (critical_action_provider_ &&
       base::FeatureList::IsEnabled(
           critical_actions::features::kCriticalActionHistory)) {
+    // Look up critical actions before combining visits, while each local
+    // result still has its own visit ID, so that combining can depend on
+    // which visits have critical actions. Remote (Web History) results have
+    // no local visit IDs, so they have no critical actions. Local results that
+    // combining holds back for the next page are looked up again with that
+    // page, and only the actions of returned results are attached.
     std::vector<int64_t> visit_ids;
-    for (const HistoryEntry& entry : results) {
+    for (const HistoryEntry& entry : state->local_results) {
       visit_ids.insert(visit_ids.end(), entry.all_visit_ids.begin(),
                        entry.all_visit_ids.end());
     }
@@ -967,19 +1092,17 @@ void BrowsingHistoryService::AssembleAndReturnResults(
           options,
           base::BindOnce(&BrowsingHistoryService::OnCriticalActionsComplete,
                          critical_actions_weak_factory_.GetWeakPtr(),
-                         std::move(state), std::move(results),
-                         base::ElapsedTimer()));
+                         std::move(state), base::ElapsedTimer()));
       return;
     }
   }
 
-  ReturnResultsToDriver(std::move(state), results,
-                        /*queried_critical_actions=*/false);
+  CombineAndReturnResults(std::move(state), /*actions_by_visit_id=*/{},
+                          /*queried_critical_actions=*/false);
 }
 
 void BrowsingHistoryService::OnCriticalActionsComplete(
     scoped_refptr<QueryHistoryState> state,
-    std::vector<HistoryEntry> results,
     base::ElapsedTimer timer,
     std::vector<critical_actions::CriticalActionEntry> raw_actions) {
   if (!driver_) {
@@ -989,8 +1112,58 @@ void BrowsingHistoryService::OnCriticalActionsComplete(
   base::UmaHistogramTimes("HistoryPage.CriticalActionsQueryTime",
                           timer.Elapsed());
 
-  critical_actions::CriticalActionsByVisitId actions_by_visit_id =
-      critical_actions::GroupCriticalActionsByVisitId(raw_actions);
+  CombineAndReturnResults(
+      std::move(state),
+      critical_actions::GroupCriticalActionsByVisitId(raw_actions),
+      /*queried_critical_actions=*/true);
+}
+
+void BrowsingHistoryService::CombineAndReturnResults(
+    scoped_refptr<QueryHistoryState> state,
+    const critical_actions::CriticalActionsByVisitId& actions_by_visit_id,
+    bool queried_critical_actions) {
+  const base::ElapsedTimer combine_timer;
+  std::vector<HistoryEntry> results;
+  if (base::FeatureList::IsEnabled(kBrowsingHistorySimilarVisitsGrouping)) {
+    results = GroupSimilarVisits(state.get());
+  } else {
+    // Always merge: Web History does not deduplicate, local results may
+    // contain same-day duplicates (e.g. with `KEEP_ALL_DUPLICATES`), and
+    // entries held back from the previous page may duplicate new results.
+    MergeDuplicateResults(state.get(), &results);
+  }
+  const base::TimeDelta combine_duration = combine_timer.Elapsed();
+
+  // A page that made no progress would only make the driver ask for the same
+  // thing again. Hold it back and retry Web History with backoff. Checked
+  // after grouping/merging, since those move the end times.
+  if (ShouldRetryWebHistory(*state, results)) {
+    ScheduleWebHistoryRetry(std::move(state));
+    return;
+  }
+  if (retry_backoff_) {
+    retry_backoff_->Reset();
+  }
+
+  RecordResultsMetrics(results, clock_->Now());
+
+  // Fetching and combining are timed separately, and the query duration is
+  // recorded as their sum, so that it never includes the critical actions
+  // lookup that ran between them (recorded separately in
+  // HistoryPage.CriticalActionsQueryTime). Like the results metrics above,
+  // they're only recorded for pages returned to the driver, not for pages
+  // superseded by a new query during the lookup.
+  if (state->fetch_duration) {
+    base::UmaHistogramTimes("History.BrowsingHistory.FetchDuration",
+                            *state->fetch_duration);
+    // Usually well under 1 ms, so recorded in microseconds.
+    base::UmaHistogramMicrosecondsTimes(
+        "History.BrowsingHistory.CombineDuration", combine_duration);
+    base::UmaHistogramTimes("History.BrowsingHistory.QueryDuration",
+                            *state->fetch_duration + combine_duration);
+    state->fetch_duration.reset();
+  }
+
   if (!actions_by_visit_id.empty()) {
     for (HistoryEntry& entry : results) {
       for (VisitID visit_id : entry.all_visit_ids) {
@@ -1007,8 +1180,7 @@ void BrowsingHistoryService::OnCriticalActionsComplete(
     }
   }
 
-  ReturnResultsToDriver(std::move(state), results,
-                        /*queried_critical_actions=*/true);
+  ReturnResultsToDriver(std::move(state), results, queried_critical_actions);
 }
 
 void BrowsingHistoryService::ReturnResultsToDriver(
@@ -1027,7 +1199,7 @@ void BrowsingHistoryService::ReturnResultsToDriver(
   info.sync_timed_out = state->remote_status == TIMED_OUT;
   info.queried_critical_actions = queried_critical_actions;
   base::OnceClosure continuation =
-      base::BindOnce(&BrowsingHistoryService::QueryHistoryInternal,
+      base::BindOnce(&BrowsingHistoryService::ContinueQuery,
                      weak_factory_.GetWeakPtr(), std::move(state));
   driver_->OnQueryComplete(results, info, std::move(continuation));
   driver_->HasOtherFormsOfBrowsingHistory(has_other_forms_of_browsing_history_,
@@ -1092,17 +1264,16 @@ void BrowsingHistoryService::RecordDuplicateVisitsCount(
   // Note: The histogram max of 150 is chosen to match `RESULTS_PER_PAGE` from
   // chrome/browser/resources/history/constants.ts and `kMaxQueryCount` from
   // chrome/browser/android/history/browsing_history_bridge.cc.
-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
-  // TODO(crbug.com/574346928): Android: switch to KEEP_ALL_DUPLICATES and
-  // record DuplicateVisitsCount2.
-  // TODO(crbug.com/581328417): iOS: switch to KEEP_ALL_DUPLICATES and record
-  // DuplicateVisitsCount2. Remove DuplicateVisitsCount once both have.
+#if BUILDFLAG(IS_IOS)
+  // TODO(crbug.com/581328417): iOS: switch to KEEP_ALL_DUPLICATES, record
+  // DuplicateVisitsCount2 and remove DuplicateVisitsCount.
   base::UmaHistogramCustomCounts(
       "History.BrowsingHistoryResult.DuplicateVisitsCount",
       duplicate_visits_count, 0, 150, 50);
 #else
-  // Desktop (chrome://history) uses `QueryOptions::KEEP_ALL_DUPLICATES`, so all
-  // duplicates are counted here rather than some being removed by the DB.
+  // Desktop (chrome://history) and Android use
+  // `QueryOptions::KEEP_ALL_DUPLICATES`, so all duplicates are counted here
+  // rather than some being removed by the DB.
   base::UmaHistogramCustomCounts(
       "History.BrowsingHistoryResult.DuplicateVisitsCount2",
       duplicate_visits_count, 0, 150, 50);

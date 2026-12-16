@@ -10,7 +10,6 @@
 #include "base/memory/raw_ptr.h"
 #include "base/strings/string_util.h"
 #include "base/test/scoped_feature_list.h"
-#include "build/branding_buildflags.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/media/router/media_router_feature.h"
@@ -26,15 +25,15 @@
 #include "components/commerce/core/commerce_feature_list.h"
 #include "components/contextual_tasks/public/features.h"
 #include "components/enterprise/buildflags/buildflags.h"
-#include "components/enterprise/isolated_mode/isolated_mode_features.h"
+#include "components/enterprise/isolated_mode/scoped_isolated_mode_override_for_testing.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/keyed_service/core/dependency_graph.h"
 #include "components/keyed_service/core/keyed_service_base_factory.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/policy/core/common/management/management_service.h"
 #include "components/policy/core/common/management/scoped_management_service_override_for_testing.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/signin/public/base/signin_switches.h"
-#include "components/spellcheck/common/spellcheck_features.h"
 #include "components/supervised_user/core/common/features.h"
 #include "components/universal_optout/features.h"
 #include "content/public/common/content_features.h"
@@ -47,7 +46,6 @@
 #include "services/network/public/cpp/features.h"
 #include "testing/gmock/include/gmock/gmock-matchers.h"
 #include "third_party/blink/public/common/features.h"
-#include "ui/accessibility/accessibility_features.h"
 #include "ui/base/ui_base_features.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -68,10 +66,6 @@
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_profile.h"
 #endif  // !BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
-#include "chrome/test/base/scoped_channel_override.h"
-#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
 
 namespace {
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -223,7 +217,6 @@ class ProfileKeyedServiceBrowserTest : public InProcessBrowserTest {
 #endif  // BUILDFLAG(IS_WIN)
           network::features::kBrowsingTopics,
           extensions_features::kForceWebRequestProxyForTest,
-          features::kMainNodeAnnotations,
           omnibox::kOnDeviceTailModel,
           omnibox::kOnDeviceHeadProviderNonIncognito,
           switches::kSyncEnableBookmarksInTransportMode,
@@ -447,8 +440,6 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
   // clang-format off
   std::set<std::string> guest_otr_active_services {
     "AlarmManager",
-    "AXMainNodeAnnotatorController",
-    "AutocompleteActionPredictor",
     "AutocompleteClassifier",
     "AutocompleteControllerEmitter",
     "BackgroundContentsService",
@@ -473,7 +464,9 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
     "ExtensionInstallEventRouter",
 #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "ChromeEnterpriseRealTimeUrlLookupService",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 #if BUILDFLAG(IS_CHROMEOS)
     "ComponentExtensionContentSettingsAllowlist",
 #endif
@@ -523,14 +516,16 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "ResumableTCPSocketManager",
     "ResumableUDPSocketManager",
     "RulesRegistryService",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "SafeBrowsingPrivateEventRouter",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 #if BUILDFLAG(IS_CHROMEOS)
     "SerialConnectionManager",
     "SerialPortManager",
 #endif
     "SettingsPrivateEventRouter",
-    "SiteDataCacheFacadeFactory",
+    "SiteDataCacheService",
     "SiteEngagementService",
     "SocketManager",
     "StorageNotificationService",
@@ -549,12 +544,18 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "UserEducationService",
     "WaapUIMetricsService",
 #endif  // !BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "sct_reporting::Factory",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
     "BtmBrowserSigninDetector",
     "ClientHints",
     "ConnectorsService",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+    // Guest-profile navigation creates this service through
+    // DataProtectionNavigationObserver only when Safe Browsing is available.
     "DataControlsRulesService",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "DevToolsNavigationGatingService",
 #if !BUILDFLAG(IS_CHROMEOS)
     // TODO(crbug.com/374351946): This is most likely unnesssary on CrOS because
@@ -576,13 +577,17 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
 #endif
     "OmniboxInputWatcher",
     "PermissionManagerFactory",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "SafeBrowsingNavigationObserverManager",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "StatefulSSLHostStateDelegate",
     "StorageAccessAPIService",
     "SubresourceFilterProfileContext",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "V5GetHashProtocolManager",
     "V5SearchHashesCache",
     "VerdictCacheManager",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "WebRequestProxyingURLLoaderFactory",
     "captive_portal::CaptivePortalService",
 
@@ -733,7 +738,6 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
 #endif // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)|| BUILDFLAG(IS_WIN)
     "AppTerminationObserver",
     "AppWindowRegistry",
-    "AutocompleteActionPredictor",
     "AutocompleteHistoryManager",
     "AutocompleteScoringModelService",
     "AutofillClientProvider",
@@ -866,7 +870,6 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "LazyBackgroundTaskQueue",
     "ListFamilyMembersService",
     "LocalOrSyncableBookmarkSyncServiceFactory",
-    "LoginDetectionKeyedService",
     "MDnsAPI",
     "ManagedBookmarkService",
     "ManagedConfigurationAPI",
@@ -921,7 +924,6 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "PluginPrefs",
     "PowerBookmarkService",
     "PredictionModelHandlerProvider",
-    "PredictorDatabase",
     "PrefWatcher",
     "PreferenceAPI",
     "PrinterProviderInternal",
@@ -945,9 +947,11 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "RulesMonitorService",
     "RulesRegistryService",
     "RuntimeAPI",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "SafeBrowsingMetricsCollector",
     "SafeBrowsingPrivateEventRouter",
     "SafeBrowsingTailoredSecurityService",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "SearchEngineChoiceServiceFactory",
 #if BUILDFLAG(IS_CHROMEOS)
     "SerialConnectionManager",
@@ -967,9 +971,15 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
 #endif
     "ShoppingService",
     "SidePanelService",
-    "SiteDataCacheFacadeFactory",
+    "SiteDataCacheService",
     "SiteEngagementService",
     "SocketManager",
+#if !BUILDFLAG(IS_CHROMEOS)
+    // TODO(crbug.com/374351946): Desktop chrome create this via
+    // ShoppingService->SyncService->Spellchecker. Investigate if this is
+    // expected on desktop chrome.
+    "SpellcheckService",
+#endif
     "StorageFrontend",
     "StorageNotificationService",
     "SystemInfoAPI",
@@ -1014,7 +1024,9 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
     "WebRtcEventLogManagerKeyedService",
     "WriteQuotaChecker",
     "feedback::FeedbackUploaderChrome",
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
     "sct_reporting::Factory",
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 #if !BUILDFLAG(IS_CHROMEOS)
     // TODO(crbug.com/374351946): Investigate if this is necessary on CrOS.
     "ZeroSuggestCacheServiceFactory",
@@ -1096,15 +1108,6 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
           universal_optout::features::kUniversalOptOut)) {
     guest_active_services.insert("UniversalOptOutService");
   }
-#if !BUILDFLAG(IS_CHROMEOS)
-  if (!base::FeatureList::IsEnabled(
-          spellcheck::kOnDemandSpellcheckInitialization)) {
-    // TODO(crbug.com/374351946): Desktop chrome create this via
-    // ShoppingService->SyncService->Spellchecker. Investigate if this is
-    // expected on desktop chrome.
-    guest_active_services.insert("SpellcheckService");
-  }
-#endif
 #if BUILDFLAG(IS_CHROMEOS)
   EXPECT_TRUE(user_manager::UserManager::Get()->IsLoggedInAsGuest());
   // ChromeOS Guest mode starts with the guest otr profile.
@@ -1175,22 +1178,9 @@ IN_PROC_BROWSER_TEST_F(ProfileKeyedServiceGuestBrowserTest,
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 class ProfileKeyedServiceIsolatedModeBrowserTest
     : public ProfileKeyedServiceBrowserTest {
- public:
-  void SetUpCommandLine(base::CommandLine* command_line) override {
-    ProfileKeyedServiceBrowserTest::SetUpCommandLine(command_line);
-    command_line->AppendSwitch(
-        enterprise_isolated_mode::switches::
-            kForceEnterpriseIsolatedModeReplacesIncognito);
-  }
-
  private:
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
-  // `kForceEnterpriseIsolatedModeReplacesIncognito` is ignored on Stable and
-  // Beta channels, and Chrome-branded builds default to Stable unless
-  // overridden.
-  chrome::ScopedChannelOverride channel_override_{
-      chrome::ScopedChannelOverride::Channel::kDev};
-#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
+  enterprise_isolated_mode::ScopedIsolatedModeOverrideForTesting
+      scoped_isolated_mode_;
 };
 
 // This test forces the creation of all registered KeyedServices on an

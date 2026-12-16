@@ -4,6 +4,9 @@
 
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 
+#include <string_view>
+
+#include "base/i18n/language_tag.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/gtest_util.h"
 #include "base/test/with_feature_override.h"
@@ -20,10 +23,10 @@
 #include "components/autofill/core/browser/proto/server.pb.h"
 #include "components/autofill/core/browser/test_utils/entity_data_test_util.h"
 #include "components/autofill/core/common/autofill_features.h"
-#include "components/personal_context/proto/features/at_memory.pb.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace autofill {
 namespace {
@@ -35,10 +38,13 @@ using ::testing::SizeIs;
 
 using enum AttributeTypeName;
 
-constexpr char kAppLocaleUS[] = "en-US";
+constexpr base::i18n::LanguageTag kAppLocaleUS =
+    base::i18n::GetKnownLanguageTag("en-US");
+constexpr base::i18n::LanguageTag kUndLocale =
+    base::i18n::GetKnownLanguageTag("und");
 
 struct GetInfoParams {
-  std::string app_locale = "";
+  base::i18n::LanguageTag app_locale = kUndLocale;
   std::optional<AutofillFormatString> format_string;
 };
 
@@ -214,13 +220,15 @@ TEST_F(AutofillEntityInstanceTest, Attributes) {
 TEST_F(AutofillEntityInstanceTest, Attributes_NormalizedType) {
   AttributeInstance passport_name((AttributeType(kPassportName)));
   passport_name.SetInfo(NAME_FULL, u"John Doe",
-                        /*app_locale=*/"", /*format_string=*/std::nullopt,
+                        /*app_locale=*/kUndLocale,
+                        /*format_string=*/std::nullopt,
                         VerificationStatus::kObserved);
   passport_name.FinalizeInfo();
 
   AttributeInstance passport_number((AttributeType(kPassportNumber)));
   passport_number.SetInfo(PASSPORT_NUMBER, u"LR0123456",
-                          /*app_locale=*/"", /*format_string=*/std::nullopt,
+                          /*app_locale=*/kUndLocale,
+                          /*format_string=*/std::nullopt,
                           VerificationStatus::kObserved);
 
   EXPECT_EQ(GetInfo(passport_name, NAME_FULL), u"John Doe");
@@ -238,7 +246,8 @@ TEST_F(AutofillEntityInstanceTest, Attributes_NormalizedType) {
 TEST_F(AutofillEntityInstanceTest, Attributes_CountryLocalization) {
   AttributeInstance passport_country((AttributeType(kPassportCountry)));
   passport_country.SetInfo(PASSPORT_ISSUING_COUNTRY, u"SE",
-                           /*app_locale=*/"", /*format_string=*/std::nullopt,
+                           /*app_locale=*/kUndLocale,
+                           /*format_string=*/std::nullopt,
                            VerificationStatus::kObserved);
 
   EXPECT_EQ(GetInfo(passport_country, PASSPORT_ISSUING_COUNTRY,
@@ -252,12 +261,13 @@ TEST_F(AutofillEntityInstanceTest, Attributes_CountryLocalization) {
       u"Sweden");
 
   EXPECT_EQ(GetInfo(passport_country, PASSPORT_ISSUING_COUNTRY,
-                    {.app_locale = "de-DE"}),
+                    {.app_locale = base::i18n::GetKnownLanguageTag("de-DE")}),
             u"Schweden");
-  EXPECT_EQ(
-      GetInfo(passport_country, ADDRESS_HOME_COUNTRY, {.app_locale = "de-DE"}),
-      u"Schweden");
-  EXPECT_EQ(GetInfo(passport_country, UNKNOWN_TYPE, {.app_locale = "de-DE"}),
+  EXPECT_EQ(GetInfo(passport_country, ADDRESS_HOME_COUNTRY,
+                    {.app_locale = base::i18n::GetKnownLanguageTag("de-DE")}),
+            u"Schweden");
+  EXPECT_EQ(GetInfo(passport_country, UNKNOWN_TYPE,
+                    {.app_locale = base::i18n::GetKnownLanguageTag("de-DE")}),
             u"Schweden");
 }
 
@@ -265,7 +275,8 @@ TEST_F(AutofillEntityInstanceTest, Attributes_CountryLocalization) {
 TEST_F(AutofillEntityInstanceTest, Attributes_StructuredName) {
   AttributeInstance passport_name((AttributeType(kPassportName)));
   passport_name.SetInfo(NAME_FULL, u"Some Name",
-                        /*app_locale=*/"", /*format_string=*/std::nullopt,
+                        /*app_locale=*/kUndLocale,
+                        /*format_string=*/std::nullopt,
                         VerificationStatus::kObserved);
   passport_name.FinalizeInfo();
 
@@ -291,7 +302,8 @@ TEST_F(AutofillEntityInstanceTest, Attributes_IdentificationNumbers) {
   {
     AttributeInstance passport_number((AttributeType(kPassportNumber)));
     passport_number.SetInfo(PASSPORT_NUMBER, u"LR0123456",
-                            /*app_locale=*/"", /*format_string=*/std::nullopt,
+                            /*app_locale=*/kUndLocale,
+                            /*format_string=*/std::nullopt,
                             VerificationStatus::kObserved);
     EXPECT_EQ(GetInfo(passport_number, PASSPORT_NUMBER), u"LR0123456");
     EXPECT_EQ(GetInfo(passport_number, PASSPORT_NUMBER,
@@ -316,7 +328,7 @@ TEST_F(AutofillEntityInstanceTest, Attributes_IdentificationNumbers) {
     // A non-identification-number attribute must ignore the affix format
     // string.
     AttributeInstance vehicle_make((AttributeType(kVehicleMake)));
-    vehicle_make.SetInfo(VEHICLE_MAKE, u"Mercedes", /*app_locale=*/"",
+    vehicle_make.SetInfo(VEHICLE_MAKE, u"Mercedes", /*app_locale=*/kUndLocale,
                          /*format_string=*/std::nullopt,
                          VerificationStatus::kObserved);
     EXPECT_EQ(GetInfo(vehicle_make, VEHICLE_MAKE,
@@ -345,7 +357,7 @@ TEST_F(AutofillEntityInstanceTest, Attributes_Date) {
 
   AttributeInstance passport_name((AttributeType(kPassportIssueDate)));
   passport_name.SetInfo(PASSPORT_ISSUE_DATE, u"2001-02-03",
-                        /*app_locale=*/"", from_date(u"YYYY-MM-DD"),
+                        /*app_locale=*/kUndLocale, from_date(u"YYYY-MM-DD"),
                         VerificationStatus::kNoStatus);
 
   EXPECT_EQ(GetInfo(passport_name, PASSPORT_ISSUE_DATE), u"2001-02-03");
@@ -353,7 +365,7 @@ TEST_F(AutofillEntityInstanceTest, Attributes_Date) {
                     {.format_string = from_date(u"DD/MM/YYYY")}),
             u"03/02/2001");
   EXPECT_EQ(GetInfo(passport_name, PASSPORT_ISSUE_DATE,
-                    {.app_locale = "en_US",
+                    {.app_locale = kAppLocaleUS,
                      .format_string = from_icu_date(u"MMM d")}),
             u"Feb 3");
   // Incompatible format strings must be ignored and fall back to YYYY-MM-DD.
@@ -381,7 +393,7 @@ TEST_F(AutofillEntityInstanceTest, AttributesFlightFormat) {
     AttributeInstance flight_number(
         (AttributeType(kFlightReservationFlightNumber)));
     flight_number.SetInfo(
-        FLIGHT_RESERVATION_FLIGHT_NUMBER, u"LH89", /*app_locale*/ "",
+        FLIGHT_RESERVATION_FLIGHT_NUMBER, u"LH89", /*app_locale=*/kUndLocale,
         /*format_string=*/std::nullopt, VerificationStatus::kNoStatus);
     EXPECT_EQ(GetInfo(flight_number, FLIGHT_RESERVATION_FLIGHT_NUMBER),
               u"LH89");
@@ -406,7 +418,7 @@ TEST_F(AutofillEntityInstanceTest, AttributesFlightFormat) {
   {
     // A non-flight attribute must ignore the format string.
     AttributeInstance vehicle_make((AttributeType(kVehicleMake)));
-    vehicle_make.SetInfo(VEHICLE_MAKE, u"Mercedes", /*app_locale=*/"",
+    vehicle_make.SetInfo(VEHICLE_MAKE, u"Mercedes", /*app_locale=*/kUndLocale,
                          /*format_string=*/std::nullopt,
                          VerificationStatus::kObserved);
     EXPECT_EQ(GetInfo(vehicle_make, FLIGHT_RESERVATION_FLIGHT_NUMBER,
@@ -423,7 +435,7 @@ TEST_F(AutofillEntityInstanceTest, Attributes_SetInfoWithIcuDate_CheckFails) {
   EXPECT_DEATH_IF_SUPPORTED(
       attribute.SetInfo(
           FLIGHT_RESERVATION_DEPARTURE_DATE, u"2025-01-01",
-          /*app_locale=*/"", /*format_string=*/
+          /*app_locale=*/kUndLocale, /*format_string=*/
           AutofillFormatString(u"YYYY-MM-DD", FormatString_Type_ICU_DATE),
           VerificationStatus::kObserved),
       "");
@@ -476,8 +488,8 @@ TEST_F(
   const AttributeInstance& old_attribute = result.mergeable_attributes[0];
   base::optional_ref<const AttributeInstance> new_attribute =
       new_entity.attribute(AttributeType(kPassportExpirationDate));
-  EXPECT_EQ(old_attribute.GetCompleteInfo(/*app_locale=*/""),
-            new_attribute->GetCompleteInfo(/*app_locale=*/""));
+  EXPECT_EQ(old_attribute.GetCompleteInfo(/*app_locale=*/kUndLocale),
+            new_attribute->GetCompleteInfo(/*app_locale=*/kUndLocale));
   EXPECT_FALSE(result.is_subset);
 }
 
@@ -645,11 +657,11 @@ TEST_F(AutofillEntityInstanceTest, FormatFlightDepartureDate) {
   AttributeType type(kFlightReservationDepartureDate);
   AttributeInstance attribute(type);
   attribute.SetInfo(FLIGHT_RESERVATION_DEPARTURE_DATE, u"2025-01-01",
-                    /*app_locale=*/"", /*format_string=*/
+                    /*app_locale=*/kUndLocale, /*format_string=*/
                     AutofillFormatString(u"YYYY-MM-DD", FormatString_Type_DATE),
                     VerificationStatus::kObserved);
   EXPECT_EQ(GetInfo(attribute, FLIGHT_RESERVATION_DEPARTURE_DATE,
-                    {.app_locale = "en_US",
+                    {.app_locale = kAppLocaleUS,
                      .format_string = AutofillFormatString(
                          u"MMM d", FormatString_Type_ICU_DATE)}),
             u"Jan 1");
@@ -667,47 +679,6 @@ TEST_F(AutofillEntityInstanceTest, SetMetadata) {
       .use_date = base::Time::Now() + base::Days(2)};
   entity.set_metadata(new_metadata);
   EXPECT_EQ(entity.metadata(), new_metadata);
-}
-
-// Tests that GetTypedValue() returns the country code for a country attribute.
-TEST_F(AutofillEntityInstanceTest, GetTypedValue_Country) {
-  AttributeType type(kPassportCountry);
-  AttributeInstance attribute(type);
-  attribute.SetInfo(PASSPORT_ISSUING_COUNTRY, u"United States",
-                    /*app_locale=*/"en_US",
-                    /*format_string=*/std::nullopt,
-                    VerificationStatus::kObserved);
-  personal_context::proto::TypedValue val = attribute.GetTypedValue();
-  EXPECT_TRUE(val.has_country_code());
-  EXPECT_EQ(val.country_code(), "US");
-}
-
-// Tests that GetTypedValue() returns the date proto for a date attribute.
-TEST_F(AutofillEntityInstanceTest, GetTypedValue_Date) {
-  AttributeType type(kFlightReservationDepartureDate);
-  AttributeInstance attribute(type);
-  attribute.SetInfo(FLIGHT_RESERVATION_DEPARTURE_DATE, u"2025-01-01",
-                    /*app_locale=*/"en_US",
-                    AutofillFormatString(u"YYYY-MM-DD", FormatString_Type_DATE),
-                    VerificationStatus::kObserved);
-  personal_context::proto::TypedValue val = attribute.GetTypedValue();
-  EXPECT_TRUE(val.has_date());
-  EXPECT_EQ(val.date().year(), 2025);
-  EXPECT_EQ(val.date().month(), 1);
-  EXPECT_EQ(val.date().day(), 1);
-}
-
-// Tests that GetTypedValue() returns an unset TypedValue for a string
-// attribute.
-TEST_F(AutofillEntityInstanceTest, GetTypedValue_Unset) {
-  AttributeType type(kPassportNumber);
-  AttributeInstance attribute(type);
-  attribute.SetInfo(PASSPORT_NUMBER, u"12345", /*app_locale=*/"en_US",
-                    /*format_string=*/std::nullopt,
-                    VerificationStatus::kObserved);
-  personal_context::proto::TypedValue val = attribute.GetTypedValue();
-  EXPECT_EQ(val.value_case(),
-            personal_context::proto::TypedValue::VALUE_NOT_SET);
 }
 
 // Tests that calling `set_metadata` with a different GUID causes a CHECK
@@ -1100,32 +1071,51 @@ TEST_F(AutofillEntityInstanceTest, DoesEntityTypeSupportAffiliations) {
   }
 }
 
-TEST_F(AutofillEntityInstanceTest, IsAffiliatedWithUrl) {
+TEST_F(AutofillEntityInstanceTest, IsAffiliatedWithOrigin) {
+  auto make_origin = [](std::string_view url) {
+    return url::Origin::Create(GURL(url));
+  };
+
   const EntityInstance order =
       test::GetOrderEntityInstance({.merchant_domain = u"amazon.com"});
-  EXPECT_TRUE(order.IsAffiliatedWithUrl(GURL("https://amazon.com/orders")));
+  const url::Origin amazon_origin = make_origin("https://amazon.com/orders");
+  EXPECT_TRUE(order.IsAffiliatedWithOrigin(amazon_origin));
+  EXPECT_TRUE(order.IsAffiliatedWithOrigin(
+      make_origin("https://shop.amazon.com/checkout")));
   EXPECT_TRUE(
-      order.IsAffiliatedWithUrl(GURL("https://shop.amazon.com/checkout")));
-  EXPECT_FALSE(order.IsAffiliatedWithUrl(GURL("https://bestbuy.com")));
-  EXPECT_FALSE(order.IsAffiliatedWithUrl(GURL()));
+      order.IsAffiliatedWithOrigin(make_origin("http://amazon.com/orders")));
+  EXPECT_TRUE(order.IsAffiliatedWithOrigin(make_origin(
+      "blob:https://amazon.com/550e8400-e29b-41d4-a716-446655440000")));
+  EXPECT_FALSE(
+      order.IsAffiliatedWithOrigin(make_origin("https://bestbuy.com")));
+  EXPECT_FALSE(order.IsAffiliatedWithOrigin(url::Origin()));
+  EXPECT_FALSE(
+      order.IsAffiliatedWithOrigin(amazon_origin.DeriveNewOpaqueOrigin()));
+  EXPECT_FALSE(order.IsAffiliatedWithOrigin(
+      make_origin("file://amazon.com/orders.html")));
+  EXPECT_FALSE(order.IsAffiliatedWithOrigin(
+      make_origin("blob:null/550e8400-e29b-41d4-a716-446655440000")));
 
   const EntityInstance order_with_scheme =
       test::GetOrderEntityInstance({.merchant_domain = u"https://amazon.com"});
-  EXPECT_TRUE(
-      order_with_scheme.IsAffiliatedWithUrl(GURL("https://amazon.com")));
+  EXPECT_TRUE(order_with_scheme.IsAffiliatedWithOrigin(amazon_origin));
 
   const EntityInstance order_empty_domain =
       test::GetOrderEntityInstance({.merchant_domain = u""});
-  EXPECT_FALSE(
-      order_empty_domain.IsAffiliatedWithUrl(GURL("https://amazon.com")));
+  EXPECT_FALSE(order_empty_domain.IsAffiliatedWithOrigin(amazon_origin));
 
   const EntityInstance shipment =
       test::GetShipmentEntityInstance({.carrier_domain = u"ups.com"});
-  EXPECT_TRUE(shipment.IsAffiliatedWithUrl(GURL("https://www.ups.com/track")));
-  EXPECT_FALSE(shipment.IsAffiliatedWithUrl(GURL("https://fedex.com/track")));
+  const url::Origin ups_origin = make_origin("https://www.ups.com/track");
+  EXPECT_TRUE(shipment.IsAffiliatedWithOrigin(ups_origin));
+  EXPECT_FALSE(
+      shipment.IsAffiliatedWithOrigin(make_origin("https://fedex.com/track")));
+  EXPECT_FALSE(
+      shipment.IsAffiliatedWithOrigin(ups_origin.DeriveNewOpaqueOrigin()));
 
   const EntityInstance passport = test::GetPassportEntityInstance();
-  EXPECT_FALSE(passport.IsAffiliatedWithUrl(GURL("https://example.com")));
+  EXPECT_FALSE(
+      passport.IsAffiliatedWithOrigin(make_origin("https://example.com")));
 }
 
 }  // namespace

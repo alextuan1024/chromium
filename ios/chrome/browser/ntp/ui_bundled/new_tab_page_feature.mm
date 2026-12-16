@@ -11,8 +11,6 @@
 #import "ios/chrome/browser/authentication/ui_bundled/cells/signin_promo_view_constants.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
-#import "ui/base/device_form_factor.h"
 
 #pragma mark - Feature declarations
 
@@ -33,6 +31,8 @@ BASE_FEATURE(kNewTabPageUICleanup, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kNewTabPageEphemeralTheme, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kAimButtonRefactor, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kAimAsMvtDebugReactivate, base::FEATURE_DISABLED_BY_DEFAULT);
 
 #pragma mark - Feature parameters
 
@@ -133,12 +133,7 @@ bool UseFeedEligibilityService() {
 }
 
 bool IsAimEnabledInNtp() {
-  if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET &&
-      !base::FeatureList::IsEnabled(kAIMNTPEntrypointTablet)) {
-    return NO;
-  }
-
-  return YES;
+  return true;
 }
 
 AimButtonRefactorArm GetAimButtonRefactorArm() {
@@ -150,6 +145,31 @@ AimButtonRefactorArm GetAimButtonRefactorArm() {
         kAimButtonRefactorArmParamFeature.Get());
   }
   return AimButtonRefactorArm::kDisabled;
+}
+
+bool AreNTPQuickActionsEnabled() {
+  if (!IsAimEnabledInNtp()) {
+    return false;
+  }
+  switch (GetAimButtonRefactorArm()) {
+    case AimButtonRefactorArm::kFocusComposeboxAimQuickAction:
+    case AimButtonRefactorArm::kImageGenerationQuickAction:
+    case AimButtonRefactorArm::kAttachImageQuickAction:
+    case AimButtonRefactorArm::kGenerateAndAttachQuickActions:
+    case AimButtonRefactorArm::kDisabled:
+      return true;
+    case AimButtonRefactorArm::kAimAsModule:
+    case AimButtonRefactorArm::kAimAsMvt:
+    case AimButtonRefactorArm::kNoChips:
+      return false;
+  }
+}
+
+bool IsAimAsMvtDebugReactivateEnabled() {
+  if (GetAimButtonRefactorArm() != AimButtonRefactorArm::kAimAsMvt) {
+    return false;
+  }
+  return base::FeatureList::IsEnabled(kAimAsMvtDebugReactivate);
 }
 
 bool IsImageGenerationQuickActionEnabled() {

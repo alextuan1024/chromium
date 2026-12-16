@@ -25,6 +25,7 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tabmodel.NextTabPolicy.NextTabPolicySupplier;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot;
+import org.chromium.chrome.browser.ui.browser_window.NativeBrowserWindowInterface;
 import org.chromium.components.split_tabs.SplitTabId;
 import org.chromium.components.split_tabs.SplitTabVisualData;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
@@ -66,6 +67,9 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
     private final Callback<@Nullable Tab> mDelegateModelCurrentTabSupplierObserver;
     private final SettableNullableObservableSupplier<Tab> mCurrentTabSupplier =
             ObservableSuppliers.createNullable();
+    private final Callback<List<Tab>> mDelegateModelForegroundTabsSupplierObserver;
+    private final SettableNonNullObservableSupplier<List<Tab>> mForegroundTabsSupplier =
+            ObservableSuppliers.createNonNull(Collections.emptyList());
     private final Callback<Integer> mDelegateModelTabCountSupplierObserver;
     private final SettableNonNullObservableSupplier<Integer> mTabCountSupplier =
             ObservableSuppliers.createNonNull(0);
@@ -105,7 +109,7 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
                 }
             };
 
-    private long mNativeAndroidBrowserWindow;
+    private @Nullable JniPtr<NativeBrowserWindowInterface> mNativeAndroidBrowserWindow;
     private TabModelInternal mDelegateModel;
     private int mCountOfAddingOrClosingTabs;
     private boolean mActive;
@@ -117,6 +121,12 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
         mDelegate = tabModelCreator;
         mDelegateModel = EmptyTabModel.getInstance(true);
         mDelegateModelCurrentTabSupplierObserver = mCurrentTabSupplier::set;
+        mDelegateModelForegroundTabsSupplierObserver =
+                tabs -> {
+                    if (!mForegroundTabsSupplier.get().equals(tabs)) {
+                        mForegroundTabsSupplier.set(tabs);
+                    }
+                };
         mDelegateModelTabCountSupplierObserver = mTabCountSupplier::set;
     }
 
@@ -126,13 +136,16 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
         if (!(mDelegateModel instanceof EmptyTabModel)) return;
 
         mDelegateModel = mDelegate.createTabModel();
-        if (mNativeAndroidBrowserWindow != 0) {
+        if (mNativeAndroidBrowserWindow != null) {
             mDelegateModel.associateWithBrowserWindow(mNativeAndroidBrowserWindow);
         }
         mDelegateModel.setActive(mActive);
         mDelegateModel
                 .getCurrentTabSupplier()
                 .addSyncObserverAndPostIfNonNull(mDelegateModelCurrentTabSupplierObserver);
+        mDelegateModel
+                .getForegroundTabsSupplier()
+                .addSyncObserverAndPostIfNonNull(mDelegateModelForegroundTabsSupplierObserver);
         mDelegateModel
                 .getTabCountSupplier()
                 .addSyncObserverAndPostIfNonNull(mDelegateModelTabCountSupplierObserver);
@@ -166,9 +179,13 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
         mDelegateModel
                 .getCurrentTabSupplier()
                 .removeObserver(mDelegateModelCurrentTabSupplierObserver);
+        mDelegateModel
+                .getForegroundTabsSupplier()
+                .removeObserver(mDelegateModelForegroundTabsSupplierObserver);
         mDelegateModel.getTabCountSupplier().removeObserver(mDelegateModelTabCountSupplierObserver);
         mDelegateModel.destroy();
         mCurrentTabSupplier.set(null);
+        mForegroundTabsSupplier.set(Collections.emptyList());
         mTabCountSupplier.set(0);
 
         mDelegateModel = EmptyTabModel.getInstance(true);
@@ -201,17 +218,18 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
     }
 
     @Override
-    public void associateWithBrowserWindow(long nativeAndroidBrowserWindow) {
-        assert mNativeAndroidBrowserWindow == 0;
+    public void associateWithBrowserWindow(
+            JniPtr<NativeBrowserWindowInterface> nativeAndroidBrowserWindow) {
+        assert mNativeAndroidBrowserWindow == null;
         mNativeAndroidBrowserWindow = nativeAndroidBrowserWindow;
         mDelegateModel.associateWithBrowserWindow(nativeAndroidBrowserWindow);
     }
 
     @Override
     public void dissociateWithBrowserWindow() {
-        assert mNativeAndroidBrowserWindow != 0;
+        assert mNativeAndroidBrowserWindow != null;
         mDelegateModel.dissociateWithBrowserWindow();
-        mNativeAndroidBrowserWindow = 0;
+        mNativeAndroidBrowserWindow = null;
     }
 
     @Override
@@ -282,6 +300,11 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
     @Override
     public NullableObservableSupplier<Tab> getCurrentTabSupplier() {
         return mCurrentTabSupplier;
+    }
+
+    @Override
+    public NonNullObservableSupplier<List<Tab>> getForegroundTabsSupplier() {
+        return mForegroundTabsSupplier;
     }
 
     @Override
@@ -733,19 +756,26 @@ class IncognitoTabModelImpl implements IncognitoTabModelInternal {
 
     @Override
     public @Nullable SplitTabId createSplit(List<Tab> tabs, SplitTabVisualData visualData) {
-        // TODO(crbug.com/585322243): Implement this.
-        return null;
+        return mDelegateModel.createSplit(tabs, visualData);
+    }
+
+    @Override
+    public void unsplit(SplitTabId splitTabId) {
+        mDelegateModel.unsplit(splitTabId);
+    }
+
+    @Override
+    public void setSplitTabVisualData(SplitTabId splitTabId, SplitTabVisualData visualData) {
+        mDelegateModel.setSplitTabVisualData(splitTabId, visualData);
     }
 
     @Override
     public @Nullable SplitTabData getSplitTabData(SplitTabId splitTabId) {
-        // TODO(crbug.com/585322243): Implement this.
-        return null;
+        return mDelegateModel.getSplitTabData(splitTabId);
     }
 
     @Override
     public Set<SplitTabId> listSplits() {
-        // TODO(crbug.com/585322243): Implement this.
-        return Collections.emptySet();
+        return mDelegateModel.listSplits();
     }
 }

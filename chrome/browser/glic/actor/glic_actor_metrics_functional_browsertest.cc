@@ -4,11 +4,12 @@
 
 #include "chrome/browser/actor/actor_metrics.h"
 #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
-#include "chrome/browser/glic/actor/glic_actor_functional_browsertest.h"
 #include "chrome/browser/glic/actor/glic_actor_metrics.h"
 #include "chrome/browser/glic/actor/glic_actor_policy_checker.h"
+#include "chrome/browser/glic/actor/new_glic_actor_functional_browsertest.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/test_support/glic_test_util.h"
+#include "components/page_content_annotations/content/page_context_fetcher.h"
 #include "components/policy/core/browser/browser_policy_connector.h"
 #include "components/policy/core/common/management/management_service.h"
 #include "components/policy/core/common/mock_configuration_policy_provider.h"
@@ -27,7 +28,7 @@ using ::optimization_guide::proto::TabObservation;
 using ::page_content_annotations::FetchPageContextResult;
 
 class GlicActorMetricsFunctionalBrowserTest
-    : public GlicActorFunctionalBrowserTestBase {
+    : public GlicActorTestClientFunctionalBrowserTestBase {
  public:
   GlicActorMetricsFunctionalBrowserTest() = default;
   ~GlicActorMetricsFunctionalBrowserTest() override = default;
@@ -191,7 +192,7 @@ class GlicActorMetricsFunctionalBrowserTestWithDisabledPolicy
   }
 
   void SetUpOnMainThread() override {
-    policy::ManagementServiceFactory::GetForProfile(browser()->GetProfile())
+    policy::ManagementServiceFactory::GetForProfile(GetProfile())
         ->SetManagementAuthoritiesForTesting(
             policy::EnterpriseManagementAuthority::CLOUD);
     GlicActorMetricsFunctionalBrowserTestWithoutPolicyExemption::
@@ -204,7 +205,8 @@ class GlicActorMetricsFunctionalBrowserTestWithDisabledPolicy
                  nullptr);
     policy_provider_.UpdateChromePolicy(policies);
 
-    glic_test_service().SetModelExecutionCapability(true);
+    GlicTestEnvironment::GetService(GetProfile())
+        ->SetModelExecutionCapability(true);
   }
 
  private:
@@ -225,7 +227,7 @@ IN_PROC_BROWSER_TEST_F(GlicActorMetricsFunctionalBrowserTestWithDisabledPolicy,
 }
 
 class GlicActorPageContextMetricsFunctionalBrowserTest
-    : public GlicActorFunctionalBrowserTestBase {
+    : public GlicActorTestClientFunctionalBrowserTestBase {
  public:
   GlicActorPageContextMetricsFunctionalBrowserTest() = default;
   ~GlicActorPageContextMetricsFunctionalBrowserTest() override = default;
@@ -295,8 +297,9 @@ IN_PROC_BROWSER_TEST_F(GlicActorPageContextMetricsFunctionalBrowserTest,
       [&](size_t fetch_num, TabObservation* observation,
           const FetchPageContextResult&) {
         if (fetch_num == 1) {
-          observation->set_result(
-              TabObservation::TAB_OBSERVATION_PAGE_CONTEXT_NOT_ELIGIBLE);
+          observation->set_result(TabObservation::TAB_OBSERVATION_FETCH_ERROR);
+          observation->set_annotated_page_content_result(
+              TabObservation::ANNOTATED_PAGE_CONTENT_ERROR);
         } else {
           SuccessfulObservation(observation);
         }
@@ -316,8 +319,9 @@ IN_PROC_BROWSER_TEST_F(GlicActorPageContextMetricsFunctionalBrowserTest,
   RunTestWithPageContextResult(base::BindLambdaForTesting(
       [&](size_t fetch_num, TabObservation* observation,
           const FetchPageContextResult&) {
-        observation->set_result(
-            TabObservation::TAB_OBSERVATION_PAGE_CONTEXT_NOT_ELIGIBLE);
+        observation->set_result(TabObservation::TAB_OBSERVATION_FETCH_ERROR);
+        observation->set_annotated_page_content_result(
+            TabObservation::ANNOTATED_PAGE_CONTENT_ERROR);
       }));
 
   ASSERT_EQ(num_fetches(), 2ul);
@@ -325,6 +329,28 @@ IN_PROC_BROWSER_TEST_F(GlicActorPageContextMetricsFunctionalBrowserTest,
   histogram_tester.ExpectUniqueSample(
       ::actor::kActorPageContextObservationOutcome,
       ActorObservationOutcome::kFailureAfterRetry, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    GlicActorPageContextMetricsFunctionalBrowserTest,
+    ObservationOutcomeMetrics_PageContextNotEligibleFailure) {
+  base::HistogramTester histogram_tester;
+
+  RunTestWithPageContextResult(base::BindLambdaForTesting(
+      [&](size_t fetch_num, TabObservation* observation,
+          const FetchPageContextResult&) {
+        observation->set_result(
+            TabObservation::TAB_OBSERVATION_PAGE_CONTEXT_NOT_ELIGIBLE);
+      }));
+
+  ASSERT_EQ(num_fetches(), 1ul);
+
+  histogram_tester.ExpectUniqueSample(
+      ::actor::kActorPageContextObservationOutcome,
+      ActorObservationOutcome::kFailure, 1);
+  histogram_tester.ExpectUniqueSample(
+      ::actor::kActorPageContextTabObservationResult,
+      ActorTabObservationResult::kPageContextNotEligible, 1);
 }
 
 IN_PROC_BROWSER_TEST_F(GlicActorPageContextMetricsFunctionalBrowserTest,

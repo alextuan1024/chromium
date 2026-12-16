@@ -10,10 +10,16 @@
 #import "ios/chrome/browser/app_bar/ui/app_bar_background_view.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_constants.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_consumer.h"
+#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/layout_state_test_passkey_factory.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
+#import "ios/chrome/browser/shared/public/commands/actor_overlay_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
+#import "ios/chrome/browser/shared/ui/util/disabled_buttons_tap_gesture_recognizer.h"
+#import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
+#import "ios/chrome/browser/shared/ui/util/util_swift.h"
+#import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
@@ -23,14 +29,16 @@
 #import "ui/base/l10n/l10n_util_mac.h"
 
 @interface AppBarViewController (Testing) <UIContextMenuInteractionDelegate>
+- (void)didTapDisabledNavigationButton;
 @end
 
 namespace {
 
 using layout_state::LayoutStateTestPassKeyFactory;
 
-// Narrow frame size used to force button title truncation.
-constexpr CGRect kNarrowAppBarFrame = {{0, 0}, {100, 50}};
+// Enabled and dimmed button opacities.
+constexpr CGFloat kEnabledAlpha = 1.0;
+constexpr CGFloat kDisabledAlpha = 0.5;
 
 // Tests for the AppBarViewController state.
 class AppBarViewControllerTest : public PlatformTest {
@@ -142,18 +150,15 @@ TEST_F(AppBarViewControllerTest,
   EXPECT_FALSE(spacer2.hidden);
 }
 
-// Tests that rotation updates the stack view bottom constraint.
-TEST_F(AppBarViewControllerTest, TestRotationUpdatesStackViewConstraints) {
+// Tests that the initial angle update defers layout to the next layout pass,
+// while subsequent angle changes lay out synchronously.
+TEST_F(AppBarViewControllerTest, TestInitialAngleUpdateDefersLayout) {
   [view_controller_ updateForAngle:0];
+  EXPECT_TRUE(view_controller_.view.layer.needsLayout);
 
-  NSLayoutConstraint* bottomConstraint =
-      [view_controller_ valueForKey:@"stackViewBottomConstraint"];
-
-  EXPECT_EQ(bottomConstraint.constant, 0.0);
-
+  [view_controller_.view layoutIfNeeded];
   [view_controller_ updateForAngle:M_PI_2];
-
-  EXPECT_EQ(bottomConstraint.constant, 0.0);
+  EXPECT_FALSE(view_controller_.view.layer.needsLayout);
 }
 
 // Tests that rotation updates the height constraint dynamically.
@@ -282,13 +287,27 @@ TEST_F(AppBarViewControllerTest, TestAssistantButtonHighlightState) {
   highlightView = assistantHighlightView();
   ASSERT_NE(highlightView, nil);
   EXPECT_EQ(highlightView.alpha, 1.0);
-  EXPECT_TRUE(button.accessibilityTraits & UIAccessibilityTraitSelected);
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 
   // Verify button background color is clearColor, and highlightView is a
-  // subview.
+  // 36x36 circular subview using the shared circle background color.
   UIButtonConfiguration* config = button.configuration;
   EXPECT_TRUE(config.background.backgroundColor == [UIColor clearColor]);
   EXPECT_EQ(highlightView.superview, button);
+  EXPECT_EQ(highlightView.bounds.size.width, 36.0);
+  EXPECT_EQ(highlightView.bounds.size.height, 36.0);
+  EXPECT_EQ(highlightView.layer.cornerRadius, 18.0);
+  EXPECT_TRUE(highlightView.layer.masksToBounds);
+  UITraitCollection* light_traits = [UITraitCollection
+      traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+  UITraitCollection* dark_traits = [UITraitCollection
+      traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+  EXPECT_NSEQ([highlightView.backgroundColor
+                  resolvedColorWithTraitCollection:light_traits],
+              [UIColor.blackColor colorWithAlphaComponent:0.07]);
+  EXPECT_NSEQ([highlightView.backgroundColor
+                  resolvedColorWithTraitCollection:dark_traits],
+              [UIColor.blackColor colorWithAlphaComponent:0.25]);
 
   // Not highlighted again.
   [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAsk
@@ -303,12 +322,14 @@ TEST_F(AppBarViewControllerTest, TestAssistantButtonHighlightState) {
   EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 }
 
-// Tests that the assistant button in `kAccount` state sets the correct image
-// and no title.
-TEST_F(AppBarViewControllerTest, TestAssistantButtonStateAccount) {
+// Tests that the assistant button sets the correct image without a title for
+// each state, while preserving accessibility labels and matching avatar size to
+// the symbol.
+TEST_F(AppBarViewControllerTest, TestAssistantButtonStates) {
   UIButton* button = assistantButton();
   ASSERT_NE(button, nil);
 
+  // Signed-out account state.
   [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
                                 highlighted:NO
                                     enabled:YES
@@ -316,35 +337,18 @@ TEST_F(AppBarViewControllerTest, TestAssistantButtonStateAccount) {
                                    signedIn:NO];
   [button setNeedsUpdateConfiguration];
   [button layoutIfNeeded];
-
-  UIButtonConfiguration* config = button.configuration;
-  EXPECT_NSEQ(config.title, l10n_util::GetNSString(IDS_IOS_APP_BAR_SIGN_IN));
-  EXPECT_NE(config.image, nil);
-}
-
-// Tests that the assistant button in `kAccount` state sets the avatar image
-// sized to match the reference symbol so its label aligns vertically with the
-// other buttons.
-TEST_F(AppBarViewControllerTest, TestAssistantButtonStateAccountWithAvatar) {
-  UIButton* button = assistantButton();
-  ASSERT_NE(button, nil);
-
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:NO];
-  [button setNeedsUpdateConfiguration];
-  [button layoutIfNeeded];
+  EXPECT_EQ(button.configuration.title, nil);
+  EXPECT_NE(button.configuration.image, nil);
+  EXPECT_NSEQ(button.accessibilityLabel,
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_SIGN_IN));
   CGSize symbol_size = button.configuration.image.size;
 
+  // Signed-in account state with avatar resized to match symbol dimensions.
   UIGraphicsImageRenderer* renderer =
       [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(10, 10)];
   UIImage* mock_avatar =
       [renderer imageWithActions:^(UIGraphicsImageRendererContext* context){
-          // Draw nothing, just want an empty image with size 10x10.
       }];
-
   [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
                                 highlighted:NO
                                     enabled:YES
@@ -352,29 +356,48 @@ TEST_F(AppBarViewControllerTest, TestAssistantButtonStateAccountWithAvatar) {
                                    signedIn:YES];
   [button setNeedsUpdateConfiguration];
   [button layoutIfNeeded];
+  EXPECT_EQ(button.configuration.title, nil);
+  ASSERT_NE(button.configuration.image, nil);
+  EXPECT_EQ(button.configuration.image.size.width, symbol_size.width);
+  EXPECT_EQ(button.configuration.image.size.height, symbol_size.height);
 
-  UIButtonConfiguration* config = button.configuration;
-  EXPECT_NSEQ(config.title, l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
-  ASSERT_NE(config.image, nil);
-  EXPECT_EQ(config.image.size.width, symbol_size.width);
-  EXPECT_EQ(config.image.size.height, symbol_size.height);
-
-  view_controller_.view.frame = CGRectMake(0, 0, 390, 80);
-  [view_controller_.view setNeedsLayout];
-  [view_controller_.view layoutIfNeeded];
-  UIButton* new_tab_button = openNewTabButton();
+  // Incognito account accessibility label when signed out.
+  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
+                                highlighted:NO
+                                    enabled:YES
+                                     avatar:nil
+                                   signedIn:NO];
+  [view_controller_ setIncognito:YES];
+  [button setNeedsUpdateConfiguration];
   [button layoutIfNeeded];
-  [new_tab_button layoutIfNeeded];
-  CGRect assistant_title_frame =
-      [button.titleLabel convertRect:button.titleLabel.bounds
-                              toView:view_controller_.view];
-  CGRect new_tab_title_frame =
-      [new_tab_button.titleLabel convertRect:new_tab_button.titleLabel.bounds
-                                      toView:view_controller_.view];
-  EXPECT_NEAR(CGRectGetMinY(assistant_title_frame),
-              CGRectGetMinY(new_tab_title_frame), 0.5);
-  EXPECT_NEAR(CGRectGetMaxY(assistant_title_frame),
-              CGRectGetMaxY(new_tab_title_frame), 0.5);
+  EXPECT_EQ(button.configuration.title, nil);
+  EXPECT_NSEQ(button.accessibilityLabel,
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
+  [view_controller_ setIncognito:NO];
+
+  // AIM state.
+  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAIM
+                                highlighted:NO
+                                    enabled:YES
+                                     avatar:nil
+                                   signedIn:NO];
+  [button setNeedsUpdateConfiguration];
+  [button layoutIfNeeded];
+  EXPECT_EQ(button.configuration.title, nil);
+  EXPECT_NE(button.configuration.image, nil);
+  EXPECT_NSEQ(button.accessibilityLabel,
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GOOGLE));
+
+  // Lens state.
+  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kLens
+                                highlighted:NO
+                                    enabled:YES
+                                     avatar:nil
+                                   signedIn:NO];
+  [button setNeedsUpdateConfiguration];
+  [button layoutIfNeeded];
+  EXPECT_EQ(button.configuration.title, nil);
+  EXPECT_NE(button.configuration.image, nil);
 }
 
 // Tests that the tab grid button has the correct accessibility label and
@@ -430,78 +453,9 @@ TEST_F(AppBarViewControllerTest, TestTabGridButtonAccessibilityValue) {
   EXPECT_NSEQ(button.accessibilityValue, @"0");
 }
 
-// Tests that assistant button in kAIM state sets correct image, title, and
-// accessibility label.
-TEST_F(AppBarViewControllerTest, TestAssistantButtonStateAIM) {
-  UIButton* button = assistantButton();
-  ASSERT_NE(button, nil);
-
-  // Test full title when width is default (or 0).
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAIM
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:NO];
-  [button setNeedsUpdateConfiguration];
-  [button layoutIfNeeded];
-
-  UIButtonConfiguration* config = button.configuration;
-  EXPECT_NSEQ(config.title, l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GOOGLE));
-  EXPECT_NSEQ(button.accessibilityLabel,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GOOGLE));
-  EXPECT_NE(config.image, nil);
-
-  // Set the view width to a very small size to force truncation.
-  view_controller_.view.frame = kNarrowAppBarFrame;
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAIM
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:NO];
-  [button setNeedsUpdateConfiguration];
-  [button layoutIfNeeded];
-
-  config = button.configuration;
-  EXPECT_NSEQ(config.title, l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK));
-  EXPECT_NSEQ(button.accessibilityLabel,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GOOGLE));
-}
-
-// Tests that assistant button in kLens state sets correct image and title.
-TEST_F(AppBarViewControllerTest, TestAssistantButtonStateLens) {
-  UIButton* button = assistantButton();
-  ASSERT_NE(button, nil);
-
-  // Test full title when width is default (or 0).
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kLens
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:NO];
-  [button setNeedsUpdateConfiguration];
-  [button layoutIfNeeded];
-
-  UIButtonConfiguration* config = button.configuration;
-  EXPECT_NSEQ(config.title, l10n_util::GetNSString(IDS_IOS_LENS_PRODUCT_NAME));
-  EXPECT_NE(config.image, nil);
-
-  // Set the view width to a very small size to force truncation.
-  view_controller_.view.frame = kNarrowAppBarFrame;
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kLens
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:NO];
-  [button setNeedsUpdateConfiguration];
-  [button layoutIfNeeded];
-
-  config = button.configuration;
-  EXPECT_NSEQ(config.title,
-              l10n_util::GetNSString(IDS_IOS_LENS_PRODUCT_NAME_TRUNCATED));
-}
-
-// Tests that assistant button has correct accessibility label in portrait and
-// rotated modes.
+// Tests that the assistant button updates its accessibility label (without
+// `UIAccessibilityTraitSelected`) when Gemini is closed and open in both
+// portrait and rotated modes.
 TEST_F(AppBarViewControllerTest, TestAssistantButtonAccessibilityLabel) {
   UIButton* button = assistantButton();
   ASSERT_NE(button, nil);
@@ -512,106 +466,51 @@ TEST_F(AppBarViewControllerTest, TestAssistantButtonAccessibilityLabel) {
                                      avatar:nil
                                    signedIn:NO];
 
-  // Verify in portrait mode (angle 0).
+  // Verify in portrait mode (angle 0) when Gemini is closed.
   [view_controller_ updateForAngle:0];
   EXPECT_NSEQ(button.accessibilityLabel,
               l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GEMINI));
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 
-  // Verify in rotated/landscape mode (angle M_PI_2). Title should be nil, but
-  // accessibilityLabel should still be set.
+  // Verify in rotated/landscape mode (angle M_PI_2) when Gemini is closed.
+  // Title should be nil, but accessibilityLabel should still be set.
   [view_controller_ updateForAngle:M_PI_2];
   EXPECT_EQ(button.configuration.title, nil);
   EXPECT_NSEQ(button.accessibilityLabel,
               l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GEMINI));
-}
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 
-// Tests that the assistant button in `kAccount` state uses the Account title
-// and accessibility label in incognito, regardless of sign-in status.
-TEST_F(AppBarViewControllerTest,
-       TestAssistantButtonAccountIncognitoAccessibilityLabel) {
-  UIButton* button = assistantButton();
-  ASSERT_NE(button, nil);
-
-  // Assert "Sign In" title and accessibility label are used in non-incognito
-  // when signed out.
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
-                                highlighted:NO
+  // Verify when Gemini is open (`highlighted` is YES) in landscape mode.
+  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAsk
+                                highlighted:YES
                                     enabled:YES
                                      avatar:nil
                                    signedIn:NO];
-  [view_controller_ setIncognito:NO];
   [button setNeedsUpdateConfiguration];
   [button layoutIfNeeded];
-  EXPECT_NSEQ(button.configuration.title,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_SIGN_IN));
   EXPECT_NSEQ(button.accessibilityLabel,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_SIGN_IN));
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_CLOSE_GEMINI));
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 
-  // Assert "Account" title and accessibility label are used in incognito for
-  // any value of `signedIn`.
-  [view_controller_ setIncognito:YES];
+  // Verify when Gemini is open (`highlighted` is YES) in portrait mode.
+  [view_controller_ updateForAngle:0];
   [button setNeedsUpdateConfiguration];
   [button layoutIfNeeded];
-  EXPECT_NSEQ(button.configuration.title,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
   EXPECT_NSEQ(button.accessibilityLabel,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_CLOSE_GEMINI));
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 
-  [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAccount
-                                highlighted:NO
-                                    enabled:YES
-                                     avatar:nil
-                                   signedIn:YES];
-  EXPECT_NSEQ(button.configuration.title,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
-  EXPECT_NSEQ(button.accessibilityLabel,
-              l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT));
-}
-
-// Tests that when labels are hidden (e.g. assistant container invoked),
-// viewWillLayoutSubviews does not cause infinite re-entrancy or crashes due to
-// title updaters repeatedly modifying button configurations.
-TEST_F(AppBarViewControllerTest, TestIdempotentTitleUpdatesWithHiddenLabels) {
-  [layout_state_ setAssistantContainerInvoked:YES
-                                      passKey:LayoutStateTestPassKeyFactory::
-                                                  CreateSceneKey()];
-
+  // Verify returning to closed state restores "Ask Gemini".
   [view_controller_ setAssistantButtonState:AppBarAssistantButtonState::kAsk
                                 highlighted:NO
                                     enabled:YES
                                      avatar:nil
                                    signedIn:NO];
-  // Trigger multiple layout passes to verify idempotency and absence of
-  // infinite recursion.
-  [view_controller_.view setNeedsLayout];
-  [view_controller_.view layoutIfNeeded];
-
-  UIButton* assistantButton = [view_controller_ valueForKey:@"assistantButton"];
-  EXPECT_EQ(assistantButton.configuration.title, nil);
-
-  [view_controller_.view setNeedsLayout];
-  [view_controller_.view layoutIfNeeded];
-
-  EXPECT_EQ(assistantButton.configuration.title, nil);
-}
-
-// Tests that invoking and dismissing the Gemini floaty hides and restores the
-// button titles.
-TEST_F(AppBarViewControllerTest, TestGeminiFloatyDismissalRestoresTitle) {
-  UIButton* button = assistantButton();
-  EXPECT_NE(button.configuration.title, nil);
-
-  // Invoke Gemini floaty.
-  [layout_state_
-      setGeminiFloatyInvoked:YES
-                     passKey:LayoutStateTestPassKeyFactory::CreateSceneKey()];
-  EXPECT_EQ(button.configuration.title, nil);
-
-  // Dismiss Gemini floaty.
-  [layout_state_
-      setGeminiFloatyInvoked:NO
-                     passKey:LayoutStateTestPassKeyFactory::CreateSceneKey()];
-  EXPECT_NE(button.configuration.title, nil);
+  [button setNeedsUpdateConfiguration];
+  [button layoutIfNeeded];
+  EXPECT_NSEQ(button.accessibilityLabel,
+              l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GEMINI));
+  EXPECT_FALSE(button.accessibilityTraits & UIAccessibilityTraitSelected);
 }
 
 using AppBarViewControllerTestManual = PlatformTest;
@@ -802,11 +701,9 @@ TEST_F(AppBarViewControllerTest, TestTabGridSymbolUpdatedWhenHidden) {
   }
 }
 
-// Test that the user interface style is overridden to dark in the Tab Grid or
-// Incognito when `kLightAppBar` is enabled.
-TEST_F(AppBarViewControllerTest, TestLightAppBarInterfaceStyle) {
-  base::test::ScopedFeatureList scoped_feature_list(kLightAppBar);
-
+// Tests that the user interface style is overridden to dark in the Tab Grid or
+// Incognito.
+TEST_F(AppBarViewControllerTest, TestInterfaceStyle) {
   EXPECT_EQ(view_controller_.overrideUserInterfaceStyle,
             UIUserInterfaceStyleUnspecified);
 
@@ -827,60 +724,28 @@ TEST_F(AppBarViewControllerTest, TestLightAppBarInterfaceStyle) {
             UIUserInterfaceStyleUnspecified);
 }
 
-// Test that the user interface style is not overridden when `kLightAppBar` is
-// disabled.
-TEST_F(AppBarViewControllerTest, TestLightAppBarDisabledInterfaceStyle) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndDisableFeature(kLightAppBar);
+// Tests that button shadows are hidden in the light interface style and shown
+// in Incognito.
+TEST_F(AppBarViewControllerTestManual, TestButtonShadowOpacity) {
+  AppBarViewController* vc = [[AppBarViewController alloc] init];
+  vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+  [vc loadViewIfNeeded];
 
-  [view_controller_ setTabGridVisible:YES];
-  EXPECT_EQ(view_controller_.overrideUserInterfaceStyle,
-            UIUserInterfaceStyleUnspecified);
+  UIButton* assistantButton = [vc valueForKey:@"assistantButton"];
+  UIButton* openNewTabButton = [vc valueForKey:@"openNewTabButton"];
+  UIButton* tabGridButton = [vc valueForKey:@"tabGridButton"];
+  ASSERT_NE(assistantButton, nil);
+  ASSERT_NE(openNewTabButton, nil);
+  ASSERT_NE(tabGridButton, nil);
+  EXPECT_EQ(assistantButton.layer.shadowOpacity, 0.0f);
+  EXPECT_EQ(openNewTabButton.layer.shadowOpacity, 0.0f);
+  EXPECT_EQ(tabGridButton.layer.shadowOpacity, 0.0f);
 
-  [view_controller_ setIncognito:YES];
-  EXPECT_EQ(view_controller_.overrideUserInterfaceStyle,
-            UIUserInterfaceStyleUnspecified);
-}
-
-// Test that button shadow opacity updates for light and dark interface styles
-// when `kLightAppBar` is enabled vs. disabled.
-TEST_F(AppBarViewControllerTestManual, TestLightAppBarButtonShadowOpacity) {
-  {
-    base::test::ScopedFeatureList scoped_feature_list;
-    scoped_feature_list.InitAndDisableFeature(kLightAppBar);
-
-    AppBarViewController* vc = [[AppBarViewController alloc] init];
-    vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-    [vc loadViewIfNeeded];
-
-    UIButton* assistantButton = [vc valueForKey:@"assistantButton"];
-    ASSERT_NE(assistantButton, nil);
-    EXPECT_GT(assistantButton.layer.shadowOpacity, 0.0f);
-  }
-
-  {
-    base::test::ScopedFeatureList scoped_feature_list(kLightAppBar);
-
-    AppBarViewController* vc = [[AppBarViewController alloc] init];
-    vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-    [vc loadViewIfNeeded];
-
-    UIButton* assistantButton = [vc valueForKey:@"assistantButton"];
-    UIButton* openNewTabButton = [vc valueForKey:@"openNewTabButton"];
-    UIButton* tabGridButton = [vc valueForKey:@"tabGridButton"];
-    ASSERT_NE(assistantButton, nil);
-    ASSERT_NE(openNewTabButton, nil);
-    ASSERT_NE(tabGridButton, nil);
-    EXPECT_EQ(assistantButton.layer.shadowOpacity, 0.0f);
-    EXPECT_EQ(openNewTabButton.layer.shadowOpacity, 0.0f);
-    EXPECT_EQ(tabGridButton.layer.shadowOpacity, 0.0f);
-
-    [vc setIncognito:YES];
-    [vc.view layoutIfNeeded];
-    EXPECT_GT(assistantButton.layer.shadowOpacity, 0.0f);
-    EXPECT_GT(openNewTabButton.layer.shadowOpacity, 0.0f);
-    EXPECT_GT(tabGridButton.layer.shadowOpacity, 0.0f);
-  }
+  [vc setIncognito:YES];
+  [vc.view layoutIfNeeded];
+  EXPECT_GT(assistantButton.layer.shadowOpacity, 0.0f);
+  EXPECT_GT(openNewTabButton.layer.shadowOpacity, 0.0f);
+  EXPECT_GT(tabGridButton.layer.shadowOpacity, 0.0f);
 }
 
 // Returns whether `view` has a `UIContextMenuInteraction` attached whose
@@ -974,79 +839,254 @@ TEST_F(AppBarViewControllerTest, TestTabGridButtonTouchDown) {
   EXPECT_OCMOCK_VERIFY(scene_handler);
 }
 
-// Tests that in the five-button layout, disabled back and forward buttons keep
-// a dimmed white `imageColorTransformer` in Light Mode when `kLightAppBar` is
-// disabled rather than falling back to dark `tertiaryLabelColor`.
+// Tests that `setActorControlled:` enables
+// `DisabledButtonsTapGestureRecognizer`, updates and restores navigation button
+// VoiceOver `accessibilityHint`s, and forwards disabled navigation taps to
+// `actorOverlayHandler` only while actor-controlled.
 TEST_F(AppBarViewControllerTestManual,
-       TestFiveButtonNavigationButtonsDisabledImageColor) {
-  constexpr CGFloat kEnabledAlpha = 1.0;
-  constexpr CGFloat kDisabledAlpha = 0.5;
-
+       TestActorControlledEnablesDisabledNavigationTapAndShowsSnackbar) {
   base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      {kChromeNextIa, kNextOldDesign, kFiveButtonAppBarLayout}, {kLightAppBar});
+  scoped_feature_list.InitWithFeatures({kActorTools},
+                                       {kAppBarDisableLongPress});
 
   AppBarViewController* vc = [[AppBarViewController alloc] init];
-  vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+  id mock_actor_overlay_handler =
+      OCMStrictProtocolMock(@protocol(ActorOverlayCommands));
+  vc.actorOverlayHandler = mock_actor_overlay_handler;
+  [vc loadViewIfNeeded];
+
+  DisabledButtonsTapGestureRecognizer* recognizer =
+      [vc valueForKey:@"_disabledNavigationTapRecognizer"];
+  ASSERT_NE(recognizer, nil);
+  EXPECT_FALSE(recognizer.enabled);
+
+  UIButton* back_button = [vc valueForKey:@"backButton"];
+  UIButton* forward_button = [vc valueForKey:@"forwardButton"];
+  ASSERT_NE(back_button, nil);
+  ASSERT_NE(forward_button, nil);
+  NSString* default_back_hint =
+      l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_BACK);
+  NSString* default_forward_hint =
+      l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_FORWARD);
+  NSString* actor_hint = l10n_util::GetNSString(
+      IDS_IOS_ACTOR_OVERLAY_INTERACTION_LIMITED_SNACKBAR);
+  EXPECT_NSEQ(back_button.accessibilityHint, default_back_hint);
+  EXPECT_NSEQ(forward_button.accessibilityHint, default_forward_hint);
+
+  // Taps while not actor-controlled do not show the snackbar.
+  [vc didTapDisabledNavigationButton];
+  EXPECT_OCMOCK_VERIFY(mock_actor_overlay_handler);
+
+  // Entering actor-controlled mode enables the recognizer, sets the VoiceOver
+  // hint on navigation buttons, and shows the snackbar on tap.
+  [vc setActorControlled:YES];
+  EXPECT_TRUE(recognizer.enabled);
+  EXPECT_NSEQ(back_button.accessibilityHint, actor_hint);
+  EXPECT_NSEQ(forward_button.accessibilityHint, actor_hint);
+  OCMExpect([mock_actor_overlay_handler showActorInteractionLimitedSnackbar]);
+  [vc didTapDisabledNavigationButton];
+  EXPECT_OCMOCK_VERIFY(mock_actor_overlay_handler);
+
+  // Leaving actor-controlled mode disables the recognizer and restores the
+  // default navigation button hints.
+  [vc setActorControlled:NO];
+  EXPECT_FALSE(recognizer.enabled);
+  EXPECT_NSEQ(back_button.accessibilityHint, default_back_hint);
+  EXPECT_NSEQ(forward_button.accessibilityHint, default_forward_hint);
+  [vc didTapDisabledNavigationButton];
+  EXPECT_OCMOCK_VERIFY(mock_actor_overlay_handler);
+}
+
+// Tests that setting `setActorControlled:YES` before `loadViewIfNeeded` applies
+// the VoiceOver hint on navigation buttons on initial load, and clearing it
+// respects `kAppBarDisableLongPress`.
+TEST_F(AppBarViewControllerTestManual,
+       TestActorControlledAccessibilityHintBeforeViewLoad) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures({kActorTools, kAppBarDisableLongPress},
+                                       {});
+
+  AppBarViewController* vc = [[AppBarViewController alloc] init];
+  [vc setActorControlled:YES];
   [vc loadViewIfNeeded];
 
   UIButton* back_button = [vc valueForKey:@"backButton"];
   UIButton* forward_button = [vc valueForKey:@"forwardButton"];
-  UIButton* assistant_button = [vc valueForKey:@"assistantButton"];
   ASSERT_NE(back_button, nil);
   ASSERT_NE(forward_button, nil);
-  ASSERT_NE(assistant_button, nil);
+  NSString* actor_hint = l10n_util::GetNSString(
+      IDS_IOS_ACTOR_OVERLAY_INTERACTION_LIMITED_SNACKBAR);
+  EXPECT_NSEQ(back_button.accessibilityHint, actor_hint);
+  EXPECT_NSEQ(forward_button.accessibilityHint, actor_hint);
 
-  [vc setCanNavigateBack:NO forward:NO];
-  [back_button setNeedsUpdateConfiguration];
-  [back_button layoutIfNeeded];
-  [forward_button setNeedsUpdateConfiguration];
-  [forward_button layoutIfNeeded];
+  [vc setActorControlled:NO];
+  EXPECT_EQ(back_button.accessibilityHint, nil);
+  EXPECT_EQ(forward_button.accessibilityHint, nil);
+}
 
-  EXPECT_FALSE(back_button.enabled);
-  EXPECT_FALSE(forward_button.enabled);
-  ASSERT_NE(back_button.configuration.imageColorTransformer, nil);
-  ASSERT_NE(forward_button.configuration.imageColorTransformer, nil);
-  EXPECT_EQ(assistant_button.configuration.imageColorTransformer, nil);
-  UIColor* expected_disabled_color =
-      [UIColor.whiteColor colorWithAlphaComponent:kDisabledAlpha];
-  EXPECT_NSEQ(
-      back_button.configuration.imageColorTransformer(UIColor.blackColor),
-      expected_disabled_color);
-  EXPECT_NSEQ(
-      forward_button.configuration.imageColorTransformer(UIColor.blackColor),
-      expected_disabled_color);
+// Tests that `DisabledButtonsTapGestureRecognizer` is not installed on the
+// stack view when `kActorTools` is disabled.
+TEST_F(AppBarViewControllerTestManual,
+       TestDisabledNavigationTapRecognizerNotInstalledWhenActorDisabled) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kActorTools);
 
-  [vc setCanNavigateBack:YES forward:YES];
-  [back_button setNeedsUpdateConfiguration];
-  [back_button layoutIfNeeded];
-  [forward_button setNeedsUpdateConfiguration];
-  [forward_button layoutIfNeeded];
+  AppBarViewController* vc = [[AppBarViewController alloc] init];
+  [vc loadViewIfNeeded];
 
-  EXPECT_TRUE(back_button.enabled);
-  EXPECT_TRUE(forward_button.enabled);
-  UIColor* expected_enabled_color =
-      [UIColor.whiteColor colorWithAlphaComponent:kEnabledAlpha];
-  EXPECT_NSEQ(
-      back_button.configuration.imageColorTransformer(UIColor.blackColor),
-      expected_enabled_color);
-  EXPECT_NSEQ(
-      forward_button.configuration.imageColorTransformer(UIColor.blackColor),
-      expected_enabled_color);
+  EXPECT_EQ([vc valueForKey:@"_disabledNavigationTapRecognizer"], nil);
+  UIStackView* stack_view = [vc valueForKey:@"_stackView"];
+  ASSERT_NE(stack_view, nil);
+  for (UIGestureRecognizer* recognizer in stack_view.gestureRecognizers) {
+    EXPECT_FALSE(
+        [recognizer isKindOfClass:[DisabledButtonsTapGestureRecognizer class]]);
+  }
+}
 
-  // When `kLightAppBar` is enabled, the workaround is skipped.
-  base::test::ScopedFeatureList light_app_bar_feature_list;
-  light_app_bar_feature_list.InitWithFeatures(
-      {kChromeNextIa, kNextOldDesign, kFiveButtonAppBarLayout, kLightAppBar},
-      {});
-  AppBarViewController* light_vc = [[AppBarViewController alloc] init];
-  [light_vc loadViewIfNeeded];
-  UIButton* light_back_button = [light_vc valueForKey:@"backButton"];
-  ASSERT_NE(light_back_button, nil);
-  [light_vc setCanNavigateBack:NO forward:NO];
-  [light_back_button setNeedsUpdateConfiguration];
-  [light_back_button layoutIfNeeded];
-  EXPECT_EQ(light_back_button.configuration.imageColorTransformer, nil);
+// Expected bottom inset in the portrait layout.
+constexpr CGFloat kExpectedBottomInset = 13.0;
+// Portrait test App Bar width and icon vertical center tolerance (in points).
+constexpr CGFloat kTestAppBarWidth = 390.0;
+constexpr CGFloat kIconCenterTolerance = 1.0;
+
+// Tests that the App Bar reserves bottom clearance in portrait, keeps
+// `kAppBarGuide` at full height, centers all five button icons, and clears the
+// inset in landscape.
+TEST_F(AppBarViewControllerTestManual, TestPortraitBottomInset) {
+  LayoutGuideCenter* layout_guide_center = [[LayoutGuideCenter alloc] init];
+  AppBarViewController* view_controller = [[AppBarViewController alloc] init];
+  view_controller.layoutGuideCenter = layout_guide_center;
+
+  UIView* app_bar_view = view_controller.view;
+  app_bar_view.frame =
+      CGRectMake(0, 0, kTestAppBarWidth, AppBarHeightPortrait());
+  [view_controller updateForAngle:0];
+  [app_bar_view layoutIfNeeded];
+
+  NSLayoutConstraint* bottom_constraint =
+      [view_controller valueForKey:@"stackViewBottomConstraint"];
+  UIView* guide_view =
+      [layout_guide_center referencedViewUnderName:kAppBarGuide];
+  EXPECT_EQ(CGRectGetHeight(guide_view.bounds), AppBarHeightPortrait());
+  EXPECT_EQ(bottom_constraint.constant, -kExpectedBottomInset);
+
+  CGFloat expected_center_y =
+      (AppBarHeightPortrait() - kExpectedBottomInset) / 2.0;
+  NSArray<UIButton*>* buttons = @[
+    [view_controller valueForKey:@"backButton"],
+    [view_controller valueForKey:@"forwardButton"],
+    [view_controller valueForKey:@"openNewTabButton"],
+    [view_controller valueForKey:@"tabGridButton"],
+    [view_controller valueForKey:@"assistantButton"],
+  ];
+  for (UIButton* button in buttons) {
+    EXPECT_EQ(button.configuration.contentInsets.top, 0.0);
+    EXPECT_EQ(button.configuration.contentInsets.bottom, 0.0);
+    CGRect image_frame = [button.imageView convertRect:button.imageView.bounds
+                                                toView:app_bar_view];
+    EXPECT_NEAR(CGRectGetMidY(image_frame), expected_center_y,
+                kIconCenterTolerance);
+  }
+
+  // Landscape clears the bottom inset and restores symmetric vertical padding.
+  [view_controller updateForAngle:M_PI_2];
+  [app_bar_view layoutIfNeeded];
+  EXPECT_EQ(bottom_constraint.constant, 0.0);
+  for (UIButton* button in buttons) {
+    [button layoutIfNeeded];
+    EXPECT_GT(button.configuration.contentInsets.top, 0.0);
+    EXPECT_EQ(button.configuration.contentInsets.top,
+              button.configuration.contentInsets.bottom);
+  }
+}
+
+// Expected New Tab background corner radii.
+constexpr CGFloat kExpectedNewTabCircleCornerRadius = 18.0;
+constexpr CGFloat kExpectedNewTabTabGroupsCornerRadius = 10.0;
+
+// Verifies that `color` resolves to the translucent browsing circle fill in
+// light and dark interface styles.
+void ExpectBrowsingBackgroundColor(UIColor* color) {
+  UITraitCollection* light_traits = [UITraitCollection
+      traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+  UITraitCollection* dark_traits = [UITraitCollection
+      traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+  EXPECT_NSEQ([color resolvedColorWithTraitCollection:light_traits],
+              [UIColor.blackColor colorWithAlphaComponent:0.07]);
+  EXPECT_NSEQ([color resolvedColorWithTraitCollection:dark_traits],
+              [UIColor.blackColor colorWithAlphaComponent:0.25]);
+}
+
+// Tests the New Tab button appearance across browsing and Tab Grid states.
+TEST_F(AppBarViewControllerTestManual, TestNewTabButtonAppearance) {
+  AppBarViewController* view_controller = [[AppBarViewController alloc] init];
+  view_controller.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+  [view_controller loadViewIfNeeded];
+  UIView* container =
+      [view_controller valueForKey:@"openNewTabButtonContainer"];
+  UIButton* button = [view_controller valueForKey:@"openNewTabButton"];
+  UIView* background =
+      [view_controller valueForKey:@"openNewTabBackgroundView"];
+  ASSERT_NE(container, nil);
+  ASSERT_NE(background, nil);
+
+  // Browsing: circle background behind `+`, foreground symbol, drop shadow
+  // enabled in dark mode.
+  EXPECT_EQ(container.subviews.firstObject, background);
+  EXPECT_EQ(button.superview, container);
+  ExpectBrowsingBackgroundColor(background.backgroundColor);
+  EXPECT_EQ(background.layer.cornerRadius, kExpectedNewTabCircleCornerRadius);
+  ASSERT_NE(button.configuration.imageColorTransformer, nil);
+  EXPECT_NSEQ(button.configuration.imageColorTransformer(UIColor.blackColor),
+              [UIColor colorNamed:kGrey900Color]);
+  EXPECT_GT(button.layer.shadowOpacity, 0.0f);
+
+  // Regular Tab Grid: blue circle, black symbol, no shadow.
+  [view_controller setTabGridVisible:YES];
+  [button layoutIfNeeded];
+  EXPECT_NSEQ(background.backgroundColor,
+              [UIColor colorNamed:kStaticBlue400Color]);
+  EXPECT_EQ(background.layer.cornerRadius, kExpectedNewTabCircleCornerRadius);
+  ASSERT_NE(button.configuration.imageColorTransformer, nil);
+  EXPECT_NSEQ(button.configuration.imageColorTransformer(UIColor.whiteColor),
+              UIColor.blackColor);
+  EXPECT_EQ(button.layer.shadowOpacity, 0.0f);
+
+  // Incognito Tab Grid: white circle.
+  [view_controller setIncognito:YES];
+  [button layoutIfNeeded];
+  EXPECT_NSEQ(background.backgroundColor, UIColor.whiteColor);
+  EXPECT_EQ(background.layer.cornerRadius, kExpectedNewTabCircleCornerRadius);
+
+  // Tab Groups page: blue rounded square; disabled dims the container uniformly
+  // while keeping the `+` symbol black.
+  [view_controller setTabGroupsPageVisible:YES];
+  [view_controller setButtonsEnabled:NO];
+  [button layoutIfNeeded];
+  EXPECT_NSEQ(background.backgroundColor,
+              [UIColor colorNamed:kStaticBlue400Color]);
+  EXPECT_EQ(background.layer.cornerRadius,
+            kExpectedNewTabTabGroupsCornerRadius);
+  EXPECT_EQ(container.alpha, kDisabledAlpha);
+  ASSERT_NE(button.configuration.imageColorTransformer, nil);
+  EXPECT_NSEQ(button.configuration.imageColorTransformer(UIColor.whiteColor),
+              UIColor.blackColor);
+
+  // Exiting Tab Grid restores browsing appearance and drop shadow in dark mode.
+  [view_controller setButtonsEnabled:YES];
+  [view_controller setTabGridVisible:NO];
+  [view_controller setTabGroupsPageVisible:NO];
+  [view_controller setIncognito:NO];
+  view_controller.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+  [button setNeedsUpdateConfiguration];
+  [button layoutIfNeeded];
+  EXPECT_EQ(container.alpha, kEnabledAlpha);
+  ExpectBrowsingBackgroundColor(background.backgroundColor);
+  EXPECT_EQ(background.layer.cornerRadius, kExpectedNewTabCircleCornerRadius);
+  ASSERT_NE(button.configuration.imageColorTransformer, nil);
+  EXPECT_NSEQ(button.configuration.imageColorTransformer(UIColor.blackColor),
+              [UIColor colorNamed:kGrey900Color]);
+  EXPECT_GT(button.layer.shadowOpacity, 0.0f);
 }
 
 }  // namespace

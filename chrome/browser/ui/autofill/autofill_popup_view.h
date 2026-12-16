@@ -31,11 +31,7 @@ class AutofillPopupController;
 class AutofillPopupView {
  public:
   struct SearchBarConfig {
-    // Must not be empty. The first entry is the default placeholder. If there
-    // are more, the search bar cycles through the remaining ones, in order and
-    // starting at a random one, while its input field is empty.
-    std::vector<std::u16string> placeholders;
-    std::u16string initial_value;
+    std::u16string placeholder;
     std::u16string no_results_message;
   };
 
@@ -89,7 +85,7 @@ class AutofillPopupView {
   // insufficient size). If `prefer_prev_arrow_side` is `true`, the view takes
   // prev arrow side as the first preferred when recalculating the popup
   // position (potentially changed due to the change of the content).
-  virtual void OnSuggestionsChanged(bool prefer_prev_arrow_side) = 0;
+  virtual bool OnSuggestionsChanged(bool prefer_prev_arrow_side) = 0;
 
   // Returns true if the autofill popup overlaps with the
   // picture-in-picture window.

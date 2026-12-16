@@ -81,7 +81,7 @@ class HistoryClustersMetricsLogger
                                  uint32_t related_search_index);
 
   // Records that the journeys UI visibility was toggled.
-  void RecordToggledVisibility(bool visible);
+  void RecordToggledVisibility();
 
   // Records that an |cluster_action| in the UI occurred at |cluster_index|
   // position
@@ -92,10 +92,6 @@ class HistoryClustersMetricsLogger
   void WasShown();
 
  private:
-  // Whether the journeys interaction captured by |this| is considered a
-  // successful outcome.
-  bool IsCurrentlySuccessfulHistoryClustersOutcome();
-
   // The navigation ID of the navigation handle that this data is associated
   // with, used for recording the metrics to UKM.
   std::optional<int64_t> navigation_id_;

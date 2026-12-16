@@ -29,6 +29,10 @@ enum class TabGroupColorId;
 class TabGroupId;
 }  // namespace tab_groups
 
+namespace ui {
+class Event;
+}  // namespace ui
+
 namespace views {
 class Separator;
 }  // namespace views
@@ -61,7 +65,6 @@ class TabGroupEditorBubbleView : public views::BubbleDialogDelegateView,
   static constexpr int TAB_GROUP_HEADER_CXMENU_RECENT_ACTIVITY = 10;
   static constexpr int TAB_GROUP_HEADER_CXMENU_CONVERT_TO_BOOKMARK = 11;
   static constexpr int TAB_GROUP_HEADER_CXMENU_FOCUS_GROUP = 12;
-  static constexpr int TAB_GROUP_HEADER_CXMENU_HOME = 13;
   static constexpr int TAB_GROUP_HEADER_CXMENU_ASK_GEMINI = 14;
   static constexpr int TAB_GROUP_HEADER_CXMENU_COPY_LINKS = 15;
 
@@ -127,7 +130,6 @@ class TabGroupEditorBubbleView : public views::BubbleDialogDelegateView,
   std::unique_ptr<views::Separator> BuildSeparator();
   std::unique_ptr<ColorPickerView> BuildColorPicker();
   std::unique_ptr<views::LabelButton> BuildNewTabInGroupButton();
-  std::unique_ptr<views::LabelButton> BuildHomeButton();
   std::unique_ptr<views::LabelButton> BuildAskGeminiButton();
   std::unique_ptr<views::LabelButton> BuildCopyLinksButton();
   std::unique_ptr<views::LabelButton> BuildUngroupButton();
@@ -142,7 +144,6 @@ class TabGroupEditorBubbleView : public views::BubbleDialogDelegateView,
   std::unique_ptr<views::LabelButton> BuildRecentActivityButton();
 
   void NewTabInGroupPressed();
-  void HomePressed();
   void AskGeminiPressed();
   void CopyLinksPressed();
   void UngroupPressed();
@@ -150,7 +151,7 @@ class TabGroupEditorBubbleView : public views::BubbleDialogDelegateView,
   void CloseGroupPressed();
   void DeleteGroupPressed();
   void LeaveGroupPressed();
-  void MoveGroupToNewWindowPressed();
+  void MoveGroupToNewWindowPressed(const ui::Event& event);
   void FocusGroupPressed();
   void UnfocusGroupPressed();
   void RecentActivityPressed();

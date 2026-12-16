@@ -41,7 +41,6 @@ import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.ContextUtils;
 import org.chromium.base.IntentUtils;
-import org.chromium.base.Token;
 import org.chromium.base.UserDataHost;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.R;
@@ -51,6 +50,7 @@ import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.compositor.CompositorViewHolder;
 import org.chromium.chrome.browser.customtabs.PopupCreatorFactory;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabDelegateFactory;
@@ -59,6 +59,7 @@ import org.chromium.chrome.browser.tabmodel.AsyncTabParamsManager;
 import org.chromium.chrome.browser.tabmodel.TabGroupMetadata;
 import org.chromium.chrome.browser.tabmodel.TabReparentingParams;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.url.GURL;
@@ -197,11 +198,11 @@ public class ReparentingTaskUnitTest {
         assertTrue(
                 "#begin(...) should set the EXTRA_OPEN_NEW_INCOGNITO_TAB extra of the Intent if"
                         + " the Tab is incognito",
-                sentIntent.hasExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB));
+                sentIntent.hasExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB));
         assertTrue(
                 "#begin(...) should set the EXTRA_OPEN_NEW_INCOGNITO_TAB extra of the Intent if"
                         + " the Tab is incognito",
-                sentIntent.getBooleanExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, false));
+                sentIntent.getBooleanExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, false));
     }
 
     @Test
@@ -224,7 +225,7 @@ public class ReparentingTaskUnitTest {
         assertFalse(
                 "#begin(...) should not set EXTRA_OPEN_NEW_INCOGNITO_TAB extra for"
                         + " non-incognito-branded OTR Tab",
-                sentIntent.hasExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB));
+                sentIntent.hasExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB));
     }
 
     @Test
@@ -243,7 +244,8 @@ public class ReparentingTaskUnitTest {
         verify(mContext).startActivity(captor.capture(), any());
         Intent sentIntent = captor.getValue();
 
-        assertTrue(sentIntent.getBooleanExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, false));
+        assertTrue(
+                sentIntent.getBooleanExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, false));
     }
 
     @Test
@@ -363,7 +365,7 @@ public class ReparentingTaskUnitTest {
     }
 
     private static TabGroupMetadata createTabGroupMetadata(
-            int sourceWindowId, Token tabGroupId, int tabId1, int tabId2) {
+            int sourceWindowId, TabGroupId tabGroupId, int tabId1, int tabId2) {
         ArrayList<Map.Entry<Integer, String>> tabIdsToUrls =
                 new ArrayList<>(
                         List.of(
@@ -394,7 +396,7 @@ public class ReparentingTaskUnitTest {
         when(mTab.getWindowAndroidChecked()).thenReturn(mWindowAndroid);
 
         final int sourceWindowId = 1;
-        final Token tabGroupId = new Token(123L, 456L);
+        final TabGroupId tabGroupId = TabGroupId.generateNew();
         final TabWindowManager tabWindowManager = mock(TabWindowManager.class);
         TabWindowManagerSingleton.setTabWindowManagerForTesting(tabWindowManager);
         when(tabWindowManager.getGroupedTabsByWindow(sourceWindowId, tabGroupId, false))
@@ -451,7 +453,7 @@ public class ReparentingTaskUnitTest {
         when(mTab.getWindowAndroidChecked()).thenReturn(mWindowAndroid);
 
         final int sourceWindowId = 1;
-        final Token tabGroupId = new Token(123L, 456L);
+        final TabGroupId tabGroupId = TabGroupId.generateNew();
         final TabWindowManager tabWindowManager = mock(TabWindowManager.class);
         TabWindowManagerSingleton.setTabWindowManagerForTesting(tabWindowManager);
         when(tabWindowManager.getGroupedTabsByWindow(sourceWindowId, tabGroupId, false))

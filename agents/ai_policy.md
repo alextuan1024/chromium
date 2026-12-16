@@ -26,12 +26,15 @@ patchset 1 has automatic changes and the reproduction instructions and patchset
 Authors **must** attest that the code they submit is their original creation,
 regardless of whether AI tooling was used.
 
-When engaged in discussion (code review, bugs, mailing lists, etc), there is a
-simple rule which all accounts are required to comply with: **a human reply must
-get a human reply**, so if an AI agent files a bug or creates a CL, and a human
-leaves feedback on it, the human operator of that agent must be the one to reply
-to that feedback. This is described in our project's
-[code of conduct](../CODE_OF_CONDUCT.md).
+When engaged in discussion (code review, bugs, mailing lists, etc), accounts
+**must not** delegate conversations with humans to an autonomous AI agent: if an
+AI agent files a bug or creates a CL, and a human leaves feedback on it, the
+human operator of that agent must personally engage with that feedback rather
+than letting an agent reply on its own. Using AI tools to help research, draft,
+translate, or polish a response is acceptable, provided the human operator reads
+the feedback, reviews the response to ensure it is accurate and reflects their
+own judgment, and explicitly approves sending it. This is described in our
+project's [code of conduct](../CODE_OF_CONDUCT.md).
 
 ## Recommendations
 
@@ -52,3 +55,11 @@ which will serve as eval cases for improvements to common system prompts.
 ## Google Employees
 
 See go/chrome-internal-ai-policy for additional requirements.
+
+## See Also
+
+- [Accountability of Authors and Reviewers in the Age of
+  Agents](../docs/accountability.md)
+- [Rubric for evaluating cost/benefit of CLs](../docs/cl_rubric.md)
+- [Respectful Changes](../docs/cl_respect.md) and
+  [Respectful Code Reviews](../docs/cr_respect.md)

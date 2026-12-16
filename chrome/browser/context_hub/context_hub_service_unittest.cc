@@ -44,6 +44,8 @@
 #include "chrome/browser/context_hub/memory_bank/in_memory_memory_bank.h"
 #include "chrome/browser/context_hub/memory_bank/memory_bank_entry.h"
 #include "chrome/browser/context_hub/prefs.h"
+#include "chrome/browser/context_hub/project_resume/in_memory_project_resume_store.h"
+#include "chrome/browser/context_hub/project_resume/project_resume_fetcher.h"
 #include "chrome/browser/context_hub/storage/context_hub_backend.h"
 #include "chrome/browser/context_hub/storage/context_hub_backend_impl.h"
 #include "chrome/browser/context_hub/tab_group_store/in_memory_tab_group_store.h"
@@ -59,6 +61,7 @@
 #include "components/optimization_guide/core/model_execution/model_broker_client.h"
 #include "components/optimization_guide/core/model_execution/test/mock_remote_model_executor.h"
 #include "components/optimization_guide/core/model_quality/model_quality_log_entry.h"
+#include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/core/optimization_guide_proto_util.h"
 #include "components/optimization_guide/proto/features/context_hub.pb.h"
 #include "components/optimization_guide/public/mojom/model_broker.mojom.h"
@@ -69,6 +72,8 @@
 #include "components/personal_context/core/context_memory_error.h"
 #include "components/personal_context/core/mock_personal_context_service.h"
 #include "components/personal_context/proto/features/auto_todos.pb.h"
+#include "components/personal_context/proto/features/project_resume.pb.h"
+#include "components/personal_context/proto/features/smart_search.pb.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
@@ -111,6 +116,7 @@ namespace {
 using ::base::test::RunOnceCallback;
 using ::testing::_;
 using ::testing::AllOf;
+using ::testing::AnyNumber;
 using ::testing::ElementsAre;
 using ::testing::Field;
 using ::testing::FieldsAre;
@@ -153,7 +159,8 @@ class MockServiceObserver : public ContextHubService::Observer {
               (override));
   MOCK_METHOD(void,
               OnAutoTabGroupsPreferencesChanged,
-              (const std::string&),
+              (const std::string&,
+               browser::context_hub::mojom::PreferencesChangeSource),
               (override));
 };
 
@@ -2548,6 +2555,9 @@ TEST_F(ContextHubServiceEmbeddingsTest,
 
 TEST_F(ContextHubServiceEmbeddingsTest,
        SaveImage_WithOnDeviceCaption_StoresCombinedPassageEmbedding) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   CreateDatabaseServiceWithCaptionModel(
       "  A steaming bowl of tonkotsu ramen with sliced pork and green "
       "onions.\n");
@@ -2575,6 +2585,9 @@ TEST_F(ContextHubServiceEmbeddingsTest,
 TEST_F(
     ContextHubServiceEmbeddingsTest,
     SaveImage_EmptyMetadataWithOnDeviceCaption_StoresCaptionPassageEmbedding) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   CreateDatabaseServiceWithCaptionModel(
       "Whiteboard diagram showing service architecture.");
 
@@ -2626,6 +2639,9 @@ TEST_F(ContextHubServiceEmbeddingsTest,
 TEST_F(
     ContextHubServiceEmbeddingsTest,
     SaveImage_ModelBecomesPendingAssetsDuringFetch_FallsBackWithoutBlockingQueue) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   TestImageCaptionModelBroker& model_broker =
       CreateDatabaseServiceWithCaptionModel("Visual caption");
 
@@ -2664,6 +2680,9 @@ TEST_F(
 
 TEST_F(ContextHubServiceEmbeddingsTest,
        UpdateImageAnnotations_DuringImageCaptionJob_DropsStaleCaptionResult) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   CreateDatabaseServiceWithCaptionModel("Visual caption");
 
   testing::NiceMock<MockServiceObserver> observer;
@@ -2708,6 +2727,9 @@ TEST_F(ContextHubServiceEmbeddingsTest,
 
 TEST_F(ContextHubServiceEmbeddingsTest,
        DeleteEntries_DropsInFlightImageCaptionJob) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   CreateDatabaseServiceWithCaptionModel("Visual caption");
 
   const GURL first_image_url("https://example.com/first.png");
@@ -3130,8 +3152,10 @@ TEST_F(ContextHubServiceTest, AutoTabGroupsPreferences_SetTrimsAndNotifies) {
   base::ScopedObservation<ContextHubService, ContextHubService::Observer>
       observation(&observer);
   observation.Observe(&service_);
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(
-                            "- Keep shopping tabs together."));
+  EXPECT_CALL(observer,
+              OnAutoTabGroupsPreferencesChanged(
+                  "- Keep shopping tabs together.",
+                  browser::context_hub::mojom::PreferencesChangeSource::kUser));
 
   EXPECT_TRUE(service_.SetAutoTabGroupsPreferences(
       "  - Keep shopping tabs together.\n\n"));
@@ -3152,8 +3176,15 @@ TEST_F(ContextHubServiceTest,
   observation.Observe(&service_);
   // Observers always receive the effective text, i.e. the defaults again.
   std::string notified;
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(_))
-      .WillOnce([&notified](const std::string& text) { notified = text; });
+  EXPECT_CALL(
+      observer,
+      OnAutoTabGroupsPreferencesChanged(
+          _, browser::context_hub::mojom::PreferencesChangeSource::kUser))
+      .WillOnce(
+          [&notified](const std::string& text,
+                      browser::context_hub::mojom::PreferencesChangeSource) {
+            notified = text;
+          });
 
   EXPECT_TRUE(service_.SetAutoTabGroupsPreferences("   "));
   EXPECT_FALSE(profile_.GetPrefs()->HasPrefPath(
@@ -3167,12 +3198,15 @@ TEST_F(ContextHubServiceTest, AutoTabGroupsPreferences_RejectsOverByteCap) {
   base::ScopedObservation<ContextHubService, ContextHubService::Observer>
       observation(&observer);
   observation.Observe(&service_);
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(_)).Times(0);
+  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(_, _)).Times(0);
 
   // Exactly at the cap is accepted; one byte over is rejected.
   const std::string at_cap(
       ContextHubService::kMaxAutoTabGroupsPreferencesLength, 'a');
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(at_cap));
+  EXPECT_CALL(
+      observer,
+      OnAutoTabGroupsPreferencesChanged(
+          at_cap, browser::context_hub::mojom::PreferencesChangeSource::kUser));
   EXPECT_TRUE(service_.SetAutoTabGroupsPreferences(at_cap));
 
   EXPECT_FALSE(service_.SetAutoTabGroupsPreferences(at_cap + "b"));
@@ -3450,8 +3484,12 @@ TEST_F(ContextHubServiceRefinementTest, CreateGroups_RefinesAndStores) {
   base::ScopedObservation<ContextHubService, ContextHubService::Observer>
       observation(&observer);
   observation.Observe(&service_);
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(
-                            "- Keep work and personal tabs apart."));
+  // The UI is told this was a refinement, not a user save.
+  EXPECT_CALL(
+      observer,
+      OnAutoTabGroupsPreferencesChanged(
+          "- Keep work and personal tabs apart.",
+          browser::context_hub::mojom::PreferencesChangeSource::kRefinement));
 
   optimization_guide::proto::ContextHubRequest request;
   ExpectRefinement(
@@ -3541,7 +3579,7 @@ TEST_F(ContextHubServiceRefinementTest, Refinement_UnchangedResultIsIgnored) {
   base::ScopedObservation<ContextHubService, ContextHubService::Observer>
       observation(&observer);
   observation.Observe(&service_);
-  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(_)).Times(0);
+  EXPECT_CALL(observer, OnAutoTabGroupsPreferencesChanged(_, _)).Times(0);
 
   optimization_guide::proto::ContextHubRequest request;
   ExpectRefinement(
@@ -5491,6 +5529,251 @@ TEST_F(ContextHubServiceTest,
   EXPECT_TRUE(entries[0].tags.empty());
   EXPECT_FALSE(entries[0].note.has_value());
   EXPECT_FALSE(entries[0].collection.has_value());
+}
+
+TEST_F(ContextHubServiceTest,
+       ExecuteSmartSearch_PopulatesNaturalLanguageQueryAndSanitizesResults) {
+  personal_context::proto::SmartSearchResponse expected_response;
+  auto* item = expected_response.mutable_natural_language_query()->add_items();
+  item->set_description("Quarterly roadmap discussion.");
+
+  auto* drive_ref = item->add_source_references();
+  drive_ref->mutable_drive()->set_name("Q4 Roadmap");
+  drive_ref->mutable_drive()->set_url("https://docs.google.com/document/d/1");
+
+  auto* gmail_ref = item->add_source_references();
+  gmail_ref->mutable_gmail()->set_subject("Roadmap review");
+
+  auto* photos_ref = item->add_source_references();
+  photos_ref->mutable_photos()->set_photos_url(
+      "https://photos.google.com/photo/1");
+
+  auto* history_ref = item->add_source_references();
+  history_ref->mutable_chrome_history_entry()->set_url("https://example.com");
+
+  personal_context::proto::Any any_response;
+  expected_response.SerializeToString(any_response.mutable_value());
+
+  EXPECT_CALL(
+      mock_personal_context_service_,
+      FetchContext(personal_context::proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH,
+                   _, _, _))
+      .WillOnce(
+          [&](personal_context::proto::ContextMemoryFeature feature,
+              const google::protobuf::MessageLite& request_metadata,
+              const personal_context::ContextMemoryRequestOptions& options,
+              personal_context::FetchContextCallback callback) {
+            ASSERT_EQ(
+                request_metadata.GetTypeName(),
+                personal_context::proto::SmartSearchRequest::default_instance()
+                    .GetTypeName());
+            const auto& request =
+                static_cast<const personal_context::proto::SmartSearchRequest&>(
+                    request_metadata);
+            EXPECT_TRUE(request.has_natural_language_query());
+            EXPECT_EQ(request.natural_language_query().input_query(),
+                      "quarterly roadmap");
+            EXPECT_EQ(options.request_timeout,
+                      features::kSmartSearchTimeout.Get());
+            std::move(callback).Run(personal_context::FetchContextResult(
+                base::ok(std::move(any_response))));
+          });
+
+  base::test::TestFuture<
+      const std::vector<personal_context::proto::SmartSearchItem>&>
+      future;
+  service_.ExecuteSmartSearch("quarterly roadmap", future.GetCallback());
+
+  const auto& results = future.Get();
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results[0].description(), "Quarterly roadmap discussion.");
+  ASSERT_EQ(results[0].source_references_size(), 3);
+  EXPECT_TRUE(results[0].source_references(0).has_drive());
+  EXPECT_EQ(results[0].source_references(0).drive().name(), "Q4 Roadmap");
+  EXPECT_EQ(results[0].source_references(0).drive().url(),
+            "https://docs.google.com/document/d/1");
+  EXPECT_TRUE(results[0].source_references(1).has_gmail());
+  EXPECT_EQ(results[0].source_references(1).gmail().subject(),
+            "Roadmap review");
+  EXPECT_TRUE(results[0].source_references(2).has_photos());
+  EXPECT_EQ(results[0].source_references(2).photos().photos_url(),
+            "https://photos.google.com/photo/1");
+}
+
+TEST_F(ContextHubServiceTest,
+       ExecuteSmartSearch_ReturnsEmptyWhenNaturalLanguageQueryUnset) {
+  personal_context::proto::SmartSearchResponse expected_response;
+  personal_context::proto::Any any_response;
+  expected_response.SerializeToString(any_response.mutable_value());
+
+  EXPECT_CALL(
+      mock_personal_context_service_,
+      FetchContext(personal_context::proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH,
+                   _, _, _))
+      .WillOnce(RunOnceCallback<3>(personal_context::FetchContextResult(
+          base::ok(std::move(any_response)))));
+
+  base::test::TestFuture<
+      const std::vector<personal_context::proto::SmartSearchItem>&>
+      future;
+  service_.ExecuteSmartSearch("roadmap", future.GetCallback());
+
+  EXPECT_TRUE(future.Get().empty());
+}
+
+TEST_F(ContextHubServiceTest, ExecuteSmartSearch_ReturnsEmptyOnFetchFailure) {
+  EXPECT_CALL(
+      mock_personal_context_service_,
+      FetchContext(personal_context::proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH,
+                   _, _, _))
+      .WillOnce(RunOnceCallback<3>(
+          personal_context::FetchContextResult(base::unexpected(
+              personal_context::ContextMemoryError::FromExecutionError(
+                  personal_context::ContextMemoryError::ExecutionError::
+                      kUnknown)))));
+
+  base::test::TestFuture<
+      const std::vector<personal_context::proto::SmartSearchItem>&>
+      future;
+  service_.ExecuteSmartSearch("roadmap", future.GetCallback());
+
+  EXPECT_TRUE(future.Get().empty());
+}
+
+TEST_F(ContextHubServiceTest, ExecuteSmartSearch_ReturnsEmptyOnParseFailure) {
+  personal_context::proto::Any any_response;
+  any_response.set_value(
+      "\x0a\x05"
+      "abc");
+
+  EXPECT_CALL(
+      mock_personal_context_service_,
+      FetchContext(personal_context::proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH,
+                   _, _, _))
+      .WillOnce(RunOnceCallback<3>(personal_context::FetchContextResult(
+          base::ok(std::move(any_response)))));
+
+  base::test::TestFuture<
+      const std::vector<personal_context::proto::SmartSearchItem>&>
+      future;
+  service_.ExecuteSmartSearch("roadmap", future.GetCallback());
+
+  EXPECT_TRUE(future.Get().empty());
+}
+
+// `ProjectResumeFetcher` has its own tests. These cover how
+// `ContextHubService` uses it.
+class ContextHubServiceProjectResumeTest : public ContextHubServiceTest {
+ protected:
+  ContextHubServiceProjectResumeTest() {
+    // Signing in also starts Auto Todos generation, which these tests ignore.
+    EXPECT_CALL(
+        mock_personal_context_service_,
+        FetchContext(personal_context::proto::CONTEXT_MEMORY_FEATURE_AUTO_TODOS,
+                     _, _, _))
+        .Times(AnyNumber());
+    // Each Project Resume request counts towards `request_count_` and waits in
+    // `pending_requests_` for a reply.
+    EXPECT_CALL(
+        mock_personal_context_service_,
+        FetchContext(
+            personal_context::proto::CONTEXT_MEMORY_FEATURE_PROJECT_RESUME, _,
+            _, _))
+        .WillRepeatedly(
+            [this](personal_context::proto::ContextMemoryFeature,
+                   const google::protobuf::MessageLite&,
+                   const personal_context::ContextMemoryRequestOptions&,
+                   personal_context::FetchContextCallback callback) {
+              ++request_count_;
+              pending_requests_.push_back(std::move(callback));
+            });
+  }
+
+  // Fetches Project Resume from `service_with_store_` and replies to the
+  // request that this starts, if any, with one card titled `title`. Returns
+  // the titles of the fetched cards.
+  std::vector<std::string> FetchCardTitles(const std::string& title) {
+    base::test::TestFuture<ProjectResumeFetchResult> future;
+    service_with_store_->FetchProjectResume(/*force_refresh=*/false,
+                                            future.GetCallback());
+    if (!pending_requests_.empty()) {
+      personal_context::proto::ProjectResumeResponse response;
+      response.add_cards()->set_title(title);
+      personal_context::proto::Any any_response;
+      response.SerializeToString(any_response.mutable_value());
+      std::move(pending_requests_.back())
+          .Run(personal_context::FetchContextResult(base::ok(any_response)));
+      pending_requests_.pop_back();
+    }
+    std::vector<std::string> titles;
+    for (const personal_context::proto::ProjectCard& card :
+         future.Take().cards) {
+      titles.emplace_back(card.title());
+    }
+    return titles;
+  }
+
+  std::unique_ptr<ContextHubService> service_with_store_ =
+      std::make_unique<ContextHubService>(
+          &profile_,
+          identity_test_environment_.identity_manager(),
+          &mock_personal_context_service_,
+          &mock_remote_model_executor_,
+          &fake_tab_group_sync_service_,
+          &mock_page_content_extraction_service_,
+          /*embedder=*/nullptr,
+          /*embedder_metadata_provider=*/nullptr,
+          std::make_unique<InMemoryMemoryBank>(),
+          std::make_unique<InMemoryTabGroupStore>(),
+          /*context_hub_backend=*/nullptr,
+          std::make_unique<InMemoryAutoTodosStore>(),
+          /*model_broker_client=*/nullptr,
+          std::make_unique<InMemoryProjectResumeStore>());
+  int request_count_ = 0;
+  std::vector<personal_context::FetchContextCallback> pending_requests_;
+};
+
+TEST_F(ContextHubServiceProjectResumeTest, FetchesAndCachesCards) {
+  EXPECT_THAT(FetchCardTitles("First"), ElementsAre("First"));
+  EXPECT_THAT(FetchCardTitles("Unused"), ElementsAre("First"));
+  EXPECT_EQ(request_count_, 1);
+}
+
+#if !BUILDFLAG(IS_CHROMEOS)  // Signing out does not work on ChromeOS.
+TEST_F(ContextHubServiceProjectResumeTest, SignOutClearsCachedCards) {
+  identity_test_environment_.MakePrimaryAccountAvailable(
+      "test@example.com", signin::ConsentLevel::kSignin);
+  ASSERT_THAT(FetchCardTitles("First"), ElementsAre("First"));
+
+  identity_test_environment_.ClearPrimaryAccount();
+
+  EXPECT_THAT(FetchCardTitles("Signed out"), ElementsAre("Signed out"));
+  EXPECT_EQ(request_count_, 2);
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
+
+TEST_F(ContextHubServiceProjectResumeTest, ShutdownAnswersWaitingCallers) {
+  base::test::TestFuture<ProjectResumeFetchResult> in_flight;
+  service_with_store_->FetchProjectResume(/*force_refresh=*/false,
+                                          in_flight.GetCallback());
+  ASSERT_EQ(request_count_, 1);
+
+  service_with_store_.reset();
+
+  ASSERT_TRUE(in_flight.IsReady());
+  EXPECT_TRUE(in_flight.Take().has_error);
+}
+
+TEST_F(ContextHubServiceProjectResumeTest, ReturnsNothingWithoutStore) {
+  // `service_` is created without a Project Resume store, as the factory does
+  // when the feature is disabled.
+  base::test::TestFuture<ProjectResumeFetchResult> future;
+  service_.FetchProjectResume(/*force_refresh=*/false, future.GetCallback());
+
+  ProjectResumeFetchResult result = future.Take();
+  EXPECT_TRUE(result.cards.empty());
+  EXPECT_FALSE(result.has_error);
+  EXPECT_EQ(request_count_, 0);
 }
 
 }  // namespace

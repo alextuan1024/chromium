@@ -45,7 +45,6 @@
 #import "ios/chrome/browser/shared/ui/elements/gradient/gradient_view.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/public/toolbar_utils.h"
-#import "ios/chrome/common/material_timing.h"
 #import "ios/chrome/common/ui/animations/radial_wipe_animation.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
@@ -54,8 +53,6 @@
 
 namespace {
 
-// Animation time for the shift up/down animations to focus/defocus omnibox.
-const CGFloat kShiftTilesUpAnimationDuration = 0.1;
 // The minimum height of the feed container.
 const CGFloat kFeedContainerMinimumHeight = 1000;
 // Added height to the feed container so that it doesn't end abruptly on
@@ -67,8 +64,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 
 }  // namespace
 
-@interface NewTabPageViewController () <UICollectionViewDelegate,
-                                        UIGestureRecognizerDelegate>
+@interface NewTabPageViewController () <UICollectionViewDelegate>
 
 // The overscroll actions controller managing accelerators over the toolbar.
 @property(nonatomic, strong)
@@ -108,57 +104,12 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 // The scroll position when a scrolling event starts.
 @property(nonatomic, assign) int scrollStartPosition;
 
-// Whether the omnibox should be focused once the collection view appears.
-@property(nonatomic, assign) BOOL shouldFocusFakebox;
-
 // Array of all objects (views or view controllers) above the feed.
 @property(nonatomic, strong) NSMutableArray<id>* objectsAboveFeed;
-
-// Tap gesture recognizer when the omnibox is focused.
-@property(nonatomic, strong) UITapGestureRecognizer* tapGestureRecognizer;
-
-// Animator for the `shiftTilesUpToFocusOmnibox` animation.
-@property(nonatomic, strong) UIViewPropertyAnimator* animator;
-
-// When the omnibox is focused, this value represents the shift distance of the
-// collection needed to pin the omnibox to the top. It is 0 if the omnibox has
-// not been moved when focused (i.e. the collection was already scrolled to
-// top).
-@property(nonatomic, assign, readwrite) CGFloat collectionShiftingOffset;
-
-// `YES` if the collection is scrolled to the point where the omnibox is stuck
-// to the top of the NTP. Used to lock this position in place on various frame
-// changes.
-@property(nonatomic, assign, readwrite) BOOL scrolledToMinimumHeight;
-
-// If YES the animations of the fake omnibox triggered when the collection is
-// scrolled (expansion) are disabled. This is used for the fake omnibox focus
-// animations so the constraints aren't changed while the ntp is scrolled.
-@property(nonatomic, assign) BOOL disableScrollAnimation;
-
-// `YES` if the fakebox header should be animated on scroll.
-@property(nonatomic, assign) BOOL shouldAnimateHeader;
-
-// Keeps track of how long the shift down animation has taken. Used to update
-// the Content Suggestions header as the animation progresses.
-@property(nonatomic, assign) CFTimeInterval shiftTileStartTime;
 
 // YES if `-viewDidLoad:` has finished executing. This is used to ensure that
 // constraints are not set before the views have been added to view hierarchy.
 @property(nonatomic, assign) BOOL viewDidFinishLoading;
-
-// YES if the NTP is in the middle of animating an omnibox focus.
-@property(nonatomic, assign) BOOL isAnimatingOmniboxFocus;
-
-// `YES` when notifications indicate the omnibox is focused.
-@property(nonatomic, assign) BOOL omniboxFocused;
-
-// When set to YES, the scroll position wont be updated.
-@property(nonatomic, assign) BOOL inhibitScrollPositionUpdates;
-
-// YES if there is a currently running "shift down" / omnibox defocus animation
-// running.
-@property(nonatomic, assign) BOOL shiftDownInProgress;
 
 @end
 
@@ -170,9 +121,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   // Extra container background visual effect view for when the feed should have
   // a translucent background.
   UIView* _feedVisualEffectBackgroundView;
-  // YES if the view is in the process of appearing, but viewDidAppear hasn't
-  // finished yet.
-  BOOL _appearing;
   // Layout Guide for NTP modules.
   UILayoutGuide* _moduleLayoutGuide;
   // Constraint controlling the width of modules on the NTP.
@@ -231,16 +179,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   if (self) {
     _objectsAboveFeed = [[NSMutableArray alloc] init];
 
-    _tapGestureRecognizer = [[UITapGestureRecognizer alloc]
-        initWithTarget:self
-                action:@selector(unfocusOmnibox)];
-
-    _collectionShiftingOffset = 0;
-    _shouldAnimateHeader = YES;
     _focusAccessibilityOmniboxWhenViewAppears = YES;
-    _inhibitScrollPositionUpdates = NO;
-    _shiftTileStartTime = -1;
-    _appearing = YES;
     _scrolledToTop = YES;
     _incognitoAllowed = YES;
   }
@@ -256,19 +195,21 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 
   self.view.accessibilityIdentifier = kNTPViewIdentifier;
 
-  _quickActionsViewController =
-      [[NewTabPageQuickActionsViewController alloc] init];
-  _quickActionsViewController.layoutGuideCenter = self.layoutGuideCenter;
-  _quickActionsViewController.NTPShortcutsHandler = self.NTPShortcutsHandler;
-  [_quickActionsViewController setIncognitoAllowed:_incognitoAllowed];
-  [_quickActionsViewController setAIMTitle:_aimTitle
-                                      icon:_aimIcon
-                        accessibilityLabel:_aimAccessibilityLabel];
+  if (AreNTPQuickActionsEnabled()) {
+    _quickActionsViewController =
+        [[NewTabPageQuickActionsViewController alloc] init];
+    _quickActionsViewController.layoutGuideCenter = self.layoutGuideCenter;
+    _quickActionsViewController.NTPShortcutsHandler = self.NTPShortcutsHandler;
+    [_quickActionsViewController setIncognitoAllowed:_incognitoAllowed];
+    [_quickActionsViewController setAIMTitle:_aimTitle
+                                        icon:_aimIcon
+                          accessibilityLabel:_aimAccessibilityLabel];
 
-  if (AreAimMerchandisingQuickActionsEnabled()) {
-    [_quickActionsViewController
-        setAIMImageGenerationAllowed:_aimImageGenerationAllowed
-                 attachImagesAllowed:_aimAttachImagesAllowed];
+    if (AreAimMerchandisingQuickActionsEnabled()) {
+      [_quickActionsViewController
+          setAIMImageGenerationAllowed:_aimImageGenerationAllowed
+                   attachImagesAllowed:_aimAttachImagesAllowed];
+    }
   }
 
   // TODO(crbug.com/40799579): Remove this when bug is fixed.
@@ -325,7 +266,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 
 - (void)viewWillAppear:(BOOL)animated {
   [super viewWillAppear:animated];
-  _appearing = YES;
 
   self.headerView.alpha = 1;
   self.headerView.showing = YES;
@@ -338,7 +278,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     [self setContentOffsetToTop];
   }
 
-  if (self.focusAccessibilityOmniboxWhenViewAppears && !self.omniboxFocused) {
+  if (self.focusAccessibilityOmniboxWhenViewAppears) {
     [self.headerView focusAccessibilityOnOmnibox];
   }
 }
@@ -396,20 +336,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   // whenever an NTP reappears.
   [self handleStickyElementsForScrollPosition:[self scrollPosition] force:YES];
 
-  if (self.shouldFocusFakebox) {
-    self.shouldFocusFakebox = NO;
-    __weak __typeof(self) weakSelf = self;
-    // Since a focus was requested before the view appeared, the shift up to
-    // focus should be performed without animation so that the NTP appears and
-    // is immediately ready to focus the omnibox. The actual focus animation
-    // will still happen.
-    [UIView performWithoutAnimation:^{
-      [weakSelf shiftTilesUpToFocusOmnibox];
-    }];
-  }
-
   self.viewDidAppear = YES;
-  _appearing = NO;
 
   if ([self isOrientationLandscapeForSize:self.view.bounds.size]) {
     [self.mutator notifyNtpDisplayedInLandscape];
@@ -472,31 +399,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 }
 
 #pragma mark - Public
-
-- (void)focusOmnibox {
-  // Do nothing if the omnibox is already focused or is in the middle of a
-  // focus. This prevents `collectionShiftingOffset` from being reset to close
-  // to 0, which would result in the defocus animation not returning to the top
-  // of the NTP if that was the original position.
-  // This is relevant beacuse the omnibox logic signals the NTP to focus the
-  // omnibox when it becomes the keyboard first responder, but that happens
-  // during the NTP focus animation, which results in -focusOmnibox being called
-  // twice.
-  if (self.omniboxFocused || self.isAnimatingOmniboxFocus) {
-    return;
-  }
-
-  // If the feed is meant to be visible and its contents have not loaded yet,
-  // then any omnibox focus animations (i.e. opening app from search widget
-  // action) needs to wait until it is ready. viewDidAppear: currently serves as
-  // this proxy as there is no specific signal given from the feed that its
-  // contents have loaded.
-  if (self.feedVisible && _appearing) {
-    self.shouldFocusFakebox = YES;
-  } else {
-    [self shiftTilesUpToFocusOmnibox];
-  }
-}
 
 - (void)layoutContentInParentCollectionView {
   DCHECK(self.feedWrapperViewController);
@@ -684,21 +586,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 }
 
 - (void)setContentOffsetToTop {
-  // There are many instances during NTP startup where the NTP layout is reset
-  // (e.g. calling -updateNTPLayout), which involves resetting the scroll
-  // offset. Some come from mutliple layout calls from the BVC, some come from
-  // an ambifuous source (likely the Feed). Particularly, the mediator's
-  // -setContentOffsetForWebState: call happens late in the cycle, which can
-  // clash with an already focused omnibox state. That call to reset the content
-  // offset to the top is important since the MVTiles and Google doodle are aync
-  // fetched/displayed, thus needed a reset. However, in the instance where the
-  // omnibox is focused, it is more important to keep that focused state and not
-  // show a "double" omnibox state.
-  // TODO(crbug.com/40241297): Replace the -setContentOffsetForWebState: call
-  // with calls directly from all async updates to the NTP.
-  if (self.omniboxFocused) {
-    return;
-  }
   _scrolledToTop = YES;
   [self setContentOffset:-[self heightAboveFeed]];
   // TODO(crbug.com/40252945): Constraint updating should not be necessary since
@@ -721,14 +608,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
         view.frame.size.height + [self topSpacingForObjectAtIndex:i];
   }
   return heightAboveFeed;
-}
-
-- (void)setContentOffsetToTopOfFeedOrLess:(CGFloat)contentOffset {
-  if (contentOffset < [self offsetWhenScrolledIntoFeed]) {
-    [self setContentOffset:contentOffset];
-  } else {
-    [self scrollIntoFeed];
-  }
 }
 
 - (void)updateFeedInsetsForMinimumHeight {
@@ -878,38 +757,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 
 - (CGFloat)scrollPosition {
   return self.collectionView.contentOffset.y;
-}
-
-- (CGFloat)pinnedOffsetY {
-  return [self.headerView pinnedOffsetY] - [self heightAboveFeed];
-}
-
-- (void)omniboxDidBecomeFirstResponder {
-  self.omniboxFocused = YES;
-  self.headerView.alpha = 0.01;
-}
-
-- (void)omniboxWillResignFirstResponder {
-  self.omniboxFocused = NO;
-  if ([self isFakeboxPinned]) {
-    // Return early to allow the omnibox defocus animation to show.
-    return;
-  }
-
-  [self omniboxDidEndEditing];
-}
-
-- (void)omniboxDidEndEditing {
-  if (![self.headerView isShowing] && !self.scrolledToMinimumHeight) {
-    return;
-  }
-
-  // Do not trigger defocus animation if the user is already navigating away
-  // from the NTP.
-  if (self.NTPVisible) {
-    [self.headerView omniboxDidEndEditing];
-    [self shiftTilesDownForOmniboxDefocus];
-  }
 }
 
 - (void)setBackgroundImage:(UIImage*)backgroundImage
@@ -1068,8 +915,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   [self.overscrollActionsController scrollViewDidScroll:scrollView];
   [self updateFakeOmniboxForScrollPosition];
 
-  [self updateScrolledToMinimumHeight];
-
   CGFloat scrollPosition = scrollView.contentOffset.y;
   [self handleStickyElementsForScrollPosition:scrollPosition force:NO];
 
@@ -1147,10 +992,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   if (scrollView != self.collectionView) {
     return YES;
   }
-  // User has tapped the status bar to scroll to the top.
-  // Prevent scrolling back to pre-focus state, making sure we don't have
-  // two scrolling animations running at the same time.
-  self.collectionShiftingOffset = 0;
   // Reset here since none of the view lifecycle callbacks are called reliably
   // to be able to be used (it seems) (i.e. switching between NTPs where there
   // is saved scroll state in the destination tab). If the content offset is
@@ -1158,149 +999,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   // called before setSavedContentOffset: is no problem since then it will be
   // subsequently overridden to YES.
   self.hasSavedOffsetFromPreviousScrollState = NO;
-  // Unfocus omnibox without scrolling back.
-  [self unfocusOmnibox];
   return YES;
-}
-
-#pragma mark - UIGestureRecognizerDelegate
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
-       shouldReceiveTouch:(UITouch*)touch {
-  // Ignore all touches inside the Feed CollectionView, which includes
-  // ContentSuggestions.
-  UIView* viewToIgnoreTouches = self.collectionView;
-  CGRect ignoreBoundsInView =
-      [viewToIgnoreTouches convertRect:viewToIgnoreTouches.bounds
-                                toView:self.view];
-  return !(CGRectContainsPoint(ignoreBoundsInView,
-                               [touch locationInView:self.view]));
-}
-
-#pragma mark - Scrolling Animations
-
-- (void)shiftTilesUpToFocusOmnibox {
-  if (IsComposeboxIOSEnabled()) {
-    return;
-  }
-  // Add gesture recognizer to collection view when the omnibox is focused.
-  [self.view addGestureRecognizer:self.tapGestureRecognizer];
-
-  // Stop any existing focus/defocus animation.
-  if (self.animator.running) {
-    [self.animator stopAnimation:NO];
-    [self.animator finishAnimationAtPosition:UIViewAnimatingPositionStart];
-    self.animator = nil;
-  }
-
-  if (self.collectionView.decelerating) {
-    // Stop the scrolling if the scroll view is decelerating to prevent the
-    // focus to be immediately lost.
-    [self.collectionView setContentOffset:self.collectionView.contentOffset
-                                 animated:NO];
-  }
-
-  self.shouldAnimateHeader = YES;
-  CGFloat pinnedOffsetBeforeAnimation = [self pinnedOffsetY];
-  if (CGSizeEqualToSize(self.collectionView.contentSize, CGSizeZero)) {
-    [self.collectionView layoutIfNeeded];
-  }
-
-  if (!self.scrolledToMinimumHeight) {
-    // Save the scroll position prior to the animation to allow the user to
-    // return to it on defocus.
-    self.collectionShiftingOffset =
-        MAX(-[self heightAboveFeed],
-            AlignValueToLowerPixel([self.headerView pinnedOffsetY] -
-                                   [self adjustedOffset].y));
-  }
-
-  // If the fake omnibox is already at the final position, just focus it and
-  // return early.
-  if ([self shouldSkipScrollToFocusOmnibox]) {
-    self.shouldAnimateHeader = NO;
-    if (!self.scrolledToMinimumHeight) {
-      // Scroll up to pinned position if it is not pinned already, but don't
-      // wait for it to finish to focus the omnibox.
-      __weak __typeof(self) weakSelf = self;
-      [UIView animateWithDuration:kMaterialDuration6
-                       animations:^{
-                         weakSelf.collectionView.contentOffset =
-                             CGPoint(0, pinnedOffsetBeforeAnimation);
-                         [weakSelf resetFakeOmniboxConstraints];
-                       }];
-    }
-    [self.headerView completeHeaderFakeOmniboxFocusAnimationWithFinalPosition:
-                         UIViewAnimatingPositionEnd];
-    [self.NTPContentDelegate focusOmnibox];
-    return;
-  }
-
-  __weak __typeof(self) weakSelf = self;
-  ProceduralBlock shiftOmniboxToTop = ^{
-    __typeof(weakSelf) strongSelf = weakSelf;
-    // Changing the contentOffset of the collection results in a
-    // scroll and a change in the constraints of the header.
-    strongSelf.collectionView.contentOffset =
-        CGPointMake(0, [strongSelf pinnedOffsetY]);
-    // Layout the header for the constraints to be animated.
-    [strongSelf.headerView layoutHeader];
-  };
-
-  self.animator = [[UIViewPropertyAnimator alloc]
-      initWithDuration:kShiftTilesUpAnimationDuration
-                 curve:UIViewAnimationCurveEaseInOut
-            animations:^{
-              NewTabPageViewController* strongSelf = weakSelf;
-              if (!strongSelf) {
-                return;
-              }
-
-              if (strongSelf.collectionView.contentOffset.y <
-                  [strongSelf pinnedOffsetY]) {
-                self.disableScrollAnimation = YES;
-                [strongSelf.headerView expandHeaderForFocus];
-                shiftOmniboxToTop();
-                [strongSelf.headerView
-                    completeHeaderFakeOmniboxFocusAnimationWithFinalPosition:
-                        UIViewAnimatingPositionEnd];
-                [strongSelf.NTPContentDelegate focusOmnibox];
-              }
-            }];
-
-  [self.animator addCompletion:^(UIViewAnimatingPosition finalPosition) {
-    NewTabPageViewController* strongSelf = weakSelf;
-    if (!strongSelf) {
-      return;
-    }
-
-    if (finalPosition == UIViewAnimatingPositionEnd) {
-      // Content suggestion headers can be updated during the scroll, causing
-      // `pinnedOffsetY` to be invalid. When this happens during the animation,
-      // the tiles are not scrolled to the top causing the omnibox to be hidden
-      // by the `PrimaryToolbarView`. In that state, the omnibox's popup and the
-      // keyboard are still visible.
-      // If the animation is not interrupted and `pinnedOffsetY` changed
-      // during the animation, shift the omnibox to the top at the end of the
-      // animation.
-      if ([strongSelf pinnedOffsetY] != pinnedOffsetBeforeAnimation &&
-          strongSelf.collectionView.contentOffset.y <
-              [strongSelf pinnedOffsetY]) {
-        shiftOmniboxToTop();
-      }
-      strongSelf.shouldAnimateHeader = NO;
-    }
-
-    strongSelf.scrolledToMinimumHeight = YES;
-    strongSelf.disableScrollAnimation = NO;
-    [strongSelf.headerView
-        completeHeaderFakeOmniboxFocusAnimationWithFinalPosition:finalPosition];
-    strongSelf.isAnimatingOmniboxFocus = NO;
-  }];
-
-  self.animator.interruptible = YES;
-  self.isAnimatingOmniboxFocus = YES;
-  [self.animator startAnimation];
 }
 
 #pragma mark - Private
@@ -1365,8 +1064,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     [_contentSuggestionsViewController setAIMTitle:_aimTitle
                                               icon:_aimIcon
                                 accessibilityLabel:_aimAccessibilityLabel];
-    _contentSuggestionsViewController.NTPShortcutsHandler =
-        self.NTPShortcutsHandler;
   }
 }
 
@@ -1374,10 +1071,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     (id<NewTabPageShortcutsHandler>)NTPShortcutsHandler {
   _NTPShortcutsHandler = NTPShortcutsHandler;
   _quickActionsViewController.NTPShortcutsHandler = NTPShortcutsHandler;
-  if (GetAimButtonRefactorArm() == AimButtonRefactorArm::kAimAsModule) {
-    self.contentSuggestionsViewController.NTPShortcutsHandler =
-        NTPShortcutsHandler;
-  }
 }
 
 - (void)setLayoutGuideCenter:(LayoutGuideCenter*)layoutGuideCenter {
@@ -1387,21 +1080,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 
 // Whether the quick actions button row is visible.
 - (BOOL)quickActionsVisible {
-  if (!_isAIMAllowed || !IsAimEnabledInNtp()) {
-    return NO;
-  }
-  switch (GetAimButtonRefactorArm()) {
-    case AimButtonRefactorArm::kFocusComposeboxAimQuickAction:
-    case AimButtonRefactorArm::kImageGenerationQuickAction:
-    case AimButtonRefactorArm::kAttachImageQuickAction:
-    case AimButtonRefactorArm::kGenerateAndAttachQuickActions:
-    case AimButtonRefactorArm::kDisabled:
-      return YES;
-    case AimButtonRefactorArm::kAimAsModule:
-    case AimButtonRefactorArm::kAimAsMvt:
-    case AimButtonRefactorArm::kNoChips:
-      return NO;
-  }
+  return _isAIMAllowed && AreNTPQuickActionsEnabled();
 }
 
 // Applies the horizontal constraints for the quick actions row.
@@ -1423,10 +1102,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
                                       .trailingAnchor],
     ]];
   }
-}
-
-- (BOOL)shouldSkipScrollToFocusOmnibox {
-  return self.scrolledToMinimumHeight || [self shouldPinFakeOmnibox];
 }
 
 // Returns the collection view containing all NTP content.
@@ -1500,13 +1175,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   [self.view setNeedsLayout];
   [self.view layoutIfNeeded];
 
-  // Pinned offset is different based on the orientation, so we reevaluate
-  // the minimum scroll position upon device rotation.
-  CGFloat pinnedOffsetY = [self pinnedOffsetY];
-  if (self.omniboxFocused && [self scrollPosition] < pinnedOffsetY) {
-    self.collectionView.contentOffset = CGPointMake(0, pinnedOffsetY);
-  }
-
   if (!self.feedVisible) {
     [self setMinimumHeight];
   }
@@ -1522,76 +1190,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     [self updateFeedInsetsForMinimumHeight];
   }
   [self updateFeedContainerSizeAndPosition];
-}
-
-// Either signals to the omnibox to cancel its focused state or just update the
-// NTP state for an unfocused state.
-- (void)unfocusOmnibox {
-  if (self.omniboxFocused) {
-    [self.NTPContentDelegate cancelOmniboxEdit];
-  } else {
-    [self omniboxDidEndEditing];
-  }
-}
-
-// Shifts tiles down when defocusing the omnibox.
-- (void)shiftTilesDownForOmniboxDefocus {
-  if (IsComposeboxIOSEnabled()) {
-    return;
-  }
-  if (self.shiftDownInProgress) {
-    return;
-  }
-  self.shiftDownInProgress = YES;
-  if (IsSplitToolbarMode(self)) {
-    [self.NTPContentDelegate onFakeboxBlur];
-  }
-
-  [self.view removeGestureRecognizer:self.tapGestureRecognizer];
-
-  self.shouldAnimateHeader = YES;
-
-  if (self.animator.running) {
-    [self.animator stopAnimation:NO];
-    [self.animator finishAnimationAtPosition:UIViewAnimatingPositionStart];
-    self.animator = nil;
-  }
-
-  if (self.collectionShiftingOffset == 0 || self.collectionView.dragging) {
-    self.collectionShiftingOffset = 0;
-    [self updateFakeOmniboxForScrollPosition];
-    self.shiftDownInProgress = NO;
-    return;
-  }
-
-  // Use a simple animation to scroll back into position.
-  CGFloat yOffset = MAX([self pinnedOffsetY] - self.collectionShiftingOffset,
-                        -[self heightAboveFeed]);
-  self.headerView.alpha = 1;
-  __weak __typeof(self) weakSelf = self;
-  self.inhibitScrollPositionUpdates = YES;
-  self.headerView.allowFontScaleAnimation = YES;
-  [self updateFakeOmniboxForScrollPosition];
-  [self.headerView layoutHeader];
-  self.animator = [[UIViewPropertyAnimator alloc]
-      initWithDuration:kMaterialDuration6
-                 curve:UIViewAnimationCurveEaseInOut
-            animations:^{
-              weakSelf.collectionView.contentOffset = CGPoint(0, yOffset);
-              [weakSelf.headerView layoutHeader];
-            }];
-  [self.animator addCompletion:^(UIViewAnimatingPosition finalPosition) {
-    weakSelf.inhibitScrollPositionUpdates = NO;
-    weakSelf.collectionShiftingOffset = 0;
-    weakSelf.headerView.alpha = 1;
-    weakSelf.collectionView.contentOffset = CGPoint(0, yOffset);
-    weakSelf.scrolledToMinimumHeight = NO;
-    weakSelf.headerView.allowFontScaleAnimation = NO;
-    weakSelf.shiftDownInProgress = NO;
-    [weakSelf.headerView revertHeaderExpansionOnUnfocus];
-  }];
-  self.animator.interruptible = YES;
-  [self.animator startAnimation];
 }
 
 // Pins the fake omnibox to the top of the NTP.
@@ -1666,61 +1264,38 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
   [NSLayoutConstraint activateConstraints:self.fakeOmniboxConstraints];
 }
 
-// Update the header for a new width size depending on if the change needs to be
-// animated.
+// Updates the header for a new width size.
 - (void)updateFakeOmniboxOnNewWidth:(CGFloat)width {
-  if (self.shouldAnimateHeader) {
-    // We check -superview here because in certain scenarios (such as when the
-    // VC is rotated underneath another presented VC), in a
-    // UICollectionViewController -viewSafeAreaInsetsDidChange the VC.view has
-    // updated safeAreaInsets, but VC.collectionView does not until a layer
-    // -viewDidLayoutSubviews.  Since self.collectionView and it's superview
-    // should always have the same safeArea, this should be safe.
-    UIEdgeInsets insets = self.collectionView.superview.safeAreaInsets;
+  // We check -superview here because in certain scenarios (such as when the
+  // VC is rotated underneath another presented VC), in a
+  // UICollectionViewController -viewSafeAreaInsetsDidChange the VC.view has
+  // updated safeAreaInsets, but VC.collectionView does not until a layer
+  // -viewDidLayoutSubviews. Since self.collectionView and its superview
+  // should always have the same safeArea, this should be safe.
+  UIEdgeInsets insets = self.collectionView.superview.safeAreaInsets;
 
-    [self.headerView updateFakeOmniboxForOffset:[self adjustedOffset].y
-                                    screenWidth:width
-                                 safeAreaInsets:insets
-                         animateScrollAnimation:!self.disableScrollAnimation];
-    [self.NTPContentDelegate
-        didUpdateNTPTabOmniboxScrollProgress:self.headerView.scrollProgress];
-  } else {
-    [self.headerView updateFakeOmniboxForWidth:width];
-  }
+  [self.headerView updateFakeOmniboxForOffset:[self adjustedOffset].y
+                                  screenWidth:width
+                               safeAreaInsets:insets];
+  [self.NTPContentDelegate
+      didUpdateNTPTabOmniboxScrollProgress:self.headerView.scrollProgress];
 }
 
-// Update the header state for a change in scroll position. This could mean
-// unfocusing the omnibox and/or updating its shape if `shouldAnimateHeader` is
-// YES.
+// Updates the header state for a change in scroll position.
 - (void)updateFakeOmniboxForScrollPosition {
-  // Unfocus the omnibox when the scroll view is scrolled by the user (but not
-  // when a scroll is triggered by layout/UIKit).
-  if (self.omniboxFocused && !self.shouldAnimateHeader &&
-      self.collectionView.dragging) {
-    [self unfocusOmnibox];
-  }
-
-  if (self.shouldAnimateHeader) {
-    BOOL animateScrollAnimation =
-        IsChromeNextIaEnabled() ? YES : !self.disableScrollAnimation;
-    UIEdgeInsets insets = self.collectionView.safeAreaInsets;
-    CGFloat screenWidth = IsNewTabPageUICleanupEnabled()
-                              ? self.view.bounds.size.width
-                              : self.collectionView.frame.size.width;
-    [self.headerView updateFakeOmniboxForOffset:[self adjustedOffset].y
-                                    screenWidth:screenWidth
-                                 safeAreaInsets:insets
-                         animateScrollAnimation:animateScrollAnimation];
-    [self.NTPContentDelegate
-        didUpdateNTPTabOmniboxScrollProgress:self.headerView.scrollProgress];
-  }
+  UIEdgeInsets insets = self.collectionView.safeAreaInsets;
+  CGFloat screenWidth = IsNewTabPageUICleanupEnabled()
+                            ? self.view.bounds.size.width
+                            : self.collectionView.frame.size.width;
+  [self.headerView updateFakeOmniboxForOffset:[self adjustedOffset].y
+                                  screenWidth:screenWidth
+                               safeAreaInsets:insets];
+  [self.NTPContentDelegate
+      didUpdateNTPTabOmniboxScrollProgress:self.headerView.scrollProgress];
 }
 
-// Sets an top inset to the feed collection view to fit the content above it.
+// Sets a top inset to the feed collection view to fit the content above it.
 - (void)updateFeedInsetsForContentAbove {
-  // Setting the contentInset will cause a scroll, which will call
-  // scrollViewDidScroll which calls updateScrolledToMinimumHeight. So no need
-  // to call here.
   self.collectionView.contentInset = UIEdgeInsetsMake(
       [self heightAboveFeed], 0, self.collectionView.contentInset.bottom, 0);
 }
@@ -1738,13 +1313,11 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
       [self scrollPosition] + self.view.frame.size.height;
 
   // Signin promo is logged as visible when at least the top 2/3 or bottom 1/3
-  // of it can be seen. This is not logged if the user focuses the omnibox since
-  // the suggestion sheet covers the NTP content.
+  // of it can be seen.
   BOOL isFeedSigninPromoVisible =
-      (visibleContentStartingPoint > -([self feedTopSectionHeight] * 2) / 3 &&
-       ([self scrollPosition] <
-        -([self stickyOmniboxHeight] + [self feedTopSectionHeight] / 3))) &&
-      !self.omniboxFocused;
+      visibleContentStartingPoint > -([self feedTopSectionHeight] * 2) / 3 &&
+      [self scrollPosition] <
+          -([self stickyOmniboxHeight] + [self feedTopSectionHeight] / 3);
 
   [self.NTPContentDelegate
       signinPromoHasChangedVisibility:isFeedSigninPromoVisible];
@@ -1992,11 +1565,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
       CGSizeMake(self.collectionView.frame.size.width, minimumNTPHeight);
 }
 
-// Sets the content offset to the top of the feed.
-- (void)scrollIntoFeed {
-  [self setContentOffset:[self offsetWhenScrolledIntoFeed]];
-}
-
 // Returns y-offset compensated for any content insets that might be set for the
 // content above the feed.
 - (CGPoint)adjustedOffset {
@@ -2061,12 +1629,7 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
 // Calculate the scroll position that should be saved in the NTP state and
 // update the mutator.
 - (void)updateScrollPositionToSave {
-  if (self.inhibitScrollPositionUpdates) {
-    return;
-  }
-  CGFloat scrollPositionToSave = [self scrollPosition];
-  scrollPositionToSave -= self.collectionShiftingOffset;
-  self.mutator.scrollPositionToSave = scrollPositionToSave;
+  self.mutator.scrollPositionToSave = [self scrollPosition];
   BOOL isScrolledToTop = [self isNTPScrolledToTop];
   _scrolledToTop = isScrolledToTop;
   [self.mutator setIsScrolledToTop:isScrolledToTop];
@@ -2119,6 +1682,9 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     existingConstraintUpdated = YES;
   }
   if (width != oldWidth) {
+    if (existingConstraintUpdated) {
+      [self.magicStackCollectionView moduleWidthWillUpdate];
+    }
     [self.view layoutIfNeeded];
     if (existingConstraintUpdated) {
       [self.magicStackCollectionView moduleWidthDidUpdate];
@@ -2378,15 +1944,6 @@ const CGFloat kBackgroundImageAnimationDuration = 0.2;
     [parentView addSubview:subView];
     [self.feedMetricsRecorder recordBrokenNTPHierarchy:relationship];
   }
-}
-
-// Checks if the collection view is scrolled at least to the minimum height and
-// updates property.
-- (void)updateScrolledToMinimumHeight {
-  CGFloat scrollPosition = [self scrollPosition];
-  CGFloat minimumHeightOffset = AlignValueToLowerPixel([self pinnedOffsetY]);
-
-  self.scrolledToMinimumHeight = scrollPosition >= minimumHeightOffset;
 }
 
 - (UIView*)viewForAboveFeedObject:(id)obj {

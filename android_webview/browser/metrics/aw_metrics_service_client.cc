@@ -56,6 +56,7 @@
 #include "components/metrics/net/network_metrics_provider.h"
 #include "components/metrics/persistent_histograms.h"
 #include "components/metrics/persistent_synthetic_trial_observer.h"
+#include "components/metrics/persistent_system_profile.h"
 #include "components/metrics/sampling_metrics_provider.h"
 #include "components/metrics/stability_metrics_helper.h"
 #include "components/metrics/startup_visibility.h"
@@ -68,6 +69,7 @@
 #include "content/public/browser/network_service_instance.h"
 #include "content/public/browser/web_contents.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
+#include "third_party/jni_zero/default_conversions.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "android_webview/browser_jni_headers/AwMetricsServiceClient_jni.h"
@@ -394,7 +396,7 @@ void AwMetricsServiceClient::MaybeStartMetrics() {
                                   /* metrics_reporting_enabled */ false));
     local_state_->ClearPref(metrics::prefs::kMetricsClientID);
     local_state_->ClearPref(metrics::prefs::kMetricsProvisionalClientID);
-    local_state_->ClearPref(metrics::prefs::kMetricsLogRecordId);
+    metrics::MetricsService::ClearLogRecordAndSessionIdPrefs(local_state_);
   }
 }
 
@@ -427,8 +429,11 @@ void AwMetricsServiceClient::RegisterMetricsProvidersAndInitState() {
   metrics_service_->RegisterMetricsProvider(
       std::make_unique<metrics::DriveMetricsProvider>(
           base::DIR_ANDROID_APP_DATA, local_state_));
+  // WebView does not persist the saved system profile in Local State.
+  // Refresh only the profile in the persistent histogram allocator.
   metrics_service_->RegisterMetricsProvider(
-      std::make_unique<metrics::GPUMetricsProvider>());
+      std::make_unique<metrics::GPUMetricsProvider>(
+          metrics::GlobalPersistentSystemProfile::GetInstance()));
   metrics_service_->RegisterMetricsProvider(
       std::make_unique<metrics::SamplingMetricsProvider>(
           GetUnfilteredSampleRatePerMille()));
@@ -479,6 +484,13 @@ void AwMetricsServiceClient::FlushPendingSyntheticTrialsFromJava() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   JNIEnv* env = base::android::AttachCurrentThread();
   Java_AwMetricsServiceClient_flushPendingSyntheticTrials(env);
+}
+
+void AwMetricsServiceClient::RegisterPreStartupExternalExperiments(
+    const std::vector<int>& experiment_ids) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  AwMetricsServiceAccessor::RegisterPreStartupExternalExperiments(
+      experiment_ids);
 }
 
 bool AwMetricsServiceClient::IsReadyToStart() const {
@@ -886,6 +898,13 @@ static void JNI_AwMetricsServiceClient_RegisterSyntheticFieldTrial(
   AwMetricsServiceClient::GetInstance()->RegisterSyntheticFieldTrial(
       trial_name, group_name,
       static_cast<variations::SyntheticTrialAnnotationMode>(annotation_mode));
+}
+
+// static
+static void JNI_AwMetricsServiceClient_RegisterPreStartupExternalExperiments(
+    const std::vector<int32_t>& experiment_ids) {
+  AwMetricsServiceClient::GetInstance()->RegisterPreStartupExternalExperiments(
+      experiment_ids);
 }
 
 }  // namespace android_webview

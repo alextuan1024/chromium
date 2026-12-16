@@ -108,7 +108,7 @@ chrome_internal_verifier(
     bucket = "try.security",
     builder = "vuln-scan-dispatcher-exp",
     cq_settings = try_.cq_settings(
-        experiment_percentage = 10,
+        experiment_percentage = 25,
         on_default_cq = True,
     ),
     owner_whitelist = ["googlers"],
@@ -159,6 +159,10 @@ chrome_internal_verifier(
 )
 
 chrome_internal_verifier(
+    builder = "webview-arm64-pinlist",
+)
+
+chrome_internal_verifier(
     builder = "android-internal-binary-size",
 )
 
@@ -182,6 +186,27 @@ chrome_internal_verifier(
 
 chrome_internal_verifier(
     builder = "android-webview-perf-trigger",
+    cq_settings = try_.cq_settings(
+        experiment_percentage = 50,
+        location_filters = [
+            cq.location_filter(path_regexp = "android_webview/.+"),
+            cq.location_filter(
+                exclude = True,
+                path_regexp = "android_webview/.*(OWNERS|README.*|\\.md)",
+            ),
+            # Pinlists are not yet enabled in production WebView builds.
+            cq.location_filter(
+                exclude = True,
+                path_regexp = "android_webview/build/.*\\.pinlist\\.txt",
+            ),
+            # The CQ bot only tests arm64 WebView builds.
+            cq.location_filter(
+                exclude = True,
+                path_regexp = "android_webview/build/android-webview-arm\\.orderfile\\.txt",
+            ),
+        ],
+    ),
+    owner_whitelist = ["googlers", "project-chromium-robot-committers"],
 )
 
 chrome_internal_verifier(
@@ -464,6 +489,12 @@ chrome_internal_verifier(
     builder = "mac-rel-ready",
 )
 
+# Manual-only. Runs the model validation tests on an Android arm64 device. Add
+# it to risky changes, e.g. TFLite or cpuinfo rolls.
+chrome_internal_verifier(
+    builder = "model_validation-android-arm64",
+)
+
 chrome_internal_verifier(
     builder = "optimization_guide-ios-device",
 )
@@ -479,6 +510,8 @@ optimization_guide_cq_settings = try_.cq_settings(
         "components/optimization_guide/.+",
         "services/on_device_model/.+",
         "testing/buildbot/internal.optimization_guide.json",
+        "third_party/blink/public/mojom/ai/.+",
+        "third_party/blink/renderer/modules/ai/.+",
         "third_party/blink/web_tests/external/wpt/ai/.+",
         "third_party/blink/web_tests/AIExpectations.*",
     ],

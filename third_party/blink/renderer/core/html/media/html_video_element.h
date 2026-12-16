@@ -26,6 +26,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_HTML_MEDIA_HTML_VIDEO_ELEMENT_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_HTML_MEDIA_HTML_VIDEO_ELEMENT_H_
 
+#include "base/token.h"
 #include "third_party/blink/public/platform/web_media_player.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/html/canvas/canvas_image_source.h"
@@ -140,7 +141,10 @@ class CORE_EXPORT HTMLVideoElement final
   bool WouldTaintOrigin() const override;
   gfx::SizeF ElementSize(const gfx::SizeF&,
                          const RespectImageOrientationEnum) const override;
-  const KURL& SourceURL() const override { return currentSrc(); }
+  // Intentionally do not override `SourceURL()`: the data: URL bypass in
+  // `WouldTaintCanvasOrigin()` only exists for SVG <foreignObject> images, and
+  // `currentSrc()` is not bound to the active `WebMediaPlayer`
+  // (crbug.com/590196194).
   bool IsHTMLVideoElement() const override { return true; }
   // Video elements currently always go through RAM when used as a canvas image
   // source.
@@ -165,6 +169,7 @@ class CORE_EXPORT HTMLVideoElement final
   bool IsRemotingInterstitialVisible() const;
 
   void MediaRemotingStarted(const WebString& remote_device_friendly_name) final;
+  void SetMediaRedirectionTargetId(const base::Token& tracked_element_id) final;
   bool SupportsPictureInPicture() const final;
   void MediaRemotingStopped(int error_code) final;
   WebMediaPlayer::DisplayType GetDisplayType() const final;
@@ -258,10 +263,10 @@ class CORE_EXPORT HTMLVideoElement final
   void RequestVisibility(RequestVisibilityCallback request_visibility_cb) final;
 
   void DidMoveToNewDocument(Document& old_document) override;
-  void DidChangeIsInCanvasSubtree(CanvasSubtreePropagation) override;
 
   void UpdatePictureInPictureAvailability();
   void UpdateVideoFrameAvailability() override;
+  void UpdateHardwareSecureVideoState() override;
 
   void MaybeEnterImmersivePictureInPicture();
 
@@ -301,6 +306,7 @@ class CORE_EXPORT HTMLVideoElement final
 
   Member<MediaRemotingInterstitial> remoting_interstitial_;
   Member<PictureInPictureInterstitial> picture_in_picture_interstitial_;
+  base::Token pending_media_redirection_target_id_;
 
   AtomicString default_poster_url_;
 
@@ -337,6 +343,12 @@ class CORE_EXPORT HTMLVideoElement final
 
   // True if the last reported video frame availability was true.
   bool last_reported_video_frame_availability_ : 1 = false;
+
+  // True if the attached CDM uses hardware-secure codecs.
+  bool use_hw_secure_codecs_ : 1 = false;
+
+  // True if the last reported hardware-secure video state was true.
+  bool last_reported_has_hardware_secure_video_ : 1 = false;
 
   // Used to fulfill blink::Image requests (CreateImage(),
   // GetSourceImageForCanvas(), etc). Created on demand.

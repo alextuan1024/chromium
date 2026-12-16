@@ -118,22 +118,10 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
       summary="Validation using MACs in the Windows Registry."/>
 </variants>
 
-<histogram name="Settings.AdvancedSpellcheck.OnStartup2" enum="BooleanEnabled"
-    expires_after="2024-10-13">
-  <owner>harrisonsean@chromium.org</owner>
-  <owner>chrome-privacy-controls@google.com</owner>
-  <summary>
-    The state of the advanced spellcheck setting, recorded on profile open for
-    regular profiles (not Incognito, Guest, etc.).
-
-    Expired in M109, re-instated in M118.
-  </summary>
-</histogram>
-
 <histogram name="Settings.AiPage.Compose.Interactions"
     enum="SettingsAiPageComposeInteractions" expires_after="2027-02-28">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Captures the user interaction with all elements in AI Compose settings page.
@@ -142,8 +130,8 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.AiPage.ElementVisibility.{FeatureName}"
     enum="BooleanVisible" expires_after="2027-05-09">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Captures whether the entry point for the {FeatureName} in AI settings page
@@ -162,8 +150,8 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.AiPage.Interactions"
     enum="SettingsAiPageInteractions" expires_after="2027-05-02">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Captures the user interaction with all entrypoints in AI settings page.
@@ -192,7 +180,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.ClearBrowsingData.Advanced.TimePeriod"
     enum="SettingsClearBrowsingDataTimePeriod" expires_after="2027-04-11">
-  <owner>rainhard@chromium.org</owner>
+  <owner>dullweber@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
@@ -206,7 +194,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.DefaultBrowserFromSource"
-    enum="IOSDefaultBrowserSettingsPageSource" expires_after="2027-03-21">
+    enum="IOSDefaultBrowserSettingsPageSource" expires_after="2027-05-23">
   <owner>gayane@google.com</owner>
   <owner>bling-mony-pod@google.com</owner>
   <summary>
@@ -233,7 +221,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.GivenShowHomeButton_HomePageIsNewTabPage2"
-    enum="Boolean" expires_after="2027-04-11">
+    enum="Boolean" expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>twellington@chromium.org</owner>
   <summary>
@@ -270,30 +258,13 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.Homepage.LocationType" enum="HomepageLocationType"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>bttk@chromium.org</owner>
   <owner>twellington@chromium.org</owner>
   <owner>wenyufu@chromium.org</owner>
   <summary>
     The location type for the homepage if the homepage is enabled. Recorded on
     deferred startup iff the homepage is enabled. Android only.
-  </summary>
-</histogram>
-
-<histogram name="Settings.HomePageEngineType2" enum="OmniboxSearchEngineType"
-    expires_after="2024-04-30">
-  <owner>mpearson@chromium.org</owner>
-  <owner>csharp@chromium.org</owner>
-  <summary>
-    Tries to pretend the home page URL is a search URL, and records the search
-    engine type of that URL by comparing the TLD+1 of the home page URL with
-    those of the different known search engines. Recorded when a regular profile
-    is opened, if a home page URL has been set. Note that at least one profile
-    is opened on startup.
-
-    To be explicit: not logged when an Incognito profile is opened because that
-    inherits the settings from its parent profile. As such, it's not necessary
-    to log the Incognito profile's settings.
   </summary>
 </histogram>
 
@@ -351,15 +322,6 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
   </summary>
 </histogram>
 
-<histogram name="Settings.OpenSettingsFromMenu.PerProfileType"
-    enum="BrowserProfileType" expires_after="2024-04-28">
-  <owner>roagarwal@chromium.org</owner>
-  <owner>chrome-incognito@google.com</owner>
-  <summary>
-    Records the profile type for opening the Settings page from menu.
-  </summary>
-</histogram>
-
 <histogram name="Settings.OverscrollHistoryNavigation.Enabled"
     enum="BooleanEnabled" expires_after="2025-11-16">
   <owner>charlesmeng@chromium.org</owner>
@@ -374,7 +336,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.PinUnlockSetup" enum="LockScreenProgress"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>antrim@chromium.org</owner>
   <owner>teresachow@google.com</owner>
   <owner>cros-lurs@google.com</owner>
@@ -389,7 +351,6 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.PreloadStatus.OnStartup3" enum="PreloadPagesState"
     expires_after="2027-03-21">
-  <owner>rainhard@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
@@ -400,7 +361,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.PrivacyElementInteractions"
-    enum="SettingsPrivacyElementInteractions" expires_after="2027-03-21">
+    enum="SettingsPrivacyElementInteractions" expires_after="2027-05-23">
   <owner>harrisonsean@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <owner>sauski@chromium.org</owner>
@@ -413,8 +374,8 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.PrivacyGuide.EntryExit"
     enum="SettingsPrivacyGuideInteractions" expires_after="2027-05-02">
-  <owner>harrisonsean@chromium.org</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     How the users navigated into the Privacy guide as well as links out of the
@@ -424,8 +385,9 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.PrivacyGuide.FlowLength" units="steps"
     expires_after="2027-02-28">
-  <owner>rainhard@chromium.org</owner>
   <owner>aisulu@google.com</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     The number of settings steps that can be shown in the Privacy Guide flow.
@@ -436,8 +398,8 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.PrivacyGuide.NextNavigation"
     enum="SettingsPrivacyGuideInteractions" expires_after="2027-02-28">
-  <owner>harrisonsean@chromium.org</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     The step in the Privacy guide from which a user clicked the 'next' button.
@@ -446,8 +408,8 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.PrivacyGuide.SettingsStates"
     enum="SettingsPrivacyGuideSettingsStates" expires_after="2027-02-28">
-  <owner>harrisonsean@chromium.org</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Records whether or not the user kept the same settings or changed it, and
@@ -459,8 +421,9 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 <histogram name="Settings.PrivacyGuide.StepsEligibleAndReached"
     enum="SettingsPrivacyGuideStepsEligibleAndReached"
     expires_after="2027-02-28">
-  <owner>rainhard@chromium.org</owner>
   <owner>aisulu@google.com</owner>
+  <owner>sideyilmaz@chromium.org</owner>
+  <owner>tommasin@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Records which steps were set to be eligible to be shown when user clicks
@@ -470,8 +433,9 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.SafetyCheck.Interactions"
-    enum="SettingsSafetyCheckInteractions" expires_after="2027-04-11">
-  <owner>rainhard@chromium.org</owner>
+    enum="SettingsSafetyCheckInteractions" expires_after="2027-06-13">
+  <owner>fsenra@google.com</owner>
+  <owner>sideyilmaz@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <owner>anaudrey@chromium.org</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
@@ -484,8 +448,10 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram name="Settings.SafetyCheck.PasswordsResult2"
     enum="SafetyCheckPasswordsStatus" expires_after="2026-05-03">
-  <owner>rainhard@chromium.org</owner>
+  <owner>fsenra@google.com</owner>
+  <owner>sideyilmaz@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
+  <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Resulting state of the safety check password check. Replaced
     Settings.SafetyCheck.PasswordsResult in M116 after fixing a bug on Safety
@@ -499,19 +465,6 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
   <owner>andzaytsev@google.com</owner>
   <owner>msramek@chromium.org</owner>
   <summary>Resulting state of the safety check Safe Browsing check.</summary>
-</histogram>
-
-<histogram name="Settings.SafetyCheck.UnusedSitePermissionsAllowAgainDays"
-    units="days" expires_after="2025-11-16">
-  <owner>sideyilmaz@chromium.org</owner>
-  <owner>msramek@chromium.org</owner>
-  <summary>
-    The number of days between the revocation of the permissions for an unused
-    site and when the user reverts this revocation through the unused site
-    permissions module of safety check in Chrome settings. Emitted when the user
-    clicks regrants permissions through the permissions review interface in
-    Chrome settings.
-  </summary>
 </histogram>
 
 <histogram name="Settings.SafetyCheck.UnusedSitePermissionsMigrationFail"
@@ -600,7 +553,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram
     name="Settings.SafetyHub.AbusiveNotificationPermissionRevocation.CheckResult"
-    enum="AbusiveNotificationPermissionsCheckResult" expires_after="2027-04-11">
+    enum="AbusiveNotificationPermissionsCheckResult" expires_after="2027-06-13">
   <owner>thefrog@chromium.org</owner>
   <owner>chrome-counter-abuse-alerts@google.com</owner>
   <summary>
@@ -640,7 +593,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 
 <histogram
     name="Settings.SafetyHub.AbusiveNotificationPermissionRevocation.{NotificationRevocationSource}.{RevokedStatus}.PermissionChanged"
-    enum="ContentSetting" expires_after="2027-02-07">
+    enum="ContentSetting" expires_after="2027-05-23">
   <owner>skrakowi@chromium.org</owner>
   <owner>chrome-counter-abuse-alerts@google.com</owner>
   <summary>
@@ -844,13 +797,18 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.SafetyHub.MagicStack.StateOnStartup"
-    enum="BooleanEnabled" expires_after="2026-04-05">
+    enum="BooleanEnabled" expires_after="2027-06-06">
   <owner>fsenra@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Captures the user preference for whether the Safety Hub Magic Stack module
-    is enabled. Recorded when the SafetyHubMagicStackBuilder is created on
-    browser start up. Android-only.
+    is enabled, for the original (non-incognito) profile of a tabbed activity.
+    Recorded once each time a tabbed activity is created or recreated, once the
+    activity's profile is available, i.e. after native is initialized. Not
+    recorded if the activity is destroyed before then. Android-only.
+
+    Warning: this histogram was expired from 2026-04-05 to M161; data may be
+    missing.
   </summary>
 </histogram>
 
@@ -900,7 +858,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.SafetyHub.UnusedSitePermissionsModule.AutoRevoked2"
-    enum="ContentType" expires_after="2027-02-28">
+    enum="ContentType" expires_after="2027-05-23">
   <owner>sideyilmaz@chromium.org</owner>
   <owner>aisulu@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
@@ -1086,7 +1044,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.SearchEngines.GoogleIconMismatches" enum="Boolean"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>alsan@chromium.org</owner>
   <owner>chrome-desktop-ui-waterloo@google.com</owner>
   <summary>
@@ -1097,7 +1055,7 @@ Regular profiles start at bucket 1. Incognito profiles count towards the origina
 </histogram>
 
 <histogram name="Settings.SearchEngines.Interactions"
-    enum="SettingsSearchEnginesInteractions" expires_after="2027-04-04">
+    enum="SettingsSearchEnginesInteractions" expires_after="2027-06-06">
   <owner>yoangela@chromium.org</owner>
   <owner>chrome-omnibox-team@google.com</owner>
   <summary>

@@ -5,8 +5,11 @@
 #include "content/browser/accessibility/browser_accessibility_android.h"
 
 #include <algorithm>
+#include <string_view>
 
+#include "base/check.h"
 #include "base/check_deref.h"
+#include "base/check_op.h"
 #include "base/containers/to_vector.h"
 #include "base/debug/alias.h"
 #include "base/functional/bind.h"
@@ -25,7 +28,6 @@
 #include "content/public/common/content_features.h"
 #include "skia/ext/skia_utils_base.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/accessibility/android/accessibility_state.h"
@@ -120,6 +122,35 @@ UniqueIdMap& GetUniqueIdMap() {
 LeafMap& GetLeafMap() {
   static base::NoDestructor<LeafMap> leaf_map;
   return *leaf_map;
+}
+
+// Blink inserts non-breaking spaces (`u'\u00A0'`) at trailing and consecutive
+// space boundaries in `contenteditable` and converts them back to ASCII spaces
+// (`u' '`) on subsequent edits. Treat both as equivalent when diffing text
+// changes so normalization is not announced as replacing a space.
+bool AreCharactersEquivalentForTextDiff(char16_t a, char16_t b) {
+  if (a == b) {
+    return true;
+  }
+  constexpr char16_t kNbsp = u'\u00A0';
+  return (a == u' ' && b == kNbsp) || (a == kNbsp && b == u' ');
+}
+
+bool AreSpansEquivalentForTextDiff(std::u16string_view a,
+                                   size_t a_offset,
+                                   std::u16string_view b,
+                                   size_t b_offset,
+                                   size_t length) {
+  CHECK_LE(a_offset, a.length());
+  CHECK_LE(length, a.length() - a_offset);
+  CHECK_LE(b_offset, b.length());
+  CHECK_LE(length, b.length() - b_offset);
+  for (size_t i = 0; i < length; ++i) {
+    if (!AreCharactersEquivalentForTextDiff(a[a_offset + i], b[b_offset + i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Populates the computed style data from `node` into `style_data`.
@@ -598,7 +629,7 @@ bool BrowserAccessibilityAndroid::IsInterestingOnAndroid() const {
       return true;
     }
 
-    if (ui::IsMath(GetRole())) {
+    if (ui::IsMath(GetRole()) && GetRole() != ax::mojom::Role::kMath) {
       return false;
     }
   }
@@ -838,6 +869,13 @@ bool BrowserAccessibilityAndroid::IsChildOfLeaf() const {
 }
 
 bool BrowserAccessibilityAndroid::IsLeaf() const {
+  // Delegate ignored nodes to `BrowserAccessibility::IsLeaf()` (matching
+  // `AXNode::IsLeaf()`) without caching in `GetLeafMap()` or querying unignored
+  // children in `ComputeIsLeaf()`.
+  if (IsIgnored()) {
+    return BrowserAccessibility::IsLeaf();
+  }
+
   const auto leaf_it = GetLeafMap().find(this);
   if (leaf_it != GetLeafMap().end()) {
     return leaf_it->second;
@@ -849,14 +887,15 @@ bool BrowserAccessibilityAndroid::IsLeaf() const {
     return true;
   }
 
-  CHECK(node()->IsIgnored() ||
-        node()->GetUnignoredChildCountCrossingTreeBoundary() > 0);
+  CHECK_GT(node()->GetUnignoredChildCountCrossingTreeBoundary(), 0u);
   bool is_leaf = ComputeIsLeaf();
   GetLeafMap()[this] = is_leaf;
   return is_leaf;
 }
 
 bool BrowserAccessibilityAndroid::ComputeIsLeaf() const {
+  CHECK(!IsIgnored());
+
   if (GetData().IsNonAtomicTextField()) {
     // Non-atomic text fields (e.g. contenteditable) should not be leaves when
     // this flag is enabled, allowing their internal structure to be exposed.
@@ -1149,6 +1188,26 @@ void BrowserAccessibilityAndroid::AppendSubtreeTextRecursive(
   }
 }
 
+void BrowserAccessibilityAndroid::AppendSubtreeMathMlTextRecursive(
+    std::vector<std::u16string>& accumulated_text_parts) const {
+  if (!ui::IsMath(GetRole()) && !ui::IsText(GetRole())) {
+    return;
+  }
+
+  if (ComputeAndroidNameTo() == AndroidNameTo::kText) {
+    std::u16string text = GetNameAsString16();
+    if (!text.empty()) {
+      accumulated_text_parts.push_back(std::move(text));
+      return;
+    }
+  }
+
+  for (auto it = InternalChildrenBegin(); it != InternalChildrenEnd(); ++it) {
+    static_cast<BrowserAccessibilityAndroid*>(it.get())
+        ->AppendSubtreeMathMlTextRecursive(accumulated_text_parts);
+  }
+}
+
 BrowserAccessibilityAndroid::EarlyExitPredicate
 BrowserAccessibilityAndroid::NonEmptyPredicate() {
   return base::BindRepeating(
@@ -1305,7 +1364,27 @@ std::u16string BrowserAccessibilityAndroid::GetAndroidContainerTitle() const {
 
 std::u16string BrowserAccessibilityAndroid::GetAndroidContentDescription()
     const {
-  if (ComputeAndroidNameTo() != AndroidNameTo::kContentDescription) {
+  AndroidNameTo name_to = ComputeAndroidNameTo();
+  if (name_to != AndroidNameTo::kContentDescription) {
+    if (features::IsAccessibilityAndroidMathEnabled() &&
+        GetRole() == ax::mojom::Role::kMathMLMath) {
+      // Some screen readers ignore {@link AccessibilityNodeInfo#getText()} if a
+      // content description is provided.
+      if (name_to == AndroidNameTo::kText && HasTextContent()) {
+        return u"";
+      }
+
+      // The AccessibilityAndroidMath feature makes the MathML root interesting
+      // and other MathML nodes uninteresting. Add a content description in case
+      // the screen reader does not support "Math content" granularity.
+      std::vector<std::u16string> text_parts;
+      AppendSubtreeMathMlTextRecursive(text_parts);
+
+      // Use a space to join parts to prevent <msup><mn>2</mn><mn>2</mn></msup>
+      // from being read as 22.
+      return base::JoinString(text_parts, u" ");
+    }
+
     return u"";
   }
 
@@ -1722,8 +1801,12 @@ std::u16string BrowserAccessibilityAndroid::GetAndroidRoleDescription() const {
       // Default is IDS_AX_ROLE_FIGURE.
       return GetLocalizedString(IDS_AX_ROLE_GRAPHIC);
     case ax::mojom::Role::kHeader:
-      // Default is IDS_AX_ROLE_HEADER.
-      return GetLocalizedString(IDS_AX_ROLE_BANNER);
+      // Default is IDS_AX_ROLE_HEADER. Keep roleDescription populated when
+      // new landmark classNames are enabled until the deprecation flag is
+      // also enabled.
+      return features::ShouldDeprecateLandmarkRoleDescriptions()
+                 ? std::u16string()
+                 : GetLocalizedString(IDS_AX_ROLE_BANNER);
     case ax::mojom::Role::kMenuItemCheckBox:
       // Default is no special role description.
       return GetLocalizedString(IDS_AX_ROLE_CHECK_BOX);
@@ -1734,12 +1817,28 @@ std::u16string BrowserAccessibilityAndroid::GetAndroidRoleDescription() const {
       // Default is no special role description.
       return GetLocalizedString(IDS_AX_MEDIA_VIDEO_ELEMENT);
 
-    // TODO(b/581440709): All roles with a new className mapping should be added
-    // below (to fallthrough). This ensures that ATs will not rely on
-    // roleDescription to populate role.
+    case ax::mojom::Role::kMark:
+      return features::
+                     IsAccessibilityDeprecateEditorialAnnotationsRoleDescriptionsEnabled()
+                 ? std::u16string()
+                 : GetLocalizedStringForRoleDescription();
+
+    // Landmark roles with new Android className mappings keep roleDescription
+    // populated until the paired deprecation flag is enabled alongside the
+    // className flag.
+    case ax::mojom::Role::kBanner:
+    case ax::mojom::Role::kContentInfo:
+    case ax::mojom::Role::kFooter:
+      return features::ShouldDeprecateLandmarkRoleDescriptions()
+                 ? std::u16string()
+                 : GetLocalizedStringForRoleDescription();
+
+    // Document structure roles with new Android className mappings keep
+    // roleDescription populated until the paired deprecation flag is enabled
+    // alongside the className flag.
     case ax::mojom::Role::kNote:
     case ax::mojom::Role::kTerm:
-      return features::IsAccessibilityMapToNewClassNamesEnabled()
+      return features::ShouldDeprecateDocumentStructureRoleDescriptions()
                  ? std::u16string()
                  : GetLocalizedStringForRoleDescription();
     default:
@@ -2039,17 +2138,59 @@ bool BrowserAccessibilityAndroid::Scroll(int direction,
 // * fromIndex = location(|') = location(|) - len(X)
 // * addedCount = len(X)
 // * removedCount = len(X') = len(A|'X'B) - (len(AX|B) - len(X))
-int BrowserAccessibilityAndroid::GetTextChangeFromIndex() const {
+std::optional<BrowserAccessibilityAndroid::TextChange>
+BrowserAccessibilityAndroid::TryGetImeCommittedTextChange() const {
   int committed_text_length =
       node()->GetIntAttribute(ax::mojom::IntAttribute::kCommittedTextLength);
-  // If the text change is due to a IME text commit.
-  if (committed_text_length > 0) {
-    // Cursor should move to the end of committed text.
-    // TODO(crbug.com/557456841): CHECK-exclusion: Convert to a CHECK once we
-    // are confident it won't be triggered.
-    DCHECK_GE(GetSelectionStart() - committed_text_length, 0);
-    // This is current_cursor_location - len(X).
-    return GetSelectionStart() - committed_text_length;
+  if (committed_text_length <= 0) {
+    return std::nullopt;
+  }
+
+  int selection_start = GetSelectionStart();
+  if (selection_start < committed_text_length) {
+    return std::nullopt;
+  }
+
+  const size_t committed_len = static_cast<size_t>(committed_text_length);
+  const size_t commit_end = static_cast<size_t>(selection_start);
+  if (commit_end > new_value_.length()) {
+    return std::nullopt;
+  }
+
+  // `old_value_` is `A + X' + B` and `new_value_` is `A + X + B`, where
+  // `len(A) == from_index`, `len(X) == committed_len`, and
+  // `len(B) == new_value_.length() - commit_end`.
+  const size_t from_index = commit_end - committed_len;
+  // `unchanged_len` is `len(A + B)`.
+  const size_t unchanged_len = new_value_.length() - committed_len;
+  if (old_value_.length() < unchanged_len) {
+    // Earlier keystrokes coalesced into this update before the IME commit, so
+    // `committed_len` cannot account for the full delta without producing a
+    // negative removed count. Fall back to prefix/suffix diffing across all
+    // three getters so the event remains consistent.
+    return std::nullopt;
+  }
+
+  const size_t removed_count = old_value_.length() - unchanged_len;
+  const size_t suffix_len = new_value_.length() - commit_end;
+  // Verify prefix (`A`) and suffix (`B`) are unchanged.
+  if (!AreSpansEquivalentForTextDiff(old_value_, 0, new_value_, 0,
+                                     from_index) ||
+      !AreSpansEquivalentForTextDiff(old_value_, from_index + removed_count,
+                                     new_value_, commit_end, suffix_len)) {
+    return std::nullopt;
+  }
+
+  return TextChange{
+      .from_index = static_cast<int>(from_index),
+      .added_count = committed_text_length,
+      .removed_count = static_cast<int>(removed_count),
+  };
+}
+
+int BrowserAccessibilityAndroid::GetTextChangeFromIndex() const {
+  if (std::optional<TextChange> ime_change = TryGetImeCommittedTextChange()) {
+    return ime_change->from_index;
   }
 
   // This is len(A)
@@ -2057,12 +2198,8 @@ int BrowserAccessibilityAndroid::GetTextChangeFromIndex() const {
 }
 
 int BrowserAccessibilityAndroid::GetTextChangeAddedCount() const {
-  int committed_text_length =
-      node()->GetIntAttribute(ax::mojom::IntAttribute::kCommittedTextLength);
-  // If the text change is due to a IME text commit.
-  if (committed_text_length > 0) {
-    // This is len(X).
-    return committed_text_length;
+  if (std::optional<TextChange> ime_change = TryGetImeCommittedTextChange()) {
+    return ime_change->added_count;
   }
 
   // This is len(AYB) - (len(A) + len(B)), or len(Y), the added characters.
@@ -2070,12 +2207,8 @@ int BrowserAccessibilityAndroid::GetTextChangeAddedCount() const {
 }
 
 int BrowserAccessibilityAndroid::GetTextChangeRemovedCount() const {
-  int committed_text_length =
-      node()->GetIntAttribute(ax::mojom::IntAttribute::kCommittedTextLength);
-  // If the text change is due to a IME text commit.
-  if (committed_text_length > 0) {
-    // This is len(A|X'B)-(len(AX|B) - len(X))
-    return old_value_.length() - (new_value_.length() - committed_text_length);
+  if (std::optional<TextChange> ime_change = TryGetImeCommittedTextChange()) {
+    return ime_change->removed_count;
   }
 
   // This is len(AXB) - (len(A) + len(B)), or len(X), the removed characters.
@@ -2089,7 +2222,8 @@ size_t BrowserAccessibilityAndroid::CommonPrefixLength(
   size_t a_len = a.length();
   size_t b_len = b.length();
   size_t i = 0;
-  while (i < a_len && i < b_len && a[i] == b[i]) {
+  while (i < a_len && i < b_len &&
+         AreCharactersEquivalentForTextDiff(a[i], b[i])) {
     i++;
   }
   return i;
@@ -2102,7 +2236,9 @@ size_t BrowserAccessibilityAndroid::CommonSuffixLength(
   size_t a_len = a.length();
   size_t b_len = b.length();
   size_t i = 0;
-  while (i < a_len && i < b_len && a[a_len - i - 1] == b[b_len - i - 1]) {
+  while (
+      i < a_len && i < b_len &&
+      AreCharactersEquivalentForTextDiff(a[a_len - i - 1], b[b_len - i - 1])) {
     i++;
   }
   return i;
@@ -2433,7 +2569,11 @@ void BrowserAccessibilityAndroid::GetWordBoundaries(
   }
 
   std::u16string text = GetTextContentUTF16();
-  if (text.empty() || concatenated_text == text) {
+  if (text.empty()) {
+    return;
+  }
+
+  if (concatenated_text == text) {
     // Great - this node is just the concatenation of its children, so
     // we can get the word boundaries recursively.
     for (auto it = InternalChildrenBegin(); it != InternalChildrenEnd(); ++it) {
@@ -2452,8 +2592,8 @@ void BrowserAccessibilityAndroid::GetWordBoundaries(
     }
     while (iter.Advance()) {
       if (iter.IsWord()) {
-        word_starts->push_back(iter.prev());
-        word_ends->push_back(iter.pos());
+        word_starts->push_back(offset + iter.prev());
+        word_ends->push_back(offset + iter.pos());
       }
     }
   }

@@ -10,6 +10,7 @@
 #include "base/functional/bind.h"
 #include "base/test/mock_callback.h"
 #include "base/test/scoped_feature_list.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/themes/theme_helper.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/themes/theme_service_factory.h"
@@ -33,10 +34,12 @@ using ::testing::Return;
 // real ThemeServiceObserver notifications without a full theme stack.
 class TestThemeService : public ThemeService {
  public:
-  TestThemeService() : ThemeService(nullptr, theme_helper_) { set_ready(); }
+  explicit TestThemeService(Profile* profile)
+      : ThemeService(profile, theme_helper_) {}
   ~TestThemeService() override = default;
 
   using ThemeService::NotifyThemeChanged;
+  using ThemeService::set_ready;
 
  private:
   ThemeHelper theme_helper_;
@@ -44,7 +47,10 @@ class TestThemeService : public ThemeService {
 
 std::unique_ptr<KeyedService> BuildTestThemeService(
     content::BrowserContext* context) {
-  return std::make_unique<TestThemeService>();
+  auto service =
+      std::make_unique<TestThemeService>(Profile::FromBrowserContext(context));
+  service->set_ready();
+  return service;
 }
 
 class BrowserWindowThemeObserverTest : public testing::Test {
@@ -215,6 +221,41 @@ TEST_P(BrowserWindowThemeObserverNativeThemeTest,
 
   EXPECT_CALL(callback, Run(BrowserThemeChangeType::kBrowserTheme)).Times(1);
   theme_service()->NotifyThemeChanged();
+}
+
+TEST_P(BrowserWindowThemeObserverNativeThemeTest,
+       SetNativeThemeSwitchesObservedInstance) {
+  BrowserWindowThemeObserver observer(&mock_browser());
+  ui::NativeTheme* native_ui = ui::NativeTheme::GetInstanceForNativeUi();
+  ui::NativeTheme* web_theme = ui::NativeTheme::GetInstanceForWeb();
+  ASSERT_NE(native_ui, web_theme);
+
+  EXPECT_EQ(IsFeatureEnabled(), observer.IsObservingNativeTheme(native_ui));
+  EXPECT_FALSE(observer.IsObservingNativeTheme(web_theme));
+
+  observer.SetNativeTheme(web_theme);
+  EXPECT_FALSE(observer.IsObservingNativeTheme(native_ui));
+  EXPECT_EQ(IsFeatureEnabled(), observer.IsObservingNativeTheme(web_theme));
+
+  base::MockCallback<BrowserWindowThemeObserver::ThemeChangedCallback> callback;
+  base::CallbackListSubscription subscription =
+      observer.RegisterThemeChangedCallback(callback.Get());
+
+  // The previously observed theme must no longer trigger callbacks.
+  EXPECT_CALL(callback, Run(BrowserThemeChangeType::kNativeTheme)).Times(0);
+  native_ui->NotifyOnNativeThemeUpdated();
+
+  // The newly selected theme notifies only when the flag is enabled.
+  EXPECT_CALL(callback, Run(BrowserThemeChangeType::kNativeTheme))
+      .Times(IsFeatureEnabled() ? 1 : 0);
+  web_theme->NotifyOnNativeThemeUpdated();
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Passing nullptr stops observing any native theme.
+  observer.SetNativeTheme(nullptr);
+  EXPECT_FALSE(observer.IsObservingNativeTheme(web_theme));
+  EXPECT_CALL(callback, Run(BrowserThemeChangeType::kNativeTheme)).Times(0);
+  web_theme->NotifyOnNativeThemeUpdated();
 }
 
 INSTANTIATE_TEST_SUITE_P(All,

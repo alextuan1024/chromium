@@ -4,13 +4,12 @@
 
 #import "ios/chrome/browser/passwords/model/ios_chrome_password_reuse_detection_manager_client.h"
 
-#import <UIKit/UIKit.h>
-
 #import <memory>
 #import <utility>
 
 #import "base/functional/bind.h"
 #import "base/functional/callback.h"
+#import "base/functional/callback_helpers.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
 #import "components/autofill/core/browser/logging/log_manager.h"
@@ -127,13 +126,12 @@ void IOSChromePasswordReuseDetectionManagerClient::CheckProtectedPasswordEntry(
 void IOSChromePasswordReuseDetectionManagerClient::
     NotifyUserPasswordProtectionWarning(
         const std::u16string& warning_text,
+        const GURL& change_password_url,
         base::OnceCallback<void(safe_browsing::WarningAction)> callback) {
-  __block auto block_callback = std::move(callback);
   [bridge_
       showPasswordProtectionWarning:base::SysUTF16ToNSString(warning_text)
-                         completion:^(safe_browsing::WarningAction action) {
-                           std::move(block_callback).Run(action);
-                         }];
+                  changePasswordURL:change_password_url
+                         completion:base::CallbackToBlock(std::move(callback))];
 }
 
 void IOSChromePasswordReuseDetectionManagerClient::
@@ -164,23 +162,6 @@ void IOSChromePasswordReuseDetectionManagerClient::OnKeyPressed(
 void IOSChromePasswordReuseDetectionManagerClient::OnPaste(
     const std::string text) {
   password_reuse_detection_manager_.OnPaste(base::UTF8ToUTF16(text));
-}
-
-void IOSChromePasswordReuseDetectionManagerClient::OnPasteKeyDetected() {
-  UIPasteboard* const pasteboard = [UIPasteboard generalPasteboard];
-  if ([pasteboard hasStrings]) {
-    NSString* pasted_text = pasteboard.string;
-    if (pasted_text.length > 0) {
-      // Slicing to a generous suffix prevents expensive UTF16 conversions on
-      // huge clipboards while preserving actionable data.
-      if (pasted_text.length > 1000) {
-        pasted_text =
-            [pasted_text substringFromIndex:pasted_text.length - 1000];
-      }
-      password_reuse_detection_manager_.OnPaste(
-          base::SysNSStringToUTF16(pasted_text));
-    }
-  }
 }
 
 web::WebState* IOSChromePasswordReuseDetectionManagerClient::web_state() const {

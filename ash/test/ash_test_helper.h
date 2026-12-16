@@ -7,30 +7,21 @@
 
 #include <stdint.h>
 
+#include <concepts>
 #include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
-#include "ash/public/cpp/test/test_system_tray_client.h"
-#include "ash/quick_pair/common/quick_pair_browser_delegate.h"
-#include "ash/quick_pair/keyed_service/quick_pair_mediator.h"
-#include "ash/session/test_pref_service_provider.h"
-#include "ash/session/test_session_controller_client.h"
 #include "ash/shell_delegate.h"
 #include "ash/test/login_info.h"
 #include "base/check_deref.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
-#include "base/test/scoped_command_line.h"
 #include "base/types/pass_key.h"
-#include "chromeos/ash/components/system/fake_statistics_provider.h"
-#include "chromeos/ash/services/bluetooth_config/scoped_bluetooth_config_test_helper.h"
-#include "components/session_manager/core/session_manager.h"
 #include "components/session_manager/test/user_session_test_environment.h"
 #include "ui/aura/test/aura_test_helper.h"
-#include "ui/base/ime/ash/scoped_input_method_manager_for_testing.h"
 
+class AccountId;
 class BrowserWithTestWindowTest;
 class PrefService;
 
@@ -40,11 +31,18 @@ class Window;
 
 namespace base {
 class SystemMonitor;
+namespace test {
+class ScopedCommandLine;
+}  // namespace test
 }  // namespace base
 
 namespace display {
 class Display;
 }  // namespace display
+
+namespace session_manager {
+class SessionManager;
+}  // namespace session_manager
 
 namespace ui {
 class ContextFactory;
@@ -56,17 +54,24 @@ class TestViewsDelegate;
 
 namespace ash {
 
-class AppListTestHelper;
 class AmbientAshTestHelper;
+class AppListTestHelper;
+class AshTestBase;
 class FakeDlcserviceClient;
+class FakeFaviconServiceProvider;
 class FakeFwupdDownloadClient;
+class FakeSyncServiceProvider;
 class SavedDeskTestHelper;
 class TestKeyboardControllerObserver;
 class TestNewWindowDelegate;
-class FakeFaviconServiceProvider;
-class FakeSyncServiceProvider;
+class TestPrefServiceProvider;
+class TestSessionControllerClient;
+class TestSystemTrayClient;
 class TestWallpaperControllerClient;
-class AshTestBase;
+
+namespace bluetooth_config {
+class ScopedBluetoothConfigTestHelper;
+}  // namespace bluetooth_config
 
 namespace floating_workspace {
 class FloatingWorkspaceServiceTest;
@@ -80,35 +85,68 @@ namespace input_method {
 class MockInputMethodManagerImpl;
 }  // namespace input_method
 
+namespace quick_pair {
+class QuickPairBrowserDelegate;
+}  // namespace quick_pair
+
+namespace system {
+class ScopedFakeStatisticsProvider;
+}  // namespace system
+
 // A helper class that does common initialization required for Ash. Creates a
 // root window and an ash::Shell instance with a test delegate.
-class AshTestHelper : public aura::test::AuraTestHelper {
+class AshTestHelper {
  public:
   // Parameters for `SetUp()`. This is an aggregate, so designated initializers
   // can be used, e.g.:
   //   SetUp({.users = InitParams::DefaultUsers(), .local_state = ...});
   struct InitParams {
-    // Returns the users to log in by default, i.e., a single user with
-    // `LoginInfo{}`. See `users` below.
+    // Returns the users to log in by default, i.e., a single regular user
+    // with an AccountId with a GaiaId. See `users` below.
     static std::vector<LoginInfo> DefaultUsers();
 
-    // Users to be created and logged in during `SetUp()`.
-    // Users are logged in sequentially in the order they appear in `users`
-    // (i.e., `users.front()` becomes the primary user), and `users.back()`
-    // becomes the active session at the end of `SetUp()`.
+    // Users to be registered to UserManager and logged in during `SetUp()`.
+    // All the users are registered to UserManager, i.e., they are existing
+    // users. Then, users with `LoginInfo::initial_login == true` are logged in
+    // by `LogIn()` sequentially in the order they appear in `users` (i.e., the
+    // first such user becomes the primary user), and the last such user
+    // becomes the active session at the end of `SetUp()`. The other users can
+    // be logged in by `LogIn()` later.
+    // `LoginInfo::account_id` must be specified. For regular and child users,
+    // the AccountId must have a GaiaId.
+    // `LoginInfo::is_new_profile` must be false, because the users are
+    // existing users.
     // Empty by default, i.e. no user session is started during `SetUp()`.
     // Use `DefaultUsers()` to log in a single default user. When adding
     // multiple users, explicitly specifying a distinct `LoginInfo::account_id`
     // for each user is required, as multiple users cannot share the same
     // `AccountId`.
+    // See also `use_legacy_login`.
     std::vector<LoginInfo> users;
+
+    // Deprecated. If true, `users` are not registered to UserManager, and the
+    // users with `LoginInfo::initial_login == true` are logged in only to
+    // ash's SessionController via `SimulateUserLogin()`, i.e., the behavior
+    // before `LogIn()` was introduced. This is only for backward
+    // compatibility of the existing tests, which do not work with `LogIn()`
+    // yet.
+    // TODO(crbug.com/473653626): Remove this after migrating all the tests.
+    bool use_legacy_login = false;
 
     // True if the signin pref services should be created.
     bool create_signin_pref_service = true;
 
     // If this is not set, a TestShellDelegate will be used automatically.
     std::unique_ptr<ShellDelegate> delegate;
+
+    // LocalState to be used. Must not be nullptr, and must outlive this
+    // instance. Typically, tests under //chrome should use the one of
+    // TestingBrowserProcess, and tests under //ash (e.g. via AshTestBase) or
+    // //components need to create and own it.
     raw_ptr<PrefService> local_state = nullptr;
+
+    // ContextFactory for the compositor. If null, a default one is created.
+    raw_ptr<ui::ContextFactory> context_factory = nullptr;
 
     // Passed to `UserSessionTestEnvironment` created during `SetUp()`, e.g. to
     // integrate with ProfileManager. Must not be set if
@@ -144,27 +182,19 @@ class AshTestHelper : public aura::test::AuraTestHelper {
   // Instantiates/destroys an AshTestHelper. This can happen in a
   // single-threaded phase without a backing task environment or ViewsDelegate,
   // and must not create those lest the caller wish to do so.
-  explicit AshTestHelper(ui::ContextFactory* context_factory = nullptr);
+  AshTestHelper();
 
   AshTestHelper(const AshTestHelper&) = delete;
   AshTestHelper& operator=(const AshTestHelper&) = delete;
 
-  ~AshTestHelper() override;
+  ~AshTestHelper();
 
-  // Calls through to SetUp() below with `InitParams::DefaultUsers()` as
-  // `users`, see comments there.
-  void SetUp() override;
+  aura::Window* GetContext();
+  aura::WindowTreeHost* GetHost();
 
   // Tears down everything but the Screen instance, which some tests access
-  // after this point.  This will be called automatically on destruction if it
-  // is not called manually earlier.
-  void TearDown() override;
-
-  aura::Window* GetContext() override;
-  aura::WindowTreeHost* GetHost() override;
-  aura::TestScreen* GetTestScreen() override;
-  aura::client::FocusClient* GetFocusClient() override;
-  aura::client::CaptureClient* GetCaptureClient() override;
+  // after this point.
+  void TearDown();
 
   // Creates the ash::Shell and performs associated initialization according
   // to |init_params|.  When this function returns it guarantees a task
@@ -173,6 +203,28 @@ class AshTestHelper : public aura::test::AuraTestHelper {
   void SetUp(InitParams init_params);
 
   display::Display GetSecondaryDisplay() const;
+
+  // Logs in the user specified by `account_id`, which must be registered to
+  // UserManager in advance, e.g. via `InitParams::users` with
+  // `LoginInfo::initial_login == false`, or
+  // `user_session_test_environment().Add*User()`. The user is logged in as an
+  // existing user, i.e., not a new user.
+  // As in production, users can be registered only before the first login, so
+  // secondary users also need to be registered before the primary user logs
+  // in.
+  // This logs in the user to UserManager / SessionManager via
+  // `UserSessionTestEnvironment::LogIn()`, then to ash's SessionController
+  // via `TestSessionControllerClient::AddUserSession()`, and activates the
+  // user's session.
+  // As in production, a guest user is created on login, i.e.,
+  // `user_manager::GuestAccountId()` must be passed without registration.
+  // As in production, logging out is not supported, so
+  // `AshTestBase::ClearLogin()` cannot be used after this.
+  // `UserSessionTestEnvironment` must be created by `AshTestHelper`.
+  void LogIn(const AccountId& account_id);
+
+  // Returns true if a user has been logged in via `LogIn()`.
+  bool IsLoggedInViaLogIn() const { return logged_in_via_log_in_; }
 
   // Simulates a user sign-in. It creates and adds a new session based on the
   // information provided in `login_info`, switches the active user, then may
@@ -204,9 +256,7 @@ class AshTestHelper : public aura::test::AuraTestHelper {
 
   bluetooth_config::ScopedBluetoothConfigTestHelper*
   bluetooth_config_test_helper() {
-    return scoped_bluetooth_config_test_helper_.has_value()
-               ? &scoped_bluetooth_config_test_helper_.value()
-               : nullptr;
+    return scoped_bluetooth_config_test_helper_.get();
   }
 
   SavedDeskTestHelper* saved_desk_test_helper() {
@@ -248,6 +298,20 @@ class AshTestHelper : public aura::test::AuraTestHelper {
   class BluezDBusManagerInitializer;
   class FlossDBusManagerInitializer;
   class PowerPolicyControllerInitializer;
+  class ScopedInputMethodManagerHolder;
+
+  // Registers the user specified by `login_info` to UserManager via
+  // `user_session_test_environment_`. `login_info.account_id` must be set.
+  void RegisterUser(const LoginInfo& login_info);
+
+  // Returns `LoginInfo` given via `InitParams::users` for `account_id`, or
+  // nullptr if not found.
+  const LoginInfo* FindLoginInfo(const AccountId& account_id) const;
+
+  // Provides `aura::Env`, `ui::ContextFactory` and `wm::WMState`. As in
+  // production, they are created before `Shell` (in `SetUp()`) and destroyed
+  // after it (in `TearDown()`).
+  std::optional<aura::test::AuraTestHelper> aura_test_helper_;
 
   // Must be constructed so that `base::SystemMonitor::Get()` returns a valid
   // instance.
@@ -285,19 +349,16 @@ class AshTestHelper : public aura::test::AuraTestHelper {
   std::unique_ptr<FakeSyncServiceProvider> sync_service_provider_;
   std::unique_ptr<SavedDeskTestHelper> saved_desk_test_helper_;
   std::unique_ptr<FakeFwupdDownloadClient> fwupd_download_client_;
-  std::unique_ptr<quick_pair::Mediator::Factory> quick_pair_mediator_factory_;
   std::unique_ptr<quick_pair::QuickPairBrowserDelegate>
       quick_pair_browser_delegate_;
   std::unique_ptr<hotspot_config::CrosHotspotConfigTestHelper>
       cros_hotspot_config_test_helper_;
-  std::optional<bluetooth_config::ScopedBluetoothConfigTestHelper>
+  std::unique_ptr<bluetooth_config::ScopedBluetoothConfigTestHelper>
       scoped_bluetooth_config_test_helper_;
 
   // Owns the global InputMethodManager, but only if SetUp() installed it.
   // Empty if the test installed its own instance before SetUp().
-  std::optional<input_method::ScopedInputMethodManagerForTesting<
-      input_method::MockInputMethodManagerImpl>>
-      scoped_input_method_manager_;
+  std::unique_ptr<ScopedInputMethodManagerHolder> scoped_input_method_manager_;
 
   // True if a fake global `CrasAudioHandler` should be created.
   bool create_global_cras_audio_handler_ = true;
@@ -307,6 +368,13 @@ class AshTestHelper : public aura::test::AuraTestHelper {
   bool destroy_screen_ = true;
 
   base::OnceClosure post_subsystems_teardown_callback_;
+
+  // Users given via `InitParams::users`. `LoginInfo::account_id` is always
+  // set. Empty if `InitParams::use_legacy_login` is true.
+  std::vector<LoginInfo> users_;
+
+  // True if a user has been logged in via `LogIn()`.
+  bool logged_in_via_log_in_ = false;
 
   bool is_set_up_ = false;
 };

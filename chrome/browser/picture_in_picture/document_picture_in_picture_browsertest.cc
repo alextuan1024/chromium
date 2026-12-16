@@ -140,10 +140,6 @@ class DocumentPipTuckingBrowserTest : public DocumentPipLifecycleBrowserTest {
 #endif
   }
 
-  void TearDownOnMainThread() override {
-    ui::SelectFileDialog::SetFactory(nullptr);
-    DocumentPipLifecycleBrowserTest::TearDownOnMainThread();
-  }
 
  protected:
   bool WaitForWindowToBeTucked(views::Widget* widget) {
@@ -555,6 +551,26 @@ IN_PROC_BROWSER_TEST_P(DocumentPipExtensionApiParityBrowserTest,
   WaitForWindowBoundsChangedEvent(event_observer, pip_window_id, new_width,
                                   new_height);
 
+  // Interactive user move/resize coalesces intermediate bounds updates until
+  // the drag/resize ends, matching BrowserView parity.
+  views::Widget* pip_widget =
+      views::Widget::GetWidgetForNativeWindow(child->GetTopLevelNativeWindow());
+  ASSERT_NE(nullptr, pip_widget);
+  event_observer.ClearEvents();
+  pip_widget->OnNativeWidgetBeginUserBoundsChange();
+  gfx::Rect drag_bounds = pip_widget->GetWindowBoundsInScreen();
+  drag_bounds.set_width(drag_bounds.width() + 20);
+  pip_widget->SetBounds(drag_bounds);
+  drag_bounds.set_width(drag_bounds.width() + 20);
+  pip_widget->SetBounds(drag_bounds);
+  EXPECT_FALSE(HasWindowEventForId(
+      event_observer, extensions::api::windows::OnBoundsChanged::kEventName,
+      pip_window_id));
+  pip_widget->OnNativeWidgetEndUserBoundsChange();
+  WaitForWindowEventForId(event_observer,
+                          extensions::api::windows::OnBoundsChanged::kEventName,
+                          pip_window_id);
+
   for (const char* state : {"fullscreen", "maximized", "minimized"}) {
     EXPECT_EQ(extensions::tabs_constants::kNotAllowedForPictureInPictureError,
               utils::RunFunctionAndReturnError(
@@ -868,9 +884,9 @@ IN_PROC_BROWSER_TEST_P(DocumentPipTuckingBrowserTest,
   views::test::WidgetVisibleWaiter(widget).Wait();
   const gfx::Rect original_bounds = widget->GetWindowBoundsInScreen();
 
-  auto* factory = ui::FakeSelectFileDialog::RegisterFactory();
+  ui::FakeSelectFileDialog::ScopedFactory factory;
   base::test::TestFuture<void> dialog_opened;
-  factory->SetOpenCallback(dialog_opened.GetRepeatingCallback());
+  factory.SetOpenCallback(dialog_opened.GetRepeatingCallback());
   ASSERT_TRUE(content::ExecJs(OpenerWebContents(), R"(
     window.pickerResult = window.showOpenFilePicker().then(
         () => 'selected', error => error.name);
@@ -879,8 +895,8 @@ IN_PROC_BROWSER_TEST_P(DocumentPipTuckingBrowserTest,
   ASSERT_TRUE(dialog_opened.Wait());
 
   EXPECT_TRUE(WaitForWindowToBeTucked(widget));
-  ASSERT_TRUE(factory->GetLastDialog());
-  factory->GetLastDialog()->CallFileSelectionCanceled();
+  ASSERT_TRUE(factory.GetLastDialog());
+  factory.GetLastDialog()->CallFileSelectionCanceled();
   EXPECT_EQ("AbortError", EvalJs(OpenerWebContents(), "window.pickerResult"));
   EXPECT_TRUE(base::test::RunUntil(
       [&] { return widget->GetWindowBoundsInScreen() == original_bounds; }));

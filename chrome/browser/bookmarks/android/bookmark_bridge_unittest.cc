@@ -11,9 +11,11 @@
 #include "base/android/scoped_java_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/test/bind.h"
-#include "base/test/mock_callback.h"
+#include "base/test/run_until.h"
 #include "base/test/simple_test_clock.h"
+#include "base/test/test_future.h"
 #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+#include "chrome/browser/bookmarks/bookmark_test_utils.h"
 #include "chrome/browser/bookmarks/managed_bookmark_service_factory.h"
 #include "chrome/browser/partnerbookmarks/partner_bookmarks_reader.h"
 #include "chrome/browser/partnerbookmarks/partner_bookmarks_shim.h"
@@ -23,35 +25,40 @@
 #include "chrome/test/base/testing_profile_manager.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/browser/bookmark_node.h"
+#include "components/bookmarks/browser/bookmark_node_data.h"
 #include "components/bookmarks/browser/bookmark_utils.h"
 #include "components/bookmarks/common/android/bookmark_id.h"
 #include "components/bookmarks/common/android/bookmark_type.h"
+#include "components/bookmarks/common/bookmark_pref_names.h"
 #include "components/bookmarks/managed/managed_bookmark_service.h"
 #include "components/bookmarks/test/bookmark_test_helpers.h"
 #include "components/bookmarks/test/test_bookmark_client.h"
+#include "components/prefs/pref_service.h"
 #include "components/reading_list/core/dual_reading_list_model.h"
 #include "components/reading_list/core/fake_reading_list_model_storage.h"
 #include "components/reading_list/core/reading_list_model_impl.h"
-#include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
 #include "components/sync/base/storage_type.h"
-#include "components/sync/base/user_selectable_type.h"
 #include "components/sync/engine/data_type_activation_response.h"
 #include "components/sync/model/client_tag_based_data_type_processor.h"
 #include "components/sync/model/data_type_activation_request.h"
 #include "components/sync/test/mock_commit_queue.h"
-#include "components/sync/test/test_sync_user_settings.h"
 #include "content/public/test/browser_task_environment.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "url/android/gurl_android.h"
+#include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/clipboard_buffer.h"
+#include "ui/base/clipboard/clipboard_url_info.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/base/clipboard/test/test_clipboard.h"
 #include "url/gurl.h"
 
 using base::android::AttachCurrentThread;
-using base::android::JavaRef;
 using bookmarks::BookmarkModel;
 using bookmarks::BookmarkNode;
 using bookmarks::ManagedBookmarkService;
-using bookmarks::android::JavaBookmarkIdGetId;
+using bookmarks::android::JavaBookmarkIdCreateBookmarkId;
+using testing::ElementsAre;
 using testing::IsNull;
 using testing::NotNull;
 
@@ -89,6 +96,7 @@ class BookmarkBridgeTest : public testing::Test {
 
   void TearDown() override {
     bookmark_bridge_.reset();
+    bookmark_model_.reset();
     profile_manager_.reset();
     PartnerBookmarksShim::ClearPartnerModelForTesting();
   }
@@ -143,12 +151,15 @@ class BookmarkBridgeTest : public testing::Test {
 
     activation_response->type_processor->OnUpdateReceived(
         state, {}, /*gc_directive=*/std::nullopt);
-    task_environment_.RunUntilIdle();
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return dual_reading_list_model_->GetAccountModelIfSyncing() != nullptr;
+    }));
   }
 
   void CreateBookmarkBridge(bool enable_account_bookmarks,
                             bool load_reading_list_model = true) {
     bookmark_bridge_.reset();
+    bookmark_model_.reset();
 
     base::WeakPtr<FakeReadingListModelStorage>
         local_or_syncable_model_storage_ptr;
@@ -172,9 +183,8 @@ class BookmarkBridgeTest : public testing::Test {
             std::move(account_reading_list_model));
 
     std::unique_ptr<bookmarks::TestBookmarkClient> bookmark_client =
-        std::make_unique<bookmarks::TestBookmarkClient>();
-    BookmarkNode* managed_node = bookmark_client->EnableManagedNode();
-    managed_node->SetTitle(u"Managed bookmarks");
+        std::make_unique<TestBookmarkClientWithManagedService>(
+            managed_bookmark_service_);
     bookmark_model_ =
         std::make_unique<bookmarks::BookmarkModel>(std::move(bookmark_client));
     bookmark_model_->LoadEmptyForTest();
@@ -240,6 +250,20 @@ TEST_F(BookmarkBridgeTest,
 
   StartSyncing();
   EXPECT_THAT(account_reading_list_manager(), NotNull());
+}
+
+TEST_F(BookmarkBridgeTest, NotifiesJavaWhenFullyLoadedAtConstruction) {
+  // SetUp() already loaded every backend; the partner bookmarks shim is
+  // process-wide, so a bridge created now starts fully loaded and no later
+  // load event will arrive.
+  ASSERT_TRUE(bookmark_bridge()->loading_notification_sent_for_testing());
+
+  auto bridge = std::make_unique<BookmarkBridge>(
+      profile_, bookmark_model_.get(), managed_bookmark_service_,
+      dual_reading_list_model_.get(), partner_bookmarks_shim_,
+      identity_test_environment_->identity_manager());
+
+  EXPECT_TRUE(bridge->loading_notification_sent_for_testing());
 }
 
 TEST_F(BookmarkBridgeTest, TestGetMostRecentlyAddedUserBookmarkIdForUrl) {
@@ -456,8 +480,6 @@ TEST_F(BookmarkBridgeTest, TestGetTopLevelFolderIdsAccountActive) {
   // folders that are returned.
   AddURL(bookmark_model()->bookmark_bar_node(), 0, u"first",
          GURL("http://foo.com"));
-  folders = bookmark_bridge()->GetTopLevelFolderIdsImpl(
-      /*force_visible_mask=*/BookmarkNodeMaskBit::NONE);
   // Adding a bookmark node to mobile bookmarks will include it in the list.
   AddURL(bookmark_model()->mobile_node(), 0, u"second", GURL("http://foo.com"));
   // Adding to the local reading list will include it in the list.
@@ -642,12 +664,16 @@ TEST_F(BookmarkBridgeTest, TestMoveBookmark) {
 TEST_F(BookmarkBridgeTest, TestMoveBookmarkToOwnParentReturnsEarly) {
   GURL url = GURL("http://foo.com");
 
-  const BookmarkNode* node =
-      AddURL(bookmark_model()->other_node(), 0, u"test", url);
-  bookmark_bridge()->MoveBookmarkImpl(node, bookmarks::BOOKMARK_TYPE_NORMAL,
-                                      bookmark_model()->other_node(),
-                                      bookmarks::BOOKMARK_TYPE_NORMAL, 0);
-  // Early return means we don't hit a DCHECK.
+  const BookmarkNode* first = AddURL(bookmark_model()->other_node(),
+                                     /*index=*/0, /*title=*/u"first", url);
+  const BookmarkNode* second = AddURL(bookmark_model()->other_node(),
+                                      /*index=*/1, /*title=*/u"second", url);
+  bookmark_bridge()->MoveBookmarkImpl(
+      first, bookmarks::BOOKMARK_TYPE_NORMAL, bookmark_model()->other_node(),
+      bookmarks::BOOKMARK_TYPE_NORMAL, /*index=*/2);
+  EXPECT_THAT(
+      bookmark_bridge()->GetChildIdsImpl(bookmark_model()->other_node()),
+      ElementsAre(first, second));
 }
 
 TEST_F(BookmarkBridgeTest, TestMoveBookmarkToReadingList) {
@@ -717,4 +743,448 @@ TEST_F(BookmarkBridgeTest, TestMoveReadingListToBookmark) {
   children = bookmark_bridge()->GetChildIdsImpl(
       local_or_syncable_reading_list_manager()->GetRoot());
   ASSERT_EQ(0u, children.size());
+}
+
+TEST_F(BookmarkBridgeTest, OnPrimaryAccountChangedClearsLastUsedPrefs) {
+  PrefService* prefs = profile_->GetPrefs();
+  prefs->SetString(bookmarks::prefs::kBookmarksLastUsedParentFolder, "1");
+  prefs->SetString(bookmarks::prefs::kBookmarksLastUsedUrl,
+                   "chrome-native://bookmarks/folder/1");
+
+  identity_test_environment()->MakePrimaryAccountAvailable(
+      "test@gmail.com", signin::ConsentLevel::kSignin);
+
+  EXPECT_FALSE(
+      prefs->HasPrefPath(bookmarks::prefs::kBookmarksLastUsedParentFolder));
+  EXPECT_FALSE(prefs->HasPrefPath(bookmarks::prefs::kBookmarksLastUsedUrl));
+}
+
+class BookmarkBridgeClipboardTest : public BookmarkBridgeTest {
+ public:
+  void SetUp() override {
+    ui::TestClipboard::CreateForCurrentThread();
+    BookmarkBridgeTest::SetUp();
+  }
+
+  void TearDown() override {
+    BookmarkBridgeTest::TearDown();
+    ui::Clipboard::DestroyClipboardForCurrentThread();
+  }
+
+  std::unique_ptr<bookmarks::BookmarkNodeData> ReadBookmarkDataSync() {
+    base::test::TestFuture<std::unique_ptr<bookmarks::BookmarkNodeData>> future;
+    bookmarks::BookmarkNodeData::ReadFromClipboard(
+        ui::ClipboardBuffer::kCopyPaste, future.GetCallback());
+    return future.Take();
+  }
+
+  bool CanPasteFromClipboardSync(const BookmarkNode* parent) {
+    base::test::TestFuture<bool> future;
+    bookmark_bridge()->CanPasteFromClipboardImpl(parent, future.GetCallback());
+    return future.Get();
+  }
+};
+
+TEST_F(BookmarkBridgeClipboardTest, CopyBookmarkWritesDataAndPreservesMeta) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const GURL url("https://example.com/");
+  const BookmarkNode* node = AddURL(bar, /*index=*/0, u"Example", url);
+  bookmark_model()->SetNodeMetaInfo(node, "key", "value");
+
+  bookmark_bridge()->CopyToClipboardImpl(node, /*is_off_the_record=*/false);
+
+  EXPECT_EQ(1u, bar->children().size());
+  auto data = ReadBookmarkDataSync();
+  ASSERT_TRUE(data);
+  ASSERT_EQ(1u, data->size());
+  EXPECT_TRUE(data->elements[0].is_url);
+  EXPECT_EQ(url, data->elements[0].url);
+  EXPECT_EQ(u"Example", data->elements[0].title);
+  EXPECT_EQ("value", data->elements[0].meta_info_map["key"]);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, CutFolderWritesSubtreeAndRemovesNode) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* folder =
+      bookmark_model()->AddFolder(bar, /*index=*/0, u"Source");
+  AddURL(folder, /*index=*/0, u"Child 1", GURL("https://one.example/"));
+  const BookmarkNode* nested =
+      bookmark_model()->AddFolder(folder, /*index=*/1, u"Nested");
+  AddURL(nested, /*index=*/0, u"Child 2", GURL("https://two.example/"));
+
+  bookmark_bridge()->CutToClipboardImpl(folder, /*is_off_the_record=*/false);
+
+  EXPECT_TRUE(bar->children().empty());
+  auto data = ReadBookmarkDataSync();
+  ASSERT_TRUE(data);
+  ASSERT_EQ(1u, data->size());
+  EXPECT_FALSE(data->elements[0].is_url);
+  EXPECT_EQ(u"Source", data->elements[0].title);
+  ASSERT_EQ(2u, data->elements[0].children.size());
+  EXPECT_EQ(u"Child 1", data->elements[0].children[0].title);
+  EXPECT_EQ(u"Nested", data->elements[0].children[1].title);
+  ASSERT_EQ(1u, data->elements[0].children[1].children.size());
+  EXPECT_EQ(u"Child 2", data->elements[0].children[1].children[0].title);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, PermanentFoldersCannotBeCopiedOrCut) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* managed_node = managed_bookmark_service_->managed_node();
+  ASSERT_THAT(managed_node, NotNull());
+
+  bookmark_bridge()->CopyToClipboardImpl(bar, /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CopyToClipboardImpl(managed_node,
+                                         /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboardImpl(bar, /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboardImpl(managed_node,
+                                        /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+}
+
+TEST_F(BookmarkBridgeClipboardTest, ManagedBookmarkCanBeCopiedButNotCut) {
+  const BookmarkNode* managed_node = managed_bookmark_service_->managed_node();
+  ASSERT_THAT(managed_node, NotNull());
+  const BookmarkNode* managed_child = AddURL(
+      managed_node, /*index=*/0, u"Managed", GURL("https://managed.example/"));
+
+  bookmark_bridge()->CutToClipboardImpl(managed_child,
+                                        /*is_off_the_record=*/false);
+  EXPECT_EQ(1u, managed_node->children().size());
+  EXPECT_FALSE(ReadBookmarkDataSync());
+
+  bookmark_bridge()->CopyToClipboardImpl(managed_child,
+                                         /*is_off_the_record=*/false);
+  auto managed_data = ReadBookmarkDataSync();
+  ASSERT_TRUE(managed_data);
+  EXPECT_EQ(GURL("https://managed.example/"), managed_data->elements[0].url);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, EditPolicyBlocksCutButAllowsCopy) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* user_node =
+      AddURL(bar, /*index=*/0, u"User", GURL("https://user.example/"));
+  profile_->GetPrefs()->SetBoolean(bookmarks::prefs::kEditBookmarksEnabled,
+                                   /*value=*/false);
+
+  bookmark_bridge()->CutToClipboardImpl(user_node, /*is_off_the_record=*/false);
+  EXPECT_EQ(1u, bar->children().size());
+  EXPECT_FALSE(ReadBookmarkDataSync());
+
+  bookmark_bridge()->CopyToClipboardImpl(user_node,
+                                         /*is_off_the_record=*/false);
+  auto user_data = ReadBookmarkDataSync();
+  ASSERT_TRUE(user_data);
+  EXPECT_EQ(GURL("https://user.example/"), user_data->elements[0].url);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, NonNormalAndNullNodesCannotBeCopiedOrCut) {
+  const BookmarkNode* reading_list_node =
+      local_or_syncable_reading_list_manager()->Add(
+          GURL("https://reading.example/"), "Reading");
+  ASSERT_THAT(reading_list_node, NotNull());
+  const BookmarkNode* partner_root =
+      partner_bookmarks_shim_->GetPartnerBookmarksRoot();
+  ASSERT_THAT(partner_root, NotNull());
+
+  bookmark_bridge()->CopyToClipboardImpl(/*node=*/nullptr,
+                                         /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboardImpl(/*node=*/nullptr,
+                                        /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+
+  bookmark_bridge()->CopyToClipboardImpl(reading_list_node,
+                                         /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboardImpl(reading_list_node,
+                                        /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  EXPECT_EQ(1u, bookmark_bridge()
+                    ->GetChildIdsImpl(
+                        local_or_syncable_reading_list_manager()->GetRoot())
+                    .size());
+
+  bookmark_bridge()->CopyToClipboardImpl(partner_root,
+                                         /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboardImpl(partner_root,
+                                        /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+}
+
+TEST_F(BookmarkBridgeClipboardTest, JniCopyAndCutEntriesFilterNonNormalTypes) {
+  JNIEnv* const env = AttachCurrentThread();
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const GURL copy_url("https://jni-copy.example/");
+  const GURL cut_url("https://jni-cut.example/");
+  const BookmarkNode* copy_node = AddURL(bar, /*index=*/0, u"Copy", copy_url);
+  const BookmarkNode* cut_node = AddURL(bar, /*index=*/1, u"Cut", cut_url);
+  const BookmarkNode* reading_list_node =
+      local_or_syncable_reading_list_manager()->Add(
+          GURL("https://reading-jni.example/"), "Reading");
+  ASSERT_THAT(reading_list_node, NotNull());
+  const BookmarkNode* partner_root =
+      partner_bookmarks_shim_->GetPartnerBookmarksRoot();
+  ASSERT_THAT(partner_root, NotNull());
+
+  // Non-normal bookmark types and missing normal IDs are ignored.
+  auto reading_list_id = JavaBookmarkIdCreateBookmarkId(
+      env, reading_list_node->id(), bookmarks::BOOKMARK_TYPE_READING_LIST);
+  bookmark_bridge()->CopyToClipboard(env, reading_list_id,
+                                     /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboard(env, reading_list_id,
+                                    /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  EXPECT_EQ(1u, bookmark_bridge()
+                    ->GetChildIdsImpl(
+                        local_or_syncable_reading_list_manager()->GetRoot())
+                    .size());
+
+  auto partner_id = JavaBookmarkIdCreateBookmarkId(
+      env, partner_root->id(), bookmarks::BOOKMARK_TYPE_PARTNER);
+  bookmark_bridge()->CopyToClipboard(env, partner_id,
+                                     /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboard(env, partner_id,
+                                    /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+
+  auto missing_normal_id = JavaBookmarkIdCreateBookmarkId(
+      env, /*id=*/999999, bookmarks::BOOKMARK_TYPE_NORMAL);
+  bookmark_bridge()->CopyToClipboard(env, missing_normal_id,
+                                     /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+  bookmark_bridge()->CutToClipboard(env, missing_normal_id,
+                                    /*is_off_the_record=*/false);
+  EXPECT_FALSE(ReadBookmarkDataSync());
+
+  // Normal bookmark IDs resolve via GetNodeByID and copy/cut cleanly.
+  auto copy_id = JavaBookmarkIdCreateBookmarkId(
+      env, copy_node->id(), bookmarks::BOOKMARK_TYPE_NORMAL);
+  bookmark_bridge()->CopyToClipboard(env, copy_id, /*is_off_the_record=*/false);
+  EXPECT_EQ(2u, bar->children().size());
+  auto copied_data = ReadBookmarkDataSync();
+  ASSERT_TRUE(copied_data);
+  ASSERT_EQ(1u, copied_data->size());
+  EXPECT_EQ(copy_url, copied_data->elements[0].url);
+
+  auto cut_id = JavaBookmarkIdCreateBookmarkId(env, cut_node->id(),
+                                               bookmarks::BOOKMARK_TYPE_NORMAL);
+  bookmark_bridge()->CutToClipboard(env, cut_id, /*is_off_the_record=*/false);
+  ASSERT_EQ(1u, bar->children().size());
+  EXPECT_EQ(copy_node, bar->children()[0]);
+  auto cut_data = ReadBookmarkDataSync();
+  ASSERT_TRUE(cut_data);
+  ASSERT_EQ(1u, cut_data->size());
+  EXPECT_EQ(cut_url, cut_data->elements[0].url);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, CanPasteProbesFormatsMetadataOnly) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  EXPECT_FALSE(CanPasteFromClipboardSync(bar));
+
+  // Plain text alone does not satisfy the metadata-only probe.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(u"https://example.com/");
+  }
+  EXPECT_FALSE(CanPasteFromClipboardSync(bar));
+
+  // UrlType metadata and BookmarkEntriesType both satisfy the probe.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteURL(ui::ClipboardUrlInfo{.url = GURL("https://example.com/"),
+                                         .title = u""});
+  }
+  EXPECT_TRUE(CanPasteFromClipboardSync(bar));
+
+  const BookmarkNode* folder =
+      bookmark_model()->AddFolder(bar, /*index=*/0, u"Folder");
+  bookmark_bridge()->CopyToClipboardImpl(folder, /*is_off_the_record=*/false);
+  EXPECT_TRUE(CanPasteFromClipboardSync(bar));
+}
+
+TEST_F(BookmarkBridgeClipboardTest, CanPasteRejectsInvalidTargetsAndPolicy) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* managed_node = managed_bookmark_service_->managed_node();
+  ASSERT_THAT(managed_node, NotNull());
+  const BookmarkNode* child =
+      AddURL(bar, /*index=*/0, u"Bar", GURL("https://bar.example/"));
+  bookmark_bridge()->CopyToClipboardImpl(child, /*is_off_the_record=*/false);
+
+  EXPECT_FALSE(CanPasteFromClipboardSync(managed_node));
+  EXPECT_FALSE(CanPasteFromClipboardSync(bookmark_model()->root_node()));
+  EXPECT_FALSE(CanPasteFromClipboardSync(child));
+
+  profile_->GetPrefs()->SetBoolean(bookmarks::prefs::kEditBookmarksEnabled,
+                                   /*value=*/false);
+  EXPECT_FALSE(CanPasteFromClipboardSync(bar));
+  profile_->GetPrefs()->SetBoolean(bookmarks::prefs::kEditBookmarksEnabled,
+                                   /*value=*/true);
+  EXPECT_TRUE(CanPasteFromClipboardSync(bar));
+}
+
+TEST_F(BookmarkBridgeClipboardTest, JniCanPasteFiltersNonNormalAndNull) {
+  JNIEnv* const env = AttachCurrentThread();
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* node =
+      AddURL(bar, /*index=*/0, u"Source", GURL("https://jni.example/"));
+  bookmark_bridge()->CopyToClipboardImpl(node, /*is_off_the_record=*/false);
+
+  auto can_paste_jni = [&](const base::android::JavaRef<jobject>& parent_id) {
+    base::test::TestFuture<bool> future;
+    bookmark_bridge()->CanPasteFromClipboard(env, parent_id,
+                                             future.GetCallback());
+    return future.Get();
+  };
+
+  const BookmarkNode* reading_list_root =
+      local_or_syncable_reading_list_manager()->GetRoot();
+  EXPECT_FALSE(can_paste_jni(JavaBookmarkIdCreateBookmarkId(
+      env, reading_list_root->id(), bookmarks::BOOKMARK_TYPE_READING_LIST)));
+  EXPECT_FALSE(can_paste_jni(base::android::ScopedJavaLocalRef<jobject>()));
+  EXPECT_TRUE(can_paste_jni(JavaBookmarkIdCreateBookmarkId(
+      env, bar->id(), bookmarks::BOOKMARK_TYPE_NORMAL)));
+}
+
+TEST_F(BookmarkBridgeClipboardTest,
+       CopyAndPasteBookmarkPreservesMetaAndUniquesTitle) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const GURL url("https://example.com/");
+  const BookmarkNode* node = AddURL(bar, /*index=*/0, u"Example", url);
+  bookmark_model()->SetNodeMetaInfo(node, "key", "value");
+
+  bookmark_bridge()->CopyToClipboardImpl(node, /*is_off_the_record=*/false);
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/1);
+  ASSERT_EQ(2u, bar->children().size());
+  const BookmarkNode* pasted = bar->children()[1];
+  EXPECT_NE(node, pasted);
+  EXPECT_EQ(url, pasted->url());
+  EXPECT_EQ(u"Example (1)", pasted->GetTitle());
+  std::string meta_value;
+  EXPECT_TRUE(pasted->GetMetaInfo("key", &meta_value));
+  EXPECT_EQ("value", meta_value);
+}
+
+TEST_F(BookmarkBridgeClipboardTest, CutAndPasteFolderSubtree) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* source =
+      bookmark_model()->AddFolder(bar, /*index=*/0, u"Source");
+  AddURL(source, /*index=*/0, u"Child 1", GURL("https://one.example/"));
+  const BookmarkNode* nested =
+      bookmark_model()->AddFolder(source, /*index=*/1, u"Nested");
+  AddURL(nested, /*index=*/0, u"Child 2", GURL("https://two.example/"));
+  const BookmarkNode* target =
+      bookmark_model()->AddFolder(bar, /*index=*/1, u"Target");
+
+  bookmark_bridge()->CutToClipboardImpl(source, /*is_off_the_record=*/false);
+  ASSERT_EQ(1u, bar->children().size());
+  bookmark_bridge()->PasteFromClipboardImpl(target, /*index=*/-1);
+  ASSERT_EQ(1u, target->children().size());
+  const BookmarkNode* pasted = target->children()[0];
+  ASSERT_TRUE(pasted->is_folder());
+  EXPECT_EQ(u"Source", pasted->GetTitle());
+  ASSERT_EQ(2u, pasted->children().size());
+  EXPECT_EQ(GURL("https://one.example/"), pasted->children()[0]->url());
+  ASSERT_EQ(1u, pasted->children()[1]->children().size());
+  EXPECT_EQ(u"Child 2", pasted->children()[1]->children()[0]->GetTitle());
+}
+
+TEST_F(BookmarkBridgeClipboardTest, PasteUrlAndPlainTextFallbacks) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+
+  // Non-HTTP(S) UrlType is rejected by BookmarkNodeData::ReadFromClipboard.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteURL(ui::ClipboardUrlInfo{.url = GURL("javascript:alert(1)"),
+                                         .title = u"Evil"});
+  }
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/0);
+  EXPECT_TRUE(bar->children().empty());
+
+  // HTTP(S) UrlType with an empty title (as on ClipboardAndroid::ReadURL)
+  // defaults to the URL spec, and explicit index 0 inserts before existing
+  // children.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteURL(ui::ClipboardUrlInfo{.url = GURL("https://url.example/"),
+                                         .title = u""});
+  }
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/0);
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/0);
+  ASSERT_EQ(2u, bar->children().size());
+  EXPECT_EQ(u"https://url.example/ (1)", bar->children()[0]->GetTitle());
+  EXPECT_EQ(u"https://url.example/", bar->children()[1]->GetTitle());
+
+  // Plain-text fallback parses newline-separated URLs and disambiguates dupes.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(u"https://first.example/\nhttps://first.example/");
+  }
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/-1);
+  ASSERT_EQ(4u, bar->children().size());
+  EXPECT_EQ(u"https://first.example/", bar->children()[2]->GetTitle());
+  EXPECT_EQ(u"https://first.example/ (1)", bar->children()[3]->GetTitle());
+}
+
+TEST_F(BookmarkBridgeClipboardTest, JniPasteFiltersNonNormalAndNull) {
+  JNIEnv* const env = AttachCurrentThread();
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* node =
+      AddURL(bar, /*index=*/0, u"Source", GURL("https://jni.example/"));
+  bookmark_bridge()->CopyToClipboardImpl(node, /*is_off_the_record=*/false);
+
+  const BookmarkNode* reading_list_root =
+      local_or_syncable_reading_list_manager()->GetRoot();
+  bookmark_bridge()->PasteFromClipboard(
+      env, base::android::ScopedJavaLocalRef<jobject>(), /*index=*/0);
+  bookmark_bridge()->PasteFromClipboard(
+      env,
+      JavaBookmarkIdCreateBookmarkId(env, reading_list_root->id(),
+                                     bookmarks::BOOKMARK_TYPE_READING_LIST),
+      /*index=*/0);
+  bookmark_bridge()->PasteFromClipboard(
+      env,
+      JavaBookmarkIdCreateBookmarkId(env, /*id=*/999999,
+                                     bookmarks::BOOKMARK_TYPE_NORMAL),
+      /*index=*/0);
+  EXPECT_EQ(1u, bar->children().size());
+
+  bookmark_bridge()->PasteFromClipboard(
+      env,
+      JavaBookmarkIdCreateBookmarkId(env, bar->id(),
+                                     bookmarks::BOOKMARK_TYPE_NORMAL),
+      /*index=*/0);
+  ASSERT_EQ(2u, bar->children().size());
+  EXPECT_EQ(u"Source (1)", bar->children()[0]->GetTitle());
+}
+
+TEST_F(BookmarkBridgeClipboardTest, PasteGuardsAndIndexClamping) {
+  const BookmarkNode* bar = bookmark_model()->bookmark_bar_node();
+  const BookmarkNode* managed = managed_bookmark_service_->managed_node();
+  ASSERT_THAT(managed, NotNull());
+  const BookmarkNode* first =
+      AddURL(bar, /*index=*/0, u"First", GURL("https://first.example/"));
+  bookmark_bridge()->CopyToClipboardImpl(first, /*is_off_the_record=*/false);
+
+  // Managed target and disabled edit policy are ignored.
+  bookmark_bridge()->PasteFromClipboardImpl(managed, /*index=*/0);
+  EXPECT_TRUE(managed->children().empty());
+  profile_->GetPrefs()->SetBoolean(bookmarks::prefs::kEditBookmarksEnabled,
+                                   /*value=*/false);
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/0);
+  EXPECT_EQ(1u, bar->children().size());
+  profile_->GetPrefs()->SetBoolean(bookmarks::prefs::kEditBookmarksEnabled,
+                                   /*value=*/true);
+
+  // Out-of-range and negative indices both append.
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/99);
+  bookmark_bridge()->PasteFromClipboardImpl(bar, /*index=*/-1);
+  ASSERT_EQ(3u, bar->children().size());
+  EXPECT_EQ(u"First (1)", bar->children()[1]->GetTitle());
+  EXPECT_EQ(u"First (2)", bar->children()[2]->GetTitle());
 }

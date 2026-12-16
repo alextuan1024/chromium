@@ -12,8 +12,6 @@ static_library("autofill") {
   sources = [
     "address_normalizer_factory.cc",
     "address_normalizer_factory.h",
-    "at_memory/at_memory_query_service_factory.cc",
-    "at_memory/at_memory_query_service_factory.h",
     "autocomplete_history_manager_factory.cc",
     "autocomplete_history_manager_factory.h",
     "autofill_ai_model_cache_factory.cc",
@@ -92,7 +90,6 @@ static_library("autofill") {
     "//chrome/browser/personal_context",
     "//chrome/browser/signin",
     "//chrome/browser/strike_database",
-    "//chrome/browser/subscription_eligibility",
     "//chrome/browser/sync:factories",
     "//chrome/browser/webdata_services",
     "//chrome/common:constants",
@@ -205,8 +202,6 @@ static_library("test_support") {
     "autofill_uitest_util.h",
     "automated_tests/cache_replayer.cc",
     "automated_tests/cache_replayer.h",
-    "mock_autofill_agent.cc",
-    "mock_autofill_agent.h",
   ]
 
   deps = [
@@ -215,7 +210,6 @@ static_library("test_support") {
     "//chrome/browser/ui/autofill",
     "//chrome/browser/ui/autofill:test_support",
     "//components/autofill/content/browser",
-    "//components/autofill/content/common/mojom",
     "//components/autofill/core/browser:test_support",
     "//components/autofill/core/browser/proto",
     "//content/test:test_support",
@@ -275,6 +269,7 @@ source_set("browser_tests") {
   defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
 
   deps = [
+    "//base/i18n:language_tag",
     "//base/version_info",
     "//chrome/browser/autofill",
     "//chrome/browser/ui/navigator",
@@ -456,11 +451,14 @@ source_set("unit_tests") {
     sources += [
       "autofill_ai_personal_context_access_manager_factory_unittest.cc",
       "generated_find_and_fill_with_gemini_pref_unittest.cc",
+      "generated_offers_and_loyalty_cards_pref_unittest.cc",
       "personal_context_entity_metadata_manager_factory_unittest.cc",
       "ui/autofill_image_fetcher_impl_unittest.cc",
     ]
     deps += [
       ":generated_find_and_fill_with_gemini_pref",
+      ":generated_offers_and_loyalty_cards_pref",
+      "//chrome/browser/extensions:test_support",
       "//chrome/browser/personal_context",
       "//components/autofill/core/browser",
       "//components/autofill/core/common",
@@ -472,6 +470,7 @@ source_set("unit_tests") {
 
   if (is_android) {
     sources += [
+      "android/android_sms_otp_backend_factory_unittest.cc",
       "android/attribute_instance_android_unittest.cc",
       "android/autofill_ai_save_update_entity_prompt_controller_unittest.cc",
       "android/autofill_ai_source_attribution_info_unittest.cc",
@@ -495,6 +494,8 @@ if (!is_android) {
       "generated_find_and_fill_with_gemini_pref.cc",
       "generated_find_and_fill_with_gemini_pref.h",
     ]
+    public_deps =
+        [ "//chrome/browser/extensions/api/settings_private:generated_pref" ]
     deps = [
       "//base",
       "//chrome/browser/profiles:profile",
@@ -502,6 +503,24 @@ if (!is_android) {
       "//components/optimization_guide/core",
       "//components/personal_context/core",
       "//components/prefs",
+    ]
+  }
+
+  source_set("generated_offers_and_loyalty_cards_pref") {
+    sources = [
+      "generated_offers_and_loyalty_cards_pref.cc",
+      "generated_offers_and_loyalty_cards_pref.h",
+    ]
+    public_deps = [
+      "//base",
+      "//chrome/browser/extensions/api/settings_private:generated_pref",
+      "//components/prefs",
+    ]
+    deps = [
+      "//chrome/common/extensions/api",
+      "//components/autofill/core/browser",
+      "//components/autofill/core/common",
+      "//url",
     ]
   }
 }

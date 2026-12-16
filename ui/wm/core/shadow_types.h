@@ -7,6 +7,7 @@
 
 #include "base/component_export.h"
 #include "ui/aura/window.h"
+#include "ui/base/class_property.h"
 
 namespace wm {
 
@@ -51,11 +52,28 @@ int GetShadowElevationConvertDefault(const aura::Window* window);
 COMPONENT_EXPORT(UI_WM)
 extern const aura::WindowProperty<int>* const kShadowElevationKey;
 
-// A property key indicating whether a highlight border should be displayed
-// around the window.
+// Describes whether a highlight border is displayed around a window and how it
+// is positioned relative to the window bounds. Used as the value for
+// `kWindowHighlightBorderKey`.
+enum class HighlightBorderType {
+  kNone,
+  // Both outer and inner rings sit inside the window bounds.
+  kInside,
+  // Outer ring sits outside and inner ring sits inside the window bounds.
+  kCentered,
+  // Both outer and inner rings sit outside the window bounds.
+  kOutside,
+};
+
+// A property key describing whether a highlight border should be displayed
+// around the window and how it is positioned relative to the window bounds.
 COMPONENT_EXPORT(UI_WM)
-extern const aura::WindowProperty<bool>* const kWindowHasHighlightBorderKey;
+extern const aura::WindowProperty<HighlightBorderType>* const
+    kWindowHighlightBorderKey;
 
 }  // namespace wm
+
+DECLARE_EXPORTED_UI_CLASS_PROPERTY_TYPE(COMPONENT_EXPORT(UI_WM),
+                                        wm::HighlightBorderType)
 
 #endif  // UI_WM_CORE_SHADOW_TYPES_H_

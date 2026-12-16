@@ -42,7 +42,7 @@ class GlicTabObserverAndroid : public GlicTabObserver,
 
   // TabModelObserver:
   void DidAddTab(TabAndroid* tab, TabModel::TabLaunchType type) override;
-  void DidSelectTab(TabAndroid* tab) override;
+  void DidSelectTab(TabAndroid* tab, TabModel::TabSelectionType type) override;
   void TabClosureCommitted(TabAndroid* tab) override;
   void DidRemoveTabForClosure(TabAndroid* tab) override;
   void TabRemoved(TabAndroid* tab) override;
@@ -54,6 +54,7 @@ class GlicTabObserverAndroid : public GlicTabObserver,
                      bool is_all_tabs,
                      bool allow_undo) override;
   void OnTabModelDestroyed(TabModel& tab_model) override;
+  void OnTabGroupVisualsChanged(tab_groups::TabGroupId group_id) override;
 
   // TabAndroid::Observer:
   void OnInitWebContents(TabAndroid* tab) override;

@@ -83,6 +83,31 @@ def is_crubit_cpp_support_target(target_name):
     return target_name.startswith(CRUBIT_CPP_SUPPORT_TARGET)
 
 
+# Android's dnsproxyd IP address sorter client lives in AOSP's
+# `packages/modules/DnsResolver/client/`, which is not part of Chromium. Soong
+# exposes its source as the `libresolv_address_sorter_srcs` filegroup and its
+# headers as `libresolv_address_sorter_headers`.
+#
+# Cronet cannot link Android's prebuilt `libresolv_address_sorter` static
+# library directly because it is built against Android's libc++, whereas Cronet
+# vendors its own libc++ (`stl: "none"`). Instead, `//net:aosp_address_sorter`
+# is declared as an empty `source_set` in GN (under `is_android &&
+# is_cronet_for_aosp_build`) so GN emits the exact C++ compile flags, defines,
+# and vendored libc++ include dirs, and translators.py attaches the Soong
+# filegroup and header_libs onto the resulting `cc_library_static`.
+AOSP_ADDRESS_SORTER_TARGET = '//net:aosp_address_sorter'
+AOSP_ADDRESS_SORTER_SRCS_FILEGROUP = 'libresolv_address_sorter_srcs'
+AOSP_ADDRESS_SORTER_HEADERS_MODULE = 'libresolv_address_sorter_headers'
+
+
+def is_aosp_address_sorter_target(target_name):
+    """Returns whether `target_name` is (a suffixed variant of)
+    `AOSP_ADDRESS_SORTER_TARGET`."""
+    return target_name == AOSP_ADDRESS_SORTER_TARGET or target_name.startswith(
+        f"{AOSP_ADDRESS_SORTER_TARGET}__"
+    )
+
+
 def _get_build_path_from_label(target_name: str) -> str:
     """Returns the path to the BUILD file for which this target was declared."""
     return target_name[2:].split(":")[0]
@@ -120,7 +145,7 @@ def _get_jni_registration_deps(gn_target_name, gn_desc):
     # for the auto-generated target name.
     jni_registration_java_target = f'{gn_target_name}__java_sources'
     if jni_registration_java_target in gn_desc.keys():
-        return gn_desc[jni_registration_java_target]["deps"]
+        return gn_desc[jni_registration_java_target].get("walk_deps", ())
     return set()
 
 
@@ -429,6 +454,10 @@ class GnParser:
             # the original source files are.
             self.rust_source_dir = None
             self.rust_package_version = None
+            # For `copy` targets, maps build-dir-relative output paths (e.g.
+            # `clang_x64/icudtl.dat`) to repo-relative source paths (e.g.
+            # `third_party/icu/common/icudtl.dat`).
+            self.copy_outputs = {}
 
         def host_supported(self):
             return 'host' in self.arch
@@ -949,7 +978,7 @@ class GnParser:
                 deps = list(metadata.get("java_library_deps", []))
         elif target.type == 'generated_file':
             # generated_file() targets are evaluated by GN at `gn gen` time:
-            # they write a file (e.g. jni_zero's `*__type_catalogs.json`) by
+            # they write a file (e.g. jni_zero's `*__dep.jni_pickles.json`) by
             # walking the metadata of their deps. They have no Ninja build step
             # and no Soong equivalent, so we never emit a module for them (see
             # create_modules_from_target). Their deps merely define the scope of
@@ -960,12 +989,21 @@ class GnParser:
         elif target.type == 'copy':
             # Copy targets, except for a few exception (see handling of action
             # targets above), are bubbled upward without creating an equivalent
-            # GN target. Record their source files so Copybara imports them.
+            # GN target. Record their source files so Copybara imports them,
+            # and map build-dir-relative outputs back to their repo sources so
+            # compiled_action sanitizers can reference copied host data files.
+            raw_sources = desc.get('sources', [])
+            raw_outputs = desc.get('outputs', [])
             target.arch[arch].sources.update(
                 source
-                for source in desc.get('sources', [])
+                for source in raw_sources
                 if not source.startswith("//out")
             )
+            if len(raw_sources) == len(raw_outputs):
+                for src, out in zip(raw_sources, raw_outputs):
+                    if not src.startswith("//out") and out.startswith("//out/"):
+                        rel_out = re.sub(r'^//out/[^/]+/', '', out)
+                        target.copy_outputs[rel_out] = label_to_path(src)
         elif target.type == 'crubit_cpp_from_rust':
             crate_header_rel_path = metadata["crate_header"][0]
             target.source_subdir = (

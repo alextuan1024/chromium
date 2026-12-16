@@ -69,6 +69,7 @@ import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgrou
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataThemeCollection;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.PlatformType;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.components.image_fetcher.ImageFetcher;
 import org.chromium.components.image_fetcher.ImageFetcher.Params;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -102,7 +103,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
     @Mock private NtpCustomizationConfigManager mNtpCustomizationConfigManager;
     @Mock private NtpThemeCollectionManager mThemeCollectionManager;
     @Mock private Profile mProfile;
-    @Mock private CrossDeviceThemeTracker.Natives mCrossDeviceThemeTrackerJni;
+    @Mock private ImageFetcher mMockImageFetcher;
+    @Mock private ImageFetcher mMockNetworkImageFetcher;
     @Captor private ArgumentCaptor<Callback<List<BackgroundCollection>>> mCollectionsCallbackCaptor;
     @Captor private ArgumentCaptor<Callback<List<CollectionImage>>> mImagesCallbackCaptor;
     @Captor private ArgumentCaptor<Callback<Bitmap>> mPreviewCallbackCaptor;
@@ -112,16 +114,15 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
     private NtpBackgroundDataManager mNtpBackgroundDataManager;
     private ViewGroup mParentView;
     private PropertyModel mPropertyModel;
-    private ImageFetcher mMockImageFetcher;
     private Bitmap mBitmap;
 
     @Before
     public void setUp() {
-        CrossDeviceThemeTracker.setInstanceForTesting(mCrossDeviceThemeTrackerJni);
         mContext =
                 new ContextThemeWrapper(
                         ApplicationProvider.getApplicationContext(),
                         R.style.Theme_BrowserUI_DayNight);
+        when(mProfile.getBaseName()).thenReturn(ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         NtpCustomizationConfigManager.setInstanceForTesting(mNtpCustomizationConfigManager);
         doAnswer(
@@ -151,7 +152,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                 .when(mNtpCustomizationConfigManager)
                 .onBackgroundDataChanged(eq(mContext), any());
 
-        mNtpBackgroundDataManager = new NtpBackgroundDataManager(mContext);
+        mNtpBackgroundDataManager =
+                new NtpBackgroundDataManager(ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         NtpBackgroundDataManager.resetSharedPreference();
 
         mParentView =
@@ -159,6 +161,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                         LayoutInflater.from(mContext)
                                 .inflate(R.layout.ntp_customization_main_bottom_sheet, null);
 
+        NtpCustomizationUtils.setImageFetcherForTesting(mMockImageFetcher);
+        NtpCustomizationUtils.setNetworkImageFetcherForTesting(mMockNetworkImageFetcher);
         mCoordinator =
                 new NtpThemeSyncHistoryCoordinator(
                         mContext,
@@ -168,8 +172,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                         mThemeCollectionManager,
                         mProfile);
         mPropertyModel = mCoordinator.getPropertyModelForTesting();
-        mMockImageFetcher = mock(ImageFetcher.class);
-        NtpCustomizationUtils.setImageFetcherForTesting(mMockImageFetcher);
         mBitmap = Bitmap.createBitmap(FULL_BITMAP_SIZE, FULL_BITMAP_SIZE, Bitmap.Config.ARGB_8888);
     }
 
@@ -246,7 +248,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Save some local history.
         NtpBackgroundDataColor localColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -280,7 +281,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Save some local history.
         NtpBackgroundDataColor localColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -304,7 +304,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Save some local history.
         NtpBackgroundDataColor localColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -369,7 +368,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Setup data: Default and one remote history (no local history)
         NtpBackgroundDataCustomizedColor remoteColor =
                 new NtpBackgroundDataCustomizedColor(
-                        mContext,
                         PlatformType.IOS,
                         /* primaryColorLight= */ Color.BLUE,
                         /* primaryColorDark= */ Color.BLUE,
@@ -410,7 +408,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Setup data: Default and one local history.
         NtpBackgroundDataColor localColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -458,7 +455,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // 1. Initial Setup: one local (BLUE), one remote (CYAN).
         NtpBackgroundDataColor localColor1 =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -466,7 +462,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         NtpBackgroundDataCustomizedColor remoteColor1 =
                 new NtpBackgroundDataCustomizedColor(
-                        mContext,
                         PlatformType.IOS,
                         /* primaryColorLight= */ Color.CYAN,
                         /* primaryColorDark= */ Color.CYAN,
@@ -500,7 +495,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // 2. Update Setup: add new local (VIRIDIAN), add new remote (GREEN).
         NtpBackgroundDataColor localColor2 =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_VIRIDIAN,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -508,7 +502,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         NtpBackgroundDataCustomizedColor remoteColor2 =
                 new NtpBackgroundDataCustomizedColor(
-                        mContext,
                         PlatformType.IOS,
                         /* primaryColorLight= */ Color.GREEN,
                         /* primaryColorDark= */ Color.GREEN,
@@ -552,7 +545,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Save ORANGE (one of the extra default options) as local history.
         NtpBackgroundDataColor localColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_ORANGE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -583,21 +575,18 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Save 3 local history items (reaches MAXIMUM_LOCAL_HISTORY).
         NtpBackgroundDataColor localColor1 =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_BLUE,
                         /* isChromeColorDailyRefreshEnabled= */ false);
         mNtpBackgroundDataManager.saveUserSelectedBackgroundTypeToSharedPreference(localColor1);
         NtpBackgroundDataColor localColor2 =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_AQUA,
                         /* isChromeColorDailyRefreshEnabled= */ false);
         mNtpBackgroundDataManager.saveUserSelectedBackgroundTypeToSharedPreference(localColor2);
         NtpBackgroundDataColor localColor3 =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_GREEN,
                         /* isChromeColorDailyRefreshEnabled= */ false);
@@ -732,7 +721,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                 new NtpBackgroundDataThemeCollection(
                         PlatformType.ANDROID,
                         info,
-                        Bitmap.createBitmap(BITMAP_SIZE, BITMAP_SIZE, Bitmap.Config.ARGB_8888));
+                        Bitmap.createBitmap(BITMAP_SIZE, BITMAP_SIZE, Bitmap.Config.ARGB_8888),
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mNtpBackgroundDataManager.saveUserSelectedBackgroundTypeToSharedPreference(localTheme);
         when(mNtpCustomizationConfigManager.getNtpBackgroundData()).thenReturn(localTheme);
 
@@ -767,7 +757,11 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         coordinator.prepareToShow();
         NtpThemeSyncHistoryRecyclerViewAdaptor adapter = getAdapterImpl(coordinator);
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
 
         // Click the theme collection item (index 3).
         int position = 3;
@@ -778,7 +772,7 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         assertNotNull(themeData.getPreviewBitmap());
         themeData.getPreviewBitmap().eraseColor(Color.RED);
 
-        // Setup image fetcher for the full image click with a distinct color from previewBitmap.
+        // Return a full-size bitmap in a different color from the preview bitmap.
         Bitmap fullBitmap =
                 Bitmap.createBitmap(FULL_BITMAP_SIZE, FULL_BITMAP_SIZE, Bitmap.Config.ARGB_8888);
         fullBitmap.eraseColor(Color.GREEN);
@@ -788,7 +782,7 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                             callback.onResult(fullBitmap);
                             return null;
                         })
-                .when(mMockImageFetcher)
+                .when(mMockNetworkImageFetcher)
                 .fetchImage(any(), any());
 
         HistogramWatcher histogramWatcher =
@@ -803,9 +797,10 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         histogramWatcher.assertExpected();
         RobolectricUtil.runAllBackgroundAndUi();
 
-        // Verify it fetches the image again.
+        // Full-size images use the network-only fetcher, not the disk-cached preview fetcher.
+        verify(mMockImageFetcher, never()).fetchImage(any(), any());
         ArgumentCaptor<Params> paramsCaptor = ArgumentCaptor.forClass(Params.class);
-        verify(mMockImageFetcher).fetchImage(paramsCaptor.capture(), any());
+        verify(mMockNetworkImageFetcher).fetchImage(paramsCaptor.capture(), any());
         assertEquals(TEST_IMAGE_URL_1, paramsCaptor.getValue().url);
 
         // Verify the bitmap is set.
@@ -864,7 +859,11 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         NtpThemeSyncHistoryRecyclerViewAdaptor adapter = getAdapterImpl(coordinator);
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
 
         // Click the theme collection item (index 3).
         int position = 3;
@@ -873,6 +872,7 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         // Verify it does NOT fetch the image again.
         verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher, never()).fetchImage(any(), any());
 
         assertBackgroundDataChangedImpl(themeData, /* expectedRecreate= */ true);
 
@@ -939,7 +939,11 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         expectedSavedFile.delete();
         assertFalse(expectedSavedFile.exists());
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
         int position = 1;
         adapter.setSelectedPosition(position, /* isFromClick= */ true);
 
@@ -948,6 +952,7 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         // Verify the file was NOT saved again, and it applies the theme directly without fetching.
         assertFalse(expectedSavedFile.exists());
         verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher, never()).fetchImage(any(), any());
         assertBackgroundDataChangedImpl(localThemeInList, /* expectedRecreate= */ true);
     }
 
@@ -968,14 +973,15 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         NtpThemeSyncHistoryRecyclerViewAdaptor adapter = getAdapterImpl(mCoordinator);
 
-        clearInvocations(mMockImageFetcher);
+        clearInvocations(mMockImageFetcher, mMockNetworkImageFetcher);
         int position = 1;
         adapter.setSelectedPosition(position, /* isFromClick= */ true);
 
         RobolectricUtil.runAllBackgroundAndUi();
 
         assertFalse(expectedSavedFile.exists());
-        verify(mMockImageFetcher).fetchImage(any(), any());
+        verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher).fetchImage(any(), any());
     }
 
     private NtpBackgroundDataImageBase prepareLocalHistoryWithThemeCollectionImpl(
@@ -1015,7 +1021,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                         /* backgroundImageInfo= */ null,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        fileIdHash);
+                        fileIdHash,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         mNtpBackgroundDataManager.saveUserSelectedBackgroundTypeToSharedPreference(localTheme);
 
@@ -1092,11 +1099,13 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         mNtpBackgroundDataManager.saveRemoteSyncDataToSharedPreference(remoteTheme);
         RobolectricUtil.runAllBackgroundAndUi();
 
-        clearInvocations(mMockImageFetcher, mNtpCustomizationConfigManager);
+        clearInvocations(
+                mMockImageFetcher, mMockNetworkImageFetcher, mNtpCustomizationConfigManager);
         mCoordinator.prepareToShow();
 
+        verify(mMockImageFetcher, never()).fetchImage(any(), any());
         ArgumentCaptor<Params> paramsCaptor = ArgumentCaptor.forClass(Params.class);
-        verify(mMockImageFetcher)
+        verify(mMockNetworkImageFetcher)
                 .fetchImage(paramsCaptor.capture(), mPreviewCallbackCaptor.capture());
         assertEquals(TEST_IMAGE_URL_1, paramsCaptor.getValue().url);
 
@@ -1132,7 +1141,7 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
 
         mCoordinator.prepareToShow();
         ArgumentCaptor<Params> paramsCaptor = ArgumentCaptor.forClass(Params.class);
-        verify(mMockImageFetcher)
+        verify(mMockNetworkImageFetcher)
                 .fetchImage(paramsCaptor.capture(), mPreviewCallbackCaptor.capture());
 
         mPreviewCallbackCaptor.getValue().onResult(mBitmap);
@@ -1149,12 +1158,17 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         assertFalse(inMemoryTheme.isBitmapSaved());
         assertNull(inMemoryTheme.getPrimaryColor());
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
 
         adapter.setSelectedPosition(position, /* isFromClick= */ true);
         RobolectricUtil.runAllBackgroundAndUi();
 
         verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher, never()).fetchImage(any(), any());
         assertTrue(inMemoryTheme.isBitmapSaved());
         assertNotNull(inMemoryTheme.getPrimaryColor());
         assertBackgroundDataChangedImpl(inMemoryTheme, /* expectedRecreate= */ true);
@@ -1191,11 +1205,16 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         inMemoryTheme.setBitmap(mBitmap);
         assertTrue(inMemoryTheme.isBitmapSaved());
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
         adapter.setSelectedPosition(position, /* isFromClick= */ true);
         RobolectricUtil.runAllBackgroundAndUi();
 
         verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher, never()).fetchImage(any(), any());
         assertBackgroundDataChangedImpl(inMemoryTheme, /* expectedRecreate= */ true);
     }
 
@@ -1207,10 +1226,11 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         mNtpBackgroundDataManager.saveRemoteSyncDataToSharedPreference(remoteTheme);
         RobolectricUtil.runAllBackgroundAndUi();
 
-        clearInvocations(mMockImageFetcher);
+        clearInvocations(mMockImageFetcher, mMockNetworkImageFetcher);
         mCoordinator.prepareToShow();
 
         verify(mMockImageFetcher, never()).fetchImage(any(), any());
+        verify(mMockNetworkImageFetcher, never()).fetchImage(any(), any());
 
         NtpThemeSyncHistoryRecyclerViewAdaptor adapter = getAdapterImpl(mCoordinator);
         List<NtpBackgroundDataBase> dataList = mCoordinator.getDataShowingListForTesting();
@@ -1221,12 +1241,17 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                 (NtpBackgroundDataThemeCollection) dataList.get(position);
         assertNull(inMemoryTheme.getBitmap());
 
-        clearInvocations(mNtpCustomizationConfigManager, mBottomSheetDelegate, mMockImageFetcher);
+        clearInvocations(
+                mNtpCustomizationConfigManager,
+                mBottomSheetDelegate,
+                mMockImageFetcher,
+                mMockNetworkImageFetcher);
 
         adapter.setSelectedPosition(position, /* isFromClick= */ true);
 
+        verify(mMockImageFetcher, never()).fetchImage(any(), any());
         ArgumentCaptor<Params> paramsCaptor = ArgumentCaptor.forClass(Params.class);
-        verify(mMockImageFetcher)
+        verify(mMockNetworkImageFetcher)
                 .fetchImage(paramsCaptor.capture(), mPreviewCallbackCaptor.capture());
         assertEquals(TEST_IMAGE_URL_1, paramsCaptor.getValue().url);
 
@@ -1236,6 +1261,61 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
         assertEquals(mBitmap, inMemoryTheme.getBitmap());
         assertNotNull(inMemoryTheme.getPrimaryColor());
         assertBackgroundDataChangedImpl(inMemoryTheme, /* expectedRecreate= */ true);
+    }
+
+    @Test
+    public void testPrepareToShow_whenSkippingOsThemeColor_defaultNotHighlightedAndClickable() {
+        NtpCustomizationUtils.setShouldSkipOsThemeColor(true);
+        when(mNtpCustomizationConfigManager.getNtpBackgroundData()).thenReturn(null);
+
+        mCoordinator.prepareToShow();
+
+        assertEquals(
+                Integer.valueOf(RecyclerView.NO_POSITION),
+                mPropertyModel.get(NtpThemeSyncHistoryProperties.HIGHLIGHTED_ITEM_INDEX));
+
+        NtpThemeSyncHistoryRecyclerViewAdaptor adapter = getAdapterImpl(mCoordinator);
+        adapter.setSelectedPosition(0, /* isFromClick= */ true);
+        assertBackgroundDataChangedImpl(
+                mCoordinator.getDataShowingListForTesting().get(0), /* expectedRecreate= */ true);
+
+        // Re-showing the sheet keeps mInitiallySelectedNtpBackgroundData latched to null so
+        // switching away and back to Default still requests recreation.
+        NtpCustomizationUtils.setShouldSkipOsThemeColor(false);
+        mCoordinator.prepareToShow();
+        adapter = getAdapterImpl(mCoordinator);
+        adapter.setSelectedPosition(1, /* isFromClick= */ true);
+        clearInvocations(mBottomSheetDelegate, mNtpCustomizationConfigManager);
+        adapter.setSelectedPosition(0, /* isFromClick= */ true);
+        assertBackgroundDataChangedImpl(
+                mCoordinator.getDataShowingListForTesting().get(0), /* expectedRecreate= */ true);
+    }
+
+    @Test
+    public void testDestroy_DestroysInitializedImageFetchersOnce() {
+        CollectionImage image =
+                new CollectionImage(
+                        TEST_COLLECTION_ID,
+                        new GURL(TEST_IMAGE_URL_1),
+                        new GURL(TEST_PREVIEW_URL_1),
+                        Arrays.asList(TEST_ATTRIBUTE_1),
+                        GURL.emptyGURL());
+        NtpThemeSyncHistoryCoordinator coordinator =
+                setupThemeCollectionsAndCoordinator(new CollectionImage[] {image});
+        NtpBackgroundDataThemeCollection remoteTheme =
+                createRemoteThemeCollectionImpl(/* isBitmapSaved= */ false);
+        mNtpBackgroundDataManager.saveRemoteSyncDataToSharedPreference(remoteTheme);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        coordinator.prepareToShow();
+        coordinator.destroy();
+        verify(mMockImageFetcher).destroy();
+        verify(mMockNetworkImageFetcher).destroy();
+
+        clearInvocations(mMockImageFetcher, mMockNetworkImageFetcher);
+        coordinator.destroy();
+        verify(mMockImageFetcher, never()).destroy();
+        verify(mMockNetworkImageFetcher, never()).destroy();
     }
 
     private NtpBackgroundDataThemeCollection createRemoteThemeCollectionImpl(
@@ -1253,7 +1333,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                         /* backgroundImageInfo= */ null,
                         /* bitmap= */ null,
                         /* primaryColor= */ isBitmapSaved ? Color.BLUE : null,
-                        "remote_theme_hash");
+                        "remote_theme_hash",
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         remoteTheme.setIsBitmapSaved(isBitmapSaved);
         return remoteTheme;
     }
@@ -1277,7 +1358,8 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
                         /* backgroundImageInfo= */ null,
                         /* bitmap= */ null,
                         primaryColor,
-                        TEST_FILE_ID_HASH);
+                        TEST_FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         theme.setIsBitmapSaved(/* isBitmapSaved= */ true);
         return theme;
     }
@@ -1296,7 +1378,6 @@ public class NtpThemeSyncHistoryCoordinatorUnitTest {
     private NtpBackgroundDataCustomizedColor createCustomizedColorImpl(
             @PlatformType int platformType, int primaryColor) {
         return new NtpBackgroundDataCustomizedColor(
-                mContext,
                 platformType,
                 /* primaryColorLight= */ primaryColor,
                 /* primaryColorDark= */ primaryColor,

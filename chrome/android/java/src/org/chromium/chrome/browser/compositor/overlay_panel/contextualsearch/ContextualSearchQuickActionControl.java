@@ -25,9 +25,9 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.ChromeTabbedActivity2;
-import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.contextualsearch.ContextualSearchUma;
 import org.chromium.chrome.browser.contextualsearch.QuickActionCategory;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.theme.ThemeUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
@@ -188,30 +188,28 @@ public class ContextualSearchQuickActionControl extends ViewResourceInflater {
 
         if (context instanceof ChromeTabbedActivity2) {
             // Set the window ID so the new tab opens in the correct window.
-            mIntent.putExtra(IntentHandler.EXTRA_WINDOW_ID, 2);
+            mIntent.putExtra(BrowserIntentUtils.EXTRA_WINDOW_ID, 2);
         }
 
         IntentUtils.safeStartActivity(mContext, mIntent);
     }
 
     /**
-     * @return The caption associated with the quick action or null if no quick action is available.
+     * Returns the caption associated with the quick action or null if no quick action is available.
      */
     public @Nullable String getCaption() {
         return mCaption;
     }
 
     /**
-     * @return The resource id for the icon associated with the quick action or 0 if no quick action
-     *     is available.
+     * Returns the resource id for the icon associated with the quick action or 0 if no quick action
+     * is available.
      */
     public int getIconResId() {
         return mHasQuickAction ? getViewId() : 0;
     }
 
-    /**
-     * @return Whether there is currently a quick action available.
-     */
+    /** Returns whether there is currently a quick action available. */
     public boolean hasQuickAction() {
         return mHasQuickAction;
     }

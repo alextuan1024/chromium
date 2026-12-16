@@ -245,8 +245,9 @@ std::optional<PlatformHandle> DecodeHandle(HandleData data,
 //
 // I/O which was already pending on the pipe end when it was handed over is not
 // covered: it can still complete later, even after the Channel is destroyed.
-// ChannelWin ignores such completions; see ChannelWinIOHandler in
-// channel_win.cc.
+// ChannelWin ignores unknown OVERLAPPED pointers while alive, and clearing its
+// IOHandlerRegistration causes MessagePumpForIO to ignore completions that
+// arrive after shutdown.
 bool IsExclusivelyOwnedPipe(HANDLE handle) {
   return base::win::GetObjectHandleCount(handle) == 1u &&
          ::GetNamedPipeInfo(handle, nullptr, nullptr, nullptr, nullptr);
@@ -263,6 +264,11 @@ scoped_refptr<base::SingleThreadTaskRunner>& GetIOTaskRunnerStorage() {
 // static
 size_t Transport::FirstHandleOffsetForTesting() {
   return sizeof(ObjectHeader);
+}
+
+scoped_refptr<Channel> Transport::GetChannelForTesting() {
+  base::AutoLock lock(lock_);
+  return channel_;
 }
 
 Transport::Transport(EndpointTypes endpoint_types,
@@ -343,7 +349,6 @@ void Transport::ReportBadActivity(const std::string& error_message) {
 bool Transport::Activate(IpczHandle transport,
                          IpczTransportActivityHandler activity_handler) {
   scoped_refptr<Channel> channel;
-  std::vector<PendingTransmission> pending_transmissions;
   {
     base::AutoLock lock(lock_);
     if (channel_ || !inactive_endpoint_.is_valid()) {
@@ -353,8 +358,8 @@ bool Transport::Activate(IpczHandle transport,
     ipcz_transport_ = transport;
     activity_handler_ = activity_handler;
     self_reference_for_channel_ = base::WrapRefCounted(this);
-    channel_ = Channel::CreateForIpczDriver(this, std::move(inactive_endpoint_),
-                                            io_task_runner_);
+    channel_ =
+        Channel::Create(this, std::move(inactive_endpoint_), io_task_runner_);
     if (leak_channel_on_shutdown_) {
       io_task_runner_->PostTask(
           FROM_HERE,
@@ -363,9 +368,9 @@ bool Transport::Activate(IpczHandle transport,
               channel_));
     }
 
-    if (!pending_transmissions_.empty()) {
-      pending_transmissions_.swap(pending_transmissions);
-    }
+    // Transmit() must not write to the Channel ahead of the transmissions
+    // queued so far, which are only written once the Channel has started.
+    is_activating_ = true;
 
     channel = channel_;
   }
@@ -375,16 +380,36 @@ bool Transport::Activate(IpczHandle transport,
   // lock.
   channel->Start();
 
-  if (channel->SupportsChannelUpgrade() &&
-      source_type() == EndpointType::kBroker &&
-      destination_type() == EndpointType::kNonBroker) {
+  // Broker-to-NonBroker channels are upgraded by the broker offering first. In
+  // this case the non-broker reciprocates when it receives the offer. Channels
+  // between two non-brokers are symmetric. When enabled, both sides offer
+  // independently. Every side offers only for its own outgoing direction and at
+  // most once.
+  const bool should_offer_upgrade =
+      (source_type() == EndpointType::kBroker &&
+       destination_type() == EndpointType::kNonBroker &&
+       Channel::SupportsChannelUpgrade()) ||
+      (source_type() == EndpointType::kNonBroker &&
+       destination_type() == EndpointType::kNonBroker &&
+       Channel::SupportsChannelUpgradeBetweenNonBrokers());
+  std::vector<PendingTransmission> pending_transmissions;
+  {
+    // Holding `lock_` keeps Transmit() from writing to the Channel on another
+    // thread until every queued transmission has been written.
     base::AutoLock lock(lock_);
-    channel->OfferChannelUpgrade();
-  }
-
-  for (auto& transmission : pending_transmissions) {
-    channel->WriteNextIpczMessage(base::span(transmission.bytes),
-                                  std::move(transmission.handles));
+    pending_transmissions_.swap(pending_transmissions);
+    // Check `channel_` again in case Deactivate() ran while `lock_` was
+    // released during Start().
+    if (channel_) {
+      if (should_offer_upgrade) {
+        channel_->OfferChannelUpgrade();
+      }
+      for (auto& transmission : pending_transmissions) {
+        channel_->WriteNextIpczMessage(base::span(transmission.bytes),
+                                       std::move(transmission.handles));
+      }
+    }
+    is_activating_ = false;
   }
 
   return true;
@@ -430,7 +455,7 @@ bool Transport::Transmit(base::span<const uint8_t> data,
   scoped_refptr<Channel> channel;
   {
     base::AutoLock lock(lock_);
-    if (inactive_endpoint_.is_valid()) {
+    if (inactive_endpoint_.is_valid() || (channel_ && is_activating_)) {
       PendingTransmission transmission;
       transmission.bytes = std::vector<uint8_t>(data.begin(), data.end());
       transmission.handles = std::move(platform_handles);
@@ -778,10 +803,6 @@ scoped_refptr<Transport> Transport::Deserialize(
   transport->OverrideIOTaskRunner(from_transport.io_task_runner_);
 
   return transport;
-}
-
-bool Transport::IsIpczTransport() const {
-  return true;
 }
 
 void Transport::OnChannelMessage(

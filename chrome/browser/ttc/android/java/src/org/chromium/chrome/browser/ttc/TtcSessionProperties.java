@@ -13,7 +13,7 @@ import org.chromium.ui.modelutil.PropertyModel.WritableFloatPropertyKey;
 import org.chromium.ui.modelutil.PropertyModel.WritableIntPropertyKey;
 import org.chromium.ui.modelutil.PropertyModel.WritableObjectPropertyKey;
 
-/** Properties for the floating TTC session pill. */
+/** Properties for the TTC session UI: the phone pill, or the voice plate on large screens. */
 @NullMarked
 class TtcSessionProperties {
     /** Whether the pill is shown. True whenever a session is in progress. */
@@ -25,11 +25,75 @@ class TtcSessionProperties {
     /** The user's microphone level in [0, 1], used to animate the microphone icon. */
     static final WritableFloatPropertyKey AUDIO_LEVEL = new WritableFloatPropertyKey();
 
-    /** Click listener for the pill, set by the mediator. Tapping the pill ends the session. */
+    /**
+     * Click listener that ends the session, set by the mediator: for tapping the pill, or the voice
+     * plate's menu item.
+     */
     static final WritableObjectPropertyKey<View.OnClickListener> ON_CLICK_LISTENER =
             new WritableObjectPropertyKey<>();
 
+    /** Whether the session's microphone is muted. Only the voice plate shows it. */
+    static final WritableBooleanPropertyKey MIC_MUTED = new WritableBooleanPropertyKey();
+
+    /**
+     * Click listener for the voice plate's pause button, set by the mediator. It mutes the
+     * microphone, or unmutes it while muted.
+     */
+    static final WritableObjectPropertyKey<View.OnClickListener> ON_PAUSE_CLICK_LISTENER =
+            new WritableObjectPropertyKey<>();
+
+    /**
+     * Whether the voice plate's pause button can be used: only while the session is live, since the
+     * microphone can't be muted before.
+     */
+    static final WritableBooleanPropertyKey PAUSE_ENABLED = new WritableBooleanPropertyKey();
+
+    /**
+     * Click listener for the voice plate's debug-only "Save trace" button, which saves the
+     * session's in-memory debug trace. Set by the mediator only while the trace can be saved; the
+     * button is hidden while it's null.
+     */
+    static final WritableObjectPropertyKey<View.OnClickListener> ON_SAVE_TRACE_CLICK_LISTENER =
+            new WritableObjectPropertyKey<>();
+
+    /**
+     * Click listener for the voice plate's "Pin to toolbar" menu item, set by the mediator. It
+     * opens the toolbar shortcut settings, where TTC can be chosen as the shortcut.
+     */
+    static final WritableObjectPropertyKey<View.OnClickListener> ON_PIN_TO_TOOLBAR_CLICK_LISTENER =
+            new WritableObjectPropertyKey<>();
+
+    /**
+     * Click listener for the voice plate's "Settings" menu item, set by the mediator. It opens the
+     * TTC settings.
+     */
+    static final WritableObjectPropertyKey<View.OnClickListener> ON_SETTINGS_CLICK_LISTENER =
+            new WritableObjectPropertyKey<>();
+
+    /**
+     * Whether TTC is pinned to the toolbar, i.e. chosen as the toolbar shortcut, which the voice
+     * plate's menu item offers to change.
+     */
+    static final WritableBooleanPropertyKey PINNED_TO_TOOLBAR = new WritableBooleanPropertyKey();
+
+    /**
+     * The {@link TtcWaveformView.Mode} of the voice plate's waveform: bars following {@link
+     * #AUDIO_LEVEL} while the session is listening, resting dots otherwise.
+     */
+    static final WritableIntPropertyKey WAVEFORM_MODE = new WritableIntPropertyKey();
+
     static final PropertyKey[] ALL_KEYS = {
-        VISIBLE, STATUS_TEXT_RES_ID, AUDIO_LEVEL, ON_CLICK_LISTENER
+        VISIBLE,
+        STATUS_TEXT_RES_ID,
+        AUDIO_LEVEL,
+        ON_CLICK_LISTENER,
+        MIC_MUTED,
+        ON_PAUSE_CLICK_LISTENER,
+        PAUSE_ENABLED,
+        ON_SAVE_TRACE_CLICK_LISTENER,
+        ON_PIN_TO_TOOLBAR_CLICK_LISTENER,
+        PINNED_TO_TOOLBAR,
+        ON_SETTINGS_CLICK_LISTENER,
+        WAVEFORM_MODE
     };
 }

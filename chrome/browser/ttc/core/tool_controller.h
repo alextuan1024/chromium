@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_TTC_CORE_TOOL_CONTROLLER_H_
 #define CHROME_BROWSER_TTC_CORE_TOOL_CONTROLLER_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,13 +16,15 @@
 #include "base/functional/function_ref.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
-#include "base/types/expected.h"
 #include "base/values.h"
-#include "build/build_config.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
+#include "chrome/browser/actor/tools/get_pointer/pointer_snapshot.h"
+#include "components/actor/core/actor_surface_handle.h"
+#include "components/actor/core/shared_types.h"
+#include "components/actor/public/mojom/actor_types.mojom-forward.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/ttc/app/public/tool_types.h"
+#include "url/gurl.h"
 
 class Profile;
 
@@ -29,19 +32,18 @@ namespace actor {
 class ToolRequest;
 }  // namespace actor
 
-namespace content {
-class Page;
-}  // namespace content
+namespace base {
+class ElapsedTimer;
+}  // namespace base
 
-namespace page_content_annotations {
-class PageContextFetcher;
-struct FetchPageContextResult;
-struct FetchPageContextErrorDetails;
-}  // namespace page_content_annotations
+namespace lookalikes {
+struct DomainInfo;
+}  // namespace lookalikes
 
 namespace ttc {
 
-class GetPointerTool;
+struct OpenUrlPolicyDecision;
+enum class OpenUrlPolicyReason;
 class SessionControllerImpl;
 
 // Executes the session's tool calls in an actor task.
@@ -50,13 +52,15 @@ class ToolController {
   explicit ToolController(SessionControllerImpl& session_controller);
   ~ToolController();
 
-  void ProcessToolCall(const ToolRequest& tool_request,
-                       ToolResponseCallback callback);
+  // Starts a new model turn so subsequent batches are no longer blocked by a
+  // failure in an earlier turn.
+  void OnModelTurnStarted();
 
-  // Queues the calls in `tool_calls` to run in order, like consecutive
-  // `ProcessToolCall()` calls. If any tool call is still running or queued, the
-  // whole batch is rejected instead: each call is answered with a
-  // `kExecutorBusy` error without being run. `tool_calls` must not be empty.
+  // Queues the calls in `tool_calls` to run one at a time, in order. If an
+  // earlier batch is still running, the new calls are queued after it rather
+  // than rejected. Once a call fails, all remaining queued calls and any
+  // subsequent batches from the same model turn are answered with
+  // `kActionsCancelled` instead of being run. `tool_calls` must not be empty.
   void ProcessToolCallBatch(std::vector<PendingToolCall> tool_calls);
 
   // Returns the definitions of the tools this controller can execute, for
@@ -68,9 +72,6 @@ class ToolController {
 
   // Whether no tool call is running or queued.
   bool IsIdle() const;
-
-  // Adds `tool_call` to the back of `pending_tool_calls_`, without running it.
-  void EnqueueToolCall(PendingToolCall tool_call);
 
   // Moves the tool call at the front of `pending_tool_calls_`, which must not
   // be empty, into `in_flight_tool_call_` and runs it. No call may be in
@@ -89,8 +90,7 @@ class ToolController {
 
   // Tool implementations. Please keep sorted, with a tool's completion
   // callbacks directly after it.
-  void ClickElement(const base::DictValue& arguments,
-                    ToolResponseCallback callback);
+  void Click(const base::DictValue& arguments, ToolResponseCallback callback);
   void CloseCurrentTab(ToolResponseCallback callback);
   void CloseCurrentWindow(ToolResponseCallback callback);
   void CloseGeminiPanel(ToolResponseCallback callback);
@@ -99,20 +99,35 @@ class ToolController {
   void CreateNewWindow(ToolResponseCallback callback);
   void FindAndHighlight(const base::DictValue& arguments,
                         ToolResponseCallback callback);
+  // Only called if the get_pointer tool is enabled.
+  void GetPointer(ToolResponseCallback callback);
+  // Gives the get_pointer tool the snapshots made as the user spoke, once the
+  // captures under way have finished.
+  void TakePointerSnapshots(actor::PointerSnapshotsCallback callback);
+  void OnPointerSnapshotsTaken(actor::PointerSnapshotsCallback callback,
+                               std::vector<actor::PointerSnapshot> snapshots);
+  // Answers a get_pointer call with `response`. `timer` was started when the
+  // call was.
+  void OnGetPointerDone(base::ElapsedTimer timer,
+                        ToolResponseCallback callback,
+                        ToolResponse response);
+  // Only called if `kTtcGetScreenshot` is enabled.
   void GetScreenshot(ToolResponseCallback callback);
-  void OnGetScreenshotUrlChecked(base::WeakPtr<content::Page> page,
-                                 ToolResponseCallback callback,
-                                 bool is_url_supported);
-  void OnGetScreenshotFetched(
-      ToolResponseCallback callback,
-      base::expected<
-          std::unique_ptr<page_content_annotations::FetchPageContextResult>,
-          page_content_annotations::FetchPageContextErrorDetails> result);
   void GoBack(ToolResponseCallback callback);
   void GoForward(ToolResponseCallback callback);
   void OpenKnownPage(const base::DictValue& arguments,
                      ToolResponseCallback callback);
   void OpenUrl(const base::DictValue& arguments, ToolResponseCallback callback);
+  void ContinueOpenUrlAfterLookalikeCheck(
+      GURL parsed_url,
+      bool new_tab,
+      OpenUrlPolicyDecision decision,
+      ToolResponseCallback callback,
+      const std::vector<lookalikes::DomainInfo>& engaged_sites);
+  void RejectOpenUrl(OpenUrlPolicyReason reason,
+                     actor::mojom::ActionResultCode code,
+                     std::string message,
+                     ToolResponseCallback callback);
   void PauseVideo(ToolResponseCallback callback);
   void PerformSearch(const base::DictValue& arguments,
                      ToolResponseCallback callback);
@@ -134,6 +149,7 @@ class ToolController {
                  ToolResponseCallback callback);
   void TranslatePage(const base::DictValue& arguments,
                      ToolResponseCallback callback);
+  void UndoCloseTab(ToolResponseCallback callback);
 
   // Runs the tool request returned by `create_action` against the contents
   // tracked by the session (see
@@ -154,22 +170,28 @@ class ToolController {
                          std::vector<actor::ToolResultWithLatencyInfo> results,
                          actor::TabObservationStrategy strategy);
 
+  struct QueuedToolCall {
+    PendingToolCall call;
+    uint64_t turn = 0;
+  };
+
   // Owns this object.
   const raw_ref<SessionControllerImpl> session_controller_;
 
   // The tool call that's currently running, if any.
-  std::optional<PendingToolCall> in_flight_tool_call_;
+  std::optional<QueuedToolCall> in_flight_tool_call_;
 
   // Tool calls waiting to run, in the order they were received. If this is
   // non-empty and no call is in flight, the front call is about to run from a
   // posted task.
-  base::circular_deque<PendingToolCall> pending_tool_calls_;
+  base::circular_deque<QueuedToolCall> pending_tool_calls_;
 
-  std::unique_ptr<page_content_annotations::PageContextFetcher>
-      screenshot_fetcher_;
+  // Incremented each time `OnModelTurnStarted()` begins a new model turn.
+  uint64_t current_turn_ = 0;
 
-  // Null unless the get_pointer tool is enabled.
-  std::unique_ptr<GetPointerTool> get_pointer_tool_;
+  // Whether any tool call in `current_turn_` has failed. Remaining or
+  // subsequent calls from a failed turn are cancelled without running.
+  bool current_turn_failed_ = false;
 
   base::WeakPtrFactory<ToolController> weak_factory_{this};
 };

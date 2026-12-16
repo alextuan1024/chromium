@@ -18,7 +18,6 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Rect;
 import android.util.DisplayMetrics;
-import android.view.View.MeasureSpec;
 import android.widget.FrameLayout;
 
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
@@ -337,6 +336,45 @@ public class TabStripTransitionCoordinatorUnitTest {
                 "Height request should be ignored if control container hasn't been measured.",
                 NOTHING_OBSERVED,
                 mTestHandler.heightRequested);
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp")
+    public void deferTokenReleasedBeforeInitialLayoutTransition() {
+        recreateCoordinatorBeforeInitialLayout();
+
+        int token = mCoordinator.requestDeferTabStripTransitionToken();
+        mCoordinator.releaseTabStripToken(token);
+        ShadowLooper.idleMainLooper();
+        assertEquals(
+                "Height transition should not run before initial layout width is applied.",
+                NOTHING_OBSERVED,
+                mTestHandler.heightRequested);
+
+        RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
+        assertEquals("Tab strip height should transition to 0.", 0, mTestHandler.heightRequested);
+        assertObservedHeight(0);
+    }
+
+    @Test
+    public void suppressTabStripBeforeInitialLayoutTransition() {
+        recreateCoordinatorBeforeInitialLayout();
+
+        mCoordinator.suppressTabStrip(true);
+        ShadowLooper.idleMainLooper();
+        assertEquals("Tab strip height should transition to 0.", 0, mTestHandler.heightRequested);
+        assertTrue(
+                "Vertical tab toggle should be true when suppressing tab strip.",
+                mTestHandler.isVerticalTabToggleRequested);
+        assertObservedHeight(0);
+
+        mTestHandler.reset();
+        RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
+        assertEquals(
+                "Initial layout transition should be a no-op once already suppressed.",
+                NOTHING_OBSERVED,
+                mTestHandler.heightRequested);
+        assertEquals("Tab strip height should remain 0.", 0, mCoordinator.getTabStripHeight());
     }
 
     @Test
@@ -1039,7 +1077,6 @@ public class TabStripTransitionCoordinatorUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.TAB_STRIP_HEIGHT_TRANSITION_GLITCH_FIX)
     public void appHeaderStateChanged_HeightTransitionPending_TriggeredOnNextStateChanged() {
         // Set the height/width as if the first measure pass hasn't happened yet.
         setControlContainerSize(0, 0);
@@ -1275,6 +1312,22 @@ public class TabStripTransitionCoordinatorUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
     }
 
+    private void recreateCoordinatorBeforeInitialLayout() {
+        // Recreate the coordinator without draining the 200ms initial layout debounce task.
+        mTestHandler = new TestHandler();
+        mDelegate.reset();
+        mCoordinator.destroy();
+        mCoordinator =
+                new TabStripTransitionCoordinator(
+                        mControlContainer,
+                        TEST_TAB_STRIP_HEIGHT,
+                        mTabObscuringHandler,
+                        mDesktopWindowStateManager,
+                        mDelegateSupplier,
+                        mTestHandler,
+                        /* suppressTabStripAtStart= */ false);
+    }
+
     private void setDeviceWidthDp(int widthDp) {
         Configuration configuration = setConfigurationWithNewWidth(widthDp);
         simulateConfigurationChanged(configuration);
@@ -1342,10 +1395,7 @@ public class TabStripTransitionCoordinatorUnitTest {
         int oldWidth = mControlContainerView.getWidth();
         int height = mControlContainerView.getHeight();
         mControlContainerView.forceLayout();
-        mControlContainerView.measure(
-                MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
-        mControlContainerView.layout(0, 0, width, height);
+        RobolectricUtil.measureAndLayout(mControlContainerView, width, height);
         setControlContainerSize(oldWidth, height);
     }
 

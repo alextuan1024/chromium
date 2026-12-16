@@ -167,7 +167,7 @@ TEST_P(BasicTests, WithBytes) {
   mojo::Remote<blink::mojom::BytesProvider> bytes_provider1(
       CreateBytesProvider(data, mock_time_));
   strategy->AddBytesElement(&bytes1, bytes_provider1);
-  expected.AppendData(data);
+  expected.AppendDataForTesting(data);
 
   data = base::RandBytesAsString(3);
   blink::mojom::DataElementBytes bytes2(
@@ -176,7 +176,7 @@ TEST_P(BasicTests, WithBytes) {
   mojo::Remote<blink::mojom::BytesProvider> bytes_provider2(
       CreateBytesProvider(data, mock_time_));
   strategy->AddBytesElement(&bytes2, bytes_provider2);
-  expected.AppendData(data);
+  expected.AppendDataForTesting(data);
 
   data = base::RandBytesAsString(10);
   blink::mojom::DataElementBytes bytes3(data.size(), std::nullopt,
@@ -185,7 +185,7 @@ TEST_P(BasicTests, WithBytes) {
       CreateBytesProvider(data, mock_time_));
   if (GetParam() != MemoryStrategy::NONE_NEEDED) {
     strategy->AddBytesElement(&bytes3, bytes_provider3);
-    expected.AppendData(data);
+    expected.AppendDataForTesting(data);
   }
 
   strategy->BeginTransport(FileInfoVector());
@@ -320,7 +320,7 @@ TEST_F(BlobTransportStrategyTest, DataStreamChunksData) {
 
   size_t offset = 0;
   while (offset < data.size()) {
-    expected.AppendData(
+    expected.AppendDataForTesting(
         data.substr(offset, kTestBlobStorageMaxBytesDataItemSize));
     offset += kTestBlobStorageMaxBytesDataItemSize;
   }
@@ -398,9 +398,8 @@ TEST_F(BlobTransportStrategyTest, Files_WriteFailed) {
         base::File(path, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
     files[0].file_deletion_runner =
         base::SingleThreadTaskRunner::GetCurrentDefault();
-    files[0].file_reference = ShareableFileReference::GetOrCreate(
-        path, ShareableFileReference::DELETE_ON_FINAL_RELEASE,
-        bytes_provider_runner_.get());
+    files[0].backing_file = base::MakeRefCounted<ScopedBackingFile>(
+        ScopedFile(path, bytes_provider_runner_));
   }
 
   strategy->BeginTransport(std::move(files));
@@ -450,9 +449,8 @@ TEST_F(BlobTransportStrategyTest, Files_ValidBytesOneElement) {
         base::File(path, base::File::FLAG_OPEN | base::File::FLAG_WRITE);
     files[i].file_deletion_runner =
         base::SingleThreadTaskRunner::GetCurrentDefault();
-    files[i].file_reference = ShareableFileReference::GetOrCreate(
-        path, ShareableFileReference::DELETE_ON_FINAL_RELEASE,
-        bytes_provider_runner_.get());
+    files[i].backing_file = base::MakeRefCounted<ScopedBackingFile>(
+        ScopedFile(path, bytes_provider_runner_));
   }
 
   strategy->BeginTransport(std::move(files));
@@ -532,9 +530,8 @@ TEST_F(BlobTransportStrategyTest, Files_ValidBytesMultipleElements) {
     files[i].path = path;
     files[i].file_deletion_runner =
         base::SingleThreadTaskRunner::GetCurrentDefault();
-    files[i].file_reference = ShareableFileReference::GetOrCreate(
-        path, ShareableFileReference::DELETE_ON_FINAL_RELEASE,
-        bytes_provider_runner_.get());
+    files[i].backing_file = base::MakeRefCounted<ScopedBackingFile>(
+        ScopedFile(path, bytes_provider_runner_));
   }
 
   strategy->BeginTransport(std::move(files));

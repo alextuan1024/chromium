@@ -4,21 +4,31 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <string_view>
+#include <vector>
 
 #include "base/compiler_specific.h"
 #include "base/containers/extend.h"
 #include "base/containers/to_vector.h"
+#include "base/numerics/safe_conversions.h"
+#include "base/test/scoped_feature_list.h"
 #include "components/cbor/reader.h"
 #include "components/cbor/values.h"
 #include "components/cbor/writer.h"
 #include "crypto/test_support.h"
 #include "device/fido/attestation_statement_formats.h"
 #include "device/fido/authenticator_get_assertion_response.h"
+#include "device/fido/authenticator_get_info_response.h"
 #include "device/fido/authenticator_make_credential_response.h"
+#include "device/fido/authenticator_supported_options.h"
 #include "device/fido/device_response_converter.h"
 #include "device/fido/fido_test_data.h"
 #include "device/fido/opaque_attestation_statement.h"
+#include "device/fido/public/features.h"
 #include "device/fido/public/fido_constants.h"
 #include "device/fido/public/fido_transport_protocol.h"
 #include "device/fido/public/fido_types.h"
@@ -600,6 +610,57 @@ TEST(CTAPResponseTest, TestReadGetAssertionResponse) {
       ::testing::ElementsAreArray(test_data::kCtap2GetAssertionSignature));
 }
 
+// Regression test for https://crbug.com/590113468: parsing a largeBlob
+// extension response whose originalSize exceeds UINT32_MAX must return
+// std::nullopt instead of CHECK-crashing on 32-bit platforms.
+TEST(CTAPResponseTest, ReadGetAssertionLargeBlobOriginalSize) {
+  const std::vector<uint8_t> kCompressedBlob = {1, 2, 3};
+  constexpr struct {
+    uint64_t original_size;
+    bool expect_valid;
+  } kTestCases[] = {
+      {0, true},
+      {42, true},
+      {std::numeric_limits<uint32_t>::max(), true},
+      {uint64_t{std::numeric_limits<uint32_t>::max()} + 1, false},
+      {uint64_t{std::numeric_limits<int64_t>::max()}, false},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.original_size);
+    cbor::Value::MapValue large_blob_ext;
+    large_blob_ext.emplace(kExtensionLargeBlobBlob, kCompressedBlob);
+    large_blob_ext.emplace(
+        kExtensionLargeBlobOriginalSize,
+        base::checked_cast<int64_t>(test_case.original_size));
+
+    cbor::Value::MapValue unsigned_extension_outputs;
+    unsigned_extension_outputs.emplace(kExtensionLargeBlob,
+                                       std::move(large_blob_ext));
+
+    cbor::Value::MapValue response_map;
+    response_map.emplace(0x02,
+                         base::ToVector(test_data::kCtap2GetAssertionAuthData));
+    response_map.emplace(
+        0x03, base::ToVector(test_data::kCtap2GetAssertionSignature));
+    response_map.emplace(0x08, std::move(unsigned_extension_outputs));
+
+    std::optional<AuthenticatorGetAssertionResponse> parsed =
+        ReadCTAPGetAssertionResponse(
+            FidoTransportProtocol::kUsbHumanInterfaceDevice,
+            cbor::Value(std::move(response_map)));
+    if (test_case.expect_valid) {
+      ASSERT_TRUE(parsed.has_value());
+      ASSERT_TRUE(parsed->large_blob_extension.has_value());
+      EXPECT_EQ(parsed->large_blob_extension->compressed_data, kCompressedBlob);
+      EXPECT_EQ(parsed->large_blob_extension->original_size,
+                test_case.original_size);
+    } else {
+      EXPECT_FALSE(parsed.has_value());
+    }
+  }
+}
+
 // Test that U2F register response is properly parsed.
 TEST(CTAPResponseTest, TestParseRegisterResponseData) {
   auto response =
@@ -1171,7 +1232,7 @@ TEST(CTAPResponseTest, MldsaPublicKey) {
 
     // Test FromSpkiDer.
     std::unique_ptr<PublicKey> pubkey_from_spki =
-        PublicKey::FromSpkiDer(static_cast<int32_t>(test.algo), expected_spki);
+        PublicKey::FromSpkiDer(expected_spki);
     ASSERT_TRUE(pubkey_from_spki);
     EXPECT_EQ(pubkey_from_spki->algorithm, static_cast<int32_t>(test.algo));
     EXPECT_EQ(pubkey_from_spki->cose_key_bytes, cose_bytes);
@@ -1215,6 +1276,49 @@ TEST(CTAPResponseTest, MldsaPublicKey) {
         static_cast<int32_t>(CoseAlgorithmIdentifier::kMlDsa44), *cbor_bytes,
         map);
     EXPECT_FALSE(pubkey);
+  }
+}
+
+// Parsing valid EC2 COSE and SPKI public keys should succeed.
+TEST(CTAPResponseTest, EcPublicKey) {
+  const struct {
+    CoseAlgorithmIdentifier algo;
+    crypto::keypair::PublicKey pubkey;
+    std::vector<uint8_t> cose_bytes;
+  } kTests[] = {
+      {CoseAlgorithmIdentifier::kEs256,
+       crypto::test::FixedEcP256PublicKeyForTesting(),
+       base::ToVector(crypto::test::FixedEcP256PublicKeyAsCoseForTesting())},
+      {CoseAlgorithmIdentifier::kEs384,
+       crypto::test::FixedEcP384PublicKeyForTesting(),
+       base::ToVector(crypto::test::FixedEcP384PublicKeyAsCoseForTesting())},
+  };
+
+  for (const auto& test : kTests) {
+    SCOPED_TRACE(static_cast<int>(test.algo));
+    const std::vector<uint8_t> expected_spki =
+        test.pubkey.ToSubjectPublicKeyInfo();
+
+    std::optional<cbor::Value> cose_val = cbor::Reader::Read(test.cose_bytes);
+    ASSERT_TRUE(cose_val && cose_val->is_map());
+
+    // Test FromCOSEKey.
+    std::unique_ptr<PublicKey> pubkey = PublicKey::FromCOSEKey(
+        static_cast<int32_t>(test.algo), test.cose_bytes, cose_val->GetMap());
+    ASSERT_TRUE(pubkey);
+    EXPECT_EQ(pubkey->algorithm, static_cast<int32_t>(test.algo));
+    EXPECT_EQ(pubkey->cose_key_bytes, test.cose_bytes);
+    ASSERT_TRUE(pubkey->der_bytes.has_value());
+    EXPECT_EQ(*pubkey->der_bytes, expected_spki);
+
+    // Test FromSpkiDer.
+    std::unique_ptr<PublicKey> pubkey_from_spki =
+        PublicKey::FromSpkiDer(expected_spki);
+    ASSERT_TRUE(pubkey_from_spki);
+    EXPECT_EQ(pubkey_from_spki->algorithm, static_cast<int32_t>(test.algo));
+    EXPECT_EQ(pubkey_from_spki->cose_key_bytes, test.cose_bytes);
+    ASSERT_TRUE(pubkey_from_spki->der_bytes.has_value());
+    EXPECT_EQ(*pubkey_from_spki->der_bytes, expected_spki);
   }
 }
 
@@ -1270,6 +1374,66 @@ TEST(CTAPResponseTest, OkpPublicKeyWithUnknownCurve) {
   EXPECT_EQ(pubkey->algorithm, kUnknownCoseAlgorithm);
   EXPECT_EQ(pubkey->cose_key_bytes, *cbor_bytes);
   EXPECT_FALSE(pubkey->der_bytes.has_value());
+}
+
+TEST(CTAPResponseTest, ReadCTAPGetInfoCleanUpAllowed) {
+  AuthenticatorGetInfoResponse info({ProtocolVersion::kCtap2},
+                                    {Ctap2Version::kCtap2_0},
+                                    std::array<uint8_t, kAaguidLength>{});
+  info.options.supports_restoring_credentials = true;
+  std::vector<uint8_t> encoded =
+      AuthenticatorGetInfoResponse::EncodeToCBOR(info);
+  encoded.insert(encoded.begin(), 0x00);
+
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitAndDisableFeature(
+        kWebAuthnCredentialCleanUpAllowed);
+    const std::optional<AuthenticatorGetInfoResponse> parsed =
+        ReadCTAPGetInfoResponse(encoded);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed->options.supports_restoring_credentials);
+  }
+
+  {
+    base::test::ScopedFeatureList scoped_feature_list(
+        kWebAuthnCredentialCleanUpAllowed);
+    const std::optional<AuthenticatorGetInfoResponse> parsed =
+        ReadCTAPGetInfoResponse(encoded);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->options.supports_restoring_credentials);
+  }
+
+  // Non-boolean `cleanUpAllowed` is ignored when the feature is disabled and
+  // rejected when the feature is enabled.
+  cbor::Value::MapValue map;
+  cbor::Value::ArrayValue versions;
+  versions.emplace_back("FIDO_2_0");
+  map.emplace(1, std::move(versions));
+  map.emplace(3, std::array<uint8_t, kAaguidLength>{});
+  cbor::Value::MapValue options;
+  options.emplace(kCleanUpAllowedMapKey, "always");
+  map.emplace(4, std::move(options));
+  std::optional<std::vector<uint8_t>> non_bool_cbor =
+      cbor::Writer::Write(cbor::Value(std::move(map)));
+  ASSERT_TRUE(non_bool_cbor.has_value());
+  non_bool_cbor->insert(non_bool_cbor->begin(), 0x00);
+
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitAndDisableFeature(
+        kWebAuthnCredentialCleanUpAllowed);
+    const std::optional<AuthenticatorGetInfoResponse> parsed =
+        ReadCTAPGetInfoResponse(*non_bool_cbor);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed->options.supports_restoring_credentials);
+  }
+
+  {
+    base::test::ScopedFeatureList scoped_feature_list(
+        kWebAuthnCredentialCleanUpAllowed);
+    EXPECT_FALSE(ReadCTAPGetInfoResponse(*non_bool_cbor).has_value());
+  }
 }
 
 }  // namespace device

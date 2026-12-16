@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/debug/crash_logging.h"
@@ -423,7 +425,16 @@ std::unique_ptr<OverlayImageRepresentation> SharedImageManager::ProduceOverlay(
     return nullptr;
   }
 
-  EnforceSharedImageUsage(backing, {SHARED_IMAGE_USAGE_SCANOUT});
+  if (!backing->usage().Has(SHARED_IMAGE_USAGE_SCANOUT)) {
+    if (backing->debug_label() != "RenderPassBacking") {
+      LOG(ERROR) << "SharedImageManager::ProduceOverlay with incorrect usage, "
+                    "client: "
+                 << backing->debug_label();
+      return nullptr;
+    }
+    EnforceSharedImageUsage(backing, {SHARED_IMAGE_USAGE_SCANOUT});
+  }
+
   auto representation = backing->ProduceOverlay(this, tracker);
   if (!representation) {
     LOG(ERROR) << "SharedImageManager::ProduceOverlay: Trying to produce a "
@@ -485,9 +496,16 @@ std::unique_ptr<VulkanImageRepresentation> SharedImageManager::ProduceVulkan(
   AutoLock autolock(this);
   auto* backing = GetBacking(mailbox);
   if (!backing) {
-    LOG(ERROR)
-        << "SharedImageManager::ProduceVulkanImage: Trying to produce vulkan"
-           "representation from a non-existent mailbox.";
+    LOG(ERROR) << "SharedImageManager::ProduceVulkan: Trying to produce vulkan"
+                  "representation from a non-existent mailbox.";
+    return nullptr;
+  }
+
+  if (!backing->usage().HasAny(SHARED_IMAGE_USAGE_DISPLAY_READ |
+                               SHARED_IMAGE_USAGE_DISPLAY_WRITE)) {
+    LOG(ERROR) << "SharedImageManager::ProduceVulkan with incorrect "
+                  "usage, client: "
+               << backing->debug_label();
     return nullptr;
   }
 
@@ -511,7 +529,13 @@ SharedImageManager::ProduceLegacyOverlay(const Mailbox& mailbox,
     return nullptr;
   }
 
-  EnforceSharedImageUsage(backing, {SHARED_IMAGE_USAGE_SCANOUT});
+  if (!backing->usage().Has(SHARED_IMAGE_USAGE_SCANOUT)) {
+    LOG(ERROR) << "SharedImageManager::ProduceLegacyOverlay with incorrect "
+                  "usage, client: "
+               << backing->debug_label();
+    return nullptr;
+  }
+
   auto representation = backing->ProduceLegacyOverlay(this, tracker);
   if (!representation) {
     LOG(ERROR)
@@ -595,6 +619,34 @@ bool SharedImageManager::UpdateSharedImage(const Mailbox& mailbox,
   }
   backing->Update(std::move(in_fence));
   return true;
+}
+
+bool SharedImageManager::HasStatefulSharedImages() {
+  CALLED_ON_VALID_THREAD();
+  AutoLock autolock(this);
+  constexpr std::string_view kPidSuffix = "_Pid:";
+  const std::string_view canvas_label(kCanvasResourceRasterDebugLabel);
+  for (const auto& [_, backing] : images_) {
+    // AndroidVideoImageBacking does not set SHARED_IMAGE_USAGE_VIDEO_DECODE.
+    if (backing->GetType() == SharedImageBackingType::kVideo) {
+      return true;
+    }
+    const SharedImageUsageSet usage = backing->usage();
+    if (usage.HasAny(SHARED_IMAGE_USAGE_VIDEO_DECODE |
+                     SHARED_IMAGE_USAGE_PROTECTED_VIDEO |
+                     SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR)) {
+      return true;
+    }
+    if (usage.Has(SHARED_IMAGE_USAGE_RASTER_WRITE)) {
+      const std::string_view label = backing->debug_label();
+      if (label == canvas_label ||
+          (label.starts_with(canvas_label) &&
+           label.substr(canvas_label.size()).starts_with(kPidSuffix))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void SharedImageManager::SetPurgeable(const Mailbox& mailbox, bool purgeable) {

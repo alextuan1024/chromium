@@ -6,6 +6,10 @@
 
 #import <UIKit/UIKit.h>
 
+#import "base/apple/foundation_util.h"
+#import "base/functional/callback_helpers.h"
+#import "base/test/ios/wait_util.h"
+#import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "components/autofill/core/browser/data_manager/autofill_ai/entity_data_manager.h"
 #import "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
@@ -14,10 +18,15 @@
 #import "components/autofill/core/browser/test_utils/entity_data_test_util.h"
 #import "components/autofill/core/common/autofill_features.h"
 #import "components/autofill/ios/browser/form_suggestion.h"
+#import "components/autofill/ios/common/javascript_feature_util.h"
+#import "components/autofill/ios/form_util/form_activity_params.h"
+#import "components/autofill/ios/form_util/test_form_activity_tab_helper.h"
 #import "ios/chrome/browser/autofill/autofill_ai/ui/autofill_ai_source_item.h"
 #import "ios/chrome/browser/autofill/autofill_ai/ui/autofill_ai_sources_view_controller.h"
 #import "ios/chrome/browser/autofill/form_input_accessory/public/autofill_suggestion_context_menu_handler.h"
 #import "ios/chrome/browser/autofill/form_input_accessory/ui/form_input_accessory_view_controller_delegate.h"
+#import "ios/chrome/browser/autofill/manual_fill/coordinator/manual_fill_password_coordinator.h"
+#import "ios/chrome/browser/autofill/manual_fill/model/manual_fill_injection_handler.h"
 #import "ios/chrome/browser/autofill/manual_fill/public/manual_fill_constants.h"
 #import "ios/chrome/browser/autofill/model/ios_autofill_entity_data_manager_factory.h"
 #import "ios/chrome/browser/autofill/public/autofill_settings_navigator.h"
@@ -28,6 +37,9 @@
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/webdata_services/model/web_data_service_factory.h"
+#import "ios/chrome/test/scoped_key_window.h"
+#import "ios/web/public/test/fakes/fake_web_frame.h"
+#import "ios/web/public/test/fakes/fake_web_frames_manager.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
 #import "ios/web/public/test/web_task_environment.h"
 #import "testing/gtest/include/gtest/gtest.h"
@@ -35,13 +47,16 @@
 #import "third_party/ocmock/OCMock/OCMock.h"
 #import "third_party/ocmock/gtest_support.h"
 #import "url/gurl.h"
+#import "url/origin.h"
 
 // Category exposing protocol conformance of `FormInputAccessoryCoordinator` for
 // unit tests.
 @interface FormInputAccessoryCoordinator (Testing) <
     AutofillAiSourcesViewControllerDelegate,
     AutofillSuggestionContextMenuHandler,
-    FormInputAccessoryViewControllerDelegate>
+    FormInputAccessoryViewControllerDelegate,
+    PasswordCoordinatorDelegate>
+@property(nonatomic, strong) ManualFillInjectionHandler* injectionHandler;
 @end
 
 namespace {
@@ -151,6 +166,7 @@ class FormInputAccessoryCoordinatorTest : public PlatformTest {
                      forProtocol:@protocol(SceneCommands)];
 
     base_view_controller_ = [[UIViewController alloc] init];
+    [scoped_key_window_.Get() setRootViewController:base_view_controller_];
     coordinator_ = [[FormInputAccessoryCoordinator alloc]
         initWithBaseViewController:base_view_controller_
                            browser:browser_.get()];
@@ -241,6 +257,7 @@ class FormInputAccessoryCoordinatorTest : public PlatformTest {
   std::unique_ptr<TestProfileIOS> profile_;
   std::unique_ptr<TestBrowser> browser_;
   UIViewController* base_view_controller_;
+  ScopedKeyWindow scoped_key_window_;
   id mock_navigator_;
   id mock_scene_handler_;
   FormInputAccessoryCoordinator* coordinator_;
@@ -339,10 +356,45 @@ TEST_F(FormInputAccessoryCoordinatorTest, HasSourcesForSuggestion) {
       [coordinator_ hasSourcesForSuggestion:suggestion_without_sources]);
 }
 
+// Tests that `openSourcesForSuggestion:` records
+// `Autofill.Ai.AttributionSheet.Shown` as true when presenting the sources
+// sheet and false when no valid sources exist.
+TEST_F(FormInputAccessoryCoordinatorTest,
+       OpenSourcesForSuggestion_RecordsShownMetric) {
+  PopulateEntitiesForSourceAttribution();
+
+  {
+    base::HistogramTester histogram_tester;
+    FormSuggestion* suggestion_without_sources =
+        CreateAutofillAiSuggestion(kShipmentGuid);
+    [coordinator_ openSourcesForSuggestion:suggestion_without_sources];
+    EXPECT_EQ(base_view_controller_.presentedViewController, nil);
+    histogram_tester.ExpectUniqueSample("Autofill.Ai.AttributionSheet.Shown",
+                                        false, 1);
+  }
+
+  {
+    base::HistogramTester histogram_tester;
+    FormSuggestion* suggestion_with_sources =
+        CreateAutofillAiSuggestion(kOrderGuid);
+    [coordinator_ openSourcesForSuggestion:suggestion_with_sources];
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForUIElementTimeout, ^bool {
+          UIViewController* presented =
+              base_view_controller_.presentedViewController;
+          return presented && !presented.beingPresented;
+        }));
+    histogram_tester.ExpectUniqueSample("Autofill.Ai.AttributionSheet.Shown",
+                                        true, 1);
+  }
+}
+
 // Tests that selecting a source item in
-// `AutofillAiSourcesViewControllerDelegate` opens the source URL in a new tab.
+// `AutofillAiSourcesViewControllerDelegate` opens the source URL in a new tab
+// and records `Autofill.Ai.AttributionSheet.SourceClicked`.
 TEST_F(FormInputAccessoryCoordinatorTest, OpenSourceItem) {
-  AutofillAiSourceItem* source_item =
+  base::HistogramTester histogram_tester;
+  AutofillAiSourceItem* gmail_item =
       [[AutofillAiSourceItem alloc] initWithTitle:@"Order confirmation"
                                          subtitle:nil
                                               URL:GURL(kTestSourceUrl)
@@ -354,8 +406,36 @@ TEST_F(FormInputAccessoryCoordinatorTest, OpenSourceItem) {
         return command.URL == GURL(kTestSourceUrl);
       }]]);
 
-  [coordinator_ sourcesViewController:nil didSelectSourceItem:source_item];
+  [coordinator_ sourcesViewController:nil didSelectSourceItem:gmail_item];
 
+  histogram_tester.ExpectBucketCount(
+      "Autofill.Ai.AttributionSheet.SourceClicked",
+      AutofillAiSourceType::kGmail, 1);
+  histogram_tester.ExpectBucketCount(
+      "Autofill.Ai.AttributionSheet.SourceClicked",
+      AutofillAiSourceType::kPhotos, 0);
+
+  const GURL photos_url("https://photos.google.com/photo/1");
+  AutofillAiSourceItem* photos_item =
+      [[AutofillAiSourceItem alloc] initWithTitle:@"May 1, 2026"
+                                         subtitle:nil
+                                              URL:photos_url
+                                             type:AutofillAiSourceType::kPhotos
+                                             icon:nil];
+
+  OCMExpect([mock_scene_handler_
+      openURLInNewTab:[OCMArg checkWithBlock:^BOOL(OpenNewTabCommand* command) {
+        return command.URL == photos_url;
+      }]]);
+
+  [coordinator_ sourcesViewController:nil didSelectSourceItem:photos_item];
+
+  histogram_tester.ExpectBucketCount(
+      "Autofill.Ai.AttributionSheet.SourceClicked",
+      AutofillAiSourceType::kGmail, 1);
+  histogram_tester.ExpectBucketCount(
+      "Autofill.Ai.AttributionSheet.SourceClicked",
+      AutofillAiSourceType::kPhotos, 1);
   EXPECT_OCMOCK_VERIFY(mock_scene_handler_);
 }
 
@@ -397,4 +477,111 @@ TEST_F(FormInputAccessoryCoordinatorTest,
   EXPECT_EQ([coordinator_ inputView], nil);
 
   [mock_manual_fill_util stopMocking];
+}
+
+// Tests that the alert names the saved password and active-frame origins, and
+// only runs completion when focus remains on the recorded frame.
+TEST_F(FormInputAccessoryCoordinatorTest, ConfirmGroupedPasswordPresentsAlert) {
+  coordinator_.injectionHandler = [[ManualFillInjectionHandler alloc]
+        initWithWebStateList:browser_->GetWebStateList()
+        securityAlertHandler:nil
+      reauthenticationModule:nil
+        formSuggestionClient:nil
+      autofillProviderGetter:base::NullCallback()];
+  auto* web_state = static_cast<web::FakeWebState*>(
+      browser_->GetWebStateList()->GetActiveWebState());
+  web_state->SetCurrentURL(GURL("https://example.net/"));
+
+  auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+  auto iframe = web::FakeWebFrame::CreateChildWebFrame(
+      url::Origin::Create(GURL("https://example.com/")));
+  auto other_frame = web::FakeWebFrame::Create(
+      web::kChildFakeFrameId2, /*is_main_frame=*/false,
+      url::Origin::Create(GURL("https://other.com/")));
+  web::WebFrame* iframe_ptr = iframe.get();
+  web::WebFrame* other_frame_ptr = other_frame.get();
+  frames_manager->AddWebFrame(std::move(iframe));
+  frames_manager->AddWebFrame(std::move(other_frame));
+  web_state->SetWebFramesManager(ContentWorldForAutofillJavascriptFeatures(),
+                                 std::move(frames_manager));
+
+  autofill::FormActivityParams params;
+  params.type = autofill::FormActivityParams::ActivityType::kFocus;
+  params.has_user_gesture = true;
+  autofill::TestFormActivityTabHelper tab_helper(web_state);
+  tab_helper.FormActivityRegistered(iframe_ptr, params);
+  [coordinator_.injectionHandler recordFocusedFrame];
+
+  __block BOOL confirmed = NO;
+  [coordinator_ showGroupedPasswordConfirmationForOrigin:@"example.org"
+                                              completion:^{
+                                                confirmed = YES;
+                                              }];
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, ^bool {
+        UIViewController* presented =
+            base_view_controller_.presentedViewController;
+        return presented && !presented.beingPresented;
+      }));
+
+  UIAlertController* alert = base::apple::ObjCCast<UIAlertController>(
+      base_view_controller_.presentedViewController);
+  ASSERT_TRUE(alert);
+  EXPECT_TRUE([alert.title containsString:@"example.org"]);
+  EXPECT_TRUE([alert.message containsString:@"example.org"]);
+  EXPECT_TRUE([alert.message containsString:@"example.com"]);
+  EXPECT_FALSE([alert.message containsString:@"example.net"]);
+  ASSERT_EQ(alert.actions.count, 2u);
+  EXPECT_EQ(alert.preferredAction, alert.actions[1]);
+
+  // Invoke the confirm action directly (UIAlertAction has no public trigger).
+  void (^handler)(UIAlertAction*) = [alert.actions[1] valueForKey:@"handler"];
+  ASSERT_TRUE(handler);
+
+  // Confirming after focus moved to another frame skips completion.
+  tab_helper.FormActivityRegistered(other_frame_ptr, params);
+  handler(alert.actions[1]);
+  EXPECT_FALSE(confirmed);
+
+  // Confirming while focus is on the recorded frame runs completion.
+  tab_helper.FormActivityRegistered(iframe_ptr, params);
+  handler(alert.actions[1]);
+  EXPECT_TRUE(confirmed);
+}
+
+// Tests that no alert is shown when focus is not in the recorded frame or the
+// active frame origin is opaque.
+TEST_F(FormInputAccessoryCoordinatorTest,
+       ConfirmGroupedPasswordSkipsAlertWhenFrameInvalid) {
+  coordinator_.injectionHandler = [[ManualFillInjectionHandler alloc]
+        initWithWebStateList:browser_->GetWebStateList()
+        securityAlertHandler:nil
+      reauthenticationModule:nil
+        formSuggestionClient:nil
+      autofillProviderGetter:base::NullCallback()];
+  auto* web_state = static_cast<web::FakeWebState*>(
+      browser_->GetWebStateList()->GetActiveWebState());
+  web_state->SetWebFramesManager(ContentWorldForAutofillJavascriptFeatures(),
+                                 std::make_unique<web::FakeWebFramesManager>());
+
+  auto frame = web::FakeWebFrame::CreateMainWebFrame(url::Origin());
+  autofill::FormActivityParams params;
+  params.type = autofill::FormActivityParams::ActivityType::kFocus;
+  params.has_user_gesture = true;
+  autofill::TestFormActivityTabHelper(web_state).FormActivityRegistered(
+      frame.get(), params);
+
+  // Focus not recorded yet.
+  [coordinator_ showGroupedPasswordConfirmationForOrigin:@"example.org"
+                                              completion:^{
+                                              }];
+  EXPECT_EQ(base_view_controller_.presentedViewController, nil);
+
+  // Recorded, but active frame origin is opaque.
+  [coordinator_.injectionHandler recordFocusedFrame];
+  [coordinator_ showGroupedPasswordConfirmationForOrigin:@"example.org"
+                                              completion:^{
+                                              }];
+  EXPECT_EQ(base_view_controller_.presentedViewController, nil);
 }

@@ -19,8 +19,11 @@
 #include "base/containers/fixed_flat_set.h"
 #include "base/containers/flat_map.h"
 #include "base/feature_list.h"
+#include "base/memory/ref_counted_memory.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/user_metrics.h"
+#include "base/notreached.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
@@ -45,7 +48,6 @@
 #include "chrome/browser/ui/omnibox/omnibox_edit_model.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/browser/ui/views/permissions/permission_prompt_observer.h"
 #include "chrome/browser/ui/webui/new_tab_page/composebox/variations/composebox_fieldtrial.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
 #include "chrome/common/pref_names.h"
@@ -73,6 +75,7 @@
 #include "components/omnibox/browser/vector_icons.h"
 #include "extensions/buildflags/buildflags.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+#include "ui/base/webui/web_ui_util.h"
 #if BUILDFLAG(ENABLE_EXTENSIONS)
 #include "extensions/common/extension_features.h"
 #endif
@@ -80,6 +83,7 @@
 #include "components/omnibox/common/input_state.h"
 #include "components/omnibox/common/omnibox_feature_configs.h"
 #include "components/omnibox/common/omnibox_features.h"
+#include "components/permissions/permission_prompt_observer.h"
 #include "components/search/ntp_features.h"
 #include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_service.h"
@@ -230,20 +234,6 @@ constexpr char kTabIconResourceName[] =
 constexpr char kTrendingUpIconResourceName[] =
     "//resources/cr_components/searchbox/icons/trending_up_cr23.svg";
 
-#if BUILDFLAG(IS_MAC)
-constexpr char kMacShareIconResourceName[] =
-    "//resources/cr_components/searchbox/icons/mac_share_cr23.svg";
-#elif BUILDFLAG(IS_WIN)
-constexpr char kWinShareIconResourceName[] =
-    "//resources/cr_components/searchbox/icons/win_share_cr23.svg";
-#elif BUILDFLAG(IS_LINUX)
-constexpr char kLinuxShareIconResourceName[] =
-    "//resources/cr_components/searchbox/icons/share_cr23.svg";
-#else
-constexpr char kShareIconResourceName[] =
-    "//resources/cr_components/searchbox/icons/share_cr23.svg";
-#endif
-
 bool MatchHasSideTypeAndRenderType(
     const AutocompleteMatch& match,
     omnibox::GroupConfig_SideType side_type,
@@ -254,6 +244,33 @@ bool MatchHasSideTypeAndRenderType(
   return suggestion_groups_map.contains(group_id) &&
          suggestion_groups_map.at(group_id).side_type() == side_type &&
          suggestion_groups_map.at(group_id).render_type() == render_type;
+}
+
+// The switches below map each groups.proto value to its searchbox.mojom value.
+// If an omnibox_proto roll adds a SideType or RenderType value, -Wswitch breaks
+// the build here: add the value to searchbox.mojom and map it below.
+searchbox::mojom::SideType ToMojomSideType(
+    omnibox::GroupConfig::SideType side_type) {
+  switch (side_type) {
+    case omnibox::GroupConfig::DEFAULT_PRIMARY:
+      return searchbox::mojom::SideType::kDefaultPrimary;
+    case omnibox::GroupConfig::SECONDARY:
+      return searchbox::mojom::SideType::kSecondary;
+  }
+  NOTREACHED();
+}
+
+searchbox::mojom::RenderType ToMojomRenderType(
+    omnibox::GroupConfig::RenderType render_type) {
+  switch (render_type) {
+    case omnibox::GroupConfig::DEFAULT_VERTICAL:
+      return searchbox::mojom::RenderType::kDefaultVertical;
+    case omnibox::GroupConfig::HORIZONTAL:
+      return searchbox::mojom::RenderType::kHorizontal;
+    case omnibox::GroupConfig::GRID:
+      return searchbox::mojom::RenderType::kGrid;
+  }
+  NOTREACHED();
 }
 
 // Returns whether the secondary text of `match` has the URL classification.
@@ -430,13 +447,15 @@ base::DictValue SearchboxHandler::GetProfileIndependentWebUIDataSourceDict(
       {"addTab", IDS_NTP_COMPOSEBOX_TAB_PICKER_ADD_TABS_TITLE},
       {"tabsHeader", IDS_OMNIBOX_NAVATTACH_TABS},
       {"shareTabs", IDS_COMPOSE_ADD_TABS},
-      {"recentTabsSuffix", IDS_NTP_COMPOSEBOX_RECENT_TAB_SUFFIX},
       {"sharingTabsWithGoogle", IDS_COMPOSE_SHARING_TABS_WITH_GOOGLE},
       {"addOpenTabsToAskAnything", IDS_COMPOSE_ADD_OPEN_TABS_TO_ASK_ANYTHING},
       {"stsMegaplusAutomaticallyAddTabsHeader",
        IDS_STS_MEGAPLUS_AUTOMATICALLY_ADD_TABS_HEADER},
       {"stsMegaplusManuallyAddTabsHeader",
        IDS_STS_MEGAPLUS_MANUALLY_ADD_TABS_HEADER},
+      {"stsMegaplusCheckedA11yLabel", IDS_STS_MEGAPLUS_CHECKED_A11Y_LABEL},
+      {"stsMegaplusTurnOffSharingHint", IDS_STS_MEGAPLUS_TURN_OFF_SHARING_HINT},
+      {"stsMegaplusTurnOnSharingHint", IDS_STS_MEGAPLUS_TURN_ON_SHARING_HINT},
       {"dismissButton", IDS_NTP_DISMISS},
       {"searchboxComposeButtonText", IDS_NTP_COMPOSE_ENTRYPOINT},
       {"searchboxComposeButtonTitle", IDS_NTP_COMPOSE_ENTRYPOINT_A11Y_LABEL},
@@ -561,8 +580,6 @@ base::DictValue SearchboxHandler::GetProfileIndependentWebUIDataSourceDict(
            base::FeatureList::IsEnabled(
                features::kWebuiBrowserVirtualFocusNavigation));
 
-  dict.Set("contextualMenuUsePecApi",
-           base::FeatureList::IsEnabled(omnibox::kAimUsePecApi));
   dict.Set(
       "useSearchboxConfigIconIds",
       base::FeatureList::IsEnabled(omnibox::kAimUseSearchboxConfigIconIds));
@@ -749,10 +766,6 @@ std::string SearchboxHandler::VectorIconToResourceName(
                                : omnibox::kJourneysChromeRefreshOldIcon.name)) {
     resource_name = kJourneysIconResourceName;
   } else if (icon.name == (features::IsRoundedIconsEnabled()
-                               ? omnibox::kConversionPathIcon.name
-                               : omnibox::kJourneysOldIcon.name)) {
-    resource_name = kJourneysIconResourceName;
-  } else if (icon.name == (features::IsRoundedIconsEnabled()
                                ? omnibox::kNotesSparkIcon.name
                                : omnibox::kNotesSparkOldIcon.name)) {
     resource_name = kNotesSparkIconResourceName;
@@ -830,32 +843,6 @@ std::string SearchboxHandler::VectorIconToResourceName(
   }
 #endif
 
-#if BUILDFLAG(IS_MAC)
-  if (icon.name == (features::IsRoundedIconsEnabled()
-                        ? omnibox::kIosShareIcon.name
-                        : omnibox::kShareMacChromeRefreshOldIcon.name)) {
-    resource_name = kMacShareIconResourceName;
-  }
-#elif BUILDFLAG(IS_WIN)
-  if (icon.name == (features::IsRoundedIconsEnabled()
-                        ? omnibox::kShareWindowsIcon.name
-                        : omnibox::kShareWinChromeRefreshOldIcon.name)) {
-    resource_name = kWinShareIconResourceName;
-  }
-#elif BUILDFLAG(IS_LINUX)
-  if (icon.name == (features::IsRoundedIconsEnabled()
-                        ? omnibox::kSendIcon.name
-                        : omnibox::kShareLinuxChromeRefreshOldIcon.name)) {
-    resource_name = kLinuxShareIconResourceName;
-  }
-#else
-  if (icon.name == (features::IsRoundedIconsEnabled()
-                        ? omnibox::kShareIcon.name
-                        : omnibox::kShareChromeRefreshOldIcon.name)) {
-    resource_name = kShareIconResourceName;
-  }
-#endif
-
   if (resource_name.empty()) {
     DUMP_WILL_BE_NOTREACHED()
         << "Every autocomplete icon must have an equivalent SVG "
@@ -914,7 +901,7 @@ SearchboxHandler::CreateAutocompleteResult(
       CreateAutocompleteMatches(result, bookmark_model,
                                 result.suggestion_groups_map(), turl_service),
       base::UTF8ToUTF16(result.smart_compose_inline_hint()),
-      show_aim_activity_link);
+      show_aim_activity_link, result.show_popup_without_matches());
 }
 
 base::flat_map<int32_t, searchbox::mojom::SuggestionGroupPtr>
@@ -931,10 +918,9 @@ SearchboxHandler::CreateSuggestionGroupsMap(
       searchbox::mojom::SuggestionGroupPtr suggestion_group =
           searchbox::mojom::SuggestionGroup::New();
       suggestion_group->header = header;
-      suggestion_group->side_type =
-          static_cast<searchbox::mojom::SideType>(pair.second.side_type());
+      suggestion_group->side_type = ToMojomSideType(pair.second.side_type());
       suggestion_group->render_type =
-          static_cast<searchbox::mojom::RenderType>(pair.second.render_type());
+          ToMojomRenderType(pair.second.render_type());
 
       result_map.emplace(static_cast<int>(pair.first),
                          std::move(suggestion_group));
@@ -958,7 +944,7 @@ SearchboxHandler::CreateAutocompleteMatches(
     auto mojom_match = CreateAutocompleteMatch(
         match, bookmark_model, suggestion_groups_map, turl_service);
     if (mojom_match) {
-      if (!flagged_contextual && ShouldShowFirstContextualDescription() &&
+      if (!flagged_contextual && ShouldShowFirstContextualSecondaryText() &&
           match.suggestion_group_id ==
               omnibox::GroupId::GROUP_CONTEXTUAL_SEARCH) {
         mojom_match.value()->show_secondary_text_only_on_selection = false;
@@ -1028,8 +1014,8 @@ void SearchboxHandler::PopulateAccessibilityLabels(
 }
 
 // TODO(b/546186345): Consider extending this behavior to other searchboxes if
-// they also need to show the contextual description.
-bool SearchboxHandler::ShouldShowFirstContextualDescription() const {
+// they also need to show the contextual secondary text.
+bool SearchboxHandler::ShouldShowFirstContextualSecondaryText() const {
   return false;
 }
 
@@ -1100,14 +1086,27 @@ SearchboxHandler::CreateAutocompleteMatch(
       match.GetVectorIcon(is_bookmarked, associated_keyword_turl));
   OverrideIconPaths(match, mojom_match.get());
   mojom_match->icon_url = match.icon_url;
-  // For featured enterprise search suggestions, use template url to generate
-  // the proper icon url.
+  // For featured agent extension and featured enterprise search suggestions,
+  // use template url to generate the proper icon url.
   const TemplateURL* keyword_turl =
       match.keyword.empty()
           ? nullptr
           : turl_service->GetTemplateURLForKeyword(match.keyword);
-  if (AutocompleteMatch::IsFeaturedEnterpriseSearchType(match.type) &&
-      keyword_turl) {
+  if (AutocompleteMatch::IsFeaturedAgentExtensionSearchType(match.type) &&
+      keyword_turl &&
+      keyword_turl->type() == TemplateURL::OMNIBOX_API_EXTENSION &&
+      match.destination_url.is_valid() &&
+      match.destination_url == GURL(keyword_turl->url()) && client()) {
+    gfx::Image extension_icon = client()->GetExtensionIcon(keyword_turl);
+    if (!extension_icon.IsEmpty()) {
+      scoped_refptr<base::RefCountedMemory> png_bytes =
+          extension_icon.As1xPNGBytes();
+      if (png_bytes->size() > 0) {
+        mojom_match->icon_url = GURL(webui::GetPngDataUrl(*png_bytes));
+      }
+    }
+  } else if (AutocompleteMatch::IsFeaturedEnterpriseSearchType(match.type) &&
+             keyword_turl) {
     GURL favicon_url = keyword_turl->favicon_url();
     if (favicon_url.is_valid()) {
       mojom_match->icon_url = favicon_url;
@@ -1328,8 +1327,12 @@ SearchboxHandler::SearchboxHandler(
   }
 
   if (web_contents_) {
-    PermissionPromptObserver::CreateForWebContents(web_contents_);
-    PermissionPromptObserver::FromWebContents(web_contents_)->AddObserver(this);
+    permissions::PermissionPromptObserver::CreateForWebContents(web_contents_);
+    permissions::PermissionPromptObserver::FromWebContents(web_contents_)
+        ->AddObserver(this);
+    speech::SpeechAudioLevelObserver::CreateForWebContents(web_contents_);
+    speech::SpeechAudioLevelObserver::FromWebContents(web_contents_)
+        ->AddObserver(this);
   }
 
   if (profile_ && profile_->GetPrefs()) {
@@ -1351,9 +1354,13 @@ SearchboxHandler::SearchboxHandler(
 SearchboxHandler::~SearchboxHandler() {
   controller_ = nullptr;
   if (web_contents_) {
-    if (auto* observer =
-            PermissionPromptObserver::FromWebContents(web_contents_)) {
+    if (auto* observer = permissions::PermissionPromptObserver::FromWebContents(
+            web_contents_)) {
       observer->RemoveObserver(this);
+    }
+    if (auto* speech_observer =
+            speech::SpeechAudioLevelObserver::FromWebContents(web_contents_)) {
+      speech_observer->RemoveObserver(this);
     }
   }
   template_url_service_observation_.Reset();
@@ -1640,12 +1647,17 @@ void SearchboxHandler::OpenMatch(
     base::TimeTicks match_selection_timestamp,
     const searchbox::AutocompleteSnapshot& snapshot) {
 #if BUILDFLAG(ENABLE_EXTENSIONS)
-  if (base::FeatureList::IsEnabled(
+  const bool is_executing_action =
+      (selection.state == OmniboxPopupSelection::LineState::kNormal &&
+       match.takeover_action) ||
+      selection.IsAction();
+  if (!is_executing_action &&
+      base::FeatureList::IsEnabled(
           extensions_features::kSearchEngineExplicitChoiceDialog) &&
-      AutocompleteMatch::IsSearchType(match.type) && !match.keyword.empty() &&
+      AutocompleteMatch::IsSearchType(match.type) &&
       match.destination_url.is_valid() &&
       client()->ShowConfirmationDialogIfDefaultSearchExtensionControlled(
-          match.destination_url,
+          match,
           base::BindOnce(&SearchboxHandler::OnDefaultSearchExtensionDialogDone,
                          weak_ptr_factory_.GetWeakPtr(), selection, match,
                          disposition, match_selection_timestamp))) {
@@ -1712,15 +1724,22 @@ void SearchboxHandler::OpenAutocompleteMatch(
   const AutocompleteMatch* match = nullptr;
   // Non-null only when the match was activated from a stale result; the
   // `edit_model()` path below distinguishes this from the live result case.
-  const searchbox::AutocompleteSnapshot* snapshot = nullptr;
+  // Retained by ref-count so mutations to `autocomplete_result_snapshots_`
+  // (e.g. from `OnResultChanged()` during `OpenSelection()` or `OpenMatch()`)
+  // cannot invalidate or destroy the snapshot while it is in use, without
+  // copying it.
+  AutocompleteSnapshotRef snapshot;
   switch (status) {
     case MatchActivationStatus::kLiveResultMatch:
       match = &ac_result.match_at(line);
       break;
-    case MatchActivationStatus::kSnapshotMatch:
-      snapshot = GetSnapshot(result_sequence_id);
-      match = &snapshot->result.match_at(line);
+    case MatchActivationStatus::kSnapshotMatch: {
+      auto it = autocomplete_result_snapshots_.find(result_sequence_id);
+      CHECK(it != autocomplete_result_snapshots_.end());
+      snapshot = it->second;
+      match = &snapshot->data.result.match_at(line);
       break;
+    }
     case MatchActivationStatus::kSnapshotNotFoundOrEvicted:
     case MatchActivationStatus::kUrlMismatch:
     case MatchActivationStatus::kIndexOutOfBounds:
@@ -1731,14 +1750,14 @@ void SearchboxHandler::OpenAutocompleteMatch(
           omnibox::kWebUISearchboxWithoutModelController)) {
     // Open the match against the input and result it was activated from.
     if (snapshot) {
-      OpenMatch(selection, *match, disposition, timestamp, *snapshot);
+      OpenMatch(selection, *match, disposition, timestamp, snapshot->data);
     } else {
       OpenMatch(selection, *match, disposition, timestamp,
                 searchbox::MakeAutocompleteSnapshot(autocomplete_controller()));
     }
   } else {
     edit_model()->OpenSelection(selection, timestamp, disposition, via_keyboard,
-                                snapshot);
+                                snapshot ? &snapshot->data : nullptr);
   }
 }
 
@@ -1801,6 +1820,16 @@ void SearchboxHandler::SetPopupSelection(
     if (popup_selection.IsNonMatchSelection() ||
         popup_selection.IsControlPresentOnMatch(result)) {
       edit_model()->SetPopupSelection(popup_selection, false, false, false);
+    } else if (!result.empty() &&
+               popup_selection.line == OmniboxPopupSelection::kNoMatch &&
+               popup_selection.state ==
+                   OmniboxPopupSelection::LineState::kNormal) {
+      // The WebUI moved its selection off the matches (e.g. to the "+" button)
+      // and shows only the typed text, so drop the temporary text and inline
+      // autocompletion too, or blurring would keep them as the draft. Empty
+      // results also reset the WebUI's selection but keep the inline
+      // autocompletion, hence `!result.empty()`.
+      edit_model()->ClearPopupSelection();
     }
   }
 }
@@ -1935,13 +1964,17 @@ void SearchboxHandler::OnNavigationLikely(
   if (auto* search_prefetch_service =
           SearchPrefetchServiceFactory::GetForProfile(profile_)) {
     search_prefetch_service->OnNavigationLikely(
-        line, *match, navigation_predictor, web_contents_);
+        line, *match, navigation_predictor,
+        /*initiator_web_contents=*/web_contents_.get(),
+        /*target_web_contents=*/nullptr);
   }
 
   if (SearchPreloadService* search_preload_service =
           SearchPreloadServiceFactory::GetForProfile(profile_)) {
     search_preload_service->OnNavigationLikely(
-        line, *match, navigation_predictor, web_contents_);
+        line, *match, navigation_predictor,
+        /*initiator_web_contents=*/web_contents_.get(),
+        /*target_web_contents=*/nullptr);
   }
 }
 
@@ -2079,8 +2112,11 @@ void SearchboxHandler::OnResultChanged(AutocompleteController* controller,
   }
 
   const auto& result = autocomplete_controller()->result();
-  autocomplete_result_snapshots_[result.sequence_id()] =
-      searchbox::MakeAutocompleteSnapshot(autocomplete_controller());
+  autocomplete_result_snapshots_[result.sequence_id()] = base::MakeRefCounted<
+      base::RefCountedData<searchbox::AutocompleteSnapshot>>(
+      std::in_place, autocomplete_controller()->input(),
+      result.CopyForSnapshot());
+
   const size_t max_snapshots = static_cast<size_t>(
       std::max(0, omnibox::kWebUIOmniboxFullPopupSnapshotCacheSize.Get()));
   while (autocomplete_result_snapshots_.size() > max_snapshots) {
@@ -2114,13 +2150,17 @@ void SearchboxHandler::OnResultChanged(AutocompleteController* controller,
       if (SearchPrefetchService* search_prefetch_service =
               SearchPrefetchServiceFactory::GetForProfile(profile_)) {
         search_prefetch_service->OnResultChanged(
-            web_contents_, autocomplete_controller()->result());
+            /*initiator_web_contents=*/web_contents_.get(),
+            /*target_web_contents=*/nullptr,
+            autocomplete_controller()->result());
       }
 
       if (SearchPreloadService* search_preload_service =
               SearchPreloadServiceFactory::GetForProfile(profile_)) {
         search_preload_service->OnAutocompleteResultChanged(
-            web_contents_, autocomplete_controller()->result());
+            /*initiator_web_contents=*/web_contents_.get(),
+            /*target_web_contents=*/nullptr,
+            autocomplete_controller()->result());
       }
     }
   }
@@ -2130,6 +2170,9 @@ void SearchboxHandler::OnControllerDestroying(
     AutocompleteController* controller) {
   if (autocomplete_controller_observation_.IsObservingSource(controller)) {
     autocomplete_controller_observation_.Reset();
+    // Snapshots store AutocompleteMatch::provider raw_ptrs owned by the
+    // controller; clear them before the controller destroys its providers.
+    autocomplete_result_snapshots_.clear();
   }
 }
 
@@ -2144,11 +2187,19 @@ void SearchboxHandler::OnPermissionPromptChanged(bool is_showing,
                              height > 0 ? height + kPromptHeightBuffer : 0);
   }
 
-  page_->OnPermissionPromptChanged(is_showing, size_with_buffer);
+  if (page_) {
+    page_->OnPermissionPromptChanged(is_showing, size_with_buffer);
+  }
 
   if (omnibox_delegate_) {
     omnibox_delegate_->OnEmbeddedPermissionDialogChanged(is_showing,
                                                          size_with_buffer);
+  }
+}
+
+void SearchboxHandler::OnSpeechAudioLevelChanged(float level) {
+  if (page_) {
+    page_->OnSpeechAudioLevelChanged(level);
   }
 }
 
@@ -2177,7 +2228,7 @@ const AutocompleteMatch* SearchboxHandler::GetMatchWithUrl(
   // result).
   if (auto it = autocomplete_result_snapshots_.find(result_sequence_id);
       it != autocomplete_result_snapshots_.end()) {
-    const auto& snapshot = it->second;
+    const auto& snapshot = it->second->data;
     if (index < snapshot.result.size()) {
       const AutocompleteMatch& match = snapshot.result.match_at(index);
       if (match.destination_url == url) {
@@ -2215,7 +2266,7 @@ SearchboxHandler::GetMatchActivationStatus(uint32_t result_sequence_id,
   if (it == autocomplete_result_snapshots_.end()) {
     return MatchActivationStatus::kSnapshotNotFoundOrEvicted;
   }
-  const AutocompleteResult& snapshot_result = it->second.result;
+  const AutocompleteResult& snapshot_result = it->second->data.result;
   if (line >= snapshot_result.size()) {
     return MatchActivationStatus::kIndexOutOfBounds;
   }
@@ -2240,7 +2291,7 @@ const searchbox::AutocompleteSnapshot* SearchboxHandler::GetSnapshot(
     uint32_t result_sequence_id) const {
   if (auto it = autocomplete_result_snapshots_.find(result_sequence_id);
       it != autocomplete_result_snapshots_.end()) {
-    return &it->second;
+    return &it->second->data;
   }
   return nullptr;
 }
@@ -2316,9 +2367,7 @@ void SearchboxHandler::OnDefaultSearchExtensionDialogDone(
     base::TimeTicks match_selection_timestamp,
     OmniboxClient::ExtensionControlledDialogResult dialog_result) {
   if (dialog_result ==
-          OmniboxClient::ExtensionControlledDialogResult::kAccept ||
-      dialog_result ==
-          OmniboxClient::ExtensionControlledDialogResult::kNoDialogShown) {
+      OmniboxClient::ExtensionControlledDialogResult::kAccept) {
     OpenMatch(selection, match, disposition, match_selection_timestamp,
               searchbox::MakeAutocompleteSnapshot(autocomplete_controller()));
   } else if (dialog_result ==

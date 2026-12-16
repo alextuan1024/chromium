@@ -268,17 +268,17 @@ bool HasPriceDropOnTab(TabResumptionConfig* config) {
 
   CGFloat faviconSize;
   CGFloat faviconCornerRadius;
-  CGFloat faviconBackgoundSize;
+  CGFloat faviconBackgroundSize;
   CGFloat faviconBackgroundCornerRadius;
   if (hasContentImage) {
     faviconSize = kCornerFaviconSize;
     faviconCornerRadius = kCornerFaviconCornerRadius;
-    faviconBackgoundSize = kCornerFaviconBackgroundSize;
+    faviconBackgroundSize = kCornerFaviconBackgroundSize;
     faviconBackgroundCornerRadius = kCornerFaviconBackgroundCornerRadius;
   } else {
     faviconSize = kCenterFaviconSize;
     faviconCornerRadius = kCenterFaviconCornerRadius;
-    faviconBackgoundSize = kCenterFaviconBackgroundSize;
+    faviconBackgroundSize = kCenterFaviconBackgroundSize;
     faviconBackgroundCornerRadius = kCenterFaviconBackgroundCornerRadius;
   }
 
@@ -298,9 +298,9 @@ bool HasPriceDropOnTab(TabResumptionConfig* config) {
   faviconImageView.layer.cornerRadius = faviconCornerRadius;
   [NSLayoutConstraint activateConstraints:@[
     [faviconBackgroundView.widthAnchor
-        constraintEqualToConstant:faviconBackgoundSize],
+        constraintEqualToConstant:faviconBackgroundSize],
     [faviconBackgroundView.heightAnchor
-        constraintEqualToConstant:faviconBackgoundSize],
+        constraintEqualToConstant:faviconBackgroundSize],
     [faviconImageView.widthAnchor constraintEqualToConstant:faviconSize],
     [faviconImageView.heightAnchor constraintEqualToConstant:faviconSize],
   ]];
@@ -316,8 +316,8 @@ bool HasPriceDropOnTab(TabResumptionConfig* config) {
         CGSizeMake(kCornerFaviconBackgroundBottomTrailingCornerRadius,
                    kCornerFaviconBackgroundBottomTrailingCornerRadius);
     UIBezierPath* bezierPath = [UIBezierPath
-        bezierPathWithRoundedRect:CGRectMake(0, 0, faviconBackgoundSize,
-                                             faviconBackgoundSize)
+        bezierPathWithRoundedRect:CGRectMake(0, 0, faviconBackgroundSize,
+                                             faviconBackgroundSize)
                 byRoundingCorners:bottomTrail
                       cornerRadii:cornerRadiusSize];
     CAShapeLayer* mask = [CAShapeLayer layer];
@@ -430,23 +430,6 @@ bool HasPriceDropOnTab(TabResumptionConfig* config) {
     ]];
   }
   return containerView;
-}
-
-// Configures and returns the UILabel that contains the session name.
-- (UILabel*)configuredSessionLabel {
-  NSString* sessionString =
-      l10n_util::GetNSStringF(IDS_IOS_TAB_RESUMPTION_TILE_HOST_LABEL,
-                              base::SysNSStringToUTF16(_config.sessionName));
-
-  UILabel* label = [[UILabel alloc] init];
-  label.text = sessionString.uppercaseString;
-  label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
-  label.numberOfLines = 1;
-  label.lineBreakMode = NSLineBreakByTruncatingTail;
-  label.adjustsFontForContentSizeCategory = YES;
-  label.textColor = [UIColor colorNamed:kTextSecondaryColor];
-
-  return label;
 }
 
 // Configures and returns the UILabel that contains the session name.

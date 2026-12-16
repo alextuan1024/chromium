@@ -56,6 +56,7 @@ import org.chromium.base.DeviceInfo;
 import org.chromium.base.Log;
 import org.chromium.base.ObserverList;
 import org.chromium.base.PackageManagerUtils;
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.TraceEvent;
 import org.chromium.base.UnownedUserDataHost;
@@ -452,13 +453,19 @@ public class WindowAndroid
     }
 
     private boolean shouldTrackOcclusionWithTrustedPresentationApi() {
+        if (!mOcclusionTrackingAllowed) {
+            return false;
+        }
+
         AconfigFlaggedApiDelegate delegate = AconfigFlaggedApiDelegate.getInstance();
+        if (delegate == null
+                || !delegate.isStrictOcclusionAvailable()
+                || !UiAndroidFeatureList.sAndroidWindowOcclusion.isEnabled()) {
+            return false;
+        }
+
         String mode = UiAndroidFeatureList.sAndroidWindowOcclusionTrackingMode.getValue();
-        return mOcclusionTrackingAllowed
-                && delegate != null
-                && delegate.isStrictOcclusionAvailable()
-                && UiAndroidFeatureList.sAndroidWindowOcclusion.isEnabled()
-                && ("trusted_presentation_strict_mode".equals(mode) || "auto".equals(mode));
+        return "trusted_presentation_strict_mode".equals(mode) || "auto".equals(mode);
     }
 
     private void maybeTrackOcclusionWithTrustedPresentationApi() {
@@ -1359,6 +1366,27 @@ public class WindowAndroid
                 : KeyboardVisibilityDelegate.getInstance();
     }
 
+    @CalledByNative
+    @VisibleForTesting(otherwise = PRIVATE)
+    boolean isSoftKeyboardVisible(View view) {
+        return getKeyboardDelegate().isKeyboardVisible(view);
+    }
+
+    @CalledByNativeForTesting
+    private void setSoftKeyboardVisibleForTesting(boolean visible) {
+        KeyboardVisibilityDelegate oldDelegate = mKeyboardVisibilityDelegate;
+        // Assign directly instead of calling `setKeyboardDelegate()` to avoid
+        // mutating the process-wide `KeyboardVisibilityDelegate` singleton.
+        mKeyboardVisibilityDelegate =
+                new KeyboardVisibilityDelegate() {
+                    @Override
+                    public boolean isKeyboardVisible(View view) {
+                        return visible;
+                    }
+                };
+        ResettersForTesting.register(() -> mKeyboardVisibilityDelegate = oldDelegate);
+    }
+
     /**
      * @param delegate The delegate to handle keyboard events.
      */
@@ -1446,18 +1474,6 @@ public class WindowAndroid
     @CalledByNative
     private @Nullable Object getContextForNative() {
         return mContextRef.get();
-    }
-
-    /**
-     * Returns the System.identityHashCode of the Context. This is used by native code as a unique
-     * identifier for the Context, particularly for caching mechanisms like ColorProvider.
-     *
-     * @return The identity hash code of the Context, or 0 if the Context is null.
-     */
-    @CalledByNative
-    private long getContextHashId() {
-        Context context = mContextRef.get();
-        return context != null ? System.identityHashCode(context) : 0;
     }
 
     /** Return the decor view, or null. */

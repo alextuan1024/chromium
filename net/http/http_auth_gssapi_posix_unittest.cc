@@ -6,6 +6,7 @@
 
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -16,6 +17,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/native_library.h"
 #include "base/path_service.h"
+#include "base/strings/string_view_util.h"
 #include "base/types/expected.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_auth_challenge_tokenizer.h"
@@ -44,8 +46,11 @@ void EstablishInitialContext(test::MockGSSAPILibrary* library) {
       1,                                   // Locally initiated
       0);                                  // Open
   gss_buffer_desc in_buffer = {0, nullptr};
-  gss_buffer_desc out_buffer = {std::size(kInitialAuthResponse),
-                                const_cast<char*>(kInitialAuthResponse)};
+  // `gss_buffer_desc` is also `#pragma pack(2)` on x86 macOS; keep any lowered
+  // `__DATA,__const` initializer 8-byte aligned so `value` cannot straddle a
+  // page boundary.
+  alignas(8) gss_buffer_desc out_buffer = {
+      std::size(kInitialAuthResponse), const_cast<char*>(kInitialAuthResponse)};
   library->ExpectSecurityContext(
       "Negotiate",
       GSS_S_CONTINUE_NEEDED,
@@ -345,9 +350,10 @@ TEST(HttpAuthGSSAPITest, OidToValue_NIL) {
 }
 
 TEST(HttpAuthGSSAPITest, OidToValue_Known) {
-  gss_OID_desc known = {6, const_cast<char*>("\x2b\x06\01\x05\x06\x03")};
+  PaddedOidDesc known = {
+      .desc = {6, const_cast<char*>("\x2b\x06\01\x05\x06\x03")}};
 
-  auto actual = OidToValue(const_cast<const gss_OID>(&known));
+  auto actual = OidToValue(const_cast<const gss_OID>(&known.desc));
   auto expected = base::JSONReader::Read(R"(
       {
         "oid"   : "GSS_C_NT_ANONYMOUS",
@@ -361,8 +367,9 @@ TEST(HttpAuthGSSAPITest, OidToValue_Known) {
 }
 
 TEST(HttpAuthGSSAPITest, OidToValue_Unknown) {
-  gss_OID_desc unknown = {6, const_cast<char*>("\x2b\x06\01\x05\x06\x05")};
-  auto actual = OidToValue(const_cast<const gss_OID>(&unknown));
+  PaddedOidDesc unknown = {
+      .desc = {6, const_cast<char*>("\x2b\x06\01\x05\x06\x05")}};
+  auto actual = OidToValue(const_cast<const gss_OID>(&unknown.desc));
   auto expected = base::JSONReader::Read(R"(
       {
         "length": 6,
@@ -648,20 +655,24 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   // Before establishing a context, no principal is reported.
   EXPECT_EQ(auth_gssapi.GetTargetPrincipalHost(), kNotReported);
 
-  gss_OID_desc hostbased_service_oid = {
-      10, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x04")};
-  gss_OID_desc hostbased_service_x_oid = {
-      6, const_cast<char*>("\x2b\x06\x01\x05\x06\x02")};
-  gss_OID_desc user_name_oid = {
-      10, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x01")};
-  gss_OID_desc krb5_principal_oid = {
-      10, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x01")};
-  gss_OID_desc unknown_name_oid = {
-      6, const_cast<char*>("\x2b\x06\x01\x05\x06\x05")};
-  gss_OID_desc krb5_mech_oid = {
-      9, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x02")};
-  gss_OID_desc ntlmssp_mech_oid = {
-      10, const_cast<char*>("\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a")};
+  PaddedOidDesc hostbased_service_oid = {
+      .desc = {10,
+               const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x04")}};
+  PaddedOidDesc hostbased_service_x_oid = {
+      .desc = {6, const_cast<char*>("\x2b\x06\x01\x05\x06\x02")}};
+  PaddedOidDesc user_name_oid = {
+      .desc = {10,
+               const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x01")}};
+  PaddedOidDesc krb5_principal_oid = {
+      .desc = {10,
+               const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x01")}};
+  PaddedOidDesc unknown_name_oid = {
+      .desc = {6, const_cast<char*>("\x2b\x06\x01\x05\x06\x05")}};
+  PaddedOidDesc krb5_mech_oid = {
+      .desc = {9, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x02")}};
+  PaddedOidDesc ntlmssp_mech_oid = {
+      .desc = {10,
+               const_cast<char*>("\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a")}};
   gss_OID_desc empty_oid = {0, nullptr};
 
   auto test_context = [&](test::GssContextMockImpl context_info,
@@ -717,12 +728,12 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
 
   // NTLMSSP fallback under SPNEGO (`1.3.6.1.4.1.311.2.2.10`) skips Kerberos
   // principal validation whatever name `display_name()` reports.
-  test_target("HTTP/canonical.example.com", kNotReported, hostbased_service_oid,
-              ntlmssp_mech_oid);
-  test_target("HTTP@canonical.example.com", kNotReported, user_name_oid,
-              ntlmssp_mech_oid);
+  test_target("HTTP/canonical.example.com", kNotReported,
+              hostbased_service_oid.desc, ntlmssp_mech_oid.desc);
+  test_target("HTTP@canonical.example.com", kNotReported, user_name_oid.desc,
+              ntlmssp_mech_oid.desc);
   test_target("HTTP@canonical.example.com", kNotReported, empty_oid,
-              ntlmssp_mech_oid);
+              ntlmssp_mech_oid.desc);
 
   // `inquire_context()`, `display_name()`, or empty-buffer failures on an
   // established non-NTLM context.
@@ -772,32 +783,32 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target(std::string_view("HTTP/canonical.example.com@REALM\0", 33),
               "canonical.example.com");
   test_target("HTTP/canonical.example.com@REALM", "canonical.example.com",
-              empty_oid, krb5_mech_oid);
+              empty_oid, krb5_mech_oid.desc);
 
   // `GSS_C_NT_HOSTBASED_SERVICE` (`HTTP@<host>` and `host@<host>`) names.
   test_target("HTTP@canonical.EXAMPLE.COM", "canonical.example.com",
-              hostbased_service_oid);
+              hostbased_service_oid.desc);
   test_target("http@canonical.example.com:8080", "canonical.example.com",
-              hostbased_service_x_oid);
+              hostbased_service_x_oid.desc);
   test_target("host@canonical.EXAMPLE.COM", "canonical.example.com",
-              hostbased_service_oid);
+              hostbased_service_oid.desc);
   test_target("HOST@canonical.example.com.", "canonical.example.com",
-              hostbased_service_x_oid);
+              hostbased_service_x_oid.desc);
   test_target("HTTP@canonical.example.com", "canonical.example.com",
-              hostbased_service_oid, *CHROME_GSS_SPNEGO_MECH_OID_DESC,
+              hostbased_service_oid.desc, *CHROME_GSS_SPNEGO_MECH_OID_DESC,
               /*open=*/1);
   // While SPNEGO hasn't completed (`!open` and `mech_type` is SPNEGO),
   // `gss-ntlmssp` displays `HTTP/<host>` (with a trailing NUL) under
   // `GSS_C_NT_HOSTBASED_SERVICE`, and `HTTP@<host>` under an empty or
   // unrecognized name type is also returned for validation.
   test_target(std::string_view("HTTP/canonical.example.com\0", 27),
-              "canonical.example.com", hostbased_service_oid);
+              "canonical.example.com", hostbased_service_oid.desc);
   test_target("HTTP@canonical.example.com", "canonical.example.com", empty_oid);
   test_target("host@canonical.example.com", "canonical.example.com", empty_oid);
   test_target("HTTP@canonical.example.com", "canonical.example.com",
-              unknown_name_oid);
+              unknown_name_oid.desc);
   test_target("host@canonical.example.com", "canonical.example.com",
-              unknown_name_oid);
+              unknown_name_oid.desc);
   // Once the context is open, or under `GSS_C_NT_USER_NAME` /
   // `GSS_KRB5_NT_PRINCIPAL_NAME` (even on SPNEGO Round 1), or under a
   // non-SPNEGO mechanism without a hostbased OID, `HTTP@REALM` and `host@REALM`
@@ -807,25 +818,25 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target("host@canonical.example.com", kNonHttpServicePrincipal, empty_oid,
               *CHROME_GSS_SPNEGO_MECH_OID_DESC, /*open=*/1);
   test_target("HTTP@canonical.example.com", kNonHttpServicePrincipal,
-              user_name_oid);
+              user_name_oid.desc);
   test_target("host@canonical.example.com", kNonHttpServicePrincipal,
-              user_name_oid);
+              user_name_oid.desc);
   test_target("HTTP@canonical.example.com", kNonHttpServicePrincipal,
-              krb5_principal_oid);
+              krb5_principal_oid.desc);
   test_target("host@canonical.example.com", kNonHttpServicePrincipal,
-              krb5_principal_oid);
+              krb5_principal_oid.desc);
   test_target("HTTP@canonical.example.com", kNonHttpServicePrincipal, empty_oid,
-              krb5_mech_oid);
+              krb5_mech_oid.desc);
   test_target("HTTP@canonical.example.com", kNonHttpServicePrincipal,
-              user_name_oid, krb5_mech_oid);
+              user_name_oid.desc, krb5_mech_oid.desc);
   test_target("HTTP@canonical.example.com", kNonHttpServicePrincipal,
-              krb5_principal_oid, krb5_mech_oid);
+              krb5_principal_oid.desc, krb5_mech_oid.desc);
   test_target("host@canonical.example.com", kNonHttpServicePrincipal, empty_oid,
-              krb5_mech_oid);
+              krb5_mech_oid.desc);
   test_target("host@canonical.example.com", kNonHttpServicePrincipal,
-              user_name_oid, krb5_mech_oid);
+              user_name_oid.desc, krb5_mech_oid.desc);
   test_target("host@canonical.example.com", kNonHttpServicePrincipal,
-              krb5_principal_oid, krb5_mech_oid);
+              krb5_principal_oid.desc, krb5_mech_oid.desc);
 
   // Canonical IPv4, IPv6 (bracketed, bare, or differing only in ASCII case),
   // and punycode hosts.
@@ -833,7 +844,7 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target("HTTP/[2001:db8::1]:80@REALM", "[2001:db8::1]");
   test_target("HTTP/2001:db8::1@REALM", "[2001:db8::1]");
   test_target("HTTP/2001:DB8::1@REALM", "[2001:db8::1]");
-  test_target("HTTP@2001:db8::1", "[2001:db8::1]", hostbased_service_oid);
+  test_target("HTTP@2001:db8::1", "[2001:db8::1]", hostbased_service_oid.desc);
   test_target("HTTP/xn--bcher-kva.example.com@REALM",
               "xn--bcher-kva.example.com");
 
@@ -849,7 +860,7 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target("HTTP/2001:0DB8:0:0:0:0:0:1@REALM", kUnparsableHost);
   test_target("HTTP/app%2edev.example.com@REALM", kUnparsableHost);
   test_target("HTTP@app%2edev.example.com", kUnparsableHost,
-              hostbased_service_oid);
+              hostbased_service_oid.desc);
   test_target(
       "HTTP/b\xc3\xbc"
       "cher.example.com@REALM",
@@ -857,7 +868,7 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target(
       "HTTP@b\xc3\xbc"
       "cher.example.com",
-      kUnparsableHost, hostbased_service_oid);
+      kUnparsableHost, hostbased_service_oid.desc);
   test_target(
       "HTTP/\xef\xbd\x83"
       "anonical.example.com@REALM",
@@ -870,7 +881,7 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   // Non-HTTP services and UPNs.
   test_target("ldap/canonical.example.com@REALM", kNonHttpServicePrincipal);
   test_target("ldap@canonical.example.com", kNonHttpServicePrincipal,
-              hostbased_service_oid);
+              hostbased_service_oid.desc);
   test_target("user@REALM", kNonHttpServicePrincipal);
   test_target("canonical.example.com", kNonHttpServicePrincipal);
 
@@ -887,10 +898,134 @@ TEST(HttpAuthGSSAPIPOSIXTest, GetTargetPrincipalHost) {
   test_target("HTTP/.@REALM", kUnparsableHost);
   test_target("HTTP/canonical.example.com..@REALM", kUnparsableHost);
   test_target("HTTP/@REALM", kUnparsableHost);
-  test_target("HTTP@", kUnparsableHost, hostbased_service_oid);
+  test_target("HTTP@", kUnparsableHost, hostbased_service_oid.desc);
   test_target("HTTP/canonical.example.com:99999@REALM", kUnparsableHost);
   test_target("HTTP/[not-ipv6]@REALM", kUnparsableHost);
   test_target("HTTP/not:an:ipv6@REALM", kUnparsableHost);
+}
+
+namespace {
+
+class CapturingMockGSSAPILibrary : public test::MockGSSAPILibrary {
+ public:
+  CapturingMockGSSAPILibrary() = default;
+
+  OM_uint32 import_name(OM_uint32* minor_status,
+                        const gss_buffer_t input_name_buffer,
+                        const gss_OID input_name_type,
+                        gss_name_t* output_name) override {
+    if (input_name_buffer) {
+      imported_name_ = std::string(
+          base::as_string_view(test::GssBufferToSpan(*input_name_buffer)));
+    }
+    return test::MockGSSAPILibrary::import_name(minor_status, input_name_buffer,
+                                                input_name_type, output_name);
+  }
+
+  const std::optional<std::string>& imported_name() const {
+    return imported_name_;
+  }
+
+ private:
+  ~CapturingMockGSSAPILibrary() override = default;
+
+  std::optional<std::string> imported_name_;
+};
+
+// Uses the system GSSAPI library's real `gss_import_name` and
+// `gss_display_name` while stubbing `init_sec_context` to avoid KDC traffic.
+class InspectingGSSAPILibrary : public GSSAPISharedLibrary {
+ public:
+  InspectingGSSAPILibrary() : GSSAPISharedLibrary(std::string()) {}
+
+  OM_uint32 init_sec_context(OM_uint32* minor_status,
+                             const gss_cred_id_t /*initiator_cred_handle*/,
+                             gss_ctx_id_t* /*context_handle*/,
+                             const gss_name_t target_name,
+                             const gss_OID /*mech_type*/,
+                             OM_uint32 /*req_flags*/,
+                             OM_uint32 /*time_req*/,
+                             const gss_channel_bindings_t /*chan_bindings*/,
+                             const gss_buffer_t /*input_token*/,
+                             gss_OID* /*actual_mech_type*/,
+                             gss_buffer_t output_token,
+                             OM_uint32* /*ret_flags*/,
+                             OM_uint32* /*time_rec*/) override {
+    gss_buffer_desc name_buf = GSS_C_EMPTY_BUFFER;
+    gss_OID name_type = GSS_C_NO_OID;
+    OM_uint32 disp_minor = 0;
+    OM_uint32 disp_major =
+        display_name(&disp_minor, target_name, &name_buf, &name_type);
+    EXPECT_EQ(static_cast<OM_uint32>(GSS_S_COMPLETE), disp_major);
+    if (disp_major == GSS_S_COMPLETE) {
+      displayed_target_ =
+          std::string(base::as_string_view(test::GssBufferToSpan(name_buf)));
+      OM_uint32 rel_minor = 0;
+      release_buffer(&rel_minor, &name_buf);
+    }
+    if (minor_status) {
+      *minor_status = 0;
+    }
+    CHECK(output_token);
+    output_token->length = 0;
+    output_token->value = nullptr;
+    return GSS_S_COMPLETE;
+  }
+
+  const std::optional<std::string>& displayed_target() const {
+    return displayed_target_;
+  }
+
+ private:
+  ~InspectingGSSAPILibrary() override = default;
+
+  std::optional<std::string> displayed_target_;
+};
+
+}  // namespace
+
+TEST(HttpAuthGSSAPIPOSIXTest, ImportNameOmitsTrailingNul) {
+  constexpr std::string_view kSpn = "HTTP@intranet.corp.example.com";
+  auto mock_library = base::MakeRefCounted<CapturingMockGSSAPILibrary>();
+  mock_library->Init(NetLogWithSource());
+  EstablishInitialContext(mock_library.get());
+
+  HttpAuthGSSAPI auth_gssapi(mock_library, CHROME_GSS_SPNEGO_MECH_OID_DESC);
+  HttpAuthChallengeTokenizer challenge("Negotiate");
+  ASSERT_EQ(HttpAuth::AUTHORIZATION_RESULT_ACCEPT,
+            auth_gssapi.ParseChallenge(&challenge));
+
+  std::string auth_token;
+  EXPECT_EQ(OK, auth_gssapi.GenerateAuthToken(
+                    nullptr, std::string(kSpn), std::string(), &auth_token,
+                    NetLogWithSource::Make(NetLogSourceType::NONE),
+                    base::BindOnce(&UnexpectedCallback)));
+
+  ASSERT_TRUE(mock_library->imported_name().has_value());
+  EXPECT_EQ(kSpn, *mock_library->imported_name());
+}
+
+TEST(HttpAuthGSSAPIPOSIXTest, SystemGSSImportNamePreservesHostSuffix) {
+  constexpr std::string_view kSpn = "HTTP@intranet.corp.example.com";
+  auto inspecting_lib = base::MakeRefCounted<InspectingGSSAPILibrary>();
+  ASSERT_TRUE(
+      inspecting_lib->Init(NetLogWithSource::Make(NetLogSourceType::NONE)));
+
+  HttpAuthGSSAPI auth_gssapi(inspecting_lib, CHROME_GSS_SPNEGO_MECH_OID_DESC);
+  HttpAuthChallengeTokenizer challenge("Negotiate");
+  ASSERT_EQ(HttpAuth::AUTHORIZATION_RESULT_ACCEPT,
+            auth_gssapi.ParseChallenge(&challenge));
+
+  std::string auth_token;
+  EXPECT_EQ(OK, auth_gssapi.GenerateAuthToken(
+                    nullptr, std::string(kSpn), std::string(), &auth_token,
+                    NetLogWithSource::Make(NetLogSourceType::NONE),
+                    base::BindOnce(&UnexpectedCallback)));
+
+  // Mechglue display names (such as macOS GSS.framework) must not end in
+  // U+0000 so plugins like AppSSOReplacePlugin_macOS can match host suffixes.
+  ASSERT_TRUE(inspecting_lib->displayed_target().has_value());
+  EXPECT_EQ(kSpn, *inspecting_lib->displayed_target());
 }
 
 }  // namespace net

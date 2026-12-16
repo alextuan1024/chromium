@@ -8,7 +8,6 @@ import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.FIELD_BOUNDS;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.IS_FULLSCREEN;
-import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.IS_UNSTRUCTURED_FIELD;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.KEYBOARD_EXTENSION_STATE;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.KeyboardExtensionState.EXTENDING_KEYBOARD;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.KeyboardExtensionState.FLOATING_BAR;
@@ -53,14 +52,12 @@ import org.chromium.chrome.browser.autofill.autofill_ai.AutofillAiSourceAttribut
 import org.chromium.chrome.browser.autofill.settings.SettingsNavigationHelper;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.compositor.CompositorViewHolder;
-import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
 import org.chromium.chrome.browser.fullscreen.FullscreenOptions;
 import org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.KeyboardExtensionState;
 import org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.StateProperty;
 import org.chromium.chrome.browser.keyboard_accessory.bar_component.KeyboardAccessoryCoordinator;
-import org.chromium.chrome.browser.keyboard_accessory.bar_component.KeyboardAccessoryIphUtils;
 import org.chromium.chrome.browser.keyboard_accessory.bar_component.KeyboardAccessoryStyle;
 import org.chromium.chrome.browser.keyboard_accessory.bar_component.KeyboardAccessoryStyle.NotchPosition;
 import org.chromium.chrome.browser.keyboard_accessory.data.KeyboardAccessoryData;
@@ -71,7 +68,6 @@ import org.chromium.chrome.browser.keyboard_accessory.sheet_tabs.AccessorySheetT
 import org.chromium.chrome.browser.keyboard_accessory.sheet_tabs.AddressAccessorySheetCoordinator;
 import org.chromium.chrome.browser.keyboard_accessory.sheet_tabs.CreditCardAccessorySheetCoordinator;
 import org.chromium.chrome.browser.keyboard_accessory.sheet_tabs.PasswordAccessorySheetCoordinator;
-import org.chromium.chrome.browser.keyboard_accessory.utils.ManualFillingMetricsRecorder;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabHidingType;
@@ -96,7 +92,6 @@ import org.chromium.components.browser_ui.widget.ActionConfirmationDialog.Dialog
 import org.chromium.components.browser_ui.widget.ActionConfirmationDialog.DialogHandle;
 import org.chromium.components.browser_ui.widget.StrictButtonPressController.ButtonClickResult;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
-import org.chromium.components.feature_engagement.FeatureConstants;
 import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContentsAccessibility;
@@ -154,6 +149,9 @@ class ManualFillingMediator
     private @MonotonicNonNull KeyboardAccessoryCoordinator mKeyboardAccessory;
     private @MonotonicNonNull AccessorySheetCoordinator mAccessorySheet;
     private boolean mWaitingForFetch;
+    // Monotonic counter incremented on each state transition so an ongoing transition can abort if
+    // a re-entrant transition starts while data or observers update.
+    private int mTransitionId;
     private @Nullable ChromeActivity mActivity; // Used to control the keyboard.
     private @MonotonicNonNull TabModelSelectorTabModelObserver mTabModelObserver;
     private @MonotonicNonNull BottomSheetController mBottomSheetController;
@@ -259,7 +257,6 @@ class ManualFillingMediator
         mActivity = (ChromeActivity) assertNonNull(windowAndroid.getActivity().get());
         mWindowAndroid = windowAndroid;
         mKeyboardAccessory = keyboardAccessory;
-        mKeyboardAccessory.setAtMemoryCallback(this::onAtMemoryClicked);
         mBottomSheetController = sheetController;
         mIsContextualSearchOpened = isContextualSearchOpened;
         mSoftKeyboardDelegate = keyboardDelegate;
@@ -513,12 +510,8 @@ class ManualFillingMediator
         hideSoftKeyboard();
     }
 
-    void show(
-            boolean waitForKeyboard,
-            boolean shouldShowOnLargeFormFactor,
-            boolean isUnstructuredField) {
+    void show(boolean waitForKeyboard, boolean shouldShowOnLargeFormFactor) {
         mModel.set(SHOULD_SHOW_ON_LARGE_FORM_FACTOR, shouldShowOnLargeFormFactor);
-        mModel.set(IS_UNSTRUCTURED_FIELD, isUnstructuredField);
         showWithKeyboardExtensionState(waitForKeyboard);
     }
 
@@ -562,42 +555,6 @@ class ManualFillingMediator
         // Autofill suggestions are invalidated on rotation. Dismissing all filling UI forces
         // the user to interact with the field they want to edit. This refreshes Autofill.
         hideSoftKeyboard();
-    }
-
-    private void onAtMemoryClicked() {
-        assert isInitialized();
-        WebContents webContents = mActivity.getCurrentWebContents();
-        if (webContents != null && !webContents.isDestroyed()) {
-            ManualFillingMetricsRecorder.recordActionSelected(
-                    AccessoryAction.SHOW_AT_MEMORY_BOTTOMSHEET);
-            Profile profile = Profile.fromWebContents(webContents);
-            if (profile != null) {
-                KeyboardAccessoryIphUtils.emitFillingEvent(
-                        TrackerFactory.getTrackerForProfile(profile),
-                        FeatureConstants.KEYBOARD_ACCESSORY_AT_MEMORY_FEATURE);
-            }
-            ManualFillingComponentBridge.onOptionSelectedForWebContents(
-                    webContents, AccessoryAction.SHOW_AT_MEMORY_BOTTOMSHEET);
-        }
-    }
-
-    private void updateAtMemoryEnablement() {
-        assert isInitialized();
-        WebContents webContents = mActivity.getCurrentWebContents();
-        boolean enabled = false;
-        if (webContents != null && !webContents.isDestroyed()) {
-            enabled = ManualFillingComponentBridge.isAtMemoryEnabled(webContents);
-            if (!enabled) {
-                // Hide the AtMemory bottom sheet if not enabled.
-                ManualFillingComponentBridge.hideAtMemoryBottomSheet(webContents);
-            }
-        }
-        mKeyboardAccessory.setAtMemoryEnabled(enabled);
-        // If AtMemory becomes disabled while focused on a contenteditable or textarea
-        // element, hide the accessory to avoid displaying an empty bar.
-        if (mModel.get(IS_UNSTRUCTURED_FIELD) && !enabled) {
-            hide();
-        }
     }
 
     void resume() {
@@ -670,11 +627,6 @@ class ManualFillingMediator
             // Do nothing. SHOULD_SHOW_ON_LARGE_FORM_FACTOR is used with
             // KEYBOARD_EXTENSION_STATE.
             return;
-        } else if (property == IS_UNSTRUCTURED_FIELD) {
-            // Unstructured field state dictates whether fallback tabs should be hidden on the
-            // bar.
-            refreshTabs();
-            return;
         } else if (property == FIELD_BOUNDS) {
             // For password fields, the accessory is shown before the FIELD_BOUNDS property is set.
             // Re-triggering the style and space update here ensures that FIELD_BOUNDS are used to
@@ -693,15 +645,23 @@ class ManualFillingMediator
 
     /**
      * If preconditions for a state are met, enforce the state's properties and trigger its effects.
+     *
      * @param extensionState The {@link KeyboardExtensionState} to transition into.
      */
     private void transitionIntoState(@KeyboardExtensionState int extensionState) {
         if (!meetsStatePreconditions(extensionState)) return;
-        TraceEvent.begin("ManualFillingMediator#transitionIntoState");
-        updateStyleAndControlSpaceForState(extensionState);
-        enforceStateProperties(extensionState); // Triggers a relayout. Call after changing insets.
-        updateKeyboard(extensionState);
-        TraceEvent.end("ManualFillingMediator#transitionIntoState");
+        final int transitionId = ++mTransitionId;
+        try (TraceEvent unused = TraceEvent.scoped("ManualFillingMediator#transitionIntoState")) {
+            updateStyleAndControlSpaceForState(extensionState);
+            // Updating the bottom inset synchronously notifies viewport inset observers, which can
+            // trigger a re-entrant state transition (e.g. to HIDDEN). Abort if another transition
+            // has started so stale view/keyboard side effects aren't applied.
+            if (mTransitionId != transitionId) return;
+            // Triggers a relayout. Call after changing insets.
+            enforceStateProperties(extensionState, transitionId);
+            if (mTransitionId != transitionId) return;
+            updateKeyboard(extensionState);
+        }
     }
 
     /**
@@ -717,7 +677,6 @@ class ManualFillingMediator
                     mModel.set(KEYBOARD_EXTENSION_STATE, EXTENDING_KEYBOARD);
                     return false;
                 }
-                if (!mModel.get(SHOULD_EXTEND_KEYBOARD)) return true;
             // Intentional fallthrough.
             case EXTENDING_KEYBOARD:
                 if (!canExtendKeyboard() || mModel.get(SUPPRESSED_BY_BOTTOM_SHEET)) {
@@ -792,35 +751,43 @@ class ManualFillingMediator
                         ChromeFeatureList.AUTOFILL_ANDROID_KEYBOARD_ACCESSORY_DYNAMIC_POSITIONING);
     }
 
-    private void enforceStateProperties(@KeyboardExtensionState int extensionState) {
-        TraceEvent.begin("ManualFillingMediator#enforceStateProperties");
-        assert isInitialized();
-        if (requiresVisibleBar(extensionState)) {
-            mKeyboardAccessory.setHasStickyLastItem(shouldHaveStickyLastItem());
-            mKeyboardAccessory.setAnimateSuggestionsFromTop(shouldAnimateSuggestionsFromTop());
-            mKeyboardAccessory.show();
-        } else {
-            mKeyboardAccessory.dismiss();
-        }
-        if (requiresVisibleSheet(extensionState)) {
-            mAccessorySheet.show();
-            // TODO(crbug.com/40581202): Enable animation that works with sheet (if possible).
-            mKeyboardAccessory.skipClosingAnimationOnce();
-        } else if (requiresHiddenSheet(extensionState)) {
-            mKeyboardAccessory.closeActiveTab();
-            mAccessorySheet.hide();
-            // The compositor should relayout the view when the sheet is hidden. This is necessary
-            // to trigger events that rely on the relayout (like toggling the overview button):
-            var compositorViewHolder = mActivity.getCompositorViewHolderSupplier().get();
-            if (compositorViewHolder != null) {
-                // The CompositorViewHolder is null when the activity is in the process of being
-                // destroyed which also renders relayouting pointless.
-                ViewUtils.requestLayout(
-                        compositorViewHolder, "ManualFillingMediator.enforceStateProperties");
+    private void enforceStateProperties(
+            @KeyboardExtensionState int extensionState, int transitionId) {
+        try (TraceEvent unused =
+                TraceEvent.scoped("ManualFillingMediator#enforceStateProperties")) {
+            assert isInitialized();
+            if (requiresVisibleBar(extensionState)) {
+                mKeyboardAccessory.setHasStickyLastItem(shouldHaveStickyLastItem());
+                mKeyboardAccessory.setAnimateSuggestionsFromTop(shouldAnimateSuggestionsFromTop());
+                mKeyboardAccessory.show();
+            } else {
+                mKeyboardAccessory.dismiss();
             }
-            trySetA11yFocusOnWebContents();
+            // Bar visibility updates synchronously notify observers; abort if a newer transition
+            // started so we don't apply stale sheet updates.
+            if (mTransitionId != transitionId) return;
+            if (requiresVisibleSheet(extensionState)) {
+                mAccessorySheet.show();
+                if (mTransitionId != transitionId) return;
+                // TODO(crbug.com/40581202): Enable animation that works with sheet (if possible).
+                mKeyboardAccessory.skipClosingAnimationOnce();
+            } else if (requiresHiddenSheet(extensionState)) {
+                mKeyboardAccessory.closeActiveTab();
+                mAccessorySheet.hide();
+                if (mTransitionId != transitionId) return;
+                // The compositor should relayout the view when the sheet is hidden. This is
+                // necessary to trigger events that rely on the relayout (like toggling the overview
+                // button):
+                var compositorViewHolder = mActivity.getCompositorViewHolderSupplier().get();
+                if (compositorViewHolder != null) {
+                    // The CompositorViewHolder is null when the activity is in the process of being
+                    // destroyed which also renders relayouting pointless.
+                    ViewUtils.requestLayout(
+                            compositorViewHolder, "ManualFillingMediator.enforceStateProperties");
+                }
+                trySetA11yFocusOnWebContents();
+            }
         }
-        TraceEvent.end("ManualFillingMediator#enforceStateProperties");
     }
 
     private void updateKeyboard(@KeyboardExtensionState int extensionState) {
@@ -1417,13 +1384,7 @@ class ManualFillingMediator
         TraceEvent.begin("ManualFillingMediator#refreshTabs");
         ManualFillingState state = mStateCache.getStateFor(mActivity.getCurrentWebContents());
         state.notifyObservers();
-        updateAtMemoryEnablement();
-        // For unstructured fields (e.g., contenteditable and textarea), provide empty tabs so that
-        // only the AtMemory button is displayed without clearing cached tabs in ManualFillingState.
-        KeyboardAccessoryData.Tab[] tabs =
-                mModel.get(IS_UNSTRUCTURED_FIELD)
-                        ? new KeyboardAccessoryData.Tab[0]
-                        : state.getTabs();
+        KeyboardAccessoryData.Tab[] tabs = state.getTabs();
         mAccessorySheet.setTabs(tabs); // Set the sheet tabs first to invalidate the tabs properly.
         mKeyboardAccessory.setTabs(tabs);
         state.requestRecentSheets();

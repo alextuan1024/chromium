@@ -11,9 +11,14 @@
 #include "build/build_config.h"
 #include "build/chromecast_buildflags.h"
 #include "partition_alloc/buildflags.h"
+#include "partition_alloc/partition_alloc_base/time/time.h"
 #include "partition_alloc/partition_alloc_constants.h"
-#include "partition_alloc/partition_root.h"
 #include "partition_alloc/shim/allocator_shim_dispatch_to_noop_on_free.h"
+
+#if BUILDFLAG(IS_ANDROID) && !defined(ARCH_CPU_32_BITS)
+#include "base/byte_size.h"
+#include "base/system/sys_info.h"
+#endif
 
 namespace base::features {
 
@@ -147,16 +152,14 @@ constinit const FeatureParam<std::string>
             "amsc": {
               "branch-capacity-in-bytes": 524288,
               "enable-quarantine": true,
-              "enable-zapping": true,
               "leak-on-destruction": false
             }
           },
           "browser": {
             "main": {
-              "branch-capacity-in-bytes": 2147483647,
+              "activate-lazily": true,
               "enable-quarantine": true,
               "enable-task-controlled-purge": true,
-              "enable-zapping": true,
               "leak-on-destruction": false,
               "pause-in-between-tasks": true
             }
@@ -300,19 +303,10 @@ constinit const FeatureParam<BucketDistributionMode>
 #endif  // BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_32_BITS)
         &kPartitionAllocBucketDistributionOption};
 
-BASE_FEATURE(kPartitionAllocMemoryReclaimer, FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE_PARAM(TimeDelta,
-                   kPartitionAllocMemoryReclaimerInterval,
-                   &kPartitionAllocMemoryReclaimer,
-                   "interval",
-                   TimeDelta()  // Defaults to zero.
-);
-
 // Whether the periodic memory reclaim interval adapts to how much memory is
 // actually reclaimable, instead of running at a fixed cadence: back off while
 // there is little to decommit, so that idle processes wake up less often, and
-// ramp back up once there is a lot. Only consulted when
-// `kPartitionAllocMemoryReclaimerInterval` does not pin the interval.
+// ramp back up once there is a lot.
 BASE_FEATURE(kPartitionAllocAdaptiveMemoryReclaimInterval,
              FEATURE_DISABLED_BY_DEFAULT);
 // Bounds of the back-off. The interval starts at `default_interval` and stays
@@ -339,38 +333,6 @@ BASE_FEATURE_PARAM(int,
                    kPartitionAllocAdaptiveMemoryReclaimMinDecommittableBytes,
                    &kPartitionAllocAdaptiveMemoryReclaimInterval,
                    100 * 1024);
-
-// Configures whether we set a lower limit for renderers that do not have a main
-// frame, similar to the limit that is already done for backgrounded renderers.
-BASE_FEATURE(kLowerPAMemoryLimitForNonMainRenderers,
-             FEATURE_DISABLED_BY_DEFAULT);
-
-// Whether to straighten free lists for larger slot spans in PurgeMemory() ->
-// ... -> PartitionPurgeSlotSpan().
-BASE_FEATURE(kPartitionAllocStraightenLargerSlotSpanFreeLists,
-             FEATURE_ENABLED_BY_DEFAULT);
-const FeatureParam<partition_alloc::StraightenLargerSlotSpanFreeListsMode>::
-    Option kPartitionAllocStraightenLargerSlotSpanFreeListsModeOption[] = {
-        {partition_alloc::StraightenLargerSlotSpanFreeListsMode::
-             kOnlyWhenUnprovisioning,
-         "only-when-unprovisioning"},
-        {partition_alloc::StraightenLargerSlotSpanFreeListsMode::kAlways,
-         "always"},
-};
-// Note: Do not use the prepared macro as of no need for a local cache.
-constinit const FeatureParam<
-    partition_alloc::StraightenLargerSlotSpanFreeListsMode>
-    kPartitionAllocStraightenLargerSlotSpanFreeListsMode = {
-        &kPartitionAllocStraightenLargerSlotSpanFreeLists,
-        "mode",
-        partition_alloc::StraightenLargerSlotSpanFreeListsMode::
-            kOnlyWhenUnprovisioning,
-        &kPartitionAllocStraightenLargerSlotSpanFreeListsModeOption,
-};
-
-// Whether to sort free lists for smaller slot spans in PurgeMemory().
-BASE_FEATURE(kPartitionAllocSortSmallerSlotSpanFreeLists,
-             FEATURE_ENABLED_BY_DEFAULT);
 
 // Whether to sort the active slot spans in PurgeMemory().
 BASE_FEATURE(kPartitionAllocSortActiveSlotSpans, FEATURE_DISABLED_BY_DEFAULT);
@@ -416,7 +378,30 @@ BASE_FEATURE_PARAM(int,
                    kPartitionAllocBackgroundEmptySlotSpanRingSize,
                    &kPartitionAllocAdjustSizeWhenInForeground,
                    "background-ring-size",
+// Keep Android at kSmall (16) to match its disabled default without changing
+// the kMedium (128) default already shipped on Mac and Windows.
+#if BUILDFLAG(IS_ANDROID)
+                   partition_alloc::internal::SlotSpanRingMaxSize::kSmall);
+#else
                    partition_alloc::internal::SlotSpanRingMaxSize::kMedium);
+#endif
+
+bool ShouldAdjustPartitionAllocSizeWhenInForeground() {
+#if BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_32_BITS)
+  return false;
+#else
+#if BUILDFLAG(IS_ANDROID)
+  // Restrict the RAM gate to Android so we don't change shipped desktop
+  // defaults (Mac/Win enable the feature without a RAM check). Check RAM
+  // before the feature flag so <8GB devices are not enrolled in Finch trials;
+  // 6.5 GiB accounts for OS/driver carveouts and matches base::SysInfo.
+  if (SysInfo::AmountOfTotalPhysicalMemory() < GiB(6.5)) {
+    return false;
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+  return FeatureList::IsEnabled(kPartitionAllocAdjustSizeWhenInForeground);
+#endif  // BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_32_BITS)
+}
 
 #if PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
 BASE_FEATURE(kPartitionAllocUsePriorityInheritanceLocks,
@@ -424,5 +409,11 @@ BASE_FEATURE(kPartitionAllocUsePriorityInheritanceLocks,
 #endif  // PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
 
 BASE_FEATURE(kPartitionAllocMemoryPressureMonitor, FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kPartitionAllocDumpOnHighBrpRefCount, FEATURE_ENABLED_BY_DEFAULT);
+
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kPartitionAllocAndroidFastTls, FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace base::features

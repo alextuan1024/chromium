@@ -30,6 +30,7 @@
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_mutator.h"
 #include "crypto/sign.h"
+#include "google_apis/gaia/gaia_id.h"
 #include "google_apis/gaia/oauth2_access_token_manager.h"
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
@@ -191,14 +192,22 @@ class IdentityManager : public KeyedService,
   void RemoveObserver(Observer* observer);
 
 #if BUILDFLAG(IS_IOS)
-  // Whether a batch of primary account changes is in progress. See
+  // Returns whether a batch of primary account changes is in progress.
+  // Note: Primary account change batching is intended to be used for account
+  // switching only (a sign-out followed by a sign-in to a different account),
+  // and metrics recording relies on this assumption.
+  // See `StartBatchOfPrimaryAccountChanges()` and
   // `OnEndBatchOfPrimaryAccountChanges()`.
   bool IsBatchOfPrimaryAccountChangesInProgress() const;
 
-  // Starts a batch of primary account changes (e.g. when switching from one
-  // primary account to another). `OnEndBatchOfPrimaryAccountChanges()` is not
-  // sent on `OnPrimaryAccountChanged()` while the batch is running, and is sent
-  // when the returned `ScopedClosureRunner` is destructed.
+  // Starts a batch of primary account changes.
+  // `OnEndBatchOfPrimaryAccountChanges()` is not sent on
+  // `OnPrimaryAccountChanged()` while the batch is running, and is sent when
+  // the returned `ScopedClosureRunner` is destructed.
+  // Note: This method is intended to be used for account switching only (a
+  // sign-out followed by a sign-in to a different account). Metrics recording
+  // relies on this assumption, so do not use it for other purposes without
+  // updating metrics recording (e.g. by passing a batching reason).
   // See `OnEndBatchOfPrimaryAccountChanges()`.
   base::ScopedClosureRunner StartBatchOfPrimaryAccountChanges();
 #endif  // BUILDFLAG(IS_IOS)
@@ -362,8 +371,8 @@ class IdentityManager : public KeyedService,
 
   // Returns extended information for account identified by |account_info|, or
   // an empty AccountInfo if the account is not found.
-  // Note: these functions return an empty AccountInfo if no refresh token is
-  // available for the account (in particular before tokens are loaded).
+  // Note: these functions don't require a refresh token to be available for the
+  // account, so they can be used before tokens are loaded.
   AccountInfo FindExtendedAccountInfo(
       const CoreAccountInfo& account_info) const;
   // The same as `FindExtendedAccountInfo()` but finds an account by account ID.
@@ -417,6 +426,11 @@ class IdentityManager : public KeyedService,
   // the order provided by the system (usually the order in which the accounts
   // were added).
   [[nodiscard]] std::vector<AccountInfo> GetAccountsOnDevice() const;
+
+  // Returns the `AccountInfo` for `gaia_id` from `GetAccountsOnDevice()`, or
+  // `std::nullopt` if not found.
+  [[nodiscard]] std::optional<AccountInfo> FindAccountInfoOnDeviceByGaiaId(
+      const GaiaId& gaia_id) const;
 #endif
 
   // Overrides the value of the given account capability for the account.
@@ -588,7 +602,9 @@ class IdentityManager : public KeyedService,
       IdentityManager* identity_manager);
   friend void RemoveRefreshTokenForPrimaryAccount(
       IdentityManager* identity_manager);
+#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
   friend void RevokeSyncConsent(IdentityManager* identity_manager);
+#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
   friend void ClearPrimaryAccount(IdentityManager* identity_manager);
   friend AccountInfo MakeAccountAvailable(
       IdentityManager* identity_manager,
@@ -708,8 +724,8 @@ class IdentityManager : public KeyedService,
 
   // Returns the extended account info for the primary account. This function
   // does not require tokens to be loaded.
-  // Do not add more external callers, as account info is generally not
-  // available until tokens are loaded.
+  // Do not add more external callers. Use FindExtendedAccountInfo() instead,
+  // which doesn't require tokens to be loaded either.
   // TODO(crbug.com/40183609): Remove existing external callers.
   AccountInfo FindExtendedPrimaryAccountInfo(ConsentLevel consent_level);
 

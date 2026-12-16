@@ -4,6 +4,7 @@
 
 #include "base/memory/raw_ptr.h"
 #include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
@@ -22,11 +23,24 @@
 #include "chrome/browser/ui/views/frame/multi_contents_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view_mini_toolbar.h"
 #include "chrome/browser/ui/views/toolbar/webui_test_utils.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/interactive_test_utils.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/constrained_window/constrained_window_views.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
+#include "content/public/browser/render_widget_host.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/visibility.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/common/content_features.h"
 #include "content/public/test/browser_test.h"
+#include "content/public/test/browser_test_utils.h"
+#include "content/public/test/popup_test_utils.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "ui/base/interaction/element_identifier.h"
+#include "ui/base/models/dialog_model.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
@@ -59,10 +73,9 @@ class BrowserViewFocusTest : public InProcessBrowserTest {
     views::Widget* widget = views::Widget::GetWidgetForNativeWindow(window);
     views::FocusManager* focus_manager = widget->GetFocusManager();
 
-    std::vector<raw_ptr<ContentsContainerView, DanglingUntriaged>>
-        contents_container_views =
-            BrowserView::GetBrowserViewForBrowser(browser())
-                ->GetContentsContainerViews();
+    std::vector<raw_ptr<ContentsContainerView>> contents_container_views =
+        BrowserView::GetBrowserViewForBrowser(browser())
+            ->GetContentsContainerViews();
     ASSERT_EQ(2u, contents_container_views.size());
 
     // Start from the view prior to the left contents web view in the focus
@@ -182,7 +195,7 @@ IN_PROC_BROWSER_TEST_F(BrowserViewFocusTest, BrowsersRememberFocus) {
   // of Activate() is not well defined and can vary by window manager.
 #if BUILDFLAG(IS_WIN)
   // Open a new browser window.
-  BrowserWindowInterface* browser2 = CreateBrowserWindow(
+  BrowserWindowInterface* browser2 = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(browser()->GetProfile(),
                                 /*from_user_gesture=*/true));
   ASSERT_TRUE(browser2);
@@ -329,3 +342,117 @@ IN_PROC_BROWSER_TEST_F(BrowserViewFocusTest, FocusOrderAfterClosingRightTab) {
 
   TestSplitTabFocusOrder();
 }
+
+// On Linux, window-modal dialogs are child widgets of the browser window's
+// `DesktopNativeWidgetAura`, so their activation goes through
+// `wm::FocusController`.
+#if BUILDFLAG(IS_LINUX)
+class BrowserViewDeferredShowFocusTest : public BrowserViewFocusTest {
+ public:
+  BrowserViewDeferredShowFocusTest() {
+    feature_list_.InitWithFeaturesAndParameters(
+        {{features::kInitialWebUI, {}},
+         {features::kWebUIReloadButton,
+          {{features::kWebUIReloadButtonDeferBrowserViewShow.name, "true"}}}},
+        {});
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+// Tests that a window-modal dialog shown while the browser window's `Show()`
+// is deferred keeps focus once the browser window is shown, instead of focus
+// going to the omnibox.
+IN_PROC_BROWSER_TEST_F(BrowserViewDeferredShowFocusTest,
+                       WindowModalDialogKeepsFocus) {
+  BrowserWindowInterface* new_browser = CreateBrowserWindowForTesting(
+      BrowserWindowCreateParams(browser()->GetProfile(),
+                                /*from_user_gesture=*/true));
+  ASSERT_TRUE(new_browser);
+  chrome::AddTabAt(new_browser, GURL(), -1, true);
+  new_browser->GetWindow()->Show();
+
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kTextfieldId);
+  views::Widget* dialog_widget = constrained_window::ShowBrowserModal(
+      ui::DialogModel::Builder()
+          .AddTextfield(kTextfieldId, u"label", u"")
+          .SetInitiallyFocusedField(kTextfieldId)
+          .Build(),
+      new_browser->GetWindow()->GetNativeWindow());
+  ASSERT_TRUE(dialog_widget);
+
+  WaitForInitialWebUIToolbar(new_browser);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return new_browser->GetWindow()->IsVisible() && dialog_widget->IsVisible();
+  }));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return dialog_widget->IsActive() &&
+           dialog_widget->GetFocusManager()->GetFocusedView();
+  }));
+  EXPECT_FALSE(ui_test_utils::IsViewFocused(new_browser, VIEW_ID_OMNIBOX));
+}
+#endif  // BUILDFLAG(IS_LINUX)
+
+#if defined(USE_AURA)
+// Invariant test (relied on by Autofill's `HasOpenHtmlFormPopup` in
+// popup_view_utils.cc): in Split View on Aura, moving focus to the sibling pane
+// dismisses an open HTML form popup in the unfocused pane, and the unfocused
+// pane cannot open a new HTML form popup while unfocused.
+IN_PROC_BROWSER_TEST_F(BrowserViewFocusTest,
+                       SplitViewHtmlFormPopupDismissedAndBlockedWhenUnfocused) {
+  ASSERT_TRUE(ui_test_utils::BringBrowserWindowToFront(browser()));
+
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL("data:text/html,<input id='d' type='date'>")));
+  ASSERT_TRUE(
+      AddTabAtIndex(1, GURL(url::kAboutBlankURL), ui::PAGE_TRANSITION_TYPED));
+
+  TabStripModel* tab_strip = browser()->GetTabStripModel();
+  ASSERT_EQ(tab_strip->count(), 2);
+  content::WebContents* pane_a = tab_strip->GetWebContentsAt(0);
+  content::WebContents* pane_b = tab_strip->GetWebContentsAt(1);
+  tab_strip->AddToNewSplit({0, 1}, split_tabs::SplitTabVisualData(),
+                           split_tabs::SplitTabCreatedSource::kToolbarButton);
+
+  // 1. Focus pane A and verify an HTML form popup opens (positive control).
+  pane_a->Focus();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return pane_a->GetRenderWidgetHostView()->HasFocus() &&
+           tab_strip->active_index() == 0 &&
+           pane_a->GetVisibility() == content::Visibility::VISIBLE &&
+           pane_b->GetVisibility() == content::Visibility::VISIBLE;
+  }));
+
+  {
+    content::ShowPopupWidgetWaiter waiter(pane_a,
+                                          pane_a->GetPrimaryMainFrame());
+    ASSERT_TRUE(
+        content::ExecJs(pane_a, "document.getElementById('d').showPicker();"));
+    waiter.Wait();
+  }
+  ASSERT_FALSE(pane_a->GetPopupWidgets().empty());
+  ASSERT_TRUE(pane_a->GetPopupWidgets()[0]->IsShowing());
+
+  // 2. Focus pane B: focus transfer must activate pane B and dismiss pane A's
+  // HTML form popup.
+  pane_b->Focus();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return pane_b->GetRenderWidgetHostView()->HasFocus() &&
+           !pane_a->GetRenderWidgetHostView()->HasFocus() &&
+           tab_strip->active_index() == 1 && pane_a->GetPopupWidgets().empty();
+  }));
+
+  // 3. Attempting to open a new HTML form popup in unfocused pane A must be
+  // rejected by `WebContentsImpl::ShowCreatedWidget`.
+  content::ShowPopupWidgetWaiter waiter(pane_a, pane_a->GetPrimaryMainFrame());
+  ASSERT_TRUE(
+      content::ExecJs(pane_a, "document.getElementById('d').showPicker();"));
+  waiter.Wait();
+
+  EXPECT_FALSE(content::RenderWidgetHost::FromID(
+      pane_a->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
+      waiter.last_routing_id()));
+  EXPECT_TRUE(pane_a->GetPopupWidgets().empty());
+}
+#endif  // defined(USE_AURA)

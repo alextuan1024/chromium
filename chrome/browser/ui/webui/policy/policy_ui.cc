@@ -5,9 +5,12 @@
 #include "chrome/browser/ui/webui/policy/policy_ui.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "base/check.h"
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/json/json_string_value_serializer.h"
 #include "base/json/json_writer.h"
 #include "base/strings/stringprintf.h"
@@ -320,9 +323,15 @@ void CreateAndAddPolicyUIHtmlSource(Profile* profile) {
 }  // namespace
 
 PolicyUI::PolicyUI(content::WebUI* web_ui)
-    : ui::MojoWebUIController(web_ui, /*enable_chrome_send=*/true) {
-  web_ui->AddMessageHandler(
-      std::make_unique<PolicyUIHandler>(Profile::FromWebUI(web_ui)));
+    : ui::MojoWebUIController(
+          web_ui,
+          /*enable_chrome_send=*/!base::FeatureList::IsEnabled(
+              policy::features::kPolicyPageMojoMigration)) {
+  if (!base::FeatureList::IsEnabled(
+          policy::features::kPolicyPageMojoMigration)) {
+    web_ui->AddMessageHandler(
+        std::make_unique<PolicyUIHandler>(Profile::FromWebUI(web_ui)));
+  }
   CreateAndAddPolicyUIHtmlSource(Profile::FromWebUI(web_ui));
 }
 
@@ -403,6 +412,10 @@ base::Value PolicyUI::GetSchema(Profile* profile) {
       continue;
     }
     for (const auto& [component_id, schema] : *components) {
+      // Extensions may be registered with an invalid schema.
+      if (!schema.valid()) {
+        continue;
+      }
       CHECK_EQ(schema.type(), base::Value::Type::DICT,
                base::NotFatalUntil::M162);
       base::ListValue policy_names;
@@ -421,6 +434,54 @@ base::Value PolicyUI::GetSchema(Profile* profile) {
     }
   }
   return base::Value(std::move(dict));
+}
+
+// static
+policy::utils::PolicySchemaMap PolicyUI::GetSchemaMojo(Profile* profile) {
+  policy::utils::PolicySchemaMap schema_map;
+  if (!profile->GetPolicySchemaRegistryService()) {
+    return schema_map;
+  }
+
+  policy::SchemaRegistry* registry =
+      profile->GetPolicySchemaRegistryService()->registry();
+  static const policy::PolicyDomain kDomains[] = {
+      policy::POLICY_DOMAIN_CHROME,
+      policy::POLICY_DOMAIN_EXTENSIONS,
+  };
+  for (const auto domain : kDomains) {
+    const policy::ComponentMap* components =
+        registry->schema_map()->GetComponents(domain);
+    if (!components) {
+      continue;
+    }
+    for (const auto& [component_id, schema] : *components) {
+      // Extensions may be registered with an invalid schema.
+      if (!schema.valid()) {
+        continue;
+      }
+      CHECK_EQ(schema.type(), base::Value::Type::DICT,
+               base::NotFatalUntil::M162);
+      if (schema.type() != base::Value::Type::DICT) {
+        continue;
+      }
+      std::vector<std::string> policy_names;
+      auto it = schema.GetPropertiesIterator();
+      for (; !it.IsAtEnd(); it.Advance()) {
+        if (it.schema().IsSensitiveValue() ||
+            policy::IsPolicyNameSensitive(it.key())) {
+          continue;
+        }
+        policy_names.emplace_back(it.key());
+      }
+      // Use "chrome" instead of the empty string for the Chrome namespace,
+      // for better debuggability. Use the extension ID for other namespaces.
+      schema_map.emplace(
+          domain == policy::POLICY_DOMAIN_CHROME ? "chrome" : component_id,
+          policy::utils::GetPolicyNameToTypeMappingMojo(policy_names, schema));
+    }
+  }
+  return schema_map;
 }
 
 // LINT.ThenChange(//ios/chrome/browser/webui/ui_bundled/policy/policy_ui.mm)

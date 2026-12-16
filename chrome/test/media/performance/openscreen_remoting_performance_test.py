@@ -24,6 +24,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as ec
 
 import common
+import remote_transport
 import test_results
 
 # Must follow common, which puts these modules on sys.path.
@@ -62,15 +63,14 @@ RECEIVER_IP = "172.16.0.3:5555"
 # Use 8080 to avoid collision with adbd (which uses 8000 on the device).
 SERVER_PORT = 8080
 
+RECEIVER_TYPE_CAST = 'cast'
 RECEIVER_TYPE_FUCHSIA = 'fuchsia'
+CAST_TEARDOWN_SETTLE_SEC = 10
+CAST_EXCLUDED_OPTIONS = frozenset({'--headless=new', '--disable-gpu'})
 
 # The bucket for signed Android builds.
 GCS_BUCKET = "gs://chrome-signed/android-B0urB0N"
-# Trichrome requires BOTH the Chrome APK and the Library APK.
-COMPONENTS = [
-    "TrichromeChromeGoogle6432SystemStable.apk",
-    "TrichromeLibraryGoogle6432SystemStable.apk",
-]
+CHROME_APK = "ChromeSystemStable.apk"
 
 monitors = None
 version = None
@@ -129,6 +129,17 @@ def _wait_js_condition(driver: webdriver, element, condition: str) -> bool:
     return True
 
 
+def _get_chrome_options(receiver_type: str) -> list[str]:
+    """Returns Chrome launch flags tailored to the receiver mode."""
+    if receiver_type == RECEIVER_TYPE_CAST:
+        options = [
+            opt for opt in CHROME_OPTIONS if opt not in CAST_EXCLUDED_OPTIONS
+        ]
+        options.append('--media-router-cast-allow-all-ips')
+        return options
+    return list(CHROME_OPTIONS)
+
+
 def setup_test_environment(args, chrome_version):
     """
     Sets up the remote chromedriver and SSH tunnel for testing.
@@ -144,7 +155,9 @@ def setup_test_environment(args, chrome_version):
     tunnel_proc = sender.start_tunnel()
 
     chrome_options = ChromeOptions()
-    for option in CHROME_OPTIONS:
+    for option in _get_chrome_options(
+        getattr(args, 'receiver_type', 'android')
+    ):
         chrome_options.add_argument(option)
 
     binary_path = sender.chrome_binary_path(remote_app_path)
@@ -155,9 +168,196 @@ def setup_test_environment(args, chrome_version):
     return driver, tunnel_proc, actual_version
 
 
-def install_chrome_on_android(version):
+def _parse_adb_devices(output):
+    """Parses `adb devices` stdout into (serial, state) pairs."""
+    devices = []
+    in_list = False
+    for line in (output or '').splitlines():
+        stripped = line.strip()
+        if not in_list:
+            if stripped.startswith('List of devices attached'):
+                in_list = True
+            continue
+        if not stripped or stripped.startswith('*'):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def _run_adb_best_effort(adb_args, timeout=5):
+    """Runs an ADB command without aborting the run on non-fatal errors."""
+    try:
+        subprocess.run([ADB_PATH, *adb_args], check=False, timeout=timeout)
+    except (subprocess.SubprocessError, OSError) as e:
+        logging.warning("ADB command %r failed: %s", adb_args, e)
+
+
+def verify_android_device():
+    """Ensures an authorized Android device is reachable over ADB.
+
+    Returns:
+        The first ready device serial string.
+
+    Raises:
+        remote_transport.RemoteDeviceError: No authorized ADB device is ready.
     """
-    Downloads the matching Chrome APK from GCS and installs it on the device.
+    try:
+        res = subprocess.run(
+            [ADB_PATH, 'devices'],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        devices = _parse_adb_devices(res.stdout)
+        ready = [serial for serial, state in devices if state == 'device']
+        if not ready:
+            _run_adb_best_effort(['connect', RECEIVER_IP], timeout=15)
+            res = subprocess.run(
+                [ADB_PATH, 'devices'],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            devices = _parse_adb_devices(res.stdout)
+            ready = [serial for serial, state in devices if state == 'device']
+    except (subprocess.SubprocessError, OSError) as e:
+        raise remote_transport.RemoteDeviceError(
+            f"Failed to query ADB devices via '{ADB_PATH}': {e}. "
+            f'{remote_transport.INFRA_FAILURE_NOTE}'
+        ) from e
+
+    if not ready:
+        if devices:
+            states = ', '.join(
+                f'{serial} ({state})' for serial, state in devices
+            )
+            msg = f'No ready Android device found via ADB (saw: {states}).'
+        else:
+            msg = f"No Android device found via '{ADB_PATH} devices'."
+        raise remote_transport.RemoteDeviceError(
+            f'{msg} Check USB cable and device power. '
+            f'{remote_transport.INFRA_FAILURE_NOTE}'
+        )
+
+    logging.info('Verified ADB Android device: %s', ready[0])
+    return ready[0]
+
+
+def dismiss_android_system_dialogs():
+    """Best-effort dismissal of lock screen and sticky system dialogs."""
+    _run_adb_best_effort(['shell', 'cmd', 'statusbar', 'collapse'])
+    _run_adb_best_effort(['shell', 'wm', 'dismiss-keyguard'])
+    try:
+        focus_res = subprocess.run(
+            [ADB_PATH, 'shell', 'dumpsys', 'window'],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        logging.warning('Failed to inspect Android window focus: %s', e)
+        return
+
+    if 'CellBroadcastAlertDialog' in (focus_res.stdout or ''):
+        logging.warning(
+            'CellBroadcastAlertDialog is blocking Android screen; '
+            'stopping alert dialog packages.'
+        )
+        for pkg in (
+            'com.google.android.cellbroadcastreceiver',
+            'com.android.cellbroadcastreceiver',
+        ):
+            _run_adb_best_effort(['shell', 'am', 'force-stop', pkg])
+        _run_adb_best_effort(['shell', 'input', 'keyevent', 'KEYCODE_HOME'])
+
+
+def setup_android_receiver():
+    """Verifies the ADB receiver, prepares the screen, and binds reverse."""
+    verify_android_device()
+
+    logging.info("Attempting to get ADB root...")
+    _run_adb_best_effort(['root'], timeout=10)
+
+    logging.info("Waking up device and setting max brightness...")
+    _run_adb_best_effort(['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'])
+    dismiss_android_system_dialogs()
+    _run_adb_best_effort(
+        ['shell', 'settings', 'put', 'system', 'screen_brightness', '255']
+    )
+    _run_adb_best_effort(
+        [
+            'shell',
+            'pm',
+            'grant',
+            'com.android.chrome',
+            'android.permission.POST_NOTIFICATIONS',
+        ]
+    )
+    _run_adb_best_effort(
+        ['shell', 'rm', '-f', '/data/local/tmp/*.perfetto-trace']
+    )
+
+    try:
+        reverse_res = subprocess.run(
+            [ADB_PATH, 'reverse', f'tcp:{SERVER_PORT}', f'tcp:{SERVER_PORT}'],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        raise remote_transport.RemoteDeviceError(
+            f'Failed to establish ADB reverse tunnel on port {SERVER_PORT}: '
+            f'{e}. {remote_transport.INFRA_FAILURE_NOTE}'
+        ) from e
+    if reverse_res.returncode != 0:
+        detail = (
+            reverse_res.stderr or reverse_res.stdout or ''
+        ).strip() or f'rc={reverse_res.returncode}'
+        raise remote_transport.RemoteDeviceError(
+            f'Failed to establish ADB reverse tunnel on port {SERVER_PORT} '
+            f'({detail}). {remote_transport.INFRA_FAILURE_NOTE}'
+        )
+    logging.info("USB data bridge established on port %d.", SERVER_PORT)
+
+
+def configure_android_chrome():
+    """Applies developer bypass settings and flags to Chrome on Android."""
+    logging.info("Applying official Chrome Android bypass sequence...")
+    _run_adb_best_effort(
+        ['shell', 'pm', 'clear', 'com.android.chrome'], timeout=10
+    )
+    _run_adb_best_effort(
+        ['shell', 'am', 'set-debug-app', '--persistent', 'com.android.chrome'],
+        timeout=10,
+    )
+    flags = " ".join(
+        [
+            "chrome",
+            "--disable-fre",
+            "--no-default-browser-check",
+            "--no-first-run",
+            "--autoplay-policy=no-user-gesture-required",
+        ]
+    )
+    _run_adb_best_effort(
+        [
+            'shell',
+            f'echo "{flags}" > /data/local/tmp/chrome-command-line',
+        ]
+    )
+
+
+def install_chrome_on_android(version):
+    """Downloads matching Chrome APKs from GCS and installs them on device.
+
+    Returns:
+        True if APKs downloaded and installed cleanly, False otherwise.
     """
     logging.info("Attempting to sync Android Chrome to version: %s", version)
 
@@ -192,70 +392,81 @@ def install_chrome_on_android(version):
             gsutil_path = loc
             break
 
-    local_apks = []
     try:
-        for comp in COMPONENTS:
-            remote_path = f"{GCS_BUCKET}/{version}/arm_64/{comp}"
-            local_path = f"/tmp/{comp}"
-            logging.info("Downloading %s using %s...", comp, gsutil_path)
-            subprocess.run(
-                [gsutil_path, "cp", remote_path, local_path],
-                check=True,
-                timeout=120,
-            )
-            local_apks.append(local_path)
+        remote_path = f"{GCS_BUCKET}/{version}/arm_64/{CHROME_APK}"
+        local_path = f"/tmp/{CHROME_APK}"
+        logging.info("Downloading %s using %s...", CHROME_APK, gsutil_path)
+        subprocess.run(
+            [gsutil_path, "cp", remote_path, local_path],
+            check=True,
+            timeout=120,
+        )
 
-        # Install components sequentially (Library first).
-        for apk in reversed(local_apks):
-            logging.info("Installing %s to device...", os.path.basename(apk))
-            subprocess.run(
-                [ADB_PATH, "install", "-r", "-d", apk], check=True, timeout=120
-            )
-
-        # Official Developer Bypass Sequence.
-        logging.info("Applying official Chrome Android bypass sequence...")
+        logging.info("Installing %s to device...", CHROME_APK)
         subprocess.run(
-            [ADB_PATH, 'shell', 'pm', 'clear', 'com.android.chrome'],
-            check=False,
-            timeout=10,
-        )
-        subprocess.run(
-            [
-                ADB_PATH,
-                'shell',
-                'am',
-                'set-debug-app',
-                '--persistent',
-                'com.android.chrome',
-            ],
-            check=False,
-            timeout=10,
-        )
-        flags = " ".join(
-            [
-                "chrome",
-                "--disable-fre",
-                "--no-default-browser-check",
-                "--no-first-run",
-                "--autoplay-policy=no-user-gesture-required",
-            ]
-        )
-        subprocess.run(
-            [
-                ADB_PATH,
-                'shell',
-                f'echo "{flags}" > /data/local/tmp/chrome-command-line',
-            ],
-            check=False,
-            timeout=5,
+            [ADB_PATH, "install", "-r", "-d", local_path],
+            check=True,
+            timeout=120,
         )
 
         logging.info("Successfully updated Android Chrome to %s.", version)
+        return True
     except (subprocess.SubprocessError, OSError) as e:
         logging.error(
             "Failed to update Android Chrome: %s. "
             "Proceeding with on-board version.",
             e,
+        )
+        return False
+
+
+def start_tab_mirroring(driver, receiver: str, max_retries: int = 15) -> None:
+    """Starts tab mirroring to a Cast receiver via CDP with retries."""
+    if not receiver:
+        raise ValueError(
+            '--receiver must be set when using --receiver-type=cast.'
+        )
+    for attempt in range(1, max_retries + 1):
+        try:
+            driver.execute_cdp_cmd(
+                'Cast.startTabMirroring', {'sinkName': receiver}
+            )
+            logging.info(
+                "'Cast.startTabMirroring' command sent to %s.", receiver
+            )
+            return
+        except common.WEBDRIVER_ERRORS as e:
+            logging.warning(
+                'Attempt %d failed to start mirroring to %s: %s. Retrying...',
+                attempt,
+                receiver,
+                e,
+                exc_info=False,
+            )
+            if attempt < max_retries:
+                time.sleep(1)
+
+    raise RuntimeError(
+        f'Failed to start tab mirroring to {receiver} after {max_retries} '
+        'attempts.'
+    )
+
+
+def request_video_fullscreen(driver) -> None:
+    """Requests fullscreen on #video via CDP with a transient user gesture."""
+    res = driver.execute_cdp_cmd(
+        'Runtime.evaluate',
+        {
+            'expression': (
+                "document.getElementById('video').requestFullscreen()"
+            ),
+            'userGesture': True,
+            'awaitPromise': True,
+        },
+    )
+    if res and res.get('exceptionDetails'):
+        raise RuntimeError(
+            f"Failed to enter fullscreen: {res['exceptionDetails']}"
         )
 
 
@@ -299,6 +510,13 @@ def run_performance_test(
             ).record(1)
             return None
 
+    if args.receiver_type == RECEIVER_TYPE_CAST:
+        # Hold playback at 0 until tab mirroring starts so the clip does not
+        # finish early during the recording window.
+        driver.execute_script(
+            'arguments[0].pause(); arguments[0].currentTime = 0;', video
+        )
+
     # Enable Cast discovery.
     logging.info("Enabling Cast discovery via CDP...")
     driver.execute_cdp_cmd("Cast.enable", {"presentationUrl": ""})
@@ -340,151 +558,174 @@ def run_performance_test(
         driver.execute_cdp_cmd(
             'Tracing.start',
             {
-                'categories': 'cast,media,webrtc,gpu,blink',
+                'categories': 'cast,cast.stream,media,webrtc,gpu,blink',
                 'transferMode': 'ReturnAsStream',
             },
         )
 
-        if args.receiver_type == 'android':
-            # Re-establish the USB data bridge immediately before use.
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'reverse',
-                    f'tcp:{SERVER_PORT}',
-                    f'tcp:{SERVER_PORT}',
-                ],
-                check=False,
-                timeout=10,
-            )
-
-            check_tunnels = subprocess.run(
-                [ADB_PATH, 'reverse', '--list'],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            logging.info("Active ADB Tunnels: %s", check_tunnels.stdout)
-
-            # Step 1: Launch Chrome to about:blank to prepare the window.
-            logging.info("Preparing browser window...")
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'am',
-                    'start',
-                    '-n',
-                    'com.android.chrome/com.google.android.apps.chrome.Main',
-                    '-a',
-                    'android.intent.action.VIEW',
-                    '-d',
-                    'about:blank',
-                    '--ez',
-                    'create_new_tab',
-                    'true',
-                    '--ez',
-                    'no-first-run',
-                    'true',
-                ],
-                check=False,
-                timeout=10,
-            )
-
-            # Step 2: Force landscape orientation BEFORE loading the video.
-            logging.info("Enforcing landscape orientation...")
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'settings',
-                    'put',
-                    'system',
-                    'user_rotation',
-                    '1',
-                ],
-                check=False,
-                timeout=5,
-            )
-
-            # Step 3: Wait for the layout to settle.
-            time.sleep(1)
-
-            # Step 4: Load the actual video URL into the browser.
-            remote_url = (
-                f'http://127.0.0.1:{SERVER_PORT}/'
-                f'remoting_video.html?file={video_file}'
-            )
-            logging.info("Loading video page into landscape browser...")
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'am',
-                    'start',
-                    '-n',
-                    'com.android.chrome/com.google.android.apps.chrome.Main',
-                    '-a',
-                    'android.intent.action.VIEW',
-                    '-d',
-                    remote_url,
-                ],
-                check=False,
-                timeout=10,
-            )
-
-            # Step 5: Dismiss any modal (if first run) and kick reload.
-            if is_first_run:
+        try:
+            if args.receiver_type == RECEIVER_TYPE_CAST:
+                start_tab_mirroring(driver, args.receiver)
+                if getattr(args, 'fullscreen', False):
+                    request_video_fullscreen(driver)
+                driver.execute_script(
+                    'arguments[0].currentTime = 0; arguments[0].play();',
+                    video,
+                )
+            elif args.receiver_type == 'android':
+                # Re-establish the USB data bridge immediately before use.
                 subprocess.run(
-                    [ADB_PATH, 'shell', 'input', 'keyevent', 'KEYCODE_BACK'],
+                    [
+                        ADB_PATH,
+                        'reverse',
+                        f'tcp:{SERVER_PORT}',
+                        f'tcp:{SERVER_PORT}',
+                    ],
+                    check=False,
+                    timeout=10,
+                )
+
+                check_tunnels = subprocess.run(
+                    [ADB_PATH, 'reverse', '--list'],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                logging.info("Active ADB Tunnels: %s", check_tunnels.stdout)
+
+                # Step 1: Launch Chrome to about:blank to prepare the window.
+                logging.info("Preparing browser window...")
+                subprocess.run(
+                    [
+                        ADB_PATH,
+                        'shell',
+                        'am',
+                        'start',
+                        '-n',
+                        'com.android.chrome/com.google.android.apps.chrome.Main',
+                        '-a',
+                        'android.intent.action.VIEW',
+                        '-d',
+                        'about:blank',
+                        '--ez',
+                        'create_new_tab',
+                        'true',
+                        '--ez',
+                        'no-first-run',
+                        'true',
+                    ],
+                    check=False,
+                    timeout=10,
+                )
+
+                # Step 2: Force landscape orientation BEFORE loading the video.
+                logging.info("Enforcing landscape orientation...")
+                subprocess.run(
+                    [
+                        ADB_PATH,
+                        'shell',
+                        'settings',
+                        'put',
+                        'system',
+                        'user_rotation',
+                        '1',
+                    ],
                     check=False,
                     timeout=5,
                 )
 
-            subprocess.run(
-                [ADB_PATH, 'shell', 'input', 'keyevent', 'KEYCODE_F5'],
-                check=False,
-                timeout=5,
-            )
+                # Step 3: Wait for the layout to settle.
+                time.sleep(1)
 
-        # Playback duration.
-        time.sleep(30)
-
-        logging.info("Stopping Sender Trace...")
-        try:
-            tracing_end_resp = driver.execute_cdp_cmd('Tracing.end', {})
-            stream_id = tracing_end_resp.get('stream')
-            if stream_id:
-                sender_trace_path = os.path.join(
-                    common.TRACES_DIR, f"{video_file}_sender.perfetto-trace"
+                # Step 4: Load the actual video URL into the browser.
+                remote_url = (
+                    f'http://127.0.0.1:{SERVER_PORT}/'
+                    f'remoting_video.html?file={video_file}'
                 )
-                with open(sender_trace_path, 'w', encoding='utf-8') as f:
-                    while True:
-                        read_resp = driver.execute_cdp_cmd(
-                            'IO.read', {'handle': stream_id}
-                        )
-                        f.write(read_resp.get('data', ''))
-                        if read_resp.get('eof'):
-                            break
-                driver.execute_cdp_cmd('IO.close', {'handle': stream_id})
-        except common.WEBDRIVER_ERRORS as e:
-            logging.error("Failed to collect sender trace: %s", e)
+                logging.info("Loading video page into landscape browser...")
+                subprocess.run(
+                    [
+                        ADB_PATH,
+                        'shell',
+                        'am',
+                        'start',
+                        '-n',
+                        'com.android.chrome/com.google.android.apps.chrome.Main',
+                        '-a',
+                        'android.intent.action.VIEW',
+                        '-d',
+                        remote_url,
+                    ],
+                    check=False,
+                    timeout=10,
+                )
 
-        # Stop casting/playback.
-        if args.receiver_type == 'android':
-            logging.info("Stopping playback on device...")
-            subprocess.run(
-                [ADB_PATH, 'shell', 'am', 'force-stop', 'com.android.chrome'],
-                check=False,
-                timeout=5,
-            )
-        else:
+                # Step 5: Dismiss any modal (if first run) and kick reload.
+                if is_first_run:
+                    subprocess.run(
+                        [
+                            ADB_PATH,
+                            'shell',
+                            'input',
+                            'keyevent',
+                            'KEYCODE_BACK',
+                        ],
+                        check=False,
+                        timeout=5,
+                    )
+
+                subprocess.run(
+                    [ADB_PATH, 'shell', 'input', 'keyevent', 'KEYCODE_F5'],
+                    check=False,
+                    timeout=5,
+                )
+
+            # Playback duration.
+            time.sleep(30)
+        finally:
+            logging.info("Stopping Sender Trace...")
             try:
-                driver.execute_cdp_cmd(
-                    "Cast.stopCasting", {"sinkName": args.receiver}
-                )
+                tracing_end_resp = driver.execute_cdp_cmd('Tracing.end', {})
+                stream_id = tracing_end_resp.get('stream')
+                if stream_id:
+                    sender_trace_path = os.path.join(
+                        common.TRACES_DIR,
+                        f"{video_file}_sender.perfetto-trace",
+                    )
+                    with open(sender_trace_path, 'w', encoding='utf-8') as f:
+                        while True:
+                            read_resp = driver.execute_cdp_cmd(
+                                'IO.read', {'handle': stream_id}
+                            )
+                            f.write(read_resp.get('data', ''))
+                            if read_resp.get('eof'):
+                                break
+                    driver.execute_cdp_cmd('IO.close', {'handle': stream_id})
             except common.WEBDRIVER_ERRORS as e:
-                logging.warning("Failed to stop casting: %s", e)
+                logging.error("Failed to collect sender trace: %s", e)
+
+            # Stop casting/playback.
+            if args.receiver_type == 'android':
+                logging.info("Stopping playback on device...")
+                subprocess.run(
+                    [
+                        ADB_PATH,
+                        'shell',
+                        'am',
+                        'force-stop',
+                        'com.android.chrome',
+                    ],
+                    check=False,
+                    timeout=5,
+                )
+            else:
+                try:
+                    driver.execute_cdp_cmd(
+                        "Cast.stopCasting", {"sinkName": args.receiver}
+                    )
+                    time.sleep(CAST_TEARDOWN_SETTLE_SEC)
+                except common.WEBDRIVER_ERRORS as e:
+                    logging.warning("Failed to stop casting: %s", e)
 
     logging.info("Recording finished. Analyzing video...")
 
@@ -561,9 +802,17 @@ def _run_tests(reporter):
     parser.add_argument('--receiver', help='Receiver device sink name.')
     parser.add_argument(
         '--receiver-type',
-        choices=['android', RECEIVER_TYPE_FUCHSIA],
+        choices=['android', RECEIVER_TYPE_CAST, RECEIVER_TYPE_FUCHSIA],
         default='android',
         help='Type of receiver device.',
+    )
+    parser.add_argument(
+        '--fullscreen',
+        action='store_true',
+        help=(
+            'Request fullscreen on the sender video element during Cast '
+            'remoting runs.'
+        ),
     )
     parser.add_argument(
         '--chrome-version', default=None, help='Chrome version to use.'
@@ -580,6 +829,9 @@ def _run_tests(reporter):
     ):
         args.receiver_type = RECEIVER_TYPE_FUCHSIA
 
+    if args.receiver_type == RECEIVER_TYPE_CAST and not args.receiver:
+        parser.error('--receiver is required when --receiver-type=cast.')
+
     if args.receiver_type == RECEIVER_TYPE_FUCHSIA:
         # TODO(b/502641691): Add support for OpenScreen remoting test cases.
         # This early-exit logic keeps the Fuchsia hosts from entering bad states
@@ -593,96 +845,7 @@ def _run_tests(reporter):
             )
         return 0
 
-    if os.path.exists(common.RECORDINGS_DIR):
-        shutil.rmtree(common.RECORDINGS_DIR)
-    os.makedirs(common.RECORDINGS_DIR)
-    if os.path.exists(common.TRACES_DIR):
-        shutil.rmtree(common.TRACES_DIR)
-    os.makedirs(common.TRACES_DIR)
-
-    if args.receiver_type == 'android':
-        try:
-            # Root access is needed for stable setup on lab hardware.
-            logging.info("Attempting to get ADB root...")
-            subprocess.run([ADB_PATH, 'root'], check=False, timeout=10)
-
-            # Ensure the device is awake and bright for the camera.
-            logging.info("Waking up device and setting max brightness...")
-            subprocess.run(
-                [ADB_PATH, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'],
-                check=False,
-                timeout=5,
-            )
-            subprocess.run(
-                [ADB_PATH, 'shell', 'wm', 'dismiss-keyguard'],
-                check=False,
-                timeout=5,
-            )
-
-            # Set brightness to max (255)
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'settings',
-                    'put',
-                    'system',
-                    'screen_brightness',
-                    '255',
-                ],
-                check=False,
-                timeout=5,
-            )
-
-            # Pre-grant notifications to avoid system modals.
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'pm',
-                    'grant',
-                    'com.android.chrome',
-                    'android.permission.POST_NOTIFICATIONS',
-                ],
-                check=False,
-                timeout=5,
-            )
-
-            # Pre-clear any old traces on the device.
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'shell',
-                    'rm',
-                    '-f',
-                    '/data/local/tmp/*.perfetto-trace',
-                ],
-                check=False,
-                timeout=5,
-            )
-
-            subprocess.run(
-                [ADB_PATH, 'connect', RECEIVER_IP], check=False, timeout=15
-            )
-
-            # Bridge the web server to the USB device.
-            subprocess.run(
-                [
-                    ADB_PATH,
-                    'reverse',
-                    f'tcp:{SERVER_PORT}',
-                    f'tcp:{SERVER_PORT}',
-                ],
-                check=False,
-                timeout=10,
-            )
-            logging.info("USB data bridge established on port %d.", SERVER_PORT)
-        except (subprocess.SubprocessError, OSError) as e:
-            logging.error(
-                "Failed to setup ADB receiver: %s. "
-                "Receiver traces will not be collected.",
-                e,
-            )
+    common.reset_output_dirs()
 
     driver = None
     tunnel_proc = None
@@ -694,13 +857,18 @@ def _run_tests(reporter):
 
     try:
         with reporter.case(test_results.SETUP_CASE):
+            if args.receiver_type == 'android':
+                setup_android_receiver()
+
             driver, tunnel_proc, actual_version = setup_test_environment(
                 args, cv
             )
 
             if args.receiver_type == 'android':
-                # Sync the receiver Chrome version to match the sender.
+                # Sync the receiver Chrome version to match the sender when
+                # available, and always apply the developer bypass flags.
                 install_chrome_on_android(actual_version)
+                configure_android_chrome()
 
         for i, video in enumerate(common.VIDEOS):
             logging.info("Starting test for video: %s", video['name'])

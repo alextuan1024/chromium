@@ -17,9 +17,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import static org.chromium.chrome.browser.url_constants.UrlConstantResolver.getOriginalNativeNtpUrl;
-
-import android.content.ComponentCallbacks2;
 import android.content.res.Resources;
 import android.graphics.Point;
 import android.graphics.drawable.Drawable;
@@ -47,9 +44,7 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.MemoryPressureListener;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.memory.MemoryPressureCallback;
 import org.chromium.base.test.transit.Triggers;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CommandLineFlags;
@@ -75,7 +70,6 @@ import org.chromium.chrome.browser.omnibox.OmniboxStub;
 import org.chromium.chrome.browser.omnibox.fusebox.ComposeboxQueryControllerBridge;
 import org.chromium.chrome.browser.omnibox.fusebox.ComposeboxQueryControllerBridgeJni;
 import org.chromium.chrome.browser.omnibox.voice.VoiceRecognitionHandler;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.suggestions.SiteSuggestion;
 import org.chromium.chrome.browser.suggestions.tile.Tile;
@@ -87,6 +81,7 @@ import org.chromium.chrome.browser.util.BrowserUiUtils.ModuleTypeOnStartAndNtp;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
 import org.chromium.chrome.test.util.NewTabPageTestUtils;
@@ -182,13 +177,13 @@ public class NewTabPageTest {
         ComposeplateUtils.setIsEnabledForTesting(true);
         ComposeboxQueryControllerBridgeJni.setInstanceForTesting(mComposeboxBridgeJni);
         when(mComposeboxBridgeJni.isFuseboxEligibleForProfile(any())).thenReturn(true);
-        mActivityTestRule.startOnBlankPage();
+        WebPageStation blankPage = mActivityTestRule.startOnBlankPage();
         NewTabPageTestUtils.fakeGoogleAiModeButtonUiConfig();
         TemplateUrlService originalService =
                 ThreadUtils.runOnUiThreadBlocking(
                         () ->
                                 TemplateUrlServiceFactory.getForProfile(
-                                        ProfileManager.getLastUsedRegularProfile()));
+                                        mActivityTestRule.getProfile(/* incognito= */ false)));
         mTemplateUrlService = Mockito.spy(originalService);
         TemplateUrlServiceFactory.setInstanceForTesting(mTemplateUrlService);
 
@@ -199,12 +194,9 @@ public class NewTabPageTest {
         mMostVisitedSites.setTileSuggestions(mSiteSuggestions);
         mSuggestionsDeps.getFactory().mostVisitedSites = mMostVisitedSites;
 
-        mActivityTestRule.loadUrl(getOriginalNativeNtpUrl());
-        mTab = mActivityTestRule.getActivityTab();
-        NewTabPageTestUtils.waitForNtpLoaded(mTab);
-
-        Assert.assertTrue(mTab.getNativePage() instanceof NewTabPage);
-        mNtp = (NewTabPage) mTab.getNativePage();
+        RegularNewTabPageStation ntp = blankPage.loadNativeNtp();
+        mTab = ntp.getTab();
+        mNtp = ntp.nativePageElement.value();
         mFakebox = mNtp.getView().findViewById(R.id.search_box);
         mMvTilesLayout = mNtp.getView().findViewById(R.id.mv_tiles_layout);
         Assert.assertEquals(mSiteSuggestions.size(), mMvTilesLayout.getTileCount());
@@ -384,8 +376,7 @@ public class NewTabPageTest {
     public void testUrlFocusAnimationsDisabledOnLoad() {
         ensureTestServerStarted();
         Assert.assertFalse(getUrlFocusAnimationsDisabled());
-        WebPageStation.waitForWebPageLoad(
-                Triggers.runOnUiThreadTo(
+        Triggers.runOnUiThreadTo(
                         () -> {
                             int pageTransition =
                                     PageTransition.TYPED | PageTransition.FROM_ADDRESS_BAR;
@@ -394,9 +385,8 @@ public class NewTabPageTest {
                                             mTestServer.getURL(TEST_PAGE), pageTransition));
                             // It should be disabled as soon as a load URL is triggered.
                             Assert.assertTrue(getUrlFocusAnimationsDisabled());
-                        }),
-                mTab,
-                mTestServer.getURL(TEST_PAGE));
+                        })
+                .reach(WebPageStation.at(mTestServer.getURL(TEST_PAGE)).loadedIn(mTab));
         // Ensure it is still marked as disabled once the new page is fully loaded.
         Assert.assertTrue(getUrlFocusAnimationsDisabled());
     }
@@ -497,29 +487,6 @@ public class NewTabPageTest {
                             .onTemplateURLServiceChangedForTesting();
                     Assert.assertEquals(View.VISIBLE, logoContainerView.getVisibility());
                 });
-    }
-
-    @Test
-    @SmallTest
-    @Feature({"NewTabPage", "FeedNewTabPage"})
-    public void testMemoryPressure() throws Exception {
-        // TODO(twellington): This test currently just checks that sending a memory pressure
-        // signal doesn't crash. Enhance the test to also check whether certain behaviors are
-        // performed.
-        CallbackHelper callback = new CallbackHelper();
-        MemoryPressureCallback pressureCallback = pressure -> callback.notifyCalled();
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    MemoryPressureListener.addCallback(pressureCallback);
-                    mActivityTestRule
-                            .getActivity()
-                            .getApplication()
-                            .onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_MODERATE);
-                });
-
-        callback.waitForCallback(0);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> MemoryPressureListener.removeCallback(pressureCallback));
     }
 
     @Test
@@ -888,7 +855,10 @@ public class NewTabPageTest {
     @Test
     @SmallTest
     @Feature({"NewTabPage"})
-    @EnableFeatures({ChromeFeatureList.NTP_AURORA_V2 + ":action_chips/1"})
+    @EnableFeatures({
+        ChromeFeatureList.NTP_AURORA,
+        ChromeFeatureList.NTP_AURORA_V2 + ":action_chips/1"
+    })
     @DisableFeatures({OmniboxFeatureList.OMNIBOX_MULTIMODAL_INPUT})
     @DisableIf.Device(DeviceFormFactor.DESKTOP)
     public void testAiModeButton_auroraV2Redirect() {

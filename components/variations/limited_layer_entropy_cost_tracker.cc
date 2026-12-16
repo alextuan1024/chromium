@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <ranges>
+#include <utility>
 
 #include "base/check_op.h"
 #include "base/debug/dump_without_crashing.h"
@@ -19,6 +21,7 @@
 #include "base/numerics/safe_conversions.h"
 #include "components/variations/experiment_group_ids.h"
 #include "components/variations/variations_layers.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 
 namespace variations {
 namespace {
@@ -34,16 +37,39 @@ int64_t GetTimestamp(int64_t t, int64_t default_if_not_valid) {
   return t <= kMinTimeStamp ? default_if_not_valid : t;
 }
 
-int64_t GetWebVisibilityStartTime(const Study& study) {
-  return std::max(
-      GetTimestamp(study.filter().start_date(), kMinTimeStamp),
-      GetTimestamp(study.google_web_visibility_start_date(), kMinTimeStamp));
-}
+// Returns the effective `[start, end)` visibility window (with `start < end`)
+// for `study`, or `std::nullopt` if the study can never be visible at runtime.
+std::optional<std::pair<int64_t, int64_t>> GetWebVisibilityWindow(
+    const Study& study) {
+  const int64_t filter_start =
+      GetTimestamp(study.filter().start_date(), kMinTimeStamp);
+  const int64_t filter_end =
+      GetTimestamp(study.filter().end_date(), kMaxTimeStamp);
+  const int64_t gws_start =
+      GetTimestamp(study.google_web_visibility_start_date(), kMinTimeStamp);
+  const int64_t gws_end =
+      GetTimestamp(study.google_web_visibility_end_date(), kMaxTimeStamp);
 
-int64_t GetWebVisibilityEndTime(const Study& study) {
-  return std::min(
-      GetTimestamp(study.filter().end_date(), kMaxTimeStamp),
-      GetTimestamp(study.google_web_visibility_end_date(), kMaxTimeStamp));
+  // Strictly inverted filter dates never pass `CheckStudyStartDate()` and
+  // `CheckStudyEndDate()` (which use inclusive `>=` bounds), and empty or
+  // inverted GWS visibility dates yield an empty `TimeWindow` where
+  // `TimeWindow::Contains()` is always false.
+  if (filter_start > filter_end || gws_start >= gws_end) {
+    return std::nullopt;
+  }
+
+  const int64_t start_time = std::max(filter_start, gws_start);
+  const int64_t end_time = std::min(filter_end, gws_end);
+  if (start_time < end_time) {
+    return std::pair{start_time, end_time};
+  }
+
+  // Both filter and GWS windows can individually pass (e.g.
+  // `filter.start_date == filter.end_date`, or cross-field windows such as
+  // `google_web_visibility_start_date >= filter.end_date`). Since
+  // `GetWebVisibilityTimeWindow()` does not enforce filter dates, fall back to
+  // the non-empty GWS visibility window `[gws_start, gws_end)`.
+  return std::pair{gws_start, gws_end};
 }
 
 // Converts a probability value (represented by numerator/denominator) to an
@@ -145,18 +171,28 @@ LimitedLayerEntropyCostTracker::LimitedLayerEntropyCostTracker(
 
   // Compute the entropy used by each layer member keyed by its memberID.
   entropy_events_by_member_id_.reserve(layer_members.size());
+  absl::flat_hash_set<uint32_t> seen_member_ids;
+  seen_member_ids.reserve(layer_members.size());
   for (const auto& member : layer_members) {
     if (member.id() == kInvalidLayerMemberId) {
       Invalidate();
       return;
     }
-    auto [iterator, inserted] =
-        entropy_events_by_member_id_.emplace(member.id(), EntropyEventList());
-    if (!inserted) {
+    if (!seen_member_ids.insert(member.id()).second) {
       // => Duplicated layer member ID.
       Invalidate();
       return;
     }
+    if (member.slots().empty()) {
+      // Skip members with no slot ranges: no client can match them, and
+      // computing member entropy for 0 slots would hit
+      // `CHECK_GT(numerator, 0u)`. Any study referencing this member will be
+      // rejected in `AddEntropyUsedByStudy()`.
+      continue;
+    }
+    auto [iterator, inserted] =
+        entropy_events_by_member_id_.emplace(member.id(), EntropyEventList());
+    CHECK(inserted);
 
     // Add an entropy event at kMinTimeStamp, representing the initial entropy
     // state of the layer member before any study assignments. I.e., the entropy
@@ -201,10 +237,7 @@ bool LimitedLayerEntropyCostTracker::AddEntropyUsedByStudy(const Study& study) {
     Invalidate();
     return false;
   }
-  const auto& layer_member_ids =
-      layer_ref.layer_member_ids().empty()
-          ? VariationsLayers::FallbackLayerMemberIds(layer_ref)
-          : layer_ref.layer_member_ids();
+  const auto& layer_member_ids = layer_ref.layer_member_ids();
   if (layer_member_ids.empty()) {
     Invalidate();
     return false;
@@ -225,6 +258,13 @@ bool LimitedLayerEntropyCostTracker::AddEntropyUsedByStudy(const Study& study) {
   if (!ConsumesEntropy(study)) {
     return true;
   }
+  const std::optional<std::pair<int64_t, int64_t>> visibility_window =
+      GetWebVisibilityWindow(study);
+  if (!visibility_window.has_value()) {
+    return true;
+  }
+  const auto [start_time, end_time] = *visibility_window;
+  CHECK_LT(start_time, end_time);
   members_with_entropy_consuming_studies_.insert(layer_member_ids.begin(),
                                                  layer_member_ids.end());
   const double study_entropy = GetEntropyUsedByStudy(study);
@@ -236,9 +276,6 @@ bool LimitedLayerEntropyCostTracker::AddEntropyUsedByStudy(const Study& study) {
     // in which the study runs.
     return true;
   }
-
-  const int64_t start_time = GetWebVisibilityStartTime(study);
-  const int64_t end_time = GetWebVisibilityEndTime(study);
 
   // Update the entropy events for each layer member referenced by the study.
   // It is assumed that layer member references have already been validated by

@@ -23,6 +23,8 @@
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/actor/ui/actor_ui_metrics.h"
+#include "chrome/browser/agents/agent_service.h"
+#include "chrome/browser/agents/agent_service_factory.h"
 #include "chrome/browser/command_updater.h"
 #include "chrome/browser/glic/browser_ui/activity_list_bubble/glic_activity_list_bubble.h"
 #include "chrome/browser/glic/browser_ui/activity_list_bubble/glic_activity_list_bubble_controller.h"
@@ -69,6 +71,7 @@
 #include "chrome/browser/ui/toolbar/chrome_labs/chrome_labs_utils.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/view_ids.h"
+#include "chrome/browser/ui/views/agents/agent_toolbar_buttons_container.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_bubble_view.h"
 #include "chrome/browser/ui/views/contextual_tasks/contextual_tasks_close_tab_button.h"
 #include "chrome/browser/ui/views/extensions/extension_popup.h"
@@ -114,7 +117,6 @@
 #include "chrome/browser/ui/views/toolbar/webui_back_forward_control.h"
 #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view.h"
 #include "chrome/browser/ui/views/zoom/zoom_view_controller.h"
-#include "chrome/browser/ui/waap/initial_webui_window_metrics_manager.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
 #include "chrome/browser/web_applications/link_capturing_features.h"
@@ -234,6 +236,7 @@ bool IsPositionInWindowCaptionForView(const views::View* view,
     }
     // Recurse into known icon container types to check their children.
     if (views::IsViewClass<ToolbarIconContainerView>(child) ||
+        views::IsViewClass<agents::AgentToolbarButtonsContainer>(child) ||
         views::IsViewClass<page_actions::PageActionContainerView>(child)) {
       const gfx::Point point_in_child =
           views::View::ConvertPointToTarget(view, child, point);
@@ -478,15 +481,7 @@ void ToolbarView::Init() {
   }
 
   if (!features::IsWebUIReloadButtonEnabled()) {
-    // TODO(crbug.com/548363252): Align `IsWebUIToolbarEnabled()` and
-    // `IsWebUIReloadButtonEnabled()` metrics gating so `OnCreated()` is not
-    // called by both `WebUIToolbarWebView` and `ReloadButton` when another
-    // WebUI toolbar element is enabled without `kWebUIReloadButton`.
-    auto* window_manager = InitialWebUIWindowMetricsManager::From(browser_);
-    reload_ = AddChildView(std::make_unique<ReloadButton>(
-        browser_->GetProfile(),
-        chrome::BrowserCommandController::From(browser_),
-        window_manager ? &window_manager->GetMetricsDispatcher() : nullptr));
+    reload_ = AddChildView(std::make_unique<ReloadButton>(browser_));
   }
 
   if (!features::IsWebUIHomeButtonEnabled()) {
@@ -506,11 +501,36 @@ void ToolbarView::Init() {
     location_bar_ = toolbar_webview_->GetLocationBar();
   }
 
+  auto maybe_add_agent_buttons = [&]() {
+    // Agent entry points sit immediately left of the Glic button. The service
+    // is null for profiles that don't support agents.
+    // TODO(erikchen): Support the WebUI location bar.
+    if (location_bar_view_) {
+      if (agents::AgentService* agent_service =
+              agents::AgentServiceFactory::GetForProfile(
+                  browser_->GetProfile())) {
+        agent_buttons_container_ =
+            AddChildView(std::make_unique<agents::AgentToolbarButtonsContainer>(
+                browser_, *agent_service));
+      }
+    }
+  };
+
+  if (features::IsWebUIGlicButtonEnabled() && toolbar_webview_ &&
+      glic::GlicEnabling::IsProfileEligible(browser_view_->GetProfile()) &&
+      base::FeatureList::IsEnabled(features::kGlicActorUi) &&
+      features::kGlicActorUiTaskIcon.Get()) {
+    glic_secondary_button_ = toolbar_webview_->GetGlicActorTaskIconControl();
+  }
+
   bool is_glic_left_of_profile =
       features::kGlicToolbarButtonLocationParam.Get() ==
           features::GlicToolbarButtonLocation::kLeftOfProfileChip ||
       features::kGlicToolbarButtonLocationParam.Get() ==
           features::GlicToolbarButtonLocation::kLeftOfProfileChipWithBackground;
+  if (!is_glic_left_of_profile) {
+    maybe_add_agent_buttons();
+  }
   if (glic::GlicEnabling::IsProfileEligible(browser_view_->GetProfile()) &&
       !is_glic_left_of_profile) {
     if (features::IsWebUIGlicButtonEnabled() && toolbar_webview_) {
@@ -605,6 +625,9 @@ void ToolbarView::Init() {
     }
   }
 
+  if (is_glic_left_of_profile) {
+    maybe_add_agent_buttons();
+  }
   if (is_glic_left_of_profile &&
       glic::GlicEnabling::IsProfileEligible(browser_view_->GetProfile())) {
     if (features::IsWebUIGlicButtonEnabled() && toolbar_webview_) {
@@ -707,6 +730,7 @@ void ToolbarView::Init() {
   if (glic::GlicEnabling::IsProfileEligible(browser_view_->GetProfile())) {
     UpdateGlicButtonVisibility();
   }
+  UpdateAgentButtonsVisibility();
 
   InitLayout();
 
@@ -755,6 +779,7 @@ void ToolbarView::OnVerticalTabStripModeChanged(
   }
   UpdateGlicButtonVisibility();
   UpdateGlicSecondaryButtonVisibility();
+  UpdateAgentButtonsVisibility();
   // Invalidate the layout cache so responsive buttons (forward, home, split,
   // etc) re-evaluate their visibility against the final toolbar width, clearing
   // out any zeroed out state from intermediate layout passes.
@@ -793,23 +818,20 @@ ToolbarView::CreateGlicSecondaryButton() {
   glic_secondary_button->SetProperty(views::kCrossAxisAlignmentKey,
                                      views::LayoutAlignment::kCenter);
 
-  if (base::FeatureList::IsEnabled(features::kToolbarGlicButtonResizing)) {
-    glic_secondary_button->SetProperty(
-        views::kFlexBehaviorKey,
-        views::FlexSpecification(
-            views::LayoutOrientation::kHorizontal,
-            views::MinimumFlexSizeRule::kPreferredSnapToMinimum,
-            views::MaximumFlexSizeRule::kPreferred));
-  }
+  glic_secondary_button->SetProperty(
+      views::kFlexBehaviorKey,
+      views::FlexSpecification(
+          views::LayoutOrientation::kHorizontal,
+          views::MinimumFlexSizeRule::kPreferredSnapToMinimum,
+          views::MaximumFlexSizeRule::kPreferred));
 
   return glic_secondary_button;
 }
 
 void ToolbarView::OnGlicSecondaryButtonClicked() {
   if (base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
-    if (glic_split_button_controller_ && glic_secondary_button_view_) {
-      glic_secondary_button_view_->ToggleActivityBubble(
-          *glic_split_button_controller_);
+    if (glic_split_button_controller_) {
+      glic_split_button_controller_->OnSecondaryButtonClicked();
     }
     return;
   }
@@ -921,19 +943,13 @@ void ToolbarView::OnTriggerGlicNudgeUI(glic::NudgeParams params) {
   }
   if (!params.label.empty()) {
     glic_button_->SetNudgeLabel(std::move(params.label));
-    if (glic_button_view_) {
-      ShowToolbarNudge(GlicNudgeTarget::kGlicButton);
-    } else {
-      glic_button_->SetIsShowingNudge(true);
-    }
+    ShowToolbarNudge(GlicNudgeTarget::kGlicButton);
   }
 }
 
 void ToolbarView::OnHideGlicNudgeUI() {
-  if (glic_button_view_) {
+  if (glic_button_) {
     HideToolbarNudge(GlicNudgeTarget::kGlicButton);
-  } else if (glic_button_) {
-    glic_button_->SetIsShowingNudge(false);
   }
 }
 
@@ -945,7 +961,7 @@ void ToolbarView::SetGlicSecondaryNudgeLabel(
 }
 
 void ToolbarView::TriggerGlicSecondaryNudge(const std::u16string& nudge_label) {
-  if (!glic_button_view_ || !glic_secondary_button_) {
+  if (!glic_button_ || !glic_secondary_button_) {
     return;
   }
   if (GetIsShowingGlicNudge()) {
@@ -958,19 +974,20 @@ void ToolbarView::TriggerGlicSecondaryNudge(const std::u16string& nudge_label) {
 }
 
 void ToolbarView::ShowGlicSecondaryNudge(const std::u16string nudge_label) {
-  if (!glic_button_view_ || !glic_secondary_button_) {
+  if (!glic_button_ || !glic_secondary_button_) {
     return;
   }
-  // Start animation for minimizing the glic button.
-  glic_button_view_->Collapse();
+  if (glic_button_view_) {
+    // Start animation for minimizing the glic button.
+    glic_button_view_->Collapse();
+  }
   ShowGlicSecondaryButton();
   glic_secondary_button_->ShowNudgeLabel(nudge_label);
   ShowToolbarNudge(GlicNudgeTarget::kActorTaskIcon);
 }
 
 void ToolbarView::ShowGlicSecondaryButton() {
-  if (!glic_button_view_ || !glic_secondary_button_ ||
-      !glic_actor_button_container_) {
+  if (!glic_button_ || !glic_secondary_button_) {
     return;
   }
   // If the nudge is showing (ex: previous state was CheckTasks), hide the
@@ -979,19 +996,28 @@ void ToolbarView::ShowGlicSecondaryButton() {
     HideToolbarNudge(GlicNudgeTarget::kActorTaskIcon);
     return;
   }
-  glic_button_view_ =
-      glic_actor_button_container_->InsertGlicButton(glic_button_view_.get());
-  glic_button_ = glic_button_view_;
+  if (glic_button_view_) {
+    CHECK(glic_actor_button_container_);
+    glic_button_view_ =
+        glic_actor_button_container_->InsertGlicButton(glic_button_view_.get());
+    glic_button_ = glic_button_view_;
+  }
   SetGlicSecondaryButtonShowState(true);
-  SetGlicShowState(true);
-  if (!base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+  if (glic::GlicEnabling::ShouldShowGlicButton(browser_->GetProfile())) {
+    SetGlicShowState(true);
+  } else {
+    UpdateGlicButtonVisibility();
+  }
+  if (glic_button_view_ &&
+      !base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
     glic_button_view_->Collapse();
   }
   glic_button_->SetIsSplit(true);
   UpdateGlicActorButtonContainerBorders();
 
-  if (glic_secondary_button_view_->GetAnimationMode() ==
-      glic::AnimationMode::kEntry) {
+  if (glic_secondary_button_view_ &&
+      glic_secondary_button_view_->GetAnimationMode() ==
+          glic::AnimationMode::kEntry) {
     // TODO(crbug.com/484389669): Create animation session to being animation of
     // nudge.
     glic_secondary_button_view_->SetAnimationMode(glic::AnimationMode::kNudge);
@@ -1004,16 +1030,19 @@ void ToolbarView::HideGlicSecondaryButton() {
     return;
   }
 
-  // If it's already hidden, do nothing.
-  if (!glic_secondary_button_->IsVisible() &&
+  // If no task is showing the icon, do nothing. The icon can be hidden while
+  // `should_show_glic_secondary_button_` is true, e.g. with horizontal tabs
+  // while the tab strip shows the Glic button.
+  if (!should_show_glic_secondary_button_ &&
       !glic_secondary_button_->GetIsShowingNudge()) {
     return;
   }
   glic_secondary_button_->SetIsShowingNudge(false);
 
   // TODO(crbug.com/484389669): Toolbar glic actor animations
-  if (glic_secondary_button_view_->GetAnimationMode() ==
-      glic::AnimationMode::kNudge) {
+  if (glic_secondary_button_view_ &&
+      glic_secondary_button_view_->GetAnimationMode() ==
+          glic::AnimationMode::kNudge) {
     // TODO(crbug.com/484389669): Create animation session to being animation of
     // nudge.
     glic_secondary_button_view_->SetAnimationMode(glic::AnimationMode::kEntry);
@@ -1044,11 +1073,13 @@ void ToolbarView::ShowActivityListBubble() {
     return;
   }
   if (activity_list_bubble_) {
+    // The closed bubble is kept until another one replaces it. It reports its
+    // widget's destruction if the actor task icon drops the anchor request.
     activity_list_bubble_->Close();
-    activity_list_bubble_.reset();
   }
   glic_secondary_button_->GetBubbleAnchorAsync(base::BindOnce(
-      &ToolbarView::ShowActivityListBubbleAt, weak_ptr_factory_.GetWeakPtr()));
+      &ToolbarView::ShowActivityListBubbleAt,
+      activity_list_bubble_anchor_weak_ptr_factory_.GetWeakPtr()));
 }
 
 void ToolbarView::ShowActivityListBubbleAt(views::BubbleAnchor anchor) {
@@ -1067,7 +1098,24 @@ void ToolbarView::ShowActivityListBubbleAt(views::BubbleAnchor anchor) {
   }
 }
 
+void ToolbarView::UpdateActivityListBubble() {
+  if (!glic_secondary_button_ || !IsActivityListBubbleShowing()) {
+    return;
+  }
+  if (!glic_secondary_button_->CanShowActivityListBubble()) {
+    CloseActivityListBubble();
+    return;
+  }
+  if (auto* controller =
+          glic::GlicActivityListBubbleController::From(browser_)) {
+    activity_list_bubble_->UpdateRows(controller->CreateRowViewModels());
+  }
+}
+
 void ToolbarView::CloseActivityListBubble() {
+  // Drops a request that is still waiting for its anchor, so the bubble does
+  // not open after it was closed.
+  activity_list_bubble_anchor_weak_ptr_factory_.InvalidateWeakPtrs();
   if (activity_list_bubble_) {
     activity_list_bubble_->Close();
   }
@@ -1078,8 +1126,7 @@ bool ToolbarView::IsActivityListBubbleShowing() {
 }
 
 void ToolbarView::FinalizeHideGlicSecondaryButton() {
-  if (!glic_button_view_ || !glic_secondary_button_ ||
-      !glic_actor_button_container_) {
+  if (!glic_button_ || !glic_secondary_button_) {
     return;
   }
   // Reset Nudge State
@@ -1087,28 +1134,35 @@ void ToolbarView::FinalizeHideGlicSecondaryButton() {
     // TODO(crbug.com/484389669): Glic actor nudge animation
     glic_secondary_button_->SetIsShowingNudge(false);
   }
-  glic_secondary_button_->SetVisible(false);
+  // Hides the icon and keeps UpdateGlicSecondaryButtonVisibility() from showing
+  // it again when the tab strip orientation changes.
+  SetGlicSecondaryButtonShowState(false);
   glic_secondary_button_->SetTaskIconToDefault();
 
-  if (glic_button_view_->parent() != this) {
-    size_t insertion_index = 0;
-    if (glic_button_divider_) {
-      insertion_index = GetIndexOf(glic_button_divider_.get()).value();
-    } else if (avatar_) {
-      insertion_index = GetIndexOf(avatar_.get()).value();
-    } else {
-      CHECK(overflow_button_);
-      insertion_index = GetIndexOf(overflow_button_.get()).value();
+  if (glic_button_view_) {
+    CHECK(glic_actor_button_container_);
+    if (glic_button_view_->parent() != this) {
+      size_t insertion_index = 0;
+      if (glic_button_divider_) {
+        insertion_index = GetIndexOf(glic_button_divider_.get()).value();
+      } else if (avatar_) {
+        insertion_index = GetIndexOf(avatar_.get()).value();
+      } else {
+        CHECK(overflow_button_);
+        insertion_index = GetIndexOf(overflow_button_.get()).value();
+      }
+      glic_button_view_ =
+          AddChildViewAt(glic_button_view_.get(), insertion_index);
+      glic_button_ = glic_button_view_;
     }
-    glic_button_view_ =
-        AddChildViewAt(glic_button_view_.get(), insertion_index);
-    glic_button_ = glic_button_view_;
+    glic_actor_button_container_->SetVisible(false);
+    glic_button_view_->Expand();
   }
-  glic_actor_button_container_->SetVisible(false);
-  glic_button_view_->Expand();
   glic_button_->SetIsSplit(false);
-  // Reset the animation mode for the next time the icon is shown.
-  glic_secondary_button_view_->SetAnimationMode(glic::AnimationMode::kEntry);
+  if (glic_secondary_button_view_) {
+    // Reset the animation mode for the next time the icon is shown.
+    glic_secondary_button_view_->SetAnimationMode(glic::AnimationMode::kEntry);
+  }
   UpdateGlicActorButtonContainerBorders();
 }
 
@@ -1130,14 +1184,18 @@ void ToolbarView::ExecuteShowToolbarNudge(GlicNudgeTarget target) {
   switch (target) {
     case GlicNudgeTarget::kGlicButton:
       glic_button_->SetIsShowingNudge(true);
-      // Reset the margins.
-      glic_button_view_->SetProperty(views::kMarginsKey, gfx::Insets());
+      if (glic_button_view_) {
+        // Reset the margins.
+        glic_button_view_->SetProperty(views::kMarginsKey, gfx::Insets());
+      }
       return;
     case GlicNudgeTarget::kActorTaskIcon:
       glic_secondary_button_->SetIsShowingNudge(true);
-      // Reset the margins.
-      glic_secondary_button_view_->SetProperty(views::kMarginsKey,
-                                              gfx::Insets());
+      if (glic_secondary_button_view_) {
+        // Reset the margins.
+        glic_secondary_button_view_->SetProperty(views::kMarginsKey,
+                                                 gfx::Insets());
+      }
       return;
   }
 }
@@ -1150,7 +1208,7 @@ void ToolbarView::ExecuteHideToolbarNudge(GlicNudgeTarget target) {
       }
       // Since the glic button is still visible in its hidden state we need to
       // have a special case to query if it's in its Hide state.
-      if (glic_button_view_->GetWidthFactor() == 0.0) {
+      if (glic_button_view_ && glic_button_view_->GetWidthFactor() == 0.0) {
         return;
       }
       glic_button_->SetIsShowingNudge(false);
@@ -1206,9 +1264,16 @@ void ToolbarView::UpdateGlicButtonVisibility() {
   }
 
   if (glic_actor_button_container_) {
-    // glic_actor_button_container_ should only be visible at the same time as
-    // glic_button_.
-    glic_actor_button_container_->SetVisible(is_glic_visible);
+    // glic_actor_button_container_ should only be visible when glic_button_ is
+    // visible and the secondary button is shown.
+    glic_actor_button_container_->SetVisible(
+        is_glic_visible && should_show_glic_secondary_button_);
+  } else if (glic_secondary_button_) {
+    // The WebUI toolbar has no container, so the actor task icon is told
+    // directly whether it can show.
+    CHECK(toolbar_webview_);
+    toolbar_webview_->GetGlicActorTaskIconControl()->SetCanShow(
+        is_glic_visible);
   }
   bool is_glic_left_of_profile =
       base::FeatureList::IsEnabled(features::kGlicToolbarButtonLocation) &&
@@ -1219,6 +1284,40 @@ void ToolbarView::UpdateGlicButtonVisibility() {
   glic_button_->UpdateStyle(is_glic_left_of_profile && !is_secondary_button_visible);
 }
 
+void ToolbarView::UpdateAgentButtonsVisibility() {
+  const bool show_in_tabstrip = IsGlicShownInTabStrip();
+  auto* tabstrip_container =
+      browser_view_->GetTabStripAgentToolbarButtonsContainer();
+  if (!agent_buttons_container_) {
+    if (tabstrip_container && !show_in_tabstrip) {
+      tabstrip_container->SetActiveSidePanelExtensionId(std::nullopt);
+    }
+    return;
+  }
+
+  if (tabstrip_container) {
+    auto* from_container =
+        show_in_tabstrip ? agent_buttons_container_.get() : tabstrip_container;
+    auto* to_container =
+        show_in_tabstrip ? tabstrip_container : agent_buttons_container_.get();
+    if (const auto& active_id =
+            from_container->active_side_panel_extension_id()) {
+      to_container->SetActiveSidePanelExtensionId(active_id);
+      from_container->SetActiveSidePanelExtensionId(std::nullopt);
+    }
+  }
+  agent_buttons_container_->SetCanShow(!show_in_tabstrip);
+}
+
+bool ToolbarView::IsGlicShownInTabStrip() const {
+  if (should_display_vertical_tabs_) {
+    return false;
+  }
+  auto* tabstrip_container =
+      browser_view_->GetTabStripAgentToolbarButtonsContainer();
+  return tabstrip_container && tabstrip_container->can_show();
+}
+
 void ToolbarView::SetGlicSecondaryButtonShowState(bool show) {
   should_show_glic_secondary_button_ = show;
   UpdateGlicSecondaryButtonVisibility();
@@ -1227,6 +1326,23 @@ void ToolbarView::SetGlicSecondaryButtonShowState(bool show) {
 void ToolbarView::SetGlicShowState(bool show) {
   should_show_glic_button_ = show;
   UpdateGlicButtonVisibility();
+}
+
+bool ToolbarView::CanPlayGlicWayfindingCue() const {
+  // Only the Views button has the cue.
+  return glic_button_view_ != nullptr;
+}
+
+void ToolbarView::SetHoldingGlicWayfindingOpenLook(bool hold) {
+  if (glic_button_view_) {
+    glic_button_view_->SetHoldingWayfindingOpenLook(hold);
+  }
+}
+
+void ToolbarView::PlayGlicWayfindingCue() {
+  if (CanPlayGlicWayfindingCue()) {
+    glic_button_view_->PlayWayfindingCue();
+  }
 }
 
 void ToolbarView::SetGlicPanelIsOpen(bool open) {
@@ -1647,21 +1763,19 @@ void ToolbarView::InitLayout() {
   // This will cause them to be the first ones to drop out or shrink to minimum.
   // Order 1 - kOrderOffset will be assigned to new flex-able elements.
   constexpr int kOrderOffset = 1000;
-  // If kOmniboxResizingPrioritization is enabled, give the location bar the
-  // highest priority as it will first shrink down to its soft minimum but won't
-  // hit its hard minimum until all other items have dropped out.
-  const int location_bar_flex_order =
-      base::FeatureList::IsEnabled(features::kOmniboxResizingPrioritization)
-          ? 1
-          : kOrderOffset + 1;
+  // Give the location bar the highest priority as it will first shrink down to
+  // its soft minimum but won't hit its hard minimum until all other items have
+  // dropped out.
+  constexpr int kLocationBarFlexOrder = 1;
   constexpr int kToolbarActionsFlexOrder = kOrderOffset + 2;
   constexpr int kExtensionsFlexOrder = kOrderOffset + 3;
+  constexpr int kAgentButtonsFlexOrder = kOrderOffset + 4;
 
   const views::FlexSpecification location_bar_flex_rule =
       views::FlexSpecification(views::LayoutOrientation::kHorizontal,
                                views::MinimumFlexSizeRule::kScaleToMinimum,
                                views::MaximumFlexSizeRule::kUnbounded)
-          .WithOrder(location_bar_flex_order);
+          .WithOrder(kLocationBarFlexOrder);
 
   layout_manager_ = SetLayoutManager(std::make_unique<views::FlexLayout>());
 
@@ -1689,6 +1803,18 @@ void ToolbarView::InitLayout() {
                                        extensions_flex_rule);
   }
 
+  if (agent_buttons_container_) {
+    // The agent buttons are shown at their preferred size or not at all, and
+    // drop out before the other flexible toolbar items.
+    agent_buttons_container_->SetProperty(
+        views::kFlexBehaviorKey,
+        views::FlexSpecification(
+            views::LayoutOrientation::kHorizontal,
+            views::MinimumFlexSizeRule::kPreferredSnapToZero,
+            views::MaximumFlexSizeRule::kPreferred)
+            .WithOrder(kAgentButtonsFlexOrder));
+  }
+
   if (pinned_toolbar_actions_container_) {
     pinned_toolbar_actions_container_->SetProperty(
         views::kFlexBehaviorKey,
@@ -1705,8 +1831,7 @@ void ToolbarView::InitLayout() {
             0, GetLayoutConstant(LayoutConstant::kToolbarDividerSpacing)));
   }
 
-  if (glic_button_view_ &&
-      base::FeatureList::IsEnabled(features::kToolbarGlicButtonResizing)) {
+  if (glic_button_view_) {
     glic_button_view_->SetProperty(
         views::kFlexBehaviorKey,
         views::FlexSpecification(
@@ -1715,8 +1840,7 @@ void ToolbarView::InitLayout() {
             views::MaximumFlexSizeRule::kPreferred));
   }
 
-  if (app_menu_button_ &&
-      base::FeatureList::IsEnabled(features::kToolbarAppMenuLabelResizing)) {
+  if (app_menu_button_) {
     app_menu_button_->SetProperty(
         views::kFlexBehaviorKey,
         views::FlexSpecification(views::LayoutOrientation::kHorizontal,
@@ -1724,8 +1848,7 @@ void ToolbarView::InitLayout() {
                                  views::MaximumFlexSizeRule::kPreferred));
   }
 
-  if (avatar_ &&
-      base::FeatureList::IsEnabled(features::kToolbarProfileChipResizing)) {
+  if (avatar_) {
     // Flex order for the profile avatar button is determined by the
     // `toolbar_controller`.
     avatar_->SetProperty(
@@ -1745,8 +1868,7 @@ void ToolbarView::InitLayout() {
   // If there are any non-WebUI controls, needs to set up the ToolbarController
   // to handle overflow. Otherwise, the toolbar controller is not needed.
   if (!features::IsWebUIToolbarFullyEnabled()) {
-    // Order 1 is reserved for the location bar if
-    // kOmniboxResizingPrioritization is enabled.
+    // Order 1 is reserved for the location bar.
     constexpr int kToolbarFlexOrderStart = 2;
 
     // TODO(crbug.com/40929989): Ignore containers till issue addressed.
@@ -1764,7 +1886,7 @@ void ToolbarView::InitLayout() {
           views::kFlexBehaviorKey,
           toolbar_webview_->GetFlexSpecification(
               toolbar_controller_->webui_toolbar_button_flex_order(),
-              location_bar_flex_order));
+              kLocationBarFlexOrder));
     } else {
       // If `toolbar_controller_` is nullptr, then the WebUI toolbar is managing
       // all controls, so don't need to worry about integrating with
@@ -1921,6 +2043,14 @@ PinnedToolbarActions* ToolbarView::GetPinnedToolbarActions() {
   return pinned_toolbar_actions_;
 }
 
+agents::AgentToolbarButtonsContainer*
+ToolbarView::GetAgentToolbarButtonsContainer() {
+  if (IsGlicShownInTabStrip()) {
+    return browser_view_->GetTabStripAgentToolbarButtonsContainer();
+  }
+  return agent_buttons_container_;
+}
+
 gfx::Size ToolbarView::GetToolbarButtonSize() const {
   // Since DisplayMode::kLocation is for a slimline toolbar showing only compact
   // location bar used for popups, toolbar buttons (ie downloads) must be
@@ -1995,10 +2125,14 @@ gfx::Rect ToolbarView::GetFindBarBoundingBox(int contents_bottom) {
 }
 
 void ToolbarView::FocusToolbar() {
-  SetPaneFocus(nullptr);
-  if (toolbar_webview_) {
-    toolbar_webview_->AdjustForToolbarFocus();
+  if (GetVisible() && toolbar_webview_) {
+    if (views::View* first = GetFirstFocusableChild();
+        first && toolbar_webview_->Contains(first)) {
+      toolbar_webview_->FocusFirstFocusable();
+      return;
+    }
   }
+  SetPaneFocus(/*initial_focus=*/nullptr);
 }
 
 views::AccessiblePaneView* ToolbarView::GetAsAccessiblePaneView() {

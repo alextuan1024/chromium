@@ -35,6 +35,7 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/path_service.h"
 #include "base/rand_util.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/task/bind_post_task.h"
@@ -101,6 +102,17 @@
 namespace content {
 
 namespace {
+
+bool PlatformSupportsVulkanCompositing() {
+#if BUILDFLAG(IS_OZONE)
+  if (ui::OzonePlatform::IsInitialized()) {
+    return ui::OzonePlatform::GetInstance()
+        ->GetPlatformProperties()
+        .supports_vulkan_compositing;
+  }
+#endif
+  return true;
+}
 
 #if BUILDFLAG(IS_ANDROID)
 // NOINLINE to ensure this function is used in crash reports.
@@ -517,7 +529,14 @@ void GpuDataManagerImplPrivate::InitializeGpuModes() {
           early_feature_check
               ? features::IsSkiaGraphiteEnabled(command_line)
               : !command_line->HasSwitch(switches::kDisableSkiaGraphite);
-      const bool can_use_vulkan = features::IsUsingVulkan();
+      const bool vulkan_requested = features::IsUsingVulkan();
+      const bool can_use_vulkan =
+          vulkan_requested && PlatformSupportsVulkanCompositing();
+      if (vulkan_requested && !can_use_vulkan && !can_use_graphite) {
+        LOG(WARNING)
+            << "Vulkan compositing is not supported by the current platform; "
+               "falling back to GL.";
+      }
       if (can_use_graphite) {
         fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GRAPHITE);
       } else if (can_use_vulkan) {
@@ -1052,6 +1071,7 @@ void GpuDataManagerImplPrivate::TerminateInfoCollectionGpuProcess() {
 
   // GpuProcessHost::Get() calls GpuDataManagerImpl functions and causes a
   // re-entry of lock.
+  owner_->lock_.AssertAcquired();
   base::AutoUnlock unlock(owner_->lock_);
   // GpuProcessHost::Get() only runs on the IO thread. Get() can be called
   // directly here from TerminateInfoCollectionGpuProcess(), which also runs on
@@ -1328,13 +1348,20 @@ void GpuDataManagerImplPrivate::UpdateGpuPreferences(
 #endif
 
   gpu_preferences->gr_context_type = gpu::GpuModeToGrContextType(gpu_mode_);
-  // Omit use_vulkan if the context type doesn't use Vulkan. For Graphite, we
-  // keep use_vulkan because it might be needed when falling back to Vulkan
-  // later.
+  const bool can_fallback_to_vulkan =
+      gpu_mode_ == gpu::GpuMode::HARDWARE_GRAPHITE &&
+      features::IsUsingVulkan() && PlatformSupportsVulkanCompositing();
+  // Omit use_vulkan if the context type doesn't use Vulkan. For Graphite, keep
+  // use_vulkan only when falling back to Vulkan is supported.
   switch (gpu_preferences->gr_context_type) {
     case gpu::GrContextType::kGL:
     case gpu::GrContextType::kNone:
       gpu_preferences->use_vulkan = gpu::VulkanImplementationName::kNone;
+      break;
+    case gpu::GrContextType::kGraphiteDawn:
+      if (!can_fallback_to_vulkan) {
+        gpu_preferences->use_vulkan = gpu::VulkanImplementationName::kNone;
+      }
       break;
     default:
       break;
@@ -1342,8 +1369,7 @@ void GpuDataManagerImplPrivate::UpdateGpuPreferences(
 
   gpu_preferences->fallback_gr_context_types.clear();
 
-  if (gpu_mode_ == gpu::GpuMode::HARDWARE_GRAPHITE &&
-      features::IsUsingVulkan()) {
+  if (can_fallback_to_vulkan) {
     // We add kVulkan to fallback types for the GPU process to fall back from
     // kGraphiteDawn if the GPU detects that Graphite is blocklisted or the
     // feature is disabled.
@@ -1438,8 +1464,20 @@ base::ListValue GpuDataManagerImplPrivate::GetLogMessages() const {
   return value;
 }
 
+std::vector<std::string> GpuDataManagerImplPrivate::GetLogMessagesAsStrings()
+    const {
+  std::vector<std::string> messages;
+  messages.reserve(log_messages_.size());
+  for (const auto& log_message : log_messages_) {
+    messages.push_back(
+        base::StrCat({log_message.header, ": ", log_message.message}));
+  }
+  return messages;
+}
+
 void GpuDataManagerImplPrivate::OnDisplayAdded(
     const display::Display& new_display) {
+  owner_->lock_.AssertAcquired();
   base::AutoUnlock unlock(owner_->lock_);
 
   // Pass the notification to the GPU process to notify observers there.
@@ -1453,6 +1491,7 @@ void GpuDataManagerImplPrivate::OnDisplayAdded(
 
 void GpuDataManagerImplPrivate::OnDisplaysRemoved(
     const display::Displays& removed_displays) {
+  owner_->lock_.AssertAcquired();
   base::AutoUnlock unlock(owner_->lock_);
 
   // Pass the notification to the GPU process to notify observers there.
@@ -1467,6 +1506,7 @@ void GpuDataManagerImplPrivate::OnDisplaysRemoved(
 void GpuDataManagerImplPrivate::OnDisplayMetricsChanged(
     const display::Display& display,
     uint32_t changed_metrics) {
+  owner_->lock_.AssertAcquired();
   base::AutoUnlock unlock(owner_->lock_);
 
   // Pass the notification to the GPU process to notify observers there.
@@ -1676,5 +1716,15 @@ bool GpuDataManagerImplPrivate::IsGpuMemoryBufferNV12Supported() {
   return gpu_extra_info_.is_gmb_nv12_supported;
 }
 #endif  // BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(IS_ANDROID)
+void GpuDataManagerImplPrivate::SetAndroidIsolated(bool android_isolated) {
+  android_isolated_ = android_isolated;
+}
+
+bool GpuDataManagerImplPrivate::IsAndroidIsolated() const {
+  return android_isolated_;
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace content

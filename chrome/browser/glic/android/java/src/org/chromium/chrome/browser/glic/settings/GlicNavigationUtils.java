@@ -48,6 +48,7 @@ public class GlicNavigationUtils {
             "org.chromium.chrome.browser.glic.highlight_field";
     public static final String FIELD_LOCATION_PERMISSION = "location_permission";
     public static final String FIELD_MICROPHONE_PERMISSION = "microphone_permission";
+    public static final String FIELD_CAMERA_PERMISSION = "camera_permission";
     private static @Nullable Supplier<SigninAndHistorySyncActivityLauncher> sLauncherSupplier;
     private static @Nullable Supplier<CustomTabLauncher> sCustomTabLauncherSupplier;
 
@@ -124,10 +125,12 @@ public class GlicNavigationUtils {
      * Opens the GLIC sign in bottomsheet.
      *
      * @param profile The current user Profile.
-     * @param webContents The WebContents of the page that triggered the sign-in.
+     * @param webContents The WebContents of the page that triggered the sign-in, if any.
      */
     @CalledByNative
-    public static void showSignIn(Profile profile, WebContents webContents) {
+    static void showSignIn(
+            @JniType("Profile*") Profile profile,
+            @JniType("content::WebContents*") @Nullable WebContents webContents) {
         Activity activity = null;
         if (webContents != null && webContents.getTopLevelNativeWindow() != null) {
             activity = webContents.getTopLevelNativeWindow().getActivity().get();

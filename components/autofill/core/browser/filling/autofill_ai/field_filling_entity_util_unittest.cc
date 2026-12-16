@@ -28,7 +28,6 @@
 #include "components/autofill/core/browser/form_structure_test_api.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
 #include "components/autofill/core/browser/geo/alternative_state_name_map_test_util.h"
-#include "components/autofill/core/browser/network/autofill_ai/mock_autofill_ai_personal_context_access_manager.h"
 #include "components/autofill/core/browser/proto/api_v1.pb.h"
 #include "components/autofill/core/browser/proto/server.pb.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
@@ -44,11 +43,13 @@
 #include "third_party/libaddressinput/src/cpp/include/libaddressinput/source.h"
 #include "third_party/libaddressinput/src/cpp/include/libaddressinput/storage.h"
 #include "third_party/libaddressinput/src/cpp/test/testdata_source.h"
+#include "url/gurl.h"
 
 namespace autofill {
 namespace {
 
-constexpr char kAppLocaleUS[] = "en-US";
+constexpr base::i18n::LanguageTag kAppLocaleUS =
+    base::i18n::GetKnownLanguageTag("en-US");
 
 using ::i18n::addressinput::NullStorage;
 using ::i18n::addressinput::Source;
@@ -78,7 +79,7 @@ std::u16string GetFillValueForEntity(
     const EntityInstance& entity,
     base::span<const std::unique_ptr<AutofillField>> fields,
     mojom::ActionPersistence action_persistence,
-    const std::string& app_locale = kAppLocaleUS,
+    const base::i18n::LanguageTag& app_locale = kAppLocaleUS,
     AddressNormalizer* address_normalizer = nullptr) {
   CHECK(!fields.empty());
   std::vector<AutofillFieldWithAttributeType> fields_and_types =
@@ -133,7 +134,7 @@ std::u16string GetFillValueForEntity(
     const EntityInstance& entity,
     const std::unique_ptr<AutofillField>& field,
     mojom::ActionPersistence action_persistence,
-    const std::string& app_locale = kAppLocaleUS,
+    const base::i18n::LanguageTag& app_locale = kAppLocaleUS,
     AddressNormalizer* address_normalizer = nullptr) {
   return GetFillValueForEntity(entity, base::span_from_ref(field),
                                action_persistence, app_locale,
@@ -168,13 +169,6 @@ class FieldFillingEntityUtilTest : public testing::Test {
   FormStructure& form() { return form_; }
 
   FieldGlobalId field(size_t i) const { return form_.fields()[i]->global_id(); }
-
-  DenseSet<EntityType> GetEntityTypesBeingFetchedForField(
-      const AutofillField& field) {
-    return GetEntityTypesBeingFetched(
-        RationalizeAndDetermineAttributeTypes(form_.fields(), field.section()),
-        field, client_);
-  }
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_{
@@ -284,161 +278,20 @@ TEST_F(FieldFillingEntityUtilTest, FillingUnavailable) {
   EXPECT_THAT(GetFieldsFillableByAutofillAi(form(), client()), IsEmpty());
 }
 
-TEST_F(FieldFillingEntityUtilTest, GetEntityTypesBeingFetched) {
-  test_api(form()).SetFieldTypes({PASSPORT_NUMBER, NAME_FULL});
-  const AutofillField& passport_field = *form().field(0);
+// Tests that no entities or fields are fillable by Autofill AI on an insecure
+// context.
+TEST_F(FieldFillingEntityUtilTest, InsecureContext) {
+  AddOrUpdateEntityInstance(test::GetPassportEntityInstance());
+  test_api(form()).SetFieldTypes({NO_SERVER_DATA, NAME_FULL},
+                                 {PASSPORT_EXPIRATION_DATE, NO_SERVER_DATA});
+  ASSERT_FALSE(GetFillableEntityInstances(client()).empty());
+  ASSERT_FALSE(GetFieldsFillableByAutofillAi(form(), client()).empty());
 
-  // When access manager is null, returns empty.
-  client().set_personal_context_access_manager(nullptr);
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(passport_field), IsEmpty());
-
-  testing::NiceMock<MockAutofillAiPersonalContextAccessManager> access_manager;
-  client().set_personal_context_access_manager(&access_manager);
-  using RequestStatus = AutofillAiPersonalContextAccessManager::RequestStatus;
-
-  // When `ServerHasSpiiPresenceSignal` is false, returns empty.
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(false));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(passport_field), IsEmpty());
-
-  // When status is not `kPending` (e.g. `kSuccess`), returns empty.
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(true));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kSuccess));
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(passport_field), IsEmpty());
-
-  // When `ServerHasSpiiPresenceSignal` is true and status is `kPending`,
-  // returns the entity type for both the static field and the adjacent dynamic
-  // field.
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(passport_field),
-              UnorderedElementsAre(EntityType(EntityTypeName::kPassport)));
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(1)),
-              UnorderedElementsAre(EntityType(EntityTypeName::kPassport)));
-}
-
-// Tests that a dynamic Autofill AI field (`NAME_FULL`) in a form without any
-// static Autofill AI entity fields returns no pending entity types even when
-// `kPassport` prefetch status is `kPending` on the page.
-TEST_F(FieldFillingEntityUtilTest,
-       GetEntityTypesBeingFetched_DynamicFieldWithoutEntityForm) {
-  testing::NiceMock<MockAutofillAiPersonalContextAccessManager> access_manager;
-  client().set_personal_context_access_manager(&access_manager);
-  using RequestStatus = AutofillAiPersonalContextAccessManager::RequestStatus;
-
-  test_api(form()).SetFieldTypes({NAME_FULL, ADDRESS_HOME_LINE1});
-
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(true));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(0)), IsEmpty());
-}
-
-// Tests that a dynamic Autofill AI field (`NAME_FULL`) separated by more than
-// `kMaxPropagationDistance` (5) fields from the nearest entity/dynamic field
-// of `kPassport` returns no pending entity types, while an adjacent
-// `NAME_FULL` field and the static `PASSPORT_NUMBER` field return `kPassport`.
-TEST_F(FieldFillingEntityUtilTest,
-       GetEntityTypesBeingFetched_DynamicFieldTooFarFromEntityField) {
-  testing::NiceMock<MockAutofillAiPersonalContextAccessManager> access_manager;
-  client().set_personal_context_access_manager(&access_manager);
-  using RequestStatus = AutofillAiPersonalContextAccessManager::RequestStatus;
-
-  // `form()` starts with 2 fields; push 6 more so we have 8 fields total.
-  for (int i = 0; i < 6; ++i) {
-    test_api(form()).PushField(
-        test::CreateTestFormField("", "", "", FormControlType::kInputText));
-  }
-  // Field 0 (`NAME_FULL`) is at distance 6 (> `kMaxPropagationDistance` = 5)
-  // from Field 6 (`NAME_FULL`), whereas Field 6 (`NAME_FULL`) is at distance 1
-  // from Field 7 (`PASSPORT_NUMBER`).
-  test_api(form()).SetFieldTypes({NAME_FULL, ADDRESS_HOME_LINE1,
-                                  ADDRESS_HOME_LINE2, ADDRESS_HOME_CITY,
-                                  ADDRESS_HOME_STATE, PHONE_HOME_WHOLE_NUMBER,
-                                  NAME_FULL, PASSPORT_NUMBER});
-
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(true));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(0)), IsEmpty());
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(6)),
-              UnorderedElementsAre(EntityType(EntityTypeName::kPassport)));
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(7)),
-              UnorderedElementsAre(EntityType(EntityTypeName::kPassport)));
-}
-
-// Tests that a dynamic Autofill AI field (`NAME_FULL`) in a different
-// `Section` from the static `PASSPORT_NUMBER` field returns no pending entity
-// types even when `kPassport` prefetch status is `kPending`.
-TEST_F(FieldFillingEntityUtilTest,
-       GetEntityTypesBeingFetched_DynamicFieldInDifferentSection) {
-  testing::NiceMock<MockAutofillAiPersonalContextAccessManager> access_manager;
-  client().set_personal_context_access_manager(&access_manager);
-  using RequestStatus = AutofillAiPersonalContextAccessManager::RequestStatus;
-
-  test_api(form()).SetFieldTypes({NAME_FULL, PASSPORT_NUMBER});
-  form().field(0)->set_section(
-      Section::FromAutocomplete(Section::Autocomplete("section-1")));
-  form().field(1)->set_section(
-      Section::FromAutocomplete(Section::Autocomplete("section-2")));
-
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(true));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(0)), IsEmpty());
-  EXPECT_THAT(GetEntityTypesBeingFetchedForField(*form().field(1)),
-              UnorderedElementsAre(EntityType(EntityTypeName::kPassport)));
-}
-
-TEST_F(FieldFillingEntityUtilTest, GetFieldsFillableByAutofillAi_BeingFetched) {
-  testing::NiceMock<MockAutofillAiPersonalContextAccessManager> access_manager;
-  client().set_personal_context_access_manager(&access_manager);
-  using RequestStatus = AutofillAiPersonalContextAccessManager::RequestStatus;
-
-  test_api(form()).SetFieldTypes({PASSPORT_NUMBER, NAME_FULL},
-                                 {PASSPORT_NUMBER, NO_SERVER_DATA});
-
-  // No entities exist in EntityDataManager.
+  client().set_last_committed_primary_main_frame_url(
+      GURL("http://insecure.test"));
+  ASSERT_FALSE(client().IsContextSecure());
   EXPECT_THAT(GetFillableEntityInstances(client()), IsEmpty());
-
-  ON_CALL(access_manager, ServerHasSpiiPresenceSignal)
-      .WillByDefault(Return(false));
-  ON_CALL(access_manager, GetPrefetchStatusByEntityType)
-      .WillByDefault(Return(RequestStatus::kNotStarted));
-
-  // Server has data available and prefetch is pending for Passport.
-  ON_CALL(access_manager,
-          ServerHasSpiiPresenceSignal(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(true));
-  ON_CALL(access_manager,
-          GetPrefetchStatusByEntityType(EntityType(EntityTypeName::kPassport)))
-      .WillByDefault(Return(RequestStatus::kPending));
-
-  // Even though there are no entity instances stored yet, fields belonging to
-  // the pending entity type are considered fillable.
-  EXPECT_THAT(GetFieldsFillableByAutofillAi(form(), client()),
-              ElementsAre(field(0), field(1)));
+  EXPECT_THAT(GetFieldsFillableByAutofillAi(form(), client()), IsEmpty());
 }
 
 // Tests that WillFillSensitiveAttributes() correctly identifies whether a
@@ -664,11 +517,11 @@ TEST_F(GetFillValueForEntityTest, FillingLocalizedCountries) {
   EntityInstance passport =
       test::GetPassportEntityInstance({.country = u"Lebanon"});
   for (const auto& [locale, expectation] :
-       std::vector<std::pair<std::string, std::u16string>>{
-           {"en-US", u"Lebanon"},
-           {"fr-FR", u"Liban"},
-           {"de-DE", u"Libanon"},
-           {"ar-LB", u"لبنان"}}) {
+       std::vector<std::pair<base::i18n::LanguageTag, std::u16string>>{
+           {base::i18n::GetKnownLanguageTag("en-US"), u"Lebanon"},
+           {base::i18n::GetKnownLanguageTag("fr-FR"), u"Liban"},
+           {base::i18n::GetKnownLanguageTag("de-DE"), u"Libanon"},
+           {base::i18n::GetKnownLanguageTag("ar-LB"), u"لبنان"}}) {
     auto country_field = std::make_unique<AutofillField>();
     country_field->set_server_predictions(
         {CreatePrediction(PASSPORT_ISSUING_COUNTRY)});
@@ -870,9 +723,10 @@ TEST_F(GetFillValueForEntityStateTest, FillingStateValueIntoInput) {
                      AutofillPredictionSource::kServerCrowdsourcing);
     field->set_max_length(max_length);
 
-    EXPECT_EQ(GetFillValueForEntity(drivers_license, field,
-                                    mojom::ActionPersistence::kFill,
-                                    /*app_locale=*/"", normalizer()),
+    EXPECT_EQ(GetFillValueForEntity(
+                  drivers_license, field, mojom::ActionPersistence::kFill,
+                  /*app_locale=*/base::i18n::GetKnownLanguageTag("und"),
+                  normalizer()),
               expectation)
         << max_length;
   }
@@ -893,9 +747,10 @@ TEST_F(GetFillValueForEntityStateTest, FillingSelectControlWithState) {
     field->SetTypeTo(AutofillType(DRIVERS_LICENSE_REGION),
                      AutofillPredictionSource::kServerCrowdsourcing);
 
-    EXPECT_EQ(GetFillValueForEntity(drivers_license, field,
-                                    mojom::ActionPersistence::kFill,
-                                    /*app_locale=*/"", normalizer()),
+    EXPECT_EQ(GetFillValueForEntity(
+                  drivers_license, field, mojom::ActionPersistence::kFill,
+                  /*app_locale=*/base::i18n::GetKnownLanguageTag("und"),
+                  normalizer()),
               expectation);
   }
 }
@@ -938,31 +793,31 @@ TEST_F(GetFillValueForEntityTest_Date, FillingDateValueIntoTextInput) {
   field->set_format_string_unless_overruled(
       AutofillFormatString(u"DD/MM/YYYY", FormatString_Type_DATE),
       AutofillFormatStringSource::kServer);
-  EXPECT_EQ(
-      GetFillValueForEntity(passport(), field, mojom::ActionPersistence::kFill,
-                            /*app_locale=*/"",
-                            /*address_normalizer=*/nullptr),
-      u"16/12/2022");
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(), field, mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und"),
+                /*address_normalizer=*/nullptr),
+            u"16/12/2022");
 }
 
 // Tests that a date is filled into an input according to the format string.
 TEST_F(GetFillValueForEntityTest_Date, FillingDateValueIntoDateInput) {
   auto field = CreateInput(FormControlType::kInputDate);
-  EXPECT_EQ(
-      GetFillValueForEntity(passport(), field, mojom::ActionPersistence::kFill,
-                            /*app_locale=*/"",
-                            /*address_normalizer=*/nullptr),
-      u"2022-12-16");
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(), field, mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und"),
+                /*address_normalizer=*/nullptr),
+            u"2022-12-16");
 }
 
 // Tests that a date is filled into an input according to the format string.
 TEST_F(GetFillValueForEntityTest_Date, FillingDateValueIntoMonthInput) {
   auto field = CreateInput(FormControlType::kInputMonth);
-  EXPECT_EQ(
-      GetFillValueForEntity(passport(), field, mojom::ActionPersistence::kFill,
-                            /*app_locale=*/"",
-                            /*address_normalizer=*/nullptr),
-      u"2022-12");
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(), field, mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und"),
+                /*address_normalizer=*/nullptr),
+            u"2022-12");
 }
 
 // Describes number-based options of a <select> field.
@@ -1040,12 +895,13 @@ TEST_P(GetFillValueForEntityTest_Date_Select_Integral, GetFillValueForEntity) {
   SCOPED_TRACE(testing::Message()
                << "values: " << base::JoinString(values, ", ")
                << " / texts = " << base::JoinString(texts, ", "));
-  EXPECT_EQ(GetFillValueForEntity(passport(),
-                                  CreateSelect(
-                                      /*values=*/values,
-                                      /*texts=*/texts),
-                                  mojom::ActionPersistence::kFill,
-                                  /*app_locale=*/""),
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(),
+                CreateSelect(
+                    /*values=*/values,
+                    /*texts=*/texts),
+                mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und")),
             base::UTF8ToUTF16(p.expectation));
 }
 
@@ -1161,10 +1017,10 @@ TEST_F(GetFillValueForEntityTest_Date, MonthString) {
       "January", "February", "March",     "April",   "May",      "June",
       "July",    "August",   "September", "October", "November", "December"};
   auto field = CreateSelect(months, months);
-  EXPECT_EQ(
-      GetFillValueForEntity(passport(), field, mojom::ActionPersistence::kFill,
-                            /*app_locale=*/""),
-      u"December");
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(), field, mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und")),
+            u"December");
 }
 
 // Tests that a date is filled into a select element that seems to contain
@@ -1173,10 +1029,10 @@ TEST_F(GetFillValueForEntityTest_Date, MonthStringAbbreviations) {
   std::vector<std::string> months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   auto field = CreateSelect(months, months);
-  EXPECT_EQ(
-      GetFillValueForEntity(passport(), field, mojom::ActionPersistence::kFill,
-                            /*app_locale=*/""),
-      u"Dec");
+  EXPECT_EQ(GetFillValueForEntity(
+                passport(), field, mojom::ActionPersistence::kFill,
+                /*app_locale=*/base::i18n::GetKnownLanguageTag("und")),
+            u"Dec");
 }
 
 // Tests that `GetTargetFieldOrigin` returns the given origin if it is not

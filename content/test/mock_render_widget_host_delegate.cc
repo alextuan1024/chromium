@@ -91,8 +91,23 @@ TextInputManager* MockRenderWidgetHostDelegate::GetTextInputManager() {
   return &text_input_manager_;
 }
 
+bool MockRenderWidgetHostDelegate::IsWidgetForPrimaryMainFrame(
+    RenderWidgetHostImpl* render_widget_host) {
+  return !primary_main_frame_widget_.has_value() ||
+         primary_main_frame_widget_.value() == render_widget_host;
+}
+
 bool MockRenderWidgetHostDelegate::IsFullscreen() {
   return is_fullscreen_;
+}
+
+std::optional<SkColor> MockRenderWidgetHostDelegate::GetBaseBackgroundColor() {
+  return base_background_color_;
+}
+
+ui::ColorProviderKey::ColorMode MockRenderWidgetHostDelegate::GetColorMode()
+    const {
+  return color_mode_;
 }
 
 RenderViewHostDelegateView* MockRenderWidgetHostDelegate::GetDelegateView() {
@@ -119,6 +134,10 @@ MockRenderWidgetHostDelegate::GetDelegatedInkRenderer(
   return delegated_ink_point_renderer_.get();
 }
 
+std::optional<int> MockRenderWidgetHostDelegate::GetPopupLineOfDeath() {
+  return popup_line_of_death_;
+}
+
 input::TouchEmulator* MockRenderWidgetHostDelegate::GetTouchEmulator(
     bool create_if_necessary) {
   NOTIMPLEMENTED();
@@ -126,6 +145,13 @@ input::TouchEmulator* MockRenderWidgetHostDelegate::GetTouchEmulator(
 }
 
 void MockRenderWidgetHostDelegate::CancelAutoscroll(
-    input::RenderWidgetHostViewInput* view) {}
+    input::RenderWidgetHostViewInput* view) {
+  // Matches what WebContentsImpl does.
+  auto* view_base = static_cast<RenderWidgetHostViewBase*>(view);
+  if (auto* rwhi =
+          RenderWidgetHostImpl::From(view_base->GetRenderWidgetHost())) {
+    rwhi->CancelAutoscroll();
+  }
+}
 
 }  // namespace content

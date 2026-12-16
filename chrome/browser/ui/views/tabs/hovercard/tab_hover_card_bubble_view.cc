@@ -657,6 +657,7 @@ TabHoverCardBubbleView::TabHoverCardBubbleView(
   // We'll do all of our own layout inside the bubble, so no need to inset this
   // view inside the client view.
   set_margins(gfx::Insets());
+  set_corner_radius(corner_radius_);
 
   // Set so that when hovering over a tab in a inactive window that window will
   // not become active. Setting this to false creates the need to explicitly
@@ -803,8 +804,6 @@ void TabHoverCardBubbleView::AddedToWidget() {
       views::BubbleFrameView::PreferredArrowAdjustment::kOffset);
   GetBubbleFrameView()->set_hit_test_transparent(true);
 
-  GetBubbleFrameView()->SetRoundedCorners(gfx::RoundedCornersF(corner_radius_));
-
   // Start in the fully "faded-in" position so that whatever text we initially
   // display is visible. For TBD reasons, this needs to be done after the
   // CreateBubble() call, or the crossfades have an incorrect background color.
@@ -817,7 +816,9 @@ gfx::Size TabHoverCardBubbleView::CalculatePreferredSize(
   const int height =
       GetLayoutManager()->GetPreferredHeightForWidth(this, width);
   const gfx::Size preferred_size(width, height);
-  CHECK(!preferred_size.IsEmpty(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/590948083): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!preferred_size.IsEmpty());
   return preferred_size;
 }
 
@@ -831,6 +832,18 @@ void TabHoverCardBubbleView::OnAnchorBoundsChanged() {
   if (!sliding_) {
     BubbleDialogDelegateView::OnAnchorBoundsChanged();
   }
+}
+
+void TabHoverCardBubbleView::OnBeforeBubbleWidgetInit(
+    views::Widget::InitParams* params,
+    views::Widget* widget) const {
+  BubbleDialogDelegateView::OnBeforeBubbleWidgetInit(params, widget);
+#if BUILDFLAG(IS_LINUX)
+  // Use a top-level window so that the card is not clipped to the bounds of
+  // the browser window, e.g. when the window is near the bottom of the screen
+  // and the card is placed above the tab strip.
+  params->use_accelerated_widget_override = true;
+#endif
 }
 
 BEGIN_METADATA(TabHoverCardBubbleView)

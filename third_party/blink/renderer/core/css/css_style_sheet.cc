@@ -143,10 +143,12 @@ CSSStyleSheet* CSSStyleSheet::CreateInline(StyleSheetContents* sheet,
                                              start_position);
 }
 
-CSSParserContext* CSSStyleSheet::InlineParserContext(
-    Document& owner_node_document,
-    const KURL& base_url,
-    const TextEncoding& encoding) {
+namespace {
+
+CSSParserContext* CreateInlineParserContext(Document& owner_node_document,
+                                            const KURL& base_url,
+                                            const TextEncoding& encoding,
+                                            bool is_element_sheet) {
   auto* parser_context = MakeGarbageCollected<CSSParserContext>(
       owner_node_document,
       base_url.IsNull() ? owner_node_document.BaseURL() : base_url,
@@ -161,10 +163,22 @@ CSSParserContext* CSSStyleSheet::InlineParserContext(
           Referrer::ClientReferrerString(),
           owner_node_document.GetReferrerPolicy()),
       encoding);
-  if (AdTracker::IsAdScriptExecutingInDocument(&owner_node_document)) {
+  if (is_element_sheet) {
+    parser_context->SetCheckAdScriptOnUrlParse();
+  } else if (AdTracker::IsAdScriptExecutingInDocument(&owner_node_document)) {
     parser_context->SetIsAdRelated();
   }
   return parser_context;
+}
+
+}  // namespace
+
+CSSParserContext* CSSStyleSheet::InlineParserContext(
+    Document& owner_node_document,
+    const KURL& base_url,
+    const TextEncoding& encoding) {
+  return CreateInlineParserContext(owner_node_document, base_url, encoding,
+                                   /*is_element_sheet=*/false);
 }
 
 CSSStyleSheet* CSSStyleSheet::CreateInline(Node& owner_node,
@@ -172,8 +186,13 @@ CSSStyleSheet* CSSStyleSheet::CreateInline(Node& owner_node,
                                            const TextPosition& start_position,
                                            const TextEncoding& encoding) {
   Document& owner_node_document = owner_node.GetDocument();
-  CSSParserContext* parser_context =
-      InlineParserContext(owner_node_document, base_url, encoding);
+  // `Document::ElementSheet()` is the only non-test caller passing a
+  // `Document` as `owner_node`; other `ElementSheet()` consumers (e.g.,
+  // `element.animate()`, `CSS.registerProperty()`, Typed OM shorthands)
+  // inherit `check_ad_script_on_url_parse_`.
+  CSSParserContext* parser_context = CreateInlineParserContext(
+      owner_node_document, base_url, encoding,
+      /*is_element_sheet=*/owner_node.IsDocumentNode());
   auto* sheet = MakeGarbageCollected<StyleSheetContents>(parser_context,
                                                          base_url.GetString());
   return MakeGarbageCollected<CSSStyleSheet>(sheet, owner_node, true,
@@ -266,8 +285,12 @@ void CSSStyleSheet::DidMutate(Mutation mutation) {
     invalidate_matched_properties_cache = true;
   } else {
     for (const auto& tree_scope : referenced_tree_scopes_.Keys()) {
-      // Constructed sheets cannot be moved between documents.
-      DCHECK(tree_scope->GetDocument() == document);
+      if (tree_scope->GetDocument() != document) {
+        // Constructed sheets cannot be moved between documents, except when
+        // moving a shadow root into its document's inert template document.
+        CHECK_EQ(tree_scope->GetDocument().TemplateDocumentHost(), document);
+        continue;
+      }
       if (!tree_scope->RootNode().isConnected()) {
         continue;
       }
@@ -674,7 +697,8 @@ void CSSStyleSheet::SetText(const String& text, CSSImportRules import_rules) {
   if (use_constructed_cache) {
     if (StyleSheetContents* cached =
             OwnerDocument()->GetStyleEngine().FindStyleSheetContents(
-                text, contents_->ParserContext())) {
+                text, contents_->ParserContext(),
+                StyleEngine::StyleSheetCache::kAuthor)) {
       SetContents(cached);
       DidMutate(Mutation::kContents);
       return;
@@ -694,7 +718,8 @@ void CSSStyleSheet::SetText(const String& text, CSSImportRules import_rules) {
     DidMutate(Mutation::kContents);
     if (parse_result == ParseSheetResult::kSucceeded &&
         contents_->IsCacheableForStyleElement()) {
-      OwnerDocument()->GetStyleEngine().AddStyleSheetContents(text, contents_);
+      OwnerDocument()->GetStyleEngine().AddStyleSheetContents(
+          text, contents_, StyleEngine::StyleSheetCache::kAuthor);
     }
     return;
   }

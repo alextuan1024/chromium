@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/check.h"
+#include "base/check_op.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
@@ -49,7 +51,9 @@
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/manage_passwords_referrer.h"
 #include "components/password_manager/core/browser/password_feature_manager.h"
+#include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_manager_client.h"
+#include "components/password_manager/core/browser/password_manager_constants.h"
 #include "components/password_manager/core/browser/password_manager_driver.h"
 #include "components/password_manager/core/browser/password_manager_interface.h"
 #include "components/password_manager/core/browser/password_manager_metrics_recorder.h"
@@ -57,6 +61,7 @@
 #include "components/password_manager/core/browser/password_manager_util.h"
 #include "components/password_manager/core/browser/password_manual_fallback_flow.h"
 #include "components/password_manager/core/browser/password_manual_fallback_metrics_recorder.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/password_suggestion_flow.h"
 #include "components/password_manager/core/browser/password_suggestion_generator.h"
 #include "components/password_manager/core/browser/password_ui_utils.h"
@@ -65,9 +70,11 @@
 #include "components/password_manager/core/common/password_manager_features.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "components/strings/grit/components_strings.h"
+#include "components/trusted_vault/trusted_vault_client.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/gfx/image/image.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace password_manager {
 
@@ -117,16 +124,6 @@ bool IsSuggestionHandledInPasswordManager(SuggestionType type) {
     case SuggestionType::kFillAutofillAi:
     case SuggestionType::kInsecureContextPaymentDisabledMessage:
     case SuggestionType::kAddressEntryOnTyping:
-    case SuggestionType::kAtMemorySearchResult:
-    case SuggestionType::kAtMemoryInactivityNudge:
-    case SuggestionType::kAtMemoryNoConnection:
-    case SuggestionType::kAtMemoryOpenGemini:
-    case SuggestionType::kAtMemoryAiDisclosure:
-    case SuggestionType::kAtMemoryFetching:
-    case SuggestionType::kAtMemoryGenericError:
-    case SuggestionType::kAtMemorySearchAffordance:
-    case SuggestionType::kAtMemoryShortcutSettingsPromo:
-    case SuggestionType::kAtMemorySourceAttribution:
     case SuggestionType::kPersonalContextNotice:
     case SuggestionType::kIdentityCredential:
     case SuggestionType::kLoyaltyCardEntry:
@@ -158,7 +155,6 @@ bool IsSuggestionHandledInPasswordManager(SuggestionType type) {
     case SuggestionType::kAutofillAiSourceAttribution:
     case SuggestionType::kRemoveAutofillAi:
     case SuggestionType::kBnplFootnote:
-    case SuggestionType::kAutocompleteAtMemoryButton:
     case SuggestionType::kManageOffers:
     case SuggestionType::kMaximizeCreditCardBenefitsEntry:
       return false;
@@ -213,6 +209,34 @@ bool IsNewSigninPendingSuggestion(
   }
 
   return std::ranges::find(old_suggestions, *new_it) == old_suggestions.end();
+}
+
+// Returns true if an ongoing biometric reauth should be canceled when
+// `new_fill_data` arrives. `current_fill_data` may be null, in which case
+// reauth is canceled. Always cancels on cross-origin or credential changes,
+// and skips cancellation on same-origin unchanged or empty fill data when
+// `features::kSkipBiometricReauthCancelOnUnchangedFillData` is enabled.
+bool ShouldCancelBiometricReauthForNewFillData(
+    const autofill::PasswordFormFillData* current_fill_data,
+    const autofill::PasswordFormFillData& new_fill_data) {
+  if (!current_fill_data) {
+    return true;
+  }
+  if (!url::Origin::Create(current_fill_data->url)
+           .IsSameOriginWith(url::Origin::Create(new_fill_data.url))) {
+    return true;
+  }
+  const bool is_empty_fill_data =
+      new_fill_data.preferred_login.username_value.empty() &&
+      new_fill_data.preferred_login.password_value.empty();
+  if (!is_empty_fill_data &&
+      (current_fill_data->preferred_login != new_fill_data.preferred_login ||
+       current_fill_data->additional_logins !=
+           new_fill_data.additional_logins)) {
+    return true;
+  }
+  return !base::FeatureList::IsEnabled(
+      features::kSkipBiometricReauthCancelOnUnchangedFillData);
 }
 
 }  // namespace
@@ -276,8 +300,24 @@ void PasswordAutofillManager::OnWebauthnInlineQrCodeSuggestionShown() {
 
 std::optional<autofill::Suggestion>
 PasswordAutofillManager::GetTrustedVaultUnlockSuggestion(
-    const autofill::FieldGlobalId& /*field_id*/) const {
-  return std::nullopt;
+    const autofill::FieldGlobalId& field_id) const {
+  if (const autofill::AutofillDriver* autofill_driver =
+          password_manager_driver_->GetAutofillDriver()) {
+    CHECK_EQ(autofill_driver->GetFrameToken(), field_id.frame_token);
+  }
+  const PasswordManagerInterface* password_manager =
+      password_client_->GetPasswordManager();
+  if (!password_manager) {
+    return std::nullopt;
+  }
+  const PasswordForm* form = password_manager->GetParsedObservedForm(
+      password_manager_driver_, field_id.renderer_id);
+  if (!form || form->only_for_fallback ||
+      (!form->HasPasswordElement() && !form->IsSingleUsername()) ||
+      form->username_element_renderer_id != field_id.renderer_id) {
+    return std::nullopt;
+  }
+  return suggestion_generator_.GetTrustedVaultUnlockSuggestion();
 }
 
 void PasswordAutofillManager::OnSuggestionsShown(
@@ -344,9 +384,8 @@ void PasswordAutofillManager::DidSelectSuggestion(
       // leaking sensitive data to the renderer without user confirmation.
       return;
     }
-    size_t password_length = payload.backup_password.value().length();
     password_manager_driver_->PreviewSuggestion(
-        payload.username, std::u16string(password_length, '*'));
+        payload.username, std::u16string(kPasswordPreviewMask));
     return;
   }
   PreviewSuggestion(GetUsernameFromSuggestion(suggestion.main_text.value),
@@ -426,8 +465,12 @@ void PasswordAutofillManager::DidAcceptSuggestion(
           signin_metrics::AccessPoint::kAutofillDropdown);
       break;
     case autofill::SuggestionType::kPendingStateTrustedVaultError:
-      // Interaction logic is implemented in a follow-up CL once
-      // PasswordManagerClient::StartTrustedVaultKeyRetrieval is introduced.
+      metrics_util::LogPasswordSuggestionSelected(
+          PasswordDropdownSelectedOption::kUnlockTrustedVault,
+          password_client_->IsOffTheRecord());
+      password_client_->StartTrustedVaultKeyRetrieval(
+          trusted_vault::TrustedVaultUserActionTriggerForUMA::
+              kPasswordAutofillDropdown);
       break;
     case autofill::SuggestionType::kIdentityCredential: {
       if (const autofill::IdentityCredentialDelegate*
@@ -573,10 +616,6 @@ void PasswordAutofillManager::OnTabSelected(
   NOTREACHED();
 }
 
-bool PasswordAutofillManager::IsSearching() const {
-  return false;
-}
-
 autofill::FieldGlobalId PasswordAutofillManager::GetQueriedFieldId() const {
   return last_field_id_;
 }
@@ -589,7 +628,10 @@ void PasswordAutofillManager::OnAddPasswordFillData(
 
   // If the `fill_data_` changes, then it's likely that the filling context
   // changed as well, so the biometric auth is now out of scope.
-  CancelBiometricReauthIfOngoing();
+  if (authenticator_ &&
+      ShouldCancelBiometricReauthForNewFillData(fill_data_.get(), fill_data)) {
+    CancelBiometricReauthIfOngoing();
+  }
   RequestFavicon(fill_data.url);
 
   // If there are no username or password suggestions, WebAuthn credentials
@@ -607,7 +649,10 @@ void PasswordAutofillManager::OnAddPasswordFillData(
         fill_data.preferred_login);
   }
 
-  if (!autofill_client_ || autofill_client_->GetAutofillSuggestions().empty()) {
+  if (!autofill_client_ || autofill_client_->GetAutofillSuggestions().empty() ||
+      !password_manager_driver_->CanShowAutofillUi() || !last_session_id_ ||
+      last_session_id_ !=
+          autofill_client_->GetSessionIdForCurrentAutofillSuggestions()) {
     return;
   }
   UpdatePopup(GetSuggestions(
@@ -873,9 +918,10 @@ void PasswordAutofillManager::FillSuggestion(
     metrics_util::LogFillSuggestionGroupedMatchAccepted(
         password_and_metadata.is_grouped_affiliation);
   }
-  password_manager_driver_->FillSuggestion(password_and_metadata.username_value,
-                                           password_and_metadata.password_value,
-                                           base::DoNothing());
+  password_manager_driver_->FillSuggestion(
+      password_and_metadata.username_value,
+      PasswordString(std::u16string(password_and_metadata.password_value)),
+      base::DoNothing());
   password_client_->GetUndoPasswordChangeController()->OnSuggestionSelected(
       password_and_metadata);
 }
@@ -889,7 +935,9 @@ void PasswordAutofillManager::FillBackupSuggestion(
 
   autofill::PasswordAndMetadata password_and_metadata;
   password_and_metadata.username_value = payload.username;
-  password_and_metadata.backup_password_value = payload.backup_password;
+  // OnSuggestionSelected() only checks whether `backup_password_value` is
+  // present, so avoid decrypting the password into an unzeroed string.
+  password_and_metadata.backup_password_value.emplace();
   password_client_->GetUndoPasswordChangeController()->OnSuggestionSelected(
       password_and_metadata);
 }
@@ -912,9 +960,8 @@ bool PasswordAutofillManager::PreviewSuggestion(const std::u16string& username,
       // confirmation.
       return false;
     }
-    size_t password_length = password_and_metadata->password_value.length();
     password_manager_driver_->PreviewSuggestion(
-        username, std::u16string(password_length, '*'));
+        username, std::u16string(kPasswordPreviewMask));
     return true;
   }
   return false;
@@ -1072,8 +1119,9 @@ std::vector<autofill::Suggestion> PasswordAutofillManager::GetSuggestions(
 
     auto suggestion_details = Suggestion::PasswordSuggestionDetails(
         proactive_recovery_login->username_value,
-        proactive_recovery_login->password_value,
-        proactive_recovery_login->backup_password_value.value(),
+        PasswordString(std::move(proactive_recovery_login->password_value)),
+        PasswordString(
+            std::move(proactive_recovery_login->backup_password_value.value())),
         proactive_recovery_login->realm,
         proactive_recovery_login->is_grouped_affiliation);
     return suggestion_generator_.GetProactiveRecoverySuggestions(

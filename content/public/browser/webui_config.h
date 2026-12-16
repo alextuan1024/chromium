@@ -39,7 +39,10 @@ class CONTENT_EXPORT WebUIConfig {
   // can share a renderer process while keeping their own site URL
   // (`chrome://<host>/`), so their `WebUIType` remains distinct. Note that
   // WebUIs with the same `process_lock_host` are not process-isolated from each
-  // other.
+  // other. Properties that the embedder decides per renderer process from a
+  // site URL (e.g. `ContentBrowserClient::ShouldUseTopChromeWebUIProcess()`)
+  // are evaluated once when the process is created, so they must be the same
+  // for all WebUIs with the same `process_lock_host`.
   //
   // CHECKs that `process_lock_host` is `std::nullopt` for any non-`chrome://`
   // scheme. `WebUIConfigMap` also CHECKs that it is not the host of a
@@ -78,12 +81,6 @@ class CONTENT_EXPORT WebUIConfig {
   // builds only. Defaults to false.
   virtual bool ShouldCrashOnJavascriptErrorInDevelopmentBuild() const;
 
-  // Returns whether the WebUI should be kept marked as visible until the
-  // first visually non-empty paint has occurred. Defaults to false.
-  // The occlusion calculation can be expensive and block the first visually
-  // non-empty paint. This config option is an optimization for that.
-  virtual bool ShouldKeepVisibleUntilFirstVisuallyNonEmptyPaint();
-
   // Returns whether the WebUI supports in-process resource loading V2.
   // Defaults to false.
   // WARNING: WebUIs that opt-in to V2 MUST NOT dynamically update their
@@ -91,6 +88,15 @@ class CONTENT_EXPORT WebUIConfig {
   // after the first navigation commits. Doing so will trigger a safety CHECK
   // crash, because V2 serializes and freezes resources during commit.
   virtual bool SupportsInProcessResourceLoadingV2() const;
+
+  // Returns whether this WebUI is an initial WebUI, i.e. part of the browser's
+  // own UI loaded in a dedicated `WebContents` created with
+  // `WebContents::CreateParams::is_for_initial_webui`. Only enabled trusted
+  // `chrome://` WebUIs (when `features::kInitialWebUI` is enabled) that also
+  // support in-process resource loading V2
+  // (`SupportsInProcessResourceLoadingV2() == true`) can be initial WebUIs.
+  // Defaults to false.
+  virtual bool IsInitialWebUI() const;
 
   // Returns a WebUIController for WebUI and GURL.
   //
@@ -119,11 +125,8 @@ class CONTENT_EXPORT WebUIConfig {
 template <typename T>
 class CONTENT_EXPORT DefaultWebUIConfig : public WebUIConfig {
  public:
-  explicit DefaultWebUIConfig(
-      std::string_view scheme,
-      std::string_view host,
-      std::optional<std::string_view> process_lock_host = std::nullopt)
-      : WebUIConfig(scheme, host, process_lock_host) {}
+  explicit DefaultWebUIConfig(std::string_view scheme, std::string_view host)
+      : WebUIConfig(scheme, host) {}
   ~DefaultWebUIConfig() override = default;
 
   std::unique_ptr<WebUIController> CreateWebUIController(

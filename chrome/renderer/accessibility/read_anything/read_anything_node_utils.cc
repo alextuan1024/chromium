@@ -68,13 +68,13 @@ bool IsIgnored(const ui::AXNode* const ax_node, bool is_pdf) {
     const ui::AXNode* const parent = ax_node->GetParent();
     if ((role == ax::mojom::Role::kBanner ||
          (parent && parent->GetRole() == ax::mojom::Role::kBanner)) &&
-        ax_node->GetTextContentUTF8() ==
-            l10n_util::GetStringUTF8(IDS_PDF_OCR_RESULT_BEGIN)) {
+        ax_node->GetTextContentUTF16() ==
+            l10n_util::GetStringUTF16(IDS_PDF_OCR_RESULT_BEGIN)) {
       return true;
     }
     if (parent && parent->GetRole() == ax::mojom::Role::kContentInfo &&
-        ax_node->GetTextContentUTF8() ==
-            l10n_util::GetStringUTF8(IDS_PDF_OCR_RESULT_END)) {
+        ax_node->GetTextContentUTF16() ==
+            l10n_util::GetStringUTF16(IDS_PDF_OCR_RESULT_END)) {
       return true;
     }
   }
@@ -153,6 +153,11 @@ std::string GetHtmlTagForPDF(const ui::AXNode* ax_node,
       return "p";
     case ax::mojom::Role::kLink:
       return "a";
+    case ax::mojom::Role::kImage:
+      if (features::IsPdfAccessibilityHeuristicEnhancementsEnabled()) {
+        return "img";
+      }
+      return html_tag.empty() ? "span" : html_tag;
     case ax::mojom::Role::kStaticText:
       return "";
     case ax::mojom::Role::kHeading:
@@ -160,8 +165,8 @@ std::string GetHtmlTagForPDF(const ui::AXNode* ax_node,
     // Add a line break after each page of an inaccessible PDF for readability
     // since there is no other formatting included in the OCR output.
     case ax::mojom::Role::kContentInfo:
-      if (ax_node->GetTextContentUTF8() ==
-          l10n_util::GetStringUTF8(IDS_PDF_OCR_RESULT_END)) {
+      if (ax_node->GetTextContentUTF16() ==
+          l10n_util::GetStringUTF16(IDS_PDF_OCR_RESULT_END)) {
         return "br";
       }
       [[fallthrough]];
@@ -178,7 +183,7 @@ std::string GetHeadingHtmlTagForPDF(const ui::AXNode* ax_node,
   // characters, use a larger multiplier to approximate 2 actual lines of RM.
   int multiplier =
       features::IsPdfAccessibilityHeuristicEnhancementsEnabled() ? 3 : 2;
-  if (ax_node->GetTextContentLengthUTF8() > (multiplier * kMaxLineWidth)) {
+  if (ax_node->GetTextContentLengthUTF16() > (multiplier * kMaxLineWidth)) {
     return "p";
   }
 

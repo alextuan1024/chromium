@@ -92,18 +92,14 @@ class AutofillSuggestionDelegate {
   // Returns true if the delegate handles the search submission.
   virtual bool OnSearchSubmitted(const std::u16string& filter) = 0;
 
-  // Returns true if a search is currently in progress.
-  virtual bool IsSearching() const = 0;
-
   // Called when Autofill `suggestions` are shown.
   // `metadata` contains metadata about the popup container context (e.g.
   // parent anchor indices if shown in a sub-popup).
   virtual void OnSuggestionsShown(base::span<const Suggestion> suggestions,
                                   const SuggestionUiMetadata& metadata) = 0;
 
-  // Called when Autofill suggestions are hidden. This may also get called if
-  // the suggestions were never shown at all, e.g. because of insufficient
-  // space. On Desktop, only the root popup triggers this call.
+  // Called when previously shown Autofill suggestions are hidden. On Desktop,
+  // only the root popup triggers this call.
   virtual void OnSuggestionsHidden(SuggestionHidingReason reason) = 0;
 
   // Called when the autofill `suggestion` has been temporarily selected (e.g.,

@@ -10,7 +10,9 @@
 #include <sys/types.h>
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,6 +59,7 @@
 #include "chrome/browser/ash/login/fjord_oobe/proto/fjord_oobe_state.pb.h"
 #include "chrome/browser/ash/login/hwid_checker.h"
 #include "chrome/browser/ash/login/login_wizard.h"
+#include "chrome/browser/ash/login/oobe_metrics_helper.h"
 #include "chrome/browser/ash/login/oobe_screen.h"
 #include "chrome/browser/ash/login/quick_unlock/quick_unlock_utils.h"
 #include "chrome/browser/ash/login/quickstart_controller.h"
@@ -151,7 +154,7 @@
 #include "chrome/browser/ash/policy/enrollment/auto_enrollment_controller.h"
 #include "chrome/browser/ash/policy/enrollment/enrollment_requisition_manager.h"
 #include "chrome/browser/ash/settings/stats_reporting_controller.h"
-#include "chrome/browser/ash/system/device_disabling_manager.h"
+#include "chrome/browser/ash/system/device_disabled_state_tracker.h"
 #include "chrome/browser/ash/system/timezone_resolver_manager.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/browser_process_platform_part.h"
@@ -473,6 +476,7 @@ WizardController::WizardController(
     const user_manager::MultiUserSignInPolicyController*
         multi_user_sign_in_policy_controller,
     system::SystemClock* system_clock,
+    system::TimeZoneResolverManager* timezone_resolver_manager,
     WizardContext* wizard_context)
     : local_state_(CHECK_DEREF(local_state)),
       metrics_service_(metrics_service),
@@ -485,6 +489,7 @@ WizardController::WizardController(
       multi_user_sign_in_policy_controller_(
           CHECK_DEREF(multi_user_sign_in_policy_controller)),
       system_clock_(CHECK_DEREF(system_clock)),
+      timezone_resolver_manager_(CHECK_DEREF(timezone_resolver_manager)),
       quickstart_controller_(
           std::make_unique<quick_start::QuickStartController>(
               &local_state_.get())),
@@ -1213,12 +1218,12 @@ void WizardController::OnSignInFatalErrorScreenExit() {
 
   if (previous_screens_.contains(current_screen_) &&
       IsContextNeededForScreen(
-          previous_screens_[current_screen_]->screen_id())) {
+          previous_screens_[current_screen_.get()]->screen_id())) {
     // If the last screen user have visited before reaching SignInFatalError
     // screen was a screen that needs user context, we should not go back there
     // because the context is lost at this point. We should go to the Gaia
     // screen instead.
-    previous_screens_[current_screen_] = GetScreen(GaiaView::kScreenId);
+    previous_screens_[current_screen_.get()] = GetScreen(GaiaView::kScreenId);
   }
 
   // It's possible to get on the SignInFatalError screen both from the user pods
@@ -2424,10 +2429,10 @@ void WizardController::OnAutoEnrollmentCheckScreenExit(
   // Check whether the device is disabled. OnDeviceDisabledChecked() will be
   // invoked when the result of this check is known. Until then, the current
   // screen will remain visible and will continue showing a spinner.
-  auto* device_disabling_manager =
-      g_browser_process->platform_part()->device_disabling_manager();
-  CHECK(device_disabling_manager);
-  device_disabling_manager->CheckWhetherDeviceDisabledDuringOOBE(
+  auto* device_disabled_state_tracker =
+      g_browser_process->platform_part()->device_disabled_state_tracker();
+  CHECK(device_disabled_state_tracker);
+  device_disabled_state_tracker->CheckWhetherDeviceDisabledDuringOOBE(
       base::BindRepeating(&WizardController::OnDeviceDisabledChecked,
                           weak_factory_.GetWeakPtr()));
 }
@@ -2513,7 +2518,8 @@ void WizardController::OnEnrollmentDone() {
         &application_locale_storage_.get(), shared_url_loader_factory_,
         &browser_policy_connector_ash_.get(), component_manager_ash_,
         device_restriction_schedule_controller_.get(),
-        &multi_user_sign_in_policy_controller_.get(), &system_clock_.get());
+        &multi_user_sign_in_policy_controller_.get(), &system_clock_.get(),
+        &timezone_resolver_manager_.get());
   } else {
     ShowLoginScreen();
   }
@@ -2570,7 +2576,8 @@ void WizardController::OnDemoSetupScreenExit(DemoSetupScreen::Result result) {
           &application_locale_storage_.get(), shared_url_loader_factory_,
           &browser_policy_connector_ash_.get(), component_manager_ash_,
           device_restriction_schedule_controller_.get(),
-          &multi_user_sign_in_policy_controller_.get(), &system_clock_.get());
+          &multi_user_sign_in_policy_controller_.get(), &system_clock_.get(),
+          &timezone_resolver_manager_.get());
       break;
     case DemoSetupScreen::Result::kCanceled:
       ShowWelcomeScreen();
@@ -3142,7 +3149,7 @@ void WizardController::OnResetScreenExit() {
 void WizardController::OnDeviceModificationCanceled() {
   BaseScreen* previous_screen = nullptr;
   if (previous_screens_.contains(current_screen_)) {
-    previous_screen = previous_screens_[current_screen_];
+    previous_screen = previous_screens_[current_screen_.get()];
   }
 
   ResetCurrentScreen();
@@ -3425,9 +3432,7 @@ void WizardController::StartNetworkTimezoneResolve() {
 // Resolving the timezone consists of first determining the location,
 // and then determining the timezone.
 void WizardController::StartTimezoneResolve() {
-  if (!g_browser_process->platform_part()
-           ->GetTimezoneResolverManager()
-           ->TimeZoneResolverShouldBeRunning()) {
+  if (!timezone_resolver_manager_->TimeZoneResolverShouldBeRunning()) {
     return;
   }
 
@@ -3510,7 +3515,7 @@ void WizardController::SetCurrentScreen(BaseScreen* new_current) {
   // Check if we didn't come here via the previous screen logic.
   if (current_screen_ && new_current &&
       (!previous_screens_.contains(current_screen_) ||
-       previous_screens_[current_screen_] != new_current)) {
+       previous_screens_[current_screen_.get()] != new_current)) {
     previous_screens_[new_current] = current_screen_;
   }
 
@@ -3589,14 +3594,13 @@ void WizardController::UpdateOobeConfiguration() {
   wizard_context_->configuration = configuration::FilterConfiguration(
       OobeConfiguration::Get()->configuration(),
       configuration::ConfigurationHandlerSide::HANDLER_CPP);
-  auto* requisition_value = wizard_context_->configuration.FindString(
-      configuration::kDeviceRequisition);
-
-  if (requisition_value) {
+  if (std::optional<std::string_view> requisition_value =
+          wizard_context_->configuration.FindStr(
+              configuration::kDeviceRequisition)) {
     VLOG(1) << "Using Device Requisition from configuration"
             << *requisition_value;
     policy::EnrollmentRequisitionManager::SetDeviceRequisition(
-        local_state_.get(), *requisition_value);
+        local_state_.get(), std::string(*requisition_value));
   } else if (policy::EnrollmentRequisitionManager::IsCuttlefishDevice()) {
     VLOG(1) << "Using default Device Requisition value for Cuttlefish build "
                "configuration"
@@ -3621,15 +3625,15 @@ void WizardController::UpdateOobeConfiguration() {
         policy::EnrollmentRequisitionManager::kRemoraRequisition);
   }
 
-  auto* network_config =
-      wizard_context_->configuration.FindString(configuration::kNetworkConfig);
-  if (network_config) {
+  if (std::optional<std::string_view> network_config =
+          wizard_context_->configuration.FindStr(
+              configuration::kNetworkConfig)) {
     auto rollback_network_config = std::make_unique<
         mojo::Remote<rollback_network_config::mojom::RollbackNetworkConfig>>();
     rollback_network_config::BindToInProcessInstance(
         rollback_network_config->BindNewPipeAndPassReceiver());
-    rollback_network_config->get()->RollbackConfigImport(*network_config,
-                                                         base::DoNothing());
+    rollback_network_config->get()->RollbackConfigImport(
+        std::string(*network_config), base::DoNothing());
   }
 }
 
@@ -3852,9 +3856,10 @@ void WizardController::AutoLaunchKioskApp(const KioskApp& app) {
     return;
   }
 
-  if (system::DeviceDisablingManager::IsDeviceDisabledDuringNormalOperation()) {
+  if (system::DeviceDisabledStateTracker::
+          IsDeviceDisabledDuringNormalOperation()) {
     // If the device is disabled, bail out. A device disabled screen will be
-    // shown by the DeviceDisablingManager.
+    // shown by DeviceDisablingEnforcer.
     return;
   }
 
@@ -4002,9 +4007,7 @@ void WizardController::OnLocationResolved(const Geoposition& position,
     return;
   }
 
-  if (!g_browser_process->platform_part()
-           ->GetTimezoneResolverManager()
-           ->TimeZoneResolverShouldBeRunning()) {
+  if (!timezone_resolver_manager_->TimeZoneResolverShouldBeRunning()) {
     return;
   }
 
@@ -4058,7 +4061,7 @@ bool WizardController::MaybeSetToPreviousScreen() {
     return false;
   }
   auto* old_current_screen = current_screen_.get();
-  auto* previous_screen = previous_screens_[current_screen_].get();
+  auto* previous_screen = previous_screens_[current_screen_.get()].get();
 
   if (previous_screen->screen_id() == GaiaView::kScreenId) {
     wizard_context_->gaia_config.gaia_path =

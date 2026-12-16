@@ -13,18 +13,29 @@
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
+#include "base/json/values_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/test/bind.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_file_util.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
+#include "base/uuid.h"
 #include "build/build_config.h"
 #include "chrome/browser/devtools/devtools_dispatch_http_request_params.h"
 #include "chrome/browser/devtools/devtools_http_service_handler.h"
 #include "chrome/browser/devtools/devtools_http_service_registry.h"
 #include "chrome/browser/devtools/features.h"
+#include "chrome/browser/download/chrome_download_manager_delegate.h"
+#include "chrome/browser/download/download_core_service.h"
+#include "chrome/browser/download/download_core_service_factory.h"
+#include "chrome/browser/download/download_prefs.h"
+#include "chrome/browser/preloading/preloading_prefs.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
 #include "chrome/browser/sync/sync_service_factory.h"
@@ -32,11 +43,14 @@
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile.h"
+#include "components/metrics/structured/test/test_structured_metrics_recorder.h"
+#include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
 #include "components/sync/test/test_sync_service.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_task_environment.h"
+#include "content/public/test/file_system_chooser_test_helpers.h"
 #include "content/public/test/mock_navigation_handle.h"
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
@@ -47,6 +61,7 @@
 #include "google_apis/gaia/google_service_auth_error.h"
 #include "net/base/net_errors.h"
 #include "net/cookies/site_for_cookies.h"
+#include "net/http/http_response_headers.h"
 #include "net/http/http_status_code.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -59,6 +74,10 @@
 #include "ui/native_theme/mock_os_settings_provider.h"
 #include "ui/native_theme/native_theme.h"
 #include "ui/native_theme/os_settings_provider.h"
+#include "ui/shell_dialogs/select_file_dialog.h"
+#include "ui/shell_dialogs/select_file_dialog_factory.h"
+#include "ui/shell_dialogs/select_file_policy.h"
+#include "ui/shell_dialogs/selected_file_info.h"
 #include "url/origin.h"
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -88,6 +107,12 @@ class DevToolsUIBindingsLoadNetworkResourceTest : public testing::Test {
  public:
   bool GetDevicesUpdatesEnabled() {
     return bindings_->devices_updates_enabled_;
+  }
+  bool HasPendingRemoteSaveDialog() const {
+    return bindings_->pending_remote_save_dialog_;
+  }
+  bool IsFileSystemAdded(const std::string& file_system_path) const {
+    return bindings_->file_helper_.IsFileSystemAdded(file_system_path);
   }
   void SetUp() override {
     profile_ = std::make_unique<TestingProfile>();
@@ -120,6 +145,19 @@ class DevToolsUIBindingsLoadNetworkResourceTest : public testing::Test {
         method, params));
     run_loop.Run();
     return result;
+  }
+
+  bool DispatchMessageAsync(const std::string& method,
+                            const base::ListValue& params,
+                            DevToolsUIBindings::DispatchCallback callback) {
+    return bindings_->embedder_message_dispatcher_->Dispatch(
+        std::move(callback), method, params);
+  }
+
+  bool DispatchEmbedderMessage(const std::string& method,
+                               const base::ListValue& params) {
+    return bindings_->embedder_message_dispatcher_->Dispatch(base::DoNothing(),
+                                                             method, params);
   }
 
  protected:
@@ -525,6 +563,607 @@ TEST_F(DevToolsUIBindingsLoadNetworkResourceTest,
   EXPECT_FALSE(captured_request->site_for_cookies.IsFirstParty(resource_url));
 }
 
+class DevToolsUIBindingsAutomaticFileSystemTest
+    : public DevToolsUIBindingsLoadNetworkResourceTest {
+ public:
+  void SetUp() override {
+    DevToolsUIBindingsLoadNetworkResourceTest::SetUp();
+    // Disable preloading so simulated navigations to localhost do not
+    // preconnect a socket on the UI thread, which crashes on Android where
+    // the in-process network service shares the UI thread.
+    prefetch::SetPreloadPagesState(profile_->GetPrefs(),
+                                   prefetch::PreloadPagesState::kNoPreloading);
+    ASSERT_TRUE(
+        temp_dir_.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+    path_str_ = temp_dir_.GetPath().AsUTF8Unsafe();
+    uuid_str_ = base::Uuid::GenerateRandomV4().AsLowercaseString();
+    {
+      ScopedDictPrefUpdate update(profile_->GetPrefs(),
+                                  prefs::kDevToolsFileSystemPaths);
+      update->Set(path_str_, uuid_str_);
+    }
+
+    const GURL frontend_url("devtools://devtools/bundled/devtools_app.html");
+    bindings_.reset();
+    content::WebContentsTester::For(web_contents())
+        ->NavigateAndCommit(frontend_url);
+    bindings_ = std::make_unique<DevToolsUIBindings>(web_contents());
+    content::RenderFrameHostTester::For(web_contents()->GetPrimaryMainFrame())
+        ->InitializeRenderFrameIfNeeded();
+    content::MockNavigationHandle frontend_handle(
+        frontend_url, web_contents()->GetPrimaryMainFrame());
+    frontend_handle.set_is_in_primary_main_frame(true);
+    frontend_handle.set_is_renderer_initiated(false);
+    bindings()->ReadyToCommitNavigationForTesting(&frontend_handle);
+    ASSERT_TRUE(bindings()->has_frontend_host_for_testing());
+    // Request file systems so DevToolsFileHelper initializes its watcher.
+    DispatchMessage("requestFileSystems");
+  }
+
+  void TearDown() override {
+    // Destroy bindings before temp_dir_ so DevToolsFileWatcher stops watching
+    // the directory before ScopedTempDir removes it.
+    bindings_.reset();
+    inspected_web_contents_ = nullptr;
+    DevToolsUIBindingsLoadNetworkResourceTest::TearDown();
+  }
+
+ protected:
+  void EnsureInspectedWebContents() {
+    if (!inspected_web_contents_) {
+      inspected_web_contents_ =
+          web_contents_factory_.CreateWebContents(profile_.get());
+      auto delegate = std::make_unique<MockDevToolsUIBindingsDelegate>(
+          inspected_web_contents_);
+      bindings()->SetDelegate(delegate.release());
+    }
+  }
+
+  void NavigateInspectedPage(const GURL& url) {
+    EnsureInspectedWebContents();
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        inspected_web_contents_, url);
+  }
+
+  std::optional<bool> ConnectKnownAutomaticFileSystem() {
+    return DispatchConnectAutomaticFileSystem(uuid_str_,
+                                              /*add_if_missing=*/false);
+  }
+
+  std::optional<bool> ConnectNewAutomaticFileSystem() {
+    const std::string new_uuid =
+        base::Uuid::GenerateRandomV4().AsLowercaseString();
+    return DispatchConnectAutomaticFileSystem(new_uuid,
+                                              /*add_if_missing=*/true);
+  }
+
+  void DisconnectAutomaticFileSystem() {
+    DispatchMessage("disconnectAutomaticFileSystem",
+                    base::ListValue().Append(path_str_));
+  }
+
+  bool StartConnectKnownAutomaticFileSystem(
+      base::OnceCallback<void(std::optional<bool>)> callback) {
+    return StartConnectAutomaticFileSystem(uuid_str_, /*add_if_missing=*/false,
+                                           std::move(callback));
+  }
+
+  base::ScopedTempDir temp_dir_;
+  std::string path_str_;
+  std::string uuid_str_;
+  raw_ptr<content::WebContents> inspected_web_contents_ = nullptr;
+
+ private:
+  bool StartConnectAutomaticFileSystem(
+      const std::string& uuid,
+      bool add_if_missing,
+      base::OnceCallback<void(std::optional<bool>)> callback) {
+    return DispatchMessageAsync(
+        "connectAutomaticFileSystem",
+        base::ListValue().Append(path_str_).Append(uuid).Append(add_if_missing),
+        base::BindOnce(
+            [](base::OnceCallback<void(std::optional<bool>)> callback,
+               const base::Value* value) {
+              std::optional<bool> success;
+              if (value && value->is_dict()) {
+                success = value->GetDict().FindBool("success");
+              }
+              std::move(callback).Run(success);
+            },
+            std::move(callback)));
+  }
+
+  std::optional<bool> DispatchConnectAutomaticFileSystem(
+      const std::string& uuid,
+      bool add_if_missing) {
+    base::test::TestFuture<std::optional<bool>> result;
+    EXPECT_TRUE(StartConnectAutomaticFileSystem(uuid, add_if_missing,
+                                                result.GetCallback()));
+    return result.Get();
+  }
+};
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsWithoutInspectedWebContents) {
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest, RejectsNonLocalhostOrigin) {
+  NavigateInspectedPage(GURL("https://example.com/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsAddIfMissingForNonLocalhostOrigin) {
+  NavigateInspectedPage(GURL("https://example.com/index.html"));
+
+  EXPECT_EQ(ConnectNewAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsOpaqueOriginOnLocalhost) {
+  EnsureInspectedWebContents();
+  auto simulator = content::NavigationSimulator::CreateBrowserInitiated(
+      GURL("http://localhost:8080/index.html"), inspected_web_contents_);
+  auto headers =
+      base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 200 OK");
+  headers->AddHeader("Content-Security-Policy", "sandbox");
+  simulator->SetResponseHeaders(headers);
+  simulator->Commit();
+  ASSERT_TRUE(inspected_web_contents_->GetPrimaryMainFrame()
+                  ->GetLastCommittedOrigin()
+                  .opaque());
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest, RejectsFileUrl) {
+  NavigateInspectedPage(GURL("file://localhost/tmp/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsBundledDevToolsWithoutDebugFrontendFlag) {
+  NavigateInspectedPage(GURL("devtools://devtools/bundled/devtools_app.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsBundledDevToolsWithFalseDebugFrontendFlag) {
+  NavigateInspectedPage(GURL(
+      "devtools://devtools/bundled/devtools_app.html?debugFrontend=false"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsCustomDevToolsEvenWithDebugFrontendFlag) {
+  NavigateInspectedPage(
+      GURL("devtools://devtools/custom/inspector.html?debugFrontend=true"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsBundledPrefixLookalikeDevToolsUrl) {
+  NavigateInspectedPage(
+      GURL("devtools://devtools/bundled_other/devtools_app.html"
+           "?debugFrontend=true"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsRemoteFrontendOnLocalhostOrigin) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("devtools://devtools-remote/remote/serve_rev/@12345/"
+                           "inspector.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsIfInspectedPageNavigatesAwayDuringConnect) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+
+  base::test::TestFuture<std::optional<bool>> result;
+  ASSERT_TRUE(StartConnectKnownAutomaticFileSystem(result.GetCallback()));
+  ASSERT_FALSE(result.IsReady());
+  NavigateInspectedPage(GURL("https://example.com/index.html"));
+
+  EXPECT_EQ(result.Get(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsIfInspectedPageNavigatesToDifferentLocalhostOriginDuringConnect) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+
+  base::test::TestFuture<std::optional<bool>> result;
+  ASSERT_TRUE(StartConnectKnownAutomaticFileSystem(result.GetCallback()));
+  ASSERT_FALSE(result.IsReady());
+  NavigateInspectedPage(GURL("http://localhost:9090/index.html"));
+
+  EXPECT_EQ(result.Get(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       AllowsIfInspectedPageNavigatesSameOriginDuringConnect) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+
+  base::test::TestFuture<std::optional<bool>> result;
+  ASSERT_TRUE(StartConnectKnownAutomaticFileSystem(result.GetCallback()));
+  ASSERT_FALSE(result.IsReady());
+  NavigateInspectedPage(GURL("http://localhost:8080/other.html"));
+
+  EXPECT_EQ(result.Get(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsIfFrontendBecomesRemoteDuringConnect) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+
+  base::test::TestFuture<std::optional<bool>> result;
+  ASSERT_TRUE(StartConnectKnownAutomaticFileSystem(result.GetCallback()));
+  ASSERT_FALSE(result.IsReady());
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("devtools://devtools-remote/remote/serve_rev/@12345/"
+                           "inspector.html"));
+
+  EXPECT_EQ(result.Get(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       RejectsIfDebugFrontendFlagRemovedDuringConnect) {
+  NavigateInspectedPage(
+      GURL("devtools://devtools/bundled/devtools_app.html?debugFrontend=true"));
+
+  base::test::TestFuture<std::optional<bool>> result;
+  ASSERT_TRUE(StartConnectKnownAutomaticFileSystem(result.GetCallback()));
+  ASSERT_FALSE(result.IsReady());
+  NavigateInspectedPage(GURL("devtools://devtools/bundled/devtools_app.html"));
+
+  EXPECT_EQ(result.Get(), false);
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest, AllowsLocalhostOrigin) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       AllowsLocalhostSubdomainOrigin) {
+  NavigateInspectedPage(GURL("http://app.localhost:8080/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest, AllowsIpv4LoopbackOrigin) {
+  NavigateInspectedPage(GURL("http://127.0.0.1:8080/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest, AllowsIpv6LoopbackOrigin) {
+  NavigateInspectedPage(GURL("http://[::1]:8080/index.html"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       AllowsBundledDevToolsWithDebugFrontendFlag) {
+  NavigateInspectedPage(
+      GURL("devtools://devtools/bundled/devtools_app.html?debugFrontend=true"));
+
+  EXPECT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  EXPECT_TRUE(IsFileSystemAdded(path_str_));
+}
+
+TEST_F(DevToolsUIBindingsAutomaticFileSystemTest,
+       AllowsDisconnectAfterNavigatingAwayFromLocalhost) {
+  NavigateInspectedPage(GURL("http://localhost:8080/index.html"));
+  ASSERT_EQ(ConnectKnownAutomaticFileSystem(), true);
+  ASSERT_TRUE(IsFileSystemAdded(path_str_));
+
+  NavigateInspectedPage(GURL("https://example.com/index.html"));
+  DisconnectAutomaticFileSystem();
+
+  EXPECT_FALSE(IsFileSystemAdded(path_str_));
+}
+
+class DevToolsUIBindingsFileSaveTest
+    : public DevToolsUIBindingsLoadNetworkResourceTest {
+ public:
+  void SetUp() override {
+    DevToolsUIBindingsLoadNetworkResourceTest::SetUp();
+    ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
+    DownloadCoreServiceFactory::GetForBrowserContext(profile_.get())
+        ->SetDownloadManagerDelegateForTesting(
+            std::make_unique<ChromeDownloadManagerDelegate>(profile_.get()));
+    DownloadPrefs::FromBrowserContext(profile_.get())
+        ->SetDownloadPath(temp_dir_.GetPath());
+  }
+
+  void TearDown() override {
+    DownloadCoreServiceFactory::GetForBrowserContext(profile_.get())
+        ->SetDownloadManagerDelegateForTesting(nullptr);
+    DevToolsUIBindingsLoadNetworkResourceTest::TearDown();
+  }
+
+ protected:
+  static base::ListValue MakeSaveParams(const std::string& url,
+                                        const std::string& content,
+                                        bool save_as) {
+    base::ListValue params;
+    params.Append(url);
+    params.Append(content);
+    params.Append(save_as);
+    params.Append(false);  // is_base64
+    return params;
+  }
+
+  static base::ListValue MakeAppendParams(const std::string& url,
+                                          const std::string& content) {
+    base::ListValue params;
+    params.Append(url);
+    params.Append(content);
+    return params;
+  }
+
+  static std::string ReadFile(const base::FilePath& path) {
+    std::string content;
+    base::ReadFileToString(path, &content);
+    return content;
+  }
+
+  base::ScopedTempDir temp_dir_;
+};
+
+class HoldOpenSelectFileDialog : public ui::SelectFileDialog {
+ public:
+  HoldOpenSelectFileDialog(int* open_count,
+                           Listener* listener,
+                           std::unique_ptr<ui::SelectFilePolicy> policy)
+      : ui::SelectFileDialog(listener, std::move(policy)),
+        open_count_(open_count) {}
+
+  void CompleteWith(const base::FilePath& path) {
+    if (listener_) {
+      listener_->FileSelected(ui::SelectedFileInfo(path), 0);
+    }
+  }
+
+ protected:
+  void SelectFileImpl(Type,
+                      const std::u16string&,
+                      const base::FilePath&,
+                      const FileTypeInfo*,
+                      int,
+                      const base::FilePath::StringType&,
+                      gfx::NativeWindow,
+                      const GURL*) override {
+    ++(*open_count_);
+  }
+  bool IsRunning(gfx::NativeWindow) const override { return false; }
+  void ListenerDestroyed() override { listener_ = nullptr; }
+  bool HasMultipleFileTypeChoicesImpl() override { return false; }
+
+ private:
+  ~HoldOpenSelectFileDialog() override = default;
+
+  raw_ptr<int> open_count_;
+};
+
+class HoldOpenSelectFileDialogFactory : public ui::SelectFileDialogFactory {
+ public:
+  explicit HoldOpenSelectFileDialogFactory(
+      int* open_count,
+      scoped_refptr<HoldOpenSelectFileDialog>* last_dialog)
+      : open_count_(open_count), last_dialog_(last_dialog) {}
+
+  ui::SelectFileDialog* Create(
+      ui::SelectFileDialog::Listener* listener,
+      std::unique_ptr<ui::SelectFilePolicy> policy) override {
+    auto dialog = base::MakeRefCounted<HoldOpenSelectFileDialog>(
+        open_count_, listener, std::move(policy));
+    *last_dialog_ = dialog;
+    return dialog.get();
+  }
+
+ private:
+  raw_ptr<int> open_count_;
+  raw_ptr<scoped_refptr<HoldOpenSelectFileDialog>> last_dialog_;
+};
+
+TEST_F(DevToolsUIBindingsFileSaveTest, RemoteFrontendCanSaveAndAppendToFile) {
+  const base::FilePath target_path = temp_dir_.GetPath().AppendASCII("out.txt");
+  content::ScopedSelectFileDialogFactory dialog_factory(
+      std::vector<base::FilePath>{target_path});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(),
+      GURL("devtools://devtools-remote/remote/serve_file/inspector.html"));
+
+  const std::string file_url = "https://example.com/export.txt";
+  EXPECT_TRUE(DispatchEmbedderMessage(
+      "save", MakeSaveParams(file_url, "hello ", /*save_as=*/true)));
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return ReadFile(target_path) == "hello "; }));
+
+  EXPECT_TRUE(
+      DispatchEmbedderMessage("append", MakeAppendParams(file_url, "world")));
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return ReadFile(target_path) == "hello world"; }));
+}
+
+TEST_F(DevToolsUIBindingsFileSaveTest,
+       RemoteFrontendCannotAppendToLocallySavedFileWithoutRemoteSave) {
+  const base::FilePath local_path =
+      temp_dir_.GetPath().AppendASCII("local.txt");
+  const std::string local_url = "https://example.com/local.txt";
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("devtools://devtools/bundled/inspector.html"));
+  {
+    ui::ScopedSetSelectFileDialogFactory dialog_factory(
+        std::make_unique<content::FakeSelectFileDialogFactory>(
+            std::vector<base::FilePath>{local_path}));
+    EXPECT_TRUE(DispatchEmbedderMessage(
+        "save", MakeSaveParams(local_url, "local", /*save_as=*/true)));
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return ReadFile(local_path) == "local"; }));
+  }
+
+  // Navigating to a remote frontend and calling `append` directly (without any
+  // remote `save` first) must not write to the file saved while local.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(),
+      GURL("devtools://devtools-remote/remote/serve_file/inspector.html"));
+  EXPECT_TRUE(
+      DispatchEmbedderMessage("append", MakeAppendParams(local_url, " more")));
+  base::RunLoop().RunUntilIdle();
+  EXPECT_EQ(ReadFile(local_path), "local");
+}
+
+TEST_F(DevToolsUIBindingsFileSaveTest,
+       RemoteFrontendCanOnlyWriteToFilesPickedInSaveAsDialog) {
+  const base::FilePath local_path =
+      temp_dir_.GetPath().AppendASCII("local.txt");
+  const base::FilePath remote_path =
+      temp_dir_.GetPath().AppendASCII("remote.txt");
+
+  // The local frontend saves a file.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("devtools://devtools/bundled/inspector.html"));
+  const std::string local_url = "https://example.com/local.txt";
+  {
+    ui::ScopedSetSelectFileDialogFactory dialog_factory(
+        std::make_unique<content::FakeSelectFileDialogFactory>(
+            std::vector<base::FilePath>{local_path}));
+    EXPECT_TRUE(DispatchEmbedderMessage(
+        "save", MakeSaveParams(local_url, "local", /*save_as=*/true)));
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return ReadFile(local_path) == "local"; }));
+  }
+
+  // The same bindings now host a remote frontend.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(),
+      GURL("devtools://devtools-remote/remote/serve_file/inspector.html"));
+
+  // A save without `save_as` still shows the Save As dialog.
+  const std::string remote_url = "https://example.com/remote.txt";
+  content::SelectFileDialogParams dialog_params;
+  {
+    ui::ScopedSetSelectFileDialogFactory dialog_factory(
+        std::make_unique<content::FakeSelectFileDialogFactory>(
+            std::vector<base::FilePath>{remote_path}, &dialog_params));
+    EXPECT_TRUE(DispatchEmbedderMessage(
+        "save", MakeSaveParams(remote_url, "remote", /*save_as=*/false)));
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return !HasPendingRemoteSaveDialog() && ReadFile(remote_path) == "remote";
+    }));
+  }
+  EXPECT_EQ(dialog_params.type, ui::SelectFileDialog::SELECT_SAVEAS_FILE);
+
+  // Saving the same URL again asks the user again; canceling writes nothing.
+  dialog_params = content::SelectFileDialogParams();
+  {
+    ui::ScopedSetSelectFileDialogFactory dialog_factory(
+        std::make_unique<content::CancellingSelectFileDialogFactory>(
+            &dialog_params));
+    EXPECT_TRUE(DispatchEmbedderMessage(
+        "save", MakeSaveParams(remote_url, "overwritten", /*save_as=*/false)));
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return dialog_params.type == ui::SelectFileDialog::SELECT_SAVEAS_FILE;
+    }));
+  }
+
+  // Appending to the file the local frontend saved is ignored, while
+  // appending to the file the user picked for the remote frontend works.
+  EXPECT_TRUE(
+      DispatchEmbedderMessage("append", MakeAppendParams(local_url, " more")));
+  EXPECT_TRUE(
+      DispatchEmbedderMessage("append", MakeAppendParams(remote_url, " more")));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return ReadFile(remote_path) == "remote more"; }));
+  EXPECT_EQ(ReadFile(local_path), "local");
+
+  // Remote saves are not remembered in prefs.
+  EXPECT_THAT(profile_->GetPrefs()->GetDict(prefs::kDevToolsEditedFiles),
+              testing::SizeIs(1));
+}
+
+TEST_F(DevToolsUIBindingsFileSaveTest,
+       RemoteFrontendAllowsOnlyOnePendingSaveDialog) {
+  const base::FilePath first_path =
+      temp_dir_.GetPath().AppendASCII("first.txt");
+  const base::FilePath second_path =
+      temp_dir_.GetPath().AppendASCII("second.txt");
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(),
+      GURL("devtools://devtools-remote/remote/serve_file/inspector.html"));
+
+  int open_count = 0;
+  scoped_refptr<HoldOpenSelectFileDialog> last_dialog;
+  ui::ScopedSetSelectFileDialogFactory dialog_factory(
+      std::make_unique<HoldOpenSelectFileDialogFactory>(&open_count,
+                                                        &last_dialog));
+
+  EXPECT_TRUE(DispatchEmbedderMessage(
+      "save",
+      MakeSaveParams("https://example.com/1.txt", "first", /*save_as=*/true)));
+  EXPECT_EQ(open_count, 1);
+  ASSERT_TRUE(last_dialog);
+
+  // A second save while the first dialog is still open must be rejected.
+  EXPECT_TRUE(DispatchEmbedderMessage(
+      "save",
+      MakeSaveParams("https://example.com/2.txt", "second", /*save_as=*/true)));
+  EXPECT_EQ(open_count, 1);
+
+  last_dialog->CompleteWith(first_path);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return !HasPendingRemoteSaveDialog() && ReadFile(first_path) == "first";
+  }));
+
+  // Once the first dialog finishes, another save can open a dialog.
+  EXPECT_TRUE(DispatchEmbedderMessage(
+      "save",
+      MakeSaveParams("https://example.com/2.txt", "second", /*save_as=*/true)));
+  EXPECT_EQ(open_count, 2);
+  last_dialog->CompleteWith(second_path);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return !HasPendingRemoteSaveDialog() && ReadFile(second_path) == "second";
+  }));
+}
+
 TEST_F(DevToolsUIBindingsTest, SanitizeFrontendURL) {
   std::vector<std::pair<std::string, std::string>> tests = {
       {"random-string", "devtools://devtools/"},
@@ -665,6 +1304,22 @@ TEST_F(DevToolsUIBindingsNavigationTest,
   content::MockNavigationHandle handle(
       GURL("devtools://devtools/bundled/devtools_app.html"),
       web_contents->GetPrimaryMainFrame());
+  handle.set_is_in_primary_main_frame(true);
+  handle.set_is_renderer_initiated(false);
+
+  bindings->ReadyToCommitNavigationForTesting(&handle);
+
+  EXPECT_TRUE(bindings->has_frontend_host_for_testing());
+}
+
+TEST_F(DevToolsUIBindingsNavigationTest,
+       TracesRecorderNavigationCreatesFrontendHost) {
+  content::WebContents* web_contents = CreateWebContents();
+  auto bindings = std::make_unique<DevToolsUIBindings>(web_contents);
+  EXPECT_FALSE(bindings->has_frontend_host_for_testing());
+
+  content::MockNavigationHandle handle(GURL("chrome://traces/recorder"),
+                                       web_contents->GetPrimaryMainFrame());
   handle.set_is_in_primary_main_frame(true);
   handle.set_is_renderer_initiated(false);
 
@@ -1687,6 +2342,17 @@ TEST_F(DevToolsUIBindingsHostConfigTest, GetHostConfigWithFeatures) {
   ASSERT_TRUE(initial_nli);
   EXPECT_FALSE(initial_nli->FindBool("enabled").value_or(true));
 
+  const base::DictValue* initial_first_prompt_consent =
+      initial_config.FindDict("devToolsAiAssistanceFirstPromptConsent");
+  ASSERT_TRUE(initial_first_prompt_consent);
+  EXPECT_FALSE(
+      initial_first_prompt_consent->FindBool("enabled").value_or(true));
+
+  const base::DictValue* initial_web_mcp =
+      initial_config.FindDict("devToolsAiAssistanceWebMcp");
+  ASSERT_TRUE(initial_web_mcp);
+  EXPECT_FALSE(initial_web_mcp->FindBool("enabled").value_or(true));
+
   // Enable features.
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeatures(
@@ -1694,7 +2360,9 @@ TEST_F(DevToolsUIBindingsHostConfigTest, GetHostConfigWithFeatures) {
        ::features::kDevToolsAiV2Architecture,
        ::features::kDevToolsInstrumentationBreakpoints,
        ::features::kDevToolsSourceMapScopesInSourcesPanel,
-       ::features::kDevToolsAiNaturalLanguageInterface},
+       ::features::kDevToolsAiNaturalLanguageInterface,
+       ::features::kDevToolsAiAssistanceFirstPromptConsent,
+       ::features::kDevToolsAiAssistanceWebMcp},
       {});
 
   // Verify state of features after enabling them.
@@ -1731,6 +2399,16 @@ TEST_F(DevToolsUIBindingsHostConfigTest, GetHostConfigWithFeatures) {
       result.FindDict("devToolsAiNaturalLanguageInterface");
   ASSERT_TRUE(nli);
   EXPECT_TRUE(nli->FindBool("enabled").value_or(false));
+
+  const base::DictValue* first_prompt_consent =
+      result.FindDict("devToolsAiAssistanceFirstPromptConsent");
+  ASSERT_TRUE(first_prompt_consent);
+  EXPECT_TRUE(first_prompt_consent->FindBool("enabled").value_or(false));
+
+  const base::DictValue* web_mcp =
+      result.FindDict("devToolsAiAssistanceWebMcp");
+  ASSERT_TRUE(web_mcp);
+  EXPECT_TRUE(web_mcp->FindBool("enabled").value_or(false));
 }
 
 TEST_F(DevToolsUIBindingsHostConfigTest, GetHostConfigGdpProfiles) {
@@ -2150,6 +2828,61 @@ TEST_F(DevToolsUIBindingsThemeTest,
   theme_service()->SetUserColor(SK_ColorGREEN);
   theme_service()->UseDefaultTheme();
 }
+#else
+class DevToolsUIBindingsAndroidThemeTest : public testing::Test {
+ public:
+  void SetUp() override {
+    os_settings_provider_.SetPreferredColorScheme(
+        ui::NativeTheme::PreferredColorScheme::kLight);
+    profile_ = std::make_unique<TestingProfile>();
+    web_contents_ = web_contents_factory_.CreateWebContents(profile_.get());
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        web_contents_, GURL("devtools://devtools/bundled/devtools_app.html"));
+    bindings_ = std::make_unique<testing::NiceMock<TestDevToolsUIBindings>>(
+        web_contents_);
+  }
+
+  void TearDown() override {
+    bindings_.reset();
+    os_settings_provider_.SetPreferredColorScheme(
+        ui::NativeTheme::PreferredColorScheme::kLight);
+  }
+
+  void ExpectColorThemeChanged(TestDevToolsUIBindings& bindings) {
+    EXPECT_CALL(bindings, CallClientMethodImpl("DevToolsAPI",
+                                               "colorThemeChanged", _, _, _, _))
+        .WillOnce(
+            [](const std::string& object_name, const std::string& method_name,
+               base::Value arg1, base::Value arg2, base::Value arg3,
+               base::OnceCallback<void(base::Value)> completion_callback) {
+              ASSERT_TRUE(arg1.is_string());
+              EXPECT_EQ(arg1.GetString(), "baseline-default");
+              EXPECT_TRUE(arg2.is_none());
+              EXPECT_TRUE(arg3.is_none());
+            });
+  }
+
+ protected:
+  content::BrowserTaskEnvironment task_environment_;
+  ui::MockOsSettingsProvider os_settings_provider_;
+  std::unique_ptr<TestingProfile> profile_;
+  content::TestWebContentsFactory web_contents_factory_;
+  raw_ptr<content::WebContents> web_contents_ = nullptr;
+  std::unique_ptr<testing::NiceMock<TestDevToolsUIBindings>> bindings_;
+};
+
+TEST_F(DevToolsUIBindingsAndroidThemeTest,
+       ColorProviderChangesNotifyColorThemeChanged) {
+  ExpectColorThemeChanged(*bindings_);
+  os_settings_provider_.SetPreferredColorScheme(
+      ui::NativeTheme::PreferredColorScheme::kDark);
+  testing::Mock::VerifyAndClearExpectations(bindings_.get());
+
+  ExpectColorThemeChanged(*bindings_);
+  os_settings_provider_.SetPreferredColorScheme(
+      ui::NativeTheme::PreferredColorScheme::kLight);
+  testing::Mock::VerifyAndClearExpectations(bindings_.get());
+}
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 class DevToolsUIBindingsCaretBlinkTest : public testing::Test {
@@ -2201,6 +2934,16 @@ class DevToolsUIBindingsCaretBlinkTest : public testing::Test {
     return config;
   }
 
+  void AllowAndroidColorThemeChanged(TestDevToolsUIBindings& bindings) {
+#if BUILDFLAG(IS_ANDROID)
+    // On Android without a WindowAndroid ColorProviderSource, NativeTheme
+    // updates also fire WebContentsObserver::OnColorProviderChanged().
+    EXPECT_CALL(bindings, CallClientMethodImpl("DevToolsAPI",
+                                               "colorThemeChanged", _, _, _, _))
+        .Times(testing::AnyNumber());
+#endif
+  }
+
  protected:
   content::BrowserTaskEnvironment task_environment_;
   ui::MockOsSettingsProvider os_settings_provider_;
@@ -2212,6 +2955,7 @@ class DevToolsUIBindingsCaretBlinkTest : public testing::Test {
 
 TEST_F(DevToolsUIBindingsCaretBlinkTest,
        LiveCaretBlinkIntervalChangesNotifyAndDeduplicate) {
+  AllowAndroidColorThemeChanged(*bindings_);
   EXPECT_CALL(*bindings_,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2228,6 +2972,7 @@ TEST_F(DevToolsUIBindingsCaretBlinkTest,
   testing::Mock::VerifyAndClearExpectations(bindings_.get());
 
   // Unrelated NativeTheme updates do not re-emit caretBlinkIntervalChanged.
+  AllowAndroidColorThemeChanged(*bindings_);
   EXPECT_CALL(*bindings_,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2238,6 +2983,7 @@ TEST_F(DevToolsUIBindingsCaretBlinkTest,
   os_settings_provider_.SetCaretBlinkInterval(base::Milliseconds(-10));
   testing::Mock::VerifyAndClearExpectations(bindings_.get());
 
+  AllowAndroidColorThemeChanged(*bindings_);
   EXPECT_CALL(*bindings_,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2265,6 +3011,7 @@ TEST_F(DevToolsUIBindingsCaretBlinkTest,
 
   // Notifications while frontend_host_ is null are dropped without updating
   // last_sent_caret_blink_interval_ms_.
+  AllowAndroidColorThemeChanged(*unready_bindings);
   EXPECT_CALL(*unready_bindings,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2278,6 +3025,7 @@ TEST_F(DevToolsUIBindingsCaretBlinkTest,
   base::DictValue config = CallGetHostConfig(*unready_bindings);
   EXPECT_THAT(config.FindInt("caretBlinkInterval"), testing::Optional(0));
 
+  AllowAndroidColorThemeChanged(*unready_bindings);
   EXPECT_CALL(*unready_bindings,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2300,6 +3048,7 @@ TEST_F(DevToolsUIBindingsCaretBlinkTest,
       ->SimulateCrash();
   ASSERT_FALSE(
       unnavigated_web_contents->GetPrimaryMainFrame()->IsRenderFrameLive());
+  AllowAndroidColorThemeChanged(*unready_bindings);
   EXPECT_CALL(*unready_bindings,
               CallClientMethodImpl("DevToolsAPI", "caretBlinkIntervalChanged",
                                    _, _, _, _))
@@ -2370,6 +3119,236 @@ TEST_F(DevToolsUIBindingsExtensionsTest, DoesNotAddExtensionsToRemoteFrontend) {
       content::ChildProcessSecurityPolicy::GetInstance()->CanRequestURL(
           web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
           extension_->url()));
+}
+
+TEST_F(DevToolsUIBindingsExtensionsTest,
+       DoesNotAddExtensionsForPrivilegedWebContents) {
+  content::WebContents::CreateParams params(profile_.get());
+  params.privileged_params.emplace();
+  std::unique_ptr<content::WebContents> privileged_contents(
+      content::WebContentsTester::CreateTestWebContents(params));
+  ASSERT_TRUE(privileged_contents->IsPrivileged());
+
+  bindings_->SetDelegate(
+      new MockDevToolsUIBindingsDelegate(privileged_contents.get()));
+
+  EXPECT_CALL(*bindings_, CallClientMethodImpl(
+                              "DevToolsAPI", "setOriginsForbiddenForExtensions",
+                              _, _, _, _))
+      .Times(0);
+  EXPECT_CALL(*bindings_,
+              CallClientMethodImpl("DevToolsAPI", "addExtensions", _, _, _, _))
+      .Times(0);
+
+  content::RenderFrameHostTester::For(web_contents_->GetPrimaryMainFrame())
+      ->InitializeRenderFrameIfNeeded();
+  content::MockNavigationHandle handle(
+      GURL("devtools://devtools/bundled/devtools_app.html"),
+      web_contents_->GetPrimaryMainFrame());
+  handle.set_is_in_primary_main_frame(true);
+  handle.set_is_renderer_initiated(false);
+  bindings_->ReadyToCommitNavigationForTesting(&handle);
+  ASSERT_TRUE(bindings_->IsTrustedLocalFrontend());
+
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings_.get())
+      ->LoadCompleted();
+
+  EXPECT_FALSE(
+      content::ChildProcessSecurityPolicy::GetInstance()->CanRequestURL(
+          web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
+          extension_->url()));
+
+  // The privileged gate stays latched even if the inspected WebContents
+  // pointer later becomes null.
+  bindings_->SetDelegate(new MockDevToolsUIBindingsDelegate(nullptr));
+  bindings_->RegisterExtensionsAPIForTesting("chrome-extension://abcdef",
+                                             "extensionAPI");
+  EXPECT_TRUE(bindings_->GetExtensionsAPIForTesting().empty());
+}
+
+TEST_F(DevToolsUIBindingsExtensionsTest,
+       DoesNotAddExtensionsWhenAttachedToPrivilegedAgentHost) {
+  content::WebContents::CreateParams params(profile_.get());
+  params.privileged_params.emplace();
+  std::unique_ptr<content::WebContents> privileged_contents(
+      content::WebContentsTester::CreateTestWebContents(params));
+  ASSERT_TRUE(privileged_contents->IsPrivileged());
+
+  // Simulate frame/worker inspection where the delegate has no inspected
+  // WebContents and the privileged target is only known via the agent host.
+  bindings_->SetDelegate(new MockDevToolsUIBindingsDelegate(nullptr));
+  scoped_refptr<content::DevToolsAgentHost> agent_host =
+      content::DevToolsAgentHost::GetOrCreateFor(privileged_contents.get());
+  bindings_->AttachTo(agent_host);
+
+  EXPECT_CALL(*bindings_, CallClientMethodImpl(
+                              "DevToolsAPI", "setOriginsForbiddenForExtensions",
+                              _, _, _, _))
+      .Times(0);
+  EXPECT_CALL(*bindings_,
+              CallClientMethodImpl("DevToolsAPI", "addExtensions", _, _, _, _))
+      .Times(0);
+
+  content::RenderFrameHostTester::For(web_contents_->GetPrimaryMainFrame())
+      ->InitializeRenderFrameIfNeeded();
+  content::MockNavigationHandle handle(
+      GURL("devtools://devtools/bundled/devtools_app.html"),
+      web_contents_->GetPrimaryMainFrame());
+  handle.set_is_in_primary_main_frame(true);
+  handle.set_is_renderer_initiated(false);
+  bindings_->ReadyToCommitNavigationForTesting(&handle);
+  ASSERT_TRUE(bindings_->IsTrustedLocalFrontend());
+
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings_.get())
+      ->LoadCompleted();
+
+  EXPECT_FALSE(
+      content::ChildProcessSecurityPolicy::GetInstance()->CanRequestURL(
+          web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
+          extension_->url()));
+  bindings_->Detach();
+}
+
+namespace {
+
+class FakeWorkerDevToolsAgentHost : public content::DevToolsAgentHost {
+ public:
+  explicit FakeWorkerDevToolsAgentHost(content::RenderProcessHost* process_host)
+      : process_host_(process_host) {}
+
+  std::string CreateIOStreamFromData(
+      scoped_refptr<base::RefCountedMemory>) override {
+    return "";
+  }
+  bool AttachClient(content::DevToolsAgentHostClient* client) override {
+    return true;
+  }
+  bool DetachClient(content::DevToolsAgentHostClient* client) override {
+    return true;
+  }
+  bool IsAttached() override { return false; }
+  void DispatchProtocolMessage(content::DevToolsAgentHostClient* client,
+                               base::span<const uint8_t> message) override {}
+  void InspectElement(content::RenderFrameHost* frame_host,
+                      int x,
+                      int y) override {}
+  std::string GetId() override { return "fake-worker-id"; }
+  std::string GetParentId() override { return ""; }
+  std::string GetOpenerId() override { return ""; }
+  bool CanAccessOpener() override { return false; }
+  std::string GetOpenerFrameId() override { return ""; }
+  std::string GetParentFrameId() override { return ""; }
+  content::WebContents* GetWebContents() override { return nullptr; }
+  content::BrowserContext* GetBrowserContext() override {
+    return process_host_ ? process_host_->GetBrowserContext() : nullptr;
+  }
+  void DisconnectWebContents() override {}
+  void ConnectWebContents(content::WebContents* web_contents) override {}
+  std::string GetType() override { return kTypeServiceWorker; }
+  std::string GetTitle() override { return ""; }
+  std::string GetDescription() override { return ""; }
+  GURL GetURL() override { return GURL(); }
+  GURL GetFaviconURL() override { return GURL(); }
+  std::string GetFrontendURL() override { return ""; }
+  bool Activate() override { return false; }
+  void Reload() override {}
+  bool Close() override { return false; }
+  base::TimeTicks GetLastActivityTime() override { return base::TimeTicks(); }
+  void ForceDetachAllSessions() override {}
+  content::RenderProcessHost* GetProcessHost() override {
+    return process_host_;
+  }
+  content::StoragePartition* GetStoragePartition() override { return nullptr; }
+
+ protected:
+  ~FakeWorkerDevToolsAgentHost() override = default;
+
+ private:
+  raw_ptr<content::RenderProcessHost> process_host_;
+};
+
+}  // namespace
+
+TEST_F(DevToolsUIBindingsExtensionsTest,
+       DoesNotAddExtensionsWhenAttachedViaBrowserTargetToPrivilegedProcess) {
+  content::WebContents::CreateParams params(profile_.get());
+  params.privileged_params.emplace();
+  std::unique_ptr<content::WebContents> privileged_contents(
+      content::WebContentsTester::CreateTestWebContents(params));
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      privileged_contents.get(), GURL("https://example.com"));
+  content::RenderProcessHost* privileged_process =
+      privileged_contents->GetPrimaryMainFrame()->GetProcess();
+  ASSERT_TRUE(privileged_process->IsPrivileged());
+
+  // Simulate worker inspection via AttachViaBrowserTarget() where
+  // GetWebContents() is null and only GetProcessHost()->IsPrivileged() is true.
+  bindings_->SetDelegate(new MockDevToolsUIBindingsDelegate(nullptr));
+  auto worker_host =
+      base::MakeRefCounted<FakeWorkerDevToolsAgentHost>(privileged_process);
+  bindings_->AttachViaBrowserTarget(worker_host);
+
+  EXPECT_CALL(*bindings_, CallClientMethodImpl(
+                              "DevToolsAPI", "setOriginsForbiddenForExtensions",
+                              _, _, _, _))
+      .Times(0);
+  EXPECT_CALL(*bindings_,
+              CallClientMethodImpl("DevToolsAPI", "addExtensions", _, _, _, _))
+      .Times(0);
+
+  content::RenderFrameHostTester::For(web_contents_->GetPrimaryMainFrame())
+      ->InitializeRenderFrameIfNeeded();
+  content::MockNavigationHandle handle(
+      GURL("devtools://devtools/bundled/devtools_app.html"),
+      web_contents_->GetPrimaryMainFrame());
+  handle.set_is_in_primary_main_frame(true);
+  handle.set_is_renderer_initiated(false);
+  bindings_->ReadyToCommitNavigationForTesting(&handle);
+  ASSERT_TRUE(bindings_->IsTrustedLocalFrontend());
+
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings_.get())
+      ->LoadCompleted();
+
+  EXPECT_FALSE(
+      content::ChildProcessSecurityPolicy::GetInstance()->CanRequestURL(
+          web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
+          extension_->url()));
+  bindings_->Detach();
+}
+
+TEST_F(DevToolsUIBindingsExtensionsTest,
+       PreservesPrivilegedLatchAcrossConstructorAndTransferDelegate) {
+  content::WebContents::CreateParams params(profile_.get());
+  params.privileged_params.emplace();
+  std::unique_ptr<content::WebContents> privileged_contents(
+      content::WebContentsTester::CreateTestWebContents(params));
+  ASSERT_TRUE(privileged_contents->IsPrivileged());
+
+  bindings_->SetDelegate(
+      new MockDevToolsUIBindingsDelegate(privileged_contents.get()));
+  // Clear the delegate's WebContents pointer so only the latch remains set.
+  bindings_->SetDelegate(new MockDevToolsUIBindingsDelegate(nullptr));
+
+  // A new DevToolsUIBindings constructed for the same WebContents inherits the
+  // privileged latch.
+  auto replacement_bindings =
+      std::make_unique<testing::NiceMock<TestDevToolsUIBindings>>(
+          web_contents_);
+  replacement_bindings->RegisterExtensionsAPIForTesting(
+      "chrome-extension://abcdef", "extensionAPI");
+  EXPECT_TRUE(replacement_bindings->GetExtensionsAPIForTesting().empty());
+
+  // TransferDelegate() also propagates the privileged latch to a bindings
+  // instance created on a separate WebContents.
+  content::WebContents* other_web_contents =
+      web_contents_factory_.CreateWebContents(profile_.get());
+  auto transferred_bindings =
+      std::make_unique<testing::NiceMock<TestDevToolsUIBindings>>(
+          other_web_contents);
+  bindings_->TransferDelegate(*transferred_bindings);
+  transferred_bindings->RegisterExtensionsAPIForTesting(
+      "chrome-extension://abcdef", "extensionAPI");
+  EXPECT_TRUE(transferred_bindings->GetExtensionsAPIForTesting().empty());
 }
 
 TEST_F(DevToolsUIBindingsExtensionsTest, AddsExtensionsToLocalFrontend) {
@@ -2535,4 +3514,105 @@ TEST_F(DevToolsUIBindingsDirectoryPermissionDialogTest, EnableInputProtection) {
   auto host = CreateDialogModelHost();
 
   EXPECT_TRUE(host->GetEnableInputProtection());
+}
+
+class DevToolsUIBindingsVisualLoggingTest : public testing::Test {
+ public:
+  void SetUp() override {
+    metrics_recorder_.Initialize();
+    profile_ = std::make_unique<TestingProfile>();
+    SyncServiceFactory::GetInstance()->SetTestingFactory(
+        profile_.get(), base::BindRepeating([](content::BrowserContext*) {
+          return static_cast<std::unique_ptr<KeyedService>>(
+              std::make_unique<syncer::TestSyncService>());
+        }));
+    sync_service_ = static_cast<syncer::TestSyncService*>(
+        SyncServiceFactory::GetForProfile(profile_.get()));
+  }
+
+  void TearDown() override {
+    sync_service_ = nullptr;
+    metrics_recorder_.Destroy();
+  }
+
+ protected:
+  static std::optional<int64_t> GetIntMetric(
+      const metrics::structured::Event& event,
+      const std::string& metric_name) {
+    auto it = event.metric_values().find(metric_name);
+    if (it == event.metric_values().end()) {
+      return std::nullopt;
+    }
+    if (it->second.value.is_int()) {
+      return it->second.value.GetInt();
+    }
+    return base::ValueToInt64(it->second.value);
+  }
+
+  content::BrowserTaskEnvironment task_environment_;
+  signin::IdentityTestEnvironment identity_test_env_;
+  metrics::structured::TestStructuredMetricsRecorder metrics_recorder_;
+  std::unique_ptr<TestingProfile> profile_;
+  raw_ptr<syncer::TestSyncService> sync_service_;
+  content::TestWebContentsFactory web_contents_factory_;
+};
+
+TEST_F(DevToolsUIBindingsVisualLoggingTest,
+       RecordsSignedOutStateInSessionStart) {
+  sync_service_->SetSignedOut();
+  content::WebContents* web_contents =
+      web_contents_factory_.CreateWebContents(profile_.get());
+  auto bindings = std::make_unique<DevToolsUIBindings>(web_contents);
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings.get())
+      ->RecordClick(ClickEvent{.veid = 42});
+
+  const auto& events = metrics_recorder_.GetEvents();
+  ASSERT_GE(events.size(), 1u);
+  EXPECT_EQ(events[0].event_name(), "SessionStart");
+  EXPECT_THAT(GetIntMetric(events[0], "IsSignedIn"), testing::Optional(0));
+  ASSERT_TRUE(GetIntMetric(events[0], "Tags").has_value());
+  EXPECT_EQ(*GetIntMetric(events[0], "Tags") & SessionTags::kUserSignedIn, 0);
+}
+
+TEST_F(DevToolsUIBindingsVisualLoggingTest,
+       RecordsSignedInStateInSessionStart) {
+  AccountInfo account_info = identity_test_env_.MakePrimaryAccountAvailable(
+      "sync@devtools.dev", signin::ConsentLevel::kSignin);
+  sync_service_->SetSignedIn(signin::ConsentLevel::kSignin,
+                             account_info.GetCoreAccountInfo());
+
+  content::WebContents* web_contents =
+      web_contents_factory_.CreateWebContents(profile_.get());
+  auto bindings = std::make_unique<DevToolsUIBindings>(web_contents);
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings.get())
+      ->RecordClick(ClickEvent{.veid = 42});
+
+  const auto& events = metrics_recorder_.GetEvents();
+  ASSERT_GE(events.size(), 1u);
+  EXPECT_EQ(events[0].event_name(), "SessionStart");
+  EXPECT_THAT(GetIntMetric(events[0], "IsSignedIn"), testing::Optional(1));
+  ASSERT_TRUE(GetIntMetric(events[0], "Tags").has_value());
+  EXPECT_NE(*GetIntMetric(events[0], "Tags") & SessionTags::kUserSignedIn, 0);
+}
+
+TEST_F(DevToolsUIBindingsVisualLoggingTest,
+       DoesNotMarkSyncPausedUserAsSignedIn) {
+  AccountInfo account_info = identity_test_env_.MakePrimaryAccountAvailable(
+      "sync@devtools.dev", signin::ConsentLevel::kSignin);
+  sync_service_->SetSignedIn(signin::ConsentLevel::kSignin,
+                             account_info.GetCoreAccountInfo());
+  sync_service_->SetPersistentAuthError();
+
+  content::WebContents* web_contents =
+      web_contents_factory_.CreateWebContents(profile_.get());
+  auto bindings = std::make_unique<DevToolsUIBindings>(web_contents);
+  static_cast<DevToolsEmbedderMessageDispatcher::Delegate*>(bindings.get())
+      ->RecordClick(ClickEvent{.veid = 42});
+
+  const auto& events = metrics_recorder_.GetEvents();
+  ASSERT_GE(events.size(), 1u);
+  EXPECT_EQ(events[0].event_name(), "SessionStart");
+  EXPECT_THAT(GetIntMetric(events[0], "IsSignedIn"), testing::Optional(0));
+  ASSERT_TRUE(GetIntMetric(events[0], "Tags").has_value());
+  EXPECT_EQ(*GetIntMetric(events[0], "Tags") & SessionTags::kUserSignedIn, 0);
 }

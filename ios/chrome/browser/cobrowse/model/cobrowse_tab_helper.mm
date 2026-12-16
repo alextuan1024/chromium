@@ -10,6 +10,7 @@
 #import "components/search_engines/template_url_service.h"
 #import "components/search_engines/util.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_context.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/shared/model/url/url_util.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
@@ -94,34 +95,37 @@ void CobrowseTabHelper::DidStartNavigation(
     return;
   }
 
+  const ui::PageTransition transition = navigation_context->GetPageTransition();
   if (IsEphemeralBottomSheetEnabled() && delegate_->IsSessionActive()) {
     // Keep the assistant open across same-document navigations (e.g., anchor
     // jumps or `pushState`/`replaceState` updates on infinite-scroll pages) and
     // automatic redirects (e.g., a result page that client-redirects right
     // after the session opens) to avoid closing the sheet prematurely.
-    if (!navigation_context->IsSameDocument() &&
-        !ui::PageTransitionIsRedirect(
-            navigation_context->GetPageTransition())) {
-      delegate_->TerminateSession();
+    if (navigation_context->IsSameDocument()) {
+      delegate_->RecordEphemeralPreservedEvent(
+          AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation);
+      return;
     }
+    if (ui::PageTransitionIsRedirect(transition)) {
+      delegate_->RecordEphemeralPreservedEvent(
+          AssistantAimEphemeralPreservedEvent::kRedirect);
+      return;
+    }
+    // Exclude back/forward navigations to a previously reloaded history entry,
+    // which preserve `PAGE_TRANSITION_RELOAD` as their core type.
+    const bool is_reload =
+        !(transition & ui::PAGE_TRANSITION_FORWARD_BACK) &&
+        ui::PageTransitionCoreTypeIs(transition, ui::PAGE_TRANSITION_RELOAD);
+    const AssistantAimDismissalReason reason =
+        is_reload ? AssistantAimDismissalReason::kWebpageReload
+                  : AssistantAimDismissalReason::kWebpageNavigation;
+    delegate_->TerminateSession(reason);
     return;
   }
 
   // Do not trigger the assistant on reloads.
-  if (ui::PageTransitionCoreTypeIs(navigation_context->GetPageTransition(),
-                                   ui::PAGE_TRANSITION_RELOAD)) {
+  if (ui::PageTransitionCoreTypeIs(transition, ui::PAGE_TRANSITION_RELOAD)) {
     return;
-  }
-
-  // If the session is active and we navigate to an AIM URL, update the context
-  // before `ShouldHideAssistant` hides the UI and returns early. This ensures
-  // follow-up AIM queries (which happen in the same tab) correctly sync their
-  // URL context. Note: We cannot use `ConfigureAssistantContextForWebState`
-  // here because it extracts the URL from the tab's opener, which would fail
-  // to capture the new URL of a same-tab navigation.
-  if (delegate_->IsSessionActive() &&
-      (IsAimURL(url) || IsAimZeroStateURL(url))) {
-    delegate_->SetCobrowseContext([[CobrowseContext alloc] initWithURL:url]);
   }
 
   if (ShouldHideAssistant(web_state, url)) {
@@ -136,6 +140,36 @@ void CobrowseTabHelper::DidStartNavigation(
   }
 }
 
+void CobrowseTabHelper::DidFinishNavigation(
+    web::WebState* web_state,
+    web::NavigationContext* navigation_context) {
+  if (!delegate_ || !web_state->IsVisible() ||
+      IsEphemeralBottomSheetEnabled() || !delegate_->IsSessionActive()) {
+    return;
+  }
+
+  // Only sync context after a navigation commits without error, preventing
+  // uncommitted navigations (e.g., HTTP 204, downloads, or failed loads) from
+  // overwriting the active session.
+  if (!navigation_context->HasCommitted() || navigation_context->IsDownload() ||
+      navigation_context->GetError() != nil) {
+    return;
+  }
+
+  // Do not update context on reloads.
+  if (ui::PageTransitionCoreTypeIs(navigation_context->GetPageTransition(),
+                                   ui::PAGE_TRANSITION_RELOAD)) {
+    return;
+  }
+
+  const GURL& url = navigation_context->GetUrl();
+  if (!IsAimOrZeroStateURL(url)) {
+    return;
+  }
+
+  delegate_->SetCobrowseContext([[CobrowseContext alloc] initWithURL:url]);
+}
+
 void CobrowseTabHelper::WebStateDestroyed(web::WebState* web_state) {
   observation_.Reset();
 }
@@ -143,6 +177,13 @@ void CobrowseTabHelper::WebStateDestroyed(web::WebState* web_state) {
 #pragma mark - Private helpers
 
 void CobrowseTabHelper::ShowAssistant() {
+  // The session may have been terminated after `WasShown` posted this task
+  // (e.g., when a link clicked inside the bottom sheet opens a new tab and
+  // closes the ephemeral session).
+  if (!delegate_ || !delegate_->IsSessionActive()) {
+    return;
+  }
+
   web::WebState* web_state = observation_.GetSource();
   if (!web_state) {
     return;
@@ -165,7 +206,7 @@ bool CobrowseTabHelper::ShouldHideAssistant(web::WebState* web_state,
     return true;
   }
 
-  if (IsAimURL(url) || IsAimZeroStateURL(url)) {
+  if (IsAimOrZeroStateURL(url)) {
     return true;
   }
 

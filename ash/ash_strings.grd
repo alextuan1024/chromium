@@ -3544,12 +3544,6 @@ No devices connected.
         Set wallpaper &amp; style
       </message>
 
-      <message name="IDS_ASH_STATUS_TRAY_TRACING_NOTIFICATION_TITLE" desc="The title of a notification indicating that performance tracing is running.">
-        Performance tracing active
-      </message>
-      <message name="IDS_ASH_STATUS_TRAY_TRACING_NOTIFICATION_MESSAGE" desc="The message of a notification indicating that performance tracing is running.">
-        Performance tracing is turned on
-      </message>
       <message name="IDS_ASH_STATUS_TRAY_BRIGHTNESS" desc="The accessible text for the brightness slider.">
         Brightness
       </message>
@@ -6309,10 +6303,20 @@ No devices connected.
          =1 {1 file}
          other {# files}}
       </message>
-      <message name="IDS_ASH_CLIPBOARD_HISTORY_LINK_COUNT" desc="The number of links copied in a single copy action, as presented in a menu item summarizing the copied data. [ICU Syntax]">
+      <message name="IDS_ASH_CLIPBOARD_HISTORY_LINK_COUNT" is_accessibility_with_no_ui="true" desc="Accessibility name for a clipboard history menu item summarizing multiple copied links. Spoken by screen readers, not visually rendered. [ICU Syntax]">
         {NUM_LINKS, plural,
          =1 {1 link}
          other {# links}}
+      </message>
+      <message name="IDS_ASH_CLIPBOARD_HISTORY_MORE_LINKS" desc="Second line of a clipboard history menu item that holds several links, counting the additional links beyond the first one shown. [ICU Syntax]">
+        {NUM_LINKS, plural,
+         =1 {+1 more link}
+         other {+# more links}}
+      </message>
+      <message name="IDS_ASH_CLIPBOARD_HISTORY_TOOLTIP_MORE_LINKS" desc="Final line of the tooltip on a multi-link clipboard history item when more links exist than fit in the tooltip. [ICU Syntax]">
+        {NUM_LINKS, plural,
+         =1 {+1 more}
+         other {+# more}}
       </message>
       <message name="IDS_ASH_MULTIPASTE_CONTEXTUAL_NUDGE" desc="The label used for the multipaste nudge, to be seen once the user copies and pastes multiple times in a short time span.">
         Press <ph name="SHORTCUT_KEY_NAME">$1<ex>Launcher</ex></ph> + V to view your clipboard. The last 5 items you've copied are saved to your clipboard.
@@ -8713,9 +8717,6 @@ To shut down the device, press and hold the power button on the device again.
       </message>
       <message name="IDS_BOREALIS_DISK_CLEANUP_DIALOG_OK_BUTTON" desc="Button label on the Borealis disk cleanup confirmation dialog to proceed with deleting the unused disk image and freeing disk space.">
         Free disk space
-      </message>
-      <message name="IDS_BOREALIS_DISK_CLEANUP_DIALOG_CANCEL_BUTTON" desc="Button label on the Borealis disk cleanup confirmation dialog to dismiss the dialog for now.">
-        Do it later
       </message>
       <message name="IDS_BOREALIS_DISK_CLEANUP_NOTIFICATION_MESSAGE" desc="Message for the notification shown after successfully freeing Borealis disk space.">
         Freed <ph name="SIZE">$1<ex>10.0 GB</ex></ph> of disk space.
@@ -11456,20 +11457,6 @@ You can manage this account’s settings by installing the Family Link app on yo
       </message>
       <message name="IDS_OFFERS_CONSENT_INFOBAR_DISABLE_BUTTON" desc="Disable button label.">
         Deny
-      </message>
-
-      <!-- Slow UI -->
-      <message name="IDS_SLOW_DISABLE" desc="The text of the button that disables performance collection for feedback reports">
-        Disable performance data collection
-      </message>
-      <message name="IDS_SLOW_ENABLE" desc="The text of the button that enables performance collection for feedback reports">
-        Enable performance data collection
-      </message>
-      <message name="IDS_SLOW_DESCRIPTION" desc="The description of the performance tracing feature for feedback reports.">
-        Enabling collection of performance data will help Google improve the system over time. No data is sent until you file a feedback report (Alt-Shift-I) and include performance data. You can return to this screen to disable collection at any time.
-      </message>
-      <message name="IDS_SLOW_WARNING" desc="The warning that informs users that enabling this can have a negative effect on their performance">
-        <ph name="BEGIN_BOLD">&lt;strong&gt;</ph>Note:<ph name="END_BOLD">&lt;/strong&gt;</ph> Only enable if you know what you are doing or if you have been asked to do so, as collection of data may reduce performance.
       </message>
 
       <!-- Idle warning dialog -->

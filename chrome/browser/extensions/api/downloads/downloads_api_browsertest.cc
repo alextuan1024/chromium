@@ -9,13 +9,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/containers/circular_deque.h"
+#include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
@@ -24,6 +30,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/scoped_observation.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversion_utils.h"
@@ -49,7 +56,6 @@
 #include "chrome/browser/platform_util_internal.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
-#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/common/extensions/api/downloads.h"
@@ -81,6 +87,7 @@
 #include "extensions/browser/api_test_utils.h"
 #include "extensions/browser/browsertest_util.h"
 #include "extensions/browser/event_router.h"
+#include "extensions/browser/extension_function.h"
 #include "extensions/browser/extension_function_dispatcher.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/manifest_handlers/incognito_info.h"
@@ -89,8 +96,10 @@
 #include "net/base/data_url.h"
 #include "net/base/mime_util.h"
 #include "net/dns/mock_host_resolver.h"
+#include "net/http/http_status_code.h"
 #include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "net/test/embedded_test_server/http_request.h"
 #include "net/test/embedded_test_server/http_response.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/network/public/cpp/features.h"
@@ -100,10 +109,13 @@
 #include "third_party/re2/src/re2/re2.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/content_uri_utils.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/gfx/codec/png_codec.h"
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS)
@@ -529,16 +541,9 @@ class DownloadExtensionTest : public ExtensionApiTest {
   // incognito profiles on Android.
   void GoOffTheRecord() {
     if (!incognito_browser_) {
-      incognito_profile_ =
-          profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
-      BrowserWindowCreateParams params(*incognito_profile_,
-                                       /*from_user_gesture=*/false);
-      // NOTE: CreateBrowserWindow() is async and takes a callback, so use a
-      // future to retrieve the value.
-      base::test::TestFuture<BrowserWindowInterface*> future;
-      CreateBrowserWindow(std::move(params), future.GetCallback());
-      incognito_browser_ = future.Get();
+      incognito_browser_ = CreateIncognitoBrowserWindow();
       CHECK(incognito_browser_);
+      incognito_profile_ = incognito_browser_->GetProfile();
       // Disable file chooser for incognito profile.
       DownloadTestFileActivityObserver observer(incognito_profile_);
       observer.EnableFileChooser(false);
@@ -1113,11 +1118,11 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest, DownloadExtensionTest_Open) {
   LoadExtension("downloads_split");
   scoped_refptr<DownloadsOpenFunction> open_function =
       base::MakeRefCounted<DownloadsOpenFunction>();
-  open_function->set_user_gesture(true);
-  EXPECT_STREQ(errors::kInvalidId,
-               RunFunctionAndReturnError(
-                   open_function,
-                   "[-42]").c_str());
+  {
+    ExtensionFunction::ScopedUserGestureForTests scoped_user_gesture;
+    EXPECT_STREQ(errors::kInvalidId,
+                 RunFunctionAndReturnError(open_function, "[-42]").c_str());
+  }
 
   DownloadItem* download_item = CreateFirstSlowTestDownload();
   ASSERT_TRUE(download_item);
@@ -1132,11 +1137,13 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest, DownloadExtensionTest_Open) {
                           "  \"url\": \"%s\"}]",
                           download_item->GetURL().spec().c_str())));
   open_function = base::MakeRefCounted<DownloadsOpenFunction>();
-  open_function->set_user_gesture(true);
-  EXPECT_STREQ(errors::kNotComplete,
-               RunFunctionAndReturnError(
-                   open_function,
-                   DownloadItemIdAsArgList(download_item)).c_str());
+  {
+    ExtensionFunction::ScopedUserGestureForTests scoped_user_gesture;
+    EXPECT_STREQ(errors::kNotComplete,
+                 RunFunctionAndReturnError(
+                     open_function, DownloadItemIdAsArgList(download_item))
+                     .c_str());
+  }
 
   FinishFirstSlowDownloads();
   EXPECT_FALSE(download_item->GetOpened());
@@ -1150,7 +1157,7 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest, DownloadExtensionTest_Open) {
   EXPECT_FALSE(download_item->GetOpened());
 
   open_function = base::MakeRefCounted<DownloadsOpenFunction>();
-  open_function->set_user_gesture(true);
+  ExtensionFunction::ScopedUserGestureForTests scoped_user_gesture;
   base::ListValue args_list;
   args_list.Append(static_cast<int>(download_item->GetId()));
   open_function->SetArgs(std::move(args_list));
@@ -1320,7 +1327,7 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
 
   scoped_refptr<DownloadsOpenFunction> open_function =
       base::MakeRefCounted<DownloadsOpenFunction>();
-  open_function->set_user_gesture(true);
+  ExtensionFunction::ScopedUserGestureForTests scoped_user_gesture;
   EXPECT_STREQ(errors::kFileAlreadyDeleted,
                RunFunctionAndReturnError(open_function,
                                          DownloadItemIdAsArgList(download_item))
@@ -1478,30 +1485,140 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
   ScopedCancellingItem item(download_item);
   ASSERT_FALSE(download_item->GetTargetFilePath().empty());
 
-  const std::string args =
-      base::StringPrintf("[%d, {\"size\": 32}]", download_item->GetId());
+  for (int size : {16, 32}) {
+    SCOPED_TRACE(size);
+    const std::string args = base::StringPrintf("[%d, {\"size\": %d}]",
+                                                download_item->GetId(), size);
+    auto function = base::MakeRefCounted<DownloadsGetFileIconFunction>();
+    if (!RunFunction(function, args)) {
 #if BUILDFLAG(IS_ANDROID)
-  // Android does not provide file type icons, so the call fails cleanly.
-  EXPECT_EQ(RunFunctionAndReturnError(
-                base::MakeRefCounted<DownloadsGetFileIconFunction>(), args),
-            errors::kIconNotFound);
+      // Android uses Chrome's own file type icons, which are always available.
+      ADD_FAILURE() << function->GetError();
 #else
-  // Whether the OS or toolkit provides an icon depends on the test
-  // environment (e.g. GTK under Xvfb does not), so accept either outcome as
-  // long as the call completes.
-  auto function = base::MakeRefCounted<DownloadsGetFileIconFunction>();
-  if (RunFunction(function, args)) {
+      // Whether the OS or toolkit provides an icon depends on the test
+      // environment (e.g. GTK under Xvfb does not), so accept either outcome
+      // as long as the call completes.
+      EXPECT_EQ(function->GetError(), errors::kIconNotFound);
+#endif
+      continue;
+    }
     const base::ListValue* results = function->GetResultListForTest();
     ASSERT_TRUE(results);
     ASSERT_EQ(1u, results->size());
     ASSERT_TRUE((*results)[0].is_string());
-    EXPECT_TRUE(
-        base::StartsWith((*results)[0].GetString(), "data:image/png;base64,"));
-  } else {
-    EXPECT_EQ(function->GetError(), errors::kIconNotFound);
-  }
+    const std::string& url = (*results)[0].GetString();
+    EXPECT_TRUE(base::StartsWith(url, "data:image/png;base64,"));
+
+#if BUILDFLAG(IS_ANDROID)
+    // The icon has the requested size. There is no sender WebContents here, so
+    // the icon is for a device scale factor of 1.
+    std::string mime_type;
+    std::string charset;
+    std::string data;
+    ASSERT_TRUE(net::DataURL::Parse(GURL(url), &mime_type, &charset, &data));
+    const SkBitmap bitmap = gfx::PNGCodec::Decode(base::as_byte_span(data));
+    ASSERT_FALSE(bitmap.isNull());
+    EXPECT_EQ(bitmap.width(), size);
+    EXPECT_EQ(bitmap.height(), size);
 #endif
+  }
 }
+
+#if BUILDFLAG(IS_ANDROID)
+// Android has no OS file type icons, so getFileIcon() returns the icons that
+// Chrome's own download UI uses, chosen by the type of the file.
+IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
+                       DownloadExtensionTest_FileIcon_AndroidFileTypes) {
+  const HistoryDownloadInfo kHistoryInfo[] = {
+      {FILE_PATH_LITERAL("text.txt"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS},
+      {FILE_PATH_LITERAL("unknown.unknown-extension"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS},
+      {FILE_PATH_LITERAL("image.png"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS},
+      {FILE_PATH_LITERAL("image.jpg"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS},
+      {FILE_PATH_LITERAL("audio.mp3"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS},
+      {FILE_PATH_LITERAL("video.mp4"), DownloadItem::COMPLETE,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS}};
+  DownloadManager::DownloadVector all_downloads;
+  ASSERT_TRUE(CreateHistoryDownloads(kHistoryInfo, &all_downloads));
+
+  std::vector<std::string> urls;
+  for (const download::DownloadItem* download : all_downloads) {
+    SCOPED_TRACE(download->GetTargetFilePath());
+    std::string url;
+    ASSERT_TRUE(RunFunctionAndReturnString(
+        base::MakeRefCounted<DownloadsGetFileIconFunction>(),
+        DownloadItemIdAsArgList(download), &url));
+    EXPECT_TRUE(base::StartsWith(url, "data:image/png;base64,"));
+    urls.push_back(std::move(url));
+  }
+  ASSERT_EQ(urls.size(), 6u);
+
+  // Files that are not images, audio or video share the generic file icon.
+  EXPECT_EQ(urls[0], urls[1]);
+  // All files of one type share an icon.
+  EXPECT_EQ(urls[2], urls[3]);
+  // The generic file, image, audio and video icons all differ.
+  EXPECT_EQ(base::flat_set<std::string_view>(urls.begin(), urls.end()).size(),
+            4u);
+}
+
+// A finished download on Android is a content URI, which has no file extension,
+// so its type comes from its content provider.
+IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
+                       DownloadExtensionTest_FileIcon_AndroidContentUri) {
+  LoadExtension("downloads_split");
+  GoOnTheRecord();
+
+  // A 1x1 PNG.
+  static constexpr char kPngUrl[] =
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
+      "60e6kgAAAABJRU5ErkJggg==";
+  struct DownloadInfo {
+    const char* url;
+    const char* filename;
+  };
+  const DownloadInfo kDownloads[] = {{"data:text/plain,hello", "text.txt"},
+                                     {kPngUrl, "image.png"}};
+
+  std::vector<std::string> urls;
+  for (const DownloadInfo& info : kDownloads) {
+    SCOPED_TRACE(info.filename);
+    std::optional<base::Value> result = RunFunctionAndReturnResult(
+        base::MakeRefCounted<DownloadsDownloadFunction>(),
+        base::StringPrintf("[{\"url\": \"%s\", \"filename\": \"%s\"}]",
+                           info.url, info.filename));
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->is_int());
+    DownloadItem* item = GetCurrentManager()->GetDownload(result->GetInt());
+    ASSERT_TRUE(item);
+    ScopedCancellingItem canceller(item);
+    const std::string completed_event = base::StringPrintf(
+        "[{\"id\": %d,"
+        "  \"state\": {"
+        "    \"previous\": \"in_progress\","
+        "    \"current\": \"complete\"}}]",
+        result->GetInt());
+    ASSERT_TRUE(WaitFor(downloads::OnChanged::kEventName, completed_event));
+    ASSERT_TRUE(item->GetTargetFilePath().IsContentUri());
+
+    std::optional<base::Value> icon = RunFunctionAndReturnResult(
+        base::MakeRefCounted<DownloadsGetFileIconFunction>(),
+        DownloadItemIdAsArgList(item));
+    ASSERT_TRUE(icon);
+    ASSERT_TRUE(icon->is_string());
+    urls.push_back(icon->GetString());
+  }
+  ASSERT_EQ(urls.size(), 2u);
+
+  // The image does not get the generic file icon.
+  EXPECT_NE(urls[0], urls[1]);
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 // Test passing the empty query to search().
 IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
@@ -5646,5 +5763,133 @@ IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
   ASSERT_TRUE(stored_delta);
   EXPECT_TRUE(stored_delta->FindInt("id").has_value());
 }
+
+#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+// Verify that when Chrome automatically retries an interrupted download, an
+// extension `onDeterminingFilename` suggestion that traverses a symlink outside
+// the default download directory is still contained and cannot overwrite
+// external files.
+IN_PROC_BROWSER_TEST_F(DownloadExtensionTest,
+                       OnDeterminingFilename_AutomaticRetryContainment) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+  base::ScopedTempDir other_dir;
+  ASSERT_TRUE(other_dir.CreateUniqueTempDir());
+  const base::FilePath external_marker =
+      other_dir.GetPath().AppendASCII("marker.txt");
+  ASSERT_TRUE(base::WriteFile(external_marker, "initial_data"));
+
+  const base::FilePath symlink_path =
+      downloads_directory().AppendASCII("symlink_dir");
+  ASSERT_TRUE(base::CreateSymbolicLink(other_dir.GetPath(), symlink_path));
+
+  embedded_test_server()->RegisterRequestHandler(base::BindRepeating(
+      [](std::atomic<int>* request_count,
+         const net::test_server::HttpRequest& request)
+          -> std::unique_ptr<net::test_server::HttpResponse> {
+        if (request.relative_url != "/retry-containment") {
+          return nullptr;
+        }
+        constexpr size_t kBodySize = 2048;
+        if (++(*request_count) == 1) {
+          return std::make_unique<net::test_server::RawHttpResponse>(
+              base::StringPrintf("HTTP/1.1 200 OK\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Accept-Ranges: bytes\r\n"
+                                 "ETag: \"retry-etag-1\"\r\n"
+                                 "Content-Length: %zu\r\n"
+                                 "Connection: close",
+                                 kBodySize),
+              std::string(512, 'R'));
+        }
+
+        auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+        response->set_content_type("text/plain");
+        response->AddCustomHeader("Accept-Ranges", "bytes");
+        response->AddCustomHeader("ETag", "\"retry-etag-1\"");
+        size_t range_start = 0;
+        constexpr std::string_view kBytesPrefix = "bytes=";
+        if (auto it = request.headers.find("Range");
+            it != request.headers.end() &&
+            base::StartsWith(it->second, kBytesPrefix)) {
+          std::string_view range_spec =
+              std::string_view(it->second).substr(kBytesPrefix.size());
+          base::StringToSizeT(range_spec.substr(0, range_spec.find('-')),
+                              &range_start);
+        }
+        range_start = std::min(range_start, kBodySize);
+        if (range_start > 0) {
+          response->set_code(net::HTTP_PARTIAL_CONTENT);
+          response->AddCustomHeader(
+              "Content-Range",
+              base::StringPrintf("bytes %zu-%zu/%zu", range_start,
+                                 kBodySize - 1, kBodySize));
+        }
+        response->set_content(std::string(kBodySize - range_start, 'R'));
+        return response;
+      },
+      base::Owned(std::make_unique<std::atomic<int>>(0))));
+  ASSERT_TRUE(StartEmbeddedTestServer());
+  GoOnTheRecord();
+
+  TestExtensionDir test_dir;
+  test_dir.WriteManifest(R"({
+    "name": "Download retry containment test",
+    "version": "1.0",
+    "manifest_version": 3,
+    "background": {
+      "service_worker": "worker.js"
+    },
+    "permissions": ["downloads"]
+  })");
+  test_dir.WriteFile(FILE_PATH_LITERAL("worker.js"), R"(
+    let determineCount = 0;
+    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      determineCount++;
+      if (determineCount === 1) {
+        suggest({filename: 'marker.txt', conflictAction: 'overwrite'});
+      } else {
+        suggest({
+          filename: 'symlink_dir/marker.txt',
+          conflictAction: 'overwrite'
+        });
+        chrome.test.sendMessage('RETRY_SUGGESTED');
+      }
+    });
+    chrome.test.sendMessage('READY');
+  )");
+
+  ExtensionTestMessageListener ready_listener("READY");
+  ExtensionTestMessageListener retry_listener("RETRY_SUGGESTED");
+  const Extension* extension = ExtensionBrowserTest::LoadExtension(
+      test_dir.UnpackedPath(), {.wait_for_registration_stored = true});
+  ASSERT_TRUE(extension);
+  ASSERT_TRUE(ready_listener.WaitUntilSatisfied());
+
+  DownloadManager::DownloadVector items;
+  ScopedItemVectorCanceller delete_items(&items);
+  content::DownloadTestObserverTerminal terminal_observer(
+      GetCurrentManager(), 1,
+      content::DownloadTestObserver::ON_DANGEROUS_DOWNLOAD_FAIL);
+  const GURL download_url =
+      embedded_test_server()->GetURL("/retry-containment");
+  auto params = std::make_unique<download::DownloadUrlParameters>(
+      download_url, TRAFFIC_ANNOTATION_FOR_TESTS);
+  GetCurrentManager()->DownloadUrl(std::move(params));
+
+  ASSERT_TRUE(retry_listener.WaitUntilSatisfied());
+  terminal_observer.WaitForFinished();
+
+  // Because file chooser prompts are disabled in DownloadExtensionTest,
+  // redirecting the symlink-escaping retry path to a confirmation prompt
+  // cancels the download rather than writing outside the download directory.
+  GetCurrentManager()->GetAllDownloads(&items);
+  ASSERT_EQ(1u, items.size());
+  EXPECT_EQ(DownloadItem::CANCELLED, items[0]->GetState());
+
+  std::string marker_contents;
+  ASSERT_TRUE(base::ReadFileToString(external_marker, &marker_contents));
+  EXPECT_EQ("initial_data", marker_contents);
+}
+#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
 
 }  // namespace extensions

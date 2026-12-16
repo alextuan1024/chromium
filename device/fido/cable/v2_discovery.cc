@@ -22,7 +22,6 @@
 #include "device/fido/cable/pairing.h"
 #include "device/fido/cable/v2_handshake.h"
 #include "device/fido/public/features.h"
-#include "third_party/boringssl/src/include/openssl/aes.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "device/bluetooth/bluetooth_low_energy_scan_filter.h"
@@ -160,7 +159,11 @@ void Discovery::OnBLEAdvertSeen(base::span<const uint8_t, kAdvertSize> advert) {
     tunnels_pending_advert_.erase(i);
     device_committed_ = true;
     if (event_callback_) {
+      base::WeakPtr<Discovery> weak_this = weak_factory_.GetWeakPtr();
       event_callback_->Run(Event::kBLEAdvertReceived);
+      if (!weak_this) {
+        return;
+      }
     }
     AddDevice(std::move(device));
     return;
@@ -176,7 +179,11 @@ void Discovery::OnBLEAdvertSeen(base::span<const uint8_t, kAdvertSize> advert) {
       RecordEvent(CableV2DiscoveryEvent::kQRMatch);
       device_committed_ = true;
       if (event_callback_) {
+        base::WeakPtr<Discovery> weak_this = weak_factory_.GetWeakPtr();
         event_callback_->Run(Event::kBLEAdvertReceived);
+        if (!weak_this) {
+          return;
+        }
       }
       AddDevice(std::make_unique<FidoTunnelDevice>(
           network_context_factory_, pairing_callback_, event_callback_,

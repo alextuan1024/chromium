@@ -88,9 +88,7 @@ void LinkStyle::NotifyFinished(Resource* resource) {
   auto* parser_context = MakeGarbageCollected<CSSParserContext>(
       GetDocument(), cached_style_sheet->GetResponse().ResponseUrl(),
       cached_style_sheet->GetResponse().IsCorsSameOrigin(),
-      Referrer(cached_style_sheet->GetResponse().ResponseUrl(),
-               cached_style_sheet->GetReferrerPolicy()),
-      cached_style_sheet->Encoding());
+      cached_style_sheet->GetReferrer(), cached_style_sheet->Encoding());
   if (cached_style_sheet->GetResourceRequest().IsAdResource()) {
     parser_context->SetIsAdRelated();
   }
@@ -258,7 +256,7 @@ LinkStyle::LoadReturnValue LinkStyle::LoadStylesheetIfNeeded(
     return kNotNeeded;
   }
 
-  if (GetResource() && !GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (GetResource() && !owner_->IsInAtomicMoveSubtree()) {
     RemovePendingSheet();
     ClearResource();
   }
@@ -291,7 +289,7 @@ LinkStyle::LoadReturnValue LinkStyle::LoadStylesheetIfNeeded(
       *owner_, critical_style, owner_->IsCreatedByParser());
   PendingSheetType type = type_and_behavior.first;
 
-  if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (!owner_->IsInAtomicMoveSubtree()) {
     AddPendingSheet(type);
   }
 
@@ -321,7 +319,7 @@ LinkStyle::LoadReturnValue LinkStyle::LoadStylesheetIfNeeded(
 void LinkStyle::Process(LinkLoadParameters::Reason reason) {
   DCHECK(owner_->ShouldProcessStyle());
 
-  if (GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (owner_->IsInAtomicMoveSubtree()) {
     return;
   }
 
@@ -401,8 +399,7 @@ void LinkStyle::SetSheetTitle(const String& title) {
 }
 
 void LinkStyle::OwnerRemoved() {
-  if (StyleSheetIsLoading() &&
-      !GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (StyleSheetIsLoading() && !owner_->IsInAtomicMoveSubtree()) {
     RemovePendingSheet();
   }
 
@@ -416,6 +413,16 @@ void LinkStyle::UnblockRenderingForPendingSheet() {
     GetDocument().GetStyleEngine().RemovePendingBlockingSheet(
         *owner_, pending_sheet_type_);
     pending_sheet_type_ = PendingSheetType::kNonBlocking;
+  }
+}
+
+void LinkStyle::Reset() {
+  loading_ = false;
+  ClearResource();
+  RemovePendingSheet();
+  if (sheet_) {
+    ClearSheet();
+    GetDocument().GetStyleEngine().ModifiedStyleSheetCandidateNode(*owner_);
   }
 }
 

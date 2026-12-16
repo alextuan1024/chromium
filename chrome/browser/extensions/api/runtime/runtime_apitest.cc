@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include "base/feature_list.h"
@@ -993,7 +994,8 @@ class RuntimeGetContextsApiTest : public ExtensionApiTest {
                            </html>)");
     test_dir_.WriteFile(FILE_PATH_LITERAL("devtools.js"),
                         "chrome.test.sendMessage('devtools page opened');");
-    extension_ = LoadExtension(test_dir_.UnpackedPath());
+    extension_ = LoadExtension(test_dir_.UnpackedPath(),
+                               {.wait_for_registration_stored = true});
     ASSERT_TRUE(extension_);
   }
 
@@ -1091,9 +1093,9 @@ class RuntimeGetContextsApiTest : public ExtensionApiTest {
 #endif
 IN_PROC_BROWSER_TEST_F(RuntimeGetContextsApiTest,
                        MAYBE_GetServiceWorkerContext) {
-  // An empty dictionary filter should match all contexts (of which there is
-  // only one).
-  base::Value contexts = GetContexts("{}");
+  // An omitted filter should match all contexts (of which there is only
+  // one).
+  base::Value contexts = GetContexts("");
 
   ProcessManager* process_manager = ProcessManager::Get(profile());
   std::vector<WorkerId> workers =
@@ -1154,14 +1156,17 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetContextsApiTest, FilterMatching) {
   int tab_id = ExtensionTabUtil::GetTabId(web_contents);
 
   {
-    // Pass a filter matching everything. Both the tab context and worker
-    // context should be returned.
-    std::vector<api::runtime::ExtensionContext> contexts =
-        GetContextStructs(R"({})");
-    EXPECT_THAT(contexts, testing::UnorderedElementsAre(
-                              GetBackgroundMatcher(),
-                              GetFrameMatcher(api::runtime::ContextType::kTab,
-                                              extension_page_url)));
+    // Pass no filter or a filter matching everything. Both the tab context and
+    // worker context should be returned.
+    for (const std::string& filter : {"", "undefined", "null", "{}"}) {
+      SCOPED_TRACE("Filter: " + filter);
+      std::vector<api::runtime::ExtensionContext> contexts =
+          GetContextStructs(filter);
+      EXPECT_THAT(contexts, testing::UnorderedElementsAre(
+                                GetBackgroundMatcher(),
+                                GetFrameMatcher(api::runtime::ContextType::kTab,
+                                                extension_page_url)));
+    }
   }
   {
     // Passing a filter to match background contexts should match the worker.
@@ -1532,7 +1537,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetContextsApiTest,
         static constexpr char kScript[] =
             R"((async () => {
              chrome.test.sendScriptResult(
-                 await chrome.runtime.getContexts({}));
+                 await chrome.runtime.getContexts());
            })();)";
         return BackgroundScriptExecutor::ExecuteScript(
             browser_context, extension->id(), kScript,
@@ -1643,7 +1648,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetContextsApiTest,
     static constexpr char kScript[] =
         R"((async () => {
              chrome.test.sendScriptResult(
-                 await chrome.runtime.getContexts({}));
+                 await chrome.runtime.getContexts());
            })();)";
     return BackgroundScriptExecutor::ExecuteScript(
         profile, extension->id(), kScript,
@@ -1912,6 +1917,46 @@ class RuntimeLifecycleEventsApiTest : public RuntimeApiTest {
         observation_{/*observer=*/this};
   };
 
+  // Terminates the first extension that is installed while this observer
+  // exists, in the same task as its install, after the extension was added to
+  // the registry. This is as if the extension's process crashed before its
+  // service worker first ran.
+  class TerminateOnInstalledObserver : public ExtensionRegistryObserver {
+   public:
+    TerminateOnInstalledObserver(ExtensionRegistry* registry,
+                                 ExtensionRegistrar* registrar)
+        : registrar_(registrar) {
+      observation_.Observe(registry);
+    }
+    ~TerminateOnInstalledObserver() override = default;
+
+    TerminateOnInstalledObserver(const TerminateOnInstalledObserver&) = delete;
+    TerminateOnInstalledObserver& operator=(
+        const TerminateOnInstalledObserver&) = delete;
+
+    // The id of the extension that was terminated, or empty if none was.
+    const ExtensionId& terminated_extension_id() const {
+      return terminated_extension_id_;
+    }
+
+    // `ExtensionRegistryObserver`:
+    void OnExtensionInstalled(content::BrowserContext* browser_context,
+                              const Extension* extension,
+                              bool is_update) override {
+      if (!terminated_extension_id_.empty()) {
+        return;
+      }
+      terminated_extension_id_ = extension->id();
+      registrar_->TerminateExtension(terminated_extension_id_);
+    }
+
+   private:
+    const raw_ptr<ExtensionRegistrar> registrar_;
+    ExtensionId terminated_extension_id_;
+    base::ScopedObservation<ExtensionRegistry, ExtensionRegistryObserver>
+        observation_{/*observer=*/this};
+  };
+
   // Writes an extension with `version` to `dir` whose service worker sends a
   // test message for each event it receives:
   // - `chrome.runtime.onInstalled`: `"installed:<reason>:<previousVersion>"`
@@ -2044,6 +2089,22 @@ class RuntimeLifecycleEventsApiTest : public RuntimeApiTest {
       registration_observer_->WaitForRegistrationStored();
     }
 
+    CommitPrefsAndFlushFileTasksOnAndroid();
+#endif  // BUILDFLAG(IS_ANDROID)
+  }
+
+  // Commits preferences to disk and flushes background
+  // `base::ThreadPoolInstance` file tasks on Android, where `PRE_` browser
+  // tests do not perform a graceful shutdown. This keeps the extension
+  // installed across browser restart.
+  //
+  // `WaitForExtensionPersistedBeforeRestartOnAndroid()` calls this after it
+  // waits for the service worker registration to be stored. Call this
+  // directly only when the extension has no stored registration to wait for,
+  // for example when it was terminated before its service worker first ran.
+  // In that case the registration wait could hang the test.
+  void CommitPrefsAndFlushFileTasksOnAndroid() {
+#if BUILDFLAG(IS_ANDROID)
     // Android does not perform a graceful shutdown in browser tests. Commit
     // preferences to disk and flush background ThreadPool file tasks (e.g. from
     // `CrxInstaller` and `StateStore`) so the extension registration and
@@ -2076,6 +2137,43 @@ class RuntimeLifecycleEventsApiTest : public RuntimeApiTest {
     }
   }
 
+  // Installs the extension in `crx` and terminates it in the same task, right
+  // after the install adds it to the registry, so its service worker never
+  // starts. Sets `extension_id` to the id of the terminated extension. Call
+  // this with `ASSERT_NO_FATAL_FAILURE()`.
+  void InstallAndTerminateBeforeWorkerRan(const base::FilePath& crx,
+                                          ExtensionId& extension_id) {
+    // The tasks that the install posts to dispatch `chrome.runtime.onInstalled`
+    // and `chrome.runtime.onExtensionLoaded` run while the extension is
+    // terminated, so they don't start the service worker.
+    service_worker_test_utils::TestServiceWorkerTaskQueueObserver
+        worker_observer;
+    TerminateOnInstalledObserver terminate_on_installed(extension_registry(),
+                                                        extension_registrar());
+    InstallExtension(crx, /*expected_change=*/0);
+    extension_id = terminate_on_installed.terminated_extension_id();
+    ASSERT_TRUE(
+        extension_registry()->terminated_extensions().Contains(extension_id));
+    RunPostedTasks();
+
+    // Terminating the extension unregisters its service worker. Wait for that
+    // to finish, because a user reloads the extension or restarts the browser
+    // only later. For example, a reload while the unregistration is still
+    // pending can abort the new worker registration, which drops the queued
+    // event.
+    {
+      SCOPED_TRACE("Waiting for the service worker to be unregistered");
+      worker_observer.WaitForWorkerUnregistered(extension_id);
+    }
+
+    // Check that the service worker didn't run.
+    bool has_started_service_worker = false;
+    ExtensionPrefs::Get(profile())->ReadPrefAsBoolean(
+        extension_id, kPrefHasStartedServiceWorker,
+        &has_started_service_worker);
+    ASSERT_FALSE(has_started_service_worker);
+  }
+
  private:
 #if BUILDFLAG(IS_ANDROID)
   std::unique_ptr<service_worker_test_utils::TestServiceWorkerContextObserver>
@@ -2106,9 +2204,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
 
     chrome.runtime.onExtensionLoaded.addListener((details) => {
       const prev = details.previousVersion || '';
-      chrome.test.sendMessage(`loaded:${details.reason}:${prev}`, () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage(`loaded:${details.reason}:${prev}`);
     });
 
     chrome.runtime.onEnabled.addListener(() => {
@@ -2124,11 +2220,9 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   // are received with reason `"install"`, and `onEnabled` is not fired.
   // Verify precedence `install > enable`: `runtime.onExtensionLoaded` must not
   // receive `"enable"` on install.
-  ResultCatcher catcher;
   ExtensionTestMessageListener install_listener("installed:install");
   install_listener.set_failure_message("enabled");
-  ExtensionTestMessageListener loaded_listener("loaded:install:",
-                                               ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener loaded_listener("loaded:install:");
   ExtensionTestMessageListener loaded_enable_failure_listener(
       "loaded:enable:1.0");
   const Extension* extension =
@@ -2143,8 +2237,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
     ASSERT_TRUE(loaded_listener.WaitUntilSatisfied());
   }
   EXPECT_FALSE(loaded_enable_failure_listener.was_satisfied());
-  loaded_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 }
 
 // Test that `chrome.runtime.onExtensionLoaded` and `chrome.runtime.onInstalled`
@@ -2165,9 +2257,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   )");
   dir.WriteFile(FILE_PATH_LITERAL("worker.js"), R"(
     chrome.runtime.onInstalled.addListener((details) => {
-      chrome.test.sendMessage(`v1_installed:${details.reason}`, () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage(`v1_installed:${details.reason}`);
     });
   )");
 
@@ -2175,17 +2265,13 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   ASSERT_FALSE(crx_v1.empty());
 
   // Install initial version 1.0 of the extension.
-  ResultCatcher catcher;
-  ExtensionTestMessageListener v1_listener("v1_installed:install",
-                                           ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener v1_listener("v1_installed:install");
   const Extension* extension = InstallExtension(crx_v1, /*expected_change=*/1);
   ASSERT_TRUE(extension);
   {
     SCOPED_TRACE("Waiting for version 1.0 install event message");
     ASSERT_TRUE(v1_listener.WaitUntilSatisfied());
   }
-  v1_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
   const ExtensionId extension_id = extension->id();
 
   // Prepare updated version 2.0 of the extension with listeners.
@@ -2207,9 +2293,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
 
     chrome.runtime.onExtensionLoaded.addListener((details) => {
       const prev = details.previousVersion || '';
-      chrome.test.sendMessage(`loaded:${details.reason}:${prev}`, () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage(`loaded:${details.reason}:${prev}`);
     });
 
     chrome.runtime.onEnabled.addListener(() => {
@@ -2228,8 +2312,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   // update.
   ExtensionTestMessageListener update_install_listener("installed:update:1.0");
   update_install_listener.set_failure_message("enabled");
-  ExtensionTestMessageListener update_loaded_listener(
-      "loaded:update:1.0", ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener update_loaded_listener("loaded:update:1.0");
   ExtensionTestMessageListener loaded_install_failure_listener(
       "loaded:install:");
   ExtensionTestMessageListener loaded_enable_failure_listener(
@@ -2247,8 +2330,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   }
   EXPECT_FALSE(loaded_install_failure_listener.was_satisfied());
   EXPECT_FALSE(loaded_enable_failure_listener.was_satisfied());
-  update_loaded_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 }
 
 // Test that `chrome.runtime.onEnabled` and `chrome.runtime.onExtensionLoaded`
@@ -2274,9 +2355,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
     });
 
     chrome.runtime.onEnabled.addListener(() => {
-      chrome.test.sendMessage('enabled', () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage('enabled');
     });
 
     chrome.runtime.onExtensionLoaded.addListener((details) => {
@@ -2313,9 +2392,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
   // (`"enable"` with `previousVersion` `"1.0"`), and verify `onInstalled` is
   // not dispatched.
   // Verify that `runtime.onExtensionLoaded` does not receive `"install"`.
-  ResultCatcher catcher;
-  ExtensionTestMessageListener enabled_listener("enabled",
-                                                ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener enabled_listener("enabled");
   enabled_listener.set_failure_message("installed");
   ExtensionTestMessageListener loaded_listener("loaded:enable:1.0");
   ExtensionTestMessageListener loaded_install_failure_listener(
@@ -2331,8 +2408,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeLifecycleEventsApiTest,
     ASSERT_TRUE(loaded_listener.WaitUntilSatisfied());
   }
   EXPECT_FALSE(loaded_install_failure_listener.was_satisfied());
-  enabled_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 }
 
 // Test that when an extension is updated while disabled and then enabled:
@@ -3083,6 +3158,43 @@ IN_PROC_BROWSER_TEST_F(RuntimeReloadLifecycleEventsApiTest,
   EXPECT_FALSE(loaded_enable_failure_listener.was_satisfied());
 }
 
+// Test that when a packed extension that was terminated before its service
+// worker first ran is reloaded and:
+// - `chrome.runtime.onExtensionLoaded` is fired with reason `"reload"`.
+// - Neither `chrome.runtime.onInstalled` nor `chrome.runtime.onEnabled` is
+//   fired.
+// The install cleared the extension's persisted event listeners, so the test
+// ensures the event waits for the worker to register them again.
+IN_PROC_BROWSER_TEST_F(RuntimeReloadLifecycleEventsApiTest,
+                       OnExtensionLoadedOnPackedReloadBeforeWorkerRan) {
+  TestExtensionDir dir;
+  WriteReloadTestExtension(dir);
+  base::FilePath crx = dir.Pack("reload.crx");
+  ASSERT_FALSE(crx.empty());
+
+  // Install the extension and terminate it before its service worker runs.
+  ExtensionId extension_id;
+  ASSERT_NO_FATAL_FAILURE(
+      InstallAndTerminateBeforeWorkerRan(crx, extension_id));
+
+  // Reload the terminated extension and verify that `onExtensionLoaded` is
+  // fired with `"loaded:reload"`.
+  ExtensionTestMessageListener reloaded_listener("loaded:reload");
+  reloaded_listener.set_failure_message("installed");
+  ExtensionTestMessageListener enabled_failure_listener("enabled");
+  extension_registrar()->ReloadExtension(extension_id);
+  {
+    SCOPED_TRACE("Waiting for reloaded event message");
+    EXPECT_TRUE(reloaded_listener.WaitUntilSatisfied());
+  }
+
+  // Round-trip a script through the service worker so that a late `"enabled"`
+  // message would have arrived, then verify that it didn't.
+  ASSERT_EQ("done", ExecuteScriptInBackgroundPage(
+                        extension_id, "chrome.test.sendScriptResult('done');"));
+  EXPECT_FALSE(enabled_failure_listener.was_satisfied());
+}
+
 // Test that when a terminated unpacked extension is reloaded:
 // - `chrome.runtime.onInstalled` and `chrome.runtime.onExtensionLoaded` are
 //   fired with reason `"update"`, because unpacked reloads go through the
@@ -3161,8 +3273,8 @@ class RuntimeStartupLifecycleEventsApiTest
     const std::string_view test_name =
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
     if (!test_name.starts_with("PRE_")) {
-      startup_listener_ = std::make_unique<ExtensionTestMessageListener>(
-          "loaded:startup", ReplyBehavior::kWillReply);
+      startup_listener_ =
+          std::make_unique<ExtensionTestMessageListener>("loaded:startup");
       startup_listener_->set_failure_message("installed");
       enabled_failure_listener_ =
           std::make_unique<ExtensionTestMessageListener>("enabled");
@@ -3206,9 +3318,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
     });
     chrome.runtime.onExtensionLoaded.addListener(async (details) => {
       await chrome.storage.local.set({loadedReason: details.reason});
-      chrome.test.sendMessage(`loaded:${details.reason}`, () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage(`loaded:${details.reason}`);
     });
     chrome.runtime.onEnabled.addListener(() => {
       chrome.test.sendMessage('enabled');
@@ -3221,10 +3331,8 @@ IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
   ObserveServiceWorkerRegistrationBeforeInstallOnAndroid();
 
   // Install extension prior to browser restart.
-  ResultCatcher catcher;
   ExtensionTestMessageListener install_listener("installed");
-  ExtensionTestMessageListener loaded_listener("loaded:install",
-                                               ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener loaded_listener("loaded:install");
   const Extension* extension = InstallExtension(crx, /*expected_change=*/1);
   ASSERT_TRUE(extension);
 
@@ -3236,8 +3344,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
     SCOPED_TRACE("Waiting for extension loaded event message");
     ASSERT_TRUE(loaded_listener.WaitUntilSatisfied());
   }
-  loaded_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 
   WaitForExtensionPersistedBeforeRestartOnAndroid();
 }
@@ -3247,8 +3353,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
 // extension storage.
 IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
                        OnExtensionLoadedOnStartup) {
-  ResultCatcher catcher;
-
   // Wait for the service worker to receive `onExtensionLoaded` and write to
   // storage.
   {
@@ -3279,9 +3383,59 @@ IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
       profile(), extension->id(), kGetReasonScript,
       BackgroundScriptExecutor::ResultCapture::kSendScriptResult);
   EXPECT_EQ("startup", result);
+}
 
-  startup_listener()->Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
+// Installs an extension and terminates it before its service worker first runs,
+// so that the browser restarts with the extension's persisted event listeners
+// cleared and `kPrefHasStartedServiceWorker` unset. This is as if the browser
+// exited right after the install.
+IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
+                       PRE_OnExtensionLoadedOnStartupBeforeWorkerRan) {
+  TestExtensionDir dir;
+  dir.WriteManifest(R"(
+    {
+      "name": "Lifecycle Events Startup Before Worker Ran Test",
+      "version": "1.0",
+      "manifest_version": 3,
+      "background": {
+        "service_worker": "worker.js"
+      }
+    }
+  )");
+  dir.WriteFile(FILE_PATH_LITERAL("worker.js"), R"(
+    chrome.runtime.onInstalled.addListener(() => {
+      chrome.test.sendMessage('installed');
+    });
+    chrome.runtime.onExtensionLoaded.addListener((details) => {
+      chrome.test.sendMessage(`loaded:${details.reason}`);
+    });
+    chrome.runtime.onEnabled.addListener(() => {
+      chrome.test.sendMessage('enabled');
+    });
+  )");
+  base::FilePath crx = dir.Pack("startup.crx");
+  ASSERT_FALSE(crx.empty());
+
+  // Install the extension and terminate it before its service worker runs.
+  ExtensionId extension_id;
+  ASSERT_NO_FATAL_FAILURE(
+      InstallAndTerminateBeforeWorkerRan(crx, extension_id));
+
+  CommitPrefsAndFlushFileTasksOnAndroid();
+}
+
+// Test that `chrome.runtime.onExtensionLoaded` is fired with reason `"startup"`
+// when the browser starts up with an extension whose service worker hasn't run
+// since its install, and neither `onInstalled` nor `onEnabled` is fired. The
+// install cleared the extension's persisted event listeners, so the event must
+// wait for the worker to register them again.
+IN_PROC_BROWSER_TEST_F(RuntimeStartupLifecycleEventsApiTest,
+                       OnExtensionLoadedOnStartupBeforeWorkerRan) {
+  {
+    SCOPED_TRACE("Waiting for startup extension loaded event message");
+    EXPECT_TRUE(startup_listener()->WaitUntilSatisfied());
+  }
+  EXPECT_FALSE(enabled_failure_listener()->was_satisfied());
 }
 
 // Test fixture for browser update lifecycle events where Chrome indicates
@@ -3316,7 +3470,7 @@ class RuntimeBrowserUpdateLifecycleEventsApiTest
       install_listener_ = std::make_unique<ExtensionTestMessageListener>(
           "installed:chrome_update");
       loaded_listener_ = std::make_unique<ExtensionTestMessageListener>(
-          "loaded:browser_update", ReplyBehavior::kWillReply);
+          "loaded:browser_update");
       install_listener_->set_failure_message("installed:install");
       loaded_listener_->set_failure_message("loaded:startup");
       enabled_failure_listener_ =
@@ -3363,9 +3517,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
       chrome.test.sendMessage(`installed:${details.reason}`);
     });
     chrome.runtime.onExtensionLoaded.addListener((details) => {
-      chrome.test.sendMessage(`loaded:${details.reason}`, () => {
-        chrome.test.succeed();
-      });
+      chrome.test.sendMessage(`loaded:${details.reason}`);
     });
     chrome.runtime.onEnabled.addListener(() => {
       chrome.test.sendMessage('enabled');
@@ -3378,10 +3530,8 @@ IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
   ObserveServiceWorkerRegistrationBeforeInstallOnAndroid();
 
   // Install extension prior to browser restart.
-  ResultCatcher catcher;
   ExtensionTestMessageListener install_listener("installed:install");
-  ExtensionTestMessageListener loaded_listener("loaded:install",
-                                               ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener loaded_listener("loaded:install");
   const Extension* extension = InstallExtension(crx, /*expected_change=*/1);
   ASSERT_TRUE(extension);
   {
@@ -3392,8 +3542,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
     SCOPED_TRACE("Waiting for extension loaded event message");
     ASSERT_TRUE(loaded_listener.WaitUntilSatisfied());
   }
-  loaded_listener.Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 
   WaitForExtensionPersistedBeforeRestartOnAndroid();
 }
@@ -3403,8 +3551,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
 // following browser restart with Chrome version update.
 IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
                        OnExtensionLoadedOnBrowserUpdate) {
-  ResultCatcher catcher;
-
   // Verify that `onInstalled` received `"chrome_update"` and
   // `onExtensionLoaded` received `"browser_update"`.
   {
@@ -3416,8 +3562,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeBrowserUpdateLifecycleEventsApiTest,
     ASSERT_TRUE(loaded_listener()->WaitUntilSatisfied());
   }
   EXPECT_FALSE(enabled_failure_listener()->was_satisfied());
-  loaded_listener()->Reply(/*message=*/"");
-  ASSERT_TRUE(catcher.GetNextResult());
 }
 
 // Base test fixture for an extension that is enabled during browser startup.
@@ -3927,9 +4071,8 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetDocumentIdApiTest, GetDocumentId) {
                  () => chrome.runtime.getDocumentId({}),
                  /Invalid target/);
 
-             chrome.test.sendMessage(mainDocId, () => {
-               chrome.test.succeed();
-             });
+             chrome.test.sendMessage(mainDocId);
+             chrome.test.succeed();
            }
          ]);)";
 
@@ -3939,7 +4082,7 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetDocumentIdApiTest, GetDocumentId) {
   test_dir.WriteFile(FILE_PATH_LITERAL("content_script.js"), kContentScriptJs);
 
   ResultCatcher catcher;
-  ExtensionTestMessageListener doc_id_listener(ReplyBehavior::kWillReply);
+  ExtensionTestMessageListener doc_id_listener;
   const Extension* extension = LoadExtension(test_dir.UnpackedPath());
   ASSERT_TRUE(extension);
 
@@ -3952,7 +4095,6 @@ IN_PROC_BROWSER_TEST_F(RuntimeGetDocumentIdApiTest, GetDocumentId) {
   EXPECT_EQ(ExtensionApiFrameIdMap::GetDocumentId(main_frame).ToString(),
             doc_id_listener.message());
 
-  doc_id_listener.Reply("");
   ASSERT_TRUE(catcher.GetNextResult()) << catcher.message();
 }
 

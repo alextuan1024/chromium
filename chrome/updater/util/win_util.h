@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/containers/flat_map.h"
 #include "base/containers/span.h"
 #include "base/debug/alias.h"
 #include "base/files/file_path.h"
@@ -173,9 +174,9 @@ class DynamicIIDsMultImpl : public internal::WrlRuntimeClass<Interface...> {
 
 // Macros that makes it easier to call the `IDispatchImpl` constructor.
 #define IID_MAP_ENTRY_USER(interface) \
-  { __uuidof(interface##User), __uuidof(interface) }
+  {__uuidof(interface##User), __uuidof(interface)}
 #define IID_MAP_ENTRY_SYSTEM(interface) \
-  { __uuidof(interface##System), __uuidof(interface) }
+  {__uuidof(interface##System), __uuidof(interface)}
 #define IID_MAPS_USERSYSTEM(interface) \
   {IID_MAP_ENTRY_USER(interface)}, {   \
     IID_MAP_ENTRY_SYSTEM(interface)    \
@@ -236,9 +237,34 @@ std::optional<std::wstring> AddCurrentUserAllowedAce(
 // Returns std::nullopt if no active session or explorer process is found.
 std::optional<base::win::AccessToken> GetLoggedOnUserToken();
 
+// Returns true if `token` has exactly medium integrity, isn't an AppContainer
+// token, and isn't in session 0. The token may still have Administrators
+// enabled, for example a full administrator token lowered to medium.
+bool IsInteractiveMediumToken(const base::win::AccessToken& token);
+
+// Returns true if the token of the current process satisfies
+// `IsInteractiveMediumToken()`.
+bool IsCurrentProcessInteractiveMedium();
+
+namespace internal {
+
+// The predicate of `IsInteractiveMediumToken()`, applied to the values read
+// from a token. `MAXDWORD` denotes a session or integrity level that could not
+// be read. Exposed for testing.
+bool IsInteractiveMedium(DWORD session_id,
+                         DWORD integrity_level,
+                         bool is_app_container);
+
+}  // namespace internal
+
 // Returns the registry path `Software\{CompanyName}\Update\Clients\{app_id}`.
 std::wstring GetAppClientsKey(const std::string& app_id);
 std::wstring GetAppClientsKey(const std::wstring& app_id);
+
+// Returns false only if the `Clients` key of `app_id` is missing from both the
+// 32-bit and 64-bit registry views for `scope`, and true on any other result,
+// such as access denied.
+bool AppClientsKeyExists(UpdaterScope scope, const std::string& app_id);
 
 // Returns the registry path
 // `Software\{CompanyName}\Update\ClientState\{app_id}`.
@@ -329,7 +355,8 @@ REGSAM Wow6432(REGSAM access);
 // empty strings. The function waits until the spawned process has completed.
 // `verb` specifies the action to perform. For instance, the "runas" verb
 // launches an application as administrator with an UAC prompt if UAC is enabled
-// and the parent process is running at medium integrity.
+// and the parent process is running at medium integrity. The spawned process
+// uses %SYSTEM32% as its working directory.
 // Returns the exit code of the process or HRESULT on failure. Returns 0 if the
 // process was created successfully but the exit code is unknown.
 HResultOr<DWORD> ShellExecuteAndWait(const base::FilePath& file_path,
@@ -390,6 +417,9 @@ bool CompareOSVersions(const OSVERSIONINFOEX& os, BYTE oper);
 // This function calls ::SetDefaultDllDirectories to restrict DLL loads to
 // either full paths or %SYSTEM32%.
 [[nodiscard]] bool EnableSecureDllLoading();
+
+// Sets the current working directory to %SYSTEM32%. Returns true on success.
+[[nodiscard]] bool SetCurrentDirectoryToSystem();
 
 // Enables metadata protection in the heap manager. This allows for the process
 // to be terminated immediately when a buffer overflow or illegal heap
@@ -485,9 +515,6 @@ bool ResetOemInstallState();
 // Returns `true` if the OEM install time is present and it has been less than
 // `kMinOemModeTime` since the OEM install.
 bool IsOemInstalling();
-
-// Stores the runtime enrollment token to the persistent storage.
-bool StoreRunTimeEnrollmentToken(const std::string& enrollment_token);
 
 // Returns `true` if the service exists and has not been marked for deletion.
 [[nodiscard]] bool IsServicePresent(const std::wstring& service_name);

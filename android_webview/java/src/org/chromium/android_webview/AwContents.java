@@ -94,6 +94,7 @@ import org.chromium.base.RequiredCallback;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.TimeUtils;
 import org.chromium.base.TraceEvent;
+import org.chromium.base.lifetime.LifetimeAssert;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.task.AsyncTask;
 import org.chromium.base.task.PostTask;
@@ -131,8 +132,6 @@ import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.content_public.browser.NavigationHistory;
 import org.chromium.content_public.browser.NavigationResult;
 import org.chromium.content_public.browser.RenderFrameHost;
-import org.chromium.content_public.browser.SelectionClient;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.SmartClipProvider;
 import org.chromium.content_public.browser.ViewEventSink;
 import org.chromium.content_public.browser.Visibility;
@@ -142,6 +141,8 @@ import org.chromium.content_public.browser.WebContentsInternals;
 import org.chromium.content_public.browser.navigation_controller.LoadURLType;
 import org.chromium.content_public.browser.navigation_controller.NavigationNotStartedReason;
 import org.chromium.content_public.browser.navigation_controller.UserAgentOverrideOption;
+import org.chromium.content_public.browser.selection.SelectionClient;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.content_public.common.ContentUrlConstants;
 import org.chromium.content_public.common.Referrer;
 import org.chromium.device.gamepad.GamepadList;
@@ -305,6 +306,7 @@ public class AwContents implements SmartClipProvider {
         int SUCCESS = 0;
         int DESTROYED = 1;
         int OLD_CONTAINER_ATTACHED = 2;
+        // Obsolete: new container may already be attached (e.g. when startup is deferred).
         int NEW_CONTAINER_ATTACHED = 3;
         int COUNT = 4;
     }
@@ -548,6 +550,7 @@ public class AwContents implements SmartClipProvider {
     private AwViewMethods mCurrentAwViewMethods;
     private final AwViewMethods mPrimaryAwViewMethods;
     @Nullable private FullScreenState mFullScreenState;
+    @Nullable private Callback<Boolean> mFullscreenListener;
 
     // True when this AwContents has been destroyed.
     // Do not use directly, call isDestroyed() instead.
@@ -572,6 +575,7 @@ public class AwContents implements SmartClipProvider {
 
     private final AwDisplayCutoutController mDisplayCutoutController;
     private final AwDisplayModeController mDisplayModeController;
+    private final AwTopInsetsController mTopInsetsController;
     private final Rect mCachedSafeAreaRect = new Rect();
     private AwDarkMode mAwDarkMode;
 
@@ -1122,6 +1126,34 @@ public class AwContents implements SmartClipProvider {
             // TODO (crbug.com/363939616) Clean this up once prefetch infra supports bg thread.
             mBrowserContext.getPrefetchManager().executeQueuedPrefetchRequests();
 
+            mTopInsetsController =
+                    new AwTopInsetsController(
+                            new AwTopInsetsController.Delegate() {
+                                @Override
+                                public void onTopInsetsLayoutChanged() {
+                                    if (isDestroyed(NO_WARN)) return;
+                                    AwContentsJni.get()
+                                            .onTopControlsLayoutChanged(mNativeAwContents);
+                                }
+
+                                @Override
+                                public void setTopVisualInset(int visualInset) {
+                                    if (isDestroyed(NO_WARN)) return;
+                                    AwContentsJni.get()
+                                            .setTopControlsVisibleHeight(
+                                                    mNativeAwContents, visualInset);
+                                    // Draw in the frame that the app moves its bar in.
+                                    postInvalidate(/* insideVSync= */ true);
+                                }
+
+                                @Override
+                                public void setTouchOffsetY(int offsetY) {
+                                    if (isDestroyed(NO_WARN)) return;
+                                    mWebContents
+                                            .getEventForwarder()
+                                            .setCurrentTouchOffsetY(offsetY);
+                                }
+                            });
             mDisplayModeController =
                     new AwDisplayModeController(
                             new AwDisplayModeController.Delegate() {
@@ -1462,6 +1494,8 @@ public class AwContents implements SmartClipProvider {
 
         mFullScreenState = new FullScreenState();
         mFullScreenState.enterFullScreen();
+        mTopInsetsController.setInFullscreen(true);
+        if (mFullscreenListener != null) mFullscreenListener.onResult(true);
 
         return mFullScreenState.getFullScreenView();
     }
@@ -1483,8 +1517,37 @@ public class AwContents implements SmartClipProvider {
             return;
         }
 
+        FullScreenView fullScreenView = mFullScreenState.mFullScreenView;
         mFullScreenState.exitFullScreen();
         mFullScreenState = null;
+        mTopInsetsController.setInFullscreen(false);
+        fullScreenView.runPendingAdopt();
+        if (mFullscreenListener != null) mFullscreenListener.onResult(false);
+    }
+
+    public void setFullscreenListener(@Nullable Callback<Boolean> listener) {
+        mFullscreenListener = listener;
+    }
+
+    public boolean hasFullscreenListener() {
+        return mFullscreenListener != null;
+    }
+
+    /**
+     * Sets how much of the bar that the app draws over the top of the WebView is visible right now,
+     * and the bar height that the page is laid out for. See {@link AwTopInsetsController}.
+     */
+    public void setTopInsets(int visualInset, int layoutInset) {
+        if (isDestroyed(WARN)) return;
+        mTopInsetsController.setInsets(visualInset, layoutInset);
+    }
+
+    AwTopInsetsController getTopInsetsController() {
+        return mTopInsetsController;
+    }
+
+    public ObserverList<PopupTouchHandleDrawable> getTouchHandleDrawablesForTesting() {
+        return mTouchHandleDrawables;
     }
 
     private void setInternalAccessAdapter(InternalAccessDelegate internalAccessAdapter) {
@@ -1498,17 +1561,30 @@ public class AwContents implements SmartClipProvider {
             recordAdoptResult(AdoptResult.DESTROYED);
             throw new IllegalStateException("AwContents is destroyed.");
         }
-        // The FullScreenView replaces the container view being swapped out, so exit it first.
-        if (isFullScreen()) requestExitFullscreen();
-        if (mContainerView != null && mContainerView.isAttachedToWindow()) {
+        if (mPrimaryContainerView.isAttachedToWindow()) {
             recordAdoptResult(AdoptResult.OLD_CONTAINER_ATTACHED);
             throw new IllegalStateException(
                     "AwContents must be detached from the window before adopting.");
         }
-        if (newContainerView.isAttachedToWindow()) {
-            recordAdoptResult(AdoptResult.NEW_CONTAINER_ATTACHED);
-            throw new IllegalStateException(
-                    "The new container view must be detached from the window before adopting.");
+        if (isFullScreen()) {
+            FullScreenView fullScreenView = mFullScreenState.mFullScreenView;
+            // If we are already showing the full screen view, we rather wait for the
+            // app developer to finish up before moving away.
+            // We can only do this when the listener is also attached because WebContent
+            // needs to delay some state changes in the API layer as well.
+            if (fullScreenView.isAttachedToWindow() && mFullscreenListener != null) {
+                fullScreenView.setPendingAdopt(
+                        () -> {
+                            if (!isDestroyed(NO_WARN)) {
+                                adopt(newContainerView, internalAccessAdapter);
+                            }
+                        });
+                return;
+            }
+
+            // Otherwise we can't handle this gracefully and should just exit.
+            fullScreenView.setPendingAdopt(null);
+            requestExitFullscreen();
         }
         recordAdoptResult(AdoptResult.SUCCESS);
         // Clear mOnscreenContentProvider so the old provider's ContentCaptureSession doesn't keep
@@ -1521,23 +1597,24 @@ public class AwContents implements SmartClipProvider {
         // Cancel any open JS dialogs so that dialogs shown in the previous Activity don't leave the
         // page blocked if that Activity is destroyed.
         mContentsClientBridge.cancelPendingJsDialogs();
+        cancelPendingIntents();
         updateContext(newContainerView.getContext());
         mPrimaryInternalAccessAdapter = internalAccessAdapter;
         setInternalAccessAdapter(internalAccessAdapter);
         mPrimaryContainerView = newContainerView;
         mDisplayCutoutController.unregisterContainerView(mContainerView);
+        mDisplayCutoutController.registerContainerView(newContainerView);
 
-        // A new container is created detached, so it is still 0x0 unless it has been laid out.
-        // Keep the page at its current size until the new container is laid out and passes its real
-        // size down through onSizeChanged(). If we don't do this, we accidentally trigger a
-        // relayout.
+        // A newly constructed container is detached and 0x0 unless it has already been attached
+        // (e.g. when startup is deferred and adopt() drains from the run queue after the view was
+        // added to a window) or explicitly laid out. Keep the page at its current size while
+        // detached so we don't trigger a spurious 0x0 relayout before the new container lays out.
         boolean keepCurrentSize =
-                !newContainerView.isLaidOut()
+                !newContainerView.isAttachedToWindow()
+                        && !newContainerView.isLaidOut()
                         && newContainerView.getWidth() == 0
                         && newContainerView.getHeight() == 0;
         setContainerView(newContainerView, keepCurrentSize);
-
-        mDisplayCutoutController.registerContainerView(newContainerView);
     }
 
     private static void recordAdoptResult(@AdoptResult int result) {
@@ -1822,6 +1899,8 @@ public class AwContents implements SmartClipProvider {
         // Move the TextClassifier to the new WebContents.
         TextClassifier textClassifier = mWebContents != null ? getTextClassifier() : null;
         if (mNativeAwContents != null) {
+            AwContentsJni.get()
+                    .moveHeaderInterceptorsToNewAwContents(mNativeAwContents, newAwContentsPtr);
             destroyNatives();
             mWebContents = null;
             mWebContentsInternalsHolder = null;
@@ -1916,6 +1995,7 @@ public class AwContents implements SmartClipProvider {
         }
 
         mStylusWritingController.onWebContentsChanged(mWebContents);
+        mTopInsetsController.onWebContentsChanged();
     }
 
     private void installWebContentsObservers() {
@@ -2406,12 +2486,19 @@ public class AwContents implements SmartClipProvider {
     public Picture capturePicture() {
         if (TRACE) Log.i(TAG, "%s capturePicture", this);
         if (isDestroyed(WARN)) return null;
-        return new AwPicture(
-                AwContentsJni.get()
-                        .capturePicture(
-                                mNativeAwContents,
-                                mScrollOffsetManager.computeHorizontalScrollRange(),
-                                mScrollOffsetManager.computeVerticalScrollRange()));
+        JniUniquePtr<AwPicture.NativeAwPicture> nativeAwPicture;
+        try (var ignored =
+                LifetimeAssert.scopedDisable(
+                        "AwPicture extends android.graphics.Picture which has no explicit"
+                                + " destroy() API and relies on CleanupReference/GC.")) {
+            nativeAwPicture =
+                    AwContentsJni.get()
+                            .capturePicture(
+                                    mNativeAwContents,
+                                    mScrollOffsetManager.computeHorizontalScrollRange(),
+                                    mScrollOffsetManager.computeVerticalScrollRange());
+        }
+        return new AwPicture(nativeAwPicture);
     }
 
     public void clearView() {
@@ -2525,7 +2612,7 @@ public class AwContents implements SmartClipProvider {
             params.setExtraHeaders(filteredHeaders);
         }
 
-        loadUrl(params);
+        loadUrl(params, AwNavigationInitiator.WEBVIEW_LOAD_URL);
     }
 
     /**
@@ -2628,10 +2715,6 @@ public class AwContents implements SmartClipProvider {
         loadUrl(url, null);
     }
 
-    public AwNavigation navigate(String url) {
-        return navigate(new AwNavigationParams(url));
-    }
-
     public AwNavigation navigate(AwNavigationParams params) {
         if (!AwFeatureMap.isEnabled(AwFeatures.WEBVIEW_NAVIGATE)) {
             throw new IllegalStateException("Navigate is disabled");
@@ -2639,10 +2722,6 @@ public class AwContents implements SmartClipProvider {
 
         if (isDestroyed(NO_WARN)) {
             throw new IllegalStateException("Called navigate on a destroyed WebView.");
-        }
-
-        if (params.url == null) {
-            throw new IllegalArgumentException("Navigate called with null URL.");
         }
 
         final String javaScriptScheme = "javascript:";
@@ -2685,6 +2764,11 @@ public class AwContents implements SmartClipProvider {
             loadUrlParams.setReferrer(new Referrer(params.referrer, ReferrerPolicy.DEFAULT));
         }
 
+        assert loadUrlParams.getNavigationUIDataSupplier() == null;
+        loadUrlParams.setNavigationUIDataSupplier(
+                () ->
+                        AwContentsJni.get()
+                                .createNavigationUIData(AwNavigationInitiator.WEBVIEW_NAVIGATE));
         NavigationResult result = mNavigationController.loadUrl(loadUrlParams);
         NavigationHandle handle = result.getNavigationHandle();
         if (handle == null) {
@@ -2753,7 +2837,7 @@ public class AwContents implements SmartClipProvider {
         Map<String, String> headers = new HashMap<String, String>();
         headers.put("Content-Type", "application/x-www-form-urlencoded");
         params.setExtraHeaders(headers);
-        loadUrl(params);
+        loadUrl(params, /* navigationInitiator= */ null);
     }
 
     private static String fixupMimeType(String mimeType) {
@@ -2790,7 +2874,8 @@ public class AwContents implements SmartClipProvider {
         }
         loadUrl(
                 LoadUrlParams.createLoadDataParams(
-                        fixupData(data), fixupMimeType(mimeType), isBase64Encoded(encoding)));
+                        fixupData(data), fixupMimeType(mimeType), isBase64Encoded(encoding)),
+                /* navigationInitiator= */ null);
     }
 
     /**
@@ -2896,10 +2981,12 @@ public class AwContents implements SmartClipProvider {
         // See http://crbug.com/781535.
         if (isSamsungMailApp() && SAMSUNG_WORKAROUND_BASE_URL.equals(loadUrlParams.getBaseUrl())) {
             PostTask.postDelayedTask(
-                    TaskTraits.UI_DEFAULT, () -> loadUrl(loadUrlParams), SAMSUNG_WORKAROUND_DELAY);
+                    TaskTraits.UI_DEFAULT,
+                    () -> loadUrl(loadUrlParams, /* navigationInitiator= */ null),
+                    SAMSUNG_WORKAROUND_DELAY);
             return;
         }
-        loadUrl(loadUrlParams);
+        loadUrl(loadUrlParams, /* navigationInitiator= */ null);
     }
 
     /**
@@ -2908,9 +2995,11 @@ public class AwContents implements SmartClipProvider {
      * during user input).
      *
      * @param params Parameters for this load.
+     * @param navigationInitiator Optional navigation initiator to attach to this load.
      */
     @VisibleForTesting
-    public void loadUrl(LoadUrlParams params) {
+    public void loadUrl(
+            LoadUrlParams params, @Nullable @AwNavigationInitiator Integer navigationInitiator) {
         // Drain any pending prefetch requests from the queue.
         // TODO (crbug.com/363939616) Clean this up once prefetch infra supports bg thread.
         mBrowserContext.getPrefetchManager().executeQueuedPrefetchRequests();
@@ -2918,9 +3007,10 @@ public class AwContents implements SmartClipProvider {
         if (params.getLoadUrlType() == LoadURLType.DATA && !params.isBaseUrlDataScheme()) {
             // This allows data URLs with a non-data base URL access to file:///android_asset/ and
             // file:///android_res/ URLs. If AwSettings.getAllowFileAccess permits, it will also
-            // allow access to file:// URLs (subject to OS level permission checks).
+            // allow access to file:// URLs (subject to OS level permission checks). It also allows
+            // access to content:// URLs if AwSettings.getAllowContentAccess permits.
             params.setCanLoadLocalResources(true);
-            AwContentsJni.get().grantFileSchemeAccesstoChildProcess(mNativeAwContents);
+            AwContentsJni.get().grantLocalSchemeAccessToChildProcess(mNativeAwContents);
         }
 
         // If we are reloading the same url, then set transition type as reload.
@@ -2928,6 +3018,11 @@ public class AwContents implements SmartClipProvider {
                 && params.getUrl().equals(mWebContents.getLastCommittedUrl().getSpec())
                 && params.getTransitionType() == PageTransition.TYPED) {
             params.setTransitionType(PageTransition.RELOAD);
+        } else if (navigationInitiator != null) {
+            assert params.getNavigationUIDataSupplier() == null;
+            @AwNavigationInitiator int initiatorId = navigationInitiator;
+            params.setNavigationUIDataSupplier(
+                    () -> AwContentsJni.get().createNavigationUIData(initiatorId));
         }
         params.setTransitionType(params.getTransitionType() | PageTransition.FROM_API);
 
@@ -3963,6 +4058,12 @@ public class AwContents implements SmartClipProvider {
         Log.e(TAG, "Received activity result for an unknown request code %d", requestCode);
     }
 
+    private void cancelPendingIntents() {
+        for (int i = mOutstandingIntents.size() - 1; i >= 0; i--) {
+            onActivityResult(mOutstandingIntents.keyAt(i), Activity.RESULT_CANCELED, null);
+        }
+    }
+
     private static void recordIfAttachedToPopupWindow(View view) {
         ViewGroup.LayoutParams viewGroupParams = view.getRootView().getLayoutParams();
         if (viewGroupParams instanceof WindowManager.LayoutParams params) {
@@ -4393,7 +4494,12 @@ public class AwContents implements SmartClipProvider {
                     assert false;
             }
         }
-        mWebContents.setPrimaryPageImportance(effectiveImportance, ChildProcessImportance.NORMAL);
+        @ChildProcessImportance
+        int subframeImportance =
+                AwFeatureMap.isEnabled(AwFeatures.WEBVIEW_SUBFRAME_IMPORTANCE)
+                        ? effectiveImportance
+                        : ChildProcessImportance.NORMAL;
+        mWebContents.setPrimaryPageImportance(effectiveImportance, subframeImportance);
     }
 
     @RendererPriority
@@ -4406,16 +4512,19 @@ public class AwContents implements SmartClipProvider {
     }
 
     public void setAudioMuted(boolean mute) {
+        if (isDestroyed(WARN)) return;
         mWebContents.setAudioMuted(mute);
     }
 
     public boolean isAudioMuted() {
+        if (isDestroyed(WARN)) return false;
         return mWebContents.isAudioMuted();
     }
 
     public void setRendererPriorityPolicy(
             @RendererPriority int rendererRequestedPriority, boolean waivedWhenNotVisible) {
         if (TRACE) Log.i(TAG, "%s setRendererPriorityPolicy", this);
+        if (isDestroyed(WARN)) return;
         mRendererPriority = rendererRequestedPriority;
         mRendererPriorityWaivedWhenNotVisible = waivedWhenNotVisible;
         updateChildProcessImportance();
@@ -4423,12 +4532,14 @@ public class AwContents implements SmartClipProvider {
 
     public void setTextClassifier(TextClassifier textClassifier) {
         if (TRACE) Log.i(TAG, "%s setTextClassifier", this);
+        if (isDestroyed(WARN)) return;
         assert mWebContents != null;
         SelectionPopupController.fromWebContents(mWebContents).setTextClassifier(textClassifier);
     }
 
     public TextClassifier getTextClassifier() {
         if (TRACE) Log.i(TAG, "%s getTextClassifier", this);
+        if (isDestroyed(WARN)) return TextClassifier.NO_OP;
         assert mWebContents != null;
         return SelectionPopupController.fromWebContents(mWebContents).getTextClassifier();
     }
@@ -4475,11 +4586,9 @@ public class AwContents implements SmartClipProvider {
     }
 
     @CalledByNative
-    private long onCreateTouchHandle() {
-        PopupTouchHandleDrawable drawable =
-                PopupTouchHandleDrawable.create(
-                        mTouchHandleDrawables, mWebContents, mContainerView);
-        return drawable.getNativeDrawable();
+    private PopupTouchHandleDrawable onCreateTouchHandle() {
+        return PopupTouchHandleDrawable.create(
+                mTouchHandleDrawables, mWebContents, mContainerView, mTopInsetsController);
     }
 
     /** Callback for generateMHTML. */
@@ -4496,10 +4605,20 @@ public class AwContents implements SmartClipProvider {
             @JniType("std::string") String url,
             @JniType("std::string") String mimeType,
             long contentLength,
-            @JniType("std::string") String suggestedFilename) {
+            @JniType("std::string") String suggestedFilename,
+            boolean isExplicitDownload,
+            boolean isForMainFrame,
+            boolean hasGesture) {
         AwWebDownload download =
                 new AwWebDownload(
-                        nativeAwWebDownload, url, mimeType, contentLength, suggestedFilename);
+                        nativeAwWebDownload,
+                        url,
+                        mimeType,
+                        contentLength,
+                        suggestedFilename,
+                        isExplicitDownload,
+                        isForMainFrame,
+                        hasGesture);
         AwDownloadHandler handler = mDownloadHandler;
         if (handler == null) {
             download.cancel();
@@ -4663,7 +4782,8 @@ public class AwContents implements SmartClipProvider {
 
     @CalledByNative
     private void postInvalidate(boolean insideVSync) {
-        if (mInvalidateListener != null) {
+        // While fullscreen, the FullScreenView draws the page rather than the AwWebSurface.
+        if (mInvalidateListener != null && !isFullScreen()) {
             mInvalidateListener.onInvalidate(insideVSync);
             return;
         }
@@ -5154,6 +5274,7 @@ public class AwContents implements SmartClipProvider {
                         .getEventForwarder()
                         .setDropUriPermissionsGranted(mDragAndDropPermissions != null);
             }
+            mTopInsetsController.onDragEvent();
             return mWebContents.getEventForwarder().onDragEvent(event, mContainerView);
         }
 
@@ -5183,7 +5304,9 @@ public class AwContents implements SmartClipProvider {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (TouchEventFilter.hasInvalidToolType(event)) return false;
+            if (TouchEventFilter.hasInvalidToolType(event)) {
+                return false;
+            }
             if (isDestroyed(NO_WARN)) return false;
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 mSettings.setSpatialNavigationEnabled(false);
@@ -5191,6 +5314,7 @@ public class AwContents implements SmartClipProvider {
 
             AwContentsJni.get().onInputEvent(mNativeAwContents);
 
+            mTopInsetsController.onMotionEvent(event);
             mScrollOffsetManager.setProcessingTouchEvent(true);
             boolean rv = mWebContents.getEventForwarder().onTouchEvent(event);
             mScrollOffsetManager.setProcessingTouchEvent(false);
@@ -5213,16 +5337,16 @@ public class AwContents implements SmartClipProvider {
 
         @Override
         public boolean onHoverEvent(MotionEvent event) {
-            return isDestroyed(NO_WARN)
-                    ? false
-                    : mWebContents.getEventForwarder().onHoverEvent(event);
+            if (isDestroyed(NO_WARN)) return false;
+            mTopInsetsController.onMotionEvent(event);
+            return mWebContents.getEventForwarder().onHoverEvent(event);
         }
 
         @Override
         public boolean onGenericMotionEvent(MotionEvent event) {
-            return isDestroyed(NO_WARN)
-                    ? false
-                    : mWebContents.getEventForwarder().onGenericMotionEvent(event);
+            if (isDestroyed(NO_WARN)) return false;
+            mTopInsetsController.onMotionEvent(event);
+            return mWebContents.getEventForwarder().onGenericMotionEvent(event);
         }
 
         @Override
@@ -5497,6 +5621,8 @@ public class AwContents implements SmartClipProvider {
 
         AwContents fromWebContents(WebContents webContents);
 
+        long createNavigationUIData(@AwNavigationInitiator int navigationInitiator);
+
         void setJavaPeers(
                 JniPtr<NativeAwContents> self,
                 AwContents awContents,
@@ -5505,6 +5631,9 @@ public class AwContents implements SmartClipProvider {
                 AwContentsIoThreadClient ioThreadClient,
                 InterceptNavigationDelegate navigationInterceptionDelegate,
                 AwNavigationClient navigationClient);
+
+        void moveHeaderInterceptorsToNewAwContents(
+                JniPtr<NativeAwContents> self, JniPtr<NativeAwContents> newAwContents);
 
         void initializeAndroidAutofill(JniPtr<NativeAwContents> self);
 
@@ -5575,6 +5704,10 @@ public class AwContents implements SmartClipProvider {
 
         void onSizeChanged(JniPtr<NativeAwContents> self, int w, int h, int ow, int oh);
 
+        void onTopControlsLayoutChanged(JniPtr<NativeAwContents> self);
+
+        void setTopControlsVisibleHeight(JniPtr<NativeAwContents> self, int visibleHeight);
+
         void scrollTo(JniPtr<NativeAwContents> self, int x, int y);
 
         void restoreScrollAfterTransition(JniPtr<NativeAwContents> self, int x, int y);
@@ -5616,7 +5749,8 @@ public class AwContents implements SmartClipProvider {
 
         void setBackgroundColor(JniPtr<NativeAwContents> self, int color);
 
-        long capturePicture(JniPtr<NativeAwContents> self, int width, int height);
+        JniUniquePtr<AwPicture.NativeAwPicture> capturePicture(
+                JniPtr<NativeAwContents> self, int width, int height);
 
         void enableOnNewPicture(JniPtr<NativeAwContents> self, boolean enabled);
 
@@ -5648,7 +5782,7 @@ public class AwContents implements SmartClipProvider {
                 @JniType("std::string") String origin,
                 long resources);
 
-        void grantFileSchemeAccesstoChildProcess(JniPtr<NativeAwContents> self);
+        void grantLocalSchemeAccessToChildProcess(JniPtr<NativeAwContents> self);
 
         void resumeLoadingCreatedPopupWebContents(JniPtr<NativeAwContents> self);
 

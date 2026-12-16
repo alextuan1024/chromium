@@ -53,10 +53,12 @@
 #include "chromeos/constants/chromeos_features.h"
 #include "chromeos/utils/haptics_util.h"
 #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
+#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/mojom/menu_source_type.mojom.h"
 #include "ui/compositor/layer.h"
+#include "ui/compositor/layer_type.h"
 #include "ui/display/screen.h"
 #include "ui/events/devices/device_data_manager.h"
 #include "ui/events/devices/haptic_touchpad_effects.h"
@@ -70,6 +72,7 @@
 #include "ui/views/background.h"
 #include "ui/views/event_monitor.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/wm/core/cursor_manager.h"
 #include "ui/wm/core/window_animations.h"
 
 namespace ash {
@@ -534,7 +537,7 @@ class DeskBarViewBase::AddDeskAnimation
  private:
   const gfx::Rect old_bar_bounds_;
   std::vector<raw_ptr<DeskMiniView, DanglingUntriaged>> new_mini_views_;
-  base::flat_map<views::View*, int> views_previous_x_map_;
+  base::flat_map<raw_ptr<views::View>, int> views_previous_x_map_;
 };
 
 // Scales the size of the `new_desk_button_` or `library_button_`.
@@ -656,7 +659,7 @@ class DeskBarViewBase::RemoveDeskAnimation
  private:
   raw_ptr<DeskMiniView> removed_mini_view_;
   gfx::Rect old_background_bounds_;
-  base::flat_map<views::View*, int> views_previous_x_map_;
+  base::flat_map<raw_ptr<views::View>, int> views_previous_x_map_;
 };
 
 // Runs animations when a desk is reordered.
@@ -766,10 +769,8 @@ void DeskBarViewBase::MaybeSetupBackgroundView() {
   const bool type_is_desk_button = type_ == Type::kDeskButton;
 
   if (!type_is_desk_button) {
-    SetPaintToLayer();
-    auto* bar_layer = layer();
-    bar_layer->SetFillsBoundsOpaquely(false);
-    bar_layer->SetName("DeskBarViewBase:Background");
+    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    layer()->SetName("DeskBarViewBase:Background");
     // Forest feature needs a transparent desks bar background. Still needs the
     // view layer to perform animations.
     return;
@@ -1707,9 +1708,9 @@ int DeskBarViewBase::GetFirstMiniViewXOffset() const {
                              : mini_views_[0]->GetMirroredX();
 }
 
-base::flat_map<views::View*, int>
+base::flat_map<raw_ptr<views::View>, int>
 DeskBarViewBase::GetAnimatableViewsCurrentXMap() const {
-  base::flat_map<views::View*, int> result;
+  base::flat_map<raw_ptr<views::View>, int> result;
   auto insert_view = [&](views::View* view) {
     if (view) {
       result.emplace(view, view->GetBoundsInScreen().x());
@@ -1968,14 +1969,13 @@ void DeskBarViewBase::InitScrolling() {
                           base::Unretained(this)),
       /*is_left_arrow=*/false, this));
   right_scroll_button_->RemoveFromFocusList();
-  // If this is a desk button desk bar, the bar does not paint to a layer,
-  // therefore, the scroll arrow buttons need to be painted.
-  if (type_ == Type::kDeskButton) {
-    left_scroll_button_->SetPaintToLayer();
-    left_scroll_button_->layer()->SetFillsBoundsOpaquely(false);
-    right_scroll_button_->SetPaintToLayer();
-    right_scroll_button_->layer()->SetFillsBoundsOpaquely(false);
-  }
+  // The desk bar itself does not paint to a textured layer (either it has no
+  // layer in `Type::kDeskButton` or uses `ui::LAYER_NOT_DRAWN` in
+  // `Type::kOverview`), so the scroll arrow buttons need their own layers.
+  left_scroll_button_->SetPaintToLayer();
+  left_scroll_button_->layer()->SetFillsBoundsOpaquely(false);
+  right_scroll_button_->SetPaintToLayer();
+  right_scroll_button_->layer()->SetFillsBoundsOpaquely(false);
 
   // Since we created a `ScrollView` with scrolling with layers enabled, it will
   // automatically create a layer for our contents.

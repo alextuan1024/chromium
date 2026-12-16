@@ -69,7 +69,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.ClientAttestationRequestFailureReason"
-    enum="PrivateAiStatusCode" expires_after="2027-03-28">
+    enum="PrivateAiStatusCode" expires_after="2027-05-30">
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
   <owner>lamzin@google.com</owner>
@@ -83,7 +83,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.ConnectionResult.{ChromeProxyStatus}"
-    enum="NetErrorCodes" expires_after="2027-03-28">
+    enum="NetErrorCodes" expires_after="2027-05-30">
   <owner>georgeseb@google.com</owner>
   <owner>dullweber@chromium.org</owner>
   <owner>lamzin@google.com</owner>
@@ -98,7 +98,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.FeatureName" enum="PrivateAiFeatureName"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -111,7 +111,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.RequestLatency.{FeatureName}" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
   <owner>lamzin@google.com</owner>
@@ -125,7 +125,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.RequestLatency.{Status}" units="ms"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -145,7 +145,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.RequestSize" units="bytes"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -158,7 +158,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.RequestStatusCode" enum="PrivateAiStatusCode"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -171,7 +171,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.RequestStatusCode.{FeatureName}"
-    enum="PrivateAiStatusCode" expires_after="2027-03-28">
+    enum="PrivateAiStatusCode" expires_after="2027-05-30">
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
   <owner>lamzin@google.com</owner>
@@ -183,7 +183,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.ResponseSize.Success" units="bytes"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -196,7 +196,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.ServerStatusCode" enum="GoogleRpcCode"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -225,7 +225,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Client.WebSocketConnectionError.NetError"
-    enum="NetErrorCodes" expires_after="2027-03-28">
+    enum="NetErrorCodes" expires_after="2027-05-30">
   <owner>lamzin@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -271,7 +271,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.OakSessionSandboxStability.{CallName}"
-    enum="BooleanSuccess" expires_after="2027-03-28">
+    enum="BooleanSuccess" expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -290,7 +290,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.ConfigHttp.RequestLatency" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -303,7 +303,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.ConfigHttp.ResponseCode"
-    enum="HttpResponseCode" expires_after="2027-04-11">
+    enum="HttpResponseCode" expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -316,7 +316,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.FeatureTokenManager.ServedFromCache"
-    enum="Boolean" expires_after="2027-04-11">
+    enum="Boolean" expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -329,7 +329,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.FeatureTokenManager.TokensFetched"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -342,7 +342,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.TokenFetcher.GetAuthnTokens.Result"
-    enum="PrivateAiPhosphorGetAuthnTokensResult" expires_after="2027-04-11">
+    enum="PrivateAiPhosphorGetAuthnTokensResult" expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -354,7 +354,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Phosphor.TokenFetcher.OAuthTokenFetchLatency"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -367,7 +367,7 @@ reviewer.
 
 <histogram
     name="PrivateAi.SecureChannel.ConnectionEstablishmentLatency.Success"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
   <owner>lamzin@google.com</owner>
@@ -379,7 +379,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.SecureChannel.GetAttestationRequestLatency.{Status}"
-    units="ms" expires_after="2027-03-28">
+    units="ms" expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -398,7 +398,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.SecureChannel.GetHandshakeMessageLatency.{Status}"
-    units="ms" expires_after="2027-03-28">
+    units="ms" expires_after="2027-06-06">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -416,7 +416,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.SecureChannel.RequestsPerSession" units="requests"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -430,7 +430,7 @@ reviewer.
 
 <histogram
     name="PrivateAi.SecureChannel.SendAttestationRequestLatency.{Status}"
-    units="ms" expires_after="2027-03-28">
+    units="ms" expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -450,7 +450,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.SecureChannel.SendHandshakeRequestLatency.{Status}"
-    units="ms" expires_after="2027-03-28">
+    units="ms" expires_after="2027-05-30">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -470,7 +470,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.SecureChannel.SessionDuration2" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>nikhiljakhar@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>
@@ -502,7 +502,7 @@ reviewer.
 </histogram>
 
 <histogram name="PrivateAi.Tls.HandshakeStatus"
-    enum="PrivateAiTlsHandshakeStatus" expires_after="2027-04-01">
+    enum="PrivateAiTlsHandshakeStatus" expires_after="2027-06-13">
   <owner>georgeseb@google.com</owner>
   <owner>arabm@google.com</owner>
   <owner>dullweber@chromium.org</owner>

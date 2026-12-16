@@ -148,6 +148,12 @@ VisibleSelection CompositeEditCommand::EndingVisibleSelection() const {
 
 bool CompositeEditCommand::Apply() {
   DCHECK(!IsCommandGroupWrapper());
+  if (RuntimeEnabledFeatures::PreventReentrantEditingEnabled()) {
+    if (LocalFrame* frame = GetDocument().GetFrame();
+        frame && frame->GetEditor().IsEditingInProgress()) {
+      return false;
+    }
+  }
   if (!IsRichlyEditablePosition(EndingVisibleSelection().Anchor())) {
     switch (GetInputType()) {
       case InputEvent::InputType::kInsertText:
@@ -159,7 +165,6 @@ bool CompositeEditCommand::Apply() {
       case InputEvent::InputType::kInsertTranspose:
       case InputEvent::InputType::kInsertReplacementText:
       case InputEvent::InputType::kInsertCompositionText:
-      case InputEvent::InputType::kInsertLink:
       case InputEvent::InputType::kDeleteWordBackward:
       case InputEvent::InputType::kDeleteWordForward:
       case InputEvent::InputType::kDeleteSoftLineBackward:
@@ -171,6 +176,12 @@ bool CompositeEditCommand::Apply() {
       case InputEvent::InputType::kDeleteByCut:
       case InputEvent::InputType::kDeleteByDrag:
       case InputEvent::InputType::kNone:
+        break;
+      case InputEvent::InputType::kInsertLink:
+        if (RuntimeEnabledFeatures::
+                EditingDisallowInsertLinkInPlainTextEnabled()) {
+          return false;
+        }
         break;
       default:
         return false;
@@ -186,7 +197,18 @@ bool CompositeEditCommand::Apply() {
   GetDocument().UpdateStyleAndLayout(DocumentUpdateReason::kEditing);
 
   LocalFrame* frame = GetDocument().GetFrame();
-  DCHECK(frame);
+  if (RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    if (!frame || frame->GetDocument() != &GetDocument() ||
+        !frame->GetEditor().IsExecutingCommandDocumentCurrent(GetDocument())) {
+      return false;
+    }
+  } else {
+    DCHECK(frame);
+  }
+  if (RuntimeEnabledFeatures::PreventReentrantEditingEnabled() && frame &&
+      frame->GetEditor().IsEditingInProgress()) {
+    return false;
+  }
   // directional is stored at the top level command, so that before and after
   // executing command same directional will be there.
   SetSelectionIsDirectional(frame->Selection().IsDirectional());
@@ -199,6 +221,7 @@ bool CompositeEditCommand::Apply() {
 
   EditingState editing_state;
   EventQueueScope event_queue_scope;
+  Editor::ScopedEditingInProgress editing_scope(frame->GetEditor());
   DoApply(&editing_state);
 
   // Only need to call appliedEditing for top-level commands, and TypingCommands
@@ -537,17 +560,13 @@ void CompositeEditCommand::UpdatePositionForNodeRemovalPreservingChildren(
 
 HTMLSpanElement*
 CompositeEditCommand::ReplaceElementWithSpanPreservingChildrenAndAttributes(
-    HTMLElement* node) {
+    HTMLElement* node,
+    EditingState* editing_state) {
   // It would also be possible to implement all of ReplaceNodeWithSpanCommand
   // as a series of existing smaller edit commands.  Someone who wanted to
   // reduce the number of edit commands could do so here.
   auto* command = MakeGarbageCollected<ReplaceNodeWithSpanCommand>(node);
-  // ReplaceNodeWithSpanCommand is never aborted.
-  ApplyCommandToComposite(command, ASSERT_NO_EDITING_ABORT);
-  // Returning a raw pointer here is OK because the command is retained by
-  // applyCommandToComposite (thus retaining the span), and the span is also
-  // in the DOM tree, and thus alive whie it has a parent.
-  DCHECK(command->SpanElement()->isConnected()) << command->SpanElement();
+  ApplyCommandToComposite(command, editing_state);
   return command->SpanElement();
 }
 
@@ -644,6 +663,7 @@ void CompositeEditCommand::ReplaceTextInNode(
 Position CompositeEditCommand::ReplaceSelectedTextInNode(
     const String& text,
     PasswordEchoBehavior password_echo_behavior) {
+  const String replacement_text = text;
   const Position& start = EndingSelection().Start();
   const Position& end = EndingSelection().End();
   auto* text_node = DynamicTo<Text>(start.ComputeContainerNode());
@@ -652,7 +672,6 @@ Position CompositeEditCommand::ReplaceSelectedTextInNode(
     return Position();
   }
 
-  const String replacement_text = text;
   ReplaceTextInNode(text_node, start.OffsetInContainerNode(),
                     end.OffsetInContainerNode() - start.OffsetInContainerNode(),
                     replacement_text, password_echo_behavior);
@@ -2467,12 +2486,16 @@ void CompositeEditCommand::Trace(Visitor* visitor) const {
 
 void CompositeEditCommand::AppliedEditing() {
   DCHECK(!IsCommandGroupWrapper());
+  LocalFrame* const frame = GetDocument().GetFrame();
+  if (!frame || !GetDocument().IsActive() ||
+      frame->GetDocument() != &GetDocument()) {
+    return;
+  }
   EventQueueScope scope;
 
   const UndoStep& undo_step = *GetUndoStep();
   DispatchEditableContentChangedEvents(undo_step.StartingRootEditableElement(),
                                        undo_step.EndingRootEditableElement());
-  LocalFrame* const frame = GetDocument().GetFrame();
   Editor& editor = frame->GetEditor();
   // TODO(editing-dev): Filter empty InputType after spec is finalized.
   DispatchInputEventEditableContentChanged(

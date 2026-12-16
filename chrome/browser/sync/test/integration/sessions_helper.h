@@ -10,7 +10,6 @@
 #include <string>
 #include <vector>
 
-#include "base/memory/raw_ptr.h"
 #include "chrome/browser/sync/test/integration/fake_server_match_status_checker.h"
 #include "chrome/browser/sync/test/integration/multi_client_status_change_checker.h"
 #include "chrome/browser/sync/test/integration/sync_test.h"
@@ -19,10 +18,13 @@
 
 class GURL;
 
+namespace fake_server {
+class FakeServer;
+}  // namespace fake_server
+
 namespace sessions_helper {
 
-using SyncedSessionVector =
-    std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>;
+using SyncedSessionVector = std::vector<const sync_sessions::SyncedSession*>;
 using ScopedWindowMap =
     std::map<SessionID, std::unique_ptr<sync_sessions::SyncedSessionWindow>>;
 
@@ -148,7 +150,9 @@ class SessionEntitiesChecker
  public:
   using Matcher = testing::Matcher<std::vector<sync_pb::SessionSpecifics>>;
 
-  explicit SessionEntitiesChecker(const Matcher& matcher);
+  // `fake_server` must not be null and must outlive `this`.
+  SessionEntitiesChecker(fake_server::FakeServer* fake_server,
+                         const Matcher& matcher);
   ~SessionEntitiesChecker() override;
 
   // StatusChangeChecker implementation.

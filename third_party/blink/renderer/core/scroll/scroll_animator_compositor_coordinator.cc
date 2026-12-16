@@ -40,10 +40,8 @@ void ScrollAnimatorCompositorCoordinator::Dispose() {
 
 void ScrollAnimatorCompositorCoordinator::DetachElement() {
   DCHECK(!element_detached_);
-  if (RuntimeEnabledFeatures::ProgrammaticScrollPromiseEnabled()) {
-    CancelAnimation();
-  }
   element_detached_ = true;
+  CancelAnimation();
   ReattachCompositorAnimationIfNeeded(
       GetScrollableArea()->GetCompositorAnimationTimeline());
 }
@@ -137,7 +135,11 @@ void ScrollAnimatorCompositorCoordinator::CancelAnimation() {
       run_state_ = RunState::kWaitingToCancelOnCompositor;
 
       // Get serviced the next time compositor updates are allowed.
-      GetScrollableArea()->RegisterForAnimation();
+      // TODO(crbug.com/589800514): This is a minimal fix for merge - a more
+      // structural fix will follow.
+      if (!element_detached_) {
+        GetScrollableArea()->RegisterForAnimation();
+      }
   }
 }
 
@@ -186,9 +188,14 @@ void ScrollAnimatorCompositorCoordinator::CompositorAnimationFinished(
     case RunState::kWaitingToSendToCompositor:
     case RunState::kWaitingToCancelOnCompositorButNewScroll:
       break;
+    case RunState::kRunningOnCompositorButNeedsUpdate:
+      // A new target arrived after the compositor finished the animation but
+      // before the finish event got here. Nothing runs on the compositor
+      // anymore, so the new target is sent as a new animation.
+      run_state_ = RunState::kWaitingToSendToCompositor;
+      break;
     case RunState::kRunningOnCompositor:
     case RunState::kRunningOnCompositorButNeedsAdjustment:
-    case RunState::kRunningOnCompositorButNeedsUpdate:
     case RunState::kRunningOnCompositorButNeedsTakeover:
     case RunState::kWaitingToCancelOnCompositor:
       run_state_ = RunState::kPostAnimationCleanup;

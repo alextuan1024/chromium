@@ -18,7 +18,7 @@ import org.chromium.base.ApplicationStatus;
 import org.chromium.base.IntentUtils;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.metrics.RecordUserAction;
+import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.build.BuildConfig;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -26,16 +26,23 @@ import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.app.tab_activity_glue.ReparentingTabsTask;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
+import org.chromium.chrome.browser.init.ActivityProfileProvider;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.PersistedInstanceType;
+import org.chromium.chrome.browser.multiwindow.MultiWindowMetricsUtils.MoveToWindowResult;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.profiles.ProfileProvider;
+import org.chromium.chrome.browser.profiles.ProfileTokenUtils;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabId;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabUtils;
 import org.chromium.chrome.browser.tabmodel.AsyncTabCreationParams;
 import org.chromium.chrome.browser.tabmodel.HeadlessTabModelSelectorImpl;
+import org.chromium.chrome.browser.tabmodel.SupportedProfileType;
 import org.chromium.chrome.browser.tabmodel.TabGroupMetadata;
 import org.chromium.chrome.browser.tabmodel.TabList;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
@@ -138,15 +145,29 @@ import java.util.function.Supplier;
     @Override
     public boolean createNewWindow(
             Activity sourceActivity,
-            boolean isIncognito,
+            @Nullable Profile profile,
             @Nullable Bundle additionalIntentExtras,
             @Nullable Bundle startActivityOptions,
             @NewWindowAppSource int source) {
+        boolean isIncognito = false;
+        if (profile != null && profile.isOffTheRecord()) {
+            // Non-primary OTR profiles (e.g. Ephemeral CCT) do not support opening their own
+            // windows.
+            assert profile.isPrimaryOtrProfile();
+            isIncognito = true;
+        }
+
         Intent intent = MultiWindowUtils.createNewWindowIntent(sourceActivity, isIncognito, source);
         if (intent == null) return false;
 
         if (additionalIntentExtras != null) {
             intent.putExtras(additionalIntentExtras);
+        }
+        if (profile != null
+                && MultiWindowUtils.isMultiInstanceApi31Enabled()
+                && ChromeFeatureList.sAndroidMultiprofile.isEnabled()) {
+            Profile originalProfile = isIncognito ? profile.getOriginalProfile() : profile;
+            ProfileTokenUtils.addProfileToIntent(originalProfile, intent);
         }
 
         MultiInstanceManager.onMultiInstanceModeStarted();
@@ -156,6 +177,88 @@ import java.util.function.Supplier;
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    @Override
+    public boolean focusExistingWindowOrCreateNewForProfile(
+            Activity sourceActivity, Profile profile, @NewWindowAppSource int source) {
+        ThreadUtils.assertOnUiThread();
+        assert !profile.isOffTheRecord() : "profile must be a regular profile.";
+
+        boolean targetIncognitoWindow =
+                IncognitoUtils.shouldOpenIncognitoAsWindow()
+                        && IncognitoUtils.isIncognitoModeForced(profile);
+
+        if (MultiWindowUtils.isMultiInstanceApi31Enabled()
+                && ChromeFeatureList.sAndroidMultiprofile.isEnabled()) {
+            ChromeTabbedActivity existingWindow =
+                    findMostRecentlyAccessedWindowForProfile(profile, targetIncognitoWindow);
+            if (existingWindow != null) {
+                int targetTaskId = existingWindow.getTaskId();
+                if (existingWindow != sourceActivity
+                        && targetTaskId != sourceActivity.getTaskId()) {
+                    ApiCompatibilityUtils.moveTaskToFront(sourceActivity, targetTaskId, 0);
+                }
+                return true;
+            }
+        }
+
+        Profile targetProfile =
+                targetIncognitoWindow ? profile.getOrCreatePrimaryOtrProfile() : profile;
+        return createNewWindow(
+                sourceActivity,
+                targetProfile,
+                /* additionalIntentExtras= */ null,
+                /* startActivityOptions= */ null,
+                source);
+    }
+
+    private static @Nullable ChromeTabbedActivity findMostRecentlyAccessedWindowForProfile(
+            Profile regularProfile, boolean targetIncognitoWindow) {
+        ChromeTabbedActivity bestMatch = null;
+        long bestLastAccessedTime = -1;
+        // TODO(crbug.com/581783608): Also match background tasks whose Activity was destroyed by
+        // Android once each window's profile is persisted in ChromeMultiInstancePersistentStore.
+        for (Activity activity : ApplicationStatus.getRunningActivities()) {
+            if (!(activity instanceof ChromeTabbedActivity tabbedActivity)) continue;
+            if (tabbedActivity.isActivityFinishingOrDestroyed()) continue;
+            if (tabbedActivity.getTaskId() == MultiInstanceManager.INVALID_TASK_ID) continue;
+            @SupportedProfileType
+            int supportedProfileType = tabbedActivity.getSupportedProfileType();
+            if (supportedProfileType == SupportedProfileType.UNSET) continue;
+            if (supportedProfileType != SupportedProfileType.MIXED
+                    && tabbedActivity.isIncognitoWindow() != targetIncognitoWindow) {
+                continue;
+            }
+            if (!matchesOriginalProfile(tabbedActivity, regularProfile)) continue;
+
+            int windowId = tabbedActivity.getWindowId();
+            long lastAccessedTime =
+                    windowId != INVALID_WINDOW_ID
+                            ? ChromeMultiInstancePersistentStore.readLastAccessedTime(windowId)
+                            : 0;
+            if (bestMatch == null || lastAccessedTime > bestLastAccessedTime) {
+                bestMatch = tabbedActivity;
+                bestLastAccessedTime = lastAccessedTime;
+            }
+        }
+        return bestMatch;
+    }
+
+    private static boolean matchesOriginalProfile(
+            ChromeTabbedActivity tabbedActivity, Profile regularProfile) {
+        OneshotSupplier<ProfileProvider> profileProviderSupplier =
+                tabbedActivity.getProfileProviderSupplier();
+        ProfileProvider profileProvider = profileProviderSupplier.get();
+        if (profileProvider != null) {
+            return regularProfile.equals(profileProvider.getOriginalProfile());
+        }
+        if (profileProviderSupplier instanceof ActivityProfileProvider activityProfileProvider) {
+            return regularProfile
+                    .getBaseName()
+                    .equals(activityProfileProvider.getProfileToken().getRelativePath());
+        }
+        return false;
     }
 
     @Override
@@ -202,6 +305,8 @@ import java.util.function.Supplier;
 
         if (!MultiWindowUtils.isWithinInstanceLimit(
                 MultiWindowUtils.getAllAppTaskIds(sourceActivity))) {
+            MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                    tabs.size(), MoveToWindowResult.MAX_INSTANCES_EXCEEDED);
             var multiInstanceManager = getMultiInstanceManager(sourceActivity);
             if (multiInstanceManager != null) {
                 multiInstanceManager.showInstanceCreationLimitMessage();
@@ -217,6 +322,8 @@ import java.util.function.Supplier;
                 finalizeCallback,
                 source,
                 /* destGroupTabId= */ Tab.INVALID_TAB_ID);
+        MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                tabs.size(), MoveToWindowResult.NEW_WINDOW);
     }
 
     @Override
@@ -248,6 +355,8 @@ import java.util.function.Supplier;
                 && !tabbedActivity.isActivityFinishingOrDestroyed()) {
             mTabReparentingDelegate.reparentTabsToExistingWindow(
                     tabbedActivity, tabs, destTabIndex, destGroupTabId, bringToFront);
+            MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                    tabs.size(), MoveToWindowResult.EXISTING_ACTIVE_WINDOW);
         } else if (destActivity == null || !destActivity.isFinishing()) {
             Activity sourceActivity = TabUtils.getActivity(tabs.get(0));
             boolean openAdjacently =
@@ -260,6 +369,11 @@ import java.util.function.Supplier;
                     /* finalizeCallback= */ null,
                     NewWindowAppSource.TAB_REPARENTING_TO_INSTANCE_WITH_NO_ACTIVITY,
                     destGroupTabId);
+            MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                    tabs.size(), MoveToWindowResult.EXISTING_INACTIVE_WINDOW);
+        } else {
+            MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                    tabs.size(), MoveToWindowResult.DESTINATION_UNAVAILABLE);
         }
     }
 
@@ -298,7 +412,12 @@ import java.util.function.Supplier;
             ((MultiInstanceManagerApi31) multiInstanceManager)
                     .showTargetSelectorDialog(
                             (instanceInfo) -> {
-                                if (instanceInfo == null) return;
+                                if (instanceInfo == null) {
+                                    MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                                            tabs.size(),
+                                            MoveToWindowResult.TARGET_SELECTOR_CANCELED);
+                                    return;
+                                }
                                 moveTabsToWindowByIdChecked(
                                         instanceInfo.instanceId,
                                         tabs,
@@ -324,6 +443,8 @@ import java.util.function.Supplier;
 
         if (!MultiWindowUtils.isWithinInstanceLimit(
                 MultiWindowUtils.getAllAppTaskIds(sourceActivity))) {
+            MultiWindowMetricsUtils.recordMoveTabGroupToWindowResult(
+                    MoveToWindowResult.MAX_INSTANCES_EXCEEDED);
             MultiInstanceManager multiInstanceManager = getMultiInstanceManager(sourceActivity);
             if (multiInstanceManager != null) {
                 multiInstanceManager.showInstanceCreationLimitMessage();
@@ -334,6 +455,7 @@ import java.util.function.Supplier;
                             sourceActivity, tabGroupMetadata.tabIdsToUrls.size());
             mTabReparentingDelegate.reparentTabGroupToNewWindow(
                     tabGroupMetadata, INVALID_WINDOW_ID, openAdjacently, source);
+            MultiWindowMetricsUtils.recordMoveTabGroupToWindowResult(MoveToWindowResult.NEW_WINDOW);
         }
     }
 
@@ -351,6 +473,8 @@ import java.util.function.Supplier;
                 && !tabbedActivity.isActivityFinishingOrDestroyed()) {
             mTabReparentingDelegate.reparentTabGroupToExistingWindow(
                     tabbedActivity, tabGroupMetadata, destTabIndex, bringToFront);
+            MultiWindowMetricsUtils.recordMoveTabGroupToWindowResult(
+                    MoveToWindowResult.EXISTING_ACTIVE_WINDOW);
         } else {
             boolean openAdjacently =
                     sourceActivity != null
@@ -361,6 +485,8 @@ import java.util.function.Supplier;
                     destWindowId,
                     openAdjacently,
                     NewWindowAppSource.TAB_REPARENTING_TO_INSTANCE_WITH_NO_ACTIVITY);
+            MultiWindowMetricsUtils.recordMoveTabGroupToWindowResult(
+                    MoveToWindowResult.EXISTING_INACTIVE_WINDOW);
         }
     }
 
@@ -391,7 +517,11 @@ import java.util.function.Supplier;
         if (multiInstanceManager != null) {
             multiInstanceManager.showTargetSelectorDialog(
                     (instanceInfo) -> {
-                        if (instanceInfo == null) return;
+                        if (instanceInfo == null) {
+                            MultiWindowMetricsUtils.recordMoveTabGroupToWindowResult(
+                                    MoveToWindowResult.TARGET_SELECTOR_CANCELED);
+                            return;
+                        }
                         moveTabGroupToWindowByIdChecked(
                                 instanceInfo.instanceId,
                                 tabGroupMetadata,
@@ -480,11 +610,12 @@ import java.util.function.Supplier;
                                     targetActivityClass);
                     if (additionalUrls != null && !additionalUrls.isEmpty()) {
                         intent.putExtra(
-                                IntentHandler.EXTRA_ADDITIONAL_URLS,
+                                BrowserIntentUtils.EXTRA_ADDITIONAL_URLS,
                                 new ArrayList<>(additionalUrls));
                         if (openInTabGroup) {
                             intent.putExtra(
-                                    IntentHandler.EXTRA_OPEN_ADDITIONAL_URLS_IN_TAB_GROUP, true);
+                                    BrowserIntentUtils.EXTRA_OPEN_ADDITIONAL_URLS_IN_TAB_GROUP,
+                                    true);
                         }
                     }
                     return intent;
@@ -596,7 +727,8 @@ import java.util.function.Supplier;
                         intent,
                         /* startActivityOptions= */ null,
                         /* finalizeCallback= */ null);
-        RecordUserAction.record("MobileMenuMoveToOtherWindow");
+        MultiWindowMetricsUtils.recordMoveTabsToWindowResult(
+                tabs.size(), MoveToWindowResult.PRE_API_31);
     }
 
     private static void openUrlInOtherWindowApi31(
@@ -625,8 +757,8 @@ import java.util.function.Supplier;
         }
 
         addOpenUrlInNewWindowIntentExtras(sourceActivity, intent, isIncognitoWindow);
-        if (preferNew) intent.putExtra(IntentHandler.EXTRA_PREFER_NEW, true);
-        else intent.putExtra(IntentHandler.EXTRA_WINDOW_ID, windowId);
+        if (preferNew) intent.putExtra(BrowserIntentUtils.EXTRA_PREFER_NEW, true);
+        else intent.putExtra(BrowserIntentUtils.EXTRA_WINDOW_ID, windowId);
         MultiInstanceManager.onMultiInstanceModeStarted();
         sourceActivity.startActivity(intent);
     }
@@ -659,7 +791,7 @@ import java.util.function.Supplier;
         if (MultiWindowUtils.isMultiInstanceApi31Enabled()) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-            intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_WINDOW, isIncognitoWindow);
+            intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_WINDOW, isIncognitoWindow);
         }
     }
 

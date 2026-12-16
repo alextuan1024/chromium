@@ -11,20 +11,22 @@
 #include <string_view>
 #include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/values.h"
-#include "chrome/browser/apps/app_service/app_icon/app_icon_factory.h"
 #include "chrome/browser/ash/crostini/crostini_simple_types.h"
 #include "chrome/browser/ash/guest_os/guest_id.h"
 #include "chrome/browser/ash/guest_os/guest_os_external_protocol_handler.h"
 #include "chrome/browser/ash/guest_os/public/types.h"
 #include "chromeos/ash/components/dbus/vm_applications/apps.pb.h"
 #include "components/keyed_service/core/keyed_service.h"
+#include "components/services/app_service/public/cpp/icon_effects.h"
 #include "components/services/app_service/public/cpp/icon_types.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/resource/resource_scale_factor.h"
@@ -85,7 +87,9 @@ class GuestOsRegistryService : public KeyedService {
  public:
   class Registration {
    public:
-    Registration(std::string app_locale, std::string app_id, base::Value pref);
+    Registration(base::i18n::LanguageTag app_locale,
+                 std::string app_id,
+                 base::Value pref);
     Registration(Registration&& registration) = default;
     Registration& operator=(Registration&& registration) = default;
 
@@ -106,7 +110,7 @@ class GuestOsRegistryService : public KeyedService {
     std::string Exec() const;
     std::string ExecutableFileName() const;
     std::set<std::string> Extensions() const;
-    std::set<std::string> MimeTypes() const;
+    base::flat_set<std::string> MimeTypes() const;
     // Returns the localized keywords based on the process-wide locale at the
     // time of construction.
     std::set<std::string> Keywords() const;
@@ -133,7 +137,7 @@ class GuestOsRegistryService : public KeyedService {
     std::string GetLocalizedString(std::string_view key) const;
     std::set<std::string> GetLocalizedList(std::string_view key) const;
 
-    std::string app_locale_;
+    base::i18n::LanguageTag app_locale_;
     std::string app_id_;
     base::Value pref_;
   };

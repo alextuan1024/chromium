@@ -19,6 +19,7 @@
 #include "ui/events/platform/platform_event_source.h"
 #include "ui/ozone/common/bitmap_cursor_factory.h"
 #include "ui/ozone/common/stub_overlay_manager.h"
+#include "ui/ozone/platform/headless/buildflags.h"
 #include "ui/ozone/platform/headless/headless_screen.h"
 #include "ui/ozone/platform/headless/headless_surface_factory.h"
 #include "ui/ozone/platform/headless/headless_window.h"
@@ -32,6 +33,10 @@
 
 #if BUILDFLAG(IS_FUCHSIA)
 #include "ui/base/ime/fuchsia/input_method_fuchsia.h"
+#endif
+
+#if BUILDFLAG(USE_HEADLESS_GBM)
+#include "ui/ozone/platform/headless/headless_gl_egl_utility.h"  // nogncheck
 #endif
 
 namespace ui {
@@ -83,6 +88,29 @@ class OzonePlatformHeadlessImpl : public OzonePlatformHeadless {
   GpuPlatformSupportHost* GetGpuPlatformSupportHost() override {
     return gpu_platform_support_host_.get();
   }
+  const PlatformRuntimeProperties& GetPlatformRuntimeProperties() override {
+    static OzonePlatform::PlatformRuntimeProperties properties;
+    properties.supports_native_pixmaps =
+        has_initialized_gpu() && surface_factory_ &&
+        surface_factory_->SupportsNativePixmaps();
+    return properties;
+  }
+  bool IsNativePixmapConfigSupported(viz::SharedImageFormat format,
+                                     gfx::BufferUsage usage) const override {
+#if BUILDFLAG(USE_HEADLESS_GBM)
+    if (!has_initialized_gpu() || !surface_factory_) {
+      return false;
+    }
+    return surface_factory_->IsNativePixmapConfigSupported(format, usage);
+#else
+    return false;
+#endif
+  }
+#if BUILDFLAG(USE_HEADLESS_GBM)
+  PlatformGLEGLUtility* GetPlatformGLEGLUtility() override {
+    return gl_egl_utility_.get();
+  }
+#endif
   std::unique_ptr<SystemInputInjector> CreateSystemInputInjector() override {
     return nullptr;  // no input injection support.
   }
@@ -140,6 +168,11 @@ class OzonePlatformHeadlessImpl : public OzonePlatformHeadless {
   void InitializeGPU(const InitParams& params) override {
     if (!surface_factory_)
       surface_factory_ = std::make_unique<HeadlessSurfaceFactory>(file_path_);
+#if BUILDFLAG(USE_HEADLESS_GBM)
+    if (surface_factory_->InitializeGbm()) {
+      gl_egl_utility_ = std::make_unique<HeadlessGLEGLUtility>();
+    }
+#endif
   }
 
  private:
@@ -151,6 +184,9 @@ class OzonePlatformHeadlessImpl : public OzonePlatformHeadless {
   std::unique_ptr<InputController> input_controller_;
   std::unique_ptr<GpuPlatformSupportHost> gpu_platform_support_host_;
   std::unique_ptr<OverlayManagerOzone> overlay_manager_;
+#if BUILDFLAG(USE_HEADLESS_GBM)
+  std::unique_ptr<PlatformGLEGLUtility> gl_egl_utility_;
+#endif
   base::FilePath file_path_;
 };
 

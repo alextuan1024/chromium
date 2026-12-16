@@ -7,17 +7,20 @@
 #include <list>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "base/containers/span.h"
-#include "base/json/json_reader.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/message_loop/message_pump_type.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/synchronization/atomic_flag.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/threading/thread.h"
-#include "base/values.h"
-#include "chrome/test/chromedriver/net/command_id.h"
+#include "chrome/test/chromedriver/net/cdp_session_demux.h"
 #include "chrome/test/chromedriver/net/pipe_reader_posix.h"
 #include "chrome/test/chromedriver/net/pipe_writer_posix.h"
 #include "chrome/test/chromedriver/net/sync_websocket.h"
@@ -28,22 +31,6 @@
 namespace {
 
 const int kMinReadBufferCapacity = 4096;
-
-void DetermineRecipient(const std::string& message,
-                        bool* send_to_chromedriver) {
-  std::optional<base::Value> message_value =
-      base::JSONReader::Read(message, base::JSON_REPLACE_INVALID_CHARACTERS);
-  base::DictValue* message_dict =
-      message_value ? message_value->GetIfDict() : nullptr;
-  if (!message_dict) {
-    *send_to_chromedriver = true;
-    return;
-  }
-  base::Value* id = message_dict->Find("id");
-  *send_to_chromedriver =
-      id == nullptr ||
-      (id->is_int() && CommandId::IsChromeDriverCommandId(id->GetInt()));
-}
 
 }  // namespace
 
@@ -64,6 +51,17 @@ class PipeReader {
   bool IsConnected() const {
     base::AutoLock lock(lock_);
     return is_connected_;
+  }
+
+  void RegisterCdpSessionHandler(std::string cdp_session_id,
+                                 SyncWebSocket::MessageCallback callback) {
+    DCHECK_CALLED_ON_VALID_THREAD(session_thread_checker_);
+    demux_.RegisterHandler(std::move(cdp_session_id), std::move(callback));
+  }
+
+  void UnregisterCdpSessionHandler(const std::string& cdp_session_id) {
+    DCHECK_CALLED_ON_VALID_THREAD(session_thread_checker_);
+    demux_.UnregisterHandler(cdp_session_id);
   }
 
   void SetNotificationCallback(base::RepeatingClosure callback) {
@@ -107,6 +105,10 @@ class PipeReader {
     reader_.DetachFromThread();
     if (!thread_->StartWithOptions(std::move(options))) {
       is_connected_ = false;
+      // After a failed start, base::Thread still returns a task runner, but
+      // no thread runs its tasks. Delete the object, so that the other
+      // methods find no thread and do not wait for a posted task.
+      thread_.reset();
       return false;
     }
     thread_->task_runner()->PostTask(
@@ -174,16 +176,19 @@ class PipeReader {
   void OnMessageReceivedOnIOThread(std::string message) {
     DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
 
+    // Parse the message before taking `lock_`, so that the session thread
+    // does not wait for the JSON parser.
+    if (demux_.Route(message) != CdpSessionDemux::Recipient::kChromeDriver) {
+      // Either a CDP session handler has the message now, or the message is a
+      // response to a command of a remote client. Do not add the message to
+      // `received_queue_` and do not wake the session thread.
+      return;
+    }
+
     base::AutoLock lock(lock_);
 
-    bool notification_is_needed = false;
-    bool send_to_chromedriver;
-
-    DetermineRecipient(message, &send_to_chromedriver);
-    if (send_to_chromedriver) {
-      notification_is_needed = received_queue_.empty();
-      received_queue_.push_back(std::move(message));
-    }
+    bool notification_is_needed = received_queue_.empty();
+    received_queue_.push_back(std::move(message));
     on_update_event_.Signal();
 
     // The notification can be emitted sporadically but we explicitly allow
@@ -201,7 +206,8 @@ class PipeReader {
     pipe_io->shutting_down_.Set();
     pipe_io->ClosePipe();
     // Post self destruction on the custom thread if it's running.
-    if (thread->task_runner()) {
+    // `thread` is null if Start() failed.
+    if (thread && thread->task_runner()) {
       thread->task_runner()->DeleteSoon(FROM_HERE, std::move(pipe_io));
     } else {
       pipe_io.reset();
@@ -215,6 +221,8 @@ class PipeReader {
   mutable base::Lock lock_;
   // Protected by |lock_|.
   bool is_connected_ = false;
+  // Routes the messages of the registered CDP sessions to their handlers.
+  CdpSessionDemux demux_;
   base::AtomicFlag shutting_down_;
   THREAD_CHECKER(session_thread_checker_);
   THREAD_CHECKER(io_thread_checker_);
@@ -249,6 +257,7 @@ class PipeWriter {
             0)),
         thread_(new base::Thread("PipeConnectionPosixWriteThread")) {
     DETACH_FROM_THREAD(io_thread_checker_);
+    io_weak_this_ = io_weak_factory_.GetWeakPtr();
   }
 
   virtual ~PipeWriter() = default;
@@ -261,6 +270,10 @@ class PipeWriter {
     writer_.DetachFromThread();
     if (!thread_->StartWithOptions(std::move(options))) {
       is_connected_ = false;
+      // After a failed start, base::Thread still returns a task runner, but
+      // no thread runs its tasks. Delete the object, so that the other
+      // methods find no thread and do not wait for a posted task.
+      thread_.reset();
       return false;
     }
     return true;
@@ -284,6 +297,21 @@ class PipeWriter {
       return;
     }
 
+    EnqueueOnIOThread(std::move(message));
+  }
+
+  // Writes a message that PostMessage() or the callback of
+  // GetPostMessageCallback() posted. Nobody waits for this task.
+  void PostedWriteOnIOThread(std::string message) {
+    DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
+    if (!IsConnected()) {
+      return;
+    }
+    EnqueueOnIOThread(std::move(message));
+  }
+
+  void EnqueueOnIOThread(std::string message) {
+    DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
     // enqueue with the trailing zero character
     queued_.append(message);
     queued_.push_back('\0');
@@ -346,7 +374,8 @@ class PipeWriter {
 
   bool Write(std::string message) {
     DCHECK_CALLED_ON_VALID_THREAD(session_thread_checker_);
-    base::TaskRunner* task_runner = thread_->task_runner().get();
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner =
+        thread_ ? thread_->task_runner() : nullptr;
     base::WaitableEvent event{base::WaitableEvent::ResetPolicy::AUTOMATIC,
                               base::WaitableEvent::InitialState::NOT_SIGNALED};
     bool success = false;
@@ -361,6 +390,36 @@ class PipeWriter {
     return success;
   }
 
+  // Posts the write to the writer thread. Does not wait for the writer thread.
+  void PostMessage(std::string message) {
+    DCHECK_CALLED_ON_VALID_THREAD(session_thread_checker_);
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner =
+        thread_ ? thread_->task_runner() : nullptr;
+    if (!task_runner) {
+      return;
+    }
+    task_runner->PostTask(FROM_HERE,
+                          base::BindOnce(&PipeWriter::PostedWriteOnIOThread,
+                                         io_weak_this_, std::move(message)));
+  }
+
+  // Returns a thread-safe callback that posts a write to the writer thread.
+  // The writer thread checks the weak pointer. A write that the writer thread
+  // runs after the destruction of this object does nothing.
+  // Call this method on the session thread, after Start(). Before Start() the
+  // writer thread does not run, and the returned callback does nothing.
+  SyncWebSocket::PostMessageCallback GetPostMessageCallback() {
+    DCHECK_CALLED_ON_VALID_THREAD(session_thread_checker_);
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner =
+        thread_ ? thread_->task_runner() : nullptr;
+    if (!task_runner) {
+      return base::DoNothing();
+    }
+    return base::BindPostTask(
+        std::move(task_runner),
+        base::BindRepeating(&PipeWriter::PostedWriteOnIOThread, io_weak_this_));
+  }
+
   static void Shutdown(std::unique_ptr<PipeWriter> pipe_io) {
     if (!pipe_io) {
       return;
@@ -368,7 +427,8 @@ class PipeWriter {
     auto thread = std::move(pipe_io->thread_);
     pipe_io->shutting_down_.Set();
     // Post self destruction on the custom thread if it's running.
-    if (thread->task_runner()) {
+    // `thread` is null if Start() failed.
+    if (thread && thread->task_runner()) {
       thread->task_runner()->DeleteSoon(FROM_HERE, std::move(pipe_io));
     } else {
       pipe_io.reset();
@@ -389,9 +449,15 @@ class PipeWriter {
   base::WeakPtr<PipeConnectionPosix> pipe_connection_;
   scoped_refptr<net::DrainableIOBuffer> write_buffer_;
   PipeWriterPosix writer_;
-  // Thread is the last member, to be destroyed first.
-  // This ensures that there will be no races in the destructor.
+  // Shutdown() moves `thread_` out of this object before it deletes the
+  // object. Thus the destructor of this object never joins the thread.
   std::unique_ptr<base::Thread> thread_;
+  // Weak pointer for the posted writes. It is dereferenced and invalidated
+  // only on the writer thread: Shutdown() deletes this object on that thread.
+  // `io_weak_factory_` must be the last member. Then the weak pointers become
+  // invalid before the destruction of the other members.
+  base::WeakPtr<PipeWriter> io_weak_this_;
+  base::WeakPtrFactory<PipeWriter> io_weak_factory_{this};
 };
 
 PipeConnectionPosix::PipeConnectionPosix(base::ScopedPlatformFile read_file,
@@ -443,6 +509,22 @@ bool PipeConnectionPosix::Send(const std::string& message) {
   return pipe_writer_->Write(message);
 }
 
+void PipeConnectionPosix::PostMessage(std::string message) {
+  // pipe_writer_ is nullptr only after Shutdown
+  if (!pipe_writer_) {
+    return;
+  }
+  pipe_writer_->PostMessage(std::move(message));
+}
+
+SyncWebSocket::PostMessageCallback
+PipeConnectionPosix::GetPostMessageCallback() {
+  if (!pipe_writer_) {
+    return base::DoNothing();
+  }
+  return pipe_writer_->GetPostMessageCallback();
+}
+
 SyncWebSocket::StatusCode PipeConnectionPosix::ReceiveNextMessage(
     std::string* message,
     const Timeout& timeout) {
@@ -462,6 +544,23 @@ bool PipeConnectionPosix::HasNextMessage() {
 void PipeConnectionPosix::SetNotificationCallback(
     base::RepeatingClosure callback) {
   notify_ = std::move(callback);
+}
+
+void PipeConnectionPosix::RegisterCdpSessionHandler(std::string cdp_session_id,
+                                                    MessageCallback callback) {
+  if (!pipe_reader_) {
+    return;
+  }
+  pipe_reader_->RegisterCdpSessionHandler(std::move(cdp_session_id),
+                                          std::move(callback));
+}
+
+void PipeConnectionPosix::UnregisterCdpSessionHandler(
+    const std::string& cdp_session_id) {
+  if (!pipe_reader_) {
+    return;
+  }
+  pipe_reader_->UnregisterCdpSessionHandler(cdp_session_id);
 }
 
 void PipeConnectionPosix::Shutdown() {

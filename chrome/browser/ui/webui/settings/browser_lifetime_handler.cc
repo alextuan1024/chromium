@@ -36,13 +36,13 @@ namespace {
 // Triggers a TPM firmware update using the least destructive mode from
 // |available_modes|.
 void TriggerTPMFirmwareUpdate(
-    const std::set<ash::tpm_firmware_update::Mode>& available_modes) {
+    ash::tpm_firmware_update::ModeSet available_modes) {
   using ::ash::tpm_firmware_update::Mode;
 
   // Decide which update mode to use.
   for (Mode mode :
        {Mode::kPreserveDeviceState, Mode::kPowerwash, Mode::kCleanup}) {
-    if (available_modes.count(mode) == 0) {
+    if (!available_modes.Has(mode)) {
       continue;
     }
 
@@ -53,7 +53,7 @@ void TriggerTPMFirmwareUpdate(
     prefs->SetInteger(ash::prefs::kFactoryResetTPMFirmwareUpdateMode,
                       static_cast<int>(mode));
     prefs->CommitPendingWrite();
-    chrome::AttemptRelaunch();
+    chrome::AttemptRelaunch(chrome::RestartReason::kConfigurationChanged);
     return;
   }
 }
@@ -98,11 +98,11 @@ void BrowserLifetimeHandler::RegisterMessages() {
 }
 
 void BrowserLifetimeHandler::HandleRestart(const base::ListValue& args) {
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 void BrowserLifetimeHandler::HandleRelaunch(const base::ListValue& args) {
-  chrome::AttemptRelaunch();
+  chrome::AttemptRelaunch(chrome::RestartReason::kSettingsRelaunch);
 }
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -137,7 +137,7 @@ void BrowserLifetimeHandler::HandleFactoryReset(const base::ListValue& args) {
 
   // Perform sign out. Current chrome process will then terminate, new one will
   // be launched (as if it was a restart).
-  chrome::AttemptRelaunch();
+  chrome::AttemptRelaunch(chrome::RestartReason::kConfigurationChanged);
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 

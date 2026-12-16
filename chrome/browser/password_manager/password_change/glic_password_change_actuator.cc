@@ -5,6 +5,7 @@
 #include "chrome/browser/password_manager/password_change/glic_password_change_actuator.h"
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -14,7 +15,6 @@
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/strings/string_util.h"
-#include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
 #include "chrome/browser/actor/actor_proto_conversion.h"
@@ -34,7 +34,6 @@
 #include "components/affiliations/core/browser/affiliation_utils.h"
 #include "components/autofill/core/browser/logging/log_manager.h"
 #include "components/origin_gating/core/task_policy_config.h"
-#include "components/password_manager/core/browser/actor_login/password_change_from_checkup_actor_login_service.h"
 #include "components/password_manager/core/browser/browser_save_password_progress_logger.h"
 #include "components/password_manager/core/browser/form_fetcher.h"
 #include "components/password_manager/core/browser/leak_detection_dialog_utils.h"
@@ -52,6 +51,7 @@
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/web_contents.h"
 #include "net/base/schemeful_site.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -77,8 +77,7 @@ std::unique_ptr<Logger> GetLoggerIfAvailable(
   return nullptr;
 }
 
-std::string GetReachFormPrompt(const std::string& domain,
-                               const std::string& username) {
+std::string GetReachFormPrompt(std::string_view url_spec) {
 #if defined(IDR_APC_PROMPTS_JSON)
   std::string json_data =
       ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
@@ -104,8 +103,7 @@ std::string GetReachFormPrompt(const std::string& domain,
   }
 
   std::string final_prompt = *system_prompt;
-  base::ReplaceSubstringsAfterOffset(&final_prompt, 0, "{url_spec}", domain);
-  base::ReplaceSubstringsAfterOffset(&final_prompt, 0, "{username}", username);
+  base::ReplaceSubstringsAfterOffset(&final_prompt, 0, "{url_spec}", url_spec);
 
   return final_prompt;
 
@@ -114,43 +112,87 @@ std::string GetReachFormPrompt(const std::string& domain,
 #endif
 }
 
-std::optional<GlicPasswordChangeActuator::TaskResult> ParseTaskResult(
-    const std::string& response_text) {
+void LogTriggeringUpdate(
+    content::WebContents* originator,
+    const glic::mojom::ExperimentalTriggeringUpdate* update,
+    glic::mojom::SubscriberObservationType observation) {
+  std::unique_ptr<Logger> logger = GetLoggerIfAvailable(originator);
+  if (!logger) {
+    return;
+  }
+  logger->LogNumber(Logger::STRING_PASSWORD_CHANGE_STATUS_UPDATE,
+                    static_cast<int>(observation));
+  if (update &&
+      update->type == glic::mojom::ExperimentalTriggeringUpdateType::kWorklog) {
+    logger->LogString(Logger::STRING_PASSWORD_CHANGE_WORKLOG, update->data);
+  }
+}
+
+std::optional<PasswordChangeActuator::State> ParseStateFromUpdateData(
+    std::string_view response_text) {
+  using State = PasswordChangeActuator::State;
+  static constexpr std::pair<std::string_view, State> kResponseStates[] = {
+      {"PASSWORD_CHANGE_FINISHED_SUCCESSFULLY",
+       State::kPasswordSuccessfullyChanged},
+      {"FAILED_TO_FIND_CHANGE_PASSWORD_FORM",
+       State::kChangePasswordFormNotFound},
+      {"FAILED_TO_CHANGE_PASSWORD", State::kPasswordChangeFailed},
+      {"USER_INTERVENTION_REQUIRED", State::kOtpDetected},
+      {"USER_LOGIN_REQUIRED", State::kChangePasswordFormNotFound},
+      {"UNKNOWN_FAILURE", State::kPasswordChangeFailed},
+  };
+
   std::string clean_text = base::CollapseWhitespaceASCII(
       response_text, /*trim_sequences_with_line_breaks=*/true);
-
-  if (clean_text.find("PASSWORD_CHANGE_FINISHED_SUCCESSFULLY") !=
-      std::string::npos) {
-    return GlicPasswordChangeActuator::TaskResult::
-        kPasswordChangeFinishedSuccessfully;
+  for (const auto& [token, state] : kResponseStates) {
+    if (clean_text.contains(token)) {
+      return state;
+    }
   }
-  if (clean_text.find("FAILED_TO_FIND_CHANGE_PASSWORD_FORM") !=
-      std::string::npos) {
-    return GlicPasswordChangeActuator::TaskResult::
-        kFailedToFindChangePasswordForm;
-  }
-  if (clean_text.find("FAILED_TO_CHANGE_PASSWORD") != std::string::npos) {
-    return GlicPasswordChangeActuator::TaskResult::kFailedToChangePassword;
-  }
-  if (clean_text.find("USER_INTERVENTION_REQUIRED") != std::string::npos) {
-    return GlicPasswordChangeActuator::TaskResult::kUserInterventionRequired;
-  }
-  if (clean_text.find("UNKNOWN_FAILURE") != std::string::npos) {
-    return GlicPasswordChangeActuator::TaskResult::kUnknownFailure;
-  }
-
   return std::nullopt;
+}
+
+std::optional<PasswordChangeActuator::State> GetTerminalState(
+    const glic::mojom::ExperimentalTriggeringUpdate* update,
+    glic::mojom::SubscriberObservationType observation) {
+  using State = PasswordChangeActuator::State;
+  if (observation == glic::mojom::SubscriberObservationType::kError) {
+    return State::kPasswordChangeFailed;
+  }
+  if (!update) {
+    return std::nullopt;
+  }
+
+  switch (update->type) {
+    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalFailed:
+    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalStopped:
+      return State::kPasswordChangeFailed;
+    case glic::mojom::ExperimentalTriggeringUpdateType::kYieldToUser:
+    case glic::mojom::ExperimentalTriggeringUpdateType::kPaused:
+      return State::kOtpDetected;
+    case glic::mojom::ExperimentalTriggeringUpdateType::kUnknown:
+    case glic::mojom::ExperimentalTriggeringUpdateType::kWorklog:
+    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalCompletion:
+    case glic::mojom::ExperimentalTriggeringUpdateType::kResumed:
+      return ParseStateFromUpdateData(update->data);
+  }
 }
 
 origin_gating::TaskPolicyConfig BuildPasswordChangeContainerConfig(
     const std::set<net::SchemefulSite>& allowed_origins) {
   origin_gating::TaskPolicyConfig::LocationRules rules;
 
+  absl::flat_hash_set<origin_gating::ClientTool> allowed_tools =
+      actor::GetAllActorTools();
+  // APC does not use auto-login, so block `AttemptLoginTool`.
+  allowed_tools.erase(origin_gating::ClientTool(
+      optimization_guide::proto::RuleMetadata::CAPABILITY_ATTEMPT_LOGIN));
+
   origin_gating::TaskPolicyConfig::Rule rule(
       /*navigation_sources=*/{},
       /*resources=*/
       {origin_gating::TaskPolicyConfig::Rule::Resource::kSession},
-      /*allowed_tools=*/actor::GetAllActorTools());
+      /*allowed_tools=*/std::move(allowed_tools));
 
   for (const auto& origin : allowed_origins) {
     rules.emplace(origin_gating::TaskPolicyConfig::Location(origin), rule);
@@ -179,6 +221,9 @@ GlicPasswordChangeActuator::GlicPasswordChangeActuator(
     password_manager::StoredCredential credential,
     content::WebContents* originator)
     : credential_(std::move(credential)),
+      // Note: This is only okay for the prototype. The
+      // change_password_url_match lacks affiliations and the ePSL, so some
+      // features might not work as expected.
       change_password_url_match_(credential_.url),
       originator_(originator ? originator->GetWeakPtr() : nullptr) {
   CHECK(change_password_url_match_.change_password_url.is_valid());
@@ -195,9 +240,7 @@ void GlicPasswordChangeActuator::Start() {
   }
 
   const GURL& target_url = change_password_url_match_.change_password_url;
-  std::string site_domain(target_url.host());
-  std::string reach_form_prompt = GetReachFormPrompt(
-      site_domain, base::UTF16ToUTF8(credential_.username_value));
+  std::string reach_form_prompt = GetReachFormPrompt(target_url.spec());
 
   tabs::TabInterface* tab_interface =
       tabs::TabInterface::MaybeGetFromContents(originator_.get());
@@ -365,9 +408,9 @@ GlicPasswordChangeActuator::GetOrGenerateNewPassword(
   return *generated_password_;
 }
 
-void GlicPasswordChangeActuator::SaveGeneratedPassword() {
+bool GlicPasswordChangeActuator::SaveGeneratedPassword() {
   if (!form_manager_) {
-    return;
+    return false;
   }
   CHECK(parsed_form_);
   // TODO(crbug.com/581337075): Figure out if waiting for `OnFetchCompleted()`
@@ -379,6 +422,7 @@ void GlicPasswordChangeActuator::SaveGeneratedPassword() {
   // `OnFetchCompleted()` is not dropped, so resetting `parsed_form_` enforces
   // that `SaveGeneratedPassword()` is called at most once.
   parsed_form_.reset();
+  return true;
 }
 
 void GlicPasswordChangeActuator::AddObserver(
@@ -426,10 +470,6 @@ void GlicPasswordChangeActuator::OnActorTaskStateChanged(
   }
   task_id_ = task.id();
 
-  task.GetExecutionEngine().SetActorLoginService(
-      std::make_unique<actor_login::PasswordChangeFromCheckupActorLoginService>(
-          password_manager::CloneStoredCredential(credential_)));
-
   // TODO(crbug.com/559497033): Inject TaskPolicyConfig through API when
   // it's ready
   CHECK(!task.GetExecutionEngine()
@@ -459,8 +499,9 @@ void GlicPasswordChangeActuator::OnActorTaskStateChanged(
 
 void GlicPasswordChangeActuator::CloseGlicSession() {
   updates_receiver_.reset();
-  if (glic_instance_) {
-    glic_instance_->CancelInvoke();
+  if (base::WeakPtr<glic::GlicInstance> glic_instance =
+          std::exchange(glic_instance_, nullptr)) {
+    glic_instance->CancelInvoke();
   }
 }
 
@@ -545,63 +586,20 @@ void GlicPasswordChangeActuator::OnUpdatesReceiverDisconnected() {
 void GlicPasswordChangeActuator::OnUpdate(
     glic::mojom::ExperimentalTriggeringUpdatePtr update,
     glic::mojom::SubscriberObservationType observation) {
-  if (auto logger = GetLoggerIfAvailable(originator_.get())) {
-    logger->LogNumber(Logger::STRING_PASSWORD_CHANGE_STATUS_UPDATE,
-                      static_cast<int>(observation));
-    if (update && update->type ==
-                      glic::mojom::ExperimentalTriggeringUpdateType::kWorklog) {
-      logger->LogString(Logger::STRING_PASSWORD_CHANGE_WORKLOG, update->data);
+  LogTriggeringUpdate(originator_.get(), update.get(), observation);
+
+  std::optional<State> terminal_state =
+      GetTerminalState(update.get(), observation);
+  if (!terminal_state.has_value()) {
+    return;
+  }
+
+  CloseGlicSession();
+  if (*terminal_state == State::kPasswordSuccessfullyChanged) {
+    // Flow completed; try saving the new password as the main password.
+    if (!SaveGeneratedPassword()) {
+      terminal_state = State::kPasswordChangeFailed;
     }
   }
-
-  if (observation == glic::mojom::SubscriberObservationType::kError) {
-    CloseGlicSession();
-    NotifyStateChanged(PasswordChangeActuator::State::kPasswordChangeFailed);
-    return;
-  }
-
-  if (!update) {
-    return;
-  }
-
-  switch (update->type) {
-    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalFailed:
-    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalStopped:
-      CloseGlicSession();
-      NotifyStateChanged(PasswordChangeActuator::State::kPasswordChangeFailed);
-      return;
-    case glic::mojom::ExperimentalTriggeringUpdateType::kYieldToUser:
-    case glic::mojom::ExperimentalTriggeringUpdateType::kPaused:
-      CloseGlicSession();
-      NotifyStateChanged(PasswordChangeActuator::State::kOtpDetected);
-      return;
-    case glic::mojom::ExperimentalTriggeringUpdateType::kUnknown:
-    case glic::mojom::ExperimentalTriggeringUpdateType::kWorklog:
-    case glic::mojom::ExperimentalTriggeringUpdateType::kTerminalCompletion:
-    case glic::mojom::ExperimentalTriggeringUpdateType::kResumed:
-      std::optional<TaskResult> parsed = ParseTaskResult(update->data);
-      if (!parsed.has_value()) {
-        return;
-      }
-      CloseGlicSession();
-      switch (*parsed) {
-        case TaskResult::kPasswordChangeFinishedSuccessfully:
-          SaveGeneratedPassword();
-          NotifyStateChanged(
-              PasswordChangeActuator::State::kPasswordSuccessfullyChanged);
-          return;
-        case TaskResult::kFailedToFindChangePasswordForm:
-          NotifyStateChanged(
-              PasswordChangeActuator::State::kChangePasswordFormNotFound);
-          return;
-        case TaskResult::kFailedToChangePassword:
-        case TaskResult::kUnknownFailure:
-          NotifyStateChanged(
-              PasswordChangeActuator::State::kPasswordChangeFailed);
-          return;
-        case TaskResult::kUserInterventionRequired:
-          NotifyStateChanged(PasswordChangeActuator::State::kOtpDetected);
-          return;
-      }
-  }
+  NotifyStateChanged(*terminal_state);
 }

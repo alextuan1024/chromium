@@ -34,6 +34,7 @@
 #include <optional>
 #include <vector>
 
+#include "base/functional/callback_forward.h"
 #include "third_party/blink/public/platform/web_common.h"
 #include "third_party/blink/public/platform/web_private_ptr.h"
 #include "third_party/blink/public/web/web_ax_enums.h"
@@ -86,13 +87,40 @@ class BLINK_EXPORT WebAXObject {
   bool operator<=(const WebAXObject& other) const;
   bool operator>(const WebAXObject& other) const;
   bool operator>=(const WebAXObject& other) const;
-  static WebAXObject FromWebNode(const WebNode&);
+  // Returns the WebAXObject for |node|. When |update_layout| is false, returns
+  // the existing object without updating layout or the accessibility tree, so
+  // the result may be stale or null.
+  static WebAXObject FromWebNode(const WebNode&, bool update_layout = true);
   static WebAXObject FromWebDocument(const WebDocument&);
   static WebAXObject FromWebDocumentByID(const WebDocument&, int);
   static WebAXObject FromWebDocumentFirstWithRole(const WebDocument&,
                                                   ax::mojom::Role role);
   static WebAXObject FromWebDocumentFocused(const WebDocument&);
   static bool IsDirty(const WebDocument&);
+  // Returns true if |document| and its ancestor local frames are attached with
+  // clean layout, pre-paint, and paint properties, invalidation is allowed, no
+  // lifecycle update is in progress, and (when |document| already has an
+  // AXObjectCache) any open popup document is also clean, matching the layout
+  // check in RunAfterLayoutClean(). This checks only frame-tree layout
+  // cleanliness, not AX dirty/frozen state or display-lock throttling.
+  static bool IsLayoutClean(const WebDocument&);
+
+  // Schedules |callback| on |document|'s existing AXObjectCache to run
+  // asynchronously once layout and the accessibility tree are clean. Queued
+  // callbacks run FIFO and may share a single drain task while state stays
+  // clean, so callbacks must not re-queue themselves without a state change.
+  // When |allow_unthrottle| is true, schedules a visual update (or flushes
+  // layout and AX on hidden/throttled frames) so user actions complete
+  // promptly; when false, respects rendering throttling and waits for the next
+  // clean frame. Both |document| and |callback| must be non-null. Drops
+  // |callback| cleanly if there is no active AXObjectCache or the document
+  // shuts down.
+  static void RunAfterLayoutClean(const WebDocument& document,
+                                  base::OnceClosure callback,
+                                  bool allow_unthrottle);
+  static void SetAutofillSuggestionAvailability(
+      const WebNode&,
+      WebAXAutofillSuggestionAvailability);
 
   void Reset();
   void Assign(const WebAXObject&);
@@ -113,7 +141,6 @@ class BLINK_EXPORT WebAXObject {
   void Serialize(ui::AXNodeData* node_data,
                  ui::AXMode accessibility_mode) const;
 
-  void OnLoadInlineTextBoxes() const;
   void SetImageAsDataNodeId(const gfx::Size& max_size) const;
   int ImageDataNodeId() const;
 
@@ -132,8 +159,10 @@ class BLINK_EXPORT WebAXObject {
   bool IsEditable() const;
   bool AriaOwns(std::vector<WebAXObject>& owns_elements) const;
   bool CanvasHasFallbackContent() const;
-  bool HasRequestedOCR() const;
-  void ClearHasRequestedOCR() const;
+  // Returns true when Blink has requested renderer-side visual annotation for
+  // this canvas; cleared by the annotator once dispatched or no longer needed.
+  bool HasRequestedAnnotation() const;
+  void ClearHasRequestedAnnotation() const;
   ax::mojom::InvalidState InvalidState() const;
   int HeadingLevel() const;
   int HierarchicalLevel() const;
@@ -306,9 +335,6 @@ class BLINK_EXPORT WebAXObject {
   // role and name.
   WebString ToString(bool verbose = true) const;
 
-  void HandleAutofillSuggestionAvailabilityChanged(
-      WebAXAutofillSuggestionAvailability suggestion_availability) const;
-
   // Methods for plugins to stitch a tree into this node.
 
   // Get a new AXID that's not used by any accessibility node in this process,
@@ -316,6 +342,13 @@ class BLINK_EXPORT WebAXObject {
   // tree.
   int GenerateAXID();
   void SetPluginTreeSource(
+      ui::AXTreeSource<const ui::AXNode*, ui::AXTreeData*, ui::AXNodeData>*
+          source);
+  // Clears |document|'s active AXObjectCache plugin tree source if it matches
+  // |source|. Safe to call even if the owner AXObject is already detached or
+  // no AXObjectCache exists.
+  static void ClearPluginTreeSourceIfMatches(
+      const WebDocument& document,
       ui::AXTreeSource<const ui::AXNode*, ui::AXTreeData*, ui::AXNodeData>*
           source);
   void MarkPluginDescendantDirty(ui::AXNodeID node_id);

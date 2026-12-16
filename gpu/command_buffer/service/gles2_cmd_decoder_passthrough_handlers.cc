@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "gpu/command_buffer/service/gles2_cmd_decoder_passthrough.h"
-
+#include "base/debug/dump_without_crashing.h"
+#include "base/feature_list.h"
 #include "gpu/command_buffer/common/discardable_handle.h"
+#include "gpu/command_buffer/service/gles2_cmd_decoder_passthrough.h"
 #include "gpu/command_buffer/service/multi_draw_manager.h"
 
-namespace gpu {
-namespace gles2 {
+namespace gpu::gles2 {
 
 error::Error GLES2DecoderPassthroughImpl::ValidateAndGetTexImageData(
     base::span<const uint8_t>* data_out,
@@ -48,6 +48,16 @@ error::Error GLES2DecoderPassthroughImpl::ValidateAndGetTexImageData(
   // With an unpack buffer, no shmem can be used.
   if (shm_id != 0) {
     return error::kInvalidArguments;
+  }
+  // Verify the underlying GL context actually has a pixel unpack buffer bound
+  // before interpreting shm_offset as a buffer offset rather than a pointer.
+  if (base::FeatureList::IsEnabled(kRejectZeroPassthroughServiceIds)) {
+    GLint unpack_buffer_service_id = 0;
+    api()->glGetIntegervFn(GL_PIXEL_UNPACK_BUFFER_BINDING,
+                           &unpack_buffer_service_id);
+    if (unpack_buffer_service_id == 0) {
+      return error::kInvalidArguments;
+    }
   }
   // SAFETY: The span represents an offset in the unpack buffer, not actual
   // memory. It's also of size 0.
@@ -1003,6 +1013,16 @@ error::Error GLES2DecoderPassthroughImpl::HandleReadPixels(
     if (!pack_buffer_bound) {
       return error::kInvalidArguments;
     }
+    // Verify the underlying GL context actually has a pixel pack buffer bound
+    // before passing pixels_shm_offset as a buffer offset with INT_MAX bufSize.
+    if (base::FeatureList::IsEnabled(kRejectZeroPassthroughServiceIds)) {
+      GLint pack_buffer_service_id = 0;
+      api()->glGetIntegervFn(GL_PIXEL_PACK_BUFFER_BINDING,
+                             &pack_buffer_service_id);
+      if (pack_buffer_service_id == 0) {
+        return error::kInvalidArguments;
+      }
+    }
     pixels =
         reinterpret_cast<uint8_t*>(static_cast<intptr_t>(pixels_shm_offset));
     // The bufSize argument to glReadPixels must be large enough to fit the data
@@ -1022,6 +1042,9 @@ error::Error GLES2DecoderPassthroughImpl::HandleReadPixels(
     error = DoReadPixelsAsync(
         x, y, width, height, format, type, bufsize, &length, &columns, &rows,
         pixels_shm_id, pixels_shm_offset, result_shm_id, result_shm_offset);
+    // Verify if async ReadPixels is ever reached in the wild before removing
+    // it.
+    base::debug::DumpWithoutCrashing();
   } else {
     error = DoReadPixels(x, y, width, height, format, type, bufsize, &length,
                          &columns, &rows, pixels, &success);
@@ -2247,5 +2270,4 @@ error::Error GLES2DecoderPassthroughImpl::HandleDestroyGpuFenceCHROMIUM(
   return DoDestroyGpuFenceCHROMIUM(gpu_fence_id);
 }
 
-}  // namespace gles2
-}  // namespace gpu
+}  // namespace gpu::gles2

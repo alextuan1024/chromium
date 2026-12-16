@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <optional>
+
 #include "base/callback_list.h"
 #include "base/check_deref.h"
 #include "base/files/file_util.h"
@@ -11,6 +13,7 @@
 #include "base/strings/strcat.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/metrics/user_action_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/timer/timer.h"
@@ -35,6 +38,7 @@
 #include "chrome/browser/glic/selection/selection_suggestion.h"
 #include "chrome/browser/glic/test_support/interactive_glic_test.h"
 #include "chrome/browser/global_features.h"
+#include "chrome/browser/lens/google_search_prompt_endpoint.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
 #include "chrome/browser/selection/features.h"
@@ -61,6 +65,7 @@
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/interaction/interactive_browser_test.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/optimization_guide/content/browser/no_response_ai_page_content_agent.h"
 #include "components/optimization_guide/core/feature_registry/feature_keys.h"
@@ -308,6 +313,18 @@ class SelectionOverlayInteractiveTestWithPolyline
   base::test::ScopedFeatureList feature_list_;
 };
 
+class SelectionOverlayInteractiveTestWithTouchPolyline
+    : public SelectionOverlayInteractiveTest {
+ public:
+  SelectionOverlayInteractiveTestWithTouchPolyline() {
+    feature_list_.InitWithFeatures({features::kGlicRegionSelectionLineForTouch},
+                                   {features::kGlicRegionSelectionLine});
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
 namespace {
 
 class FakePromptSuggestionTool : public ::selection::SuggestionTool {
@@ -320,9 +337,13 @@ class FakePromptSuggestionTool : public ::selection::SuggestionTool {
   ToolId GetToolId() const override {
     return optimization_guide::proto::SMART_SELECTION_TOOL_GEMINI_IN_CHROME;
   }
+  bool IsAllowedForEndpoint(
+      ::selection::mojom::PromptEndpointId) const override {
+    return true;
+  }
 
   std::unique_ptr<::selection::Suggestion> CreateSuggestion(
-      const ::selection::AreaOfInterest& processed_area,
+      const ::selection::PageContextWithSelection& context,
       const optimization_guide::proto::SmartSelectionSuggestion&
           server_suggestion) override {
     QueueServerResponse();
@@ -1053,14 +1074,15 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTest,
       WaitForShow(OverlayBaseController::kOverlayId),
       InstrumentNonTabWebView(kOverlayWebContentsId,
                               OverlayBaseController::kOverlayId),
-      WaitForJsResultAt(kOverlayWebContentsId, kOverlay,
-                        "el => el.skipIntroAnimation && "
-                        "getComputedStyle(el.shadowRoot.querySelector("
-                        "'#overlayBorderGlow')).visibility === 'hidden' && "
-                        "el.shadowRoot.querySelector('#regionSelectionLayer')"
-                        ".hasAttribute('has-selected') && "
-                        "el.shadowRoot.querySelector('#regionSelectionLayer')"
-                        ".hasAttribute('skip-scrim-transition')"));
+      WaitForJsResultAt(kOverlayWebContentsId, kOverlay, R"js(
+        el => el.skipIntroAnimation &&
+            getComputedStyle(el.shadowRoot.querySelector('#overlayBorderGlow'))
+                .visibility === 'hidden' &&
+            el.shadowRoot.querySelector('#regionSelectionLayer')
+                .hasAttribute('has-selected') &&
+            el.shadowRoot.querySelector('#regionSelectionLayer')
+                .hasAttribute('skip-scrim-transition')
+      )js"));
 }
 
 // Drawing a new region clears the pre-selected region, which restores the
@@ -1093,12 +1115,13 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTest,
                   GetPointWithOffset(300, 300)),
       DragMouseTo(OverlayBaseController::kOverlayId,
                   GetPointWithOffset(400, 400)),
-      WaitForJsResultAt(kOverlayWebContentsId, kOverlay,
-                        "el => !el.skipIntroAnimation && "
-                        "getComputedStyle(el.shadowRoot.querySelector("
-                        "'#overlayBorderGlow')).visibility === 'visible' && "
-                        "!el.shadowRoot.querySelector('#regionSelectionLayer')"
-                        ".hasAttribute('skip-scrim-transition')"));
+      WaitForJsResultAt(kOverlayWebContentsId, kOverlay, R"js(
+        el => !el.skipIntroAnimation &&
+            getComputedStyle(el.shadowRoot.querySelector('#overlayBorderGlow'))
+                .visibility === 'visible' &&
+            !el.shadowRoot.querySelector('#regionSelectionLayer')
+                .hasAttribute('skip-scrim-transition')
+      )js"));
 }
 
 // With a selection and the side panel closed, the overlay shows the normal
@@ -1127,12 +1150,12 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTest,
           "&& el.selectionOverlayRect.height > 0"),
       WaitForJsResultAt(kOverlayWebContentsId, kRenderer,
                         "el => el.hasSelection()"),
-      WaitForJsResultAt(
-          kOverlayWebContentsId, kOverlay,
-          "el => getComputedStyle(el.shadowRoot.querySelector("
-          "'#selectionOverlay')).cursor === 'default' && "
-          "getComputedStyle(el.shadowRoot.querySelector('#cursor'))"
-          ".visibility === 'hidden'"),
+      WaitForJsResultAt(kOverlayWebContentsId, kOverlay, R"js(
+        el => getComputedStyle(el.shadowRoot.querySelector('#selectionOverlay'))
+                  .cursor === 'default' &&
+            getComputedStyle(el.shadowRoot.querySelector('#cursor'))
+                .visibility === 'hidden'
+      )js"),
       MoveMouseTo(OverlayBaseController::kOverlayId,
                   GetPointWithOffset(300, 300)),
       ClickMouse(), WaitForHide(OverlayBaseController::kOverlayId));
@@ -1602,18 +1625,20 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTest,
                     ->web_contents();
 
             static constexpr std::string_view kJs =
-                "(async () => {"
-                "  const { RegionSource } = await import("
-                "      '/lens/selection_overlay_base_handler.js');"
-                "  const app = document.querySelector('selection-overlay-app');"
-                "  const renderer = app.shadowRoot"
-                "      .querySelector('glic-selection-overlay')"
-                "      .shadowRoot.querySelector('post-selection-renderer');"
-                "  renderer.baseHandler.adjustRegionSelected("
-                "      {x: 0.1, y: 0.1, width: 0.2, height: 0.2},"
-                "      RegionSource.KEYBOARD);"
-                "  return true;"
-                "})();";
+                R"js(
+                  (async () => {
+                    const { RegionSource } = await import(
+                        '/lens/selection_overlay_base_handler.js');
+                    const app = document.querySelector('selection-overlay-app');
+                    const renderer = app.shadowRoot
+                        .querySelector('glic-selection-overlay')
+                        .shadowRoot.querySelector('post-selection-renderer');
+                    renderer.baseHandler.adjustRegionSelected(
+                        {x: 0.1, y: 0.1, width: 0.2, height: 0.2},
+                        RegionSource.KEYBOARD);
+                    return true;
+                  })();
+                )js";
 
             ASSERT_TRUE(content::ExecJs(overlay_contents, kJs));
           })),
@@ -1794,8 +1819,9 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTest,
         tabs::TabInterface* tab =
             tabs::TabInterface::GetFromContents(web_contents);
         ASSERT_TRUE(tab);
-        task->AddTab(
-            tab->GetHandle(), /*stop_task_on_detach=*/true,
+        task->AddActorSurface(
+            actor::ActorSurfaceHandle::From(tab->GetHandle()),
+            /*stop_task_on_detach=*/true,
             base::BindLambdaForTesting(
                 [&add_tab_result](actor::mojom::ActionResultPtr result) {
                   add_tab_result = result->code;
@@ -1953,25 +1979,27 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPolyline,
                     ->web_contents();
 
             static constexpr std::string_view kJs =
-                "(async () => {"
-                "  const { RegionSource } = await import("
-                "      '/lens/selection_overlay_base_handler.js');"
-                "  const app = document.querySelector('selection-overlay-app');"
-                "  const renderer = app.shadowRoot"
-                "      .querySelector('glic-selection-overlay')"
-                "      .shadowRoot.querySelector('post-selection-renderer');"
-                "  renderer.baseHandler.adjustPolylineSelected("
-                "      [{x: 0.1, y: 0.1}, {x: 0.2, y: 0.2}, {x: 0.3, y: 0.1}],"
-                "      RegionSource.SELECTION);"
-                "  return true;"
-                "})();";
+                R"js(
+                  (async () => {
+                    const { RegionSource } = await import(
+                        '/lens/selection_overlay_base_handler.js');
+                    const app = document.querySelector('selection-overlay-app');
+                    const renderer = app.shadowRoot
+                        .querySelector('glic-selection-overlay')
+                        .shadowRoot.querySelector('post-selection-renderer');
+                    renderer.baseHandler.adjustPolylineSelected(
+                        [{x: 0.1, y: 0.1}, {x: 0.2, y: 0.2}, {x: 0.3, y: 0.1}],
+                        RegionSource.SELECTION);
+                    return true;
+                  })();
+                )js";
 
             ASSERT_TRUE(content::ExecJs(overlay_contents, kJs));
           })),
 
       // Verify that the region contains the polyline points.
       WaitForJsResultAt(kOverlayWebContentsId, kRenderer,
-                        R"(el => {
+                        R"js(el => {
                           const p = el.selectedRegions[0].polyline;
                           return el.selectedRegions.length === 1 &&
                                  p.length === 3 &&
@@ -1981,7 +2009,87 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPolyline,
                                  Math.abs(p[1].y - 0.2) < 0.001 &&
                                  Math.abs(p[2].x - 0.3) < 0.001 &&
                                  Math.abs(p[2].y - 0.1) < 0.001;
-                        })"));
+                        })js"));
+}
+
+IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithTouchPolyline,
+                       TouchDragSelectsPolylineAndMouseDragSelectsRect) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOverlayWebContentsId);
+
+  const DeepQuery kOverlay = {"selection-overlay-app",
+                              "glic-selection-overlay"};
+  const DeepQuery kRenderer = {"selection-overlay-app",
+                               "glic-selection-overlay",
+                               "post-selection-renderer"};
+
+  RunTestSequence(OpenGlic(), ClickMockGlicElement({"#captureRegionBtn"}),
+                  WaitForShow(OverlayBaseController::kOverlayId),
+                  InstrumentNonTabWebView(kOverlayWebContentsId,
+                                          OverlayBaseController::kOverlayId),
+                  WaitForJsResultAt(kOverlayWebContentsId, kOverlay,
+                                    "el => el.isScreenshotRendered && "
+                                    "el.getBoundingRect().width > 0 && "
+                                    "el.getBoundingRect().height > 0"),
+
+                  // Simulate a touch drag in the overlay WebUI, followed by a
+                  // real mouse drag.
+                  CheckJsResultAt(kOverlayWebContentsId, kOverlay, R"js(
+        async overlay => {
+          const rect = overlay.getBoundingRect();
+          const toClient = (x, y) => ({
+            x: rect.left + x * rect.width,
+            y: rect.top + y * rect.height,
+          });
+          const nextFrame = () =>
+              new Promise(r => requestAnimationFrame(() => r()));
+          const dispatch = (type, pt) => {
+            overlay.dispatchEvent(new PointerEvent(type, {
+              pointerId: 1,
+              pointerType: 'touch',
+              bubbles: true,
+              composed: true,
+              button: 0,
+              clientX: pt.x,
+              clientY: pt.y,
+              isPrimary: true,
+            }));
+          };
+          const points = [
+            {x: 0.1, y: 0.1},
+            {x: 0.2, y: 0.2},
+            {x: 0.3, y: 0.25},
+            {x: 0.35, y: 0.15},
+          ];
+          dispatch('pointerdown', toClient(points[0].x, points[0].y));
+          for (let i = 1; i < points.length; i++) {
+            dispatch('pointermove', toClient(points[i].x, points[i].y));
+            await nextFrame();
+          }
+          const last = points[points.length - 1];
+          dispatch('pointerup', toClient(last.x, last.y));
+          return true;
+        }
+      )js"),
+                  WaitForJsResultAt(kOverlayWebContentsId, kRenderer,
+                                    "el => el.selectedRegions.length === 1"),
+                  MoveMouseTo(OverlayBaseController::kOverlayId,
+                              GetPointWithOffset(300, 300)),
+                  DragMouseTo(OverlayBaseController::kOverlayId,
+                              GetPointWithOffset(400, 400)),
+
+                  // Verify the browser accepted and echoed back one polyline
+                  // region and one rectangular region.
+                  WaitForJsResultAt(kOverlayWebContentsId, kRenderer,
+                                    R"js(el => {
+                          if (el.selectedRegions.length !== 2) {
+                            return false;
+                          }
+                          const polylines = el.selectedRegions.filter(
+                              r => r.polyline && r.polyline.length > 2);
+                          const rects = el.selectedRegions.filter(
+                              r => !r.polyline || r.polyline.length === 0);
+                          return polylines.length === 1 && rects.length === 1;
+                        })js"));
 }
 
 IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithSplitView,
@@ -2326,17 +2434,20 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
                   GetPointWithOffset(50, 50)),
       DragMouseTo(OverlayBaseController::kOverlayId,
                   GetPointWithOffset(150, 150)),
-      WaitForJsResultAt(
-          kOverlayWebContentsId, kSelectionOverlay,
-          "el => {"
-          "  const chips = "
-          "Array.from(el.shadowRoot.querySelectorAll('.action-chip'));"
-          "  const chip = chips.find(c => "
-          "c.querySelector('.chip-label')?.textContent === 'Ask Gemini');"
-          "  if (!chip) return false;"
-          "  chip.click();"
-          "  return true;"
-          "}"));
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          const chips =
+              Array.from(el.shadowRoot.querySelectorAll('.action-chip'));
+          const chip = chips.find(
+              c => c.querySelector('.chip-label')?.textContent ===
+                  'Ask Gemini');
+          if (!chip) {
+            return false;
+          }
+          chip.click();
+          return true;
+        }
+      )js"));
 }
 
 // The "Ask about this" toolbar action opens the overlay and attributes the
@@ -2405,14 +2516,182 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
           },
           false),
       WaitForPageContext(kOverlayWebContentsId),
-      ExecuteJsAt(
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          const input = el.shadowRoot.querySelector('#promptInput');
+          input.value = 'Explain this image';
+          input.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter',
+            bubbles: true,
+          }));
+        }
+      )js"));
+}
+
+namespace {
+
+class SelectionOverlayInteractiveTestWithGoogleSearch
+    : public SelectionOverlayInteractiveTestWithPrompt {
+ public:
+  SelectionOverlayInteractiveTestWithGoogleSearch() {
+    feature_list_.InitAndEnableFeature(lens::kSmartSelectionGoogleSearch);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+}  // namespace
+
+IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithGoogleSearch,
+                       TabKeyCyclesEndpointsAndRetainsFocusInInput) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kActiveTab);
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOverlayWebContentsId);
+  DEFINE_LOCAL_STATE_IDENTIFIER_VALUE(
+      ui::test::PollingStateObserver<
+          std::optional<::selection::mojom::PromptEndpointId>>,
+      kActiveEndpointId);
+  const DeepQuery kSelectionOverlay = {"selection-overlay-app",
+                                       "glic-selection-overlay"};
+
+  RunTestSequence(
+      LoadPageAndWaitForPaint(kActiveTab), Do([this]() {
+        ShowWithSelection(selection::InteractionOptions::New(
+            /*hide_handles=*/true, /*skip_intro_animation=*/true));
+      }),
+      WaitForShow(OverlayBaseController::kOverlayId),
+      InstrumentNonTabWebView(kOverlayWebContentsId,
+                              OverlayBaseController::kOverlayId),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.promptEndpoints.length === 2
+      )js"),
+      CheckResult(
+          [this]() {
+            return GetController()->GetActivePromptEndpointIdForTesting();
+          },
+          ::selection::mojom::PromptEndpointId::kGemini),
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          el.shadowRoot.querySelector('#promptInput').value = 'test prompt';
+        }
+      )js"),
+      PollState(
+          kActiveEndpointId,
+          [this]() -> std::optional<::selection::mojom::PromptEndpointId> {
+            return GetController()
+                       ? GetController()->GetActivePromptEndpointIdForTesting()
+                       : std::nullopt;
+          }),
+      SendKeyPress(kOverlayWebContentsId, ui::VKEY_TAB),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.activeEndpointIndex === 1 &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.shadowRoot.querySelector('#promptInput').value === 'test prompt'
+      )js"),
+      WaitForState(kActiveEndpointId,
+                   std::make_optional(
+                       ::selection::mojom::PromptEndpointId::kGoogleSearch)),
+      SendKeyPress(kOverlayWebContentsId, ui::VKEY_TAB, ui::EF_SHIFT_DOWN),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.activeEndpointIndex === 0 &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.shadowRoot.querySelector('#promptInput').value === 'test prompt'
+      )js"),
+      WaitForState(
+          kActiveEndpointId,
+          std::make_optional(::selection::mojom::PromptEndpointId::kGemini)));
+}
+
+IN_PROC_BROWSER_TEST_F(
+    SelectionOverlayInteractiveTestWithGoogleSearch,
+    ClickEndpointSwitcherButtonSwitchesEndpointsAndRetainsFocusInInput) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kActiveTab);
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOverlayWebContentsId);
+  DEFINE_LOCAL_STATE_IDENTIFIER_VALUE(
+      ui::test::PollingStateObserver<
+          std::optional<::selection::mojom::PromptEndpointId>>,
+      kActiveEndpointId);
+  const DeepQuery kSelectionOverlay = {"selection-overlay-app",
+                                       "glic-selection-overlay"};
+  const DeepQuery kEndpointIcon = {"selection-overlay-app",
+                                   "glic-selection-overlay", "#endpointIcon"};
+  const DeepQuery kEndpointSwitcherButton = {"selection-overlay-app",
+                                             "glic-selection-overlay",
+                                             ".endpoint-switcher-button"};
+
+  RunTestSequence(
+      LoadPageAndWaitForPaint(kActiveTab), Do([this]() {
+        ShowWithSelection(selection::InteractionOptions::New(
+            /*hide_handles=*/true, /*skip_intro_animation=*/true));
+      }),
+      WaitForShow(OverlayBaseController::kOverlayId),
+      InstrumentNonTabWebView(kOverlayWebContentsId,
+                              OverlayBaseController::kOverlayId),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.promptEndpoints.length === 2
+      )js"),
+      WaitForElementVisible(kOverlayWebContentsId, kEndpointSwitcherButton),
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          el.shadowRoot.querySelector('#promptInput').value = 'test prompt';
+        }
+      )js"),
+      // Clicking the icon inside the pill focuses the input without switching.
+      ClickElement(kOverlayWebContentsId, kEndpointIcon),
+      CheckJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => el.activeEndpointIndex === 0 &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.shadowRoot.querySelector('#promptInput').value === 'test prompt'
+      )js",
+                      true),
+      PollState(
+          kActiveEndpointId,
+          [this]() -> std::optional<::selection::mojom::PromptEndpointId> {
+            return GetController()
+                       ? GetController()->GetActivePromptEndpointIdForTesting()
+                       : std::nullopt;
+          }),
+      // Clicking the circle button switches to Google Search and retains focus.
+      ClickElement(kOverlayWebContentsId, kEndpointSwitcherButton),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.activeEndpointIndex === 1 &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.shadowRoot.querySelector('#promptInput').value === 'test prompt'
+      )js"),
+      WaitForState(kActiveEndpointId,
+                   std::make_optional(
+                       ::selection::mojom::PromptEndpointId::kGoogleSearch)),
+      // Wait for any slide-in switch animation to finish and clean up before
+      // clicking the button back to Gemini.
+      WaitForJsResultAt(
           kOverlayWebContentsId, kSelectionOverlay,
-          "el => {"
-          "  const input = el.shadowRoot.querySelector('#promptInput');"
-          "  input.value = 'Explain this image';"
-          "  input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', "
-          "bubbles: true}));"
-          "}"));
+          "el => !el.shadowRoot.querySelector('.searchbox-pill-ghost') && "
+          "!el.shadowRoot.querySelector('.searchbox-pill-spacer') && "
+          "el.shadowRoot.getAnimations().length === 0"),
+      ClickElement(kOverlayWebContentsId, kEndpointSwitcherButton),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => document.hasFocus() &&
+            el.activeEndpointIndex === 0 &&
+            el.shadowRoot.activeElement ===
+                el.shadowRoot.querySelector('#promptInput') &&
+            el.shadowRoot.querySelector('#promptInput').value === 'test prompt'
+      )js"),
+      WaitForState(
+          kActiveEndpointId,
+          std::make_optional(::selection::mojom::PromptEndpointId::kGemini)));
 }
 
 // A session the side panel started stays up after a prompt is submitted: the
@@ -2543,26 +2822,27 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
       WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay,
                         "el => el.shadowRoot.activeElement === "
                         "el.shadowRoot.querySelector('#promptInput')"),
-      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay,
-                  "el => {"
-                  "  const renderer = "
-                  "      el.shadowRoot.querySelector('#postSelectionRenderer');"
-                  "  const slider = "
-                  "renderer.shadowRoot.querySelector('#topLeftSlider');"
-                  "  slider.focus();"
-                  "  slider.value = String(Number(slider.value) + 1);"
-                  "  slider.dispatchEvent(new Event('change'));"
-                  "}"),
-      WaitForJsResultAt(
-          kOverlayWebContentsId, kSelectionOverlay,
-          "async el => {"
-          "  await el.updateComplete;"
-          "  const renderer = "
-          "      el.shadowRoot.querySelector('#postSelectionRenderer');"
-          "  const slider = "
-          "renderer.shadowRoot.querySelector('#topLeftSlider');"
-          "  return renderer.shadowRoot.activeElement === slider;"
-          "}"));
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          const renderer =
+              el.shadowRoot.querySelector('#postSelectionRenderer');
+          const slider =
+              renderer.shadowRoot.querySelector('#topLeftSlider');
+          slider.focus();
+          slider.value = String(Number(slider.value) + 1);
+          slider.dispatchEvent(new Event('change'));
+        }
+      )js"),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        async el => {
+          await el.updateComplete;
+          const renderer =
+              el.shadowRoot.querySelector('#postSelectionRenderer');
+          const slider =
+              renderer.shadowRoot.querySelector('#topLeftSlider');
+          return renderer.shadowRoot.activeElement === slider;
+        }
+      )js"));
 }
 
 // Submitting a prompt from the overlay closes the overlay and opens the panel
@@ -2650,12 +2930,13 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
       WaitForJsResultAt(kOverlayWebContentsId, kRenderer,
                         "el => el.selectedRegions.length === 1"),
       Do([&apc_agent]() { apc_agent->WaitForRequest(); }),
-      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay,
-                  "el => {"
-                  "  const input = el.shadowRoot.querySelector('#promptInput');"
-                  "  input.value = 'Explain this region';"
-                  "  input.dispatchEvent(new Event('input'));"
-                  "}"),
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          const input = el.shadowRoot.querySelector('#promptInput');
+          input.value = 'Explain this region';
+          input.dispatchEvent(new Event('input'));
+        }
+      )js"),
       WaitForJsResultAt(
           kOverlayWebContentsId, kSelectionOverlay,
           check_submit_button(true, IDS_GLIC_SELECTION_FETCHING_PAGE_CONTENT)),
@@ -2663,9 +2944,9 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
       WaitForJsResultAt(
           kOverlayWebContentsId, kSelectionOverlay,
           check_submit_button(false, IDS_GLIC_SELECTION_SUBMIT_PROMPT)),
-      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay,
-                  "el => el.shadowRoot.querySelector('#submitPromptButton')"
-                  "    .click()",
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => el.shadowRoot.querySelector('#submitPromptButton').click()
+      )js",
                   ExecuteJsMode::kFireAndForget),
       WaitForHide(OverlayBaseController::kOverlayId),
       WaitForAndInstrumentGlic(GlicInstrumentMode::kHostAndContents),
@@ -2880,10 +3161,14 @@ class SelectionOverlayInteractiveTestWithInlineFulfillment
     // Text for the user to select. `width/height: fit-content` on `html`,
     // `body`, and `p` ensures `SelectAll()`'s range bounding box wraps the
     // paragraph rather than the full quirks-mode viewport.
-    static constexpr char kAddTextJs[] =
-        "() => { document.body.innerHTML = '<style>html, body, p { width: "
-        "fit-content; height: fit-content; }</style><p>Explain this sentence "
-        "please</p>'; }";
+    static constexpr char kAddTextJs[] = R"js(
+      () => {
+        document.body.innerHTML =
+            '<style>html, body, p { width: fit-content; ' +
+            'height: fit-content; }</style>' +
+            '<p>Explain this sentence please</p>';
+      }
+    )js";
 
     return Steps(
         InstrumentTab(tab), Do([this] {
@@ -3080,20 +3365,20 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithPrompt,
       InstrumentNonTabWebView(kOverlayWebContentsId,
                               OverlayBaseController::kOverlayId),
       WaitForPageContext(kOverlayWebContentsId),
-      WaitForJsResultAt(
-          kOverlayWebContentsId, kSelectionOverlay,
-          "el => Array.from(el.shadowRoot.querySelectorAll('.action-chip'))"
-          "    .some(c => c.querySelector('.chip-label')?.textContent === "
-          "'Summarize')"),
-      ExecuteJsAt(
-          kOverlayWebContentsId, kSelectionOverlay,
-          "el => {"
-          "  const chips = "
-          "Array.from(el.shadowRoot.querySelectorAll('.action-chip'));"
-          "  chips.find(c => c.querySelector('.chip-label')?.textContent === "
-          "'Summarize').click();"
-          "}",
-          ExecuteJsMode::kFireAndForget),
+      WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => Array.from(el.shadowRoot.querySelectorAll('.action-chip'))
+            .some(c => c.querySelector('.chip-label')?.textContent ===
+                'Summarize')
+      )js"),
+      ExecuteJsAt(kOverlayWebContentsId, kSelectionOverlay, R"js(
+        el => {
+          const chips =
+              Array.from(el.shadowRoot.querySelectorAll('.action-chip'));
+          chips.find(c => c.querySelector('.chip-label')?.textContent ===
+              'Summarize').click();
+        }
+      )js",
+                  ExecuteJsMode::kFireAndForget),
       WaitForHide(OverlayBaseController::kOverlayId),
       WaitForAndInstrumentGlic(GlicInstrumentMode::kHostAndContents),
       WaitForJsResultAt(kGlicContentsElementId, {"#invocationLog"},
@@ -3143,9 +3428,13 @@ class FakeExplainSuggestionTool : public ::selection::SuggestionTool {
   ToolId GetToolId() const override {
     return optimization_guide::proto::SMART_SELECTION_TOOL_QUICK_ANSWERS;
   }
+  bool IsAllowedForEndpoint(
+      ::selection::mojom::PromptEndpointId) const override {
+    return true;
+  }
 
   std::unique_ptr<::selection::Suggestion> CreateSuggestion(
-      const ::selection::AreaOfInterest& processed_area,
+      const ::selection::PageContextWithSelection& context,
       const optimization_guide::proto::SmartSelectionSuggestion&
           server_suggestion) override {
     QueueServerResponse();
@@ -3241,8 +3530,14 @@ class SelectionOverlayInteractiveTestWithExplainRegion
 
 IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithExplainRegion,
                        ClickCardAskGeminiWithRegionSendsRegion) {
+  base::HistogramTester histogram_tester;
+  base::UserActionTester user_action_tester;
   DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kActiveTab);
   DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOverlayWebContentsId);
+  const DeepQuery kExplanationParagraph = {
+      "selection-overlay-app", "glic-selection-overlay",
+      "#inlineFulfillmentHost > glic-explain-fulfillment > .content > "
+      ".explanation > p"};
   const DeepQuery kAskGemini = {
       "selection-overlay-app", "glic-selection-overlay",
       "#inlineFulfillmentHost > glic-explain-fulfillment > .ask-gemini"};
@@ -3260,6 +3555,7 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithExplainRegion,
       WaitForPageContext(kOverlayWebContentsId),
       WaitForJsResultAt(kOverlayWebContentsId, kSelectionOverlay,
                         kClickExplainChipJs),
+      WaitForElementVisible(kOverlayWebContentsId, kExplanationParagraph),
       WaitForElementVisible(kOverlayWebContentsId, kAskGemini),
       ClickElement(kOverlayWebContentsId, kAskGemini,
                    ExecuteJsMode::kFireAndForget),
@@ -3270,6 +3566,24 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithExplainRegion,
       CheckJsResultAt(kGlicContentsElementId, DeepQuery{"#invocationLog"},
                       "el => el.textContent.includes('\"autoSubmit\": false') "
                       "&& !el.textContent.includes('\"prompts\"')"));
+
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.ExplainChipShown"),
+            1);
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.ExplainChipClicked"),
+            1);
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.CardAskGeminiClicked"),
+            1);
+  histogram_tester.ExpectTotalCount("SmartSelection.QuickAnswers.AnswerLatency",
+                                    1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.AnswerLength", 30, 1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.AnswerWordCount", 5, 1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.SearchLinksCount", 0, 1);
 }
 
 // With the side panel open, the small chip starts a capture session through
@@ -3307,6 +3621,7 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithInlineFulfillment,
 
 IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithInlineFulfillment,
                        ClickSettingsButtonOpensInlineCueMenuSettings) {
+  base::UserActionTester user_action_tester;
   DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kActiveTab);
   DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOverlayWebContentsId);
   const DeepQuery kSettingsButton = {
@@ -3329,6 +3644,9 @@ IN_PROC_BROWSER_TEST_F(SelectionOverlayInteractiveTestWithInlineFulfillment,
                 ->GetVisibleURL();
           },
           GURL("chrome://settings/ai/inlineCueMenu")));
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.SettingsClicked"),
+            1);
 }
 
 class SelectionOverlayInteractiveTestWithDogfoodFeedback
@@ -3633,8 +3951,10 @@ IN_PROC_BROWSER_TEST_P(SelectionOverlayInteractiveScreenshotSizeCapTest,
         auto options = mojom::TabContextOptions::New();
         options->viewport_screenshot = true;
         options->annotated_page_content = true;
-        options->screenshot_collection_options.max_width = 10;
-        options->screenshot_collection_options.max_height = 10;
+        auto& screenshot_options =
+            options->screenshot_collection_options.emplace();
+        screenshot_options.max_width = 10;
+        screenshot_options.max_height = 10;
         controller->Show(std::move(options),
                          ::selection::EntryPoint::kKeyboardShortcut);
       }),

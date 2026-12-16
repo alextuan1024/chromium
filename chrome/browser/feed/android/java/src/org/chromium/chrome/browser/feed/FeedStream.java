@@ -209,16 +209,6 @@ public class FeedStream implements Stream {
             return null;
         }
 
-        @Override
-        public void updateUserProfileOnLinkClick(String url, List<Long> entityMids) {
-            assert ThreadUtils.runningOnUiThread();
-            long[] entityArray = new long[entityMids.size()];
-            for (int i = 0; i < entityMids.size(); ++i) {
-                entityArray[i] = entityMids.get(i);
-            }
-            mBridge.updateUserProfileOnLinkClick(new GURL(url), entityArray);
-        }
-
         private void openSuggestionUrl(String url, int disposition, boolean inGroup) {
             int pageId = sPageId.incrementAndGet();
             if (disposition != WindowOpenDisposition.NEW_BACKGROUND_TAB
@@ -1039,7 +1029,7 @@ public class FeedStream implements Stream {
         // Starts to load more content if not yet.
         if (!mIsLoadingMoreContent) {
             mIsLoadingMoreContent = true;
-            FeedUma.recordFeedLoadMoreTrigger(getStreamKind(), totalItemCount, numItemsRemaining);
+            FeedUma.recordFeedLoadMoreTrigger(getStreamKind(), numItemsRemaining);
             // The native loadMore() call may immediately result in onStreamUpdated(), which can
             // result in a crash if maybeLoadMore() is being called in response to certain events.
             // Use postTask to avoid this.

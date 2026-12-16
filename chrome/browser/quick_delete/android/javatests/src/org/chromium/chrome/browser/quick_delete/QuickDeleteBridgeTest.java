@@ -23,7 +23,6 @@ import org.chromium.chrome.browser.browsing_data.BrowsingDataBridge;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataType;
 import org.chromium.chrome.browser.browsing_data.TimePeriod;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
@@ -89,7 +88,7 @@ public class QuickDeleteBridgeTest {
         // Clear history.
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    BrowsingDataBridge.getForProfile(ProfileManager.getLastUsedRegularProfile())
+                    BrowsingDataBridge.getForProfile(mActivityTestRule.getProfile(false))
                             .clearBrowsingData(
                                     callbackHelper::notifyCalled,
                                     new int[] {BrowsingDataType.HISTORY},
@@ -121,6 +120,27 @@ public class QuickDeleteBridgeTest {
     @Test
     @MediumTest
     @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511288938
+    public void testRestartCounterForTimePeriod_SingleDomainVisited() throws TimeoutException {
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> mQuickDeleteBridge.restartCounterForTimePeriod(TimePeriod.LAST_15_MINUTES));
+        mDomainVisitsCallback.mCallbackHelper.waitForCallback(0);
+        assertEquals("", mDomainVisitsCallback.mLastVisitedDomain);
+        assertEquals(0, mDomainVisitsCallback.mDomainCount);
+
+        EmbeddedTestServer server = mActivityTestRule.getEmbeddedTestServerRule().getServer();
+        mActivityTestRule.loadUrl(server.getURLWithHostName("www.example.com", TEST_PAGE));
+
+        int callCount = mDomainVisitsCallback.mCallbackHelper.getCallCount();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> mQuickDeleteBridge.restartCounterForTimePeriod(TimePeriod.LAST_15_MINUTES));
+        mDomainVisitsCallback.mCallbackHelper.waitForCallback(callCount);
+
+        assertEquals("example.com", mDomainVisitsCallback.mLastVisitedDomain);
+        assertEquals(1, mDomainVisitsCallback.mDomainCount);
+    }
+
+    @Test
+    @MediumTest
     public void testRestartCounterForTimePeriod_WhenVisitsExistInRange() throws TimeoutException {
         visitUrls();
 
@@ -130,6 +150,6 @@ public class QuickDeleteBridgeTest {
         mDomainVisitsCallback.mCallbackHelper.waitForCallback(0);
 
         assertEquals("google.com", mDomainVisitsCallback.mLastVisitedDomain);
-        assertEquals(1, mDomainVisitsCallback.mDomainCount);
+        assertEquals(2, mDomainVisitsCallback.mDomainCount);
     }
 }

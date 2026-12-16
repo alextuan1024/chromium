@@ -41,12 +41,15 @@ import java.util.concurrent.TimeoutException;
  * <p><b>UID and security-boundary limitations:</b> Because both {@link CustomTabsService} session
  * creation and the {@code ChromeLauncherActivity} launch intent originate inside Chrome's own
  * process and UID (bypassing any external client APK launcher activity), caller and session checks
- * run under Chrome's own UID rather than a separate client app UID. As a result, these helpers do
- * not exercise cross-UID {@code Binder.getCallingUid()} session ownership checks, cross-UID {@code
- * content://} URI grant validation, independent client task roots, or separate-package OS runtime
- * permission isolation (unless binding specifically to the {@code
- * org.chromium.chrome.tests.support} helper APK for bound {@code TrustedWebActivityService} IPC
- * tests).
+ * run under Chrome's own UID rather than a separate client app UID. As a result, these launch,
+ * session, and spoof helpers do not exercise cross-UID {@code Binder.getCallingUid()} session
+ * ownership checks, cross-UID {@code content://} URI grant validation, independent client task
+ * roots, or separate-package OS runtime permission isolation.
+ *
+ * <p><b>Cross-UID E2E tests:</b> Use {@code TwaCujTestRule}, {@code TwaCujIntegrationTest}, and
+ * {@code TwaCujSecurityIntegrationTest} for cross-UID launches, {@code content://} URI-grant
+ * checks, or live HTTPS Digital Asset Links verification. Those suites reuse only {@link
+ * #isTrustedWebActivity} and {@link #waitForCurrentPageVerifierToFinish} from this class.
  */
 public class TrustedWebActivityTestUtil {
     /** Waits till verification either succeeds or fails. */
@@ -55,17 +58,37 @@ public class TrustedWebActivityTestUtil {
 
         private CurrentPageVerifier mVerifier;
 
-        public void start(CurrentPageVerifier verifier) throws TimeoutException {
-            mVerifier = verifier;
-            if (mVerifier.getState().status != CurrentPageVerifier.VerificationStatus.PENDING) {
+        public void start(CustomTabActivity activity) throws TimeoutException {
+            boolean alreadyDone =
+                    ThreadUtils.runOnUiThreadBlocking(
+                            () -> {
+                                mVerifier = activity.getCurrentPageVerifier();
+                                CurrentPageVerifier.VerificationState state = mVerifier.getState();
+                                if (state != null
+                                        && state.status
+                                                != CurrentPageVerifier.VerificationStatus.PENDING) {
+                                    return true;
+                                }
+                                mVerifier.addVerificationObserver(mVerificationObserver);
+                                return false;
+                            });
+            if (alreadyDone) {
                 return;
             }
 
-            mVerifier.addVerificationObserver(mVerificationObserver);
-            waitForOnly();
+            try {
+                waitForOnly();
+            } finally {
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> mVerifier.removeVerificationObserver(mVerificationObserver));
+            }
         }
 
         public void onVerificationUpdate() {
+            CurrentPageVerifier.VerificationState state = mVerifier.getState();
+            if (state == null || state.status == CurrentPageVerifier.VerificationStatus.PENDING) {
+                return;
+            }
             mVerifier.removeVerificationObserver(mVerificationObserver);
             notifyCalled();
         }
@@ -126,7 +149,6 @@ public class TrustedWebActivityTestUtil {
     /** Waits till {@link CurrentPageVerifier} verification either succeeds or fails. */
     public static void waitForCurrentPageVerifierToFinish(CustomTabActivity activity)
             throws TimeoutException {
-        CurrentPageVerifier verifier = activity.getCurrentPageVerifier();
-        new CurrentPageVerifierWaiter().start(verifier);
+        new CurrentPageVerifierWaiter().start(activity);
     }
 }

@@ -227,4 +227,240 @@ suite('LensChipTest', () => {
     assertTrue(!!closeButton);
     assertTrue(isVisible(closeButton));
   });
+
+  test(
+      'Forced-colors styles keep border and focus outline inside chip',
+      async () => {
+        browserProxy.handler.setLensCropPreviewResult(MOCK_DATA_URI);
+        app = document.createElement('lens-chip-app');
+        document.body.appendChild(app);
+        await browserProxy.handler.whenCalled('getLensCropPreview');
+        await microtasksFinished();
+
+        const forcedColorsRules = new Map<string, CSSStyleDeclaration>();
+        const largeForcedColorsRules = new Map<string, CSSStyleDeclaration>();
+        let ruleIndex = 0;
+        let baseRuleIndex = -1;
+        let largeRuleIndex = -1;
+        const collectRules = (rules: CSSRuleList) => {
+          for (const rule of Array.from(rules)) {
+            const currentIndex = ruleIndex++;
+            if (rule instanceof CSSMediaRule) {
+              const media = rule.conditionText;
+              if (!media.includes('forced-colors: active')) {
+                continue;
+              }
+              const isLargeRule = media.includes('min-width: 72px') &&
+                  media.includes('min-height: 72px');
+              if (isLargeRule) {
+                largeRuleIndex = currentIndex;
+              } else if (
+                  !media.includes('min-width') &&
+                  !media.includes('min-height')) {
+                baseRuleIndex = currentIndex;
+              } else {
+                continue;
+              }
+              const target =
+                  isLargeRule ? largeForcedColorsRules : forcedColorsRules;
+              for (const child of Array.from(rule.cssRules)) {
+                if (child instanceof CSSStyleRule) {
+                  target.set(child.selectorText.trim(), child.style);
+                }
+              }
+            }
+          }
+        };
+
+        assertTrue(app.shadowRoot.adoptedStyleSheets.length > 0);
+        for (const sheet of app.shadowRoot.adoptedStyleSheets) {
+          collectRules(sheet.cssRules);
+        }
+        assertTrue(baseRuleIndex >= 0);
+        assertTrue(largeRuleIndex > baseRuleIndex);
+
+        const hostStyle = forcedColorsRules.get(':host');
+        assertTrue(!!hostStyle);
+        assertEquals('1px', hostStyle.padding);
+        assertEquals('12px', hostStyle.borderRadius);
+
+        const chipStyle = forcedColorsRules.get('.chip');
+        assertTrue(!!chipStyle);
+        assertEquals('2px', chipStyle.borderWidth);
+        assertEquals('11px', chipStyle.borderRadius);
+
+        const closeStyle = forcedColorsRules.get('#closeButton');
+        assertTrue(!!closeStyle);
+        assertEquals('none', closeStyle.borderStyle);
+        assertEquals('9px', closeStyle.borderRadius);
+
+        const closeFocusStyle =
+            forcedColorsRules.get('#closeButton:focus-visible:focus');
+        assertTrue(!!closeFocusStyle);
+        assertEquals('2px', closeFocusStyle.outlineWidth);
+        assertEquals('solid', closeFocusStyle.outlineStyle);
+        assertEquals('highlight', closeFocusStyle.outlineColor.toLowerCase());
+        assertEquals('-3px', closeFocusStyle.outlineOffset);
+
+        const largeHostStyle = largeForcedColorsRules.get(':host');
+        assertTrue(!!largeHostStyle);
+        assertEquals('20px', largeHostStyle.borderRadius);
+
+        const largeChipStyle = largeForcedColorsRules.get('.chip');
+        assertTrue(!!largeChipStyle);
+        assertEquals('19px', largeChipStyle.borderRadius);
+
+        const largeCloseStyle = largeForcedColorsRules.get('#closeButton');
+        assertTrue(!!largeCloseStyle);
+        assertEquals('17px', largeCloseStyle.borderRadius);
+      });
+
+  test(
+      'Renders debug UI border overlay when root attribute is set',
+      async () => {
+        browserProxy.handler.setLensCropPreviewResult(null);
+        app = document.createElement('lens-chip-app');
+        document.body.appendChild(app);
+        await microtasksFinished();
+        assertEquals('none', getComputedStyle(app, '::after').content);
+
+        try {
+          document.documentElement.setAttribute('debug-ui-borders', '');
+          document.documentElement.style.setProperty(
+              '--debug-ui-border-radius', '20px');
+          const afterStyle = getComputedStyle(app, '::after');
+          assertEquals('2px', afterStyle.borderTopWidth);
+          assertEquals('dashed', afterStyle.borderTopStyle);
+          assertEquals('rgb(255, 0, 0)', afterStyle.borderTopColor);
+          assertEquals('20px', afterStyle.borderRadius);
+          assertEquals('none', afterStyle.pointerEvents);
+          assertEquals('fixed', afterStyle.position);
+        } finally {
+          document.documentElement.removeAttribute('debug-ui-borders');
+          document.documentElement.style.removeProperty(
+              '--debug-ui-border-radius');
+        }
+      });
+
+  test(
+      'Applies debug UI borders on connect when enabled and cleans up on ' +
+          'disconnect',
+      async () => {
+        browserProxy.handler.setLensCropPreviewResult(null);
+        loadTimeData.overrideValues({debugUiBordersEnabled: false});
+        app = document.createElement('lens-chip-app');
+        document.body.appendChild(app);
+        await microtasksFinished();
+        assertFalse(document.documentElement.hasAttribute('debug-ui-borders'));
+
+        app.remove();
+        loadTimeData.overrideValues({debugUiBordersEnabled: true});
+        app = document.createElement('lens-chip-app');
+        try {
+          document.body.appendChild(app);
+          await microtasksFinished();
+          assertTrue(document.documentElement.hasAttribute('debug-ui-borders'));
+
+          const afterStyle = getComputedStyle(app, '::after');
+          assertEquals('2px', afterStyle.borderTopWidth);
+          assertEquals('dashed', afterStyle.borderTopStyle);
+          assertEquals('rgb(255, 0, 0)', afterStyle.borderTopColor);
+          assertEquals('20px', afterStyle.borderRadius);
+          assertEquals('none', afterStyle.pointerEvents);
+          assertEquals('fixed', afterStyle.position);
+
+          app.remove();
+          assertFalse(
+              document.documentElement.hasAttribute('debug-ui-borders'));
+        } finally {
+          app.remove();
+          loadTimeData.overrideValues({debugUiBordersEnabled: false});
+        }
+      });
+
+  test(
+      'Debug UI borders switch border radius at 72x72 and inset clipped edges',
+      async () => {
+        const OriginalIntersectionObserver = window.IntersectionObserver;
+        const mockState: {
+          intersectionCallback: IntersectionObserverCallback|null,
+        } = {
+          intersectionCallback: null,
+        };
+
+        class MockIntersectionObserver {
+          constructor(callback: IntersectionObserverCallback) {
+            mockState.intersectionCallback = callback;
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+          takeRecords() {
+            return [];
+          }
+        }
+
+        window.IntersectionObserver =
+            MockIntersectionObserver as unknown as typeof IntersectionObserver;
+        loadTimeData.overrideValues({debugUiBordersEnabled: true});
+        try {
+          browserProxy.handler.setLensCropPreviewResult(null);
+          app = document.createElement('lens-chip-app');
+          document.body.appendChild(app);
+          await microtasksFinished();
+          assertTrue(!!mockState.intersectionCallback);
+
+          const rootStyle = document.documentElement.style;
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+
+          // Small visible rect (< 72x72) uses borderRadius ('12px') and adds
+          // +1px only to clipped edges while keeping unclipped edges at 0px.
+          mockState.intersectionCallback(
+              [{
+                intersectionRect: new DOMRectReadOnly(3, 0, 48, 48),
+              } as IntersectionObserverEntry],
+              {} as IntersectionObserver);
+          assertEquals(
+              '12px', rootStyle.getPropertyValue('--debug-ui-border-radius'));
+          assertEquals(
+              '4px', rootStyle.getPropertyValue('--debug-ui-border-left'));
+          assertEquals(
+              '0px', rootStyle.getPropertyValue('--debug-ui-border-top'));
+          assertEquals(
+              `${vw - 51 + 1}px`,
+              rootStyle.getPropertyValue('--debug-ui-border-right'));
+          assertEquals(
+              `${vh - 48 + 1}px`,
+              rootStyle.getPropertyValue('--debug-ui-border-bottom'));
+
+          // Large visible rect (>= 72x72) switches to largeBorderRadius
+          // ('20px') and uses 0px inset on unclipped edges.
+          mockState.intersectionCallback(
+              [{
+                intersectionRect: new DOMRectReadOnly(0, 0, vw, vh),
+              } as IntersectionObserverEntry],
+              {} as IntersectionObserver);
+          assertEquals(
+              '20px', rootStyle.getPropertyValue('--debug-ui-border-radius'));
+          assertEquals(
+              '0px', rootStyle.getPropertyValue('--debug-ui-border-left'));
+          assertEquals(
+              '0px', rootStyle.getPropertyValue('--debug-ui-border-top'));
+          assertEquals(
+              '0px', rootStyle.getPropertyValue('--debug-ui-border-right'));
+          assertEquals(
+              '0px', rootStyle.getPropertyValue('--debug-ui-border-bottom'));
+
+          app.remove();
+          assertFalse(
+              document.documentElement.hasAttribute('debug-ui-borders'));
+          assertEquals(
+              '', rootStyle.getPropertyValue('--debug-ui-border-radius'));
+        } finally {
+          app?.remove();
+          loadTimeData.overrideValues({debugUiBordersEnabled: false});
+          window.IntersectionObserver = OriginalIntersectionObserver;
+        }
+      });
 });

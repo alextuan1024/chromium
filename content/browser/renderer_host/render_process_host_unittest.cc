@@ -12,6 +12,7 @@
 
 #include "base/command_line.h"
 #include "base/run_loop.h"
+#include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
@@ -27,6 +28,7 @@
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/site_isolation_policy.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_constants.h"
 #include "content/public/common/content_features.h"
@@ -157,6 +159,7 @@ TEST_F(RenderProcessHostUnitTest, RendererProcessLimitOverride) {
 class RenderProcessHostShardTest : public RenderProcessHostUnitTest {
  public:
   RenderProcessHostShardTest() {
+    SiteIsolationPolicy::DisableFlagCachingForTesting();
     feature_list_.InitAndDisableFeature(features::kDefaultSiteInstanceGroups);
     scoped_command_line_.GetProcessCommandLine()->AppendSwitch(
         switches::kDisableSiteIsolation);
@@ -389,8 +392,9 @@ TEST_F(RenderProcessHostUnitTest, ReuseCommittedSite) {
       TestRenderFrameHost::CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), unique_name, false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(),
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(),
       blink::FrameOwnerElementType::kIframe, ukm::kInvalidSourceId);
   TestRenderFrameHost* subframe =
       static_cast<TestRenderFrameHost*>(contents()
@@ -766,15 +770,12 @@ TEST_F(RenderProcessHostUnitTest, ReuseNavigationProcess) {
   // Remember the process id and cancel the navigation. Getting
   // RenderProcessHost with the kReusePendingOrCommittedSite policy should
   // no longer return the process of the speculative RenderFrameHost.
-  int speculative_process_host_id = contents()
-                                        ->GetSpeculativePrimaryMainFrame()
-                                        ->GetProcess()
-                                        ->GetDeprecatedID();
+  ChildProcessId speculative_process_host_id =
+      contents()->GetSpeculativePrimaryMainFrame()->GetProcess()->GetID();
   navigation->Fail(net::ERR_ABORTED);
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kUrl2);
-  EXPECT_NE(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_NE(speculative_process_host_id, site_instance->GetProcess()->GetID());
 }
 
 // Tests that RenderProcessHost reuse considers navigations correctly during
@@ -878,10 +879,8 @@ TEST_F(RenderProcessHostUnitTest,
   contents()->GetController().LoadURL(kUrl, Referrer(),
                                       ui::PAGE_TRANSITION_TYPED, std::string());
   main_test_rfh()->SimulateBeforeUnloadCompleted(true);
-  int speculative_process_host_id = contents()
-                                        ->GetSpeculativePrimaryMainFrame()
-                                        ->GetProcess()
-                                        ->GetDeprecatedID();
+  ChildProcessId speculative_process_host_id =
+      contents()->GetSpeculativePrimaryMainFrame()->GetProcess()->GetID();
   bool speculative_is_default_site_instance =
       contents()
           ->GetSpeculativePrimaryMainFrame()
@@ -889,8 +888,7 @@ TEST_F(RenderProcessHostUnitTest,
           ->IsDefaultSiteInstance();
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kUrl);
-  EXPECT_EQ(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_EQ(speculative_process_host_id, site_instance->GetProcess()->GetID());
 
   // Simulate a same-site redirect. Getting RenderProcessHost with the
   // kReusePendingOrCommittedSite policy should return the speculative
@@ -898,8 +896,7 @@ TEST_F(RenderProcessHostUnitTest,
   main_test_rfh()->SimulateRedirect(kRedirectUrl1);
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kUrl);
-  EXPECT_EQ(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_EQ(speculative_process_host_id, site_instance->GetProcess()->GetID());
 
   // Simulate a cross-site redirect. Getting a RenderProcessHost with the
   // kReusePendingOrCommittedSite policy should no longer return the
@@ -909,20 +906,19 @@ TEST_F(RenderProcessHostUnitTest,
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kUrl);
   EXPECT_NE(main_test_rfh()->GetProcess(), site_instance->GetProcess());
-  EXPECT_NE(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_NE(speculative_process_host_id, site_instance->GetProcess()->GetID());
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kRedirectUrl2);
   EXPECT_NE(main_test_rfh()->GetProcess(), site_instance->GetProcess());
   if (AreStrictSiteInstancesEnabled()) {
     EXPECT_NE(speculative_process_host_id,
-              site_instance->GetProcess()->GetDeprecatedID());
+              site_instance->GetProcess()->GetID());
   } else {
     EXPECT_TRUE(speculative_is_default_site_instance);
     // The process ID should be the same as the default SiteInstance because
     // kRedirectUrl1 and kRedirectUrl2 do not require a dedicated process.
     EXPECT_EQ(speculative_process_host_id,
-              site_instance->GetProcess()->GetDeprecatedID());
+              site_instance->GetProcess()->GetID());
   }
 
   // Once the navigation is ready to commit, Getting RenderProcessHost with the
@@ -930,19 +926,15 @@ TEST_F(RenderProcessHostUnitTest,
   // process for the final site, but not the initial one. The current process
   // shouldn't be returned either.
   main_test_rfh()->PrepareForCommit();
-  speculative_process_host_id = contents()
-                                    ->GetSpeculativePrimaryMainFrame()
-                                    ->GetProcess()
-                                    ->GetDeprecatedID();
+  speculative_process_host_id =
+      contents()->GetSpeculativePrimaryMainFrame()->GetProcess()->GetID();
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kUrl);
   EXPECT_NE(main_test_rfh()->GetProcess(), site_instance->GetProcess());
-  EXPECT_NE(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_NE(speculative_process_host_id, site_instance->GetProcess()->GetID());
   site_instance = SiteInstanceImpl::CreateReusableInstanceForTesting(
       browser_context(), kRedirectUrl2);
-  EXPECT_EQ(speculative_process_host_id,
-            site_instance->GetProcess()->GetDeprecatedID());
+  EXPECT_EQ(speculative_process_host_id, site_instance->GetProcess()->GetID());
 }
 
 // Tests that RenderProcessHost reuse works correctly even if the site URL of a
@@ -1283,8 +1275,7 @@ TEST_F(RenderProcessHostUnitTest, HasWarmLockedProcessAvoidPrewarmContention) {
   // 2. Committed site tracker: when
   // kPreferWarmRendererProcessAvoidPrewarmContention is enabled, the process
   // must also be ready (IsReady() == true) and have no loading frames.
-  const GlobalRenderFrameHostId kDummyFrameRoutingId(
-      prerender_host.GetDeprecatedID(), 1);
+  const GlobalRenderFrameHostId kDummyFrameRoutingId(prerender_host.GetID(), 1);
   prerender_host.RegisterRenderFrameHost(kDummyFrameRoutingId,
                                          /*is_outermost_main_frame=*/true);
   RenderProcessHostImpl::AddFrameWithSite(browser_context(), &prerender_host,
@@ -1312,16 +1303,48 @@ TEST_F(RenderProcessHostUnitTest, HasWarmLockedProcessAvoidPrewarmContention) {
     EXPECT_FALSE(RenderProcessHostImpl::HasWarmLockedProcess(
         browser_context(), isolation_context, site_info,
         ProcessReusePolicy::kReusePrerenderingProcessForMainFrame));
+    EXPECT_FALSE(RenderProcessHostImpl::IsReusableWarmLockedProcess(
+        &prerender_host, isolation_context, site_info,
+        ProcessReusePolicy::kReusePrerenderingProcessForMainFrame));
 
     prerender_host.set_has_loading_frames(false);
     EXPECT_TRUE(RenderProcessHostImpl::HasWarmLockedProcess(
         browser_context(), isolation_context, site_info,
         ProcessReusePolicy::kReusePrerenderingProcessForMainFrame));
+    EXPECT_TRUE(RenderProcessHostImpl::IsReusableWarmLockedProcess(
+        &prerender_host, isolation_context, site_info,
+        ProcessReusePolicy::kReusePrerenderingProcessForMainFrame));
   }
   RenderProcessHostImpl::RemoveFrameWithSite(browser_context(), &prerender_host,
                                              site_info);
+  EXPECT_FALSE(RenderProcessHostImpl::IsReusableWarmLockedProcess(
+      &prerender_host, isolation_context, site_info,
+      ProcessReusePolicy::kReusePrerenderingProcessForMainFrame));
   prerender_host.UnregisterRenderFrameHost(kDummyFrameRoutingId,
                                            /*is_outermost_main_frame=*/true);
+}
+
+// Regression test for https://crbug.com/589891956: verify that if a task posted
+// via `PostTaskWhenProcessIsReady()` synchronously triggers `Cleanup()` (which
+// dispatches `RenderProcessHostDestroyed()`), the
+// `RenderProcessHostIsReadyObserver` does not double-delete itself when
+// `CallTask()` returns.
+TEST_F(RenderProcessHostUnitTest, PostTaskWhenProcessIsReadyCleanupDuringTask) {
+  MockRenderProcessHost host(browser_context());
+  host.Init();
+  EXPECT_FALSE(host.IsReady());
+
+  bool task_ran = false;
+  base::RunLoop run_loop;
+  host.PostTaskWhenProcessIsReady(base::BindLambdaForTesting([&]() {
+    task_ran = true;
+    host.Cleanup();
+    run_loop.Quit();
+  }));
+
+  host.SimulateReady();
+  run_loop.Run();
+  EXPECT_TRUE(task_ran);
 }
 
 class SpareRenderProcessHostUnitTest : public RenderViewHostImplTestHarness {
@@ -1429,13 +1452,13 @@ TEST_F(SpareRenderProcessHostUnitTest, TestRendererNotTaken) {
   EXPECT_EQ(old_spare, rph_factory_.GetProcesses()->at(0).get());
   // Remember the ID of the spare, so as to not compare a pointer of a deleted
   // RenderProcessHost at the end of the test.
-  int old_spare_id = old_spare->GetDeprecatedID();
+  ChildProcessId old_spare_id = old_spare->GetID();
 
   const GURL kUrl1("http://foo.com");
   base::HistogramTester histograms;
   SetContents(CreateTestWebContents());
   NavigateAndCommit(kUrl1);
-  EXPECT_NE(old_spare_id, main_test_rfh()->GetProcess()->GetDeprecatedID());
+  EXPECT_NE(old_spare_id, main_test_rfh()->GetProcess()->GetID());
   ExpectSpareProcessMaybeTakeActionBucket(
       histograms, SpareProcessMaybeTakeAction::kMismatchedBrowserContext);
 
@@ -1450,7 +1473,7 @@ TEST_F(SpareRenderProcessHostUnitTest, TestRendererNotTaken) {
     EXPECT_EQ(2U, rph_factory_.GetProcesses()->size());
     ASSERT_EQ(1U, spare_manager.GetSpares().size());
     RenderProcessHost* new_spare = spare_manager.GetSpares()[0];
-    ASSERT_NE(old_spare_id, new_spare->GetDeprecatedID());
+    ASSERT_NE(old_spare_id, new_spare->GetID());
     EXPECT_EQ(GetBrowserContext(), new_spare->GetBrowserContext());
   } else {
     EXPECT_EQ(1U, rph_factory_.GetProcesses()->size());
@@ -1646,6 +1669,168 @@ TEST_F(SpareRenderProcessHostUnitTest, AtProcessLimit) {
   EXPECT_TRUE(spare_manager.GetSpares().empty());
   EXPECT_NE(contents1->GetPrimaryMainFrame()->GetProcess(),
             contents2->GetPrimaryMainFrame()->GetProcess());
+}
+
+class PerShardLimitBrowserClient : public ContentBrowserClient {
+ public:
+  size_t GetMaxRendererProcessCountPerShardOverride(
+      BrowserContext* browser_context) override {
+    return limit_;
+  }
+
+  void set_limit(size_t limit) { limit_ = limit; }
+
+ private:
+  size_t limit_ = 1;
+};
+
+// Tests for a per-shard renderer process limit. These tests put the
+// isolated.com and isolated2.com sites in the embedder shard. All other sites
+// are in the default shard.
+class SpareRenderProcessHostShardUnitTest
+    : public SpareRenderProcessHostUnitTest {
+ public:
+  SpareRenderProcessHostShardUnitTest() {
+    feature_list_.InitAndDisableFeature(features::kDefaultSiteInstanceGroups);
+    // Make sure that the switches below take effect even if an earlier test in
+    // this process has already read them.
+    SiteIsolationPolicy::DisableFlagCachingForTesting();
+    scoped_command_line_.GetProcessCommandLine()->AppendSwitch(
+        switches::kDisableSiteIsolation);
+    scoped_command_line_.GetProcessCommandLine()->RemoveSwitch(
+        switches::kSitePerProcess);
+  }
+
+  void SetUp() override {
+    SpareRenderProcessHostUnitTest::SetUp();
+    browser_context()->SetSitesForEmbedderShard({
+        net::SchemefulSite(GURL("http://isolated.com")),
+        net::SchemefulSite(GURL("http://isolated2.com")),
+    });
+    ASSERT_FALSE(ShouldUseDefaultSiteInstanceGroup());
+    ASSERT_FALSE(SiteIsolationPolicy::UseDedicatedProcessesForAllSites());
+    browser_client_setting_.emplace(&browser_client_);
+  }
+
+  void TearDown() override {
+    browser_client_setting_.reset();
+    SpareRenderProcessHostUnitTest::TearDown();
+  }
+
+  scoped_refptr<SiteInstanceImpl> CreateForUrl(BrowserContext* context,
+                                               const GURL& url) {
+    return SiteInstanceImpl::CreateForTesting(context, url);
+  }
+
+ protected:
+  PerShardLimitBrowserClient browser_client_;
+
+ private:
+  std::optional<ScopedContentBrowserClientSetting> browser_client_setting_;
+  base::test::ScopedFeatureList feature_list_;
+  base::test::ScopedCommandLine scoped_command_line_;
+};
+
+// Tests that a spare can be created while a shard is below the limit, and that
+// a shard at the limit reuses its process instead of taking that spare.
+TEST_F(SpareRenderProcessHostShardUnitTest, WarmupSpareForShardBelowLimit) {
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+
+  scoped_refptr<SiteInstanceImpl> isolated_si =
+      CreateForUrl(browser_context(), GURL("http://isolated.com"));
+  RenderProcessHost* isolated_host =
+      isolated_si->GetOrCreateProcessForTesting();
+  RenderProcessHost* spare = spare_manager.WarmupSpare(browser_context());
+  ASSERT_TRUE(spare);
+
+  scoped_refptr<SiteInstanceImpl> isolated_si2 =
+      CreateForUrl(browser_context(), GURL("http://isolated2.com"));
+  EXPECT_EQ(isolated_host, isolated_si2->GetOrCreateProcessForTesting());
+  EXPECT_THAT(spare_manager.GetSpares(), testing::ElementsAre(spare));
+
+  scoped_refptr<SiteInstanceImpl> default_si =
+      CreateForUrl(browser_context(), GURL("http://unisolated.com"));
+  EXPECT_EQ(spare, default_si->GetOrCreateProcessForTesting());
+
+  // Both shards are at the limit now.
+  EXPECT_FALSE(spare_manager.WarmupSpare(browser_context()));
+}
+
+// Tests that a BrowserContext without shards is limited as a single shard, and
+// that the limit applies to each BrowserContext separately.
+TEST_F(SpareRenderProcessHostShardUnitTest, LimitWithoutShards) {
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+  TestBrowserContext unsharded_context;
+
+  scoped_refptr<SiteInstanceImpl> si1 =
+      CreateForUrl(&unsharded_context, GURL("http://a.com"));
+  RenderProcessHost* host = si1->GetOrCreateProcessForTesting();
+  EXPECT_FALSE(spare_manager.WarmupSpare(&unsharded_context));
+  scoped_refptr<SiteInstanceImpl> si2 =
+      CreateForUrl(&unsharded_context, GURL("http://b.com"));
+  EXPECT_EQ(host, si2->GetOrCreateProcessForTesting());
+
+  EXPECT_TRUE(spare_manager.WarmupSpare(browser_context()));
+
+  // Release the process of `unsharded_context` before the context is destroyed.
+  si2.reset();
+  si1.reset();
+  host->Cleanup();
+  PruneDeadRenderProcessHosts();
+}
+
+// Tests that no spare is created while an unused process exists, and that
+// several processes in one shard don't use up the slot of the other shard.
+TEST_F(SpareRenderProcessHostShardUnitTest, WarmupSpareWithUnusedProcess) {
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+
+  std::unique_ptr<WebContents> contents1 = CreateTestWebContents();
+  ASSERT_TRUE(contents1->GetPrimaryMainFrame()->GetProcess()->IsUnused());
+  EXPECT_FALSE(spare_manager.WarmupSpare(browser_context()));
+
+  static_cast<TestWebContents*>(contents1.get())
+      ->NavigateAndCommit(GURL("http://isolated.com"));
+  std::unique_ptr<WebContents> contents2 = CreateTestWebContents();
+  static_cast<TestWebContents*>(contents2.get())
+      ->NavigateAndCommit(GURL("http://isolated2.com"));
+  ASSERT_NE(contents1->GetPrimaryMainFrame()->GetProcess(),
+            contents2->GetPrimaryMainFrame()->GetProcess());
+  EXPECT_TRUE(spare_manager.WarmupSpare(browser_context()));
+}
+
+TEST_F(SpareRenderProcessHostShardUnitTest, LimitGreaterThanOne) {
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+  browser_client_.set_limit(2);
+
+  scoped_refptr<SiteInstanceImpl> si1 =
+      CreateForUrl(browser_context(), GURL("http://isolated.com"));
+  RenderProcessHost* host1 = si1->GetOrCreateProcessForTesting();
+
+  // The embedder shard is below the limit, so it takes the spare.
+  RenderProcessHost* spare = spare_manager.WarmupSpare(browser_context());
+  ASSERT_TRUE(spare);
+  scoped_refptr<SiteInstanceImpl> si2 =
+      CreateForUrl(browser_context(), GURL("http://isolated2.com"));
+  EXPECT_EQ(spare, si2->GetOrCreateProcessForTesting());
+
+  // The embedder shard is at the limit now, so it reuses one of its processes.
+  scoped_refptr<SiteInstanceImpl> si3 =
+      CreateForUrl(browser_context(), GURL("http://isolated.com"));
+  EXPECT_THAT(si3->GetOrCreateProcessForTesting(),
+              testing::AnyOf(host1, spare));
+}
+
+// Tests that an explicit global limit takes precedence over the per-shard
+// limit.
+TEST_F(SpareRenderProcessHostShardUnitTest, GlobalLimitOverride) {
+  RenderProcessHost::SetMaxRendererProcessCount(2);
+
+  scoped_refptr<SiteInstanceImpl> si1 =
+      CreateForUrl(browser_context(), GURL("http://a.com"));
+  scoped_refptr<SiteInstanceImpl> si2 =
+      CreateForUrl(browser_context(), GURL("http://b.com"));
+  EXPECT_NE(si1->GetOrCreateProcessForTesting(),
+            si2->GetOrCreateProcessForTesting());
 }
 
 }  // namespace content

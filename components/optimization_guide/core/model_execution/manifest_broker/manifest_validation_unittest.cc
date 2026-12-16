@@ -72,6 +72,12 @@ class ManifestValidatorTest : public testing::Test {
  public:
   ManifestValidatorTest() = default;
 
+  void SetUp() override {
+    if (!features::IsOnDeviceExecutionEnabled()) {
+      GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+    }
+  }
+
   std::optional<OnDeviceModelValidationResult> GetValidationResult() {
     const auto& dict = fake_.local_state().GetDict(
         model_execution::prefs::localstate::kOnDeviceModelValidationResult);
@@ -257,6 +263,24 @@ TEST_F(ManifestValidatorTest, ModelValidationDelayed) {
   task_environment_.FastForwardBy(base::Seconds(9));
   EXPECT_EQ(GetValidationResult(), std::nullopt);
 
+  task_environment_.FastForwardUntilNoTasksRemain();
+  EXPECT_EQ(GetValidationResult(), OnDeviceModelValidationResult::kSuccess);
+}
+
+// Validation should stay pending if disk space is insufficient at startup and
+// run once disk space recovers and the model installs.
+TEST_F(ManifestValidatorTest, ModelValidationRunsAfterDiskSpaceRecovers) {
+  BuildValidationScenario(fake_.component_state(), {});
+  fake_.component_state().SetFreeDiskSpace(base::GiB(15));
+  fake_.settings().set_execute_result({"matching output"});
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(GetValidationResult(), std::nullopt);
+
+  fake_.component_state().SetFreeDiskSpace(base::GiB(25));
+  task_environment_.FastForwardBy(base::Seconds(11));
+  fake_.client().RequestAssetsFor("test");
   task_environment_.FastForwardUntilNoTasksRemain();
   EXPECT_EQ(GetValidationResult(), OnDeviceModelValidationResult::kSuccess);
 }

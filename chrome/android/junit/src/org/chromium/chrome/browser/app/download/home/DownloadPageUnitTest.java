@@ -10,6 +10,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -28,7 +29,9 @@ import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 
+import org.chromium.base.ServiceLoaderUtil;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.supplier.ObservableSuppliers;
@@ -37,6 +40,7 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.download.DownloadStartupUtils;
+import org.chromium.chrome.browser.download.home.DownloadHelpPageLauncher;
 import org.chromium.chrome.browser.download.items.OfflineContentAggregatorFactory;
 import org.chromium.chrome.browser.download.items.OfflineContentAggregatorFactoryJni;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
@@ -62,7 +66,8 @@ import java.util.concurrent.atomic.AtomicReference;
 @EnableFeatures({ChromeFeatureList.SHOW_BLOCKED_SENSITIVE_DOWNLOAD})
 public class DownloadPageUnitTest {
 
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     @Rule
     public ActivityScenarioRule<TestActivity> mActivityScenarios =
@@ -100,6 +105,7 @@ public class DownloadPageUnitTest {
         when(mNativePageHost.getContext()).thenReturn(mActivity);
         when(mNativePageHost.createDefaultMarginAdapter(any())).thenReturn(mMarginAdapter);
         when(mProfile.getOtrProfileId()).thenReturn(mOtrProfileId);
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
         TrackerFactory.setTrackerForTests(mTracker);
         FaviconHelperJni.setInstanceForTesting(mFaviconHelperJni);
         when(mFaviconHelperJni.init()).thenReturn(1L); // Can't be 0 otherwise assertion fails.
@@ -166,5 +172,25 @@ public class DownloadPageUnitTest {
         ThreadUtils.runOnUiThreadBlocking(() -> decorView.removeView(downloadPageView));
 
         verify(mMockBackPressManager).removeHandler(mHandlerCaptor.getValue());
+    }
+
+    @Test
+    public void testCreate_UsesDownloadHelpPageLauncherFactory() {
+        DownloadHelpPageLauncher.Factory factory = mock(DownloadHelpPageLauncher.Factory.class);
+        DownloadHelpPageLauncher launcher = mock(DownloadHelpPageLauncher.class);
+        when(factory.create(mProfile)).thenReturn(launcher);
+        ServiceLoaderUtil.setInstanceForTesting(DownloadHelpPageLauncher.Factory.class, factory);
+
+        DownloadPage page =
+                new DownloadPage(
+                        mActivity,
+                        mSnackbarManager,
+                        mModalDialogManager,
+                        mProfile,
+                        mNativePageHost,
+                        mMockBackPressManager);
+
+        verify(factory).create(mProfile);
+        page.destroy();
     }
 }

@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/feature_list.h"
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/rtl.h"
 #include "base/notreached.h"
@@ -43,6 +44,7 @@
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/button.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/controls/editable_combobox/editable_combobox.h"
@@ -328,11 +330,9 @@ PasswordSaveUpdateView::PasswordSaveUpdateView(
                             0));
 
     const auto titles = GetCredentialLabelsForAccountChooser(password_form);
-    AddChildView(
-        std::make_unique<CredentialsItemView>(
-            views::Button::PressedCallback(), titles.first, titles.second,
-            &password_form, GetURLLoaderForMainFrame(web_contents).get(),
-            web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin()))
+    AddChildView(std::make_unique<CredentialsItemView>(
+                     views::Button::PressedCallback(), titles.first,
+                     titles.second, &password_form))
         ->SetEnabled(false);
   } else {
     std::unique_ptr<views::EditableCombobox> username_dropdown =
@@ -498,16 +498,8 @@ bool PasswordSaveUpdateView::IsSaveBubbleDropdownExperimentEnabled() const {
              features::kPasswordSaveUpdateDropdownMenuExperiment);
 }
 
-bool PasswordSaveUpdateView::IsErrorResolutionEnabled() const {
-  return base::FeatureList::IsEnabled(
-      password_manager::features::kPasswordSaveInContextErrorResolution);
-}
-
 std::optional<PasswordSaveUpdateView::ErrorResolutionUiStrings>
 PasswordSaveUpdateView::GetErrorResolutionUiStrings() const {
-  if (!IsErrorResolutionEnabled()) {
-    return std::nullopt;
-  }
   const std::optional<password_manager::ActionableError> error =
       controller_.GetRecoverableErrorBlockingSaving();
   if (!error.has_value()) {
@@ -515,6 +507,16 @@ PasswordSaveUpdateView::GetErrorResolutionUiStrings() const {
   }
   switch (*error) {
     case password_manager::ActionableError::kTrustedVaultKeyNeeded:
+    case password_manager::ActionableError::kNeedsPassphrase: {
+      const base::Feature& required_feature =
+          *error == password_manager::ActionableError::kTrustedVaultKeyNeeded
+              ? password_manager::features::
+                    kPasswordSaveInContextErrorResolution
+              : password_manager::features::
+                    kPasswordSaveInContextPassphraseErrorResolution;
+      if (!base::FeatureList::IsEnabled(required_feature)) {
+        return std::nullopt;
+      }
       return ErrorResolutionUiStrings{
           .subtitle_message_id =
               IDS_PASSWORD_BUBBLES_SUBTITLE_TRUSTED_VAULT_ERROR,
@@ -523,12 +525,12 @@ PasswordSaveUpdateView::GetErrorResolutionUiStrings() const {
           .footer_link_message_id =
               IDS_PASSWORD_BUBBLES_PASSWORD_MANAGER_LINK_TEXT_SYNCED_TO_ACCOUNT,
       };
+    }
     case password_manager::ActionableError::kNoError:
     case password_manager::ActionableError::kInactionable:
     case password_manager::ActionableError::kInactionableTemporaryError:
     case password_manager::ActionableError::kSignInNeeded:
     case password_manager::ActionableError::kKeychainError:
-    case password_manager::ActionableError::kNeedsPassphrase:
       return std::nullopt;
   }
 }
@@ -564,7 +566,7 @@ bool PasswordSaveUpdateView::CloseOrReplaceWithPromo() {
   RemoveAllChildViews();
   SetShowIcon(false);
   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
-  GetBubbleFrameView()->SetFootnoteView(nullptr);
+  SetFootnoteView(nullptr);
   // SetExtraView is not designed to be called multiple times, so hide the
   // extra button if it exists. Note that we're intentionally keeping the width
   // of the previous dialog, even if it's the wider 3-button width.
@@ -822,7 +824,7 @@ void PasswordSaveUpdateView::OnContentChanged() {
 
 void PasswordSaveUpdateView::UpdateFootnote() {
   CHECK(GetBubbleFrameView(), base::NotFatalUntil::M162);
-  GetBubbleFrameView()->SetFootnoteView(CreateFooterView());
+  SetFootnoteView(CreateFooterView());
 }
 
 void PasswordSaveUpdateView::TogglePasswordRevealed() {

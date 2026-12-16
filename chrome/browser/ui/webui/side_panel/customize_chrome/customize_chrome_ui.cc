@@ -7,10 +7,12 @@
 #include <string>
 #include <utility>
 
+#include "base/feature_list.h"
+#include "base/functional/bind.h"
 #include "base/rand_util.h"
-#include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
 #include "chrome/browser/bad_message.h"
 #include "chrome/browser/image_fetcher/image_decoder_impl.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widget_platform_page_handler.h"
 #include "chrome/browser/new_tab_page/new_tab_page_util.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/search/background/ntp_custom_background_service_factory.h"
@@ -19,7 +21,6 @@
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/webui/cr_components/customize_color_scheme_mode/customize_color_scheme_mode_handler.h"
 #include "chrome/browser/ui/webui/cr_components/theme_color_picker/theme_color_picker_handler.h"
-#include "chrome/browser/ui/webui/new_tab_page/composebox/variations/composebox_fieldtrial.h"
 #include "chrome/browser/ui/webui/sanitized_image/sanitized_image_source.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_page_handler.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_section.h"
@@ -32,7 +33,6 @@
 #include "chrome/grit/side_panel_shared_resources.h"
 #include "chrome/grit/side_panel_shared_resources_map.h"
 #include "components/ntp_tiles/features.h"
-#include "components/omnibox/browser/aim_eligibility_service.h"
 #include "components/search/ntp_features.h"
 #include "components/strings/grit/components_strings.h"
 #include "content/public/browser/render_frame_host.h"
@@ -46,10 +46,16 @@
 #include "ui/webui/color_change_listener/color_change_handler.h"
 #include "ui/webui/tracked_element/tracked_element_handler_document_singleton.h"
 #include "ui/webui/webui_util.h"
-#if !BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_ANDROID)
+#include <optional>
+
+#include "third_party/skia/include/core/SkColor.h"
+#include "ui/native_theme/native_theme.h"
+#else
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
 #include "chrome/browser/ui/views/side_panel/customize_chrome/customize_chrome_utils.h"
-#include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.h"
+#include "chrome/browser/ui/webui/customize_toolbar/customize_toolbar_handler.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/wallpaper_search/wallpaper_search_handler.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/wallpaper_search/wallpaper_search_string_map.h"
 #include "chrome/browser/ui/webui/theme_handler.h"
@@ -115,7 +121,7 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
       {"cardsHeader", IDS_NTP_CUSTOMIZE_MENU_MODULES_LABEL},
       {"categoriesHeader", IDS_NTP_CUSTOMIZE_THEMES_HEADER},
       {"footerHeader", IDS_NTP_CUSTOMIZE_FOOTER_HEADER},
-      {"toolsHeader", IDS_NTP_CUSTOMIZE_TOOLS_HEADER},
+      {"presetsHeader", IDS_NTP_CUSTOMIZE_MENU_PRESETS_LABEL},
       {"shortcutsHeader", IDS_NTP_CUSTOMIZE_MENU_SHORTCUTS_LABEL},
       {"toolbarHeader", IDS_NTP_CUSTOMIZE_MENU_TOOLBAR_LABEL},
       {"extensionsHeader", IDS_NTP_CUSTOMIZE_MENU_EXTENSIONS_LABEL},
@@ -151,8 +157,6 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
       {"managedBySearchEngine", IDS_NTP_MANAGED_BY_SEARCH_ENGINE},
       {"newTabPageManagedByA11yLabel",
        IDS_NTP_CUSTOMIZE_CHROME_MANAGED_NEW_TAB_PAGE_ACCESSIBILITY},
-      // Tools strings.
-      {"showChipsToggleTitle", IDS_NTP_CUSTOMIZE_SHOW_SUGGESTIONS_CHIPS_LABEL},
       // Shortcut strings.
       {"topSites", IDS_NTP_CUSTOMIZE_MOST_VISITED_LABEL},
       {"myShortcuts", IDS_NTP_CUSTOMIZE_MY_SHORTCUTS_LABEL},
@@ -168,9 +172,11 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
        IDS_NTP_CUSTOMIZE_SHOW_PERSONAL_SHORTCUTS_DESC},
       // Card strings.
       {"showCardsToggleTitle", IDS_NTP_CUSTOMIZE_SHOW_CARDS_LABEL},
+      {"showCardsToggleDescription", IDS_NTP_CUSTOMIZE_SHOW_CARDS_DESC},
       // Footer strings.
       {"showFooterToggleTitle", IDS_NTP_CUSTOMIZE_SHOW_FOOTER_LABEL},
-      // Required by <managed-dialog>.
+      // Required by <managed-dialog>. "close" is also the label of the close
+      // button in the side panel header.
       {"controlledSettingPolicy", IDS_CONTROLLED_SETTING_POLICY},
       {"close", IDS_NTP_CLOSE},
       {"ok", IDS_OK},
@@ -282,27 +288,36 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
       "modulesEnabled",
       ntp::HasModulesEnabled(module_id_details_,
                              IdentityManagerFactory::GetForProfile(profile_)));
+  source->AddBoolean("widgetPlatformEnabled",
+                     ntp::IsWidgetPlatformEnabled(profile_->GetPrefs()));
 
-  source->AddBoolean("showDeviceThemeToggle",
 #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)
-                     true);
+  bool show_device_theme_toggle = true;
+#elif BUILDFLAG(IS_ANDROID)
+  std::optional<SkColor> os_user_color =
+      ui::NativeTheme::GetInstanceForNativeUi()->user_color();
+  bool show_device_theme_toggle =
+      os_user_color.has_value() && *os_user_color != SK_ColorTRANSPARENT;
 #else
-                     false);
+  bool show_device_theme_toggle = false;
 #endif
+  source->AddBoolean("showDeviceThemeToggle", show_device_theme_toggle);
 
   source->AddBoolean(
       "extensionsCardEnabled",
       base::FeatureList::IsEnabled(
           ntp_features::kCustomizeChromeSidePanelExtensionsCard));
 
-  bool ntp_next_features_enabled =
-      ntp_realbox::IsNtpRealboxNextEnabled(profile_) &&
-      base::FeatureList::IsEnabled(ntp_features::kNtpNextFeatures);
-  source->AddBoolean("ntpNextFeaturesEnabled", ntp_next_features_enabled);
-  source->AddBoolean("ntpNextDisablementEnabled",
-                     ntp_features::kNtpNextDisablementParam.Get());
+  // Inserted into <html> in customize_chrome.html as a boolean attribute.
+  source->AddString(
+      "customizeChromeRefresh",
+      base::FeatureList::IsEnabled(ntp_features::kCustomizeChromeRefresh)
+          ? "customize-chrome-refresh"
+          : "");
+
   source->AddBoolean("wallpaperSearchEnabled", wallpaper_search_enabled);
   source->AddBoolean("toolbarCustomizationEnabled", !BUILDFLAG(IS_ANDROID));
+  source->AddBoolean("sidePanelHeaderEnabled", IsSidePanelHeaderEnabled());
   // Chrome Web Store themes are extension themes, which aren't supported on
   // Android.
   source->AddBoolean("chromeWebStoreThemesEnabled", !BUILDFLAG(IS_ANDROID));
@@ -319,33 +334,6 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
   source->AddBoolean("imageErrorDetectionEnabled",
                      base::FeatureList::IsEnabled(
                          ntp_features::kNtpBackgroundImageErrorDetection));
-
-  const auto* aim_eligibility_service =
-      AimEligibilityServiceFactory::GetForProfile(profile_);
-  int num_tools_eligible = 0;
-  if (aim_eligibility_service) {
-    if (aim_eligibility_service->IsDeepSearchEligible()) {
-      num_tools_eligible++;
-    }
-    if (aim_eligibility_service->IsCreateImagesEligible()) {
-      num_tools_eligible++;
-      if (base::FeatureList::IsEnabled(ntp_features::kNtpStarterChip)) {
-        num_tools_eligible++;
-      }
-    }
-    if (base::FeatureList::IsEnabled(ntp_features::kNtpNextCanvasChip) &&
-        aim_eligibility_service->IsCanvasEligible()) {
-      num_tools_eligible++;
-    }
-  }
-  bool action_chips_eligible =
-      (base::FeatureList::IsEnabled(ntp_features::kNtpScaledActionChips) ||
-       base::FeatureList::IsEnabled(ntp_features::kNtpScaledActionChipsSmall))
-          ? ntp_next_features_enabled
-          : (aim_eligibility_service &&
-             aim_eligibility_service->IsAimEligible() &&
-             num_tools_eligible >= 2);
-  source->AddBoolean("aimPolicyEnabled", action_chips_eligible);
 
   source->AddBoolean("footerEnabled",
                      base::FeatureList::IsEnabled(ntp_features::kNtpFooter));
@@ -376,6 +364,15 @@ CustomizeChromeUI::CustomizeChromeUI(content::WebUI* web_ui)
 }
 
 CustomizeChromeUI::~CustomizeChromeUI() = default;
+
+// static
+bool CustomizeChromeUI::IsSidePanelHeaderEnabled() {
+#if BUILDFLAG(IS_ANDROID)
+  return base::FeatureList::IsEnabled(ntp_features::kCustomizeChromeRefresh);
+#else
+  return false;
+#endif
+}
 
 void CustomizeChromeUI::ScrollToSection(CustomizeChromeSection section) {
   if (customize_chrome_page_handler_) {
@@ -459,6 +456,18 @@ void CustomizeChromeUI::BindInterface(
       std::move(pending_receiver));
 }
 
+void CustomizeChromeUI::BindInterface(
+    mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandlerFactory>
+        pending_receiver) {
+  if (!ntp::IsWidgetPlatformEnabled(profile_->GetPrefs())) {
+    return;
+  }
+  if (widget_platform_page_factory_receiver_.is_bound()) {
+    widget_platform_page_factory_receiver_.reset();
+  }
+  widget_platform_page_factory_receiver_.Bind(std::move(pending_receiver));
+}
+
 #if !BUILDFLAG(IS_ANDROID)
 void CustomizeChromeUI::BindInterface(
     mojo::PendingReceiver<
@@ -526,6 +535,24 @@ void CustomizeChromeUI::CreateThemeColorPickerHandler(
       web_contents_);
 }
 
+void CustomizeChromeUI::CreatePageHandler(
+    mojo::PendingRemote<ntp::widget_platform::mojom::Page> pending_page,
+    mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandler>
+        pending_page_handler) {
+  // Opening Customize Chrome should not end an open NTP's final preview
+  // impression at the cap.
+  widget_platform_page_handler_ = std::make_unique<WidgetPlatformPageHandler>(
+      std::move(pending_page_handler), std::move(pending_page),
+      profile_->GetPrefs(), module_id_details_,
+      base::BindRepeating(
+          [](Profile* profile) {
+            return ntp::MakeLegacyModuleIds(ntp::IsManagedProfile(profile),
+                                            profile);
+          },
+          base::Unretained(profile_)),
+      /*end_preview_at_impression_cap=*/false);
+}
+
 #if !BUILDFLAG(IS_ANDROID)
 void CustomizeChromeUI::CreateWallpaperSearchHandler(
     mojo::PendingRemote<
@@ -541,7 +568,9 @@ void CustomizeChromeUI::CreateWallpaperSearchHandler(
   wallpaper_search_handler_ = std::make_unique<WallpaperSearchHandler>(
       std::move(handler), std::move(client), profile_, image_decoder_.get(),
       wallpaper_search_background_manager_.get(), id_,
-      wallpaper_search_string_map_.get());
+      wallpaper_search_string_map_.get(),
+      base::BindRepeating(&customize_chrome::NotifyCustomizationApplied,
+                          base::Unretained(web_contents_)));
 }
 
 void CustomizeChromeUI::CreateCustomizeToolbarHandler(

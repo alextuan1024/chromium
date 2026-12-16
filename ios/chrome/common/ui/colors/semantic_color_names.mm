@@ -13,7 +13,6 @@ NSString* const kAimComposeboxInputPlateBackgroundColor =
     @"aim_composebox_input_plate_background_color";
 NSString* const kAimComposeboxInputPlatePlaceholderColor =
     @"aim_composebox_input_plate_placeholder_color";
-NSString* const kAppBarColor = @"app_bar";
 NSString* const kAppBarIncognitoColor = @"app_bar_incognito";
 NSString* const kBackgroundColor = @"background_color";
 NSString* const kCloseButtonColor = @"close_button_color";
@@ -46,7 +45,6 @@ NSString* const kScrimBackgroundColor = @"scrim_background_color";
 NSString* const kDarkerScrimBackgroundColor = @"darker_scrim_background_color";
 NSString* const kSecondaryBackgroundColor = @"secondary_background_color";
 NSString* const kSeparatorColor = @"separator_color";
-NSString* const kBWGSeparatorColor = @"bwg_separator_color";
 NSString* const kSolidButtonTextColor = @"solid_button_text_color";
 NSString* const kTableViewRowHighlightColor = @"table_view_row_highlight_color";
 NSString* const kTertiaryBackgroundColor = @"tertiary_background_color";

@@ -33,6 +33,7 @@
 #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 #include "chrome/browser/ui/browser_init_state.h"
 #include "chrome/browser/ui/browser_window.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/sessions/session_tab_group_utils.h"
@@ -308,8 +309,10 @@ void SessionServiceBase::TabInserted(WebContents* contents) {
   sessions::SessionTabHelper* session_tab_helper =
       sessions::SessionTabHelper::FromWebContents(contents);
   if (!ShouldTrackChangesToWindow(session_tab_helper->window_id())) {
+    RecordUntrackedWindowChange(session_tab_helper->window_id());
     return;
   }
+  RecordTrackedWindowChange(session_tab_helper->window_id());
   if (windows_empty_at_last_rebuild_.erase(session_tab_helper->window_id())) {
     base::UmaHistogramBoolean(
         "Session.Counterfactual.EmptyWindowTabWouldHaveBeenLost", true);
@@ -373,8 +376,10 @@ void SessionServiceBase::TabRestored(WebContents* tab, bool pinned) {
 void SessionServiceBase::SetSelectedTabInWindow(SessionID window_id,
                                                 int index) {
   if (!ShouldTrackChangesToWindow(window_id)) {
+    RecordUntrackedWindowChange(window_id);
     return;
   }
+  RecordTrackedWindowChange(window_id);
 
   auto it = last_selected_tab_in_window_.find(window_id);
   if (it != last_selected_tab_in_window_.end() && it->second == index) {
@@ -410,9 +415,24 @@ void SessionServiceBase::SetLastActiveTime(SessionID window_id,
 }
 
 void SessionServiceBase::GetLastSession(LastSessionCallback callback) {
+  GetLastSessionWithDetails(base::BindOnce(
+      [](LastSessionCallback callback,
+         std::vector<std::unique_ptr<sessions::SessionWindow>> valid_windows,
+         SessionID active_window_id, sessions::CommandStorageReadStatus status,
+         sessions::SessionReplayResult replay_result,
+         std::optional<sessions::SessionCommand::id_type>
+             corrupted_command_id) {
+        std::move(callback).Run(std::move(valid_windows), active_window_id,
+                                status, replay_result);
+      },
+      std::move(callback)));
+}
+
+void SessionServiceBase::GetLastSessionWithDetails(
+    LastSessionDetailsCallback callback) {
   // OnGotSessionCommands maps the SessionCommands to browser state, then run
   // the callback.
-  return command_storage_manager_->GetLastSessionCommands(
+  command_storage_manager_->GetLastSessionCommands(
       base::BindOnce(&SessionServiceBase::OnGotSessionCommands,
                      weak_factory_.GetWeakPtr(), std::move(callback)));
 }
@@ -460,16 +480,6 @@ void SessionServiceBase::OnErrorWritingSessionCommands() {
   RebuildCommandsIfRequired();
 }
 
-void SessionServiceBase::SetTabUserAgentOverride(
-    SessionID window_id,
-    SessionID tab_id,
-    const sessions::SerializedUserAgentOverride& user_agent_override) {
-  // This is overridden by session_service implementation.
-  // We still need it here because we derive from
-  // sessions::SessionTabHelperDelegate.
-  NOTREACHED();
-}
-
 void SessionServiceBase::SetSelectedNavigationIndex(SessionID window_id,
                                                     SessionID tab_id,
                                                     int index) {
@@ -509,10 +519,14 @@ void SessionServiceBase::UpdateTabNavigation(
     SessionID window_id,
     SessionID tab_id,
     const SerializedNavigationEntry& navigation) {
-  if (!ShouldTrackURLForRestore(navigation.virtual_url()) ||
-      !ShouldTrackChangesToWindow(window_id)) {
+  if (!ShouldTrackURLForRestore(navigation.virtual_url())) {
     return;
   }
+  if (!ShouldTrackChangesToWindow(window_id)) {
+    RecordUntrackedWindowChange(window_id);
+    return;
+  }
+  RecordTrackedWindowChange(window_id);
 
   auto it = tab_to_available_range_.find(tab_id);
   if (it != tab_to_available_range_.end()) {
@@ -632,24 +646,25 @@ void SessionServiceBase::OnBrowserActivated(BrowserWindowInterface* browser) {
 }
 
 void SessionServiceBase::OnGotSessionCommands(
-    LastSessionCallback callback,
+    LastSessionDetailsCallback callback,
     std::vector<std::unique_ptr<sessions::SessionCommand>> commands,
     sessions::CommandStorageReadStatus status) {
   std::vector<std::unique_ptr<sessions::SessionWindow>> valid_windows;
   SessionID active_window_id = SessionID::InvalidValue();
   std::string platform_session_id;
   std::set<SessionID> discarded_window_ids;
+  std::optional<sessions::SessionCommand::id_type> corrupted_command_id;
 
   const sessions::SessionReplayResult replay_result =
       sessions::RestoreSessionFromCommands(
           commands, &valid_windows, &active_window_id, &platform_session_id,
-          &discarded_window_ids);
+          &discarded_window_ids, &corrupted_command_id);
   RemoveUnusedRestoreWindows(&valid_windows);
 
   InitializePlatformSessionIfNeeded(platform_session_id, discarded_window_ids);
 
   std::move(callback).Run(std::move(valid_windows), active_window_id, status,
-                          replay_result);
+                          replay_result, corrupted_command_id);
 }
 
 void SessionServiceBase::BuildCommandsForTab(
@@ -867,6 +882,8 @@ void SessionServiceBase::BuildCommandsFromBrowsers(
     IdToRange* tab_to_available_range,
     std::set<SessionID>* windows_to_track) {
   windows_empty_at_last_rebuild_.clear();
+  tracked_windows_recorded_.clear();
+  untracked_windows_recorded_.clear();
   tabs_past_rebuild_bound_.clear();
   CHECK(is_saving_enabled_, base::NotFatalUntil::M163);
   // The platform session id is only written once, when the platform session is
@@ -926,6 +943,31 @@ void SessionServiceBase::ScheduleCommand(
 
 bool SessionServiceBase::ShouldTrackChangesToWindow(SessionID window_id) const {
   return windows_tracking_.contains(window_id);
+}
+
+void SessionServiceBase::RecordTrackedWindowChange(SessionID window_id) {
+  if (tracked_windows_recorded_.insert(window_id).second) {
+    base::UmaHistogramBoolean(
+        "Session.WindowTracking.UntrackedTrackableWindowChangeDropped", false);
+  }
+}
+
+void SessionServiceBase::RecordUntrackedWindowChange(SessionID window_id) {
+  if (!window_id.is_valid() || !profile()->AllowsBrowserWindows() ||
+      untracked_windows_recorded_.contains(window_id)) {
+    return;
+  }
+  ProfileBrowserCollection* collection =
+      ProfileBrowserCollection::GetForProfile(profile());
+  if (!collection) {
+    return;
+  }
+  BrowserWindowInterface* browser = collection->FindBrowserWithID(window_id);
+  if (browser && ShouldTrackBrowser(browser) && browser->GetWindow()) {
+    untracked_windows_recorded_.insert(window_id);
+    base::UmaHistogramBoolean(
+        "Session.WindowTracking.UntrackedTrackableWindowChangeDropped", true);
+  }
 }
 
 bool SessionServiceBase::ShouldTrackBrowser(

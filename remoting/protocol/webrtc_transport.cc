@@ -5,6 +5,8 @@
 #include "remoting/protocol/webrtc_transport.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -87,8 +89,8 @@ constexpr base::TimeDelta kWaitForDataChannelsClosedTimeout = base::Seconds(5);
 // that the connection is failed.
 constexpr base::TimeDelta kCloseAfterDisconnectTimeout = base::Seconds(10);
 
-base::TimeDelta data_channel_state_polling_interval =
-    kDefaultDataChannelStatePollingInterval;
+constinit std::atomic<int64_t> data_channel_state_polling_interval_us{
+    kDefaultDataChannelStatePollingInterval.InMicroseconds()};
 
 #if !defined(NDEBUG)
 // Command line switch used to disable signature verification.
@@ -269,6 +271,7 @@ class WebrtcTransport::PeerConnectionWrapper
   PeerConnectionWrapper(
       webrtc::Thread* network_thread,
       std::unique_ptr<webrtc::VideoEncoderFactory> encoder_factory,
+      std::unique_ptr<webrtc::VideoDecoderFactory> decoder_factory,
       std::unique_ptr<webrtc::PortAllocator> port_allocator,
       base::WeakPtr<WebrtcTransport> transport)
       : transport_(transport) {
@@ -285,7 +288,9 @@ class WebrtcTransport::PeerConnectionWrapper
     pcf_deps.audio_decoder_factory =
         webrtc::CreateAudioDecoderFactory<webrtc::AudioDecoderOpus>();
     pcf_deps.video_encoder_factory = std::move(encoder_factory);
-    pcf_deps.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+    pcf_deps.video_decoder_factory =
+        decoder_factory ? std::move(decoder_factory)
+                        : webrtc::CreateBuiltinVideoDecoderFactory();
     pcf_deps.audio_processing_builder =
         std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
     webrtc::EnableMedia(pcf_deps);
@@ -410,7 +415,8 @@ WebrtcTransport::WebrtcTransport(
     webrtc::Thread* network_thread,
     scoped_refptr<TransportContext> transport_context,
     std::unique_ptr<webrtc::VideoEncoderFactory> video_encoder_factory,
-    EventHandler* event_handler)
+    EventHandler* event_handler,
+    std::unique_ptr<webrtc::VideoDecoderFactory> video_decoder_factory)
     : transport_context_(transport_context), event_handler_(event_handler) {
   auto create_port_allocator_result =
       transport_context_->port_allocator_factory()->CreatePortAllocator(
@@ -420,6 +426,7 @@ WebrtcTransport::WebrtcTransport(
       std::move(create_port_allocator_result.apply_network_settings);
   peer_connection_wrapper_ = std::make_unique<PeerConnectionWrapper>(
       network_thread, std::move(video_encoder_factory),
+      std::move(video_decoder_factory),
       std::move(create_port_allocator_result.allocator),
       weak_factory_.GetWeakPtr());
 
@@ -663,9 +670,10 @@ void WebrtcTransport::RequestSdpRestart() {
 }
 
 // static
-void WebrtcTransport::SetDataChannelPollingIntervalForTests(
+base::TimeDelta WebrtcTransport::SetDataChannelPollingIntervalForTests(
     base::TimeDelta new_polling_interval) {
-  data_channel_state_polling_interval = new_polling_interval;
+  return base::Microseconds(data_channel_state_polling_interval_us.exchange(
+      new_polling_interval.InMicroseconds(), std::memory_order_relaxed));
 }
 
 // static
@@ -712,7 +720,8 @@ void WebrtcTransport::ClosePeerConnection(
       base::BindOnce(&ClosePeerConnection, std::move(control_data_channel),
                      std::move(event_data_channel),
                      std::move(peer_connection_wrapper), start_time),
-      data_channel_state_polling_interval);
+      base::Microseconds(data_channel_state_polling_interval_us.load(
+          std::memory_order_relaxed)));
 }
 
 void WebrtcTransport::Close(ErrorCode error,

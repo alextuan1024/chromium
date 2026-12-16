@@ -40,9 +40,11 @@
 #include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/filling/field_filling_skip_reason.h"
 #include "components/autofill/core/browser/filling/form_filler.h"
+#include "components/autofill/core/browser/form_structure.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/foundations/autofill_driver.h"
 #include "components/autofill/core/browser/heuristic_source.h"
+#include "components/autofill/core/browser/metrics/prediction_quality_metrics.h"
 #include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "components/autofill/core/common/aliases.h"
 #include "components/autofill/core/common/dense_set.h"
@@ -58,6 +60,7 @@
 namespace autofill {
 
 struct AutofillServerPrediction;
+class AutofillAiModelCache;
 class AutofillField;
 class CreditCardAccessManager;
 class FormData;
@@ -160,13 +163,6 @@ class AutofillManager
                                               FormGlobalId form,
                                               FieldGlobalId field) {}
 
-    virtual void OnBeforeTextFieldDidScroll(AutofillManager& manager,
-                                            FormGlobalId form,
-                                            FieldGlobalId field) {}
-    virtual void OnAfterTextFieldDidScroll(AutofillManager& manager,
-                                           FormGlobalId form,
-                                           FieldGlobalId field) {}
-
     virtual void OnBeforeSelectControlSelectionChanged(AutofillManager& manager,
                                                        FormGlobalId form,
                                                        FieldGlobalId field) {}
@@ -222,17 +218,10 @@ class AutofillManager
         base::span<const FormGlobalId> forms) {}
 
     // Fired when the field types predictions of a form *may* have changed.
-    // At the moment, we cannot distinguish whether autocomplete attributes or
-    // local heuristics changed.
-    enum class FieldTypeSource {
-      kHeuristicsOrAutocomplete,
-      kAutofillServer,
-      kAutofillAiModel
-    };
+    using FieldTypeSource = autofill::FieldTypeSource;
     virtual void OnFieldTypesDetermined(AutofillManager& manager,
                                         FormGlobalId form,
-                                        FieldTypeSource source,
-                                        bool small_forms_were_parsed) {}
+                                        FieldTypeSource source) {}
 
     // Fired when the suggestions are *actually* shown or hidden.
     virtual void OnSuggestionsShown(AutofillManager& manager,
@@ -383,9 +372,6 @@ class AutofillManager
                                        const base::TimeTicks timestamp,
                                        RendererEventPassKey pass_key);
   virtual void OnDidEndTextFieldEditing(RendererEventPassKey pass_key);
-  virtual void OnTextFieldDidScroll(const FormData& form,
-                                    const FieldGlobalId& field_id,
-                                    RendererEventPassKey pass_key);
   virtual void OnSelectControlSelectionChanged(const FormData& form,
                                                const FieldGlobalId& field_id,
                                                RendererEventPassKey pass_key);
@@ -438,6 +424,13 @@ class AutofillManager
 
   // Invoked when the suggestions are actually hidden.
   virtual void OnSuggestionsHidden(SuggestionHidingReason reason);
+
+  // Invoked when the document associated with this manager uses the WebOTP API.
+  void OnDocumentUsedWebOtp();
+
+  // Returns true if the document associated with this manager has used the
+  // WebOTP API since the last `Reset()`.
+  bool DocumentUsedWebOtp() const;
 
   // translate::TranslateDriver::LanguageDetectionObserver:
   void OnTranslateDriverDestroyed(
@@ -536,14 +529,6 @@ class AutofillManager
   // form_structures.
   virtual bool ShouldParseForms() = 0;
 
-  // Invoked before parsing the forms.
-  // TODO(crbug.com/40219607): Rename to some consistent scheme, e.g.,
-  // OnBeforeParsedForm().
-  virtual void OnBeforeProcessParsedForms() = 0;
-
-  // Invoked when `form` has been processed into a `FormStructure`.
-  virtual void OnFormProcessed(const FormStructure& form) = 0;
-
   // Returns true only if the previewed form should be cleared.
   virtual bool ShouldClearPreviewedForm() = 0;
 
@@ -553,10 +538,15 @@ class AutofillManager
   void LogCurrentFieldTypes(
       std::variant<const FormData*, const FormStructure*> form);
 
+  // Retrieves the Autofill AI predictions for `form` in `cache` and routes
+  // them through `OnFieldTypesDetermined()`.
+  void AddCachedAutofillAiPredictions(const AutofillAiModelCache& cache,
+                                      const FormStructure& form);
+
  private:
   friend class AutofillManagerTestApi;
 
-  struct AsyncContext;
+  struct PredictionContext;
 
   // OnFooImpl() is called, potentially asynchronously after parsing the form,
   // by the renderer event OnFoo(). There should be no other callers.
@@ -572,8 +562,6 @@ class AutofillManager
                                            const FieldGlobalId& field_id,
                                            const base::TimeTicks timestamp) = 0;
   virtual void OnDidEndTextFieldEditingImpl() = 0;
-  virtual void OnTextFieldDidScrollImpl(const FormData& form,
-                                        const FieldGlobalId& field_id) = 0;
   virtual void OnSelectControlSelectionChangedImpl(
       const FormData& form,
       const FieldGlobalId& field_id) = 0;
@@ -603,8 +591,23 @@ class AutofillManager
       const FieldGlobalId& trigger_field_id,
       const std::vector<JavaScriptFieldModification>& field_modifications,
       base::TimeTicks detection_start_timestamp) = 0;
-  virtual void OnLoadedServerPredictionsImpl(
-      base::span<const raw_ref<FormStructure>> forms) = 0;
+  // Invoked by `OnFieldTypesDetermined()` after updating `form_structures_`,
+  // before logging field types and notifying `Observer`s.
+  // `triggered_by_forms_seen` is true when the predictions originate from the
+  // `OnFormsSeen()` pipeline (`ParseFormsAsync()`,
+  // `OnLoadedServerPredictions()`, or `AddCachedAutofillAiPredictions()`) and
+  // false for on-demand reparses (`ParseFormAsync()`).
+  // TODO(crbug.com/40232021): Remove `triggered_by_forms_seen` so that the side
+  // effects of recomputing field types become the same across any kind of
+  // reparse.
+  virtual void OnFieldTypesDeterminedImpl(base::span<const FormGlobalId> forms,
+                                          FieldTypeSource source,
+                                          bool triggered_by_forms_seen) = 0;
+
+  // Updates Autofill AI's model cache after server predictions were loaded.
+  // Empty by default so WebView does not link Autofill AI dependencies.
+  virtual void HandleLoadedServerPredictionsForAutofillAi(
+      base::span<const raw_ref<FormStructure>> forms) {}
 
   // Parses multiple forms in one go. The function proceeds in five stages:
   //
@@ -640,28 +643,23 @@ class AutofillManager
   // Steps 2-4 described above ParseFormsAsync(), which are shared with
   // ParseFormAsync().
   void ParseFormsAsyncCommon(
-      bool preserve_signatures,
+      bool triggered_by_forms_seen,
       std::vector<FormData> forms,
       base::OnceCallback<void(AutofillManager&, const std::vector<FormData>&)>
           callback);
 
   // Step 2 described above ParseFormsAsync().
-  void RunMlModels(AsyncContext context,
-                   base::OnceCallback<void(AsyncContext)> done_callback);
+  void RunMlModels(PredictionContext context,
+                   base::OnceCallback<void(PredictionContext)> done_callback);
 
   // Triggers the server predictions query for all `forms` that have
   // `FormParsingPermission::kServerQuery`.
   void QueryServerPredictions(base::span<const FormData> forms,
                               base::TimeTicks form_seen_timestamp);
 
-  // Populates the form cache with the queried form signatures from `response`.
-  void PopulateCacheForQueryResponse(
-      base::span<const FormData> forms,
-      const AutofillCrowdsourcingManager::QueryResponse& response);
-
   // Invoked by `AutofillCrowdsourcingManager`.
   void OnLoadedServerPredictions(
-      base::span<const FormData> forms,
+      std::vector<FormData> forms,
       base::TimeTicks form_seen_timestamp,
       std::optional<AutofillCrowdsourcingManager::QueryResponse> response);
 
@@ -670,20 +668,30 @@ class AutofillManager
   void LogServerQueryResponseMetrics(
       const std::vector<raw_ref<FormStructure>>& forms);
 
-  // Invoked when forms from OnFormsSeen() have been parsed to
-  // `form_structures_`.
-  void OnFormsParsed(const std::vector<FormData>& forms);
+  // Invoked on the UI thread when `ParseFormsAsyncCommon()` finishes computing
+  // local predictions in `context`.
+  void OnFormsParsed(
+      bool triggered_by_forms_seen,
+      base::OnceCallback<void(AutofillManager&, const std::vector<FormData>&)>
+          callback,
+      PredictionContext context);
 
-  // Updates `form_structures_` with the information in `forms` and `context`,
-  // if available. `context` is available when this function is called as a
-  // result of a parsing operation, `reason` is an indicator of that.
-  // If `preserve_signatures` is true, credit card forms have their
-  // `FormSignature`s preserved. `forms` might contain forms that are not in the
-  // cache (on pageload for example). In that case, the function creates and
-  // adds a `FormStructure` to the cache (`context` should not be `std::nullopt`
-  // in that case).
+  // Updates `form_structures_` with the predictions in `context`, flushes
+  // `context.log_manager`, invokes `OnFieldTypesDeterminedImpl()`, logs field
+  // types, and notifies `Observer::OnFieldTypesDetermined` with `source`.
+  void OnFieldTypesDetermined(PredictionContext& context,
+                              FieldTypeSource source,
+                              bool triggered_by_forms_seen);
+
+  // Updates `form_structures_` with the information in `forms` and `context`
+  // (for `source`), if available. `forms` might contain forms that are not in
+  // the cache (on pageload for example). In that case, the function creates and
+  // adds a `FormStructure` to the cache (`context` and `source` must be set in
+  // that case). If `preserve_signatures` is true, all forms keep their existing
+  // `FormSignature`s; otherwise, only credit card forms do.
   void UpdateFormCache(base::span<const FormData> forms,
-                       base::optional_ref<const AsyncContext> context,
+                       base::optional_ref<const PredictionContext> context,
+                       std::optional<FieldTypeSource> source,
                        bool preserve_signatures);
 
   std::unique_ptr<autofill_metrics::FormInteractionsUkmLogger>
@@ -706,9 +714,18 @@ class AutofillManager
   // Our copy of the form data.
   std::map<FormGlobalId, std::unique_ptr<FormStructure>> form_structures_;
 
+  // Per-form state for `Autofill.FieldType.At{FormLoad,Parsing,DynamicReparse}`
+  // metrics.
+  base::flat_map<FormGlobalId, autofill_metrics::FieldTypeMetricsState>
+      field_type_metrics_state_;
+
   // Whether `OnFormsSeen()` has already attempted to load a custom form control
   // script since the last `Reset()`.
   bool attempted_loading_custom_form_control_script_ = false;
+
+  // Whether the current document has used the WebOTP API since the last
+  // `Reset()`.
+  bool document_used_web_otp_ = false;
 
   // Observers that listen to updates of this instance.
   base::ObserverList<Observer> observers_;

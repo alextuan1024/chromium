@@ -73,11 +73,6 @@ struct StructTraits<viz::mojom::CompositorFrameMetadataDataView,
     return metadata.surface_backing_size_scale_factor;
   }
 
-  static gfx::SizeF scrollable_viewport_size(
-      const viz::CompositorFrameMetadata& metadata) {
-    return metadata.scrollable_viewport_size;
-  }
-
   static gfx::Size visible_viewport_size(
       const viz::CompositorFrameMetadata& metadata) {
     return metadata.visible_viewport_size;
@@ -102,9 +97,14 @@ struct StructTraits<viz::mojom::CompositorFrameMetadataDataView,
     return metadata.is_handling_interaction;
   }
 
-  static bool is_handling_animation(
+  static bool prefers_low_latency(
       const viz::CompositorFrameMetadata& metadata) {
-    return metadata.is_handling_animation;
+    return metadata.prefers_low_latency;
+  }
+
+  static bool is_main_thread_scroll(
+      const viz::CompositorFrameMetadata& metadata) {
+    return metadata.is_main_thread_scroll;
   }
 
   static SkColor4f root_background_color(
@@ -145,11 +145,6 @@ struct StructTraits<viz::mojom::CompositorFrameMetadataDataView,
   static bool send_frame_token_to_embedder(
       const viz::CompositorFrameMetadata& metadata) {
     return metadata.send_frame_token_to_embedder;
-  }
-
-  static float min_page_scale_factor(
-      const viz::CompositorFrameMetadata& metadata) {
-    return metadata.min_page_scale_factor;
   }
 
   static std::optional<float> top_controls_visible_height(

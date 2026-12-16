@@ -52,6 +52,7 @@ import org.chromium.chrome.browser.bookmarks.BookmarkUiPrefs.BookmarkRowDisplayP
 import org.chromium.chrome.browser.bookmarks.BookmarkUiPrefs.BookmarkRowSortOrder;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.bookmarks.BookmarkItem;
 import org.chromium.components.bookmarks.BookmarkType;
@@ -60,6 +61,8 @@ import org.chromium.components.commerce.core.CommerceFeatureUtils;
 import org.chromium.components.commerce.core.CommerceFeatureUtilsJni;
 import org.chromium.components.commerce.core.ShoppingService;
 import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
@@ -240,6 +243,7 @@ public class BookmarkFolderPickerMediatorUnitTest {
 
     @Mock private BookmarkImageFetcher mBookmarkImageFetcher;
     @Mock private BookmarkModel mBookmarkModel;
+    @Mock private Profile mProfile;
     @Mock private BookmarkModelObserver mBookmarkModelObserver;
     @Mock private Runnable mFinishRunnable;
     @Mock private BookmarkUiPrefs mBookmarkUiPrefs;
@@ -258,6 +262,7 @@ public class BookmarkFolderPickerMediatorUnitTest {
 
     @Before
     public void setUp() throws Exception {
+        UserPrefs.setPrefServiceForTesting(mProfile, PrefService.createForTesting());
         mActivityScenarioRule.getScenario().onActivity((activity) -> mActivity = activity);
 
         CommerceFeatureUtilsJni.setInstanceForTesting(mCommerceFeatureUtilsJniMock);
@@ -266,6 +271,8 @@ public class BookmarkFolderPickerMediatorUnitTest {
         TrackerFactory.setTrackerForTests(mTracker);
 
         // Setup BookmarkModel.
+        doReturn(mProfile).when(mBookmarkModel).getProfile();
+        doReturn(mProfile).when(mProfile).getOriginalProfile();
         doReturn(false).when(mBookmarkModel).areAccountBookmarkFoldersActive();
         doReturn(true).when(mBookmarkModel).isFolderVisible(any());
         doReturn(mRootFolderId).when(mBookmarkModel).getRootFolderId();
@@ -284,12 +291,12 @@ public class BookmarkFolderPickerMediatorUnitTest {
         doReturn(mDesktopFolderId).when(mBookmarkModel).getDesktopFolderId();
         doReturn(mDesktopFolderItem).when(mBookmarkModel).getBookmarkById(mDesktopFolderId);
         doReturn(Arrays.asList()).when(mBookmarkModel).getChildIds(mDesktopFolderId);
-        doReturn(0).when(mBookmarkModel).getTotalBookmarkCount(mMobileFolderId);
+        doReturn(0).when(mBookmarkModel).getTotalBookmarkCount(mDesktopFolderId);
         // Other folder.
         doReturn(mOtherFolderId).when(mBookmarkModel).getOtherFolderId();
         doReturn(mOtherFolderItem).when(mBookmarkModel).getBookmarkById(mOtherFolderId);
         doReturn(Arrays.asList()).when(mBookmarkModel).getChildIds(mOtherFolderId);
-        doReturn(0).when(mBookmarkModel).getTotalBookmarkCount(mMobileFolderId);
+        doReturn(0).when(mBookmarkModel).getTotalBookmarkCount(mOtherFolderId);
         doReturn(
                         Arrays.asList(
                                 mMobileFolderId,
@@ -298,6 +305,14 @@ public class BookmarkFolderPickerMediatorUnitTest {
                                 mReadingListFolderId))
                 .when(mBookmarkModel)
                 .getTopLevelFolderIds();
+        doReturn(
+                        Arrays.asList(
+                                mMobileFolderId,
+                                mDesktopFolderId,
+                                mOtherFolderId,
+                                mReadingListFolderId))
+                .when(mBookmarkModel)
+                .getTopLevelFolderIds(/* forceVisibleMask= */ anyInt());
         // User folders/bookmarks.
         doReturn(mUserFolderItem).when(mBookmarkModel).getBookmarkById(mUserFolderId);
         doReturn(Arrays.asList(mUserBookmarkId)).when(mBookmarkModel).getChildIds(mUserFolderId);
@@ -328,7 +343,7 @@ public class BookmarkFolderPickerMediatorUnitTest {
 
         // Setup BookmarkUiPrefs
         doReturn(BookmarkRowDisplayPref.COMPACT).when(mBookmarkUiPrefs).getBookmarkRowDisplayPref();
-        doReturn(BookmarkRowSortOrder.MANUAL).when(mBookmarkUiPrefs).getBookmarkRowDisplayPref();
+        doReturn(BookmarkRowSortOrder.MANUAL).when(mBookmarkUiPrefs).getBookmarkRowSortOrder();
 
         remakeMediator(
                 BookmarkUtils.isDesktopBookmarksDialogEnabled(),
@@ -425,7 +440,7 @@ public class BookmarkFolderPickerMediatorUnitTest {
         mModel.get(BookmarkFolderPickerProperties.MOVE_CLICK_LISTENER).run();
         verify(mFinishRunnable).run();
         verify(mBookmarkModel).moveBookmarks(Arrays.asList(mUserBookmarkId), mUserFolderId);
-        assertEquals(mUserFolderId, BookmarkUtils.getLastUsedParent());
+        assertEquals(mUserFolderId, BookmarkUtils.getLastUsedParent(mProfile));
     }
 
     @Test
@@ -439,6 +454,11 @@ public class BookmarkFolderPickerMediatorUnitTest {
         assertEquals(2, mModelList.size());
         assertEquals("Mobile bookmarks", mModel.get(BookmarkFolderPickerProperties.TOOLBAR_TITLE));
         assertTrue(mModel.get(BookmarkFolderPickerProperties.MOVE_BUTTON_ENABLED));
+        assertEquals(
+                "UserFolder (1)", mModelList.get(0).model.get(ImprovedBookmarkRowProperties.TITLE));
+        assertEquals(
+                "UserFolder2 (0)",
+                mModelList.get(1).model.get(ImprovedBookmarkRowProperties.TITLE));
     }
 
     @Test
@@ -494,6 +514,24 @@ public class BookmarkFolderPickerMediatorUnitTest {
     public void testOptionsItemSelected_BackPressed() {
         assertTrue(mMediator.optionsItemSelected(android.R.id.home));
         assertEquals("Move to…", mModel.get(BookmarkFolderPickerProperties.TOOLBAR_TITLE));
+        BookmarkModelListTestUtil.verifyModelListHasBookmarkIds(
+                mModelList,
+                mMobileFolderId,
+                mDesktopFolderId,
+                mOtherFolderId,
+                mReadingListFolderId);
+        assertEquals(
+                "Mobile bookmarks (2)",
+                mModelList.get(0).model.get(ImprovedBookmarkRowProperties.TITLE));
+        assertEquals(
+                "Bookmarks bar (0)",
+                mModelList.get(1).model.get(ImprovedBookmarkRowProperties.TITLE));
+        assertEquals(
+                "Other bookmarks (0)",
+                mModelList.get(2).model.get(ImprovedBookmarkRowProperties.TITLE));
+        assertEquals(
+                "Reading List (0)",
+                mModelList.get(3).model.get(ImprovedBookmarkRowProperties.TITLE));
         assertFalse(mMediator.optionsItemSelected(android.R.id.home));
     }
 

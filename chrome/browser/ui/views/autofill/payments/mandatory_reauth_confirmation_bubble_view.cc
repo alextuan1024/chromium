@@ -47,16 +47,6 @@ void MandatoryReauthConfirmationBubbleView::Hide() {
   controller_ = nullptr;
 }
 
-void MandatoryReauthConfirmationBubbleView::AddedToWidget() {
-  ui::ResourceBundle& bundle = ui::ResourceBundle::GetSharedInstance();
-  auto* mandatory_reauth_opt_in_banner =
-      bundle.GetImageSkiaNamed(IDR_AUTOFILL_MANDATORY_REAUTH_CONFIRMATION);
-  GetBubbleFrameView()->SetHeaderView(
-      std::make_unique<ThemeTrackingNonAccessibleImageView>(
-          *mandatory_reauth_opt_in_banner, *mandatory_reauth_opt_in_banner,
-          background_color()));
-}
-
 std::u16string MandatoryReauthConfirmationBubbleView::GetWindowTitle() const {
   return controller_ ? controller_->GetWindowTitle() : std::u16string();
 }
@@ -107,6 +97,13 @@ void MandatoryReauthConfirmationBubbleView::Init() {
                                              link_offset + link_text.length()),
                                   style_info)
                    .Build());
+
+  ui::ResourceBundle& bundle = ui::ResourceBundle::GetSharedInstance();
+  auto* mandatory_reauth_opt_in_banner =
+      bundle.GetImageSkiaNamed(IDR_AUTOFILL_MANDATORY_REAUTH_CONFIRMATION);
+  SetHeaderView(std::make_unique<ThemeTrackingNonAccessibleImageView>(
+      *mandatory_reauth_opt_in_banner, *mandatory_reauth_opt_in_banner,
+      background_color()));
 }
 
 }  // namespace autofill

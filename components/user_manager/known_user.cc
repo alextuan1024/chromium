@@ -88,8 +88,10 @@ const char kLastInputMethod[] = "last_input_method";
 // Key of the PIN auto submit length.
 const char kPinAutosubmitLength[] = "pin_autosubmit_length";
 
-// Key for the PIN auto submit backfill needed indicator.
-const char kPinAutosubmitBackfillNeeded[] = "pin_autosubmit_backfill_needed";
+// Key for the obsolete PIN auto submit backfill needed indicator. The backfill
+// operation was removed in M160.
+const char kPinAutosubmitBackfillNeededObsolete[] =
+    "pin_autosubmit_backfill_needed";
 
 // Sync token for SAML password multi-device sync
 const char kPasswordSyncToken[] = "password_sync_token";
@@ -127,7 +129,6 @@ constexpr const char* kReservedKeys[] = {kCanonicalEmail,
                                          kAccountManager,
                                          kLastInputMethod,
                                          kPinAutosubmitLength,
-                                         kPinAutosubmitBackfillNeeded,
                                          kPasswordSyncToken,
                                          kOnboardingCompletedVersion,
                                          kPendingOnboardingScreen,
@@ -142,6 +143,7 @@ constexpr const char* kObsoleteKeys[] = {
     kTokenHandleRotatedObsolete,
     kObjGuidKeyObsolete,
     kIsEphemeralObsolete,
+    kPinAutosubmitBackfillNeededObsolete,
 };
 
 // Checks for platform-specific known users matching given |user_email|. If
@@ -230,24 +232,25 @@ void KnownUser::SetPath(const AccountId& account_id,
   update->Append(std::move(new_dict));
 }
 
-const std::string* KnownUser::FindStringPath(const AccountId& account_id,
-                                             std::string_view path) const {
+std::optional<std::string_view> KnownUser::FindStringPath(
+    const AccountId& account_id,
+    std::string_view path) const {
   const base::DictValue* user_pref_dict = FindPrefs(account_id);
   if (!user_pref_dict) {
-    return nullptr;
+    return std::nullopt;
   }
 
-  return user_pref_dict->FindStringByDottedPath(path);
+  return user_pref_dict->FindStrByDottedPath(path);
 }
 
 bool KnownUser::GetStringPrefForTest(const AccountId& account_id,
                                      const std::string& path,
                                      std::string* out_value) {
-  const std::string* res = FindStringPath(account_id, path);
+  std::optional<std::string_view> res = FindStringPath(account_id, path);
   if (out_value && res) {
     *out_value = *res;
   }
-  return res;
+  return res.has_value();
 }
 
 void KnownUser::SetStringPref(const AccountId& account_id,
@@ -390,7 +393,7 @@ AccountId KnownUser::GetAccountId(const std::string& user_email,
 
   if (!sanitized_email.empty()) {
     const AccountId account_id(AccountId::FromUserEmail(sanitized_email));
-    if (const std::string* stored_gaia_id =
+    if (std::optional<std::string_view> stored_gaia_id =
             FindStringPath(account_id, kGAIAIdKey)) {
       if (!id.empty()) {
         DCHECK(account_type == AccountType::GOOGLE);
@@ -400,8 +403,8 @@ AccountId KnownUser::GetAccountId(const std::string& user_email,
       }
 
       // gaia_id is associated with cryptohome.
-      return AccountId::FromUserEmailGaiaId(sanitized_email,
-                                            GaiaId(*stored_gaia_id));
+      return AccountId::FromUserEmailGaiaId(
+          sanitized_email, GaiaId(std::string(*stored_gaia_id)));
     }
   }
 
@@ -484,7 +487,8 @@ void KnownUser::UpdateId(const AccountId& account_id) {
                 AccountId::AccountTypeToString(account_id.GetAccountType()));
 }
 
-const std::string* KnownUser::FindGaiaID(const AccountId& account_id) {
+std::optional<std::string_view> KnownUser::FindGaiaID(
+    const AccountId& account_id) const {
   return FindStringPath(account_id, kGAIAIdKey);
 }
 
@@ -498,11 +502,7 @@ void KnownUser::SetDeviceId(const AccountId& account_id,
 }
 
 std::string KnownUser::GetDeviceId(const AccountId& account_id) const {
-  const std::string* device_id = FindStringPath(account_id, kDeviceId);
-  if (device_id) {
-    return *device_id;
-  }
-  return std::string();
+  return std::string(FindStringPath(account_id, kDeviceId).value_or(""));
 }
 
 void KnownUser::SetGAPSCookie(const AccountId& account_id,
@@ -511,11 +511,7 @@ void KnownUser::SetGAPSCookie(const AccountId& account_id,
 }
 
 std::string KnownUser::GetGAPSCookie(const AccountId& account_id) {
-  const std::string* gaps_cookie = FindStringPath(account_id, kGAPSCookie);
-  if (gaps_cookie) {
-    return *gaps_cookie;
-  }
-  return std::string();
+  return std::string(FindStringPath(account_id, kGAPSCookie).value_or(""));
 }
 
 void KnownUser::UpdateUsingSAML(const AccountId& account_id,
@@ -631,7 +627,8 @@ void KnownUser::SetAccountManager(const AccountId& account_id,
   SetStringPref(account_id, kAccountManager, manager);
 }
 
-const std::string* KnownUser::GetAccountManager(const AccountId& account_id) {
+std::optional<std::string_view> KnownUser::GetAccountManager(
+    const AccountId& account_id) const {
   return FindStringPath(account_id, kAccountManager);
 }
 
@@ -641,8 +638,8 @@ void KnownUser::SetUserLastLoginInputMethodId(
   SetStringPref(account_id, kLastInputMethod, input_method_id);
 }
 
-const std::string* KnownUser::GetUserLastInputMethodId(
-    const AccountId& account_id) {
+std::optional<std::string_view> KnownUser::GetUserLastInputMethodId(
+    const AccountId& account_id) const {
   return FindStringPath(account_id, kLastInputMethod);
 }
 
@@ -652,20 +649,6 @@ void KnownUser::SetUserPinLength(const AccountId& account_id, int pin_length) {
 
 int KnownUser::GetUserPinLength(const AccountId& account_id) {
   return FindIntPath(account_id, kPinAutosubmitLength).value_or(0);
-}
-
-bool KnownUser::PinAutosubmitIsBackfillNeeded(const AccountId& account_id) {
-  // If the pref is not set, the pref needs to be backfilled.
-  return FindBoolPath(account_id, kPinAutosubmitBackfillNeeded).value_or(true);
-}
-
-void KnownUser::PinAutosubmitSetBackfillNotNeeded(const AccountId& account_id) {
-  SetBooleanPref(account_id, kPinAutosubmitBackfillNeeded, false);
-}
-
-void KnownUser::PinAutosubmitSetBackfillNeededForTests(
-    const AccountId& account_id) {
-  SetBooleanPref(account_id, kPinAutosubmitBackfillNeeded, true);
 }
 
 void KnownUser::SetAuthFactorCache(const AccountId& account_id,
@@ -686,7 +669,7 @@ void KnownUser::SetPasswordSyncToken(const AccountId& account_id,
   SetStringPref(account_id, kPasswordSyncToken, token);
 }
 
-const std::string* KnownUser::GetPasswordSyncToken(
+std::optional<std::string_view> KnownUser::GetPasswordSyncToken(
     const AccountId& account_id) const {
   return FindStringPath(account_id, kPasswordSyncToken);
 }
@@ -708,18 +691,15 @@ void KnownUser::SetOnboardingCompletedVersion(
 
 std::optional<base::Version> KnownUser::GetOnboardingCompletedVersion(
     const AccountId& account_id) {
-  const std::string* str_version =
-      FindStringPath(account_id, kOnboardingCompletedVersion);
-
-  if (!str_version) {
-    return std::nullopt;
-  }
-
-  base::Version version = base::Version(*str_version);
-  if (!version.IsValid()) {
-    return std::nullopt;
-  }
-  return version;
+  return FindStringPath(account_id, kOnboardingCompletedVersion)
+      .and_then(
+          [](std::string_view str_version) -> std::optional<base::Version> {
+            base::Version version(str_version);
+            if (!version.IsValid()) {
+              return std::nullopt;
+            }
+            return version;
+          });
 }
 
 void KnownUser::RemoveOnboardingCompletedVersionForTests(
@@ -737,12 +717,9 @@ void KnownUser::RemovePendingOnboardingScreen(const AccountId& account_id) {
 }
 
 std::string KnownUser::GetPendingOnboardingScreen(const AccountId& account_id) {
-  if (const std::string* screen =
-          FindStringPath(account_id, kPendingOnboardingScreen)) {
-    return *screen;
-  }
   // Return empty string if no screen is pending.
-  return std::string();
+  return std::string(
+      FindStringPath(account_id, kPendingOnboardingScreen).value_or(""));
 }
 
 bool KnownUser::UserExists(const AccountId& account_id) {

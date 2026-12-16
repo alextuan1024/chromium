@@ -5,13 +5,48 @@
 #include "components/download/internal/background_service/entry_utils.h"
 
 #include <algorithm>
+#include <string_view>
 
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/strings/string_util.h"
 #include "components/download/internal/background_service/download_driver.h"
 #include "components/download/internal/background_service/entry.h"
+#include "components/download/internal/background_service/file_monitor.h"
 #include "components/download/public/background_service/download_metadata.h"
 
 namespace download {
 namespace util {
+
+bool IsValidDownloadGuid(std::string_view guid) {
+  if (guid.empty() || guid.front() == '.' || guid.back() == '.') {
+    return false;
+  }
+  if (!std::ranges::all_of(guid, [](char c) {
+        return base::IsAsciiAlpha(c) || base::IsAsciiDigit(c) || c == '-' ||
+               c == '_' || c == '.';
+      })) {
+    return false;
+  }
+  return !base::IsReservedNameOnWindows(
+      base::FilePath::FromASCII(guid).value());
+}
+
+bool IsPathInDownloadDirectory(const base::FilePath& download_dir,
+                               const base::FilePath& path) {
+  return download::IsPathInDownloadDirectory(
+      download_dir, path, /*enforce_windows_filename_rules=*/true);
+}
+
+bool IsValidDownloadTargetFilePath(const base::FilePath& download_dir,
+                                   std::string_view guid,
+                                   const base::FilePath& path) {
+  if (!IsValidDownloadGuid(guid) ||
+      !IsPathInDownloadDirectory(download_dir, path)) {
+    return false;
+  }
+  return path.BaseName() == base::FilePath::FromASCII(guid);
+}
 
 uint32_t GetNumberOfLiveEntriesForClient(DownloadClient client,
                                          const std::vector<Entry*>& entries) {

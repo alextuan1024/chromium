@@ -21,7 +21,6 @@ import androidx.annotation.ColorInt;
 
 import org.chromium.base.Callback;
 import org.chromium.base.CallbackController;
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.LazyOneshotSupplier;
@@ -169,7 +168,7 @@ public class TabGroupUiMediator implements BackPressHandler {
     private CallbackController mCallbackController = new CallbackController();
     private @Nullable NonNullObservableSupplier<Boolean> mDialogBackPressSupplier;
     private @Nullable LayoutStateProvider mLayoutStateProvider;
-    private @Nullable Token mCurrentTabGroupId;
+    private @Nullable TabGroupId mCurrentTabGroupId;
     private boolean mIsShowingHub;
     private boolean mIsToolbarSwipeActive;
 
@@ -271,9 +270,7 @@ public class TabGroupUiMediator implements BackPressHandler {
                                                     0,
                                                     getCurrentModel()
                                                                     .getTabCountForGroup(
-                                                                            TabGroupId
-                                                                                    .fromOptionalToken(
-                                                                                            mCurrentTabGroupId))
+                                                                            mCurrentTabGroupId)
                                                             - 1));
                         }
                     }
@@ -327,9 +324,7 @@ public class TabGroupUiMediator implements BackPressHandler {
                         int numTabs = 0;
                         TabModel tabModel = getCurrentModel();
                         if (mCurrentTabGroupId != null && tabModel.isTabInTabGroup(tab)) {
-                            numTabs =
-                                    tabModel.getTabCountForGroup(
-                                            TabGroupId.fromOptionalToken(tab.getTabGroupId()));
+                            numTabs = tabModel.getTabCountForGroup(tab.getTabGroupId());
                         }
 
                         RecordHistogram.recordCount1MHistogram(
@@ -342,7 +337,7 @@ public class TabGroupUiMediator implements BackPressHandler {
         mTabGroupObserver =
                 new TabGroupObserver() {
                     @Override
-                    public void didMoveTabOutOfGroup(Tab movedTab, Token oldTabGroupId) {
+                    public void didMoveTabOutOfGroup(Tab movedTab, TabGroupId oldTabGroupId) {
                         resetTabStrip();
                     }
 
@@ -480,6 +475,7 @@ public class TabGroupUiMediator implements BackPressHandler {
     private void showTabStrip(Tab tab) {
         if (Objects.equals(mCurrentTabGroupId, tab.getTabGroupId())) return;
 
+        boolean wasHidden = mCurrentTabGroupId == null;
         hideTabGridDialog();
         updateTabGroupIdForShareByTab(tab);
         assert tab.getTabGroupId() != null;
@@ -495,6 +491,10 @@ public class TabGroupUiMediator implements BackPressHandler {
                     return Math.max(0, getCurrentModel().getIndexOfTabInGroup(currentTab));
                 });
         mVisibilityController.setBottomControlsVisible(true);
+        if (wasHidden) {
+            RecordHistogram.recordCount1000Histogram(
+                    "TabGroups.BottomStrip.ShownTabCount", listOfTabs.size());
+        }
     }
 
     private void postUpdateInitialScrollIndex(Supplier<Integer> indexSupplier) {
@@ -529,7 +529,8 @@ public class TabGroupUiMediator implements BackPressHandler {
             return;
         }
 
-        mTransitiveSharedGroupObserver.setTabGroupId(tab.getTabGroupId());
+        mTransitiveSharedGroupObserver.setTabGroupId(
+                TabGroupId.toOptionalToken(tab.getTabGroupId()));
     }
 
     private void onGroupMembersChanged(@Nullable List<GroupMember> members) {
@@ -556,7 +557,7 @@ public class TabGroupUiMediator implements BackPressHandler {
     }
 
     private List<Tab> getTabsInGroup(Tab tab) {
-        return getCurrentModel().getTabsInGroup(TabGroupId.fromOptionalToken(tab.getTabGroupId()));
+        return getCurrentModel().getTabsInGroup(tab.getTabGroupId());
     }
 
     private TabModel getCurrentModel() {

@@ -11,11 +11,16 @@ import pprint
 sys.path.insert(
     0, os.path.normpath(os.path.join(os.path.dirname(__file__), os.pardir)))
 
+from codegen import convert_type
+from codegen import proxy_impl_java
+from codegen import proxy_impl_kotlin
 import common
 import java_parse
 import java_types
+import jni_generator
 import kotlin_parse
 import parse_common
+import proxy
 
 
 def _parsed_file_to_string(parsed_file):
@@ -1339,6 +1344,217 @@ public class FieldTest.Inner {
           parse_common.ParseError,
           '@AccessedByNative is not supported on safe pointer fields'):
         parse_members(members, enable_safe_pointers=True)
+
+  def testCollectClassesThatRequireAccessorsArrays(self):
+    contents = """
+package org.jni_zero;
+import pkg.FinalFieldArr;
+import pkg.CbnRetArr;
+import pkg.NativeParamArr;
+import pkg.ProxyRetArr;
+public class ArrayAccessorTest {
+  @AccessedByNative
+  public final @JniType("std::vector<Cpp>") FinalFieldArr[] mFinalArr = null;
+
+  @CalledByNative
+  public static @JniType("std::vector<Cpp>") CbnRetArr[] getCbnArr() {
+    return null;
+  }
+
+  @NativeMethods
+  interface Natives {
+    void passArr(@JniType("std::vector<Cpp>") NativeParamArr[] arr);
+    @JniType("std::vector<Cpp>") ProxyRetArr[] getProxyArr();
+  }
+}
+"""
+    parsed_file = _parse_java_file('ArrayAccessorTest.java', contents)
+    non_proxy_ret_type = java_types.JavaType(
+        array_dimensions=1,
+        java_class=java_types.JavaClass('pkg/NonProxyRet'),
+        converted_type='std::vector<Cpp>')
+    parsed_file.outer_class.non_proxy_methods.append(
+        parse_common.ParsedNative(static=True,
+                                  name='nativeGetNonProxy',
+                                  signature=java_types.JavaSignature(
+                                      return_type=non_proxy_ret_type,
+                                      param_types=(),
+                                      param_list=java_types.EMPTY_PARAM_LIST)))
+    jni_obj = jni_generator.JniObject(parsed_file, from_javap=False)
+    accessor_names = {
+        c.full_name_with_slashes
+        for c in jni_obj.CollectClassesThatRequireAccessors()
+    }
+    self.assertIn('pkg/NonProxyRet', accessor_names)
+    # Final fields, @CalledByNative returns, @NativeMethods params, and
+    # app-class @NativeMethods array returns (which receive Foo.class implicitly
+    # from the Java proxy) do not need generated class accessors.
+    self.assertNotIn('pkg/FinalFieldArr', accessor_names)
+    self.assertNotIn('pkg/CbnRetArr', accessor_names)
+    self.assertNotIn('pkg/NativeParamArr', accessor_names)
+    self.assertNotIn('pkg/ProxyRetArr', accessor_names)
+
+  def testParseFBoundedTypeParam(self):
+    java_contents = """
+package org.jni_zero;
+public class MyClass<E extends Enum<E>> {
+  @CalledByNative
+  public E getValue() { return null; }
+}
+"""
+    parsed_java = _parse_java_file('MyClass.java', java_contents)
+    ret_type = parsed_java.classes_with_jni[0].called_by_natives[
+        0].signature.return_type
+    self.assertTrue(ret_type.java_class.is_generic_type())
+    self.assertTrue(ret_type.java_class.upper_bound_type.generics[0].java_class.
+                    is_generic_type())
+    self.assertEqual(ret_type.to_jni_cpp_type(), '::java::lang::JEnum<jobject>')
+    lazy_java = {
+        t.java_class.full_name_with_slashes
+        for t in jni_generator.JniObject(
+            parsed_java, from_javap=False).CollectTypesToBeLazilyDefined()
+    }
+    self.assertEqual(lazy_java, {'org/jni_zero/MyClass', 'java/lang/Enum'})
+
+    kt_contents = """
+package org.jni_zero
+class MyClass<E : Enum<E>> {
+  @CalledByNative
+  fun getValue(): E? = null
+}
+"""
+    parsed_kt = _parse_kotlin_file('MyClass.kt', kt_contents)
+    kt_ret = parsed_kt.classes_with_jni[0].called_by_natives[
+        0].signature.return_type
+    self.assertTrue(kt_ret.java_class.is_generic_type())
+    self.assertEqual(kt_ret.to_jni_cpp_type(), '::java::lang::JEnum<jobject>')
+    lazy_kt = {
+        t.java_class.full_name_with_slashes
+        for t in jni_generator.JniObject(
+            parsed_kt, from_javap=False).CollectTypesToBeLazilyDefined()
+    }
+    self.assertEqual(lazy_kt, {'org/jni_zero/MyClass', 'java/lang/Enum'})
+
+    chained_contents = """
+package org.jni_zero;
+import pkg.Foo;
+public class Chained<B extends A, A extends Foo> {
+  @CalledByNative
+  public <C extends B> B getValues(C[] items) { return null; }
+}
+"""
+    parsed_chained = _parse_java_file('Chained.java', chained_contents)
+    cbn = parsed_chained.classes_with_jni[0].called_by_natives[0]
+    self.assertEqual(cbn.signature.return_type.to_descriptor(), 'Lpkg/Foo;')
+    self.assertEqual(cbn.signature.return_type.to_jni_cpp_type(), '::pkg::JFoo')
+    self.assertEqual(cbn.signature.param_types[0].to_descriptor(), '[Lpkg/Foo;')
+    self.assertEqual(cbn.signature.param_types[0].to_jni_cpp_type(),
+                     'JArray<::pkg::JFoo>')
+    chained_obj = jni_generator.JniObject(parsed_chained, from_javap=False)
+    self.assertEqual(
+        {
+            t.java_class.full_name_with_slashes
+            for t in chained_obj.CollectTypesToBeLazilyDefined()
+        }, {'org/jni_zero/Chained', 'pkg/Foo'})
+    self.assertEqual(
+        {
+            c.full_name_with_slashes
+            for c in chained_obj.CollectClassesThatRequireAccessors()
+        }, {'org/jni_zero/Chained', 'pkg/Foo'})
+
+  def testFromJniBooleanCast(self):
+    contents = """
+package org.jni_zero;
+public class BoolTest {
+  @CalledByNative
+  public static @JniType("MyBool") boolean getBool() { return false; }
+
+  @CalledByNative
+  public static @JniType("MyInt") int getInt() { return 0; }
+}
+"""
+    parsed = _parse_java_file('BoolTest.java', contents)
+    by_name = {
+        m.name: m.signature.return_type
+        for m in parsed.classes_with_jni[0].called_by_natives
+    }
+    sb_bool = common.StringBuilder()
+    convert_type.from_jni_expression(sb_bool, '_ret', by_name['getBool'])
+    self.assertEqual(sb_bool.to_string(),
+                     'jni_zero::FromJniType<MyBool>(static_cast<bool>(_ret))')
+
+    sb_int = common.StringBuilder()
+    convert_type.from_jni_expression(sb_int, '_ret', by_name['getInt'])
+    self.assertEqual(sb_int.to_string(), 'jni_zero::FromJniType<MyInt>(_ret)')
+
+  def testNeedsImplicitArrayElementClassParam(self):
+    contents = """
+package org.jni_zero;
+import pkg.Foo;
+public class ArrayReturns {
+  @NativeMethods
+  interface Natives {
+    @JniType("std::vector<int32_t>") int[] getIntArray();
+    @JniType("std::vector<std::vector<int32_t>>") int[][] get2dIntArray();
+    @JniType("std::vector<std::string>") String[] getStringArray();
+    @JniType("std::vector<jni_zero::ScopedJavaLocalRef<jobject>>") Object[] getObjectArray();
+    @JniType("std::vector<CppFoo>") Foo[] getFooArray();
+    @JniType("std::vector<std::vector<CppFoo>>") Foo[][] get2dFooArray();
+  }
+}
+"""
+    parsed = _parse_java_file('ArrayReturns.java', contents)
+    by_name = {m.name: m.signature.return_type for m in parsed.proxy_methods}
+    self.assertFalse(
+        proxy.needs_implicit_array_element_class_param(by_name['getIntArray']))
+    self.assertIsNone(by_name['get2dIntArray'].java_class)
+    self.assertFalse(
+        proxy.needs_implicit_array_element_class_param(
+            by_name['get2dIntArray']))
+    self.assertFalse(
+        proxy.needs_implicit_array_element_class_param(
+            by_name['getStringArray']))
+    self.assertFalse(
+        proxy.needs_implicit_array_element_class_param(
+            by_name['getObjectArray']))
+    self.assertTrue(
+        proxy.needs_implicit_array_element_class_param(by_name['getFooArray']))
+    self.assertTrue(
+        proxy.needs_implicit_array_element_class_param(
+            by_name['get2dFooArray']))
+
+    # Verify 2D @JniType codegen (to_jni_expression & from_jni_expression) and
+    # leaf class emission in Java/Kotlin proxies (Foo.class, not Foo[].class).
+    jni_obj = jni_generator.JniObject(parsed, from_javap=False)
+    natives_by_name = {n.name: n for n in jni_obj.proxy_natives}
+    self.assertEqual(
+        proxy_impl_java._implicit_array_class_param(
+            natives_by_name['get2dFooArray'], jni_obj.type_resolver),
+        'Foo.class')
+    self.assertEqual(
+        proxy_impl_kotlin._implicit_array_class_param(
+            natives_by_name['get2dFooArray'], jni_obj.type_resolver),
+        'Foo::class.java')
+
+    sb = common.StringBuilder()
+    convert_type.to_jni_expression(sb, 'v', by_name['get2dIntArray'])
+    self.assertEqual(sb.to_string(),
+                     'jni_zero::ToJniType<JArray<JArray<int32_t>>>(v)')
+
+    sb = common.StringBuilder()
+    convert_type.to_jni_expression(sb, 'v', by_name['get2dFooArray'],
+                                   'jarrayClazz')
+    self.assertEqual(
+        sb.to_string(),
+        'jni_zero::ToJniType<JArray<JArray<::pkg::JFoo>>>(v, jarrayClazz)')
+
+    sb = common.StringBuilder()
+    convert_type.from_jni_expression(sb, 'v', by_name['get2dFooArray'])
+    self.assertEqual(
+        sb.to_string(),
+        'jni_zero::FromJniType<std::vector<std::vector<CppFoo>>>(\n'
+        '    jni_zero::CreateLeaky(env, '
+        'static_cast<JArray<JArray<::pkg::JFoo>>>(v)))')
 
 
 if __name__ == '__main__':

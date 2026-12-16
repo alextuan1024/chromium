@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.customtabs;
 
 import android.app.Activity;
 
+import org.chromium.base.CallbackController;
 import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -13,6 +14,7 @@ import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntent
 import org.chromium.chrome.browser.customtabs.content.CustomTabActivityNavigationController;
 import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.lifecycle.DestroyObserver;
+import org.chromium.chrome.browser.profiles.OtrProfileId;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
@@ -29,10 +31,10 @@ public class CustomTabIncognitoManager implements DestroyObserver {
     private final Activity mActivity;
     private final CustomTabActivityNavigationController mNavigationController;
     private final BrowserServicesIntentDataProvider mIntentDataProvider;
+    private final OneshotSupplier<ProfileProvider> mProfileProviderSupplier;
+    private final CallbackController mCallbackController = new CallbackController();
 
     private @Nullable IncognitoCustomTabHost mIncognitoTabHost;
-
-    private final OneshotSupplier<ProfileProvider> mProfileProviderSupplier;
 
     public CustomTabIncognitoManager(
             Activity activity,
@@ -57,6 +59,7 @@ public class CustomTabIncognitoManager implements DestroyObserver {
 
     @Override
     public void onDestroy() {
+        mCallbackController.destroy();
         if (mIncognitoTabHost != null) {
             IncognitoTabHostRegistry.getInstance().unregister(mIncognitoTabHost);
         }
@@ -71,9 +74,10 @@ public class CustomTabIncognitoManager implements DestroyObserver {
         if (profileProvider == null) return;
         Profile otrProfile = profileProvider.getOffTheRecordProfile();
         if (otrProfile != null
+                && !otrProfile.shutdownStarted()
                 && (!otrProfile.isPrimaryOtrProfile()
-                        || (!IncognitoTabHostUtils.doIncognitoTabsExist()
-                                && !IncognitoTabHostUtils.isIncognitoTabModelActive()))) {
+                        || (!IncognitoTabHostUtils.doIncognitoTabsExistForProfile(otrProfile)
+                                && !IncognitoTabHostUtils.isIncognitoTabModelActive(otrProfile)))) {
             ProfileManager.destroyWhenAppropriate(otrProfile);
         }
     }
@@ -85,23 +89,52 @@ public class CustomTabIncognitoManager implements DestroyObserver {
      */
     private class IncognitoCustomTabHost implements IncognitoTabHost {
         @Override
-        public boolean hasIncognitoTabs() {
-            return !mActivity.isFinishing();
+        public boolean hasIncognitoTabs(@Nullable Profile otrProfile) {
+            if (mActivity.isFinishing()) {
+                return false;
+            }
+            return otrProfile == null || isActiveModel(otrProfile);
         }
 
         @Override
-        public void closeAllIncognitoTabs() {
-            mNavigationController.finish(CustomTabActivityNavigationController.FinishReason.OTHER);
+        public void closeAllIncognitoTabs(
+                @Nullable Profile originalProfile, @Nullable OtrProfileId otrProfileId) {
+            assert originalProfile != null || otrProfileId == null;
+            if (otrProfileId != null && !otrProfileId.isPrimaryOtrId()) {
+                return;
+            }
+            if (originalProfile == null) {
+                mNavigationController.finish(
+                        CustomTabActivityNavigationController.FinishReason.OTHER);
+                return;
+            }
+            mProfileProviderSupplier.runSyncOrOnAvailable(
+                    mCallbackController.makeCancelable(
+                            profileProvider -> {
+                                if (IncognitoTabHostUtils.matchesOriginalProfile(
+                                        profileProvider, originalProfile)) {
+                                    mNavigationController.finish(
+                                            CustomTabActivityNavigationController.FinishReason
+                                                    .OTHER);
+                                }
+                            }));
         }
 
         @Override
-        public void closeAllIncognitoTabsOnInit() {
-            closeAllIncognitoTabs();
+        public void closeAllIncognitoTabsOnInit(
+                @Nullable Profile originalProfile, @Nullable OtrProfileId otrProfileId) {
+            closeAllIncognitoTabs(originalProfile, otrProfileId);
         }
 
         @Override
-        public boolean isActiveModel() {
-            return true;
+        public boolean isActiveModel(Profile otrProfile) {
+            ProfileProvider profileProvider = mProfileProviderSupplier.get();
+            if (profileProvider == null) {
+                // Fail closed while ProfileProvider is pending so the shared primary OTR profile
+                // is held from creation rather than from native init.
+                return otrProfile.isPrimaryOtrProfile();
+            }
+            return IncognitoTabHostUtils.matchesProfile(profileProvider, otrProfile);
         }
     }
 }

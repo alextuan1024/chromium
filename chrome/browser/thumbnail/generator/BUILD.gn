@@ -68,11 +68,9 @@ source_set("generator") {
 if (is_android) {
   android_library("java") {
     deps = [
-      ":jni_headers",
       ":proto_java",
       "//base:base_java",
       "//build/android:build_java",
-      "//chrome/browser/util:java",
       "//components/browser_ui/util/android:java",
       "//content/public/android:content_java",
       "//third_party/android_deps:protobuf_lite_runtime_java",
@@ -172,7 +170,6 @@ if (is_android) {
     ]
 
     deps = [
-      ":test_support_jni_headers",
       "//base:base_java",
       "//build/android:build_java",
       "//third_party/jni_zero:jni_zero_java",

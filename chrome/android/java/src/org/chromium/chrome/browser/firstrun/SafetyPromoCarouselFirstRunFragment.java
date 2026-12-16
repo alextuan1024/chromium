@@ -63,6 +63,19 @@ public class SafetyPromoCarouselFirstRunFragment extends Fragment implements Fir
     }
 
     @Override
+    public void onPause() {
+        // The card is only persisted when the carousel is paused, not when it is picked or swiped
+        // to. If Chrome dies without pausing (e.g. a crash), the FRE may resume on a card persisted
+        // earlier or on the overview.
+        if (mCoordinator != null) {
+            assumeNonNull(getPageDelegate())
+                    .getSafetyPromoFirstRunState()
+                    .persistActiveItem(mCoordinator.getActiveItem());
+        }
+        super.onPause();
+    }
+
+    @Override
     public void onDestroyView() {
         if (mCoordinator != null) {
             mCoordinator.destroy();
@@ -105,11 +118,13 @@ public class SafetyPromoCarouselFirstRunFragment extends Fragment implements Fir
 
     /**
      * Returns whether the change outdates the resources of inflated views. Of the changes that
-     * {@link FirstRunActivity} handles itself, only density and font scale affect the carousel's
-     * resources.
+     * {@link FirstRunActivity} handles itself, only density, font scale and screen size (which
+     * selects the large-screen dialog resources) affect the carousel's resources.
      */
     private static boolean haveResourcesChanged(Configuration oldConfig, Configuration newConfig) {
         return oldConfig.densityDpi != newConfig.densityDpi
-                || oldConfig.fontScale != newConfig.fontScale;
+                || oldConfig.fontScale != newConfig.fontScale
+                || oldConfig.isLayoutSizeAtLeast(Configuration.SCREENLAYOUT_SIZE_LARGE)
+                        != newConfig.isLayoutSizeAtLeast(Configuration.SCREENLAYOUT_SIZE_LARGE);
     }
 }

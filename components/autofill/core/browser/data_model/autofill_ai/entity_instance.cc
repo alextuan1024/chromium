@@ -22,6 +22,7 @@
 #include "base/check_op.h"
 #include "base/containers/flat_set.h"
 #include "base/feature_list.h"
+#include "base/i18n/language_tag.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
 #include "base/strings/escape.h"
@@ -47,9 +48,9 @@
 #include "components/autofill/core/browser/proto/server.pb.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/dense_set.h"
-#include "components/personal_context/proto/features/at_memory.pb.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 #include "url/url_constants.h"
 
 namespace autofill {
@@ -258,7 +259,7 @@ AttributeInstance::~AttributeInstance() = default;
 
 std::u16string AttributeInstance::GetInfo(
     std::optional<FieldType> unnormalized_field_type,
-    std::string_view app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::optional_ref<const AutofillFormatString> format_string) const {
   FieldType field_type = GetNormalizedFieldType(unnormalized_field_type);
   std::optional<AutofillFormatString> compatible_format_string =
@@ -328,33 +329,10 @@ VerificationStatus AttributeInstance::GetVerificationStatus(
       info_);
 }
 
-personal_context::proto::TypedValue AttributeInstance::GetTypedValue() const {
-  personal_context::proto::TypedValue typed_value;
-  std::visit(
-      absl::Overload{[&typed_value](const CountryInfo& country) {
-                       std::string code = country.GetCountryCode();
-                       if (!code.empty()) {
-                         typed_value.set_country_code(std::move(code));
-                       }
-                     },
-                     [&typed_value](const DateInfo& date) {
-                       personal_context::proto::Date date_proto =
-                           date.GetDateProto();
-                       if (date_proto.year() != 0 || date_proto.month() != 0 ||
-                           date_proto.day() != 0) {
-                         *typed_value.mutable_date() = std::move(date_proto);
-                       }
-                     },
-                     [](const NameInfo&) {}, [](const StateInfo&) {},
-                     [](const std::u16string&) {}},
-      info_);
-  return typed_value;
-}
-
 void AttributeInstance::SetInfo(
     std::optional<FieldType> unnormalized_field_type,
     const std::u16string& value,
-    std::string_view app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::optional_ref<const AutofillFormatString> format_string,
     VerificationStatus status) {
   FieldType field_type = GetNormalizedFieldType(unnormalized_field_type);
@@ -362,9 +340,9 @@ void AttributeInstance::SetInfo(
       absl::Overload{
           [&](CountryInfo& country) {
             // We assume that the given `value` is either a valid country code
-            // or a valid country name localized to the provided `app_locale`.
+            // or a valid country name localized to the application locale.
             if (!country.SetCountryFromCountryCode(value) &&
-                !country.SetCountryFromCountryName(value, app_locale)) {
+                !country.SetCountryFromCountryName(value)) {
               // In case `value` turns out to be neither of the two options
               // mentioned above, we reset the country value to indicate
               // failure.
@@ -487,7 +465,8 @@ std::ostream& operator<<(std::ostream& os,
 
 std::ostream& operator<<(std::ostream& os, const AttributeInstance& a) {
   os << a.type() << ": " << '"'
-     << a.GetInfo(a.type().field_type(), /*app_locale=*/"en-US",
+     << a.GetInfo(a.type().field_type(),
+                  /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
                   /*format_string=*/std::nullopt)
      << '"';
   return os;
@@ -805,7 +784,7 @@ bool EntityInstance::IsUnmaskedEntity() const {
              });
 }
 
-bool EntityInstance::IsAffiliatedWithUrl(const GURL& url) const {
+bool EntityInstance::IsAffiliatedWithOrigin(const url::Origin& origin) const {
   std::optional<AttributeType> domain_attr_type =
       GetDomainAttributeType(type());
   if (!domain_attr_type) {
@@ -821,7 +800,7 @@ bool EntityInstance::IsAffiliatedWithUrl(const GURL& url) const {
     return false;
   }
   return affiliations::IsExtendedPublicSuffixDomainMatch(
-      GetGURLFromDomain(domain_val), url, {});
+      GetGURLFromDomain(domain_val), origin.GetURL(), {});
 }
 
 EntityInstance EntityInstance::CopyWithNewEntityId(EntityId id) const {

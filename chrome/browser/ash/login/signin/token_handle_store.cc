@@ -4,6 +4,8 @@
 
 #include "chrome/browser/ash/login/signin/token_handle_store.h"
 
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -12,6 +14,7 @@
 #include "base/json/values_util.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/types/expected_macros.h"
 #include "components/account_id/account_id.h"
 #include "components/account_manager_core/chromeos/account_manager.h"
 #include "components/prefs/pref_registry_simple.h"
@@ -37,18 +40,19 @@ constexpr base::TimeDelta kCacheStatusTime = base::Hours(1);
 // hash of the OAuth refresh token from which the token handle was derived.
 constexpr char kTokenHandleMap[] = "ash.token_handle_map_post_refactoring";
 
-bool IsReauthRequired(const TokenHandleChecker::Status& status,
-                      bool user_has_gaia_password) {
+bool IsReauthRequired(const TokenHandleChecker::Status& status) {
   switch (status) {
     case TokenHandleChecker::Status::kUnknown:
     case TokenHandleChecker::Status::kValid:
       return false;
     case TokenHandleChecker::Status::kInvalid:
       return true;
+    // An expired token handle only requires re-authentication if the user is
+    // using their Gaia password for logging in.
     case TokenHandleChecker::Status::kExpired:
-      // When the status of the token is `kExpired`, enforce re-authentication
-      // only if the user is using their Gaia password for logging in.
-      return user_has_gaia_password;
+      return true;
+    case TokenHandleChecker::Status::kExpiredWithoutGaiaPassword:
+      return false;
   }
   NOTREACHED();
 }
@@ -69,7 +73,7 @@ void TokenHandleStore::RegisterPrefs(PrefRegistrySimple* registry) {
 }
 
 bool TokenHandleStore::HasToken(const AccountId& account_id) const {
-  const std::string* token =
+  std::optional<std::string_view> token =
       known_user_->FindStringPath(account_id, kTokenHandlePref);
   return token && !token->empty();
 }
@@ -107,33 +111,33 @@ void TokenHandleStore::IsReauthRequired(
     return;
   }
 
-  const std::string* token =
-      known_user_->FindStringPath(account_id, kTokenHandlePref);
-  if (!token) {
-    // A token fetch is still in flight and we do not have a token yet. This is
-    // not an error case, so no error handling or logging is required.
-    std::move(callback).Run(account_id, /*token=*/std::string(),
-                            /*reauth_required=*/false);
-    return;
-  }
+  ASSIGN_OR_RETURN(
+      std::string_view token,
+      known_user_->FindStringPath(account_id, kTokenHandlePref), [&] {
+        // A token fetch is still in flight and we do not have a token yet. This
+        // is not an error case, so no error handling or logging is required.
+        std::move(callback).Run(account_id, /*token=*/std::string(),
+                                /*reauth_required=*/false);
+      });
 
-  if (invalid_token_for_testing_ == *token) {
-    std::move(callback).Run(account_id, *token, /*reauth_required=*/true);
+  if (invalid_token_for_testing_ == token) {
+    std::move(callback).Run(account_id, std::string(token),
+                            /*reauth_required=*/true);
     return;
   }
 
   pending_callbacks_[account_id].push_back(std::move(callback));
 
   // Overwriting the `TokenHandleChecker` for `account_id` while the check is
-  // pending will effectively cancel the previous check, and issue and newer
-  // one. Destroying the previous instance of `TokenHandleChecker` will also
-  // destroy the owned `GaiaOAuthClient`, therefore invalidating the weak_ptrs
-  // referencing it.
+  // pending will effectively cancel the previous check, and issue a newer
+  // one. Destroying the previous instance of `TokenHandleChecker` cancels both
+  // of its asynchronous steps: the tokeninfo request made by the owned
+  // `GaiaOAuthClient`, and the Gaia password lookup for an expired token.
   pending_checks_[account_id] = std::make_unique<TokenHandleChecker>(
-      account_id, *token, url_loader_factory);
+      account_id, token, url_loader_factory, does_user_have_gaia_password_);
 
   pending_checks_[account_id]->StartCheck(base::BindOnce(
-      &TokenHandleStore::OnCheckToken, weak_factory_.GetWeakPtr()));
+      &TokenHandleStore::ReplyToTokenHandleCheck, weak_factory_.GetWeakPtr()));
 }
 
 void TokenHandleStore::StoreTokenHandle(const AccountId& account_id,
@@ -200,16 +204,17 @@ void TokenHandleStore::OnFetchToken(PrefService* token_handle_mapping_store,
   StoreTokenHandleMapping(token_handle_mapping_store, token,
                           refresh_token_hash);
 
-  // Reply to pending checks that were waiting on a new token handle to be
-  // fetched, if any.
-  if (pending_checks_.find(account_id) != pending_checks_.end()) {
-    OnCheckToken(account_id, token,
-                 /*status=*/TokenHandleChecker::Status::kValid);
-  }
-
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&TokenHandleStore::ScheduleFetcherDelete,
                                 weak_factory_.GetWeakPtr(), account_id));
+
+  // Cancel any pending check for the previous token handle and reply to
+  // callbacks that were waiting on a new token handle to be fetched, if any.
+  // This must come last: the callbacks run synchronously and may destroy
+  // `this` or the fetcher that owns `account_id`.
+  if (pending_checks_.contains(account_id)) {
+    CompletePendingCheck(account_id, token, /*reauth_required=*/false);
+  }
 }
 
 void TokenHandleStore::StoreTokenHandleMapping(
@@ -237,29 +242,17 @@ void TokenHandleStore::OnGetTokenHash(
     PrefService* token_handle_mapping_store,
     const std::string& token,
     const std::string& account_manager_stored_hash) const {
-  const std::string* prefs_stored_hash =
-      token_handle_mapping_store->GetDict(kTokenHandleMap).FindString(token);
-  if (!prefs_stored_hash) {
-    return;
-  }
+  ASSIGN_OR_RETURN(
+      std::string_view prefs_stored_hash,
+      token_handle_mapping_store->GetDict(kTokenHandleMap).FindStr(token),
+      [] {});
 
-  const bool hashes_match = (*prefs_stored_hash == account_manager_stored_hash);
+  const bool hashes_match = (prefs_stored_hash == account_manager_stored_hash);
   if (!hashes_match) {
     LOG(ERROR) << "Token handle check was performed against an older token";
   }
   base::UmaHistogramBoolean(
       "Login.IsTokenHandleInSyncWithRefreshTokenPostRefactoring", hashes_match);
-}
-
-void TokenHandleStore::OnCheckToken(const AccountId& account_id,
-                                    const std::string& token,
-                                    const TokenHandleChecker::Status& status) {
-  CHECK(pending_checks_.find(account_id) != pending_checks_.end());
-
-  does_user_have_gaia_password_.Run(
-      account_id,
-      base::BindOnce(&TokenHandleStore::ReplyToTokenHandleCheck,
-                     weak_factory_.GetWeakPtr(), token, account_id, status));
 }
 
 // This method maintains the following invariants:
@@ -271,13 +264,15 @@ void TokenHandleStore::OnCheckToken(const AccountId& account_id,
 // checks until we fetch a new token handle. At which point we'll reply to all
 // pending callbacks that the new token is valid.
 void TokenHandleStore::ReplyToTokenHandleCheck(
-    const std::string& token,
     const AccountId& account_id,
-    const TokenHandleChecker::Status& status,
-    std::optional<bool> user_has_gaia_password) {
-  if (const std::string* pref_status =
-          known_user_->FindStringPath(account_id, kTokenHandleStatusPref);
-      pref_status != nullptr && *pref_status == kTokenHandleStatusStale) {
+    const std::string& token,
+    const TokenHandleChecker::Status& status) {
+  // Only the most recent check can reply, since destroying a superseded
+  // `TokenHandleChecker` cancels its check.
+  CHECK(pending_checks_.contains(account_id));
+
+  if (known_user_->FindStringPath(account_id, kTokenHandleStatusPref) ==
+      kTokenHandleStatusStale) {
     // Token handle has been marked as stale, we defer replying to checks
     // until we fetch the new token handle.
     return;
@@ -289,14 +284,19 @@ void TokenHandleStore::ReplyToTokenHandleCheck(
                          base::TimeToValue(base::Time::Now()));
   }
 
-  bool is_reauth_required =
-      ::ash::IsReauthRequired(status, user_has_gaia_password.value_or(true));
+  bool is_reauth_required = ::ash::IsReauthRequired(status);
 
   if (is_reauth_required) {
     known_user_->SetStringPref(account_id, kTokenHandleStatusPref,
                                kTokenHandleStatusInvalid);
   }
 
+  CompletePendingCheck(account_id, token, is_reauth_required);
+}
+
+void TokenHandleStore::CompletePendingCheck(AccountId account_id,
+                                            std::string token,
+                                            bool reauth_required) {
   // Make sure that we delete pending checks before calling any
   // `TokenValidationCallback` callback.
   pending_checks_.erase(account_id);
@@ -304,8 +304,7 @@ void TokenHandleStore::ReplyToTokenHandleCheck(
   std::vector<TokenValidationCallback> callbacks =
       std::exchange(pending_callbacks_[account_id], {});
   for (auto& callback : callbacks) {
-    std::move(callback).Run(account_id, token,
-                            /*reauth_required=*/is_reauth_required);
+    std::move(callback).Run(account_id, token, reauth_required);
   }
 }
 
@@ -315,17 +314,13 @@ void TokenHandleStore::ScheduleFetcherDelete(const AccountId& account_id) {
 
 bool TokenHandleStore::HasTokenStatusInvalid(
     const AccountId& account_id) const {
-  const std::string* status =
-      known_user_->FindStringPath(account_id, kTokenHandleStatusPref);
-
-  return status && *status == kTokenHandleStatusInvalid;
+  return known_user_->FindStringPath(account_id, kTokenHandleStatusPref) ==
+         kTokenHandleStatusInvalid;
 }
 
 bool TokenHandleStore::IsTokenHandleStale(const AccountId& account_id) const {
-  const std::string* status =
-      known_user_->FindStringPath(account_id, kTokenHandleStatusPref);
-
-  return status && *status == kTokenHandleStatusStale;
+  return known_user_->FindStringPath(account_id, kTokenHandleStatusPref) ==
+         kTokenHandleStatusStale;
 }
 
 void TokenHandleStore::SetInvalidTokenForTesting(const char* token) {

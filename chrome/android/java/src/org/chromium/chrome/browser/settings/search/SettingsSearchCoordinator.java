@@ -45,7 +45,6 @@ import androidx.annotation.DimenRes;
 import androidx.annotation.IntDef;
 import androidx.annotation.VisibleForTesting;
 import androidx.appcompat.widget.ActionMenuView;
-import androidx.appcompat.widget.SearchView;
 import androidx.appcompat.widget.Toolbar;
 import androidx.appcompat.widget.TooltipCompat;
 import androidx.core.content.ContextCompat;
@@ -157,13 +156,13 @@ public class SettingsSearchCoordinator
     // FS_SEARCH: In search UI, entering queries and performing search
     // FS_RESULTS: After tapping one of the search results, navigating through them
     @VisibleForTesting(otherwise = PRIVATE)
-    static final int FS_SETTINGS = 0;
+    public static final int FS_SETTINGS = 0;
 
     @VisibleForTesting(otherwise = PRIVATE)
-    static final int FS_SEARCH = 1;
+    public static final int FS_SEARCH = 1;
 
     @VisibleForTesting(otherwise = PRIVATE)
-    static final int FS_RESULTS = 2;
+    public static final int FS_RESULTS = 2;
 
     private int mFragmentState;
 
@@ -190,6 +189,13 @@ public class SettingsSearchCoordinator
 
     // True once the search box margins in single-column layout are initialized.
     private boolean mSingleColumnWidthInitialized;
+
+    // True while the single-column search box Fade/ChangeBounds transition is running and its click
+    // listener is temporarily disabled.
+    private boolean mIsSearchBoxTransitioning;
+
+    // Latest sliding pane state reported by MultiColumnSettings.
+    private @MultiColumnSettings.SlideState int mSlideState = MultiColumnSettings.SlideState.CLOSED;
 
     // Toolbar search lens button shown in single-column MainSettings when the search bar is
     // scrolled completely out of view behind the toolbar, its intended visibility state, and
@@ -505,7 +511,10 @@ public class SettingsSearchCoordinator
         // The restored query text triggers the text listener to perform search, replaces
         // the restored fragment immediately with the same results, causing a flash. Removing
         // the search runnable prevents it.
-        if (mSearchRunnable != null) mHandler.removeCallbacks(mSearchRunnable);
+        if (mSearchRunnable != null) {
+            mHandler.removeCallbacks(mSearchRunnable);
+            mSearchRunnable = null;
+        }
     }
 
     @Override
@@ -528,6 +537,7 @@ public class SettingsSearchCoordinator
 
     @Override
     public void onSlideStateUpdated(@MultiColumnSettings.SlideState int state) {
+        mSlideState = state;
         updateSingleColumnSearchBoxVisibility();
     }
 
@@ -560,8 +570,8 @@ public class SettingsSearchCoordinator
         if (fm == null || fm.isStateSaved()) return;
 
         if (!oldAccessibilityState.equals(newAccessibilityState)) {
-            SettingsIndexData indexData = SettingsIndexData.getInstance();
-            if (indexData != null) {
+            SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(mProfile);
+            if (!indexData.needsIndexing()) {
                 indexData.setNeedsIndexing();
                 initIndex();
 
@@ -1051,23 +1061,44 @@ public class SettingsSearchCoordinator
             mHandler.post(() -> showUiInSingleColumn(searchBox, show));
             return;
         }
-        searchBox.setOnClickListener(
-                ViewUtils.emptyClickListener()); // Temporary disables search during the animation
-        Transition transition =
-                new TransitionSet()
-                        .addTransition(new Fade(show ? Fade.IN : Fade.OUT))
-                        .addTransition(new ChangeBounds())
-                        .setOrdering(TransitionSet.ORDERING_TOGETHER)
-                        .addListener(
-                                new TransitionListenerAdapter() {
-                                    @Override
-                                    public void onTransitionEnd(Transition transition) {
-                                        searchBox.setOnClickListener(v -> onClickSearchBox(v));
-                                        updateSearchUiWidth();
-                                    }
-                                });
         var parentView = (ViewGroup) findViewById(R.id.settings_activity);
-        TransitionManager.beginDelayedTransition(parentView, transition);
+        if (parentView != null && parentView.isLaidOut() && !mIsSearchBoxTransitioning) {
+            searchBox.setOnClickListener(
+                    ViewUtils.emptyClickListener()); // Temporarily disable search during animation
+            mIsSearchBoxTransitioning = true;
+            Transition transition =
+                    new TransitionSet()
+                            .addTransition(new Fade(show ? Fade.IN : Fade.OUT))
+                            .addTransition(new ChangeBounds())
+                            .setOrdering(TransitionSet.ORDERING_TOGETHER)
+                            .addListener(
+                                    new TransitionListenerAdapter() {
+                                        @Override
+                                        public void onTransitionEnd(Transition transition) {
+                                            mIsSearchBoxTransitioning = false;
+                                            searchBox.setOnClickListener(
+                                                    SettingsSearchCoordinator.this
+                                                            ::onClickSearchBox);
+                                            updateSearchUiWidth();
+                                        }
+
+                                        @Override
+                                        public void onTransitionCancel(Transition transition) {
+                                            mIsSearchBoxTransitioning = false;
+                                            searchBox.setOnClickListener(
+                                                    SettingsSearchCoordinator.this
+                                                            ::onClickSearchBox);
+                                        }
+                                    });
+            TransitionManager.beginDelayedTransition(parentView, transition);
+        } else {
+            if (parentView != null) {
+                TransitionManager.endTransitions(parentView);
+            }
+            mIsSearchBoxTransitioning = false;
+            searchBox.setOnClickListener(this::onClickSearchBox);
+            updateSearchUiWidth();
+        }
         searchBox.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show && shouldAutoFocusSearchBox()) {
             requestAccessibilityFocus(searchBox);
@@ -1122,7 +1153,7 @@ public class SettingsSearchCoordinator
         return !mMultiColumnSettings.isLayoutOpen();
     }
 
-    private @Nullable View getHelpMenuView() {
+    private @Nullable View getOptionsMenuView() {
         Toolbar toolbar = requireViewById(R.id.action_bar);
         for (int i = 0; i < toolbar.getChildCount(); i++) {
             View child = toolbar.getChildAt(i);
@@ -1160,10 +1191,7 @@ public class SettingsSearchCoordinator
      * will only build if necessary.
      */
     public static SettingsIndexData ensureIndexBuilt(Context context, Profile profile) {
-        SettingsIndexData indexData = SettingsIndexData.getInstance();
-        if (indexData == null) {
-            indexData = SettingsIndexData.createInstance();
-        }
+        SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(profile);
 
         if (indexData.needsIndexing()) {
             buildIndexInternal(context, profile, indexData);
@@ -1295,7 +1323,11 @@ public class SettingsSearchCoordinator
             updateSingleColumnSearchUiWidth();
         }
 
-        updateHelpMenuVisibility();
+        // Rebuild the standalone SettingsActivity options menu so SettingsMenuHelper removes help
+        // items while search is open and keeps detail-page actions (such as delete). SettingsInTab
+        // manages its toolbar menu directly and must not invalidate the host activity's menu.
+        if (!mShownInTab) mActivity.invalidateOptionsMenu();
+        updateOptionsMenuVisibility();
         adjustTalkbackTraversalOrder(queryContainer);
     }
 
@@ -1391,10 +1423,14 @@ public class SettingsSearchCoordinator
         mBackActionCallback.setEnabled(false);
         mUpdateFirstVisibleTitle.onResult(0);
 
-        updateHelpMenuVisibility();
+        // Rebuild the standalone SettingsActivity options menu so SettingsMenuHelper restores help
+        // items now that search has closed. SettingsInTab manages its toolbar menu directly and
+        // must not invalidate the host activity's menu.
+        if (!mShownInTab) mActivity.invalidateOptionsMenu();
+        updateOptionsMenuVisibility();
         adjustTalkbackTraversalOrder(searchBox);
         logExitReason();
-        RecentSearchQueue.getInstance().flushIfDirty();
+        RecentSearchQueue.getInstance(mProfile).flushIfDirty();
     }
 
     private void logExitReason() {
@@ -1410,15 +1446,15 @@ public class SettingsSearchCoordinator
         }
     }
 
-    /** Update the visibility of the help menu on the toolbar. */
-    public void updateHelpMenuVisibility() {
-        ViewGroup menuView = (ViewGroup) getHelpMenuView();
+    /** Update the visibility of the toolbar options menu. */
+    public void updateOptionsMenuVisibility() {
+        View menuView = getOptionsMenuView();
         if (menuView == null) {
             if (mShownInTab && (mActionBar == null || !hasVisibleMenuItems(mActionBar.getMenu()))) {
                 updateSearchUiWidth();
                 return;
             }
-            mHandler.post(this::updateHelpMenuVisibility);
+            mHandler.post(this::updateOptionsMenuVisibility);
             return;
         }
 
@@ -1428,17 +1464,7 @@ public class SettingsSearchCoordinator
                     // theme switch. https://crbug.com/545872336
                     if (mActivity.isFinishing() || mActivity.isDestroyed() || mIsDestroyed) return;
 
-                    boolean show = shouldShowHelpMenu();
-                    if (!show) {
-                        // Should show menu if we have the search view.
-                        for (int i = 0; i < menuView.getChildCount(); i++) {
-                            View button = menuView.getChildAt(i);
-                            if (button instanceof SearchView) {
-                                show = true;
-                                break;
-                            }
-                        }
-                    }
+                    boolean show = shouldShowOptionsMenu();
                     menuView.setVisibility(show ? View.VISIBLE : View.GONE);
                     updateSearchUiWidth();
                     if (show && menuView.getWidth() == 0) {
@@ -1468,8 +1494,8 @@ public class SettingsSearchCoordinator
         queryEdit.requestFocus();
         // Search again to reflect the changes to the index that might have been made
         // while browsing results.
-        SettingsIndexData indexData = SettingsIndexData.getInstance();
-        if (indexData != null && indexData.shouldRefreshResult()) {
+        SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(mProfile);
+        if (indexData.shouldRefreshResult()) {
             if (indexData.needsIndexing()) initIndex();
             onQueryUpdated(queryEdit.getText().toString());
             indexData.setRefreshResult(false);
@@ -1552,7 +1578,7 @@ public class SettingsSearchCoordinator
     @VisibleForTesting(otherwise = PRIVATE)
     ArrayList<SettingsIndexData.Entry> getRecentSearchesInIndex() {
         ArrayList<SettingsIndexData.Entry> entries = new ArrayList<>();
-        var recentSearches = RecentSearchQueue.getInstance().values();
+        var recentSearches = RecentSearchQueue.getInstance(mProfile).values();
         if (recentSearches.isEmpty()) return entries;
 
         SettingsIndexData indexData = ensureIndexBuilt(mActivity, mProfile);
@@ -1579,7 +1605,7 @@ public class SettingsSearchCoordinator
     }
 
     public void deleteRecentSearches() {
-        RecentSearchQueue.getInstance().clearAndPersist();
+        RecentSearchQueue.getInstance(mProfile).clearAndPersist();
         clearFragment(R.drawable.settings_zero_state, /* addToBackStack= */ false, emptyRunnable());
     }
 
@@ -1652,14 +1678,14 @@ public class SettingsSearchCoordinator
     }
 
     private int getMenuWidth() {
-        View menuView = getHelpMenuView();
+        View menuView = getOptionsMenuView();
         return menuView != null && menuView.getVisibility() == View.VISIBLE
                 ? menuView.getWidth()
                 : 0;
     }
 
     private boolean hasMenuIcon() {
-        View menuView = getHelpMenuView();
+        View menuView = getOptionsMenuView();
         return menuView != null && menuView.getVisibility() == View.VISIBLE;
     }
 
@@ -1847,9 +1873,9 @@ public class SettingsSearchCoordinator
 
         boolean useMultiColumn = mUseMultiColumnSupplier.getAsBoolean();
 
-        // Changing the layout restarts the activity, and in which case the help icon should remain
-        // invisible if in the search or results view.
-        updateHelpMenuVisibility();
+        // Changing the layout restarts the activity; refresh options menu visibility for the
+        // current search state.
+        updateOptionsMenuVisibility();
 
         if (useMultiColumn == mUseMultiColumn) {
             // Resizing/rotation could only change the window width. Adjust search bar UI in
@@ -1975,18 +2001,18 @@ public class SettingsSearchCoordinator
     }
 
     /**
-     * Single source of truth for whether the help menu should be visible. Currently, it is visible
-     * only when we are in the main Settings state, not during Search or Results. For SettingsInTab,
-     * it is visible only when the options menu has visible items.
+     * Single source of truth for whether the toolbar options menu should be visible. The menu is
+     * hidden during Search ({@link #FS_SEARCH}). During Results ({@link #FS_RESULTS}) and for
+     * SettingsInTab in {@link #FS_SETTINGS}, it is visible only when the options menu has visible
+     * items (for example, the delete icon on payment card editors or a local search action).
      */
-    private boolean shouldShowHelpMenu() {
-        if (mFragmentState != FS_SETTINGS) return false;
-
-        if (mShownInTab) {
-            return mActionBar != null && hasVisibleMenuItems(mActionBar.getMenu());
-        }
-
-        return true;
+    private boolean shouldShowOptionsMenu() {
+        return switch (mFragmentState) {
+            case FS_SEARCH -> false;
+            case FS_RESULTS -> hasVisibleMenuItems(mActionBar.getMenu());
+            case FS_SETTINGS -> !mShownInTab || hasVisibleMenuItems(mActionBar.getMenu());
+            default -> false;
+        };
     }
 
     private static boolean hasVisibleMenuItems(@Nullable Menu menu) {
@@ -2096,6 +2122,7 @@ public class SettingsSearchCoordinator
             // We sets some delay before initiating search (see postDelayed() below) so that
             // we can perform search only when user is likely to have typed the entire query.
             mHandler.removeCallbacks(mSearchRunnable);
+            mSearchRunnable = null;
         }
         if (!query.isEmpty()) {
             mQueryEntered = true;
@@ -2158,7 +2185,7 @@ public class SettingsSearchCoordinator
         RecordHistogram.recordEnumeratedHistogram(
                 "Settings.Search.ExitReason", ExitReason.CLICKED_RESULT, ExitReason.COUNT);
         mExitReasonLogged = true; // Avoid double-logging when search is exited
-        RecentSearchQueue.getInstance().add(entry);
+        RecentSearchQueue.getInstance(mProfile).add(entry);
         EditText queryEdit = requireViewById(R.id.search_query);
         KeyboardUtils.hideAndroidSoftKeyboard(queryEdit);
         if (preferenceFragment == null) {
@@ -2231,7 +2258,7 @@ public class SettingsSearchCoordinator
     }
 
     public void onStop() {
-        RecentSearchQueue.getInstance().flushIfDirty();
+        RecentSearchQueue.getInstance(mProfile).flushIfDirty();
     }
 
     public void onSaveInstanceState(Bundle outState) {
@@ -2259,11 +2286,11 @@ public class SettingsSearchCoordinator
         }
         // Title supplier should be nulled out as we step out of Settings for cleanup.
         SearchResultsPreferenceFragment.reset();
-        SettingsIndexData.reset();
+        SettingsIndexDataHolder.resetForProfile(mProfile);
         mHandler.removeCallbacksAndMessages(null);
         mContainmentHelper.destroy();
 
-        RecentSearchQueue.getInstance().persistToDiskAndReset();
+        RecentSearchQueue.getInstance(mProfile).persistToDiskAndReset();
         if (mFragmentState != FS_SETTINGS) {
             logExitReason();
         }
@@ -2272,14 +2299,41 @@ public class SettingsSearchCoordinator
 
     private void restoreRecentSearches() {
         try {
-            RecentSearchQueue.getInstance().restoreFromDisk();
+            RecentSearchQueue.getInstance(mProfile).restoreFromDisk();
         } catch (IllegalArgumentException e) {
             ChromePureJavaExceptionReporter.reportJavaException(e);
         }
     }
 
+    public int getFragmentStateForTesting() {
+        return mFragmentState;
+    }
+
+    public boolean isSearchPendingForTesting() {
+        return mSearchRunnable != null;
+    }
+
+    public boolean isSearchBoxReadyForTesting() {
+        View searchBox = findViewById(R.id.search_box);
+        return searchBox != null
+                && searchBox.isShown()
+                && (mUseMultiColumn
+                        || (!mIsSearchBoxTransitioning
+                                && mSingleColumnWidthInitialized
+                                && mSlideState == MultiColumnSettings.SlideState.CLOSED));
+    }
+
+    public boolean isDetailPaneOpenForTesting() {
+        return mMultiColumnSettings.isLayoutOpen();
+    }
+
+    public @Nullable Fragment getDetailFragmentForTesting() {
+        FragmentManager fm = getSettingsFragmentManager();
+        return fm != null ? fm.findFragmentById(R.id.preferences_detail) : null;
+    }
+
     boolean hasRecentSearchEntriesForTesting() {
-        return !RecentSearchQueue.getInstance().isEmpty();
+        return !RecentSearchQueue.getInstance(mProfile).isEmpty();
     }
 
     void setUseMultiColumnForTesting(boolean useMultiColumn) {

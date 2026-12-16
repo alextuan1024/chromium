@@ -4,7 +4,6 @@
 
 #include "components/variations/variations_seed_store.h"
 
-#include <array>
 #include <memory>
 #include <string_view>
 #include <tuple>
@@ -15,15 +14,16 @@
 #include "base/build_time.h"
 #include "base/byte_size.h"
 #include "base/check.h"
-#include "base/check_op.h"
+#include "base/containers/span.h"
+#include "base/containers/to_vector.h"
 #include "base/debug/dump_without_crashing.h"
+#include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
 #include "base/metrics/field_trial.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_view_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
@@ -54,9 +54,6 @@
 #include "components/variations/variations_safe_seed_store.h"
 #include "components/variations/variations_switches.h"
 #include "components/variations/variations_test_utils.h"
-#include "crypto/hash.h"
-#include "crypto/keypair.h"
-#include "crypto/sign.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
@@ -421,48 +418,6 @@ void CheckSafeSeedAndSeedPrefsAreCleared(const TestingPrefServiceSimple& prefs,
   EXPECT_TRUE(PrefHasDefaultValue(prefs, prefs::kVariationsSafeSeedLocale));
 }
 
-// Helper that generates a real ML-DSA-44 + ECDSA P-256 keypair and signs seeds
-// using the exact Tink COMPOSITE_SIGN_MLDSA_44_ECDSA_P256_TINK_RAW scheme.
-struct TestHybridKeyPair {
-  TestHybridKeyPair()
-      : mldsa_priv(std::make_unique<MLDSA44_private_key>()),
-        ecdsa_priv(crypto::keypair::PrivateKey::GenerateEcP256()) {
-    uint8_t mldsa_seed[MLDSA_SEED_BYTES];
-    CHECK(MLDSA44_generate_key(mldsa_pub.data(), mldsa_seed, mldsa_priv.get()));
-    ecdsa_pub = crypto::keypair::PublicKey::FromPrivateKey(ecdsa_priv)
-                    .ToUncompressedX962Point();
-    CHECK_EQ(ecdsa_pub.size(), 65u);
-  }
-
-  std::vector<uint8_t> SignRaw(const std::string& seed_bytes) const {
-    constexpr std::string_view kPrefix = "CompositeAlgorithmSignatures2025";
-    constexpr std::string_view kLabel = "COMPSIG-MLDSA44-ECDSA-P256-SHA256";
-    const auto seed_hash = crypto::hash::Sha256(seed_bytes);
-    const std::string m_prime =
-        base::StrCat({kPrefix, kLabel, std::string_view("\0", 1),
-                      base::as_string_view(seed_hash)});
-    const base::span<const uint8_t> m_prime_bytes = base::as_byte_span(m_prime);
-
-    std::vector<uint8_t> raw_sig(MLDSA44_SIGNATURE_BYTES);
-    CHECK(MLDSA44_sign(raw_sig.data(), mldsa_priv.get(), m_prime_bytes.data(),
-                       m_prime_bytes.size(), base::as_byte_span(kLabel).data(),
-                       kLabel.size()));
-    std::vector<uint8_t> ecdsa_sig = crypto::sign::Sign(
-        crypto::sign::SignatureKind::ECDSA_SHA256, ecdsa_priv, m_prime_bytes);
-    raw_sig.insert(raw_sig.end(), ecdsa_sig.begin(), ecdsa_sig.end());
-    return raw_sig;
-  }
-
-  std::string SignHeader(const std::string& seed_bytes, uint32_t key_id) const {
-    return base::StrCat({base::NumberToString(key_id), ":",
-                         base::Base64Encode(SignRaw(seed_bytes))});
-  }
-
-  std::unique_ptr<MLDSA44_private_key> mldsa_priv;
-  std::array<uint8_t, MLDSA44_PUBLIC_KEY_BYTES> mldsa_pub = {};
-  crypto::keypair::PrivateKey ecdsa_priv;
-  std::vector<uint8_t> ecdsa_pub;
-};
 }  // namespace
 
 class VariationsSeedStoreTest : public ::testing::Test {
@@ -507,6 +462,38 @@ class SeedStoreGroupTestBase : public ::testing::Test {
   }
 
   ~SeedStoreGroupTestBase() override = default;
+
+  void WriteRegularSeedToFile(std::string_view seed_data) {
+    ASSERT_TRUE(
+        base::WriteFile(temp_dir_.GetPath().Append(kSeedFilename), seed_data));
+  }
+
+  void WriteSafeSeedToFile(std::string_view seed_data) {
+    ASSERT_TRUE(base::WriteFile(temp_dir_.GetPath().Append(kSafeSeedFilename),
+                                seed_data));
+  }
+
+  void WriteTestRegularSeedToFile() {
+    WriteRegularSeedToFile(SeedReaderWriter::CompressForSeedFileForTesting(
+        CreateTestStoredSeedInfo().SerializeAsString()));
+  }
+
+  void WriteTestSafeSeedToFile() {
+    WriteSafeSeedToFile(SeedReaderWriter::CompressForSeedFileForTesting(
+        CreateTestStoredSeedInfo().SerializeAsString()));
+  }
+
+  StoredSeedInfo CreateTestStoredSeedInfo() {
+    StoredSeedInfo stored_seed_info;
+    stored_seed_info.set_data("seed data");
+    stored_seed_info.set_signature("a test signature, ignored.");
+    stored_seed_info.set_milestone(1);
+    stored_seed_info.set_seed_date(12345);
+    stored_seed_info.set_client_fetch_time(12345);
+    stored_seed_info.set_session_country_code("us");
+    stored_seed_info.set_permanent_country_code("us");
+    return stored_seed_info;
+  }
 
  protected:
   base::test::ScopedFeatureList scoped_feature_list_;
@@ -1015,38 +1002,6 @@ class LoadSeedDataSeedFilesGroupBase : public SeedStoreGroupTestBase {
   explicit LoadSeedDataSeedFilesGroupBase(
       const SeedFieldsPrefs& seed_fields_prefs)
       : SeedStoreGroupTestBase(seed_fields_prefs, kSeedFilesGroup) {}
-
-  void WriteRegularSeedToFile(std::string_view seed_data) {
-    ASSERT_TRUE(
-        base::WriteFile(temp_dir_.GetPath().Append(kSeedFilename), seed_data));
-  }
-
-  void WriteSafeSeedToFile(std::string_view seed_data) {
-    ASSERT_TRUE(base::WriteFile(temp_dir_.GetPath().Append(kSafeSeedFilename),
-                                seed_data));
-  }
-
-  void WriteTestRegularSeedToFile() {
-    WriteRegularSeedToFile(SeedReaderWriter::CompressForSeedFileForTesting(
-        CreateTestStoredSeedInfo().SerializeAsString()));
-  }
-
-  void WriteTestSafeSeedToFile() {
-    WriteSafeSeedToFile(SeedReaderWriter::CompressForSeedFileForTesting(
-        CreateTestStoredSeedInfo().SerializeAsString()));
-  }
-
-  StoredSeedInfo CreateTestStoredSeedInfo() {
-    StoredSeedInfo stored_seed_info;
-    stored_seed_info.set_data("seed data");
-    stored_seed_info.set_signature("a test signature, ignored.");
-    stored_seed_info.set_milestone(1);
-    stored_seed_info.set_seed_date(12345);
-    stored_seed_info.set_client_fetch_time(12345);
-    stored_seed_info.set_session_country_code("us");
-    stored_seed_info.set_permanent_country_code("us");
-    return stored_seed_info;
-  }
 };
 
 class LoadSeedDataSeedFilesGroupTest : public LoadSeedDataSeedFilesGroupBase {
@@ -1734,7 +1689,7 @@ TEST_P(StoreSeedDataSeedFilesGroupTest, ImportInitialSeedCommitsPendingWrite) {
 
   const std::string serialized_seed = SerializeSeed(CreateTestSeed());
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = serialized_seed;
+  initial_seed->data = base::ToVector(base::as_byte_span(serialized_seed));
   initial_seed->signature = "signature";
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
@@ -1773,7 +1728,7 @@ TEST_P(StoreSeedDataSeedFilesGroupTest,
   bool consumed = false;
   const std::string serialized_seed = SerializeSeed(CreateTestSeed());
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = serialized_seed;
+  initial_seed->data = base::ToVector(base::as_byte_span(serialized_seed));
   initial_seed->signature = "signature";
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
@@ -1831,7 +1786,8 @@ TEST_P(StoreSeedDataSeedFilesGroupTest,
   VariationsSeed duplicate_seed = CreateTestSeed();
   duplicate_seed.set_serial_number("new_serial");
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = SerializeSeed(duplicate_seed);
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(SerializeSeed(duplicate_seed)));
   initial_seed->signature = "new_signature";
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
@@ -2557,61 +2513,74 @@ class LoadSafeSeedDataSeedFilesGroupTest
       : LoadSeedDataSeedFilesGroupBase(kSafeSeedFieldsPrefs) {}
 };
 
-TEST_F(LoadSafeSeedDataSeedFilesGroupTest, SafeSeedStartupReadTrialGroups) {
+// Keep each trial configuration in its own fixture. ScopedFeatureList only
+// fences ThreadPool tasks; this fixture also owns a dedicated writer thread.
+// Its feature list must outlive both the writer thread and the TaskEnvironment.
+class SafeSeedStartupReadTrialGroupsTest
+    : public LoadSafeSeedDataSeedFilesGroupTest,
+      public ::testing::WithParamInterface<
+          std::tuple<version_info::Channel, bool>> {};
+
+TEST_P(SafeSeedStartupReadTrialGroupsTest, SafeSeedStartupReadTrialGroups) {
+  const auto [channel, deferred] = GetParam();
+  SCOPED_TRACE(static_cast<int>(channel));
+  SCOPED_TRACE(deferred);
   WriteTestSafeSeedToFile();
-  for (auto channel :
-       {version_info::Channel::CANARY, version_info::Channel::DEV,
-        version_info::Channel::BETA}) {
-    for (bool deferred : {false, true}) {
-      SCOPED_TRACE(static_cast<int>(channel));
-      SCOPED_TRACE(deferred);
-      base::test::ScopedFeatureList scoped_trials;
-      scoped_trials.InitWithEmptyFeatureAndFieldTrialLists();
-      SetUpSeedFileTrial(kSeedFilesGroup);
-      MockEntropyProviders entropy(
-          MockEntropyProviders::Results{.low_entropy = deferred ? 0.51 : 0.49});
-      base::HistogramTester histograms;
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = deferred ? 0.51 : 0.49});
+  base::HistogramTester histograms;
 
-      VariationsSafeSeedStore safe_store(&prefs_, temp_dir_.GetPath(), channel,
-                                         &entropy);
-      const char* expected_group = deferred ? kSafeSeedStartupReadTreatmentGroup
-                                            : kSafeSeedStartupReadControlGroup;
-      // Both groups must be reported, even before a deferred reader is used.
-      std::vector<ActiveGroupId> active_groups;
-      GetFieldTrialActiveGroupIds(/*suffix=*/"", &active_groups);
-      EXPECT_TRUE(ContainsTrialAndGroupName(
-          active_groups, kSafeSeedStartupReadTrial, expected_group));
-      EXPECT_EQ(safe_store.GetSeedReaderWriterForTesting()
-                    ->stored_seed_data_for_testing()
-                    .has_value(),
-                !deferred);
-      histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe",
-                                  deferred ? 0 : 1);
+  VariationsSafeSeedStore safe_store(&prefs_, temp_dir_.GetPath(), channel,
+                                     &entropy);
+  const char* expected_group = deferred ? kSafeSeedStartupReadTreatmentGroup
+                                        : kSafeSeedStartupReadControlGroup;
+  // Both groups must be reported, even before a deferred reader is used.
+  std::vector<ActiveGroupId> active_groups;
+  GetFieldTrialActiveGroupIds(/*suffix=*/"", &active_groups);
+  EXPECT_TRUE(ContainsTrialAndGroupName(
+      active_groups, kSafeSeedStartupReadTrial, expected_group));
+  EXPECT_EQ(safe_store.GetSeedReaderWriterForTesting()
+                ->stored_seed_data_for_testing()
+                .has_value(),
+            !deferred);
+  histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe",
+                              deferred ? 0 : 1);
 
-      std::string seed_data;
-      std::string signature;
-      EXPECT_EQ(safe_store.ReadSeedData(&seed_data, &signature),
-                LoadSeedResult::kSuccess);
-      EXPECT_EQ(seed_data, "seed data");
-      histograms.ExpectUniqueSample("Variations.SeedFileReadResult.Safe",
-                                    LoadSeedResult::kSuccess, 1);
+  std::string seed_data;
+  std::string signature;
+  EXPECT_EQ(safe_store.ReadSeedData(&seed_data, &signature),
+            LoadSeedResult::kSuccess);
+  EXPECT_EQ(seed_data, "seed data");
+  histograms.ExpectUniqueSample("Variations.SeedFileReadResult.Safe",
+                                LoadSeedResult::kSuccess, 1);
 
-      // Creating another store reuses the assignment rather than rerandomizing.
-      MockEntropyProviders other_entropy(MockEntropyProviders::Results{
-          .low_entropy =
-              deferred ? kAlwaysUseFirstGroup : kAlwaysUseLastGroup});
-      VariationsSafeSeedStore other_store(&prefs_, temp_dir_.GetPath(), channel,
-                                          &other_entropy);
-      EXPECT_EQ(other_store.GetSeedReaderWriterForTesting()
-                    ->stored_seed_data_for_testing()
-                    .has_value(),
-                !deferred);
-    }
-  }
+  // Creating another store reuses the assignment rather than rerandomizing.
+  MockEntropyProviders other_entropy(MockEntropyProviders::Results{
+      .low_entropy = deferred ? kAlwaysUseFirstGroup : kAlwaysUseLastGroup});
+  VariationsSafeSeedStore other_store(&prefs_, temp_dir_.GetPath(), channel,
+                                      &other_entropy);
+  EXPECT_EQ(other_store.GetSeedReaderWriterForTesting()
+                ->stored_seed_data_for_testing()
+                .has_value(),
+            !deferred);
+}
 
-  // Safe can be constructed before Latest has set up the storage trial.
-  base::test::ScopedFeatureList scoped_trials;
-  scoped_trials.InitWithEmptyFeatureAndFieldTrialLists();
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    SafeSeedStartupReadTrialGroupsTest,
+    ::testing::Combine(::testing::Values(version_info::Channel::CANARY,
+                                         version_info::Channel::DEV,
+                                         version_info::Channel::BETA),
+                       ::testing::Bool()));
+
+class SafeSeedStartupReadTrialSetupTest : public SeedStoreGroupTestBase {
+ public:
+  SafeSeedStartupReadTrialSetupTest()
+      : SeedStoreGroupTestBase(kSafeSeedFieldsPrefs, kNoGroup) {}
+};
+
+TEST_F(SafeSeedStartupReadTrialSetupTest, SetsUpStorageTrialBeforeLatest) {
+  EXPECT_FALSE(base::FieldTrialList::TrialExists(kSeedFileTrial));
   MockEntropyProviders entropy(
       MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
   VariationsSafeSeedStore safe_store(&prefs_, temp_dir_.GetPath(),
@@ -2621,65 +2590,82 @@ TEST_F(LoadSafeSeedDataSeedFilesGroupTest, SafeSeedStartupReadTrialGroups) {
   EXPECT_TRUE(base::FieldTrialList::IsTrialActive(kSafeSeedStartupReadTrial));
 }
 
-TEST_F(LoadSafeSeedDataSeedFilesGroupTest,
-       SafeSeedStartupReadTrialHonorsForcedGroups) {
+class SafeSeedStartupReadTrialForcedGroupTest
+    : public LoadSafeSeedDataSeedFilesGroupTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(SafeSeedStartupReadTrialForcedGroupTest, HonorsForcedGroups) {
   WriteTestSafeSeedToFile();
-  for (const char* group :
-       {kSafeSeedStartupReadControlGroup, kSafeSeedStartupReadTreatmentGroup}) {
-    SCOPED_TRACE(group);
-    base::test::ScopedFeatureList scoped_trials;
-    scoped_trials.InitWithEmptyFeatureAndFieldTrialLists();
-    SetUpSeedFileTrial(kSeedFilesGroup);
-    ASSERT_TRUE(base::FieldTrialList::CreateFieldTrial(
-        kSafeSeedStartupReadTrial, group));
-    MockEntropyProviders entropy(
-        MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
-    VariationsSafeSeedStore safe_store(&prefs_, temp_dir_.GetPath(),
-                                       version_info::Channel::DEV, &entropy);
-    EXPECT_TRUE(base::FieldTrialList::IsTrialActive(kSafeSeedStartupReadTrial));
-    EXPECT_EQ(safe_store.GetSeedReaderWriterForTesting()
-                  ->stored_seed_data_for_testing()
-                  .has_value(),
-              std::string_view(group) == kSafeSeedStartupReadControlGroup);
-  }
+  const char* group = GetParam();
+  SCOPED_TRACE(group);
+  ASSERT_TRUE(
+      base::FieldTrialList::CreateFieldTrial(kSafeSeedStartupReadTrial, group));
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
+  VariationsSafeSeedStore safe_store(&prefs_, temp_dir_.GetPath(),
+                                     version_info::Channel::DEV, &entropy);
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(kSafeSeedStartupReadTrial));
+  EXPECT_EQ(safe_store.GetSeedReaderWriterForTesting()
+                ->stored_seed_data_for_testing()
+                .has_value(),
+            std::string_view(group) == kSafeSeedStartupReadControlGroup);
 }
 
-TEST_F(LoadSafeSeedDataSeedFilesGroupTest,
-       SafeSeedStartupReadTrialExcludesIneligibleClients) {
-  WriteTestSafeSeedToFile();
-  struct TestCase {
-    version_info::Channel channel;
-    std::string_view storage_group;
-    bool has_directory = true;
-    bool has_entropy = true;
-  };
-  const TestCase cases[] = {
-      {version_info::Channel::DEV, kSeedFilesGroup, false},
-      {version_info::Channel::DEV, kSeedFilesGroup, true, false},
-      {version_info::Channel::STABLE, kSeedFilesGroup},
-      {version_info::Channel::UNKNOWN, kSeedFilesGroup},
-      {version_info::Channel::BETA, kDefaultGroup},
-      {version_info::Channel::DEV, kControlGroup},
-  };
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(static_cast<int>(test_case.channel));
-    SCOPED_TRACE(test_case.storage_group);
-    SCOPED_TRACE(test_case.has_directory);
-    SCOPED_TRACE(test_case.has_entropy);
-    base::test::ScopedFeatureList scoped_trials;
-    scoped_trials.InitWithEmptyFeatureAndFieldTrialLists();
-    SetUpSeedFileTrial(test_case.storage_group);
-    MockEntropyProviders entropy(
-        MockEntropyProviders::Results{.low_entropy = kAlwaysUseFirstGroup});
-    VariationsSafeSeedStore safe_store(
-        &prefs_,
-        test_case.has_directory ? temp_dir_.GetPath() : base::FilePath(),
-        test_case.channel, test_case.has_entropy ? &entropy : nullptr);
-    EXPECT_FALSE(base::FieldTrialList::TrialExists(kSafeSeedStartupReadTrial));
-    // Nonparticipants must be ready for synchronous metadata access.
-    safe_store.GetMilestone();
+INSTANTIATE_TEST_SUITE_P(All,
+                         SafeSeedStartupReadTrialForcedGroupTest,
+                         ::testing::Values(kSafeSeedStartupReadControlGroup,
+                                           kSafeSeedStartupReadTreatmentGroup));
+
+struct SafeSeedStartupReadTrialEligibilityParams {
+  version_info::Channel channel;
+  std::string_view storage_group;
+  bool has_directory = true;
+  bool has_entropy = true;
+};
+
+class SafeSeedStartupReadTrialEligibilityTest
+    : public SeedStoreGroupTestBase,
+      public ::testing::WithParamInterface<
+          SafeSeedStartupReadTrialEligibilityParams> {
+ public:
+  SafeSeedStartupReadTrialEligibilityTest()
+      : SeedStoreGroupTestBase(kSafeSeedFieldsPrefs, GetParam().storage_group) {
   }
+};
+
+TEST_P(SafeSeedStartupReadTrialEligibilityTest, ExcludesIneligibleClients) {
+  WriteTestSafeSeedToFile();
+  const auto& test_case = GetParam();
+  SCOPED_TRACE(static_cast<int>(test_case.channel));
+  SCOPED_TRACE(test_case.storage_group);
+  SCOPED_TRACE(test_case.has_directory);
+  SCOPED_TRACE(test_case.has_entropy);
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = kAlwaysUseFirstGroup});
+  VariationsSafeSeedStore safe_store(
+      &prefs_, test_case.has_directory ? temp_dir_.GetPath() : base::FilePath(),
+      test_case.channel, test_case.has_entropy ? &entropy : nullptr);
+  EXPECT_FALSE(base::FieldTrialList::TrialExists(kSafeSeedStartupReadTrial));
+  // Nonparticipants must be ready for synchronous metadata access.
+  safe_store.GetMilestone();
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    SafeSeedStartupReadTrialEligibilityTest,
+    ::testing::Values(
+        SafeSeedStartupReadTrialEligibilityParams{version_info::Channel::DEV,
+                                                  kSeedFilesGroup, false},
+        SafeSeedStartupReadTrialEligibilityParams{version_info::Channel::DEV,
+                                                  kSeedFilesGroup, true, false},
+        SafeSeedStartupReadTrialEligibilityParams{version_info::Channel::STABLE,
+                                                  kSeedFilesGroup},
+        SafeSeedStartupReadTrialEligibilityParams{
+            version_info::Channel::UNKNOWN, kSeedFilesGroup},
+        SafeSeedStartupReadTrialEligibilityParams{version_info::Channel::BETA,
+                                                  kDefaultGroup},
+        SafeSeedStartupReadTrialEligibilityParams{version_info::Channel::DEV,
+                                                  kControlGroup}));
 
 TEST_F(LoadSafeSeedDataSeedFilesGroupTest,
        ClearSafeStateRunsQueuedReadersAgainstCurrentState) {
@@ -2732,99 +2718,105 @@ TEST_F(LoadSafeSeedDataSeedFilesGroupTest,
   EXPECT_EQ(safe_store.GetLocale(), "new locale");
 }
 
-TEST_F(LoadSafeSeedDataSeedFilesGroupTest,
+struct InitialSeedImportDeferredSafeParams {
+  const char* group;
+  bool initialize_safe;
+};
+
+class InitialSeedImportDeferredSafeTest
+    : public LoadSafeSeedDataSeedFilesGroupTest,
+      public ::testing::WithParamInterface<
+          InitialSeedImportDeferredSafeParams> {};
+
+TEST_P(InitialSeedImportDeferredSafeTest,
        InitialSeedImportSkipsUninitializedSafeComparison) {
-  struct TestCase {
-    const char* group;
-    bool initialize_safe;
-  };
-  const TestCase cases[] = {
-      {kSafeSeedStartupReadControlGroup, false},
-      {kSafeSeedStartupReadTreatmentGroup, false},
-      {kSafeSeedStartupReadTreatmentGroup, true},
-  };
+  const auto& test_case = GetParam();
   const std::string seed_data = SerializeSeed(CreateTestSeed());
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.group);
-    SCOPED_TRACE(test_case.initialize_safe);
-    base::test::ScopedFeatureList scoped_trials;
-    scoped_trials.InitWithEmptyFeatureAndFieldTrialLists();
-    SetUpSeedFileTrial(kSeedFilesGroup);
-    ASSERT_TRUE(base::FieldTrialList::CreateFieldTrial(
-        kSafeSeedStartupReadTrial, test_case.group));
-    StoredSeedInfo safe_info = CreateTestStoredSeedInfo();
-    safe_info.set_data(seed_data);
-    const std::string original_safe_file =
-        SeedReaderWriter::CompressForSeedFileForTesting(
-            safe_info.SerializeAsString());
-    WriteSafeSeedToFile(original_safe_file);
-    prefs_.SetString(prefs::kVariationsSafeSeedLocale, "original locale");
-    MockEntropyProviders entropy(
-        MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
-    base::HistogramTester histograms;
-    const bool expect_alias =
-        test_case.initialize_safe ||
-        std::string_view(test_case.group) == kSafeSeedStartupReadControlGroup;
-    {
-      auto safe_store = std::make_unique<VariationsSafeSeedStore>(
-          &prefs_, temp_dir_.GetPath(), version_info::Channel::DEV, &entropy);
-      if (test_case.initialize_safe) {
-        std::string data;
-        std::string signature;
-        ASSERT_EQ(safe_store->ReadSeedData(&data, &signature),
-                  LoadSeedResult::kSuccess);
-      }
-      auto initial_seed = std::make_unique<SeedResponse>();
-      initial_seed->data = seed_data;
-      initial_seed->signature = safe_info.signature();
-      initial_seed->country = "fr";
-      initial_seed->date = base::Time::Now();
-      initial_seed->is_gzip_compressed = false;
-      VariationsSeedStore seed_store(
-          &prefs_, std::move(initial_seed),
-          /*signature_verification_enabled_on_load=*/false,
-          /*signature_verification_enabled_on_receive=*/false,
-          std::move(safe_store), version_info::Channel::DEV,
-          temp_dir_.GetPath(), &entropy, /*use_first_run_prefs=*/false);
-
-      EXPECT_EQ(seed_store.GetSafeSeedReaderWriterForTesting()->IsInitialized(),
-                expect_alias);
-      EXPECT_EQ(
-          seed_store.GetSeedReaderWriterForTesting()
-              ->stored_seed_data_for_testing(),
-          expect_alias ? std::string(kIdenticalToSafeSeedSentinel) : seed_data);
-      VariationsSeed loaded;
-      std::string loaded_data;
+  SCOPED_TRACE(test_case.group);
+  SCOPED_TRACE(test_case.initialize_safe);
+  ASSERT_TRUE(base::FieldTrialList::CreateFieldTrial(kSafeSeedStartupReadTrial,
+                                                     test_case.group));
+  StoredSeedInfo safe_info = CreateTestStoredSeedInfo();
+  safe_info.set_data(seed_data);
+  const std::string original_safe_file =
+      SeedReaderWriter::CompressForSeedFileForTesting(
+          safe_info.SerializeAsString());
+  WriteSafeSeedToFile(original_safe_file);
+  prefs_.SetString(prefs::kVariationsSafeSeedLocale, "original locale");
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
+  base::HistogramTester histograms;
+  const bool expect_alias =
+      test_case.initialize_safe ||
+      std::string_view(test_case.group) == kSafeSeedStartupReadControlGroup;
+  {
+    auto safe_store = std::make_unique<VariationsSafeSeedStore>(
+        &prefs_, temp_dir_.GetPath(), version_info::Channel::DEV, &entropy);
+    if (test_case.initialize_safe) {
+      std::string data;
       std::string signature;
-      EXPECT_TRUE(seed_store.LoadSeedSync(&loaded, &loaded_data, &signature));
-      EXPECT_EQ(loaded_data, seed_data);
-      histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe",
-                                  expect_alias ? 1 : 0);
-      EXPECT_EQ(prefs_.GetString(prefs::kVariationsSafeSeedLocale),
-                "original locale");
-      if (!expect_alias) {
-        std::string safe_file;
-        ASSERT_TRUE(base::ReadFileToString(
-            temp_dir_.GetPath().Append(kSafeSeedFilename), &safe_file));
-        EXPECT_EQ(safe_file, original_safe_file);
-      }
-
-      auto client_state = CreateTestClientFilterableState();
-      VariationsSeed loaded_safe;
-      EXPECT_TRUE(
-          seed_store.LoadSafeSeedSync(&loaded_safe, client_state.get()));
-      EXPECT_EQ(SerializeSeed(loaded_safe), seed_data);
-      EXPECT_EQ(client_state->locale, "original locale");
-      EXPECT_EQ(client_state->session_consistency_country, "us");
-      histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe", 1);
+      ASSERT_EQ(safe_store->ReadSeedData(&data, &signature),
+                LoadSeedResult::kSuccess);
     }
-    base::ThreadPoolInstance::Get()->FlushForTesting();
-    base::test::TestFuture<void> replies_processed;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, replies_processed.GetCallback());
-    ASSERT_TRUE(replies_processed.Wait());
+    auto initial_seed = std::make_unique<SeedResponse>();
+    initial_seed->data = base::ToVector(base::as_byte_span(seed_data));
+    initial_seed->signature = safe_info.signature();
+    initial_seed->country = "fr";
+    initial_seed->date = base::Time::Now();
+    initial_seed->is_gzip_compressed = false;
+    VariationsSeedStore seed_store(
+        &prefs_, std::move(initial_seed),
+        /*signature_verification_enabled_on_load=*/false,
+        /*signature_verification_enabled_on_receive=*/false,
+        std::move(safe_store), version_info::Channel::DEV, temp_dir_.GetPath(),
+        &entropy, /*use_first_run_prefs=*/false);
+
+    EXPECT_EQ(seed_store.GetSafeSeedReaderWriterForTesting()->IsInitialized(),
+              expect_alias);
+    EXPECT_EQ(
+        seed_store.GetSeedReaderWriterForTesting()
+            ->stored_seed_data_for_testing(),
+        expect_alias ? std::string(kIdenticalToSafeSeedSentinel) : seed_data);
+    VariationsSeed loaded;
+    std::string loaded_data;
+    std::string signature;
+    EXPECT_TRUE(seed_store.LoadSeedSync(&loaded, &loaded_data, &signature));
+    EXPECT_EQ(loaded_data, seed_data);
+    histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe",
+                                expect_alias ? 1 : 0);
+    EXPECT_EQ(prefs_.GetString(prefs::kVariationsSafeSeedLocale),
+              "original locale");
+    if (!expect_alias) {
+      std::string safe_file;
+      ASSERT_TRUE(base::ReadFileToString(
+          temp_dir_.GetPath().Append(kSafeSeedFilename), &safe_file));
+      EXPECT_EQ(safe_file, original_safe_file);
+    }
+
+    auto client_state = CreateTestClientFilterableState();
+    VariationsSeed loaded_safe;
+    EXPECT_TRUE(seed_store.LoadSafeSeedSync(&loaded_safe, client_state.get()));
+    EXPECT_EQ(SerializeSeed(loaded_safe), seed_data);
+    EXPECT_EQ(client_state->locale, "original locale");
+    EXPECT_EQ(client_state->session_consistency_country, "us");
+    histograms.ExpectTotalCount("Variations.SeedFileReadResult.Safe", 1);
   }
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  base::test::TestFuture<void> replies_processed;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, replies_processed.GetCallback());
+  ASSERT_TRUE(replies_processed.Wait());
 }
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         InitialSeedImportDeferredSafeTest,
+                         ::testing::Values(
+                             InitialSeedImportDeferredSafeParams{
+                                 kSafeSeedStartupReadControlGroup, false},
+                             InitialSeedImportDeferredSafeParams{
+                                 kSafeSeedStartupReadTreatmentGroup, false},
+                             InitialSeedImportDeferredSafeParams{
+                                 kSafeSeedStartupReadTreatmentGroup, true}));
 
 TEST_F(LoadSafeSeedDataSeedFilesGroupTest, LoadSafeSeed_ValidSeed) {
   ASSERT_EQ(base::FieldTrialList::FindFullName(kSeedFileTrial),
@@ -4407,7 +4399,8 @@ TEST_F(VariationsSeedStoreTest, ImportInitialSeed_Success) {
   bool consumed = false;
   const VariationsSeed test_seed = CreateTestSeed();
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = Gzip(SerializeSeed(test_seed));
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(Gzip(SerializeSeed(test_seed))));
   initial_seed->country = "us";
   initial_seed->geo_level1 = "us-ca";
   initial_seed->date = base::Time::Now();
@@ -4469,7 +4462,8 @@ TEST_F(VariationsSeedStoreTest, ImportInitialSeed_EmptyData) {
 TEST_F(VariationsSeedStoreTest, ImportInitialSeed_NullDate) {
   bool consumed = false;
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = SerializeSeed(CreateTestSeed());
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(SerializeSeed(CreateTestSeed())));
   base::OnceClosure on_seed_consumed =
       base::BindLambdaForTesting([&consumed]() { consumed = true; });
 
@@ -4498,7 +4492,8 @@ TEST_F(VariationsSeedStoreTest, ImportInitialSeed_NullDate) {
 TEST_F(VariationsSeedStoreTest, ImportInitialSeed_InvalidSignature) {
   bool consumed = false;
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = SerializeSeed(CreateTestSeed());
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(SerializeSeed(CreateTestSeed())));
   initial_seed->signature = "invalid signature";
   initial_seed->date = base::Time::Now();
   base::OnceClosure on_seed_consumed =
@@ -4540,7 +4535,8 @@ TEST_F(VariationsSeedStoreTest,
   VariationsSeed new_seed = CreateTestSeed();
   new_seed.set_serial_number("new_serial");
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = Gzip(SerializeSeed(new_seed));
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(Gzip(SerializeSeed(new_seed))));
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
   initial_seed->is_gzip_compressed = true;
@@ -4583,7 +4579,8 @@ TEST_F(VariationsSeedStoreTest, NullInitialSeedRunsOnInitialSeedConsumed) {
 TEST_F(VariationsSeedStoreTest, PurgeSeedFromLocalStatePrefs) {
   const VariationsSeed test_seed = CreateTestSeed();
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = Gzip(SerializeSeed(test_seed));
+  initial_seed->data =
+      base::ToVector(base::as_byte_span(Gzip(SerializeSeed(test_seed))));
   initial_seed->signature = "test_signature";
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
@@ -4621,7 +4618,7 @@ TEST_F(VariationsSeedStoreTest, ImportFirstRunJavaSeed) {
   EXPECT_TRUE(android::HasFirstRunSeed());
 
   auto seed = android::GetVariationsFirstRunSeed();
-  EXPECT_EQ(test_seed_data, seed->data);
+  EXPECT_EQ(test_seed_data, base::as_string_view(seed->data));
   EXPECT_EQ(test_seed_signature, seed->signature);
   EXPECT_EQ(test_seed_country, seed->country);
   EXPECT_EQ(test_seed_geo_level1, seed->geo_level1);
@@ -4631,7 +4628,7 @@ TEST_F(VariationsSeedStoreTest, ImportFirstRunJavaSeed) {
   android::ClearJavaFirstRunPrefs();
   EXPECT_FALSE(android::HasFirstRunSeed());
   seed = android::GetVariationsFirstRunSeed();
-  EXPECT_EQ("", seed->data);
+  EXPECT_TRUE(seed->data.empty());
   EXPECT_EQ("", seed->signature);
   EXPECT_EQ("", seed->country);
   EXPECT_EQ("", seed->geo_level1);
@@ -4666,7 +4663,7 @@ TEST_P(VariationsSeedStoreFirstRunPrefsTest, FirstRunPrefsAllowed) {
   const VariationsSeed test_seed = CreateTestSeed();
   const std::string seed_data = SerializeSeed(test_seed);
   auto seed = std::make_unique<SeedResponse>();
-  seed->data = seed_data;
+  seed->data = base::ToVector(base::as_byte_span(seed_data));
   seed->signature = "java_seed_signature";
   seed->country = "java_seed_country";
   seed->geo_level1 = "us-ca";
@@ -4685,7 +4682,7 @@ TEST_P(VariationsSeedStoreFirstRunPrefsTest, FirstRunPrefsAllowed) {
   seed = android::GetVariationsFirstRunSeed();
 
   // VariationsSeedStore must not modify Java prefs at all.
-  EXPECT_EQ(test_seed_data, seed->data);
+  EXPECT_EQ(test_seed_data, base::as_string_view(seed->data));
   EXPECT_EQ(test_seed_signature, seed->signature);
   EXPECT_EQ(test_seed_country, seed->country);
   EXPECT_EQ(test_seed_geo_level1, seed->geo_level1);
@@ -4791,7 +4788,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
        InvalidMalformedAndTruncatedHybridSignaturesRejected) {
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/2, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/2, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
 
   const std::string seed_bytes = SerializeSeed(CreateTestSeed());
   const std::vector<uint8_t> valid_raw_sig = key_pair_.SignRaw(seed_bytes);
@@ -4836,7 +4834,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
 
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
   const std::string pq_signature =
       key_pair_.SignHeader(seed_bytes, /*key_id=*/1);
 
@@ -4864,14 +4863,15 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
        ImportInitialSeedWithPqSignatureVerifiesAndDistrustsLegacyKey) {
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/3, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/3, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
 
   const std::string seed_bytes = SerializeSeed(CreateTestSeed());
   const std::string pq_signature =
       key_pair_.SignHeader(seed_bytes, /*key_id=*/3);
 
   auto initial_seed = std::make_unique<SeedResponse>();
-  initial_seed->data = seed_bytes;
+  initial_seed->data = base::ToVector(base::as_byte_span(seed_bytes));
   initial_seed->signature = pq_signature;
   initial_seed->country = "us";
   initial_seed->date = base::Time::Now();
@@ -4889,7 +4889,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
        RejectedLegacySeedWhenDistrustedPreservesStoredPqSeed) {
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
 
   const std::string pq_seed_bytes = SerializeSeed(CreateTestSeed());
   const std::string pq_signature =
@@ -4962,7 +4963,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
 
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
   const std::string seed_bytes = SerializeSeed(CreateTestSeed());
   const std::string pq_signature =
       key_pair_.SignHeader(seed_bytes, /*key_id=*/1);
@@ -4987,10 +4989,12 @@ TEST_F(VariationsSeedStoreHybridSignatureTest, CrossKeyIdMismatchRejected) {
   TestHybridKeyPair second_key_pair;
   base::ScopedClosureRunner key1_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
   base::ScopedClosureRunner key2_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/2, second_key_pair.mldsa_pub, second_key_pair.ecdsa_pub);
+          /*key_id=*/2, second_key_pair.mldsa_public_key(),
+          second_key_pair.ecdsa_public_key());
 
   const std::string seed_bytes = SerializeSeed(CreateTestSeed());
   // Sign with Key 1's private key, but label the signature as Key 2.
@@ -5011,7 +5015,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
        DeltaCompressedSeedWithHybridSignatureVerifiesAndDistrustsLegacyKey) {
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
 
   // Seed the store with the uncompressed initial seed while the legacy key is
   // still trusted.
@@ -5076,7 +5081,8 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
        HybridSeedWithReceiveVerificationDisabledDoesNotDistrustLegacyKey) {
   base::ScopedClosureRunner key_override =
       VariationsSeedStore::OverridePinnedHybridKeyForTesting(
-          /*key_id=*/1, key_pair_.mldsa_pub, key_pair_.ecdsa_pub);
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
 
   TestVariationsSeedStore unverified_store(
       &prefs_, base::FilePath(), /*signature_verification_needed=*/false);
@@ -5094,6 +5100,224 @@ TEST_F(VariationsSeedStoreHybridSignatureTest,
 
   LoadAndExpectSeed(unverified_store, seed_bytes, pq_signature);
   EXPECT_FALSE(IsLegacyKeyDistrusted());
+}
+
+TEST_F(VariationsSeedStoreHybridSignatureTest,
+       LegacySafeSeedRejectedWhenLoadVerificationDisabled) {
+  base::ScopedClosureRunner key_override =
+      VariationsSeedStore::OverridePinnedHybridKeyForTesting(
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
+
+  // Configure the store like Android/iOS Chrome: signature verification runs on
+  // receive, but full crypto verification is disabled on startup load.
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
+  VariationsSeedStore mobile_store(
+      &prefs_, /*initial_seed=*/nullptr,
+      /*signature_verification_enabled_on_load=*/false,
+      /*signature_verification_enabled_on_receive=*/true,
+      std::make_unique<VariationsSafeSeedStore>(
+          &prefs_, base::FilePath(), version_info::Channel::UNKNOWN, &entropy),
+      version_info::Channel::UNKNOWN, base::FilePath(), &entropy,
+      /*use_first_run_prefs=*/false);
+
+  const std::string legacy_seed_bytes =
+      Base64DecodeData(TestSeedData().base64_uncompressed_data);
+  std::unique_ptr<ClientFilterableState> client_state =
+      CreateTestClientFilterableState();
+
+  // Store and load a legacy-signed safe seed while the legacy key is trusted.
+  {
+    base::test::TestFuture<bool> store_safe_future;
+    mobile_store.StoreSafeSeed(
+        store_safe_future.GetCallback(), legacy_seed_bytes,
+        TestSeedData().base64_signature,
+        /*seed_milestone=*/1, *client_state, base::Time::Now());
+    ASSERT_TRUE(store_safe_future.Get());
+    ASSERT_FALSE(IsLegacyKeyDistrusted());
+
+    VariationsSeed loaded_seed;
+    EXPECT_TRUE(
+        mobile_store.LoadSafeSeedSync(&loaded_seed, client_state.get()));
+  }
+
+  // Receive a valid PQ-signed latest seed, transitioning to distrust the legacy
+  // key.
+  const std::string pq_seed_bytes = SerializeSeed(CreateTestSeed());
+  const std::string pq_signature =
+      key_pair_.SignHeader(pq_seed_bytes, /*key_id=*/1);
+  {
+    base::test::TestFuture<bool, VariationsSeed> store_latest_future;
+    mobile_store.StoreSeedData(
+        store_latest_future.GetCallback(), pq_seed_bytes, pq_signature,
+        /*country_code=*/"us", /*geo_level1=*/"", base::Time::Now(),
+        /*is_delta_compressed=*/false, /*is_gzip_compressed=*/false,
+        /*require_synchronous=*/true);
+    ASSERT_TRUE(store_latest_future.Get<0>());
+    ASSERT_TRUE(IsLegacyKeyDistrusted());
+  }
+
+  // Loading the previously stored legacy-signed safe seed must still reject and
+  // clear it even though startup crypto verification is disabled.
+  {
+    base::HistogramTester histogram_tester;
+    VariationsSeed loaded_seed;
+    EXPECT_FALSE(
+        mobile_store.LoadSafeSeedSync(&loaded_seed, client_state.get()));
+    histogram_tester.ExpectUniqueSample(
+        "Variations.SafeMode.LoadSafeSeed.SignatureValidity",
+        VerifySignatureResult::kLegacyKeyDistrusted, 1);
+    histogram_tester.ExpectUniqueSample(
+        "Variations.SafeMode.LoadSafeSeed.Result",
+        LoadSeedResult::kInvalidSignature, 1);
+    EXPECT_TRUE(mobile_store.GetSafeSeedReaderWriterForTesting()->IsEmpty());
+  }
+
+  // Loading the PQ-signed latest seed succeeds without running full startup
+  // signature verification.
+  {
+    base::HistogramTester histogram_tester;
+    LoadAndExpectSeed(mobile_store, pq_seed_bytes, pq_signature);
+    histogram_tester.ExpectTotalCount("Variations.LoadSeedSignature", 0);
+  }
+}
+
+TEST_F(VariationsSeedStoreHybridSignatureTest,
+       LegacyLatestSeedRejectedWhenLoadVerificationDisabled) {
+  MockEntropyProviders entropy(
+      MockEntropyProviders::Results{.low_entropy = kAlwaysUseLastGroup});
+  VariationsSeedStore mobile_store(
+      &prefs_, /*initial_seed=*/nullptr,
+      /*signature_verification_enabled_on_load=*/false,
+      /*signature_verification_enabled_on_receive=*/true,
+      std::make_unique<VariationsSafeSeedStore>(
+          &prefs_, base::FilePath(), version_info::Channel::UNKNOWN, &entropy),
+      version_info::Channel::UNKNOWN, base::FilePath(), &entropy,
+      /*use_first_run_prefs=*/false);
+
+  const std::string legacy_seed_bytes =
+      Base64DecodeData(TestSeedData().base64_uncompressed_data);
+  {
+    base::test::TestFuture<bool, VariationsSeed> store_future;
+    mobile_store.StoreSeedData(
+        store_future.GetCallback(), legacy_seed_bytes,
+        TestSeedData().base64_signature, /*country_code=*/"us",
+        /*geo_level1=*/"", base::Time::Now(), /*is_delta_compressed=*/false,
+        /*is_gzip_compressed=*/false, /*require_synchronous=*/true);
+    ASSERT_TRUE(store_future.Get<0>());
+    ASSERT_FALSE(IsLegacyKeyDistrusted());
+  }
+
+  prefs_.SetBoolean(prefs::kVariationsLegacySeedKeyDistrusted, true);
+
+  base::HistogramTester histogram_tester;
+  VariationsSeed loaded_seed;
+  std::string loaded_data;
+  std::string loaded_sig;
+  EXPECT_FALSE(
+      mobile_store.LoadSeedSync(&loaded_seed, &loaded_data, &loaded_sig));
+  histogram_tester.ExpectUniqueSample(
+      "Variations.LoadSeedSignature",
+      VerifySignatureResult::kLegacyKeyDistrusted, 1);
+  histogram_tester.ExpectUniqueSample("Variations.SeedLoadResult",
+                                      LoadSeedResult::kInvalidSignature, 1);
+  EXPECT_TRUE(mobile_store.GetSeedReaderWriterForTesting()->IsEmpty());
+}
+
+TEST_F(VariationsSeedStoreHybridSignatureTest,
+       EarlyStartupHybridSeedVerificationDoesNotAccessFeatureList) {
+  base::ScopedClosureRunner key_override =
+      VariationsSeedStore::OverridePinnedHybridKeyForTesting(
+          /*key_id=*/1, key_pair_.mldsa_public_key(),
+          key_pair_.ecdsa_public_key());
+
+  const std::string seed_bytes = SerializeSeed(CreateTestSeed());
+  const std::string pq_signature =
+      key_pair_.SignHeader(seed_bytes, /*key_id=*/1);
+
+  auto expect_no_early_feature_access = []() {
+    const base::Feature* early_feature =
+        base::FeatureList::GetEarlyAccessedFeatureForTesting();
+    EXPECT_FALSE(early_feature)
+        << "Accessed feature before FeatureList registration: "
+        << early_feature->name;
+  };
+
+  // Regular seed load during early startup before `base::FeatureList` is
+  // registered. Run this before `StoreSafeSeed()` so the regular seed is not
+  // aliased to the safe seed via `kIdenticalToSafeSeedSentinel`.
+  ASSERT_TRUE(StoreSeedSync(seed_bytes, pq_signature));
+  ASSERT_FALSE(seed_store_->GetSeedReaderWriterForTesting()
+                   ->IsIdenticalToSafeSeedSentinel());
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitWithNullFeatureAndFieldTrialLists();
+    ASSERT_FALSE(base::FeatureList::GetInstance());
+
+    base::HistogramTester histogram_tester;
+    LoadAndExpectSeed(*seed_store_, seed_bytes, pq_signature);
+    histogram_tester.ExpectUniqueSample("Variations.LoadSeedSignature",
+                                        VerifySignatureResult::kValidSignature,
+                                        1);
+    expect_no_early_feature_access();
+  }
+
+  // Safe seed load during early startup.
+  std::unique_ptr<ClientFilterableState> client_state =
+      CreateTestClientFilterableState();
+  base::test::TestFuture<bool> store_safe_future;
+  seed_store_->StoreSafeSeed(store_safe_future.GetCallback(), seed_bytes,
+                             pq_signature, /*seed_milestone=*/1, *client_state,
+                             base::Time::Now());
+  ASSERT_TRUE(store_safe_future.Get());
+  std::unique_ptr<ClientFilterableState> loaded_safe_client_state =
+      CreateTestClientFilterableState();
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitWithNullFeatureAndFieldTrialLists();
+    ASSERT_FALSE(base::FeatureList::GetInstance());
+
+    base::HistogramTester histogram_tester;
+    VariationsSeed loaded_safe_seed;
+    EXPECT_TRUE(seed_store_->LoadSafeSeedSync(&loaded_safe_seed,
+                                              loaded_safe_client_state.get()));
+    histogram_tester.ExpectUniqueSample(
+        "Variations.SafeMode.LoadSafeSeed.SignatureValidity",
+        VerifySignatureResult::kValidSignature, 1);
+    expect_no_early_feature_access();
+  }
+
+  // Initial seed import during early startup.
+  TestingPrefServiceSimple initial_seed_prefs;
+  VariationsSeedStore::RegisterPrefs(initial_seed_prefs.registry());
+  auto initial_seed = std::make_unique<SeedResponse>();
+  initial_seed->data = base::ToVector(base::as_byte_span(seed_bytes));
+  initial_seed->signature = pq_signature;
+  initial_seed->country = "us";
+  initial_seed->date = base::Time::Now();
+  initial_seed->is_gzip_compressed = false;
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitWithNullFeatureAndFieldTrialLists();
+    ASSERT_FALSE(base::FeatureList::GetInstance());
+
+    base::HistogramTester histogram_tester;
+    TestVariationsSeedStore initial_seed_store(
+        &initial_seed_prefs, base::FilePath(),
+        /*signature_verification_needed=*/true, std::move(initial_seed),
+        /*use_first_run_prefs=*/false);
+    EXPECT_TRUE(initial_seed_prefs.GetBoolean(
+        prefs::kVariationsLegacySeedKeyDistrusted));
+    LoadAndExpectSeed(initial_seed_store, seed_bytes, pq_signature);
+    histogram_tester.ExpectUniqueSample("Variations.StoreSeedSignature",
+                                        VerifySignatureResult::kValidSignature,
+                                        1);
+    histogram_tester.ExpectUniqueSample("Variations.LoadSeedSignature",
+                                        VerifySignatureResult::kValidSignature,
+                                        1);
+    expect_no_early_feature_access();
+  }
 }
 
 }  // namespace variations

@@ -53,10 +53,10 @@ _harness/
 ├── README.md                 # This file
 ├── DESIGNS.md                # Standard design doc template
 ├── PLANS.md                  # Standard execution plan template
-├── REVIEWS.md                # Review spec & critique dimensions
+├── REVIEWS.md                # Design/plan review lenses & report format
 ├── agents.json               # Manifest registering harness and shared personas
 ├── agents/                   # Reusable review personas (Markdown)
-│   └── chromium_design_reviewer.md # Skeptical Architect reviewer
+│   └── chromium_design_reviewer.md # Independent design & plan reviewer
 ├── skills.json               # Manifest registering harness and shared skills
 ├── skills/                   # Reusable harness skills
 │   ├── harness-bootstrap/    # Project harness skeleton scaffolder
@@ -64,9 +64,9 @@ _harness/
 │   ├── harness-project/      # Design -> Plan -> Stack -> Chain Review
 │   └── harness-updater/      # Link audit & freshness maintenance
 ├── designs/                  # Harness's own design documentation
-│   └── 2026-08-25-webapps-ai-harness-mvp-design.md
+│   └── 2026-08-25-webapps-ai-harness-mvp-design.md  # (historical MVP)
 └── plans/                    # Harness's own execution plans
-    └── 2026-08-25-webapps-ai-harness-mvp-plan.md
+    └── 2026-08-25-webapps-ai-harness-mvp-plan.md    # (historical MVP)
 ```
 
 ## Goals
@@ -124,13 +124,14 @@ scaffolded by pointing your agent at
   - Start without 'rules' or 'gotchas'.
   - Simple directory mappings with links to the relevant agent/README.md/docs.
 - <project>-dev Skill:
-  - Simply links to the central AGENTS.md file.
+  - Starts minimal: links to the hub `AGENTS.md` and shared harness workflow
+    skills.
 - <project>\_agent agent:
   - Auto-includes the skill and AGENTS.md file as rules, and gives basic framing
     for the product area.
 
 The 'harness-updater' skill attempts to help with changes to the harness. It
-will automatically attempt to do things like fix broken links, but it not
+will automatically attempt to do things like fix broken links, but it is not
 intended to suggest other changes (as the fact that it suggests them means they
 usually don't need to be in there). However, when users determine information
 should be in the project harness, it can help suggest where it should go.
@@ -140,6 +141,42 @@ make a mistake. In this case, try to imagine what information or context they
 did not have, and ask the agent to use the harness updater skill to figure out
 what should be changed to help. Think of everything here as *supplemental*
 information.
+
+### Choosing Where Information Lives
+
+Place each piece of guidance in one authoritative location based on when agents
+and contributors discover it:
+
+1. **Hub and spoke `AGENTS.md` (zero-config, walk-up discovery):** Directory
+   maps, explicit file-path links to on-demand docs and skills, and only
+   cross-cutting "wrong-door" gotchas backed by repeated observed mistakes. Link
+   skills by file path (repo-root-relative `/...` from spokes outside the hub
+   directory), not bare skill name, so external agents that have not inherited
+   `_agents/skills.json` can still read them.
+2. **`README.md` and topic docs (zero-config, on-demand):** System architecture
+   and data flows, with clickable links to key headers. Agents do not auto-load
+   `README.md`; direct them to it with a clear trigger ("Before doing X, read
+   Y") from `AGENTS.md` or `<project>-dev/SKILL.md`.
+3. **Header comments (zero-config, read at call sites):** Per-class invariants,
+   usage contracts, and deprecation pointers. Prefer compiler, visibility, or
+   `DEPS` enforcement over prose when practical.
+4. **`_agents/skills/<project>-dev/SKILL.md` (opt-in auto-load; zero-config via
+   file link):** Team workflow, build, and testing procedures. Adopting
+   `_agents/` manifests and `<project>_agent` is optional for teams whose main
+   goal is guiding external or automated contributors rather than running the
+   full multi-CL harness workflow.
+5. **`COMMON_METADATA` `agentic_review` rules and skills (auto-run on every
+   CL):** Colocate atomic yes/no checks in `knowledge_base/*.md` next to each
+   `COMMON_METADATA` hub and narrow them with `content_patterns` when scoping
+   broader directories. Because `content_patterns` only match added lines, omit
+   `content_patterns` and scope by path whenever the bug is a missing call or
+   check. When wiring a shared rule into another hub's `COMMON_METADATA`, add a
+   `# Keep in sync with <file>` comment on each copied group. Reserve
+   `review_capability_skills` for whole-control-flow checks, and keep review
+   skills out of `_agents/skills.json` so they do not bloat interactive
+   sessions. Split production and test rules with `path_expression_exclusion`.
+   Overlap between authoring docs (prevention) and review rules (detection) is
+   expected. Keep each authoring rule in only one of items 1 to 4.
 
 ### AGENTS.md files
 
@@ -156,8 +193,11 @@ a 'spoke' AGENTS.md file that points back to the hub.
     aren't really relevant to the main hub project.
 - A list of supplemental rules / gotchas / future plans for this directory /
   subsystem.
-  - Note: Product-area wide rules/gotchas should usually live in the product
-    area skill.
+  - Note: Product-area workflows and deeper rules live in the product area
+    skill. Because `_agents/skills.json` is opt-in, link that skill by file path
+    (repo-root-relative `/...` from spokes outside the hub directory) from
+    `AGENTS.md`, and keep short cross-cutting "wrong-door" gotchas in
+    `AGENTS.md` when external contributors and agents also need to see them.
 
 While not all agents eagerly load these, they are very visible to agents, and
 should be kept as short and succinct as possible.
@@ -166,9 +206,10 @@ should be kept as short and succinct as possible.
 
 Each project has a development skill. This is the place to put supplemental
 information specific to the whole project or development in this product area.
-As mentioned above, this is *supplemental* information, so this likely will
-start blank for a project. This is a good place to put common testing gotchas,
-non-obvious project styles, procedures, etc.
+As mentioned above, this is *supplemental* information, so it starts minimal,
+linking to the hub `AGENTS.md` and shared harness workflow skills. Over time, it
+is a good place to put common testing gotchas, non-obvious project styles,
+procedures, etc.
 
 ### \<project>\_agent Agent
 

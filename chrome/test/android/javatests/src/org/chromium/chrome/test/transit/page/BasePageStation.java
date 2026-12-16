@@ -13,13 +13,20 @@ import com.google.errorprone.annotations.CheckReturnValue;
 
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.TriStateUtils;
+import org.chromium.base.test.transit.Condition;
 import org.chromium.base.test.transit.ConditionStatusWithResult;
 import org.chromium.base.test.transit.ConditionWithResult;
+import org.chromium.base.test.transit.ConditionalState;
 import org.chromium.base.test.transit.Element;
 import org.chromium.base.test.transit.Facility;
+import org.chromium.base.test.transit.Outcome;
+import org.chromium.base.test.transit.SimpleConditions;
+import org.chromium.base.test.transit.State;
 import org.chromium.base.test.transit.Triggers;
 import org.chromium.base.test.transit.TripBuilder;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.app.ChromeActivity;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.test.transit.ChromeActivityTabModelBoundStation;
 import org.chromium.chrome.test.transit.tabmodel.TabAddedCondition;
@@ -56,6 +63,7 @@ public class BasePageStation<HostActivity extends ChromeActivity>
         protected Tab mTabAlreadySelected;
         protected String mExpectedUrlSubstring;
         protected String mExpectedTitle;
+        protected boolean mAllowActivitySubclasses;
 
         public Config withIncognito(boolean incognito) {
             mIncognito = incognito;
@@ -127,14 +135,19 @@ public class BasePageStation<HostActivity extends ChromeActivity>
     public static class Builder<PageT extends BasePageStation<? extends ChromeActivity>> {
         protected final Function<Config, PageT> mFactoryMethod;
         protected final Config mConfig;
-        private final List<Facility<? super PageT>> mFacilities = new ArrayList<>();
+        private final List<ConditionalState> mDefaultChildren = new ArrayList<>();
 
         public Builder(Function<Config, PageT> factoryMethod) {
             mFactoryMethod = factoryMethod;
             mConfig = new Config();
         }
 
-        /** Expect to show the first tab in the Activity. */
+        /**
+         * Expect to show the first tab in the Activity.
+         *
+         * @deprecated Use {@link #asEntryPoint()} or {@link #inNewWindow()}.
+         */
+        @Deprecated
         public Builder<PageT> withEntryPoint() {
             mConfig.withEntryPoint();
             return this;
@@ -143,13 +156,21 @@ public class BasePageStation<HostActivity extends ChromeActivity>
         /**
          * Expect to show the same tab as |previousStation|, without it becoming selected or
          * navigating.
+         *
+         * @deprecated Use {@link #inSameTab(BasePageStation)}.
          */
+        @Deprecated
         public Builder<PageT> initFrom(BasePageStation<?> previousStation) {
             mConfig.initFrom(previousStation);
             return this;
         }
 
-        /** Expect to show |url| as the entry point in the first tab of the Activity. */
+        /**
+         * Expect to show |url| as the entry point in the first tab of the Activity.
+         *
+         * @deprecated Use {@link #withExpectedUrlSubstring(String)} and {@link #asEntryPoint()}.
+         */
+        @Deprecated
         public Builder<PageT> initForEntryPointUrl(String url) {
             mConfig.withEntryPoint();
             if (mConfig.mExpectedUrlSubstring == null) {
@@ -161,7 +182,11 @@ public class BasePageStation<HostActivity extends ChromeActivity>
         /**
          * Expect to show the same tab as |previousStation|, without it becoming selected, but
          * loading |url|.
+         *
+         * @deprecated Use {@link #withExpectedUrlSubstring(String)} (or {@link
+         *     WebPageStation#at(String)}) and {@link #inSameTab(BasePageStation)}.
          */
+        @Deprecated
         public Builder<PageT> initForLoadingUrlOnSameTab(
                 String url, BasePageStation<?> previousStation) {
             mConfig.initFrom(previousStation);
@@ -172,28 +197,23 @@ public class BasePageStation<HostActivity extends ChromeActivity>
         }
 
         /**
-         * Expect to show |tab|, already selected, with |url| loaded or loading. For when there is
-         * no previous Station to init from.
+         * Expect to show a tab opened in the transition.
+         *
+         * @deprecated Use {@link #inNewTab()}.
          */
-        public Builder<PageT> initForLoadingUrlOnTab(String url, Tab tab) {
-            if (mConfig.mIncognito == null) {
-                mConfig.withIncognito(tab.isIncognito());
-            }
-            withTabAlreadySelected(tab);
-            if (mConfig.mExpectedUrlSubstring == null) {
-                mConfig.withExpectedUrlSubstring(url);
-            }
-            return this;
-        }
-
-        /** Expect to show a tab opened in the transition. */
+        @Deprecated
         public Builder<PageT> initOpeningNewTab() {
             mConfig.withIsOpeningTabs(1);
             mConfig.withIsSelectingTabs(1);
             return this;
         }
 
-        /** Expect to show an existing tab selected in the transition. */
+        /**
+         * Expect to show an existing tab selected in the transition.
+         *
+         * @deprecated Use {@link #inSelectedTab()}.
+         */
+        @Deprecated
         public Builder<PageT> initSelectingExistingTab() {
             mConfig.withIsOpeningTabs(0);
             mConfig.withIsSelectingTabs(1);
@@ -205,18 +225,31 @@ public class BasePageStation<HostActivity extends ChromeActivity>
             return this;
         }
 
+        /**
+         * @deprecated Use {@link #inNewTab()} or {@link #inNewTabs(int, int)}.
+         */
+        @Deprecated
         public Builder<PageT> withIsOpeningTabs(int numTabsBeingOpened) {
             mConfig.withIsOpeningTabs(numTabsBeingOpened);
             return this;
         }
 
-        /** Do not wait for a tba to be selected; use the current tab. */
+        /**
+         * Do not wait for a tab to be selected; use the current tab.
+         *
+         * @deprecated Use {@link #inTab(Tab)}, {@link #shownIn(Tab)} or {@link #loadedIn(Tab)}.
+         */
+        @Deprecated
         public Builder<PageT> withTabAlreadySelected(Tab currentTab) {
             mConfig.withIsOpeningTabs(0);
             mConfig.withTabAlreadySelected(currentTab);
             return this;
         }
 
+        /**
+         * @deprecated Use {@link #inSelectedTab()} or {@link #inNewTabs(int, int)}.
+         */
+        @Deprecated
         public Builder<PageT> withIsSelectingTabs(int numTabsBeingSelected) {
             mConfig.withIsSelectingTabs(numTabsBeingSelected);
             return this;
@@ -227,6 +260,23 @@ public class BasePageStation<HostActivity extends ChromeActivity>
             return this;
         }
 
+        /**
+         * Expect |url| unless {@link #withExpectedUrlSubstring} is called, e.g. by the caller of a
+         * helper that loads |url| but expects a different URL to show.
+         */
+        public Builder<PageT> withDefaultExpectedUrlSubstring(String url) {
+            if (mConfig.mExpectedUrlSubstring == null) {
+                mConfig.withExpectedUrlSubstring(url);
+            }
+            return this;
+        }
+
+        /** Also match subclasses of the Activity class, e.g. for a test Activity. */
+        public Builder<PageT> withActivitySubclassesAllowed() {
+            mConfig.mAllowActivitySubclasses = true;
+            return this;
+        }
+
         public Builder<PageT> withExpectedTitle(String title) {
             mConfig.withExpectedTitle(title);
             return this;
@@ -234,16 +284,150 @@ public class BasePageStation<HostActivity extends ChromeActivity>
 
         /** Enter |facility| together with the Station, in the same Trip. */
         public Builder<PageT> withFacility(Facility<? super PageT> facility) {
-            mFacilities.add(facility);
+            mDefaultChildren.add(facility);
             return this;
         }
 
+        /**
+         * Enter |state| together with the Station in the same Trip, with the Station as its parent
+         * if it has none.
+         */
+        public Builder<PageT> withState(State state) {
+            mDefaultChildren.add(state);
+            return this;
+        }
+
+        /**
+         * @deprecated Use a terminal Outcome method such as {@link #inSameTab}, {@link #inNewTab},
+         *     {@link #inSelectedTab}, {@link #inTab}, {@link #asEntryPoint}, {@link #inNewWindow},
+         *     {@link #shownIn} or {@link #loadedIn}.
+         */
+        @Deprecated
         public PageT build() {
             PageT page = mFactoryMethod.apply(mConfig);
-            for (Facility<? super PageT> facility : mFacilities) {
-                page.declareDefaultFacility(facility);
+            for (ConditionalState child : mDefaultChildren) {
+                page.declareDefaultChild(child);
             }
             return page;
+        }
+
+        /**
+         * Outcome: the page shows in the same tab as |origin|, e.g. after a link click, a form
+         * submission or going back from a screen shown over it. Not for loads that may keep the
+         * URL, like reloads.
+         */
+        public Outcome<PageT> inSameTab(BasePageStation<?> origin) {
+            return Outcome.enter(initFrom(origin).build());
+        }
+
+        /** Outcome: the page shows in a new tab, opened and selected by the Trigger. */
+        public Outcome<PageT> inNewTab() {
+            return inNewTabs(/* numOpened= */ 1, /* numSelected= */ 1);
+        }
+
+        /**
+         * Outcome: the Trigger opens |numOpened| tabs and selects tabs |numSelected| times; the
+         * page shows in the last tab selected. E.g. tabs opened in the background and the last one
+         * in the foreground (1 selection), or a page opening two popups in the foreground (2).
+         */
+        public Outcome<PageT> inNewTabs(int numOpened, int numSelected) {
+            mConfig.withIsOpeningTabs(numOpened);
+            mConfig.withIsSelectingTabs(numSelected);
+            return Outcome.enter(build());
+        }
+
+        /**
+         * Outcome: the page shows in an existing tab selected by the Trigger, e.g. from the tab
+         * switcher.
+         */
+        public Outcome<PageT> inSelectedTab() {
+            mConfig.withIsOpeningTabs(0);
+            mConfig.withIsSelectingTabs(1);
+            return Outcome.enter(build());
+        }
+
+        /**
+         * Outcome: the page shows in |tab|, which needs no selection, e.g. it is already selected
+         * in a tab model the Trigger switches to. Incognito unless set otherwise is |tab|'s.
+         */
+        public Outcome<PageT> inTab(Tab tab) {
+            if (mConfig.mIncognito == null) {
+                mConfig.withIncognito(tab.isIncognito());
+            }
+            mConfig.withIsOpeningTabs(0);
+            mConfig.withTabAlreadySelected(tab);
+            return Outcome.enter(build());
+        }
+
+        /**
+         * Outcome: the page is the first one shown by an Activity the Trigger starts, e.g. from a
+         * launcher or an Intent. Use {@link #inNewWindow()} if other windows stay open.
+         */
+        public Outcome<PageT> asEntryPoint() {
+            mConfig.withEntryPoint();
+            return Outcome.enter(build());
+        }
+
+        /**
+         * Outcome: hop on at the page |tab| shows, for code outside Public Transit. Reached right
+         * away if it already shows; use {@link #loadedIn} to wait for a new load. |tab| must be its
+         * Activity's current tab.
+         *
+         * <p>Typically awaited, e.g. {@code WebPageStation.at(url).shownIn(tab).await()}.
+         */
+        public Outcome<PageT> shownIn(Tab tab) {
+            return inTab(tab).hoppingOnAt(getActivityOfTab(tab));
+        }
+
+        /**
+         * Like {@link #shownIn(Tab)}, but also waits for a load in |tab| to stop, so it works for
+         * loads started by the Trigger that keep the URL, such as reloads, same-URL navigations and
+         * back navigations restored from the back/forward cache.
+         */
+        public Outcome<PageT> loadedIn(Tab tab) {
+            return shownIn(tab)
+                    .andWaitFor(new PageLoadStoppedCondition(tab, /* expectedUrl= */ null));
+        }
+
+        /**
+         * Outcome: the page shows as the entry point of a new window (a new task). The Stations of
+         * the windows already open stay active.
+         */
+        public Outcome<PageT> inNewWindow() {
+            return asEntryPoint().inNewTask();
+        }
+
+        /**
+         * Like {@link #inNewWindow()}, also waiting for the new window's original {@link Profile}
+         * to match {@code expectedProfile}.
+         */
+        public Outcome<PageT> inNewWindow(Profile expectedProfile) {
+            assert expectedProfile != null : "expectedProfile must not be null";
+            return inNewWindow(() -> expectedProfile);
+        }
+
+        /**
+         * Like {@link #inNewWindow()}, also waiting for the new window's original {@link Profile}
+         * to match the profile supplied by {@code expectedProfileSupplier} once non-null.
+         */
+        public Outcome<PageT> inNewWindow(Supplier<@Nullable Profile> expectedProfileSupplier) {
+            PageT dest = withEntryPoint().build();
+            return Outcome.enter(dest)
+                    .inNewTask()
+                    .andWaitFor(
+                            SimpleConditions.uiThreadCondition(
+                                    "Window uses expected profile",
+                                    dest.originalProfileElement,
+                                    actual -> {
+                                        Profile expected = expectedProfileSupplier.get();
+                                        return expected == null
+                                                ? Condition.awaiting("Waiting for expected profile")
+                                                : Condition.whether(
+                                                        expected.equals(actual),
+                                                        "Expected: %s; Actual: %s",
+                                                        expected.getBaseName(),
+                                                        actual.getBaseName());
+                                    }));
         }
     }
 
@@ -253,6 +437,9 @@ public class BasePageStation<HostActivity extends ChromeActivity>
     protected BasePageStation(Class<HostActivity> activityClass, Config config) {
         // incognito is optional and defaults to false
         super(activityClass, config.mIncognito == null ? false : config.mIncognito);
+        if (config.mAllowActivitySubclasses) {
+            mActivityElement.allowSubclasses();
+        }
 
         // mNumTabsBeingOpened is required
         assert config.mNumTabsBeingOpened != null
@@ -334,47 +521,28 @@ public class BasePageStation<HostActivity extends ChromeActivity>
     /** Loads a |url| in the same tab and waits to transition to the Station built by |builder|. */
     public <DestinationT extends BasePageStation<HostActivity>>
             DestinationT loadPageProgrammatically(String url, Builder<DestinationT> builder) {
-        return loadUrlTo(url).arriveAt(builder.initForLoadingUrlOnSameTab(url, this).build());
+        return loadUrlTo(url).reach(builder.withDefaultExpectedUrlSubstring(url).inSameTab(this));
     }
 
     /** Loads a |url| in the same tab to start a Trip. */
     @CheckReturnValue
     public TripBuilder loadUrlTo(String url) {
-        return runOnUiThreadTo(
+        return loadUrlTo(loadedTabElement.value(), url).withContext(this);
+    }
+
+    /** Loads a |url| in |tab| to start a Trip, for tests that don't hold a Station. */
+    @CheckReturnValue
+    public static TripBuilder loadUrlTo(Tab tab, String url) {
+        return Triggers.runOnUiThreadTo(
                         () -> {
                             @PageTransition
                             int transitionType =
                                     PageTransition.TYPED | PageTransition.FROM_ADDRESS_BAR;
-                            loadedTabElement
-                                    .value()
-                                    .loadUrl(new LoadUrlParams(url, transitionType));
+                            tab.loadUrl(new LoadUrlParams(url, transitionType));
                         })
                 .withTimeout(10000)
                 .withPossiblyAlreadyFulfilled()
-                .waitForAnd(new PageLoadCallbackCondition(loadedTabElement.value()));
-    }
-
-    /**
-     * Hops on at the page |tab| shows once a URL containing |url| is loaded. Passes right away if
-     * it already is; use {@link #waitForPageLoad} to wait for a new load. |tab| must be its
-     * Activity's current tab.
-     */
-    public static <PageT extends BasePageStation<?>> PageT waitForPage(
-            Tab tab, String url, Builder<PageT> builder) {
-        return Triggers.noopTo()
-                .hopOnTo(getActivityOfTab(tab), builder.initForLoadingUrlOnTab(url, tab).build());
-    }
-
-    /**
-     * Like {@link #waitForPage(Tab, String, Builder)}, but runs |trip|'s trigger and also waits for
-     * the load it starts in |tab| to stop, so it also works for reloads, same-URL navigations and
-     * back navigations restored from the back/forward cache.
-     */
-    public static <PageT extends BasePageStation<?>> PageT waitForPageLoad(
-            TripBuilder trip, Tab tab, String url, Builder<PageT> builder) {
-        return trip.withPossiblyAlreadyFulfilled()
-                .waitForAnd(new PageLoadStoppedCondition(tab, /* expectedUrl= */ null))
-                .hopOnTo(getActivityOfTab(tab), builder.initForLoadingUrlOnTab(url, tab).build());
+                .waitForAnd(new PageLoadCallbackCondition(tab));
     }
 
     private static Activity getActivityOfTab(Tab tab) {

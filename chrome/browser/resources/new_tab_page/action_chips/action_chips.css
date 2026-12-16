@@ -115,6 +115,21 @@
   max-width: 150px;
 }
 
+:host([is-android]) .chip-title {
+  font-size: 14px;
+}
+
+:host([is-android][small-chips-enabled]) .action-chip .chip-title {
+  font-weight: 500;
+  /* Trim half-leading so the capital height is centered with the icon
+   * regardless of font metric rounding on Android. Clip horizontally for
+   * ellipsis while keeping vertical overflow visible so descenders are not
+   * clipped. */
+  overflow-x: clip;
+  overflow-y: visible;
+  text-box: trim-both cap alphabetic;
+}
+
 :host([uncapped-width-enabled]) .action-chip,
 :host([uncapped-width-enabled]) .action-chip .chip-title {
   max-width: unset;
@@ -251,21 +266,6 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
 }
-
-.chip-remove-button {
-  --cr-icon-button-icon-size: 16px;
-  --cr-icon-button-size: 24px;
-  --cr-icon-image: url('chrome://resources/images/icon_clear_old.svg');
-  align-self: center;
-  display: none;
-  inset-inline-end: 16px;
-  position: absolute;
-}
-
-:host-context([webui-rounded-icons]) .chip-remove-button {
-  --cr-icon-image: url('chrome://resources/images/icon_clear.svg');
-}
-
 
 /* Responsive container widths and reserved min-heights. Breakpoints are
  * measured against the NTP's main column (the rhsWrapper query container

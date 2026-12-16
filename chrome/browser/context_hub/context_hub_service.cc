@@ -44,6 +44,8 @@
 #include "chrome/browser/context_hub/memory_bank/memory_bank.h"
 #include "chrome/browser/context_hub/memory_bank/memory_bank_entry.h"
 #include "chrome/browser/context_hub/prefs.h"
+#include "chrome/browser/context_hub/project_resume/project_resume_fetcher.h"
+#include "chrome/browser/context_hub/project_resume/project_resume_store.h"
 #include "chrome/browser/context_hub/storage/context_hub_backend.h"
 #include "chrome/browser/context_hub/tab_group_store/tab_group_entry.h"
 #include "chrome/browser/context_hub/tab_group_store/tab_group_entry_conversions.h"
@@ -55,6 +57,7 @@
 #include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/webui/context_hub/context_hub.mojom-features.h"
+#include "chrome/browser/ui/webui/context_hub/context_hub.mojom.h"
 #include "components/image_fetcher/core/image_fetcher.h"
 #include "components/image_fetcher/core/image_fetcher_impl.h"
 #include "components/image_fetcher/core/request_metadata.h"
@@ -510,7 +513,8 @@ ContextHubService::ContextHubService(
     std::unique_ptr<TabGroupStore> tab_group_store,
     std::unique_ptr<ContextHubBackend> context_hub_backend,
     std::unique_ptr<AutoTodosStore> auto_todos_store,
-    std::unique_ptr<optimization_guide::ModelBrokerClient> model_broker_client)
+    std::unique_ptr<optimization_guide::ModelBrokerClient> model_broker_client,
+    std::unique_ptr<ProjectResumeStore> project_resume_store)
     : profile_(CHECK_DEREF(profile)),
       identity_manager_(CHECK_DEREF(identity_manager)),
       personal_context_service_(CHECK_DEREF(personal_context_service)),
@@ -529,7 +533,12 @@ ContextHubService::ContextHubService(
       memory_bank_(std::move(memory_bank)),
       model_broker_client_(std::move(model_broker_client)),
       tab_group_store_(std::move(tab_group_store)),
-      auto_todos_store_(std::move(auto_todos_store)) {
+      auto_todos_store_(std::move(auto_todos_store)),
+      project_resume_fetcher_(project_resume_store
+                                  ? std::make_unique<ProjectResumeFetcher>(
+                                        &personal_context_service_.get(),
+                                        std::move(project_resume_store))
+                                  : nullptr) {
   CHECK(memory_bank_);
   memory_bank_observation_.Observe(memory_bank_.get());
   identity_manager_observation_.Observe(&identity_manager_.get());
@@ -595,6 +604,8 @@ ContextHubService::~ContextHubService() {
       }
     }
   }
+  // Answers the callers that are still waiting for Project Resume cards.
+  project_resume_fetcher_.reset();
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -676,10 +687,19 @@ GURL ContextHubService::BuildGoogleSearchUrl(std::string_view query) const {
 
 void ContextHubService::OnPrimaryAccountChanged(
     const signin::PrimaryAccountChangeEvent& event_details) {
-  // Trigger generation when a primary account signs in to ensure 1P AutoTodos
-  // are fetched as soon as the user is authenticated.
-  if (event_details.GetEventTypeFor(signin::ConsentLevel::kSignin) ==
-      signin::PrimaryAccountChangeEvent::Type::kSet) {
+  const signin::PrimaryAccountChangeEvent::Type event_type =
+      event_details.GetEventTypeFor(signin::ConsentLevel::kSignin);
+  if (event_type == signin::PrimaryAccountChangeEvent::Type::kNone) {
+    return;
+  }
+  // Reset Project Resume state whenever the primary account changes (sign-in or
+  // sign-out).
+  if (project_resume_fetcher_) {
+    project_resume_fetcher_->Reset();
+  }
+  if (event_type == signin::PrimaryAccountChangeEvent::Type::kSet) {
+    // Trigger generation when a primary account signs in to ensure 1P
+    // AutoTodos are fetched as soon as the user is authenticated.
     MaybeTriggerFirstPartyAutoTodosGeneration();
   }
 }
@@ -1575,14 +1595,17 @@ std::string ContextHubService::GetEffectiveAutoTabGroupsPreferences() const {
 }
 
 bool ContextHubService::SetAutoTabGroupsPreferences(std::string_view text) {
-  if (!StoreAutoTabGroupsPreferences(text)) {
+  if (!StoreAutoTabGroupsPreferences(
+          text, browser::context_hub::mojom::PreferencesChangeSource::kUser)) {
     return false;
   }
   ++auto_tab_groups_preferences_generation_;
   return true;
 }
 
-bool ContextHubService::StoreAutoTabGroupsPreferences(std::string_view text) {
+bool ContextHubService::StoreAutoTabGroupsPreferences(
+    std::string_view text,
+    browser::context_hub::mojom::PreferencesChangeSource source) {
   if (!base::FeatureList::IsEnabled(
           browser::context_hub::mojom::kAutoTabGroups)) {
     return false;
@@ -1599,7 +1622,7 @@ bool ContextHubService::StoreAutoTabGroupsPreferences(std::string_view text) {
                             trimmed);
   }
   observers_.Notify(&Observer::OnAutoTabGroupsPreferencesChanged,
-                    GetEffectiveAutoTabGroupsPreferences());
+                    GetEffectiveAutoTabGroupsPreferences(), source);
   return true;
 }
 
@@ -1962,7 +1985,9 @@ void ContextHubService::HandleAutoTabGroupsPreferenceRefinementResult(
   if (refined == GetEffectiveAutoTabGroupsPreferences()) {
     return;
   }
-  StoreAutoTabGroupsPreferences(refined);
+  StoreAutoTabGroupsPreferences(
+      refined,
+      browser::context_hub::mojom::PreferencesChangeSource::kRefinement);
 }
 
 std::vector<TabGroupEntry> ContextHubService::GetConfirmedTabGroups() const {
@@ -2359,7 +2384,7 @@ void ContextHubService::GroupTabs(std::vector<TabData> tabs,
 void ContextHubService::ExecuteSmartSearch(const std::string& query,
                                            SmartSearchCallback callback) {
   personal_context::proto::SmartSearchRequest request_metadata;
-  request_metadata.set_input_query(query);
+  request_metadata.mutable_natural_language_query()->set_input_query(query);
 
   personal_context::ContextMemoryRequestOptions options;
   options.request_timeout = features::kSmartSearchTimeout.Get();
@@ -2385,9 +2410,15 @@ void ContextHubService::OnSmartSearchFetched(
     return;
   }
 
+  if (!response.has_natural_language_query()) {
+    std::move(callback).Run({});
+    return;
+  }
+
+  auto* nlq_response = response.mutable_natural_language_query();
   std::vector<personal_context::proto::SmartSearchItem> results;
-  results.reserve(response.items_size());
-  for (auto& item : *response.mutable_items()) {
+  results.reserve(nlq_response->items_size());
+  for (auto& item : *nlq_response->mutable_items()) {
     personal_context::proto::SmartSearchItem sanitized_item;
     sanitized_item.set_description(item.description());
     for (auto& ref : *item.mutable_source_references()) {
@@ -2399,6 +2430,16 @@ void ContextHubService::OnSmartSearchFetched(
   }
 
   std::move(callback).Run(results);
+}
+
+void ContextHubService::FetchProjectResume(
+    bool force_refresh,
+    base::OnceCallback<void(ProjectResumeFetchResult)> callback) {
+  if (!project_resume_fetcher_) {
+    std::move(callback).Run(ProjectResumeFetchResult());
+    return;
+  }
+  project_resume_fetcher_->Fetch(force_refresh, std::move(callback));
 }
 
 void ContextHubService::SetImageFetcherForTesting(

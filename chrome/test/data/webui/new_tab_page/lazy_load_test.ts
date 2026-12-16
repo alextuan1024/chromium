@@ -83,15 +83,15 @@ const LAZY_ELEMENTS = [
   'cr-input',
   'cr-most-visited',
   'cr-page-selector',
-  'cr-policy-indicator',
   'cr-toast',
   'cr-toast-manager',
-  'cr-tooltip-icon',
   'individual-promos',
   'localized-link',
   'ntp-action-chips',
+  'ntp-browse-widgets',
   'ntp-calendar',
   'ntp-calendar-event',
+  'ntp-chrome-shortcuts-widget',
   'ntp-composebox',
   'ntp-customize-buttons',
   'ntp-doodle-share-dialog',
@@ -101,10 +101,14 @@ const LAZY_ELEMENTS = [
   // </if>
   'ntp-error-scrim',
   'ntp-file-suggestion',
+  'ntp-focus-mode-toggle',
   'ntp-google-calendar-module',
   'ntp-icon-container',
   'ntp-iframe',
   'ntp-info-dialog',
+  'ntp-launchpad-task-item',
+  'ntp-launchpad-task-list',
+  'ntp-launchpad-widget',
   'ntp-lens-form',
   'ntp-lens-upload-dialog',
   'ntp-microsoft-auth-module',
@@ -113,9 +117,12 @@ const LAZY_ELEMENTS = [
   'ntp-module-wrapper',
   'ntp-modules',
   'ntp-most-relevant-tab-resumption-module',
+  'ntp-onboarding-banner',
   'ntp-outlook-calendar-module',
+  'ntp-preset-chip',
   'ntp-tab-groups-module',
   'ntp-voice-search-overlay',
+  'ntp-widget-sign-in-prompt',
   'page-favicon',
   'recording-wave',
   'search-animated-glow',
@@ -142,20 +149,20 @@ suite('NewTabPageLazyLoadTest', () => {
     const errors: string[] = [];
     if (leakedIntoEager.length > 0) {
       errors.push(
-          `Lazy elements leaked into new_tab_page.js / shared.rollup.js:\n` +
+          'Lazy elements leaked into new_tab_page.js / shared.rollup.js:\n' +
           leakedIntoEager.map(t => `  - <${t}>`).join('\n'));
     }
     if (missingFromEager.length > 0) {
       errors.push(
-          `Expected eager elements not defined by new_tab_page.js ` +
-          `(if intentionally lazy-loaded or removed, move to LAZY_ELEMENTS ` +
-          `or remove from EAGER_ELEMENTS):\n` +
+          'Expected eager elements not defined by new_tab_page.js ' +
+          '(if intentionally lazy-loaded or removed, move to LAZY_ELEMENTS ' +
+          'or remove from EAGER_ELEMENTS):\n' +
           missingFromEager.map(t => `  - <${t}>`).join('\n'));
     }
     if (missingAfterLazyLoad.length > 0) {
       errors.push(
-          `Expected lazy elements still not defined after lazy_load.js ` +
-          `(if removed, delete from LAZY_ELEMENTS):\n` +
+          'Expected lazy elements still not defined after lazy_load.js ' +
+          '(if removed, delete from LAZY_ELEMENTS):\n' +
           missingAfterLazyLoad.map(t => `  - <${t}>`).join('\n'));
     }
 

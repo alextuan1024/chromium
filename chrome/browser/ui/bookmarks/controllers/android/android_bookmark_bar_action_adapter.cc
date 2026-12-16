@@ -38,10 +38,10 @@ using ui::mojom::WindowOpenDisposition;
 
 std::vector<GURL> CollectUrlsToOpen(
     const std::vector<const bookmarks::BookmarkNode*>& nodes,
-    WindowOpenDisposition disposition) {
+    ui::mojom::WindowOpenDisposition disposition) {
   std::vector<GURL> urls;
   const auto maybe_add_url = [&](const GURL& url) {
-    if (disposition != WindowOpenDisposition::kCurrentTab &&
+    if (disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
         url.SchemeIs(url::kJavaScriptScheme)) {
       return;
     }
@@ -56,7 +56,7 @@ std::vector<GURL> CollectUrlsToOpen(
       maybe_add_url(node->url());
       continue;
     }
-    for (const auto& child : node->children()) {
+    for (const bookmarks::BookmarkNode* child : node->children()) {
       if (child->is_url()) {
         maybe_add_url(child->url());
       }
@@ -104,16 +104,17 @@ void SetBookmarkId(int64_t bookmark_id, content::NavigationHandle& handle) {
   }
 }
 
-// Android can't save to disk or open split view, among others.
-bool IsSupportedDisposition(WindowOpenDisposition disposition) {
+// Android can't save a bookmark to disk or open it in a split view yet. Until
+// it can, open as if Alt weren't held, like the Java bookmark bar does.
+ui::mojom::WindowOpenDisposition IgnoreAltDisposition(
+    ui::mojom::WindowOpenDisposition disposition) {
   switch (disposition) {
-    case WindowOpenDisposition::kCurrentTab:
-    case WindowOpenDisposition::kNewForegroundTab:
-    case WindowOpenDisposition::kNewBackgroundTab:
-    case WindowOpenDisposition::kNewWindow:
-      return true;
+    case ui::mojom::WindowOpenDisposition::kSaveToDisk:
+      return ui::mojom::WindowOpenDisposition::kCurrentTab;
+    case ui::mojom::WindowOpenDisposition::kNewSplitView:
+      return ui::mojom::WindowOpenDisposition::kNewBackgroundTab;
     default:
-      return false;
+      return disposition;
   }
 }
 
@@ -135,9 +136,7 @@ void AndroidBookmarkBarActionAdapter::OpenAppsPage(
 void AndroidBookmarkBarActionAdapter::OpenBookmark(
     const bookmarks::BookmarkNode* node,
     ui::mojom::WindowOpenDisposition disposition) {
-  if (!IsSupportedDisposition(disposition)) {
-    return;
-  }
+  disposition = IgnoreAltDisposition(disposition);
   if (node->url().SchemeIs(url::kJavaScriptScheme)) {
     // Only passed with kCurrentTab. It runs without a navigation, so it can't
     // go through `OpenURL()`.
@@ -151,8 +150,8 @@ void AndroidBookmarkBarActionAdapter::OpenBookmark(
     contents->GetController().LoadURLWithParams(params);
     return;
   }
-  RecordBookmarkOpened(*node,
-                       disposition == WindowOpenDisposition::kCurrentTab);
+  RecordBookmarkOpened(
+      *node, disposition == ui::mojom::WindowOpenDisposition::kCurrentTab);
   bookmarks::OpenBookmarkUrl(browser_, node->url(), disposition,
                              base::BindOnce(&SetBookmarkId, node->id()));
 }

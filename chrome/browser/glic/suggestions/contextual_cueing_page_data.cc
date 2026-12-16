@@ -9,10 +9,7 @@
 #include "base/i18n/char_iterator.h"
 #include "base/strings/string_util.h"
 #include "base/task/single_thread_task_runner.h"
-#include "chrome/browser/glic/public/features.h"
-#include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/suggestions/contextual_cueing_features.h"
-#include "chrome/browser/profiles/profile.h"
 #include "chrome/grit/generated_resources.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
@@ -80,10 +77,12 @@ CueingResult::~CueingResult() = default;
 ContextualCueingPageData::ContextualCueingPageData(
     content::Page& page,
     optimization_guide::proto::GlicContextualCueingMetadata metadata,
-    CueingDecisionCallback cueing_decision_callback)
+    CueingDecisionCallback cueing_decision_callback,
+    RequestPageContentCallback request_page_content_callback)
     : content::PageUserData<ContextualCueingPageData>(page),
       metadata_(std::move(metadata)),
-      cueing_decision_callback_(std::move(cueing_decision_callback)) {
+      cueing_decision_callback_(std::move(cueing_decision_callback)),
+      request_page_content_callback_(std::move(request_page_content_callback)) {
   FindMatchingConfig();
 }
 
@@ -115,19 +114,6 @@ void ContextualCueingPageData::FindMatchingConfig() {
     }
     auto decision = DidMatchCueingConditions(config);
     if (decision == kAllowed) {
-      Profile* profile = Profile::FromBrowserContext(
-          page().GetMainDocument().GetBrowserContext());
-      CHECK(profile);
-      bool is_pdf_auto_open_candidate =
-          config.auto_open_eligible() &&
-          page().GetContentsMimeType() == pdf::kPDFMimeType &&
-          glic::GlicEnabling::IsAutoOpenForPdfEnabled(profile);
-
-      if (is_pdf_auto_open_candidate && !pdf_page_count_) {
-        needs_pdf_page_count = true;
-        continue;
-      }
-
       bool is_auto_open_eligible = config.auto_open_eligible();
       if (is_auto_open_eligible ||
           (kUseDynamicCues.Get() && config.has_dynamic_cue_label())) {
@@ -137,7 +123,6 @@ void ContextualCueingPageData::FindMatchingConfig() {
         result.anchored_message_text = config.dynamic_cue_secondary_label();
         result.is_dynamic = true;
         result.auto_open_eligible = is_auto_open_eligible;
-        result.pdf_page_count = pdf_page_count_;
         if (config.has_auto_send_params()) {
           result.auto_send_params = CueingResult::AutoSendParams{
               /*auto_send_eligible=*/
@@ -149,7 +134,6 @@ void ContextualCueingPageData::FindMatchingConfig() {
         CueingResult result;
         result.cue_label = l10n_util::GetStringUTF8(
             IDS_GLIC_BUTTON_ENTRYPOINT_ASK_ABOUT_THIS_PAGE_LABEL);
-        result.pdf_page_count = pdf_page_count_;
         std::move(cueing_decision_callback_).Run(base::ok(std::move(result)));
         return;
       }
@@ -171,6 +155,14 @@ void ContextualCueingPageData::FindMatchingConfig() {
 #endif  // BUILDFLAG(ENABLE_PDF)
   }
   if (needs_page_content) {
+    if (request_page_content_callback_) {
+      // Post so `PageUserData::CreateForPage` attaches `this` before a
+      // synchronous extraction result triggers `OnCueingDecision`.
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&ContextualCueingPageData::RequestPageContent,
+                         weak_factory_.GetWeakPtr()));
+    }
     // Wait till the page content is returned.
     return;
   }
@@ -266,6 +258,38 @@ void ContextualCueingPageData::OnPdfPageCountReceived(
   FindMatchingConfig();
 }
 #endif  // BUILDFLAG(ENABLE_PDF)
+
+void ContextualCueingPageData::RequestPageContent() {
+  if (!request_page_content_callback_ || !cueing_decision_callback_) {
+    return;
+  }
+  // Move the callback to the stack because synchronous completion may delete
+  // `this` via `OnCueingDecision`.
+  auto callback = std::move(request_page_content_callback_);
+  std::move(callback).Run(
+      page(), base::BindOnce(&ContextualCueingPageData::OnPageContentResult,
+                             weak_factory_.GetWeakPtr()));
+}
+
+void ContextualCueingPageData::OnPageContentResult(
+    scoped_refptr<
+        const page_content_annotations::RefCountedAnnotatedPageContent>
+        page_content) {
+  if (!cueing_decision_callback_) {
+    return;
+  }
+  if (!page().IsPrimary()) {
+    std::move(cueing_decision_callback_)
+        .Run(base::unexpected(NudgeDecision::kNudgeDecisionInterrupted));
+    return;
+  }
+  if (!page_content) {
+    std::move(cueing_decision_callback_)
+        .Run(base::unexpected(NudgeDecision::kClientConditionsUnmet));
+    return;
+  }
+  OnPageContentExtracted(page_content->data);
+}
 
 void ContextualCueingPageData::OnPageContentExtracted(
     const optimization_guide::proto::AnnotatedPageContent& page_content) {

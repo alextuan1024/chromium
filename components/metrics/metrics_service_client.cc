@@ -216,10 +216,6 @@ EnableMetricsDefault MetricsServiceClient::GetMetricsReportingDefaultState() {
   return EnableMetricsDefault::DEFAULT_UNKNOWN;
 }
 
-bool MetricsServiceClient::IsOnCellularConnection() {
-  return false;
-}
-
 bool MetricsServiceClient::IsUkmAllowedForAllProfiles() {
   return false;
 }
@@ -240,7 +236,7 @@ std::string MetricsServiceClient::GetUploadSigningKey() {
   return std::string();
 }
 
-bool MetricsServiceClient::ShouldResetClientIdsOnClonedInstall() {
+bool MetricsServiceClient::ShouldResetUkmClientIdOnClonedInstall() {
   return false;
 }
 
@@ -282,7 +278,7 @@ bool MetricsServiceClient::IsMetricsReportingForceEnabled() const {
   return ::metrics::IsMetricsReportingForceEnabled();
 }
 
-bool MetricsServiceClient::IsUkmDebugDataAllowed() const {
+bool MetricsServiceClient::IsMetricsDebugDataAllowed() const {
   return true;
 }
 

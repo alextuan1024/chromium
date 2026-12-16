@@ -345,7 +345,6 @@ be describing additional metrics about the same event.
 
 <event name="Accessibility.ImageDescriptions">
   <owner>dtseng@chromium.org</owner>
-  <owner>nektar@chromium.org</owner>
   <summary>
     Tracks automatic image descriptions provided to blind users.
   </summary>
@@ -681,7 +680,6 @@ be describing additional metrics about the same event.
 
 <event name="Accessibility.Renderer">
   <owner>lucasradaelli@google.com</owner>
-  <owner>nektar@chromium.org</owner>
   <summary>
     Tracks the amount of time sending accessibility events from web renderers.
   </summary>
@@ -847,13 +845,15 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="AdFrameLoad">
-  <owner>johnidel@chromium.org</owner>
   <owner>jkarlin@chromium.org</owner>
   <summary>
     Records metrics associated with a single ad frame for a page load. An ad
     frame includes itself and all of its child frames. Only recorded for frames
     with non-zero bytes. Recorded when a page is destroyed or when the app is
-    backgrounded on mobile.
+    backgrounded on mobile. For prerendered pages, this event is recorded only
+    if activated (frames deleted before activation are recorded on activation);
+    individual metrics include activity during prerendering unless noted
+    otherwise.
   </summary>
   <metric name="CpuTime.PeakWindowedPercent">
     <summary>
@@ -943,7 +943,8 @@ be describing additional metrics about the same event.
   <metric name="Timing.FirstContentfulPaint">
     <summary>
       Number of milliseconds before FirstContentfulpaint was reached in the
-      frame. This is relative to subframe navigation start.
+      frame. This is relative to subframe navigation start. Not recorded for
+      prerendered page loads.
     </summary>
   </metric>
   <metric name="Timing.Interactive">
@@ -975,11 +976,11 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="AdPageLoad" singular="True">
-  <owner>johnidel@chromium.org</owner>
   <owner>jkarlin@chromium.org</owner>
   <summary>
     Recorded when a page has loaded non-zero ad bytes, and the page is being
-    destroyed/navigated.
+    destroyed/navigated. For prerendered pages, this event is recorded only if
+    activated, including activity during prerendering.
   </summary>
   <metric name="AdBytes">
     <summary>
@@ -1050,7 +1051,6 @@ be describing additional metrics about the same event.
 
 <event name="AdPageLoadCustomSampling3" singular="True">
   <owner>yaoxia@chromium.org</owner>
-  <owner>johnidel@chromium.org</owner>
   <owner>jkarlin@chromium.org</owner>
   <summary>
     Recorded when the page is being destroyed/navigated away or when the app
@@ -1102,7 +1102,6 @@ be describing additional metrics about the same event.
 
 <event name="AdPageLoadCustomSampling4" singular="True">
   <owner>yaoxia@chromium.org</owner>
-  <owner>johnidel@chromium.org</owner>
   <owner>jkarlin@chromium.org</owner>
   <summary>
     Recorded when the page is being destroyed/navigated away or when the app
@@ -1110,7 +1109,8 @@ be describing additional metrics about the same event.
     event to allow it to be recorded on all pages (i.e. not only pages that have
     loaded non-zero ad byte), and to allow a potentially different sampling. For
     all metrics in this event: 1) all detected ad types (e.g., iframes, imgs)
-    are included, and 2) ads obscured by non-ad content are excluded.
+    are included, and 2) ads obscured by non-ad content are excluded. For
+    prerendered pages, this event is recorded only if activated.
   </summary>
   <metric name="AverageViewportAdCountX100">
     <summary>
@@ -2395,13 +2395,6 @@ be describing additional metrics about the same event.
     <summary>
       The orientation of the device rotated to.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -2422,455 +2415,6 @@ be describing additional metrics about the same event.
         </statistics>
       </history>
     </aggregation>
-  </metric>
-</event>
-
-<event name="AppListAppClickData">
-  <owner>pdyson@chromium.org</owner>
-  <summary>
-    AppListAppClickData events contain click history metrics for an app. These
-    events are recorded when an app is launched from the launcher on ChromeOS,
-    but may be for an app different from the app launched. See event
-    AppListAppLaunch for more detail on the keys used.
-  </summary>
-  <metric name="AppLaunchId">
-    <summary>
-      The ID of the app launch event.
-    </summary>
-  </metric>
-  <metric name="AppType">
-    <summary>
-      The type of app. 1: CHROME, 2: PLAY, 3: PWA/Bookmark app.
-    </summary>
-  </metric>
-  <metric name="ClickRank">
-    <summary>
-      Rank apps by total number of clicks. The app with the most clicks has rank
-      1.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour00">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 12:00am and 1:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour01">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 1:00am and 2:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour02">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 2:00am and 3:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour03">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 3:00am and 4:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour04">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 4:00am and 5:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour05">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 5:00am and 6:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour06">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 6:00am and 7:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour07">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 7:00am and 8:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour08">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 8:00am and 9:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour09">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 9:00am and 10:00am. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour10">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 10:00am and 11:00am. Bucketing: values above 20 rounded down to
-      the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour11">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 11:00am and 12:00pm. Bucketing: values above 20 rounded down to
-      the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour12">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 12:00pm and 1:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour13">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 1:00pm and 2:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour14">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 2:00pm and 3:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour15">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 3:00pm and 4:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour16">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 4:00pm and 5:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour17">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 5:00pm and 6:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour18">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 6:00pm and 7:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour19">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 7:00pm and 8:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour20">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 8:00pm and 9:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour21">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 9:00pm and 10:00pm. Bucketing: values above 20 rounded down to the
-      nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour22">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 10:00pm and 11:00pm. Bucketing: values above 20 rounded down to
-      the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksEachHour23">
-    <summary>
-      The number of clicks on this app in the current session that occurred
-      between 11:00pm and 12:00am. Bucketing: values above 20 rounded down to
-      the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksLast24Hours">
-    <summary>
-      The number of clicks on this app in the last 24 hours. Accurate to 15
-      minutes. Bucketing: values above 20 rounded down to the nearest 10.
-      Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="ClicksLastHour">
-    <summary>
-      The number of clicks on this app in the last hour. Accurate to one minute.
-      Bucketing: values above 20 rounded down to the nearest 10. Maximum value
-      of 200.
-    </summary>
-  </metric>
-  <metric name="LastLaunchedFrom">
-    <summary>
-      Where the app was last launched from. 1: GRID, 2: SUGGESTED, 3: SHELF.
-    </summary>
-  </metric>
-  <metric name="MostRecentlyUsedIndex">
-    <summary>
-      Index recording when in the sequence of app launch clicks the app was last
-      clicked on. 0: most recent app clicked on, 1: app clicked immediately
-      before the most recent, etc.
-    </summary>
-  </metric>
-  <metric name="SequenceNumber">
-    <summary>
-      The sequence number of the AppListAppLaunch event that corresponds to this
-      AppListAppClickData event. There will be six AppListAppClickData events
-      for each sequence number.
-    </summary>
-  </metric>
-  <metric name="TimeSinceLastClick">
-    <summary>
-      Time since this app was last clicked on to launch. In seconds, bucketed:
-      [1, 59] to the nearest second, [60, 599] to the nearest minute, [600,
-      1199] to the nearest 5 minutes, [1200, 3599] to the nearest 10 minutes,
-      [3600, 17999] to the nearest 30 minutes, [18000, 86400] to the nearest
-      hour.
-    </summary>
-  </metric>
-  <metric name="TotalClicks">
-    <summary>
-      Total number of clicks launching this app in this session. Bucketing:
-      values above 20 rounded down to the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-</event>
-
-<event name="AppListAppLaunch">
-  <owner>pdyson@chromium.org</owner>
-  <summary>
-    Recorded when an app is launched from the launcher on ChromeOS. This can be
-    from the suggestion chip, or from the grid of apps. The UKM metrics are not
-    keyed by navigational urls. Instead, for Chrome apps the keys are based upon
-    the app id, for Play apps the keys are based upon a hash of the package name
-    and for PWAs the keys are the urls associated with the PWA.
-  </summary>
-  <metric name="AllClicksLast24Hours">
-    <summary>
-      Total number of clicks launching logged apps in the last 24 hours.
-      Accurate to the nearest 15 minutes. Bucketing: values above 20 rounded
-      down to the nearest 10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="AllClicksLastHour">
-    <summary>
-      Total number of clicks launching logged apps in the last hour. Accurate to
-      the nearest minute. Bucketing: values above 20 rounded down to the nearest
-      10. Maximum value of 200.
-    </summary>
-  </metric>
-  <metric name="AppType">
-    <summary>
-      The type of app. 1: CHROME, 2: PLAY, 3: PWA/Bookmark app.
-    </summary>
-  </metric>
-  <metric name="ClickMethod">
-    <summary>
-      Click method. 1: MOUSE, 2: TOUCH, 3: SYTLUS, 4: KEYBOARD.
-    </summary>
-  </metric>
-  <metric name="DayOfWeek">
-    <summary>
-      An enum representing the day of the week that the data was logged in the
-      local time zone. Sunday = 0.
-    </summary>
-  </metric>
-  <metric name="DeviceMode">
-    <summary>
-      The mode of the device. 1: CLOSED_LID (Lid is closed), 2: LAPTOP (Lid is
-      open, tablet mode off or unsupported) , 3: TABLET (Lid is open, tablet
-      mode on or no lid at all).
-    </summary>
-  </metric>
-  <metric name="DeviceType">
-    <summary>
-      The type of the device. 1: TABLET, 2: LAPTOP.
-    </summary>
-  </metric>
-  <metric name="HourOfDay">
-    <summary>
-      The hour of the day when the data is logged. Hours since midnight in the
-      local time zone.
-    </summary>
-  </metric>
-  <metric name="LaunchedFrom">
-    <summary>
-      Where the app was launched from. 1: GRID, 2: SUGGESTED, 3: SHELF.
-    </summary>
-  </metric>
-  <metric name="PositionIndex">
-    <summary>
-      The position of the app within the grid/suggested apps/shelf. 0 is the
-      first position.
-    </summary>
-  </metric>
-  <metric name="TotalHours">
-    <summary>
-      Number of hours in the current session up to this event. Bucketing:
-      exponential buckets, increasing in size by 25%, rounded to the nearest
-      integer. i.e. 0, 1, 2, 3, 4, 5, 6, 7, 9, 12, 15, 18, 23, 28, 36, 44...
-    </summary>
-  </metric>
-</event>
-
-<event name="AtMemory.SearchQuery">
-  <owner>rahimis@google.com</owner>
-  <owner>ireneuszszulc@google.com</owner>
-  <summary>
-    Describes an AtMemory search query and the users response to the results.
-    Recorded when the UI containing the results is destroyed (due to a new
-    search query or the overall UI closing).
-  </summary>
-  <metric name="AcceptedSuggestionDataSources"
-      enum="AutofillAtMemoryAcceptedSuggestionDataSourcesBitmask">
-    <summary>
-      A bitmask of the data sources that provided an entry. Currently, the
-      sources are local Autofill, Gmail, Calendar, and Photos.
-    </summary>
-  </metric>
-  <metric name="AcceptedSuggestionDataType" enum="MemoryDataType">
-    <summary>
-      The accepted data type.
-    </summary>
-  </metric>
-  <metric name="AcceptedSuggestionIndex">
-    <summary>
-      Records the 0-based index (position) of the selected suggestion from the
-      first-level list. In case of selected sub-suggestion from a fly-out menu,
-      this records the position of the top-level suggestion.
-    </summary>
-  </metric>
-  <metric name="AcceptedSuggestionSecondaryIndex">
-    <summary>
-      Records the 0-based index (position) of the selected secondary attribute
-      from the fly-out menu when a suggestion is accepted. -1 means the user
-      accepted the top-level primary attribute directly without selecting from
-      the fly-out menu. 0, 1, 2... means the user opened the fly-out menu and
-      accepted the secondary attribute at that 0-based position.
-    </summary>
-  </metric>
-  <metric name="QueryCompleted" enum="AutofillAtMemoryQueryCompletedStatus">
-    <summary>
-      Describes the return value of the search query.
-    </summary>
-  </metric>
-  <metric name="QueryLatencyMs">
-    <summary>
-      Time in milliseconds between when a query was submitted and the query
-      response received.
-    </summary>
-  </metric>
-  <metric name="SuggestionAccepted" enum="Boolean">
-    <summary>
-      Whether a search result in response to this query was accepted.
-    </summary>
-  </metric>
-  <metric name="SuggestionFilled" enum="Boolean">
-    <summary>
-      Whether a suggestion was autofilled after it was accepted.
-    </summary>
-  </metric>
-  <metric name="UiSessionId">
-    <summary>
-      A randomly generated identifier that connects multiple
-      AtMemory.SearchQuery to the same AtMemory.UiSession. Unique only for the
-      duration that a popup is showing.
-    </summary>
-  </metric>
-  <metric name="UiSessionOrder">
-    <summary>
-      A 0-based index that stores the order in which different
-      AtMemory.SearchQuery entries are emitted.
-    </summary>
-  </metric>
-</event>
-
-<event name="AtMemory.UiSession">
-  <owner>rahimis@google.com</owner>
-  <owner>ireneuszszulc@google.com</owner>
-  <summary>
-    Contains information about an AtMemory UI session. A UI session corresponds
-    to showing the Autofill popup (from initial show to hide) on Desktop or the
-    AtMemory bottomsheet on Android. The metric is recorded when the AtMemory UI
-    is closed.
-  </summary>
-  <metric name="FieldSessionIdentifier">
-    <summary>
-      A random variable assigned to a specific instance of a form control (e.g.
-      a HTML input element). This should be globally unique and suitable for
-      distinguishing fields. Two different users would have different values.
-      For the same user, the same field in the same form in two different tabs
-      would have two different values.
-    </summary>
-  </metric>
-  <metric name="FieldSignature">
-    <summary>
-      The field signature of the field that AtMemory was triggered on (value
-      taken modulo 1021).
-    </summary>
-  </metric>
-  <metric name="FormSignature">
-    <summary>
-      The form signature of the field that AtMemory was triggered on (value
-      taken modulo 1021).
-    </summary>
-  </metric>
-  <metric name="QuerySubmitted" enum="Boolean">
-    <summary>
-      Whether a search query was submitted.
-    </summary>
-  </metric>
-  <metric name="SearchBarDisplayed" enum="AutofillAtMemoryTriggerSource">
-    <summary>
-      Tracks how the suggestion UI was triggered.
-    </summary>
-  </metric>
-  <metric name="SuggestionAccepted" enum="Boolean">
-    <summary>
-      Whether at least one search result was accepted during the entire session.
-    </summary>
-  </metric>
-  <metric name="SuggestionFilled" enum="Boolean">
-    <summary>
-      Whether a suggestion was filled.
-    </summary>
-  </metric>
-  <metric name="UiSessionId">
-    <summary>
-      A randomly generated identifier that connects multiple
-      AtMemory.SearchQuery to the same AtMemory.UiSession.
-    </summary>
   </metric>
 </event>
 
@@ -3216,49 +2760,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="Autofill.DoubleCtrlPressed">
-  <owner>picarella@google.com</owner>
-  <owner>chrome-autofill-alerts@google.com</owner>
-  <summary>
-    Recorded whenever the user presses Ctrl (or Cmd on macOS) twice in quick
-    succession inside an editable form field or contenteditable element. This is
-    recorded regardless of whether AtMemory is enabled.
-  </summary>
-  <metric name="AtMemoryTriggerRequested" enum="Boolean">
-    <summary>
-      Whether the renderer requested AtMemory suggestions in response to this
-      double Ctrl/Cmd press. It does not guarantee the popup was shown, as
-      browser-side eligibility checks may still suppress it.
-    </summary>
-  </metric>
-  <metric name="FieldSessionIdentifier">
-    <summary>
-      A random variable assigned to a specific instance of a form control (e.g.
-      a HTML input element). This should be globally unique and suitable for
-      distinguishing fields. Two different users would have different values.
-      For the same user, the same field in the same form in two different tabs
-      would have two different values.
-    </summary>
-  </metric>
-  <metric name="FieldSignature">
-    <summary>
-      The field signature of the field where double Ctrl/Cmd was pressed (value
-      taken modulo 1021).
-    </summary>
-  </metric>
-  <metric name="FormControlType" enum="AutofillFormControlType2">
-    <summary>
-      The form control type of the field where double Ctrl/Cmd was pressed.
-    </summary>
-  </metric>
-  <metric name="FormSignature">
-    <summary>
-      The form signature of the form where double Ctrl/Cmd was pressed (value
-      taken modulo 1021).
-    </summary>
-  </metric>
-</event>
-
 <event name="Autofill.EditedAutofilledFieldAtSubmission">
   <owner>koerber@google.com</owner>
   <owner>battre@google.com</owner>
@@ -3467,7 +2968,6 @@ be describing additional metrics about the same event.
 
 <event name="Autofill.KeyMetrics">
   <owner>battre@chromium.org</owner>
-  <owner>kolos@chromium.org</owner>
   <owner>nepper@chromium.org</owner>
   <summary>
     These metrics are a clone of Autofill's UMA key metrics to measure Autofill
@@ -4613,7 +4113,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="BackForwardCacheDisabledForRenderFrameHostReason">
-  <owner>hajimehoshi@chromium.org</owner>
+  <owner>rakina@chromium.org</owner>
+  <owner>fergal@chromium.org</owner>
   <summary>
     Recorded at a history commit for each reason passed to
     BackForwardCache::DisableForRenderFrameHost. The source IDs match with the
@@ -4637,7 +4138,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="BackForwardCacheDisallowActivationReason">
-  <owner>hajimehoshi@chromium.org</owner>
   <owner>fergal@chromium.org</owner>
   <summary>
     Recorded at a history commit for each reason passed to
@@ -4659,7 +4159,6 @@ be describing additional metrics about the same event.
 
 <event name="BackgroundFetch">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     A BackgroundFetch event is logged before a background fetch is started from
@@ -4708,7 +4207,6 @@ be describing additional metrics about the same event.
 
 <event name="BackgroundFetchDeletingRegistration">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     A BackgroundFetchDeletingRegistration event is logged when a background
@@ -4723,7 +4221,6 @@ be describing additional metrics about the same event.
 
 <event name="BackgroundSyncCompleted">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     Logged when a Background Sync one-shot registration is completed.
@@ -4748,7 +4245,6 @@ be describing additional metrics about the same event.
 
 <event name="BackgroundSyncRegistered">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     Logged when a one-shot Background Sync registration is created.
@@ -4768,7 +4264,6 @@ be describing additional metrics about the same event.
 
 <event name="Badging">
   <owner>phillis@chromium.org</owner>
-  <owner>cmumford@chromium.org</owner>
   <summary>
     Metrics that measure the use of Badging API
   </summary>
@@ -4788,7 +4283,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Blink.ContentManagementSystem.Versions" singular="True">
-  <owner>felixarntz@google.com</owner>
   <owner>nrosenthal@chromium.org</owner>
   <summary>
     Metrics stating the detected major+minor version of known content management
@@ -4834,29 +4328,33 @@ be describing additional metrics about the same event.
   <metric name="Status.IsVerifiable" enum="EvpRequestStatus">
     <summary>
       Records the status of the IsVerifiable stage of an Email Verification
-      Protocol (EVP) request. Recorded once per request when the IsVerifiable
-      check completes.
+      Protocol (EVP) request. Recorded at most once per request, when the
+      IsVerifiable check completes (with success or failure). Not recorded if
+      the request is cancelled before completion.
     </summary>
   </metric>
   <metric name="Status.Verify" enum="EvpRequestStatus">
     <summary>
       Records the status of the Verify stage of an Email Verification Protocol
-      (EVP) request. Recorded once per request when the Verify operation
-      completes.
+      (EVP) request. Recorded at most once per request, when the Verify
+      operation completes (with success or failure). Not recorded if the request
+      is cancelled before completion.
     </summary>
   </metric>
   <metric name="Timing.IsVerifiable">
     <summary>
       Records the time taken (in milliseconds) from the start of checking if an
       email is verifiable until the pre-prompt background verification check
-      completes.
+      completes (with success or failure). Recorded at most once per request.
+      Not recorded if the request is cancelled before completion.
     </summary>
   </metric>
   <metric name="Timing.Verify">
     <summary>
       Records the time taken (in milliseconds) from the start of the token
       verification call until the post-prompt token verification and fetch
-      completes.
+      completes (with success or failure). Recorded at most once per request.
+      Not recorded if the request is cancelled before completion.
     </summary>
   </metric>
 </event>
@@ -5198,6 +4696,13 @@ be describing additional metrics about the same event.
       once per API call when the request is fulfilled (either resolved or
       rejected).
     </summary>
+    <aggregation>
+      <history>
+        <statistics>
+          <enumeration/>
+        </statistics>
+      </history>
+    </aggregation>
   </metric>
   <metric name="Status.SignInStateMatch" enum="FedCmSignInStateMatchStatus">
     <summary>
@@ -5755,7 +5260,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Blink.JavaScriptFramework.Versions" singular="True">
-  <owner>houssein@chromium.org</owner>
   <owner>nrosenthal@chromium.org</owner>
   <summary>
     Metrics stating the detected major+minor version of known frameworks when
@@ -6034,15 +5538,6 @@ be describing additional metrics about the same event.
       fetches. This is only recorded for subresource fetches.
     </summary>
   </metric>
-</event>
-
-<event name="Blink.Script.AsyncScripts" singular="True">
-  <owner>dom@chromium.org</owner>
-  <owner>chrome-loading@google.com</owner>
-  <summary>
-    Metrics associated with the async script count associated with a document,
-    recorded when the HTML parsing of a mainframe has completed.
-  </summary>
 </event>
 
 <event name="Blink.UpdateTime">
@@ -7024,25 +6519,11 @@ be describing additional metrics about the same event.
     <summary>
       Whether the website can be an installable web app.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7068,25 +6549,11 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the app type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7103,13 +6570,6 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the app type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="InstallReason" enum="InstallReason">
     <summary>
@@ -7127,37 +6587,16 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records where the app was installed.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="InstallTime" enum="InstallTime">
     <summary>
       An enum that records when the app was installed.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7186,25 +6625,11 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records where the app was launched.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7221,37 +6646,16 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the app type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UninstallSource" enum="UninstallSource">
     <summary>
       An enum that records how the app was uninstalled.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7269,13 +6673,6 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the app type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="Duration">
     <summary>
@@ -7293,13 +6690,6 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7317,37 +6707,16 @@ be describing additional metrics about the same event.
     <summary>
       An enum that records the app type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="Duration">
     <summary>
       The milliseconds that the app was used.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="UserDeviceMatrix" enum="UserDeviceMatrix">
     <summary>
       An enum that records the user type and the device type.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -7461,22 +6830,20 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ClientRenderingAPI">
-  <owner>aaronhk@chromium.org</owner>
   <owner>cwallez@chromium.org</owner>
-  <owner>enga@chromium.org</owner>
-  <owner>fserb@chromium.org</owner>
-  <owner>jdarpinian@chromium.org</owner>
   <owner>kainino@chromium.org</owner>
   <owner>kbr@chromium.org</owner>
   <owner>shrekshao@google.com</owner>
   <summary>
     Metrics collecting types of rendering context created with
-    canvas/offscreencanvas. It also collects requests of GPU device via WebGPU
-    API.
+    canvas/offscreencanvas (recorded at most once per execution context per host
+    type and rendering API type). It also collects requests of GPU device via
+    WebGPU API.
   </summary>
   <metric name="Canvas.RenderingContext" enum="CanvasRenderingAPI">
     <summary>
-      Type of rendering contexts created for HTMLCanvasElement.
+      Type of rendering contexts created for HTMLCanvasElement. Recorded at most
+      once per execution context per rendering API type.
     </summary>
     <aggregation>
       <history>
@@ -7488,10 +6855,11 @@ be describing additional metrics about the same event.
   </metric>
   <metric name="Canvas.RenderingContextDrawnTo" enum="CanvasRenderingAPI">
     <summary>
-      Type of rendering contexts created for HTMLCanvasElement that something
-      has actually been drawn to. For WebGL 1 and 2 context this means there is
-      at least one draw call issued. For other context types we leave the
-      implementation blank at this moment.
+      Deprecated in favor of ClientRenderingAPI.DrawnTo. Type of rendering
+      contexts created for HTMLCanvasElement that something has actually been
+      drawn to. For WebGL 1 and 2 context this means there is at least one draw
+      call issued. For other context types we leave the implementation blank at
+      this moment.
     </summary>
     <aggregation>
       <history>
@@ -7508,7 +6876,53 @@ be describing additional metrics about the same event.
   </metric>
   <metric name="OffscreenCanvas.RenderingContext" enum="CanvasRenderingAPI">
     <summary>
-      Type of rendering contexts created for OffscreenCanvas.
+      Type of rendering contexts created for OffscreenCanvas. Recorded at most
+      once per execution context per rendering API type.
+    </summary>
+    <aggregation>
+      <history>
+        <statistics>
+          <enumeration/>
+        </statistics>
+      </history>
+    </aggregation>
+  </metric>
+  <metric name="OffscreenCanvas.RenderingContextDrawnTo"
+      enum="CanvasRenderingAPI">
+    <summary>
+      Deprecated in favor of ClientRenderingAPI.DrawnTo. Type of rendering
+      contexts created for OffscreenCanvas that something has actually been
+      drawn to. For WebGL 1 and 2 context this means there is at least one draw
+      call issued. For other context types we leave the implementation blank at
+      this moment.
+    </summary>
+    <aggregation>
+      <history>
+        <statistics>
+          <enumeration/>
+        </statistics>
+      </history>
+    </aggregation>
+  </metric>
+</event>
+
+<event name="ClientRenderingAPI.DrawnTo">
+  <owner>cwallez@chromium.org</owner>
+  <owner>kainino@chromium.org</owner>
+  <owner>kbr@chromium.org</owner>
+  <owner>shrekshao@google.com</owner>
+  <summary>
+    Metrics collecting types of rendering context created with
+    canvas/offscreencanvas that have actually been drawn to. Recorded at most
+    once per execution context per host type and rendering API type when a
+    context is first drawn to.
+  </summary>
+  <metric name="Canvas.RenderingContextDrawnTo" enum="CanvasRenderingAPI">
+    <summary>
+      Type of rendering contexts created for HTMLCanvasElement that something
+      has actually been drawn to. For WebGL 1 and 2 context this means there is
+      at least one draw call issued. For other context types we leave the
+      implementation blank at this moment.
     </summary>
     <aggregation>
       <history>
@@ -7540,39 +6954,11 @@ be describing additional metrics about the same event.
   <owner>picarella@google.com</owner>
   <owner>mmaryia@google.com</owner>
   <summary>
-    As of M153, recorded when either a copy/cut or a subsequent paste event
-    occurs for a user with the AutofillAtMemory feature disabled (prior to M153,
-    it was recorded regardless of the feature status). A separate event entry is
-    logged for each action: a copy or cut from a tab records an entry with
-    `CopyFromTabNonce`, while a subsequent paste of that data from a different
-    tab and within 10 minutes, records a separate entry with
-    `PasteFromTabNonce`.
-  </summary>
-  <metric name="CopyFromTabNonce">
-    <summary>
-      A random 64-bit integer recorded when a user copies or cuts data from a
-      non-incognito tab.
-    </summary>
-  </metric>
-  <metric name="PasteFromTabNonce">
-    <summary>
-      The 64-bit nonce of the matching copy event, recorded when the user pastes
-      the copied data into a different tab within 10 minutes. Used to link the
-      copy and paste events.
-    </summary>
-  </metric>
-</event>
-
-<event name="Clipboard.CopyPasteEvent.WithAtMemory">
-  <owner>picarella@google.com</owner>
-  <owner>mmaryia@google.com</owner>
-  <summary>
-    Added in M153. Recorded when either a copy/cut or a subsequent paste event
-    occurs for a user with the AutofillAtMemory feature enabled. A separate
-    event entry is logged for each action: a copy or cut from a tab records an
-    entry with `CopyFromTabNonce`, while a subsequent paste of that data from a
-    different tab and within 10 minutes, records a separate entry with
-    `PasteFromTabNonce`.
+    Recorded when either a copy/cut or a subsequent paste event occurs. A
+    separate event entry is logged for each action: a copy or cut from a tab
+    records an entry with `CopyFromTabNonce`, while a subsequent paste of that
+    data from a different tab and within 10 minutes, records a separate entry
+    with `PasteFromTabNonce`.
   </summary>
   <metric name="CopyFromTabNonce">
     <summary>
@@ -7922,7 +7308,6 @@ be describing additional metrics about the same event.
 
 <event name="Compose.SessionProgress">
   <owner>chrome-compose-frontend@google.com</owner>
-  <owner>petewil@chromium.org</owner>
   <owner>dewittj@chromium.org</owner>
   <summary>
     Reported at the end of every compose session. There may be more than one
@@ -8209,7 +7594,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ContentIndex.Added">
-  <owner>rayankans@chromium.org</owner>
+  <owner>dibyapal@chromium.org</owner>
+  <owner>platform-capabilities@chromium.org</owner>
   <summary>
     Collected when a new Content Index entry is registered.
   </summary>
@@ -8222,7 +7608,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ContentIndex.DeletedByUser">
-  <owner>rayankans@chromium.org</owner>
+  <owner>dibyapal@chromium.org</owner>
+  <owner>platform-capabilities@chromium.org</owner>
   <summary>
     Collected when a Content Index entry is deleted by the user from the
     Downloads page.
@@ -8235,7 +7622,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ContentIndex.Opened">
-  <owner>rayankans@chromium.org</owner>
+  <owner>dibyapal@chromium.org</owner>
+  <owner>platform-capabilities@chromium.org</owner>
   <summary>
     Collected when a Content Index entry is opened from the Downloads page.
   </summary>
@@ -8291,7 +7679,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ContextMenuAndroid.Selected">
-  <owner>benwgold@google.com</owner>
   <owner>twellington@chromium.org</owner>
   <metric name="Action" enum="ContextMenuOptionAndroid">
     <summary>
@@ -8303,7 +7690,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="ContextMenuAndroid.Shown">
-  <owner>benwgold@google.com</owner>
   <owner>twellington@chromium.org</owner>
   <metric name="SearchByImage" enum="Boolean">
     <summary>
@@ -8519,7 +7905,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="CookieHasNonAsciiCharacter">
-  <owner>bingler@chromium.org</owner>
+  <owner>chlily@chromium.org</owner>
+  <owner>dylancutler@google.com</owner>
   <summary>
     A collection of metrics which are recorded for cookies which include at
     least one non-ascii unicode character in either their name or value fields.
@@ -8541,8 +7928,7 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Cookies.Blocked.DueToOriginMismatch">
-  <owner>amarjotgill@chromium.org</owner>
-  <owner>bingler@chromium.org</owner>
+  <owner>chlily@chromium.org</owner>
   <summary>
     A collection of metrics which are recorded for cookies which will be blocked
     due to an origin mismatch, this means either the port or scheme it is being
@@ -9129,19 +8515,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="Enterprise.Profile.Enrollment">
-  <owner>cbe-device-trust-team@google.com</owner>
-  <summary>
-    Metrics related to Profiles enrolling into Enterprise cloud management.
-  </summary>
-  <metric name="IsUntrustedOidcRedirect">
-    <summary>
-      A boolean capturing that a Profile enrollment flow was blocked due to a
-      lack of trust in the chain of navigation redirects.
-    </summary>
-  </metric>
-</event>
-
 <event name="Extensions.BackgroundContentsCreated">
   <owner>erikchen@chromium.org</owner>
   <summary>
@@ -9162,6 +8535,24 @@ be describing additional metrics about the same event.
   <summary>
     Recorded when an extension redirects search away from the default search
     result page via content script execution.
+  </summary>
+  <metric name="Seen" enum="Boolean">
+    <summary>
+      Dummy Boolean as UKM does not support events with no metrics.
+    </summary>
+  </metric>
+</event>
+
+<event name="Extensions.ContentScript.UnbundledScriptExecution">
+  <owner>jkarlin@chromium.org</owner>
+  <owner>yaoxia@chromium.org</owner>
+  <owner>extensions-core@chromium.org</owner>
+  <summary>
+    Recorded when a Manifest V3 extension's injected script executes a
+    cross-site external HTTP(S) child script in a web page (excluding component
+    extensions, userScripts extensions, sandboxed/opaque-origin frames, and
+    scripts inside extension-created HTTP(S) iframes). Recorded at most once per
+    extension per primary main frame navigation.
   </summary>
   <metric name="Seen" enum="Boolean">
     <summary>
@@ -10005,7 +9396,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="FileSystemObserver.Usage">
-  <owner>dslee@chromium.org</owner>
   <owner>memmott@chromium.org</owner>
   <summary>
     Quota usage of FileSystemObserver OS resource, collected when usage changes.
@@ -10048,26 +9438,6 @@ be describing additional metrics about the same event.
       may still be skipped if the floc was not calculated or has been
       invalidated.
     </summary>
-  </metric>
-</event>
-
-<event name="Fullscreen.Enter">
-  <owner>muyaoxu@google.com</owner>
-  <owner>openscreen-eng@google.com</owner>
-  <summary>
-    The browser enters the fullscreen mode.
-  </summary>
-  <metric name="LockState" enum="FullscreenLockState">
-    <summary>
-      The keyboard and pointer lock states.
-    </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
 </event>
 
@@ -10543,31 +9913,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="Glic.AutoOpen.Closed">
-  <owner>sanaakbani@google.com</owner>
-  <owner>iwells@google.com</owner>
-  <summary>
-    Recorded when an auto-opened Glic instance (such as for a PDF) is closed or
-    dismissed by the user or system. The source_id represents the URL of the tab
-    where auto-open was initially triggered. This metric is not recorded on tab
-    switches and is only recorded when the last side panel associated with the
-    auto-opened instance closes.
-  </summary>
-  <metric name="SessionDurationMs">
-    <summary>
-      The duration in milliseconds that the auto-opened Glic instance remained
-      open.
-    </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
-  </metric>
-</event>
-
 <event name="Glic.MediaContext">
   <owner>ahmedmoussa@google.com</owner>
   <owner>liberato@chromium.org</owner>
@@ -10728,7 +10073,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="GroupSuggestionPromo.Suggestion">
-  <owner>yuezhanggg@chromium.org</owner>
   <owner>ssid@chromium.org</owner>
   <summary>
     Collects information about member tabs that are in a tab group suggestion.
@@ -10836,7 +10180,6 @@ be describing additional metrics about the same event.
 
 <event name="HistoryNavigation" singular="True">
   <owner>arthursonzogni@chromium.org</owner>
-  <owner>hajimehoshi@chromium.org</owner>
   <summary>
     Metrics recorded each time we commit a history navigation, which are needed
     to estimate benefits of back-forward cache. Except as otherwise noted, the
@@ -11500,7 +10843,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="InstalledRelatedApps">
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     Recorded before resolving a call to navigator.getInstalledRelatedApps().
@@ -11577,7 +10919,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="IOS.FullscreenActions">
-  <owner>ajuma@chromium.org</owner>
   <owner>alionadangla@chromium.org</owner>
   <summary>
     Logged when a user exited the fullscreen mode when browsing a web page in
@@ -12789,6 +12130,13 @@ be describing additional metrics about the same event.
       An enum for representing the different ways of user login to a site. At
       this moment only OAuth logins are recorded in UKM.
     </summary>
+    <aggregation>
+      <history>
+        <statistics>
+          <enumeration/>
+        </statistics>
+      </history>
+    </aggregation>
   </metric>
 </event>
 
@@ -13860,21 +13208,6 @@ be describing additional metrics about the same event.
   <metric name="Length"/>
 </event>
 
-<event name="Media.Feed.Discover">
-  <owner>beccahughes@chromium.org</owner>
-  <owner>media-dev@chromium.org</owner>
-  <summary>
-    Media Feeds are out of band feeds of media recommendations that are fetched
-    by the browser. This records when we discover a feed that has been placed in
-    a meta tag on a website.
-  </summary>
-  <metric name="HasMediaFeed">
-    <summary>
-      Whether the site has a media feed.
-    </summary>
-  </metric>
-</event>
-
 <event name="Media.GlobalMediaControls.ActionButtonPressed">
   <owner>steimel@chromium.org</owner>
   <owner>media-dev@chromium.org</owner>
@@ -14370,20 +13703,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="MediaRouter.CastWebSenderExtensionLoadUrl" singular="True">
-  <owner>rwkeane@chromium.org</owner>
-  <owner>openscreen-eng@google.com</owner>
-  <summary>
-    Records that the a resource has been loaded from the Media Router Component
-    Extension.
-  </summary>
-  <metric name="HasOccurred" enum="Boolean">
-    <summary>
-      A boolean signaling that the event has occurred; only records true values.
-    </summary>
-  </metric>
-</event>
-
 <event name="MediaRouter.SiteInitiatedMirroringStarted">
   <owner>jophba@chromium.org</owner>
   <owner>mfoltz@chromium.org</owner>
@@ -14710,11 +14029,6 @@ be describing additional metrics about the same event.
       Measure of memory used by Sync storage.
     </summary>
   </metric>
-  <metric name="TabRestore">
-    <summary>
-      Approximate measure of memory used by Tab restore service.
-    </summary>
-  </metric>
   <metric name="TimeSinceLastNavigation">
     <summary>
       The time in seconds since the Tab navigated. Only emitted for tabs that
@@ -15006,7 +14320,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Memory.TabFootprint">
-  <owner>tommckee@chromium.org</owner>
+  <owner>fdoray@chromium.org</owner>
+  <owner>lizeb@chromium.org</owner>
   <summary>
     Measure of memory used by the processes that host an instance of a tab.
     Intended as a high-level metric for analyzing effective memory use of
@@ -15034,25 +14349,11 @@ be describing additional metrics about the same event.
       the process has responsibilities outside the scope of the relevant tab. If
       this is non-zero, TabPMF will be undefined.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="SubFrameProcessPMF.Included">
     <summary>
       Number of render processes that contributed to SubFrameProcessPMF.Total.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="SubFrameProcessPMF.Total">
     <summary>
@@ -15176,7 +14477,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="MobileMenu.DirectShare">
-  <owner>sayman@chromium.org</owner>
+  <owner>twellington@chromium.org</owner>
+  <owner>jhimawan@google.com</owner>
   <summary>
     User pressed 'Share' in the app menu. The intent most recently used to share
     was invoked directly. See also MobileMenu.Share.
@@ -15203,7 +14505,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="MobileMenu.Share">
-  <owner>sayman@chromium.org</owner>
+  <owner>twellington@chromium.org</owner>
+  <owner>jhimawan@google.com</owner>
   <summary>
     User pressed 'Share' in the app menu. A picker was shown. See also
     MobileMenu.DirectShare.
@@ -15847,7 +15150,6 @@ be describing additional metrics about the same event.
 
 <event name="NavigationPredictorPreloadOnHover">
   <owner>ryansturm@chromium.org</owner>
-  <owner>domenic@chromium.org</owner>
   <owner>isaboori@google.com</owner>
   <summary>
     This event records required data to assess and fine-tune the preloading
@@ -16960,7 +16262,6 @@ be describing additional metrics about the same event.
 
 <event name="OptimizationGuide.AnnotatedPageContent">
   <owner>chrome-intelligence-core@google.com</owner>
-  <owner>rajendrant@chromium.org</owner>
   <owner>sophiechang@chromium.org</owner>
   <owner>khushalsagar@chromium.org</owner>
   <summary>
@@ -17005,7 +16306,6 @@ be describing additional metrics about the same event.
 
 <event name="OptimizationGuide.AnnotatedPdfContent">
   <owner>chrome-intelligence-core@google.com</owner>
-  <owner>rajendrant@chromium.org</owner>
   <owner>sophiechang@chromium.org</owner>
   <summary>
     Metrics on the PDF pages. Recorded only for PDF pages, if a PDF renderer is
@@ -17065,6 +16365,16 @@ be describing additional metrics about the same event.
       spaced buckets by dividing the score by the bucket size and taking the
       floor. The resulting bucket value has noise added with a probability of .5
       where the noise is randomly applied to each individual bit.
+    </summary>
+  </metric>
+  <metric name="CategoryClassifier.TravelScore">
+    <summary>
+      Records a low entropy representation of the travel category score from the
+      output of a page classifier model. The raw score is between 0 and 1, which
+      is scaled to between 0 and 100, then placed into one of 16 linearly spaced
+      buckets by dividing the score by the bucket size and taking the floor. The
+      resulting bucket value has noise added with a probability of .5 where the
+      noise is randomly applied to each individual bit.
     </summary>
   </metric>
   <metric name="VisibilityScore">
@@ -18309,7 +17619,6 @@ be describing additional metrics about the same event.
 
 <event name="PageLoad.FromGoogleSearch" singular="True">
   <owner>sullivan@chromium.org</owner>
-  <owner>mushan@chromium.org</owner>
   <summary>
     Recorded for page loads that were navigated to via Google Search.
   </summary>
@@ -18354,7 +17663,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="PageLoad.ServiceWorkerControlled" singular="True">
-  <owner>wanderview@chromium.org</owner>
   <owner>asamidoi@chromium.org</owner>
   <summary>
     Recorded for page loads controlled by a service worker.
@@ -18380,7 +17688,9 @@ be describing additional metrics about the same event.
   <summary>
     Metrics about the initiator context of a page load (e.g. whether certain
     condition was true and/or what triggered the page load). Recorded when a
-    page commits. The metrics are specific to ad related conditions or purposes.
+    page commits; for prerendered pages, this event is recorded on activation
+    instead (reflecting the activation navigation), and not recorded if never
+    activated. The metrics are specific to ad related conditions or purposes.
   </summary>
   <metric name="FromAdClick" enum="Boolean">
     <summary>
@@ -18452,7 +17762,6 @@ be describing additional metrics about the same event.
 <event name="PaintPreviewCapture" singular="True">
   <owner>ckitagawa@chromium.org</owner>
   <owner>fredmello@chromium.org</owner>
-  <owner>mahmoudi@chromium.org</owner>
   <owner>vollick@chromium.org</owner>
   <summary>
     Metrics related to the performance of capturing Paint Previews.
@@ -19134,11 +18443,17 @@ be describing additional metrics about the same event.
       components/payments/core/journey_logger.h.
     </summary>
   </metric>
-  <metric name="WindowSizeCheckRejectionReason"
-      enum="PaymentRequestWindowSizeCheckRejectionReason">
+  <metric name="WindowSizeCheckRejectionReason2"
+      enum="PaymentRequestWindowSizeCheckRejectionReason2">
     <summary>
       The reason why the browser window size check failed and the Payment
-      Request or Payment Handler dialog was rejected.
+      Request or Payment Handler dialog was rejected, or that it did not fail.
+      Recorded once per PaymentRequest whose dialog ran the browser window size
+      check, when the request finishes. Requests that never ran the check
+      (show() was never called or failed before opening the dialog, or flows
+      like Secure Payment Confirmation that do not use this dialog) are not
+      recorded. Only recorded when the PaymentRequestRejectTooSmallWindows
+      feature is enabled. Desktop only.
     </summary>
   </metric>
 </event>
@@ -19186,14 +18501,6 @@ be describing additional metrics about the same event.
       </history>
     </aggregation>
   </metric>
-</event>
-
-<event name="Pepper.Broker" singular="True">
-  <owner>raymes@chromium.org</owner>
-  <summary>
-    Event recorded when a flash instance connects to the broker, resulting in a
-    channel being opened to the broker process.
-  </summary>
 </event>
 
 <event name="PerformanceAPI.LongAnimationFrame">
@@ -19312,7 +18619,6 @@ be describing additional metrics about the same event.
 <event name="PerformanceAPI.LongTask">
   <owner>hpayer@chromium.org</owner>
   <owner>mlippautz@chromium.org</owner>
-  <owner>ulan@chromium.org</owner>
   <summary>
     This event is associated with the LongTask Web Platform API. The metrics are
     recorded when a long task is detected and reported to the page. For more
@@ -19414,7 +18720,6 @@ be describing additional metrics about the same event.
 <event name="PerformanceAPI.Memory">
   <owner>hpayer@chromium.org</owner>
   <owner>mlippautz@chromium.org</owner>
-  <owner>ulan@chromium.org</owner>
   <summary>
     This event is associated with the performance.measureUserAgentSpecificMemory
     API. The metrics are recorded when the memory measurement is reported to the
@@ -19473,7 +18778,6 @@ be describing additional metrics about the same event.
 <event name="PerformanceAPI.Memory.Legacy">
   <owner>hpayer@chromium.org</owner>
   <owner>mlippautz@chromium.org</owner>
-  <owner>ulan@chromium.org</owner>
   <summary>
     This event is associated with the performance.memory API. The metrics are
     recorded when the memory measurement is reported to the page. All values
@@ -19653,7 +18957,6 @@ be describing additional metrics about the same event.
 
 <event name="PeriodicBackgroundSyncEventCompleted">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     A website can register to periodically update itself in the background using
@@ -19695,7 +18998,6 @@ be describing additional metrics about the same event.
 
 <event name="PeriodicBackgroundSyncRegistered">
   <owner>nator@chromium.org</owner>
-  <owner>rayankans@chromium.org</owner>
   <owner>peter@chromium.org</owner>
   <summary>
     A website can register to periodically update itself in the background using
@@ -20047,7 +19349,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Permissions.EmbeddedPromptAction">
-  <owner>hkamila@chromium.org</owner>
   <owner>andypaicu@chromium.org</owner>
   <owner>permissions-dev@chromium.org</owner>
   <summary>
@@ -20241,7 +19542,8 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Popup.Page" singular="True">
-  <owner>justinmiron@google.com</owner>
+  <owner>csharrison@chromium.org</owner>
+  <owner>avi@chromium.org</owner>
   <summary>
     Page level pop-up statistics.
   </summary>
@@ -20251,41 +19553,6 @@ be describing additional metrics about the same event.
       url of a page. The user's site level popup content setting is queried when
       a page that opened a popup is destroyed. Only emitted when at least one
       popup has been opened and the last committed page url is valid.
-    </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <enumeration/>
-        </statistics>
-      </history>
-    </aggregation>
-  </metric>
-</event>
-
-<event name="Portal.Activate">
-  <owner>lfg@chromium.org</owner>
-  <summary>
-    A portal was activated. A portal activation enables a seamless transition
-    between different pages. See the portals explainer for more details:
-    https://github.com/WICG/portals/blob/master/README.md.
-  </summary>
-  <metric name="PaintTiming.PortalActivationToFirstPaint">
-    <summary>
-      When this page load happened inside a Portal, this metrics records the
-      time in milliseconds between the portal activation and the first paint
-      after activation.
-    </summary>
-  </metric>
-  <metric name="PortalActivation">
-    <summary>
-      Measures the time between LCP and the portal activation. Uses exponential
-      bucketing with a spacing of 2, with the units in milliseconds.
-    </summary>
-  </metric>
-  <metric name="PortalActivationBeforeLCP" enum="Boolean">
-    <summary>
-      Indicates whether the portal activation happened before or after the
-      largest contentful paint.
     </summary>
   </metric>
 </event>
@@ -20948,18 +20215,6 @@ be describing additional metrics about the same event.
       metric, we measure the latency of user interactions by
       Responsiveness.UserInteraction.MaxEventDuration.
     </summary>
-    <aggregation>
-      <history>
-        <index fields="profile.country"/>
-        <index fields="profile.country,profile.system_ram"/>
-        <index fields="profile.is_dominant_version"/>
-        <index fields="profile.is_latest_version"/>
-        <index fields="profile.system_ram"/>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="InteractiveTiming.WorstUserInteractionLatency.MaxEventDuration">
     <summary>
@@ -21063,13 +20318,6 @@ be describing additional metrics about the same event.
       the time when the page first paints the largest content (text or image)
       within viewport, across all frames.
     </summary>
-    <aggregation>
-      <history>
-        <statistics>
-          <quantiles type="std-percentiles"/>
-        </statistics>
-      </history>
-    </aggregation>
   </metric>
   <metric name="Timing.NavigationToActivation">
     <summary>
@@ -21178,7 +20426,6 @@ be describing additional metrics about the same event.
 
 <event name="RenderViewContextMenu.Used">
   <owner>juanmojica@google.com</owner>
-  <owner>benwgold@google.com</owner>
   <summary>
     Metric recorded when a context menu item is selected. This is currently only
     recorded for Lens context menu items.
@@ -21215,13 +20462,6 @@ be describing additional metrics about the same event.
       this metric will be duration(keydown).
     </summary>
   </metric>
-</event>
-
-<event name="ResponsivenessMeasurement">
-  <owner>tdresser@chromium.org</owner>
-  <summary>
-    Responsiveness metrics recorded once every 5 seconds.
-  </summary>
 </event>
 
 <event name="SafeBrowsingInterstitial">
@@ -21457,16 +20697,9 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="SameSiteDifferentSchemeRequest">
-  <owner>bingler@chromium.org</owner>
-</event>
-
-<event name="SameSiteDifferentSchemeResponse">
-  <owner>bingler@chromium.org</owner>
-</event>
-
 <event name="SamesiteRedirectContextDowngrade">
-  <owner>bingler@chromium.org</owner>
+  <owner>chlily@chromium.org</owner>
+  <owner>dylancutler@google.com</owner>
   <summary>
     A collection of metrics which are recorded for cookies whose inclusion would
     be changed if the redirect chain was considered in their same-site
@@ -21719,7 +20952,6 @@ be describing additional metrics about the same event.
 <event name="Security.SafetyTip">
   <owner>jdeblasio@chromium.org</owner>
   <owner>enamelites@google.com</owner>
-  <owner>beggs@google.com</owner>
   <summary>
     Collected when any safety tip heuristic triggers, regardless of whether the
     Safety Tip UI is shown.
@@ -22655,62 +21887,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="Sharing.ClickToCall">
-  <owner>knollr@chromium.org</owner>
-  <summary>
-    Collected when a user finishes a Click to Call journey.
-  </summary>
-  <metric name="EntryPoint" enum="SharingClickToCallEntryPoint">
-    <summary>
-      Specifies the entry point of the user journey (i.e. left click, right
-      click, text selection).
-    </summary>
-  </metric>
-  <metric name="HasApps" enum="Boolean">
-    <summary>
-      Boolean value indicating whether any (&gt;0) apps are available that the
-      call could be sent to.
-    </summary>
-  </metric>
-  <metric name="HasDevices" enum="Boolean">
-    <summary>
-      Boolean value indicating whether any (&gt;0) devices are available that
-      the call could be sent to. These belong to the same account and are
-      running Android.
-    </summary>
-  </metric>
-  <metric name="Selection" enum="SharingClickToCallSelection">
-    <summary>
-      Whether the user selected a device, an app or nothing (i.e. dismissal) in
-      the user interface. For some entry points this might always be the same
-      value (e.g. right clicks always select devices).
-    </summary>
-  </metric>
-</event>
-
-<event name="Shopping.Compare.ClusterIdenfitiedByClient">
-  <owner>yuezhanggg@chromium.org</owner>
-  <owner>chrome-shopping-eng@google.com</owner>
-  <summary>
-    Recorded when we identified a set of URLs that users might be doing
-    comparison in using the client-side heuristics, and after checking if these
-    URLs are comparable based on a server call. This event is recorded one per
-    URL for all URLs in the set.
-  </summary>
-  <metric name="ComparableByServer" enum="Boolean">
-    <summary>
-      Whether the URL in this client-identified cluster is also comparable based
-      on the response from querying the server.
-    </summary>
-  </metric>
-  <metric name="CompareEventID">
-    <summary>
-      An ID corresponding to the event that will enable joining all active tabs
-      for this event together.
-    </summary>
-  </metric>
-</event>
-
 <event name="Shopping.Discounts">
   <owner>meiliang@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
@@ -22750,7 +21926,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.MerchantTrust.DataAvailable">
-  <owner>zhiyuancai@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
   <summary>
     Recorded when user finishes a navigation while the merchant trust data is
@@ -22771,7 +21946,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.MerchantTrust.MessageClicked">
-  <owner>zhiyuancai@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
   <summary>
     Recorded when a merchant trust message is clicked by the user.
@@ -22791,7 +21965,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.MerchantTrust.MessageSeen">
-  <owner>zhiyuancai@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
   <summary>
     Recorded when a merchant trust message is displayed to the user.
@@ -22811,7 +21984,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.MerchantTrust.RowClicked">
-  <owner>zhiyuancai@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
   <summary>
     Recorded when a store info row in trusted surface is clicked by the user.
@@ -22832,7 +22004,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.MerchantTrust.RowSeen">
-  <owner>zhiyuancai@chromium.org</owner>
   <owner>ayman@chromium.org</owner>
   <summary>
     Recorded when a store info row in trusted surface is displayed to the user.
@@ -22874,7 +22045,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.PDPStateWithLocalInfo">
-  <owner>yuezhanggg@chromium.org</owner>
   <owner>mdjones@chromium.org</owner>
   <summary>
     Records if and how a page has been determined to be a product details page.
@@ -22891,7 +22061,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.ShoppingAction">
-  <owner>yuezhanggg@chromium.org</owner>
   <owner>mdjones@chromium.org</owner>
   <summary>
     Recorded when an user takes action on shopping features in Chrome in the
@@ -22923,7 +22092,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="Shopping.ShoppingInformation">
-  <owner>yuezhanggg@chromium.org</owner>
   <owner>mdjones@chromium.org</owner>
   <summary>
     Recorded when an user navigates to a shopping-related page and reports
@@ -23422,7 +22590,6 @@ be describing additional metrics about the same event.
 <event name="SMSReceiver">
   <owner>goto@chromium.org</owner>
   <owner>reillyg@chromium.org</owner>
-  <owner>ayui@chromium.org</owner>
   <owner>yigu@chromium.org</owner>
   <summary>
     Records performance metrics for SMSReceiver API.
@@ -23797,7 +22964,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="SubresourceRedirect.PublicSrcVideoCompression">
-  <owner>rajendrant@chromium.org</owner>
   <owner>mcrouse@chromium.org</owner>
   <summary>
     Records coverage information for src videos. Recorded once for every src
@@ -23849,18 +23015,6 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
-<event name="Tab.Screenshot">
-  <owner>sayman@chromium.org</owner>
-  <summary>
-    User took one or more screenshots of a page.
-  </summary>
-  <metric name="HasOccurred" enum="Boolean">
-    <summary>
-      A boolean signaling that the event has occurred; only records true values.
-    </summary>
-  </metric>
-</event>
-
 <event name="Tab.StateChange">
   <owner>madhavpruthi@google.com</owner>
   <owner>ckitagawa@chromium.org</owner>
@@ -23887,44 +23041,6 @@ be describing additional metrics about the same event.
       The time when the tab was closed, expressed as the amount of time in MS
       that has elapsed since the main frame navigation providing the content of
       the tab.
-    </summary>
-  </metric>
-</event>
-
-<event name="TabManager.WindowMetrics">
-  <owner>michaelpg@chromium.org</owner>
-  <summary>
-    Collects information about a browser or app window to associate with the
-    TabManager.TabMetrics entries for tabs in that window.
-  </summary>
-  <metric name="IsActive">
-    <summary>
-      Whether the window is the active (frontmost) window.
-    </summary>
-  </metric>
-  <metric name="ShowState">
-    <summary>
-      Enumeration of the window show state, such as fullscreen or minimized.
-      Values are enumerated in metrics::WindowMetricsEvent::ShowState.
-    </summary>
-  </metric>
-  <metric name="TabCount">
-    <summary>
-      Number of tabs in the tab strip. Rounded down to the nearest exponential
-      bucket (with a bucket spacing factor of 1.5). Will be 1 for windows with
-      only one top-level WebContents, such as app windows.
-    </summary>
-  </metric>
-  <metric name="Type">
-    <summary>
-      Enumeration for the type of the window. Values are enumerated in
-      metrics::WindowMetricsEvent::Type.
-    </summary>
-  </metric>
-  <metric name="WindowId">
-    <summary>
-      Session ID of the browser or app window this entry represents, unique for
-      the browsing session.
     </summary>
   </metric>
 </event>
@@ -24103,7 +23219,6 @@ be describing additional metrics about the same event.
 <event name="TouchToFill.Shown">
   <owner>kazinova@google.com</owner>
   <owner>friedrichh@chromium.org</owner>
-  <owner>kolos@chromium.org</owner>
   <summary>
     Recorded when a user takes an action on the Touch To Fill sheet.
   </summary>
@@ -24115,7 +23230,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="TouchToFill.SubmissionReadiness">
-  <owner>kolos@chromium.org</owner>
   <owner>friedrichh@chromium.org</owner>
   <summary>
     Recorded when the Touch To Fill sheet is shown to the user.
@@ -24131,7 +23245,6 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="TouchToFill.TimeToSuccessfulLogin">
-  <owner>kolos@chromium.org</owner>
   <owner>friedrichh@chromium.org</owner>
   <summary>
     Recorded when a successful login is detected after filling by the Touch To
@@ -24920,7 +24033,9 @@ be describing additional metrics about the same event.
 </event>
 
 <event name="UserPerceivedPageVisit" singular="True">
-  <owner>djw@chromium.org</owner>
+  <owner>mmocny@chromium.org</owner>
+  <owner>johannes@chromium.org</owner>
+  <owner>sullivan@chromium.org</owner>
   <summary>
     Metrics related to a page visit as a user perceives it, regardless of how
     the page was visited. More metrics may be associated with a particular page
@@ -26371,7 +25486,6 @@ be describing additional metrics about the same event.
 
 <event name="VideoConferencingEvent" singular="True">
   <owner>sanjeetnd@google.com</owner>
-  <owner>charleszhao@google.com</owner>
   <summary>
     Records videoconferencing usage on web apps. Only records for apps which
     have captured camera, microphone, or screen at least once while open.
@@ -26984,6 +26098,57 @@ be describing additional metrics about the same event.
   </metric>
 </event>
 
+<event name="WebAuthn.MakeCredential.RelyingPartySetsSupportedAlgorithms">
+  <owner>nsatragno@chromium.org</owner>
+  <owner>chrome-webauthn@google.com</owner>
+  <summary>
+    Recorded when a WebAuthn make credential request is initiated on a top-level
+    page, indicating whether the relying party explicitly specified
+    pubKeyCredParams or relied on the default algorithms.
+  </summary>
+  <metric name="SetsSupportedAlgorithms" enum="Boolean">
+    <summary>
+      True if the relying party specified a non-empty pubKeyCredParams list,
+      false if it passed an empty sequence to use the default algorithms.
+    </summary>
+  </metric>
+</event>
+
+<event name="WebAuthn.MakeCredential.RelyingPartySupportedAlgorithm">
+  <owner>nsatragno@chromium.org</owner>
+  <owner>chrome-webauthn@google.com</owner>
+  <summary>
+    Recorded when a WebAuthn make credential request is initiated on a top-level
+    page with explicit pubKeyCredParams. Emitted once per unique COSE algorithm
+    identifier specified by the relying party.
+  </summary>
+  <metric name="Algorithm">
+    <summary>
+      A COSE algorithm identifier (e.g. -7 for ES256, -48 for ML-DSA-44)
+      supported by the relying party.
+    </summary>
+  </metric>
+</event>
+
+<event name="WebAuthn.NonCanonicalRpId">
+  <owner>nsatragno@chromium.org</owner>
+  <owner>chrome-webauthn@google.com</owner>
+  <summary>
+    Recorded when a WebAuthn request uses a non-canonical or invalid RP ID (e.g.
+    Unicode or uppercase). Keyed by the top-level page.
+  </summary>
+  <metric name="CanonicalForm" enum="WebAuthenticationRpIdCanonicalForm">
+    <summary>
+      How the RP ID differs from its canonical form.
+    </summary>
+  </metric>
+  <metric name="Outcome" enum="WebAuthenticationNonCanonicalRpIdOutcome">
+    <summary>
+      The outcome of RP ID validation for the request.
+    </summary>
+  </metric>
+</event>
+
 <event name="WebAuthn.RegisterCompletion">
   <owner>kenrb@chromium.org</owner>
   <owner>chrome-webauthn@google.com</owner>
@@ -27025,6 +26190,13 @@ be describing additional metrics about the same event.
       The outcome of the request, indicating whether it was successful, and the
       cause of failure if not successful.
     </summary>
+    <aggregation>
+      <history>
+        <statistics>
+          <enumeration/>
+        </statistics>
+      </history>
+    </aggregation>
   </metric>
 </event>
 

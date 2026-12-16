@@ -25,6 +25,7 @@
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
 #include "base/unguessable_token.h"
+#include "content/browser/devtools/devtools_instrumentation.h"
 #include "content/browser/devtools/protocol/network.h"
 #include "content/browser/devtools/protocol/network_handler.h"
 #include "content/browser/devtools/request_body_collector.h"
@@ -40,9 +41,13 @@
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "mojo/public/cpp/system/data_pipe_drainer.h"
+#include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
 #include "net/base/mime_sniffer.h"
+#include "net/base/schemeful_site.h"
 #include "net/cookies/cookie_access_result.h"
+#include "net/cookies/cookie_partition_key.h"
+#include "net/cookies/cookie_partition_key_collection.h"
 #include "net/cookies/cookie_util.h"
 #include "net/http/http_request_headers.h"
 #include "net/http/http_response_headers.h"
@@ -169,15 +174,18 @@ struct CreateLoaderParameters {
       int32_t request_id,
       uint32_t options,
       network::ResourceRequest request,
+      const DevToolsCookieContext& cookie_context,
       net::MutableNetworkTrafficAnnotationTag traffic_annotation)
       : request_id(request_id),
         options(options),
         request(request),
+        cookie_context(cookie_context),
         traffic_annotation(traffic_annotation) {}
 
   const int32_t request_id;
   const uint32_t options;
   network::ResourceRequest request;
+  const DevToolsCookieContext cookie_context;
   const net::MutableNetworkTrafficAnnotationTag traffic_annotation;
 };
 
@@ -208,7 +216,8 @@ class BodyReader : public mojo::DataPipeDrainer::Client {
   void AddCallback(std::unique_ptr<GetResponseBodyCallback> callback) {
     if (data_complete_) {
       CHECK(callbacks_.empty(), base::NotFatalUntil::M159);
-      callback->sendSuccess(encoded_body_, true);
+      scoped_refptr<base::RefCountedString> encoded_body = encoded_body_;
+      callback->sendSuccess(encoded_body->as_string(), true);
       return;
     }
     callbacks_.push_back(std::move(callback));
@@ -239,7 +248,7 @@ class BodyReader : public mojo::DataPipeDrainer::Client {
   std::vector<std::unique_ptr<GetResponseBodyCallback>> callbacks_;
   base::OnceClosure download_complete_callback_;
   scoped_refptr<base::RefCountedString> body_;
-  std::string encoded_body_;
+  scoped_refptr<base::RefCountedString> encoded_body_;
   bool data_complete_ = false;
 };
 
@@ -257,11 +266,17 @@ void BodyReader::OnDataComplete() {
   data_complete_ = true;
   body_pipe_drainer_.reset();
   // TODO(caseq): only encode if necessary.
-  encoded_body_ = base::Base64Encode(*body_);
-  for (auto& cb : callbacks_)
-    cb->sendSuccess(encoded_body_, true);
-  callbacks_.clear();
-  std::move(download_complete_callback_).Run();
+  encoded_body_ =
+      base::MakeRefCounted<base::RefCountedString>(base::Base64Encode(*body_));
+
+  // A callback may destroy the job and this reader. Keep dispatch state local.
+  scoped_refptr<base::RefCountedString> encoded_body = encoded_body_;
+  auto callbacks = std::move(callbacks_);
+  auto download_complete_callback = std::move(download_complete_callback_);
+  for (auto& cb : callbacks) {
+    cb->sendSuccess(encoded_body->as_string(), true);
+  }
+  std::move(download_complete_callback).Run();
 }
 
 struct ResponseMetadata {
@@ -275,7 +290,6 @@ struct ResponseMetadata {
   std::optional<mojo_base::BigBuffer> cached_metadata;
   size_t encoded_length = 0;
   size_t transfer_size = 0;
-  network::URLLoaderCompletionStatus status;
 };
 
 void RemoveUnsafeRequestHeadersOnRedirect(net::HttpRequestHeaders& headers) {
@@ -498,6 +512,8 @@ class InterceptionJob : public network::mojom::URLLoaderClient,
       std::unique_ptr<InterceptedRequestInfo> request_info);
 
   void ResponseBodyComplete();
+  void MaybeSendBufferedResponse();
+  void ResumeClientIfLoading();
 
   bool ShouldBypassForResponse() const {
     if (state_ == State::kResponseTaken)
@@ -612,6 +628,8 @@ class InterceptionJob : public network::mojom::URLLoaderClient,
 
   std::unique_ptr<BodyReader> body_reader_;
   std::unique_ptr<ResponseMetadata> response_metadata_;
+  // Set only once completion is received or a replacement response is ready.
+  std::optional<network::URLLoaderCompletionStatus> completion_status_;
   std::vector<net::SourceStreamType> client_side_content_decoding_types_;
   mojo::ScopedDataPipeConsumerHandle body_;
 
@@ -699,6 +717,7 @@ class DevToolsURLLoaderFactoryProxy
       const base::UnguessableToken& frame_token,
       int32_t process_id,
       bool is_download,
+      const DevToolsCookieContext& cookie_context,
       mojo::PendingReceiver<network::mojom::URLLoaderFactory> loader_receiver,
       mojo::PendingRemote<network::mojom::URLLoaderFactory>
           target_factory_remote,
@@ -743,6 +762,7 @@ class DevToolsURLLoaderFactoryProxy
   const base::UnguessableToken frame_token_;
   const int32_t process_id_;
   const bool is_download_;
+  const DevToolsCookieContext cookie_context_;
 
   mojo::Remote<network::mojom::URLLoaderFactory> target_factory_;
   mojo::Remote<network::mojom::TrustedURLLoaderHeaderClient>
@@ -764,6 +784,7 @@ DevToolsURLLoaderFactoryProxy::DevToolsURLLoaderFactoryProxy(
     const base::UnguessableToken& frame_token,
     int32_t process_id,
     bool is_download,
+    const DevToolsCookieContext& cookie_context,
     mojo::PendingReceiver<network::mojom::URLLoaderFactory> loader_receiver,
     mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory_remote,
     mojo::PendingReceiver<network::mojom::TrustedURLLoaderHeaderClient>
@@ -775,6 +796,7 @@ DevToolsURLLoaderFactoryProxy::DevToolsURLLoaderFactoryProxy(
     : frame_token_(frame_token),
       process_id_(process_id),
       is_download_(is_download),
+      cookie_context_(cookie_context),
       target_factory_(std::move(target_factory_remote)),
       interceptor_(std::move(interceptor)) {
   target_factory_.set_disconnect_handler(
@@ -826,6 +848,15 @@ void DevToolsURLLoaderFactoryProxy::CreateLoaderAndStart(
     return;
   }
 
+  if (process_id_ <= 0 && request_id == 0) {
+    // Browser-initiated loaders that do not track request IDs (such as
+    // ResourceDownloader for downloads) pass `request_id = 0`. Assign a unique
+    // browser-initiated ID so concurrent requests can be independently
+    // intercepted and have their network callbacks (e.g. auth challenges and
+    // header client events) routed without colliding on GlobalRequestID(0, 0).
+    request_id = GlobalRequestID::MakeBrowserInitiated().request_id;
+  }
+
   GlobalRequestID global_req_id(ToOriginatingProcessIdUnsafe(process_id_),
                                 request_id);
   // CORS preflights reuse the request ID of the request they precede. On a
@@ -841,35 +872,29 @@ void DevToolsURLLoaderFactoryProxy::CreateLoaderAndStart(
   if (InterceptionJob* existing_job =
           is_cors_preflight ? nullptr
                             : interceptor->FindJobByGlobalId(global_req_id)) {
-    // Genuine child/renderer processes strictly have process IDs >= 1
-    // (content::ChildProcessId starts generating IDs at 1). Values <= 0
-    // represent browser-initiated contexts (0 for navigations, or -1 for
-    // invalid child IDs). Multiple concurrent browser requests may share these
-    // non-renderer IDs; shutting down the existing job would abort an active,
-    // independent load. Therefore, if a collision occurs on process_id_ <= 0,
-    // skip interception and forward directly to the target factory without
-    // touching the existing job (crbug.com/40276949).
-    if (process_id_ <= 0) {
-      target_factory_->CreateLoaderAndStart(std::move(loader), request_id,
-                                            options, request, std::move(client),
-                                            traffic_annotation);
-      return;
-    }
-
     // A collision occurs in two scenarios:
-    // 1. Legitimate Blink restarts: An in-flight request is restarted (e.g.
-    //    Critical Client Hints, cross-scheme redirects, or Service Worker
-    //    fallback to network) while the previous loader's Mojo disconnection is
-    //    still in flight across IPC.
+    // 1. Legitimate restarts: An in-flight request is restarted with the same
+    //    request ID (e.g. navigation restarts reusing `global_request_id_` on
+    //    Accept-CH, cross-scheme redirects, or Service Worker fallback, or
+    //    Blink subresource restarts) while the previous loader's Mojo
+    //    disconnection is still in flight across IPC.
     // 2. Attack vector (crbug.com/497350668): A compromised renderer attempts
-    // to reuse
-    //    an in-flight request ID (e.g. guessing the negative ID of a browser-
-    //    initiated worker script fetch) to hijack authentication challenges and
-    //    misdirect credentials to an attacker server.
+    //    to reuse an in-flight request ID (e.g. guessing the negative ID of a
+    //    browser-initiated worker script fetch) to hijack authentication
+    //    challenges and misdirect credentials to an attacker server.
+    //
+    // Browser-initiated requests without an ID (`request_id == 0`, such as
+    // downloads) were assigned a unique ID above, so remaining collisions on
+    // `process_id_ <= 0` are restarts of a trusted browser-assigned ID.
+    // Preserving `request_id` ensures client-side proxies (such as extensions'
+    // WebRequestProxyingURLLoaderFactory) and LoginTabHelper can match
+    // OnLoaderCreated, OnLoaderFailedWithRemoteEndpoint, and auth callbacks
+    // against the original ID.
+    //
     // In both cases, shutting down the obsolete job safely handles the
-    // collision: for restarts, it allows the new loader to proceed cleanly; for
-    // attacks, it destroys the victim job, cancels its pending auth callbacks,
-    // and prevents credential theft.
+    // collision: for restarts, it allows the new loader to proceed cleanly
+    // under the original ID; for attacks, it destroys the victim job, cancels
+    // its pending auth callbacks, and prevents credential theft.
     existing_job->Shutdown();
   }
 
@@ -880,7 +905,7 @@ void DevToolsURLLoaderFactoryProxy::CreateLoaderAndStart(
     return;
   }
   auto creation_params = std::make_unique<CreateLoaderParameters>(
-      request_id, options, request, traffic_annotation);
+      request_id, options, request, cookie_context_, traffic_annotation);
   mojo::PendingRemote<network::mojom::URLLoaderFactory> factory_clone;
   target_factory_->Clone(factory_clone.InitWithNewPipeAndPassReceiver());
   mojo::PendingRemote<network::mojom::CookieManager> cookie_manager_clone;
@@ -1102,6 +1127,7 @@ bool DevToolsURLLoaderInterceptor::CreateProxyForInterception(
     const base::UnguessableToken& frame_token,
     bool is_navigation,
     bool is_download,
+    const DevToolsCookieContext& cookie_context,
     network::mojom::URLLoaderFactoryOverride* intercepting_factory,
     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
         header_client) {
@@ -1151,7 +1177,7 @@ bool DevToolsURLLoaderInterceptor::CreateProxyForInterception(
   storage_partition->GetNetworkContext()->GetCookieManager(
       cookie_manager.InitWithNewPipeAndPassReceiver());
   new DevToolsURLLoaderFactoryProxy(
-      frame_token, process_id_override, is_download,
+      frame_token, process_id_override, is_download, cookie_context,
       std::move(intercepting_factory->overridden_factory_receiver),
       std::move(target_remote), std::move(header_client_receiver),
       std::move(target_header_client), std::move(cookie_manager),
@@ -1296,9 +1322,10 @@ void InterceptionJob::GetResponseBody(
   }
   bool body_reader_created = !body_reader_;
   if (!body_reader_) {
-    body_reader_ = std::make_unique<BodyReader>(base::BindOnce(
-        &InterceptionJob::ResponseBodyComplete, base::Unretained(this)));
-    client_receiver_.Resume();
+    body_reader_ = std::make_unique<BodyReader>(
+        base::BindOnce(&InterceptionJob::ResponseBodyComplete,
+                       weak_ptr_factory_.GetWeakPtr()));
+    ResumeClientIfLoading();
   }
   body_reader_->AddCallback(std::move(callback));
   // Needs to happen after |AddCallback| to avoid a DCHECK.
@@ -1315,11 +1342,18 @@ void InterceptionJob::TakeResponseBodyPipe(
                             std::string());
     return;
   }
+  if (body_reader_) {
+    std::move(callback).Run(
+        Response::ServerError(
+            "Response body is already being read by getResponseBody"),
+        mojo::ScopedDataPipeConsumerHandle(), std::string());
+    return;
+  }
   CHECK_EQ(state_, State::kResponseReceived, base::NotFatalUntil::M159);
   CHECK(!!response_metadata_, base::NotFatalUntil::M159);
   state_ = State::kResponseTaken;
   pending_response_body_pipe_callback_ = std::move(callback);
-  client_receiver_.Resume();
+  ResumeClientIfLoading();
   if (body_)
     StartLoadingResponseBody(std::move(body_));
 }
@@ -1445,11 +1479,9 @@ Response InterceptionJob::InnerContinueRequest(
   }
 
   if (body_reader_) {
-    if (body_reader_->data_complete())
-      SendResponse(body_reader_->body(), 0);
+    MaybeSendBufferedResponse();
 
-    // There are read callbacks pending, so let the reader do its job and come
-    // back when it's done.
+    // Body EOF and upstream completion can arrive in either order.
     return Response::Success();
   }
 
@@ -1459,8 +1491,8 @@ Response InterceptionJob::InnerContinueRequest(
           "Unable to continue request as is after body is taken");
     }
     // TODO(caseq): report error if other modifications are present.
-    if (response_metadata_->status.error_code) {
-      CompleteRequest(response_metadata_->status);
+    if (completion_status_ && completion_status_->error_code != net::OK) {
+      CompleteRequest(*completion_status_);
       return Response::Success();
     }
     CHECK_EQ(State::kResponseReceived, state_, base::NotFatalUntil::M159);
@@ -1469,7 +1501,11 @@ Response InterceptionJob::InnerContinueRequest(
                                std::move(body_),
                                std::move(response_metadata_->cached_metadata));
     response_metadata_.reset();
-    client_receiver_.Resume();
+    if (completion_status_) {
+      CompleteRequest(*completion_status_);
+      return Response::Success();
+    }
+    ResumeClientIfLoading();
     return Response::Success();
   }
 
@@ -1638,11 +1674,12 @@ Response InterceptionJob::ProcessResponseOverride(
 
   response_metadata_->transfer_size = body_size;
 
-  response_metadata_->status.completion_time = base::TimeTicks::Now();
-  response_metadata_->status.encoded_data_length =
+  completion_status_.emplace();
+  completion_status_->completion_time = base::TimeTicks::Now();
+  completion_status_->encoded_data_length =
       base::ByteSize(headers_size) + base::ByteSize(body_size);
-  response_metadata_->status.encoded_body_length = base::ByteSize(body_size);
-  response_metadata_->status.decoded_body_length = base::ByteSize(body_size);
+  completion_status_->encoded_body_length = base::ByteSize(body_size);
+  completion_status_->decoded_body_length = base::ByteSize(body_size);
 
   base::OnceClosure continue_after_cookies_set;
   std::string location;
@@ -1757,6 +1794,10 @@ void InterceptionJob::ProcessRedirectByClient(const GURL& redirect_url) {
 
 void InterceptionJob::SendResponse(scoped_refptr<base::RefCountedMemory> body,
                                    size_t offset) {
+  CHECK(completion_status_, base::NotFatalUntil::M162);
+  if (!completion_status_) {
+    return;
+  }
   base::span<const uint8_t> bytes_to_write;
   if (body) {
     bytes_to_write = base::as_byte_span(*body).subspan(offset);
@@ -1786,21 +1827,36 @@ void InterceptionJob::SendResponse(scoped_refptr<base::RefCountedMemory> body,
 
   if (response_metadata_->transfer_size)
     client_->OnTransferSizeUpdated(response_metadata_->transfer_size);
-  CompleteRequest(response_metadata_->status);
+  CompleteRequest(*completion_status_);
 }
 
 void InterceptionJob::ResponseBodyComplete() {
-  if (waiting_for_resolution_ != ResolutionState::kNone) {
+  MaybeSendBufferedResponse();
+}
+
+void InterceptionJob::MaybeSendBufferedResponse() {
+  if (!body_reader_ || !body_reader_->data_complete() || !completion_status_ ||
+      waiting_for_resolution_ != ResolutionState::kNone) {
     return;
   }
-  // We're here only if client has already told us to proceed with unmodified
-  // response.
   SendResponse(body_reader_->body(), 0);
+}
+
+void InterceptionJob::ResumeClientIfLoading() {
+  if (completion_status_) {
+    return;
+  }
+  CHECK(client_receiver_.is_bound(), base::NotFatalUntil::M162);
+  if (!client_receiver_.is_bound()) {
+    return;
+  }
+  client_receiver_.Resume();
 }
 
 void InterceptionJob::StartRequest() {
   CHECK_EQ(State::kNotStarted, state_, base::NotFatalUntil::M159);
   CHECK(!response_metadata_, base::NotFatalUntil::M159);
+  completion_status_.reset();
 
   state_ = State::kRequestSent;
 
@@ -1823,6 +1879,7 @@ void InterceptionJob::StartRequest() {
 }
 
 void InterceptionJob::CancelRequest() {
+  completion_status_.reset();
   if (state_ == State::kNotStarted)
     return;
   client_receiver_.reset();
@@ -1866,21 +1923,23 @@ void InterceptionJob::FetchCookies(base::OnceClosure callback) {
   const network::ResourceRequest& request = create_loader_params_->request;
   CHECK_EQ(request.url, url_chain_.back(), base::NotFatalUntil::M159);
 
-  url::Origin top_frame_origin =
-      request.trusted_params.has_value() &&
-              request.trusted_params->isolation_info.top_frame_origin()
-                  .has_value()
-          ? *request.trusted_params->isolation_info.top_frame_origin()
-          : url::Origin();
+  // Factory isolation info takes precedence (e.g. for shared workers).
+  // Only trusted factories can use per-request isolation info. Non-network
+  // factories may receive renderer requests without going through CORS.
+  const DevToolsCookieContext& context = create_loader_params_->cookie_context;
+  const net::IsolationInfo& isolation_info =
+      context.is_trusted && context.isolation_info.IsEmpty() &&
+              request.trusted_params
+          ? request.trusted_params->isolation_info
+          : context.isolation_info;
+  const url::Origin top_frame_origin =
+      isolation_info.top_frame_origin().value_or(url::Origin());
   bool should_treat_as_first_party =
       GetContentClient()
           ->browser()
           ->ShouldIgnoreSameSiteCookieRestrictionsWhenTopLevel(top_frame_origin,
                                                                request.url);
-  bool is_main_frame_navigation =
-      request.trusted_params.has_value() &&
-      request.trusted_params->isolation_info.request_type() ==
-          net::IsolationInfo::RequestType::kMainFrame;
+  const bool is_main_frame_navigation = isolation_info.IsMainFrameRequest();
   options.set_same_site_cookie_context(
       net::cookie_util::ComputeSameSiteContextForRequest(
           request.method, url_chain_, request.site_for_cookies,
@@ -1889,10 +1948,25 @@ void InterceptionJob::FetchCookies(base::OnceClosure callback) {
           request.destination ==
               network::mojom::RequestDestination::kWebIdentity));
 
+  const std::optional<net::CookiePartitionKey> partition_key =
+      net::CookiePartitionKey::FromNetworkIsolationKey(
+          isolation_info.network_isolation_key(),
+          isolation_info.site_for_cookies(), net::SchemefulSite(request.url),
+          is_main_frame_navigation);
+  if (context.force_disable_partitioned_cookies &&
+      net::CookiePartitionKey::HasNonce(partition_key)) {
+    // Nonced requests cannot use unpartitioned cookies either. GetCookieList
+    // bypasses the network delegate, so an empty collection would allow them.
+    OnGotCookies(std::move(callback), {}, {});
+    return;
+  }
   cookie_manager_->GetCookieList(
-      request.url, options, net::CookiePartitionKeyCollection(),
-      base::BindOnce(&InterceptionJob::OnGotCookies, base::Unretained(this),
-                     std::move(callback)));
+      request.url, options,
+      context.force_disable_partitioned_cookies
+          ? net::CookiePartitionKeyCollection()
+          : net::CookiePartitionKeyCollection(partition_key),
+      base::BindOnce(&InterceptionJob::OnGotCookies,
+                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
 }
 
 void InterceptionJob::NotifyClient(
@@ -1917,19 +1991,31 @@ void InterceptionJob::NotifyClient(
       (have_cookies == want_cookies ? 0 : 1) +
       (have_request_bodies == want_request_bodies ? 0 : 1);
 
-  base::RepeatingClosure closure = BarrierClosure(
-      pending_callback_count,
-      base::BindOnce(&InterceptionJob::CompleteNotifyingClient,
-                     base::Unretained(this), std::move(request_info)));
+  if (pending_callback_count == 0) {
+    CompleteNotifyingClient(std::move(request_info));
+    return;
+  }
+
+  const auto weak_this = weak_ptr_factory_.GetWeakPtr();
+  base::RepeatingClosure closure =
+      BarrierClosure(pending_callback_count,
+                     base::BindOnce(&InterceptionJob::CompleteNotifyingClient,
+                                    weak_this, std::move(request_info)));
   if (have_cookies != want_cookies) {
     FetchCookies(closure);
   }
   if (have_request_bodies != want_request_bodies) {
     CHECK(!request_body_collector_);
-    request_body_collector_ = RequestBodyCollector::Collect(
+    auto collector = RequestBodyCollector::Collect(
         *request.request_body,
-        base::BindOnce(&InterceptionJob::OnGotRequestBodies,
-                       base::Unretained(this), closure));
+        base::BindOnce(&InterceptionJob::OnGotRequestBodies, weak_this,
+                       closure));
+    // Collect can notify synchronously, allowing continuation to delete the
+    // job.
+    if (!collector || !weak_this) {
+      return;
+    }
+    request_body_collector_ = std::move(collector);
   }
 }
 
@@ -2169,6 +2255,8 @@ void InterceptionJob::StartLoadingResponseBody(
 
 void InterceptionJob::OnComplete(
     const network::URLLoaderCompletionStatus& status) {
+  CHECK(!completion_status_, base::NotFatalUntil::M162);
+  completion_status_ = status;
   // No need to listen to the channel any more, so just reset it, so if the pipe
   // is closed by the other end, |shutdown| isn't run.
   client_receiver_.reset();
@@ -2183,21 +2271,20 @@ void InterceptionJob::OnComplete(
       return;
     }
     response_metadata_ = std::make_unique<ResponseMetadata>();
-    response_metadata_->status = status;
     auto request_info = BuildRequestInfo(nullptr);
     request_info->response_error_code = status.error_code;
     NotifyClient(std::move(request_info));
     return;
   }
-  // Since we're not forwarding OnComplete right now, make sure
-  // we're in the proper state. The completion is due upon client response.
+  // Keep completion until DevTools resolves the interception. A buffered
+  // response also needs body EOF before it can be forwarded.
   DCHECK(state_ == State::kResponseReceived || state_ == State::kResponseTaken)
       << "Unexpected state " << static_cast<int>(state_);
-  // TODO(crbug.com/560017318): CHECK-exclusion: Convert to a CHECK once we are
-  // confident it won't be triggered.
-  DCHECK_NE(ResolutionState::kNone, waiting_for_resolution_);
-
-  response_metadata_->status = status;
+  // Continuing before body EOF is handled by MaybeSendBufferedResponse().
+  // TODO(crbug.com/560017318): Consider making this remaining invariant a
+  // CHECK.
+  DCHECK(waiting_for_resolution_ != ResolutionState::kNone || body_reader_);
+  MaybeSendBufferedResponse();
 }
 
 void InterceptionJob::OnLoaderCreated(

@@ -12,6 +12,7 @@
 #include "partition_alloc/address_pool_manager_bitmap.h"
 #include "partition_alloc/in_slot_metadata.h"
 #include "partition_alloc/internal/partition_root_internal.h"  // nogncheck
+#include "partition_alloc/internal/quarantine_coordinator_internal.h"  // nogncheck
 #include "partition_alloc/partition_address_space.h"
 #include "partition_alloc/partition_alloc_base/check.h"
 #include "partition_alloc/partition_root.h"
@@ -28,13 +29,14 @@ std::optional<partition_alloc::SlotAddressAndSize> WrapBackingSlot(
   if (!p) {
     return std::nullopt;
   }
-  const uintptr_t addr = partition_alloc::UntagPtr(p);
+  const partition_alloc::tagging::UntaggedAddr addr =
+      partition_alloc::tagging::StripTag(p);
   if (!partition_alloc::IsManagedByPartitionAllocBRPPool(addr)) {
     return std::nullopt;
   }
   const auto slot_and_size =
       partition_alloc::SlotAddressAndSize::FromBRPPool(addr);
-  partition_alloc::internal::InSlotMetadata::From(slot_and_size)
+  partition_alloc::internal::InSlotMetadataPointerLoadingTag(slot_and_size)
       ->AcquireFromUnprotectedPtr();
   return slot_and_size;
 #else
@@ -48,7 +50,8 @@ void UnwrapBackingSlot(
   if (!slot) {
     return;
   }
-  auto* metadata = partition_alloc::internal::InSlotMetadata::From(*slot);
+  auto* metadata =
+      partition_alloc::internal::InSlotMetadataPointerLoadingTag(*slot);
 
   // Security check: if the backing was freed while the wrapper held its ref,
   // the slot's "allocated" bit in InSlotMetadata is clear. That means the
@@ -58,9 +61,8 @@ void UnwrapBackingSlot(
   // reading zapped memory, crash now.
   PA_BASE_CHECK(metadata->IsAlive());
 
-  if (metadata->ReleaseFromUnprotectedPtr()) {
-    partition_alloc::PartitionRoot::FreeAfterBRPQuarantine(*slot);
-  }
+  partition_alloc::internal::QuarantineCoordinator::ReleaseRawPtrRef<
+      /*AllowDangling=*/true>(*slot);
 #endif
 }
 

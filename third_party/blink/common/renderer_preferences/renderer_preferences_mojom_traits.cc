@@ -65,6 +65,8 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
   }
   out->webrtc_post_quantum_key_agreement =
       data.webrtc_post_quantum_key_agreement();
+  out->webrtc_rtp_header_encryption_enabled =
+      data.webrtc_rtp_header_encryption_enabled();
   out->webrtc_udp_min_port = data.webrtc_udp_min_port();
   out->webrtc_udp_max_port = data.webrtc_udp_max_port();
 
@@ -105,7 +107,7 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
     return false;
   out->message_font_height = data.message_font_height();
 #endif
-#if BUILDFLAG(IS_OZONE)
+#if BUILDFLAG(IS_OZONE) && !BUILDFLAG(IS_CHROMEOS)
   out->selection_clipboard_buffer_available =
       data.selection_clipboard_buffer_available();
 #endif
@@ -118,12 +120,6 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
 #if BUILDFLAG(IS_ANDROID)
   out->uses_platform_autofill = data.uses_platform_autofill();
 #endif  // BUILDFLAG(IS_ANDROID)
-
-  out->autofill_shortcut_key_code =
-      static_cast<ui::KeyboardCode>(data.autofill_shortcut_key_code());
-  out->autofill_shortcut_modifiers = data.autofill_shortcut_modifiers();
-  out->autofill_at_memory_double_ctrl_trigger_enabled =
-      data.autofill_at_memory_double_ctrl_trigger_enabled();
 
   if (!data.ReadExplicitlyAllowedNetworkPorts(
           &out->explicitly_allowed_network_ports)) {

@@ -113,6 +113,11 @@ const noRestrictedImportsPaths = [
     message:
         'Prevent new composebox usage until it is cleaned up. See crbug.com/497887993.',
   },
+  {
+    name: 'ui/webui/resources/cr_components/composebox/composebox.js',
+    message:
+        'Prevent new composebox usage until it is cleaned up. See crbug.com/497887993.',
+  },
 ];
 
 export default [
@@ -226,11 +231,7 @@ export default [
       'no-var': 'error',
       'prefer-const': 'error',
 
-      quotes: [
-        'error', 'single', {
-          allowTemplateLiterals: true,
-        }
-      ],
+      '@stylistic/quotes': ['error', 'single'],
 
       semi: ['error', 'always'],
 
@@ -490,6 +491,10 @@ export default [
               name: '//resources/js/load_time_data.js',
               message: 'Use $i18n{} or I18nMixin methods for strings. Use reactive properties for feature flags.',
             },
+            {
+              name: 'ui/webui/resources/js/load_time_data.js',
+              message: 'Use $i18n{} or I18nMixin methods for strings. Use reactive properties for feature flags.',
+            },
           ],
         }
       ],
@@ -549,6 +554,11 @@ export default [
           paths: [
             {
               name: 'chrome://resources/js/load_time_data.js',
+              importNames: ['loadTimeData'],
+              message: 'Import from chrome://settings/settings.js instead.',
+            },
+            {
+              name: 'ui/webui/resources/js/load_time_data.js',
               importNames: ['loadTimeData'],
               message: 'Import from chrome://settings/settings.js instead.',
             },
@@ -616,6 +626,31 @@ export default [
         'error',
         ...noRestrictedSyntaxCases.filter(
             c => !c.message.includes('Do not use bracket access')),
+      ],
+    },
+  },
+  {
+    // Intentionally tests legacy empty template literal alternate handling
+    // without disabling @stylistic/quotes inline (eslint_ts does not load
+    // @stylistic).
+    files: [
+      'ui/webui/resources/tools/tests/eslint_ts/with_webui_plugin_lit_element_template_structure_ternary_violations.html.ts',
+    ],
+    rules: {
+      '@stylistic/quotes': 'off',
+    },
+  },
+  {
+    // TODO(rbpotter): Remove unnecessary template literals in
+    // `chrome/test/data/extensions` and remove this exception.
+    files: ['chrome/test/data/extensions/**/*.[jt]s'],
+    rules: {
+      '@stylistic/quotes': [
+        'error',
+        'single',
+        {
+          allowTemplateLiterals: 'always',
+        },
       ],
     },
   },

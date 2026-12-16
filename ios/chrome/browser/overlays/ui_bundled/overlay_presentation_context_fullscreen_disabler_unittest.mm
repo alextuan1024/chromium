@@ -6,7 +6,6 @@
 
 #import <WebKit/WebKit.h>
 
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_request.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_request_config.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_request_queue.h"
@@ -15,6 +14,8 @@
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_opener.h"
+#import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/web/model/web_view_proxy/web_view_proxy_tab_helper.h"
 #import "ios/chrome/test/scoped_key_window.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
@@ -31,13 +32,49 @@ const OverlayModality kModality = OverlayModality::kWebContentArea;
 DEFINE_STATELESS_OVERLAY_REQUEST_CONFIG(kConfig);
 }  // namespace
 
+// Fake handler tracking fullscreen disable/re-enable commands.
+@interface FakeOverlayFullscreenCommandsHandler : NSObject <FullscreenCommands>
+@property(nonatomic, assign) NSInteger disabledCount;
+@end
+
+@implementation FakeOverlayFullscreenCommandsHandler
+
+- (void)enterFullscreenWithTrigger:(FullscreenModeTransitionTrigger)trigger
+                          animated:(BOOL)animated {
+}
+
+- (void)exitFullscreenWithTrigger:(FullscreenModeTransitionTrigger)trigger
+                         animated:(BOOL)animated {
+}
+
+- (void)disableFullscreenAnimated:(BOOL)animated {
+  self.disabledCount++;
+}
+
+- (void)reenableFullscreen {
+  self.disabledCount--;
+}
+
+- (void)forceFullscreen:(BOOL)enable feature:(ForceFullscreenFeature)feature {
+}
+
+- (void)exitForceFullscreenWithTrigger:
+    (FullscreenModeTransitionTrigger)trigger {
+}
+
+@end
+
 // Test fixture for OverlayPresentationContextFullscreenDisabler.
 class OverlayPresentationContextFullscreenDisablerTest : public PlatformTest {
  public:
   OverlayPresentationContextFullscreenDisablerTest() {
     profile_ = TestProfileIOS::Builder().Build();
     browser_ = std::make_unique<TestBrowser>(profile_.get());
-    FullscreenController::CreateForBrowser(browser_.get());
+    fake_fullscreen_handler_ =
+        [[FakeOverlayFullscreenCommandsHandler alloc] init];
+    [browser_->GetCommandDispatcher()
+        startDispatchingToTarget:fake_fullscreen_handler_
+                     forProtocol:@protocol(FullscreenCommands)];
 
     disabler_ = std::make_unique<OverlayContainerFullscreenDisabler>(
         browser_.get(), kModality);
@@ -66,7 +103,7 @@ class OverlayPresentationContextFullscreenDisablerTest : public PlatformTest {
   }
 
   bool fullscreen_enabled() {
-    return FullscreenController::FromBrowser(browser_.get())->IsEnabled();
+    return fake_fullscreen_handler_.disabledCount == 0;
   }
   OverlayPresenter* overlay_presenter() {
     return OverlayPresenter::FromBrowser(browser_.get(), kModality);
@@ -84,6 +121,7 @@ class OverlayPresentationContextFullscreenDisablerTest : public PlatformTest {
   FakeOverlayPresentationContext presentation_context_;
   ScopedKeyWindow scoped_window_;
   UIView* content_view_ = nil;
+  FakeOverlayFullscreenCommandsHandler* fake_fullscreen_handler_ = nil;
 };
 
 // Tests that OverlayPresentationContextFullscreenDisabler disables fullscreen

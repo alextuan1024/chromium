@@ -39,6 +39,7 @@ class GlicInstanceHelper {
     virtual std::string conversation_title() const = 0;
     virtual std::optional<int> task_id() const = 0;
     virtual bool IsShowing() const = 0;
+    virtual bool HasActiveWebTab() const = 0;
   };
 
   explicit GlicInstanceHelper(tabs::TabInterface* tab);
@@ -66,13 +67,14 @@ class GlicInstanceHelper {
 #if BUILDFLAG(IS_ANDROID)
   base::android::ScopedJavaLocalRef<jobject> GetJavaObject();
   void OnInstanceChanged();
+  bool has_java_object_for_testing() const { return has_java_object_; }
 #endif
 
  private:
   void UpdateGlicPinnedToVisibleInstanceProperty();
 
 #if BUILDFLAG(IS_ANDROID)
-  void InitJavaObject();
+  void DestroyJavaObject();
   void NotifyJavaInstanceChanged();
 #endif
 
@@ -85,7 +87,7 @@ class GlicInstanceHelper {
       on_destroy_callback_list_;
 
 #if BUILDFLAG(IS_ANDROID)
-  base::android::ScopedJavaGlobalRef<jobject> java_ref_;
+  bool has_java_object_ = false;
 #endif
 };
 

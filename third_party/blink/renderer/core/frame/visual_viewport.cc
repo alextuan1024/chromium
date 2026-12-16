@@ -77,6 +77,7 @@
 #include "third_party/blink/renderer/platform/graphics/paint/transform_paint_property_node.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/traced_value.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/theme/web_theme_engine_helper.h"
 #include "third_party/blink/renderer/platform/web_test_support.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -233,7 +234,7 @@ VisualViewport::VisualViewport(Page& owner)
       unique_id, CompositorElementIdNamespace::kPrimary);
   scroll_element_id_ = CompositorElementIdFromUniqueObjectId(
       unique_id, CompositorElementIdNamespace::kScroll);
-  Reset();
+  ResetScrollAndScale();
 }
 
 const TransformPaintPropertyNode*
@@ -550,7 +551,7 @@ void VisualViewport::SetSize(const gfx::Size& size,
   }
 }
 
-void VisualViewport::Reset() {
+void VisualViewport::ResetScrollAndScale() {
   SetScaleAndLocation(1, is_pinch_gesture_active_, gfx::PointF());
 }
 
@@ -761,8 +762,9 @@ void VisualViewport::CreateLayers() {
   if (scroll_layer_)
     return;
 
-  if (!GetPage().GetSettings().GetAcceleratedCompositingEnabled())
+  if (!GetPage().DoesComposite()) {
     return;
+  }
 
   DCHECK(!scrollbar_layer_horizontal_);
   DCHECK(!scrollbar_layer_vertical_);
@@ -876,11 +878,17 @@ bool VisualViewport::VisualViewportSuppliesScrollbars() const {
 
   const auto& settings = GetPage().GetSettings();
 
-  // If we are forcing mobile-style scrollbars (can be set by emulation of
-  // overlay scrollbars or mobile emulation), the VisualViewport must supply
-  // them regardless of other settings.
-  if (settings.GetForceAndroidOverlayScrollbar()) {
-    return true;
+  switch (settings.GetScrollbarTypeOverride()) {
+    case mojom::blink::ScrollbarTypeOverride::kOverlay:
+      // If we are forcing mobile-style scrollbars (can be set by emulation of
+      // overlay scrollbars or mobile emulation), the VisualViewport must
+      // supply them regardless of other settings.
+      return true;
+    case mojom::blink::ScrollbarTypeOverride::kClassic:
+      // Forced classic scrollbars are supplied by the LayoutViewport.
+      return false;
+    case mojom::blink::ScrollbarTypeOverride::kDefault:
+      break;
   }
 
   // The VisualViewport is distinct from the LayoutViewport only when the
@@ -1048,6 +1056,11 @@ void VisualViewport::SetBrowserControlsAdjustment(float adjustment) {
     return;
 
   browser_controls_adjustment_ = adjustment;
+  if (RuntimeEnabledFeatures::CacheScrollbarMaximumEnabled()) {
+    if (auto* root_frame_viewport = GetRootFrameViewport()) {
+      root_frame_viewport->UpdateScrollbarProportions();
+    }
+  }
   EnqueueResizeEvent();
 }
 
@@ -1314,7 +1327,7 @@ std::unique_ptr<TracedValue> VisualViewport::ViewportToTracedValue() const {
   return value;
 }
 
-void VisualViewport::DisposeImpl() {
+void VisualViewport::ResetLayersAndPropertyNodesForTesting() {
   scroll_layer_.reset();
   scrollbar_layer_horizontal_.reset();
   scrollbar_layer_vertical_.reset();

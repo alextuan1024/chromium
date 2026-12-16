@@ -2,17 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "base/functional/callback_helpers.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "build/build_config.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
-#include "chrome/browser/actor/actor_surface.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/tools/tool_request.h"
 #include "chrome/browser/actor/tools/tools_test_util.h"
 #include "chrome/browser/actor/tools/window_management_tool_request.h"
+#include "chrome/browser/prefs/incognito_mode_prefs.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
@@ -20,6 +21,13 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/common/actor.mojom.h"
+#include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface.h"
+#include "components/actor/core/actor_surface_handle.h"
+#include "components/javascript_dialogs/app_modal_dialog_controller.h"
+#include "components/javascript_dialogs/app_modal_dialog_queue.h"
+#include "components/javascript_dialogs/app_modal_dialog_view.h"
+#include "components/policy/core/common/policy_pref_names.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
@@ -204,6 +212,23 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest, CreateWindow) {
   EXPECT_EQ(new_window, GetLastActiveBrowserWindowInterfaceWithAnyProfile());
 }
 
+IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
+                       CreateWindowRejectedByPolicy) {
+  IncognitoModePrefs::SetAvailability(
+      GetProfile()->GetPrefs(), policy::IncognitoModeAvailability::kForced);
+  const size_t initial_browser_count = GetAllBrowserWindowInterfaces().size();
+  NewWindowObserver new_window_observer(GetProfile());
+
+  std::unique_ptr<ToolRequest> action = MakeCreateWindowRequest();
+  ActResultFuture result;
+  actor_task().Act(ToRequestList(action), result.GetCallback());
+
+  ExpectErrorResult(result, mojom::ActionResultCode::kNewTabCreationFailed);
+  EXPECT_FALSE(new_window_observer.created_browser());
+  EXPECT_EQ(initial_browser_count, GetAllBrowserWindowInterfaces().size());
+  EXPECT_TRUE(actor_task().GetActorSurfaces().empty());
+}
+
 // Ensure a created window includes a new tab and that tab is added to the
 // acting tab set.
 IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
@@ -218,7 +243,7 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
   EXPECT_EQ(TabListInterface::From(new_window_observer.created_browser())
                 ->GetTabCount(),
             1);
-  EXPECT_EQ(actor_task().GetTabs().size(), 1ul);
+  EXPECT_EQ(actor_task().GetActorSurfaces().size(), 1ul);
 }
 
 // Ensure a created window only adds the new window's tab to the acting set if
@@ -252,8 +277,9 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
     ExpectOkResult(result);
   }
 
-  EXPECT_EQ(actor_task().GetTabs().size(), 1ul);
-  EXPECT_EQ(*actor_task().GetTabs().begin(), first_new_window_tab->GetHandle());
+  EXPECT_EQ(actor_task().GetActorSurfaces().size(), 1ul);
+  EXPECT_EQ(*actor_task().GetActorSurfaces().begin(),
+            ActorSurfaceHandle::From(first_new_window_tab->GetHandle()));
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -286,7 +312,6 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
 
   EXPECT_THAT(actor_task().GetActorSurfaces(),
               testing::ElementsAre(headless_handle));
-  EXPECT_TRUE(actor_task().GetTabs().empty());
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -322,7 +347,7 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
   BrowserWindowInterface* new_window = OpenSecondWindow();
   ASSERT_TRUE(new_window);
 
-  ASSERT_EQ(actor_task().GetTabs().size(), 1ul);
+  ASSERT_EQ(actor_task().GetActorSurfaces().size(), 1ul);
 
   // Close the new window.
   {
@@ -333,7 +358,7 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
     ExpectOkResult(close_result);
   }
 
-  EXPECT_TRUE(actor_task().GetTabs().empty());
+  EXPECT_TRUE(actor_task().GetActorSurfaces().empty());
 }
 
 // Ensure ActivateWindow activates the window with the given ID.
@@ -468,6 +493,144 @@ IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBrowserTest,
   actor_task().Act(ToRequestList(action), result.GetCallback());
   ExpectErrorResult(result, mojom::ActionResultCode::kWindowWentAway);
 }
+
+#if !BUILDFLAG(IS_ANDROID)
+class ActorWindowManagementToolBeforeUnloadBrowserTest
+    : public ActorWindowManagementToolBrowserTest {
+ public:
+  ActorWindowManagementToolBeforeUnloadBrowserTest() {
+    scoped_feature_list_.InitAndDisableFeature(
+        kGlicSkipBeforeUnloadDialogAndNavigate);
+  }
+  ~ActorWindowManagementToolBeforeUnloadBrowserTest() override = default;
+
+ protected:
+  void PrepareWindowWithBeforeUnload(BrowserWindowInterface* window,
+                                     tabs::TabHandle* out_tab) {
+    TabListInterface* window_tab_list = TabListInterface::From(window);
+    ASSERT_TRUE(window_tab_list);
+    const GURL beforeunload_url = embedded_https_test_server().GetURL(
+        "example.com", "/actor/beforeunload.html");
+    tabs::TabInterface* tab = window_tab_list->OpenTab(
+        beforeunload_url, /*index=*/-1, /*foreground=*/true);
+    ASSERT_TRUE(tab);
+    content::WebContents* contents = tab->GetContents();
+    ASSERT_TRUE(contents);
+    ASSERT_TRUE(content::WaitForLoadStop(contents));
+    ASSERT_EQ(contents->GetLastCommittedURL(), beforeunload_url);
+    content::PrepContentsForBeforeUnloadTest(contents);
+    ASSERT_TRUE(contents->NeedToFireBeforeUnloadOrUnloadEvents());
+    *out_tab = tab->GetHandle();
+  }
+
+  void HandleBeforeUnloadDialog(bool accept) {
+    auto* dialog_queue = javascript_dialogs::AppModalDialogQueue::GetInstance();
+    ASSERT_TRUE(base::test::RunUntil(
+        [dialog_queue]() { return dialog_queue->HasActiveDialog(); }));
+    javascript_dialogs::AppModalDialogController* dialog =
+        dialog_queue->active_dialog();
+    ASSERT_TRUE(dialog);
+    ASSERT_TRUE(dialog->is_before_unload_dialog());
+    if (accept) {
+      dialog->view()->AcceptAppModalDialog();
+    } else {
+      dialog->view()->CancelAppModalDialog();
+    }
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(
+    ActorWindowManagementToolBeforeUnloadBrowserTest,
+    CloseWindowCancelledByBeforeUnloadReturnsInvokeCanceled) {
+  BrowserWindowInterface* new_window = OpenSecondWindow();
+  ASSERT_TRUE(new_window);
+  tabs::TabHandle beforeunload_tab;
+  ASSERT_NO_FATAL_FAILURE(
+      PrepareWindowWithBeforeUnload(new_window, &beforeunload_tab));
+  base::ScopedClosureRunner clear_beforeunload(base::BindOnce(
+      [](tabs::TabHandle handle) {
+        if (tabs::TabInterface* tab = handle.Get()) {
+          EXPECT_TRUE(content::ExecJs(tab->GetContents(),
+                                      "window.onbeforeunload = null;"));
+        }
+      },
+      beforeunload_tab));
+
+  std::unique_ptr<ToolRequest> close_action =
+      MakeCloseWindowRequest(new_window->GetSessionID().id());
+  ActResultFuture close_result;
+  actor_task().Act(ToRequestList(close_action), close_result.GetCallback());
+
+  ASSERT_NO_FATAL_FAILURE(HandleBeforeUnloadDialog(/*accept=*/false));
+
+  ExpectErrorResult(close_result, mojom::ActionResultCode::kInvokeCanceled);
+  // Closing removes the window's tabs from the task before invoking so a
+  // successful close does not stop the task; a cancelled close intentionally
+  // leaves them removed.
+  EXPECT_TRUE(actor_task().GetActorSurfaces().empty());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ActorWindowManagementToolBeforeUnloadBrowserTest,
+    SubsequentWindowManagementToolSucceedsAfterBeforeUnloadCancel) {
+  BrowserWindowInterface* new_window = OpenSecondWindow();
+  ASSERT_TRUE(new_window);
+  tabs::TabHandle beforeunload_tab;
+  ASSERT_NO_FATAL_FAILURE(
+      PrepareWindowWithBeforeUnload(new_window, &beforeunload_tab));
+  base::ScopedClosureRunner clear_beforeunload(base::BindOnce(
+      [](tabs::TabHandle handle) {
+        if (tabs::TabInterface* tab = handle.Get()) {
+          EXPECT_TRUE(content::ExecJs(tab->GetContents(),
+                                      "window.onbeforeunload = null;"));
+        }
+      },
+      beforeunload_tab));
+
+  std::unique_ptr<ToolRequest> close_action =
+      MakeCloseWindowRequest(new_window->GetSessionID().id());
+  ActResultFuture close_result;
+  actor_task().Act(ToRequestList(close_action), close_result.GetCallback());
+
+  ASSERT_NO_FATAL_FAILURE(HandleBeforeUnloadDialog(/*accept=*/false));
+  ExpectErrorResult(close_result, mojom::ActionResultCode::kInvokeCanceled);
+
+  std::unique_ptr<ToolRequest> create_action = MakeCreateWindowRequest();
+  ActResultFuture create_result;
+  actor_task().Act(ToRequestList(create_action), create_result.GetCallback());
+
+  ExpectOkResult(create_result);
+}
+
+IN_PROC_BROWSER_TEST_F(ActorWindowManagementToolBeforeUnloadBrowserTest,
+                       CloseWindowAcceptedByBeforeUnloadReturnsOk) {
+  BrowserWindowInterface* new_window = OpenSecondWindow();
+  ASSERT_TRUE(new_window);
+  tabs::TabHandle beforeunload_tab;
+  ASSERT_NO_FATAL_FAILURE(
+      PrepareWindowWithBeforeUnload(new_window, &beforeunload_tab));
+  base::ScopedClosureRunner clear_beforeunload(base::BindOnce(
+      [](tabs::TabHandle handle) {
+        if (tabs::TabInterface* tab = handle.Get()) {
+          EXPECT_TRUE(content::ExecJs(tab->GetContents(),
+                                      "window.onbeforeunload = null;"));
+        }
+      },
+      beforeunload_tab));
+
+  std::unique_ptr<ToolRequest> close_action =
+      MakeCloseWindowRequest(new_window->GetSessionID().id());
+  ActResultFuture close_result;
+  actor_task().Act(ToRequestList(close_action), close_result.GetCallback());
+
+  ASSERT_NO_FATAL_FAILURE(HandleBeforeUnloadDialog(/*accept=*/true));
+
+  ExpectOkResult(close_result);
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 }  // namespace actor

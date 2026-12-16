@@ -16,6 +16,8 @@ component("cpp") {
     "service_client.h",
     "text_safety_assets.cc",
     "text_safety_assets.h",
+    "tool_validation.cc",
+    "tool_validation.h",
   ]
   public_deps = [
     ":buildflags",
@@ -43,6 +45,9 @@ component("types") {
     "//mojo/public/cpp/base:shared_typemap_traits",
     "//services/on_device_model/public/mojom:mojom_shared",
     "//skia:skia_core_public_headers",
+  ]
+  deps = [
+    "//base/version_info",
     "//third_party/dawn/src/dawn:proc",
   ]
   defines = [ "IS_ON_DEVICE_MODEL_CPP_IMPL" ]
@@ -50,11 +55,17 @@ component("types") {
 
 source_set("unit_tests") {
   testonly = true
-  sources = [ "model_assets_unittest.cc" ]
+  sources = [
+    "features_unittest.cc",
+    "model_assets_unittest.cc",
+    "tool_validation_unittest.cc",
+  ]
   deps = [
+    ":cpp",
     ":types",
     "//base",
     "//base/test:test_support",
+    "//base/version_info",
     "//testing/gtest",
     "//third_party/dawn/src/dawn:proc",
   ]

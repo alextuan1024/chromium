@@ -87,7 +87,7 @@ class SVGEnumeration : public SVGPropertyBase {
   void CalculateAnimatedValue(
       const SMILAnimationEffectParameters&,
       float percentage,
-      unsigned repeat_count,
+      wtf_size_t repeat_count,
       const SVGPropertyBase* from,
       const SVGPropertyBase* to,
       const SVGPropertyBase* to_at_end_of_duration_value,
@@ -102,7 +102,7 @@ class SVGEnumeration : public SVGPropertyBase {
   // relevant interface.
   uint16_t MaxExposedEnumValue() const;
 
-  void SetInitial(unsigned value) { SetValue(static_cast<uint16_t>(value)); }
+  void SetInitial(uint32_t value) { SetValue(static_cast<uint16_t>(value)); }
   static constexpr int kInitialValueBits = 3;
 
  protected:

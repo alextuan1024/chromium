@@ -5,7 +5,7 @@
 #include "third_party/blink/renderer/modules/canvas/canvas2d/canvas_rendering_context_2d_state.h"
 
 #include <algorithm>
-#include <optional>
+#include <cmath>
 
 #include "base/check.h"
 #include "base/check_op.h"
@@ -127,6 +127,38 @@ FontSelectionValue CanvasFontStretchToSelectionValue(
   NOTREACHED();
 }
 
+V8CanvasFontStretch::Enum SelectionValueToCanvasFontStretch(
+    FontSelectionValue selection_value) {
+  if (selection_value == kUltraCondensedWidthValue) {
+    return V8CanvasFontStretch::Enum::kUltraCondensed;
+  }
+  if (selection_value == kExtraCondensedWidthValue) {
+    return V8CanvasFontStretch::Enum::kExtraCondensed;
+  }
+  if (selection_value == kCondensedWidthValue) {
+    return V8CanvasFontStretch::Enum::kCondensed;
+  }
+  if (selection_value == kSemiCondensedWidthValue) {
+    return V8CanvasFontStretch::Enum::kSemiCondensed;
+  }
+  if (selection_value == kNormalWidthValue) {
+    return V8CanvasFontStretch::Enum::kNormal;
+  }
+  if (selection_value == kSemiExpandedWidthValue) {
+    return V8CanvasFontStretch::Enum::kSemiExpanded;
+  }
+  if (selection_value == kExpandedWidthValue) {
+    return V8CanvasFontStretch::Enum::kExpanded;
+  }
+  if (selection_value == kExtraExpandedWidthValue) {
+    return V8CanvasFontStretch::Enum::kExtraExpanded;
+  }
+  if (selection_value == kUltraExpandedWidthValue) {
+    return V8CanvasFontStretch::Enum::kUltraExpanded;
+  }
+  NOTREACHED();
+}
+
 TextRenderingMode CanvasTextRenderingToTextRenderingMode(
     V8CanvasTextRendering::Enum text_rendering) {
   switch (text_rendering) {
@@ -163,19 +195,21 @@ CanvasRenderingContext2DState::CanvasRenderingContext2DState()
       lang_is_dirty_(false),
       line_dash_dirty_(false),
       image_smoothing_quality_(cc::PaintFlags::FilterQuality::kLow) {
+  // Default `global_linear_hdr_headroom_` is 1.0, which is log2 headroom 0.0.
+  constexpr float kDefaultTargetedHdrHeadroom = 0.0f;
   fill_flags_.setStyle(cc::PaintFlags::kFill_Style);
   fill_flags_.setAntiAlias(true);
-  fill_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
+  fill_flags_.setTargetedHdrHeadroom(kDefaultTargetedHdrHeadroom);
   image_flags_.setStyle(cc::PaintFlags::kFill_Style);
   image_flags_.setAntiAlias(true);
-  image_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
+  image_flags_.setTargetedHdrHeadroom(kDefaultTargetedHdrHeadroom);
   stroke_flags_.setStyle(cc::PaintFlags::kStroke_Style);
   stroke_flags_.setStrokeWidth(1);
   stroke_flags_.setStrokeCap(cc::PaintFlags::kButt_Cap);
   stroke_flags_.setStrokeMiter(10);
   stroke_flags_.setStrokeJoin(cc::PaintFlags::kMiter_Join);
   stroke_flags_.setAntiAlias(true);
-  stroke_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
+  stroke_flags_.setTargetedHdrHeadroom(kDefaultTargetedHdrHeadroom);
   SetImageSmoothingEnabled(true);
 }
 
@@ -201,7 +235,7 @@ CanvasRenderingContext2DState::CanvasRenderingContext2DState(
       shadow_and_foreground_image_filter_(
           other.shadow_and_foreground_image_filter_),
       global_alpha_(other.global_alpha_),
-      global_hdr_headroom_(other.global_hdr_headroom_),
+      global_linear_hdr_headroom_(other.global_linear_hdr_headroom_),
       transform_(other.transform_),
       line_dash_(other.line_dash_),
       line_dash_offset_(other.line_dash_offset_),
@@ -314,18 +348,6 @@ ALWAYS_INLINE void CanvasRenderingContext2DState::UpdateLineDash() const {
   line_dash_dirty_ = false;
 }
 
-void CanvasRenderingContext2DState::SetShouldAntialias(bool should_antialias) {
-  fill_flags_.setAntiAlias(should_antialias);
-  stroke_flags_.setAntiAlias(should_antialias);
-  image_flags_.setAntiAlias(should_antialias);
-}
-
-bool CanvasRenderingContext2DState::ShouldAntialias() const {
-  DCHECK(fill_flags_.isAntiAlias() == stroke_flags_.isAntiAlias() &&
-         fill_flags_.isAntiAlias() == image_flags_.isAntiAlias());
-  return fill_flags_.isAntiAlias();
-}
-
 void CanvasRenderingContext2DState::SetGlobalAlpha(double alpha) {
   global_alpha_ = alpha;
   stroke_style_.ApplyToFlags(stroke_flags_, global_alpha_);
@@ -336,16 +358,18 @@ void CanvasRenderingContext2DState::SetGlobalAlpha(double alpha) {
       255.0f);
 }
 
-void CanvasRenderingContext2DState::SetGlobalHDRHeadroom(double h) {
-  // Invalid values (negatives and NaNs) are expected to be avoided by the
+void CanvasRenderingContext2DState::SetGlobalLinearHDRHeadroom(double h) {
+  // Invalid values (less than 1.0 and NaNs) are expected to be avoided by the
   // caller.
-  global_hdr_headroom_ = h;
+  DCHECK_GE(h, 1.0);
+  global_linear_hdr_headroom_ = h;
 
-  // This will cast `global_hdr_headroom_` from a double to a float. This will
-  // not remove any needed precision, and rounding up to infinity is acceptable.
-  stroke_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
-  fill_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
-  image_flags_.setTargetedHdrHeadroom(global_hdr_headroom_);
+  // PaintFlags stores targeted HDR headroom in log2 units (range [0,
+  // infinity]).
+  const float targeted_hdr_headroom = static_cast<float>(std::log2(h));
+  stroke_flags_.setTargetedHdrHeadroom(targeted_hdr_headroom);
+  fill_flags_.setTargetedHdrHeadroom(targeted_hdr_headroom);
+  image_flags_.setTargetedHdrHeadroom(targeted_hdr_headroom);
 }
 
 void CanvasRenderingContext2DState::ClipPath(
@@ -405,13 +429,7 @@ void CanvasRenderingContext2DState::SetFont(
   font_description.SetTextRendering(
       CanvasTextRenderingToTextRenderingMode(text_rendering_mode_));
   font_variant_caps_ = font_description.VariantCaps();
-  std::optional<V8CanvasFontStretch> font_value = V8CanvasFontStretch::Create(
-      FontDescription::ToString(font_description.Stretch()).ToAsciiLower());
-  if (font_value.has_value()) {
-    font_stretch_ = font_value->AsEnum();
-  } else {
-    NOTREACHED();
-  }
+  font_stretch_ = SelectionValueToCanvasFontStretch(font_description.Stretch());
   SetFontInternal(font_description, selector);
 }
 
@@ -578,7 +596,7 @@ sk_sp<PaintFilter> CanvasRenderingContext2DState::GetFilter(
       return nullptr;
     // Update the filter value to the proper base URL if needed. Style and
     // layout have already been updated by
-    // `CanvasRenderingContext2D::StateGetFilter`.
+    // `CanvasRenderingContext2D::UpdateStyleForFilterIfNeeded`.
     if (css_filter_value_->MayContainUrl()) {
       css_filter_value_->ReResolveUrl(document);
     }

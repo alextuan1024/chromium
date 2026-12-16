@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/config/android/rules.gni")
+import("//components/safe_browsing/buildflags.gni")
 import("//components/spellcheck/spellcheck_build_features.gni")
 import("//printing/buildflags/buildflags.gni")
 
@@ -16,6 +17,7 @@ java_cpp_enum("browser_enums") {
     "lifecycle/webview_app_state_observer.h",
     "metrics/aw_metrics_service_client.h",
     "metrics/system_state_util.h",
+    "page_load_metrics/aw_navigation_initiator.h",
     "permission/aw_permission_request.h",
     "safe_browsing/aw_safe_browsing_blocking_page.h",
     "safe_browsing/aw_url_checker_delegate_impl.h",
@@ -112,6 +114,8 @@ source_set("browser") {
     "aw_metrics_service_client_delegate.h",
     "aw_navigation_client.cc",
     "aw_navigation_client.h",
+    "aw_navigation_ui_data.cc",
+    "aw_navigation_ui_data.h",
     "aw_net_logs_connection.cc",
     "aw_net_logs_connection.h",
     "aw_pac_processor.cc",
@@ -130,6 +134,8 @@ source_set("browser") {
     "aw_render_process_gone_delegate.h",
     "aw_renderer_priority.h",
     "aw_runtime_mutable_features.cc",
+    "aw_screen_orientation_delegate.cc",
+    "aw_screen_orientation_delegate.h",
     "aw_settings.cc",
     "aw_settings.h",
     "aw_speech_recognition_manager_delegate.cc",
@@ -205,6 +211,7 @@ source_set("browser") {
     "page_load_metrics/aw_load_url_metrics_observer.h",
     "page_load_metrics/aw_load_url_metrics_state.cc",
     "page_load_metrics/aw_load_url_metrics_state.h",
+    "page_load_metrics/aw_navigation_initiator.h",
     "page_load_metrics/aw_page_load_metrics_provider.cc",
     "page_load_metrics/aw_page_load_metrics_provider.h",
     "page_load_metrics/aw_web_performance_metrics_observer.cc",
@@ -285,9 +292,10 @@ source_set("browser") {
     "tracing/aw_tracing_delegate.h",
   ]
 
+  public_deps = [ "//android_webview:browser_jni_headers" ]
+
   deps = [
     ":render_process",
-    "//android_webview:browser_jni_headers",
     "//android_webview:generate_components_strings",
     "//android_webview/browser/gfx",
     "//android_webview/browser/lifecycle",
@@ -300,6 +308,7 @@ source_set("browser") {
     "//cc",
     "//components/android_autofill/browser:android",
     "//components/autofill/content/browser",
+    "//components/browsing_data/content",
     "//components/cdm/browser",
     "//components/content_capture/android",
     "//components/content_capture/browser",
@@ -307,6 +316,7 @@ source_set("browser") {
     "//components/content_settings/core/browser",
     "//components/crash/content/browser",
     "//components/crash/core/app",
+    "//components/download/content/public",
     "//components/download/public/common:public",
     "//components/embedder_support",
     "//components/embedder_support:user_agent",
@@ -351,6 +361,7 @@ source_set("browser") {
     "//components/pref_registry",
     "//components/prefs",
     "//components/profile_metrics",
+    "//components/safe_browsing:buildflags",
     "//components/safe_browsing/android:remote_database_manager",
     "//components/safe_browsing/content/browser",
     "//components/safe_browsing/content/browser/triggers",
@@ -371,7 +382,7 @@ source_set("browser") {
     "//components/security_state/content",
     "//components/security_state/core",
     "//components/sensitive_content",
-    "//components/signin/core/browser",
+    "//components/signin/core/browser:signin_header_helper",
     "//components/spellcheck:buildflags",
     "//components/strings:components_strings_grit",
     "//components/tracing:background_tracing_utils",
@@ -400,6 +411,7 @@ source_set("browser") {
     "//printing/buildflags",
     "//services/cert_verifier/public/mojom",
     "//services/data_decoder/public/cpp",
+    "//services/device/public/mojom:mojom_shared",
     "//services/network/public/cpp",
     "//services/network/public/mojom",
     "//services/network/public/mojom:url_loader_base",
@@ -438,6 +450,12 @@ source_set("browser") {
 
   if (enable_spellcheck) {
     deps += [ "//components/spellcheck/browser" ]
+  }
+
+  # Cast builds have no Safe Browsing (safe_browsing_mode == 0), so the file
+  # type policies target doesn't exist there.
+  if (safe_browsing_mode != 0) {
+    deps += [ "//components/safe_browsing/content/common/file_type_policies" ]
   }
 
   configs += [ "//v8:external_startup_data" ]

@@ -4,7 +4,6 @@
 
 /* #css_wrapper_metadata_start
  * #type=style-lit
- * #scheme=relative
  * #css_wrapper_metadata_end */
 
 @media (prefers-color-scheme: dark) {
@@ -49,16 +48,16 @@ table th[data-sort-key] {
 }
 
 th div.header-cell-container::after {
-  content: '▲';
+  content: '\25b2'; /* up-pointing triangle */
   opacity: 0;
 }
 
 th.sort-column div.header-cell-container::after {
-  content: '▲';
+  content: '\25b2'; /* up-pointing triangle */
   opacity: 1;
 }
 
 th.sort-column-reverse div.header-cell-container::after {
-  content: '▼';
+  content: '\25bc'; /* down-pointing triangle */
   opacity: 1;
 }

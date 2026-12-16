@@ -4,6 +4,8 @@
 
 #include "chrome/browser/on_device_translation/translation_manager_impl.h"
 
+#include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "base/feature_list.h"
@@ -12,6 +14,9 @@
 #include "base/i18n/language_tag.h"
 #include "base/i18n/tag_converters.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/numerics/safe_conversions.h"
+#include "base/trace_event/trace_event.h"
+#include "base/types/expected.h"
 #include "build/build_config.h"
 #include "chrome/browser/on_device_translation/service_controller_manager_factory.h"
 #include "components/component_updater/component_updater_service.h"
@@ -22,6 +27,7 @@
 #include "components/on_device_translation/component_manager.h"
 #include "components/on_device_translation/constants.h"
 #include "components/on_device_translation/features.h"
+#include "components/on_device_translation/installer.h"
 #include "components/on_device_translation/metrics.h"
 #include "components/on_device_translation/public/language_pack.h"
 #include "components/on_device_translation/public/pref_names.h"
@@ -34,7 +40,6 @@
 #include "mojo/public/cpp/bindings/remote_set.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "services/on_device_model/public/mojom/download_observer.mojom.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/features_generated.h"
 #include "third_party/blink/public/mojom/on_device_translation/translation_manager.mojom-shared.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -81,6 +86,51 @@ blink::mojom::CanCreateTranslatorResult GetBlinkCanCreateTranslatorResult(
           kNoExceedsServiceCountLimitation;
     case OnDeviceTranslationController::CanTranslateResult::kNoServiceCrashed:
       return blink::mojom::CanCreateTranslatorResult::kNoServiceCrashed;
+    case OnDeviceTranslationController::CanTranslateResult::
+        kNoUnsupportedDevice:
+      return blink::mojom::CanCreateTranslatorResult::kNoUnsupportedDevice;
+    case OnDeviceTranslationController::CanTranslateResult::
+        kNoNotEnoughDiskSpace:
+      return blink::mojom::CanCreateTranslatorResult::kNoNotEnoughDiskSpace;
+    case OnDeviceTranslationController::CanTranslateResult::kNoDataSaverEnabled:
+      return blink::mojom::CanCreateTranslatorResult::kNoDataSaverEnabled;
+    case OnDeviceTranslationController::CanTranslateResult::
+        kNoMeteredConnectionBlocked:
+      return blink::mojom::CanCreateTranslatorResult::
+          kNoMeteredConnectionBlocked;
+  }
+}
+
+blink::mojom::CanCreateTranslatorResult GetBlinkResultForEligibilityError(
+    InstallError error) {
+  switch (error) {
+    case InstallError::kNotEnoughDiskSpace:
+      return blink::mojom::CanCreateTranslatorResult::kNoNotEnoughDiskSpace;
+    case InstallError::kDataSaverEnabled:
+      return blink::mojom::CanCreateTranslatorResult::kNoDataSaverEnabled;
+    case InstallError::kMeteredConnectionBlocked:
+      return blink::mojom::CanCreateTranslatorResult::
+          kNoMeteredConnectionBlocked;
+    case InstallError::kFailed:
+    case InstallError::kOffline:
+      // `CheckDownloadEligibility()` only reports download-policy blockers.
+      NOTREACHED();
+  }
+}
+
+CreateTranslatorError GetBlinkCreateTranslatorErrorForEligibilityError(
+    InstallError error) {
+  switch (error) {
+    case InstallError::kNotEnoughDiskSpace:
+      return CreateTranslatorError::kNotEnoughDiskSpace;
+    case InstallError::kDataSaverEnabled:
+      return CreateTranslatorError::kDataSaverEnabled;
+    case InstallError::kMeteredConnectionBlocked:
+      return CreateTranslatorError::kMeteredConnectionBlocked;
+    case InstallError::kFailed:
+    case InstallError::kOffline:
+      // `CheckDownloadEligibility()` only reports download-policy blockers.
+      NOTREACHED();
   }
 }
 
@@ -90,10 +140,32 @@ void RunTranslationAvailableCallbackWithMasking(
     OnDeviceTranslationController::CanTranslateResult result) {
   blink::mojom::CanCreateTranslatorResult blink_result =
       GetBlinkCanCreateTranslatorResult(result);
-  if (result == OnDeviceTranslationController::CanTranslateResult::kReadily &&
-      mask_readily_result) {
-    blink_result =
-        CanCreateTranslatorResult::kAfterDownloadTranslatorCreationRequired;
+  if (mask_readily_result &&
+      (result == OnDeviceTranslationController::CanTranslateResult::kReadily ||
+       result == OnDeviceTranslationController::CanTranslateResult::
+                     kAfterDownloadLibraryNotReady)) {
+    if (result == OnDeviceTranslationController::CanTranslateResult::kReadily) {
+      blink_result =
+          CanCreateTranslatorResult::kAfterDownloadTranslatorCreationRequired;
+    }
+    // Check language-pack download eligibility so uninitialized origins cannot
+    // distinguish installed packs from missing packs when downloads are
+    // blocked.
+    if (auto* installer = OnDeviceTranslationInstaller::GetInstance()) {
+      installer->CheckDownloadEligibility(
+          /*needs_library=*/false, /*needs_language_packs=*/true,
+          base::BindOnce(
+              [](blink::mojom::CanCreateTranslatorResult fallback_result,
+                 TranslationManagerImpl::TranslationAvailableCallback callback,
+                 std::optional<InstallError> error) {
+                std::move(callback).Run(
+                    error.has_value()
+                        ? GetBlinkResultForEligibilityError(*error)
+                        : fallback_result);
+              },
+              blink_result, std::move(callback)));
+      return;
+    }
   }
   std::move(callback).Run(blink_result);
 }
@@ -136,22 +208,6 @@ base::AutoReset<TranslationManagerImpl*> TranslationManagerImpl::SetForTesting(
 }
 
 // static
-bool TranslationManagerImpl::IsBindingAllowed(bool requires_explicit_enable) {
-  if (!requires_explicit_enable) {
-    return true;
-  }
-  // Mirrors `copied_from_base_feature_if: "overridden"` of the TranslationAPI
-  // entry in
-  // third_party/blink/renderer/platform/runtime_enabled_features.json5. Blink
-  // checks `GetStateIfOverridden()` (not `IsFeatureOverridden()`), so a field
-  // trial group with `OVERRIDE_USE_DEFAULT` leaves the API off even though the
-  // base feature defaults to enabled.
-  return base::FeatureList::GetStateIfOverridden(
-             blink::features::kTranslationAPI)
-      .value_or(false);
-}
-
-// static
 void TranslationManagerImpl::Bind(
     RenderProcessHost* process_host,
     BrowserContext* browser_context,
@@ -159,15 +215,9 @@ void TranslationManagerImpl::Bind(
     const url::Origin& origin,
     component_updater::ComponentUpdateService* component_update_service,
     mojo::PendingReceiver<blink::mojom::TranslationManager> receiver) {
-  // TODO(crbug.com/364795294): Remove this check in the same CL that enables
-  // `TranslationAPI` by default on Android in
-  // `runtime_enabled_features.json5`.
-  if (!IsBindingAllowed(/*requires_explicit_enable=*/BUILDFLAG(IS_ANDROID))) {
-    // Drop the receiver. Only a renderer that was started with the Blink
-    // feature on the command line (for example with
-    // --enable-blink-features=TranslationAPI) sees the API here. Blink sets no
-    // disconnect handler on this interface, so its availability() and create()
-    // promises never settle. That is acceptable for a developer flag.
+  if (!base::FeatureList::IsEnabled(blink::features::kTranslationAPI)) {
+    // Drop the receiver when the feature is disabled, such as via a Finch
+    // killswitch or platform override.
     return;
   }
   auto* manager = GetOrCreate(process_host, browser_context, context_user_data,
@@ -331,6 +381,21 @@ blink::mojom::CreateTranslatorError GetBlinkCreateTranslateError(
     case OnDeviceTranslationController::CreateTranslatorError::
         kNotEnoughDiskSpace:
       return blink::mojom::CreateTranslatorError::kNotEnoughDiskSpace;
+    case OnDeviceTranslationController::CreateTranslatorError::kOffline:
+      return blink::mojom::CreateTranslatorError::kOffline;
+    case OnDeviceTranslationController::CreateTranslatorError::
+        kUnsupportedDevice:
+      return blink::mojom::CreateTranslatorError::kUnsupportedDevice;
+    case OnDeviceTranslationController::CreateTranslatorError::
+        kDataSaverEnabled:
+      return blink::mojom::CreateTranslatorError::kDataSaverEnabled;
+    case OnDeviceTranslationController::CreateTranslatorError::
+        kExceedsLanguagePackCountLimitation:
+      return blink::mojom::CreateTranslatorError::
+          kExceedsLanguagePackCountLimitation;
+    case OnDeviceTranslationController::CreateTranslatorError::
+        kMeteredConnectionBlocked:
+      return blink::mojom::CreateTranslatorError::kMeteredConnectionBlocked;
   }
 }
 
@@ -339,7 +404,8 @@ void TranslationManagerImpl::ReplyWithCreateTranslatorError(
     CreateTranslatorError error) {
   if (TranslationManagerCreateTranslatorClient* client =
           pending_clients_.Get(client_id)) {
-    client->OnResult(CreateTranslatorResult::NewError(error), nullptr, nullptr);
+    client->OnResult(CreateTranslatorResult::NewError(error), nullptr, nullptr,
+                     std::nullopt);
     pending_clients_.Remove(client_id);
   }
 }
@@ -356,8 +422,7 @@ void TranslationManagerImpl::CreateTranslatorImpl(
     const std::string& target_language,
     std::unique_ptr<optimization_guide::OnDeviceModelDownloadProgressManager>
         model_download_progress_manager,
-    base::expected<mojo::PendingRemote<mojom::OnDeviceTranslator>,
-                   OnDeviceTranslationController::CreateTranslatorError>
+    base::expected<void, OnDeviceTranslationController::CreateTranslatorError>
         result) {
   TranslationManagerCreateTranslatorClient* client =
       pending_clients_.Get(client_id);
@@ -375,20 +440,21 @@ void TranslationManagerImpl::CreateTranslatorImpl(
     return;
   }
   mojo::PendingRemote<::blink::mojom::Translator> blink_remote;
+  // Safe because `translators_` is owned by `this` and destroyed before
+  // `TranslationManagerImpl` and its `Translator::Delegate` subobject.
   translators_.Add(
-      std::make_unique<Translator>(
-          base::BindRepeating(
-              [](base::WeakPtr<content::BrowserContext> browser_context) {
-                return browser_context &&
-                       IsTranslatorAllowed(browser_context.get());
-              },
-              browser_context_),
-          source_language, target_language, std::move(result.value())),
+      std::make_unique<Translator>(*this, source_language, target_language,
+                                   GetServiceManager().GetInputBudget(origin_)),
       blink_remote.InitWithNewPipeAndPassReceiver());
+  const int max_input_size = kTranslationAPIMaxInputSizeBytes.Get();
+  const std::optional<uint64_t> input_quota =
+      max_input_size > 0
+          ? std::make_optional(base::checked_cast<uint64_t>(max_input_size))
+          : std::nullopt;
   client->OnResult(
       CreateTranslatorResult::NewTranslator(std::move(blink_remote)),
       TranslatorLanguageCode::New(source_language),
-      TranslatorLanguageCode::New(target_language));
+      TranslatorLanguageCode::New(target_language), input_quota);
   pending_clients_.Remove(client_id);
 
   // TODO(crbug.com/414393698): Ensure stored WebsiteSetting is not
@@ -401,9 +467,43 @@ void TranslationManagerImpl::CreateTranslatorImpl(
   }
 }
 
+bool TranslationManagerImpl::CanTranslate() {
+  return browser_context_ && IsTranslatorAllowed(browser_context_.get());
+}
+
+void TranslationManagerImpl::Translate(
+    const std::string& source_lang,
+    const std::string& target_lang,
+    const std::string& input,
+    OnDeviceTranslationController::TranslateCallback callback) {
+  if (!browser_context_) {
+    std::move(callback).Run(base::unexpected(
+        OnDeviceTranslationController::TranslateError::kServiceCrashed));
+    return;
+  }
+  GetServiceManager().Translate(origin_, source_lang, target_lang, input,
+                                std::move(callback));
+}
+
+void TranslationManagerImpl::SplitSentences(
+    const std::string& source_lang,
+    const std::string& target_lang,
+    const std::string& input,
+    OnDeviceTranslationController::SplitSentencesCallback callback) {
+  if (!browser_context_) {
+    std::move(callback).Run(base::unexpected(
+        OnDeviceTranslationController::TranslateError::kServiceCrashed));
+    return;
+  }
+  GetServiceManager().SplitSentences(origin_, source_lang, target_lang, input,
+                                     std::move(callback));
+}
+
 void TranslationManagerImpl::CreateTranslator(
     mojo::PendingRemote<TranslationManagerCreateTranslatorClient> client,
     blink::mojom::TranslatorCreateOptionsPtr options) {
+  TRACE_EVENT("on_device_translation",
+              "TranslationManagerImpl::CreateTranslator");
   const mojo::RemoteSetElementId client_id =
       pending_clients_.Add(std::move(client));
   base::ScopedClosureRunner cleanup_pending_client(
@@ -444,33 +544,106 @@ void TranslationManagerImpl::CreateTranslator(
     return;
   }
 
+  // If the pair is masked for this origin and all required packs are already
+  // installed on disk, check download eligibility before opening the packs so
+  // uninitialized origins cannot distinguish installed packs from missing packs
+  // when downloads are blocked. Missing packs run the same checks (plus
+  // `FreeDiskSpaceAtInstall`) in `InstallLanguagePack()`.
+  if (auto* installer = OnDeviceTranslationInstaller::GetInstance();
+      installer && ShouldMaskReadilyResult(source_language, target_language)) {
+    const LanguagePackKeySet required_packs =
+        CalculateRequiredLanguagePacks(source_language, target_language);
+    if (!required_packs.empty()) {
+      const LanguagePackKeySet installed_packs =
+          installer->InstalledLanguagePacks();
+      if (installed_packs.HasAll(required_packs)) {
+        installer->CheckDownloadEligibility(
+            /*needs_library=*/false, /*needs_language_packs=*/true,
+            base::BindOnce(&TranslationManagerImpl::
+                               OnCreateTranslatorDownloadEligibilityChecked,
+                           weak_ptr_factory_.GetWeakPtr(), client_id,
+                           std::move(cleanup_pending_client),
+                           std::move(source_language),
+                           std::move(target_language),
+                           std::move(options->observer_remote)));
+        return;
+      }
+    }
+  }
+
+  StartCreateTranslator(client_id, std::move(cleanup_pending_client),
+                        std::move(source_language), std::move(target_language),
+                        std::move(options->observer_remote));
+}
+
+void TranslationManagerImpl::OnCreateTranslatorDownloadEligibilityChecked(
+    mojo::RemoteSetElementId client_id,
+    base::ScopedClosureRunner cleanup_pending_client,
+    std::string source_language,
+    std::string target_language,
+    mojo::PendingRemote<on_device_model::mojom::DownloadObserver>
+        observer_remote,
+    std::optional<InstallError> error) {
+  if (!pending_clients_.Get(client_id) || !browser_context()) {
+    return;
+  }
+  if (error.has_value()) {
+    const CreateTranslatorError blink_error =
+        GetBlinkCreateTranslatorErrorForEligibilityError(*error);
+    base::UmaHistogramEnumeration(
+        "Translate.TranslatorApi.CreateTranslatorError", blink_error);
+    ReplyWithCreateTranslatorError(client_id, blink_error);
+    return;
+  }
+  if (!IsTranslatorAllowed(browser_context())) {
+    ReplyWithCreateTranslatorError(client_id,
+                                   CreateTranslatorError::kDisallowedByPolicy);
+    return;
+  }
+  StartCreateTranslator(client_id, std::move(cleanup_pending_client),
+                        std::move(source_language), std::move(target_language),
+                        std::move(observer_remote));
+}
+
+void TranslationManagerImpl::StartCreateTranslator(
+    mojo::RemoteSetElementId client_id,
+    base::ScopedClosureRunner cleanup_pending_client,
+    std::string source_language,
+    std::string target_language,
+    mojo::PendingRemote<on_device_model::mojom::DownloadObserver>
+        observer_remote) {
   std::unique_ptr<optimization_guide::OnDeviceModelDownloadProgressManager>
       model_download_progress_manager = nullptr;
 
-  if (options->observer_remote) {
-    base::flat_set<std::string> component_ids = {
-        crx_file::id_util::GenerateIdFromHash(
-            component_updater::kTranslateKitPublicKeySHA256)};
-    std::set<LanguagePackKey> language_pack_keys =
+  if (observer_remote) {
+    base::flat_set<std::string> component_ids;
+#if !BUILDFLAG(IS_ANDROID)
+    // On Android, the library ships in Chrome's base APK, so only language
+    // packs report download progress.
+    component_ids.insert(crx_file::id_util::GenerateIdFromHash(
+        component_updater::kTranslateKitPublicKeySHA256));
+#endif  // !BUILDFLAG(IS_ANDROID)
+    const LanguagePackKeySet language_pack_keys =
         CalculateRequiredLanguagePacks(source_language, target_language);
 
-    for (const LanguagePackKey& language_pack_key : language_pack_keys) {
+    for (LanguagePackKey language_pack_key : language_pack_keys) {
       const LanguagePackComponentConfig& config =
           GetLanguagePackComponentConfig(language_pack_key);
       component_ids.insert(
           crx_file::id_util::GenerateIdFromHash(config.public_key_sha));
     }
 
-    model_download_progress_manager = std::make_unique<
-        optimization_guide::OnDeviceModelDownloadProgressManager>(
-        component_update_service_, std::move(component_ids),
-        /*enable_unloadable_progress=*/false);
+    if (!component_ids.empty()) {
+      model_download_progress_manager = std::make_unique<
+          optimization_guide::OnDeviceModelDownloadProgressManager>(
+          component_update_service_, std::move(component_ids),
+          /*enable_unloadable_progress=*/false);
 
-    model_download_progress_manager->AddObserver(
-        std::move(options->observer_remote));
+      model_download_progress_manager->AddObserver(std::move(observer_remote));
+    }
   }
 
-  GetServiceManager().CreateTranslator(
+  GetServiceManager().PrepareTranslator(
       origin_, source_language, target_language,
       base::BindOnce(&TranslationManagerImpl::CreateTranslatorImpl,
                      weak_ptr_factory_.GetWeakPtr(), client_id,
@@ -489,10 +662,37 @@ ServiceControllerManager& TranslationManagerImpl::GetServiceManager() {
   return *manager_;
 }
 
+bool TranslationManagerImpl::ShouldMaskReadilyResult(
+    const std::string& source_language,
+    const std::string& target_language) {
+  const std::vector<std::string_view> accept_languages =
+      GetAcceptLanguages(browser_context());
+
+  std::optional<base::i18n::LanguageTag> source_tag =
+      source_language == "crash"
+          ? std::nullopt
+          : base::i18n::GetLanguageTagFromString(source_language);
+  std::optional<base::i18n::LanguageTag> target_tag =
+      target_language == "crash"
+          ? std::nullopt
+          : base::i18n::GetLanguageTagFromString(target_language);
+
+  bool are_source_and_target_accept_or_english =
+      (IsInAcceptLanguage(accept_languages, source_language) ||
+       (source_tag && source_tag->language_subtag() == "en")) &&
+      (IsInAcceptLanguage(accept_languages, target_language) ||
+       (target_tag && target_tag->language_subtag() == "en"));
+
+  return !HasInitializedTranslator(source_language, target_language) &&
+         !are_source_and_target_accept_or_english;
+}
+
 void TranslationManagerImpl::TranslationAvailable(
     TranslatorLanguageCodePtr source_lang,
     TranslatorLanguageCodePtr target_lang,
     TranslationAvailableCallback callback) {
+  TRACE_EVENT("on_device_translation",
+              "TranslationManagerImpl::TranslationAvailable");
   std::optional<std::string> maybe_source_language =
       GetBestFitLanguageCode(std::move(source_lang->code));
   std::optional<std::string> maybe_target_language =
@@ -521,27 +721,8 @@ void TranslationManagerImpl::TranslationAvailable(
     return;
   }
 
-  const std::vector<std::string_view> accept_languages =
-      GetAcceptLanguages(browser_context());
-
-  std::optional<base::i18n::LanguageTag> source_tag =
-      source_language == "crash"
-          ? std::nullopt
-          : base::i18n::GetLanguageTagFromString(source_language);
-  std::optional<base::i18n::LanguageTag> target_tag =
-      target_language == "crash"
-          ? std::nullopt
-          : base::i18n::GetLanguageTagFromString(target_language);
-
-  bool are_source_and_target_accept_or_english =
-      (IsInAcceptLanguage(accept_languages, source_language) ||
-       (source_tag && source_tag->language_subtag() == "en")) &&
-      (IsInAcceptLanguage(accept_languages, target_language) ||
-       (target_tag && target_tag->language_subtag() == "en"));
-
-  bool mask_readily_result =
-      !HasInitializedTranslator(source_language, target_language) &&
-      !are_source_and_target_accept_or_english;
+  const bool mask_readily_result =
+      ShouldMaskReadilyResult(source_language, target_language);
 
   GetServiceManager().CanTranslate(
       origin_, std::move(source_language), std::move(target_language),

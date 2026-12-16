@@ -292,6 +292,15 @@ ______________________________________________________________________
   2. Class methods (convenience constructors first)
   3. Initializers (`-init...`)
   4. Instance methods
+- **Use `inline constexpr` for compile-time C++ constants in headers:** Declare
+  compile-time C++ constants in headers as `inline constexpr` rather than
+  `extern const`, following
+  [Defining compile-time constants correctly](/styleguide/c++/defining_compile_time_const.md).
+  Keep `extern` for Objective-C constants and non-compile-time objects such as
+  `base::FeatureParam`. When adding `inline constexpr` constants to a legacy
+  header with sibling compile-time C++ `extern const` declarations, consider
+  migrating them in the same CL when small, or in a follow-up CL, to
+  [keep the header internally consistent](#modifying-existing-and-legacy-code).
 
 ### Properties and Instance Variables
 
@@ -401,6 +410,15 @@ ______________________________________________________________________
   - **Do not use `DCHECK`:** Never add new `DCHECK`s; use `CHECK` instead. (The
     only exception is `DCHECK_CALLED_ON_VALID_SEQUENCE()` /
     `DCHECK_CALLED_ON_VALID_THREAD()`, which have no `CHECK` equivalent.)
+
+### Control Flow and Early Returns
+
+- **Prefer early returns over unnecessary `else` blocks:** Keep control flow
+  flat by omitting `else` after `return`, `continue`, or `break`, and returning
+  early from a clearly shorter final branch. Leave `if (@available(...))` and
+  `if constexpr` blocks intact. When neither branch exits early, keep
+  `if`/`else` for `else if` chains, short symmetric branches, or when code
+  follows.
 
 ### Deallocation and Deterministic Cleanup
 
@@ -844,7 +862,9 @@ ______________________________________________________________________
     example,
     [Unit Testing Mediators](architecture/mediators.md#unit-testing-mediators)).
   - **EarlGrey tests (`*_egtest.mm`):** Use for end-to-end integration and user
-    journeys across UI and model layers.
+    journeys across UI and model layers. Follow
+    [Writing robust EarlGrey tests](testing/docs/eg_test_best_practices.md) to
+    avoid flakiness.
 - **Start bug fixes with a regression test:** When fixing a bug in a mediator or
   model class, first write a unit test that reproduces the bug and fails, then
   write the fix that makes it pass. Land the test in the same CL as the fix so
@@ -862,6 +882,12 @@ ______________________________________________________________________
   header rather than defining them in a test file. (This applies to
   `//ios/chrome` tests; `//ios/web`, `//ios/components`, and `//ios/web_view`
   cannot depend on that header.)
+- **Reuse shared test utilities across tests:** Reuse existing shared fakes,
+  fixtures, and helpers across unit, integration, and EarlGrey tests instead of
+  hand-rolling local duplicates (check `//ui/base/test/ios/`,
+  `//ios/web/public/test/fakes/`, `//ios/testing/`, `//ios/chrome/test/`, and
+  feature test-support targets). Promote generic helpers needed by multiple
+  tests to shared test support; keep single-test helpers local.
 - **Suppressing failing or flaky tests:**
   - **XCTest and EarlGrey tests (`*_egtest.mm`):** Do **not** use `DISABLED_` or
     `FLAKY_` method prefixes or hard-coded runtime/compile-time skips in test

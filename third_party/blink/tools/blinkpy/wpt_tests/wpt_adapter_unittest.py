@@ -294,6 +294,19 @@ class WPTAdapterTest(unittest.TestCase):
         )
         calls.setup.assert_not_called()
 
+    def test_headless_shell_disables_xvfb(self):
+        adapter = WPTAdapter.from_args(
+            self.host, ['--no-manifest-update'], 'test-linux-trusty'
+        )
+        self.assertFalse(adapter.options.use_xvfb)
+
+        chrome_adapter = WPTAdapter.from_args(
+            self.host,
+            ['--no-manifest-update', '--product=chrome'],
+            'test-linux-trusty',
+        )
+        self.assertTrue(chrome_adapter.options.use_xvfb)
+
     def test_basic_passthrough(self):
         mock_datetime = self._mocks.enter_context(
             mock.patch('blinkpy.wpt_tests.logging.datetime')
@@ -636,12 +649,6 @@ class WPTAdapterTest(unittest.TestCase):
                 'blinkpy', 'web_tests', 'results.html'
             ),
             '<h1>Test run summary</h1> ...',
-        )
-        self.host.filesystem.write_text_file(
-            self.finder.path_from_blink_tools(
-                'blinkpy', 'web_tests', 'results.html.version'
-            ),
-            '1.0',
         )
         post_run_tasks = mock.Mock()
         self._mocks.enter_context(

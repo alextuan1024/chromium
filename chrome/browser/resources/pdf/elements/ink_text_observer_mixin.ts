@@ -4,7 +4,7 @@
 
 import {assertNotReached} from 'chrome://resources/js/assert.js';
 import {EventTracker} from 'chrome://resources/js/event_tracker.js';
-import type {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+import type {CrLitElement, PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import type {TextAttributes} from '../constants.js';
 import {Ink2Manager} from '../ink2_manager.js';
@@ -20,9 +20,10 @@ export const InkTextObserverMixin = <T extends Constructor<CrLitElement>>(
     override connectedCallback() {
       super.connectedCallback();
       this.tracker_.add(
-          Ink2Manager.getInstance(), 'attributes-changed',
-          (e: Event) => this.onTextAttributesChanged(
-              (e as CustomEvent<TextAttributes>).detail));
+          Ink2Manager.getInstance(), 'attributes-changed', (e: Event) => {
+            this.onTextAttributesChanged(
+                (e as CustomEvent<TextAttributes>).detail);
+          });
     }
 
     override disconnectedCallback() {
@@ -30,7 +31,8 @@ export const InkTextObserverMixin = <T extends Constructor<CrLitElement>>(
       this.tracker_.removeAll();
     }
 
-    override firstUpdated() {
+    override firstUpdated(changedProperties: PropertyValues<this>) {
+      super.firstUpdated(changedProperties);
       this.onTextAttributesChanged(
           Ink2Manager.getInstance().getCurrentTextAttributes());
     }

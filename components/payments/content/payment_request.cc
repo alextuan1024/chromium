@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/i18n/language_tag.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/string_util.h"
@@ -28,6 +30,7 @@
 #include "components/payments/core/error_strings.h"
 #include "components/payments/core/features.h"
 #include "components/payments/core/has_enrolled_instrument_query.h"
+#include "components/payments/core/journey_logger.h"
 #include "components/payments/core/method_strings.h"
 #include "components/payments/core/native_error_strings.h"
 #include "components/payments/core/payment_details.h"
@@ -49,6 +52,7 @@
 #include "net/base/schemeful_site.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
+#include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "third_party/blink/public/common/features.h"
 #include "url/origin.h"
 
@@ -135,6 +139,42 @@ constexpr char kTimeToCheckoutShowToCompleteSuccessfullyHistogramName[] =
 
 }  // namespace
 
+// Describes why Init() failed, carrying the details RejectInit() needs for
+// logging, metrics, and renderer error reporting.
+struct PaymentRequest::InitError {
+  enum class Type {
+    kDiscardedWebContents,
+    kLogOnly,
+    kInvalidOriginOrSsl,
+    kInvalidSpc,
+  };
+
+  Type type;
+  std::string error_message;
+  // Whether validation got far enough to record the kInitiated funnel step.
+  bool initiated = false;
+  // Only meaningful when `initiated` is true.
+  IsCrossSiteIframe is_cross_site_iframe{false};
+  std::optional<SecurePaymentConfirmationRequestValidationError> spc_error;
+};
+
+// Failure details for Show().
+struct PaymentRequest::ShowError {
+  struct NotShown {
+    mojom::PaymentErrorReason error_reason;
+    JourneyLogger::NotShownReason not_shown_reason;
+    // True when this rejected call still consumes the tab's activationless
+    // show.
+    IsActivationlessShow is_activationless_show{false};
+  };
+
+  // Web-developer-facing error message (DevTools console / DOMException).
+  std::string error_message;
+  // Populated when a valid Show() call could not display UI; absent for
+  // protocol/phase violations.
+  std::optional<NotShown> not_shown;
+};
+
 PaymentRequest::PaymentRequest(
     std::unique_ptr<ContentPaymentRequestDelegate> delegate,
     mojo::PendingReceiver<mojom::PaymentRequest> receiver,
@@ -180,82 +220,79 @@ PaymentRequest::~PaymentRequest() {
   RecordFirstAbortReason(JourneyLogger::ABORT_REASON_MOJO_CONNECTION_ERROR);
 }
 
-void PaymentRequest::Init(
-    mojo::PendingRemote<mojom::PaymentRequestClient> client,
-    std::vector<mojom::PaymentMethodDataPtr> method_data,
-    mojom::PaymentDetailsPtr details,
-    mojom::PaymentOptionsPtr options) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-
-  if (is_initialized_) {
-    log_.Error(errors::kAttemptedInitializationTwice);
-    ResetAndDeleteThis();
-    return;
+base::expected<PaymentRequest::IsCrossSiteIframe, PaymentRequest::InitError>
+PaymentRequest::PrepareInit(
+    const std::vector<mojom::PaymentMethodDataPtr>& method_data,
+    const mojom::PaymentDetailsPtr& details,
+    const mojom::PaymentOptionsPtr& options) const {
+  if (!web_contents() || web_contents()->WasDiscarded()) {
+    return base::unexpected(
+        InitError{.type = InitError::Type::kDiscardedWebContents});
   }
 
-  journey_logger_.RecordCheckoutStep(
-      JourneyLogger::CheckoutFunnelStep::kInitiated);
   content::RenderFrameHost* rfh = delegate_->GetRenderFrameHost();
-  if (rfh && rfh->GetParent() && rfh->GetMainFrame() &&
+  const IsCrossSiteIframe is_cross_site_iframe(
+      rfh && rfh->GetParent() && rfh->GetMainFrame() &&
       !net::SchemefulSite::IsSameSite(
           rfh->GetLastCommittedOrigin(),
-          rfh->GetMainFrame()->GetLastCommittedOrigin())) {
-    journey_logger_.SetInitiatedInCrossSiteIframe();
-  }
-  is_initialized_ = true;
-  init_time_ = base::TimeTicks::Now();
-  client_.Bind(std::move(client));
+          rfh->GetMainFrame()->GetLastCommittedOrigin()));
 
   const GURL last_committed_url = delegate_->GetLastCommittedURL();
   if (!network::IsUrlPotentiallyTrustworthy(last_committed_url)) {
-    log_.Error(errors::kNotInASecureOrigin);
-    ResetAndDeleteThis();
-    return;
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kNotInASecureOrigin,
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
-  bool allowed_origin =
+  const bool opaque_origin =
+      base::FeatureList::IsEnabled(
+          features::kPaymentRequestRejectOpaqueOrigins) &&
+      frame_security_origin_.opaque();
+  const bool allowed_origin =
       UrlUtil::IsOriginAllowedToUseWebPaymentApis(last_committed_url);
-  if (!allowed_origin) {
-    reject_show_error_message_ = errors::kProhibitedOrigin;
-  }
-
-  bool invalid_ssl = false;
-  if (last_committed_url.SchemeIsCryptographic()) {
-    DCHECK(reject_show_error_message_.empty());
-    reject_show_error_message_ =
+  std::string invalid_origin_or_ssl_message;
+  if (opaque_origin) {
+    invalid_origin_or_ssl_message = errors::kProhibitedSandboxOrOpaqueOrigin;
+  } else if (!allowed_origin) {
+    invalid_origin_or_ssl_message = errors::kProhibitedOrigin;
+  } else if (last_committed_url.SchemeIsCryptographic()) {
+    invalid_origin_or_ssl_message =
         delegate_->GetInvalidSslCertificateErrorMessage();
-    invalid_ssl = !reject_show_error_message_.empty();
   }
-
-  if (!allowed_origin || invalid_ssl) {
-    // Intentionally don't set |spec_| and |state_|, so the UI is never shown.
-    log_.Error(reject_show_error_message_);
-    log_.Error(errors::kProhibitedOriginOrInvalidSslExplanation);
-    client_->OnError(
-        mojom::PaymentErrorReason::NOT_SUPPORTED_FOR_INVALID_ORIGIN_OR_SSL,
-        reject_show_error_message_);
-    ResetAndDeleteThis();
-    return;
+  if (!invalid_origin_or_ssl_message.empty()) {
+    return base::unexpected(
+        InitError{.type = InitError::Type::kInvalidOriginOrSsl,
+                  .error_message = std::move(invalid_origin_or_ssl_message),
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
   if (method_data.empty()) {
-    log_.Error(errors::kMethodDataRequired);
-    ResetAndDeleteThis();
-    return;
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kMethodDataRequired,
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
   if (std::ranges::any_of(method_data, [](const auto& datum) {
         return !datum || datum->supported_method.empty();
       })) {
-    log_.Error(errors::kMethodNameRequired);
-    ResetAndDeleteThis();
-    return;
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kMethodNameRequired,
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
   if (!options) {
-    log_.Error(errors::kInvalidPaymentOptions);
-    ResetAndDeleteThis();
-    return;
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kInvalidPaymentOptions,
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
   // If SPC is present, validate that the renderer has sent valid data for it.
@@ -266,49 +303,205 @@ void PaymentRequest::Init(
     SecurePaymentConfirmationRequestValidationError validation_result =
         ValidateSecurePaymentConfirmationRequest(
             method_data, options, frame_security_origin_,
-            delegate_->GetApplicationLocale());
+            std::string(delegate_->GetApplicationLocale().tag_string()));
     if (validation_result !=
         SecurePaymentConfirmationRequestValidationError::kOk) {
-      std::string error_message =
-          SecurePaymentConfirmationRequestValidationErrorToString(
-              validation_result);
-      log_.Error(error_message);
-
-      /// We return an error because the renderer cannot check for:
-      // - WebAuthn extensions: the renderer doesn't know whether the page
-      // origin can claim the relying party ID.
-      // - Locale matches: the renderer doesn't know the browser's UI locale.
-      //
-      // All other failures indicate an invalid request. In that case we
-      // report it as a bad message and mojo will kill the renderer.
-      if (validation_result == SecurePaymentConfirmationRequestValidationError::
-                                   kWebAuthnExtensionsNotSupported ||
-          validation_result == SecurePaymentConfirmationRequestValidationError::
-                                   kLocaleDoesNotMatch) {
-        client_->OnError(mojom::PaymentErrorReason::NOT_SUPPORTED,
-                         error_message);
-      } else {
-        mojo::ReportBadMessage("Invalid SecurePaymentConfirmationRequest: " +
-                               error_message);
-      }
-
-      ResetAndDeleteThis();
-      return;
+      return base::unexpected(
+          InitError{.type = InitError::Type::kInvalidSpc,
+                    .error_message =
+                        SecurePaymentConfirmationRequestValidationErrorToString(
+                            validation_result),
+                    .initiated = true,
+                    .is_cross_site_iframe = is_cross_site_iframe,
+                    .spc_error = validation_result});
     }
   }
 
   if (!details || !details->id || !details->total) {
-    log_.Error(errors::kInvalidPaymentDetails);
-    ResetAndDeleteThis();
-    return;
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kInvalidPaymentDetails,
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
   }
 
   std::string error;
   if (!ValidatePaymentDetails(ConvertPaymentDetails(details), &error)) {
-    log_.Error(error);
-    ResetAndDeleteThis();
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = std::move(error),
+                  .initiated = true,
+                  .is_cross_site_iframe = is_cross_site_iframe});
+  }
+
+  return is_cross_site_iframe;
+}
+
+void PaymentRequest::RecordInitiated(IsCrossSiteIframe is_cross_site_iframe) {
+  journey_logger_.RecordCheckoutStep(
+      JourneyLogger::CheckoutFunnelStep::kInitiated);
+  if (is_cross_site_iframe.value()) {
+    journey_logger_.SetInitiatedInCrossSiteIframe();
+  }
+}
+
+base::expected<PaymentRequest::IsActivationlessShow, PaymentRequest::ShowError>
+PaymentRequest::PrepareShow(bool has_display_handle,
+                            bool had_user_activation) const {
+  if (!has_display_handle) {
+    return base::unexpected(ShowError{
+        .error_message = errors::kAnotherUiShowing,
+        .not_shown = ShowError::NotShown{
+            .error_reason = mojom::PaymentErrorReason::ALREADY_SHOWING,
+            .not_shown_reason =
+                JourneyLogger::NOT_SHOWN_REASON_ALREADY_SHOWING}});
+  }
+
+  VLOG(2) << "PaymentRequest (" << *spec_->details().id
+          << ").show(); had_user_activation: " << had_user_activation;
+
+  IsActivationlessShow is_activationless_show(false);
+  if (!had_user_activation) {
+    PaymentRequestWebContentsManager* manager =
+        PaymentRequestWebContentsManager::GetOrCreateForWebContents(
+            web_contents());
+    VLOG(2) << "PaymentRequest (" << *spec_->details().id
+            << ").show(); manager->HadActivationlessShow(): "
+            << manager->HadActivationlessShow();
+    if (manager->HadActivationlessShow()) {
+      return base::unexpected(ShowError{
+          .error_message = errors::kCannotShowWithoutUserActivation,
+          .not_shown = ShowError::NotShown{
+              .error_reason =
+                  mojom::PaymentErrorReason::USER_ACTIVATION_REQUIRED,
+              .not_shown_reason =
+                  JourneyLogger::NOT_SHOWN_REASON_USER_ACTIVATION_REQUIRED}});
+    }
+    VLOG(2) << "PaymentRequest (" << *spec_->details().id
+            << ").show(); allowing activationless show";
+    is_activationless_show = IsActivationlessShow(true);
+  }
+
+  if (!delegate_->IsBrowserWindowActive()) {
+    return base::unexpected(ShowError{
+        .error_message = errors::kCannotShowInBackgroundTab,
+        .not_shown = ShowError::NotShown{
+            .error_reason = mojom::PaymentErrorReason::USER_CANCEL,
+            .not_shown_reason = JourneyLogger::NOT_SHOWN_REASON_BACKGROUND_TAB,
+            .is_activationless_show = is_activationless_show}});
+  }
+
+  return is_activationless_show;
+}
+
+void PaymentRequest::RecordShowCalled(
+    IsActivationlessShow is_activationless_show) {
+  journey_logger_.RecordCheckoutStep(
+      JourneyLogger::CheckoutFunnelStep::kShowCalled);
+  if (is_activationless_show.value()) {
+    PaymentRequestWebContentsManager::GetOrCreateForWebContents(web_contents())
+        ->RecordActivationlessShow();
+  }
+}
+
+void PaymentRequest::RejectInit(
+    const InitError& error,
+    mojo::PendingRemote<mojom::PaymentRequestClient> client) {
+  if (error.initiated) {
+    RecordInitiated(error.is_cross_site_iframe);
+  }
+  switch (error.type) {
+    case InitError::Type::kDiscardedWebContents:
+      RecordFirstAbortReason(JourneyLogger::ABORT_REASON_OTHER);
+      ResetAndDeleteThis();
+      return;
+    case InitError::Type::kLogOnly:
+      RejectWithLog(error.error_message);
+      return;
+    case InitError::Type::kInvalidOriginOrSsl:
+      // Intentionally don't set |spec_| and |state_|, so the UI is never shown.
+      client_.Bind(std::move(client));
+      log_.Error(error.error_message);
+      log_.Error(errors::kProhibitedOriginOrInvalidSslExplanation);
+      client_->OnError(
+          mojom::PaymentErrorReason::NOT_SUPPORTED_FOR_INVALID_ORIGIN_OR_SSL,
+          error.error_message);
+      ResetAndDeleteThis();
+      return;
+    case InitError::Type::kInvalidSpc:
+      log_.Error(error.error_message);
+      // We return an error because the renderer cannot check for:
+      // - WebAuthn extensions: the renderer doesn't know whether the page
+      //   origin can claim the relying party ID.
+      // - Locale matches: the renderer doesn't know the browser's UI locale.
+      //
+      // All other failures indicate an invalid request. In that case we
+      // report it as a bad message and mojo will kill the renderer.
+      if (error.spc_error == SecurePaymentConfirmationRequestValidationError::
+                                 kWebAuthnExtensionsNotSupported ||
+          error.spc_error == SecurePaymentConfirmationRequestValidationError::
+                                 kLocaleDoesNotMatch) {
+        client_.Bind(std::move(client));
+        client_->OnError(mojom::PaymentErrorReason::NOT_SUPPORTED,
+                         error.error_message);
+      } else {
+        mojo::ReportBadMessage("Invalid SecurePaymentConfirmationRequest: " +
+                               error.error_message);
+      }
+      ResetAndDeleteThis();
+      return;
+  }
+}
+
+void PaymentRequest::RejectShow(const ShowError& error) {
+  if (!error.not_shown.has_value()) {
+    RejectWithLog(error.error_message);
     return;
   }
+  RecordShowCalled(error.not_shown->is_activationless_show);
+  log_.Error(error.error_message);
+  DCHECK(!has_recorded_completion_);
+  has_recorded_completion_ = true;
+  journey_logger_.SetNotShown(error.not_shown->not_shown_reason);
+  client_->OnError(error.not_shown->error_reason, error.error_message);
+  ResetAndDeleteThis();
+}
+
+void PaymentRequest::RejectWithLog(const std::string& error_message) {
+  log_.Error(error_message);
+  ResetAndDeleteThis();
+}
+
+void PaymentRequest::Init(
+    mojo::PendingRemote<mojom::PaymentRequestClient> client,
+    std::vector<mojom::PaymentMethodDataPtr> method_data,
+    mojom::PaymentDetailsPtr details,
+    mojom::PaymentOptionsPtr options) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+
+  auto already_initialized = [] {
+    return base::unexpected(
+        InitError{.type = InitError::Type::kLogOnly,
+                  .error_message = errors::kAttemptedInitializationTwice});
+  };
+  base::expected<IsCrossSiteIframe, InitError> result =
+      std::visit<base::expected<IsCrossSiteIframe, InitError>>(
+          absl::Overload{
+              [&](const Uninitialized&) {
+                return PrepareInit(method_data, details, options);
+              },
+              [&](const Initialized&) { return already_initialized(); },
+              [&](const LegacyPhase&) { return already_initialized(); },
+          },
+          phase_);
+  if (!result.has_value()) {
+    RejectInit(result.error(), std::move(client));
+    return;
+  }
+
+  phase_.emplace<Initialized>(Initialized{.init_time = base::TimeTicks::Now()});
+  RecordInitiated(*result);
+  client_.Bind(std::move(client));
 
   spec_ = std::make_unique<PaymentRequestSpec>(
       std::move(options), std::move(details), std::move(method_data),
@@ -397,78 +590,43 @@ void PaymentRequest::Init(
 
 void PaymentRequest::Show(bool wait_for_updated_details,
                           bool had_user_activation) {
-  if (!IsInitialized()) {
-    log_.Error(errors::kCannotShowWithoutInit);
-    ResetAndDeleteThis();
+  std::unique_ptr<PaymentRequestDisplayManager::DisplayHandle> display_handle;
+  auto next_phase = std::visit<base::expected<LegacyPhase, ShowError>>(
+      absl::Overload{
+          [](const Uninitialized&) {
+            return base::unexpected(
+                ShowError{.error_message = errors::kCannotShowWithoutInit});
+          },
+          [&](const Initialized& initialized) {
+            // A tab can display only one PaymentRequest UI at a time.
+            if (display_manager_) {
+              display_handle =
+                  display_manager_->TryShow(delegate_->GetContentWeakPtr());
+            }
+            return PrepareShow(display_handle != nullptr, had_user_activation)
+                .transform([&](IsActivationlessShow is_activationless_show) {
+                  return LegacyPhase{
+                      .init_time = initialized.init_time,
+                      .show_time = base::TimeTicks::Now(),
+                      .is_activationless_show = is_activationless_show.value()};
+                });
+          },
+          [](const LegacyPhase&) {
+            return base::unexpected(
+                ShowError{.error_message = errors::kCannotShowTwice});
+          },
+      },
+      phase_);
+  if (!next_phase.has_value()) {
+    RejectShow(next_phase.error());
     return;
   }
 
-  if (is_show_called_) {
-    log_.Error(errors::kCannotShowTwice);
-    ResetAndDeleteThis();
-    return;
-  }
-
-  journey_logger_.RecordCheckoutStep(
-      JourneyLogger::CheckoutFunnelStep::kShowCalled);
-  is_show_called_ = true;
-  show_time_ = base::TimeTicks::Now();
-
-  // A tab can display only one PaymentRequest UI at a time.
-  if (display_manager_)
-    display_handle_ = display_manager_->TryShow(delegate_->GetContentWeakPtr());
-
-  if (!display_handle_) {
-    log_.Error(errors::kAnotherUiShowing);
-    DCHECK(!has_recorded_completion_);
-    has_recorded_completion_ = true;
-    journey_logger_.SetNotShown(
-        JourneyLogger::NOT_SHOWN_REASON_ALREADY_SHOWING);
-    client_->OnError(mojom::PaymentErrorReason::ALREADY_SHOWING,
-                     errors::kAnotherUiShowing);
-    ResetAndDeleteThis();
-    return;
-  }
-
-  VLOG(2) << "PaymentRequest (" << *spec_->details().id
-          << ").show(); had_user_activation: " << had_user_activation;
-
-  if (!had_user_activation) {
-    PaymentRequestWebContentsManager* manager =
-        PaymentRequestWebContentsManager::GetOrCreateForWebContents(
-            web_contents());
-    VLOG(2) << "PaymentRequest (" << *spec_->details().id
-            << ").show(); manager->HadActivationlessShow(): "
-            << manager->HadActivationlessShow();
-    if (manager->HadActivationlessShow()) {
-      log_.Error(errors::kCannotShowWithoutUserActivation);
-      DCHECK(!has_recorded_completion_);
-      has_recorded_completion_ = true;
-      journey_logger_.SetNotShown(
-          JourneyLogger::NOT_SHOWN_REASON_USER_ACTIVATION_REQUIRED);
-      client_->OnError(mojom::PaymentErrorReason::USER_ACTIVATION_REQUIRED,
-                       errors::kCannotShowWithoutUserActivation);
-      ResetAndDeleteThis();
-      return;
-    } else {
-      VLOG(2) << "PaymentRequest (" << *spec_->details().id
-              << ").show(); allowing activationless show";
-    }
-
-    is_activationless_show_ = true;
-    manager->RecordActivationlessShow();
-  }
-
-  if (!delegate_->IsBrowserWindowActive()) {
-    log_.Error(errors::kCannotShowInBackgroundTab);
-    DCHECK(!has_recorded_completion_);
-    has_recorded_completion_ = true;
-    journey_logger_.SetNotShown(JourneyLogger::NOT_SHOWN_REASON_BACKGROUND_TAB);
-    client_->OnError(mojom::PaymentErrorReason::USER_CANCEL,
-                     errors::kCannotShowInBackgroundTab);
-    ResetAndDeleteThis();
-    return;
-  }
+  const IsActivationlessShow is_activationless_show(
+      next_phase->is_activationless_show);
+  phase_.emplace<LegacyPhase>(std::move(*next_phase));
+  RecordShowCalled(is_activationless_show);
+  display_handle_ = std::move(display_handle);
 
   if (wait_for_updated_details) {
     // Put |spec_| into uninitialized state, so the UI knows to show a spinner.
@@ -594,7 +752,8 @@ void PaymentRequest::UpdateWith(mojom::PaymentDetailsPtr details) {
 
   if (is_resolving_promise_passed_into_show_method) {
     DCHECK(spec_->details().total);
-    if (is_requested_methods_supported_invoked_) {
+    auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
+    if (legacy_phase && legacy_phase->is_requested_methods_supported_invoked) {
       if (CheckSatisfiesSkipUIConstraintsAndRecordShownState()) {
         Pay();
       } else {
@@ -691,15 +850,16 @@ void PaymentRequest::Complete(mojom::PaymentComplete result) {
     DCHECK(!has_recorded_completion_);
     journey_logger_.SetCompleted();
     has_recorded_completion_ = true;
-    if (!init_time_.is_null()) {
+    auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
+    if (!legacy_phase->init_time.is_null()) {
       base::UmaHistogramLongTimes(
           kTimeToCheckoutInitToCompleteSuccessfullyHistogramName,
-          base::TimeTicks::Now() - init_time_);
+          base::TimeTicks::Now() - legacy_phase->init_time);
     }
-    if (!show_time_.is_null()) {
+    if (!legacy_phase->show_time.is_null()) {
       base::UmaHistogramLongTimes(
           kTimeToCheckoutShowToCompleteSuccessfullyHistogramName,
-          base::TimeTicks::Now() - show_time_);
+          base::TimeTicks::Now() - legacy_phase->show_time);
     }
     DCHECK(spec_->details().total);
 
@@ -712,9 +872,16 @@ void PaymentRequest::Complete(mojom::PaymentComplete result) {
 }
 
 void PaymentRequest::CanMakePayment() {
-  if (!IsInitialized()) {
-    log_.Error(errors::kCannotCallCanMakePaymentWithoutInit);
-    ResetAndDeleteThis();
+  if (auto error = std::visit<std::optional<std::string_view>>(
+          absl::Overload{
+              [](const Uninitialized&) {
+                return errors::kCannotCallCanMakePaymentWithoutInit;
+              },
+              [](const Initialized&) { return std::nullopt; },
+              [](const LegacyPhase&) { return std::nullopt; },
+          },
+          phase_)) {
+    RejectWithLog(std::string(*error));
     return;
   }
 
@@ -749,9 +916,16 @@ void PaymentRequest::CanMakePayment() {
 }
 
 void PaymentRequest::HasEnrolledInstrument() {
-  if (!IsInitialized()) {
-    log_.Error(errors::kCannotCallHasEnrolledInstrumentWithoutInit);
-    ResetAndDeleteThis();
+  if (auto error = std::visit<std::optional<std::string_view>>(
+          absl::Overload{
+              [](const Uninitialized&) {
+                return errors::kCannotCallHasEnrolledInstrumentWithoutInit;
+              },
+              [](const Initialized&) { return std::nullopt; },
+              [](const LegacyPhase&) { return std::nullopt; },
+          },
+          phase_)) {
+    RejectWithLog(std::string(*error));
     return;
   }
 
@@ -837,12 +1011,14 @@ void PaymentRequest::AreRequestedMethodsSupportedCallback(
     bool methods_supported,
     const std::string& error_message,
     AppCreationFailureReason error_reason) {
-  is_requested_methods_supported_invoked_ = true;
-  if (is_show_called_ && spec_ && spec_->IsInitialized() &&
+  auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
+  if (legacy_phase) {
+    legacy_phase->is_requested_methods_supported_invoked = true;
+  }
+  if (legacy_phase && spec_ && spec_->IsInitialized() &&
       observer_for_testing_) {
     observer_for_testing_->OnAppListReady(weak_ptr_factory_.GetWeakPtr());
   }
-
 
   if (methods_supported) {
     if (CheckSatisfiesSkipUIConstraintsAndRecordShownState()) {
@@ -895,18 +1071,20 @@ void PaymentRequest::OnInitialized(InitializationTask* initialization_task) {
   DCHECK_EQ(spec_.get(), initialization_task);
   DCHECK_EQ(PaymentRequestSpec::UpdateReason::INITIAL_PAYMENT_DETAILS,
             spec_->current_update_reason());
-  if (is_show_called_ && state_ && state_->is_get_all_apps_finished() &&
-      observer_for_testing_) {
+  if (std::holds_alternative<LegacyPhase>(phase_) && state_ &&
+      state_->is_get_all_apps_finished() && observer_for_testing_) {
     observer_for_testing_->OnAppListReady(weak_ptr_factory_.GetWeakPtr());
   }
 }
 
 bool PaymentRequest::IsInitialized() const {
-  return is_initialized_ && client_ && client_.is_bound() && state_ && spec_;
+  return !std::holds_alternative<Uninitialized>(phase_) && client_ &&
+         client_.is_bound() && state_ && spec_;
 }
 
 bool PaymentRequest::IsThisPaymentRequestShowing() const {
-  return is_show_called_ && display_handle_ && spec_ && state_;
+  return std::holds_alternative<LegacyPhase>(phase_) && display_handle_ &&
+         spec_ && state_;
 }
 
 bool PaymentRequest::OnlySingleAppCanProvideAllRequiredInformation() const {
@@ -936,8 +1114,9 @@ bool PaymentRequest::OnlySingleAppCanProvideAllRequiredInformation() const {
 }
 
 bool PaymentRequest::CheckSatisfiesSkipUIConstraintsAndRecordShownState() {
+  auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
   // Only allowing URL based payment apps to skip the payment sheet.
-  skipped_payment_request_ui_ =
+  legacy_phase->skipped_payment_request_ui =
       !spec()->IsSecurePaymentConfirmationRequested() &&
       spec()->url_payment_method_identifiers().size() > 0 &&
       base::FeatureList::IsEnabled(features::kWebPaymentsSingleAppUiSkip) &&
@@ -946,17 +1125,17 @@ bool PaymentRequest::CheckSatisfiesSkipUIConstraintsAndRecordShownState() {
       OnlySingleAppCanProvideAllRequiredInformation() &&
       // The available app should be preselectable.
       state()->selected_app() != nullptr;
-  if (skipped_payment_request_ui_) {
+  if (legacy_phase->skipped_payment_request_ui) {
     DCHECK(state()->IsInitialized() && spec()->IsInitialized());
     journey_logger_.SetSkippedShow();
   } else if (state()->IsInitialized() && spec()->IsInitialized()) {
     // Set "shown" only after state() and spec() initialization.
     journey_logger_.SetShown();
   }
-  if (is_activationless_show_) {
+  if (legacy_phase->is_activationless_show) {
     journey_logger_.SetActivationlessShow();
   }
-  return skipped_payment_request_ui_;
+  return legacy_phase->skipped_payment_request_ui;
 }
 
 void PaymentRequest::OnPaymentResponseAvailable(
@@ -968,8 +1147,16 @@ void PaymentRequest::OnPaymentResponseAvailable(
   // apps request a CVC, so they are always interactive at this point. A payment
   // handler may elect to be non-interactive by not showing a confirmation page
   // to the user.
-  if (delegate_->IsInteractive())
+  if (delegate_->IsInteractive()) {
+    // ShowProcessingSpinner() can synchronously change view visibility and
+    // trigger re-entrant teardown of the document or WebContents, deleting
+    // `this`.
+    auto weak_this = weak_ptr_factory_.GetWeakPtr();
     delegate_->ShowProcessingSpinner();
+    if (!weak_this) {
+      return;
+    }
+  }
 
   client_->OnPaymentResponse(std::move(response));
 }
@@ -981,10 +1168,11 @@ void PaymentRequest::OnPaymentResponseError(
 
   RecordFirstAbortReason(JourneyLogger::ABORT_REASON_INSTRUMENT_DETAILS_ERROR);
 
-  reject_show_error_message_ = error_message;
-
-  reject_show_error_reason_ =
-      ConvertPaymentEventResponseTypeToErrorReason(error);
+  if (auto* legacy_phase = std::get_if<LegacyPhase>(&phase_)) {
+    legacy_phase->reject_show_error_message = error_message;
+    legacy_phase->reject_show_error_reason =
+        ConvertPaymentEventResponseTypeToErrorReason(error);
+  }
 
   // If the user has interacted with the payment handler window before any error
   // occurred, close the dialog directly without navigating to the error message
@@ -1052,11 +1240,16 @@ void PaymentRequest::OnUserCancelled() {
 
   RecordFirstAbortReason(JourneyLogger::ABORT_REASON_ABORTED_BY_USER);
 
-  client_->OnError(
-      reject_show_error_reason_.value_or(
-          mojom::PaymentErrorReason::USER_CANCEL),
-      (!reject_show_error_message_.empty() ? reject_show_error_message_
-                                           : errors::kUserCancelled));
+  const auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
+  const mojom::PaymentErrorReason error_reason =
+      legacy_phase && legacy_phase->reject_show_error_reason.has_value()
+          ? *legacy_phase->reject_show_error_reason
+          : mojom::PaymentErrorReason::USER_CANCEL;
+  const std::string& error_message =
+      legacy_phase && !legacy_phase->reject_show_error_message.empty()
+          ? legacy_phase->reject_show_error_message
+          : errors::kUserCancelled;
+  client_->OnError(error_reason, error_message);
 
   ResetAndDeleteThis();
 }
@@ -1123,6 +1316,21 @@ void PaymentRequest::ReadyToCommitNavigation(
   RecordFirstAbortReason(is_user_initiated
                              ? JourneyLogger::ABORT_REASON_USER_NAVIGATION
                              : JourneyLogger::ABORT_REASON_MERCHANT_NAVIGATION);
+}
+
+void PaymentRequest::WasDiscarded() {
+  // WebContentsImpl::Discard() notifies observers even when
+  // FrameTree::Discard() declines the discard (e.g., pending-commit
+  // navigation), leaving WebContents::WasDiscarded() false.
+  if (!web_contents() || !web_contents()->WasDiscarded()) {
+    return;
+  }
+  // Under kWebContentsDiscard, discarding a tab preserves the RenderFrameHost
+  // and its DocumentServices until the next reload. Tear down the
+  // PaymentRequest immediately so it and its dialog cannot outlive the
+  // discarded document.
+  RecordFirstAbortReason(JourneyLogger::ABORT_REASON_OTHER);
+  ResetAndDeleteThis();
 }
 
 void PaymentRequest::WillBeDestroyed(

@@ -24,9 +24,12 @@ import org.chromium.base.task.PostTask;
 import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.preferences.Pref;
+import org.chromium.chrome.browser.prefs.LocalStatePrefs;
+import org.chromium.chrome.browser.profiles.ProfileAttributesStorage;
 import org.chromium.components.externalauth.ExternalAuthUtils;
 import org.chromium.components.prefs.PrefChangeRegistrar;
 import org.chromium.components.prefs.PrefService;
@@ -43,6 +46,7 @@ import org.chromium.components.signin.identitymanager.AccountManagedStatusFinder
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.signin.identitymanager.IdentityManager.RefreshTokensLoadingState;
 import org.chromium.components.signin.identitymanager.IdentityMutator;
+import org.chromium.components.signin.identitymanager.PrimaryAccountEligibility;
 import org.chromium.components.signin.identitymanager.PrimaryAccountError;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
 import org.chromium.components.signin.metrics.SignoutReason;
@@ -136,9 +140,9 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         if (accountsPromise.isFulfilled()) {
             onAccountsChanged();
         }
-        mPrefChangeRegistrar = new PrefChangeRegistrar(mPrefService);
+        mPrefChangeRegistrar = mPrefService.createPrefChangeRegistrar();
         mPrefChangeRegistrar.addObserver(Pref.SIGNIN_ALLOWED, this::notifySignInAllowedChanged);
-        mSigninChecker = new SigninChecker(this);
+        mSigninChecker = new SigninChecker(this, mPrefService);
     }
 
     /**
@@ -230,8 +234,12 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
 
     @Override
     public boolean isSigninAllowed() {
-        return mSignInState == null
-                && mPrefService.getBoolean(Pref.SIGNIN_ALLOWED)
+        return mSignInState == null && isSigninAllowedIgnoringSigninInProgress();
+    }
+
+    /** Whether sign-in is allowed, not counting a sign-in that is already in progress. */
+    private boolean isSigninAllowedIgnoringSigninInProgress() {
+        return mPrefService.getBoolean(Pref.SIGNIN_ALLOWED)
                 && mIdentityManager.getPrimaryAccountInfo() == null
                 && isSigninSupported(/* requireUpdatedPlayServices= */ false);
     }
@@ -246,11 +254,34 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
 
     @Override
     public boolean isSigninSupported(boolean requireUpdatedPlayServices) {
+        return isGooglePlayServicesAvailable(requireUpdatedPlayServices)
+                && !isSigninBlockedByAddAccountRestriction();
+    }
+
+    private static boolean isGooglePlayServicesAvailable(boolean requireUpdatedPlayServices) {
         if (requireUpdatedPlayServices) {
             return ExternalAuthUtils.getInstance().canUseGooglePlayServices();
         }
         return !ExternalAuthUtils.getInstance()
                 .isGooglePlayServicesMissing(ContextUtils.getApplicationContext());
+    }
+
+    /**
+     * Returns whether sign-in can't work because the device has no accounts and doesn't allow
+     * adding one. Returns false while the account list is loading, after a failed fetch, and when
+     * sign-in is forced by policy, because the user must not use Chrome signed out then.
+     */
+    private boolean isSigninBlockedByAddAccountRestriction() {
+        final var accountsPromise = mAccountManagerFacade.getAccounts();
+        if (!accountsPromise.isFulfilled()
+                || !didAccountsFetchSucceed()
+                || !accountsPromise.getResult().isEmpty()) {
+            return false;
+        }
+        if (LocalStatePrefs.get().getBoolean(Pref.FORCE_BROWSER_SIGNIN)) {
+            return false;
+        }
+        return !canAddAccount();
     }
 
     @Override
@@ -259,6 +290,22 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
                 && mPrefService.getBoolean(Pref.SIGNIN_ALLOWED)
                 && isSigninSupported(/* requireUpdatedPlayServices= */ false)
                 && isSignOutAllowed();
+    }
+
+    @Override
+    public @PrimaryAccountEligibility int getPrimaryAccountEligibility(CoreAccountId accountId) {
+        ThreadUtils.assertOnUiThread();
+        assert mNativeSigninManagerAndroid != 0;
+        return SigninManagerImplJni.get()
+                .getPrimaryAccountEligibility(mNativeSigninManagerAndroid, accountId);
+    }
+
+    @Override
+    public boolean isPrimaryAccountEligibilityRestrictedByPolicy() {
+        ThreadUtils.assertOnUiThread();
+        assert mNativeSigninManagerAndroid != 0;
+        return SigninManagerImplJni.get()
+                .isPrimaryAccountEligibilityRestrictedByPolicy(mNativeSigninManagerAndroid);
     }
 
     @Override
@@ -291,6 +338,19 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
                 });
     }
 
+    // Notifies observers on the UI thread.
+    @CalledByNative
+    private void onPrimaryAccountEligibilityChanged() {
+        PostTask.runOrPostTask(
+                TaskTraits.UI_DEFAULT,
+                () -> {
+                    if (mNativeSigninManagerAndroid == 0) return;
+                    for (final SignInStateObserver observer : mSignInStateObservers) {
+                        observer.onPrimaryAccountEligibilityChanged();
+                    }
+                });
+    }
+
     @Override
     public void signin(
             CoreAccountInfo coreAccountInfo,
@@ -317,22 +377,22 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         if (signInState == null) {
             throw new IllegalArgumentException("SigninState shouldn't be null!");
         }
-        if (!isSigninAllowed()) {
-            throw new IllegalStateException(
-                    String.format(
-                            "Sign-in isn't allowed!\n"
-                                    + "  mSignInState: %s\n"
-                                    + "  Pref.SIGNIN_ALLOWED: %s\n"
-                                    + "  Signed-in account: %s",
-                            mSignInState,
-                            mPrefService.getBoolean(Pref.SIGNIN_ALLOWED),
-                            mIdentityManager.getPrimaryAccountInfo()));
+        if (mSignInState != null) {
+            throw new IllegalStateException("Concurrent sign-ins are not allowed");
         }
 
         // The mSignInState must be updated prior to the async processing below, as this indicates
         // that a signin operation is in progress and prevents other sign in operations from being
         // started until this one completes (see {@link isOperationInProgress()}).
         mSignInState = signInState;
+
+        // Sign-in can become disallowed after the caller checked isSigninAllowed(), for example
+        // when policy disables it or another flow signs in first, so abort instead of throwing.
+        if (!isSigninAllowedIgnoringSigninInProgress()) {
+            Log.w(TAG, "Sign-in isn't allowed, aborting signin");
+            abortSignIn();
+            return;
+        }
 
         // Retrieve the primary account and use it to seed and reload all accounts.
         if (!mAccountManagerFacade.getAccounts().isFulfilled()) {
@@ -345,6 +405,7 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         notifySignInAllowedChanged();
 
         Log.d(TAG, "Checking if account has policy management enabled");
+        mSignInState.mAppliedCloudPolicy = true;
         fetchAndApplyCloudPolicy(
                 mSignInState.mCoreAccountInfo, this::finishSignInAfterPolicyEnforced);
     }
@@ -360,6 +421,16 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         // Retain the sign-in callback since pref commit callback will be called after sign-in is
         // considered completed and sign-in state is reset.
         final SignInCallback signInCallback = mSignInState.mCallback;
+        // Checked right before setting the primary account, as another profile may have signed in
+        // the account while this sign-in was in progress. This profile isn't signed in, so any
+        // profile with this primary account is another profile.
+        if (ChromeFeatureList.sAndroidMultiprofile.isEnabled()
+                && ProfileAttributesStorage.get()
+                        .isPrimaryAccountForAnyProfile(mSignInState.mCoreAccountInfo.getId())) {
+            // TODO(crbug.com/565219205): Tell the user why the sign-in failed.
+            abortSignIn();
+            return;
+        }
         @PrimaryAccountError
         int primaryAccountError =
                 mIdentityMutator.setPrimaryAccount(
@@ -488,7 +559,9 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
 
         signInState.mCallback.onSignInAborted();
 
-        stopApplyingCloudPolicy();
+        if (signInState.mAppliedCloudPolicy) {
+            stopApplyingCloudPolicy();
+        }
 
         Log.d(TAG, "Signin flow aborted.");
         notifySignInAllowedChanged();
@@ -587,6 +660,14 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         return mAccountManagerFacade.didAccountFetchSucceed();
     }
 
+    @Override
+    public boolean canAddAccount() {
+        // The restriction is checked first on purpose, so that the feature is only queried, and
+        // the device only enters the field trial, when adding accounts is blocked.
+        return mAccountManagerFacade.isAddingAccountsAllowed()
+                || !SigninFeatureMap.isEnabled(SigninFeatures.DISABLE_ADD_ACCOUNT_WHEN_RESTRICTED);
+    }
+
     private void fetchAndApplyCloudPolicy(CoreAccountInfo account, final Runnable callback) {
         SigninManagerImplJni.get()
                 .fetchAndApplyCloudPolicy(mNativeSigninManagerAndroid, account, callback);
@@ -604,6 +685,9 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
         private final @SigninAccessPoint Integer mAccessPoint;
         private final CoreAccountInfo mCoreAccountInfo;
         final SignInCallback mCallback;
+
+        /** Whether this sign-in fetched and applied the account's cloud policy. */
+        private boolean mAppliedCloudPolicy;
 
         /**
          * State for the sign-in flow that doesn't enable sync.
@@ -666,5 +750,12 @@ class SigninManagerImpl implements SigninManager, AccountsChangeObserver {
                 long nativeSigninManagerAndroid, boolean acceptedAccountManagement);
 
         boolean getUserAcceptedAccountManagement(long nativeSigninManagerAndroid);
+
+        @JniType("signin::PrimaryAccountEligibility")
+        @PrimaryAccountEligibility
+        int getPrimaryAccountEligibility(
+                long nativeSigninManagerAndroid, @JniType("CoreAccountId") CoreAccountId accountId);
+
+        boolean isPrimaryAccountEligibilityRestrictedByPolicy(long nativeSigninManagerAndroid);
     }
 }

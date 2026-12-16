@@ -432,14 +432,94 @@ class CORE_EXPORT Document : public ContainerNode,
     // Atomic move of a node between parent nodes in different TreeScopes
     kBetweenTrees,
   };
-  void SetStatePreservingAtomicMoveType(AtomicMoveType type) {
+  void SetStatePreservingAtomicMove(Node& node, AtomicMoveType type) {
+    CHECK_NE(type, AtomicMoveType::kNone);
+    state_preserving_atomic_move_node_ = &node;
     state_preserving_atomic_move_type_ = type;
+  }
+  void ClearStatePreservingAtomicMove() {
+    state_preserving_atomic_move_node_ = nullptr;
+    state_preserving_atomic_move_type_ = AtomicMoveType::kNone;
   }
   bool StatePreservingAtomicMoveInProgress() const {
     return state_preserving_atomic_move_type_ != AtomicMoveType::kNone;
   }
   bool StatePreservingAtomicMoveBetweenTrees() const {
     return state_preserving_atomic_move_type_ == AtomicMoveType::kBetweenTrees;
+  }
+  // Temporarily clears `state_preserving_atomic_move_node_` during a nested
+  // non-atomic DOM mutation (a normal removal or insertion triggered inside a
+  // Blink C++ hook such as `RemovedFrom()`, `InsertedInto()`, or
+  // `ChildrenChanged()` while `moveBefore()` is running — for example, a
+  // `<datalist>` change removing an `<input>`'s UA shadow picker button).
+  // Preserves `state_preserving_atomic_move_type_` so document-wide reentrancy
+  // and event-suppression guards remain active, while ensuring the nested
+  // mutation runs full teardown/cleanup instead of treating affected nodes
+  // (even descendants of the moving node) as part of the atomic move.
+  //
+  // Placed at `ContainerNode` DOM mutation entry points (`RemoveChildInternal`,
+  // `RemoveChildren`, `InsertNodeVector`, `DidInsertNodeVector`,
+  // `NotifyNodeInserted`). Use `SuspendUnlessMovingNode()` when the entry point
+  // may be called for the atomically moving node itself, and `Suspend()` when
+  // the entry point is never an atomic move (e.g. `RemoveChildren()` or
+  // multi-node insertions).
+  class [[nodiscard]] SuspendAtomicMoveSubtreeScope {
+    STACK_ALLOCATED();
+
+   public:
+    // Unconditionally suspends atomic-move subtree tracking for this scope.
+    [[nodiscard]] static SuspendAtomicMoveSubtreeScope Suspend(
+        Document& document) {
+      return SuspendAtomicMoveSubtreeScope(document, /*exempted_node=*/nullptr);
+    }
+
+    // Suspends atomic-move subtree tracking unless `node` is the node currently
+    // being atomically moved (in which case this scope is a no-op).
+    [[nodiscard]] static SuspendAtomicMoveSubtreeScope SuspendUnlessMovingNode(
+        Document& document,
+        const Node& node) {
+      return SuspendAtomicMoveSubtreeScope(document, &node);
+    }
+
+    SuspendAtomicMoveSubtreeScope(const SuspendAtomicMoveSubtreeScope&) =
+        delete;
+    SuspendAtomicMoveSubtreeScope& operator=(
+        const SuspendAtomicMoveSubtreeScope&) = delete;
+
+    ~SuspendAtomicMoveSubtreeScope() {
+      if (previous_node_) [[unlikely]] {
+        CHECK_EQ(document_.state_preserving_atomic_move_node_, nullptr);
+        document_.state_preserving_atomic_move_node_ = previous_node_;
+      }
+    }
+
+   private:
+    explicit SuspendAtomicMoveSubtreeScope(Document& document,
+                                           const Node* exempted_node)
+        : document_(document) {
+      if (document_.state_preserving_atomic_move_node_ &&
+          document_.state_preserving_atomic_move_node_ != exempted_node)
+          [[unlikely]] {
+        previous_node_ = document_.state_preserving_atomic_move_node_;
+        document_.state_preserving_atomic_move_node_ = nullptr;
+      }
+    }
+
+    Document& document_;
+    Node* previous_node_ = nullptr;
+  };
+
+  bool IsNodeBeingAtomicallyMoved(const Node& node) const {
+    return state_preserving_atomic_move_node_ == &node;
+  }
+  bool IsInAtomicMoveSubtree(const Node& node) const {
+    if (!state_preserving_atomic_move_node_) {
+      return false;
+    }
+    if (&node == state_preserving_atomic_move_node_) {
+      return true;
+    }
+    return IsInAtomicMoveSubtreeSlow(node);
   }
 
   // Focus Management.
@@ -602,9 +682,14 @@ class CORE_EXPORT Document : public ContainerNode,
   }
   bool HasXMLDeclaration() const { return has_xml_declaration_; }
 
-  void SetXMLEncoding(const String& encoding) {
-    xml_encoding_ = encoding;
-  }  // read-only property, only to be set from XMLDocumentParser
+  // Returns true if `encoding` matches the XML `EncName` production.
+  // https://www.w3.org/TR/xml/#NT-EncName
+  static bool IsValidXMLEncodingName(const StringView& encoding);
+  // Sets the XML declaration encoding. An empty `encoding` clears it; values
+  // that are not a valid `EncName` (see `IsValidXMLEncodingName()`) are
+  // ignored and the current value is kept. Only to be set from
+  // XMLDocumentParser.
+  void SetXMLEncoding(const String& encoding);
   void setXMLVersion(const String&, ExceptionState&);
   void setXMLStandalone(bool, ExceptionState&);
   void SetHasXMLDeclaration(bool has_xml_declaration) {
@@ -1235,6 +1320,7 @@ class CORE_EXPORT Document : public ContainerNode,
   void UpdateHoverActiveState(bool is_active,
                               bool update_active_chain,
                               Element*);
+  void ClearActiveState();
 
   // Updates for :target (CSS3 selector).
   void SetCSSTarget(Element*);
@@ -1325,6 +1411,12 @@ class CORE_EXPORT Document : public ContainerNode,
   void AddMutationObserverTypes(MutationType types) {
     mutation_observer_types_ |= types;
   }
+  bool MayHaveActiveTemplateMutationObservers() const {
+    return may_have_active_template_mutation_observers_;
+  }
+  void SetMayHaveActiveTemplateMutationObservers() {
+    may_have_active_template_mutation_observers_ = true;
+  }
   // The target of the outermost active ChildListMutationScope in this
   // document that found no interested observer, if any. See
   // ChildListMutationScope.
@@ -1370,8 +1462,8 @@ class CORE_EXPORT Document : public ContainerNode,
   const AtomicString& dir();
   void setDir(const AtomicString&);
 
-  String cookie(ExceptionState&) const;
-  void setCookie(const String&, ExceptionState&);
+  String cookie(ScriptState*, ExceptionState&) const;
+  void setCookie(ScriptState*, const String&, ExceptionState&);
   bool CookiesEnabled() const;
 
   void SetCookieManager(
@@ -1551,6 +1643,8 @@ class CORE_EXPORT Document : public ContainerNode,
     dom_tree_version_ = ++global_tree_version_;
   }
   uint64_t DomTreeVersion() const { return dom_tree_version_; }
+  // Monotonically increasing counter across all Documents on the main thread.
+  static uint64_t GlobalTreeVersion() { return global_tree_version_; }
 
   uint64_t StyleVersion() const { return style_version_; }
 
@@ -2005,11 +2099,18 @@ class CORE_EXPORT Document : public ContainerNode,
 
   bool IsSlotAssignmentDirty() const;
 
-  unsigned& SlotAssignmentRecalcForbiddenRecursionDepth() {
-    return slot_assignment_recalc_forbidden_recursion_depth_;
-  }
-  bool IsSlotAssignmentRecalcForbidden() const {
-    return slot_assignment_recalc_forbidden_recursion_depth_ > 0;
+  // Queues `element` to have privacy-sensitive state (such as autofill
+  // previews on form controls or the installed state on <install> elements)
+  // cleared because it entered a canvas subtree. That can mutate the DOM and
+  // run script, so it can't be done during style recalc. See
+  // Element::ClearSensitiveStateForCanvas().
+  void ScheduleClearSensitiveStateForCanvas(Element&);
+  // Clears the privacy-sensitive state queued above. Can run script. Returns
+  // true if any element's state actually changed. Called from the document
+  // lifecycle, before paint.
+  bool ClearScheduledSensitiveStateForCanvas();
+  bool HasScheduledSensitiveStateClearForCanvas() const {
+    return !elements_needing_canvas_sensitive_state_clear_.empty();
   }
 
 #if EXPENSIVE_DCHECKS_ARE_ON()
@@ -2025,7 +2126,9 @@ class CORE_EXPORT Document : public ContainerNode,
   void IncrementNumberOfCanvases();
   unsigned GetNumberOfCanvases() const { return num_canvases_; }
 
-  void ProcessJavaScriptUrl(const KURL&, const DOMWrapperWorld* world);
+  void ProcessJavaScriptUrl(const KURL&,
+                            const DOMWrapperWorld* world,
+                            ExecutionContext* initiator_context);
 
   DisplayLockDocumentState& GetDisplayLockDocumentState() const;
 
@@ -2050,6 +2153,7 @@ class CORE_EXPORT Document : public ContainerNode,
 
   bool HaveRenderBlockingStylesheetsLoaded() const;
   bool HaveRenderBlockingResourcesLoaded() const;
+  bool IsRenderBlockedOnlyOnParsing() const;
 
   // Sets a beforeunload handler for documents which are embedding plugins. This
   // includes PluginDocument as well as an HTMLDocument which embeds a plugin
@@ -2186,7 +2290,8 @@ class CORE_EXPORT Document : public ContainerNode,
   const Node* GetFindInPageActiveMatchNode() const;
 
   void ActivateForPrerendering(
-      const mojom::blink::PrerenderPageActivationParams& params);
+      const mojom::blink::PrerenderPageActivationParams& params,
+      bool should_unblock_scripts);
 
   void AddWillDispatchPrerenderingchangeCallback(base::OnceClosure);
 
@@ -2442,6 +2547,7 @@ class CORE_EXPORT Document : public ContainerNode,
   friend class OffscreenCanvasRenderingAPIUkmMetricsTest;
   friend class TapFriendlinessCheckerTest;
   friend class DocumentStorageAccess;
+  friend class HTMLFrameOwnerElement;
   friend class InvalidateNodeListCachesScope;
   FRIEND_TEST_ALL_PREFIXES(LazyLoadAutomaticImagesTest,
                            LoadAllImagesIfPrinting);
@@ -2850,7 +2956,8 @@ class CORE_EXPORT Document : public ContainerNode,
    public:
     PendingJavascriptUrl(ExecutionContext*,
                          const KURL& input_url,
-                         const DOMWrapperWorld* world);
+                         const DOMWrapperWorld* world,
+                         ExecutionContext* initiator_context);
     ~PendingJavascriptUrl();
 
     void Trace(Visitor* visitor) const;
@@ -2858,6 +2965,9 @@ class CORE_EXPORT Document : public ContainerNode,
     KURL url;
     // The world in which the navigation to |url| initiated. Non-null.
     Member<const DOMWrapperWorld> world;
+    // The execution context in which the navigation to |url| initiated, or
+    // nullptr if none was specified.
+    Member<ExecutionContext> initiator_context;
 
     probe::AsyncTaskContext async_task_context;
   };
@@ -2905,6 +3015,7 @@ class CORE_EXPORT Document : public ContainerNode,
   uint32_t event_listener_counts_ = 0;
 
   MutationObserverOptions mutation_observer_types_ = 0;
+  bool may_have_active_template_mutation_observers_ = false;
   Member<Node> unobserved_child_list_mutation_target_;
 
   Member<ElementIntersectionObserverData>
@@ -3197,11 +3308,13 @@ class CORE_EXPORT Document : public ContainerNode,
   std::unique_ptr<ukm::UkmRecorder> ukm_recorder_;
   const int64_t ukm_source_id_;
 
-  unsigned slot_assignment_recalc_forbidden_recursion_depth_ = 0;
-
   Member<DOMFeaturePolicy> policy_;
 
   Member<SlotAssignmentEngine> slot_assignment_engine_;
+
+  // See ScheduleClearSensitiveStateForCanvas().
+  HeapHashSet<WeakMember<Element>>
+      elements_needing_canvas_sensitive_state_clear_;
 
   // TODO(tkent): Should it be moved to LocalFrame or LocalFrameView?
   Member<ViewportData> viewport_data_;
@@ -3254,6 +3367,7 @@ class CORE_EXPORT Document : public ContainerNode,
   bool in_forced_colors_mode_;
 
   bool applying_scroll_restoration_logic_ = false;
+  bool should_allow_frame_owner_in_ua_shadow_tree_ = false;
 
   // Records find-in-page metrics, which are sent to UKM on shutdown.
   bool had_find_in_page_request_ = false;
@@ -3342,11 +3456,14 @@ class CORE_EXPORT Document : public ContainerNode,
   // hash set.
   HeapVector<Member<HTMLInputElement>> elements_needing_shadow_tree_;
 
+  bool IsInAtomicMoveSubtreeSlow(const Node& node) const;
+
   // See https://github.com/whatwg/dom/issues/1255 and
-  // https://crbug.com/40150299. This state is consulted via its getters, by any
-  // code in the Node insertion/removal path that's interested in NOT resetting
-  // certain state, when the insertion is triggered via the state-preserving
-  // atomic move API (so far, `Node#moveBefore()`).
+  // https://crbug.com/40150299. `state_preserving_atomic_move_node_` and
+  // `state_preserving_atomic_move_type_` are consulted via their getters by
+  // code in the Node insertion/removal path that should preserve state when
+  // triggered via `Node#moveBefore()`.
+  Member<Node> state_preserving_atomic_move_node_;
   AtomicMoveType state_preserving_atomic_move_type_ = AtomicMoveType::kNone;
 
   // See VisitedLinkPassKey class description.
@@ -3412,6 +3529,10 @@ DEFINE_COMPARISON_OPERATORS_WITH_REFERENCES(Document)
 
 inline bool Node::IsDocumentNode() const {
   return this == GetDocument();
+}
+
+inline bool Node::IsInAtomicMoveSubtree() const {
+  return GetDocument().IsInAtomicMoveSubtree(*this);
 }
 
 Node* EventTargetNodeForDocument(Document*);

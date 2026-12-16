@@ -5,7 +5,6 @@
 #ifndef CHROME_BROWSER_UI_VIEWS_AUTOFILL_PAYMENTS_OFFER_NOTIFICATION_BUBBLE_VIEWS_H_
 #define CHROME_BROWSER_UI_VIEWS_AUTOFILL_PAYMENTS_OFFER_NOTIFICATION_BUBBLE_VIEWS_H_
 
-#include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "chrome/browser/ui/autofill/autofill_bubble_base.h"
 #include "chrome/browser/ui/autofill/payments/offer_notification_bubble_controller.h"
@@ -22,6 +21,7 @@ class WebContents;
 namespace autofill {
 
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kOfferNotificationBubbleElementId);
+DECLARE_ELEMENT_IDENTIFIER_VALUE(kOfferNotificationBubbleLabelElementId);
 
 // This class implements the Desktop bubble that displays an offer saved to the
 // user's Google Wallet for the current page domain. It shows the offer's short
@@ -39,27 +39,11 @@ class OfferNotificationBubbleViews : public AutofillLocationBarBubble {
   ~OfferNotificationBubbleViews() override;
 
  private:
-  // TODO(crbug.com/40947801) : Remove these friended test and convert the test
-  // to use Kombucha framework.
-  FRIEND_TEST_ALL_PREFIXES(
-      OfferNotificationBubbleViewsWithoutOffersAndLoyaltyCardsSettingsInteractiveUiTest,
-      ReshowOfferNotificationBubble_OfferDeletedBetweenShows);
-  FRIEND_TEST_ALL_PREFIXES(
-      OfferNotificationBubbleViewsWithoutOffersAndLoyaltyCardsSettingsInteractiveUiTest,
-      ShowWalletDirectOfferBubble);
-  FRIEND_TEST_ALL_PREFIXES(OfferNotificationBubbleViewsInteractiveUiTest,
-                           TooltipAndAccessibleName);
-  // TODO(crbug.com/546252995): Use a TestApi instead of friending tests.
-  FRIEND_TEST_ALL_PREFIXES(
-      OfferNotificationBubbleViewsWithOffersAndLoyaltyCardsSettingsInteractiveUiTest,
-      ShowWalletDirectOfferBubble_ManageOffersLink);
-
   // AutofillBubbleBase:
   void Hide() override;
 
   // LocationBarBubbleDelegateView:
   void Init() override;
-  void AddedToWidget() override;
   views::View* GetInitiallyFocusedView() override;
   std::u16string GetWindowTitle() const override;
   void WindowClosing() override;

@@ -91,7 +91,9 @@ items.
 
 *(Only include `[README.md](...)` or other doc links when those files actually
 exist on disk. Use repo-root-relative `/path/to/...` links for directories
-outside `<HUB_DIR>`.)*
+outside `<HUB_DIR>`. Link referenced skills by file path to `SKILL.md`
+(repo-root-relative `/...` from outside `<HUB_DIR>`), not bare skill name, so
+agents that do not inherit `_agents/skills.json` can still open them.)*
 
 ### 2. Spoke `AGENTS.md` files (`<SPOKE_DIR>/AGENTS.md`)
 
@@ -132,10 +134,13 @@ Supplementary engineering information for the <Project Title> product area.
 
 ## Design & Review Workflows
 
-- For non-trivial designs or execution plans, use `harness-doc-writer` and
-  coordinate reviews with `chromium_design_reviewer`.
+- For non-trivial designs or execution plans, use
+  [harness-doc-writer](/components/webapps/_agents/_harness/skills/harness-doc-writer/SKILL.md)
+  and coordinate reviews with `chromium_design_reviewer`.
+- For end-to-end multi-CL orchestration from design through stacked CLs, use
+  [harness-project](/components/webapps/_agents/_harness/skills/harness-project/SKILL.md).
 - After structural changes or new directories, audit links and maps with
-  `harness-updater`.
+  [harness-updater](/components/webapps/_agents/_harness/skills/harness-updater/SKILL.md).
 ```
 
 ### 4. `<HUB_DIR>/_agents/agents/<project>_agent.md`
@@ -158,7 +163,6 @@ tools:
   - find_by_name
   - grep_search
   - code_search
-  - moma_search
   - invoke_subagent
   - send_message
   - manage_subagents
@@ -167,7 +171,6 @@ tools:
   - schedule
   - read_url_content
   - search_web
-  - notebook_edit
 inheritMcp: true
 mainAgent: true
 subagent: true
@@ -202,6 +205,11 @@ Use repository-root-relative paths (from `src/`):
   ]
 }
 ```
+
+*(See `Choosing Where Information Lives` in
+[the harness README](../../README.md): keep `COMMON_METADATA` `agentic_review`
+skills out of `_agents/skills.json` so they run only during review, and split
+production and test rules with `path_expression_exclusion`.)*
 
 `<HUB_DIR>/_agents/agents.json`:
 

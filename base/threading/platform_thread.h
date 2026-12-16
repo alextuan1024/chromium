@@ -413,6 +413,14 @@ class BASE_EXPORT PlatformThreadChromeOS : public PlatformThreadLinux {
 };
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
+#if BUILDFLAG(IS_ANDROID)
+class BASE_EXPORT PlatformThreadAndroid : public PlatformThreadBase {
+ public:
+  // Initializes features for this class. See `base::features::Init()`.
+  static void InitializeFeatures();
+};
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Alias to the correct platform-specific class based on preprocessor directives
 #if BUILDFLAG(IS_APPLE)
 using PlatformThread = PlatformThreadApple;
@@ -420,11 +428,32 @@ using PlatformThread = PlatformThreadApple;
 using PlatformThread = PlatformThreadChromeOS;
 #elif BUILDFLAG(IS_LINUX)
 using PlatformThread = PlatformThreadLinux;
+#elif BUILDFLAG(IS_ANDROID)
+using PlatformThread = PlatformThreadAndroid;
 #else
 using PlatformThread = PlatformThreadBase;
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
+// The CPU core clusters that a thread is allowed to run on, for configurations
+// with at least 3 distinct clusters. Clusters are told apart by the maximum
+// frequency of their cores: it is the lowest for the little core cluster, and
+// the highest for the big core cluster.
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(CoreAffinityPolicy)
+enum class CoreAffinityPolicy {
+  // All clusters, except the big core one.
+  kLittleAndMidCores = 0,
+  // All clusters. This is the default for a thread.
+  kAllCores = 1,
+  // All clusters, except the little core one.
+  kMidAndBigCores = 2,
+  kMaxValue = kMidAndBigCores,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/renderer/enums.xml:CoreAffinityPolicy)
+
 BASE_EXPORT void SetMaxFrequencyPerProcessorOverrideForTesting(
     std::vector<uint64_t>* value);
 
@@ -433,9 +462,38 @@ BASE_EXPORT void SetMaxFrequencyPerProcessorOverrideForTesting(
 // queried for eligible devices. It is thus intended to be temporary, and to be
 // removed once the experiments conclude.
 BASE_EXPORT bool IsEligibleForBigCoreAffinityChange();
+
+// Returns whether the CPU configuration of the device is eligible for `policy`,
+// that is there are at least 3 distinct clusters, and for `kMidAndBigCores`, at
+// least 4 cores outside of the little core cluster. Like
+// `IsEligibleForBigCoreAffinityChange()`, this is intended to help with
+// experiment targeting.
+BASE_EXPORT bool IsEligibleForCoreAffinityPolicy(CoreAffinityPolicy policy);
+
+// Sets the clusters that a thread of the current process is allowed to run on.
+// Returns false and leaves the affinity of the thread unchanged if the CPU
+// configuration is not eligible for `policy`, or if the thread can currently
+// not use any of the CPUs that `policy` allows (e.g. the process is in a cpuset
+// that only contains little cores, and `policy` is `kMidAndBigCores`).
+//
+// Shares the thread's single CPU affinity mask with `SetCanRunOnBigCore()`; the
+// last call wins. Must not be called while `kRestrictBigCoreThreadAffinity` is
+// enabled on an eligible device, as `SetCurrentThreadType()` calls
+// `SetCanRunOnBigCore()` and would silently overwrite the policy set here (and
+// vice versa).
+//
+// Once `kMidAndBigCores` has been requested in a process, newly created
+// `PlatformThread`s that inherit a CPU affinity mask restricted to
+// `kMidAndBigCores` reset their affinity to `kAllCores` when they start (while
+// threads inheriting `kLittleAndMidCores` or `kAllCores` keep their inherited
+// mask). Threads created by other means still inherit it.
+BASE_EXPORT bool SetThreadCoreAffinityPolicy(PlatformThreadId thread_id,
+                                             CoreAffinityPolicy policy);
+
 // Sets whether a thread is allowed to run on the big core cluster, on
 // configurations where this is relevant, i.e. at least 3 distinct
-// clusters. Otherwise this is a no-op.
+// clusters. Otherwise this is a no-op. Shares the thread's single CPU affinity
+// mask with `SetThreadCoreAffinityPolicy()`; the last call wins.
 BASE_EXPORT void SetCanRunOnBigCore(PlatformThreadId thread_id, bool can_run);
 #endif  // BUILDFLAG(IS_ANDROID)
 

@@ -4,6 +4,7 @@
 
 #include "components/policy/core/common/features.h"
 
+#include "base/feature.h"
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/time/time.h"
@@ -26,9 +27,21 @@ BASE_FEATURE(kEnhancedSecurityEventFields,
              base::FEATURE_ENABLED_BY_DEFAULT);
 #endif
 
+BASE_FEATURE(kWaitForNetworkNameRefreshOnUpload,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kWaitForNetworkNameRefreshTimeout,
+                   &kWaitForNetworkNameRefreshOnUpload,
+                   base::Seconds(2));
+
 BASE_FEATURE(kUseCECFlagInPolicyData, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kUserPolicyCacheSizeLimit2MB, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kUserPolicyCacheSizeLimit, base::FEATURE_ENABLED_BY_DEFAULT);
+const base::FeatureParam<int> kUserPolicyCacheSizeLimitMb{
+    &kUserPolicyCacheSizeLimit, "size_limit_mb", 20};
+
+BASE_FEATURE(kValidateRegistrationOnInitialPolicyFetch,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kInitializePoliciesForSignedInUserInNewEntryPoints,
@@ -82,7 +95,7 @@ BASE_FEATURE(kDowngradeURLAllowlistWildcardToNeutral,
 BASE_FEATURE(kPolicyPageMojoMigration, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kDeviceSignalsBackfillDisclaimer,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 const base::FeatureParam<bool> kClearDeviceSignalsPermissionOnStartup{
     &kDeviceSignalsBackfillDisclaimer,
     "clear_device_signals_permission_on_startup", false};
@@ -112,4 +125,21 @@ BASE_FEATURE(kPolicyUserInfoFetcherUseOmitBugWorkaround,
 BASE_FEATURE(kCbcmRequireErrorDetailForUnenrollment,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kRemoteCommandsRetryOnPolicyKeyChange,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kCentralizeCloudPolicyRefreshes,
+#if BUILDFLAG(IS_CHROMEOS)
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif
+
+BASE_FEATURE(kQueueContendingDMServerRequests,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+const base::FeatureParam<base::TimeDelta> kDMServerRequestQueueSlotTimeout{
+    &kQueueContendingDMServerRequests, "slot_timeout", base::Seconds(15)};
+
+BASE_FEATURE(kReportingAcceptExpectedMimeTypeFromProxy,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 }  // namespace policy::features

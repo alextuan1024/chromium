@@ -8,13 +8,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -27,7 +32,7 @@ import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.View.OnTouchListener;
-import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -40,13 +45,17 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
+import org.mockito.Spy;
+import org.mockito.invocation.Invocation;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.Callback;
-import org.chromium.base.ContextUtils;
 import org.chromium.base.supplier.ObservableSuppliers;
+import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
@@ -63,7 +72,9 @@ import org.chromium.chrome.browser.bookmarks.bar.BookmarkBarItemsProvider.Observ
 import org.chromium.chrome.browser.bookmarks.bar.BookmarkBarUtils.BookmarkBarClickModifier;
 import org.chromium.chrome.browser.bookmarks.bar.BookmarkBarUtils.BookmarkBarClickType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.page_image_service.ImageServiceBridgeJni;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
@@ -74,8 +85,10 @@ import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.bookmarks.BookmarkItem;
 import org.chromium.components.bookmarks.BookmarkType;
+import org.chromium.components.browser_ui.widget.TestRecyclerViewAdapter;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.user_prefs.UserPrefsJni;
+import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.listmenu.ListItemType;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
@@ -84,37 +97,24 @@ import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.modelutil.PropertyModel;
+import org.chromium.ui.modelutil.PropertyModelChangeProcessor;
 import org.chromium.ui.util.ClickWithMetaStateCallback;
+import org.chromium.url.GURL;
 import org.chromium.url.JUnitTestGURLs;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 @RunWith(BaseRobolectricTestRunner.class)
 @DisableFeatures({
+    ChromeFeatureList.ANDROID_BOOKMARK_BAR_UI_CONTROLLER,
     ChromeFeatureList.BOOKMARKS_BAR_NTP,
     ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT,
     ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_DIALOG
 })
 public class BookmarkBarMediatorTest {
-    /** Adapter with a single bookmark bar item, so that the items RecyclerView has a child. */
-    private static class SingleItemAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
-        @Override
-        public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
-            View view = new View(parent.getContext());
-            view.setLayoutParams(new RecyclerView.LayoutParams(100, 100));
-            return new RecyclerView.ViewHolder(view) {};
-        }
-
-        @Override
-        public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {}
-
-        @Override
-        public int getItemCount() {
-            return 1;
-        }
-    }
-
     @Rule
     public ActivityScenarioRule<TestActivity> mActivityScenarioRule =
             new ActivityScenarioRule<>(TestActivity.class);
@@ -133,9 +133,14 @@ public class BookmarkBarMediatorTest {
     @Mock private BookmarkBarPopupCoordinator mPopupCoordinator;
     @Mock private Tab mTab;
     @Mock private UserPrefsJni mUserPrefsJni;
-    @Mock private PrefService mPrefService;
+    @Spy private PrefService mPrefService = PrefService.createForTesting();
     @Mock private ImageServiceBridgeJni mImageServiceBridgeJni;
     @Mock private FaviconHelperJni mFaviconHelperJni;
+    @Mock private ActivityWindowAndroid mWindowAndroid;
+    @Captor private ArgumentCaptor<ClickWithMetaStateCallback> mClickCallbackCaptor;
+    @Captor private ArgumentCaptor<Runnable> mRunnableCaptor;
+    @Captor private ArgumentCaptor<Snackbar> mSnackbarCaptor;
+    @Captor private ArgumentCaptor<ListItem> mListItemCaptor;
 
     private final SettableNonNullObservableSupplier<Boolean> mItemsOverflowSupplier =
             ObservableSuppliers.createNonNull(false);
@@ -159,7 +164,7 @@ public class BookmarkBarMediatorTest {
         mItemsRecyclerView.setLayoutManager(
                 new LinearLayoutManager(
                         mActivity, LinearLayoutManager.HORIZONTAL, /* reverseLayout= */ false));
-        mItemsRecyclerView.setAdapter(new SingleItemAdapter());
+        mItemsRecyclerView.setAdapter(TestRecyclerViewAdapter.withFixedSizeItems(1, 100, 100));
         mActivity.setContentView(mBookmarkBarView);
         RobolectricUtil.runAllBackgroundAndUi();
 
@@ -170,10 +175,13 @@ public class BookmarkBarMediatorTest {
         when(mProfile.getOriginalProfile()).thenReturn(mProfile);
         when(mUserPrefsJni.get(mProfile)).thenReturn(mPrefService);
         UserPrefsJni.setInstanceForTesting(mUserPrefsJni);
+        IncognitoUtils.setEnabledForTesting(/* enabled= */ true);
 
         mMediator =
                 new BookmarkBarMediator(
                         mActivity,
+                        mWindowAndroid,
+                        /* chromeAndroidTaskSupplier= */ new OneshotSupplierImpl<>(),
                         mAllBookmarksButtonModel,
                         mItemsModel,
                         mLayoutManager,
@@ -260,6 +268,114 @@ public class BookmarkBarMediatorTest {
     }
 
     @Test
+    public void testBuildMenuModelListForFolder_buildsSubmenusLazily() {
+        // F1 -> (L1, F2 -> (L2, F3 -> (L3, L4)))
+        BookmarkId f1 =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), /* index= */ 0, "F1");
+        mBookmarkModel.addBookmark(f1, /* index= */ 0, "L1", JUnitTestGURLs.URL_1);
+        BookmarkId f2 = mBookmarkModel.addFolder(f1, /* index= */ 1, "F2");
+        mBookmarkModel.addBookmark(f2, /* index= */ 0, "L2", JUnitTestGURLs.URL_2);
+        BookmarkId f3 = mBookmarkModel.addFolder(f2, /* index= */ 1, "F3");
+        mBookmarkModel.addBookmark(f3, /* index= */ 0, "L3", JUnitTestGURLs.URL_3);
+        mBookmarkModel.addBookmark(f3, /* index= */ 1, "L4", JUnitTestGURLs.URL_1);
+        // Let the posted profile observer create the image fetcher.
+        RobolectricUtil.runAllBackgroundAndUi();
+        clearInvocations(mFaviconHelperJni);
+
+        // Opening F1 only fetches favicons for its direct leaf child.
+        ModelList modelList = mMediator.buildMenuModelListForFolder(mBookmarkModel, f1);
+        assertEquals(1, countFaviconFetches());
+
+        // Opening F2's submenu fetches favicons for L2 only.
+        clearInvocations(mFaviconHelperJni);
+        Supplier<List<ListItem>> f2Submenu =
+                modelList.get(1).model.get(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER);
+        List<ListItem> f2Items = f2Submenu.get();
+        assertEquals(2, f2Items.size());
+        assertEquals(1, countFaviconFetches());
+
+        // Reopening returns the same items without fetching again.
+        clearInvocations(mFaviconHelperJni);
+        assertSame(f2Items, f2Submenu.get());
+        assertEquals(0, countFaviconFetches());
+
+        // F3 is built only when its own submenu opens.
+        List<ListItem> f3Items =
+                f2Items.get(1).model.get(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER).get();
+        assertEquals(2, f3Items.size());
+        assertEquals(2, countFaviconFetches());
+    }
+
+    @Test
+    public void testBuildMenuModelListForFolder_deletedSubfolderShowsEmptySubmenu() {
+        BookmarkId f1 =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), /* index= */ 0, "F1");
+        BookmarkId f2 = mBookmarkModel.addFolder(f1, /* index= */ 0, "F2");
+        mBookmarkModel.addBookmark(f2, /* index= */ 0, "L1", JUnitTestGURLs.URL_1);
+        FakeBookmarkModel model = spy(mBookmarkModel);
+        ModelList modelList = mMediator.buildMenuModelListForFolder(model, f1);
+
+        // F2 is deleted (e.g. by sync) while F1's popup is still open. Native GetChildIds
+        // dereferences the node without a null check, so it must not be called for F2.
+        mBookmarkModel.deleteBookmark(f2);
+        List<ListItem> f2Items =
+                modelList.get(0).model.get(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER).get();
+
+        verify(model, never()).getChildIds(f2);
+        assertEquals(1, f2Items.size());
+        assertEquals(
+                mActivity.getString(R.string.bookmarks_bar_empty_message),
+                f2Items.get(0).model.get(ListMenuItemProperties.TITLE));
+    }
+
+    @Test
+    public void testBuildMenuModelListForFolder_skipsSubmenuAfterDestroyOrProfileSwap() {
+        BookmarkId f1 =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), /* index= */ 0, "F1");
+        BookmarkId f2 = mBookmarkModel.addFolder(f1, /* index= */ 0, "F2");
+        mBookmarkModel.addFolder(f2, /* index= */ 0, "F3");
+        FakeBookmarkModel model = spy(mBookmarkModel);
+        Supplier<List<ListItem>> submenuBeforeSwap =
+                mMediator
+                        .buildMenuModelListForFolder(model, f1)
+                        .get(0)
+                        .model
+                        .get(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER);
+
+        // Swapping profiles invalidates the captured submenu provider.
+        mProfileSupplier.set(mock(Profile.class));
+        assertTrue(submenuBeforeSwap.get().isEmpty());
+        verify(model, never()).getChildIds(f2);
+
+        // Destroying the mediator also suppresses late submenu opens and avoids reallocating
+        // mFolderIconBitmap for nested child folders.
+        Supplier<List<ListItem>> submenuBeforeDestroy =
+                mMediator
+                        .buildMenuModelListForFolder(model, f1)
+                        .get(0)
+                        .model
+                        .get(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER);
+        mMediator.destroy();
+        assertTrue(submenuBeforeDestroy.get().isEmpty());
+        verify(model, never()).getChildIds(f2);
+        assertNull(mMediator.getFolderIconBitmapForTesting());
+    }
+
+    @Test
+    public void testBuildMenuModelListForFolder_Incognito() {
+        when(mProfile.isOffTheRecord()).thenReturn(true);
+        BookmarkId f1 =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), /* index= */ 0, "F1");
+        mBookmarkModel.addBookmark(f1, /* index= */ 0, "L1", JUnitTestGURLs.URL_1);
+
+        ModelList modelList = mMediator.buildMenuModelListForFolder(mBookmarkModel, f1);
+        assertEquals(1, modelList.size());
+        assertEquals(
+                R.style.TextAppearance_DensityAdaptive_TextLarge_Primary_Baseline_Light,
+                modelList.get(0).model.get(ListMenuItemProperties.TEXT_APPEARANCE_ID));
+    }
+
+    @Test
     @SuppressWarnings("DirectInvocationOnMock")
     public void testBuildMenuModelListFromIds_showsOnlyHiddenItems() {
         // Create 5 bookmarks in the desktop folder.
@@ -332,17 +448,8 @@ public class BookmarkBarMediatorTest {
         BookmarkId folderId =
                 mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Folder");
 
-        BookmarkItem folderItem = mBookmarkModel.getBookmarkById(folderId);
-
-        // 3. This will trigger #createListItemFor, which should now use the light theme saved in
-        // 1., and update the colors. In production, this line will be auomatically called after
-        // #onThemeChanged but we are calling it manually in the unit test.
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, folderItem, 0);
-
-        // Verify that mItemsModel.add() was called, and save the ListItem that was passed.
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
+        // 3. Trigger #createListItemFor, which should now use the light theme saved in 1.
+        PropertyModel itemModel = addBookmarkBarItem(folderId);
 
         assertEquals(
                 "New item should have the light text style",
@@ -365,17 +472,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(bookmarkId);
 
         var clickWatcher =
                 HistogramWatcher.newSingleRecordWatcher(
@@ -399,21 +496,50 @@ public class BookmarkBarMediatorTest {
     }
 
     @Test
+    public void testOnBookmarkItemClick_CtrlShiftClick() {
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        mBookmarkModel.getDesktopFolderId(),
+                        /* index= */ 0,
+                        "Bookmark",
+                        JUnitTestGURLs.URL_1);
+
+        captureClickCallbackForBarItem(bookmarkId)
+                .onClickWithMeta(
+                        KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON, /* buttonState= */ 0);
+
+        verify(mBookmarkOpener)
+                .openBookmarksInNewTabs(
+                        eq(List.of(bookmarkId)),
+                        eq(/* incognito= */ false),
+                        eq(TabLaunchType.FROM_CHROME_UI));
+    }
+
+    @Test
+    public void testOnBookmarkItemClick_MiddleShiftClick() {
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        mBookmarkModel.getDesktopFolderId(),
+                        /* index= */ 0,
+                        "Bookmark",
+                        JUnitTestGURLs.URL_1);
+
+        captureClickCallbackForBarItem(bookmarkId)
+                .onClickWithMeta(KeyEvent.META_SHIFT_ON, MotionEvent.BUTTON_TERTIARY);
+
+        verify(mBookmarkOpener)
+                .openBookmarksInNewTabs(
+                        eq(List.of(bookmarkId)),
+                        eq(/* incognito= */ false),
+                        eq(TabLaunchType.FROM_CHROME_UI));
+    }
+
+    @Test
     public void testOnBookmarkItemClick_Click() {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(bookmarkId);
 
         var clickWatcher =
                 HistogramWatcher.newSingleRecordWatcher(
@@ -435,17 +561,7 @@ public class BookmarkBarMediatorTest {
     public void testOnBookmarkItemClick_Folder_Click() {
         BookmarkId folderId =
                 mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Folder");
-        BookmarkItem folderItem = mBookmarkModel.getBookmarkById(folderId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, folderItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(folderId);
 
         View itemView = mItemsRecyclerView.findViewHolderForAdapterPosition(0).itemView;
 
@@ -472,17 +588,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId folderId =
                 mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Folder");
         mBookmarkModel.addBookmark(folderId, 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem folderItem = mBookmarkModel.getBookmarkById(folderId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, folderItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(folderId);
 
         var clickWatcher =
                 HistogramWatcher.newSingleRecordWatcher(
@@ -505,20 +611,25 @@ public class BookmarkBarMediatorTest {
     }
 
     @Test
+    public void testOnBookmarkItemClick_Folder_MiddleShiftClick() {
+        BookmarkId folderId =
+                mBookmarkModel.addFolder(
+                        mBookmarkModel.getDesktopFolderId(), /* index= */ 0, "Folder");
+        mBookmarkModel.addBookmark(folderId, /* index= */ 0, "Bookmark", JUnitTestGURLs.URL_1);
+
+        captureClickCallbackForBarItem(folderId)
+                .onClickWithMeta(KeyEvent.META_SHIFT_ON, MotionEvent.BUTTON_TERTIARY);
+
+        verify(mBookmarkOpener)
+                .openFolderBookmarksInNewTabs(
+                        eq(folderId), eq(/* incognito= */ false), eq(TabLaunchType.FROM_CHROME_UI));
+    }
+
+    @Test
     public void testOnBookmarkItemClick_Folder_NullAnchorView_NoMetrics() {
         BookmarkId folderId =
                 mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Folder");
-        BookmarkItem folderItem = mBookmarkModel.getBookmarkById(folderId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, folderItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(folderId);
 
         var clickWatcher =
                 HistogramWatcher.newBuilder()
@@ -571,23 +682,12 @@ public class BookmarkBarMediatorTest {
                 mBookmarkModel.addBookmark(
                         desktopFolderId, 0, "Popup Bookmark", JUnitTestGURLs.URL_1);
 
-        ModelList modelList =
-                mMediator.buildMenuModelListForFolder(mBookmarkModel, desktopFolderId);
-        ListItem listItem = modelList.get(0);
-        View.OnGenericMotionListener listener =
-                listItem.model.get(ListMenuItemProperties.GENERIC_MOTION_LISTENER);
-        assertNotNull(listener);
-
         var histogramWatcher =
                 HistogramWatcher.newSingleRecordWatcher(
                         BookmarkBarUtils.BOOKMARK_BAR_CLICK_MODIFIER,
                         BookmarkBarClickModifier.MIDDLE_CLICK);
 
-        View placeholderView = new View(mActivity);
-        MotionEvent releaseEvent = mock(MotionEvent.class);
-        when(releaseEvent.getActionMasked()).thenReturn(MotionEvent.ACTION_BUTTON_RELEASE);
-        when(releaseEvent.getActionButton()).thenReturn(MotionEvent.BUTTON_TERTIARY);
-        assertTrue(listener.onGenericMotion(placeholderView, releaseEvent));
+        assertTrue(middleReleaseOnFirstPopupItem(desktopFolderId, /* metaState= */ 0));
 
         histogramWatcher.assertExpected();
 
@@ -596,6 +696,23 @@ public class BookmarkBarMediatorTest {
                         eq(List.of(bookmarkId)),
                         eq(false),
                         eq(TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND));
+    }
+
+    @Test
+    public void testPopupMenuItemGenericMotion_MiddleShiftClick() {
+        BookmarkId desktopFolderId = mBookmarkModel.getDesktopFolderId();
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        desktopFolderId, /* index= */ 0, "Popup Bookmark", JUnitTestGURLs.URL_1);
+
+        assertTrue(middleReleaseOnFirstPopupItem(desktopFolderId, KeyEvent.META_SHIFT_ON));
+
+        verify(mBookmarkOpener)
+                .openBookmarksInNewTabs(
+                        eq(List.of(bookmarkId)),
+                        eq(/* incognito= */ false),
+                        eq(TabLaunchType.FROM_CHROME_UI));
+        verify(mPopupCoordinator).dismiss();
     }
 
     @Test
@@ -833,17 +950,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(bookmarkId);
 
         View itemView = mItemsRecyclerView.findViewHolderForAdapterPosition(0).itemView;
 
@@ -867,19 +974,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
-
-        ClickWithMetaStateCallback clickCallback =
-                itemModel.get(BookmarkBarButtonProperties.CLICK_CALLBACK);
-        assertNotNull(clickCallback);
-
-        View itemView = mItemsRecyclerView.findViewHolderForAdapterPosition(0).itemView;
+        ClickWithMetaStateCallback clickCallback = captureClickCallbackForBarItem(bookmarkId);
 
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
@@ -900,13 +995,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
+        PropertyModel itemModel = addBookmarkBarItem(bookmarkId);
 
         View.OnLongClickListener longClickListener =
                 itemModel.get(BookmarkBarButtonProperties.LONG_CLICK_LISTENER);
@@ -939,13 +1028,7 @@ public class BookmarkBarMediatorTest {
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(), 0, "Bookmark", JUnitTestGURLs.URL_1);
-        BookmarkItem bookmarkItem = mBookmarkModel.getBookmarkById(bookmarkId);
-
-        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, bookmarkItem, 0);
-
-        ArgumentCaptor<ListItem> listItemCaptor = ArgumentCaptor.forClass(ListItem.class);
-        verify(mItemsModel).add(eq(0), listItemCaptor.capture());
-        PropertyModel itemModel = listItemCaptor.getValue().model;
+        PropertyModel itemModel = addBookmarkBarItem(bookmarkId);
 
         View.OnLongClickListener longClickListener =
                 itemModel.get(BookmarkBarButtonProperties.LONG_CLICK_LISTENER);
@@ -1121,6 +1204,24 @@ public class BookmarkBarMediatorTest {
 
     @Test
     @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_CONTEXT_MENU)
+    public void testContextMenu_OpenInNewWindow_Incognito() {
+        doReturn(/* toBeReturned= */ true).when(mProfile).isOffTheRecord();
+        BookmarkId id = new BookmarkId(/* id= */ 1, BookmarkType.NORMAL);
+        List<BookmarkId> ids = List.of(id, new BookmarkId(/* id= */ 2, BookmarkType.NORMAL));
+
+        mMediator.openInNewWindow(id);
+        verify(mBookmarkOpener)
+                .openBookmarksInNewWindow(eq(List.of(id)), /* incognito= */ eq(true));
+
+        mMediator.openBookmarksInNewWindow(ids);
+        verify(mBookmarkOpener).openBookmarksInNewWindow(eq(ids), /* incognito= */ eq(true));
+
+        mMediator.openFolderInNewWindow(id);
+        verify(mBookmarkOpener).openFolderBookmarksInNewWindow(eq(id), /* incognito= */ eq(true));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_CONTEXT_MENU)
     public void testContextMenu_OpenInIncognitoWindow() {
         BookmarkId id = new BookmarkId(1, BookmarkType.NORMAL);
 
@@ -1258,9 +1359,8 @@ public class BookmarkBarMediatorTest {
         RobolectricUtil.runAllBackgroundAndUi();
         mMediator.deleteBookmark(bookmarkId);
 
-        ArgumentCaptor<Snackbar> snackbarCaptor = ArgumentCaptor.forClass(Snackbar.class);
-        verify(mSnackbarManager).showSnackbar(snackbarCaptor.capture());
-        Snackbar snackbar = snackbarCaptor.getValue();
+        verify(mSnackbarManager).showSnackbar(mSnackbarCaptor.capture());
+        Snackbar snackbar = mSnackbarCaptor.getValue();
         assertNotNull(snackbar);
     }
 
@@ -1310,26 +1410,21 @@ public class BookmarkBarMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_CONTEXT_MENU)
     public void testContextMenu_ToggleBookmarksBar() {
-        ContextUtils.getAppSharedPreferences()
-                .edit()
-                .putBoolean(BookmarkBarConstants.BOOKMARK_BAR_SHOW_BOOKMARK_BAR, true)
-                .apply();
+        mPrefService.setBoolean(Pref.BOOKMARK_BAR_DEVICE_SHOW_BOOKMARK_BAR, true);
 
         mMediator.toggleBookmarksBar();
 
-        assertFalse(
-                ContextUtils.getAppSharedPreferences()
-                        .getBoolean(BookmarkBarConstants.BOOKMARK_BAR_SHOW_BOOKMARK_BAR, true));
+        assertFalse(mPrefService.getBoolean(Pref.BOOKMARK_BAR_DEVICE_SHOW_BOOKMARK_BAR));
     }
 
     @Test
     public void testOnAllBookmarksButtonClick() {
-        ArgumentCaptor<ClickWithMetaStateCallback> clickCallbackCaptor =
-                ArgumentCaptor.forClass(ClickWithMetaStateCallback.class);
         verify(mAllBookmarksButtonModel)
-                .set(eq(BookmarkBarButtonProperties.CLICK_CALLBACK), clickCallbackCaptor.capture());
+                .set(
+                        eq(BookmarkBarButtonProperties.CLICK_CALLBACK),
+                        mClickCallbackCaptor.capture());
 
-        ClickWithMetaStateCallback clickCallback = clickCallbackCaptor.getValue();
+        ClickWithMetaStateCallback clickCallback = mClickCallbackCaptor.getValue();
         assertNotNull(clickCallback);
 
         clickCallback.onClickWithMeta(0, 0);
@@ -1345,12 +1440,12 @@ public class BookmarkBarMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
     public void testOnAllBookmarksButtonClick_desktopLayoutEnabled() {
-        ArgumentCaptor<ClickWithMetaStateCallback> clickCallbackCaptor =
-                ArgumentCaptor.forClass(ClickWithMetaStateCallback.class);
         verify(mAllBookmarksButtonModel)
-                .set(eq(BookmarkBarButtonProperties.CLICK_CALLBACK), clickCallbackCaptor.capture());
+                .set(
+                        eq(BookmarkBarButtonProperties.CLICK_CALLBACK),
+                        mClickCallbackCaptor.capture());
 
-        ClickWithMetaStateCallback clickCallback = clickCallbackCaptor.getValue();
+        ClickWithMetaStateCallback clickCallback = mClickCallbackCaptor.getValue();
         assertNotNull(clickCallback);
 
         clickCallback.onClickWithMeta(0, 0);
@@ -1366,12 +1461,12 @@ public class BookmarkBarMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_CONTEXT_MENU)
     public void testOnAllBookmarksButtonClick_RightClickOrLongPress_NoContextMenu() {
-        ArgumentCaptor<ClickWithMetaStateCallback> clickCallbackCaptor =
-                ArgumentCaptor.forClass(ClickWithMetaStateCallback.class);
         verify(mAllBookmarksButtonModel)
-                .set(eq(BookmarkBarButtonProperties.CLICK_CALLBACK), clickCallbackCaptor.capture());
+                .set(
+                        eq(BookmarkBarButtonProperties.CLICK_CALLBACK),
+                        mClickCallbackCaptor.capture());
 
-        ClickWithMetaStateCallback clickCallback = clickCallbackCaptor.getValue();
+        ClickWithMetaStateCallback clickCallback = mClickCallbackCaptor.getValue();
         assertNotNull(clickCallback);
 
         // Simulate right click or long press (BUTTON_SECONDARY).
@@ -1384,13 +1479,12 @@ public class BookmarkBarMediatorTest {
 
     @Test
     public void testOnOverflowButtonClick() {
-        ArgumentCaptor<Runnable> callbackCaptor = ArgumentCaptor.forClass(Runnable.class);
         verify(mPropertyModel)
                 .set(
                         eq(BookmarkBarProperties.OVERFLOW_BUTTON_CLICK_CALLBACK),
-                        callbackCaptor.capture());
+                        mRunnableCaptor.capture());
 
-        Runnable callback = callbackCaptor.getValue();
+        Runnable callback = mRunnableCaptor.getValue();
         assertNotNull(callback);
 
         FrameLayout overflowButtonView = mBookmarkBarView.getOverflowButton();
@@ -1403,6 +1497,8 @@ public class BookmarkBarMediatorTest {
 
     @Test
     public void testOnProfileChange_ClearsState() {
+        RobolectricUtil.runAllBackgroundAndUi();
+
         BookmarkId bookmarkId =
                 mBookmarkModel.addBookmark(
                         mBookmarkModel.getDesktopFolderId(),
@@ -1411,6 +1507,8 @@ public class BookmarkBarMediatorTest {
                         JUnitTestGURLs.URL_1);
 
         mMediator.deleteBookmark(bookmarkId);
+        verify(mSnackbarManager).showSnackbar(mSnackbarCaptor.capture());
+        clearInvocations(mItemsModel, mPopupCoordinator, mSnackbarManager);
 
         Profile newProfile = mock(Profile.class);
         when(newProfile.getOriginalProfile()).thenReturn(newProfile);
@@ -1419,7 +1517,9 @@ public class BookmarkBarMediatorTest {
         mProfileSupplier.set(newProfile);
         RobolectricUtil.runAllBackgroundAndUi();
 
-        assertNull(mBookmarkModel.getBookmarkById(bookmarkId));
+        verify(mItemsModel).clear();
+        verify(mPopupCoordinator).dismiss();
+        verify(mSnackbarManager).dismissSnackbars(mSnackbarCaptor.getValue().getController());
     }
 
     @Test
@@ -1437,5 +1537,265 @@ public class BookmarkBarMediatorTest {
                 R.style.TextAppearance_TextMedium_Disabled,
                 menuModelList.get(0).model.get(ListMenuItemProperties.TEXT_APPEARANCE_ID));
         assertFalse(menuModelList.get(0).model.get(ListMenuItemProperties.ENABLED));
+    }
+
+    @Test
+    public void testDestroy_CancelsPendingBookmarkModelLoadCallback() {
+        BookmarkModel mockBookmarkModel = mock(BookmarkModel.class);
+        BookmarkModel.setInstanceForTesting(mockBookmarkModel);
+
+        Profile newProfile = mock(Profile.class);
+        mProfileSupplier.set(newProfile);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mockBookmarkModel).finishLoadingBookmarkModel(mRunnableCaptor.capture());
+
+        mMediator.destroy();
+        mRunnableCaptor.getValue().run();
+
+        verify(mockBookmarkModel, never()).addObserver(any());
+    }
+
+    @Test
+    public void testOnProfileChange_CancelsPendingBookmarkModelLoadCallback() {
+        // Flush the initial profile notification which is posted during construction.
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        // Simulate a bookmark model which has not yet finished loading.
+        FakeBookmarkModel model = spy(mBookmarkModel);
+        doReturn(false).when(model).finishLoadingBookmarkModel(any());
+        BookmarkModel.setInstanceForTesting(model);
+        clearInvocations(mImageServiceBridgeJni);
+
+        // Change the active profile multiple times before the model finishes loading, ending on
+        // the original profile. This happens, for example, when the last incognito tab is closed
+        // and the incognito tab model is then selected and deselected (crbug.com/597016494).
+        Profile otrProfile = mock(Profile.class);
+        mProfileSupplier.set(otrProfile);
+        mProfileSupplier.set(mProfile);
+        mProfileSupplier.set(otrProfile);
+        mProfileSupplier.set(mProfile);
+
+        // Finish loading the model.
+        verify(model, atLeastOnce()).finishLoadingBookmarkModel(mRunnableCaptor.capture());
+        for (Runnable callback : mRunnableCaptor.getAllValues()) {
+            callback.run();
+        }
+
+        // Only the latest profile change should instantiate dependencies. Dependencies instantiated
+        // by stale callbacks would otherwise be overwritten without being destroyed.
+        verify(mImageServiceBridgeJni).init(mProfile);
+        verify(model).addObserver(any(BookmarkBarItemsProvider.class));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_CONTEXT_MENU)
+    public void testBookmarkItemEnterKey_DoesNotTriggerStrayContextMenu() {
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        mBookmarkModel.getDesktopFolderId(),
+                        /* index= */ 0,
+                        "Bookmark",
+                        JUnitTestGURLs.URL_1);
+        mMediator.onBookmarkItemAdded(
+                ObservationId.LOCAL, mBookmarkModel.getBookmarkById(bookmarkId), /* index= */ 0);
+        verify(mItemsModel).add(eq(/* index= */ 0), mListItemCaptor.capture());
+
+        BookmarkBarButton button =
+                (BookmarkBarButton)
+                        mActivity
+                                .getLayoutInflater()
+                                .inflate(
+                                        R.layout.bookmark_bar_button,
+                                        mBookmarkBarView,
+                                        /* attachToRoot= */ false);
+        PropertyModelChangeProcessor.create(
+                mListItemCaptor.getValue().model, button, BookmarkBarButtonViewBinder::bind);
+        mBookmarkBarView.addView(button);
+        button.layout(/* l= */ 0, /* t= */ 0, /* r= */ 100, /* b= */ 100);
+        button.setFocusableInTouchMode(/* focusableInTouchMode= */ true);
+        assertTrue(button.requestFocus());
+
+        button.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+        button.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+        ShadowLooper.idleMainLooper(
+                /* duration= */ ViewConfiguration.getLongPressTimeout() + 100L,
+                TimeUnit.MILLISECONDS);
+
+        verify(mBookmarkOpener).openBookmarkInCurrentTab(bookmarkId, /* incognito= */ false);
+        verify(mPopupCoordinator, never()).showContextMenuPopup(any(), any(), any(), anyBoolean());
+    }
+
+    @Test
+    public void testBarButton_TitledUrlBookmark_TwoLineTooltip() {
+        GURL url = new GURL("https://testing.com/");
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(mBookmarkModel.getDesktopFolderId(), 0, "Testing", url);
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals("Testing", model.get(BookmarkBarButtonProperties.TITLE));
+        assertNull(model.get(BookmarkBarButtonProperties.FOLDER_CONTENT_DESCRIPTION));
+        assertEquals(
+                "Testing\nhttps://testing.com", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_TitledHttpUrlBookmark_OmitsHttpScheme() {
+        GURL url = new GURL("http://testing.com/");
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(mBookmarkModel.getDesktopFolderId(), 0, "Testing", url);
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals("Testing", model.get(BookmarkBarButtonProperties.TITLE));
+        assertEquals("Testing\ntesting.com", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_UrlWithCredentials_StripsUsernameAndPassword() {
+        GURL url = new GURL("https://user:password@testing.com/");
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(mBookmarkModel.getDesktopFolderId(), 0, "Testing", url);
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals(
+                "Testing\nhttps://testing.com", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_EmptyUrl_NoBlankSecondLine() {
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        mBookmarkModel.getDesktopFolderId(), 0, "Testing", GURL.emptyGURL());
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals("Testing", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_UntitledUrlBookmark_OneLineUrlTooltip() {
+        GURL url = new GURL("https://testing.com/");
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(mBookmarkModel.getDesktopFolderId(), 0, "Testing", url);
+        mBookmarkModel.setBookmarkTitle(bookmarkId, "");
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals("", model.get(BookmarkBarButtonProperties.TITLE));
+        assertNull(model.get(BookmarkBarButtonProperties.FOLDER_CONTENT_DESCRIPTION));
+        assertEquals("https://testing.com", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_UrlTitleMatchesUrl_OneLineUrlTooltip() {
+        GURL url = new GURL("https://testing.com/");
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        mBookmarkModel.getDesktopFolderId(), 0, "https://testing.com", url);
+        PropertyModel model = addBookmarkBarItem(bookmarkId);
+
+        assertEquals("https://testing.com", model.get(BookmarkBarButtonProperties.TITLE));
+        assertEquals("https://testing.com", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_TitledFolder_OneLineTooltip() {
+        BookmarkId folderId =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Something");
+        PropertyModel model = addBookmarkBarItem(folderId);
+
+        assertEquals("Something", model.get(BookmarkBarButtonProperties.TITLE));
+        assertEquals(
+                mActivity.getString(R.string.bookmark_bar_folder_content_description, "Something"),
+                model.get(BookmarkBarButtonProperties.FOLDER_CONTENT_DESCRIPTION));
+        assertEquals("Something", model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testBarButton_UntitledFolder_UnnamedFolderTooltip() {
+        BookmarkId folderId = mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "");
+        PropertyModel model = addBookmarkBarItem(folderId);
+
+        assertEquals("", model.get(BookmarkBarButtonProperties.TITLE));
+        assertEquals(
+                mActivity.getString(R.string.bookmark_bar_folder_content_description, ""),
+                model.get(BookmarkBarButtonProperties.FOLDER_CONTENT_DESCRIPTION));
+        assertEquals(
+                mActivity.getString(R.string.unnamed_bookmark_folder),
+                model.get(BookmarkBarButtonProperties.TOOLTIP));
+    }
+
+    @Test
+    public void testPopupItems_BookmarkAndFolderTooltipsAndTitles() {
+        GURL url = new GURL("https://testing.com/");
+        BookmarkId parentFolderId =
+                mBookmarkModel.addFolder(mBookmarkModel.getDesktopFolderId(), 0, "Parent");
+        mBookmarkModel.addBookmark(parentFolderId, 0, "Testing", url);
+        BookmarkId untitledBookmarkId = mBookmarkModel.addBookmark(parentFolderId, 1, "Temp", url);
+        mBookmarkModel.setBookmarkTitle(untitledBookmarkId, "");
+        mBookmarkModel.addFolder(parentFolderId, 2, "Something");
+        mBookmarkModel.addFolder(parentFolderId, 3, "");
+
+        ModelList modelList = mMediator.buildMenuModelListForFolder(mBookmarkModel, parentFolderId);
+        assertEquals(4, modelList.size());
+
+        PropertyModel titledBookmark = modelList.get(0).model;
+        assertEquals("Testing", titledBookmark.get(ListMenuItemProperties.TITLE));
+        assertNull(titledBookmark.get(ListMenuItemProperties.CONTENT_DESCRIPTION));
+        assertEquals(
+                "Testing\nhttps://testing.com", titledBookmark.get(ListMenuItemProperties.TOOLTIP));
+
+        PropertyModel untitledBookmark = modelList.get(1).model;
+        assertEquals("", untitledBookmark.get(ListMenuItemProperties.TITLE));
+        assertNull(untitledBookmark.get(ListMenuItemProperties.CONTENT_DESCRIPTION));
+        assertEquals("https://testing.com", untitledBookmark.get(ListMenuItemProperties.TOOLTIP));
+
+        PropertyModel titledFolder = modelList.get(2).model;
+        assertEquals("Something", titledFolder.get(ListMenuItemProperties.TITLE));
+        assertEquals(
+                mActivity.getString(R.string.bookmark_bar_folder_content_description, "Something"),
+                titledFolder.get(ListMenuItemProperties.CONTENT_DESCRIPTION));
+        assertEquals("Something", titledFolder.get(ListMenuItemProperties.TOOLTIP));
+
+        PropertyModel untitledFolder = modelList.get(3).model;
+        assertEquals("", untitledFolder.get(ListMenuItemProperties.TITLE));
+        assertEquals(
+                mActivity.getString(R.string.bookmark_bar_folder_content_description, ""),
+                untitledFolder.get(ListMenuItemProperties.CONTENT_DESCRIPTION));
+        assertEquals(
+                mActivity.getString(R.string.unnamed_bookmark_folder),
+                untitledFolder.get(ListMenuItemProperties.TOOLTIP));
+    }
+
+    private PropertyModel addBookmarkBarItem(BookmarkId itemId) {
+        BookmarkItem item = mBookmarkModel.getBookmarkById(itemId);
+        mMediator.onBookmarkItemAdded(ObservationId.LOCAL, item, /* index= */ 0);
+        verify(mItemsModel).add(eq(/* index= */ 0), mListItemCaptor.capture());
+        return mListItemCaptor.getValue().model;
+    }
+
+    private ClickWithMetaStateCallback captureClickCallbackForBarItem(BookmarkId itemId) {
+        ClickWithMetaStateCallback clickCallback =
+                addBookmarkBarItem(itemId).get(BookmarkBarButtonProperties.CLICK_CALLBACK);
+        assertNotNull(clickCallback);
+        return clickCallback;
+    }
+
+    private boolean middleReleaseOnFirstPopupItem(BookmarkId folderId, int metaState) {
+        ModelList modelList = mMediator.buildMenuModelListForFolder(mBookmarkModel, folderId);
+        View.OnGenericMotionListener listener =
+                modelList.get(0).model.get(ListMenuItemProperties.GENERIC_MOTION_LISTENER);
+        assertNotNull(listener);
+        MotionEvent releaseEvent = mock(MotionEvent.class);
+        when(releaseEvent.getActionMasked()).thenReturn(MotionEvent.ACTION_BUTTON_RELEASE);
+        when(releaseEvent.getActionButton()).thenReturn(MotionEvent.BUTTON_TERTIARY);
+        when(releaseEvent.getMetaState()).thenReturn(metaState);
+        return listener.onGenericMotion(new View(mActivity), releaseEvent);
+    }
+
+    private int countFaviconFetches() {
+        int count = 0;
+        for (Invocation invocation : mockingDetails(mFaviconHelperJni).getInvocations()) {
+            if (invocation.getMethod().getName().endsWith("FaviconImageForURL")) count++;
+        }
+        return count;
     }
 }

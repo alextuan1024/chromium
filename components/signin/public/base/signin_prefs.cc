@@ -4,11 +4,16 @@
 
 #include "components/signin/public/base/signin_prefs.h"
 
+#include <string>
 #include <utility>
 
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/types/pass_key.h"
+#include "base/values.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/public/base/gaia_id_hash.h"
 #include "components/signin/public/base/signin_pref_names.h"
 #include "components/signin/public/base/signin_prefs_accessor.h"
 #include "components/signin/public/base/signin_prefs_keys.h"
@@ -19,6 +24,22 @@ namespace {
 // The next unassigned ID for account metrics.
 constexpr char kAccountMetricsNextUnassignedId[] =
     "signin.account_metrics_next_unassigned_id";
+
+base::span<const std::string_view> GetCrossDevicePromoSurfaceParents(
+    SigninPrefs::CrossDevicePromoSurface surface) {
+  switch (surface) {
+    case SigninPrefs::CrossDevicePromoSurface::kHistory:
+      return signin::internal::kCrossDeviceHistoryPromoParents;
+    case SigninPrefs::CrossDevicePromoSurface::kBookmarkSave:
+      return signin::internal::kCrossDeviceBookmarkSavePromoParents;
+    case SigninPrefs::CrossDevicePromoSurface::kPasswordSave:
+      return signin::internal::kCrossDevicePasswordSavePromoParents;
+    case SigninPrefs::CrossDevicePromoSurface::kAddressSave:
+      return signin::internal::kCrossDeviceAddressSavePromoParents;
+    case SigninPrefs::CrossDevicePromoSurface::kPaymentSave:
+      return signin::internal::kCrossDevicePaymentSavePromoParents;
+  }
+}
 
 }  // namespace
 
@@ -442,6 +463,99 @@ std::optional<int> SigninPrefs::GetBatchUploadLastUploadRemainingLocalDataCount(
       gaia_id, signin::internal::kBatchUploadLastUploadRemainingLocalDataCount);
 }
 
+void SigninPrefs::SetAccountSwitchingTag(const GaiaId& gaia_id,
+                                         AccountSwitchingTag tag,
+                                         base::Time switch_time) {
+  CHECK_NE(tag, AccountSwitchingTag::kNone);
+  CHECK(!switch_time.is_null());
+  accessor_.SetIntPref(gaia_id, signin::internal::kAccountSwitchingTag,
+                       static_cast<int>(tag));
+  accessor_.SetTimePref(gaia_id, signin::internal::kAccountSwitchingTime,
+                        switch_time);
+}
+
+SigninPrefs::AccountSwitchingTag SigninPrefs::GetAccountSwitchingTag(
+    const GaiaId& gaia_id) const {
+  int value =
+      accessor_.GetIntPref(gaia_id, signin::internal::kAccountSwitchingTag);
+  if (value < 0 || value > static_cast<int>(AccountSwitchingTag::kMaxValue)) {
+    return AccountSwitchingTag::kNone;
+  }
+  return static_cast<AccountSwitchingTag>(value);
+}
+
+std::optional<base::Time> SigninPrefs::GetAccountSwitchingTime(
+    const GaiaId& gaia_id) const {
+  return accessor_.GetTimePref(gaia_id,
+                               signin::internal::kAccountSwitchingTime);
+}
+
+void SigninPrefs::SetAccountSwitchingSourceAccountHash(
+    const GaiaId& gaia_id,
+    const signin::GaiaIdHash& source_account_hash) {
+  CHECK(source_account_hash.IsValid());
+  accessor_.SetStringPref(gaia_id,
+                          signin::internal::kAccountSwitchingSourceAccountHash,
+                          source_account_hash.ToBase64());
+}
+
+std::optional<GaiaId> SigninPrefs::FindAccountSwitchedFrom(
+    const signin::GaiaIdHash& source_account_hash) const {
+  if (!source_account_hash.IsValid()) {
+    return std::nullopt;
+  }
+  const std::string target_hash = source_account_hash.ToBase64();
+  for (const auto [key, value] : accessor_.GetAccountPrefsDict()) {
+    if (key.empty()) {
+      continue;
+    }
+    const base::DictValue* account_dict = value.GetIfDict();
+    if (!account_dict) {
+      continue;
+    }
+    if (account_dict->FindStr(
+            signin::internal::kAccountSwitchingSourceAccountHash) !=
+        target_hash) {
+      continue;
+    }
+    const GaiaId gaia_id(key);
+    // Ignore a stray hash on an untagged or invalid entry.
+    if (GetAccountSwitchingTag(gaia_id) == AccountSwitchingTag::kNone) {
+      continue;
+    }
+    return gaia_id;
+  }
+  return std::nullopt;
+}
+
+void SigninPrefs::ClearAllAccountSwitchingTags() {
+  accessor_.ClearPrefForAllAccounts(signin::internal::kAccountSwitchingTag);
+  accessor_.ClearPrefForAllAccounts(signin::internal::kAccountSwitchingTime);
+  accessor_.ClearPrefForAllAccounts(
+      signin::internal::kAccountSwitchingSourceAccountHash);
+}
+
+int SigninPrefs::GetGoogleWebActiveDaysBitmask(const GaiaId& gaia_id) const {
+  return accessor_.GetIntPref(gaia_id,
+                              signin::internal::kGoogleWebActiveDaysBitmask);
+}
+
+std::optional<base::Time> SigninPrefs::GetGoogleWebLastActiveDay(
+    const GaiaId& gaia_id) const {
+  return accessor_.GetTimePref(gaia_id,
+                               signin::internal::kGoogleWebLastActiveDay);
+}
+
+void SigninPrefs::SetGoogleWebActiveDays(const GaiaId& gaia_id,
+                                         int active_days_bitmask,
+                                         base::Time last_active_day) {
+  CHECK(!last_active_day.is_null());
+  accessor_.SetIntPref(gaia_id, signin::internal::kGoogleWebActiveDaysBitmask,
+                       active_days_bitmask);
+  accessor_.SetTimePref(gaia_id, signin::internal::kGoogleWebLastActiveDay,
+                        last_active_day);
+}
+
 void SigninPrefs::IncrementAvatarButtonHistorySyncPromoShownCount(
     const GaiaId& gaia_id) {
   accessor_.IncrementIntPref(
@@ -609,56 +723,43 @@ std::optional<base::Time> SigninPrefs::GetAvatarButtonSigninPromoLastShownTime(
       signin::internal::kAvatarButtonPromoParents);
 }
 
-void SigninPrefs::SetCrossDeviceHistoryPromoShownCount(const GaiaId& gaia_id,
-                                                       int count) {
+SigninPrefs::CrossDevicePromoState SigninPrefs::GetCrossDevicePromoState(
+    const GaiaId& gaia_id,
+    CrossDevicePromoSurface surface) const {
+  base::span<const std::string_view> parents =
+      GetCrossDevicePromoSurfaceParents(surface);
+  return {
+      .shown_count = accessor_.GetIntPref(
+          gaia_id, signin::internal::kCrossDevicePromoShownCountKey, parents),
+      .dismissed_count = accessor_.GetIntPref(
+          gaia_id, signin::internal::kCrossDevicePromoDismissedCountKey,
+          parents),
+      .last_dismissed_time = accessor_.GetTimePref(
+          gaia_id, signin::internal::kCrossDevicePromoLastDismissedTimeKey,
+          parents),
+  };
+}
+
+void SigninPrefs::SetCrossDevicePromoState(const GaiaId& gaia_id,
+                                           CrossDevicePromoSurface surface,
+                                           const CrossDevicePromoState& state) {
+  base::span<const std::string_view> parents =
+      GetCrossDevicePromoSurfaceParents(surface);
   accessor_.SetIntPref(gaia_id,
-                        signin::internal::kCrossDevicePromoShownCountKey, count,
-                        signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-int SigninPrefs::GetCrossDeviceHistoryPromoShownCount(
-    const GaiaId& gaia_id) const {
-  return accessor_.GetIntPref(
-      gaia_id, signin::internal::kCrossDevicePromoShownCountKey,
-      signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-void SigninPrefs::SetCrossDeviceHistoryPromoShownAfterDismissal(
-    const GaiaId& gaia_id,
-    bool shown_after_dismissal) {
-  accessor_.SetBooleanPref(
-      gaia_id, signin::internal::kCrossDevicePromoShownAfterDismissalKey,
-      shown_after_dismissal, signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-bool SigninPrefs::GetCrossDeviceHistoryPromoShownAfterDismissal(
-    const GaiaId& gaia_id) const {
-  return accessor_.GetBooleanPref(
-      gaia_id, signin::internal::kCrossDevicePromoShownAfterDismissalKey,
-      signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-void SigninPrefs::SetCrossDeviceHistoryPromoLastDismissedTime(
-    const GaiaId& gaia_id,
-    base::Time last_dismissed_time) {
-  accessor_.SetTimePref(
-      gaia_id, signin::internal::kCrossDevicePromoLastDismissedTimeKey,
-      last_dismissed_time, signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-void SigninPrefs::ClearCrossDeviceHistoryPromoLastDismissedTime(
-    const GaiaId& gaia_id) {
-  accessor_.ClearPref(gaia_id,
-                       signin::internal::kCrossDevicePromoLastDismissedTimeKey,
-                       signin::internal::kCrossDeviceHistoryPromoParents);
-}
-
-std::optional<base::Time>
-SigninPrefs::GetCrossDeviceHistoryPromoLastDismissedTime(
-    const GaiaId& gaia_id) const {
-  return accessor_.GetTimePref(
-      gaia_id, signin::internal::kCrossDevicePromoLastDismissedTimeKey,
-      signin::internal::kCrossDeviceHistoryPromoParents);
+                       signin::internal::kCrossDevicePromoShownCountKey,
+                       state.shown_count, parents);
+  accessor_.SetIntPref(gaia_id,
+                       signin::internal::kCrossDevicePromoDismissedCountKey,
+                       state.dismissed_count, parents);
+  if (state.last_dismissed_time.has_value()) {
+    accessor_.SetTimePref(
+        gaia_id, signin::internal::kCrossDevicePromoLastDismissedTimeKey,
+        *state.last_dismissed_time, parents);
+  } else {
+    accessor_.ClearPref(gaia_id,
+                        signin::internal::kCrossDevicePromoLastDismissedTimeKey,
+                        parents);
+  }
 }
 
 int SigninPrefs::IncrementAccountSwitchingPromoExplicitDismissalCount(
@@ -691,6 +792,47 @@ bool SigninPrefs::IsAccountSwitchingPromoSuppressedBySwitch(
   return accessor_.GetMultipleAccountsBooleanPref(
       {gaia_id_1, gaia_id_2},
       signin::internal::kAccountSwitchingPromoSuppressedBySwitch);
+}
+
+void SigninPrefs::SetAccountSwitchingSwitchBackWindowStartTime(
+    const GaiaId& gaia_id_1,
+    const GaiaId& gaia_id_2,
+    base::Time start_time) {
+  accessor_.SetMultipleAccountsTimePref(
+      {gaia_id_1, gaia_id_2},
+      signin::internal::kAccountSwitchingSwitchBackWindowStartTime, start_time);
+}
+
+std::optional<base::Time>
+SigninPrefs::GetAccountSwitchingSwitchBackWindowStartTime(
+    const GaiaId& gaia_id_1,
+    const GaiaId& gaia_id_2) const {
+  return accessor_.GetMultipleAccountsTimePref(
+      {gaia_id_1, gaia_id_2},
+      signin::internal::kAccountSwitchingSwitchBackWindowStartTime);
+}
+
+int SigninPrefs::IncrementAccountSwitchingSwitchBackCount(
+    const GaiaId& gaia_id_1,
+    const GaiaId& gaia_id_2) {
+  return accessor_.IncrementMultipleAccountsIntPref(
+      {gaia_id_1, gaia_id_2},
+      signin::internal::kAccountSwitchingSwitchBackCount);
+}
+
+int SigninPrefs::GetAccountSwitchingSwitchBackCount(
+    const GaiaId& gaia_id_1,
+    const GaiaId& gaia_id_2) const {
+  return accessor_.GetMultipleAccountsIntPref(
+      {gaia_id_1, gaia_id_2},
+      signin::internal::kAccountSwitchingSwitchBackCount);
+}
+
+void SigninPrefs::ClearAllAccountSwitchingSwitchBackWindows() {
+  accessor_.ClearMultipleAccountsPrefForAllEntries(
+      signin::internal::kAccountSwitchingSwitchBackWindowStartTime);
+  accessor_.ClearMultipleAccountsPrefForAllEntries(
+      signin::internal::kAccountSwitchingSwitchBackCount);
 }
 
 void SigninPrefs::SetDeprecatedPrefForTesting(const GaiaId& gaia_id) {

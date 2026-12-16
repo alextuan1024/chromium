@@ -18,6 +18,7 @@
 #include "base/test/test_future.h"
 #include "base/time/clock.h"
 #include "base/time/time.h"
+#include "base/types/pass_key.h"
 #include "components/affiliations/core/browser/fake_affiliation_service.h"
 #include "components/affiliations/core/browser/mock_affiliation_service.h"
 #include "components/autofill/core/browser/autofill_field.h"
@@ -90,8 +91,9 @@ class MockOtpPhishGuardDelegate : public OtpPhishGuardDelegate {
 
 class MockAutofillDriver : public TestAutofillDriver {
  public:
-  explicit MockAutofillDriver(TestAutofillClient* client)
-      : TestAutofillDriver(client) {}
+  MockAutofillDriver(TestAutofillClient* client,
+                     base::PassKey<TestAutofillDriverFactory> pass_key)
+      : TestAutofillDriver(client, pass_key) {}
   MockAutofillDriver(const MockAutofillDriver&) = delete;
   MockAutofillDriver& operator=(const MockAutofillDriver&) = delete;
   ~MockAutofillDriver() override = default;
@@ -120,32 +122,32 @@ class OtpManagerImplTest
         std::make_unique<MockOtpPhishGuardDelegate>();
     autofill_client().set_otp_phish_guard_delegate(
         std::move(otp_phish_guard_delegate));
-    CreateAutofillDriver();
-    ActivateAutofillDriver(autofill_driver());
+    CreateAndActivateAutofillDriver();
     test_field_.set_origin(url::Origin::Create(GURL("https://example.test")));
   }
 
-  const FormStructure* AddForm(FormDescription form_description) {
+  const FormStructure* AddForm(FormDescription form_description,
+                               size_t driver_index = 0) {
     if (!form_description.host_frame) {
-      form_description.host_frame = autofill_driver().GetFrameToken();
+      form_description.host_frame =
+          autofill_driver(driver_index).GetFrameToken();
     }
+    TestBrowserAutofillManager& manager = autofill_manager(driver_index);
     FormData form = test::GetFormData(form_description);
     FormGlobalId form_id = form.global_id();
     auto form_structure = std::make_unique<FormStructure>(form);
     test_api(*form_structure).SetFieldTypes(GetServerTypes(form_description));
     test_api(*form_structure).AssignSections();
-    test_api(autofill_manager())
-        .AddSeenFormStructure(std::move(form_structure));
-    test_api(autofill_manager()).OnFormsParsed({form});
+    test_api(manager).AddSeenFormStructure(std::move(form_structure));
+    test_api(manager).OnFieldTypesDeterminedImpl({form_id});
 
     // This would typically happen during parsing but is skipped if a form is
     // injected via the test API.
-    autofill_manager().NotifyObservers(
+    manager.NotifyObservers(
         &TestBrowserAutofillManager::Observer::OnFieldTypesDetermined, form_id,
-        TestBrowserAutofillManager::Observer::FieldTypeSource::kAutofillAiModel,
-        /*small_forms_were_parsed=*/false);
-    const FormStructure* cached_form =
-        autofill_manager().FindCachedFormById(form_id);
+        TestBrowserAutofillManager::Observer::FieldTypeSource::
+            kAutofillAiModel);
+    const FormStructure* cached_form = manager.FindCachedFormById(form_id);
     if (cached_form && !cached_form->fields().empty()) {
       test_field_ = *cached_form->field(0);
     }
@@ -155,21 +157,22 @@ class OtpManagerImplTest
   const FormStructure* AddFormWithOtpField(
       std::optional<url::Origin> field_origin = std::nullopt,
       std::optional<url::Origin> main_frame_origin = std::nullopt,
-      bool is_focusable = true) {
+      bool is_focusable = true,
+      size_t driver_index = 0) {
     FormDescription form_description = {
         .fields =
             {
                 {.server_type = ONE_TIME_CODE,
-                 .host_frame = autofill_driver().GetFrameToken(),
+                 .host_frame = autofill_driver(driver_index).GetFrameToken(),
                  .is_focusable = is_focusable,
                  .label = u"OTP",
                  .name = u"otp",
                  .origin = field_origin},
             },
-        .host_frame = autofill_driver().GetFrameToken(),
+        .host_frame = autofill_driver(driver_index).GetFrameToken(),
         .main_frame_origin = main_frame_origin,
     };
-    return AddForm(form_description);
+    return AddForm(form_description, driver_index);
   }
 
   const FormStructure* AddFormWithFirstNameField() {
@@ -1004,28 +1007,32 @@ TEST_F(OtpManagerImplTest, GetOtpSuggestionsCrossOriginFormReturnsEmpty) {
 // no SMS OTP subscription is started even if field and main frame origins
 // match.
 TEST_F(OtpManagerImplTest, EmbeddedFrameTreeNoQueryIssued) {
-  autofill_driver().SetIsEmbedded(true);
+  // An embedded frame tree exists alongside the primary main frame.
+  CreateAndActivateAutofillDriver({.is_embedded = true});
 
-  OtpManagerImpl otp_manager(autofill_manager(), &sms_otp_service_);
+  OtpManagerImpl otp_manager(autofill_manager(1), &sms_otp_service_);
 
   AddFormWithOtpField(
       /*field_origin=*/url::Origin::Create(GURL("https://example.test")),
-      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.test")));
+      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.test")),
+      /*is_focusable=*/true, /*driver_index=*/1);
   EXPECT_EQ(sms_otp_service_.num_subscribers(), 0u);
 }
 
 // Tests that `GetOtpSuggestions` immediately returns empty suggestions when the
 // driver is for an embedded frame tree (e.g. fenced frame).
 TEST_F(OtpManagerImplTest, EmbeddedFrameTreeGetOtpSuggestionsReturnsEmpty) {
-  autofill_driver().SetIsEmbedded(true);
+  // An embedded frame tree exists alongside the primary main frame.
+  CreateAndActivateAutofillDriver({.is_embedded = true});
 
-  OtpManagerImpl otp_manager(autofill_manager(), &sms_otp_service_);
+  OtpManagerImpl otp_manager(autofill_manager(1), &sms_otp_service_);
 
   EXPECT_CALL(otp_phish_guard_delegate(), StartOtpPhishGuardCheck).Times(0);
 
   const FormStructure* form = AddFormWithOtpField(
       /*field_origin=*/url::Origin::Create(GURL("https://example.test")),
-      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.test")));
+      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.test")),
+      /*is_focusable=*/true, /*driver_index=*/1);
   ASSERT_TRUE(form);
 
   base::test::TestFuture<std::vector<one_time_tokens::OneTimeToken>> future;
@@ -1129,22 +1136,24 @@ TEST_F(OtpManagerImplTest,
   EXPECT_EQ(text_future.Get()[0].value(), otp.value());
 }
 
-// Tests that a cross-origin password `ONE_TIME_CODE` field injected alongside a
-// same-origin text `ONE_TIME_CODE` field blocks OTP retrieval and suggestions.
-TEST_F(OtpManagerImplTest,
-       CrossOriginPasswordOtpFieldWithSameOriginTextOtpFieldReturnsEmpty) {
+// Tests that a stitched form containing both a cross-origin iframe text OTP
+// field and a main-frame text OTP field allows OTP retrieval and suggestions
+// for the main-frame field, while rejecting suggestions for the iframe field.
+TEST_F(
+    OtpManagerImplTest,
+    CrossOriginIframeTextOtpFieldWithSameOriginTextOtpFieldReturnsOtpOnlyForSameOrigin) {
+  one_time_tokens::OneTimeToken otp(one_time_tokens::OneTimeTokenType::kSmsOtp,
+                                    kDefaultOtpValue, base::TimeTicks::Now());
   OtpManagerImpl otp_manager(autofill_manager(), &sms_otp_service_);
-
-  EXPECT_CALL(otp_phish_guard_delegate(), StartOtpPhishGuardCheck).Times(0);
 
   const FormStructure* form = AddForm({
       .fields =
           {
               {.server_type = ONE_TIME_CODE,
                .is_focusable = true,
-               .label = u"Cross-origin Password OTP",
+               .label = u"Iframe Text OTP",
                .name = u"attacker_otp",
-               .form_control_type = FormControlType::kInputPassword,
+               .form_control_type = FormControlType::kInputText,
                .origin = url::Origin::Create(GURL("https://attacker.test"))},
               {.server_type = ONE_TIME_CODE,
                .is_focusable = true,
@@ -1157,7 +1166,11 @@ TEST_F(OtpManagerImplTest,
   });
   ASSERT_TRUE(form);
   ASSERT_EQ(form->fields().size(), 2u);
+  EXPECT_EQ(sms_otp_service_.num_subscribers(), 1u);
+  sms_otp_service_.SimulateOtpArrived(otp);
 
+  // Cross-origin field returns empty without PhishGuard check.
+  EXPECT_CALL(otp_phish_guard_delegate(), StartOtpPhishGuardCheck).Times(0);
   base::test::TestFuture<std::vector<one_time_tokens::OneTimeToken>>
       cross_origin_future;
   otp_manager.GetOtpSuggestions(*form, *form->field(0),
@@ -1165,13 +1178,15 @@ TEST_F(OtpManagerImplTest,
   EXPECT_TRUE(cross_origin_future.IsReady());
   EXPECT_TRUE(cross_origin_future.Get().empty());
 
+  // Same-origin main-frame field returns OTP suggestion.
+  EXPECT_CALL(otp_phish_guard_delegate(), StartOtpPhishGuardCheck)
+      .WillOnce(RunOnceCallback<1>(kNotPhishing));
   base::test::TestFuture<std::vector<one_time_tokens::OneTimeToken>>
       same_origin_future;
   otp_manager.GetOtpSuggestions(*form, *form->field(1),
                                 same_origin_future.GetCallback());
-  EXPECT_TRUE(same_origin_future.IsReady());
-  EXPECT_TRUE(same_origin_future.Get().empty());
-  EXPECT_EQ(sms_otp_service_.num_subscribers(), 0u);
+  ASSERT_EQ(same_origin_future.Get().size(), 1u);
+  EXPECT_EQ(same_origin_future.Get()[0].value(), otp.value());
 }
 
 // Tests that `GetOtpSuggestions` returns empty suggestions if the trigger field
@@ -2426,8 +2441,7 @@ TEST_F(
   const FormStructure* form = AddForm(form_description);
   ASSERT_TRUE(form);
 
-  CreateAutofillDriver();
-  autofill_driver(1).set_frame_token(test::MakeLocalFrameToken());
+  CreateAndActivateAutofillDriver({.parent = &autofill_driver(0)});
   LocalFrameToken frame_a = form->field(0)->host_frame();
   LocalFrameToken frame_b = autofill_driver(1).GetFrameToken();
   test_api(autofill_manager())
@@ -4519,8 +4533,7 @@ TEST_F(
   autofill_manager().NotifyObservers(
       &TestBrowserAutofillManager::Observer::OnFieldTypesDetermined,
       otp_form_3_id,
-      TestBrowserAutofillManager::Observer::FieldTypeSource::kAutofillServer,
-      /*small_forms_were_parsed=*/false);
+      TestBrowserAutofillManager::Observer::FieldTypeSource::kAutofillServer);
 
   EXPECT_EQ(test_api(otp_manager).gmail_otp_retriever(), nullptr);
   EXPECT_FALSE(test_api(otp_manager).SelectMostRecentToken().has_value());
@@ -4655,7 +4668,9 @@ TEST_F(OtpManagerImplTest,
 TEST_F(OtpManagerImplTest, InactiveFrame_SuppressesFetchingAndSuggestions) {
   SetUpGmailOtpRetrieval();
   OtpManagerImpl otp_manager(autofill_manager(), &sms_otp_service_);
-  autofill_driver().SetIsActive(false);
+  // Deactivating the sole driver leaves no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
 
   const FormStructure* form = AddFormWithOtpField();
   ASSERT_TRUE(form);
@@ -4694,7 +4709,9 @@ TEST_F(OtpManagerImplTest,
       .OnGmailOtpRetrieved(CreateSampleGmailOtpResult("654321"));
   ASSERT_TRUE(phish_guard_callback);
 
-  autofill_driver().SetIsActive(false);
+  // Deactivating the sole driver leaves no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
   std::move(phish_guard_callback).Run(kNotPhishing);
 }
 
@@ -4720,7 +4737,9 @@ TEST_F(OtpManagerImplTest,
   otp_manager.GetOtpSuggestions(*form, *form->field(0), future.GetCallback());
   ASSERT_TRUE(phish_guard_callback);
 
-  autofill_driver().SetIsActive(false);
+  // Deactivating the sole driver leaves no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
   std::move(phish_guard_callback).Run(kNotPhishing);
 
   EXPECT_TRUE(future.Get().empty());

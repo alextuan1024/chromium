@@ -50,14 +50,14 @@ class SVGNumberOptionalNumber final : public SVGPropertyBase {
 
   String ValueAsString() const override;
   SVGParsingError SetValueAsString(const String&);
-  void SetInitial(unsigned);
+  void SetInitial(uint32_t);
   static constexpr int kInitialValueBits = SVGNumber::kInitialValueBits;
 
   bool Add(const SVGPropertyBase*, const SVGElement*) override;
   void CalculateAnimatedValue(
       const SMILAnimationEffectParameters&,
       float percentage,
-      unsigned repeat_count,
+      wtf_size_t repeat_count,
       const SVGPropertyBase* from,
       const SVGPropertyBase* to,
       const SVGPropertyBase* to_at_end_of_duration_value,

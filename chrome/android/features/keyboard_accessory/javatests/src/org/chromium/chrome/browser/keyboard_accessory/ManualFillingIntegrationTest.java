@@ -4,13 +4,9 @@
 
 package org.chromium.chrome.browser.keyboard_accessory;
 
-import static androidx.test.espresso.Espresso.onView;
 import static androidx.test.espresso.action.ViewActions.click;
-import static androidx.test.espresso.assertion.ViewAssertions.matches;
 import static androidx.test.espresso.matcher.ViewMatchers.assertThat;
 import static androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom;
-import static androidx.test.espresso.matcher.ViewMatchers.isCompletelyDisplayed;
-import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
 import static androidx.test.espresso.matcher.ViewMatchers.withChild;
 import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
@@ -18,9 +14,9 @@ import static androidx.test.espresso.matcher.ViewMatchers.withText;
 import static org.hamcrest.Matchers.is;
 import static org.junit.Assert.assertNotNull;
 
+import static org.chromium.base.test.transit.ViewElement.displayingAtLeastOption;
 import static org.chromium.base.test.transit.ViewFinder.waitForView;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingTestHelper.scrollToAndSelectTab;
-import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingTestHelper.selectTabWithDescription;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingTestHelper.waitToBeHidden;
 
 import android.view.View;
@@ -38,12 +34,8 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.task.PostTask;
-import org.chromium.base.task.TaskTraits;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CriteriaHelper;
-import org.chromium.base.test.util.DisableIf;
-import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.browser.ChromeWindow;
@@ -103,7 +95,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511287512
     public void testKeyboardAccessoryHiddenUntilKeyboardShows() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -119,7 +110,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511287512
     public void testKeyboardAccessoryDisappearsWithKeyboard() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -135,8 +125,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisableIf.Build(supported_abis_includes = "x86", message = "https://crbug.com/420290639")
-    @DisableIf.Build(supported_abis_includes = "x86_64", message = "https://crbug.com/420290639")
     public void testAccessorySheetHiddenUntilManuallyTriggered() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -173,7 +161,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisabledTest(message = "https://crbug.com/41486132")
     public void testAccessorySheetHiddenWhenRefocusingField() throws TimeoutException {
         AtomicReference<ViewGroup.MarginLayoutParams> accessoryMargins = new AtomicReference<>();
         AtomicReference<View> accessorySheetView = new AtomicReference<>();
@@ -209,7 +196,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisabledTest(message = "https://crbug.com/40276407")
     public void testAccessoryHiddenAfterTappingAutoGenerationButton() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -218,22 +204,15 @@ public class ManualFillingIntegrationTest {
         mHelper.signalAutoGenerationStatus(true);
         mHelper.waitForKeyboardAccessoryToBeShown();
 
-        // Click the tab to show the sheet and hide the keyboard.
-        waitForView(isAssignableFrom(KeyboardAccessoryButtonGroupView.class))
-                .performViewAction(
-                        selectTabWithDescription(R.string.password_accessory_sheet_toggle));
-        mHelper.waitForKeyboardToDisappear();
-        waitForView(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
-
-        // Click the generation button. This should hide the accessory sheet and bar.
-        onView(withText(R.string.password_generation_accessory_button)).perform(click());
-        waitToBeHidden(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
+        // Click the generation button. This should hide the accessory bar.
+        waitForView(withText(R.string.password_generation_accessory_button))
+                .performViewAction(click());
+        mHelper.waitForKeyboardAccessoryToDisappear();
         waitToBeHidden(withId(R.id.keyboard_accessory));
     }
 
     @Test
     @SmallTest
-    @DisabledTest(message = "https://crbug.com/40887193,https://crbug.com/40276407")
     public void testHidingSheetBringsBackKeyboard() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -242,24 +221,20 @@ public class ManualFillingIntegrationTest {
         mHelper.waitForKeyboardAccessoryToBeShown();
 
         // Click the tab to show the sheet and hide the keyboard.
-        waitForView(isAssignableFrom(KeyboardAccessoryButtonGroupView.class))
-                .performViewAction(
-                        selectTabWithDescription(R.string.password_accessory_sheet_toggle));
+        scrollToAndSelectTab(R.string.password_accessory_sheet_toggle);
         mHelper.waitForKeyboardToDisappear();
         waitForView(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
 
-        // Click the tab again to hide the sheet and show the keyboard.
-        waitForView(isAssignableFrom(KeyboardAccessoryButtonGroupView.class))
-                .performViewAction(
-                        selectTabWithDescription(R.string.password_accessory_sheet_toggle));
+        // Click the button to hide the sheet and show the keyboard.
+        waitForView(withId(R.id.show_keyboard)).performViewAction(click());
         mHelper.waitForKeyboardAccessoryToBeShown();
-        onView(withId(R.id.keyboard_accessory)).check(matches(isDisplayed()));
+        waitForView(withId(R.id.keyboard_accessory));
         waitToBeHidden(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
+        mHelper.waitForKeyboardToShow();
     }
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511287512
     public void testSelectingNonPasswordInputDismissesAccessory() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -276,7 +251,6 @@ public class ManualFillingIntegrationTest {
     @Test
     @SmallTest
     @Restriction(DeviceFormFactor.PHONE)
-    @DisabledTest(message = "https://crbug.com/473803610")
     public void testInvokingTabSwitcherHidesAccessory() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -300,9 +274,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisableIf.Build(supported_abis_includes = "x86", message = "https://crbug.com/420290639")
-    @DisableIf.Build(supported_abis_includes = "x86_64", message = "https://crbug.com/420290639")
-    @DisabledTest(message = "https://crbug.com/420290639")
     public void testResumingTheAppDismissesAllInputMethods() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -340,9 +311,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisableIf.Build(supported_abis_includes = "x86", message = "https://crbug.com/420290639")
-    @DisableIf.Build(supported_abis_includes = "x86_64", message = "https://crbug.com/420290639")
-    @DisableIf.Device(DeviceFormFactor.ONLY_TABLET) // See https://crbug.com/480913329.
     public void testPressingBackButtonHidesAccessorySheet() throws TimeoutException {
         mHelper.startAtTestPage(/* isRtl= */ false);
 
@@ -363,7 +331,6 @@ public class ManualFillingIntegrationTest {
 
     @Test
     @SmallTest
-    @DisabledTest(message = "https://crbug.com/480163488")
     public void testMovesUpSnackbar() throws TimeoutException {
         final String kSnackbarText = "snackbar";
 
@@ -371,33 +338,38 @@ public class ManualFillingIntegrationTest {
 
         // Create a simple, persistent snackbar and verify it's displayed.
         SnackbarManager manager = mActivityTestRule.getActivity().getSnackbarManager();
-        PostTask.runOrPostTask(
-                TaskTraits.UI_DEFAULT,
-                () ->
-                        manager.showSnackbar(
-                                Snackbar.make(
-                                        kSnackbarText,
-                                        new SnackbarManager.SnackbarController() {},
-                                        Snackbar.TYPE_PERSISTENT,
-                                        Snackbar.UMA_TEST_SNACKBAR)));
-        CriteriaHelper.pollUiThread(manager::isShowing);
-        CriteriaHelper.pollUiThread(
-                mActivityTestRule.getActivity().getWindowAndroid()::haveAnimationsEnded);
+        try {
+            ThreadUtils.runOnUiThreadBlocking(
+                    () ->
+                            manager.showSnackbar(
+                                    Snackbar.make(
+                                            kSnackbarText,
+                                            new SnackbarManager.SnackbarController() {},
+                                            Snackbar.TYPE_PERSISTENT,
+                                            Snackbar.UMA_TEST_SNACKBAR)));
+            waitForView(withText(kSnackbarText), displayingAtLeastOption(100));
+            CriteriaHelper.pollUiThread(
+                    mActivityTestRule.getActivity().getWindowAndroid()::haveAnimationsEnded);
 
-        // Click in a field to open keyboard and accessory -- this shouldn't hide the snackbar.
-        mHelper.focusPasswordField();
-        mHelper.waitForKeyboardAccessoryToBeShown();
-        waitForView(withId(R.id.keyboard_accessory));
-        onView(withText(kSnackbarText)).check(matches(isCompletelyDisplayed()));
+            // Click in a field to open keyboard and accessory -- this shouldn't hide the snackbar.
+            mHelper.focusPasswordField();
+            mHelper.waitForKeyboardAccessoryToBeShown();
+            waitForView(withId(R.id.keyboard_accessory));
+            waitForView(withText(kSnackbarText), displayingAtLeastOption(100));
 
-        // Open a keyboard accessory sheet -- this also shouldn't hide the snackbar.
-        scrollToAndSelectTab(R.string.password_accessory_sheet_toggle);
-        waitForView(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
-        onView(withText(kSnackbarText)).check(matches(isCompletelyDisplayed()));
+            // Open a keyboard accessory sheet -- this also shouldn't hide the snackbar.
+            scrollToAndSelectTab(R.string.password_accessory_sheet_toggle);
+            waitForView(withChild(withId(R.id.keyboard_accessory_sheet_frame)));
+            waitForView(withText(kSnackbarText), displayingAtLeastOption(100));
 
-        // Click into a field without completion to dismiss the keyboard accessory.
-        mHelper.clickFieldWithoutCompletion();
-        mHelper.waitForKeyboardAccessoryToDisappear();
-        onView(withText(kSnackbarText)).check(matches(isCompletelyDisplayed()));
+            // Click into a field without completion to dismiss the keyboard accessory.
+            mHelper.clickFieldWithoutCompletion();
+            mHelper.waitForKeyboardAccessoryToDisappear();
+            waitForView(withText(kSnackbarText), displayingAtLeastOption(100));
+        } finally {
+            ThreadUtils.runOnUiThreadBlocking(manager::dismissAllSnackbars);
+            CriteriaHelper.pollUiThread(
+                    mActivityTestRule.getActivity().getWindowAndroid()::haveAnimationsEnded);
+        }
     }
 }

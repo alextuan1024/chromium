@@ -7,12 +7,15 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "base/containers/lru_cache.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
 #include "content/browser/loader/keep_alive_url_loader.h"
 #include "content/common/content_export.h"
+#include "content/public/browser/content_browser_client.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
@@ -21,10 +24,15 @@
 #include "third_party/blink/public/common/loader/url_loader_factory_bundle.h"
 #include "third_party/blink/public/mojom/loader/fetch_later.mojom.h"
 
+namespace base {
+class UnguessableToken;
+}
+
 namespace content {
 
 class NavigationHandle;
 class PolicyContainerHost;
+class WebContents;
 
 // A service that stores bound SharedURLLoaderFactory mojo pipes from renderers
 // of the same storage partition, and the intermediate URLLoader receivers, i.e.
@@ -114,6 +122,11 @@ class CONTENT_EXPORT KeepAliveURLLoaderService {
     // will become null whenever the document navigates away.
     WeakDocumentPtr weak_document_ptr;
 
+    // Embedder-supplied throttle factory created for `FetchLaterLoaderFactory`
+    // contexts when bound. Remains safe to invoke after the initiating
+    // `WebContents` is destroyed.
+    ContentBrowserClient::FetchLaterURLLoaderThrottleFactory throttle_factory;
+
     // Upon NavigationRequest::DidCommitNavigation(), `ukm_source_id` will
     // be set to the PageUkmSourceId of the document that this `BindContext` is
     // associated with. This includes UkmSourceId for prerendered page
@@ -197,15 +210,26 @@ class CONTENT_EXPORT KeepAliveURLLoaderService {
           receiver,
       scoped_refptr<network::SharedURLLoaderFactory>
           subresource_proxying_factory_bundle,
-      scoped_refptr<PolicyContainerHost> policy_container_host);
+      scoped_refptr<PolicyContainerHost> policy_container_host,
+      WebContents* web_contents);
 
   // Called when the `browser_context_` that owns this instance is shutting
   // down.
   void Shutdown();
 
-  // Called when user data is cleared that requires clearing pending retry
-  // loads as well.
-  void ClearKeepAliveURLLoadersAttemptingRetry();
+  // Called when browsing data is cleared to abort matching keepalive loaders.
+  // If `storage_key_matcher` is null, all loaders matching the active/inactive
+  // flags are aborted. `clear_active_loaders` controls aborting loaders with an
+  // active network URLLoader; `clear_inactive_loaders` controls aborting
+  // loaders without an active network URLLoader (e.g., deferred fetchLater
+  // requests and requests waiting to retry).
+  // Returns the `keepalive_token`s of any aborted loaders that had an active
+  // network URLLoader so the caller can confirm cancellation in the network
+  // service.
+  std::vector<base::UnguessableToken> ClearKeepAliveURLLoaders(
+      const StoragePartition::StorageKeyMatcherFunction& storage_key_matcher,
+      bool clear_active_loaders = true,
+      bool clear_inactive_loaders = true);
 
   // Called when a new document with the given NetworkIsolationKey became
   // active, allowing potentially pending retry attempts with the same NIK
@@ -227,10 +251,8 @@ class CONTENT_EXPORT KeepAliveURLLoaderService {
 
  private:
   template <typename Interface,
-            template <typename>
-            class PendingReceiverType,
-            template <typename, typename>
-            class ReceiverSetType>
+            template <typename> class PendingReceiverType,
+            template <typename, typename> class ReceiverSetType>
   class KeepAliveURLLoaderFactoriesBase;
   class KeepAliveURLLoaderFactories;
   class FetchLaterLoaderFactories;

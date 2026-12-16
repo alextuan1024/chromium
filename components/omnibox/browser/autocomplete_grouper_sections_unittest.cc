@@ -1577,7 +1577,6 @@ TEST(AutocompleteGrouperSectionsTest, AndroidWebZpsSection) {
 // Tests the groups, limits, and rules for the Android NTP ZPS + Inspire Me.
 TEST(AutocompleteGrouperSectionsTest, AndroidNTPZpsSection_withInspireMe) {
   auto test = [](ACMatches matches, std::vector<int> expected_relevances) {
-
     PSections sections;
     omnibox::GroupConfigMap group_configs;
     sections.push_back(
@@ -1712,6 +1711,37 @@ TEST(AutocompleteGrouperSectionsTest, AndroidNTPZpsSection_withInspireMe) {
   }
 }
 
+TEST(AutocompleteGrouperSectionsTest, AndroidWidgetZpsSection_miaEnabled) {
+  auto test = [](bool mia_enabled, std::vector<int> expected_relevances) {
+    ACMatches matches = {
+        CreateMatch(107, omnibox::GROUP_MOBILE_SEARCH_READY_OMNIBOX),
+        CreateMatch(106, omnibox::GROUP_MOBILE_CLIPBOARD),
+        CreateMatch(105, omnibox::GROUP_MOBILE_MOST_VISITED),
+        CreateMatch(104, omnibox::GROUP_CROSS_DEVICE_TABS),
+        CreateMatch(103, omnibox::GROUP_VISITED_DOC_RELATED),
+        CreateMatch(102, omnibox::GROUP_PERSONALIZED_ZERO_SUGGEST_WITH_MIA),
+        CreateMatch(101, omnibox::GROUP_PERSONALIZED_ZERO_SUGGEST),
+        CreateMatch(100, omnibox::GROUP_MIA_RECOMMENDATIONS),
+    };
+    PSections sections;
+    omnibox::GroupConfigMap group_configs;
+    sections.push_back(
+        std::make_unique<AndroidWidgetZpsSection>(group_configs, mia_enabled));
+    auto out_matches = Section::GroupMatches(std::move(sections), matches);
+    VerifyMatches(out_matches, expected_relevances);
+  };
+
+  {
+    SCOPED_TRACE("When MIA is enabled, keeps personalized ZPS with MIA.");
+    test(/*mia_enabled=*/true, {107, 106, 105, 104, 102, 101});
+  }
+
+  {
+    SCOPED_TRACE("When MIA is disabled, drops personalized ZPS with MIA.");
+    test(/*mia_enabled=*/false, {107, 106, 105, 104, 101});
+  }
+}
+
 // Tests the groups, limits, and rules for the Android Web ZPS + MV tiles.
 TEST(AutocompleteGrouperSectionsTest, AndroidWebZpsSection_mostVisitedTiles) {
   const ACMatches tail = {
@@ -1827,6 +1857,86 @@ TEST(AutocompleteGrouperSectionsTest, AndroidWebZpsSection_mostVisitedTiles) {
          215, 214, 213, 212, 211, 210, 209, 208, 207, 206,
          // 13 search suggestions.
          105, 104, 103, 102, 101, 10, 9, 8, 7, 6, 5, 4, 3});
+  }
+}
+
+TEST(AutocompleteGrouperSectionsTest, AndroidWebZpsContextualAskBottomSection) {
+  auto test = [](ACMatches matches, size_t contextual_limit,
+                 std::vector<int> expected_relevances) {
+    PSections sections;
+    omnibox::GroupConfigMap group_configs;
+    sections.push_back(
+        std::make_unique<AndroidWebZpsContextualAskBottomSection>(
+            group_configs, contextual_limit));
+    auto out_matches = Section::GroupMatches(std::move(sections), matches);
+    VerifyMatches(out_matches, expected_relevances);
+  };
+
+  const ACMatches input_matches = {
+      CreateMatch(1000, omnibox::GROUP_MOBILE_SEARCH_READY_OMNIBOX),
+      CreateMatch(900, omnibox::GROUP_MOBILE_CLIPBOARD),
+      CreateMatch(800, omnibox::GROUP_MOBILE_MOST_VISITED),
+      CreateMatch(700, omnibox::GROUP_CONTEXTUAL_SEARCH_ACTION),
+      CreateMatch(603, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(602, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(601, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(500, omnibox::GROUP_CROSS_DEVICE_TABS),
+      CreateMatch(400, omnibox::GROUP_VISITED_DOC_RELATED),
+      CreateMatch(300, omnibox::GROUP_PERSONALIZED_ZERO_SUGGEST),
+  };
+
+  {
+    SCOPED_TRACE("Default limit 2 places contextual suggestions above Ask.");
+    test(input_matches, /*contextual_limit=*/2,
+         {1000, 900, 603, 602, 700, 500, 300});
+  }
+
+  {
+    SCOPED_TRACE("Custom limit 3 retains up to 3 contextual suggestions.");
+    test(input_matches, /*contextual_limit=*/3,
+         {1000, 900, 603, 602, 601, 700, 500, 300});
+  }
+
+  {
+    SCOPED_TRACE("Zero limit omits contextual suggestions.");
+    test(input_matches, /*contextual_limit=*/0, {1000, 900, 700, 500, 300});
+  }
+}
+
+TEST(AutocompleteGrouperSectionsTest, AndroidWebZpsContextualAskTopSection) {
+  auto test = [](ACMatches matches, size_t contextual_limit,
+                 std::vector<int> expected_relevances) {
+    PSections sections;
+    omnibox::GroupConfigMap group_configs;
+    sections.push_back(std::make_unique<AndroidWebZpsContextualAskTopSection>(
+        group_configs, contextual_limit));
+    auto out_matches = Section::GroupMatches(std::move(sections), matches);
+    VerifyMatches(out_matches, expected_relevances);
+  };
+
+  const ACMatches input_matches = {
+      CreateMatch(1000, omnibox::GROUP_MOBILE_SEARCH_READY_OMNIBOX),
+      CreateMatch(900, omnibox::GROUP_MOBILE_CLIPBOARD),
+      CreateMatch(800, omnibox::GROUP_MOBILE_MOST_VISITED),
+      CreateMatch(700, omnibox::GROUP_CONTEXTUAL_SEARCH_ACTION),
+      CreateMatch(603, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(602, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(601, omnibox::GROUP_CONTEXTUAL_SEARCH),
+      CreateMatch(500, omnibox::GROUP_CROSS_DEVICE_TABS),
+      CreateMatch(400, omnibox::GROUP_VISITED_DOC_RELATED),
+      CreateMatch(300, omnibox::GROUP_PERSONALIZED_ZERO_SUGGEST),
+  };
+
+  {
+    SCOPED_TRACE("Places Ask shortcut above contextual suggestions (limit 2).");
+    test(input_matches, /*contextual_limit=*/2,
+         {1000, 900, 700, 603, 602, 500, 300});
+  }
+
+  {
+    SCOPED_TRACE("Custom limit 3 retains up to 3 contextual suggestions.");
+    test(input_matches, /*contextual_limit=*/3,
+         {1000, 900, 700, 603, 602, 601, 500, 300});
   }
 }
 
@@ -2522,8 +2632,13 @@ TEST(AutocompleteGrouperSectionsTest,
 
     test(kSearchesOnly, matches,
          {
-             20,                 // Default match is URL
-             10, 9, 8, 7, 6, 5,  // top adaptive group.
+             20,  // Default match is URL
+             10,
+             9,
+             8,
+             7,
+             6,
+             5,  // top adaptive group.
          });
   }
   {

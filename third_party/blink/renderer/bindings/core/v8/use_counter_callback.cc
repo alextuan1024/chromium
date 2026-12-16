@@ -464,7 +464,7 @@ void UseCounterCallback(v8::Isolate* isolate,
       webdx_feature = WebDXFeature::kFloat16array;
       break;
     case v8::Isolate::kWasmBranchHinting:
-      webdx_feature = WebDXFeature::kDRAFT_WasmBranchHinting;
+      webdx_feature = WebDXFeature::kWasmBranchHinting;
       break;
     case v8::Isolate::kExplicitResourceManagement:
       webdx_feature = WebDXFeature::kExplicitResourceManagement;
@@ -528,6 +528,15 @@ void UseCounterCallback(v8::Isolate* isolate,
       break;
     case v8::Isolate::kBigInt:
       blink_feature = WebFeature::kV8BigInt;
+      break;
+    case v8::Isolate::kWasmWideArithmetic:
+      blink_feature = WebFeature::kV8WasmWideArithmetic;
+      break;
+    case v8::Isolate::kIteratorConcat:
+      webdx_feature = WebDXFeature::kIteratorConcat;
+      break;
+    case v8::Isolate::kMathSumPrecise:
+      webdx_feature = WebDXFeature::kMathSumPrecise;
       break;
     default:
       // This can happen if V8 has added counters that this version of Blink

@@ -6,20 +6,21 @@ package org.chromium.content_public.browser.test.util;
 
 import android.view.textclassifier.TextClassifier;
 
-import androidx.annotation.Nullable;
-
-import org.chromium.content_public.browser.ActionModeCallback;
-import org.chromium.content_public.browser.ActionModeCallbackHelper;
-import org.chromium.content_public.browser.SelectionClient;
-import org.chromium.content_public.browser.SelectionPopupController;
+import org.chromium.content_public.browser.selection.ActionModeCallback;
+import org.chromium.content_public.browser.selection.ActionModeCallbackHelper;
 import org.chromium.content_public.browser.selection.SelectionActionMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionClient;
 import org.chromium.content_public.browser.selection.SelectionDropdownMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 
 /**
  * An empty {@link SelectionPopupController} implementation that can be overridden by tests to
  * customize behavior.
  */
 public class TestSelectionPopupController implements SelectionPopupController {
+    private static final SelectionActionMenuDelegate DEFAULT_SELECTION_ACTION_MENU_DELEGATE =
+            new TestSelectionActionMenuDelegate();
+
     public TestSelectionPopupController() {}
 
     @Override
@@ -98,10 +99,10 @@ public class TestSelectionPopupController implements SelectionPopupController {
     public void setDropdownMenuDelegate(SelectionDropdownMenuDelegate dropdownMenuDelegate) {}
 
     @Override
-    public void setSelectionActionMenuDelegate(@Nullable SelectionActionMenuDelegate delegate) {}
+    public void setSelectionActionMenuDelegate(SelectionActionMenuDelegate delegate) {}
 
     @Override
     public SelectionActionMenuDelegate getSelectionActionMenuDelegate() {
-        return null;
+        return DEFAULT_SELECTION_ACTION_MENU_DELEGATE;
     }
 }

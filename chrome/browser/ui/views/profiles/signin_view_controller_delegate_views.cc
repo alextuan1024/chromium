@@ -182,14 +182,11 @@ SigninViewControllerDelegateViews::CreateSigninErrorWebView(
 std::unique_ptr<views::WebView>
 SigninViewControllerDelegateViews::CreateProfileCustomizationWebView(
     BrowserWindowInterface* browser,
-    bool is_local_profile_creation,
-    bool show_profile_switch_iph,
-    bool show_supervised_user_iph) {
-  GURL url = GURL(chrome::kChromeUIProfileCustomizationURL);
-  if (is_local_profile_creation) {
-    url = AppendProfileCustomizationQueryParams(
-        url, ProfileCustomizationStyle::kLocalProfileCreation);
-  }
+    ProfileCustomizationStyle style,
+    bool show_supervised_user_iph,
+    bool show_profile_switch_iph) {
+  GURL url = AppendProfileCustomizationQueryParams(
+      GURL(chrome::kChromeUIProfileCustomizationURL), style);
   std::unique_ptr<views::WebView> web_view = CreateDialogWebView(
       browser, url, ProfileCustomizationUI::kPreferredHeight,
       ProfileCustomizationUI::kPreferredWidth);
@@ -412,8 +409,8 @@ SigninViewControllerDelegateViews::SigninViewControllerDelegateViews(
   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-  // On the local profile creation dialog, cancelling the dialog (for instance
-  // through the VKEY_ESCAPE accelerator) should delete the profile.
+  // On the signed-out profile creation dialog, cancelling the dialog (for
+  // instance through the VKEY_ESCAPE accelerator) should delete the profile.
   if (delete_profile_on_cancel) {
     SetCancelCallback(base::BindOnce(
         &SigninViewControllerDelegateViews::DeleteProfileOnCancel,
@@ -594,15 +591,24 @@ SigninViewControllerDelegate::CreateSigninErrorDelegate(
 SigninViewControllerDelegate*
 SigninViewControllerDelegate::CreateProfileCustomizationDelegate(
     BrowserWindowInterface* browser,
-    bool is_local_profile_creation,
-    bool show_profile_switch_iph,
-    bool show_supervised_user_iph) {
+    ProfileCustomizationStyle style,
+    bool show_supervised_user_iph,
+    bool show_profile_switch_iph) {
+  const bool delete_profile_on_cancel = [style] {
+    switch (style) {
+      case ProfileCustomizationStyle::kSignedOutProfileCreation:
+        // The ephemeral profile being created is deleted on cancel.
+        return true;
+      case ProfileCustomizationStyle::kSignedInProfileCreation:
+      case ProfileCustomizationStyle::kEditProfile:
+        return false;
+    }
+  }();
   return new SigninViewControllerDelegateViews(
       SigninViewControllerDelegateViews::CreateProfileCustomizationWebView(
-          browser, is_local_profile_creation, show_profile_switch_iph,
-          show_supervised_user_iph),
+          browser, style, show_supervised_user_iph, show_profile_switch_iph),
       browser, ui::mojom::ModalType::kWindow, false, false,
-      /*animate_on_resize=*/true, is_local_profile_creation);
+      /*animate_on_resize=*/true, delete_profile_on_cancel);
 }
 
 // static

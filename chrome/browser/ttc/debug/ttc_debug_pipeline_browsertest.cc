@@ -21,12 +21,14 @@
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
 #include "chrome/browser/ttc/debug/ttc_debug_session.h"
 #include "chrome/browser/ttc/debug/ttc_debug_tools_service.h"
+#include "chrome/browser/ttc/debug/ttc_internals_ui.h"
 #include "chrome/browser/ttc/debug/ttc_session_audio_recorder.h"
 #include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/platform_browser_test.h"
 #include "components/optimization_guide/proto/features/streaming/ttc.pb.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/webui_config_map.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "media/base/audio_parameters.h"
@@ -68,7 +70,7 @@ class TtcDebugPipelineBrowserTest : public AppBrowserTestBase {
                        const std::string& name,
                        const std::string& arguments_json) {
     optimization_guide::proto::TtcServerFrame frame;
-    auto* tool_call = frame.mutable_tool_call();
+    auto* tool_call = frame.mutable_tool_call_batch()->add_tool_calls();
     tool_call->set_call_id(call_id);
     tool_call->set_name(name);
     tool_call->set_arguments_json(arguments_json);
@@ -100,7 +102,7 @@ class TtcDebugPipelineBrowserTest : public AppBrowserTestBase {
   [[nodiscard]] static bool WaitForToolFinished(TtcDebugSession& session) {
     return base::test::RunUntil([&] {
       return session.tool_calls().size() == 1u &&
-             session.tool_calls()[0].finished_ms.has_value();
+             session.tool_calls()[0].finished_time.has_value();
     });
   }
 
@@ -155,7 +157,7 @@ IN_PROC_BROWSER_TEST_F(TtcDebugPipelineBrowserTest, TracesToolCallToItsEffect) {
 
   ASSERT_TRUE(base::test::RunUntil([&] {
     return session->tool_calls().size() == 1u &&
-           session->tool_calls()[0].response_sent_ms.has_value() &&
+           session->tool_calls()[0].response_sent_time.has_value() &&
            session->tool_calls()[0].effect !=
                TtcDebugSession::ToolEffect::kChecking;
   }));
@@ -199,7 +201,7 @@ IN_PROC_BROWSER_TEST_F(TtcDebugPipelineBrowserTest,
   RespondToolCall("call-1", "navigate", "{not json");
   ASSERT_TRUE(base::test::RunUntil([&] {
     return session->tool_calls().size() == 1u &&
-           session->tool_calls()[0].response_sent_ms.has_value();
+           session->tool_calls()[0].response_sent_time.has_value();
   }));
   const TtcDebugSession::ToolCall& tool_call = session->tool_calls()[0];
   EXPECT_EQ(tool_call.call_id, "call-1");
@@ -239,14 +241,11 @@ IN_PROC_BROWSER_TEST_P(TtcDebugPipelineBrowserLevelToolTest,
       tabs::TabInterface::GetFromContents(web_contents());
   TabListInterface* tab_list =
       TabListInterface::From(matching_tab->GetBrowserWindowInterface());
-  // Opened in the background and then activated, as in
-  // ToolControllerBrowserTest.
   tabs::TabInterface* other_tab = tab_list->OpenTab(
       embedded_test_server()->GetURL("example.com", "/title1.html"),
-      /*index=*/-1, /*foreground=*/false);
+      /*index=*/-1, /*foreground=*/true);
   ASSERT_TRUE(other_tab);
   ASSERT_TRUE(content::WaitForLoadStop(other_tab->GetContents()));
-  tab_list->ActivateTab(other_tab->GetHandle());
   ASSERT_TRUE(
       base::test::RunUntil([other_tab] { return other_tab->IsActivated(); }));
 
@@ -262,7 +261,7 @@ IN_PROC_BROWSER_TEST_P(TtcDebugPipelineBrowserLevelToolTest,
   EXPECT_EQ(tool_call.status, TtcDebugSession::ToolStatus::kOk)
       << tool_call.result_code << ": " << tool_call.result_message;
   EXPECT_EQ(tool_call.result_code, "kOk");
-  EXPECT_TRUE(tool_call.dispatched_ms.has_value());
+  EXPECT_TRUE(tool_call.dispatched_time.has_value());
   EXPECT_FALSE(tool_call.target_before.has_value());
   EXPECT_EQ(tool_call.effect, TtcDebugSession::ToolEffect::kNotChecked);
   EXPECT_FALSE(FindOpenIssue(*session, "tool_background_target:1"));
@@ -302,8 +301,8 @@ IN_PROC_BROWSER_TEST_F(TtcDebugPipelineFlagOffBrowserTest, NothingRecorded) {
   EXPECT_FALSE(TtcDebugToolsService::Get(profile()));
 }
 
-// The debug tools need TTC itself: with only the debug tools flag on, the
-// service doesn't exist.
+// The debug tools need TTC itself: with only the debug tools flag on, neither
+// the service nor chrome://ttc-internals exist.
 class TtcDebugPipelineTtcOffBrowserTest : public PlatformBrowserTest {
  public:
   TtcDebugPipelineTtcOffBrowserTest() {
@@ -317,6 +316,10 @@ class TtcDebugPipelineTtcOffBrowserTest : public PlatformBrowserTest {
 IN_PROC_BROWSER_TEST_F(TtcDebugPipelineTtcOffBrowserTest, NoDebugTools) {
   Profile* profile = chrome_test_utils::GetProfile(this);
   EXPECT_FALSE(TtcDebugToolsService::Get(profile));
+  // The registered config, rather than a new one: an internal WebUI config
+  // unregisters its host when it's destroyed.
+  EXPECT_FALSE(content::WebUIConfigMap::GetInstance().GetConfig(
+      profile, GURL(kTtcInternalsURL)));
 }
 
 }  // namespace

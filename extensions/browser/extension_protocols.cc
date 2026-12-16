@@ -23,9 +23,9 @@
 #include "base/files/file_util.h"
 #include "base/format_macros.h"
 #include "base/functional/bind.h"
-#include "base/hash/sha1.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted_memory.h"
 #include "base/memory/self_deleting.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/field_trial.h"
@@ -57,6 +57,7 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/common/child_process_id.h"
 #include "content/public/common/content_features.h"
+#include "crypto/obsolete/sha1.h"
 #include "extensions/browser/component_extension_resource_manager.h"
 #include "extensions/browser/content_verifier/content_verifier.h"
 #include "extensions/browser/content_verifier/content_verify_job.h"
@@ -499,11 +500,9 @@ void AddCacheHeaders(net::HttpResponseHeaders& headers,
 
   // Hash the time and make an etag to avoid exposing the exact
   // user installation time of the extension.
-  std::string hash =
-      base::StringPrintf("%" PRId64, last_modified_time.ToInternalValue());
-  hash = base::SHA1HashString(hash);
-  headers.SetHeader(
-      "ETag", base::StringPrintf(R"("%s")", base::Base64Encode(hash).c_str()));
+  std::string hash = Sha1AsBase64ForExtensionProtocolEtag(
+      base::StringPrintf("%" PRId64, last_modified_time.ToInternalValue()));
+  headers.SetHeader("ETag", base::StringPrintf(R"("%s")", hash.c_str()));
 
   // Also force revalidation.
   headers.SetHeader("cache-control", "no-cache");
@@ -611,6 +610,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
       const network::ResourceRequest& request,
       bool is_web_view_request,
       content::ChildProcessId render_process_id,
+      bool is_pdf_process,
       content::BrowserContext* browser_context,
       const std::optional<url::Origin>& initiator_origin) {
     DCHECK(browser_context);
@@ -619,7 +619,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
     // the URLLoader or the URLLoaderClient connection gets dropped).
     auto* url_loader = new ExtensionURLLoader(
         std::move(loader), std::move(client), request, is_web_view_request,
-        render_process_id, browser_context, initiator_origin);
+        render_process_id, is_pdf_process, browser_context, initiator_origin);
     url_loader->Start();
   }
 
@@ -651,12 +651,14 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
       const network::ResourceRequest& request,
       bool is_web_view_request,
       content::ChildProcessId render_process_id,
+      bool is_pdf_process,
       content::BrowserContext* browser_context,
       const std::optional<url::Origin>& initiator_origin)
       : request_(request),
         browser_context_(browser_context),
         is_web_view_request_(is_web_view_request),
-        render_process_id_(render_process_id) {
+        render_process_id_(render_process_id),
+        is_pdf_process_(is_pdf_process) {
     if (base::FeatureList::IsEnabled(
             features::kEnforceDedicatedWorkerSameOriginCheck)) {
       if (initiator_origin && initiator_origin->scheme() == kExtensionScheme) {
@@ -694,6 +696,15 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
     // destruction and stop the execution of in-flight calls.
     if (!browser_context_) {
       CompleteRequestAndDeleteThis(net::ERR_FAILED);
+      return;
+    }
+
+    // Fail closed if a dedicated PDF content process has already entered
+    // teardown (`UnregisterHost()`), so `util::IsPdfProcess()` cannot fail
+    // open while `ChildProcessSecurityPolicy` still retains its lock.
+    if (is_pdf_process_ &&
+        !content::RenderProcessHost::FromID(render_process_id_)) {
+      CompleteRequestAndDeleteThis(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }
 
@@ -966,6 +977,10 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
         head->charset = "utf-8";
         head->headers->SetHeader("Content-Type",
                                  "text/javascript; charset=utf-8");
+        // Dynamic resources reflect live BrowserContext state, so prevent
+        // Blink's MemoryCache from reusing stale loadTimeData across documents
+        // in the extension renderer process.
+        head->headers->SetHeader("Cache-Control", "no-cache");
         WriteData(std::move(head), base::as_byte_span(contents));
       }
       return;
@@ -1068,6 +1083,7 @@ class ExtensionURLLoader : public network::mojom::URLLoader {
   // avoid holding on to stale pointers if we get requests past the lifetime of
   // the objects.
   const content::ChildProcessId render_process_id_;
+  const bool is_pdf_process_;
 
   // Tracker for favicon callback.
   std::unique_ptr<base::CancelableTaskTracker> tracker_;
@@ -1131,6 +1147,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
         browser_context_(browser_context),
         is_web_view_request_(is_web_view_request),
         render_process_id_(render_process_id),
+        is_pdf_process_(util::IsPdfProcess(render_process_id)),
         initiator_origin_(std::move(initiator_origin)) {
     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
@@ -1163,9 +1180,10 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
       override {
     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
     DCHECK_EQ(kExtensionScheme, request.url.GetScheme());
-    ExtensionURLLoader::CreateAndStart(
-        std::move(loader), std::move(client), request, is_web_view_request_,
-        render_process_id_, browser_context_, initiator_origin_);
+    ExtensionURLLoader::CreateAndStart(std::move(loader), std::move(client),
+                                       request, is_web_view_request_,
+                                       render_process_id_, is_pdf_process_,
+                                       browser_context_, initiator_origin_);
   }
 
   void OnBrowserContextDestroyed() {
@@ -1181,6 +1199,7 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
   // avoid holding on to stale pointers if we get requests past the lifetime of
   // the objects.
   const content::ChildProcessId render_process_id_;
+  const bool is_pdf_process_;
 
   const std::optional<url::Origin> initiator_origin_;
 
@@ -1188,6 +1207,10 @@ class ExtensionURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
 };
 
 }  // namespace
+
+std::string Sha1AsBase64ForExtensionProtocolEtag(std::string_view data) {
+  return base::Base64Encode(crypto::obsolete::Sha1::Hash(data));
+}
 
 void SetExtensionProtocolTestHandler(ExtensionProtocolTestHandler* handler) {
   g_test_handler = handler;

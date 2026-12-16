@@ -14,9 +14,11 @@
 #include "base/callback_list.h"
 #include "base/cancelable_callback.h"
 #include "base/functional/callback_forward.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list_types.h"
 #include "base/scoped_observation.h"
+#include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/enterprise/signin/managed_profile_creation_controller.h"
 #include "chrome/browser/enterprise/signin/managed_profile_creator.h"
@@ -32,6 +34,10 @@ class Profile;
 class ProfileAttributesEntry;
 class ProfileBrowserCollection;
 class SigninPolicyFetchTracker;
+
+namespace base {
+class TickClock;
+}  // namespace base
 
 namespace signin {
 class IdentityManager;
@@ -50,7 +56,22 @@ class ProfileManagementDisclaimerService
       public signin::IdentityManager::Observer,
       public BrowserCollectionObserver {
  public:
-  explicit ProfileManagementDisclaimerService(Profile* profile);
+  // The delay between policy registration retry.
+  static constexpr base::TimeDelta kPolicyRegistrationRetryDelay =
+      base::Hours(8);
+
+  // After a management status fetch fails, automatic attempts for the same
+  // account wait this long before asking the server again. Explicit requests
+  // through `EnsureManagedProfileForAccount()` are not delayed.
+  static constexpr base::TimeDelta kManagementStatusFetchRetryDelay =
+      base::Minutes(5);
+
+  // `tick_clock` is used for `kManagementStatusFetchRetryDelay`. If null,
+  // `base::DefaultTickClock::GetInstance()` is used. Otherwise, `tick_clock`
+  // must outlive this service.
+  explicit ProfileManagementDisclaimerService(
+      Profile* profile,
+      const base::TickClock* tick_clock = nullptr);
   ~ProfileManagementDisclaimerService() override;
 
   ProfileManagementDisclaimerService(
@@ -198,6 +219,11 @@ class ProfileManagementDisclaimerService
   void OnProfileSeparationPoliciesFetched(
       policy::ProfileSeparationPolicies profile_separation_policies);
 
+  // Returns whether an automatic attempt for `account_id` must wait because a
+  // management status fetch for it failed less than
+  // `kManagementStatusFetchRetryDelay` ago.
+  bool ShouldDelayManagementStatusFetch(const CoreAccountId& account_id) const;
+
   // Called when the user cloud management status and profile separation
   // policies are fetched from the Device Management server. `state_weak_ptr`
   // and `account_id` are bound into the callback to guarantee concurrency
@@ -250,6 +276,12 @@ class ProfileManagementDisclaimerService
 
   std::map<CoreAccountId, std::unique_ptr<SigninPolicyFetchTracker>>
       policy_fetch_tracker_by_account_id_;
+
+  const raw_ref<const base::TickClock> tick_clock_;
+
+  // When the last management status fetch failed, for each account whose last
+  // fetch failed. Kept in memory only, so a restart asks the server again.
+  std::map<CoreAccountId, base::TimeTicks> last_failed_management_status_fetch_;
 
   base::ScopedObservation<signin::IdentityManager,
                           signin::IdentityManager::Observer>

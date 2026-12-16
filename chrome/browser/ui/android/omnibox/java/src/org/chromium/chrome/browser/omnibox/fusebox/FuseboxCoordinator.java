@@ -20,6 +20,7 @@ import androidx.annotation.VisibleForTesting;
 import androidx.constraintlayout.widget.ConstraintLayout;
 
 import org.chromium.base.Callback;
+import org.chromium.base.CallbackController;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
@@ -39,6 +40,8 @@ import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.CurrentTabPlacement;
 import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.FuseboxLayoutMode;
 import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.FuseboxState;
 import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.PopupState;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AiModeActivationSource;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxProperties.AnchoringMode;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
@@ -46,12 +49,12 @@ import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.components.browser_ui.widget.scrim.ScrimManager;
 import org.chromium.components.browser_ui.widget.scrim.ScrimManager.ScrimClient;
-import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
 import org.chromium.components.omnibox.AutocompleteInput;
 import org.chromium.components.omnibox.AutocompleteInput.AutocompleteState;
 import org.chromium.components.omnibox.AutocompleteInput.DisplayState;
 import org.chromium.components.omnibox.OmniboxCapabilities;
 import org.chromium.components.omnibox.OmniboxFeatures;
+import org.chromium.components.omnibox.PageClassificationUtils;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.search_engines.TemplateUrlService.TemplateUrlServiceObserver;
 import org.chromium.ui.AsyncLayoutInflater;
@@ -63,23 +66,17 @@ import org.chromium.ui.widget.AnchoredPopupWindow.HorizontalOrientation;
 import org.chromium.ui.widget.RectProvider;
 import org.chromium.ui.widget.ViewRectProvider;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Coordinator for the Fusebox component. */
 @NullMarked
 public class FuseboxCoordinator implements TemplateUrlServiceObserver {
 
-    private @Nullable FuseboxViewHolder mViewHolder;
-    private @Nullable PropertyModel mModel;
     private final Activity mActivity;
     private final WindowAndroid mWindowAndroid;
     private final ConstraintLayout mParent;
     private final MonotonicObservableSupplier<TabModelSelector> mTabModelSelectorSupplier;
-    private @Nullable AutocompleteInput mInput;
-    private boolean mDefaultSearchEngineIsGoogle = true;
-    private boolean mDeferredInitialized;
-    private @Nullable FuseboxSessionState mPendingSession;
-    private TemplateUrlService mTemplateUrlService;
     private final SettableNonNullObservableSupplier<@FuseboxState Integer> mFuseboxStateSupplier =
             ObservableSuppliers.createNonNull(FuseboxState.DISABLED);
     private final SettableNonNullObservableSupplier<@FuseboxLayoutMode Integer>
@@ -90,24 +87,33 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
     private final SettableNonNullObservableSupplier<Boolean> mHasAttachmentsSupplier =
             ObservableSuppliers.createNonNull(/* initialValue= */ false);
     private final SnackbarManager mSnackbarManager;
+    private final Supplier<@Nullable View> mScrimAnchorViewSupplier;
+    private final Supplier<@Nullable View> mNtpSearchBoxViewSupplier;
+    private final ScrimManager mScrimManager;
+    private final BackPressManager mBackPressManager;
+    private final boolean mIsForcedPhoneStyleOmnibox;
+    private final OmniboxResourceProvider mResourceProvider;
+    private final CallbackController mCallbackController = new CallbackController();
+
+    private @Nullable FuseboxViewHolder mViewHolder;
+    private @Nullable PropertyModel mModel;
+    private @Nullable AutocompleteInput mInput;
+    private boolean mDefaultSearchEngineIsGoogle = true;
+    private boolean mDeferredInitialized;
+    private @Nullable FuseboxSessionState mPendingSession;
+    private TemplateUrlService mTemplateUrlService;
     private @Nullable ViewportRectProvider mViewportRectProvider;
     private @Nullable FuseboxMetrics mMetrics;
     private @Nullable FuseboxAttachmentModelList mModelList;
     private @Nullable ViewRectProvider mFloatingViewRectProvider;
     private @Nullable BottomSheetRectProvider mBottomSheetRectProvider;
-    private final Supplier<@Nullable View> mScrimAnchorViewSupplier;
-    private final Supplier<@Nullable View> mNtpSearchBoxViewSupplier;
-    private final ScrimManager mScrimManager;
-    private final BackPressManager mBackPressManager;
-
     // Mediator is scoped to a particular profile. Can reuse as long as the profile does not change.
     private @Nullable FuseboxMediator mMediator;
     private @Nullable NonNullObservableSupplier<Boolean> mUrlTextWrappingSupplier;
+    private @Nullable BooleanSupplier mIsFuseboxGuidedTourModeActiveSupplier;
     private @Nullable @BrandedColorScheme Integer mLastBrandedColorScheme;
     private boolean mDestroyed;
     private @Nullable Callback<Boolean> mOnInteractionCompletedCallback;
-    private final boolean mIsForcedPhoneStyleOmnibox;
-    private final OmniboxResourceProvider mResourceProvider;
 
     /**
      * Creates a new instance of {@link FuseboxCoordinator}.
@@ -157,7 +163,8 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
             return;
         }
 
-        templateUrlServiceSupplier.onAvailable(this::onTemplateUrlServiceAvailable);
+        templateUrlServiceSupplier.onAvailable(
+                mCallbackController.makeCancelable(this::onTemplateUrlServiceAvailable));
     }
 
     private void ensureDeferredInitialized() {
@@ -205,18 +212,19 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
             // shift down slightly. This gives better behavior on small screens.
             mFloatingViewRectProvider = createToolbarViewRectProvider(mParent);
         }
-        mBottomSheetRectProvider = new BottomSheetRectProvider(mActivity, mParent);
+        View rootView = mParent.getRootView();
+        mBottomSheetRectProvider = new BottomSheetRectProvider(rootView);
 
         DynamicRectProvider dynamicRectProvider =
                 new DynamicRectProvider(
                         this::resolveFloatingRectProvider, mBottomSheetRectProvider);
         mViewportRectProvider =
-                new ViewportRectProvider(mActivity, mWindowAndroid.getInsetObserver(), mParent);
+                new ViewportRectProvider(rootView, mWindowAndroid.getInsetObserver());
 
         var popupWindowBuilder =
                 new AnchoredPopupWindow.Builder(
                                 mActivity,
-                                mParent.getRootView(),
+                                rootView,
                                 mResourceProvider.getPopupBackgroundDrawable(),
                                 () -> popupView,
                                 dynamicRectProvider)
@@ -278,7 +286,8 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
                         mBackPressManager,
                         assertNonNull(mOnInteractionCompletedCallback),
                         mHasAttachmentsSupplier,
-                        assertNonNull(mUrlTextWrappingSupplier));
+                        assertNonNull(mUrlTextWrappingSupplier),
+                        assertNonNull(mIsFuseboxGuidedTourModeActiveSupplier));
         if (mLastBrandedColorScheme != null) {
             mMediator.updateVisualsForState(mLastBrandedColorScheme);
         }
@@ -318,6 +327,9 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
     }
 
     public void destroy() {
+        if (!mDestroyed) {
+            mCallbackController.destroy();
+        }
         mDestroyed = true;
         endInput();
         if (mMediator != null) {
@@ -365,20 +377,11 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
         // Additionally these values may change at runtime, e.g. if the user starts Chrome on phone
         // and moves to Android Auto.
         boolean isSupportedDeviceType = OmniboxCapabilities.isFuseboxSupportedDeviceType();
+        boolean isOneStepAimAccessEnabled = ChromeFeatureList.sOneStepAimAccess.isEnabled();
         boolean isSupportedPageClass =
-                switch (session.getAutocompleteInput().getRawPageClassification()) {
-                    // LINT.IfChange(FuseboxSupportedPageClassifications)
-                    case PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
-                            PageClassification.SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT,
-                            PageClassification.BLANK,
-                            PageClassification.HOME_PAGE,
-                            PageClassification.OTHER ->
-                            true;
-                    case PageClassification.ANDROID_SHORTCUTS_WIDGET ->
-                            ChromeFeatureList.sOneStepAimAccess.isEnabled();
-                    // LINT.ThenChange(/components/omnibox/browser/android/java/src/org/chromium/components/omnibox/AutocompleteInput.java:FuseboxSupportedPageClassifications)
-                    default -> false;
-                };
+                PageClassificationUtils.isFuseboxSupportedPageClassification(
+                        session.getAutocompleteInput().getRawPageClassification(),
+                        isOneStepAimAccessEnabled);
 
         // Terminate any current input to re-set session and re-install observers.
         // This should ideally be an assert ensuring that we don't begin a new input while the old
@@ -504,6 +507,20 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
         mUrlTextWrappingSupplier = supplier;
     }
 
+    /**
+     * Sets the supplier indicating whether fusebox guided tour mode is active.
+     *
+     * <p>Set post-construction because the guided tour controller depends on {@link
+     * #getPopupStateSupplier()} and is constructed after {@link FuseboxCoordinator}. {@link
+     * FuseboxMediator} is created lazily after this setter has been called, allowing the supplier
+     * to be passed directly into the mediator's constructor.
+     *
+     * @param supplier Supplies whether fusebox guided tour mode is active.
+     */
+    public void setIsFuseboxGuidedTourModeActiveSupplier(BooleanSupplier supplier) {
+        mIsFuseboxGuidedTourModeActiveSupplier = supplier;
+    }
+
     public void notifyOmniboxSessionEnded(boolean userDidNavigate) {
         // Skip cases where session should not be recorded (e.g. unsupported page class).
         if (mInput == null || mMetrics == null) return;
@@ -511,11 +528,9 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
                 userDidNavigate,
                 mInput.getRawPageClassification(),
                 mInput.getRequestType(),
+                mInput.getToolMode(),
                 mInput.getModelMode(),
                 mModelList);
-        if (userDidNavigate && mMediator != null) {
-            mMediator.onUserNavigated();
-        }
     }
 
     /** Resets the current input session back to search mode. */
@@ -530,6 +545,19 @@ public class FuseboxCoordinator implements TemplateUrlServiceObserver {
         if (mMediator != null) {
             mMediator.onPlusButtonClicked();
         }
+    }
+
+    /**
+     * Attaches the current active tab to the current Fusebox session and activates AI Mode.
+     *
+     * @param attachmentSource The attachment source to attribute the tab attachment to.
+     * @param activationSource The activation source to attribute AI Mode activation to.
+     * @return Whether the current tab is attached to the active session.
+     */
+    public boolean attachCurrentTab(
+            @FuseboxAttachmentButtonType int attachmentSource,
+            @AiModeActivationSource int activationSource) {
+        return mMediator != null && mMediator.attachCurrentTab(attachmentSource, activationSource);
     }
 
     /**

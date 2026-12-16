@@ -8,44 +8,56 @@
 
 #include "base/check.h"
 #include "base/check_op.h"
-#include "base/functional/bind.h"
 #include "base/i18n/rtl.h"
+#include "base/numerics/safe_conversions.h"
+#include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_flags.h"
-#include "cc/paint/paint_shader.h"
+#include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/layout_constants.h"
 #include "chrome/browser/ui/tabs/tab_style.h"
-#include "chrome/browser/ui/views/frame/themed_background.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
-#include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
 #include "ui/gfx/canvas.h"
-#include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/scoped_canvas.h"
 #include "ui/views/border.h"
 #include "ui/views/controls/scroll_view.h"
-#include "ui/views/widget/widget.h"
+
+namespace {
+
+struct ShadowLayer {
+  float offset_y;
+  float blur;
+  SkAlpha alpha;
+};
+
+constexpr ShadowLayer kShadowLayers[] = {
+    // Ambient shadow.
+    {.offset_y = 6.0f, .blur = 10.0f, .alpha = 0x26},
+    // Key shadow.
+    {.offset_y = 2.0f, .blur = 3.0f, .alpha = 0x4D},
+};
+
+}  // namespace
 
 // static
-int HorizontalTabStripOverflowIndicatorView::GetMaxOpaqueThickness() {
+int HorizontalTabStripOverflowIndicatorView::GetMaxOverlap() {
   return std::max(TabStyle::Get()->GetBottomExtensionWidth(),
                   TabStyle::Get()->GetTabOverlap());
 }
 
 // static
 int HorizontalTabStripOverflowIndicatorView::GetMaxTotalThickness() {
-  return GetMaxOpaqueThickness() + kShadowThickness;
+  return GetMaxOverlap() + kShadowThickness;
 }
 
 HorizontalTabStripOverflowIndicatorView::
     HorizontalTabStripOverflowIndicatorView(
-        views::OverflowIndicatorAlignment side,
-        BrowserView* browser_view)
-    : side_(side), browser_view_(browser_view) {
+        views::OverflowIndicatorAlignment side)
+    : side_(side) {
   CHECK(side_ == views::OverflowIndicatorAlignment::kLeft ||
         side_ == views::OverflowIndicatorAlignment::kRight);
-  CHECK(browser_view_);
   SetCanProcessEventsWithinSubtree(false);
   // The tabstrip overlaps the toolbar below it. Inset the bottom of the
   // indicator by the toolbar overlap so the shadow gradient does not extend
@@ -57,26 +69,14 @@ HorizontalTabStripOverflowIndicatorView::
 HorizontalTabStripOverflowIndicatorView::
     ~HorizontalTabStripOverflowIndicatorView() = default;
 
-void HorizontalTabStripOverflowIndicatorView::SetOpaqueThickness(
-    int opaque_thickness) {
-  CHECK_GE(opaque_thickness, 0);
-  CHECK_LE(opaque_thickness, GetMaxOpaqueThickness());
-  if (opaque_thickness_ == opaque_thickness) {
+void HorizontalTabStripOverflowIndicatorView::SetOverlap(int overlap) {
+  CHECK_GE(overlap, 0);
+  CHECK_LE(overlap, GetMaxOverlap());
+  if (overlap_ == overlap) {
     return;
   }
-  opaque_thickness_ = opaque_thickness;
+  overlap_ = overlap;
   SchedulePaint();
-}
-
-void HorizontalTabStripOverflowIndicatorView::AddedToWidget() {
-  paint_as_active_subscription_ =
-      GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
-          &HorizontalTabStripOverflowIndicatorView::SchedulePaint,
-          base::Unretained(this)));
-}
-
-void HorizontalTabStripOverflowIndicatorView::RemovedFromWidget() {
-  paint_as_active_subscription_ = {};
 }
 
 void HorizontalTabStripOverflowIndicatorView::OnPaint(gfx::Canvas* canvas) {
@@ -88,57 +88,52 @@ void HorizontalTabStripOverflowIndicatorView::OnPaint(gfx::Canvas* canvas) {
   const ui::ColorProvider* color_provider = GetColorProvider();
   const bool is_left = (side_ == views::OverflowIndicatorAlignment::kLeft) !=
                        base::i18n::IsRTL();
-  const int opaque_width = std::min(opaque_thickness_, contents_bounds.width());
-  if (opaque_width > 0) {
-    const gfx::Rect opaque_bounds(
-        is_left ? contents_bounds.x() : contents_bounds.right() - opaque_width,
-        contents_bounds.y(), opaque_width, contents_bounds.height());
-    gfx::ScopedCanvas scoped_canvas(canvas);
-    canvas->ClipRect(opaque_bounds);
-    ThemedBackground::PaintBackground(
-        canvas, this, browser_view_,
-        ThemedBackground::ThemeChoice::kFrameTheme);
-  }
-
+  const int inset_width = std::min(overlap_, contents_bounds.width());
   const int shadow_width =
-      std::min(kShadowThickness, contents_bounds.width() - opaque_width);
+      std::min(kShadowThickness, contents_bounds.width() - inset_width);
   if (shadow_width <= 0) {
     return;
   }
   const gfx::Rect shadow_bounds(
-      is_left ? contents_bounds.x() + opaque_width
-              : contents_bounds.right() - opaque_width - shadow_width,
+      is_left ? contents_bounds.x() + inset_width
+              : contents_bounds.right() - inset_width - shadow_width,
       contents_bounds.y(), shadow_width, contents_bounds.height());
 
+  // Cast Elevation 4 key and ambient drop shadows inward across
+  // `shadow_bounds`. Shifting the rect downward by each shadow's Y offset fades
+  // the shadow out at the top of the tabstrip.
   const SkColor base_color =
-      color_provider ? color_provider->GetColor(ui::kColorShadowBase)
-                     : SK_ColorBLACK;
+      color_provider
+          ? color_provider->GetColor(kColorTabstripScrollContainerShadow)
+          : SK_ColorBLACK;
 
-  const SkPoint points[2] = {
-      SkPoint::Make(is_left ? shadow_bounds.x() : shadow_bounds.right(),
-                    shadow_bounds.y()),
-      SkPoint::Make(is_left ? shadow_bounds.right() : shadow_bounds.x(),
-                    shadow_bounds.y()),
-  };
+  const int shadow_padding = base::ClampCeil(
+      std::ranges::max(kShadowLayers, {}, &ShadowLayer::blur).blur * 1.5f);
 
-  // Draw a horizontal drop shadow gradient matching standard elevation shadow
-  // alpha parameters: key shadow (0x3d / ~24% opacity) and ambient shadow
-  // (0x1f / ~12% opacity).
-  const SkColor key_color = SkColorSetA(base_color, 0x3d);
-  const SkColor ambient_color = SkColorSetA(base_color, 0x1f);
-  const SkColor combined_color =
-      color_utils::GetResultingPaintColor(key_color, ambient_color);
+  // The rect that casts the shadow starts 2dp above the top of the tabs
+  // (`kTabStripPadding - 2`) so the shadows fade out cleanly near the top of
+  // the tabstrip, and is padded by the blur extent (3 * sigma) on its outer and
+  // bottom edges so only the clipped edge and top edge cast falloff into
+  // `shadow_bounds`.
+  const int top_padding =
+      std::max(0, GetLayoutConstant(LayoutConstant::kTabStripPadding) - 2);
+  const gfx::Rect shadow_caster_bounds(
+      is_left ? shadow_bounds.x() - shadow_padding : shadow_bounds.right(),
+      shadow_bounds.y() + top_padding, shadow_padding,
+      std::max(0, shadow_bounds.height() - top_padding) + shadow_padding);
 
-  const SkColor4f colors[3] = {
-      SkColor4f::FromColor(combined_color),
-      SkColor4f::FromColor(ambient_color),
-      SkColor4f::FromColor(SkColorSetA(base_color, SK_AlphaTRANSPARENT)),
-  };
+  gfx::ScopedCanvas scoped_canvas(canvas);
+  canvas->ClipRect(shadow_bounds);
 
   cc::PaintFlags flags;
-  flags.setShader(cc::PaintShader::MakeLinearGradient(
-      points, colors, /*pos=*/nullptr, 3, SkTileMode::kClamp));
-  canvas->DrawRect(shadow_bounds, flags);
+  for (const auto& shadow_layer : kShadowLayers) {
+    flags.setImageFilter(sk_make_sp<cc::DropShadowPaintFilter>(
+        /*dx=*/0.0f, shadow_layer.offset_y, shadow_layer.blur / 2.0f,
+        shadow_layer.blur / 2.0f,
+        SkColor4f::FromColor(SkColorSetA(base_color, shadow_layer.alpha)),
+        cc::DropShadowPaintFilter::ShadowMode::kDrawShadowOnly, nullptr));
+    canvas->DrawRect(shadow_caster_bounds, flags);
+  }
 }
 
 void HorizontalTabStripOverflowIndicatorView::OnThemeChanged() {

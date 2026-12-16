@@ -61,7 +61,7 @@ PageImpl::PageImpl(RenderFrameHostImpl& rfh, PageDelegate& delegate)
     : main_document_(rfh), delegate_(delegate) {
 
 #if BUILDFLAG(IS_ANDROID)
-  page_proxy_ = std::make_unique<PageProxy>(this);
+  page_proxy_ = std::make_unique<PageProxy>(*this);
 #endif
 }
 
@@ -346,6 +346,15 @@ void PageImpl::UpdateBrowserControlsState(
 
   GetMainDocument().GetRenderWidgetHost()->UpdateBrowserControlsState(
       constraints, current, animate, offset_tag_modifications);
+}
+
+void PageImpl::StartBrowserControlsAnimation(
+    const cc::BrowserControlsAnimationParams& params) {
+  if (!GetMainDocument().IsRenderFrameLive()) {
+    return;
+  }
+  GetMainDocument().GetRenderWidgetHost()->StartBrowserControlsAnimation(
+      params);
 }
 
 float PageImpl::GetPageScaleFactor() const {

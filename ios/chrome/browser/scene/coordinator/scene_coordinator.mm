@@ -4,10 +4,12 @@
 
 #import "ios/chrome/browser/scene/coordinator/scene_coordinator.h"
 
+#import <cstdint>
 #import <string>
 #import <utility>
 
 #import "base/cancelable_callback.h"
+#import "base/check.h"
 #import "base/functional/callback_helpers.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/histogram_macros.h"
@@ -46,12 +48,12 @@
 #import "ios/chrome/browser/cobrowse/coordinator/assistant_aim_coordinator.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_browser_agent.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_context.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/default_browser/model/utils.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/first_run/coordinator/first_run_coordinator.h"
 #import "ios/chrome/browser/first_run/coordinator/first_run_screen_provider.h"
 #import "ios/chrome/browser/first_run/guided_tour/coordinator/guided_tour_coordinator.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/history/ui_bundled/history_coordinator_factory.h"
 #import "ios/chrome/browser/incognito_interstitial/ui_bundled/incognito_interstitial_coordinator.h"
 #import "ios/chrome/browser/incognito_interstitial/ui_bundled/incognito_interstitial_coordinator_delegate.h"
@@ -62,8 +64,6 @@
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_web_modal_coordinator.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/coordinator/gemini_first_run_coordinator.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_browser_agent.h"
-#import "ios/chrome/browser/intelligence/bwg/model/gemini_service.h"
-#import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_availability.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
@@ -76,11 +76,12 @@
 #import "ios/chrome/browser/passwords/bottom_sheet/coordinator/remote_actor_credential_bottom_sheet_coordinator.h"
 #import "ios/chrome/browser/passwords/model/remote_actor/proto/remote_actor_password_upload_request.pb.h"
 #import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_callback_util.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_metrics.h"
 #import "ios/chrome/browser/policy/model/policy_util.h"
 #import "ios/chrome/browser/safari_data_import/coordinator/safari_data_import_main_coordinator.h"
 #import "ios/chrome/browser/safari_data_import/model/features.h"
 #import "ios/chrome/browser/safari_data_import/public/safari_data_import_entry_point.h"
-#import "ios/chrome/browser/scene/coordinator/scene_mediator.h"
+#import "ios/chrome/browser/safari_data_import/public/safari_data_import_ui_handler.h"
 #import "ios/chrome/browser/scene/coordinator/signin_modal_host.h"
 #import "ios/chrome/browser/scene/coordinator/signin_modal_host_delegate.h"
 #import "ios/chrome/browser/scene/ui/scene_view_controller.h"
@@ -102,7 +103,6 @@
 #import "ios/chrome/browser/shared/model/profile/profile_ios_util.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
-#import "ios/chrome/browser/shared/public/commands/app_bar_commands.h"
 #import "ios/chrome/browser/shared/public/commands/bookmarks_commands.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
@@ -111,6 +111,7 @@
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
@@ -199,7 +200,34 @@ inline LayoutStateScenePassKey PassKey() {
 // The Browser for the current interface.
 @property(nonatomic, readonly) Browser* currentBrowser;
 
+// Displays the Safari Data Import, from a `baseViewController`.
+- (void)
+    displaySafariDataImportFromEntryPoint:(SafariDataImportEntryPoint)entryPoint
+                            withUIHandler:
+                                (id<SafariDataImportUIHandler>)UIHandler
+                       baseViewController:(UIViewController*)baseViewController;
+
 @end
+
+namespace {
+
+// Displays Safari Data Import after presented views finish closing, or notifies
+// `ui_handler` if `coordinator` was deallocated while closing.
+void DisplaySafariDataImportAfterClosingViews(
+    SceneCoordinator* coordinator,
+    SafariDataImportEntryPoint entry_point,
+    id<SafariDataImportUIHandler> ui_handler) {
+  if (!coordinator) {
+    [ui_handler safariDataImportDidDismiss];
+    return;
+  }
+  [coordinator
+      displaySafariDataImportFromEntryPoint:entry_point
+                              withUIHandler:ui_handler
+                         baseViewController:coordinator.activeViewController];
+}
+
+}  // namespace
 
 @implementation SceneCoordinator {
   id<TabOpening> _tabOpener;
@@ -210,8 +238,6 @@ inline LayoutStateScenePassKey PassKey() {
   TabGridCoordinator* _tabGridCoordinator;
   // Coordinator for the AppBar.
   AppBarCoordinator* _appBarCoordinator;
-  // Mediator for the Scene coordinate.
-  SceneMediator* _sceneMediator;
   // Host for the scene-level sign-in flow.
   SigninModalHost* _signinModalHost;
   // Coordinator for the account menu.
@@ -220,9 +246,10 @@ inline LayoutStateScenePassKey PassKey() {
   SafariDataImportMainCoordinator* _safariDataImportCoordinator;
   // The coordinators for Gemini related logic.
   GeminiContainerCoordinator* _geminiContainerCoordinator;
-  // TODO(crbug.com/560114059): Move Live first run coordinator to Gemini
-  // container coordinator.
+  // TODO(crbug.com/560114059): Move both Live and Actor first run coordinator
+  // to Gemini container coordinator.
   GeminiFirstRunCoordinator* _geminiLiveFirstRunCoordinator;
+  GeminiFirstRunCoordinator* _geminiActorFirstRunCoordinator;
   GeminiEntryFlowCoordinator* _geminiEntryFlowCoordinator;
   // TODO(crbug.com/573186211): Remove once `IOSGeminiBottomSheetMigration`
   // completes rollout.
@@ -250,6 +277,14 @@ inline LayoutStateScenePassKey PassKey() {
   // Coordinator for the Remote Actor credential bottom sheet.
   RemoteActorCredentialBottomSheetCoordinator*
       _remoteActorCredentialBottomSheetCoordinator;
+  // Monotonically increasing identifier used to cancel in-flight Remote Actor
+  // modal-dismissal callbacks when the flow is stopped, views are closed, or a
+  // newer request arrives.
+  uint64_t _remoteActorRequestID;
+  // YES while `-showRemoteActorCredentialBottomSheetWithRequest:` is initiating
+  // its own synchronous `-closePresentedViews:completion:` pass via
+  // `-dismissModalDialogsWithCompletion:`.
+  BOOL _preservingPendingRemoteActorRequest;
   // YES if the Settings view is being dismissed.
   BOOL _dismissingSettings;
   // The view controller to use as a the rootViewController for this scene's
@@ -294,56 +329,33 @@ inline LayoutStateScenePassKey PassKey() {
   _tabGridCoordinator.delegate = self.tabGridDelegate;
   [_tabGridCoordinator start];
   _layoutState = self.sceneState.layoutState;
-  if (IsUseSceneViewControllerEnabled()) {
-    _viewController = [[SceneViewController alloc] init];
-    _viewController.layoutState = _layoutState;
-    _viewController.layoutGuideCenter =
-        LayoutGuideCenterForScene(self.sceneState);
-    _viewController.delegate = self;
-    _viewController.geminiHandler = HandlerForProtocol(
-        _regularBrowser->GetCommandDispatcher(), GeminiCommands);
-    [_viewController setTabGrid:_tabGridCoordinator.viewController];
-    self.sceneState.window.rootViewController = _viewController;
+  _viewController = [[SceneViewController alloc] init];
+  _viewController.layoutState = _layoutState;
+  _viewController.layoutGuideCenter =
+      LayoutGuideCenterForScene(self.sceneState);
+  _viewController.delegate = self;
+  _viewController.geminiHandler = HandlerForProtocol(
+      _regularBrowser->GetCommandDispatcher(), GeminiCommands);
+  [_viewController setTabGrid:_tabGridCoordinator.viewController];
+  self.sceneState.window.rootViewController = _viewController;
 
-    _sceneMediator = [[SceneMediator alloc]
-        initWithRegularFullscreenController:FullscreenController::FromBrowser(
-                                                _regularBrowser.get())
-              incognitoFullscreenController:FullscreenController::FromBrowser(
-                                                _incognitoBrowser.get())];
-    _sceneMediator.tracker =
-        feature_engagement::TrackerFactory::GetForProfile(self.profile);
-    _sceneMediator.geminiService =
-        GeminiServiceFactory::GetForProfile(self.profile);
-    if (IsChromeNextIaEnabled()) {
-      [_layoutState updateAppBarPositionWithView:_viewController.view
-                                     coordinator:nil
-                                         passKey:PassKey()];
-      _sceneMediator.appBarPositionAtLaunch = _layoutState.appBarPosition;
-    }
-    _viewController.mutator = _sceneMediator;
-    _sceneMediator.consumer = _viewController;
-  }
+  [_layoutState updateAppBarPositionWithView:_viewController.view
+                                 coordinator:nil
+                                     passKey:PassKey()];
 
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
-  [_signinModalHost setBaseViewControllerForModals:baseViewController];
+  [_signinModalHost setBaseViewControllerForModals:_viewController];
 
-  if (IsChromeNextIaEnabled()) {
-    _appBarCoordinator = [[AppBarCoordinator alloc]
-        initWithRegularBrowser:_regularBrowser.get()
-              incognitoBrowser:_incognitoBrowser.get()];
-    _appBarCoordinator.baseViewController = _viewController;
-    [_appBarCoordinator start];
-    [_viewController setAppBar:_appBarCoordinator.viewController];
-    _viewController.appBarHandler = HandlerForProtocol(
-        _regularBrowser->GetCommandDispatcher(), AppBarCommands);
-  }
+  _appBarCoordinator = [[AppBarCoordinator alloc]
+      initWithRegularBrowser:_regularBrowser.get()
+            incognitoBrowser:_incognitoBrowser.get()];
+  _appBarCoordinator.baseViewController = _viewController;
+  [_appBarCoordinator start];
+  [_viewController setAppBar:_appBarCoordinator.viewController];
 
   if (IsAssistantContainerEnabled()) {
     _assistantContainerCoordinator = [[AssistantContainerCoordinator alloc]
-        initWithBaseViewController:baseViewController
-                           browser:_regularBrowser.get()];
+        initWithPresenter:_viewController
+                  browser:_regularBrowser.get()];
     [_assistantContainerCoordinator start];
   }
 }
@@ -362,18 +374,18 @@ inline LayoutStateScenePassKey PassKey() {
   _signinModalHost = nil;
   [self stopAccountMenu];
   [self stopUndoSignoutCoordinator];
-  [self stopSafariDataImportCoordinator];
+  [self stopSafariDataImportCoordinatorAnimated:NO];
   [self stopPasswordCheckupCoordinator];
+  [self stopPasswordSettingsCoordinator];
   [self stopHistoryCoordinator];
   [self stopYoutubeIncognitoCoordinator];
   [self stopIncognitoInterstitialCoordinator];
   [self stopRemoteActorCredentialBottomSheetCoordinator];
   [_AIPrototypingCoordinator stop];
   _AIPrototypingCoordinator = nil;
-  [self stopAssistantAIMCoordinator];
+  [self stopAssistantAIMCoordinatorWithReason:AssistantAimDismissalReason::
+                                                  kSceneTeardown];
   [self stopAssistantContainerCoordinator];
-  [_sceneMediator disconnect];
-  _sceneMediator = nil;
   [_tabGridCoordinator stop];
   [_appBarCoordinator stop];
   [self stopManagedConfirmationScreenCoordinator];
@@ -386,10 +398,9 @@ inline LayoutStateScenePassKey PassKey() {
   [self hideGuidedTour];
   [_geminiContainerCoordinator stop];
   _geminiContainerCoordinator = nil;
-  [_geminiLiveFirstRunCoordinator stopWithCompletion:nil];
-  _geminiLiveFirstRunCoordinator = nil;
-  [_geminiEntryFlowCoordinator stop];
-  _geminiEntryFlowCoordinator = nil;
+  [self stopGeminiLiveFirstRunCoordinator];
+  [self stopGeminiActorFirstRunCoordinatorWithCompletion:nil];
+  [self stopGeminiEntryFlowCoordinatorWithCompletion:nil];
   [_geminiWebModalCoordinator stop];
   _geminiWebModalCoordinator = nil;
   [self hideGeminiContextualCueSettingsModal];
@@ -439,14 +450,7 @@ inline LayoutStateScenePassKey PassKey() {
 
 - (void)propagateIncognitoBrowser {
   _tabGridCoordinator.incognitoBrowser = _incognitoBrowser;
-  if (IsChromeNextIaEnabled()) {
-    _appBarCoordinator.incognitoBrowser = _incognitoBrowser;
-  }
-  [_sceneMediator
-      setIncognitoFullscreenController:_incognitoBrowser == nullptr
-                                           ? nullptr
-                                           : FullscreenController::FromBrowser(
-                                                 _incognitoBrowser)];
+  _appBarCoordinator.incognitoBrowser = _incognitoBrowser;
 }
 
 - (BOOL)isTabGridActive {
@@ -518,6 +522,7 @@ inline LayoutStateScenePassKey PassKey() {
 
 - (void)showYoutubeIncognitoWithUrlLoadParams:
     (const UrlLoadParams&)URLLoadParams {
+  [self stopYoutubeIncognitoCoordinator];
   _youtubeIncognitoCoordinator = [[YoutubeIncognitoCoordinator alloc]
       initWithBaseViewController:self.activeViewController
                          browser:self.currentBrowser];
@@ -547,22 +552,14 @@ inline LayoutStateScenePassKey PassKey() {
   [self dismissModalDialogsWithCompletion:completion
                            dismissOmnibox:YES
                          dismissSnackbars:YES
-                            dismissGemini:YES];
-}
-
-- (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
-                           dismissOmnibox:(BOOL)dismissOmnibox
-                         dismissSnackbars:(BOOL)dismissSnackbars {
-  [self dismissModalDialogsWithCompletion:completion
-                           dismissOmnibox:dismissOmnibox
-                         dismissSnackbars:dismissSnackbars
-                            dismissGemini:YES];
+                  geminiDismissalBehavior:GeminiDismissalBehavior::kDefault];
 }
 
 - (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
                            dismissOmnibox:(BOOL)dismissOmnibox
                          dismissSnackbars:(BOOL)dismissSnackbars
-                            dismissGemini:(BOOL)dismissGemini {
+                  geminiDismissalBehavior:
+                      (GeminiDismissalBehavior)geminiDismissalBehavior {
   // Disconnected scenes should no-op, since browser objects may not exist.
   // See crbug.com/371847600.
   if (self.sceneState.activationLevel == SceneActivationLevelDisconnected) {
@@ -590,7 +587,8 @@ inline LayoutStateScenePassKey PassKey() {
     CobrowseBrowserAgent* agent =
         CobrowseBrowserAgent::FromBrowser(_regularBrowser.get());
     if (agent) {
-      agent->TerminateSession();
+      agent->TerminateSession(
+          AssistantAimDismissalReason::kModalOrPresentedViewsDismissed);
     }
   }
 
@@ -634,10 +632,21 @@ inline LayoutStateScenePassKey PassKey() {
 
   [self closePresentedViews:NO completion:closePresentedViewsCompletion];
 
-  if (dismissGemini) {
-    id<GeminiCommands> geminiHandler = HandlerForProtocol(
-        _regularBrowser->GetCommandDispatcher(), GeminiCommands);
-    [geminiHandler dismissGeminiFlowWithCompletion:nil];
+  id<GeminiCommands> geminiHandler = HandlerForProtocol(
+      _regularBrowser->GetCommandDispatcher(), GeminiCommands);
+  switch (geminiDismissalBehavior) {
+    case GeminiDismissalBehavior::kDefault:
+      if (IsIOSGeminiBottomSheetMigrationEnabled()) {
+        [geminiHandler minimizeGeminiIfInvoked];
+      } else {
+        [geminiHandler dismissGeminiFlowWithCompletion:nil];
+      }
+      break;
+    case GeminiDismissalBehavior::kNone:
+      break;
+    case GeminiDismissalBehavior::kDismiss:
+      [geminiHandler dismissGeminiFlowWithCompletion:nil];
+      break;
   }
 
   // Verify that no modal views are left presented.
@@ -764,13 +773,13 @@ inline LayoutStateScenePassKey PassKey() {
 
 - (void)stopAllVoiceSearch {
   // Stop voice search on the regular browser.
-  id<BrowserCoordinatorCommands> handler = HandlerForProtocol(
-      _regularBrowser->GetCommandDispatcher(), BrowserCoordinatorCommands);
+  id<VoiceSearchCommands> handler = HandlerForProtocol(
+      _regularBrowser->GetCommandDispatcher(), VoiceSearchCommands);
   [handler stopVoiceSearch];
 
   // Stop voice search on the incognito browser.
   handler = HandlerForProtocol(_incognitoBrowser->GetCommandDispatcher(),
-                               BrowserCoordinatorCommands);
+                               VoiceSearchCommands);
   [handler stopVoiceSearch];
 }
 
@@ -791,7 +800,8 @@ inline LayoutStateScenePassKey PassKey() {
 }
 
 - (void)showAssistantWithNewSession {
-  [self closeAssistant];
+  [self
+      closeAssistantWithReason:AssistantAimDismissalReason::kNewSessionStarted];
   // Close any active gemini session.
   [self dismissGeminiFlowWithCompletion:nil];
   [self showAssistant];
@@ -831,9 +841,8 @@ inline LayoutStateScenePassKey PassKey() {
   [_assistantAIMCoordinator setVisible:NO];
 }
 
-- (void)closeAssistant {
-  [_assistantAIMCoordinator stop];
-  _assistantAIMCoordinator = nil;
+- (void)closeAssistantWithReason:(AssistantAimDismissalReason)reason {
+  [self stopAssistantAIMCoordinatorWithReason:reason];
 }
 
 - (void)closePresentedViewsAndOpenURL:(OpenNewTabCommand*)command {
@@ -1080,7 +1089,8 @@ inline LayoutStateScenePassKey PassKey() {
   }
   [self dismissModalDialogsWithCompletion:ensureNTP
                            dismissOmnibox:YES
-                         dismissSnackbars:dismissSnackbars];
+                         dismissSnackbars:dismissSnackbars
+                  geminiDismissalBehavior:GeminiDismissalBehavior::kDefault];
 }
 
 - (void)openAIMenu {
@@ -1099,25 +1109,29 @@ inline LayoutStateScenePassKey PassKey() {
             (SafariDataImportEntryPoint)entryPoint
                                 withUIHandler:
                                     (id<SafariDataImportUIHandler>)UIHandler {
-  // If presented over settings, the base view controller is the top presented
-  // view controller. Otherwise, it is the active view controller.
-  BOOL presentOverSettings = _settingsNavigationController &&
-                             entryPoint == SafariDataImportEntryPoint::kSetting;
-  UIViewController* baseViewController = presentOverSettings
-                                             ? _settingsNavigationController
-                                             : self.activeViewController;
+  // If Settings is open for the Settings entry point, present over it.
+  // Otherwise, close presented views and present from the active view
+  // controller.
+  if (_settingsNavigationController &&
+      entryPoint == SafariDataImportEntryPoint::kSetting) {
+    [self displaySafariDataImportFromEntryPoint:entryPoint
+                                  withUIHandler:UIHandler
+                             baseViewController:_settingsNavigationController];
+    return;
+  }
+
+  if (![self canDisplaySafariDataImportFromViewController:
+                 self.activeViewController]) {
+    [self notifySafariDataImportSkippedForUIHandler:UIHandler];
+    return;
+  }
 
   __weak __typeof(self) weakSelf = self;
-  auto startImport = ^{
-    [weakSelf displaySafariDataImportFromEntryPoint:entryPoint
-                                      withUIHandler:UIHandler
-                                 baseViewController:baseViewController];
-  };
-  if (presentOverSettings) {
-    startImport();
-  } else {
-    [self closePresentedViews:YES completion:startImport];
-  }
+  [self closePresentedViews:YES
+                 completion:^{
+                   DisplaySafariDataImportAfterClosingViews(
+                       weakSelf, entryPoint, UIHandler);
+                 }];
 }
 
 - (void)showAppStorePage {
@@ -1159,11 +1173,8 @@ inline LayoutStateScenePassKey PassKey() {
   CHECK(!_firstRunCoordinator);
   FirstRunScreenProvider* provider =
       [[FirstRunScreenProvider alloc] initForProfile:self.profile];
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
   _firstRunCoordinator = [[FirstRunCoordinator alloc]
-      initWithBaseViewController:baseViewController
+      initWithBaseViewController:_viewController
                          browser:_regularBrowser.get()
                   screenProvider:provider
                       completion:completion];
@@ -1177,11 +1188,8 @@ inline LayoutStateScenePassKey PassKey() {
   if (_guidedTourCoordinator) {
     return;
   }
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
   _guidedTourCoordinator = [[GuidedTourCoordinator alloc]
-      initWithBaseViewController:baseViewController
+      initWithBaseViewController:_viewController
                          browser:self.currentBrowser];
   _guidedTourCoordinator.completion = completion;
   [_guidedTourCoordinator start];
@@ -1250,13 +1258,11 @@ inline LayoutStateScenePassKey PassKey() {
   }
 
   _settingsNavigationController = [SettingsNavigationController
-             accountsControllerForBrowser:_regularBrowser.get()
-                       baseViewController:baseViewController
-                                 delegate:self
-                closeSettingsOnAddAccount:YES
-                        showSignoutButton:YES
-                           showDoneButton:NO
-      signoutDismissalByParentCoordinator:NO];
+      accountsControllerForBrowser:_regularBrowser.get()
+                          delegate:self
+         closeSettingsOnAddAccount:YES
+                 showSignoutButton:YES
+                    showDoneButton:NO];
 
   [baseViewController presentViewController:_settingsNavigationController
                                    animated:YES
@@ -1304,18 +1310,15 @@ inline LayoutStateScenePassKey PassKey() {
     // simultaneous taps. See crbug.com/368310663.
     return;
   }
-  if (_settingsNavigationController) {
+  if (_settingsNavigationController &&
+      !_settingsNavigationController.presentedViewController) {
     [_settingsNavigationController showSuggestionsFromGemini];
     return;
   }
-
-  _settingsNavigationController = [SettingsNavigationController
-      geminiSuggestionsControllerForBrowser:_regularBrowser.get()
-                                   delegate:self];
-
-  [self.activeViewController presentViewController:_settingsNavigationController
-                                          animated:YES
-                                        completion:nil];
+  __weak SceneCoordinator* weakSelf = self;
+  [self dismissModalDialogsWithCompletion:^{
+    [weakSelf showSuggestionsFromGeminiAfterModalDismiss];
+  }];
 }
 
 - (void)showSuggestionsFromGeminiHelpImprove {
@@ -1734,32 +1737,28 @@ inline LayoutStateScenePassKey PassKey() {
     (const remote_actor::proto::RemoteActorPasswordUploadRequest&)request {
   [self stopRemoteActorCredentialBottomSheetCoordinator];
 
-  UIViewController* baseViewController = self.activeViewController;
-  if (self.sceneState.activationLevel == SceneActivationLevelDisconnected ||
-      !self.currentBrowser || !baseViewController ||
-      !baseViewController.view.window ||
-      baseViewController.presentedViewController ||
-      baseViewController.isBeingDismissed) {
+  if (!_regularBrowser ||
+      self.sceneState.activationLevel == SceneActivationLevelDisconnected ||
+      self.currentBrowser != _regularBrowser.get()) {
+    RecordRemoteActorPresentationFailed();
     OpenGeminiCallbackURL(request.task_id(), RemoteActorCallbackStatus::kFailed,
                           RemoteActorCallbackReason::kUploadFailed,
                           base::DoNothing());
     return;
   }
 
-  std::string taskID = request.task_id();
+  uint64_t requestID = ++_remoteActorRequestID;
+  remote_actor::proto::RemoteActorPasswordUploadRequest requestCopy = request;
   __weak __typeof(self) weakSelf = self;
-  RemoteActorCredentialBottomSheetCompletion completion =
-      ^(password_manager::RemoteActorCredentialSharingResult result) {
-        [weakSelf remoteActorCredentialBottomSheetDidFinishWithResult:result
-                                                               taskID:taskID];
-      };
-  _remoteActorCredentialBottomSheetCoordinator =
-      [[RemoteActorCredentialBottomSheetCoordinator alloc]
-          initWithBaseViewController:baseViewController
-                             browser:self.currentBrowser
-                             request:request
-                          completion:completion];
-  [_remoteActorCredentialBottomSheetCoordinator start];
+  _preservingPendingRemoteActorRequest = YES;
+  [self dismissModalDialogsWithCompletion:^{
+    [weakSelf
+        showRemoteActorCredentialBottomSheetAfterModalDismissWithRequest:
+            requestCopy
+                                                               requestID:
+                                                                   requestID];
+  }];
+  _preservingPendingRemoteActorRequest = NO;
 }
 
 #pragma mark - Properties
@@ -1810,7 +1809,7 @@ inline LayoutStateScenePassKey PassKey() {
 - (void)safariImportWorkflowDidEndForCoordinator:
     (SafariDataImportMainCoordinator*)coordinator {
   CHECK_EQ(coordinator, _safariDataImportCoordinator);
-  [self stopSafariDataImportCoordinator];
+  [self stopSafariDataImportCoordinatorAnimated:YES];
 }
 
 #pragma mark - IncognitoInterstitialCoordinatorDelegate
@@ -2061,6 +2060,23 @@ inline LayoutStateScenePassKey PassKey() {
                                         completion:nil];
 }
 
+// Shows the Suggestions from Gemini settings in the settings UI.
+- (void)showSuggestionsFromGeminiAfterModalDismiss {
+  if (!_regularBrowser || self.sceneState.uiBlocked) {
+    return;
+  }
+  if (_settingsNavigationController) {
+    [_settingsNavigationController showSuggestionsFromGemini];
+    return;
+  }
+  _settingsNavigationController = [SettingsNavigationController
+      geminiSuggestionsControllerForBrowser:_regularBrowser.get()
+                                   delegate:self];
+  [self.activeViewController presentViewController:_settingsNavigationController
+                                          animated:YES
+                                        completion:nil];
+}
+
 // Shows the Autofill settings in the settings UI from an Autofill notice (no
 // back button).
 - (void)showAutofillSettingsFromNoticeAfterModalDismiss {
@@ -2097,9 +2113,10 @@ inline LayoutStateScenePassKey PassKey() {
   _assistantContainerCoordinator = nil;
 }
 
-// Stops the AssistantAIMCoordinator.
-- (void)stopAssistantAIMCoordinator {
-  [_assistantAIMCoordinator stop];
+// Stops the AssistantAIMCoordinator with `reason`.
+- (void)stopAssistantAIMCoordinatorWithReason:
+    (AssistantAimDismissalReason)reason {
+  [_assistantAIMCoordinator stopWithDismissalReason:reason];
   _assistantAIMCoordinator = nil;
 }
 
@@ -2111,9 +2128,14 @@ inline LayoutStateScenePassKey PassKey() {
 }
 
 // Stops the Safari Data Import coordinator.
-- (void)stopSafariDataImportCoordinator {
-  [_safariDataImportCoordinator stop];
+- (void)stopSafariDataImportCoordinatorAnimated:(BOOL)animated {
+  // Clear `delegate` and `_safariDataImportCoordinator` before stopping because
+  // `-stopAnimated:` can synchronously invoke `[UIHandler
+  // safariDataImportDidDismiss]` and re-enter `SceneCoordinator`.
+  SafariDataImportMainCoordinator* coordinator = _safariDataImportCoordinator;
+  coordinator.delegate = nil;
   _safariDataImportCoordinator = nil;
+  [coordinator stopAnimated:animated];
 }
 
 // Stops all child coordinators then calls `completion`. `completion` is called
@@ -2336,12 +2358,64 @@ inline LayoutStateScenePassKey PassKey() {
 }
 
 // Stops `_remoteActorCredentialBottomSheetCoordinator` without triggering a
-// callback URL when torn down externally.
+// callback URL when torn down externally, and cancels any in-flight modal
+// dismissal continuation unless initiated by the current request.
 - (void)stopRemoteActorCredentialBottomSheetCoordinator {
+  if (_preservingPendingRemoteActorRequest) {
+    _preservingPendingRemoteActorRequest = NO;
+  } else {
+    ++_remoteActorRequestID;
+  }
   RemoteActorCredentialBottomSheetCoordinator* coordinator =
       _remoteActorCredentialBottomSheetCoordinator;
   _remoteActorCredentialBottomSheetCoordinator = nil;
   [coordinator stop];
+}
+
+// Presents the Remote Actor credential bottom sheet for `request` if
+// `requestID` still matches `_remoteActorRequestID` after modal dialogs have
+// been dismissed, or reports a failure callback if the scene or active view
+// controller cannot present UI.
+- (void)
+    showRemoteActorCredentialBottomSheetAfterModalDismissWithRequest:
+        (const remote_actor::proto::RemoteActorPasswordUploadRequest&)request
+                                                           requestID:
+                                                               (uint64_t)
+                                                                   requestID {
+  if (requestID != _remoteActorRequestID) {
+    return;
+  }
+  [self stopRemoteActorCredentialBottomSheetCoordinator];
+
+  UIViewController* baseViewController = self.activeViewController;
+  Browser* currentBrowser = _regularBrowser ? self.currentBrowser : nullptr;
+  if (!_regularBrowser ||
+      self.sceneState.activationLevel == SceneActivationLevelDisconnected ||
+      currentBrowser != _regularBrowser.get() ||
+      !baseViewController.view.window ||
+      baseViewController.presentedViewController ||
+      baseViewController.beingDismissed) {
+    RecordRemoteActorPresentationFailed();
+    OpenGeminiCallbackURL(request.task_id(), RemoteActorCallbackStatus::kFailed,
+                          RemoteActorCallbackReason::kUploadFailed,
+                          base::DoNothing());
+    return;
+  }
+
+  std::string taskID = request.task_id();
+  __weak __typeof(self) weakSelf = self;
+  RemoteActorCredentialBottomSheetCompletion completion =
+      ^(password_manager::RemoteActorCredentialSharingResult result) {
+        [weakSelf remoteActorCredentialBottomSheetDidFinishWithResult:result
+                                                               taskID:taskID];
+      };
+  _remoteActorCredentialBottomSheetCoordinator =
+      [[RemoteActorCredentialBottomSheetCoordinator alloc]
+          initWithBaseViewController:baseViewController
+                             browser:currentBrowser
+                             request:request
+                          completion:completion];
+  [_remoteActorCredentialBottomSheetCoordinator start];
 }
 
 // Handles completion of `_remoteActorCredentialBottomSheetCoordinator` and
@@ -2392,18 +2466,59 @@ inline LayoutStateScenePassKey PassKey() {
                                         completion:nil];
 }
 
-// Displays the Safari Data Import, from a `baseViewController`.
+// Returns whether the Safari Data Import UI can currently be displayed from
+// `baseViewController` on this scene.
+- (BOOL)canDisplaySafariDataImportFromViewController:
+    (UIViewController*)baseViewController {
+  if (_safariDataImportCoordinator || !_regularBrowser || !baseViewController ||
+      baseViewController.beingDismissed) {
+    return NO;
+  }
+  if (baseViewController == _settingsNavigationController &&
+      _dismissingSettings) {
+    return NO;
+  }
+  SceneState* sceneState = self.sceneState;
+  if (sceneState.activationLevel == SceneActivationLevelDisconnected ||
+      sceneState.uiBlocked) {
+    return NO;
+  }
+  // Check `currentUIBlocker` in addition to `uiBlocked`, which can be stale NO
+  // on inactive scenes. Same-scene stacking (such as FRE) is permitted when
+  // `currentUIBlocker == sceneState`.
+  id<UIBlockerTarget> currentUIBlocker =
+      sceneState.profileState.currentUIBlocker;
+  if (currentUIBlocker && currentUIBlocker != sceneState) {
+    return NO;
+  }
+  Browser* currentBrowser = self.currentBrowser;
+  if (!currentBrowser) {
+    return NO;
+  }
+  return ShouldShowSafariDataImportEntryPoint(
+      currentBrowser->GetProfile()->GetPrefs());
+}
+
+// Notifies `UIHandler` that Safari Data Import was dismissed unless `UIHandler`
+// belongs to the active coordinator.
+- (void)notifySafariDataImportSkippedForUIHandler:
+    (id<SafariDataImportUIHandler>)UIHandler {
+  if (UIHandler != _safariDataImportCoordinator.UIHandler) {
+    [UIHandler safariDataImportDidDismiss];
+  }
+}
+
 - (void)displaySafariDataImportFromEntryPoint:
             (SafariDataImportEntryPoint)entryPoint
                                 withUIHandler:
                                     (id<SafariDataImportUIHandler>)UIHandler
                            baseViewController:
                                (UIViewController*)baseViewController {
-  if (_safariDataImportCoordinator) {
+  if (baseViewController.presentedViewController ||
+      ![self canDisplaySafariDataImportFromViewController:baseViewController]) {
+    [self notifySafariDataImportSkippedForUIHandler:UIHandler];
     return;
   }
-  CHECK(ShouldShowSafariDataImportEntryPoint(
-      self.currentBrowser->GetProfile()->GetPrefs()));
 
   _safariDataImportCoordinator = [[SafariDataImportMainCoordinator alloc]
           initFromEntryPoint:entryPoint
@@ -2445,10 +2560,15 @@ inline LayoutStateScenePassKey PassKey() {
   [self stopHistoryCoordinator];
 
   // If AIM Assistant is active, stop it.
-  [self stopAssistantAIMCoordinator];
+  [self stopAssistantAIMCoordinatorWithReason:
+            AssistantAimDismissalReason::kModalOrPresentedViewsDismissed];
 
-  // If the Safari data import workflow is active, stop it.
-  [self stopSafariDataImportCoordinator];
+  // Stop Safari Data Import if active. Skip animation when
+  // `_settingsNavigationController` is active, since dismissing Settings right
+  // below can abort the dismissal animation and cause UIKit to drop its
+  // completion block.
+  [self stopSafariDataImportCoordinatorAnimated:animated &&
+                                                !_settingsNavigationController];
 
   // Stop the password settings.
   [self stopPasswordSettingsCoordinator];
@@ -2460,6 +2580,12 @@ inline LayoutStateScenePassKey PassKey() {
 
   // If the guided tour is active, stop it.
   [self hideGuidedTour];
+
+  // If the Gemini entry flow or Live FRE is active, stop it so its modal sheet
+  // is cleaned up before presented-state teardown or completion runs.
+  [self stopGeminiEntryFlowCoordinatorWithCompletion:nil];
+  [self stopGeminiLiveFirstRunCoordinator];
+  [self stopGeminiActorFirstRunCoordinatorWithCompletion:nil];
 
   __weak __typeof(self) weakSelf = self;
   ProceduralBlock resetAndDismiss = ^{
@@ -2520,18 +2646,26 @@ inline LayoutStateScenePassKey PassKey() {
                 showSnackbarOnCompletion:(BOOL)showSnackbar
                               completion:(GeminiEntryFlowCompletion)completion {
   if (!IsGeneralizedGeminiEntryFlowEnabled()) {
+    // Nothing is shown, but the caller still expects a result.
+    if (completion) {
+      completion(kGeminiEntryFlowResultCancelled);
+    }
     return;
   }
 
-  // Clean up any previous entry flow.
-  [_geminiEntryFlowCoordinator stop];
-  _geminiEntryFlowCoordinator = nil;
-
-  UIViewController* presenter = baseViewController;
-  if (!presenter) {
-    presenter = IsUseSceneViewControllerEnabled() ? _viewController
-                                                  : self.activeViewController;
+  // Cancels the previous flow, if any.
+  [self stopGeminiEntryFlowCoordinatorWithCompletion:nil];
+  // A completion must not start a new flow. If one did, keep it and cancel this
+  // request.
+  CHECK(!_geminiEntryFlowCoordinator, base::NotFatalUntil::M164);
+  if (_geminiEntryFlowCoordinator) {
+    if (completion) {
+      completion(kGeminiEntryFlowResultCancelled);
+    }
+    return;
   }
+
+  UIViewController* presenter = baseViewController ?: _viewController;
 
   __weak __typeof(self) weakSelf = self;
   _geminiEntryFlowCoordinator = [[GeminiEntryFlowCoordinator alloc]
@@ -2550,15 +2684,17 @@ inline LayoutStateScenePassKey PassKey() {
 
 - (void)dismissGeminiFlowWithCompletion:(ProceduralBlock)completion {
   if (_geminiEntryFlowCoordinator) {
-    [_geminiEntryFlowCoordinator stop];
-    _geminiEntryFlowCoordinator = nil;
+    [self stopGeminiEntryFlowCoordinatorWithCompletion:completion];
     return;
   }
 
   // If the user is still in the FRE, dismiss it.
   if (_geminiLiveFirstRunCoordinator) {
-    [_geminiLiveFirstRunCoordinator stopWithCompletion:completion];
-    _geminiLiveFirstRunCoordinator = nil;
+    [self stopGeminiLiveFirstRunCoordinatorAndStartBlock:completion];
+    return;
+  }
+  if (_geminiActorFirstRunCoordinator) {
+    [self stopGeminiActorFirstRunCoordinatorWithCompletion:completion];
     return;
   }
 
@@ -2618,6 +2754,44 @@ inline LayoutStateScenePassKey PassKey() {
   };
 
   [self stopGeminiLiveFirstRunCoordinatorAndStartBlock:startCoordinatorBlock];
+}
+
+- (void)startGeminiActorFirstRunWithCompletion:
+    (void (^)(BOOL granted))completion {
+  CHECK(IsGeminiActorFREEnabled());
+  __weak __typeof(self) weakSelf = self;
+  void (^coordinatorCompletion)(BOOL) = ^(BOOL success) {
+    // Block to make sure `completion` is invoked whether the scene is active or
+    // not.
+    ProceduralBlock invokeCompletion = ^{
+      if (completion) {
+        completion(success);
+      }
+    };
+    __strong __typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) {
+      invokeCompletion();
+      return;
+    }
+    [strongSelf
+        stopGeminiActorFirstRunCoordinatorWithCompletion:invokeCompletion];
+  };
+
+  ProceduralBlock startCoordinatorBlock = ^{
+    __strong __typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) {
+      coordinatorCompletion(NO);
+      return;
+    }
+    [strongSelf startGeminiActorFirstRunCoordinatorWithCompletion:
+                    coordinatorCompletion];
+  };
+
+  // If `_geminiActorFirstRunCoordinator` has already been started, the
+  // following call will stop and restart the coordinator. Otherwise, it would
+  // directly invoke `startCoordinatorBlock` and show the actor first run
+  // screen.
+  [self stopGeminiActorFirstRunCoordinatorWithCompletion:startCoordinatorBlock];
 }
 
 - (void)showGeminiLiveMicrophoneAlertWithBaseViewController:
@@ -2707,11 +2881,8 @@ inline LayoutStateScenePassKey PassKey() {
     return;
   }
 
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
   _geminiWebModalCoordinator = [[GeminiWebModalCoordinator alloc]
-      initWithBaseViewController:baseViewController
+      initWithBaseViewController:_viewController
                          browser:_regularBrowser.get()
                              URL:URL];
   _geminiWebModalCoordinator.delegate = self;
@@ -2723,12 +2894,9 @@ inline LayoutStateScenePassKey PassKey() {
     return;
   }
 
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
   _geminiContextualCueSettingsCoordinator =
       [[GeminiContextualCueSettingsCoordinator alloc]
-          initWithBaseViewController:baseViewController
+          initWithBaseViewController:_viewController
                              browser:_regularBrowser.get()];
   [_geminiContextualCueSettingsCoordinator start];
 }
@@ -2752,8 +2920,7 @@ inline LayoutStateScenePassKey PassKey() {
                                     (GeminiEntryFlowCompletion)completion {
   GeminiStartupState* startupState = _geminiEntryFlowCoordinator.startupState;
 
-  [_geminiEntryFlowCoordinator stop];
-  _geminiEntryFlowCoordinator = nil;
+  [self stopGeminiEntryFlowCoordinatorWithCompletion:nil];
 
   // Notify the caller first so they can handle their own UI.
   if (completion) {
@@ -2769,15 +2936,13 @@ inline LayoutStateScenePassKey PassKey() {
 // Starts the Gemini session directly via the browser agent.
 - (void)startGeminiSessionWithStartupState:(GeminiStartupState*)startupState {
   // Close any active assistant aim session.
-  [self closeAssistant];
+  [self closeAssistantWithReason:AssistantAimDismissalReason::
+                                     kGeminiSessionStarted];
 
-  UIViewController* baseViewController = IsUseSceneViewControllerEnabled()
-                                             ? _viewController
-                                             : self.activeViewController;
   if (IsIOSGeminiBottomSheetMigrationEnabled()) {
     if (!_geminiContainerCoordinator) {
       _geminiContainerCoordinator = [[GeminiContainerCoordinator alloc]
-          initWithBaseViewController:baseViewController
+          initWithBaseViewController:_viewController
                              browser:_regularBrowser.get()];
     }
     _geminiContainerCoordinator.startupState = startupState;
@@ -2791,7 +2956,30 @@ inline LayoutStateScenePassKey PassKey() {
     return;
   }
 
-  geminiBrowserAgent->StartGeminiFlow(baseViewController, startupState);
+  geminiBrowserAgent->StartGeminiFlow(_viewController, startupState);
+}
+
+// Stops `_geminiEntryFlowCoordinator` and runs `completion` once its UI is
+// dismissed.
+- (void)stopGeminiEntryFlowCoordinatorWithCompletion:
+    (ProceduralBlock)completion {
+  if (!_geminiEntryFlowCoordinator) {
+    if (completion) {
+      completion();
+    }
+    return;
+  }
+  GeminiEntryFlowCoordinator* coordinator = _geminiEntryFlowCoordinator;
+  // Cleared first, as stopping the flow can call back into this class.
+  _geminiEntryFlowCoordinator = nil;
+  [coordinator stopWithCompletion:completion];
+}
+
+// Stops `_geminiLiveFirstRunCoordinator`.
+- (void)stopGeminiLiveFirstRunCoordinator {
+  GeminiFirstRunCoordinator* coordinator = _geminiLiveFirstRunCoordinator;
+  _geminiLiveFirstRunCoordinator = nil;
+  [coordinator stopWithCompletion:nil];
 }
 
 // Stops the existing first run coordinator (if any) and runs `startBlock`.
@@ -2843,6 +3031,53 @@ inline LayoutStateScenePassKey PassKey() {
                     firstRunType:GeminiFirstRunType::kLive
                completionHandler:completion];
   [_geminiLiveFirstRunCoordinator start];
+}
+
+// Stops `_geminiActorFirstRunCoordinator` and invokes `completion` once
+// dismissed (or immediately if no coordinator is active).
+- (void)stopGeminiActorFirstRunCoordinatorWithCompletion:
+    (ProceduralBlock)completion {
+  if (!_geminiActorFirstRunCoordinator) {
+    if (completion) {
+      completion();
+    }
+    return;
+  }
+  GeminiFirstRunCoordinator* coordinator = _geminiActorFirstRunCoordinator;
+  _geminiActorFirstRunCoordinator = nil;
+  [coordinator stopWithCompletion:completion];
+}
+
+// Starts the Gemini Actor First Run Experience (FRE) coordinator and invokes
+// `completion` with whether the user has granted auto browsing. `completion`
+// should NOT be `nil`.
+- (void)startGeminiActorFirstRunCoordinatorWithCompletion:
+    (void (^)(BOOL success))completion {
+  CHECK(completion);
+  if (_viewController.presentedViewController) {
+    completion(NO);
+    return;
+  }
+
+  Browser* currentBrowser = self.currentBrowser;
+  if (!currentBrowser || currentBrowser != _regularBrowser.get()) {
+    completion(NO);
+    return;
+  }
+
+  gemini::EntryPoint entryPoint = gemini::EntryPoint::Unknown;
+  GeminiBrowserAgent* geminiBrowserAgent =
+      GeminiBrowserAgent::FromBrowser(currentBrowser);
+  if (geminiBrowserAgent) {
+    entryPoint = geminiBrowserAgent->GetEntryPoint();
+  }
+  _geminiActorFirstRunCoordinator = [[GeminiFirstRunCoordinator alloc]
+      initWithBaseViewController:_viewController
+                         browser:currentBrowser
+                  fromEntryPoint:entryPoint
+                    firstRunType:GeminiFirstRunType::kActor
+               completionHandler:completion];
+  [_geminiActorFirstRunCoordinator start];
 }
 
 @end

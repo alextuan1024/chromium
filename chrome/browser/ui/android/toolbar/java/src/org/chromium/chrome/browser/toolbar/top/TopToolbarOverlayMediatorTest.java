@@ -10,6 +10,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -51,6 +52,7 @@ import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
 import org.chromium.chrome.browser.toolbar.ToolbarProgressBar;
+import org.chromium.components.browser_ui.widget.ClipDrawableProgressBar.DrawingInfo;
 import org.chromium.ui.modelutil.PropertyModel;
 
 /** Tests for the top toolbar overlay's mediator (composited version of the top toolbar). */
@@ -375,56 +377,93 @@ public class TopToolbarOverlayMediatorTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.BROWSER_CONTROLS_HIDING_TOKEN)
-    public void testUpdateVisibility_hasHidingTokens() {
-        when(mTab.isTrustedWebActivity()).thenReturn(true);
-        assertTrue("View should be visible.", mModel.get(TopToolbarOverlayProperties.VISIBLE));
+    public void testInitialVisibility_suppressedBeforeConstruction() {
+        doReturn(LayoutType.BROWSING).when(mLayoutStateProvider).getActiveLayoutType();
+        mSuppressToolbarSceneLayerSupplier.set(true);
 
-        when(mBrowserControlsVisibilityManager.hasHidingTokens()).thenReturn(true);
-        mBrowserControlsObserverCaptor
-                .getValue()
-                .onAndroidControlsVisibilityChanged(View.INVISIBLE);
+        PropertyModel model =
+                new PropertyModel.Builder(TopToolbarOverlayProperties.ALL_KEYS)
+                        .with(TopToolbarOverlayProperties.RESOURCE_ID, 0)
+                        .with(TopToolbarOverlayProperties.URL_BAR_RESOURCE_ID, 0)
+                        .with(TopToolbarOverlayProperties.LEGACY_CONTENT_OFFSET, 0)
+                        .with(TopToolbarOverlayProperties.SHOW_SHADOW, true)
+                        .with(
+                                TopToolbarOverlayProperties.TOOLBAR_BACKGROUND_COLOR,
+                                Color.TRANSPARENT)
+                        .with(TopToolbarOverlayProperties.URL_BAR_COLOR, Color.TRANSPARENT)
+                        .with(TopToolbarOverlayProperties.PROGRESS_BAR_INFO, null)
+                        .with(TopToolbarOverlayProperties.VISIBLE, true)
+                        .build();
+
+        TopToolbarOverlayMediator mediator =
+                new TopToolbarOverlayMediator(
+                        model,
+                        mContext,
+                        mLayoutStateProvider,
+                        (info) -> {},
+                        mTabSupplier,
+                        mBrowserControlsVisibilityManager,
+                        mToolbarThemeColorProvider,
+                        mBottomToolbarControlsOffsetSupplier,
+                        mSuppressToolbarSceneLayerSupplier,
+                        LayoutType.BROWSING,
+                        /* manualVisibilityControl= */ false,
+                        mCaptureResourceIdSupplier,
+                        mProgressBar);
 
         assertFalse(
-                "View should be hidden when hiding tokens are held.",
+                "View should be hidden when suppressed before construction.",
+                model.get(TopToolbarOverlayProperties.VISIBLE));
+
+        mSuppressToolbarSceneLayerSupplier.set(false);
+        assertTrue(
+                "View should become visible when unsuppressed.",
+                model.get(TopToolbarOverlayProperties.VISIBLE));
+
+        mediator.destroy();
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void testUpdateVisibility_controlsInBrowser_hiddenOnValidLayout() {
+        // The browser positions the controls, so only the Android toolbar is drawn even though the
+        // overlay is on a valid layout.
+        assertFalse(
+                "View should be hidden when the browser positions the controls.",
                 mModel.get(TopToolbarOverlayProperties.VISIBLE));
 
-        when(mBrowserControlsVisibilityManager.hasHidingTokens()).thenReturn(false);
-        mBrowserControlsObserverCaptor.getValue().onAndroidControlsVisibilityChanged(View.VISIBLE);
+        mLayoutObserverCaptor.getValue().onStartedShowing(LayoutType.BROWSING);
+        assertFalse(
+                "View should stay hidden on layout change.",
+                mModel.get(TopToolbarOverlayProperties.VISIBLE));
 
-        assertTrue(
-                "View should be restored when hiding tokens are released.",
+        mTabObserverCaptor.getValue().onContentChanged(mTab);
+        assertFalse(
+                "View should stay hidden on content change.",
+                mModel.get(TopToolbarOverlayProperties.VISIBLE));
+
+        mSuppressToolbarSceneLayerSupplier.set(true);
+        mSuppressToolbarSceneLayerSupplier.set(false);
+        assertFalse(
+                "View should stay hidden after unsuppressing.",
                 mModel.get(TopToolbarOverlayProperties.VISIBLE));
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.BROWSER_CONTROLS_HIDING_TOKEN)
-    public void testUpdateVisibility_hasHidingTokens_notTwa() {
-        when(mTab.isTrustedWebActivity()).thenReturn(false);
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void testManualVisibility_controlsInBrowser() {
+        mMediator.setVisibilityManuallyControlledForTesting(true);
+
+        // Manually controlled overlays (e.g. the toolbar swipe's toolbars) are still drawn.
+        mMediator.setManualVisibility(true);
         assertTrue("View should be visible.", mModel.get(TopToolbarOverlayProperties.VISIBLE));
 
-        when(mBrowserControlsVisibilityManager.hasHidingTokens()).thenReturn(true);
-        mBrowserControlsObserverCaptor
-                .getValue()
-                .onAndroidControlsVisibilityChanged(View.INVISIBLE);
+        mMediator.setManualVisibility(false);
+        assertFalse("View should be invisible.", mModel.get(TopToolbarOverlayProperties.VISIBLE));
 
-        assertTrue(
-                "View should remain visible when not a TWA.",
-                mModel.get(TopToolbarOverlayProperties.VISIBLE));
-    }
-
-    @Test
-    @DisableFeatures(ChromeFeatureList.BROWSER_CONTROLS_HIDING_TOKEN)
-    public void testUpdateVisibility_hasHidingTokens_flagDisabled() {
-        assertTrue("View should be visible.", mModel.get(TopToolbarOverlayProperties.VISIBLE));
-
-        when(mBrowserControlsVisibilityManager.hasHidingTokens()).thenReturn(true);
-        mBrowserControlsObserverCaptor
-                .getValue()
-                .onAndroidControlsVisibilityChanged(View.INVISIBLE);
-
-        assertTrue(
-                "View should remain visible when flag is disabled.",
+        mMediator.setVisibilityManuallyControlledForTesting(false);
+        assertFalse(
+                "View should be hidden once no longer manually controlled.",
                 mModel.get(TopToolbarOverlayProperties.VISIBLE));
     }
 
@@ -479,6 +518,30 @@ public class TopToolbarOverlayMediatorTest {
         verify(mBrowserControlsVisibilityManager)
                 .removeObserver(mBrowserControlsObserverCaptor.getValue());
         assertFalse(mCaptureResourceIdSupplier.hasObservers());
+
+        mModel.set(TopToolbarOverlayProperties.PROGRESS_BAR_INFO, null);
+        mProgressBar.setAlpha(1.0f);
+        assertNull(mModel.get(TopToolbarOverlayProperties.PROGRESS_BAR_INFO));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_ANIMATED_PROGRESS_BAR_IN_BROWSER)
+    @DisableFeatures(ChromeFeatureList.APB144_PATCH6)
+    public void testDestroy_cancelsProgressBarAnimation() {
+        DrawingInfo drawingInfo = new DrawingInfo();
+        drawingInfo.visible = true;
+        mModel.set(TopToolbarOverlayProperties.PROGRESS_BAR_INFO, drawingInfo);
+
+        mTabObserverCaptor.getValue().onLoadProgressChanged(mTab, 0.25f);
+        assertTrue(mMediator.getProgressBarAnimationForTesting().isStarted());
+
+        mMediator.destroy();
+        assertFalse(mMediator.getProgressBarAnimationForTesting().isStarted());
+
+        mProgressBar.setAlpha(1.0f);
+        mProgressBar.start();
+        mProgressBar.setProgress(0.5f);
+        assertFalse(mMediator.getProgressBarAnimationForTesting().isStarted());
     }
 
     @Test
@@ -764,5 +827,81 @@ public class TopToolbarOverlayMediatorTest {
         mMediator.onThemeColorChanged(color, false);
 
         assertEquals(color, mModel.get(TopToolbarOverlayProperties.TOOLBAR_BACKGROUND_COLOR));
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_ANIMATED_PROGRESS_BAR_IN_BROWSER)
+    public void testProgressUpdate_refreshesOnLayoutAndCaptureUpdates() {
+        int[] callbackCount = new int[1];
+        int[] modelUpdateCount = new int[1];
+        TopToolbarOverlayMediator mediator =
+                createMediatorForProgressBarTest(callbackCount, modelUpdateCount);
+        BrowserControlsStateProvider.Observer browserControlsObserver =
+                mBrowserControlsObserverCaptor.getValue();
+        TabObserver tabObserver = mTabObserverCaptor.getValue();
+
+        int countAfterInit = callbackCount[0];
+        int modelCountAfterInit = modelUpdateCount[0];
+
+        browserControlsObserver.onTopControlsHeightChanged(
+                /* topControlsHeight= */ 320, /* topControlsMinHeight= */ 173);
+        assertEquals(countAfterInit + 1, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 1, modelUpdateCount[0]);
+
+        mediator.setYOffset(173.0f);
+        assertEquals(countAfterInit + 2, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 2, modelUpdateCount[0]);
+
+        // Unchanged Y_OFFSET does not re-trigger progress update.
+        mediator.setYOffset(173.0f);
+        assertEquals(countAfterInit + 2, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 2, modelUpdateCount[0]);
+
+        tabObserver.onContentChanged(mTab);
+        assertEquals(countAfterInit + 3, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 3, modelUpdateCount[0]);
+
+        mCaptureResourceIdSupplier.set(42L);
+        assertEquals(countAfterInit + 4, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 4, modelUpdateCount[0]);
+
+        browserControlsObserver.onControlsPositionChanged(ControlsPosition.BOTTOM);
+        assertEquals(countAfterInit + 5, callbackCount[0]);
+        assertEquals(modelCountAfterInit + 5, modelUpdateCount[0]);
+
+        mediator.destroy();
+    }
+
+    private TopToolbarOverlayMediator createMediatorForProgressBarTest(
+            int[] callbackCount, int[] modelUpdateCount) {
+        mMediator.destroy();
+        mModel.addObserver(
+                (source, key) -> {
+                    if (key == TopToolbarOverlayProperties.PROGRESS_BAR_INFO) {
+                        modelUpdateCount[0]++;
+                    }
+                });
+        TopToolbarOverlayMediator mediator =
+                new TopToolbarOverlayMediator(
+                        mModel,
+                        mContext,
+                        mLayoutStateProvider,
+                        (info) -> {
+                            callbackCount[0]++;
+                            info.progressBarBackgroundColor = Color.TRANSPARENT;
+                        },
+                        mTabSupplier,
+                        mBrowserControlsVisibilityManager,
+                        mToolbarThemeColorProvider,
+                        mBottomToolbarControlsOffsetSupplier,
+                        mSuppressToolbarSceneLayerSupplier,
+                        LayoutType.BROWSING,
+                        /* manualVisibilityControl= */ false,
+                        mCaptureResourceIdSupplier,
+                        mProgressBar);
+        verify(mBrowserControlsVisibilityManager, atLeastOnce())
+                .addObserver(mBrowserControlsObserverCaptor.capture());
+        verify(mTab, atLeastOnce()).addObserver(mTabObserverCaptor.capture());
+        return mediator;
     }
 }

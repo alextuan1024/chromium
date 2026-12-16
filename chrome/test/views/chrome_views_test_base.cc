@@ -5,6 +5,7 @@
 #include "chrome/test/views/chrome_views_test_base.h"
 
 #include <memory>
+#include <utility>
 
 #include "build/build_config.h"
 #include "chrome/browser/ui/color/chrome_color_mixers.h"
@@ -17,15 +18,43 @@
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/test/ash_test_helper.h"
-#include "ui/views/test/views_test_helper_aura.h"
+#include "ash/test/ash_test_views_delegate.h"
+#include "chrome/test/base/testing_browser_process.h"
+#include "ui/views/test/views_test_helper.h"
 #endif
 
 namespace {
 
 #if BUILDFLAG(IS_CHROMEOS)
-std::unique_ptr<aura::test::AuraTestHelper> MakeTestHelper() {
-  return std::make_unique<ash::AshTestHelper>();
-}
+// ViewsTestHelper implementation for ChromeOS Ash tests using LocalState of
+// TestingBrowserProcess.
+class ChromeViewsAshTestHelper final : public views::ViewsTestHelper {
+ public:
+  explicit ChromeViewsAshTestHelper(
+      std::unique_ptr<views::TestViewsDelegate> views_delegate)
+      : ViewsTestHelper(views_delegate
+                            ? std::move(views_delegate)
+                            : std::make_unique<ash::AshTestViewsDelegate>()) {
+    ash_test_helper_.SetUp(
+        {.users = ash::AshTestHelper::InitParams::DefaultUsers(),
+         // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn().
+         // Many tests create their own UserManager before SetUp(), so
+         // UserSessionTestEnvironment is not available.
+         .use_legacy_login = true,
+         .local_state = TestingBrowserProcess::GetGlobal()->local_state()});
+  }
+  ChromeViewsAshTestHelper(const ChromeViewsAshTestHelper&) = delete;
+  ChromeViewsAshTestHelper& operator=(const ChromeViewsAshTestHelper&) = delete;
+  ~ChromeViewsAshTestHelper() override { ash_test_helper_.TearDown(); }
+
+  // views::ViewsTestHelper:
+  gfx::NativeWindow GetContext() override {
+    return ash_test_helper_.GetContext();
+  }
+
+ private:
+  ash::AshTestHelper ash_test_helper_;
+};
 #endif
 
 }  // namespace
@@ -39,16 +68,11 @@ ChromeViewsTestBase::ChromeViewsTestBase()
 ChromeViewsTestBase::~ChromeViewsTestBase() = default;
 
 void ChromeViewsTestBase::SetUp() {
-#if BUILDFLAG(IS_CHROMEOS)
-  views::ViewsTestHelperAura::SetAuraTestHelperFactory(&MakeTestHelper);
-#endif
-
   views::ViewsTestBase::SetUp();
 
-  // This is similar to calling set_test_views_delegate() with a
-  // ChromeTestViewsDelegate before the superclass SetUp(); however, this allows
-  // the framework to provide whatever TestViewsDelegate subclass it likes as a
-  // base.
+  // This is similar to overriding `CreateTestViewsDelegate()` to return a
+  // `ChromeTestViewsDelegate`; however, this allows the framework to provide
+  // whatever `TestViewsDelegate` subclass it likes as a base.
   test_views_delegate()->set_layout_provider(
       ChromeLayoutProvider::CreateLayoutProvider());
 
@@ -66,10 +90,6 @@ void ChromeViewsTestBase::SetUp() {
 void ChromeViewsTestBase::TearDown() {
   WebUIContentsPreloadManager::GetInstance()->ReenableNavigationForTesting();
 
-#if BUILDFLAG(IS_CHROMEOS)
-  views::ViewsTestHelperAura::SetAuraTestHelperFactory(nullptr);
-#endif
-
   ui::ColorProviderManager::ResetForTesting();
 
   views::ViewsTestBase::TearDown();
@@ -78,3 +98,11 @@ void ChromeViewsTestBase::TearDown() {
 std::unique_ptr<views::Widget> ChromeViewsTestBase::AllocateTestWidget() {
   return std::make_unique<ChromeTestWidget>();
 }
+
+#if BUILDFLAG(IS_CHROMEOS)
+std::unique_ptr<views::ViewsTestHelper>
+ChromeViewsTestBase::CreateViewsTestHelper(
+    std::unique_ptr<views::TestViewsDelegate> views_delegate) {
+  return std::make_unique<ChromeViewsAshTestHelper>(std::move(views_delegate));
+}
+#endif

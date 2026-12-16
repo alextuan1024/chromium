@@ -5,10 +5,12 @@
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/notreached.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/threading/thread_restrictions.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/sync/test/integration/encryption_helper.h"
 #include "chrome/browser/sync/test/integration/single_client_status_change_checker.h"
 #include "chrome/browser/sync/test/integration/sync_service_impl_harness.h"
@@ -18,7 +20,10 @@
 #include "components/data_sharing/public/features.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_switches.h"
+#include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/skills/features.h"
 #include "components/sync/base/data_type.h"
 #include "components/sync/base/features.h"
@@ -34,6 +39,11 @@
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
+#endif
+
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/metrics/desktop_session_duration/audible_contents_tracker.h"
+#include "chrome/browser/metrics/desktop_session_duration/desktop_session_duration_tracker.h"
 #endif
 
 namespace {
@@ -367,6 +377,74 @@ IN_PROC_BROWSER_TEST_F(SingleClientStandaloneTransportSyncTest,
       GetSyncService(0)->GetActiveDataTypes().Has(syncer::CONTACT_INFO));
 }
 
+// Session total duration is not instrumented on ChromeOS, and
+// `DesktopSessionDurationTracker` is desktop-only.
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+class SingleClientStandaloneTransportSessionDurationsSyncTest
+    : public SingleClientStandaloneTransportSyncTest {
+ public:
+  SingleClientStandaloneTransportSessionDurationsSyncTest() {
+    feature_list_.InitAndEnableFeature(
+        syncer::kSyncSessionDurationsWaitForRefreshTokens);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(SingleClientStandaloneTransportSessionDurationsSyncTest,
+                       PRE_DoesNotLogAuthErrorDurationOnStartup) {
+  ASSERT_TRUE(SignIn());
+  ASSERT_FALSE(GetSyncService(0)->IsSyncFeatureEnabled());
+}
+
+// Regression test for crbug.com/587739420: When the primary account is restored
+// synchronously from prefs at startup while refresh tokens load asynchronously
+// from `TokenWebData`, loading the valid refresh token must not emit a bogus
+// `NotOptedInToSyncWithAccountInAuthError` duration sample.
+IN_PROC_BROWSER_TEST_F(SingleClientStandaloneTransportSessionDurationsSyncTest,
+                       DoesNotLogAuthErrorDurationOnStartup) {
+  base::HistogramTester histogram_tester;
+
+  // Start an active session before profile initialization so
+  // `DesktopProfileSessionDurationsService` invokes `OnSessionStarted()` while
+  // refresh tokens are still loading asynchronously from `TokenWebData`. Using
+  // `OnAudioStart()` starts the session without requiring OS window focus and
+  // prevents parallel test-shard window deactivation from ending it early.
+  metrics::DesktopSessionDurationTracker* tracker =
+      metrics::DesktopSessionDurationTracker::Get();
+  static_cast<metrics::AudibleContentsTracker::Observer*>(tracker)
+      ->OnAudioStart();
+  ASSERT_TRUE(tracker->in_session());
+
+  ASSERT_TRUE(SetupClients());
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(GetProfile(0));
+  signin::WaitForRefreshTokensLoaded(identity_manager);
+  ASSERT_TRUE(identity_manager->HasPrimaryAccountWithRefreshToken(
+      signin::ConsentLevel::kSignin));
+  ASSERT_TRUE(tracker->in_session());
+
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDurationMax1Day.NotOptedInToSyncWithAccountInAuthError", 0);
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDuration.NotOptedInToSyncWithAccountInAuthError", 0);
+
+  static_cast<metrics::AudibleContentsTracker::Observer*>(tracker)
+      ->OnAudioEnd();
+  tracker->EndSessionForTesting();
+
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDurationMax1Day.NotOptedInToSyncWithAccountInAuthError", 0);
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDuration.NotOptedInToSyncWithAccountInAuthError", 0);
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDurationMax1Day.NotOptedInToSyncWithAccount", 1);
+  histogram_tester.ExpectTotalCount(
+      "Session.TotalDuration.NotOptedInToSyncWithAccount", 1);
+}
+#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+
 // ReplaceSyncWithSigninMigrationSyncTest is
 // disabled on CrOS as the signed in, non-syncing state does not exist.
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -522,26 +600,16 @@ IN_PROC_BROWSER_TEST_F(ReplaceSyncWithSigninMigrationSyncTest,
 // On ChromeOS, there exists no sync setup incomplete state.
 #if !BUILDFLAG(IS_CHROMEOS)
 // TODO(crbug.com/40067025): Remove these tests once
-// kMigrateOutOfSyncSetupIncompleteState and kUnoPhase2FollowUp are removed.
+// `switches::kMigrateOutOfSyncSetupIncompleteState` is removed.
 class SyncSetupIncompleteMigrationSyncTest : public SyncTest {
  public:
   SyncSetupIncompleteMigrationSyncTest() : SyncTest(SINGLE_CLIENT) {
-    std::vector<base::test::FeatureRef> features = {
-        switches::kMigrateOutOfSyncSetupIncompleteState,
-        syncer::kUnoPhase2FollowUp};
-    std::vector<base::test::FeatureRef> enabled_features;
-    std::vector<base::test::FeatureRef> disabled_features = {
-        // This is disabled because if enabled, the sync to sign-in migration is
-        // triggered which also migrates the sync setup incomplete users.
-        switches::kMigrateSyncingUserToSignedIn};
-    if (content::IsPreTest()) {
-      disabled_features.insert(disabled_features.end(), features.begin(),
-                               features.end());
-    } else {
-      enabled_features.insert(enabled_features.end(), features.begin(),
-                              features.end());
-    }
-    feature_list_.InitWithFeatures(enabled_features, disabled_features);
+    feature_list_.InitWithFeatureStates(
+        {// This is disabled because if enabled, the sync to sign-in migration
+         // is triggered which also migrates the sync setup incomplete users.
+         {switches::kMigrateSyncingUserToSignedIn, false},
+         {switches::kMigrateOutOfSyncSetupIncompleteState,
+          !content::IsPreTest()}});
   }
 
   // PRE_ tests use SetupSyncWithCustomSettings().

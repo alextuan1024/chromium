@@ -4,7 +4,6 @@
 
 #include "chrome/browser/ash/phonehub/browser_tabs_model_provider_impl.h"
 
-#include "base/memory/raw_ptr.h"
 #include "chromeos/ash/components/multidevice/remote_device_ref.h"
 #include "chromeos/ash/components/phonehub/browser_tabs_metadata_fetcher.h"
 #include "chromeos/ash/components/phonehub/browser_tabs_model.h"
@@ -82,13 +81,11 @@ void BrowserTabsModelProviderImpl::AttemptBrowserTabsModelUpdate() {
     return;
   }
 
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  bool was_fetch_successful = open_tabs->GetAllForeignSessions(
-      &sessions,
-      sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::kPresentable);
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      open_tabs->GetAllForeignSessions(sync_sessions::OpenTabsUIDelegate::
+                                           ForeignSessionFilter::kPresentable);
   // No tabs were found, clear all tab metadata.
-  if (!was_fetch_successful) {
+  if (sessions.empty()) {
     InvalidateWeakPtrsAndClearTabMetadata(/*is_tab_sync_enabled=*/true);
     return;
   }

@@ -31,6 +31,8 @@ import androidx.annotation.ColorInt;
 import androidx.annotation.IntDef;
 import androidx.annotation.VisibleForTesting;
 
+import com.google.errorprone.annotations.RestrictedApi;
+
 import org.jni_zero.CalledByNative;
 import org.jni_zero.CalledByNativeForTesting;
 import org.jni_zero.JniType;
@@ -43,7 +45,6 @@ import org.chromium.base.Log;
 import org.chromium.base.ObserverList;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
 import org.chromium.base.TraceEvent;
 import org.chromium.base.TriState;
 import org.chromium.base.TriStateUtils;
@@ -68,7 +69,7 @@ import org.chromium.chrome.browser.content.ContentUtils;
 import org.chromium.chrome.browser.content.WebContentsFactory;
 import org.chromium.chrome.browser.desktop_site.DesktopSiteUtils;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.history.HistoryManagerUtils;
+import org.chromium.chrome.browser.history.IncognitoHistoryDisclaimerCoordinator;
 import org.chromium.chrome.browser.native_page.NativePageAssassin;
 import org.chromium.chrome.browser.native_page.NativePageFactory;
 import org.chromium.chrome.browser.night_mode.NightModeUtils;
@@ -78,7 +79,6 @@ import org.chromium.chrome.browser.pdf.PdfInfo;
 import org.chromium.chrome.browser.pdf.PdfUtils;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.rlz.RevenueStats;
-import org.chromium.chrome.browser.selection.CompositeSelectionActionMenuDelegate;
 import org.chromium.chrome.browser.selection.TextSelectionActionMenuDelegate;
 import org.chromium.chrome.browser.settings.SettingsInTab;
 import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
@@ -108,6 +108,7 @@ import org.chromium.components.security_state.SecurityStateModel;
 import org.chromium.components.sensitive_content.SensitiveContentClient;
 import org.chromium.components.sensitive_content.SensitiveContentFeatures;
 import org.chromium.components.split_tabs.SplitTabId;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.components.tabs.DetachReason;
 import org.chromium.components.tabs.TabAlert;
 import org.chromium.components.url_formatter.UrlFormatter;
@@ -115,7 +116,6 @@ import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.components.web_distiller.core.WebDistillerUrlUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.NavigationResult;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.ViewEventSink;
 import org.chromium.content_public.browser.ViewFocusChangeSuppression;
 import org.chromium.content_public.browser.Visibility;
@@ -123,6 +123,7 @@ import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContentsAccessibility;
 import org.chromium.content_public.browser.back_forward_transition.AnimationStage;
 import org.chromium.content_public.browser.navigation_controller.UserAgentOverrideOption;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.base.ImmutableWeakReference;
 import org.chromium.ui.base.PageTransition;
 import org.chromium.ui.base.ViewAndroidDelegate;
@@ -228,7 +229,7 @@ class TabImpl implements Tab {
     @Nullable AutofillProvider mAutofillProvider;
     private @Nullable PrefChangeRegistrar mPrefChangeRegistrar;
 
-    private @Nullable CompositeSelectionActionMenuDelegate mSelectionActionMenuDelegate;
+    private @Nullable TextSelectionActionMenuDelegate mSelectionActionMenuDelegate;
 
     /**
      * The {@link TabViewManager} associated with this Tab that is responsible for managing custom
@@ -318,7 +319,8 @@ class TabImpl implements Tab {
     private long mTimestampMillis = INVALID_TIMESTAMP;
     private int mParentId = INVALID_TAB_ID;
     private int mRootId;
-    private @Nullable Token mTabGroupId;
+    private @Nullable TabGroupId mTabGroupId;
+    private @Nullable SplitTabId mSplitTabId;
     private boolean mTabHasSensitiveContent;
     private boolean mIsPinned;
     private @TabAlert int mAlertState = TabAlert.NONE;
@@ -469,12 +471,15 @@ class TabImpl implements Tab {
 
     @Override
     public Context getContext() {
-        if (getWindowAndroid() == null) {
+        WindowAndroid window = getWindowAndroid();
+        if (window == null || window.isDestroyed()) {
             return getThemedApplicationContext();
         }
-        Context context = getWindowAndroid().getContext().get();
-        assumeNonNull(context);
-        return context == context.getApplicationContext() ? getThemedApplicationContext() : context;
+        Context context = window.getContext().get();
+        if (context == null || context == context.getApplicationContext()) {
+            return getThemedApplicationContext();
+        }
+        return context;
     }
 
     @Override
@@ -526,6 +531,9 @@ class TabImpl implements Tab {
         // Intentionally do NOT call updateWindowAndroid(null): mWindowAndroid is preserved while
         // detached so callers of getWindowAndroid() do not crash with NullPointerException, while
         // callers (e.g. ReparentingTask#detach()) clear webContents.setTopLevelNativeWindow(null).
+        if (mWebContents != null && mNativeTabAndroid != 0) {
+            TabImplJni.get().updateColorProviderSource(mNativeTabAndroid);
+        }
         updateIsDetachedFromActivity(/* window= */ null);
         mTabViewManager.onDetachedFromWindow();
         mNativePageController.onDetachFromWindow(getActivity(mWindowAndroid));
@@ -946,7 +954,8 @@ class TabImpl implements Tab {
         try (TraceEvent e = TraceEvent.scoped("Tab.loadUrl")) {
             boolean shouldIntercept = isTabInBrowser() && !isDormant();
             if (shouldIntercept
-                    && HistoryManagerUtils.maybeInterceptLoadUrl(this, params.getUrl())) {
+                    && IncognitoHistoryDisclaimerCoordinator.maybeInterceptLoadUrl(
+                            this, params.getUrl())) {
                 params.destroyAdditionalNavigationParams();
                 return new LoadUrlResult(
                         TabLoadStatus.PAGE_LOAD_FAILED, /* navigationHandle= */ null);
@@ -1362,6 +1371,7 @@ class TabImpl implements Tab {
         return mNativeTabAndroid != 0;
     }
 
+    @CalledByNative
     @Override
     public boolean isDestroyed() {
         return mIsDestroyed;
@@ -1460,6 +1470,7 @@ class TabImpl implements Tab {
             }
 
             for (TabObserver observer : mObservers) observer.onShown(this, type);
+            TabImplJni.get().sendDidBecomeVisibleUpdate(mNativeTabAndroid);
 
             // Update the timestamp only after notifying observers, since onShown() observers may
             // read the previous value.
@@ -1491,6 +1502,11 @@ class TabImpl implements Tab {
         try (TraceEvent e = TraceEvent.scoped("Tab.hide");
                 ScopedServiceBindingBatch scope = ScopedServiceBindingBatch.scoped()) {
             if (isHidden()) return;
+
+            if (mNativeTabAndroid != 0) {
+                TabImplJni.get().sendWillBecomeHiddenUpdate(mNativeTabAndroid);
+            }
+
             mIsHidden = true;
             updateInteractableState();
             updateWebContentsVisibility();
@@ -1831,7 +1847,8 @@ class TabImpl implements Tab {
         setLastNavigationCommittedTimestampMillis(state.lastNavigationCommittedTimestampMillis);
         assumeNonNull(state.contentsState);
         mUrl = new GURL(state.contentsState.getVirtualUrlFromState());
-        setTitle(assumeNonNull(state.contentsState.getDisplayTitleFromState()));
+        String displayTitle = state.contentsState.getDisplayTitleFromState();
+        setTitle(displayTitle != null ? displayTitle : "");
         mTabLaunchTypeAtCreation = state.tabLaunchTypeAtCreation;
         if (mParentId == INVALID_TAB_ID) {
             mParentId = state.parentId;
@@ -1884,6 +1901,9 @@ class TabImpl implements Tab {
         if (webContents != null) {
             assert mWindowAndroid != null;
             webContents.setTopLevelNativeWindow(mWindowAndroid);
+            if (mNativeTabAndroid != 0) {
+                TabImplJni.get().updateColorProviderSource(mNativeTabAndroid);
+            }
         }
 
         if (windowAndroid != null) {
@@ -2122,7 +2142,12 @@ class TabImpl implements Tab {
             String downloadUrl = PdfUtils.getPdfReDownloadUrlForNavigation(url, isPdf);
             if (downloadUrl != null) {
                 // When the download url is not null, we are navigating to a pdf native page which
-                // requires re-download. Load the download url to trigger the re-download.
+                // requires re-download. Dismiss any attached native page so stale content (e.g. a
+                // previously viewed PDF after history traversal) is not shown under the new omnibox
+                // URL while re-downloading.
+                showRenderedPage();
+                if (isDestroyed()) return;
+                // Load the download url to trigger the re-download.
                 var param = new LoadUrlParams(downloadUrl);
                 // To avoid a SameSite=strict cookie bypass, it is important to preserve whether the
                 // navigation was renderer initiated and what its initiator origin was.
@@ -2188,8 +2213,8 @@ class TabImpl implements Tab {
 
     //////////////
 
-    /** Returns whether the renderer is currently unresponsive. */
-    boolean isRendererUnresponsive() {
+    @Override
+    public boolean isRendererUnresponsive() {
         return mIsRendererUnresponsive;
     }
 
@@ -2480,7 +2505,7 @@ class TabImpl implements Tab {
                             createTabContextMenuPopulatorFactory());
 
             mWebContents.notifyRendererPreferenceUpdate();
-            addTextSelectionActionMenuDelegate(webContents);
+            getOrCreateSelectionActionMenuDelegate(webContents);
             initAutofillPrefObserver();
             updateAutofillProviderState();
             TabHelpers.initWebContentsHelpers(this);
@@ -2716,7 +2741,7 @@ class TabImpl implements Tab {
         if (prefs == null) {
             return;
         }
-        mPrefChangeRegistrar = new PrefChangeRegistrar(prefs);
+        mPrefChangeRegistrar = prefs.createPrefChangeRegistrar();
         mPrefChangeRegistrar.addObserver(
                 AUTOFILL_PREF_USES_VIRTUAL_STRUCTURE, this::updateAutofillProviderState);
     }
@@ -2735,6 +2760,9 @@ class TabImpl implements Tab {
             if (mAutofillProvider != null) {
                 mAutofillProvider.destroy();
                 mAutofillProvider = null;
+            }
+            if (mSelectionActionMenuDelegate != null) {
+                mSelectionActionMenuDelegate.setAutofillDelegate(null);
             }
             return false; // Autofill provider can't be prepared.
         }
@@ -2806,14 +2834,14 @@ class TabImpl implements Tab {
         }
     }
 
-    private @Nullable CompositeSelectionActionMenuDelegate getOrCreateSelectionActionMenuDelegate(
+    private @Nullable TextSelectionActionMenuDelegate getOrCreateSelectionActionMenuDelegate(
             WebContents webContents) {
         SelectionPopupController controller = SelectionPopupController.fromWebContents(webContents);
         if (controller == null) {
             return null;
         }
         if (mSelectionActionMenuDelegate == null) {
-            mSelectionActionMenuDelegate = new CompositeSelectionActionMenuDelegate();
+            mSelectionActionMenuDelegate = new TextSelectionActionMenuDelegate(this);
             controller.setSelectionActionMenuDelegate(mSelectionActionMenuDelegate);
         }
         return mSelectionActionMenuDelegate;
@@ -2822,24 +2850,14 @@ class TabImpl implements Tab {
     private void addAutofillItemsToSelectionActionMenu(WebContents webContents) {
         assert webContents != null;
         assert mAutofillProvider != null;
-        CompositeSelectionActionMenuDelegate compositeDelegate =
+        TextSelectionActionMenuDelegate delegate =
                 getOrCreateSelectionActionMenuDelegate(webContents);
-        if (compositeDelegate == null) return;
-        AutofillSelectionActionMenuDelegate selectionActionMenuDelegate =
+        if (delegate == null) return;
+        AutofillSelectionActionMenuDelegate autofillDelegate =
                 new AutofillSelectionActionMenuDelegate();
-        selectionActionMenuDelegate.setAutofillSelectionMenuItemHelper(
+        autofillDelegate.setAutofillSelectionMenuItemHelper(
                 new AutofillSelectionMenuItemHelper(mAutofillProvider));
-        compositeDelegate.addDelegate(selectionActionMenuDelegate);
-    }
-
-    private void addTextSelectionActionMenuDelegate(WebContents webContents) {
-        assert webContents != null;
-        CompositeSelectionActionMenuDelegate compositeDelegate =
-                getOrCreateSelectionActionMenuDelegate(webContents);
-        if (compositeDelegate == null) return;
-        TextSelectionActionMenuDelegate textSelectionDelegate =
-                new TextSelectionActionMenuDelegate(this);
-        compositeDelegate.addDelegate(textSelectionDelegate);
+        delegate.setAutofillDelegate(autofillDelegate);
     }
 
     @CalledByNative
@@ -2905,13 +2923,13 @@ class TabImpl implements Tab {
 
     @Override
     @CalledByNative
-    public @JniType("std::optional<base::Token>") @Nullable Token getTabGroupId() {
+    public @JniType("std::optional<tab_groups::TabGroupId>") @Nullable TabGroupId getTabGroupId() {
         return mTabGroupId;
     }
 
     @Override
-    public void setTabGroupId(@Nullable Token tabGroupId) {
-        assert tabGroupId == null || !tabGroupId.isZero() : "A TabGroupId token must be non-zero.";
+    public void setTabGroupId(@Nullable TabGroupId tabGroupId) {
+        assert tabGroupId == null || !tabGroupId.isEmpty() : "A TabGroupId token must be non-zero.";
         if (Objects.equals(mTabGroupId, tabGroupId) || isDestroyed()) return;
         mTabGroupId = tabGroupId;
         for (TabObserver observer : mObservers) {
@@ -2924,16 +2942,57 @@ class TabImpl implements Tab {
     }
 
     @Override
-    public @Nullable SplitTabId getSplitTabId() {
-        // TODO(crbug.com/585322243): Implement this.
-        return null;
+    @CalledByNative
+    public @JniType("std::optional<split_tabs::SplitTabId>") @Nullable SplitTabId getSplitTabId() {
+        return mSplitTabId;
+    }
+
+    @VisibleForTesting
+    @RestrictedApi(
+            explanation = "Should only be called by TabImpl or tests.",
+            allowedOnPath = ".*/(TabImpl|.*Test)\\.java$|.*/(javatests|junit)/.*\\.java$")
+    public void setSplitTabId(@Nullable SplitTabId splitTabId) {
+        if (Objects.equals(mSplitTabId, splitTabId) || isDestroyed()) return;
+
+        // Only update the cached mSplitTabId field here.
+        //
+        // Unlike isPinned and tabGroupId, a Split View contains multiple tabs that native
+        // TabStripCollection::CreateSplit() and Unsplit() move one at a time. Notifying
+        // observers while those tabs are still being moved would expose partially updated state
+        // (for example, only one tab having the new SplitTabId) and could let an observer modify
+        // or destroy the SplitTabCollection while native code is still iterating over it.
+        //
+        // Therefore, we shouldn't notify any observer here. Instead, TabCollectionTabModelImpl will
+        // notify TabObservers by calling onSplitTabIdChanged() after a Split View change completes.
+        mSplitTabId = splitTabId;
+    }
+
+    @Override
+    public void onSplitTabIdChanged(@Nullable SplitTabId splitTabId) {
+        if (isDestroyed()) return;
+        assert Objects.equals(mSplitTabId, splitTabId)
+                : "mSplitTabId does not match splitTabId. onSplitTabIdChanged() must be called"
+                        + " after setSplitTabId(), and observers must not mutate Split Views"
+                        + " during notifications.";
+
+        for (TabObserver observer : mObservers) {
+            observer.onSplitTabIdChanged(this, splitTabId);
+        }
+
+        // A TabObserver above may have destroyed this tab and cleared mNativeTabAndroid.
+        if (mNativeTabAndroid != 0) {
+            TabImplJni.get().notifySplitTabChanged(mNativeTabAndroid, splitTabId);
+        }
     }
 
     @CalledByNative
     private void updateParentCollectionProperties(
-            boolean isPinned, @Nullable @JniType("std::optional<base::Token>") Token tabGroupId) {
+            boolean isPinned,
+            @Nullable @JniType("std::optional<tab_groups::TabGroupId>") TabGroupId tabGroupId,
+            @Nullable @JniType("std::optional<split_tabs::SplitTabId>") SplitTabId splitTabId) {
         setIsPinned(isPinned);
         setTabGroupId(tabGroupId);
+        setSplitTabId(splitTabId);
     }
 
     @Override
@@ -3051,8 +3110,11 @@ class TabImpl implements Tab {
             mAutofillProvider.destroy();
             mAutofillProvider = null;
         }
-        // mSelectionActionMenuDelegate needs to be null'ed out because a new web contents will add
-        // more providers to it.
+        // mSelectionActionMenuDelegate needs to be null'ed out because a new web contents will
+        // create a new delegate.
+        if (mSelectionActionMenuDelegate != null) {
+            mSelectionActionMenuDelegate.setAutofillDelegate(null);
+        }
         mSelectionActionMenuDelegate = null;
 
         if (mContentView != null) {
@@ -3335,6 +3397,7 @@ class TabImpl implements Tab {
                             ? mWindowAndroid
                             : null;
             mWebContents.setTopLevelNativeWindow(window);
+            TabImplJni.get().updateColorProviderSource(mNativeTabAndroid);
             updateWebContentsVisibility();
         }
     }
@@ -3497,6 +3560,8 @@ class TabImpl implements Tab {
                 TabWebContentsDelegateAndroidImpl delegate,
                 ContextMenuPopulatorFactory contextMenuPopulatorFactory);
 
+        void updateColorProviderSource(long nativeTabAndroid);
+
         @JniType("tabs::TabDestroyStatus")
         int destroyWebContents(long nativeTabAndroid);
 
@@ -3524,13 +3589,21 @@ class TabImpl implements Tab {
 
         void notifyTabGroupChanged(
                 long nativeTabAndroid,
-                @JniType("std::optional<base::Token>") @Nullable Token tabGroupId);
+                @JniType("std::optional<tab_groups::TabGroupId>") @Nullable TabGroupId tabGroupId);
+
+        void notifySplitTabChanged(
+                long nativeTabAndroid,
+                @JniType("std::optional<split_tabs::SplitTabId>") @Nullable SplitTabId splitTabId);
 
         void onDraggingStateChanged(long nativeTabAndroid, boolean isDragging);
 
         void sendDidActivateUpdate(long nativeTabAndroid);
 
         void sendWillDeactivateUpdate(long nativeTabAndroid);
+
+        void sendDidBecomeVisibleUpdate(long nativeTabAndroid);
+
+        void sendWillBecomeHiddenUpdate(long nativeTabAndroid);
 
         void sendDidInsertUpdate(long nativeTabAndroid);
 

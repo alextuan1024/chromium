@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -16,6 +17,7 @@
 #include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h"
+#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_tester.h"
 #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
@@ -26,28 +28,38 @@
 #include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_encoding_options.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_rtp_encoding_parameters.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_rtp_send_parameters.h"
+#include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_rtp_transceiver_direction.h"
+#include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_rtp_transceiver_init.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_rtc_set_parameter_options.h"
+#include "third_party/blink/renderer/bindings/modules/v8/v8_union_mediastreamtrack_string.h"
 #include "third_party/blink/renderer/core/workers/custom_event_message.h"
 #include "third_party/blink/renderer/modules/mediastream/media_stream.h"
+#include "third_party/blink/renderer/modules/peerconnection/fake_rtc_rtp_transceiver_impl.h"
 #include "third_party/blink/renderer/modules/peerconnection/mock_rtc_peer_connection_handler_platform.h"
 #include "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h"
 #include "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection_handler.h"
+#include "third_party/blink/renderer/modules/peerconnection/rtc_rtp_receiver.h"
 #include "third_party/blink/renderer/modules/peerconnection/rtc_rtp_script_transform.h"
+#include "third_party/blink/renderer/modules/peerconnection/rtc_rtp_script_transformer.h"
 #include "third_party/blink/renderer/modules/peerconnection/rtc_rtp_sender_encoded_source.h"
+#include "third_party/blink/renderer/modules/peerconnection/rtc_rtp_transceiver.h"
 #include "third_party/blink/renderer/platform/bindings/exception_code.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/member.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
+#include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_encoded_audio_stream_transformer.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_encoded_video_stream_transformer.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_rtp_sender_platform.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_stats.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_void_request.h"
+#include "third_party/blink/renderer/platform/peerconnection/sframe_encryptor_adapter.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
+#include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 #include "third_party/webrtc/api/dtls_transport_interface.h"
@@ -72,6 +84,11 @@ class FakeRTCRtpSenderPlatform : public RTCRtpSenderPlatform {
         video_transformer_(std::make_unique<RTCEncodedVideoStreamTransformer>(
             blink::scheduler::GetSingleThreadTaskRunnerForTesting(),
             /*metronome=*/nullptr)) {}
+  FakeRTCRtpSenderPlatform(
+      RTCEncodedAudioStreamTransformer* external_audio_transformer,
+      RTCEncodedVideoStreamTransformer* external_video_transformer)
+      : external_audio_transformer_(external_audio_transformer),
+        external_video_transformer_(external_video_transformer) {}
   ~FakeRTCRtpSenderPlatform() override = default;
 
   std::unique_ptr<RTCRtpSenderPlatform> ShallowCopy() const override {
@@ -110,11 +127,13 @@ class FakeRTCRtpSenderPlatform : public RTCRtpSenderPlatform {
   void SetStreams(const Vector<String>& stream_ids) override {}
   RTCEncodedAudioStreamTransformer* GetEncodedAudioStreamTransformer()
       const override {
-    return audio_transformer_.get();
+    return external_audio_transformer_ ? external_audio_transformer_.get()
+                                       : audio_transformer_.get();
   }
   RTCEncodedVideoStreamTransformer* GetEncodedVideoStreamTransformer()
       const override {
-    return video_transformer_.get();
+    return external_video_transformer_ ? external_video_transformer_.get()
+                                       : video_transformer_.get();
   }
 
   scoped_refptr<webrtc::EncodedVideoFrameInjectorInterface>
@@ -130,7 +149,7 @@ class FakeRTCRtpSenderPlatform : public RTCRtpSenderPlatform {
     return nullptr;
   }
 
-  webrtc::RTCErrorOr<scoped_refptr<webrtc::SframeEncryptorInterface>>
+  webrtc::RTCErrorOr<std::unique_ptr<SframeEncryptorAdapter>>
   CreateSframeEncryptor(const webrtc::SframeEncryptorInit& init) override {
     return webrtc::RTCError::UnsupportedOperation();
   }
@@ -166,6 +185,10 @@ class FakeRTCRtpSenderPlatform : public RTCRtpSenderPlatform {
  private:
   std::unique_ptr<RTCEncodedAudioStreamTransformer> audio_transformer_;
   std::unique_ptr<RTCEncodedVideoStreamTransformer> video_transformer_;
+  raw_ptr<RTCEncodedAudioStreamTransformer> external_audio_transformer_ =
+      nullptr;
+  raw_ptr<RTCEncodedVideoStreamTransformer> external_video_transformer_ =
+      nullptr;
 };
 
 // Simulates a native layer that successfully returns an active encoding.
@@ -210,6 +233,22 @@ class RejectingFakeRTCRtpSenderPlatform : public FakeRTCRtpSenderPlatform {
   }
 };
 
+// Captures in-flight ReplaceTrack requests so tests can settle them manually.
+class PendingReplaceTrackFakeRTCRtpSenderPlatform
+    : public FakeRTCRtpSenderPlatform {
+ public:
+  void ReplaceTrack(MediaStreamComponent*, RTCVoidRequest* request) override {
+    pending_replace_track_requests_.push_back(request);
+  }
+
+  Vector<Persistent<RTCVoidRequest>> TakePendingRequests() {
+    return std::move(pending_replace_track_requests_);
+  }
+
+ private:
+  Vector<Persistent<RTCVoidRequest>> pending_replace_track_requests_;
+};
+
 class MockTransformedFrameCallback : public webrtc::TransformedFrameCallback {
  public:
   MOCK_METHOD(void,
@@ -244,6 +283,58 @@ class RTCRtpSenderTest : public testing::Test {
     return MakeGarbageCollected<RTCRtpSender>(
         pc, std::move(platform), std::move(kind), nullptr, MediaStreamVector(),
         false, blink::scheduler::GetSingleThreadTaskRunnerForTesting());
+  }
+
+  struct ReplaceTrackSettlement {
+    bool succeed_fulfilled = false;
+    bool succeed_rejected = false;
+    bool fail_fulfilled = false;
+    bool fail_rejected = false;
+  };
+
+  // Starts two replaceTrack() calls, closes the peer connection while both are
+  // in flight, settles one with success and the other with failure, and returns
+  // the resulting promise states.
+  std::optional<ReplaceTrackSettlement>
+  RunReplaceTrackAndClosePeerConnection() {
+    V8TestingScope scope;
+    RTCPeerConnection* pc = CreatePC(scope);
+    EXPECT_TRUE(pc);
+    if (!pc) {
+      return std::nullopt;
+    }
+
+    auto platform =
+        std::make_unique<PendingReplaceTrackFakeRTCRtpSenderPlatform>();
+    PendingReplaceTrackFakeRTCRtpSenderPlatform* platform_ptr = platform.get();
+    RTCRtpSender* sender = CreateSender(pc, std::move(platform));
+
+    ScriptPromise<IDLUndefined> succeed_promise = sender->replaceTrack(
+        scope.GetScriptState(), nullptr, scope.GetExceptionState());
+    ScriptPromise<IDLUndefined> fail_promise = sender->replaceTrack(
+        scope.GetScriptState(), nullptr, scope.GetExceptionState());
+    Vector<Persistent<RTCVoidRequest>> requests =
+        platform_ptr->TakePendingRequests();
+    EXPECT_EQ(requests.size(), 2u);
+    if (requests.size() != 2u) {
+      return std::nullopt;
+    }
+
+    ScriptPromiseTester succeed_tester(scope.GetScriptState(), succeed_promise);
+    ScriptPromiseTester fail_tester(scope.GetScriptState(), fail_promise);
+
+    pc->close();
+    requests[0]->RequestSucceeded();
+    requests[1]->RequestFailed(
+        webrtc::RTCError(webrtc::RTCErrorType::INVALID_STATE, "Closed"));
+    scope.PerformMicrotaskCheckpoint();
+
+    return ReplaceTrackSettlement{
+        .succeed_fulfilled = succeed_tester.IsFulfilled(),
+        .succeed_rejected = succeed_tester.IsRejected(),
+        .fail_fulfilled = fail_tester.IsFulfilled(),
+        .fail_rejected = fail_tester.IsRejected(),
+    };
   }
 
  protected:
@@ -568,6 +659,237 @@ TEST_F(RTCRtpSenderTest, SetParametersFailsOnNativeRejection) {
   EXPECT_EQ(exception->name(), "OperationError");
 }
 
+namespace {
+
+RTCRtpScriptTransform::GenerateKeyFrameRequestResult RunGenerateKeyFrame(
+    RTCRtpSender* sender,
+    const String& rid,
+    Vector<String>* selected_rids) {
+  auto result =
+      RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kInvalidState;
+  bool called = false;
+  selected_rids->clear();
+  sender->GenerateKeyFrame(
+      rid, blink::scheduler::GetSingleThreadTaskRunnerForTesting(),
+      CrossThreadBindOnce(
+          [](bool* called_out,
+             RTCRtpScriptTransform::GenerateKeyFrameRequestResult* result_out,
+             Vector<String>* rids_out,
+             const RTCRtpScriptTransform::GenerateKeyFrameRequestResult r,
+             Vector<String> rids) {
+            *called_out = true;
+            *result_out = r;
+            *rids_out = std::move(rids);
+          },
+          CrossThreadUnretained(&called), CrossThreadUnretained(&result),
+          CrossThreadUnretained(selected_rids)),
+      CrossThreadBindOnce(
+          [](const RTCRtpScriptTransform::GenerateKeyFrameRequestResult) {}));
+  test::RunPendingTasks();
+  EXPECT_TRUE(called);
+  return result;
+}
+
+}  // namespace
+
+TEST_F(RTCRtpSenderTest, GenerateKeyFrameSelectsActiveLayers) {
+  V8TestingScope scope;
+  RTCPeerConnection* pc = CreatePC(scope);
+  ASSERT_TRUE(pc);
+
+  auto platform = std::make_unique<EncodingsFakeRTCRtpSenderPlatform>();
+  webrtc::RtpEncodingParameters layer0;
+  layer0.rid = "0";
+  layer0.active = true;
+  webrtc::RtpEncodingParameters layer1;
+  layer1.rid = "1";
+  layer1.active = false;
+  webrtc::RtpEncodingParameters layer2;
+  layer2.rid = "2";
+  layer2.active = true;
+  platform->last_encodings_ = {layer0, layer1, layer2};
+
+  auto* platform_ptr = platform.get();
+  auto* sender = CreateSender(pc, std::move(platform));
+
+  // Without a track attached (even with no transceiver), GenerateKeyFrame
+  // selects the active layers and delegates to the platform sender.
+  Vector<String> selected_rids;
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kSuccess);
+  EXPECT_THAT(selected_rids, testing::ElementsAre("0", "2"));
+  EXPECT_EQ(platform_ptr->generate_keyframe_call_count_, 1);
+
+  auto* dummy_transceiver = pc->addTransceiver(
+      MakeGarbageCollected<V8UnionMediaStreamTrackOrString>("video"),
+      RTCRtpTransceiverInit::Create(), scope.GetExceptionState());
+  ASSERT_TRUE(dummy_transceiver);
+  sender->SetTrack(dummy_transceiver->receiver()->track());
+
+  // Ridless call selects all active layers ("0" and "2") in order.
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kSuccess);
+  EXPECT_THAT(selected_rids, testing::ElementsAre("0", "2"));
+
+  // Requesting an inactive layer ("1") fails with kNotFound.
+  EXPECT_EQ(RunGenerateKeyFrame(sender, "1", &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kNotFound);
+  EXPECT_TRUE(selected_rids.empty());
+
+  // Legacy SSRC simulcast (multiple active encodings with empty rid)
+  // deduplicates `selected_rids` to a single empty string.
+  webrtc::RtpEncodingParameters ssrc_layer;
+  ssrc_layer.active = true;
+  platform_ptr->last_encodings_ = {ssrc_layer, ssrc_layer};
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kSuccess);
+  EXPECT_THAT(selected_rids, testing::ElementsAre(""));
+
+  // Closed PeerConnection returns kClosedOrStopped without calling platform.
+  int call_count_before_close = platform_ptr->generate_keyframe_call_count_;
+  pc->close();
+  EXPECT_EQ(
+      RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+      RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kClosedOrStopped);
+  EXPECT_TRUE(selected_rids.empty());
+  EXPECT_EQ(platform_ptr->generate_keyframe_call_count_,
+            call_count_before_close);
+}
+
+TEST_F(RTCRtpSenderTest,
+       GenerateKeyFrameSelectsActiveRidsWhenTransceiverInactive) {
+  V8TestingScope scope;
+  RTCPeerConnection* pc = CreatePC(scope);
+  ASSERT_TRUE(pc);
+
+  auto platform = std::make_unique<EncodingsFakeRTCRtpSenderPlatform>();
+  webrtc::RtpEncodingParameters layer0;
+  layer0.rid = "0";
+  layer0.active = true;
+  webrtc::RtpEncodingParameters layer1;
+  layer1.rid = "1";
+  layer1.active = false;
+  webrtc::RtpEncodingParameters layer2;
+  layer2.rid = "2";
+  layer2.active = true;
+  platform->last_encodings_ = {layer0, layer1, layer2};
+
+  auto* platform_ptr = platform.get();
+  auto* sender = CreateSender(pc, std::move(platform));
+
+  auto* dummy_transceiver = pc->addTransceiver(
+      MakeGarbageCollected<V8UnionMediaStreamTrackOrString>("video"),
+      RTCRtpTransceiverInit::Create(), scope.GetExceptionState());
+  ASSERT_TRUE(dummy_transceiver);
+  sender->SetTrack(dummy_transceiver->receiver()->track());
+
+  auto task_runner = blink::scheduler::GetSingleThreadTaskRunnerForTesting();
+  auto* inactive_transceiver = MakeGarbageCollected<RTCRtpTransceiver>(
+      pc,
+      std::make_unique<FakeRTCRtpTransceiverImpl>(
+          "0", FakeRTCRtpSenderImpl("track_id", {}, task_runner),
+          FakeRTCRtpReceiverImpl("recv_id", {}, task_runner),
+          webrtc::RtpTransceiverDirection::kInactive,
+          webrtc::RtpTransceiverDirection::kInactive),
+      sender, dummy_transceiver->receiver());
+  ASSERT_TRUE(inactive_transceiver->currentDirection().has_value());
+  EXPECT_EQ(inactive_transceiver->currentDirection()->AsEnum(),
+            V8RTCRtpTransceiverDirection::Enum::kInactive);
+
+  // While the transceiver is negotiated inactive, `GenerateKeyFrame` still
+  // selects the active layers and delegates to the platform sender (WebRTC
+  // treats non-sending senders as a no-op).
+  Vector<String> selected_rids;
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kSuccess);
+  EXPECT_THAT(selected_rids, testing::ElementsAre("0", "2"));
+  EXPECT_EQ(platform_ptr->generate_keyframe_call_count_, 1);
+}
+
+TEST_F(RTCRtpSenderTest, GenerateKeyFrameRejectsNotFoundWhenNoActiveLayers) {
+  V8TestingScope scope;
+  RTCPeerConnection* pc = CreatePC(scope);
+  ASSERT_TRUE(pc);
+
+  auto platform = std::make_unique<EncodingsFakeRTCRtpSenderPlatform>();
+  webrtc::RtpEncodingParameters layer0;
+  layer0.rid = "0";
+  layer0.active = false;
+  webrtc::RtpEncodingParameters layer1;
+  layer1.rid = "1";
+  layer1.active = false;
+  platform->last_encodings_ = {layer0, layer1};
+
+  auto* sender = CreateSender(pc, std::move(platform));
+
+  Vector<String> selected_rids;
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kNotFound);
+  EXPECT_TRUE(selected_rids.empty());
+}
+
+TEST_F(RTCRtpSenderTest, GenerateKeyFrameRejectsNotFoundWhenTrackEnded) {
+  V8TestingScope scope;
+  RTCPeerConnection* pc = CreatePC(scope);
+  ASSERT_TRUE(pc);
+
+  auto platform = std::make_unique<EncodingsFakeRTCRtpSenderPlatform>();
+  webrtc::RtpEncodingParameters layer0;
+  layer0.rid = "0";
+  layer0.active = true;
+  platform->last_encodings_ = {layer0};
+
+  auto* platform_ptr = platform.get();
+  auto* sender = CreateSender(pc, std::move(platform));
+
+  auto* dummy_transceiver = pc->addTransceiver(
+      MakeGarbageCollected<V8UnionMediaStreamTrackOrString>("video"),
+      RTCRtpTransceiverInit::Create(), scope.GetExceptionState());
+  ASSERT_TRUE(dummy_transceiver);
+  MediaStreamTrack* track = dummy_transceiver->receiver()->track();
+  sender->SetTrack(track);
+  track->stopTrack(scope.GetExecutionContext());
+  ASSERT_TRUE(track->Ended());
+
+  Vector<String> selected_rids;
+  EXPECT_EQ(RunGenerateKeyFrame(sender, /*rid=*/String(), &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kNotFound);
+  EXPECT_TRUE(selected_rids.empty());
+  EXPECT_EQ(RunGenerateKeyFrame(sender, "0", &selected_rids),
+            RTCRtpScriptTransform::GenerateKeyFrameRequestResult::kNotFound);
+  EXPECT_TRUE(selected_rids.empty());
+  EXPECT_EQ(platform_ptr->generate_keyframe_call_count_, 0);
+}
+
+// Regression test for crbug.com/595034511. Verify that when
+// WebRtcDeferReplaceTrackTask is enabled, closing the peer connection while
+// replaceTrack() is in flight leaves the promise pending.
+TEST_F(RTCRtpSenderTest,
+       ReplaceTrackLeavesPromisePendingAfterPeerConnectionClose) {
+  ScopedWebRtcDeferReplaceTrackTaskForTest scoped_feature(true);
+  std::optional<ReplaceTrackSettlement> result =
+      RunReplaceTrackAndClosePeerConnection();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(result->succeed_fulfilled);
+  EXPECT_FALSE(result->succeed_rejected);
+  EXPECT_FALSE(result->fail_fulfilled);
+  EXPECT_FALSE(result->fail_rejected);
+}
+
+// Regression test for crbug.com/595034511. Verify that when the
+// WebRtcDeferReplaceTrackTask kill switch is disabled, closing the peer
+// connection while replaceTrack() is in flight still settles the promise.
+TEST_F(
+    RTCRtpSenderTest,
+    ReplaceTrackSettlesPromiseAfterPeerConnectionCloseWhenKillSwitchDisabled) {
+  ScopedWebRtcDeferReplaceTrackTaskForTest scoped_feature(false);
+  std::optional<ReplaceTrackSettlement> result =
+      RunReplaceTrackAndClosePeerConnection();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result->succeed_fulfilled);
+  EXPECT_TRUE(result->fail_rejected);
+}
+
 class RTCRtpSenderEncodedSourceTest : public RTCRtpSenderTest {};
 
 TEST_F(RTCRtpSenderEncodedSourceTest,
@@ -844,6 +1166,54 @@ TEST_P(RTCRtpSenderTransformTest,
                                             scope.GetExceptionState()));
   EXPECT_EQ(scope.GetExceptionState().CodeAs<DOMExceptionCode>(),
             DOMExceptionCode::kInvalidStateError);
+}
+
+// Regression test for crbug.com/589815784: destroying the transform's execution
+// context must reset the transformer callback even if the Blink RTCRtpSender
+// wrapper has already been garbage collected while the underlying stream
+// transformer is still alive.
+TEST_P(RTCRtpSenderTransformTest,
+       DisconnectCallbackResetsTransformerAfterSenderGC) {
+  V8TestingScope scope;
+  RTCPeerConnection* pc = CreatePC(scope);
+  ASSERT_TRUE(pc);
+
+  auto task_runner = blink::scheduler::GetSingleThreadTaskRunnerForTesting();
+  RTCEncodedAudioStreamTransformer audio_transformer(task_runner);
+  RTCEncodedVideoStreamTransformer video_transformer(task_runner,
+                                                     /*metronome=*/nullptr);
+  auto platform = std::make_unique<FakeRTCRtpSenderPlatform>(
+      &audio_transformer, &video_transformer);
+  WeakPersistent<RTCRtpSender> weak_sender;
+  Persistent<RTCRtpScriptTransform> transform =
+      MakeGarbageCollected<RTCRtpScriptTransform>();
+  Persistent<RTCRtpScriptTransformer> script_transformer =
+      MakeGarbageCollected<RTCRtpScriptTransformer>(
+          scope.GetScriptState(), CustomEventMessage(), task_runner,
+          MakeCrossThreadWeakHandle(transform.Get()));
+  transform->SetRtpTransformer(
+      MakeCrossThreadWeakHandle(script_transformer.Get()), task_runner);
+
+  {
+    auto* sender = MakeGarbageCollected<RTCRtpSender>(
+        pc, std::move(platform), GetParam(), /*track=*/nullptr,
+        MediaStreamVector(), /*require_encoded_insertable_streams=*/true,
+        task_runner);
+    weak_sender = sender;
+    sender->setTransform(transform.Get(), scope.GetExceptionState());
+    ASSERT_FALSE(scope.GetExceptionState().HadException());
+  }
+
+  test::RunPendingTasks();
+  EXPECT_TRUE(IsAudio() ? audio_transformer.HasTransformerCallback()
+                        : video_transformer.HasTransformerCallback());
+
+  ThreadState::Current()->CollectAllGarbageForTesting();
+  ASSERT_FALSE(weak_sender);
+
+  scope.GetExecutionContext()->NotifyContextDestroyed();
+  EXPECT_FALSE(IsAudio() ? audio_transformer.HasTransformerCallback()
+                         : video_transformer.HasTransformerCallback());
 }
 
 }  // namespace blink

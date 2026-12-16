@@ -26,6 +26,7 @@ import android.provider.Browser;
 import android.view.MotionEvent;
 import android.view.View;
 
+import androidx.annotation.VisibleForTesting;
 import androidx.browser.customtabs.CustomTabsIntent;
 
 import org.chromium.base.IntentUtils;
@@ -44,8 +45,11 @@ import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.auxiliary_search.AuxiliarySearchController;
 import org.chromium.chrome.browser.auxiliary_search.AuxiliarySearchControllerFactory;
 import org.chromium.chrome.browser.auxiliary_search.AuxiliarySearchMetrics;
+import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider;
 import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider.CustomTabsUiType;
 import org.chromium.chrome.browser.browserservices.intents.SessionHolder;
+import org.chromium.chrome.browser.compositor.CompositorViewHolder;
+import org.chromium.chrome.browser.customtabs.apptabs.ui.CustomTabAppTabsLauncher;
 import org.chromium.chrome.browser.customtabs.content.CustomTabActivityNavigationController.FinishReason;
 import org.chromium.chrome.browser.customtabs.content.CustomTabActivityTabProvider;
 import org.chromium.chrome.browser.customtabs.features.desktop_popup_header.PopupBoundsAdjuster;
@@ -54,9 +58,10 @@ import org.chromium.chrome.browser.customtabs.features.toolbar.CustomTabToolbar;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.history.HistoryManager;
+import org.chromium.chrome.browser.history.HistoryFeatures;
 import org.chromium.chrome.browser.history.HistoryManagerUtils;
 import org.chromium.chrome.browser.history.HistoryTabHelper;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.merchant_viewer.PageInfoStoreInfoController.StoreInfoActionHandler;
 import org.chromium.chrome.browser.night_mode.NightModeStateProvider;
 import org.chromium.chrome.browser.page_info.ChromePageInfo;
@@ -86,6 +91,7 @@ import org.chromium.ui.util.ColorUtils;
 public class CustomTabActivity extends BaseCustomTabActivity {
     private static final String TAG = "CustomTab";
     private @Nullable SessionHolder mSession;
+    private @Nullable CustomTabAppTabsLauncher mAppTabsLauncher;
 
     private final CustomTabsConnection mConnection = CustomTabsConnection.getInstance();
 
@@ -123,7 +129,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
 
     private void maybeCreateHistoryTabHelper(Tab tab) {
         var intentDataProvider = assumeNonNull(getIntentDataProvider());
-        if (!HistoryManager.isAppSpecificHistoryEnabled() || intentDataProvider.isAuthTab()) {
+        if (!HistoryFeatures.isAppSpecificHistoryEnabled() || intentDataProvider.isAuthTab()) {
             return;
         }
         String appId = intentDataProvider.getClientPackageNameIdentitySharing();
@@ -152,11 +158,31 @@ public class CustomTabActivity extends BaseCustomTabActivity {
         }
     }
 
+    /**
+     * Opts a network-bound Custom Tab out of the Android 15+ Activity Security Model check for
+     * activity starts from below, so that the app that opened it (e.g. CaptivePortalLogin) can show
+     * its own activities above the tab.
+     *
+     * <p>The opt-out is not limited to the opener: any activity below this one in the same task can
+     * start activities above it. This relies on the callers that can set a target network (holders
+     * of MAINLINE_NETWORK_STACK or NETWORK_SETTINGS, see {@link
+     * CustomTabsConnection#extractTargetNetwork}) only opening network-bound Custom Tabs in trusted
+     * tasks.
+     */
+    @VisibleForTesting
+    static void maybeAllowCrossUidActivitySwitchFromBelow(
+            Activity activity, BrowserServicesIntentDataProvider provider) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return;
+        if (!provider.hasTargetNetwork()) return;
+        activity.setAllowCrossUidActivitySwitchFromBelow(true);
+    }
+
     @Override
     public void performPreInflationStartup() {
         super.performPreInflationStartup();
         var savedInstanceState = getSavedInstanceState();
         var intentDataProvider = assertNonNull(getIntentDataProvider());
+        maybeAllowCrossUidActivitySwitchFromBelow(this, intentDataProvider);
         mTimeoutHandler =
                 new CustomTabActivityTimeoutHandler(this, this::finish, intentDataProvider);
 
@@ -182,6 +208,13 @@ public class CustomTabActivity extends BaseCustomTabActivity {
         updateNavigationBarColor();
 
         mTimeoutHandler.restoreInstanceState(savedInstanceState);
+        mAppTabsLauncher =
+                new CustomTabAppTabsLauncher(
+                        this,
+                        intentDataProvider,
+                        this::getAppTabModelOrchestrator,
+                        () -> getNightModeStateProvider().isInNightMode());
+        mAppTabsLauncher.restoreInstanceState(savedInstanceState);
     }
 
     @Override
@@ -191,6 +224,18 @@ public class CustomTabActivity extends BaseCustomTabActivity {
         mRootUiCoordinator.getStatusBarColorController().updateStatusBarColor();
 
         var intentDataProvider = assumeNonNull(getIntentDataProvider());
+        int initialBackgroundColor =
+                intentDataProvider.getColorProvider().getInitialBackgroundColor();
+        if (intentDataProvider.isTrustedIntent()
+                && initialBackgroundColor != Color.TRANSPARENT
+                && !intentDataProvider.hasTranslucentBackgroundColor()) {
+            CompositorViewHolder compositorViewHolder = getCompositorViewHolderSupplier().get();
+            if (compositorViewHolder != null) {
+                compositorViewHolder
+                        .getCompositorView()
+                        .updateTempBackgroundColor(initialBackgroundColor);
+            }
+        }
         int toolbarColor = intentDataProvider.getColorProvider().getToolbarColor();
         // Not setting the task title and icon or setting them to null (pre-Android T) will preserve
         // the client app's title and icon.
@@ -254,8 +299,11 @@ public class CustomTabActivity extends BaseCustomTabActivity {
 
     @Override
     public void finishNativeInitialization() {
-        mConnection.showSignInToastIfNecessary(
-                getIntent(), SupplierUtils.asNonNull(getProfileProviderSupplier()));
+        if (getSavedInstanceState() == null) {
+            mConnection.showSignInToastIfNecessary(
+                    assumeNonNull(getIntentDataProvider()),
+                    SupplierUtils.asNonNull(getProfileProviderSupplier()));
+        }
 
         var windowAndroid = assertNonNull(getWindowAndroid());
         new CustomTabTrustedCdnPublisherUrlVisibility(
@@ -275,6 +323,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
         super.finishNativeInitialization();
 
         adjustWindowBounds(windowAndroid);
+        if (mAppTabsLauncher != null) mAppTabsLauncher.maybeOpenOnLaunch();
     }
 
     private void adjustWindowBounds(WindowAndroid windowAndroid) {
@@ -354,6 +403,12 @@ public class CustomTabActivity extends BaseCustomTabActivity {
     }
 
     @Override
+    public void onResumeWithNative() {
+        super.onResumeWithNative();
+        if (mAppTabsLauncher != null) mAppTabsLauncher.onResumeWithNative();
+    }
+
+    @Override
     public void onPause() {
         super.onPause();
 
@@ -368,6 +423,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
     @Override
     public void onSaveInstanceState(Bundle outState) {
         if (mTimeoutHandler != null) mTimeoutHandler.onSaveInstanceState(outState);
+        if (mAppTabsLauncher != null) mAppTabsLauncher.onSaveInstanceState(outState);
         super.onSaveInstanceState(outState);
     }
 
@@ -523,7 +579,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
             // Let the flow proceed to superclass for processing the action.
         } else if (id == R.id.open_history_menu_id) {
             // The menu is visible only when the app-specific history is enabled. Assert that.
-            assert HistoryManager.isAppSpecificHistoryEnabled();
+            assert HistoryFeatures.isAppSpecificHistoryEnabled();
             var profile = assertNonNull(getTabModelSelector().getCurrentModel().getProfile());
             var clientPackageName =
                     assertNonNull(
@@ -537,8 +593,29 @@ public class CustomTabActivity extends BaseCustomTabActivity {
                 historyIph.notifyUserEngaged();
             }
             return true;
+        } else if (id == R.id.custom_tabs_tab_switcher_menu_id) {
+            Tab tab = getCustomTabActivityTabProvider().getTab();
+            if (tab != null) {
+                RecordUserAction.record("CustomTabsMenuTabSwitcher");
+                openTabSwitcher();
+            }
+            return true;
         }
         return super.onMenuOrKeyboardAction(id, fromMenu, menuItemData, triggeringMotion);
+    }
+
+    @Override
+    protected void openTabSwitcher() {
+        if (mAppTabsLauncher != null) {
+            mAppTabsLauncher.openTabSwitcher(/* launchedFromEmbedder= */ false);
+        }
+    }
+
+    @Override
+    public void openTabSwitcherForEmbedder() {
+        if (mAppTabsLauncher != null) {
+            mAppTabsLauncher.openTabSwitcherForEmbedder();
+        }
     }
 
     public boolean canDeliverTouchInput() {
@@ -576,6 +653,27 @@ public class CustomTabActivity extends BaseCustomTabActivity {
      * @param url The url of the web page.
      */
     public static void showInfoPage(Context context, String url) {
+        context.startActivity(createInfoPageIntent(context, url));
+    }
+
+    /**
+     * Like {@link #showInfoPage(Context, String)}, but loads the page with {@code pageTransition}
+     * instead of the transition Custom Tabs use by default, which marks the load {@link
+     * PageTransition#FROM_API}, as if another app chose the URL.
+     *
+     * @param context The current activity context.
+     * @param url The url of the web page.
+     * @param pageTransition The transition to load the page with.
+     */
+    public static void showInfoPage(
+            Context context, String url, @PageTransition int pageTransition) {
+        Intent intent = createInfoPageIntent(context, url);
+        intent.putExtra(BrowserIntentUtils.EXTRA_PAGE_TRANSITION_TYPE, pageTransition);
+        context.startActivity(intent);
+    }
+
+    /** Creates the Intent that {@link #showInfoPage(Context, String)} starts. */
+    private static Intent createInfoPageIntent(Context context, String url) {
         // TODO(xingliu): The title text will be the html document title, figure out if we want to
         // use Chrome strings here as EmbedContentViewActivity does.
         CustomTabsIntent customTabIntent =
@@ -597,7 +695,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
         if (!(context instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         IntentUtils.addTrustedIntentExtras(intent);
 
-        context.startActivity(intent);
+        return intent;
     }
 
     @Override
@@ -648,7 +746,7 @@ public class CustomTabActivity extends BaseCustomTabActivity {
 
         if (resultCode != Activity.RESULT_OK) return;
 
-        if (HistoryManager.isAppSpecificHistoryEnabled()
+        if (HistoryFeatures.isAppSpecificHistoryEnabled()
                 && requestCode == HistoryManagerUtils.HISTORY_REQUEST_CODE) {
             assert data != null;
             LoadUrlParams params =

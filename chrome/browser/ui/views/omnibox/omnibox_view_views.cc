@@ -61,6 +61,7 @@
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+#include "chrome/browser/ui/views/omnibox/omnibox_latency_tracker.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_placeholder_util.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_closer.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h"
@@ -123,6 +124,7 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/models/image_model.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+#include "ui/base/scoped_time.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/compositor/layer.h"
 #include "ui/display/screen.h"
@@ -142,6 +144,7 @@
 #include "ui/views/controls/focus_ring.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/focus/focus_manager.h"
+#include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/metrics.h"
 #include "ui/views/view_class_properties.h"
 #include "ui/views/widget/widget.h"
@@ -163,14 +166,17 @@ using ::ui::mojom::DragOperation;
 }  // namespace
 
 // OmniboxState ---------------------------------------------------------------
-OmniboxState::OmniboxState(const OmniboxEditModel::State& model_state,
-                           const gfx::Range& selection,
-                           const gfx::Range& saved_selection_for_focus_change,
-                           const bool show_full_url)
-    : model_state(model_state),
+OmniboxState::OmniboxState(
+    scoped_refptr<const OmniboxEditModel::State> model_state,
+    const gfx::Range& selection,
+    const gfx::Range& saved_selection_for_focus_change,
+    const bool show_full_url)
+    : model_state(std::move(model_state)),
       selection(selection),
       saved_selection_for_focus_change(saved_selection_for_focus_change),
-      show_full_url(show_full_url) {}
+      show_full_url(show_full_url) {
+  CHECK(this->model_state);
+}
 
 OmniboxState::~OmniboxState() = default;
 
@@ -284,11 +290,11 @@ void OmniboxViewViews::SaveStateToTab(content::WebContents* tab) {
 
   // NOTE: GetStateForTabSwitch() may affect GetSelectedRange(), so order is
   // important.
-  const OmniboxEditModel::State state =
+  scoped_refptr<const OmniboxEditModel::State> state =
       controller()->edit_model()->GetStateForTabSwitch();
   tab->SetUserData(
       OmniboxTabHelper::kOmniboxStateKey,
-      std::make_unique<OmniboxState>(state, GetSelectedRange(),
+      std::make_unique<OmniboxState>(std::move(state), GetSelectedRange(),
                                      saved_selection_for_focus_change_));
   UpdateAccessibleTextSelection();
 }
@@ -301,24 +307,31 @@ void OmniboxViewViews::OnTabChanged(content::WebContents* web_contents) {
   if (!IsFullWebUIOmnibox()) {
     const OmniboxState* state = static_cast<OmniboxState*>(
         web_contents->GetUserData(OmniboxTabHelper::kOmniboxStateKey));
-    controller()->edit_model()->RestoreState(state ? &state->model_state
+    // Snapshot fields needed after `RestoreState()`, as observer notifications
+    // during `RestoreState()` may re-entrantly replace or destroy `state`.
+    const bool has_state = state != nullptr;
+    const bool should_select_all = has_state &&
+                                   state->model_state->user_input_in_progress &&
+                                   state->model_state->user_text.empty() &&
+                                   state->model_state->keyword.empty();
+    const gfx::Range selection = has_state ? state->selection : gfx::Range();
+    const gfx::Range saved_selection_for_focus_change =
+        has_state ? state->saved_selection_for_focus_change : gfx::Range();
+    controller()->edit_model()->RestoreState(state ? state->model_state
                                                    : nullptr);
-    if (state) {
+    if (has_state) {
       // This assumes that the omnibox has already been focused or blurred as
       // appropriate; otherwise, a subsequent OnFocus() or OnBlur() call could
       // goof up the selection.  See comments on OnActiveTabChanged() call in
       // Browser::ActiveTabChanged().
-      if (state->model_state.user_input_in_progress &&
-          state->model_state.user_text.empty() &&
-          state->model_state.keyword.empty()) {
+      if (should_select_all) {
         // See comment in OmniboxEditModel::GetStateForTabSwitch() for details
         // on this.
         SelectAll(true);
         saved_selection_for_focus_change_ = gfx::Range();
       } else {
-        SetSelectedRange(state->selection);
-        saved_selection_for_focus_change_ =
-            state->saved_selection_for_focus_change;
+        SetSelectedRange(selection);
+        saved_selection_for_focus_change_ = saved_selection_for_focus_change;
       }
     }
   }
@@ -343,7 +356,7 @@ void OmniboxViewViews::SetUserTextForTab(content::WebContents* web_contents,
                       ? std::min(cursor_position, text.length())
                       : text.length();
   const bool text_unchanged =
-      existing_state && existing_state->model_state.user_text == text;
+      existing_state && existing_state->model_state->user_text == text;
   // Preserve existing selection if text is unchanged and
   // no custom cursor position was explicitly provided. Otherwise, set the
   // cursor to the specified position.
@@ -356,7 +369,7 @@ void OmniboxViewViews::SetUserTextForTab(content::WebContents* web_contents,
   // Otherwise, start with a clean `AutocompleteInput` so it does not retain
   // stale parsed URL components or types that mismatch the new draft text.
   AutocompleteInput autocomplete_input =
-      text_unchanged ? existing_state->model_state.autocomplete_input
+      text_unchanged ? existing_state->model_state->autocomplete_input
                      : AutocompleteInput();
   if (!text_unchanged) {
     autocomplete_input.UpdateText(text, cursor, /*parts=*/url::Parsed());
@@ -364,30 +377,31 @@ void OmniboxViewViews::SetUserTextForTab(content::WebContents* web_contents,
 
   // Restore any existing state from the tab, setting defaults if none exists.
   std::u16string keyword =
-      existing_state ? existing_state->model_state.keyword : std::u16string();
+      existing_state ? existing_state->model_state->keyword : std::u16string();
   std::u16string keyword_placeholder =
-      existing_state ? existing_state->model_state.keyword_placeholder
+      existing_state ? existing_state->model_state->keyword_placeholder
                      : std::u16string();
   KeywordState keyword_state = existing_state
-                                   ? existing_state->model_state.keyword_state
+                                   ? existing_state->model_state->keyword_state
                                    : KeywordState::kNone;
   metrics::OmniboxEventProto::KeywordModeEntryMethod keyword_mode_entry_method =
       existing_state
-          ? existing_state->model_state.keyword_mode_entry_method
+          ? existing_state->model_state->keyword_mode_entry_method
           : metrics::OmniboxEventProto_KeywordModeEntryMethod_INVALID;
   OmniboxFocusState focus_state = existing_state
-                                      ? existing_state->model_state.focus_state
+                                      ? existing_state->model_state->focus_state
                                       : OmniboxFocusState::OMNIBOX_FOCUS_NONE;
 
-  OmniboxEditModel::State model_state(
+  auto model_state = base::MakeRefCounted<OmniboxEditModel::State>(
       /*user_input_in_progress=*/true,
-      /*user_text=*/text, keyword, keyword_placeholder, keyword_state,
-      keyword_mode_entry_method, focus_state, autocomplete_input);
+      /*user_text=*/text, std::move(keyword), std::move(keyword_placeholder),
+      keyword_state, keyword_mode_entry_method, focus_state,
+      std::move(autocomplete_input));
 
   web_contents->SetUserData(
       OmniboxTabHelper::kOmniboxStateKey,
       std::make_unique<OmniboxState>(
-          model_state, selection,
+          std::move(model_state), selection,
           existing_state ? existing_state->saved_selection_for_focus_change
                          : gfx::Range::InvalidRange(),
           existing_state ? existing_state->show_full_url : false));
@@ -1880,6 +1894,19 @@ void OmniboxViewViews::OnFocus() {
     location_bar_view_->OnOmniboxFocused();
   }
 
+  // In Full WebUI mode, this textfield only holds the focus until the Full
+  // WebUI omnibox is ready, and the latency journey ends at the handoff once
+  // that one shows the focus.
+  if (location_bar_view_ && IsFullWebUIOmnibox() &&
+      !IsFullWebUIOmniboxReady()) {
+    // TODO(b/578627841): Rename the held-focus inputs in
+    // omnibox_latency_tracker.h, such as `OnFocusHeldForFullWebUI()` and
+    // `OnHeldFocusLost()`, to say "temporary focus", along with their callers
+    // and tests.
+    OmniboxLatencyTracker::OnFocusHeldForFullWebUI(
+        location_bar_view_->GetBrowser(), location_bar_view_->GetWebContents());
+  }
+
   // When navigated to via Tab or Shift+Tab, open and focus the full WebUI
   // popup instead of retaining focus in the native view.
   if (IsFullWebUIOmniboxReady() && is_focus_traversal) {
@@ -1911,6 +1938,14 @@ void OmniboxViewViews::OnBlur() {
     ElideAndResetScrollPosition();
     ClearAccessibilityLabel();
     return;
+  }
+
+  // Any other blur before the Full WebUI omnibox is ready loses the focus that
+  // this textfield held for it, which drops the latency journey waiting for the
+  // handoff.
+  if (location_bar_view_ && IsFullWebUIOmnibox() &&
+      !IsFullWebUIOmniboxReady()) {
+    OmniboxLatencyTracker::OnHeldFocusLost(location_bar_view_->GetBrowser());
   }
 
   const OmniboxPopupState popup_state =
@@ -1950,10 +1985,14 @@ void OmniboxViewViews::OnBlur() {
         controller()->popup_state_manager()->SetPopupState(
             OmniboxPopupState::kNone);
       }
+      return;
     }
-    return;
   }
 
+  HandleLogicalBlur();
+}
+
+void OmniboxViewViews::HandleLogicalBlur() {
   // Save the user's existing selection to restore it later.
   saved_selection_for_focus_change_ = GetSelectedRange();
 
@@ -2265,6 +2304,10 @@ bool OmniboxViewViews::HandleKeyEvent(views::Textfield* textfield,
       ui::mojom::WindowOpenDisposition disposition =
           searchbox::ComputeOpenDispositionFromModifiersAndLogToUma(
               shift, control, alt, command);
+      // Expose the real key timestamp to `CreateNormalBrowserForNavigation()`
+      // for synchronous new-window navigations (e.g. Shift+Enter). Async paths
+      // such as extension search dialogs unwind before navigating.
+      ui::ScopedTime scoped_event_time(ui::kInputEventTime, event.time_stamp());
       if (controller()->IsPopupOpen() && !control) {
         // Normal case of pressing <return> when the popup is open.
         controller()->edit_model()->OpenCurrentSelection(event.time_stamp(),
@@ -2371,6 +2414,23 @@ bool OmniboxViewViews::HandleKeyEvent(views::Textfield* textfield,
       controller()->edit_model()->ClearKeyword();
       return true;
 
+    case ui::VKEY_LEFT:
+    case ui::VKEY_RIGHT:
+    case ui::VKEY_END: {
+      // With the caret at the end, End and the arrow toward the end (Right in
+      // LTR text, Left in RTL text) should accept the additional text.
+      const bool is_rtl = GetTextDirection() == base::i18n::RIGHT_TO_LEFT;
+      const ui::KeyboardCode key_code = event.key_code();
+      const bool moves_to_end =
+          key_code == ui::VKEY_END ||
+          key_code == (is_rtl ? ui::VKEY_LEFT : ui::VKEY_RIGHT);
+      if (moves_to_end && !shift && !control && !alt && !command &&
+          controller()->edit_model()->AcceptAdditionalText()) {
+        return true;
+      }
+      break;
+    }
+
     case ui::VKEY_HOME:
       // The Home key indicates that the user wants to move the cursor to the
       // beginning of the full URL, so it should always trigger an unelide.
@@ -2468,13 +2528,19 @@ void OmniboxViewViews::HandleCutOrCopyAdjustments(
           controller()->edit_model()->GetPageClassification());
     }
 
-    if (clipboard_buffer != ui::ClipboardBuffer::kSelection &&
-        location_bar_view_) {
-      auto* web_contents = location_bar_view_->GetWebContents();
-      if (web_contents) {
-        if (auto* clusters_helper =
-                HistoryClustersTabHelper::FromWebContents(web_contents)) {
-          clusters_helper->OnOmniboxUrlCopied();
+    if (clipboard_buffer != ui::ClipboardBuffer::kSelection) {
+      if (write_url && url.is_valid()) {
+        views::ElementTrackerViews::GetInstance()->NotifyCustomEvent(
+            kOmniboxUrlCopiedEventId, this);
+      }
+
+      if (location_bar_view_) {
+        auto* web_contents = location_bar_view_->GetWebContents();
+        if (web_contents) {
+          if (auto* clusters_helper =
+                  HistoryClustersTabHelper::FromWebContents(web_contents)) {
+            clusters_helper->OnOmniboxUrlCopied();
+          }
         }
       }
     }

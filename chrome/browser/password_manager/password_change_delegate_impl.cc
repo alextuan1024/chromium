@@ -10,7 +10,6 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
 #include "base/time/time.h"
-#include "chrome/browser/affiliations/affiliation_service_factory.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
 #include "chrome/browser/password_manager/chrome_password_manager_client.h"
@@ -142,6 +141,10 @@ PasswordChangeDelegateImpl::PasswordChangeDelegateImpl(
   tab_will_detach_subscription_ = tab_interface->RegisterWillDetach(
       base::BindRepeating(&PasswordChangeDelegateImpl::OnTabWillDetach,
                           weak_ptr_factory_.GetWeakPtr()));
+  tab_will_discard_contents_subscription_ =
+      tab_interface->RegisterWillDiscardContents(base::BindRepeating(
+          &PasswordChangeDelegateImpl::OnTabWillDiscardContents,
+          weak_ptr_factory_.GetWeakPtr()));
   ui_controller_ =
       std::make_unique<PasswordChangeUIController>(this, tab_interface);
 }
@@ -208,7 +211,7 @@ void PasswordChangeDelegateImpl::OnOtpNotFound() {
   // Stop listening for the removal of an OTP field.
   otp_fields_submitted_subscription_ = {};
 
-  if (navigation_observer_ && !navigation_observer_->IsSameOrAffiliatedDomain(
+  if (navigation_observer_ && !navigation_observer_->IsNavigationAllowed(
                                   originator_->GetLastCommittedURL())) {
     // We may have detected an OTP submission that is actually a cross domain
     // navigation. In this case we want to abort the flow because the user
@@ -232,9 +235,6 @@ void PasswordChangeDelegateImpl::OnOtpNotFound() {
 }
 
 PasswordChangeDelegateImpl::~PasswordChangeDelegateImpl() {
-  if (actuator_) {
-    actuator_->RemoveObserver(this);
-  }
   if (logs_uploader_) {
     logs_uploader_->UploadFinalLog();
   }
@@ -296,7 +296,7 @@ void PasswordChangeDelegateImpl::StartPasswordChangeFlow() {
       actuator_ = std::make_unique<ScriptPasswordChangeActuator>(
           leak_details_, profile_, logs_uploader_.get());
     }
-    actuator_->AddObserver(this);
+    actuator_observation_.Observe(actuator_.get());
   }
 
   if (base::FeatureList::IsEnabled(
@@ -430,8 +430,24 @@ void PasswordChangeDelegateImpl::OnTabWillDetach(
   base::UmaHistogramEnumeration("PasswordManager.PasswordChange.UserClosedTab",
                                 current_state_);
 
-  // Reset pointers immediately to avoid keeping dangling pointer to the tab.
+  StopAndClearOriginator();
+}
+
+void PasswordChangeDelegateImpl::OnTabWillDiscardContents(
+    tabs::TabInterface* tab_interface,
+    content::WebContents* old_contents,
+    content::WebContents* new_contents) {
+  StopAndClearOriginator();
+}
+
+void PasswordChangeDelegateImpl::StopAndClearOriginator() {
+  // Reset pointers immediately to avoid keeping dangling pointers to the tab or
+  // its `WebContents`.
+  tab_will_detach_subscription_ = {};
+  tab_will_discard_contents_subscription_ = {};
   CancelOngoingFlow();
+  actuator_observation_.Reset();
+  actuator_.reset();
   originator_ = nullptr;
   ui_controller_.reset();
   Stop();
@@ -439,8 +455,37 @@ void PasswordChangeDelegateImpl::OnTabWillDetach(
 
 bool PasswordChangeDelegateImpl::IsPasswordChangeOngoing(
     content::WebContents* web_contents) {
-  return (originator_ == web_contents) ||
-         (actuator_ && actuator_->GetExecutorWebContents() == web_contents);
+  return web_contents &&
+         ((originator_ == web_contents) ||
+          (actuator_ && current_state_ != State::kCanceled &&
+           actuator_->GetExecutorWebContents() == web_contents));
+}
+
+bool PasswordChangeDelegateImpl::IsPasswordChangeExecutor(
+    content::WebContents* web_contents) const {
+  return web_contents && HasActiveActuation() &&
+         actuator_->GetExecutorWebContents() == web_contents;
+}
+
+bool PasswordChangeDelegateImpl::HasActiveActuation() const {
+  if (!actuator_) {
+    return false;
+  }
+  switch (current_state_) {
+    case State::kWaitingForChangePasswordForm:
+    case State::kChangingPassword:
+      return true;
+    case State::kNoState:
+    case State::kOfferingPasswordChange:
+    case State::kWaitingForAgreement:
+    case State::kChangePasswordFormNotFound:
+    case State::kPasswordSuccessfullyChanged:
+    case State::kPasswordChangeFailed:
+    case State::kOtpDetected:
+    case State::kCanceled:
+    case State::kLoginFormDetected:
+      return false;
+  }
 }
 
 PasswordChangeUIDelegate::State PasswordChangeDelegateImpl::GetCurrentState()
@@ -494,12 +539,15 @@ void PasswordChangeDelegateImpl::OnPrivacyNoticeAccepted() {
         password_manager::prefs::
             kPasswordChangeWithPrivateInferenceNoticeAgreement,
         true);
+  } else {
+    // Enable via the Optimization Guide's pref.
+    profile_->GetPrefs()->SetInteger(
+        optimization_guide::prefs::GetSettingEnabledPrefName(
+            optimization_guide::UserVisibleFeatureKey::
+                kPasswordChangeSubmission),
+        static_cast<int>(
+            optimization_guide::prefs::FeatureOptInState::kEnabled));
   }
-  // Enable via the Optimization Guide's pref.
-  profile_->GetPrefs()->SetInteger(
-      optimization_guide::prefs::GetSettingEnabledPrefName(
-          optimization_guide::UserVisibleFeatureKey::kPasswordChangeSubmission),
-      static_cast<int>(optimization_guide::prefs::FeatureOptInState::kEnabled));
   StartPasswordChangeFlow();
 }
 
@@ -521,7 +569,7 @@ void PasswordChangeDelegateImpl::RetryLoginCheck() {
 base::expected<password_manager::PasswordString,
                PasswordChangeDelegateImpl::Error>
 PasswordChangeDelegateImpl::GetOldPassword() const {
-  if (!actuator_) {
+  if (!HasActiveActuation()) {
     return base::unexpected(Error::kNoPasswordChangeFlow);
   }
   return leak_details_.credentials.password_value;
@@ -534,15 +582,15 @@ PasswordChangeDelegateImpl::GetNewPassword(
   // Only the Glic actuator generates the new password on request.
   CHECK(base::FeatureList::IsEnabled(
       password_change::features::kPasswordChangeWithGlic));
-  if (!actuator_) {
+  if (!HasActiveActuation()) {
     return base::unexpected(Error::kNoPasswordChangeFlow);
   }
   return actuator_->GetOrGenerateNewPassword(form_manager);
 }
 
 void PasswordChangeDelegateImpl::UpdateState(State new_state) {
-  // `OnTabWillDetach()` resets `ui_controller_` synchronously while `this`
-  // stays alive until `DeleteSoon()` runs.
+  // `StopAndClearOriginator()` resets `ui_controller_` synchronously while
+  // `this` stays alive until `DeleteSoon()` runs.
   if (new_state == current_state_ || !ui_controller_) {
     return;
   }
@@ -557,15 +605,6 @@ void PasswordChangeDelegateImpl::UpdateState(State new_state) {
 }
 
 bool PasswordChangeDelegateImpl::IsPrivacyNoticeAcknowledged() const {
-  const OptimizationGuideKeyedService* const opt_guide_keyed_service =
-      OptimizationGuideKeyedServiceFactory::GetForProfile(profile_);
-  if (!opt_guide_keyed_service ||
-      !opt_guide_keyed_service->ShouldFeatureBeCurrentlyEnabledForUser(
-          optimization_guide::UserVisibleFeatureKey::
-              kPasswordChangeSubmission)) {
-    return false;
-  }
-
   if (base::FeatureList::IsEnabled(
           password_change::features::
               kPasswordChangeWithPrivateInferenceLoginCheck)) {
@@ -574,7 +613,12 @@ bool PasswordChangeDelegateImpl::IsPrivacyNoticeAcknowledged() const {
             kPasswordChangeWithPrivateInferenceNoticeAgreement);
   }
 
-  return true;
+  const OptimizationGuideKeyedService* const opt_guide_keyed_service =
+      OptimizationGuideKeyedServiceFactory::GetForProfile(profile_);
+  return opt_guide_keyed_service &&
+         opt_guide_keyed_service->ShouldFeatureBeCurrentlyEnabledForUser(
+             optimization_guide::UserVisibleFeatureKey::
+                 kPasswordChangeSubmission);
 }
 
 std::u16string PasswordChangeDelegateImpl::GetDisplayOrigin() const {
@@ -606,7 +650,8 @@ void PasswordChangeDelegateImpl::CancelOngoingFlow() {
         ModelQualityLogsUploader::QualityStatus::
             PasswordChangeQuality_StepQuality_SubmissionStatus_FLOW_INTERRUPTED);
   }
-  if (actuator_) {
+  if (actuator_ && current_state_ != State::kCanceled) {
+    actuator_observation_.Reset();
     actuator_->Cancel();
   }
   ResetInternalState();
@@ -616,10 +661,6 @@ void PasswordChangeDelegateImpl::ResetInternalState() {
   navigation_observer_.reset();
   login_state_checker_.reset();
   login_check_result_.reset();
-  if (actuator_) {
-    actuator_->RemoveObserver(this);
-    actuator_.reset();
-  }
   otp_fields_submitted_subscription_ = {};
 }
 
@@ -630,7 +671,8 @@ void PasswordChangeDelegateImpl::ObserveCrossOriginNavigationInOriginator() {
   }
   navigation_observer_ = std::make_unique<CrossOriginNavigationObserver>(
       originator_.get(), originator_->GetURL(),
-      AffiliationServiceFactory::GetForProfile(profile_),
+      leak_details_.change_password_url_match->affiliations,
+      leak_details_.change_password_url_match->psl_extension_list,
       base::BindOnce(
           &PasswordChangeDelegateImpl::OnCrossOriginNavigationDetected,
           weak_ptr_factory_.GetWeakPtr()));

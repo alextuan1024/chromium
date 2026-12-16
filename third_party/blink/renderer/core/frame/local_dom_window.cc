@@ -41,6 +41,7 @@
 #include "net/storage_access_api/status.h"
 #include "third_party/blink/public/common/dom/dom_node_id.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/frame/user_activation_update_scope.h"
 #include "third_party/blink/public/common/switches.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/frame.mojom-blink.h"
@@ -55,13 +56,16 @@
 #include "third_party/blink/renderer/bindings/core/v8/capture_source_location.h"
 #include "third_party/blink/renderer/bindings/core/v8/isolated_world_csp.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+#include "third_party/blink/renderer/bindings/core/v8/script_state_impl.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_value.h"
 #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_scroll_to_options.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_union_event_undefined.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_void_function.h"
 #include "third_party/blink/renderer/bindings/core/v8/window_proxy.h"
 #include "third_party/blink/renderer/bindings/core/v8/window_proxy_manager.h"
 #include "third_party/blink/renderer/core/accessibility/ax_context.h"
+#include "third_party/blink/renderer/core/clipboard/system_clipboard.h"
 #include "third_party/blink/renderer/core/css/css_computed_style_declaration.h"
 #include "third_party/blink/renderer/core/css/css_rule_list.h"
 #include "third_party/blink/renderer/core/css/dom_window_css.h"
@@ -135,17 +139,17 @@
 #include "third_party/blink/renderer/core/scheduler/scripted_idle_task_controller.h"
 #include "third_party/blink/renderer/core/scheduler/task_attribution_util.h"
 #include "third_party/blink/renderer/core/script/modulator.h"
+#include "third_party/blink/renderer/core/script_tools/tool_source_manager.h"
 #include "third_party/blink/renderer/core/scroll/scroll_promise_resolver.h"
 #include "third_party/blink/renderer/core/scroll/scroll_types.h"
 #include "third_party/blink/renderer/core/scroll/scrollbar_theme.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
-#include "third_party/blink/renderer/core/timing/event_timing.h"
+#include "third_party/blink/renderer/core/timing/event_timing/event_timing.h"
 #include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
 #include "third_party/blink/renderer/core/timing/window_performance.h"
 #include "third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.h"
 #include "third_party/blink/renderer/core/trustedtypes/trusted_types_util.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_supplement.h"
-#include "third_party/blink/renderer/platform/back_forward_cache_buffer_limit_tracker.h"
 #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
 #include "third_party/blink/renderer/platform/bindings/exception_messages.h"
 #include "third_party/blink/renderer/platform/bindings/script_state.h"
@@ -270,6 +274,7 @@ void LocalDOMWindow::Initialize() {
 
 void LocalDOMWindow::ClearForReuse() {
   is_dom_window_reused_ = true;
+  storage_access_api_status_ = net::StorageAccessApiStatus::kNone;
   // update event listener counts before clearing document_
   if (document_ && HasEventListeners()) {
     GetEventTargetData()->event_listener_map.ForAllEventListenerTypes(
@@ -284,9 +289,20 @@ void LocalDOMWindow::ClearForReuse() {
   }
   document_ = nullptr;
 
+  if (system_clipboard_) {
+    system_clipboard_->OnWindowReused();
+  }
+
   // TODO(crbug.com/580495627): Avoid force-allocating WindowPerformance if it
   // hasn't been created yet.
   DOMWindowPerformance::performance(*this)->ClearForWindowReuse();
+}
+
+SystemClipboard* LocalDOMWindow::GetSystemClipboard() {
+  if (!system_clipboard_) {
+    system_clipboard_ = MakeGarbageCollected<SystemClipboard>(this);
+  }
+  return system_clipboard_.Get();
 }
 
 void LocalDOMWindow::ResetWindowAgent(WindowAgent* agent) {
@@ -298,18 +314,11 @@ void LocalDOMWindow::ResetWindowAgent(WindowAgent* agent) {
   CHECK(GetFrame());
   GetFrame()->GetFrameScheduler()->SetAgentClusterId(GetAgentClusterID());
 
-  // This is only called on Android WebView, we need to reassign the microtask
-  // queue if there already is one for the associated context. There shouldn't
-  // be any other worlds with Android WebView so using the MainWorld is fine.
-  auto* microtask_queue = agent->event_loop()->microtask_queue();
-  if (microtask_queue) {
-    v8::HandleScope handle_scope(GetIsolate());
-    v8::Local<v8::Context> main_world_context = ToV8ContextMaybeEmpty(
-        GetFrame(), DOMWrapperWorld::MainWorld(GetIsolate()));
-    if (!main_world_context.IsEmpty()) {
-      main_world_context->SetMicrotaskQueue(microtask_queue);
-    }
-  }
+  // This is only called on Android WebView. Reused contexts across all worlds
+  // stay alive across the agent swap, so reassign their microtask queue to the
+  // new agent's queue.
+  static_cast<LocalWindowProxyManager*>(GetFrame()->GetWindowProxyManager())
+      ->SetMicrotaskQueue(agent->event_loop()->microtask_queue());
 }
 
 void LocalDOMWindow::AcceptLanguagesChanged() {
@@ -320,26 +329,13 @@ void LocalDOMWindow::AcceptLanguagesChanged() {
   DispatchEvent(*Event::Create(event_type_names::kLanguagechange));
 }
 
-ScriptValue LocalDOMWindow::event(ScriptState* script_state) {
-  // If current event is null, or belongs to a different world than the
-  // calling one (mirroring the check made before event listeners are
-  // invoked, see JSBasedEventListener::Invoke()), return undefined.
-  if (!current_event_ ||
-      !current_event_->CanBeDispatchedInWorld(script_state->World())) {
-    return ScriptValue(script_state->GetIsolate(),
-                       v8::Undefined(script_state->GetIsolate()));
+V8UnionEventOrUndefined::Ret LocalDOMWindow::event(ScriptState* script_state) {
+  if (Event* current_event =
+          static_cast<ScriptStateImpl*>(script_state)->CurrentEvent()) {
+    CHECK(current_event->CanBeDispatchedInWorld(script_state->World()));
+    return V8UnionEventOrUndefined::Ret(script_state, current_event);
   }
-
-  return ScriptValue(script_state->GetIsolate(),
-                     ToV8Traits<Event>::ToV8(script_state, CurrentEvent()));
-}
-
-Event* LocalDOMWindow::CurrentEvent() const {
-  return current_event_.Get();
-}
-
-void LocalDOMWindow::SetCurrentEvent(Event* new_event) {
-  current_event_ = new_event;
+  return V8UnionEventOrUndefined::Ret(script_state, ToV8UndefinedGenerator());
 }
 
 TrustedTypePolicyFactory* LocalDOMWindow::GetTrustedTypesForWorld(
@@ -351,9 +347,23 @@ TrustedTypePolicyFactory* LocalDOMWindow::GetTrustedTypesForWorld(
   auto add_result = trusted_types_map_.insert(&world, nullptr);
   if (add_result.is_new_entry) {
     add_result.stored_value->value =
-        MakeGarbageCollected<TrustedTypePolicyFactory>(GetExecutionContext());
+        MakeGarbageCollected<TrustedTypePolicyFactory>(GetExecutionContext(),
+                                                       &world);
   }
   return add_result.stored_value->value.Get();
+}
+
+bool LocalDOMWindow::RequireTrustedTypesForWorld(
+    const DOMWrapperWorld& world) const {
+  ContentSecurityPolicy* csp =
+      const_cast<LocalDOMWindow*>(this)->GetContentSecurityPolicyForWorld(
+          &world);
+  // The main world and isolated worlds without a registered CSP share the
+  // window's CSP, whose requirement is tracked by RequireTrustedTypes().
+  if (!csp || csp == GetContentSecurityPolicy()) {
+    return RequireTrustedTypes();
+  }
+  return csp->TrustedTypesRequired();
 }
 
 bool LocalDOMWindow::IsCrossSiteSubframe() const {
@@ -537,6 +547,7 @@ String LocalDOMWindow::CheckAndGetJavascriptUrl(
     const DOMWrapperWorld* world,
     const KURL& url,
     Element* element,
+    ExecutionContext* initiator_context,
     network::mojom::CSPDisposition csp_disposition) {
   const int kJavascriptSchemeLength = sizeof("javascript:") - 1;
   String decoded_url = DecodeUrlEscapeSequences(
@@ -557,20 +568,19 @@ String LocalDOMWindow::CheckAndGetJavascriptUrl(
     return String();
   }
 
-  // TODO(crbug.com/896041): Investigate how trusted type checks can be
-  // implemented for isolated worlds.
-  if (ContentSecurityPolicy::ShouldBypassMainWorldDeprecated(world)) {
-    return script_source;
-  }
-
   // Sanity check: If we're here, AllowInlineJavascriptUrl would have also
   // allowed this URL to proceed.
   DCHECK(AllowInlineJavascriptUrl(world, url, element));
 
   // https://w3c.github.io/trusted-types/dist/spec/#require-trusted-types-for-pre-navigation-check
   // 4.9.1.1. require-trusted-types-for Pre-Navigation check
-  script_source =
-      TrustedTypesCheckForJavascriptURLinNavigation(script_source, this);
+  // Enforce Trusted Types against the initiating world's policy (so an
+  // isolated world's own `require-trusted-types-for` is respected, while an
+  // isolated world whose CSP does not require Trusted Types still bypasses the
+  // main world's Trusted Types requirement).
+  script_source = TrustedTypesCheckForJavascriptURLinNavigation(
+      script_source, initiator_context ? initiator_context : this,
+      world ? *world : DOMWrapperWorld::MainWorld(GetIsolate()));
 
   return script_source;
 }
@@ -911,19 +921,7 @@ void LocalDOMWindow::CountUseOnlyInCrossSiteIframe(
 }
 
 bool LocalDOMWindow::HasInsecureContextInAncestors() const {
-  for (Frame* parent = GetFrame()->Tree().Parent(); parent;
-       parent = parent->Tree().Parent()) {
-    // Stop the walk at a secure-context root; see
-    // `ContentBrowserClient::IsSecureContextRoot()` for details.
-    if (parent->GetSecurityContext()->IsSecureContextRoot()) {
-      return false;
-    }
-    auto* origin = parent->GetSecurityContext()->GetSecurityOrigin();
-    if (!origin->IsPotentiallyTrustworthy()) {
-      return true;
-    }
-  }
-  return false;
+  return GetFrame()->HasInsecureContextInAncestors();
 }
 
 Document* LocalDOMWindow::InstallNewDocument(const DocumentInit& init) {
@@ -950,6 +948,12 @@ Document* LocalDOMWindow::InstallNewDocument(const DocumentInit& init) {
       GetFrame()->IsCrossOriginToNearestMainFrame());
 
   GetFrame()->GetPage()->GetChromeClient().InstallSupplements(*GetFrame());
+
+  if (is_dom_window_reused_) {
+    if (auto* tool_source_manager = ToolSourceManager::FromIfExists(*this)) {
+      tool_source_manager->OnDidInstallNewDocument();
+    }
+  }
 
   UpdateEventListenerCountsToDocumentForReuseIfNeeded();
 
@@ -1079,11 +1083,6 @@ void LocalDOMWindow::DispatchPopstateEvent(
 LocalDOMWindow::~LocalDOMWindow() = default;
 
 void LocalDOMWindow::Dispose() {
-  BackForwardCacheBufferLimitTracker::Get()
-      .DidRemoveFrameOrWorkerFromBackForwardCache(
-          total_bytes_buffered_while_in_back_forward_cache_);
-  total_bytes_buffered_while_in_back_forward_cache_ = 0;
-
   // Oilpan: should the LocalDOMWindow be GCed along with its LocalFrame without
   // the frame having first notified its observers of imminent destruction, the
   // LocalDOMWindow will not have had an opportunity to remove event listeners.
@@ -1119,10 +1118,6 @@ void LocalDOMWindow::FrameDestroyed() {
   TRACE_EVENT0("navigation", "LocalDOMWindow::FrameDestroyed");
   base::ScopedUmaHistogramTimer histogram_timer(
       "Navigation.LocalDOMWindow.FrameDestroyed");
-  BackForwardCacheBufferLimitTracker::Get()
-      .DidRemoveFrameOrWorkerFromBackForwardCache(
-          total_bytes_buffered_while_in_back_forward_cache_);
-  total_bytes_buffered_while_in_back_forward_cache_ = 0;
 
   // Some unit tests manually call FrameDestroyed(). Don't run it a second time.
   if (!GetFrame()) {
@@ -1490,6 +1485,7 @@ void LocalDOMWindow::ActivateDelegatedCapability(
       return;
     case mojom::blink::DelegatedCapability::kPopup:
       if (RuntimeEnabledFeatures::CapabilityDelegationPopupEnabled(this)) {
+        UseCounter::Count(this, WebFeature::kCapabilityDelegationOfPopup);
         popup_request_token_.Activate();
       }
       return;
@@ -1690,7 +1686,8 @@ bool LocalDOMWindow::offscreenBuffering() const {
 }
 
 bool LocalDOMWindow::alwaysOnTopPopup() const {
-  return GetFrame() && GetFrame()->GetPage()->AlwaysOnTopPopup();
+  return GetFrame() && GetFrame()->IsOutermostMainFrame() &&
+         GetFrame()->GetPage() && GetFrame()->GetPage()->AlwaysOnTopPopup();
 }
 
 int LocalDOMWindow::outerHeight() const {
@@ -1795,8 +1792,8 @@ int LocalDOMWindow::innerHeight() const {
     return 0;
   }
 
-  return AdjustForAbsoluteZoom::AdjustInt(GetViewportSize().height(),
-                                          GetFrame()->LayoutZoomFactor());
+  return absolute_zoom::AdjustInt(GetViewportSize().height(),
+                                  GetFrame()->LayoutZoomFactor());
 }
 
 int LocalDOMWindow::innerWidth() const {
@@ -1804,8 +1801,8 @@ int LocalDOMWindow::innerWidth() const {
     return 0;
   }
 
-  return AdjustForAbsoluteZoom::AdjustInt(GetViewportSize().width(),
-                                          GetFrame()->LayoutZoomFactor());
+  return absolute_zoom::AdjustInt(GetViewportSize().width(),
+                                  GetFrame()->LayoutZoomFactor());
 }
 
 int LocalDOMWindow::screenX() const {
@@ -1877,8 +1874,8 @@ double LocalDOMWindow::scrollX() const {
   // TODO(bokan): This is wrong when the document.rootScroller is non-default.
   // crbug.com/505516.
   double viewport_x = view->LayoutViewport()->GetWebExposedScrollOffset().x();
-  return AdjustForAbsoluteZoom::AdjustScroll(viewport_x,
-                                             GetFrame()->LayoutZoomFactor());
+  return absolute_zoom::AdjustScroll(viewport_x,
+                                     GetFrame()->LayoutZoomFactor());
 }
 
 double LocalDOMWindow::scrollY() const {
@@ -1900,8 +1897,8 @@ double LocalDOMWindow::scrollY() const {
   // TODO(bokan): This is wrong when the document.rootScroller is non-default.
   // crbug.com/505516.
   double viewport_y = view->LayoutViewport()->GetWebExposedScrollOffset().y();
-  return AdjustForAbsoluteZoom::AdjustScroll(viewport_y,
-                                             GetFrame()->LayoutZoomFactor());
+  return absolute_zoom::AdjustScroll(viewport_y,
+                                     GetFrame()->LayoutZoomFactor());
 }
 
 DOMViewport* LocalDOMWindow::viewport() {
@@ -2656,7 +2653,6 @@ void LocalDOMWindow::Trace(Visitor* visitor) const {
   visitor->Trace(viewport_);
   visitor->Trace(visualViewport_);
   visitor->Trace(event_listener_observers_);
-  visitor->Trace(current_event_);
   visitor->Trace(trusted_types_map_);
   visitor->Trace(input_method_controller_);
   visitor->Trace(spell_checker_);
@@ -2666,6 +2662,7 @@ void LocalDOMWindow::Trace(Visitor* visitor) const {
   visitor->Trace(crash_report_storage_);
   visitor->Trace(closewatcher_stack_);
   visitor->Trace(soft_navigation_heuristics_);
+  visitor->Trace(system_clipboard_);
   UniversalGlobalScope::Trace(visitor);
   DOMWindow::Trace(visitor);
   ExecutionContext::Trace(visitor);
@@ -2754,25 +2751,6 @@ bool LocalDOMWindow::ConsumeDisplayCaptureRequestToken() {
   return display_capture_request_token_.ConsumeIfActive();
 }
 
-void LocalDOMWindow::SetIsInBackForwardCache(bool is_in_back_forward_cache) {
-  ExecutionContext::SetIsInBackForwardCache(is_in_back_forward_cache);
-  if (!is_in_back_forward_cache) {
-    BackForwardCacheBufferLimitTracker::Get()
-        .DidRemoveFrameOrWorkerFromBackForwardCache(
-            total_bytes_buffered_while_in_back_forward_cache_);
-    total_bytes_buffered_while_in_back_forward_cache_ = 0;
-  }
-}
-
-void LocalDOMWindow::DidBufferLoadWhileInBackForwardCache(
-    bool update_process_wide_count,
-    size_t num_bytes) {
-  total_bytes_buffered_while_in_back_forward_cache_ += num_bytes;
-  if (update_process_wide_count) {
-    BackForwardCacheBufferLimitTracker::Get().DidBufferBytes(num_bytes);
-  }
-}
-
 bool LocalDOMWindow::credentialless() const {
   return GetExecutionContext()
       ->GetPolicyContainer()
@@ -2822,21 +2800,20 @@ bool LocalDOMWindow::CanResizeWindow(const char* method_name,
     return false;
   }
 
-  if (IsPictureInPictureWindow()) {
-    if (!LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
+  if (IsPictureInPictureWindow() || alwaysOnTopPopup()) {
+    // Only consume locally in the renderer so the browser-side handler
+    // (WebContentsImpl::SetWindowRect / ResizeWindowTo) can authoritatively
+    // check and consume transient user activation.
+    if (!LocalFrame::ConsumeTransientUserActivation(
+            GetFrame(), UserActivationUpdateScope::kCurrentRenderer)) {
       exception_state.ThrowDOMException(
           DOMExceptionCode::kNotAllowedError,
-          StrCat({method_name,
-                  "() requires user activation in document "
-                  "picture-in-picture"}));
-      return false;
-    }
-  } else if (alwaysOnTopPopup()) {
-    if (!LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
-      exception_state.ThrowDOMException(
-          DOMExceptionCode::kNotAllowedError,
-          StrCat({method_name,
-                  "() requires user activation in always-on-top popups"}));
+          StrCat(
+              {method_name,
+               IsPictureInPictureWindow()
+                   ? "() requires user activation in document "
+                     "picture-in-picture"
+                   : "() requires user activation in always-on-top popups"}));
       return false;
     }
   }

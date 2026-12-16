@@ -26,6 +26,7 @@
 #include "ash/public/cpp/accessibility_focus_ring_controller.h"
 #include "ash/public/cpp/accessibility_focus_ring_info.h"
 #include "ash/public/cpp/new_window_delegate.h"
+#include "ash/public/cpp/window_tree_host_lookup.h"
 #include "ash/root_window_controller.h"
 #include "ash/shell.h"
 #include "ash/webui/settings/public/constants/routes_util.h"
@@ -45,6 +46,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/notimplemented.h"
 #include "base/path_service.h"
+#include "base/scoped_observation.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
@@ -53,9 +55,9 @@
 #include "base/task/thread_pool.h"
 #include "base/threading/scoped_blocking_call.h"
 #include "base/values.h"
-#include "chrome/browser/accessibility/accessibility_extension_api_ash.h"
 #include "chrome/browser/ash/accessibility/accessibility_dlc_installer.h"
 #include "chrome/browser/ash/accessibility/accessibility_extension_loader.h"
+#include "chrome/browser/ash/accessibility/chromevox_panel.h"
 #include "chrome/browser/ash/accessibility/dictation.h"
 #include "chrome/browser/ash/accessibility/magnification_manager.h"
 #include "chrome/browser/ash/accessibility/select_to_speak_event_handler_delegate_impl.h"
@@ -91,11 +93,13 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/focused_node_details.h"
 #include "content/public/browser/media_session_service.h"
+#include "content/public/browser/scoped_accessibility_mode.h"
 #include "content/public/browser/web_ui.h"
 #include "content/public/common/content_switches.h"
 #include "device/bluetooth/public/cpp/bluetooth_address.h"
 #include "extensions/browser/api/virtual_keyboard_private/virtual_keyboard_delegate.h"
 #include "extensions/browser/api/virtual_keyboard_private/virtual_keyboard_private_api.h"
+#include "extensions/browser/event_router.h"
 #include "extensions/common/constants.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/extension_resource.h"
@@ -106,8 +110,10 @@
 #include "ui/accessibility/accessibility_switches.h"
 #include "ui/accessibility/ax_enum_util.h"
 #include "ui/accessibility/ax_enums.mojom.h"
+#include "ui/aura/client/cursor_client.h"
 #include "ui/base/ime/ash/extension_ime_util.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/display/screen.h"
 #include "ui/events/ash/keyboard_capability.h"
 #include "ui/events/devices/device_data_manager.h"
 #include "ui/events/devices/input_device_event_observer.h"
@@ -117,6 +123,7 @@
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
+#include "ui/wm/core/coordinate_conversion.h"
 #include "url/gurl.h"
 
 namespace ash {
@@ -431,12 +438,15 @@ bool IsAnyAccessibilityFeatureEnabled(const PrefService& prefs) {
 
 }  // namespace
 
+// Lets `AccessibilityManager` drop its reference to a panel whose widget was
+// destroyed externally, such as during shutdown. `OnWidgetDestroyed` is
+// guaranteed to run exactly once for every widget regardless of how it closed.
 class AccessibilityPanelWidgetObserver : public views::WidgetObserver {
  public:
   AccessibilityPanelWidgetObserver(views::Widget* widget,
-                                   base::OnceCallback<void()> on_destroying)
-      : widget_(widget), on_destroying_(std::move(on_destroying)) {
-    widget_->AddObserver(this);
+                                   base::OnceClosure on_destroyed)
+      : on_destroyed_(std::move(on_destroyed)) {
+    widget_observation_.Observe(widget);
   }
 
   AccessibilityPanelWidgetObserver(const AccessibilityPanelWidgetObserver&) =
@@ -444,23 +454,22 @@ class AccessibilityPanelWidgetObserver : public views::WidgetObserver {
   AccessibilityPanelWidgetObserver& operator=(
       const AccessibilityPanelWidgetObserver&) = delete;
 
-  ~AccessibilityPanelWidgetObserver() override { CHECK(!IsInObserverList()); }
+  ~AccessibilityPanelWidgetObserver() override = default;
 
-  void OnWidgetClosing(views::Widget* widget) override { Reset(widget); }
+  // views::WidgetObserver:
+  void OnWidgetDestroyed(views::Widget* widget) override {
+    CHECK(widget_observation_.IsObservingSource(widget));
 
-  void OnWidgetDestroying(views::Widget* widget) override { Reset(widget); }
-
-  void Reset(views::Widget* widget) {
-    CHECK_EQ(widget_, widget);
-    widget->RemoveObserver(this);
-    std::move(on_destroying_).Run();
-    // |this| should be deleted by the above callback.
+    widget_observation_.Reset();
+    std::move(on_destroyed_).Run();
+    // `this` is deleted by the callback above.
   }
 
  private:
-  raw_ptr<views::Widget> widget_;
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      widget_observation_{this};
 
-  base::OnceCallback<void()> on_destroying_;
+  base::OnceClosure on_destroyed_;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -2245,7 +2254,12 @@ void AccessibilityManager::PostUnloadChromeVox() {
   RemoveFocusRings(ax::mojom::AssistiveTechnologyType::kChromeVox);
 
   if (chromevox_panel_) {
+    // Stop observing before requesting the async close. Keep the panel alive in
+    // `closed_chromevox_panel_` until its widget finishes closing and frees
+    // itself in `WidgetIsZombie`.
+    chromevox_panel_widget_observer_.reset();
     chromevox_panel_->Close();
+    closed_chromevox_panel_ = std::move(chromevox_panel_);
   }
 
   // In case the user darkened the screen, undarken it now.
@@ -2262,7 +2276,7 @@ void AccessibilityManager::CreateChromeVoxPanel() {
   chromevox_panel_widget_observer_ =
       std::make_unique<AccessibilityPanelWidgetObserver>(
           chromevox_panel_->GetWidget(),
-          base::BindOnce(&AccessibilityManager::OnChromeVoxPanelDestroying,
+          base::BindOnce(&AccessibilityManager::OnChromeVoxPanelDestroyed,
                          base::Unretained(this)));
 }
 
@@ -2279,11 +2293,12 @@ content::BrowserContext* AccessibilityManager::browser_context() {
   return profile_;
 }
 
-void AccessibilityManager::OnChromeVoxPanelDestroying() {
-  chromevox_panel_widget_observer_.reset(nullptr);
-  // The panel can't be deleted during its widget's notifications, and its
-  // window may still be closing. The panel frees its widget once the window is
-  // gone.
+void AccessibilityManager::OnChromeVoxPanelDestroyed() {
+  chromevox_panel_widget_observer_.reset();
+
+  // The panel can't be deleted during `OnWidgetDestroyed` notifications, since
+  // `Widget::HandleWidgetDestroyed` still accesses `this` and calls
+  // `WidgetIsZombie` next to free the widget.
   closed_chromevox_panel_ = std::move(chromevox_panel_);
 }
 
@@ -2557,9 +2572,10 @@ const std::string AccessibilityManager::GetBluetoothBrailleDisplayAddress()
   user_manager::KnownUser known_user(&local_state_.get());
   // |user_list| is sorted by last log in date. Take the most recent user to
   // log in.
-  const std::string* val = known_user.FindStringPath(
-      user_list[0]->GetAccountId(), kUserBluetoothBrailleDisplayAddress);
-  return val ? *val : std::string();
+  return std::string(known_user
+                         .FindStringPath(user_list[0]->GetAccountId(),
+                                         kUserBluetoothBrailleDisplayAddress)
+                         .value_or(""));
 }
 
 void AccessibilityManager::UpdateBluetoothBrailleDisplayAddress(

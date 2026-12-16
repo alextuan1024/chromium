@@ -8,6 +8,7 @@
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "chrome/browser/lifetime/application_lifetime.h"
 
 namespace base {
 class FilePath;
@@ -35,7 +36,7 @@ enum class RelaunchMode {
 // Chrome OS, this restarts the entire OS. This differs from AttemptRelaunch in
 // that all user prompts (e.g., beforeunload handlers and confirmation to abort
 // in-progress downloads) are bypassed.
-void RelaunchIgnoreUnloadHandlers();
+void RelaunchIgnoreUnloadHandlers(RestartReason reason);
 
 // Closes all browsers and if successful, quits.
 void CloseAllBrowsersAndQuit();
@@ -55,7 +56,7 @@ void SessionEnding();
 
 // Saves the bounds and show state of every browser window, as SessionEnding()
 // does before it terminates the process without closing windows.
-void SaveAllWindowPlacementsForTesting();
+void SaveAllWindowPlacements();
 
 // Called once the application is exiting.
 void OnAppExiting();
@@ -72,6 +73,18 @@ void OnClosingAllBrowsers(bool closing);
 base::CallbackListSubscription AddClosingAllBrowsersCallback(
     base::RepeatingCallback<void(bool)> closing_all_browsers_callback);
 
+// Registers a UI-thread-only callback that will be invoked synchronously right
+// before `SessionEnding()` terminates the process via
+// `TerminateCurrentProcessImmediately()`. Callbacks run with blocking allowed
+// after `BrowserProcessImpl::EndSession()` has flushed state, under an OS
+// shutdown deadline, so work must be fast and bounded.
+base::CallbackListSubscription AddSessionEndingCallback(
+    base::OnceClosure session_ending_callback);
+
+// Invokes all registered session-ending callbacks without terminating the
+// process. For use in tests only.
+void NotifySessionEndingCallbacksForTesting();
+
 // Sets the exit type to `ExitType::kClean` for all browser profiles.
 void MarkAsCleanShutdown();
 
@@ -81,7 +94,7 @@ void MarkAsCleanShutdown();
 bool AreAllBrowsersCloseable();
 
 // Starts a user-initiated restart process with the given mode.
-void AttemptRestartWithMode(RelaunchMode mode);
+void AttemptRestartWithMode(RelaunchMode mode, RestartReason reason);
 
 // Closes all browsers whose original profile matches `profile`. Uses
 // BrowserCollection::Order::kCreation to mirror the prior BrowserList

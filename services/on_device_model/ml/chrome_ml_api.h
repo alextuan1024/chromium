@@ -495,8 +495,11 @@ struct ChromeMLASRAPI {
   // Add an audio chunk to the ASR session.
   void (*AddAudioChunk)(ChromeMLASRStream stream,
                         ml::AudioBuffer* audio_buffer);
-  // Note: This does not destroy the parent ChromeMLSession.
+  // Destroys the stream, discarding pending audio unless `EndStream()` was
+  // called first. Note: This does not destroy the parent `ChromeMLSession`.
   void (*DestroyStream)(ChromeMLASRStream stream);
+  // Flushes pending audio and emits final results before returning.
+  void (*EndStream)(ChromeMLASRStream stream);
 };
 
 // IMPORTANT: All functions that call ChromeMLAPI should be annotated with
@@ -556,6 +559,9 @@ struct ChromeMLAPI {
 
   // Appends input to the Session's context.
   // May be cancelled by calling CancelExecuteModel on cancel.
+  // Returns false if the input was not appended. On a false return,
+  // `options->context_saved_fn` will not be invoked asynchronously; if it was
+  // not already called before returning, treat the request as failed.
   bool (*SessionAppend)(ChromeMLSession session,
                         const ChromeMLAppendOptions* options,
                         ChromeMLCancel cancel);

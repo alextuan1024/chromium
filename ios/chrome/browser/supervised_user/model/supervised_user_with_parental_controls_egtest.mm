@@ -19,7 +19,6 @@
 #import "ios/chrome/browser/popup_menu/public/popup_menu_constants.h"
 #import "ios/chrome/browser/settings/manage_sync/public/manage_sync_settings_constants.h"
 #import "ios/chrome/browser/settings/ui_bundled/family_link_settings_app_interface.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_constants.h"
 #import "ios/chrome/browser/signin/model/capabilities_types.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
@@ -71,12 +70,10 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
                        @selector(testSupervisedUserInterstitialOnBackButton)]) {
     config.features_disabled.push_back(supervised_user::kLocalWebApprovals);
   } else if (
-      [self
+      ![self
           isRunningTest:
               @selector(
                   testSupervisedUserStaysSignedInAfterClearingBrowsingData)]) {
-    config.features_enabled.push_back(kFullscreenRefactoring);
-  } else {
     config.features_enabled_and_params.push_back(
         {supervised_user::kLocalWebApprovals,
          {{{"LocalWebApprovalBottomSheetLoadTimeoutMs", "5000"}}}});
@@ -178,6 +175,14 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
   // modify them.
   [ChromeEarlGreyUI tapClearBrowsingDataMenuButton:
                         chrome_test_util::ClearBrowsingDataButton()];
+  // Wait for the deletion to finish, as the Quick Delete sheet covers the
+  // settings "Done" button until it is dismissed.
+  [ChromeEarlGrey
+      waitForUIElementToDisappearWithMatcher:chrome_test_util::
+                                                 ClearBrowsingDataView()
+                                     timeout:
+                                         base::test::ios::
+                                             kWaitForClearBrowsingDataTimeout];
   [[EarlGrey selectElementWithMatcher:chrome_test_util::SettingsDoneButton()]
       performAction:grey_tap()];
 }
@@ -234,6 +239,11 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
 
   // Check the previously used tabs are maintained.
   [ChromeEarlGrey waitForMainTabCount:3];
+  // Wait for the active tab to finish restoring its page. Otherwise, the
+  // restore navigation can record an extra filtering sample after the
+  // histogram tester is set up, or commit after the filtering change so that
+  // the tab is not reloaded with the interstitial.
+  [ChromeEarlGrey waitForWebStateContainingText:kEchoContent];
   // Set up histogram tracking before changing the filtering behaviour.
   chrome_test_util::GREYAssertErrorNil(
       [MetricsAppInterface setupHistogramTester]);
@@ -282,17 +292,15 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
   policy_test_utils::SetPolicy(static_cast<int>(BrowserSigninMode::kDisabled),
                                policy::key::kBrowserSignin);
 
-  // Make sure the UI has settled and the last changes are taken into account.
-  GREYWaitForAppToIdle(@"App failed to idle");
-
   NSString* continueLabel =
       l10n_util::GetNSString(IDS_IOS_ENTERPRISE_SIGNED_OUT_CONTINUE);
-  [[EarlGrey
-      selectElementWithMatcher:grey_allOf(
-                                   grey_accessibilityLabel(continueLabel),
-                                   grey_accessibilityTrait(
-                                       UIAccessibilityTraitButton),
-                                   nil)] performAction:grey_tap()];
+  id<GREYMatcher> continueButtonMatcher =
+      grey_allOf(grey_accessibilityLabel(continueLabel),
+                 grey_accessibilityTrait(UIAccessibilityTraitButton), nil);
+  [ChromeEarlGrey
+      waitForSufficientlyVisibleElementWithMatcher:continueButtonMatcher];
+  [[EarlGrey selectElementWithMatcher:continueButtonMatcher]
+      performAction:grey_tap()];
 
   [SigninEarlGrey verifySignedOut];
   [PolicyAppInterface clearPolicies];
@@ -487,6 +495,8 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
 - (void)
     testSupervisedUserWithOnlyAllowCertainSitesFilteringIsBlockedOnFilterChange {
   [self signInSupervisedUser];
+  [FamilyLinkSettingsAppInterface
+      setWebFilterType:supervised_user::WebFilterType::kAllowAllSites];
   GURL safeURL = self.testServer->GetURL(kEchoPath);
   [ChromeEarlGrey loadURL:safeURL];
   [ChromeEarlGrey waitForWebStateContainingText:kEchoContent];
@@ -621,6 +631,51 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
           grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];
 }
 
+// Tests reloading a supervised user interstitial and requesting local and
+// remote approvals without a UIKit touch (matching assistive technologies and
+// external keyboards where `is_user_interacting()` is false).
+- (void)testSupervisedUserInterstitialRequestsApprovalWithoutTouch {
+  [self signInSupervisedUser];
+  [FamilyLinkSettingsAppInterface setFakePermissionCreator];
+  [FamilyLinkSettingsAppInterface
+      setWebFilterType:supervised_user::WebFilterType::kCertainSites];
+
+  GURL blockedURL = self.testServer->GetURL(kHost, kEchoPath);
+  [ChromeEarlGrey loadURL:blockedURL];
+  [self checkInterstitialIsShown];
+
+  // Clear the initial interstitial DOM so the subsequent check confirms the
+  // reloaded error page committed and injected its HTML.
+  [ChromeEarlGrey
+      evaluateJavaScriptForSideEffect:@"document.body.textContent = '';"];
+  [ChromeEarlGrey reload];
+  [self checkInterstitialIsShown];
+  [self checkElementDisplayStyleVisibility:@"local-approvals-button"
+                                 isVisible:YES];
+
+  // Trigger "Ask in person" via JavaScript without touching the web view before
+  // requesting remote approval (whose status callback calls
+  // `ExecuteUserJavaScript()` and marks the web controller as touched).
+  [ChromeEarlGrey
+      evaluateJavaScriptForSideEffect:
+          @"document.getElementById('local-approvals-button').click();"];
+  [ChromeEarlGrey
+      waitForSufficientlyVisibleElementWithMatcher:
+          grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];
+
+  // Dismiss the bottom sheet via keyboard so no touch is sent to the web view.
+  [ChromeEarlGrey simulatePhysicalKeyboardEvent:@"escape" flags:0];
+  [ChromeEarlGrey
+      waitForUIElementToDisappearWithMatcher:
+          grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];
+
+  // Trigger "Ask in a message" via JavaScript without touching the web view.
+  [ChromeEarlGrey
+      evaluateJavaScriptForSideEffect:
+          @"document.getElementById('remote-approvals-button').click();"];
+  [self checkInterstitialIsShownInWaitingScreen];
+}
+
 // Tests that for already requested for approval urls, the interstitial is shown
 // in the waiting screen upon revisiting.
 - (void)testSupervisedUserInterstitialForAlreadyRequestedHostShowsWaitScreen {
@@ -701,9 +756,10 @@ static const char* kInterstitialWaitingContent = "Waiting for permission";
       waitForSufficientlyVisibleElementWithMatcher:
           grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];
 
-  // Tap outside to dimiss the bottom sheet.
-  [[EarlGrey selectElementWithMatcher:grey_keyWindow()]
-      performAction:grey_tap()];
+  // Tap outside to dismiss the bottom sheet.
+  [ChromeEarlGreyUI
+      tapOutsideElementWithMatcher:
+          grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];
   [ChromeEarlGrey
       waitForUIElementToDisappearWithMatcher:
           grey_accessibilityID(kParentAccessViewAccessibilityIdentifier)];

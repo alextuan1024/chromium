@@ -127,6 +127,17 @@ std::optional<history::Opener> GetHistoryOpenerFromWeakWebContents(
   return GetHistoryOpenerFromWebContents(weak_web_contents.get());
 }
 
+const actor::ActorTask* GetActingActorTask(content::WebContents* web_contents) {
+  if (!web_contents) {
+    return nullptr;
+  }
+  auto* actor_service =
+      actor::ActorKeyedService::Get(web_contents->GetBrowserContext());
+  return actor_service
+             ? actor_service->GetActingActorTaskForWebContents(web_contents)
+             : nullptr;
+}
+
 // Returns the TaskId associated with an active actor task on the given
 // `web_contents` or from `chrome_ui_data`.
 //
@@ -141,16 +152,27 @@ actor::TaskId GetActorTaskId(content::WebContents* web_contents,
   if (chrome_ui_data) {
     return chrome_ui_data->actor_task_id();
   }
-  if (!web_contents) {
-    return actor::TaskId();
-  }
-  auto* actor_service =
-      actor::ActorKeyedService::Get(web_contents->GetBrowserContext());
-  const actor::ActorTask* task =
-      actor_service
-          ? actor_service->GetActingActorTaskForWebContents(web_contents)
-          : nullptr;
+  const actor::ActorTask* task = GetActingActorTask(web_contents);
   return task ? task->id() : actor::TaskId();
+}
+
+// Returns whether history recording should be skipped for an active actor task
+// on `web_contents` or from `chrome_ui_data`.
+//
+// `chrome_ui_data` captures the task's setting at navigation start time, but
+// is null for same-document navigations and in tests. In those cases, we fall
+// back to checking the active actor task on `web_contents`.
+//
+// TODO(crbug.com/545069770): Unify actor attribution across navigation types
+//   so a fallback is not needed.
+bool ShouldSkipActorHistoryRecording(
+    content::WebContents* web_contents,
+    const ChromeNavigationUIData* chrome_ui_data) {
+  if (chrome_ui_data) {
+    return chrome_ui_data->skip_actor_history_recording();
+  }
+  const actor::ActorTask* task = GetActingActorTask(web_contents);
+  return task && task->skip_history_recording();
 }
 
 history::VisitContextAnnotations::BrowserType GetBrowserType(
@@ -482,6 +504,10 @@ void HistoryTabHelper::OnURLVisited(
 
 void HistoryTabHelper::OnPasswordStateUpdated(
     sessions::SerializedNavigationEntry::PasswordState password_state) {
+  if (actor_skips_history_for_current_page_) {
+    return;
+  }
+
   if (history::HistoryService* hs = GetHistoryService()) {
     NavigationEntry* entry =
         web_contents()->GetController().GetLastCommittedEntry();
@@ -529,6 +555,21 @@ void HistoryTabHelper::DidFinishNavigation(
   // which WillNavigate[Main,Sub]Frame will do before this function is called.
   UMA_HISTOGRAM_BOOLEAN("History.ShouldUpdateHistory",
                         navigation_handle->ShouldUpdateHistory());
+
+  // Update before returning on !ShouldUpdateHistory() so cross-document
+  // navigations like error pages still update the flag, while same-document
+  // navigations that do not update history (e.g. non-gesture replaceState)
+  // leave it unchanged. A history-updating same-document navigation after an
+  // actor task stops acting on the tab is recorded and clears the flag.
+  const bool should_skip_for_actor = ShouldSkipActorHistoryRecording(
+      web_contents(), static_cast<const ChromeNavigationUIData*>(
+                          navigation_handle->GetNavigationUIData()));
+  if (navigation_handle->IsInPrimaryMainFrame() &&
+      (!navigation_handle->IsSameDocument() ||
+       navigation_handle->ShouldUpdateHistory())) {
+    actor_skips_history_for_current_page_ = should_skip_for_actor;
+  }
+
   if (!navigation_handle->ShouldUpdateHistory()) {
     return;
   }
@@ -541,6 +582,10 @@ void HistoryTabHelper::DidFinishNavigation(
           web_contents()->GetBrowserContext());
   if (no_state_prefetch_manager &&
       no_state_prefetch_manager->IsWebContentsPrefetching(web_contents())) {
+    return;
+  }
+
+  if (should_skip_for_actor) {
     return;
   }
 
@@ -611,6 +656,10 @@ void HistoryTabHelper::DidOpenRequestedURL(
 
 void HistoryTabHelper::OnLanguageDetermined(
     const translate::LanguageDetectionDetails& details) {
+  if (actor_skips_history_for_current_page_) {
+    return;
+  }
+
   if (history::HistoryService* hs = GetHistoryService()) {
     NavigationEntry* entry =
         web_contents()->GetController().GetLastCommittedEntry();
@@ -624,7 +673,7 @@ void HistoryTabHelper::OnLanguageDetermined(
 }
 
 void HistoryTabHelper::TitleWasSet(NavigationEntry* entry) {
-  if (!entry) {
+  if (!entry || actor_skips_history_for_current_page_) {
     return;
   }
 

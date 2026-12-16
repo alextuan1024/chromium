@@ -4,7 +4,9 @@
 
 #include "media/gpu/h264_rate_controller.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <memory>
 
 #include "base/logging.h"
@@ -24,6 +26,12 @@ constexpr uint32_t kCommonQpMax = 51u;
 constexpr uint32_t kCommonQpMin = 1u;
 constexpr size_t kLayer0Index = 0;
 constexpr size_t kLayer1Index = 1;
+constexpr size_t kLayer2Index = 2;
+constexpr size_t kL1T3NumTemporalLayers = 3;
+
+// Temporal layer of each frame in the L1T3 pattern.
+constexpr auto kL1T3LayerPattern = std::to_array<size_t>(
+    {kLayer0Index, kLayer2Index, kLayer1Index, kLayer2Index});
 
 // Test H264RateControllerTest executes various operations on the H264 Rate
 // Controller component. A test sequence of predefined frames is filled into the
@@ -68,6 +76,30 @@ class H264RateControllerTest : public testing::Test {
   }
 
  protected:
+  // Configures three temporal layers in the L1T3 pattern. The layers take 50%,
+  // 20% and 30% of the bitrate. Like the bitrate, the HRD buffer size and the
+  // frame rate of a layer include all the lower layers.
+  void SetUpThreeTemporalLayers() {
+    constexpr auto kLayerBitrateShares =
+        std::to_array<float>({0.5f, 0.7f, 1.0f});
+    rate_controller_settings_.num_temporal_layers = kL1T3NumTemporalLayers;
+    rate_controller_settings_.layer_settings.resize(kL1T3NumTemporalLayers);
+    for (size_t i = 0; i < kL1T3NumTemporalLayers; ++i) {
+      H264RateControllerLayerSettings& layer =
+          rate_controller_settings_.layer_settings[i];
+      layer.avg_bitrate =
+          static_cast<uint32_t>(kCommonAvgBitrate * kLayerBitrateShares[i]);
+      layer.peak_bitrate = layer.avg_bitrate;
+      layer.hrd_buffer_size =
+          static_cast<size_t>(kCommonHRDBufferSize * kLayerBitrateShares[i]);
+      layer.min_qp = kCommonQpMin;
+      layer.max_qp = kCommonQpMax;
+      layer.frame_rate =
+          kCommonFps /
+          static_cast<float>(1 << (kL1T3NumTemporalLayers - 1 - i));
+    }
+  }
+
   // Runs a loop of predefined encoded frames. The default frame sequence
   // contains two intra frames at the beginning and in the middle of the
   // sequence. There are custom test sequences provided (identified by
@@ -470,6 +502,38 @@ TEST_F(H264RateControllerTest, RunH264RateController2TemporalLayersTest) {
 }
 
 TEST_F(H264RateControllerTest,
+       RunH264RateController2TemporalLayersBelow3FpsTest) {
+  constexpr int kFps = 2;
+  constexpr int kTestSequenceFrameCount = 60;
+
+  rate_controller_settings_.num_temporal_layers = 2;
+  rate_controller_settings_.layer_settings[0].avg_bitrate =
+      kCommonAvgBitrate * 2 / 3;
+  rate_controller_settings_.layer_settings[0].hrd_buffer_size =
+      kCommonHRDBufferSize * 2 / 3;
+  rate_controller_settings_.layer_settings[0].frame_rate = kFps / 2;
+  rate_controller_settings_.layer_settings.emplace_back();
+  rate_controller_settings_.layer_settings[1].avg_bitrate = kCommonAvgBitrate;
+  rate_controller_settings_.layer_settings[1].hrd_buffer_size =
+      kCommonHRDBufferSize;
+  rate_controller_settings_.layer_settings[1].min_qp = kCommonQpMin;
+  rate_controller_settings_.layer_settings[1].max_qp = kCommonQpMax;
+  rate_controller_settings_.layer_settings[1].frame_rate = kFps;
+
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  int last_intra_frame_qp;
+  int last_inter_frame_qp;
+  // All-zero frame sizes drain the HRD buffers and walk the base layer QP
+  // down toward the minimum.
+  RunTestSequence(kCommonAvgBitrate, kFps, kTestSequenceFrameCount,
+                  rate_controller_settings_.num_temporal_layers, 3, 0,
+                  last_intra_frame_qp, last_inter_frame_qp);
+  EXPECT_GE(last_inter_frame_qp, static_cast<int>(kCommonQpMin));
+}
+
+TEST_F(H264RateControllerTest,
        RunH264RateController2TemporalLayersFixedDeltaQPTest) {
   constexpr size_t kTestSequenceFrameCount = 30;
   constexpr uint32_t kQpMin = 25;
@@ -849,6 +913,425 @@ TEST_F(H264RateControllerTest, RunH264RateControllerIntraEncodedFrameTest) {
                 .last_frame_buffer_bytes());
   EXPECT_LT(kExpectedTargetFpsMin, rate_controller_->target_fps_for_testing());
   EXPECT_GT(kExpectedTargetFpsMax, rate_controller_->target_fps_for_testing());
+}
+
+// With three temporal layers, the HRD buffer of a layer models the sub-stream
+// that holds the layer and all the lower layers, so every encoded frame is
+// added to the buffer of its own layer and to the buffers of all the higher
+// layers.
+TEST_F(H264RateControllerTest, RunH264RateController3TemporalLayersHRDTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  // All the frames share the timestamp, so no data leaves the buffers.
+  const base::TimeDelta timestamp;
+  rate_controller_->EstimateIntraFrameQP(timestamp);
+  rate_controller_->FinishIntraFrame(10000, timestamp);
+  struct InterFrame {
+    size_t layer;
+    size_t size;
+  };
+  constexpr auto kInterFrames = std::to_array<InterFrame>({
+      {kLayer2Index, 1000},
+      {kLayer1Index, 3000},
+      {kLayer2Index, 500},
+  });
+  for (const InterFrame& frame : kInterFrames) {
+    rate_controller_->EstimateInterFrameQP(frame.layer, timestamp);
+    rate_controller_->FinishInterFrame(frame.layer, frame.size, timestamp);
+  }
+
+  EXPECT_EQ(10000u, rate_controller_->temporal_layers(kLayer0Index)
+                        .GetBufferBytesAtTime(timestamp));
+  EXPECT_EQ(13000u, rate_controller_->temporal_layers(kLayer1Index)
+                        .GetBufferBytesAtTime(timestamp));
+  EXPECT_EQ(14500u, rate_controller_->temporal_layers(kLayer2Index)
+                        .GetBufferBytesAtTime(timestamp));
+
+  std::array<int, kL1T3NumTemporalLayers> buffer_fullness_array = {};
+  rate_controller_->GetHRDBufferFullness(buffer_fullness_array, timestamp);
+  EXPECT_EQ(50, buffer_fullness_array[kLayer0Index]);
+  EXPECT_EQ(46, buffer_fullness_array[kLayer1Index]);
+  EXPECT_EQ(36, buffer_fullness_array[kLayer2Index]);
+}
+
+// Encodes an L1T3 sequence where every frame matches the budget of its layer.
+// The frame rate of every layer follows the L1T3 pattern and the HRD buffers
+// never overflow.
+TEST_F(H264RateControllerTest, RunH264RateController3TemporalLayersTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  // The per frame budget of each layer: the bitrate of the layer without the
+  // lower layers, divided by the frame rate of the layer without the lower
+  // layers (7.5, 7.5 and 15 fps).
+  constexpr auto kFrameSizes = std::to_array<size_t>({8333, 3333, 2500});
+  constexpr int kFrameCount = 120;
+  for (int i = 0; i < kFrameCount; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(kFrameSizes[kLayer0Index] * 3 / 2,
+                                         timestamp);
+      continue;
+    }
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    const uint32_t qp =
+        rate_controller_->temporal_layers(layer).curr_frame_qp();
+    if (layer != kLayer0Index) {
+      // The enhancement layer QP stays within kMaxDeltaQP of the base layer.
+      const uint32_t base_qp =
+          rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp();
+      EXPECT_GE(qp, base_qp);
+      EXPECT_LE(qp, base_qp + 6);
+    }
+    rate_controller_->FinishInterFrame(layer, kFrameSizes[layer], timestamp);
+    for (size_t tl = layer; tl < kL1T3NumTemporalLayers; ++tl) {
+      EXPECT_FALSE(rate_controller_->temporal_layers(tl).is_buffer_full())
+          << "frame " << i << " layer " << tl;
+    }
+  }
+
+  EXPECT_NEAR(
+      7.5f, rate_controller_->temporal_layers(kLayer0Index).GetFrameRateMean(),
+      0.1f);
+  EXPECT_NEAR(
+      7.5f, rate_controller_->temporal_layers(kLayer1Index).GetFrameRateMean(),
+      0.1f);
+  EXPECT_NEAR(
+      15.0f, rate_controller_->temporal_layers(kLayer2Index).GetFrameRateMean(),
+      0.1f);
+}
+
+// The top layer needs a QP far above the base layer QP to stay within its
+// budget, but its QP cannot exceed the base layer QP by more than 6. Its frames
+// fill up the HRD buffer of the top layer, which also holds the frames of both
+// lower layers. The lower layers yield bitrate to the top layer, so that the
+// buffer stays clear of overflow.
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersLimitLowerLayersQPTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  // Frame sizes at QP 26. Every 6 QP halves the frame size. Within their
+  // budgets, TL0 takes QP 32, TL1 QP 35 and TL2 QP 44.
+  constexpr auto kFrameSizesAtQP26 =
+      std::to_array<double>({16666.0, 9428.0, 20000.0});
+  auto frame_size = [&](size_t layer, uint32_t qp) {
+    return static_cast<size_t>(kFrameSizesAtQP26[layer] *
+                               std::pow(2.0, (26.0 - qp) / 6.0));
+  };
+  constexpr int kFrameCount = 300;
+  constexpr int kWarmUpFrameCount = 30;
+  int max_top_layer_buffer_fullness = 0;
+  uint32_t base_layer_qp_sum = 0;
+  int base_layer_frame_count = 0;
+  for (int i = 0; i < kFrameCount; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(
+          frame_size(
+              kLayer0Index,
+              rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp()),
+          timestamp);
+      continue;
+    }
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    rate_controller_->FinishInterFrame(
+        layer,
+        frame_size(layer,
+                   rate_controller_->temporal_layers(layer).curr_frame_qp()),
+        timestamp);
+    if (i >= kWarmUpFrameCount) {
+      if (layer == kLayer0Index) {
+        base_layer_qp_sum +=
+            rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp();
+        ++base_layer_frame_count;
+      }
+      EXPECT_FALSE(
+          rate_controller_->temporal_layers(kLayer2Index).is_buffer_full())
+          << "frame " << i;
+      std::array<int, kL1T3NumTemporalLayers> buffer_fullness_array = {};
+      rate_controller_->GetHRDBufferFullness(buffer_fullness_array, timestamp);
+      max_top_layer_buffer_fullness = std::max(
+          max_top_layer_buffer_fullness, buffer_fullness_array[kLayer2Index]);
+    }
+  }
+  // The top layer buffer stays clear of overflow, and the base layer QP is well
+  // above the QP 32 that fits its own budget.
+  EXPECT_LT(max_top_layer_buffer_fullness, 70);
+  EXPECT_GE(static_cast<double>(base_layer_qp_sum) / base_layer_frame_count,
+            34.0);
+}
+
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersSteadyBitrateTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  constexpr auto kFrameSizesAtQP26 =
+      std::to_array<double>({16666.0, 9428.0, 20000.0});
+  auto frame_size = [&](size_t layer, uint32_t qp) {
+    return static_cast<size_t>(kFrameSizesAtQP26[layer] *
+                               std::pow(2.0, (26.0 - qp) / 6.0));
+  };
+  constexpr int kSeconds = 20;
+  constexpr int kSettleSeconds = 3;
+  std::array<size_t, kSeconds> bytes_per_second = {};
+  for (int i = 0; i < kSeconds * kCommonFps; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    size_t encoded_size;
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      encoded_size = frame_size(
+          kLayer0Index,
+          rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp());
+      rate_controller_->FinishIntraFrame(encoded_size, timestamp);
+    } else {
+      rate_controller_->EstimateInterFrameQP(layer, timestamp);
+      encoded_size = frame_size(
+          layer, rate_controller_->temporal_layers(layer).curr_frame_qp());
+      rate_controller_->FinishInterFrame(layer, encoded_size, timestamp);
+    }
+    bytes_per_second[i / kCommonFps] += encoded_size;
+  }
+  for (int second = kSettleSeconds; second < kSeconds; ++second) {
+    const double bitrate_ratio =
+        8.0 * bytes_per_second[second] / kCommonAvgBitrate;
+    EXPECT_GT(bitrate_ratio, 0.9) << "second " << second;
+    EXPECT_LT(bitrate_ratio, 1.1) << "second " << second;
+  }
+}
+
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersBaseLayerQPRampTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  constexpr size_t kSmallFrameSize = 500;
+  constexpr int kFrameCount = 33;
+  uint32_t previous_base_layer_qp = 0;
+  int num_lowered_base_layer_qps = 0;
+  for (int i = 0; i < kFrameCount; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(kSmallFrameSize, timestamp);
+      continue;
+    }
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    const uint32_t qp =
+        rate_controller_->temporal_layers(layer).curr_frame_qp();
+    if (layer == kLayer0Index) {
+      // The first base layer inter frame starts from the intra frame.
+      if (previous_base_layer_qp > 0) {
+        EXPECT_EQ(previous_base_layer_qp - 4, qp) << "frame " << i;
+        ++num_lowered_base_layer_qps;
+      }
+      previous_base_layer_qp = qp;
+    } else {
+      EXPECT_EQ(rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp(),
+                qp)
+          << "frame " << i;
+    }
+    rate_controller_->FinishInterFrame(layer, kSmallFrameSize, timestamp);
+  }
+  EXPECT_EQ(7, num_lowered_base_layer_qps);
+}
+
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersBaseLayerQPRampAtLowFpsTest) {
+  constexpr size_t kSmallFrameSize = 500;
+  constexpr int kFrameCount = 17;
+  for (const auto& [fps, qp_step] : {std::pair(8, 4u), std::pair(2, 8u)}) {
+    SCOPED_TRACE(testing::Message() << fps << " fps");
+    SetUpThreeTemporalLayers();
+    rate_controller_ =
+        std::make_unique<H264RateController>(rate_controller_settings_);
+
+    uint32_t previous_base_layer_qp = 0;
+    int num_lowered_base_layer_qps = 0;
+    for (int i = 0; i < kFrameCount; ++i) {
+      const base::TimeDelta timestamp = base::Seconds(i) / fps;
+      const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+      rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+      if (i == 0) {
+        rate_controller_->EstimateIntraFrameQP(timestamp);
+        rate_controller_->FinishIntraFrame(kSmallFrameSize, timestamp);
+        continue;
+      }
+      rate_controller_->EstimateInterFrameQP(layer, timestamp);
+      const uint32_t qp =
+          rate_controller_->temporal_layers(layer).curr_frame_qp();
+      if (layer == kLayer0Index) {
+        // The first base layer inter frame starts from the intra frame.
+        if (previous_base_layer_qp > 0) {
+          EXPECT_EQ(previous_base_layer_qp - qp_step, qp) << "frame " << i;
+          ++num_lowered_base_layer_qps;
+        }
+        previous_base_layer_qp = qp;
+      }
+      rate_controller_->FinishInterFrame(layer, kSmallFrameSize, timestamp);
+    }
+    EXPECT_EQ(3, num_lowered_base_layer_qps);
+  }
+}
+
+// The top layer frames suddenly grow twelvefold, much faster than the lower
+// layers yield bitrate through their frame size targets. The top layer QP
+// reaches the base layer QP + 6 while its HRD buffer fills up, and the QP of
+// the lower layers follows the top layer QP: once the top layer buffer is more
+// than 95% full, the next base layer frame takes at most 2 QP below the top
+// layer.
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersBurstRaisesLowerLayersQPTest) {
+  SetUpThreeTemporalLayers();
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  // Frame sizes at QP 26. Every 6 QP halves the frame size.
+  constexpr auto kFrameSizesAtQP26 =
+      std::to_array<double>({16666.0, 9428.0, 4000.0});
+  constexpr int kBurstStartFrame = 150;
+  constexpr double kBurstGrowth = 12.0;
+  auto frame_size = [&](int frame, size_t layer, uint32_t qp) {
+    const double growth =
+        layer == kLayer2Index && frame >= kBurstStartFrame ? kBurstGrowth : 1.0;
+    return static_cast<size_t>(kFrameSizesAtQP26[layer] * growth *
+                               std::pow(2.0, (26.0 - qp) / 6.0));
+  };
+  constexpr int kFrameCount = 200;
+  bool lower_layers_qp_raised = false;
+  for (int i = 0; i < kFrameCount; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(
+          frame_size(
+              i, kLayer0Index,
+              rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp()),
+          timestamp);
+      continue;
+    }
+    std::array<int, kL1T3NumTemporalLayers> buffer_fullness_array = {};
+    rate_controller_->GetHRDBufferFullness(buffer_fullness_array, timestamp);
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    const uint32_t qp =
+        rate_controller_->temporal_layers(layer).curr_frame_qp();
+    if (layer == kLayer0Index && !lower_layers_qp_raised &&
+        buffer_fullness_array[kLayer2Index] > 95) {
+      EXPECT_GE(qp + 2,
+                rate_controller_->temporal_layers(kLayer2Index).curr_frame_qp())
+          << "frame " << i;
+      lower_layers_qp_raised = true;
+    }
+    rate_controller_->FinishInterFrame(layer, frame_size(i, layer, qp),
+                                       timestamp);
+  }
+  EXPECT_TRUE(lower_layers_qp_raised);
+}
+
+// In fixed delta QP mode with three temporal layers, the QP of both
+// enhancement layers is the base layer QP plus the fixed delta.
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersFixedDeltaQPTest) {
+  constexpr int kFixedDeltaQP = 2;
+  SetUpThreeTemporalLayers();
+  rate_controller_settings_.fixed_delta_qp = kFixedDeltaQP;
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  constexpr auto kFrameSizes = std::to_array<size_t>({8333, 3333, 2500});
+  constexpr int kFrameCount = 60;
+  for (int i = 0; i < kFrameCount; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(kFrameSizes[kLayer0Index], timestamp);
+      continue;
+    }
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    if (layer != kLayer0Index) {
+      EXPECT_EQ(
+          rate_controller_->temporal_layers(layer).curr_frame_qp(),
+          rate_controller_->temporal_layers(kLayer0Index).curr_frame_qp() +
+              kFixedDeltaQP)
+          << "frame " << i << " layer " << layer;
+    }
+    rate_controller_->FinishInterFrame(layer, kFrameSizes[layer], timestamp);
+  }
+}
+
+// In fixed delta QP mode with three temporal layers, a TL1 frame overflows the
+// HRD buffer of the top layer, which raises the QP of the next top layer frame
+// to the maximum QP. The QP of the next base layer frame follows the top layer
+// QP.
+TEST_F(H264RateControllerTest,
+       RunH264RateController3TemporalLayersFixedDeltaQPBaseLayerFollowsTest) {
+  constexpr int kFixedDeltaQP = 0;
+  SetUpThreeTemporalLayers();
+  rate_controller_settings_.fixed_delta_qp = kFixedDeltaQP;
+  rate_controller_ =
+      std::make_unique<H264RateController>(rate_controller_settings_);
+
+  constexpr auto kFrameSizes = std::to_array<size_t>({8333, 3333, 2500});
+  // The TL1 frame fills the top layer buffer 6000 bytes beyond its size. The
+  // buffer is still full when the next frame (TL2) is encoded, but not when the
+  // base layer frame after it is encoded.
+  constexpr int kOverflowFrameIndex = 42;
+  constexpr size_t kOverflowBufferBytes = kCommonHRDBufferSize + 6000;
+  constexpr size_t kSmallFrameSize = 500;
+  uint32_t top_layer_qp = 0;
+  for (int i = 0; i <= kOverflowFrameIndex + 2; ++i) {
+    const base::TimeDelta timestamp = base::Seconds(i) / kCommonFps;
+    const size_t layer = kL1T3LayerPattern[i % kL1T3LayerPattern.size()];
+    rate_controller_->temporal_layers(layer).ShrinkHRDBuffer(timestamp);
+    if (i == 0) {
+      rate_controller_->EstimateIntraFrameQP(timestamp);
+      rate_controller_->FinishIntraFrame(kFrameSizes[kLayer0Index], timestamp);
+      continue;
+    }
+    rate_controller_->EstimateInterFrameQP(layer, timestamp);
+    const uint32_t qp =
+        rate_controller_->temporal_layers(layer).curr_frame_qp();
+    size_t frame_size = kFrameSizes[layer];
+    if (i == kOverflowFrameIndex) {
+      ASSERT_EQ(kLayer1Index, layer);
+      frame_size =
+          kOverflowBufferBytes - rate_controller_->temporal_layers(kLayer2Index)
+                                     .GetBufferBytesAtTime(timestamp);
+    } else if (i == kOverflowFrameIndex + 1) {
+      ASSERT_EQ(kLayer2Index, layer);
+      EXPECT_EQ(kCommonQpMax, qp);
+      top_layer_qp = qp;
+      frame_size = kSmallFrameSize;
+    } else if (i == kOverflowFrameIndex + 2) {
+      ASSERT_EQ(kLayer0Index, layer);
+      EXPECT_LT(rate_controller_->temporal_layers(kLayer2Index)
+                    .GetBufferBytesAtTime(timestamp),
+                kCommonHRDBufferSize);
+      EXPECT_GE(qp, top_layer_qp - kFixedDeltaQP);
+    }
+    rate_controller_->FinishInterFrame(layer, frame_size, timestamp);
+  }
 }
 }  // namespace
 

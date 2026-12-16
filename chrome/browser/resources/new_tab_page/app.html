@@ -4,8 +4,9 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
 <div id="content">
   ${this.enableThreadsRail_ ? html`
     <cr-left-hand-side id="lhsWrapper"
+        .doodle="${this.doodle_}"
         .isDark="${this.theme_?.isDark}"
-        @open-composebox="${this.onOpenComposebox_}">
+        @open-composebox="${this.onLhsOpenComposebox_}">
     </cr-left-hand-side>` : ''}
   <div id="rhsWrapper">
     <div id="backgroundImageContainer"
@@ -33,12 +34,23 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
           </ntp-iframe>
         `}
       ` : ''}
+      ${this.lazyRender_ && this.widgetPlatformEnabled_ ? html`
+        <ntp-preset-chip id="presetChip"
+            ?show-background-image="${this.showBackgroundImage_}">
+        </ntp-preset-chip>
+        <ntp-focus-mode-toggle id="focusModeToggle"
+            ?focus-mode="${this.focusModeEnabled_}"
+            ?show-background-image="${this.showBackgroundImage_}"
+            @focus-mode-changed="${this.onFocusModeChanged_}">
+        </ntp-focus-mode-toggle>
+      ` : ''}
       <!-- TODO(crbug.com/40743294): Instead of ?hidden="\${!this.logoEnabled_}" it would
           be nicer to use Lit's conditional rendering. However, that breaks
           StartupBrowserCreatorPickerNoParamsTest.ShowPickerWhenAlreadyLaunched on
           the msan builder. See crbug.com/40743659. -->
       <ntp-logo id="logo" ?single-colored="${this.singleColoredLogo_}"
-          .theme="${this.theme_}" ?hidden="${!this.logoEnabled_}">
+          .theme="${this.theme_}" ?hidden="${!this.logoEnabled_}"
+          @doodle-loaded="${this.onDoodleLoaded_}">
       </ntp-logo>
       ${this.ntpRealboxNextEnabled_ ? html`
         <div id="scrim"
@@ -55,6 +67,7 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
             @open-lens-search="${this.onOpenLensSearch_}"
             @open-voice-search="${this.onOpenVoiceSearch_}" ?shown="${this.realboxShown_}"
             @context-menu-entrypoint-click="${this.onContextMenuEntrypointClick_}"
+            @contextual-entrypoint-changed="${this.onContextualEntrypointChanged_}"
             ?can-show-secondary-side="${this.realboxCanShowSecondarySide}"
             ?compose-button-enabled="${this.composeButtonEnabled}"
             ?composebox-enabled="${this.composeboxEnabled}"
@@ -76,7 +89,6 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
                   searchbox-layout-mode="Compact"
                   searchbox-next-enabled
                   ?disable-caret-color-animation="${!this.caretAnimationsEnabled_}"
-                  .usePecApi="${this.usePecApi_}"
                   .showVoiceSearch="${true}"
                   .smartTabSharingVisible="${this.smartTabSharingVisible_}"
                   .contextManagementInComposeboxEnabled="${this.contextManagementInComposeboxEnabled_}"
@@ -104,8 +116,7 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
         <ntp-action-chips
             ?show-background="${this.showActionChipsBackground_()}"
             @action-chip-click="${this.onActionChipClick_}"
-            @action-chips-retrieval-state-changed="${this.onActionChipsRetrievalStateChanged_}"
-            @action-chips-disabled="${this.onActionChipsDisabled_}">
+            @action-chips-retrieval-state-changed="${this.onActionChipsRetrievalStateChanged_}">
         </ntp-action-chips>
       ` : ''}
       ${this.lazyRender_ ? html`
@@ -130,6 +141,12 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
               @most-visited-auto-removed="${this.onMostVisitedAutoRemoved_}">
           </cr-most-visited>
         ` : ''}
+        ${this.onboardingBannerEnabled_ ? html`
+          <ntp-onboarding-banner id="onboardingBanner"
+              ?focus-mode="${this.focusModeEnabled_}"
+              @onboarding-state-changed="${this.onOnboardingStateChanged_}">
+          </ntp-onboarding-banner>
+        ` : ''}
         ${this.modulesEnabled_ ? html`
           <ntp-modules id="modules"
               ?modules-shown-to-user="${this.modulesShownToUser}"
@@ -138,7 +155,18 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
               @customize-module="${this.onCustomizeModule_}"
               @modules-loaded="${this.onModulesLoaded_}"
               @modules-auto-removed="${this.onModulesAutoRemoved_}"
-              ?hidden="${!this.modulesLoaded_}">
+              ?hidden="${
+                  (!this.modulesLoaded_ && !this.modulesShownToUser &&
+                   !this.showBrowseWidgets_()) ||
+                  this.focusModeEnabled_}">
+            ${this.showBrowseWidgets_() ? html`
+              <ntp-browse-widgets id="browseWidgets"
+                  .showHeading="${this.showBrowseWidgetsHeading_()}"
+                  ?show-background-image="${this.showBackgroundImage_}"
+                  @browse-widgets-click="${this.onBrowseWidgetsClick_}"
+                  @dismiss-click="${this.onBrowseWidgetsDismissClick_}">
+              </ntp-browse-widgets>
+            ` : ''}
           </ntp-modules>
         ` : ''}
         ${this.shortcutsEnabled_ || this.modulesEnabled_ ||
@@ -172,7 +200,8 @@ import {SubmitButtonIconType} from 'chrome://resources/cr_components/composebox/
           </a>
           ${this.showCustomizeButton_ ? html`
             <ntp-customize-buttons id="customizeButtons"
-                ?modules-shown-to-user="${this.modulesShownToUser}"
+                ?modules-shown-to-user="${
+                    this.modulesShownToUser && !this.focusModeEnabled_}"
                 ?show-background-image="${this.showBackgroundImage_}"
                 ?show-customize="${this.showCustomize_}"
                 ?show-customize-chrome-text="${this.showCustomizeChromeText_}"

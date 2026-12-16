@@ -9,6 +9,10 @@
 #import <memory>
 
 #import "base/apple/foundation_util.h"
+#import "base/test/run_until.h"
+#import "ios/chrome/browser/fullscreen/coordinator/fullscreen_mediator.h"
+#import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
+#import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_view_controller.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
@@ -19,7 +23,6 @@
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_constants.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_message.h"
 #import "ios/chrome/grit/ios_strings.h"
-#import "ios/web/public/test/fakes/fake_web_state.h"
 #import "ios/web/public/test/web_task_environment.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
@@ -44,6 +47,7 @@ class ActorOverlayCoordinatorTest : public PlatformTest {
         [[LayoutGuideSceneAgent alloc] init];
     [scene_state_ addAgent:layout_guide_scene_agent];
     browser_ = std::make_unique<TestBrowser>(profile_.get(), scene_state_);
+    FullscreenBrowserAgent::CreateForBrowser(browser_.get());
     mock_snackbar_handler_ = OCMStrictProtocolMock(@protocol(SnackbarCommands));
     [browser_->GetCommandDispatcher()
         startDispatchingToTarget:mock_snackbar_handler_
@@ -68,11 +72,9 @@ class ActorOverlayCoordinatorTest : public PlatformTest {
 // Test that `start()` and `stop()` correctly add/remove the child view
 // controller and its view.
 TEST_F(ActorOverlayCoordinatorTest, StartAndStopLifecycle) {
-  web::FakeWebState fake_web_state;
   ActorOverlayCoordinator* coordinator = [[ActorOverlayCoordinator alloc]
       initWithBaseViewController:base_view_controller_
-                         browser:browser_.get()
-                        webState:&fake_web_state];
+                         browser:browser_.get()];
 
   EXPECT_NE(coordinator, nil);
 
@@ -104,11 +106,9 @@ TEST_F(ActorOverlayCoordinatorTest, StartAndStopLifecycle) {
 // Test that calling `start()` multiple times consecutively does not result in
 // duplicate child view controllers or duplicate subviews.
 TEST_F(ActorOverlayCoordinatorTest, StartReentrance) {
-  web::FakeWebState fake_web_state;
   ActorOverlayCoordinator* coordinator = [[ActorOverlayCoordinator alloc]
       initWithBaseViewController:base_view_controller_
-                         browser:browser_.get()
-                        webState:&fake_web_state];
+                         browser:browser_.get()];
 
   EXPECT_NE(coordinator, nil);
 
@@ -133,16 +133,14 @@ TEST_F(ActorOverlayCoordinatorTest, StartReentrance) {
   EXPECT_FALSE([base_view_controller_.view.subviews containsObject:child.view]);
 }
 
-// Tests that tapping the scrim presents the snackbar with the expected title
-// and standard duration, deduplicates repeated taps until dismissed, and
-// dismisses the snackbar on `stop`.
+// Tests that `showInteractionLimitedSnackbar` and scrim taps present the
+// snackbar with the expected title and standard duration, deduplicate repeated
+// requests until dismissed, and dismiss the snackbar on `stop`.
 TEST_F(ActorOverlayCoordinatorTest,
-       ScrimTapShowsSnackbarDeduplicatesAndDismissesOnStop) {
-  web::FakeWebState fake_web_state;
+       ShowInteractionLimitedSnackbarDeduplicatesAndDismissesOnStop) {
   ActorOverlayCoordinator* coordinator = [[ActorOverlayCoordinator alloc]
       initWithBaseViewController:base_view_controller_
-                         browser:browser_.get()
-                        webState:&fake_web_state];
+                         browser:browser_.get()];
   [coordinator start];
 
   ActorOverlayViewController* overlay_vc =
@@ -169,22 +167,25 @@ TEST_F(ActorOverlayCoordinatorTest,
   ASSERT_NE(captured_message, nil);
   ASSERT_NE(captured_message.completionHandler, nil);
 
-  // Repeated taps while visible are ignored.
+  // Repeated requests while visible are ignored.
+  [coordinator showInteractionLimitedSnackbar];
   [overlay_vc.delegate actorOverlayViewControllerDidTapScrim:overlay_vc];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 
-  // Once dismissed via `completionHandler`, a subsequent tap presents again.
+  // Once dismissed via `completionHandler`, a subsequent request presents
+  // again.
   captured_message.completionHandler(NO);
   OCMExpect([mock_snackbar_handler_ showSnackbarMessage:[OCMArg any]]);
-  [overlay_vc.delegate actorOverlayViewControllerDidTapScrim:overlay_vc];
+  [coordinator showInteractionLimitedSnackbar];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 
-  // Stopping the coordinator while visible dismisses the snackbar and clears
-  // `overlay_vc.delegate`.
+  // Stopping the coordinator while visible dismisses the snackbar, clears
+  // `overlay_vc.delegate`, and ignores further requests after `stop`.
   OCMExpect([mock_snackbar_handler_ dismissSnackbarWithMessage:expected_title
                                                       animated:YES]);
   [coordinator stop];
   EXPECT_EQ(overlay_vc.delegate, nil);
+  [coordinator showInteractionLimitedSnackbar];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 }
 
@@ -192,11 +193,9 @@ TEST_F(ActorOverlayCoordinatorTest,
 // `-start`, and ignores scrim taps while hidden.
 TEST_F(ActorOverlayCoordinatorTest,
        ScrimVisibleDefaultsToYesAndCanBeConfiguredBeforeStart) {
-  web::FakeWebState fake_web_state;
   ActorOverlayCoordinator* coordinator = [[ActorOverlayCoordinator alloc]
       initWithBaseViewController:base_view_controller_
-                         browser:browser_.get()
-                        webState:&fake_web_state];
+                         browser:browser_.get()];
   EXPECT_TRUE(coordinator.scrimVisible);
 
   coordinator.scrimVisible = NO;
@@ -208,8 +207,10 @@ TEST_F(ActorOverlayCoordinatorTest,
   ASSERT_NE(overlay_vc, nil);
   EXPECT_FALSE(overlay_vc.scrimVisible);
 
-  // Scrim taps are ignored when `scrimVisible` is `NO`.
+  // Scrim taps and direct snackbar requests are ignored when `scrimVisible` is
+  // `NO`.
   [overlay_vc.delegate actorOverlayViewControllerDidTapScrim:overlay_vc];
+  [coordinator showInteractionLimitedSnackbar];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 
   [coordinator stop];
@@ -220,11 +221,9 @@ TEST_F(ActorOverlayCoordinatorTest,
 // tap handling when set back to `YES`.
 TEST_F(ActorOverlayCoordinatorTest,
        SetScrimVisibleUpdatesViewControllerAndDismissesSnackbar) {
-  web::FakeWebState fake_web_state;
   ActorOverlayCoordinator* coordinator = [[ActorOverlayCoordinator alloc]
       initWithBaseViewController:base_view_controller_
-                         browser:browser_.get()
-                        webState:&fake_web_state];
+                         browser:browser_.get()];
   [coordinator start];
 
   ActorOverlayViewController* overlay_vc =
@@ -273,6 +272,131 @@ TEST_F(ActorOverlayCoordinatorTest,
                                                       animated:YES]);
   [coordinator stop];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
+}
+
+// Fixture driving fullscreen transitions via `FullscreenMediator`.
+class ActorOverlayCoordinatorFullscreenTest : public PlatformTest {
+ public:
+  ActorOverlayCoordinatorFullscreenTest() {
+    profile_ = TestProfileIOS::Builder().Build();
+    scene_state_ = [[SceneState alloc] init];
+    [scene_state_ addAgent:[[LayoutGuideSceneAgent alloc] init]];
+    browser_ = std::make_unique<TestBrowser>(profile_.get(), scene_state_);
+    FullscreenBrowserAgent::CreateForBrowser(browser_.get());
+    fullscreen_mediator_ = [[FullscreenMediator alloc]
+        initWithBrowserAgent:FullscreenBrowserAgent::FromBrowser(browser_.get())
+                webStateList:browser_->GetWebStateList()
+          browserLayoutState:browser_->GetBrowserLayoutState()];
+    mock_snackbar_handler_ = OCMStrictProtocolMock(@protocol(SnackbarCommands));
+    [browser_->GetCommandDispatcher()
+        startDispatchingToTarget:mock_snackbar_handler_
+                     forProtocol:@protocol(SnackbarCommands)];
+    base_view_controller_ = [[UIViewController alloc] init];
+  }
+
+ protected:
+  // PlatformTest:
+  void TearDown() override {
+    [coordinator_ stop];
+    coordinator_ = nil;
+    [fullscreen_mediator_ disconnect];
+    fullscreen_mediator_ = nil;
+    PlatformTest::TearDown();
+  }
+
+  // Starts `coordinator_` and returns its child `ActorOverlayViewController`.
+  ActorOverlayViewController* StartCoordinator() {
+    coordinator_ = [[ActorOverlayCoordinator alloc]
+        initWithBaseViewController:base_view_controller_
+                           browser:browser_.get()];
+    [coordinator_ start];
+    return base::apple::ObjCCastStrict<ActorOverlayViewController>(
+        base_view_controller_.childViewControllers.firstObject);
+  }
+
+  // Task environment managing the message loops and threads for testing.
+  web::WebTaskEnvironment task_environment_;
+  // Profile instance used to initialize the browser.
+  std::unique_ptr<TestProfileIOS> profile_;
+  // `SceneState` used to attach `LayoutGuideSceneAgent`. Declared before
+  // `browser_` because `TestBrowser` holds a weak reference to it.
+  SceneState* scene_state_ = nil;
+  // Browser instance containing the active tab undergoing test.
+  std::unique_ptr<TestBrowser> browser_;
+  // Mediator used to drive `FullscreenBrowserAgent` transitions in tests.
+  FullscreenMediator* fullscreen_mediator_ = nil;
+  // Strict mock handler for `SnackbarCommands`.
+  id<SnackbarCommands> mock_snackbar_handler_ = nil;
+  // Base view controller used to present the coordinator's UI.
+  UIViewController* base_view_controller_ = nil;
+  // Coordinator under test, deterministically stopped in `TearDown()`.
+  ActorOverlayCoordinator* coordinator_ = nil;
+};
+
+// Tests that `ActorOverlayCoordinator` seeds initial fullscreen progress,
+// forwards non-animated and animated fullscreen transitions to its view
+// controller, and stops observing on `-stop`.
+TEST_F(ActorOverlayCoordinatorFullscreenTest,
+       UpdatesOverlayForFullscreenTransitions) {
+  FullscreenBrowserAgent* fullscreen_agent =
+      FullscreenBrowserAgent::FromBrowser(browser_.get());
+  [fullscreen_mediator_
+      enterFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                        animated:NO];
+
+  ActorOverlayViewController* overlay_view_controller = StartCoordinator();
+  ASSERT_NE(overlay_view_controller, nil);
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 0.0);
+
+  // Non-animated exit updates immediately.
+  [fullscreen_mediator_
+      exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                       animated:NO];
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 1.0);
+
+  // Animated enter does not snap synchronously, then settles via interpolation.
+  [fullscreen_mediator_
+      enterFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                        animated:YES];
+  ASSERT_TRUE(fullscreen_agent->is_animating());
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 1.0);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !fullscreen_agent->is_animating(); }));
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 0.0);
+
+  // Stopping detaches observation so further transitions do not update it.
+  [coordinator_ stop];
+  [fullscreen_mediator_
+      exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                       animated:NO];
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 0.0);
+}
+
+// Tests that starting the coordinator mid-animation seeds the overlay with the
+// live interpolated progress, ignores non-transition broadcasts while the
+// animation is in flight, and settles to the target on completion.
+TEST_F(ActorOverlayCoordinatorFullscreenTest,
+       StartMidAnimationSeedsProgressAndIgnoresNonTransitionBroadcast) {
+  FullscreenBrowserAgent* fullscreen_agent =
+      FullscreenBrowserAgent::FromBrowser(browser_.get());
+  [fullscreen_mediator_
+      enterFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                        animated:YES];
+  ASSERT_TRUE(fullscreen_agent->is_animating());
+
+  ActorOverlayViewController* overlay_view_controller = StartCoordinator();
+  ASSERT_NE(overlay_view_controller, nil);
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 1.0);
+
+  // Non-transition broadcasts during an active animation must not snap
+  // progress to the committed target (`0.0`).
+  fullscreen_agent->SetKeyboardObscuredInset(100.0);
+  fullscreen_agent->InvalidateInsetRange();
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 1.0);
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !fullscreen_agent->is_animating(); }));
+  EXPECT_EQ(overlay_view_controller.fullscreenProgress, 0.0);
 }
 
 }  // namespace

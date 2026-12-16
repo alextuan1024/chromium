@@ -617,8 +617,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
   SetTitle(kSingleProfileIndex,
            GetBookmarkBarNode(kSingleProfileIndex, GetStoreType())
                ->children()
-               .front()
-               .get(),
+               .front(),
            title2);
   ASSERT_TRUE(BookmarkModelMatchesFakeServerChecker(
                   GetBookmarkModel(kSingleProfileIndex),
@@ -658,9 +657,8 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
   fake_server::BookmarkEntityBuilder bookmark_builder2 =
       entity_builder_factory2.NewBookmarkEntityBuilder(title2);
   bookmark_builder2.SetOriginatorClientItemId(
-      syncer::InferGuidForLegacyBookmarkForTesting(
-          entity_builder_factory1.cache_guid(),
-          kOriginalOriginatorClientItemId));
+      syncer::InferGuidForLegacyBookmark(entity_builder_factory1.cache_guid(),
+                                         kOriginalOriginatorClientItemId));
 
   fake_server_->InjectEntity(
       bookmark_builder1
@@ -1443,7 +1441,6 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
                     .size());
   EXPECT_EQ(uuid, GetBookmarkBarNode(kSingleProfileIndex, GetStoreType())
                       ->children()[0]
-                      .get()
                       ->uuid());
   EXPECT_EQ(1, histogram_tester.GetBucketCount("Sync.BookmarkGUIDSource2",
                                                /*kSpecifics=*/0));
@@ -1493,7 +1490,6 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
   EXPECT_EQ(originator_client_item_id,
             GetBookmarkBarNode(kSingleProfileIndex, GetStoreType())
                 ->children()[0]
-                .get()
                 ->uuid());
 
   EXPECT_EQ(1, histogram_tester.GetBucketCount("Sync.BookmarkGUIDSource2",
@@ -2100,7 +2096,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
 
   // Wait until the local bookmark gets committed.
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{kTitle, /*url=*/GURL()}},
+                  GetFakeServer(), {{kTitle, /*url=*/GURL()}},
                   /*cryptographer=*/nullptr)
                   .Wait());
 
@@ -2135,7 +2131,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
       CommittedAllNudgedChangesChecker(GetSyncService(kSingleProfileIndex))
           .Wait());
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{title, GURL(kBookmarkPageUrl)}},
+                  GetFakeServer(), {{title, GURL(kBookmarkPageUrl)}},
                   /*cryptographer=*/nullptr)
                   .Wait());
 
@@ -2168,7 +2164,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientBookmarksSyncTest,
 
   // Ensure that the new title eventually makes it to the server.
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{new_title, url}},
+                  GetFakeServer(), {{new_title, url}},
                   /*cryptographer=*/nullptr)
                   .Wait());
 
@@ -2271,7 +2267,7 @@ IN_PROC_BROWSER_TEST_P(
 
   ASSERT_TRUE(SetupSync());
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{title, /*url=*/GURL()}},
+                  GetFakeServer(), {{title, /*url=*/GURL()}},
                   /*cryptographer=*/nullptr)
                   .Wait());
 }
@@ -3064,11 +3060,11 @@ IN_PROC_BROWSER_TEST_F(SingleClientBookmarksWithAccountStorageSyncTest,
               ElementsAre(IsFolder(kInitiallyAccountTitle)));
 
   // Move the account folder to local only.
-  model->Move(model->account_bookmark_bar_node()->children().front().get(),
+  model->Move(model->account_bookmark_bar_node()->children().front(),
               model->bookmark_bar_node(),
               /*index=*/1);
   EXPECT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {}, /*cryptographer=*/nullptr)
+                  GetFakeServer(), {}, /*cryptographer=*/nullptr)
                   .Wait());
   EXPECT_THAT(model->account_bookmark_bar_node()->children(), IsEmpty());
   EXPECT_THAT(model->bookmark_bar_node()->children(),
@@ -3076,10 +3072,11 @@ IN_PROC_BROWSER_TEST_F(SingleClientBookmarksWithAccountStorageSyncTest,
                           IsFolder(kInitiallyAccountTitle)));
 
   // Move one local folder with a child bookmark to the account.
-  model->Move(model->bookmark_bar_node()->children().front().get(),
+  model->Move(model->bookmark_bar_node()->children().front(),
               model->account_bookmark_bar_node(),
               /*index=*/0);
   EXPECT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
+                  GetFakeServer(),
                   {{kInitiallyLocalTitle, GURL()},
                    {kInitiallyLocalNestedBookmarkTitle,
                     kInitiallyLocalNestedBookmarkUrl}},
@@ -3217,7 +3214,7 @@ IN_PROC_BROWSER_TEST_F(SingleClientBookmarksWithAccountStorageSyncTest,
       ->TriggerLocalDataMigration({syncer::BOOKMARKS});
 
   EXPECT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{kTitle1, kUrl1}, {kTitle2, kUrl2}},
+                  GetFakeServer(), {{kTitle1, kUrl1}, {kTitle2, kUrl2}},
                   /*cryptographer=*/nullptr)
                   .Wait());
   EXPECT_THAT(model->account_bookmark_bar_node()->children(),
@@ -3273,7 +3270,7 @@ IN_PROC_BROWSER_TEST_F(SingleClientBookmarksWithAccountStorageSyncTest,
           {{syncer::BOOKMARKS, {bookmark1->id()}}});
 
   EXPECT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
-                  {{kTitle1, kUrl1}},
+                  GetFakeServer(), {{kTitle1, kUrl1}},
                   /*cryptographer=*/nullptr)
                   .Wait());
   EXPECT_THAT(model->account_bookmark_bar_node()->children(),
@@ -3467,6 +3464,7 @@ IN_PROC_BROWSER_TEST_F(
 
   ASSERT_TRUE(SetupSyncWithMode(SetupSyncMode::kSyncTheFeature));
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
+                  GetFakeServer(),
                   {{kTitle1, /*url=*/GURL()}, {kTitle2, /*url=*/GURL()}},
                   /*cryptographer=*/nullptr)
                   .Wait());
@@ -3480,9 +3478,9 @@ IN_PROC_BROWSER_TEST_F(
 
   // Rename the local folders while signed out so that they are not
   // deduplicated upon signing in on Desktop, while retaining the same UUIDs.
-  SetTitle(kSingleProfileIndex, model->bookmark_bar_node()->children()[0].get(),
+  SetTitle(kSingleProfileIndex, model->bookmark_bar_node()->children()[0],
            kModifiedTitle1);
-  SetTitle(kSingleProfileIndex, model->bookmark_bar_node()->children()[1].get(),
+  SetTitle(kSingleProfileIndex, model->bookmark_bar_node()->children()[1],
            kModifiedTitle2);
 
   // Sign in again, but don't actually enable Sync-the-feature (so that Sync
@@ -3514,7 +3512,7 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_EQ(2u, model->bookmark_bar_node()->children().size());
   ASSERT_EQ(model->bookmark_bar_node()->children()[0]->uuid(),
             model->account_bookmark_bar_node()->children()[0]->uuid());
-  model->Move(model->bookmark_bar_node()->children()[0].get(),
+  model->Move(model->bookmark_bar_node()->children()[0],
               /*new_parent=*/model->account_bookmark_bar_node(),
               /*index=*/model->account_bookmark_bar_node()->children().size());
   EXPECT_THAT(model->account_bookmark_bar_node()->children(),
@@ -3526,7 +3524,7 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_EQ(1u, model->bookmark_bar_node()->children().size());
   ASSERT_EQ(model->bookmark_bar_node()->children()[0]->uuid(),
             model->account_bookmark_bar_node()->children()[1]->uuid());
-  model->Move(model->account_bookmark_bar_node()->children()[1].get(),
+  model->Move(model->account_bookmark_bar_node()->children()[1],
               /*new_parent=*/model->bookmark_bar_node(),
               /*index=*/model->bookmark_bar_node()->children().size());
 }
@@ -3628,6 +3626,7 @@ IN_PROC_BROWSER_TEST_F(
 
   ASSERT_TRUE(SetupSyncWithMode(SetupSyncMode::kSyncTheFeature));
   ASSERT_TRUE(bookmarks_helper::ServerBookmarksEqualityChecker(
+                  GetFakeServer(),
                   {{kSocialTitle, GURL()},
                    {kTwitterTitle, kTwitterUrl},
                    {kLinkedInTitle, kLinkedInUrl},
@@ -3675,19 +3674,15 @@ IN_PROC_BROWSER_TEST_F(
 
   const BookmarkNode* local_bookmark_bar = model->bookmark_bar_node();
   ASSERT_THAT(local_bookmark_bar->children(), SizeIs(4));
-  const BookmarkNode* local_social_folder =
-      local_bookmark_bar->children()[0].get();
-  const BookmarkNode* local_shopping_folder =
-      local_bookmark_bar->children()[1].get();
-  const BookmarkNode* local_news_folder =
-      local_bookmark_bar->children()[2].get();
+  const BookmarkNode* local_social_folder = local_bookmark_bar->children()[0];
+  const BookmarkNode* local_shopping_folder = local_bookmark_bar->children()[1];
+  const BookmarkNode* local_news_folder = local_bookmark_bar->children()[2];
 
   ASSERT_THAT(local_social_folder->children(), SizeIs(2));
-  const BookmarkNode* local_linkedin_node =
-      local_social_folder->children()[1].get();
+  const BookmarkNode* local_linkedin_node = local_social_folder->children()[1];
 
   ASSERT_THAT(local_news_folder->children(), SizeIs(2));
-  const BookmarkNode* local_bbc_node = local_news_folder->children()[1].get();
+  const BookmarkNode* local_bbc_node = local_news_folder->children()[1];
 
   // Reorder children of "Social" folder.
   model->Move(local_linkedin_node, local_social_folder, 0);

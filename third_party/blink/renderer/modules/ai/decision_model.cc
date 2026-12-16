@@ -5,11 +5,14 @@
 #include "third_party/blink/renderer/modules/ai/decision_model.h"
 
 #include "base/check_deref.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "base/types/expected.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
 #include "third_party/blink/public/mojom/ai/ai_manager.mojom-blink.h"
+#include "third_party/blink/public/mojom/ai/model_streaming_responder.mojom-blink.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_create_monitor_callback.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_decision_model_backend.h"
@@ -28,6 +31,7 @@
 #include "third_party/blink/renderer/modules/ai/ai_context_observer.h"
 #include "third_party/blink/renderer/modules/ai/ai_interface_proxy.h"
 #include "third_party/blink/renderer/modules/ai/ai_metrics.h"
+#include "third_party/blink/renderer/modules/ai/ai_session_metrics.h"
 #include "third_party/blink/renderer/modules/ai/ai_utils.h"
 #include "third_party/blink/renderer/modules/ai/availability.h"
 #include "third_party/blink/renderer/modules/ai/exception_helpers.h"
@@ -42,14 +46,6 @@
 namespace blink {
 
 namespace {
-
-// Schema limits. Keep in sync with `DecisionModelSchemaCompiler` in
-// //chrome/browser/ai, which enforces the same rules in the browser.
-constexpr wtf_size_t kMaxQuestions = 16;
-constexpr wtf_size_t kMinChoiceOptions = 2;
-constexpr wtf_size_t kMaxChoiceOptions = 26;
-constexpr wtf_size_t kMinScoreOptions = 2;
-constexpr wtf_size_t kMaxScoreOptions = 11;
 
 // Validates the developer-provided schema. Throws a TypeError and returns false
 // if it is malformed. When `require_questions` is false, a missing `questions`
@@ -70,7 +66,7 @@ bool ValidateQuestions(const DecisionModelCreateCoreOptions* options,
         "DecisionModel requires a non-empty questions array.");
     return false;
   }
-  if (options->questions().size() > kMaxQuestions) {
+  if (options->questions().size() > DecisionModel::kMaxQuestions) {
     exception_state.ThrowTypeError(
         "DecisionModel supports at most 16 questions per schema.");
     return false;
@@ -105,8 +101,8 @@ bool ValidateQuestions(const DecisionModelCreateCoreOptions* options,
         }
         break;
       case V8DecisionModelQuestionType::Enum::kChoice:
-        if (!has_opts || num_opts < kMinChoiceOptions ||
-            num_opts > kMaxChoiceOptions) {
+        if (!has_opts || num_opts < DecisionModel::kMinChoiceOptions ||
+            num_opts > DecisionModel::kMaxChoiceOptions) {
           exception_state.ThrowTypeError(
               "Choice DecisionModelQuestion requires between 2 and 26 "
               "options.");
@@ -114,11 +110,11 @@ bool ValidateQuestions(const DecisionModelCreateCoreOptions* options,
         }
         break;
       case V8DecisionModelQuestionType::Enum::kScore:
-        if (has_opts &&
-            (num_opts < kMinScoreOptions || num_opts > kMaxScoreOptions)) {
+        if (!has_opts || num_opts < DecisionModel::kMinScoreOptions ||
+            num_opts > DecisionModel::kMaxScoreOptions) {
           exception_state.ThrowTypeError(
-              "Score DecisionModelQuestion options must have between 2 and 11 "
-              "levels when specified.");
+              "Score DecisionModelQuestion requires between 2 and 11 "
+              "levels.");
           return false;
         }
         break;
@@ -281,6 +277,7 @@ class CreateDecisionModelClient
         receiver_(this, GetExecutionContext()),
         task_runner_(
             GetExecutionContext()->GetTaskRunner(TaskType::kInternalDefault)) {
+    InitCreateMetrics(AIMetrics::AISessionType::kDecisionModel);
     if (!InitializeMonitor(options, task_runner_)) {
       return;
     }
@@ -307,6 +304,7 @@ class CreateDecisionModelClient
       return;
     }
     CHECK(pending_remote);
+    CHECK_DEREF(GetCreateRecorder()).RecordSuccess();
     GetResolver()->Resolve(MakeGarbageCollected<DecisionModel>(
         GetScriptState(), task_runner_, std::move(pending_remote), options_));
     Cleanup();
@@ -315,6 +313,8 @@ class CreateDecisionModelClient
   void OnError(mojom::blink::AIManagerCreateClientError error,
                mojom::blink::QuotaErrorInfoPtr quota_error_info) override {
     CHECK(GetResolver());
+    CHECK_DEREF(GetCreateRecorder())
+        .RecordFailure(AISessionCreateRecorder::ToSessionCreateResult(error));
     switch (error) {
       case mojom::blink::AIManagerCreateClientError::kUnableToCreateSession:
       case mojom::blink::AIManagerCreateClientError::
@@ -348,10 +348,11 @@ class CreateDecisionModelClient
       return;
     }
     auto availability = ConvertModelAvailabilityCheckResult(result);
+    const AISessionCreateResult availability_result =
+        CHECK_DEREF(GetCreateRecorder()).ObserveModelAvailability(result);
     if (availability == Availability::kUnavailable) {
-      GetResolver()->RejectWithDOMException(
-          DOMExceptionCode::kNotSupportedError,
-          ConvertModelAvailabilityCheckResultToDebugString(result));
+      CHECK_DEREF(GetCreateRecorder()).RecordFailure(availability_result);
+      RejectPromiseWithModelNotAvailable(GetResolver(), result);
       Cleanup();
       return;
     }
@@ -359,6 +360,8 @@ class CreateDecisionModelClient
     LocalDOMWindow* window = LocalDOMWindow::From(GetScriptState());
     if (window && RequiresUserActivation(availability) &&
         !MeetsUserActivationRequirements(window)) {
+      CHECK_DEREF(GetCreateRecorder())
+          .RecordFailure(AISessionCreateResult::kMissingUserActivation);
       GetResolver()->RejectWithDOMException(
           DOMExceptionCode::kNotAllowedError,
           kExceptionMessageUserActivationRequired);
@@ -481,15 +484,24 @@ ScriptPromise<DecisionModel> DecisionModel::create(
   CHECK(options);
   if (!ValidateQuestions(options, /*require_questions=*/true,
                          exception_state)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kDecisionModel,
+        AISessionCreateResult::kInvalidOptions);
     return ScriptPromise<DecisionModel>();
   }
   if (!ValidateAndCanonicalizeExpectedInputLanguages(script_state->GetIsolate(),
                                                      options)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kDecisionModel,
+        AISessionCreateResult::kInvalidOptions);
     return ScriptPromise<DecisionModel>();
   }
 
   if (HandleAbortSignal(options->getSignalOr(nullptr), script_state,
                         exception_state)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kDecisionModel,
+        AISessionCreateResult::kAbortedOrContextDestroyed);
     return EmptyPromise();
   }
 
@@ -502,12 +514,18 @@ ScriptPromise<DecisionModel> DecisionModel::create(
   // the prototype/DevTrial phase (see explainer).
   if (!execution_context->IsFeatureEnabled(
           network::mojom::PermissionsPolicyFeature::kLanguageModel)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kDecisionModel,
+        AISessionCreateResult::kPermissionsPolicyBlocked);
     resolver->Reject(MakeGarbageCollected<DOMException>(
         DOMExceptionCode::kNotAllowedError, kExceptionMessagePermissionPolicy));
     return promise;
   }
 
   if (HasUnsupportedExpectedInputs(options)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kDecisionModel,
+        AISessionCreateResult::kInvalidOptions);
     resolver->RejectWithDOMException(
         DOMExceptionCode::kNotSupportedError,
         "Only 'text' expectedInputs modality is currently supported.");
@@ -547,6 +565,10 @@ DecisionModel::decide(ScriptState* script_state,
     return ScriptPromise<IDLRecord<IDLString, DecisionModelDecision>>();
   }
 
+  base::UmaHistogramCounts1M(AIMetrics::GetAISessionRequestSizeMetricName(
+                                 AIMetrics::AISessionType::kDecisionModel),
+                             static_cast<int>(input.length()));
+
   using DecideResult = IDLRecord<IDLString, DecisionModelDecision>;
   auto* resolver = MakeGarbageCollected<ResolverWithAbortSignal<DecideResult>>(
       script_state, signal);
@@ -557,9 +579,10 @@ DecisionModel::decide(ScriptState* script_state,
   decision_model_remote_->Decide(
       input,
       mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-          BindOnce(
+          blink::BindOnce(
               [](DecisionModel*,
                  ResolverWithAbortSignal<DecideResult>* resolver,
+                 base::TimeTicks start_time,
                  base::expected<mojom::blink::AIDecisionModelResultPtr,
                                 mojom::blink::AIDecisionModelDecideErrorPtr>
                      result) {
@@ -567,12 +590,25 @@ DecisionModel::decide(ScriptState* script_state,
                   return;
                 }
                 if (!result.has_value()) {
+                  base::UmaHistogramEnumeration(
+                      AIMetrics::GetAISessionResponseStatusMetricName(
+                          AIMetrics::AISessionType::kDecisionModel),
+                      result.error()->status);
                   resolver->Reject(
                       ConvertModelStreamingResponseErrorToDOMException(
                           result.error()->status,
                           std::move(result.error()->quota_error_info)));
                   return;
                 }
+
+                base::UmaHistogramEnumeration(
+                    AIMetrics::GetAISessionResponseStatusMetricName(
+                        AIMetrics::AISessionType::kDecisionModel),
+                    mojom::blink::ModelStreamingResponseStatus::kComplete);
+                base::UmaHistogramMediumTimes(
+                    AIMetrics::GetAISessionResponseCompleteTimeMetricName(
+                        AIMetrics::AISessionType::kDecisionModel),
+                    base::TimeTicks::Now() - start_time);
 
                 HeapVector<std::pair<String, Member<DecisionModelDecision>>>
                     decisions_record;
@@ -584,7 +620,7 @@ DecisionModel::decide(ScriptState* script_state,
                   decision->setLabel(mojo_dec->top_label);
                   decision->setConfidence(mojo_dec->confidence);
                   if (mojo_dec->score.has_value()) {
-                    decision->setExpectedScore(*mojo_dec->score);
+                    decision->setScore(*mojo_dec->score);
                   }
 
                   Vector<std::pair<String, float>> probs;
@@ -598,7 +634,8 @@ DecisionModel::decide(ScriptState* script_state,
                 }
                 resolver->Resolve(decisions_record);
               },
-              WrapPersistent(this), WrapPersistent(resolver)),
+              WrapPersistent(this), WrapPersistent(resolver),
+              base::TimeTicks::Now()),
           base::unexpected(mojom::blink::AIDecisionModelDecideError::New(
               ModelStreamingResponseStatus::kErrorSessionDestroyed,
               /*quota_error_info=*/nullptr))));

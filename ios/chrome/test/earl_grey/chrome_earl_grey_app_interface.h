@@ -14,7 +14,9 @@
 #import "components/sync/base/data_type.h"
 #import "third_party/metrics_proto/user_demographics.pb.h"
 
+@class EDORemoteVariable;
 @class ElementSelector;
+@protocol GREYAction;
 @protocol GREYMatcher;
 enum class TipsNotificationType;
 
@@ -404,6 +406,10 @@ enum class TipsNotificationType;
 // Returns YES if running on an iPhone Duo simulator.
 + (BOOL)isDuoSimulator;
 
+// Returns YES if the key window uses the iPhone Duo folded layout, where the
+// vertical sidebar hosts the toolbar buttons.
++ (BOOL)isDuoFoldedLayout;
+
 // Prepares in-app tracking before setting simulated Duo hinge angle
 // `angleInDegrees`. Returns YES if a posture transition is needed.
 + (BOOL)prepareForSimulatedDuoHingeAngle:(double)angleInDegrees;
@@ -690,17 +696,14 @@ enum class TipsNotificationType;
 // Returns YES if kTestFeature is enabled.
 + (BOOL)isTestFeatureEnabled;
 
-// Returns YES if kOverflowMenuHomeCustomizationEntrypoint is enabled.
-+ (BOOL)isOverflowMenuHomeCustomizationEntrypointEnabled;
-
 // Returns YES if Fullscreen smooth scrolling is supported.
 + (BOOL)isFullscreenSmoothScrollingSupported;
 
 // Returns YES if DemographicMetricsReporting feature is enabled.
 + (BOOL)isDemographicMetricsReportingEnabled [[nodiscard]];
 
-// Returns YES if ProactiveSuggestionsFramework is enabled.
-+ (BOOL)isProactiveSuggestionsFrameworkEnabled [[nodiscard]];
+// Returns YES if PageActionMenu is enabled.
++ (BOOL)isPageActionMenuEnabled [[nodiscard]];
 
 // Returns YES if the `launchSwitch` is found in host app launch switches.
 + (BOOL)appHasLaunchSwitch:(NSString*)launchSwitch;
@@ -720,17 +723,18 @@ enum class TipsNotificationType;
 // Returns whether the UseLensToSearchForImage feature is enabled.
 + (BOOL)isUseLensToSearchForImageEnabled;
 
+// Returns whether Lens is available for the current device and default search
+// engine, matching the production Lens availability check.
++ (BOOL)isLensAvailable;
+
 // Returns whether the current layout is showing the bottom omnibox.
 + (BOOL)isCurrentLayoutBottomOmnibox;
 
 // Returns whether chrome next is enabled.
 + (BOOL)isChromeNextEnabled;
 
-// Returns whether next old design is enabled.
-+ (BOOL)isNextOldDesignEnabled;
-
-// Returns whether overflow menu refactoring on the NTP is enabled.
-+ (BOOL)isOverflowMenuNTPRefactorEnabled;
+// Returns whether the glass toolbar is enabled.
++ (BOOL)isGlassToolbarEnabled;
 
 // Returns whether the Pinned Tabs feature is enabled.
 + (BOOL)isPinnedTabsEnabled;
@@ -926,6 +930,25 @@ enum class TipsNotificationType;
 // Returns YES if a wait was needed, or NO immediately if already satisfied.
 + (BOOL)prepareConditionForViewToStopAnimatingWithAccessibilityID:
     (NSString*)accessibilityID;
+
+#pragma mark - UI Utilities
+
+// Returns a `GREYAction` that writes the matched `UIView`'s frame to `outFrame`
+// and its owning window's safe-area bounds to `outSafeArea` (both boxed as
+// `NSValue`s in interface-oriented screen coordinates, i.e.
+// `UIScreen.coordinateSpace`). If `presentedContainer` is YES, writes the frame
+// of the presented view (e.g. popover or sheet) containing the matched view
+// instead. Fails the action if the view has no valid window or either rect is
+// empty.
++ (id<GREYAction>)actionToReadScreenFrame:(EDORemoteVariable*)outFrame
+                                 safeArea:(EDORemoteVariable*)outSafeArea
+                       presentedContainer:(BOOL)presentedContainer;
+
+// Returns a `GREYAction` that dismisses the context menu hosted in the matched
+// `UIView`'s window scene via `-[UIContextMenuInteraction dismissMenu]`. Fails
+// the action if the view has no valid window or no `UIContextMenuInteraction`
+// is found.
++ (id<GREYAction>)actionToDismissContextMenu;
 
 @end
 

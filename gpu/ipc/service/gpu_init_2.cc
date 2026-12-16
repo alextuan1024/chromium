@@ -54,6 +54,8 @@
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
+#include "base/process/process_info.h"
+#include "gpu/config/gpu_crash_keys.h"
 #include "ui/gfx/android/android_surface_control_compat.h"
 #endif
 
@@ -506,7 +508,8 @@ bool GpuInit2::InitializeAndStartSandbox(
   }
 
 #if BUILDFLAG(IS_WIN)
-  gpu_init_internal::InitializeDirectComposition(dawn_context_provider_.get());
+  gpu_init_internal::TryInitializeDirectComposition(
+      dawn_context_provider_.get());
 #endif  // BUILDFLAG(IS_WIN)
 
   InitializePlatformOverlaySettings(&gpu_info_, gpu_feature_info_);
@@ -694,6 +697,10 @@ void GpuInit2::RecordStartupCrashKeys(const InitState& state) {
     crash_key.Set(state.command_line->GetSwitchValueASCII(
         switches::kGpuRecentCrashCount));
   }
+#if BUILDFLAG(IS_ANDROID)
+  crash_keys::gpu_uid_in_isolated_range.Set(
+      base::IsCurrentProcessUidInIsolatedRange() ? "true" : "false");
+#endif  // BUILDFLAG(IS_ANDROID)
 }
 
 bool GpuInit2::CollectBasicInfoAndComputeFeatures(InitState& state) {
@@ -872,6 +879,10 @@ bool GpuInit2::CollectContextInfoAndRecomputeFeatures(InitState& state) {
 }
 
 bool GpuInit2::ResolveGrContextType(InitState& state) {
+#if BUILDFLAG(IS_OZONE)
+  gpu_init_internal::MaybeDisableVulkanCompositing(gpu_feature_info_,
+                                                   gpu_preferences_);
+#endif  // BUILDFLAG(IS_OZONE)
   // Try to fall back to a valid GrContextType after GpuFeatureInfo is
   // computed. For example, if the gpu_preferences_.gr_context_type is
   // kGraphiteDawn but the GpuFeatureInfo indicates Graphite is blocklisted or

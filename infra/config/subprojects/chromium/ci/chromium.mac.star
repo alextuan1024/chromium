@@ -241,6 +241,9 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        # Also enables the check on try/mac_chromium_compile_dbg_ng,
+        # try/mac_chromium_dbg_ng, which mirror this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -289,6 +292,9 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        # Also enables the check on mac-rel, which mirrors this builder.
+        # "ci/GPU Mac arm64 Builder" sets the same value for mirroring.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -564,6 +570,9 @@ ci.thin_tester(
         targets = [
             "chromium_mac_gtests",
             "chromium_mac_rel_isolated_scripts",
+            "chromium_websocket_h3_isolated_scripts",
+            "webdriver_bidi_e2e_tests",
+            "webdriver_bidi_unittests",
         ],
         mixins = [
             "mac_26_vm_optional",
@@ -583,6 +592,9 @@ ci.thin_tester(
                 mixins = [
                     targets.mixin(
                         enable_rts_filtering = True,
+                        swarming = targets.swarming(
+                            shards = 3,
+                        ),
                     ),
                     "mac_26_arm64",
                 ],
@@ -675,6 +687,33 @@ ci.thin_tester(
             ),
             "updater_tests": targets.mixin(
                 enable_rts_filtering = True,
+            ),
+            # crbug.com/574161395: The E2E tests start a new browser for each
+            # test. On Mac VMs the browser start stalls for minutes at a time,
+            # and the VMs have no GPU, which breaks screenshot tests. Run on
+            # bare metal only.
+            "webdriver_bidi_e2e_tests": targets.per_test_modification(
+                mixins = [
+                    targets.mixin(
+                        location_filters = ci_constants.BIDI_TEST_LOCATION_FILTERS,
+                        swarming = targets.swarming(
+                            shards = 8,
+                        ),
+                    ),
+                    "mac_26_arm64",
+                ],
+                remove_mixins = "mac_26_vm_optional",
+            ),
+            "webdriver_bidi_unittests": targets.mixin(
+                location_filters = ci_constants.BIDI_UNITTEST_LOCATION_FILTERS,
+            ),
+            "websocket_h3_content_shell_wpt_tests": targets.per_test_modification(
+                mixins = "mac_26_arm64",
+                remove_mixins = "mac_26_vm_optional",
+            ),
+            "websocket_h3_headless_shell_wpt_tests": targets.per_test_modification(
+                mixins = "mac_26_arm64",
+                remove_mixins = "mac_26_vm_optional",
             ),
         },
     ),
@@ -1288,6 +1327,9 @@ ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        # Also enables the check on try/ios-simulator, which mirrors this
+        # builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1474,39 +1516,4 @@ ios_builder(
             short_name = "non",
         ),
     ],
-)
-
-ci.builder(
-    name = "mac-webdriver-bidi-rel",
-    description_html = "Builder for WebDriver BiDi implementation",
-    builder_spec = builder_config.copy_from("ci/mac-arm64-rel"),
-    gn_args = "ci/mac-arm64-rel",
-    targets = targets.bundle(
-        targets = [
-            "webdriver_bidi_e2e_tests",
-            "webdriver_bidi_unittests",
-        ],
-        mixins = [
-            # crbug.com/574161395: The E2E tests start a new browser for each
-            # test. On Mac VMs the browser start stalls for minutes at a time,
-            # and the VMs have no GPU, which breaks screenshot tests. Run on
-            # bare metal only.
-            "mac_26_arm64",
-        ],
-        per_test_modifications = {
-            "webdriver_bidi_e2e_tests": targets.mixin(
-                swarming = targets.swarming(
-                    shards = 8,
-                ),
-            ),
-        },
-    ),
-    builderless = True,
-    cpu = cpu.ARM64,
-    console_view_entry = consoles.console_view_entry(
-        category = "webdriver",
-        short_name = "bidi",
-    ),
-    cq_mirrors_console_view = "mirrors",
-    contact_team_email = "chrome-devtools@google.com",
 )

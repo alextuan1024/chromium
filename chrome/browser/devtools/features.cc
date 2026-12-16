@@ -209,6 +209,13 @@ BASE_FEATURE(kDevToolsAcceptDebuggingConnections,
              base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
+// Kill switch. If enabled, the remote debugging server issues an auth token
+// when the user approves a connection. A client that sends the token connects
+// again without a new approval dialog. If disabled, the server issues and
+// accepts no tokens and shows the dialog for each connection.
+BASE_FEATURE(kDevToolsRemoteDebuggingAuthTokens,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kDevToolsAiAssistanceContextSelectionAgent,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -239,6 +246,11 @@ BASE_FEATURE(kDevToolsGeminiRebranding, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kDevToolsAiOriginTrialsApis, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kDevToolsUseGcaApi, base::FEATURE_DISABLED_BY_DEFAULT);
+// Routes GCA API requests to the staging endpoint instead of production for
+// pre-release testing when kDevToolsUseGcaApi is enabled. Applies only on
+// non-Beta/Stable channels (UNKNOWN, CANARY, DEV).
+const base::FeatureParam<bool> kDevToolsUseGcaApiStaging{
+    &kDevToolsUseGcaApi, "use_staging", /*default_value=*/false};
 
 // Whether the Plus Button is shown in main DevTools panel/drawer tabbed
 // locations, replacing the "More tools" overflow menu.
@@ -259,9 +271,6 @@ BASE_FEATURE(kDevToolsAriaLiveRecording, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kDevToolsMobileSafeAreaEmulation,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
-// Whether DevTools availability checking is performed at the target level.
-BASE_FEATURE(kDevToolsTargetLevelEvaluation, base::FEATURE_ENABLED_BY_DEFAULT);
-
 // Whether backend linking for network requests is enabled.
 BASE_FEATURE(kDevToolsNetworkBackendLinking, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -273,4 +282,18 @@ BASE_FEATURE(kDevToolsAiNaturalLanguageInterface,
 // to extension storage via CDP.
 BASE_FEATURE(kDevToolsExtensionStorageInspectionCheck,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Whether the inline first-prompt consent dialog for DevTools AI Assistance is
+// enabled.
+BASE_FEATURE(kDevToolsAiAssistanceFirstPromptConsent,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Whether WebMCP debugging support in DevTools AI Assistance is enabled.
+BASE_FEATURE(kDevToolsAiAssistanceWebMcp, base::FEATURE_DISABLED_BY_DEFAULT);
+
+#if BUILDFLAG(IS_ANDROID)
+// Enables chrome://inspect and its DevTools target discovery/debugging
+// backends on Android.
+BASE_FEATURE(kAndroidDevToolsInspect, base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
 }  // namespace features

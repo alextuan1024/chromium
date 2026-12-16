@@ -106,6 +106,97 @@ suite('NewTabPageComposeboxTest', () => {
         }
       });
 
+  test(
+      'updates input icon based on willFulfillInAim when plus button is not ' +
+          'in the input row',
+      async () => {
+        const originalDynamicAim =
+            loadTimeData.getBoolean('dynamicAimFulfillmentEnabled');
+        try {
+          loadTimeData.overrideValues({
+            dynamicAimFulfillmentEnabled: true,
+          });
+          testProxy.searchboxHandler.setPromiseResolveFor('getInputState', {
+            state: new MockInputState({
+              toolConfigs: [],
+              toolsSectionConfig: {header: ''},
+              modelSectionConfig: {header: ''},
+              willFulfillInAim: false,
+            }),
+          });
+          createComposeboxElement(testProxy, {
+            searchboxNextEnabled: true,
+            tabFaviconChipsToCoinsEnabled: true,
+          });
+          testProxy.element.searchboxLayoutMode = 'Compact';
+          await microtasksFinished();
+
+          const getIconContainer = () => {
+            return testProxy.element.getInputElement()
+                .shadowRoot.querySelector<HTMLElement>('#iconContainer')!;
+          };
+          const getAimIcon = () => {
+            return testProxy.element.getInputElement()
+                .shadowRoot.querySelector<HTMLElement>('#aimIcon')!;
+          };
+
+          // Without attached tabs the `+` button sits in the input row, so the
+          // leading icon container stays hidden.
+          assertEquals(
+              'none', window.getComputedStyle(getIconContainer()).display);
+
+          // Attaching a tab moves the `+` button out of the input row and shows
+          // the leading icon container with the search loupe in SRP mode.
+          testProxy.element.addFileContextForTesting(createComposeboxFile(1, {
+            type: 'tab',
+            inputType: InputType.kBrowserTab,
+            tabId: 1,
+            url: 'https://example.com',
+          }));
+          await microtasksFinished();
+
+          assertEquals(
+              'flex', window.getComputedStyle(getIconContainer()).display);
+          assertFalse(testProxy.element.hasAttribute('will-fulfill-in-aim'));
+          const compactSrpStyle = window.getComputedStyle(getAimIcon());
+          assertEquals(
+              'none', compactSrpStyle.getPropertyValue('background-image'));
+          assertTrue(compactSrpStyle.getPropertyValue('-webkit-mask-image')
+                         .includes('search_cr23'));
+
+          // Switching to AI Mode restores the search spark icon.
+          testProxy.element.willFulfillInAim = true;
+          await microtasksFinished();
+          assertTrue(testProxy.element.hasAttribute('will-fulfill-in-aim'));
+          assertTrue(window.getComputedStyle(getAimIcon())
+                         .getPropertyValue('-webkit-mask-image')
+                         .includes('search_spark'));
+
+          // In tall layout mode the `+` button sits outside the input row, so
+          // the leading icon container is shown immediately with the search
+          // loupe in SRP mode.
+          testProxy.element.searchboxLayoutMode = 'TallBottomContext';
+          testProxy.element.willFulfillInAim = false;
+          await microtasksFinished();
+          assertEquals(
+              'flex', window.getComputedStyle(getIconContainer()).display);
+          assertFalse(testProxy.element.hasAttribute('will-fulfill-in-aim'));
+          assertTrue(window.getComputedStyle(getAimIcon())
+                         .getPropertyValue('-webkit-mask-image')
+                         .includes('search_cr23'));
+
+          testProxy.element.willFulfillInAim = true;
+          await microtasksFinished();
+          assertTrue(window.getComputedStyle(getAimIcon())
+                         .getPropertyValue('-webkit-mask-image')
+                         .includes('search_spark'));
+        } finally {
+          loadTimeData.overrideValues({
+            dynamicAimFulfillmentEnabled: originalDynamicAim,
+          });
+        }
+      });
+
   test('ntp composebox uses configured forward submit icon', async () => {
     createComposeboxElement(testProxy, {
       searchboxNextEnabled: true,
@@ -616,7 +707,7 @@ suite('NewTabPageComposeboxTest', () => {
 
           let chip = testProxy.element.shadowRoot
                          .querySelector<ComposeboxToolChipElement>(
-                             '#toolChipsContainer cr-composebox-tool-chip');
+                             '#contextMenuContainer cr-composebox-tool-chip');
           assertTrue(
               !!chip!.shadowRoot.querySelector('#leftCloseIcon'),
               'ImageGen should render the legacy layout when isAndroid is' +
@@ -636,7 +727,7 @@ suite('NewTabPageComposeboxTest', () => {
 
           chip = testProxy.element.shadowRoot
                      .querySelector<ComposeboxToolChipElement>(
-                         '#toolChipsContainer cr-composebox-tool-chip');
+                         '#contextMenuContainer cr-composebox-tool-chip');
           assertTrue(
               !!chip!.shadowRoot.querySelector('.chip-close-icon'),
               'ImageGen should render the Clank close icon when isAndroid is' +
@@ -655,7 +746,7 @@ suite('NewTabPageComposeboxTest', () => {
 
           chip = testProxy.element.shadowRoot
                      .querySelector<ComposeboxToolChipElement>(
-                         '#toolChipsContainer cr-composebox-tool-chip');
+                         '#contextMenuContainer cr-composebox-tool-chip');
           assertTrue(
               !!chip!.shadowRoot.querySelector('.chip-close-icon'),
               'Canvas should render the Clank close icon when isAndroid is' +
@@ -1445,56 +1536,64 @@ suite('NewTabPageComposeboxTest', () => {
       await microtasksFinished();
     }
 
-    test('hides suggestions until focus returns', async () => {
-      const composebox = await createComposebox();
-      const queryId = composebox.activeQueryId;
-      assertTrue(queryId >= 0);
-      assertTrue(composebox.hasAttribute('should-remain-folded_'));
-      composebox.focused = false;
-      composebox.input = 'a\nb';
-      await composebox.updateComplete;
-      assertFalse(composebox.hasAttribute('should-remain-folded_'));
-      composebox.focused = true;
-      composebox.input = '';
-      await composebox.updateComplete;
+    test(
+        'clears suggestions on blur and requeries when focus returns',
+        async () => {
+          const composebox = await createComposebox();
+          const queryId = composebox.activeQueryId;
+          assertTrue(queryId >= 0);
+          assertTrue(composebox.hasAttribute('should-remain-folded_'));
+          composebox.focused = false;
+          composebox.input = 'a\nb';
+          await composebox.updateComplete;
+          assertFalse(composebox.hasAttribute('should-remain-folded_'));
+          composebox.focused = true;
+          composebox.input = '';
+          await composebox.updateComplete;
 
-      await sendTwoMatches(queryId);
-      assertTrue(composebox.showDropdown);
-      assertFalse(composebox.hasAttribute('should-remain-folded_'));
-      const stopCount =
-          testProxy.searchboxHandler.getCallCount('stopAutocomplete');
-      const queryCount =
-          testProxy.searchboxHandler.getCallCount('queryAutocomplete');
+          await sendTwoMatches(composebox.activeQueryId);
+          assertTrue(composebox.showDropdown);
+          assertFalse(composebox.hasAttribute('should-remain-folded_'));
+          const stopCount =
+              testProxy.searchboxHandler.getCallCount('stopAutocomplete');
+          const queryCount =
+              testProxy.searchboxHandler.getCallCount('queryAutocomplete');
+          const activeQueryIdBeforeBlur = composebox.activeQueryId;
 
-      composebox.focused = false;
-      await composebox.updateComplete;
+          composebox.focused = false;
+          await composebox.updateComplete;
 
-      assertFalse(composebox.showDropdown);
-      assertTrue(composebox.hasAttribute('should-remain-folded_'));
-      assertEquals(queryId, composebox.activeQueryId);
-      assertEquals(
-          stopCount,
-          testProxy.searchboxHandler.getCallCount('stopAutocomplete'));
+          assertFalse(composebox.showDropdown);
+          assertTrue(composebox.hasAttribute('should-remain-folded_'));
+          assertEquals(-1, composebox.activeQueryId);
+          assertEquals(null, composebox.result);
+          assertEquals(
+              stopCount + 1,
+              testProxy.searchboxHandler.getCallCount('stopAutocomplete'));
 
-      await sendTwoMatches(queryId, /*sequenceId=*/ 7);
-      assertFalse(composebox.showDropdown);
-      assertTrue(!!composebox.result);
-      assertEquals(7, composebox.result.sequenceId);
+          // Stale results arriving for the previous query are ignored.
+          await sendTwoMatches(activeQueryIdBeforeBlur, /*sequenceId=*/ 7);
+          assertFalse(composebox.showDropdown);
+          assertEquals(null, composebox.result);
 
-      composebox.input = 'draft';
-      await composebox.updateComplete;
-      assertFalse(composebox.showDropdown);
-      assertFalse(composebox.hasAttribute('should-remain-folded_'));
+          composebox.input = 'draft';
+          await composebox.updateComplete;
+          assertFalse(composebox.showDropdown);
+          assertFalse(composebox.hasAttribute('should-remain-folded_'));
 
-      composebox.focused = true;
-      await composebox.updateComplete;
-      assertTrue(composebox.showDropdown);
-      assertFalse(composebox.hasAttribute('should-remain-folded_'));
-      assertEquals('', composebox.lastQueriedInput);
-      assertEquals(
-          queryCount,
-          testProxy.searchboxHandler.getCallCount('queryAutocomplete'));
-    });
+          composebox.focused = true;
+          await composebox.updateComplete;
+          // Dropdown stays hidden until fresh suggestions arrive.
+          assertFalse(composebox.showDropdown);
+          assertFalse(composebox.hasAttribute('should-remain-folded_'));
+          assertEquals('draft', composebox.lastQueriedInput);
+          assertEquals(
+              queryCount + 1,
+              testProxy.searchboxHandler.getCallCount('queryAutocomplete'));
+
+          await sendTwoMatches(composebox.activeQueryId);
+          assertTrue(composebox.showDropdown);
+        });
 
     test('folds without matches when the flag is off', async () => {
       loadTimeData.overrideValues({[FLAG]: false});

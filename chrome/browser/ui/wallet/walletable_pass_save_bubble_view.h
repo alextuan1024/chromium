@@ -14,6 +14,7 @@ class WebContents;
 }  // namespace content
 
 namespace views {
+class BoxLayoutView;
 class StyledLabel;
 }  // namespace views
 
@@ -36,9 +37,6 @@ class WalletablePassSaveBubbleView : public WalletablePassBubbleViewBase {
                                content::WebContents* web_contents,
                                WalletablePassSaveBubbleController* controller);
   ~WalletablePassSaveBubbleView() override;
-
-  // LocationBarBubbleDelegateView:
-  void AddedToWidget() override;
 
  private:
   std::unique_ptr<views::StyledLabel> GetSubtitleLabel(

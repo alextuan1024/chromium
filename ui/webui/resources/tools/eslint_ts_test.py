@@ -68,6 +68,13 @@ class EslintTsTest(unittest.TestCase):
               "//resources/lit/v3_0/lit.rollup.js": [
                 rel_lit_path + "/lit.d.ts"
               ],
+              "//resources/cr_elements/i18n_html.js": [
+                rel_lit_path + "/lit.d.ts"
+              ],
+              "third_party/lit/v3_0/lit.rollup.js": [
+                rel_lit_path + "/lit.d.ts"
+              ],
+              "ui/webui/resources/tools/tests/eslint_ts/*": ["../*"],
             },
           },
         },
@@ -133,6 +140,14 @@ class EslintTsTest(unittest.TestCase):
 
     _EXPECTED_STRING = "@webui-eslint/lit-property-accessor"
     self.assertTrue(_EXPECTED_STRING in str(context.exception))
+
+    _LOAD_TIME_DATA_BOOLEAN_ERROR = (
+      "Property '%(propName)s' in class 'SomeElement' is initialized from a "
+      "static loadTimeData boolean and should not be a reactive Lit property. "
+      "Remove it from 'properties()', remove 'accessor', and mark it as "
+      "'readonly' instead"
+    )
+
     errors = [
       "Missing 'accessor' keyword when declaring Lit reactive property 'prop2' in class 'SomeElement'",
       "Unnecessary 'accessor' keyword when declaring regular (non Lit reactive) property 'prop3' in class 'SomeElement'",
@@ -141,11 +156,31 @@ class EslintTsTest(unittest.TestCase):
       "Property type mismatch: propMismatchedString is declared as String reactive property but is typed as number",
       "Property type mismatch: propMismatchedNumber is declared as Number reactive property but is typed as string",
       "Missing class member declaration for Lit reactive property 'propMissingNumber'",
+      _LOAD_TIME_DATA_BOOLEAN_ERROR % {'propName': 'propLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propNegatedLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propCompoundLoadTimeBoolean_'},
     ]
     non_errors = [
       "Property type mismatch: propEnumString is declared as String reactive property",
       "Property type mismatch: propEnumNumber is declared as Number reactive property",
       "Property type mismatch: propObjectType is declared as Object reactive property",
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propReadonlyLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR % {'propName': 'propPublicLoadTimeBoolean'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propReflectedLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propNotifiedLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propReassignedLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR % {'propName': 'propLoadTimeString_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR % {'propName': 'propLiteralBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propOverriddenLoadTimeBoolean_'},
+      _LOAD_TIME_DATA_BOOLEAN_ERROR
+      % {'propName': 'propDynamicLoadTimeBoolean_'},
     ]
     for e in errors:
       self.assertTrue(e in str(context.exception))
@@ -334,6 +369,7 @@ class EslintTsTest(unittest.TestCase):
       'connectedCallback',
       'disconnectedCallback',
       'willUpdate',
+      'firstUpdated',
       'updated',
     ]
 
@@ -650,16 +686,22 @@ class EslintTsTest(unittest.TestCase):
       )
 
   def testWebUiEslintPlugin_LitElementStructure_HtmlImport(self):
-    with self.assertRaises(RuntimeError) as context:
-      self._run_test(
-        ["with_webui_plugin_lit_element_structure_html_import_violations.ts"]
+    for test_file in [
+      "with_webui_plugin_lit_element_structure_html_import_violations.ts",
+      "with_webui_plugin_lit_element_structure_html_import_repo_path_violations.ts",
+    ]:
+      with self.assertRaises(RuntimeError) as context:
+        self._run_test([test_file])
+
+      _EXPECTED_STRING = "@webui-eslint/lit-element-structure"
+      self.assertTrue(_EXPECTED_STRING in str(context.exception))
+
+      error = (
+        'Found import of html in file containing a CrLitElement subclass '
+        'definition. Templates for CrLitElement subclasses belong in the '
+        '.html.ts template file, not the class definition file'
       )
-
-    _EXPECTED_STRING = "@webui-eslint/lit-element-structure"
-    self.assertTrue(_EXPECTED_STRING in str(context.exception))
-
-    error = 'Found import of html in file containing a CrLitElement subclass definition. Templates for CrLitElement subclasses belong in the .html.ts template file, not the class definition file'
-    self.assertTrue(error in str(context.exception))
+      self.assertTrue(error in str(context.exception))
 
   def testWebUiEslintPlugin_LitElementIncorrectFilenameSuffixCheck(self):
     with self.assertRaises(RuntimeError) as context:
@@ -820,10 +862,73 @@ class EslintTsTest(unittest.TestCase):
     )
 
     _INVALID_TERNARY_ALTERNATE_ERROR = "Ternary operator in template must return a tagged template literal (html`...`). Nested ternaries should be within the literal, i.e. '${cond1 ? html`<template>` : html`${cond2 ? html`<template>` : ''}`}'"
-    self.assertTrue(
-      _INVALID_TERNARY_ALTERNATE_ERROR in str(context.exception),
-      f"Didn't find expected error: {_INVALID_TERNARY_ALTERNATE_ERROR}",
+    self.assertEqual(
+      2,
+      str(context.exception).count(_INVALID_TERNARY_ALTERNATE_ERROR),
+      f"Didn't find 2 occurrences of: {_INVALID_TERNARY_ALTERNATE_ERROR}",
     )
+
+  def testWebUiEslintPlugin_LitElementTemplateStructure_LoopVariables(self):
+    with self.assertRaises(RuntimeError) as context:
+      self._run_test(
+        [
+          "with_webui_plugin_lit_element_template_structure_loop_violations.html.ts"
+        ]
+      )
+
+    _EXPECTED_STRING = "@webui-eslint/lit-element-template-structure"
+    self.assertTrue(
+      _EXPECTED_STRING in str(context.exception),
+      f"Exception was: {context.exception}",
+    )
+
+    _LOOP_VAR_ERROR = "Loop variable '%(variableName)s' in non-nested template loop should be named 'item' (or '_item' / '_' if unused)"
+    _LOOP_INDEX_ERROR = "Loop index variable '%(variableName)s' in non-nested template loop should be named 'index' (or '_index' / '_' if unused)"
+    _SHADOWED_VAR_ERROR = "Nested loop variable '%(variableName)s' shadows an enclosing loop variable. Use a distinct name to avoid confusion"
+
+    output = str(context.exception)
+    expected_errors = [
+      _LOOP_VAR_ERROR % {'variableName': 'entry'},
+      _LOOP_INDEX_ERROR % {'variableName': 'idx'},
+      _LOOP_VAR_ERROR % {'variableName': '_entry'},
+      _LOOP_INDEX_ERROR % {'variableName': '_i'},
+      _LOOP_VAR_ERROR % {'variableName': 'badFnItem'},
+      _LOOP_VAR_ERROR % {'variableName': 'outerWithTextMap'},
+      _LOOP_VAR_ERROR % {'variableName': 'row'},
+      _LOOP_INDEX_ERROR % {'variableName': 'i'},
+      _LOOP_VAR_ERROR % {'variableName': 'badAsyncItem'},
+      _LOOP_INDEX_ERROR % {'variableName': 'badAsyncIdx'},
+      _SHADOWED_VAR_ERROR % {'variableName': 'item'},
+      _SHADOWED_VAR_ERROR % {'variableName': 'index'},
+      _SHADOWED_VAR_ERROR % {'variableName': 'asyncOuter'},
+    ]
+    for e in expected_errors:
+      self.assertTrue(e in output, f"Didn't find expected error: {e}\n{output}")
+
+    self.assertEqual(2, output.count(_LOOP_VAR_ERROR % {'variableName': 'row'}))
+
+    non_errors = [
+      _LOOP_VAR_ERROR % {'variableName': 'group'},
+      _LOOP_INDEX_ERROR % {'variableName': 'groupIndex'},
+      _LOOP_VAR_ERROR % {'variableName': 'child'},
+      _LOOP_INDEX_ERROR % {'variableName': 'childIndex'},
+      _LOOP_VAR_ERROR % {'variableName': 'subItem'},
+      _LOOP_VAR_ERROR % {'variableName': 'labelItem'},
+      _LOOP_VAR_ERROR % {'variableName': 'c'},
+      _LOOP_VAR_ERROR % {'variableName': 'nestedDestructured'},
+      _LOOP_VAR_ERROR % {'variableName': 'nestedEmpty'},
+      _LOOP_VAR_ERROR % {'variableName': 'outerWithUnusedIndex'},
+      _LOOP_VAR_ERROR % {'variableName': 'innerWithUnusedIndex'},
+      _SHADOWED_VAR_ERROR % {'variableName': '_index'},
+      _LOOP_VAR_ERROR % {'variableName': 'item'},
+      _LOOP_VAR_ERROR % {'variableName': '_item'},
+      _LOOP_VAR_ERROR % {'variableName': '_'},
+      _LOOP_INDEX_ERROR % {'variableName': 'index'},
+      _LOOP_INDEX_ERROR % {'variableName': '_index'},
+      _LOOP_INDEX_ERROR % {'variableName': '_'},
+    ]
+    for e in non_errors:
+      self.assertFalse(e in output, f"Found unexpected error: {e}\n{output}")
 
   def testWebUiEslintPlugin_LitReactiveProperties(self):
     with self.assertRaises(RuntimeError) as context:
@@ -1730,6 +1835,7 @@ class EslintTsTest(unittest.TestCase):
         [
           "with_webui_plugin_lit_member_visibility_violations.ts",
           "with_webui_plugin_lit_member_visibility_violations.html.ts",
+          "with_webui_plugin_lit_member_visibility_violations_repo_sub.html.ts",
           "with_webui_plugin_lit_member_visibility_violations_sub.html.ts",
           "with_webui_plugin_lit_member_visibility_violations_no_template_file.ts",
         ]
@@ -1745,10 +1851,13 @@ class EslintTsTest(unittest.TestCase):
     )
 
     _UNNECESSARY_PROTECTED_PROPERTY_ERROR = "Property '%(propertyName)s' in class '%(className)s' is marked 'protected' but is not referenced in the HTML template. Mark it as 'private' instead"
+    _UNNECESSARY_PROTECTED_METHOD_ERROR = "%(methodType)s '%(methodName)s' in class '%(className)s' is marked 'protected' but is not referenced in the HTML template. Mark it as 'private' instead"
 
     class_name = 'WithWebuiPluginLitMemberVisibilityViolationsElement'
     inline_class_name = 'InlineTemplateDummyTestElement'
     no_template_class_name = 'NoTemplateDummyTestElement'
+    extended_parent_class_name = 'ExtendedConcreteParentElement'
+    extended_child_class_name = 'ExtendedConcreteChildElement'
 
     errors = [
       _UNNECESSARY_PROTECTED_PROPERTY_ERROR
@@ -1761,15 +1870,51 @@ class EslintTsTest(unittest.TestCase):
         'propertyName': 'unusedProtectedProp_',
         'className': class_name,
       },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'unusedProtectedMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Getter',
+        'methodName': 'unusedProtectedGetter_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Setter',
+        'methodName': 'unusedProtectedSetter_',
+        'className': class_name,
+      },
       _UNNECESSARY_PROTECTED_PROPERTY_ERROR
       % {
         'propertyName': 'unusedProtectedInlineAccessor_',
+        'className': inline_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'unusedProtectedInlineMethod_',
         'className': inline_class_name,
       },
       _UNNECESSARY_PROTECTED_PROPERTY_ERROR
       % {
         'propertyName': 'unusedProtectedNoTemplateProp_',
         'className': no_template_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'unusedProtectedNoTemplateMethod_',
+        'className': no_template_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'unusedChildProtectedMethod_',
+        'className': extended_child_class_name,
       },
     ]
     for e in errors:
@@ -1786,6 +1931,11 @@ class EslintTsTest(unittest.TestCase):
       _UNNECESSARY_PROTECTED_PROPERTY_ERROR
       % {
         'propertyName': 'usedInSubTemplateAccessor_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_PROPERTY_ERROR
+      % {
+        'propertyName': 'usedInRepoSubTemplateAccessor_',
         'className': class_name,
       },
       _UNNECESSARY_PROTECTED_PROPERTY_ERROR
@@ -1833,11 +1983,350 @@ class EslintTsTest(unittest.TestCase):
         'propertyName': 'usedProtectedInlineAccessor_',
         'className': inline_class_name,
       },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'constructor',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'baseProtectedMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'baseAbstractMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'onButtonClick_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'usedProtectedMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'usedInSubTemplateMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'usedInRepoSubTemplateMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Getter',
+        'methodName': 'usedProtectedInlineGetter_',
+        'className': inline_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'privateMethod_',
+        'className': class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'mixinMethod_',
+        'className': 'DummyMixin',
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'usedProtectedInlineMethod_',
+        'className': inline_class_name,
+      },
+      _UNNECESSARY_PROTECTED_PROPERTY_ERROR
+      % {
+        'propertyName': 'parentProtectedProp_',
+        'className': extended_parent_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'parentProtectedMethod_',
+        'className': extended_parent_class_name,
+      },
+      _UNNECESSARY_PROTECTED_METHOD_ERROR
+      % {
+        'methodType': 'Method',
+        'methodName': 'exprParentMethod_',
+        'className': 'ExtendedViaExprParentElement',
+      },
     ]
     for e in non_errors:
       self.assertFalse(
         e in str(context.exception), f'Found unexpected error: {e}'
       )
+
+  def testWebUiEslintPlugin_UseAssertNotReachedCase(self):
+    with self.assertRaises(RuntimeError) as context:
+      self._run_test(
+        ["with_webui_plugin_use_assert_not_reached_case_violations.ts"]
+      )
+
+    _EXPECTED_STRING = "@webui-eslint/use-assert-not-reached-case"
+    self.assertTrue(_EXPECTED_STRING in str(context.exception))
+
+    _EXPECTED_ERROR = (
+      "Switch statements on enum types must call "
+      "assertNotReachedCase(%(discriminant)s) in the 'default' clause"
+    )
+
+    errors = [
+      _EXPECTED_ERROR % {'discriminant': 'valAssertNotReached'},
+      _EXPECTED_ERROR % {'discriminant': 'valFallbackReturn'},
+      _EXPECTED_ERROR % {'discriminant': 'valFallbackBreak'},
+      _EXPECTED_ERROR % {'discriminant': 'valEmptyDefault'},
+      _EXPECTED_ERROR % {'discriminant': 'valBlockDefault'},
+      _EXPECTED_ERROR % {'discriminant': 'valMojom'},
+      _EXPECTED_ERROR % {'discriminant': 'valNullable'},
+      _EXPECTED_ERROR % {'discriminant': 'valAsNever'},
+      _EXPECTED_ERROR % {'discriminant': 'this.accessorProp'},
+      _EXPECTED_ERROR % {'discriminant': 'this.holder!.propEnum'},
+      _EXPECTED_ERROR % {'discriminant': 'this.getterProp'},
+    ]
+    for e in errors:
+      self.assertTrue(
+        e in str(context.exception), f"Didn't find expected error: {e}"
+      )
+
+    non_errors = [
+      _EXPECTED_ERROR % {'discriminant': 'valValidDirect'},
+      _EXPECTED_ERROR % {'discriminant': 'valValidMsg'},
+      _EXPECTED_ERROR % {'discriminant': 'valValidReturn'},
+      _EXPECTED_ERROR % {'discriminant': 'valValidBlock'},
+      _EXPECTED_ERROR % {'discriminant': 'valValidNullable'},
+      _EXPECTED_ERROR % {'discriminant': 'valUnion.kind'},
+      _EXPECTED_ERROR % {'discriminant': 'valNoDefault'},
+      _EXPECTED_ERROR % {'discriminant': 'valString'},
+      _EXPECTED_ERROR % {'discriminant': 'valNumber'},
+      _EXPECTED_ERROR % {'discriminant': 'valStrUnion'},
+      _EXPECTED_ERROR % {'discriminant': 'valSubset'},
+      _EXPECTED_ERROR % {'discriminant': 'valTwoEnums'},
+      _EXPECTED_ERROR % {'discriminant': 'valWidenedNum'},
+      _EXPECTED_ERROR % {'discriminant': 'valWidenedStr'},
+      _EXPECTED_ERROR % {'discriminant': 'valEmpty'},
+      _EXPECTED_ERROR % {'discriminant': 'valAny'},
+      _EXPECTED_ERROR % {'discriminant': 'valUnknown'},
+      _EXPECTED_ERROR % {'discriminant': 'getNumEnum()'},
+      _EXPECTED_ERROR % {'discriminant': 'valOptHolder?.propEnum'},
+      _EXPECTED_ERROR % {'discriminant': 'valNonNullArg!'},
+      _EXPECTED_ERROR % {'discriminant': 'this.validGetterProp'},
+    ]
+    for e in non_errors:
+      self.assertFalse(
+        e in str(context.exception), f'Found unexpected error: {e}'
+      )
+
+  def testWebUiEslintPlugin_NoUnsafeI18nHtml(self):
+    with self.assertRaises(RuntimeError) as context:
+      self._run_test(
+        ["with_webui_plugin_no_unsafe_i18n_html_violations.html.ts"]
+      )
+
+    _EXPECTED_STRING = "@webui-eslint/no-unsafe-i18n-html"
+    self.assertTrue(_EXPECTED_STRING in str(context.exception))
+
+    _UNQUOTED_I18N_PLACEHOLDER_ERROR = (
+      "Unquoted i18n placeholder '%(placeholder)s' inside <%(tagName)s> tag."
+      ' Wrap attribute values in double quotes (e.g.'
+      ' attr="%(placeholder)s")'
+    )
+
+    _UNSAFE_I18N_PLACEHOLDER_ERROR = (
+      "Unsafe i18n placeholder '%(placeholder)s' in %(context)s."
+      ' Use a Lit binding or static markup instead'
+    )
+
+    errors = [
+      _UNQUOTED_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{helperUnquotedAttr}',
+        'tagName': 'div',
+      },
+      _UNQUOTED_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{unquotedAttr}',
+        'tagName': 'div',
+      },
+      _UNQUOTED_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{singleQuotedAttr}',
+        'tagName': 'div',
+      },
+      _UNQUOTED_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{unquotedAttrName}',
+        'tagName': 'div',
+      },
+      _UNQUOTED_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{unquotedAttrNameWithValue}',
+        'tagName': 'div',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{srcdocAttr}',
+        'context': "attribute 'srcdoc' on <iframe>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{onclickAttr}',
+        'context': "attribute 'onclick' on <div>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{styleAttr}',
+        'context': "attribute 'style' on <div>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{styleAfterExpr}',
+        'context': "attribute 'style' on <div>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{dotInnerHtmlProp}',
+        'context': "attribute '.innerHTML' on <div>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{scriptSrcAttr}',
+        'context': "attribute 'src' on <script>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{scriptDotSrcProp}',
+        'context': "attribute '.src' on <script>",
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{inStyleElem}',
+        'context': '<style> element',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{inScriptElem}',
+        'context': '<script> element',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{tagNameOpen}',
+        'context': 'tag name',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{tagNameClose}',
+        'context': 'tag name',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{partialOpenTag}',
+        'context': 'tag name',
+      },
+      _UNSAFE_I18N_PLACEHOLDER_ERROR
+      % {
+        'placeholder': '$i18n{partialCloseTag}',
+        'context': 'tag name',
+      },
+    ]
+    for e in errors:
+      self.assertTrue(
+        e in str(context.exception), f'Didn\'t find expected error: {e}'
+      )
+
+    non_errors = [
+      '$i18n{quotedAttr}',
+      '$i18n{textContent}',
+      '$i18n{quotedAfterExpr}',
+      '$i18n{commentedAttr}',
+      '$i18n{imgSrcAttr}',
+      '$i18n{quotedLt}',
+      '$i18n{inStyleFoo}',
+    ]
+    for e in non_errors:
+      self.assertFalse(
+        e in str(context.exception), f'Found unexpected error: {e}'
+      )
+
+  def testWebUiEslintPlugin_I18nHtmlImport(self):
+    # Verify lit-element-structure catches `import {html}` from i18n_html.js
+    # (both //resources/cr_elements/ and relative paths) in a .ts element file.
+    for test_file in [
+      "with_webui_plugin_i18n_html_import_ts_violations.ts",
+      "with_webui_plugin_i18n_html_import_relative_ts_violations.ts",
+    ]:
+      with self.assertRaises(RuntimeError) as context:
+        self._run_test([test_file])
+
+      output = str(context.exception)
+      self.assertTrue("@webui-eslint/lit-element-structure" in output)
+      self.assertTrue(
+        "Found import of html in file containing a CrLitElement subclass "
+        "definition. Templates for CrLitElement subclasses belong in the "
+        ".html.ts template file, not the class definition file" in output,
+        f"Didn't find expected htmlImportInTsFile error in:\n{output}",
+      )
+
+    # Verify template rules (lit-element-template-structure,
+    # lit-reactive-properties, lit-element-expressions, no-unsafe-i18n-html)
+    # all activate when a .html.ts file imports `html` from
+    # //resources/cr_elements/i18n_html.js.
+    with self.assertRaises(RuntimeError) as context:
+      self._run_test(
+        [
+          "with_webui_plugin_i18n_html_import_template_violations.ts",
+          "with_webui_plugin_i18n_html_import_template_violations.html.ts",
+        ]
+      )
+
+    output = str(context.exception)
+    expected_errors = [
+      "@webui-eslint/lit-element-template-structure",
+      (
+        "If statement found in getHtml() method. Use ternary statements for "
+        "conditional rendering, and delegate more complex logic to the class "
+        "definition file"
+      ),
+      "@webui-eslint/lit-reactive-properties",
+      (
+        "Missing Lit reactive property declaration for property "
+        "'nonReactiveProp_' in class 'I18nHtmlTemplateViolationsElement'"
+      ),
+      "@webui-eslint/lit-element-expressions",
+      (
+        "Incorrect assignment to property 'reactiveStr_' using boolean "
+        "attribute expression '?hidden='. Boolean attribute expressions "
+        "should only be assigned to boolean properties. To bind to the "
+        "truthiness of 'reactiveStr_', convert it to a boolean using '!!'"
+      ),
+      "@webui-eslint/no-unsafe-i18n-html",
+      (
+        "Unquoted i18n placeholder '$i18n{unquotedAttr}' inside <div> tag."
+        ' Wrap attribute values in double quotes (e.g.'
+        ' attr="$i18n{unquotedAttr}")'
+      ),
+      (
+        "Unsafe i18n placeholder '$i18n{styleAttr}' in attribute 'style' on"
+        " <div>. Use a Lit binding or static markup instead"
+      ),
+    ]
+    for e in expected_errors:
+      self.assertTrue(e in output, f"Didn't find expected error: {e}\n{output}")
 
 
 if __name__ == "__main__":

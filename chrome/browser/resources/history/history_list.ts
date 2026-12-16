@@ -48,6 +48,10 @@ type ToggleCollapseEvent = CustomEvent<{
   index: number,
 }>;
 
+export type OpenCriticalActionChatEvent = CustomEvent<{
+  actionId: string,
+}>;
+
 export interface HistoryListElement {
   $: {
     errorToast: CrToastElement,
@@ -62,6 +66,7 @@ declare global {
   interface HTMLElementEventMap {
     'domain-filter-selected': CustomEvent<{domain: string}>;
     'history-checkbox-select': HistoryCheckboxSelectEvent;
+    'open-critical-action-chat': OpenCriticalActionChatEvent;
     'open-menu': OpenMenuEvent;
     'remove-bookmark-stars': CustomEvent<string>;
     'toggle-card-collapse': ToggleCollapseEvent;
@@ -168,6 +173,12 @@ export class HistoryListElement extends HistoryListElementBase {
 
   protected readonly canDeleteHistory_: boolean =
       loadTimeData.getBoolean('allowDeletingHistory');
+  // When HistoryPageRefresh is enabled, a history-item is 54px tall (36px row
+  // + 2 * 8px padding + 2px gap). cr-infinite-list expects this height in its
+  // itemSize property; left at 36px, it would take the list for shorter than
+  // it is and render and load more visits than fit on screen.
+  protected readonly itemSize_: number =
+      loadTimeData.getBoolean('isHistoryPageRefreshEnabled') ? 54 : 36;
 
   private onHistoryDeletedListenerId_: number|null = null;
   private collapsedDays_: Set<string> = new Set();
@@ -201,11 +212,14 @@ export class HistoryListElement extends HistoryListElementBase {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.setAttribute('role', 'application');
     this.setAttribute('aria-roledescription', this.i18n('ariaRoleDescription'));
 
     this.addEventListener('history-checkbox-select', this.onItemSelected_);
+    this.addEventListener(
+        'open-critical-action-chat', this.onOpenCriticalActionChat_);
     this.addEventListener('open-menu', this.onOpenMenu_);
     this.addEventListener(
         'remove-bookmark-stars', e => this.onRemoveBookmarkStars_(e));
@@ -532,9 +546,12 @@ export class HistoryListElement extends HistoryListElementBase {
   }
 
   private deleteItems_(items: HistoryEntry[]): Promise<void> {
-    const removalList = items.flatMap(
-        item => Object.entries(item.allTimestamps)
-                    .map(([url, timestamps]) => ({url, timestamps})));
+    const removalList = items.flatMap(item => {
+      return Object.entries(item.allTimestamps).map(([
+                                                      url,
+                                                      timestamps,
+                                                    ]) => ({url, timestamps}));
+    });
 
     this.pendingDelete = true;
     return BrowserProxyImpl.getInstance().handler.removeVisits(removalList);
@@ -582,6 +599,11 @@ export class HistoryListElement extends HistoryListElementBase {
     return loadTimeData.getBoolean('isBrowsingHistoryFilterByDomainEnabled');
   }
 
+  private isGlicEnabled_(): boolean {
+    return loadTimeData.valueExists('isGlicEnabled') &&
+        loadTimeData.getBoolean('isGlicEnabled');
+  }
+
   private isCriticalActionsEnabled_(): boolean {
     return loadTimeData.getBoolean('isCriticalActionsEnabled');
   }
@@ -591,9 +613,32 @@ export class HistoryListElement extends HistoryListElementBase {
         loadTimeData.getBoolean('isCriticalActionsChatLinkoutsEnabled');
   }
 
+  private isActionLevelChatLinkoutsEnabled_(): boolean {
+    return loadTimeData.getBoolean(
+        'isCriticalActionsActionLevelChatLinkoutsEnabled');
+  }
+
   protected canShowGoToGeminiChat_(): boolean {
     return this.isCriticalActionsEnabled_() && this.isChatLinkoutsEnabled_() &&
+        !this.isActionLevelChatLinkoutsEnabled_() &&
         (this.actionMenuModel_?.item.criticalActions?.length ?? 0) > 0;
+  }
+
+  private async onOpenCriticalActionChat_(e: OpenCriticalActionChatEvent) {
+    let result: OpenConversationResult;
+    try {
+      ({result} = await BrowserProxyImpl.getInstance()
+                      .handler.openCriticalActionConversation(
+                          e.detail.actionId,
+                          OpenConversationSource.kCriticalActionRow));
+    } catch {
+      // The Mojo call rejects if the handler is disconnected. Treat that like
+      // any other failure to open the conversation.
+      result = OpenConversationResult.kErrorInternal;
+    }
+    if (result !== OpenConversationResult.kSuccess) {
+      this.$.errorToast.show();
+    }
   }
 
   protected async onGoToGeminiChatClick_() {
@@ -615,7 +660,8 @@ export class HistoryListElement extends HistoryListElementBase {
   }
 
   protected canShowReviewGeminiActivity_(): boolean {
-    return this.isCriticalActionsEnabled_() && !this.isChatLinkoutsEnabled_() &&
+    return this.isGlicEnabled_() && this.isCriticalActionsEnabled_() &&
+        !this.isChatLinkoutsEnabled_() &&
         (!!this.actionMenuModel_?.item.isActorVisit ||
          (this.actionMenuModel_?.item.criticalActions?.length ?? 0) > 0);
   }
@@ -790,6 +836,34 @@ export class HistoryListElement extends HistoryListElementBase {
         this.historyData_[i + 1]!.dateRelativeDay;
   }
 
+  /**
+   * True if the visits at |i| and |i + 1| belong to the same browsing session:
+   * the same day with at most BROWSING_GAP_TIME between them. Search results
+   * are grouped by `dateShort` regardless of the time gap.
+   */
+  private isSameSession_(i: number): boolean {
+    const visit = this.historyData_[i];
+    const nextVisit = this.historyData_[i + 1];
+    if (!visit || !nextVisit) {
+      return false;
+    }
+    if (this.searchedTerm) {
+      return visit.dateShort === nextVisit.dateShort;
+    }
+    return visit.dateRelativeDay === nextVisit.dateRelativeDay &&
+        Math.abs(visit.time - nextVisit.time) <= BROWSING_GAP_TIME;
+  }
+
+  /** True if the visit at |i| is the first one of its browsing session. */
+  protected isSessionStart_(i: number): boolean {
+    return !this.isSameSession_(i - 1);
+  }
+
+  /** True if the visit at |i| is the last one of its browsing session. */
+  protected isSessionEnd_(i: number): boolean {
+    return !this.isSameSession_(i);
+  }
+
   protected hasResults_(): boolean {
     return this.historyData_.length > 0;
   }
@@ -812,15 +886,29 @@ export class HistoryListElement extends HistoryListElementBase {
         this.queryState.domain !== '';
   }
 
-  protected noResultsMessage_(): string {
+  protected showEmptyStateIllustration_(): boolean {
+    // <if expr="is_android">
+    return true;
+    // </if>
+    // <if expr="not is_android">
+    // Show illustration only when history is empty.
+    return loadTimeData.getBoolean('isHistoryPageRefreshEnabled') &&
+        this.noResultsMessageId_() === 'noResults';
+    // </if>
+  }
+
+  // The loadTimeData id of the message shown when the list is empty.
+  private noResultsMessageId_(): string {
     if (this.isHistoryFilteringEnabled_()) {
-      return loadTimeData.getString(
-          this.searchedTerm !== '' || this.hasActiveFilter_() ?
-              'noMatchingResults' :
-              'noResults');
+      return this.searchedTerm !== '' || this.hasActiveFilter_() ?
+          'noMatchingResults' :
+          'noResults';
     }
-    return loadTimeData.getString(
-        this.searchedTerm !== '' ? 'noSearchResults' : 'noResults');
+    return this.searchedTerm !== '' ? 'noSearchResults' : 'noResults';
+  }
+
+  protected noResultsMessage_(): string {
+    return loadTimeData.getString(this.noResultsMessageId_());
   }
 
   protected canSearchMoreFromSite_(): boolean {
@@ -892,7 +980,15 @@ export class HistoryListElement extends HistoryListElementBase {
     const lowerScroll = this.scrollTarget.scrollHeight -
         this.scrollTarget.scrollTop - this.scrollTarget.offsetHeight;
     if (lowerScroll < 500) {
-      this.loadMoreHistory_();
+      if (this.queryState.querying && this.queryState.incremental) {
+        // A continuation is still pending, e.g. because the browser is waiting
+        // to retry a failed Web History request. A user scroll asks it to
+        // retry right away. Automatic loading never does this, so automatic
+        // requests still wait out the retry delay.
+        BrowserProxyImpl.getInstance().handler.retryPendingWebHistoryNow();
+      } else {
+        this.loadMoreHistory_();
+      }
     }
     this.fire('scroll-timeout-for-test');
   }

@@ -24,7 +24,7 @@ try_.defaults.set(
     execution_timeout = try_constants.DEFAULT_EXECUTION_TIMEOUT,
     experiments = {
         "chromium_tests.resultdb_module": 100,
-        "luci.buildbucket.run_in_turboci.grpc_client": 50,
+        "luci.buildbucket.run_in_turboci.grpc_client": 100,
         "luci.buildbucket.run_in_turboci": 100,
     },
     service_account = try_constants.DEFAULT_SERVICE_ACCOUNT,
@@ -57,6 +57,7 @@ def _rebaseline_builder_spec(*, target_platform):
             target_bits = 64,
             target_platform = target_platform,
         ),
+        gn_check_generated = True,
     )
 
 def _mac_rebaseline_builder(*, name, **kwargs):
@@ -99,22 +100,11 @@ _rebaseline_builder(
     targets = targets.bundle(
         targets = [
             "chromium_linux_blink_rel_isolated_scripts",
+            "chromium_websocket_h3_isolated_scripts",
         ],
         mixins = [
             "linux-jammy",
         ],
-        per_test_modifications = {
-            "blink_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-            "blink_web_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-        },
     ),
     os = os.LINUX_DEFAULT,
     ssd = True,
@@ -179,22 +169,11 @@ _rebaseline_builder(
             "chromium_blink_isolated_scripts",
         ],
         mixins = [
-            targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 900,
-                ),
-            ),
             "win10",
         ],
         per_test_modifications = {
-            "blink_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
             "blink_web_tests": targets.mixin(
                 swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
                     shards = 6,
                 ),
             ),
@@ -231,23 +210,10 @@ _rebaseline_builder(
                     dimensions = {
                         "os": "Windows-11",
                     },
-                    hard_timeout_sec = 900,
                 ),
             ),
             "arm64",
         ],
-        per_test_modifications = {
-            "blink_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-            "blink_web_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-        },
     ),
     os = os.WINDOWS_ANY,
     siso_remote_linking = True,
@@ -258,7 +224,10 @@ _rebaseline_builder(
     branch_selector = branches.selector.WINDOWS_BRANCHES,
     builder_spec = _rebaseline_builder_spec(target_platform = builder_config.target_platform.WIN),
     builder_config_settings = builder_config.try_settings(
-        retry_failed_shards = True,
+        # Disabled to avoid timeouts caused by retrying pre-existing Win11 24H2
+        # test failures (crbug.com/439887316, crbug.com/508301696), matching
+        # other *-blink-rel rebaseline builders.
+        retry_failed_shards = False,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -274,29 +243,14 @@ _rebaseline_builder(
     targets = targets.bundle(
         targets = [
             "chromium_blink_isolated_scripts",
+            "chromium_websocket_h3_isolated_scripts",
         ],
         mixins = [
-            targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 900,
-                ),
-            ),
             "win11-any",
         ],
-        per_test_modifications = {
-            "blink_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-            "blink_web_tests": targets.mixin(
-                swarming = targets.swarming(
-                    hard_timeout_sec = 2400,
-                ),
-            ),
-        },
     ),
     os = os.WINDOWS_ANY,
+    siso_remote_linking = True,
 )
 
 _mac_rebaseline_builder(
@@ -318,6 +272,7 @@ _mac_rebaseline_builder(
     targets = targets.bundle(
         targets = [
             "chromium_blink_isolated_scripts",
+            "chromium_websocket_h3_isolated_scripts",
         ],
         mixins = [
             "mac_13_x64",
@@ -542,6 +497,7 @@ _rebaseline_builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.try_settings(
         retry_failed_shards = False,

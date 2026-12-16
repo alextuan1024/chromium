@@ -13,6 +13,7 @@
 #include "base/functional/callback_helpers.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "components/certificate_matching/auto_select_certificates.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "net/base/host_port_pair.h"
@@ -26,10 +27,6 @@ class GaiaId;
 class GURL;
 class PrefRegistrySimple;
 class Profile;
-
-namespace base {
-class ListValue;
-}  // namespace base
 
 namespace enterprise_util {
 
@@ -68,31 +65,18 @@ std::string GetDomainFromEmail(std::string_view email);
 // `AutoSelectCertificates`.
 GURL GetRequestingUrl(const net::HostPortPair host_port_pair);
 
-// Partitions `client_certs` according to `auto_selection_filters` (where each
-// item corresponds to the "filter" dictionary of an
-// AutoSelectCertificateForUrls rule). All certificates that match any filter
-// are returned in `matching_client_certs`, and all certificates that don't in
-// `nonmatching_client_certs`. Both `matching_client_certs` and
-// `nonmatching_client_certs` must be non-null.
-void AutoSelectCertificates(
-    const base::ListValue& auto_selection_filters,
-    net::ClientCertIdentityList client_certs,
-    net::ClientCertIdentityList* matching_client_certs,
-    net::ClientCertIdentityList* nonmatching_client_certs);
+using SelectCertificatesResult = certificate_matching::SelectCertificatesResult;
 
-// Partitions |client_certs| according to the value of the
-// |ContentSettingsType::AUTO_SELECT_CERTIFICATE| content setting for the
-// |requesting_url|. If a filter is set, all certs that match the
-// filter will be returned in |matching_client_certs|, and all certificates
-// that don't in |nonmatching_client_certs|. If no filter is set, then
-// all certificates will be returned in |nonmatching_client_certs|. Both
-// |matching_client_certs| and |nonmatching_client_certs| must be non-null.
-void AutoSelectCertificates(
+// Partitions `client_certs` according to the value of the
+// `ContentSettingsType::AUTO_SELECT_CERTIFICATE` content setting for
+// `requesting_url`. Returns a `SelectCertificatesResult` with matching
+// certificates in `matching_client_certs` and remaining certificates in
+// `nonmatching_client_certs` (or all certificates in `nonmatching_client_certs`
+// if no filter is set).
+SelectCertificatesResult AutoSelectCertificates(
     Profile* profile,
     const GURL& requesting_url,
-    net::ClientCertIdentityList client_certs,
-    net::ClientCertIdentityList* matching_client_certs,
-    net::ClientCertIdentityList* nonmatching_client_certs);
+    net::ClientCertIdentityList client_certs);
 
 // Returns true if the given pref is set through a machine-scope policy.
 bool IsMachinePolicyPref(const std::string& pref_name);
@@ -117,7 +101,9 @@ bool UserAcceptedAccountManagementAndroid(Profile* profile,
 #endif  // BUILDFLAG(IS_ANDROID)
 
 // Sets attribute entry 'user_accepted_account_management' of `profile` to
-// `accepted`.
+// `accepted`, and on Desktop/ChromeOS updates or clears device signals consent
+// preferences accordingly (even when `ProfileManager` is null in tests).
+// No-op if `profile` is null.
 //
 // TODO(crbug.com/578892816): Don't compile on Android once the migration is
 // complete.

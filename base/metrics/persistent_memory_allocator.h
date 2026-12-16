@@ -23,7 +23,14 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/shared_memory_mapping.h"
+#include "base/numerics/checked_math.h"
 #include "build/build_config.h"
+
+#if !defined(ARCH_CPU_64_BITS)
+#include <array>
+
+#include "base/bit_cast.h"
+#endif
 
 namespace metrics {
 class FileMetricsProvider;
@@ -351,6 +358,51 @@ class BASE_EXPORT PersistentMemoryAllocator {
                                  size_t page_size,
                                  bool readonly);
 
+  // Loads an aligned integral field of at most 32 bits from potentially
+  // untrusted shared memory using a single indivisible lock-free relaxed atomic
+  // load without writing to the backing page (safe on read-only mappings). Uses
+  // `const_cast` because `std::atomic_ref<const T>` requires C++26, and only
+  // performs lock-free loads.
+  template <typename T>
+    requires(std::is_integral_v<T> && sizeof(T) <= 4)
+  static T AtomicLoadRelaxed(const T& field) {
+    static_assert(std::atomic_ref<T>::is_always_lock_free);
+    static_assert(std::atomic_ref<T>::required_alignment <= alignof(T));
+    static_assert(alignof(T) <= kAllocAlignment);
+    return std::atomic_ref<T>(const_cast<T&>(field))
+        .load(std::memory_order_relaxed);
+  }
+
+  // Loads an aligned `uint64_t` field from potentially untrusted shared memory
+  // using lock-free relaxed atomics without writing to the backing page (safe
+  // on read-only mappings). Performs a single indivisible load on 64-bit
+  // platforms, and byte-wise relaxed loads on 32-bit platforms to avoid
+  // read-modify-write instructions (such as `cmpxchg8b`) that SIGSEGV on
+  // read-only mappings. On 32-bit platforms the loaded value may tear under
+  // concurrent writes and must be validated by callers. Uses `const_cast`
+  // because `std::atomic_ref<const T>` requires C++26, and only performs
+  // lock-free loads.
+  static uint64_t AtomicLoadPossiblyTearing64(const uint64_t& field) {
+#if defined(ARCH_CPU_64_BITS)
+    static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+    static_assert(std::atomic_ref<uint64_t>::required_alignment <=
+                  alignof(uint64_t));
+    static_assert(alignof(uint64_t) <= kAllocAlignment);
+    return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(field))
+        .load(std::memory_order_relaxed);
+#else
+    static_assert(std::atomic_ref<uint8_t>::required_alignment == 1 &&
+                  std::atomic_ref<uint8_t>::is_always_lock_free);
+    auto field_bytes = base::byte_span_from_ref(field);
+    std::array<uint8_t, sizeof(uint64_t)> bytes;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(field_bytes[i]))
+                     .load(std::memory_order_relaxed);
+    }
+    return base::bit_cast<uint64_t>(bytes);
+#endif
+  }
+
   // Returns the internal identifier for this persistent memory segment.
   uint64_t Id() const;
 
@@ -394,6 +446,14 @@ class BASE_EXPORT PersistentMemoryAllocator {
   // allocations by other threads may advance freeptr or write new records
   // during or after the flush.
   void Flush(bool sync);
+
+  // Flushes the allocated block referenced by `ref` (its BlockHeader and
+  // payload) to any backing store. Invalid or unallocated references are a
+  // no-op. Subclasses that require OS page alignment (e.g. POSIX `msync`)
+  // expand the range to enclosing page boundaries clamped to `size()`.
+  //
+  // Same threading and `sync` advisory caveats as Flush() apply.
+  void FlushBlock(Reference ref, bool sync);
 
   // Direct access to underlying memory segment. If the segment is shared
   // across threads or processes, reading data through these values does
@@ -481,8 +541,12 @@ class BASE_EXPORT PersistentMemoryAllocator {
                 size_t count,
                 size_t* alloc_size = nullptr) {
     static_assert(std::is_fundamental_v<T>, "use GetAsObject<>()");
+    size_t byte_size;
+    if (!base::CheckMul(count, sizeof(T)).AssignIfValid(&byte_size)) {
+      return nullptr;
+    }
     return const_cast<T*>(reinterpret_cast<volatile T*>(
-        GetBlockData(ref, type_id, count * sizeof(T), alloc_size)));
+        GetBlockData(ref, type_id, byte_size, alloc_size)));
   }
   template <typename T>
   const T* GetAsArray(Reference ref,
@@ -490,8 +554,12 @@ class BASE_EXPORT PersistentMemoryAllocator {
                       size_t count,
                       size_t* alloc_size = nullptr) const {
     static_assert(std::is_fundamental_v<T>, "use GetAsObject<>()");
+    size_t byte_size;
+    if (!base::CheckMul(count, sizeof(T)).AssignIfValid(&byte_size)) {
+      return nullptr;
+    }
     return const_cast<const T*>(reinterpret_cast<const volatile T*>(
-        GetBlockData(ref, type_id, count * sizeof(T), alloc_size)));
+        GetBlockData(ref, type_id, byte_size, alloc_size)));
   }
 
   // Gets the corresponding reference for an object held in persistent memory.
@@ -717,8 +785,9 @@ class BASE_EXPORT PersistentMemoryAllocator {
                             std::string_view name,
                             AccessMode access_mode);
 
-  // Implementation of Flush that accepts how much to flush.
-  virtual void FlushPartial(size_t length, bool sync);
+  // Implementation of Flush() and FlushBlock() that accepts a validated byte
+  // range within [0, size()).
+  virtual void FlushPartialRange(size_t offset, size_t length, bool sync);
 
   // RAW_PTR_EXCLUSION: Never allocated by PartitionAlloc (always mmap'ed), so
   // there is no benefit to using a raw_ptr, only cost.
@@ -941,7 +1010,7 @@ class BASE_EXPORT FilePersistentMemoryAllocator
 
  protected:
   // PersistentMemoryAllocator:
-  void FlushPartial(size_t length, bool sync) override;
+  void FlushPartialRange(size_t offset, size_t length, bool sync) override;
 
  private:
   std::unique_ptr<MemoryMappedFile> mapped_file_;

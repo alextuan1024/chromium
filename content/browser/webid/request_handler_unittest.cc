@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -22,7 +23,9 @@
 #include "base/test/mock_callback.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/types/expected.h"
+#include "build/build_config.h"
 #include "components/ukm/test_ukm_recorder.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/browser/webid/disconnect_request.h"
@@ -34,16 +37,16 @@
 #include "content/browser/webid/test/federated_request_token_callback_helper.h"
 #include "content/browser/webid/test/mock_api_permission_delegate.h"
 #include "content/browser/webid/test/mock_auto_reauthn_permission_delegate.h"
+#include "content/browser/webid/test/mock_dialog_controller.h"
 #include "content/browser/webid/test/mock_identity_registry.h"
-#include "content/browser/webid/test/mock_identity_request_dialog_controller.h"
 #include "content/browser/webid/test/mock_idp_network_request_manager.h"
 #include "content/browser/webid/test/mock_permission_delegate.h"
 #include "content/browser/webid/webid_utils.h"
 #include "content/common/content_navigation_policy.h"
 #include "content/public/browser/content_browser_client.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/browser/webid/federated_embedder_login_request.h"
 #include "content/public/browser/webid/identity_credential_source.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/fake_local_frame.h"
@@ -55,17 +58,24 @@
 #include "metrics.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/test_support/test_utils.h"
+#include "net/http/http_request_headers.h"
 #include "net/http/http_status_code.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/webid/login_status_account.h"
 #include "third_party/blink/public/common/webid/login_status_options.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/gfx/image/image_unittest_util.h"
 #include "url/gurl.h"
 #include "url/origin.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "content/public/test/test_browser_context.h"
+#include "content/public/test/web_contents_tester.h"
+#endif  // BUILDFLAG(IS_ANDROID)
 
 namespace content::webid {
 
@@ -78,7 +88,7 @@ using ::testing::Return;
 using ::testing::StrictMock;
 using ApiPermissionStatus =
     FederatedIdentityApiPermissionContextDelegate::PermissionStatus;
-using DismissReason = IdentityRequestDialogController::DismissReason;
+using DismissReason = DialogController::DismissReason;
 using ErrorDialogType = IdpNetworkRequestManager::FedCmErrorDialogType;
 using ErrorUrlType = IdpNetworkRequestManager::FedCmErrorUrlType;
 using FedCmEntry = ukm::builders::Blink_FedCm;
@@ -242,6 +252,7 @@ struct MockIdpInfo {
 enum class AccountsDialogAction {
   kNone,
   kClose,
+  kTapScrim,
   kSelectFirstAccount,
   kAddAccount,
 };
@@ -253,6 +264,8 @@ enum class NativeAppUiAction {
   kError,
   // Returns an error whose URL is cross-site with respect to the IdP.
   kErrorWithCrossSiteUrl,
+  // Returns an error whose URL uses a non-HTTP(S) scheme.
+  kErrorWithNonHttpUrl,
   kLoginFinished,
 };
 
@@ -303,6 +316,9 @@ struct MockConfiguration {
   // Whether the UI reports that it showed the accounts in the ambient bubble,
   // once it has shown them.
   bool ambient_bubble_used = false;
+  // If set, the token endpoint responds with a `redirect_to` that POSTs to this
+  // URL.
+  std::optional<GURL> redirect_to;
 };
 
 static const MockClientIdConfiguration kDefaultClientMetadata{
@@ -333,6 +349,11 @@ static MockConfiguration kConfigurationMultiIdpValid;
 static const RequestExpectations kExpectationSuccess{
     RequestTokenStatus::kSuccess, FederatedRequestResult::kSuccess,
     /*standalone_console_message=*/std::nullopt, kProviderUrlFull};
+
+static const RequestExpectations kExpectationActiveModeMultiIdpRejected{
+    RequestTokenStatus::kError, FederatedRequestResult::kError,
+    "Active mode is not currently supported with multiple identity providers.",
+    /*selected_idp_config_url=*/std::nullopt};
 
 static const RequestParameters kDefaultMultiIdpRequestParameters{
     std::vector<IdentityProviderParameters>{
@@ -472,6 +493,7 @@ class TestIdpNetworkRequestManager : public MockIdpNetworkRequestManager {
       const GURL& token_url,
       const std::string& account,
       const std::string& url_encoded_post_data,
+      const net::HttpRequestHeaders& extra_headers,
       bool idp_blidness,
       TokenRequestCallback callback,
       ContinueOnCallback on_continue,
@@ -504,6 +526,18 @@ class TestIdpNetworkRequestManager : public MockIdpNetworkRequestManager {
       base::OnceCallback bound_callback =
           base::BindOnce(std::move(on_continue), config_.token_response,
                          config_.continue_on.value());
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, std::move(bound_callback));
+      return;
+    }
+
+    // Like `IdpNetworkRequestManager`, ignore `redirect_to` when the request
+    // can't accept it, i.e. when the `redirect_to` callback is null.
+    if (config_.redirect_to && redirect_to) {
+      base::OnceClosure bound_callback =
+          base::BindOnce(std::move(redirect_to), config_.token_response,
+                         blink::mojom::RedirectParams::Tag::kPost,
+                         config_.redirect_to.value(), std::string("body"));
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE, std::move(bound_callback));
       return;
@@ -590,6 +624,7 @@ class IdpNetworkRequestManagerParamChecker
       const GURL& token_url,
       const std::string& account,
       const std::string& url_encoded_post_data,
+      const net::HttpRequestHeaders& extra_headers,
       bool idp_blindness,
       TokenRequestCallback callback,
       ContinueOnCallback on_continue,
@@ -602,7 +637,7 @@ class IdpNetworkRequestManagerParamChecker
       EXPECT_EQ(expected_url_encoded_post_data_, url_encoded_post_data);
     }
     TestIdpNetworkRequestManager::SendTokenRequest(
-        token_url, account, url_encoded_post_data, idp_blindness,
+        token_url, account, url_encoded_post_data, extra_headers, idp_blindness,
         std::move(callback), std::move(on_continue),
         IdpNetworkRequestManager::RedirectToCallback(),
         std::move(record_error_metrics_callback));
@@ -614,8 +649,7 @@ class IdpNetworkRequestManagerParamChecker
   std::optional<std::string> expected_url_encoded_post_data_;
 };
 
-class TestDialogController
-    : public NiceMock<MockIdentityRequestDialogController> {
+class TestDialogController : public NiceMock<MockDialogController> {
  public:
   struct State {
     // State related to ShowAccountsDialog().
@@ -629,7 +663,7 @@ class TestDialogController
     std::optional<SkColor> brand_text_color;
     // State related to ShowFailureDialog().
     size_t num_show_idp_signin_status_mismatch_dialog_requests{0u};
-    IdentityRequestDialogController::DismissCallback mismatch_dismiss_callback;
+    DialogController::DismissCallback mismatch_dismiss_callback;
     // State related to ShowErrorDialog().
     bool did_show_error_dialog{false};
     std::optional<TokenError> token_error;
@@ -657,9 +691,8 @@ class TestDialogController
         loading_dialog_action_(config.loading_dialog_action),
         passive_dialog_volume_(
             config.suppressed_by_segmentation_platform
-                ? IdentityRequestDialogController::PassiveDialogVolume::kAmbient
-                : IdentityRequestDialogController::PassiveDialogVolume::
-                      kDefault),
+                ? DialogController::PassiveDialogVolume::kAmbient
+                : DialogController::PassiveDialogVolume::kDefault),
         ambient_bubble_used_(config.ambient_bubble_used) {}
 
   void UpdateConfiguration(MockConfiguration config) {
@@ -672,8 +705,8 @@ class TestDialogController
     token_ = config.token ? config.token : "";
     passive_dialog_volume_ =
         config.suppressed_by_segmentation_platform
-            ? IdentityRequestDialogController::PassiveDialogVolume::kAmbient
-            : IdentityRequestDialogController::PassiveDialogVolume::kDefault;
+            ? DialogController::PassiveDialogVolume::kAmbient
+            : DialogController::PassiveDialogVolume::kDefault;
     ambient_bubble_used_ = config.ambient_bubble_used;
   }
 
@@ -704,11 +737,11 @@ class TestDialogController
       const std::vector<IdentityRequestAccountPtr>& accounts,
       const std::vector<IdentityRequestAccountPtr>& filtered_accounts,
       blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountSelectionCallback on_selected,
-      IdentityRequestDialogController::LoginToIdPCallback on_add_account,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+      DialogController::AccountSelectionCallback on_selected,
+      DialogController::LoginToIdPCallback on_add_account,
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::AccountsDisplayedCallback accounts_displayed_callback)
+      override {
     if (!state_) {
       return false;
     }
@@ -759,6 +792,11 @@ class TestDialogController
             FROM_HERE, base::BindOnce(std::move(dismiss_callback),
                                       DismissReason::kCloseButton));
         break;
+      case AccountsDialogAction::kTapScrim:
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(std::move(dismiss_callback),
+                                      DismissReason::kTapScrim));
+        break;
       case AccountsDialogAction::kAddAccount:
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(std::move(on_add_account),
@@ -783,9 +821,9 @@ class TestDialogController
       const IdentityProviderMetadata& idp_metadata,
       const std::vector<scoped_refptr<IdentityRequestAccount>>&
           filtered_accounts,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::LoginToIdPCallback
-          identity_registry_callback) override {
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::LoginToIdPCallback identity_registry_callback)
+      override {
     if (!state_) {
       return false;
     }
@@ -817,9 +855,8 @@ class TestDialogController
       blink::mojom::RpMode rp_mode,
       const IdentityProviderMetadata& idp_metadata,
       const std::optional<TokenError>& error,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::MoreDetailsCallback
-          more_details_callback) override {
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::MoreDetailsCallback more_details_callback) override {
     if (!state_) {
       return false;
     }
@@ -852,12 +889,12 @@ class TestDialogController
     return true;
   }
 
-  bool ShowLoadingDialog(const RelyingPartyData& rp_data,
-                         const std::string& idp_for_display,
-                         blink::mojom::RpContext rp_context,
-                         blink::mojom::RpMode rp_mode,
-                         IdentityRequestDialogController::DismissCallback
-                             dismiss_callback) override {
+  bool ShowLoadingDialog(
+      const RelyingPartyData& rp_data,
+      const std::string& idp_for_display,
+      blink::mojom::RpContext rp_context,
+      blink::mojom::RpMode rp_mode,
+      DialogController::DismissCallback dismiss_callback) override {
     if (!state_) {
       return false;
     }
@@ -875,14 +912,13 @@ class TestDialogController
     return true;
   }
 
-  bool ShowVerifyingDialog(
-      const RelyingPartyData& rp_data,
-      const scoped_refptr<IdentityProviderData>& idp_data,
-      const scoped_refptr<IdentityRequestAccount>& account,
-      IdentityRequestAccount::SignInMode sign_in_mode,
-      blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+  bool ShowVerifyingDialog(const RelyingPartyData& rp_data,
+                           const scoped_refptr<IdentityProviderData>& idp_data,
+                           const scoped_refptr<IdentityRequestAccount>& account,
+                           IdentityRequestAccount::SignInMode sign_in_mode,
+                           blink::mojom::RpMode rp_mode,
+                           DialogController::AccountsDisplayedCallback
+                               accounts_displayed_callback) override {
     if (!state_) {
       return false;
     }
@@ -905,9 +941,8 @@ class TestDialogController
     state_->native_app_request_options = request_options;
     switch (native_app_ui_action_) {
       case NativeAppUiAction::kSuccess: {
-        IdentityRequestDialogController::NativeAppResult result;
-        result.type =
-            IdentityRequestDialogController::NativeAppResult::Type::kToken;
+        DialogController::NativeAppResult result;
+        result.type = DialogController::NativeAppResult::Type::kToken;
         result.token = token_;
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(std::move(native_result_callback),
@@ -915,9 +950,8 @@ class TestDialogController
         return true;
       }
       case NativeAppUiAction::kError: {
-        IdentityRequestDialogController::NativeAppResult result;
-        result.type =
-            IdentityRequestDialogController::NativeAppResult::Type::kError;
+        DialogController::NativeAppResult result;
+        result.type = DialogController::NativeAppResult::Type::kError;
         result.error = IdentityCredentialTokenError{"access_denied", GURL()};
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(std::move(native_result_callback),
@@ -925,9 +959,8 @@ class TestDialogController
         return true;
       }
       case NativeAppUiAction::kErrorWithCrossSiteUrl: {
-        IdentityRequestDialogController::NativeAppResult result;
-        result.type =
-            IdentityRequestDialogController::NativeAppResult::Type::kError;
+        DialogController::NativeAppResult result;
+        result.type = DialogController::NativeAppResult::Type::kError;
         result.error = IdentityCredentialTokenError{
             "access_denied", GURL("https://cross-site.example/error")};
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -935,10 +968,20 @@ class TestDialogController
                                       std::move(result)));
         return true;
       }
+      case NativeAppUiAction::kErrorWithNonHttpUrl: {
+        DialogController::NativeAppResult result;
+        result.type = DialogController::NativeAppResult::Type::kError;
+        result.error = IdentityCredentialTokenError{
+            "access_denied",
+            GURL("filesystem:https://idp.example/temporary/details.html")};
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(std::move(native_result_callback),
+                                      std::move(result)));
+        return true;
+      }
       case NativeAppUiAction::kLoginFinished: {
-        IdentityRequestDialogController::NativeAppResult result;
-        result.type = IdentityRequestDialogController::NativeAppResult::Type::
-            kLoginFinished;
+        DialogController::NativeAppResult result;
+        result.type = DialogController::NativeAppResult::Type::kLoginFinished;
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(std::move(native_result_callback),
                                       std::move(result)));
@@ -962,7 +1005,7 @@ class TestDialogController
       IdpSigninStatusMismatchDialogAction::kNone};
   ErrorDialogAction error_dialog_action_{ErrorDialogAction::kNone};
   LoadingDialogAction loading_dialog_action_{LoadingDialogAction::kNone};
-  IdentityRequestDialogController::PassiveDialogVolume passive_dialog_volume_;
+  DialogController::PassiveDialogVolume passive_dialog_volume_;
   bool ambient_bubble_used_;
 
   // Pointer so that the state can be queried after RequestHandler
@@ -1658,7 +1701,7 @@ class RequestHandlerTest : public RenderViewHostImplTestHarness {
 
   void CloseDialog() {
     request_handler_->OnDialogDismissed(
-        IdentityRequestDialogController::DismissReason::kCloseButton);
+        DialogController::DismissReason::kCloseButton);
   }
 
   void CallRedirectTo(const GURL& idp_config_url,
@@ -1667,6 +1710,39 @@ class RequestHandlerTest : public RenderViewHostImplTestHarness {
                       const std::string& request_body) {
     request_handler_->RedirectTo(idp_config_url, method, redirect_to,
                                  request_body);
+  }
+
+  // Starts a request that can accept `redirect_to`, and runs it until its token
+  // response opens the continuation pop-up. Returns the pop-up's `WebContents`.
+  std::unique_ptr<WebContents> RunUntilContinuationPopup() {
+    MockConfiguration config = kConfigurationValid;
+    config.continue_on =
+        GURL(kProviderUrlFull).Resolve("/more-permissions.php");
+
+    RequestService::GetOrCreateForCurrentDocument(main_test_rfh())
+        ->SetForceAllowRedirectToForTesting(true);
+
+    auto dialog_controller = std::make_unique<TestDialogController>(config);
+    base::WeakPtr<TestDialogController> weak_dialog_controller =
+        dialog_controller->AsWeakPtr();
+    SetDialogController(std::move(dialog_controller));
+    std::unique_ptr<WebContents> popup(CreateTestWebContents());
+    EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
+        .WillOnce(Return(popup.get()));
+
+    RunDontWaitForCallback(kDefaultRequestParameters, config);
+    return popup;
+  }
+
+  // Resolves the continuation pop-up with a GET `redirect_to` to `url`, as
+  // `IdentityProvider.resolve()` does. Returns what `OnResolve()` returns.
+  bool ResolveWithRedirectTo(const GURL& url) {
+    auto get_params = blink::mojom::RedirectGetParams::New();
+    get_params->url = url;
+    return request_handler_->OnResolve(
+        GURL(kProviderUrlFull), /*account_id=*/std::nullopt,
+        blink::mojom::ResolveTokenParams::NewRedirectTo(
+            blink::mojom::RedirectParams::NewGet(std::move(get_params))));
   }
 
   void CompleteDisconnectRequest() {
@@ -2154,6 +2230,30 @@ class RequestHandlerTest : public RenderViewHostImplTestHarness {
     histogram_tester_.ExpectTotalCount(
         "Blink.FedCm.Timing.ShowAccountsDialogBreakdown.ClientMetadataFetch",
         0);
+  }
+
+  RequestParameters MakeActiveRegisteredProviderParameters() {
+    RequestParameters parameters = kDefaultRequestParameters;
+    parameters.rp_mode = blink::mojom::RpMode::kActive;
+    parameters.identity_providers[0].provider = "";
+    parameters.identity_providers[0].from_idp_registration_api = true;
+    return parameters;
+  }
+
+  void ExpectActiveFlowMultiIdpRejected(const RequestParameters& parameters,
+                                        bool expect_delay) {
+    RunDontWaitForCallback(parameters, kConfigurationMultiIdpValid);
+    if (expect_delay) {
+      EXPECT_FALSE(request_helper_->was_callback_called());
+      WaitForCurrentRequest(/*should_fast_forward=*/true);
+    } else {
+      EXPECT_TRUE(request_helper_->was_callback_called());
+    }
+    CheckExpectations(kConfigurationMultiIdpValid,
+                      kExpectationActiveModeMultiIdpRejected);
+    EXPECT_FALSE(DidFetchAnyEndpoint());
+    EXPECT_FALSE(dialog_controller_state_.did_show_loading_dialog);
+    EXPECT_FALSE(did_show_accounts_dialog());
   }
 
  protected:
@@ -4028,7 +4128,7 @@ TEST_F(RequestHandlerTest, MetricsForOnlyBrowserObservedSignIn) {
 }
 
 // Test that embargo is requested if the
-// IdentityRequestDialogController::ShowAccountsDialog() callback requests it.
+// DialogController::ShowAccountsDialog() callback requests it.
 TEST_F(RequestHandlerTest, RequestEmbargo) {
   RequestExpectations expectations = {
       RequestTokenStatus::kError, FederatedRequestResult::kShouldEmbargo,
@@ -4145,11 +4245,11 @@ class DisableApiWhenDialogShownDialogController : public TestDialogController {
       const std::vector<IdentityRequestAccountPtr>& accounts,
       const std::vector<IdentityRequestAccountPtr>& filtered_accounts,
       blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountSelectionCallback on_selected,
-      IdentityRequestDialogController::LoginToIdPCallback on_add_account,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+      DialogController::AccountSelectionCallback on_selected,
+      DialogController::LoginToIdPCallback on_add_account,
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::AccountsDisplayedCallback accounts_displayed_callback)
+      override {
     // Disable FedCM API
     api_permission_delegate_->permission_override_ = std::make_pair(
         rp_origin_to_disable_, ApiPermissionStatus::BLOCKED_SETTINGS);
@@ -6815,11 +6915,11 @@ class FrameDetachWhenShowAccountsDialogController
       const std::vector<IdentityRequestAccountPtr>& accounts,
       const std::vector<IdentityRequestAccountPtr>& filtered_accounts,
       blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountSelectionCallback on_selected,
-      IdentityRequestDialogController::LoginToIdPCallback on_add_account,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+      DialogController::AccountSelectionCallback on_selected,
+      DialogController::LoginToIdPCallback on_add_account,
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::AccountsDisplayedCallback accounts_displayed_callback)
+      override {
     if (on_show_accounts_dialog_) {
       std::move(on_show_accounts_dialog_).Run();
     }
@@ -6919,13 +7019,11 @@ TEST_F(RequestHandlerDestroyedDuringCloseModalDialogTest,
   base::WeakPtr<TestDialogController> dialog_controller =
       SetDialogControllerThatDestroysHandler(config);
   std::unique_ptr<WebContents> modal(CreateTestWebContents());
-  IdentityRequestDialogController::NativeAppResultCallback
-      native_result_callback;
+  DialogController::NativeAppResultCallback native_result_callback;
   EXPECT_CALL(*dialog_controller, ShowModalDialog)
       .WillOnce(::testing::WithArg<4>(
           [&native_result_callback,
-           &modal](IdentityRequestDialogController::NativeAppResultCallback
-                       callback) {
+           &modal](DialogController::NativeAppResultCallback callback) {
             native_result_callback = std::move(callback);
             return modal.get();
           }));
@@ -6937,10 +7035,8 @@ TEST_F(RequestHandlerDestroyedDuringCloseModalDialogTest,
   // sign-in status.
   EXPECT_CALL(*test_permission_delegate_, SetIdpSigninStatus).Times(0);
   std::move(native_result_callback)
-      .Run(IdentityRequestDialogController::NativeAppResult{
-          IdentityRequestDialogController::NativeAppResult::Type::
-              kLoginFinished,
-          ""});
+      .Run(DialogController::NativeAppResult{
+          DialogController::NativeAppResult::Type::kLoginFinished, ""});
   EXPECT_FALSE(request_handler_);
 }
 
@@ -7026,16 +7122,15 @@ TEST_F(RequestHandlerTest, ContinuationPopupNativeAppToken) {
   // invoking the token_callback with our token.
   std::unique_ptr<WebContents> modal(CreateTestWebContents());
   EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
-      .WillOnce(::testing::WithArg<
-                4>([&modal](
-                       IdentityRequestDialogController::NativeAppResultCallback
-                           native_result_callback) {
-        std::move(native_result_callback)
-            .Run(IdentityRequestDialogController::NativeAppResult{
-                IdentityRequestDialogController::NativeAppResult::Type::kToken,
-                "a-native-token"});
-        return modal.get();
-      }));
+      .WillOnce(::testing::WithArg<4>(
+          [&modal](DialogController::NativeAppResultCallback
+                       native_result_callback) {
+            std::move(native_result_callback)
+                .Run(DialogController::NativeAppResult{
+                    DialogController::NativeAppResult::Type::kToken,
+                    "a-native-token"});
+            return modal.get();
+          }));
 
   RequestExpectations expectations = {
       RequestTokenStatus::kSuccess, FederatedRequestResult::kSuccess,
@@ -7061,12 +7156,11 @@ TEST_F(RequestHandlerTest, LoginPopupNativeAppLoginFinished) {
   std::unique_ptr<WebContents> modal(CreateTestWebContents());
   EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
       .WillOnce(::testing::WithArg<4>(
-          [&modal](IdentityRequestDialogController::NativeAppResultCallback
+          [&modal](DialogController::NativeAppResultCallback
                        native_result_callback) {
             std::move(native_result_callback)
-                .Run(IdentityRequestDialogController::NativeAppResult{
-                    IdentityRequestDialogController::NativeAppResult::Type::
-                        kLoginFinished,
+                .Run(DialogController::NativeAppResult{
+                    DialogController::NativeAppResult::Type::kLoginFinished,
                     ""});
             return modal.get();
           }));
@@ -7094,16 +7188,15 @@ TEST_F(RequestHandlerTest, LoginPopupNativeAppToken) {
 
   std::unique_ptr<WebContents> modal(CreateTestWebContents());
   EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
-      .WillOnce(::testing::WithArg<
-                4>([&modal](
-                       IdentityRequestDialogController::NativeAppResultCallback
-                           native_result_callback) {
-        std::move(native_result_callback)
-            .Run(IdentityRequestDialogController::NativeAppResult{
-                IdentityRequestDialogController::NativeAppResult::Type::kToken,
-                "unexpected-token"});
-        return modal.get();
-      }));
+      .WillOnce(::testing::WithArg<4>(
+          [&modal](DialogController::NativeAppResultCallback
+                       native_result_callback) {
+            std::move(native_result_callback)
+                .Run(DialogController::NativeAppResult{
+                    DialogController::NativeAppResult::Type::kToken,
+                    "unexpected-token"});
+            return modal.get();
+          }));
 
   RequestExpectations expectations = {
       RequestTokenStatus::kError, FederatedRequestResult::kError,
@@ -7133,12 +7226,11 @@ TEST_F(RequestHandlerTest, ContinuationPopupNativeAppLoginFinished) {
   std::unique_ptr<WebContents> modal(CreateTestWebContents());
   EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
       .WillOnce(::testing::WithArg<4>(
-          [&modal](IdentityRequestDialogController::NativeAppResultCallback
+          [&modal](DialogController::NativeAppResultCallback
                        native_result_callback) {
             std::move(native_result_callback)
-                .Run(IdentityRequestDialogController::NativeAppResult{
-                    IdentityRequestDialogController::NativeAppResult::Type::
-                        kLoginFinished,
+                .Run(DialogController::NativeAppResult{
+                    DialogController::NativeAppResult::Type::kLoginFinished,
                     ""});
             return modal.get();
           }));
@@ -7186,6 +7278,43 @@ TEST_F(RequestHandlerTest, FailsLoadingAContinueOnForADifferentOrigin) {
                                      0);
   histogram_tester_.ExpectTotalCount(
       "Blink.FedCm.Timing.ContinueOn.TurnaroundTime", 0);
+}
+
+TEST_F(RequestHandlerTest, FailsLoadingAContinueOnForNonHttpOrHttpsUrl) {
+  constexpr const char* kDisallowedUrls[] = {
+      "filesystem:https://idp.example/temporary/more-permissions.html",
+      "blob:https://idp.example/1234-5678",
+  };
+
+  for (const char* url_str : kDisallowedUrls) {
+    SCOPED_TRACE(url_str);
+    base::HistogramTester histogram_tester;
+    request_helper_ = std::make_unique<RequestCallbackHelper>();
+    SetNetworkRequestManager(std::make_unique<TestIdpNetworkRequestManager>());
+
+    RequestParameters parameters = kDefaultRequestParameters;
+    parameters.identity_providers[0].fields = {"non_default_field"};
+
+    MockConfiguration config = kConfigurationValid;
+    config.continue_on = GURL(url_str);
+
+    auto dialog_controller = std::make_unique<TestDialogController>(config);
+    base::WeakPtr<TestDialogController> weak_dialog_controller =
+        dialog_controller->AsWeakPtr();
+    SetDialogController(std::move(dialog_controller));
+    EXPECT_CALL(*weak_dialog_controller, ShowModalDialog).Times(0);
+
+    RequestExpectations error = {
+        RequestTokenStatus::kError,
+        FederatedRequestResult::kIdTokenInvalidResponse,
+        /*standalone_console_message=*/std::nullopt,
+        /*selected_idp_config_url=*/std::nullopt};
+
+    RunTest(parameters, error, config);
+    histogram_tester.ExpectUniqueSample(
+        "Blink.FedCm.ContinueOn.PopupWindowStatus",
+        ContinueOnPopupStatus::kUrlNotSameOrigin, 1);
+  }
 }
 
 // Test metrics for a request with parameters.
@@ -7346,6 +7475,10 @@ TEST_F(RequestHandlerTest, ActiveFlowShowsLoadingUI) {
 // Test that active flow with multiple IDPs shows loading dialog and accounts
 // dialog.
 TEST_F(RequestHandlerTest, ActiveFlowMultiIdpShowsLoadingAndAccountsUI) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(
+      features::kFedCmActiveModeMultipleIdentityProviders);
+
   RequestParameters parameters = kDefaultMultiIdpRequestParameters;
   parameters.rp_mode = blink::mojom::RpMode::kActive;
 
@@ -7362,6 +7495,10 @@ TEST_F(RequestHandlerTest, ActiveFlowMultiIdpShowsLoadingAndAccountsUI) {
 
 // Test active flow with multiple IDPs requires user activation.
 TEST_F(RequestHandlerTest, ActiveFlowMultiIdpRequiresUserActivation) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(
+      features::kFedCmActiveModeMultipleIdentityProviders);
+
   RequestParameters parameters = kDefaultMultiIdpRequestParameters;
   parameters.rp_mode = blink::mojom::RpMode::kActive;
 
@@ -7406,30 +7543,169 @@ TEST_F(RequestHandlerTest, ActiveFlowMultiIdpLoggedOutIdpIsOffered) {
   EXPECT_FALSE(did_show_idp_signin_status_mismatch_dialog());
 }
 
-// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, a
-// logged-out IDP in active mode with multiple IDPs is not offered in the
-// dialog.
-TEST_F(RequestHandlerTest,
-       ActiveFlowMultiIdpLoggedOutIdpNotOfferedWhenFlagDisabled) {
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, an
+// active-mode request with multiple IDPs is rejected immediately without
+// fetching or showing any UI.
+TEST_F(RequestHandlerTest, ActiveFlowMultiIdpRejectedWhenFlagDisabled) {
   base::test::ScopedFeatureList list;
   list.InitAndDisableFeature(
       features::kFedCmActiveModeMultipleIdentityProviders);
-
-  test_permission_delegate_
-      ->idp_signin_statuses_[OriginFromString(kProviderUrlFull)] = false;
 
   RequestParameters parameters = kDefaultMultiIdpRequestParameters;
   parameters.rp_mode = blink::mojom::RpMode::kActive;
   static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
       ->SimulateUserActivation();
 
-  MockConfiguration config = kConfigurationMultiIdpValid;
-  config.accounts_dialog_action = AccountsDialogAction::kNone;
-  RunDontWaitForCallback(parameters, config);
+  ExpectActiveFlowMultiIdpRejected(parameters, /*expect_delay=*/false);
+}
 
-  EXPECT_EQ(NumFetched(FetchedEndpoint::ACCOUNTS), 1u);
-  EXPECT_EQ(num_show_accounts_dialog(), 1u);
-  EXPECT_THAT(displayed_idps(), ElementsAre("idp2.example"));
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, an
+// active-mode request using a single registered provider ("any") that expands
+// to multiple registered IDPs is rejected after a random delay without fetching
+// or showing UI.
+TEST_F(RequestHandlerTest,
+       ActiveFlowMultiIdpRegisteredProvidersRejectedWhenFlagDisabled) {
+  base::test::ScopedFeatureList list;
+  list.InitWithFeatures(
+      /*enabled_features=*/{features::kFedCmIdPRegistration},
+      /*disabled_features=*/{
+          features::kFedCmActiveModeMultipleIdentityProviders});
+
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  std::vector<GURL> registry = {GURL(kProviderUrlFull),
+                                GURL(kProviderTwoUrlFull)};
+  EXPECT_CALL(*test_permission_delegate_, GetRegisteredIdPs())
+      .WillOnce(Return(registry));
+
+  ExpectActiveFlowMultiIdpRejected(MakeActiveRegisteredProviderParameters(),
+                                   /*expect_delay=*/true);
+}
+
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, an
+// active-mode request combining one explicit provider and one registered
+// provider ("any") is rejected after a random delay when a registered IDP
+// exists.
+TEST_F(RequestHandlerTest,
+       ActiveFlowMultiIdpMixedExplicitAndRegisteredRejectedWithDelay) {
+  base::test::ScopedFeatureList list;
+  list.InitWithFeatures(
+      /*enabled_features=*/{features::kFedCmIdPRegistration},
+      /*disabled_features=*/{
+          features::kFedCmActiveModeMultipleIdentityProviders});
+
+  RequestParameters parameters = kDefaultMultiIdpRequestParameters;
+  parameters.rp_mode = blink::mojom::RpMode::kActive;
+  parameters.identity_providers[1].provider = "";
+  parameters.identity_providers[1].from_idp_registration_api = true;
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  std::vector<GURL> registry = {GURL(kProviderTwoUrlFull)};
+  EXPECT_CALL(*test_permission_delegate_, GetRegisteredIdPs())
+      .WillOnce(Return(registry));
+
+  ExpectActiveFlowMultiIdpRejected(parameters, /*expect_delay=*/true);
+}
+
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, an
+// active-mode request with two explicit providers plus a registered provider
+// ("any") is rejected immediately even when a registered IDP exists, since the
+// explicit providers alone exceed one.
+TEST_F(RequestHandlerTest,
+       ActiveFlowMultiIdpMultipleExplicitWithRegisteredRejectedImmediately) {
+  base::test::ScopedFeatureList list;
+  list.InitWithFeatures(
+      /*enabled_features=*/{features::kFedCmIdPRegistration},
+      /*disabled_features=*/{
+          features::kFedCmActiveModeMultipleIdentityProviders});
+
+  RequestParameters parameters = kDefaultMultiIdpRequestParameters;
+  parameters.rp_mode = blink::mojom::RpMode::kActive;
+  IdentityProviderParameters registered_idp = parameters.identity_providers[0];
+  registered_idp.provider = "";
+  registered_idp.from_idp_registration_api = true;
+  parameters.identity_providers.push_back(registered_idp);
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  std::vector<GURL> registry = {GURL("https://idp3.example/fedcm.json")};
+  EXPECT_CALL(*test_permission_delegate_, GetRegisteredIdPs())
+      .WillOnce(Return(registry));
+
+  ExpectActiveFlowMultiIdpRejected(parameters, /*expect_delay=*/false);
+}
+
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled, an
+// active-mode request with a single registered provider ("any") that expands to
+// one registered IDP still succeeds.
+TEST_F(RequestHandlerTest,
+       ActiveFlowSingleRegisteredProviderAllowedWhenMultiIdpFlagDisabled) {
+  base::test::ScopedFeatureList list;
+  list.InitWithFeatures(
+      /*enabled_features=*/{features::kFedCmIdPRegistration},
+      /*disabled_features=*/{
+          features::kFedCmActiveModeMultipleIdentityProviders});
+
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  std::vector<GURL> registry = {GURL(kProviderUrlFull)};
+  EXPECT_CALL(*test_permission_delegate_, GetRegisteredIdPs())
+      .WillOnce(Return(registry));
+
+  RunTest(MakeActiveRegisteredProviderParameters(), kExpectationSuccess,
+          kConfigurationValid);
+  EXPECT_TRUE(dialog_controller_state_.did_show_loading_dialog);
+  EXPECT_TRUE(did_show_accounts_dialog());
+}
+
+// Test that when kFedCmActiveModeMultipleIdentityProviders is disabled and a
+// passive request is already pending, a colliding active-mode "any" request
+// without user activation returns kErrorTooManyRequests even when multiple IDPs
+// are registered, so the registered-IdP count is not leaked via error type.
+TEST_F(RequestHandlerTest,
+       ActiveFlowMultiIdpRegisteredProvidersCollisionReturnsTooManyRequests) {
+  base::test::ScopedFeatureList list;
+  list.InitWithFeatures(
+      /*enabled_features=*/{features::kFedCmIdPRegistration},
+      /*disabled_features=*/{
+          features::kFedCmActiveModeMultipleIdentityProviders});
+
+  MockConfiguration passive_config = kConfigurationValid;
+  passive_config.accounts_dialog_action = AccountsDialogAction::kNone;
+
+  RunDontWaitForCallback(kDefaultRequestParameters, passive_config);
+  EXPECT_TRUE(did_show_accounts_dialog());
+
+  RequestPageData* page_data = GetPageData(main_test_rfh()->GetPage());
+  RequestHandler* pending_request_handler = page_data->PendingRequestHandler();
+  ASSERT_TRUE(pending_request_handler);
+
+  SetNetworkRequestManager(std::make_unique<TestIdpNetworkRequestManager>());
+
+  std::vector<GURL> registry = {GURL(kProviderUrlFull),
+                                GURL(kProviderTwoUrlFull)};
+  EXPECT_CALL(*test_permission_delegate_, GetRegisteredIdPs())
+      .WillOnce(Return(registry));
+
+  auto active_request_helper = std::make_unique<RequestCallbackHelper>();
+  mojo::Remote<FederatedRequest> active_request_remote;
+  RunDontWaitForCallback(MakeActiveRegisteredProviderParameters(),
+                         kConfigurationMultiIdpValid,
+                         active_request_helper.get(), &active_request_remote);
+
+  RequestExpectations too_many_requests = {
+      RequestTokenStatus::kErrorTooManyRequests,
+      FederatedRequestResult::kTooManyRequests,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+  CheckExpectations(kConfigurationMultiIdpValid, too_many_requests,
+                    active_request_helper.get());
+  EXPECT_FALSE(DidFetchAnyEndpoint());
+  EXPECT_FALSE(request_helper_->was_callback_called());
+  EXPECT_EQ(page_data->PendingRequestHandler(), pending_request_handler);
 }
 
 // Test that in active mode with multiple IDPs, an IDP whose login status was
@@ -8996,6 +9272,126 @@ TEST_F(RequestHandlerTest, ActiveFlowNotAffectEmbargo) {
       main_test_rfh()->GetLastCommittedOrigin()));
 }
 
+// Regression test for crbug.com/587040679: in passive mode on Android,
+// dismissing the active mode sheet (shown to request sign-up permission) by
+// tapping its scrim triggers cooldown and records cancel timing.
+TEST_F(RequestHandlerTest, PassiveFlowTapScrimCausesEmbargo) {
+  base::RunLoop ukm_loop;
+  ukm_recorder()->SetOnAddEntryCallback(FedCmEntry::kEntryName,
+                                        ukm_loop.QuitClosure());
+
+  RequestExpectations expectations = {
+      RequestTokenStatus::kError, FederatedRequestResult::kShouldEmbargo,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+
+  MockConfiguration configuration = kConfigurationValid;
+  configuration.accounts_dialog_action = AccountsDialogAction::kTapScrim;
+
+  RunTest(kDefaultRequestParameters, expectations, configuration);
+
+  ukm_loop.Run();
+
+  EXPECT_TRUE(did_show_accounts_dialog());
+  EXPECT_FALSE(DidFetch(FetchedEndpoint::TOKEN));
+  EXPECT_TRUE(test_api_permission_delegate_->embargoed_origins_.count(
+      main_test_rfh()->GetLastCommittedOrigin()));
+
+  histogram_tester_.ExpectUniqueSample(
+      "Blink.FedCm.CancelReason", static_cast<int>(DismissReason::kTapScrim),
+      1);
+  ExpectUkmValueInEntry("CancelReason", FedCmEntry::kEntryName,
+                        static_cast<int>(DismissReason::kTapScrim));
+  histogram_tester_.ExpectTotalCount("Blink.FedCm.Timing.CancelOnDialog", 1);
+  ExpectUKMPresence("Timing.CancelOnDialog");
+  ExpectStatusMetrics(TokenStatus::kShouldEmbargo);
+}
+
+// Test that tapping the scrim in active mode does not trigger embargo or record
+// cancel timing.
+TEST_F(RequestHandlerTest, ActiveFlowTapScrimDoesNotAffectEmbargo) {
+  base::RunLoop ukm_loop;
+  ukm_recorder()->SetOnAddEntryCallback(FedCmEntry::kEntryName,
+                                        ukm_loop.QuitClosure());
+
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  RequestParameters parameters = kDefaultRequestParameters;
+  parameters.rp_mode = blink::mojom::RpMode::kActive;
+
+  RequestExpectations expectations = {
+      RequestTokenStatus::kError, FederatedRequestResult::kUiDismissedNoEmbargo,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+
+  MockConfiguration configuration = kConfigurationValid;
+  configuration.accounts_dialog_action = AccountsDialogAction::kTapScrim;
+
+  RunTest(parameters, expectations, configuration);
+
+  ukm_loop.Run();
+
+  EXPECT_TRUE(did_show_accounts_dialog());
+  EXPECT_FALSE(DidFetch(FetchedEndpoint::TOKEN));
+  EXPECT_FALSE(test_api_permission_delegate_->embargoed_origins_.count(
+      main_test_rfh()->GetLastCommittedOrigin()));
+
+  histogram_tester_.ExpectUniqueSample(
+      "Blink.FedCm.CancelReason", static_cast<int>(DismissReason::kTapScrim),
+      1);
+  ExpectUkmValueInEntry("CancelReason", FedCmEntry::kEntryName,
+                        static_cast<int>(DismissReason::kTapScrim));
+  histogram_tester_.ExpectTotalCount("Blink.FedCm.Timing.CancelOnDialog", 0);
+  ExpectNoUKMPresence("Timing.CancelOnDialog");
+  ExpectStatusMetrics(TokenStatus::kNotSelectAccount);
+}
+
+// Test that tapping the scrim on the modal opened for a conditional mediation
+// request does not trigger embargo or record cancel timing.
+TEST_F(RequestHandlerTest, ConditionalFlowTapScrimDoesNotAffectEmbargo) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmAutofill);
+
+  base::RunLoop ukm_loop;
+  ukm_recorder()->SetOnAddEntryCallback(FedCmEntry::kEntryName,
+                                        ukm_loop.QuitClosure());
+
+  MockConfiguration configuration = kConfigurationValid;
+  configuration.mediation_requirement = MediationRequirement::kConditional;
+  configuration.accounts_dialog_action = AccountsDialogAction::kTapScrim;
+
+  RunDontWaitForCallback(kDefaultRequestParameters, configuration);
+  request_handler_->NotifyAutofillSuggestionAccepted(
+      GURL(kProviderUrlFull), kAccountId, /*show_modal=*/true,
+      base::DoNothing());
+  WaitForCurrentRequest();
+
+  RequestExpectations expectations = {
+      RequestTokenStatus::kError, FederatedRequestResult::kUiDismissedNoEmbargo,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+  CheckExpectations(configuration, expectations);
+
+  ukm_loop.Run();
+
+  EXPECT_TRUE(dialog_controller_state_.did_show_loading_dialog);
+  EXPECT_TRUE(did_show_accounts_dialog());
+  EXPECT_FALSE(DidFetch(FetchedEndpoint::TOKEN));
+  EXPECT_FALSE(test_api_permission_delegate_->embargoed_origins_.count(
+      main_test_rfh()->GetLastCommittedOrigin()));
+
+  histogram_tester_.ExpectUniqueSample(
+      "Blink.FedCm.CancelReason", static_cast<int>(DismissReason::kTapScrim),
+      1);
+  ExpectUkmValueInEntry("CancelReason", FedCmEntry::kEntryName,
+                        static_cast<int>(DismissReason::kTapScrim));
+  histogram_tester_.ExpectTotalCount("Blink.FedCm.Timing.CancelOnDialog", 0);
+  ExpectNoUKMPresence("Timing.CancelOnDialog");
+  ExpectStatusMetrics(TokenStatus::kNotSelectAccount,
+                      MediationRequirement::kConditional);
+}
+
 // Test ambient UI is NOT exempt from the cooldown embargo.
 // Because the ambient UI is still not entirely complete (e.g. it can't handle
 // multiple accounts, mismatch UIs, etc), we respect the cooldown embargo.
@@ -9241,11 +9637,11 @@ class TestDialogControllerWithImmediateDismiss : public TestDialogController {
       const std::vector<IdentityRequestAccountPtr>& accounts,
       const std::vector<IdentityRequestAccountPtr>& filtered_accounts,
       blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountSelectionCallback on_selected,
-      IdentityRequestDialogController::LoginToIdPCallback on_add_account,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+      DialogController::AccountSelectionCallback on_selected,
+      DialogController::LoginToIdPCallback on_add_account,
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::AccountsDisplayedCallback accounts_displayed_callback)
+      override {
     std::move(dismiss_callback).Run(DismissReason::kOther);
     return false;
   }
@@ -9258,9 +9654,9 @@ class TestDialogControllerWithImmediateDismiss : public TestDialogController {
       const IdentityProviderMetadata& idp_metadata,
       const std::vector<scoped_refptr<IdentityRequestAccount>>&
           filtered_accounts,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::LoginToIdPCallback
-          identity_registry_callback) override {
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::LoginToIdPCallback identity_registry_callback)
+      override {
     std::move(dismiss_callback).Run(DismissReason::kOther);
     return false;
   }
@@ -9809,13 +10205,12 @@ TEST_F(RequestHandlerTest, CancelReasonMetrics) {
   RunTest(kDefaultRequestParameters, expectations, config);
 
   histogram_tester_.ExpectUniqueSample(
-      "Blink.FedCm.CancelReason",
-      IdentityRequestDialogController::DismissReason::kCloseButton, 1);
+      "Blink.FedCm.CancelReason", DialogController::DismissReason::kCloseButton,
+      1);
   ExpectUkmValueInEntry(
       "CancelReason", FedCmEntry::kEntryName,
-      static_cast<std::underlying_type_t<
-          IdentityRequestDialogController::DismissReason>>(
-          IdentityRequestDialogController::DismissReason::kCloseButton));
+      static_cast<std::underlying_type_t<DialogController::DismissReason>>(
+          DialogController::DismissReason::kCloseButton));
 }
 
 // Tests that the request is successful when the segmentation platform
@@ -10058,11 +10453,11 @@ class TestDialogControllerWithIdentityCredentialSource
       const std::vector<IdentityRequestAccountPtr>& accounts,
       const std::vector<IdentityRequestAccountPtr>& filtered_accounts,
       blink::mojom::RpMode rp_mode,
-      IdentityRequestDialogController::AccountSelectionCallback on_selected,
-      IdentityRequestDialogController::LoginToIdPCallback on_add_account,
-      IdentityRequestDialogController::DismissCallback dismiss_callback,
-      IdentityRequestDialogController::AccountsDisplayedCallback
-          accounts_displayed_callback) override {
+      DialogController::AccountSelectionCallback on_selected,
+      DialogController::LoginToIdPCallback on_add_account,
+      DialogController::DismissCallback dismiss_callback,
+      DialogController::AccountsDisplayedCallback accounts_displayed_callback)
+      override {
     state_->all_accounts_for_display = accounts;
     IdentityCredentialSource* source =
         IdentityCredentialSource::FromPage(web_contents_->GetPrimaryPage());
@@ -10415,21 +10810,7 @@ TEST_F(RequestHandlerTest, DestroyedDuringRedirectToNavigation) {
 // Same as above, but `RedirectTo()` is called because the continuation pop-up
 // resolved with a redirect.
 TEST_F(RequestHandlerTest, DestroyedDuringRedirectToNavigationFromResolve) {
-  MockConfiguration config = kConfigurationValid;
-  config.continue_on = GURL(kProviderUrlFull).Resolve("/more-permissions.php");
-
-  RequestService::GetOrCreateForCurrentDocument(main_test_rfh())
-      ->SetForceAllowRedirectToForTesting(true);
-
-  auto dialog_controller = std::make_unique<TestDialogController>(config);
-  base::WeakPtr<TestDialogController> weak_dialog_controller =
-      dialog_controller->AsWeakPtr();
-  SetDialogController(std::move(dialog_controller));
-  std::unique_ptr<WebContents> modal(CreateTestWebContents());
-  EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
-      .WillOnce(Return(modal.get()));
-
-  RunDontWaitForCallback(kDefaultRequestParameters, config);
+  std::unique_ptr<WebContents> popup = RunUntilContinuationPopup();
   ASSERT_TRUE(request_handler_);
   ASSERT_EQ(request_handler_->GetDialogType(),
             RequestHandler::DialogType::kContinueOnPopup);
@@ -10441,16 +10822,68 @@ TEST_F(RequestHandlerTest, DestroyedDuringRedirectToNavigationFromResolve) {
             ->DestroyActiveRequestHandlerForTesting();
       });
 
-  auto get_params = blink::mojom::RedirectGetParams::New();
-  get_params->url = GURL("https://rp.example/redirect");
-  EXPECT_TRUE(request_handler_->OnResolve(
-      GURL(kProviderUrlFull), /*account_id=*/std::nullopt,
-      blink::mojom::ResolveTokenParams::NewRedirectTo(
-          blink::mojom::RedirectParams::NewGet(std::move(get_params)))));
+  EXPECT_TRUE(ResolveWithRedirectTo(GURL("https://rp.example/redirect")));
   EXPECT_FALSE(request_handler_);
   histogram_tester_.ExpectBucketCount(
       "Blink.FedCm.Status.RequestIdToken",
       static_cast<int>(RequestIdTokenStatus::kSuccessUsingRedirectTo), 0);
+}
+
+// Tests that the navigation to the URL that the token response redirects to
+// has the IdP's origin as its initiator origin, since the IdP chose the URL,
+// and the RP's frame as its initiator frame, so that the RP's policies still
+// apply. Regression test for crbug.com/590984668.
+TEST_F(RequestHandlerTest, RedirectToFromTokenResponseUsesIdpOriginAndRpFrame) {
+  MockConfiguration config = kConfigurationValid;
+  config.redirect_to = GURL("https://rp.example/redirect");
+
+  RequestService::GetOrCreateForCurrentDocument(main_test_rfh())
+      ->SetForceAllowRedirectToForTesting(true);
+
+  const blink::LocalFrameToken rp_frame_token =
+      main_test_rfh()->GetFrameToken();
+  std::optional<url::Origin> initiator_origin;
+  std::optional<blink::LocalFrameToken> initiator_frame_token;
+  NiceMock<MockWebContentsObserver> observer(web_contents());
+  EXPECT_CALL(observer, DidStartNavigation)
+      .WillOnce([&](NavigationHandle* handle) {
+        initiator_origin = handle->GetInitiatorOrigin();
+        initiator_frame_token = handle->GetInitiatorFrameToken();
+      });
+
+  RunDontWaitForCallback(kDefaultRequestParameters, config);
+  WaitForCurrentRequest();
+
+  EXPECT_THAT(initiator_origin,
+              Optional(url::Origin::Create(GURL(kProviderUrlFull))));
+  EXPECT_THAT(initiator_frame_token, Optional(rp_frame_token));
+}
+
+// Same as above, but for the URL that the continuation pop-up redirects to with
+// `IdentityProvider.resolve()`.
+TEST_F(RequestHandlerTest, RedirectToFromResolveUsesIdpOriginAndRpFrame) {
+  std::unique_ptr<WebContents> popup = RunUntilContinuationPopup();
+  ASSERT_TRUE(request_handler_);
+  ASSERT_EQ(request_handler_->GetDialogType(),
+            RequestHandler::DialogType::kContinueOnPopup);
+
+  const blink::LocalFrameToken rp_frame_token =
+      main_test_rfh()->GetFrameToken();
+  std::optional<url::Origin> initiator_origin;
+  std::optional<blink::LocalFrameToken> initiator_frame_token;
+  NiceMock<MockWebContentsObserver> observer(web_contents());
+  EXPECT_CALL(observer, DidStartNavigation)
+      .WillOnce([&](NavigationHandle* handle) {
+        initiator_origin = handle->GetInitiatorOrigin();
+        initiator_frame_token = handle->GetInitiatorFrameToken();
+      });
+
+  EXPECT_TRUE(ResolveWithRedirectTo(GURL("https://rp.example/redirect")));
+  WaitForCurrentRequest();
+
+  EXPECT_THAT(initiator_origin,
+              Optional(url::Origin::Create(GURL(kProviderUrlFull))));
+  EXPECT_THAT(initiator_frame_token, Optional(rp_frame_token));
 }
 
 TEST_F(RequestHandlerTest, DisconnectViaFederatedRequestService) {
@@ -10689,10 +11122,10 @@ class TestContentBrowserClientForDialogReset : public ContentBrowserClient {
   TestContentBrowserClientForDialogReset() = default;
   ~TestContentBrowserClientForDialogReset() override = default;
 
-  std::unique_ptr<IdentityRequestDialogController>
-  CreateIdentityRequestDialogController(WebContents* web_contents) override {
+  std::unique_ptr<DialogController> CreateIdentityRequestDialogController(
+      WebContents* web_contents) override {
     create_count_++;
-    return std::make_unique<MockIdentityRequestDialogController>();
+    return std::make_unique<MockDialogController>();
   }
 
   int create_count() const { return create_count_; }
@@ -10997,5 +11430,277 @@ TEST_F(RequestHandlerTest, NativeAppUiCrossSiteErrorUrl) {
   RunTest(parameters, expectations, config);
   EXPECT_TRUE(dialog_controller_state_.did_show_native_app_ui);
 }
+
+TEST_F(RequestHandlerTest, NativeAppUiNonHttpOrHttpsErrorUrl) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmNativeIdPs);
+
+  MockConfiguration config = kConfigurationValid;
+  config.idp_info[kProviderUrlFull].accounts_response.parse_status =
+      ParseStatus::kUseNativeUiDelegation;
+  config.native_app_ui_action = NativeAppUiAction::kErrorWithNonHttpUrl;
+
+  RequestParameters parameters = kDefaultRequestParameters;
+  parameters.rp_mode = blink::mojom::RpMode::kActive;
+
+  static_cast<TestRenderFrameHost*>(web_contents()->GetPrimaryMainFrame())
+      ->SimulateUserActivation();
+
+  RequestExpectations expectations = {
+      RequestTokenStatus::kError,
+      FederatedRequestResult::kIdTokenIdpErrorResponse,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+
+  RunTest(parameters, expectations, config);
+  EXPECT_TRUE(dialog_controller_state_.did_show_native_app_ui);
+  ASSERT_TRUE(request_helper_->error());
+  EXPECT_EQ("access_denied", request_helper_->error()->code);
+  EXPECT_EQ(GURL(), request_helper_->error()->url);
+}
+
+class ContinuationPopupNativeAppErrorTest : public RequestHandlerTest {
+ protected:
+  void RunNativeErrorTest(
+      const GURL& raw_error_url,
+      FederatedRequestResult expected_result =
+          FederatedRequestResult::kIdTokenIdpErrorResponse) {
+    RequestParameters parameters = kDefaultRequestParameters;
+
+    MockConfiguration config = kConfigurationValid;
+    config.continue_on =
+        GURL(kProviderUrlFull).Resolve("/more-permissions.php");
+
+    auto dialog_controller = std::make_unique<TestDialogController>(config);
+    base::WeakPtr<TestDialogController> weak_dialog_controller =
+        dialog_controller->AsWeakPtr();
+    SetDialogController(std::move(dialog_controller));
+
+    std::unique_ptr<WebContents> modal(CreateTestWebContents());
+    EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
+        .WillOnce(::testing::WithArg<4>(
+            [&modal, &raw_error_url](DialogController::NativeAppResultCallback
+                                         native_result_callback) {
+              std::move(native_result_callback)
+                  .Run(DialogController::NativeAppResult{
+                      DialogController::NativeAppResult::Type::kError,
+                      /*token=*/"",
+                      IdentityCredentialTokenError{"invalid_request",
+                                                   raw_error_url}});
+              return modal.get();
+            }));
+
+    RequestExpectations expectations = {
+        RequestTokenStatus::kError, expected_result,
+        /*standalone_console_message=*/std::nullopt,
+        /*selected_idp_config_url=*/std::nullopt};
+
+    RunTest(parameters, expectations, config);
+  }
+};
+
+TEST_F(ContinuationPopupNativeAppErrorTest, NonHttpOrHttpsUrlRejected) {
+  RunNativeErrorTest(
+      GURL("filesystem:https://idp.example/temporary/details.html"));
+  ASSERT_TRUE(request_helper_->error());
+  EXPECT_EQ("invalid_request", request_helper_->error()->code);
+  EXPECT_EQ(GURL(), request_helper_->error()->url);
+}
+
+TEST_F(ContinuationPopupNativeAppErrorTest, CrossSiteHttpsUrlRejected) {
+  RunNativeErrorTest(GURL("https://cross-site.example/details.html"),
+                     FederatedRequestResult::kIdTokenCrossSiteIdpErrorResponse);
+  ASSERT_TRUE(request_helper_->error());
+  EXPECT_EQ("invalid_request", request_helper_->error()->code);
+  EXPECT_EQ(GURL(), request_helper_->error()->url);
+}
+
+TEST_F(ContinuationPopupNativeAppErrorTest, InvalidRelativeUrlDiscarded) {
+  RunNativeErrorTest(GURL("/details.html"));
+  ASSERT_TRUE(request_helper_->error());
+  EXPECT_EQ("invalid_request", request_helper_->error()->code);
+  EXPECT_EQ(GURL(), request_helper_->error()->url);
+}
+
+TEST_F(ContinuationPopupNativeAppErrorTest, ValidHttpsUrlPreserved) {
+  const GURL valid_https_url("https://idp.example/details.html");
+  RunNativeErrorTest(valid_https_url);
+  ASSERT_TRUE(request_helper_->error());
+  EXPECT_EQ("invalid_request", request_helper_->error()->code);
+  EXPECT_EQ(valid_https_url, request_helper_->error()->url);
+}
+
+TEST_F(RequestHandlerTest, ShowModalDialogRejectsNonHttpOrHttpsUrl) {
+  MockConfiguration configuration = kConfigurationValid;
+  configuration.token_error = TokenError(
+      /*code=*/"invalid_request",
+      GURL("filesystem:https://idp.example/temporary/details.html"));
+  configuration.error_dialog_action = ErrorDialogAction::kMoreDetails;
+
+  auto dialog_controller =
+      std::make_unique<TestDialogController>(configuration);
+  base::WeakPtr<TestDialogController> weak_dialog_controller =
+      dialog_controller->AsWeakPtr();
+  SetDialogController(std::move(dialog_controller));
+  EXPECT_CALL(*weak_dialog_controller, ShowModalDialog).Times(0);
+
+  RequestExpectations expectations = {
+      RequestTokenStatus::kError, FederatedRequestResult::kError,
+      /*standalone_console_message=*/std::nullopt,
+      /*selected_idp_config_url=*/std::nullopt};
+  RunTest(kDefaultRequestParameters, expectations, configuration);
+  EXPECT_TRUE(dialog_controller_state_.did_show_error_dialog);
+}
+
+#if BUILDFLAG(IS_ANDROID)
+// On Android, the continuation pop-up is a Custom Tab, so `ShowModalDialog()`
+// can't return its WebContents. The first time the pop-up calls into FedCM,
+// `GetRpWebContents()` associates it with its opener, which runs the
+// `on_shown_async` callback of the request that opened it. These tests do that
+// in the pop-up's mock `GetRpWebContents()`.
+class RequestHandlerAndroidPopupTest : public RequestHandlerTest {
+ protected:
+  void StartContinuationPopup() {
+    MockConfiguration config = kConfigurationValid;
+    config.continue_on =
+        GURL(kProviderUrlFull).Resolve("/more-permissions.php");
+
+    auto dialog_controller = std::make_unique<TestDialogController>(config);
+    base::WeakPtr<TestDialogController> weak_dialog_controller =
+        dialog_controller->AsWeakPtr();
+    SetDialogController(std::move(dialog_controller));
+    EXPECT_CALL(*weak_dialog_controller, ShowModalDialog)
+        .WillOnce(::testing::WithArg<3>(
+            [this](DialogController::ShownModalAsyncCallback callback)
+                -> WebContents* {
+              on_shown_async_ = std::move(callback);
+              return nullptr;
+            }));
+
+    RunDontWaitForCallback(kDefaultRequestParameters, config);
+    ASSERT_FALSE(request_helper_->was_callback_called());
+    ASSERT_TRUE(on_shown_async_);
+  }
+
+  RequestService* SetUpPopupService(
+      WebContents* popup,
+      mojo::Remote<FederatedRequestService>& popup_remote) {
+    static_cast<TestWebContents*>(popup)->NavigateAndCommit(
+        GURL(kIdpUrl), ui::PAGE_TRANSITION_LINK);
+    RequestService* popup_service =
+        RequestService::GetOrCreateForCurrentDocument(
+            popup->GetPrimaryMainFrame());
+    auto popup_dialog_controller =
+        std::make_unique<NiceMock<MockDialogController>>();
+    EXPECT_CALL(*popup_dialog_controller, GetRpWebContents())
+        .WillOnce([this, popup]() {
+          std::move(on_shown_async_).Run(popup);
+          return web_contents();
+        })
+        .WillRepeatedly(Return(web_contents()));
+    popup_service->SetDialogControllerForTests(
+        std::move(popup_dialog_controller));
+    popup_service->BindFederatedRequestService(
+        popup_remote.BindNewPipeAndPassReceiver());
+    return popup_service;
+  }
+
+  // The `on_shown_async` callback that the request passed to
+  // `ShowModalDialog()` when it opened the pop-up.
+  DialogController::ShownModalAsyncCallback on_shown_async_;
+};
+
+TEST_F(RequestHandlerAndroidPopupTest,
+       SetupIdentityRegistryFromPopupRejectsDifferentBrowserContext) {
+  StartContinuationPopup();
+
+  TestBrowserContext other_browser_context;
+  other_browser_context.set_is_off_the_record(true);
+  std::unique_ptr<WebContents> popup = WebContentsTester::CreateTestWebContents(
+      &other_browser_context, /*instance=*/nullptr);
+  mojo::Remote<FederatedRequestService> popup_remote;
+  RequestService* popup_service = SetUpPopupService(popup.get(), popup_remote);
+
+  auto params = blink::mojom::ResolveTokenParams::NewToken(
+      base::Value("cross-context-token"));
+  base::RunLoop run_loop;
+  popup_remote->ResolveTokenRequest(
+      /*account_id=*/std::nullopt, std::move(params),
+      base::BindLambdaForTesting([&](bool success) {
+        EXPECT_FALSE(success);
+        run_loop.Quit();
+      }));
+  run_loop.Run();
+
+  EXPECT_EQ(nullptr, IdentityRegistry::FromWebContents(popup.get()));
+  EXPECT_FALSE(request_helper_->was_callback_called());
+
+  popup_service->CloseModalDialogView();
+  EXPECT_EQ(nullptr, IdentityRegistry::FromWebContents(popup.get()));
+  EXPECT_FALSE(request_helper_->was_callback_called());
+}
+
+TEST_F(RequestHandlerAndroidPopupTest,
+       SetupIdentityRegistryFromPopupAllowsSameBrowserContext) {
+  StartContinuationPopup();
+
+  std::unique_ptr<WebContents> popup(CreateTestWebContents());
+  mojo::Remote<FederatedRequestService> popup_remote;
+  SetUpPopupService(popup.get(), popup_remote);
+
+  auto params = blink::mojom::ResolveTokenParams::NewToken(
+      base::Value("same-context-token"));
+  base::RunLoop run_loop;
+  popup_remote->ResolveTokenRequest(
+      /*account_id=*/std::nullopt, std::move(params),
+      base::BindLambdaForTesting([&](bool success) {
+        EXPECT_TRUE(success);
+        run_loop.Quit();
+      }));
+  run_loop.Run();
+
+  EXPECT_NE(nullptr, IdentityRegistry::FromWebContents(popup.get()));
+  WaitForCurrentRequest(/*should_fast_forward=*/false);
+  EXPECT_EQ(RequestTokenStatus::kSuccess, request_helper_->status());
+  ASSERT_TRUE(request_helper_->token().has_value());
+  EXPECT_EQ(base::Value("same-context-token"), *request_helper_->token());
+}
+
+// Tests that once the request that opened the continuation pop-up has ended,
+// the pop-up can't resolve another request in the same page.
+TEST_F(RequestHandlerAndroidPopupTest,
+       PopupDoesNotResolveAnotherRequestAfterItsRequestEnds) {
+  StartContinuationPopup();
+  ResetAndDeleteRequest();
+
+  // Another request in the same page reaches the continuation step too.
+  MockConfiguration config = kConfigurationValid;
+  config.continue_on = GURL(kProviderUrlFull).Resolve("/more-permissions.php");
+  SetNetworkRequestManager(std::make_unique<TestIdpNetworkRequestManager>());
+  EXPECT_CALL(*active_mock_dialog_controller_, ShowModalDialog)
+      .WillOnce(Return(nullptr));
+  auto other_request_helper = std::make_unique<RequestCallbackHelper>();
+  mojo::Remote<FederatedRequest> other_request_remote;
+  RunDontWaitForCallback(kDefaultRequestParameters, config,
+                         other_request_helper.get(), &other_request_remote);
+  ASSERT_TRUE(request_handler_);
+
+  std::unique_ptr<WebContents> popup = CreateTestWebContents();
+  mojo::Remote<FederatedRequestService> popup_remote;
+  SetUpPopupService(popup.get(), popup_remote);
+  base::test::TestFuture<bool> accepted;
+  popup_remote->ResolveTokenRequest(
+      /*account_id=*/std::nullopt,
+      blink::mojom::ResolveTokenParams::NewToken(base::Value("token")),
+      accepted.GetCallback());
+  EXPECT_FALSE(accepted.Get());
+  EXPECT_TRUE(request_handler_);
+  EXPECT_FALSE(other_request_helper->was_callback_called());
+
+  ResetAndDeleteRequest();
+  other_request_helper->WaitForCallback();
+  EXPECT_NE(RequestTokenStatus::kSuccess, other_request_helper->status());
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace content::webid

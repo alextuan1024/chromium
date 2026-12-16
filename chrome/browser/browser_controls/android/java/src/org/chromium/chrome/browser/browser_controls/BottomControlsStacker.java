@@ -482,8 +482,11 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
         }
 
         mBrowserControlsSizer.setBottomControlsAdditionalHeight(additionalHeight);
-        offsetTagsInfo.mBottomControlsConstraints =
-                new OffsetTagConstraints(0, 0, 0, totalHeight + additionalHeight);
+        // With CIB the browser moves the controls, so they don't need OffsetTag constraints.
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) {
+            offsetTagsInfo.mBottomControlsConstraints =
+                    new OffsetTagConstraints(0, 0, 0, totalHeight + additionalHeight);
+        }
 
         if (shouldUpdateOffsets) {
             repositionLayers(
@@ -542,9 +545,19 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
         // is the browser-driven scroll-off offset rather than a height transition, so layers use
         // their resting offsets (consumers such as BottomControlsMediator add the browser offset
         // themselves).
-        boolean isOverriddenAtRest = !isAnimating && mBrowserControlsSizer.offsetOverridden();
+        //
+        // When the browser positions the controls (Controls-in-Browser), the offsets are always
+        // overridden, and the browser moves the controls by scrolling them through `bottomOffset`.
+        // Always apply it to the layers here, so that layers that don't scroll off
+        // (NEVER_SCROLL_OFF) stay in place and each layer only needs to apply its own yOffset.
+        boolean browserPositionsControls = BrowserControlsUtils.isBrowserPositioningControls();
+        boolean isOverriddenAtRest =
+                !browserPositionsControls
+                        && !isAnimating
+                        && mBrowserControlsSizer.offsetOverridden();
         boolean useRestingOffsets =
-                isOverriddenAtRest || (!isAnimating && !offsetsAppliedByBrowser);
+                !browserPositionsControls
+                        && (isOverriddenAtRest || (!isAnimating && !offsetsAppliedByBrowser));
 
         // STEP 1: Calculate the height for each layer. Given we have limited number of layers,
         // looping through layers shouldn't be too costly.
@@ -635,7 +648,13 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
         // composited views present.)
         //
         // When isOverriddenAtRest, `bottomOffset` is a scroll-off offset, not a height delta.
-        if ((isAnimating || animated) && bottomOffset != 0 && !isOverriddenAtRest) {
+        //
+        // When CIB is enabled, `animated` is also true while scrolling, and scrolling the controls
+        // off looks like a height increase to this clamp, which would pin the layers in place. Only
+        // clamp during real height animations.
+        boolean clampForHeightAnimation =
+                isAnimating || (animated && !BrowserControlsUtils.isBrowserPositioningControls());
+        if (clampForHeightAnimation && bottomOffset != 0 && !isOverriddenAtRest) {
             // When bottomOffset is negative, the browser controls is going through a height
             // reduction.
             //
@@ -878,7 +897,12 @@ public class BottomControlsStacker implements BrowserControlsStateProvider.Obser
                 continue;
             }
             mLayerVisibilities.put(type, isLayerVisible);
-            if (isLayerVisible) ++mNumberOfVisibleLayers;
+            if (isLayerVisible) {
+                ++mNumberOfVisibleLayers;
+                if (ChromeFeatureList.sBottomControlsJankImprovement.isEnabled()) {
+                    mDispatchedHiddenYOffsets.delete(type);
+                }
+            }
         }
     }
 

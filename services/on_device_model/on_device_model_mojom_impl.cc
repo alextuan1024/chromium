@@ -6,8 +6,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
@@ -22,6 +27,7 @@
 #include "services/on_device_model/backend.h"
 #include "services/on_device_model/public/cpp/features.h"
 #include "services/on_device_model/public/cpp/service_client.h"
+#include "services/on_device_model/public/cpp/tool_validation.h"
 
 namespace on_device_model {
 
@@ -36,6 +42,24 @@ const base::FeatureParam<base::TimeDelta> kModelIdleTimeout{
 
 constexpr base::TimeDelta kAsrIdleTimerUpdateInterval = base::Seconds(10);
 
+// Validates all tool declarations within `input` against `validator`.
+std::optional<std::string> ValidateInputToolDeclarations(
+    const mojom::Input& input,
+    ToolDeclarationValidator& validator) {
+  for (const mojom::InputPiecePtr& piece : input.pieces) {
+    if (!piece->is_tool_declaration()) {
+      continue;
+    }
+    const mojom::ToolDeclaration& decl = *piece->get_tool_declaration();
+    if (auto result =
+            validator.Add(decl.name, decl.description, decl.input_schema);
+        !result.has_value()) {
+      return std::move(result).error();
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 class AsrStreamWrapper;
@@ -45,7 +69,8 @@ class SessionWrapper final : public mojom::Session {
   SessionWrapper(base::WeakPtr<OnDeviceModelMojomImpl> model,
                  mojo::PendingReceiver<mojom::Session> receiver,
                  std::unique_ptr<BackendSession> session,
-                 mojom::Priority priority);
+                 mojom::Priority priority,
+                 ToolDeclarationValidator tool_validator);
   ~SessionWrapper() override;
 
   void UpdateIdleTimer() {
@@ -66,6 +91,8 @@ class SessionWrapper final : public mojom::Session {
   void GetSizeInTokens(mojom::InputPtr input,
                        GetSizeInTokensCallback callback) override;
   void Score(const std::string& text, ScoreCallback callback) override;
+  void ScoreTokens(const std::vector<std::string>& texts,
+                   ScoreTokensCallback callback) override;
   void GetProbabilitiesBlocking(
       const std::string& text,
       GetProbabilitiesBlockingCallback callback) override;
@@ -117,6 +144,13 @@ class SessionWrapper final : public mojom::Session {
     session_->Score(text, std::move(callback).Then(std::move(on_complete)));
   }
 
+  void ScoreTokensInternal(std::vector<std::string> texts,
+                           ScoreTokensCallback callback,
+                           base::OnceClosure on_complete) {
+    session_->ScoreTokens(std::move(texts),
+                          std::move(callback).Then(std::move(on_complete)));
+  }
+
   void GetProbabilitiesBlockingInternal(
       const std::string& text,
       GetProbabilitiesBlockingCallback callback,
@@ -131,17 +165,20 @@ class SessionWrapper final : public mojom::Session {
     std::move(on_complete).Run();
   }
 
-  void CloneInternal(mojo::PendingReceiver<mojom::Session> session);
+  void CloneInternal(mojo::PendingReceiver<mojom::Session> session,
+                     ToolDeclarationValidator tool_validator);
   void AsrStreamInternal(
       mojom::AsrStreamOptionsPtr options,
       mojo::PendingReceiver<mojom::AsrStreamInput> stream,
       mojo::PendingRemote<mojom::AsrStreamResponder> response,
       base::OnceClosure on_complete);
+  void RejectBadMessage(std::string_view message);
 
   base::WeakPtr<OnDeviceModelMojomImpl> model_;
   mojo::Receiver<mojom::Session> receiver_;
   std::unique_ptr<BackendSession> session_;
   mojom::Priority priority_;
+  ToolDeclarationValidator tool_validator_;
   std::unique_ptr<AsrStreamWrapper> asr_session_;
   base::WeakPtrFactory<SessionWrapper> weak_ptr_factory_{this};
 };
@@ -190,20 +227,43 @@ class AsrStreamWrapper final : public mojom::AsrStreamInput {
 SessionWrapper::SessionWrapper(base::WeakPtr<OnDeviceModelMojomImpl> model,
                                mojo::PendingReceiver<mojom::Session> receiver,
                                std::unique_ptr<BackendSession> session,
-                               mojom::Priority priority)
+                               mojom::Priority priority,
+                               ToolDeclarationValidator tool_validator)
     : model_(model),
       receiver_(this, std::move(receiver)),
       session_(std::move(session)),
-      priority_(priority) {}
+      priority_(priority),
+      tool_validator_(std::move(tool_validator)) {}
 
-SessionWrapper::~SessionWrapper() = default;
+SessionWrapper::~SessionWrapper() {
+  // Close `receiver_` before tearing down `session_` so any in-flight Mojo
+  // response callbacks owned by `session_` see a closed binding on destruction.
+  receiver_.reset();
+}
 
 void SessionWrapper::OnAsrStreamDisconnected() {
+  UpdateIdleTimer();
+  session_->AsrEndStream();
   asr_session_.reset();
+}
+
+void SessionWrapper::RejectBadMessage(std::string_view message) {
+  receiver_.ReportBadMessage(message);
+  if (model_) {
+    // `ReportBadMessage()` closes `receiver_` without running its disconnect
+    // handler; remove `this` immediately so its backend resources and any
+    // queued tasks are released. Note this deletes `this`.
+    model_->RemoveSession(this);
+  }
 }
 
 void SessionWrapper::Append(mojom::AppendOptionsPtr options,
                             mojo::PendingRemote<mojom::ContextClient> client) {
+  if (std::optional<std::string> error =
+          ValidateInputToolDeclarations(*options->input, tool_validator_)) {
+    RejectBadMessage(base::StrCat({"Append(): ", *error}));
+    return;
+  }
   if (!model_) {
     return;
   }
@@ -235,6 +295,15 @@ void SessionWrapper::Generate(
 
 void SessionWrapper::GetSizeInTokens(mojom::InputPtr input,
                                      GetSizeInTokensCallback callback) {
+  // `GetSizeInTokens()` does not mutate session state, so validate with a
+  // throwaway per-call validator (allowing callers to measure tool declarations
+  // before passing the same declarations to `Append()`).
+  ToolDeclarationValidator validator;
+  if (std::optional<std::string> error =
+          ValidateInputToolDeclarations(*input, validator)) {
+    RejectBadMessage(base::StrCat({"GetSizeInTokens(): ", *error}));
+    return;
+  }
   if (!model_) {
     return;
   }
@@ -260,6 +329,36 @@ void SessionWrapper::Score(const std::string& text, ScoreCallback callback) {
       weak_ptr_factory_.GetWeakPtr());
 }
 
+void SessionWrapper::ScoreTokens(const std::vector<std::string>& texts,
+                                 ScoreTokensCallback callback) {
+  if (texts.empty() || texts.size() > mojom::kMaxScoreTokensBatchSize) {
+    RejectBadMessage("ScoreTokens() batch size out of range");
+    return;
+  }
+  size_t total_bytes = 0;
+  for (const std::string& text : texts) {
+    if (text.empty()) {
+      RejectBadMessage("ScoreTokens() text must not be empty");
+      return;
+    }
+    if (text.size() > mojom::kMaxScoreTokensTotalBytes - total_bytes) {
+      RejectBadMessage("ScoreTokens() total byte size exceeded");
+      return;
+    }
+    total_bytes += text.size();
+  }
+  if (!model_) {
+    std::move(callback).Run(std::nullopt);
+    return;
+  }
+
+  model_->AddAndRunPendingTask(
+      base::BindOnce(&SessionWrapper::ScoreTokensInternal,
+                     weak_ptr_factory_.GetWeakPtr(), texts,
+                     std::move(callback)),
+      weak_ptr_factory_.GetWeakPtr());
+}
+
 void SessionWrapper::GetProbabilitiesBlocking(
     const std::string& text,
     GetProbabilitiesBlockingCallback callback) {
@@ -279,10 +378,13 @@ void SessionWrapper::Clone(mojo::PendingReceiver<mojom::Session> session) {
     return;
   }
 
+  // Snapshot `tool_validator_` synchronously so the clone inherits tool
+  // declarations from preceding queued `Append()` calls, but not from any
+  // `Append()` received after `Clone()`.
   model_->AddAndRunPendingTask(
-      base::IgnoreArgs<base::OnceClosure>(
-          base::BindOnce(&SessionWrapper::CloneInternal,
-                         weak_ptr_factory_.GetWeakPtr(), std::move(session))),
+      base::IgnoreArgs<base::OnceClosure>(base::BindOnce(
+          &SessionWrapper::CloneInternal, weak_ptr_factory_.GetWeakPtr(),
+          std::move(session), tool_validator_)),
       weak_ptr_factory_.GetWeakPtr());
 }
 
@@ -311,12 +413,14 @@ void SessionWrapper::AsrStream(
 }
 
 void SessionWrapper::CloneInternal(
-    mojo::PendingReceiver<mojom::Session> session) {
+    mojo::PendingReceiver<mojom::Session> session,
+    ToolDeclarationValidator tool_validator) {
   if (!model_) {
     return;
   }
 
-  model_->AddSession(std::move(session), session_->Clone(), priority_);
+  model_->AddSession(std::move(session), session_->Clone(), priority_,
+                     std::move(tool_validator));
 }
 
 void SessionWrapper::AsrStreamInternal(
@@ -391,7 +495,7 @@ void OnDeviceModelMojomImpl::StartSession(
       std::move(session),
       model_->CreateSession(context.adaptation.get(),
                             context.has_post_processor, std::move(params)),
-      mojom::Priority::kForeground);
+      mojom::Priority::kForeground, ToolDeclarationValidator());
 }
 
 void OnDeviceModelMojomImpl::ClassifyTextSafety(
@@ -437,11 +541,12 @@ void OnDeviceModelMojomImpl::LoadPostProcessor(
 void OnDeviceModelMojomImpl::AddSession(
     mojo::PendingReceiver<mojom::Session> receiver,
     std::unique_ptr<BackendSession> session,
-    mojom::Priority priority) {
+    mojom::Priority priority,
+    ToolDeclarationValidator tool_validator) {
   TRACE_EVENT("optimization_guide", "OnDeviceModelMojomImpl::AddSession");
   auto current_session = std::make_unique<SessionWrapper>(
       weak_ptr_factory_.GetWeakPtr(), std::move(receiver), std::move(session),
-      priority);
+      priority, std::move(tool_validator));
   SessionWrapper* current_session_ptr = current_session.get();
   sessions_.insert(std::move(current_session));
   current_session_ptr->receiver().set_disconnect_handler(
@@ -454,6 +559,10 @@ void OnDeviceModelMojomImpl::SetForceQueueingForTesting(bool force_queueing) {
   if (!force_queueing) {
     RunTaskIfPossible();
   }
+}
+
+void OnDeviceModelMojomImpl::RemoveSession(SessionWrapper* ptr) {
+  SessionDisconnected(ptr);
 }
 
 void OnDeviceModelMojomImpl::SessionDisconnected(SessionWrapper* ptr) {

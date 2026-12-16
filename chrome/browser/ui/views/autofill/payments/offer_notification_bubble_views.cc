@@ -33,6 +33,7 @@
 
 namespace autofill {
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kOfferNotificationBubbleElementId);
+DEFINE_ELEMENT_IDENTIFIER_VALUE(kOfferNotificationBubbleLabelElementId);
 
 OfferNotificationBubbleViews::OfferNotificationBubbleViews(
     views::BubbleAnchor anchor_view,
@@ -76,7 +77,7 @@ void OfferNotificationBubbleViews::Init() {
 
   const AutofillOfferData* offer = controller_->GetOffer();
   CHECK(offer);
-  CHECK(offer->GetOfferDetailsUrl().is_valid());
+  CHECK(offer->offer_details_url().is_valid());
 
   // With the Offers and loyalty cards settings leaf enabled, the link takes
   // the user to that leaf to manage their offers. Otherwise, it opens the
@@ -94,6 +95,8 @@ void OfferNotificationBubbleViews::Init() {
 
   wallet_direct_offer_label_ =
       AddChildView(std::make_unique<views::StyledLabel>());
+  wallet_direct_offer_label_->SetProperty(
+      views::kElementIdentifierKey, kOfferNotificationBubbleLabelElementId);
   wallet_direct_offer_label_->SetText(label_text);
   wallet_direct_offer_label_->SetTextContext(
       ChromeTextContext::CONTEXT_DIALOG_BODY_TEXT_SMALL);
@@ -110,14 +113,11 @@ void OfferNotificationBubbleViews::Init() {
               : base::BindRepeating(
                     &OfferNotificationBubbleViews::OnOfferDetailsLinkClicked,
                     base::Unretained(this))));
-}
 
-void OfferNotificationBubbleViews::AddedToWidget() {
   // Offers are surfaced from the user's Google Wallet, so they show the Google
   // Wallet logo next to the title.
-  GetBubbleFrameView()->SetTitleView(
-      std::make_unique<TitleWithIconAfterLabelView>(
-          GetWindowTitle(), TitleWithIconAfterLabelView::Icon::GOOGLE_WALLET));
+  SetTitleView(std::make_unique<TitleWithIconAfterLabelView>(
+      GetWindowTitle(), TitleWithIconAfterLabelView::Icon::GOOGLE_WALLET));
 
   // The Google Wallet logo is shown next to the title, so include it in the
   // accessible title.
@@ -156,11 +156,11 @@ void OfferNotificationBubbleViews::OnWidgetDestroying(views::Widget* widget) {
 }
 
 void OfferNotificationBubbleViews::OnOfferDetailsLinkClicked() {
-  CHECK(controller_->GetOffer()->GetOfferDetailsUrl().is_valid(),
+  CHECK(controller_->GetOffer()->offer_details_url().is_valid(),
         base::NotFatalUntil::M162);
   web_contents()->OpenURL(
       content::OpenURLParams::CreateBrowserInitiated(
-          GURL(controller_->GetOffer()->GetOfferDetailsUrl()),
+          GURL(controller_->GetOffer()->offer_details_url()),
           ui::mojom::WindowOpenDisposition::kNewForegroundTab,
           ui::PAGE_TRANSITION_LINK),
       /*navigation_handle_callback=*/{});

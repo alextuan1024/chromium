@@ -42,6 +42,7 @@ class ExecutionContext;
 class ModuleScript;
 class ModuleScriptCreationParams;
 class ReferrerScriptInfo;
+class ScriptAncestryData;
 class ScriptEvaluationResult;
 class ScriptState;
 
@@ -128,13 +129,16 @@ class CORE_EXPORT V8ScriptRunner final {
       v8::Local<v8::Object>,
       ExecutionContext*,
       int argc = 0,
-      v8::Local<v8::Value> argv[] = nullptr);
-  static v8::MaybeLocal<v8::Value> CallFunction(v8::Local<v8::Function>,
-                                                ExecutionContext*,
-                                                v8::Local<v8::Value> receiver,
-                                                int argc,
-                                                v8::Local<v8::Value> argv[],
-                                                v8::Isolate*);
+      v8::Local<v8::Value> argv[] = nullptr,
+      const ScriptAncestryData* script_ancestry = nullptr);
+  static v8::MaybeLocal<v8::Value> CallFunction(
+      v8::Local<v8::Function>,
+      ExecutionContext*,
+      v8::Local<v8::Value> receiver,
+      int argc,
+      v8::Local<v8::Value> argv[],
+      v8::Isolate*,
+      const ScriptAncestryData* script_ancestry = nullptr);
 
   // https://html.spec.whatwg.org/C/#run-a-module-script
   // Callers must enter a v8::HandleScope before calling.
@@ -153,9 +157,20 @@ class CORE_EXPORT V8ScriptRunner final {
   // Reports an exception to the message handler, as if it were an uncaught
   // exception. Can only be called on the main thread.
   //
+  // The two-argument overload computes the `v8::Message` from `exception` at
+  // the call site. Prefer the three-argument overload when the exception was
+  // caught by a `v8::TryCatch`, passing `try_catch.Message()` captured before
+  // the `TryCatch` is reset or destroyed: for non-`Error` values, a recomputed
+  // message would take its source location from whatever JS stack remains after
+  // unwinding, rather than from the throw site. An empty `message` falls back
+  // to computing one.
+  //
   // TODO(adamk): This should live on V8ThrowException, but it depends on
   // V8Initializer and so can't trivially move to platform/bindings.
   static void ReportException(v8::Isolate*, v8::Local<v8::Value> exception);
+  static void ReportException(v8::Isolate*,
+                              v8::Local<v8::Value> exception,
+                              v8::Local<v8::Message> message);
 
  private:
   static v8::MaybeLocal<v8::Value> RunCompiledScript(

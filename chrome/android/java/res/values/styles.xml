@@ -162,30 +162,6 @@ found in the LICENSE file.
         <item name="android:windowAnimationStyle">@null</item>
     </style>
 
-    <!-- First Run and Bookmark/recent-tabs dialogs.
-        TODO(crbug.com/41374924): Remove textAppearance when all TextViews have text style
-        explicitly specified. -->
-    <style name="Base.Theme.Chromium.DialogWhenLarge"
-        parent="Theme.BrowserUI.DayNight.DialogWhenLarge">
-        <item name="android:windowBackground">@drawable/bg_white_dialog</item>
-        <item name="android:textAppearance">@style/TextAppearance.TextMedium.Primary</item>
-        <item name="android:textColorLink">@macro/default_text_color_link</item>
-        <item name="colorPrimaryDark">@android:color/black</item>
-        <item name="colorAccent">@macro/default_control_color_active</item>
-        <item name="colorControlHighlight">@color/control_highlight_color</item>
-        <item name="spinnerStyle">@style/SpinnerStyle</item>
-        <item name="textInputStyle">@style/Widget.BrowserUI.TextInputLayout</item>
-        <item name="android:navigationBarColor">@macro/bottom_system_nav_color</item>
-        <item name="android:navigationBarDividerColor">@macro/bottom_system_nav_divider_color</item>
-        <item name="android:windowLightNavigationBar">@bool/window_light_navigation_bar</item>
-        <item name="android:statusBarColor">@macro/default_bg_color</item>
-        <item name="android:windowLightStatusBar">@bool/window_light_status_bar</item>
-
-        <!-- Remove ActionBar -->
-        <item name="windowNoTitle">true</item>
-        <item name="windowActionBar">false</item>
-    </style>
-    <style name="Theme.Chromium.DialogWhenLarge" parent="Base.Theme.Chromium.DialogWhenLarge" />
     <style name="DimmingDialog" parent="Base.Theme.Chromium.DialogWhenLarge">
         <item name="isDialogFullscreen">true</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
@@ -278,68 +254,6 @@ found in the LICENSE file.
       <item name="android:layout_height">wrap_content</item>
       <item name="android:paddingTop">6dp</item>
       <item name="android:maxLines">1</item>
-    </style>
-
-    <!-- Distilled Page styles -->
-    <style name="DistilledPagePrefThemeButton">
-        <item name="android:layout_width">0dp</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_weight">1</item>
-        <item name="android:button">@null</item>
-        <item name="android:gravity">center</item>
-        <item name="android:textAppearance">
-            ?android:attr/textAppearanceMedium
-        </item>
-        <item name="android:padding">8dp</item>
-        <item name="android:background">
-            @drawable/distilled_page_prefs_button_bg
-        </item>
-    </style>
-
-    <style name="TextAppearance.DistilledPagePrefTextSizeSmall">
-        <item name="android:textSize">13sp</item>
-    </style>
-
-    <style name="TextAppearance.DistilledPagePrefTextSizeMedium">
-        <item name="android:textSize">17sp</item>
-    </style>
-
-    <style name="TextAppearance.DistilledPagePrefTextSizeLarge">
-        <item name="android:textSize">20sp</item>
-    </style>
-
-    <style name="ReaderModeFontStyleButton"
-        parent="Widget.Material3Expressive.Button.IconButton.Tonal">
-        <item name="android:layout_width">@dimen/reader_mode_prefs_font_style_button_size</item>
-        <item name="android:layout_height">@dimen/reader_mode_prefs_font_style_button_size</item>
-        <item name="android:layout_marginEnd">
-            @dimen/reader_mode_prefs_font_style_button_separator_padding
-        </item>
-        <item name="backgroundTint">@color/reader_mode_prefs_font_style_button_background_color</item>
-        <item name="android:checkable">true</item>
-        <item name="android:foreground">@drawable/focusable_item_foreground</item>
-        <item name="android:textAppearance">
-            @style/TextAppearance.ReaderModeFontStyleButton
-        </item>
-    </style>
-
-    <style name="TextAppearance.ReaderModeFontStyleButton"
-        parent="TextAppearance.Button.Text.Filled">
-        <item name="android:textColor">
-            @color/reader_mode_prefs_font_style_button_text_color
-        </item>
-    </style>
-
-    <style name="TextAppearance.ReaderModePrefsFontStyleSignifier">
-        <item name="android:textSize">
-            @dimen/reader_mode_prefs_font_style_signifier_text_size
-        </item>
-    </style>
-
-    <style name="TextAppearance.ReaderModePrefsFontStyleName">
-        <item name="android:textSize">
-            @dimen/reader_mode_prefs_font_style_name_text_size
-        </item>
     </style>
 
     <!-- Button bar styles -->
@@ -494,17 +408,6 @@ found in the LICENSE file.
         <item name="android:paddingEnd">8dp</item>
     </style>
 
-    <!-- Download Home -->
-    <style name="DateView">
-        <item name="android:layout_width">match_parent</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_marginTop">12dp</item>
-        <item name="android:layout_marginBottom">10dp</item>
-        <item name="android:layout_marginStart">@dimen/list_item_default_margin</item>
-        <item name="android:layout_marginEnd">@dimen/list_item_default_margin</item>
-        <item name="android:textAppearance">@style/TextAppearance.TextMedium.Secondary</item>
-    </style>
-
     <!-- Incognito New Tab Page -->
     <style name="TextAppearance.IncognitoNewTabLearnMoreLinkModern">
         <item name="android:textColor">@color/default_text_color_link_light</item>
@@ -557,9 +460,6 @@ found in the LICENSE file.
     <!-- Scrolling -->
     <style name="DarkModeCompatibleVerticalScrolling">
         <item name="android:scrollbarThumbVertical">@color/default_scroll_thumb</item>
-    </style>
-    <style name="VerticalRecyclerView" parent="android:Widget">
-        <item name="android:scrollbars">vertical</item>
     </style>
 
     <!-- Overflow menu -->
@@ -648,10 +548,6 @@ found in the LICENSE file.
     </style>
 
     <style name="Theme.Chromium.Widget" parent="Theme.BrowserUI.DayNight" />
-
-    <style name="TextAppearance.ReaderMode.Lexend" parent="">
-        <item name="android:fontFamily">@font/reader_mode_lexend</item>
-    </style>
 
     <!-- Gesture User Education IPH styles -->
     <style name="TextAppearance.GestureUserEducationIphText" parent="TextAppearance.Headline2">

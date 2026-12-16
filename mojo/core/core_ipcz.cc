@@ -18,6 +18,7 @@
 #include "base/containers/span.h"
 #include "base/memory/platform_shared_memory_region.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/writable_shared_memory_region.h"
 #include "base/no_destructor.h"
@@ -64,6 +65,9 @@ class MappingTable {
 
  private:
   base::Lock lock_;
+  // RAW_PTR_EXCLUSION: Keys are raw shared-memory mapping base addresses, never
+  // allocated by PartitionAlloc.
+  RAW_PTR_EXCLUSION
   std::map<void*, scoped_refptr<ipcz_driver::SharedBufferMapping>> mappings_
       GUARDED_BY(lock_);
 };
@@ -827,13 +831,8 @@ MojoResult MojoAcceptInvitationIpcz(
     const MojoInvitationTransportEndpoint* transport_endpoint,
     const MojoAcceptInvitationOptions* options,
     MojoHandle* invitation_handle) {
-  if (!transport_endpoint || !invitation_handle ||
-      (options && options->struct_size < sizeof(*options))) {
-    return MOJO_RESULT_INVALID_ARGUMENT;
-  }
-  *invitation_handle =
-      ipcz_driver::Invitation::Accept(transport_endpoint, options);
-  return MOJO_RESULT_OK;
+  return ipcz_driver::Invitation::Accept(transport_endpoint, options,
+                                         invitation_handle);
 }
 
 MojoResult MojoSetQuotaIpcz(MojoHandle handle,

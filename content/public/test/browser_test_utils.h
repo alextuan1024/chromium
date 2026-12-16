@@ -50,6 +50,7 @@
 #include "content/public/common/isolated_world_ids.h"
 #include "content/public/common/page_type.h"
 #include "content/public/test/test_utils.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/test_support/test_utils.h"
 #include "net/base/load_flags.h"
@@ -132,6 +133,7 @@ class WebTouchEvent;
 struct TransferableMessage;
 
 namespace mojom {
+class Blob;
 class FrameWidget;
 }  // namespace mojom
 
@@ -2323,7 +2325,7 @@ class PwnMessageHelper {
   static void FileSystemWrite(RenderProcessHost* process,
                               int request_id,
                               GURL file_path,
-                              std::string blob_uuid,
+                              mojo::PendingRemote<blink::mojom::Blob> blob,
                               int64_t position,
                               const blink::StorageKey& storage_key);
 
@@ -2690,9 +2692,39 @@ bool IsDragCanceledForTesting(WebContents* web_contents);
 void CleanupDragStateForTesting(WebContents* web_contents);
 #endif  // BUILDFLAG(IS_MAC)
 
+#if BUILDFLAG(IS_LINUX)
+// Simulates the system media controls (MPRIS) asking the browser to perform
+// the action of the media key `key_code`, as desktop environments do when a
+// hardware media key is pressed.
+void SimulateSystemMediaControlsKeyPress(ui::KeyboardCode key_code);
+#endif  // BUILDFLAG(IS_LINUX)
+
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
 // Set the length of the window of opportunity for conditional focus.
 void SetConditionalFocusWindowForTesting(base::TimeDelta window);
+
+// Pre-armed waiter that blocks in `Wait()` until a renderer-originated
+// conditional-focus decision (explicit or microtask) has been received by
+// MediaStreamManager and processed on the UI thread. Must be constructed on
+// the UI thread before the action that triggers the focus decision.
+class MediaConditionalFocusDecisionWaiter {
+ public:
+  MediaConditionalFocusDecisionWaiter();
+  MediaConditionalFocusDecisionWaiter(
+      const MediaConditionalFocusDecisionWaiter&) = delete;
+  MediaConditionalFocusDecisionWaiter& operator=(
+      const MediaConditionalFocusDecisionWaiter&) = delete;
+  ~MediaConditionalFocusDecisionWaiter();
+
+  void Wait();
+
+ private:
+  base::RunLoop run_loop_;
+};
+
+// Immediately fires any running conditional-focus timers in MediaStreamManager
+// and waits for the resulting UI-thread focus tasks to run.
+void FireConditionalFocusTimersForTesting();
 
 // Set the global factory for CapturedSurfaceController objects.
 void SetCapturedSurfaceControllerFactoryForTesting(

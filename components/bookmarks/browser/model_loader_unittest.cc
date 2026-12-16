@@ -5,26 +5,38 @@
 #include "components/bookmarks/browser/model_loader.h"
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
+#include "base/run_loop.h"
 #include "base/strings/strcat.h"
+#include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_file_util.h"
 #include "base/test/test_future.h"
+#include "base/uuid.h"
 #include "components/bookmarks/browser/bookmark_client.h"
 #include "components/bookmarks/browser/bookmark_load_details.h"
+#include "components/bookmarks/browser/bookmark_node.h"
+#include "components/bookmarks/browser/id_index.h"
+#include "components/bookmarks/common/bookmark_features.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
 #include "components/bookmarks/common/storage_file_encryption_type.h"
 #include "components/bookmarks/test/bookmark_test_with_encryption_stages.h"
 #include "components/os_crypt/async/browser/test_utils.h"
 #include "components/os_crypt/async/common/encryptor.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 namespace bookmarks {
 namespace {
@@ -77,48 +89,137 @@ const BookmarkNode* FindNodeByUuid(const UuidIndex& index,
   return it == index.end() ? nullptr : *it;
 }
 
+const BookmarkNode* FindNodeById(const IdIndex& index, int64_t id) {
+  const auto it = index.find(id);
+  return it == index.end() ? nullptr : *it;
+}
+
 MATCHER(FileAndBackupFileExist, "") {
   return base::PathExists(arg) &&
          base::PathExists(arg.ReplaceExtension(kBackupExtension));
 }
 
-class ModelLoaderTest : public testing::Test {
+std::optional<base::FilePath> CreateTempEncryptedFile(
+    const base::FilePath& file,
+    std::string_view file_name,
+    scoped_refptr<const os_crypt_async::Encryptor> encryptor) {
+  std::string file_content;
+  if (!base::ReadFileToString(file, &file_content)) {
+    return std::nullopt;
+  }
+  std::string encrypted_file_content;
+  if (!encryptor->EncryptString(file_content, &encrypted_file_content)) {
+    return std::nullopt;
+  }
+  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
+  const base::FilePath encrypted_file = temp_dir.AppendASCII(file_name);
+  if (!base::WriteFile(encrypted_file, encrypted_file_content)) {
+    return std::nullopt;
+  }
+  return encrypted_file;
+}
+
+class ModelLoaderTest : public testing::TestWithParam<BookmarkEncryptionStage> {
  protected:
   ModelLoaderTest() {
-    // TODO(crbug.com/435317726): Update the tests using this fixture to setup
-    // encrypted versions of the special test files after launch.
-    feature_list_.InitAndDisableFeature(kEncryptBookmarks);
+    test::InitFeaturesForBookmarkTestEncryptionStage(feature_list_, GetParam());
+  }
+
+  bool IsEncryptedFilePrimary() const {
+    return ShouldUseEncryptedBookmarksAsPrimarySource();
+  }
+
+  // Loads bookmarks from clear-text source paths. When encryption is enabled,
+  // existing source files are encrypted into temporary files while clear-text
+  // paths point to non-existent temporary paths so `ModelLoader` neither falls
+  // back to nor deletes tracked test data files.
+  std::unique_ptr<BookmarkLoadDetails> Load(
+      const base::FilePath& local_or_syncable_source_path,
+      const base::FilePath& account_source_path = base::FilePath(),
+      LoadManagedNodeCallback load_managed_node_callback = {}) {
+    const base::FilePath temp_dir =
+        base::CreateUniqueTempDirectoryScopedToTest();
+    auto prepare_paths = [&](const base::FilePath& source_path,
+                             std::string_view name)
+        -> std::pair<base::FilePath, base::FilePath> {
+      if (source_path.empty()) {
+        return {};
+      }
+      const base::FilePath unused_path = temp_dir.AppendASCII(name);
+      if (!IsEncryptedFilePrimary()) {
+        return {source_path, unused_path};
+      }
+      const std::string encrypted_name = base::StrCat({"encrypted_", name});
+      const base::FilePath encrypted_path =
+          base::PathExists(source_path)
+              ? CreateTempEncryptedFile(source_path, encrypted_name, encryptor_)
+                    .value()
+              : temp_dir.AppendASCII(encrypted_name);
+      return {unused_path, encrypted_path};
+    };
+
+    auto [local_clear, local_encrypted] =
+        prepare_paths(local_or_syncable_source_path, "local");
+    auto [account_clear, account_encrypted] =
+        prepare_paths(account_source_path, "account");
+
+    const auto unexpected_save_callback = base::BindRepeating(
+        [](StorageFileEncryptionType, std::string) { ADD_FAILURE(); });
+    base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
+    scoped_refptr<ModelLoader> loader = ModelLoader::Create();
+    loader->Load(encryptor_, local_clear, local_encrypted, account_clear,
+                 account_encrypted, std::move(load_managed_node_callback),
+                 /*save_local_or_syncable_single_file_callback=*/
+                 unexpected_save_callback,
+                 /*save_account_single_file_callback=*/unexpected_save_callback,
+                 /*files_to_delete=*/{}, details_future.GetCallback());
+    std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+    // Drain follow-up tasks posted by `ModelLoader` so any unexpected save
+    // callback executes before returning.
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+    base::RunLoop().RunUntilIdle();
+    return details;
+  }
+
+  void ExpectFileLoadResult(
+      const base::HistogramTester& histogram_tester,
+      std::string_view storage_file_suffix,
+      std::optional<metrics::BookmarksFileLoadResult> expected_result) const {
+    const std::string_view primary_suffix =
+        IsEncryptedFilePrimary() ? ".Encrypted" : ".ClearText";
+    const std::string_view unused_suffix =
+        IsEncryptedFilePrimary() ? ".ClearText" : ".Encrypted";
+    const std::string primary_metric =
+        base::StrCat({kBookmarksFileLoadResultMetricName, storage_file_suffix,
+                      primary_suffix});
+    if (expected_result.has_value()) {
+      histogram_tester.ExpectUniqueSample(primary_metric, *expected_result, 1);
+    } else {
+      histogram_tester.ExpectTotalCount(primary_metric, 0);
+    }
+    histogram_tester.ExpectTotalCount(
+        base::StrCat({kBookmarksFileLoadResultMetricName, storage_file_suffix,
+                      unused_suffix}),
+        0);
+    histogram_tester.ExpectTotalCount(
+        base::StrCat({kFallbackToClearTextFileOnLoadResultMetricName,
+                      storage_file_suffix}),
+        0);
   }
 
   base::test::ScopedFeatureList feature_list_;
+  scoped_refptr<const os_crypt_async::Encryptor> encryptor_ =
+      os_crypt_async::GetTestEncryptorForTesting();
 };
 
-TEST_F(ModelLoaderTest, LoadEmptyModelFromInexistentFile) {
+TEST_P(ModelLoaderTest, LoadEmptyModelFromInexistentFile) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("inexistent_bookmarks_file.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_FALSE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_FALSE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails>& details = details_future.Get();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -163,47 +264,19 @@ TEST_F(ModelLoaderTest, LoadEmptyModelFromInexistentFile) {
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/0, /*expected_count=*/1);
 
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kFileMissing,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/0);
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kFileMissing);
+  ExpectFileLoadResult(histogram_tester, ".Account", std::nullopt);
 }
 
-TEST_F(ModelLoaderTest, LoadEmptyModelFromInvalidJson) {
+TEST_P(ModelLoaderTest, LoadEmptyModelFromInvalidJson) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_invalid_json.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails>& details = details_future.Get();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -247,48 +320,20 @@ TEST_F(ModelLoaderTest, LoadEmptyModelFromInvalidJson) {
   histogram_tester.ExpectBucketCount(
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/0, /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/
-      metrics::BookmarksFileLoadResult::kJSONParsingFailed,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/0);
+
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kJSONParsingFailed);
+  ExpectFileLoadResult(histogram_tester, ".Account", std::nullopt);
 }
 
-TEST_F(ModelLoaderTest, LoadEmptyFromImproperlyEncodedJSON) {
+TEST_P(ModelLoaderTest, LoadEmptyFromImproperlyEncodedJSON) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_without_version.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails>& details = details_future.Get();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -332,48 +377,21 @@ TEST_F(ModelLoaderTest, LoadEmptyFromImproperlyEncodedJSON) {
   histogram_tester.ExpectBucketCount(
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/0, /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/
-      metrics::BookmarksFileLoadResult::kBookmarkCodecDecodingFailed,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/0);
+
+  ExpectFileLoadResult(
+      histogram_tester, ".LocalOrSyncable",
+      metrics::BookmarksFileLoadResult::kBookmarkCodecDecodingFailed);
+  ExpectFileLoadResult(histogram_tester, ".Account", std::nullopt);
 }
 
-TEST_F(ModelLoaderTest, LoadNonEmptyModel) {
+TEST_P(ModelLoaderTest, LoadNonEmptyModel) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -392,6 +410,7 @@ TEST_F(ModelLoaderTest, LoadNonEmptyModel) {
             details->local_or_syncable_sync_metadata_str());
 
   const UuidIndex uuid_index = details->owned_local_or_syncable_uuid_index();
+  const IdIndex id_index = details->owned_id_index();
 
   // Sanity-check the presence of one node.
   const BookmarkNode* folder_b1 =
@@ -399,6 +418,10 @@ TEST_F(ModelLoaderTest, LoadNonEmptyModel) {
   ASSERT_NE(nullptr, folder_b1);
   EXPECT_EQ(u"Folder B1", folder_b1->GetTitle());
   EXPECT_EQ(4, folder_b1->id());
+  EXPECT_EQ(10u, id_index.size());
+  EXPECT_EQ(details->RootNodeForTest(),
+            FindNodeById(id_index, details->RootNodeForTest()->id()));
+  EXPECT_EQ(folder_b1, FindNodeById(id_index, 4));
 
   histogram_tester.ExpectUniqueSample(kLocalOrSyncableIdsReassignedMetricName,
                                       /*sample=*/false,
@@ -423,47 +446,55 @@ TEST_F(ModelLoaderTest, LoadNonEmptyModel) {
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/1, /*expected_count=*/1);
 
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kSuccess,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/0);
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kSuccess);
+  ExpectFileLoadResult(histogram_tester, ".Account", std::nullopt);
 }
 
-TEST_F(ModelLoaderTest, LoadNonEmptyModelFromOneFileWithInternalIdCollisions) {
+TEST_P(ModelLoaderTest, LoadWithManagedNode) {
+  base::test::TaskEnvironment task_environment;
+  const base::FilePath test_file =
+      GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
+  ASSERT_TRUE(base::PathExists(test_file));
+
+  LoadManagedNodeCallback load_managed_node_callback =
+      base::BindOnce([](int64_t* max_node_id) {
+        auto managed_node =
+            BookmarkPermanentNode::CreateManagedBookmarks((*max_node_id)++);
+        managed_node->Add(std::make_unique<BookmarkNode>(
+            (*max_node_id)++, base::Uuid::GenerateRandomV4(),
+            GURL("https://managed.example.com")));
+        return managed_node;
+      });
+
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file, /*account_source_path=*/base::FilePath(),
+           std::move(load_managed_node_callback));
+  ASSERT_NE(nullptr, details);
+  ASSERT_EQ(4u, details->RootNodeForTest()->children().size());
+
+  const BookmarkNode* managed_node = details->RootNodeForTest()->children()[3];
+  ASSERT_EQ(1u, managed_node->children().size());
+  const BookmarkNode* managed_child = managed_node->children()[0];
+
+  EXPECT_EQ(11, managed_node->id());
+  EXPECT_EQ(12, managed_child->id());
+  EXPECT_EQ(13, details->max_id());
+
+  const IdIndex id_index = details->owned_id_index();
+  EXPECT_EQ(12u, id_index.size());
+  EXPECT_EQ(managed_node, FindNodeById(id_index, 11));
+  EXPECT_EQ(managed_child, FindNodeById(id_index, 12));
+}
+
+TEST_P(ModelLoaderTest, LoadNonEmptyModelFromOneFileWithInternalIdCollisions) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -503,54 +534,23 @@ TEST_F(ModelLoaderTest, LoadNonEmptyModelFromOneFileWithInternalIdCollisions) {
   histogram_tester.ExpectTotalCount(kAccountIdsReassignedMetricName,
                                     /*expected_count=*/0);
 
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kSuccess,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/0);
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kSuccess);
+  ExpectFileLoadResult(histogram_tester, ".Account", std::nullopt);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWithNonCollidingIds) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWithNonCollidingIds) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file1_clear =
+  const base::FilePath test_file1 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
-  const base::FilePath test_file2_clear =
+  const base::FilePath test_file2 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_2.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file1_encrypted =
-      temp_dir.AppendASCII("encrypted1");
-  const base::FilePath test_file2_encrypted =
-      temp_dir.AppendASCII("encrypted2");
-  ASSERT_TRUE(base::PathExists(test_file1_clear));
-  ASSERT_TRUE(base::PathExists(test_file2_clear));
-  ASSERT_FALSE(base::PathExists(test_file1_encrypted));
-  ASSERT_FALSE(base::PathExists(test_file2_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file1));
+  ASSERT_TRUE(base::PathExists(test_file2));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file1_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file1_encrypted,
-      /*account_file_path=*/test_file2_clear,
-      /*encrypted_account_file_path=*/test_file2_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file1, test_file2);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -617,52 +617,21 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWithNonCollidingIds) {
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/1, /*expected_count=*/1);
 
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kSuccess,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kSuccess,
-      /*expected_count=*/1);
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kSuccess);
+  ExpectFileLoadResult(histogram_tester, ".Account",
+                       metrics::BookmarksFileLoadResult::kSuccess);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWithCollidingIdsAcross) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWithCollidingIdsAcross) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/test_file_clear,
-      /*encrypted_account_file_path=*/test_file_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file, test_file);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -692,6 +661,7 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWithCollidingIdsAcross) {
   const UuidIndex local_or_syncable_uuid_index =
       details->owned_local_or_syncable_uuid_index();
   const UuidIndex account_uuid_index = details->owned_account_uuid_index();
+  const IdIndex id_index = details->owned_id_index();
 
   // Sanity-check the presence of one node. The UUID should not have changed.
   const BookmarkNode* account_folder_b1 = FindNodeByUuid(
@@ -709,6 +679,12 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWithCollidingIdsAcross) {
   // the behavior.
   EXPECT_EQ(15, local_or_syncable_folder_b1->id());
 
+  EXPECT_EQ(19u, id_index.size());
+  EXPECT_EQ(details->RootNodeForTest(),
+            FindNodeById(id_index, details->RootNodeForTest()->id()));
+  EXPECT_EQ(account_folder_b1, FindNodeById(id_index, 4));
+  EXPECT_EQ(local_or_syncable_folder_b1, FindNodeById(id_index, 15));
+
   histogram_tester.ExpectUniqueSample(kLocalOrSyncableIdsReassignedMetricName,
                                       /*sample=*/true,
                                       /*expected_bucket_count=*/1);
@@ -717,39 +693,18 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWithCollidingIdsAcross) {
                                       /*expected_bucket_count=*/1);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWhereFirstHasInternalIdCollisions) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWhereFirstHasInternalIdCollisions) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file1_clear =
+  const base::FilePath test_file1 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
-  const base::FilePath test_file2_clear =
+  const base::FilePath test_file2 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_2.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file1_encrypted =
-      temp_dir.AppendASCII("encrypted1");
-  const base::FilePath test_file2_encrypted =
-      temp_dir.AppendASCII("encrypted2");
-  ASSERT_TRUE(base::PathExists(test_file1_clear));
-  ASSERT_TRUE(base::PathExists(test_file2_clear));
-  ASSERT_FALSE(base::PathExists(test_file1_encrypted));
-  ASSERT_FALSE(base::PathExists(test_file2_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file1));
+  ASSERT_TRUE(base::PathExists(test_file2));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file1_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file1_encrypted,
-      /*account_file_path=*/test_file2_clear,
-      /*encrypted_account_file_path=*/test_file2_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file1, test_file2);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -806,39 +761,18 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWhereFirstHasInternalIdCollisions) {
                                       /*expected_bucket_count=*/1);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWhereSecondHasInternalIdCollisions) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWhereSecondHasInternalIdCollisions) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file1_clear =
+  const base::FilePath test_file1 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_2.json");
-  const base::FilePath test_file2_clear =
+  const base::FilePath test_file2 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file1_encrypted =
-      temp_dir.AppendASCII("encrypted1");
-  const base::FilePath test_file2_encrypted =
-      temp_dir.AppendASCII("encrypted2");
-  ASSERT_TRUE(base::PathExists(test_file1_clear));
-  ASSERT_TRUE(base::PathExists(test_file2_clear));
-  ASSERT_FALSE(base::PathExists(test_file1_encrypted));
-  ASSERT_FALSE(base::PathExists(test_file2_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file1));
+  ASSERT_TRUE(base::PathExists(test_file2));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file1_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file1_encrypted,
-      /*account_file_path=*/test_file2_clear,
-      /*encrypted_account_file_path=*/test_file2_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file1, test_file2);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -894,39 +828,18 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWhereSecondHasInternalIdCollisions) {
                                       /*expected_bucket_count=*/1);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWhereBothHaveInternalIdCollisions) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWhereBothHaveInternalIdCollisions) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file1_clear =
+  const base::FilePath test_file1 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
-  const base::FilePath test_file2_clear =
+  const base::FilePath test_file2 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file1_encrypted =
-      temp_dir.AppendASCII("encrypted1");
-  const base::FilePath test_file2_encrypted =
-      temp_dir.AppendASCII("encrypted2");
-  ASSERT_TRUE(base::PathExists(test_file1_clear));
-  ASSERT_TRUE(base::PathExists(test_file2_clear));
-  ASSERT_FALSE(base::PathExists(test_file1_encrypted));
-  ASSERT_FALSE(base::PathExists(test_file2_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file1));
+  ASSERT_TRUE(base::PathExists(test_file2));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file1_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file1_encrypted,
-      /*account_file_path=*/test_file2_clear,
-      /*encrypted_account_file_path=*/test_file2_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file1, test_file2);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -982,39 +895,18 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWhereBothHaveInternalIdCollisions) {
                                       /*expected_bucket_count=*/1);
 }
 
-TEST_F(ModelLoaderTest, LoadTwoFilesWhereTheLocalOrSyncableFileDoesNotExist) {
+TEST_P(ModelLoaderTest, LoadTwoFilesWhereTheLocalOrSyncableFileDoesNotExist) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file1_clear =
+  const base::FilePath test_file1 =
       GetTestDataDir().AppendASCII("bookmarks/inexistent_file.json");
-  const base::FilePath test_file2_clear =
+  const base::FilePath test_file2 =
       GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file1_encrypted =
-      temp_dir.AppendASCII("encrypted1");
-  const base::FilePath test_file2_encrypted =
-      temp_dir.AppendASCII("encrypted2");
-  ASSERT_FALSE(base::PathExists(test_file1_clear));
-  ASSERT_TRUE(base::PathExists(test_file2_clear));
-  ASSERT_FALSE(base::PathExists(test_file1_encrypted));
-  ASSERT_FALSE(base::PathExists(test_file2_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_FALSE(base::PathExists(test_file1));
+  ASSERT_TRUE(base::PathExists(test_file2));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file1_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file1_encrypted,
-      /*account_file_path=*/test_file2_clear,
-      /*encrypted_account_file_path=*/test_file2_encrypted,
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(test_file1, test_file2);
 
   ASSERT_NE(nullptr, details);
   ASSERT_NE(nullptr, details->bb_node());
@@ -1060,52 +952,20 @@ TEST_F(ModelLoaderTest, LoadTwoFilesWhereTheLocalOrSyncableFileDoesNotExist) {
                                       /*sample=*/false,
                                       /*expected_bucket_count=*/1);
 
-  histogram_tester.ExpectTotalCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat({kBookmarksFileLoadResultMetricName, ".LocalOrSyncable",
-                    ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kFileMissing,
-      /*expected_count=*/1);
-  histogram_tester.ExpectTotalCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*expected_count=*/1);
-  histogram_tester.ExpectBucketCount(
-      base::StrCat(
-          {kBookmarksFileLoadResultMetricName, ".Account", ".ClearText"}),
-      /*sample=*/metrics::BookmarksFileLoadResult::kSuccess,
-      /*expected_count=*/1);
+  ExpectFileLoadResult(histogram_tester, ".LocalOrSyncable",
+                       metrics::BookmarksFileLoadResult::kFileMissing);
+  ExpectFileLoadResult(histogram_tester, ".Account",
+                       metrics::BookmarksFileLoadResult::kSuccess);
 }
 
-TEST_F(ModelLoaderTest, LoadModelWithNestedUserFolders) {
+TEST_P(ModelLoaderTest, LoadModelWithNestedUserFolders) {
   base::HistogramTester histogram_tester;
   base::test::TaskEnvironment task_environment;
-  const base::FilePath test_file_clear =
+  const base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_nested_user_folders.json");
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath test_file_encrypted = temp_dir.AppendASCII("encrypted");
-  ASSERT_TRUE(base::PathExists(test_file_clear));
-  ASSERT_FALSE(base::PathExists(test_file_encrypted));
-  scoped_refptr<const os_crypt_async::Encryptor> encryptor =
-      os_crypt_async::GetTestEncryptorForTesting();
+  ASSERT_TRUE(base::PathExists(test_file));
 
-  base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details_future;
-  scoped_refptr<ModelLoader> loader = ModelLoader::Create();
-  loader->Load(
-      /*encryptor=*/encryptor,
-      /*local_or_syncable_file_path=*/test_file_clear,
-      /*encrypted_local_or_syncable_file_path=*/test_file_encrypted,
-      /*account_file_path=*/base::FilePath(),
-      /*encrypted_account_file_path=*/base::FilePath(),
-      LoadManagedNodeCallback(),
-      /*save_local_or_syncable_secondary_file_callback=*/base::DoNothing(),
-      /*save_account_secondary_file_callback=*/base::DoNothing(),
-      /*files_to_delete=*/{}, details_future.GetCallback());
-
-  const std::unique_ptr<BookmarkLoadDetails> details = details_future.Take();
+  const std::unique_ptr<BookmarkLoadDetails> details = Load(test_file);
   ASSERT_NE(nullptr, details);
 
   histogram_tester.ExpectTotalCount(kUserFolderCountMetricName,
@@ -1125,6 +985,98 @@ TEST_F(ModelLoaderTest, LoadModelWithNestedUserFolders) {
       kUserFolderBookmarkBarTopLevelItemsMetricName,
       /*sample=*/2, /*expected_count=*/1);
 }
+
+TEST_P(ModelLoaderTest, LoadAccountFileWithMalformedPermanentFolder) {
+  base::HistogramTester histogram_tester;
+  base::test::TaskEnvironment task_environment;
+  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
+  const base::FilePath local_file =
+      GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
+  ASSERT_TRUE(base::PathExists(local_file));
+  const base::FilePath account_file = temp_dir.AppendASCII("AccountBookmarks");
+
+  // `bookmark_bar` is missing its `children` list.
+  constexpr char kMalformedAccountJson[] = R"({
+    "version": 1,
+    "roots": {
+      "bookmark_bar": { "id": "1", "type": "folder" },
+      "other": { "id": "2", "type": "folder", "children": [] },
+      "synced": { "id": "3", "type": "folder", "children": [] }
+    }
+  })";
+  ASSERT_TRUE(base::WriteFile(account_file, kMalformedAccountJson));
+
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(local_file, account_file);
+  ASSERT_NE(nullptr, details);
+  EXPECT_EQ(nullptr, details->account_bb_node());
+  EXPECT_EQ(nullptr, details->account_other_folder_node());
+  EXPECT_EQ(nullptr, details->account_mobile_folder_node());
+  EXPECT_NE(0, details->bb_node()->id());
+
+  ExpectFileLoadResult(
+      histogram_tester, ".Account",
+      metrics::BookmarksFileLoadResult::kBookmarkCodecDecodingFailed);
+}
+
+TEST_P(ModelLoaderTest, LoadFileWithExtremeIdAndManagedNode) {
+  base::test::TaskEnvironment task_environment;
+  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
+  const base::FilePath local_file = temp_dir.AppendASCII("Bookmarks");
+
+  constexpr char kExtremeIdJson[] = R"({
+    "version": 1,
+    "roots": {
+      "bookmark_bar": {
+        "id": "1",
+        "type": "folder",
+        "children": [ {
+          "id": "9223372036854775807",
+          "guid": "8976663c-4b6e-4abc-ae57-0d136b88c2f5",
+          "name": "Corrupted ID URL",
+          "type": "url",
+          "url": "https://example.com"
+        } ]
+      },
+      "other": { "id": "2", "type": "folder", "children": [] },
+      "synced": { "id": "3", "type": "folder", "children": [] }
+    }
+  })";
+  ASSERT_TRUE(base::WriteFile(local_file, kExtremeIdJson));
+
+  LoadManagedNodeCallback load_managed_node_callback =
+      base::BindOnce([](int64_t* max_node_id) {
+        return BookmarkPermanentNode::CreateManagedBookmarks((*max_node_id)++);
+      });
+
+  const std::unique_ptr<BookmarkLoadDetails> details =
+      Load(local_file, /*account_source_path=*/base::FilePath(),
+           std::move(load_managed_node_callback));
+  ASSERT_NE(nullptr, details);
+  EXPECT_TRUE(details->ids_reassigned());
+  EXPECT_TRUE(details->required_recovery());
+
+  ASSERT_EQ(1u, details->bb_node()->children().size());
+  ASSERT_EQ(4u, details->RootNodeForTest()->children().size());
+  const BookmarkNode* url_node = details->bb_node()->children()[0];
+  const BookmarkNode* managed_node = details->RootNodeForTest()->children()[3];
+
+  EXPECT_EQ(4, url_node->id());
+  EXPECT_EQ(5, managed_node->id());
+  EXPECT_EQ(6, details->max_id());
+
+  const IdIndex id_index = details->owned_id_index();
+  EXPECT_EQ(6u, id_index.size());
+  EXPECT_EQ(url_node, FindNodeById(id_index, 4));
+  EXPECT_EQ(managed_node, FindNodeById(id_index, 5));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ModelLoaderTest,
+    ModelLoaderTest,
+    testing::Values(
+        BookmarkEncryptionStage::kDisabled,
+        BookmarkEncryptionStage::kWriteOnlyEncryptedReadPreferEncrypted));
 
 void VerifyPrimaryLoadCorrectlySecondaryHasGivenResult(
     base::HistogramTester& histogram_tester,
@@ -1162,26 +1114,6 @@ base::FilePath CreateCopyWithBackup(const base::FilePath& filepath,
   base::CopyFile(filepath, copy_filepath);
   base::CopyFile(filepath, copy_filepath.ReplaceExtension(kBackupExtension));
   return copy_filepath;
-}
-
-std::optional<base::FilePath> CreateTempEncryptedFile(
-    const base::FilePath& file,
-    const std::string_view& file_name,
-    scoped_refptr<const os_crypt_async::Encryptor> encryptor) {
-  std::string file_content;
-  if (!base::ReadFileToString(file, &file_content)) {
-    return std::nullopt;
-  }
-  std::string encrypted_file_content;
-  if (!encryptor->EncryptString(file_content, &encrypted_file_content)) {
-    return std::nullopt;
-  }
-  const base::FilePath temp_dir = base::CreateUniqueTempDirectoryScopedToTest();
-  const base::FilePath encrypted_file = temp_dir.AppendASCII(file_name);
-  if (!base::WriteFile(encrypted_file, encrypted_file_content)) {
-    return std::nullopt;
-  }
-  return encrypted_file;
 }
 
 class ModelLoaderWithSecondayFileTest
@@ -1644,7 +1576,8 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(BookmarkEncryptionStage::kWriteBothReadOnlyClear,
                     BookmarkEncryptionStage::kWriteBothReadPreferEncrypted));
 
-TEST_F(ModelLoaderTest, LoadBookmarks_ShouldReportDecryptionFailed) {
+TEST(ModelLoaderWithEncryptionReadOnlyClear,
+     LoadBookmarks_ShouldReportDecryptionFailed) {
   base::test::ScopedFeatureList features;
   test::InitFeaturesForBookmarkTestEncryptionStage(
       features, BookmarkEncryptionStage::kWriteBothReadOnlyClear);

@@ -150,6 +150,7 @@ source_set("impl") {
     "//chrome/browser/actor",
     "//chrome/browser/affiliations",
     "//chrome/browser/autofill",
+    "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/critical_actions",
     "//chrome/browser/device_reauth",
     "//chrome/browser/enterprise/connectors/reporting",
@@ -162,6 +163,7 @@ source_set("impl") {
     "//chrome/browser/safe_browsing:advanced_protection",
     "//chrome/browser/search",
     "//chrome/browser/signin",
+    "//chrome/browser/ssl",
     "//chrome/browser/sync",
     "//chrome/browser/sync:factories",
     "//chrome/browser/tab_contents",
@@ -176,6 +178,8 @@ source_set("impl") {
     "//components/autofill/core/browser",
     "//components/autofill/core/browser/integrators/password_manager",
     "//components/browsing_data/content",
+    "//components/content_settings/core/browser",
+    "//components/content_settings/core/common",
     "//components/critical_actions/core/browser",
     "//components/device_reauth",
     "//components/feature_engagement/public",
@@ -238,7 +242,9 @@ source_set("impl") {
       "//components/password_manager/core/browser/affiliation:affiliation_fetching",
       "//components/password_manager/core/browser/form_parsing",
       "//components/password_manager/core/browser/leak_detection",
+      "//components/security_state/core",
       "//components/webauthn/android",
+      "//ui/android",
     ]
   } else {
     sources += [
@@ -253,6 +259,8 @@ source_set("impl") {
       "password_change_delegate_impl.h",
       "web_app_profile_switcher.cc",
     ]
+    public_deps +=
+        [ "//chrome/browser/extensions/api/settings_private:generated_pref" ]
     deps += [
       "//chrome/browser/glic/actor",
       "//chrome/browser/password_manager/password_change",
@@ -262,7 +270,7 @@ source_set("impl") {
       "//chrome/browser/ui/user_education",
       "//chrome/browser/ui/web_applications",
       "//chrome/browser/web_applications",
-      "//components/password_manager/core/browser/actor_login:actor_login_service_impl",
+      "//chrome/common/extensions/api",
     ]
   }
 
@@ -309,6 +317,8 @@ source_set("test_support") {
 
   # These helpers are used by tests on all platforms, including Android.
   sources = [
+    "mock_chrome_password_change_service.cc",
+    "mock_chrome_password_change_service.h",
     "password_change_delegate_mock.cc",
     "password_change_delegate_mock.h",
     "password_manager_test_util.cc",
@@ -333,6 +343,13 @@ source_set("test_support") {
     "//content/test:test_support",
     "//testing/gmock",
   ]
+
+  if (!is_android) {
+    sources += [
+      "password_change/mock_password_change_actuator.cc",
+      "password_change/mock_password_change_actuator.h",
+    ]
+  }
 
   if (toolkit_views) {
     sources += [
@@ -424,6 +441,7 @@ source_set("unit_tests") {
     "//base/test:test_support",
     "//chrome/browser/actor",
     "//chrome/browser/actor:test_support",
+    "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/critical_actions",
     "//chrome/browser/enterprise/connectors/reporting",
     "//chrome/browser/optimization_guide",
@@ -433,13 +451,13 @@ source_set("unit_tests") {
     "//chrome/browser/password_manager:test_support",
     "//chrome/browser/password_manager/factories",
     "//chrome/browser/prefs",
-    "//chrome/browser/safe_browsing",
-    "//chrome/browser/safe_browsing:test_support",
+    "//chrome/browser/ssl",
     "//chrome/browser/sync:factories",
     "//chrome/browser/ui/autofill",
+    "//chrome/browser/ui/hats",
+    "//chrome/browser/ui/hats:test_support",
     "//chrome/browser/ui/passwords",
     "//chrome/browser/webauthn",
-    "//chrome/test:test_support",
     "//chrome/test/base:chrome_render_view_host_test_harness",
     "//chrome/test/base:testing_browser_process",
     "//components/actor/core",
@@ -452,6 +470,8 @@ source_set("unit_tests") {
     "//components/autofill/core/common",
     "//components/autofill/core/common:features",
     "//components/autofill/core/common:test_support",
+    "//components/content_settings/core/browser",
+    "//components/content_settings/core/common",
     "//components/critical_actions/core/browser",
     "//components/device_reauth",
     "//components/device_reauth:test_support",
@@ -474,11 +494,13 @@ source_set("unit_tests") {
     "//components/prefs:test_support",
     "//components/safe_browsing/content/browser/password_protection:mock_password_protection",
     "//components/safe_browsing/core/common:features",
+    "//components/security_interstitials/content:security_interstitial_page",
     "//components/sessions",
     "//components/sync:test_support",
     "//components/sync/base",
     "//components/sync_preferences:test_support",
     "//components/tabs:test_support",
+    "//components/ukm:test_support",
     "//components/variations",
     "//components/variations:test_support",
     "//components/variations/service",
@@ -488,6 +510,9 @@ source_set("unit_tests") {
     "//device/fido",
     "//device/fido/public",
     "//mojo/public/cpp/bindings",
+    "//net",
+    "//net:test_support",
+    "//services/metrics/public/cpp:ukm_builders",
     "//testing/gmock",
     "//testing/gtest",
     "//third_party/blink/public/common:headers",
@@ -504,6 +529,7 @@ source_set("unit_tests") {
       "//chrome/browser/webauthn:webauthn_request_delegate_android",
       "//components/password_manager/content/browser:test_support",
       "//components/webauthn/android",
+      "//ui/android",
     ]
   } else {
     sources += [
@@ -515,20 +541,19 @@ source_set("unit_tests") {
       "password_manager_critical_action_logger_unittest.cc",
     ]
     deps += [
+      "//chrome/browser/extensions",
       "//chrome/browser/extensions:test_support",
       "//chrome/browser/glic/test_support",
       "//chrome/browser/password_manager/password_change",
       "//chrome/browser/signin",
+      "//chrome/browser/signin:identity_test_support",
       "//chrome/browser/signin:test_support",
-      "//chrome/browser/ui/hats",
-      "//chrome/browser/ui/hats:test_support",
+      "//chrome/browser/ui/views:layout_provider",
       "//components/optimization_guide/core",
       "//components/optimization_guide/core:model_execution_test_support",
-      "//components/password_manager/core/browser/actor_login:actor_login_service_impl",
       "//components/safe_browsing/core/common:safe_browsing_prefs",
       "//components/signin/public/identity_manager:test_support",
       "//components/trusted_vault",
-      "//components/ukm:test_support",
       "//services/metrics/public/cpp:metrics_cpp",
       "//services/network:test_support",
     ]
@@ -539,6 +564,7 @@ source_set("unit_tests") {
     deps += [
       "//chrome/browser:browser_process",
       "//chrome/browser/profiles:profile",
+      "//chrome/browser/signin:identity_test_support",
       "//chrome/common:constants",
       "//components/metrics",
       "//components/password_manager/core/browser:test_support",
@@ -556,6 +582,7 @@ if (!is_android) {
 
     sources = [
       "credential_manager_browsertest.cc",
+      "password_change/detached_web_contents_browsertest.cc",
       "password_change_browsertest.cc",
       "password_change_from_checkup_browsertest.cc",
       "password_manager_browsertest.cc",
@@ -597,7 +624,7 @@ if (!is_android) {
       "//chrome/browser/ui/views/passwords/password_change:password_change_toast",
       "//chrome/common",
       "//chrome/common:constants",
-      "//chrome/test:test_support",
+      "//chrome/test/base:ui_test_utils",
       "//components/affiliations/core/browser:test_support",
       "//components/autofill/content/browser",
       "//components/autofill/content/browser:test_support",
@@ -635,9 +662,15 @@ if (!is_android) {
       "//third_party/blink/public/common:headers",
       "//ui/base",
       "//ui/events:test_support",
+      "//ui/shell_dialogs",
       "//ui/views",
+      "//ui/views:test_support",
       "//url",
     ]
+
+    if (use_ozone) {
+      deps += [ "//ui/ozone" ]
+    }
   }
 
   source_set("interactive_ui_tests") {
@@ -674,7 +707,8 @@ if (!is_android) {
         "//chrome/browser/ui/passwords",
         "//chrome/browser/ui/passwords:impl",
         "//chrome/common:constants",
-        "//chrome/test:test_support",
+        "//chrome/test/base:interactive_test_utils",
+        "//chrome/test/base:ui_test_utils",
         "//chrome/test/user_education:impl",
         "//components/autofill/content/browser",
         "//components/autofill/content/browser:test_support",
@@ -702,9 +736,35 @@ if (!is_android) {
         "//url",
       ]
 
+      if (is_win || is_mac || is_linux || is_chromeos) {
+        sources += [ "trusted_vault_unlock_signin_interactive_uitest.cc" ]
+        deps += [
+          "//chrome/browser/trusted_vault",
+          "//chrome/browser/ui/tabs:tab_enums",
+          "//chrome/browser/ui/tabs:tab_strip",
+          "//components/autofill/core/browser",
+          "//components/signin/public/base",
+          "//components/signin/public/identity_manager",
+          "//components/signin/public/identity_manager:test_support",
+          "//components/strings:components_strings",
+          "//components/sync/base",
+          "//components/trusted_vault",
+          "//google_apis",
+          "//ui/base",
+        ]
+        if (is_mac) {
+          deps += [ "//chrome/browser/ui/omnibox" ]
+        }
+        if (is_chromeos) {
+          deps += [ "//components/user_manager" ]
+        }
+      }
+
       if (!is_chromeos) {
         sources += [ "web_app_profile_switcher_interactive_uitest.cc" ]
         deps += [
+          "//chrome/browser/notifications:test_support",
+          "//chrome/browser/profiles:profile_test_util",
           "//chrome/browser/ui/profiles",
           "//chrome/browser/ui/web_applications",
           "//chrome/browser/ui/web_applications:test_support",
@@ -738,7 +798,6 @@ if (!is_android) {
       "//chrome/browser/sync:factories",
       "//chrome/browser/ui:tab_dialogs",
       "//chrome/browser/ui/passwords",
-      "//chrome/test:test_support",
       "//components/autofill/core/common",
       "//components/optimization_guide/core:features",
       "//components/password_manager/core/browser",

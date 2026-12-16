@@ -187,6 +187,7 @@ def ci_builder(
         gn_extra_configs = [],
         console_category = None,
         console_short_name = None,
+        gn_check_generated = None,
         **kwargs):
     gn_configs = ["remoteexec"] + gn_extra_configs
 
@@ -244,6 +245,7 @@ def ci_builder(
             ),
             android_config = android_config,
             clusterfuzz_archive = clusterfuzz_archive,
+            gn_check_generated = gn_check_generated,
         ),
         gn_args = gn_args.config(configs = gn_configs),
         console_view_entry = consoles.console_view_entry(
@@ -291,6 +293,7 @@ def browser_builder(
         ),
         console_category = console_category,
         console_short_name = console_short_name or default_console_short_name,
+        gn_check_generated = True,
         **kwargs
     )
 
@@ -462,6 +465,7 @@ def fuzz_target_builder(
         console_short_name = console_short_name + "-tests",
         gclient_apply_configs = gclient_apply_configs,
         gn_extra_configs = gn_configs,
+        gn_check_generated = True,
         **kwargs
     )
 
@@ -609,6 +613,7 @@ ci.builder(
             gs_acl = "public-read",
             gs_bucket = "chromium-browser-asan",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -670,6 +675,7 @@ ci_builder(
 
     # Same as chromium.android.desktop builders.
     gclient_apply_configs = ["android"],
+    gn_check_generated = True,
 
     # Largely cribbed from android-desktop-x64-compile-rel.
     gn_extra_configs = [
@@ -1079,11 +1085,13 @@ libfuzzer_linux_asan_builder(
     branch_selector = branches.selector.LINUX_BRANCHES,
     description_html = "Builds libFuzzer targets with AddressSanitizer on Linux x64 release and uploads them to ClusterFuzz.",
     ssd = None,
+    free_space = builders.free_space.high,
     build_config = builder_config.build_config.RELEASE,
     target_bits = 64,
     clusterfuzz_archive_path = "linux-release-asan/libfuzzer-linux-release",
     clusterfuzz_archive_schema_version = 1,
     execution_timeout = 5 * time.hour,
+    free_space_for_test_builder = builders.free_space.standard,
     gclient_apply_configs_for_ci = [
         "checkout_mesa",
     ],
@@ -1369,16 +1377,13 @@ libfuzzer_mac_asan_builder(
 libfuzzer_mac_asan_builder(
     name = "mac-arm64-libfuzzer-asan-rel",
     description_html = "This builder uploads libfuzzer fuzzers for Mac ARM64 using ASan.",
-    # TODO(b/538747304): Add to scheduler by removing the next two lines.
-    schedule = "triggered",
-    triggered_by = [],
     builderless = True,
     cores = None,  # Use any bot in the builderless pool.
     cpu = cpu.ARM64,
     # TODO(b/538747304): Enable gardening once green enough.
     gardener_rotations = args.ignore_default(None),
     target_arch = builder_config.target_arch.ARM,
-    args_to_exclude_from_test_builder = ["schedule", "triggered_by", "gardener_rotations"],
+    args_to_exclude_from_test_builder = ["gardener_rotations"],
     clusterfuzz_archive_path = "mac-release-asan/libfuzzer-mac-arm64-release",
     console_short_name = "arm64",
     execution_timeout = 4 * time.hour,

@@ -7,6 +7,7 @@
 #include "base/memory/values_equivalent.h"
 #include "base/no_destructor.h"
 #include "third_party/blink/renderer/platform/graphics/paint/clip_paint_property_node.h"
+#include "third_party/blink/renderer/platform/graphics/paint/paint_frame_security_origin.h"
 #include "third_party/blink/renderer/platform/graphics/paint/property_tree_state.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/blink/renderer/platform/wtf/text/format.h"
@@ -71,7 +72,6 @@ PaintPropertyChangeType EffectPaintPropertyNode::State::ComputeChange(
           other.self_or_ancestor_participates_in_view_transition ||
       needs_effect_for_2d_scale_transform !=
           other.needs_effect_for_2d_scale_transform ||
-      is_in_tainted_subtree != other.is_in_tainted_subtree ||
       is_in_drawable_canvas_subtree != other.is_in_drawable_canvas_subtree) {
     return PaintPropertyChangeType::kChangedOnlyValues;
   }
@@ -130,8 +130,18 @@ void EffectPaintPropertyNode::State::Trace(Visitor* visitor) const {
   visitor->Trace(canvas_drawable_state);
 }
 
+bool EffectPaintPropertyNode::CanvasDrawableState::operator==(
+    const CanvasDrawableState& other) const {
+  return id == other.id && paint_state == other.paint_state &&
+         base::ValuesEquivalent(frame_origin, other.frame_origin) &&
+         content_effect == other.content_effect &&
+         content_clip == other.content_clip &&
+         content_transform == other.content_transform;
+}
+
 void EffectPaintPropertyNode::CanvasDrawableState::Trace(
     Visitor* visitor) const {
+  visitor->Trace(frame_origin);
   visitor->Trace(content_effect);
   visitor->Trace(content_clip);
   visitor->Trace(content_transform);

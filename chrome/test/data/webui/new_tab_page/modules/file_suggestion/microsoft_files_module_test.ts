@@ -5,7 +5,7 @@
 import type {DisableModuleEvent, MicrosoftFilesModuleElement} from 'chrome://new-tab-page/lazy_load.js';
 import {microsoftFilesModuleDescriptor, MicrosoftFilesProxyImpl, ParentTrustedDocumentProxy} from 'chrome://new-tab-page/lazy_load.js';
 import type {File} from 'chrome://new-tab-page/new_tab_page.js';
-import {$$, MicrosoftAuthUntrustedDocumentRemote, MicrosoftFilesPageHandlerRemote, RecommendationType} from 'chrome://new-tab-page/new_tab_page.js';
+import {$$, MicrosoftAuthUntrustedDocumentRemote, MicrosoftFilesPageHandlerRemote, RecommendationType, TimeBucket} from 'chrome://new-tab-page/new_tab_page.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
@@ -24,10 +24,9 @@ suite('MicrosoftFilesModule', () => {
       modulesMicrosoftFilesName: modulesMicrosoftFilesName,
     });
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
-    handler = installMock(
-        MicrosoftFilesPageHandlerRemote,
-        mock => MicrosoftFilesProxyImpl.setInstance(
-            new MicrosoftFilesProxyImpl(mock)));
+    handler = installMock(MicrosoftFilesPageHandlerRemote, mock => {
+      MicrosoftFilesProxyImpl.setInstance(new MicrosoftFilesProxyImpl(mock));
+    });
     childDocument = installMock(
         MicrosoftAuthUntrustedDocumentRemote,
         mock => ParentTrustedDocumentProxy.setInstance(mock));
@@ -43,6 +42,8 @@ suite('MicrosoftFilesModule', () => {
         iconUrl: 'https://foo.com/',
         itemUrl: `https://foo.com/${i}`,
         recommendationType: RecommendationType.kUsed,
+        timeBucket: TimeBucket.kRecent,
+        hasMention: false,
       });
     }
     return files;

@@ -7,8 +7,8 @@ import '/strings.m.js';
 import {assert, assertInstanceof} from '//resources/js/assert.js';
 import {EventTracker} from '//resources/js/event_tracker.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
-import {PolymerElement} from '//resources/polymer/v3_0/polymer/polymer_bundled.min.js';
-import type {DomRepeat} from '//resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 
 import {BrowserProxyImpl} from './browser_proxy.js';
 import {CursorTooltipType} from './cursor_tooltip.js';
@@ -19,14 +19,15 @@ import type {BrowserProxy, LensPageCallbackRouter} from './lens.mojom-webui.js';
 import {UserAction} from './lens.mojom-webui.js';
 import {INVOCATION_SOURCE} from './lens_overlay_app.js';
 import {recordLensOverlayInteraction} from './metrics_utils.js';
-import {getTemplate} from './object_layer.html.js';
+import {getCss} from './object_layer.css.js';
+import {getHtml} from './object_layer.html.js';
 import type {OverlayObject} from './overlay_object.mojom-webui.js';
 import {Polygon_CoordinateType} from './polygon.mojom-webui.js';
 import type {Vertex} from './polygon.mojom-webui.js';
 import type {PostSelectionBoundingBox} from './post_selection_renderer.js';
 import {ScreenshotBitmapBrowserProxyImpl} from './screenshot_bitmap_browser_proxy.js';
 import {renderScreenshot} from './screenshot_utils.js';
-import type {CursorData} from './selection_overlay_base.js';
+import type {CursorData} from './selection_overlay_base_lit.js';
 import {CursorType, focusShimmerOnRegion, ShimmerControlRequester, unfocusShimmer} from './selection_utils.js';
 import type {GestureEvent} from './selection_utils.js';
 import {toPercent} from './values_converter.js';
@@ -155,7 +156,6 @@ function toCssPolygonVertex(object: OverlayObject, vertex: Vertex): string {
 export interface ObjectLayerElement {
   $: {
     highlightImgCanvas: HTMLCanvasElement,
-    objectsContainer: DomRepeat,
     objectSelectionCanvas: HTMLCanvasElement,
   };
 }
@@ -163,60 +163,55 @@ export interface ObjectLayerElement {
 /*
  * Element responsible for highlighting and selection text.
  */
-export class ObjectLayerElement extends PolymerElement {
+export class ObjectLayerElement extends CrLitElement {
   static get is() {
     return 'lens-object-layer';
   }
 
-  static get template() {
-    return getTemplate();
+  static override get styles() {
+    return getCss();
   }
 
-  static get properties() {
+  override render() {
+    return getHtml.bind(this)();
+  }
+
+  static override get properties() {
     return {
-      canvasHeight: Number,
-      canvasWidth: Number,
-      canvasPhysicalHeight: Number,
-      canvasPhysicalWidth: Number,
-      renderedObjects: {
-        type: Array,
-        value: () => [],
-      },
+      canvasHeight: {type: Number},
+      canvasWidth: {type: Number},
+      canvasPhysicalHeight: {type: Number},
+      canvasPhysicalWidth: {type: Number},
+      renderedObjects: {type: Array},
       debugMode: {
         type: Boolean,
-        value: () => loadTimeData.getBoolean('enableDebuggingMode'),
-        reflectToAttribute: true,
+        reflect: true,
       },
     };
   }
 
-  private eventTracker_: EventTracker = new EventTracker();
-  declare private canvasHeight: number;
-  declare private canvasWidth: number;
-  declare private canvasPhysicalHeight: number;
-  declare private canvasPhysicalWidth: number;
-  private context: CanvasRenderingContext2D;
+  protected accessor canvasHeight: number = 0;
+  protected accessor canvasWidth: number = 0;
+  protected accessor canvasPhysicalHeight: number = 0;
+  protected accessor canvasPhysicalWidth: number = 0;
   // The objects rendered in this layer.
-  declare private renderedObjects: OverlayObject[];
+  protected accessor renderedObjects: OverlayObject[] = [];
+  protected accessor debugMode: boolean =
+      loadTimeData.getBoolean('enableDebuggingMode');
+
+  private eventTracker_: EventTracker = new EventTracker();
+  private context: CanvasRenderingContext2D|null = null;
   // The last post selection made. Updated by events from the post selection
   // layer.
   private lastPostSelection: PostSelectionBoundingBox|null = null;
-  declare private debugMode: boolean;
   private fadeOutAnimations: Animation[] = [];
   private fadeOutTimeoutIds: number[] = [];
   private postSelectionComparisonThreshold: number =
       loadTimeData.getValue('postSelectionComparisonThreshold');
-
   private readonly router: LensPageCallbackRouter =
       BrowserProxyImpl.getInstance().callbackRouter;
   private objectsReceivedListenerId: number|null = null;
   private browserProxy: BrowserProxy = BrowserProxyImpl.getInstance();
-
-  override ready() {
-    super.ready();
-
-    this.context = this.$.objectSelectionCanvas.getContext('2d')!;
-  }
 
   override connectedCallback() {
     super.connectedCallback();
@@ -247,10 +242,33 @@ export class ObjectLayerElement extends PolymerElement {
   override disconnectedCallback() {
     super.disconnectedCallback();
 
+    this.eventTracker_.removeAll();
     // Remove listener to receive objects from C++.
     assert(this.objectsReceivedListenerId);
     this.router.removeListener(this.objectsReceivedListenerId);
     this.objectsReceivedListenerId = null;
+  }
+
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
+
+    this.context = this.$.objectSelectionCanvas.getContext('2d')!;
+  }
+
+  override updated(changedProperties: PropertyValues<this>) {
+    super.updated(changedProperties);
+
+    const changedPrivateProperties =
+        changedProperties as Map<PropertyKey, unknown>;
+    if (changedPrivateProperties.has('canvasPhysicalWidth') ||
+        changedPrivateProperties.has('canvasPhysicalHeight') ||
+        changedPrivateProperties.has('canvasWidth') ||
+        changedPrivateProperties.has('canvasHeight')) {
+      // Changing the canvas width or height resets the transform matrix.
+      assert(this.context);
+      this.context.setTransform(
+          window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
+    }
   }
 
   handleGestureEnd(event: GestureEvent): boolean {
@@ -268,59 +286,43 @@ export class ObjectLayerElement extends PolymerElement {
         selectionRegion, hasSegmentationMask(object));
 
     // Send the region to be rendered on the page.
-    this.dispatchEvent(new CustomEvent('render-post-selection', {
-      bubbles: true,
-      composed: true,
-      detail: this.getPostSelectionRegion(selectionRegion),
-    }));
+    this.fire(
+        'render-post-selection', this.getPostSelectionRegion(selectionRegion));
 
     // Display selected region context menu if able.
-    this.dispatchEvent(new CustomEvent('detect-text-in-region', {
-      bubbles: true,
-      composed: true,
-      detail: selectionRegion,
-    }));
+    this.fire('detect-text-in-region', selectionRegion);
 
     // Since the selection is made and rendering is being done by the post
     // selection layer, act as the cursor left so the segmentation is no longer
     // highlighted.
-    this.handlePointerLeave();
+    this.clearObjectHighlight();
 
     recordLensOverlayInteraction(INVOCATION_SOURCE, UserAction.kObjectClick);
 
     return true;
   }
 
-  private handlePointerEnter(event: PointerEvent) {
+  protected onObjectPointerenter_(event: PointerEvent) {
     assertInstanceof(event.target, HTMLElement);
 
     // Only continue if we have an object that has a segmentation mask and is
     // not already selected.
-    const object = this.$.objectsContainer.itemForElement(event.target);
-    if (object === null || !hasSegmentationMask(object) ||
+    const index = Number(event.target.dataset['index']);
+    const object = this.renderedObjects[index];
+    if (!object || !hasSegmentationMask(object) ||
         this.isRegionAlreadySelected(
-            this.getPostSelectionRegion(object.geometry!.boundingBox))) {
+            this.getPostSelectionRegion(object.geometry.boundingBox))) {
       return;
     }
 
     this.clearAndCancelAnimation();
+    assert(this.context);
     this.drawObject(this.context, object);
     this.focusShimmer(object);
-    this.dispatchEvent(new CustomEvent<CursorData>('set-cursor', {
-      bubbles: true,
-      composed: true,
-      detail: {cursor: CursorType.POINTER},
-    }));
-    this.dispatchEvent(
-        new CustomEvent<CursorTooltipData>('set-cursor-tooltip', {
-          bubbles: true,
-          composed: true,
-          detail: {tooltipType: CursorTooltipType.CLICK_SEARCH},
-        }));
-    this.dispatchEvent(new CustomEvent('darken-extra-scrim-opacity', {
-      bubbles: true,
-      composed: true,
-    }));
+    this.fire<CursorData>('set-cursor', {cursor: CursorType.POINTER});
+    this.fire<CursorTooltipData>(
+        'set-cursor-tooltip', {tooltipType: CursorTooltipType.CLICK_SEARCH});
+    this.fire('darken-extra-scrim-opacity');
     this.style.cursor = 'pointer';
   }
 
@@ -339,31 +341,25 @@ export class ObjectLayerElement extends PolymerElement {
         this.postSelectionComparisonThreshold;
   }
 
-  private handlePointerLeave() {
+  protected onObjectPointerleave_() {
+    this.clearObjectHighlight();
+  }
+
+  private clearObjectHighlight() {
     this.fadeOutAnimations.push(
         this.$.objectSelectionCanvas.animate({opacity: 0}, {
           duration: CURSOR_FADE_OUT_TRANSITION_DURATION,
           fill: 'forwards',
         }));
     this.fadeOutTimeoutIds.push(setTimeout(() => {
+      assert(this.context);
       this.clearCanvas(this.context);
     }, CURSOR_FADE_OUT_TRANSITION_DURATION));
     unfocusShimmer(this, ShimmerControlRequester.SEGMENTATION);
-    this.dispatchEvent(new CustomEvent<CursorData>('set-cursor', {
-      bubbles: true,
-      composed: true,
-      detail: {cursor: CursorType.DEFAULT},
-    }));
-    this.dispatchEvent(
-        new CustomEvent<CursorTooltipData>('set-cursor-tooltip', {
-          bubbles: true,
-          composed: true,
-          detail: {tooltipType: CursorTooltipType.REGION_SEARCH},
-        }));
-    this.dispatchEvent(new CustomEvent('lighten-extra-scrim-opacity', {
-      bubbles: true,
-      composed: true,
-    }));
+    this.fire<CursorData>('set-cursor', {cursor: CursorType.DEFAULT});
+    this.fire<CursorTooltipData>(
+        'set-cursor-tooltip', {tooltipType: CursorTooltipType.REGION_SEARCH});
+    this.fire('lighten-extra-scrim-opacity');
     this.style.cursor = 'unset';
   }
 
@@ -373,8 +369,6 @@ export class ObjectLayerElement extends PolymerElement {
     this.canvasHeight = height;
     this.canvasPhysicalWidth = width * window.devicePixelRatio;
     this.canvasPhysicalHeight = height * window.devicePixelRatio;
-    this.context.setTransform(
-        window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
   }
 
   private drawObject(context: CanvasRenderingContext2D, object: OverlayObject) {
@@ -535,7 +529,7 @@ export class ObjectLayerElement extends PolymerElement {
   }
 
   /** @return The CSS styles string for the given object. */
-  private getObjectStyle(object: OverlayObject): string {
+  protected getObjectStyle(object: OverlayObject): string {
     // Objects without bounding boxes are filtered out, so guaranteed that
     // geometry is not null.
     const objectBoundingBox = object.geometry.boundingBox;
@@ -589,13 +583,14 @@ export class ObjectLayerElement extends PolymerElement {
     // Find the top-most element at the clicked point that is an object.
     // elementFromPoint() may select non-object elements that have a higher
     // z-index.
-    const elementsAtPoint = this.shadowRoot!.elementsFromPoint(x, y);
+    const elementsAtPoint = this.shadowRoot.elementsFromPoint(x, y);
     for (const element of elementsAtPoint) {
-      if (!(element instanceof HTMLElement)) {
+      if (!(element instanceof HTMLElement) ||
+          !element.classList.contains('object')) {
         continue;
       }
-      const index = this.$.objectsContainer.indexForElement(element);
-      if (index !== null) {
+      const index = Number(element.dataset['index']);
+      if (!Number.isNaN(index)) {
         return index;
       }
     }
@@ -610,6 +605,7 @@ export class ObjectLayerElement extends PolymerElement {
     }
     this.fadeOutAnimations = [];
 
+    assert(this.context);
     this.clearCanvas(this.context);
     for (let i = 0; i < this.fadeOutTimeoutIds.length; i++) {
       clearTimeout(this.fadeOutTimeoutIds[i]);
@@ -619,7 +615,7 @@ export class ObjectLayerElement extends PolymerElement {
 
   // Testing method to get the objects on the page.
   getObjectNodesForTesting() {
-    return this.shadowRoot!.querySelectorAll<HTMLElement>('.object');
+    return this.shadowRoot.querySelectorAll<HTMLElement>('.object');
   }
 }
 

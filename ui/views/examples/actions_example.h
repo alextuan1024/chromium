@@ -23,7 +23,6 @@ namespace views {
 class BoxLayoutView;
 class Checkbox;
 class Combobox;
-class Textarea;
 class Textfield;
 
 namespace examples {
@@ -56,7 +55,9 @@ class VIEWS_EXAMPLES_EXPORT ActionsExample : public ExampleBase {
 
   ActionViewController action_view_controller_ = ActionViewController();
   std::vector<base::CallbackListSubscription> subscriptions_;
+  // Root actions this example adds to the global ActionManager.
   raw_ptr<actions::ActionItem> example_actions_ = nullptr;
+  raw_ptr<actions::ActionItem> control_actions_ = nullptr;
   raw_ptr<BoxLayoutView> action_panel_ = nullptr;
   raw_ptr<BoxLayoutView> control_panel_ = nullptr;
   raw_ptr<Combobox> available_controls_ = nullptr;
@@ -67,7 +68,10 @@ class VIEWS_EXAMPLES_EXPORT ActionsExample : public ExampleBase {
   raw_ptr<Checkbox> action_visible_ = nullptr;
   raw_ptr<Textfield> action_text_ = nullptr;
   raw_ptr<Textfield> action_tooltip_text_ = nullptr;
-  raw_ptr<Textarea> actions_trigger_info_ = nullptr;
+  raw_ptr<Textfield> actions_trigger_info_ = nullptr;
+
+  // Number of the next control created by CreateControl(), used in its text.
+  int control_num_ = 0;
 };
 
 }  // namespace examples

@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="hr">
+<translation id="1074351264807130949">Gemini u Chromeu upotrebljava automatsko pregledavanje za rad na vašim karticama i pomaže vam da obavite zadatke, kao što su rezervacija termina, izrada košarica i drugo. Prikazuje svoje korake i pokušava potvrditi prije poduzimanja osjetljivih koraka. Uvijek možete zaustaviti ili preuzeti zadatak.</translation>
 <translation id="1076643793026027628">Chrome automatski otvara anonimne veze na YouTube u anonimnom načinu.</translation>
 <translation id="1081114897601629648">Sljedeće zaporke nisu uvezene u Google upravitelj zaporki jer ne ispunjavaju zahtjeve.</translation>
 <translation id="1086486568852410168">Pretraži pomoću Google objektiva</translation>
@@ -138,9 +139,11 @@ Nove oznake ne mogu se spremiti na vaš račun dok neke ne izbrišete. Ako se sa
 <translation id="384394811301901750">Google Chrome trenutačno ne može upotrebljavati vaš fotoaparat</translation>
 <translation id="3863841106411295595">Dodaje unesene URL-ove na vaš popis za čitanje u Chromeu.</translation>
 <translation id="3878515067127964393">Izbjegnite kopiranje. Postavite Chrome kao zadani preglednik za iOS.</translation>
+<translation id="3894841891831283994">Isprobajte Gemini u Chromeu</translation>
 <translation id="3901001113120561395">Iskoristite sve prednosti preglednika Chrome.</translation>
 <translation id="3913386780052199712">Prijavljeni u Chrome</translation>
 <translation id="3913747277937572860">Postavite Chrome kao zadani preglednik i automatski otvorite web-sadržaj.</translation>
+<translation id="3921132130819999051">Dopustite Chromeu da pregledava umjesto vas</translation>
 <translation id="3984746313391923992">Vaša organizacija zahtijeva da ostanete odjavljeni s Chromea.</translation>
 <translation id="3988789688219830639">Chrome nema pristup fotografijama ni videozapisima. Omogućite pristup u Postavkama iOS-a &gt; Privatnost &gt; Fotografije.</translation>
 <translation id="4064699917955374540">Da biste upotrebljavali i spremali podatke iz Chromea na svoj Google račun, potvrdite da ste to vi.</translation>
@@ -243,6 +246,7 @@ Pokušajte pričekati nekoliko minuta prije prebacivanja na drugi račun. Ako sa
 <translation id="6373751563207403289">Sigurnosna provjera štiti vas od neovlaštenog pristupa podacima, nesigurnih web-lokacija i još mnogo toga. Primajte upozorenja o problemima s privatnošću ili sigurnošću koje Chrome otkrije za vas.</translation>
 <translation id="6389317667633680932">Istražite nove značajke koje će vam pomoći da iskoristite sve prednosti Chromea.</translation>
 <translation id="6427126399757991875">Vaša organizacija postavlja Chrome...</translation>
+<translation id="6453685805545451386">Obavite zadatke uz automatsko pregledavanje u Chromeu</translation>
 <translation id="6481963882741794338">Povezivanje Chromea i drugih Googleovih usluga radi personalizacije i u druge svrhe</translation>
 <translation id="6484712497741564393">Prijavljeni ste kao <ph name="EMAIL" />.
 
@@ -372,7 +376,6 @@ Vaši su podaci šifrirani vašom šifrom <ph name="TIME" /> Unesite je da biste
 <translation id="8610372330814566250">Upotrebljavajte zaporke, povijest, oznake i kreditne kartice iz Safarija u Chromeu</translation>
 <translation id="8630122478628016441">Uključite opciju Zaključaj anonimne kartice pri zatvaranju Chromea.</translation>
 <translation id="8673726683583791503">Kupnja pomoću Google objektiva</translation>
-<translation id="869525545193934083">Videozapis na cijelom zaslonu s uputama za postavljanje Chromea kao zadanog preglednika: otvorite postavke Chromea na iOS-u, dodirnite opciju Zadana aplikacija preglednika i odaberite Chrome.</translation>
 <translation id="8765470054473112089">Kad upisujete u adresnu traku ili okvir za pretraživanje, ono što upisujete Chrome šalje vašoj zadanoj tražilici kako bi vam pružio bolje prijedloge. To je isključeno u anonimnom načinu.</translation>
 <translation id="8772179140489533211">Prikazuje obavijesti za prijavu u Chrome.</translation>
 <translation id="8788269841521769222">Nećete morati pamtiti tu zaporku. Spremit će se u Google upravitelj zaporki za <ph name="EMAIL" /></translation>

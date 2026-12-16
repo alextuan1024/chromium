@@ -36,10 +36,11 @@ import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import {ensureLazyLoaded} from '../ensure_lazy_loaded.js';
 import {loadTimeData} from '../i18n_setup.js';
 import {pageVisibility} from '../page_visibility.js';
-import type {AppearancePageVisibility, PageVisibility, PrivacyPageVisibility} from '../page_visibility.js';
+import type {PageVisibility} from '../page_visibility.js';
 import {getTopLevelRoute, routes} from '../route.js';
 import {RouteObserverMixinLit} from '../router.js';
 import type {Route, SettingsRoutes} from '../router.js';
+import {getDeepLinkSettingId, showDeepLinkedSetting} from '../search/deep_link.js';
 import {combineSearchResults} from '../search_settings.js';
 
 import {getCss} from './settings_main.css.js';
@@ -82,7 +83,6 @@ export class SettingsMainElement extends SettingsMainElementBase {
 
   static override get properties() {
     return {
-      pageVisibility_: {type: Object},
       lastRoute_: {type: Object},
       routes_: {type: Object},
 
@@ -101,7 +101,6 @@ export class SettingsMainElement extends SettingsMainElementBase {
     };
   }
 
-  protected accessor pageVisibility_: PageVisibility = pageVisibility || {};
   private accessor lastRoute_: Route|null = null;
   protected accessor routes_: SettingsRoutes = routes;
   protected accessor inSearchMode_: boolean = false;
@@ -112,6 +111,9 @@ export class SettingsMainElement extends SettingsMainElementBase {
       loadTimeData.getString('settingsRefresh2026') !== '';
   accessor toolbarSpinnerActive: boolean = false;
 
+  protected readonly pageVisibility_: PageVisibility = pageVisibility;
+  protected readonly showAiPage_: boolean =
+      loadTimeData.getBoolean('showAiPage') && pageVisibility.ai;
   private eventTracker_: EventTracker = new EventTracker();
   private pendingViewSwitching_: PromiseResolver<void> = new PromiseResolver();
   private topLevelEquivalentRoute_: Route = getTopLevelRoute();
@@ -142,7 +144,8 @@ export class SettingsMainElement extends SettingsMainElementBase {
       this.hasSearched_ ||= this.inSearchMode_;
     }
     if (changedPrivateProperties.has('lastRoute_') && this.lastRoute_) {
-      for (let r: Route|null = this.lastRoute_; r !== null; r = r.parent) {
+      for (let r: Route|null = this.lastRoute_;
+           r !== null && r.section === this.lastRoute_.section; r = r.parent) {
         this.renderedRoutes_.add(r);
       }
     }
@@ -171,11 +174,15 @@ export class SettingsMainElement extends SettingsMainElementBase {
         route === routes.BASIC ? this.topLevelEquivalentRoute_ : route;
 
     if (this.lastRoute_ === effectiveRoute) {
-      // Nothing to do.
+      // Nothing to do for view switching, though a query parameter like
+      // `settingId` may have changed.
       this.pendingViewSwitching_.resolve();
+      this.focusDeepLinkedSetting_(
+          effectiveRoute, /*canRestoreBackButton=*/ false);
       return;
     }
 
+    const previousRoute = this.lastRoute_;
     this.lastRoute_ = effectiveRoute;
     await this.updateComplete;
 
@@ -192,6 +199,46 @@ export class SettingsMainElement extends SettingsMainElementBase {
     await this.$.switcher.switchView(
         sectionElement.id, 'no-animation', 'no-animation');
     this.pendingViewSwitching_.resolve();
+    // Mirrors SettingsViewMixinLit.onViewEnterStart_(), restricted to the same
+    // section so cross-section deep links to a shallower subpage still restore
+    // the back button; popstate is omitted because getDeepLinkSettingId()
+    // returns null on popstate.
+    const isNavigatingBack = !!previousRoute &&
+        previousRoute.section === effectiveRoute.section &&
+        previousRoute.depth > effectiveRoute.depth;
+    this.focusDeepLinkedSetting_(
+        effectiveRoute,
+        /*canRestoreBackButton=*/ !isNavigatingBack &&
+            effectiveRoute.isSubpage());
+  }
+
+  private async focusDeepLinkedSetting_(
+      effectiveRoute: Route, canRestoreBackButton: boolean) {
+    const settingId = getDeepLinkSettingId();
+    if (settingId === null) {
+      return;
+    }
+
+    // Many settings pages are defined in lazy_load.js; wait for them before
+    // searching the active section.
+    await ensureLazyLoaded();
+    if (!this.isConnected || this.lastRoute_ !== effectiveRoute ||
+        getDeepLinkSettingId() !== settingId) {
+      return;
+    }
+
+    const plugin = this.$.switcher.querySelector<CrLitElement&SettingsPlugin>(
+        `#${effectiveRoute.section} > *`);
+    assert(plugin instanceof CrLitElement);
+    const focused = await showDeepLinkedSetting(plugin);
+    if (!focused && canRestoreBackButton && this.isConnected &&
+        this.lastRoute_ === effectiveRoute &&
+        getDeepLinkSettingId() === settingId) {
+      // Subpages skip focusBackButton() while a deep link is pending; restore
+      // it if the target could not be focused.
+      assert(plugin.focusBackButton);
+      plugin.focusBackButton();
+    }
   }
 
   // Exposed for tests, to allow making visibility assertions about
@@ -297,16 +344,6 @@ export class SettingsMainElement extends SettingsMainElementBase {
 
   protected renderPlugin_(route: Route): boolean {
     return this.hasSearched_ || this.renderedRoutes_.has(route);
-  }
-
-  protected showPage_(
-      visibility?: boolean|AppearancePageVisibility|
-      PrivacyPageVisibility): boolean {
-    return visibility !== false;
-  }
-
-  protected showAiPage_(visibility?: boolean): boolean {
-    return loadTimeData.getBoolean('showAiPage') && this.showPage_(visibility);
   }
 
   protected showManagedHeader_(): boolean {

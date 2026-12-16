@@ -11,7 +11,6 @@ import android.provider.Browser;
 import android.text.TextUtils;
 
 import androidx.test.core.app.ApplicationProvider;
-import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.runner.lifecycle.Stage;
 
 import org.junit.Assert;
@@ -22,23 +21,12 @@ import org.chromium.base.IntentUtils;
 import org.chromium.base.Log;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.ApplicationTestUtils;
-import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
-import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.password_manager.PasswordManagerTestHelper;
-import org.chromium.chrome.browser.tab.Tab;
-import org.chromium.chrome.browser.tab.TabCreationState;
-import org.chromium.chrome.browser.tab.TabLaunchType;
-import org.chromium.chrome.browser.tab.TabSelectionType;
-import org.chromium.chrome.browser.tabmodel.TabModel;
-import org.chromium.chrome.browser.tabmodel.TabModelObserver;
-import org.chromium.chrome.test.util.ChromeTabUtils;
-import org.chromium.chrome.test.util.MenuUtils;
-
-import java.util.concurrent.TimeoutException;
 
 /** Custom ActivityTestRule for tests using ChromeTabbedActivity */
 public class ChromeTabbedActivityTestRule extends ChromeActivityTestRule<ChromeTabbedActivity> {
@@ -129,7 +117,7 @@ public class ChromeTabbedActivityTestRule extends ChromeActivityTestRule<ChromeT
     public void startMainActivityOnIncognitoBlankPage() {
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.addCategory(Intent.CATEGORY_LAUNCHER);
-        intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
+        intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
         prepareUrlIntent(intent, "about:blank");
         intent.putExtra(
                 Browser.EXTRA_APPLICATION_ID,
@@ -170,61 +158,6 @@ public class ChromeTabbedActivityTestRule extends ChromeActivityTestRule<ChromeT
     }
 
     /**
-     * Open an incognito tab by invoking the 'new incognito' menu item. Returns when receiving the
-     * 'PAGE_LOAD_FINISHED' notification.
-     *
-     * @deprecated Prefer public transit APIs when possible.
-     */
-    public Tab newIncognitoTabFromMenu() {
-        final CallbackHelper createdCallback = new CallbackHelper();
-        final CallbackHelper selectedCallback = new CallbackHelper();
-
-        TabModel incognitoTabModel = getActivity().getTabModelSelector().getModel(true);
-        TabModelObserver observer =
-                new TabModelObserver() {
-                    @Override
-                    public void didAddTab(
-                            Tab tab,
-                            @TabLaunchType int type,
-                            @TabCreationState int creationState,
-                            boolean markedForSelection) {
-                        createdCallback.notifyCalled();
-                    }
-
-                    @Override
-                    public void didSelectTab(Tab tab, @TabSelectionType int type, int lastId) {
-                        selectedCallback.notifyCalled();
-                    }
-                };
-        ThreadUtils.runOnUiThreadBlocking(() -> incognitoTabModel.addObserver(observer));
-
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                getActivity(),
-                R.id.new_incognito_tab_menu_id);
-
-        try {
-            createdCallback.waitForCallback(0);
-        } catch (TimeoutException ex) {
-            throw new AssertionError("Never received tab created event", ex);
-        }
-        try {
-            selectedCallback.waitForCallback(0);
-        } catch (TimeoutException ex) {
-            throw new AssertionError("Never received tab selected event", ex);
-        }
-        ThreadUtils.runOnUiThreadBlocking(() -> incognitoTabModel.removeObserver(observer));
-
-        Tab tab = getActivityTab();
-
-        ChromeTabUtils.waitForTabPageLoaded(tab, (String) null);
-        ChromeTabUtils.waitForNtpLoaded(tab);
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
-        Log.d(TAG, "newIncognitoTabFromMenu <<");
-        return tab;
-    }
-
-    /**
      * Opens a new incognito window from the app menu.
      *
      * <p>This method will return when the new incognito window is opened and its tab becomes
@@ -237,10 +170,15 @@ public class ChromeTabbedActivityTestRule extends ChromeActivityTestRule<ChromeT
         assert IncognitoUtils.shouldOpenIncognitoAsWindow()
                 : "This method shouldn't be called when we shouldn't open incognito windows";
 
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                getActivity(),
-                R.id.new_incognito_window_menu_id);
+        // ChromeTriggers is in chrome_java_transit, which this target can't depend on.
+        boolean handled =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () ->
+                                getActivity()
+                                        .onMenuOrKeyboardAction(
+                                                R.id.new_incognito_window_menu_id,
+                                                /* fromMenu= */ true));
+        Assert.assertTrue("Could not open a new incognito window from the menu handler.", handled);
 
         // Use an array of one element to capture the ChromeTabbedActivity in the lambda below.
         // This is because we need something that's effectively final.

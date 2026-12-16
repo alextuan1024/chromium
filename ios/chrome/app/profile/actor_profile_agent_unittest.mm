@@ -15,6 +15,7 @@
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
+#import "base/test/test_future.h"
 #import "base/time/time.h"
 #import "components/actor/core/task_source_info.h"
 #import "ios/chrome/app/application_delegate/app_state.h"
@@ -28,7 +29,9 @@
 #import "ios/chrome/browser/intelligence/actor/model/actor_service.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_service_factory.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_task_background_worker.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_task_options.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_types.h"
+#import "ios/chrome/browser/intelligence/actor/public/enterprise_policy_checker.h"
 #import "ios/chrome/browser/intelligence/actor/test/fake_actor_task_intervention_delegate.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
@@ -88,8 +91,10 @@ class ActorProfileAgentTest : public PlatformTest {
         {kPageActionMenu, kActorTools, kGeminiActor,
          kEnableBackgroundContinuedProcessing},
         {});
-    actor::ActorServiceFactory::GetInstance();
-    profile_ = TestProfileIOS::Builder().Build();
+    TestProfileIOS::Builder builder;
+    builder.AddTestingFactory(actor::ActorServiceFactory::GetInstance(),
+                              actor::ActorServiceFactory::GetDefaultFactory());
+    profile_ = std::move(builder).Build();
 
     mock_app_state_ = OCMClassMock([AppState class]);
     mock_app_agent_ =
@@ -112,22 +117,26 @@ class ActorProfileAgentTest : public PlatformTest {
     return actor::ActorServiceFactory::GetForProfile(profile_.get());
   }
 
-  // Creates a task titled `title` in the profile's actor service.
+  // Creates a task titled `title` in the profile's actor service and waits
+  // until it is active.
   actor::ActorTaskId CreateTask(const std::string& title) {
-    return service()->CreateTask(
-        title,
-        actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kTest,
-                              /*id=*/std::nullopt),
-        /*allow_incognito_web_states=*/false);
+    base::test::TestFuture<actor::ActorTaskId, bool> future;
+    actor::ActorTaskId task_id = service()->CreateTask(
+        actor::ActorTaskOptions(
+            title, actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kTest),
+            policy_checker_.GetWeakPtr()),
+        future.GetCallback());
+    auto [created_id, success] = future.Take();
+    EXPECT_EQ(task_id, created_id);
+    EXPECT_TRUE(success);
+    return task_id;
   }
 
   // Interrupts the task identified by `task_id` so that it waits on the user,
   // and waits until the interrupt requested the user's confirmation.
   void InterruptTask(actor::ActorTaskId task_id) {
     service()->SetTaskInterventionDelegate(task_id, intervention_delegate_);
-    actor::ConfirmationInterrupt confirmation;
-    confirmation.title = "Please confirm";
-    confirmation.button_text = "Continue";
+    actor::ConfirmationInterrupt confirmation{.message = "Please confirm"};
     service()->InterruptTask(task_id, std::move(confirmation),
                              base::DoNothing());
     ASSERT_TRUE(base::test::RunUntil(
@@ -174,6 +183,7 @@ class ActorProfileAgentTest : public PlatformTest {
   base::test::ScopedFeatureList scoped_feature_list_;
   web::WebTaskEnvironment task_environment_{
       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  actor::NullEnterprisePolicyChecker policy_checker_;
   web::ScopedTestingWebClient web_client_;
   std::unique_ptr<TestProfileIOS> profile_;
   id mock_app_state_;
@@ -187,14 +197,16 @@ class ActorProfileAgentTest : public PlatformTest {
   std::vector<std::unique_ptr<web::FakeWebState>> owned_web_states_;
 };
 
-// Fixture for tests that need background continued processing to be available;
-// they are skipped in configurations where it is not.
+// Fixture for tests that need Gemini Actor backgrounding to be available;
+// they are skipped in configurations where it is not (e.g. before iOS 27).
 class ActorProfileAgentBackgroundingTest : public ActorProfileAgentTest {
  protected:
   void SetUp() override {
     ActorProfileAgentTest::SetUp();
     if (!IsGeminiActorBackgroundingEnabled()) {
-      GTEST_SKIP() << "Backgrounding is unavailable in this configuration.";
+      GTEST_SKIP() << "Requires Gemini Actor backgrounding (iOS 27+ on "
+                      "supported form factors); disabled behavior is covered "
+                      "by ActorProfileAgentTest.";
     }
   }
 };
@@ -224,25 +236,49 @@ TEST_F(ActorProfileAgentTest, NoRequestsWithoutProfile) {
 // Tests that no request is returned without an actor service, and that asking
 // does not create the service.
 TEST_F(ActorProfileAgentTest, NoRequestsWithoutServiceAndNoServiceCreation) {
+  std::unique_ptr<TestProfileIOS> profile_without_service =
+      TestProfileIOS::Builder().Build();
+  profile_state_.profile = profile_without_service.get();
   [profile_state_ addAgent:agent_];
 
   EXPECT_NSEQ(@[], agent_.continuedProcessingTaskRequests);
-  EXPECT_EQ(nullptr,
-            actor::ActorServiceFactory::GetForProfileIfExists(profile_.get()));
+  EXPECT_EQ(nullptr, actor::ActorServiceFactory::GetForProfileIfExists(
+                         profile_without_service.get()));
+  profile_state_.profile = nullptr;
 }
 
-// Tests that a service created after an empty ask is picked up by later asks,
-// i.e. the agent does not remember the service's absence.
-TEST_F(ActorProfileAgentBackgroundingTest,
-       RequestsTasksOfServiceCreatedAfterFirstAsk) {
+// Tests that tasks from a profile attached after an empty ask are picked up by
+// later asks, i.e. the agent does not remember the service's absence,
+// returning a request when backgrounding is available and recording
+// `kBackgroundingDisabled` when it is not.
+TEST_F(ActorProfileAgentTest, RequestsTasksOfServiceCreatedAfterFirstAsk) {
+  base::HistogramTester histogram_tester;
+  profile_state_.profile = nullptr;
   [profile_state_ addAgent:agent_];
   ASSERT_NSEQ(@[], agent_.continuedProcessingTaskRequests);
+  histogram_tester.ExpectTotalCount(
+      actor::kActorBackgroundTaskRequestEligibilityHistogram, 0);
 
+  profile_state_.profile = profile_.get();
   actor::ActorTaskId task_id = CreateTask("Task");
   NSArray<BackgroundContinuedProcessingTaskRequest*>* requests =
       agent_.continuedProcessingTaskRequests;
 
-  EXPECT_NSEQ(@[ IdentifierForTaskId(task_id) ], Identifiers(requests));
+  if (IsGeminiActorBackgroundingEnabled()) {
+    EXPECT_NSEQ(@[ IdentifierForTaskId(task_id) ], Identifiers(requests));
+    histogram_tester.ExpectUniqueSample(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, true, 1);
+    histogram_tester.ExpectTotalCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram, 0);
+  } else {
+    EXPECT_NSEQ(@[], requests);
+    histogram_tester.ExpectUniqueSample(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, false, 1);
+    histogram_tester.ExpectUniqueSample(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kBackgroundingDisabled,
+        1);
+  }
 }
 
 // Tests that the agent builds one request per eligible task, identified by the
@@ -266,9 +302,11 @@ TEST_F(ActorProfileAgentBackgroundingTest, OneRequestPerEligibleTask) {
   EXPECT_NSEQ(@"Second", requests[1].configuration.title);
 }
 
-// Tests that the request eligibility of each active task's background
-// worker is recorded on background entry.
-TEST_F(ActorProfileAgentBackgroundingTest, RecordsRequestEligibilityPerWorker) {
+// Tests that the request eligibility of each active task's background worker
+// is recorded on background entry, returning requests for eligible tasks when
+// backgrounding is available and recording `kBackgroundingDisabled` alongside
+// state ineligibility when it is not.
+TEST_F(ActorProfileAgentTest, RecordsRequestEligibilityPerWorker) {
   base::HistogramTester histogram_tester;
   [profile_state_ addAgent:agent_];
   CreateTask("First");
@@ -281,21 +319,41 @@ TEST_F(ActorProfileAgentBackgroundingTest, RecordsRequestEligibilityPerWorker) {
   NSArray<BackgroundContinuedProcessingTaskRequest*>* requests =
       agent_.continuedProcessingTaskRequests;
 
-  ASSERT_EQ(2u, requests.count);
-  histogram_tester.ExpectBucketCount(
-      actor::kActorBackgroundTaskRequestEligibilityHistogram, true, 2);
-  histogram_tester.ExpectBucketCount(
-      actor::kActorBackgroundTaskRequestEligibilityHistogram, false, 2);
-  histogram_tester.ExpectTotalCount(
-      actor::kActorBackgroundTaskRequestEligibilityHistogram, 4);
-  histogram_tester.ExpectBucketCount(
-      actor::kActorBackgroundTaskIneligibilityReasonHistogram,
-      actor::ActorBackgroundTaskIneligibilityReason::kAlreadyHasContext, 1);
-  histogram_tester.ExpectBucketCount(
-      actor::kActorBackgroundTaskIneligibilityReasonHistogram,
-      actor::ActorBackgroundTaskIneligibilityReason::kStateDoesNotKeepAlive, 1);
-  histogram_tester.ExpectTotalCount(
-      actor::kActorBackgroundTaskIneligibilityReasonHistogram, 2);
+  if (IsGeminiActorBackgroundingEnabled()) {
+    ASSERT_EQ(2u, requests.count);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, true, 2);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, false, 2);
+    histogram_tester.ExpectTotalCount(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, 4);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kAlreadyHasContext, 1);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kStateDoesNotKeepAlive,
+        1);
+    histogram_tester.ExpectTotalCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram, 2);
+  } else {
+    EXPECT_EQ(0u, requests.count);
+    histogram_tester.ExpectUniqueSample(
+        actor::kActorBackgroundTaskRequestEligibilityHistogram, false, 4);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kBackgroundingDisabled,
+        4);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kStateDoesNotKeepAlive,
+        1);
+    histogram_tester.ExpectBucketCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram,
+        actor::ActorBackgroundTaskIneligibilityReason::kAlreadyHasContext, 0);
+    histogram_tester.ExpectTotalCount(
+        actor::kActorBackgroundTaskIneligibilityReasonHistogram, 5);
+  }
 }
 
 // Tests that a task is recorded as ineligible with `kBackgroundingDisabled`
@@ -452,12 +510,12 @@ TEST_F(ActorProfileAgentTest, DoesNotObserveForeground) {
       respondsToSelector:@selector(backgroundProcessingBecameUnnecessary)]);
 }
 
-// Tests that scene activation level changes reach the task workers: the
-// heartbeat of a task controlling a shown tab starts as soon as the profile's
-// only scene leaves the foreground active level, keeps running through
-// further levels, and stops when the scene returns to it.
-TEST_F(ActorProfileAgentBackgroundingTest,
-       HeartbeatFollowsSceneActivationLevel) {
+// Tests that scene activation level changes reach the task workers: when
+// backgrounding is available, the heartbeat of a task controlling a shown tab
+// starts as soon as the profile's only scene leaves the foreground active
+// level, keeps running through further levels, and stops when the scene
+// returns; when unavailable, no heartbeat pings are sent.
+TEST_F(ActorProfileAgentTest, HeartbeatFollowsSceneActivationLevel) {
   [profile_state_ addAgent:agent_];
   SceneState* scene_state = ConnectScene(SceneActivationLevelForegroundActive);
   actor::ActorTaskId task_id = CreateTask("Task");
@@ -467,17 +525,22 @@ TEST_F(ActorProfileAgentBackgroundingTest,
   task_environment_.FastForwardBy(base::Milliseconds(800));
   EXPECT_EQ(0u, main_frame->GetJavaScriptCallHistory().size());
 
+  const bool backgrounding_enabled = IsGeminiActorBackgroundingEnabled();
+
   scene_state.activationLevel = SceneActivationLevelForegroundInactive;
   task_environment_.FastForwardBy(base::Milliseconds(400));
-  EXPECT_EQ(1u, main_frame->GetJavaScriptCallHistory().size());
+  EXPECT_EQ(backgrounding_enabled ? 1u : 0u,
+            main_frame->GetJavaScriptCallHistory().size());
 
   scene_state.activationLevel = SceneActivationLevelBackground;
   task_environment_.FastForwardBy(base::Milliseconds(400));
-  EXPECT_EQ(2u, main_frame->GetJavaScriptCallHistory().size());
+  EXPECT_EQ(backgrounding_enabled ? 2u : 0u,
+            main_frame->GetJavaScriptCallHistory().size());
 
   scene_state.activationLevel = SceneActivationLevelForegroundActive;
   task_environment_.FastForwardBy(base::Milliseconds(800));
-  EXPECT_EQ(2u, main_frame->GetJavaScriptCallHistory().size());
+  EXPECT_EQ(backgrounding_enabled ? 2u : 0u,
+            main_frame->GetJavaScriptCallHistory().size());
 }
 
 // Tests that with several scenes, the heartbeat runs while any scene of the
@@ -515,12 +578,16 @@ TEST_F(ActorProfileAgentBackgroundingTest,
 // Tests that a scene transition without an actor service is a no-op that does
 // not create the service.
 TEST_F(ActorProfileAgentTest, SceneTransitionWithoutServiceDoesNotCreateIt) {
+  std::unique_ptr<TestProfileIOS> profile_without_service =
+      TestProfileIOS::Builder().Build();
+  profile_state_.profile = profile_without_service.get();
   [profile_state_ addAgent:agent_];
   SceneState* scene_state = [[SceneState alloc] init];
 
   [agent_ sceneState:scene_state
       transitionedToActivationLevel:SceneActivationLevelBackground];
 
-  EXPECT_EQ(nullptr,
-            actor::ActorServiceFactory::GetForProfileIfExists(profile_.get()));
+  EXPECT_EQ(nullptr, actor::ActorServiceFactory::GetForProfileIfExists(
+                         profile_without_service.get()));
+  profile_state_.profile = nullptr;
 }

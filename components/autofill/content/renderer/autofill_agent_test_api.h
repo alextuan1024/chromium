@@ -7,12 +7,17 @@
 
 #include "base/memory/raw_ref.h"
 #include "base/types/optional_ref.h"
+#include "build/build_config.h"
 #include "components/autofill/content/renderer/autofill_agent.h"
+#if !BUILDFLAG(IS_ANDROID)
 #include "components/autofill/content/renderer/javascript_autofill_tracker.h"
+#endif
 #include "components/autofill/content/renderer/password_autofill_agent.h"
 #include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-shared.h"
 
 namespace autofill {
+
+class FrameBoundOneShotTimer;
 
 class AutofillAgentTestApi {
  public:
@@ -49,7 +54,7 @@ class AutofillAgentTestApi {
   }
 
   bool is_popup_possibly_visible() const {
-    return agent_->is_popup_possibly_visible_;
+    return agent_->popup_state_.is_maybe_visible();
   }
 
   void TextFieldValueChanged(const blink::WebFormControlElement& element) {
@@ -98,7 +103,7 @@ class AutofillAgentTestApi {
     return agent_->password_autofill_agent_.get();
   }
 
-  const base::OneShotTimer& process_forms_after_dynamic_change_timer() {
+  const FrameBoundOneShotTimer& process_forms_after_dynamic_change_timer() {
     return agent_->process_forms_after_dynamic_change_timer_;
   }
 
@@ -106,9 +111,11 @@ class AutofillAgentTestApi {
     return agent_->email_verification_handler_;
   }
 
+#if !BUILDFLAG(IS_ANDROID)
   JavaScriptAutofillTracker& javascript_autofill_tracker() {
     return agent_->javascript_autofill_tracker_;
   }
+#endif
 
   base::WeakPtr<AutofillAgent> GetWeakPtr() {
     return agent_->weak_ptr_factory_.GetWeakPtr();

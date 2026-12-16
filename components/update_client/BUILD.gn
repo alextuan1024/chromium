@@ -11,6 +11,8 @@ source_set("network_impl") {
     "net/network_chromium.h",
     "net/network_impl.cc",
     "net/network_impl.h",
+    "net/resumable_file_writer.cc",
+    "net/resumable_file_writer.h",
   ]
 
   deps = [
@@ -107,6 +109,7 @@ static_library("update_client") {
     "crx_update_item.h",
     "delta_patch_operation.cc",
     "delta_patch_operation.h",
+    "network.cc",
     "network.h",
     "op_download.cc",
     "op_download.h",
@@ -150,7 +153,6 @@ static_library("update_client") {
     "task_traits.h",
     "task_update.cc",
     "task_update.h",
-    "timed_callback.h",
     "unpacker.cc",
     "unpacker.h",
     "unzipper.h",
@@ -310,7 +312,10 @@ source_set("unit_tests") {
     "action_runner_unittest.cc",
     "cancellation_unittest.cc",
     "crx_cache_unittest.cc",
+    "net/resumable_file_writer_unittest.cc",
+    "network_unittest.cc",
     "op_download_unittest.cc",
+    "op_install_unittest.cc",
     "op_puffin_unittest.cc",
     "op_space_check_unittest.cc",
     "op_xz_unittest.cc",
@@ -323,7 +328,6 @@ source_set("unit_tests") {
     "protocol_serializer_json_unittest.cc",
     "protocol_serializer_unittest.cc",
     "request_sender_unittest.cc",
-    "timed_callback_unittest.cc",
     "unpacker_unittest.cc",
     "update_checker_unittest.cc",
     "update_client_unittest.cc",
@@ -334,6 +338,7 @@ source_set("unit_tests") {
   if (!disable_file_support) {
     sources += [
       "crx_downloader_unittest.cc",
+      "net/network_impl_unittest.cc",
       "url_fetcher_downloader_unittest.cc",
     ]
 
@@ -358,6 +363,7 @@ source_set("unit_tests") {
     ":unzip_impl",
     ":update_client",
     "//base",
+    "//base/test:test_support",
     "//build:branding_buildflags",
     "//components/client_update_protocol",
     "//components/crx_file",
@@ -368,6 +374,7 @@ source_set("unit_tests") {
     "//components/services/unzip:in_process",
     "//components/version_info",
     "//crypto",
+    "//mojo/public/cpp/system",
     "//net:test_support",
     "//services/network:test_support",
     "//services/network/public/cpp",

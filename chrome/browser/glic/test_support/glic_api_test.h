@@ -18,6 +18,7 @@
 #include "chrome/browser/glic/host/host.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_provider_latch.h"
+#include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/glic/test_support/glic_browser_test.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_switches.h"
@@ -165,32 +166,6 @@ struct ExecuteTestOptions {
   std::string_view should_fail_with_error;
 };
 
-// Observes the state of the WebUI hosted in the glic window.
-class WebUIStateListener : public Host::Observer {
- public:
-  explicit WebUIStateListener(Host* host);
-
-  ~WebUIStateListener() override;
-
-  void WebUiStateChanged(mojom::WebUiState state) override;
-
-  // Returns if `state` has been seen. Consumes all observed states up to the
-  // point where this state is seen.
-  void WaitForWebUiState(mojom::WebUiState state);
-
-  // Returns true if `state` has been seen. Should not be used in combination
-  // with `WaitForWebUiState`.
-  bool SawState(mojom::WebUiState state) const {
-    return std::ranges::contains(states_, state);
-  }
-
- private:
-  bool HasState(mojom::WebUiState state);
-
-  base::WeakPtr<Host> host_;
-  std::deque<mojom::WebUiState> states_;
-};
-
 template <typename T>
 class GlicApiBrowserTestMixin : public T {
  private:
@@ -233,8 +208,13 @@ class GlicApiBrowserTestMixin : public T {
                  // Shorten transition times.
                  {features::kGlicPreLoadingTimeMs.name, "20"},
                  {features::kGlicMinLoadingTimeMs.name, "40"},
-                 // Lengthen max loading time.
+    // Lengthen max loading time.
+#if defined(ADDRESS_SANITIZER) || defined(THREAD_SANITIZER) || \
+    defined(MEMORY_SANITIZER)
+                 {features::kGlicMaxLoadingTimeMs.name, "120000"},
+#else
                  {features::kGlicMaxLoadingTimeMs.name, "30000"},
+#endif
              }},
         },
         /*disabled_features=*/
@@ -306,9 +286,12 @@ class GlicApiBrowserTestMixin : public T {
     }
     Profile* profile =
         Profile::FromBrowserContext(glic_guest_frame->GetBrowserContext());
-    init_dict.Set("isGeic",
-                  profile && GlicProviderLatch::GetProviderForTesting(
-                                 *profile) == GlicProvider::kGeminiEnterprise);
+    const bool is_geic =
+        profile && GlicProviderLatch::GetProviderForTesting(*profile) ==
+                       GlicProvider::kGeminiEnterprise;
+    init_dict.Set(
+        "pinOnBindEnabled",
+        !is_geic || base::FeatureList::IsEnabled(features::kGeicPinOnBind));
     std::string test_init_data = base::WriteJson(init_dict).value_or("");
     // Store `frame_id` early to avoid evaluation-order use-after-free if
     // `EvalJs` yields and the frame is destroyed.
@@ -357,12 +340,17 @@ class GlicApiBrowserTestMixin : public T {
     // by every Glic API test. Grow slowly (1.25x) up to 2 s so slow bots that
     // take many seconds to load are not flooded with EvalJs checks.
     auto sleep_time = base::Milliseconds(25);
-    content::RenderFrameHost* frame = nullptr;
-    content::RenderFrameHost* last_frame = nullptr;
+    content::GlobalRenderFrameHostId last_frame_id;
+    auto get_guest_frame_url = [&]() -> std::string {
+      content::RenderFrameHost* current_frame =
+          FindGlicGuestMainFrame(instance);
+      return current_frame ? current_frame->GetLastCommittedURL().spec()
+                           : "not found";
+    };
     while (base::TimeTicks::Now() < end_time) {
       // Note: Sometimes the previous guest frame is still around, but it won't
       // have the runApiTest function. Loop until both conditions are met.
-      frame = FindGlicGuestMainFrame(instance);
+      content::RenderFrameHost* frame = FindGlicGuestMainFrame(instance);
       // Note, these checks look overly cautious because calling EvalJs
       // will sometimes crash if a frame is not in a good state.
       content::RenderFrameHost* rfh =
@@ -375,15 +363,16 @@ class GlicApiBrowserTestMixin : public T {
               content::RenderFrameHost::LifecycleState::kActive &&
           guest_contents && !guest_contents->IsBeingDestroyed() &&
           guest_contents->GetPrimaryMainFrame() == rfh) {
+        const content::GlobalRenderFrameHostId rfh_id = rfh->GetGlobalId();
 #if !BUILDFLAG(IS_ANDROID)
-        if (rfh != last_frame && rfh->GetProcess()) {
+        if (rfh_id != last_frame_id && rfh->GetProcess()) {
           rfh->GetProcess()->SetPriorityOverride(
               base::Process::Priority::kUserVisible);
         }
 #else
-        (void)last_frame;  // Unused on Android.
+        (void)last_frame_id;  // Unused on Android.
 #endif
-        last_frame = rfh;
+        last_frame_id = rfh_id;
         auto result =
             content::EvalJs(rfh, {"typeof runApiTest !== 'undefined'"});
         if (result.is_ok() && result.ExtractBool()) {
@@ -392,16 +381,15 @@ class GlicApiBrowserTestMixin : public T {
       }
       if (base::TimeTicks::Now() > next_message_time) {
         LOG(INFO) << "Waiting for guest frame. Guest frame: "
-                  << (frame ? frame->GetLastCommittedURL().spec()
-                            : "not found");
+                  << get_guest_frame_url();
         next_message_time = base::TimeTicks::Now() + base::Seconds(2);
       }
       sleepWithRunLoop(sleep_time);
       sleep_time = std::min(base::Seconds(2), sleep_time * 1.25);
     }
-    return base::unexpected(base::StrCat(
-        {"Timed out waiting for guest frame. Guest frame: ",
-         (frame ? frame->GetLastCommittedURL().spec() : "not found")}));
+    return base::unexpected(
+        base::StrCat({"Timed out waiting for guest frame. Guest frame: ",
+                      get_guest_frame_url()}));
   }
 
   void sleepWithRunLoop(base::TimeDelta duration) {

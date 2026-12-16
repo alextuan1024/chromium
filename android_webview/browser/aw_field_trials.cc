@@ -189,6 +189,11 @@ void AwFieldTrials::RegisterFeatureOverrides(base::FeatureList* feature_list) {
   aw_feature_overrides.DisableFeature(
       ::payments::features::kThreeDSecureTelemetry);
 
+  // DISABLED_INCOMPATIBLE: Checkout Telemetry relies on Chrome's Optimization
+  // Guide merchant allowlist, which is not available in WebView, and logging
+  // without an allowlist would be too noisy.
+  aw_feature_overrides.DisableFeature(::payments::features::kCheckoutTelemetry);
+
   // WebView does not support overlay fullscreen yet for video overlays.
   aw_feature_overrides.DisableFeature(media::kOverlayFullscreenVideo);
 
@@ -255,6 +260,11 @@ void AwFieldTrials::RegisterFeatureOverrides(base::FeatureList* feature_list) {
   aw_feature_overrides.DisableFeature(
       net::features::kStaticKeyPinningEnforcement);
 
+  // DISABLED_OTHER: Like static key pinning enforcement, this is disabled
+  // because webview follows android's certificate requirements, not chrome's.
+  aw_feature_overrides.DisableFeature(
+      net::features::kEnforceStrongKeysPreloadList);
+
   // DISABLED_TEMPORARY: FedCM is not yet supported on WebView.
   aw_feature_overrides.DisableFeature(::features::kFedCm);
 
@@ -315,11 +325,15 @@ void AwFieldTrials::RegisterFeatureOverrides(base::FeatureList* feature_list) {
   aw_feature_overrides.DisableFeature(
       blink::features::kNavigationPredictorNewViewportFeatures);
 
-  // DISABLED_INCOMPATIBLE: This feature is global for the process and thus
-  // should not be enabled by WebView because this will interfere with the host
-  // app.
-  aw_feature_overrides.DisableFeature(
-      base::features::kPartitionAllocMemoryTagging);
+  // PartitionAlloc's MTE setup runs process-wide and would interfere with the
+  // host app. Disabling kPartitionAllocMemoryTagging alone does not skip MTE
+  // initialization, because PartitionAllocSupport still queries prctl(),
+  // enables PA tagging if the host app started in SYNC mode, or calls mallopt()
+  // to disable MTE process-wide for the host app. Enable
+  // kKillPartitionAllocMemoryTagging so WebView skips all PartitionAlloc MTE
+  // code completely.
+  aw_feature_overrides.EnableFeature(
+      base::features::kKillPartitionAllocMemoryTagging);
 
   // Disable Topics on WebView.
   aw_feature_overrides.DisableFeature(network::features::kBrowsingTopics);
@@ -372,6 +386,11 @@ void AwFieldTrials::RegisterFeatureOverrides(base::FeatureList* feature_list) {
   // so it can be rolled out using Finch.
   aw_feature_overrides.DisableFeature(::features::kGpuPersistentCache);
 
+  // DISABLED_TEMPORARY: https://crbug.com/591697112. VulkanImaginationMSAA is
+  // enabled by default on Clank but not on WebView yet. Disable it by default
+  // so it can be rolled out using Finch.
+  aw_feature_overrides.DisableFeature(::features::kVulkanImaginationMSAA);
+
   // Don't pass the data about browser window position on screen to WebView.
   aw_feature_overrides.DisableFeature(ui::kAndroidUseCorrectWindowBounds);
 
@@ -422,4 +441,14 @@ void AwFieldTrials::RegisterFeatureOverrides(base::FeatureList* feature_list) {
   // context menu or dropdown selection menu.
   aw_feature_overrides.DisableFeature(
       blink::features::kAndroidKeyboardContextMenu);
+
+  // DISABLED_TEMPORARY: AndroidAdaptiveAffinityMode was only evaluated on
+  // Android and Android Desktop, not Android WebView.
+  aw_feature_overrides.DisableFeature(blink::features::kUsePerformanceHelper);
+
+  // DISABLED_INCOMPATIBLE: Global Privacy Control is backed by Chrome's
+  // Universal Opt-Out settings, which are not available in WebView. Do not
+  // expose navigator.globalPrivacyControl in WebView.
+  aw_feature_overrides.DisableFeature(
+      blink::features::kGlobalPrivacyControlApi);
 }

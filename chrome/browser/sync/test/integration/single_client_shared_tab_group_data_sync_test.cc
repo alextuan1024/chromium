@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/uuid.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/sync/test/integration/saved_tab_groups_helper.h"
@@ -256,10 +257,11 @@ class SingleClientSharedTabGroupDataSyncTest
 
   void MakeTabGroupShared(const LocalTabGroupID& local_group_id,
                           const syncer::CollaborationId& collaboration_id) {
-    // TODO(crbug.com/382557489): use the proper callback.
+    base::test::TestFuture<TabGroupSyncService::TabGroupSharingResult> future;
     GetTabGroupSyncService()->MakeTabGroupShared(
-        local_group_id, collaboration_id,
-        TabGroupSyncService::TabGroupSharingCallback());
+        local_group_id, collaboration_id, future.GetCallback());
+    EXPECT_EQ(future.Get(),
+              TabGroupSyncService::TabGroupSharingResult::kSuccess);
   }
 
   void InjectTombstoneToFakeServer(
@@ -383,6 +385,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,
 
   ASSERT_TRUE(
       ServerSavedTabGroupMatchChecker(
+          GetFakeServer(),
           UnorderedElementsAre(
               HasSpecificsSavedTabGroup(
                   "title", sync_pb::SavedTabGroup::SAVED_TAB_GROUP_COLOR_BLUE),
@@ -392,6 +395,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,
   // Add the user to the collaboration before making any changes (to prevent
   // filtration of local entities on GetUpdates before Commit).
   GetFakeServer()->AddCollaboration(kCollaborationId);
+  RegisterCollaboration(kCollaborationId);
 
   // Transition the saved tab group to shared tab group.
   MakeTabGroupShared(local_group_id, kCollaborationId);
@@ -402,6 +406,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,
   // TODO(crbug.com/374221675): test the case that title is from optimization
   // guide.
   EXPECT_TRUE(ServerSharedTabGroupMatchChecker(
+                  GetFakeServer(),
                   UnorderedElementsAre(
                       HasSpecificsSharedTabGroup("title",
                                                  sync_pb::SharedTabGroup::BLUE),
@@ -470,6 +475,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,
 
   ASSERT_TRUE(
       ServerSavedTabGroupMatchChecker(
+          GetFakeServer(),
           UnorderedElementsAre(
               HasSpecificsSavedTabGroup(
                   "title", sync_pb::SavedTabGroup::SAVED_TAB_GROUP_COLOR_BLUE),
@@ -515,10 +521,11 @@ IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,
       local_group_id, "New Title", tab_groups::TabGroupColorId::kGrey);
 
   // The shared tab group should be updated on the server.
-  EXPECT_TRUE(ServerSharedTabGroupMatchChecker(
-                  Contains(HasSpecificsSharedTabGroup(
-                      "New Title", sync_pb::SharedTabGroup::GREY)))
-                  .Wait());
+  EXPECT_TRUE(
+      ServerSharedTabGroupMatchChecker(
+          GetFakeServer(), Contains(HasSpecificsSharedTabGroup(
+                               "New Title", sync_pb::SharedTabGroup::GREY)))
+          .Wait());
 }
 
 IN_PROC_BROWSER_TEST_P(SingleClientSharedTabGroupDataSyncTest,

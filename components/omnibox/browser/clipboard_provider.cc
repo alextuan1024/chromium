@@ -34,6 +34,7 @@
 #include "components/omnibox/browser/verbatim_match.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/open_from_clipboard/clipboard_recent_content.h"
+#include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_service.h"
 #include "components/strings/grit/components_strings.h"
 #include "components/url_formatter/url_formatter.h"
@@ -244,20 +245,20 @@ bool ClipboardProvider::TemplateURLSupportsImageSearch() {
   TemplateURLService* url_service = client_->GetTemplateURLService();
   const TemplateURL* default_url = url_service->GetDefaultSearchProvider();
 
-  return default_url && !default_url->image_url().empty() &&
-         default_url->image_url_ref().IsValid(url_service->search_terms_data());
+  return default_url &&
+         default_url->IsImageURLValid(url_service->search_terms_data());
 }
 
 void ClipboardProvider::CheckClipboardContent(const AutocompleteInput& input) {
-  std::set<ClipboardContentType> desired_types;
-  desired_types.insert(ClipboardContentType::URL);
+  ClipboardContentTypeSet desired_types;
+  desired_types.Put(ClipboardContentType::URL);
 
   if (TemplateURLSupportsTextSearch()) {
-    desired_types.insert(ClipboardContentType::Text);
+    desired_types.Put(ClipboardContentType::Text);
   }
 
   if (TemplateURLSupportsImageSearch()) {
-    desired_types.insert(ClipboardContentType::Image);
+    desired_types.Put(ClipboardContentType::Image);
   }
 
   done_ = false;
@@ -278,9 +279,9 @@ void ClipboardProvider::CheckClipboardContent(const AutocompleteInput& input) {
 void ClipboardProvider::OnReceiveClipboardContent(
     const AutocompleteInput& input,
     base::TimeDelta clipboard_contents_age,
-    std::set<ClipboardContentType> matched_types) {
+    ClipboardContentTypeSet matched_types) {
   if (TemplateURLSupportsImageSearch() &&
-      matched_types.find(ClipboardContentType::Image) != matched_types.end()) {
+      matched_types.Has(ClipboardContentType::Image)) {
     // The image content will be added in later. If the image is large, encoding
     // the image may take some time, so just be wary whenever that step happens
     // (e.g OmniboxView::OpenMatch).
@@ -288,15 +289,13 @@ void ClipboardProvider::OnReceiveClipboardContent(
     AddCreatedMatchWithTracking(input, std::move(match),
                                 clipboard_contents_age);
     NotifyListeners(true);
-  } else if (matched_types.find(ClipboardContentType::URL) !=
-             matched_types.end()) {
+  } else if (matched_types.Has(ClipboardContentType::URL)) {
     AutocompleteMatch match = NewBlankURLMatch();
     AddCreatedMatchWithTracking(input, std::move(match),
                                 clipboard_contents_age);
     NotifyListeners(true);
   } else if (TemplateURLSupportsTextSearch() &&
-             matched_types.find(ClipboardContentType::Text) !=
-                 matched_types.end()) {
+             matched_types.Has(ClipboardContentType::Text)) {
     AutocompleteMatch match = NewBlankTextMatch();
     AddCreatedMatchWithTracking(input, std::move(match),
                                 clipboard_contents_age);
@@ -443,9 +442,13 @@ scoped_refptr<base::RefCountedMemory> ClipboardProvider::EncodeClipboardImage(
 void ClipboardProvider::ConstructImageMatchCallback(
     ClipboardImageMatchCallback callback,
     scoped_refptr<base::RefCountedMemory> image_bytes) {
+  if (!TemplateURLSupportsImageSearch()) {
+    std::move(callback).Run(std::nullopt);
+    return;
+  }
+
   TemplateURLService* url_service = client_->GetTemplateURLService();
   const TemplateURL* default_url = url_service->GetDefaultSearchProvider();
-  DCHECK(default_url);
 
   AutocompleteMatch match = NewBlankImageMatch();
 
@@ -608,7 +611,7 @@ bool ClipboardProvider::UpdateClipboardTextContent(
       search_args, url_service->search_terms_data()));
 
   match->destination_url = result;
-  match->contents.assign(AutocompleteMatch::SanitizeString(text));
+  match->contents.assign(AutocompleteInput::SanitizeString(text));
   if (!match->contents.empty())
     match->contents_class.push_back({0, ACMatchClassification::NONE});
 

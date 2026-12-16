@@ -9,12 +9,12 @@
 #include "base/test/test_future.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/screen_ai/screen_ai_install_state.h"
-#include "chrome/browser/screen_ai/screen_ai_service_router.h"
-#include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/accessibility/main_content_extraction/main_content_extraction_service_handler.h"
+#include "components/accessibility/main_content_extraction/main_content_extraction_service_handler_factory.h"
 #include "components/metrics/content/subprocess_metrics_provider.h"
 #include "content/public/test/browser_test.h"
 #include "mojo/public/cpp/bindings/remote.h"
@@ -99,16 +99,15 @@ class MainContentExtractionTest : public InProcessBrowserTest {
 
   void Connect() {
     base::test::TestFuture<bool> future;
-    ScreenAIServiceRouterFactory::GetForBrowserContext(browser()->GetProfile())
-        ->GetServiceStateAsync(
-            ScreenAIServiceRouter::Service::kMainContentExtraction,
-            future.GetCallback());
+    MainContentExtractionServiceHandlerFactory::GetForBrowserContext(
+        browser()->GetProfile())
+        ->GetServiceStateAsync(future.GetCallback());
     ASSERT_TRUE(future.Wait()) << "Service state callback not called.";
     ASSERT_TRUE(future.Get<bool>()) << "Service initialization failed.";
 
-    ScreenAIServiceRouterFactory::GetForBrowserContext(browser()->GetProfile())
-        ->BindMainContentExtractor(
-            main_content_extractor_.BindNewPipeAndPassReceiver());
+    MainContentExtractionServiceHandlerFactory::GetForBrowserContext(
+        browser()->GetProfile())
+        ->BindService(main_content_extractor_.BindNewPipeAndPassReceiver());
     main_content_extractor_->SetClientType(
         screen_ai::mojom::MceClientType::kTest);
   }

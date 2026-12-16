@@ -2,11 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "base/location.h"
 #include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
@@ -19,6 +24,7 @@
 #include "content/browser/back_forward_cache_test_util.h"
 #include "content/browser/browser_context_impl.h"
 #include "content/browser/preloading/prefetch/pre_prefetch_service_impl.h"
+#include "content/browser/preloading/prefetch/prefetch_container.h"
 #include "content/browser/preloading/prefetch/prefetch_document_manager.h"
 #include "content/browser/preloading/prefetch/prefetch_features.h"
 #include "content/browser/preloading/prefetch/prefetch_service.h"
@@ -31,6 +37,8 @@
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/pre_prefetch_handle.h"
 #include "content/public/browser/pre_prefetch_service.h"
+#include "content/public/browser/prefetch_handle.h"
+#include "content/public/browser/preload_pipeline_info.h"
 #include "content/public/browser/prerender_handle.h"
 #include "content/public/browser/restore_type.h"
 #include "content/public/browser/web_contents.h"
@@ -54,8 +62,12 @@
 #include "net/http/http_status_code.h"
 #include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "services/network/public/cpp/features.h"
+#include "services/network/public/cpp/ip_address_space_overrides_test_utils.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/mojom/loader/referrer.mojom.h"
 #include "third_party/blink/public/mojom/speculation_rules/speculation_rules.mojom.h"
+#include "url/origin.h"
 
 namespace content {
 namespace {
@@ -145,6 +157,10 @@ class NavPrefetchBrowserTest : public ContentBrowserTest,
         ua_it != request.headers.end()) {
       request_user_agent_by_path_[path] = ua_it->second;
     }
+    if (auto fs_it = request.headers.find("Sec-Fetch-Site");
+        fs_it != request.headers.end()) {
+      request_sec_fetch_site_by_path_[path] = fs_it->second;
+    }
     if (request_quit_closures_.contains(path)) {
       std::move(request_quit_closures_[path]).Run();
       request_quit_closures_.erase(path);
@@ -175,6 +191,14 @@ class NavPrefetchBrowserTest : public ContentBrowserTest,
     EXPECT_TRUE(BrowserThread::CurrentlyOn(BrowserThread::UI));
     base::AutoLock auto_lock(lock_);
     return request_user_agent_by_path_[url.PathForRequest()];
+  }
+
+  std::string GetLastReceivedSecFetchSite(const GURL& url) {
+    EXPECT_TRUE(BrowserThread::CurrentlyOn(BrowserThread::UI));
+    base::AutoLock auto_lock(lock_);
+    auto it = request_sec_fetch_site_by_path_.find(url.PathForRequest());
+    return it != request_sec_fetch_site_by_path_.end() ? it->second
+                                                       : std::string();
   }
 
   // BackForwardCacheMetricsTestMatcher implementation.
@@ -231,6 +255,8 @@ class NavPrefetchBrowserTest : public ContentBrowserTest,
 
   std::map<std::string, int> request_count_by_path_ GUARDED_BY(lock_);
   std::map<std::string, std::string> request_user_agent_by_path_
+      GUARDED_BY(lock_);
+  std::map<std::string, std::string> request_sec_fetch_site_by_path_
       GUARDED_BY(lock_);
   std::map<std::string, base::OnceClosure> request_quit_closures_
       GUARDED_BY(lock_);
@@ -390,6 +416,57 @@ IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest,
       EvalJs(shell()->web_contents()->GetPrimaryMainFrame(), "document.cookie")
           .ExtractString(),
       "");
+}
+
+IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest,
+                       StoreRequestCookiesInResponseReader) {
+  GURL initiator_url = GetUrl("a.test", "/empty.html");
+  GURL same_origin_url = GetUrl("a.test", "/title1.html");
+  GURL cross_site_url = GetUrl("b.test", "/set-cookie?server_cookie=1");
+
+  ASSERT_TRUE(SetCookie(shell()->web_contents()->GetBrowserContext(),
+                        same_origin_url, "same_origin_cookie=1"));
+  ASSERT_TRUE(NavigateToURL(shell(), initiator_url));
+
+  // 1. Same-origin prefetch sends cookies and retains them on the non-redirect
+  // `URLResponseHead`.
+  {
+    test::TestPrefetchWatcher test_prefetch_watcher;
+    StartPrefetch(same_origin_url);
+    test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+        GetPrimaryMainFrameHost().GetDocumentToken(), same_origin_url);
+
+    PrefetchKey key(GetPrimaryMainFrameHost().GetDocumentToken(),
+                    same_origin_url);
+    const PrefetchContainer* prefetch_container =
+        prefetch_service().GetPrefetchContainerForTesting(key);
+    ASSERT_TRUE(prefetch_container);
+    ASSERT_TRUE(prefetch_container->GetNonRedirectHead());
+    EXPECT_THAT(prefetch_container->GetNonRedirectHead()->request_cookies,
+                testing::ElementsAre(testing::Pair("same_origin_cookie", "1")));
+  }
+
+  // 2. Cross-site prefetches are only eligible when the destination has no
+  // cookies in the default cookie jar
+  // (`PreloadingEligibility::kUserHasCookies`) and execute in an isolated
+  // network context without outbound cookies, so `request_cookies` is empty
+  // even when the response sets a cookie.
+  ASSERT_TRUE(NavigateToURL(shell(), initiator_url));
+  {
+    test::TestPrefetchWatcher test_prefetch_watcher;
+    StartPrefetch(cross_site_url);
+    test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+        GetPrimaryMainFrameHost().GetDocumentToken(), cross_site_url);
+
+    PrefetchKey key(GetPrimaryMainFrameHost().GetDocumentToken(),
+                    cross_site_url);
+    const PrefetchContainer* prefetch_container =
+        prefetch_service().GetPrefetchContainerForTesting(key);
+    ASSERT_TRUE(prefetch_container);
+    ASSERT_TRUE(prefetch_container->GetNonRedirectHead());
+    EXPECT_TRUE(
+        prefetch_container->GetNonRedirectHead()->request_cookies.empty());
+  }
 }
 
 IN_PROC_BROWSER_TEST_F(
@@ -761,6 +838,60 @@ IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest,
     EXPECT_EQ(GetRequestCount(destination_url_2), 1);
     ASSERT_EQ(GetLastReceivedUserAgent(destination_url_2), default_ua);
   }
+}
+
+IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest, SecFetchSiteReflectsInitiator) {
+  GURL initiator_url = GetUrl("a.test", "/empty.html");
+  GURL same_origin_url = GetUrl("a.test", "/title1.html");
+  GURL same_site_url = GetUrl("sub.a.test", "/simple_page.html");
+  GURL cross_site_url = GetUrl("b.test", "/title2.html");
+  GURL redirect_target_url = GetUrl("a.test", "/title3.html");
+  GURL cross_site_redirect_url =
+      GetUrl("b.test", "/server-redirect?" + redirect_target_url.spec());
+  GURL multi_hop_target_url = GetUrl("a.test", "/hello.html");
+  GURL cross_site_hop_url =
+      GetUrl("b.test", "/server-redirect?" + multi_hop_target_url.spec());
+  GURL same_origin_to_cross_site_redirect_url =
+      GetUrl("a.test", "/server-redirect?" + cross_site_hop_url.spec());
+
+  ASSERT_TRUE(NavigateToURL(shell(), initiator_url));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  StartPrefetch(same_origin_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), same_origin_url);
+  ASSERT_EQ(GetRequestCount(same_origin_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(same_origin_url), "same-origin");
+
+  StartPrefetch(same_site_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), same_site_url);
+  ASSERT_EQ(GetRequestCount(same_site_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(same_site_url), "same-site");
+
+  StartPrefetch(cross_site_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), cross_site_url);
+  ASSERT_EQ(GetRequestCount(cross_site_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(cross_site_url), "cross-site");
+
+  StartPrefetch(cross_site_redirect_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), cross_site_redirect_url);
+  ASSERT_EQ(GetRequestCount(redirect_target_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(redirect_target_url), "cross-site");
+
+  StartPrefetch(same_origin_to_cross_site_redirect_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(),
+      same_origin_to_cross_site_redirect_url);
+  ASSERT_EQ(GetRequestCount(same_origin_to_cross_site_redirect_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(same_origin_to_cross_site_redirect_url),
+            "same-origin");
+  ASSERT_EQ(GetRequestCount(cross_site_hop_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(cross_site_hop_url), "cross-site");
+  ASSERT_EQ(GetRequestCount(multi_hop_target_url), 1);
+  EXPECT_EQ(GetLastReceivedSecFetchSite(multi_hop_target_url), "cross-site");
 }
 
 class PrePrefetchBrowserTest : public NavPrefetchBrowserTest {
@@ -1586,7 +1717,7 @@ IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest_CancelUnrelatedPrefetchEnabled,
 
   // The navigation used A.
   histogram_tester().ExpectTotalCount(
-      "Prefetch.BlockUntilHeadDuration.PerMatchingCandidate.NonPrerender."
+      "Prefetch.BlockUntilHeadDuration2.PerMatchingCandidate.NonPrerender."
       "Served.SpeculationRule_Immediate2",
       1);
 }
@@ -2057,6 +2188,484 @@ IN_PROC_BROWSER_TEST_P(PrefetchActivationBeaconInterceptionBrowserTest,
     }
   }
   EXPECT_EQ(intercepted_beacon, GetParam());
+}
+
+// Registers `script_url` for `scope`, both resolved against the current
+// document, and waits until the service worker is activated.
+void RegisterAndActivateServiceWorker(Shell* shell,
+                                      std::string_view script_url,
+                                      std::string_view scope) {
+  ASSERT_EQ(true, EvalJs(shell, JsReplace(R"(
+    (async () => {
+      const registration =
+          await navigator.serviceWorker.register($1, {scope: $2});
+      const worker = registration.installing || registration.waiting ||
+                     registration.active;
+      if (worker.state !== 'activated') {
+        await new Promise(resolve => {
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'activated') {
+              resolve();
+            }
+          });
+        });
+      }
+      return true;
+    })()
+  )",
+                                          script_url, scope)));
+}
+
+// Reads the script URL of the service worker controlling the current document,
+// or "none" if the document is uncontrolled.
+std::string GetControllerScriptURL(Shell* shell) {
+  return EvalJs(shell,
+                "navigator.serviceWorker.controller ? "
+                "navigator.serviceWorker.controller.scriptURL : 'none'")
+      .ExtractString();
+}
+
+// A No-Vary-Search prefetch can be matched against a navigation URL that the
+// prefetch's service worker controller does not cover. Such a prefetch must not
+// be served: the navigation falls back to the non-prefetch path, where the
+// service worker covering the navigation URL takes control.
+// Regression test for https://crbug.com/526540644.
+IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest, PrefetchOutOfScopeInheritance) {
+  const std::string url_a_path = "/service_worker/empty.html?test=a";
+  const std::string url_b_path = "/service_worker/empty.html?test=b";
+
+  ControllableHttpResponse response_a(embedded_test_server(), url_a_path);
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  const GURL url_a = embedded_test_server()->GetURL(url_a_path);
+  const GURL url_b = embedded_test_server()->GetURL(url_b_path);
+
+  // Navigate to a page on the same origin, to register the service workers.
+  ASSERT_TRUE(NavigateToURL(
+      shell(), embedded_test_server()->GetURL("/service_worker/empty.html")));
+
+  // Two service workers with equal-length scopes, one for each URL. They differ
+  // only by a query parameter, which makes their script URLs distinguishable.
+  constexpr std::string_view kScript = "fetch_event_respond_with_fetch.js";
+  ASSERT_NO_FATAL_FAILURE(RegisterAndActivateServiceWorker(
+      shell(), base::StrCat({kScript, "?sw=a"}), "./empty.html?test=a"));
+  ASSERT_NO_FATAL_FAILURE(RegisterAndActivateServiceWorker(
+      shell(), base::StrCat({kScript, "?sw=b"}), "./empty.html?test=b"));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  StartPrefetch(url_a);
+  response_a.WaitForRequest();
+
+  // No-Vary-Search makes this prefetch a candidate for url_b as well.
+  response_a.Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n"
+      "No-Vary-Search: params=(\"test\")\r\n"
+      "\r\n"
+      "<html><body>Prefetched</body></html>");
+  response_a.Done();
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      render_frame_host_impl().GetDocumentToken(), url_a);
+
+  // The prefetch's controller is out of scope for url_b, so it is not served.
+  ASSERT_TRUE(NavigateToURLFromRenderer(shell(), url_b));
+  EXPECT_FALSE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
+
+  // url_b is controlled by its own service worker, never by url_a's.
+  const std::string controller_url = GetControllerScriptURL(shell());
+  EXPECT_NE(controller_url.find("sw=b"), std::string::npos)
+      << "Actual controller: " << controller_url;
+  EXPECT_EQ(controller_url.find("sw=a"), std::string::npos);
+}
+
+// Companion to the test above: when a single service worker covers both the
+// prefetched URL and the navigation URL, the prefetch is served and its
+// controller is inherited.
+IN_PROC_BROWSER_TEST_F(NavPrefetchBrowserTest, PrefetchInScopeInheritance) {
+  const std::string url_a_path = "/service_worker/empty.html?test=a";
+  const std::string url_b_path = "/service_worker/empty.html?test=b";
+
+  ControllableHttpResponse response_a(embedded_test_server(), url_a_path);
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  const GURL url_a = embedded_test_server()->GetURL(url_a_path);
+  const GURL url_b = embedded_test_server()->GetURL(url_b_path);
+
+  ASSERT_TRUE(NavigateToURL(
+      shell(), embedded_test_server()->GetURL("/service_worker/empty.html")));
+
+  // A single service worker, whose scope covers both URLs.
+  constexpr std::string_view kScript = "fetch_event_respond_with_fetch.js";
+  ASSERT_NO_FATAL_FAILURE(
+      RegisterAndActivateServiceWorker(shell(), kScript, "./empty.html"));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  StartPrefetch(url_a);
+  response_a.WaitForRequest();
+
+  response_a.Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n"
+      "No-Vary-Search: params=(\"test\")\r\n"
+      "\r\n"
+      "<html><body>Prefetched</body></html>");
+  response_a.Done();
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      render_frame_host_impl().GetDocumentToken(), url_a);
+
+  ASSERT_TRUE(NavigateToURLFromRenderer(shell(), url_b));
+  EXPECT_TRUE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
+  EXPECT_NE(GetControllerScriptURL(shell()).find(kScript), std::string::npos);
+}
+
+// Browser test fixture for `kPrefetchAheadOfImminentNavigation` with
+// `should_bypass_data_pipe_tee` enabled.
+class NavPrefetchBypassDataPipeTeeBrowserTest : public NavPrefetchBrowserTest {
+ public:
+  NavPrefetchBypassDataPipeTeeBrowserTest() {
+    scoped_feature_list_.InitAndEnableFeatureWithParameters(
+        features::kPrefetchAheadOfImminentNavigation,
+        {{"should_bypass_data_pipe_tee", "true"}});
+  }
+
+  void SetUpOnMainThread() override {
+    prefetch_response_1_ = RegisterControllableHttpResponse("/prefetch");
+    prefetch_response_2_ = RegisterControllableHttpResponse("/prefetch");
+    redirect_response_ = RegisterControllableHttpResponse("/prefetch-redirect");
+    final_response_1_ = RegisterControllableHttpResponse("/prefetch-final");
+    final_response_2_ = RegisterControllableHttpResponse("/prefetch-final");
+    NavPrefetchBrowserTest::SetUpOnMainThread();
+  }
+
+ protected:
+  std::unique_ptr<ControllableHttpResponse> prefetch_response_1_;
+  std::unique_ptr<ControllableHttpResponse> prefetch_response_2_;
+  std::unique_ptr<ControllableHttpResponse> redirect_response_;
+  std::unique_ptr<ControllableHttpResponse> final_response_1_;
+  std::unique_ptr<ControllableHttpResponse> final_response_2_;
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Verifies end-to-end single-consumer streaming when bypassing
+// `PrefetchDataPipeTee` during `BlockUntilHead`.
+//
+// Scenario:
+//
+// - Start an `is_ahead_of_imminent_navigation` prefetch to `/prefetch` and
+//   wait for the server to receive the prefetch request before sending headers,
+//   so the upcoming navigation blocks until head.
+// - Start primary-frame navigation #1 to `/prefetch` while head is still
+//   pending, then stream HTTP 200 headers and two HTML body chunks from
+//   `prefetch_response_1_`.
+// - Verify navigation #1 commits the streamed body via the prefetch,
+//   `handle->IsPrefetchStale()` becomes `true`, and
+//   `PrefetchResponseReaderBypassedDataPipeTee` records `true`.
+// - Navigate back to `/empty.html` and then navigate #2 to `/prefetch`,
+//   verifying that navigation #2 does not reuse the consumed prefetch and
+//   instead fetches `prefetch_response_2_` from the network.
+IN_PROC_BROWSER_TEST_F(
+    NavPrefetchBypassDataPipeTeeBrowserTest,
+    BlockUntilHeadStreamsOnceAndSecondNavigationFallsBackToNetwork) {
+  const GURL referrer_url = GetUrl("a.test", "/empty.html");
+  const GURL prefetch_url = GetUrl("a.test", "/prefetch");
+  ASSERT_TRUE(NavigateToURL(shell(), referrer_url));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  std::unique_ptr<PrefetchHandle> handle =
+      shell()->web_contents()->StartPrefetch(
+          prefetch_url, /*use_prefetch_proxy=*/false,
+          test::kPreloadingEmbedderHistogramSuffixForTesting,
+          blink::mojom::Referrer(), url::Origin::Create(referrer_url),
+          /*no_vary_search_hint=*/std::nullopt,
+          /*priority=*/std::nullopt,
+          PreloadPipelineInfo::Create(
+              /*planned_max_preloading_type=*/PreloadingType::kPrefetch),
+          /*attempt=*/nullptr,
+          /*holdback_status_override=*/PreloadingHoldbackStatus::kUnspecified,
+          /*ttl=*/std::nullopt,
+          /*should_ignore_saver_modes=*/false,
+          /*is_ahead_of_imminent_navigation=*/true);
+  ASSERT_TRUE(handle);
+  EXPECT_FALSE(handle->IsPrefetchStale());
+
+  prefetch_response_1_->WaitForRequest();
+
+  // Start primary-frame navigation #1 while head has not arrived yet so
+  // `PrefetchMatchResolver` blocks on `OnDeterminedHead()`.
+  {
+    TestNavigationManager nav_manager_1(shell()->web_contents(), prefetch_url);
+    TestNavigationObserver nav_observer_1(shell()->web_contents());
+    nav_observer_1.set_wait_event(
+        TestNavigationObserver::WaitEvent::kLoadStopped);
+    shell()->LoadURL(prefetch_url);
+    ASSERT_TRUE(nav_manager_1.WaitForLoaderStart());
+    EXPECT_FALSE(handle->IsPrefetchStale());
+
+    prefetch_response_1_->Send(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html\r\n\r\n");
+    prefetch_response_1_->Send("<html><body>chunk1-");
+    prefetch_response_1_->Send("chunk2</body></html>");
+    prefetch_response_1_->Done();
+
+    ASSERT_TRUE(nav_manager_1.WaitForNavigationFinished());
+    EXPECT_TRUE(nav_manager_1.was_successful());
+    nav_observer_1.Wait();
+  }
+  EXPECT_EQ(shell()->web_contents()->GetLastCommittedURL(), prefetch_url);
+  EXPECT_TRUE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
+  EXPECT_EQ(GetRequestCount(prefetch_url), 1);
+  EXPECT_EQ(EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   "document.body.textContent"),
+            "chunk1-chunk2");
+  EXPECT_TRUE(handle->IsPrefetchStale());
+  histogram_tester().ExpectUniqueSample(
+      "Preloading.Prefetch.PrefetchResponseReaderBypassedDataPipeTee", true, 1);
+
+  // Navigate away so navigation #2 is a fresh forward navigation rather than a
+  // same-URL reload, then verify navigation #2 falls back to the network.
+  ASSERT_TRUE(NavigateToURL(shell(), referrer_url));
+
+  TestNavigationObserver nav_observer_2(shell()->web_contents());
+  nav_observer_2.set_wait_event(
+      TestNavigationObserver::WaitEvent::kLoadStopped);
+  shell()->LoadURL(prefetch_url);
+
+  prefetch_response_2_->WaitForRequest();
+  prefetch_response_2_->Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n\r\n"
+      "<html><body>network-fallback</body></html>");
+  prefetch_response_2_->Done();
+
+  nav_observer_2.Wait();
+  EXPECT_EQ(shell()->web_contents()->GetLastCommittedURL(), prefetch_url);
+  EXPECT_FALSE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
+  EXPECT_EQ(GetRequestCount(prefetch_url), 2);
+  EXPECT_EQ(EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   "document.body.textContent"),
+            "network-fallback");
+}
+
+// Verifies concurrent navigations on a redirecting `!is_reusable` prefetch.
+//
+// Scenario:
+//
+// - Start an `is_ahead_of_imminent_navigation` prefetch to `/prefetch-redirect`
+//   that redirects to `/prefetch-final`, and hold the final response headers so
+//   navigations block in `PrefetchMatchResolver::OnDeterminedHead()`.
+// - Start two concurrent navigations to `/prefetch-redirect` in two shells and
+//   deliver the final response headers and body from `final_response_1_`.
+// - Verify both navigations serve the redirect hop without crashing in
+//   `BindAndStart()`, one consumes the single-use prefetched body, and the
+//   other falls back cleanly to the network (`final_response_2_`).
+IN_PROC_BROWSER_TEST_F(NavPrefetchBypassDataPipeTeeBrowserTest,
+                       ConcurrentNavigationsOnRedirectingPrefetch) {
+  const GURL referrer_url = GetUrl("a.test", "/empty.html");
+  const GURL redirect_url = GetUrl("a.test", "/prefetch-redirect");
+  const GURL final_url = GetUrl("a.test", "/prefetch-final");
+  ASSERT_TRUE(NavigateToURL(shell(), referrer_url));
+
+  Shell* shell_2 = CreateBrowser();
+  ASSERT_TRUE(NavigateToURL(shell_2, referrer_url));
+
+  std::unique_ptr<PrefetchHandle> handle =
+      shell()->web_contents()->StartPrefetch(
+          redirect_url, /*use_prefetch_proxy=*/false,
+          test::kPreloadingEmbedderHistogramSuffixForTesting,
+          blink::mojom::Referrer(), url::Origin::Create(referrer_url),
+          /*no_vary_search_hint=*/std::nullopt,
+          /*priority=*/std::nullopt,
+          PreloadPipelineInfo::Create(
+              /*planned_max_preloading_type=*/PreloadingType::kPrefetch),
+          /*attempt=*/nullptr,
+          /*holdback_status_override=*/PreloadingHoldbackStatus::kUnspecified,
+          /*ttl=*/std::nullopt,
+          /*should_ignore_saver_modes=*/false,
+          /*is_ahead_of_imminent_navigation=*/true);
+  ASSERT_TRUE(handle);
+
+  // Follow the redirect on the prefetch, then hold the final response headers
+  // so both navigations block in `PrefetchMatchResolver::OnDeterminedHead()`.
+  redirect_response_->WaitForRequest();
+  redirect_response_->Send(
+      "HTTP/1.1 302 Found\r\n"
+      "Location: /prefetch-final\r\n\r\n");
+  redirect_response_->Done();
+  final_response_1_->WaitForRequest();
+
+  TestNavigationManager nav_manager_1(shell()->web_contents(), redirect_url);
+  TestNavigationManager nav_manager_2(shell_2->web_contents(), redirect_url);
+  TestNavigationObserver nav_observer_1(shell()->web_contents());
+  nav_observer_1.set_wait_event(
+      TestNavigationObserver::WaitEvent::kLoadStopped);
+  TestNavigationObserver nav_observer_2(shell_2->web_contents());
+  nav_observer_2.set_wait_event(
+      TestNavigationObserver::WaitEvent::kLoadStopped);
+
+  shell()->LoadURL(redirect_url);
+  shell_2->LoadURL(redirect_url);
+  ASSERT_TRUE(nav_manager_1.WaitForLoaderStart());
+  ASSERT_TRUE(nav_manager_2.WaitForLoaderStart());
+
+  // Delivering the final hop's head unblocks both `PrefetchMatchResolver`s in
+  // the same `OnDeterminedHead()` observer loop, so both bind to hop 0
+  // (`LoadState::kRedirectHandled`) concurrently before hop 1's `body_` is
+  // consumed.
+  final_response_1_->Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n\r\n"
+      "<html><body>prefetched-final</body></html>");
+  final_response_1_->Done();
+
+  // Both navigations receive the redirect from hop 0 without crashing, then
+  // resume to follow the redirect to `/prefetch-final`.
+  ASSERT_TRUE(nav_manager_1.WaitForRequestRedirected());
+  ASSERT_TRUE(nav_manager_2.WaitForRequestRedirected());
+  nav_manager_1.ResumeNavigation();
+  nav_manager_2.ResumeNavigation();
+
+  // The second navigation falls back to the network at `/prefetch-final` once
+  // the first navigation consumes the single-use `body_`.
+  final_response_2_->WaitForRequest();
+  final_response_2_->Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n\r\n"
+      "<html><body>network-final</body></html>");
+  final_response_2_->Done();
+
+  ASSERT_TRUE(nav_manager_1.WaitForNavigationFinished());
+  ASSERT_TRUE(nav_manager_2.WaitForNavigationFinished());
+  EXPECT_TRUE(nav_manager_1.was_successful());
+  EXPECT_TRUE(nav_manager_2.was_successful());
+  nav_observer_1.Wait();
+  nav_observer_2.Wait();
+
+  EXPECT_EQ(shell()->web_contents()->GetLastCommittedURL(), final_url);
+  EXPECT_EQ(shell_2->web_contents()->GetLastCommittedURL(), final_url);
+  EXPECT_EQ(GetRequestCount(redirect_url), 1);
+  EXPECT_EQ(GetRequestCount(final_url), 2);
+  EXPECT_TRUE(handle->IsPrefetchStale());
+
+  std::string body_1 = EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                              "document.body.textContent")
+                           .ExtractString();
+  std::string body_2 = EvalJs(shell_2->web_contents()->GetPrimaryMainFrame(),
+                              "document.body.textContent")
+                           .ExtractString();
+  EXPECT_THAT(
+      std::vector<std::string>({body_1, body_2}),
+      testing::UnorderedElementsAre("prefetched-final", "network-final"));
+}
+
+class PrefetchLocalNetworkAccessBrowserTest : public NavPrefetchBrowserTest {
+ public:
+  PrefetchLocalNetworkAccessBrowserTest()
+      : secure_public_server_(
+            net::EmbeddedTestServer::TYPE_HTTPS,
+            net::test_server::HttpConnection::Protocol::kHttp1),
+        secure_local_server_(
+            net::EmbeddedTestServer::TYPE_HTTPS,
+            net::test_server::HttpConnection::Protocol::kHttp1) {
+    feature_list_.InitAndEnableFeature(
+        network::features::kLocalNetworkAccessChecks);
+  }
+
+  void SetUp() override {
+    secure_public_server_.RegisterRequestMonitor(
+        base::BindRepeating(&NavPrefetchBrowserTest::MonitorResourceRequest,
+                            base::Unretained(this)));
+    secure_public_server_.AddDefaultHandlers(GetTestDataFilePath());
+    secure_public_server_.SetSSLConfig(
+        net::test_server::EmbeddedTestServer::CERT_TEST_NAMES);
+    ASSERT_TRUE(secure_public_server_.Start());
+
+    secure_local_server_.RegisterRequestMonitor(
+        base::BindRepeating(&NavPrefetchBrowserTest::MonitorResourceRequest,
+                            base::Unretained(this)));
+    secure_local_server_.AddDefaultHandlers(GetTestDataFilePath());
+    secure_local_server_.SetSSLConfig(
+        net::test_server::EmbeddedTestServer::CERT_TEST_NAMES);
+    ASSERT_TRUE(secure_local_server_.Start());
+
+    NavPrefetchBrowserTest::SetUp();
+  }
+
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    NavPrefetchBrowserTest::SetUpCommandLine(command_line);
+    network::AddIpAddressSpaceOverridesToCommandLine(
+        {network::GenerateIpAddressSpaceOverride(
+             secure_public_server_, network::mojom::IPAddressSpace::kPublic),
+         network::GenerateIpAddressSpaceOverride(
+             secure_local_server_, network::mojom::IPAddressSpace::kLocal)},
+        *command_line);
+  }
+
+ protected:
+  net::EmbeddedTestServer secure_public_server_;
+  net::EmbeddedTestServer secure_local_server_;
+  base::test::ScopedFeatureList feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(PrefetchLocalNetworkAccessBrowserTest,
+                       PrefetchFromSecurePublicToLocalIsBlocked) {
+  GURL initiator_url = secure_public_server_.GetURL("c.test", "/empty.html");
+  GURL destination_url =
+      secure_local_server_.GetURL("b.test", "/simple_page.html");
+
+  ASSERT_TRUE(NavigateToURL(shell(), initiator_url));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  StartPrefetch(destination_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), destination_url);
+
+  // LNA policy should block the prefetch request before it hits the local
+  // server.
+  EXPECT_EQ(GetRequestCount(destination_url), 0);
+
+  // A subsequent navigation to the destination should not use the blocked
+  // prefetch.
+  TestNavigationObserver nav_observer(shell()->web_contents());
+  nav_observer.set_wait_event(TestNavigationObserver::WaitEvent::kLoadStopped);
+  std::ignore = ExecJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                       JsReplace("location = $1", destination_url));
+  nav_observer.Wait();
+
+  EXPECT_FALSE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
+}
+
+IN_PROC_BROWSER_TEST_F(PrefetchLocalNetworkAccessBrowserTest,
+                       PrefetchFromSecurePublicRedirectedToLocalIsBlocked) {
+  GURL initiator_url = secure_public_server_.GetURL("c.test", "/empty.html");
+  GURL destination_url =
+      secure_local_server_.GetURL("b.test", "/simple_page.html");
+  GURL redirect_url = secure_public_server_.GetURL(
+      "c.test", "/server-redirect?" + destination_url.spec());
+
+  ASSERT_TRUE(NavigateToURL(shell(), initiator_url));
+
+  test::TestPrefetchWatcher test_prefetch_watcher;
+  StartPrefetch(redirect_url);
+  test_prefetch_watcher.WaitUntilPrefetchResponseCompleted(
+      GetPrimaryMainFrameHost().GetDocumentToken(), redirect_url);
+
+  // The initial public request succeeds, while LNA blocks the redirect hop
+  // before it hits the local server.
+  EXPECT_EQ(GetRequestCount(redirect_url), 1);
+  EXPECT_EQ(GetRequestCount(destination_url), 0);
+
+  // A subsequent navigation to the redirect URL should not use the blocked
+  // prefetch.
+  TestNavigationObserver nav_observer(shell()->web_contents());
+  nav_observer.set_wait_event(TestNavigationObserver::WaitEvent::kLoadStopped);
+  std::ignore = ExecJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                       JsReplace("location = $1", redirect_url));
+  nav_observer.Wait();
+
+  EXPECT_FALSE(test_prefetch_watcher.PrefetchUsedInLastNavigation());
 }
 
 }  // namespace

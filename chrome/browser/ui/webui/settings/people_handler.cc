@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "base/check_deref.h"
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
@@ -48,11 +49,13 @@
 #include "chrome/browser/ui/chrome_pages.h"
 #include "chrome/browser/ui/signin/signin_view_controller.h"
 #include "chrome/browser/ui/singleton_tabs.h"
+#include "chrome/browser/ui/webui/settings/settings_utils.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/url_constants.h"
 #include "chrome/common/webui_url_constants.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/signin/core/browser/signin_error_controller.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_metrics.h"
@@ -62,6 +65,7 @@
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/accounts_mutator.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/identity_utils.h"
 #include "components/signin/public/identity_manager/primary_account_mutator.h"
 #include "components/strings/grit/components_strings.h"
 #include "components/sync/base/passphrase_enums.h"
@@ -666,10 +670,10 @@ base::ListValue PeopleHandler::GetStoredAccountsList() {
 
   if (populate_accounts_list) {
     // If dice is enabled, show all the accounts.
-    for (const auto& account : signin_ui_util::GetOrderedAccountsForDisplay(
-             identity_manager,
+    for (const auto& account : signin::GetOrderedAccountsForDisplay(
+             CHECK_DEREF(identity_manager),
              AccountPreviewDataServiceFactory::GetForProfile(profile_),
-             /*restrict_to_accounts_eligible_for_signin=*/true)) {
+             g_browser_process->local_state())) {
       accounts.Append(GetAccountValue(identity_manager, account));
     }
     return accounts;
@@ -830,9 +834,10 @@ void PeopleHandler::HandleStartSignin(const base::ListValue& args) {
   // Should only be called if the user is not already signed in, has a auth
   // error, or a unrecoverable sync error requiring re-auth.
   syncer::SyncService* service = GetSyncService();
-  CHECK(IsProfileAuthNeededOrHasErrors() ||
-            (service && service->HasUnrecoverableError()),
-        base::NotFatalUntil::M162);
+  // TODO(crbug.com/588953528): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(IsProfileAuthNeededOrHasErrors() ||
+         (service && service->HasUnrecoverableError()));
   DisplayGaiaLogin(access_point);
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -1202,22 +1207,8 @@ base::DictValue PeopleHandler::GetSyncStatusDictionary() const {
           !service->GetUserSettings()->IsInitialSyncFeatureSetupComplete() &&
           identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSync));
 
-  SyncStatusLabels status_labels = GetSyncStatusLabelsForSettings(
-      SyncServiceFactory::GetForProfile(profile_));
-
-  if (service) {
-    const syncer::SyncService::UserActionableError error =
-        service->GetUserActionableError();
-    // Avoid reacting to UserActionableError::kSignInNeedsUpdate in case of no
-    // sync consent, as the signin-pending state is not considered to be an
-    // error here.
-    if (error != syncer::SyncService::UserActionableError::kNone &&
-        (error !=
-             syncer::SyncService::UserActionableError::kSignInNeedsUpdate ||
-         identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSync))) {
-      status_labels = GetAvatarSyncErrorLabelsForSettings(profile_, error);
-    }
-  }
+  SyncStatusLabels status_labels =
+      settings_utils::GetSyncStatusLabelsForPeopleSettings(profile_);
 
   // TODO(crbug.com/40660240): Consider unifying some of the fields below to
   // avoid redundancy.
@@ -1248,13 +1239,13 @@ base::DictValue PeopleHandler::GetSyncStatusDictionary() const {
   // `syncStatus.hasError: true` as well.
   // TODO(b/336510160): Look into integrating kSyncPaused value, potentially by
   // merging it with the `hasError` message.
-  signin_util::SignedInState signed_in_state =
-      signin_util::GetSignedInState(identity_manager);
-  sync_status.Set("signedInState",
-                  static_cast<int>(
-                      signed_in_state == signin_util::SignedInState::kSyncPaused
-                          ? signin_util::SignedInState::kSyncing
-                          : signed_in_state));
+  signin::SignedInState signed_in_state =
+      signin::GetSignedInState(identity_manager);
+  sync_status.Set(
+      "signedInState",
+      static_cast<int>(signed_in_state == signin::SignedInState::kSyncPaused
+                           ? signin::SignedInState::kSyncing
+                           : signed_in_state));
   sync_status.Set("signedInUsername",
                   signin_ui_util::GetAuthenticatedUsername(profile_));
   sync_status.Set("hasUnrecoverableError",
@@ -1417,9 +1408,10 @@ base::DictValue PeopleHandler::GetChromeSigninUserChoiceInfo() {
       IdentityManagerFactory::GetForProfile(profile_);
   // Gets the Chrome signed in account or the first signed in account in the
   // cooke jar, refresh token should be available too.
-  AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  AccountInfo account = signin::GetSingleAccountForPromos(
       identity_manager,
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
 
   bool should_show_settings = !account.IsEmpty();
 
@@ -1526,9 +1518,10 @@ void PeopleHandler::HandleRecordSigninOffered(const base::ListValue& args) {
 
   auto* identity_manager = IdentityManagerFactory::GetForProfile(profile_);
   signin_metrics::PromoAction promo_action =
-      signin_ui_util::GetSingleAccountForPromos(
+      signin::GetSingleAccountForPromos(
           identity_manager,
-          AccountPreviewDataServiceFactory::GetForProfile(profile_))
+          AccountPreviewDataServiceFactory::GetForProfile(profile_),
+          g_browser_process->local_state())
               .IsEmpty()
           ? signin_metrics::PromoAction::
                 PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT

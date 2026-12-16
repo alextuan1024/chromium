@@ -148,6 +148,16 @@ PolicyUIHandler::PolicyUIHandler(
       CreateDefaultPolicyValueAndStatusAggregator(&profile_.get());
   policy_value_and_status_observation_.Observe(
       policy_value_and_status_aggregator_.get());
+
+  const auto* policy_schema_registry_service =
+      profile_->GetPolicySchemaRegistryService();
+  // In case `profile_` is an OffTheRecordProfileImpl object (like in a guest
+  // session), there's no PolicySchemaRegistryService, so nothing to observe
+  // there. The profile has no policies anyway.
+  if (policy_schema_registry_service) {
+    schema_registry_observation_.Observe(
+        policy_schema_registry_service->registry());
+  }
 }
 
 PolicyUIHandler::~PolicyUIHandler() {
@@ -208,16 +218,6 @@ void PolicyUIHandler::AddCommonLocalizedStringsToSource(
 }
 
 void PolicyUIHandler::RegisterMessages() {
-  const auto* policy_schema_registry_service =
-      profile_->GetPolicySchemaRegistryService();
-  // In case web_ui() represents an OffTheRecordProfileImpl object (like in a
-  // guest session), there's no PolicySchemaRegistryService, so nothing to
-  // observe there. The profile has no policies anyway.
-  if (policy_schema_registry_service) {
-    schema_registry_observation_.Observe(
-        policy_schema_registry_service->registry());
-  }
-
   web_ui()->RegisterMessageCallback(
       "listenPoliciesUpdates",
       base::BindRepeating(&PolicyUIHandler::SendInitialState,
@@ -293,11 +293,17 @@ void PolicyUIHandler::OnSchemaRegistryUpdated(bool has_new_schemas) {
 }
 
 void PolicyUIHandler::SendSchema() {
-  if (!IsJavascriptAllowed() ||
-      !PolicyUI::ShouldLoadTestPage(&profile_.get())) {
+  if (!PolicyUI::ShouldLoadTestPage(&profile_.get())) {
     return;
   }
-  FireWebUIListener("schema-updated", PolicyUI::GetSchema(&profile_.get()));
+  if (IsMojoMigrationEnabled()) {
+    client_->SchemaUpdated(PolicyUI::GetSchemaMojo(&profile_.get()));
+  } else {
+    if (!IsJavascriptAllowed()) {
+      return;
+    }
+    FireWebUIListener("schema-updated", PolicyUI::GetSchema(&profile_.get()));
+  }
 }
 
 void PolicyUIHandler::SendInitialState(const base::ListValue&) {
@@ -370,6 +376,9 @@ void PolicyUIHandler::SetLocalTestPoliciesImpl(
           g_browser_process->browser_policy_connector()
               ->local_test_policy_provider());
   CHECK(local_test_provider);
+  if (!local_test_provider->LoadJsonPolicies(policies)) {
+    return;
+  }
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
   profile_->GetPrefs()->ClearPref(
@@ -380,8 +389,6 @@ void PolicyUIHandler::SetLocalTestPoliciesImpl(
 #endif
 
   profile_->GetProfilePolicyConnector()->UseLocalTestPolicyProvider();
-
-  local_test_provider->LoadJsonPolicies(policies);
 }
 
 void PolicyUIHandler::HandleRevertLocalTestPolicies(
@@ -420,7 +427,7 @@ void PolicyUIHandler::RestartBrowser(const std::string& policies) {
                    policies);
 
   // Restart browser
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 void PolicyUIHandler::HandleSetUserAffiliated(const base::ListValue& args) {

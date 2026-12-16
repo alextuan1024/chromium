@@ -23,6 +23,7 @@
 #include "base/cancelable_callback.h"
 #include "base/check.h"
 #include "base/check_deref.h"
+#include "base/containers/unique_ptr_adapters.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -38,7 +39,6 @@
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/values.h"
-#include "chrome/browser/apps/app_service/app_service_proxy.h"
 #include "chrome/browser/apps/app_service/launch_utils.h"
 #include "chrome/browser/ash/drive/drive_integration_service.h"
 #include "chrome/browser/ash/drive/drive_integration_service_factory.h"
@@ -65,6 +65,7 @@
 #include "chromeos/ash/components/signin/identity_manager_provider.h"
 #include "chromeos/ash/experiences/screenshot_area/screenshot_area.h"
 #include "chromeos/ash/services/recording/public/mojom/recording_service.mojom.h"
+#include "components/accessibility/ocr/ocr_service_handler_factory.h"
 #include "components/drive/file_errors.h"
 #include "components/lens/lens_constants.h"
 #include "components/lens/lens_metadata.mojom-shared.h"
@@ -797,7 +798,8 @@ void ChromeCaptureModeDelegate::DetectTextInImage(
                        weak_ptr_factory_.GetWeakPtr()));
     optical_character_recognizer_ =
         screen_ai::OpticalCharacterRecognizer::CreateWithStatusCallback(
-            profile, screen_ai::mojom::OcrClientType::kScreenshotTextDetection,
+            screen_ai::OcrServiceHandlerFactory::GetForBrowserContext(profile),
+            screen_ai::mojom::OcrClientType::kScreenshotTextDetection,
             ocr_service_initialized_callback_.callback());
   }
 }

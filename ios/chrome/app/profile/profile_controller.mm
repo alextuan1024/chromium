@@ -34,6 +34,7 @@
 #import "components/language/core/browser/language_usage_metrics.h"
 #import "components/language/core/browser/pref_names.h"
 #import "components/prefs/pref_service.h"
+#import "components/signin/public/base/signin_switches.h"
 #import "components/translate/core/browser/translate_metrics_logger_impl.h"
 #import "components/webauthn/core/browser/device_authorization/device_authorization_features.h"
 #import "ios/chrome/app/application_delegate/app_state.h"
@@ -43,6 +44,7 @@
 #import "ios/chrome/app/profile/actor_profile_agent.h"
 #import "ios/chrome/app/profile/application_storage_metrics.h"
 #import "ios/chrome/app/profile/certificate_policy_profile_agent.h"
+#import "ios/chrome/app/profile/deferred_first_run_profile_agent.h"
 #import "ios/chrome/app/profile/features.h"
 #import "ios/chrome/app/profile/first_run_profile_agent.h"
 #import "ios/chrome/app/profile/identity_confirmation_profile_agent.h"
@@ -56,6 +58,7 @@
 #import "ios/chrome/app/profile/synced_set_up_profile_agent.h"
 #import "ios/chrome/app/spotlight/spotlight_manager.h"
 #import "ios/chrome/app/tests_hook.h"
+#import "ios/chrome/browser/authentication/account_switching_promo/model/account_switching_promo_profile_agent.h"
 #import "ios/chrome/browser/backend_promo/model/backend_promo_profile_agent.h"
 #import "ios/chrome/browser/content_settings/model/host_content_settings_map_factory.h"
 #import "ios/chrome/browser/credential_provider/model/credential_provider_buildflags.h"
@@ -80,11 +83,11 @@
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state_animator.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state_observer.h"
+#import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/browser/browser_list.h"
 #import "ios/chrome/browser/shared/model/browser/browser_list_factory.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
 #import "ios/chrome/browser/shared/model/profile/profile_attributes_ios.h"
 #import "ios/chrome/browser/shared/model/profile/profile_attributes_storage_ios.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
@@ -585,7 +588,6 @@ void RemoveSessionsFromSessionsToDiscard(const SessionIds& session_ids,
   translate::TranslateMetricsLoggerImpl::LogApplicationStartMetrics(
       ChromeIOSTranslateClient::CreateTranslatePrefs(prefs));
 
-
   // Force desktop mode when racoon is enabled.
   if (ios::provider::IsRaccoonEnabled()) {
     if (!prefs->GetBoolean(prefs::kUserAgentWasChanged)) {
@@ -611,18 +613,21 @@ void RemoveSessionsFromSessionsToDiscard(const SessionIds& session_ids,
   [_state addAgent:[[PostRestoreProfileAgent alloc] init]];
   [_state addAgent:[[SearchEngineChoiceProfileAgent alloc] init]];
   [_state addAgent:[[SessionMetricsProfileAgent alloc] init]];
-
-
   [_state addAgent:[[SyncedSetUpProfileAgent alloc] init]];
-
-  if (IsIOSBackendPromoServiceIntegrationEnabled()) {
-    [_state addAgent:[[BackendPromoProfileAgent alloc] init]];
-  }
-
+  [_state addAgent:[[BackendPromoProfileAgent alloc] init]];
   [_state addAgent:[[HomeBackgroundCustomizationPromoProfileAgent alloc] init]];
 
   if (IsLevelUpEnabled()) {
     [_state addAgent:[[LevelUpPromoProfileAgent alloc] init]];
+  }
+
+  // Check `kFirstRunDeferredScreens` before `IsFREAblationEnabled()` to avoid
+  // activating the trial for users without deferred screens.
+  PrefService* localState = GetApplicationContext()->GetLocalState();
+  if (localState &&
+      !localState->GetList(prefs::kFirstRunDeferredScreens).empty() &&
+      first_run::IsFREAblationEnabled()) {
+    [_state addAgent:[[DeferredFirstRunProfileAgent alloc] init]];
   }
 
   if (base::FeatureList::IsEnabled(
@@ -632,6 +637,11 @@ void RemoveSessionsFromSessionsToDiscard(const SessionIds& session_ids,
 
   if (IsGeminiActorBackgroundingEnabled()) {
     [_state addAgent:[[ActorProfileAgent alloc] init]];
+  }
+
+  if (base::FeatureList::IsEnabled(
+          switches::kEnableAccountPreviewSwitchingAccount)) {
+    [_state addAgent:[[AccountSwitchingPromoProfileAgent alloc] init]];
   }
 }
 

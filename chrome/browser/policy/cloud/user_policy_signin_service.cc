@@ -63,12 +63,11 @@ ProfileManagerObserverBridge::~ProfileManagerObserverBridge() = default;
 
 UserPolicySigninService::UserPolicySigninService(
     Profile* profile,
-    PrefService* local_state,
     DeviceManagementService* device_management_service,
     UserCloudPolicyManager* policy_manager,
     signin::IdentityManager* identity_manager,
     scoped_refptr<network::SharedURLLoaderFactory> system_url_loader_factory)
-    : UserPolicySigninServiceBase(local_state,
+    : UserPolicySigninServiceBase(profile->GetPrefs(),
                                   device_management_service,
                                   policy_manager,
                                   identity_manager,
@@ -91,12 +90,8 @@ UserPolicySigninService::~UserPolicySigninService() = default;
 void UserPolicySigninService::OnPrimaryAccountChanged(
     const signin::PrimaryAccountChangeEvent& event) {
   if (IsSignoutEvent(event)) {
-    if (ProfileManager* profile_manager =
-            g_browser_process->profile_manager()) {
-      // `ProfileManager` may be null in tests.
-      UpdateProfileAttributesWhenSignout(profile_, profile_manager);
-    }
     ShutdownCloudPolicyManager();
+    enterprise_util::SetUserAcceptedAccountManagement(profile_, false);
   }
 
   if (!IsAnySigninEvent(event))

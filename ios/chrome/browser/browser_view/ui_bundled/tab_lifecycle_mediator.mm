@@ -4,6 +4,7 @@
 
 #import "ios/chrome/browser/browser_view/ui_bundled/tab_lifecycle_mediator.h"
 
+#import "base/memory/raw_ptr.h"
 #import "components/webauthn/ios/ios_passkey_client_commands.h"
 #import "components/webauthn/ios/passkey_tab_helper.h"
 #import "ios/chrome/browser/app_launcher/model/app_launcher_tab_helper.h"
@@ -18,7 +19,6 @@
 #import "ios/chrome/browser/download/model/pass_kit_tab_helper.h"
 #import "ios/chrome/browser/enterprise/data_controls/model/data_controls_tab_helper.h"
 #import "ios/chrome/browser/find_in_page/model/find_tab_helper.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
 #import "ios/chrome/browser/intelligence/contextual_cueing/contextual_cueing_tab_helper.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
@@ -50,7 +50,6 @@
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/commands/unit_conversion_commands.h"
 #import "ios/chrome/browser/shared/public/commands/web_content_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/side_swipe/ui_bundled/side_swipe_mediator.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_tab_helper.h"
 #import "ios/chrome/browser/ssl/model/captive_portal_tab_helper.h"
@@ -77,6 +76,8 @@
 @implementation TabLifecycleMediator {
   // Bridge to observe the web state list from Objective-C.
   TabsDependencyInstallerBridge _dependencyInstallerBridge;
+  raw_ptr<TabInsertionBrowserAgent> _tabInsertionBrowserAgent;
+  raw_ptr<Browser> _browser;
 }
 
 - (instancetype)initWithBrowser:(Browser*)browser {
@@ -90,6 +91,27 @@
 - (void)disconnect {
   // Stop observing the WebStateList before destroying the bridge object.
   _dependencyInstallerBridge.StopObserving();
+  _browser = nullptr;
+  _tabInsertionBrowserAgent = nullptr;
+}
+
+#pragma mark - Properties
+
+- (TabInsertionBrowserAgent*)tabInsertionBrowserAgent {
+  return _tabInsertionBrowserAgent.get();
+}
+
+- (void)setTabInsertionBrowserAgent:
+    (TabInsertionBrowserAgent*)tabInsertionBrowserAgent {
+  _tabInsertionBrowserAgent = tabInsertionBrowserAgent;
+}
+
+- (Browser*)browser {
+  return _browser.get();
+}
+
+- (void)setBrowser:(Browser*)browser {
+  _browser = browser;
 }
 
 #pragma mark - TabsDependencyInstalling
@@ -121,10 +143,7 @@
   }
 
   if (passwordTabHelper) {
-    DCHECK(_passwordControllerDelegate);
     DCHECK(_commandDispatcher);
-    passwordTabHelper->SetPasswordControllerDelegate(
-        _passwordControllerDelegate);
     passwordTabHelper->SetDispatcher(_commandDispatcher);
   }
 
@@ -292,15 +311,9 @@
 
   FindTabHelper* findTabHelper = FindTabHelper::FromWebState(webState);
   if (findTabHelper) {
-    if (IsFullscreenRefactoringEnabled()) {
-      id<FullscreenCommands> fullscreenHandler = HandlerForProtocol(
-          self.browser->GetCommandDispatcher(), FullscreenCommands);
-      findTabHelper->SetFullscreenHandler(fullscreenHandler);
-    } else {
-      FullscreenController* fullscreenController =
-          FullscreenController::FromBrowser(self.browser);
-      findTabHelper->SetFullscreenController(fullscreenController);
-    }
+    id<FullscreenCommands> fullscreenHandler = HandlerForProtocol(
+        self.browser->GetCommandDispatcher(), FullscreenCommands);
+    findTabHelper->SetFullscreenHandler(fullscreenHandler);
   }
 
   ChooseFileTabHelper* chooseFileTabHelper =
@@ -326,7 +339,6 @@
   PasswordTabHelper* passwordTabHelper =
       PasswordTabHelper::FromWebState(webState);
   if (passwordTabHelper) {
-    passwordTabHelper->SetPasswordControllerDelegate(nil);
     passwordTabHelper->SetDispatcher(nil);
   }
 
@@ -444,11 +456,7 @@
 
   FindTabHelper* findTabHelper = FindTabHelper::FromWebState(webState);
   if (findTabHelper) {
-    if (IsFullscreenRefactoringEnabled()) {
-      findTabHelper->SetFullscreenHandler(nil);
-    } else {
-      findTabHelper->SetFullscreenController(nullptr);
-    }
+    findTabHelper->SetFullscreenHandler(nil);
   }
 
   ChooseFileTabHelper* chooseFileTabHelper =

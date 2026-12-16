@@ -36,6 +36,7 @@ import org.chromium.chrome.tab_ui.R;
 import org.chromium.components.browser_ui.widget.ListItemBuilder;
 import org.chromium.components.collaboration.CollaborationService;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.widget.AnchoredPopupWindow.HorizontalOrientation;
@@ -193,7 +194,7 @@ public class TabGridContextMenuCoordinator extends TabOverflowMenuCoordinator<@T
                         List.of(tab),
                         tabModel,
                         /* tabMovedCallback= */ null,
-                        groupId -> dialogManager.showDialog(groupId, tabModel));
+                        groupId -> dialogManager.showDialog(groupId.getToken(), tabModel));
                 recordUserActionWithPrefix("AddToNewGroup");
             } else if (menuId == R.id.add_to_tab_group) {
                 coordinator.showBottomSheet(List.of(tab));
@@ -244,7 +245,8 @@ public class TabGridContextMenuCoordinator extends TabOverflowMenuCoordinator<@T
 
         GroupWindowChecker windowChecker =
                 new GroupWindowChecker(mActivity, mTabGroupSyncService, mTabModel);
-        boolean hasTabGroups = windowChecker.hasOtherGroups(tab.getTabGroupId());
+        TabGroupId tabGroupId = tab.getTabGroupId();
+        boolean hasTabGroups = windowChecker.hasOtherGroups(tabGroupId);
         if (!hasTabGroups) {
             itemList.add(
                     new ListItemBuilder()
@@ -255,8 +257,7 @@ public class TabGridContextMenuCoordinator extends TabOverflowMenuCoordinator<@T
                             .build());
         } else {
             @StringRes
-            int title =
-                    TabGroupUiUtils.getAddToGroupMenuItemString(tab.getTabGroupId(), hasTabGroups);
+            int title = TabGroupUiUtils.getAddToGroupMenuItemString(tabGroupId, hasTabGroups);
             itemList.add(
                     new ListItemBuilder()
                             .withTitleRes(title)
@@ -345,7 +346,8 @@ public class TabGridContextMenuCoordinator extends TabOverflowMenuCoordinator<@T
     protected String getCollaborationIdOrNull(Integer id) {
         @Nullable Tab tab = getTabById(() -> mTabModel, id);
         if (tab == null) return null;
-        return TabShareUtils.getCollaborationIdOrNull(tab.getTabGroupId(), mTabGroupSyncService);
+        return TabShareUtils.getCollaborationIdOrNull(
+                TabGroupId.toOptionalToken(tab.getTabGroupId()), mTabGroupSyncService);
     }
 
     @Nullable

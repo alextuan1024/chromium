@@ -232,8 +232,10 @@ static_library("test_support") {
     "//components/prefs",
     "//components/variations/service",
     "//components/web_resource:test_support",
+    "//crypto",
     "//services/network:test_support",
     "//services/network/public/cpp",
+    "//third_party/boringssl",
     "//third_party/zlib/google:compression_utils",
   ]
 }
@@ -296,6 +298,7 @@ source_set("unit_tests") {
     "net",
     "proto",
     "//base:build_time",
+    "//base/test:fuzztest_support",
     "//base/test:test_support",
     "//components/crash/core/common:crash_key",
     "//components/metrics",
@@ -310,12 +313,14 @@ source_set("unit_tests") {
     "//testing/gmock",
     "//testing/gtest",
     "//third_party/boringssl",
+    "//third_party/fuzztest",
     "//third_party/smhasher:murmurhash3",
     "//third_party/zlib/google:compression_utils",
     "//url",
   ]
 
   if (use_blink) {
+    sources += [ "net/variations_url_loader_throttle_unittest.cc" ]
     deps += [ "//third_party/blink/public/common" ]
   }
 }

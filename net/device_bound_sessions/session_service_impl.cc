@@ -5,6 +5,8 @@
 #include "net/device_bound_sessions/session_service_impl.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,11 +21,13 @@
 #include "base/containers/to_vector.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/process/process.h"
 #include "base/strings/strcat.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "base/types/expected.h"
 #include "base/types/expected_macros.h"
 #include "components/unexportable_keys/background_task_priority.h"
 #include "components/unexportable_keys/features.h"
@@ -32,22 +36,28 @@
 #include "components/unexportable_keys/unexportable_key_service.h"
 #include "crypto/sign.h"
 #include "net/base/features.h"
+#include "net/base/isolation_info.h"
 #include "net/base/schemeful_site.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cookies/cookie_partition_key_collection.h"
 #include "net/cookies/cookie_store.h"
 #include "net/device_bound_sessions/challenge_result.h"
 #include "net/device_bound_sessions/dbsc_request.h"
+#include "net/device_bound_sessions/deletion_reason.h"
 #include "net/device_bound_sessions/generate_key_param.h"
 #include "net/device_bound_sessions/jwk_utils.h"
+#include "net/device_bound_sessions/refresh_result.h"
 #include "net/device_bound_sessions/registration_fetcher.h"
 #include "net/device_bound_sessions/registration_request_param.h"
+#include "net/device_bound_sessions/registration_result.h"
 #include "net/device_bound_sessions/session_binding_utils.h"
 #include "net/device_bound_sessions/session_display.h"
 #include "net/device_bound_sessions/session_error.h"
+#include "net/device_bound_sessions/session_event.h"
 #include "net/device_bound_sessions/session_key.h"
 #include "net/device_bound_sessions/session_service.h"
 #include "net/device_bound_sessions/session_store.h"
+#include "net/device_bound_sessions/single_sign_on_key_manager.h"
 #include "net/http/http_response_headers.h"
 #include "net/ssl/ssl_cert_request_info.h"
 #include "net/ssl/ssl_private_key.h"
@@ -247,6 +257,61 @@ void LogProactiveRefreshAttempt(
     SessionServiceImpl::ProactiveRefreshAttempt attempt) {
   base::UmaHistogramEnumeration(
       "Net.DeviceBoundSessions.ProactiveRefreshAttempt", attempt);
+}
+
+// Sets the attestation key (AIK) that the store restored for `session` on it
+// and returns the AIK. Returns an error if `restored_aik` can't be used with
+// `session`: the restore failed, or `session` neither waits for this key nor
+// already holds it.
+SessionErrorOr<unexportable_keys::UnexportableAttestationKeyId>
+ApplyRestoredAttestationKey(
+    Session& session,
+    const unexportable_keys::ServiceErrorOr<
+        unexportable_keys::UnexportableAttestationKeyId>& restored_aik) {
+  const bool awaits_restore =
+      session.maybe_unexportable_attestation_key_id() ==
+      base::unexpected(unexportable_keys::ServiceError::kKeyNotReady);
+
+  if (!restored_aik) {
+    if (awaits_restore &&
+        unexportable_keys::IsPersistentError(restored_aik.error())) {
+      // Attestation is optional. If restoring the wrapped AIK fails for good,
+      // clear it so later requests don't try to unwrap it again. The session
+      // stays. The next refresh saves the session without the wrapped AIK, so
+      // from then on the session has no AIK until the IdP registers it again.
+      session.set_unexportable_attestation_key_id(std::nullopt);
+    }
+    return base::unexpected(SessionError::kFailedToUnwrapKey);
+  }
+
+  if (awaits_restore) {
+    session.set_unexportable_attestation_key_id(*restored_aik);
+    return *restored_aik;
+  }
+
+  // An overlapping restore of the same wrapped key already stored this key
+  // ID. Any other state means the session was replaced or lost its AIK.
+  const std::optional<unexportable_keys::UnexportableAttestationKeyId>
+      session_aik = session.maybe_unexportable_attestation_key_id().value_or(
+          std::nullopt);
+  if (session_aik != *restored_aik) {
+    // TODO(crbug.com/575710508): Report a replaced provider session with its
+    // own error once key generation errors are reported.
+    return base::unexpected(SessionError::kSigningKeyGenerationError);
+  }
+  return *restored_aik;
+}
+
+// Returns whether DBSC must ignore a request made with `isolation_info`.
+// Sessions and their bound cookies are unpartitioned. A nonced `IsolationInfo`
+// (e.g. credentialless iframes or fenced frames) can neither read unpartitioned
+// cookies nor set them.
+//
+// TODO(crbug.com/353772143): Revisit when DBSC supports partitioned sessions.
+bool ShouldIgnoreNoncedRequest(const IsolationInfo& isolation_info) {
+  return isolation_info.nonce().has_value() &&
+         base::FeatureList::IsEnabled(
+             features::kDeviceBoundSessionsIgnoreNoncedRequests);
 }
 
 }  // namespace
@@ -502,11 +567,15 @@ void SessionServiceImpl::RegisterBoundSession(
 
   if (base::FeatureList::IsEnabled(
           features::kDeviceBoundSessionsForSingleSignOn)) {
+    // Reserve the key, looked up by the RP's origin: the origin of the response
+    // that carried Secure-Session-Registration, not the request initiator,
+    // which is null for browser-initiated navigations and the IdP for form_post
+    // (https://github.com/WICG/dbsc-sso#key-access-control-and-lifecycle).
     ASSIGN_OR_RETURN(
         unexportable_keys::UnexportableSigningKeyId pre_provisioned_key,
-        sso_key_manager_.FindPreProvisionedKey(
+        sso_key_manager_.ReservePreProvisionedKey(
             provider_params->provider_key,
-            registration_params.original_request_initiator),
+            registration_params.fetcher_param.referring_origin()),
         [&](SessionError::ErrorType error) {
           OnRegistrationComplete(
               registration_params.access_callback,
@@ -546,15 +615,39 @@ void SessionServiceImpl::RegisterSingleSignOnBoundSession(
   StartRegistration(
       std::move(params), RegistrationType::kSingleSignOn,
       base::BindOnce(
-          [](unexportable_keys::UnexportableSigningKeyId pre_provisioned_key,
+          [](base::WeakPtr<SessionServiceImpl> service,
+             unexportable_keys::UnexportableSigningKeyId pre_provisioned_key,
              RegistrationFetcher* fetcher,
              RegistrationRequestParam request_params,
              RegistrationFetcher::RegistrationCompleteCallback callback) {
-            fetcher->StartFetchWithExistingKey(request_params,
-                                               std::move(pre_provisioned_key),
-                                               std::move(callback));
+            fetcher->StartFetchWithExistingKey(
+                request_params, pre_provisioned_key,
+                base::BindOnce(&SessionServiceImpl::OnSingleSignOnFetchComplete,
+                               std::move(service), pre_provisioned_key,
+                               std::move(callback)));
           },
-          std::move(pre_provisioned_key)));
+          weak_factory_.GetWeakPtr(), pre_provisioned_key));
+}
+
+void SessionServiceImpl::OnSingleSignOnFetchComplete(
+    unexportable_keys::UnexportableSigningKeyId pre_provisioned_key,
+    RegistrationFetcher::RegistrationCompleteCallback callback,
+    RegistrationFetcher* fetcher,
+    RegistrationResult registration_result) {
+  const bool has_session = registration_result.Visit(absl::Overload(
+      [&](const std::unique_ptr<Session>& session) {
+        // The new session owns the key that is consumed below.
+        CHECK(session->unexportable_key_id() == pre_provisioned_key);
+        return true;
+      },
+      [](const auto&) { return false; }));
+  if (!has_session) {
+    sso_key_manager_.ReleasePreProvisionedKey(pre_provisioned_key);
+  } else if (!sso_key_manager_.ConsumePreProvisionedKey(pre_provisioned_key)) {
+    registration_result = RegistrationResult(SessionError(
+        SessionError::kPreProvisionedKeyDeletedDuringRegistration));
+  }
+  std::move(callback).Run(fetcher, std::move(registration_result));
 }
 
 void SessionServiceImpl::RegisterFederatedBoundSession(
@@ -597,6 +690,11 @@ void SessionServiceImpl::RegisterFederatedBoundSession(
 void SessionServiceImpl::StartRegistration(RegistrationParams params,
                                            RegistrationType registration_type,
                                            FetchStarter fetch_starter) {
+  // While `features::kDeviceBoundSessionsIgnoreNoncedRequests` is enabled, a
+  // nonced `isolation_info` cannot reach here because `HandleResponseHeaders()`
+  // ignores nonced requests.
+  CHECK(!ShouldIgnoreNoncedRequest(params.isolation_info));
+
   net::NetLogSource net_log_source_for_registration = net::NetLogSource(
       net::NetLogSourceType::URL_REQUEST, net::NetLog::Get()->NextID());
   params.net_log.AddEventReferencingSource(
@@ -739,7 +837,7 @@ void SessionServiceImpl::OnRegistrationComplete(
   }
   SessionError::ErrorType result = OnRegistrationCompleteInternal(
       std::move(on_access_callback), fetcher, std::move(registration_result),
-      SchemefulSite(endpoint), registration_type);
+      SchemefulSite(endpoint));
   base::UmaHistogramEnumeration("Net.DeviceBoundSessions.RegistrationResult",
                                 result);
   base::UmaHistogramEnumeration(
@@ -809,7 +907,8 @@ std::optional<SessionService::DeferralParams> SessionServiceImpl::ShouldDefer(
   if (request.device_bound_session_mode() ==
           net::DeviceBoundSessionMode::kDisabled ||
       request.device_bound_session_mode() ==
-          net::DeviceBoundSessionMode::kBypassDeferral) {
+          net::DeviceBoundSessionMode::kBypassDeferral ||
+      ShouldIgnoreNoncedRequest(request.isolation_info())) {
     return std::nullopt;
   }
 
@@ -904,12 +1003,32 @@ void SessionServiceImpl::DeferRequestForRefresh(
   if (deferred_request_refresh_in_progress) {
     return;
   }
+  auto proactive_it = proactive_requests_.find(session_key);
   bool proactive_refresh_in_progress =
-      proactive_requests_.find(session_key) != proactive_requests_.end();
+      proactive_it != proactive_requests_.end();
   base::UmaHistogramBoolean(
       "Net.DeviceBoundSessions.ProactiveRefreshAlreadyInProgressOnDeferAttempt",
       proactive_refresh_in_progress);
   if (proactive_refresh_in_progress) {
+    // Lets `UnblockWaitingRequests()` record how long requests wait on a
+    // refresh that started in the background.
+    proactive_it->second.joined_by_deferred_request = true;
+
+    // This request joins the in-flight proactive refresh instead of starting a
+    // new one, so that refresh now blocks a user request and needs
+    // user-blocking priority and the interactive timeout:
+    // - If its fetcher exists, raise the fetcher's priority now. This also
+    //   shortens the timeout of its in-flight network request.
+    // - Otherwise the refresh is still waiting for the session key to be
+    //   restored. `OnSessionKeyRestoredForRefresh()` then starts the fetcher
+    //   at user-blocking priority, because this request is in
+    //   `deferred_requests_`.
+    if (base::FeatureList::IsEnabled(
+            features::kDeviceBoundSessionsProactiveRefreshImprovements) &&
+        proactive_it->second.fetcher) {
+      proactive_it->second.fetcher->MaybeRaisePriority(
+          unexportable_keys::BackgroundTaskPriority::kUserBlocking);
+    }
     return;
   }
 
@@ -992,6 +1111,11 @@ void SessionServiceImpl::UnblockWaitingRequests(
   auto deferred_node = deferred_requests_.extract(session_key);
   const bool has_proactive_request = !proactive_node.empty();
   const bool has_deferred_request = !deferred_node.empty();
+  // Whether the deferred requests waited on a proactive or prewarm refresh
+  // instead of one they triggered.
+  const bool joined_proactive_refresh =
+      has_proactive_request &&
+      proactive_node.mapped().joined_by_deferred_request;
 
   if (has_proactive_request) {
     base::UmaHistogramTimes("Net.DeviceBoundSessions.ProactiveRefreshDuration",
@@ -1080,6 +1204,14 @@ void SessionServiceImpl::UnblockWaitingRequests(
   for (auto& request : requests) {
     base::UmaHistogramTimes("Net.DeviceBoundSessions.RequestDeferredDuration",
                             request.timer.Elapsed());
+    if (joined_proactive_refresh) {
+      // Medium times, so that waits ending at the 20s or 30s fetch timeout
+      // land in their own buckets instead of the overflow bucket.
+      base::UmaHistogramMediumTimes(
+          "Net.DeviceBoundSessions.RequestDeferredDuration."
+          "JoinedProactiveRefresh",
+          request.timer.Elapsed());
+    }
     base::UmaHistogramEnumeration("Net.DeviceBoundSessions.DeferralResult",
                                   result);
     if (request.timer.Elapsed() <= base::Milliseconds(1)) {
@@ -1295,6 +1427,10 @@ void SessionServiceImpl::AddSessionAndNotify(
         session_store_->DeleteSession(session_key);
       }
 
+      // The replaced session's attestation key is gone with it, like in
+      // `DeleteSessionAndNotifyInternal()`.
+      sso_key_manager_.StopGenerateKeyRequests(session_key);
+
       NotifySessionAccess(base::NullCallback(),
                           SessionAccess::AccessType::kTermination, session_key,
                           *node.mapped());
@@ -1409,6 +1545,10 @@ void SessionServiceImpl::DeleteSessionAndNotifyInternal(
     session_store_->DeleteSession(session_key);
   }
 
+  // A binding statement certified with the deleted session's attestation key
+  // must not reach the IdP anymore.
+  sso_key_manager_.StopGenerateKeyRequests(session_key);
+
   UnblockWaitingRequests(session_key, RefreshResult::kFatalError,
                          std::move(fetch_error));
 
@@ -1448,6 +1588,9 @@ void SessionServiceImpl::NotifySessionAccess(
     }
   }
 
+  // TODO(crbug.com/582810779): `per_request_callback` may delete `session`,
+  // which the observer loop below and several callers still use afterwards.
+  // Either make that safe or forbid changing sessions from access callbacks.
   if (per_request_callback) {
     per_request_callback.Run(access);
   }
@@ -1489,34 +1632,21 @@ SessionError::ErrorType SessionServiceImpl::OnRegistrationCompleteInternal(
     OnAccessCallback on_access_callback,
     RegistrationFetcher* fetcher,
     RegistrationResult registration_result,
-    SchemefulSite session_site,
-    RegistrationType registration_type) {
+    SchemefulSite session_site) {
   RemoveFetcher(fetcher);
-
-  auto notify_failure = [&](SessionError error) {
-    SessionError::ErrorType error_type = error.type;
-    NotifyIfEventCallbackListeners([&] {
-      return SessionEvent::MakeCreationEvent(
-          session_site, /*session_id=*/std::nullopt,
-          /*succeeded=*/false, std::move(error),
-          /*new_session_display=*/std::nullopt);
-    });
-    return error_type;
-  };
 
   return std::move(registration_result)
       .Visit(absl::Overload(
           [&](std::unique_ptr<Session> session) {
             CHECK(session);
-            if (registration_type == RegistrationType::kSingleSignOn) {
-              CHECK(session->unexportable_key_id().has_value());
-              if (!sso_key_manager_.ConsumePreProvisionedKey(
-                      *session->unexportable_key_id())) {
-                return notify_failure(
-                    SessionError(SessionError::kPreProvisionedKeyNotFound));
-              }
-            }
             const SchemefulSite site(session->origin());
+            // `RegistrationFetcher` rejects registration configs served by a
+            // site other than its endpoint's, and `Session::CreateIfValid()`
+            // keeps the session on the site that served its config. So a
+            // registration only creates sessions for the registering site.
+            CHECK(site == session_site ||
+                  !base::FeatureList::IsEnabled(
+                      kDeviceBoundSessionsRequireSameSiteRegistration));
             AddSessionAndNotify(site, std::move(session), on_access_callback);
             return SessionError::kSuccess;
           },
@@ -1528,7 +1658,14 @@ SessionError::ErrorType SessionServiceImpl::OnRegistrationCompleteInternal(
           [&](SessionError error) {
             // We failed to create a new session, so there's nothing to
             // clean up.
-            return notify_failure(std::move(error));
+            SessionError::ErrorType error_type = error.type;
+            NotifyIfEventCallbackListeners([&] {
+              return SessionEvent::MakeCreationEvent(
+                  session_site, /*session_id=*/std::nullopt,
+                  /*succeeded=*/false, std::move(error),
+                  /*new_session_display=*/std::nullopt);
+            });
+            return error_type;
           }));
 }
 
@@ -1685,24 +1822,34 @@ void SessionServiceImpl::OnSessionKeyRestored(
     base::OnceCallback<void(
         std::optional<unexportable_keys::UnexportableSigningKeyId>)> callback,
     Session::KeyIdOrError key_id_or_error) {
+  // The session may have been deleted while its key was being restored, or
+  // replaced by a new registration with the same session ID, possibly from
+  // another origin on the same site. A new session has a key of its own and
+  // must not get this one.
+  Session* session = GetSession(session_key);
+  const bool awaits_restore =
+      session &&
+      session->unexportable_key_id() ==
+          base::unexpected(unexportable_keys::ServiceError::kKeyNotReady);
+  if (!awaits_restore) {
+    // Only pass the key on if an overlapping restore of the same wrapped key
+    // already set it.
+    const bool holds_key = session &&
+                           session->unexportable_key_id() == key_id_or_error &&
+                           key_id_or_error.has_value();
+    std::move(callback).Run(holds_key ? std::optional(*key_id_or_error)
+                                      : std::nullopt);
+    return;
+  }
+
   if (!key_id_or_error.has_value()) {
     if (unexportable_keys::IsPersistentError(key_id_or_error.error())) {
-      // Deleting the session also unblocks its waiting requests. If it was
-      // already deleted while the key was being restored, they were unblocked
-      // then.
+      // Deleting the session also unblocks its waiting requests.
       DeleteSessionAndNotify(DeletionReason::kFailedToUnwrapKey, session_key,
                              on_access_callback);
     }
     // This method doesn't call `UnblockWaitingRequests()` on a transient
     // error, because that's `callback`'s responsibility.
-    std::move(callback).Run(std::nullopt);
-    return;
-  }
-
-  auto* session = GetSession(session_key);
-  if (!session) {
-    // The session was deleted while the key was being restored, which
-    // unblocked its waiting requests.
     std::move(callback).Run(std::nullopt);
     return;
   }
@@ -1725,6 +1872,28 @@ void SessionServiceImpl::StartSessionRefresh(const SessionKey& session_key,
       SessionService::OnAccessCallback access_callback = params.access_callback;
       const unexportable_keys::BackgroundTaskPriority priority =
           params.priority;
+      // Without a cached challenge, the first refresh request is unsigned and
+      // doesn't need the key, so send it while the key is being restored.
+      // This needs `kDeviceBoundSessionsRequireSameSiteRefresh`: a session
+      // refreshed without its key gets the key by site and session ID, which
+      // on another site is the key of an unrelated session.
+      if (!session->cached_challenge() &&
+          base::FeatureList::IsEnabled(
+              features::kDeviceBoundSessionsConcurrentKeyRestore) &&
+          base::FeatureList::IsEnabled(
+              kDeviceBoundSessionsRequireSameSiteRefresh)) {
+        // Start the fetcher first: if restoring the key fails synchronously,
+        // it unblocks the deferred requests that the fetcher relies on.
+        base::WeakPtr<RegistrationFetcher> fetcher = RefreshSessionInternal(
+            std::move(params), session_key, /*key_id=*/std::nullopt);
+        RestoreSessionKey(
+            session_key, access_callback, priority,
+            base::BindOnce(
+                &SessionServiceImpl::OnSessionKeyRestoredForPendingRefresh,
+                weak_factory_.GetWeakPtr(), session_key, std::move(fetcher)));
+        return;
+      }
+
       RestoreSessionKey(
           session_key, access_callback, priority,
           base::BindOnce(&SessionServiceImpl::OnSessionKeyRestoredForRefresh,
@@ -1746,8 +1915,9 @@ void SessionServiceImpl::OnSessionKeyRestoredForRefresh(
     const SessionKey& session_key,
     std::optional<unexportable_keys::UnexportableSigningKeyId> key_id) {
   if (!key_id) {
-    // If the session still exists, the restore failed with a transient error.
-    // Otherwise, deleting the session already unblocked the waiting requests.
+    // A session still exists if the restore failed with a transient error, or
+    // if the session was replaced, neither of which unblocked the waiting
+    // requests. If the session was deleted, that already unblocked them.
     if (GetSession(session_key)) {
       UnblockWaitingRequests(session_key,
                              RefreshResult::kTransientSigningError);
@@ -1755,13 +1925,52 @@ void SessionServiceImpl::OnSessionKeyRestoredForRefresh(
     return;
   }
 
+  // A deferred request may have joined this proactive or prewarm refresh while
+  // the key was being restored, before there was a fetcher for
+  // `DeferRequestForRefresh()` to raise. Start the fetcher at user-blocking
+  // priority then. This is a no-op for a missing-cookie refresh, which already
+  // has that priority.
+  if (base::FeatureList::IsEnabled(
+          features::kDeviceBoundSessionsProactiveRefreshImprovements) &&
+      deferred_requests_.contains(session_key)) {
+    params.priority = unexportable_keys::BackgroundTaskPriority::kUserBlocking;
+  }
   RefreshSessionInternal(std::move(params), session_key, *key_id);
 }
 
-void SessionServiceImpl::RefreshSessionInternal(
+void SessionServiceImpl::OnSessionKeyRestoredForPendingRefresh(
+    const SessionKey& session_key,
+    base::WeakPtr<RegistrationFetcher> fetcher,
+    std::optional<unexportable_keys::UnexportableSigningKeyId> key_id) {
+  if (!fetcher) {
+    // The refresh finished without needing the key.
+    return;
+  }
+
+  if (!key_id) {
+    // Drop the fetcher without letting it report a result.
+    // TODO(crbug.com/562888709): After a transient failure, consider telling
+    // the fetcher that the key is unavailable instead. The unsigned request
+    // can still succeed if the server doesn't ask for a signature.
+    RemoveFetcher(fetcher.get());
+    // A session still exists if the restore failed with a transient error, or
+    // if the session was replaced, neither of which unblocked the waiting
+    // requests. If the session was deleted, that already unblocked them.
+    if (GetSession(session_key)) {
+      UnblockWaitingRequests(session_key,
+                             RefreshResult::kTransientSigningError);
+    }
+    return;
+  }
+
+  fetcher->ProvideSessionKey(*key_id);
+  // `fetcher` may be deleted.
+}
+
+base::WeakPtr<RegistrationFetcher> SessionServiceImpl::RefreshSessionInternal(
     RefreshParams params,
     const SessionKey& session_key,
-    unexportable_keys::UnexportableSigningKeyId key_id) {
+    std::optional<unexportable_keys::UnexportableSigningKeyId> key_id) {
   Session* session = GetSession(session_key);
   // `session` must exist because this is either called synchronously from
   // `StartSessionRefresh` (which checks `session`), or from
@@ -1796,7 +2005,7 @@ void SessionServiceImpl::RefreshSessionInternal(
                 features::kDeviceBoundSessionsDrainDeferredOnAllCanceled)) {
           UnblockWaitingRequests(session_key, RefreshResult::kCanceled);
         }
-        return;
+        return nullptr;
       }
 
       req_it->triggered_refresh = true;
@@ -1808,6 +2017,11 @@ void SessionServiceImpl::RefreshSessionInternal(
       params.net_log = req_it->request->net_log();
     }
   }
+
+  // While `features::kDeviceBoundSessionsIgnoreNoncedRequests` is enabled, a
+  // nonced `isolation_info` cannot reach here: `ShouldDefer()` neither defers
+  // nor starts a proactive refresh for nonced requests.
+  CHECK(!ShouldIgnoreNoncedRequest(params.isolation_info));
 
   net::NetLogSource net_log_source_for_refresh = net::NetLogSource(
       net::NetLogSourceType::URL_REQUEST, net::NetLog::Get()->NextID());
@@ -1828,11 +2042,26 @@ void SessionServiceImpl::RefreshSessionInternal(
           registration_param, *this, key_service_.get(), context_.get(),
           params.isolation_info, params.site_for_cookies,
           net_log_source_for_refresh, params.initiator, params.priority);
-  RegistrationFetcher* fetcher_raw = fetcher.get();
+  base::WeakPtr<RegistrationFetcher> weak_fetcher = fetcher->AsWeakPtr();
   registration_fetchers_.insert(std::move(fetcher));
-  fetcher_raw->StartFetchWithExistingKey(registration_param, key_id,
-                                         std::move(callback));
-  // `fetcher_raw` may be deleted.
+  // Let `DeferRequestForRefresh()` raise this fetcher's priority if a deferred
+  // request joins the proactive refresh while the fetch is in flight. Store the
+  // fetcher before starting the fetch, which can complete synchronously (e.g.
+  // when the signing quota is exceeded) and remove the `proactive_requests_`
+  // entry.
+  if (ProactiveRefresh* proactive_refresh =
+          base::FindOrNull(proactive_requests_, session_key)) {
+    proactive_refresh->fetcher = weak_fetcher;
+  }
+  if (key_id) {
+    weak_fetcher->StartFetchWithExistingKey(registration_param, *key_id,
+                                            std::move(callback));
+  } else {
+    weak_fetcher->StartFetchWithPendingKey(registration_param,
+                                           std::move(callback));
+  }
+  // The fetcher may be deleted, in which case `weak_fetcher` is null.
+  return weak_fetcher;
 }
 
 bool SessionServiceImpl::TryConsumeSigningQuota(
@@ -1952,13 +2181,28 @@ void SessionServiceImpl::MaybeStartProactiveRefresh(
     return;
   }
 
-  if (!session->unexportable_key_id().has_value()) {
-    // TODO(crbug.com/358137054): If we're otherwise ready for a proactive
-    // refresh, we could start restoring the key. This is lower priority
-    // than regular proactive refresh, since some amount of startup
-    // latency is unavoidable with DBSC.
-    LogProactiveRefreshAttempt(ProactiveRefreshAttempt::kMissingKey);
-    return;
+  // The key may not have been restored from the store yet, e.g. after a
+  // browser restart. If so, `StartSessionRefresh()` restores it first.
+  //
+  // Requests that are deferred while the restore is in flight join this
+  // proactive refresh, so they wait on an unwrap at `kUserVisible` priority
+  // (see `RestoreSessionKey()`) rather than starting their own at
+  // `kUserBlocking`. Joining doesn't raise the unwrap's priority
+  // (crbug.com/591070725), but it does raise the refresh's (see
+  // `DeferRequestForRefresh()`).
+  const bool needs_key_restore = !session->unexportable_key_id().has_value();
+  if (needs_key_restore) {
+    // TODO(crbug.com/591070118): Clean up once
+    // kDeviceBoundSessionsProactiveRefreshImprovements is enabled by default.
+    if (!base::FeatureList::IsEnabled(
+            features::kDeviceBoundSessionsProactiveRefreshImprovements)) {
+      LogProactiveRefreshAttempt(ProactiveRefreshAttempt::kMissingKey);
+      return;
+    }
+    // A persistent restore failure deletes the session, so the key can only be
+    // waiting to be restored.
+    CHECK_EQ(session->unexportable_key_id().error(),
+             unexportable_keys::ServiceError::kKeyNotReady);
   }
 
   auto [_, inserted] = proactive_requests_.try_emplace(session_key);
@@ -1974,7 +2218,9 @@ void SessionServiceImpl::MaybeStartProactiveRefresh(
                             SessionUsage::kInScopeProactiveRefreshAttempted);
   NotifySessionAccess(per_request_callback, SessionAccess::AccessType::kUpdate,
                       session_key, *session);
-  LogProactiveRefreshAttempt(ProactiveRefreshAttempt::kAttempted);
+  LogProactiveRefreshAttempt(
+      needs_key_restore ? ProactiveRefreshAttempt::kAttemptedWithKeyRestore
+                        : ProactiveRefreshAttempt::kAttempted);
   StartSessionRefresh(
       session_key,
       {
@@ -1991,7 +2237,8 @@ void SessionServiceImpl::MaybeStartProactiveRefresh(
 void SessionServiceImpl::HandleResponseHeaders(DbscRequest& request,
                                                HttpResponseHeaders* headers) {
   if (request.device_bound_session_mode() ==
-      net::DeviceBoundSessionMode::kDisabled) {
+          net::DeviceBoundSessionMode::kDisabled ||
+      ShouldIgnoreNoncedRequest(request.isolation_info())) {
     return;
   }
 
@@ -2028,7 +2275,8 @@ bool SessionServiceImpl::HandleGenerateKeyHeader(
     KeyBindingCallback callback) {
   // Like `ShouldDefer()`, this also skips requests that bypass deferral
   // (internal refresh requests), so they aren't held for key generation.
-  if (request.device_bound_session_mode() != DeviceBoundSessionMode::kAllowed) {
+  if (request.device_bound_session_mode() != DeviceBoundSessionMode::kAllowed ||
+      ShouldIgnoreNoncedRequest(request.isolation_info())) {
     return false;
   }
 
@@ -2040,7 +2288,7 @@ bool SessionServiceImpl::HandleGenerateKeyHeader(
   ASSIGN_OR_RETURN(GenerateKeyParam param,
                    headers.GetNormalizedHeader("Secure-Session-GenerateKey")
                        .and_then(&GenerateKeyParam::Parse),
-                   [] { return false; });
+                   false);
 
   url::Origin provider_origin = url::Origin::Create(request.url());
   if (!sso_key_manager_.CanGenerateKey(provider_origin, param.target_origin)) {
@@ -2059,11 +2307,20 @@ bool SessionServiceImpl::HandleGenerateKeyHeader(
     return false;
   }
 
-  ASSIGN_OR_RETURN(
-      std::optional<unexportable_keys::UnexportableAttestationKeyId> idp_aik,
-      idp_session->maybe_unexportable_attestation_key_id(),
-      [](unexportable_keys::ServiceError) { return false; });
-  if (!idp_aik) {
+  // The new key is certified with the session's attestation key (AIK), which
+  // is either loaded or, for sessions loaded from disk, still wrapped in the
+  // store (`kKeyNotReady`) until something needs it. A wrapped AIK is restored
+  // in parallel with RP key generation. Sessions without an AIK can't certify
+  // the key.
+  const Session::MaybeAttestationKeyIdOrError& aik_or_error =
+      idp_session->maybe_unexportable_attestation_key_id();
+  const std::optional<unexportable_keys::UnexportableAttestationKeyId>
+      loaded_aik = aik_or_error.value_or(std::nullopt);
+  const bool needs_restore =
+      session_store_ &&
+      aik_or_error ==
+          base::unexpected(unexportable_keys::ServiceError::kKeyNotReady);
+  if (!loaded_aik && !needs_restore) {
     return false;
   }
 
@@ -2076,11 +2333,49 @@ bool SessionServiceImpl::HandleGenerateKeyHeader(
     return false;
   }
 
+  SingleSignOnKeyManager::AttestationKeyCallback deliver_aik =
+      sso_key_manager_.GenerateKey(std::move(param), std::move(provider_origin),
+                                   std::move(callback));
+  if (needs_restore) {
+    // The store may reply synchronously. `callback` still doesn't run before
+    // this method returns, because `sso_key_manager_` posts the result.
+    session_store_->RestoreSessionAttestationKey(
+        idp_session_key,
+        unexportable_keys::BackgroundTaskPriority::kUserBlocking,
+        base::BindOnce(
+            &SessionServiceImpl::OnAttestationKeyRestoredForGenerateKey,
+            weak_factory_.GetWeakPtr(), idp_session_key,
+            std::move(deliver_aik)));
+  } else {
+    std::move(deliver_aik).Run(*loaded_aik);
+  }
+
+  // Notify last: the access callback may delete the session. Deleting it
+  // stops the request started above, and a pending restore fails when it
+  // doesn't find the session.
   NotifySessionAccess(request.device_bound_session_access_callback(),
                       SessionAccess::AccessType::kUpdate, idp_session_key,
                       *idp_session);
-  sso_key_manager_.GenerateKey(*idp_aik, std::move(param),
-                               std::move(provider_origin), std::move(callback));
   return true;
+}
+
+void SessionServiceImpl::OnAttestationKeyRestoredForGenerateKey(
+    const SessionKey& idp_session_key,
+    SingleSignOnKeyManager::AttestationKeyCallback deliver_aik,
+    unexportable_keys::ServiceErrorOr<
+        unexportable_keys::UnexportableAttestationKeyId> restored_aik) {
+  // The session may have been deleted or replaced while the store restored
+  // the key.
+  Session* idp_session = GetSession(idp_session_key);
+  if (!idp_session) {
+    // TODO(crbug.com/575710508): Report a deleted provider session with its
+    // own error once key generation errors are reported.
+    std::move(deliver_aik)
+        .Run(base::unexpected(SessionError::kSigningKeyGenerationError));
+    return;
+  }
+
+  std::move(deliver_aik)
+      .Run(ApplyRestoredAttestationKey(*idp_session, restored_aik));
 }
 }  // namespace net::device_bound_sessions

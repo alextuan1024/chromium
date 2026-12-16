@@ -69,7 +69,7 @@ TEST_F(BufferViewTest, Subscript) {
   ConstBufferView view(bytes_.data(), bytes_.size());
 
   EXPECT_EQ(0x10, view[0]);
-  static_assert(!std::is_assignable<decltype(view[0]), uint8_t>::value,
+  static_assert(!std::is_assignable_v<decltype(view[0]), uint8_t>,
                 "BufferView values should not be mutable.");
 
   MutableBufferView mutable_view(bytes_.data(), bytes_.size());
@@ -84,7 +84,7 @@ TEST_F(BufferViewTest, SubRegion) {
 
   ConstBufferView sub_view = view[{2, 4}];
   UNSAFE_TODO(EXPECT_EQ(view.begin() + 2, sub_view.begin()));
-  EXPECT_EQ(size_t(4), sub_view.size());
+  EXPECT_EQ(4U, sub_view.size());
 }
 
 TEST_F(BufferViewTest, Shrink) {
@@ -93,7 +93,7 @@ TEST_F(BufferViewTest, Shrink) {
   buffer.shrink(bytes_.size());
   EXPECT_EQ(bytes_.size(), buffer.size());
   buffer.shrink(2);
-  EXPECT_EQ(size_t(2), buffer.size());
+  EXPECT_EQ(2U, buffer.size());
 #if GTEST_HAS_DEATH_TEST
   EXPECT_CHECK_DEATH(buffer.shrink(bytes_.size()));
 #endif
@@ -111,7 +111,7 @@ TEST_F(BufferViewTest, Read) {
   EXPECT_EQ(0x76543210U, buffer.read<uint32_t>(0));
   EXPECT_EQ(0xBA987654U, buffer.read<uint32_t>(2));
 
-  EXPECT_EQ(0xFEDCBA9876543210ULL, buffer.read<uint64_t>(0));
+  EXPECT_EQ(0xFEDCBA9876543210U, buffer.read<uint64_t>(0));
 
   EXPECT_EQ(0x00, buffer.read<uint8_t>(9));
 #if GTEST_HAS_DEATH_TEST
@@ -186,9 +186,9 @@ TEST_F(BufferViewTest, Covers) {
   EXPECT_FALSE(view.covers({bytes_.size() + 1, 0}));
   EXPECT_FALSE(view.covers({bytes_.size() + 1, 1}));
 
-  EXPECT_FALSE(view.covers({1, size_t(-1)}));
-  EXPECT_FALSE(view.covers({size_t(-1), 1}));
-  EXPECT_FALSE(view.covers({size_t(-1), size_t(-1)}));
+  EXPECT_FALSE(view.covers({1, static_cast<size_t>(-1)}));
+  EXPECT_FALSE(view.covers({static_cast<size_t>(-1), 1}));
+  EXPECT_FALSE(view.covers({static_cast<size_t>(-1), static_cast<size_t>(-1)}));
 }
 
 TEST_F(BufferViewTest, CoversArray) {

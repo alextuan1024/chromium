@@ -187,7 +187,8 @@ TEST_F(L10nUtilTest, ResolveUILanguageListWithSwitchResult) {
           ->GetFeatures()
           ->application_locale_storage()
           ->GetTag(),
-      std::make_unique<locale_util::LanguageSwitchResult>("fr", "fr", true),
+      std::make_unique<locale_util::LanguageSwitchResult>(
+          GetKnownLanguageTag("fr"), GetKnownLanguageTag("fr"), true),
       input_manager_, future.GetCallback());
 
   auto [language_list, language_list_locale, selected_language] = future.Take();

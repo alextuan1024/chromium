@@ -17,7 +17,6 @@ include_rules = [
   "+chrome/browser/ash/crostini",
   "+chrome/browser/ash/customization",
   "+chrome/browser/ash/dbus",
-  "+chrome/browser/ash/diagnostics",
   "+chrome/browser/ash/events",
   "+chrome/browser/ash/extensions",
   "+chrome/browser/ash/external_metrics",
@@ -52,7 +51,6 @@ include_rules = [
   "+chrome/browser/browser_process.h",
   "+chrome/browser/browser_process_platform_part_ash.h",
   "+chrome/browser/chrome_browser_main_linux.h",
-  "+chrome/browser/component_updater",
   "+chrome/browser/defaults.h",
   "+chrome/browser/device_identity",
   "+chrome/browser/device_reauth",
@@ -62,8 +60,6 @@ include_rules = [
   "+chrome/browser/metrics",
   "+chrome/browser/net",
   "+chrome/browser/profiles",
-  "+chrome/browser/startup_data.h",
-  "+chrome/browser/task_manager",
   "+chrome/browser/tracing",
   "+chrome/browser/ui/ash/assistant",
   "+chrome/browser/ui/ash/keyboard",
@@ -83,5 +79,7 @@ specific_include_rules = {
 
     # To bridge Chrome's termination notification to Ash system.
     "+chrome/browser/lifetime/termination_notification.h",
+
+    "+ui/message_center/message_center.h",
   ]
 }

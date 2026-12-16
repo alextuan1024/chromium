@@ -13,28 +13,35 @@
 
 /* Style overrides for Settings Refresh 2026 experiment */
 :host-context([settings-refresh-2026]) {
-  --cr-active-background-color: var(--color-settings-row-background-active);
   --cr-card-border-radius: 16px;
-  --cr-hover-background-color: var(--color-settings-row-background-hovered);
   --cr-section-vertical-padding: 16px;
   --cr-card-background-color: transparent;
   --cr-card-shadow: none;
   --cr-separator-line: none;
   --cr-title-text-color: var(--color-settings-title-text);
   --cr-icon-button-margin-start: 8px;
-  --settings-header-font-size: 16px;
-  --settings-header-font-weight: 500;
-  --settings-header-line-height: 24px;
   --settings-header-padding: 16px 20px;
 
   .cr-title-text,
   .section-header {
     color: var(--color-settings-title-text);
-    font-size: var(--settings-header-font-size);
-    font-weight: var(--settings-header-font-weight);
-    line-height: var(--settings-header-line-height);
+    font-size: var(--settings-heading-font-size);
+    font-weight: var(--settings-heading-font-weight);
+    line-height: var(--settings-heading-line-height);
     margin: 0;
     padding: var(--settings-header-padding);
+  }
+
+  .settings-heading {
+    font-size: var(--settings-heading-font-size);
+    font-weight: var(--settings-heading-font-weight);
+    line-height: var(--settings-heading-line-height);
+  }
+
+  .settings-supporting-text {
+    font-size: var(--settings-supporting-font-size);
+    font-weight: var(--settings-supporting-font-weight);
+    line-height: var(--settings-supporting-line-height);
   }
 
   cr-input.stroked,
@@ -50,6 +57,7 @@
 
   cr-link-row {
     --cr-link-row-start-icon-padding-end: 16px;
+    line-height: var(--settings-body-line-height);
   }
 
   .cr-row,
@@ -61,7 +69,7 @@
     --cr-actionable-row-background-color:
         var(--color-settings-section-background);
     --cr-section-vertical-padding: 16px;
-    border-radius: 4px;
+    border-radius: var(--settings-row-border-radius, 4px);
   }
 
   .cr-row,
@@ -71,6 +79,13 @@
 
   .list-frame {
     padding-inline-start: var(--cr-section-padding);
+  }
+
+  .settings-row-group {
+    --settings-row-border-radius: 0;
+    background-color: var(--color-settings-section-background);
+    border-radius: 4px;
+    overflow: hidden;
   }
 
   .section-header-row {
@@ -100,6 +115,15 @@
     flex-direction: column;
     overflow: hidden;
     row-gap: 1px;
+  }
+
+  cr-button:has(cr-icon) {
+    --iron-icon-fill-color: currentcolor;
+  }
+
+  /* Keep active views in flow so settings-main bottom padding applies. */
+  cr-view-manager [slot=view]:not(.closing) {
+    position: initial;
   }
 }
 

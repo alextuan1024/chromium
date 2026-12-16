@@ -18,3 +18,18 @@
   /* Add space for the link focus ring. See https://crbug.com/41428696. */
   padding-bottom: 2px;
 }
+
+:host-context([settings-refresh-2026]) {
+  cr-dialog {
+    --cr-dialog-width: 435px;
+  }
+
+  #dialog-body {
+    color: var(--cr-primary-text-color);
+  }
+
+  #sendSettings {
+    --cr-checkbox-label-padding-start: 16px;
+    margin-top: 16px;
+  }
+}

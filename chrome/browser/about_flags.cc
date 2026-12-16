@@ -49,7 +49,6 @@
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/infobars/infobar_features.h"
-#include "chrome/browser/login_detection/login_detection_util.h"
 #include "chrome/browser/media/router/discovery/access_code/access_code_cast_constants.h"
 #include "chrome/browser/media/router/discovery/access_code/access_code_cast_feature.h"
 #include "chrome/browser/media/webrtc/desktop_media_picker.h"
@@ -58,6 +57,7 @@
 #include "chrome/browser/net/stub_resolver_config_reader.h"
 #include "chrome/browser/net/system_network_context_manager.h"
 #include "chrome/browser/notifications/scheduler/public/features.h"
+#include "chrome/browser/page_content_sharing/page_content_sharing_features.h"
 #include "chrome/browser/page_info/page_info_features.h"
 #include "chrome/browser/permissions/notifications_permission_revocation_config.h"
 #include "chrome/browser/permissions/quiet_notification_permission_ui_config.h"
@@ -65,21 +65,18 @@
 #include "chrome/browser/preloading/prefetch/search_prefetch/field_trial_settings.h"
 #include "chrome/browser/preloading/preloading_features.h"
 #include "chrome/browser/preloading/search_preload/search_preload_features.h"
-#include "chrome/browser/sharing_hub/sharing_hub_features.h"
 #include "chrome/browser/site_isolation/about_flags.h"
 #include "chrome/browser/task_manager/common/task_manager_features.h"
 #include "chrome/browser/ttc/core/features.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
-#include "chrome/browser/ui/tabs/tab_group_home/constants.h"
 #include "chrome/browser/ui/toasts/toast_features.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/webui/context_hub/context_hub.mojom-features.h"
 #include "chrome/browser/ui/webui/flags/flags_ui.h"
 #include "chrome/browser/unexpire_flags.h"
 #include "chrome/browser/unexpire_flags_gen.h"
-#include "chrome/browser/web_applications/link_capturing_features.h"
 #include "chrome/browser/webauthn/webauthn_switches.h"
 #include "chrome/common/buildflags.h"
 #include "chrome/common/channel_info.h"
@@ -98,7 +95,6 @@
 #include "components/browser_actuator/public/features.h"
 #include "components/browser_sync/browser_sync_switches.h"
 #include "components/browsing_data/core/features.h"
-#include "components/collaboration/public/features.h"
 #include "components/commerce/core/commerce_feature_list.h"
 #include "components/commerce/core/flag_descriptions.h"
 #include "components/component_updater/component_updater_command_line_config_policy.h"
@@ -124,10 +120,10 @@
 #include "components/heavy_ad_intervention/heavy_ad_features.h"
 #include "components/history/core/browser/features.h"
 #include "components/history_clusters/core/config.h"
-#include "components/history_clusters/core/on_device_clustering_features.h"
 #include "components/input/features.h"
 #include "components/lens/buildflags.h"
 #include "components/lens/lens_features.h"
+#include "components/login_detection/login_detection_util.h"
 #include "components/manta/features.h"
 #include "components/mirroring/service/mirroring_features.h"
 #include "components/multistep_filter/core/features.h"
@@ -207,7 +203,6 @@
 #include "components/viz/common/features.h"
 #include "components/viz/common/switches.h"
 #include "components/wallet/core/common/wallet_features.h"
-#include "components/web_distiller/core/web_distiller_features.h"
 #include "components/web_distiller/core/web_distiller_switches.h"
 #include "components/webapps/browser/features.h"
 #include "components/webui/flags/feature_entry.h"
@@ -215,7 +210,6 @@
 #include "components/webui/flags/flags_state.h"
 #include "components/webui/flags/flags_storage.h"
 #include "components/webui/flags/flags_ui_metrics.h"
-#include "components/webui/flags/flags_ui_switches.h"
 #include "components/webui/flags/pref_service_flags_storage.h"
 #include "content/common/features.h"
 #include "content/public/common/content_features.h"
@@ -238,7 +232,6 @@
 #include "media/webrtc/webrtc_features.h"
 #include "net/base/features.h"
 #include "net/base/switches.h"
-#include "net/net_buildflags.h"
 #include "net/nqe/effective_connection_type.h"
 #include "net/nqe/network_quality_estimator_params.h"
 #include "net/websockets/websocket_basic_handshake_stream.h"
@@ -305,15 +298,14 @@
 #include "chrome/browser/media/router/media_router_feature.h"
 #include "chrome/browser/password_manager/password_change/features.h"
 #include "chrome/browser/ui/tabs/features.h"
+#include "chrome/browser/ui/webui/webui_toolbar/initial_webui_features_switch.h"
 #include "chrome/browser/web_applications/preinstalled_app_install_features.h"
 #include "components/component_updater/installer_policies/iwa_key_distribution_component_installer_policy.h"
-#include "components/user_education/common/user_education_features.h"  // nogncheck
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
 #include "ash/constants/ash_switches.h"
-#include "ash/public/cpp/app_list/app_list_features.h"
 #include "ash/public/cpp/keyboard/keyboard_switches.h"
 #include "base/system/sys_info.h"
 #include "chrome/browser/apps/app_service/chrome_app_deprecation/chrome_app_deprecation.h"
@@ -358,6 +350,10 @@
 #include "ui/ozone/public/ozone_switches.h"
 #endif
 
+#if BUILDFLAG(IS_OZONE)
+#include "ui/ozone/public/ozone_platform.h"
+#endif
+
 #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
     BUILDFLAG(IS_WIN)
 #include "chrome/browser/enterprise/data_protection/data_protection_features.h"
@@ -387,6 +383,7 @@
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/common/extensions/glic_tab_picker_features.h"
 #include "extensions/browser/cws_info_service.h"
 #include "extensions/common/extension_features.h"
 #include "extensions/common/switches.h"
@@ -460,6 +457,12 @@ const FeatureEntry::FeatureParam kUniversalOptOutForceEligible[] = {
 const FeatureEntry::FeatureVariation kUniversalOptOutVariations[] = {
     {"with forced eligibility", kUniversalOptOutForceEligible, nullptr}};
 
+const FeatureEntry::FeatureParam kBlockWebGLOnGpuBlocklistOnly[] = {
+    {"blocklist_only", "true"}};
+
+const FeatureEntry::FeatureVariation kBlockWebGLVariations[] = {
+    {"on blocklisted GPUs only", kBlockWebGLOnGpuBlocklistOnly, nullptr}};
+
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
 const FeatureEntry::FeatureParam
     kDefaultBrowserStickyModal_WithSettingsIllustration[] = {
@@ -499,19 +502,6 @@ const FeatureEntry::FeatureParam kLocalNetworkAccessChecksBlock[] = {
     {"LocalNetworkAccessChecksWarn", "false"}};
 const FeatureEntry::FeatureVariation kLocalNetworkAccessChecksVariations[] = {
     {"(Blocking)", kLocalNetworkAccessChecksBlock, nullptr}};
-
-const FeatureEntry::FeatureParam
-    kUnthrottleAsyncTouchMoves_UnthrottledWhenGsuUnconsumed[] = {
-        {"policy", "unthrottled_when_gsu_unconsumed"}};
-const FeatureEntry::FeatureParam
-    kUnthrottleAsyncTouchMoves_UnthrottledAlways[] = {
-        {"policy", "unthrottled_always"}};
-
-const FeatureEntry::FeatureVariation kUnthrottleAsyncTouchMovesVariations[] = {
-    {"unthrottled when GSU unconsumed",
-     kUnthrottleAsyncTouchMoves_UnthrottledWhenGsuUnconsumed, nullptr},
-    {"unthrottled always", kUnthrottleAsyncTouchMoves_UnthrottledAlways,
-     nullptr}};
 
 const FeatureEntry::Choice kEnableBenchmarkingChoices[] = {
     {flag_descriptions::kEnableBenchmarkingChoiceDisabled, "", ""},
@@ -825,19 +815,18 @@ const FeatureEntry::Choice kSubmenuTypeOverrideChoices[] = {
 const FeatureEntry::Choice kReaderModeHeuristicsChoices[] = {
     {flags_ui::kGenericExperimentChoiceDefault, "", ""},
     {flag_descriptions::kReaderModeHeuristicsMarkup,
-     switches::kReaderModeHeuristics,
-     switches::reader_mode_heuristics::kOGArticle},
+     switches::kDistillerHeuristics,
+     switches::distiller_heuristics::kOGArticle},
     {flag_descriptions::kReaderModeHeuristicsAdaboost,
-     switches::kReaderModeHeuristics,
-     switches::reader_mode_heuristics::kAdaBoost},
+     switches::kDistillerHeuristics, switches::distiller_heuristics::kAdaBoost},
     {flag_descriptions::kReaderModeHeuristicsAlwaysOn,
-     switches::kReaderModeHeuristics,
-     switches::reader_mode_heuristics::kAlwaysTrue},
+     switches::kDistillerHeuristics,
+     switches::distiller_heuristics::kAlwaysTrue},
     {flag_descriptions::kReaderModeHeuristicsAlwaysOff,
-     switches::kReaderModeHeuristics, switches::reader_mode_heuristics::kNone},
+     switches::kDistillerHeuristics, switches::distiller_heuristics::kNone},
     {flag_descriptions::kReaderModeHeuristicsAllArticles,
-     switches::kReaderModeHeuristics,
-     switches::reader_mode_heuristics::kAllArticles},
+     switches::kDistillerHeuristics,
+     switches::distiller_heuristics::kAllArticles},
 };
 
 const FeatureEntry::Choice kForceUpdateMenuTypeChoices[] = {
@@ -937,39 +926,33 @@ const FeatureEntry::FeatureParam kAim3pEntrypointDebugEnabled[] = {
 const FeatureEntry::FeatureVariation kAim3pEntrypointVariations[] = {
     {"with debug config", kAim3pEntrypointDebugEnabled, nullptr}};
 
-const FeatureEntry::FeatureParam kDynamicAimFulfillmentSrpInputNone[] = {
-    {"srp_input_mode", "none"}};
-const FeatureEntry::FeatureParam kDynamicAimFulfillmentSrpInputSingleImage[] = {
-    {"srp_input_mode", "single_image"}};
-const FeatureEntry::FeatureParam kDynamicAimFulfillmentSrpInputMultiImage[] = {
-    {"srp_input_mode", "multi_image"}};
+const FeatureEntry::FeatureParam kDynamicAimFulfillmentServerRules[] = {
+    {"use_server_input_rules", "true"}};
+const FeatureEntry::FeatureParam kDynamicAimFulfillmentLocalImagesAndFiles[] = {
+    {"use_server_input_rules", "false"},
+    {"srp_input_mode", "any_combination_images_files"}};
 const FeatureEntry::FeatureParam
-    kDynamicAimFulfillmentSrpInputAnyCombinationImagesFiles[] = {
-        {"srp_input_mode", "any_combination_images_files"}};
-const FeatureEntry::FeatureParam
-    kDynamicAimFulfillmentSrpInputAnyCombinationImagesFilesTabs[] = {
+    kDynamicAimFulfillmentLocalImagesFilesAndTabs[] = {
+        {"use_server_input_rules", "false"},
         {"srp_input_mode", "any_combination_images_files_tabs"}};
 const FeatureEntry::FeatureParam
-    kDynamicAimFulfillmentSrpInputAnyCombinationImagesFilesDrive[] = {
+    kDynamicAimFulfillmentLocalImagesFilesAndDrive[] = {
+        {"use_server_input_rules", "false"},
         {"srp_input_mode", "any_combination_images_files_drive"}};
-const FeatureEntry::FeatureParam
-    kDynamicAimFulfillmentSrpInputAnyCombinationAllTypes[] = {
-        {"srp_input_mode", "any_combination_all_types"}};
+const FeatureEntry::FeatureParam kDynamicAimFulfillmentLocalAllTypes[] = {
+    {"use_server_input_rules", "false"},
+    {"srp_input_mode", "any_combination_all_types"}};
 
 const FeatureEntry::FeatureVariation kDynamicAimFulfillmentVariations[] = {
-    {"- SRP inputs: none", kDynamicAimFulfillmentSrpInputNone, nullptr},
-    {"- SRP inputs: single image", kDynamicAimFulfillmentSrpInputSingleImage,
-     nullptr},
-    {"- SRP inputs: multi image", kDynamicAimFulfillmentSrpInputMultiImage,
-     nullptr},
-    {"- SRP inputs: images and files",
-     kDynamicAimFulfillmentSrpInputAnyCombinationImagesFiles, nullptr},
-    {"- SRP inputs: images, files, and tabs",
-     kDynamicAimFulfillmentSrpInputAnyCombinationImagesFilesTabs, nullptr},
-    {"- SRP inputs: images, files, and Drive files",
-     kDynamicAimFulfillmentSrpInputAnyCombinationImagesFilesDrive, nullptr},
-    {"- SRP inputs: all types",
-     kDynamicAimFulfillmentSrpInputAnyCombinationAllTypes, nullptr}};
+    {"- Server rules", kDynamicAimFulfillmentServerRules, nullptr},
+    {"- Ignores server rules: images and files",
+     kDynamicAimFulfillmentLocalImagesAndFiles, nullptr},
+    {"- Ignores server rules: images, files, and tabs",
+     kDynamicAimFulfillmentLocalImagesFilesAndTabs, nullptr},
+    {"- Ignores server rules: images, files, and Drive files",
+     kDynamicAimFulfillmentLocalImagesFilesAndDrive, nullptr},
+    {"- Ignores server rules: all types", kDynamicAimFulfillmentLocalAllTypes,
+     nullptr}};
 
 #if !BUILDFLAG(IS_ANDROID)
 const FeatureEntry::FeatureParam kOmniboxDynamicAimSubmitRhsHint[] = {
@@ -987,6 +970,9 @@ const FeatureEntry::Choice kOmniboxLoomChoices[] = {
      "OmniboxEverywhere:Multiline/false,IPH_OmniboxEverywhereLensPromo"},
     {"Enabled with Profile Picker", switches::kEnableFeatures,
      "OmniboxEverywhere:ProfilePicker/true,IPH_OmniboxEverywhereLensPromo"},
+    {"Enabled with Unbounded Menus", switches::kEnableFeatures,
+     "OmniboxEverywhere:OmniboxEverywhereUnbounded/true,"
+     "IPH_OmniboxEverywhereLensPromo"},
     {"Enabled with Small Font (14px)", switches::kEnableFeatures,
      "OmniboxEverywhere:SmallFont/true,IPH_OmniboxEverywhereLensPromo"},
     {"Enabled with Dynamic Sizing (680px, 14px Font)",
@@ -1132,6 +1118,10 @@ const FeatureEntry::FeatureVariation kWebUIOmniboxPopupDebugVariations[] = {
 const FeatureEntry::FeatureParam
     kWebUIOmniboxFullPopupHostUnboundedInLocationBar[] = {
         {"Omnibox_HostUnboundedInLocationBar", "true"}};
+const FeatureEntry::FeatureParam
+    kWebUIOmniboxFullPopupHostUnboundedInWebUILocationBar[] = {
+        {"Omnibox_HostUnboundedInLocationBar", "true"},
+        {"Omnibox_HostUnboundedInWebUILocationBar", "true"}};
 const FeatureEntry::FeatureParam kWebUIOmniboxFullPopupMultiline[] = {
     {"Omnibox_Multiline", "true"}};
 
@@ -1139,6 +1129,8 @@ const FeatureEntry::FeatureVariation kWebUIOmniboxFullPopupVariations[] = {
     {"- with Multiline", kWebUIOmniboxFullPopupMultiline, nullptr},
     {"- Host unbounded in LocationBar",
      kWebUIOmniboxFullPopupHostUnboundedInLocationBar, nullptr},
+    {"- Host unbounded in LocationBar, incl. WebUI LocationBar (dev only)",
+     kWebUIOmniboxFullPopupHostUnboundedInWebUILocationBar, nullptr},
 };
 
 const FeatureEntry::Choice kEnableGpuRasterizationChoices[] = {
@@ -1172,8 +1164,6 @@ const FeatureEntry::FeatureVariation kBorealisZinkGlDriverVariations[] = {
 const char kArcEnableVirtioBlkForDataInternalName[] =
     "arc-enable-virtio-blk-for-data";
 
-const char kArcEnableAttestationFlag[] = "arc-enable-attestation";
-
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 const FeatureEntry::Choice kForceUIDirectionChoices[] = {
@@ -1202,18 +1192,6 @@ const FeatureEntry::Choice kSchedulerConfigurationChoices[] = {
      ash::switches::kSchedulerConfiguration,
      ash::switches::kSchedulerConfigurationPerformance},
 };
-
-const FeatureEntry::FeatureParam kDynamicSearchUpdateAnimationDuration_50[] = {
-    {"search_result_translation_duration", "50"}};
-const FeatureEntry::FeatureParam kDynamicSearchUpdateAnimationDuration_100[] = {
-    {"search_result_translation_duration", "100"}};
-const FeatureEntry::FeatureParam kDynamicSearchUpdateAnimationDuration_150[] = {
-    {"search_result_translation_duration", "150"}};
-
-const FeatureEntry::FeatureVariation kDynamicSearchUpdateAnimationVariations[] =
-    {{"50ms", kDynamicSearchUpdateAnimationDuration_50, nullptr},
-     {"100ms", kDynamicSearchUpdateAnimationDuration_100, nullptr},
-     {"150ms", kDynamicSearchUpdateAnimationDuration_150, nullptr}};
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 const FeatureEntry::Choice kSiteIsolationOptOutChoices[] = {
@@ -1627,14 +1605,6 @@ const FeatureEntry::FeatureVariation
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC) || \
     BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
 
-const FeatureEntry::FeatureParam kNtpNextAllowDisablement[] = {
-    {"NtpNextDisablementContextMenuParam", "true"},
-};
-
-const FeatureEntry::FeatureVariation kNtpNextVariations[] = {
-    {"- Allow Disable", kNtpNextAllowDisablement, nullptr},
-};
-
 const FeatureEntry::FeatureParam kNtpThreadsRailHybrid[] = {
     {"NtpThreadsRailHybridParam", "true"},
 };
@@ -1986,6 +1956,16 @@ const FeatureEntry::FeatureVariation
          nullptr},
 };
 
+constexpr FeatureEntry::FeatureParam
+    kZeroSuggestPrefetchActionChipsWithoutEarlyPrefetch[] = {
+        {"ZeroSuggestPrefetchActionChipsEarlyPrefetch", "false"},
+};
+constexpr FeatureEntry::FeatureVariation
+    kZeroSuggestPrefetchActionChipsVariations[] = {
+        {"without early prefetch",
+         kZeroSuggestPrefetchActionChipsWithoutEarlyPrefetch, nullptr},
+};
+
 #if BUILDFLAG(IS_ANDROID)
 
 constexpr FeatureEntry::FeatureParam kOmniboxDiagInputConnection[]{
@@ -1993,6 +1973,13 @@ constexpr FeatureEntry::FeatureParam kOmniboxDiagInputConnection[]{
 
 constexpr FeatureEntry::FeatureVariation kOmniboxDiagnosticsAndroidVaiants[] = {
     {"- InputConnection", kOmniboxDiagInputConnection, nullptr}};
+
+constexpr FeatureEntry::FeatureParam kOmniboxStatefulAiModeButtonWithX[] = {
+    {"show_exit_icon", "true"}};
+
+constexpr FeatureEntry::FeatureVariation
+    kOmniboxStatefulAiModeButtonVariations[] = {
+        {"With X icon", kOmniboxStatefulAiModeButtonWithX, nullptr}};
 
 const FeatureEntry::FeatureParam kOmniboxAimRedirectComposeplate[] = {
     {"redirect_composeplate_button", "true"}};
@@ -2053,6 +2040,15 @@ const FeatureEntry::FeatureVariation kOmniboxMultimodalInputVariants[] = {
     {"Ask Hint", kOmniboxAimHint, nullptr},
 };
 
+const FeatureEntry::FeatureParam kOmniboxDebounceKeyboardVisibilityInUrlBar[] =
+    {{"debounce_url_bar", "true"}};
+
+const FeatureEntry::FeatureVariation
+    kOmniboxDebounceKeyboardVisibilityVariants[] = {
+        {"With UrlBar debouncing (150ms)",
+         kOmniboxDebounceKeyboardVisibilityInUrlBar, nullptr},
+};
+
 #endif  // BUILDFLAG(IS_ANDROID)
 
 const FeatureEntry::Choice kOmniboxTruncateSearchUrlChoices[] = {
@@ -2072,6 +2068,9 @@ const FeatureEntry::Choice kOmniboxTruncateSearchUrlChoices[] = {
      "TruncateSearchUrlOq:truncate_search_url_oq_length/1024"},
     {"Enabled Oq2kQNoTruncation (2k oq, q disabled)", switches::kEnableFeatures,
      "TruncateSearchUrlOq:truncate_search_url_oq_length/2048"},
+    {"Enabled Oq1kQ9k (1k oq, 9k q)", switches::kEnableFeatures,
+     "TruncateSearchUrlOq:truncate_search_url_oq_length/1024,"
+     "TruncateSearchUrlQ:truncate_search_url_q_length/9216"},
     {flags_ui::kGenericExperimentChoiceDisabled, switches::kDisableFeatures,
      "TruncateSearchUrlOq,TruncateSearchUrlQ"},
 };
@@ -2343,14 +2342,6 @@ const FeatureEntry::FeatureVariation kNtpTabGroupsModuleVariations[] = {
 };
 #endif  // !BUILDFLAG(IS_ANDROID)
 
-const FeatureEntry::FeatureParam kDataSharingShowSendFeedbackDisabled[] = {
-    {"show_send_feedback", "false"}};
-const FeatureEntry::FeatureParam kDataSharingShowSendFeedbackEnabled[] = {
-    {"show_send_feedback", "true"}};
-const FeatureEntry::FeatureVariation kDatasharingVariations[] = {
-    {"with feedback", kDataSharingShowSendFeedbackEnabled},
-    {"without feedback", kDataSharingShowSendFeedbackDisabled}};
-
 #if BUILDFLAG(IS_ANDROID)
 
 const FeatureEntry::FeatureParam kContextualSearchSuppressShortViewWith300Dp[] =
@@ -2370,15 +2361,6 @@ const FeatureEntry::FeatureVariation
 };
 
 #endif  // BUILDFLAG(IS_ANDROID)
-
-const FeatureEntry::FeatureParam
-    kReportNotificationContentDetectionDataRate100[] = {
-        {"ReportNotificationContentDetectionDataRate", "100"}};
-const FeatureEntry::FeatureVariation
-    kReportNotificationContentDetectionDataVariations[] = {
-        {"with reporting rate 100",
-         kReportNotificationContentDetectionDataRate100, nullptr},
-};
 
 const FeatureEntry::FeatureParam
     kResamplingScrollEventsPredictionFramesBasedEnabledV1[] = {
@@ -2491,6 +2473,14 @@ const FeatureEntry::FeatureParam kTipsNotificationsPromoHideArm[] = {
     {segmentation_platform::features::kEphemeralCardRankerForceHideCardParam,
      segmentation_platform::kTipsNotificationsPromo},
 };
+const FeatureEntry::FeatureParam kFuseboxPromoShowArm[] = {
+    {segmentation_platform::features::kEphemeralCardRankerForceShowCardParam,
+     segmentation_platform::kFuseboxPromo},
+};
+const FeatureEntry::FeatureParam kFuseboxPromoHideArm[] = {
+    {segmentation_platform::features::kEphemeralCardRankerForceHideCardParam,
+     segmentation_platform::kFuseboxPromo},
+};
 
 const FeatureEntry::FeatureVariation kEphemeralCardRankerCardOverrideOptions[] =
     {
@@ -2512,6 +2502,8 @@ const FeatureEntry::FeatureVariation kEphemeralCardRankerCardOverrideOptions[] =
          kTipsNotificationsPromoShowArm, nullptr},
         {"- Force hide tips notifications promo",
          kTipsNotificationsPromoHideArm, nullptr},
+        {"- Force show fusebox promo", kFuseboxPromoShowArm, nullptr},
+        {"- Force hide fusebox promo", kFuseboxPromoHideArm, nullptr},
 };
 
 const FeatureEntry::FeatureParam kAndroidVerticalTabs_EnableByDefault[] = {
@@ -2653,7 +2645,8 @@ const FeatureEntry::FeatureParam kNtpAurora_LargePadding[] = {
     {"change_button_color", "true"},
     {"padding_style", "3"}};
 const FeatureEntry::FeatureParam kNtpAurora_ChangeButtonColor[] = {
-    {"change_button_color", "true"}};
+    {"change_button_color", "true"},
+    {"padding_style", "0"}};
 const FeatureEntry::FeatureVariation kNtpAuroraVariations[] = {
     {"Tight padding", kNtpAurora_TightPadding, nullptr},
     {"Medium padding", kNtpAurora_MediumPadding, nullptr},
@@ -2666,6 +2659,8 @@ const FeatureEntry::FeatureParam kNtpAuroraV2_CreateImageChip[] = {
     {"action_chips", "2"}};
 const FeatureEntry::FeatureParam kNtpAuroraV2_AddImageChip[] = {
     {"action_chips", "3"}};
+const FeatureEntry::FeatureParam kNtpAuroraV2_AddImageAndCreateImageChips[] = {
+    {"action_chips", "4"}};
 const FeatureEntry::FeatureParam kNtpAuroraV2_BesideMvtModule[] = {
     {"layout_type", "1"}};
 const FeatureEntry::FeatureParam kNtpAuroraV2_InsideMvtModule[] = {
@@ -2676,6 +2671,8 @@ const FeatureEntry::FeatureVariation kNtpAuroraV2Variations[] = {
     {"Incognito chip", kNtpAuroraV2_IncognitoChip, nullptr},
     {"Create image chip", kNtpAuroraV2_CreateImageChip, nullptr},
     {"Add image chip", kNtpAuroraV2_AddImageChip, nullptr},
+    {"Add image and create image chips",
+     kNtpAuroraV2_AddImageAndCreateImageChips, nullptr},
     {"Beside MVT module", kNtpAuroraV2_BesideMvtModule, nullptr},
     {"Inside MVT module", kNtpAuroraV2_InsideMvtModule, nullptr},
     {"Remove composeplate button", kNtpAuroraV2_RemoveComposeplateButton,
@@ -3257,12 +3254,6 @@ const FeatureEntry::FeatureVariation
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_ANDROID)
-const FeatureEntry::FeatureParam sAndroidThemeModuleParams[] = {
-    {"force_theme_module_dependencies", "true"}};
-const FeatureEntry::FeatureVariation kAndroidThemeModuleVariations[] = {
-    {"force dependencies", sAndroidThemeModuleParams, nullptr},
-};
-
 const FeatureEntry::FeatureParam sAndroidThemeResourceProviderParams[] = {
     {"force_light_theme", "true"}};
 const FeatureEntry::FeatureVariation kAndroidThemeResourceProviderVariations[] =
@@ -3315,39 +3306,6 @@ const FeatureEntry::FeatureVariation kSettingsIaReorganizationVariations[] = {
 };
 
 #endif  // BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
-    BUILDFLAG(IS_CHROMEOS)
-const flags_ui::FeatureEntry::FeatureParam kPwaNavigationCapturingDefaultOn[] =
-    {{"link_capturing_state", "on_by_default"}};
-const flags_ui::FeatureEntry::FeatureParam kPwaNavigationCapturingDefaultOff[] =
-    {{"link_capturing_state", "off_by_default"}};
-const flags_ui::FeatureEntry::FeatureParam
-    kPwaNavigationCapturingReimplDefaultOn[] = {
-        {"link_capturing_state", "reimpl_default_on"}};
-const flags_ui::FeatureEntry::FeatureParam
-    kPwaNavigationCapturingReimplDefaultOff[] = {
-        {"link_capturing_state", "reimpl_default_off"}};
-const flags_ui::FeatureEntry::FeatureParam
-    kPwaNavigationCapturingReimplOnViaClientMode[] = {
-        {"link_capturing_state", "reimpl_on_via_client_mode"}};
-const flags_ui::FeatureEntry::FeatureVariation
-    kPwaNavigationCapturingVariations[] = {
-        {"V1, On by default", kPwaNavigationCapturingDefaultOn, nullptr},
-        {"V1, Off by default", kPwaNavigationCapturingDefaultOff, nullptr},
-        {"V2, On by default", kPwaNavigationCapturingReimplDefaultOn, nullptr},
-        {"V2, Off by default", kPwaNavigationCapturingReimplDefaultOff,
-         nullptr},
-        {"V2, On by app client_mode",
-         kPwaNavigationCapturingReimplOnViaClientMode, nullptr}};
-
-const flags_ui::FeatureEntry::FeatureVariation
-    kPwaNavigationCapturingVariationsForTesting[] = {
-        {"V2, On by default", kPwaNavigationCapturingReimplDefaultOn, nullptr},
-        {"V2, On by app client_mode",
-         kPwaNavigationCapturingReimplOnViaClientMode, nullptr}};
-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) ||
-        // BUILDFLAG(IS_CHROMEOS)
 
 const FeatureEntry::FeatureParam kGroupSuggestionEnableRecentlyOpenedOnly[] = {
     {"group_suggestion_enable_recently_opened", "true"},
@@ -3582,14 +3540,6 @@ const FeatureEntry::FeatureVariation
         // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
 
 #if BUILDFLAG(IS_ANDROID)
-const FeatureEntry::FeatureParam
-    kMaliciousApkDownloadCheckTelemetryOnlyParams[] = {
-        {"telemetry_only", "true"}};
-const FeatureEntry::FeatureVariation kMaliciousApkDownloadCheckChoices[] = {
-    {"Telemetry only", kMaliciousApkDownloadCheckTelemetryOnlyParams, nullptr}};
-#endif  // BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(IS_ANDROID)
 constexpr char kDisableFacilitatedPaymentsMerchantAllowlistInternalName[] =
     "disable-facilitated-payments-merchant-allowlist";
 constexpr char kOctoberTestUXRInternalName[] = "october-test-uxr";
@@ -3619,20 +3569,6 @@ const FeatureEntry::FeatureVariation
          kStandardBoundSessionCredentialsFederatedSessionsForDevelopers,
          nullptr}};
 
-const FeatureEntry::FeatureParam
-    kDeviceBoundSessionsDsePrewarmerStickyRespectingPrefsParams[] = {
-        {"DeviceBoundSessionsDsePrewarmerMode", "sticky-respecting-prefs"}};
-
-const FeatureEntry::FeatureParam
-    kDeviceBoundSessionsDsePrewarmerStickyParams[] = {
-        {"DeviceBoundSessionsDsePrewarmerMode", "sticky"}};
-
-const FeatureEntry::FeatureVariation
-    kDeviceBoundSessionsDsePrewarmerVariations[] = {
-        {"- Sticky, respecting prefs",
-         kDeviceBoundSessionsDsePrewarmerStickyRespectingPrefsParams, nullptr},
-        {"- Sticky", kDeviceBoundSessionsDsePrewarmerStickyParams, nullptr}};
-
 // Variations on pre-warming delays.
 const FeatureEntry::FeatureParam kGlicWarmingDelay20s[] = {
     {"glic-warming-delay-ms", "20000"}};
@@ -3642,6 +3578,21 @@ const FeatureEntry::FeatureParam kGlicWarmingDelay300s[] = {
 const FeatureEntry::FeatureVariation kGlicWarmingVariations[] = {
     {"with 20s delay", kGlicWarmingDelay20s, nullptr},
     {"with 300s delay", kGlicWarmingDelay300s, nullptr}};
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+const FeatureEntry::FeatureParam kApiGlicPrivateTabSharingModalParams[] = {
+    {"tab_picker_mode", extensions::kGlicTabPickerModeModal}};
+const FeatureEntry::FeatureParam kApiGlicPrivateTabSharingIframeParams[] = {
+    {"tab_picker_mode", extensions::kGlicTabPickerModeIframe}};
+const FeatureEntry::FeatureParam kApiGlicPrivateTabSharingWebParams[] = {
+    {"tab_picker_mode", extensions::kGlicTabPickerModeWeb}};
+
+const FeatureEntry::FeatureVariation kApiGlicPrivateTabSharingVariations[] = {
+    {"Native modal", kApiGlicPrivateTabSharingModalParams, nullptr},
+    {"Unbounded extension submenu", kApiGlicPrivateTabSharingIframeParams,
+     nullptr},
+    {"Gemini Web native picker", kApiGlicPrivateTabSharingWebParams, nullptr}};
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 // The durations match the arms of the
 // GlicActorPageStabilityAndTypeToolObservationStartDelay study.
@@ -3773,16 +3724,6 @@ const FeatureEntry::FeatureVariation kGlicGuestUrlPresetTypes[] = {
     {"Pre-prod", kGlicGuestUrlPresetTypePreprod, nullptr},
     {"Prod", kGlicGuestUrlPresetTypeProd, nullptr}};
 
-const FeatureEntry::FeatureParam kGlicShowNotTellTutorialsArm1[] = {
-    {"tutorials_arm", "1"}};
-const FeatureEntry::FeatureParam kGlicShowNotTellTutorialsArm2[] = {
-    {"tutorials_arm", "2"}};
-
-const FeatureEntry::FeatureVariation kGlicShowNotTellTutorialsVariations[] = {
-    {"Arm 1", kGlicShowNotTellTutorialsArm1, nullptr},
-    {"Arm 2", kGlicShowNotTellTutorialsArm2, nullptr},
-};
-
 const FeatureEntry::FeatureParam kAutofillShowTypePredictionsAsTitle[] = {
     {"as-title", "true"}};
 const FeatureEntry::FeatureVariation kAutofillShowTypePredictionsVariations[] =
@@ -3812,20 +3753,6 @@ const FeatureEntry::FeatureVariation kTouchToSearchCalloutVariations[] = {
 };
 
 #endif  // BUILDFLAG(IS_ANDROID)
-
-#if !BUILDFLAG(IS_ANDROID)
-
-const FeatureEntry::FeatureParam kEnableNtpBrowserPromosVariationSimple[] = {
-    {"promo-type", "simple"}};
-
-const FeatureEntry::FeatureParam kEnableNtpBrowserPromosVariationSetupList[] = {
-    {"promo-type", "setuplist"}};
-
-const FeatureEntry::FeatureVariation kEnableNtpBrowserPromosVariations[] = {
-    {"Single-promo", kEnableNtpBrowserPromosVariationSimple},
-    {"Setup List", kEnableNtpBrowserPromosVariationSetupList},
-};
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 const FeatureEntry::Choice kForceAiSubscriptionTierChoices[] = {
     {flags_ui::kGenericExperimentChoiceDefault, "", ""},
@@ -4022,99 +3949,14 @@ constexpr char kWebiumFlag[] = "webium";
 constexpr char kWebiumFeatures[] =
     "Webium,SurfaceEmbed,ExtensionsMenuAccessControl";
 constexpr char kWebUIToolbarFlag[] = "webui-toolbar";
-// To update kWebUIToolbarEnableFeatures and kWebUIToolbarDisableFeatures:
-// 1. Edit chrome/browser/ui/webui/webui_toolbar/scripts/enabled.sh.
-// 2. Run generate_chrome_flags.py in the same directory (which updates both
-//    lists below, tools/perf/core/bot_platforms.py, and
-//    tools/perf/core/shard_maps/*_map.json in-place).
-// The script appends `WebUIToolbar` so that the flag turns on the entire
-// WebUI toolbar.
-// LINT.IfChange(WebUIToolbarEnableFeatures)
-constexpr char kWebUIToolbarEnableFeatures[] =
-    "BypassOutdatedSurfaceActivation,"
-    "DeferHistoryBackendInit,"
-    "DeferLayoutDuringBrowserStartup,"
-    "DeferSessionStorageScavengingOnStartup,"
-    "DeferSpellcheckInitialization,"
-    "GpuPersistentCacheAsyncInitialize,"
-    "GtkPrefetchNavButtonIcons,"
-    "InitialWebUI,"
-    "InitialWebUISurfaceSync:deadline_in_frames/12000/"
-    "renderer_commit_delay_ms/100000,"
-    "InitialWebUIWithoutExtensions,"
-    "InitialWebUIWithoutSpellCheckForNtp,"
-    "InitialWebUIWithoutTranslateForNtp,"
-    "LazyKeyedServiceInstantiation,"
-    "OmniboxAimPopupDeferCreation,"
-    "OmniboxWebUIPopupDeferCreation,"
-    "OnlyUseWindowResizeHelperOnResize,"
-    "OptimizeVariationsIpc,"
-    "PerDependencyDeadlines,"
-    "PrioritizeCompositorTaskRunnerOnStartup,"
-    "PrioritizeResizeTaskRunnerOnStartup,"
-    "PrioritizeWebUINavigationURLLoader,"
-    "SendGPUChannelEarly,"
-    "SkipIPCChannelPausingForNonGuests,"
-    "TopChromeWebUISharedRenderer,"
-    "WebiumMetricsMapping:config/"
-    "CjsKOUV2ZW50TGF0ZW5jeS5HZXN0dXJlU2Nyb2xsVXBkYXRlLlRvdWNoc2NyZWVuLlRvdGFs"
-    "TGF0ZW5jeQooCiZQYWdlTG9hZC5JbnRlcmFjdGl2ZVRpbWluZy5JbnB1dERlbGF5Mwo4CjZH"
-    "cmFwaGljcy5TbW9vdGhuZXNzLlBlcmNlbnREcm9wcGVkRnJhbWVzMy5BbGxTZXF1ZW5jZXM=,"
-    "WebUIBackForwardButton,"
-    "WebUIBundledCodeCache,"
-    "WebUIBypassMojoConnections,"
-    "WebUIHomeButton,"
-    "WebUIReloadButton:WebUIReloadButtonBypassLoaderThrottles/true/"
-    "WebUIReloadButtonDeferBrowserViewShow/false/"
-    "WebUIReloadButtonKeepVisibleUntilPaint/true/"
-    "WebUIReloadButtonPrewarmWebUI/true/"
-    "WebUIReloadButtonPrewarmWebUIPreNavigate/true/"
-    "WebUIReloadButtonRestartUnresponsive/true/"
-    "WebUIReloadButtonRestartUnresponsiveRenderersTimeout/5s,"
-    "WebUISplitTabsButton,"
-    "WebUIToolbarFrameEvictionOptOut,"
-    "WebUIToolbar";
-constexpr char kWebUIToolbarDisableFeatures[] =
-    "BypassOutdatedSurfaceActivation,"
-    "DeferHistoryBackendInit,"
-    "DeferLayoutDuringBrowserStartup,"
-    "DeferSessionStorageScavengingOnStartup,"
-    "DeferSpellcheckInitialization,"
-    "GpuPersistentCacheAsyncInitialize,"
-    "GtkPrefetchNavButtonIcons,"
-    "InitialWebUI,"
-    "InitialWebUISurfaceSync,"
-    "InitialWebUIWithoutExtensions,"
-    "InitialWebUIWithoutSpellCheckForNtp,"
-    "InitialWebUIWithoutTranslateForNtp,"
-    "LazyKeyedServiceInstantiation,"
-    "OmniboxAimPopupDeferCreation,"
-    "OmniboxWebUIPopupDeferCreation,"
-    "OnlyUseWindowResizeHelperOnResize,"
-    "OptimizeVariationsIpc,"
-    "PerDependencyDeadlines,"
-    "PrioritizeCompositorTaskRunnerOnStartup,"
-    "PrioritizeResizeTaskRunnerOnStartup,"
-    "PrioritizeWebUINavigationURLLoader,"
-    "SendGPUChannelEarly,"
-    "SkipIPCChannelPausingForNonGuests,"
-    "TopChromeWebUISharedRenderer,"
-    "WebiumMetricsMapping,"
-    "WebUIBackForwardButton,"
-    "WebUIBundledCodeCache,"
-    "WebUIBypassMojoConnections,"
-    "WebUIHomeButton,"
-    "WebUILocationBar,"
-    "WebUIReloadButton,"
-    "WebUISplitTabsButton,"
-    "WebUIToolbarFrameEvictionOptOut,"
-    "WebUIToolbar";
-// LINT.ThenChange(//chrome/browser/ui/webui/webui_toolbar/scripts/enabled.sh:WebUIToolbarEnableFeatures)
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 constexpr char kTabsFromOtherDevicesEnhancementFeatures[] =
     "CrossDeviceTabsInAppMenu,"
     "DeviceTabVisibilitySettings";
+
+constexpr char kAgentsFeatures[] =
+    "Agents,ApiAgent,ChromeDriverExtensionApi,FeaturedAgentExtensionSearch";
 
 const FeatureEntry::FeatureParam kMobileNTPPromoOnDesktopGeneral[] = {
     {kMobileNTPPromoOnDesktopVariationParam, "0"}};
@@ -4433,23 +4275,6 @@ const FeatureEntry::FeatureVariation
         {"with clearing permission on startup",
          kAndroidDeviceSignalsDisclaimer_ClearPermissionOnStartup, nullptr}};
 
-const FeatureEntry::FeatureParam kDefaultBrowserPromoEntryPointSettingsOnly[] =
-    {{"show_app_menu_item", "false"}};
-const FeatureEntry::FeatureVariation
-    kDefaultBrowserPromoEntryPointVariations[] = {
-        {"(Settings Only - No App Menu)",
-         kDefaultBrowserPromoEntryPointSettingsOnly, nullptr}};
-const FeatureEntry::FeatureParam kDefaultBrowserPromoFrePrimerNoInstructions[] =
-    {{"fre_promo_arm", "primer_no_instructions"}};
-const FeatureEntry::FeatureParam
-    kDefaultBrowserPromoFrePrimerWithPromotionalText[] = {
-        {"fre_promo_arm", "primer_with_promotional_text"}};
-const FeatureEntry::FeatureVariation kDefaultBrowserPromoFreVariations[] = {
-    {"(Primer - no instructions)", kDefaultBrowserPromoFrePrimerNoInstructions,
-     nullptr},
-    {"(Primer - with promotional text)",
-     kDefaultBrowserPromoFrePrimerWithPromotionalText, nullptr}};
-
 const FeatureEntry::FeatureParam kSafetyFrePromoPasswordManager[] = {
     {"safety_fre_promo_arm", "1"}};
 const FeatureEntry::FeatureParam kSafetyFrePromoHistoryQuickDelete[] = {
@@ -4492,11 +4317,23 @@ const FeatureEntry::FeatureParam kSmartTabSharingEnabled[] = {
 const FeatureEntry::FeatureParam kSmartTabSharingToggleOffAfterSubmit[] = {
     {"ContextualTasksContextSmartTabSharing", "true"},
     {"ContextualTasksContextToggleOffAfterSubmit", "true"}};
+const FeatureEntry::FeatureParam kSmartTabSharingRearchitectureEnabled[] = {
+    {"ContextualTasksContextSmartTabSharing", "true"},
+    {"ContextualTasksContextSmartTabSharingRearchitecture", "true"}};
+const FeatureEntry::FeatureParam
+    kSmartTabSharingRearchitectureToggleOffAfterSubmit[] = {
+        {"ContextualTasksContextSmartTabSharing", "true"},
+        {"ContextualTasksContextSmartTabSharingRearchitecture", "true"},
+        {"ContextualTasksContextToggleOffAfterSubmit", "true"}};
 
 const FeatureEntry::FeatureVariation kContextualTaskContextVariations[] = {
     {" - With Smart Tab Sharing", kSmartTabSharingEnabled, nullptr},
     {" - Smart Tab Sharing: Toggle Off After Submit",
-     kSmartTabSharingToggleOffAfterSubmit, nullptr}};
+     kSmartTabSharingToggleOffAfterSubmit, nullptr},
+    {" - With Smart Tab Sharing (Rearchitecture)",
+     kSmartTabSharingRearchitectureEnabled, nullptr},
+    {" - Smart Tab Sharing (Rearchitecture): Toggle Off After Submit",
+     kSmartTabSharingRearchitectureToggleOffAfterSubmit, nullptr}};
 
 const FeatureEntry::FeatureParam kContextualTasksDogfoodFeedback[] = {
     {"ContextualTasks_DogfoodFeedback", "true"}};
@@ -4699,6 +4536,21 @@ const FeatureEntry::FeatureVariation kContextualTasksEntryPointsVariations[] = {
      kContextualTasksEntryPointsWithForcedToolbarButton, nullptr}};
 
 #if BUILDFLAG(IS_ANDROID)
+const FeatureEntry::FeatureParam kMobileContextualSuggestionsArm1[] = {
+    {"arm", "mvt_ablation"}};
+const FeatureEntry::FeatureParam kMobileContextualSuggestionsArm3[] = {
+    {"arm", "title_ask_top"}};
+const FeatureEntry::FeatureParam kMobileContextualSuggestionsArm4[] = {
+    {"arm", "no_title_ask_top"}};
+
+const FeatureEntry::FeatureVariation kMobileContextualSuggestionsVariations[] =
+    {
+        {"(Arm 1: MVT ablation)", kMobileContextualSuggestionsArm1, nullptr},
+        {"(Arm 3: Title + ask top)", kMobileContextualSuggestionsArm3, nullptr},
+        {"(Arm 4: Ask top, no title)", kMobileContextualSuggestionsArm4,
+         nullptr},
+};
+
 const FeatureEntry::FeatureParam kAnimatedProgressBar30FpsCap[] = {
     {"fps_cap", "30"}};
 const FeatureEntry::FeatureParam kAnimatedProgressBar60FpsCap[] = {
@@ -4866,7 +4718,10 @@ const FeatureEntry::Choice kOnDeviceWebSpeechSmallExpertModelChoices[] = {
     {flags_ui::kGenericExperimentChoiceDefault, "", ""},
     {flags_ui::kGenericExperimentChoiceEnabled, switches::kEnableFeatures,
      "OnDeviceWebSpeech,OnDeviceWebSpeechSmallExpertModel,"
-     "OptimizationGuideManifestBroker"}};
+     "OptimizationGuideManifestBroker"},
+    {"Enabled with polisher", switches::kEnableFeatures,
+     "OnDeviceWebSpeech,OnDeviceWebSpeechSmallExpertModel,"
+     "OnDeviceWebSpeechPolisherModel,OptimizationGuideManifestBroker"}};
 
 const FeatureEntry::FeatureParam kWalletApiPrivatePassesUrl[] = {
     {"wallet_pass_save_url", "https://wallet1ppasses.pa.googleapis.com"}};
@@ -4942,15 +4797,6 @@ const FeatureEntry::Choice kChildProcessSecurityPolicyRustChoices[] = {
      "ChildProcessSecurityPolicyRustProcessState"},
 };
 
-const FeatureEntry::FeatureParam kCanvasAccessibilityBasic[] = {
-    {"CanvasAccessibilityMode", "Basic"}};
-const FeatureEntry::FeatureParam kCanvasAccessibilityAdvanced[] = {
-    {"CanvasAccessibilityMode", "Advanced"}};
-
-const FeatureEntry::FeatureVariation kCanvasAccessibilityChoices[] = {
-    {"Basic (Rendered Text)", kCanvasAccessibilityBasic, nullptr},
-    {"Advanced (Rendered Text + OCR)", kCanvasAccessibilityAdvanced, nullptr}};
-
 const FeatureEntry::FeatureParam kTabStripDeclutter80WithActiveCloseHide[] = {
     {"TabStripDeclutterMaxTabWidthForCloseHide", "80"},
     {"TabStripDeclutterActiveTabCloseHideEnabled", "true"}};
@@ -4977,7 +4823,7 @@ const FeatureEntry::FeatureParam
     kTabStripDeclutterNoInactiveCloseHideNoActiveCloseHide[] = {
         {"TabStripDeclutterInactiveTabCloseHideEnabled", "false"},
         {"TabStripDeclutterActiveTabCloseHideEnabled", "false"}};
-const FeatureEntry::FeatureVariation kTabStripDeclutterVariations[] = {
+const FeatureEntry::FeatureVariation kTabStripDeclutterFollowUpVariations[] = {
     {"max inactive close hide width 80, active close hide",
      kTabStripDeclutter80WithActiveCloseHide, nullptr},
     {"max inactive close hide width 80, no active close hide",
@@ -5036,25 +4882,28 @@ const FeatureEntry::FeatureVariation kDictationVariations[] = {
      nullptr}};
 #endif  // !BUILDFLAG(IS_ANDROID)
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+const FeatureEntry::Choice kDictationOnDeviceChoices[] = {
+    {flags_ui::kGenericExperimentChoiceDefault, "", ""},
+    {flags_ui::kGenericExperimentChoiceEnabled, switches::kEnableFeatures,
+     "DictationOnDeviceSetting,OnDeviceWebSpeechSmallExpertModel,"
+     "OnDeviceAiDefaultEnabled"},
+    {"Enabled with polisher", switches::kEnableFeatures,
+     "DictationOnDeviceSetting,OnDeviceWebSpeechSmallExpertModel,"
+     "OnDeviceWebSpeechPolisherModel,OnDeviceAiDefaultEnabled"}};
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
 const FeatureEntry::FeatureParam
     kAutofillEnableResurrectingPaymentsUsersSecurity[] = {
         {"autofill_enable_resurrecting_payments_churned_users_treatment", "1"}};
 const FeatureEntry::FeatureParam
     kAutofillEnableResurrectingPaymentsUsersConvenience[] = {
         {"autofill_enable_resurrecting_payments_churned_users_treatment", "2"}};
-#if BUILDFLAG(IS_ANDROID)
-const FeatureEntry::FeatureParam
-    kAutofillEnableResurrectingPaymentsUsersMessage[] = {
-        {"autofill_enable_resurrecting_payments_churned_users_treatment", "3"}};
-#endif  // BUILDFLAG(IS_ANDROID)
 const FeatureEntry::FeatureVariation
     kAutofillEnableResurrectingPaymentsUsersVariations[] = {
         {"Security", kAutofillEnableResurrectingPaymentsUsersSecurity, nullptr},
         {"Convenience", kAutofillEnableResurrectingPaymentsUsersConvenience,
          nullptr},
-#if BUILDFLAG(IS_ANDROID)
-        {"Message", kAutofillEnableResurrectingPaymentsUsersMessage, nullptr},
-#endif  // BUILDFLAG(IS_ANDROID)
 };
 
 const FeatureEntry::FeatureParam kAutofillAiWalletPassBranding2026Variant1[] = {
@@ -5204,6 +5053,21 @@ const FeatureEntry::FeatureVariation kTtcLiveRecipeVariations[] = {
     {"Default model", kTtcLiveRecipeDefault, nullptr},
 };
 
+const FeatureEntry::FeatureParam kTtcGetPointerWithSnapshots[] = {
+    {"speech_capture", "true"}};
+
+const FeatureEntry::FeatureVariation kTtcGetPointerVariations[] = {
+    {"with snapshots", kTtcGetPointerWithSnapshots, nullptr},
+};
+
+const FeatureEntry::FeatureParam
+    kRejectNonLeafEcdsaP256ForKnownRootsImmediate[] = {
+        {"RejectNonLeafEcdsaP256ForKnownRootsCutoffTime", "0"}};
+const FeatureEntry::FeatureVariation
+    kRejectNonLeafEcdsaP256ForKnownRootsVariations[] = {
+        {"immediately", kRejectNonLeafEcdsaP256ForKnownRootsImmediate,
+         nullptr}};
+
 // RECORDING USER METRICS FOR FLAGS:
 // -----------------------------------------------------------------------------
 // The first line of the entry is the internal name.
@@ -5228,6 +5092,7 @@ const FeatureEntry::FeatureVariation kTtcLiveRecipeVariations[] = {
 //
 constexpr char kEnterpriseIsolatedModeInternalName[] =
     "force-enterprise-isolated-mode";
+constexpr char kEnableVulkanInternalName[] = "enable-vulkan";
 
 // When adding a new choice, add it to the end of the list.
 const FeatureEntry kFeatureEntries[] = {
@@ -5271,6 +5136,10 @@ const FeatureEntry kFeatureEntries[] = {
     {"webrtc-pqc-for-dtls", flag_descriptions::kWebRtcPqcForDtlsName,
      flag_descriptions::kWebRtcPqcForDtlsDescription, kOsAll,
      FEATURE_VALUE_TYPE(blink::features::kWebRtcPqcForDtls)},
+    {"webrtc-suspend-inhibition",
+     flag_descriptions::kWebRtcSuspendInhibitionName,
+     flag_descriptions::kWebRtcSuspendInhibitionDescription, kOsAll,
+     FEATURE_VALUE_TYPE(features::kWebRtcSuspendInhibition)},
     {"enable-webrtc-allow-input-volume-adjustment",
      flag_descriptions::kWebRtcAllowInputVolumeAdjustmentName,
      flag_descriptions::kWebRtcAllowInputVolumeAdjustmentDescription,
@@ -5391,13 +5260,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_WITH_PARAMS_VALUE_TYPE(features::kOverlayScrollbar,
                                     kScrollbarModeVariations,
                                     "OverlayScrollbar")},
-#if defined(USE_AURA)
-    {"overlay-scrollbars-flash-when-mouse-enter",
-     flag_descriptions::kOverlayScrollbarsFlashWhenMouseEnterName,
-     flag_descriptions::kOverlayScrollbarsFlashWhenMouseEnterDescription,
-     kOsAura,
-     FEATURE_VALUE_TYPE(features::kOverlayScrollbarFlashWhenMouseEnter)},
-#endif  // USE_AURA
     {"enable-rusty-ico", flag_descriptions::kRustyIcoName,
      flag_descriptions::kRustyIcoDescription, kOsAll,
      FEATURE_VALUE_TYPE(blink::features::kRustyIcoFeature)},
@@ -5746,7 +5608,7 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kZeroCopyDescription, kOsAll,
      ENABLE_DISABLE_VALUE_TYPE(blink::switches::kEnableZeroCopy,
                                blink::switches::kDisableZeroCopy)},
-    {"enable-vulkan", flag_descriptions::kEnableVulkanName,
+    {kEnableVulkanInternalName, flag_descriptions::kEnableVulkanName,
      flag_descriptions::kEnableVulkanDescription, kOsLinux | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kVulkan)},
     {"force-enable-webgpu-interop", flag_descriptions::kWebGpuInteropName,
@@ -5764,17 +5626,17 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kReaderModeBlurTransitionAnimationName,
      flag_descriptions::kReaderModeBlurTransitionAnimationDescription,
      kOsAndroid,
-     FEATURE_VALUE_TYPE(web_distiller::kReaderModeBlurTransitionAnimation)},
+     FEATURE_VALUE_TYPE(chrome::android::kReaderModeBlurTransitionAnimation)},
     {"reader-mode-delay-bottomsheet-peek",
      flag_descriptions::kReaderModeDelayBottomSheetPeekName,
      flag_descriptions::kReaderModeDelayBottomSheetPeekDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(web_distiller::kReaderModeDelayBottomSheetPeek)},
+     FEATURE_VALUE_TYPE(chrome::android::kReaderModeDelayBottomSheetPeek)},
     {"reader-mode-heuristics", flag_descriptions::kReaderModeHeuristicsName,
      flag_descriptions::kReaderModeHeuristicsDescription, kOsAndroid,
      MULTI_VALUE_TYPE(kReaderModeHeuristicsChoices)},
     {"reader-mode-toggle-links", flag_descriptions::kReaderModeToggleLinksName,
      flag_descriptions::kReaderModeToggleLinksDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(web_distiller::kReaderModeToggleLinks)},
+     FEATURE_VALUE_TYPE(chrome::android::kReaderModeToggleLinks)},
     {"submenu-type-override", flag_descriptions::kSubmenuTypeOverrideName,
      flag_descriptions::kSubmenuTypeOverrideDescription, kOsAndroid,
      MULTI_VALUE_TYPE(kSubmenuTypeOverrideChoices)},
@@ -5922,9 +5784,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kIwaKeyDistributionComponentExpCohortDescription,
      kOsDesktop,
      MULTI_VALUE_TYPE(kIwaKeyDistributionComponentExpCohortChoices)},
-    {"enable-unframed-iwa", flag_descriptions::kEnableUnframedIwaName,
-     flag_descriptions::kEnableUnframedIwaDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(blink::features::kUnframedIwa)},
 #endif
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -5940,9 +5799,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kSiteIsolationOptOutName,
      flag_descriptions::kSiteIsolationOptOutDescription, kOsAll,
      MULTI_VALUE_TYPE(kSiteIsolationOptOutChoices)},
-    {"allow-insecure-localhost", flag_descriptions::kAllowInsecureLocalhostName,
-     flag_descriptions::kAllowInsecureLocalhostDescription, kOsAll,
-     SINGLE_VALUE_TYPE(switches::kAllowInsecureLocalhost)},
     {"enable-desktop-pwas-app-title",
      flag_descriptions::kDesktopPWAsAppTitleName,
      flag_descriptions::kDesktopPWAsAppTitleDescription, kOsDesktop,
@@ -5955,9 +5811,13 @@ const FeatureEntry kFeatureEntries[] = {
          blink::features::kCapabilityDelegationDigitalCredentials)},
     {"tab-strip-declutter", flag_descriptions::kTabStripDeclutterName,
      flag_descriptions::kTabStripDeclutterDescription, kOsDesktop,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kTabStripDeclutter,
-                                    kTabStripDeclutterVariations,
-                                    "TabStripDeclutter")},
+     FEATURE_VALUE_TYPE(features::kTabStripDeclutter)},
+    {"tab-strip-declutter-follow-up",
+     flag_descriptions::kTabStripDeclutterFollowUpName,
+     flag_descriptions::kTabStripDeclutterFollowUpDescription, kOsDesktop,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kTabStripDeclutterFollowUp,
+                                    kTabStripDeclutterFollowUpVariations,
+                                    "TabStripDeclutterFollowUp")},
     {"enable-desktop-pwas-elided-extensions-menu",
      flag_descriptions::kDesktopPWAsElidedExtensionsMenuName,
      flag_descriptions::kDesktopPWAsElidedExtensionsMenuDescription, kOsDesktop,
@@ -6089,11 +5949,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_WITH_PARAMS_VALUE_TYPE(media::kCastStreamingMaxVideoBitrate,
                                     kCastStreamingMaxVideoBitrateVariations,
                                     "CastStreamingMaxVideoBitrate")},
-
-    {"enable-cast-streaming-with-hidpi",
-     flag_descriptions::kCastEnableStreamingWithHiDPIName,
-     flag_descriptions::kCastEnableStreamingWithHiDPIDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(mirroring::features::kCastEnableStreamingWithHiDPI)},
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_MAC)
@@ -6122,6 +5977,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kWaylandSessionManagementName,
      flag_descriptions::kWaylandSessionManagementDescription, kOsLinux,
      FEATURE_VALUE_TYPE(features::kWaylandSessionManagement)},
+
+    {"wayland-text-scale-text-only",
+     flag_descriptions::kWaylandTextScaleTextOnlyName,
+     flag_descriptions::kWaylandTextScaleTextOnlyDescription, kOsLinux,
+     FEATURE_VALUE_TYPE(features::kWaylandTextScaleTextOnly)},
 #endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(ENABLE_VR)
@@ -6194,11 +6054,19 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(chrome::android::kHighPrioritySiteNotifications)},
 
     // Android Edge to edge
+    {"show-bottom-chin-on-small-tablets",
+     flag_descriptions::kShowBottomChinOnSmallTabletsName,
+     flag_descriptions::kShowBottomChinOnSmallTabletsDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kShowBottomChinOnSmallTablets)},
     {"edge-to-edge-top-inset", flag_descriptions::kEdgeToEdgeTopInsetName,
      flag_descriptions::kEdgeToEdgeTopInsetDescription, kOsAndroid,
      FEATURE_WITH_PARAMS_VALUE_TYPE(chrome::android::kEdgeToEdgeTopInset,
                                     kEdgeToEdgeTopInsetVariations,
                                     "EdgeToEdgeTopInset")},
+    {"edge-to-edge-top-page-color-sampling",
+     flag_descriptions::kEdgeToEdgeTopPageColorSamplingName,
+     flag_descriptions::kEdgeToEdgeTopPageColorSamplingDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kEdgeToEdgeTopPageColorSampling)},
 
     {"android-navigation-blur-transition-animation",
      flag_descriptions::kAndroidNavigationBlurTransitionAnimationName,
@@ -6256,11 +6124,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kToolbarCaptureFixForSPAsName,
      flag_descriptions::kToolbarCaptureFixForSPAsDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kToolbarCaptureFixForSPAs)},
-
-    {"toolbar-tablet-resize-refactor",
-     flag_descriptions::kToolbarTabletResizeRefactorName,
-     flag_descriptions::kToolbarTabletResizeRefactorDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kToolbarTabletResizeRefactor)},
 
 #endif  // BUILDFLAG(IS_ANDROID)
     {"disallow-doc-written-script-loads",
@@ -6324,9 +6187,6 @@ const FeatureEntry kFeatureEntries[] = {
     {"enable-tls13-early-data", flag_descriptions::kEnableTLS13EarlyDataName,
      flag_descriptions::kEnableTLS13EarlyDataDescription, kOsAll,
      FEATURE_VALUE_TYPE(net::features::kEnableTLS13EarlyData)},
-    {"tls-trust-anchor-ids", flag_descriptions::kTLSTrustAnchorIDsName,
-     flag_descriptions::kTLSTrustAnchorIDsDescription, kOsAll,
-     FEATURE_VALUE_TYPE(net::features::kTLSTrustAnchorIDs)},
 #if BUILDFLAG(IS_ANDROID)
     {"feed-loading-placeholder", flag_descriptions::kFeedLoadingPlaceholderName,
      flag_descriptions::kFeedLoadingPlaceholderDescription, kOsAndroid,
@@ -6412,28 +6272,60 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kAccessibilityHandleOccludingViewsDescription,
      kOsAndroid,
      FEATURE_VALUE_TYPE(features::kAccessibilityHandleOccludingViews)},
-    {"enable-accessibility-map-to-new-class-names",
-     flag_descriptions::kAccessibilityMapToNewClassNamesName,
-     flag_descriptions::kAccessibilityMapToNewClassNamesDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(features::kAccessibilityMapToNewClassNames)},
+    {"enable-accessibility-map-to-new-editorial-annotations-class-names",
+     flag_descriptions::
+         kAccessibilityMapToNewEditorialAnnotationsClassNamesName,
+     flag_descriptions::
+         kAccessibilityMapToNewEditorialAnnotationsClassNamesDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         features::kAccessibilityMapToNewEditorialAnnotationsClassNames)},
+    {"enable-accessibility-deprecate-editorial-annotations-role-descriptions",
+     flag_descriptions::
+         kAccessibilityDeprecateEditorialAnnotationsRoleDescriptionsName,
+     flag_descriptions::
+         kAccessibilityDeprecateEditorialAnnotationsRoleDescriptionsDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         features::
+             kAccessibilityDeprecateEditorialAnnotationsRoleDescriptions)},
+    {"enable-accessibility-map-to-new-landmark-class-names",
+     flag_descriptions::kAccessibilityMapToNewLandmarkClassNamesName,
+     flag_descriptions::kAccessibilityMapToNewLandmarkClassNamesDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(features::kAccessibilityMapToNewLandmarkClassNames)},
+    {"enable-accessibility-deprecate-landmark-role-descriptions",
+     flag_descriptions::kAccessibilityDeprecateLandmarkRoleDescriptionsName,
+     flag_descriptions::
+         kAccessibilityDeprecateLandmarkRoleDescriptionsDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         features::kAccessibilityDeprecateLandmarkRoleDescriptions)},
+    {"enable-accessibility-map-to-new-document-structure-class-names",
+     flag_descriptions::kAccessibilityMapToNewDocumentStructureClassNamesName,
+     flag_descriptions::
+         kAccessibilityMapToNewDocumentStructureClassNamesDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         features::kAccessibilityMapToNewDocumentStructureClassNames)},
+    {"enable-accessibility-deprecate-document-structure-role-descriptions",
+     flag_descriptions::
+         kAccessibilityDeprecateDocumentStructureRoleDescriptionsName,
+     flag_descriptions::
+         kAccessibilityDeprecateDocumentStructureRoleDescriptionsDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         features::kAccessibilityDeprecateDocumentStructureRoleDescriptions)},
     {"enable-smart-zoom", flag_descriptions::kSmartZoomName,
      flag_descriptions::kSmartZoomDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(features::kSmartZoom)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_CHROMEOS)
-    {"enable-cros-autocorrect-params-tuning",
-     flag_descriptions::kAutocorrectParamsTuningName,
-     flag_descriptions::kAutocorrectParamsTuningDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(ash::features::kAutocorrectParamsTuning)},
     {"enable-cros-hindi-inscript-layout",
      flag_descriptions::kHindiInscriptLayoutName,
      flag_descriptions::kHindiInscriptLayoutDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(ash::features::kHindiInscriptLayout)},
-    {"enable-cros-ime-system-emoji-picker-mojo-search",
-     flag_descriptions::kImeSystemEmojiPickerMojoSearchName,
-     flag_descriptions::kImeSystemEmojiPickerMojoSearchDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(ash::features::kImeSystemEmojiPickerMojoSearch)},
     {"enable-cros-ime-system-emoji-picker-variant-grouping",
      flag_descriptions::kImeSystemEmojiPickerVariantGroupingName,
      flag_descriptions::kImeSystemEmojiPickerVariantGroupingDescription,
@@ -6476,10 +6368,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kAndroidSpellcheckFullApiBlinkDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(blink::features::kAndroidSpellcheckFullApiBlink)},
 #endif  // BUILDFLAG(IS_ANDROID)
-    {"enable-cros-touch-text-editing-redesign",
-     flag_descriptions::kTouchTextEditingRedesignName,
-     flag_descriptions::kTouchTextEditingRedesignDescription, kOsAll,
-     FEATURE_VALUE_TYPE(features::kTouchTextEditingRedesign)},
     {"enable-web-payments-experimental-features",
      flag_descriptions::kWebPaymentsExperimentalFeaturesName,
      flag_descriptions::kWebPaymentsExperimentalFeaturesDescription, kOsAll,
@@ -6530,9 +6418,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kArcAAudioMMAPLowLatencyName,
      flag_descriptions::kArcAAudioMMAPLowLatencyDescription, kOsCrOS,
      PLATFORM_FEATURE_NAME_TYPE("CrOSLateBootArcVmAAudioMMAPLowLatency")},
-    {kArcEnableAttestationFlag, flag_descriptions::kArcEnableAttestationName,
-     flag_descriptions::kArcEnableAttestationDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(arc::kEnableArcAttestation)},
     {kArcEnableVirtioBlkForDataInternalName,
      flag_descriptions::kArcEnableVirtioBlkForDataName,
      flag_descriptions::kArcEnableVirtioBlkForDataDesc, kOsCrOS,
@@ -6705,11 +6590,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_WITH_PARAMS_VALUE_TYPE(history::kMostVisitedTilesNewScoring,
                                     kMostVisitedTilesNewScoringVariations,
                                     "MostVisitedTilesNewScoring")},
-
-    {"omnibox-local-history-zero-suggest-beyond-ntp",
-     flag_descriptions::kOmniboxLocalHistoryZeroSuggestBeyondNTPName,
-     flag_descriptions::kOmniboxLocalHistoryZeroSuggestBeyondNTPDescription,
-     kOsAll, FEATURE_VALUE_TYPE(omnibox::kLocalHistoryZeroSuggestBeyondNTP)},
 
     {"omnibox-zero-suggest-prefetch-debouncing",
      flag_descriptions::kOmniboxZeroSuggestPrefetchDebouncingName,
@@ -6912,6 +6792,13 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kZeroSuggestPrefetchingForComposeboxDescription, kOsAll,
      FEATURE_VALUE_TYPE(omnibox::kZeroSuggestPrefetchingForComposebox)},
 
+    {"omnibox-zero-suggest-prefetch-action-chips",
+     flag_descriptions::kZeroSuggestPrefetchActionChipsName,
+     flag_descriptions::kZeroSuggestPrefetchActionChipsDescription, kOsAll,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(omnibox::kZeroSuggestPrefetchActionChips,
+                                    kZeroSuggestPrefetchActionChipsVariations,
+                                    "ZeroSuggestPrefetchActionChips")},
+
     {"aim-server-eligibility-include-client-locale",
      flag_descriptions::kAimServerEligibilityIncludeClientLocaleName,
      flag_descriptions::kAimServerEligibilityIncludeClientLocaleDescription,
@@ -6920,10 +6807,6 @@ const FeatureEntry kFeatureEntries[] = {
          omnibox::kAimServerEligibilityIncludeClientLocale,
          kAimServerEligibilityIncludeClientLocaleVariations,
          "AimServerEligibilityIncludeClientLocale")},
-
-    {"aim-use-pec-api", flag_descriptions::kAimUsePecApiName,
-     flag_descriptions::kAimUsePecApiDescription, kOsAll,
-     FEATURE_VALUE_TYPE(omnibox::kAimUsePecApi)},
 
     {"aim-eligibility-component-extension",
      flag_descriptions::kAimEligibilityComponentExtensionName,
@@ -6943,17 +6826,14 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kOmniboxDebounceKeyboardVisibilityName,
      flag_descriptions::kOmniboxDebounceKeyboardVisibilityDescription,
      kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxDebounceKeyboardVisibility)},
+     FEATURE_WITH_PARAMS_VALUE_TYPE(omnibox::kOmniboxDebounceKeyboardVisibility,
+                                    kOmniboxDebounceKeyboardVisibilityVariants,
+                                    "OmniboxDebounceKeyboardVisibility")},
 
     {"omnibox-url-bar-aim-natural-text-ime",
      flag_descriptions::kOmniboxUrlBarAimNaturalTextImeName,
      flag_descriptions::kOmniboxUrlBarAimNaturalTextImeDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxUrlBarAimNaturalTextIme)},
-
-    {"omnibox-fusebox-async-inflation",
-     flag_descriptions::kOmniboxFuseboxAsyncInflationName,
-     flag_descriptions::kOmniboxFuseboxAsyncInflationDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxAsyncInflation)},
 
     {"omnibox-early-inflation", flag_descriptions::kOmniboxEarlyInflationName,
      flag_descriptions::kOmniboxEarlyInflationDescription, kOsAndroid,
@@ -6978,48 +6858,21 @@ const FeatureEntry kFeatureEntries[] = {
      kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxUserEdModelSubtitles)},
 
-    {"omnibox-fusebox-user-ed-plus-button-iph",
-     flag_descriptions::kOmniboxFuseboxUserEdPlusButtonIphName,
-     flag_descriptions::kOmniboxFuseboxUserEdPlusButtonIphDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxUserEdPlusButtonIph)},
-
-    {"omnibox-fusebox-user-ed-tab-picker-iph",
-     flag_descriptions::kOmniboxFuseboxUserEdTabPickerIphName,
-     flag_descriptions::kOmniboxFuseboxUserEdTabPickerIphDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxUserEdTabPickerIph)},
-
-    {"omnibox-fusebox-user-ed-fakebox-animation",
-     flag_descriptions::kOmniboxFuseboxUserEdFakeboxAnimationName,
-     flag_descriptions::kOmniboxFuseboxUserEdFakeboxAnimationDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxUserEdFakeboxAnimation)},
-
     {"omnibox-fusebox-user-ed-guided-tour",
      flag_descriptions::kOmniboxFuseboxUserEdGuidedTourName,
      flag_descriptions::kOmniboxFuseboxUserEdGuidedTourDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxUserEdGuidedTour)},
 
-    {"omnibox-aim-image-downscaling",
-     flag_descriptions::kOmniboxAimImageDownscalingName,
-     flag_descriptions::kOmniboxAimImageDownscalingDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxAimImageDownscaling)},
-
-    {"omnibox-disable-tabs-for-canvas",
-     flag_descriptions::kOmniboxDisableTabsForCanvasName,
-     flag_descriptions::kOmniboxDisableTabsForCanvasDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxDisableTabsForCanvas)},
+    {"omnibox-fusebox-user-ed-tab-picker-header",
+     flag_descriptions::kOmniboxFuseboxUserEdTabPickerHeaderName,
+     flag_descriptions::kOmniboxFuseboxUserEdTabPickerHeaderDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kOmniboxFuseboxUserEdTabPickerHeader)},
 
     {"omnibox-aim-open-in-new-tab",
      flag_descriptions::kOmniboxAimOpenInNewTabName,
      flag_descriptions::kOmniboxAimOpenInNewTabDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxAimOpenInNewTab)},
-
-    {"omnibox-aim-suppress-verbatim-match",
-     flag_descriptions::kAIMSuppressVerbatimMatchName,
-     flag_descriptions::kAIMSuppressVerbatimMatchDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kAIMSuppressVerbatimMatch)},
 
     {"omnibox-site-search", flag_descriptions::kOmniboxSiteSearchName,
      flag_descriptions::kOmniboxSiteSearchDescription, kOsAndroid,
@@ -7045,16 +6898,28 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kOmniboxNativeVectorIconsDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxNativeVectorIcons)},
 
+    {"omnibox-fusebox-native-icons",
+     flag_descriptions::kOmniboxFuseboxNativeIconsName,
+     flag_descriptions::kOmniboxFuseboxNativeIconsDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(omnibox::kOmniboxFuseboxNativeIcons)},
+
     {"omnibox-stateful-ai-mode-button",
      flag_descriptions::kOmniboxStatefulAiModeButtonName,
      flag_descriptions::kOmniboxStatefulAiModeButtonDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxStatefulAiModeButton)},
+     FEATURE_WITH_PARAMS_VALUE_TYPE(omnibox::kOmniboxStatefulAiModeButton,
+                                    kOmniboxStatefulAiModeButtonVariations,
+                                    "OmniboxStatefulAiModeButton")},
 
     {"omnibox-post-frame-autocomplete-start",
      flag_descriptions::kOmniboxPostFrameAutocompleteStartName,
      flag_descriptions::kOmniboxPostFrameAutocompleteStartDescription,
      kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxPostFrameAutocompleteStart)},
+
+    {"omnibox-skip-duplicate-zps-prefetch",
+     flag_descriptions::kOmniboxSkipDuplicateZpsPrefetchName,
+     flag_descriptions::kOmniboxSkipDuplicateZpsPrefetchDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(omnibox::kOmniboxSkipDuplicateZpsPrefetch)},
 
     {"omnibox-diagnostics", flag_descriptions::kOmniboxDiagnosticsName,
      flag_descriptions::kOmniboxDiagnosticsDescription, kOsAndroid,
@@ -7243,11 +7108,11 @@ const FeatureEntry kFeatureEntries[] = {
                                     kMBIModeVariations,
                                     "MBIMode")},
 
-#if !BUILDFLAG(IS_ANDROID)
-
     {"tab-copy-links", flag_descriptions::kTabCopyLinksName,
-     flag_descriptions::kTabCopyLinksDescription, kOsDesktop,
+     flag_descriptions::kTabCopyLinksDescription, kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kTabCopyLinks)},
+
+#if !BUILDFLAG(IS_ANDROID)
 
     {"tab-groups-focusing", flag_descriptions::kTabGroupsFocusingName,
      flag_descriptions::kTabGroupsFocusingDescription, kOsDesktop,
@@ -7276,13 +7141,6 @@ const FeatureEntry kFeatureEntries[] = {
                                     kTabStorageSqlitePrototypeVariations,
                                     "TabStorageSqlitePrototype")},
 #endif  // BUILDFLAG(IS_ANDROID)
-
-#if !BUILDFLAG(IS_ANDROID)
-    {"by-date-history-in-side-panel",
-     flag_descriptions::kByDateHistoryInSidePanelName,
-     flag_descriptions::kByDateHistoryInSidePanelDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kByDateHistoryInSidePanel)},
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
     {"enable-share-custom-actions-in-cct",
@@ -7446,9 +7304,7 @@ const FeatureEntry kFeatureEntries[] = {
 
     {"ntp-next-features", flag_descriptions::kNtpNextFeaturesName,
      flag_descriptions::kNtpNextFeaturesDescription, kOsDesktop | kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(ntp_features::kNtpNextFeatures,
-                                    kNtpNextVariations,
-                                    "NtpNextFeatures")},
+     FEATURE_VALUE_TYPE(ntp_features::kNtpNextFeatures)},
 
     {"ntp-enable-instant-api-android",
      flag_descriptions::kNtpEnableInstantApiAndroidName,
@@ -7456,7 +7312,7 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(ntp_features::kNtpEnableInstantApiAndroid)},
 
     {"ntp-threads-rail", flag_descriptions::kNtpThreadsRailName,
-     flag_descriptions::kNtpThreadsRailDescription, kOsDesktop,
+     flag_descriptions::kNtpThreadsRailDescription, kOsDesktop | kOsAndroid,
      FEATURE_WITH_PARAMS_VALUE_TYPE(ntp_features::kNtpThreadsRail,
                                     kNtpThreadsRailVariations,
                                     "NtpThreadsRail")},
@@ -7568,13 +7424,6 @@ const FeatureEntry kFeatureEntries[] = {
     {"ntp-footer", flag_descriptions::kNtpFooterName,
      flag_descriptions::kNtpFooterDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(ntp_features::kNtpFooter)},
-    {"ntp-animated-doodles", flag_descriptions::kNtpAnimatedDoodlesName,
-     flag_descriptions::kNtpAnimatedDoodlesDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(ntp_features::kNtpAnimatedDoodles)},
-
-    {"ntp-doodle-murals", flag_descriptions::kNtpDoodleMuralsName,
-     flag_descriptions::kNtpDoodleMuralsDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(ntp_features::kNtpDoodleMurals)},
 
     {"ntp-module-sign-in-requirement",
      flag_descriptions::kNtpModuleSignInRequirementName,
@@ -7644,10 +7493,6 @@ const FeatureEntry kFeatureEntries[] = {
     {"ntp-shortcuts-redesign", flag_descriptions::kNtpShortcutsRedesignName,
      flag_descriptions::kNtpShortcutsRedesignDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(ntp_features::kNtpShortcutsRedesign)},
-
-    {"ntp-launchpad-widget", flag_descriptions::kNtpLaunchpadWidgetName,
-     flag_descriptions::kNtpLaunchpadWidgetDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(ntp_features::kNtpLaunchpadWidget)},
 
     {"ntp-widget-platform", flag_descriptions::kNtpWidgetPlatformName,
      flag_descriptions::kNtpWidgetPlatformDescription, kOsDesktop,
@@ -7726,10 +7571,6 @@ const FeatureEntry kFeatureEntries[] = {
     {"pdf-enable-fontations", flag_descriptions::kPdfEnableFontationsName,
      flag_descriptions::kPdfEnableFontationsDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(chrome_pdf::features::kPdfEnableFontations)},
-
-    {"pdf-oopif", flag_descriptions::kPdfOopifName,
-     flag_descriptions::kPdfOopifDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(chrome_pdf::features::kPdfOopif)},
 
     {"pdf-portfolio", flag_descriptions::kPdfPortfolioName,
      flag_descriptions::kPdfPortfolioDescription, kOsDesktop,
@@ -7841,15 +7682,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kSessionRestoreAfterCrashDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kSessionRestoreAfterCrash)},
 
-    {"on-startup-window-policy", flag_descriptions::kOnStartupWindowPolicyName,
-     flag_descriptions::kOnStartupWindowPolicyDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kOnStartupWindowPolicy)},
-
-    {"sync-restore-on-startup-pref",
-     flag_descriptions::kSyncRestoreOnStartupPrefName,
-     flag_descriptions::kSyncRestoreOnStartupPrefDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kSyncRestoreOnStartupPref)},
-
     {"settings-ia-reorganization",
      flag_descriptions::kSettingsIaReorganizationName,
      flag_descriptions::kSettingsIaReorganizationDescription, kOsAndroid,
@@ -7909,6 +7741,11 @@ const FeatureEntry kFeatureEntries[] = {
                                     kAndroidVerticalTabsVariations,
                                     "AndroidVerticalTabs")},
 
+    {"android-webui-tab-groups-pane",
+     flag_descriptions::kAndroidWebUiTabGroupsPaneName,
+     flag_descriptions::kAndroidWebUiTabGroupsPaneDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kAndroidWebUiTabGroupsPane)},
+
     {"price-insights", commerce::flag_descriptions::kPriceInsightsName,
      commerce::flag_descriptions::kPriceInsightsDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(commerce::kPriceInsights)},
@@ -7940,26 +7777,12 @@ const FeatureEntry kFeatureEntries[] = {
                                     kMostVisitedTilesReselectVariations,
                                     "kMostVisitedTilesReselect")},
 
-    {"global-cache-list-for-gating-notification-protections",
-     flag_descriptions::kGlobalCacheListForGatingNotificationProtectionsName,
-     flag_descriptions::
-         kGlobalCacheListForGatingNotificationProtectionsDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(
-         safe_browsing::kGlobalCacheListForGatingNotificationProtections)},
-
     {"enable-annotated-page-contents-for-virtual-structure",
      flag_descriptions::kAnnotatedPageContentsForVirtualStructureName,
      flag_descriptions::kAnnotatedPageContentsForVirtualStructureDescription,
      kOsAndroid,
      FEATURE_VALUE_TYPE(
          chrome::android::kAnnotatedPageContentsVirtualStructure)},
-
-    {"auto-revoke-suspicious-notification",
-     flag_descriptions::kAutoRevokeSuspiciousNotificationName,
-     flag_descriptions::kAutoRevokeSuspiciousNotificationDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(safe_browsing::kAutoRevokeSuspiciousNotification)},
 
     {"use-p-link-in-help", flag_descriptions::kUsePLinkInHelpName,
      flag_descriptions::kUsePLinkInHelpDescription, kOsAndroid,
@@ -7970,22 +7793,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kAndroidSetGoogleAccountInHelpDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kAndroidSetGoogleAccountInHelp)},
 #endif  // BUILDFLAG(IS_ANDROID)
-
-    {"gemini-antiscam-protections-metrics-only",
-     flag_descriptions::kGeminiAntiscamProtectionsMetricsOnlyName,
-     flag_descriptions::kGeminiAntiscamProtectionsMetricsOnlyDescription,
-     kOsMac | kOsWin | kOsCrOS | kOsAndroid | kOsLinux,
-     FEATURE_VALUE_TYPE(
-         safe_browsing::kGeminiAntiscamProtectionForMetricsCollection)},
-
-    {"report-notification-content-detection-data",
-     flag_descriptions::kReportNotificationContentDetectionDataName,
-     flag_descriptions::kReportNotificationContentDetectionDataDescription,
-     kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(
-         safe_browsing::kReportNotificationContentDetectionData,
-         kReportNotificationContentDetectionDataVariations,
-         "ReportNotificationContentDetectionData")},
 
     {"show-warnings-for-suspicious-notifications",
      flag_descriptions::kShowWarningsForSuspiciousNotificationsName,
@@ -8023,6 +7830,10 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kHeadlessCaptionEarlyStartName,
      flag_descriptions::kHeadlessCaptionEarlyStartDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(media::kHeadlessCaptionEarlyStart)},
+
+    {"live-caption-scrollable", flag_descriptions::kLiveCaptionScrollableName,
+     flag_descriptions::kLiveCaptionScrollableDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(media::kLiveCaptionScrollable)},
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
     BUILDFLAG(IS_CHROMEOS)
@@ -8209,13 +8020,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(features::kEnableWindowsGameInputDataFetcher)},
 #endif  // BUILDFLAG(IS_WIN)
 
-#if !BUILDFLAG(IS_ANDROID)
-    {"sharing-desktop-screenshots",
-     flag_descriptions::kSharingDesktopScreenshotsName,
-     flag_descriptions::kSharingDesktopScreenshotsDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(sharing_hub::kDesktopScreenshots)},
-#endif
-
 #if BUILDFLAG(IS_CHROMEOS)
     {"cros-labs-enable-overview-from-wallpaper",
      flag_descriptions::kEnterOverviewFromWallpaperName,
@@ -8339,10 +8143,6 @@ const FeatureEntry kFeatureEntries[] = {
      kOsCrOS,
      FEATURE_VALUE_TYPE(features::kEnableNearbyBleV2ExtendedAdvertising)},
 
-    {"enable-oauth-ipp", flag_descriptions::kEnableOAuthIppName,
-     flag_descriptions::kEnableOAuthIppDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(ash::features::kEnableOAuthIpp)},
-
     {"enable-accessibility-google-tts-automatic-reconnect",
      flag_descriptions::kAccessibilityGoogleTtsAutomaticReconnectName,
      flag_descriptions::kAccessibilityGoogleTtsAutomaticReconnectDescription,
@@ -8363,11 +8163,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kAccessibilityManifestV3ChromeVoxName,
      flag_descriptions::kAccessibilityManifestV3ChromeVoxDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(features::kAccessibilityManifestV3ChromeVox)},
-
-    {"enable-accessibility-manifest-v3-google-tts",
-     flag_descriptions::kAccessibilityManifestV3GoogleTtsName,
-     flag_descriptions::kAccessibilityManifestV3GoogleTtsDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(::features::kAccessibilityManifestV3GoogleTts)},
 
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -8680,14 +8475,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kTetheringExperimentalFunctionalityName,
      flag_descriptions::kTetheringExperimentalFunctionalityDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(ash::features::kTetheringExperimentalFunctionality)},
-
-    {"dynamic-search-update-animation",
-     flag_descriptions::kDynamicSearchUpdateAnimationName,
-     flag_descriptions::kDynamicSearchUpdateAnimationDescription, kOsCrOS,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(
-         app_list_features::kDynamicSearchUpdateAnimation,
-         kDynamicSearchUpdateAnimationVariations,
-         "LauncherDynamicAnimations")},
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_ANDROID)
@@ -8792,7 +8579,7 @@ const FeatureEntry kFeatureEntries[] = {
     {"fedcm-active-mode-multiple-identity-providers",
      flag_descriptions::kFedCmActiveModeMultipleIdentityProvidersName,
      flag_descriptions::kFedCmActiveModeMultipleIdentityProvidersDescription,
-     kOsDesktop,
+     kOsAll,
      FEATURE_VALUE_TYPE(features::kFedCmActiveModeMultipleIdentityProviders)},
 
     {"fedcm-idp-links", flag_descriptions::kFedCmIdpLinksName,
@@ -9175,12 +8962,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(ntp_features::kNtpCustomizeWebUiAndroid)},
 
 #if !BUILDFLAG(IS_ANDROID)
-    {"customize-chrome-side-panel-extensions-card",
-     flag_descriptions::kCustomizeChromeSidePanelExtensionsCardName,
-     flag_descriptions::kCustomizeChromeSidePanelExtensionsCardDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(ntp_features::kCustomizeChromeSidePanelExtensionsCard)},
-
     {"customize-chrome-wallpaper-search",
      flag_descriptions::kCustomizeChromeWallpaperSearchName,
      flag_descriptions::kCustomizeChromeWallpaperSearchDescription, kOsDesktop,
@@ -9297,6 +9078,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kOmniboxSearchPrefetchOnEnterKeyDownDescription,
      kOsAndroid,
      FEATURE_VALUE_TYPE(omnibox::kOmniboxSearchPrefetchOnEnterKeyDown)},
+    {"omnibox-search-prefetch-on-ime-action-key-down",
+     flag_descriptions::kOmniboxSearchPrefetchOnImeActionKeyDownName,
+     flag_descriptions::kOmniboxSearchPrefetchOnImeActionKeyDownDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(omnibox::kOmniboxSearchPrefetchOnImeActionKeyDown)},
 
     {"http-cache-custom-backend",
      flag_descriptions::kHttpCacheCustomBackendName,
@@ -9338,12 +9124,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(chrome::android::kAnimatedImageDragShadow)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
-#if !BUILDFLAG(IS_ANDROID)
-    {"main-node-annotations", flag_descriptions::kMainNodeAnnotationsName,
-     flag_descriptions::kMainNodeAnnotationsDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kMainNodeAnnotations)},
-#endif
-
     {"origin-agent-cluster-default",
      flag_descriptions::kOriginAgentClusterDefaultName,
      flag_descriptions::kOriginAgentClusterDefaultDescription, kOsAll,
@@ -9353,10 +9133,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kOriginKeyedProcessesByDefaultName,
      flag_descriptions::kOriginKeyedProcessesByDefaultDescription, kOsAll,
      FEATURE_VALUE_TYPE(features::kOriginKeyedProcessesByDefault)},
-
-    {"collaboration-messaging", flag_descriptions::kCollaborationMessagingName,
-     flag_descriptions::kCollaborationMessagingDescription, kOsAll,
-     FEATURE_VALUE_TYPE(collaboration::features::kCollaborationMessaging)},
 
 #if BUILDFLAG(IS_CHROMEOS)
     {"enable-fake-mouse-heuristic",
@@ -9373,11 +9149,6 @@ const FeatureEntry kFeatureEntries[] = {
          "IsolateSandboxedIframes" /* trial name */)},
 
 #if BUILDFLAG(IS_CHROMEOS)
-    {"enable-variable-refresh-rate",
-     flag_descriptions::kEnableVariableRefreshRateName,
-     flag_descriptions::kEnableVariableRefreshRateDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(features::kEnableVariableRefreshRate)},
-
     {"enable-projector-app-debug", flag_descriptions::kProjectorAppDebugName,
      flag_descriptions::kProjectorAppDebugDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(ash::features::kProjectorAppDebug)},
@@ -9570,11 +9341,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kOmniboxLoomDescription, kOsDesktop,
      MULTI_VALUE_TYPE(kOmniboxLoomChoices)},
 
-    {"omnibox-everywhere-prehandle-mouse-drag",
-     flag_descriptions::kOmniboxEverywherePreHandleMouseDragName,
-     flag_descriptions::kOmniboxEverywherePreHandleMouseDragDescription,
+    {"omnibox-everywhere-new-window-for-all-queries",
+     flag_descriptions::kOmniboxEverywhereNewWindowForAllQueriesName,
+     flag_descriptions::kOmniboxEverywhereNewWindowForAllQueriesDescription,
      kOsWin | kOsMac,
-     FEATURE_VALUE_TYPE(omnibox::kOmniboxEverywherePreHandleMouseDrag)},
+     FEATURE_VALUE_TYPE(omnibox::kOmniboxEverywhereNewWindowForAllQueries)},
 
     {"omnibox-everywhere-screenshot-new-window",
      flag_descriptions::kOmniboxEverywhereScreenshotNewWindowName,
@@ -9628,6 +9399,12 @@ const FeatureEntry kFeatureEntries[] = {
                                     kWebUIOmniboxPopupDebugVariations,
                                     "WebUIOmniboxPopupDebugVariations")},
 
+    {"webui-omnibox-popup-webui-context-menu",
+     flag_descriptions::kWebUIOmniboxPopupWebUIContextMenuName,
+     flag_descriptions::kWebUIOmniboxPopupWebUIContextMenuDescription,
+     kOsDesktop,
+     FEATURE_VALUE_TYPE(omnibox::kWebUIOmniboxPopupWebUIContextMenu)},
+
 #if BUILDFLAG(IS_ANDROID)
 #if BUILDFLAG(ENABLE_WEBUI_BOOKMARKS)
     {"use-webui-bookmarks-android",
@@ -9643,10 +9420,6 @@ const FeatureEntry kFeatureEntries[] = {
     {"use-webui-ntp-android", flag_descriptions::kUseWebUiNtpAndroidName,
      flag_descriptions::kUseWebUiNtpAndroidDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kUseWebUiNtpAndroid)},
-
-    {"webui-android-theming", flag_descriptions::kWebUiAndroidThemingName,
-     flag_descriptions::kWebUiAndroidThemingDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kWebUiAndroidTheming)},
 
     {"tab-switcher-group-suggestions-android",
      flag_descriptions::kTabSwitcherGroupSuggestionsAndroidName,
@@ -9808,11 +9581,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kDesktopGlowUpDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kDesktopGlowUp)},
 
-    {"collapse-tab-group-during-drag",
-     flag_descriptions::kCollapseTabGroupDuringDragName,
-     flag_descriptions::kCollapseTabGroupDuringDragDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kCollapseTabGroupDuringDrag)},
-
     {"toolbar-glow-up", flag_descriptions::kToolbarGlowUpName,
      flag_descriptions::kToolbarGlowUpDescription, kOsDesktop,
      FEATURE_WITH_PARAMS_VALUE_TYPE(features::kToolbarGlowUp,
@@ -9827,10 +9595,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kWebUIRoundedIconsDescription, kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kWebUIRoundedIcons)},
 
-    {"tab-group-color-refresh", flag_descriptions::kTabGroupColorRefreshName,
-     flag_descriptions::kTabGroupColorRefreshDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kTabGroupColorRefresh)},
-
     {"menu-simplification", flag_descriptions::kMenuSimplificationName,
      flag_descriptions::kMenuSimplificationDescription, kOsDesktop,
      FEATURE_WITH_PARAMS_VALUE_TYPE(features::kMenuSimplification,
@@ -9840,6 +9604,10 @@ const FeatureEntry kFeatureEntries[] = {
     {"webui-refresh-2026", flag_descriptions::kWebuiRefresh2026Name,
      flag_descriptions::kWebuiRefresh2026Description, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kWebuiRefresh2026)},
+
+    {"settings-refresh-2026", flag_descriptions::kSettingsRefresh2026Name,
+     flag_descriptions::kSettingsRefresh2026Description, kOsDesktop,
+     FEATURE_VALUE_TYPE(features::kSettingsRefresh2026)},
 
     {"app-menu-glow-up", flag_descriptions::kAppMenuGlowUpName,
      flag_descriptions::kAppMenuGlowUpDescription, kOsDesktop,
@@ -9880,26 +9648,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kTilingWindowResizeDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(ash::features::kTilingWindowResize)},
 #endif  // BUILDFLAG(IS_CHROMEOS)
-
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
-    BUILDFLAG(IS_CHROMEOS)
-    {"enable-user-navigation-capturing-pwa",
-     flag_descriptions::kPwaNavigationCapturingName,
-     flag_descriptions::kPwaNavigationCapturingDescription,
-     kOsLinux | kOsMac | kOsWin | kOsCrOS,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kPwaNavigationCapturing,
-                                    kPwaNavigationCapturingVariations,
-                                    "PwaNavigationCapturing")},
-    {"enable-user-navigation-capturing-pwa-testing-override",
-     flag_descriptions::kPwaNavigationCapturingNameTesting,
-     flag_descriptions::kPwaNavigationCapturingDescriptionTesting,
-     kOsLinux | kOsMac | kOsWin | kOsCrOS,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(
-         apps::features::kPwaNavigationCapturingTestingOverride,
-         kPwaNavigationCapturingVariationsForTesting,
-         "PwaNavigationCapturingTestingOverride")},
-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) ||
-        // BUILDFLAG(IS_CHROMEOS)
 
     {"deprecate-unload", flag_descriptions::kDeprecateUnloadName,
      flag_descriptions::kDeprecateUnloadDescription, kOsAll | kDeprecated,
@@ -10038,12 +9786,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(
          autofill::features::kAutofillEnableWalletReminderNoticePublicPass)},
 
-#if BUILDFLAG(IS_CHROMEOS)
-    {"cros-locked-mode", flag_descriptions::kLockedModeName,
-     flag_descriptions::kLockedModeDescription, kOsCrOS,
-     FEATURE_VALUE_TYPE(blink::features::kLockedMode)},
-#endif  // BUILDFLAG_(IS_CHROMEOS)
-
     {"send-tab-to-self-enhanced-handoff",
      flag_descriptions::kSendTabToSelfEnhancedHandoffName,
      flag_descriptions::kSendTabToSelfEnhancedHandoffDescription, kOsAll,
@@ -10078,6 +9820,10 @@ const FeatureEntry kFeatureEntries[] = {
     {"bottom-sheet-types", flag_descriptions::kBottomSheetTypesName,
      flag_descriptions::kBottomSheetTypesDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(browser_ui::kBottomSheetTypes)},
+
+    {"clank-bubbles", flag_descriptions::kClankBubblesName,
+     flag_descriptions::kClankBubblesDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kClankBubbles)},
 
     {"dialogs-on-large-form-factors",
      flag_descriptions::kDialogsOnLargeFormFactorsName,
@@ -10160,12 +9906,6 @@ const FeatureEntry kFeatureEntries[] = {
                                     kTipsSelfServiceVariations,
                                     "TipsSelfService")},
 
-    {"tab-strip-height-transition-glitch-fix",
-     flag_descriptions::kTabStripHeightTransitionGlitchFixName,
-     flag_descriptions::kTabStripHeightTransitionGlitchFixDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kTabStripHeightTransitionGlitchFix)},
-
     {"tab-strip-layout-transition-debounce-fix",
      flag_descriptions::kTabStripLayoutTransitionDebounceFixName,
      flag_descriptions::kTabStripLayoutTransitionDebounceFixDescription,
@@ -10187,6 +9927,13 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(multistep_filter::kMultistepFilter)},
 
 #if BUILDFLAG(IS_ANDROID)
+    {"defer-pix-account-linking-token-fetch",
+     flag_descriptions::kDeferPixAccountLinkingTokenFetchName,
+     flag_descriptions::kDeferPixAccountLinkingTokenFetchDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         payments::facilitated::kDeferPixAccountLinkingTokenFetch)},
+
     {"enable-pix-account-linking-native",
      flag_descriptions::kEnablePixAccountLinkingNativeName,
      flag_descriptions::kEnablePixAccountLinkingNativeDescription, kOsAndroid,
@@ -10194,6 +9941,11 @@ const FeatureEntry kFeatureEntries[] = {
          payments::facilitated::kEnablePixAccountLinkingNative,
          kEnablePixAccountLinkingNativeVariations,
          "EnablePixAccountLinkingNative")},
+
+    {"enable-pix-payflow-in-gmscore",
+     flag_descriptions::kEnablePixPayflowInGmsCoreName,
+     flag_descriptions::kEnablePixPayflowInGmsCoreDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(payments::facilitated::kEnablePixPayflowInGmsCore)},
 
     {"enable-pix-payments-in-landscape-mode",
      flag_descriptions::kEnablePixPaymentsInLandscapeModeName,
@@ -10214,9 +9966,12 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kEnableDeviceBoundSessionsDsePrewarmerName,
      flag_descriptions::kEnableDeviceBoundSessionsDsePrewarmerDescription,
      kOsMac | kOsWin | kOsLinux,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kDeviceBoundSessionsDsePrewarmer,
-                                    kDeviceBoundSessionsDsePrewarmerVariations,
-                                    "DeviceBoundSessionsDsePrewarmer")},
+     FEATURE_VALUE_TYPE(features::kDeviceBoundSessionsDsePrewarmer)},
+    {"enable-device-bound-sessions-dse-prewarmer-sticky",
+     flag_descriptions::kEnableDeviceBoundSessionsDsePrewarmerStickyName,
+     flag_descriptions::kEnableDeviceBoundSessionsDsePrewarmerStickyDescription,
+     kOsMac | kOsWin | kOsLinux,
+     FEATURE_VALUE_TYPE(features::kDeviceBoundSessionsDsePrewarmerSticky)},
     {"enable-standard-device-bound-session-credentials-federated-sessions",
      flag_descriptions::
          kEnableStandardBoundSessionCredentialsFederatedSessionsName,
@@ -10229,8 +9984,7 @@ const FeatureEntry kFeatureEntries[] = {
          "standard-device-bound-sessions-federated-sessions")},
     {"enable-standard-device-bound-session-google",
      flag_descriptions::kEnableStandardBoundSessionsGoogleName,
-     flag_descriptions::kEnableStandardBoundSessionsGoogleDescription,
-     kOsMac | kOsWin | kOsLinux,
+     flag_descriptions::kEnableStandardBoundSessionsGoogleDescription, kOsLinux,
      FEATURE_VALUE_TYPE(net::features::kDeviceBoundSessionsForRestrictedSites)},
     {"enable-standard-device-bound-session-credentials-audience",
      flag_descriptions::kEnableStandardBoundSessionCredentialsAudienceName,
@@ -10239,6 +9993,11 @@ const FeatureEntry kFeatureEntries[] = {
      kOsMac | kOsWin | kOsLinux,
      FEATURE_VALUE_TYPE(
          net::features::kDeviceBoundSessionsIncludeAudienceClaim)},
+    {"enable-device-bound-sessions-for-single-sign-on",
+     flag_descriptions::kEnableDeviceBoundSessionsForSingleSignOnName,
+     flag_descriptions::kEnableDeviceBoundSessionsForSingleSignOnDescription,
+     kOsMac | kOsWin | kOsLinux,
+     FEATURE_VALUE_TYPE(net::features::kDeviceBoundSessionsForSingleSignOn)},
 
     {"pwm-show-suggestions-on-autofocus",
      flag_descriptions::kPasswordManagerShowSuggestionsOnAutofocusName,
@@ -10346,6 +10105,13 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(
          page_content_annotations::features::kOnDeviceCategoryClassifier)},
 
+    {"on-device-travel-classifier",
+     flag_descriptions::kOnDeviceTravelClassifierName,
+     flag_descriptions::kOnDeviceTravelClassifierDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(
+         page_content_annotations::features::kOnDeviceTravelClassifier)},
+
     {"built-in-ai-mtp",
      flag_descriptions::kOnDeviceModelSpeculativeDecodingName,
      flag_descriptions::kOnDeviceModelSpeculativeDecodingDescription,
@@ -10422,20 +10188,10 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kDataControlsSearchWithDescription, kOsAll,
      FEATURE_VALUE_TYPE(data_controls::kDataControlsSearchWith)},
 
-    {"data-sharing", flag_descriptions::kDataSharingName,
-     flag_descriptions::kDataSharingDescription, kOsAll,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(data_sharing::features::kDataSharingFeature,
-                                    kDatasharingVariations,
-                                    "Enabled")},
-
     {"collaboration-entreprise-v2",
      flag_descriptions::kCollaborationEntrepriseV2Name,
      flag_descriptions::kCollaborationEntrepriseV2Description, kOsAll,
      FEATURE_VALUE_TYPE(data_sharing::features::kCollaborationEntrepriseV2)},
-
-    {"data-sharing-join-only", flag_descriptions::kDataSharingJoinOnlyName,
-     flag_descriptions::kDataSharingJoinOnlyDescription, kOsAll,
-     FEATURE_VALUE_TYPE(data_sharing::features::kDataSharingJoinOnly)},
 
     {"data-sharing-non-production-environment",
      flag_descriptions::kDataSharingNonProductionEnvironmentName,
@@ -10560,11 +10316,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_WITH_PARAMS_VALUE_TYPE(contextual_cueing::kContextualCueingV2,
                                     kContextualCueingV2Options,
                                     "ContextualCueingV2Options")},
-    {"contextual-cueing-v2-multi-source",
-     flag_descriptions::kContextualCueingV2MultiSourceName,
-     flag_descriptions::kContextualCueingV2MultiSourceDescription,
-     kOsDesktop | kOsAndroid,
-     FEATURE_VALUE_TYPE(contextual_cueing::kContextualCueingV2MultiSource)},
 
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
     {"partition-alloc-scheduler-loop-quarantine",
@@ -10655,11 +10406,6 @@ const FeatureEntry kFeatureEntries[] = {
                                          "GlicActor,GlicActorUi",
                                          switches::kDisableFeatures,
                                          "GlicActor,GlicActorUi")},
-    {"glic-handoff-button-hide-when-modal-ui-shown",
-     flag_descriptions::kGlicHandoffButtonHideWhenModalUIShownName,
-     flag_descriptions::kGlicHandoffButtonHideWhenModalUIShownDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicHandoffButtonHideWhenModalUIShown)},
     {"glic-experimental-triggering",
      flag_descriptions::kGlicExperimentalTriggeringName,
      flag_descriptions::kGlicExperimentalTriggeringDescription,
@@ -10696,14 +10442,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kGlicForceFcmExperimentalTriggerFailureDescription,
      kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicForceFcmExperimentalTriggerFailure)},
-    {"glic-settings-a11y-context-fix",
-     flag_descriptions::kGlicSettingsA11yContextFixName,
-     flag_descriptions::kGlicSettingsA11yContextFixDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicSettingsA11yContextFix)},
-    {"glic-opt-in-dialog-a11y-fix",
-     flag_descriptions::kGlicOptInDialogA11yFixName,
-     flag_descriptions::kGlicOptInDialogA11yFixDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicOptInDialogA11yFix)},
     {"glic-experimental-triggering-os-notification",
      flag_descriptions::kGlicExperimentalTriggeringOsNotificationName,
      flag_descriptions::kGlicExperimentalTriggeringOsNotificationDescription,
@@ -10719,11 +10457,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kGlicExperimentalTriggeringScriptToolsDescription,
      kOsDesktop,
      FEATURE_VALUE_TYPE(features::kGlicExperimentalTriggeringScriptTools)},
-    {"glic-spark-settings-accessible-labels",
-     flag_descriptions::kGlicSparkSettingsAccessibleLabelsName,
-     flag_descriptions::kGlicSparkSettingsAccessibleLabelsDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicSparkSettingsAccessibleLabels)},
     {"glic-actor-autofill", flag_descriptions::kGlicActorAutofillName,
      flag_descriptions::kGlicActorAutofillDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(autofill::features::kGlicActorAutofill)},
@@ -10767,6 +10500,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kGlicActorIncrementalTypingDescription,
      kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicActorIncrementalTyping)},
+    {"glic-actor-file-upload-tool",
+     flag_descriptions::kGlicActorFileUploadToolName,
+     flag_descriptions::kGlicActorFileUploadToolDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(actor::kGlicActorFileUploadTool)},
 #if BUILDFLAG(IS_ANDROID)
     {"actor-live-notification", flag_descriptions::kActorLiveNotificationName,
      flag_descriptions::kActorLiveNotificationDescription, kOsAndroid,
@@ -10839,6 +10577,15 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_WITH_PARAMS_VALUE_TYPE(features::kGlicWarming,
                                     kGlicWarmingVariations,
                                     "GlicWarming")},
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    {"glic-private-tab-sharing", flag_descriptions::kGlicPrivateTabSharingName,
+     flag_descriptions::kGlicPrivateTabSharingDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(
+         extensions_features::kApiGlicPrivateTabSharing,
+         kApiGlicPrivateTabSharingVariations,
+         "GlicPrivateTabSharing")},
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
     {"glic-capture-region", flag_descriptions::kGlicCaptureRegionName,
      flag_descriptions::kGlicCaptureRegionDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kGlicCaptureRegion)},
@@ -10889,11 +10636,6 @@ const FeatureEntry kFeatureEntries[] = {
                                     kGlicToolbarButtonLocationVariations,
                                     "GlicToolbarButtonLocation")},
 
-    {"glic-contextual-cueing-v2-auto-submit",
-     flag_descriptions::kGlicContextualCueingV2AutoSubmitName,
-     flag_descriptions::kGlicContextualCueingV2AutoSubmitDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicContextualCueingV2AutoSubmit)},
     {"glic-contextual-cues-handle-edu",
      flag_descriptions::kGlicContextualCuesHandleEduName,
      flag_descriptions::kGlicContextualCuesHandleEduDescription, kOsDesktop,
@@ -10903,19 +10645,10 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kGlicContextualCuesHandleShoppingDescription,
      kOsDesktop,
      FEATURE_VALUE_TYPE(features::kGlicContextualCuesHandleShopping)},
-    {"contextual-search-contextual-cues-handle-edu",
-     flag_descriptions::kContextualSearchContextualCuesHandleEduName,
-     flag_descriptions::kContextualSearchContextualCuesHandleEduDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(
-         contextual_tasks::kContextualSearchContextualCuesHandleEdu)},
-    {"contextual-search-contextual-cues-handle-shopping",
-     flag_descriptions::kContextualSearchContextualCuesHandleShoppingName,
-     flag_descriptions::
-         kContextualSearchContextualCuesHandleShoppingDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(
-         contextual_tasks::kContextualSearchContextualCuesHandleShopping)},
+    {"glic-contextual-cues-handle-travel",
+     flag_descriptions::kGlicContextualCuesHandleTravelName,
+     flag_descriptions::kGlicContextualCuesHandleTravelDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(features::kGlicContextualCuesHandleTravel)},
     {"glic-contextual-cue-v2-active-user-backoff",
      flag_descriptions::kGlicContextualCueV2ActiveUserBackoffName,
      flag_descriptions::kGlicContextualCueV2ActiveUserBackoffDescription,
@@ -10930,22 +10663,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kGlicMessageFirstFreDescription,
      kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicMessageFirstFre)},
-    {"glic-message-first-fre-for-contextual-cue",
-     flag_descriptions::kGlicMessageFirstFreForContextualCueName,
-     flag_descriptions::kGlicMessageFirstFreForContextualCueDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kGlicMessageFirstFreForContextualCue)},
 #if BUILDFLAG(IS_ANDROID)
     {"glic-native-fre-android", flag_descriptions::kGlicNativeFreAndroidName,
      flag_descriptions::kGlicNativeFreAndroidDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicNativeFreAndroid)},
 #endif  // BUILDFLAG(IS_ANDROID)
-    {"glic-no-webview", flag_descriptions::kGlicNoWebviewName,
-     flag_descriptions::kGlicNoWebviewDescription, kOsDesktop | kOsAndroid,
-     ENABLE_DISABLE_VALUE_TYPE_AND_VALUE(switches::kEnableFeatures,
-                                         "GlicNoWebview,PrivilegedWebContents",
-                                         switches::kDisableFeatures,
-                                         "GlicNoWebview")},
     {"glic-cic", flag_descriptions::kGlicCicName,
      flag_descriptions::kGlicCicDescription, kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicCic)},
@@ -10955,15 +10677,14 @@ const FeatureEntry kFeatureEntries[] = {
     {"glic-ssr", flag_descriptions::kGlicSsrName,
      flag_descriptions::kGlicSsrDescription, kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicSsr)},
-    {"glic-show-not-tell-tutorials",
-     flag_descriptions::kGlicShowNotTellTutorialsName,
-     flag_descriptions::kGlicShowNotTellTutorialsDescription, kOsDesktop,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kGlicShowNotTellTutorials,
-                                    kGlicShowNotTellTutorialsVariations,
-                                    "GlicShowNotTellTutorials")},
     {"glic-activity-hub", flag_descriptions::kGlicActivityHubName,
      flag_descriptions::kGlicActivityHubDescription, kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(features::kGlicActivityHub)},
+    {"glic-report-script-tool-rejections",
+     flag_descriptions::kGlicReportScriptToolRejectionsName,
+     flag_descriptions::kGlicReportScriptToolRejectionsDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(features::kGlicReportScriptToolRejections)},
 
 #if !BUILDFLAG(IS_ANDROID)
     {"enterprise-published-skills-policy-enabled",
@@ -10979,23 +10700,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kSkillsAndExtensionsAppMenuDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kSkillsAndExtensionsAppMenu)},
 #endif  // !BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(IS_ANDROID)
-    {"default-browser-promo-entry-point",
-     flag_descriptions::kDefaultBrowserPromoEntryPointName,
-     flag_descriptions::kDefaultBrowserPromoEntryPointDescription, kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(
-         chrome::android::kDefaultBrowserPromoEntryPoint,
-         kDefaultBrowserPromoEntryPointVariations,
-         "DefaultBrowserPromoEntryPoint")},
-
-    {"default-browser-promo-fre",
-     flag_descriptions::kDefaultBrowserPromoFreName,
-     flag_descriptions::kDefaultBrowserPromoFreDescription, kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(chrome::android::kDefaultBrowserPromoFre,
-                                    kDefaultBrowserPromoFreVariations,
-                                    "DefaultBrowserPromoFre")},
-#endif  // BUILDFLAG(IS_ANDROID)
 
     {"happy-eyeballs-v3", flag_descriptions::kHappyEyeballsV3Name,
      flag_descriptions::kHappyEyeballsV3Description, kOsAll,
@@ -11086,18 +10790,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kThrottleRepeatedNoDamageFramesDescription, kOsAll,
      FEATURE_VALUE_TYPE(features::kThrottleRepeatedNoDamageFrames)},
 
-#if !BUILDFLAG(IS_ANDROID)
-    {"client-side-detection-server-model-for-scam-detection-desktop",
-     flag_descriptions::
-         kClientSideDetectionServerModelForScamDetectionDesktopName,
-     flag_descriptions::
-         kClientSideDetectionServerModelForScamDetectionDesktopDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(
-         safe_browsing::
-             kClientSideDetectionServerModelForScamDetectionDesktop)},
-#endif  // !BUILDFLAG(IS_ANDROID)
-
 #if BUILDFLAG(IS_CHROMEOS)
     {"enable-keyboard-used-palm-suppression",
      flag_descriptions::kEnableKeyboardUsedPalmSuppressionName,
@@ -11159,13 +10851,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
-    {"malicious-apk-download-check",
-     flag_descriptions::kMaliciousApkDownloadCheckName,
-     flag_descriptions::kMaliciousApkDownloadCheckDescription, kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(safe_browsing::kMaliciousApkDownloadCheck,
-                                    kMaliciousApkDownloadCheckChoices,
-                                    "MaliciousApkDownloadCheck")},
-
     {"make-identity-manager-source-of-accounts",
      flag_descriptions::kMakeIdentityManagerSourceOfAccountsName,
      flag_descriptions::kMakeIdentityManagerSourceOfAccountsDescription,
@@ -11177,6 +10862,12 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kMakeIdentityManagerSourceOfAccountsPart2Description,
      kOsAndroid,
      FEATURE_VALUE_TYPE(switches::kMakeIdentityManagerSourceOfAccountsPart2)},
+
+    {"make-identity-manager-source-of-accounts-part3",
+     flag_descriptions::kMakeIdentityManagerSourceOfAccountsPart3Name,
+     flag_descriptions::kMakeIdentityManagerSourceOfAccountsPart3Description,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(switches::kMakeIdentityManagerSourceOfAccountsPart3)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
@@ -11272,11 +10963,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_ANDROID)
-    {"android-theme-module", flag_descriptions::kAndroidThemeModuleName,
-     flag_descriptions::kAndroidThemeModuleDescription, kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(chrome::android::kAndroidThemeModule,
-                                    kAndroidThemeModuleVariations,
-                                    "AndroidThemeModule")},
     {"android-theme-resource-provider",
      flag_descriptions::kAndroidThemeResourceProviderName,
      flag_descriptions::kAndroidThemeResourceProviderDescription, kOsAndroid,
@@ -11378,11 +11064,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kBottomControlsJankImprovementDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kBottomControlsJankImprovement)},
 
-    {"browser-controls-debugging",
-     flag_descriptions::kBrowserControlsDebuggingName,
-     flag_descriptions::kBrowserControlsDebuggingDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kBrowserControlsDebugging)},
-
     {"browser-controls-lockout-duration",
      flag_descriptions::kBrowserControlsLockoutDurationName,
      flag_descriptions::kBrowserControlsLockoutDurationDescription, kOsAndroid,
@@ -11405,14 +11086,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kFwupdDeveloperModeDescription, kOsCrOS,
      FEATURE_VALUE_TYPE(ash::features::kFwupdDeveloperMode)},
 #endif  // BUILDFLAG(IS_CHROMEOS)
-
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
-    BUILDFLAG(IS_CHROMEOS)
-    {"tab-group-home", tabs::flag_descriptions::kTabGroupHomeName,
-     tabs::flag_descriptions::kTabGroupHomeDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(tabs::kTabGroupHome)},
-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) ||
-        // BUILDFLAG(IS_CHROMEOS)
 
     {"discount-autofill", commerce::flag_descriptions::kDiscountAutofillName,
      commerce::flag_descriptions::kDiscountAutofillDescription, kOsDesktop,
@@ -11505,16 +11178,6 @@ const FeatureEntry kFeatureEntries[] = {
         // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID)
-    {"enable-ntp-browser-promos",
-     flag_descriptions::kEnableNtpBrowserPromosName,
-     flag_descriptions::kEnableNtpBrowserPromosDescription, kOsDesktop,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(
-         user_education::features::kEnableNtpBrowserPromos,
-         kEnableNtpBrowserPromosVariations,
-         "EnableNtpBrowserPromos")},
-#endif
-
-#if !BUILDFLAG(IS_ANDROID)
     {"enable-devtools-deep-link-via-extensibility-api",
      flag_descriptions::kEnableDevtoolsDeepLinkViaExtensibilityApiName,
      flag_descriptions::kEnableDevtoolsDeepLinkViaExtensibilityApiDescription,
@@ -11561,6 +11224,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kAndroidDesktopHistoryLayoutDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kAndroidDesktopHistoryLayout)},
 
+    {"android-desktop-webui-downloads",
+     flag_descriptions::kAndroidDesktopWebUiDownloadsName,
+     flag_descriptions::kAndroidDesktopWebUiDownloadsDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kAndroidDesktopWebUiDownloads)},
+
     {"android-desktop-webui-history",
      flag_descriptions::kAndroidDesktopWebUiHistoryName,
      flag_descriptions::kAndroidDesktopWebUiHistoryDescription, kOsAndroid,
@@ -11586,14 +11254,13 @@ const FeatureEntry kFeatureEntries[] = {
      kOsAndroid,
      FEATURE_VALUE_TYPE(blink::features::kAndroidDesktopWebPrefsLargeDisplays)},
 
+    {"android-devtools-inspect", flag_descriptions::kAndroidDevToolsInspectName,
+     flag_descriptions::kAndroidDevToolsInspectDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(features::kAndroidDevToolsInspect)},
+
     {"android-multiprofile", flag_descriptions::kAndroidMultiprofileName,
      flag_descriptions::kAndroidMultiprofileDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kAndroidMultiprofile)},
-
-    {"android-multiprofile-startup-data",
-     flag_descriptions::kAndroidMultiprofileStartupDataName,
-     flag_descriptions::kAndroidMultiprofileStartupDataDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(features::kAndroidMultiprofileStartupData)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
@@ -11651,16 +11318,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(
          permissions::features::
              kSafetyHubUnusedPermissionRevocationForAllSurfaces)},
-
-#if BUILDFLAG(IS_ANDROID)
-    {"autofill-android-desktop-suppress-accessory-on-empty",
-     flag_descriptions::kAutofillAndroidDesktopSuppressAccessoryOnEmptyName,
-     flag_descriptions::
-         kAutofillAndroidDesktopSuppressAccessoryOnEmptyDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(
-         autofill::features::kAutofillAndroidDesktopSuppressAccessoryOnEmpty)},
-#endif  // BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID)
     {kWebiumFlag, flag_descriptions::kWebiumName,
@@ -11794,12 +11451,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID)
-    {"controlled-frame-web-request-security-info",
-     flag_descriptions::kControlledFrameWebRequestSecurityInfoName,
-     flag_descriptions::kControlledFrameWebRequestSecurityInfoDescription,
-     kOsDesktop,
-     FEATURE_VALUE_TYPE(
-         blink::features::kControlledFrameWebRequestSecurityInfo)},
     {"source-specific-multicast-in-direct-sockets",
      flag_descriptions::kSourceSpecificMulticastInDirectSocketsName,
      flag_descriptions::kSourceSpecificMulticastInDirectSocketsDescription,
@@ -11853,16 +11504,7 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kMediaCodecBlockModelOutputName,
      flag_descriptions::kMediaCodecBlockModelOutputDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(media::kMediaCodecBlockModelOutput)},
-
-    {"media-codec-low-delay-mode",
-     flag_descriptions::kMediaCodecLowDelayModeName,
-     flag_descriptions::kMediaCodecLowDelayModeDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(media::kMediaCodecLowDelayMode)},
 #endif
-
-    {"verify-qwacs", flag_descriptions::kVerifyQWACsName,
-     flag_descriptions::kVerifyQWACsDescription, kOsAll,
-     FEATURE_VALUE_TYPE(net::features::kVerifyQWACs)},
 
     {"autofill-prefer-buy-now-pay-later-blocklists",
      flag_descriptions::kAutofillPreferBuyNowPayLaterBlocklistsName,
@@ -11984,6 +11626,15 @@ const FeatureEntry kFeatureEntries[] = {
      contextual_tasks::flag_descriptions::kContextualTasksSidePanelDescription,
      kOsDesktop | kOsAndroid,
      FEATURE_VALUE_TYPE(contextual_tasks::kContextualTasksSidePanel)},
+
+    {"contextual-tasks-side-panel-content-height",
+     contextual_tasks::flag_descriptions::
+         kContextualTasksSidePanelContentHeightName,
+     contextual_tasks::flag_descriptions::
+         kContextualTasksSidePanelContentHeightDescription,
+     kOsDesktop,
+     FEATURE_VALUE_TYPE(
+         contextual_tasks::kContextualTasksSidePanelContentHeight)},
 
     {"contextual-tasks-side-panel-default-right",
      contextual_tasks::flag_descriptions::
@@ -12294,15 +11945,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
         // BUILDFLAG(IS_CHROMEOS)
 
-#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
-    {"use-unexportable-key-service-in-browser-process",
-     flag_descriptions::kUseUnexportableKeyServiceInBrowserProcessName,
-     flag_descriptions::kUseUnexportableKeyServiceInBrowserProcessDescription,
-     kOsMac | kOsWin | kOsLinux,
-     FEATURE_VALUE_TYPE(
-         network::features::kUseUnexportableKeyServiceInBrowserProcess)},
-#endif
-
 #if BUILDFLAG(IS_ANDROID)
     {"android-desktop-zoom-scaling",
      flag_descriptions::kAndroidDesktopZoomScalingName,
@@ -12318,9 +11960,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kWebAppMigratePreinstalledChatDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kWebAppMigratePreinstalledChat)},
 
-    {"web-app-install-dialog", flag_descriptions::kWebAppInstallDialogName,
-     flag_descriptions::kWebAppInstallDialogDescription, kOsDesktop,
-     FEATURE_VALUE_TYPE(features::kWebAppInstallDialog)},
     {"web-app-install-dialog-win-pin",
      flag_descriptions::kWebAppInstallDialogWinPinName,
      flag_descriptions::kWebAppInstallDialogWinPinDescription, kOsDesktop,
@@ -12345,13 +11984,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kReadAnythingOmniboxChipName,
      flag_descriptions::kReadAnythingOmniboxChipDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(features::kReadAnythingOmniboxChip)},
-#endif
-
-#if BUILDFLAG(IS_MAC)
-    {"unexportable-key-deletion",
-     flag_descriptions::kUnexportableKeyDeletionName,
-     flag_descriptions::kUnexportableKeyDeletionDescription, kOsMac,
-     FEATURE_VALUE_TYPE(unexportable_keys::kUnexportableKeyDeletion)},
 #endif
 
     {"autofill-disable-bnpl-country-check-for-testing",
@@ -12633,12 +12265,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
-    {"signin-level-up-button", flag_descriptions::kSigninLevelUpButtonName,
-     flag_descriptions::kSigninLevelUpButtonDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(switches::kSigninLevelUpButton)},
-#endif
-
-#if BUILDFLAG(IS_ANDROID)
     {"always-draw-composited-toolbar-hairline",
      flag_descriptions::kAlwaysDrawCompositedToolbarHairlineName,
      flag_descriptions::kAlwaysDrawCompositedToolbarHairlineDescription,
@@ -12728,13 +12354,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kCompositorViewRemeasureFixDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kCompositorViewRemeasureFix)},
 
-    {"compositor-view-shrink-when-keyboard-hidden",
-     flag_descriptions::kCompositorViewShrinkWhenKeyboardHiddenName,
-     flag_descriptions::kCompositorViewShrinkWhenKeyboardHiddenDescription,
-     kOsAndroid,
-     FEATURE_VALUE_TYPE(
-         chrome::android::kCompositorViewShrinkWhenKeyboardHidden)},
-
     {"debug-toolbar-positioning",
      flag_descriptions::kDebugToolbarPositioningName,
      flag_descriptions::kDebugToolbarPositioningDescription, kOsAndroid,
@@ -12766,13 +12385,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kDevToolsNetworkBackendLinkingName,
      flag_descriptions::kDevToolsNetworkBackendLinkingDescription, kOsAll,
      FEATURE_VALUE_TYPE(features::kDevToolsNetworkBackendLinking)},
-
-    {"unthrottle-async-touch-moves",
-     flag_descriptions::kUnthrottleAsyncTouchMovesName,
-     flag_descriptions::kUnthrottleAsyncTouchMovesDescription, kOsAll,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(blink::features::kUnthrottleAsyncTouchMoves,
-                                    kUnthrottleAsyncTouchMovesVariations,
-                                    "UnthrottleAsyncTouchMoves")},
 
 #if BUILDFLAG(IS_ANDROID)
     {"new-tab-page-customization-theme-sync",
@@ -12882,12 +12494,6 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(chrome::android::kApb144Patch6)},
 #endif
 
-    {"defer-os-clipboard-read-call-to-get-type",
-     flag_descriptions::kDeferOsClipboardReadCallToGetTypeName,
-     flag_descriptions::kDeferOsClipboardReadCallToGetTypeDescription, kOsAll,
-     FEATURE_VALUE_TYPE(
-         blink::features::kReadClipboardDataOnClipboardItemGetType)},
-
 #if BUILDFLAG(IS_ANDROID)
     {"apb144-patch7", flag_descriptions::kApb144Patch7Name,
      flag_descriptions::kApb144Patch7Description, kOsAndroid,
@@ -12963,12 +12569,6 @@ const FeatureEntry kFeatureEntries[] = {
          autofill::features::kAutofillUpstreamEnforceStrikeDelay,
          kAutofillUpstreamEnforceStrikeDelayVariations,
          "AutofillUpstreamEnforceStrikeDelay")},
-
-#if BUILDFLAG(IS_ANDROID)
-    {"exact-match-favicons", flag_descriptions::kExactMatchFaviconsName,
-     flag_descriptions::kExactMatchFaviconsDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(omnibox::kExactMatchFavicons)},
-#endif
 
 #if BUILDFLAG(IS_ANDROID)
     {"fullscreen-signin-mediator-state-machine",
@@ -13141,9 +12741,7 @@ const FeatureEntry kFeatureEntries[] = {
     {"canvas-accessibility", flag_descriptions::kCanvasAccessibilityName,
      flag_descriptions::kCanvasAccessibilityDescription,
      kOsDesktop | kOsAndroid,
-     FEATURE_WITH_PARAMS_VALUE_TYPE(::features::kAccessibilityCanvas,
-                                    kCanvasAccessibilityChoices,
-                                    "CanvasAccessibility")},
+     FEATURE_VALUE_TYPE(::features::kAccessibilityCanvas)},
 
     {"collect-accessibility-heuristic-in-canvas-ukm",
      flag_descriptions::kCollectAccessibilityHeuristicInCanvasUkmName,
@@ -13238,11 +12836,12 @@ const FeatureEntry kFeatureEntries[] = {
 
 #if !BUILDFLAG(IS_ANDROID)
     {kWebUIToolbarFlag, flag_descriptions::kWebUIToolbarName,
-     flag_descriptions::kWebUIToolbarDescription, kOsWin | kOsMac | kOsLinux,
-     ENABLE_DISABLE_VALUE_TYPE_AND_VALUE(switches::kEnableFeatures,
-                                         kWebUIToolbarEnableFeatures,
-                                         switches::kDisableFeatures,
-                                         kWebUIToolbarDisableFeatures)},
+     flag_descriptions::kWebUIToolbarDescription, kOsDesktop,
+     ENABLE_DISABLE_VALUE_TYPE_AND_VALUE(
+         switches::kEnableFeatures,
+         webui_toolbar::kWebUIToolbarEnableFeatures,
+         switches::kDisableFeatures,
+         webui_toolbar::kWebUIToolbarDisableFeatures)},
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
@@ -13327,11 +12926,6 @@ const FeatureEntry kFeatureEntries[] = {
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_ANDROID)
-    {"ntp-vision", flag_descriptions::kNtpVisionName,
-     flag_descriptions::kNtpVisionDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kNtpVision)},
-#endif
-#if BUILDFLAG(IS_ANDROID)
     {"toolbar-progress-bar-refactor",
      flag_descriptions::kToolbarProgressBarRefactorName,
      flag_descriptions::kToolbarProgressBarRefactorDescription, kOsAndroid,
@@ -13362,32 +12956,34 @@ const FeatureEntry kFeatureEntries[] = {
 
     {"enable-account-preview-data",
      flag_descriptions::kEnableAccountPreviewDataName,
-     flag_descriptions::kEnableAccountPreviewDataDescription, kOsAll,
+     flag_descriptions::kEnableAccountPreviewDataDescription,
+     kOsMac | kOsWin | kOsLinux | kOsAndroid,
      FEATURE_VALUE_TYPE(switches::kEnableAccountPreviewData)},
 
     {"enable-account-preview-entity-previews",
      flag_descriptions::kEnableAccountPreviewEntityPreviewsName,
-     flag_descriptions::kEnableAccountPreviewEntityPreviewsDescription, kOsAll,
+     flag_descriptions::kEnableAccountPreviewEntityPreviewsDescription,
+     kOsMac | kOsWin | kOsLinux | kOsAndroid,
      FEATURE_VALUE_TYPE(switches::kEnableAccountPreviewEntityPreviews)},
 
     {"enable-account-preview-preferred-account",
      flag_descriptions::kEnableAccountPreviewPreferredAccountName,
      flag_descriptions::kEnableAccountPreviewPreferredAccountDescription,
-     kOsAll,
+     kOsMac | kOsWin | kOsLinux | kOsAndroid,
      FEATURE_VALUE_TYPE(switches::kEnableAccountPreviewPreferredAccount)},
 
     {"enable-account-preview-preferred-account-followup",
      flag_descriptions::kEnableAccountPreviewPreferredAccountFollowupName,
      flag_descriptions::
          kEnableAccountPreviewPreferredAccountFollowupDescription,
-     kOsAll,
+     kOsMac | kOsWin | kOsLinux | kOsAndroid,
      FEATURE_VALUE_TYPE(
          switches::kEnableAccountPreviewPreferredAccountFollowup)},
 
     {"enable-account-preview-switching-account",
      flag_descriptions::kEnableAccountPreviewSwitchingAccountName,
      flag_descriptions::kEnableAccountPreviewSwitchingAccountDescription,
-     kOsAll,
+     kOsMac | kOsWin | kOsLinux | kOsAndroid,
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
      FEATURE_WITH_PARAMS_VALUE_TYPE(
          switches::kEnableAccountPreviewSwitchingAccount,
@@ -13634,6 +13230,11 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kSigninButtonProfileMenuDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(switches::kSigninButtonProfileMenu)},
 
+    // For testing purposes only.
+    {"enable-account-menu", flag_descriptions::kEnableAccountMenuName,
+     flag_descriptions::kEnableAccountMenuDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(switches::kEnableAccountMenu)},
+
     {"google-pay-via-android-intents",
      flag_descriptions::kGooglePayViaAndroidIntentsName,
      flag_descriptions::kGooglePayViaAndroidIntentsDescription, kOsAndroid,
@@ -13725,11 +13326,6 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kCCTEarlyInitPowerManagerName,
      flag_descriptions::kCCTEarlyInitPowerManagerDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kCCTEarlyInitPowerManager)},
-
-    {"android-startup-improvements",
-     flag_descriptions::kAndroidStartupImprovementsName,
-     flag_descriptions::kAndroidStartupImprovementsDescription, kOsAndroid,
-     FEATURE_VALUE_TYPE(chrome::android::kAndroidStartupImprovements)},
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
@@ -13740,10 +13336,13 @@ const FeatureEntry kFeatureEntries[] = {
      FEATURE_VALUE_TYPE(switches::kHandleMdmErrorsForDasherAccountsOnAndroid)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
     {"search-settings-with-more-engines",
      flag_descriptions::kSearchSettingsWithMoreEnginesName,
      flag_descriptions::kSearchSettingsWithMoreEnginesDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(switches::kSearchSettingsWithMoreEngines)},
+#endif
 #if BUILDFLAG(IS_ANDROID)
     {"signin-button-profile-menu-refinements",
      flag_descriptions::kSigninButtonProfileMenuRefinementsName,
@@ -13823,7 +13422,25 @@ const FeatureEntry kFeatureEntries[] = {
 
     {"ttc-get-pointer", flag_descriptions::kTtcGetPointerName,
      flag_descriptions::kTtcGetPointerDescription, kOsDesktop | kOsAndroid,
-     FEATURE_VALUE_TYPE(ttc::kTtcGetPointer)},
+     FEATURE_WITH_PARAMS_VALUE_TYPE(actor::kActorGetPointerTool,
+                                    kTtcGetPointerVariations,
+                                    "TtcGetPointer")},
+
+    // TODO(b/592436054): Remove this flag once enabled by default.
+    {"ttc-get-screenshot", flag_descriptions::kTtcGetScreenshotName,
+     flag_descriptions::kTtcGetScreenshotDescription, kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(ttc::kTtcGetScreenshot)},
+
+    // TODO(b/590170353): Remove this flag once we have a settings page
+    // to toggle it.
+    {"ttc-hold-to-speak", flag_descriptions::kTtcHoldToSpeakName,
+     flag_descriptions::kTtcHoldToSpeakDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(ttc::kTtcHoldToSpeak)},
+
+    {"ttc-hotl-click-confirmation",
+     flag_descriptions::kTtcHotlClickConfirmationName,
+     flag_descriptions::kTtcHotlClickConfirmationDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(ttc::kTtcHotlClickConfirmation)},
 
     {"ttc-live-recipe", flag_descriptions::kTtcLiveRecipeName,
      flag_descriptions::kTtcLiveRecipeDescription, kOsDesktop | kOsAndroid,
@@ -13873,6 +13490,10 @@ const FeatureEntry kFeatureEntries[] = {
      kOsAndroid,
      FEATURE_VALUE_TYPE(
          enterprise_connectors::kDeviceTrustConnectorDesktopFormFactors)},
+    {"enable-bulk-data-entry-android",
+     flag_descriptions::kEnableBulkDataEntryAndroidName,
+     flag_descriptions::kEnableBulkDataEntryAndroidDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(enterprise_connectors::kEnableBulkDataEntryAndroid)},
     {"enable-file-attached-enterprise-scan-on-clank",
      flag_descriptions::kEnableFileAttachedEnterpriseScanOnClankName,
      flag_descriptions::kEnableFileAttachedEnterpriseScanOnClankDescription,
@@ -13936,6 +13557,12 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kSeccompFilterGpuSandboxName,
      flag_descriptions::kSeccompFilterGpuSandboxDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(sandbox::policy::features::kSeccompFilterGpuSandbox)},
+
+    {"android-subsample-vsync-for-display-refresh-rate",
+     flag_descriptions::kAndroidSubsampleVsyncForDisplayRefreshRateName,
+     flag_descriptions::kAndroidSubsampleVsyncForDisplayRefreshRateDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(features::kAndroidSubsampleVsyncForDisplayRefreshRate)},
 #endif  // BUILDFLAG(IS_ANDROID)
 
     {"persistent-widget-api", flag_descriptions::kPersistentWidgetAPIName,
@@ -14060,6 +13687,12 @@ const FeatureEntry kFeatureEntries[] = {
      flag_descriptions::kDynamicAimFulfillmentOmniboxDescription, kOsDesktop,
      FEATURE_VALUE_TYPE(omnibox::kDynamicAimFulfillmentOmnibox)},
 
+    {"dynamic-aim-fulfillment-android-omnibox",
+     flag_descriptions::kDynamicAimFulfillmentAndroidOmniboxName,
+     flag_descriptions::kDynamicAimFulfillmentAndroidOmniboxDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(omnibox::kDynamicAimFulfillmentAndroidOmnibox)},
+
     {"dynamic-aim-fulfillment-realbox",
      flag_descriptions::kDynamicAimFulfillmentRealboxName,
      flag_descriptions::kDynamicAimFulfillmentRealboxDescription,
@@ -14080,6 +13713,11 @@ const FeatureEntry kFeatureEntries[] = {
     {"restore-tab-groups-on-fre", flag_descriptions::kRestoreTabGroupsOnFreName,
      flag_descriptions::kRestoreTabGroupsOnFreDescription, kOsAndroid,
      FEATURE_VALUE_TYPE(chrome::android::kRestoreTabGroupsOnFre)},
+
+    {"disable-add-account-when-restricted",
+     flag_descriptions::kDisableAddAccountWhenRestrictedName,
+     flag_descriptions::kDisableAddAccountWhenRestrictedDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(switches::kDisableAddAccountWhenRestricted)},
 #endif  // BUILDFLAG(IS_ANDROID)
     {"autofill-enable-server-controlled-mandatory-reauth",
      flag_descriptions::kAutofillEnableServerControlledMandatoryReauthName,
@@ -14088,6 +13726,155 @@ const FeatureEntry kFeatureEntries[] = {
      kOsAll,
      FEATURE_VALUE_TYPE(
          autofill::features::kAutofillEnableServerControlledMandatoryReauth)},
+
+    {"autofill-fix-vcn-strike-database-fallback",
+     flag_descriptions::kAutofillFixVcnStrikeDatabaseFallbackName,
+     flag_descriptions::kAutofillFixVcnStrikeDatabaseFallbackDescription,
+     kOsAll,
+     FEATURE_VALUE_TYPE(
+         autofill::features::kAutofillFixVcnStrikeDatabaseFallback)},
+
+    {"customize-chrome-refresh", flag_descriptions::kCustomizeChromeRefreshName,
+     flag_descriptions::kCustomizeChromeRefreshDescription, kOsAll,
+     FEATURE_VALUE_TYPE(ntp_features::kCustomizeChromeRefresh)},
+
+    {"autofill-regionalized-private-passes-ux-refine",
+     flag_descriptions::kAutofillRegionalizedPrivatePassesUxRefineName,
+     flag_descriptions::kAutofillRegionalizedPrivatePassesUxRefineDescription,
+     kOsAll,
+     FEATURE_VALUE_TYPE(
+         autofill::features::kAutofillRegionalizedPrivatePassesUxRefine)},
+
+    {"incremental-font-transfer",
+     flag_descriptions::kIncrementalFontTransferName,
+     flag_descriptions::kIncrementalFontTransferDescription, kOsAll,
+     FEATURE_VALUE_TYPE(blink::features::kIncrementalFontTransfer)},
+
+    {"ntp-threads-rail-brandmark-overlay",
+     flag_descriptions::kNtpThreadsRailBrandmarkOverlayName,
+     flag_descriptions::kNtpThreadsRailBrandmarkOverlayDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(ntp_features::kNtpThreadsRailBrandmarkOverlay)},
+
+#if BUILDFLAG(ENABLE_PDF)
+    {"autofill-pdf", flag_descriptions::kAutofillPdfName,
+     flag_descriptions::kAutofillPdfDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(autofill::features::kAutofillPdf)},
+#endif  // BUILDFLAG(ENABLE_PDF)
+
+#if BUILDFLAG(ENABLE_EXTENSIONS)
+    {"agent-provider", flag_descriptions::kAgentProviderName,
+     flag_descriptions::kAgentProviderDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(extensions_features::kApiAgentProvider)},
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS)
+
+    {"agents", flag_descriptions::kAgentsName,
+     flag_descriptions::kAgentsDescription, kOsDesktop | kOsAndroid,
+     ENABLE_DISABLE_VALUE_TYPE_AND_VALUE(switches::kEnableFeatures,
+                                         kAgentsFeatures,
+                                         switches::kDisableFeatures,
+                                         kAgentsFeatures)},
+
+#if BUILDFLAG(IS_ANDROID)
+    {"android-account-profile-mapper",
+     flag_descriptions::kAndroidAccountProfileMapperName,
+     flag_descriptions::kAndroidAccountProfileMapperDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(switches::kAndroidAccountProfileMapper)},
+
+    {"support-restrict-signin-to-pattern-policy",
+     flag_descriptions::kSupportRestrictSigninToPatternPolicyName,
+     flag_descriptions::kSupportRestrictSigninToPatternPolicyDescription,
+     kOsAndroid,
+     FEATURE_VALUE_TYPE(switches::kSupportRestrictSigninToPatternPolicy)},
+#endif  // BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_CHROMEOS)
+    {"deprecate-quick-office", flag_descriptions::kDeprecateQuickOfficeName,
+     flag_descriptions::kDeprecateQuickOfficeDescription, kOsCrOS,
+     FEATURE_VALUE_TYPE(ash::features::kDeprecateQuickOffice)},
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_CHROMEOS)
+    {"cloud-upload-for-mgs", flag_descriptions::kCloudUploadForMgsName,
+     flag_descriptions::kCloudUploadForMgsDescription, kOsCrOS,
+     FEATURE_VALUE_TYPE(ash::features::kCloudUploadForMgs)},
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
+    {"rust-zlib-in-net", flag_descriptions::kRustZlibInNetName,
+     flag_descriptions::kRustZlibInNetDescription, kOsAll,
+     FEATURE_VALUE_TYPE(net::features::kRustZlibInNet)},
+
+    {"rust-zlib-in-websockets", flag_descriptions::kRustZlibInWebSocketsName,
+     flag_descriptions::kRustZlibInWebSocketsDescription, kOsAll,
+     FEATURE_VALUE_TYPE(net::features::kRustZlibInWebSockets)},
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+    {"dictation-on-device", flag_descriptions::kDictationOnDeviceName,
+     flag_descriptions::kDictationOnDeviceDescription,
+     kOsWin | kOsMac | kOsLinux, MULTI_VALUE_TYPE(kDictationOnDeviceChoices)},
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+    {"block-webgl", flag_descriptions::kBlockWebGLName,
+     flag_descriptions::kBlockWebGLDescription, kOsAll,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(features::kBlockWebGL,
+                                    kBlockWebGLVariations,
+                                    "BlockWebGL")},
+
+    {"contextual-cueing-v2-ucb-control-arm",
+     flag_descriptions::kContextualCueingV2UcbControlArmName,
+     flag_descriptions::kContextualCueingV2UcbControlArmDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(contextual_cueing::kContextualCueingV2UcbControlArm)},
+
+    {"page-content-sharing", flag_descriptions::kPageContentSharingName,
+     flag_descriptions::kPageContentSharingDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(page_content_sharing::features::kPageContentSharing)},
+
+#if BUILDFLAG(IS_ANDROID)
+    {"mobile-contextual-suggestions",
+     flag_descriptions::kMobileContextualSuggestionsName,
+     flag_descriptions::kMobileContextualSuggestionsDescription, kOsAndroid,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(omnibox::kMobileContextualSuggestions,
+                                    kMobileContextualSuggestionsVariations,
+                                    "MobileContextualSuggestions")},
+#endif  // BUILDFLAG(IS_ANDROID)
+
+    {"actor-task-viewer-debug", flag_descriptions::kActorTaskViewerDebugName,
+     flag_descriptions::kActorTaskViewerDebugDescription,
+     kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(actor::kActorTaskViewerDebugUI)},
+
+    {"ntp-ogb-server-side", flag_descriptions::kNtpOgbServerSideName,
+     flag_descriptions::kNtpOgbServerSideDescription, kOsDesktop | kOsAndroid,
+     FEATURE_VALUE_TYPE(ntp_features::kNtpOgbServerSide)},
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+    {"read-anything-translation",
+     flag_descriptions::kReadAnythingTranslationName,
+     flag_descriptions::kReadAnythingTranslationDescription, kOsDesktop,
+     FEATURE_VALUE_TYPE(features::kReadAnythingTranslation)},
+#endif
+
+    {"reject-non-leaf-ecdsa-p256-for-known-roots",
+     flag_descriptions::kRejectNonLeafEcdsaP256ForKnownRootsName,
+     flag_descriptions::kRejectNonLeafEcdsaP256ForKnownRootsDescription, kOsAll,
+     FEATURE_WITH_PARAMS_VALUE_TYPE(
+         net::features::kRejectNonLeafEcdsaP256ForKnownRoots,
+         kRejectNonLeafEcdsaP256ForKnownRootsVariations,
+         "RejectNonLeafEcdsaP256ForKnownRoots")},
+    {"autofill-enable-prioritize-cvc-save-over-vcn",
+     flag_descriptions::kAutofillEnablePrioritizeCvcSaveOverVcnName,
+     flag_descriptions::kAutofillEnablePrioritizeCvcSaveOverVcnDescription,
+     kOsAll,
+     FEATURE_VALUE_TYPE(
+         autofill::features::kAutofillEnablePrioritizeCvcSaveOverVcn)},
+
+#if BUILDFLAG(IS_ANDROID)
+    {"hung-renderer-dialog-android",
+     flag_descriptions::kHungRendererDialogAndroidName,
+     flag_descriptions::kHungRendererDialogAndroidDescription, kOsAndroid,
+     FEATURE_VALUE_TYPE(chrome::android::kHungRendererDialogAndroid)},
+#endif  // BUILDFLAG(IS_ANDROID)
 
     // Add new entries above this line.
     // NOTE: Adding a new flag requires adding a corresponding entry to enum
@@ -14200,12 +13987,6 @@ bool ShouldSkipConditionalFeatureEntry(const flags_ui::FlagsStorage* storage,
     return true;
   }
 
-  // Skip arc-enable-attestation if it is enabled by ash switch.
-  if (std::string_view(kArcEnableAttestationFlag) == entry.internal_name) {
-    return base::CommandLine::ForCurrentProcess()->HasSwitch(
-        ash::switches::kArcEnableAttestation);
-  }
-
   if (std::string_view(kArcEnableVirtioBlkForDataInternalName) ==
       entry.internal_name) {
     return !arc::IsArcVmEnabled();
@@ -14284,6 +14065,13 @@ bool ShouldSkipConditionalFeatureEntry(const flags_ui::FlagsStorage* storage,
            channel != version_info::Channel::CANARY &&
            channel != version_info::Channel::UNKNOWN;
   }
+
+  // Only show the WebUI Toolbar flag on Canary, Dev, and Unknown channels.
+  if (std::string_view(kWebUIToolbarFlag) == entry.internal_name) {
+    return channel != version_info::Channel::DEV &&
+           channel != version_info::Channel::CANARY &&
+           channel != version_info::Channel::UNKNOWN;
+  }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 #if BUILDFLAG(ENABLE_EXTENSIONS)
   // Only show extension AI data flag in non-stable channels.
@@ -14326,30 +14114,21 @@ bool ShouldSkipConditionalFeatureEntry(const flags_ui::FlagsStorage* storage,
            channel != version_info::Channel::UNKNOWN;
   }
 
+#if BUILDFLAG(IS_OZONE)
+  if (std::string_view(kEnableVulkanInternalName) == entry.internal_name &&
+      ui::OzonePlatform::IsInitialized() &&
+      !ui::OzonePlatform::GetInstance()
+           ->GetPlatformProperties()
+           .supports_vulkan_compositing) {
+    return true;
+  }
+#endif  // BUILDFLAG(IS_OZONE)
+
   if (flags::IsFlagExpired(storage, entry.internal_name)) {
     return true;
   }
 
   return false;
-}
-
-void ConvertFlagsToSwitches(flags_ui::FlagsStorage* flags_storage,
-                            base::CommandLine* command_line,
-                            flags_ui::SentinelsMode sentinels) {
-  if (command_line->HasSwitch(switches::kNoExperiments)) {
-    return;
-  }
-
-  FlagsStateSingleton::GetFlagsState()->ConvertFlagsToSwitches(
-      flags_storage, command_line, sentinels, switches::kEnableFeatures,
-      switches::kDisableFeatures);
-}
-
-std::vector<std::string> RegisterAllFeatureVariationParameters(
-    flags_ui::FlagsStorage* flags_storage,
-    base::FeatureList* feature_list) {
-  return FlagsStateSingleton::GetFlagsState()
-      ->RegisterAllFeatureVariationParameters(flags_storage, feature_list);
 }
 
 void GetFlagFeatureEntries(flags_ui::FlagsStorage* flags_storage,

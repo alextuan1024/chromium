@@ -67,6 +67,7 @@
 #include "third_party/blink/renderer/core/style/style_highlight_data.h"
 #include "third_party/blink/renderer/core/style/style_scrollbar_color.h"
 #include "third_party/blink/renderer/core/style/transform_origin.h"
+#include "third_party/blink/renderer/platform/fonts/font_data_lookup.h"
 #include "third_party/blink/renderer/platform/geometry/length.h"
 #include "third_party/blink/renderer/platform/geometry/length_box.h"
 #include "third_party/blink/renderer/platform/geometry/length_point.h"
@@ -135,6 +136,7 @@ class InternalForcedBackgroundColor;
 class InternalForcedBorderColor;
 class InternalForcedColor;
 class InternalForcedOutlineColor;
+class InternalForcedVisitedBackgroundColor;
 class InternalForcedVisitedColor;
 class InternalVisitedBackgroundColor;
 class InternalVisitedBorderBottomColor;
@@ -261,6 +263,7 @@ class ComputedStyle final : public ComputedStyleBase {
   friend class css_longhand::InternalForcedBorderColor;
   friend class css_longhand::InternalForcedColor;
   friend class css_longhand::InternalForcedOutlineColor;
+  friend class css_longhand::InternalForcedVisitedBackgroundColor;
   friend class css_longhand::InternalForcedVisitedColor;
   friend class css_longhand::InternalVisitedBackgroundColor;
   friend class css_longhand::InternalVisitedBorderBottomColor;
@@ -341,6 +344,13 @@ class ComputedStyle final : public ComputedStyleBase {
   // changes its text decoration.
   bool PrecomputedHoverChangesTextDecoration(
       const ComputedStyle& hover_style) const;
+
+  // If the precomputed :hover style changes the text decoration, builds and
+  // caches the decoration this box adds, with its precomputed :hover state,
+  // whose source is `element`, the element with this style. It's built when
+  // the style is resolved, as the element isn't known when the applied text
+  // decorations are built.
+  void CachePrecomputedHoverTextDecoration(Element& element) const;
 
  private:
   // TODO(sashab): Move these private members to the bottom of ComputedStyle.
@@ -670,8 +680,9 @@ class ComputedStyle final : public ComputedStyleBase {
       return true;
     }
     return OutlineWidth() == other.OutlineWidth() &&
-           ResolvedColor(OutlineColor()) ==
-               other.ResolvedColor(other.OutlineColor()) &&
+           OutlineColor().Resolve(GetCurrentColor(), UsedColorScheme()) ==
+               other.OutlineColor().Resolve(other.GetCurrentColor(),
+                                            other.UsedColorScheme()) &&
            OutlineStyle() == other.OutlineStyle() &&
            OutlineOffset() == other.OutlineOffset() &&
            OutlineStyleIsAuto() == other.OutlineStyleIsAuto();
@@ -969,8 +980,6 @@ class ComputedStyle final : public ComputedStyleBase {
   inline bool IndependentInheritedEqual(const ComputedStyle&) const;
   inline bool NonIndependentInheritedEqual(const ComputedStyle&) const;
   bool InheritedEqualIncludingInheritedVariables(const ComputedStyle&) const;
-  InheritedPropertyHash FirstDifferingInheritedProperty(
-      const ComputedStyle&) const;
 
   bool HasChildDependentFlags() const { return ChildHasExplicitInheritance(); }
 
@@ -1283,6 +1292,11 @@ class ComputedStyle final : public ComputedStyleBase {
   CORE_EXPORT LayoutUnit ComputedLineHeightAsFixed() const;
   LayoutUnit ComputedLineHeightAsFixed(const Font& font) const;
 
+  // Like ComputedLineHeightAsFixed(), but returns std::nullopt if font data is
+  // required to compute this value and is not already cached.
+  CORE_EXPORT std::optional<LayoutUnit> ComputedLineHeightAsFixedIfFontCached()
+      const;
+
   const Length& LogicalWidth() const {
     return IsHorizontalWritingMode() ? Width() : Height();
   }
@@ -1465,7 +1479,8 @@ class ComputedStyle final : public ComputedStyleBase {
         return true;
       }
       return width == other_width && style == other_style &&
-             ResolvedColor(color) == o.ResolvedColor(other_color);
+             color.Resolve(GetCurrentColor(), UsedColorScheme()) ==
+                 other_color.Resolve(o.GetCurrentColor(), o.UsedColorScheme());
     };
 
     return BorderSideVisuallyEqual(BorderTopColor(), o.BorderTopColor(),
@@ -2465,7 +2480,8 @@ class ComputedStyle final : public ComputedStyleBase {
   bool HasBackgroundRelatedColorReferencingCurrentColor() const {
     if (BackgroundColor().IsCurrentColor() ||
         InternalVisitedBackgroundColor().IsCurrentColor() ||
-        InternalForcedBackgroundColor().IsCurrentColor()) {
+        InternalForcedBackgroundColor().IsCurrentColor() ||
+        InternalForcedVisitedBackgroundColor().IsCurrentColor()) {
       return true;
     }
     if (!BoxShadow()) {
@@ -2625,7 +2641,7 @@ class ComputedStyle final : public ComputedStyleBase {
   // Returns true if the element is rendered in the top layer. That is the case
   // when the overlay property computes to 'auto', or when the element is a
   // ::backdrop pseudo.
-  bool IsRenderedInTopLayer(const Element& element) const;
+  CORE_EXPORT bool IsRenderedInTopLayer(const Element& element) const;
 
   static mojom::blink::ColorScheme UsedColorScheme(bool is_dark_color_scheme) {
     return is_dark_color_scheme ? mojom::blink::ColorScheme::kDark
@@ -2857,6 +2873,12 @@ class ComputedStyle final : public ComputedStyleBase {
   PointAndTangent CalculatePointAndTangentOnPath(const Path& path,
                                                  float zoom) const;
 
+  // Returns std::nullopt only if `lookup` is kCachedOnly and the font data
+  // needed for `line-height: normal` is not cached.
+  std::optional<LayoutUnit> ComputedLineHeightAsFixedInternal(
+      const Font& font,
+      FontDataLookup lookup) const;
+
   bool DiffNeedsReshape(const ComputedStyle& other, uint64_t field_diff) const;
   bool DiffNeedsFullLayoutAndPaintInvalidation(const ComputedStyle& other,
                                                uint64_t field_diff) const;
@@ -2898,14 +2920,6 @@ class ComputedStyle final : public ComputedStyleBase {
   blink::Color VisitedDependentContextPaint(
       const SVGPaint& context_paint,
       const SVGPaint& context_visited_paint) const;
-
-  // Helper for resolving a StyleColor which may contain currentColor or a
-  // system color keyword. This is intended for cases where a given property
-  // consists of a StyleColor plus additional information. For <color>
-  // properties, prefer VisitedDependentColor() or
-  // Longhand::ColorIncludingFallback() instead.
-  blink::Color ResolvedColor(const StyleColor& color,
-                             bool* is_current_color = nullptr) const;
 
   static bool ShadowListHasCurrentColor(const ShadowList*);
 

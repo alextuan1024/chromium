@@ -5,11 +5,20 @@
 #ifndef SERVICES_WEBNN_WEBNN_TEST_ENVIRONMENT_H_
 #define SERVICES_WEBNN_WEBNN_TEST_ENVIRONMENT_H_
 
+#include <memory>
+
 #include "base/functional/callback_helpers.h"
+#include "base/memory/weak_ptr.h"
 #include "base/test/task_environment.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/unique_receiver_set.h"
+#include "services/webnn/buildflags.h"
 #include "services/webnn/webnn_context_provider_impl.h"
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+#include "base/memory/scoped_refptr.h"
+#include "services/webnn/public/cpp/webgpu_context_properties.h"
+#endif
 
 #if BUILDFLAG(IS_APPLE)
 #include "mojo/public/cpp/bindings/receiver_set.h"
@@ -19,6 +28,17 @@
 #if BUILDFLAG(IS_WIN)
 #include "services/webnn/host/execution_provider_initializer.h"
 #endif
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+namespace base {
+class SingleThreadTaskRunner;
+}  // namespace base
+#endif
+
+namespace gpu {
+class Scheduler;
+class SyncPointManager;
+}  // namespace gpu
 
 namespace webnn {
 
@@ -98,7 +118,8 @@ class WebNNTestEnvironment {
 
   void BindWebNNContextProvider(
       mojo::PendingReceiver<mojom::WebNNContextProvider> pending_receiver,
-      bool is_incognito = false);
+      bool is_incognito = false,
+      bool are_third_party_cookies_blocked = false);
 
   // Flushes thread pool tasks and waits for all receivers bound via
   // BindWebNNContextProvider to disconnect. Call in test TearDown after
@@ -115,11 +136,23 @@ class WebNNTestEnvironment {
 
   FakeWebNNBrowserHostForTesting fake_webnn_browser_host_;
   std::unique_ptr<base::test::TaskEnvironment> task_environment_;
+  std::unique_ptr<gpu::SyncPointManager> sync_point_manager_;
+  std::unique_ptr<gpu::Scheduler> scheduler_;
   std::unique_ptr<WebNNContextProviderImpl> context_provider_;
   size_t pending_receiver_count_ = 0;
+  size_t initial_created_context_count_ = 0;
   size_t destroyed_context_count_ = 0;
-  base::RepeatingClosure destruction_callback_;
+  base::WeakPtrFactory<WebNNTestEnvironment> weak_factory_{this};
 };
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+// Creates a WebGPU context backed by a pooled native Dawn instance and an
+// in-process Dawn wire client/server pair, and invokes `callback` with the
+// resulting `WebGpuContextProperties`.
+void CreateTestWebGpuContext(
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+    WebGpuContextHelperOnceCallback callback);
+#endif
 
 }  // namespace test
 

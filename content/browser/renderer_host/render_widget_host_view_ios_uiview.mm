@@ -522,7 +522,8 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
 
 - (NSString*)selectedText {
   auto* selection = [self textSelection];
-  if (!selection || !selection->selected_text().length()) {
+  if (!selection || selection->is_masked() ||
+      !selection->selected_text().length()) {
     return nil;
   }
 
@@ -737,8 +738,7 @@ NSString* const kDoneAccessoryImageName = @"checkmark";
         (void (^)(BEKeyEntry* theEvent, BOOL wasHandled))completionHandler {
   CHECK(_view);
 
-  input::NativeWebKeyboardEvent nativeEvent(
-      (base::apple::OwnedBEKeyEntry(entry)));
+  input::NativeWebKeyboardEvent nativeEvent((ui::OwnedBEKeyEntry(entry)));
   if (entry.state != BEKeyPressState::BEKeyPressStateDown) {
     _currentKeyDownEvent.reset();
     _view->SendKeyEvent(nativeEvent);

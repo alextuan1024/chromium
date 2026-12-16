@@ -76,6 +76,9 @@ class ConvertToVariantFn : public ToolRequestVisitorFunctor {
   void Apply(const ExecuteJsToolRequest& tr) override {
     var_ = ToolRequestVariant(tr);
   }
+  void Apply(const GetPointerToolRequest& tr) override {
+    var_ = ToolRequestVariant(tr);
+  }
   void Apply(const GetScreenshotToolRequest& tr) override {
     var_ = ToolRequestVariant(tr);
   }
@@ -144,10 +147,16 @@ class ConvertToVariantFn : public ToolRequestVisitorFunctor {
   void Apply(const SwitchTabToolRequest& tr) override {
     var_ = ToolRequestVariant(tr);
   }
+  void Apply(const TemplateUrlSearchToolRequest& tr) override {
+    var_ = ToolRequestVariant(tr);
+  }
   void Apply(const TranslatePageToolRequest& tr) override {
     var_ = ToolRequestVariant(tr);
   }
   void Apply(const TypeToolRequest& tr) override {
+    var_ = ToolRequestVariant(tr);
+  }
+  void Apply(const UndoCloseTabToolRequest& tr) override {
     var_ = ToolRequestVariant(tr);
   }
   void Apply(const WaitToolRequest& tr) override {

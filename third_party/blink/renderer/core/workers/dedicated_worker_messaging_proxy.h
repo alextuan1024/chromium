@@ -5,6 +5,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_DEDICATED_WORKER_MESSAGING_PROXY_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_DEDICATED_WORKER_MESSAGING_PROXY_H_
 
+#include <cstdint>
 #include <memory>
 
 #include "base/functional/function_ref.h"
@@ -64,7 +65,8 @@ class CORE_EXPORT DedicatedWorkerMessagingProxy
       const KURL& script_url,
       const FetchClientSettingsObjectSnapshot& outside_settings_object,
       const v8_inspector::V8StackTraceId&,
-      const blink::DedicatedWorkerToken& token,
+      // The DevTools token that the browser process sent for the worker.
+      const DevToolsWorkerToken& devtools_worker_token,
       mojo::PendingRemote<mojom::blink::DedicatedWorkerHost>
           dedicated_worker_host,
       mojo::PendingRemote<mojom::blink::BackForwardCacheControllerHost>
@@ -92,7 +94,7 @@ class CORE_EXPORT DedicatedWorkerMessagingProxy
   void PostMessageToWorkerObject(BlinkTransferableMessage);
   void DispatchErrorEvent(const String& error_message,
                           const CrossThreadSourceLocation&,
-                          int exception_id,
+                          uint64_t exception_id,
                           SanitizeScriptErrors);
 
   // Freezes the WorkerThread. `is_in_back_forward_cache` is true only when the

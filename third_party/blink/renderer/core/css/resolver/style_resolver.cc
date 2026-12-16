@@ -40,6 +40,7 @@
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink.h"
 #include "third_party/blink/public/web/web_print_page_description.h"
 #include "third_party/blink/public/web/web_print_params.h"
+#include "third_party/blink/renderer/core/animation/color_property_functions.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_value_factory.h"
 #include "third_party/blink/renderer/core/animation/css/css_animation_data.h"
 #include "third_party/blink/renderer/core/animation/css/css_animations.h"
@@ -178,11 +179,13 @@ bool IsPseudoElementWithUAStyle(PseudoId pseudo_id) {
 }
 
 bool ShouldStoreOldStyle(const StyleRecalcContext& style_recalc_context,
-                         StyleResolverState& state) {
+                         StyleResolverState& state,
+                         const Element& element) {
   // Storing the old style is only relevant if we risk computing the style
   // more than once for the same element. This can happen if we are currently
-  // inside a size query container, resolving position-try-fallbacks, or when
-  // auto-size mode may trigger another style recalc.
+  // inside a size query container, resolving position-try-fallbacks, retrying
+  // display-lock containment validation, or when auto-size mode may trigger
+  // another style recalc.
   //
   // For anchored elements that generate pseudo-elements, we also need to store
   // the old style for animating pseudo-elements because style recalc for the
@@ -209,7 +212,12 @@ bool ShouldStoreOldStyle(const StyleRecalcContext& style_recalc_context,
             state.IsForPseudoElement()) &&
            (state.ParentStyle()->HasAnchorFunctions() ||
             state.ParentStyle()->PositionAnchor().IsName())) ||
-          state.StyleBuilder().GetPositionTryFallbacks() != nullptr) &&
+          state.StyleBuilder().GetPositionTryFallbacks() != nullptr ||
+          ((state.StyleBuilder().ContentVisibility() !=
+                EContentVisibility::kVisible ||
+            element.GetDisplayLockContext()) &&
+           RuntimeEnabledFeatures::
+               DisplayLockLayoutObjectEligibilityEnabled())) &&
          state.CanAffectAnimations();
 }
 
@@ -233,7 +241,7 @@ void SetAnimationUpdateIfNeeded(const StyleRecalcContext& style_recalc_context,
                                 StyleResolverState& state,
                                 Element& element) {
   if (auto* data = PostStyleUpdateScope::CurrentAnimationData()) {
-    if (ShouldStoreOldStyle(style_recalc_context, state)) {
+    if (ShouldStoreOldStyle(style_recalc_context, state, element)) {
       data->StoreOldStyleIfNeeded(element);
     }
   }
@@ -1571,6 +1579,9 @@ const ComputedStyle* StyleResolver::ResolveStyle(
     PropagateStyleBuilderFlags(state);
     style->AddCachedPseudoElementStyle(state.TakeStyle(),
                                        kPseudoIdPrecomputedHover, g_null_atom);
+    // The element is known here, but not when the applied text decorations
+    // are built.
+    style->CachePrecomputedHoverTextDecoration(*element);
   }
   return style;
 }
@@ -1927,6 +1938,38 @@ bool CanApplyStyleIncrementally(Element* element,
     }
   }
 
+  // Forced backgrounds depend on the text color. Reapply the cascade to
+  // restore the UA background when a system text color may be replaced.
+  // In forced colors mode, background colors may depend on the text color,
+  // so if we are in that mode, the style defined text color was a system color,
+  // and the new inline/presentation style includes a color property, we
+  // conservatively return false to force a full style recomputation. If the old
+  // color style was removed, that was handled above by the
+  // kIndependentStyleChange check. If the old color style was not a system
+  // color but the new one is, that will be handled by
+  // StyleAdjuster::AdjustComputedStyle().
+  //
+  // If this is ever found to be too impactful on performance, it could be
+  // further limited to only cases where the color property actually changed,
+  // but that would require additional complexity that is not currently expected
+  // to be needed.
+  if (element->GetComputedStyle()->InForcedColorsMode() &&
+      element->GetComputedStyle()->ForcedColorAdjust() ==
+          EForcedColorAdjust::kAuto &&
+      ColorPropertyFunctions::GetUnvisitedColor(GetCSSPropertyColor(),
+                                                *element->GetComputedStyle())
+          .value()
+          .IsSystemColor()) {
+    const CSSPropertyValueSet* inline_style = element->InlineStyle();
+    const CSSPropertyValueSet* presentation_style =
+        svg_element ? element->PresentationAttributeStyle() : nullptr;
+    if ((inline_style && inline_style->HasProperty(CSSPropertyID::kColor)) ||
+        (presentation_style &&
+         presentation_style->HasProperty(CSSPropertyID::kColor))) {
+      return false;
+    }
+  }
+
   return CanReapplyPropertySet(element->InlineStyle(),
                                /*incremental_properties_only=*/false,
                                /*is_svg=*/svg_element != nullptr);
@@ -2008,23 +2051,10 @@ void StyleResolver::ApplyBaseStyleNoCache(
     }
   }
 
-  // For performance avoid stack initialization on this large object.
-  STACK_UNINITIALIZED ElementRuleCollector collector(
-      state.ElementContext(), style_recalc_context, selector_filter_,
-      cascade.MutableMatchResult(), state.InsideLink());
-
-  if (element->IsPseudoElement()) {
-    GetDocument().GetStyleEngine().EnsureUAStyleForPseudoElement(
-        element->GetPseudoIdForStyling());
-  } else if (style_request.IsPseudoStyleRequest()) {
-    collector.SetPseudoElementStyleRequest(style_request);
-    GetDocument().GetStyleEngine().EnsureUAStyleForPseudoElement(
-        style_request.pseudo_id);
-  }
-
   if (!state.ParentStyle()) {
     // We have no parent so use the initial style as the parent. Note that we
-    // need to do this before MPC lookup, so that the parent comparison (to
+    // need to do this before ElementRuleCollector (which evaluates
+    // state.InsideLink()) and MPC lookup, so that the parent comparison (to
     // determine if we have a hit on inherited properties) is correctly
     // determined.
     state.SetParentStyle(InitialStyleForElement());
@@ -2040,6 +2070,20 @@ void StyleResolver::ApplyBaseStyleNoCache(
               IsA<HTMLSlotElement>(element->parentNode())) &&
              !LayoutTreeBuilderTraversal::ParentElement(*element));
     }
+  }
+
+  // For performance avoid stack initialization on this large object.
+  STACK_UNINITIALIZED ElementRuleCollector collector(
+      state.ElementContext(), style_recalc_context, selector_filter_,
+      cascade.MutableMatchResult(), state.InsideLink());
+
+  if (element->IsPseudoElement()) {
+    GetDocument().GetStyleEngine().EnsureUAStyleForPseudoElement(
+        element->GetPseudoIdForStyling());
+  } else if (style_request.IsPseudoStyleRequest()) {
+    collector.SetPseudoElementStyleRequest(style_request);
+    GetDocument().GetStyleEngine().EnsureUAStyleForPseudoElement(
+        style_request.pseudo_id);
   }
 
   if (style_request.rules_to_include == StyleRequest::kUAOnly) {
@@ -2373,7 +2417,7 @@ CompositorKeyframeValue* StyleResolver::CreateCompositorKeyframeValueSnapshot(
     cascade.MutableMatchResult().AddMatchedProperties(
         set, /*mixin_parameter_bindings=*/nullptr,
         {.origin = CascadeOrigin::kAuthor});
-    cascade.Apply();
+    cascade.Apply(element.GetCascadeFilter());
   }
   const ComputedStyle* style = state.TakeStyle();
   return CompositorKeyframeValueFactory::Create(property, *style, offset);
@@ -2648,6 +2692,10 @@ ComputedStyleBuilder StyleResolver::InitialStyleBuilderForElement() const {
   builder.SetZoom(InitialZoom());
   builder.SetEffectiveZoom(InitialZoom());
   builder.SetInForcedColorsMode(GetDocument().InForcedColorsMode());
+  if (GetDocument().GetFrame() &&
+      GetDocument().GetFrame()->IsInCanvasSubtree()) {
+    builder.SetIsInCanvasSubtree(true);
+  }
   builder.SetTapHighlightColor(
       ComputedStyleInitialValues::InitialTapHighlightColor());
 
@@ -2906,6 +2954,27 @@ bool StyleResolver::ApplyAnimatedStyle(
     }
     filter = filter.Add(CSSProperty::kNotAnimation);
 
+    const auto animates_color = [&state](const ActiveInterpolationsMap& map) {
+      return map.Contains(PropertyHandle(GetCSSPropertyColor())) ||
+             (state.StyleBuilder().HasVariableReference() &&
+              std::ranges::any_of(map, [](const auto& entry) {
+                return entry.key.IsCSSCustomProperty();
+              }));
+    };
+    if (state.StyleBuilder().InForcedColorsMode() &&
+        state.StyleBuilder().ForcedColorAdjust() == EForcedColorAdjust::kAuto &&
+        (state.StyleBuilder().Color().IsSystemColor() ||
+         state.StyleBuilder().InternalVisitedColor().IsSystemColor()) &&
+        (animates_color(animations) || animates_color(transitions))) {
+      // Animating color, including through a custom property, can invalidate
+      // the paired backgrounds. Restore UA defaults before recascading.
+      state.StyleBuilder().SetInternalForcedBackgroundColor(
+          ComputedStyleInitialValues::InitialInternalForcedBackgroundColor());
+      state.StyleBuilder().SetInternalForcedVisitedBackgroundColor(
+          ComputedStyleInitialValues::
+              InitialInternalForcedVisitedBackgroundColor());
+    }
+
     cascade.Apply(filter);
 
     // Start loading resources used by animations.
@@ -3053,6 +3122,9 @@ StyleResolver::CacheSuccess StyleResolver::ApplyMatchedCache(
   inherited_hash ^= state.ParentStyle()->HashInheritedBitFields();
   inherited_hash ^=
       state.ParentStyle()->IndependentInheritedAnimatedSources().GetHash();
+  inherited_hash ^= state.ParentStyle()->InheritedAnimatedSources().GetHash();
+  inherited_hash ^=
+      state.ParentStyle()->NonInheritedAnimatedSources().GetHash();
   inherited_hash ^= HashFloat(
       state.ParentStyle()->GetFont()->GetFontDescription().ComputedSize());
   // Used by the StyleAdjuster.
@@ -3071,29 +3143,28 @@ StyleResolver::CacheSuccess StyleResolver::ApplyMatchedCache(
     can_use_cache = false;
   }
 
-  element_type_for_style_adjuster = StyleAdjuster::GetElementTypeCacheKey(
-      *state.LayoutParentStyle(), element);
+  element_type_for_style_adjuster =
+      StyleAdjuster::GetElementTypeCacheKey(state);
 
   PseudoId style_type = FindStyleType(element, style_request);
-  const CachedMatchedProperties::Entry* cached_matched_properties =
+  MatchedPropertiesCache::FindResult find_result =
       can_use_cache
           ? matched_properties_cache_.Find(key, element_type_for_style_adjuster,
                                            style_type, state)
-          : nullptr;
+          : MatchedPropertiesCache::FindResult{};
 
-  if (cached_matched_properties) {
+  if (find_result) {
     INCREMENT_STYLE_STATS_COUNTER(GetDocument().GetStyleEngine(),
                                   matched_property_cache_hit, 1);
 
-    const ComputedStyle* style_to_clone =
-        cached_matched_properties->computed_style.Get();
+    const ComputedStyle* style_to_clone = find_result.computed_style;
 
     InitStyle(element, style_request, *style_to_clone, style_to_clone,
               style_to_clone, state);
 
     ComputedStyleBuilder& builder = state.StyleBuilder();
 
-    if (cached_matched_properties->computed_style->CanAffectAnimations()) {
+    if (style_to_clone->CanAffectAnimations()) {
       // Need to set this flag from the cached ComputedStyle to make
       // ShouldStoreOldStyle() correctly return true. We do not collect matching
       // rules when the cache is hit, and the flag is set as part of that
@@ -3163,7 +3234,7 @@ StyleResolver::CacheSuccess StyleResolver::ApplyMatchedCache(
     }
   }
 
-  return CacheSuccess(key, cached_matched_properties);
+  return CacheSuccess(key, find_result);
 }
 
 void StyleResolver::MaybeAddToMatchedPropertiesCache(
@@ -3233,6 +3304,22 @@ bool StyleResolver::CanReuseBaseComputedStyle(const StyleResolverState& state) {
     return false;
   }
 
+  // High-priority properties (such as color-scheme, accent-color, math-depth,
+  // appearance, etc.) are applied early in the cascade because other properties
+  // can depend on them, so animating them can make the cached base style stale.
+  if (CSSAnimations::IsAnimatingHighPriorityProperties(element_animations)) {
+    return false;
+  }
+
+  // When accent-color depends on currentcolor, AccentColor/AccentColorText
+  // keywords resolve against the element's color at computed-value time.
+  if (RuntimeEnabledFeatures::CSSAccentColorKeywordEnabled() &&
+      !base_style->AccentColor().IsAutoColor() &&
+      base_style->AccentColor().DependsOnCurrentColor() &&
+      CSSAnimations::IsAnimatingColorProperty(element_animations)) {
+    return false;
+  }
+
   // Normally, we apply all active animation effects on top of the style created
   // by regular CSS declarations. However, !important declarations have a
   // higher priority than animation effects [1]. If we're currently animating
@@ -3266,6 +3353,26 @@ bool StyleResolver::CanReuseBaseComputedStyle(const StyleResolverState& state) {
     if (CSSAnimations::IsAnimatingDisplayProperty(element_animations)) {
       return false;
     }
+  }
+
+  // If we are in forced color mode and the foreground color is a system color
+  // keyword that is being animated, it also impacts the background color
+  // chosen, so we cannot reuse the base computed style.
+  if (base_style->InForcedColorsMode() &&
+      base_style->ForcedColorAdjust() == EForcedColorAdjust::kAuto &&
+      (ColorPropertyFunctions::GetUnvisitedColor(GetCSSPropertyColor(),
+                                                 *base_style)
+           .value()
+           .IsSystemColor() ||
+       ColorPropertyFunctions::GetVisitedColor(GetCSSPropertyColor(),
+                                               *base_style)
+           .value()
+           .IsSystemColor()) &&
+      element_animations->GetEffectStack().AffectsProperties(
+          [](const PropertyHandle& property) {
+            return property == PropertyHandle(GetCSSPropertyColor());
+          })) {
+    return false;
   }
 
   return true;
@@ -3460,6 +3567,8 @@ const ComputedStyle* StyleResolver::BeforeChangeStyleForTransitionUpdate(
   // TODO(crbug.com/1098937): Include active CSS animations in a separate
   // interpolations map and add each map at the appropriate CascadeOrigin.
   ApplyInterpolations(state, cascade, transition_interpolations);
+  StyleAdjuster::AdjustComputedStyle(
+      state, element.IsPseudoElement() ? nullptr : &element);
   return state.TakeStyle();
 }
 
@@ -3626,19 +3735,20 @@ bool StyleResolver::IsForcedColorsModeEnabled() const {
   return GetDocument().InForcedColorsMode();
 }
 
-// Expand inherited visited properties at visited-link boundaries.
+// Expand inherited visited properties at link boundaries.
 //
 // This expansion normally happens cascade-time (see ExpandCascade),
-// but for performance reasons we only do this when we're inside
-// a visited link. This causes problems when inheriting colors (or
-// other affected properties) into a visited link, since (once inside
-// that visited link), we'll start using the visited color field
-// for rendering, which wasn't expanded higher up in the ancestor chain.
+// but for performance reasons we only do this when we're inside a link.
+// This causes problems when inheriting colors (or other affected properties)
+// into a link, since the visited color fields weren't expanded higher up in
+// the ancestor chain. We must expand for both visited and unvisited links so
+// that computed visited slots do not depend on :visited state (e.g. for CSS
+// transition equality).
 void StyleResolver::ExpandInheritedVisitedProperties(
     StyleResolverState& state) {
   if (state.ParentStyle() &&
       state.ParentStyle()->InsideLink() == EInsideLink::kNotInsideLink &&
-      state.InsideLink() == EInsideLink::kInsideVisitedLink) {
+      state.InsideLink() != EInsideLink::kNotInsideLink) {
     state.StyleBuilder().SetInternalVisitedColor(state.StyleBuilder().Color());
     state.StyleBuilder().SetInternalVisitedCaretColor(
         state.StyleBuilder().CaretColor());
@@ -4057,6 +4167,7 @@ const ComputedStyle& StyleResolver::StyleForInitialLetterText(
   builder.SetVerticalAlign(EVerticalAlign::kBaseline);
   builder.SetBaseTextDecorationData(
       initial_letter_box_style.AppliedTextDecorationData());
+  builder.SetStyleType(initial_letter_box_style.StyleType());
   return *builder.TakeStyle();
 }
 

@@ -4,11 +4,13 @@
 
 #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
 
+#include <memory>
 #include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "base/auto_reset.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/task/single_thread_task_runner.h"
@@ -20,6 +22,7 @@
 #include "chrome/browser/ui/animation/browser_animation_controller.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/tabs/features.h"
+#include "chrome/browser/ui/tabs/tab_freezing_vote_controller.h"
 #include "chrome/browser/ui/tabs/tab_group_data.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_menu_model.h"
@@ -40,7 +43,7 @@
 #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
-#include "chrome/browser/ui/views/test/vertical_tabs_browser_test_mixin.h"
+#include "chrome/browser/ui/views/test/tab_strip_browser_test_mixin.h"
 #include "chrome/browser/ui/views/toolbar/app_menu.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
@@ -70,7 +73,6 @@
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
 #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
 #include "chrome/browser/ui/views/toolbar/reload_button.h"
-#include "components/tabs/public/tab_collection_types.h"
 #include "content/public/common/content_features.h"
 #include "ui/events/test/event_generator.h"
 #endif
@@ -78,27 +80,15 @@
 namespace {
 
 class TabStripCollectionControllerBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
+  }
   TabStripOrientation orientation() const { return GetParam(); }
   bool is_horizontal() const {
     return orientation() == TabStripOrientation::kHorizontal;
-  }
-
-  void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
-  }
-
-  const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
-      override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
-    enabled.push_back({tabs::kTabStripUnification, {}});
-    return enabled;
   }
 };
 
@@ -109,15 +99,13 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
       unpinned_collection_node()->children()[0].get();
   ASSERT_TRUE(first_tab_node);
 
-  const tabs::TabInterface* tab =
-      std::get<tabs::ConstDanglingUntriagedTabInterface>(
-          first_tab_node->GetNodeData());
+  const tabs::TabInterface* tab = first_tab_node->GetTabInterface();
   std::optional<int> tab_index =
       browser()->GetTabStripModel()->GetIndexOfTab(tab);
   ASSERT_TRUE(tab_index.has_value());
 
   TabContextMenuController context_menu_controller(
-      tab->GetHandle(), vertical_tab_strip_controller());
+      tab->GetHandle(), tab_strip_collection_controller());
 
   auto model = std::make_unique<TabMenuModel>(
       &context_menu_controller, TabMenuModelDelegate::From(browser()),
@@ -153,18 +141,18 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindLambdaForTesting([this]() {
         if (TabContextMenuController* menu_controller =
-                vertical_tab_strip_controller()
+                tab_strip_collection_controller()
                     ->GetTabContextMenuController()) {
           menu_controller->CloseMenu();
         }
       }));
 
-  vertical_tab_strip_controller()->ShowTabContextMenu(
+  tab_strip_collection_controller()->ShowTabContextMenu(
       first_tab_node, first_tab_node->view()->GetBoundsInScreen().CenterPoint(),
       ui::mojom::MenuSourceType::kMouse);
 
   if (TabContextMenuController* menu_controller =
-          vertical_tab_strip_controller()->GetTabContextMenuController()) {
+          tab_strip_collection_controller()->GetTabContextMenuController()) {
     menu_controller->CloseMenu();
   }
   base::RunLoop().RunUntilIdle();
@@ -178,34 +166,34 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   // Create two tabs and add them to a group.
   AppendTab();
   AppendTab();
-  tab_groups::TabGroupId group_id =
-      browser()->GetTabStripModel()->AddToNewGroup({0, 1});
-  TabGroup* group =
-      browser()->GetTabStripModel()->group_model()->GetTabGroup(group_id);
+  TabStripModel* model = browser()->GetTabStripModel();
+  tab_groups::TabGroupId group_id = model->AddToNewGroup({0, 1});
+  TabGroup* group = model->group_model()->GetTabGroup(group_id);
 
-  TabCollectionNode* group_node =
-      unpinned_collection_node()->GetChildNodeOfType(
-          TabCollectionNode::Type::GROUP);
-  TabView* tab_view0 =
-      views::AsViewClass<TabView>(group_node->children()[0].get()->view());
-  TabView* tab_view1 =
-      views::AsViewClass<TabView>(group_node->children()[1].get()->view());
+  const tabs::TabFreezingVoteController* tab0_freezing =
+      tabs::TabFreezingVoteController::From(model->GetTabAtIndex(0));
+  const tabs::TabFreezingVoteController* tab1_freezing =
+      tabs::TabFreezingVoteController::From(model->GetTabAtIndex(1));
 
   // Collapse the group.
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       group, ToggleTabGroupCollapsedStateOrigin::kMouse);
 
   // Verify freezing votes.
-  EXPECT_TRUE(tab_view0->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_TRUE(tab_view1->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(
+      tab0_freezing->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(
+      tab1_freezing->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
 
   // Expand the group.
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       group, ToggleTabGroupCollapsedStateOrigin::kMouse);
 
   // Verify freezing votes are released.
-  EXPECT_FALSE(tab_view0->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_FALSE(tab_view1->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(
+      tab0_freezing->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(
+      tab1_freezing->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
 }
 
 IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
@@ -222,12 +210,12 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   ASSERT_NE(group, nullptr);
 
   model->ActivateTabAt(0);
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       group, ToggleTabGroupCollapsedStateOrigin::kMouse);
-  ASSERT_TRUE(vertical_tab_strip_controller()->IsGroupCollapsed(group_id));
+  ASSERT_TRUE(tab_strip_collection_controller()->IsGroupCollapsed(group_id));
 
-  vertical_tab_strip_controller()->ExtendSelectionTo(model->GetTabAtIndex(3));
-  EXPECT_FALSE(vertical_tab_strip_controller()->IsGroupCollapsed(group_id));
+  tab_strip_collection_controller()->ExtendSelectionTo(model->GetTabAtIndex(3));
+  EXPECT_FALSE(tab_strip_collection_controller()->IsGroupCollapsed(group_id));
   EXPECT_EQ(0, user_action_tester.GetActionCount(
                    "TabGroups_TabGroupHeader_Expanded"));
 }
@@ -246,13 +234,13 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   ASSERT_NE(group, nullptr);
 
   model->ActivateTabAt(0);
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       group, ToggleTabGroupCollapsedStateOrigin::kMouse);
-  ASSERT_TRUE(vertical_tab_strip_controller()->IsGroupCollapsed(group_id));
+  ASSERT_TRUE(tab_strip_collection_controller()->IsGroupCollapsed(group_id));
 
-  vertical_tab_strip_controller()->AddSelectionFromAnchorTo(
+  tab_strip_collection_controller()->AddSelectionFromAnchorTo(
       model->GetTabAtIndex(3));
-  EXPECT_FALSE(vertical_tab_strip_controller()->IsGroupCollapsed(group_id));
+  EXPECT_FALSE(tab_strip_collection_controller()->IsGroupCollapsed(group_id));
   EXPECT_EQ(0, user_action_tester.GetActionCount(
                    "TabGroups_TabGroupHeader_Expanded"));
 }
@@ -268,7 +256,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest, ShiftTabNext) {
   EXPECT_EQ(0, model->GetIndexOfTab(tab_to_move));
 
   // Shift the tab next (0 -> 1).
-  vertical_tab_strip_controller()->ShiftTabNext(tab_to_move);
+  tab_strip_collection_controller()->ShiftTabNext(tab_to_move);
 
   // Verify Tab is at Index 1.
   EXPECT_EQ(1, model->GetIndexOfTab(tab_to_move));
@@ -286,7 +274,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   EXPECT_EQ(1, model->GetIndexOfTab(tab_to_move));
 
   // Shift the tab previous (1 -> 0).
-  vertical_tab_strip_controller()->ShiftTabPrevious(tab_to_move);
+  tab_strip_collection_controller()->ShiftTabPrevious(tab_to_move);
 
   // Verify Tab is at Index 0.
   EXPECT_EQ(0, model->GetIndexOfTab(tab_to_move));
@@ -343,47 +331,37 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
 
 #endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC)
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabStripCollectionControllerBrowserTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabStripCollectionControllerBrowserTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 class TabGroupHoverCardTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
   TabGroupHoverCardTest() {
     TabHoverCardController::set_disable_animations_for_testing(true);
   }
+  ~TabGroupHoverCardTest() override {
+    TabHoverCardController::set_disable_animations_for_testing(false);
+  }
 
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
+  }
   TabStripOrientation orientation() const { return GetParam(); }
   bool is_horizontal() const {
     return orientation() == TabStripOrientation::kHorizontal;
   }
 
-  void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
-  }
-
-  const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
-      override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
-    enabled.push_back({tabs::kTabStripUnification, {}});
-    return enabled;
-  }
+ private:
+  // Disable layout animations so setup tab/group mutations settle synchronously
+  // instead of holding the layout-animation hover card hide lock.
+  std::unique_ptr<base::AutoReset<gfx::Animation::RichAnimationRenderMode>>
+      animation_mode_reset_ = gfx::AnimationTestApi::SetRichAnimationRenderMode(
+          gfx::Animation::RichAnimationRenderMode::FORCE_DISABLED);
 };
 
 IN_PROC_BROWSER_TEST_P(TabGroupHoverCardTest, TabGroupHeaderHoverCardUnnamed) {
@@ -551,19 +529,11 @@ IN_PROC_BROWSER_TEST_P(TabGroupHoverCardTest,
   EXPECT_TRUE(hover_card_controller()->IsHoverCardVisible());
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabGroupHoverCardTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabGroupHoverCardTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
                        MoveTabFirstAndLastUnpinned) {
@@ -577,14 +547,14 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   auto* tab1 = tab_model->GetTabAtIndex(1);
   auto* tab2 = tab_model->GetTabAtIndex(2);
 
-  vertical_tab_strip_controller()->MoveTabLast(tab0);
+  tab_strip_collection_controller()->MoveTabLast(tab0);
 
   // Verify the order of the tabs after tab0 is moved to the end.
   EXPECT_EQ(tab_model->GetTabAtIndex(2), tab0);
   EXPECT_EQ(tab_model->GetTabAtIndex(0), tab1);
   EXPECT_EQ(tab_model->GetTabAtIndex(1), tab2);
 
-  vertical_tab_strip_controller()->MoveTabFirst(tab0);
+  tab_strip_collection_controller()->MoveTabFirst(tab0);
 
   // Verify the order of the tabs after tab0 is moved to the front.
   EXPECT_EQ(tab_model->GetTabAtIndex(0), tab0);
@@ -611,7 +581,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   auto* tab1 = tab_model->GetTabAtIndex(1);
   auto* tab2 = tab_model->GetTabAtIndex(2);
 
-  vertical_tab_strip_controller()->MoveTabLast(tab0);
+  tab_strip_collection_controller()->MoveTabLast(tab0);
 
   // Verify the order of the tabs after tab0 is moved to the end of the
   // pinned tabs.
@@ -619,7 +589,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   EXPECT_EQ(tab_model->GetTabAtIndex(0), tab1);
   EXPECT_EQ(tab_model->GetTabAtIndex(2), tab2);
 
-  vertical_tab_strip_controller()->MoveTabFirst(tab0);
+  tab_strip_collection_controller()->MoveTabFirst(tab0);
 
   // Verify the order of the tabs after tab0 is moved to the front of the
   // pinned tabs.
@@ -644,7 +614,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   EXPECT_FALSE(tab1->GetGroup().has_value());
 
   // Shift tab 1 next.
-  vertical_tab_strip_controller()->ShiftTabNext(tab1);
+  tab_strip_collection_controller()->ShiftTabNext(tab1);
 
   // Verify that tab 1 is now in the group.
   EXPECT_EQ(group_id, tab1->GetGroup());
@@ -665,7 +635,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   EXPECT_EQ(group_id, tab0->GetGroup());
 
   // Shift tab 0 next.
-  vertical_tab_strip_controller()->ShiftTabNext(tab0);
+  tab_strip_collection_controller()->ShiftTabNext(tab0);
 
   // Verify that tab 0 is no longer in the group.
   EXPECT_FALSE(tab0->GetGroup().has_value());
@@ -685,7 +655,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   TabGroup* group = tab_model->group_model()->GetTabGroup(group_id);
 
   // Collapse the group.
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       group, ToggleTabGroupCollapsedStateOrigin::kMouse);
 
   auto* tab0 = tab_model->GetTabAtIndex(0);
@@ -694,7 +664,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
   auto* tab3 = tab_model->GetTabAtIndex(3);
 
   // Shift Tab 0 next.
-  vertical_tab_strip_controller()->ShiftTabNext(tab0);
+  tab_strip_collection_controller()->ShiftTabNext(tab0);
 
   // Verify the order.
   EXPECT_EQ(tab_model->GetTabAtIndex(0), tab1);
@@ -704,7 +674,7 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
 
   // Verify that tab 0 is not in any group and the group remains collapsed.
   EXPECT_FALSE(tab0->GetGroup().has_value());
-  EXPECT_TRUE(vertical_tab_strip_controller()->IsGroupCollapsed(group_id));
+  EXPECT_TRUE(tab_strip_collection_controller()->IsGroupCollapsed(group_id));
 }
 
 // On macOS, accessibility announcements are dispatched directly through native
@@ -767,27 +737,22 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerBrowserTest,
 #endif  // !BUILDFLAG(IS_MAC)
 
 class TabStripControllerFocusingVisibilityBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
+  }
   TabStripOrientation orientation() const { return GetParam(); }
   bool is_horizontal() const {
     return orientation() == TabStripOrientation::kHorizontal;
   }
 
-  void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
-  }
-
   const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
       override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
+    auto enabled =
+        TabStripBrowserTestMixin<InProcessBrowserTest>::GetEnabledFeatures();
     enabled.push_back({features::kTabGroupsFocusing, {}});
-    enabled.push_back({tabs::kTabStripUnification, {}});
     return enabled;
   }
 
@@ -872,19 +837,11 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusingVisibilityBrowserTest,
   model->EnterFocusMode(group_id);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabStripControllerFocusingVisibilityBrowserTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabStripControllerFocusingVisibilityBrowserTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 // Exercises the controller's focus transition state with rich animations
 // enabled: it starts `FocusModeAnimations::kFocusMode` on focus changes,
@@ -892,15 +849,18 @@ INSTANTIATE_TEST_SUITE_P(
 // animations for the duration, and keeps an ephemeral group in the model
 // while its exit animates.
 class TabStripControllerFocusTransitionBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest> {
+    : public TabStripBrowserTestMixin<InProcessBrowserTest> {
  public:
+  TabStripOrientation GetInitialOrientation() const override {
+    return TabStripOrientation::kVertical;
+  }
+
   const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
       override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
+    auto enabled =
+        TabStripBrowserTestMixin<InProcessBrowserTest>::GetEnabledFeatures();
     enabled.push_back({features::kTabGroupsFocusing, {}});
     enabled.push_back({features::kNonGroupFocus, {}});
-    enabled.push_back({tabs::kTabStripUnification, {}});
     return enabled;
   }
 
@@ -990,7 +950,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   model->ActivateTabAt(0);
   RunScheduledLayouts();
   TabStripCollectionController* const controller =
-      vertical_tab_strip_controller();
+      tab_strip_collection_controller();
   ASSERT_FALSE(controller->GetFocusTransition().has_value());
 
   EnableRichAnimations();
@@ -1052,7 +1012,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   model->EnterFocusMode(group_a);
   RunScheduledLayouts();
   TabStripCollectionController* const controller =
-      vertical_tab_strip_controller();
+      tab_strip_collection_controller();
 
   EnableRichAnimations();
   model->EnterFocusMode(group_b);
@@ -1078,7 +1038,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   model->ActivateTabAt(0);
   RunScheduledLayouts();
   TabStripCollectionController* const controller =
-      vertical_tab_strip_controller();
+      tab_strip_collection_controller();
 
   EnableRichAnimations();
   model->EnterFocusMode(group_id);
@@ -1107,7 +1067,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   model->ActivateTabAt(0);
   RunScheduledLayouts();
   TabStripCollectionController* const controller =
-      vertical_tab_strip_controller();
+      tab_strip_collection_controller();
 
   EnableRichAnimations();
   model->EnterFocusMode(group_id);
@@ -1135,13 +1095,14 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   RunScheduledLayouts();
   EXPECT_TRUE(IsFocusMotionAnimating());
   ASSERT_TRUE(
-      vertical_tab_strip_controller()->GetFocusTransition().has_value());
-  EXPECT_EQ(vertical_tab_strip_controller()->GetFocusTransition()->target_group,
-            group_id);
+      tab_strip_collection_controller()->GetFocusTransition().has_value());
+  EXPECT_EQ(
+      tab_strip_collection_controller()->GetFocusTransition()->target_group,
+      group_id);
 
   FinishFocusMotion();
   EXPECT_FALSE(
-      vertical_tab_strip_controller()->GetFocusTransition().has_value());
+      tab_strip_collection_controller()->GetFocusTransition().has_value());
   EXPECT_EQ(model->GetFocusedGroup(), group_id);
 }
 
@@ -1164,9 +1125,10 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   EXPECT_TRUE(model->group_model()->ContainsTabGroup(group_id));
   EXPECT_FALSE(model->GetFocusedGroup().has_value());
   ASSERT_TRUE(
-      vertical_tab_strip_controller()->GetFocusTransition().has_value());
-  EXPECT_EQ(vertical_tab_strip_controller()->GetFocusTransition()->target_group,
-            group_id);
+      tab_strip_collection_controller()->GetFocusTransition().has_value());
+  EXPECT_EQ(
+      tab_strip_collection_controller()->GetFocusTransition()->target_group,
+      group_id);
 
   AdvanceFocusMotion(base::Milliseconds(125));
   EXPECT_TRUE(IsFocusMotionAnimating());
@@ -1176,7 +1138,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   EXPECT_FALSE(model->group_model()->ContainsTabGroup(group_id));
   EXPECT_FALSE(IsAnyTabLayoutAnimating());
   EXPECT_FALSE(
-      vertical_tab_strip_controller()->GetFocusTransition().has_value());
+      tab_strip_collection_controller()->GetFocusTransition().has_value());
 }
 
 // Without rich animations the controller snaps the motion to its resting
@@ -1188,7 +1150,7 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
   AppendTab();
   TabStripModel* const model = browser()->GetTabStripModel();
   TabStripCollectionController* const controller =
-      vertical_tab_strip_controller();
+      tab_strip_collection_controller();
 
   const tab_groups::TabGroupId group_id = model->EnterFocusMode({1, 2});
   EXPECT_FALSE(IsFocusMotionAnimating());
@@ -1207,27 +1169,22 @@ IN_PROC_BROWSER_TEST_F(TabStripControllerFocusTransitionBrowserTest,
 // the browser widget's real compositor, so histograms are emitted exactly when
 // a motion runs to completion.
 class TabStripControllerFocusAnimationMetricsBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
+  }
   TabStripOrientation orientation() const { return GetParam(); }
   bool is_horizontal() const {
     return orientation() == TabStripOrientation::kHorizontal;
   }
 
-  void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
-  }
-
   const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
       override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
+    auto enabled =
+        TabStripBrowserTestMixin<InProcessBrowserTest>::GetEnabledFeatures();
     enabled.push_back({features::kTabGroupsFocusing, {}});
-    enabled.push_back({tabs::kTabStripUnification, {}});
     return enabled;
   }
 
@@ -1444,53 +1401,37 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusAnimationMetricsBrowserTest,
   ExpectNothingRecordedForOtherOrientation();
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabStripControllerFocusAnimationMetricsBrowserTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabStripControllerFocusAnimationMetricsBrowserTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 class TabStripControllerFocusFreezingBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
+  }
   TabStripOrientation orientation() const { return GetParam(); }
   bool is_horizontal() const {
     return orientation() == TabStripOrientation::kHorizontal;
   }
 
-  void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
-  }
-
   const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
       override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
+    auto enabled =
+        TabStripBrowserTestMixin<InProcessBrowserTest>::GetEnabledFeatures();
     enabled.push_back({features::kTabGroupsFocusing, {}});
-    enabled.push_back({tabs::kTabStripUnification, {}});
     return enabled;
   }
 
-  TabView* GetTabViewAt(int model_index) {
-    BrowserView* browser_view =
-        BrowserView::GetBrowserViewForBrowser(browser());
+  const tabs::TabFreezingVoteController* GetFreezingControllerAt(
+      int model_index) {
     tabs::TabInterface* tab =
         browser()->GetTabStripModel()->GetTabAtIndex(model_index);
-    views::View* const view =
-        browser_view->tab_strip_view()->GetTabAnchorView(tab->GetHandle());
-    return views::AsViewClass<TabView>(view);
+    return tabs::TabFreezingVoteController::From(tab);
   }
 
  private:
@@ -1510,36 +1451,36 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
   const tab_groups::TabGroupId group1 = model->AddToNewGroup({0, 1});
   model->AddToNewGroup({2});
 
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Focus on group1. Unpinned tabs outside group1 should be frozen.
   model->EnterFocusMode(group1);
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Unfocus group1. All tabs should be unfrozen.
   model->ExitFocusMode();
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 }
 
 IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
@@ -1556,27 +1497,27 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
   // Focus on group1.
   model->EnterFocusMode(group1);
   // Pinned tab (0) and focused group tabs (1, 2) should NOT be frozen.
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
   // Unpinned ungrouped tab (3) should be frozen.
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Pin tab 3. Once pinned, it moves to index 1 and should not be frozen.
   model->SetTabPinned(3, true);
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Unpin the tab (now at index 1). It moves after the pinned tab at 0 (to
   // index 1) and becomes unpinned outside the focused group, so it should be
   // frozen.
   model->SetTabPinned(1, false);
-  EXPECT_TRUE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 }
 
 IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
@@ -1592,25 +1533,25 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
 
   // Focus group1.
   model->EnterFocusMode(group1);
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Switch focus to group2.
   model->EnterFocusMode(group2);
-  EXPECT_TRUE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 }
 
 IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
@@ -1626,69 +1567,61 @@ IN_PROC_BROWSER_TEST_P(TabStripControllerFocusFreezingBrowserTest,
   TabGroup* tab_group2 = model->group_model()->GetTabGroup(group2);
 
   // Collapse group2.
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       tab_group2, ToggleTabGroupCollapsedStateOrigin::kMouse);
-  EXPECT_FALSE(
-      GetTabViewAt(0)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(1)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
 
   // Focus group1 while group2 is collapsed.
   model->EnterFocusMode(group1);
-  EXPECT_FALSE(GetTabViewAt(0)->HasFreezingVote());
-  EXPECT_FALSE(GetTabViewAt(1)->HasFreezingVote());
+  EXPECT_FALSE(GetFreezingControllerAt(0)->HasFreezingVote());
+  EXPECT_FALSE(GetFreezingControllerAt(1)->HasFreezingVote());
   // Tabs in group2 now have BOTH collapsed and unfocused freezing votes.
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(GetTabViewAt(2)->HasFreezingVote());
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_TRUE(
-      GetTabViewAt(3)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(GetTabViewAt(3)->HasFreezingVote());
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote());
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(3)->HasFreezingVote());
 
   // Unfocus group1. Unfocused votes should be released, but collapsed votes
   // remain.
   model->ExitFocusMode();
-  EXPECT_TRUE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_TRUE(GetTabViewAt(2)->HasFreezingVote());
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_TRUE(GetFreezingControllerAt(2)->HasFreezingVote());
 
   // Expand group2. Collapsed votes are released.
-  vertical_tab_strip_controller()->ToggleTabGroupCollapsedState(
+  tab_strip_collection_controller()->ToggleTabGroupCollapsedState(
       tab_group2, ToggleTabGroupCollapsedStateOrigin::kMouse);
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kCollapsedGroup));
-  EXPECT_FALSE(
-      GetTabViewAt(2)->HasFreezingVote(FreezingVoteReason::kFocusedGroup));
-  EXPECT_FALSE(GetTabViewAt(2)->HasFreezingVote());
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kCollapsedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote(
+      FreezingVoteReason::kFocusedGroup));
+  EXPECT_FALSE(GetFreezingControllerAt(2)->HasFreezingVote());
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabStripControllerFocusFreezingBrowserTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabStripControllerFocusFreezingBrowserTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 class TabStripCollectionControllerPixelBrowserTest
     : public TabStripCollectionControllerBrowserTest {
@@ -1709,13 +1642,13 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerPixelBrowserTest,
 
   base::HistogramTester histogram_tester;
   // Selecting the already-active tab should not record peak GPU memory.
-  vertical_tab_strip_controller()->SelectTab(
+  tab_strip_collection_controller()->SelectTab(
       model->GetTabAtIndex(0),
       TabStripUserGestureDetails(
           TabStripUserGestureDetails::GestureType::kMouse));
   EXPECT_EQ(0, model->active_index());
 
-  vertical_tab_strip_controller()->SelectTab(
+  tab_strip_collection_controller()->SelectTab(
       model->GetTabAtIndex(1),
       TabStripUserGestureDetails(
           TabStripUserGestureDetails::GestureType::kMouse));
@@ -1731,18 +1664,10 @@ IN_PROC_BROWSER_TEST_P(TabStripCollectionControllerPixelBrowserTest,
                                     1);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    TabStripCollectionControllerPixelBrowserTest,
-    testing::Values(TabStripOrientation::kVertical,
-                    TabStripOrientation::kHorizontal),
-    [](const testing::TestParamInfo<TabStripOrientation>& info) {
-      switch (info.param) {
-        case TabStripOrientation::kVertical:
-          return "Vertical";
-        case TabStripOrientation::kHorizontal:
-          return "Horizontal";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(All,
+                         TabStripCollectionControllerPixelBrowserTest,
+                         testing::Values(TabStripOrientation::kVertical,
+                                         TabStripOrientation::kHorizontal),
+                         &TabStripOrientationToString);
 
 }  // namespace

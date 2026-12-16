@@ -12,11 +12,15 @@
 #include "third_party/blink/public/mojom/compute_pressure/web_pressure_manager.mojom-blink.h"
 #include "third_party/blink/public/mojom/compute_pressure/web_pressure_update.mojom-blink.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
+#include "third_party/blink/renderer/platform/weborigin/kurl.h"
+#include "third_party/blink/renderer/platform/wtf/deque.h"
+#include "third_party/blink/renderer/platform/wtf/wtf_size_t.h"
 
 namespace blink {
 
 class ExceptionState;
 class LocalDOMWindow;
+class LocalFrame;
 class ScriptState;
 
 class FakePressureService final : public mojom::blink::WebPressureManager {
@@ -34,11 +38,20 @@ class FakePressureService final : public mojom::blink::WebPressureManager {
       mojo::PendingAssociatedRemote<mojom::blink::WebPressureClient> client,
       AddClientCallback callback) override;
 
-  void Reset() { manager_receiver_.reset(); }
+  void SetShouldDeferAddClient(bool should_defer);
+  void RespondToNextAddClient(
+      device::mojom::blink::PressureManagerAddClientResult result);
+  bool HasPendingAddClientCallbacks() const;
+  wtf_size_t PendingAddClientCallbackCount() const;
+  void DisconnectClientRemote();
+
+  void Reset();
 
  private:
   void OnConnectionError();
 
+  bool should_defer_add_client_ = false;
+  Deque<AddClientCallback> pending_add_client_callbacks_;
   mojo::AssociatedRemote<mojom::blink::WebPressureClient> client_remote_;
   mojo::Receiver<mojom::blink::WebPressureManager> manager_receiver_{this};
 };
@@ -49,14 +62,19 @@ class ComputePressureTestingContext final {
  public:
   explicit ComputePressureTestingContext(
       FakePressureService* mock_pressure_service);
+  ComputePressureTestingContext(FakePressureService* mock_pressure_service,
+                                const KURL& url);
 
   ~ComputePressureTestingContext();
 
+  LocalDOMWindow* DomWindow();
+  LocalFrame& GetFrame();
   ScriptState* GetScriptState();
+  v8::Isolate* GetIsolate();
   ExceptionState& GetExceptionState();
+  void PerformMicrotaskCheckpoint();
 
  private:
-  LocalDOMWindow* DomWindow();
   V8TestingScope testing_scope_;
 };
 

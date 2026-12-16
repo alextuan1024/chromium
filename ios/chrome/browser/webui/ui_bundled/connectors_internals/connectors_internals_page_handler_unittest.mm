@@ -5,7 +5,6 @@
 #import "ios/chrome/browser/webui/ui_bundled/connectors_internals/connectors_internals_page_handler.h"
 
 #import <memory>
-#import <set>
 #import <string>
 #import <utility>
 #import <vector>
@@ -14,14 +13,20 @@
 #import "base/memory/raw_ptr.h"
 #import "base/scoped_observation.h"
 #import "base/test/scoped_feature_list.h"
-#import "base/test/task_environment.h"
 #import "base/test/test_future.h"
 #import "base/time/time.h"
 #import "base/values.h"
 #import "components/device_signals/core/browser/pref_names.h"
+#import "components/enterprise/browser/controller/chrome_browser_cloud_management_controller.h"
+#import "components/enterprise/browser/controller/fake_browser_dm_token_storage.h"
 #import "components/enterprise/browser/reporting/common_pref_names.h"
 #import "components/enterprise/browser/reporting/reporting_features.h"
+#import "components/enterprise/client_certificates/core/certificate_provisioning_service.h"
+#import "components/enterprise/client_certificates/core/features.h"
+#import "components/enterprise/client_certificates/ios/certificate_provisioning_service_ios.h"
+#import "components/enterprise/client_certificates/ios/mock_certificate_provisioning_service_ios.h"
 #import "components/enterprise/connectors/connectors_internals.mojom.h"
+#import "components/enterprise/connectors/core/connectors_internals_utils.h"
 #import "components/enterprise/device_trust/core/attestation/attestation_service.h"
 #import "components/enterprise/device_trust/core/common_types.h"
 #import "components/enterprise/device_trust/core/device_trust_connector_service.h"
@@ -48,9 +53,11 @@
 #import "ios/chrome/browser/shared/model/profile/test/testing_factories.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "ios/chrome/test/testing_application_context.h"
+#import "ios/web/public/test/web_task_environment.h"
 #import "mojo/public/cpp/bindings/remote.h"
 #import "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #import "services/network/test/test_url_loader_factory.h"
+#import "testing/gmock/include/gmock/gmock.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/platform_test.h"
 
@@ -119,7 +126,7 @@ class FakeAttestationService
   void BuildChallengeResponseForVAChallenge(
       const std::string& challenge,
       base::DictValue signals,
-      const std::set<enterprise_connectors::DTCPolicyLevel>& levels,
+      enterprise_connectors::DTCPolicyLevelSet levels,
       AttestationCallback callback) override {}
 };
 
@@ -156,6 +163,17 @@ class FakeDeviceTrustService
  private:
   bool is_enabled_;
 };
+
+std::unique_ptr<client_certificates::CertificateProvisioningServiceIOS>
+CreateEnabledBrowserCertificateProvisioningService() {
+  auto service = std::make_unique<testing::NiceMock<
+      client_certificates::MockCertificateProvisioningServiceIOS>>();
+  client_certificates::CertificateProvisioningService::Status status(
+      /*is_provisioning=*/false);
+  status.is_policy_enabled = true;
+  ON_CALL(*service, GetCurrentStatus()).WillByDefault(testing::Return(status));
+  return service;
+}
 
 class ConnectorsInternalsPageHandlerTest : public PlatformTest {
  public:
@@ -213,8 +231,9 @@ class ConnectorsInternalsPageHandlerTest : public PlatformTest {
   }
 
   base::test::ScopedFeatureList scoped_feature_list_;
-  base::test::TaskEnvironment task_environment_;
+  web::WebTaskEnvironment task_environment_;
   IOSChromeScopedTestingLocalState scoped_testing_local_state_;
+  policy::FakeBrowserDMTokenStorage fake_dm_token_storage_;
   network::TestURLLoaderFactory test_url_loader_factory_;
   std::unique_ptr<TestProfileIOS> profile_;
   mojo::Remote<connectors_internals::mojom::PageHandler> page_handler_;
@@ -570,19 +589,73 @@ TEST_F(ConnectorsInternalsPageHandlerTest, DeleteDeviceTrustKey) {
   EXPECT_TRUE(future.Wait());
 }
 
-// Tests that GetClientCertificateState returns client certificate state for
-// a profile.
+// Tests that `GetClientCertificateState()` exposes browser-level client
+// certificate state for a regular profile.
 TEST_F(ConnectorsInternalsPageHandlerTest,
        GetClientCertificateState_WithProfile) {
+  TestingApplicationContext::GetGlobal()
+      ->GetBrowserPolicyConnector()
+      ->chrome_browser_cloud_management_controller()
+      ->SetCertificateProvisioningServiceForTesting(
+          CreateEnabledBrowserCertificateProvisioningService());
+
   base::test::TestFuture<connectors_internals::mojom::ClientCertificateStatePtr>
       future;
   page_handler_->GetClientCertificateState(future.GetCallback());
-  auto state = future.Take();
+  connectors_internals::mojom::ClientCertificateStatePtr state = future.Take();
+
+  ASSERT_TRUE(state);
+  EXPECT_EQ(
+      state->policy_enabled_levels,
+      std::vector<std::string>({enterprise_connectors::utils::kBrowserLevel}));
+  EXPECT_TRUE(state->managed_browser_identity.is_null());
+  EXPECT_TRUE(state->managed_profile_identity.is_null());
+}
+
+// Tests that `GetClientCertificateState()` omits browser-level client
+// certificates for an off-the-record profile by default, and includes them
+// when `kDisableBrowserClientCertificatesInIncognito` is disabled.
+TEST_F(ConnectorsInternalsPageHandlerTest,
+       GetClientCertificateState_OffTheRecordProfile) {
+  TestingApplicationContext::GetGlobal()
+      ->GetBrowserPolicyConnector()
+      ->chrome_browser_cloud_management_controller()
+      ->SetCertificateProvisioningServiceForTesting(
+          CreateEnabledBrowserCertificateProvisioningService());
+
+  ProfileIOS* otr_profile = profile_->GetOffTheRecordProfile();
+  ASSERT_TRUE(otr_profile);
+
+  mojo::Remote<connectors_internals::mojom::PageHandler> otr_page_handler;
+  ConnectorsInternalsPageHandler otr_handler(
+      otr_page_handler.BindNewPipeAndPassReceiver(), otr_profile);
+
+  base::test::TestFuture<connectors_internals::mojom::ClientCertificateStatePtr>
+      future;
+  otr_page_handler->GetClientCertificateState(future.GetCallback());
+  connectors_internals::mojom::ClientCertificateStatePtr state = future.Take();
 
   ASSERT_TRUE(state);
   EXPECT_TRUE(state->policy_enabled_levels.empty());
   EXPECT_TRUE(state->managed_browser_identity.is_null());
   EXPECT_TRUE(state->managed_profile_identity.is_null());
+
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(
+      client_certificates::features::
+          kDisableBrowserClientCertificatesInIncognito);
+
+  base::test::TestFuture<connectors_internals::mojom::ClientCertificateStatePtr>
+      flag_disabled_future;
+  otr_page_handler->GetClientCertificateState(
+      flag_disabled_future.GetCallback());
+  connectors_internals::mojom::ClientCertificateStatePtr flag_disabled_state =
+      flag_disabled_future.Take();
+
+  ASSERT_TRUE(flag_disabled_state);
+  EXPECT_EQ(
+      flag_disabled_state->policy_enabled_levels,
+      std::vector<std::string>({enterprise_connectors::utils::kBrowserLevel}));
 }
 
 // Tests that GetClientCertificateState handles a null profile gracefully.
@@ -750,6 +823,68 @@ TEST_F(ConnectorsInternalsPageHandlerTest, RefreshProvisioningDomainConfigs) {
   ASSERT_TRUE(
       base::Time::FromString("Thu, 22 Oct 2026 07:28:00 GMT", &expected_time));
   EXPECT_EQ(state->pvd_configs[0]->expiration_time.value(), expected_time);
+}
+
+// Regression test: destroying the handler while a Mojo reply callback is still
+// pending (and the remote end is still bound) must not trip Mojo's "callback
+// was never run" DCHECK. This guards the member ordering in
+// `ConnectorsInternalsPageHandler`, which requires `receiver_` to be destroyed
+// before any member that owns pending reply callbacks.
+TEST_F(ConnectorsInternalsPageHandlerTest,
+       DestroyHandlerWithPendingRefreshProvisioningDomainConfigs) {
+  auto* proxy_service =
+      EnterpriseProxyServiceFactoryIOS::GetForProfile(profile_.get());
+  ASSERT_TRUE(proxy_service);
+  TestEnterpriseProxyServiceObserver observer(proxy_service);
+
+  static constexpr char kInitialPvdResponse[] = R"({
+    "identifier": "domain1.example.com",
+    "expires": "Wed, 21 Oct 2026 07:28:00 GMT",
+    "proxies": [
+      {
+        "protocol": "https-connect",
+        "identity": "proxy1",
+        "proxy": "proxy1.example.com:443"
+      }
+    ],
+    "proxy-match": [
+      {
+        "proxies": ["proxy1"],
+        "domains": ["*.example.com"]
+      }
+    ]
+  })";
+  test_url_loader_factory_.AddResponse(
+      "https://domain1.example.com/.well-known/pvd", kInitialPvdResponse);
+
+  base::ListValue policy_domains;
+  policy_domains.Append(CreatePvdPolicy("domain1.example.com"));
+  profile_->GetPrefs()->SetList(enterprise_net::kProxyProvisioningDomains,
+                                std::move(policy_domains));
+
+  ASSERT_TRUE(observer.WaitForRefreshCompleted());
+  observer.Reset();
+
+  // Clear canned responses so the manual refresh request stays pending and the
+  // handler keeps holding the Mojo reply callback.
+  test_url_loader_factory_.ClearResponses();
+
+  base::test::TestFuture<
+      connectors_internals::mojom::ProvisioningDomainStatePtr>
+      future;
+  page_handler_->RefreshProvisioningDomainConfigs(future.GetCallback());
+
+  ASSERT_TRUE(observer.WaitForRefreshStarted());
+  EXPECT_FALSE(future.IsReady());
+
+  // Destroy the handler while the reply callback is pending and the remote is
+  // still bound, then let Mojo process the resulting disconnection.
+  handler_.reset();
+  task_environment_.RunUntilIdle();
+
+  EXPECT_FALSE(page_handler_.is_connected());
+  EXPECT_FALSE(future.IsReady());
+  page_handler_.reset();
 }
 
 }  // namespace

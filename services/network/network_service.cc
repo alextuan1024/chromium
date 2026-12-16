@@ -31,7 +31,6 @@
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram_functions.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/bind_post_task.h"
@@ -45,7 +44,6 @@
 #include "build/build_config.h"
 #include "build/chromecast_buildflags.h"
 #include "components/vrp_flags/buildflags.h"
-#include "components/webrtc/features.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/scoped_message_error_crash_key.h"
@@ -101,10 +99,6 @@
 #include "services/network/public/mojom/system_dns_resolution.mojom-forward.h"
 #include "services/network/restricted_cookie_manager.h"
 #include "services/network/url_loader.h"
-
-#if BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_ARMEL)
-#include "third_party/boringssl/src/include/openssl/cpu.h"
-#endif
 
 #if BUILDFLAG(IS_LINUX)
 #include "services/network/network_change_notifier_passive_factory.h"
@@ -426,10 +420,6 @@ NetworkService::NetworkService(
   // `registry` holds a valid instance when a NetworkService is out-of-process.
   if (registry_) {
     mojo::SetDefaultProcessErrorHandler(base::BindRepeating(&HandleBadMessage));
-#if BUILDFLAG(IS_LINUX)
-    net::NetworkChangeNotifier::SetFactory(
-        new network::NetworkChangeNotifierPassiveFactory());
-#endif
   }
 
   if (receiver.is_valid()) {
@@ -451,13 +441,6 @@ void NetworkService::Initialize(mojom::NetworkServiceParamsPtr params,
 
   initialized_ = true;
 
-#if BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_ARMEL)
-  // Measure Android kernels with missing AT_HWCAP2 auxv fields. See
-  // https://crbug.com/boringssl/46.
-  UMA_HISTOGRAM_BOOLEAN("Net.NeedsHWCAP2Workaround",
-                        CRYPTO_needs_hwcap2_workaround());
-#endif
-
   if (!params->environment.empty()) {
     SetEnvironment(std::move(params->environment));
   }
@@ -465,6 +448,13 @@ void NetworkService::Initialize(mojom::NetworkServiceParamsPtr params,
   if (params->system_dns_resolver) {
     SetSystemDnsResolver(std::move(params->system_dns_resolver));
   }
+
+#if BUILDFLAG(IS_LINUX)
+  if (registry_ && !mock_network_change_notifier) {
+    net::NetworkChangeNotifier::SetFactory(
+        new network::NetworkChangeNotifierPassiveFactory());
+  }
+#endif
 
   std::unique_ptr<net::NetworkChangeNotifier> network_change_notifier =
       CreateNetworkChangeNotifierIfNeeded(
@@ -862,6 +852,24 @@ void NetworkService::SetRawHeadersAccess(
   }
 }
 
+void NetworkService::SetDevToolsResponseRecordsEnabled(
+    network::RendererProcessId process_id,
+    bool enabled) {
+  DCHECK(process_id);
+  if (enabled) {
+    devtools_response_records_enabled_pids_.insert(process_id);
+  } else {
+    devtools_response_records_enabled_pids_.erase(process_id);
+  }
+}
+
+void NetworkService::SetDevToolsResponseRecordSink(
+    mojo::PendingRemote<mojom::DevToolsResponseRecordSink> sink) {
+  devtools_response_record_sink_.reset();
+  devtools_response_record_sink_.Bind(std::move(sink));
+  devtools_response_record_sink_.reset_on_disconnect();
+}
+
 void NetworkService::SetMaxConnectionsPerProxyChain(
     std::optional<uint32_t> max_connection_normal,
     std::optional<uint32_t> max_connection_websocket,
@@ -899,6 +907,29 @@ bool NetworkService::HasRawHeadersAccess(
     return false;
   }
   return it->second.find(url::Origin::Create(resource_url)) != it->second.end();
+}
+
+bool NetworkService::DevToolsResponseRecordsEnabled(
+    const network::OriginatingProcessId& process_id) const {
+  if (process_id.is_browser() || !devtools_response_record_sink_.is_bound()) {
+    return false;
+  }
+  return devtools_response_records_enabled_pids_.contains(
+      process_id.renderer_process_id());
+}
+
+bool NetworkService::SendDevToolsResponseRecord(
+    const network::OriginatingProcessId& process_id,
+    const std::string& devtools_request_id,
+    const GURL& url,
+    mojom::DevToolsResponseRecordPtr record) {
+  if (!DevToolsResponseRecordsEnabled(process_id)) {
+    return false;
+  }
+  devtools_response_record_sink_->OnResponseRecord(
+      process_id.renderer_process_id(), devtools_request_id, url,
+      std::move(record));
+  return true;
 }
 
 net::NetLog* NetworkService::net_log() const {
@@ -949,8 +980,7 @@ void NetworkService::OnPeerToPeerConnectionsCountChange(uint32_t count) {
   // in-process network thread has its own priority handling (see
   // BoostNetworkThreadPriority in
   // content/browser/network_service_instance_impl.cc).
-  if (registry_ && base::FeatureList::IsEnabled(
-                       webrtc::features::kWebRTCBoostMediaIOThreads)) {
+  if (registry_) {
     if (count > 0 && !io_thread_type_lease_) {
       io_thread_type_lease_.emplace(base::ThreadType::kAudioProcessing);
     } else if (count == 0) {

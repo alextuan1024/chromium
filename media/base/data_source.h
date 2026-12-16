@@ -54,6 +54,11 @@ class MEDIA_EXPORT DataSource : public DataSourceInfo {
     kAllowGzip,
   };
 
+  enum class CorsMode {
+    kDefault,
+    kRequireCors,
+  };
+
   enum { kReadError = -1, kAborted = -2 };
 
   // Used to specify video preload states. They are "hints" to the browser about
@@ -127,6 +132,11 @@ class MEDIA_EXPORT DataSource : public DataSourceInfo {
   // The final URL from which data was loaded. If the request was intercepted
   // by a service worker, this may differ from GetUrlAfterRedirects.
   virtual GURL GetUrlDataOrigin() const;
+
+  // Returns true if this data source loaded an opaque (cross-origin) response
+  // whose URL was redirected or substituted by a service worker rather than
+  // reached from the requested URL.
+  virtual bool HasOpaqueServiceWorkerSubstitution() const;
 
   // Stops any outstanding speculative loading. Active and future Read() calls
   // will not be stopped. OnMediaIsPlaying() or OnMediaPlaybackRateChanged()

@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/run_loop.h"
 #include "base/task/single_thread_task_runner.h"
 #include "services/screen_ai/public/mojom/screen_ai_service.mojom.h"
 
@@ -21,7 +22,7 @@ FakeOpticalCharacterRecognizer::Create(bool return_empty) {
 
 FakeOpticalCharacterRecognizer::FakeOpticalCharacterRecognizer(
     bool empty_ax_tree_update_result)
-    : OpticalCharacterRecognizer(/*profile=*/nullptr,
+    : OpticalCharacterRecognizer(/*handler=*/nullptr,
                                  mojom::OcrClientType::kTest),
       empty_ax_tree_update_result_(empty_ax_tree_update_result) {
   ready_ = true;

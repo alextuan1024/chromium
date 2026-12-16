@@ -4,8 +4,11 @@
 
 #include "media/ffmpeg/ffmpeg_common.h"
 
+#include <array>
+#include <optional>
+#include <string_view>
+
 #include "base/containers/span.h"
-#include "base/hash/sha1.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/numerics/byte_conversions.h"
@@ -13,6 +16,7 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "build/build_config.h"
+#include "crypto/obsolete/sha1.h"
 #include "media/base/audio_decoder_config.h"
 #include "media/base/audio_timestamp_helper.h"
 #include "media/base/decoder_buffer.h"
@@ -25,6 +29,7 @@
 #include "media/base/video_decoder_config.h"
 #include "media/base/video_frame.h"
 #include "media/base/video_util.h"
+#include "media/formats/common/opus_constants.h"
 #include "media/formats/mp4/box_definitions.h"
 #include "media/media_buildflags.h"
 
@@ -113,6 +118,40 @@ void CopyBufferFromConfig(const T& config, AVCodecContext* codec_context) {
       allocated_extradata.split_at(config.extra_data().size());
   extradata.copy_from_nonoverlapping(config.extra_data());
   std::ranges::fill(padding, '\0');
+}
+
+struct FlacStreamInfo {
+  int sample_rate = 0;
+  int channels = 0;
+};
+
+// Parses the sample rate and channel count from a FLAC STREAMINFO block in
+// `extra_data`, which is either the bare 34-byte block or "fLaC" followed by
+// the 4-byte metadata block header and the block. FFmpeg's Ogg FLAC demuxer
+// leaves both unset without the FLAC decoder, so FFmpegDemuxer needs this to
+// build a valid AudioDecoderConfig before SymphoniaAudioDecoder is created.
+std::optional<FlacStreamInfo> ParseFlacStreamInfo(
+    base::span<const uint8_t> extra_data) {
+  constexpr size_t kStreamInfoSize = 34;
+  constexpr size_t kMarkerAndHeaderSize = 8;
+  base::span<const uint8_t> stream_info;
+  if (extra_data.size() == kStreamInfoSize) {
+    stream_info = extra_data;
+  } else if (extra_data.size() >= kMarkerAndHeaderSize + kStreamInfoSize &&
+             extra_data.first<4>() == base::byte_span_from_cstring("fLaC")) {
+    stream_info =
+        extra_data.subspan(kMarkerAndHeaderSize).first(kStreamInfoSize);
+  } else {
+    return std::nullopt;
+  }
+
+  // Starting at bit 80: a 20-bit sample rate, then the channel count minus
+  // one in 3 bits.
+  FlacStreamInfo info;
+  info.sample_rate =
+      (stream_info[10] << 12) | (stream_info[11] << 4) | (stream_info[12] >> 4);
+  info.channels = ((stream_info[12] >> 1) & 0x07) + 1;
+  return info;
 }
 
 }  // namespace
@@ -242,6 +281,8 @@ static VideoCodec CodecIDToVideoCodec(AVCodecID codec_id) {
       return VideoCodec::kVP9;
     case AV_CODEC_ID_AV1:
       return VideoCodec::kAV1;
+    case AV_CODEC_ID_AV2:
+      return VideoCodec::kAV2;
     default:
       DVLOG(1) << "Unknown video CodecID: " << codec_id;
   }
@@ -266,6 +307,8 @@ AVCodecID VideoCodecToCodecID(VideoCodec video_codec) {
       return AV_CODEC_ID_VP9;
     case VideoCodec::kAV1:
       return AV_CODEC_ID_AV1;
+    case VideoCodec::kAV2:
+      return AV_CODEC_ID_AV2;
     default:
       DVLOG(1) << "Unknown VideoCodec: " << video_codec;
   }
@@ -395,6 +438,30 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
   SampleFormat sample_format = AVSampleFormatToSampleFormat(
       codec_context->sample_fmt, codec_context->codec_id);
 
+  int channels = codec_context->ch_layout.nb_channels;
+  int sample_rate = codec_context->sample_rate;
+
+  // Opus always decodes at 48 kHz, whatever rate the container reports.
+  // FFmpeg's Opus decoder used to set this while probing the stream.
+  if (codec == AudioCodec::kOpus) {
+    sample_rate = kOpusDefaultSampleRate;
+  }
+
+  // Some containers, such as Ogg, only carry FLAC's channel count and sample
+  // rate in STREAMINFO, which FFmpeg's FLAC decoder used to read while probing
+  // the stream.
+  if (codec == AudioCodec::kFLAC && (channels <= 0 || sample_rate <= 0)) {
+    if (std::optional<FlacStreamInfo> info =
+            ParseFlacStreamInfo(AVCodecContextExtraDataToSpan(codec_context))) {
+      if (channels <= 0) {
+        channels = info->channels;
+      }
+      if (sample_rate <= 0) {
+        sample_rate = info->sample_rate;
+      }
+    }
+  }
+
   ChannelLayout channel_layout =
       ChannelLayoutToChromeChannelLayout(codec_context->ch_layout);
 
@@ -402,9 +469,8 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
   // count. We skip this check for DISCRETE layouts since it does not have a
   // specific channel count.
   if (channel_layout != CHANNEL_LAYOUT_DISCRETE &&
-      ChannelLayoutToChannelCount(channel_layout) !=
-          codec_context->ch_layout.nb_channels) {
-    channel_layout = GuessChannelLayout(codec_context->ch_layout.nb_channels);
+      ChannelLayoutToChannelCount(channel_layout) != channels) {
+    channel_layout = GuessChannelLayout(channels);
   }
 
   switch (codec) {
@@ -432,9 +498,9 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
   }
 
   base::TimeDelta seek_preroll;
-  if (codec_context->seek_preroll > 0) {
+  if (codec_context->seek_preroll > 0 && sample_rate > 0) {
     seek_preroll = base::Microseconds(codec_context->seek_preroll * 1000000.0 /
-                                      codec_context->sample_rate);
+                                      sample_rate);
   }
 
   // AVStream occasionally has invalid extra data. See http://crbug.com/517163
@@ -465,10 +531,9 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
     codec_delay = 0;
   }
 
-  config->Initialize(codec, sample_format,
-                     {channel_layout, codec_context->ch_layout.nb_channels},
-                     codec_context->sample_rate, extra_data, encryption_scheme,
-                     seek_preroll, codec_delay);
+  config->Initialize(codec, sample_format, {channel_layout, channels},
+                     sample_rate, extra_data, encryption_scheme, seek_preroll,
+                     codec_delay);
 
 #if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
   // These are bitstream formats unknown to ffmpeg, so they don't have
@@ -595,6 +660,22 @@ bool AVStreamToVideoDecoderConfig(const AVStream* stream,
   VideoChromaSampling chroma_sampling =
       VideoPixelFormatToChromaSampling(pixel_format);
 
+  // AVCodecContext occasionally has invalid extra data. See
+  // http://crbug.com/517163
+  if (codec_context->extradata != nullptr &&
+      codec_context->extradata_size == 0) {
+    DLOG(ERROR) << __func__ << " Non-Null extra data cannot have size of 0.";
+    return false;
+  }
+
+  std::vector<uint8_t> extra_data;
+  if (codec_context->extradata_size > 0) {
+    extra_data.resize(codec_context->extradata_size);
+    base::span(extra_data)
+        .copy_from_nonoverlapping(
+            AVCodecContextExtraDataToSpan(codec_context.get()));
+  }
+
   switch (codec) {
 #if BUILDFLAG(USE_PROPRIETARY_CODECS)
     case VideoCodec::kH264: {
@@ -720,6 +801,42 @@ bool AVStreamToVideoDecoderConfig(const AVStream* stream,
       }
       break;
 #endif  // BUILDFLAG(ENABLE_AV1_DECODER)
+#if BUILDFLAG(ENABLE_DAV2D_DECODER)
+    case VideoCodec::kAV2: {
+      profile = AV2PROFILE_MAIN_420_10_IP0;
+      const base::span<const uint8_t> extradata_span =
+          (codec_context->extradata && codec_context->extradata_size > 0)
+              ? AVCodecContextExtraDataToSpan(codec_context.get())
+              : base::span<const uint8_t>();
+      const bool is_out_of_band_tag =
+          codec_context->codec_tag == MKTAG('a', 'v', '2', 'E');
+      const bool is_in_band_tag =
+          codec_context->codec_tag == MKTAG('a', 'v', '2', 'e');
+
+      mp4::AV2CodecConfigurationRecord av2_config;
+      if (!is_in_band_tag && extradata_span.size() >= 4u &&
+          av2_config.Parse(extradata_span)) {
+        profile = av2_config.profile;
+        extra_data = std::move(av2_config.config_obus);
+        break;
+      }
+      if (is_out_of_band_tag) {
+        DLOG(WARNING) << "Failed to parse AV2 out-of-band extra data.";
+        return false;
+      }
+      if (!extradata_span.empty() || is_in_band_tag) {
+        mp4::InBandAV2CodecConfigurationRecord inband_av2_config;
+        if (extradata_span.size() == 2u &&
+            inband_av2_config.Parse(extradata_span)) {
+          profile = inband_av2_config.profile;
+        } else {
+          DLOG(WARNING) << "Failed to parse AV2 extra data.";
+        }
+        extra_data.clear();
+      }
+      break;
+    }
+#endif  // BUILDFLAG(ENABLE_DAV2D_DECODER)
     case VideoCodec::kTheora:
       profile = THEORAPROFILE_ANY;
       break;
@@ -740,7 +857,8 @@ bool AVStreamToVideoDecoderConfig(const AVStream* stream,
     // to make it behave correctly from the get-go.
     // TODO(hubbe): Skip this inference for all codecs.
     if (codec_context->codec_id != AV_CODEC_ID_VP9 &&
-        codec_context->codec_id != AV_CODEC_ID_AV1) {
+        codec_context->codec_id != AV_CODEC_ID_AV1 &&
+        codec_context->codec_id != AV_CODEC_ID_AV2) {
       // Otherwise, assume that SD video is usually Rec.601, and HD is usually
       // Rec.709.
       color_space = (natural_size.height() < 720) ? VideoColorSpace::REC601()
@@ -767,22 +885,6 @@ bool AVStreamToVideoDecoderConfig(const AVStream* stream,
     // make a guess can at least make these videos able to play. See
     // crbug.com/1374270.
     color_space = GetGuessedColorSpace(color_space);
-  }
-
-  // AVCodecContext occasionally has invalid extra data. See
-  // http://crbug.com/517163
-  if (codec_context->extradata != nullptr &&
-      codec_context->extradata_size == 0) {
-    DLOG(ERROR) << __func__ << " Non-Null extra data cannot have size of 0.";
-    return false;
-  }
-
-  std::vector<uint8_t> extra_data;
-  if (codec_context->extradata_size > 0) {
-    extra_data.resize(codec_context->extradata_size);
-    base::span(extra_data)
-        .copy_from_nonoverlapping(
-            AVCodecContextExtraDataToSpan(codec_context.get()));
   }
 
   VideoTransformation video_transformation = VideoTransformation();
@@ -1114,28 +1216,37 @@ std::string AVErrorToString(int errnum) {
   return std::string(errbuf);
 }
 
+std::array<uint8_t, crypto::obsolete::kSha1Size> Sha1ForCodecName(
+    std::string_view codec_name) {
+  return crypto::obsolete::Sha1::Hash(codec_name);
+}
+
 int32_t HashCodecName(const char* codec_name) {
   // Use the first 32-bits from the SHA1 hash as the identifier.
+  const std::array<uint8_t, crypto::obsolete::kSha1Size> digest =
+      Sha1ForCodecName(codec_name);
   int32_t hash;
   base::byte_span_from_ref(hash).copy_from_nonoverlapping(
-      base::as_byte_span(base::SHA1HashString(codec_name)).first<4>());
+      base::span(digest).first<4>());
   return hash;
 }
 
 const char* GetAllowedAudioDecoders() {
+  // Audio decoders that FFmpeg may open. FFmpeg checks this list (set as the
+  // `codec_whitelist`) both when FFmpegAudioDecoder opens a decoder and when
+  // FFmpegDemuxer probes streams in avformat_find_stream_info(), which opens a
+  // decoder internally to fill in stream details such as the sample format.
+  // The list only filters decoders that are compiled in, so beyond matching
+  // the configured lists in //third_party/ffmpeg, it is the main guard for
+  // builds that use a system FFmpeg (see //build/linux/unbundle/ffmpeg.gn).
+  //
+  // FLAC, MP3, PCM, and Vorbis are decoded by SymphoniaAudioDecoder and Opus
+  // by OpusAudioDecoder, which leaves only AAC for FFmpeg.
 #if BUILDFLAG(USE_PROPRIETARY_CODECS)
-#define EXTRA_CODECS ",aac"
+  return "aac";
 #else
-#define EXTRA_CODECS
+  return "";
 #endif
-
-  // This should match the configured lists in //third_party/ffmpeg.
-  static constexpr std::string_view kAllowedAudioCodecs =
-      "vorbis,libopus,flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,"
-      "mp3,pcm_s16be,pcm_s24be,pcm_mulaw,pcm_alaw" EXTRA_CODECS;
-#undef EXTRA_CODECS
-
-  return kAllowedAudioCodecs.data();
 }
 
 base::TimeDelta ConvertStreamTimestamp(const AVRational& time_base,

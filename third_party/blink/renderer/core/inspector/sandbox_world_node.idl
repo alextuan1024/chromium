@@ -1,0 +1,58 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// A read-only view of a DOM node of the main world. This is a prototype.
+// Blink creates wrappers of this interface only in a sandbox world. See
+// SandboxWorldContext. No world has an interface object for this interface.
+// Each member throws a TypeError after the world is destroyed.
+// Each wrapper rejects all named, symbol, and indexed writes, definitions, and
+// deletions through its read-only interceptor: writes throw a TypeError in
+// strict mode and do nothing in sloppy mode. Prototype changes via
+// Object.setPrototypeOf remain sandbox-local and never affect the main world.
+[
+    Exposed=Window,
+    LegacyNoInterfaceObject
+] interface SandboxWorldNode {
+    [RaisesException] readonly attribute unsigned short nodeType;
+    [RaisesException] readonly attribute DOMString nodeName;
+    [RaisesException] readonly attribute DOMString? nodeValue;
+    [RaisesException] readonly attribute DOMString? textContent;
+    [RaisesException] readonly attribute DOMString? tagName;
+    [RaisesException] readonly attribute DOMString id;
+    [RaisesException] readonly attribute DOMString className;
+
+    // Returns the document's body element, or null for non-Document nodes and
+    // when Document::body() is null.
+    [RaisesException] readonly attribute SandboxWorldNode? body;
+    [RaisesException] readonly attribute SandboxWorldNode? parentNode;
+    [RaisesException] readonly attribute SandboxWorldNode? firstChild;
+    [RaisesException] readonly attribute SandboxWorldNode? lastChild;
+    [RaisesException] readonly attribute SandboxWorldNode? previousSibling;
+    [RaisesException] readonly attribute SandboxWorldNode? nextSibling;
+    [RaisesException] readonly attribute SandboxWorldNode? shadowRoot;
+    [RaisesException] readonly attribute FrozenArray<SandboxWorldNode> children;
+    [RaisesException] sequence<SandboxWorldNode> getChildNodes();
+
+    [RaisesException] readonly attribute DOMString? value;
+    [RaisesException] readonly attribute boolean? checked;
+
+    [RaisesException] boolean hasAttribute(DOMString name);
+    [RaisesException] DOMString? getAttribute(DOMString name);
+    [RaisesException] sequence<DOMString> getAttributeNames();
+    // Returns a frozen plain object of camelCased data-* attributes for Element
+    // nodes, or null for non-Element nodes.
+    [RaisesException, CallWith=ScriptState] readonly attribute any dataset;
+
+    [RaisesException] SandboxWorldNode? querySelector(DOMString selectors);
+    [RaisesException] sequence<SandboxWorldNode> querySelectorAll(DOMString selectors);
+    [RaisesException] SandboxWorldNode? closest(DOMString selectors);
+    [RaisesException] boolean matches(DOMString selectors);
+    [RaisesException, CallWith=ScriptState] any getBoundingClientRect();
+
+    // Read-only fallback into SandboxWorldObjectMirror for main-world own data
+    // properties attached to this node (e.g. React fiber expandos). Prototype
+    // members take precedence via GetRealNamedPropertyAttributesInPrototypeChain
+    // (kNonMasking is omitted so setter/definer/deleter intercept all writes).
+    [RaisesException, CallWith=ScriptState] getter any (DOMString name);
+};

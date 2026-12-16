@@ -585,6 +585,12 @@ enum FieldType {
   SHIPMENT_TRACKING_NUMBER = 218,
   // SHIPMENT_DELIVERY_ADDRESS = 219,
 
+  // A dependent sub locality is a subunit of a dependent locality. It is
+  // roughly equivalent to a neighbourhood.
+  ADDRESS_HOME_DEPENDENT_SUB_LOCALITY = 220,
+
+  // BIRTHDATE_2_DIGIT_YEAR = 221 is deprecated.
+
   // No new types can be added without a corresponding change to the Autofill
   // server.
   // This enum must be kept in sync with FieldType from
@@ -595,7 +601,7 @@ enum FieldType {
   // If the newly added type is a storable type of AutofillProfile, update
   // AutofillProfile.StorableTypes in
   // tools/metrics/histograms/metadata/autofill/histograms.xml.
-  MAX_VALID_FIELD_TYPE = 220,
+  MAX_VALID_FIELD_TYPE = 222,
 };
 // LINT.ThenChange(//chrome/common/extensions/api/autofill_private.idl)
 
@@ -719,8 +725,8 @@ constexpr std::optional<FieldType> ToSafeFieldType(
            (20 <= t && t <= 24) ||
            // UPI VPA type (value 102) is deprecated.
            t == 102 ||
-           // Birthdates (values [118, 120]) are deprecated.
-           (118 <= t && t <= 120) ||
+           // Birthdates (values [118, 120], 221) are deprecated.
+           (118 <= t && t <= 120) || t == 221 ||
            // Reserved for server-side only use.
            (111 <= t && t <= 113) || t == 117 || t == 127 ||
            (130 <= t && t <= 132) || t == 134 || (137 <= t && t <= 139) ||
@@ -811,6 +817,7 @@ constexpr FieldTypeGroup GroupTypeOfFieldType(FieldType field_type) {
     case ADDRESS_HOME_STREET_ADDRESS:
     case ADDRESS_HOME_SORTING_CODE:
     case ADDRESS_HOME_DEPENDENT_LOCALITY:
+    case ADDRESS_HOME_DEPENDENT_SUB_LOCALITY:
     case ADDRESS_HOME_STREET_NAME:
     case ADDRESS_HOME_HOUSE_NUMBER:
     case ADDRESS_HOME_SUBPREMISE:

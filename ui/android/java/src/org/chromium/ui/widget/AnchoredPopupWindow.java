@@ -4,6 +4,8 @@
 
 package org.chromium.ui.widget;
 
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Point;
@@ -160,8 +162,8 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
     private final RectProvider mViewportRectProvider;
     private final SpecCalculator mSpecCalculator;
 
-    /** The actual {@link PopupWindow}. Internalized to prevent API leakage. */
-    private final ChromePopupWindow mPopupWindow;
+    /** The actual popup window host. Internalized to prevent API leakage. */
+    private final PopupWindowHost mPopupWindow;
 
     /** Provides the {@link Rect} to anchor the popup to in screen space. */
     private final RectProvider mRectProvider;
@@ -173,6 +175,17 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
                 @Override
                 public void run() {
                     if (mPopupWindow.isShowing()) dismiss();
+                }
+            };
+
+    private final Runnable mNotifyDismissListenersRunnable =
+            new Runnable() {
+                @Override
+                public void run() {
+                    if (mPopupWindow.isShowing()) return;
+                    for (OnDismissListener listener : mDismissListeners) {
+                        listener.onDismiss();
+                    }
                 }
             };
 
@@ -191,11 +204,10 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
                     if (mIgnoreDismissal) return;
 
                     mHandler.removeCallbacks(mDismissRunnable);
+                    mHandler.removeCallbacks(mNotifyDismissListenersRunnable);
                     for (OnDismissListener listener : mDismissListeners) listener.onDismiss();
 
-                    mRectProvider.stopObserving();
-                    mViewportRectProvider.stopObserving();
-                    mContentView = null;
+                    cleanUpInternalState();
                 }
             };
 
@@ -238,9 +250,9 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
     private int mPreferredHorizontalOrientation = HorizontalOrientation.MAX_AVAILABLE_SPACE;
 
     /**
-     * Tracks whether or not we are in the process of updating the popup, which might include a
-     * dismiss and show. In that case we don't want to let the world know we're dismissing because
-     * it's only temporary.
+     * Tracks whether synchronous dismissal handling should be ignored, either during a temporary
+     * update (dismiss and show) or while posting deferred {@link WindowManager.BadTokenException}
+     * callbacks.
      */
     private boolean mIgnoreDismissal;
 
@@ -717,8 +729,10 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
     /** Shows the popup. Will have no effect if the popup is already showing. */
     public void show() {
         if (mPopupWindow.isShowing()) return;
+        mHandler.removeCallbacks(mNotifyDismissListenersRunnable);
 
         if (mDismissOnScreenSizeChange) {
+            detachWindowBoundsChangeDetector();
             mWindowBoundsChangeDetector = new WindowBoundsChangeDetector(mRootView, this::dismiss);
         }
 
@@ -735,14 +749,29 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
      * @see PopupWindow#dismiss()
      */
     public void dismiss() {
+        detachWindowBoundsChangeDetector();
+        mPopupWindow.dismiss();
+        if (!mIgnoreDismissal) {
+            mContentView = null;
+            if (mHandler.hasCallbacks(mNotifyDismissListenersRunnable)) {
+                mHandler.removeCallbacks(mNotifyDismissListenersRunnable);
+                mNotifyDismissListenersRunnable.run();
+            }
+        }
+    }
+
+    private void detachWindowBoundsChangeDetector() {
         if (mWindowBoundsChangeDetector != null) {
             mWindowBoundsChangeDetector.detach();
             mWindowBoundsChangeDetector = null;
         }
-        mPopupWindow.dismiss();
-        if (!mIgnoreDismissal) {
-            mContentView = null;
-        }
+    }
+
+    private void cleanUpInternalState() {
+        detachWindowBoundsChangeDetector();
+        mRectProvider.stopObserving();
+        mViewportRectProvider.stopObserving();
+        mContentView = null;
     }
 
     /** Used for testing only. Explicitly trigger dismiss listeners. */
@@ -952,6 +981,21 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
         }
     }
 
+    /** Returns whether the popup may cover its anchor vertically, for testing. */
+    public boolean isVerticalOverlapAnchorForTesting() {
+        return mVerticalOverlapAnchor;
+    }
+
+    /** Returns the side of the anchor the popup prefers, for testing. */
+    public @HorizontalOrientation int getPreferredHorizontalOrientationForTesting() {
+        return mPreferredHorizontalOrientation;
+    }
+
+    /** Returns whether the popup takes the touches outside it, for testing. */
+    public boolean isTouchModalForTesting() {
+        return mPopupWindow.isTouchModal();
+    }
+
     /** Returns the soft input mode of the underlying popup window for testing. */
     public int getSoftInputModeForTesting() {
         return mPopupWindow.getSoftInputMode();
@@ -1159,7 +1203,8 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
             // mDismissOnTouchInteraction is true.
             boolean touchInterceptedByChild =
                     !touchInterceptedByClient
-                            && mPopupWindow.getContentView().dispatchTouchEvent(event);
+                            && assumeNonNull(mPopupWindow.getContentView())
+                                    .dispatchTouchEvent(event);
             if (!touchInterceptedByChild) {
                 mBeingDismissedByTouch = true;
                 mDismissedByInsideTouch = event.getAction() != MotionEvent.ACTION_OUTSIDE;
@@ -1189,7 +1234,7 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
         // See https://crbug.com/1212602 for details.
         if (!mRootView.isAttachedToWindow()) return;
 
-        mPopupWindow.getBackground().getPadding(mCachedPaddingRect);
+        assumeNonNull(mPopupWindow.getBackground()).getPadding(mCachedPaddingRect);
         int paddingX = mCachedPaddingRect.left + mCachedPaddingRect.right;
         int paddingY = mCachedPaddingRect.top + mCachedPaddingRect.bottom;
 
@@ -1246,6 +1291,7 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
             } finally {
                 mIgnoreDismissal = false;
             }
+            if (!mPopupWindow.isShowing()) return;
         }
 
         if (hasMinimalSize()) {
@@ -1376,8 +1422,21 @@ public class AnchoredPopupWindow implements OnTouchListener, RectProvider.Observ
             mPopupWindow.showAtLocation(
                     tokenProxyView, Gravity.TOP | Gravity.START, origin.x, origin.y);
         } catch (WindowManager.BadTokenException e) {
-            // Intentionally ignore BadTokenException. This can happen in a real edge case where
-            // parent.getWindowToken is not valid. See http://crbug.com/826052.
+            // Handle BadTokenException, which can happen when parent.getWindowToken() is no longer
+            // valid (http://crbug.com/826052). PopupWindow.showAtLocation() sets mIsShowing = true
+            // before WindowManager.addView() throws, leaving the PopupWindow in a broken showing
+            // state with an unattached decor view and active RectProvider observers. Clean up
+            // internal state synchronously and post dismiss listener notifications so callers that
+            // clear references on dismiss don't crash if they access them right after show().
+            mIgnoreDismissal = true;
+            if (mPopupWindow.isShowing()) {
+                mPopupWindow.dismiss();
+            }
+            mIgnoreDismissal = false;
+            mHandler.removeCallbacks(mDismissRunnable);
+            mHandler.removeCallbacks(mNotifyDismissListenersRunnable);
+            cleanUpInternalState();
+            mHandler.post(mNotifyDismissListenersRunnable);
         }
     }
 

@@ -9,8 +9,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyFloat;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,16 +31,19 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.Shadows;
 
+import org.chromium.base.Callback;
 import org.chromium.base.UnownedUserDataHost;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.NonNullObservableSupplier;
 import org.chromium.base.supplier.NullableObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplier;
+import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.cc.input.BrowserControlsState;
+import org.chromium.chrome.browser.browser_controls.BrowserControlsOffsetTagsInfo;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsVisibilityManager;
 import org.chromium.chrome.browser.browser_controls.BrowserStateBrowserControlsVisibilityDelegate;
@@ -82,6 +89,7 @@ import org.chromium.chrome.browser.user_education.UserEducationHelper;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.desktop_windowing.DesktopWindowStateManager;
 import org.chromium.components.browser_ui.device_lock.DeviceLockActivityLauncher;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.ActivityResultTracker;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.modaldialog.ModalDialogManager;
@@ -130,7 +138,9 @@ public class TopToolbarCoordinatorUnitTest {
     @Mock private ModalDialogManager mModalDialogManager;
     @Mock private SnackbarManager mSnackbarManager;
     @Mock private Runnable mOnSigninTapped;
-    @Mock private Runnable mOnDownloadButtonClicked;
+    @Mock private Profile mProfile;
+    @Mock private Profile mOtrProfile;
+    @Mock private Callback<Boolean> mOnDownloadButtonClicked;
     @Mock private View.OnLongClickListener mGlicLongClickListener;
 
     private final MonotonicObservableSupplier<AppMenuButtonHelper> mAppMenuButtonHelperSupplier =
@@ -154,8 +164,10 @@ public class TopToolbarCoordinatorUnitTest {
             ObservableSuppliers.createNullable();
     private final NonNullObservableSupplier<Boolean> mToolbarNavControlsEnabledSupplier =
             ObservableSuppliers.alwaysTrue();
-    private final MonotonicObservableSupplier<Profile> mProfileSupplier =
+    private final SettableMonotonicObservableSupplier<Profile> mProfileSupplier =
             ObservableSuppliers.createMonotonic();
+    private final SettableNonNullObservableSupplier<@ControlsPosition Integer>
+            mToolbarPositionSupplier = ObservableSuppliers.createNonNull(ControlsPosition.TOP);
 
     private Activity mActivity;
     private OmniboxResourceProvider mOmniboxResourceProvider;
@@ -226,6 +238,7 @@ public class TopToolbarCoordinatorUnitTest {
                         mHomeButtonCoordinator,
                         mTopControlsStacker,
                         mBrowserControlsVisibilityManager,
+                        mToolbarPositionSupplier,
                         /* incognitoWindowCountSupplier= */ () -> 0,
                         mProfileSupplier,
                         mOmniboxStubSupplier,
@@ -527,11 +540,92 @@ public class TopToolbarCoordinatorUnitTest {
     public void testGetTopControlVisibility() {
         when(mBrowserControlsVisibilityManager.getControlsPosition())
                 .thenReturn(ControlsPosition.TOP);
+        mToolbarPositionSupplier.set(ControlsPosition.TOP);
         assertEquals(TopControlVisibility.VISIBLE, mCoordinator.getTopControlVisibility());
 
+        // Toolbar position supplier updates before BrowserControlsVisibilityManager during
+        // position switches, so getTopControlVisibility() must reflect mToolbarPositionSupplier.
+        mToolbarPositionSupplier.set(ControlsPosition.BOTTOM);
+        assertEquals(TopControlVisibility.HIDDEN, mCoordinator.getTopControlVisibility());
+
+        // Reverse BOTTOM -> TOP Phase 1 transient state: BrowserControlsVisibilityManager still
+        // reports BOTTOM while mToolbarPositionSupplier has already switched to TOP.
         when(mBrowserControlsVisibilityManager.getControlsPosition())
                 .thenReturn(ControlsPosition.BOTTOM);
-        assertEquals(TopControlVisibility.HIDDEN, mCoordinator.getTopControlVisibility());
+        mToolbarPositionSupplier.set(ControlsPosition.TOP);
+        assertEquals(TopControlVisibility.VISIBLE, mCoordinator.getTopControlVisibility());
+    }
+
+    @Test
+    public void testUpdateOffsetTag() {
+        mCoordinator.setOverlayCoordinatorForTesting(mOverlayCoordinator);
+        BrowserControlsOffsetTagsInfo offsetTagsInfo = new BrowserControlsOffsetTagsInfo();
+
+        when(mBrowserControlsVisibilityManager.getControlsPosition())
+                .thenReturn(ControlsPosition.TOP);
+        mToolbarPositionSupplier.set(ControlsPosition.TOP);
+        mCoordinator.updateOffsetTag(offsetTagsInfo);
+        verify(mOverlayCoordinator).setOffsetTagInfo(offsetTagsInfo);
+
+        clearInvocations(mOverlayCoordinator);
+
+        // Ignore top-stacker offset tag updates once mToolbarPositionSupplier flips to BOTTOM, even
+        // before BrowserControlsVisibilityManager updates its position.
+        mToolbarPositionSupplier.set(ControlsPosition.BOTTOM);
+        mCoordinator.updateOffsetTag(null);
+        mCoordinator.updateOffsetTag(offsetTagsInfo);
+        verify(mOverlayCoordinator, never()).setOffsetTagInfo(any());
+
+        // Reverse BOTTOM -> TOP Phase 1 transient state: BrowserControlsVisibilityManager still
+        // reports BOTTOM while mToolbarPositionSupplier has already switched to TOP.
+        when(mBrowserControlsVisibilityManager.getControlsPosition())
+                .thenReturn(ControlsPosition.BOTTOM);
+        mToolbarPositionSupplier.set(ControlsPosition.TOP);
+        mCoordinator.updateOffsetTag(offsetTagsInfo);
+        verify(mOverlayCoordinator).setOffsetTagInfo(offsetTagsInfo);
+    }
+
+    @Test
+    public void testCaptureSizeAndHeightAnimationIgnoredWhenPositionBottom() {
+        mCoordinator.setOverlayCoordinatorForTesting(mOverlayCoordinator);
+        setUpVisibleRestingControls();
+        when(mBrowserControlsVisibilityManager.getContentOffset()).thenReturn(150);
+        when(mBrowserControlsVisibilityManager.getControlsPosition())
+                .thenReturn(ControlsPosition.TOP);
+
+        mToolbarPositionSupplier.set(ControlsPosition.TOP);
+        mCoordinator.onCaptureSizeUpdated();
+        verify(mOverlayCoordinator).setYOffset(0);
+
+        clearInvocations(mOverlayCoordinator);
+        mCoordinator.prepForHeightAdjustmentAnimation(0);
+        verify(mOverlayCoordinator).setOffsetTagInfo(null);
+        verify(mOverlayCoordinator).setYOffset(0);
+
+        clearInvocations(mOverlayCoordinator, mTopControlsStacker);
+
+        // During two-phase TOP -> BOTTOM transitions (e.g. synchronous bottom capture layout before
+        // BrowserControlsVisibilityManager updates its position), capture size and top control
+        // layer callbacks must be ignored once mToolbarPositionSupplier flips to BOTTOM.
+        mToolbarPositionSupplier.set(ControlsPosition.BOTTOM);
+        mCoordinator.onCaptureSizeUpdated();
+        mCoordinator.prepForHeightAdjustmentAnimation(0);
+        mCoordinator.onBrowserControlsOffsetUpdate(0, /* reachRestingPosition= */ true);
+        mCoordinator.onTopControlLayerHeightChanged(100, 0);
+        verify(mOverlayCoordinator, never()).setOffsetTagInfo(any());
+        verify(mOverlayCoordinator, never()).setYOffset(anyFloat());
+        verify(mTopControlsStacker, never()).isLayerAtBottom(anyInt());
+    }
+
+    private void setProfileForTtc() {
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
+        UserPrefs.setPrefServiceForTesting(
+                mProfile, AdaptiveToolbarPrefs.createPrefServiceForTesting());
+        // Supply an off-the-record profile so that the sign-in button, which needs native identity
+        // services, isn't initialized. The TTC pinned state is read from the original profile.
+        when(mOtrProfile.isOffTheRecord()).thenReturn(true);
+        when(mOtrProfile.getOriginalProfile()).thenReturn(mProfile);
+        mProfileSupplier.set(mOtrProfile);
     }
 
     @Test
@@ -550,29 +644,34 @@ public class TopToolbarCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.TTC)
     public void testTtcButtonShownOnlyWhenPinned() {
+        setProfileForTtc();
         TtcEntryPoint entryPoint = TtcEntryPoint.from(mWindowAndroid);
         entryPoint.setStateForTesting(/* shouldShow= */ true, /* active= */ false, () -> {});
         // TTC isn't the toolbar shortcut by default.
         assertFalse(mToolbarLayout.isTtcButtonWantedForTesting());
 
-        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(AdaptiveToolbarButtonVariant.TTC);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfile, AdaptiveToolbarButtonVariant.TTC);
         assertTrue(mToolbarLayout.isTtcButtonWantedForTesting());
 
         // Turning toolbar shortcuts off unpins it, and turning them back on pins it again.
-        AdaptiveToolbarPrefs.saveToolbarSettingsToggleState(false);
+        AdaptiveToolbarPrefs.saveToolbarSettingsToggleState(mProfile, false);
         assertFalse(mToolbarLayout.isTtcButtonWantedForTesting());
-        AdaptiveToolbarPrefs.saveToolbarSettingsToggleState(true);
+        AdaptiveToolbarPrefs.saveToolbarSettingsToggleState(mProfile, true);
         assertTrue(mToolbarLayout.isTtcButtonWantedForTesting());
 
         // Choosing another toolbar shortcut unpins it.
-        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(AdaptiveToolbarButtonVariant.SHARE);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfile, AdaptiveToolbarButtonVariant.SHARE);
         assertFalse(mToolbarLayout.isTtcButtonWantedForTesting());
     }
 
     @Test
     @EnableFeatures(ChromeFeatureList.TTC)
     public void testTtcButtonHiddenWhenTtcCannotRun() {
-        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(AdaptiveToolbarButtonVariant.TTC);
+        setProfileForTtc();
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfile, AdaptiveToolbarButtonVariant.TTC);
         TtcEntryPoint entryPoint = TtcEntryPoint.from(mWindowAndroid);
         entryPoint.setStateForTesting(/* shouldShow= */ true, /* active= */ false, () -> {});
         assertTrue(mToolbarLayout.isTtcButtonWantedForTesting());
@@ -627,6 +726,7 @@ public class TopToolbarCoordinatorUnitTest {
                 mHomeButtonCoordinator,
                 mTopControlsStacker,
                 mBrowserControlsVisibilityManager,
+                mToolbarPositionSupplier,
                 /* incognitoWindowCountSupplier= */ () -> 0,
                 mProfileSupplier,
                 mOmniboxStubSupplier,

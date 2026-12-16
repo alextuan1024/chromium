@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -19,18 +20,22 @@
 #include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
-#include "base/timer/timer.h"
 #include "base/types/optional_ref.h"
 #include "base/types/strong_alias.h"
+#include "build/build_config.h"
 #include "components/autofill/content/common/mojom/autofill_agent.mojom.h"
 #include "components/autofill/content/common/mojom/autofill_driver.mojom.h"
 #include "components/autofill/content/renderer/email_verification_handler.h"
 #include "components/autofill/content/renderer/form_autofill_util.h"
 #include "components/autofill/content/renderer/form_cache.h"
 #include "components/autofill/content/renderer/form_submission_tracker.h"
+#include "components/autofill/content/renderer/frame_bound_timer.h"
+#if !BUILDFLAG(IS_ANDROID)
 #include "components/autofill/content/renderer/javascript_autofill_tracker.h"
+#endif
 #include "components/autofill/content/renderer/timing.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/dense_set.h"
@@ -44,6 +49,7 @@
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-forward.h"
+#include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/public/web/web_autofill_client.h"
 #include "third_party/blink/public/web/web_autofill_state.h"
 #include "third_party/blink/public/web/web_element.h"
@@ -51,6 +57,10 @@
 #include "third_party/blink/public/web/web_form_element.h"
 #include "third_party/blink/public/web/web_input_element.h"
 #include "ui/accessibility/ax_mode.h"
+
+namespace content {
+class RenderFrame;
+}  // namespace content
 
 namespace autofill {
 
@@ -246,9 +256,9 @@ class AutofillAgent : public content::RenderFrameObserver,
   void GetPotentialLastFourCombinationsForStandaloneCvc(
       base::OnceCallback<void(const std::vector<std::string>&)>
           potential_matches) override;
-  void GetNonceForEmailVerification(
+  void GetEmailVerificationParams(
       FieldRendererId email_field_id,
-      GetNonceForEmailVerificationCallback callback) override;
+      GetEmailVerificationParamsCallback callback) override;
   void SendEmailVerificationToken(FieldRendererId email_field_id,
                                   const std::string& email,
                                   const std::string& token) override;
@@ -298,7 +308,8 @@ class AutofillAgent : public content::RenderFrameObserver,
   bool IsPrerendering() const;
 
   blink::WebFormControlElement last_queried_element() const {
-    return form_util::GetFormControlByRendererId(last_queried_element_id_);
+    return form_util::GetFormControlByRendererId(GetDocument(),
+                                                 last_queried_element_id_);
   }
 
   FieldDataManager& field_data_manager() const {
@@ -312,9 +323,11 @@ class AutofillAgent : public content::RenderFrameObserver,
   CustomFormControlScriptExecutor* custom_form_control_script_executor();
 
   // Extracts the `FormData` for the form with `form_id` (or the unowned form if
-  // `form_id.is_null()`) in `document`, including any custom form controls
-  // detected by `custom_form_control_script_executor()`.
-  std::optional<FormData> ExtractFormData(const blink::WebDocument& document,
+  // `form_id.is_null()`), including any custom form controls detected by
+  // `custom_form_control_script_executor()`.
+  // TODO(crbug.com/417307428): Remove the `document` parameter once
+  // `features::kAutofillRequireSameDocument` is cleaned up.
+  std::optional<FormData> ExtractFormData(blink::WebDocument document,
                                           FormRendererId form_id,
                                           CallTimerState::CallSite call_site);
 
@@ -417,20 +430,6 @@ class AutofillAgent : public content::RenderFrameObserver,
   void HandleFocusChangeComplete(bool focused_node_was_last_clicked,
                                  const SynchronousFormCache& form_cache);
 
-  // Called when the user has typed in the focused text field and then not typed
-  // for 5 seconds (the field had to be focused for this whole time).
-  // TODO(crbug.com/489659527): The inactivity timer currently only resets on
-  // typing for <input> text fields, and does not consider caret movement as
-  // activity. This is because `ObserveCaret` is only active for
-  // contenteditables and textareas. We could fix this by extending
-  // `ObserveCaret` to all text fields, but that might have performance
-  // implications due to the frequency of selectionchange events.
-  void OnInactivityTimerFired(FieldRendererId field_id);
-
-  // Handles scroll offset changes asynchronously because layout may still be
-  // updating while the scroll signal is dispatched.
-  void DidChangeScrollOffsetImpl();
-
   // Returns if a call to `AskForValuesToFill()` should be skipped.
   // Rate limits exist per field and per frame. See the function
   // body for further details.
@@ -453,7 +452,7 @@ class AutofillAgent : public content::RenderFrameObserver,
   //
   // Calls `callback(true)` asynchronously after the timer is completed.
   // Otherwise, calls `callback(false)` immediately.
-  void ExtractForms(base::OneShotTimer& timer,
+  void ExtractForms(FrameBoundOneShotTimer& timer,
                     base::OnceCallback<void(bool)> callback);
 
   // This function can be implemented through the one above, but it exists to
@@ -462,7 +461,7 @@ class AutofillAgent : public content::RenderFrameObserver,
   // running) is expensive.
   // Called when `element` is added/reassociated dynamically in the DOM.
   void ExtractFormsAndNotifyPasswordAutofillAgent(
-      base::OneShotTimer& timer,
+      FrameBoundOneShotTimer& timer,
       const blink::WebElement& element);
 
   void ExtractFormsUnthrottled(base::OnceCallback<void(bool)> callback,
@@ -476,14 +475,23 @@ class AutofillAgent : public content::RenderFrameObserver,
 
   // Extracts custom form controls in the current document and returns those
   // belonging to `form_id` (or the unowned form if `form_id.is_null()`).
+  // TODO(crbug.com/417307428): Remove the `document` parameter once
+  // `features::kAutofillRequireSameDocument` is cleaned up.
   std::vector<CustomFormControl> ExtractCustomFormControlsForForm(
-      const blink::WebDocument& document,
+      blink::WebDocument document,
       FormRendererId form_id);
+
+  // Must be called whenever the browser may have displayed Autofill
+  // suggestions.
+  void OnMaybeMadeSuggestionsVisible();
 
   // Hides any currently showing Autofill popup.
   void HidePopup();
 
   gfx::Rect GetCaretBounds() const;
+
+  // Stops all timers owned by `AutofillAgent`.
+  void StopTimers();
 
   // Helpers for SelectFieldOptionsChanged() and
   // DataListOptionsChanged(), which get called after a timer that is restarted
@@ -491,12 +499,14 @@ class AutofillAgent : public content::RenderFrameObserver,
   void BatchSelectOptionChange(FieldRendererId element_id);
   void BatchDataListOptionChange(FieldRendererId element_id);
 
+#if !BUILDFLAG(IS_ANDROID)
   // Called when a custom JavaScript autofill is detected by
   // `JavaScriptAutofillTracker`.
   void OnJavaScriptAutofillDetected(
       blink::WebFormControlElement trigger_field,
       std::vector<mojom::JavaScriptFieldModificationPtr> field_modifications,
       base::TimeTicks detection_start_timestamp);
+#endif
 
   // Stores immutable configuration this agent was created with. It contains
   // features and settings that are specific to the client using this agent.
@@ -516,10 +526,24 @@ class AutofillAgent : public content::RenderFrameObserver,
   std::vector<std::pair<FieldRendererId, blink::WebAutofillState>>
       previewed_elements_;
 
-  // Whether the Autofill popup is possibly visible.  This is tracked as a
-  // performance improvement, so that the IPC channel isn't flooded with
-  // messages to close the Autofill popup when it can't possibly be showing.
-  bool is_popup_possibly_visible_ = false;
+  class {
+   public:
+    // Whether the Autofill popup is possibly visible. This serves two purposes:
+    // - As a performance improvement so that the browser process isn't flooded
+    //   with HidePopup() calls when no popup is visible.
+    // - Cancel pending HidePopup() triggered asynchronously by
+    //   DidChangeScrollOffset().
+    //
+    // It is not fully reliable though because the browser may effectively
+    // process AskForValuesToFill() and HidePopup() in the wrong order. See
+    // crbug.com/595576258.
+    bool is_maybe_visible() const { return maybe_visible_; }
+    void Reset() { *this = {}; }
+
+   private:
+    friend void AutofillAgent::OnMaybeMadeSuggestionsVisible();
+    bool maybe_visible_ = false;
+  } popup_state_;
 
   bool last_left_mouse_down_or_gesture_tap_in_node_caused_focus_ = false;
 
@@ -557,7 +581,9 @@ class AutofillAgent : public content::RenderFrameObserver,
     PendingRefillList& operator=(const PendingRefillList&) = delete;
     ~PendingRefillList();
 
-    void Add(const FillId& fill_id, base::OnceCallback<void(bool)> callback);
+    void Add(const FillId& fill_id,
+             base::OnceCallback<void(bool)> callback,
+             content::RenderFrame& render_frame);
 
     void Fulfill(const FillId& fill_id) {
       RunAndRemove(fill_id, /*fulfilled=*/true);
@@ -578,16 +604,19 @@ class AutofillAgent : public content::RenderFrameObserver,
   bool was_last_action_fill_ = false;
 
   // Timers for throttling handling of frequent events.
-  std::map<FieldRendererId, base::OneShotTimer>
+  std::map<FieldRendererId, FrameBoundOneShotTimer>
       select_option_change_batch_timer_;
-  base::OneShotTimer datalist_option_change_batch_timer_;
+  FrameBoundOneShotTimer datalist_option_change_batch_timer_{
+      *unsafe_render_frame(), blink::TaskType::kInternalAutofill};
   // TODO(crbug.com/40267764): Merge some or all of these timers?
-  base::OneShotTimer process_forms_after_dynamic_change_timer_;
-  base::OneShotTimer process_forms_form_extraction_timer_;
-  base::OneShotTimer process_forms_form_extraction_with_response_timer_;
-  // Timer to track inactivity (field editing started and then stopped without
-  // losing focus) for triggering the autosuggest nudge.
-  base::OneShotTimer inactivity_timer_;
+  FrameBoundOneShotTimer process_forms_after_dynamic_change_timer_{
+      *unsafe_render_frame(), blink::TaskType::kInternalAutofill};
+  FrameBoundOneShotTimer process_forms_form_extraction_timer_{
+      *unsafe_render_frame(), blink::TaskType::kInternalAutofill};
+  FrameBoundOneShotTimer process_forms_form_extraction_with_response_timer_{
+      *unsafe_render_frame(), blink::TaskType::kInternalAutofill};
+  FrameBoundOneShotTimer hide_popup_on_scroll_timer_{
+      *unsafe_render_frame(), blink::TaskType::kInternalUserInteraction};
 
   // True iff DidDispatchDOMContentLoadedEvent() fired since the last
   // navigation.
@@ -610,21 +639,26 @@ class AutofillAgent : public content::RenderFrameObserver,
   // heuristics for that form.
   form_util::ButtonTitlesCache button_titles_cache_;
 
-  // State for, and only for, HandleFocusChangeComplete().
+  // State for ObserveCaret() and HandleCaretMovedInFormField().
+  // See those functions for details.
   struct Caret {
+   public:
+    explicit Caret(content::RenderFrame& render_frame);
+
    private:
+    friend void AutofillAgent::StopTimers();
     friend void AutofillAgent::ObserveCaret(blink::WebElement element);
     friend void AutofillAgent::HandleCaretMovedInFormField(
         blink::WebElement element,
         blink::WebDOMEvent event);
-    // Removes the caret listener from the currently observed WebElement (if
+    // Removes the caret listener for the currently observed WebElement (if
     // any).
     base::ScopedClosureRunner remove_listener;
     // The last time a CaretMovedInFormField().
     base::Time time_of_last_event;
-    // The timer for the next CaretMovedInFormField().
-    base::OneShotTimer timer;
-  } caret_state_;
+    // The timer for the next mojom::AutofillDriver::CaretMovedInFormField().
+    FrameBoundOneShotTimer timer;
+  } caret_state_{*unsafe_render_frame()};
 
   struct {
     base::TimeTicks last_autofill_agent_reset = base::TimeTicks::Now();
@@ -653,9 +687,11 @@ class AutofillAgent : public content::RenderFrameObserver,
 
   EmailVerificationHandler email_verification_handler_;
 
+#if !BUILDFLAG(IS_ANDROID)
   // Tracks when an autofill operation is performed on a form via JavaScript,
   // and not via regular Chrome Autofill.
   JavaScriptAutofillTracker javascript_autofill_tracker_;
+#endif
 
   base::ScopedClosureRunner form_element_intersection_observer_;
 

@@ -139,6 +139,22 @@ void LayoutEmbeddedContent::PropagateZoomFactor(double zoom_factor) {
   }
 }
 
+void LayoutEmbeddedContent::PropagateIsInCanvasSubtree(
+    bool is_in_canvas_subtree) {
+  NOT_DESTROYED();
+  if (auto* child_frame_view =
+          DynamicTo<LocalFrameView>(GetEmbeddedContentView())) {
+    child_frame_view->GetFrame().SetIsInCanvasSubtree(is_in_canvas_subtree);
+  }
+}
+
+bool LayoutEmbeddedContent::IsPointInEmbeddedContent(
+    const PhysicalOffset& point) const {
+  NOT_DESTROYED();
+  return PhysicalContentBoxRect().Contains(point) &&
+         ReplacedContentRect().Contains(point);
+}
+
 bool LayoutEmbeddedContent::NodeAtPointOverEmbeddedContentView(
     HitTestResult& result,
     const HitTestLocation& hit_test_location,
@@ -154,10 +170,8 @@ bool LayoutEmbeddedContent::NodeAtPointOverEmbeddedContentView(
   // content does not cover, or the resizer area).
   if ((inside || hit_test_location.IsRectBasedTest()) && !had_result &&
       result.InnerNode() == GetNode()) {
-    bool is_over_content_view =
-        PhysicalContentBoxRect().Contains(result.LocalPoint()) &&
-        ReplacedContentRect().Contains(result.LocalPoint()) &&
-        !result.IsOverResizer();
+    bool is_over_content_view = IsPointInEmbeddedContent(result.LocalPoint()) &&
+                                !result.IsOverResizer();
     result.SetIsOverEmbeddedContentView(is_over_content_view);
   }
   return inside;
@@ -296,6 +310,10 @@ void LayoutEmbeddedContent::StyleDidChange(
   if (!old_style || new_style.EffectiveZoom() != old_style->EffectiveZoom()) {
     PropagateZoomFactor(new_style.EffectiveZoom());
   }
+  if (!old_style ||
+      new_style.IsInCanvasSubtree() != old_style->IsInCanvasSubtree()) {
+    PropagateIsInCanvasSubtree(new_style.IsInCanvasSubtree());
+  }
 
   if (old_style &&
       new_style.VisibleToHitTesting() == old_style->VisibleToHitTesting()) {
@@ -357,6 +375,7 @@ void LayoutEmbeddedContent::UpdateOnEmbeddedContentViewChange() {
       UpdateGeometry(*embedded_content_view);
     }
     PropagateZoomFactor(Style().EffectiveZoom());
+    PropagateIsInCanvasSubtree(Style().IsInCanvasSubtree());
     if (Style().Visibility() != EVisibility::kVisible) {
       embedded_content_view->Hide();
     } else {

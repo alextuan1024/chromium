@@ -6,6 +6,8 @@
 
 #include <stddef.h>
 
+#include <algorithm>
+#include <functional>
 #include <set>
 #include <vector>
 
@@ -889,14 +891,9 @@ TEST_F(VisitDatabaseTest, GetVisibleVisitsInRange) {
   options.policy_for_404_visits = VisitQuery404sPolicy::kInclude404s;
   GetVisibleVisitsInRange(options, &results);
   ASSERT_EQ(3U, results.size());
-#if !defined(ANDROID)
   // We should not get the first or the second visit (duplicates of the sixth)
   // or the redirect or subframe visits.
   EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[5]));
-#else
-  // On Android, the one with app_id is chosen among the duplicates.
-  EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[1]));
-#endif
 
   EXPECT_THAT(results[1], MatchesVisitInfo(test_visit_rows[3]));
   // Based on `options.policy_for_404_visits`, we should get the 404 visit.
@@ -907,14 +904,9 @@ TEST_F(VisitDatabaseTest, GetVisibleVisitsInRange) {
   GetVisibleVisitsInRange(options, &results);
   // We shouldn't get the 404 visit anymore.
   ASSERT_EQ(2U, results.size());
-#if !defined(ANDROID)
   // We should not get the first or the second visit (duplicates of the sixth)
   // or the redirect or subframe visits.
   EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[5]));
-#else
-  // On Android, the one with app_id is chosen among the duplicates.
-  EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[1]));
-#endif
 
   // Query the visits with app_id. Only those with the matching app_id will be
   // returned. With app_id, the second visit is not a duplicate of the sixth.
@@ -1326,30 +1318,19 @@ TEST_F(VisitDatabaseTest, GetVisibleVisitsForURL) {
   int url_id = test_visit_rows[0].url_id;
   GetVisibleVisitsForURL(url_id, options, &results);
   ASSERT_EQ(1U, results.size());
-#if !defined(ANDROID)
   // We should not get the first, the second or the sixth (duplicates of the
   // seventh), the eighth or ninth (404), or any other urls, redirects or
   // subframe visits.
   EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[6]));
-#else
-  // On Android, the one with app_id is chosen among the duplicates.
-  EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[5]));
-#endif
 
   // Repeat the same query, but include 404s.
   options.policy_for_404_visits = VisitQuery404sPolicy::kInclude404s;
   GetVisibleVisitsForURL(url_id, options, &results);
   ASSERT_EQ(1U, results.size());
-#if !defined(ANDROID)
   // We should not get the first, the second, the sixth, the seventh, or the
   // eighth (duplicates of the ninth) or any other urls, redirects or subframe
   // visits.
   EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[8]));
-#else
-  // On Android, the ones with an app_id are chosen among the duplicates. Visit
-  // 8 is the most recent of those.
-  EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[7]));
-#endif
 
   // Query the visits with app_id, excluding 404s. Only non-404 visits matching
   // both url id (1,2,6,7) and app id(2,3,4,6) will be returned(2, 6) -> 6
@@ -1384,13 +1365,7 @@ TEST_F(VisitDatabaseTest, GetVisibleVisitsForURL) {
   options.duplicate_policy = QueryOptions::REMOVE_DUPLICATES_PER_DAY;
   GetVisibleVisitsForURL(url_id, options, &results);
   ASSERT_EQ(3U, results.size());
-#if !defined(ANDROID)
   EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[8]));
-#else
-  // On Android, the ones with an `app_id` are chosen among the duplicates.
-  // Visit 8 is the most recent of those.
-  EXPECT_THAT(results[0], MatchesVisitInfo(test_visit_rows[7]));
-#endif
   EXPECT_THAT(results[1], MatchesVisitInfo(test_visit_rows[5]));
   EXPECT_THAT(results[2], MatchesVisitInfo(test_visit_rows[1]));
 
@@ -2653,9 +2628,60 @@ TEST_F(VisitDatabaseTest, FillVisitVectorEmplaceBack) {
   EXPECT_EQ(50u, visits.size());
 
   // Verify visits are in descending time order.
-  for (size_t i = 1; i < visits.size(); i++) {
-    EXPECT_GE(visits[i - 1].visit_time, visits[i].visit_time);
-  }
+  EXPECT_TRUE(
+      std::ranges::is_sorted(visits, std::greater(), &VisitRow::visit_time));
+}
+
+TEST_F(VisitDatabaseTest,
+       RemoveDuplicatesPerDayKeepsNewestVisitRegardlessOfAppId) {
+  const URLID url_id = 1;
+  const ui::PageTransition transition = ui::PageTransitionFromInt(
+      ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_CHAIN_START |
+      ui::PAGE_TRANSITION_CHAIN_END);
+  const Time day1_noon =
+      Time::Now().LocalMidnight() - base::Days(1) + base::Hours(12);
+  const Time day1_later = day1_noon + base::Hours(3);
+  const Time day2_morning = Time::Now().LocalMidnight() + base::Hours(10);
+
+  // Day 1 has an earlier visit with an app_id and a later visit without one.
+  // Day 2 has another visit to the same URL without an app_id.
+  VisitRow day1_app_visit(url_id, day1_noon, 0, transition, 0, true, 0);
+  day1_app_visit.source = SOURCE_BROWSED;
+  day1_app_visit.app_id = "org.chromium.dino";
+  ASSERT_TRUE(AddVisit(&day1_app_visit));
+
+  VisitRow day1_browser_visit(url_id, day1_later, 0, transition, 0, true, 0);
+  day1_browser_visit.source = SOURCE_BROWSED;
+  ASSERT_TRUE(AddVisit(&day1_browser_visit));
+
+  VisitRow day2_browser_visit(url_id, day2_morning, 0, transition, 0, true, 0);
+  day2_browser_visit.source = SOURCE_BROWSED;
+  ASSERT_TRUE(AddVisit(&day2_browser_visit));
+
+  // Baseline: keeping all duplicates returns all three visits in reverse
+  // chronological order.
+  VisitVector results;
+  QueryOptions keep_all_options;
+  keep_all_options.duplicate_policy = QueryOptions::KEEP_ALL_DUPLICATES;
+  GetVisibleVisitsInRange(keep_all_options, &results);
+  ASSERT_EQ(3U, results.size());
+  EXPECT_THAT(results[0], MatchesVisitInfo(day2_browser_visit));
+  EXPECT_THAT(results[1], MatchesVisitInfo(day1_browser_visit));
+  EXPECT_THAT(results[2], MatchesVisitInfo(day1_app_visit));
+
+  // Under REMOVE_DUPLICATES_PER_DAY, the newest visit of each day is kept,
+  // even if an older visit on the same day has an app_id.
+  QueryOptions per_day_options;
+  per_day_options.duplicate_policy = QueryOptions::REMOVE_DUPLICATES_PER_DAY;
+  GetVisibleVisitsInRange(per_day_options, &results);
+  ASSERT_EQ(2U, results.size());
+  EXPECT_THAT(results[0], MatchesVisitInfo(day2_browser_visit));
+  EXPECT_THAT(results[1], MatchesVisitInfo(day1_browser_visit));
+
+  GetVisibleVisitsForURL(url_id, per_day_options, &results);
+  ASSERT_EQ(2U, results.size());
+  EXPECT_THAT(results[0], MatchesVisitInfo(day2_browser_visit));
+  EXPECT_THAT(results[1], MatchesVisitInfo(day1_browser_visit));
 }
 
 }  // namespace history

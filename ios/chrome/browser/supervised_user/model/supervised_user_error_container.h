@@ -50,9 +50,8 @@ class SupervisedUserErrorContainer
   // error page UI.
   class SupervisedUserErrorInfo {
    public:
-    SupervisedUserErrorInfo(
-        supervised_user::WebFilteringResult filtering_result,
-        bool is_main_frame);
+    explicit SupervisedUserErrorInfo(
+        supervised_user::WebFilteringResult filtering_result);
     SupervisedUserErrorInfo() = delete;
     SupervisedUserErrorInfo(const SupervisedUserErrorInfo& other) = delete;
     SupervisedUserErrorInfo& operator=(const SupervisedUserErrorInfo& other) =
@@ -61,27 +60,27 @@ class SupervisedUserErrorContainer
     supervised_user::WebFilteringResult filtering_result() const {
       return filtering_result_;
     }
-    bool is_main_frame() const { return is_main_frame_; }
 
    private:
     supervised_user::WebFilteringResult filtering_result_;
-    bool is_main_frame_;
   };
 
   // Stores info associated with a supervised user interstitial error page.
   void SetSupervisedUserErrorInfo(
       std::unique_ptr<SupervisedUserErrorInfo> error_info);
 
-  // Returns and moves ownership of currently stored info associated with an
-  // error page.
-  std::unique_ptr<SupervisedUserErrorInfo> ReleaseSupervisedUserErrorInfo() {
-    return std::move(supervised_user_error_info_);
+  // Returns the info for the most recent blocked main-frame navigation, or
+  // `nullptr` if no main-frame navigation has been blocked in this `WebState`.
+  // Not cleared when the error page is built, so non-null does not mean an
+  // interstitial is currently shown.
+  const SupervisedUserErrorInfo* supervised_user_error_info() const {
+    return supervised_user_error_info_.get();
   }
 
   // Creates an instance of the SupervisedUserInterstitial from the
   // provided `error_info`.
   std::unique_ptr<supervised_user::SupervisedUserInterstitial>
-  CreateSupervisedUserInterstitial(SupervisedUserErrorInfo& error_info);
+  CreateSupervisedUserInterstitial(const SupervisedUserErrorInfo& error_info);
 
   // Dispatches a supervised user interstitial command to the given
   // `interstitial` for execution.
@@ -91,6 +90,11 @@ class SupervisedUserErrorContainer
 
   // Checks if the `url` host has been already requested for approval.
   bool IsRemoteApprovalPendingForUrl(const GURL& url);
+
+  // Returns true if local web approvals should be offered in this `WebState`,
+  // which is true when a `ParentAccessCommands` handler is attached or when
+  // `supervised_user::kHideLocalWebApprovalWithoutHandler` is disabled.
+  bool IsLocalWebApprovalSupported() const;
 
   void OnUrlFilteringServiceChanged() override;
 

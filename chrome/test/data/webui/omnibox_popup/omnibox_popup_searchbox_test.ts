@@ -11,6 +11,7 @@ import type {MetricsReporter} from 'chrome://resources/js/metrics_reporter/metri
 import {PromiseResolver} from 'chrome://resources/js/promise_resolver.js';
 import {KeywordType, RenderType, SelectionDirection, SelectionLineState, SelectionStep, SideType} from 'chrome://resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
 import type {TabInfo} from 'chrome://resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
+import {InputType} from 'chrome://resources/mojo/components/omnibox/composebox/composebox_query.mojom-webui.js';
 import {assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertNotReached, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {createAutocompleteResult, createMatchKeywordModel, createSearchMatch, createSuggestTemplateInfo} from 'chrome://webui-test/cr_components/searchbox/searchbox_test_utils.js';
 import {MockTimer} from 'chrome://webui-test/mock_timer.js';
@@ -164,11 +165,16 @@ suite('OmniboxPopupSearchboxTest', function() {
       composeboxShowContextMenuDescription: false,
       addContext: 'Add tabs and more',
       contextButtonShapeIsOblong: false,
-      contextualMenuUsePecApi: false,
       omniboxSearchOrTypeUrlPlaceholder: 'Search $1 or type a URL',
       omniboxAskOrTypeUrlPlaceholder: 'Ask $1 or type a URL',
     });
     testProxy = new TestSearchboxBrowserProxy();
+    testProxy.handler.setPromiseResolveFor<'getInputState'>('getInputState', {
+      state: {
+        ...createDefaultInputState(),
+        allowedInputTypes: [InputType.kBrowserTab, InputType.kLensImage],
+      },
+    });
     SearchboxBrowserProxy.setInstance(testProxy);
     handler = TestMock.fromClass(OmniboxPopupPageHandlerRemote);
     // Returns no AIM hint by default. Unlike a result set on the mock, this
@@ -203,13 +209,12 @@ suite('OmniboxPopupSearchboxTest', function() {
 
     // Ensure input element was updated with correct text and selection.
     const lastInput = searchbox.$.input.lastInput();
-    assertTrue(!!lastInput);
     assertEquals(testText, lastInput.text);
     const input = searchbox.$.input.inputElement;
     assertEquals(0, input.selectionStart);
     assertEquals(0, input.selectionEnd);
     assertEquals(testText, searchbox.lastQueriedInput);
-    assertEquals(-1, searchbox.selectedMatchIndex);
+    assertEquals(-1, searchbox.selection.line);
     assertFalse(searchbox.dropdownIsVisible);
     assertEquals(1, testProxy.handler.getCallCount('stopAutocomplete'));
     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
@@ -378,43 +383,40 @@ suite('OmniboxPopupSearchboxTest', function() {
       });
 
   test('EnterKeySubmitsVerbatimMatchWhenNoMatchSelected', async () => {
-    for (const virtualFocus of [false, true]) {
-      searchbox.virtualFocusEnabled = virtualFocus;
-      testProxy.handler.resetResolver('openAutocompleteMatch');
+    testProxy.handler.resetResolver('openAutocompleteMatch');
 
-      callbackRouter.setInputState(createDefaultOmniboxInputState({
-        text: 'chrome://version',
-      }));
-      await microtasksFinished();
+    callbackRouter.setInputState(createDefaultOmniboxInputState({
+      text: 'chrome://version',
+    }));
+    await microtasksFinished();
 
-      assertEquals(-1, searchbox.selectedMatchIndex);
+    assertEquals(-1, searchbox.selection.line);
 
-      await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-        key: 'Enter',
-        cancelable: true,
-      }));
-      await microtasksFinished();
+    await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+      key: 'Enter',
+      cancelable: true,
+    }));
+    await microtasksFinished();
 
-      const [
-        resultSequenceId,
-        line,
-        url,
-        areMatchesShowing,
-        mouseButton,
-        modifiers,
-        viaKeyboard,
-      ] = await testProxy.handler.whenCalled('openAutocompleteMatch');
-      assertEquals(0, resultSequenceId);
-      assertEquals(-1, line);
-      assertEquals('', url);
-      assertFalse(areMatchesShowing);
-      assertEquals(0, mouseButton);
-      assertFalse(modifiers.altKey);
-      assertFalse(modifiers.ctrlKey);
-      assertFalse(modifiers.metaKey);
-      assertFalse(modifiers.shiftKey);
-      assertTrue(viaKeyboard);
-    }
+    const [
+      resultSequenceId,
+      line,
+      url,
+      areMatchesShowing,
+      mouseButton,
+      modifiers,
+      viaKeyboard,
+    ] = await testProxy.handler.whenCalled('openAutocompleteMatch');
+    assertEquals(0, resultSequenceId);
+    assertEquals(-1, line);
+    assertEquals('', url);
+    assertFalse(areMatchesShowing);
+    assertEquals(0, mouseButton);
+    assertFalse(modifiers.altKey);
+    assertFalse(modifiers.ctrlKey);
+    assertFalse(modifiers.metaKey);
+    assertFalse(modifiers.shiftKey);
+    assertTrue(viaKeyboard);
   });
 
   // Dispatches a keydown for Ctrl itself, as when the user presses Ctrl while
@@ -443,44 +445,41 @@ suite('OmniboxPopupSearchboxTest', function() {
   test(
       'CtrlEnterInKeywordModeSubmitsVerbatimMatchWhenNoMatchSelected',
       async () => {
-        for (const virtualFocus of [false, true]) {
-          searchbox.virtualFocusEnabled = virtualFocus;
-          testProxy.handler.resetResolver('openAutocompleteMatch');
+        testProxy.handler.resetResolver('openAutocompleteMatch');
 
-          callbackRouter.setInputState(createDefaultOmniboxInputState({
-            text: '',
-            userInputInProgress: true,
-            isFocused: true,
-            keywordModel: {
-              type: KeywordType.kInKeyword,
-              keyword: 'youtube.com',
-              displayText: 'Search YouTube',
-              iconPath: '',
-              placeholder: '',
-            },
-          }));
-          await microtasksFinished();
-          assertTrue(searchbox.inKeywordMode);
-          assertEquals(-1, searchbox.selectedMatchIndex);
+        callbackRouter.setInputState(createDefaultOmniboxInputState({
+          text: '',
+          userInputInProgress: true,
+          isFocused: true,
+          keywordModel: {
+            type: KeywordType.kInKeyword,
+            keyword: 'youtube.com',
+            displayText: 'Search YouTube',
+            iconPath: '',
+            placeholder: '',
+          },
+        }));
+        await microtasksFinished();
+        assertTrue(searchbox.inKeywordMode);
+        assertEquals(-1, searchbox.selection.line);
 
-          // Press Ctrl in the omnibox first, so that keyword mode is why
-          // Ctrl+Enter acts as a normal Enter.
-          pressCtrlInOmnibox();
-          await microtasksFinished();
-          await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-            key: 'Enter',
-            ctrlKey: true,
-            cancelable: true,
-          }));
-          await microtasksFinished();
+        // Press Ctrl in the omnibox first, so that keyword mode is why
+        // Ctrl+Enter acts as a normal Enter.
+        pressCtrlInOmnibox();
+        await microtasksFinished();
+        await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+          key: 'Enter',
+          ctrlKey: true,
+          cancelable: true,
+        }));
+        await microtasksFinished();
 
-          assertEquals(0, testProxy.handler.getCallCount('openPopupSelection'));
-          const [, line, , , , modifiers, viaKeyboard] =
-              await testProxy.handler.whenCalled('openAutocompleteMatch');
-          assertEquals(-1, line);
-          assertTrue(modifiers.ctrlKey);
-          assertTrue(viaKeyboard);
-        }
+        assertEquals(0, testProxy.handler.getCallCount('openPopupSelection'));
+        const [, line, , , , modifiers, viaKeyboard] =
+            await testProxy.handler.whenCalled('openAutocompleteMatch');
+        assertEquals(-1, line);
+        assertTrue(modifiers.ctrlKey);
+        assertTrue(viaKeyboard);
       });
 
   test('CtrlEnterAddsDotComOnlyIfCtrlWasPressedInOmnibox', async () => {
@@ -490,7 +489,7 @@ suite('OmniboxPopupSearchboxTest', function() {
       isFocused: true,
     }));
     await microtasksFinished();
-    assertEquals(-1, searchbox.selectedMatchIndex);
+    assertEquals(-1, searchbox.selection.line);
 
     // Ctrl was pressed before the omnibox had focus, e.g. to focus it with
     // Ctrl+L from the page, so only Enter is seen with Ctrl held. Like the
@@ -554,7 +553,7 @@ suite('OmniboxPopupSearchboxTest', function() {
     }));
     await microtasksFinished();
     assertFalse(searchbox.inKeywordMode);
-    assertEquals(-1, searchbox.selectedMatchIndex);
+    assertEquals(-1, searchbox.selection.line);
 
     pressCtrlInOmnibox();
     await microtasksFinished();
@@ -610,7 +609,7 @@ suite('OmniboxPopupSearchboxTest', function() {
       key: 'ArrowDown',
     }));
     await microtasksFinished();
-    assertEquals(1, searchbox.selectedMatchIndex);
+    assertEquals(1, searchbox.selection.line);
     assertEquals('apple', inputEl.value);
   }
 
@@ -655,7 +654,7 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertEquals('apple', searchbox.getInputElement().inputElement.value);
     assertTrue(searchbox.dropdownIsVisible);
     assertEquals(2, searchbox.result?.matches.length);
-    assertEquals(1, searchbox.selectedMatchIndex);
+    assertEquals(1, searchbox.selection.line);
   });
 
   test('HandlesSelectionChange', async () => {
@@ -779,43 +778,99 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertFalse(searchbox.dropdownIsVisible);
   });
 
-  // TODO(crbug.com/529516876): Fix and re-enable
-  test.skip('SuppressesSelectionChangedDuringComposition', async () => {
-    // Focus the input so it's the active element.
-    const input = searchbox.$.input.inputElement;
-    input.focus();
+  // Shows "exa[mple.com]", i.e. the results for "exa", whose default match
+  // inline autocompletes "mple.com".
+  async function showInlineAutocompletion() {
+    searchbox.lastQueriedInput = 'exa';
+    searchbox.activeQueryId = 0;
+    testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+      input: 'exa',
+      matches: [
+        createSearchMatch({
+          allowedToBeDefaultMatch: true,
+          fillIntoEdit: 'example.com',
+          inlineAutocompletion: 'mple.com',
+        }),
+      ],
+    }));
+    await microtasksFinished();
+    assertTrue(searchbox.dropdownIsVisible);
+    assertEquals('example.com', searchbox.$.input.inputElement.value);
+    const lastInput = searchbox.$.input.lastInput();
+    assertEquals('mple.com', lastInput.inline);
+  }
+
+  test('ResultsWithoutMatchesKeepInlineAutocompletion', async () => {
+    await showInlineAutocompletion();
+
+    // Results without matches arrive, e.g. when moving the window stops
+    // autocomplete.
+    testProxy.page.autocompleteResultChanged(
+        createAutocompleteResult({input: 'exa', matches: []}));
     await microtasksFinished();
 
+    // The dropdown closes, but the inline autocompletion is kept.
+    assertFalse(searchbox.dropdownIsVisible);
+    assertEquals('example.com', searchbox.$.input.inputElement.value);
+    const lastInput = searchbox.$.input.lastInput();
+    assertEquals('exa', lastInput.text);
+    assertEquals('mple.com', lastInput.inline);
+  });
+
+  test(
+      'ResultsWithoutMatchesRemoveInlineAutocompletionFromOlderResults',
+      async () => {
+        await showInlineAutocompletion();
+
+        // The user types the next character of the inline autocompletion,
+        // which keeps the rest of it until the results for "exam" arrive.
+        searchbox.$.input.setInput({text: 'exam', inline: 'ple.com'});
+        searchbox.lastQueriedInput = 'exam';
+        await microtasksFinished();
+
+        // Results without matches arrive for "exam". The inline
+        // autocompletion came from the results for "exa", so it's removed.
+        testProxy.page.autocompleteResultChanged(
+            createAutocompleteResult({input: 'exam', matches: []}));
+        await microtasksFinished();
+
+        assertFalse(searchbox.dropdownIsVisible);
+        assertEquals('exam', searchbox.$.input.inputElement.value);
+        const lastInput = searchbox.$.input.lastInput();
+        assertEquals('', lastInput.inline);
+      });
+
+  test('SuppressesSelectionChangedDuringComposition', async () => {
     callbackRouter.setInputState(createDefaultOmniboxInputState({
       text: 'CJK text',
       userInputInProgress: true,
       isFocused: true,
     }));
     await microtasksFinished();
+    const input = searchbox.$.input.inputElement;
+    assertEquals(searchbox.$.input, searchbox.shadowRoot.activeElement);
+    // Let the 'selectionchange' events for showing the text be delivered.
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    await microtasksFinished();
+
+    // Start an IME composition.
+    searchbox.$.input.dispatchEvent(new CustomEvent('compositionstart'));
     handler.reset();
 
-    // Send `focusin` event to clear `pendingFocusSelection_`.
-    searchbox.$.input.dispatchEvent(new Event('focusin', {bubbles: true}));
-    await microtasksFinished();
-
-    // Start IME composition.
-    searchbox.$.input.dispatchEvent(new CustomEvent('compositionstart'));
-    await microtasksFinished();
-
-    // Change selection while composing.
+    // The browser isn't told about a selection change while composing. Wait for
+    // Blink's own 'selectionchange' event, rather than dispatching one, so that
+    // it can't arrive after the composition ends.
+    const selectionChanged = eventToPromise('selectionchange', document);
     input.setSelectionRange(1, 4);
-    document.dispatchEvent(new Event('selectionchange'));
-    await microtasksFinished();
-
-    // Verify onSelectionChanged was suppressed.
+    await selectionChanged;
     assertEquals(0, handler.getCallCount('onSelectionChanged'));
 
-    // End IME composition.
+    // It's told about the selection once the composition ends.
     searchbox.$.input.dispatchEvent(new CustomEvent('compositionend'));
-    await microtasksFinished();
-
-    // Verify onSelectionChanged is sent once composition ends.
     assertEquals(1, handler.getCallCount('onSelectionChanged'));
+    const [selection] = handler.getArgs('onSelectionChanged')[0];
+    assertEquals(1, selection.start);
+    assertEquals(4, selection.end);
   });
 
   // Shows tab 1's draft in the focused input. Returns a list that collects the
@@ -1897,6 +1952,54 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertEquals('', input.value);
   });
 
+  test('ClearingPermanentTextWithDropdownClosedQueriesZps', async () => {
+    // Focus the omnibox on a web page whose zero-prefix query has finished
+    // without showing any suggestions, so the dropdown is closed.
+    const url = 'https://example.com/page';
+    callbackRouter.setInputState(createDefaultOmniboxInputState({
+      sequenceNumber: 5,
+      text: url,
+      selection: {start: 0, end: url.length},
+      fullUrl: url,
+      permanentDisplayText: url,
+      isFocused: true,
+    }));
+    await microtasksFinished();
+    assertFalse(searchbox.dropdownIsVisible);
+    handler.reset();
+    testProxy.handler.reset();
+
+    // Delete all of the permanent text (e.g. press Backspace).
+    const input = searchbox.$.input.inputElement;
+    input.value = '';
+    input.dispatchEvent(new InputEvent(
+        'input',
+        {inputType: 'deleteContentBackward', bubbles: true, composed: true}));
+    await microtasksFinished();
+
+    // Like `OmniboxEditModel::StartZeroSuggestRequest()` for the Views
+    // omnibox, this queries on-clobber zero-prefix suggestions for the page.
+    assertEquals(1, testProxy.handler.getCallCount('queryAutocomplete'));
+    const [, , queryText, , , , isOnFocus] =
+        testProxy.handler.getArgs('queryAutocomplete')[0];
+    assertEquals('', queryText);
+    assertTrue(isOnFocus);
+    // The backend is told that the input was cleared, with the sequence number
+    // of the input state set above.
+    assertEquals(1, handler.getCallCount('onInputCleared'));
+    assertEquals(5, handler.getArgs('onInputCleared')[0]);
+
+    // Its suggestions are shown once they arrive, with the input still empty.
+    testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+      queryId: searchbox.activeQueryId,
+      input: '',
+      matches: [createSearchMatch({fillIntoEdit: 'related to this page'})],
+    }));
+    await microtasksFinished();
+    assertTrue(searchbox.dropdownIsVisible);
+    assertEquals('', input.value);
+  });
+
   test('ClearingUserTextClosesDropdown', async () => {
     // Focus the omnibox on the New Tab Page and type some text.
     callbackRouter.setInputState(createDefaultOmniboxInputState({
@@ -2952,9 +3055,9 @@ suite('OmniboxPopupSearchboxTest', function() {
     }
   });
 
-  test('SetsPopupSelectionOnMatchIndexChange', async () => {
+  test('SetsPopupSelectionOnSelectionChange', async () => {
     // Initial state: nothing selected.
-    assertEquals(-1, searchbox.selectedMatchIndex);
+    assertEquals(-1, searchbox.selection.line);
 
     // Populate autocomplete result so match index 2 is valid and not out of
     // bounds.
@@ -2974,7 +3077,8 @@ suite('OmniboxPopupSearchboxTest', function() {
     testProxy.handler.reset();
 
     // Change selection to a valid match index.
-    searchbox.selectedMatchIndex = 2;
+    searchbox.setSelection(
+        {line: 2, state: SelectionLineState.kNormal, actionIndex: 0});
     await microtasksFinished();
 
     // Verify handler was notified with correct selection.
@@ -2985,8 +3089,8 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertEquals(SelectionLineState.kNormal, selection.state);
     assertEquals(0, selection.actionIndex);
 
-    // Reset selection to -1.
-    searchbox.selectedMatchIndex = -1;
+    // Reset selection to kDefaultSelection.
+    searchbox.setSelection(kDefaultSelection);
     await microtasksFinished();
 
     // Verify handler was notified with kDefaultSelection (line -1).
@@ -2998,7 +3102,7 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertEquals(0, selection.actionIndex);
   });
 
- test('InputWrapperFocusout', async () => {
+  test('InputWrapperFocusout', async () => {
     // Set input value to match results.
     searchbox.getInputElement().inputElement.value = 'hello';
     searchbox.lastQueriedInput = 'hello';
@@ -3045,156 +3149,159 @@ suite('OmniboxPopupSearchboxTest', function() {
     assertEquals(0, searchbox.getInputElement().inputElement.selectionEnd);
   });
 
- test('ComputePlaceholderText_OnTabSwitchAndStateReset', async () => {
-   callbackRouter.setDefaultSearchProvider(
-       '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
-       PlaceholderType.kAskOrTypeUrl, 'Google');
+  test('ComputePlaceholderText_OnTabSwitchAndStateReset', async () => {
+    callbackRouter.setDefaultSearchProvider(
+        '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
+        PlaceholderType.kAskOrTypeUrl, 'Google');
 
-   // Initial NTP tab state (empty input, empty `permanentDisplayText`,
-   // unfocused).
-   callbackRouter.setInputState(createDefaultOmniboxInputState());
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
+    // Initial NTP tab state (empty input, empty `permanentDisplayText`,
+    // unfocused).
+    callbackRouter.setInputState(createDefaultOmniboxInputState());
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
 
-   // Placeholder must be empty while the AIM button doesn't have focus, even
-   // with a DSE placeholder, to avoid flickering on tab switch.
-   assertEquals('', searchbox.$.input.inputElement.placeholder);
+    // Placeholder must be empty while the AIM button doesn't have focus, even
+    // with a DSE placeholder, to avoid flickering on tab switch.
+    assertEquals('', searchbox.$.input.inputElement.placeholder);
 
-   // Switch to regular URL tab (permanentDisplayText set, focused).
-   callbackRouter.setInputState(createDefaultOmniboxInputState({
-     sequenceNumber: 2,
-     text: 'chrome://version',
-     selection: {start: 16, end: 16},
-     fullUrl: 'chrome://version',
-     isFocused: true,
-     permanentDisplayText: 'chrome://version',
-   }));
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
+    // Switch to regular URL tab (permanentDisplayText set, focused).
+    callbackRouter.setInputState(createDefaultOmniboxInputState({
+      sequenceNumber: 2,
+      text: 'chrome://version',
+      selection: {start: 16, end: 16},
+      fullUrl: 'chrome://version',
+      isFocused: true,
+      permanentDisplayText: 'chrome://version',
+    }));
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
 
-   // Placeholder must be empty while the AIM button doesn't have focus.
-   assertEquals('', searchbox.$.input.inputElement.placeholder);
- });
+    // Placeholder must be empty while the AIM button doesn't have focus.
+    assertEquals('', searchbox.$.input.inputElement.placeholder);
+  });
 
- // Tabbing from the empty input to the AIM button shows the DSE placeholder in
- // the blurred input, like the Views omnibox does when the AIM button takes
- // focus. Shift+Tab back to the input clears it again.
- test('TabKeyToAimButtonShowsDsePlaceholder', async () => {
-   const dsePlaceholder = 'Ask Google or type a URL';
-   callbackRouter.setDefaultSearchProvider(
-       '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
-       PlaceholderType.kAskOrTypeUrl, 'Google');
-   searchbox.dropdownIsVisible = false;
-   searchbox.focusInput();
-   testProxy.page.setAimButtonVisible(true);
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
+  // Tabbing from the empty input to the AIM button shows the DSE placeholder in
+  // the blurred input, like the Views omnibox does when the AIM button takes
+  // focus. Shift+Tab back to the input clears it again.
+  test('TabKeyToAimButtonShowsDsePlaceholder', async () => {
+    const dsePlaceholder = 'Ask Google or type a URL';
+    callbackRouter.setDefaultSearchProvider(
+        '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
+        PlaceholderType.kAskOrTypeUrl, 'Google');
+    searchbox.dropdownIsVisible = false;
+    searchbox.focusInput();
+    testProxy.page.setAimButtonVisible(true);
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
 
-   const input = searchbox.$.input.inputElement;
-   assertEquals(searchbox.$.input, searchbox.shadowRoot.activeElement);
-   assertEquals('', input.placeholder);
+    const input = searchbox.$.input.inputElement;
+    assertEquals(searchbox.$.input, searchbox.shadowRoot.activeElement);
+    assertEquals('', input.placeholder);
 
-   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-     key: 'Tab',
-     cancelable: true,
-     bubbles: true,
-   }));
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
+    await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+      key: 'Tab',
+      cancelable: true,
+      bubbles: true,
+    }));
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
 
-   assertEquals(searchbox.$.composeButton, searchbox.shadowRoot.activeElement);
-   assertEquals(dsePlaceholder, input.placeholder);
-   assertTrue(input.matches(':placeholder-shown'));
-   assertEquals('visible', getComputedStyle(input, '::placeholder').visibility);
+    assertEquals(searchbox.$.composeButton, searchbox.shadowRoot.activeElement);
+    assertEquals(dsePlaceholder, input.placeholder);
+    assertTrue(input.matches(':placeholder-shown'));
+    assertEquals(
+        'visible', getComputedStyle(input, '::placeholder').visibility);
 
-   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-     key: 'Tab',
-     shiftKey: true,
-     cancelable: true,
-     bubbles: true,
-   }));
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
+    await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      cancelable: true,
+      bubbles: true,
+    }));
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
 
-   assertEquals(searchbox.$.input, searchbox.shadowRoot.activeElement);
-   assertEquals('', input.placeholder);
- });
+    assertEquals(searchbox.$.input, searchbox.shadowRoot.activeElement);
+    assertEquals('', input.placeholder);
+  });
 
- // A tab switch moves focus away from the AIM button, which must clear the
- // placeholder so it doesn't show on the new tab.
- test('AimButtonBlurClearsDsePlaceholder', async () => {
-   const dsePlaceholder = 'Ask Google or type a URL';
-   callbackRouter.setDefaultSearchProvider(
-       '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
-       PlaceholderType.kAskOrTypeUrl, 'Google');
-   searchbox.dropdownIsVisible = false;
-   testProxy.page.setAimButtonVisible(true);
-   await microtasksFinished();
+  // A tab switch moves focus away from the AIM button, which must clear the
+  // placeholder so it doesn't show on the new tab.
+  test('AimButtonBlurClearsDsePlaceholder', async () => {
+    const dsePlaceholder = 'Ask Google or type a URL';
+    callbackRouter.setDefaultSearchProvider(
+        '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
+        PlaceholderType.kAskOrTypeUrl, 'Google');
+    searchbox.dropdownIsVisible = false;
+    testProxy.page.setAimButtonVisible(true);
+    await microtasksFinished();
 
-   searchbox.$.composeButton.focus();
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
-   assertEquals(dsePlaceholder, searchbox.$.input.inputElement.placeholder);
+    searchbox.$.composeButton.focus();
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
+    assertEquals(dsePlaceholder, searchbox.$.input.inputElement.placeholder);
 
-   searchbox.$.composeButton.blur();
-   callbackRouter.setInputState(createDefaultOmniboxInputState({
-     sequenceNumber: 2,
-     tabId: 2,
-     isTabSwitch: true,
-   }));
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
-   assertEquals('', searchbox.$.input.inputElement.placeholder);
- });
+    searchbox.$.composeButton.blur();
+    callbackRouter.setInputState(createDefaultOmniboxInputState({
+      sequenceNumber: 2,
+      tabId: 2,
+      isTabSwitch: true,
+    }));
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
+    assertEquals('', searchbox.$.input.inputElement.placeholder);
+  });
 
- // The placeholder must also clear when the popup loses focus, is hidden, or
- // hides the AIM button while the AIM button has focus.
- [{
-   name: 'SetFocusFalse',
-   action: () => callbackRouter.setFocus(
-       /*isFocused=*/ false, /*queryZps=*/ false, /*selectAll=*/ false,
-       /*showFullUrl=*/ false),
- },
-  {
-    name: 'ClearPopup',
-    action: () => callbackRouter.clearPopup(),
+  // The placeholder must also clear when the popup loses focus, is hidden, or
+  // hides the AIM button while the AIM button has focus.
+  [{
+    name: 'SetFocusFalse',
+    action: () => {
+      callbackRouter.setFocus(
+          /*isFocused=*/ false, /*queryZps=*/ false, /*selectAll=*/ false,
+          /*showFullUrl=*/ false);
+    },
   },
-  {
-    name: 'SetAimButtonVisibleFalse',
-    action: () => testProxy.page.setAimButtonVisible(false),
-  },
- ].forEach(({name, action}) => {
-   test(`DsePlaceholderClearsOn${name}`, async () => {
-     const dsePlaceholder = 'Ask Google or type a URL';
-     callbackRouter.setDefaultSearchProvider(
-         '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
-         PlaceholderType.kAskOrTypeUrl, 'Google');
-     searchbox.dropdownIsVisible = false;
-     testProxy.page.setAimButtonVisible(true);
-     await microtasksFinished();
+   {
+     name: 'ClearPopup',
+     action: () => callbackRouter.clearPopup(),
+   },
+   {
+     name: 'SetAimButtonVisibleFalse',
+     action: () => testProxy.page.setAimButtonVisible(false),
+   },
+  ].forEach(({name, action}) => {
+    test(`DsePlaceholderClearsOn${name}`, async () => {
+      const dsePlaceholder = 'Ask Google or type a URL';
+      callbackRouter.setDefaultSearchProvider(
+          '//resources/cr_components/searchbox/icons/google_g_gradient.svg',
+          PlaceholderType.kAskOrTypeUrl, 'Google');
+      searchbox.dropdownIsVisible = false;
+      testProxy.page.setAimButtonVisible(true);
+      await microtasksFinished();
 
-     searchbox.$.composeButton.focus();
-     await microtasksFinished();
-     await searchbox.$.input.updateComplete;
-     assertEquals(dsePlaceholder, searchbox.$.input.inputElement.placeholder);
+      searchbox.$.composeButton.focus();
+      await microtasksFinished();
+      await searchbox.$.input.updateComplete;
+      assertEquals(dsePlaceholder, searchbox.$.input.inputElement.placeholder);
 
-     action();
-     await microtasksFinished();
-     await searchbox.$.input.updateComplete;
-     assertEquals('', searchbox.$.input.inputElement.placeholder);
-   });
- });
+      action();
+      await microtasksFinished();
+      await searchbox.$.input.updateComplete;
+      assertEquals('', searchbox.$.input.inputElement.placeholder);
+    });
+  });
 
- const kAimHint = '\u21E5 Press tab then enter to ask AI Mode';
+  const kAimHint = '\u21E5 Press tab then enter to ask AI Mode';
 
- // Focuses the empty input and shows the AIM button.
- async function focusEmptyInputWithAimButton(sequenceNumber: number = 1) {
-   callbackRouter.setInputState(
-       createDefaultOmniboxInputState({sequenceNumber, isFocused: true}));
-   testProxy.page.setAimButtonVisible(true);
-   await microtasksFinished();
-   await searchbox.$.input.updateComplete;
- }
+  // Focuses the empty input and shows the AIM button.
+  async function focusEmptyInputWithAimButton(sequenceNumber: number = 1) {
+    callbackRouter.setInputState(
+        createDefaultOmniboxInputState({sequenceNumber, isFocused: true}));
+    testProxy.page.setAimButtonVisible(true);
+    await microtasksFinished();
+    await searchbox.$.input.updateComplete;
+  }
 
  // Replaces the text of the focused input, like typing or deleting does.
  async function setInputText(text: string) {
@@ -3448,9 +3555,11 @@ suite('OmniboxPopupSearchboxTest', function() {
  // the next focus session requests it again.
  [{
    name: 'SetFocusFalse',
-   action: () => callbackRouter.setFocus(
-       /*isFocused=*/ false, /*queryZps=*/ false, /*selectAll=*/ false,
-       /*showFullUrl=*/ false),
+   action: () => {
+     callbackRouter.setFocus(
+         /*isFocused=*/ false, /*queryZps=*/ false, /*selectAll=*/ false,
+         /*showFullUrl=*/ false);
+   },
  },
   {
     name: 'ClearPopup',
@@ -3458,11 +3567,13 @@ suite('OmniboxPopupSearchboxTest', function() {
   },
   {
     name: 'UnfocusedInputState',
-    action: () => callbackRouter.setInputState(createDefaultOmniboxInputState({
-      sequenceNumber: 2,
-      tabId: 2,
-      isTabSwitch: true,
-    })),
+    action: () => {
+      callbackRouter.setInputState(createDefaultOmniboxInputState({
+        sequenceNumber: 2,
+        tabId: 2,
+        isTabSwitch: true,
+      }));
+    },
   },
  ].forEach(({name, action}) => {
    test(`AimHintRequestedAgainAfter${name}`, async () => {
@@ -3583,8 +3694,8 @@ suite('OmniboxPopupSearchboxTest', function() {
    await microtasksFinished();
    assertTrue(searchbox.dropdownIsVisible);
    assertEquals('testing', searchbox.getInputElement().getInputValue());
-   assertEquals('test', searchbox.getInputElement().lastInput()?.text);
-   assertEquals('ing', searchbox.getInputElement().lastInput()?.inline);
+   assertEquals('test', searchbox.getInputElement().lastInput().text);
+   assertEquals('ing', searchbox.getInputElement().lastInput().inline);
 
    // Simulate `Enter` with Alt + Shift keys (background tab).
    searchbox.navigateToMatch(
@@ -3594,8 +3705,8 @@ suite('OmniboxPopupSearchboxTest', function() {
    await microtasksFinished();
    assertTrue(searchbox.dropdownIsVisible);
    assertEquals('testing', searchbox.getInputElement().getInputValue());
-   assertEquals('test', searchbox.getInputElement().lastInput()?.text);
-   assertEquals('ing', searchbox.getInputElement().lastInput()?.inline);
+   assertEquals('test', searchbox.getInputElement().lastInput().text);
+   assertEquals('ing', searchbox.getInputElement().lastInput().inline);
 
    // Simulate `Enter` with Meta key and without Shift key (background tab).
    searchbox.navigateToMatch(
@@ -3605,8 +3716,8 @@ suite('OmniboxPopupSearchboxTest', function() {
    await microtasksFinished();
    assertTrue(searchbox.dropdownIsVisible);
    assertEquals('testing', searchbox.getInputElement().getInputValue());
-   assertEquals('test', searchbox.getInputElement().lastInput()?.text);
-   assertEquals('ing', searchbox.getInputElement().lastInput()?.inline);
+   assertEquals('test', searchbox.getInputElement().lastInput().text);
+   assertEquals('ing', searchbox.getInputElement().lastInput().inline);
 
    // Simulate a normal Enter key (foreground tab).
    searchbox.navigateToMatch(0, new KeyboardEvent('keydown', {key: 'Enter'}));
@@ -3616,8 +3727,8 @@ suite('OmniboxPopupSearchboxTest', function() {
    assertFalse(searchbox.dropdownIsVisible);
  });
 
- test('IgnoreOutOfBoundsMatchIndexChange', async () => {
-   assertEquals(-1, searchbox.selectedMatchIndex);
+ test('IgnoreOutOfBoundsSelectionChange', async () => {
+   assertEquals(-1, searchbox.selection.line);
 
    searchbox.activeQueryId = 0;
    searchbox.lastQueriedInput = '';
@@ -3633,7 +3744,8 @@ suite('OmniboxPopupSearchboxTest', function() {
    testProxy.handler.reset();
 
    // Set an out-of-bounds index.
-   searchbox.selectedMatchIndex = 5;
+   searchbox.setSelection(
+       {line: 5, state: SelectionLineState.kNormal, actionIndex: 0});
    await microtasksFinished();
 
    // Verify handler was not notified because index is out of bounds.
@@ -3670,170 +3782,154 @@ suite('OmniboxPopupSearchboxTest', function() {
  });
 
  test('EscapeStagedUnwinding', async () => {
-   for (const virtualFocus of [false, true]) {
-     searchbox.virtualFocusEnabled = virtualFocus;
-     handler.reset();
-     testProxy.handler.reset();
+   handler.reset();
+   testProxy.handler.reset();
 
-     // Stage 1 (`kRevertTemporaryText`):
-     searchbox.getInputElement().inputElement.value = 'a';
-     searchbox.lastQueriedInput = 'a';
-     searchbox.activeQueryId = 0;
-     testProxy.page.autocompleteResultChanged(createAutocompleteResult({
-       input: 'a',
-       matches: [
-         createSearchMatch({
-           allowedToBeDefaultMatch: true,
-           fillIntoEdit: 'a',
-           inlineAutocompletion: '',
-         }),
-         createSearchMatch({
-           allowedToBeDefaultMatch: false,
-           fillIntoEdit: 'suggestion-1',
-         }),
-       ],
-     }));
-     await microtasksFinished();
-     assertTrue(searchbox.dropdownIsVisible);
+   // Stage 1 (`kRevertTemporaryText`):
+   searchbox.getInputElement().inputElement.value = 'a';
+   searchbox.lastQueriedInput = 'a';
+   searchbox.activeQueryId = 0;
+   testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+     input: 'a',
+     matches: [
+       createSearchMatch({
+         allowedToBeDefaultMatch: true,
+         fillIntoEdit: 'a',
+         inlineAutocompletion: '',
+       }),
+       createSearchMatch({
+         allowedToBeDefaultMatch: false,
+         fillIntoEdit: 'suggestion-1',
+       }),
+     ],
+   }));
+   await microtasksFinished();
+   assertTrue(searchbox.dropdownIsVisible);
 
-     if (virtualFocus) {
-       searchbox.setSelection({
-         line: 1,
-         state: SelectionLineState.kNormal,
-         actionIndex: 0,
-       });
-     } else {
-       searchbox.selectedMatchIndex = 1;
-     }
-     searchbox.getInputElement().inputElement.value = 'suggestion-1';
-     await microtasksFinished();
+   searchbox.setSelection(
+       {line: 1, state: SelectionLineState.kNormal, actionIndex: 0});
+   searchbox.getInputElement().inputElement.value = 'suggestion-1';
+   await microtasksFinished();
 
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
 
-     assertEquals('a', searchbox.getInputElement().inputElement.value);
-     if (virtualFocus) {
-       assertEquals(0, searchbox.selection.line);
-       assertEquals(SelectionLineState.kNormal, searchbox.selection.state);
-       assertEquals(0, searchbox.selection.actionIndex);
-     } else {
-       assertEquals(0, searchbox.selectedMatchIndex);
-     }
-     assertTrue(searchbox.dropdownIsVisible);
-     assertEquals(1, handler.getCallCount('logEscapeAction'));
-     assertEquals(
-         OmniboxEscapeAction.kRevertTemporaryText,
-         handler.getArgs('logEscapeAction')[0]);
+   assertEquals('a', searchbox.getInputElement().inputElement.value);
+   assertEquals(0, searchbox.selection.line);
+   assertEquals(SelectionLineState.kNormal, searchbox.selection.state);
+   assertEquals(0, searchbox.selection.actionIndex);
+   assertTrue(searchbox.dropdownIsVisible);
+   assertEquals(1, handler.getCallCount('logEscapeAction'));
+   assertEquals(
+       OmniboxEscapeAction.kRevertTemporaryText,
+       handler.getArgs('logEscapeAction')[0]);
 
-     handler.reset();
-     testProxy.handler.reset();
+   handler.reset();
+   testProxy.handler.reset();
 
-     // Stage 2 (`kClosePopup`):
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
+   // Stage 2 (`kClosePopup`):
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
 
-     assertFalse(searchbox.dropdownIsVisible);
-     assertEquals(1, testProxy.handler.getCallCount('stopAutocomplete'));
-     assertTrue(testProxy.handler.getArgs('stopAutocomplete')[0]);
-     assertEquals(1, handler.getCallCount('logEscapeAction'));
-     assertEquals(
-         OmniboxEscapeAction.kClosePopup,
-         handler.getArgs('logEscapeAction')[0]);
+   assertFalse(searchbox.dropdownIsVisible);
+   assertEquals(1, testProxy.handler.getCallCount('stopAutocomplete'));
+   assertTrue(testProxy.handler.getArgs('stopAutocomplete')[0]);
+   assertEquals(1, handler.getCallCount('logEscapeAction'));
+   assertEquals(
+       OmniboxEscapeAction.kClosePopup, handler.getArgs('logEscapeAction')[0]);
 
-     handler.reset();
-     testProxy.handler.reset();
+   handler.reset();
+   testProxy.handler.reset();
 
-     // Stage 3 (`kClearUserInput` - elided URL where showFullUrl is false):
-     const permanentDisplayText = 'example.com';
-     const fullUrl = 'https://example.com/';
-     callbackRouter.setInputState(createDefaultOmniboxInputState({
-       sequenceNumber: 5,
-       text: 'dirty input',
-       selection: {start: 1, end: 1},
-       userInputInProgress: true,
-       fullUrl: fullUrl,
-       isFocused: true,
-       permanentDisplayText: permanentDisplayText,
-     }));
-     await microtasksFinished();
+   // Stage 3 (`kClearUserInput` - elided URL where showFullUrl is false):
+   const permanentDisplayText = 'example.com';
+   const fullUrl = 'https://example.com/';
+   callbackRouter.setInputState(createDefaultOmniboxInputState({
+     sequenceNumber: 5,
+     text: 'dirty input',
+     selection: {start: 1, end: 1},
+     userInputInProgress: true,
+     fullUrl: fullUrl,
+     isFocused: true,
+     permanentDisplayText: permanentDisplayText,
+   }));
+   await microtasksFinished();
 
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
 
-     assertEquals(
-         permanentDisplayText, searchbox.getInputElement().inputElement.value);
-     assertEquals(0, searchbox.getInputElement().inputElement.selectionStart);
-     assertEquals(
-         permanentDisplayText.length,
-         searchbox.getInputElement().inputElement.selectionEnd);
-     assertEquals(1, handler.getCallCount('revert'));
-     assertEquals(5, handler.getArgs('revert')[0]);
-     assertEquals(1, handler.getCallCount('logEscapeAction'));
-     assertEquals(
-         OmniboxEscapeAction.kClearUserInput,
-         handler.getArgs('logEscapeAction')[0]);
+   assertEquals(
+       permanentDisplayText, searchbox.getInputElement().inputElement.value);
+   assertEquals(0, searchbox.getInputElement().inputElement.selectionStart);
+   assertEquals(
+       permanentDisplayText.length,
+       searchbox.getInputElement().inputElement.selectionEnd);
+   assertEquals(1, handler.getCallCount('revert'));
+   assertEquals(5, handler.getArgs('revert')[0]);
+   assertEquals(1, handler.getCallCount('logEscapeAction'));
+   assertEquals(
+       OmniboxEscapeAction.kClearUserInput,
+       handler.getArgs('logEscapeAction')[0]);
 
-     handler.reset();
-     testProxy.handler.reset();
+   handler.reset();
+   testProxy.handler.reset();
 
-     // Stage 3 (`kClearUserInput` - unelided URL where showFullUrl is true):
-     callbackRouter.setInputState(createDefaultOmniboxInputState({
-       sequenceNumber: 6,
-       text: 'dirty input',
-       selection: {start: 1, end: 1},
-       userInputInProgress: true,
-       fullUrl: fullUrl,
-       isFocused: true,
-       permanentDisplayText: permanentDisplayText,
-       showFullUrl: true,
-     }));
-     await microtasksFinished();
+   // Stage 3 (`kClearUserInput` - unelided URL where showFullUrl is true):
+   callbackRouter.setInputState(createDefaultOmniboxInputState({
+     sequenceNumber: 6,
+     text: 'dirty input',
+     selection: {start: 1, end: 1},
+     userInputInProgress: true,
+     fullUrl: fullUrl,
+     isFocused: true,
+     permanentDisplayText: permanentDisplayText,
+     showFullUrl: true,
+   }));
+   await microtasksFinished();
 
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
 
-     assertEquals(
-         'example.com', searchbox.getInputElement().inputElement.value);
-     assertEquals(0, searchbox.getInputElement().inputElement.selectionStart);
-     assertEquals(
-         permanentDisplayText.length,
-         searchbox.getInputElement().inputElement.selectionEnd);
-     assertEquals(1, handler.getCallCount('revert'));
-     assertEquals(6, handler.getArgs('revert')[0]);
-     assertEquals(1, handler.getCallCount('logEscapeAction'));
-     assertEquals(
-         OmniboxEscapeAction.kClearUserInput,
-         handler.getArgs('logEscapeAction')[0]);
+   assertEquals('example.com', searchbox.getInputElement().inputElement.value);
+   assertEquals(0, searchbox.getInputElement().inputElement.selectionStart);
+   assertEquals(
+       permanentDisplayText.length,
+       searchbox.getInputElement().inputElement.selectionEnd);
+   assertEquals(1, handler.getCallCount('revert'));
+   assertEquals(6, handler.getArgs('revert')[0]);
+   assertEquals(1, handler.getCallCount('logEscapeAction'));
+   assertEquals(
+       OmniboxEscapeAction.kClearUserInput,
+       handler.getArgs('logEscapeAction')[0]);
 
-     handler.reset();
-     testProxy.handler.reset();
+   handler.reset();
+   testProxy.handler.reset();
 
-     // Stage 4 (`kBlur`):
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
+   // Stage 4 (`kBlur`):
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
 
-     assertEquals(1, handler.getCallCount('revert'));
-     assertEquals(6, handler.getArgs('revert')[0]);
-     assertEquals(1, handler.getCallCount('closeUI'));
-     assertEquals(1, handler.getCallCount('logEscapeAction'));
-     assertEquals(
-         OmniboxEscapeAction.kBlur, handler.getArgs('logEscapeAction')[0]);
-   }
+   assertEquals(1, handler.getCallCount('revert'));
+   assertEquals(6, handler.getArgs('revert')[0]);
+   assertEquals(1, handler.getCallCount('closeUI'));
+   assertEquals(1, handler.getCallCount('logEscapeAction'));
+   assertEquals(
+       OmniboxEscapeAction.kBlur, handler.getArgs('logEscapeAction')[0]);
  });
 
  test('EscapeStagedUnwinding_ElidedUrlSelectionRevertedOnClose', async () => {
@@ -5222,7 +5318,7 @@ suite('OmniboxPopupSearchboxTest', function() {
        }));
        await microtasksFinished();
 
-       assertEquals(1, searchbox.selectedMatchIndex);
+       assertEquals(1, searchbox.selection.line);
        assertEquals(
            'hello second', searchbox.getInputElement().inputElement.value);
 
@@ -5234,15 +5330,15 @@ suite('OmniboxPopupSearchboxTest', function() {
        }));
        await microtasksFinished();
 
-       assertEquals(0, searchbox.selectedMatchIndex);
+       assertEquals(0, searchbox.selection.line);
        assertEquals(
            'helloworld.com', searchbox.getInputElement().inputElement.value);
 
        // Check that internal state matches original query, meaning slicing
        // worked properly and https:// wasn't prepended.
-       assertEquals('hello', searchbox.getInputElement().lastInput()?.text);
+       assertEquals('hello', searchbox.getInputElement().lastInput().text);
        assertEquals(
-           'world.com', searchbox.getInputElement().lastInput()?.inline);
+           'world.com', searchbox.getInputElement().lastInput().inline);
      });
 
  // Like the native omnibox, when the default match inline autocompletes the
@@ -5257,98 +5353,94 @@ suite('OmniboxPopupSearchboxTest', function() {
      return mirror!.querySelector('#additionalText')?.textContent ?? null;
    }
 
-   for (const virtualFocus of [false, true]) {
-     searchbox.virtualFocusEnabled = virtualFocus;
-     handler.reset();
+   handler.reset();
 
-     searchbox.getInputElement().inputElement.value = 'king';
-     searchbox.lastQueriedInput = 'king';
-     searchbox.activeQueryId = 0;
-     testProxy.page.autocompleteResultChanged(createAutocompleteResult({
-       queryId: 0,
-       input: 'king',
-       matches: [
-         createSearchMatch({
-           allowedToBeDefaultMatch: true,
-           isSearchType: false,
-           destinationUrl: 'https://en.wikipedia.org/wiki/King_Arthur',
-           fillIntoEdit: 'en.wikipedia.org/wiki/King_Arthur',
-           inlineAutocompletion: ' Arthur - Wikipedia',
-           additionalText: additionalText,
-         }),
-         createSearchMatch({
-           fillIntoEdit: 'king',
-         }),
-       ],
-     }));
-     await microtasksFinished();
+   searchbox.getInputElement().inputElement.value = 'king';
+   searchbox.lastQueriedInput = 'king';
+   searchbox.activeQueryId = 0;
+   testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+     queryId: 0,
+     input: 'king',
+     matches: [
+       createSearchMatch({
+         allowedToBeDefaultMatch: true,
+         isSearchType: false,
+         destinationUrl: 'https://en.wikipedia.org/wiki/King_Arthur',
+         fillIntoEdit: 'en.wikipedia.org/wiki/King_Arthur',
+         inlineAutocompletion: ' Arthur - Wikipedia',
+         additionalText: additionalText,
+       }),
+       createSearchMatch({
+         fillIntoEdit: 'king',
+       }),
+     ],
+   }));
+   await microtasksFinished();
 
-     assertTrue(searchbox.dropdownIsVisible);
-     const input = searchbox.getInputElement();
-     assertEquals('king Arthur - Wikipedia', input.inputElement.value);
-     assertEquals(additionalText, getShownAdditionalText());
-     assertEquals(
-         'king Arthur - Wikipedia' + additionalText, mirror.textContent);
-     // The text is laid out next to the additional text (see
-     // searchbox_input.css), but must stay where the input's own text is.
-     const textOffset =
-         getOffsetInMirror(mirror, mirror.querySelector('#mirrorText span')!);
+   assertTrue(searchbox.dropdownIsVisible);
+   const input = searchbox.getInputElement();
+   assertEquals('king Arthur - Wikipedia', input.inputElement.value);
+   assertEquals(additionalText, getShownAdditionalText());
+   assertEquals('king Arthur - Wikipedia' + additionalText, mirror.textContent);
+   // The text is laid out next to the additional text (see
+   // searchbox_input.css), but must stay where the input's own text is.
+   const textOffset =
+       getOffsetInMirror(mirror, mirror.querySelector('#mirrorText span')!);
 
-     // Selecting another match shows its text without the additional text.
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       bubbles: true,
-       cancelable: true,
-       key: 'ArrowDown',
-     }));
-     await microtasksFinished();
-     assertEquals('king', input.inputElement.value);
-     assertEquals(null, getShownAdditionalText());
+   // Selecting another match shows its text without the additional text.
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     bubbles: true,
+     cancelable: true,
+     key: 'ArrowDown',
+   }));
+   await microtasksFinished();
+   assertEquals('king', input.inputElement.value);
+   assertEquals(null, getShownAdditionalText());
 
-     // Selecting the default match again shows it again.
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       bubbles: true,
-       cancelable: true,
-       key: 'ArrowUp',
-     }));
-     await microtasksFinished();
-     assertEquals('king Arthur - Wikipedia', input.inputElement.value);
-     assertEquals(additionalText, getShownAdditionalText());
+   // Selecting the default match again shows it again.
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     bubbles: true,
+     cancelable: true,
+     key: 'ArrowUp',
+   }));
+   await microtasksFinished();
+   assertEquals('king Arthur - Wikipedia', input.inputElement.value);
+   assertEquals(additionalText, getShownAdditionalText());
 
-     // Reverting the temporary text of another match with Escape restores
-     // the default match, along with its additional text.
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       bubbles: true,
-       cancelable: true,
-       key: 'ArrowDown',
-     }));
-     await microtasksFinished();
-     assertEquals(null, getShownAdditionalText());
-     await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
-       key: 'Escape',
-       cancelable: true,
-     }));
-     await microtasksFinished();
-     assertEquals(
-         OmniboxEscapeAction.kRevertTemporaryText,
-         handler.getArgs('logEscapeAction')[0]);
-     assertEquals('king Arthur - Wikipedia', input.inputElement.value);
-     assertEquals(additionalText, getShownAdditionalText());
+   // Reverting the temporary text of another match with Escape restores
+   // the default match, along with its additional text.
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     bubbles: true,
+     cancelable: true,
+     key: 'ArrowDown',
+   }));
+   await microtasksFinished();
+   assertEquals(null, getShownAdditionalText());
+   await searchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+     key: 'Escape',
+     cancelable: true,
+   }));
+   await microtasksFinished();
+   assertEquals(
+       OmniboxEscapeAction.kRevertTemporaryText,
+       handler.getArgs('logEscapeAction')[0]);
+   assertEquals('king Arthur - Wikipedia', input.inputElement.value);
+   assertEquals(additionalText, getShownAdditionalText());
 
-     // Closing the dropdown, e.g. when the omnibox loses focus, clears it,
-     // since that can change the default match.
-     callbackRouter.setFocus(
-         false, /*queryZps=*/ false, /*selectAll=*/ false,
-         /*showFullUrl=*/ false);
-     await microtasksFinished();
-     assertFalse(searchbox.dropdownIsVisible);
-     assertEquals('king Arthur - Wikipedia', input.inputElement.value);
-     assertEquals(null, getShownAdditionalText());
-     assertEquals('king Arthur - Wikipedia', mirror.textContent);
-     const clearedTextOffset =
-         getOffsetInMirror(mirror, mirror.querySelector('span')!);
-     assertTrue(Math.abs(textOffset.x - clearedTextOffset.x) < 0.5);
-     assertTrue(Math.abs(textOffset.y - clearedTextOffset.y) < 0.5);
-   }
+   // Closing the dropdown, e.g. when the omnibox loses focus, clears it,
+   // since that can change the default match.
+   callbackRouter.setFocus(
+       false, /*queryZps=*/ false, /*selectAll=*/ false,
+       /*showFullUrl=*/ false);
+   await microtasksFinished();
+   assertFalse(searchbox.dropdownIsVisible);
+   assertEquals('king Arthur - Wikipedia', input.inputElement.value);
+   assertEquals(null, getShownAdditionalText());
+   assertEquals('king Arthur - Wikipedia', mirror.textContent);
+   const clearedTextOffset =
+       getOffsetInMirror(mirror, mirror.querySelector('span')!);
+   assertTrue(Math.abs(textOffset.x - clearedTextOffset.x) < 0.5);
+   assertTrue(Math.abs(textOffset.y - clearedTextOffset.y) < 0.5);
  });
 
  // Like the native omnibox's additional text label, the additional text is
@@ -5404,6 +5496,245 @@ suite('OmniboxPopupSearchboxTest', function() {
        `additional text ends at ${
            additionalTextEl.getBoundingClientRect().right}px, not at the ` +
            `end of the input's text area at ${textAreaRight}px`);
+ });
+
+ // When the default match is rich autocompleted, ensure the input row shows its
+ // URL as additional text.
+ const kAdditionalTextUrl = 'abc.com/123';
+ async function showResultsWithAdditionalText({
+   inlineAutocompletion = '',
+   additionalText = ' - ' + kAdditionalTextUrl,
+   fillIntoEdit = kAdditionalTextUrl,
+ } = {}): Promise<HTMLInputElement|HTMLTextAreaElement> {
+   const inputEl = searchbox.getInputElement().inputElement;
+   inputEl.value = '123';
+   searchbox.lastQueriedInput = '123';
+   searchbox.activeQueryId = 0;
+   testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+     queryId: 0,
+     input: '123',
+     matches: [
+       createSearchMatch({
+         allowedToBeDefaultMatch: true,
+         isSearchType: false,
+         destinationUrl: 'https://' + kAdditionalTextUrl,
+         fillIntoEdit,
+         inlineAutocompletion,
+         additionalText,
+       }),
+       createSearchMatch({fillIntoEdit: '123'}),
+     ],
+   }));
+   await microtasksFinished();
+   assertTrue(searchbox.dropdownIsVisible);
+   testProxy.handler.reset();
+   return inputEl;
+ }
+
+ // ArrowRight and End accept the URL shown as additional text as user input, so
+ // that the user can edit it.
+ test('ArrowRightAndEndAcceptAdditionalText', async () => {
+   for (const key of ['ArrowRight', 'End']) {
+     const inputEl = await showResultsWithAdditionalText();
+     const result = searchbox.result;
+     assertEquals(0, searchbox.matchIndex);
+     inputEl.setSelectionRange(3, 3);
+     handler.reset();
+
+     const e = dispatchKeydown({key});
+     await microtasksFinished();
+     assertTrue(e.defaultPrevented);
+     assertEquals(kAdditionalTextUrl, inputEl.value);
+     assertEquals(kAdditionalTextUrl.length, inputEl.selectionStart);
+     assertEquals(kAdditionalTextUrl.length, inputEl.selectionEnd);
+     const lastInput = searchbox.getInputElement().lastInput();
+     assertEquals(kAdditionalTextUrl, lastInput.text);
+     assertEquals('', lastInput.inline);
+     assertEquals(null, $$(searchbox.$.input, '#additionalText'));
+
+     // The browser is told, so that it updates its text, e.g. for tab switches.
+     assertEquals(1, handler.getCallCount('onAcceptAdditionalText'));
+     assertEquals(
+         kAdditionalTextUrl, handler.getArgs('onAcceptAdditionalText')[0][0]);
+
+     // Like accepting inline autocompletion, it doesn't rerun autocomplete:
+     // the dropdown keeps its matches, with the default match selected.
+     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
+     assertTrue(searchbox.dropdownIsVisible);
+     assertEquals(result, searchbox.result);
+     assertEquals(0, searchbox.matchIndex);
+
+     // It's a single edit, which undo reverts to the typed text.
+     dispatchKeydown({key: 'z', ctrlKey: !isMac, metaKey: isMac});
+     await microtasksFinished();
+     assertEquals('123', inputEl.value);
+   }
+ });
+
+ test('DoesNotAcceptAdditionalTextUnlessKeyWouldDoNothing', async () => {
+   async function assertNotAccepted(
+       key: string, init: KeyboardEventInit = {},
+       selection: [number, number] = [3, 3]) {
+     const inputEl = await showResultsWithAdditionalText();
+     inputEl.setSelectionRange(...selection);
+     handler.reset();
+     const e = dispatchKeydown({key, ...init});
+     await microtasksFinished();
+     assertFalse(e.defaultPrevented, key);
+     assertEquals('123', inputEl.value, key);
+     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'), key);
+     assertEquals(0, handler.getCallCount('onAcceptAdditionalText'), key);
+     assertTrue(!!$$(searchbox.$.input, '#additionalText'), key);
+   }
+
+   for (const key of ['ArrowRight', 'End']) {
+     // The caret isn't at the end.
+     await assertNotAccepted(key, {}, [2, 2]);
+     // Text is selected.
+     await assertNotAccepted(key, {}, [1, 3]);
+     // With modifiers, e.g. Shift to select text.
+     for (const modifier
+              of [{shiftKey: true}, {ctrlKey: true}, {altKey: true},
+                  {metaKey: true}]) {
+       await assertNotAccepted(key, modifier);
+     }
+     // While composing text with an IME.
+     await assertNotAccepted(key, {isComposing: true});
+   }
+ });
+
+ test('DoesNotAcceptAdditionalTextUnlessShownAlone', async () => {
+   for (const key of ['ArrowRight', 'End']) {
+     // With inline autocompletion, which the key accepts instead.
+     let inputEl =
+         await showResultsWithAdditionalText({inlineAutocompletion: ' title'});
+     assertEquals('123 title', inputEl.value);
+     inputEl.setSelectionRange(9, 9);
+     let e = dispatchKeydown({key});
+     await microtasksFinished();
+     assertFalse(e.defaultPrevented);
+     assertEquals('123 title', inputEl.value);
+     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
+
+     // Without additional text.
+     inputEl = await showResultsWithAdditionalText({additionalText: ''});
+     inputEl.setSelectionRange(3, 3);
+     e = dispatchKeydown({key});
+     await microtasksFinished();
+     assertFalse(e.defaultPrevented);
+     assertEquals('123', inputEl.value);
+     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
+
+     // Without a `fillIntoEdit` to accept.
+     inputEl = await showResultsWithAdditionalText({fillIntoEdit: ''});
+     inputEl.setSelectionRange(3, 3);
+     e = dispatchKeydown({key});
+     await microtasksFinished();
+     assertFalse(e.defaultPrevented);
+     assertEquals('123', inputEl.value);
+     assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
+   }
+ });
+
+ // Keys pressed on other controls in the input row, e.g. the AIM button, are
+ // for those controls, even though the input's caret is at the end of its text.
+ test('DoesNotAcceptAdditionalTextFromOtherControls', async () => {
+   testProxy.page.setAimButtonVisible(true);
+   await microtasksFinished();
+   for (const key of ['ArrowRight', 'End']) {
+     const inputEl = await showResultsWithAdditionalText();
+     inputEl.setSelectionRange(3, 3);
+     const composeButton = searchbox.$.composeButton;
+     composeButton.focus();
+     assertEquals(composeButton, searchbox.shadowRoot.activeElement);
+
+     const e = new KeyboardEvent(
+         'keydown', {key, bubbles: true, cancelable: true, composed: true});
+     composeButton.dispatchEvent(e);
+     await microtasksFinished();
+     assertFalse(e.defaultPrevented, key);
+     assertEquals('123', inputEl.value, key);
+     assertTrue(!!$$(searchbox.$.input, '#additionalText'), key);
+   }
+ });
+
+ // Undo restores the caret the user accepted the additional text from, even if
+ // the edit history last recorded a different selection.
+ test('UndoAfterAcceptingAdditionalTextRestoresCaret', async () => {
+   const inputEl = searchbox.$.input.inputElement;
+   async function paste(text: string) {
+     const dataTransfer = new DataTransfer();
+     dataTransfer.setData('text/plain', text);
+     searchbox.$.input.dispatchEvent(new ClipboardEvent(
+         'paste', {clipboardData: dataTransfer, cancelable: true}));
+     await microtasksFinished();
+   }
+   // Type '123' such that the edit history's last selection is the caret
+   // after '12', rather than at the end.
+   await paste('3');
+   inputEl.setSelectionRange(0, 0);
+   await paste('12');
+   assertEquals('123', inputEl.value);
+   assertEquals(2, inputEl.selectionStart);
+
+   await showResultsWithAdditionalText();
+   inputEl.setSelectionRange(3, 3);
+   assertTrue(dispatchKeydown({key: 'ArrowRight'}).defaultPrevented);
+   await microtasksFinished();
+   assertEquals(kAdditionalTextUrl, inputEl.value);
+
+   dispatchKeydown({key: 'z', ctrlKey: !isMac, metaKey: isMac});
+   await microtasksFinished();
+   assertEquals('123', inputEl.value);
+   assertEquals(3, inputEl.selectionStart);
+   assertEquals(3, inputEl.selectionEnd);
+ });
+
+ // Accepting inline autocompletion, e.g. with ArrowRight, doesn't change the
+ // default match, so its additional text stays, and a second ArrowRight
+ // accepts the URL it shows.
+ test('AcceptingInlineAutocompletionKeepsAdditionalText', async () => {
+   searchbox.$.input.focus();
+   const inputEl =
+       await showResultsWithAdditionalText({inlineAutocompletion: ' title'});
+   assertEquals('123 title', inputEl.value);
+
+   // Collapse the selection to the end, like ArrowRight's default action.
+   inputEl.setSelectionRange(9, 9);
+   document.dispatchEvent(new Event('selectionchange'));
+   await microtasksFinished();
+   assertEquals('123 title', inputEl.value);
+   const lastInput = searchbox.getInputElement().lastInput();
+   assertEquals('123 title', lastInput.text);
+   assertEquals('', lastInput.inline);
+   const additionalText = $$(searchbox.$.input, '#additionalText');
+   assertTrue(!!additionalText);
+   assertEquals(' - ' + kAdditionalTextUrl, additionalText.textContent);
+
+   const e = dispatchKeydown({key: 'ArrowRight'});
+   await microtasksFinished();
+   assertTrue(e.defaultPrevented);
+   assertEquals(kAdditionalTextUrl, inputEl.value);
+   assertEquals(null, $$(searchbox.$.input, '#additionalText'));
+   assertEquals(0, testProxy.handler.getCallCount('queryAutocomplete'));
+   assertTrue(searchbox.dropdownIsVisible);
+ });
+
+ // The default match stays selected after accepting the URL it shows as
+ // additional text, so Enter opens it.
+ test('EnterAfterAcceptingAdditionalTextOpensDefaultMatch', async () => {
+   const inputEl = await showResultsWithAdditionalText();
+   inputEl.setSelectionRange(3, 3);
+   assertTrue(dispatchKeydown({key: 'End'}).defaultPrevented);
+   await microtasksFinished();
+   assertEquals(kAdditionalTextUrl, inputEl.value);
+
+   const enter = dispatchKeydown({key: 'Enter'});
+   const [, line, url] =
+       await testProxy.handler.whenCalled('openAutocompleteMatch');
+   assertTrue(enter.defaultPrevented);
+   assertEquals(0, line);
+   assertEquals('https://' + kAdditionalTextUrl, url);
  });
 
  suite('ContextEntrypoint', () => {
@@ -5493,7 +5824,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        loadTimeData.overrideValues({
          omniboxAimPopupEnabled: true,
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: false,
          searchboxLayoutMode: 'TallBottomContext',
          composeboxShowChip: true,
        });
@@ -5528,7 +5858,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        loadTimeData.overrideValues({
          omniboxAimPopupEnabled: true,
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: false,
          composeboxShowContextMenuDescription: true,
          searchboxLayoutMode: 'TallBottomContext',
        });
@@ -5564,7 +5893,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        document.body.innerHTML = window.trustedTypes!.emptyHTML;
        loadTimeData.overrideValues({
          hideClassicContextButton: true,
-         contextualMenuUsePecApi: false,
        });
        localSearchbox = document.createElement('omnibox-popup-searchbox');
        localSearchbox.dropdownIsVisible = true;
@@ -5603,6 +5931,93 @@ suite('OmniboxPopupSearchboxTest', function() {
        const contextualEntrypoint =
            getContextualEntrypointButton(localSearchbox);
        assertFalse(!!contextualEntrypoint);
+     });
+
+     // E.g. in Incognito, where there are no zero-prefix suggestions.
+     async function showResultWithoutMatches(showPopupWithoutMatches: boolean) {
+       localSearchbox.activeQueryId = 0;
+       testProxy.page.autocompleteResultChanged(createAutocompleteResult({
+         queryId: 0,
+         input: '',
+         matches: [],
+         showPopupWithoutMatches,
+       }));
+       await microtasksFinished();
+     }
+
+     test('DropdownVisibleForContextEntrypointWithoutMatches', async () => {
+       localSearchbox.dropdownIsVisible = false;
+       testProxy.page.updateAimPopupEligibility(true);
+       await microtasksFinished();
+       assertFalse(localSearchbox.dropdownIsVisible);
+
+       await showResultWithoutMatches(/*showPopupWithoutMatches=*/ true);
+
+       assertTrue(localSearchbox.dropdownIsVisible);
+       const contextualEntrypoint =
+           getContextualEntrypointButton(localSearchbox);
+       assertTrue(!!contextualEntrypoint);
+       assertTrue(isVisible(contextualEntrypoint));
+     });
+
+     test('EscapeHidesContextEntrypointDropdownWithoutMatches', async () => {
+       testProxy.page.updateAimPopupEligibility(true);
+       await showResultWithoutMatches(/*showPopupWithoutMatches=*/ true);
+       assertTrue(localSearchbox.dropdownIsVisible);
+
+       await localSearchbox.handleKeyNavigation(new KeyboardEvent('keydown', {
+         key: 'Escape',
+         cancelable: true,
+       }));
+       await microtasksFinished();
+
+       assertFalse(localSearchbox.dropdownIsVisible);
+       assertFalse(!!getContextualEntrypointButton(localSearchbox));
+       assertEquals(
+           OmniboxEscapeAction.kClosePopup,
+           handler.getArgs('logEscapeAction')[0]);
+     });
+
+     test('DropdownHiddenWithoutMatchesWhenResultCleared', async () => {
+       testProxy.page.updateAimPopupEligibility(true);
+       await showResultWithoutMatches(/*showPopupWithoutMatches=*/ true);
+       assertTrue(localSearchbox.dropdownIsVisible);
+
+       // The browser clears the result, e.g. on blur or when the window moves.
+       await showResultWithoutMatches(/*showPopupWithoutMatches=*/ false);
+
+       assertFalse(localSearchbox.dropdownIsVisible);
+       assertFalse(!!getContextualEntrypointButton(localSearchbox));
+     });
+
+     test('TabMovesBetweenButtonsWithoutMatches', async () => {
+       testProxy.page.updateAimPopupEligibility(true);
+       testProxy.page.setAimButtonVisible(true);
+       localSearchbox.focusInput();
+       await showResultWithoutMatches(/*showPopupWithoutMatches=*/ true);
+       assertTrue(localSearchbox.dropdownIsVisible);
+
+       async function pressTab(): Promise<KeyboardEvent> {
+         const tabEvent = new KeyboardEvent('keydown', {
+           key: 'Tab',
+           cancelable: true,
+           bubbles: true,
+         });
+         await localSearchbox.handleKeyNavigation(tabEvent);
+         await microtasksFinished();
+         return tabEvent;
+       }
+
+       // Like with matches, Tab moves from the input to the AI Mode button and
+       // then to the "+" button.
+       assertTrue((await pressTab()).defaultPrevented);
+       assertTrue(localSearchbox.isAiModeVirtualFocused());
+       assertTrue((await pressTab()).defaultPrevented);
+       assertTrue(localSearchbox.isContextEntrypointVirtualFocused());
+
+       // The next Tab cycles back to the input.
+       assertTrue((await pressTab()).defaultPrevented);
+       assertDeepEquals(kDefaultSelection, localSearchbox.selection);
      });
 
      test('DropdownHiddenWhenAskGShowChipDisabledAndNoMatches', async () => {
@@ -5653,7 +6068,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        document.body.innerHTML = window.trustedTypes!.emptyHTML;
        loadTimeData.overrideValues({
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: false,
          searchboxLayoutMode: 'TallBottomContext',
        });
        localSearchbox = document.createElement('omnibox-popup-searchbox');
@@ -5687,7 +6101,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        document.body.innerHTML = window.trustedTypes!.emptyHTML;
        loadTimeData.overrideValues({
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: true,
          searchboxLayoutMode: 'TallBottomContext',
        });
        localSearchbox = document.createElement('omnibox-popup-searchbox');
@@ -5734,7 +6147,7 @@ suite('OmniboxPopupSearchboxTest', function() {
    // Ensure result is null, dropdown is closed, and input text is cleared.
    assertFalse(searchbox.dropdownIsVisible);
    assertFalse(!!searchbox.result);
-   assertEquals('', searchbox.$.input.lastInput()?.text ?? '');
+   assertEquals('', searchbox.$.input.lastInput().text);
  });
 
  test('ClearsAutocompleteMatchesOnSetInputState', async () => {
@@ -5815,13 +6228,14 @@ suite('OmniboxPopupSearchboxTest', function() {
      testProxy.page.autocompleteResultChanged(result);
      await microtasksFinished();
 
-     // With selectedMatchIndex === -1 while typing, input's selectedMatch
-     // should be null.
-     assertEquals(-1, searchbox.selectedMatchIndex);
+     // With no match selected while typing, input's selectedMatch should be
+     // null.
+     assertEquals(-1, searchbox.selection.line);
      assertEquals(null, searchbox.$.input.selectedMatch);
 
      // When navigating to match 1, input's selectedMatch should be match 1.
-     searchbox.selectedMatchIndex = 1;
+     searchbox.setSelection(
+         {line: 1, state: SelectionLineState.kNormal, actionIndex: 0});
      await microtasksFinished();
      assertEquals(
          searchbox.result!.matches[1], searchbox.$.input.selectedMatch);
@@ -5830,7 +6244,8 @@ suite('OmniboxPopupSearchboxTest', function() {
          searchbox.$.input.selectedMatch?.suggestTemplate.primaryText.text);
 
      // When navigating to match 0, input's selectedMatch should be match 0.
-     searchbox.selectedMatchIndex = 0;
+     searchbox.setSelection(
+         {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
      await microtasksFinished();
      assertEquals(
          searchbox.result!.matches[0], searchbox.$.input.selectedMatch);
@@ -5840,7 +6255,7 @@ suite('OmniboxPopupSearchboxTest', function() {
 
      // When navigating back to unselected, input's selectedMatch should return
      // to null.
-     searchbox.selectedMatchIndex = -1;
+     searchbox.setSelection(kDefaultSelection);
      await microtasksFinished();
      assertEquals(null, searchbox.$.input.selectedMatch);
    });
@@ -5869,13 +6284,14 @@ suite('OmniboxPopupSearchboxTest', function() {
      testProxy.page.autocompleteResultChanged(result);
      await microtasksFinished();
 
-     // With selectedMatchIndex === -1 while typing, input's selectedMatch
-     // should be null.
-     assertEquals(-1, searchbox.selectedMatchIndex);
+     // With no match selected while typing, input's selectedMatch should be
+     // null.
+     assertEquals(-1, searchbox.selection.line);
      assertEquals(null, searchbox.$.input.selectedMatch);
 
      // When navigating to match 0, input's selectedMatch should be match 0.
-     searchbox.selectedMatchIndex = 0;
+     searchbox.setSelection(
+         {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
      await microtasksFinished();
      assertEquals(
          searchbox.result!.matches[0], searchbox.$.input.selectedMatch);
@@ -5930,7 +6346,8 @@ suite('OmniboxPopupSearchboxTest', function() {
          testProxy.page.autocompleteResultChanged(result);
          await microtasksFinished();
 
-         searchbox.selectedMatchIndex = 0;
+         searchbox.setSelection(
+             {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
          await microtasksFinished();
          assertEquals(
              'example.com',
@@ -6091,146 +6508,6 @@ suite('OmniboxPopupSearchboxTest', function() {
      await searchbox.$.input.updateComplete;
      assertEquals('', searchbox.$.input.placeholderText);
    });
- });
-
- test('TabKeyAcceptsInlineAutocomplete', async () => {
-   searchbox.virtualFocusEnabled = false;
-   searchbox.dropdownIsVisible = true;
-   searchbox.focusInput();
-   searchbox.getInputElement().setInput({
-     text: 'you',
-     inline: 'tube.com',
-   });
-   await microtasksFinished();
-
-   const tabEvent = new KeyboardEvent('keydown', {
-     key: 'Tab',
-     cancelable: true,
-     bubbles: true,
-   });
-   await searchbox.handleKeyNavigation(tabEvent);
-   await microtasksFinished();
-
-   assertTrue(tabEvent.defaultPrevented);
-   assertEquals('youtube.com', searchbox.getInputElement().inputElement.value);
-   assertEquals(11, searchbox.getInputElement().inputElement.selectionStart);
-   assertEquals(11, searchbox.getInputElement().inputElement.selectionEnd);
-   assertEquals(1, testProxy.handler.getCallCount('queryAutocomplete'));
-   const [
-     _queryId,
-     _tabId,
-     queryText,
-     preventInline,
-     cursorPos,
-     _inventory,
-     isOnFocus,
-   ] = testProxy.handler.getArgs('queryAutocomplete')[0];
-   assertEquals('youtube.com', queryText);
-   assertFalse(preventInline);
-   assertEquals(11, cursorPos);
-   assertFalse(isOnFocus);
- });
-
- test('ShiftTabClearsInlineAutocompleteWithoutPreventDefault', async () => {
-   searchbox.virtualFocusEnabled = false;
-   searchbox.dropdownIsVisible = true;
-   searchbox.focusInput();
-   searchbox.getInputElement().setInput({
-     text: 'you',
-     inline: 'tube.com',
-   });
-   await microtasksFinished();
-
-   const shiftTabEvent = new KeyboardEvent('keydown', {
-     key: 'Tab',
-     shiftKey: true,
-     cancelable: true,
-     bubbles: true,
-   });
-   await searchbox.handleKeyNavigation(shiftTabEvent);
-   await microtasksFinished();
-
-   assertFalse(shiftTabEvent.defaultPrevented);
-   const lastInput = searchbox.getInputElement().lastInput();
-   assertTrue(!!lastInput);
-   assertEquals('', lastInput.inline);
-   assertEquals('you', lastInput.text);
- });
-
- test('TabKeyPrioritizesKeywordEntryOverInlineAutocomplete', async () => {
-   searchbox.virtualFocusEnabled = false;
-   const keyword = 'youtube.com';
-   const match = createSearchMatch({
-     allowedToBeDefaultMatch: true,
-     suggestTemplate: createSuggestTemplateInfo({primaryText: 'youtube'}),
-     keywordModel: createMatchKeywordModel({
-       type: KeywordType.kChip,
-       keyword,
-       chipHint: 'Search YouTube',
-     }),
-   });
-   searchbox.activeQueryId = 0;
-   searchbox.onAutocompleteResultChanged(createAutocompleteResult({
-     queryId: 0,
-     input: 'you',
-     matches: [match],
-   }));
-   await microtasksFinished();
-
-   searchbox.focusInput();
-   searchbox.getInputElement().setInput({
-     text: 'you',
-     inline: 'tube.com',
-   });
-   await microtasksFinished();
-
-   const tabEvent = new KeyboardEvent('keydown', {
-     key: 'Tab',
-     cancelable: true,
-     bubbles: true,
-   });
-   await searchbox.handleKeyNavigation(tabEvent);
-   await microtasksFinished();
-
-   assertTrue(tabEvent.defaultPrevented);
-   assertTrue(searchbox.inputKeywordModel !== null);
-   assertEquals(KeywordType.kInKeyword, searchbox.inputKeywordModel.type);
-   assertEquals(keyword, searchbox.inputKeywordModel.keyword);
-   assertEquals('', searchbox.getInputElement().inputElement.value);
- });
-
- test('TabKeyFallsBackToInlineAutocompleteWhenNoKeywordChip', async () => {
-   searchbox.virtualFocusEnabled = false;
-   const match = createSearchMatch({
-     allowedToBeDefaultMatch: true,
-     suggestTemplate: createSuggestTemplateInfo({primaryText: 'youtube.com'}),
-   });
-   searchbox.activeQueryId = 0;
-   searchbox.onAutocompleteResultChanged(createAutocompleteResult({
-     queryId: 0,
-     input: 'you',
-     matches: [match],
-   }));
-   await microtasksFinished();
-
-   searchbox.focusInput();
-   searchbox.getInputElement().setInput({
-     text: 'you',
-     inline: 'tube.com',
-   });
-   await microtasksFinished();
-
-   const tabEvent = new KeyboardEvent('keydown', {
-     key: 'Tab',
-     cancelable: true,
-     bubbles: true,
-   });
-   await searchbox.handleKeyNavigation(tabEvent);
-   await microtasksFinished();
-
-   assertTrue(tabEvent.defaultPrevented);
-   assertEquals(null, searchbox.inputKeywordModel);
-   assertEquals('youtube.com', searchbox.getInputElement().inputElement.value);
  });
 
  test('FocusLostHidesAimButton', async () => {
@@ -6660,7 +6937,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    assertDeepEquals(
        {line: 2, state: SelectionLineState.kNormal, actionIndex: 0},
        searchbox.selection);
-   assertEquals(2, searchbox.selectedMatchIndex);
    assertEquals('query 3', searchbox.$.input.inputElement.value);
  });
 
@@ -6697,7 +6973,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    document.body.innerHTML = window.trustedTypes!.emptyHTML;
    loadTimeData.overrideValues({
      hideClassicContextButton: false,
-     contextualMenuUsePecApi: false,
      searchboxLayoutMode: 'TallBottomContext',
      composeboxShowChip: false,
      composeboxShowLensIcon: true,
@@ -6732,7 +7007,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    document.body.innerHTML = window.trustedTypes!.emptyHTML;
    loadTimeData.overrideValues({
      hideClassicContextButton: false,
-     contextualMenuUsePecApi: false,
      searchboxLayoutMode: 'TallBottomContext',
      composeboxShowChip: true,
      composeboxShowLensIcon: false,
@@ -6767,7 +7041,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    document.body.innerHTML = window.trustedTypes!.emptyHTML;
    loadTimeData.overrideValues({
      hideClassicContextButton: false,
-     contextualMenuUsePecApi: false,
      searchboxLayoutMode: 'TallBottomContext',
      composeboxShowChip: true,
      composeboxShowCurrentTabChip: true,
@@ -6848,7 +7121,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        document.body.innerHTML = window.trustedTypes!.emptyHTML;
        loadTimeData.overrideValues({
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: false,
          searchboxLayoutMode: 'TallBottomContext',
        });
        const localSearchbox = document.createElement('omnibox-popup-searchbox');
@@ -6989,7 +7261,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    document.body.innerHTML = window.trustedTypes!.emptyHTML;
    loadTimeData.overrideValues({
      hideClassicContextButton: false,
-     contextualMenuUsePecApi: false,
      searchboxLayoutMode: 'TallBottomContext',
      composeboxShowChip: false,
      composeboxShowLensIcon: true,
@@ -7070,7 +7341,6 @@ suite('OmniboxPopupSearchboxTest', function() {
    document.body.innerHTML = window.trustedTypes!.emptyHTML;
    loadTimeData.overrideValues({
      hideClassicContextButton: false,
-     contextualMenuUsePecApi: false,
      searchboxLayoutMode: 'TallBottomContext',
      composeboxShowChip: true,
      composeboxShowLensIcon: false,
@@ -7154,7 +7424,6 @@ suite('OmniboxPopupSearchboxTest', function() {
        document.body.innerHTML = window.trustedTypes!.emptyHTML;
        loadTimeData.overrideValues({
          hideClassicContextButton: false,
-         contextualMenuUsePecApi: false,
          searchboxLayoutMode: 'TallBottomContext',
          composeboxShowChip: true,
          composeboxShowCurrentTabChip: true,
@@ -9523,7 +9792,7 @@ suite('OmniboxPopupSearchboxTest', function() {
        }));
        await microtasksFinished();
 
-       assertEquals(1, searchbox.selectedMatchIndex);
+       assertEquals(1, searchbox.selection.line);
        assertEquals(
            'https://redhat.com',
            searchbox.getInputElement().inputElement.value);
@@ -9536,7 +9805,7 @@ suite('OmniboxPopupSearchboxTest', function() {
          key: 'Escape',
        }));
        await microtasksFinished();
-       assertEquals(0, searchbox.selectedMatchIndex);
+       assertEquals(0, searchbox.selection.line);
        assertEquals(
            'redhat.com', searchbox.getInputElement().inputElement.value);
        assertDeepEquals(match0Emphasis, searchbox.$.input.urlEmphasis);
@@ -9956,7 +10225,7 @@ suite('OmniboxPopupSearchboxTest', function() {
       await microtasksFinished();
       assertTrue(searchbox.dropdownIsVisible);
       assertTrue(!!searchbox.result);
-      assertEquals(0, searchbox.selectedMatchIndex);
+      assertEquals(0, searchbox.selection.line);
       assertTrue(unbounded);
       testProxy.handler.reset();
 
@@ -9965,7 +10234,6 @@ suite('OmniboxPopupSearchboxTest', function() {
       await microtasksFinished();
       assertFalse(searchbox.dropdownIsVisible);
       assertEquals(null, searchbox.result);
-      assertEquals(-1, searchbox.selectedMatchIndex);
       assertEquals(-1, searchbox.selection.line);
       assertEquals(1, testProxy.handler.getCallCount('stopAutocomplete'));
       assertTrue(testProxy.handler.getArgs('stopAutocomplete')[0]);
@@ -10097,75 +10365,53 @@ suite('OmniboxPopupSearchboxTest', function() {
       assertTrue(unbounded);
     });
 
-    function dispatchEscapeKeyup() {
-      searchbox.$.input.inputElement.dispatchEvent(new KeyboardEvent(
-          'keyup', {key: 'Escape', bubbles: true, composed: true}));
-    }
-
-    test('ConsumedEscapeIsReplayedOnKeyup', async () => {
+    test('EscapeKeydownIsConsumedAndClosesDropdown', async () => {
       searchbox.dropdownIsVisible = true;
       await microtasksFinished();
+      assertTrue(unbounded);
       handler.reset();
-      const replayed: KeyboardEvent[] = [];
-      wrapper.addEventListener('keydown', e => replayed.push(e));
 
-      // The unbounded window consumed the keydown and requested a dismissal.
-      wrapper.dispatchEvent(new ToggleEvent(
-          'beforetoggle',
-          {oldState: 'open', newState: 'closed', cancelable: true}));
-      dispatchEscapeKeyup();
+      // The browser forwards the Escape keydown to the page, and dismisses the
+      // unbounded window only if the page doesn't consume it.
+      const keydown = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      });
+      searchbox.$.input.inputElement.dispatchEvent(keydown);
       await microtasksFinished();
 
-      assertEquals(1, replayed.length);
-      assertEquals('Escape', replayed[0]!.key);
-      // The replayed keydown runs the staged Escape handling, which closes
-      // the dropdown when there's no temporary text to revert.
+      assertTrue(keydown.defaultPrevented);
+      // The staged Escape handling closes the dropdown when there's no
+      // temporary text to revert, which hides the unbounded window.
       assertFalse(searchbox.dropdownIsVisible);
+      assertFalse(unbounded);
       assertEquals(1, handler.getCallCount('logEscapeAction'));
       assertEquals(
           OmniboxEscapeAction.kClosePopup,
           handler.getArgs('logEscapeAction')[0]);
-
-      // A later Escape keyup without a dismissal request isn't replayed.
-      dispatchEscapeKeyup();
-      await microtasksFinished();
-      assertEquals(1, replayed.length);
     });
 
-    test('EscapeDuringCompositionIsNotReplayed', async () => {
+    test('EscapeKeyupDoesNotReplayKeydown', async () => {
       searchbox.dropdownIsVisible = true;
       await microtasksFinished();
-      const replayed: KeyboardEvent[] = [];
-      wrapper.addEventListener('keydown', e => replayed.push(e));
+      const keydowns: KeyboardEvent[] = [];
+      wrapper.addEventListener('keydown', e => keydowns.push(e));
 
-      searchbox.$.input.dispatchEvent(new CompositionEvent('compositionstart'));
+      // A canceled interactive dismissal followed by an Escape keyup doesn't
+      // synthesize an Escape keydown.
       wrapper.dispatchEvent(new ToggleEvent(
           'beforetoggle',
           {oldState: 'open', newState: 'closed', cancelable: true}));
-      dispatchEscapeKeyup();
+      searchbox.$.input.inputElement.dispatchEvent(new KeyboardEvent(
+          'keyup', {key: 'Escape', bubbles: true, composed: true}));
       await microtasksFinished();
 
-      assertEquals(0, replayed.length);
+      assertEquals(0, keydowns.length);
       assertTrue(searchbox.dropdownIsVisible);
-    });
-
-    test('EscapeAfterOutsidePressIsNotReplayed', async () => {
-      searchbox.dropdownIsVisible = true;
-      await microtasksFinished();
-      const replayed: KeyboardEvent[] = [];
-      wrapper.addEventListener('keydown', e => replayed.push(e));
-
-      // An outside press requests a dismissal and then reaches the page,
-      // which closes the dropdown.
-      wrapper.dispatchEvent(new ToggleEvent(
-          'beforetoggle',
-          {oldState: 'open', newState: 'closed', cancelable: true}));
-      document.dispatchEvent(new PointerEvent('pointerdown'));
-      dispatchEscapeKeyup();
-      await microtasksFinished();
-
-      assertEquals(0, replayed.length);
-      assertFalse(searchbox.dropdownIsVisible);
+      assertTrue(unbounded);
     });
 
     test('ClipsSelectionListboxWhenUnboundedSupported', () => {

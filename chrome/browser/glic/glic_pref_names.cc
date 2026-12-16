@@ -71,6 +71,7 @@ GlicActuationOnWebPolicyState GetGlicActuationOnWebPolicyState() {
 void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterBooleanPref(kGlicPinnedToTabstrip, true);
   registry->RegisterBooleanPref(kGlicMicrophoneEnabled, false);
+  registry->RegisterBooleanPref(kGlicCameraEnabled, false);
   registry->RegisterBooleanPref(kGlicGeolocationEnabled, false);
   registry->RegisterBooleanPref(kGlicTabContextEnabled, false);
   registry->RegisterBooleanPref(kGlicDefaultTabContextEnabled, true);
@@ -81,7 +82,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
       ::glic::prefs::kGlicCompletedFre,
       std::to_underlying(::glic::prefs::FreStatus::kNotStarted));
   registry->RegisterIntegerPref(prefs::kGlicZoomLevel, 100);
-  registry->RegisterTimePref(kGlicWindowLastDismissedTime, base::Time());
+  registry->RegisterTimePref(kGlicLastNetworkWarmupTime, base::Time());
   registry->RegisterIntegerPref(
       kGlicOnboardingStatus,
       std::to_underlying(OnboardingStatus::kNoInteraction));
@@ -109,6 +110,8 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
 
   registry->RegisterIntegerPref(prefs::kGlicAssistantSelection,
                                 std::to_underlying(AssistantSelection::kAuto));
+  registry->RegisterBooleanPref(prefs::kGlicAssistantSelectionAutoMigrated,
+                                false);
 
   // Boolean pref for the daisy chain new tabs setting.
   registry->RegisterBooleanPref(prefs::kGlicKeepSidepanelOpenOnNewTabsEnabled,
@@ -116,6 +119,10 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
 
   // Boolean pref for enabling shake trigger.
   registry->RegisterBooleanPref(prefs::kGlicShakeTriggerEnabled, false);
+
+  // Integer pref for the last-used selection overlay prompt endpoint
+  // (`selection::mojom::PromptEndpointId`, default 0 = kGemini).
+  registry->RegisterIntegerPref(prefs::kGlicSelectionOverlayLastEndpoint, 0);
 
   // Boolean pref set once the Quick Answers FRE is accepted.
   registry->RegisterBooleanPref(prefs::kGlicQuickAnswersFreAccepted, false);
@@ -167,20 +174,17 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
                                 false);
   registry->RegisterIntegerPref(prefs::kGlicWayfindingCueCount, 0);
   registry->RegisterTimePref(prefs::kGlicWayfindingLastCueTime, base::Time());
+  registry->RegisterBooleanPref(prefs::kGlicWayfindingCuesCountedWithoutUi,
+                                false);
 #if BUILDFLAG(IS_ANDROID)
   registry->RegisterBooleanPref(prefs::kGlicLastCanActuateInBackground, false);
+  registry->RegisterBooleanPref(prefs::kGlicCameraPermissionDialogDeclined,
+                                false);
 #endif  // BUILDFLAG(IS_ANDROID)
 }
 
 void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
-  // On Android, hotkeys are scoped to the active browser window rather than
-  // operating as OS-global background shortcuts. Therefore, the launcher
-  // hotkey is enabled by default without requiring a default browser check.
-#if BUILDFLAG(IS_ANDROID)
-  registry->RegisterBooleanPref(prefs::kGlicLauncherEnabled, true);
-#else
   registry->RegisterBooleanPref(prefs::kGlicLauncherEnabled, false);
-#endif
 
   registry->RegisterStringPref(
       prefs::kGlicLauncherHotkey,

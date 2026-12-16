@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
@@ -32,7 +33,6 @@ import static org.chromium.ui.test.util.MockitoHelper.doRunnable;
 
 import android.app.Activity;
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.util.Pair;
@@ -60,10 +60,10 @@ import org.mockito.junit.MockitoRule;
 import org.mockito.quality.Strictness;
 import org.robolectric.ParameterizedRobolectricTestRunner;
 import org.robolectric.ParameterizedRobolectricTestRunner.Parameters;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
 import org.chromium.base.Callback;
-import org.chromium.base.DeviceInfo;
 import org.chromium.base.FeatureOverrides;
 import org.chromium.base.supplier.NonNullObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
@@ -94,12 +94,10 @@ import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.incognito.IncognitoUtilsJni;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.price_tracking.PriceDropNotificationManager;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
-import org.chromium.chrome.browser.profiles.ProfileResolver;
-import org.chromium.chrome.browser.profiles.ProfileResolverJni;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
 import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
@@ -131,6 +129,7 @@ import org.chromium.components.payments.ui.CurrencyFormatterJni;
 import org.chromium.components.power_bookmarks.PowerBookmarkMeta;
 import org.chromium.components.power_bookmarks.ProductPrice;
 import org.chromium.components.power_bookmarks.ShoppingSpecifics;
+import org.chromium.components.prefs.PrefService;
 import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.sync.DataType;
@@ -139,6 +138,7 @@ import org.chromium.components.sync.SyncService;
 import org.chromium.components.sync.SyncService.SyncStateChangedListener;
 import org.chromium.components.url_formatter.SchemeDisplay;
 import org.chromium.components.url_formatter.UrlFormatter;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.Clipboard;
 import org.chromium.ui.base.DeviceInput;
 import org.chromium.ui.base.TestActivity;
@@ -234,7 +234,6 @@ public class BookmarkManagerMediatorTest {
     @Mock private BookmarkUiObserver mBookmarkUiObserver;
     @Mock private Profile mProfile;
     @Mock private Profile mOriginalProfile;
-    @Mock private ProfileResolver.Natives mProfileResolverNatives;
     @Mock private SyncService mSyncService;
     @Mock private IdentityServicesProvider mIdentityServicesProvider;
     @Mock private SigninManager mSigninManager;
@@ -267,6 +266,8 @@ public class BookmarkManagerMediatorTest {
     @Captor private ArgumentCaptor<Runnable> mFinishLoadingBookmarkModelCaptor;
     @Captor private ArgumentCaptor<OnScrollListener> mOnScrollListenerCaptor;
     @Captor private ArgumentCaptor<SubscriptionsObserver> mSubscriptionsObserver;
+    @Captor private ArgumentCaptor<Snackbar> mSnackbarCaptor;
+    @Captor private ArgumentCaptor<Callback<List<BookmarkId>>> mPriceTrackedBookmarksCallbackCaptor;
 
     private GURL mExampleUrl;
     private String mExampleUrlFormatted;
@@ -300,12 +301,12 @@ public class BookmarkManagerMediatorTest {
     private BookmarkItem mPartnerBookmarkFolderItem;
 
     private final ModelList mModelList = new ModelList();
-    private Bitmap mBitmap;
 
     private BookmarkUiPrefs mBookmarkUiPrefs;
     private Activity mActivity;
     private TestSelectableListLayout mSelectableListLayout;
     private RecyclerView mRecyclerView;
+    private Boolean mInTouchModeOverride;
     private LinearLayoutManager mLayoutManager;
     private BookmarkManagerMediator mMediator;
     private DragReorderableRecyclerViewAdapter mDragReorderableRecyclerViewAdapter;
@@ -327,8 +328,11 @@ public class BookmarkManagerMediatorTest {
                 UrlFormatter.formatUrlForSecurityDisplay(
                         mExampleUrl, SchemeDisplay.OMIT_HTTP_AND_HTTPS);
 
-        mBitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
-        mBookmarkUiPrefs = new BookmarkUiPrefs(ChromeSharedPreferences.getInstance());
+        PrefService prefService = PrefService.createForTesting();
+        prefService.setInteger(Pref.BOOKMARKS_ROW_DISPLAY, BookmarkRowDisplayPref.VISUAL);
+        prefService.setInteger(Pref.BOOKMARKS_ROW_SORT_ORDER, BookmarkRowSortOrder.MANUAL);
+        UserPrefs.setPrefServiceForTesting(mOriginalProfile, prefService);
+        mBookmarkUiPrefs = new BookmarkUiPrefs(prefService);
         mDesktopFolderItem =
                 new BookmarkItem(
                         mDesktopFolderId,
@@ -489,7 +493,6 @@ public class BookmarkManagerMediatorTest {
 
         // Setup Profile
         doReturn(mOriginalProfile).when(mProfile).getOriginalProfile();
-        ProfileResolverJni.setInstanceForTesting(mProfileResolverNatives);
 
         // Setup ShoppingServiceFactory
         doReturn(mShoppingService).when(mShoppingServiceFactoryJniMock).getForProfile(any());
@@ -532,7 +535,6 @@ public class BookmarkManagerMediatorTest {
         doReturn(Arrays.asList(mReadingListId))
                 .when(mBookmarkModel)
                 .getChildIds(mReadingListFolderId);
-        doReturn(mReadingListFolderItem).when(mBookmarkModel).getBookmarkById(mReadingListFolderId);
         doReturn(mReadingListItem).when(mBookmarkModel).getBookmarkById(mReadingListId);
         doReturn(true).when(mBookmarkModel).isFolderVisible(any());
         doReturn(
@@ -549,7 +551,15 @@ public class BookmarkManagerMediatorTest {
 
         // Setup SelectableListLayout and RecyclerView.
         mSelectableListLayout = new TestSelectableListLayout(mActivity);
-        mRecyclerView = new RecyclerView(mActivity);
+        mRecyclerView =
+                new RecyclerView(mActivity) {
+                    @Override
+                    public boolean isInTouchMode() {
+                        return mInTouchModeOverride != null
+                                ? mInTouchModeOverride
+                                : super.isInTouchMode();
+                    }
+                };
         mLayoutManager = spy(new LinearLayoutManager(mActivity));
         mRecyclerView.setLayoutManager(mLayoutManager);
         mActivity.setContentView(mRecyclerView);
@@ -623,7 +633,6 @@ public class BookmarkManagerMediatorTest {
         doReturn(shoppingMetaTracked)
                 .when(mBookmarkModel)
                 .getPowerBookmarkMeta(mPriceTrackedBookmarkId);
-        doReturn(true).when(mCommerceFeatureUtilsJniMock).isShoppingListEligible(anyLong());
 
         ReauthenticatorBridge.setInstanceForTesting(mReauthenticatorMock);
         DeviceAuthAvailabilityCheckerBridge.setBiometricAvailabilityStatusForTesting(
@@ -717,6 +726,94 @@ public class BookmarkManagerMediatorTest {
 
     private void verifyCurrentBookmarkIds(BookmarkId... expectedBookmarkIds) {
         BookmarkModelListTestUtil.verifyModelListHasBookmarkIds(mModelList, expectedBookmarkIds);
+    }
+
+    private void stubPriceTrackedBookmarks(BookmarkId... bookmarkIds) {
+        doCallback(
+                        /* index= */ 0,
+                        (Callback<List<BookmarkId>> callback) ->
+                                callback.onResult(Arrays.asList(bookmarkIds)))
+                .when(mShoppingService)
+                .getAllPriceTrackedBookmarks(any());
+    }
+
+    private PropertyModel getSearchBoxModel() {
+        return mModelList.get(0).model;
+    }
+
+    private boolean isShoppingChipVisible() {
+        return getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY);
+    }
+
+    private void openMobileFolderWithShoppingFilterEnabled() {
+        mMediator.openFolder(mMobileFolderId);
+        assertTrue(isShoppingChipVisible());
+        getSearchBoxModel()
+                .get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK)
+                .onResult(/* result= */ true);
+        assertTrue(getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED));
+    }
+
+    private BookmarkId openRootFolderWithAccountFoldersAndLocalData(int dataTypeWithLocalData) {
+        doReturn(true).when(mBookmarkModel).areAccountBookmarkFoldersActive();
+        BookmarkId accountReadingListId = new BookmarkId(mId++, BookmarkType.READING_LIST);
+        BookmarkItem accountReadingListItem =
+                new BookmarkItem(
+                        accountReadingListId,
+                        "Reading list",
+                        null,
+                        /* isFolder= */ true,
+                        mRootFolderId,
+                        /* isEditable= */ false,
+                        /* isManaged= */ false,
+                        /* dateAdded= */ 0,
+                        /* read= */ false,
+                        /* dateLastOpened= */ 0,
+                        /* isAccountBookmark= */ true);
+        doReturn(accountReadingListItem).when(mBookmarkModel).getBookmarkById(accountReadingListId);
+        doReturn(
+                        Arrays.asList(
+                                accountReadingListId,
+                                mDesktopFolderId,
+                                mMobileFolderId,
+                                mOtherFolderId,
+                                mReadingListFolderId))
+                .when(mBookmarkModel)
+                .getTopLevelFolderIds();
+
+        doAnswer(
+                        args -> {
+                            HashMap<Integer, LocalDataDescription> localDataDescription =
+                                    new HashMap<>();
+                            for (int dataType :
+                                    new int[] {
+                                        DataType.PASSWORDS,
+                                        DataType.BOOKMARKS,
+                                        DataType.READING_LIST
+                                    }) {
+                                localDataDescription.put(
+                                        dataType,
+                                        dataType == dataTypeWithLocalData
+                                                ? new LocalDataDescription(
+                                                        1, new String[] {"example.com"}, 1)
+                                                : new LocalDataDescription(0, new String[] {}, 0));
+                            }
+                            Callback<HashMap<Integer, LocalDataDescription>> callback =
+                                    args.getArgument(1);
+                            callback.onResult(localDataDescription);
+                            return null;
+                        })
+                .when(mSyncService)
+                .getLocalDataDescriptions(
+                        eq(Set.of(DataType.BOOKMARKS, DataType.PASSWORDS, DataType.READING_LIST)),
+                        MockitoHelper.anyCallback());
+        mMediator
+                .getBatchUploadCardCoordinatorForTesting()
+                .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
+        mBookmarkUiPrefs.setBookmarkRowSortOrder(BookmarkRowSortOrder.ALPHABETICAL);
+        finishLoading();
+        mMediator.openFolder(mRootFolderId);
+        return accountReadingListId;
     }
 
     @Test
@@ -839,6 +936,15 @@ public class BookmarkManagerMediatorTest {
     }
 
     @Test
+    public void testDestroy_BeforeBookmarkModelLoaded() {
+        mMediator.onDestroy();
+        finishLoading();
+
+        verify(mBookmarkModel, never()).notifyBookmarkManagerOpened();
+        verify(mSelectionDelegate, never()).addObserver(any());
+    }
+
+    @Test
     public void testDestroy_RemovesRegisteredListeners() {
         finishLoading();
         verify(mShoppingService).addSubscriptionsObserver(mSubscriptionsObserver.capture());
@@ -895,7 +1001,9 @@ public class BookmarkManagerMediatorTest {
 
         verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
         mBookmarkModelObserverArgumentCaptor.getValue().bookmarkModelChanged();
+        RobolectricUtil.runAllBackgroundAndUi();
         // This test is verifying the observer event doesn't crash.
+        assertEquals(BookmarkUiMode.LOADING, mMediator.getCurrentUiMode());
     }
 
     @Test
@@ -1440,27 +1548,44 @@ public class BookmarkManagerMediatorTest {
 
     @Test
     public void testBuildImprovedBookmarkRow_readingListFolder() {
+        doReturn(2).when(mBookmarkModel).getUnreadCount(mReadingListFolderId);
+        doReturn(true).when(mBookmarkModel).isSpecialFolder(mReadingListFolderItem);
         finishLoading();
-        mMediator.openFolder(mFolderId1);
-        assertEquals(3, mModelList.size());
+        mMediator.openFolder(mRootFolderId);
+        assertEquals(5, mModelList.size());
 
-        ListItem item = mModelList.get(1);
+        ListItem item = mModelList.get(4);
         assertEquals(ViewType.IMPROVED_BOOKMARK_COMPACT, item.type);
 
         PropertyModel model = item.model;
         assertNotNull(model);
         assertEquals(
-                mFolderItem2.getId(),
+                mReadingListFolderItem.getId(),
                 model.get(BookmarkManagerProperties.BOOKMARK_LIST_ENTRY).getBookmarkItem().getId());
-        assertEquals(mFolderId2, model.get(BookmarkManagerProperties.BOOKMARK_ID));
+        assertEquals(mReadingListFolderId, model.get(BookmarkManagerProperties.BOOKMARK_ID));
         assertEquals(
-                mFolderItem2.getTitle() + " (1)", model.get(ImprovedBookmarkRowProperties.TITLE));
-        assertNotNull(model.get(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE));
-        assertNotNull(model.get(ImprovedBookmarkRowProperties.START_ICON_TINT));
+                mReadingListFolderItem.getTitle() + " (2)",
+                model.get(ImprovedBookmarkRowProperties.TITLE));
+        assertFalse(model.get(ImprovedBookmarkRowProperties.DESCRIPTION_VISIBLE));
+        assertEquals(
+                ImageVisibility.DRAWABLE,
+                model.get(ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY));
+        Drawable startIconDrawable =
+                model.get(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE).get();
+        assertNotNull(startIconDrawable);
+        assertEquals(
+                R.drawable.ic_reading_list_folder_24dp,
+                Shadows.shadowOf(startIconDrawable).getCreatedFromResId());
+        assertEquals(
+                SemanticColorUtils.getDefaultIconColorOnAccent1Container(mActivity),
+                model.get(ImprovedBookmarkRowProperties.START_ICON_TINT).getDefaultColor());
+        assertEquals(
+                ImageVisibility.NONE,
+                model.get(ImprovedBookmarkRowProperties.END_IMAGE_VISIBILITY));
         assertNotNull(model.get(ImprovedBookmarkRowProperties.POPUP_LISTENER));
-        assertEquals(false, model.get(ImprovedBookmarkRowProperties.SELECTION_ACTIVE));
+        assertFalse(model.get(ImprovedBookmarkRowProperties.SELECTION_ACTIVE));
         assertNotNull(model.get(ImprovedBookmarkRowProperties.LIST_MENU_BUTTON_DELEGATE));
-        assertEquals(true, model.get(ImprovedBookmarkRowProperties.EDITABLE));
+        assertFalse(model.get(ImprovedBookmarkRowProperties.EDITABLE));
         assertNotNull(model.get(ImprovedBookmarkRowProperties.ROW_CLICK_LISTENER));
     }
 
@@ -1638,11 +1763,15 @@ public class BookmarkManagerMediatorTest {
                         mBookmarkItem21, meta, BookmarkRowDisplayPref.COMPACT);
         ModelList modelList = mMediator.createListMenuModelList(entry, Location.MIDDLE);
         assertEquals(9, modelList.size());
+        verifyBookmarkListMenuItem(
+                modelList.get(7), R.string.disable_price_tracking_menu_item, /* enabled= */ true);
         verifyBookmarkListMenuItem(modelList.get(8), R.string.contextmenu_open_in_new_tab, true);
 
         doReturn(false).when(mShoppingService).isSubscribedFromCache(any());
         modelList = mMediator.createListMenuModelList(entry, Location.MIDDLE);
         assertEquals(9, modelList.size());
+        verifyBookmarkListMenuItem(
+                modelList.get(7), R.string.enable_price_tracking_menu_item, /* enabled= */ true);
         verifyBookmarkListMenuItem(modelList.get(8), R.string.contextmenu_open_in_new_tab, true);
     }
 
@@ -1654,7 +1783,6 @@ public class BookmarkManagerMediatorTest {
         mMediator.openFolder(mFolderId2);
 
         doReturn(true).when(mShoppingService).isSubscribedFromCache(any());
-        doReturn(false).when(mCommerceFeatureUtilsJniMock).isShoppingListEligible(anyLong());
         PowerBookmarkMeta meta =
                 PowerBookmarkMeta.newBuilder()
                         .setShoppingSpecifics(
@@ -1690,12 +1818,9 @@ public class BookmarkManagerMediatorTest {
         mMediator.openFolder(mFolderId1);
 
         PropertyModel model = mModelList.get(0).model;
-        assertTrue(model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY));
-        model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK).onResult(true);
+        assertFalse(model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY));
 
-        assertBookmarkListEmpty();
-
-        // Simulate creation of a tracked product.
+        // Simulate creation of a tracked product inside mFolderId1.
         BookmarkId trackedProductBookmarkId = new BookmarkId(9999L, 0);
         BookmarkItem trackedProductBookmark =
                 new BookmarkItem(
@@ -1732,10 +1857,15 @@ public class BookmarkManagerMediatorTest {
         mBookmarkModelObserverArgumentCaptor.getValue().bookmarkModelChanged();
 
         doReturn(true).when(mShoppingService).isSubscribedFromCache(any());
+        stubPriceTrackedBookmarks(mPriceTrackedBookmarkId, trackedProductBookmarkId);
 
         mSubscriptionsObserver.getValue().onSubscribe(sub, true);
 
-        assertEquals(2, mModelList.size());
+        model = mModelList.get(0).model;
+        assertTrue(model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY));
+        model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK)
+                .onResult(/* result= */ true);
+        verifyCurrentBookmarkIds(null, trackedProductBookmarkId);
     }
 
     @Test
@@ -1753,16 +1883,16 @@ public class BookmarkManagerMediatorTest {
         verify(mSelectionDelegate).toggleSelectionForItem(mBookmarkId21);
 
         // Edit.
-        // TODO(crbug.com/40267749): This doesn't actually open the activity yet.
         clickChildAt(menu, 1);
+        verify(mBookmarkManagerOpener)
+                .startEditActivity(mActivity, mOriginalProfile, mBookmarkId21);
 
         // Copy link.
         UserActionTester userActionTester = new UserActionTester();
         clickChildAt(menu, 2);
         verify(mClipboard).setText(mExampleUrl.getSpec());
-        ArgumentCaptor<Snackbar> snackbarCaptor = ArgumentCaptor.forClass(Snackbar.class);
-        verify(mSnackbarManager).showSnackbar(snackbarCaptor.capture());
-        Snackbar snackbar = snackbarCaptor.getValue();
+        verify(mSnackbarManager).showSnackbar(mSnackbarCaptor.capture());
+        Snackbar snackbar = mSnackbarCaptor.getValue();
         assertEquals(mActivity.getString(R.string.copied), snackbar.getTextForTesting());
         assertEquals(
                 Snackbar.UMA_BOOKMARK_LINK_COPIED_NON_SELECTION,
@@ -1770,8 +1900,9 @@ public class BookmarkManagerMediatorTest {
         assertEquals(1, userActionTester.getActionCount("Android.BookmarkPage.CopyLink"));
 
         // Move.
-        // TODO(crbug.com/40267749): This doesn't actually open the activity yet.
         clickChildAt(menu, 3);
+        verify(mBookmarkManagerOpener)
+                .startFolderPickerActivity(mActivity, mOriginalProfile, mBookmarkId21);
 
         // Delete.
         clickChildAt(menu, 4);
@@ -2008,7 +2139,6 @@ public class BookmarkManagerMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
     public void testSetSearchBoxInline() {
-        DeviceInfo.setIsDesktopForTesting(true);
         finishLoading();
         mMediator.openFolder(mFolderId1);
         // By default on desktop, search box is NOT inline.
@@ -2033,7 +2163,6 @@ public class BookmarkManagerMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
     public void testSetSearchBoxInline_emptyFolder() {
-        DeviceInfo.setIsDesktopForTesting(true);
         finishLoading();
         mMediator.openFolder(mFolderId3);
         // By default on desktop, search box is NOT inline.
@@ -2068,7 +2197,6 @@ public class BookmarkManagerMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
     public void testSetSearchBoxInline_scrolledDownDoesNotScrollToTop() {
-        DeviceInfo.setIsDesktopForTesting(true);
         finishLoading();
         mMediator.openFolder(mFolderId1);
         verify(mLayoutManager, times(1)).scrollToPosition(0);
@@ -2094,7 +2222,6 @@ public class BookmarkManagerMediatorTest {
     @Test
     @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
     public void testIsSearchBoxInline() {
-        DeviceInfo.setIsDesktopForTesting(true);
         finishLoading();
 
         mMediator.setSearchBoxInline(false);
@@ -2331,62 +2458,8 @@ public class BookmarkManagerMediatorTest {
 
     @Test
     public void testRootLevelFolders_batchUploadCardPresentWhenLocalBookmarksExist() {
-        doReturn(true).when(mBookmarkModel).areAccountBookmarkFoldersActive();
-        BookmarkId accountReadingListId = new BookmarkId(mId++, BookmarkType.READING_LIST);
-        BookmarkItem accountReadingListItem =
-                new BookmarkItem(
-                        accountReadingListId,
-                        "Reading list",
-                        null,
-                        /* isFolder= */ true,
-                        mRootFolderId,
-                        /* isEditable= */ false,
-                        /* isManaged= */ false,
-                        /* dateAdded= */ 0,
-                        /* read= */ false,
-                        /* dateLastOpened= */ 0,
-                        /* isAccountBookmark= */ true);
-        doReturn(accountReadingListItem).when(mBookmarkModel).getBookmarkById(accountReadingListId);
-        doReturn(
-                        Arrays.asList(
-                                accountReadingListId,
-                                mDesktopFolderId,
-                                mMobileFolderId,
-                                mOtherFolderId,
-                                mReadingListFolderId))
-                .when(mBookmarkModel)
-                .getTopLevelFolderIds();
-
-        doAnswer(
-                        args -> {
-                            HashMap<Integer, LocalDataDescription> localDataDescription =
-                                    new HashMap<>();
-                            localDataDescription.put(
-                                    DataType.PASSWORDS,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            localDataDescription.put(
-                                    DataType.BOOKMARKS,
-                                    new LocalDataDescription(1, new String[] {"example.com"}, 1));
-                            localDataDescription.put(
-                                    DataType.READING_LIST,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            Callback<HashMap<Integer, LocalDataDescription>> callback =
-                                    args.getArgument(1);
-                            callback.onResult(localDataDescription);
-                            return null;
-                        })
-                .when(mSyncService)
-                .getLocalDataDescriptions(
-                        eq(Set.of(DataType.BOOKMARKS, DataType.PASSWORDS, DataType.READING_LIST)),
-                        MockitoHelper.anyCallback());
-        mMediator
-                .getBatchUploadCardCoordinatorForTesting()
-                .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
-
-        mBookmarkUiPrefs.setBookmarkRowSortOrder(BookmarkRowSortOrder.ALPHABETICAL);
-        finishLoading();
-
-        mMediator.openFolder(mRootFolderId);
+        BookmarkId accountReadingListId =
+                openRootFolderWithAccountFoldersAndLocalData(DataType.BOOKMARKS);
 
         assertEquals(9, mModelList.size());
         verifyCurrentBookmarkIds(
@@ -2405,62 +2478,8 @@ public class BookmarkManagerMediatorTest {
 
     @Test
     public void testRootLevelFolders_batchUploadCardPresentWhenLocalReadingListItemsExist() {
-        doReturn(true).when(mBookmarkModel).areAccountBookmarkFoldersActive();
-        BookmarkId accountReadingListId = new BookmarkId(mId++, BookmarkType.READING_LIST);
-        BookmarkItem accountReadingListItem =
-                new BookmarkItem(
-                        accountReadingListId,
-                        "Reading list",
-                        null,
-                        /* isFolder= */ true,
-                        mRootFolderId,
-                        /* isEditable= */ false,
-                        /* isManaged= */ false,
-                        /* dateAdded= */ 0,
-                        /* read= */ false,
-                        /* dateLastOpened= */ 0,
-                        /* isAccountBookmark= */ true);
-        doReturn(accountReadingListItem).when(mBookmarkModel).getBookmarkById(accountReadingListId);
-        doReturn(
-                        Arrays.asList(
-                                accountReadingListId,
-                                mDesktopFolderId,
-                                mMobileFolderId,
-                                mOtherFolderId,
-                                mReadingListFolderId))
-                .when(mBookmarkModel)
-                .getTopLevelFolderIds();
-
-        doAnswer(
-                        args -> {
-                            HashMap<Integer, LocalDataDescription> localDataDescription =
-                                    new HashMap<>();
-                            localDataDescription.put(
-                                    DataType.PASSWORDS,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            localDataDescription.put(
-                                    DataType.BOOKMARKS,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            localDataDescription.put(
-                                    DataType.READING_LIST,
-                                    new LocalDataDescription(1, new String[] {"example.com"}, 1));
-                            Callback<HashMap<Integer, LocalDataDescription>> callback =
-                                    args.getArgument(1);
-                            callback.onResult(localDataDescription);
-                            return null;
-                        })
-                .when(mSyncService)
-                .getLocalDataDescriptions(
-                        eq(Set.of(DataType.BOOKMARKS, DataType.PASSWORDS, DataType.READING_LIST)),
-                        MockitoHelper.anyCallback());
-        mMediator
-                .getBatchUploadCardCoordinatorForTesting()
-                .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
-
-        mBookmarkUiPrefs.setBookmarkRowSortOrder(BookmarkRowSortOrder.ALPHABETICAL);
-        finishLoading();
-
-        mMediator.openFolder(mRootFolderId);
+        BookmarkId accountReadingListId =
+                openRootFolderWithAccountFoldersAndLocalData(DataType.READING_LIST);
 
         assertEquals(9, mModelList.size());
         verifyCurrentBookmarkIds(
@@ -2479,64 +2498,10 @@ public class BookmarkManagerMediatorTest {
 
     @Test
     public void testRootLevelFolders_batchUploadCardDoesNotPresentWhenOnlyLocalPasswordsExist() {
-        doReturn(true).when(mBookmarkModel).areAccountBookmarkFoldersActive();
-        BookmarkId accountReadingListId = new BookmarkId(mId++, BookmarkType.READING_LIST);
-        BookmarkItem accountReadingListItem =
-                new BookmarkItem(
-                        accountReadingListId,
-                        "Reading list",
-                        null,
-                        /* isFolder= */ true,
-                        mRootFolderId,
-                        /* isEditable= */ false,
-                        /* isManaged= */ false,
-                        /* dateAdded= */ 0,
-                        /* read= */ false,
-                        /* dateLastOpened= */ 0,
-                        /* isAccountBookmark= */ true);
-        doReturn(accountReadingListItem).when(mBookmarkModel).getBookmarkById(accountReadingListId);
-        doReturn(
-                        Arrays.asList(
-                                accountReadingListId,
-                                mDesktopFolderId,
-                                mMobileFolderId,
-                                mOtherFolderId,
-                                mReadingListFolderId))
-                .when(mBookmarkModel)
-                .getTopLevelFolderIds();
-
         when(mReauthenticatorMock.getBiometricAvailabilityStatus())
                 .thenReturn(BiometricStatus.BIOMETRICS_AVAILABLE);
-        doAnswer(
-                        args -> {
-                            HashMap<Integer, LocalDataDescription> localDataDescription =
-                                    new HashMap<>();
-                            localDataDescription.put(
-                                    DataType.PASSWORDS,
-                                    new LocalDataDescription(1, new String[] {"example.com"}, 1));
-                            localDataDescription.put(
-                                    DataType.BOOKMARKS,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            localDataDescription.put(
-                                    DataType.READING_LIST,
-                                    new LocalDataDescription(0, new String[] {}, 0));
-                            Callback<HashMap<Integer, LocalDataDescription>> callback =
-                                    args.getArgument(1);
-                            callback.onResult(localDataDescription);
-                            return null;
-                        })
-                .when(mSyncService)
-                .getLocalDataDescriptions(
-                        eq(Set.of(DataType.BOOKMARKS, DataType.PASSWORDS, DataType.READING_LIST)),
-                        MockitoHelper.anyCallback());
-        mMediator
-                .getBatchUploadCardCoordinatorForTesting()
-                .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
-
-        mBookmarkUiPrefs.setBookmarkRowSortOrder(BookmarkRowSortOrder.ALPHABETICAL);
-        finishLoading();
-
-        mMediator.openFolder(mRootFolderId);
+        BookmarkId accountReadingListId =
+                openRootFolderWithAccountFoldersAndLocalData(DataType.PASSWORDS);
 
         assertEquals(8, mModelList.size());
         // Make sure that batch upload card does not present.
@@ -2767,6 +2732,116 @@ public class BookmarkManagerMediatorTest {
     }
 
     @Test
+    public void testOpenFolder_keyboardNavigateUp_restoresFocusToClosedFolder() {
+        mInTouchModeOverride = false;
+        try {
+            finishLoading();
+            mMediator.openFolder(mFolderId1);
+            mMediator.openFolder(mFolderId2);
+            clearInvocations(mLayoutManager);
+
+            mMediator.openFolder(mFolderId1);
+
+            int expectedPosition = mMediator.getPositionForBookmark(mFolderId2);
+            assertTrue(expectedPosition >= 0);
+            verify(mLayoutManager).scrollToPosition(expectedPosition);
+
+            layoutRecyclerView();
+            mRecyclerView.getViewTreeObserver().dispatchOnPreDraw();
+
+            assertTrue(
+                    mRecyclerView
+                            .findViewHolderForAdapterPosition(expectedPosition)
+                            .itemView
+                            .isFocused());
+        } finally {
+            mInTouchModeOverride = null;
+        }
+    }
+
+    @Test
+    public void testOpenFolder_touchNavigateUp_doesNotRequestFolderFocus() {
+        mInTouchModeOverride = true;
+        try {
+            finishLoading();
+            mMediator.openFolder(mFolderId1);
+            mMediator.openFolder(mFolderId2);
+            clearInvocations(mLayoutManager);
+
+            mMediator.openFolder(mFolderId1);
+            layoutRecyclerView();
+            mRecyclerView.getViewTreeObserver().dispatchOnPreDraw();
+
+            verify(mLayoutManager).scrollToPosition(0);
+            int folderPosition = mMediator.getPositionForBookmark(mFolderId2);
+            assertTrue(folderPosition >= 0);
+            assertFalse(
+                    mRecyclerView
+                            .findViewHolderForAdapterPosition(folderPosition)
+                            .itemView
+                            .isFocused());
+        } finally {
+            mInTouchModeOverride = null;
+        }
+    }
+
+    @Test
+    public void testOnBackPressed_keyboardNavigateUp_restoresFocusToClosedFolder() {
+        mInTouchModeOverride = false;
+        try {
+            finishLoading();
+            mMediator.openFolder(mFolderId1);
+            mMediator.openFolder(mFolderId2);
+            clearInvocations(mLayoutManager);
+
+            assertTrue(mMediator.onBackPressed());
+
+            int expectedPosition = mMediator.getPositionForBookmark(mFolderId2);
+            assertTrue(expectedPosition >= 0);
+            verify(mLayoutManager).scrollToPosition(expectedPosition);
+
+            layoutRecyclerView();
+            mRecyclerView.getViewTreeObserver().dispatchOnPreDraw();
+
+            assertTrue(
+                    mRecyclerView
+                            .findViewHolderForAdapterPosition(expectedPosition)
+                            .itemView
+                            .isFocused());
+        } finally {
+            mInTouchModeOverride = null;
+        }
+    }
+
+    @Test
+    public void testUpdateForUrl_keyboardNavigateUp_restoresFocusToClosedFolder() {
+        mInTouchModeOverride = false;
+        try {
+            finishLoading();
+            mMediator.openFolder(mFolderId1);
+            mMediator.openFolder(mFolderId2);
+            clearInvocations(mLayoutManager);
+
+            mMediator.updateForUrl(BookmarkUiState.createFolderUrl(mFolderId1).toString());
+
+            int expectedPosition = mMediator.getPositionForBookmark(mFolderId2);
+            assertTrue(expectedPosition >= 0);
+            verify(mLayoutManager).scrollToPosition(expectedPosition);
+
+            layoutRecyclerView();
+            mRecyclerView.getViewTreeObserver().dispatchOnPreDraw();
+
+            assertTrue(
+                    mRecyclerView
+                            .findViewHolderForAdapterPosition(expectedPosition)
+                            .itemView
+                            .isFocused());
+        } finally {
+            mInTouchModeOverride = null;
+        }
+    }
+
+    @Test
     public void testFocusRowForBookmark_selectionCancelledBeforeExecution_noFocus() {
         finishLoading();
         mMediator.openFolder(mFolderId1);
@@ -2985,16 +3060,40 @@ public class BookmarkManagerMediatorTest {
     }
 
     @Test
-    public void testSearchBox_priceTrackingFilterVisible() {
+    public void testSearchBox_priceTrackingFilterVisibleOnlyInFoldersWithTrackedBookmarks() {
         finishLoading();
 
-        mMediator.openFolder(mFolderId3);
+        // Root folder is an ancestor of mMobileFolderId (which contains mPriceTrackedBookmarkId).
+        mMediator.openFolder(mRootFolderId);
+        assertTrue(isShoppingChipVisible());
 
+        // Folder containing the tracked bookmark shows the chip.
+        mMediator.openFolder(mMobileFolderId);
+        assertTrue(isShoppingChipVisible());
+
+        // Folder without tracked bookmarks hides the chip, and empty phone search keeps it hidden
+        // until non-empty search text is entered.
+        mMediator.openFolder(mFolderId3);
         assertBookmarkListEmpty();
         assertEquals(ViewType.SEARCH_BOX, mModelList.get(0).type);
+        assertFalse(isShoppingChipVisible());
+        mMediator.openSearchUi();
+        assertFalse(isShoppingChipVisible());
+        mMediator.search("query");
+        assertTrue(isShoppingChipVisible());
 
-        PropertyModel model = mModelList.get(0).model;
-        assertTrue(model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY));
+        // Clearing search text while the shopping filter is active preserves the chip and filter
+        // instead of silently dropping it; toggling it off hides the chip again.
+        getSearchBoxModel()
+                .get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK)
+                .onResult(/* result= */ true);
+        mMediator.search("");
+        assertTrue(isShoppingChipVisible());
+        assertTrue(getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED));
+        getSearchBoxModel()
+                .get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK)
+                .onResult(/* result= */ false);
+        assertFalse(isShoppingChipVisible());
     }
 
     @Test
@@ -3069,19 +3168,106 @@ public class BookmarkManagerMediatorTest {
     }
 
     @Test
-    public void testSearchBox_priceTrackingFilterClicked_noResults() {
+    public void testSearchBox_priceTrackingFilterClearedWhenNavigatingToFolderWithoutTracked() {
         finishLoading();
+        openMobileFolderWithShoppingFilterEnabled();
+
+        // Navigating to a folder without tracked products hides the chip, clears the filter,
+        // and still shows that folder's regular children.
+        mMediator.openFolder(mFolderId1);
+        assertFalse(isShoppingChipVisible());
+        assertFalse(getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED));
+        verifyCurrentBookmarkIds(null, mFolderId2, mFolderId3);
+    }
+
+    @Test
+    public void testSearchBox_priceTrackingFilterClearedWhenTrackedBookmarkRemoved() {
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
+        doReturn(Arrays.asList(mPriceTrackedBookmarkId, mPartnerBookmarkFolderId))
+                .when(mBookmarkModel)
+                .getChildIds(mMobileFolderId);
+
+        openMobileFolderWithShoppingFilterEnabled();
+        verifyCurrentBookmarkIds(null, mPriceTrackedBookmarkId);
+
+        // Deleting the last tracked bookmark hides the chip, clears the active filter, and
+        // restores the remaining sibling items in the folder.
+        doReturn(Arrays.asList(mPartnerBookmarkFolderId))
+                .when(mBookmarkModel)
+                .getChildIds(mMobileFolderId);
+        doReturn(null).when(mBookmarkModel).getBookmarkById(mPriceTrackedBookmarkId);
+        mBookmarkModelObserverArgumentCaptor
+                .getValue()
+                .bookmarkNodeRemoved(
+                        mMobileFolderItem,
+                        /* oldIndex= */ 0,
+                        mPriceTrackedBookmarkItem,
+                        /* isDoingExtensiveChanges= */ false);
+
+        assertFalse(isShoppingChipVisible());
+        assertFalse(getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED));
+        verifyCurrentBookmarkIds(null, mPartnerBookmarkFolderId);
+    }
+
+    @Test
+    public void testSearchBox_priceTrackingFilterHiddenWhenTrackedFolderRemoved() {
+        stubPriceTrackedBookmarks(mBookmarkId21);
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
 
         mMediator.openFolder(mFolderId1);
+        assertTrue(isShoppingChipVisible());
 
-        assertEquals(3, mModelList.size());
-        assertEquals(ViewType.SEARCH_BOX, mModelList.get(0).type);
+        // Deleting the subfolder containing the tracked bookmark prunes it and hides the chip.
+        doReturn(Arrays.asList(mFolderId3)).when(mBookmarkModel).getChildIds(mFolderId1);
+        doReturn(null).when(mBookmarkModel).getBookmarkById(mFolderId2);
+        doReturn(null).when(mBookmarkModel).getBookmarkById(mBookmarkId21);
+        mBookmarkModelObserverArgumentCaptor
+                .getValue()
+                .bookmarkNodeRemoved(
+                        mFolderItem1,
+                        /* oldIndex= */ 0,
+                        mFolderItem2,
+                        /* isDoingExtensiveChanges= */ false);
 
-        PropertyModel model = mModelList.get(0).model;
-        assertTrue(model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY));
-        model.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK).onResult(true);
+        assertFalse(isShoppingChipVisible());
+        verifyCurrentBookmarkIds(null, mFolderId3);
+    }
 
-        assertBookmarkListEmpty();
+    @Test
+    public void testSearchBox_priceTrackingFilterClearedOnUnsubscribe() {
+        finishLoading();
+        verify(mShoppingService).addSubscriptionsObserver(mSubscriptionsObserver.capture());
+        openMobileFolderWithShoppingFilterEnabled();
+
+        doReturn(false).when(mShoppingService).isSubscribedFromCache(any());
+        stubPriceTrackedBookmarks();
+        CommerceSubscription sub =
+                PowerBookmarkUtils.createCommerceSubscriptionForShoppingSpecifics(
+                        ShoppingSpecifics.newBuilder().setProductClusterId(1).build());
+        mSubscriptionsObserver.getValue().onUnsubscribe(sub, /* succeeded= */ true);
+
+        assertFalse(isShoppingChipVisible());
+        assertFalse(getSearchBoxModel().get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED));
+        verifyCurrentBookmarkIds(null, mPriceTrackedBookmarkId);
+    }
+
+    @Test
+    public void testSearchBox_priceTrackingCallbackCanceledOnDestroy() {
+        finishLoading();
+        mMediator.openFolder(mMobileFolderId);
+        assertTrue(isShoppingChipVisible());
+
+        clearInvocations(mShoppingService);
+        doNothing().when(mShoppingService).getAllPriceTrackedBookmarks(any());
+        mMediator.updateShoppingFilterVisibility();
+        verify(mShoppingService)
+                .getAllPriceTrackedBookmarks(mPriceTrackedBookmarksCallbackCaptor.capture());
+
+        mMediator.onDestroy();
+        mPriceTrackedBookmarksCallbackCaptor.getValue().onResult(Collections.emptyList());
+        assertTrue(isShoppingChipVisible());
     }
 
     @Test
@@ -3101,9 +3287,9 @@ public class BookmarkManagerMediatorTest {
     public void testSearchBox_priceTrackingFilterGoneWithoutBookmarks() {
         finishLoading();
 
-        mMediator.openFolder(mFolderId3);
+        mMediator.openFolder(mMobileFolderId);
 
-        assertBookmarkListEmpty();
+        assertEquals(2, mModelList.size());
         assertEquals(ViewType.SEARCH_BOX, mModelList.get(0).type);
 
         PropertyModel model = mModelList.get(0).model;
@@ -3118,8 +3304,8 @@ public class BookmarkManagerMediatorTest {
                 .when(mShoppingService)
                 .getAllPriceTrackedBookmarks(any());
 
-        mMediator.updateShoppingFilterVisible();
-        assertBookmarkListEmpty();
+        mMediator.updateShoppingFilterVisibility();
+        assertEquals(2, mModelList.size());
         assertEquals(ViewType.SEARCH_BOX, mModelList.get(0).type);
 
         model = mModelList.get(0).model;
@@ -3131,9 +3317,9 @@ public class BookmarkManagerMediatorTest {
         doReturn(false).when(mCommerceFeatureUtilsJniMock).isShoppingListEligible(anyLong());
         finishLoading();
 
-        mMediator.openFolder(mFolderId3);
+        mMediator.openFolder(mMobileFolderId);
 
-        assertBookmarkListEmpty();
+        assertEquals(2, mModelList.size());
         assertEquals(ViewType.SEARCH_BOX, mModelList.get(0).type);
 
         PropertyModel model = mModelList.get(0).model;
@@ -3200,10 +3386,12 @@ public class BookmarkManagerMediatorTest {
         verify(mBookmarkModel, never()).searchBookmarks(anyString(), anyInt());
         verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
         mBookmarkModelObserverArgumentCaptor.getValue().bookmarkModelChanged();
+        RobolectricUtil.runAllBackgroundAndUi();
 
-        // Should still be in search mode, and should have refreshed and picked up new results.
+        // Should still be in search mode with an empty list after refreshing.
         assertEquals(BookmarkUiMode.SEARCHING, mMediator.getCurrentUiMode());
         assertBookmarkListEmpty();
+        verify(mBookmarkModel, never()).searchBookmarks(anyString(), anyInt());
     }
 
     @Test
@@ -3228,6 +3416,7 @@ public class BookmarkManagerMediatorTest {
 
         // Measure number of #setBookmarks by counting #getChildIds.
         verify(mBookmarkModel, times(2)).getChildIds(mFolderId1);
+        verify(mShoppingService, times(2)).getAllPriceTrackedBookmarks(any());
         verifyCurrentBookmarkIds(null, mFolderId2);
     }
 
@@ -3249,6 +3438,7 @@ public class BookmarkManagerMediatorTest {
         mMediator.onDestroy();
         // Now give the pending task time to run. It should no-op, and not crash.
         RobolectricUtil.runAllBackgroundAndUi();
+        verify(mShoppingService, times(1)).getAllPriceTrackedBookmarks(any());
     }
 
     @Test
@@ -3622,5 +3812,137 @@ public class BookmarkManagerMediatorTest {
         assertEquals(
                 Location.SOLO,
                 mModelList.get(0).model.get(ImprovedBookmarkRowProperties.VISUAL_LOCATION));
+    }
+
+    @Test
+    public void testAncestorFolderRemoved_navigatesToParentSynchronously() {
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
+
+        mMediator.openFolder(mFolderId1);
+        mMediator.openFolder(mFolderId2);
+        assertEquals(mFolderId2, mMediator.getCurrentFolderId());
+
+        reset(mBookmarkUiObserver);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId1);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId2);
+        mBookmarkModelObserverArgumentCaptor
+                .getValue()
+                .bookmarkNodeRemoved(
+                        mMobileFolderItem,
+                        /* oldIndex= */ 0,
+                        mFolderItem1,
+                        /* isDoingExtensiveChanges= */ false);
+
+        // Should exit the deleted subtree synchronously before any pending refresh runs,
+        // without leaving invalid states on the stack beneath the parent folder.
+        assertEquals(mMobileFolderId, mMediator.getCurrentFolderId());
+        assertEquals(1, mMediator.getStateStackForTesting().size());
+        assertFalse(mBackPressStateSupplier.get());
+        verify(mBookmarkUiObserver).onFolderStateSet(mMobileFolderId);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_LAYOUT)
+    public void testAccountTopLevelAncestorRemoved_opensDefaultFolder() {
+        BookmarkItem rootFolderItem =
+                new BookmarkItem(
+                        mRootFolderId,
+                        "Root",
+                        /* url= */ null,
+                        /* isFolder= */ true,
+                        /* parentId= */ null,
+                        /* isEditable= */ false,
+                        /* isManaged= */ false,
+                        /* dateAdded= */ 0,
+                        /* read= */ false,
+                        /* dateLastOpened= */ 0,
+                        /* isAccountBookmark= */ false);
+        doReturn(mDesktopFolderId).when(mBookmarkModel).getDefaultFolderViewLocation();
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
+
+        // Open a nested folder under mMobileFolderId, then simulate mMobileFolderId being detached
+        // from root (e.g. account permanent folder on sign-out) so getTopLevelFolderIds() no
+        // longer contains it when bookmarkNodeRemoved fires.
+        mMediator.openFolder(mFolderId2);
+        reset(mBookmarkUiObserver);
+        doReturn(Collections.singletonList(mDesktopFolderId))
+                .when(mBookmarkModel)
+                .getTopLevelFolderIds();
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mMobileFolderId);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId2);
+        mBookmarkModelObserverArgumentCaptor
+                .getValue()
+                .bookmarkNodeRemoved(
+                        rootFolderItem,
+                        /* oldIndex= */ 0,
+                        mMobileFolderItem,
+                        /* isDoingExtensiveChanges= */ false);
+
+        assertEquals(mDesktopFolderId, mMediator.getCurrentFolderId());
+        assertEquals(1, mMediator.getStateStackForTesting().size());
+        verify(mBookmarkUiObserver).onFolderStateSet(mDesktopFolderId);
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    public void testCurrentFolderRemovedDuringTabletSearch_navigatesToParentSynchronously() {
+        when(mBookmarkModel.searchBookmarks(eq("foo"), anyInt()))
+                .thenReturn(Collections.singletonList(mFolderId3));
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
+
+        // Single-entry stack (e.g. restored from lastUsedUrl without parent in mStateStack).
+        mMediator.openFolder(mFolderId2);
+        mMediator.search("foo");
+        assertEquals(BookmarkUiMode.FOLDER, mMediator.getCurrentUiMode());
+        assertEquals(mFolderId2, mMediator.getCurrentFolderId());
+
+        reset(mBookmarkUiObserver);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId2);
+        mBookmarkModelObserverArgumentCaptor
+                .getValue()
+                .bookmarkNodeRemoved(
+                        mFolderItem1,
+                        /* oldIndex= */ 0,
+                        mFolderItem2,
+                        /* isDoingExtensiveChanges= */ false);
+
+        // Should synchronously navigate to parent.getId() before any pending refresh runs.
+        assertEquals(mFolderId1, mMediator.getCurrentFolderId());
+        assertEquals(1, mMediator.getStateStackForTesting().size());
+        verify(mBookmarkUiObserver).onFolderStateSet(mFolderId1);
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    public void testModelChangedDuringTabletSearch_popsInvalidFolderStates() {
+        when(mBookmarkModel.searchBookmarks(eq("foo"), anyInt()))
+                .thenReturn(Collections.singletonList(mFolderId3));
+        finishLoading();
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverArgumentCaptor.capture());
+
+        // Parent present in stack: refresh() pops the deleted folder and notifies observers.
+        mMediator.openFolder(mFolderId1);
+        mMediator.openFolder(mFolderId2);
+        mMediator.search("foo");
+        reset(mBookmarkUiObserver);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId2);
+        mBookmarkModelObserverArgumentCaptor.getValue().bookmarkModelChanged();
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertEquals(mFolderId1, mMediator.getCurrentFolderId());
+        verify(mBookmarkUiObserver).onFolderStateSet(mFolderId1);
+
+        // Single-entry stack: refresh() falls back to getDefaultFolderViewLocation().
+        mMediator.search("foo");
+        reset(mBookmarkUiObserver);
+        doReturn(false).when(mBookmarkModel).doesBookmarkExist(mFolderId1);
+        mBookmarkModelObserverArgumentCaptor.getValue().bookmarkModelChanged();
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertEquals(mRootFolderId, mMediator.getCurrentFolderId());
+        verify(mBookmarkUiObserver).onFolderStateSet(mRootFolderId);
     }
 }

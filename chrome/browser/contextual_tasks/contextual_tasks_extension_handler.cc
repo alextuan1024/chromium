@@ -7,8 +7,6 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
-#include <ranges>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -51,6 +49,7 @@
 
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/browser_element_identifiers.h"
+#include "chrome/browser/ui/contextual_search/tab_contextualization_controller.h"
 #include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/lens/lens_overlay_controller.h"
 #include "chrome/browser/ui/lens/lens_search_controller.h"
@@ -72,14 +71,16 @@ void DeleteTabToken(
   }
 }
 
-bool IsTabSharable(content::RenderFrameHost& rfh,
-                   int32_t tab_id,
-                   bool allow_empty_url) {
+bool IsTabShareable(content::RenderFrameHost& rfh,
+                    int32_t tab_id,
+                    bool allow_empty_url) {
   Profile* profile = Profile::FromBrowserContext(rfh.GetBrowserContext());
-  tabs::TabInterface* tab = tabs::TabHandle(tab_id).Get();
+  if (!profile || !contextual_tasks::CanShareTabContext(profile)) {
+    return false;
+  }
+  tabs::TabInterface* tab = contextual_tasks::GetTabForProfile(tab_id, profile);
   content::WebContents* wc = tab ? tab->GetContents() : nullptr;
-  if (!profile || !contextual_tasks::CanShareTabContext(profile) || !wc ||
-      Profile::FromBrowserContext(wc->GetBrowserContext()) != profile) {
+  if (!wc) {
     return false;
   }
   const GURL& url = wc->GetLastCommittedURL();
@@ -89,10 +90,10 @@ bool IsTabSharable(content::RenderFrameHost& rfh,
 #endif
 
 searchbox::mojom::TabInfoPtr CreateMojomTab(
-    const contextual_search::TabInfo& tab,
-    int32_t tab_handle_id) {
+    const contextual_tasks::ContextualTasksWebContentsUserData::
+        ContextLibraryTab& tab) {
   auto mojom_tab = searchbox::mojom::TabInfo::New();
-  mojom_tab->tab_id = tab_handle_id;
+  mojom_tab->tab_id = tab.tab_handle_id;
   mojom_tab->title = tab.title;
   mojom_tab->url = tab.url;
   return mojom_tab;
@@ -155,6 +156,12 @@ void ContextualTasksExtensionHandler::OnPermissionPromptChanged(
   }
 }
 
+void ContextualTasksExtensionHandler::OnSpeechAudioLevelChanged(float level) {
+  if (searchbox_page_) {
+    searchbox_page_->OnSpeechAudioLevelChanged(level);
+  }
+}
+
 void ContextualTasksExtensionHandler::BindComposeboxFactory(
     mojo::PendingReceiver<composebox::mojom::PageHandlerFactory> receiver) {
   composebox_factory_receiver_.reset();
@@ -177,11 +184,17 @@ void ContextualTasksExtensionHandler::CreatePageHandler(
   content::WebContents* web_contents =
       content::WebContents::FromRenderFrameHost(&render_frame_host());
   if (web_contents) {
-    PermissionPromptObserver::CreateForWebContents(web_contents);
-    if (auto* observer =
-            PermissionPromptObserver::FromWebContents(web_contents)) {
+    permissions::PermissionPromptObserver::CreateForWebContents(web_contents);
+    if (auto* observer = permissions::PermissionPromptObserver::FromWebContents(
+            web_contents)) {
       permission_prompt_observation_.Reset();
       permission_prompt_observation_.Observe(observer);
+    }
+    speech::SpeechAudioLevelObserver::CreateForWebContents(web_contents);
+    if (auto* speech_observer =
+            speech::SpeechAudioLevelObserver::FromWebContents(web_contents)) {
+      speech_audio_level_observation_.Reset();
+      speech_audio_level_observation_.Observe(speech_observer);
     }
   }
 
@@ -434,9 +447,9 @@ void ContextualTasksExtensionHandler::QueryAutocomplete(
     bool is_on_focus,
     const std::string& keyword,
     searchbox::mojom::InputMethod input_method) {
-  DCHECK(!tab_id.has_value())
-      << "QueryAutocomplete with tab_id is only supported for the full WebUI "
-         "Omnibox.";
+  if (tab_id.has_value()) {
+    return;
+  }
   if (IsSmartTabSharingActive()) {
     PreflightSmartTabSharingEmbeddings();
   }
@@ -511,23 +524,26 @@ void ContextualTasksExtensionHandler::WaitForTabFaviconLoad(
     int32_t tab_id,
     WaitForTabFaviconLoadCallback callback) {
 #if !BUILDFLAG(IS_ANDROID)
-  if (!IsTabSharable(render_frame_host(), tab_id, /*allow_empty_url=*/true)) {
+  if (!IsTabShareable(render_frame_host(), tab_id, /*allow_empty_url=*/true)) {
     std::move(callback).Run(std::nullopt);
     return;
   }
+  Profile* profile =
+      Profile::FromBrowserContext(render_frame_host().GetBrowserContext());
   tab_favicon_helper_.WaitForTabFaviconLoad(
-      tab_id, base::BindOnce(
-                  [](base::WeakPtr<ContextualTasksExtensionHandler> self,
-                     int32_t tab_id, WaitForTabFaviconLoadCallback callback,
-                     const std::optional<GURL>& favicon_data_url) {
-                    std::move(callback).Run(
-                        (self && favicon_data_url.has_value() &&
-                         IsTabSharable(self->render_frame_host(), tab_id,
-                                       /*allow_empty_url=*/false))
-                            ? favicon_data_url
-                            : std::nullopt);
-                  },
-                  weak_ptr_factory_.GetWeakPtr(), tab_id, std::move(callback)));
+      tab_id, profile,
+      base::BindOnce(
+          [](base::WeakPtr<ContextualTasksExtensionHandler> self,
+             int32_t tab_id, WaitForTabFaviconLoadCallback callback,
+             const std::optional<GURL>& favicon_data_url) {
+            std::move(callback).Run(
+                (self && favicon_data_url.has_value() &&
+                 IsTabShareable(self->render_frame_host(), tab_id,
+                                /*allow_empty_url=*/false))
+                    ? favicon_data_url
+                    : std::nullopt);
+          },
+          weak_ptr_factory_.GetWeakPtr(), tab_id, std::move(callback)));
 #else
   std::move(callback).Run(std::nullopt);
 #endif
@@ -583,13 +599,18 @@ void ContextualTasksExtensionHandler::AddTabContext(
     return;
   }
 
-  tabs::TabInterface* const tab = tabs::TabHandle(tab_id).Get();
+  tabs::TabInterface* const tab =
+      contextual_tasks::GetTabForProfile(tab_id, profile);
   content::WebContents* const tab_contents = tab ? tab->GetContents() : nullptr;
-  SessionID session_id =
-      tab_contents ? sessions::SessionTabHelper::IdForTab(tab_contents)
-                   : SessionID::InvalidValue();
+  if (!tab || !tab_contents ||
+      (!delay_upload && !lens::TabContextualizationController::From(tab))) {
+    std::move(callback).Run(base::unexpected(
+        contextual_search::ContextUploadErrorType::kBrowserProcessingError));
+    return;
+  }
+  SessionID session_id = sessions::SessionTabHelper::IdForTab(tab_contents);
   if (session_id.is_valid()) {
-    if (!delay_upload && tab && tab_contents) {
+    if (!delay_upload) {
       user_data->OnManualTabContextAdded(tab_contents->GetLastCommittedURL(),
                                          session_id);
     }
@@ -625,9 +646,9 @@ void ContextualTasksExtensionHandler::AddTabContext(
     return;
   }
 
-  const bool should_attach_tab = tab_contents && session_id.is_valid();
+  const bool should_attach_tab = session_id.is_valid();
   auto result = contextual_tasks::CaptureAndUploadTabContext(
-      tab_id, session_handle,
+      tab_id, profile, session_handle,
       /*on_context_uploaded=*/
       base::BindRepeating(
           [](base::WeakPtr<contextual_tasks::ContextualTasksWebContentsUserData>
@@ -697,19 +718,15 @@ void ContextualTasksExtensionHandler::SubmitQuery(const std::string& query_text,
       << "ContextualTasksExtensionHandler::SubmitQuery called unexpectedly";
 }
 void ContextualTasksExtensionHandler::OpenLensSearch() {}
-void ContextualTasksExtensionHandler::SetActiveToolMode(omnibox::ToolMode tool,
-                                                        bool is_set_by_aim) {
-  active_tool_ = tool;
-}
+void ContextualTasksExtensionHandler::SetActiveToolMode(omnibox::ToolKey tool,
+                                                        bool is_set_by_aim) {}
 void ContextualTasksExtensionHandler::RecordToolSelectionAction(
-    omnibox::ToolMode tool) {}
+    omnibox::ToolKey tool) {}
 void ContextualTasksExtensionHandler::SetActiveModelMode(
-    omnibox::ModelMode model,
-    bool is_set_by_aim) {
-  active_model_ = model;
-}
+    omnibox::ModelKey model,
+    bool is_set_by_aim) {}
 void ContextualTasksExtensionHandler::RecordModelSelectionAction(
-    omnibox::ModelMode model) {}
+    omnibox::ModelKey model) {}
 void ContextualTasksExtensionHandler::ActivateMetricsFunnel(
     const std::string& funnel_name) {}
 void ContextualTasksExtensionHandler::GetDriveDisclaimerStatus(
@@ -904,82 +921,21 @@ void ContextualTasksExtensionHandler::SendTabContextToExtensionPage(
   smart_tab_sharing_state->visible =
       user_data && user_data->IsSmartTabSharingEnabled();
 
-  // Combine and deduplicate tabs between restored tabs and attached
-  // tabs into a single tab list to send to the frontend extension.
-  // Key tabs by TabHandle ID (used by the frontend) rather than SessionID.
+  // Convert the context library tabs into Mojo structs for the extension page.
   std::vector<searchbox::mojom::TabInfoPtr> tabs;
   std::vector<int32_t> submitted_tab_ids;
 
-  if (!smart_tab_sharing_state->active) {
+  if (user_data) {
     std::vector<base::UnguessableToken> uploaded_tokens;
     if (subscribed_session_handle_) {
       uploaded_tokens = subscribed_session_handle_->GetUploadedContextTokens();
     }
-    std::set<GURL> seen_urls;
-    std::set<int32_t> seen_tab_ids;
-
-    // Resolve each tab's SessionID to its TabHandle ID via `user_data` (falling
-    // back to SessionID if no matching open or mapped tab handle exists).
-    // Frontend uses tab handle ID to identify tabs, while restored tab session
-    // IDs are persistent between chat sessions.
-
-    // Attached tabs are reversed to show the newest tabs first and processed
-    // before restored tabs so they take precedence during deduplication.
-    for (const auto& tab : std::views::reverse(state.attached)) {
-      if (!tab.tab_id.has_value() ||
-          state.deselected.contains(
-              SessionID::FromSerializedValue(*tab.tab_id))) {
-        continue;
+    for (const auto& tab :
+         user_data->GetContextLibraryTabs(state, uploaded_tokens)) {
+      tabs.push_back(CreateMojomTab(tab));
+      if (tab.is_submitted) {
+        submitted_tab_ids.push_back(tab.tab_handle_id);
       }
-      const int32_t tab_handler_id =
-          (user_data ? user_data->ResolveAndRecordTabHandleForSessionTabId(
-                           *tab.tab_id)
-                     : std::nullopt)
-              .value_or(*tab.tab_id);
-      // Skip duplicate tabs.
-      if (!seen_tab_ids.insert(tab_handler_id).second) {
-        continue;
-      }
-      // Record the URL so restored duplicates are skipped below. Attached tabs
-      // are never skipped, even if two share a URL since the user manually
-      // selected them.
-      if (tab.url.is_valid()) {
-        seen_urls.insert(tab.url);
-      }
-      tabs.push_back(CreateMojomTab(tab, tab_handler_id));
-      const bool is_submitted =
-          !tab.pending_delayed_upload &&
-          !std::ranges::contains(uploaded_tokens, tab.context_token);
-      if (is_submitted) {
-        submitted_tab_ids.push_back(tab_handler_id);
-      }
-    }
-
-    for (const auto& tab : std::views::reverse(state.restored)) {
-      // Tab ID is not guaranteed to be present. Verify it exists and skip
-      // deselected tabs.
-      if (!tab.tab_id.has_value() ||
-          state.deselected.contains(
-              SessionID::FromSerializedValue(*tab.tab_id))) {
-        continue;
-      }
-
-      const int32_t tab_handler_id =
-          (user_data ? user_data->ResolveAndRecordTabHandleForSessionTabId(
-                           *tab.tab_id)
-                     : std::nullopt)
-              .value_or(*tab.tab_id);
-      // Disallow duplicate restored IDs.
-      if (!seen_tab_ids.insert(tab_handler_id).second) {
-        continue;
-      }
-
-      // Allow for empty URLs, but not duplicate restored URLs.
-      if (tab.url.is_valid() && !seen_urls.insert(tab.url).second) {
-        continue;
-      }
-      tabs.push_back(CreateMojomTab(tab, tab_handler_id));
-      submitted_tab_ids.push_back(tab_handler_id);
     }
   }
 

@@ -30,12 +30,10 @@ chromium-metrics-reviews@google.com.
   <variant name="NotYetCreated"/>
   <variant name="NotYetCreatedAfterWarmup"/>
   <variant name="NotYetCreatedFirstLaunch"/>
-  <variant name="OnceBackgrounded"/>
   <variant name="ProcessExited"/>
   <variant name="ProcessHostDestroyed"/>
   <variant name="ProcessLimit"/>
   <variant name="TakenByPreviousNavigation"/>
-  <variant name="Timeout"/>
 </variants>
 
 <!-- LINT.ThenChange(//content/browser/renderer_host/spare_render_process_host_manager_impl.h:NoSpareRendererReason) -->
@@ -54,9 +52,9 @@ chromium-metrics-reviews@google.com.
 
 <variants name="SidePanelEntry">
   <variant name="AboutThisSite" summary="about this site"/>
+  <variant name="ActorTask" summary="actor task"/>
   <variant name="Assistant" summary="assistant"/>
   <variant name="Bookmarks" summary="bookmarks"/>
-  <variant name="Comments" summary="comments"/>
   <variant name="Companion" summary="companion"/>
   <variant name="ContextualTasks" summary="contextual tasks"/>
   <variant name="CustomizeChrome" summary="customize chrome"/>
@@ -64,7 +62,6 @@ chromium-metrics-reviews@google.com.
   <variant name="Feed" summary="feed"/>
   <variant name="Geic" summary="geic"/>
   <variant name="Glic" summary="glic"/>
-  <variant name="History" summary="history"/>
   <variant name="HistoryClusters" summary="history clusters"/>
   <variant name="Lens" summary="lens"/>
   <variant name="LensOverlayResults" summary="lens overlay results"/>
@@ -72,6 +69,7 @@ chromium-metrics-reviews@google.com.
   <variant name="Performance" summary="performance"/>
   <variant name="ReadAnything" summary="read anything"/>
   <variant name="ReadingList" summary="reading list"/>
+  <variant name="RecordReplay" summary="record and replay"/>
   <variant name="ShoppingInsights" summary="shopping insights"/>
   <variant name="SidePanelDev" summary="side panel dev feature"/>
   <variant name="SideSearch" summary="side search"/>
@@ -94,7 +92,6 @@ chromium-metrics-reviews@google.com.
 <!-- LINT.IfChange(SpareProcessMaybeTakeAction) -->
 
 <variants name="SpareProcessMaybeTakeAction">
-  <variant name="CannotAddThrottle"/>
   <variant name="MismatchedBrowserContext"/>
   <variant name="MismatchedStoragePartition"/>
   <variant name="NoSparePresent"/>
@@ -103,7 +100,6 @@ chromium-metrics-reviews@google.com.
   <variant name="RefusedForJitMismatch"/>
   <variant name="RefusedForPdfContent"/>
   <variant name="RefusedForV8OptimizationMismatch"/>
-  <variant name="RefusedNonNavigation"/>
   <variant name="SpareTaken"/>
 </variants>
 
@@ -218,7 +214,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.DarkModeStatus" enum="DarkModeStatus"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>lgrey@chromium.org</owner>
   <owner>robliao@chromium.org</owner>
   <summary>
@@ -695,7 +691,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.MainThreadsCongestion.1MinAfterResume" units="janks"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>kawasin@google.com</owner>
   <owner>baseos-perf@google.com</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -838,7 +834,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.MainThreadsCongestion{UsageScenario}" units="janks"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>pmonette@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -940,7 +936,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.PaintPreview.Capture.CompressedOnDiskSize" units="KB"
-    expires_after="2027-02-09">
+    expires_after="2027-06-06">
   <owner>ckitagawa@chromium.org</owner>
   <owner>fredmello@chromium.org</owner>
   <owner>chrome-fdt@google.com</owner>
@@ -1010,7 +1006,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.PaintPreview.Player.TimeToFirstBitmap" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>ckitagawa@chromium.org</owner>
   <owner>fredmello@chromium.org</owner>
   <owner>chrome-fdt@google.com</owner>
@@ -1090,7 +1086,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Browser.PaintPreview.TabbedPlayer.UpTime{TabbedPaintPreviewPlayerUptime}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>ckitagawa@chromium.org</owner>
   <owner>fredmello@chromium.org</owner>
   <owner>chrome-fdt@google.com</owner>
@@ -1142,7 +1138,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.Responsiveness.IOJankyIntervalsPerMinute"
-    units="janks" expires_after="2027-03-21">
+    units="janks" expires_after="2027-05-23">
   <owner>gab@chromium.org</owner>
   <owner>olivierli@chromium.org</owner>
   <summary>
@@ -1230,8 +1226,61 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Browser.Tabs.NoSavedFramesLoaded.SwitchPhaseDuration.{Phase}"
+    units="ms" expires_after="2027-05-02">
+  <owner>fdoray@chromium.org</owner>
+  <owner>jonross@chromium.org</owner>
+  <owner>catan-team@chromium.org</owner>
+  <improvement direction="LOWER_IS_BETTER"/>
+  <summary>
+    Duration of one phase of a tab switch to a loaded tab without a saved frame
+    at switch start: {Phase}
+
+    Recorded upon frame presentation alongside
+    Browser.Tabs.TotalSwitchDuration3.NoSavedFrames_Loaded when the renderer
+    presents the frame. For each tab switch, the three phases add up to the
+    Browser.Tabs.TotalSwitchDuration3.NoSavedFrames_Loaded sample (unless a
+    phase is clamped to 0 because of a timestamp inconsistency across
+    processes). Not recorded when base::TimeTicks::IsConsistentAcrossProcesses()
+    is false, since the phases compare timestamps from the browser and renderer
+    processes.
+
+    The phases are delimited by: the tab-switch start time (taken on the browser
+    main thread when the tab is activated), the time when
+    content::RenderWidgetHostImpl sends the WasShown IPC to the renderer (or the
+    RequestSuccessfulPresentationTimeForNextFrame IPC when the widget is already
+    painting in the background), the time when the renderer main thread starts
+    handling that IPC (in blink::WidgetBase::WasShown or
+    blink::WidgetBase::RequestSuccessfulPresentationTimeForNextFrame) and the
+    frame presentation time.
+
+    On Mac, if a saved frame becomes available between the start of the tab
+    switch and when the tab is shown, the browser compositor presents that frame
+    and records Browser.Tabs.TotalSwitchDuration3.NoSavedFrames_Loaded without
+    this histogram, since the renderer main thread is not on the critical path.
+    On Mac, this histogram can therefore have fewer samples than
+    Browser.Tabs.TotalSwitchDuration3.NoSavedFrames_Loaded.
+  </summary>
+  <token key="Phase">
+    <variant name="BrowserMainThread"
+        summary="From the tab-switch start time to when the browser sends the
+                 WasShown IPC to the renderer. Includes work on the browser
+                 main thread and, for windows created by the renderer,
+                 waiting for content::RenderWidgetHostImpl::Init."/>
+    <variant name="BrowserToRendererMainThread"
+        summary="From when the browser sends the WasShown IPC to when the
+                 renderer main thread starts handling it. Includes IPC
+                 transit and queueing on the renderer main thread."/>
+    <variant name="RendererMainThreadToPresentation"
+        summary="From when the renderer main thread starts handling the
+                 WasShown IPC to frame presentation. Includes frame
+                 production on the renderer main and compositor threads, and
+                 display compositing and presentation."/>
+  </token>
+</histogram>
+
 <histogram name="Browser.Tabs.TabShowReason.BothTabSwitchingAndBfcache"
-    enum="Boolean" expires_after="2027-04-02">
+    enum="Boolean" expires_after="2027-06-06">
   <owner>joenotcharles@google.com</owner>
   <owner>catan-team@chromium.org</owner>
   <summary>
@@ -1254,7 +1303,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.Tabs.TotalIncompleteSwitchDuration3{TabSwitchingType}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>fdoray@chromium.org</owner>
   <owner>jonross@chromium.org</owner>
   <owner>joenotcharles@google.com</owner>
@@ -1285,6 +1334,19 @@ chromium-metrics-reviews@google.com.
   <token key="TabSwitchingType" variants="TabSwitchingType"/>
 </histogram>
 
+<histogram name="Browser.UnloadController.UnloadPhaseDuration" units="ms"
+    expires_after="2027-08-01">
+  <owner>aattar@google.com</owner>
+  <owner>catan-team@chromium.org</owner>
+  <summary>
+    Measures the wall-clock time spent in UnloadController's Phase 2 unload
+    state (from entering State::kRunningUnload until entering
+    State::kUnloadCompleted, reset if a tab dynamically registers a beforeunload
+    handler mid-close and returns to beforeunload) when closing a browser window
+    that had at least one tab requiring unload processing.
+  </summary>
+</histogram>
+
 <histogram name="Browser.UpdaterWebUI.HistoryFilterChanged"
     enum="UpdaterWebUIHistoryFilterCategory" expires_after="2027-03-27">
   <owner>noahrose@google.com</owner>
@@ -1307,7 +1369,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.WindowCount.EnterpriseIsolated" units="units"
-    expires_after="2027-03-21">
+    expires_after="2027-06-13">
   <owner>szpotekagata@google.com</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -1319,7 +1381,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.WindowCount.Guest" units="units"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>rhalavati@chromium.org</owner>
   <owner>chrome-privacy-core@google.com</owner>
   <summary>
@@ -1331,7 +1393,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Browser.WindowCount.Incognito" units="units"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>rhalavati@chromium.org</owner>
   <owner>chrome-privacy-core@google.com</owner>
   <summary>
@@ -1366,7 +1428,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="BrowserRenderProcessHost.AvailableMemoryBeforeCreation.SpareRenderer"
-    units="MB" expires_after="2027-01-31">
+    units="MB" expires_after="2027-05-23">
   <owner>gjc@google.com</owner>
   <owner>chrome-loading@google.com</owner>
   <summary>
@@ -1521,7 +1583,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.NoSparePresentReason2"
-    enum="NoSpareRendererReason" expires_after="2027-03-21">
+    enum="NoSpareRendererReason" expires_after="2027-05-23">
   <owner>gjc@google.com</owner>
   <owner>chrome-loading@google.com</owner>
   <summary>
@@ -1534,7 +1596,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="BrowserRenderProcessHost.NoSpareRenderer.AllocationSource.{NoSpareRendererReason}"
-    enum="ProcessAllocationSource" expires_after="2027-03-21">
+    enum="ProcessAllocationSource" expires_after="2027-05-23">
   <owner>gjc@google.com</owner>
   <owner>chrome-loading@google.com</owner>
   <summary>
@@ -1622,7 +1684,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.SpareProcessEvictedOtherSpare"
-    enum="Boolean" expires_after="2027-04-11">
+    enum="Boolean" expires_after="2027-06-13">
   <owner>jam@chromium.org</owner>
   <owner>cduvall@chromium.org</owner>
   <summary>
@@ -1633,7 +1695,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.SpareProcessMaybeTakeAction"
-    enum="SpareProcessMaybeTakeAction" expires_after="2027-04-11">
+    enum="SpareProcessMaybeTakeAction" expires_after="2027-06-13">
   <owner>alexmos@chromium.org</owner>
   <owner>lukasza@chromium.org</owner>
   <summary>
@@ -1644,7 +1706,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="BrowserRenderProcessHost.SpareProcessMaybeTakeAction.NavigationRequest"
-    enum="SpareProcessMaybeTakeAction" expires_after="2027-01-17">
+    enum="SpareProcessMaybeTakeAction" expires_after="2027-05-23">
   <owner>gjc@google.com</owner>
   <owner>chrome-loading@google.com</owner>
   <summary>
@@ -1670,7 +1732,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="BrowserRenderProcessHost.SpareProcessMaybeTakeTime.{SpareProcessMaybeTakeAction}"
-    units="seconds" expires_after="2027-04-11">
+    units="seconds" expires_after="2027-06-13">
   <owner>gjc@google.com</owner>
   <owner>chrome-loading@google.com</owner>
   <summary>
@@ -1693,7 +1755,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.SpareProcessStartupTime" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>kerenzhu@chromium.org</owner>
   <owner>dayeung@chromium.org</owner>
   <owner>robliao@chromium.org</owner>
@@ -1761,7 +1823,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.SpareRendererTaken.IsReady"
-    enum="BooleanReady" expires_after="2027-03-21">
+    enum="BooleanReady" expires_after="2027-05-23">
   <owner>pmonette@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
   <summary>
@@ -1770,7 +1832,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserRenderProcessHost.SpareRendererTaken.TimeSinceCreation"
-    units="seconds" expires_after="2027-03-21">
+    units="seconds" expires_after="2027-05-23">
   <owner>pmonette@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
   <summary>
@@ -1815,7 +1877,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="BrowserRenderProcessHost.SubframeProcessReuseThreshold.TotalFrames"
-    units="frames" expires_after="2027-03-21">
+    units="frames" expires_after="2027-05-23">
   <owner>alexmos@chromium.org</owner>
   <owner>creis@chromium.org</owner>
   <owner>wjmaclean@chromium.org</owner>
@@ -1857,7 +1919,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserScheduler.UIThread.TaskOffCpuDuration" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>anandrv@google.com</owner>
   <owner>clank-performance-team@google.com</owner>
   <summary>
@@ -1868,7 +1930,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserScheduler.UIThread.TaskOnCpuDuration" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>anandrv@google.com</owner>
   <owner>clank-performance-team@google.com</owner>
   <summary>
@@ -1879,7 +1941,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="BrowserScheduler.UIThread.TaskOnCpuPercentage" units="%"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>anandrv@google.com</owner>
   <owner>clank-performance-team@google.com</owner>
   <summary>
@@ -2190,7 +2252,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="InfoBar.Prioritization.QueueSize" units="InfoBars"
-    expires_after="2027-01-03">
+    expires_after="2027-09-01">
   <owner>koretadaniel@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2200,7 +2262,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="InfoBar.Prioritization.Starved" enum="InfoBarIdentifier"
-    expires_after="2027-05-09">
+    expires_after="2027-09-01">
   <owner>koretadaniel@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2210,7 +2272,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="InfoBar.Prioritization.StarvedCount" units="InfoBars"
-    expires_after="2027-03-07">
+    expires_after="2027-09-01">
   <owner>koretadaniel@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2220,7 +2282,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="InfoBar.Prioritization.{Priority}WaitTime" units="ms"
-    expires_after="2027-02-07">
+    expires_after="2027-09-01">
   <owner>koretadaniel@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2324,7 +2386,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{SidePanelType}.OpenDuration" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2337,7 +2399,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{SidePanelType}.OpenOrChangeEntryTrigger"
-    enum="SidePanelOpenTrigger" expires_after="2027-03-28">
+    enum="SidePanelOpenTrigger" expires_after="2027-05-30">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2349,7 +2411,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{SidePanelType}.OpenTrigger" enum="SidePanelOpenTrigger"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2412,7 +2474,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{SidePanelType}.{SidePanelAnimationType}.TimeOfLongestAnimationStep"
-    units="ms" expires_after="2027-03-28">
+    units="ms" expires_after="2027-05-30">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2449,7 +2511,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{SidePanelType}.{SidePanelEntry}.ShownDuration" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -2462,7 +2524,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{SidePanelType}.{SidePanelEntry}.ShowTriggered"
-    enum="SidePanelOpenTrigger" expires_after="2027-04-11">
+    enum="SidePanelOpenTrigger" expires_after="2027-06-13">
   <owner>corising@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>

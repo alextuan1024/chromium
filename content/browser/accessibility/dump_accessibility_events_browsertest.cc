@@ -430,6 +430,17 @@ IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
 }
 
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
+                       AccessibilityEventsAriaComboBoxUneditableButton) {
+  RunEventTest(FILE_PATH_LITERAL("aria-combo-box-uneditable-button.html"));
+}
+
+IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
+                       AccessibilityEventsAriaComboBoxUneditableInputButton) {
+  RunEventTest(
+      FILE_PATH_LITERAL("aria-combo-box-uneditable-input-button.html"));
+}
+
+IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaCurrentChanged) {
   RunEventTest(FILE_PATH_LITERAL("aria-current-changed.html"));
 }
@@ -449,14 +460,10 @@ IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
   RunEventTest(FILE_PATH_LITERAL("aria-hidden-changed.html"));
 }
 
-// TODO(crbug.com/468203351): flakes due to COM interface leaks on Windows
-// platforms. Only run on Android, Linux, and Mac.
-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaInvalidStatusChanged) {
   RunEventTest(FILE_PATH_LITERAL("aria-invalid-status-changed.html"));
 }
-#endif
 
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaLevelChanged) {
@@ -478,14 +485,10 @@ IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
   RunEventTest(FILE_PATH_LITERAL("aria-multiline-changed.html"));
 }
 
-// TODO(crbug.com/468203351): flakes due to COM interface leaks on Windows
-// platforms. Only run on Android, Linux, and Mac.
-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaMeterValueChange) {
   RunEventTest(FILE_PATH_LITERAL("aria-meter-value-change.html"));
 }
-#endif
 
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaPosinsetChanged) {
@@ -1329,6 +1332,11 @@ IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
 }
 
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
+                       AccessibilityEventsAriaCheckedChangedOnOption) {
+  RunEventTest(FILE_PATH_LITERAL("aria-checked-changed-on-option.html"));
+}
+
+IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
                        AccessibilityEventsAriaMultiselectableChanged) {
   RunEventTest(FILE_PATH_LITERAL("aria-multiselectable-changed.html"));
 }
@@ -1446,21 +1454,18 @@ IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest, DeleteSubtree) {
   RunEventTest(FILE_PATH_LITERAL("delete-subtree.html"));
 }
 
-// TODO(crbug.com/487613492): Disabled due to ghost UIA COM refs on Windows bots.
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
-                       DISABLED_AccessibilityEventsCssHighlightSpellingError) {
+                       AccessibilityEventsCssHighlightSpellingError) {
   RunEventTest(FILE_PATH_LITERAL("css-highlight-spelling-error.html"));
 }
 
-// TODO(crbug.com/487613492): Disabled due to ghost UIA COM refs on Windows bots.
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
-                       DISABLED_AccessibilityEventsCssHighlightGrammarError) {
+                       AccessibilityEventsCssHighlightGrammarError) {
   RunEventTest(FILE_PATH_LITERAL("css-highlight-grammar-error.html"));
 }
 
-// TODO(crbug.com/487613492): Disabled due to ghost UIA COM refs on Windows bots.
 IN_PROC_BROWSER_TEST_P(DumpAccessibilityEventsTest,
-                       DISABLED_AccessibilityEventsCssHighlightAdded) {
+                       AccessibilityEventsCssHighlightAdded) {
   RunEventTest(FILE_PATH_LITERAL("css-highlight-added.html"));
 }
 

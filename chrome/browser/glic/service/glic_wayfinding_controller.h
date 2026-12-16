@@ -8,6 +8,7 @@
 #include "base/memory/raw_ptr.h"
 #include "chrome/browser/glic/host/glic.mojom-shared.h"
 
+class BrowserWindowInterface;
 class PrefService;
 
 namespace glic {
@@ -22,7 +23,11 @@ enum class WayfindingCueResult {
   kNotEligible = 1,
   kNotEnoughTimeBetweenCues = 2,
   kProfileCapReached = 3,
-  kMaxValue = kProfileCapReached,
+  kButtonHidden = 4,
+  kPromoShowing = 5,
+  kPromotionsDisabled = 6,
+  kButtonCantCue = 7,
+  kMaxValue = kButtonCantCue,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicWayfindingCueResult)
 
@@ -42,17 +47,44 @@ class GlicWayfindingController {
   // Called on every Glic open.
   void OnInvoke(mojom::InvocationSource source);
 
-  // Called when the user closes a Glic panel or switches away from it.
-  // `reporter` records the result for the profile's provider.
-  void OnUserLeftPanel(const GlicMetricReporter& reporter);
+  // Called when the user toggles Glic from `source` while it's showing, which
+  // closes it, or keeps it open if closing isn't allowed. A toggle from the
+  // button or hotkey still shows the user knows where Glic lives.
+  void OnToggleWhileShowing(mojom::InvocationSource source);
+
+  // Called when the user closes a Glic panel in `window` or switches away from
+  // it. `reporter` records the result for the profile's provider. A cue that
+  // the caps would allow is skipped, without counting it, if enterprise policy
+  // turns off promotions, the Ask Gemini button isn't shown in `window` or
+  // can't play the cue, or another in-product help promo is showing.
+  // `closed_by_user` is true for the close button, Esc or closing the tab. If
+  // it's true and the user has sent a prompt, also asks User Education to show
+  // the Wayfinding tip.
+  void OnUserLeftPanel(const GlicMetricReporter& reporter,
+                       BrowserWindowInterface& window,
+                       bool closed_by_user);
 
  private:
-  // Whether the profile's first open came from right-click, and it hasn't
+  friend class GlicWayfindingControllerTest;
+
+  // Records the result of leaving a panel, given the skip conditions.
+  // Returns whether the cue should show.
+  bool RecordCueResult(const GlicMetricReporter& reporter,
+                       bool promotions_disabled, bool button_shown,
+                       bool button_can_cue, bool promo_showing);
+
+  // Whether the profile's first open came from an eligible entry point
+  // configured by `kGlicAskGeminiWayfindingEntryPoints`, and it hasn't
   // opened Glic from the button or hotkey since.
   bool IsEligible() const;
 
   // Counts a cue against the caps if the profile may be cued now.
-  WayfindingCueResult MaybeCountCue();
+  WayfindingCueResult MaybeCountCue(bool promotions_disabled, bool button_shown,
+                                    bool button_can_cue, bool promo_showing);
+
+  // The conditions in `window` that skip a cue the caps would allow.
+  struct SkipState;
+  SkipState GetSkipState(BrowserWindowInterface& window) const;
 
   raw_ptr<PrefService> pref_service_;
   const bool was_opened_before_;

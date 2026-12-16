@@ -44,7 +44,7 @@
 #include "third_party/blink/renderer/platform/bindings/v8_object_constructor.h"
 #include "third_party/blink/renderer/platform/bindings/wrapper_type_info.h"
 #include "third_party/blink/renderer/platform/instrumentation/instance_counters.h"
-#include "third_party/blink/renderer/platform/scheduler/public/event_loop.h"
+#include "v8/include/v8-isolate.h"
 
 namespace blink {
 
@@ -54,13 +54,11 @@ constexpr char kContextLabel[] = "V8PerContextData::context_";
 
 }  // namespace
 
-V8PerContextData::V8PerContextData(v8::Local<v8::Context> context,
-                                   scheduler::EventLoop* event_loop)
+V8PerContextData::V8PerContextData(v8::Local<v8::Context> context)
     : isolate_(v8::Isolate::GetCurrent()),
       context_holder_(std::make_unique<gin::ContextHolder>(isolate_)),
       context_(isolate_, context),
-      activity_logger_(nullptr),
-      event_loop_(event_loop) {
+      activity_logger_(nullptr) {
   context_holder_->SetContext(context);
   context_.Get().AnnotateStrongRetainer(kContextLabel);
 
@@ -82,7 +80,6 @@ void V8PerContextData::Dispose() {
   // strong GC roots that prevent `this` from otherwise being collected, so
   // explicitly break any potential cycles in the ownership graph now.
   context_holder_ = nullptr;
-  event_loop_ = nullptr;
   if (!context_.IsEmpty())
     context_.SetPhantom();
 }
@@ -97,7 +94,10 @@ v8::Local<v8::Object> V8PerContextData::CreateWrapperFromCacheSlowCase(
     v8::Isolate* isolate,
     const WrapperTypeInfo* type) {
   DCHECK(!wrapper_boilerplates_.Contains(type));
-  v8::Context::Scope scope(GetContext());
+  v8::Isolate::DisallowJavascriptExecutionScope disallow_js(
+      isolate, v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
+  v8::Local<v8::Context> context = GetContext();
+  v8::Context::Scope scope(context);
   v8::Local<v8::Function> interface_object = ConstructorForType(type);
   if (interface_object.IsEmpty()) [[unlikely]] {
     // For investigation of crbug.com/1199223
@@ -107,7 +107,11 @@ v8::Local<v8::Object> V8PerContextData::CreateWrapperFromCacheSlowCase(
     CHECK(!interface_object.IsEmpty());
   }
   v8::Local<v8::Object> instance_template =
-      V8ObjectConstructor::NewInstance(isolate_, interface_object)
+      type->GetV8ClassTemplate(isolate_,
+                               DOMWrapperWorld::World(isolate_, context))
+          .As<v8::FunctionTemplate>()
+          ->InstanceTemplate()
+          ->NewInstance(context)
           .ToLocalChecked();
 
   wrapper_boilerplates_.insert(
@@ -119,6 +123,9 @@ v8::Local<v8::Object> V8PerContextData::CreateWrapperFromCacheSlowCase(
 v8::Local<v8::Function> V8PerContextData::ConstructorForTypeSlowCase(
     const WrapperTypeInfo* type) {
   DCHECK(!constructor_map_.Contains(type));
+  v8::Isolate::DisallowJavascriptExecutionScope disallow_js(
+      isolate_,
+      v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
   v8::Local<v8::Context> context = GetContext();
   v8::Context::Scope scope(context);
 
@@ -164,6 +171,9 @@ v8::Local<v8::Function> V8PerContextData::ConstructorForTypeSlowCase(
 
 v8::Local<v8::Object> V8PerContextData::PrototypeForType(
     const WrapperTypeInfo* type) {
+  v8::Isolate::DisallowJavascriptExecutionScope disallow_js(
+      isolate_,
+      v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
   v8::Local<v8::Object> constructor = ConstructorForType(type);
   if (constructor.IsEmpty())
     return v8::Local<v8::Object>();

@@ -6,7 +6,6 @@ package org.chromium.chrome.browser.toolbar;
 
 import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
-import static org.chromium.chrome.browser.preferences.ChromePreferenceKeys.ADAPTIVE_TOOLBAR_CUSTOMIZATION_SETTINGS;
 
 import android.content.ComponentCallbacks;
 import android.content.Context;
@@ -16,6 +15,7 @@ import android.content.res.Configuration;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.transition.ChangeBounds;
@@ -43,8 +43,6 @@ import org.chromium.base.CallbackController;
 import org.chromium.base.CallbackUtils;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.JavaExceptionReporter;
-import org.chromium.base.ObserverList;
-import org.chromium.base.TimeUtils;
 import org.chromium.base.TraceEvent;
 import org.chromium.base.ValueChangedCallback;
 import org.chromium.base.metrics.RecordUserAction;
@@ -70,12 +68,10 @@ import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.app.download.DownloadTrayDelegateImpl;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.back_press.BackPressMetrics;
-import org.chromium.chrome.browser.back_press.BackPressMetrics.NavigationDirection;
 import org.chromium.chrome.browser.back_press.BackPressMetrics.PredictiveGestureNavPhase;
 import org.chromium.chrome.browser.bookmarks.BookmarkModel;
 import org.chromium.chrome.browser.bookmarks.BookmarkModelObserver;
 import org.chromium.chrome.browser.bookmarks.TabBookmarker;
-import org.chromium.chrome.browser.bottombar.BottomBarContainerCoordinator;
 import org.chromium.chrome.browser.browser_controls.BottomControlsStacker;
 import org.chromium.chrome.browser.browser_controls.BottomControlsStacker.LayerType;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsSizer;
@@ -94,7 +90,6 @@ import org.chromium.chrome.browser.download.DownloadFeatures;
 import org.chromium.chrome.browser.download.DownloadStateModel;
 import org.chromium.chrome.browser.download.DownloadToolbarButtonController;
 import org.chromium.chrome.browser.download.DownloadToolbarButtonState;
-import org.chromium.chrome.browser.download.items.OfflineContentAggregatorFactory;
 import org.chromium.chrome.browser.download.tray.DownloadTrayCoordinator;
 import org.chromium.chrome.browser.ephemeraltab.EphemeralTabCoordinator;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
@@ -126,9 +121,7 @@ import org.chromium.chrome.browser.media.PictureInPictureWindowManagerBridge;
 import org.chromium.chrome.browser.merchant_viewer.MerchantTrustSignalsCoordinator;
 import org.chromium.chrome.browser.merchant_viewer.PageInfoStoreInfoController.StoreInfoActionHandler;
 import org.chromium.chrome.browser.metrics.UmaActivityObserver;
-import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.PersistedInstanceType;
 import org.chromium.chrome.browser.multiwindow.MultiWindowModeStateDispatcher;
-import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
 import org.chromium.chrome.browser.ntp.IncognitoNewTabPage;
 import org.chromium.chrome.browser.ntp.NewTabPage;
 import org.chromium.chrome.browser.ntp.NewTabPageUma;
@@ -136,8 +129,6 @@ import org.chromium.chrome.browser.offlinepages.OfflinePageTabData;
 import org.chromium.chrome.browser.omaha.UpdateMenuItemHelper;
 import org.chromium.chrome.browser.omnibox.LocationBar;
 import org.chromium.chrome.browser.omnibox.LocationBarCoordinator;
-import org.chromium.chrome.browser.omnibox.LocationBarDataProvider;
-import org.chromium.chrome.browser.omnibox.LocationBarDataProvider.AppInstallState;
 import org.chromium.chrome.browser.omnibox.LocationBarEmbedderUiOverrides;
 import org.chromium.chrome.browser.omnibox.LocationBarFocusScrimHandler;
 import org.chromium.chrome.browser.omnibox.NewTabPageDelegate;
@@ -153,7 +144,6 @@ import org.chromium.chrome.browser.omnibox.suggestions.action.OmniboxActionDeleg
 import org.chromium.chrome.browser.omnibox.voice.VoiceRecognitionHandler;
 import org.chromium.chrome.browser.page_info.ChromePageInfo;
 import org.chromium.chrome.browser.partnercustomizations.PartnerBrowserCustomizations;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.readaloud.ReadAloudController;
 import org.chromium.chrome.browser.reader_mode.ReaderModeTabUtils;
@@ -178,8 +168,10 @@ import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncServiceFactory;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tab_ui.TabModelDotInfo;
 import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.tab_ui.undo_tab_close_snackbar.UndoBarThrottle;
 import org.chromium.chrome.browser.tabmodel.IncognitoStateProvider;
+import org.chromium.chrome.browser.tabmodel.IncognitoTabHostUtils;
 import org.chromium.chrome.browser.tabmodel.OverridableTabCount;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
 import org.chromium.chrome.browser.tabmodel.TabCreatorUtil;
@@ -196,6 +188,7 @@ import org.chromium.chrome.browser.theme.ThemeColorProvider.TintObserver;
 import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
 import org.chromium.chrome.browser.toolbar.LocationBarModel.OfflineStatus;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
+import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.browser.toolbar.back_button.BackButtonCoordinator;
 import org.chromium.chrome.browser.toolbar.bottom.BottomBarConstraintsSupplier;
 import org.chromium.chrome.browser.toolbar.bottom.BottomControlsContentDelegate;
@@ -238,6 +231,7 @@ import org.chromium.chrome.browser.ui.appmenu.AppMenuCoordinator;
 import org.chromium.chrome.browser.ui.appmenu.AppMenuDelegate;
 import org.chromium.chrome.browser.ui.appmenu.MenuButtonDelegate;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarConfigUtils;
+import org.chromium.chrome.browser.ui.bottombar.BottomBarContainerCoordinator;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarEducationDialogCoordinator;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarHostManager;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarMetrics;
@@ -260,7 +254,7 @@ import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
 import org.chromium.chrome.browser.util.BrowserUiUtils;
 import org.chromium.chrome.browser.util.BrowserUiUtils.ModuleTypeOnStartAndNtp;
-import org.chromium.chrome.browser.webapps.WebappRegistry;
+import org.chromium.chrome.browser.webapps.WebappRegistryAppInstalledDelegate;
 import org.chromium.components.browser_ui.accessibility.PageZoomManager;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetControllerProvider;
@@ -328,6 +322,13 @@ public class ToolbarManager
                 MenuButtonDelegate,
                 TabObscuringHandler.Observer,
                 FuseboxControls {
+    /**
+     * Bundle key indicating that a menu action originated from the tab switcher button's long-tap
+     * menu rather than the app menu.
+     */
+    public static final String FROM_TAB_SWITCHER_LONG_TAP_MENU_BUNDLE_KEY =
+            "FromTabSwitcherLongTapMenu";
+
     private final LocationBarEmbedderUiOverrides mLocationBarEmbedderUiOverrides =
             new LocationBarEmbedderUiOverrides().setIsMainBrowserOmnibox();
     private final IncognitoStateProvider mIncognitoStateProvider;
@@ -385,6 +386,13 @@ public class ToolbarManager
             mBottomAppBarCoordinatorSupplier = ObservableSuppliers.createMonotonic();
     private final SettableNonNullObservableSupplier<Boolean> mSuppressToolbarSceneLayerSupplier =
             ObservableSuppliers.createNonNull(false);
+    private final SettableNonNullObservableSupplier<Boolean>
+            mMiniOriginBarSuppressToolbarSceneLayerSupplier =
+                    ObservableSuppliers.createNonNull(false);
+    private final Callback<Boolean> mOnMiniOriginBarSuppressToolbarSceneLayerChanged =
+            ignored -> updateToolbarSceneLayerSuppression();
+    private final TokenHolder mToolbarSceneLayerSuppressionTokenHolder =
+            new TokenHolder(this::updateToolbarSceneLayerSuppression);
     private final SettableMonotonicObservableSupplier<Long> mCaptureResourceIdSupplier =
             ObservableSuppliers.createMonotonic();
     private @MonotonicNonNull TabModelSelector mTabModelSelector;
@@ -467,7 +475,6 @@ public class ToolbarManager
     private @MonotonicNonNull ForwardButtonCoordinator mForwardButtonCoordinator;
     private @Nullable ExtensionsToolbarCoordinator mExtensionsToolbarCoordinator;
 
-    private @Nullable DownloadStateModel mDownloadStateModel;
     private @Nullable DownloadToolbarButtonController mDownloadToolbarButtonController;
     private @Nullable DownloadTrayCoordinator mDownloadTrayCoordinator;
     private final Callback<DownloadToolbarButtonState> mDownloadButtonStateObserver =
@@ -540,8 +547,6 @@ public class ToolbarManager
     private final ToolbarProgressBarLayer mToolbarProgressBarLayer;
     private @Nullable Supplier<Integer> mBookmarkBarHeightSupplier;
     private boolean mInTabSwitcherTransition;
-
-    private @Nullable Tab mLastTab;
 
     private @Nullable StripLayoutHelperManager mStripLayoutHelperManager;
     private @Nullable MiniOriginBarController mMiniOriginBarController;
@@ -1237,11 +1242,11 @@ public class ToolbarManager
             progressBarStub.setLayoutParams(progressBarParams);
         }
 
-        if (ChromeFeatureList.sAndroidAnimatedProgressBarInBrowser.isEnabled()
-                && ChromeFeatureList.sAndroidApb144Patch4.isEnabled()) {
+        int topProgressBarGravity = ToolbarProgressBarLayer.getTopAnchoredProgressBarGravity();
+        if (topProgressBarGravity != Gravity.CENTER) {
             CoordinatorLayout.LayoutParams progressBarParams =
                     (CoordinatorLayout.LayoutParams) progressBarStub.getLayoutParams();
-            progressBarParams.gravity = Gravity.BOTTOM;
+            progressBarParams.gravity = topProgressBarGravity;
             progressBarStub.setLayoutParams(progressBarParams);
         }
 
@@ -1251,6 +1256,10 @@ public class ToolbarManager
         progressBar.setAnimatingView(
                 mProgressBarContainer.findViewById(R.id.progress_bar_animating_view));
         mBrowserControlsSizer.addObserver(progressBar);
+        int androidControlsVisibility = mBrowserControlsSizer.getAndroidControlsVisibility();
+        if (androidControlsVisibility != View.VISIBLE) {
+            progressBar.onAndroidControlsVisibilityChanged(androidControlsVisibility);
+        }
         mToolbarProgressBarLayer =
                 new ToolbarProgressBarLayer(
                         mControlContainer,
@@ -1418,7 +1427,8 @@ public class ToolbarManager
             mToolbarLayout.setBrowserControlsVisibilityDelegate(mControlsVisibilityDelegate);
             mToolbarLayout.setBrowserControlsStateProvider(mBrowserControlsSizer);
             mLocationBar = locationBarCoordinator;
-            mAppInstalledDelegate = new WebappRegistryAppInstalledDelegate();
+            mAppInstalledDelegate =
+                    new WebappRegistryAppInstalledDelegate(mActivityLifecycleDispatcher);
             mLocationBarModel.setAppInstalledDelegate(mAppInstalledDelegate);
             locationBarCoordinator.setOnStatusViewHiddenForPageInfoRemoval(
                     () -> {
@@ -1448,11 +1458,6 @@ public class ToolbarManager
 
         mActivityTabTabObserver =
                 new ActivityTabTabObserver(mActivityTabProvider) {
-                    private @Nullable NavigationHandle mLastNavigation;
-                    private @Nullable String mLastUrl;
-                    private @Nullable String mCurrentUrl;
-                    private long mLastNavigationTimestamp;
-
                     @Override
                     public void onObservingDifferentTab(@Nullable Tab tab) {
                         // ActivityTabProvider will null out the tab passed to
@@ -1468,11 +1473,6 @@ public class ToolbarManager
                         if (tab == null) {
                             mLocationBarModel.notifyUrlChanged(false);
                             return;
-                        }
-                        // Switching tabs.
-                        if (mLastTab != tab) {
-                            // Update mLastTab.
-                            mLastTab = tab;
                         }
 
                         refreshSelectedTab(tab);
@@ -1610,39 +1610,6 @@ public class ToolbarManager
                             Tab tab, NavigationHandle navigation) {
                         onBackPressStateChanged();
                         if (navigation.hasCommitted() && !navigation.isSameDocument()) {
-                            String newUrl = navigation.getUrl().getSpec();
-
-                            if (mLastUrl != null
-                                    && mLastUrl.equals(newUrl)
-                                    && !mLastUrl.equals(mCurrentUrl)) {
-                                assumeNonNull(mLastNavigation);
-
-                                // Backfalsing detected, emit metrics.
-                                // NavigationHandle#isBack or #isForward is true when the
-                                // navigation is caused by Tab#goBack or #goForward, such as
-                                // the back/forward button in toolbar, the navigation gesture,
-                                // the back button in system navigation bar.
-                                // 0: forward nav, 1: backward nav, 2: neither.
-                                @NavigationDirection int direction = NavigationDirection.NEITHER;
-                                if (mLastNavigation.isBack() && !navigation.isBack()) {
-                                    direction = NavigationDirection.FORWARD;
-                                } else if (mLastNavigation.isForward() && navigation.isBack()) {
-                                    direction = NavigationDirection.BACKWARD;
-                                }
-                                if (TimeUtils.elapsedRealtimeMillis() - mLastNavigationTimestamp
-                                        <= 3 * 1000) {
-                                    // Only record if two consecutive navigations happen with 3
-                                    // seconds.
-                                    BackPressMetrics.recordStrictBackFalsing(direction);
-                                }
-                                BackPressMetrics.recordBackFalsing(direction);
-                            }
-                            // Update the URLs and index.
-                            mLastUrl = mCurrentUrl;
-                            mCurrentUrl = newUrl;
-                            mLastNavigation = navigation;
-                            mLastNavigationTimestamp = TimeUtils.elapsedRealtimeMillis();
-
                             mToolbar.onNavigatedToDifferentPage();
                             maybeTriggerCacheRefreshForZeroSuggest(navigation.getUrl());
                             mBottomControlsStacker.notifyDidFinishNavigationInPrimaryMainFrame();
@@ -1778,6 +1745,10 @@ public class ToolbarManager
                 new FullscreenManager.Observer() {
                     @Override
                     public void onEnterFullscreen(Tab tab, FullscreenOptions options) {
+                        if (ChromeFeatureList.sAndroidZoomImmersive.isEnabled()
+                                && isUrlBarFocused()) {
+                            endFuseboxInput();
+                        }
                         if (mFindToolbarManager != null) mFindToolbarManager.hideToolbar();
                         mFullscreenHairlineToken =
                                 setToolbarShadowVisibilityAndClearOldToken(
@@ -1911,6 +1882,8 @@ public class ToolbarManager
                     }
                 };
         mWindowAndroid.setProgressBarConfigProvider(mProgressBarConfigProvider);
+        mMiniOriginBarSuppressToolbarSceneLayerSupplier.addSyncObserver(
+                mOnMiniOriginBarSuppressToolbarSceneLayerChanged);
         initializeToolbarPositionController();
 
         mXrSpaceModeObservableSupplier = xrSpaceModeObservableSupplier;
@@ -2164,7 +2137,7 @@ public class ToolbarManager
                         mWindowAndroid.getKeyboardDelegate(),
                         mActivity,
                         mControlContainer,
-                        mSuppressToolbarSceneLayerSupplier,
+                        mMiniOriginBarSuppressToolbarSceneLayerSupplier,
                         mBrowserControlsSizer,
                         assertNonNull(mWindowAndroid.getInsetObserver()),
                         controlContainerTranslationSupplier,
@@ -2175,9 +2148,11 @@ public class ToolbarManager
     // TODO(b/315204103): add tests
     private void onReadAloudReadabilityUpdated() {
         // Update the button if ReadAloud is set as the customized button.
-        if (ChromeSharedPreferences.getInstance().readInt(ADAPTIVE_TOOLBAR_CUSTOMIZATION_SETTINGS)
-                        == AdaptiveToolbarButtonVariant.READ_ALOUD
-                && mInitializedWithNative) {
+        Profile profile = mProfileSupplier.get();
+        if (mInitializedWithNative
+                && profile != null
+                && AdaptiveToolbarPrefs.getCustomizationSetting(profile)
+                        == AdaptiveToolbarButtonVariant.READ_ALOUD) {
             updateButtonStatus();
         }
     }
@@ -2260,10 +2235,10 @@ public class ToolbarManager
                         mHomeButtonCoordinator,
                         topControlsStacker,
                         mBrowserControlsSizer,
+                        mToolbarPositionSupplier,
                         () ->
-                                MultiWindowUtils.getInstanceCount(
-                                        PersistedInstanceType.ACTIVE
-                                                | PersistedInstanceType.OFF_THE_RECORD),
+                                IncognitoTabHostUtils.getActiveIncognitoHostCount(
+                                        profileSupplier.get()),
                         profileSupplier,
                         mOmniboxStubSupplier,
                         SigninAndHistorySyncActivityLauncherImpl.get(),
@@ -2729,7 +2704,8 @@ public class ToolbarManager
      * @param layoutManager A {@link LayoutManagerImpl} instance used to watch for scene changes.
      * @param stripLayoutHelperManager {@link StripLayoutHelperManager} instance used to manage the
      *     tab strip.
-     * @param openGridTabSwitcherHandler The {@link Runnable} for the grid tab switcher.
+     * @param openGridTabSwitcherHandler The {@link Callback} for the grid tab switcher, accepting a
+     *     {@link HubShowReason}.
      * @param bookmarkClickHandler The {@link OnClickListener} for the bookmark button.
      * @param customTabsBackClickHandler The {@link OnClickListener} for the custom tabs back
      *     button.
@@ -2742,7 +2718,7 @@ public class ToolbarManager
     public void initializeWithNative(
             LayoutManagerImpl layoutManager,
             @Nullable StripLayoutHelperManager stripLayoutHelperManager,
-            @Nullable Runnable openGridTabSwitcherHandler,
+            @Nullable Callback<@HubShowReason Integer> openGridTabSwitcherHandler,
             @Nullable OnClickListener bookmarkClickHandler,
             @Nullable OnClickListener customTabsBackClickHandler,
             @Nullable NonNullObservableSupplier<Integer> archivedTabCountSupplier,
@@ -2766,6 +2742,7 @@ public class ToolbarManager
             newTabModel.set(
                     ActionProperties.ON_PRESS_CALLBACK,
                     v -> {
+                        RecordUserAction.record("Android.BottomBar.NewTab");
                         TabCreatorUtil.launchNtp(
                                 mTabCreatorManager.getTabCreator(
                                         tabModelSelector.isIncognitoSelected()));
@@ -2787,7 +2764,10 @@ public class ToolbarManager
         Profile profile = tabModelSelector.getModel(false).getProfile();
         assert profile != null;
 
-        mOverrideUrlLoadingDelegate.setOpenGridTabSwitcherCallback(openGridTabSwitcherHandler);
+        mOverrideUrlLoadingDelegate.setOpenGridTabSwitcherCallback(
+                openGridTabSwitcherHandler != null
+                        ? openGridTabSwitcherHandler.bind(HubShowReason.OMNIBOX_URL)
+                        : null);
 
         ViewStub extensionsToolbarStub =
                 mControlContainer.findViewById(R.id.extensions_toolbar_container_stub);
@@ -2845,7 +2825,9 @@ public class ToolbarManager
             OnLongClickListener tabSwitcherLongClickListener =
                     createTabSwitcherLongClickListener(profile, openGridTabSwitcherHandler);
             mTabSwitcherButtonCoordinator.initializeWithNative(
-                    v -> openGridTabSwitcherHandler.run(),
+                    _ ->
+                            assumeNonNull(openGridTabSwitcherHandler)
+                                    .onResult(HubShowReason.TOOLBAR_BUTTON),
                     tabSwitcherLongClickListener,
                     mOverridableTabCount.getObservable(),
                     archivedTabCountSupplier,
@@ -2869,7 +2851,13 @@ public class ToolbarManager
                             mPromoShownOneshotSupplier,
                             archivedTabCountSupplier,
                             mLayoutStateProviderSupplier,
-                            () -> openGridTabSwitcherHandler.run(),
+                            () -> {
+                                // TODO(crbug.com/493273525): ActionRegistry is bottom-bar-only;
+                                // gate if top toolbar migrates.
+                                RecordUserAction.record("Android.BottomBar.TabSwitcher");
+                                assumeNonNull(openGridTabSwitcherHandler)
+                                        .onResult(HubShowReason.BOTTOM_BAR_BUTTON);
+                            },
                             v -> {
                                 if (tabSwitcherLongClickListener != null) {
                                     tabSwitcherLongClickListener.onLongClick(v);
@@ -2966,20 +2954,22 @@ public class ToolbarManager
 
         PictureInPictureWindowManagerBridge.initializeWithNative();
 
-        if (DownloadFeatures.isDownloadToolbarButtonEnabled()) {
-            // The offline content aggregator requires native, so the download model, controller and
-            // tray are created here.
-            mDownloadStateModel = new DownloadStateModel(OfflineContentAggregatorFactory.get());
+        if (DownloadFeatures.isDownloadToolbarButtonEnabled()
+                && mToolbarLayout instanceof ToolbarTablet) {
+            // Only ToolbarTablet has the download button stub, and the offline content aggregator
+            // requires native, so the download controller and tray are created here over the
+            // process-wide DownloadStateModel.
+            DownloadStateModel downloadStateModel = DownloadStateModel.getInstance();
             mDownloadToolbarButtonController =
                     new DownloadToolbarButtonController(
-                            mDownloadStateModel, mIncognitoStateProvider);
+                            downloadStateModel, mIncognitoStateProvider);
             mDownloadToolbarButtonController
                     .getStateSupplier()
                     .addSyncObserverAndCall(mDownloadButtonStateObserver);
             mDownloadTrayCoordinator =
                     new DownloadTrayCoordinator(
                             mActivity,
-                            mDownloadStateModel,
+                            downloadStateModel,
                             this::getDownloadButtonView,
                             // As on desktop (the profile's last active browser), only the last
                             // focused window pops up the tray; unlike window focus, this still
@@ -2993,9 +2983,12 @@ public class ToolbarManager
         TraceEvent.end("ToolbarManager.initializeWithNative");
     }
 
-    private void onDownloadButtonClicked() {
+    private void onDownloadButtonClicked(boolean openedByTouch) {
+        if (mDownloadToolbarButtonController != null) {
+            mDownloadToolbarButtonController.recordButtonClicked();
+        }
         if (mDownloadTrayCoordinator != null) {
-            mDownloadTrayCoordinator.toggleFullTray();
+            mDownloadTrayCoordinator.toggleFullTray(openedByTouch);
         }
         if (mDownloadToolbarButtonController != null) {
             mDownloadToolbarButtonController.markActioned();
@@ -3077,6 +3070,31 @@ public class ToolbarManager
      */
     public void setOptionalButtonDelegate(OptionalBrowsingModeButtonController.Delegate delegate) {
         mToolbar.setOptionalButtonDelegate(delegate);
+    }
+
+    /**
+     * Suppresses or restores the composited toolbar scene layer via a token mechanism.
+     *
+     * <p>Tokens prevent state collisions across independent features (e.g., Trusted Web Activities,
+     * WebAPKs, XR Full Space Mode, narrow vertical tabs, and the mini origin bar).
+     *
+     * @param suppressed True to suppress the scene layer (acquire token), false to restore (release
+     *     token).
+     * @param oldToken The previous token held by the caller, or {@link TokenHolder#INVALID_TOKEN}.
+     * @return A valid token if suppressing, or {@link TokenHolder#INVALID_TOKEN} if not.
+     */
+    public int setToolbarSceneLayerSuppressed(boolean suppressed, int oldToken) {
+        if (suppressed) {
+            if (oldToken == TokenHolder.INVALID_TOKEN) {
+                return mToolbarSceneLayerSuppressionTokenHolder.acquireToken();
+            }
+            return oldToken;
+        } else {
+            if (oldToken != TokenHolder.INVALID_TOKEN) {
+                mToolbarSceneLayerSuppressionTokenHolder.releaseToken(oldToken);
+            }
+            return TokenHolder.INVALID_TOKEN;
+        }
     }
 
     /** Call to tear down all of the toolbar dependencies. */
@@ -3216,6 +3234,10 @@ public class ToolbarManager
             mBackButtonCoordinator.destroy();
         }
 
+        if (mForwardButtonCoordinator != null) {
+            mForwardButtonCoordinator.destroy();
+        }
+
         if (mHomeButtonCoordinator != null) {
             mHomeButtonCoordinator.destroy();
         }
@@ -3231,11 +3253,6 @@ public class ToolbarManager
                     .removeObserver(mDownloadButtonStateObserver);
             mDownloadToolbarButtonController.destroy();
             mDownloadToolbarButtonController = null;
-        }
-
-        if (mDownloadStateModel != null) {
-            mDownloadStateModel.destroy();
-            mDownloadStateModel = null;
         }
 
         if (mOverviewModeMenuButtonCoordinator != null) {
@@ -3307,6 +3324,8 @@ public class ToolbarManager
         mWindowAndroid.setProgressBarConfigProvider(null);
 
         mXrSpaceModeObservableSupplier.removeObserver(mOnXrSpaceModeChanged);
+        mMiniOriginBarSuppressToolbarSceneLayerSupplier.removeObserver(
+                mOnMiniOriginBarSuppressToolbarSceneLayerChanged);
     }
 
     private void removeSideUiObservers() {
@@ -3377,7 +3396,12 @@ public class ToolbarManager
     public void onUrlFocusChange(boolean hasFocus) {
         // Detect and report Omnibox sessions originating from CCT.
         // This is important to reduce CCT ActivityType bleeding into Chrome Browser.
-        if (UmaActivityObserver.getCurrentActivityType() == ActivityType.CUSTOM_TAB) {
+        // Gate on mInitializedWithNative because ChromeTabbedActivity#startUmaSession() runs in
+        // startNativeInitialization() before initializeToolbarManager(), so focus churn before
+        // initializeWithNative() (e.g., during initializeState()) occurs before the CTA UMA session
+        // has started.
+        if (mInitializedWithNative
+                && UmaActivityObserver.getCurrentActivityType() == ActivityType.CUSTOM_TAB) {
             // TODO(b/339910285): Remove this once bleeding is negligile or eliminated completely.
             JavaExceptionReporter.reportException(
                     new Exception(
@@ -3980,6 +4004,16 @@ public class ToolbarManager
 
     public @BackPressResult int handleBackPress() {
         boolean ret = back();
+        if (ret) {
+            Tab tab = mActivityTabProvider.get();
+            if (tab != null && tab.getWebContents() != null) {
+                // Reveal the browser controls when a back press navigates tab history. The page
+                // may be handling all touch input, in which case no scroll gesture can bring the
+                // controls back on screen.
+                TabBrowserControlsConstraintsHelper.update(
+                        tab, BrowserControlsState.SHOWN, /* animate= */ true);
+            }
+        }
         onBackPressStateChanged();
         return ret ? BackPressResult.SUCCESS : BackPressResult.FAILURE;
     }
@@ -4070,7 +4104,11 @@ public class ToolbarManager
     }
 
     private void updateToolbarSceneLayerSuppression() {
-        mSuppressToolbarSceneLayerSupplier.set(mIsXrFsm || mIsVerticalTabsHiddenDueToNarrow);
+        mSuppressToolbarSceneLayerSupplier.set(
+                mIsXrFsm
+                        || mIsVerticalTabsHiddenDueToNarrow
+                        || mMiniOriginBarSuppressToolbarSceneLayerSupplier.get()
+                        || mToolbarSceneLayerSuppressionTokenHolder.hasTokens());
     }
 
     @VisibleForTesting
@@ -4206,13 +4244,18 @@ public class ToolbarManager
     }
 
     private @Nullable OnLongClickListener createTabSwitcherLongClickListener(
-            Profile profile, Runnable openGridTabSwitcherHandler) {
+            Profile profile,
+            @Nullable Callback<@HubShowReason Integer> openGridTabSwitcherHandler) {
         if (TabSwitcherUtils.isGridTabSwitcherDisabled()) {
             return null;
         }
         assert openGridTabSwitcherHandler != null;
         return TabSwitcherActionMenuCoordinator.createOnLongClickListener(
-                menuItemId -> mAppMenuDelegate.onOptionsItemSelected(menuItemId, null),
+                menuItemId -> {
+                    Bundle menuItemData = new Bundle();
+                    menuItemData.putBoolean(FROM_TAB_SWITCHER_LONG_TAP_MENU_BUNDLE_KEY, true);
+                    mAppMenuDelegate.onOptionsItemSelected(menuItemId, menuItemData);
+                },
                 profile,
                 mTabModelSelectorSupplier,
                 (tabModel, currentTabGroupId) -> {
@@ -4238,63 +4281,12 @@ public class ToolbarManager
         return mBrowserControlsObserver;
     }
 
-    private static class WebappRegistryAppInstalledDelegate
-            implements LocationBarDataProvider.AppInstalledDelegate, WebappRegistry.Observer {
-        private final ObserverList<Runnable> mObservers = new ObserverList<>();
+    public NonNullObservableSupplier<Boolean> getSuppressToolbarSceneLayerSupplierForTesting() {
+        return mSuppressToolbarSceneLayerSupplier;
+    }
 
-        public WebappRegistryAppInstalledDelegate() {
-            WebappRegistry.getInstance().registerObserver(this);
-        }
-
-        @Override
-        public @AppInstallState int getAppInstallState(@Nullable Tab tab) {
-            if (tab == null) return AppInstallState.NOT_INSTALLED;
-
-            if (WebappRegistry.getInstance().isAppInstalledForUrl(tab.getUrl())) {
-                return AppInstallState.INSTALLED;
-            }
-
-            String manifestId = WebappRegistry.getManifestIdOrUrl(tab);
-            if (WebappRegistry.getInstance().isWebApkPending(manifestId)) {
-                return AppInstallState.PENDING_INSTALL;
-            }
-
-            return AppInstallState.NOT_INSTALLED;
-        }
-
-        @Override
-        public void addObserver(Runnable observer) {
-            mObservers.addObserver(observer);
-        }
-
-        @Override
-        public void removeObserver(Runnable observer) {
-            mObservers.removeObserver(observer);
-        }
-
-        @Override
-        public void onOriginsWithInstalledAppChanged() {
-            // Note: This observer is notified when WebAPKs are registered or unregistered,
-            // as well as when verified TWAs are uninstalled (via InstalledWebappBroadcastReceiver
-            // and InstalledWebappPermissionStore). However, external TWA installs (and uninstalls
-            // of TWAs not yet verified in Chrome) are not received via broadcast events; their
-            // state is evaluated dynamically on each page navigation in isAppInstalled().
-            notifyObservers();
-        }
-
-        @Override
-        public void onPendingAppInstallStatusChanged() {
-            notifyObservers();
-        }
-
-        private void notifyObservers() {
-            for (Runnable observer : mObservers) {
-                observer.run();
-            }
-        }
-
-        public void destroy() {
-            WebappRegistry.getInstance().unregisterObserver(this);
-        }
+    public SettableNonNullObservableSupplier<Boolean>
+            getMiniOriginBarSuppressToolbarSceneLayerSupplierForTesting() {
+        return mMiniOriginBarSuppressToolbarSceneLayerSupplier;
     }
 }

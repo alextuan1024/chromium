@@ -8,45 +8,36 @@
 #include <type_traits>
 
 #include "base/feature_list.h"
+#include "base/types/strong_alias.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/paint/timing/effective_visual_size_result.h"
 #include "third_party/blink/renderer/core/paint/timing/lcp_objects.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_callbacks.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_record.h"
 #include "third_party/blink/renderer/core/timing/window_performance.h"
-#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 
 namespace gfx {
-class Rect;
 class RectF;
 class Size;
 }  // namespace gfx
 
 namespace blink {
-class PaintTimingDetector;
 
 // Kill switch for filtering entropy check on CORS. When enabled, the entropy
 // check only applies to images that are CORS-same-origin.
 CORE_EXPORT BASE_DECLARE_FEATURE(kLcpEntropyGatedOnCors);
 
 // `LargestContentfulPaintCalculator` is responsible for tracking the largest
-// image and the largest text paints and notifying its `Delegate` whenever a new
-// PerformanceEntry entry should be dispatched, as well as maintaintaining the
-// data sent to metrics.
+// image and the largest text paints, creating `LargestContentfulPaint` entries
+// when a new web-exposed candidate is found, and maintaining the data sent to
+// metrics.
 class CORE_EXPORT LargestContentfulPaintCalculator final
     : public GarbageCollected<LargestContentfulPaintCalculator> {
  public:
   class Delegate : public GarbageCollectedMixin {
    public:
     virtual ~Delegate() = default;
-
-    // Called when a PerformanceEntry for a new largest paint candidate should
-    // be emitted. The `Delegate` is responsible for emitting an entry of the
-    // appropriate type.
-    virtual void EmitLcpPerformanceEntry(
-        const DOMPaintTimingInfo& paint_timing_info,
-        LargestContentfulPaint* lcp_entry) = 0;
 
     // Called when the `LatestLcpDetails()` have changed. The `Delegate` is
     // responsible for pushing the updated metrics to UKM.
@@ -110,22 +101,29 @@ class CORE_EXPORT LargestContentfulPaintCalculator final
     std::unique_ptr<TracedValue> lcp_trace_data;
   };
 
+  using IsDocumentBackground =
+      base::StrongAlias<class IsDocumentBackgroundTag, bool>;
+
   // Computes the effective size of an image, downsizing the size of images with
   // low intrinsic size. `EffectiveVisualSizeResult` encapsulates extra details
   // about the computation, such as whether the minimum entropy was met and
   // whether the viewport was covered, which are used by downstream algorithms
   // to filter out invalid candidates.
   //
+  // `is_document_background` is true for background images of <body>, <html>
+  // or their pseudo-elements. They are handled like viewport-covering images:
+  // the upscaling and entropy steps are skipped, and the result has both
+  // `is_viewport_covered` and `is_document_background` set.
+  //
   // See also:
   // https://www.w3.org/TR/largest-contentful-paint/#sec-effective-visual-size
   static EffectiveVisualSizeResult ComputeEffectiveVisualSize(
-      const LayoutObject&,
       const MediaTiming&,
-      const gfx::Rect& image_border,
       const gfx::RectF& mapped_visual_rect,
+      const gfx::RectF& client_content_rect,
       const gfx::Size& intrinsic_size,
       uint64_t viewport_area,
-      const PaintTimingDetector&);
+      IsDocumentBackground is_document_background);
 
   LargestContentfulPaintCalculator(WindowPerformance*, Delegate*);
 
@@ -138,30 +136,12 @@ class CORE_EXPORT LargestContentfulPaintCalculator final
     return latest_lcp_details_;
   }
 
-  // Updates the metrics and web-exposed LCP candidates based on the
-  // `image_records` and `text_records` that were presented in the frame.
-  // Invokes `Delegate` methods if a new candidate is found.
-  void OnFramePresented(const HeapVector<Member<ImageRecord>>& image_records,
-                        const HeapVector<Member<TextRecord>>& text_records,
-                        const base::TimeTicks& presentation_timestamp,
-                        const DOMPaintTimingInfo& paint_timing_info,
-                        uint64_t navigation_id);
-
-  // Updates the metrics and web-exposed LCP candidates based on a single pair
-  // of image and text candidates, which represent the largest image and text
-  // elements presented in the frame. Invokes `Delegate` methods if a new
-  // candidate is found.
-  void OnFramePresented(LcpCandidates*,
-                        const base::TimeTicks& presentation_timestamp,
-                        const DOMPaintTimingInfo& paint_timing_info,
-                        uint64_t navigation_id);
-
   // Updates the metrics and web-exposed LCP candidates based on a single pair
   // of image and text candidates, which represent the largest eligible image
   // and text elements presented in the frame. Returns `PendingCandidateData`
   // containing the presentation callback for metrics and the newly created
   // `LargestContentfulPaint` entry (if any).
-  PendingCandidateData UpdateLargestContentfulPaint(LcpCandidates*);
+  PendingCandidateData MaybeUpdateLargestContentfulPaint(LcpCandidates*);
 
   // Flushes the pending largest text and largest image candidates to metrics
   // and invokes `Delegate::OnLcpMetricsForReportingChanged()`, if needed.
@@ -262,11 +242,6 @@ class CORE_EXPORT LargestContentfulPaintCalculator final
                                      base::TimeTicks presentation_time,
                                      unsigned candidate_index);
 
-  // Processes a list of LCP candidates, updating the `LcpCandidates` with the
-  // largest candidate.
-  template <IsDerivedFromPaintTimingRecord T>
-  void ProcessLcpCandidates(const HeapVector<Member<T>>&, LcpCandidates*);
-
   // Returns the size of the current LCP candidate for performance timeline,
   // which is either emitted or pending presentation time.
   uint64_t WebExposedCandidateSize() const {
@@ -276,7 +251,7 @@ class CORE_EXPORT LargestContentfulPaintCalculator final
   Member<WindowPerformance> window_performance_;
 
   // TODO(crbug.com/454082773): These values are updated at presentation time in
-  // `UpdateLargestContentfulPaint`. Change this to run at paint time.
+  // `MaybeUpdateLargestContentfulPaint`. Change this to run at paint time.
   uint64_t largest_painted_image_size_ = 0u;
   uint64_t largest_painted_text_size_ = 0u;
 

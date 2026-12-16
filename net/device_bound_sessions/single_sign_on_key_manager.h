@@ -13,8 +13,8 @@
 #include "base/containers/transparent_hash.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ref.h"
+#include "base/time/time.h"
 #include "base/types/expected.h"
-#include "base/types/optional_ref.h"
 #include "components/unexportable_keys/unexportable_key_id.h"
 #include "net/base/net_export.h"
 #include "net/device_bound_sessions/generate_key_param.h"
@@ -30,11 +30,23 @@ class UnexportableKeyService;
 
 namespace net::device_bound_sessions {
 
+struct SessionKey;
+
 // Client-side storage of Identity Provider pre-provisioned keys for DBSC-SSO,
 // handed to Relying Party registrations, and generation of Relying Party keys
 // on Secure-Session-GenerateKey certified with the IdP's attestation key (AIK).
 class NET_EXPORT SingleSignOnKeyManager {
  public:
+  // Callback used to deliver the IdP session's attestation key (AIK), or an
+  // error if obtaining it failed, to an in-flight `GenerateKey()` request.
+  using AttestationKeyCallback = base::OnceCallback<void(
+      SessionErrorOr<unexportable_keys::UnexportableAttestationKeyId>)>;
+
+  // Unclaimed pre-provisioned keys are lazily pruned and deleted once they are
+  // at least this old. The DBSC-SSO explainer sets no lifetime for unclaimed
+  // keys, so this bound is Chrome's choice.
+  static constexpr base::TimeDelta kPreProvisionedKeyTtl = base::Minutes(30);
+
   // `key_service` must outlive `this`.
   explicit SingleSignOnKeyManager(
       unexportable_keys::UnexportableKeyService& key_service,
@@ -53,20 +65,35 @@ class NET_EXPORT SingleSignOnKeyManager {
   bool CanGenerateKey(const url::Origin& provider_origin,
                       const url::Origin& rp_origin) const;
 
-  // Generates an RP signing key, certifies it with the IdP's AIK `idp_aik` and
-  // stores it as a pre-provisioned key. Call only after `CanGenerateKey()`
-  // returned true. `callback` receives the serialized binding statement or an
-  // error, and never runs before `GenerateKey()` returns. If `this` is
-  // destroyed before the request finishes, `callback` is dropped. If
-  // `callback` is cancelled, the request stops early and deletes its key.
-  // Cancellation is detected via `callback.IsCancelled()`, so bind `callback`
-  // to a `WeakPtr` and don't wrap it in another callback.
-  void GenerateKey(unexportable_keys::UnexportableAttestationKeyId idp_aik,
-                   GenerateKeyParam param,
-                   url::Origin provider_origin,
-                   SessionService::KeyBindingCallback callback);
+  // Starts generating an RP signing key and returns a callback through which
+  // the caller delivers the IdP's AIK (or an error). Once both the RP key and
+  // the AIK are available, certifies the RP key with the AIK and stores it as
+  // a pre-provisioned key. Call only after `CanGenerateKey()` returned true.
+  //
+  // Dropping the returned callback without running it fails the request with
+  // `kSigningKeyGenerationError`. Keeping it alive without running it leaves
+  // the request (and any generated RP key) pending until keygen fails, `this`
+  // is destroyed, the RP's or IdP's site data is cleared, the IdP session is
+  // deleted (`StopGenerateKeyRequests()`), or keygen finishes after
+  // cancellation. Running the returned callback after the request has finished
+  // or `this` has been destroyed is a no-op. If the AIK is already available,
+  // run the returned callback right away.
+  //
+  // `callback` receives the serialized binding statement or an error, and
+  // never runs before `GenerateKey()` returns (or synchronously from the
+  // returned callback). If `this` is destroyed before the request finishes,
+  // `callback` is dropped. If `callback` is cancelled, the request stops once
+  // keygen is done (at keygen completion, a later AIK delivery, or certify
+  // completion) and deletes its key instead of storing it. Cancellation is
+  // detected via `callback.IsCancelled()`, so bind `callback` to a `WeakPtr`
+  // and don't wrap it in another callback.
+  [[nodiscard]] AttestationKeyCallback GenerateKey(
+      GenerateKeyParam param,
+      url::Origin provider_origin,
+      SessionService::KeyBindingCallback callback);
 
-  // Adds a pre-provisioned key to the in-memory store.
+  // Adds a pre-provisioned key to the in-memory store, pruning expired keys
+  // first.
   //
   // `provider_key` must be the JWK thumbprint of the key, computed by the
   // browser, never a value supplied by the Identity Provider. Keys are unique
@@ -86,26 +113,62 @@ class NET_EXPORT SingleSignOnKeyManager {
                             unexportable_keys::UnexportableSigningKeyId key_id);
 
   // Finds the pre-provisioned key named `provider_key` that was generated for
-  // `initiator`. The cookie access check uses the IdP that generated the key.
+  // `rp_origin`, pruning expired keys first, and reserves it for an SSO
+  // registration that is about to start. The cookie access check uses the IdP
+  // that generated the key. Fails with `kPreProvisionedKeyInUse` if another
+  // registration holds the key, so that keys are single-use, as
+  // https://github.com/WICG/dbsc-sso/pull/30 proposes for the explainer. A
+  // reservation ends with `ConsumePreProvisionedKey()` or
+  // `ReleasePreProvisionedKey()`.
+  //
+  // TODO(crbug.com/576136417): Link the explainer section instead once that
+  // pull request has landed.
   SessionErrorOr<unexportable_keys::UnexportableSigningKeyId>
-  FindPreProvisionedKey(std::string_view provider_key,
-                        base::optional_ref<const url::Origin> initiator) const;
+  ReservePreProvisionedKey(std::string_view provider_key,
+                           const url::Origin& rp_origin);
 
-  // Removes the pre-provisioned key with `key_id`. Called when an SSO
-  // registration completes, before the new session is added. Returns false if
-  // the key is no longer stored, e.g. because the RP's site data was cleared
-  // or another registration consumed it while this one was in flight. Unlike
-  // `ClearPreProvisionedKeys()` and the destructor, this does not delete the
-  // key from the key service, because the new session takes ownership of it.
+  // Ends the reservation of the key with `key_id` without consuming it, so
+  // that a later registration can use the key. Called when an SSO
+  // registration fails. `key_id` must be reserved.
+  void ReleasePreProvisionedKey(
+      unexportable_keys::UnexportableSigningKeyId key_id);
+
+  // Removes the pre-provisioned key with `key_id` and ends its reservation, if
+  // any, whether or not the key is still stored. Unlike
+  // `ReleasePreProvisionedKey()`, this does not require `key_id` to be
+  // reserved. Called when an SSO registration completes, before the new
+  // session is added. Expiry is checked when keys are stored or looked up, not
+  // here, so a key that is still stored can be consumed even if its age has
+  // passed `kPreProvisionedKeyTtl`. Returns false if the key is no longer
+  // stored, e.g. because another lookup/store pruned it after expiry or the
+  // RP's or IdP's site data was cleared while the registration was in flight.
+  // Unlike `ClearPreProvisionedKeys()` and the destructor, this does not
+  // delete the key from the key service, because the new session takes
+  // ownership of it.
   [[nodiscard]] bool ConsumePreProvisionedKey(
       unexportable_keys::UnexportableSigningKeyId key_id);
 
-  // Clears pre-provisioned keys whose RP origin matches `matcher`, whichever
-  // IdP generated them: keys are the RP's data. If `matcher` is null, clears
-  // all keys. Cleared keys are also deleted from the key service.
+  // Clears pre-provisioned keys whose RP origin or generating IdP origin
+  // matches `matcher`, and stops matching in-flight `GenerateKey()` requests.
+  // If `matcher` is null, clears all keys and stops all requests. Cleared keys
+  // are also deleted from the key service. Stopped requests fail and delete
+  // their key. Their callbacks still run asynchronously.
   void ClearPreProvisionedKeys(
       const SessionService::OriginAndSiteMatcher& matcher);
 
+  // Stops the in-flight `GenerateKey()` requests of the IdP session
+  // `idp_session_key`. Call when that session is deleted, so no binding
+  // statement certified with its AIK is handed out afterwards. The requests
+  // fail and delete their key. Their callbacks still run asynchronously.
+  void StopGenerateKeyRequests(const SessionKey& idp_session_key);
+
+  // Finds a pre-provisioned key like `ReservePreProvisionedKey()`, but neither
+  // checks for nor creates a reservation.
+  SessionErrorOr<unexportable_keys::UnexportableSigningKeyId>
+  FindPreProvisionedKeyForTesting(std::string_view provider_key,
+                                  const url::Origin& rp_origin) {
+    return FindPreProvisionedKey(provider_key, rp_origin);
+  }
   // Returns whether any pre-provisioned key is stored.
   bool HasPreProvisionedKeysForTesting() const {
     return !pre_provisioned_keys_.empty();
@@ -122,6 +185,10 @@ class NET_EXPORT SingleSignOnKeyManager {
   struct KeyMetadata {
     url::Origin provider_origin;
     unexportable_keys::UnexportableSigningKeyId key_id;
+    // Wall-clock time when the key was stored. Uses `base::Time` rather than
+    // `base::TimeTicks` because `base::TimeTicks` pauses during system sleep on
+    // macOS (crbug.com/489704854).
+    base::Time stored_at;
   };
   // An RP origin and the JWK thumbprint of a provider key.
   using RpAndProviderKey = std::pair<url::Origin, std::string>;
@@ -130,13 +197,27 @@ class NET_EXPORT SingleSignOnKeyManager {
   // reference, so only build it from an origin that outlives the expression.
   using RpAndProviderKeyView = std::pair<const url::Origin&, std::string_view>;
 
+  // Removes keys whose age has reached `kPreProvisionedKeyTtl` (or whose
+  // timestamp is in the future after a clock adjustment) and deletes them from
+  // the key service. Called when keys are stored or looked up, not when
+  // consumed.
+  void PruneExpiredKeys();
+
+  // Finds the pre-provisioned key named `provider_key` that was generated for
+  // `rp_origin`, pruning expired keys first. The cookie access check uses the
+  // IdP that generated the key. Private so that registrations can only get a
+  // key by reserving it.
+  SessionErrorOr<unexportable_keys::UnexportableSigningKeyId>
+  FindPreProvisionedKey(std::string_view provider_key,
+                        const url::Origin& rp_origin);
+
   // Destroys `request` and passes `result` to its callback. The callback may
   // destroy `this`, so callers must return right after.
   void CompleteRequest(GenerateKeyRequest* request,
                        SessionErrorOr<std::string> result);
 
   // Called once `request` has finished. Stores the generated key unless the
-  // request's callback was cancelled, `request`'s site data was cleared or
+  // request's callback was cancelled, `request` was stopped or
   // `AddPreProvisionedKey()` rejects it. Destroys `request` and passes the
   // binding statement or an error to the request's callback.
   void OnGenerateKeyDone(GenerateKeyRequest* request,
@@ -150,6 +231,11 @@ class NET_EXPORT SingleSignOnKeyManager {
                       base::TransparentHashAs<RpAndProviderKeyView>,
                       base::TransparentEqualAs<RpAndProviderKeyView>>
       pre_provisioned_keys_;
+  // Ids of pre-provisioned keys that an in-flight SSO registration holds. An id
+  // stays here until its registration ends, even if the key is cleared or
+  // pruned first.
+  absl::flat_hash_set<unexportable_keys::UnexportableSigningKeyId>
+      reserved_key_ids_;
   // In-flight `GenerateKey()` requests. Destroying `this` cancels them.
   absl::flat_hash_set<std::unique_ptr<GenerateKeyRequest>>
       generate_key_requests_;

@@ -99,6 +99,7 @@ constexpr absl::Overload PreToolEventsFn{
     NoUiEvents<ExitFullscreenToolRequest>,
     NoUiEvents<FileUploadToolRequest>,
     NoUiEvents<FindAndHighlightToolRequest>,
+    NoUiEvents<GetPointerToolRequest>,
     NoUiEvents<GetScreenshotToolRequest>,
     NoUiEvents<HistoryBackToolRequest>,
     NoUiEvents<HistoryForwardToolRequest>,
@@ -128,6 +129,7 @@ constexpr absl::Overload PreToolEventsFn{
     NoUiEvents<SelectToolRequest>,
     NoUiEvents<SiteBasedSearchToolRequest>,
     NoUiEvents<SwitchTabToolRequest>,
+    NoUiEvents<TemplateUrlSearchToolRequest>,
     NoUiEvents<TranslatePageToolRequest>,
     [](const TypeToolRequest& tr) {
       std::optional<tabs::TabHandle> tab = GetTabHandle(tr);
@@ -137,6 +139,7 @@ constexpr absl::Overload PreToolEventsFn{
       auto [pt, source] = ComputeMouseTarget(*tab, tr.GetTarget());
       return EventSequence<AsyncUiEvent>{MouseMove(*tab, pt, source)};
     },
+    NoUiEvents<UndoCloseTabToolRequest>,
     NoUiEvents<WaitToolRequest>,
     NoUiEvents<AttemptLoginToolRequest>,
     NoUiEvents<AttemptFormFillingToolRequest>,
@@ -162,6 +165,7 @@ constexpr absl::Overload PostToolEventsFn{
     NoUiEvents<FileUploadToolRequest>,
     NoUiEvents<FindAndHighlightToolRequest>,
     NoUiEvents<ExecuteJsToolRequest>,
+    NoUiEvents<GetPointerToolRequest>,
     NoUiEvents<GetScreenshotToolRequest>,
     NoUiEvents<HistoryBackToolRequest>,
     NoUiEvents<HistoryForwardToolRequest>,
@@ -184,8 +188,10 @@ constexpr absl::Overload PostToolEventsFn{
     NoUiEvents<SelectToolRequest>,
     NoUiEvents<SiteBasedSearchToolRequest>,
     NoUiEvents<SwitchTabToolRequest>,
+    NoUiEvents<TemplateUrlSearchToolRequest>,
     NoUiEvents<TranslatePageToolRequest>,
     NoUiEvents<TypeToolRequest>,
+    NoUiEvents<UndoCloseTabToolRequest>,
     NoUiEvents<WaitToolRequest>,
     NoUiEvents<AttemptLoginToolRequest>,
     NoUiEvents<AttemptFormFillingToolRequest>,
@@ -212,9 +218,9 @@ constexpr absl::Overload ActorTaskSyncChangeFn{
       return seq;
     },
     [](const UiEventDispatcher::StopTask& c) {
-      return EventSequence<SyncUiEvent>{
-          StopTask(c.task_id, c.final_state, c.title,
-                   c.last_acted_on_tab_handle, c.duration, c.feature_mode)};
+      return EventSequence<SyncUiEvent>{StopTask(
+          c.task_id, c.final_state, c.title, c.last_acted_on_tab_handle,
+          c.duration, c.feature_mode, c.source_info)};
     },
     [](const UiEventDispatcher::RemoveTab& c) {
       return EventSequence<SyncUiEvent>{StoppedActingOnTab(c.handle)};

@@ -39,6 +39,7 @@ class AutofillClient;
 class AutofillDriverFactory;
 class AutofillManager;
 class FormStructure;
+struct EmailVerificationParams;
 
 namespace internal {
 class FormForest;
@@ -156,15 +157,27 @@ class AutofillDriver {
   virtual std::optional<LocalFrameToken> Resolve(FrameToken query) = 0;
 
   // Returns the AutofillDriver of the parent frame, if such a frame and driver
-  // exist, and nullptr otherwise.
+  // exist, and nullptr otherwise. Note that on iOS, this is only populated
+  // once the parent frame resolves the child frame's remote token, so subframes
+  // may temporarily or permanently return nullptr. Use `IsMain()` to
+  // check whether this driver belongs to a main frame.
   //
-  // Two related properties are IsActive() and IsEmbedded().
+  // Related properties are IsMain(), IsActive(), and IsEmbedded().
   virtual AutofillDriver* GetParent() = 0;
+
+  // Returns true if the AutofillDriver is associated with the main frame of its
+  // frame tree (e.g., primary, prerendered, BFCached, or embedded main frame),
+  // as opposed to a subframe (`<iframe>`). Unlike `GetParent() == nullptr`,
+  // this returns false for subframes even when the parent driver is unknown
+  // (e.g., on iOS) and does not lazily create a parent driver.
+  //
+  // Related properties are GetParent(), IsActive(), and IsEmbedded().
+  virtual bool IsMain() const = 0;
 
   // Returns true if the AutofillDriver is associated with a frame that is
   // visible to the user, as opposed to being prerendered or bfcache.
   //
-  // Two related properties are GetParent() and IsEmbedded().
+  // Related properties are GetParent(), IsMain(), and IsEmbedded().
   //
   // This terminology is borrowed from MPArch.
   virtual bool IsActive() const = 0;
@@ -172,7 +185,7 @@ class AutofillDriver {
   // Returns true if the AutofillDriver is associated with a frame from a frame
   // tree that is embedded in another frame by a Guest View or <fencedframe>.
   //
-  // Two related properties are GetParent() and IsActive().
+  // Related properties are GetParent(), IsMain(), and IsActive().
   //
   // This terminology is borrowed from MPArch. (The MPArch documentation is not
   // entirely consistent in its use of "embedded" and "outermost", so there may
@@ -215,10 +228,6 @@ class AutofillDriver {
   // frame.
   virtual bool CanShowAutofillUi() const = 0;
 
-  // Returns true if the document associated with this driver used the WebOTP
-  // API.
-  virtual bool DocumentUsedWebOtp() const = 0;
-
   class AutofillDriverRouterAndFormForestPassKey {
     friend class AutofillDriverRouter;
     friend class internal::FormForest;
@@ -254,7 +263,9 @@ class AutofillDriver {
   // Triggers a form_extraction on all frames of the same frame tree. Calls
   // `form_extraction_finished_callback` when all frames reported back
   // being done. `success == false` indicates that in some frame, a
-  // form_extraction was triggered while another form_extraction was ongoing.
+  // form_extraction was triggered while another form_extraction was ongoing or
+  // form extraction was aborted (e.g., due to frame navigation, detachment, or
+  // renderer process exit).
   //
   // If `force` is true, the form cache in all frames is cleared before
   // extracting forms so that all forms are re-extracted.
@@ -394,10 +405,11 @@ class AutofillDriver {
           response_callback) = 0;
 
   // Queries the renderer if it has an email-verification-token field in the
-  // form owning the `email_field_id`. If so, returns its nonce.
-  virtual void GetNonceForEmailVerification(
+  // form owning the `email_field_id`. If so, returns its parameters.
+  virtual void GetEmailVerificationParams(
       FieldGlobalId email_field_id,
-      base::OnceCallback<void(const std::optional<std::string>&)> callback) = 0;
+      base::OnceCallback<void(const std::optional<EmailVerificationParams>&)>
+          callback) = 0;
 
   // Sends an email verification token to the renderer to be used upon form
   // submission.
@@ -410,8 +422,11 @@ class AutofillDriver {
   virtual void ScrollFieldIntoView(FieldGlobalId field_id) = 0;
 
   // Loads `script` in this driver's frame's current document to detect, read
-  // and fill custom form controls.
-  virtual void LoadCustomFormControlScript(const std::string& script) = 0;
+  // and fill custom form controls. `callback` is run with the result.
+  virtual void LoadCustomFormControlScript(
+      const std::string& script,
+      base::OnceCallback<void(mojom::CustomFormControlOperationResult)>
+          callback) = 0;
 
   // Returns whether a value of type `filled_type` can be filled into `field`
   // from a fill operation triggered on `trigger_origin`, according to the

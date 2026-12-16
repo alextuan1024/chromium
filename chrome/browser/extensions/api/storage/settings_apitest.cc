@@ -11,6 +11,7 @@
 #include "base/memory/ref_counted.h"
 #include "base/one_shot_event.h"
 #include "base/run_loop.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/values.h"
 #include "build/build_config.h"
@@ -41,6 +42,7 @@
 #include "extensions/browser/api/storage/storage_frontend.h"
 #include "extensions/browser/extension_system.h"
 #include "extensions/buildflags/buildflags.h"
+#include "extensions/common/extension_features.h"
 #include "extensions/common/features/feature_channel.h"
 #include "extensions/test/extension_test_message_listener.h"
 #include "extensions/test/result_catcher.h"
@@ -251,6 +253,21 @@ class ExtensionSettingsApiTest : public ExtensionApiTest {
   testing::NiceMock<policy::MockConfigurationPolicyProvider> policy_provider_;
 };
 
+// Tests `storage.get` end-to-end with and without
+// `kExtensionStorageGetOffThread`.
+class ExtensionSettingsGetOffThreadApiTest
+    : public ExtensionSettingsApiTest,
+      public testing::WithParamInterface<bool> {
+ public:
+  ExtensionSettingsGetOffThreadApiTest() {
+    feature_list_.InitWithFeatureState(
+        extensions_features::kExtensionStorageGetOffThread, GetParam());
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
 IN_PROC_BROWSER_TEST_F(ExtensionSettingsApiTest,
                        SessionInUnsupportedExtension) {
   constexpr char kManifest[] =
@@ -282,7 +299,7 @@ IN_PROC_BROWSER_TEST_F(ExtensionSettingsApiTest,
   ASSERT_TRUE(catcher.GetNextResult()) << catcher.message();
 }
 
-IN_PROC_BROWSER_TEST_F(ExtensionSettingsApiTest, SimpleTest) {
+IN_PROC_BROWSER_TEST_P(ExtensionSettingsGetOffThreadApiTest, SimpleTest) {
   ASSERT_TRUE(RunExtensionTest("settings/simple_test")) << message_;
 }
 
@@ -688,7 +705,7 @@ IN_PROC_BROWSER_TEST_F(ExtensionSettingsManagedStorageApiTest,
 
 // TODO(crbug.com/40789870): This test should be rewritten. See the bug for more
 // details.
-IN_PROC_BROWSER_TEST_F(ExtensionSettingsManagedStorageApiTest, ManagedStorage) {
+IN_PROC_BROWSER_TEST_P(ExtensionSettingsGetOffThreadApiTest, ManagedStorage) {
   // Set policies for the test extension.
   base::DictValue policy =
       base::DictValue()
@@ -797,8 +814,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionSettingsApiTest, StorageAreaOnChanged) {
 // | ReadInvalidJSON             | Logical (JSON)  | get()   | Key deleted     |
 // | ReadInvalidJSONAfterRestart | Logical (JSON)  | Restart | Key deleted     |
 // | RepairUnopenableDatabase... | Structural      | get()   | Database wiped  |
-// | InvalidJsonClear            | Logical (JSON)  | clear() | Key deleted     |
-// | ClearOnRead                 | Physical        | clear() | Database locked |
+// | InvalidJsonClear            | Logical (JSON)  | clear() | Database wiped  |
+// | ClearOnRead                 | Physical        | clear() | Database wiped  |
 // | PhysicalBlockRot            | Physical        | get()   | Database locked |
 //
 using ExtensionCorruptLocalSettingsApiTest = ExtensionSettingsApiTest;
@@ -811,7 +828,7 @@ using ExtensionCorruptLocalSettingsApiTest = ExtensionSettingsApiTest;
 //
 // Expectation:
 // - The first read fails with an "Invalid JSON" error.
-// - A subsequent read succeeds because `SettingsStorageQuotaEnforcer`
+// - A subsequent read succeeds because `LeveldbValueStore`
 //   automatically deletes the corrupted key upon hitting the failure inline.
 IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, ReadInvalidJSON) {
   ExtensionTestMessageListener extension_background_loaded_listener(
@@ -1025,18 +1042,19 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest,
 
 #endif  // !BUILDFLAG(IS_ANDROID)
 
-// Tests that heavy sequential operations like `clear()` fail immediately when
-// faced with severely corrupted physical table wreckage.
+// Tests that `clear()` reports physical table corruption on its initial scan
+// while still destroying the corrupted database so subsequent operations
+// recover.
 //
 // Flow (Manual raw LevelDB creates valid structure, then destroys with .ldb
 // garbage):
 // 1. Extension attempts `chrome.storage.local.clear()`.
 //
 // Expectation:
-// - `clear()` triggers index traversals that encounter the wrecked table data.
-// - Operation fails with lockout instead of wiping destructively.
-// - Any subsequent `clear()` or `get()` calls also fail because LevelDB doesn't
-// attempt any repair in this case.
+// - `clear()` triggers index traversals that encounter the wrecked table data,
+//   surfaces the corruption error, and deletes the backing database.
+// - Subsequent `clear()` and `get()` calls succeed against a fresh empty
+//   database.
 IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, ClearOnRead) {
   ExtensionTestMessageListener extension_background_loaded_listener(
       "background_ready", ReplyBehavior::kWillReply);
@@ -1091,28 +1109,25 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, ClearOnRead) {
       ReplyBehavior::kWillReply);
   extension_background_loaded_listener.Reply("clear");
   // Verify that calling chrome.storage.local.clear() creates an iterator which
-  // hits the corrupted .ldb block and fails immediately.
+  // hits the corrupted .ldb block and reports the corruption error, while still
+  // deleting the database on disk.
   EXPECT_TRUE(clear_result_listener.WaitUntilSatisfied());
 
-  // Verify that a second attempt to clear the database also fails, proving that
-  // the first failed clear didn't repair or delete the database.
-  ExtensionTestMessageListener second_clear_listener(
-      "clear_error: Corruption: not an sstable (footer too short)",
-      ReplyBehavior::kWillReply);
+  // Verify that a second attempt to clear the database succeeds because the
+  // first clear deleted the corrupted database.
+  ExtensionTestMessageListener second_clear_listener("clear_success",
+                                                     ReplyBehavior::kWillReply);
   clear_result_listener.Reply("clear");
   EXPECT_TRUE(second_clear_listener.WaitUntilSatisfied());
 
-  // Verify that a get() for the corrupted key fails.
-  ExtensionTestMessageListener get_listener(
-      "get_test_key_error: Corruption: not an sstable (footer too short)",
-      ReplyBehavior::kWillReply);
+  // Verify that subsequent get() calls succeed with empty results.
+  ExtensionTestMessageListener get_listener("get_test_key_success: {}",
+                                            ReplyBehavior::kWillReply);
   second_clear_listener.Reply("get_test_key");
   EXPECT_TRUE(get_listener.WaitUntilSatisfied());
 
-  // Verify that getting a different, non-corrupted key also fails because the
-  // entire database is locked out.
   ExtensionTestMessageListener get_good_key_listener(
-      "get_good_key_error: Corruption: not an sstable (footer too short)");
+      "get_good_key_success: {}");
   get_listener.Reply("get_good_key");
   EXPECT_TRUE(get_good_key_listener.WaitUntilSatisfied());
 }
@@ -1125,10 +1140,11 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, ClearOnRead) {
 // 2. Extension attempts `chrome.storage.local.clear()`.
 //
 // Expectation:
-// - The quota enforcer reads the invalid JSON and deletes the key inline.
-// - Subsequence .clear() succeeds resolving normally.
-// - `onChanged` triggers fires with only the uncorrupted key data (not the
-// corrupted key that was deleted inline earlier).
+// - `LeveldbValueStore::Clear()` accumulates removal changes for valid keys in
+//   a single scan before wiping the store.
+// - `clear()` succeeds and resolves normally.
+// - `onChanged` fires with only the uncorrupted key data (not the corrupted
+//   key that was deleted inline).
 IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, InvalidJsonClear) {
   ExtensionTestMessageListener extension_background_loaded_listener(
       "background_ready", ReplyBehavior::kWillReply);
@@ -1164,9 +1180,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, InvalidJsonClear) {
   // the `chrome.storage.onChanged` event (for local namespace) is fired for the
   // uncorrupted key.
   ExtensionTestMessageListener clear_listener("clear_success");
-  // `test_key` (corrupted) is deleted inline during a quota read operation
-  // before `clear()` executes, so `onChanged()` only reports updates for
-  // `good_key`.
+  // `test_key` (corrupted) is deleted during `LeveldbValueStore::Clear()`, so
+  // `onChanged()` only reports updates for `good_key`.
   ExtensionTestMessageListener on_changed_listener(
       "on_changed_success: {\"good_key\":{\"oldValue\":\"good_value\"}}");
 
@@ -1178,8 +1193,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, InvalidJsonClear) {
   EXPECT_TRUE(on_changed_listener.WaitUntilSatisfied());
 }
 
-// Tests that localized physical bit rot (checksum mismatch) locks out the
-// entire database session from access or clears.
+// Tests localized physical bit rot (checksum mismatch) on reads and recovery
+// via `clear()`.
 //
 // Flow:
 // 1. Compress valid data to disk and inject single "GARBAGE" byte into .ldb
@@ -1191,9 +1206,9 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, InvalidJsonClear) {
 // 4. Extension attempts full database read (`get(null)`) and fails.
 //
 // Expectation:
-// - Incremental `clear()` or `get(good_key)` operations continue to fail after
-// encountering block checksum mismatch.
-// - Physical block failures constitute non-recoverable session fatalities.
+// - `clear()` surfaces the block checksum mismatch while deleting the backing
+//   database.
+// - Subsequent `get()` operations succeed against a fresh empty database.
 IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, PhysicalBlockRot) {
   ExtensionTestMessageListener extension_background_loaded_listener(
       "background_ready", ReplyBehavior::kWillReply);
@@ -1298,7 +1313,7 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, PhysicalBlockRot) {
             std::string::npos);
   EXPECT_EQ(full_database_get_response.find("_key'"), std::string::npos);
 
-  // Verify clear() fails with checksum mismatch.
+  // Verify clear() surfaces the checksum mismatch while deleting the database.
   ExtensionTestMessageListener clear_listener(ReplyBehavior::kWillReply);
   full_database_get_listener.Reply("clear");
   ASSERT_TRUE(clear_listener.WaitUntilSatisfied());
@@ -1306,24 +1321,118 @@ IN_PROC_BROWSER_TEST_F(ExtensionCorruptLocalSettingsApiTest, PhysicalBlockRot) {
   EXPECT_TRUE(base::StartsWith(clear_response, "clear_error:"));
   EXPECT_NE(clear_response.find("block checksum mismatch"), std::string::npos);
 
-  // Verify getting corrupted Key still fails with checksum mismatch.
+  // Verify subsequent get() calls succeed against the freshly recreated empty
+  // database.
   ExtensionTestMessageListener get_test_listener(ReplyBehavior::kWillReply);
   clear_listener.Reply("get_test_key");
   ASSERT_TRUE(get_test_listener.WaitUntilSatisfied());
-  std::string get_test_response = get_test_listener.message();
-  EXPECT_TRUE(base::StartsWith(get_test_response, "get_test_key_error:"));
-  EXPECT_NE(get_test_response.find("block checksum mismatch"),
-            std::string::npos);
+  EXPECT_EQ(get_test_listener.message(), "get_test_key_success: {}");
 
-  // Verify getting the uncorrupted key also fails.
   ExtensionTestMessageListener get_good_listener(ReplyBehavior::kWillReply);
   get_test_listener.Reply("get_good_key");
   ASSERT_TRUE(get_good_listener.WaitUntilSatisfied());
-  std::string get_good_response = get_good_listener.message();
-  EXPECT_TRUE(base::StartsWith(get_good_response, "get_good_key_error:"));
-  EXPECT_NE(get_good_response.find("block checksum mismatch"),
-            std::string::npos);
+  EXPECT_EQ(get_good_listener.message(), "get_good_key_success: {}");
   get_good_listener.Reply("");  // Release JS execution thread
 }
+
+IN_PROC_BROWSER_TEST_P(ExtensionSettingsGetOffThreadApiTest,
+                       StorageGetOffThread) {
+  constexpr char kManifest[] = R"({
+    "name": "Storage get off-thread test",
+    "manifest_version": 3,
+    "version": "1.0",
+    "background": {"service_worker": "sw.js"},
+    "permissions": ["storage", "unlimitedStorage"]
+  })";
+  constexpr char kServiceWorker[] = R"(
+    chrome.test.runTests([
+      async function largePayloadSharedMemory() {
+        const initial = {};
+        const pad = 'x'.repeat(512);
+        for (let i = 0; i < 200; ++i) {
+          initial[`item_${i}`] = {
+            index: i,
+            text: `${i}_${pad}`,
+            tags: ['a', 'b'],
+            nullable: null,
+          };
+        }
+        await chrome.storage.local.set(initial);
+
+        const all = await chrome.storage.local.get(null);
+        chrome.test.assertEq(200, Object.keys(all).length);
+        chrome.test.assertEq(initial.item_0, all.item_0);
+        chrome.test.assertEq(initial.item_199, all.item_199);
+
+        const subset = await chrome.storage.local.get(
+            ['item_0', 'item_199', 'missing']);
+        chrome.test.assertEq(
+            {item_0: initial.item_0, item_199: initial.item_199}, subset);
+        chrome.test.succeed();
+      },
+
+      async function defaultsAndArrayBufferFallback() {
+        const withDefaults = await chrome.storage.local.get({
+          item_0: 'overwritten_default',
+          missing_key: {nested: true},
+        });
+        chrome.test.assertEq(0, withDefaults.item_0.index);
+        chrome.test.assertEq({nested: true}, withDefaults.missing_key);
+
+        // A stored dictionary is merged into a default dictionary.
+        const withDictDefault = await chrome.storage.local.get({
+          item_0: {index: -1, extra: 'kept'},
+        });
+        chrome.test.assertEq(0, withDictDefault.item_0.index);
+        chrome.test.assertEq('kept', withDictDefault.item_0.extra);
+
+        const fallbackBuffer = new Uint8Array([1, 2, 3, 4]).buffer;
+        const withBinaryDefault = await chrome.storage.local.get({
+          item_0: new Uint8Array([9, 9]).buffer,
+          missing_binary: fallbackBuffer,
+        });
+        chrome.test.assertEq(0, withBinaryDefault.item_0.index);
+        chrome.test.assertTrue(
+            withBinaryDefault.missing_binary instanceof ArrayBuffer);
+        chrome.test.assertEq(
+            [1, 2, 3, 4],
+            Array.from(new Uint8Array(withBinaryDefault.missing_binary)));
+        chrome.test.succeed();
+      },
+
+      async function fifoOrdering() {
+        await chrome.storage.local.clear();
+        const pSet1 = chrome.storage.local.set({fifo: 'v1'});
+        const pGet1 = chrome.storage.local.get('fifo');
+        const pSet2 = chrome.storage.local.set({fifo: 'v2'});
+        const pGet2 = chrome.storage.local.get('fifo');
+        const pRem = chrome.storage.local.remove('fifo');
+        const pGet3 = chrome.storage.local.get({fifo: 'absent'});
+        const [, r1, , r2, , r3] =
+            await Promise.all([pSet1, pGet1, pSet2, pGet2, pRem, pGet3]);
+        chrome.test.assertEq({fifo: 'v1'}, r1);
+        chrome.test.assertEq({fifo: 'v2'}, r2);
+        chrome.test.assertEq({fifo: 'absent'}, r3);
+        chrome.test.succeed();
+      },
+    ]);
+  )";
+
+  TestExtensionDir test_dir;
+  test_dir.WriteManifest(kManifest);
+  test_dir.WriteFile(FILE_PATH_LITERAL("sw.js"), kServiceWorker);
+
+  ResultCatcher catcher;
+  const Extension* extension = LoadExtension(test_dir.UnpackedPath());
+  ASSERT_TRUE(extension);
+  ASSERT_TRUE(catcher.GetNextResult()) << catcher.message();
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         ExtensionSettingsGetOffThreadApiTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "OffThread" : "UIThread";
+                         });
 
 }  // namespace extensions

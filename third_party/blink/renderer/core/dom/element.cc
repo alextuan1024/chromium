@@ -34,6 +34,7 @@
 #include <ranges>
 #include <utility>
 
+#include "base/check_op.h"
 #include "base/feature_list.h"
 #include "base/no_destructor.h"
 #include "cc/input/snap_selection_strategy.h"
@@ -70,8 +71,10 @@
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_stringlegacynulltoemptystring_trustedhtml.h"
 #include "third_party/blink/renderer/core/accessibility/ax_context.h"
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+#include "third_party/blink/renderer/core/ad_tracker/ad_tracker.h"
 #include "third_party/blink/renderer/core/ad_tracker/display_ad_element_monitor.h"
 #include "third_party/blink/renderer/core/animation/animation.h"
+#include "third_party/blink/renderer/core/animation/color_property_functions.h"
 #include "third_party/blink/renderer/core/animation/css/css_animations.h"
 #include "third_party/blink/renderer/core/animation/document_animations.h"
 #include "third_party/blink/renderer/core/animation/document_timeline.h"
@@ -101,6 +104,7 @@
 #include "third_party/blink/renderer/core/css/parser/css_parser.h"
 #include "third_party/blink/renderer/core/css/parser/css_selector_parser.h"
 #include "third_party/blink/renderer/core/css/post_style_update_scope.h"
+#include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/css/property_set_css_style_declaration.h"
 #include "third_party/blink/renderer/core/css/resolver/css_to_style_map.h"
 #include "third_party/blink/renderer/core/css/resolver/selector_filter_parent_scope.h"
@@ -166,6 +170,7 @@
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_in_progress_scope.h"
 #include "third_party/blink/renderer/core/dom/space_split_string.h"
 #include "third_party/blink/renderer/core/dom/text.h"
 #include "third_party/blink/renderer/core/dom/user_action_element_traversal.h"
@@ -187,6 +192,7 @@
 #include "third_party/blink/renderer/core/events/interest_event.h"
 #include "third_party/blink/renderer/core/events/keyboard_event.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/execution_context/security_context.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
@@ -199,6 +205,7 @@
 #include "third_party/blink/renderer/core/geometry/dom_quad.h"
 #include "third_party/blink/renderer/core/geometry/dom_rect.h"
 #include "third_party/blink/renderer/core/geometry/dom_rect_list.h"
+#include "third_party/blink/renderer/core/highlight/highlight_pseudo_element.h"
 #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
 #include "third_party/blink/renderer/core/html/custom/custom_element.h"
 #include "third_party/blink/renderer/core/html/custom/custom_element_registry.h"
@@ -306,6 +313,7 @@
 #include "third_party/blink/renderer/platform/bindings/dom_data_store.h"
 #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/bindings/script_state.h"
 #include "third_party/blink/renderer/platform/bindings/v8_dom_activity_logger.h"
 #include "third_party/blink/renderer/platform/bindings/v8_dom_wrapper.h"
@@ -698,6 +706,31 @@ inline bool ShouldBlockInlineScriptAttributeSet(
     Element* target,
     const EventListener* listener,
     Element::AttributeModificationReason reason) {
+  // |listener| is null if the attribute was removed, or if script can't run in
+  // the element's ExecutionContext, e.g. because it has none. No handler is
+  // added then, so there's nothing to block.
+  if (!listener) {
+    return false;
+  }
+
+  // Script in a restricted isolated world can't add inline event handlers,
+  // which would run in the main world. Unlike the CSP check below, this applies
+  // whatever the reason for the modification and whether or not the document
+  // has a window, so that the script can't add one by cloning an element or by
+  // parsing markup into a document without a window and adopting or importing
+  // the result either. See WebIsolatedWorldInfo::is_restricted.
+  ExecutionContext* context = target->GetExecutionContext();
+  if (DOMWrapperWorld::IsInRestrictedIsolatedWorld(context->GetIsolate())) {
+    context->AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
+        mojom::blink::ConsoleMessageSource::kSecurity,
+        mojom::blink::ConsoleMessageLevel::kError,
+        StrCat({"Blocked adding an inline event handler to a <",
+                target->TagQName().ToString(),
+                "> element from a restricted isolated world. Use "
+                "addEventListener() instead."})));
+    return true;
+  }
+
   if (!RuntimeEnabledFeatures::CheckCSPOnInlineScriptAttributeSetEnabled()) {
     return false;
   }
@@ -717,7 +750,7 @@ inline bool ShouldBlockInlineScriptAttributeSet(
   // Check the CSP list of the element's node document, which is held by the
   // document's window.
   ContentSecurityPolicy* csp = window->GetContentSecurityPolicy();
-  return listener && modified_by_author && csp &&
+  return modified_by_author && csp &&
          !csp->AllowInline(ContentSecurityPolicy::InlineType::kScriptAttribute,
                            target, listener->ScriptBody(), String(),
                            window->Url().GetString(),
@@ -1066,32 +1099,22 @@ bool Element::IsFocusableStyle(UpdateBehavior update_behavior) const {
   // If a canvas represents embedded content, its descendants are not rendered.
   // But they are still allowed to be focusable as long as their style allows
   // focus, their canvas is rendered, and its style allows focus.
-  if (IsCanvasOrInCanvasSubtree()) {
-    const ComputedStyle* style = GetComputedStyle();
-    if (!style || !style->IsFocusable()) {
-      return false;
-    }
+  const ComputedStyle* style = GetComputedStyle();
+  if (!style || !style->IsInCanvasSubtree() || !style->IsFocusable()) {
+    return false;
+  }
 
-    const HTMLCanvasElement* canvas = nullptr;
-    for (const Element* element = this; element;) {
-      canvas = DynamicTo<HTMLCanvasElement>(element);
-      if (canvas) {
-        break;
-      }
-      if (const Element* parent = FlatTreeTraversal::ParentElement(*element)) {
-        element = parent;
-      } else if (element->isConnected()) {
-        element = element->GetDocument().LocalOwner();
-      } else {
-        break;
-      }
-    }
-    DCHECK(canvas);
-    if (LayoutObject* layout_object = canvas->GetLayoutObject()) {
-      return layout_object->IsCanvas() && layout_object->Style().IsFocusable();
+  for (const Element* element = this; element;
+       element = FlatTreeTraversal::ParentElement(*element)) {
+    if (const auto* canvas = DynamicTo<HTMLCanvasElement>(element)) {
+      LayoutObject* layout_object = canvas->GetLayoutObject();
+      return layout_object && layout_object->IsCanvas() &&
+             layout_object->Style().IsFocusable();
     }
   }
 
+  // No enclosing <canvas> in this document: IsInCanvasSubtree() was either
+  // inherited from a rendered ancestor frame or left stale without an update.
   return false;
 }
 
@@ -1335,6 +1358,15 @@ Element& Element::CloneWithoutChildren(NodeCloningData& data,
   clone.CloneAttributesFrom(*this);
   clone.CloneNonAttributePropertiesFrom(*this, data);
   return clone;
+}
+
+void Element::CloneNonAttributePropertiesFrom(const Element& source,
+                                              NodeCloningData&) {
+  // The CSS password latch is sticky and applies to any element, so a clone
+  // must stay tracked even though the style that set it is not copied.
+  if (source.HasBeenHeuristicCustomPasswordCSS()) {
+    SetHasBeenHeuristicCustomPasswordCSS();
+  }
 }
 
 Element& Element::CloneWithoutAttributesAndChildren(
@@ -1967,6 +1999,8 @@ bool Element::IsDialogInTopLayer() {
 // E.g. if there is `<button popovertarget=foo>` pointing to popover foo, but
 // foo was opened with `foo.showPopover()` (no invoker specified), then this
 // function will return nullptr.
+// With PopoverInvokerDocumentConfinement enabled, both elements must be
+// connected and in the same document; otherwise this returns nullptr.
 HTMLElement* Element::GetOpenPopoverTarget() const {
   if (!IsInTreeScope()) {
     return nullptr;
@@ -1980,6 +2014,11 @@ HTMLElement* Element::GetOpenPopoverTarget() const {
     return nullptr;
   }
   CHECK_EQ(popover->GetPopoverData()->invoker(), this);
+  if ((!isConnected() || !popover->isConnected() ||
+       &popover->GetDocument() != &GetDocument()) &&
+      RuntimeEnabledFeatures::PopoverInvokerDocumentConfinementEnabled()) {
+    return nullptr;
+  }
   if (FlatTreeTraversal::Contains(*popover, *this)) {
     // See crbug.com/542274292: if the popover contains its own invoker,
     // returning the popover will lead to loops.
@@ -2291,6 +2330,21 @@ ElementAnimations& Element::EnsureElementAnimations() {
   return EnsureRareData().EnsureElementAnimations().RefreshNodeAndUnwrap(*this);
 }
 
+void Element::SetPseudoElement(PseudoId pseudo_id,
+                               PseudoElement* pseudo_element,
+                               const AtomicString& pseudo_argument) {
+  CHECK(!pseudo_element || pseudo_element->parentElement() == this);
+  if (!pseudo_element && !RareData()) {
+    return;
+  }
+  EnsureRareData()
+      .SetPseudoElement(pseudo_id, pseudo_element, pseudo_argument)
+      .RefreshNode(*this);
+  if (pseudo_element) {
+    pseudo_element->InsertedInto(*this);
+  }
+}
+
 bool Element::HasAnimations() const {
   if (NodeRareData* data = RareData()) {
     const ElementAnimations* element_animations = data->GetElementAnimations();
@@ -2514,7 +2568,7 @@ int Element::OffsetLeft() {
   GetDocument().UpdateStyleAndLayoutForNode(this,
                                             DocumentUpdateReason::kJavaScript);
   if (const auto* layout_object = GetLayoutBoxModelObject()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                layout_object->OffsetPoint(OffsetParent()).left,
                layout_object->Style())
         .Round();
@@ -2526,7 +2580,7 @@ int Element::OffsetTop() {
   GetDocument().UpdateStyleAndLayoutForNode(this,
                                             DocumentUpdateReason::kJavaScript);
   if (const auto* layout_object = GetLayoutBoxModelObject()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                layout_object->OffsetPoint(OffsetParent()).top,
                layout_object->Style())
         .Round();
@@ -2538,8 +2592,8 @@ int Element::OffsetWidth() {
   GetDocument().UpdateStyleAndLayoutForNode(this,
                                             DocumentUpdateReason::kJavaScript);
   if (const auto* layout_object = GetLayoutBoxModelObject()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(layout_object->OffsetWidth(),
-                                                   layout_object->Style())
+    return absolute_zoom::AdjustLayoutUnit(layout_object->OffsetWidth(),
+                                           layout_object->Style())
         .Round();
   }
   return 0;
@@ -2549,8 +2603,8 @@ int Element::OffsetHeight() {
   GetDocument().UpdateStyleAndLayoutForNode(this,
                                             DocumentUpdateReason::kJavaScript);
   if (const auto* layout_object = GetLayoutBoxModelObject()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
-               layout_object->OffsetHeight(), layout_object->Style())
+    return absolute_zoom::AdjustLayoutUnit(layout_object->OffsetHeight(),
+                                           layout_object->Style())
         .Round();
   }
   return 0;
@@ -2602,7 +2656,7 @@ PhysicalRect Element::PhysicalClientRect(const LayoutBox& box) {
 
 int Element::ClientLeftNoLayout() const {
   if (const auto* layout_object = GetLayoutBox()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                PhysicalClientRect(*layout_object).offset.left,
                layout_object->Style())
         .Round();
@@ -2612,7 +2666,7 @@ int Element::ClientLeftNoLayout() const {
 
 int Element::ClientTopNoLayout() const {
   if (const auto* layout_object = GetLayoutBox()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                PhysicalClientRect(*layout_object).offset.top,
                layout_object->Style())
         .Round();
@@ -2696,8 +2750,10 @@ int Element::clientWidth() {
   if (IsViewportScrollElement()) {
     auto* layout_view = GetDocument().GetLayoutView();
     if (layout_view) {
-      // TODO(crbug.com/740879): Use per-page overlay scrollbar settings.
-      if (!ScrollbarThemeSettings::OverlayScrollbarsEnabled() ||
+      if (!GetDocument()
+               .GetPage()
+               ->GetScrollbarTheme()
+               .UsesOverlayScrollbars() ||
           !GetDocument().GetFrame()->IsLocalRoot()) {
         GetDocument().UpdateStyleAndLayoutForNode(
             this, DocumentUpdateReason::kJavaScript);
@@ -2706,12 +2762,12 @@ int Element::clientWidth() {
         // OverflowClipRect() may return infinite along a particular axis if
         // |layout_view| is not a scroll-container.
         DCHECK(layout_view->IsScrollContainer());
-        return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+        return absolute_zoom::AdjustLayoutUnit(
                    layout_view->OverflowClipRect().Width(),
                    layout_view->Style())
             .Round();
       }
-      return AdjustForAbsoluteZoom::AdjustInt(
+      return absolute_zoom::AdjustInt(
           layout_view->GetLayoutSize(kExcludeScrollbars).width(),
           layout_view->Style());
     }
@@ -2722,7 +2778,7 @@ int Element::clientWidth() {
   if (const auto* box = GetLayoutBox()) {
     // We don't have a table-wrapper box which is what clientWidth should be
     // using, just use the border-box size.
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                box->IsTable() ? box->StitchedSize().width
                               : PhysicalClientRect(*box).Width(),
                box->Style())
@@ -2739,8 +2795,10 @@ int Element::clientHeight() {
   if (IsViewportScrollElement()) {
     auto* layout_view = GetDocument().GetLayoutView();
     if (layout_view) {
-      // TODO(crbug.com/740879): Use per-page overlay scrollbar settings.
-      if (!ScrollbarThemeSettings::OverlayScrollbarsEnabled() ||
+      if (!GetDocument()
+               .GetPage()
+               ->GetScrollbarTheme()
+               .UsesOverlayScrollbars() ||
           !GetDocument().GetFrame()->IsLocalRoot()) {
         GetDocument().UpdateStyleAndLayoutForNode(
             this, DocumentUpdateReason::kJavaScript);
@@ -2749,12 +2807,12 @@ int Element::clientHeight() {
         // OverflowClipRect() may return infinite along a particular axis if
         // |layout_view| is not a scroll-container.
         DCHECK(layout_view->IsScrollContainer());
-        return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+        return absolute_zoom::AdjustLayoutUnit(
                    layout_view->OverflowClipRect().Height(),
                    layout_view->Style())
             .Round();
       }
-      return AdjustForAbsoluteZoom::AdjustInt(
+      return absolute_zoom::AdjustInt(
           layout_view->GetLayoutSize(kExcludeScrollbars).height(),
           layout_view->Style());
     }
@@ -2766,7 +2824,7 @@ int Element::clientHeight() {
   if (const auto* box = GetLayoutBox()) {
     // We don't have a table-wrapper box which is what clientHeight should be
     // using, just use the border-box size.
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(
+    return absolute_zoom::AdjustLayoutUnit(
                box->IsTable() ? box->StitchedSize().height
                               : PhysicalClientRect(*box).Height(),
                box->Style())
@@ -2818,7 +2876,7 @@ double Element::scrollLeft() {
               kElementWithLeftwardOrUpwardOverflowDirection_ScrollLeftOrTop);
     }
 
-    return AdjustForAbsoluteZoom::AdjustScroll(
+    return absolute_zoom::AdjustScroll(
         scrollable_area->GetWebExposedScrollOffset().x(), *GetLayoutBox());
   }
 
@@ -2858,7 +2916,7 @@ double Element::scrollTop() {
               kElementWithLeftwardOrUpwardOverflowDirection_ScrollLeftOrTop);
     }
 
-    return AdjustForAbsoluteZoom::AdjustScroll(
+    return absolute_zoom::AdjustScroll(
         scrollable_area->GetWebExposedScrollOffset().y(), *GetLayoutBox());
   }
 
@@ -2990,7 +3048,7 @@ int Element::scrollWidth() {
 
   if (GetDocument().ScrollingElementNoLayout() == this) {
     if (GetDocument().View()) {
-      return AdjustForAbsoluteZoom::AdjustInt(
+      return absolute_zoom::AdjustInt(
           GetDocument().View()->LayoutViewport()->ContentsSize().width(),
           GetDocument().GetFrame()->LayoutZoomFactor());
     }
@@ -2998,8 +3056,7 @@ int Element::scrollWidth() {
   }
 
   if (LayoutBox* box = GetLayoutBox()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(box->ScrollWidth(), *box)
-        .Round();
+    return absolute_zoom::AdjustLayoutUnit(box->ScrollWidth(), *box).Round();
   }
   return 0;
 }
@@ -3014,7 +3071,7 @@ int Element::scrollHeight() {
 
   if (GetDocument().ScrollingElementNoLayout() == this) {
     if (GetDocument().View()) {
-      return AdjustForAbsoluteZoom::AdjustInt(
+      return absolute_zoom::AdjustInt(
           GetDocument().View()->LayoutViewport()->ContentsSize().height(),
           GetDocument().GetFrame()->LayoutZoomFactor());
     }
@@ -3022,8 +3079,7 @@ int Element::scrollHeight() {
   }
 
   if (LayoutBox* box = GetLayoutBox()) {
-    return AdjustForAbsoluteZoom::AdjustLayoutUnit(box->ScrollHeight(), *box)
-        .Round();
+    return absolute_zoom::AdjustLayoutUnit(box->ScrollHeight(), *box).Round();
   }
   return 0;
 }
@@ -3862,17 +3918,6 @@ AtomicString Element::TrustedTypesCheckForAttribute(
                               std::get<2>(data), exception_state);
 }
 
-void Element::ProcessElementRenderBlocking(const AtomicString& id_or_name) {
-  if (!GetDocument().HasPendingExpectLinkElements() || !isConnected() ||
-      !IsFinishedParsingChildren() || id_or_name.IsNull() ||
-      id_or_name.empty()) {
-    return;
-  }
-  DCHECK(GetDocument().GetRenderBlockingResourceManager());
-  GetDocument().GetRenderBlockingResourceManager()->RemovePendingParsingElement(
-      id_or_name, this);
-}
-
 DISABLE_CFI_PERF
 void Element::AttributeChanged(const AttributeModificationParams& params) {
   ParseAttribute(params);
@@ -3892,17 +3937,6 @@ void Element::AttributeChanged(const AttributeModificationParams& params) {
         GetDocument().MarkOverscrollCommandTargetsDirty();
       }
     }
-
-    ProcessElementRenderBlocking(new_id);
-
-    if (GetDocument().HasPendingExpectLinkElements() &&
-        IsFinishedParsingChildren()) {
-      DCHECK(GetDocument().GetRenderBlockingResourceManager());
-      GetDocument()
-          .GetRenderBlockingResourceManager()
-          ->RemovePendingParsingElement(GetIdAttribute(), this);
-    }
-
   } else if (name == html_names::kClassAttr) {
     if (params.old_value == params.new_value &&
         params.reason != AttributeModificationReason::kByMoveToNewDocument &&
@@ -4001,7 +4035,7 @@ void Element::AttributeChanged(const AttributeModificationParams& params) {
         layout_object->SetNeedsPaintPropertyUpdate();
         layout_object->SetSubtreeShouldDoFullPaintInvalidation();
       }
-      if (params.new_value.IsNull() && IsInCanvasSubtree()) {
+      if (params.new_value.IsNull()) {
         RequestCanvasPaintOnDrawableRemoved();
       }
     }
@@ -4357,31 +4391,11 @@ Node::InsertionNotificationRequest Element::InsertedInto(
   ContainerNode::InsertedInto(insertion_point);
   UpdateSubtreeBloomFilterAfterInsert();
 
+  const bool is_in_atomic_move_subtree = IsInAtomicMoveSubtree();
   DCHECK(!RareData() || !RareData()->HasPseudoElements() ||
-         GetDocument().StatePreservingAtomicMoveInProgress());
+         is_in_atomic_move_subtree);
 
   RecomputeDirectionFromParent();
-
-  auto* parent = ParentOrShadowHostElement();
-  if (!IsPseudoElement() && IsChildOfShadowHost()) {
-    if (auto* slot = AssignedSlotWithoutRecalc();
-        slot && slot->OwnerShadowHost() == parent &&
-        slot->IsInCanvasSubtree()) {
-      SetIsInCanvasSubtree(true);
-    }
-  } else if (parent && parent->IsCanvasOrInCanvasSubtree()) {
-    const auto* slot = ToHTMLSlotElementIfSupportsAssignmentOrNull(*parent);
-    const bool is_inactive_fallback_content =
-        slot && !slot->AssignedNodesNoRecalc().empty();
-    if (IsPseudoElement() || !is_inactive_fallback_content) {
-      SetIsInCanvasSubtree(true);
-    }
-  } else if (!parent && insertion_point.IsDocumentNode()) {
-    auto* owner = GetDocument().LocalOwner();
-    if (owner && owner->IsCanvasOrInCanvasSubtree()) {
-      SetIsInCanvasSubtree(true);
-    }
-  }
 
   if (!insertion_point.IsInTreeScope()) {
     return kInsertionDone;
@@ -4401,7 +4415,8 @@ Node::InsertionNotificationRequest Element::InsertedInto(
         }
       }
 
-      if (auto* context = rare_data->GetDisplayLockContext()) {
+      if (auto* context = rare_data->GetDisplayLockContext();
+          context && !is_in_atomic_move_subtree) {
         context->ElementConnected();
       }
 
@@ -4410,15 +4425,13 @@ Node::InsertionNotificationRequest Element::InsertedInto(
         ad_monitor->EnsureStarted();
       }
     }
-
-    ProcessElementRenderBlocking(GetIdAttribute());
   }
 
   if (isConnected()) {
     EnqueueAutofocus(*this);
 
     if (GetCustomElementState() == CustomElementState::kCustom) {
-      if (GetDocument().StatePreservingAtomicMoveInProgress()) {
+      if (is_in_atomic_move_subtree) {
         CustomElement::EnqueueConnectedMoveCallback(*this);
       } else {
         CustomElement::EnqueueConnectedCallback(*this);
@@ -4468,8 +4481,7 @@ Node::InsertionNotificationRequest Element::InsertedInto(
     edit_context->SetExecutionContext(context);
   }
 
-  if (GetDocument().StatePreservingAtomicMoveInProgress() &&
-      Fullscreen::IsFullscreenElement(*this)) {
+  if (is_in_atomic_move_subtree && Fullscreen::IsFullscreenElement(*this)) {
     // We don't actually need to cross frame boundaries, but we do need to mark
     // all our ancestors as containing a full screen element.
     SetContainsFullScreenElementOnAncestorsCrossingFrameBoundaries(true);
@@ -4528,7 +4540,7 @@ void UpdateSubframeThrottlingAfterMove(Node& root) {
 }  // namespace
 
 void Element::MovedFrom(ContainerNode& old_parent) {
-  Node::MovedFrom(old_parent);
+  ContainerNode::MovedFrom(old_parent);
 
   DCHECK(!GetDocument().StatePreservingAtomicMoveInProgress());
 
@@ -4562,140 +4574,6 @@ void Element::UpdateFocusWithinAfterMove(Element* old_focus_within_parent) {
   }
 }
 
-#if DCHECK_IS_ON()
-void Element::VerifySubtreeIsInCanvas(bool value) {
-  DCHECK(IsInCanvasSubtree() == value);
-  if (IsA<HTMLCanvasElement>(this)) {
-    DCHECK(IsCanvasOrInCanvasSubtree());
-    // When the verifier starts with an element outside the tree that should
-    // have value false, but then reaches a canvas within the subtree (e.g.
-    // in an iframe or nested), we should set the expected value back to true.
-    value = true;
-  }
-  // Traverse flat-tree children:
-  // 1. If this element is a shadow host, traverse its shadow root (slotted
-  //    light DOM children will be reached via <slot>).
-  // 2. If this element is a slot with assigned nodes, traverse its assigned
-  //    nodes (skipping inactive fallback content).
-  // 3. Otherwise, traverse DOM children (for a slot with no assigned nodes,
-  //    this visits active fallback content).
-  if (ShadowRoot* shadow_root = GetShadowRoot()) {
-    for (Element& child : ElementTraversal::ChildrenOf(*shadow_root)) {
-      child.VerifySubtreeIsInCanvas(value);
-    }
-  } else if (auto* slot = ToHTMLSlotElementIfSupportsAssignmentOrNull(*this);
-             slot && !slot->AssignedNodesNoRecalc().empty()) {
-    for (Node* node : slot->AssignedNodesNoRecalc()) {
-      if (auto* child = DynamicTo<Element>(node);
-          child && child->AssignedSlotWithoutRecalc() == slot) {
-        child->VerifySubtreeIsInCanvas(value);
-      }
-    }
-  } else {
-    for (Element& child : ElementTraversal::ChildrenOf(*this)) {
-      child.VerifySubtreeIsInCanvas(value);
-    }
-  }
-  if (const auto* frame_owner = DynamicTo<HTMLFrameOwnerElement>(this)) {
-    if (Document* inner_document = frame_owner->contentDocument()) {
-      if (Element* root = inner_document->documentElement()) {
-        root->VerifySubtreeIsInCanvas(value);
-      }
-    }
-  }
-  if (const NodeRareData* rare_data = RareData()) {
-    for (PseudoElement* pseudo_element : rare_data->GetPseudoElements()) {
-      pseudo_element->VerifySubtreeIsInCanvas(value);
-    }
-  }
-}
-#endif
-
-void Element::SetIsInCanvasSubtree(
-    bool value,
-    CanvasSubtreePropagation propagation_behavior) {
-  if (propagation_behavior == CanvasSubtreePropagation::kOnlyIfChanged &&
-      value == IsInCanvasSubtree()) {
-#if DCHECK_IS_ON()
-    if (!GetDocument().IsSlotAssignmentRecalcForbidden()) {
-      VerifySubtreeIsInCanvas(value);
-    }
-#endif
-    return;
-  }
-
-  SetElementFlag(ElementFlags::kIsInCanvasSubtree, value);
-  // Note that this call leads to HTMLFrameOwnerElement updating iframes.
-  DidChangeIsInCanvasSubtree(propagation_behavior);
-  if (!value && IsA<HTMLCanvasElement>(*this)) {
-    // Nested canvas element must reset the value to true.
-    value = true;
-  }
-
-  // Traverse flat-tree children:
-  // 1. If this element is a shadow host, traverse its shadow root (slotted
-  //    light DOM children will be reached via <slot>).
-  // 2. If this element is a slot with assigned nodes, traverse its assigned
-  //    nodes (skipping inactive fallback content).
-  // 3. Otherwise, traverse DOM children (for a slot with no assigned nodes,
-  //    this visits active fallback content).
-  if (ShadowRoot* shadow_root = GetShadowRoot()) {
-    for (Element& child : ElementTraversal::ChildrenOf(*shadow_root)) {
-      child.SetIsInCanvasSubtree(value, propagation_behavior);
-    }
-  } else if (auto* slot = ToHTMLSlotElementIfSupportsAssignmentOrNull(*this)) {
-    const HeapVector<Member<Node>> assigned_nodes =
-        slot->AssignedNodesNoRecalc();
-    for (Node* node : assigned_nodes) {
-      if (auto* child = DynamicTo<Element>(node);
-          child && child->AssignedSlotWithoutRecalc() == slot) {
-        child->SetIsInCanvasSubtree(value, propagation_behavior);
-      }
-    }
-    // Fallback content
-    for (Element& child : ElementTraversal::ChildrenOf(*this)) {
-      child.SetIsInCanvasSubtree(value && slot->AssignedNodesNoRecalc().empty(),
-                                 propagation_behavior);
-    }
-  } else {
-    for (Element& child : ElementTraversal::ChildrenOf(*this)) {
-      child.SetIsInCanvasSubtree(value, propagation_behavior);
-    }
-  }
-  if (const NodeRareData* rare_data = RareData()) {
-    for (PseudoElement* pseudo_element : rare_data->GetPseudoElements()) {
-      pseudo_element->SetIsInCanvasSubtree(value, propagation_behavior);
-    }
-  }
-}
-
-bool Element::IsCanvasOrInCanvasSubtree() const {
-  if (IsInCanvasSubtree()) {
-    return true;
-  }
-  if (IsA<HTMLCanvasElement>(*this)) {
-    return true;
-  }
-  return false;
-}
-
-void Element::DidChangeIsInCanvasSubtree(CanvasSubtreePropagation) {
-  if (IsLink() && GetComputedStyle()) {
-    SetNeedsStyleRecalc(kLocalStyleChange,
-                        StyleChangeReasonForTracing::Create(
-                            style_change_reason::kFlatTreeChange));
-  }
-  if (auto* layout_object = GetLayoutObject()) {
-    layout_object->SetNeedsPaintPropertyUpdate();
-    layout_object->SetSubtreeShouldDoFullPaintInvalidation();
-    if (layout_object->HasLayer()) {
-      PaintLayer* layer = To<LayoutBoxModelObject>(layout_object)->Layer();
-      layer->SetFilterOnEffectNodeDirty();
-      layer->SetBackdropFilterOnEffectNodeDirty();
-    }
-  }
-}
-
 const gfx::Transform* Element::GetCanvasTransform() const {
   if (const NodeRareData* data = RareData()) {
     return data->GetCanvasTransform();
@@ -4704,7 +4582,14 @@ const gfx::Transform* Element::GetCanvasTransform() const {
 }
 
 const gfx::Transform* Element::GetUsedCanvasTransform() const {
-  return CanvasForDrawing() ? GetCanvasTransform() : nullptr;
+  const gfx::Transform* transform = GetCanvasTransform();
+  if (!transform) {
+    return nullptr;
+  }
+  const LayoutObject* layout_object = GetLayoutObject();
+  return layout_object && layout_object->CanvasForDrawingLayoutObject()
+             ? transform
+             : nullptr;
 }
 
 void Element::SetCanvasTransform(const gfx::Transform& transform) {
@@ -4734,7 +4619,16 @@ FloatClipRect Element::GetCanvasClip() const {
 }
 
 FloatClipRect Element::GetUsedCanvasClip() const {
-  return CanvasForDrawing() ? GetCanvasClip() : FloatClipRect();
+  // Fast-path when no clip is set to avoid walking ancestors in
+  // `CanvasForDrawingLayoutObject()`.
+  FloatClipRect clip = GetCanvasClip();
+  if (clip.IsInfinite()) {
+    return clip;
+  }
+  const LayoutObject* layout_object = GetLayoutObject();
+  return layout_object && layout_object->CanvasForDrawingLayoutObject()
+             ? clip
+             : FloatClipRect();
 }
 
 void Element::SetCanvasClip(const FloatClipRect& clip) {
@@ -4761,7 +4655,9 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
     parent->UpdateSubtreeBloomFilterAfterChildRemoval();
   }
 
-  if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+  Document& document = GetDocument();
+  const bool is_in_atomic_move_subtree = IsInAtomicMoveSubtree();
+  if (!is_in_atomic_move_subtree) {
     SetComputedStyle(nullptr);
   }
 
@@ -4774,7 +4670,6 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
               false);
     }
   }
-  Document& document = GetDocument();
   Page* page = document.GetPage();
   if (page) {
     page->GetPointerLockController().ElementRemoved(this);
@@ -4787,7 +4682,10 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
     local_frame_view->NotifyElementWithRememberedSizeDisconnected(this);
   }
 
-  SetSavedLayerScrollOffset(ScrollOffset());
+  if (!is_in_atomic_move_subtree ||
+      !RuntimeEnabledFeatures::MoveBeforeEagerDetachLayoutTreeEnabled()) {
+    SetSavedLayerScrollOffset(ScrollOffset());
+  }
 
   const AtomicString id_value = GetIdAttribute();
   if (insertion_point.IsInTreeScope() && GetTreeScope() == document) {
@@ -4834,7 +4732,7 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
 
   if (was_in_document &&
       GetCustomElementState() == CustomElementState::kCustom &&
-      !GetDocument().StatePreservingAtomicMoveInProgress()) {
+      !is_in_atomic_move_subtree) {
     CustomElement::EnqueueDisconnectedCallback(*this);
   }
 
@@ -4842,31 +4740,28 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
 
   document.GetRootScrollerController().ElementRemoved(*this);
 
-  if (IsInTopLayer() && !document.StatePreservingAtomicMoveInProgress()) {
+  if (IsInTopLayer() && !is_in_atomic_move_subtree) {
     Fullscreen::ElementRemoved(*this);
     document.RemoveFromTopLayerImmediately(this);
   }
-
-  SetIsInCanvasSubtree(false);
 
   if (NodeRareData* data = RareData()) {
     data->ClearFocusgroupData();
     data->ClearRestyleFlags();
 
-    if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+    if (!is_in_atomic_move_subtree) {
       if (ElementAnimations* element_animations =
               data->GetElementAnimations()) {
         element_animations->CssAnimations().Cancel(document);
         element_animations->CssImageAnimations().Clear();
       }
+
+      if (auto* context = data->GetDisplayLockContext()) {
+        context->ElementDisconnected();
+      }
     }
 
-    if (auto* context = data->GetDisplayLockContext()) {
-      context->ElementDisconnected();
-    }
-
-    DCHECK(!data->HasPseudoElements() ||
-           GetDocument().StatePreservingAtomicMoveInProgress());
+    CHECK(!data->HasPseudoElements() || is_in_atomic_move_subtree);
   }
 
   // Make sure the element's custom element registry is explicitly set
@@ -4913,16 +4808,24 @@ void Element::RemovedFrom(ContainerNode& insertion_point) {
 
 void Element::AttachColumnPseudoElements(AttachContext& context) {
   if (const ColumnPseudoElementsVector* columns = GetColumnPseudoElements()) {
+    const auto* initial_data = columns->data();
+    const wtf_size_t initial_size = columns->size();
     for (ColumnPseudoElement* column : *columns) {
       column->AttachLayoutTree(context);
+      CHECK_EQ(columns->data(), initial_data);
+      CHECK_EQ(columns->size(), initial_size);
     }
   }
 }
 
-void Element::DetachColumnPseudoElements(bool performing_reattach) {
+void Element::DetachColumnPseudoElements(DetachReason reason) {
   if (const ColumnPseudoElementsVector* columns = GetColumnPseudoElements()) {
+    const auto* initial_data = columns->data();
+    const wtf_size_t initial_size = columns->size();
     for (ColumnPseudoElement* column : *columns) {
-      column->DetachLayoutTree(performing_reattach);
+      column->DetachLayoutTree(reason);
+      CHECK_EQ(columns->data(), initial_data);
+      CHECK_EQ(columns->size(), initial_size);
     }
   }
 }
@@ -4980,38 +4883,38 @@ void Element::AttachSucceedingPseudoElements(AttachContext& context) {
   }
 }
 
-void Element::DetachPrecedingPseudoElements(bool performing_reattach) {
+void Element::DetachPrecedingPseudoElements(DetachReason reason) {
   // Both the pseudo-elements and the overscroll area tracker live in rare data.
   if (!RareData()) {
     return;
   }
   if (HasPseudoElements()) {
-    DetachPseudoElement(kPseudoIdScrollMarker, performing_reattach);
-    DetachPseudoElement(kPseudoIdScrollMarkerGroupBefore, performing_reattach);
-    DetachPseudoElement(kPseudoIdMarker, performing_reattach);
-    DetachPseudoElement(kPseudoIdCheckMark, performing_reattach);
-    DetachPseudoElement(kPseudoIdBefore, performing_reattach);
+    DetachPseudoElement(kPseudoIdScrollMarker, reason);
+    DetachPseudoElement(kPseudoIdScrollMarkerGroupBefore, reason);
+    DetachPseudoElement(kPseudoIdMarker, reason);
+    DetachPseudoElement(kPseudoIdCheckMark, reason);
+    DetachPseudoElement(kPseudoIdBefore, reason);
   }
   // The overscroll area parents belong to other elements (see
   // AttachPrecedingPseudoElements()), so detach them regardless.
-  DetachOverscrollPseudoElements(performing_reattach);
+  DetachOverscrollPseudoElements(reason);
 }
 
-void Element::DetachSucceedingPseudoElements(bool performing_reattach) {
+void Element::DetachSucceedingPseudoElements(DetachReason reason) {
   if (!HasPseudoElements()) {
     return;
   }
-  DetachPseudoElement(kPseudoIdAfter, performing_reattach);
-  DetachPseudoElement(kPseudoIdExpandIcon, performing_reattach);
-  DetachPseudoElement(kPseudoIdPickerIcon, performing_reattach);
-  DetachPseudoElement(kPseudoIdInterestButton, performing_reattach);
-  DetachPseudoElement(kPseudoIdScrollButtonBlockStart, performing_reattach);
-  DetachPseudoElement(kPseudoIdScrollButtonInlineStart, performing_reattach);
-  DetachPseudoElement(kPseudoIdScrollButtonInlineEnd, performing_reattach);
-  DetachPseudoElement(kPseudoIdScrollButtonBlockEnd, performing_reattach);
-  DetachPseudoElement(kPseudoIdScrollMarkerGroupAfter, performing_reattach);
-  DetachPseudoElement(kPseudoIdBackdrop, performing_reattach);
-  DetachPseudoElement(kPseudoIdFirstLetter, performing_reattach);
+  DetachPseudoElement(kPseudoIdAfter, reason);
+  DetachPseudoElement(kPseudoIdExpandIcon, reason);
+  DetachPseudoElement(kPseudoIdPickerIcon, reason);
+  DetachPseudoElement(kPseudoIdInterestButton, reason);
+  DetachPseudoElement(kPseudoIdScrollButtonBlockStart, reason);
+  DetachPseudoElement(kPseudoIdScrollButtonInlineStart, reason);
+  DetachPseudoElement(kPseudoIdScrollButtonInlineEnd, reason);
+  DetachPseudoElement(kPseudoIdScrollButtonBlockEnd, reason);
+  DetachPseudoElement(kPseudoIdScrollMarkerGroupAfter, reason);
+  DetachPseudoElement(kPseudoIdBackdrop, reason);
+  DetachPseudoElement(kPseudoIdFirstLetter, reason);
 }
 
 void Element::AttachLayoutTree(AttachContext& context) {
@@ -5046,7 +4949,7 @@ void Element::AttachLayoutTree(AttachContext& context) {
         // elements to be position:absolute, as an attempt to create an
         // out-of-flow positioned box, that won't work if it's a BR element, for
         // instance.
-        DetachLayoutTree(/*performing_reattach=*/false);
+        DetachLayoutTree(DetachReason::kRemove);
       }
       return;
     }
@@ -5119,6 +5022,35 @@ void Element::AttachLayoutTree(AttachContext& context) {
     // NeedsReattachLayoutTree bit set.
     DCHECK(!ChildNeedsReattachLayoutTree());
 
+    if (skipped_container_descendants) {
+      // If style recalc was skipped for this size container's children,
+      // we don't attach the layout tree for its descendants. Notify that a
+      // reattach was blocked so descendants are marked for re-attachment when
+      // resuming style recalc.
+      //
+      // This may e.g. occur when we have nested size containers where:
+      //
+      // 1. The style recalc did not invalidate the outer container for layout
+      //    so that the style recalc would not be skipped for its descendants.
+      // 2. The inner container was marked for layout for the same style recalc
+      //    pass, causing its descendants to be skipped, but no ancestors were
+      //    mark for layout tree re-attachment so the stored child_change_ in
+      //    ContainerQueryData would not include and kReattach when resuming.
+      // 3. An ancestor box of the outer container changed size so that when the
+      //    outer container is laid out, its associated @container queries are
+      //    affected.
+      // 4. The interleaved style recalc for the outer container marks a
+      //    descendant for re-attachment due to display change resulting from a
+      //    @container evaluation change. This descendant is an ancestor of the
+      //    inner size container.
+      // 5. AttachLayoutTree() during layout tree rebuild for the interleaved
+      //    style update stops at the skipped inner size container, which is
+      //    right here.
+      // 6. Now, since the inner size container or any of its ancestors needed a
+      //    layout tree rebuild when it was skipped, we need to adjust the
+      //    ContainerQueryData::child_change_ to force re-attachment here.
+      GetContainerQueryData()->NotifyReattachLayoutTreeWasBlocked();
+    }
     if (skip_lock_descendants) {
       // If an element is locked we shouldn't attach the layout tree for its
       // descendants. We should notify that we blocked a reattach so that we
@@ -5179,16 +5111,29 @@ void Element::AttachLayoutTree(AttachContext& context) {
   }
 }
 
-void Element::DetachLayoutTree(bool performing_reattach) {
+void Element::DetachLayoutTree(DetachReason reason) {
+  const bool is_removing = reason == DetachReason::kRemove;
   // Pseudo-elements that may have child pseudo-elements (such as ::column) must
   // be cleared before clearing the rare data vector below.
   ClearColumnPseudoElements();
 
   if (NodeRareData* data = RareData()) {
-    if (!performing_reattach) {
+    if (is_removing) {
       DetachOverscroll();
       data->ClearPseudoElements();
-      data->ClearContainerQueryData();
+      // Re-fetch RareData() in case ClearPseudoElements() reallocated it.
+      data = RareData();
+      if (ContainerQueryData* cq_data = data->GetContainerQueryData()) {
+        if (cq_data->SkippedStyleRecalc()) {
+          // We may not revisit a skipped container style recalc if a
+          // content-visibility ancestor becomes locked during interleaved
+          // container recalc. SkipStyleRecalcForDisplayLock() will then call
+          // DetachLayoutTree() to make sure we have no skipped container style
+          // recalcs at the end of a lifecycle update.
+          GetDocument().GetStyleEngine().DecrementSkippedContainerRecalc();
+        }
+        data->ClearContainerQueryData();
+      }
       data->ClearOutOfFlowData();
       data->RemoveScrollMarkerGroupData();
     } else if (data->GetOutOfFlowData()) {
@@ -5198,7 +5143,7 @@ void Element::DetachLayoutTree(bool performing_reattach) {
     }
 
     if (ElementAnimations* element_animations = data->GetElementAnimations()) {
-      if (!performing_reattach) {
+      if (is_removing) {
         DocumentLifecycle::DetachScope will_detach(GetDocument().Lifecycle());
         element_animations->CssAnimations().Cancel(GetDocument());
         element_animations->CssImageAnimations().Clear();
@@ -5211,8 +5156,16 @@ void Element::DetachLayoutTree(bool performing_reattach) {
   }
 
   ContainerQueryListController::InvalidateSelectorCacheFor(*this);
-  DetachColumnPseudoElements(performing_reattach);
-  DetachPrecedingPseudoElements(performing_reattach);
+  DetachColumnPseudoElements(reason);
+  if (reason == DetachReason::kAtomicMove && HasPseudoElements()) {
+    DCHECK(RuntimeEnabledFeatures::MoveBeforeEagerDetachLayoutTreeEnabled());
+    // Detach `::first-letter` before preceding pseudo-elements and DOM children
+    // so destroying the remaining `LayoutTextFragment` does not call
+    // `FirstLetterPseudoElement::ClearRemainingTextLayoutObject()` and mark the
+    // originating element's old ancestors style-dirty mid-move.
+    DetachPseudoElement(kPseudoIdFirstLetter, reason);
+  }
+  DetachPrecedingPseudoElements(reason);
 
   auto* context = GetDisplayLockContext();
 
@@ -5225,27 +5178,27 @@ void Element::DetachLayoutTree(bool performing_reattach) {
   // https://crbug.com/967548
   // https://crbug.com/939769
   if (ChildNeedsReattachLayoutTree() || GetComputedStyle() ||
-      (!performing_reattach && IsUserActionElement())) {
+      (is_removing && IsUserActionElement())) {
     if (ShadowRoot* shadow_root = GetShadowRoot()) {
-      shadow_root->DetachLayoutTree(performing_reattach);
-      Node::DetachLayoutTree(performing_reattach);
+      shadow_root->DetachLayoutTree(reason);
+      Node::DetachLayoutTree(reason);
     } else {
-      ContainerNode::DetachLayoutTree(performing_reattach);
+      ContainerNode::DetachLayoutTree(reason);
     }
   } else {
-    Node::DetachLayoutTree(performing_reattach);
+    Node::DetachLayoutTree(reason);
   }
 
-  DetachSucceedingPseudoElements(performing_reattach);
-  DetachTransitionPseudoElements(performing_reattach);
+  DetachSucceedingPseudoElements(reason);
+  DetachTransitionPseudoElements(reason);
 
-  if (!performing_reattach) {
+  if (is_removing) {
     UpdateCallbackSelectors(GetComputedStyle(), nullptr);
     NotifyIfMatchedDocumentRulesSelectorsChanged(GetComputedStyle(), nullptr);
     SetComputedStyle(nullptr);
   }
 
-  if (!performing_reattach && IsUserActionElement()) {
+  if (is_removing && IsUserActionElement()) {
     if (IsHovered()) {
       GetDocument().HoveredElementDetached(*this);
     }
@@ -5256,25 +5209,36 @@ void Element::DetachLayoutTree(bool performing_reattach) {
   }
 
   if (context) {
-    context->DetachLayoutTree();
+    context->DetachLayoutTree(reason);
   }
 }
 
-void Element::DetachDescendantsNeedingReattachDuringSkip() {
+void Element::SkipStyleRecalcForDisplayLock() {
   for (Node* child = FlatTreeTraversal::FirstChild(*this); child;
        child = FlatTreeTraversal::NextSibling(*child)) {
-    // We only detach children that need reattachment. DetachLayoutTree()
-    // clears the ForceReattachLayoutTree flag (via ClearNeedsStyleRecalc()),
-    // so we must restore it here to ensure the node is reattached when the
-    // subtree is no longer skipped.
-    if (child->GetForceReattachLayoutTree()) {
+    Element* child_element = DynamicTo<Element>(child);
+    // Skipped container style recalc should not survive a lifecycle update.
+    // If we have skipped style recalc for a subtree which later becomes a
+    // descendant of a content-visibility:hidden during the same lifecycle
+    // update, we need to clear and detach the skipped subtree.
+    if (child->GetForceReattachLayoutTree() ||
+        (child_element && child_element->SkippedContainerStyleRecalc())) {
       child->DetachLayoutTree();
+      // DetachLayoutTree() clears the ComputedStyle and any dirty flags
+      // (via ClearNeedsStyleRecalc()), so we must mark it for recalc here to
+      // ensure the node is revisited when the subtree is no longer skipped.
+      // It also clears ContainerQueryData and decreases the skipped container
+      // recalc count.
       child->SetStyleChangeOnInsertion();
-      child->SetForceReattachLayoutTree();
-    } else if (child->ChildNeedsStyleRecalc()) {
-      if (auto* child_element = DynamicTo<Element>(child)) {
-        child_element->DetachDescendantsNeedingReattachDuringSkip();
-      }
+    } else if (child_element &&
+               (child_element->ChildNeedsStyleRecalc() ||
+                (GetDocument().GetStyleEngine().SkippedContainerRecalc() &&
+                 child_element->GetComputedStyle()))) {
+      // GetForceReattachLayoutTree() descendants always have
+      // ChildNeedsStyleRecalc(), while skipped container recalc elements are
+      // reachable if it is reachable via layout. For simplicity, we check that
+      // we have skipped recalcs and the child has a computed style.
+      child_element->SkipStyleRecalcForDisplayLock();
     }
   }
 }
@@ -5284,28 +5248,26 @@ void Element::ReattachLayoutTreeChildren(base::PassKey<StyleEngine>) {
   DCHECK(ChildNeedsReattachLayoutTree());
   DCHECK(GetLayoutObject());
 
-  constexpr bool performing_reattach = true;
-
-  DetachPrecedingPseudoElements(performing_reattach);
+  DetachPrecedingPseudoElements(DetachReason::kReattach);
 
   ShadowRoot* shadow_root = GetShadowRoot();
 
   if (shadow_root) {
-    shadow_root->DetachLayoutTree(performing_reattach);
+    shadow_root->DetachLayoutTree(DetachReason::kReattach);
   } else {
     // Can not use ContainerNode::DetachLayoutTree() because that would also
     // call Node::DetachLayoutTree for this element.
     for (Node* child = firstChild(); child; child = child->nextSibling()) {
-      child->DetachLayoutTree(performing_reattach);
+      child->DetachLayoutTree(DetachReason::kReattach);
     }
   }
 
-  DetachSucceedingPseudoElements(performing_reattach);
+  DetachSucceedingPseudoElements(DetachReason::kReattach);
 
   LayoutObject* layout_object = GetLayoutObject();
   AttachContext context;
   context.parent = layout_object;
-  context.performing_reattach = performing_reattach;
+  context.performing_reattach = true;
   context.use_previous_in_flow = true;
   context.next_sibling_valid = true;
 
@@ -5353,6 +5315,9 @@ const ComputedStyle* Element::StyleForLayoutObject(
     // animated property flipped back to the old style with no change as the
     // result.
     DCHECK(GetDocument().GetStyleEngine().InInterleavedStyleRecalc() ||
+           GetDocument()
+               .GetDisplayLockDocumentState()
+               .InContainmentValidationRetry() ||
            PostStyleUpdateScope::InPendingPseudoUpdate() ||
            (GetDocument().View() && GetDocument().View()->IsBeingAutoSized()) ||
            element_animations->CssAnimations().PendingUpdate().IsEmpty());
@@ -5398,10 +5363,16 @@ const ComputedStyle* Element::StyleForLayoutObject(
     if (!context) {
       context = &EnsureDisplayLockContext();
     }
-    context->SetRequestedState(style->ContentVisibility());
-    context->SetHasScrollerWithScrollMarkerGroup(
-        style_recalc_context
-            .has_scroller_ancestor_with_scroll_marker_group_property);
+    context->UpdateStateForStyle(*style);
+    // Do not toggle scroll-marker-group lock state on the out-of-flow root
+    // itself during interleaved OOF fallback evaluation (consistent with
+    // skipping TakeBlockedStyleRecalcChange() in RecalcOwnStyle()). Descendants
+    // still update so winning fallbacks apply.
+    if (!style_recalc_context.anchor_evaluator) {
+      context->SetHasScrollerWithScrollMarkerGroup(
+          style_recalc_context
+              .has_scroller_ancestor_with_scroll_marker_group_property);
+    }
     style = context->AdjustElementStyle(style);
   }
 
@@ -5503,6 +5474,7 @@ bool Element::SkipStyleRecalcForContainer(
       .SkipStyleRecalc(child_change.ForceMarkReattachLayoutTree());
 
   GetDocument().GetStyleEngine().IncrementSkippedContainerRecalc();
+  DisplayLockUtilities::NotifyStyleWasSkippedForContainer(*this);
 
   if (HasCustomStyleCallbacks()) {
     DidRecalcStyle(child_change);
@@ -5510,8 +5482,9 @@ bool Element::SkipStyleRecalcForContainer(
 
   // This needs to be cleared to satisfy the DCHECKed invariants in
   // Element::RebuildLayoutTree(). ChildNeedsStyleRecalc() is flipped back on
-  // before resuming the style recalc when the container is laid out. The stored
-  // child_change contains the correct flags to resume recalc of child nodes.
+  // when resuming the skipped style recalc in Element::RecalcStyle(). The
+  // stored child_change contains the correct flags to resume recalc of child
+  // nodes.
   ClearChildNeedsStyleRecalc();
   return true;
 }
@@ -5595,20 +5568,6 @@ void Element::RecalcStyle(const StyleRecalcChange change,
     evaluator->UpdateContainerValuesFromUnitChanges(child_change);
   }
 
-  // We're done with self style, notify the display lock.
-  child_change = display_lock_style_scope.DidUpdateSelfStyle(child_change);
-  if (!display_lock_style_scope.ShouldUpdateChildStyle()) {
-    display_lock_style_scope.NotifyChildStyleRecalcWasBlocked(child_change);
-    DetachDescendantsNeedingReattachDuringSkip();
-    if (HasCustomStyleCallbacks()) {
-      DidRecalcStyle(child_change);
-    }
-    return;
-  }
-
-  const StyleRecalcContext child_recalc_context =
-      StyleRecalcContext::FromParentContext(local_style_recalc_context, *this);
-
   if (ContainerQueryData* cq_data = GetContainerQueryData()) {
     // If we skipped the subtree during style recalc, retrieve the
     // StyleRecalcChange which was the current change for the skipped subtree
@@ -5617,8 +5576,27 @@ void Element::RecalcStyle(const StyleRecalcChange change,
       GetDocument().GetStyleEngine().DecrementSkippedContainerRecalc();
       child_change = cq_data->ClearAndReturnRecalcChangeForChildren().Combine(
           child_change);
+      // Mark ChildNeedsStyleRecalc() to make sure we traverse children even if
+      // the child_change itself does not say so. ChildNeedsStyleRecalc() was
+      // cleared when skipping.
+      SetChildNeedsStyleRecalc();
     }
   }
+
+  // We're done with self style, notify the display lock.
+  child_change = display_lock_style_scope.DidUpdateSelfStyle(child_change);
+
+  if (!display_lock_style_scope.ShouldUpdateChildStyle()) {
+    display_lock_style_scope.NotifyChildStyleRecalcWasBlocked(child_change);
+    SkipStyleRecalcForDisplayLock();
+    if (HasCustomStyleCallbacks()) {
+      DidRecalcStyle(child_change);
+    }
+    return;
+  }
+
+  const StyleRecalcContext child_recalc_context =
+      StyleRecalcContext::FromParentContext(local_style_recalc_context, *this);
 
   if (const ComputedStyle* style = GetComputedStyle()) {
     if (style->CanMatchSizeContainerQueries(*this)) {
@@ -5890,6 +5868,21 @@ const ComputedStyle* Element::PropagateInheritedProperties() {
   }
   ComputedStyleBuilder builder(*style);
   builder.PropagateIndependentInheritedProperties(*parent_style);
+  if (style->InForcedColorsMode() &&
+      style->ForcedColorAdjust() == EForcedColorAdjust::kAuto) {
+    const auto old_color =
+        ColorPropertyFunctions::GetUnvisitedColor(GetCSSPropertyColor(), *style)
+            .value();
+    const auto new_color = ColorPropertyFunctions::GetUnvisitedColor(
+                               GetCSSPropertyColor(), builder)
+                               .value();
+    if (old_color != new_color &&
+        (old_color.IsSystemColor() || new_color.IsSystemColor())) {
+      // Entering, leaving, or changing a system foreground can change the
+      // forced background, which requires rerunning style adjustment.
+      return nullptr;
+    }
+  }
   INCREMENT_STYLE_STATS_COUNTER(GetDocument().GetStyleEngine(),
                                 independent_inherited_styles_propagated, 1);
   return builder.TakeStyle();
@@ -6396,9 +6389,11 @@ StyleRecalcChange Element::RecalcOwnStyle(
     //
     // This means that during LayoutObject::SetStyle the parent may be null, but
     // typically we only need some additional nullptr checks to make this safe.
+    const ComputedStyle& old_layout_style = layout_object->Style();
     const bool needs_reinsert =
-        ComputedStyle::NeedsReinsertLayoutTree(*old_style, *layout_style);
+        ComputedStyle::NeedsReinsertLayoutTree(old_layout_style, *layout_style);
     if (needs_reinsert) {
+      CHECK_EQ(apply_changes, LayoutObject::ApplyStyleChanges::kYes);
       layout_object->Remove();
     }
     layout_object->SetStyle(*layout_style, apply_changes);
@@ -6406,7 +6401,7 @@ StyleRecalcChange Element::RecalcOwnStyle(
       LayoutTreeBuilderTraversal::ParentLayoutObject(*this)->AddChild(
           layout_object,
           LayoutTreeBuilderTraversal::NextSiblingLayoutObject(*this));
-      layout_object->UpdateAfterReinsert(*old_style);
+      layout_object->UpdateAfterReinsert(old_layout_style);
     }
   }
 
@@ -6564,8 +6559,12 @@ void Element::RebuildPseudoElementLayoutTree(
 void Element::RebuildColumnLayoutTrees(
     WhitespaceAttacher& whitespace_attacher) {
   if (const ColumnPseudoElementsVector* columns = GetColumnPseudoElements()) {
+    const auto* initial_data = columns->data();
+    const wtf_size_t initial_size = columns->size();
     for (ColumnPseudoElement* column : *columns) {
       RebuildLayoutTreeForChild(column, whitespace_attacher);
+      CHECK_EQ(columns->data(), initial_data);
+      CHECK_EQ(columns->size(), initial_size);
     }
   }
 }
@@ -6617,6 +6616,11 @@ void Element::RebuildOverscrollAreaLayoutTree(
     return;
   }
 
+  // Iterates DOMSortedElements() directly; callers must forbid slot assignment
+  // recalc and script execution so overscroll_members_ cannot be mutated across
+  // the loop.
+  DCHECK(SlotAssignmentRecalcForbiddenScope::IsForbidden());
+  DCHECK(ScriptForbiddenScope::IsScriptForbidden());
   for (Element* overscroll_area :
        overscroll_area_tracker->DOMSortedElements()) {
     PseudoElement* pseudo_element =
@@ -6636,6 +6640,8 @@ void Element::AttachOverscrollPseudoElements(AttachContext& context) {
     return;
   }
 
+  DCHECK(SlotAssignmentRecalcForbiddenScope::IsForbidden());
+  DCHECK(ScriptForbiddenScope::IsScriptForbidden());
   for (Element* overscroll_area :
        overscroll_area_tracker->DOMSortedElements()) {
     PseudoElement* pseudo_element =
@@ -6646,18 +6652,23 @@ void Element::AttachOverscrollPseudoElements(AttachContext& context) {
   }
 }
 
-void Element::DetachOverscrollPseudoElements(bool performing_reattach) {
+void Element::DetachOverscrollPseudoElements(DetachReason reason) {
   OverscrollAreaTracker* overscroll_area_tracker = GetOverscrollAreaTracker();
   if (!overscroll_area_tracker) {
     return;
   }
 
+  // DetachLayoutTree() can run outside style/layout or DOM removal (e.g.
+  // display-lock teardown) while slot assignment is dirty; forbid
+  // recalculation and script across DOMSortedElements() iteration.
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
+  ScriptForbiddenScope forbid_script;
   for (Element* overscroll_area :
        overscroll_area_tracker->DOMSortedElements()) {
     PseudoElement* pseudo_element =
         overscroll_area->GetPseudoElement(kPseudoIdOverscrollAreaParent);
     if (pseudo_element) {
-      pseudo_element->DetachLayoutTree(performing_reattach);
+      pseudo_element->DetachLayoutTree(reason);
     }
   }
 }
@@ -6685,12 +6696,12 @@ void Element::AttachTransitionPseudoElements(AttachContext& context) {
       *this, attach_pseudo, ViewTransitionUtils::Filter::kDirectChildren);
 }
 
-void Element::DetachTransitionPseudoElements(bool performing_reattach) {
+void Element::DetachTransitionPseudoElements(DetachReason reason) {
   if (!HasPseudoElements()) {
     return;
   }
   auto detach_pseudo = [&](PseudoElement* pseudo_element) {
-    pseudo_element->DetachLayoutTree(performing_reattach);
+    pseudo_element->DetachLayoutTree(reason);
   };
   ViewTransitionUtils::ForEachTransitionPseudo(
       *this, detach_pseudo, ViewTransitionUtils::Filter::kDirectChildren);
@@ -7120,7 +7131,7 @@ void Element::UpdateAncestorWithDirAuto(UpdateAncestorTraversal traversal) {
 
 ShadowRoot& Element::CreateAndAttachShadowRoot(ShadowRootMode type,
                                                SlotAssignmentMode mode) {
-  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(GetDocument());
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
   EventDispatchForbiddenScope assert_no_event_dispatch;
   ScriptForbiddenScope forbid_script;
 
@@ -7129,15 +7140,23 @@ ShadowRoot& Element::CreateAndAttachShadowRoot(ShadowRootMode type,
   auto* shadow_root =
       MakeGarbageCollected<ShadowRoot>(GetDocument(), type, mode);
 
-  if (InActiveDocument()) {
-    // We need to call child.RemovedFromFlatTree() before setting a shadow
-    // root to the element because detach must use the original flat tree
-    // structure before attachShadow happens. We cannot use
-    // ParentSlotChanged() because we don't know at this point whether a
-    // slot will be added and the child assigned to a slot on the next slot
-    // assignment update.
+  // Call `child.RemovedFromFlatTree()` before setting a shadow root on this
+  // element because detach must use the original flat tree structure before
+  // attachShadow happens (we cannot use `ParentSlotChanged()` because no slots
+  // exist yet). Normally this is only needed when `InActiveDocument()` is true,
+  // since disconnected nodes have no layout/style. During an atomic move,
+  // however, a UA shadow root can be attached while `kIsConnectedFlag` is
+  // transiently cleared (e.g., from `RemovedFrom()`), so also detach any child
+  // that still has a `LayoutObject` or `ComputedStyle`.
+  const bool in_active_document = InActiveDocument();
+  if (in_active_document ||
+      GetDocument().StatePreservingAtomicMoveInProgress()) {
     for (Node& child : NodeTraversal::ChildrenOf(*this)) {
-      child.RemovedFromFlatTree();
+      auto* child_element = DynamicTo<Element>(child);
+      if (in_active_document || child.GetLayoutObject() ||
+          (child_element && child_element->GetComputedStyle())) {
+        child.RemovedFromFlatTree();
+      }
     }
   }
   EnsureRareData().SetShadowRoot(*shadow_root).RefreshNode(*this);
@@ -7724,7 +7743,12 @@ void Element::SetNeedsAnimationStyleRecalc() {
   if (GetDocument().InStyleRecalc()) {
     return;
   }
-  if (GetDocument().GetStyleEngine().InApplyAnimationUpdate()) {
+  StyleEngine& style_engine = GetDocument().GetStyleEngine();
+  if (style_engine.InApplyAnimationUpdate()) {
+    if (!style_engine.IsApplyingAnimationUpdateFor(*this) &&
+        GetStyleChangeType() == kNoStyleChange) {
+      style_engine.AddPendingAnimationStyleRecalc(*this);
+    }
     return;
   }
   if (GetStyleChangeType() != kNoStyleChange) {
@@ -8466,11 +8490,12 @@ void Element::DidFinishParsingChildren() {
   CheckForSiblingStyleChanges(kFinishedParsingChildren, nullptr, lastChild(),
                               nullptr);
 
-  if (GetDocument().HasPendingExpectLinkElements()) {
+  if (GetDocument().HasPendingExpectLinkElements() && IsInDocumentTree() &&
+      GetDocument().CanLookupUsingFindAnchor(*this)) {
     DCHECK(GetDocument().GetRenderBlockingResourceManager());
     GetDocument()
         .GetRenderBlockingResourceManager()
-        ->RemovePendingParsingElement(GetIdAttribute(), this);
+        ->ReevaluatePendingExpectLinksForElement(*this);
   }
   GetDocument()
       .GetStyleEngine()
@@ -9063,7 +9088,7 @@ void Element::SetDragged(bool new_value) {
     return;
   }
 
-  Node::SetDragged(new_value);
+  ContainerNode::SetDragged(new_value);
 
   // If :-webkit-drag sets display: none we lose our dragging but still need
   // to recalc our style.
@@ -10341,7 +10366,7 @@ void Element::HideNonce() {
   if (nonce_value.empty()) {
     return;
   }
-  if (GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (IsInAtomicMoveSubtree()) {
     return;
   }
   if (!InActiveDocument()) {
@@ -11042,12 +11067,17 @@ bool Element::ShouldStoreComputedStyle(const ComputedStyle& style) const {
   return style.Display() == EDisplay::kContents;
 }
 
+bool Element::HasInCanvasSubtreeStyle() const {
+  const ComputedStyle* style = GetComputedStyle();
+  return style && style->IsInCanvasSubtree();
+}
+
 HTMLCanvasElement* Element::CanvasForDrawing() const {
   if (!RuntimeEnabledFeatures::CanvasDrawElementEnabled(
           GetDocument().GetExecutionContext())) {
     return nullptr;
   }
-  if (!isConnected() || !IsInCanvasSubtree() || IsPseudoElement()) {
+  if (!isConnected() || IsPseudoElement()) {
     return nullptr;
   }
 
@@ -11311,9 +11341,7 @@ void Element::UpdateFirstLetterPseudoElement(
 
 void Element::ClearPseudoElement(PseudoId pseudo_id,
                                  const AtomicString& pseudo_argument) {
-  RareData()
-      ->SetPseudoElement(pseudo_id, nullptr, pseudo_argument)
-      .RefreshNode(*this);
+  SetPseudoElement(pseudo_id, nullptr, pseudo_argument);
   GetDocument().GetStyleEngine().PseudoElementRemoved(*this);
 }
 
@@ -11324,14 +11352,19 @@ void Element::UpdateColumnPseudoElements(const StyleRecalcChange change,
     return;
   }
   const ColumnPseudoElementsVector* columns = data->GetColumnPseudoElements();
-  if (!columns) {
+  if (!columns || columns->empty()) {
     return;
   }
   if (!CanGeneratePseudoElement(kPseudoIdColumn)) {
     return ClearColumnPseudoElements();
   }
-  for (ColumnPseudoElement* column : *columns) {
-    if (change.ShouldUpdatePseudoElement(*column)) {
+  // Iterate over a snapshot as defense-in-depth in case unexpected DOM
+  // modifications or DetachLayoutTree() calls happen during iteration (which
+  // are not supposed to happen) and clear column_pseudo_elements_.
+  HeapVector<Member<ColumnPseudoElement>> columns_snapshot(*columns);
+  for (ColumnPseudoElement* column : columns_snapshot) {
+    if (column->parentNode() == this &&
+        change.ShouldUpdatePseudoElement(*column)) {
       column->RecalcStyle(change, context);
     }
   }
@@ -11479,17 +11512,12 @@ bool Element::SetAssociatedPseudoElement(
   DCHECK(pseudo_element);
   PseudoId pseudo_id = pseudo_element->GetPseudoId();
   const AtomicString& pseudo_argument = pseudo_element->GetPseudoArgument();
-  EnsureRareData()
-      .SetPseudoElement(pseudo_id, pseudo_element, pseudo_argument)
-      .RefreshNode(*this);
-  pseudo_element->InsertedInto(*this);
+  SetPseudoElement(pseudo_id, pseudo_element, pseudo_argument);
 
   const ComputedStyle* pseudo_style =
       pseudo_element->StyleForLayoutObject(style_recalc_context);
   if (!PseudoElementLayoutObjectIsNeeded(pseudo_id, pseudo_style, this)) {
-    RareData()
-        ->SetPseudoElement(pseudo_id, nullptr, pseudo_argument)
-        .RefreshNode(*this);
+    SetPseudoElement(pseudo_id, nullptr, pseudo_argument);
     // If the content property is relying on attr(), we add the pseudo-element's
     // ComputedStyle to the originating element's style cache, so that when the
     // attribute value changes we will cause a pseudo-element update via
@@ -11531,10 +11559,9 @@ void Element::AttachPseudoElement(PseudoId pseudo_id, AttachContext& context) {
   }
 }
 
-void Element::DetachPseudoElement(PseudoId pseudo_id,
-                                  bool performing_reattach) {
+void Element::DetachPseudoElement(PseudoId pseudo_id, DetachReason reason) {
   if (PseudoElement* pseudo_element = GetPseudoElement(pseudo_id)) {
-    pseudo_element->DetachLayoutTree(performing_reattach);
+    pseudo_element->DetachLayoutTree(reason);
   }
 }
 
@@ -11621,9 +11648,17 @@ bool Element::HasScrollButtonOrMarkerGroupPseudos() const {
   return data && data->HasScrollButtonOrMarkerGroupPseudos();
 }
 
+bool Element::HasAXIncludedPseudosInternal() const {
+  return RareData()->HasAXIncludedPseudos();
+}
+
 Element* Element::GetStyledPseudoElement(
     PseudoId pseudo_id,
     const AtomicString& pseudo_argument) const {
+  if (IsHighlightPseudoElement(pseudo_id)) {
+    StyleRequest request(pseudo_id, nullptr, nullptr, pseudo_argument);
+    return HighlightPseudoElement::FindTarget(*this, request);
+  }
   if (!IsTransitionPseudoElement(pseudo_id)) {
     if (pseudo_id == kPseudoIdScrollMarkerGroup) {
       if (const ComputedStyle* style = GetComputedStyle()) {
@@ -11716,7 +11751,8 @@ bool Element::PseudoElementStylesAffectCounters() const {
   }
 
   for (PseudoElement* pseudo_element : rare_data->GetPseudoElements()) {
-    if (pseudo_element->GetComputedStyle()->GetCounterDirectives()) {
+    const ComputedStyle* pseudo_style = pseudo_element->GetComputedStyle();
+    if (pseudo_style && pseudo_style->GetCounterDirectives()) {
       return true;
     }
   }
@@ -11772,8 +11808,10 @@ bool Element::PseudoElementStylesDependOnFunc(
   }
 
   for (PseudoElement* pseudo_element : rare_data->GetPseudoElements()) {
-    if (func(*pseudo_element->GetComputedStyle()) ||
-        pseudo_element->PseudoElementStylesDependOnFunc(func)) {
+    const ComputedStyle* pseudo_style = pseudo_element->GetComputedStyle();
+    if (pseudo_style &&
+        (func(*pseudo_style) ||
+         pseudo_element->PseudoElementStylesDependOnFunc(func))) {
       return true;
     }
   }
@@ -11849,11 +11887,30 @@ const ComputedStyle* Element::StyleForFirstLineInherited(
 const ComputedStyle* Element::StyleForPseudoElement(
     const StyleRecalcContext& style_recalc_context,
     const StyleRequest& request) {
-  GetDocument().GetStyleEngine().UpdateViewportSize();
-
   PseudoId pseudo_id = IsPseudoElement() && request.pseudo_id == kPseudoIdNone
                            ? GetPseudoIdForStyling()
                            : request.pseudo_id;
+  const bool is_highlight_target =
+      IsHighlightPseudoElement(pseudo_id) && IsPseudoElement();
+  StyleRecalcContext local_recalc_context(style_recalc_context);
+  if (is_highlight_target) {
+    // The incoming old style may belong to the originating element. Use the
+    // highlight target's style from the start of the lifecycle update.
+    local_recalc_context.old_style = PostStyleUpdateScope::GetOldStyle(*this);
+  }
+  if (IsHighlightPseudoElement(request.pseudo_id)) {
+    if (PseudoElement* pseudo =
+            HighlightPseudoElement::FindTarget(*this, request)) {
+      local_recalc_context.old_style =
+          PostStyleUpdateScope::GetOldStyle(*pseudo);
+      StyleRequest pseudo_request = request;
+      pseudo_request.pseudo_id = kPseudoIdNone;
+      return pseudo->StyleForPseudoElement(local_recalc_context,
+                                           pseudo_request);
+    }
+  }
+
+  GetDocument().GetStyleEngine().UpdateViewportSize();
 
   if (pseudo_id == kPseudoIdFirstLineInherited) {
     return StyleForFirstLineInherited(style_recalc_context, request);
@@ -11881,7 +11938,10 @@ const ComputedStyle* Element::StyleForPseudoElement(
   }
 
   const ComputedStyle* result = GetDocument().GetStyleResolver().ResolveStyle(
-      this, style_recalc_context, style_request);
+      this, local_recalc_context, style_request);
+  if (is_highlight_target) {
+    SetComputedStyle(result);
+  }
 
   if (result) {
     if (result->GetCounterDirectives()) {
@@ -12239,16 +12299,6 @@ void Element::SetIsInTopLayer(bool in_top_layer) {
     return;
   }
 
-  if (IsInCanvasSubtree()) {
-    // A popover inside a canvas subtree does not render with privacy
-    // protections when in the top layer. So treat transitioning between top
-    // layer states as equivalent to moving in or out of the canvas subtree.
-    // Moving into or out of the top layer does not by itself imply a change in
-    // IsInCanvasSubtree state, so kAlways is used to force invalidation.
-    SetIsInCanvasSubtree(IsInCanvasSubtree(),
-                         CanvasSubtreePropagation::kAlways);
-  }
-
   bool user_action_stops_at_top_layer =
       RuntimeEnabledFeatures::UserActionPseudosStopAtTopLayerEnabled();
   bool update_focus_within = user_action_stops_at_top_layer && HasFocusWithin();
@@ -12301,12 +12351,9 @@ void Element::SetIsInTopLayer(bool in_top_layer) {
   }
 
   if (!GetDocument().InStyleRecalc()) {
-    if (in_top_layer) {
-      // Need to force re-attachment in case the element was removed and re-
-      // added between two lifecycle updates since the overlay computed value
-      // would not change, but the layout object order may have.
-      SetForceReattachLayoutTree();
-    }
+    // Mark the element for re-attachment because its box tree position most
+    // likely changed.
+    SetForceReattachLayoutTree();
 
     // Top layer elements can't be overscroll areas. An element leaving the top
     // layer isn't a valid area yet, but may become one.
@@ -12824,12 +12871,15 @@ void Element::CloneAttributesFrom(const Element& other) {
 
   // If 'other' has a mutable ElementData, convert it to an immutable one so we
   // can share it between both elements.
-  // We can only do this if there are no presentation attributes and sharing the
+  // We can only do this if there are no presentation attributes, no inline
+  // style URLs (which may carry caller-specific ad tagging), and sharing the
   // data won't result in different case sensitivity of class or id.
   auto* unique_element_data =
       DynamicTo<UniqueElementData>(other.element_data_.Get());
   if (unique_element_data && !owner_documents_have_different_case_sensitivity &&
-      !other.element_data_->PresentationAttributeStyle()) {
+      !other.element_data_->PresentationAttributeStyle() &&
+      (!other.element_data_->InlineStyle() ||
+       !other.element_data_->InlineStyle()->MayContainUrl())) {
     const_cast<Element&>(other).element_data_ =
         unique_element_data->MakeShareableCopy();
   }
@@ -12930,26 +12980,40 @@ void Element::NotifyInlineStyleMutation() {
 inline void Element::SetInlineStyleFromString(
     const AtomicString& new_style_string) {
   DCHECK(IsStyledElement());
-  Member<CSSPropertyValueSet>& inline_style = GetElementData()->inline_style_;
-
-  // Avoid redundant work if we're using shared attribute data with already
-  // parsed inline style.
-  if (inline_style && !GetElementData()->IsUnique()) {
-    return;
+  if (CSSPropertyValueSet* shared_inline_style =
+          GetElementData()->IsUnique()
+              ? nullptr
+              : GetElementData()->inline_style_.Get()) {
+    // When there are no URLs, reuse the cached declaration without querying
+    // AdTracker.
+    if (!shared_inline_style->MayContainUrl() ||
+        !AdTracker::IsAdScriptExecutingInDocument(&GetDocument())) {
+      return;
+    }
+    // Detach from `ShareableElementData` so re-parsing below records ad tagging
+    // on this element without polluting `ElementDataCache`.
+    EnsureUniqueElementData().inline_style_.Clear();
   }
 
   // We reconstruct the property set instead of mutating if there is no CSSOM
   // wrapper.  This makes wrapperless property sets immutable and so cacheable.
-  if (inline_style && !inline_style->IsMutable()) {
-    inline_style.Clear();
+  if (CSSPropertyValueSet* inline_style = GetElementData()->inline_style_.Get();
+      inline_style && !inline_style->IsMutable()) {
+    GetElementData()->inline_style_.Clear();
   }
 
-  if (!inline_style) {
-    inline_style =
+  if (!GetElementData()->inline_style_) {
+    ImmutableCSSPropertyValueSet* parsed_style =
         CSSParser::ParseInlineStyleDeclaration(new_style_string, this);
+    if (parsed_style->MayContainUrl() && !GetElementData()->IsUnique() &&
+        AdTracker::IsAdScriptExecutingInDocument(&GetDocument())) {
+      EnsureUniqueElementData().inline_style_ = parsed_style;
+    } else {
+      GetElementData()->inline_style_ = parsed_style;
+    }
   } else {
-    DCHECK(inline_style->IsMutable());
-    static_cast<MutableCSSPropertyValueSet*>(inline_style.Get())
+    DCHECK(GetElementData()->inline_style_->IsMutable());
+    To<MutableCSSPropertyValueSet>(GetElementData()->inline_style_.Get())
         ->ParseDeclarationList(
             new_style_string,
             GetExecutionContext()
@@ -14676,10 +14740,11 @@ void Element::SetElementAttributeEventListenerFromScriptBody(
     AttributeModificationReason reason,
     JSEventHandler::HandlerType type) {
   ExecutionContext* context = GetExecutionContext();
-  EventListener* listener = JSEventHandlerForContentAttribute::Create(
-      context, attribute_name, script_body, type);
+  JSEventHandlerForContentAttribute* listener =
+      JSEventHandlerForContentAttribute::Create(context, attribute_name,
+                                                script_body, type);
   if (!ShouldBlockInlineScriptAttributeSet(this, listener, reason)) {
-    SetAttributeEventListener(event_type_name, listener);
+    SetContentAttributeEventListener(event_type_name, listener);
   }
 }
 
@@ -14690,10 +14755,11 @@ void Element::SetDocumentAttributeEventListenerFromScriptBody(
     AttributeModificationReason reason,
     JSEventHandler::HandlerType type) {
   ExecutionContext* context = GetExecutionContext();
-  EventListener* listener = JSEventHandlerForContentAttribute::Create(
-      context, attribute_name, script_body, type);
+  JSEventHandlerForContentAttribute* listener =
+      JSEventHandlerForContentAttribute::Create(context, attribute_name,
+                                                script_body, type);
   if (!ShouldBlockInlineScriptAttributeSet(this, listener, reason)) {
-    GetDocument().SetAttributeEventListener(event_type_name, listener);
+    GetDocument().SetContentAttributeEventListener(event_type_name, listener);
   }
 }
 
@@ -14704,10 +14770,13 @@ void Element::SetWindowAttributeEventListenerFromScriptBody(
     AttributeModificationReason reason,
     JSEventHandler::HandlerType type) {
   ExecutionContext* context = GetExecutionContext();
-  EventListener* listener = JSEventHandlerForContentAttribute::Create(
-      context, attribute_name, script_body, type);
+  JSEventHandlerForContentAttribute* listener =
+      JSEventHandlerForContentAttribute::Create(context, attribute_name,
+                                                script_body, type);
   if (!ShouldBlockInlineScriptAttributeSet(this, listener, reason)) {
-    GetDocument().SetWindowAttributeEventListener(event_type_name, listener);
+    if (LocalDOMWindow* dom_window = GetDocument().domWindow()) {
+      dom_window->SetContentAttributeEventListener(event_type_name, listener);
+    }
   }
 }
 

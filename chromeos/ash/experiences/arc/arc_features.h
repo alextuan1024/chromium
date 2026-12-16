@@ -16,6 +16,7 @@ namespace arc {
 
 // Please keep alphabetized.
 BASE_DECLARE_FEATURE(kArcExchangeVersionOnMojoHandshake);
+BASE_DECLARE_FEATURE(kArcImeHostSideSettings);
 BASE_DECLARE_FEATURE(kArcOnDemandV2);
 BASE_DECLARE_FEATURE_PARAM(bool, kArcOnDemandActivateOnAppLaunch);
 BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kArcOnDemandInactiveInterval);
@@ -27,7 +28,6 @@ BASE_DECLARE_FEATURE_PARAM(bool, kEnableDataBlockIoScheduler);
 BASE_DECLARE_FEATURE(kDeferArcActivationUntilUserSessionStartUpTaskCompletion);
 BASE_DECLARE_FEATURE_PARAM(int, kDeferArcActivationHistoryWindow);
 BASE_DECLARE_FEATURE_PARAM(int, kDeferArcActivationHistoryThreshold);
-BASE_DECLARE_FEATURE(kEnableArcAttestation);
 BASE_DECLARE_FEATURE(kEnableArcS2Idle);
 BASE_DECLARE_FEATURE(kEnableArcVmDataMigration);
 BASE_DECLARE_FEATURE(kEnableFriendlierErrorDialog);

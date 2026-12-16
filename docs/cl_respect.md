@@ -108,7 +108,9 @@ Code reviews should not make you feel bad. If you find yourself in that
 situation, or you feel the review's at an impasse, don't attempt to work around
 a reviewer but take a step back. A face to face meeting or a VC can sometimes
 help unblock a review. If this doesn't sound like an option, or simply if you
-feel you need to talk about it, reach out to someone you trust.
+feel you need to talk about it, reach out to someone you trust. For
+disrespectful or harassing behavior, you can also report it confidentially to
+community@chromium.org per the [Code of Conduct](../CODE_OF_CONDUCT.md).
 
 ## After the review
 
@@ -116,3 +118,10 @@ Code reviews are in large part about having others watch your back. Don't
 hesitate to say "Thank you" once the review is completed. Additionally, if
 you're new to code reviews, take a few moments to reflect on what went well or
 didn't.
+
+## See also
+
+*   [Accountability of Authors and Reviewers in the Age of
+    Agents](accountability.md)
+*   [Chromium AI Coding Policy](../agents/ai_policy.md)
+*   [Rubric for evaluating cost/benefit of CLs](cl_rubric.md)

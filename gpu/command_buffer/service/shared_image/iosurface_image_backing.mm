@@ -509,12 +509,8 @@ IOSurfaceImageBacking::SkiaGaneshRepresentation::BeginWriteAccess(
   for (int plane_index = 0; plane_index < format().NumberOfPlanes();
        plane_index++) {
     // Use the color type per plane for multiplanar formats.
-    SkColorType sk_color_type =
+    const SkColorType sk_color_type =
         viz::ToClosestSkColorType(format(), plane_index);
-    // Gray is not a renderable single channel format, but alpha is.
-    if (sk_color_type == kGray_8_SkColorType) {
-      sk_color_type = kAlpha_8_SkColorType;
-    }
     auto surface = SkSurfaces::WrapBackendTexture(
         context_state_->gr_context(),
         promise_textures_[plane_index]->backendTexture(), surface_origin(),
@@ -677,8 +673,10 @@ bool IOSurfaceImageBacking::OverlayRepresentation::IsInUseByWindowServer()
     const {
   // IOSurfaceIsInUse() will always return true if the IOSurface is wrapped in
   // a CVPixelBuffer. Ignore the signal for such IOSurfaces (which are the
-  // ones output by hardware video decode and video capture).
-  if (backing()->usage().Has(SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX)) {
+  // ones output by hardware video decode and video capture, and the ones
+  // handed to the hardware video encoder).
+  if (backing()->usage().HasAny(SHARED_IMAGE_USAGE_VIDEO_DECODE |
+                                SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR)) {
     return false;
   }
 
@@ -1210,7 +1208,7 @@ IOSurfaceImageBacking::RetainGLTexture() {
                             base::SingleThreadTaskRunner::GetCurrentDefault());
   auto found = egl_state_map_.find(key);
   if (found != egl_state_map_.end())
-    return found->second;
+    return found->second.get();
 
   std::vector<scoped_refptr<gles2::TexturePassthrough>> gl_textures;
   for (int plane_index = 0; plane_index < format().NumberOfPlanes();
@@ -1497,11 +1495,11 @@ IOSurfaceImageBacking::ProduceSkiaGanesh(
                                                           plane_index);
       GrBackendTexture backend_texture;
       auto plane_size = format().GetPlaneSize(plane_index, size());
-      GetGrBackendTexture(
-          context_state->feature_info(), egl_state->GetGLTarget(), plane_size,
-          egl_state->GetGLServiceId(plane_index),
-          format_desc.storage_internal_format,
-          context_state->gr_context()->threadSafeProxy(), &backend_texture);
+      GetGrBackendTexture(egl_state->GetGLTarget(), plane_size,
+                          egl_state->GetGLServiceId(plane_index),
+                          format_desc.storage_internal_format,
+                          context_state->gr_context()->threadSafeProxy(),
+                          &backend_texture);
       sk_sp<GrPromiseImageTexture> promise_texture =
           GrPromiseImageTexture::Make(backend_texture);
       if (!promise_texture) {

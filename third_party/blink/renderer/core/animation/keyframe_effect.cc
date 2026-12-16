@@ -121,23 +121,29 @@ bool ValidatePseudoElement(String& pseudo, ExceptionState& exception_state) {
 }
 
 Element* ResolveTargetFromEffectTarget(Element* effect_target) {
-  if (!effect_target) {
-    return nullptr;
+  Element* target = effect_target;
+  while (target) {
+    if (auto* pseudo = DynamicTo<PseudoElement>(target)) {
+      if (!pseudo->parentElement()) {
+        return nullptr;
+      }
+      target = &pseudo->UltimateOriginatingElement();
+      continue;
+    }
+    const ShadowRoot* outermost_ua_root = nullptr;
+    for (const ShadowRoot* root = target->ContainingShadowRoot(); root;
+         root = root->host().ContainingShadowRoot()) {
+      if (root->IsUserAgent()) {
+        outermost_ua_root = root;
+      }
+    }
+    if (outermost_ua_root) {
+      target = &outermost_ua_root->host();
+      continue;
+    }
+    break;
   }
-
-  if (PseudoElement* pseudo = DynamicTo<PseudoElement>(effect_target)) {
-    return &pseudo->UltimateOriginatingElement();
-  }
-
-  // A pseudo-element for a part-like piece (e.g. input placeholder) might have
-  // previously resolved to an element inside UA-shadow DOM. In this case, the
-  // host is effect target.
-  if (effect_target->IsInUserAgentShadowRoot()) {
-    ShadowRoot* shadow_root = effect_target->ContainingShadowRoot();
-    return &shadow_root->host();
-  }
-
-  return effect_target;
+  return target;
 }
 
 enum class KeyframeOrderStrategy { kSpecifiedOrdering, kCssKeyframeOrdering };
@@ -237,10 +243,9 @@ KeyframeEffect* KeyframeEffect::Create(
           pseudo, element, pseudo_argument);
       effect->effect_target_ =
           element->GetStyledPseudoElement(pseudo_id, pseudo_argument);
-      if (effect->effect_target_) {
-        DCHECK_EQ(ResolveTargetFromEffectTarget(effect->effect_target_),
-                  element);
-      }
+      DCHECK(!effect->effect_target_ ||
+             ResolveTargetFromEffectTarget(effect->effect_target_) ==
+                 effect->target());
       // TODO(crbug.com/468323247): GetStyledPseudoElement can return null even
       // though the pseudo name is valid. Resolve how to handle this case. An
       // example is setting up a KeyframeEffect on element::after before setting
@@ -268,16 +273,16 @@ KeyframeEffect* KeyframeEffect::Create(ScriptState* script_state,
   Timing new_timing = source->SpecifiedTiming();
   KeyframeEffectModelBase* model = source->Model()->Clone();
   // As we already have both target and EffectTarget, we can short-circuit
-  // the conversion.
+  // the conversion. A copied effect is a new script-created KeyframeEffect and
+  // does not inherit transition priority or CSS event delegates from `source`.
   KeyframeEffect* clone = MakeGarbageCollected<KeyframeEffect>(
-      source->target(), model, new_timing, source->GetPriority(),
-      source->GetEventDelegate());
-  clone->effect_target_ = source->EffectTarget();
+      source->target(), model, new_timing, kDefaultPriority,
+      /*event_delegate=*/nullptr);
+  Element* effect_target = source->EffectTarget();
+  clone->effect_target_ = effect_target;
   clone->setPseudoElement(source->pseudoElement(), exception_state);
-  if (source->EffectTarget()) {
-    DCHECK_EQ(ResolveTargetFromEffectTarget(source->EffectTarget()),
-              source->target());
-  }
+  DCHECK(!effect_target || !effect_target->isConnected() ||
+         ResolveTargetFromEffectTarget(effect_target) == source->target());
   return clone;
 }
 
@@ -288,21 +293,17 @@ KeyframeEffect::KeyframeEffect(Element* target,
                                EventDelegate* event_delegate)
     : AnimationEffect(timing, event_delegate),
       effect_target_(target),
-      target_element_(target),
+      target_element_(ResolveTargetFromEffectTarget(target)),
       target_pseudo_(),
       model_(model),
       sampled_effect_(nullptr),
       priority_(priority),
       ignore_css_keyframes_(false) {
   DCHECK(model_);
+  CHECK(!target_element_ || !target_element_->IsPseudoElement());
 
-  // fix target for css animations and transitions
-  if (auto* pseudo_element = DynamicTo<PseudoElement>(target)) {
-    // The |target_element_| is used to target events in script when
-    // animating pseudo-elements. This requires using the DOM element that the
-    // pseudo-element originates from.
-    target_element_ = &pseudo_element->UltimateOriginatingElement();
-    DCHECK(!target_element_->IsPseudoElement());
+  // Fix pseudo-element name for CSS animations and transitions.
+  if (IsA<PseudoElement>(target)) {
     target_pseudo_ = PseudoElement::PseudoElementNameForEvents(target);
   }
 
@@ -313,7 +314,7 @@ KeyframeEffect::~KeyframeEffect() = default;
 
 void KeyframeEffect::setTarget(Element* new_target) {
   DCHECK(!new_target || !new_target->IsPseudoElement());
-  target_element_ = new_target;
+  target_element_ = ResolveTargetFromEffectTarget(new_target);
   RefreshTarget();
 }
 
@@ -355,8 +356,19 @@ void KeyframeEffect::RefreshTarget() {
 void KeyframeEffect::UpdateEffectTarget(PseudoElement* new_effect_target) {
   DetachTarget(GetAnimation());
   effect_target_ = new_effect_target;
+  if (new_effect_target) {
+    target_element_ = ResolveTargetFromEffectTarget(new_effect_target);
+  }
   AttachTarget(GetAnimation());
   InvalidateAndNotifyOwner();
+  if (Animation* animation = GetAnimation();
+      animation && new_effect_target &&
+      new_effect_target->GetDocument().InStyleRecalc()) {
+    animation->UpdateIfNecessary();
+    new_effect_target->GetDocument()
+        .GetStyleEngine()
+        .AddPendingAnimationStyleRecalc(*new_effect_target);
+  }
 }
 
 V8CompositeOperation KeyframeEffect::composite() const {
@@ -453,12 +465,35 @@ void KeyframeEffect::setKeyframes(ScriptState* script_state,
   SetKeyframes(new_keyframes);
 }
 
+void KeyframeEffect::SetModel(KeyframeEffectModelBase* model) {
+  DCHECK(model);
+  if (model_ == model) {
+    return;
+  }
+  model_ = model;
+  // Replacing the model invalidates any existing sampled effect (the new model
+  // may have already been sampled at the same fraction during style resolution,
+  // e.g. as part of an InertEffect in CSSAnimationUpdate).
+  ClearEffects();
+}
+
 void KeyframeEffect::SetKeyframes(StringKeyframeVector keyframes) {
   To<StringKeyframeEffectModel>(Model())->SetFrames(keyframes);
 
   // Changing the keyframes will invalidate any sampled effect, as well as
   // potentially affect the effect owner.
-  ClearEffects();
+  const TargetStyleInvalidation style_invalidation = ClearEffects();
+  // ClearEffects() only invalidates target style when a sampled effect was
+  // present. When the effect is current without a sampled effect (e.g. in its
+  // before phase with fill: none), style recalc is still required to snapshot
+  // the new keyframes and refresh ComputedStyle animation flags. This only runs
+  // on explicit setKeyframes() calls, not per-frame ticks.
+  if (style_invalidation == TargetStyleInvalidation::kNotInvalidated &&
+      IsCurrent() &&
+      RuntimeEnabledFeatures::
+          TrackTransformAnimationAxisAlignmentInStyleEnabled()) {
+    InvalidateEffectTargetStyle();
+  }
   InvalidateAndNotifyOwner();
   CountAnimatedProperties();
 }
@@ -510,7 +545,7 @@ KeyframeEffect::CheckCanStartAnimationOnCompositor(
 
 void KeyframeEffect::StartAnimationOnCompositor(
     int group,
-    std::optional<double> start_time,
+    std::optional<base::TimeDelta> start_time,
     std::optional<base::TimeDelta> hold_time,
     double animation_playback_rate,
     CompositorAnimation* compositor_animation,
@@ -638,61 +673,27 @@ const TransformPropertiesArray& TransformProperties() {
 
 bool KeyframeEffect::UpdateBoxSizeAndCheckTransformAxisAlignment(
     const gfx::SizeF& box_size) {
-  bool preserves_axis_alignment = true;
-  bool has_transform = false;
-  TransformOperation::BoxSizeDependency size_dependencies =
-      TransformOperation::kDependsNone;
-  for (const auto* property : TransformProperties()) {
-    const auto* keyframes =
-        Model()->GetPropertySpecificKeyframes(PropertyHandle(*property));
-    if (!keyframes)
-      continue;
-
-    has_transform = true;
-    for (const auto& keyframe : *keyframes) {
-      const auto* value = keyframe->GetCompositorKeyframeValue();
-      if (!value)
-        continue;
-      const auto& transform_operations =
-          To<CompositorKeyframeTransform>(value)->GetTransformOperations();
-      if (!transform_operations.PreservesAxisAlignment())
-        preserves_axis_alignment = false;
-      size_dependencies = TransformOperation::CombineDependencies(
-          size_dependencies, transform_operations.BoxSizeDependencies());
-    }
+  const KeyframeEffectModelBase::TransformAxisAlignmentInfo info =
+      Model()->GetTransformAxisAlignmentInfo();
+  if (!info.has_transform) {
+    return true;
   }
 
-  if (!has_transform)
-    return true;
-
-  if (HasAnimation()) {
-    if (effect_target_size_) {
-      if ((size_dependencies & TransformOperation::kDependsWidth) &&
-          (effect_target_size_->width() != box_size.width()))
-        RestartRunningAnimationOnCompositor();
-      else if ((size_dependencies & TransformOperation::kDependsHeight) &&
-               (effect_target_size_->height() != box_size.height()))
-        RestartRunningAnimationOnCompositor();
+  if (Animation* animation = GetAnimation(); animation && effect_target_size_) {
+    bool restart_required =
+        ((info.box_size_dependencies & TransformOperation::kDependsWidth) &&
+         (effect_target_size_->width() != box_size.width())) ||
+        ((info.box_size_dependencies & TransformOperation::kDependsHeight) &&
+         (effect_target_size_->height() != box_size.height()));
+    if (restart_required) {
+      animation->RestartAnimationOnCompositor(
+          Animation::CompositorPendingReason::kPendingSafeRestart);
     }
   }
 
   effect_target_size_ = box_size;
 
-  return preserves_axis_alignment;
-}
-
-void KeyframeEffect::RestartRunningAnimationOnCompositor() {
-  Animation* animation = GetAnimation();
-  if (!animation)
-    return;
-
-  // No need to to restart an animation that is in the process of starting up,
-  // paused or idle.
-  if (!animation->StartTimeInternal())
-    return;
-
-  animation->RestartAnimationOnCompositor(
-      Animation::CompositorPendingReason::kPendingSafeRestart);
+  return info.preserves_axis_alignment;
 }
 
 bool KeyframeEffect::IsIdentityOrTranslation() const {
@@ -719,10 +720,11 @@ EffectModel::CompositeOperation KeyframeEffect::CompositeInternal() const {
   return model_->Composite();
 }
 
-void KeyframeEffect::ApplyEffects() {
+KeyframeEffect::TargetStyleInvalidation KeyframeEffect::ApplyEffects() {
   DCHECK(IsInEffect());
-  if (!effect_target_ || !model_->HasFrames())
-    return;
+  if (!effect_target_ || !model_->HasFrames()) {
+    return TargetStyleInvalidation::kNotInvalidated;
+  }
 
   if (GetAnimation() && HasIncompatibleStyle()) {
     GetAnimation()->SetCompositorPending(
@@ -757,18 +759,20 @@ void KeyframeEffect::ApplyEffects() {
           sampled_effect);
       changed = true;
     } else {
-      return;
+      return TargetStyleInvalidation::kNotInvalidated;
     }
   }
 
   if (changed) {
     InvalidateEffectTargetStyle();
+    return TargetStyleInvalidation::kInvalidated;
   }
+  return TargetStyleInvalidation::kNotInvalidated;
 }
 
-void KeyframeEffect::ClearEffects() {
+KeyframeEffect::TargetStyleInvalidation KeyframeEffect::ClearEffects() {
   if (!sampled_effect_) {
-    return;
+    return TargetStyleInvalidation::kNotInvalidated;
   }
   sampled_effect_->Clear();
   sampled_effect_ = nullptr;
@@ -776,6 +780,7 @@ void KeyframeEffect::ClearEffects() {
     GetAnimation()->RestartAnimationOnCompositor();
   InvalidateEffectTargetStyle();
   Invalidate();
+  return TargetStyleInvalidation::kInvalidated;
 }
 
 void KeyframeEffect::InvalidateEffectTargetStyle() {
@@ -835,15 +840,26 @@ void KeyframeEffect::InvalidateEffectTargetStyle() {
   effect_target_->SetNeedsAnimationStyleRecalc();
 }
 
-void KeyframeEffect::UpdateChildrenAndEffects() const {
+void KeyframeEffect::UpdateChildrenAndEffects(bool has_current_changed) const {
   if (!model_->HasFrames())
     return;
   DCHECK(owner_);
+  TargetStyleInvalidation style_invalidation =
+      TargetStyleInvalidation::kNotInvalidated;
   if (IsInEffect() && !owner_->EffectSuppressed() &&
       !owner_->ReplaceStateRemoved()) {
-    const_cast<KeyframeEffect*>(this)->ApplyEffects();
+    style_invalidation = const_cast<KeyframeEffect*>(this)->ApplyEffects();
   } else {
-    const_cast<KeyframeEffect*>(this)->ClearEffects();
+    style_invalidation = const_cast<KeyframeEffect*>(this)->ClearEffects();
+  }
+  // ComputedStyle animation flags depend on IsCurrent(). When an effect enters
+  // or leaves the current state without being in effect (e.g. before phase with
+  // fill: none), ApplyEffects()/ClearEffects() did not invalidate target style.
+  if (style_invalidation == TargetStyleInvalidation::kNotInvalidated &&
+      has_current_changed &&
+      RuntimeEnabledFeatures::
+          TrackTransformAnimationAxisAlignmentInStyleEnabled()) {
+    const_cast<KeyframeEffect*>(this)->InvalidateEffectTargetStyle();
   }
 }
 
@@ -870,7 +886,7 @@ void KeyframeEffect::DetachTarget(Animation* animation) {
         effect_target_->GetElementAnimations();
     element_animations->Animations().erase(animation);
     if (RuntimeEnabledFeatures::SyncCrossDocumentAnimationTimingEnabled() &&
-        animation->GetNativePaintWorkletReasons() !=
+        animation->GetDeferredCompositingReasons() !=
             Animation::kNoPaintWorklet) {
       element_animations->RecalcCompositedStatus(
           effect_target_,
@@ -996,6 +1012,8 @@ bool KeyframeEffect::AffectsImportantProperty() const {
 }
 
 ActiveInterpolationsMap KeyframeEffect::InterpolationsForCommitStyles() {
+  CHECK_EQ(target(), EffectTarget());
+
   // If the associated animation has been removed, it needs to be temporarily
   // reintroduced to the effect stack in order to be including in the
   // interpolations map. We also check to see if progress is available, as we
@@ -1006,7 +1024,7 @@ ActiveInterpolationsMap KeyframeEffect::InterpolationsForCommitStyles() {
   }
 
   ActiveInterpolationsMap results = EffectStack::ActiveInterpolations(
-      &target()->GetElementAnimations()->GetEffectStack(),
+      &EffectTarget()->GetElementAnimations()->GetEffectStack(),
       /*new_animations=*/nullptr,
       /*suppressed_animations=*/nullptr, kDefaultPriority, this);
 

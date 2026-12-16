@@ -74,6 +74,8 @@
 }
 
 #magicCursor {
+  align-items: center;
+  display: flex;
   opacity: 0;
   position: fixed;
   pointer-events: none;
@@ -97,38 +99,94 @@
   transition: opacity 200ms ease;
 }
 
-:host(.is-resizing) #cursorImage {
+#magicCursor.clipped #cursorImage {
   opacity: 0;
 }
 
-#cursorChip {
-  position: absolute;
-  top: 0;
-  left: 28px;
-  width: max-content;
+#cursorChip,
+#dockedChip {
+  /* A 2-line chip is 44px tall, so the 999px border-radius resolves to 22px
+   * and stays clear of the text inside the 10px inline padding. */
+  background: var(--actor-chip-background-color, #0b57d0);
+  border-radius: 999px;
+  box-shadow:
+    0 4px 8px 3px rgba(0, 0, 0, 0.15),
+    0 1px 3px 0 rgba(0, 0, 0, 0.3);
   box-sizing: border-box;
-  max-width: 200px;
-  overflow-wrap: anywhere;
-  padding: 4px 8px;
-  border-radius: 8px;
-  background: white;
-  color: var(--google-grey-900);
+  color: var(--actor-chip-foreground-color, #fff);
+  font-family: 'Google Sans Text', Roboto, system-ui, sans-serif;
   font-size: 12px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  line-height: 18px;
+  max-width: 200px;
+  padding: 4px 10px;
+  width: max-content;
+}
+
+.chip-text {
+  /* Clamp on an unpadded span so line 3 cannot bleed into the chip's 4px
+   * bottom padding while capping text at 2 lines with an ellipsis. */
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+@media (forced-colors: active) {
+  #cursorChip,
+  #dockedChip {
+    /* Add an outline because forced-colors strips box-shadow. */
+    outline: 1px solid CanvasText;
+  }
+}
+
+#cursorChip {
+  left: 32px;
+  position: absolute;
+}
+
+#cursorChip.above-cursor {
+  bottom: 32px;
+}
+
+#cursorChip.below-cursor {
+  top: 32px;
 }
 
 #cursorChip.left-of-cursor {
   left: auto;
-  right: 28px;
+  right: 32px;
 }
 
-#cursorChip.above-cursor {
-  bottom: 100%;
-  top: auto;
-}
-
-:host(.is-resizing) #cursorChip {
+#magicCursor.clipped #cursorChip,
+#magicCursor.entering #cursorChip,
+#cursorChip.clipped,
+#dockedChip.clipped {
   visibility: hidden;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+#magicCursor.initialized,
+#cursorChip.fade-in,
+#dockedChip {
+  animation: fade-in 200ms ease;
+}
+
+#dockedChip {
+  inset-block-start: 16px;
+  inset-inline-end: 16px;
+  max-width: min(calc(100% - 32px), 200px);
+  pointer-events: none;
+  position: fixed;
+  z-index: 9999;
 }
 
 /*

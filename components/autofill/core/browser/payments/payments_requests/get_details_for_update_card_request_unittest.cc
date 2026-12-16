@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 
+#include "base/i18n/language_tag.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/mock_callback.h"
 #include "base/test/values_test_util.h"
@@ -29,7 +30,8 @@ constexpr char kTestContextToken[] = "test_context_token_12345";
 class GetDetailsForUpdateCardRequestTest : public testing::Test {
  public:
   void SetUp() override {
-    request_details_.app_locale = kTestAppLocale;
+    request_details_.app_locale =
+        base::i18n::GetKnownLanguageTag(kTestAppLocale);
     request_details_.billing_customer_number = kTestBillingCustomerNumber;
     request_details_.instrument_id = kTestInstrumentId;
   }
@@ -67,13 +69,13 @@ TEST_F(GetDetailsForUpdateCardRequestTest, GetRequestContent) {
   // Verify context.
   const base::DictValue* context = request_dict.FindDict("context");
   ASSERT_TRUE(context);
-  EXPECT_EQ(*context->FindString("language_code"), kTestAppLocale);
+  EXPECT_EQ(context->FindStr("language_code"), kTestAppLocale);
   EXPECT_EQ(context->FindInt("billable_service"),
             kUploadPaymentMethodBillableServiceNumber);
   const base::DictValue* customer_context =
       context->FindDict("customer_context");
   ASSERT_TRUE(customer_context);
-  EXPECT_EQ(*customer_context->FindString("external_customer_id"),
+  EXPECT_EQ(customer_context->FindStr("external_customer_id"),
             base::NumberToString(kTestBillingCustomerNumber));
 
   // Verify chrome_user_context is present.
@@ -82,7 +84,7 @@ TEST_F(GetDetailsForUpdateCardRequestTest, GetRequestContent) {
   ASSERT_TRUE(chrome_user_context);
 
   // Verify instrument_id.
-  EXPECT_EQ(*request_dict.FindString("instrument_id"),
+  EXPECT_EQ(request_dict.FindStr("instrument_id"),
             base::NumberToString(kTestInstrumentId));
 
   // Verify card_info is present and is an empty dictionary.

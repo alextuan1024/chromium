@@ -20,6 +20,7 @@
 #include "third_party/blink/renderer/platform/peerconnection/rtc_rtp_sender_platform.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_rtp_transceiver_platform.h"
 #include "third_party/blink/renderer/platform/peerconnection/rtc_stats.h"
+#include "third_party/blink/renderer/platform/peerconnection/sframe_encryptor_adapter.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
@@ -37,6 +38,7 @@ namespace blink {
 
 class RTCEncodedAudioStreamTransformer;
 class RTCEncodedVideoStreamTransformer;
+enum class TransceiverStateUpdateMode;
 
 // This class represents the state of a sender; a snapshot of what a
 // webrtc-layer sender looked like when it was inspected on the signaling thread
@@ -143,7 +145,11 @@ class MODULES_EXPORT RTCRtpSenderImpl : public blink::RTCRtpSenderPlatform {
   RTCRtpSenderImpl& operator=(const RTCRtpSenderImpl& other);
 
   const RtpSenderState& state() const;
-  void set_state(RtpSenderState state);
+
+  // Updates the sender state on the main thread. When `update_mode` surfaces a
+  // newly synced track state, earlier in-flight `ReplaceTrack()` callbacks will
+  // not overwrite it.
+  void set_state(RtpSenderState state, TransceiverStateUpdateMode update_mode);
 
   // blink::RTCRtpSenderPlatform.
   std::unique_ptr<blink::RTCRtpSenderPlatform> ShallowCopy() const override;
@@ -173,7 +179,7 @@ class MODULES_EXPORT RTCRtpSenderImpl : public blink::RTCRtpSenderPlatform {
   scoped_refptr<webrtc::EncodedAudioFrameInjectorInterface>
   CreateEncodedAudioFrameInjector(
       webrtc::TargetBitrateCallback bitrate_callback) override;
-  webrtc::RTCErrorOr<scoped_refptr<webrtc::SframeEncryptorInterface>>
+  webrtc::RTCErrorOr<std::unique_ptr<SframeEncryptorAdapter>>
   CreateSframeEncryptor(const webrtc::SframeEncryptorInit& init) override;
   void GenerateKeyFrame(
       const String& rid,
@@ -189,6 +195,11 @@ class MODULES_EXPORT RTCRtpSenderImpl : public blink::RTCRtpSenderPlatform {
                     CrossThreadOnceFunction<void(bool)> callback);
   // Removes this sender's track from its PeerConnection. Only used in Plan B.
   bool RemoveFromPeerConnection(webrtc::PeerConnectionInterface* pc);
+
+  // Called on the main thread when the owning RTCPeerConnection is closed so
+  // deferred ReplaceTrack() tasks do not post work to the signaling thread
+  // after Close().
+  void OnPeerConnectionClosed();
 
  private:
   class RTCRtpSenderInternal;

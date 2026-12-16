@@ -6,7 +6,9 @@
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/scoped_observation.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/metrics/user_action_tester.h"
@@ -19,6 +21,7 @@
 #include "chrome/browser/interstitials/security_interstitial_page_test_utils.h"
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 #include "chrome/browser/ui/bookmarks/bookmark_bar.h"
@@ -41,9 +44,11 @@
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/bookmarks/browser/bookmark_model.h"
+#include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/browser/bookmark_utils.h"
 #include "components/bookmarks/browser/url_and_title.h"
 #include "components/bookmarks/test/bookmark_test_helpers.h"
+#include "components/bookmarks/test/mock_bookmark_model_observer.h"
 #include "components/saved_tab_groups/public/tab_group_sync_service.h"
 #include "components/security_interstitials/content/security_interstitial_tab_helper.h"
 #include "components/signin/public/base/signin_switches.h"
@@ -234,7 +239,7 @@ IN_PROC_BROWSER_TEST_F(BookmarkBrowsertest, MultiProfile) {
   base::RunLoop run_loop;
   Profile* profile2 = nullptr;
   g_browser_process->profile_manager()->CreateMultiProfileAsync(
-      u"New Profile", 0, false,
+      u"New Profile", profiles::GetPlaceholderAvatarIndex(), false,
       base::BindLambdaForTesting([&](Profile* profile) {
         if (profile) {
           profile2 = profile;
@@ -295,8 +300,8 @@ IN_PROC_BROWSER_TEST_F(
       WaitForBookmarkModel(incognito_browser->GetProfile());
   ASSERT_FALSE(incognito_model->root_node()->children().empty());
   ASSERT_TRUE(incognito_model->root_node()->children()[0]->is_folder());
-  BookmarkNode* const incognito_folder =
-      incognito_model->bookmark_bar_node()->children()[0].get();
+  const BookmarkNode* const incognito_folder =
+      incognito_model->bookmark_bar_node()->children()[0];
   ASSERT_EQ(2U, incognito_folder->children().size());
   EXPECT_EQ(page1->url(), incognito_folder->children()[0]->url());
   EXPECT_EQ(page2->url(), incognito_folder->children()[1]->url());
@@ -324,8 +329,8 @@ IN_PROC_BROWSER_TEST_F(
   BookmarkModel* incognito_model =
       WaitForBookmarkModel(incognito_browser->GetProfile());
   ASSERT_FALSE(incognito_model->bookmark_bar_node()->children().empty());
-  BookmarkNode* const incognito_page =
-      incognito_model->bookmark_bar_node()->children()[0].get();
+  const BookmarkNode* const incognito_page =
+      incognito_model->bookmark_bar_node()->children()[0];
 
   const int browser_tabs = browser()->GetTabStripModel()->count();
   const int incognito_tabs = incognito_browser->GetTabStripModel()->count();
@@ -687,6 +692,141 @@ IN_PROC_BROWSER_TEST_F(BookmarkBrowsertest, FaviconChangeDuringBookmarkDrag) {
   run_loop->Run();
 }
 
+// Verifies that favicon invalidation while waiting for the dragged bookmark's
+// favicon to load does not prematurely launch the drag with an unloaded icon,
+// and that the drag callback runs asynchronously after BookmarkModel finishes
+// notifying all observers.
+IN_PROC_BROWSER_TEST_F(
+    BookmarkBrowsertest,
+    FaviconInvalidatedBeforeLoadAndDragDeferredOutsideObserver) {
+  BookmarkModel* model = WaitForBookmarkModel(browser()->GetProfile());
+  const std::u16string kPageTitle(u"foo");
+  const GURL kPageUrl("http://www.google.com");
+  const GURL kFaviconUrl("http://www.google.com/favicon.ico");
+  const BookmarkNode* root = model->bookmark_bar_node();
+  const BookmarkNode* node = model->AddURL(root, 0, kPageTitle, kPageUrl);
+  const int64_t node_id = node->id();
+  ASSERT_FALSE(node->is_favicon_loaded());
+  constexpr gfx::Point kExpectedPoint(100, 100);
+
+  base::RunLoop run_loop;
+  bool in_favicon_observer_notification = false;
+  bool trailing_observer_saw_loaded_favicon = false;
+  bool drag_started = false;
+
+  chrome::DoBookmarkDragCallback cb = base::BindLambdaForTesting(
+      [&](std::unique_ptr<ui::OSExchangeData> drag_data,
+          gfx::NativeView native_view, ui::mojom::DragEventSource source,
+          gfx::Point point, int operation) {
+        drag_started = true;
+        EXPECT_FALSE(in_favicon_observer_notification);
+        EXPECT_TRUE(trailing_observer_saw_loaded_favicon);
+        const BookmarkNode* live_node = model->GetNodeById(node_id);
+        ASSERT_NE(nullptr, live_node);
+        EXPECT_TRUE(live_node->is_favicon_loaded());
+        run_loop.Quit();
+      });
+
+  constexpr int kDragNodeIndex = 0;
+  chrome::DragBookmarksForTest(
+      browser()->GetProfile(),
+      {{node},
+       kDragNodeIndex,
+       browser()->GetTabStripModel()->GetActiveWebContents(),
+       ui::mojom::DragEventSource::kMouse,
+       kExpectedPoint},
+      std::move(cb));
+
+  // Register a trailing observer *after* DragBookmarksForTest() so it runs
+  // after BookmarkDragHelper in BookmarkModel::observers_.
+  testing::NiceMock<bookmarks::MockBookmarkModelObserver> trailing_observer;
+  base::ScopedObservation<BookmarkModel, bookmarks::BookmarkModelObserver>
+      trailing_observation(&trailing_observer);
+  trailing_observation.Observe(model);
+  ON_CALL(trailing_observer, BookmarkNodeFaviconChanged)
+      .WillByDefault([&](const BookmarkNode* changed_node) {
+        if (changed_node->id() != node_id) {
+          return;
+        }
+        in_favicon_observer_notification = true;
+        // Drag callback must not have run synchronously inside
+        // BookmarkDragHelper's earlier observer notification.
+        EXPECT_FALSE(drag_started);
+        if (changed_node->is_favicon_loaded()) {
+          trailing_observer_saw_loaded_favicon = true;
+        }
+        in_favicon_observer_notification = false;
+      });
+
+  // Invalidate the favicon while the initial load is still in flight; this
+  // must re-request the favicon rather than launching the drag prematurely.
+  model->OnFaviconsChanged({kPageUrl}, kFaviconUrl);
+  EXPECT_FALSE(drag_started);
+
+  run_loop.Run();
+  EXPECT_TRUE(drag_started);
+}
+
+// Verifies that removing the dragged bookmark before the deferred drag task
+// executes cleanly cancels the drag without UAF.
+IN_PROC_BROWSER_TEST_F(BookmarkBrowsertest,
+                       DraggedBookmarkRemovedBeforeDeferredDragStarts) {
+  BookmarkModel* model = WaitForBookmarkModel(browser()->GetProfile());
+  const GURL kPageUrl("http://www.google.com");
+  const BookmarkNode* root = model->bookmark_bar_node();
+  const BookmarkNode* node = model->AddURL(root, 0, u"foo", kPageUrl);
+  const int64_t node_id = node->id();
+  ASSERT_FALSE(node->is_favicon_loaded());
+
+  // Register a leading observer *before* DragBookmarksForTest() so that when
+  // the favicon load finishes, it queues a non-reentrant BookmarkModel::Remove
+  // task ahead of BookmarkDragHelper's deferred drag task on the UI runner.
+  base::RunLoop favicon_loaded_loop;
+  testing::NiceMock<bookmarks::MockBookmarkModelObserver> leading_observer;
+  base::ScopedObservation<BookmarkModel, bookmarks::BookmarkModelObserver>
+      leading_observation(&leading_observer);
+  leading_observation.Observe(model);
+  ON_CALL(leading_observer, BookmarkNodeFaviconChanged)
+      .WillByDefault([&](const BookmarkNode* changed_node) {
+        if (changed_node->id() == node_id &&
+            changed_node->is_favicon_loaded()) {
+          base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+              FROM_HERE, base::BindLambdaForTesting([&] {
+                if (const BookmarkNode* target = model->GetNodeById(node_id)) {
+                  model->Remove(target,
+                                bookmarks::metrics::BookmarkEditSource::kOther,
+                                FROM_HERE);
+                }
+                favicon_loaded_loop.Quit();
+              }));
+        }
+      });
+
+  bool drag_started = false;
+  chrome::DoBookmarkDragCallback cb = base::BindLambdaForTesting(
+      [&](std::unique_ptr<ui::OSExchangeData>, gfx::NativeView,
+          ui::mojom::DragEventSource, gfx::Point,
+          int) { drag_started = true; });
+
+  chrome::DragBookmarksForTest(
+      browser()->GetProfile(),
+      {{node},
+       /*drag_node_index=*/0,
+       browser()->GetTabStripModel()->GetActiveWebContents(),
+       ui::mojom::DragEventSource::kMouse,
+       gfx::Point(100, 100)},
+      std::move(cb));
+
+  favicon_loaded_loop.Run();
+  // Post a trailing task on the FIFO UI task runner so the queued
+  // OnDelayedBookmarkIconLoaded task runs first, then confirm cancellation.
+  base::RunLoop drain_posted_task_loop;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, drain_posted_task_loop.QuitClosure());
+  drain_posted_task_loop.Run();
+  EXPECT_FALSE(drag_started);
+}
+
 // Provides coverage for the Bookmark Manager bookmark drag and drag image
 // generation for dragging multiple bookmarks.
 IN_PROC_BROWSER_TEST_F(BookmarkBrowsertest, DragMultipleBookmarks) {
@@ -1038,6 +1178,54 @@ IN_PROC_BROWSER_TEST_F(BookmarkPrerenderBrowsertest,
   prerender_test_helper().NavigatePrimaryPage(bookmark_url);
   EXPECT_TRUE(host_observer.was_activated());
   EXPECT_TRUE(bookmark_observer.is_starred());
+}
+
+IN_PROC_BROWSER_TEST_F(BookmarkBrowsertest, PickUpCujEvents) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  BookmarkModel* bookmark_model = WaitForBookmarkModel(browser()->GetProfile());
+  const BookmarkNode* bbar = bookmark_model->bookmark_bar_node();
+  const BookmarkNode* node1 = bookmark_model->AddURL(
+      bbar, 0, u"One", embedded_test_server()->GetURL("/title1.html"));
+  const BookmarkNode* node2 = bookmark_model->AddURL(
+      bbar, 1, u"Two", embedded_test_server()->GetURL("/title2.html"));
+
+  int enter_count = 0;
+  auto enter_sub = ui::ElementTracker::GetElementTracker()
+                       ->AddCustomEventInAnyContextCallback(
+                           kPickUpEnteredViaBookmarkEventId,
+                           base::BindLambdaForTesting(
+                               [&](ui::TrackedElement*) { ++enter_count; }));
+
+  // Bookmark bar / menu / side panel (DoOpen): foreground new tab & current
+  // tab.
+  bookmarks::OpenAllIfAllowed(
+      browser(), {node1}, ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+  bookmarks::OpenAllIfAllowed(browser(), {node1},
+                              ui::mojom::WindowOpenDisposition::kCurrentTab);
+  EXPECT_EQ(enter_count, 2);
+
+  // chrome://bookmarks manager (bookmarkManagerPrivate): new tab & new window.
+  ASSERT_TRUE(
+      ui_test_utils::NavigateToURL(browser(), GURL("chrome://bookmarks/")));
+  content::WebContents* manager =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  ui_test_utils::TabAddedWaiter tab_added(browser());
+  content::ExecuteScriptAsync(
+      manager,
+      content::JsReplace("chrome.bookmarkManagerPrivate.openInNewTab($1, "
+                         "{active: true, split: false});",
+                         base::NumberToString(node1->id())));
+  tab_added.Wait();
+  EXPECT_EQ(enter_count, 3);
+
+  ui_test_utils::BrowserCreatedObserver browser_created;
+  content::ExecuteScriptAsync(
+      manager,
+      content::JsReplace(
+          "chrome.bookmarkManagerPrivate.openInNewWindow([$1], false);",
+          base::NumberToString(node2->id())));
+  ASSERT_NE(browser_created.Wait(), nullptr);
+  EXPECT_EQ(enter_count, 4);
 }
 
 #if BUILDFLAG(IS_CHROMEOS)

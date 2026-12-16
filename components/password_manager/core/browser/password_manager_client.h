@@ -175,8 +175,8 @@ class PasswordManagerClient {
   bool IsFillingEnabled(const url::Origin& origin) const;
 
   // Checks if filling is enabled on the current page. Filling is disabled in
-  // the presence of SSL errors on a page. `origin` describes the origin to fill
-  // the password for.
+  // the presence of SSL errors or untrusted active content on a page. `origin`
+  // describes the origin to fill the password for.
   //
   // Opaque origins (e.g., sandboxed iframes or data URLs) are blocked from
   // filling for security reasons.
@@ -638,7 +638,11 @@ class PasswordManagerClient {
   virtual UndoPasswordChangeController* GetUndoPasswordChangeController();
 
   // Returns true if an actor task is actively actuating on the tab/web state.
-  virtual bool IsActorTaskActive();
+  virtual bool IsActorTaskActive() const;
+
+  // Returns true if an actor task is associated with the tab/web state,
+  // including when paused or interrupted.
+  virtual bool HasActorTaskOnTab() const;
 
   // Notifies the client that a password fill event occurred.
   virtual void OnPasswordFilled(PasswordManagerDriver* driver);

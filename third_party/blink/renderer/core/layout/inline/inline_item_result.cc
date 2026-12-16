@@ -13,7 +13,7 @@
 namespace blink {
 
 InlineItemResult::InlineItemResult(const InlineItem& item,
-                                   unsigned index,
+                                   wtf_size_t index,
                                    const TextOffsetRange& text_offset,
                                    bool break_anywhere_if_overflow,
                                    bool should_create_line_box,
@@ -110,7 +110,7 @@ String InlineItemResult::ToString(const String& ifc_text_content,
   } else if (item->GetLayoutObject()) {
     builder.Append(item->GetLayoutObject()->ToString());
   }
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 TextFitBlockScale FindTextScaleInternal(const InlineItemResults& line_items,

@@ -17,6 +17,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/memory_coordinator/memory_consumer.h"
 #include "base/memory_coordinator/memory_limit.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
@@ -67,11 +68,14 @@ BASE_FEATURE(kAllowCrossOriginNotRestoredReasons,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kBackForwardCacheSize);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kBFCachePerformanceManagerPolicy);
 CONTENT_EXPORT extern const base::FeatureParam<int>
     kBackForwardCacheSizeCacheSize;
 CONTENT_EXPORT extern const base::FeatureParam<int>
     kBackForwardCacheSizeForegroundCacheSize;
+
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kBackForwardCacheSizeOnMemoryPressure);
+CONTENT_EXPORT extern const base::FeatureParam<int>
+    kBackForwardCacheSizeOnMemoryPressureCacheSize;
 
 // When a prioritized BFCache entry needs to be evicted, it will be kept
 // in the cache instead. Only the latest prioritized entry outside the limit
@@ -135,12 +139,12 @@ struct CONTENT_EXPORT BackForwardCacheCanStoreDocumentResultWithTree {
 //       in `RenderFrameHostImpl::StartBackForwardCacheEvictionTimer()` to
 //       evicts the outermost frame after
 //       `kDefaultTimeToLiveInBackForwardCacheInSeconds` seconds.
-// 2. In `performance_manager::policies::BFCachePolicy`:
-//    A. [Desktop-only] On moderate memory pressure, the number of entries in a
-//       visible tab's cache is pruned to
-//       `ForegroundCacheSizeOnModeratePressure()`. The number in a non-visible
-//       tab is pruned to `BackgroundCacheSizeOnModeratePressure()`.
-//    B. [Desktop-only] On critical memory pressure, the cache is cleared.
+// 2. Under memory pressure (via `base::MemoryConsumer`):
+//    A. On moderate memory pressure, the number of entries in a visible tab's
+//       cache is pruned to `kForegroundCacheSizeOnModeratePressure`. The number
+//       in a non-visible tab is pruned to
+//       `kBackgroundCacheSizeOnModeratePressure`.
+//    B. On critical memory pressure, the cache is cleared.
 class CONTENT_EXPORT BackForwardCacheImpl
     : public BackForwardCache,
       public RenderProcessHostInternalObserver,
@@ -193,6 +197,11 @@ class CONTENT_EXPORT BackForwardCacheImpl
     // The main document being stored.
     RenderFrameHostImpl* render_frame_host() {
       return stored_page_->render_frame_host();
+    }
+
+    const blink::mojom::FrameReplicationState& main_frame_replication_state()
+        const {
+      return stored_page_->main_frame_replication_state();
     }
 
     const StoredPage::RenderViewHostImplSafeRefSet& render_view_hosts() {
@@ -316,6 +325,13 @@ class CONTENT_EXPORT BackForwardCacheImpl
   base::expected<BackForwardCacheImpl::Entry*,
                  BackForwardCacheImpl::GetEntryFailureCase>
   GetOrEvictEntry(int navigation_entry_id);
+
+  // Returns true if a matching, non-evicted BackForwardCache entry exists for
+  // `navigation_entry_id` and is currently eligible to be restored. Unlike
+  // `GetOrEvictEntry()`, this does not evict ineligible entries or cancel
+  // ongoing navigations, making it safe for passive queries such as
+  // back-navigation prediction.
+  bool CanRestoreEntry(int navigation_entry_id);
 
   // During a history navigation, moves an entry out of the BackForwardCache
   // knowing its |navigation_entry_id|. |page_restore_params| includes
@@ -515,7 +531,7 @@ class CONTENT_EXPORT BackForwardCacheImpl
   // Stateful memory pressure helpers:
   // Returns true if the cache size follows the memory limit (stateful mode).
   bool IsStatefulMemoryPressureEnabled() const;
-  int GetConfiguredPressureLimit(base::MemoryLimit limit);
+  size_t GetConfiguredPressureLimit(base::MemoryLimit limit);
   BackForwardCacheMetrics::NotRestoredReason GetPressureReason(
       base::MemoryLimit limit);
   size_t GetTargetCacheSize();
@@ -572,6 +588,13 @@ class CONTENT_EXPORT BackForwardCacheImpl
 
   // Return the matching entry which has |page|.
   BackForwardCacheImpl::Entry* FindMatchingEntry(PageImpl& page);
+
+  // Returns the matching non-evicted entry for `navigation_entry_id`, or the
+  // reason none could be returned. Does not check restoration eligibility or
+  // trigger eviction.
+  base::expected<BackForwardCacheImpl::Entry*,
+                 BackForwardCacheImpl::GetEntryFailureCase>
+  FindNonEvictedEntry(int navigation_entry_id);
 
   void RenderViewHostNoLongerStoredInternal(RenderViewHostImpl* rvh);
 
@@ -766,7 +789,7 @@ class CONTENT_EXPORT BackForwardCacheImpl
   std::optional<base::TimeDelta> embedder_supplied_time_to_live_;
   std::optional<bool> embedder_supplied_cache_forward_entries_allowed_;
 
-  std::optional<base::MemoryConsumerRegistration> memory_consumer_registration_;
+  base::MemoryConsumerRegistration memory_consumer_registration_;
 
   base::WeakPtrFactory<BackForwardCacheImpl> weak_factory_;
 

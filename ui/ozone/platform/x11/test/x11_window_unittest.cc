@@ -10,6 +10,7 @@
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/test/task_environment.h"
 #include "build/build_config.h"
@@ -28,6 +29,7 @@
 #include "ui/gfx/native_ui_types.h"
 #include "ui/gfx/x/connection.h"
 #include "ui/gfx/x/sync.h"
+#include "ui/gfx/x/wm_sync.h"
 #include "ui/gfx/x/xproto.h"
 #include "ui/ozone/test/mock_platform_window_delegate.h"
 #include "ui/platform_window/extensions/x11_extension_delegate.h"
@@ -72,7 +74,7 @@ class TestPlatformWindowDelegate : public PlatformWindowDelegate {
   void OnDamageRect(const gfx::Rect& damaged_region) override {}
   void DispatchEvent(Event* event) override {}
   void OnCloseRequest() override {}
-  void OnClosed() override {}
+  void OnClosed() override { window_ = nullptr; }
   void OnWindowStateChanged(PlatformWindowState old_state,
                             PlatformWindowState new_state) override {
     state_ = new_state;
@@ -105,15 +107,22 @@ class TestPlatformWindowDelegate : public PlatformWindowDelegate {
 
   gfx::Insets CalculateInsetsInDIP(
       PlatformWindowState window_state) const override {
-    return insets_;
+    return (window_state == PlatformWindowState::kNormal ||
+            window_state == PlatformWindowState::kUnknown)
+               ? insets_
+               : gfx::Insets();
   }
+
+  bool CanMaximize() const override { return can_maximize_; }
 
   void set_window(X11Window* window) { window_ = window; }
   void set_insets(const gfx::Insets& insets) { insets_ = insets; }
+  void set_can_maximize(bool can_maximize) { can_maximize_ = can_maximize; }
 
  private:
   raw_ptr<X11Window> window_ = nullptr;
   gfx::Insets insets_;
+  bool can_maximize_ = false;
   gfx::AcceleratedWidget widget_ = gfx::kNullAcceleratedWidget;
   PlatformWindowState state_ = PlatformWindowState::kUnknown;
   PlatformWindowDelegate::BoundsChange changed_{false};
@@ -430,6 +439,112 @@ TEST_F(X11WindowTest, FrameTypeChangeUpdatesDecorationInsets) {
   delegate.set_window(nullptr);
 }
 
+// Windows that can't be maximized must not advertise the maximize function in
+// _MOTIF_WM_HINTS, or window managers like Muffin edge-tile them, e.g. a
+// Picture-in-Picture window dragged to a screen edge.
+// https://crbug.com/41399355
+TEST_F(X11WindowTest, MotifHintsOmitMaximizeWhenCannotMaximize) {
+  constexpr uint32_t kMwmHintsFunctions = 1u << 0;
+  constexpr uint32_t kMwmFuncMaximize = 1u << 4;
+  auto get_motif_hints = [](x11::Window window) {
+    std::vector<uint32_t> hints;
+    auto* connection = x11::Connection::Get();
+    connection->GetArrayProperty(window, connection->GetAtom("_MOTIF_WM_HINTS"),
+                                 &hints);
+    return hints;
+  };
+
+  TestPlatformWindowDelegate delegate;
+  delegate.set_can_maximize(false);
+  auto window =
+      CreateX11Window(&delegate, gfx::Rect(10, 10, 100, 100), nullptr);
+  const x11::Window x11_window = static_cast<x11::Window>(delegate.widget());
+  ASSERT_NE(x11_window, x11::Window::None);
+
+  std::vector<uint32_t> hints = get_motif_hints(x11_window);
+  ASSERT_EQ(5u, hints.size());
+  EXPECT_TRUE(hints[0] & kMwmHintsFunctions);
+  EXPECT_FALSE(hints[1] & kMwmFuncMaximize);
+  EXPECT_NE(0u, hints[1]);
+
+  // Once the window can be maximized, no function restrictions are set.
+  delegate.set_can_maximize(true);
+  window->SizeConstraintsChanged();
+  hints = get_motif_hints(x11_window);
+  ASSERT_EQ(5u, hints.size());
+  EXPECT_FALSE(hints[0] & kMwmHintsFunctions);
+}
+
+// Minimizing a window must leave _GTK_FRAME_EXTENTS at the pre-minimize value:
+// shadow extents when minimized from normal (https://crbug.com/40848605) and
+// unset when minimized from maximized (https://crbug.com/40811985).
+TEST_F(X11WindowTest, MinimizePreservesDecorationInsets) {
+  auto* connection = x11::Connection::Get();
+  auto supported_hints = connection->SetExtraWmSupportedHintsForTesting(
+      {connection->GetAtom("_GTK_FRAME_EXTENTS")});
+
+  TestPlatformWindowDelegate delegate;
+  constexpr gfx::Insets kInsets = gfx::Insets::TLBR(19, 22, 25, 22);
+  delegate.set_insets(kInsets);
+  auto window =
+      CreateX11Window(&delegate, gfx::Rect(100, 80, 900, 600), nullptr);
+  delegate.set_window(window.get());
+  window->Show(false);
+  {
+    base::RunLoop run_loop;
+    x11::WmSync wm_sync(connection, run_loop.QuitClosure(),
+                        /*sync_with_wm=*/true);
+    run_loop.Run();
+  }
+  connection->Sync();
+  connection->DispatchAll();
+  const auto x11_window = static_cast<x11::Window>(delegate.widget());
+  ASSERT_NE(x11_window, x11::Window::None);
+  ASSERT_TRUE(window->CanSetDecorationInsets());
+  EXPECT_EQ(std::vector<uint32_t>({22, 22, 19, 25}),
+            GetGtkFrameExtents(x11_window));
+
+  const x11::Atom net_wm_state = connection->GetAtom("_NET_WM_STATE");
+  const x11::Atom hidden = connection->GetAtom("_NET_WM_STATE_HIDDEN");
+  const x11::Atom max_horz =
+      connection->GetAtom("_NET_WM_STATE_MAXIMIZED_HORZ");
+  const x11::Atom max_vert =
+      connection->GetAtom("_NET_WM_STATE_MAXIMIZED_VERT");
+  auto set_wm_state = [&](const std::vector<x11::Atom>& atoms) {
+    if (atoms.empty()) {
+      connection->DeleteProperty(x11_window, net_wm_state);
+    } else {
+      connection->SetArrayProperty(x11_window, net_wm_state, x11::Atom::ATOM,
+                                   atoms);
+    }
+    connection->Sync();
+    connection->DispatchAll();
+  };
+
+  // Normal -> Minimized -> Normal: shadow extents stay published throughout.
+  set_wm_state({hidden});
+  EXPECT_EQ(PlatformWindowState::kMinimized, window->GetPlatformWindowState());
+  EXPECT_EQ(std::vector<uint32_t>({22, 22, 19, 25}),
+            GetGtkFrameExtents(x11_window));
+
+  set_wm_state({});
+  EXPECT_EQ(PlatformWindowState::kNormal, window->GetPlatformWindowState());
+  EXPECT_EQ(std::vector<uint32_t>({22, 22, 19, 25}),
+            GetGtkFrameExtents(x11_window));
+
+  // Maximized -> Minimized: extents are cleared on maximize and stay unset
+  // while minimized (X11 keeps MAXIMIZED_* alongside HIDDEN).
+  set_wm_state({max_horz, max_vert});
+  EXPECT_EQ(PlatformWindowState::kMaximized, window->GetPlatformWindowState());
+  EXPECT_TRUE(GetGtkFrameExtents(x11_window).empty());
+
+  set_wm_state({max_horz, max_vert, hidden});
+  EXPECT_EQ(PlatformWindowState::kMinimized, window->GetPlatformWindowState());
+  EXPECT_TRUE(GetGtkFrameExtents(x11_window).empty());
+
+  delegate.set_window(nullptr);
+}
+
 // https://crbug.com/898742: Test is flaky.
 TEST_F(X11WindowTest, DISABLED_Shape) {
   if (!IsShapeExtensionAvailable())
@@ -678,16 +793,38 @@ TEST_F(X11WindowTest, SetInputRegionDegenerateRects) {
   delegate.set_window(nullptr);
 }
 
-// Flaky on Linux ASAN and ChromeOS. https://crbug.com/1291868
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
-#define MAYBE_WindowManagerTogglesFullscreen \
-  DISABLED_WindowManagerTogglesFullscreen
-#else
-#define MAYBE_WindowManagerTogglesFullscreen WindowManagerTogglesFullscreen
-#endif
+// A window that doesn't accept events has an empty input region, which
+// SetInputRegion() doesn't reset.
+TEST_F(X11WindowTest, NoInputRegionWhenNotAcceptingEvents) {
+  if (!IsShapeExtensionAvailable()) {
+    return;
+  }
+
+  TestPlatformWindowDelegate delegate;
+  PlatformWindowInitProperties init_params(gfx::Rect(30, 80, 800, 600));
+  init_params.accept_events = false;
+  auto window = std::make_unique<X11Window>(&delegate);
+  window->Initialize(std::move(init_params));
+  delegate.set_window(window.get());
+  window->Show(false);
+
+  const auto x11_window = static_cast<x11::Window>(delegate.widget());
+  ASSERT_NE(x11_window, x11::Window::None);
+
+  auto* connection = x11::Connection::Get();
+  connection->DispatchAll();
+  EXPECT_TRUE(GetInputShapeRects(x11_window).empty());
+
+  window->SetInputRegion(std::nullopt);
+  connection->DispatchAll();
+  EXPECT_TRUE(GetInputShapeRects(x11_window).empty());
+
+  delegate.set_window(nullptr);
+}
+
 // Test that the widget reacts on changes in fullscreen state initiated by the
 // window manager (e.g. via a window manager accelerator key).
-TEST_F(X11WindowTest, MAYBE_WindowManagerTogglesFullscreen) {
+TEST_F(X11WindowTest, WindowManagerTogglesFullscreen) {
   auto* connection = x11::Connection::Get();
   if (!connection->WmSupportsHint(
           connection->GetAtom("_NET_WM_STATE_FULLSCREEN"))) {
@@ -703,60 +840,163 @@ TEST_F(X11WindowTest, MAYBE_WindowManagerTogglesFullscreen) {
   x11::Window x11_window = window->window();
   window->Show(false);
 
-  connection->DispatchAll();
+  // `WMStateWaiter` reads _NET_WM_STATE directly from the server, so it may
+  // observe the window manager's update before `X11Window` has processed the
+  // corresponding PropertyNotify. Round-trip and dispatch pending events so
+  // `X11Window` sees the latest state before checking it.
+  auto sync_and_dispatch = [connection]() {
+    connection->Sync();
+    connection->DispatchAll();
+  };
+  sync_and_dispatch();
 
   EXPECT_NE(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
 
-  gfx::Rect initial_bounds = window->GetBoundsInPixels();
+  // Window manager entering fullscreen on a normal window should not put the
+  // window into browser fullscreen mode (crbug.com/40664422).
   {
     WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", true);
-    window->SetFullscreen(true, display::kInvalidDisplayId);
+    ui::SendClientMessage(
+        x11_window, ui::GetX11RootWindow(),
+        connection->GetAtom("_NET_WM_STATE"),
+        {1,
+         static_cast<uint32_t>(connection->GetAtom("_NET_WM_STATE_FULLSCREEN")),
+         0, 1, 0});
     waiter.Wait();
+    sync_and_dispatch();
   }
-  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
+  EXPECT_NE(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
 
-  // Emulate the window manager exiting fullscreen via a window manager
-  // accelerator key.
   {
+    WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", false);
     ui::SendClientMessage(
         x11_window, ui::GetX11RootWindow(),
         connection->GetAtom("_NET_WM_STATE"),
         {0,
          static_cast<uint32_t>(connection->GetAtom("_NET_WM_STATE_FULLSCREEN")),
          0, 1, 0});
-
-    WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", false);
     waiter.Wait();
+    sync_and_dispatch();
   }
-
-  // Ensure it continues in browser fullscreen mode and bounds are restored to
-  // |initial_bounds|.
-  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
-  delegate.WaitForBoundsChange({false});
-  EXPECT_EQ(initial_bounds, window->GetBoundsInPixels());
-
-  // Emulate window resize (through X11 configure events) while in browser
-  // fullscreen mode and ensure bounds are tracked correctly.
-  initial_bounds.set_size({400, 400});
-  {
-    connection->ConfigureWindow({
-        .window = x11_window,
-        .width = initial_bounds.width(),
-        .height = initial_bounds.height(),
-    });
-    // Ensure that the task which is posted when a window is resized is run.
-    base::RunLoop().RunUntilIdle();
-  }
-  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
-  delegate.WaitForBoundsChange({false});
-  EXPECT_EQ(initial_bounds, window->GetBoundsInPixels());
-
-  // Calling Widget::SetFullscreen(false) should clear the widget's fullscreen
-  // state and clean things up.
-  window->SetFullscreen(false, display::kInvalidDisplayId);
   EXPECT_NE(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
-  delegate.WaitForBoundsChange({false});
-  EXPECT_EQ(initial_bounds, window->GetBoundsInPixels());
+
+  // Enter browser fullscreen mode via SetFullscreen(true).
+  {
+    WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", true);
+    window->SetFullscreen(true, display::kInvalidDisplayId);
+    // An unrelated _NET_WM_STATE update arriving before the WM sets
+    // _NET_WM_STATE_FULLSCREEN must not cancel the pending fullscreen state.
+    window->UpdateWindowProperties(
+        {connection->GetAtom("_NET_WM_STATE_FOCUSED")});
+    EXPECT_EQ(window->GetPlatformWindowState(),
+              PlatformWindowState::kFullScreen);
+    waiter.Wait();
+    sync_and_dispatch();
+  }
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
+
+  // Emulate the window manager exiting fullscreen via a window manager
+  // accelerator key (crbug.com/40260096). The platform window should exit
+  // fullscreen state and notify its delegate.
+  {
+    WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", false);
+    ui::SendClientMessage(
+        x11_window, ui::GetX11RootWindow(),
+        connection->GetAtom("_NET_WM_STATE"),
+        {0,
+         static_cast<uint32_t>(connection->GetAtom("_NET_WM_STATE_FULLSCREEN")),
+         0, 1, 0});
+    waiter.Wait();
+    sync_and_dispatch();
+  }
+
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kNormal);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kNormal);
+
+  delegate.set_window(nullptr);
+}
+
+// Test that minimizing a fullscreen window propagates kMinimized to the
+// delegate, and unminimizing restores kFullScreen (crbug.com/574355652).
+TEST_F(X11WindowTest, MinimizeAndRestoreFullscreen) {
+  auto* connection = x11::Connection::Get();
+  if (!connection->WmSupportsHint(
+          connection->GetAtom("_NET_WM_STATE_FULLSCREEN"))) {
+    return;
+  }
+
+  TestPlatformWindowDelegate delegate;
+  ShapedX11ExtensionDelegate x11_extension_delegate;
+  constexpr gfx::Rect bounds(100, 100, 100, 100);
+  x11_extension_delegate.set_guessed_bounds(bounds);
+  auto window = CreateX11Window(&delegate, bounds, &x11_extension_delegate);
+  delegate.set_window(window.get());
+  x11::Window x11_window = window->window();
+  window->Show(false);
+
+  auto sync_and_dispatch = [connection]() {
+    connection->Sync();
+    connection->DispatchAll();
+  };
+  sync_and_dispatch();
+
+  // Minimizing and unminimizing depend on the window manager's focus and
+  // iconify policies, which vary between bots, so simulate the resulting
+  // _NET_WM_STATE changes.
+  const x11::Atom fullscreen_atom =
+      connection->GetAtom("_NET_WM_STATE_FULLSCREEN");
+  const x11::Atom hidden_atom = connection->GetAtom("_NET_WM_STATE_HIDDEN");
+
+  // Enter browser fullscreen mode.
+  {
+    WMStateWaiter waiter(x11_window, "_NET_WM_STATE_FULLSCREEN", true);
+    window->SetFullscreen(true, display::kInvalidDisplayId);
+    // Minimizing and unminimizing before _NET_WM_STATE_FULLSCREEN is applied
+    // must not leave the window stuck in kMinimized.
+    window->UpdateWindowProperties({hidden_atom});
+    window->UpdateWindowProperties({});
+    EXPECT_EQ(window->GetPlatformWindowState(),
+              PlatformWindowState::kFullScreen);
+    EXPECT_NE(delegate.state(), PlatformWindowState::kMinimized);
+    waiter.Wait();
+    sync_and_dispatch();
+  }
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
+
+  // Minimize while fullscreen: _NET_WM_STATE_HIDDEN is set while
+  // _NET_WM_STATE_FULLSCREEN remains set.
+  window->UpdateWindowProperties({fullscreen_atom, hidden_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kMinimized);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kMinimized);
+
+  // Unminimize back to fullscreen: _NET_WM_STATE_HIDDEN is cleared while
+  // _NET_WM_STATE_FULLSCREEN remains set.
+  window->UpdateWindowProperties({fullscreen_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kFullScreen);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kFullScreen);
+
+  // Minimize again, then unminimize to normal (WM clears both HIDDEN and
+  // FULLSCREEN).
+  window->UpdateWindowProperties({fullscreen_atom, hidden_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kMinimized);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kMinimized);
+
+  window->UpdateWindowProperties({});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kNormal);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kNormal);
+
+  // External fullscreen on a normal window, minimized and unminimized, must not
+  // enter browser fullscreen or get stuck in kMinimized.
+  window->UpdateWindowProperties({fullscreen_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kNormal);
+  window->UpdateWindowProperties({fullscreen_atom, hidden_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kMinimized);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kMinimized);
+  window->UpdateWindowProperties({fullscreen_atom});
+  EXPECT_EQ(window->GetPlatformWindowState(), PlatformWindowState::kNormal);
+  EXPECT_EQ(delegate.state(), PlatformWindowState::kNormal);
+
+  delegate.set_window(nullptr);
 }
 
 // TODO(crbug.com/40820331): Flaky on both Linux and ChromeOS.
@@ -1082,5 +1322,130 @@ TEST_F(X11WindowTest, ActivatingOverrideRedirectWindowDeactivatesOthers) {
 
   delegate.set_window(nullptr);
 }
+
+// A window restored to a workspace other than the current one must not be
+// activated, since that makes some window managers (e.g. xfwm4) move it to
+// the current workspace. https://crbug.com/41454453
+TEST_F(X11WindowTest, ShowOnOtherWorkspaceDoesNotActivate) {
+  auto* connection = x11::Connection::Get();
+  int32_t current_desktop = 0;
+  if (!GetCurrentDesktop(&current_desktop)) {
+    GTEST_SKIP() << "Requires a window manager with workspaces.";
+  }
+  const int32_t other_desktop = current_desktop == 0 ? 1 : 0;
+
+  TestPlatformWindowDelegate delegate;
+  PlatformWindowInitProperties init_params(gfx::Rect(10, 10, 100, 100));
+  init_params.workspace = base::NumberToString(other_desktop);
+  auto window = std::make_unique<X11Window>(&delegate);
+  delegate.set_window(window.get());
+  window->Initialize(std::move(init_params));
+  const auto x11_window = static_cast<x11::Window>(delegate.widget());
+
+  window->Show(/*inactive=*/false);
+  window->Activate();
+  {
+    base::RunLoop run_loop;
+    x11::WmSync wm_sync(connection, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+
+  uint32_t user_time = 1;
+  EXPECT_TRUE(connection->GetPropertyAs(
+      x11_window, connection->GetAtom("_NET_WM_USER_TIME"), &user_time));
+  EXPECT_EQ(user_time, 0u);
+  int32_t desktop = -1;
+  EXPECT_TRUE(GetCurrentDesktop(&desktop));
+  EXPECT_EQ(desktop, current_desktop);
+  std::vector<x11::Atom> wm_state;
+  connection->GetArrayProperty(x11_window, connection->GetAtom("_NET_WM_STATE"),
+                               &wm_state);
+  EXPECT_FALSE(std::ranges::contains(
+      wm_state, connection->GetAtom("_NET_WM_STATE_DEMANDS_ATTENTION")));
+
+  delegate.set_window(nullptr);
+}
+
+#if !BUILDFLAG(IS_CHROMEOS)
+// A bubble with a managed parent window must be WM-managed with
+// WM_TRANSIENT_FOR instead of override_redirect so it does not float above
+// unrelated windows, while a bubble anchored to an override-redirect parent
+// (such as a menu) stays override_redirect. https://crbug.com/394644375
+// Guarded to !IS_CHROMEOS because ChromeOS X11Window unconditionally overrides
+// override_redirect based on UseTestConfigForPlatformWindows().
+TEST_F(X11WindowTest, BubbleWithManagedParentUsesTransientFor) {
+  auto* connection = x11::Connection::Get();
+
+  TestPlatformWindowDelegate parent_delegate;
+  auto parent =
+      CreateX11Window(&parent_delegate, gfx::Rect(10, 10, 200, 200), nullptr);
+  const auto parent_xwindow =
+      static_cast<x11::Window>(parent_delegate.widget());
+
+  TestPlatformWindowDelegate bubble_delegate;
+  PlatformWindowInitProperties bubble_params(gfx::Rect(50, 50, 100, 80));
+  bubble_params.type = PlatformWindowType::kBubble;
+  bubble_params.parent_widget = parent_delegate.widget();
+  auto bubble = std::make_unique<X11Window>(&bubble_delegate);
+  bubble_delegate.set_window(bubble.get());
+  bubble->Initialize(std::move(bubble_params));
+  const auto bubble_xwindow =
+      static_cast<x11::Window>(bubble_delegate.widget());
+
+  auto bubble_attrs = connection->GetWindowAttributes({bubble_xwindow}).Sync();
+  ASSERT_TRUE(bubble_attrs);
+  EXPECT_FALSE(bubble_attrs->override_redirect);
+
+  x11::Window transient_for = x11::Window::None;
+  EXPECT_TRUE(connection->GetPropertyAs(
+      bubble_xwindow, x11::Atom::WM_TRANSIENT_FOR, &transient_for));
+  EXPECT_EQ(transient_for, parent_xwindow);
+
+  x11::Atom window_type = x11::Atom::None;
+  EXPECT_TRUE(connection->GetPropertyAs(
+      bubble_xwindow, connection->GetAtom("_NET_WM_WINDOW_TYPE"),
+      &window_type));
+  EXPECT_EQ(window_type, connection->GetAtom("_NET_WM_WINDOW_TYPE_UTILITY"));
+
+  // A bubble anchored to an override-redirect parent (e.g. a menu) must remain
+  // override_redirect so it can stack above that parent.
+  TestPlatformWindowDelegate menu_delegate;
+  PlatformWindowInitProperties menu_params(gfx::Rect(20, 20, 100, 100));
+  menu_params.type = PlatformWindowType::kMenu;
+  auto menu = std::make_unique<X11Window>(&menu_delegate);
+  menu_delegate.set_window(menu.get());
+  menu->Initialize(std::move(menu_params));
+
+  TestPlatformWindowDelegate menu_bubble_delegate;
+  PlatformWindowInitProperties menu_bubble_params(gfx::Rect(60, 60, 100, 80));
+  menu_bubble_params.type = PlatformWindowType::kBubble;
+  menu_bubble_params.parent_widget = menu_delegate.widget();
+  auto menu_bubble = std::make_unique<X11Window>(&menu_bubble_delegate);
+  menu_bubble_delegate.set_window(menu_bubble.get());
+  menu_bubble->Initialize(std::move(menu_bubble_params));
+  const auto menu_bubble_xwindow =
+      static_cast<x11::Window>(menu_bubble_delegate.widget());
+
+  auto menu_bubble_attrs =
+      connection->GetWindowAttributes({menu_bubble_xwindow}).Sync();
+  ASSERT_TRUE(menu_bubble_attrs);
+  EXPECT_TRUE(menu_bubble_attrs->override_redirect);
+
+  x11::Window menu_transient_for = x11::Window::None;
+  EXPECT_FALSE(connection->GetPropertyAs(
+      menu_bubble_xwindow, x11::Atom::WM_TRANSIENT_FOR, &menu_transient_for));
+
+  x11::Atom menu_bubble_type = x11::Atom::None;
+  EXPECT_TRUE(connection->GetPropertyAs(
+      menu_bubble_xwindow, connection->GetAtom("_NET_WM_WINDOW_TYPE"),
+      &menu_bubble_type));
+  EXPECT_EQ(menu_bubble_type,
+            connection->GetAtom("_NET_WM_WINDOW_TYPE_NOTIFICATION"));
+
+  menu_bubble_delegate.set_window(nullptr);
+  menu_delegate.set_window(nullptr);
+  bubble_delegate.set_window(nullptr);
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
 
 }  // namespace ui

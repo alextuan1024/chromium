@@ -8,10 +8,11 @@
 
 #include "base/byte_size.h"
 #include "base/feature_list.h"
+#include "base/files/file_path.h"
+#include "base/functional/callback.h"
 #include "base/notreached.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
-#include "base/strings/to_string.h"
 #include "base/trace_event/traced_value.h"
 #include "base/unguessable_token.h"
 #include "components/download/public/common/download_create_info.h"
@@ -25,6 +26,7 @@
 #include "content/browser/devtools/protocol/audits_handler.h"
 #include "content/browser/devtools/protocol/browser_handler.h"
 #include "content/browser/devtools/protocol/device_access_handler.h"
+#include "content/browser/devtools/protocol/devtools_file_chooser_helper.h"
 #include "content/browser/devtools/protocol/emulation_handler.h"
 #include "content/browser/devtools/protocol/fedcm_handler.h"
 #include "content/browser/devtools/protocol/fetch_handler.h"
@@ -53,8 +55,10 @@
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/browser/web_package/signed_exchange_envelope.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/file_select_listener.h"
 #include "devtools_agent_host_impl.h"
 #include "devtools_instrumentation.h"
+#include "ipc/constants.mojom.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "net/base/features.h"
 #include "net/base/load_flags.h"
@@ -71,6 +75,7 @@
 #include "services/network/public/mojom/devtools_observer.mojom.h"
 #include "services/network/public/mojom/fetch_api.mojom-shared.h"
 #include "services/network/public/mojom/network_context.mojom.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
 
@@ -81,7 +86,6 @@ namespace {
 
 const char kExampleBrowserProcessDeprecation[] =
     "ExampleBrowserProcessDeprecation";
-const char kRelatedWebsiteSets[] = "RelatedWebsiteSets";
 
 template <typename Handler, typename... MethodArgs, typename... Args>
 void DispatchToAgents(DevToolsAgentHostImpl* host,
@@ -432,6 +436,14 @@ protocol::Audits::WebInstallIssueReason WebInstallIssueReasonToProtocol(
       return WebInstallIssueReasonEnum::ManifestMissingId;
     case blink::mojom::WebInstallIssueReason::kNoManifest:
       return WebInstallIssueReasonEnum::NoManifest;
+    case blink::mojom::WebInstallIssueReason::kManifestNetworkError:
+      return WebInstallIssueReasonEnum::ManifestNetworkError;
+    case blink::mojom::WebInstallIssueReason::kManifestParsingError:
+      return WebInstallIssueReasonEnum::ManifestParsingError;
+    case blink::mojom::WebInstallIssueReason::kManifestInvalidContentType:
+      return WebInstallIssueReasonEnum::ManifestInvalidContentType;
+    case blink::mojom::WebInstallIssueReason::kManifestRedirectNotAllowed:
+      return WebInstallIssueReasonEnum::ManifestRedirectNotAllowed;
   }
   NOTREACHED();
 }
@@ -451,6 +463,47 @@ std::unique_ptr<protocol::Audits::InspectorIssue> BuildWebInstallIssue(
           .Build();
   return protocol::Audits::InspectorIssue::Create()
       .SetCode(protocol::Audits::InspectorIssueCodeEnum::WebInstallIssue)
+      .SetDetails(std::move(protocol_issue_details))
+      .Build();
+}
+
+protocol::Audits::WebMCPToolRejectionReason WebMCPToolRejectionReasonToProtocol(
+    blink::mojom::WebMCPToolRejectionReason reason) {
+  namespace WebMCPToolRejectionReasonEnum =
+      protocol::Audits::WebMCPToolRejectionReasonEnum;
+  switch (reason) {
+    case blink::mojom::WebMCPToolRejectionReason::kUnspecified:
+      return WebMCPToolRejectionReasonEnum::Unspecified;
+    case blink::mojom::WebMCPToolRejectionReason::kSecurity:
+      return WebMCPToolRejectionReasonEnum::Security;
+    case blink::mojom::WebMCPToolRejectionReason::kThrottling:
+      return WebMCPToolRejectionReasonEnum::Throttling;
+    case blink::mojom::WebMCPToolRejectionReason::kQuality:
+      return WebMCPToolRejectionReasonEnum::Quality;
+    case blink::mojom::WebMCPToolRejectionReason::kScanPending:
+      return WebMCPToolRejectionReasonEnum::ScanPending;
+  }
+  NOTREACHED();
+}
+
+std::unique_ptr<protocol::Audits::InspectorIssue> BuildWebMCPToolRejectionIssue(
+    RenderFrameHostImpl* frame,
+    const blink::mojom::WebMCPToolRejectionIssueDetailsPtr& issue_details) {
+  auto web_mcp_tool_rejection_issue_details =
+      protocol::Audits::WebMCPToolRejectionIssueDetails::Create()
+          .SetReason(WebMCPToolRejectionReasonToProtocol(issue_details->reason))
+          .SetToolNames(std::make_unique<protocol::Array<protocol::String>>(
+              issue_details->tool_names))
+          .SetFrameId(frame->devtools_frame_token().ToString())
+          .Build();
+  auto protocol_issue_details =
+      protocol::Audits::InspectorIssueDetails::Create()
+          .SetWebMCPToolRejectionIssueDetails(
+              std::move(web_mcp_tool_rejection_issue_details))
+          .Build();
+  return protocol::Audits::InspectorIssue::Create()
+      .SetCode(
+          protocol::Audits::InspectorIssueCodeEnum::WebMCPToolRejectionIssue)
       .SetDetails(std::move(protocol_issue_details))
       .Build();
 }
@@ -654,8 +707,6 @@ const char* DeprecationIssueTypeToProtocol(
   switch (error_type) {
     case blink::mojom::DeprecationIssueType::kExampleBrowserProcessDeprecation:
       return kExampleBrowserProcessDeprecation;
-    case blink::mojom::DeprecationIssueType::kRelatedWebsiteSets:
-      return kRelatedWebsiteSets;
   }
 }
 
@@ -1588,6 +1639,10 @@ void CreateAndAddNavigationThrottles(NavigationThrottleRegistry& registry) {
     for (DevToolsAgentHostImpl* host : BrowserDevToolsAgentHost::Instances()) {
       host->auto_attacher()->CreateAndAddNavigationThrottles(registry);
     }
+    if (auto* agent_host = WebContentsDevToolsAgentHost::GetFor(
+            WebContentsImpl::FromFrameTreeNode(frame_tree_node))) {
+      agent_host->auto_attacher()->CreateAndAddNavigationThrottles(registry);
+    }
   }
 }
 
@@ -1641,12 +1696,10 @@ void ThrottleServiceWorkerMainScriptFetch(
 }
 
 void ThrottleWorkerMainScriptFetch(
-    const base::UnguessableToken& devtools_worker_token,
+    DedicatedWorkerDevToolsAgentHost* agent_host,
+    DedicatedWorkerDevToolsAgentHost* parent_worker_agent_host,
     const GlobalRenderFrameHostId& ancestor_render_frame_host_id,
     scoped_refptr<DevToolsThrottleHandle> throttle_handle) {
-  DedicatedWorkerDevToolsAgentHost* agent_host =
-      WorkerDevToolsManager::GetInstance().GetDevToolsHostFromToken(
-          devtools_worker_token);
   if (!agent_host) {
     return;
   }
@@ -1661,14 +1714,12 @@ void ThrottleWorkerMainScriptFetch(
   DispatchToAgents(ftn, &protocol::TargetHandler::AddWorkerThrottle, agent_host,
                    throttle_handle);
 
-  if (agent_host->GetParentId() !=
-      ftn->current_frame_host()->GetDevToolsFrameToken().ToString()) {
-    if (auto parent_host =
-            DevToolsAgentHostImpl::GetForId(agent_host->GetParentId())) {
-      DispatchToAgents(parent_host.get(),
-                       &protocol::TargetHandler::AddWorkerThrottle, agent_host,
-                       throttle_handle);
-    }
+  // Use the agent host of the parent worker that the browser holds. Do not
+  // find the parent worker by its ID in the global agent host map.
+  if (parent_worker_agent_host) {
+    DispatchToAgents(parent_worker_agent_host,
+                     &protocol::TargetHandler::AddWorkerThrottle, agent_host,
+                     throttle_handle);
   }
 }
 
@@ -1725,15 +1776,14 @@ DevToolsAgentHostImpl* GetDevToolsAgentHostForNetworkOverrides(
   return RenderFrameDevToolsAgentHost::GetFor(frame_tree_node);
 }
 
-void ApplyNetworkRequestOverrides(DevToolsAgentHostImpl* agent_host,
-                                  const GURL& request_url,
-                                  net::HttpRequestHeaders* headers,
-                                  bool* disable_cache,
-                                  bool* network_instrumentation_enabled,
-                                  bool* skip_service_worker,
-                                  bool* devtools_user_agent_overridden,
-                                  bool* devtools_accept_language_overridden,
-                                  GURL* referrer_override) {
+DevtoolsOverriddenOutputParams ApplyNetworkRequestOverrides(
+    DevToolsAgentHostImpl* agent_host,
+    const GURL& request_url,
+    net::HttpRequestHeaders* headers,
+    bool* disable_cache,
+    bool* network_instrumentation_enabled,
+    bool* skip_service_worker,
+    GURL* referrer_override) {
   for (auto* network : protocol::NetworkHandler::ForAgentHost(agent_host)) {
     if (!network->enabled()) {
       continue;
@@ -1748,15 +1798,7 @@ void ApplyNetworkRequestOverrides(DevToolsAgentHostImpl* agent_host,
                             referrer_override);
   }
 
-  DevtoolsOverriddenOutputParams output_params =
-      ApplyEmulationOverrides(agent_host, headers, request_url);
-  if (devtools_user_agent_overridden) {
-    *devtools_user_agent_overridden = output_params.user_agent_overridden;
-  }
-  if (devtools_accept_language_overridden) {
-    *devtools_accept_language_overridden =
-        output_params.accept_language_overridden;
-  }
+  return ApplyEmulationOverrides(agent_host, headers, request_url);
 }
 
 // Returns the value of `name` without the overrides of sessions whose client
@@ -1842,62 +1884,59 @@ void ApplyExtraHeadersForWebSocket(
     bool disable_cache = false;
     bool skip_service_worker = false;
     ApplyNetworkRequestOverrides(agent_host, url, headers, &disable_cache,
-                                 nullptr, &skip_service_worker, nullptr,
-                                 nullptr, nullptr);
+                                 nullptr, &skip_service_worker, nullptr);
   };
   if (RenderFrameHostImpl* frame = RenderFrameHostImpl::FromID(frame_id)) {
     if (FrameTreeNode* ftn = frame->frame_tree_node()) {
       apply_overrides(GetDevToolsAgentHostForNetworkOverrides(ftn));
     }
   }
-  if (devtools_worker_token && !devtools_worker_token->is_empty()) {
-    scoped_refptr<DevToolsAgentHostImpl> worker_agent_host =
-        DevToolsAgentHostImpl::GetForId(devtools_worker_token->ToString());
-    apply_overrides(worker_agent_host.get());
-  }
-}
-
-void ApplyAuctionNetworkRequestOverrides(
-    FrameTreeNode* frame_tree_node,
-    network::ResourceRequest* request,
-    bool* network_instrumentation_enabled) {
-  bool disable_cache = false;
-  DevToolsAgentHostImpl* agent_host =
-      GetDevToolsAgentHostForNetworkOverrides(frame_tree_node);
-  if (!agent_host) {
+  if (!devtools_worker_token || devtools_worker_token->is_empty()) {
     return;
   }
-  ApplyNetworkRequestOverrides(agent_host, request->url, &request->headers,
-                               &disable_cache, network_instrumentation_enabled,
-                               &request->skip_service_worker, nullptr, nullptr,
-                               nullptr);
-  if (disable_cache) {
-    request->load_flags = net::LOAD_BYPASS_CACHE;
+  // `frame_id` identifies the type of the worker. See the declaration. Find a
+  // worker only among the workers of its type. The browser makes the DevTools
+  // token of each worker.
+  if (frame_id.frame_routing_id != IPC::mojom::kRoutingIdNone) {
+    // A dedicated worker. Find it in the browser-owned WorkerDevToolsManager
+    // and not in the global agent host map.
+    apply_overrides(
+        WorkerDevToolsManager::GetInstance().GetDevToolsHostFromToken(
+            *devtools_worker_token));
+    return;
   }
+  // A shared worker or a service worker. Its token is the ID of its agent
+  // host. Do not apply the overrides of an agent host of a different type.
+  scoped_refptr<DevToolsAgentHostImpl> worker_agent_host =
+      DevToolsAgentHostImpl::GetForId(devtools_worker_token->ToString());
+  if (!worker_agent_host) {
+    return;
+  }
+  const std::string type = worker_agent_host->GetType();
+  if (type != DevToolsAgentHost::kTypeSharedWorker &&
+      type != DevToolsAgentHost::kTypeServiceWorker) {
+    return;
+  }
+  apply_overrides(worker_agent_host.get());
 }
 
-void ApplyNetworkRequestOverrides(
+DevtoolsOverriddenOutputParams ApplyNetworkRequestOverrides(
     FrameTreeNode* frame_tree_node,
     const GURL& url,
     blink::mojom::BeginNavigationParams* begin_params,
     bool* report_raw_headers,
-    bool* devtools_user_agent_overridden,
-    bool* devtools_accept_language_overridden,
     GURL* referrer_override) {
-  *devtools_user_agent_overridden = false;
-  *devtools_accept_language_overridden = false;
   bool disable_cache = false;
   DevToolsAgentHostImpl* agent_host =
       GetDevToolsAgentHostForNetworkOverrides(frame_tree_node);
   if (!agent_host) {
-    return;
+    return {};
   }
   net::HttpRequestHeaders headers;
   headers.AddHeadersFromString(begin_params->headers);
-  ApplyNetworkRequestOverrides(
+  DevtoolsOverriddenOutputParams output_params = ApplyNetworkRequestOverrides(
       agent_host, url, &headers, &disable_cache, report_raw_headers,
-      &begin_params->skip_service_worker, devtools_user_agent_overridden,
-      devtools_accept_language_overridden, referrer_override);
+      &begin_params->skip_service_worker, referrer_override);
   if (disable_cache) {
     begin_params->load_flags &=
         ~(net::LOAD_VALIDATE_CACHE | net::LOAD_SKIP_CACHE_VALIDATION |
@@ -1906,6 +1945,7 @@ void ApplyNetworkRequestOverrides(
   }
 
   begin_params->headers = headers.ToString();
+  return output_params;
 }
 
 bool RevertDisallowedNetworkOverridesOnRedirect(
@@ -2029,6 +2069,7 @@ bool MaybeCreateProxyForInterception(
     const base::UnguessableToken& frame_token,
     bool is_navigation,
     bool is_download,
+    const DevToolsCookieContext& cookie_context,
     network::mojom::URLLoaderFactoryOverride* agent_override,
     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
         header_client) {
@@ -2040,7 +2081,7 @@ bool MaybeCreateProxyForInterception(
   for (const auto& handler : std::views::reverse(handlers)) {
     had_interceptors |= handler->MaybeCreateProxyForInterception(
         process_id, storage_partition, frame_token, is_navigation, is_download,
-        agent_override, header_client);
+        cookie_context, agent_override, header_client);
   }
   return had_interceptors;
 }
@@ -2050,6 +2091,7 @@ bool MaybeCreateProxyForInterception(
 bool WillCreateURLLoaderFactoryParams::Run(
     bool is_navigation,
     bool is_download,
+    const DevToolsCookieContext& cookie_context,
     network::URLLoaderFactoryBuilder& factory_builder,
     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
     mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
@@ -2071,13 +2113,15 @@ bool WillCreateURLLoaderFactoryParams::Run(
   bool had_interceptors =
       MaybeCreateProxyForInterception<protocol::FetchHandler>(
           agent_host_, process_id_, storage_partition_, devtools_token_,
-          is_navigation, is_download, handler_override, header_client);
+          is_navigation, is_download, cookie_context, handler_override,
+          header_client);
 
   // TODO(caseq): assure deterministic order of browser agents (or sessions).
   for (auto* browser_agent_host : BrowserDevToolsAgentHost::Instances()) {
     had_interceptors |= MaybeCreateProxyForInterception<protocol::FetchHandler>(
         browser_agent_host, process_id_, storage_partition_, devtools_token_,
-        is_navigation, is_download, handler_override, header_client);
+        is_navigation, is_download, cookie_context, handler_override,
+        header_client);
   }
   if (!had_interceptors) {
     return false;
@@ -2172,16 +2216,36 @@ WillCreateURLLoaderFactoryParams::ForSharedWorker(SharedWorkerHost* host) {
 
 WillCreateURLLoaderFactoryParams
 WillCreateURLLoaderFactoryParams::ForWorkerMainScript(
-    DevToolsAgentHostImpl* agent_host,
+    network::mojom::RequestDestination request_destination,
+    const DedicatedWorkerHost* creator_worker,
     const base::UnguessableToken& worker_token,
     RenderFrameHostImpl& ancestor_render_frame_host) {
-  if (agent_host &&
-      agent_host->GetParentId() !=
-          ancestor_render_frame_host.GetDevToolsFrameToken().ToString()) {
-    if (auto parent_host =
-            DevToolsAgentHostImpl::GetForId(agent_host->GetParentId())) {
+  // Use the agent host of the parent worker that the browser holds. Do not
+  // find the parent worker by its ID in the global agent host map.
+  if (creator_worker) {
+    if (DedicatedWorkerDevToolsAgentHost* parent_host =
+            DedicatedWorkerDevToolsAgentHost::GetFor(creator_worker)) {
       return WillCreateURLLoaderFactoryParams(
-          parent_host.get(), worker_token,
+          parent_host, worker_token,
+          ancestor_render_frame_host.GetProcess()->GetDeprecatedID(),
+          ancestor_render_frame_host.GetProcess()->GetStoragePartition());
+    }
+  }
+  // The agent host of a frame that is not a local root is the agent host of
+  // its local root. For a dedicated worker of such a frame, use that agent host
+  // with the worker token. A shared worker always uses the parameters of the
+  // frame.
+  // A dedicated worker of a local root uses the frame token (see below), so
+  // the token is different for the two types of frame. This difference is
+  // existing behavior and not a goal. This function keeps it.
+  const bool is_dedicated_worker =
+      request_destination == network::mojom::RequestDestination::kWorker;
+  if (is_dedicated_worker && !creator_worker &&
+      !ancestor_render_frame_host.is_local_root()) {
+    if (DevToolsAgentHostImpl* local_root_host =
+            RenderFrameDevToolsAgentHost::GetFor(&ancestor_render_frame_host)) {
+      return WillCreateURLLoaderFactoryParams(
+          local_root_host, worker_token,
           ancestor_render_frame_host.GetProcess()->GetDeprecatedID(),
           ancestor_render_frame_host.GetProcess()->GetStoragePartition());
     }
@@ -2191,72 +2255,6 @@ WillCreateURLLoaderFactoryParams::ForWorkerMainScript(
   // the ancestor frame for the worker.
   return WillCreateURLLoaderFactoryParams::ForFrame(
       &ancestor_render_frame_host);
-}
-
-void OnAuctionWorkletNetworkRequestWillBeSent(
-    FrameTreeNodeId frame_tree_node_id,
-    const network::ResourceRequest& request,
-    base::TimeTicks timestamp) {
-  if (request.devtools_request_id->empty()) {
-    return;
-  }
-
-  network::mojom::URLRequestDevToolsInfoPtr request_info =
-      network::ExtractDevToolsInfo(request);
-
-  GURL initiator_url;
-  if (request.request_initiator.has_value()) {
-    initiator_url = request.request_initiator->GetURL();
-  }
-  // if we cannot get the loader_id from the parent, use an empty string.
-  std::string loader_id = "";
-  if (frame_tree_node_id) {
-    FrameTreeNode* ftn = FrameTreeNode::GloballyFindByID(frame_tree_node_id);
-
-    if (ftn == nullptr) {
-      return;
-    }
-    const std::optional<base::UnguessableToken>& devtools_navigation_token =
-        ftn->current_frame_host()->GetDevToolsNavigationToken();
-
-    if (devtools_navigation_token.has_value()) {
-      loader_id = devtools_navigation_token->ToString();
-    }
-
-    DispatchToAgents(
-        frame_tree_node_id, &protocol::NetworkHandler::RequestSent,
-        /*request_id=*/request.devtools_request_id.value(),
-        /*loader_id=*/loader_id, request.headers, *request_info,
-        /*initiator_type=*/protocol::Network::Initiator::TypeEnum::Other,
-        initiator_url,
-        /*initiator_devtools_request_id=*/"", /*frame_token=*/std::nullopt,
-        timestamp);
-  }
-}
-
-void OnAuctionWorkletNetworkResponseReceived(
-    FrameTreeNodeId frame_tree_node_id,
-    const std::string& request_id,
-    const std::string& loader_id,
-    const GURL& request_url,
-    const network::mojom::URLResponseHead& headers) {
-  network::mojom::URLResponseHeadDevToolsInfoPtr head_info =
-      network::ExtractDevToolsInfo(headers);
-  DispatchToAgents(frame_tree_node_id,
-                   &protocol::NetworkHandler::ResponseReceived, request_id,
-                   loader_id, request_url,
-                   /*resource_type=*/protocol::Network::ResourceTypeEnum::Other,
-                   *head_info, base::ToString(frame_tree_node_id));
-}
-
-void OnAuctionWorkletNetworkRequestComplete(
-    FrameTreeNodeId frame_tree_node_id,
-    const std::string& request_id,
-    const network::URLLoaderCompletionStatus& status) {
-  DispatchToAgents(frame_tree_node_id,
-                   &protocol::NetworkHandler::LoadingComplete, request_id,
-                   /*resource_type=*/protocol::Network::ResourceTypeEnum::Other,
-                   status);
 }
 
 void OnNavigationRequestWillBeSent(
@@ -2592,60 +2590,6 @@ const protocol::Audits::InspectorIssue& AddIssueToIssueStorage(
 
 namespace {
 
-std::unique_ptr<protocol::Audits::InspectorIssue>
-BuildUserReidentificationIssue(
-    const blink::mojom::UserReidentificationIssueDetailsPtr& issue_details) {
-  auto affected_request = issue_details->request.is_null()
-                              ? nullptr
-                              : protocol::Audits::AffectedRequest::Create()
-                                    .SetUrl(issue_details->request->url)
-                                    .Build();
-  auto source_code_location =
-      issue_details->sourceCodeLocation.is_null()
-          ? nullptr
-          : protocol::Audits::SourceCodeLocation::Create()
-                .SetUrl(issue_details->sourceCodeLocation->url.value())
-                .SetLineNumber(issue_details->sourceCodeLocation->line)
-                .SetColumnNumber(issue_details->sourceCodeLocation->column)
-                .Build();
-  std::string issue_type;
-  switch (issue_details->type) {
-    case blink::mojom::UserReidentificationIssueType::kBlockedFrameNavigation:
-      issue_type = protocol::Audits::UserReidentificationIssueTypeEnum::
-          BlockedFrameNavigation;
-      break;
-    case blink::mojom::UserReidentificationIssueType::kBlockedSubresource:
-      issue_type = protocol::Audits::UserReidentificationIssueTypeEnum::
-          BlockedSubresource;
-      break;
-    case blink::mojom::UserReidentificationIssueType::kNoisedCanvasReadback:
-      issue_type = protocol::Audits::UserReidentificationIssueTypeEnum::
-          NoisedCanvasReadback;
-      break;
-    default:
-      NOTREACHED();
-  }
-  auto reidentification_issue_details =
-      protocol::Audits::UserReidentificationIssueDetails::Create()
-          .SetType(issue_type)
-          .SetRequest(std::move(affected_request))
-          .Build();
-
-  auto protocol_issue_details =
-      protocol::Audits::InspectorIssueDetails::Create()
-          .SetUserReidentificationIssueDetails(
-              std::move(reidentification_issue_details))
-          .Build();
-
-  auto issue = protocol::Audits::InspectorIssue::Create()
-                   .SetCode(protocol::Audits::InspectorIssueCodeEnum::
-                                UserReidentificationIssue)
-                   .SetDetails(std::move(protocol_issue_details))
-                   .Build();
-
-  return issue;
-}
-
 protocol::Audits::GenericIssueErrorType GenericIssueErrorTypeToProtocol(
     blink::mojom::GenericIssueErrorType error_type) {
   switch (error_type) {
@@ -2803,15 +2747,15 @@ void BuildAndReportBrowserInitiatedIssue(
     issue = BuildFederatedAuthUserInfoRequestIssue(
         info->details->federated_auth_user_info_request_details);
   } else if (info->code ==
-             blink::mojom::InspectorIssueCode::kUserReidentificationIssue) {
-    issue = BuildUserReidentificationIssue(
-        info->details->user_reidentification_issue_details);
-  } else if (info->code ==
              blink::mojom::InspectorIssueCode::kEmailVerificationRequestIssue) {
     issue = BuildEmailVerificationRequestIssue(
         info->details->email_verification_request_details);
   } else if (info->code == blink::mojom::InspectorIssueCode::kWebInstallIssue) {
     issue = BuildWebInstallIssue(info->details->web_install_issue_details);
+  } else if (info->code ==
+             blink::mojom::InspectorIssueCode::kWebMCPToolRejectionIssue) {
+    issue = BuildWebMCPToolRejectionIssue(
+        frame, info->details->web_mcp_tool_rejection_issue_details);
   } else if (info->code == blink::mojom::InspectorIssueCode::kGenericIssue) {
     issue = BuildGenericIssue(info->details->generic_issue_details);
   } else {
@@ -3037,9 +2981,9 @@ void OnWorkerMainScriptRequestWillBeSent(
   // Note: we apply overrides from the owner frame to match the behavior in the
   // renderer.
   bool disable_cache = false;
-  ApplyNetworkRequestOverrides(
-      effective_host, request.url, &request.headers, &disable_cache, nullptr,
-      &request.skip_service_worker, nullptr, nullptr, nullptr);
+  ApplyNetworkRequestOverrides(effective_host, request.url, &request.headers,
+                               &disable_cache, nullptr,
+                               &request.skip_service_worker, nullptr);
   if (disable_cache) {
     request.load_flags &=
         ~(net::LOAD_VALIDATE_CACHE | net::LOAD_SKIP_CACHE_VALIDATION |
@@ -3090,6 +3034,61 @@ void CleanUpDeviceRequestPrompt(RenderFrameHost* render_frame_host,
                    prompt_info);
 }
 
+namespace {
+
+std::vector<protocol::PageHandler*> FindFileChooserInterceptingHandlers(
+    RenderFrameHost& render_frame_host) {
+  auto& rfh_impl = static_cast<RenderFrameHostImpl&>(render_frame_host);
+  FrameTreeNode* ftn = rfh_impl.frame_tree_node();
+  if (!ftn) {
+    return {};
+  }
+  DevToolsAgentHostImpl* agent_host = RenderFrameDevToolsAgentHost::GetFor(ftn);
+  if (!agent_host) {
+    return {};
+  }
+  std::vector<protocol::PageHandler*> handlers;
+  for (auto* handler : protocol::PageHandler::ForAgentHost(agent_host)) {
+    if (handler->IsInterceptingFileChooserInBrowser()) {
+      handlers.push_back(handler);
+    }
+  }
+  return handlers;
+}
+
+}  // namespace
+
+std::optional<base::OnceClosure> MaybeInterceptFileChooser(
+    RenderFrameHost& render_frame_host,
+    ui::SelectFileDialog::Type type,
+    base::OnceCallback<void(std::optional<std::vector<base::FilePath>>)>
+        callback) {
+  std::vector<protocol::PageHandler*> handlers =
+      FindFileChooserInterceptingHandlers(render_frame_host);
+  if (handlers.empty()) {
+    return std::nullopt;
+  }
+  return protocol::PageHandler::InterceptFileChooser(
+      handlers, static_cast<RenderFrameHostImpl*>(&render_frame_host), type,
+      std::move(callback));
+}
+
+std::optional<base::OnceClosure> MaybeInterceptFileChooser(
+    RenderFrameHost& render_frame_host,
+    const blink::mojom::FileChooserParams& params,
+    scoped_refptr<FileSelectListener> listener) {
+  std::vector<protocol::PageHandler*> handlers =
+      FindFileChooserInterceptingHandlers(render_frame_host);
+  if (handlers.empty()) {
+    return std::nullopt;
+  }
+  return protocol::PageHandler::InterceptFileChooser(
+      handlers, static_cast<RenderFrameHostImpl*>(&render_frame_host),
+      protocol::ToSelectFileDialogType(params.mode),
+      base::BindOnce(&protocol::OnDevToolsFileChooserResultForListener,
+                     std::move(listener), params.mode));
+}
+
 void WillSendFedCmRequest(RenderFrameHost& render_frame_host,
                           bool* intercept,
                           bool* disable_delay) {
@@ -3135,12 +3134,8 @@ void WillSendWebIdNetworkRequest(
   }
 
   // Get the DevTools navigation token from the current frame host
-  const std::optional<base::UnguessableToken>& loader_id =
+  const base::UnguessableToken& loader_id =
       ftn->current_frame_host()->GetDevToolsNavigationToken();
-
-  if (!loader_id.has_value()) {
-    return;
-  }
 
   std::optional<base::UnguessableToken> frame_token =
       ftn->current_frame_host()->devtools_frame_token();
@@ -3151,9 +3146,8 @@ void WillSendWebIdNetworkRequest(
   }
 
   DispatchToAgents(ftn, &protocol::NetworkHandler::WebIdRequestWillBeSent,
-                   request.devtools_request_id.value(),
-                   loader_id.value().ToString(), request, request_body,
-                   initiator_url,
+                   request.devtools_request_id.value(), loader_id.ToString(),
+                   request, request_body, initiator_url,
                    WebIdDestinationToInitiatorType(request.destination),
                    WebIdDestinationToResourceType(request.destination),
                    frame_token, base::TimeTicks::Now());
@@ -3173,12 +3167,8 @@ void DidReceiveWebIdNetworkResponse(
   }
 
   // Get the DevTools navigation token from the current frame host
-  const std::optional<base::UnguessableToken>& loader_id =
+  const base::UnguessableToken& loader_id =
       ftn->current_frame_host()->GetDevToolsNavigationToken();
-
-  if (!loader_id.has_value()) {
-    return;
-  }
 
   const char* resource_type = WebIdDestinationToResourceType(destination);
 
@@ -3190,7 +3180,7 @@ void DidReceiveWebIdNetworkResponse(
         ftn->current_frame_host()->devtools_frame_token();
 
     DispatchToAgents(ftn, &protocol::NetworkHandler::ResponseReceived,
-                     devtools_request_id, loader_id.value().ToString(), url,
+                     devtools_request_id, loader_id.ToString(), url,
                      resource_type, *head_info, frame_token.value().ToString());
   }
 
@@ -3249,6 +3239,15 @@ void DidStartNavigating(FrameTreeNode& ftn,
                         const blink::mojom::NavigationType& navigation_type) {
   DispatchToAgents(&ftn, &protocol::PageHandler::DidStartNavigating, ftn, url,
                    loader_id, navigation_type);
+}
+
+base::UnguessableToken GetDevToolsFrameToken(RenderFrameHostImpl& rfh) {
+  RenderFrameHostImpl* local_root = &rfh;
+  while (!local_root->is_local_root()) {
+    local_root = local_root->GetParent();
+    CHECK(local_root);
+  }
+  return local_root->GetDevToolsFrameToken();
 }
 
 }  // namespace devtools_instrumentation

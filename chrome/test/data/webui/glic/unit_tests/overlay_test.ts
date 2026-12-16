@@ -59,6 +59,26 @@ suite('GlicOverlayTest', () => {
     assertFalse(document.body.classList.contains('floating'));
   });
 
+  test('PanelsAreNotInsetWithoutSafeArea', async () => {
+    remote.setOverlayState({loading: LoadingStyle.kSidePanel});
+    await remote.$.flushForTesting();
+
+    const loading = getElement('sidePanelLoading');
+    const header = loading.querySelector('.header');
+    const secondLine = loading.querySelector('.secondline');
+    assertTrue(!!header && !!secondLine, 'loading placeholders not found');
+    assertEquals(0, header.getBoundingClientRect().top);
+    assertEquals(window.innerHeight, secondLine.getBoundingClientRect().bottom);
+
+    remote.setOverlayState({error: ErrorPanelType.kError});
+    await remote.$.flushForTesting();
+
+    const showError = getElement('showError');
+    showError.hidden = false;
+    assertEquals(
+        window.innerHeight - 20, showError.getBoundingClientRect().bottom);
+  });
+
   test('ShowErrorPanels', async () => {
     const errorTypes: Array<{type: ErrorPanelType, id: string}> = [
       {type: ErrorPanelType.kOffline, id: 'offlinePanel'},
@@ -73,6 +93,10 @@ suite('GlicOverlayTest', () => {
       {type: ErrorPanelType.kSignIn, id: 'signInPanel'},
       {
         type: ErrorPanelType.kPendingProviderChangeGeminiToGeic,
+        id: 'providerChangePanel',
+      },
+      {
+        type: ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser,
         id: 'providerChangePanel',
       },
       {
@@ -93,6 +117,15 @@ suite('GlicOverlayTest', () => {
       },
       {
         type: ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic,
+        id: 'providerChangePanel',
+      },
+      {type: ErrorPanelType.kAssistantChoice, id: 'providerChangePanel'},
+      {
+        type: ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated,
+        id: 'providerChangePanel',
+      },
+      {
+        type: ErrorPanelType.kPendingProviderChangeGeicToGeminiUserInitiated,
         id: 'providerChangePanel',
       },
       {type: ErrorPanelType.kLocationMismatch, id: 'locationMismatchPanel'},
@@ -124,8 +157,8 @@ suite('GlicOverlayTest', () => {
   });
 
   test('ShowRelaunchPanelCopyForProviderChange', async () => {
-    const cases:
-        Array<{type: ErrorPanelType, header: string, body: string[]}> = [
+    const cases: Array<{type: ErrorPanelType, header: string, body: string[]}> =
+        [
           {
             type: ErrorPanelType.kPendingProviderChangeGeminiToGeic,
             header: 'relaunchRequiredGeminiToGeicNoticeHeader',
@@ -141,13 +174,25 @@ suite('GlicOverlayTest', () => {
             ],
           },
           {
+            type: ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser,
+            header: 'providerSwitchNoticeGeminiToGeicHeader',
+            body: [
+              'providerSwitchNoticeGeminiToGeic1',
+              'providerSwitchNoticeGeminiToGeic2',
+              'relaunchRequiredGeminiToGeicPriorUserNotice',
+            ],
+          },
+          {
             type: ErrorPanelType.kPendingProviderChangeGeicToOtherGeic,
             header: 'relaunchRequiredGeicToOtherGeicNoticeHeader',
-            body: ['relaunchRequiredGeicToOtherGeicNotice'],
+            body: [
+              'relaunchRequiredGeicToOtherGeicNotice',
+              'relaunchRequiredGeicToOtherGeicNotice2',
+            ],
           },
         ];
 
-    // Run the three-paragraph case between single-paragraph cases to check
+    // Run the three-paragraph cases between single-paragraph cases to check
     // that unused paragraphs are hidden again.
     for (const {type, header, body} of cases) {
       remote.setOverlayState({error: type});
@@ -167,26 +212,34 @@ suite('GlicOverlayTest', () => {
           assertTrue(paragraph.hidden);
         }
       }
+      assertFalse(getElement('relaunchButton').hidden);
+      assertTrue(getElement('continueButton').hidden);
     }
   });
 
   test('ShowProviderSwitchNoticeCopy', async () => {
-    const cases: Array<{type: ErrorPanelType, header: string, body: string}> =
+    const cases: Array<{type: ErrorPanelType, header: string, body: string[]}> =
         [
           {
             type: ErrorPanelType.kProviderSwitchNoticeGeminiToGeic,
             header: 'providerSwitchNoticeGeminiToGeicHeader',
-            body: 'providerSwitchNoticeGeminiToGeic',
+            body: [
+              'providerSwitchNoticeGeminiToGeic1',
+              'providerSwitchNoticeGeminiToGeic2',
+            ],
           },
           {
             type: ErrorPanelType.kProviderSwitchNoticeGeicToGemini,
             header: 'providerSwitchNoticeGeicToGeminiHeader',
-            body: 'providerSwitchNoticeGeicToGemini',
+            body: [
+              'providerSwitchNoticeGeicToGemini1',
+              'providerSwitchNoticeGeicToGemini2',
+            ],
           },
           {
             type: ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic,
             header: 'providerSwitchNoticeGeicToOtherGeicHeader',
-            body: 'providerSwitchNoticeGeicToOtherGeic',
+            body: ['providerSwitchNoticeGeicToOtherGeic'],
           },
         ];
 
@@ -198,12 +251,16 @@ suite('GlicOverlayTest', () => {
       assertEquals(
           loadTimeData.getString(header),
           getElement('providerChangeHeadline').textContent);
-      assertEquals(
-          loadTimeData.getString(body),
-          getElement('providerChangeBody1').textContent);
-      assertFalse(getElement('providerChangeBody1').hidden);
-      assertTrue(getElement('providerChangeBody2').hidden);
-      assertTrue(getElement('providerChangeBody3').hidden);
+      for (let i = 0; i < 3; i++) {
+        const paragraph = getElement(`providerChangeBody${i + 1}`);
+        const key = body[i];
+        if (key) {
+          assertFalse(paragraph.hidden);
+          assertEquals(loadTimeData.getString(key), paragraph.textContent);
+        } else {
+          assertTrue(paragraph.hidden);
+        }
+      }
       assertTrue(getElement('relaunchButton').hidden);
       assertFalse(getElement('continueButton').hidden);
     }
@@ -216,16 +273,96 @@ suite('GlicOverlayTest', () => {
     assertTrue(getElement('continueButton').hidden);
   });
 
+  test('ShowAssistantChoiceCopy', async () => {
+    remote.setOverlayState({error: ErrorPanelType.kAssistantChoice});
+    await remote.$.flushForTesting();
+
+    assertFalse(getElement('providerChangePanel').hidden);
+    assertEquals(
+        loadTimeData.getString('assistantChoiceHeader'),
+        getElement('providerChangeHeadline').textContent);
+    assertEquals(
+        loadTimeData.getString('assistantChoice1'),
+        getElement('providerChangeBody1').textContent);
+    assertEquals(
+        loadTimeData.getString('assistantChoice2'),
+        getElement('providerChangeBody2').textContent);
+    assertTrue(getElement('providerChangeBody3').hidden);
+    assertFalse(getElement('assistantChoiceButtons').hidden);
+    assertTrue(getElement('relaunchButton').hidden);
+    assertTrue(getElement('continueButton').hidden);
+
+    // The relaunch panel after the user switches hides the choice buttons.
+    remote.setOverlayState({
+      error: ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated,
+    });
+    await remote.$.flushForTesting();
+    assertEquals(
+        loadTimeData.getString(
+            'relaunchRequiredGeminiToGeicUserInitiatedHeader'),
+        getElement('providerChangeHeadline').textContent);
+    assertEquals(
+        loadTimeData.getString('relaunchRequiredGeminiToGeicUserInitiated'),
+        getElement('providerChangeBody1').textContent);
+    assertTrue(getElement('providerChangeBody2').hidden);
+    assertTrue(getElement('providerChangeBody3').hidden);
+    assertTrue(getElement('assistantChoiceButtons').hidden);
+    assertTrue(getElement('continueButton').hidden);
+    assertFalse(getElement('relaunchButton').hidden);
+
+    // The relaunch panel after the user keeps consumer Gemini while on Gemini
+    // Enterprise.
+    remote.setOverlayState({
+      error: ErrorPanelType.kPendingProviderChangeGeicToGeminiUserInitiated,
+    });
+    await remote.$.flushForTesting();
+    assertEquals(
+        loadTimeData.getString(
+            'relaunchRequiredGeicToGeminiUserInitiatedHeader'),
+        getElement('providerChangeHeadline').textContent);
+    assertEquals(
+        loadTimeData.getString('relaunchRequiredGeicToGeminiUserInitiated'),
+        getElement('providerChangeBody1').textContent);
+    assertTrue(getElement('providerChangeBody2').hidden);
+    assertTrue(getElement('assistantChoiceButtons').hidden);
+    assertTrue(getElement('continueButton').hidden);
+    assertFalse(getElement('relaunchButton').hidden);
+  });
+
+  test('SwitchingMovesFocusToRelaunchPanel', async () => {
+    remote.setOverlayState({error: ErrorPanelType.kAssistantChoice});
+    await remote.$.flushForTesting();
+    const acceptButton = getElement('assistantChoiceAcceptButton');
+    acceptButton.focus();
+    assertEquals(acceptButton, document.activeElement);
+
+    remote.setOverlayState({
+      error: ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated,
+    });
+    await remote.$.flushForTesting();
+
+    assertEquals(getElement('providerChangePanel'), document.activeElement);
+  });
+
   test('ButtonClicksNotifyHandler', () => {
     const clickCases:
         Array<{id: string, method: keyof GlicOverlayPageHandlerRemote}> = [
           {id: 'retry', method: 'onRetryClicked'},
           {id: 'reload', method: 'onRetryClicked'},
           {id: 'signInButton', method: 'onSignInClicked'},
+          {id: 'geicSignInButton', method: 'onSignInClicked'},
           {id: 'relaunchButton', method: 'onRelaunchClicked'},
           {
             id: 'continueButton',
             method: 'onProviderSwitchNoticeContinueClicked',
+          },
+          {
+            id: 'assistantChoiceAcceptButton',
+            method: 'onAssistantChoiceAcceptClicked',
+          },
+          {
+            id: 'assistantChoiceDeclineButton',
+            method: 'onAssistantChoiceDeclineClicked',
           },
           {id: 'profilePickerButton', method: 'onProfilePickerClicked'},
           {
@@ -284,7 +421,11 @@ suite('GlicOverlayTest', () => {
              [ErrorPanelType.kProviderSwitchNoticeGeminiToGeic,
               ErrorPanelType.kProviderSwitchNoticeGeicToGemini,
               ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic,
+              ErrorPanelType.kAssistantChoice,
+              ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated,
+              ErrorPanelType.kPendingProviderChangeGeicToGeminiUserInitiated,
               ErrorPanelType.kPendingProviderChangeGeminiToGeic,
+              ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser,
               ErrorPanelType.kPendingProviderChangeGeicToGemini,
               ErrorPanelType.kPendingProviderChangeGeicToOtherGeic,
     ]) {
@@ -321,5 +462,48 @@ suite('GlicOverlayTest', () => {
         {error: ErrorPanelType.kPendingProviderChangeGeicToOtherGeic});
     await remote.$.flushForTesting();
     assertEquals(relaunchButton, document.activeElement);
+  });
+
+  test('ShowSignInPanelConsumerAndGeicVariants', async () => {
+    const originalUsesGeicSignIn = loadTimeData.getBoolean('usesGeicSignIn');
+    try {
+      loadTimeData.overrideValues({usesGeicSignIn: false});
+      remote.setOverlayState({error: ErrorPanelType.kSignIn});
+      await remote.$.flushForTesting();
+
+      const consumerPanel = getElement('signInPanel');
+      const geicPanel = getElement('geicSignInPanel');
+      assertFalse(consumerPanel.hidden);
+      assertTrue(geicPanel.hidden);
+
+      loadTimeData.overrideValues({usesGeicSignIn: true});
+      remote.setOverlayState({error: ErrorPanelType.kSignIn});
+      await remote.$.flushForTesting();
+
+      assertTrue(consumerPanel.hidden);
+      assertFalse(geicPanel.hidden);
+      assertEquals('dialog', geicPanel.getAttribute('role'));
+      assertEquals('true', geicPanel.getAttribute('aria-modal'));
+      assertEquals(
+          'geicSignInHeadline', geicPanel.getAttribute('aria-labelledby'));
+      assertEquals(geicPanel, document.activeElement);
+      assertEquals(
+          loadTimeData.getString('geicSignInNoticeHeader'),
+          getElement('geicSignInHeadline').textContent?.trim());
+      assertEquals(
+          loadTimeData.getString('geicSignInNoticeActionButton'),
+          getElement('geicSignInButton').textContent?.trim());
+
+      // Incidental state refreshes while focus is inside the dialog must not
+      // steal focus from the active control.
+      const geicSignInButton = getElement('geicSignInButton');
+      geicSignInButton.focus();
+      assertEquals(geicSignInButton, document.activeElement);
+      remote.setOverlayState({error: ErrorPanelType.kSignIn});
+      await remote.$.flushForTesting();
+      assertEquals(geicSignInButton, document.activeElement);
+    } finally {
+      loadTimeData.overrideValues({usesGeicSignIn: originalUsesGeicSignIn});
+    }
   });
 });

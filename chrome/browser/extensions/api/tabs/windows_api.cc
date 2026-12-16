@@ -28,7 +28,6 @@
 #include "chrome/browser/extensions/open_tab_helper.h"
 #include "chrome/browser/extensions/window_controller.h"
 #include "chrome/browser/extensions/window_controller_list.h"
-#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -54,7 +53,6 @@
 #include "base/strings/stringprintf.h"
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/ui/browser_commands.h"
-#include "chrome/browser/ui/browser_init_state.h"
 #include "chrome/browser/ui/waap/window_creation.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/window_sizer/window_sizer.h"
@@ -319,7 +317,7 @@ class ScopedPinBrowserAtFront {
 // support on desktop android.
 bool IsLockedFullscreen(BrowserWindowInterface* browser) {
   if (features::IsUseUnifiedLockedStateControllerEnabled()) {
-    return chromeos::LockedStateController::From(browser)->IsLockedFullscreen();
+    return chromeos::LockedStateController::From(browser)->IsLocked();
   }
   return platform_util::IsBrowserLockedFullscreen(browser);
 }
@@ -935,21 +933,6 @@ ExtensionFunction::ResponseValue WindowsCreateFunction::OnBrowserWindowCreated(
     return Error(ExtensionTabUtil::kNoCurrentWindowError);
   }
 
-// Despite creating the window with initial_show_state() ==
-// ui::mojom::WindowShowState::kMinimized above, on Linux the window is not
-// created as minimized.
-// TODO(crbug.com/40254339): Remove this workaround when linux is fixed.
-// TODO(crbug.com/40254339): Find a fix for wayland as well.
-#if BUILDFLAG(IS_LINUX) && BUILDFLAG(SUPPORTS_OZONE_X11)
-  if (BrowserInitState::From(new_window)->initial_show_state() ==
-      ui::mojom::WindowShowState::kMinimized) {
-    new_window->GetWindow()->Minimize();
-    if (!weak_window) {
-      return Error(ExtensionTabUtil::kNoCurrentWindowError);
-    }
-  }
-#endif  // BUILDFLAG(IS_LINUX) && BUILDFLAG(SUPPORTS_OZONE_X11)
-
   // Lock the window fullscreen only after the new tab has been created
   // (otherwise the tabstrip is empty), and window()->show() has been called
   // (otherwise that resets the locked mode for devices in tablet mode).
@@ -1089,14 +1072,9 @@ ExtensionFunction::ResponseAction WindowsUpdateFunction::Run() {
   }
 
   // Prevent Picture-in-Picture windows from being updated to fullscreen,
-  // maximized, or minimized states (https://crbug.com/514080341). Also check
-  // `GetPictureInPictureOptions()` because a closing Document PiP window clears
-  // `PictureInPictureWindowManager`'s child pointer while async page unload is
-  // still in flight and its `WindowController` remains registered.
-  content::WebContents* active_contents = window_controller->GetActiveTab();
-  if (active_contents &&
-      (PictureInPictureWindowManager::IsChildWebContents(active_contents) ||
-       active_contents->GetPictureInPictureOptions().has_value())) {
+  // maximized, or minimized states (https://crbug.com/514080341).
+  if (tabs_util::IsPictureInPictureContents(
+          window_controller->GetActiveTab())) {
     if (show_state == ui::mojom::WindowShowState::kFullscreen ||
         show_state == ui::mojom::WindowShowState::kMaximized ||
         show_state == ui::mojom::WindowShowState::kMinimized) {

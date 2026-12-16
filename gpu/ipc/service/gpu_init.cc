@@ -60,6 +60,7 @@
 #if BUILDFLAG(ENABLE_VULKAN)
 #include "gpu/command_buffer/service/drm_modifiers_filter_vulkan.h"
 #endif
+#include "gpu/ipc/service/gpu_init_ozone.h"
 #include "ui/ozone/public/drm_modifiers_filter.h"
 #include "ui/ozone/public/ozone_platform.h"
 #include "ui/ozone/public/ozone_switches.h"
@@ -84,6 +85,8 @@
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
+#include "base/process/process_info.h"
+#include "gpu/config/gpu_crash_keys.h"
 #include "ui/gfx/android/android_surface_control_compat.h"
 #endif
 
@@ -446,6 +449,10 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
     crash_key.Set(
         command_line->GetSwitchValueASCII(switches::kGpuRecentCrashCount));
   }
+#if BUILDFLAG(IS_ANDROID)
+  crash_keys::gpu_uid_in_isolated_range.Set(
+      base::IsCurrentProcessUidInIsolatedRange() ? "true" : "false");
+#endif  // BUILDFLAG(IS_ANDROID)
   // Blocklist decisions based on basic GPUInfo may not be final. It might
   // need more context based GPUInfo. In such situations, switching to
   // SwiftShader needs to wait until creating a context.
@@ -690,6 +697,11 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
       }
     }
   }
+
+#if BUILDFLAG(IS_OZONE)
+  gpu_init_internal::MaybeDisableVulkanCompositing(gpu_feature_info_,
+                                                   gpu_preferences_);
+#endif  // BUILDFLAG(IS_OZONE)
 
   // Try to fall back to a valid GrContextType after GpuFeatureInfo is
   // computed. For example, if the gpu_preferences_.gr_context_type is
@@ -1025,9 +1037,9 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
       solid_color_factory =
           gl::CreateDCSurfaceSolidColorPoolFactory(d3d11_device);
     }
-    gl::InitializeDirectComposition(std::move(d3d11_device),
-                                    std::move(d3d12_command_queue),
-                                    std::move(solid_color_factory));
+    gl::TryInitializeDirectComposition(std::move(d3d11_device),
+                                       std::move(d3d12_command_queue),
+                                       std::move(solid_color_factory));
   }
 #endif  // BUILDFLAG(IS_WIN)
 

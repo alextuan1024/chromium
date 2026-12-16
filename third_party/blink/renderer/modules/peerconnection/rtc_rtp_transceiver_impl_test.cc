@@ -46,6 +46,8 @@
 
 namespace blink {
 
+namespace {
+
 class RTCRtpTransceiverImplTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -92,13 +94,15 @@ class RTCRtpTransceiverImplTest : public ::testing::Test {
         blink::MockWebRtcAudioTrack::Create(id).get());
     std::unique_ptr<blink::WebRtcMediaStreamTrackAdapterMap::AdapterRef>
         track_ref;
+    scoped_refptr<base::SingleThreadTaskRunner> signaling_runner =
+        signaling_task_runner();
     base::RunLoop run_loop;
     PostCrossThreadTask(
-        *signaling_task_runner(), FROM_HERE,
+        *signaling_runner, FROM_HERE,
         CrossThreadBindOnce(&RTCRtpTransceiverImplTest::
                                 CreateRemoteTrackAdapterOnSignalingThread,
                             CrossThreadUnretained(this),
-                            std::move(webrtc_track),
+                            std::move(webrtc_track), signaling_runner,
                             CrossThreadUnretained(&track_ref),
                             CrossThreadUnretained(&run_loop)));
     run_loop.Run();
@@ -187,10 +191,12 @@ class RTCRtpTransceiverImplTest : public ::testing::Test {
 
   void CreateRemoteTrackAdapterOnSignalingThread(
       webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> webrtc_track,
+      scoped_refptr<base::SingleThreadTaskRunner> signaling_runner,
       std::unique_ptr<blink::WebRtcMediaStreamTrackAdapterMap::AdapterRef>*
           track_ref,
       base::RunLoop* run_loop) {
-    *track_ref = track_map_->GetOrCreateRemoteTrackAdapter(webrtc_track.get());
+    *track_ref = track_map_->GetOrCreateRemoteTrackAdapter(
+        webrtc_track.get(), std::move(signaling_runner));
     run_loop->Quit();
   }
 
@@ -204,6 +210,8 @@ class RTCRtpTransceiverImplTest : public ::testing::Test {
   scoped_refptr<blink::WebRtcMediaStreamTrackAdapterMap> track_map_;
   webrtc::scoped_refptr<blink::MockPeerConnectionImpl> peer_connection_;
 };
+
+}  // namespace
 
 TEST_F(RTCRtpTransceiverImplTest, InitializeTransceiverState) {
   auto local_track_adapter = CreateLocalTrackAndAdapter("local_track");

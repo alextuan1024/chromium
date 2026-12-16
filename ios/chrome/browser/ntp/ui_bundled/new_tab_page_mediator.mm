@@ -10,13 +10,13 @@
 
 #import "base/apple/foundation_util.h"
 #import "base/cancelable_callback.h"
-#import "base/files/file_util.h"
+#import "base/check.h"
+#import "base/files/file_path.h"
 #import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "base/strings/sys_string_conversions.h"
-#import "base/task/thread_pool.h"
 #import "base/time/time.h"
 #import "base/trace_event/trace_event.h"
 #import "base/values.h"
@@ -28,8 +28,6 @@
 #import "components/ntp_tiles/pref_names.h"
 #import "components/omnibox/browser/aim_eligibility_service.h"
 #import "components/omnibox/browser/omnibox_pref_names.h"
-#import "components/omnibox/browser/omnibox_prefs.h"
-#import "components/omnibox/common/omnibox_features.h"
 #import "components/policy/core/common/policy_pref_names.h"
 #import "components/prefs/ios/pref_observer_bridge.h"
 #import "components/prefs/pref_change_registrar.h"
@@ -103,7 +101,6 @@
 #import "ios/chrome/browser/signin/model/signin_util.h"
 #import "ios/chrome/browser/sync/model/sync_observer_bridge.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
-#import "ios/chrome/browser/url_loading/model/url_loading_params.h"
 #import "ios/chrome/common/NSString+Chromium.h"
 #import "ios/chrome/common/ui/favicon/favicon_attributes.h"
 #import "ios/chrome/common/ui/util/image_util.h"
@@ -112,15 +109,10 @@
 #import "ios/web/public/navigation/navigation_item.h"
 #import "ios/web/public/navigation/navigation_manager.h"
 #import "ios/web/public/navigation/referrer.h"
-#import "ios/web/public/web_state.h"
 #import "skia/ext/skia_utils_ios.h"
 #import "ui/base/l10n/l10n_util.h"
 #import "ui/gfx/image/image.h"
 #import "url/gurl.h"
-
-@interface NewTabPageMediator (ImageFetcher)
-- (image_fetcher::ImageFetcherService*)imageFetcherService;
-@end
 
 namespace {
 
@@ -182,125 +174,6 @@ const net::NetworkTrafficAnnotationTag kTrafficAnnotation =
         }
         )");
 
-// Enum for the IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent
-// histogram.
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-// LINT.IfChange(NtpBackgroundCacheCleanupEvent)
-enum class NtpBackgroundCacheCleanupEvent {
-  // The cleanup was skipped because the user is a new background customization
-  // user.
-  kCleanupSkippedNewUser = 0,
-  // The cleanup was triggered (files deletion started).
-  kCleanupTriggered = 1,
-  // The cleanup completed successfully (files deleted).
-  kCleanupCompletedSuccess = 2,
-  // The cleanup failed to delete files.
-  kCleanupCompletedFailure = 3,
-  // The refetch of the current background was triggered.
-  kRefetchTriggered = 4,
-  // The refetch of the current background completed successfully.
-  kRefetchCompletedSuccess = 5,
-  // The refetch of the current background failed.
-  kRefetchCompletedFailure = 6,
-  kMaxValue = kRefetchCompletedFailure,
-};
-// LINT.ThenChange(/tools/metrics/histograms/metadata/ios/enums.xml)
-
-// Before M149, an upscaling and transcoding bug caused the image fetcher to
-// store unnecessarily large background images, making a cache cleanup
-// necessary. However, new background customization users (M149+) bypass this
-// step entirely since their caches are clean.
-void DisableImageFetcherCacheCleanupIfNeeded(PrefService* pref_service) {
-  // The default value for `kIosRecentlyUsedBackgrounds` is a list containing
-  // a single boolean `true`, which is used as a signal for a new user.
-  const auto& recently_used =
-      pref_service->GetList(prefs::kIosRecentlyUsedBackgrounds);
-  if (recently_used.size() == 1 && recently_used[0].is_bool() &&
-      recently_used[0].GetBool()) {
-    pref_service->SetBoolean(prefs::kIosImageFetcherShouldClearCache, false);
-    base::UmaHistogramEnumeration(
-        "IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent",
-        NtpBackgroundCacheCleanupEvent::kCleanupSkippedNewUser);
-  }
-}
-
-// Before M149, there was an upscale & transcoding issue on background images
-// stored in the image fetcher image cache resulting in storing very large files
-// increasing the memory footprint for no reason. This function has been
-// introduced after the fix to clean up the image cache and will be removed in
-// a future version of Chrome.
-void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
-                                      web::BrowserState* browser_state,
-                                      NewTabPageMediator* mediator,
-                                      HomeCustomBackground custom_background) {
-  if (!pref_service->GetBoolean(prefs::kIosImageFetcherShouldClearCache)) {
-    return;
-  }
-
-  base::UmaHistogramEnumeration(
-      "IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent",
-      NtpBackgroundCacheCleanupEvent::kCleanupTriggered);
-
-  base::FilePath cache_path = browser_state->GetStatePath();
-  base::FilePath storage_path =
-      cache_path.Append(FILE_PATH_LITERAL("image_data_storage"));
-
-  __weak NewTabPageMediator* weakMediator = mediator;
-  // Refetches the image.
-  void (^refetchCurrentImage)(void) = ^{
-    NewTabPageMediator* strongMediator = weakMediator;
-    if (!strongMediator) {
-      return;
-    }
-    // Refetch the image to populate the cache in the new format.
-    if (const sync_pb::NtpCustomBackground* ntpBackground =
-            std::get_if<sync_pb::NtpCustomBackground>(&custom_background)) {
-      image_fetcher::ImageFetcher* imageFetcher =
-          [strongMediator imageFetcherService]->GetImageFetcher(
-              image_fetcher::ImageFetcherConfig::kDiskCacheOnly);
-      GURL imageURL = GURL(ntpBackground->url());
-      image_fetcher::ImageFetcherParams params(kTrafficAnnotation,
-                                               kImageFetcherUmaClient);
-      params.set_transcode_format(
-          image_fetcher::ImageFetcherParams::TranscodeFormat::kJpeg);
-      imageFetcher->FetchImage(
-          imageURL,
-          base::BindOnce(^(const gfx::Image& image,
-                           const image_fetcher::RequestMetadata& metadata) {
-            bool success = !image.IsEmpty();
-            base::UmaHistogramEnumeration(
-                "IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent",
-                success
-                    ? NtpBackgroundCacheCleanupEvent::kCleanupCompletedSuccess
-                    : NtpBackgroundCacheCleanupEvent::kCleanupCompletedFailure);
-          }),
-          params);
-      base::UmaHistogramEnumeration(
-          "IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent",
-          NtpBackgroundCacheCleanupEvent::kRefetchTriggered);
-    }
-  };
-
-  base::ThreadPool::PostTaskAndReplyWithResult(
-      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
-      base::BindOnce(
-          ^(const base::FilePath& path) {
-            return base::DeletePathRecursively(path) &&
-                   base::CreateDirectory(path);
-          },
-          storage_path),
-      base::BindOnce(^(bool success) {
-        base::UmaHistogramEnumeration(
-            "IOS.HomeCustomization.Background.Ntp.CacheCleanupEvent",
-            success ? NtpBackgroundCacheCleanupEvent::kCleanupCompletedSuccess
-                    : NtpBackgroundCacheCleanupEvent::kCleanupCompletedFailure);
-        refetchCurrentImage();
-      }));
-
-  pref_service->SetBoolean(prefs::kIosImageFetcherShouldClearCache, false);
-}
-
 }  // namespace
 
 @interface NewTabPageMediator () <BooleanObserver,
@@ -313,14 +186,6 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
                                   SearchEngineObserving,
                                   SubscriptionEligibilityServiceObserving,
                                   SyncObserverModelBridge>
-
-@property(nonatomic, assign) ChromeAccountManagerService* accountManagerService;
-// TemplateURL used to get the search engine.
-@property(nonatomic, assign) TemplateURLService* templateURLService;
-// Authentication Service to get the current user's avatar.
-@property(nonatomic, assign) AuthenticationService* authService;
-// DiscoverFeed Service to display the Feed.
-@property(nonatomic, assign) DiscoverFeedService* discoverFeedService;
 
 @end
 
@@ -403,6 +268,15 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
   PrefBackedBoolean* _bottomOmniboxEnabled;
   raw_ptr<subscription_eligibility::SubscriptionEligibilityService>
       _subscriptionEligibilityService;
+  raw_ptr<PlaceholderService> _placeholderService;
+  raw_ptr<ChromeAccountManagerService> _accountManagerService;
+  // TemplateURL used to get the search engine.
+  raw_ptr<TemplateURLService> _templateURLService;
+  // Authentication Service to get the current user's avatar.
+  raw_ptr<AuthenticationService> _authService;
+  // DiscoverFeed Service to display the Feed.
+  raw_ptr<DiscoverFeedService> _discoverFeedService;
+  raw_ptr<web::WebState> _webState;
 }
 
 // Synthesized from NewTabPageMutator.
@@ -465,8 +339,8 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
     _browserViewVisibilityNotifierBrowserAgent =
         browserViewVisibilityNotifierBrowserAgent;
     // Listen for default search engine changes.
-    _searchEngineObserver = std::make_unique<SearchEngineObserverBridge>(
-        self, self.templateURLService);
+    _searchEngineObserver =
+        std::make_unique<SearchEngineObserverBridge>(self, _templateURLService);
     _syncService = syncService;
     _syncObserver = std::make_unique<SyncObserverBridge>(self, syncService);
     _imageUpdater = imageUpdater;
@@ -497,12 +371,11 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
       _bottomOmniboxEnabled.observer = self;
       [_bottomOmniboxEnabled.observer booleanDidChange:_bottomOmniboxEnabled];
     }
-    if (IsFullscreenRefactoringEnabled() && fullscreenBrowserAgent) {
-      _fullscreenBrowserAgent = fullscreenBrowserAgent;
-      _fullscreenBrowserAgentObserverBridge =
-          std::make_unique<FullscreenBrowserAgentObserverBridge>(
-              self, _fullscreenBrowserAgent);
-    }
+    CHECK(fullscreenBrowserAgent);
+    _fullscreenBrowserAgent = fullscreenBrowserAgent;
+    _fullscreenBrowserAgentObserverBridge =
+        std::make_unique<FullscreenBrowserAgentObserverBridge>(
+            self, _fullscreenBrowserAgent);
   }
   return self;
 }
@@ -522,10 +395,8 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 - (void)setScrollConsumer:(id<NewTabPageScrollConsumer>)scrollConsumer {
   _scrollConsumer = scrollConsumer;
   if (IsChromeNextIaEnabled()) {
-    if (_fullscreenBrowserAgent && IsFullscreenRefactoringEnabled()) {
-      [self.scrollConsumer
-          setFeedBottomInset:_fullscreenBrowserAgent->max_insets().bottom];
-    }
+    [self.scrollConsumer
+        setFeedBottomInset:_fullscreenBrowserAgent->max_insets().bottom];
   }
 }
 
@@ -549,6 +420,14 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
   _composeboxInputStateManager.delegate = nil;
   _composeboxInputStateManager = composeboxInputStateManager;
   _composeboxInputStateManager.delegate = self;
+}
+
+- (web::WebState*)webState {
+  return _webState.get();
+}
+
+- (void)setWebState:(web::WebState*)webState {
+  _webState = webState;
 }
 
 #pragma mark - NewTabPageMutator
@@ -594,15 +473,13 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 }
 
 - (void)setUp {
-  DisableImageFetcherCacheCleanupIfNeeded(_prefService);
-
-  self.templateURLService->Load();
+  _templateURLService->Load();
   [self updateModuleVisibilityForConsumer];
   [self.headerConsumer
       setVoiceSearchIsEnabled:ios::provider::IsVoiceSearchEnabled()];
 
   const TemplateURL* defaultSearchEngine =
-      self.templateURLService->GetDefaultSearchProvider();
+      _templateURLService->GetDefaultSearchProvider();
   NSString* dseName =
       defaultSearchEngine
           ? [NSString
@@ -654,8 +531,11 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
   _searchEngineObserver.reset();
   _identityObserverBridge.reset();
   _subscriptionEligibilityObserverBridge.reset();
-  self.accountManagerService = nil;
-  self.discoverFeedService = nullptr;
+  self.webState = nullptr;
+  _templateURLService = nullptr;
+  _authService = nullptr;
+  _accountManagerService = nullptr;
+  _discoverFeedService = nullptr;
   _prefChangeRegistrar.reset();
   _prefObserverBridge.reset();
   _prefService = nullptr;
@@ -699,6 +579,10 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
                                 ->GetNTPScrollPosition()];
 }
 
+- (PlaceholderService*)placeholderService {
+  return _placeholderService.get();
+}
+
 - (void)setPlaceholderService:(PlaceholderService*)placeholderService {
   _placeholderService = placeholderService;
 
@@ -720,9 +604,8 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
             (BrowserViewVisibilityState)currentState
                                     fromState:(BrowserViewVisibilityState)
                                                   previousState {
-  if (self.discoverFeedService && self.NTPVisible &&
-      [self isFeedHeaderVisible]) {
-    self.discoverFeedService->UpdateFeedViewVisibilityState(
+  if (_discoverFeedService && self.NTPVisible && [self isFeedHeaderVisible]) {
+    _discoverFeedService->UpdateFeedViewVisibilityState(
         self.contentCollectionView, currentState, previousState);
   }
 }
@@ -749,7 +632,7 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 
 - (void)searchEngineChanged {
   const TemplateURL* updatedDefaultSearchEngine =
-      self.templateURLService->GetDefaultSearchProvider();
+      _templateURLService->GetDefaultSearchProvider();
   if (_defaultSearchEngine == updatedDefaultSearchEngine) {
     return;
   }
@@ -770,7 +653,7 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 #pragma mark - IdentityManagerObserving
 
 - (void)batchOfPrimaryAccountChangesDidEnd {
-  _signedInIdentity = self.authService->GetPrimaryIdentity();
+  _signedInIdentity = _authService->GetPrimaryIdentity();
   [self updateAccountImage];
   [self updateAccountErrorBadge];
   if (IsImageGenerationQuickActionEnabled()) {
@@ -875,11 +758,6 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 
   UIColor* tintColor = image ? UIColor.whiteColor : nil;
   [self.logoMediator setLogoTintColor:tintColor];
-
-  if (self.webState) {
-    CleanupImageFetcherCacheIfNeeded(
-        _prefService, self.webState->GetBrowserState(), self, customBackground);
-  }
 }
 
 // Records any necessary logging for after a custom background loaded..
@@ -926,13 +804,13 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
     return;
   }
   _isAIMAllowed = aimAllowed;
-  if (_mediatorSetUp && _aiModeButtonServiceIOS) {
+  if (!_mediatorSetUp) {
+    return;
+  }
+  if (_aiModeButtonServiceIOS) {
     _aiModeButtonServiceIOS->RecordEntrypointShown(aimAllowed);
   }
-  // Only update the modules if the mediator has already been set up.
-  if (IsAIMEligibilityRefreshNTPModulesEnabled() && _mediatorSetUp) {
-    [self.NTPContentDelegate updateModuleVisibility];
-  }
+  [self.NTPContentDelegate updateModuleVisibility];
 }
 
 // Updates the availability of the AI Mode buttons in the Quick Actions row
@@ -984,12 +862,6 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
   }
 }
 
-// Opens web page for a menu item in the NTP.
-- (void)openMenuItemWebPage:(GURL)URL {
-  _URLLoader->Load(UrlLoadParams::InCurrentTab(URL));
-  // TODO(crbug.com/40693626): Add metrics.
-}
-
 // Updates the consumer with the current visibility of the NTP modules.
 - (void)updateModuleVisibilityForConsumer {
   self.consumer.mostVisitedVisible =
@@ -1034,29 +906,6 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
       updateADPBadgeWithErrorFound:primaryIdentityHasError
                               name:_signedInIdentity.userFullName
                              email:_signedInIdentity.userEmail];
-}
-
-// Helper method to handle the image response after fetching the background
-// image for the new tab page.
-- (void)handleBackgroundImageFetch:(const gfx::Image&)image {
-  [self.consumer setBackgroundImage:image.ToUIImage() framingCoordinates:nil];
-}
-
-// Helper method to handle displaying a user-uploaded background image
-// with the specified framing coordinates.
-- (void)handleUserUploadedImage:(UIImage*)image
-             framingCoordinates:
-                 (HomeCustomizationFramingCoordinates*)framingCoordinates {
-  if (!image) {
-    // Clear the corrupted data.
-    _backgroundCustomizationService->ClearCurrentUserUploadedBackground();
-    _backgroundCustomizationService->StoreCurrentTheme();
-    [self.consumer setBackgroundImage:nil framingCoordinates:nil];
-    return;
-  }
-
-  [self.consumer setBackgroundImage:image
-                 framingCoordinates:framingCoordinates];
 }
 
 // Updates the background based on the current customization settings.
@@ -1270,10 +1119,6 @@ void CleanupImageFetcherCacheIfNeeded(PrefService* pref_service,
 - (void)markSafariDataImportSetupListItemAsComplete {
   set_up_list_prefs::MarkItemComplete(GetApplicationContext()->GetLocalState(),
                                       SetUpListItemType::kSafariImport);
-}
-
-- (image_fetcher::ImageFetcherService*)imageFetcherService {
-  return _imageFetcherService;
 }
 
 #pragma mark - ComposeboxInputStateManagerDelegate

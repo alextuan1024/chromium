@@ -14,6 +14,7 @@
 
 #include "base/android/application_status_listener.h"
 #include "base/android/path_utils.h"
+#include "base/check_op.h"
 #include "base/containers/flat_set.h"
 #include "base/feature_list.h"
 #include "base/files/file.h"
@@ -65,6 +66,17 @@ constexpr bool kPreferCPUMemory = true;
 base::TimeDelta ComputeDelay(base::TimeDelta mean_time) {
   double uniform = base::RandDouble();
   return -std::log(1 - uniform) * mean_time;
+}
+
+void NotifyJpegTracker(ThumbnailCaptureTracker* tracker, bool success) {
+  if (!tracker) {
+    return;
+  }
+  if (success) {
+    tracker->SetWroteJpeg();
+  } else {
+    tracker->MarkJpegFailed();
+  }
 }
 
 }  // anonymous namespace
@@ -165,6 +177,39 @@ void ThumbnailCache::Remove(TabId tab_id) {
   RemoveFromReadQueue(tab_id);
 }
 
+void ThumbnailCache::Remap(TabId old_tab_id,
+                           TabId new_tab_id,
+                           std::unique_ptr<ThumbnailCaptureTracker,
+                                           base::OnTaskRunnerDeleter> tracker) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK_NE(old_tab_id, new_tab_id);
+
+  cache_.Remove(old_tab_id);
+  RemoveFromReadQueue(old_tab_id);
+  cache_.Remove(new_tab_id);
+  RemoveFromReadQueue(new_tab_id);
+
+  if (auto meta_iter = thumbnail_meta_data_.find(old_tab_id);
+      meta_iter != thumbnail_meta_data_.end()) {
+    ThumbnailMetaData meta_data = std::move(meta_iter->second);
+    thumbnail_meta_data_.erase(meta_iter);
+    thumbnail_meta_data_.insert_or_assign(new_tab_id, std::move(meta_data));
+  } else {
+    thumbnail_meta_data_.erase(new_tab_id);
+  }
+
+  etc1_helper_.Rename(old_tab_id, new_tab_id);
+
+  if (save_jpeg_thumbnails_) {
+    jpeg_helper_.Rename(
+        old_tab_id, new_tab_id,
+        base::BindOnce(&ThumbnailCache::PostRenameJpegTask,
+                       weak_factory_.GetWeakPtr(), std::move(tracker)));
+  } else if (tracker) {
+    tracker->MarkJpegFailed();
+  }
+}
+
 void ThumbnailCache::RemoveAllTabThumbnailsExceptForIds(
     std::vector<int> tab_ids) {
   jpeg_helper_.DeleteAllExceptForIds(tab_ids);
@@ -222,11 +267,6 @@ bool ThumbnailCache::CheckAndUpdateThumbnailMetaData(TabId tab_id,
     meta_data_iter->second = ThumbnailMetaData(current_time, url);
   }
   return true;
-}
-
-bool ThumbnailCache::IsInVisibleIds(TabId tab_id) {
-  return primary_tab_id_ == tab_id ||
-         std::ranges::contains(visible_ids_, tab_id);
 }
 
 void ThumbnailCache::UpdateVisibleIds(const std::vector<TabId>& priority,
@@ -512,15 +552,18 @@ void ThumbnailCache::PostWriteJpegTask(
     bool success) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  if (tracker) {
-    if (success) {
-      tracker->SetWroteJpeg();
-    } else {
-      tracker->MarkJpegFailed();
-    }
-  }
+  NotifyJpegTracker(tracker.get(), success);
 
   write_tasks_count_--;
+}
+
+void ThumbnailCache::PostRenameJpegTask(
+    std::unique_ptr<ThumbnailCaptureTracker, base::OnTaskRunnerDeleter> tracker,
+    bool success) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  base::UmaHistogramBoolean("Android.ThumbnailCache.UndoRemapResult", success);
+  NotifyJpegTracker(tracker.get(), success);
 }
 
 void ThumbnailCache::PostWriteEtc1Task() {

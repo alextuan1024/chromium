@@ -6,8 +6,10 @@
 
 #include <list>
 #include <memory>
+#include <ranges>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -260,7 +262,11 @@ class ContentVerifierTest : public ExtensionBrowserTest {
       const GURL& extension_resource) {
     TestExtensionRegistryObserver unload_observer(
         ExtensionRegistry::Get(profile()), extension_id);
-    NavigateToURLInNewTab(extension_resource);
+    // Navigate in the active tab rather than opening a new tab. Disabling the
+    // corrupted extension causes ExtensionBrowserWindowHelper to close any
+    // non-last tab committed to an extension URL, which races with
+    // android_ui_test_utils::OpenUrlInNewTab's tab-count assertion.
+    std::ignore = NavigateToURL(GetActiveWebContents(), extension_resource);
     EXPECT_TRUE(unload_observer.WaitForExtensionUnloaded());
     ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
     DisableReasonSet reasons = prefs->GetDisableReasons(extension_id);
@@ -1453,8 +1459,8 @@ IN_PROC_BROWSER_TEST_F(ContentVerifierPolicyTest, Backoff) {
   // Assert that the first reinstall action happened with a delay of 0, and
   // then kept growing each additional time.
   EXPECT_EQ(base::TimeDelta(), delay_tracker.calls()[0]);
-  for (size_t i = 1; i < delay_tracker.calls().size(); i++) {
-    EXPECT_LT(calls[i - 1], calls[i]);
+  for (auto [prev, curr] : std::views::pairwise(calls)) {
+    EXPECT_LT(prev, curr);
   }
 }
 

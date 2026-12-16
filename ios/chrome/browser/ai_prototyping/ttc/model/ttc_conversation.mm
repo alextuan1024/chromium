@@ -23,9 +23,10 @@
 #import "base/strings/strcat.h"
 #import "base/strings/string_util.h"
 #import "base/strings/stringprintf.h"
+#import "components/actor/core/tool_declaration.h"
 #import "components/actor/public/mojom/actor_types.mojom.h"
 #import "components/optimization_guide/proto/features/common_quality_data.pb.h"
-#import "components/ttc/app/public/tab_context_info.h"
+#import "components/ttc/app/public/page_context_types.h"
 #import "ios/chrome/browser/ai_prototyping/ttc/model/audio/ttc_audio_controller.h"
 #import "ios/chrome/browser/ai_prototyping/ttc/model/audio/ttc_audio_session_controller.h"
 #import "ios/chrome/browser/ai_prototyping/ttc/model/ttc_error_codes.h"
@@ -272,8 +273,8 @@ void TtcConversation::SendContextUpdate(
   if (backend_) {
     LogContextUpdateSent(url, title, apc);
     // TODO(crbug.com/585589352): Send the page's MIME type.
-    backend_->SendContextUpdate(
-        ttc::TabContextInfo(url, title, /*mime_type=*/std::string()), apc);
+    backend_->SendContextUpdate(ttc::SharedPageContext(
+        ttc::TabContextInfo(url, title, /*mime_type=*/std::string()), apc));
   }
 }
 
@@ -407,26 +408,18 @@ void TtcConversation::OnTranscriptions(
   // Transcriptions will be forwarded to observers in a subsequent CL.
 }
 
-void TtcConversation::OnToolCall(const ttc::ToolRequest& tool_request,
-                                 ttc::ToolResponseCallback response_callback) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  LogToolCallReceived(tool_request.name);
-  if (delegate_) {
-    delegate_->OnToolCall(tool_request, std::move(response_callback));
-    return;
-  }
-  if (response_callback) {
-    std::move(response_callback)
-        .Run(ttc::ToolResponse::Error(
-            actor::mojom::ActionResultCode::kExecutorDestroyed));
-  }
-}
-
 void TtcConversation::OnToolCallBatch(
     std::vector<ttc::PendingToolCall> tool_calls) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   for (ttc::PendingToolCall& tool_call : tool_calls) {
-    OnToolCall(tool_call.request, std::move(tool_call.callback));
+    LogToolCallReceived(tool_call.request.name);
+    if (delegate_) {
+      delegate_->OnToolCall(tool_call.request, std::move(tool_call.callback));
+      continue;
+    }
+    std::move(tool_call.callback)
+        .Run(ttc::ToolResponse::Error(
+            actor::mojom::ActionResultCode::kExecutorDestroyed));
   }
 }
 
@@ -642,7 +635,7 @@ void TtcConversation::LogToolDefinitionsSent(
   std::vector<std::string_view> tool_names;
   tool_names.reserve(tool_definitions.size());
   for (const auto& tool : tool_definitions) {
-    tool_names.push_back(tool.name);
+    tool_names.push_back(tool.declaration.name);
   }
   std::string tool_names_joined = base::JoinString(tool_names, ", ");
   std::string summary = tool_names.empty()

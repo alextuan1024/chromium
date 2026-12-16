@@ -62,7 +62,6 @@
 <translation id="1095093219235104018">Gemini ဖြင့် ရှာဖွေပြီး ဖြည့်ခြင်း</translation>
 <translation id="1096545575934602868">ဤအကွက်တွင် ထည့်သွင်းမှု <ph name="MAX_ITEMS_LIMIT" /> ခုထက်မပိုရ။ နောက်ထပ် ထည့်သွင်းမှုများကို ဖယ်ပစ်ပါမည်။</translation>
 <translation id="1099928364755383720">အလိုအလျောက် နှစ်ခုထပ်၍ကြည့်ခြင်း</translation>
-<translation id="1100782917270858593">သင်၏ခရီးစဉ်ကို ဆက်လုပ်ရန် ခလုတ်၊ သင့်ခရီးစဉ်ကို ဆက်လုပ်ရန်နှင့် သင်၏ Chrome မှတ်တမ်းရှိ သက်ဆိုင်ရာလုပ်ဆောင်ချက်ကို ကြည့်ရန် Enter နှိပ်ပါ</translation>
 <translation id="1101672080107056897">အမှား လုပ်ဆောင်ချက်</translation>
 <translation id="1104409666019087579">လိုအပ်သောအကွက်အချို့ အလွတ်ဖြစ်နေသည်။ မသိမ်းမီ ၎င်းတို့အားလုံးကို ဖြည့်ပါ။</translation>
 <translation id="1104860668737945357">Chrome ဆက်တင်များတွင် သင့်စကားဝှက်များ ကြည့်ရန်နှင့် စီမံရန်အတွက် ‘စကားဝှက်များ စီမံရန်’ ခလုတ်ကို နှိပ်နိုင်သည်</translation>
@@ -78,6 +77,9 @@
 <translation id="112840717907525620">ပေါ်လစီ ကက်ရှ်အိုကေ</translation>
 <translation id="1131264053432022307">သင်မိတ္တူကူးထားသော ပုံ</translation>
 <translation id="1132735979845538847"><ph name="ORIGIN" /> – ဖန်သားပြင်အပြည့်မှ ထွက်ရန် ထိပ်ဆုံးမှ ဖိဆွဲပြီး နောက်သို့ပြန်သည့် ခလုတ်ကို ထိပါ</translation>
+<translation id="1132789342529761192">အပ်လုဒ်လုပ်ရန် အကြံမပြုပါ</translation>
+<translation id="1136582904187541177"><ph name="ITEM_LABEL" />၊ ရွေးထားသည်၊ မီနူးအကြောင်းအရာ။ မျှဝေခြင်းပိတ်ရန် ရွေးပါ</translation>
+<translation id="11370190534773372">ကတ်အသေးစိတ် ဖြည့်ထားသည်</translation>
 <translation id="1138458427267715730">ဝဘ်ပေါ်ရှိ ဝဘ်ဆိုက်တစ်ခုခုတွင် ဈေးကျသွားပါက သတိပေးချက်များ ရယူနိုင်သည်</translation>
 <translation id="1142713751288681188">စာရွက်အမျိုးအစား</translation>
 <translation id="1142965388643537393">ခရီးသွား အချက်အလက်</translation>
@@ -119,6 +121,7 @@
 <translation id="1198412233443148072"><ph name="MEMBER_FIRST_NAME" /> က “<ph name="WEBSITE_TITLE" />” တဘ်ကို ဖယ်ရှားလိုက်သည်</translation>
 <translation id="1201402288615127009">ရှေ့သို့</translation>
 <translation id="1201895884277373915">ဤဆိုဒ်မှ ပိုမို</translation>
+<translation id="1203942045716040624">မျှဝေထားသော ဆောင်ရွက်စနစ်- <ph name="SCRIPT_URL" /></translation>
 <translation id="1204184165594298176">{0,plural, =1{ဖိုင်ကို မိတ္တူကူးခွင့် ပိတ်ထားသည်}other{ဖိုင် <ph name="FILE_COUNT" /> ဖိုင်ကို မိတ္တူကူးခွင့် ပိတ်ထားသည်}}</translation>
 <translation id="1205344127823614428">Google Wallet တွင် သိမ်းထားသော ကတ်များကို အော်တိုဖြည့်နိုင်သည်။</translation>
 <translation id="1206967143813997005">မသဲကွဲသော လက်မှတ်အတို</translation>
@@ -136,7 +139,6 @@
 <translation id="1227224963052638717">မသိရ မူဝါဒ</translation>
 <translation id="1227677022489889280">ရွှေ့ပြောင်းရန်အတွက် အကြောင်းရင်းပေးရန် (လိုအပ်သည်)</translation>
 <translation id="1228893227497259893">မှားယွင်းသည့် အဆောက်အဦး မည်သူမည်ဝါဖြစ်ကြောင်း ဖော်ထုတ်ကိရိယာ</translation>
-<translation id="122989279399348496">သင်လက်မှတ်ထိုးဝင်ထားစဉ် <ph name="DOMAIN" /> သည် ပံ့ပိုးထားသော ဝဘ်ဆိုက်များတွင် <ph name="EMAIL" /> ကို အတည်ပြုပေးနိုင်သဖြင့် သင်သည် ဝင်စာစစ်ရန် မလိုပါ</translation>
 <translation id="1230244617745022071"><ph name="SOURCE" /> (အလိုအလျောက် သိရှိသည်)</translation>
 <translation id="1232569758102978740">ခေါင်းစဉ်မဲ့</translation>
 <translation id="1234539281285007945"><ph name="FIELD_1" /> လိုအပ်သည်</translation>
@@ -202,7 +204,6 @@
           <ph name="LIST_ITEM" />သင်၏ အင်တာနက်ဝန်ဆောင်မှုပေးသူ
         <ph name="END_LIST" /></translation>
 <translation id="133753543318803399">ထုတ်ပေးသောနိုင်ငံ</translation>
-<translation id="1337692097987160377">ဤတဘ်ကို မျှဝေရန်</translation>
 <translation id="1339601241726513588">စာရင်းသွင်းရန် ဒိုမိန်း</translation>
 <translation id="1340482604681802745">ထုတ်ယူရန် လိပ်စာ</translation>
 <translation id="1343830902827845050">Chrome သို့လက်မှတ်ထိုးဝင်ပါ</translation>
@@ -286,12 +287,12 @@
 <translation id="1462951478840426066">ရှင်းလင်းထင်ရှားသော အကြောင်းအရာများ ရေးသားနိုင်ရန် သင့်ကွန်ပျူတာရှိဖောင့်များ အသုံးပြုမည်</translation>
 <translation id="1465457928007067810">IBAN ကို သင်၏ Google Account တွင် သိမ်းလိုက်သည်</translation>
 <translation id="1467432559032391204">ဘယ်</translation>
+<translation id="1468664791493211953">အထူးဈေးနှုန်း</translation>
 <translation id="1472675084647422956">ပိုပြပါ</translation>
 <translation id="1473183651233018052">JIS B10</translation>
 <translation id="1473495410389165587">ရေးသားမှုအကူအညီ ရယူရန် စာလုံး ၃ လုံးနှင့်အထက် ထည့်ပါ</translation>
 <translation id="147358896496811705">2A0</translation>
 <translation id="1476595624592550506">သင်၏စကားဝှက်ကို ပြောင်းပါ</translation>
-<translation id="1481450969185702334">ရှာပြီး ဖြည့်ရန်</translation>
 <translation id="1482372785911828880">အလွန်ပါး</translation>
 <translation id="1483493594462132177">ပို့ရန်</translation>
 <translation id="1484449009683144042">၎င်းသည် စမ်းသပ်ဆဲ AI ရေးသားမှုအကူအညီဖြစ်ပြီး အမြဲတမ်း မှန်ကန်မည်မဟုတ်ပါ။
@@ -407,12 +408,14 @@
 <translation id="1664389769577564606">Flexo ဖိုတိုပေါ်လီမာ</translation>
 <translation id="1667730174533834274">ဆက်တင်များကို မပြောင်းမီ သင်ဖြစ်ကြောင်း အတည်ပြုပါ</translation>
 <translation id="1668071460721346172">အီးမေးလ် ရယူရန်</translation>
+<translation id="1670070366970670971">PDF ဖရိမ်ခွဲ- <ph name="SUBFRAME_SITE" /></translation>
 <translation id="1670861525135254448">ယာဉ်အချက်အလက် သိမ်းမလား</translation>
 <translation id="1674504678466460478"><ph name="SOURCE_LANGUAGE" /> မှ <ph name="TARGET_LANGUAGE" /></translation>
 <translation id="1682696192498422849">တိုသည့်အနားနှင့် စတင်ရန်</translation>
 <translation id="1683083957814090281">ယာဉ်အချက်အလက်ကို လုံခြုံစွာ အပ်ဒိတ်လုပ်ပါ</translation>
 <translation id="168693727862418163">ဤမူဝါဒသည် ၎င်း၏ စီမံချက်နှင့်တိုက်၍ အချက်အလက်များကို အတည်ပြု၍မရသောကြောင့် လျစ်လျူရှုသွားပါမည်။</translation>
 <translation id="168841957122794586">ဆာဗာ အသိမှတ်ပြုလက်မှတ်တွင် အားနည်းသည့် ကုဒ်ရေးခြင်းကီး ပါဝင်နေသည်!</translation>
+<translation id="1688473540025662423"><ph name="ATTACHMENT_TITLE" /> ကို ဖယ်ရှားရန်</translation>
 <translation id="1688718429648938412">ဖောက်သည်ကတ်ကို Wallet တွင် သိမ်းခြင်း</translation>
 <translation id="1689333818294560261">နာမည်ပြောင်</translation>
 <translation id="1699651774646344471">သင့် Google Account မှ လိပ်စာများကို ယခုသုံးနိုင်ပါပြီ</translation>
@@ -437,7 +440,6 @@
 <translation id="1723636263173393300">ဤမူဝါဒတွင် ဖြတ်လမ်းလင့်ခ် <ph name="MAX_ITEMS_LIMIT" /> ခုထက် မပိုရပါ။</translation>
 <translation id="1725591448053514783">You 6 စာအိတ်</translation>
 <translation id="172754119609519423"><ph name="FIELD_1" />၊ <ph name="FIELD_2" /> (သို့) <ph name="FIELD_3" /> လိုအပ်သည်</translation>
-<translation id="1727613060316725209">အသိအမှတ်ပြုလက်မှတ် မှန်ကန်သည်</translation>
 <translation id="1728677426644403582">ဝဘ်စာမျက်နှာ၏ အရင်းအမြစ်တစ်ခုကို သင်ကြည့်ရှုနေခြင်းဖြစ်သည်</translation>
 <translation id="173080396488393970">ဤကဒ်အမျိုးအစားကို လက်မခံပါ</translation>
 <translation id="1731563515262205847">ML-DSA-65</translation>
@@ -546,7 +548,6 @@
 <translation id="1919367280705858090">မှားယွင်းကြောင်း မက်ဆေ့ဂျ်အချို့အတွက် အကူအညီ ရယူရန်</translation>
 <translation id="1919526244108283799">၄၀၀ x ၆၀၀ မီလီမီတာ</translation>
 <translation id="192020519938775529">{COUNT,plural, =0{တစ်ခုမျှမရှိပါ}=1{ဝဘ်ဆိုက် ၁ ခု}other{ဝဘ်ဆိုက် # ခု}}</translation>
-<translation id="192095259937375524">လင့်ခ်မျှဝေခြင်း၊ QR ကုဒ် ပြုလုပ်ခြင်း၊ ကာစ်လုပ်ခြင်းစသည်တို့ဖြင့် ဤတဘ်ကိုမျှဝေရန်အတွက် ‘ဤတဘ်ကိုမျှဝေရန်’ ခလုတ်ကို နှိပ်နိုင်သည်</translation>
 <translation id="1924727005275031552">အသစ်</translation>
 <translation id="1927930548546198515">အကြံပြုချက်များ လက်ခံသည့်အခါ သို့မဟုတ် လျစ်လျူရှုသည့်အခါ သင်၏တောင်းဆိုချက်များနှင့် အပြုအမူကဲ့သို့သော လုပ်ဆောင်ချက်အသုံးပြုပုံကို Chrome က မှတ်တမ်းတင်သည်</translation>
 <translation id="1932098463447129402">မတိုင်မှီမဟုတ်</translation>
@@ -584,6 +585,7 @@
 <translation id="1988881251331415125">စာလုံးပေါင်း မှန်ကန်ပါက <ph name="BEGIN_LINK" />ချိတ်ဆက်မှု အမှားရှာဖွေမှုများပြုလုပ်ရန် ကြိုးစားကြည့်ပါ<ph name="END_LINK" />။</translation>
 <translation id="1991370806334788445">ပြင်ပကုမ္ပဏီ၏ကွတ်ကီးများကို ခွင့်ပြုကြည့်ပါ။ ဘရောက်စ်လုပ်ရာတွင် ကာကွယ်မှု လျော့နည်းသွားသော်လည်း မျှော်မှန်းထားသည့်အတိုင်း ဝဘ်ဆိုက်အင်္ဂါရပ်များ ပိုမိုလုပ်ဆောင်နိုင်ပါမည်။</translation>
 <translation id="1992331125980284532">JIS B3</translation>
+<translation id="1995173078718234136">အကြောင်းရာ စစ်နေသည်...</translation>
 <translation id="1996557034791506430">ခွင့်ပြုချက်ကို ဖယ်ရှားမလား</translation>
 <translation id="1997484222658892567"><ph name="URL" /> သည် ကြီးမားသည့် ဒေတာများကို သင့်ကွန်ရက်အတွင်းရှိ ကွန်ပျူတာတွင် အမြဲတမ်းသိုလှောင်လိုသည်</translation>
 <translation id="1997774360448418989">စာရွက် (အပါး)</translation>
@@ -603,6 +605,7 @@
 <translation id="2025891858974379949">လုံခြုံမှုမရှိသည့် အကြောင်းအရာ</translation>
 <translation id="2027465737841872819">ပလတ်စတစ်</translation>
 <translation id="2027707238798802149">ကတ်ကို မရနိုင်ပါ</translation>
+<translation id="2028329426302356196">ဒေါင်းလုဒ်လုပ်ရန် အကြံမပြုပါ</translation>
 <translation id="2032962459168915086"><ph name="BEGIN_LINK" />ပရော်စီနှင့် firewall ကိုစစ်ဆေးနေသည်<ph name="END_LINK" /></translation>
 <translation id="2033550997390154638">ဤ Chrome ဖြစ်ရပ်သည် ကိုယ်တိုင်သတ်မှတ်ထားသော ကွန်မန်းလိုင်း စမ်းသပ်အစီအစဉ်များဖြင့် လုပ်ဆောင်နေသည်။ ကွန်မန်းလိုင်း စမ်းသပ်အစီအစဉ်များသည် အချိန်မရွေး ပြောင်းနိုင်ပြီး ၎င်းတို့ကို ပံ့ပိုးမထားကြောင်း သတိပြုပါ။</translation>
 <translation id="2033900728810589426">ဖြတ်လမ်းလင့်ခ်သည် <ph name="DEFAULT_SEARCH_PROVIDER_KEYWORD_POLICY_NAME" /> က သတ်မှတ်ထားသော မူရင်းရှာဖွေမှုပံ့ပိုးသူ အဓိကစကားလုံးနှင့် တူညီ၍မရပါ- <ph name="SHORTCUT_NAME" /></translation>
@@ -667,7 +670,6 @@
 <translation id="2126374524350484896">PDF ထုတ်လုပ်သူ-</translation>
 <translation id="2127090458081644412">စကားဝှက်ကို ဤစက်တွင် သိမ်းထားသည်</translation>
 <translation id="2127747486437921899">စာလုံးစောင်း</translation>
-<translation id="2129163794581571479">Gemini ရှိ ‘ပုဂ္ဂိုလ်ရေးသီးသန့် ဉာဏ်ရည်တု’ က ပံ့ပိုးသည်။ ‘အဆင့်မြင့် အော်တိုဖြည့်ခြင်း’ ပိုကောင်းစေရန် သင်၏တောင်းဆိုချက်၊ စာမျက်နှာခေါင်းစဉ်နှင့် URL များကို စိစစ်နိုင်သည်။ <ph name="BEGIN_LINK" />ဆက်တင်များ စီမံရန်<ph name="END_LINK" /></translation>
 <translation id="2130448033692577677">DnsOverHttpsMode မူဝါဒကို ထည့်သွင်းမထားသောကြောင့် သင်သတ်မှတ်ထားသော နမူနာပုံစံများကို အသုံးပြုနိုင်မည် မဟုတ်ပါ။</translation>
 <translation id="2130699163006053678">A3x7</translation>
 <translation id="2131006834960167560">‘ငွေပေးချေမှုများ အော်တိုဖြည့်ရန်’ ကို မြင်ကွင်းအပြည့် ဖွင့်လိုက်သည်။</translation>
@@ -688,9 +690,9 @@
 <translation id="2154144347038514978">သင့်စက်ပေါ်တွင် အလိုအလျောက် စတင်ခြင်း</translation>
 <translation id="2154484045852737596">ကတ်ကို တည်းဖြတ်ပါ</translation>
 <translation id="2155260325161282517">၅ x ၇ လက်မ</translation>
+<translation id="2156294658807918600">ဝန်ဆောင်မှု ဆောင်ရွက်စနစ်− <ph name="SCRIPT_URL" /></translation>
 <translation id="2156467141257470387">သိမ်းထားသောလိပ်စာများကို Google ထုတ်ကုန်များတွင် သုံးနိုင်သည်။ ၎င်းက သင်၏လက်ရှိအလုပ်လိပ်စာကို ပြောင်းမည်မဟုတ်ပါ။ ၎င်းကို သင်၏ Google Account <ph name="ACCOUNT" /> တွင် သိမ်းပါမည်။</translation>
 <translation id="2157640075051554492">ဈေးနှုန်းစောင့်ကြည့်မှု အကြောင်းကြားချက်များ</translation>
-<translation id="2158964559178498011">အော်တိုဖြည့်ကို နေရာများစွာတွင် သုံးနိုင်သည် — အချက်အလက်များ ရှာဖြည့်ရန် Ctrl နှစ်ကြိမ်နှိပ်ပါ</translation>
 <translation id="2161656808144014275">စာသား</translation>
 <translation id="2162435186600002085">ပင်မခေါင်းစီး လိုဂို</translation>
 <translation id="2162535140284745414">AI ဖြင့် ဘရောက်စ်လုပ်ရန် နည်းလမ်းအသစ်များ ကူရှာပေးနိုင်သော အချိန်နှင့်တစ်ပြေးညီ အကြံပြုချက်များ ရယူနိုင်သည်။</translation>
@@ -705,6 +707,7 @@
 <translation id="2174875517416416684">ငွေလွှဲပြောင်းမှု မအောင်မြင်ပါ။ သင့်အကောင့်မှ ငွေထုတ်ယူမထားပါ။</translation>
 <translation id="2175630235841878061">100MB ကျော်သော ဖိုင်များကို ဒေါင်းလုဒ်လုပ်၍မရပါ</translation>
 <translation id="217631816678106981">မကူးထည့်ပါနှင့်</translation>
+<translation id="2177950615300672361">Incognito တဲပ်: <ph name="TAB_NAME" /></translation>
 <translation id="2178665390943006934">သင့် Chrome ဆက်တင်များမှတစ်ဆင့် Chrome ကို အပ်ဒိတ်လုပ်ရန်အတွက် ‘Chrome အပ်ဒိတ်လုပ်ရန်’ ခလုတ်ကို နှိပ်နိုင်သည်</translation>
 <translation id="2178904466768126352">သင်ဝင်ကြည့်ရန်ကြိုးပမ်းသည့် ဝဘ်ဆိုက်ရှိ တိုက်ခိုက်သူများသည် သင်၏ စကားဝှက်၊ ဓာတ်ပုံ၊ မက်ဆေ့ဂျ် (သို့) ခရက်ဒစ်ကတ်နံပါတ်ကဲ့သို့ အရာများအား ခိုးယူသော သို့မဟုတ် ဖျက်သော အန္တရာယ်ရှိသည့်ဆော့ဖ်ဝဲကို ထည့်သွင်းနိုင်သည်။</translation>
 <translation id="2179003720612888584"><ph name="SITE_DOMAIN_NAME" /> တွင် <ph name="SITE_TITLE" /></translation>
@@ -772,6 +775,7 @@
 <translation id="2277949605527755300"><ph name="URL" /> သည် သင့်လက်များကို စောင့်ကြည့်လိုသည်</translation>
 <translation id="22792995594807632">ဒေါင်းလုဒ်လုပ်ခြင်းမပြုမီ စိစစ်ရန်လိုအပ်သည်</translation>
 <translation id="2279607542590042584">လျှို့ဝှက်ကီး • Apple Passwords</translation>
+<translation id="2282146716419988068">GPU လုပ်ငန်းစဉ်</translation>
 <translation id="2283340219607151381">လိပ်စာများကို သိမ်းပြီး ဖြည့်ရန်</translation>
 <translation id="2283447177162560884">‘<ph name="PAGE_TITLE" />’ ကို ဖျက်လိုက်သည်</translation>
 <translation id="2283599456633275070">ခရီးသွားခြင်း</translation>
@@ -902,6 +906,7 @@
 <translation id="2482878487686419369">အကြောင်းကြားစာ</translation>
 <translation id="248348093745724435">စက်ပစ္စည်း မူဝါဒများ</translation>
 <translation id="248395913932153421">ရက်</translation>
+<translation id="2484466472376869486">သင့်မှတ်တမ်းကို ဤနေရာတွင် မြင်ရမည်</translation>
 <translation id="2491120439723279231">ဆာဗာ၏ အသိမှတ်ပြုလက်မှ</translation>
 <translation id="2491414235131909199">နောက်ဆက်တွဲတစ်ခုက ဤစာမျက်နှာကို ပိတ်ထားသည်</translation>
 <translation id="2493122313108999546">အရွယ်ပြင်လိုက်သည်</translation>
@@ -928,6 +933,7 @@
 <translation id="2526062290525841862">ဤအက်ပ်ကို လုပ်ဆောင်ရန် ‘သီးခြားခွဲထားသည့် ဝဘ်အက်ပ် ထုတ်လုပ်သူမုဒ်’ ကို ပြန်ဖွင့်ပါ</translation>
 <translation id="2526280916094749336">သိမ်းထားသောလိပ်စာများကို Google ထုတ်ကုန်များအနှံ့တွင် သုံးနိုင်သည်။ ဤလိပ်စာကို သင့် Google Account <ph name="ACCOUNT" /> တွင် သိမ်းမည်။</translation>
 <translation id="2527451058878391043">သင့်ကတ်၏ ရှေ့ခြမ်းတွင် CVC ရှိသည်။ ၎င်းသည် ကတ်နံပါတ်၏ ညာဘက်ထိပ်ရှိ ဂဏန်း ၄ လုံးပါကုဒ် ဖြစ်သည်။</translation>
+<translation id="2527614414460013324"><ph name="ITEM_LABEL" />၊ အမှန်ခြစ်ထားသည်</translation>
 <translation id="2529899080962247600">ဤအကွက်တွင် ထည့်သွင်းမှု <ph name="MAX_ITEMS_LIMIT" /> ခုထက်မပိုရပါ။ နောက်ထပ် ထည့်သွင်းမှုအားလုံးကို လျစ်လျူရှုပါမည်။</translation>
 <translation id="2530042584066815841">မောက်စ်လော့ခ်ချပြီး အသုံးပြုခြင်း</translation>
 <translation id="2535585790302968248">သီးသန့်ကြည့်ရှုရန် ရုပ်ဖျက်တဘ် အသစ်တစ်ခုဖွင့်နိုင်သည်</translation>
@@ -1012,10 +1018,12 @@
 <translation id="2656194288057285221">Chrome အကြံပြုချက်ပယ်ရန် ခလုတ်၊ Enter ခလုတ်နှိပ်၍ ပယ်ပါ</translation>
 <translation id="2657637947725373811">{0,plural, =1{လျှို့ဝှက်ဖိုင်ကို လွှဲပြောင်းမလား။}other{လျှို့ဝှက်ဖိုင်များကို လွှဲပြောင်းမလား။}}</translation>
 <translation id="2660779039299703961">ဖြစ်ရပ်</translation>
+<translation id="2661315027005813059">ရှေ့/နောက် ကက်ရှ်သိမ်းထားသော စာမျက်နှာ- <ph name="BACK_FORWARD_CACHE_PAGE_URL" /></translation>
 <translation id="2664887757054927933">{COUNT,plural, =0{မရှိ}=1{စကားဝှက် ၁ ခု (<ph name="DOMAIN_LIST" /> အတွက်)}=2{စကားဝှက် ၂ ခု (<ph name="DOMAIN_LIST" /> အတွက်)}other{စကားဝှက် # ခု (<ph name="DOMAIN_LIST" /> အတွက်)}}</translation>
 <translation id="2666092431469916601">ထိပ်</translation>
 <translation id="2666117266261740852">အခြား တဘ် သို့မဟုတ် အက်ပ်များကို ပိတ်ပါ</translation>
 <translation id="266935134738038806">ဝဘ်ဆိုက်သို့ ဝင်ကြည့်ရန်</translation>
+<translation id="2670682833829583790"><ph name="ITEM_LABEL" />၊ မီနူး အကြောင်းအရာ။ မျှဝေခြင်းဖွင့်ရန် ရွေးပါ</translation>
 <translation id="2672201172023654893">သင်၏ ဘရောင်ဇာကို စီမံခန့်ခွဲမထားပါ။</translation>
 <translation id="2674170444375937751">သင့်သမိုင်းမှ ဤစာမျက်နှာများကို သင်ဖျက်လိုသည်မှာ သင်သေချာပါသလား?</translation>
 <translation id="2675716371350192683">သင့်အကြောင်းအရာကို AI ပိုကောင်းမွန်စေရန် သုံးမည်မဟုတ်ပါ။ သင့်အဖွဲ့အစည်းက ဤဆက်တင်များကို အချိန်မရွေး ပြောင်းနိုင်သည်။</translation>
@@ -1154,7 +1162,6 @@
 <translation id="2931453528659195355">ဈေးဝယ်အချက်အလက် စီမံရန်</translation>
 <translation id="2933624813161016821">ဖောင်းကြွသတ္တုလွှာပါး</translation>
 <translation id="2935726091208500473">သင့်တဘ်များကို မျှဝေခြင်း</translation>
-<translation id="293796669683825859">မှတ်ချက်များ</translation>
 <translation id="2938225289965773019"><ph name="PROTOCOL" /> လင့်များ ဖွင့်ရန်</translation>
 <translation id="2938370569652058706"><ph name="ORIGIN" /> – ကာဆာကို ပြရန်၊ အက်ပ်များ ပြောင်းရန်၊ စာမျက်နှာကို ပြန်လည် စတင်ရန် (သို့) ပြန်သွားရန်</translation>
 <translation id="2940418897281183211">PNG ပုံ</translation>
@@ -1185,6 +1192,7 @@
 <translation id="2985848978986605722">ရင်းမြစ်လင့်ခ်များအကြား ရွှေ့ရန် ဘယ် (သို့) ညာညွှန်မြား ခလုတ်များ သုံးပါ။</translation>
 <translation id="2986485254770343131">ကင်မရာဖိုင်များ သိမ်းနေသည်</translation>
 <translation id="2987034854559945715">ကိုက်ညီသော ဝန်ဆောင်မှုများ မရှိပါ</translation>
+<translation id="2988018669686457659">အရန် ပုံဖော်စနစ်</translation>
 <translation id="2989742184762224133">ထိပ်တွင် ချုပ်စက်ဖြင့် နှစ်ချက်ချုပ်ရန်</translation>
 <translation id="2991174974383378012">ဝဘ်ဆိုဒ်များနှင့် မျှဝေခြင်း</translation>
 <translation id="299122504639061328">သင်၏မူရင်း ရှာဖွေရေး အင်ဂျင်နှင့် ဝဘ်ဆိုက်ရှာဖွေမှုကို စီမံနိုင်သည်</translation>
@@ -1221,7 +1229,6 @@
 <translation id="3041584414879052436">‘အခုဝယ်-နောက်မှပေး’ ထုတ်ပေးသည့် အဖွဲ့အစည်းစာရင်းကို ပိတ်ထားသည်။</translation>
 <translation id="3041612393474885105">အသိမှတ်ပြု လက်မှတ် အချက်အလက်</translation>
 <translation id="3041835740069544003">Chrome သည် ပိုမိုကောင်းမွန်သော ဖောင်နားလည်မှုဖြင့် နောက်ထပ်ဖောင်များကို ရှာဖွေပြီး ဖြည့်ပေးနိုင်ပါပြီ။ ၎င်းကိုလုပ်ဆောင်ရန် စာမျက်နှာအကြောင်းအရာနှင့် URL များကို cloud ရှိ သီးသန့်နေရာတွင် စီမံဆောင်ရွက်နိုင်သည်။ ဆက်တင်များတွင် စီမံပါ။</translation>
-<translation id="3047054686095898948">Google ထုတ်ကုန်များတွင် ဖောင်ဖြည့်ခြင်းကဲ့သို့သော ကိစ္စများအမြန်ပြီးမြောက်ရန် သင့်အချက်အလက်ကို <ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE_1" /> တွင် သိမ်းနိုင်သည်။ <ph name="ACCOUNT" /> အတွက် <ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE_2" /> တွင် <ph name="BEGIN_LINK" />သင့်အချက်အလက်ကို စီမံ<ph name="END_LINK" /> နိုင်သည်</translation>
 <translation id="305162504811187366">အချိန်ဖော်ပြချက်၊ ဆာဗာပင်ရင်းနှင့် ကလိုင်းယင့်စက်ရှင် id များအပါအဝင် ‘Chrome အဝေးထိန်း ဒက်စ်တော့’ မှတ်တမ်း</translation>
 <translation id="3052868890529250114">သင်သည် ပုံမှန်အားဖြင့် ဝဘ်ဆိုက်များသို့ လုံခြုံစွာ ချိတ်ဆက်သော်လည်း ဤတစ်ကြိမ်တွင် Chrome က လုံခြုံသော ချိတ်ဆက်မှုကို သုံးမထားပါ။ တိုက်ခိုက်သူက သင့်ကွန်ရက်ချိတ်ဆက်မှုကို ချောင်းနားထောင်ခြင်း (သို့) ပြောင်းလဲခြင်းတို့ ပြုလုပ်နိုင်သည်။ <ph name="BEGIN_LEARN_MORE_LINK" />ဤသတိပေးချက်အကြောင်း ပိုမိုလေ့လာရန်<ph name="END_LEARN_MORE_LINK" /></translation>
 <translation id="3052964831964880138"><ph name="PRODUCT_NAME" /> သည် <ph name="PRICE_DROP" /> ဈေးကျသွားသည်</translation>
@@ -1311,7 +1318,6 @@
 <translation id="3196374699162453920">ကြိုတင်စာရင်းသွင်းခြင်း ကုဒ်</translation>
 <translation id="3196902089458890316">ပိုကောင်းသော တုံ့ပြန်မှုရရန် သက်ဆိုင်သည့်တဘ်များကို အမြဲမျှဝေမလား</translation>
 <translation id="3197136577151645743">သင့်ကိရိယာသုံးနေချိန်ကို သိရန် ခွင့်တောင်းနိုင်သည်</translation>
-<translation id="3201749168732432347">ကမ်းလှမ်းချက်နှင့် ဖောက်သည်ကတ်များ</translation>
 <translation id="3202497928925179914"><ph name="MANAGE_SYNC_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ Chrome ဆက်တင်များတွင် သင်စင့်ခ်လုပ်သော အချက်အလက်များကို စီမံရန် ‘တဘ်ခလုတ်’ နှိပ်ပြီးနောက် Enter နှိပ်ပါ</translation>
 <translation id="3203025201812691413">URL သည် အလွတ်ဖြစ်၍မရပါ</translation>
 <translation id="320323717674993345">ငွေပေးချေမှုကို ပယ်ဖျက်ရန်</translation>
@@ -1328,6 +1334,7 @@
 <translation id="3218181027817787318">အလိုက်သင့်</translation>
 <translation id="3218388919950135939">အန္တရာယ်ကို သဘောပေါက်ကြောင်း သေချာမှသာ <ph name="BEGIN_LINK" />ဘေးမကင်းသော ဤဝဘ်ဆိုက်<ph name="END_LINK" /> သို့ ဝင်ကြည့်ပါ။</translation>
 <translation id="3219056262712778751">အမျိုးအမည်မသိအမှားကြောင့် ဗီဒီယိုကို မရလိုက်ပါ</translation>
+<translation id="3222066309010235055">ကြိုတင်တင်ဆက်သူ: <ph name="PRERENDER_CONTENTS_NAME" /></translation>
 <translation id="3223287115535306850">အက်ပ်ဖွင့်နေကြောင်းပြသော လည်နေသည့်သင်္ကေတ</translation>
 <translation id="3223425961342298674">တည်နေရာ ခွင့်ပြုမထားပါ</translation>
 <translation id="3225277284238802910"><ph name="FIELD_1" /> (သို့) <ph name="FIELD_2" /> လိုအပ်သည်</translation>
@@ -1391,7 +1398,6 @@
 <translation id="3308006649705061278">အဖွဲ့အစည်းဆိုင်ရာ ယူနစ် (OU)</translation>
 <translation id="3310946375819654151">Google Chrome သည် <ph name="APP_NAME" /> တွင် သင်၏ သတိထားရမည့်အချက်အလက်ကို ဖြည့်ရန် ကြိုးစားနေသည်။</translation>
 <translation id="3312952471765023168">အပ်လုဒ်အောင်မြင်သွားပါပြီ</translation>
-<translation id="3323135197619890621">ဈေးဝယ်ရ ပိုလွယ်စေရန် အော်တိုဖြည့် ဖွင့်ပါ</translation>
 <translation id="3324687287337751929">၄ x ၆ လက်မ</translation>
 <translation id="3325568918769906282">ကြီးစဉ်ငယ်လိုက်</translation>
 <translation id="3325662270238538525">ဖိုင်အမည်များ၊ ဖိုင်အကြောင်းအရာ၏ ဒစ်ဂျစ်တယ် လက်ဗွေများ၊ ဒေါင်းလုဒ်ရင်းမြစ်နှင့် မက်တာဒေတာ အပါအဝင် လတ်တလော ဖိုင်သုံးခွင့်နှင့် မွမ်းမံမှုများ</translation>
@@ -1460,6 +1466,7 @@
 <translation id="3443504041532578451">ဒစ်ခွေ (ဖဲ)</translation>
 <translation id="3447661539832366887">ဤကိရိယာ ပိုင်ရှင်သည် ဒိုင်နိုဆောဂိမ်းအား ပိတ်ထား၏။</translation>
 <translation id="3447884698081792621">အသိအမှတ်ပြုလက်မှတ်ကို ပြရန် (<ph name="ISSUER" /> က ထုတ်ပေးထားသည်)</translation>
+<translation id="3449239216441121005">ပုံနှိပ်ထုတ်ယူရန် အကြံမပြုပါ</translation>
 <translation id="3450323514459570273">သင့် MIDI စက်များကို ထိန်းချုပ်ရန်နှင့် ပရိုဂရမ်ပြန်လုပ်ရန် တောင်းဆိုနိုင်သည်</translation>
 <translation id="3452404311384756672">ကြားကာလ ရယူရန်:</translation>
 <translation id="345268527248907593">ဤဝဘ်ဆိုက်ကို ချိတ်ဆက်၍မရလိုက်ပါ</translation>
@@ -1500,6 +1507,7 @@
 <translation id="3525435918300186947">MIDI စက်များကို စီမံပြီး ပရိုဂရမ်ပြန်လုပ်မလား။</translation>
 <translation id="3527624163937328588">ပူးတွဲဖိုင် ဖယ်ရှားရန်</translation>
 <translation id="3528171143076753409">ဆာဗာ၏ လက်မှတ်ကို အယုံအကြည်မရှိပါ။</translation>
+<translation id="3530523231174451299">ပရိုမိုးရှင်းကုဒ်နှင့် ဖောက်သည်ကတ်များကဲ့သို့သော အချက်အလက်များ ပါဝင်သည်</translation>
 <translation id="3530944546672790857">{COUNT,plural, =0{စင့်ခ်လုပ်ထားသည့် စက်ပစ္စည်းများပေါ်တွင် အကြောင်းအရာ အနည်းဆုံး ၁ ခု}=1{ ၁ ခု (နှင့် စင့်ခ် လုပ်ထားသည့် စက်ပစ္စည်းများတွင် နောက်ထပ်ရှိသေးသည်)}other{ # ခု (နှင့် စင့်ခ် လုပ်ထားသည့် စက်ပစ္စည်းများတွင် နောက်ထပ်ရှိသေးသည်)}}</translation>
 <translation id="3531366304259615706">ဖန်သားပြင်လော့ခ် သုံးပါ</translation>
 <translation id="3531780078352352885">အလုပ် စာမျက်နှာများ</translation>
@@ -1560,7 +1568,6 @@
 <translation id="3614934205542186002"><ph name="RUN_CHROME_SAFETY_CHECK_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ Chrome ဆက်တင်များတွင် လုံခြုံရေး စစ်ဆေးမှု လုပ်ဆောင်ရန် ‘တဘ်ခလုတ်’ ပြီးနောက် Enter နှိပ်ပါ</translation>
 <translation id="3615354126333642335"><ph name="TEXT" />၊ <ph name="SUBTEXT" /></translation>
 <translation id="3620865353340165509">ဤ အိုင်ဘီအေအန် (IBAN) ကို Google Wallet တွင် သိမ်း၍မရလိုက်ပါ။ ယင်းအစား ဤစက်ပေါ်ရှိ Chrome တွင် ၎င်းကို သိမ်းလိုက်သည်။ ဤအိုင်ဘီအေအန် (IBAN) ကို နောက်တစ်ကြိမ်အသုံးပြုချိန်တွင် Chrome က သင့်ကို ထပ်မေးပါမည်။</translation>
-<translation id="3621401353678567613">သင့်စောင့်ကြည့်သော ကုန်ပစ္စည်းများအတွက် ဈေးကျသည့် သတိပေးချက်များ ရရှိရန် ဆက်တင်များရှိ အကြောင်းကြားချက်များကို ဖွင့်ပါ။</translation>
 <translation id="362276910939193118">မှတ်တမ်း အပြည့် ပြရန်</translation>
 <translation id="3623041590998910684">သင့်ကင်မရာသုံးရန် <ph name="LINK" /> တွင် Chrome သုံးခွင့်ပေးပါ။</translation>
 <translation id="3624292976554877583">လေဘယ်လ် (မှိုင်းပျပျ)</translation>
@@ -1587,7 +1594,6 @@
 <translation id="3655670868607891010">သင်သည် ဒါကို မကြာခဏ မြင်နေရလျှင်၊ <ph name="HELP_LINK" />ဒါကို စမ်းကြည့်ပါ။</translation>
 <translation id="3658742229777143148">ပြင်ဆင်ချက်</translation>
 <translation id="3659521826520353662">ဝင်ကြည့်ထားသော စီမံခန့်ခွဲသူ သတ်မှတ်ထားသည့် ဝဘ်ဆိုက်များနှင့် ကြည့်သည့်အချိန်- <ph name="ALLOWLISTED_WEBSITES" /></translation>
-<translation id="3663760610864720538">Gemini ရှိ ‘ပုဂ္ဂိုလ်ရေးသီးသန့် ဉာဏ်ရည်တု’ က ပံ့ပိုးသည်။ <ph name="BEGIN_LINK" />ဆက်တင်များ စီမံရန်<ph name="END_LINK" /></translation>
 <translation id="3664479564786885722">ဤကုန်ပစ္စည်းရောင်းသော အခြားဆိုင်များမှ ဝယ်ယူခြင်းဆိုင်ရာ နောက်ထပ်ရွေးစရာများကို ရှာနိုင်သည်။</translation>
 <translation id="3664782872746246217">အဓိကစကားလုံးများ-</translation>
 <translation id="3670030362669914947">နံပါတ်</translation>
@@ -1600,6 +1606,7 @@
 <translation id="3676592649209844519">စက်ပစ္စည်း ID-</translation>
 <translation id="3677008721441257057">&lt;a href="#" id="dont-proceed-link"&gt;<ph name="DOMAIN" />&lt;/a&gt; ကို ဆိုလိုပါသလား။</translation>
 <translation id="3678029195006412963">တောင်းဆိုမှုကို လက်မှတ်ထိုး၍မရပါ</translation>
+<translation id="3678156199662914018">တိုးချဲ့မှု: <ph name="EXTENSION_NAME" /></translation>
 <translation id="3678529606614285348">စာမျက်နှာကို ရုပ်ဖျက်ဝင်းဒိုးအသစ်တွင် ဖွင့်ရန် (Ctrl-Shift-N)</translation>
 <translation id="3678914302246317895">ဂဏန်း <ph name="OTP_LENGTH" /> လုံးပါ ဒစ်ဂျစ်တယ် စိစစ်ခြင်းကုဒ် ထည့်ပါ</translation>
 <translation id="3681007416295224113">လက်မှတ် အချက်အလက်များ</translation>
@@ -1636,10 +1643,10 @@
 <translation id="372429172604983730">ဤအမှားအယွင်းကို ဖြစ်စေသည့် အပလီကေးရှင်းများတွင် ဗိုင်းရပ်စ်ကာကွယ်ခြင်း၊ firewall နှင့် ဝဘ်စစ်ထုတ်ခြင်း သို့မဟုတ် ပရောက်စီဆော့ဖ်ဝဲတို့ ပါဝင်ပါသည်။</translation>
 <translation id="3727101516080730231"><ph name="CREATE_GOOGLE_SLIDE_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ Slides တွင် Google တင်ပြမှုအသစ် အမြန်ပြုလုပ်ရန် ‘တဘ်’ နှိပ်ပြီးနောက် Enter ခလုတ် နှိပ်ပါ</translation>
 <translation id="3727309136762649052">အမည်</translation>
+<translation id="3727473233247516571">ရှေ့/နောက် ကက်ရှ်သိမ်းထားသော ဖရိမ်ခွဲ- <ph name="BACK_FORWARD_CACHE_PAGE_URL" /></translation>
 <translation id="3727850735097852673">macOS Keychain ဖြင့် Google Password Manager သုံးရန် Chrome ကို ပြန်ဖွင့်ပြီး Keychain သုံးခွင့်ပြုပါ။ ပြန်ဖွင့်ပြီးနောက် သင့်တဘ်များ ပြန်ပွင့်ပါမည်။</translation>
 <translation id="3728173127485570463">Chrome ဘရောင်ဇာတွင် စကားဝှက်များ အော်တိုဖြည့်ရန် သင့်လက်ဗွေမလိုတော့ပါ</translation>
 <translation id="3729811201279509483">တဘ်များကို ကိုယ်တိုင်ထည့်ခြင်း</translation>
-<translation id="3732370487905329239">ခန့်မှန်းထားသော ပေးပို့ရက်</translation>
 <translation id="3736564442532774454">Chrome ဘရောင်ဇာသည် <ph name="APP_NAME" /> တွင် သင်၏သတိထားရမည့် အချက်အလက်ကို ဖြည့်ရန် ကြိုးစားနေသည်။</translation>
 <translation id="3738166223076830879">သင်၏ ဘရောင်ဇာကို သင့်ကြီးကြပ်သူက စီမံခန့်ခွဲထားပါသည်။</translation>
 <translation id="3739842843727261045">‘လက်မထောင်’ ပေးပို့ပြီး ဤရလဒ်များကို သင်နှစ်သက်ကြောင်း တုံ့ပြန်နိုင်သည်</translation>
@@ -1751,7 +1758,6 @@
 <translation id="3928806096717999469">တည်းဖြတ်ရန်၊ ဝင်းဒိုးအသစ်ကို ပွင့်မည်</translation>
 <translation id="393417216277380082">လှုပ်ရှားမှု၊ အလင်းအာရုံခံကိရိယာ</translation>
 <translation id="3937640725563832867">လက်မှတ် လျှောက်ထားသူ အစားထိုးရေး အမည်</translation>
-<translation id="3938243129430544357">အော်တိုဖြည့်ဖြင့် လုံခြုံစွာ ငွေရှင်းပါ</translation>
 <translation id="3939773374150895049">CVC အစား WebAuthn သုံးမလား။</translation>
 <translation id="3941630233824954464">မဖြစ်မနေ ပြန်လည် အထောက်အထားစိစစ်ခြင်း ဖွင့်ရန်</translation>
 <translation id="3942048175062210325">သင့်ဖိုင်များကို ထပ်မံဖွင့်ကြည့်ပါ</translation>
@@ -1862,11 +1868,9 @@
 <translation id="4107047499377819067">VPN နောက်ခံဝန်ဆောင်မှုများ ထည့်သွင်းခြင်းကို စတင်လိုက်ပြီး အချိန်အနည်းငယ် ကြာနိုင်ပါသည်။</translation>
 <translation id="4110642094637545339">Google Pay၊ AfterPay လိုဂို</translation>
 <translation id="4110652170750985508">သင်၏ ငွေပေးချေမှုကို ပြန်စစ်ကြည့်ပါ</translation>
-<translation id="411071007970303441">လုပ်ဆောင်သူအားလုံး</translation>
 <translation id="4112140312785995938">နောက်သို့ ပြန်ရစ်ရန်</translation>
 <translation id="4114007503059268298">ဤကတ်ကို သင်၏ Google Account နှင့် ဤစက်တွင် သိမ်းလိုပါသလား။</translation>
 <translation id="4114146879518089587">ဝဘ်ဆိုက်သို့ ရှေ့ဆက်ရန်</translation>
-<translation id="4115378294792113321">ပန်းခရမ်းရောင်</translation>
 <translation id="4116701314593212016">JIS B7</translation>
 <translation id="4116798170070772848">RA2</translation>
 <translation id="4117700440116928470">မူဝါဒ နယ်ပယ်ကို မပံ့ပိုးထား။</translation>
@@ -1996,6 +2000,7 @@
 <translation id="4297502707443874121">စာမျက်နှာ <ph name="THUMBNAIL_PAGE" /> အတွက် ပုံသေး</translation>
 <translation id="4297937944457164390"><ph name="ATTRIBUTE_NAME" /> ကို အပ်ဒိတ်လုပ်ပြီးပါပြီ</translation>
 <translation id="4298148761711700950">QR အပ်လုဒ်မလုပ်ဘဲ ချက်ချင်းပေးချေခြင်း</translation>
+<translation id="4298297436255194165"><ph name="WEEKDAY" /> • <ph name="DATE" /></translation>
 <translation id="4298925811540301889">သင့် ChromeOS စက်ပစ္စည်းများတွင် စင့်ခ်လုပ်ထားသော ဤဝဘ်ဆိုက်အတွက် ကွတ်ကီးများ။ သင်စင့်ခ်လုပ်သည်များကို စီမံရန် <ph name="SYNC_SETTINGS" /> သို့ သွားပါ။</translation>
 <translation id="4299360487321267760"><ph name="APP_NAME" /> ရင်းမြစ် <ph name="SOURCE_INDEX" /></translation>
 <translation id="4299919199185766032">ဖြတ်လမ်းလင့်ခ် အမည်သည် အများဆုံး ခွင့်ပြုထားသည့် စာလုံးရေ <ph name="MAX_LENGTH" /> လုံးကို ကျော်နေသည်။</translation>
@@ -2204,8 +2209,8 @@
 <translation id="4678379207584374453"><ph name="BEGIN_LINK" />ပိုမိုသိရှိရန်<ph name="END_LINK" /></translation>
 <translation id="4682496302933121474">စာမျက်နှာကို ဘာသာပြန်မလား။</translation>
 <translation id="468314109939257734">သင်၏ ပကတိအသွင်ကတ်နံပါတ်ကို ကြည့်ပါ</translation>
-<translation id="4684818564800397688">အော်တိုဖြည့်ကို နေရာများစွာတွင် သုံးနိုင်သည် — အချက်အလက်များ ရှာဖြည့်ရန် ⌘ နှစ်ကြိမ်နှိပ်ပါ</translation>
 <translation id="4686942373615810936">ယခုလေးတင် ပြုလုပ်ထားသည်</translation>
+<translation id="468826602575103388">မျှဝေခြင်းပိတ်ရန် ရွေးပါ</translation>
 <translation id="4690205240253392065">‘နောက်မှပေး’ ဝန်ဆောင်မှုပေးသူကို ရွေးပါ</translation>
 <translation id="469028408546145398">လက်ရှိဖွင့်ထားသည့် ရုပ်ဖျက် ဝင်ဒိုးအားလုံးပိတ်ရန်အတွက် ‘ရုပ်ဖျက် ဝင်ဒိုးများပိတ်ရန်’ ခလုတ်ကို နှိပ်နိုင်သည်</translation>
 <translation id="4692623383562244444">ရှာဖွေမှု အင်ဂျင်</translation>
@@ -2218,7 +2223,6 @@
 <translation id="4704745399240123930">ပကတိအသွင်ကတ်ကဲ့သို့ ဤရောင်းသူက လက်မခံသော ကတ်များကို ပိတ်ထားသည်။</translation>
 <translation id="4705573018059932476"><ph name="PROVIDER_ORIGIN" /> သုံးသည့် ဝဘ်ဆိုက်များတွင် <ph name="AUTHENTICATOR" /> ဖြင့် အတည်ပြုရန် သင်ရွေးထားသည်။ သင်ငွေပေးချေပုံနှင့် ပတ်သက်သော အချက်အလက်များကို ဤပံ့ပိုးသူက သိမ်းထားနိုင်ပြီး ၎င်းတို့ကို <ph name="LINK_TEXT" /> နိုင်သည်။</translation>
 <translation id="4708268264240856090">သင့်ချိတ်ဆက်မှု ကြားဝင်စွတ်ဖက်ခြင်း ခံခဲ့ရပါသည်</translation>
-<translation id="4710249055485272920">ဤအချက်အလက်ကို ရှာမတွေ့ပါ</translation>
 <translation id="4711628883879888561">တဘ်အုပ်စုတွင် ပူးတွဲလုပ်ကိုင်ခြင်း</translation>
 <translation id="4712404868219726379">Windows Hello</translation>
 <translation id="4714279348049646935">ခရက်ဒစ်နာရီ၊ သင်တန်းအဆင့်နဲ့ အဆင့်ရမှတ်များကို အလေးပေးတွက်ချက်ပြီး ကျွန်ုပ်၏ GPA ကို တွက်ချက်ပေးပါ</translation>
@@ -2273,6 +2277,7 @@
 <translation id="4775456404799771098">ဖိုင်ကို အပြီးဆုံးရှုံးပါမည်</translation>
 <translation id="477945296921629067">{NUM_POPUPS,plural, =1{ပေါ့ပ်အပ်ကို ပိတ်ထားသည်}other{ပေါ့ပ်အပ်ကို # ခုကို ပိတ်ထားသည်}}</translation>
 <translation id="4780366598804516005">စာတိုက်ပုံး ၁</translation>
+<translation id="4784349455504343791"><ph name="WEBSITE_ORIGIN" /> က သင့်ဒစ်ဂျစ်တယ် ပိုက်ဆံအိတ်ရှိ ကိုယ်ရေးအချက်အလက်ကို သုံးလိုသည်။</translation>
 <translation id="4785273477715803444">မှတ်တမ်းများ စစ်ထုတ်ရန်</translation>
 <translation id="4785376858512657294">Google Account စီမံရန်</translation>
 <translation id="4785689107224900852">ဤတဘ်သို့ ပြောင်းရန်</translation>
@@ -2469,6 +2474,7 @@
 <translation id="5089810972385038852">ပြည်နယ်</translation>
 <translation id="5093232627742069661">Z ပုံစံ ခေါက်ရန်</translation>
 <translation id="5093417502834168387">လက်မှတ်ထိုးဝင်ရာတွင် အခက်အခဲရှိသလား။ အခြားနည်းဖြင့် စမ်းကြည့်ပါ</translation>
+<translation id="5093569275467863761">ရှေ့-နောက် ကက်ရှ်သိမ်းထားသော ရုပ်ဖျက်ဖရိမ်ခွဲ- <ph name="BACK_FORWARD_CACHE_INCOGNITO_PAGE_URL" /></translation>
 <translation id="5094747076828555589">ဒီဆာဗာက <ph name="DOMAIN" /> ဖြစ်တာကို သက်သေထူ မပြနိုင်ခဲ့ပါ၊ ၎င်း၏ လုံခြုံရေး လက်မှတ်ကို Chromium ဘက်မှ မယုံကြည်ပါ။ ဖွဲ့စည်းစီစဉ်မှု အမှားကြောင့် သို့မဟုတ် တိုက်ခိုက်လိုသူက သင်၏ ချိတ်ဆက်မှုကို ကြားဖြတ်ယူနေ၍ ထိုသို့ ဖြစ်လာနိုင်ခဲ့ပါသည်။</translation>
 <translation id="5096066272198024688">သင့်အချက်အလက်ကို သိမ်းနေသည်...</translation>
 <translation id="5097099694988056070">CPU/RAM အသုံးပြုမှုကဲ့သို့ စက်ပစ္စည်း၏ ကိန်းဂဏန်း အချက်အလက်များ</translation>
@@ -2745,9 +2751,9 @@
 <translation id="5540224163453853">တောင်းဆိုထားသည့် အကြောင်းအရာ မတွေ့ပါ။</translation>
 <translation id="5541086400771735334">စာတိုက်ပုံး ၇</translation>
 <translation id="5541546772353173584">အီးမေးလ် ထည့်ပါ</translation>
-<translation id="5541735141423273733">ဆိုက်ရောက်ရက်စွဲ</translation>
 <translation id="5543452229212526547">သင်၏စာသား၊ အချက်အလက်နှင့် သင်ရေးသားနေသော စာမျက်နှာ၏ URL တို့ကို Google ထံသို့ ပို့မည်။ ပြန်စစ်သည့် ပုဂ္ဂိုလ်များက AI ပိုကောင်းလာစေရန်အတွက် သင့်အချက်အလက်များကို သုံးမည်မဟုတ်ပါ။ သင့်အဖွဲ့အစည်းက ဤဆက်တင်များကို အချိန်မရွေး ပြောင်းနိုင်သည်။</translation>
 <translation id="5543722831081909240">၁၈၀ ဒီဂရီ</translation>
+<translation id="554517701842997186">ပုံဖော်စနစ်</translation>
 <translation id="5546252337258681768">စက်ကို လော့ခ်ဖွင့်ထားသည်</translation>
 <translation id="5548606607480005320">လုံခြုံရေး စစ်ဆေးမှု</translation>
 <translation id="554868699913876106">၅ ကီလိုမီတာ ပြေးဖို့ ၈ ပတ်စာ လေ့ကျင့်ခန်း အစီအစဉ် ဆွဲပေးပါ</translation>
@@ -2768,6 +2774,7 @@
 <translation id="5572434905385510939">၂၂ x ၂၈ လက်မ</translation>
 <translation id="5573090972398558474">သင့်အဖွဲ့အစည်းသည် ‘ရုပ်ဖျက်မုဒ်’ တွင် ဤစာမျက်နှာကို ပိတ်ထားသည်။</translation>
 <translation id="5573641252776268565">နိုင်ငံကူးလက်မှတ် တည်းဖြတ်ခြင်း</translation>
+<translation id="5575473780076478375">Incognito အိတ်စတန်းရှင်း: <ph name="EXTENSION_NAME" /></translation>
 <translation id="5580958916614886209">သင့်ကုန်ဆုံးမည့်လကို ကြည့်ပြီး ပြန်စမ်းကြည့်ပါ</translation>
 <translation id="5582453333200265572">ID ကတ်ကို အပ်ဒိတ်လုပ်ပါ</translation>
 <translation id="5583442610070676234">နှိုင်းယှဉ်မှုဇယား <ph name="COMPARE_SET_NAME" /> အတွက် နောက်ထပ်လုပ်ဆောင်ချက်များ</translation>
@@ -2801,7 +2808,6 @@
 <translation id="5619721953841297650">အသင့်သုံး</translation>
 <translation id="5624120631404540903">စကားဝှက်များကို စီမံကွပ်ကဲရန်</translation>
 <translation id="5627344039351500898">နေရာအတိအကျသို့ ပြောင်းရန်</translation>
-<translation id="5628060911499153873">Google ထုတ်ကုန်များတွင် ကိစ္စများအမြန်ပြီးမြောက်ရန် သင့်အချက်အလက်ကို သိမ်းနိုင်သည်။ သင့်အချက်အလက်ကို <ph name="ACCOUNT" /> အတွက် <ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE" /> သို့ သိမ်းလိုက်သည်။</translation>
 <translation id="5629630648637658800">မူဝါဒ ဆက်တင်များကို တင် မပေးနိုင်ခဲ့</translation>
 <translation id="5630981295558454585">ဤစာမျက်နှာအကြောင်း Google ကို မေးရန် ခလုတ်၊ ဤစာမျက်နှာအကြောင်း Google ကို မေးရန် ဖွင့်ပါ</translation>
 <translation id="5631439013527180824">ကိရိယာ စီမံကွပ်ကဲရေး တိုကင် မမှန်</translation>
@@ -2838,10 +2844,8 @@
 <translation id="569000877158168851">DnsOverHttpsMode မူဝါဒကို <ph name="SECURE_DNS_MODE_AUTOMATIC" /> သို့မဟုတ် <ph name="SECURE_DNS_MODE_SECURE" /> တစ်ခုခုသို့ သတ်မှတ်မထားပါက DnsOverHttpsTemplates တန်ဖိုး သက်ဆိုင်မှုမရှိသဖြင့် အသုံးပြုမည်မဟုတ်ပါ။</translation>
 <translation id="5691848789297492617">သိမ်းသည့်ကတ်ကို မြင်ကွင်းအပြည့်ဖွင့်လိုက်သည်။</translation>
 <translation id="5701381305118179107">အလယ်</translation>
-<translation id="5707154300732650394">သင့်ခရီးစဉ်ကို ဆက်လုပ်ရန်</translation>
 <translation id="57094364128775171">ခိုင်မာသည့် စကားဝှက် အကြံပြုရန်…</translation>
 <translation id="570953204696852961">အနီ ၃</translation>
-<translation id="5710907191777451677">၎င်းအစား Chrome ရှိ Gemini ကို မေးပါ</translation>
 <translation id="571403275720188526">(arm64)</translation>
 <translation id="5715150588940290235">သိမ်းထားသော လုံခြုံရေးကုဒ်များကို ဖျက်မလား။</translation>
 <translation id="5715918316982363436">ဤစက်ပေါ်ရှိ <ph name="WINDOW_COUNT" /> ခုမှ <ph name="TAB_COUNT" /> ခု</translation>
@@ -2866,7 +2870,6 @@
 <translation id="573974402615125334">တဘ်အုပ်စုများ မျှဝေရန်၊ ပါဝင်ရန်နှင့် ပူးတွဲလုပ်ကိုင်ရန် သင်၏ မှတ်တမ်းနှင့် တဘ်များကို စင့်ခ်လုပ်ပါ</translation>
 <translation id="5740911612628596808">C9 စာအိတ်</translation>
 <translation id="574392208103952083">အလယ်အလတ်</translation>
-<translation id="5744350700955456407">Gmail နှင့် Photos ကဲ့သို့ အက်ပ်များမှ မှာယူမှုနံပါတ်နှင့် လေယာဉ်အတည်ပြုကုဒ်ကဲ့သို့သော အချက်အလက်များကို ‘အဆင့်မြင့် အော်တိုဖြည့်ခြင်း’ က ရှာဖြည့်ပေးနိုင်ပါပြီ</translation>
 <translation id="5745586894920491759">Chrome သည် စာမျက်နှာခေါင်းစဉ်များနှင့် URL များကို cloud တွင် စီမံဆောင်ရွက်သည်</translation>
 <translation id="5745733273847572235">သင့်တည်နေရာကို မေးမြန်းနိုင်သည်</translation>
 <translation id="5750869797196646528">လက်ကို စောင့်ကြည့်ခြင်း</translation>
@@ -2894,7 +2897,6 @@
 <translation id="5787146423283493983">ကီးဘုတ် သဘောတူညီချက်</translation>
 <translation id="5789643057113097023">.</translation>
 <translation id="5793317771769868848">ဤငွေပေးချေနည်းလမ်းကို ယခုစက်မှ ဖျက်လိုက်မည်</translation>
-<translation id="5794065675298686371">ဈေးနှုန်းခြေရာခံခြင်း အကြောင်းကြားချက်များ ဖွင့်ပါ</translation>
 <translation id="5794093550048860249">ခြေရာခံနံပါတ်</translation>
 <translation id="5796050750059455142">“<ph name="BEGIN_LINK" />အခြား Google ထုတ်ကုန်များရှိ စမတ်အင်္ဂါရပ်များ<ph name="LINK_END" />” ကို ဖွင့်ပါ</translation>
 <translation id="5797916798049571144">၎င်းကို သင့်ကတ်အချက်အလက်နှင့်အတူ သိမ်းထားသဖြင့် ငွေရှင်းချိန်တွင် အလိုအလျောက်ဖြည့်ပါမည်</translation>
@@ -2919,11 +2921,13 @@
 <translation id="5841007907672481419"><ph name="TYPE_1" /> မှ</translation>
 <translation id="5843987376989109187">ဤဘာသာစကားကို မပံ့ပိုးသေးပါ။
     <ph name="BEGIN_LINK" />ပိုမိုလေ့လာရန်<ph name="END_LINK" /></translation>
+<translation id="5847430652732393677">သင့်အဖွဲ့အစည်းသည် ကွန်ရက်ဒေတာ စီးဆင်းမှုကို စောင့်ကြည့်သည်</translation>
 <translation id="5848445080378515710">သင့်မှာယူမှုကို စစ်ပြီးပါက <ph name="BNPL_ISSUER_NAME" /> ဖြင့် အကောင့်သို့ လက်မှတ်ထိုးဝင်ရမည် (သို့) အကောင့်ဖွင့်ရမည်။ ဤအကောင့်ကို Google Wallet တွင် အလိုအလျောက် လင့်ခ်ချိတ်ပါမည်။</translation>
 <translation id="5848916806551637625">Pix အကောင့်ကို <ph name="ACCOUNT_EMAIL" /> နှင့် လင့်ခ်ချိတ်ပါမည်။ Pix ကုဒ် သိရှိစနစ်ကို ပိတ်ရန် <ph name="BEGIN_LINK1" />Chrome ဆက်တင်များ<ph name="END_LINK1" /> သို့ သွားပါ။</translation>
 <translation id="5851548754964597211">တဲပ် စာရင်း</translation>
 <translation id="5851868085455377790">ထုတ်ပေးသူ</translation>
 <translation id="5852909432155870672">RA4</translation>
+<translation id="5857470404774131196">မိတ္တူကူးရန် အကြံမပြုပါ</translation>
 <translation id="5860491529813859533">ဖွင့်ရန်</translation>
 <translation id="5862579898803147654">စီထည့်သည့်ပုံး ၈</translation>
 <translation id="5863515189965725638">IBAN ပြင်ဆင်ခြင်း</translation>
@@ -3175,7 +3179,6 @@
 <translation id="6264636978858465832">Password Manager သည် သုံးခွင့်ထပ်လိုသည်</translation>
 <translation id="6265794661083428563"><ph name="POLICY_NAME" /> မူဝါဒ သတ်မှတ်ချက်ကို မိတ္တူကူးရန်</translation>
 <translation id="6271264012613848937">သင့်အဖွဲ့အစည်း၏ မူဝါဒများကြောင့် <ph name="URL" /> သို့ ဝင်ကြည့်ခြင်းကို ပိတ်ထားသည်။ ထိုသို့ဖြစ်ရန် မျှော်လင့်မထားပါက သင်၏စီမံခန့်ခွဲသူကို ဆက်သွယ်ပါ။</translation>
-<translation id="6272088941196661550">သင်၏ Chrome မှတ်တမ်းရှိ သက်ဆိုင်ရာလုပ်ဆောင်ချက်ကို ကြည့်ရန် သင့်ခရီးစဉ်ကို ဆက်လုပ်ပါ</translation>
 <translation id="6272383483618007430">Google Update</translation>
 <translation id="6278015583149890680">Google Drive၊ OneDrive</translation>
 <translation id="6279228081537458128">နောက်မှပေးရန်</translation>
@@ -3200,7 +3203,6 @@
 <translation id="6311410654831092784">ကတ်စတော့</translation>
 <translation id="6311642842034740437">တည်နေရာအမည်</translation>
 <translation id="6312113039770857350">ဝဘ်စာမျက်နှာ မရှိ</translation>
-<translation id="6313189007657889655">မှာယူမှု ID</translation>
 <translation id="6316110367871394043"><ph name="CLOUD_PROVIDER" /> သို့ အပ်လုဒ်လုပ်သော ဖိုင်ကို ခဏရပ်ထားသည်</translation>
 <translation id="63172326633386613">အများသုံးနိုင်မှု ဆက်တင်များ စီမံရန်</translation>
 <translation id="6319672966240656136">သင်သည် Google ၏ Advanced Protection Program အောက်တွင် ရှိနေသောကြောင့် ဤဝဘ်ဆိုက်ကို ဆက်ပိတ်ထားပါမည်။ <ph name="BEGIN_LEARN_MORE_LINK" />ဤသတိပေးချက်အကြောင်း ပိုလေ့လာရန်<ph name="END_LEARN_MORE_LINK" /></translation>
@@ -3325,6 +3327,7 @@
 <translation id="6506936645890046535">ကွတ်ကီးများသုံးခွင့် တောင်းနိုင်သည်</translation>
 <translation id="6506959208958864820">စာအိတ်</translation>
 <translation id="6507117483253822672">ဝဘ်ပေါ်၌ မည်သည့်နေရာတွင်မဆို ပိုမိုယုံကြည်မှုရှိစွာ ရေးလိုက်ပါ</translation>
+<translation id="6508261954199872201">အက်ပ်: <ph name="APP_NAME" /></translation>
 <translation id="6508722015517270189">Chrome ကို ပိတ်ပြီးပြန်ဖွင့်ပါ</translation>
 <translation id="6513005815064132016">သင့်ကင်မရာအနေအထားကို ခြေရာခံရန် ခွင့်တောင်းနိုင်သည်</translation>
 <translation id="6516242269547757923">သင့်ဘဏ်အက်ပ်မသုံးဘဲ Chrome တွင် ပေးချေပါ</translation>
@@ -3335,6 +3338,7 @@
 <translation id="6520509611422418552"><ph name="MEMBER_FIRST_NAME" /> က “<ph name="GROUP_NAME" />” တဘ်အုပ်စုတွင် ပါဝင်လိုက်သည်</translation>
 <translation id="6521745193039995384">ဆောင်ရွက်မှုမရှိပါ</translation>
 <translation id="6524830701589638230">Chrome ဆက်တင်များတွင် သင့်အများသုံးနိုင်မှု တူးလ်များကို ပုဂ္ဂိုလ်ရေးသီးသန့်ပြုလုပ်ရန်အတွက် ‘အများသုံးနိုင်မှု ဆက်တင်များ စီမံရန်’ ခလုတ်ကို နှိပ်နိုင်သည်</translation>
+<translation id="652643331002043144">ဤဝဘ်ဆိုက်သည် အယောင်ဆောင် ဖြားယောင်းခြင်း၊ မဲလ်ဝဲ၊ လိမ်လည်လှည့်ဖြားမှုများနှင့် ဆက်စပ်နေသော အခြားဝဘ်ဆိုက်များနှင့် ဆင်တူပုံရသည်။</translation>
 <translation id="6529173248185917884">ခုနှစ်ခုမြောက်အလိပ်</translation>
 <translation id="6529602333819889595">&amp;ဖျက်ရန်ကို ပြန်လုပ်ရန်</translation>
 <translation id="6532101170117367231">Google Drive သို့ သိမ်းရန်</translation>
@@ -3346,6 +3350,7 @@
 <translation id="654687379535971584"><ph name="ORIGIN" /> - <ph name="DESTINATION" /></translation>
 <translation id="6547208576736763147">ဘယ်ဘက်တွင် နှစ်ချက်ဖောက်ရန်</translation>
 <translation id="6550245281449521513">မောက်စ်လော့ခ်ချခြင်း ခွင့်မပြုတော့ပါ</translation>
+<translation id="6550289909915742225">အထူးဈေးနှုန်းနှင့် ဆုလာဘ်များ</translation>
 <translation id="6551737294564628267"><ph name="ATTRIBUTE_NAME" />- အသစ်</translation>
 <translation id="6552244083450538912">သင့်လုပ်ဆောင်ချက်ကို အောက်ပါတို့က မြင်နိုင်သည်- သင်ဝင်ကြည့်သည့် ဝဘ်ဆိုက်များ၊ သင်၏အလုပ်ရှင် (သို့) ကျောင်း၊ သင်၏ အင်တာနက်ဝန်ဆောင်မှုပေးသူ</translation>
 <translation id="6552566579578780089">ငွေပေးချေမှုများ</translation>
@@ -3449,6 +3454,7 @@
 <translation id="6727094998759448074">SRA4</translation>
 <translation id="672853333773293432">အကောင့်ဖြင့် လက်မှတ်ထိုးဝင်ထားသည်</translation>
 <translation id="6732087373923685049">ကင်မရာ</translation>
+<translation id="6736243959894955139">လိပ်စာ</translation>
 <translation id="6738516213925468394">သင့်ဒေတာများကို သင်၏ <ph name="BEGIN_LINK" />စင့်ခ်စကားဝှက်စာ<ph name="END_LINK" />ဖြင့် <ph name="TIME" /> တွင် အသွင်ဝှက်ထားပါသည်။ စင့်ခ်စလုပ်ရန် ၎င်းကိုထည့်ပါ။</translation>
 <translation id="6740851646645036700">ကူရေးပေးနိုင်သောအကြိမ်ရေ ကန့်သတ်ချက်သို့ ရောက်သွားပါပြီ။ နောက်မှထပ်စမ်းပါ။</translation>
 <translation id="674375294223700098">အမည်မသိ ဆာဗာ အသိမှတ်ပြုလက်မှတ် မှားယွင်းမှု</translation>
@@ -3562,7 +3568,6 @@
 <translation id="6935077351544118151">ဖောက်သည်ကတ်များကို Google Wallet မှ အော်တိုဖြည့်နိုင်ပါပြီ</translation>
 <translation id="6935179587384421592"><ph name="SIZE" />။ ဝဘ်ဆိုက်အချို့ကို နောက်တစ်ကြိမ်ဝင်ကြည့်သည့်အခါ ပိုမိုနှေးကွေးစွာ ပွင့်နိုင်သည်။</translation>
 <translation id="6936976777388162184">၎င်းက အတွဲလိုက်စက်ဖြစ်ပြီး Kiosk နှင့် ‘Signage အဆင့်မြှင့်ခြင်း’ တို့တွင် စာရင်းမသွင်းနိုင်ပါ။</translation>
-<translation id="6942444979237658241">မှတ်ချက် - <ph name="GROUP_NAME" /></translation>
 <translation id="6944692733090228304">သင်သည် <ph name="BEGIN_BOLD" /><ph name="ORG_NAME" /><ph name="END_BOLD" /> က ကြီးကြပ်ထားခြင်းမရှိသည့် ဝဘ်ဆိုက်တွင် သင်၏ စကားဝှက်ကို ထည့်သွင်းထားသည်။ သင့်အကောင့်ကို ကာကွယ်နိုင်ရန် အခြားအက်ပ်နှင့် ဝဘ်ဆိုက်များတွင် သင့်စကားဝှက်ကို ပြန်မသုံးပါနှင့်။</translation>
 <translation id="6945116087771548601">ဒေါင်းလုဒ်များသို့ သွားရန်</translation>
 <translation id="6948051842255602737">ပြီးပါပြီ၊ သင့်ရမှတ်မှာ <ph name="SCORE" /> ဖြစ်သည်။</translation>
@@ -3726,7 +3731,6 @@
 <translation id="721197778055552897">ဒီပြဿနာ အကြောင်းကို <ph name="BEGIN_LINK" />ပိုမို လေ့လာရန်<ph name="END_LINK" />။</translation>
 <translation id="7213191991901907140">သင့်အတွေ့အကြုံကို ပြောပြပါ</translation>
 <translation id="7219179957768738017">ချိတ်ဆက်မှုက <ph name="SSL_VERSION" />ကို သုံးသည်။</translation>
-<translation id="7219197639442810756">Gemini က အကြံပြုထားသည်</translation>
 <translation id="7220786058474068424">ဆောင်ရွက်နေသည်</translation>
 <translation id="7221855153210829124">သတိပေးချက်များ ပြရန်</translation>
 <translation id="7222232353993864120">အီးမေးလ် လိပ်စာ</translation>
@@ -3787,6 +3791,7 @@
 <translation id="7319430975418800333">A3</translation>
 <translation id="7320336641823683070">ချိတ်ဆက်မှု အကူအညီ</translation>
 <translation id="7328315434053660512">သီးခြားဝင်းဒိုး ဖွင့်ရန်</translation>
+<translation id="7332053360324989309">သီးသန့် ဆောင်ရွက်စနစ်- <ph name="SCRIPT_URL" /></translation>
 <translation id="733354035281974745">ကိရိယာတွင်း အကောင့်ကို အစားထိုးရန်</translation>
 <translation id="7334320624316649418">&amp;ပြန်စီမှုကို ပြန်လုပ်ရန်</translation>
 <translation id="7335157162773372339">သင့်ကင်မရာသုံးရန် ခွင့်တောင်းနိုင်သည်</translation>
@@ -3833,7 +3838,6 @@
 <translation id="7399616692258236448">သင်ခွင့်ပြုထားသည့် ဝဘ်ဆိုက်များအတွက်မှလွဲ၍ တည်နေရာတောင်းဆိုချက်များကို အလိုအလျောက် ပိတ်ထားသည်</translation>
 <translation id="7400418766976504921">URL</translation>
 <translation id="7402375256128852434">လတ်တလောတဘ်များ ထည့်ရန်</translation>
-<translation id="7403392780200267761">လင့်ခ်ကို မျှဝေခြင်း၊ QR ကုဒ် ပြုလုပ်ခြင်း၊ ကာစ်လုပ်ခြင်းစသည်တို့ဖြင့် ဤတဘ်ကို မျှဝေနိုင်သည်</translation>
 <translation id="7403591733719184120">သင်၏ <ph name="DEVICE_NAME" /> ကို စီမံခန့်ခွဲထားပါသည်</translation>
 <translation id="7404785524901232736">{NUM_SOURCES,plural, =1{အကြံပြုချက်ကို ဖယ်ရှားလိုက်သည်။ သင်၏ မူလရင်းမြစ်ကို ဖျက်မည်မဟုတ်ပါ။}other{အကြံပြုချက်ကို ဖယ်ရှားလိုက်သည်။ သင်၏ မူလရင်းမြစ်များကို ဖျက်မည်မဟုတ်ပါ။}}</translation>
 <translation id="7405878640835614059"><ph name="ENROLLMENT_DOMAIN" /> က ထပ်ဆောင်းဝန်ဆောင်မှုများအတွက် အပလီကေးရှင်းများ ထည့်သွင်းထားသည်။ အပလီကေးရှင်းများက သင့်ဒေတာအချို့ကို ဝင်သုံးခွင့်ရှိပါသည်။</translation>
@@ -3861,6 +3865,7 @@
 <translation id="742435751935045381">သင့်အလုပ်ပရိုဖိုင်တွင် အက်ပ်နှင့် နောက်ဆက်တွဲများကို ထည့်သွင်းထားသည်</translation>
 <translation id="7425037327577270384">ကူရေးပေးပါ</translation>
 <translation id="7426745633088095666">မျှဝေထားသောတဘ်များ</translation>
+<translation id="7427348830195639090">နောက်ခံ စာမျက်နှာ: <ph name="BACKGROUND_PAGE_URL" /></translation>
 <translation id="7429429656042611765">အိတ်ဇက်ကူတစ်ဆိုဒ်</translation>
 <translation id="7430649113830485349">အဓိကလုပ်ဆောင်ချက်များကို စိစစ်ရန်</translation>
 <translation id="7432774160230062882">သင့်ငွေချေအချက်အလက်တွင် Chromium ကဖြည့်နိုင်ရန် သင်ဖြစ်ကြောင်း အတည်ပြုနေသည်။</translation>
@@ -3985,6 +3990,7 @@
 <translation id="7627785503571172573">ဓာတ်ပုံ (ဖလင်)</translation>
 <translation id="762844065391966283">တစ်ကြိမ်လျှင် တစ်ခု</translation>
 <translation id="7629058630148860366">အလုပ်လိပ်စာ</translation>
+<translation id="7629827748548208700">တဘ်: <ph name="TAB_NAME" /></translation>
 <translation id="7631072086707140121">URL သည် https ဖြစ်ရမည်။</translation>
 <translation id="7633909222644580952">စွမ်းဆောင်ရည် ဒေတာနှင့် ပျက်စီးမှု အစီရင်ခံစာများ</translation>
 <translation id="7634963626477752453">သင်၏ <ph name="FOLDER_NAME" /> ဖိုင်တွဲတွင် သိမ်းလိုက်သည်</translation>
@@ -4123,7 +4129,6 @@
 <translation id="7844689747373518809">{COUNT,plural, =0{မရှိ}=1{အက်ပ် ၁ ခု (<ph name="EXAMPLE_APP_1" />)}=2{အက်ပ် ၂ ခု (<ph name="EXAMPLE_APP_1" />၊ <ph name="EXAMPLE_APP_2" />)}other{အက်ပ် # ခု (<ph name="EXAMPLE_APP_1" />၊ <ph name="EXAMPLE_APP_2" />၊ <ph name="AND_MORE" />)}}</translation>
 <translation id="7846161022626028328">အမှားတစ်ခု ဖြစ်သွားသည်။ ထပ်စမ်းကြည့်ပါ။</translation>
 <translation id="784623644169604270">မကြာသေးမီက လုပ်ဆောင်ချက် မရှိပါ</translation>
-<translation id="7848926355794727168">အော်တိုဘရောက်စ်</translation>
 <translation id="7851768487828137624">Canary</translation>
 <translation id="7853222852810008596">‘နောက်မှပေး’ ကို ဤငွေကြေးဖြင့် မရနိုင်ပါ</translation>
 <translation id="7855695075675558090"><ph name="TOTAL_LABEL" /> <ph name="CURRENCY_CODE" /> <ph name="FORMATTED_TOTAL_AMOUNT" /></translation>
@@ -4153,6 +4158,7 @@
 <translation id="7892865709991296481">ငွေပေးချေမှု ဆက်တင်များ</translation>
 <translation id="7894280532028510793">စာလုံးပေါင်း မှန်ကန်ပါက <ph name="BEGIN_LINK" />ကွန်ရက် အမှားရှာဖွေမှုများပြုလုပ်ရန် ကြိုးစားကြည့်ပါ<ph name="END_LINK" />။</translation>
 <translation id="7901831439558593470">၇ x ၉ လက်မ စာအိတ်</translation>
+<translation id="7903925330883316394">ဝန်ဆောင်မှုလုပ်ငန်းများ- <ph name="UTILITY_TYPE" /></translation>
 <translation id="7905064834449738336">သင်စကားဝှက်သုံးသောအခါ ၎င်းကို အွန်လိုင်းတွင် ထုတ်ဝေထားခြင်း ရှိ၊ မရှိ Chromium က သတိပေးပါသည်။ ဤသို့စစ်ဆေးသည့်အခါ သင်၏စကားဝှက်နှင့် အသုံးပြုသူအမည်များကို အသွင်ဝှက်ထားသောကြောင့် Google အပါအဝင် မည်သူမျှ ၎င်းတို့ကို ဖတ်၍မရပါ။</translation>
 <translation id="7906177144646315659">{NUM_HOURS,plural, =1{ပြီးခဲ့သော ၁ နာရီက ပြုလုပ်ထားသည်}other{ပြီးခဲ့သော {NUM_HOURS} နာရီက ပြုလုပ်ထားသည်}}</translation>
 <translation id="7908648876066812348">ပကတိအသွင်ကတ်ကို ဖွင့်နေသည်</translation>
@@ -4179,6 +4185,7 @@
 <translation id="7942349550061667556">အနီရောင်</translation>
 <translation id="7943397946612013052">ဒေါင်းလုဒ်လုပ်ခြင်း ပိတ်ထားသည်</translation>
 <translation id="7943893128817522649">ဖိုင်အများအပြားကို အလိုအလျောက်ဒေါင်းလုဒ်လုပ်ရန် ခွင့်တောင်းနိုင်သည်</translation>
+<translation id="7947144323420971076">မျှဝေခြင်းဖွင့်ရန် ရွေးပါ</translation>
 <translation id="7947285636476623132">သင့်ကုန်ဆုံးမည့်နှစ်ကို ကြည့်ပြီး ပြန်စမ်းကြည့်ပါ</translation>
 <translation id="7947813448670013867"><ph name="SEE_CHROME_TIPS_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ Chrome ဝန်ဆောင်မှုများအကြောင်း လေ့လာရန် ‘တဘ်’ နှိပ်ပြီးနောက် Enter ခလုတ် နှိပ်ပါ</translation>
 <translation id="7947964969544524438">Known Traveler Number ကို လုံခြုံစွာသိမ်းပါ</translation>
@@ -4233,6 +4240,7 @@
 <translation id="8028993641010258682">ဆိုက်</translation>
 <translation id="8029829038322015001">အနီ ၁</translation>
 <translation id="8032546467100845887">အလင်းပေါက်</translation>
+<translation id="8035059678007243127">ရှေ့/နောက် ကက်ရှ်သိမ်းထားသော ရုပ်ဖျက်စာမျက်နှာ- <ph name="BACK_FORWARD_CACHE_INCOGNITO_PAGE_URL" /></translation>
 <translation id="8035152190676905274">ဘောပင်</translation>
 <translation id="803703704549420287">စစ်ထုတ်မှုများ ရှင်းရန်</translation>
 <translation id="8037117624646282037">ဤစက်ပစ္စည်းကို လတ်တလော အသုံးပြုထားသူများ</translation>
@@ -4307,6 +4315,7 @@
 <translation id="8172809706700703589">ခရီးသွားဖို့ ပစ္စည်းစာရင်း လုပ်ပေးပါ</translation>
 <translation id="8174047975335711832">စက်ကိရိယာ အချက်အလက်</translation>
 <translation id="8175053171643471349">ဖောက်သည်ကတ်များ စီမံရန်</translation>
+<translation id="817536628389054635">ဆက်သွယ်ရန် အချက်အလက် ဖြည့်ထားသည်- <ph name="FILLED_TYPES" /></translation>
 <translation id="8175796834047840627">လက်မှတ်ထိုးဝင်ထားသဖြင့် သင်၏ ကတ်များကို သင့် Google အကောင့်တွင် သိမ်းရန် Chrome က ကမ်းလှမ်းထားပါသည်။ ဤလုပ်ဆောင်ပုံကို ဆက်တင်များတွင် ပြောင်းနိုင်သည်။</translation>
 <translation id="8176440868214972690">ဤစက်စီမံခန့်ခွဲသူသည် ဆက်တင်များ (သို့) မူဝါဒများကဲ့သို့ အချက်အလက်အချို့ကို အောက်ပါဝဘ်ဆိုက်များသို့ ပို့လိုက်သည်။</translation>
 <translation id="818254048113802060">{0,plural, =1{<ph name="FILE_NAME" /> ကို အကြောင်းအရာကြောင့် ပိတ်ထားသည်}other{ဖိုင် <ph name="FILE_COUNT" /> ဖိုင်ကို အကြောင်းအရာကြောင့် ပိတ်ထားသည်}}</translation>
@@ -4397,6 +4406,7 @@
 <translation id="8312841338723044391">တိုက်ရိုက်ထုတ်လွှင့်မှု</translation>
 <translation id="8314036873065514376">ရောင်းသူအမည်</translation>
 <translation id="8316555157357957253">ယခု သုံးနေသည်</translation>
+<translation id="8318680582681577962">ရုပ်ဖျက် PDF ဖရိမ်ခွဲ- <ph name="SUBFRAME_SITE" /></translation>
 <translation id="8319414634934645341">သော့ အသုံးပြမှု တိုးချဲ့ထား</translation>
 <translation id="831997045666694187">ညနေ</translation>
 <translation id="8321448084834652864">သင်၏ရှာဖွေရေး အင်ဂျင်ကို Chromium ၏ ဆက်တင်များတွင် အချိန်မရွေး ပြောင်းနိုင်သည်။</translation>
@@ -4549,6 +4559,7 @@
 <translation id="8577348305244205642">ပကတိအသွင်ကတ် မရနိုင်ပါ</translation>
 <translation id="8579000896558714521">ကီးဘုတ် အစားထိုးရန်</translation>
 <translation id="8579561564816585231">Password Manager ကဲ့သို့ Google ဝန်ဆောင်မှုသုံး၍ လက်မှတ်ထိုးဝင်ထားသည်</translation>
+<translation id="8580478010934016252">ငွေပေးချေနည်းလမ်းများသို့ သွားရန်</translation>
 <translation id="8581064022803799721">ဤစာမျက်နှာကို <ph name="LAST_BOOKMARKS_FOLDER" /> တွင် သိမ်းသည်။</translation>
 <translation id="858637041960032120">ဖုန်းနံပါတ် ပေါင်းထည့်ရန်</translation>
 <translation id="8587100480629037893">လက်ကို စောင့်ကြည့်ခြင်းအား ခွင့်ပြုမထားပါ</translation>
@@ -4561,6 +4572,7 @@
 <translation id="8601206103050338563">TLS WWW သုံးစွဲသူကို စိစစ်ခြင်း</translation>
 <translation id="8604103095921958091">‘အခုဝယ်-နောက်မှပေး’ ဝန်ဆောင်မှုစည်းမျဉ်းများ စခရင်ကို မြင်ကွင်းအပြည့် ဖွင့်လိုက်သည်။</translation>
 <translation id="8605014984308506350">ဤဝဘ်ဆိုက်သည် HTTPS ကို မပံ့ပိုးသည့်အပြင် သင်သည် ‘သီးခြားခွဲထားသည့်မုဒ်’ တွင် ရှိနေသောကြောင့် ဤသတိပေးချက်ကို မြင်ရခြင်းဖြစ်သည်။ <ph name="LEARN_MORE" /></translation>
+<translation id="8615618338313291042">ရုပ်ဖျက် အက်ပ်: <ph name="APP_NAME" /></translation>
 <translation id="8617269623452051934">သင်၏ ကိရိယာအသုံးပြုမှု</translation>
 <translation id="8619130384334725124">လက်ရှိမူရင်း</translation>
 <translation id="8620276786115098679">Kaku 7 စာအိတ်</translation>
@@ -4583,6 +4595,7 @@
 <translation id="8663226718884576429">မှာယူမှု အနှစ်ချုပ်၊ <ph name="TOTAL_LABEL" />၊ နောက်ထပ် အသေးစိတ်အချက်အလက်များ</translation>
 <translation id="8663909737634214500">ဒစ်ခွေ</translation>
 <translation id="8664326323360157684">ဖွင့်ကြည့်ထားသည့်မှတ်တမ်းဒေတာ ဖျက်ရန်…</translation>
+<translation id="8671317591140346153">ကြည့်ရှုမှုအားလုံး</translation>
 <translation id="8671519637524426245"><ph name="SECURE_DNS_SALT" /> တန်ဖိုးသည် အရွယ်အစားသတ်မှတ်ချက်များနှင့် မကိုက်ညီပါ။</translation>
 <translation id="867224526087042813">လက်မှတ်</translation>
 <translation id="8675446170353411473">သင်၏ဖိုင်များကို <ph name="CLOUD_PROVIDER" /> သို့ အပ်လုဒ်လုပ်နေသည်</translation>
@@ -4634,6 +4647,7 @@
 <translation id="8755125092386286553">A4x9</translation>
 <translation id="875657606603537618">မြှုပ်သွင်းထားသော အကြောင်းအရာ</translation>
 <translation id="8757526089434340176">Google Pay ကမ်းလှမ်းချက် ရနိုင်သည်</translation>
+<translation id="8757610766390556726">အထူးဈေးနှုန်းနှင့် ဆုလာဘ်များ ဖြည့်ရန်</translation>
 <translation id="8758529215314160755">သင့်အမည်ကို သင်၏ <ph name="BEGIN_LINK" />Google Account<ph name="END_LINK" /> <ph name="ACCOUNT" /> တွင် ပြင်နိုင်သည်</translation>
 <translation id="8759274551635299824">ဤကဒ်သက်တမ်း ကုန်သွားပါပြီ</translation>
 <translation id="87601671197631245">ဤဝဘ်ဆိုက်သည် လုံခြုံရေး စီစဉ်သတ်မှတ်ချက်အဟောင်းကို အသုံးပြုသည့်အတွက် သင်၏အချက်အလက်များ (ဥပမာ စကားဝှက်များ၊ မက်ဆေ့ဂျ်များ သို့မဟုတ် ခရက်ဒစ်ကတ်များ) ကို ဤဝဘ်ဆိုက်သို့ပို့သည့်အခါ ပေါက်ကြားသွားနိုင်ပါသည်။</translation>
@@ -4699,6 +4713,7 @@
 <translation id="885730110891505394">Google ဖြင့်မျှဝေခြင်း</translation>
 <translation id="8858065207712248076">အခြားဝဘ်ဆိုက်များတွင် သင်၏ <ph name="BEGIN_BOLD" /><ph name="ORG_NAME" /><ph name="END_BOLD" /> စကားဝှက်ကို ပြန်သုံးထားပါက ၎င်းကို ပြင်ဆင်သတ်မှတ်ရန် Chrome က အကြံပြုပါသည်။</translation>
 <translation id="885906927438988819">စာလုံးပေါင်း မှန်ကန်ပါက <ph name="BEGIN_LINK" />ဝင်းဒိုးကွန်ရက် အမှားရှာဖွေမှုများပြုလုပ်ရန် ကြိုးစားကြည့်ပါ<ph name="END_LINK" />။</translation>
+<translation id="8859174528519900719">ဘောင်ငယ်: <ph name="SUBFRAME_SITE" /></translation>
 <translation id="8861482055962701239">ဤအချက်အလက်ကို သင်၏ Google Wallet တွင် သိမ်း၍မရလိုက်ပါ။ ယင်းအစား ဤစက်ပေါ်ရှိ Chrome တွင် ၎င်းကို သိမ်းလိုက်သည်။ နောက်တစ်ကြိမ် ၎င်းကိုသုံးသည့်အခါ Chrome သည် Wallet တွင် သိမ်းရန် ကမ်းလှမ်းပါမည်။</translation>
 <translation id="8863218129525348270">နောင်တွင် မြန်ဆန်စွာပေးချေနိုင်ရန် သင့်ကတ်ကို စက်တွင် သိမ်းပါ</translation>
 <translation id="8866481888320382733">မူဝါဒ ဆက်တင်များ ဆန်းစစ်မှု အမှား</translation>
@@ -4732,6 +4747,7 @@
 <translation id="8910898109640902752">၈ x ၁၀ လက်မ</translation>
 <translation id="8912362522468806198">Google အကောင့်</translation>
 <translation id="8914504000324227558">Chromium ကို အသစ်တစ်ဖန် ပြန်စရန်</translation>
+<translation id="8916476537757519021">ရုပ်ဖျက် ဘောင်ငယ် : <ph name="SUBFRAME_SITE" /></translation>
 <translation id="8918062451146297192">ပကတိအသွင်ကတ်အတွက် CVC</translation>
 <translation id="8919895429178014996">ဖိုင်အားလုံး ဖျောက်ထားရန်</translation>
 <translation id="8919989290032064330">ငွေပေးချေနည်းလမ်းများ အလိုအလျောက်ဖြည့်ရန်အတွက် သင်ဖြစ်ကြောင်း အတည်ပြုမလား။</translation>
@@ -4762,6 +4778,7 @@
 <translation id="8975263830901772334">သင်ပုံနှိပ်ထုတ်ယူသည့် ဖိုင်များအမည်</translation>
 <translation id="8982884016487650216">PDF ဖွင့်ပြီးပါပြီ</translation>
 <translation id="8983369100812962543">အက်ပ်ကို ယခု အရွယ်အစားပြန်ပြင်နိုင်ပါပြီ</translation>
+<translation id="8984453891367472218">အုပ်စုအလိုက် စီရန်</translation>
 <translation id="8984785270737450103">မျှဝေခြင်းကို လောလောဆယ် ပိတ်ထားသည်</translation>
 <translation id="8985112471026018799">အမြန်ငွေရှင်းခြင်းအတွက် ကတ်သိမ်းပါ</translation>
 <translation id="8987245424886630962"><ph name="VIEW_CHROME_HISTORY_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ Chrome တွင် သင့်ကြည့်ရှုခြင်းမှတ်တမ်းကို ကြည့်ရန် ‘တဘ်ခလုတ်’ ပြီးနောက် Enter နှိပ်ပါ</translation>
@@ -4783,7 +4800,6 @@
 <translation id="901834265349196618">အီးမေးလ်</translation>
 <translation id="90196294733273307">ခရက်ဒစ်ကတ် အသေးစိတ်အချက်များပါသော ဒိုင်ယာလော့ကို ပြထားသည်</translation>
 <translation id="9020742383383852663">A8</translation>
-<translation id="9021429684248523859"><ph name="SHARE_THIS_PAGE_FOCUSED_FRIENDLY_MATCH_TEXT" />၊ လင့်ခ်ကို မျှဝေခြင်း၊ QR ကုဒ် ပြုလုပ်ခြင်း၊ ကာစ်လုပ်ခြင်းစသည်တို့ဖြင့် ဤတဘ်ကို မျှဝေရန် တဘ်နှိပ်ပြီးနောက် Enter နှိပ်ပါ</translation>
 <translation id="902590795160480390">PDF ဖွင့်နေသည်</translation>
 <translation id="9026253329950610248">Google Sites</translation>
 <translation id="9027020981272345766">Chrome Enterprise Core ကို စမ်းကြည့်ရန်</translation>
@@ -4841,7 +4857,6 @@
 <translation id="9114101423898634479">သိသော ခရီးသည်နံပါတ် ထည့်ပါ</translation>
 <translation id="9114524666733003316">ကတ် အတည်ပြုနေသည်...</translation>
 <translation id="9114581008513152754">ဤဘရောင်ဇာကို ကုမ္ပဏီ သို့မဟုတ် အခြားအဖွဲ့အစည်းက စီမံခန့်ခွဲမထားပါ။ ဤစက်ပေါ်ရှိ လုပ်ဆောင်ချက်ကို Chrome ပြင်ပမှ စီမံခန့်ခွဲထားခြင်း ဖြစ်နိုင်သည်။ <ph name="BEGIN_LINK" />ပိုမိုလေ့လာရန်<ph name="END_LINK" /></translation>
-<translation id="9118692854637641831"><ph name="HISTORY_CLUSTERS_SEARCH_FOCUSED_FRIENDLY_MATCH_TEXT" />။ တဘ်နှိပ်ပါ။ ထို့နောက် သင်၏ခရီးစဉ်ကို ဆက်လုပ်ရန်နှင့် သင်၏ Chrome မှတ်တမ်းရှိ သက်ဆိုင်ရာလုပ်ဆောင်ချက်ကို ကြည့်ရန် Enter နှိပ်ပါ</translation>
 <translation id="9119042192571987207">အပ်လုဒ်လုပ်ပြီးပြီ</translation>
 <translation id="9119764377203471454">ပူးတွဲဖိုင်များ ထည့်၍မရလိုက်ပါ</translation>
 <translation id="9120593907434185157">လိပ်စာသိမ်းခြင်း</translation>
@@ -4867,6 +4882,7 @@
 <translation id="9155211586651734179">တွဲချိတ်ထားသည့် အသံဆိုင်ရာချိတ်ဆက်ပစ္စည်းများ</translation>
 <translation id="9157595877708044936">စဖွင့်သတ်မှတ်နေ...</translation>
 <translation id="9158491153040481956">သင်သည် အများမြင် ဒေတာကျိုးပေါက်မှုတွင် တွေ့ရှိရသော စကားဝှက်ကို မကြာသေးမီက ပြောင်းထားသည်။ ပြဿနာရှိပါက သင်လက်မှတ်ထိုးဝင်ရာတွင် Password Manager က ကူညီနိုင်ပါသည်။</translation>
+<translation id="9161172953291434881">ဤဝဘ်ဆိုက်ကို သင့်ဒေတာအတွက် ယုံကြည်ပါသလား။</translation>
 <translation id="9161794544616754735">{0,plural, =1{<ph name="FILE_NAME" /> တွင် သတိထားရမည့်အကြောင်းအရာ ပါဝင်နိုင်သည်}other{ဖိုင် <ph name="FILE_COUNT" /> ဖိုင်တွင် သတိထားရမည့်အကြောင်းအရာ ပါဝင်နိုင်သည်}}</translation>
 <translation id="9162097962559874470"><ph name="ORIGIN" /> – ဖန်သားပြင်အပြည့်မှ ထွက်ရန် |<ph name="ACCELERATOR" />| နှိပ်ပါ</translation>
 <translation id="9163287596625611517">Slack မက်ဆေ့ဂျ်</translation>

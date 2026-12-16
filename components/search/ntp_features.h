@@ -20,6 +20,7 @@ namespace ntp_features {
 // The features should be documented alongside the definition of their values in
 // the .cc file.
 
+BASE_DECLARE_FEATURE(kCustomizeChromeRefresh);
 BASE_DECLARE_FEATURE(kCustomizeChromeSidePanelExtensionsCard);
 BASE_DECLARE_FEATURE(kCustomizeChromeWallpaperSearch);
 BASE_DECLARE_FEATURE(kCustomizeChromeWallpaperSearchButton);
@@ -63,6 +64,7 @@ BASE_DECLARE_FEATURE(kNtpMiddleSlotPromo);
 BASE_DECLARE_FEATURE(kNtpModulesLoadTimeoutMilliseconds);
 BASE_DECLARE_FEATURE(kNtpModulesOrder);
 BASE_DECLARE_FEATURE(kNtpModuleSignInRequirement);
+BASE_DECLARE_FEATURE(kNtpOgbServerSide);
 BASE_DECLARE_FEATURE(kNtpOutlookCalendarModule);
 BASE_DECLARE_FEATURE(kNtpOneGoogleBar);
 BASE_DECLARE_FEATURE(kNtpScaledActionChips);
@@ -104,11 +106,11 @@ BASE_DECLARE_FEATURE(kNtpShortcutsRedesign);
 BASE_DECLARE_FEATURE(kNtpSimplificationBookmarkBar);
 BASE_DECLARE_FEATURE(kBookmarkBarUpdatesForTesting);
 BASE_DECLARE_FEATURE(kNtpThreadsRail);
+BASE_DECLARE_FEATURE(kNtpThreadsRailBrandmarkOverlay);
 BASE_DECLARE_FEATURE(kNtpEnableInstantApiAndroid);
 BASE_DECLARE_FEATURE(kNtpShortcutsReorder);
 BASE_DECLARE_FEATURE(kNtpLazyLoadComposebox);
 BASE_DECLARE_FEATURE(kNtpWidgetPlatform);
-BASE_DECLARE_FEATURE(kNtpLaunchpadWidget);
 BASE_DECLARE_FEATURE(kKeepNtpRendererAlive);
 
 // Parameter for controlling the luminosity difference for NTP elements on light
@@ -267,17 +269,6 @@ extern const base::FeatureParam<bool> kNtpNextClientSensitivityCheckParam;
 // while one is still generated in the deep-dive state.
 extern const base::FeatureParam<bool> kNtpNextShowStaticRecentTabChipParam;
 
-// Parameter determining if the Action Chips on the NTP should display the
-// dismissal UI.
-extern const base::FeatureParam<bool> kNtpNextShowDismissalUIParam;
-
-// Parameter determining if right-clicking an action chip should display the
-// disablement context menu.
-extern const base::FeatureParam<bool> kNtpNextDisablementContextMenuParam;
-
-// Parameter determining if the disablement is enabled for NTP Next.
-extern const base::FeatureParam<bool> kNtpNextDisablementParam;
-
 // Parameter determining if the tab upload should be delayed when tab context is
 // added from an action chip.
 extern const base::FeatureParam<bool> kAddTabUploadDelayOnActionChipClick;
@@ -320,9 +311,46 @@ extern const base::FeatureParam<int> kBookmarkBarCountThreshold;
 extern const base::FeatureParam<base::TimeDelta>
     kBookmarkBarMinStalenessTimeInterval;
 
+// Parameter determining the timeout after which the expanded Threads Rail
+// ghost loader shows an error view if the iframe has not become ready, in
+// milliseconds. A value <= 0 disables the timeout.
+extern const base::FeatureParam<int> kNtpThreadsRailLoadTimeoutMsParam;
+
 // Parameter determining the debounce duration before preloading the expanded
 // Threads Rail iframe on hover or focus, in milliseconds.
 extern const base::FeatureParam<int> kNtpThreadsRailPreloadDebounceMsParam;
+
+// Parameter specifying the HTTPS URL opened by the "Provide feedback" link in
+// the NTP Launchpad widget. When empty or invalid, the link is hidden.
+extern const base::FeatureParam<std::string> kNtpLaunchpadFeedbackUrlParam;
+
+// Parameter determining whether the Google Calendar widget is enabled when
+// `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpWidgetPlatformCalendarParam;
+
+// Parameter determining whether the Google Drive widget is enabled when
+// `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpWidgetPlatformDriveParam;
+
+// Parameter determining whether the Launchpad widget is enabled when
+// `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpWidgetPlatformLaunchpadParam;
+
+// Parameter determining whether the Continue with these tabs (tab resumption)
+// widget is enabled when `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpWidgetPlatformTabResumptionParam;
+
+// Parameter determining whether the Chrome Shortcuts widget is enabled when
+// `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpWidgetPlatformChromeShortcutsParam;
+
+// Parameter determining whether the Recently Closed widget is shown when
+// `kNtpWidgetPlatform` is enabled.
+extern const base::FeatureParam<bool> kNtpRecentlyClosedWidgetParam;
+
+// Parameter determining how far back closed tabs and windows are shown
+// in the Recently Closed widget.
+extern const base::FeatureParam<base::TimeDelta> kNtpRecentlyClosedMaxTimeParam;
 
 // Returns the timeout after which the load of a module should be aborted.
 base::TimeDelta GetModulesLoadTimeout();

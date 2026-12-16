@@ -7,15 +7,14 @@
 #include <optional>
 #include <utility>
 
-#include "base/feature_list.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_tokenizer.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/glic/browser_ui/glic_selection_widget_controller_delegate.h"
 #include "chrome/browser/glic/host/glic.mojom.h"
-#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/glic_feature.h"
 #include "chrome/browser/glic/public/glic_invoke_options.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_passkeys.h"
@@ -23,7 +22,7 @@
 #include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/public/glic_side_panel_coordinator.h"
 #include "chrome/browser/glic/selection/inline_cue_blocklist_utils.h"
-#include "chrome/browser/glic/selection/selection_context.h"
+#include "chrome/browser/glic/selection/selection_attachment.h"
 #include "chrome/browser/glic/selection/selection_overlay.mojom.h"
 #include "chrome/browser/glic/selection/selection_overlay_controller.h"
 #include "chrome/browser/platform_util.h"
@@ -47,20 +46,6 @@ namespace glic {
 
 namespace {
 
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-// LINT.IfChange(GlicSelectionAction)
-enum class GlicSelectionAction {
-  // kNudgeShown = 0,  // Obsolete.
-  kWidgetShown = 1,
-  // kNudgeClicked = 2,  // Obsolete.
-  kWidgetClicked = 3,
-  kWidgetDismissedByButton = 4,
-  kWidgetDismissedByClickOutside = 5,
-  kMaxValue = kWidgetDismissedByClickOutside
-};
-// LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicSelectionAction)
-
 size_t CountWords(std::u16string_view text) {
   size_t count = 0;
   base::StringView16Tokenizer tokenizer(
@@ -71,31 +56,14 @@ size_t CountWords(std::u16string_view text) {
   return count;
 }
 
-// Records the widget click and invokes Glic with `selected_text`. Only
-// `GlicSelectionWidgetController` can get `auto_submit_passkey`, so it passes
-// it in.
+// Invokes Glic with `selected_text`. Only `GlicSelectionWidgetController` can
+// get `auto_submit_passkey`, so it passes it in.
 void InvokeGlicFromSelectionAffordance(
     const std::u16string& selected_text,
     content::WebContents& web_contents,
     InvokeWithAutoSubmitPasskey auto_submit_passkey) {
   Profile* profile =
       Profile::FromBrowserContext(web_contents.GetBrowserContext());
-  const char* histogram_suffix =
-      GlicEnabling::HasConsentedForProfile(profile) ? ".PostFre" : ".PreFre";
-
-  GlicMetricReporter metric_reporter(profile);
-  metric_reporter.RecordEnumeration(
-      base::StrCat({"Selection.Action", histogram_suffix}),
-      GlicSelectionAction::kWidgetClicked);
-  metric_reporter.RecordCounts1000(
-      base::StrCat(
-          {"Selection.WidgetClicked.SelectionLength", histogram_suffix}),
-      selected_text.length());
-  metric_reporter.RecordCounts1000(
-      base::StrCat(
-          {"Selection.WidgetClicked.SelectionWordCount", histogram_suffix}),
-      CountWords(selected_text));
-
   auto* tab_interface = tabs::TabInterface::MaybeGetFromContents(&web_contents);
   if (!tab_interface || !tab_interface->GetBrowserWindowInterface()) {
     return;
@@ -110,10 +78,7 @@ void InvokeGlicFromSelectionAffordance(
   // The selected text flow doesn't support live mode, so leave a live
   // conversation alone rather than pulling it into the side panel.
   options.target.live_mode_behavior = LiveModeBehavior::kFail;
-  options.additional_context = AdditionalTabContext(
-      CreateTextSelectionContext(&web_contents, selected_text,
-                                 SelectionTextLength::kElided),
-      content::GlobalRenderFrameHostId(), PolicyCheck::kNone);
+  AttachSelectedText(options, *tab_interface, selected_text);
   const GlicSelectionInlineCueFeatureParams params =
       GetGlicProviderSpec(profile).GetSelectionInlineCueFeatureParams();
   if (params.auto_send_prompt) {
@@ -159,19 +124,49 @@ void GlicSelectionWidgetController::OnAskGemini() {
   if (!web_contents()) {
     return;
   }
-  if (base::FeatureList::IsEnabled(features::kGlicSelectionSmallChip)) {
+  const std::u16string selected_text = delegate_->GetSelectedText();
+  Profile* profile =
+      Profile::FromBrowserContext(web_contents()->GetBrowserContext());
+  const bool small_chip = GetGlicProviderSpec(profile).SupportsFeature(
+      GlicFeature::kSelectionSmallChip);
+  // The selection can clear before a queued click runs. Without the small
+  // chip, such a click does nothing, so don't record it.
+  if (!small_chip && selected_text.empty()) {
+    return;
+  }
+  const char* histogram_suffix =
+      GlicEnabling::HasConsentedForProfile(profile) ? ".PostFre" : ".PreFre";
+  metric_reporter_.RecordEnumeration(
+      base::StrCat({"Selection.Action", histogram_suffix}),
+      GlicSelectionAction::kWidgetClicked);
+  metric_reporter_.RecordCounts1000(
+      base::StrCat(
+          {"Selection.WidgetClicked.SelectionLength", histogram_suffix}),
+      selected_text.length());
+  metric_reporter_.RecordCounts1000(
+      base::StrCat(
+          {"Selection.WidgetClicked.SelectionWordCount", histogram_suffix}),
+      CountWords(selected_text));
+
+  if (small_chip) {
     ShowSelectionOverlay();
     Dismiss(DismissReason::kActionTaken);
     return;
   }
   Dismiss(DismissReason::kActionTaken);
   InvokeGlicFromSelectionAffordance(
-      delegate_->GetSelectedText(), *web_contents(),
+      selected_text, *web_contents(),
       InvokeWithAutoSubmitPasskeyProvider::GetPassKey());
 }
 
 void GlicSelectionWidgetController::OnHovered() {
-  if (!base::FeatureList::IsEnabled(features::kGlicSelectionSmallChip) ||
+  if (!web_contents()) {
+    return;
+  }
+  Profile* profile =
+      Profile::FromBrowserContext(web_contents()->GetBrowserContext());
+  if (!GetGlicProviderSpec(profile).SupportsFeature(
+          GlicFeature::kSelectionSmallChip) ||
       ShouldPanelStartSession()) {
     return;
   }
@@ -296,9 +291,11 @@ GlicSelectionWidgetController::ShowResult GlicSelectionWidgetController::Show(
             {"Selection.WidgetShown.SelectionWordCount", histogram_suffix}),
         CountWords(selected_text));
 
+    const GlicProviderSpec& provider_spec = GetGlicProviderSpec(profile);
     widget_delegate_ = std::make_unique<GlicSelectionWidgetDelegate>(
         *this, *bounds, std::u16string(selected_text),
-        GetGlicProviderSpec(profile).GetSelectionInlineCueFeatureParams());
+        provider_spec.GetSelectionInlineCueFeatureParams(),
+        provider_spec.SupportsFeature(GlicFeature::kSelectionSmallChip));
     widget_delegate_->set_parent_window(platform_util::GetViewForWindow(
         web_contents()->GetTopLevelNativeWindow()));
     dismissal_recorded_ = false;
@@ -361,13 +358,14 @@ void GlicSelectionWidgetController::ShowSelectionOverlay() {
   }
 
   // When the side panel is open, let the web client start the capture session.
-  if (ShouldPanelStartSession() &&
-      controller->state() == OverlayBaseController::State::kOff) {
-    GlicInvokeOptions options(
-        Target(*tab_interface),
-        glic::mojom::InvocationSource::kCaptureRegionHotkey);
-    options.wait_for_panel_open = true;
-    glic_keyed_service_->Invoke(std::move(options));
+  if (ShouldPanelStartSession()) {
+    if (controller->CanStartSession()) {
+      GlicInvokeOptions options(
+          Target(*tab_interface),
+          glic::mojom::InvocationSource::kCaptureRegionHotkey);
+      options.wait_for_panel_open = true;
+      glic_keyed_service_->Invoke(std::move(options));
+    }
     return;
   }
   // When the side panel is not open, show the overlay directly with the

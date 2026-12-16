@@ -11,8 +11,9 @@
 
 #import "base/check.h"
 #import "base/check_op.h"
+#import "base/functional/bind.h"
 #import "base/functional/callback.h"
-#import "base/memory/scoped_refptr.h"
+#import "base/location.h"
 #import "base/no_destructor.h"
 #import "base/notreached.h"
 #import "base/state_transitions.h"
@@ -24,23 +25,36 @@
 #import "components/page_content_annotations/core/page_stability_state.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/ios_page_stability_monitor_delegate.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/page_stability_java_script_feature.h"
+#import "ios/chrome/browser/intelligence/actor/tools/utils/actor_tool_utils.h"
 #import "ios/web/public/js_messaging/web_frame.h"
+#import "ios/web/public/js_messaging/web_frames_manager.h"
+#import "ios/web/public/navigation/navigation_context.h"
+#import "ios/web/public/web_state.h"
 
 namespace actor {
 
 using State = ::page_content_annotations::PageStabilityState;
 
 PageStabilityMonitor::PageStabilityMonitor(
-    base::WeakPtr<web::WebFrame> target_frame)
-    : PageStabilityMonitor(
-          target_frame,
-          std::make_unique<IOSPageStabilityMonitorDelegate>()) {}
+    base::WeakPtr<web::WebFrame> target_frame,
+    web::WebState* web_state)
+    : PageStabilityMonitor(target_frame,
+                           std::make_unique<IOSPageStabilityMonitorDelegate>(),
+                           web_state) {}
 
 PageStabilityMonitor::PageStabilityMonitor(
     base::WeakPtr<web::WebFrame> target_frame,
-    std::unique_ptr<IOSPageStabilityMonitorDelegate> delegate)
+    std::unique_ptr<IOSPageStabilityMonitorDelegate> delegate,
+    web::WebState* web_state)
     : target_frame_(target_frame), delegate_(std::move(delegate)) {
   CHECK(delegate_);
+  if (web_state) {
+    web_state_observation_.Observe(web_state);
+    if (web::WebFramesManager* frames_manager =
+            FindFramesManagerForFrame(web_state, target_frame_.get())) {
+      web_frames_manager_observation_.Observe(frames_manager);
+    }
+  }
 }
 
 PageStabilityMonitor::~PageStabilityMonitor() {
@@ -67,7 +81,7 @@ void PageStabilityMonitor::NotifyWhenStable(base::TimeDelta observation_delay,
   delegate_->OnEvent(
       page_content_annotations::PageStabilityMonitorStartEvent{});
 
-  if (!target_frame_) {
+  if (!target_frame_ || web_frame_did_go_away_) {
     MoveToState(State::kRenderFrameGoingAway);
     return;
   }
@@ -196,6 +210,8 @@ void PageStabilityMonitor::StopMonitoring() {
 }
 
 void PageStabilityMonitor::Teardown() {
+  web_frames_manager_observation_.Reset();
+  web_state_observation_.Reset();
   delegate_->OnEvent(
       page_content_annotations::PageStabilityMonitorTearDownEvent{});
   weak_ptr_factory_.InvalidateWeakPtrsAndDoom();
@@ -208,13 +224,11 @@ base::OnceClosure PageStabilityMonitor::MoveToStateClosure(State new_state) {
 
 base::OnceClosure PageStabilityMonitor::PostMoveToStateClosure(
     State new_state,
-    base::TimeDelta delay) {
+    base::TimeDelta delay,
+    const base::Location& location) {
   return base::BindOnce(
-      [](scoped_refptr<base::SequencedTaskRunner> task_runner,
-         base::OnceClosure task, base::TimeDelta delay) {
-        task_runner->PostDelayedTask(FROM_HERE, std::move(task), delay);
-      },
-      base::SequencedTaskRunner::GetCurrentDefault(),
+      base::IgnoreResult(&base::SequencedTaskRunner::PostDelayedTask),
+      base::SequencedTaskRunner::GetCurrentDefault(), location,
       MoveToStateClosure(new_state), delay);
 }
 
@@ -246,12 +260,54 @@ void PageStabilityMonitor::OnStabilityResult(ToolExecutionResult result) {
   }
 }
 
-void PageStabilityMonitor::OnWebFrameGoingAway() {
-  // Don't enter the state machine until `NotifyWhenStable()` is called.
-  if (state_ == State::kInitial) {
+void PageStabilityMonitor::DidFinishNavigation(
+    web::WebState* web_state,
+    web::NavigationContext* navigation_context) {
+  if (!navigation_context || navigation_context->IsSameDocument() ||
+      !navigation_context->HasCommitted()) {
     return;
   }
-  MoveToState(State::kRenderFrameGoingAway);
+  OnWebFrameGoingAway();
+}
+
+void PageStabilityMonitor::WebStateDestroyed(web::WebState* web_state) {
+  web_frames_manager_observation_.Reset();
+  web_state_observation_.Reset();
+  OnWebFrameGoingAway();
+}
+
+void PageStabilityMonitor::WebFrameBecameUnavailable(
+    web::WebFramesManager* web_frames_manager,
+    const std::string& frame_id,
+    bool removing_all_frames) {
+  if (target_frame_ && target_frame_->GetFrameId() != frame_id) {
+    return;
+  }
+  web_frames_manager_observation_.Reset();
+  OnWebFrameGoingAway();
+}
+
+void PageStabilityMonitor::OnWebFrameGoingAway() {
+  // Record that the target frame was lost so `NotifyWhenStable()` can bail out
+  // immediately if monitoring has not started yet.
+  web_frame_did_go_away_ = true;
+  // Only active monitoring states can transition to `kRenderFrameGoingAway`.
+  switch (state_) {
+    case State::kMonitorStartDelay:
+    case State::kStartMonitoring:
+    case State::kDelayCallback:
+      MoveToState(State::kRenderFrameGoingAway);
+      break;
+    case State::kInitial:
+    case State::kWaitForNavigation:
+    case State::kMonitorCompleted:
+    case State::kTimeout:
+    case State::kInvokeCallback:
+    case State::kRenderFrameGoingAway:
+    case State::kMojoDisconnected:
+    case State::kDone:
+      break;
+  }
 }
 
 void PageStabilityMonitor::OnTimeout() {

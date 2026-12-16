@@ -28,10 +28,10 @@
 
 #include "base/check_op.h"
 #include "base/dcheck_is_on.h"
+#include "base/functional/function_ref.h"
 #include "base/types/pass_key.h"
 #include "net/cookies/site_for_cookies.h"
 #include "third_party/blink/public/common/fenced_frame/redacted_fenced_frame_config.h"
-#include "third_party/blink/public/common/fingerprinting_protection/noise_token.h"
 #include "third_party/blink/public/common/metrics/document_update_reason.h"
 #include "third_party/blink/public/common/page/color_provider_color_maps.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
@@ -163,8 +163,10 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   HeapVector<Member<Page>> RelatedPages();
 
   // Should be called when |GetScrollbarTheme().UsesOverlayScrollbars()|
-  // changes.
+  // changes for all pages.
   static void UsesOverlayScrollbarsChanged();
+  // Same as above, but only for this page.
+  void InvalidateUsesOverlayScrollbars();
   // TODO(crbug.com/40280130): Remove once kThemeChangeOptimizationV2 launches.
   static void ForcedColorsChanged();
   static void PlatformColorsChanged();
@@ -195,6 +197,14 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   void InitialStyleChanged();
   void UAStyleChanged();
   void UpdateAcceleratedCompositingSettings();
+
+  // Returns true if this Page is backed by a compositor (e.g., a composited
+  // WebView or popup), and false for non-composited auxiliary/test pages (e.g.,
+  // SVGImage, overlays, WebViewPlugin, print frames, default DummyPageHolder).
+  bool DoesComposite() const { return does_composite_; }
+  void SetDoesCompositeForTesting(bool does_composite) {
+    does_composite_ = does_composite;
+  }
 
   ViewportDescription GetViewportDescription() const;
 
@@ -373,6 +383,18 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   // frame, applies the same safe-area-inset* to the given |setter|'s document
   // as well. The input |insets| is unscaled and in the size of dips.
   void SetMaxSafeAreaInsets(LocalFrame* setter, gfx::Insets insets);
+
+  // The last unscaled, dip-sized max safe-area insets received from the
+  // browser, used by DevTools to re-check the viewport-fit=cover occlusion
+  // heuristic when an audits agent attaches after the page loaded.
+  const gfx::Insets& MaxSafeAreaInsets() const { return max_safe_area_insets_; }
+
+  // The safe-area insets actually applied to env(safe-area-inset-*), which
+  // may differ from the max insets while browser controls are visible under
+  // DynamicSafeAreaInsetsEnabled.
+  const gfx::InsetsF& AppliedSafeAreaInsets() const {
+    return applied_safe_area_insets_;
+  }
 
   const RendererPreferences& GetRendererPreferences() const {
     return renderer_preferences_;
@@ -555,6 +577,32 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
     return has_other_related_pages_during_commit_;
   }
 
+  // Defers `SettingsChanged(ChangeType::kMediaQuery)` invalidations while in
+  // scope, coalescing them into a single deferred main-thread task (or until
+  // `FlushDeferredMediaQuerySettingsChanged()` or a non-deferred
+  // `ChangeType::kMediaQuery` settings change runs).
+  //
+  // TODO(https://crbug.com/595887979): Temporary workaround; remove once
+  // `SettingsChanged(ChangeType::kMediaQuery)` is unconditionally asynchronous.
+  class CORE_EXPORT ScopedDeferMediaQueryInvalidation {
+    STACK_ALLOCATED();
+
+   public:
+    explicit ScopedDeferMediaQueryInvalidation(Page& page);
+    ~ScopedDeferMediaQueryInvalidation();
+    ScopedDeferMediaQueryInvalidation(
+        const ScopedDeferMediaQueryInvalidation&) = delete;
+    ScopedDeferMediaQueryInvalidation& operator=(
+        const ScopedDeferMediaQueryInvalidation&) = delete;
+
+   private:
+    Page& page_;
+  };
+
+  // Flushes any pending deferred `ChangeType::kMediaQuery` settings
+  // invalidation unless a `ScopedDeferMediaQueryInvalidation` is still active.
+  void FlushDeferredMediaQuerySettingsChanged();
+
  private:
   friend class TextFragmentAnchorTestBase;
   friend class TextFragmentAnchorTest;
@@ -567,6 +615,12 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
 
   // SettingsDelegate overrides.
   void SettingsChanged(SettingsDelegate::ChangeType) override;
+  // Schedules a coalesced main-thread task to flush a deferred
+  // `ChangeType::kMediaQuery` settings invalidation if one is not already
+  // pending.
+  void ScheduleDeferredMediaQuerySettingsChanged();
+
+  void ForEachActiveDocument(base::FunctionRef<void(Document&)>) const;
 
   void AcceptLanguagesChanged();
 
@@ -650,6 +704,7 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   mojom::blink::PageLifecycleStatePtr lifecycle_state_;
 
   bool is_ordinary_;
+  bool does_composite_;
 
   bool is_cursor_visible_;
 
@@ -671,6 +726,7 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   // |max_safe_area_insets_| is coming from the display cutout client.
   // |scaled_max_safe_area_insets_| has been scaled to the size of physical
   // pixles.
+  gfx::Insets max_safe_area_insets_;
   gfx::InsetsF scaled_max_safe_area_insets_;
   gfx::InsetsF applied_safe_area_insets_;
 
@@ -759,6 +815,8 @@ class CORE_EXPORT Page final : public GarbageCollected<Page>,
   RendererPreferences renderer_preferences_;
 
   Member<CloseTaskHandler> close_task_handler_;
+  int defer_media_query_invalidation_count_ = 0;
+  bool has_pending_media_query_settings_changed_ = false;
 };
 
 extern template class CORE_EXTERN_TEMPLATE_EXPORT Supplement<Page>;

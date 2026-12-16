@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -69,7 +70,6 @@ bool CanTriggerPersonalizationAndTrustSurvey(const FormStructure& form,
       case FillingProduct::kIdentityCredential:
       case FillingProduct::kDataList:
       case FillingProduct::kPasskey:
-      case FillingProduct::kAtMemory:
         NOTIMPLEMENTED();
         break;
     }
@@ -77,11 +77,8 @@ bool CanTriggerPersonalizationAndTrustSurvey(const FormStructure& form,
   };
   auto count_filled_fields_for_filling_product =
       [](const FormStructure& form, FillingProduct filling_product) -> size_t {
-    return std::ranges::count_if(
-        form.fields(),
-        [filling_product](const std::unique_ptr<AutofillField>& field) {
-          return field->filling_product() == filling_product;
-        });
+    return std::ranges::count(form.fields(), filling_product,
+                              &AutofillField::filling_product);
   };
   auto minimum_field_count_requirement =
       [](FillingProduct filling_product) -> size_t {
@@ -102,7 +99,6 @@ bool CanTriggerPersonalizationAndTrustSurvey(const FormStructure& form,
       case FillingProduct::kIdentityCredential:
       case FillingProduct::kDataList:
       case FillingProduct::kPasskey:
-      case FillingProduct::kAtMemory:
         NOTIMPLEMENTED();
         break;
     }
@@ -299,7 +295,9 @@ std::string_view SuggestionHidingReasonToDismissalTypeForHats(
     case SuggestionHidingReason::kOverlappingWithTouchToFillSurface:
     case SuggestionHidingReason::kOverlappingWithAutofillContextMenu:
     case SuggestionHidingReason::kOverlappingWithPictureInPictureWindow:
+    case SuggestionHidingReason::kOverlappingWithHtmlFormPopup:
     case SuggestionHidingReason::kContextMenuOpened:
+    case SuggestionHidingReason::kHtmlFormPopupOpened:
       return "Overlapped by another UI surface or menu";
     case SuggestionHidingReason::kAcceptSuggestion:
       return "Suggestion accepted";
@@ -394,11 +392,9 @@ void RecentUserAutofillAiInteractionsForHats::SuggestionAccepted(
       // Form was modified between filling operations, reset filled fields.
       it->second.is_filled_per_field = is_filled_per_field;
     } else {
-      it->second.is_filled_per_field = base::ToVector(
-          std::views::zip(it->second.is_filled_per_field, is_filled_per_field),
-          [](std::pair<bool, bool> is_filled) {
-            return is_filled.first || is_filled.second;
-          });
+      it->second.is_filled_per_field = base::ToVector(std::views::zip_transform(
+          std::logical_or(), it->second.is_filled_per_field,
+          is_filled_per_field));
     }
   }
 }

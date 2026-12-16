@@ -54,18 +54,25 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/common/metrics/document_update_reason.h"
+#include "third_party/blink/public/mojom/frame/user_activation_notification_type.mojom-shared.h"
 #include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-shared.h"
+#include "third_party/blink/public/platform/web_runtime_features.h"
 #include "third_party/blink/public/web/web_autofill_state.h"
 #include "third_party/blink/public/web/web_ax_context.h"
 #include "third_party/blink/public/web/web_ax_object.h"
 #include "third_party/blink/public/web/web_form_control_element.h"
 #include "third_party/blink/public/web/web_frame_widget.h"
+#include "third_party/blink/public/web/web_local_frame.h"
+#include "third_party/blink/public/web/web_node.h"
 #include "third_party/blink/public/web/web_option_element.h"
+#include "third_party/blink/public/web/web_print_params.h"
 #include "third_party/blink/public/web/web_select_element.h"
 #include "third_party/blink/public/web/web_testing_support.h"
 #include "third_party/blink/public/web/web_view.h"
 #include "ui/accessibility/ax_mode.h"
 #include "ui/accessibility/ax_node_data.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/geometry/size_f.h"
 #include "v8/include/v8.h"
 
 namespace autofill {
@@ -352,7 +359,7 @@ TEST_F(AutofillAgentTest, ExtractFormData_CustomFormControls) {
         }
       )"));
   std::optional<FormData> form = autofill_agent().ExtractFormData(
-      GetMainFrame()->GetDocument(), GetFormRendererIdById("f"),
+      GetDocument(), GetFormRendererIdById("f"),
       CallTimerState::CallSite::kExtractForm);
   EXPECT_THAT(form, Optional(HasFieldsWithIdAttributes(u"custom", u"input")));
 }
@@ -1016,7 +1023,7 @@ TEST_F(AutofillAgentTest, TextFieldValueChangedIgnoresExecCommand) {
 }
 
 // A test fixture that sets the autofill agent's `focus_requires_scroll` config
-// option to false, which allows `DidChangeScrollOffset` to notify the driver.
+// option to false.
 class AutofillAgentTestWithoutFocusRequiresScroll : public AutofillAgentTest {
  public:
   void SetUp() override {
@@ -1025,70 +1032,31 @@ class AutofillAgentTestWithoutFocusRequiresScroll : public AutofillAgentTest {
   }
 };
 
-// Tests that scroll handling accepts a focused field even when suggestions were
-// last requested for another field.
+// Tests that DidChangeScrollOffset() does not cancel unrelated AutofillAgent
+// callbacks such as OnTextFieldValueChanged().
 TEST_F(AutofillAgentTestWithoutFocusRequiresScroll,
-       DidChangeScrollOffsetUsesFocusedElement) {
-  LoadHTML("<form><input id=ff><input id=other></form>");
-
-  WebFormControlElement focused_field =
-      GetWebElementById("ff").DynamicTo<WebFormControlElement>();
-  ASSERT_TRUE(focused_field);
-  WebFormControlElement other_field =
-      GetWebElementById("other").DynamicTo<WebFormControlElement>();
-  ASSERT_TRUE(other_field);
-  FieldRendererId focused_field_id =
-      form_util::GetFieldRendererId(focused_field);
-  FieldRendererId other_field_id = form_util::GetFieldRendererId(other_field);
-  Focus("ff");
-
-  EXPECT_CALL(autofill_driver(),
-              AskForValuesToFill(_, focused_field_id, _, _, _));
-  test_api(autofill_agent())
-      .ShowSuggestions(
-          focused_field,
-          AutofillSuggestionTriggerSource::kFormControlElementClicked,
-          /*form_cache=*/{}, /*password_request=*/std::nullopt);
-  ASSERT_TRUE(focused_field.Focused());
-
-  EXPECT_CALL(autofill_driver(),
-              AskForValuesToFill(_, other_field_id, _, _, _));
-  test_api(autofill_agent())
-      .ShowSuggestions(
-          other_field,
-          AutofillSuggestionTriggerSource::kFormControlElementClicked,
-          /*form_cache=*/{}, /*password_request=*/std::nullopt);
-  ASSERT_TRUE(focused_field.Focused());
-
-  base::RunLoop run_loop;
-  EXPECT_CALL(autofill_driver(), TextFieldDidScroll(_, focused_field_id))
-      .WillOnce(RunOnceClosure(run_loop.QuitClosure()));
-  test_api(autofill_agent())
-      .DidChangeScrollOffset(blink::mojom::ScrollType::kUser);
-  run_loop.Run();
-}
-
-// Tests that scrolling with no focused form control does not notify the driver.
-TEST_F(AutofillAgentTestWithoutFocusRequiresScroll,
-       DidChangeScrollOffsetIgnoresNonFormControlFocus) {
-  LoadHTML("<form><input id=ff></form><div id=ce contenteditable></div>");
+       DidChangeScrollOffsetDoesNotCancelOtherCallbacks) {
+  LoadHTML("<form><input id=ff></form>");
 
   WebFormControlElement field =
       GetWebElementById("ff").DynamicTo<WebFormControlElement>();
   ASSERT_TRUE(field);
-  WebElement contenteditable = GetWebElementById("ce");
-  ASSERT_TRUE(contenteditable);
+  FieldRendererId field_id = form_util::GetFieldRendererId(field);
+  Focus("ff");
   test_api(autofill_agent())
       .ShowSuggestions(
           field, AutofillSuggestionTriggerSource::kFormControlElementClicked,
           /*form_cache=*/{}, /*password_request=*/std::nullopt);
 
-  Focus("ce");
-  ASSERT_TRUE(contenteditable.Focused());
+  GetMainFrame()->NotifyUserActivation(
+      blink::mojom::UserActivationNotificationType::kTest);
+  ExecuteJavaScriptForTests("document.getElementById('ff').value = 'a';");
+  test_api(autofill_agent()).TextFieldValueChanged(field);
 
-  EXPECT_CALL(autofill_driver(), TextFieldDidScroll).Times(0);
+  EXPECT_CALL(autofill_driver(), TextFieldValueChanged(_, field_id, _));
   test_api(autofill_agent())
       .DidChangeScrollOffset(blink::mojom::ScrollType::kUser);
+  task_environment_.RunUntilIdle();
 }
 
 class AutofillAgentTestHidePopupOnScroll : public AutofillAgentTest {
@@ -1118,6 +1086,7 @@ TEST_F(AutofillAgentTestHidePopupOnScroll, ClampingScrollDoesNotHidePopup) {
   test_api(autofill_agent())
       .DidChangeScrollOffset(blink::mojom::ScrollType::kClamping);
 
+  task_environment_.RunUntilIdle();
   EXPECT_TRUE(test_api(autofill_agent()).is_popup_possibly_visible());
 }
 
@@ -1138,6 +1107,7 @@ TEST_F(AutofillAgentTestHidePopupOnScroll, AnchoringScrollDoesNotHidePopup) {
   test_api(autofill_agent())
       .DidChangeScrollOffset(blink::mojom::ScrollType::kAnchoring);
 
+  task_environment_.RunUntilIdle();
   EXPECT_TRUE(test_api(autofill_agent()).is_popup_possibly_visible());
 }
 
@@ -1161,6 +1131,7 @@ TEST_F(AutofillAgentTestHidePopupOnScroll,
   EXPECT_CALL(autofill_driver(), HidePopup);
   test_api(autofill_agent())
       .DidChangeScrollOffset(blink::mojom::ScrollType::kClamping);
+  task_environment_.RunUntilIdle();
   EXPECT_FALSE(test_api(autofill_agent()).is_popup_possibly_visible());
 }
 
@@ -1181,7 +1152,145 @@ TEST_F(AutofillAgentTestHidePopupOnScroll, UserScrollHidesPopup) {
   test_api(autofill_agent())
       .DidChangeScrollOffset(blink::mojom::ScrollType::kUser);
 
+  task_environment_.RunUntilIdle();
   EXPECT_FALSE(test_api(autofill_agent()).is_popup_possibly_visible());
+}
+
+// Regression test for crbug.com/589800520:
+//
+// PrintBegin() can affect the scroll position when it applies the `@media
+// print` style. PrintEnd() restores the pre-PrintBegin() scroll position.
+// During the scroll restoration, no JavaScript events must be fired because
+// Blink iterates `LocalFrame::saved_scroll_offsets_` during
+// `RestoreScrollOffsets()`, and synchronous JS could reallocate that vector.
+TEST_F(AutofillAgentTestHidePopupOnScroll,
+       ScrollDoesNotTriggerSyncJsViaClearPreviewedForm) {
+  // Ignore clamping scrolls during PrintBegin() so the popup stays open until
+  // PrintEnd() runs blink::LocalFrame::RestoreScrollOffsets().
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillIgnoreLayoutInducedScrollEvents};
+  // Disable both OmitBlurEventOnElementRemoval (status: "test") and
+  // OmitBlurEventOnUserAgentShadowElementRemoval (status: "stable") so removing
+  // a focused date-time sub-field still dispatches `blur` and exercises the
+  // pre-crrev.com/c/8923186 synchronous JS hazard. Restore the defaults on
+  // teardown.
+  struct ScopedDisableOmitBlurEventOnElementRemoval {
+    ScopedDisableOmitBlurEventOnElementRemoval() {
+      blink::WebRuntimeFeatures::EnableFeatureFromString(
+          "OmitBlurEventOnElementRemoval", false);
+      blink::WebRuntimeFeatures::EnableFeatureFromString(
+          "OmitBlurEventOnUserAgentShadowElementRemoval", false);
+    }
+    ScopedDisableOmitBlurEventOnElementRemoval(
+        const ScopedDisableOmitBlurEventOnElementRemoval&) = delete;
+    ScopedDisableOmitBlurEventOnElementRemoval& operator=(
+        const ScopedDisableOmitBlurEventOnElementRemoval&) = delete;
+    ~ScopedDisableOmitBlurEventOnElementRemoval() {
+      blink::WebRuntimeFeatures::EnableFeatureFromString(
+          "OmitBlurEventOnElementRemoval", true);
+      blink::WebRuntimeFeatures::EnableFeatureFromString(
+          "OmitBlurEventOnUserAgentShadowElementRemoval", true);
+    }
+  } omit_blur_disabled;
+  GetWebFrameWidget()->SetFocus(true);
+  LoadHTML(R"HTML(
+    <style>
+      #tall { height: 3000px; }
+      @media print { #tall { height: 10px; } }
+    </style>
+    <form>
+      <input id="t" type="text">
+      <input id="ff" type="date">
+    </form>
+    <div id="tall"></div>
+    <div id="host"></div>
+  )HTML");
+  GetWebFrameWidget()->Resize(gfx::Size(800, 600));
+
+  // PrintBegin() shrinks `#tall` under `@media print`, saving the 1000px scroll
+  // offset to restore in PrintEnd().
+  // Setting `ff.value` marks `ff` dirty (so later changing its `value`
+  // attribute defers rebuilding its shadow DOM until `SetSuggestedValue("")`
+  // refreshes it).
+  // `Focus("ff")` focuses an internal shadow-DOM sub-field.
+  // Triggering suggestions on `t` marks a popup open without moving focus off
+  // `ff`.
+  // Previewing `ff` adds it to `previewed_elements_`.
+  ExecuteJavaScriptForTests(
+      "document.getElementById('ff').value = '2026-01-01';");
+  Focus("ff");
+  int is_focused = 0;
+  ASSERT_TRUE(ExecuteJavaScriptAndReturnIntValue(
+      u"document.activeElement === document.getElementById('ff') ? 1 : 0",
+      &is_focused));
+  ASSERT_EQ(is_focused, 1);
+  ExecuteJavaScriptForTests("window.scrollTo(0, 1000);");
+
+  WebFormControlElement text_field = GetFormControlElementById("t");
+  WebFormControlElement date_field = GetFormControlElementById("ff");
+  ASSERT_TRUE(text_field && date_field);
+  FieldRendererId date_field_id = form_util::GetFieldRendererId(date_field);
+
+  autofill_agent().TriggerSuggestions(
+      form_util::GetFieldRendererId(text_field),
+      AutofillSuggestionTriggerSource::kOpenTextDataListChooser);
+  ASSERT_TRUE(test_api(autofill_agent()).is_popup_possibly_visible());
+
+  autofill_agent().ApplyFieldAction(mojom::FieldActionType::kReplaceAll,
+                                    mojom::ActionPersistence::kPreview,
+                                    date_field_id, u"2026-01-02");
+  ASSERT_EQ(date_field.SuggestedValue().Utf16(), u"2026-01-02");
+
+  ExecuteJavaScriptForTests(R"JS(
+    window.eventsDuringScroll = 0;
+    const ff = document.getElementById('ff');
+    // Updating the `value` attribute changes the step base on the dirty date
+    // input without refreshing its shadow DOM yet. When ClearPreviewedForm()
+    // later resets its suggested value, Blink rebuilds the shadow DOM, fails to
+    // move focus to the new sub-field because `ff` has `visibility: hidden`,
+    // and removes the still-focused old sub-field. This fires a `blur` event.
+    //
+    // In that `blur` listener, creating and scrolling 64 overflow:auto boxes
+    // forces a reallocation of LocalFrame::saved_scroll_offsets_, crashing ASan
+    // if fired synchronously during RestoreScrollOffsets().
+    ff.setAttribute('value', '2026-01-03');
+    ff.style.visibility = 'hidden';
+    ff.addEventListener('blur', () => {
+      window.eventsDuringScroll++;
+      const host = document.getElementById('host');
+      for (let i = 0; i < 64; ++i) {
+        const s = document.createElement('div');
+        s.style.cssText = 'overflow:auto;width:100px;height:100px;';
+        const c = document.createElement('div');
+        c.style.cssText = 'width:500px;height:500px;';
+        s.appendChild(c);
+        host.appendChild(s);
+        s.scrollTop = 100;
+        c.style.height = '10px';
+      }
+      host.offsetTop;
+    }, true);
+  )JS");
+
+  // Enter and exit print layout mode: PrintBegin() applies `@media print`,
+  // clamping scroll to 0 and saving the 1000px offset; PrintEnd() exits print
+  // mode and calls RestoreScrollOffsets() to restore it, triggering
+  // DidChangeScrollOffset().
+  blink::WebPrintParams print_params(gfx::SizeF(800, 600));
+  GetMainFrame()->PrintBegin(print_params, blink::WebNode());
+  GetMainFrame()->PrintEnd();
+
+  EXPECT_TRUE(test_api(autofill_agent()).is_popup_possibly_visible());
+  EXPECT_EQ(date_field.SuggestedValue().Utf16(), u"2026-01-02");
+  int event_count = 0;
+  ASSERT_TRUE(ExecuteJavaScriptAndReturnIntValue(
+      u"window.eventsDuringScroll || 0", &event_count));
+  EXPECT_EQ(event_count, 0);
+
+  EXPECT_CALL(autofill_driver(), HidePopup);
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(test_api(autofill_agent()).is_popup_possibly_visible());
+  EXPECT_TRUE(date_field.SuggestedValue().IsEmpty());
 }
 
 // Tests that suggestion availability updates the field identified by

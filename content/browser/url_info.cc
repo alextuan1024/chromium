@@ -67,6 +67,11 @@ bool UrlInfo::IsIsolated() const {
 
 bool UrlInfo::RequestsOriginKeyedProcess(
     const IsolationContext& context) const {
+  // `is_ad_tagged_for_site_keying` holds the frozen decision from
+  // NavigationRequest. Use it instead of a new call to
+  // SiteIsolationPolicy::AreAdsExcludedFromOriginKeyedProcesses(), which can
+  // change after that decision. Check the feature last, because it activates
+  // the field trial.
   if (is_ad_tagged_for_site_keying && !oac_header_request.has_value() &&
       base::FeatureList::IsEnabled(features::kExcludeAdsFromOriginIsolation)) {
     return false;

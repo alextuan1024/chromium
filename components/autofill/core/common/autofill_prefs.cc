@@ -4,6 +4,9 @@
 
 #include "components/autofill/core/common/autofill_prefs.h"
 
+#include <optional>
+#include <string_view>
+
 #include "base/feature_list.h"
 #include "base/json/values_util.h"
 #include "base/metrics/histogram_functions.h"
@@ -211,15 +214,6 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterBooleanPref(
       kAutofillAmountExtractionAiTermsSeen, false,
       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
-
-  registry->RegisterBooleanPref(
-      kAutofillAtMemoryDoubleCtrlTriggerEnabled,
-      features::kAutofillAtMemoryDoubleCtrlDefaultPref.Get(),
-      user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
-  registry->RegisterStringPref(kAutofillAtMemoryShortcut, "",
-                               user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
-  registry->RegisterIntegerPref(kAutofillAtMemoryShortcutPromoImpressionCount,
-                                0);
 
   registry->RegisterDictionaryPref(
       kAutofillHomeMetadata,
@@ -533,7 +527,8 @@ void DeduplicateEmailVerificationState(PrefService* prefs) {
     const std::optional<base::Time> current_time =
         base::ValueToTime(current_entry.Find("timestamp"));
     if (!existing_time || (current_time && *current_time > *existing_time)) {
-      if (const std::string* issuer = current_entry.FindString("issuer_site")) {
+      if (std::optional<std::string_view> issuer =
+              current_entry.FindStr("issuer_site")) {
         migrated_entry->Set("issuer_site", *issuer);
       }
       if (current_time) {

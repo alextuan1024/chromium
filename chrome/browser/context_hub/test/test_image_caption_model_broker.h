@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/test/test_future.h"
 #include "components/image_fetcher/core/image_fetcher_types.h"
@@ -19,6 +20,7 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote_set.h"
+#include "services/on_device_model/public/cpp/capabilities.h"
 #include "services/on_device_model/public/mojom/download_observer.mojom-forward.h"
 #include "services/on_device_model/public/mojom/on_device_model.mojom.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -117,16 +119,25 @@ class TestImageCaptionModelBroker
                      subscriber) override;
   void GetConfig(optimization_guide::mojom::OnDeviceFeature feature,
                  GetConfigCallback callback) override;
+  void CheckAvailability(const std::string& use_case,
+                         const on_device_model::Capabilities& capabilities,
+                         CheckAvailabilityCallback callback) override;
   void AddModelDownloadProgressObserver(
       const std::string& use_case,
       mojo::PendingRemote<on_device_model::mojom::DownloadObserver> observer)
       override;
-  void RequestAssetsFor(const std::string& use_case) override;
+  void RequestAssetsFor(
+      const std::string& use_case,
+      optimization_guide::mojom::AssetRequestPriority priority) override;
 
   // optimization_guide::mojom::ModelSolution:
   void CreateSession(
       mojo::PendingReceiver<on_device_model::mojom::Session> session,
       on_device_model::mojom::SessionParamsPtr params) override;
+  void CreateDecisionSession(
+      on_device_model::mojom::DecisionQueryPtr query,
+      mojo::PendingReceiver<on_device_model::mojom::DecisionSession> session)
+      override;
   void ReportHealthyCompletion() override;
 
   // on_device_model::mojom::Session:
@@ -139,6 +150,8 @@ class TestImageCaptionModelBroker
   void GetSizeInTokens(on_device_model::mojom::InputPtr input,
                        GetSizeInTokensCallback callback) override;
   void Score(const std::string& text, ScoreCallback callback) override;
+  void ScoreTokens(const std::vector<std::string>& texts,
+                   ScoreTokensCallback callback) override;
   void GetProbabilitiesBlocking(
       const std::string& text,
       GetProbabilitiesBlockingCallback callback) override;

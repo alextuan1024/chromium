@@ -12,6 +12,7 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "build/build_config.h"
 #include "chrome/browser/accessibility/accessibility_labels_service.h"
 #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
@@ -31,9 +32,11 @@
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/scoped_accessibility_mode_override.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/filename_util.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
@@ -148,6 +151,12 @@ class FakeAnnotator : public image_annotation::mojom::Annotator {
       std::move(callback).Run(std::move(result));
       return;
     }
+
+    // Cancel the annotation if the processor disconnects before replying.
+    callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        std::move(callback),
+        image_annotation::mojom::AnnotateImageResult::NewErrorCode(
+            image_annotation::mojom::AnnotateImageError::kCanceled));
 
     processors_.emplace_back(std::move(image_processor));
     processors_.back()->GetJpgImageData(base::BindOnce(
@@ -318,6 +327,35 @@ class ImageAnnotationBrowserTest : public InProcessBrowserTest {
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
 };
+
+IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest,
+                       ImageProcessorDisconnectCancelsAnnotation) {
+  FakeAnnotator annotator;
+  mojo::Remote<image_annotation::mojom::Annotator> annotator_remote;
+  annotator.BindReceiver(annotator_remote.BindNewPipeAndPassReceiver(),
+                         url::Origin::Create(https_server_.GetURL("/")));
+
+  // Repeat on the same connection to ensure cancellation does not close it.
+  for (int request = 0; request < 2; ++request) {
+    mojo::PendingRemote<image_annotation::mojom::ImageProcessor> processor;
+    auto processor_receiver = processor.InitWithNewPipeAndPassReceiver();
+    base::test::TestFuture<image_annotation::mojom::AnnotateImageResultPtr>
+        result;
+    annotator_remote->AnnotateImage(
+        https_server_.GetURL("/accessibility/red.png").spec(), "en",
+        std::move(processor), result.GetCallback());
+    annotator_remote.FlushForTesting();
+    EXPECT_FALSE(result.IsReady());
+
+    processor_receiver.reset();
+    ASSERT_TRUE(result.Wait());
+    ASSERT_TRUE(result.Get()->is_error_code());
+    EXPECT_EQ(image_annotation::mojom::AnnotateImageError::kCanceled,
+              result.Get()->get_error_code());
+    annotator_remote.FlushForTesting();
+    EXPECT_TRUE(annotator_remote.is_connected());
+  }
+}
 
 IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest,
                        AnnotateImageInAccessibilityTree) {
@@ -727,11 +765,14 @@ IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest, BindAnnotatorOrigin) {
   content::WebContents* web_contents =
       browser()->tab_strip_model()->GetActiveWebContents();
 
-  // Keep kAXModeComplete active without kLabelImages during navigation so that
-  // BindImageAnnotator is invoked only when kLabelImages is enabled after each
+  // Navigate without extended properties or image labeling to defer annotator
+  // binding. Enable complete accessibility and image labeling only after each
   // navigation commits.
+  const ui::AXMode navigation_ax_mode =
+      ui::kAXModeComplete &
+      ~ui::AXMode(ui::AXMode::kExtendedProperties | ui::AXMode::kLabelImages);
   content::ScopedAccessibilityModeOverride base_ax_mode(web_contents,
-                                                        ui::kAXModeComplete);
+                                                        navigation_ax_mode);
   scoped_accessibility_mode_.reset();
 
   const GURL https_url =
@@ -740,7 +781,7 @@ IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest, BindAnnotatorOrigin) {
   FakeAnnotator::ClearBoundOrigins();
   {
     content::ScopedAccessibilityModeOverride label_images_mode(
-        web_contents, ui::AXMode::kLabelImages);
+        web_contents, ui::kAXModeComplete | ui::AXMode::kLabelImages);
     content::WaitForAccessibilityTreeToContainNodeWithName(
         web_contents, "Appears to say: red.png Annotation");
   }
@@ -769,7 +810,7 @@ IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest, BindAnnotatorOrigin) {
   FakeAnnotator::ClearBoundOrigins();
   {
     content::ScopedAccessibilityModeOverride label_images_mode(
-        web_contents, ui::AXMode::kLabelImages);
+        web_contents, ui::kAXModeComplete | ui::AXMode::kLabelImages);
     content::WaitForAccessibilityTreeToContainNodeWithName(
         web_contents, "Appears to say: red.png Annotation");
   }
@@ -789,7 +830,7 @@ IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest, BindAnnotatorOrigin) {
   FakeAnnotator::ClearBoundOrigins();
   {
     content::ScopedAccessibilityModeOverride label_images_mode(
-        web_contents, ui::AXMode::kLabelImages);
+        web_contents, ui::kAXModeComplete | ui::AXMode::kLabelImages);
     content::WaitForAccessibilityTreeToContainNodeWithName(
         web_contents, "Appears to say: red.png Annotation");
   }
@@ -806,12 +847,12 @@ IN_PROC_BROWSER_TEST_F(ImageAnnotationBrowserTest, BindAnnotatorOrigin) {
   content::WebContents* incognito_web_contents =
       incognito_browser->GetTabStripModel()->GetActiveWebContents();
   content::ScopedAccessibilityModeOverride incognito_base_ax_mode(
-      incognito_web_contents, ui::kAXModeComplete);
+      incognito_web_contents, navigation_ax_mode);
   ASSERT_TRUE(ui_test_utils::NavigateToURL(incognito_browser, https_url));
   FakeAnnotator::ClearBoundOrigins();
   {
     content::ScopedAccessibilityModeOverride incognito_label_images_mode(
-        incognito_web_contents, ui::AXMode::kLabelImages);
+        incognito_web_contents, ui::kAXModeComplete | ui::AXMode::kLabelImages);
     content::WaitForAccessibilityTreeToContainNodeWithName(
         incognito_web_contents, "Appears to say: red.png Annotation");
   }

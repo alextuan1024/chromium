@@ -4,6 +4,7 @@
 
 #include "media/cast/openscreen/remoting_proto_utils.h"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -16,6 +17,7 @@
 #include "media/base/demuxer_stream.h"
 #include "media/base/encryption_scheme.h"
 #include "media/base/test_helpers.h"
+#include "media/base/timestamp_constants.h"
 #include "media/base/video_decoder_config.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -90,6 +92,43 @@ TEST_F(ProtoUtilsTest, PassValidDecoderBuffer) {
             base::span(side_buffer));
 }
 
+TEST_F(ProtoUtilsTest, IgnoresInvalidDecoderBufferDuration) {
+  constexpr base::TimeDelta kTimestamp = base::Microseconds(5000);
+  for (const int64_t duration_usec :
+       {int64_t{-1}, std::numeric_limits<int64_t>::max()}) {
+    SCOPED_TRACE(duration_usec);
+    openscreen::cast::DecoderBuffer message;
+    message.set_duration_usec(duration_usec);
+    message.set_timestamp_usec(kTimestamp.InMicroseconds());
+    const std::string proto = message.SerializeAsString();
+
+    // Payload version, proto size, proto, and a one byte data section.
+    std::vector<uint8_t> bytes = {0, 0, static_cast<uint8_t>(proto.size())};
+    bytes.insert(bytes.end(), proto.begin(), proto.end());
+    bytes.insert(bytes.end(), {0, 0, 0, 1, 42});
+
+    const scoped_refptr<media::DecoderBuffer> output_buffer =
+        ByteArrayToDecoderBuffer(bytes);
+    ASSERT_TRUE(output_buffer);
+    EXPECT_EQ(output_buffer->timestamp(), kTimestamp);
+    EXPECT_EQ(output_buffer->duration(), media::kNoTimestamp);
+  }
+}
+
+TEST_F(ProtoUtilsTest, RoundTripsNoTimestampDuration) {
+  constexpr uint8_t kPayload[] = {42};
+  const scoped_refptr<media::DecoderBuffer> input_buffer =
+      media::DecoderBuffer::CopyFrom(kPayload);
+  input_buffer->set_timestamp(base::Microseconds(5000));
+  input_buffer->set_duration(media::kNoTimestamp);
+
+  const base::HeapArray<uint8_t> data = DecoderBufferToByteArray(*input_buffer);
+  const scoped_refptr<media::DecoderBuffer> output_buffer =
+      ByteArrayToDecoderBuffer(data);
+  ASSERT_TRUE(output_buffer);
+  EXPECT_EQ(output_buffer->duration(), media::kNoTimestamp);
+}
+
 TEST_F(ProtoUtilsTest, AudioDecoderConfigConversionTest) {
   const char extra_data[4] = {'A', 'C', 'E', 'G'};
   media::AudioDecoderConfig audio_config(
@@ -107,6 +146,29 @@ TEST_F(ProtoUtilsTest, AudioDecoderConfigConversionTest) {
       ConvertProtoToAudioDecoderConfig(audio_message, &audio_output_config));
 
   ASSERT_TRUE(audio_config.Matches(audio_output_config));
+
+  media::AudioDecoderConfig invalid_output_config;
+  {
+    auto invalid_message = audio_message;
+    invalid_message.set_codec(openscreen::cast::AudioDecoderConfig::kCodecDTS);
+    EXPECT_FALSE(ConvertProtoToAudioDecoderConfig(invalid_message,
+                                                  &invalid_output_config));
+  }
+  {
+    auto invalid_message = audio_message;
+    invalid_message.set_sample_format(
+        openscreen::cast::AudioDecoderConfig::kSampleFormatDts);
+    EXPECT_FALSE(ConvertProtoToAudioDecoderConfig(invalid_message,
+                                                  &invalid_output_config));
+  }
+  {
+    auto invalid_message = audio_message;
+    invalid_message.set_channel_layout(
+        openscreen::cast::AudioDecoderConfig::CHANNEL_LAYOUT_DISCRETE);
+    EXPECT_FALSE(ConvertProtoToAudioDecoderConfig(invalid_message,
+                                                  &invalid_output_config));
+  }
+  EXPECT_FALSE(invalid_output_config.IsValidConfig());
 }
 
 TEST_F(ProtoUtilsTest, PipelineStatisticsConversion) {
@@ -200,6 +262,11 @@ TEST_F(ProtoUtilsTest, VideoDecoderConfigConversionTest) {
   media::VideoDecoderConfig converted;
   ASSERT_TRUE(ConvertProtoToVideoDecoderConfig(message, &converted));
   ASSERT_TRUE(converted.Matches(video_config));
+
+  message.set_format(openscreen::cast::VideoDecoderConfig::PIXEL_FORMAT_RGB32);
+  media::VideoDecoderConfig invalid_converted;
+  EXPECT_FALSE(ConvertProtoToVideoDecoderConfig(message, &invalid_converted));
+  EXPECT_FALSE(invalid_converted.IsValidConfig());
 }
 
 }  // namespace media::cast

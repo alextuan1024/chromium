@@ -9,6 +9,7 @@ import static org.chromium.build.NullUtil.assumeNonNull;
 import android.text.TextUtils;
 import android.util.ArraySet;
 
+import androidx.annotation.CheckResult;
 import androidx.annotation.VisibleForTesting;
 
 import com.google.errorprone.annotations.MustBeClosed;
@@ -20,11 +21,13 @@ import org.chromium.chrome.browser.omnibox.fusebox.ComposeboxQueryControllerBrid
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentRecyclerViewAdapter.FuseboxAttachmentType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxTabAttachStartFailureReason;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.MobileFuseboxChipType;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
 import org.chromium.chrome.browser.tab.utilities.TabLoadingService;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.components.contextual_search.ContextUploadErrorType;
 import org.chromium.components.contextual_search.ContextUploadStatus;
+import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
 import org.chromium.ui.modelutil.ListObservable.ListObserver;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
@@ -35,6 +38,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -56,6 +60,7 @@ public class FuseboxAttachmentModelList
     private @Nullable ComposeboxQueryControllerBridge mComposeboxQueryControllerBridge;
     private @BrandedColorScheme int mBrandedColorScheme;
     private @Nullable Runnable mAttachmentUploadFailedListener;
+    private IntSupplier mPageClassificationSupplier = () -> PageClassification.INVALID_SPEC;
     private int mBatchEditDepth;
     private boolean mListModified;
 
@@ -198,27 +203,34 @@ public class FuseboxAttachmentModelList
         mAttachmentUploadFailedListener = attachmentUploadFailedListener;
     }
 
+    /** Sets the supplier of the session's raw {@link PageClassification} for metrics slicing. */
+    public void setPageClassificationSupplier(IntSupplier pageClassificationSupplier) {
+        mPageClassificationSupplier = pageClassificationSupplier;
+    }
+
     /** Release all resources and mark this instance ready for recycling. */
     public void destroy() {
         setComposeboxQueryControllerBridge(null);
         mAttachmentUploadFailedListener = null;
+        mPageClassificationSupplier = () -> PageClassification.INVALID_SPEC;
+    }
+
+    /** Uploads a local file attachment using transient bytes and adds it to the list. */
+    boolean addFile(FuseboxAttachment attachment, byte[] fileData) {
+        return addInternal(attachment, fileData);
     }
 
     /**
-     * @return true if a session is currently active
-     */
-    public boolean isSessionStarted() {
-        return !isEmpty();
-    }
-
-    /**
-     * Adds a FuseboxAttachment directly, uploading it first if needed. This is the preferred method
-     * for adding attachments.
+     * Adds a tab or Drive FuseboxAttachment directly, uploading it first if needed.
      *
      * @param attachment The attachment to add
      * @return Whether the attachment was successfully added.
      */
     public boolean add(FuseboxAttachment attachment) {
+        return addInternal(attachment, /* fileData= */ null);
+    }
+
+    private boolean addInternal(FuseboxAttachment attachment, byte @Nullable [] fileData) {
         if (mComposeboxQueryControllerBridge == null) {
             maybeRecordTabAttachStartFailure(
                     attachment, FuseboxTabAttachStartFailureReason.SESSION_UNAVAILABLE);
@@ -235,7 +247,7 @@ public class FuseboxAttachmentModelList
 
         // Upload the attachment if it doesn't have a token
         if (!attachment.uploadToBackend(
-                mComposeboxQueryControllerBridge, /* bypassTabCacheThisTime= */ false)) {
+                mComposeboxQueryControllerBridge, /* bypassTabCacheThisTime= */ false, fileData)) {
             // Upload failed, abandon session if we just started it
             if (isEmpty()) mComposeboxQueryControllerBridge.notifySessionAbandoned();
             notifyAttachmentUploadFailed();
@@ -247,11 +259,17 @@ public class FuseboxAttachmentModelList
         }
 
         attachment.model.set(FuseboxAttachmentProperties.COLOR_SCHEME, mBrandedColorScheme);
-        attachment.setOnRemoveCallback(() -> remove(attachment, /* isFailure= */ false));
+        attachment.setOnRemoveCallback(() -> removeByUser(attachment));
         mModelList.add(attachment);
 
         maybeEmitListChangedEvent(/* asResultOfChange= */ true);
         return true;
+    }
+
+    private void removeByUser(FuseboxAttachment attachment) {
+        if (indexOf(attachment) < 0) return;
+        FuseboxMetrics.recordChipRemovedByUser(MobileFuseboxChipType.ATTACHMENT);
+        remove(attachment, /* isFailure= */ false);
     }
 
     /**
@@ -262,16 +280,18 @@ public class FuseboxAttachmentModelList
      * @param isFailure Whether the removal is from a failure or a decision by the user.
      */
     public void remove(FuseboxAttachment attachment, boolean isFailure) {
-        mModelList.remove(attachment);
+        int index = indexOf(attachment);
+        if (index < 0) return;
+        mModelList.removeAt(index);
 
         if (attachment.type == FuseboxAttachmentType.ATTACHMENT_TAB) {
             mAttachedTabIds.remove(attachment.getTabId());
         }
 
-        // Suggested tabs are attached automatically, so they have no attachment outcome.
-        if (isFailure && !attachment.isSuggestedTab) {
-            FuseboxMetrics.notifyAttachmentFailed(attachment.startTime, attachment.buttonType);
-        } else if (!isFailure && attachment.isAbandonedIfRemoved()) {
+        // Failure and abandonment metrics both skip auto-attached suggested tabs.
+        if (isFailure) {
+            recordAttachmentFailed(attachment);
+        } else if (attachment.isAbandonedIfRemoved()) {
             FuseboxMetrics.notifyAttachmentAbandoned(attachment.startTime, attachment.buttonType);
         }
 
@@ -293,9 +313,7 @@ public class FuseboxAttachmentModelList
         removeIf(
                 (ListItem item) -> {
                     if (item.type != FuseboxAttachmentType.ATTACHMENT_TAB) return false;
-                    FuseboxAttachment attachment =
-                            item.model.get(FuseboxAttachmentProperties.ATTACHMENT);
-                    return !tabIdsToKeep.contains(assumeNonNull(attachment).getTabId());
+                    return !tabIdsToKeep.contains(((FuseboxAttachment) item).getTabId());
                 });
     }
 
@@ -387,37 +405,9 @@ public class FuseboxAttachmentModelList
         FuseboxAttachment pendingAttachment = findAttachmentWithToken(token);
         if (pendingAttachment == null) return;
 
-        FuseboxMetrics.recordContextUploadStatus(status);
-
-        switch (status) {
-            case ContextUploadStatus.VALIDATION_FAILED:
-            case ContextUploadStatus.UPLOAD_FAILED:
-            case ContextUploadStatus.UPLOAD_EXPIRED:
-                FuseboxMetrics.recordContextUploadError(errorType);
-                if (pendingAttachment.retryUpload(
-                        assumeNonNull(mComposeboxQueryControllerBridge))) {
-                    // The attachment is uploading again; rebind so its view reflects that.
-                    mModelList.update(indexOf(pendingAttachment), pendingAttachment);
-                    break;
-                }
-                notifyAttachmentUploadFailed();
-                // An upload that already succeeded and later expired is not an attachment failure.
-                boolean isFailure = !pendingAttachment.hasUploadSucceeded();
-                pendingAttachment.setUploadIsComplete();
-                remove(pendingAttachment, isFailure);
-                break;
-            case ContextUploadStatus.UPLOAD_SUCCESSFUL:
-                // Record success once, even if the upload later expires and its retry succeeds.
-                // Suggested tabs are attached automatically, so they have no attachment outcome.
-                boolean isFirstSuccess = !pendingAttachment.hasUploadSucceeded();
-                pendingAttachment.markUploadSucceeded();
-                mModelList.update(indexOf(pendingAttachment), pendingAttachment);
-                if (isFirstSuccess && !pendingAttachment.isSuggestedTab) {
-                    FuseboxMetrics.notifyAttachmentSucceeded(
-                            pendingAttachment.startTime, pendingAttachment.buttonType);
-                    maybeRecordTabAttachmentEffectiveDuration(pendingAttachment);
-                }
-                break;
+        if (!applyUploadStatus(pendingAttachment, status, errorType)) {
+            notifyAttachmentUploadFailed();
+            remove(pendingAttachment, !pendingAttachment.hasUploadSucceeded());
         }
 
         // Emit upload status changed once nothing the user is waiting on remains in flight.
@@ -428,6 +418,59 @@ public class FuseboxAttachmentModelList
         for (var listener : mAttachmentChangeListeners) {
             listener.onAttachmentUploadStatusChanged();
         }
+    }
+
+    /**
+     * Records metrics and updates upload state for {@code status}; returns false if a terminal
+     * failure stopped the upload.
+     */
+    @CheckResult
+    private boolean applyUploadStatus(
+            FuseboxAttachment attachment,
+            @ContextUploadStatus int status,
+            @ContextUploadErrorType int errorType) {
+        FuseboxMetrics.recordContextUploadStatus(status);
+
+        switch (status) {
+            case ContextUploadStatus.VALIDATION_FAILED:
+            case ContextUploadStatus.UPLOAD_FAILED:
+            case ContextUploadStatus.UPLOAD_EXPIRED:
+                FuseboxMetrics.recordContextUploadError(errorType);
+                if (attachment.retryUpload(assumeNonNull(mComposeboxQueryControllerBridge))) {
+                    return true;
+                }
+                attachment.markUploadTerminated();
+                return false;
+            case ContextUploadStatus.UPLOAD_SUCCESSFUL:
+                // Record success once, even if the upload later expires and its retry succeeds.
+                // Suggested tabs are attached automatically, so they have no attachment outcome.
+                // TODO(crbug.com/594434330): Unify suggested-tab outcome metrics and callbacks.
+                boolean isFirstSuccess = !attachment.hasUploadSucceeded();
+                attachment.markUploadSucceeded();
+                if (isFirstSuccess && !attachment.isSuggestedTab) {
+                    FuseboxMetrics.notifyAttachmentSucceeded(
+                            attachment.startTime,
+                            attachment.buttonType,
+                            mPageClassificationSupplier.getAsInt());
+                    maybeRecordTabAttachmentEffectiveDuration(attachment);
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    /**
+     * Records upload failure metrics for a user-initiated attachment. User-attached tabs still
+     * record failure, while auto-attached suggested tabs are skipped because they have no user
+     * attachment outcome.
+     */
+    private void recordAttachmentFailed(FuseboxAttachment attachment) {
+        if (attachment.isSuggestedTab) return;
+        FuseboxMetrics.notifyAttachmentFailed(
+                attachment.startTime,
+                attachment.buttonType,
+                mPageClassificationSupplier.getAsInt());
     }
 
     /**

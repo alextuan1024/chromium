@@ -11,6 +11,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Handler;
+import android.view.View;
 
 import androidx.annotation.StringRes;
 
@@ -25,6 +26,11 @@ import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher.Activit
 import org.chromium.chrome.browser.lifecycle.StartStopWithNativeObserver;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
+import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
+import org.chromium.components.browser_ui.settings.SettingsNavigation.SettingsFragment;
+import org.chromium.components.browser_ui.util.CustomTabLauncher;
+import org.chromium.components.prefs.PrefChangeRegistrar;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.WindowAndroid;
@@ -43,12 +49,18 @@ import org.chromium.ui.modelutil.PropertyModel;
  * no window is visible, rather than ending it when this window alone stops.
  */
 @NullMarked
-class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativeObserver {
+class TtcSessionMediator
+        implements TtcKeyedService.Observer,
+                StartStopWithNativeObserver,
+                TtcShortcutHandler.Delegate {
     /**
      * How long the pill keeps showing an error after the session ends. The native side ends the
-     * session as soon as it reports a fatal error, so without this the error would never be seen.
+     * session as soon as it reports an error, so without this the error would never be seen.
      */
     static final long ERROR_DISPLAY_MS = 3000;
+
+    // TODO(crbug.com/588446594): Link to TTC's own help article once there is one.
+    static final String FRE_LEARN_MORE_URL = "https://example.com";
 
     private final PropertyModel mModel;
     private final WindowAndroid mWindowAndroid;
@@ -56,12 +68,19 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
     private final ActivityLifecycleDispatcher mLifecycleDispatcher;
     // The window's toolbar entry point, kept in sync with the session.
     private final TtcEntryPoint mEntryPoint;
+    // Opens the page the first run dialog's "Learn more" link points to.
+    private final CustomTabLauncher mCustomTabLauncher;
     private final Callback<Profile> mProfileObserver = this::onProfileAvailable;
     private final Handler mHandler = ThreadUtils.getUiThreadHandler();
     private final Runnable mHideAfterErrorTask = this::hideAfterError;
+    // The voice plate's debug-only "Save trace" button.
+    private final View.OnClickListener mSaveTraceClickListener = this::onSaveTraceClicked;
 
     // The current profile, or null until one is available or after destroy().
     private @Nullable Profile mProfile;
+
+    // Observes whether TTC is pinned to the toolbar, for the current profile.
+    private @Nullable PrefChangeRegistrar mPinnedToToolbarRegistrar;
 
     // The service for the current profile, or null when no session can run against it (the
     // feature is off, or the profile has no service / isn't enabled for it).
@@ -75,6 +94,13 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
     // or a session starts from another window.
     private @Nullable PropertyModel mFreDialog;
 
+    // Handles TTC's keyboard shortcuts in this window while sessions can run.
+    private @Nullable TtcShortcutHandler mShortcutHandler;
+
+    // Whether the hold to speak shortcut unmuted the live session's microphone, so releasing it
+    // mutes the microphone again.
+    private boolean mHoldingToSpeak;
+
     /**
      * @param model The pill's model; {@link TtcSessionProperties#VISIBLE} is false until a session
      *     starts.
@@ -86,25 +112,53 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
      *     microphone capture can't continue in the background.
      * @param entryPoint The window's toolbar entry point, which this publishes the session state to
      *     and takes clicks from. Whether the toolbar shows it is up to the toolbar.
+     * @param customTabLauncher Opens the page the first run dialog's "Learn more" link points to.
      */
     TtcSessionMediator(
             PropertyModel model,
             WindowAndroid windowAndroid,
             MonotonicObservableSupplier<Profile> profileSupplier,
             ActivityLifecycleDispatcher lifecycleDispatcher,
-            TtcEntryPoint entryPoint) {
+            TtcEntryPoint entryPoint,
+            CustomTabLauncher customTabLauncher) {
         mModel = model;
         mWindowAndroid = windowAndroid;
         mProfileSupplier = profileSupplier;
         mLifecycleDispatcher = lifecycleDispatcher;
         mEntryPoint = entryPoint;
-        // Tapping the pill ends the session. TtcKeyedService#endSession() is a no-op when no
-        // session is active.
+        mCustomTabLauncher = customTabLauncher;
+        // Tapping the pill, or the voice plate's menu item, ends the session.
+        // TtcKeyedService#endSession() is a no-op when no session is active.
         mModel.set(
                 TtcSessionProperties.ON_CLICK_LISTENER,
                 v -> {
                     if (mService != null) mService.endSession();
                 });
+        // The voice plate's pause button. The model follows once the native side reports the
+        // change, see onMicMutedChanged().
+        mModel.set(
+                TtcSessionProperties.ON_PAUSE_CLICK_LISTENER,
+                v -> {
+                    if (mService == null) return;
+                    mService.setMicMuted(!mModel.get(TtcSessionProperties.MIC_MUTED));
+                });
+        // There's no toggle: TTC is pinned by choosing it as the toolbar shortcut, in the settings
+        // this opens. Follows the choice, including while this window is open, once a profile is
+        // available, see onProfileAvailable().
+        // Both menu items below open settings. Unless settings open in a tab (SettingsInTab), they
+        // open as a SettingsActivity over this window, which stops it, so the window tracker ends
+        // the session unless another browser window is visible.
+        // TODO(crbug.com/596140652): Keep the session alive while Chrome's settings show.
+        mModel.set(
+                TtcSessionProperties.ON_PIN_TO_TOOLBAR_CLICK_LISTENER,
+                v ->
+                        SettingsNavigationFactory.createSettingsNavigation()
+                                .startSettings(v.getContext(), SettingsFragment.ADAPTIVE_TOOLBAR));
+        mModel.set(
+                TtcSessionProperties.ON_SETTINGS_CLICK_LISTENER,
+                v ->
+                        SettingsNavigationFactory.createSettingsNavigation()
+                                .startSettings(v.getContext(), SettingsFragment.TTC));
         // Before observing the profile, so that the entry point's observers hear about the button
         // once, when the service state is known.
         mEntryPoint.setToggleHandler(this::toggleSession);
@@ -113,12 +167,22 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
     }
 
     void destroy() {
+        if (mPinnedToToolbarRegistrar != null) {
+            mPinnedToToolbarRegistrar.destroy();
+            mPinnedToToolbarRegistrar = null;
+        }
         mEntryPoint.setToggleHandler(null);
         mLifecycleDispatcher.unregister(this);
         mProfileSupplier.removeObserver(mProfileObserver);
         // Only ends the session if no other window is still showing it.
         detachFromService();
         mProfile = null;
+    }
+
+    private void updatePinnedToToolbar() {
+        mModel.set(
+                TtcSessionProperties.PINNED_TO_TOOLBAR,
+                mProfile != null && TtcToolbarUtils.isPinnedToToolbar(mProfile));
     }
 
     /**
@@ -164,7 +228,10 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
         Context context = assumeNonNull(mWindowAndroid.getContext().get());
         mFreDialog =
                 TtcFreDialog.show(
-                        modalDialogManager, context.getResources(), this::onFreDialogDismissed);
+                        modalDialogManager,
+                        context,
+                        () -> mCustomTabLauncher.openUrlInCct(context, FRE_LEARN_MORE_URL),
+                        this::onFreDialogDismissed);
     }
 
     private void onFreDialogDismissed(boolean accepted) {
@@ -213,17 +280,51 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
                 });
     }
 
+    // TtcShortcutHandler.Delegate:
+
+    @Override
+    public void onKeyboardShortcut() {
+        toggleSession();
+    }
+
+    /**
+     * Push to talk: pressing the shortcut unmutes the live session's microphone right away, and
+     * releasing it mutes the microphone right away. Unlike on desktop, there is no hold threshold,
+     * so even a brief press unmutes and then mutes the microphone. The shortcut never starts or
+     * ends a session, and does nothing unless the session is live.
+     */
+    @Override
+    public void onHoldToSpeakStarted() {
+        if (mService == null || mService.getSessionLifecycle() != SessionLifecycle.LIVE) return;
+        mHoldingToSpeak = true;
+        mService.setMicMuted(false);
+    }
+
+    @Override
+    public void onHoldToSpeakEnded() {
+        if (!mHoldingToSpeak) return;
+        mHoldingToSpeak = false;
+        // Muting is a no-op if the session ended or stopped being live while the shortcut was held.
+        // If the window loses focus while the shortcut is held, the release is reported right away
+        // (see TtcShortcutHandlerAndroid::StartHolding()), so the microphone doesn't stay on.
+        if (mService != null) mService.setMicMuted(true);
+    }
+
     // StartStopWithNativeObserver:
 
     @Override
     public void onStartWithNative() {
-        if (mService != null) mService.getWindowTracker().addVisibleWindow(this);
+        if (mService != null) mService.getWindowTracker().addVisibleWindow(mWindowAndroid);
     }
 
     @Override
     public void onStopWithNative() {
-        // Only ends the session if no other window is still showing it.
-        if (mService != null) mService.getWindowTracker().removeVisibleWindow(this);
+        // Only ends the session if no other window is still showing it. An activity that is being
+        // recreated stops before its replacement starts, so the tracker waits for the replacement.
+        if (mService == null) return;
+        Activity activity = mWindowAndroid.getActivity().get();
+        boolean recreating = activity != null && activity.isChangingConfigurations();
+        mService.getWindowTracker().removeVisibleWindow(mWindowAndroid, recreating);
     }
 
     // TtcKeyedService.Observer:
@@ -239,19 +340,52 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
             clearError();
             mModel.set(TtcSessionProperties.STATUS_TEXT_RES_ID, getSessionStatusTextResId());
             mModel.set(TtcSessionProperties.AUDIO_LEVEL, 0f);
+            // Read from the native session, so that a window that starts showing a session that's
+            // already muted shows it as muted.
+            mModel.set(TtcSessionProperties.MIC_MUTED, mService != null && mService.isMicMuted());
+            mModel.set(
+                    TtcSessionProperties.PAUSE_ENABLED,
+                    mService != null && mService.getSessionLifecycle() == SessionLifecycle.LIVE);
+            mModel.set(
+                    TtcSessionProperties.ON_SAVE_TRACE_CLICK_LISTENER,
+                    mService != null && mService.canSaveDebugTrace()
+                            ? mSaveTraceClickListener
+                            : null);
         } else {
+            mModel.set(TtcSessionProperties.MIC_MUTED, false);
+            mModel.set(TtcSessionProperties.PAUSE_ENABLED, false);
+            mModel.set(TtcSessionProperties.ON_SAVE_TRACE_CLICK_LISTENER, null);
             // Leave the error on screen; hideAfterError() hides the pill.
             if (mShowingError) return;
         }
-        mModel.set(TtcSessionProperties.VISIBLE, active);
+        mModel.set(
+                TtcSessionProperties.VISIBLE,
+                active && mService != null && mService.shouldShowSessionUi(mWindowAndroid));
+        updateWaveformMode();
+    }
+
+    @Override
+    public void onSessionUiWindowChanged() {
+        if (mService == null || !mService.isSessionActive()) return;
+        mModel.set(TtcSessionProperties.VISIBLE, mService.shouldShowSessionUi(mWindowAndroid));
+        updateWaveformMode();
     }
 
     @Override
     public void onSessionLifecycleChanged(@SessionLifecycle int lifecycle) {
+        // Muting is a no-op until the session is live.
+        mModel.set(TtcSessionProperties.PAUSE_ENABLED, lifecycle == SessionLifecycle.LIVE);
+        updateWaveformMode();
         // FINISHED is reported just before SESSION_INACTIVE hides the pill; keep the current text
         // (or error) until then rather than flashing "connecting".
         if (mShowingError || lifecycle == SessionLifecycle.FINISHED) return;
         mModel.set(TtcSessionProperties.STATUS_TEXT_RES_ID, getStatusTextResId(lifecycle));
+    }
+
+    @Override
+    public void onMicMutedChanged(boolean muted) {
+        mModel.set(TtcSessionProperties.MIC_MUTED, muted);
+        updateWaveformMode();
     }
 
     @Override
@@ -262,6 +396,7 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
     @Override
     public void onError(int errorCode) {
         mShowingError = true;
+        updateWaveformMode();
         mModel.set(TtcSessionProperties.STATUS_TEXT_RES_ID, R.string.ttc_session_error);
         mModel.set(TtcSessionProperties.AUDIO_LEVEL, 0f);
         mHandler.removeCallbacks(mHideAfterErrorTask);
@@ -270,6 +405,10 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
 
     private void onProfileAvailable(Profile profile) {
         mProfile = profile;
+        if (mPinnedToToolbarRegistrar != null) mPinnedToToolbarRegistrar.destroy();
+        mPinnedToToolbarRegistrar =
+                AdaptiveToolbarPrefs.observe(profile, this::updatePinnedToToolbar);
+        updatePinnedToToolbar();
         TtcKeyedService service = TtcSessionCoordinator.getServiceIfAvailable(profile);
         if (service != mService) {
             // This window stops hosting the previous profile's session. That only ends the session
@@ -280,13 +419,16 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
                 mModel.set(TtcSessionProperties.VISIBLE, false);
                 updateEntryPoint(false);
             } else {
+                mShortcutHandler = new TtcShortcutHandler(mWindowAndroid, profile, this);
                 mService.addObserver(this);
                 onServiceStateChanged(
                         mService.isSessionActive()
                                 ? ServiceState.SESSION_ACTIVE
                                 : ServiceState.SESSION_INACTIVE);
                 // The window may have started before the profile was available.
-                if (isActivityVisible()) mService.getWindowTracker().addVisibleWindow(this);
+                if (isActivityVisible()) {
+                    mService.getWindowTracker().addVisibleWindow(mWindowAndroid);
+                }
             }
         }
         // This window's native side is up, so the regular profile's session no longer needs to
@@ -307,8 +449,16 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
         clearError();
         // A pending first run dialog is for the old profile's service.
         dismissFreDialog();
+        // Destroying the shortcut handler drops the shortcut's release, so end any hold now.
+        // Otherwise a session that outlives this window, e.g. across activity recreation, would
+        // keep its microphone unmuted.
+        onHoldToSpeakEnded();
+        if (mShortcutHandler != null) {
+            mShortcutHandler.destroy();
+            mShortcutHandler = null;
+        }
         if (mService == null) return;
-        mService.getWindowTracker().removeVisibleWindow(this);
+        mService.getWindowTracker().removeVisibleWindow(mWindowAndroid);
         mService.removeObserver(this);
         mService = null;
     }
@@ -337,13 +487,13 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
                 || state == ActivityState.PAUSED_WITH_NATIVE;
     }
 
+    private void onSaveTraceClicked(View view) {
+        if (mService != null) mService.saveDebugTrace();
+    }
+
     private void hideAfterError() {
+        assert mService == null || !mService.isSessionActive();
         mShowingError = false;
-        if (mService != null && mService.isSessionActive()) {
-            // A non-fatal error: the session is still running, so go back to its status.
-            mModel.set(TtcSessionProperties.STATUS_TEXT_RES_ID, getSessionStatusTextResId());
-            return;
-        }
         mModel.set(TtcSessionProperties.VISIBLE, false);
     }
 
@@ -367,5 +517,24 @@ class TtcSessionMediator implements TtcKeyedService.Observer, StartStopWithNativ
         if (!mShowingError) return;
         mShowingError = false;
         mHandler.removeCallbacks(mHideAfterErrorTask);
+        updateWaveformMode();
+    }
+
+    /**
+     * Shows bars that follow the microphone while the session is listening: shown, live, unmuted
+     * and not showing an error. This includes while the model speaks, as on desktop. Resting dots
+     * otherwise. The lifecycle is read from the native session, so that a window that starts
+     * showing a session shows its current state.
+     */
+    private void updateWaveformMode() {
+        boolean listening =
+                mModel.get(TtcSessionProperties.VISIBLE)
+                        && !mShowingError
+                        && !mModel.get(TtcSessionProperties.MIC_MUTED)
+                        && mService != null
+                        && mService.getSessionLifecycle() == SessionLifecycle.LIVE;
+        mModel.set(
+                TtcSessionProperties.WAVEFORM_MODE,
+                listening ? TtcWaveformView.Mode.ACTIVE : TtcWaveformView.Mode.IDLE);
     }
 }

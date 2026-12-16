@@ -87,8 +87,6 @@ export class HistorySyncedDeviceManagerElement extends CrLitElement {
        */
       actionMenuModel_: {type: String},
 
-      enableDeviceTabVisibilitySettings_: {type: Boolean},
-
       // <if expr="not is_chromeos">
       accountInfo_: {type: Object},
       // </if>
@@ -110,8 +108,12 @@ export class HistorySyncedDeviceManagerElement extends CrLitElement {
       loadTimeData.getBoolean('isGuestSession');
   private accessor signInAllowed_: boolean =
       loadTimeData.getBoolean('isSignInAllowed');
-  protected accessor enableDeviceTabVisibilitySettings_: boolean =
+  protected readonly enableDeviceTabVisibilitySettings_: boolean =
       loadTimeData.getBoolean('enableDeviceTabVisibilitySettings');
+  // <if expr="not is_android">
+  private readonly historyPageRefreshEnabled_: boolean =
+      loadTimeData.getBoolean('isHistoryPageRefreshEnabled');
+  // </if>
   private signinPausedImpressionRecorded_: boolean = false;
   private onIdentityStateChangedListenerId_: number|null = null;
   // <if expr="not is_chromeos">
@@ -196,7 +198,8 @@ export class HistorySyncedDeviceManagerElement extends CrLitElement {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.addEventListener('synced-device-card-open-menu', this.onOpenMenu_);
     this.addEventListener('update-focus-grid', this.updateFocusGrid_);
   }
@@ -244,9 +247,15 @@ export class HistorySyncedDeviceManagerElement extends CrLitElement {
         }
       }
     }
+    let lastUpdateTime = '– ' + session.modifiedTime;
+    // <if expr="not is_android">
+    if (this.historyPageRefreshEnabled_) {
+      lastUpdateTime = session.modifiedTime;
+    }
+    // </if>
     return {
       device: session.name,
-      lastUpdateTime: '– ' + session.modifiedTime,
+      lastUpdateTime,
       opened: true,
       timestamp: session.timestamp,
       windows: windows,
@@ -342,7 +351,6 @@ export class HistorySyncedDeviceManagerElement extends CrLitElement {
   private clearDisplayedSyncedDevices_() {
     this.syncedDevices_ = [];
   }
-
 
   // <if expr="not is_chromeos">
   protected isSignInState_(state: HistorySignInState): boolean {

@@ -3,17 +3,50 @@
 # found in the LICENSE file.
 
 import logging
+import os
 import platform
 import re
 import sys
 
 from functools import reduce
 from itertools import chain
-from google.protobuf import text_format
-from google.protobuf.descriptor import FieldDescriptor
-from google.protobuf.message import Message
 from pathlib import Path
-from typing import NewType, Any, Optional, List, Iterable, TYPE_CHECKING
+from typing import NewType, Any, Optional, Dict, List, Iterable, TYPE_CHECKING
+
+# Use the in-tree pure-Python protobuf runtime so it always matches the protoc
+# version that generates traffic_annotation_pb2.py (crbug.com/40836511).
+# Avoid writing __pycache__/*.pyc files into //third_party/protobuf/python/.
+sys.dont_write_bytecode = True
+os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+_PROTOBUF_PYTHON_DIR = (
+  Path(__file__).resolve().parents[4] / "third_party" / "protobuf" / "python"
+)
+_PROTOBUF_PYTHON_DIR_STR = str(_PROTOBUF_PYTHON_DIR)
+if sys.path[:1] != [_PROTOBUF_PYTHON_DIR_STR]:
+  if _PROTOBUF_PYTHON_DIR_STR in sys.path:
+    sys.path.remove(_PROTOBUF_PYTHON_DIR_STR)
+  sys.path.insert(0, _PROTOBUF_PYTHON_DIR_STR)
+
+# If a non-isolated caller (e.g. `vpython3 -m unittest` from //) already
+# pre-registered `google` via site-packages `*-nspkg.pth` files, prepend our
+# in-tree `google/` directory to `google.__path__` so `google.protobuf` resolves
+# from //third_party/protobuf/python rather than site-packages.
+_google_mod = sys.modules.get("google")
+if (
+  _google_mod is not None
+  and "google.protobuf" not in sys.modules
+  and hasattr(_google_mod, "__path__")
+):
+  _protobuf_google_dir = str(_PROTOBUF_PYTHON_DIR / "google")
+  if list(_google_mod.__path__)[:1] != [_protobuf_google_dir]:
+    _google_mod.__path__ = [
+      _protobuf_google_dir,
+      *(p for p in _google_mod.__path__ if p != _protobuf_google_dir),
+    ]
+
+from google.protobuf import text_format  # noqa: E402
+from google.protobuf.descriptor import FieldDescriptor  # noqa: E402
+from google.protobuf.message import Message  # noqa: E402
 
 if TYPE_CHECKING:
   import traffic_annotation_pb2
@@ -57,24 +90,37 @@ def import_compiled_proto(build_path) -> Any:
   except ImportError as e:
     logger.critical(
       "Failed to import the compiled traffic annotation proto. Make sure "
-      "you're on Linux or Windows and Chrome is built in '{}' before "
+      "you're on Linux, Windows or Mac and Chrome is built in '{}' before "
       "running this script.".format(build_path)
     )
     raise
+
+
+# Values of the `target_os` GN arg that each host platform can cross-compile
+# to. iOS is listed even though the auditor doesn't support it, so that an iOS
+# build directory is rejected instead of being audited as a Mac one.
+CROSS_COMPILED_TARGET_OS: Dict[str, List[str]] = {
+  "linux": ["android", "chromeos", "win"],
+  "mac": ["ios"],
+}
 
 
 def get_current_platform(build_path: Optional[Path] = None) -> str:
   """Return the target platform of |build_path| based on heuristics."""
   # Use host platform as the source of truth (in most cases).
   current_platform: str = platform.system().lower()
+  if current_platform == "darwin":
+    current_platform = "mac"
 
-  if current_platform == "linux" and build_path is not None:
-    # Other OS builds can be cross-compiled from Linux. Look for a
+  target_os_values = CROSS_COMPILED_TARGET_OS.get(current_platform)
+  if target_os_values and build_path is not None:
+    # Other OS builds can be cross-compiled from this host. Look for a
     # target_os="foo" line in args.gn.
     try:
       gn_args = (build_path / "args.gn").read_text(encoding="utf-8")
       pattern = re.compile(
-        r"^\s*target_os\s*=\s*\"(android|chromeos|win)\"\s*$", re.MULTILINE
+        r"^\s*target_os\s*=\s*\"({})\"\s*$".format("|".join(target_os_values)),
+        re.MULTILINE,
       )
       match = pattern.search(gn_args)
       if match:
@@ -85,7 +131,7 @@ def get_current_platform(build_path: Optional[Path] = None) -> str:
     except (ValueError, OSError) as e:
       logger.info(e)
       # Maybe the file's absent, or it can't be decoded as UTF-8, or something.
-      # It's probably not Android/ChromeOS in that case.
+      # It's probably not cross-compiled in that case.
       pass
 
   return current_platform
@@ -155,13 +201,18 @@ def fill_proto_with_bogus(
       )
 
     field = descriptor.fields_by_number[field_number]
-    repeated = (field.is_repeated if hasattr(field, "is_repeated") else
-                (field.label == FieldDescriptor.LABEL_REPEATED))
+    repeated = (
+      field.is_repeated
+      if hasattr(field, "is_repeated")
+      else (field.label == FieldDescriptor.LABEL_REPEATED)
+    )
 
     if field.type == FieldDescriptor.TYPE_STRING and not repeated:
       setattr(proto, field.name, "[Archived]")
     elif field.type == FieldDescriptor.TYPE_STRING and repeated:
       getattr(proto, field.name).append("[Archived]")
+    elif field.type == FieldDescriptor.TYPE_BOOL and not repeated:
+      setattr(proto, field.name, True)
     elif field.type == FieldDescriptor.TYPE_ENUM and not repeated:
       # Assume the 2nd value in the enum is reasonable, since the 1st is
       # UNSPECIFIED.
@@ -223,8 +274,10 @@ def policy_to_text(chrome_policy: Iterable[Message]) -> str:
           continue
         writer = text_format.TextWriter(as_utf8=True)
         subfield_repeated = (
-            subfield.is_repeated if hasattr(subfield, "is_repeated") else
-            (subfield.label == FieldDescriptor.LABEL_REPEATED))
+          subfield.is_repeated
+          if hasattr(subfield, "is_repeated")
+          else (subfield.label == FieldDescriptor.LABEL_REPEATED)
+        )
         if subfield_repeated:
           # text_format.PrintField needs repeated fields passed in
           # one-at-a-time.

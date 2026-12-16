@@ -74,7 +74,16 @@ class WebUILocationBar : public LocationBar,
   void OnThemeChanged();
   base::expected<std::monostate, mojo_base::mojom::ErrorPtr> OnOmniboxAction(
       toolbar_ui_api::mojom::OmniboxActionPtr action);
-  void SetFocusWithin(bool focused);
+  // Updates whether a descendant of `<location-bar>` has DOM focus in the
+  // WebUI and recomputes effective `focus_within_` using Views focus.
+  void SetDomFocusWithin(bool focused);
+
+  // Synchronously restores `focus_within_` when the toolbar WebView regains
+  // Views focus via focus restore or a direct focus change (such as
+  // `ChromeWebContentsViewFocusHelper::RestoreFocus()` on a tab switch) while
+  // `dom_focus_within_` is true. Skips mouse clicks, tab traversal, active
+  // menus, and full-popup mode so the renderer reports post-interaction focus.
+  void RestoreFocusWithinIfDomFocused();
   void OnToolbarFocused();
   void OnBlur();
 
@@ -98,6 +107,7 @@ class WebUILocationBar : public LocationBar,
   OmniboxController* GetOmniboxController() override;
   bool ShouldCloseOmniboxPopup(ui::MouseEvent* event) override;
   ChipController* GetChipController() override;
+  bool IsPermissionPromptChipVisible() const override;
   PermissionDashboardController* GetPermissionDashboardController() override;
   content::WebContents* GetWebContents() override;
   void SetPermissionPromptShowing(bool showing) override;
@@ -153,6 +163,22 @@ class WebUILocationBar : public LocationBar,
       toolbar_ui_api::mojom::LhsChipIdentifier identifier);
   void OnLhsChipDrag(toolbar_ui_api::mojom::LhsChipIdentifier identifier,
                      ui::mojom::DragEventSource source);
+  void OnLhsChipFocusChanged(
+      toolbar_ui_api::mojom::LhsChipIdentifier identifier,
+      bool focused);
+
+  // Pane traversal (F6) treats the permission chips as a pane right before the
+  // toolbar, like `PermissionDashboardView` with the Views location bar. The
+  // chips aren't Views, so `BrowserView::GetAccessiblePanes()` can't list them.
+  //
+  // Returns whether a permission chip has focus.
+  bool IsPermissionChipFocused() const;
+  // Moves focus to a visible permission chip, preferring the request chip like
+  // `PermissionDashboardView::RequestFocus()`. Like
+  // `views::WidgetDelegate::TryFocusPane()`, returns whether focus moved there,
+  // which it doesn't if no chip is visible or the toolbar can't take focus,
+  // e.g. in fullscreen.
+  bool FocusPermissionChip();
 
   WebUIContentSettingImageControl& content_setting_image_control() {
     return content_setting_image_control_;
@@ -182,6 +208,11 @@ class WebUILocationBar : public LocationBar,
   void SetRestoreFocusOnWindowReactivation(bool restore) override;
 
   void SetSuppressionThresholdForTesting(base::TimeDelta threshold);
+  // Directly sets `focus_within_` and notifies observers for tests.
+  void SetFocusWithinForTesting(bool focused) { SetFocusWithin(focused); }
+  // Returns whether the renderer last reported DOM focus inside the location
+  // bar.
+  bool IsDomFocusWithinForTesting() const { return dom_focus_within_; }
 
   // Returns the presenter that shows the omnibox popup's WebUI in a widget, or
   // null before the popup view is created.
@@ -199,6 +230,7 @@ class WebUILocationBar : public LocationBar,
   void OnMiddleClickPaste(base::TimeTicks event_timestamp, std::u16string text);
 
   friend class WebUILocationBarTest;
+  friend class WebUILocationBarViewsFocusTest;
   friend class WebUIPermissionChipTest;
 
   // Determines whether the location icon should be overridden while a chip is
@@ -251,6 +283,11 @@ class WebUILocationBar : public LocationBar,
       bool was_focused);
 
   views::FocusManager* GetFocusManager();
+  void UpdateFocusWithin();
+  void SetFocusWithin(bool focused);
+
+  // Returns whether a permission chip is visible, and so can take focus.
+  bool HasFocusablePermissionChip() const;
 
   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
   raw_ptr<LocationBarView::Delegate> delegate_ = nullptr;
@@ -290,9 +327,15 @@ class WebUILocationBar : public LocationBar,
 
   bool is_initialized_ = false;
 
-  // Keeps track of whether any of our descendant elements has focus.
-  // Updated by SetFocusWithin, which is ultimately called via mojo from
-  // the HTML side.
+  // Whether a descendant of the WebUI `<location-bar>` element currently has
+  // DOM focus, as last reported via Mojo. Combined with Views focus on the
+  // toolbar WebView in `UpdateFocusWithin()` and
+  // `RestoreFocusWithinIfDomFocused()`.
+  bool dom_focus_within_ = false;
+
+  // Keeps track of whether any of our descendant elements effectively has focus
+  // (`dom_focus_within_` AND Views focus on the toolbar WebView, plus
+  // synchronous focus requests in `PropagateFocusRequest()`).
   bool focus_within_ = false;
 
   bool restore_focus_on_window_reactivation_ = false;

@@ -155,14 +155,14 @@ BASE_FEATURE_PARAM(int,
                    "string_version",
                    1);
 
-BASE_FEATURE(kMemorySaverMemoryCoordinatorPolicy,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 #if BUILDFLAG(IS_CHROMEOS)
 BASE_FEATURE(kUnthrottledTabProcessReporting, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #endif
+
+BASE_FEATURE(kMemorySaverMemoryCoordinatorPolicy,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kLevelDBSiteDataStoreBestEffort,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -198,12 +198,21 @@ const base::FeatureParam<bool> kRendererHighInitialPriority{
 #endif
 };
 
+BASE_FEATURE(kAudibleFrameUserVisiblePriority,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kSubframeNotVisibleIfParentNotVisible,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPMLoadingPageVoter, base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kPMLoadingPageVoterV2, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kPMLoadingPageVoterV2,
+#if BUILDFLAG(IS_ANDROID)
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 BASE_FEATURE(kUrgentPageDiscarding, base::FEATURE_ENABLED_BY_DEFAULT);
 

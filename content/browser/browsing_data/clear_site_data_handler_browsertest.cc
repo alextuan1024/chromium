@@ -18,10 +18,13 @@
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
+#include "base/task/bind_post_task.h"
 #include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/thread_annotations.h"
 #include "base/types/optional_ref.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "content/browser/browsing_data/browsing_data_browsertest_utils.h"
 #include "content/browser/browsing_data/browsing_data_filter_builder_impl.h"
@@ -110,8 +113,33 @@ void AddWillProcessResponseThrottle(
   registry.AddThrottle(std::move(throttle));
 }
 
-// For use with TestBrowsingDataRemoverDelegate::ExpectClearSiteDataCall.
-enum class SetStorageKey { kYes, kNo };
+// An `HttpResponse` that withholds sending the response until the closure
+// passed to `on_request_received` is invoked.
+class DeferredBasicHttpResponse : public net::test_server::BasicHttpResponse {
+ public:
+  explicit DeferredBasicHttpResponse(
+      base::OnceCallback<void(base::OnceClosure)> on_request_received)
+      : on_request_received_(std::move(on_request_received)) {}
+
+  void SendResponse(
+      base::WeakPtr<net::test_server::HttpResponseDelegate> delegate) override {
+    base::OnceClosure send_now = base::BindPostTaskToCurrentDefault(
+        base::BindOnce(&DeferredBasicHttpResponse::SendResponseNow,
+                       weak_factory_.GetWeakPtr(), std::move(delegate)));
+    std::move(on_request_received_).Run(std::move(send_now));
+  }
+
+ private:
+  void SendResponseNow(
+      base::WeakPtr<net::test_server::HttpResponseDelegate> delegate) {
+    if (delegate) {
+      net::test_server::BasicHttpResponse::SendResponse(std::move(delegate));
+    }
+  }
+
+  base::OnceCallback<void(base::OnceClosure)> on_request_received_;
+  base::WeakPtrFactory<DeferredBasicHttpResponse> weak_factory_{this};
+};
 
 // A helper class to observe BrowsingDataRemover deletion tasks coming from
 // ClearSiteData.
@@ -121,8 +149,7 @@ class TestBrowsingDataRemoverDelegate : public MockBrowsingDataRemoverDelegate {
   // Sets a test expectation that a Clear-Site-Data header call from |origin|
   // (under |top_level_site|) instructing to delete |cookies|, |storage|, and
   // |cache|, will schedule the corresponding BrowsingDataRemover deletion
-  // tasks. If |set_storage_key|=kYes (the default) then a storage key will be
-  // set on the filter builder.
+  // tasks.
   //
   // When `override_partition_key_cross_site` is true, it indicates that the
   // expected value of the ancestor chain bit does not align with boolean value
@@ -138,8 +165,7 @@ class TestBrowsingDataRemoverDelegate : public MockBrowsingDataRemoverDelegate {
       bool cookies,
       bool storage,
       bool cache,
-      bool override_partition_key_cross_site = false,
-      SetStorageKey set_storage_key = SetStorageKey::kYes) {
+      bool override_partition_key_cross_site = false) {
     const uint64_t kOriginTypeMask =
         BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB |
         BrowsingDataRemover::ORIGIN_TYPE_PROTECTED_WEB;
@@ -176,7 +202,8 @@ class TestBrowsingDataRemoverDelegate : public MockBrowsingDataRemoverDelegate {
                              DATA_TYPE_DECLARATIVE_PERFORMANCE_OBSERVER
                    : 0) |
           (cache ? BrowsingDataRemover::DATA_TYPE_CACHE |
-                       BrowsingDataRemover::DATA_TYPE_LOGICAL_CLEAR
+                       BrowsingDataRemover::DATA_TYPE_LOGICAL_CLEAR |
+                       BrowsingDataRemover::DATA_TYPE_AVOID_CLOSING_CONNECTIONS
                  : 0);
       data_type_mask &=
           ~BrowsingDataRemover::DATA_TYPE_PRIVACY_SANDBOX_INTERNAL;
@@ -187,13 +214,11 @@ class TestBrowsingDataRemoverDelegate : public MockBrowsingDataRemoverDelegate {
           BrowsingDataFilterBuilder::Mode::kDelete);
       filter_builder.AddOrigin(origin);
       filter_builder.SetStoragePartitionConfig(storage_partition_config);
-      if (set_storage_key == SetStorageKey::kYes) {
-        filter_builder.SetStorageKey(blink::StorageKey::Create(
-            origin, top_level_site,
-            partition_key_cross_site
-                ? blink::mojom::AncestorChainBit::kCrossSite
-                : blink::mojom::AncestorChainBit::kSameSite));
-      }
+      filter_builder.SetStorageKey(blink::StorageKey::Create(
+          origin, top_level_site,
+          partition_key_cross_site
+              ? blink::mojom::AncestorChainBit::kCrossSite
+              : blink::mojom::AncestorChainBit::kSameSite));
 
       ExpectCall(base::Time(), base::Time::Max(), data_type_mask,
                  kOriginTypeMask, &filter_builder);
@@ -345,6 +370,15 @@ class ClearSiteDataHandlerBrowserTest : public ContentBrowserTest {
     return EvalJs(shell()->web_contents(), script).ExtractBool();
   }
 
+  // Holds back the response to the next request whose URL has a "defer" query
+  // parameter and passes a closure to `callback` that sends the response when
+  // run.
+  void DeferNextResponse(base::OnceCallback<void(base::OnceClosure)> callback) {
+    base::AutoLock lock(deferred_response_lock_);
+    defer_next_response_callback_ =
+        base::BindPostTaskToCurrentDefault(std::move(callback));
+  }
+
  private:
   // Handles all requests.
   //
@@ -353,6 +387,8 @@ class ClearSiteDataHandlerBrowserTest : public ContentBrowserTest {
   // <key>="redirect"     responds with a redirect to the url <value>
   // <key>="html"         responds with a text/html content <value>
   // <key>="file"         responds with the content of file <value>
+  // <key>="defer"        holds back the response if `DeferNextResponse()` was
+  //                      called before
   //
   // Example: "https://localhost/?header={}&redirect=example.com" will respond
   // with headers
@@ -371,8 +407,18 @@ class ClearSiteDataHandlerBrowserTest : public ContentBrowserTest {
   // and content from the file content/test/data/file.html
   std::unique_ptr<net::test_server::HttpResponse> HandleRequest(
       const net::test_server::HttpRequest& request) {
-    std::unique_ptr<net::test_server::BasicHttpResponse> response(
-        new net::test_server::BasicHttpResponse());
+    std::unique_ptr<net::test_server::BasicHttpResponse> response;
+    if (std::string defer;
+        net::GetValueForKeyInQuery(request.GetURL(), "defer", &defer)) {
+      base::AutoLock lock(deferred_response_lock_);
+      if (defer_next_response_callback_) {
+        response = std::make_unique<DeferredBasicHttpResponse>(
+            std::move(defer_next_response_callback_));
+      }
+    }
+    if (!response) {
+      response = std::make_unique<net::test_server::BasicHttpResponse>();
+    }
 
     {
       base::AutoLock lock(clear_site_data_header_lock_);
@@ -405,6 +451,11 @@ class ClearSiteDataHandlerBrowserTest : public ContentBrowserTest {
                                    "access-control-allow-origin", &value)) {
       response->AddCustomHeader("Access-Control-Allow-Origin", value);
       response->AddCustomHeader("Access-Control-Allow-Credentials", "true");
+    }
+
+    if (net::GetValueForKeyInQuery(request.GetURL(),
+                                   "cross-origin-resource-policy", &value)) {
+      response->AddCustomHeader("Cross-Origin-Resource-Policy", value);
     }
 
     browsing_data_browsertest_utils::SetResponseContent(request.GetURL(),
@@ -441,6 +492,10 @@ class ClearSiteDataHandlerBrowserTest : public ContentBrowserTest {
   // If this is set, |HandleRequest| will always respond with Clear-Site-Data.
   base::Lock clear_site_data_header_lock_;
   std::string clear_site_data_header_ GUARDED_BY(clear_site_data_header_lock_);
+
+  base::Lock deferred_response_lock_;
+  base::OnceCallback<void(base::OnceClosure)> defer_next_response_callback_
+      GUARDED_BY(deferred_response_lock_);
 
   std::unique_ptr<net::EmbeddedTestServer> https_server_;
   TestBrowsingDataRemoverDelegate embedder_delegate_;
@@ -845,6 +900,269 @@ IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
   // console message sent to it would have been received by now.
   EXPECT_TRUE(ExecJs(shell(), "true"));
   EXPECT_TRUE(console_observer.messages().empty());
+}
+
+// Tests that Clear-Site-Data console messages for cross-origin subresource
+// requests and redirects are not delivered to a requesting document with a
+// different origin (crbug.com/593873627).
+IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
+                       ConsoleMessagesNotLoggedForCrossOriginSubresource) {
+  // 1. Cross-origin HTTPS subresources and redirects across kInfo, kError
+  // (credentials: 'omit'), kWarning (unrecognized type), and CORP: same-origin.
+  {
+    GURL main_url = https_server()->GetURL("origin1.com", "/");
+    ASSERT_TRUE(NavigateToURL(shell(), main_url));
+    RenderFrameHost* main_rfh = shell()->web_contents()->GetPrimaryMainFrame();
+
+    GURL secret_info = https_server()->GetURL("origin2.com", "/secret_info");
+    AddQuery(&secret_info, "token", "info_secret");
+    AddQuery(&secret_info, "cross-origin-resource-policy", "same-origin");
+    AddQuery(&secret_info, "header", "\"cache\"");
+    GURL redir_info = https_server()->GetURL("origin1.com", "/redir_info");
+    AddQuery(&redir_info, "redirect", secret_info.spec());
+
+    GURL secret_omit = https_server()->GetURL("origin2.com", "/secret_omit");
+    AddQuery(&secret_omit, "token", "omit_secret");
+    AddQuery(&secret_omit, "cross-origin-resource-policy", "same-origin");
+    AddQuery(&secret_omit, "header", "\"cache\"");
+    GURL redir_omit = https_server()->GetURL("origin1.com", "/redir_omit");
+    AddQuery(&redir_omit, "redirect", secret_omit.spec());
+
+    GURL cross_origin_warning =
+        https_server()->GetURL("origin2.com", "/invalid");
+    AddQuery(&cross_origin_warning, "token", "warn_secret");
+    AddQuery(&cross_origin_warning, "header", "\"unknown\"");
+
+    GURL chain_end = https_server()->GetURL("origin2.com", "/chain_end");
+    AddQuery(&chain_end, "token", "chain_secret");
+    AddQuery(&chain_end, "header", "\"cache\"");
+    GURL chain_start = https_server()->GetURL("origin1.com", "/chain_start");
+    AddQuery(&chain_start, "header", "\"cache\"");
+    AddQuery(&chain_start, "redirect", chain_end.spec());
+
+    GURL same_origin_url =
+        https_server()->GetURL("origin1.com", "/same_origin");
+    AddQuery(&same_origin_url, "header", "\"cache\"");
+
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(secret_info),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(chain_start),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(chain_end),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(same_origin_url),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+
+    WebContentsConsoleObserver all_csd_observer(shell()->web_contents());
+    all_csd_observer.SetPattern("Clear-Site-Data header on *");
+    WebContentsConsoleObserver same_origin_observer(shell()->web_contents());
+    same_origin_observer.SetPattern("Clear-Site-Data header on '" +
+                                    same_origin_url.spec() + "'*");
+
+    ASSERT_TRUE(
+        ExecJs(main_rfh, JsReplace(
+                             R"(
+              (async () => {
+                const requests = [
+                  [$1, {mode: 'no-cors', credentials: 'include'}],
+                  [$2, {mode: 'no-cors', credentials: 'omit'}],
+                  [$3, {mode: 'no-cors', credentials: 'include'}],
+                  [$4, {mode: 'no-cors', credentials: 'include'}],
+                  [$5, {mode: 'no-cors', credentials: 'include'}],
+                ];
+                for (const [url, options] of requests) {
+                  try {
+                    await fetch(url, options);
+                  } catch (e) {}
+                }
+              })();
+            )",
+                             redir_info, redir_omit, cross_origin_warning,
+                             chain_start, same_origin_url)));
+
+    ASSERT_TRUE(same_origin_observer.Wait());
+    delegate()->VerifyAndClearExpectations();
+
+    ASSERT_EQ(2u, all_csd_observer.messages().size());
+    EXPECT_EQ(main_rfh, all_csd_observer.messages()[0].source_frame);
+    EXPECT_EQ(main_rfh, all_csd_observer.messages()[1].source_frame);
+    EXPECT_EQ("Clear-Site-Data header on '" + chain_start.spec() +
+                  "': Cleared data types: \"cache\".",
+              all_csd_observer.GetMessageAt(0));
+    EXPECT_EQ("Clear-Site-Data header on '" + same_origin_url.spec() +
+                  "': Cleared data types: \"cache\".",
+              all_csd_observer.GetMessageAt(1));
+  }
+
+  // 2. Same-site cross-origin HTTPS subresources (a.origin1.com ->
+  // b.origin1.com).
+  {
+    GURL main_url = https_server()->GetURL("a.origin1.com", "/");
+    ASSERT_TRUE(NavigateToURL(shell(), main_url));
+    RenderFrameHost* main_rfh = shell()->web_contents()->GetPrimaryMainFrame();
+
+    GURL cross_origin_same_site_url =
+        https_server()->GetURL("b.origin1.com", "/resource");
+    AddQuery(&cross_origin_same_site_url, "header", "\"cache\"");
+    GURL same_origin_url = https_server()->GetURL("a.origin1.com", "/resource");
+    AddQuery(&same_origin_url, "header", "\"cache\"");
+
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(),
+        url::Origin::Create(cross_origin_same_site_url),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(same_origin_url),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+
+    WebContentsConsoleObserver all_csd_observer(shell()->web_contents());
+    all_csd_observer.SetPattern("Clear-Site-Data header on *");
+    WebContentsConsoleObserver same_origin_observer(shell()->web_contents());
+    same_origin_observer.SetPattern("Clear-Site-Data header on '" +
+                                    same_origin_url.spec() + "'*");
+
+    ASSERT_TRUE(
+        ExecJs(main_rfh, JsReplace(
+                             R"(
+              (async () => {
+                for (const [url, options] of [
+                  [$1, {mode: 'no-cors', credentials: 'include'}],
+                  [$2, {credentials: 'include'}],
+                ]) {
+                  try {
+                    await fetch(url, options);
+                  } catch (e) {}
+                }
+              })();
+            )",
+                             cross_origin_same_site_url, same_origin_url)));
+
+    ASSERT_TRUE(same_origin_observer.Wait());
+    delegate()->VerifyAndClearExpectations();
+
+    ASSERT_EQ(1u, all_csd_observer.messages().size());
+    EXPECT_EQ(main_rfh, all_csd_observer.messages()[0].source_frame);
+    EXPECT_EQ("Clear-Site-Data header on '" + same_origin_url.spec() +
+                  "': Cleared data types: \"cache\".",
+              all_csd_observer.GetMessageAt(0));
+  }
+
+  // 3. Cross-site HTTP loopback origins (localhost -> 127.0.0.1) and insecure
+  // cross-origin HTTP response (origin2.com, kError path).
+  {
+    GURL main_url = embedded_test_server()->GetURL("localhost", "/");
+    ASSERT_TRUE(NavigateToURL(shell(), main_url));
+    RenderFrameHost* main_rfh = shell()->web_contents()->GetPrimaryMainFrame();
+
+    GURL cross_site_dest =
+        embedded_test_server()->GetURL("127.0.0.1", "/destination");
+    AddQuery(&cross_site_dest, "token", "loopback_secret");
+    AddQuery(&cross_site_dest, "cross-origin-resource-policy", "same-origin");
+    AddQuery(&cross_site_dest, "header", "\"cache\"");
+    GURL cross_site_redirect =
+        embedded_test_server()->GetURL("127.0.0.1", "/redirect");
+    AddQuery(&cross_site_redirect, "redirect", cross_site_dest.spec());
+
+    GURL insecure_cross_origin_url =
+        embedded_test_server()->GetURL("origin2.com", "/insecure");
+    AddQuery(&insecure_cross_origin_url, "token", "insecure_secret");
+    AddQuery(&insecure_cross_origin_url, "header", "\"cache\"");
+
+    GURL same_origin_url =
+        embedded_test_server()->GetURL("localhost", "/same_origin");
+    AddQuery(&same_origin_url, "header", "\"cache\"");
+
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(cross_site_dest),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(same_origin_url),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/false,
+        /*cache=*/true);
+
+    WebContentsConsoleObserver all_csd_observer(shell()->web_contents());
+    all_csd_observer.SetPattern("Clear-Site-Data header on *");
+    WebContentsConsoleObserver same_origin_observer(shell()->web_contents());
+    same_origin_observer.SetPattern("Clear-Site-Data header on '" +
+                                    same_origin_url.spec() + "'*");
+
+    ASSERT_TRUE(ExecJs(
+        main_rfh,
+        JsReplace(
+            R"(
+              (async () => {
+                for (const [url, options] of [
+                  [$1, {mode: 'no-cors', credentials: 'include'}],
+                  [$2, {mode: 'no-cors', credentials: 'include'}],
+                  [$3, {credentials: 'include'}],
+                ]) {
+                  try {
+                    await fetch(url, options);
+                  } catch (e) {}
+                }
+              })();
+            )",
+            cross_site_redirect, insecure_cross_origin_url, same_origin_url)));
+
+    ASSERT_TRUE(same_origin_observer.Wait());
+    delegate()->VerifyAndClearExpectations();
+
+    ASSERT_EQ(1u, all_csd_observer.messages().size());
+    EXPECT_EQ(main_rfh, all_csd_observer.messages()[0].source_frame);
+    EXPECT_EQ("Clear-Site-Data header on '" + same_origin_url.spec() +
+                  "': Cleared data types: \"cache\".",
+              all_csd_observer.GetMessageAt(0));
+  }
+
+  // 4. Sandboxed iframe with an opaque origin must not receive Clear-Site-Data
+  // console messages for a same-URL-origin subresource.
+  {
+    GURL sandboxed_url = https_server()->GetURL("origin1.com", "/sandboxed");
+    AddQuery(&sandboxed_url, "html", "<html><body></body></html>");
+    GURL main_url = https_server()->GetURL("origin1.com", "/");
+    AddQuery(&main_url, "html",
+             "<html><body><iframe sandbox=\"allow-scripts\" src=\"" +
+                 sandboxed_url.spec() + "\"></iframe></body></html>");
+    ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+    RenderFrameHost* main_rfh = shell()->web_contents()->GetPrimaryMainFrame();
+    RenderFrameHost* sandboxed_rfh = ChildFrameAt(main_rfh, 0);
+    ASSERT_TRUE(sandboxed_rfh);
+    ASSERT_TRUE(sandboxed_rfh->GetLastCommittedOrigin().opaque());
+
+    GURL secret_url = https_server()->GetURL("origin1.com", "/secret");
+    AddQuery(&secret_url, "token", "sandbox_secret");
+    AddQuery(&secret_url, "header", "\"cache\"");
+
+    WebContentsConsoleObserver all_csd_observer(shell()->web_contents());
+    all_csd_observer.SetPattern("Clear-Site-Data header on *");
+
+    ASSERT_TRUE(ExecJs(sandboxed_rfh, JsReplace(
+                                          R"(
+              (async () => {
+                try {
+                  await fetch($1, {mode: 'no-cors', credentials: 'omit'});
+                } catch (e) {}
+              })();
+            )",
+                                          secret_url)));
+
+    // Round-trip to the sandboxed frame's renderer to ensure any console
+    // message sent to it would have arrived by now.
+    EXPECT_TRUE(ExecJs(sandboxed_rfh, "true"));
+    EXPECT_TRUE(all_csd_observer.messages().empty());
+  }
 }
 
 // A ContentBrowserClient that records the documents that
@@ -1576,7 +1894,7 @@ IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
   EXPECT_TRUE(NavigateToURL(shell(), url));
   delegate()->ExpectClearSiteDataCall(
       storage_partition_config(), url::Origin::Create(url),
-      net::SchemefulSite(url), false, true, false, false, SetStorageKey::kNo);
+      net::SchemefulSite(url), false, true, false);
   SetClearSiteDataHeader("\"storage\"");
   EXPECT_FALSE(RunScriptAndGetBool("installServiceWorker()"));
   delegate()->VerifyAndClearExpectations();
@@ -1604,7 +1922,7 @@ IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
   // Update the service worker and send C-S-D during update.
   delegate()->ExpectClearSiteDataCall(
       storage_partition_config(), url::Origin::Create(url),
-      net::SchemefulSite(url), false, true, false, false, SetStorageKey::kNo);
+      net::SchemefulSite(url), false, true, false);
 
   base::RunLoop loop;
   auto* remover = browser_context()->GetBrowsingDataRemover();
@@ -1714,5 +2032,361 @@ IN_PROC_BROWSER_TEST_P(ClearSiteDataHandlerStorageBucketsBrowserTest,
   delegate()->VerifyAndClearExpectations();
 }
 
+// Verifies that when a keepalive fetch receives a `Clear-Site-Data` response
+// after the initiating frame has been destroyed, the deletion filter remains
+// scoped to the initiating frame's `blink::StorageKey` partition rather than
+// falling back to an unpartitioned deletion scope.
+IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
+                       KeepAliveFetchAfterFrameDestroyedScopesToPartition) {
+  StoragePartition* partition = storage_partition();
+  net::EmbeddedTestServer* server = https_server();
+
+  browsing_data_browsertest_utils::AddServiceWorker("origin2.com", partition,
+                                                    server);
+  ASSERT_EQ(
+      1u, browsing_data_browsertest_utils::GetServiceWorkers(partition).size());
+
+  GURL csd_url = server->GetURL("origin2.com", "/resource");
+  AddQuery(&csd_url, "header", "\"storage\"");
+  AddQuery(&csd_url, "defer", "1");
+
+  static constexpr struct {
+    const char* main_frame_host;
+    const char* subframe_host;
+    bool override_partition_key_cross_site;
+    size_t expected_remaining_workers;
+  } kTestCases[] = {
+      // Cross-site keepalive fetch from a same-site subframe (`origin1.com` in
+      // `origin1.com`) to `origin2.com`.
+      {"origin1.com", "origin1.com", false, 1u},
+      // Keepalive fetch from a cross-site subframe (`origin2.com` in
+      // `origin1.com`) to `origin2.com`.
+      {"origin1.com", "origin2.com", false, 1u},
+      // Keepalive fetch from a cross-site subframe (`origin1.com` in
+      // `origin2.com`) to `origin2.com`.
+      {"origin2.com", "origin1.com", true, 1u},
+      // First-party keepalive fetch (`origin2.com` in `origin2.com`) to
+      // `origin2.com` clears `origin2.com`'s first-party storage.
+      {"origin2.com", "origin2.com", false, 0u},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    GURL subframe_url = server->GetURL(test_case.subframe_host, "/resource");
+    GURL main_url = server->GetURL(test_case.main_frame_host, "/resource");
+    AddQuery(&main_url, "html",
+             "<html><body><iframe src=\"" + subframe_url.spec() +
+                 "\"></iframe></body></html>");
+    ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+    RenderFrameHost* main_rfh = shell()->web_contents()->GetPrimaryMainFrame();
+    RenderFrameHostWrapper subframe_rfh(ChildFrameAt(main_rfh, 0));
+    ASSERT_TRUE(subframe_rfh);
+
+    base::test::TestFuture<base::OnceClosure> deferred_response;
+    DeferNextResponse(deferred_response.GetCallback());
+    ASSERT_TRUE(ExecJs(
+        subframe_rfh.get(),
+        JsReplace("void fetch($1, {keepalive: true, credentials: 'include', "
+                  "mode: 'no-cors'}).catch(() => {});",
+                  csd_url)));
+    base::OnceClosure send_response = deferred_response.Take();
+
+    ASSERT_TRUE(ExecJs(main_rfh, "document.querySelector('iframe').remove();"));
+    ASSERT_TRUE(subframe_rfh.WaitUntilRenderFrameDeleted());
+    ASSERT_TRUE(subframe_rfh.IsDestroyed());
+
+    delegate()->ExpectClearSiteDataCall(
+        storage_partition_config(), url::Origin::Create(csd_url),
+        net::SchemefulSite(main_url), /*cookies=*/false, /*storage=*/true,
+        /*cache=*/false, test_case.override_partition_key_cross_site);
+
+    base::RunLoop loop;
+    browser_context()
+        ->GetBrowsingDataRemover()
+        ->SetWouldCompleteCallbackForTesting(
+            base::BindLambdaForTesting([&](base::OnceClosure callback) {
+              std::move(callback).Run();
+              loop.Quit();
+            }));
+    std::move(send_response).Run();
+    loop.Run();
+    browser_context()
+        ->GetBrowsingDataRemover()
+        ->SetWouldCompleteCallbackForTesting(base::NullCallback());
+    delegate()->VerifyAndClearExpectations();
+
+    EXPECT_EQ(
+        test_case.expected_remaining_workers,
+        browsing_data_browsertest_utils::GetServiceWorkers(partition).size());
+  }
+}
+
+// Verifies that when a cross-site subframe fetches a resource of the top-level
+// site, a `Clear-Site-Data` response is scoped to the subframe's third-party
+// partition and doesn't clear the top-level site's first-party storage.
+IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
+                       CrossSiteSubframeFetchOfTopLevelSiteScopesToPartition) {
+  StoragePartition* partition = storage_partition();
+  net::EmbeddedTestServer* server = https_server();
+
+  browsing_data_browsertest_utils::AddServiceWorker("origin2.com", partition,
+                                                    server);
+  ASSERT_EQ(
+      1u, browsing_data_browsertest_utils::GetServiceWorkers(partition).size());
+
+  GURL csd_url = server->GetURL("origin2.com", "/resource");
+  AddQuery(&csd_url, "header", "\"storage\"");
+
+  GURL subframe_url = server->GetURL("origin1.com", "/");
+  GURL main_url = server->GetURL("origin2.com", "/resource");
+  AddQuery(&main_url, "html",
+           "<html><body><iframe src=\"" + subframe_url.spec() +
+               "\"></iframe></body></html>");
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+  RenderFrameHost* subframe_rfh =
+      ChildFrameAt(shell()->web_contents()->GetPrimaryMainFrame(), 0);
+  ASSERT_TRUE(subframe_rfh);
+
+  delegate()->ExpectClearSiteDataCall(
+      storage_partition_config(), url::Origin::Create(csd_url),
+      net::SchemefulSite(main_url),
+      /*cookies=*/false, /*storage=*/true, /*cache=*/false,
+      /*override_partition_key_cross_site=*/true);
+
+  ASSERT_TRUE(
+      ExecJs(subframe_rfh,
+             JsReplace("fetch($1, {credentials: 'include', mode: 'no-cors'})",
+                       csd_url)));
+  delegate()->VerifyAndClearExpectations();
+
+  EXPECT_EQ(
+      1u, browsing_data_browsertest_utils::GetServiceWorkers(partition).size());
+}
+
+// Verifies that when a cross-site keepalive fetch redirects to an origin
+// serving `Clear-Site-Data: "storage"` after the initiating document and frame
+// have unloaded, deletion remains scoped to the initiator's third-party
+// partition rather than clearing the target origin's first-party localStorage
+// or IndexedDB.
+IN_PROC_BROWSER_TEST_F(
+    ClearSiteDataHandlerBrowserTest,
+    KeepAliveCrossSiteFetchAfterUnloadScopesToInitiatorPartition) {
+  const GURL origin1_url = https_server()->GetURL("origin1.com", "/");
+  const GURL origin2_url = https_server()->GetURL("origin2.com", "/");
+
+  // 1. Populate first-party localStorage and IndexedDB on origin2.com.
+  ASSERT_TRUE(NavigateToURL(shell(), origin2_url));
+  ASSERT_TRUE(
+      ExecJs(shell()->web_contents(),
+             "localStorage.setItem('sample_key', 'first_party_data');"));
+  ASSERT_EQ(true, EvalJs(shell()->web_contents(), R"(
+    new Promise((resolve, reject) => {
+      const openReq = indexedDB.open('sample_db', 1);
+      openReq.onupgradeneeded = () => {
+        openReq.result.createObjectStore('notes');
+      };
+      openReq.onerror = () => reject(openReq.error);
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        const tx = db.transaction('notes', 'readwrite');
+        tx.objectStore('notes').put('first_party_note', 'n1');
+        tx.oncomplete = () => { db.close(); resolve(true); };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  )"));
+
+  // 2. Populate third-party localStorage for origin2.com partitioned under
+  // origin1.com.
+  GURL origin1_with_iframe = origin1_url;
+  AddQuery(&origin1_with_iframe, "html",
+           "<html><body><iframe src=\"" + origin2_url.spec() +
+               "\"></iframe></body></html>");
+  ASSERT_TRUE(NavigateToURL(shell(), origin1_with_iframe));
+  RenderFrameHost* child_rfh =
+      ChildFrameAt(shell()->web_contents()->GetPrimaryMainFrame(), 0);
+  ASSERT_TRUE(child_rfh);
+  ASSERT_TRUE(ExecJs(
+      child_rfh, "localStorage.setItem('sample_key', 'partitioned_data');"));
+  EXPECT_EQ("partitioned_data",
+            EvalJs(child_rfh, "localStorage.getItem('sample_key');"));
+
+  ASSERT_TRUE(NavigateToURL(shell(), GURL(url::kAboutBlankURL)));
+
+  // 3. In a separate window on origin1.com, start a credentialed keepalive
+  // fetch, close the window, and wait for its RenderFrameHost to be destroyed
+  // before redirecting to origin2.com's Clear-Site-Data endpoint.
+  Shell* initiator_shell = CreateBrowser();
+  ASSERT_TRUE(NavigateToURL(initiator_shell, origin1_url));
+  RenderFrameDeletedObserver rfh_deleted_observer(
+      initiator_shell->web_contents()->GetPrimaryMainFrame());
+
+  GURL csd_target_url =
+      https_server()->GetURL("origin2.com", "/clear-site-data");
+  AddQuery(&csd_target_url, "header", "\"storage\"");
+
+  GURL delayed_url = https_server()->GetURL("origin1.com", "/resource");
+  AddQuery(&delayed_url, "defer", "1");
+  AddQuery(&delayed_url, "redirect", csd_target_url.spec());
+
+  base::test::TestFuture<base::OnceClosure> deferred_response;
+  DeferNextResponse(deferred_response.GetCallback());
+  ASSERT_TRUE(ExecJs(
+      initiator_shell->web_contents(),
+      JsReplace("void fetch($1, {mode: 'no-cors', credentials: 'include', "
+                "keepalive: true});",
+                delayed_url)));
+
+  base::OnceClosure send_response = deferred_response.Take();
+  initiator_shell->Close();
+  rfh_deleted_observer.WaitUntilDeleted();
+  ASSERT_TRUE(rfh_deleted_observer.deleted());
+
+  delegate()->ExpectClearSiteDataCall(
+      storage_partition_config(), url::Origin::Create(origin2_url),
+      net::SchemefulSite(origin1_url), /*cookies=*/false, /*storage=*/true,
+      /*cache=*/false);
+
+  base::test::TestFuture<base::OnceClosure> clear_complete;
+  browser_context()
+      ->GetBrowsingDataRemover()
+      ->SetWouldCompleteCallbackForTesting(
+          clear_complete.GetRepeatingCallback());
+  std::move(send_response).Run();
+  clear_complete.Take().Run();
+  browser_context()
+      ->GetBrowsingDataRemover()
+      ->SetWouldCompleteCallbackForTesting(base::NullCallback());
+  delegate()->VerifyAndClearExpectations();
+
+  // 4. Verify origin2.com's first-party localStorage and IndexedDB were
+  // preserved while its partition under origin1.com was cleared.
+  ASSERT_TRUE(NavigateToURL(shell(), origin2_url));
+  EXPECT_EQ("first_party_data", EvalJs(shell()->web_contents(),
+                                       "localStorage.getItem('sample_key');"));
+  EXPECT_EQ("first_party_note", EvalJs(shell()->web_contents(), R"(
+    new Promise((resolve, reject) => {
+      const openReq = indexedDB.open('sample_db', 1);
+      openReq.onupgradeneeded = () => {
+        openReq.result.createObjectStore('notes');
+      };
+      openReq.onerror = () => reject(openReq.error);
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        const tx = db.transaction('notes', 'readonly');
+        const getReq = tx.objectStore('notes').get('n1');
+        getReq.onsuccess = () => {
+          db.close();
+          resolve(getReq.result ?? '');
+        };
+        getReq.onerror = () => reject(tx.error);
+      };
+    });
+  )"));
+
+  ASSERT_TRUE(NavigateToURL(shell(), origin1_with_iframe));
+  child_rfh = ChildFrameAt(shell()->web_contents()->GetPrimaryMainFrame(), 0);
+  ASSERT_TRUE(child_rfh);
+  EXPECT_EQ(base::Value(),
+            EvalJs(child_rfh, "localStorage.getItem('sample_key');"));
+}
+
+// Verifies that when a cross-site page initiates a keepalive fetch and the same
+// tab navigates directly to the target origin before the response arrives
+// (leaving `current_frame_host()` on the target origin while the initiator may
+// remain in BackForwardCache), deletion remains scoped to the initiator's
+// partition.
+IN_PROC_BROWSER_TEST_F(
+    ClearSiteDataHandlerBrowserTest,
+    KeepAliveCrossSiteAfterSameTabNavigationToTargetPreservesFirstPartyStorage) {
+  const GURL origin1_url = https_server()->GetURL("origin1.com", "/");
+  const GURL origin2_url = https_server()->GetURL("origin2.com", "/");
+
+  ASSERT_TRUE(NavigateToURL(shell(), origin2_url));
+  ASSERT_TRUE(
+      ExecJs(shell()->web_contents(),
+             "localStorage.setItem('sample_key', 'first_party_data');"));
+
+  ASSERT_TRUE(NavigateToURL(shell(), origin1_url));
+
+  GURL csd_target_url =
+      https_server()->GetURL("origin2.com", "/clear-site-data");
+  AddQuery(&csd_target_url, "header", "\"storage\"");
+
+  GURL delayed_url = https_server()->GetURL("origin1.com", "/resource");
+  AddQuery(&delayed_url, "defer", "1");
+  AddQuery(&delayed_url, "redirect", csd_target_url.spec());
+
+  base::test::TestFuture<base::OnceClosure> deferred_response;
+  DeferNextResponse(deferred_response.GetCallback());
+  ASSERT_TRUE(ExecJs(shell()->web_contents(),
+                     JsReplace("void fetch($1, {mode: 'no-cors', credentials: "
+                               "'include', keepalive: true});",
+                               delayed_url)));
+  base::OnceClosure send_response = deferred_response.Take();
+
+  // Navigate the same tab directly to origin2.com before answering.
+  ASSERT_TRUE(NavigateToURL(shell(), origin2_url));
+
+  delegate()->ExpectClearSiteDataCall(
+      storage_partition_config(), url::Origin::Create(origin2_url),
+      net::SchemefulSite(origin1_url), /*cookies=*/false, /*storage=*/true,
+      /*cache=*/false);
+
+  base::test::TestFuture<base::OnceClosure> clear_complete;
+  browser_context()
+      ->GetBrowsingDataRemover()
+      ->SetWouldCompleteCallbackForTesting(
+          clear_complete.GetRepeatingCallback());
+  std::move(send_response).Run();
+  clear_complete.Take().Run();
+  browser_context()
+      ->GetBrowsingDataRemover()
+      ->SetWouldCompleteCallbackForTesting(base::NullCallback());
+  delegate()->VerifyAndClearExpectations();
+
+  ASSERT_TRUE(NavigateToURL(shell(), origin2_url));
+  EXPECT_EQ("first_party_data", EvalJs(shell()->web_contents(),
+                                       "localStorage.getItem('sample_key');"));
+}
+
+// Verifies that an opaque-origin `data:` dedicated worker created by a
+// first-party page scopes `Clear-Site-Data: "storage"` to its cross-site worker
+// StorageKey rather than clearing the creator page's first-party storage.
+IN_PROC_BROWSER_TEST_F(ClearSiteDataHandlerBrowserTest,
+                       DataUrlDedicatedWorkerFetchScopesToCrossSitePartition) {
+  GURL origin1_url = https_server()->GetURL("origin1.com", "/");
+  AddQuery(&origin1_url, "html", "<html><body></body></html>");
+  ASSERT_TRUE(NavigateToURL(shell(), origin1_url));
+  ASSERT_TRUE(
+      ExecJs(shell()->web_contents(),
+             "localStorage.setItem('sample_key', 'first_party_data');"));
+
+  GURL csd_url = https_server()->GetURL("origin1.com", "/clear-site-data");
+  AddQuery(&csd_url, "header", "\"storage\"");
+
+  delegate()->ExpectClearSiteDataCall(
+      storage_partition_config(), url::Origin::Create(origin1_url),
+      net::SchemefulSite(origin1_url), /*cookies=*/false, /*storage=*/true,
+      /*cache=*/false, /*override_partition_key_cross_site=*/true);
+
+  EXPECT_EQ("done", EvalJs(shell()->web_contents(), JsReplace(R"(
+    new Promise((resolve, reject) => {
+      const code = 'fetch(' + JSON.stringify($1) +
+          ', {mode: "no-cors", credentials: "include"})' +
+          '.finally(() => postMessage("done"));';
+      const worker =
+          new Worker('data:text/javascript,' + encodeURIComponent(code));
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = err => reject(err);
+    });
+  )",
+                                                              csd_url)));
+  delegate()->VerifyAndClearExpectations();
+
+  EXPECT_EQ("first_party_data", EvalJs(shell()->web_contents(),
+                                       "localStorage.getItem('sample_key');"));
+}
 
 }  // namespace content

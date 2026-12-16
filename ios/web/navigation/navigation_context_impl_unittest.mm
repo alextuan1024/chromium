@@ -5,6 +5,7 @@
 #import "ios/web/navigation/navigation_context_impl.h"
 
 #import "ios/web/navigation/navigation_item_impl.h"
+#import "ios/web/public/test/fakes/fake_navigation_context.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
 #import "net/http/http_response_headers.h"
 #import "testing/gtest/include/gtest/gtest.h"
@@ -52,6 +53,7 @@ TEST_F(NavigationContextImplTest, NavigationContext) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->GetResponseHeaders());
   EXPECT_TRUE(context->IsRendererInitiated());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
 }
 
 TEST_F(NavigationContextImplTest, NavigationId) {
@@ -72,6 +74,30 @@ TEST_F(NavigationContextImplTest, NavigationId) {
   ASSERT_NE(context1->GetNavigationId(), context2->GetNavigationId());
 }
 
+// Tests that `NavigationContextImpl` and `FakeNavigationContext` share a single
+// monotonic ID sequence so IDs never collide when both are used in a test.
+TEST_F(NavigationContextImplTest, NavigationIdUniqueAcrossImplAndFake) {
+  std::unique_ptr<NavigationContextImpl> impl1 =
+      NavigationContextImpl::CreateNavigationContext(
+          &web_state_, url_, /*has_user_gesture=*/true,
+          ui::PageTransition::PAGE_TRANSITION_TYPED,
+          /*is_renderer_initiated=*/false);
+  FakeNavigationContext fake1;
+  std::unique_ptr<NavigationContextImpl> impl2 =
+      NavigationContextImpl::CreateNavigationContext(
+          &web_state_, url_, /*has_user_gesture=*/true,
+          ui::PageTransition::PAGE_TRANSITION_TYPED,
+          /*is_renderer_initiated=*/false);
+  FakeNavigationContext fake2;
+
+  ASSERT_TRUE(impl1);
+  ASSERT_TRUE(impl2);
+  EXPECT_GT(impl1->GetNavigationId(), 0);
+  EXPECT_LT(impl1->GetNavigationId(), fake1.GetNavigationId());
+  EXPECT_LT(fake1.GetNavigationId(), impl2->GetNavigationId());
+  EXPECT_LT(impl2->GetNavigationId(), fake2.GetNavigationId());
+}
+
 // Tests NavigationContextImpl Setters.
 TEST_F(NavigationContextImplTest, Setters) {
   std::unique_ptr<NavigationContextImpl> context =
@@ -89,7 +115,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   ASSERT_FALSE(context->GetError());
   ASSERT_FALSE(context->IsRendererInitiated());
   ASSERT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -104,7 +130,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -118,7 +144,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -132,7 +158,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -146,7 +172,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -160,7 +186,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_FALSE(context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -175,7 +201,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_EQ(error, context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_NE(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -189,7 +215,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_EQ(error, context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_EQ(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeOther, context->GetWKNavigationType());
+  EXPECT_FALSE(context->GetNavigationType().has_value());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -203,7 +229,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_EQ(error, context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_EQ(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeBackForward, context->GetWKNavigationType());
+  EXPECT_EQ(NavigationType::kBackForward, context->GetNavigationType());
   EXPECT_FALSE(context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -217,7 +243,7 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_EQ(error, context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_EQ(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeBackForward, context->GetWKNavigationType());
+  EXPECT_EQ(NavigationType::kBackForward, context->GetNavigationType());
   EXPECT_NSEQ(@"test/mime", context->GetMimeType());
   EXPECT_FALSE(context->GetItem());
 
@@ -234,11 +260,56 @@ TEST_F(NavigationContextImplTest, Setters) {
   EXPECT_EQ(error, context->GetError());
   EXPECT_FALSE(context->IsRendererInitiated());
   EXPECT_EQ(response_headers_.get(), context->GetResponseHeaders());
-  EXPECT_EQ(WKNavigationTypeBackForward, context->GetWKNavigationType());
+  EXPECT_EQ(NavigationType::kBackForward, context->GetNavigationType());
   EXPECT_NSEQ(@"test/mime", context->GetMimeType());
   EXPECT_EQ(item_ptr, context->GetItem());
   item = context->ReleaseItem();
   EXPECT_EQ(item_ptr, item.get());
+}
+
+// Tests that `GetNavigationType()` maps each `WKNavigationType`.
+TEST_F(NavigationContextImplTest, GetNavigationType) {
+  std::unique_ptr<NavigationContextImpl> context =
+      NavigationContextImpl::CreateNavigationContext(
+          &web_state_, url_, /*has_user_gesture=*/true,
+          ui::PageTransition::PAGE_TRANSITION_LINK,
+          /*is_renderer_initiated=*/true);
+  ASSERT_TRUE(context);
+
+  context->SetWKNavigationType(WKNavigationTypeLinkActivated);
+  EXPECT_EQ(NavigationType::kLinkActivated, context->GetNavigationType());
+
+  context->SetWKNavigationType(WKNavigationTypeFormSubmitted);
+  EXPECT_EQ(NavigationType::kFormSubmitted, context->GetNavigationType());
+
+  context->SetWKNavigationType(WKNavigationTypeBackForward);
+  EXPECT_EQ(NavigationType::kBackForward, context->GetNavigationType());
+
+  context->SetWKNavigationType(WKNavigationTypeReload);
+  EXPECT_EQ(NavigationType::kReload, context->GetNavigationType());
+
+  context->SetWKNavigationType(WKNavigationTypeFormResubmitted);
+  EXPECT_EQ(NavigationType::kFormResubmitted, context->GetNavigationType());
+
+  context->SetWKNavigationType(WKNavigationTypeOther);
+  EXPECT_EQ(NavigationType::kOther, context->GetNavigationType());
+}
+
+// Tests that `GetNavigationType()` returns `std::nullopt` for a
+// `WKNavigationType` value that the SDK doesn't define, which a newer iOS
+// version may report.
+TEST_F(NavigationContextImplTest, GetNavigationTypeForUnknownWKNavigationType) {
+  std::unique_ptr<NavigationContextImpl> context =
+      NavigationContextImpl::CreateNavigationContext(
+          &web_state_, url_, /*has_user_gesture=*/true,
+          ui::PageTransition::PAGE_TRANSITION_LINK,
+          /*is_renderer_initiated=*/true);
+  ASSERT_TRUE(context);
+
+  const WKNavigationType unknown_wk_navigation_type =
+      static_cast<WKNavigationType>(100);
+  context->SetWKNavigationType(unknown_wk_navigation_type);
+  EXPECT_FALSE(context->GetNavigationType().has_value());
 }
 
 }  // namespace web

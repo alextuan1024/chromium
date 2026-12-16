@@ -121,6 +121,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -167,6 +168,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -219,6 +221,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -263,6 +266,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.CHROMEOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -307,6 +311,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -372,6 +377,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -411,6 +417,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -453,6 +460,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -531,6 +539,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -582,6 +591,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -641,6 +651,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = "ios",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -693,6 +704,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -739,6 +751,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -768,6 +781,46 @@ ci.builder(
 )
 
 fyi_mac_builder(
+    name = "mac-annotator-rel",
+    description_html = "Runs tests for the Network Traffic Annotation Auditor on Mac.",
+    builder_spec = builder_config.builder_spec(
+        gclient_config = builder_config.gclient_config(config = "chromium"),
+        chromium_config = builder_config.chromium_config(
+            config = "chromium",
+            apply_configs = ["mb"],
+            build_config = builder_config.build_config.RELEASE,
+            target_arch = builder_config.target_arch.ARM,
+            target_bits = 64,
+            target_platform = builder_config.target_platform.MAC,
+        ),
+        gn_check_generated = True,
+    ),
+    gn_args = gn_args.config(
+        configs = [
+            "release_builder",
+            "remoteexec",
+            "mac",
+            "arm64",
+        ],
+    ),
+    targets = targets.bundle(
+        targets = [
+            "test_traffic_annotation_auditor_script",
+        ],
+    ),
+    builderless = True,
+    cores = None,
+    cpu = cpu.ARM64,
+    console_view_entry = consoles.console_view_entry(
+        category = "network|traffic|annotations",
+        short_name = "mac",
+    ),
+    contact_team_email = "cbe-compliance@google.com",
+    notifies = ["annotator-rel"],
+    siso_remote_jobs = siso.remote_jobs.LOW_JOBS_FOR_CI,
+)
+
+fyi_mac_builder(
     name = "mac-perfetto-rel",
     description_html = "Builds and runs Perfetto tracing tests on Mac x64 release builds.",
     schedule = "triggered",
@@ -783,6 +836,7 @@ fyi_mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -829,6 +883,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -876,6 +931,7 @@ fyi_mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -936,6 +992,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -998,6 +1055,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1104,6 +1162,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1147,6 +1206,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1177,170 +1237,6 @@ ci.builder(
 )
 
 ci.builder(
-    name = "linux-arm64-rel-fyi",
-    description_html = "Linux ARM64 Release FYI builder.",
-    builder_spec = builder_config.builder_spec(
-        gclient_config = builder_config.gclient_config(
-            config = "chromium",
-            apply_configs = [
-                "arm64",
-            ],
-        ),
-        chromium_config = builder_config.chromium_config(
-            config = "chromium",
-            apply_configs = ["mb"],
-            build_config = builder_config.build_config.RELEASE,
-            target_arch = builder_config.target_arch.ARM,
-            target_bits = 64,
-            target_platform = builder_config.target_platform.LINUX,
-        ),
-    ),
-    gn_args = gn_args.config(
-        configs = [
-            "release_builder",
-            "remoteexec",
-            "minimal_symbols",
-            "linux",
-            "arm64",
-        ],
-    ),
-    targets = targets.bundle(
-        targets = [
-            "chromium_linux_gtests",
-        ],
-        mixins = [
-            "linux-jammy",
-            "arm64",
-            "gce",  # So as not to take up baremetal arm bots for VM testing.
-            # TODO(crbug.com/493903786): Can remove the increased expirations
-            # if/when the full resources are delivered.
-            "very_limited_capacity_bot",
-        ],
-        per_test_modifications = {
-            "browser_tests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel-fyi.browser_tests.filter",
-                ],
-            ),
-            "content_browsertests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel-fyi.content_browsertests.filter",
-                ],
-            ),
-            "interactive_ui_tests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel-fyi.interactive_ui_tests.filter",
-                ],
-                swarming = targets.swarming(
-                    shards = 5,
-                ),
-            ),
-            "sync_integration_tests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel-fyi.sync_integration_tests.filter",
-                ],
-            ),
-        },
-    ),
-    targets_settings = targets.settings(
-        browser_config = targets.browser_config.RELEASE,
-        os_type = targets.os_type.LINUX,
-    ),
-    os = os.LINUX_DEFAULT,
-    ssd = None,
-    console_view_entry = consoles.console_view_entry(
-        category = "linux|arm64",
-        short_name = "rel",
-    ),
-    contact_team_email = "chrome-linux-engprod@google.com",
-)
-
-ci.builder(
-    name = "linux-arm64-wayland-rel-fyi",
-    description_html = "Linux ARM64 Wayland Release FYI builder.",
-    builder_spec = builder_config.builder_spec(
-        gclient_config = builder_config.gclient_config(
-            config = "chromium",
-            apply_configs = [
-                "arm64",
-                "checkout_mutter",
-            ],
-        ),
-        chromium_config = builder_config.chromium_config(
-            config = "chromium",
-            apply_configs = ["mb"],
-            build_config = builder_config.build_config.RELEASE,
-            target_arch = builder_config.target_arch.ARM,
-            target_bits = 64,
-            target_platform = builder_config.target_platform.LINUX,
-        ),
-    ),
-    gn_args = gn_args.config(
-        configs = [
-            "gpu_tests",
-            "release_builder",
-            "remoteexec",
-            "linux_wayland",
-            "ozone_headless",
-            "arm64",
-        ],
-    ),
-    targets = targets.bundle(
-        targets = [
-            "chromium_gtests_for_linux_wayland_mutter",
-        ],
-        mixins = [
-            targets.mixin(
-                args = [
-                    "--no-xvfb",
-                    "--use-mutter",
-                    "--ozone-platform=wayland",
-                ],
-            ),
-            "linux-jammy",
-            "arm64",
-            "gce",
-            "very_limited_capacity_bot",
-        ],
-        per_test_modifications = {
-            "browser_tests": targets.mixin(
-                args = [
-                    "--mutter-display=1280x800",
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/ozone-linux.browser_tests_mutter.filter;../../testing/buildbot/filters/linux-arm64-wayland-rel-fyi.browser_tests.filter",
-                ],
-                swarming = targets.swarming(
-                    shards = 20,
-                ),
-            ),
-            "content_browsertests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-wayland-rel-fyi.content_browsertests.filter",
-                ],
-            ),
-            "interactive_ui_tests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/ozone-linux.interactive_ui_tests_mutter.filter;../../testing/buildbot/filters/linux-arm64-wayland-rel-fyi.interactive_ui_tests.filter",
-                ],
-                swarming = targets.swarming(
-                    shards = 24,
-                ),
-            ),
-        },
-    ),
-    targets_settings = targets.settings(
-        browser_config = targets.browser_config.RELEASE,
-        os_type = targets.os_type.LINUX,
-    ),
-    os = os.LINUX_DEFAULT,
-    ssd = None,
-    console_view_entry = consoles.console_view_entry(
-        category = "linux|arm64",
-        short_name = "wl",
-    ),
-    contact_team_email = "chrome-linux-engprod@google.com",
-)
-
-ci.builder(
     name = "linux-upload-perfetto",
     description_html = "Builds trace_processor_shell on Linux x64 and uploads prebuilts to Cloud Storage.",
     builder_spec = builder_config.builder_spec(
@@ -1352,6 +1248,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1396,6 +1293,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1448,6 +1346,7 @@ fyi_ios_builder(
             target_platform = builder_config.target_platform.IOS,
             host_platform = builder_config.host_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1507,6 +1406,7 @@ fyi_ios_builder(
             target_platform = builder_config.target_platform.IOS,
             host_platform = builder_config.host_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1571,6 +1471,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1629,6 +1530,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1674,6 +1576,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1732,6 +1635,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1790,6 +1694,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1850,6 +1755,7 @@ fyi_ios_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.IOS,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1907,6 +1813,7 @@ fyi_mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2027,6 +1934,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2072,6 +1980,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2170,6 +2079,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2209,6 +2119,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2317,6 +2228,7 @@ fyi_mac_builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.MAC,
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.ci_settings(
         retry_failed_shards = True,
@@ -2391,6 +2303,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.ci_settings(
         retry_failed_shards = True,
@@ -2473,6 +2386,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.CHROMEOS,
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.ci_settings(
         retry_failed_shards = True,
@@ -2544,6 +2458,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.ci_settings(
         retry_failed_shards = True,
@@ -2571,7 +2486,8 @@ ci.builder(
         per_test_modifications = {
             "android_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 4,
                 ),
             ),
             "content_browsertests": targets.mixin(
@@ -2579,7 +2495,8 @@ ci.builder(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_15.content_browsertests.filter",
                 ],
                 swarming = targets.swarming(
-                    shards = 40,
+                    hard_timeout_sec = 7200,
+                    shards = 9,
                 ),
             ),
         },
@@ -2617,6 +2534,7 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        gn_check_generated = True,
     ),
     builder_config_settings = builder_config.ci_settings(
         retry_failed_shards = True,
@@ -2691,6 +2609,7 @@ ci.builder(
             "devtools_api_tests",
             "devtools_e2e_tests",
             "devtools_node_unit_tests",
+            "devtools_script_tests",
             "devtools_unit_tests",
         ],
         mixins = [
@@ -2738,6 +2657,7 @@ ci.builder(
             "devtools_api_tests",
             "devtools_e2e_tests",
             "devtools_node_unit_tests",
+            "devtools_script_tests",
             "devtools_unit_tests",
         ],
         mixins = [
@@ -2787,6 +2707,7 @@ ci.builder(
             "devtools_api_tests",
             "devtools_e2e_tests",
             "devtools_node_unit_tests",
+            "devtools_script_tests",
             "devtools_unit_tests",
         ],
         mixins = [

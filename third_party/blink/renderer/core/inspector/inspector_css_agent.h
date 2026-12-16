@@ -460,6 +460,10 @@ class CORE_EXPORT InspectorCSSAgent final
 
   InspectorStyleSheet* BindStyleSheet(CSSStyleSheet*);
   String UnbindStyleSheet(InspectorStyleSheet*);
+
+  // Returns true if `style_sheet` (must be non-null) is still the bound sheet
+  // for its page stylesheet.
+  bool IsStyleSheetBound(InspectorStyleSheet* style_sheet) const;
   InspectorStyleSheet* InspectorStyleSheetForRule(CSSStyleRule*);
 
   InspectorStyleSheet* CreateViaInspectorStyleSheet(Document*, bool);
@@ -614,6 +618,8 @@ class CORE_EXPORT InspectorCSSAgent final
   int resource_content_loader_client_id_;
   InspectorAgentState::Boolean enable_requested_;
   bool enable_completed_;
+  bool is_flushing_pending_protocol_notifications_ = false;
+  bool has_pending_media_query_result_changed_ = false;
   InspectorAgentState::Boolean coverage_enabled_;
   InspectorAgentState::Boolean local_fonts_enabled_;
 

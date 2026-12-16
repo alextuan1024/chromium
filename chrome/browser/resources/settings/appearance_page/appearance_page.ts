@@ -20,6 +20,11 @@ import type {BrowserProxy as CustomizeColorSchemeModeBrowserProxy} from 'chrome:
 import {HelpBubbleMixinLit} from 'chrome://resources/cr_components/help_bubble/help_bubble_mixin_lit.js';
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+// clang-format off
+// <if expr="is_linux">
+import {assertNotReachedCase} from 'chrome://resources/js/assert.js';
+// </if>
+// clang-format on
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
@@ -29,14 +34,14 @@ import {loadTimeData} from '../i18n_setup.js';
 import type {MetricsBrowserProxy} from '../metrics_browser_proxy.js';
 import {MetricsBrowserProxyImpl} from '../metrics_browser_proxy.js';
 import {pageVisibility} from '../page_visibility.js';
-import type {AppearancePageVisibility} from '../page_visibility.js';
+import type {PageVisibility} from '../page_visibility.js';
 import {RelaunchMixinLit} from '../relaunch_mixin_lit.js';
 import {routes} from '../route.js';
 import {Router} from '../router.js';
 import {SettingsViewMixinLit} from '../settings_page/settings_view_mixin_lit.js';
 
 import type {AppearanceBrowserProxy} from './appearance_browser_proxy.js';
-import {AppearanceBrowserProxyImpl} from './appearance_browser_proxy.js';
+import {AppearanceBrowserProxyImpl, SystemTheme} from './appearance_browser_proxy.js';
 import {getCss} from './appearance_page.css.js';
 import {getHtml} from './appearance_page.html.js';
 
@@ -77,45 +82,6 @@ export interface SettingsAppearancePageElement {
   };
 }
 
-// This must be kept in sync with the SystemTheme enum in
-// ui/color/system_theme.h.
-export enum SystemTheme {
-  // Either classic or web theme.
-  DEFAULT = 0,
-  // <if expr="is_linux">
-  GTK = 1,
-  QT = 2,
-  // </if>
-}
-
-function normalizePageVisibility(
-    visibility: boolean|AppearancePageVisibility|
-    undefined): AppearancePageVisibility {
-  if (visibility === undefined) {
-    return {
-      bookmarksBar: true,
-      homeButton: true,
-      hoverCard: true,
-      pageZoom: true,
-      setTheme: true,
-      sidePanel: true,
-    };
-  }
-
-  if (typeof visibility === 'boolean') {
-    return {
-      bookmarksBar: visibility,
-      homeButton: visibility,
-      hoverCard: visibility,
-      pageZoom: visibility,
-      setTheme: visibility,
-      sidePanel: visibility,
-    };
-  }
-
-  return visibility;
-}
-
 const SettingsAppearancePageElementBase =
     SettingsViewMixinLit(HelpBubbleMixinLit(RelaunchMixinLit(
         I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement)))));
@@ -136,16 +102,11 @@ export class SettingsAppearancePageElement extends
 
   static override get properties() {
     return {
-      pageVisibility_: {type: Object},
       defaultZoom_: {type: Number},
 
       defaultFontSizePref_: {type: Object},
       homepageIsNewTabPagePref_: {type: Object},
       homepagePref_: {type: Object},
-      pinContextualTaskButtonPref_: {type: Object},
-      pinnedActionsPref_: {type: Object},
-      pinSplitTabButtonPref_: {type: Object},
-      showForwardButtonPref_: {type: Object},
       showHomeButtonPref_: {type: Object},
       sidePanelAlignmentOverridesPref_: {type: Object},
       sidePanelIsRightAlignedPref_: {type: Object},
@@ -165,24 +126,13 @@ export class SettingsAppearancePageElement extends
       themeUrl_: {type: String},
       systemTheme_: {type: Number},
 
-      // <if expr="is_linux">
-      showCustomChromeFrame_: {type: Boolean},
-      // </if>
-
-      showHoverCardImagesOption_: {type: Boolean},
       showManagedThemeDialog_: {type: Boolean},
       // <if expr="is_macosx">
       glassEffectOptions_: {type: Array},
-      showGlassEffectEnabled_: {type: Boolean},
       // </if>
       tabStripOptions_: {type: Array},
-      ntpSimplificationBookmarksBarEnabled_: {type: Boolean},
       bookmarksBarOptions_: {type: Array},
-      showOrganizerPanelEnabled_: {type: Boolean},
-      showEverythingMenuEnabled_: {type: Boolean},
       showResetPinnedActionsButton_: {type: Boolean},
-      showCtrlTabMru_: {type: Boolean},
-      tabStripUnificationEnabled_: {type: Boolean},
       sidePanelAlignmentOptions_: {type: Array},
       configurableSidePanels_: {type: Array},
     };
@@ -191,8 +141,7 @@ export class SettingsAppearancePageElement extends
   /**
    * Dictionary defining page visibility.
    */
-  protected accessor pageVisibility_: AppearancePageVisibility =
-      normalizePageVisibility(pageVisibility?.appearance);
+  protected readonly pageVisibility_: PageVisibility = pageVisibility;
   protected accessor defaultZoom_: number = 1.0;
 
   // Mirrored prefs.
@@ -201,14 +150,6 @@ export class SettingsAppearancePageElement extends
   protected accessor homepageIsNewTabPagePref_: PrefObject<boolean>|undefined =
       undefined;
   protected accessor homepagePref_: PrefObject<string>|undefined = undefined;
-  private accessor pinContextualTaskButtonPref_: PrefObject<boolean>|undefined =
-      undefined;
-  private accessor pinnedActionsPref_: PrefObject<string[]>|undefined =
-      undefined;
-  private accessor pinSplitTabButtonPref_: PrefObject<boolean>|undefined =
-      undefined;
-  private accessor showForwardButtonPref_: PrefObject<boolean>|undefined =
-      undefined;
   protected accessor showHomeButtonPref_: PrefObject<boolean>|undefined =
       undefined;
   private accessor sidePanelAlignmentOverridesPref_:
@@ -301,27 +242,27 @@ export class SettingsAppearancePageElement extends
   /**
    * Whether to show the "Custom Chrome Frame" setting.
    */
-  protected accessor showCustomChromeFrame_: boolean =
+  protected readonly showCustomChromeFrame_: boolean =
       loadTimeData.getBoolean('showCustomChromeFrame');
   // </if>
 
-  protected accessor showHoverCardImagesOption_: boolean =
+  protected readonly showHoverCardImagesOption_: boolean =
       loadTimeData.getBoolean('showHoverCardImagesOption');
   protected accessor showManagedThemeDialog_: boolean = false;
   // <if expr="is_macosx">
-  protected accessor showGlassEffectEnabled_: boolean =
+  protected readonly showGlassEffectEnabled_: boolean =
       loadTimeData.getBoolean('showGlassEffectEnabled');
   // </if>
-  protected accessor ntpSimplificationBookmarksBarEnabled_: boolean =
+  protected readonly ntpSimplificationBookmarksBarEnabled_: boolean =
       loadTimeData.getBoolean('ntpSimplificationBookmarksBarEnabled');
-  protected accessor showOrganizerPanelEnabled_: boolean =
+  protected readonly showOrganizerPanelEnabled_: boolean =
       loadTimeData.getBoolean('showOrganizerPanelEnabled');
-  private accessor showEverythingMenuEnabled_: boolean =
+  private readonly showEverythingMenuEnabled_: boolean =
       loadTimeData.getBoolean('showEverythingMenuEnabled');
   protected accessor showResetPinnedActionsButton_: boolean = false;
-  protected accessor showCtrlTabMru_: boolean =
+  protected readonly showCtrlTabMru_: boolean =
       loadTimeData.getBoolean('showCtrlTabMru');
-  protected accessor tabStripUnificationEnabled_: boolean =
+  protected readonly tabStripUnificationEnabled_: boolean =
       loadTimeData.getBoolean('tabStripUnificationEnabled');
 
   protected accessor configurableSidePanels_:
@@ -341,9 +282,6 @@ export class SettingsAppearancePageElement extends
 
     this.mirrorPrefs({
       'autogenerated.theme.policy.color': 'themePolicyColorPref_',
-      'browser.pin_contextual_task_button': 'pinContextualTaskButtonPref_',
-      'browser.pin_split_tab_button': 'pinSplitTabButtonPref_',
-      'browser.show_forward_button': 'showForwardButtonPref_',
       'browser.show_home_button': 'showHomeButtonPref_',
       'extensions.theme.id': 'themeIdPref_',
       // <if expr="is_linux">
@@ -353,10 +291,19 @@ export class SettingsAppearancePageElement extends
       'homepage_is_newtabpage': 'homepageIsNewTabPagePref_',
       'side_panel.alignment_overrides': 'sidePanelAlignmentOverridesPref_',
       'side_panel.is_right_aligned': 'sidePanelIsRightAlignedPref_',
-      'toolbar.pinned_actions': 'pinnedActionsPref_',
       'vertical_tabs.enabled': 'verticalTabsEnabledPref_',
       'webkit.webprefs.default_font_size': 'defaultFontSizePref_',
     });
+
+    for (const pref
+             of ['browser.pin_contextual_task_button',
+                 'browser.pin_split_tab_button',
+                 'browser.show_forward_button',
+                 'browser.show_home_button',
+                 'toolbar.pinned_actions',
+    ]) {
+      this.addPrefObserver(pref, () => this.toolbarPinningStateChanged_());
+    }
 
     // TODO(dschuyler): Look into adding a listener for the
     // default zoom percent.
@@ -407,14 +354,6 @@ export class SettingsAppearancePageElement extends
         // </if>
     ) {
       this.themeChanged_();
-    }
-
-    if (changedPrivateProperties.has('pinnedActionsPref_') ||
-        changedPrivateProperties.has('showHomeButtonPref_') ||
-        changedPrivateProperties.has('showForwardButtonPref_') ||
-        changedPrivateProperties.has('pinSplitTabButtonPref_') ||
-        changedPrivateProperties.has('pinContextualTaskButtonPref_')) {
-      this.toolbarPinningStateChanged_();
     }
   }
 
@@ -517,7 +456,8 @@ export class SettingsAppearancePageElement extends
   /** @return Whether to show the "USE QT" button. */
   protected showUseQt_(): boolean {
     const themeId = this.themeIdPref_?.value;
-    return (!!themeId || this.systemTheme_ !== SystemTheme.QT) &&
+    return loadTimeData.getBoolean('showQtThemeButton') &&
+        (!!themeId || this.systemTheme_ !== SystemTheme.QT) &&
         !this.appearanceBrowserProxy_.isChildAccount();
   }
 
@@ -596,20 +536,17 @@ export class SettingsAppearancePageElement extends
       case SystemTheme.QT:
         i18nId = 'qtTheme';
         break;
-      default:
+      case SystemTheme.DEFAULT:
         i18nId = 'classicTheme';
         break;
+      default:
+        assertNotReachedCase(this.systemTheme_);
     }
     this.themeSublabel_ = this.i18n(i18nId);
     // </if>
     // <if expr="not is_linux">
       this.themeSublabel_ = '';
     // </if>
-  }
-
-  /** @return Whether applied theme is set by policy. */
-  private computeIsForcedTheme_(): boolean {
-    return !!this.themePolicyColorPref_!.controlledBy;
   }
 
   private async toolbarPinningStateChanged_(): Promise<void> {
@@ -726,7 +663,6 @@ export class SettingsAppearancePageElement extends
 
     return this.verticalTabsEnabledPref_.value;
   }
-
 
   protected onManagedDialogClose_() {
     this.showManagedThemeDialog_ = false;

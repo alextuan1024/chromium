@@ -39,6 +39,8 @@ class SVGLengthContext;
 class SVGLengthConversionData;
 class SVGLengthTearOff;
 
+enum class CSSPropertyID;
+
 class CORE_EXPORT SVGLength final : public SVGListablePropertyBase {
  public:
   typedef SVGLengthTearOff TearOffType;
@@ -62,14 +64,13 @@ class CORE_EXPORT SVGLength final : public SVGListablePropertyBase {
   SVGLength(Initial, SVGLengthMode);
   SVGLength(const CSSValue&, SVGLengthMode);
 
-  void SetInitial(unsigned);
+  void SetInitial(uint32_t);
 
   void Trace(Visitor*) const override;
 
   SVGLength* Clone() const;
 
   CSSPrimitiveValue::UnitType NumericLiteralType() const {
-    DCHECK(value_->IsNumericLiteralValue());
     return To<CSSNumericLiteralValue>(*value_).GetType();
   }
 
@@ -87,21 +88,18 @@ class CORE_EXPORT SVGLength final : public SVGListablePropertyBase {
         To<CSSNumericLiteralValue>(*value_).ClampedDoubleValue());
   }
 
-  void SetValueAsNumber(float);
-  void SetValueInSpecifiedUnits(float value);
+  void SetNumericValue(float value, CSSPrimitiveValue::UnitType);
 
   const CSSValue& AsCSSValue() const { return *value_; }
 
   String ValueAsString() const override;
   SVGParsingError SetValueAsString(const String&);
-  SVGParsingError SetValueAsString(const String&, const CSSParserContext*);
-
-  void NewValueSpecifiedUnits(CSSPrimitiveValue::UnitType,
-                              float value_in_specified_units);
-  void ConvertToSpecifiedUnits(CSSPrimitiveValue::UnitType,
-                               const SVGLengthContext&);
+  SVGParsingError SetValueAsString(const String&,
+                                   CSSPropertyID,
+                                   const CSSParserContext*);
 
   // Helper functions
+  bool IsAbsoluteNumeric() const;
   bool IsRelative() const;
   bool IsFontRelative() const {
     // TODO(crbug.com/979895): This is the result of a refactoring, which might
@@ -132,7 +130,7 @@ class CORE_EXPORT SVGLength final : public SVGListablePropertyBase {
   void CalculateAnimatedValue(
       const SMILAnimationEffectParameters&,
       float percentage,
-      unsigned repeat_count,
+      wtf_size_t repeat_count,
       const SVGPropertyBase* from,
       const SVGPropertyBase* to,
       const SVGPropertyBase* to_at_end_of_duration_value,
@@ -145,7 +143,7 @@ class CORE_EXPORT SVGLength final : public SVGListablePropertyBase {
 
  private:
   Member<const CSSValue> value_;
-  unsigned unit_mode_ : 2;
+  uint32_t unit_mode_ : 2;
 };
 
 template <>

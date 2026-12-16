@@ -23,6 +23,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/no_destructor.h"
 #include "base/notimplemented.h"
+#include "base/scoped_observation.h"
 #include "base/task/current_thread.h"
 #include "base/task/thread_pool.h"
 #include "build/build_config.h"
@@ -473,34 +474,42 @@ class WebContentsViewAura::WindowObserver
   WindowObserver(const WindowObserver&) = delete;
   WindowObserver& operator=(const WindowObserver&) = delete;
 
-  ~WindowObserver() override {
-    view_->window_->RemoveObserver(this);
-    if (view_->window_->GetHost())
-      view_->window_->GetHost()->RemoveObserver(this);
-    if (host_window_)
-      host_window_->RemoveObserver(this);
+  ~WindowObserver() override { view_->window_->RemoveObserver(this); }
+
+  bool IsObservingHostWindow() const {
+    return host_window_observation_.IsObserving();
+  }
+  bool IsObservingWindowTreeHost() const {
+    return host_tree_observation_.IsObserving();
   }
 
   void OnWindowParentChanged(aura::Window* window,
                              aura::Window* parent) override {
-    if (window != view_->window_.get())
-      return;
+    if (window == view_->window_.get()) {
+      UpdateHostObservations();
+    }
+  }
 
-    aura::Window* const host_window = GetHostWindow(window);
+  void OnWindowVisibilityChanged(aura::Window* window, bool visible) override {
+    // `window` is the view's window, one of its ancestors or descendants, or
+    // the host window, so ShouldObserveHosts() may have changed either way.
+    UpdateHostObservations();
+  }
 
-    if (host_window_)
-      host_window_->RemoveObserver(this);
-
-    host_window_ = host_window;
-    if (host_window)
-      host_window->AddObserver(this);
+  void OnWindowPropertyChanged(aura::Window* window,
+                               const void* key,
+                               intptr_t old) override {
+    if (window == view_->window_.get() && key == aura::client::kHostWindowKey) {
+      UpdateHostObservations();
+    }
   }
 
   void OnWindowBoundsChanged(aura::Window* window,
                              const gfx::Rect& old_bounds,
                              const gfx::Rect& new_bounds,
                              ui::PropertyChangeReason reason) override {
-    CHECK(window == host_window_ || window == view_->window_.get(),
+    CHECK(host_window_observation_.IsObservingSource(window) ||
+              window == view_->window_.get(),
           base::NotFatalUntil::M158);
     if (!ShouldNotifyOfBoundsChanges())
       return;
@@ -515,9 +524,8 @@ class WebContentsViewAura::WindowObserver
   }
 
   void OnWindowDestroying(aura::Window* window) override {
-    if (window == host_window_) {
-      host_window_->RemoveObserver(this);
-      host_window_ = nullptr;
+    if (host_window_observation_.IsObservingSource(window)) {
+      host_window_observation_.Reset();
     }
   }
 
@@ -525,7 +533,7 @@ class WebContentsViewAura::WindowObserver
     if (window != view_->window_.get())
       return;
 
-    window->GetHost()->AddObserver(this);
+    UpdateHostObservations();
     if (view_->web_contents_->IsBeingCaptured())
       view_->video_capture_lock_ = window->GetHost()->CreateVideoCaptureLock();
   }
@@ -533,8 +541,7 @@ class WebContentsViewAura::WindowObserver
   void OnWindowRemovingFromRootWindow(aura::Window* window,
                                       aura::Window* new_root) override {
     if (window == view_->window_.get()) {
-      window->GetHost()->RemoveObserver(this);
-      pending_window_changes_.reset();
+      StopObservingWindowTreeHost();
       view_->video_capture_lock_.reset();
     }
   }
@@ -574,6 +581,70 @@ class WebContentsViewAura::WindowObserver
   }
 
  private:
+  // Whether the host window and the WindowTreeHost have to be observed.
+  // RenderWidgetHostImpl::SendScreenRects() forwards bounds changes only
+  // while the widget is shown, and RenderWidgetHostViewAura shows its window,
+  // a child of the view's window, exactly then. A hidden view's window can
+  // still have a shown child, e.g. while the WebContents is captured (see
+  // WebContentsImpl::CalculatePageVisibilityState()).
+  bool ShouldObserveHosts() const {
+    aura::Window* const window = view_->window_.get();
+    if (window->IsVisible()) {
+      return true;
+    }
+    for (aura::Window* child : window->children()) {
+      if (child->TargetVisibility()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Observes the host window (see GetHostWindow()) and the WindowTreeHost
+  // only while ShouldObserveHosts(), so that their observer lists do not grow
+  // with the number of tabs in a browser window.
+  void UpdateHostObservations() {
+    aura::Window* const window = view_->window_.get();
+    // A host window that is not visible, like the container that holds a view
+    // between two widgets on ChromeOS, is not where the view is shown, so its
+    // bounds are of no use to the renderer and there is nothing to observe.
+    aura::Window* const host_window = GetHostWindow(window);
+    const bool observe =
+        host_window && host_window->IsVisible() && ShouldObserveHosts();
+    const bool was_observing_host_window =
+        host_window && host_window_observation_.IsObservingSource(host_window);
+
+    if (!(observe && was_observing_host_window)) {
+      host_window_observation_.Reset();
+      if (observe) {
+        host_window_observation_.Observe(host_window);
+      }
+    }
+
+    aura::WindowTreeHost* const host = window->GetHost();
+    if (!(observe && host && host_tree_observation_.IsObservingSource(host))) {
+      StopObservingWindowTreeHost();
+      if (observe && host) {
+        host_tree_observation_.Observe(host);
+      }
+    }
+
+    // Bounds changes of the hosts were not forwarded while they were not
+    // observed, so pass the current rects on now. RenderWidgetHostImpl::
+    // SendScreenRects() ignores unchanged rects and, for a hidden widget,
+    // the call altogether, since WasShown() sends them anyway.
+    if (observe && !was_observing_host_window &&
+        ShouldNotifyOfBoundsChanges()) {
+      SendScreenRects();
+    }
+  }
+
+  void StopObservingWindowTreeHost() {
+    host_tree_observation_.Reset();
+    // A bounds change the host had started is no longer ours to finish.
+    pending_window_changes_.reset();
+  }
+
   bool ShouldNotifyOfBoundsChanges() const {
     // Do not notify of bounds changes for guests as guests' window bounds are
     // supposed to come from its embedder.
@@ -626,9 +697,12 @@ class WebContentsViewAura::WindowObserver
 
   raw_ptr<WebContentsViewAura> view_;
 
-  // The parent window that hosts the constrained windows. We cache the old host
-  // view so that we can unregister when it's not the parent anymore.
-  raw_ptr<aura::Window> host_window_ = nullptr;
+  // The host window and the WindowTreeHost, observed only while
+  // ShouldObserveHosts(). See UpdateHostObservations().
+  base::ScopedObservation<aura::Window, aura::WindowObserver>
+      host_window_observation_{this};
+  base::ScopedObservation<aura::WindowTreeHost, aura::WindowTreeHostObserver>
+      host_tree_observation_{this};
 
   std::unique_ptr<PendingWindowChanges> pending_window_changes_;
 };
@@ -657,6 +731,14 @@ WebContentsViewAura::~WebContentsViewAura() {
   // Window needs a valid delegate during its destructor, so we explicitly
   // delete it here.
   window_.reset();
+}
+
+bool WebContentsViewAura::IsObservingHostWindowForTesting() const {
+  return window_observer_ && window_observer_->IsObservingHostWindow();
+}
+
+bool WebContentsViewAura::IsObservingWindowTreeHostForTesting() const {
+  return window_observer_ && window_observer_->IsObservingWindowTreeHost();
 }
 
 void WebContentsViewAura::SetDelegateForTesting(
@@ -785,8 +867,8 @@ void WebContentsViewAura::EndDrag(
     base::WeakPtr<RenderWidgetHostImpl> source_rwh_weak_ptr,
     DragOperation op,
     bool drag_started) {
+  CHECK(!drag_drop_client_owner_);
   drag_security_info_.OnDragEnded();
-  drag_drop_client_owner_.reset();
 
   if (!web_contents_)
     return;
@@ -796,10 +878,9 @@ void WebContentsViewAura::EndDrag(
 
   std::optional<gfx::PointF> client_loc;
   std::optional<gfx::PointF> screen_loc;
-  if (drag_started) {
-    aura::Window* window = GetContentNativeView();
-    CHECK(window);
-
+  // Deferred completion can outlive either view needed to map coordinates.
+  if (aura::Window* window = drag_started ? GetContentNativeView() : nullptr;
+      window && (!source_rwh || source_rwh->GetView())) {
     screen_loc = gfx::PointF(display::Screen::Get()->GetCursorScreenPoint());
     gfx::PointF client_point = *screen_loc;
     aura::client::ScreenPositionClient* screen_position_client =
@@ -820,15 +901,15 @@ void WebContentsViewAura::EndDrag(
               static_cast<RenderWidgetHostViewBase*>(source_rwh->GetView()),
               &*client_loc);
     }
+  }
 
-    if (op != DragOperation::kNone) {
-      // TODO(crbug.com/467379870): Implement in non-aura platforms.
-      base::UmaHistogramEnumeration(
-          "Event.DragDrop.Surface",
-          (dropped_in_this_web_contents_
-               ? DragAndDropSurface::kDragBrowserDropSamePage
-               : DragAndDropSurface::kDragBrowserDropOutOfPage));
-    }
+  if (drag_started && op != DragOperation::kNone) {
+    // TODO(crbug.com/467379870): Implement in non-aura platforms.
+    base::UmaHistogramEnumeration(
+        "Event.DragDrop.Surface",
+        dropped_in_this_web_contents_
+            ? DragAndDropSurface::kDragBrowserDropSamePage
+            : DragAndDropSurface::kDragBrowserDropOutOfPage);
   }
 
   web_contents_->DragSourceEndedAt(client_loc, screen_loc, op, source_rwh);
@@ -839,7 +920,7 @@ void WebContentsViewAura::EndDrag(
 void WebContentsViewAura::EndDragAfterNativeLoop(
     base::WeakPtr<RenderWidgetHostImpl> source_rwh_weak_ptr,
     DragOperation op) {
-  if (!drag_in_progress_) {
+  if (!end_drag_runner_session_id_) {
     EndDrag(std::move(source_rwh_weak_ptr), op, /*drag_started=*/true);
     return;
   }
@@ -847,7 +928,16 @@ void WebContentsViewAura::EndDragAfterNativeLoop(
   end_drag_runner_.ReplaceClosure(base::BindOnce(
       &WebContentsViewAura::EndDrag, weak_ptr_factory_.GetWeakPtr(),
       std::move(source_rwh_weak_ptr), op, /*drag_started=*/true));
-  end_drag_runner_session_id_ = drag_session_id_;
+}
+
+base::ScopedClosureRunner
+WebContentsViewAura::ReleaseSourceSessionWithoutPendingDrop() {
+  if (!end_drag_runner_session_id_ ||
+      pending_drop_session_ids_.contains(*end_drag_runner_session_id_)) {
+    return {};
+  }
+  end_drag_runner_session_id_.reset();
+  return std::move(end_drag_runner_);
 }
 
 void WebContentsViewAura::InstallOverscrollControllerDelegate(
@@ -857,7 +947,7 @@ void WebContentsViewAura::InstallOverscrollControllerDelegate(
 
   if (!gesture_nav_simple_)
     gesture_nav_simple_ = std::make_unique<GestureNavSimple>(web_contents_);
-  if (view) {
+  if (view && view->overscroll_controller()) {
     view->overscroll_controller()->set_delegate(
         gesture_nav_simple_->GetWeakPtr());
   }
@@ -897,11 +987,16 @@ gfx::NativeView WebContentsViewAura::GetContentNativeView() const {
 
 gfx::NativeWindow WebContentsViewAura::GetTopLevelNativeWindow() const {
   gfx::NativeWindow window = window_->GetToplevelWindow();
-  if (window)
+  if (window && window != window_.get()) {
     return window;
-  if (delegate_)
-    return delegate_->GetNativeWindow();
-  return nullptr;
+  }
+
+  if (delegate_) {
+    if (gfx::NativeWindow delegate_window = delegate_->GetNativeWindow()) {
+      return delegate_window;
+    }
+  }
+  return window;
 }
 
 gfx::Rect WebContentsViewAura::GetContainerBounds() const {
@@ -1121,6 +1216,7 @@ void WebContentsViewAura::CancelDrag() {
   aura::client::DragDropClient* dnd_client =
       aura::client::GetDragDropClient(drag_drop_client_owner_.get());
   if (dnd_client && dnd_client->IsDragDropInProgress()) {
+    drag_drop_client_owner_.reset();
     dnd_client->DragCancel();
   }
 }
@@ -1247,7 +1343,7 @@ void WebContentsViewAura::StartDragging(
   }
 
   drag_security_info_.OnDragInitiated(source_rwh, drop_data);
-  drag_drop_client_owner_ = root_window->GetWeakPtrAsWindow();
+  dropped_in_this_web_contents_ = false;
 
   ui::TouchSelectionController* selection_controller = GetSelectionController();
   if (selection_controller)
@@ -1320,6 +1416,12 @@ void WebContentsViewAura::StartDragging(
               /*drag_started=*/false);
       return;
     }
+
+    CHECK(!drag_drop_client_owner_);
+    // Only keep `drag_drop_client_owner_` set for the duration of the native
+    // drag loop so `CancelDrag()` cannot cancel a later, unrelated drag if
+    // `EndDrag()` is deferred after `StartDragAndDrop()` returns.
+    drag_drop_client_owner_ = root_window->GetWeakPtrAsWindow();
     base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
     result_op =
         aura::client::GetDragDropClient(root_window)
@@ -1342,6 +1444,7 @@ void WebContentsViewAura::StartDragging(
   // |this| should still be alive at this point.
   CHECK(weak_this);
 
+  drag_drop_client_owner_.reset();
   EndDragAfterNativeLoop(std::move(source_rwh_weak_ptr), result_op);
 }
 
@@ -1506,7 +1609,6 @@ void WebContentsViewAura::DragEnteredCallback(
     return;
   }
   drag_in_progress_ = true;
-  dropped_in_this_web_contents_ = false;
   if (!target) {
     return;
   }
@@ -1563,9 +1665,26 @@ void WebContentsViewAura::DragEnteredCallback(
 }
 
 void WebContentsViewAura::OnDragEntered(const ui::DropTargetEvent& event) {
-  ++drag_session_id_;
+  const uint64_t drag_session_id = ++drag_session_id_;
+  drag_in_progress_ = false;
+  auto weak_this = weak_ptr_factory_.GetWeakPtr();
+  // Even an ignored replacement can supersede a target without an exit.
+  base::ScopedClosureRunner scoped_end_drag_runner =
+      ReleaseSourceSessionWithoutPendingDrop();
+  if (scoped_end_drag_runner) {
+    scoped_end_drag_runner.RunAndReset();
+    if (!weak_this || drag_session_id != drag_session_id_) {
+      return;
+    }
+  }
   if (web_contents_->ShouldIgnoreInputEvents()) {
     return;
+  }
+
+  // Only a native target entry during this source drag can defer its end.
+  // A late hit-test reply from an older external drop is not a new entry.
+  if (drag_security_info_.did_initiate() && !end_drag_runner_session_id_) {
+    end_drag_runner_session_id_ = drag_session_id;
   }
 
   std::unique_ptr<DropData> drop_data = std::make_unique<DropData>();
@@ -1577,6 +1696,9 @@ void WebContentsViewAura::OnDragEntered(const ui::DropTargetEvent& event) {
     drag_dest_delegate_->OnReceiveDragData(event.data());
   }
 
+  if (!weak_this || drag_session_id != drag_session_id_) {
+    return;
+  }
   DropMetadata drop_metadata(event);
   web_contents_->GetRenderWidgetHostAtPointAsynchronously(
       web_contents_->GetRenderViewHost()->GetWidget()->GetView(),
@@ -1686,6 +1808,8 @@ void WebContentsViewAura::OnDragExited() {
   if (web_contents_->ShouldIgnoreInputEvents()) {
     // Don't compute the results of exiting, but clean up the flag to avoid
     // hanging the renderer process. See crbug.com/434130454.
+    base::ScopedClosureRunner scoped_end_drag_runner =
+        ReleaseSourceSessionWithoutPendingDrop();
     ++drag_session_id_;
     drag_in_progress_ = false;
     return;
@@ -1696,8 +1820,17 @@ void WebContentsViewAura::OnDragExited() {
 void WebContentsViewAura::CompleteDragExit() {
   ++drag_session_id_;
   drag_in_progress_ = false;
+  // Leave callbacks can enter a replacement target. Once that happens this
+  // exit must not clear its state or release its source reservation.
+  const auto exit_is_current = [view = weak_ptr_factory_.GetWeakPtr(),
+                                session = drag_session_id_] {
+    return view && view->drag_session_id_ == session;
+  };
 
   web_contents_->PreHandleDragExit();
+  if (!exit_is_current()) {
+    return;
+  }
 
   if (current_rwh_for_drag_ && !web_contents_->IsBeingDestroyed() &&
       current_rvh_for_drag_ ==
@@ -1711,25 +1844,29 @@ void WebContentsViewAura::CompleteDragExit() {
 
   if (drag_dest_delegate_) {
     drag_dest_delegate_->OnDragLeave();
+    if (!exit_is_current()) {
+      return;
+    }
   }
 
   current_drag_data_.reset();
+  base::ScopedClosureRunner scoped_end_drag_runner =
+      ReleaseSourceSessionWithoutPendingDrop();
 }
 
 void WebContentsViewAura::OnDropExit(uint64_t drag_session_id) {
-  if (base::FeatureList::IsEnabled(features::kAuraDragDropSessionId)) {
-    if (drag_session_id == drag_session_id_) {
+  if (drag_session_id == drag_session_id_) {
+    if (base::FeatureList::IsEnabled(features::kAuraDragDropSessionId)) {
       ++drag_session_id_;
-      drag_in_progress_ = false;
     }
-    if (end_drag_runner_session_id_ == drag_session_id) {
-      end_drag_runner_session_id_.reset();
-      auto end_drag_runner = std::move(end_drag_runner_);
-    }
-    return;
+    drag_in_progress_ = false;
   }
-  drag_in_progress_ = false;
-  auto end_drag_runner = std::move(end_drag_runner_);
+  pending_drop_session_ids_.erase(drag_session_id);
+  if (end_drag_runner_session_id_ == drag_session_id) {
+    // EndDrag can synchronously re-enter or destroy this view.
+    base::ScopedClosureRunner scoped_end_drag_runner =
+        ReleaseSourceSessionWithoutPendingDrop();
+  }
 }
 
 // PerformDropCallback() is called once the user releases the mouse button
@@ -1759,9 +1896,9 @@ void WebContentsViewAura::OnDropExit(uint64_t drag_session_id) {
 // may filter that data according to specific criteria, and may even block the
 // drop altogether.  For example, some enterprise policies may block
 // sensitive data from being dropped on unsanctioned web pages.  This step is
-// kicked off by calling MaybeLetDelegateProcessDrop() and the async response is
-// handled by GotModifiedDropDataFromDelegate().  In tests it's possible that
-// no delegate exists, in which case CompleteDrop() is called
+// kicked off by calling ProcessDropWithDelegateOrCompleteDrop() and the async
+// response is handled by GotModifiedDropDataFromDelegate().  In tests it's
+// possible that no delegate exists, in which case CompleteDrop() is called
 // directly.
 //
 // GotModifiedDropDataFromDelegate() is called only when a delegate exists and
@@ -1783,16 +1920,11 @@ void WebContentsViewAura::PerformDropCallback(
     DropMetadata drop_metadata,
     uint64_t drag_session_id,
     std::unique_ptr<ui::OSExchangeData> data,
+    base::ScopedClosureRunner drop_exit_cleanup,
     base::WeakPtr<RenderWidgetHostViewBase> target,
     std::optional<gfx::PointF> transformed_pt) {
-  // Exit callback to make sure |drag_in_progress_| is flipped on exit and
-  // |end_drag_runner_| is run after OnGotVirtualFilesAsTempFiles finishes.
-  base::ScopedClosureRunner drop_exit_cleanup(
-      base::BindOnce(&WebContentsViewAura::OnDropExit,
-                     weak_ptr_factory_.GetWeakPtr(), drag_session_id));
-
-  if (base::FeatureList::IsEnabled(features::kAuraDragDropSessionId) &&
-      drag_session_id != drag_session_id_) {
+  // Never re-enter an exited target or consume a replacement target's data.
+  if (drag_session_id != drag_session_id_) {
     return;
   }
 
@@ -1850,10 +1982,10 @@ void WebContentsViewAura::PerformDropCallback(
   }
 #endif
 
-  MaybeLetDelegateProcessDrop(std::move(drop_context));
+  ProcessDropWithDelegateOrCompleteDrop(std::move(drop_context));
 }
 
-void WebContentsViewAura::MaybeLetDelegateProcessDrop(
+void WebContentsViewAura::ProcessDropWithDelegateOrCompleteDrop(
     OnPerformingDropContext drop_context) {
   // |delegate_| may be null in unit tests.
   // TODO(crbug.com/40274271): Tests should use a delegate.
@@ -1890,8 +2022,7 @@ void WebContentsViewAura::GotModifiedDropDataFromDelegate(
     }
 
     // The drop not being continued requires this to cleanup the drag data.
-    if (!base::FeatureList::IsEnabled(features::kAuraDragDropSessionId) ||
-        drop_context.drag_session_id == drag_session_id_) {
+    if (drop_context.drag_session_id == drag_session_id_) {
       CompleteDragExit();
     }
 
@@ -1904,9 +2035,14 @@ void WebContentsViewAura::GotModifiedDropDataFromDelegate(
 
 aura::client::DragDropDelegate::DropCallback
 WebContentsViewAura::GetDropCallback(const ui::DropTargetEvent& event) {
-  if (web_contents_->ShouldIgnoreInputEvents())
-    return base::DoNothing();
+  if (web_contents_->ShouldIgnoreInputEvents()) {
+    // Drop clients need not send an exit after requesting a callback.
+    return base::DoNothingWithBoundArgs(base::ScopedClosureRunner(
+        base::BindOnce(&WebContentsViewAura::OnDropExit,
+                       weak_ptr_factory_.GetWeakPtr(), drag_session_id_)));
+  }
   const uint64_t drag_session_id = drag_session_id_;
+  pending_drop_session_ids_.insert(drag_session_id);
   base::ScopedClosureRunner drop_cancel_cleanup(
       base::BindOnce(&WebContentsViewAura::OnDropCancelled,
                      weak_ptr_factory_.GetWeakPtr(), drag_session_id));
@@ -1920,7 +2056,9 @@ WebContentsViewAura::GetDropCallback(const ui::DropTargetEvent& event) {
 void WebContentsViewAura::CompleteDrop(OnPerformingDropContext drop_context) {
   web_contents_->Focus();
 
-  dropped_in_this_web_contents_ = true;
+  if (end_drag_runner_session_id_ == drop_context.drag_session_id) {
+    dropped_in_this_web_contents_ = true;
+  }
   // Drops that originated in a renderer process will be reported by the
   // drag initiator.
   if (!drop_context.drop_data->did_originate_from_renderer) {
@@ -1933,9 +2071,7 @@ void WebContentsViewAura::CompleteDrop(OnPerformingDropContext drop_context) {
   drop_context.target_rwh.get()->DragTargetDrop(
       *drop_context.drop_data, drop_context.transformed_pt.value(),
       drop_context.screen_pt, key_modifiers, base::DoNothing());
-  if (drag_dest_delegate_ &&
-      (!base::FeatureList::IsEnabled(features::kAuraDragDropSessionId) ||
-       drop_context.drag_session_id == drag_session_id_)) {
+  if (drag_dest_delegate_ && drop_context.drag_session_id == drag_session_id_) {
     drag_dest_delegate_->OnDrop();
   }
 
@@ -1955,8 +2091,14 @@ void WebContentsViewAura::PerformDropOrExitDrag(
     std::unique_ptr<ui::OSExchangeData> data,
     ui::mojom::DragOperation& output_drag_op,
     std::unique_ptr<ui::LayerTreeOwner> drag_image_layer_owner) {
-  if (base::FeatureList::IsEnabled(features::kAuraDragDropSessionId) &&
-      drag_session_id != drag_session_id_) {
+  // Bind `OnDropExit()` before asynchronous hit-testing and transfer it into
+  // `PerformDropCallback()` so that if the targeting layer discards the
+  // callback without invoking it, pending-drop ownership is still cleared.
+  base::ScopedClosureRunner drop_exit_cleanup(
+      base::BindOnce(&WebContentsViewAura::OnDropExit,
+                     weak_ptr_factory_.GetWeakPtr(), drag_session_id));
+  drop_cancel_cleanup.ReplaceClosure(base::DoNothing());
+  if (drag_session_id != drag_session_id_) {
     output_drag_op = ui::mojom::DragOperation::kNone;
     return;
   }
@@ -1972,21 +2114,17 @@ void WebContentsViewAura::PerformDropOrExitDrag(
       drop_metadata.localized_location,
       base::BindOnce(&WebContentsViewAura::PerformDropCallback,
                      weak_ptr_factory_.GetWeakPtr(), drop_metadata,
-                     drag_session_id, std::move(data)));
-  drop_cancel_cleanup.ReplaceClosure(base::DoNothing());
+                     drag_session_id, std::move(data),
+                     std::move(drop_exit_cleanup)));
 }
 
 void WebContentsViewAura::OnDropCancelled(uint64_t drag_session_id) {
-  base::ScopedClosureRunner drop_exit_cleanup;
-  if (base::FeatureList::IsEnabled(features::kAuraDragDropSessionId)) {
-    drop_exit_cleanup.ReplaceClosure(
-        base::BindOnce(&WebContentsViewAura::OnDropExit,
-                       weak_ptr_factory_.GetWeakPtr(), drag_session_id));
-    if (drag_session_id != drag_session_id_) {
-      return;
-    }
+  base::ScopedClosureRunner drop_exit_cleanup(
+      base::BindOnce(&WebContentsViewAura::OnDropExit,
+                     weak_ptr_factory_.GetWeakPtr(), drag_session_id));
+  if (drag_session_id == drag_session_id_) {
+    CompleteDragExit();
   }
-  CompleteDragExit();
 }
 
 void WebContentsViewAura::RegisterDropCallbackForTesting(
@@ -2013,7 +2151,6 @@ void WebContentsViewAura::OnGotVirtualFilesAsTempFiles(
     // drop was initiated or the render widget host has changed or it is not a
     // valid target.
     const bool is_current_session =
-        !base::FeatureList::IsEnabled(features::kAuraDragDropSessionId) ||
         drop_context.drag_session_id == drag_session_id_;
     if (!drop_observer->drop_allowed() || !target_rwh ||
         !drag_security_info_.IsValidDragTarget(target_rwh) ||
@@ -2056,7 +2193,7 @@ void WebContentsViewAura::OnGotVirtualFilesAsTempFiles(
     }
   }
 
-  MaybeLetDelegateProcessDrop(std::move(drop_context));
+  ProcessDropWithDelegateOrCompleteDrop(std::move(drop_context));
 }
 #endif
 

@@ -9,6 +9,8 @@
 #include <optional>
 #include <string>
 
+#include "base/auto_reset.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/raw_ref.h"
 #include "base/time/time.h"
@@ -18,17 +20,13 @@
 
 class Profile;
 
-namespace extensions {
-class Extension;
-}  // namespace extensions
-
 namespace gfx {
 struct VectorIcon;
 }  // namespace gfx
 
-namespace user_prefs {
-class PrefRegistrySyncable;
-}  // namespace user_prefs
+namespace image_fetcher {
+class ImageFetcher;
+}  // namespace image_fetcher
 
 // The controller for a settings overridden dialog that manages settings
 // overridden by an extension. The user has the option to acknowledge or
@@ -36,11 +34,6 @@ class PrefRegistrySyncable;
 class ExtensionSettingsOverriddenDialog
     : public SettingsOverriddenDialogController {
  public:
-  // Preference key to store the timestamp when the simple override enforcement
-  // began. Used to grandfather in existing installations.
-  static constexpr char kSimpleOverrideBeginConfirmationTimestamp[] =
-      "extensions.simple_override_begin_confirmation_timestamp";
-
   struct Params {
     // Chromium style requires an explicit ctor - which means we need more than
     // one : (
@@ -83,12 +76,6 @@ class ExtensionSettingsOverriddenDialog
       const ExtensionSettingsOverriddenDialog&) = delete;
   ~ExtensionSettingsOverriddenDialog() override;
 
-  static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
-
-  // Returns true if the extension with the given `id` has already had settings
-  // overridden dialog shown for.
-  static bool HasShownFor(Profile& profile, const extensions::ExtensionId& id);
-
   // Returns true if the extension with the given `id` has already been
   // acknowledged.
   static bool HasAcknowledgedExtension(
@@ -96,20 +83,15 @@ class ExtensionSettingsOverriddenDialog
       const extensions::ExtensionId& id,
       const std::string& extension_acknowledged_preference_name);
 
-  // Returns true if a simple overridden extension should get a dialog shown.
-  static bool ShouldShowForSimpleOverrideExtension(
-      Profile& profile,
-      const extensions::Extension& extension);
-
   // SettingsOverriddenDialogController:
   bool ShouldShow() override;
   ShowParams GetShowParams() override;
+  image_fetcher::ImageFetcher* GetImageFetcher() override;
   void OnDialogWillBeShown() override;
   void HandleDialogResult(DialogResult result) override;
 
   // Sets a callback to be invoked when the dialog result is handled.
-  using DialogResultCallback =
-      base::OnceCallback<void(std::optional<DialogResult> result)>;
+  using DialogResultCallback = base::OnceCallback<void(DialogResult result)>;
   void SetDialogResultCallback(DialogResultCallback callback);
 
   // Potentially triggers a HaTS survey, for the trigger value supplied in
@@ -136,6 +118,11 @@ class ExtensionSettingsOverriddenDialog
       "Closed without user action";
 
  private:
+  // Returns true when the explicit-choice feature is enabled and the dialog
+  // parameters contain the information required for an explicit choice dialog
+  // (not all dialogs utilize the explicit choice UI).
+  bool UsesExplicitChoiceUi() const;
+
   // Disables the extension that controls the setting.
   void DisableControllingExtension();
 
@@ -143,12 +130,17 @@ class ExtensionSettingsOverriddenDialog
   // prompting.
   void AcknowledgeControllingExtension();
 
+  // Configuration, display content, and metrics metadata for the dialog.
   const Params params_;
 
   // The profile associated with the controller.
   const raw_ref<Profile> profile_;
 
   DialogResultCallback dialog_result_callback_;
+
+  // Holds the process-wide active-dialog lock while an explicit-choice dialog
+  // is open.
+  std::optional<base::AutoReset<bool>> active_dialog_reset_;
 
   // Time the dialog was shown.
   base::TimeTicks show_time_;

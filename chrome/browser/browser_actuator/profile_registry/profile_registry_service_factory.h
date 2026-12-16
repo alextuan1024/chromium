@@ -25,13 +25,14 @@ namespace browser_actuator {
 
 class ProfileRegistryService;
 
-// Creates a `ProfileRegistryService` for each non-ephemeral regular profile
-// when `kBrowserActuatorProfileRegistry` is enabled, Chrome runs from its
-// default user data directory, and the binary carries the
+// Creates a `ProfileRegistryService` for each regular profile when
+// `kBrowserActuatorProfileRegistry` is enabled, Chrome runs from its default
+// user data directory, and the binary carries the
 // `kLocalActuationKeychainAccessGroup` entitlement.
 class ProfileRegistryServiceFactory : public ProfileKeyedServiceFactory {
  public:
-  // Returns null if `profile` does not meet the conditions above.
+  // `profile` must be non-null. Returns null if the conditions above do not
+  // hold.
   static ProfileRegistryService* GetForProfile(Profile* profile);
   static ProfileRegistryServiceFactory* GetInstance();
 

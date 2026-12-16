@@ -5,11 +5,15 @@
 #ifndef CONTENT_PUBLIC_COMMON_CONTENT_CLIENT_H_
 #define CONTENT_PUBLIC_COMMON_CONTENT_CLIENT_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/time/time.h"
@@ -185,6 +189,18 @@ class CONTENT_EXPORT ContentClient {
   virtual scoped_refptr<base::RefCountedMemory> GetDataResourceBytes(
       int resource_id);
 
+  using ResourceBufferAllocator =
+      base::FunctionRef<base::span<uint8_t>(size_t)>;
+
+  // Like GetDataResourceBytes(), but writes the resource into the buffer
+  // returned by `allocate`, which is called once with the resource's non-zero
+  // size and must return either a span of exactly that size or an empty span to
+  // abort. This avoids an intermediate buffer when decompressing. Returns false
+  // if the resource is not available this way, is empty, or `allocate` returns
+  // an empty span.
+  virtual bool LoadDataResourceInto(int resource_id,
+                                    ResourceBufferAllocator allocate);
+
   // Returns the string contents of a resource given the resource id.
   virtual std::string GetDataResourceString(int resource_id);
 
@@ -200,9 +216,11 @@ class CONTENT_EXPORT ContentClient {
   virtual blink::OriginTrialPolicy* GetOriginTrialPolicy();
 
   // Cross-origin subframes are generally not allowed to display a file picker
-  // for security reasons. This method allows content embedders to specify
-  // whether a cross-origin subframe of a particular origin should be allowed to
-  // display the file picker.
+  // for security reasons. Contexts where
+  // `blink::StorageKey::IsThirdPartyContext()` is true are rejected
+  // unconditionally before this hook is consulted. Returns true if a
+  // cross-origin subframe of `origin` with a first-party `StorageKey` is
+  // allowed to display the file picker.
   //
   // For example, Chrome's built-in PDF viewer may be hosted in a cross-origin
   // subframe. To allow this viewer to function correctly, Chrome uses this

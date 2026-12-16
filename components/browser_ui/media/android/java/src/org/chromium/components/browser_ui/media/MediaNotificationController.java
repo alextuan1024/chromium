@@ -14,8 +14,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.os.Handler;
-import android.os.Looper;
+import android.os.MessageQueue;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
@@ -174,13 +175,7 @@ public class MediaNotificationController {
         public void queueNotification(MediaNotificationInfo mediaNotificationInfo) {
             assert mediaNotificationInfo != null;
             mController.schedulePendingIntentConstructionIfNeeded();
-            MediaNotificationInfo latestMediaNotificationInfo =
-                    mLastPendingInfo != null
-                            ? mLastPendingInfo
-                            : mController.mMediaNotificationInfo;
-
-            if (shouldIgnoreMediaNotificationInfo(
-                    latestMediaNotificationInfo, mediaNotificationInfo)) {
+            if (mController.shouldIgnoreMediaNotificationInfo(mediaNotificationInfo)) {
                 return;
             }
 
@@ -188,7 +183,7 @@ public class MediaNotificationController {
         }
 
         /**
-         * Clears the pending notification and `PendingIntentInitializer` task, and enter
+         * Clears the pending notification and `PendingIntentInitializer` tasks, and enters the
          * unthrottled state.
          */
         public void clearPendingNotifications() {
@@ -199,7 +194,7 @@ public class MediaNotificationController {
             mThrottleTask = null;
 
             if (mController.mPendingIntentInitializer != null) {
-                mController.mPendingIntentInitializer.clearDelayedTask();
+                mController.mPendingIntentInitializer.clearPendingTasks();
             }
         }
 
@@ -272,6 +267,9 @@ public class MediaNotificationController {
         // `MAX_INIT_WAIT_TIME_MILLIS`.
         @VisibleForTesting public @Nullable Runnable mSwipeInitTask;
 
+        // Idle handler to initialize the pending intent when the UI thread message queue is idle.
+        @VisibleForTesting public MessageQueue.@Nullable IdleHandler mIdleHandler;
+
         // Indicates whether the tasks to initialize the pending intent have been scheduled or not.
         private boolean mTasksScheduled;
 
@@ -300,7 +298,7 @@ public class MediaNotificationController {
                 return;
             }
 
-            clearDelayedTask();
+            clearPendingTasks();
             mController.mPendingIntentActionSwipe = mController.createPendingIntent(ACTION_SWIPE);
             mController.mPendingIntentInitializer = null;
         }
@@ -321,21 +319,29 @@ public class MediaNotificationController {
          */
         @VisibleForTesting
         public void scheduleIdleTask() {
-            Looper.myQueue()
-                    .addIdleHandler(
-                            () -> {
-                                createPendingIntentActionSwipeIfNeeded();
-                                return false;
-                            });
+            mIdleHandler =
+                    () -> {
+                        mIdleHandler = null;
+                        createPendingIntentActionSwipeIfNeeded();
+                        return false;
+                    };
+            mHandler.getLooper().getQueue().addIdleHandler(mIdleHandler);
         }
 
-        /** Clears the `mIdleSwipeInitTask` delayed task */
+        /**
+         * Cancels any scheduled delayed task and idle handler so initialization can be rescheduled.
+         */
         @VisibleForTesting
-        public void clearDelayedTask() {
+        public void clearPendingTasks() {
             if (mSwipeInitTask != null) {
                 mHandler.removeCallbacks(mSwipeInitTask);
                 mSwipeInitTask = null;
             }
+            if (mIdleHandler != null) {
+                mHandler.getLooper().getQueue().removeIdleHandler(mIdleHandler);
+                mIdleHandler = null;
+            }
+            mTasksScheduled = false;
         }
     }
 
@@ -763,7 +769,13 @@ public class MediaNotificationController {
 
         updateTimeOfLastPause(mediaNotificationInfo.isPaused);
 
+        MediaNotificationInfo oldInfo = mMediaNotificationInfo;
         mMediaNotificationInfo = mediaNotificationInfo;
+
+        if (MediaFeatureList.sOptimizeMediaNotificationUpdatesAndroid.isEnabled()
+                && tryUpdatePositionOnly(oldInfo, mediaNotificationInfo)) {
+            return;
+        }
 
         if (!mDelegate.useForegroundService()) {
             // Mirror the service path below: don't show a notification for media that starts out
@@ -816,6 +828,51 @@ public class MediaNotificationController {
         }
     }
 
+    /**
+     * Fast path for position-only updates on an already-displayed notification whose foreground
+     * state is unchanged: skips Notification/PendingIntent rebuilds and notify()/startForeground().
+     */
+    @RequiresNonNull("mMediaNotificationInfo")
+    private boolean tryUpdatePositionOnly(
+            @Nullable MediaNotificationInfo oldInfo, MediaNotificationInfo newInfo) {
+        boolean useForegroundService = mDelegate.useForegroundService();
+        boolean isNotificationShown =
+                useForegroundService
+                        ? (mService != null && mIsForeground == shouldBeForeground())
+                        : mServicelessNotificationShown;
+        if (oldInfo == null
+                || mMediaSession == null
+                || !newInfo.supportsPlayPause()
+                || !isNotificationShown
+                || !newInfo.equalsExceptPosition(oldInfo)) {
+            return false;
+        }
+
+        boolean durationChanged =
+                (oldInfo.mediaPosition == null) != (newInfo.mediaPosition == null)
+                        || (oldInfo.mediaPosition != null
+                                && newInfo.mediaPosition != null
+                                && oldInfo.mediaPosition.getDuration()
+                                        != newInfo.mediaPosition.getDuration());
+        if (!newInfo.isPrivate && durationChanged) {
+            mMediaSession.setMetadata(createMetadata());
+        }
+        mMediaSession.setPlaybackState(createPlaybackState());
+        return true;
+    }
+
+    boolean shouldIgnoreMediaNotificationInfo(MediaNotificationInfo newInfo) {
+        MediaNotificationInfo latestInfo =
+                mThrottler.mLastPendingInfo != null
+                        ? mThrottler.mLastPendingInfo
+                        : mMediaNotificationInfo;
+        return shouldIgnoreMediaNotificationInfo(latestInfo, newInfo);
+    }
+
+    boolean willShowNotificationImmediately() {
+        return mThrottler.mThrottleTask == null && mPendingIntentActionSwipe != null;
+    }
+
     private static boolean shouldIgnoreMediaNotificationInfo(
             @Nullable MediaNotificationInfo oldInfo, MediaNotificationInfo newInfo) {
         // If this is a web MediaSession notification, but we haven't yet gotten actions, then we
@@ -835,8 +892,8 @@ public class MediaNotificationController {
         if (mMediaNotificationInfo != null) {
             BaseNotificationManagerProxyFactory.create().cancel(mMediaNotificationInfo.id);
             mMediaNotificationInfo = null;
-            mTimeOfLastPauseMs = -1;
         }
+        mTimeOfLastPauseMs = -1;
 
         if (mMediaSession != null) {
             mMediaSession.setCallback(null);
@@ -908,11 +965,43 @@ public class MediaNotificationController {
         mThrottler.queueNotification(mediaNotificationInfo);
     }
 
-    public void hideNotification(int instanceId) {
-        if (mMediaNotificationInfo == null || instanceId != mMediaNotificationInfo.instanceId) {
-            return;
+    /**
+     * Hides the notification for {@code instanceId} and cancels any pending throttled update or
+     * initialization tasks owned by it.
+     *
+     * @return True if the controller was cleared and may be removed by the manager; false if
+     *     another instance still owns the active or pending notification.
+     */
+    public boolean hideNotification(int instanceId) {
+        MediaNotificationInfo pendingInfo = mThrottler.mLastPendingInfo;
+
+        // Another tab owns the pending notification: keep it queued, unless the closing tab is
+        // currently shown and needs to hand off (or clear if the pending tab is already paused).
+        if (pendingInfo != null && pendingInfo.instanceId != instanceId) {
+            if (mMediaNotificationInfo != null && mMediaNotificationInfo.instanceId == instanceId) {
+                if (pendingInfo.isPaused) {
+                    clearNotification();
+                    return true;
+                }
+                mThrottler.clearPendingNotifications();
+                queueNotification(pendingInfo);
+            }
+            return false;
         }
+
+        // If pendingInfo is non-null here, it belongs to instanceId. When another tab owns the
+        // shown notification, drop instanceId's queued replacement and re-sync the pause timestamp
+        // without clearing the shown notification.
+        if (mMediaNotificationInfo != null && mMediaNotificationInfo.instanceId != instanceId) {
+            if (pendingInfo != null) {
+                mThrottler.mLastPendingInfo = null;
+                updateTimeOfLastPause(mMediaNotificationInfo.isPaused);
+            }
+            return false;
+        }
+
         clearNotification();
+        return true;
     }
 
     /** Schedules the `mPendingIntentActionSwipe` construction if needed. */
@@ -1032,7 +1121,13 @@ public class MediaNotificationController {
         setMediaStyleLayoutForNotificationBuilder(mNotificationBuilder);
 
         mNotificationBuilder.setShowWhen(false);
-        mNotificationBuilder.setSmallIcon(mMediaNotificationInfo.notificationSmallIcon);
+        if (mMediaNotificationInfo.notificationSmallIconBitmap != null
+                && !mMediaNotificationInfo.isPrivate) {
+            mNotificationBuilder.setSmallIcon(
+                    Icon.createWithBitmap(mMediaNotificationInfo.notificationSmallIconBitmap));
+        } else {
+            mNotificationBuilder.setSmallIcon(mMediaNotificationInfo.notificationSmallIcon);
+        }
         mNotificationBuilder.setAutoCancel(false);
         mNotificationBuilder.setLocalOnly(true);
         // Do not group notifications when multiple media notifications are enabled.
@@ -1428,17 +1523,30 @@ public class MediaNotificationController {
         return success;
     }
 
+    private boolean detachForegroundService() {
+        if (!mIsForeground) return false;
+        mIsForeground = false;
+        if (mService == null) return false;
+
+        demoteInternal();
+        return true;
+    }
+
+    /**
+     * Detaches the controller from the Foreground Service without re-posting the notification, used
+     * when the caller immediately queues an updated notification.
+     */
+    void demoteWithoutNotify() {
+        detachForegroundService();
+    }
+
     /**
      * Demotes this controller's notification from the Foreground Service (FGS). This detaches the
      * notification from the shared foreground service, making it a normal background notification
      * that the user can swipe away or cancel.
      */
     public void demote() {
-        if (!mIsForeground) return;
-        mIsForeground = false;
-        if (mService == null) return;
-
-        demoteInternal();
+        if (!detachForegroundService()) return;
         updateNotification(/* shouldLogNotification= */ false);
     }
 

@@ -74,7 +74,8 @@ class CC_EXPORT SingleThreadProxy : public Proxy,
   void DismissUnboundedFrameSink() override;
   void SetUnboundedLocalSurfaceId(
       const viz::LocalSurfaceId& local_surface_id) override;
-  void DetachInputDelegateAndRenderFrameObserver() override;
+  void DetachInputDelegateAndRenderFrameObserver(
+      bool wait_for_completion) override;
   bool RequestedAnimatePending() override;
   void SetDeferMainFrameUpdate(bool defer_main_frame_update) override;
   void SetPauseRendering(bool pause_rendering,
@@ -229,6 +230,8 @@ class CC_EXPORT SingleThreadProxy : public Proxy,
   raw_ptr<LayerTreeHostSingleThreadDelegate> single_thread_delegate_;
 
   raw_ptr<TaskRunnerProvider> task_runner_provider_;
+
+  bool exclude_commit_and_draw_from_safety_checks_ = false;
 
   // Used on the Thread, but checked on main thread during
   // initialization/shutdown.

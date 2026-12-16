@@ -13,6 +13,7 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/layout/fill_layout.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
 
@@ -30,8 +31,6 @@ ClientView::ClientView(Widget* widget, View* contents_view)
 CloseRequestResult ClientView::OnWindowCloseRequested() {
   return CloseRequestResult::kCanClose;
 }
-
-void ClientView::WidgetClosing() {}
 
 int ClientView::NonClientHitTest(const gfx::Point& point) {
   return bounds().Contains(point) ? HTCLIENT : HTNOWHERE;

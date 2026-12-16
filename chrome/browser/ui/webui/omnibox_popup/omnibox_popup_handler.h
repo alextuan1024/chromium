@@ -29,12 +29,6 @@ class WebContents;
 
 class OmniboxController;
 
-// Returns the WebUI resource path or favicon URL for the DSE. In dark mode,
-// Google DSE uses the monochrome Super G icon.
-std::string GetDefaultSearchProviderIcon(
-    const TemplateURLService* template_url_service,
-    bool is_dark_mode);
-
 class OmniboxPopupHandler : public omnibox_popup::mojom::PageHandler,
                             public TemplateURLServiceObserver,
                             public ui::InputMethodObserver {
@@ -66,6 +60,8 @@ class OmniboxPopupHandler : public omnibox_popup::mojom::PageHandler,
 
   // omnibox_popup::mojom::PageHandler:
   void ShowContextMenu(const gfx::Point& point) override;
+  void ExecuteContextMenuAction(
+      omnibox_popup::mojom::ContextMenuActionPtr action) override;
   void CloseUI() override;
   void OnSelectionChanged(const gfx::Range& selection,
                           uint32_t sequence_number,
@@ -79,6 +75,8 @@ class OmniboxPopupHandler : public omnibox_popup::mojom::PageHandler,
   void OnPaste(const std::string& text,
                const gfx::Range& selection,
                uint32_t sequence_number) override;
+  void OnAcceptAdditionalText(const std::string& text,
+                              uint32_t sequence_number) override;
   void RequestInputState() override;
   void OpenAimPopup(bool via_keyboard) override;
   void OnCutOrCopy(uint32_t sequence_number,

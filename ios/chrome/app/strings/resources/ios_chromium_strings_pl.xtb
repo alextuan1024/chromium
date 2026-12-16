@@ -93,6 +93,7 @@ Dopóki nie usuniesz niektórych zakładek, nie będzie można zapisywać nowych
 <translation id="2640367368802736659">Wskazówka dotycząca Chromium: wyszukaj to, co widzisz, za pomocą Obiektywu Google</translation>
 <translation id="2650312721222849884">Aby widzieć swoje karty zawsze, kiedy korzystasz z Chromium, włącz synchronizację</translation>
 <translation id="2684230048001240293">Ustaw Chromium jako przeglądarkę domyślną, aby synchronizować karty, hasła i dane kart płatniczych na wszystkich urządzeniach</translation>
+<translation id="2718579559592158649">Wykonuj różne czynności, korzystając z automatycznego przeglądania w Chromium</translation>
 <translation id="2730884209570016437">Chromium nie może użyć aparatu, bo używa go już inna aplikacja</translation>
 <translation id="2798503587425057129">Otwiera listę Do przeczytania w Chromium.</translation>
 <translation id="28276745681323897">Możesz <ph name="BEGIN_LINK" />określić, jakie dane Chromium mają być zapisywane<ph name="END_LINK" /> na koncie Google.
@@ -286,11 +287,11 @@ Pamiętaj, że:
 <translation id="6680609900732453726">Chroń swoją prywatność podczas przeglądania dzięki uwierzytelnianiu urządzenia przy zamykaniu Chromium</translation>
 <translation id="6696512128741076907">Ustaw Chromium jako domyślną przeglądarkę, aby otwierać linki z innych aplikacji.</translation>
 <translation id="6752854822223394465">Twoja organizacja konfiguruje Chromium…</translation>
-<translation id="6777348401413221846">Wideo pełnoekranowe z instrukcjami, jak ustawić Chromium jako przeglądarkę domyślną: otwórz ustawienia Chromium na urządzeniu z iOS, kliknij „Domyślna przeglądarka” i wybierz Chromium.</translation>
 <translation id="6794054469102824109">Otwiera grę z dinozaurem w Chromium.</translation>
 <translation id="6820823224820483452">Przeglądarce Chromium nie udało się sprawdzić wszystkich haseł. Spróbuj ponownie jutro.</translation>
 <translation id="6830782797004194206">Loguj się szybciej dzięki autouzupełnianiu w Chromium</translation>
 <translation id="6831043979455480757">Tłumacz</translation>
+<translation id="6832746847700888936">Wypróbuj Gemini w Chromium</translation>
 <translation id="6852419005633611413">Szybszy dostęp do Chromium z Docka na ekranie głównym</translation>
 <translation id="6852799557929001644">Korzystaj z haseł w Chromium i innych ustawień w innych aplikacjach na tym urządzeniu.</translation>
 <translation id="6911341667534646387">Nadal korzystaj z danych Chromium na koncie Google</translation>
@@ -321,6 +322,7 @@ Twoje zaszyfrowane dane może odczytać tylko osoba znająca hasło. Nie jest on
 <translation id="7531461704633548377">Z Chromium</translation>
 <translation id="7554983317097061001">Wskazówka dotycząca Chromium: przenieś Chromium do Docka</translation>
 <translation id="7576863740961052505">Zarządzaj ustawieniami Chromium</translation>
+<translation id="7656340475565475526">Pozwól Chromium przeglądać strony za Ciebie</translation>
 <translation id="7674213385180944843">Wybierz Ustawienia &gt; Prywatność &gt; Aparat &gt; Chromium i włącz aparat.</translation>
 <translation id="7733418656985455268">Wskazówka dotycząca Chromium: wyszukuj za pomocą Obiektywu</translation>
 <translation id="7747820849741499258">Wyszukaj w Chromium</translation>
@@ -364,6 +366,7 @@ Twoje zaszyfrowane dane może odczytać tylko osoba znająca hasło. Nie jest on
 <translation id="8663480472502753423">Zawsze używaj aktualnej wersji Chromium</translation>
 <translation id="8671588626059602995">Otwieraj wszystkie linki w Chromium.</translation>
 <translation id="8685813584220679697">Zaloguj się w na tej stronie i w Chromium.</translation>
+<translation id="86879825373524322">Gemini w Chromium korzysta z automatycznego przeglądania, aby działać w kartach i pomagać w wykonywaniu różnych zadań, takich jak rezerwowanie terminów czy tworzenie koszyków na zakupy. Wyświetla swoje kroki i próbuje potwierdzić działania, zanim zrobi coś, co wymaga wykorzystania informacji poufnych. W każdej chwili możesz przerwać działanie lub przejąć pełną kontrolę.</translation>
 <translation id="8697693743327341604">Jeśli wybierzesz lub zignorujesz sugestię, Chromium dostosuje się tak, aby w przyszłości wyświetlać trafniejsze sugestie.</translation>
 <translation id="869832267508702259">Ustaw Chromium jako przeglądarkę domyślną, aby otrzymywać statystyki Gemini podczas przeglądania internetu</translation>
 <translation id="8698780336333802489">Importuj do Chromium</translation>

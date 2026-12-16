@@ -6,12 +6,19 @@
 
 #include "base/feature_list.h"
 #include "base/notreached.h"
+#include "build/build_config.h"
 #include "chrome/browser/performance_manager/policies/page_discarding_helper.h"
 #include "components/performance_manager/public/decorators/tab_page_decorator.h"
 #include "components/performance_manager/public/features.h"
 #include "components/performance_manager/public/user_tuning/prefs.h"
 #include "components/performance_manager/public/user_tuning/tab_revisit_tracker.h"
 #include "content/public/browser/browser_memory_coordinator.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "base/memory/weak_ptr.h"
+#include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/web_contents.h"
+#endif
 
 namespace performance_manager::policies {
 
@@ -105,7 +112,9 @@ void MemorySaverModePolicy::OnMemorySaverModeChanged(bool enabled) {
   memory_saver_mode_enabled_ = enabled;
 
   if (memory_saver_mode_enabled_) {
-    CHECK(active_discard_timers_.empty(), base::NotFatalUntil::M163);
+    // TODO(crbug.com/585517560): CHECK-exclusion: Convert to a CHECK once we
+    // are confident it won't be triggered.
+    DCHECK(active_discard_timers_.empty());
     StartAllDiscardTimers();
   } else {
     active_discard_timers_.clear();
@@ -151,6 +160,13 @@ void MemorySaverModePolicy::StartDiscardTimerIfEnabled(
     const TabPageDecorator::TabHandle* tab_handle,
     base::TimeDelta time_before_discard) {
   if (IsMemorySaverDiscardingEnabled()) {
+#if BUILDFLAG(IS_ANDROID)
+    if (base::WeakPtr<content::WebContents> contents =
+            tab_handle->page_node()->GetWebContents();
+        contents && !tabs::TabInterface::MaybeGetFromContents(contents.get())) {
+      return;
+    }
+#endif
     TabRevisitTracker* revisit_tracker =
         GetOwningGraph()->GetRegisteredObjectAs<TabRevisitTracker>();
     CHECK(revisit_tracker);
@@ -198,6 +214,14 @@ void MemorySaverModePolicy::DiscardPageTimerCallback(
   // possible to get here and for Memory Saver Mode to be off.
   CHECK(IsMemorySaverDiscardingEnabled(), base::NotFatalUntil::M163);
 
+#if BUILDFLAG(IS_ANDROID)
+  if (base::WeakPtr<content::WebContents> contents =
+          tab_handle->page_node()->GetWebContents();
+      contents && !tabs::TabInterface::MaybeGetFromContents(contents.get())) {
+    return;
+  }
+#endif
+
   // If the time elapsed according to `LiveTicks` is shorter than
   // `requested_time_before_discard`, it means that the device was in a
   // suspended state at some point between when the timer was started and now.
@@ -208,12 +232,12 @@ void MemorySaverModePolicy::DiscardPageTimerCallback(
   if (elapsed_not_suspended < requested_time_before_discard) {
     StartDiscardTimerIfEnabled(
         tab_handle, requested_time_before_discard - elapsed_not_suspended);
-  } else {
-    GetOwningGraph()
-        ->GetRegisteredObjectAs<PageDiscardingHelper>()
-        ->ImmediatelyDiscardMultiplePages(
-            {tab_handle->page_node()},
-            DiscardEligibilityPolicy::DiscardReason::PROACTIVE);
+  } else if (auto* helper =
+                 GetOwningGraph()
+                     ->GetRegisteredObjectAs<PageDiscardingHelper>()) {
+    helper->ImmediatelyDiscardMultiplePages(
+        {tab_handle->page_node()},
+        DiscardEligibilityPolicy::DiscardReason::PROACTIVE);
   }
 }
 

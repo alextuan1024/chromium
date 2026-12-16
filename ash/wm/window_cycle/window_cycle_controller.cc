@@ -62,13 +62,6 @@ enum class AltTabMode {
   kMaxValue = kCurrentDesk,
 };
 
-// Returns the most recently active window from the |window_list| or nullptr
-// if the list is empty.
-aura::Window* GetActiveWindow(
-    const WindowCycleController::WindowList& window_list) {
-  return window_list.empty() ? nullptr : window_list[0];
-}
-
 void ReportPossibleDesksSwitchStats(int active_desk_container_id_before_cycle) {
   // Report only for users who have 2 or more desks, since we're only interested
   // in seeing how users of Virtual Desks use window cycling.
@@ -335,6 +328,11 @@ void WindowCycleController::OnModeChanged(bool per_desk,
       per_desk ? AltTabMode::kCurrentDesk : AltTabMode::kAllDesks);
   base::UmaHistogramEnumeration(kAltTabModeSwitchSourceHistogramName, source);
 
+  // Updating the mode pref can select a window and cancel cycling.
+  if (!IsCycling()) {
+    return;
+  }
+
   // Announce the new mode and the updated window selection via ChromeVox.
   aura::Window* target_window = window_cycle_list_->GetTargetWindow();
   const std::string mode_switched_string = l10n_util::GetStringUTF8(
@@ -444,7 +442,6 @@ void WindowCycleController::SaveCurrentActiveDeskAndWindow(
     const WindowCycleController::WindowList& window_list) {
   active_desk_container_id_before_cycle_ =
       desks_util::GetActiveDeskContainerId();
-  active_window_before_window_cycle_ = GetActiveWindow(window_list);
 }
 
 void WindowCycleController::Step(WindowCyclingDirection direction,
@@ -466,6 +463,8 @@ void WindowCycleController::StopCycling() {
   event_filter_.reset();
 
   desks_observation_.Reset();
+  const aura::Window* active_window_before_window_cycle =
+      window_cycle_list_->active_window_before_window_cycle();
   window_cycle_list_.reset();
 
   // We can't use the MRU window list here to get the active window, since
@@ -476,14 +475,13 @@ void WindowCycleController::StopCycling() {
       window_util::GetActiveWindow();
 
   if (active_window_after_window_cycle != nullptr &&
-      active_window_before_window_cycle_ != active_window_after_window_cycle) {
+      active_window_before_window_cycle != active_window_after_window_cycle) {
     Shell::Get()->metrics()->task_switch_metrics_recorder().OnTaskSwitch(
         TaskSwitchSource::WINDOW_CYCLE_CONTROLLER);
 
     ReportPossibleDesksSwitchStats(active_desk_container_id_before_cycle_);
   }
 
-  active_window_before_window_cycle_ = nullptr;
   active_desk_container_id_before_cycle_ = kShellWindowId_Invalid;
   Shell::Get()->event_rewriter_controller()->SetAltDownRemappingEnabled(true);
 }
@@ -531,8 +529,10 @@ void WindowCycleController::OnAltTabModePrefChanged() {
   Step(WindowCyclingDirection::kForward,
        /*starting_alt_tab_or_switching_mode=*/true);
 
-  // Update tab slider button UI.
-  window_cycle_list_->OnModePrefsChanged();
+  // Update tab slider button UI if `Step()` did not cancel cycling.
+  if (IsCycling()) {
+    window_cycle_list_->OnModePrefsChanged();
+  }
 
   is_switching_mode_ = false;
 }

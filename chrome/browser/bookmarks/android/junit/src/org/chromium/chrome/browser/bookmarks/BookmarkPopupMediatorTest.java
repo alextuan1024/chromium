@@ -12,7 +12,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -30,7 +29,6 @@ import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.Mock;
-import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
@@ -73,6 +71,7 @@ public class BookmarkPopupMediatorTest {
     @Captor private ArgumentCaptor<Runnable> mModelLoadedCaptor;
     @Captor private ArgumentCaptor<Callback<Boolean>> mIsTrackedCallbackCaptor;
     @Captor private ArgumentCaptor<Callback<Boolean>> mSetTrackingCallbackCaptor;
+    @Captor private ArgumentCaptor<BookmarkModelObserver> mBookmarkModelObserverCaptor;
 
     private final BookmarkId mBookmarkId = new BookmarkId(1, BookmarkType.NORMAL);
     private final BookmarkId mParentId = new BookmarkId(2, BookmarkType.NORMAL);
@@ -116,6 +115,8 @@ public class BookmarkPopupMediatorTest {
                         /* dateLastOpened= */ 0,
                         /* isAccountBookmark= */ false);
 
+        when(mBookmarkModel.isBookmarkModelLoaded()).thenReturn(true);
+        when(mBookmarkModel.doesBookmarkExist(mBookmarkId)).thenReturn(true);
         when(mBookmarkModel.getBookmarkById(mBookmarkId)).thenReturn(mBookmarkItem);
         PriceTrackingUtilsJni.setInstanceForTesting(mMockPriceTrackingUtilsJni);
         when(mBookmarkModel.getBookmarkById(mParentId)).thenReturn(mParentItem);
@@ -135,35 +136,21 @@ public class BookmarkPopupMediatorTest {
 
     @Test
     public void testShowAndModelBinding() {
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         assertEquals(
                 mActivity.getString(R.string.bookmark_added),
                 mPropertyModel.get(BookmarkPopupProperties.HEADER_TEXT));
         assertEquals("Test Bookmark", mPropertyModel.get(BookmarkPopupProperties.TITLE));
         assertEquals("Test Folder", mPropertyModel.get(BookmarkPopupProperties.FOLDER_NAME));
-        verify(mBookmarkImageFetcher).fetchImageForBookmarkWithFaviconFallback(any(), eq(0), any());
+        verify(mBookmarkImageFetcher)
+                .fetchImageForBookmarkWithFaviconFallback(
+                        /* item= */ any(), /* imageSize= */ eq(0), /* callback= */ any());
     }
 
     @Test
     public void testShowAndModelBinding_EditMode() {
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
 
         assertEquals(
                 mActivity.getString(R.string.edit_bookmark),
@@ -175,24 +162,12 @@ public class BookmarkPopupMediatorTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void testShow_ImageFetching() {
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         verify(mBookmarkImageFetcher)
-                .fetchImageForBookmarkWithFaviconFallback(any(), eq(0), mCallbackCaptor.capture());
+                .fetchImageForBookmarkWithFaviconFallback(
+                        /* item= */ any(), /* imageSize= */ eq(0), mCallbackCaptor.capture());
 
         Drawable mockDrawable = mock(Drawable.class);
         mCallbackCaptor.getValue().onResult(mockDrawable);
@@ -201,24 +176,12 @@ public class BookmarkPopupMediatorTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void testShow_DestroyedBeforeCallback() {
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         verify(mBookmarkImageFetcher)
-                .fetchImageForBookmarkWithFaviconFallback(any(), eq(0), mCallbackCaptor.capture());
+                .fetchImageForBookmarkWithFaviconFallback(
+                        /* item= */ any(), /* imageSize= */ eq(0), mCallbackCaptor.capture());
 
         // Destroy mediator before callback returns
         mMediator.destroy();
@@ -232,24 +195,15 @@ public class BookmarkPopupMediatorTest {
 
     @Test
     public void testShow_DestroyedBeforeModelLoaded() {
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
         mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         // Destroy mediator before model loading callback runs
         mMediator.destroy();
 
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
+        verify(mBookmarkModel).finishLoadingBookmarkModel(mModelLoadedCaptor.capture());
 
         // Run the callback (it should be cancelled and not proceed)
-        runnableCaptor.getValue().run();
+        mModelLoadedCaptor.getValue().run();
 
         // Verify that properties were not bound since mediator was destroyed
         assertNull(mPropertyModel.get(BookmarkPopupProperties.TITLE));
@@ -286,11 +240,7 @@ public class BookmarkPopupMediatorTest {
                                 BookmarkDesktopPopupOutcome.SAVED)
                         .build();
 
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
 
         mPropertyModel.get(BookmarkPopupProperties.TITLE_CHANGED_LISTENER).onResult("New Title");
 
@@ -314,11 +264,7 @@ public class BookmarkPopupMediatorTest {
                                 BookmarkDesktopPopupOutcome.SAVED)
                         .build();
 
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         Runnable doneClickListener =
                 mPropertyModel.get(BookmarkPopupProperties.DONE_BUTTON_CLICK_LISTENER);
@@ -381,19 +327,8 @@ public class BookmarkPopupMediatorTest {
                         .build();
         when(mBookmarkModel.getPowerBookmarkMeta(mBookmarkId)).thenReturn(meta);
 
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
+        respondIsBookmarkPriceTracked(/* tracked= */ true);
 
         assertTrue(mPropertyModel.get(BookmarkPopupProperties.PRICE_TRACKING_VISIBLE));
         assertTrue(mPropertyModel.get(BookmarkPopupProperties.PRICE_TRACKING_ENABLED));
@@ -430,19 +365,7 @@ public class BookmarkPopupMediatorTest {
                         .build();
         when(mBookmarkModel.getPowerBookmarkMeta(mBookmarkId)).thenReturn(meta);
 
-        doAnswer(
-                        invocation -> {
-                            Callback<Boolean> cb = invocation.getArgument(2);
-                            cb.onResult(true);
-                            return null;
-                        })
-                .when(mMockPriceTrackingUtilsJni)
-                .isBookmarkPriceTracked(Mockito.any(), Mockito.anyLong(), Mockito.any());
-        mMediator.show(mBookmarkId, BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
-
-        ArgumentCaptor<Runnable> runnableCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mBookmarkModel).finishLoadingBookmarkModel(runnableCaptor.capture());
-        runnableCaptor.getValue().run();
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ true);
 
         // Visible would normally be true, but because shopping service is null, it should return
         // early
@@ -462,7 +385,9 @@ public class BookmarkPopupMediatorTest {
         verify(mPriceDropNotificationManager).createNotificationChannel();
         verifySubscribeRequested();
         // The subscribe request decides the switch, so the current state is not queried.
-        verify(mMockPriceTrackingUtilsJni, never()).isBookmarkPriceTracked(any(), anyLong(), any());
+        verify(mMockPriceTrackingUtilsJni, never())
+                .isBookmarkPriceTracked(
+                        /* profile= */ any(), /* bookmarkId= */ anyLong(), /* callback= */ any());
     }
 
     @Test
@@ -480,7 +405,11 @@ public class BookmarkPopupMediatorTest {
         assertTrue(mPropertyModel.get(BookmarkPopupProperties.PRICE_TRACKING_SWITCH_CHECKED));
         verify(mMockPriceTrackingUtilsJni, never())
                 .setPriceTrackingStateForBookmark(
-                        any(), anyLong(), anyBoolean(), any(), anyBoolean());
+                        /* profile= */ any(),
+                        /* bookmarkId= */ anyLong(),
+                        /* enabled= */ anyBoolean(),
+                        /* callback= */ any(),
+                        /* bookmarkCreatedForPriceTracking= */ anyBoolean());
     }
 
     @Test
@@ -511,7 +440,11 @@ public class BookmarkPopupMediatorTest {
                 mPropertyModel.get(BookmarkPopupProperties.HEADER_TEXT));
         verify(mMockPriceTrackingUtilsJni)
                 .setPriceTrackingStateForBookmark(
-                        any(), anyLong(), /* enabled= */ eq(false), any(), anyBoolean());
+                        /* profile= */ any(),
+                        /* bookmarkId= */ anyLong(),
+                        /* enabled= */ eq(false),
+                        /* callback= */ any(),
+                        /* bookmarkCreatedForPriceTracking= */ anyBoolean());
     }
 
     @Test
@@ -664,6 +597,46 @@ public class BookmarkPopupMediatorTest {
         verify(mPriceDropNotificationManager).createNotificationChannel();
     }
 
+    @Test
+    public void testBookmarkDeletedWhilePopupOpen_DismissesPopup() {
+        verify(mBookmarkModel).addObserver(mBookmarkModelObserverCaptor.capture());
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
+
+        mBookmarkModelObserverCaptor.getValue().bookmarkModelChanged();
+        verify(mDismissRunnable, never()).run();
+
+        when(mBookmarkModel.doesBookmarkExist(mBookmarkId)).thenReturn(false);
+        mBookmarkModelObserverCaptor.getValue().bookmarkModelChanged();
+
+        verify(mDismissRunnable).run();
+
+        mMediator.destroy();
+        verify(mBookmarkModel).removeObserver(mBookmarkModelObserverCaptor.getValue());
+    }
+
+    @Test
+    public void testActionsOnDeletedBookmark_SkipModelMutationsAndDismiss() {
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
+        when(mBookmarkModel.doesBookmarkExist(mBookmarkId)).thenReturn(false);
+
+        mPropertyModel.get(BookmarkPopupProperties.DONE_BUTTON_CLICK_LISTENER).run();
+        mPropertyModel.get(BookmarkPopupProperties.REMOVE_BUTTON_CLICK_LISTENER).run();
+        mPropertyModel.get(BookmarkPopupProperties.FOLDER_ROW_CLICK_LISTENER).run();
+
+        verify(mBookmarkModel, never()).setBookmarkTitle(any(), any());
+        verify(mBookmarkModel, never()).deleteBookmark(any());
+        verify(mBookmarkManagerOpener, never()).startEditActivity(any(), any(), any());
+        verify(mDismissRunnable, times(/* wantedNumberOfInvocations= */ 3)).run();
+    }
+
+    @Test
+    public void testShow_BookmarkMissingOnModelLoad_DismissesPopup() {
+        when(mBookmarkModel.getBookmarkById(mBookmarkId)).thenReturn(null);
+        showAndLoad(BookmarkPopupLaunchType.BOOKMARK, /* isNewBookmark= */ false);
+
+        verify(mDismissRunnable).run();
+    }
+
     private void showAndLoad(@BookmarkPopupLaunchType int launchType, boolean isNewBookmark) {
         mMediator.show(mBookmarkId, launchType, isNewBookmark);
         verify(mBookmarkModel).finishLoadingBookmarkModel(mModelLoadedCaptor.capture());
@@ -673,15 +646,17 @@ public class BookmarkPopupMediatorTest {
     private void respondIsBookmarkPriceTracked(boolean tracked) {
         verify(mMockPriceTrackingUtilsJni)
                 .isBookmarkPriceTracked(
-                        eq(mProfile), eq(mBookmarkId.getId()), mIsTrackedCallbackCaptor.capture());
+                        /* profile= */ eq(mProfile),
+                        /* bookmarkId= */ eq(mBookmarkId.getId()),
+                        mIsTrackedCallbackCaptor.capture());
         mIsTrackedCallbackCaptor.getValue().onResult(tracked);
     }
 
     private void verifySubscribeRequested() {
         verify(mMockPriceTrackingUtilsJni)
                 .setPriceTrackingStateForBookmark(
-                        eq(mProfile),
-                        eq(mBookmarkId.getId()),
+                        /* profile= */ eq(mProfile),
+                        /* bookmarkId= */ eq(mBookmarkId.getId()),
                         /* enabled= */ eq(true),
                         mSetTrackingCallbackCaptor.capture(),
                         /* bookmarkCreatedForPriceTracking= */ eq(false));

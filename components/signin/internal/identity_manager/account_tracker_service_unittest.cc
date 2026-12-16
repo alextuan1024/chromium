@@ -6,10 +6,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "base/auto_reset.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/memory/raw_ptr.h"
@@ -18,6 +21,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/values_test_util.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "components/image_fetcher/core/fake_image_decoder.h"
 #include "components/image_fetcher/core/image_data_fetcher.h"
@@ -28,6 +32,7 @@
 #include "components/signin/internal/identity_manager/account_capabilities_fetcher.h"
 #include "components/signin/internal/identity_manager/account_capabilities_fetcher_gaia.h"
 #include "components/signin/internal/identity_manager/account_fetcher_service.h"
+#include "components/signin/internal/identity_manager/account_info_util.h"
 #include "components/signin/internal/identity_manager/fake_account_fetcher_factory.h"
 #include "components/signin/internal/identity_manager/fake_profile_oauth2_token_service.h"
 #include "components/signin/public/base/avatar_icon_util.h"
@@ -51,6 +56,7 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/gfx/image/image_unittest_util.h"
+#include "url/gurl.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
@@ -314,13 +320,22 @@ class AccountTrackerServiceTest : public testing::Test {
     return result;
   }
 
-  void ClearAccountTrackerEvents() { account_tracker_events_.clear(); }
+  void ClearAccountTrackerEvents() {
+    account_tracker_events_.clear();
+    last_updated_account_.reset();
+  }
+
+  const std::optional<AccountInfo>& last_updated_account() const {
+    return last_updated_account_;
+  }
 
   void SeedAccountWithAvatarImage(AccountKey account_key) {
     account_tracker()->SeedAccountInfo(
         AccountInfo::Builder(AccountKeyToGaiaId(account_key),
                              AccountKeyToEmail(account_key))
             .SetAccountId(AccountKeyToAccountId(account_key))
+            .SetLastDownloadedAvatarUrlWithSize(
+                AccountKeyToPictureURLWithSize(account_key).spec())
             .SetAvatarImage(gfx::test::CreateImage(/*size=*/24))
             .Build());
   }
@@ -347,6 +362,7 @@ class AccountTrackerServiceTest : public testing::Test {
   }
 
   void OnAccountUpdated(const AccountInfo& ids) {
+    last_updated_account_ = ids;
     account_tracker_events_.emplace_back(UPDATED, ids.GetAccountId(),
                                          ids.GetGaiaId(),
                                          std::string(ids.GetEmail()));
@@ -379,14 +395,19 @@ class AccountTrackerServiceTest : public testing::Test {
   }
 
   std::string GenerateValidTokenInfoResponse(AccountKey account_key) {
+    return GenerateValidTokenInfoResponse(account_key,
+                                          AccountKeyToPictureURL(account_key));
+  }
+
+  std::string GenerateValidTokenInfoResponse(AccountKey account_key,
+                                             const std::string& picture_url) {
     return base::StringPrintf(
         kTokenInfoResponseFormat,
         AccountKeyToGaiaId(account_key).ToString().c_str(),
         AccountKeyToEmail(account_key).c_str(),
         AccountKeyToFullName(account_key).c_str(),
         AccountKeyToGivenName(account_key).c_str(),
-        AccountKeyToLocale(account_key).c_str(),
-        AccountKeyToPictureURL(account_key).c_str());
+        AccountKeyToLocale(account_key).c_str(), picture_url.c_str());
   }
 
   std::string GenerateIncompleteTokenInfoResponse(AccountKey account_key) {
@@ -430,6 +451,10 @@ class AccountTrackerServiceTest : public testing::Test {
 
   void SaveToPrefs(const AccountInfo& account) {
     account_tracker()->SaveToPrefs(account);
+  }
+
+  base::FilePath GetImagePathFor(const CoreAccountId& account_id) {
+    return account_tracker()->GetImagePathFor(account_id.ToString());
   }
 
  protected:
@@ -483,9 +508,13 @@ class AccountTrackerServiceTest : public testing::Test {
     // notified.
     EXPECT_TRUE(HasAccountInPrefs(*prefs(), expected_account_id));
 
-    account_tracker()->RemoveAccount(info.GetAccountId());
+    if (token_service()->RefreshTokenIsAvailable(info.GetAccountId())) {
+      token_service()->RevokeCredentials(info.GetAccountId());
+    } else {
+      account_tracker()->RemoveAccount(info.GetAccountId());
+    }
 
-    // `info` must remain valid after `RemoveAccount()` erases the entry from
+    // `info` must remain valid after removing the entry from
     // `AccountTrackerService`.
     EXPECT_EQ(info.GetAccountId(), expected_account_id);
     EXPECT_FALSE(info.GetGaiaId().empty());
@@ -498,6 +527,7 @@ class AccountTrackerServiceTest : public testing::Test {
   std::unique_ptr<AccountTrackerService> account_tracker_;
   raw_ptr<FakeAccountFetcherFactory> fake_account_fetcher_factory_;
   std::vector<TrackingEvent> account_tracker_events_;
+  std::optional<AccountInfo> last_updated_account_;
   base::RepeatingCallback<void(const AccountInfo&)> on_account_updated_action_;
 };
 
@@ -675,6 +705,179 @@ TEST_F(AccountTrackerServiceTest, TokenAvailable_UserInfo_ImageSuccess) {
       "Signin.AccountFetcher.AccountUserInfoFetchTime", 1);
   histogram_tester.ExpectUniqueSample(
       "Signin.AccountFetcher.AccountInfoFetchSuccess", true, 1);
+}
+
+TEST_F(AccountTrackerServiceTest, ForceRefreshUserInfo_FetchesFreshInfo) {
+  SimulateTokenAvailable(kAccountKeyAlpha);
+  ReturnAccountInfoFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountImageFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountCapabilitiesFetchSuccess(kAccountKeyAlpha);
+  ASSERT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  ASSERT_TRUE(account_fetcher()->AreAllAccountCapabilitiesFetched());
+  ASSERT_EQ(0, GetTestURLLoaderFactory()->NumPending());
+  ClearAccountTrackerEvents();
+
+  // The info is fresh, and is fetched again anyway. Capabilities are not
+  // refetched.
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  EXPECT_FALSE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_TRUE(account_fetcher()->AreAllAccountCapabilitiesFetched());
+  // A second call while the fetch is in flight doesn't start another one.
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  IssueAccessToken(kAccountKeyAlpha);
+  EXPECT_EQ(1, GetTestURLLoaderFactory()->NumPending());
+
+  // Nothing changed in the response, so no observer notification is sent and
+  // the image isn't downloaded again.
+  ReturnFetchResults(GaiaUrls::GetInstance()->oauth_user_info_url(),
+                     net::HTTP_OK,
+                     GenerateValidTokenInfoResponse(kAccountKeyAlpha));
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_TRUE(account_fetcher()->AreAllAccountCapabilitiesFetched());
+  EXPECT_EQ(0, GetTestURLLoaderFactory()->NumPending());
+  EXPECT_TRUE(CheckAccountTrackerEvents({}));
+  AccountInfo account_info = account_tracker()->GetAccountInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  EXPECT_TRUE(account_info.GetAvatarImage().has_value());
+  EXPECT_EQ(account_info.GetLastDownloadedAvatarUrlWithSize(),
+            AccountKeyToPictureURLWithSize(kAccountKeyAlpha));
+}
+
+TEST_F(AccountTrackerServiceTest, ForceRefreshUserInfo_DownloadsNewImage) {
+  SimulateTokenAvailable(kAccountKeyAlpha);
+  ReturnAccountInfoFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountImageFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountCapabilitiesFetchSuccess(kAccountKeyAlpha);
+  ASSERT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  ASSERT_TRUE(account_fetcher()->AreAllAccountCapabilitiesFetched());
+  ClearAccountTrackerEvents();
+
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  IssueAccessToken(kAccountKeyAlpha);
+  // The user changed their picture: the user info has a new picture URL.
+  static constexpr char kNewPictureUrl[] =
+      "https://example.com/-alpha/new/photo.jpg";
+  ReturnFetchResults(
+      GaiaUrls::GetInstance()->oauth_user_info_url(), net::HTTP_OK,
+      GenerateValidTokenInfoResponse(kAccountKeyAlpha, kNewPictureUrl));
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_TRUE(account_fetcher()->AreAllAccountCapabilitiesFetched());
+  ASSERT_EQ(1, GetTestURLLoaderFactory()->NumPending());
+
+  // Another fetch returning the same URL while the image is still downloading
+  // does not start a duplicate image fetch callback or observer notification
+  // (checked by the two `UPDATED` events below: one for UserInfo, one for the
+  // downloaded image).
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  IssueAccessToken(kAccountKeyAlpha);
+  ReturnFetchResults(
+      GaiaUrls::GetInstance()->oauth_user_info_url(), net::HTTP_OK,
+      GenerateValidTokenInfoResponse(kAccountKeyAlpha, kNewPictureUrl));
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_EQ(1, GetTestURLLoaderFactory()->NumPending());
+
+  // The new image is downloaded and replaces the old one.
+  GURL new_picture_url_with_size = signin::GetAvatarImageURLWithOptions(
+      GURL(kNewPictureUrl), signin::kAccountInfoImageSize,
+      /*no_silhouette=*/true);
+  ReturnFetchResults(new_picture_url_with_size, net::HTTP_OK, "new image data");
+  AccountInfo account_info = account_tracker()->GetAccountInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  EXPECT_TRUE(account_info.GetAvatarImage().has_value());
+  EXPECT_EQ(account_info.GetLastDownloadedAvatarUrlWithSize(),
+            new_picture_url_with_size);
+  EXPECT_TRUE(CheckAccountTrackerEvents({
+      TrackingEvent(UPDATED, AccountKeyToAccountId(kAccountKeyAlpha),
+                    AccountKeyToGaiaId(kAccountKeyAlpha),
+                    AccountKeyToEmail(kAccountKeyAlpha)),
+      TrackingEvent(UPDATED, AccountKeyToAccountId(kAccountKeyAlpha),
+                    AccountKeyToGaiaId(kAccountKeyAlpha),
+                    AccountKeyToEmail(kAccountKeyAlpha)),
+  }));
+}
+
+TEST_F(AccountTrackerServiceTest,
+       ForceRefreshUserInfo_IgnoresSupersededImageFetch) {
+  SimulateTokenAvailable(kAccountKeyAlpha);
+  // Complete the initial UserInfo fetch, leaving the initial image download
+  // pending.
+  ReturnAccountInfoFetchSuccess(kAccountKeyAlpha);
+  ASSERT_EQ(1, GetTestURLLoaderFactory()->NumPending());
+  ClearAccountTrackerEvents();
+
+  // A forced refresh returns a newer picture URL, superseding the in-flight
+  // initial image download.
+  static constexpr char kNewPictureUrl[] =
+      "https://example.com/-alpha/superseded-by/photo.jpg";
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  IssueAccessToken(kAccountKeyAlpha);
+  ReturnFetchResults(
+      GaiaUrls::GetInstance()->oauth_user_info_url(), net::HTTP_OK,
+      GenerateValidTokenInfoResponse(kAccountKeyAlpha, kNewPictureUrl));
+  ASSERT_EQ(2, GetTestURLLoaderFactory()->NumPending());
+
+  // The newer image completes first, then the stale initial image arrives late
+  // and must be ignored without overwriting the avatar or notifying observers.
+  GURL new_url_with_size = signin::GetAvatarImageURLWithOptions(
+      GURL(kNewPictureUrl), signin::kAccountInfoImageSize,
+      /*no_silhouette=*/true);
+  ReturnFetchResults(new_url_with_size, net::HTTP_OK, "new image");
+  ClearAccountTrackerEvents();
+
+  ReturnAccountImageFetchSuccess(kAccountKeyAlpha);
+  EXPECT_EQ(account_tracker()
+                ->GetAccountInfo(AccountKeyToAccountId(kAccountKeyAlpha))
+                .GetLastDownloadedAvatarUrlWithSize(),
+            new_url_with_size);
+  EXPECT_TRUE(CheckAccountTrackerEvents({}));
+}
+
+TEST_F(AccountTrackerServiceTest,
+       ForceRefreshUserInfo_NoOpBeforeNetworkEnabled) {
+  ResetAccountTracker();
+  SimulateTokenAvailable(kAccountKeyAlpha);
+  ReturnAccountInfoFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountImageFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountCapabilitiesFetchSuccess(kAccountKeyAlpha);
+
+  ResetAccountTrackerNetworkDisabled();
+  ASSERT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+
+  account_fetcher()->ForceRefreshUserInfo(
+      AccountKeyToAccountId(kAccountKeyAlpha));
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_EQ(0, GetTestURLLoaderFactory()->NumPending());
+
+  // Enabling network fetches does not replay forced refreshes requested before
+  // initialization.
+  account_fetcher()->EnableNetworkFetchesForTest();
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_EQ(0, GetTestURLLoaderFactory()->NumPending());
+}
+
+TEST_F(AccountTrackerServiceTest, ForceRefreshUserInfo_NoOpWhenUntracked) {
+  SimulateTokenAvailable(kAccountKeyAlpha);
+  ReturnAccountInfoFetchSuccess(kAccountKeyAlpha);
+  ReturnAccountImageFetchSuccess(kAccountKeyAlpha);
+  const CoreAccountId account_id = AccountKeyToAccountId(kAccountKeyAlpha);
+
+  account_fetcher()->ForceRefreshUserInfo(CoreAccountId());
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+
+  // Stop tracking the account while its refresh token still exists (reproducing
+  // crbug.com/40283608).
+  account_tracker()->RemoveAccount(account_id);
+  ASSERT_TRUE(account_tracker()->GetAccountInfo(account_id).IsEmpty());
+
+  account_fetcher()->ForceRefreshUserInfo(account_id);
+  EXPECT_TRUE(account_fetcher()->IsAllUserInfoFetched());
+  EXPECT_EQ(0, GetTestURLLoaderFactory()->NumPending());
+  EXPECT_TRUE(account_tracker()->GetAccountInfo(account_id).IsEmpty());
 }
 
 TEST_F(AccountTrackerServiceTest, TokenAvailable_UserInfo_ImageFailure) {
@@ -1308,6 +1511,136 @@ TEST_F(AccountTrackerServiceTest, SeedAccountInfoFull) {
   EXPECT_EQ(info.GetGaiaId(), stored_info.GetGaiaId());
   EXPECT_NE(invalid_info.GetGivenName(), stored_info.GetGivenName());
   EXPECT_TRUE(CheckAccountTrackerEvents({}));
+}
+
+TEST_F(AccountTrackerServiceTest, SeedAccountInfoWithAvatarImage) {
+  base::ScopedTempDir scoped_user_data_dir;
+  ASSERT_TRUE(scoped_user_data_dir.CreateUniqueTempDir());
+  ResetAccountTrackerWithPersistence(scoped_user_data_dir.GetPath());
+
+  const std::string image_url =
+      AccountKeyToPictureURLWithSize(kAccountKeyAlpha).spec();
+  const AccountInfo alpha_info =
+      AccountInfo::Builder(AccountKeyToGaiaId(kAccountKeyAlpha),
+                           AccountKeyToEmail(kAccountKeyAlpha))
+          .SetFullName(AccountKeyToFullName(kAccountKeyAlpha))
+          .SetAvatarUrl(AccountKeyToPictureURL(kAccountKeyAlpha))
+          .SetLastDownloadedAvatarUrlWithSize(image_url)
+          .SetAvatarImage(gfx::test::CreateImage(/*size=*/24))
+          .Build();
+
+  const CoreAccountId alpha_id = account_tracker()->SeedAccountInfo(alpha_info);
+
+  // Seeding a new account with an avatar image should fire only a single
+  // update notification that already includes the avatar image and URL.
+  EXPECT_TRUE(CheckAccountTrackerEvents({
+      TrackingEvent(UPDATED, alpha_id, alpha_info.GetGaiaId(),
+                    std::string(alpha_info.GetEmail())),
+  }));
+  ASSERT_TRUE(last_updated_account().has_value());
+  EXPECT_EQ(alpha_info.GetFullName(), last_updated_account()->GetFullName());
+  ASSERT_TRUE(last_updated_account()->GetAvatarImage().has_value());
+  EXPECT_EQ(24, last_updated_account()->GetAvatarImage()->Width());
+  EXPECT_EQ(image_url,
+            last_updated_account()->GetLastDownloadedAvatarUrlWithSize());
+
+  // The avatar URL must not be persisted in prefs until the image write
+  // succeeds on disk.
+  const base::ListValue& account_prefs = prefs()->GetList(prefs::kAccountInfo);
+  ASSERT_EQ(1u, account_prefs.size());
+  EXPECT_THAT(account_prefs[0],
+              base::test::DictionaryHasValue(
+                  std::string(signin::kLastDownloadedImageURLWithSizeKey),
+                  base::Value("")));
+
+  // Wait for the avatar image to be saved to disk and verify the URL is now
+  // persisted to prefs.
+  task_environment_.RunUntilIdle();
+  EXPECT_THAT(prefs()->GetList(prefs::kAccountInfo)[0],
+              base::test::DictionaryHasValue(
+                  std::string(signin::kLastDownloadedImageURLWithSizeKey),
+                  base::Value(image_url)));
+  EXPECT_TRUE(base::PathExists(GetImagePathFor(alpha_id)));
+
+  // Seed a second account with an avatar image but no URL (mirroring Android).
+  const AccountInfo beta_info =
+      AccountInfo::Builder(AccountKeyToGaiaId(kAccountKeyBeta),
+                           AccountKeyToEmail(kAccountKeyBeta))
+          .SetFullName(AccountKeyToFullName(kAccountKeyBeta))
+          .SetAvatarImage(gfx::test::CreateImage(/*size=*/24))
+          .Build();
+  const CoreAccountId beta_id = account_tracker()->SeedAccountInfo(beta_info);
+
+  EXPECT_TRUE(CheckAccountTrackerEvents({
+      TrackingEvent(UPDATED, beta_id, beta_info.GetGaiaId(),
+                    std::string(beta_info.GetEmail())),
+  }));
+  ASSERT_TRUE(last_updated_account().has_value());
+  ASSERT_TRUE(last_updated_account()->GetAvatarImage().has_value());
+  EXPECT_EQ(24, last_updated_account()->GetAvatarImage()->Width());
+  EXPECT_FALSE(
+      last_updated_account()->GetLastDownloadedAvatarUrlWithSize().has_value());
+
+  task_environment_.RunUntilIdle();
+  ASSERT_EQ(2u, prefs()->GetList(prefs::kAccountInfo).size());
+  EXPECT_THAT(prefs()->GetList(prefs::kAccountInfo)[1],
+              base::test::DictionaryHasValue(
+                  std::string(signin::kLastDownloadedImageURLWithSizeKey),
+                  base::Value("")));
+  EXPECT_TRUE(base::PathExists(GetImagePathFor(beta_id)));
+
+  ResetAccountTracker();
+  ASSERT_TRUE(scoped_user_data_dir.Delete());
+}
+
+TEST_F(AccountTrackerServiceTest,
+       SeedAccountInfoDoesNotOverwriteExistingAvatar) {
+  const std::string image_url =
+      AccountKeyToPictureURLWithSize(kAccountKeyAlpha).spec();
+  const CoreAccountId account_id = account_tracker()->SeedAccountInfo(
+      AccountInfo::Builder(AccountKeyToGaiaId(kAccountKeyAlpha),
+                           AccountKeyToEmail(kAccountKeyAlpha))
+          .SetFullName(AccountKeyToFullName(kAccountKeyAlpha))
+          .SetLastDownloadedAvatarUrlWithSize(image_url)
+          .SetAvatarImage(gfx::test::CreateImage(/*size=*/24))
+          .Build());
+  ClearAccountTrackerEvents();
+
+  // Re-seeding an existing account with a different avatar image and no other
+  // changes should not overwrite the avatar or notify observers.
+  account_tracker()->SeedAccountInfo(
+      AccountInfo::Builder(AccountKeyToGaiaId(kAccountKeyAlpha),
+                           AccountKeyToEmail(kAccountKeyAlpha))
+          .SetLastDownloadedAvatarUrlWithSize("https://example.com/other.png")
+          .SetAvatarImage(gfx::test::CreateImage(/*size=*/32))
+          .Build());
+  EXPECT_TRUE(CheckAccountTrackerEvents({}));
+  AccountInfo stored_info = account_tracker()->GetAccountInfo(account_id);
+  ASSERT_TRUE(stored_info.GetAvatarImage().has_value());
+  EXPECT_EQ(24, stored_info.GetAvatarImage()->Width());
+  EXPECT_EQ(image_url, stored_info.GetLastDownloadedAvatarUrlWithSize());
+
+  // Re-seeding with a non-avatar field change and a different avatar image
+  // should notify once with the new field while preserving the original avatar
+  // and URL.
+  account_tracker()->SeedAccountInfo(
+      AccountInfo::Builder(AccountKeyToGaiaId(kAccountKeyAlpha),
+                           AccountKeyToEmail(kAccountKeyAlpha))
+          .SetGivenName(AccountKeyToGivenName(kAccountKeyAlpha))
+          .SetLastDownloadedAvatarUrlWithSize("https://example.com/other.png")
+          .SetAvatarImage(gfx::test::CreateImage(/*size=*/32))
+          .Build());
+  EXPECT_TRUE(CheckAccountTrackerEvents({
+      TrackingEvent(UPDATED, account_id, AccountKeyToGaiaId(kAccountKeyAlpha),
+                    AccountKeyToEmail(kAccountKeyAlpha)),
+  }));
+  ASSERT_TRUE(last_updated_account().has_value());
+  EXPECT_EQ(AccountKeyToGivenName(kAccountKeyAlpha),
+            last_updated_account()->GetGivenName());
+  ASSERT_TRUE(last_updated_account()->GetAvatarImage().has_value());
+  EXPECT_EQ(24, last_updated_account()->GetAvatarImage()->Width());
+  EXPECT_EQ(image_url,
+            last_updated_account()->GetLastDownloadedAvatarUrlWithSize());
 }
 
 TEST_F(AccountTrackerServiceTest, UpgradeToFullAccountInfo) {
@@ -2124,9 +2457,21 @@ TEST_F(AccountTrackerServiceTest, RemoveAccountDuringAccountUpdates) {
       base::BindOnce(&AccountTrackerService::SetIsAdvancedProtectionAccount,
                      base::Unretained(account_tracker()), account_id, true));
 
-  // Removal during `SeedAccountInfo()` with a non-empty avatar image.
+  // Removal during `SeedAccountInfo()` with a non-empty avatar image and disk
+  // persistence enabled.
+  base::ScopedTempDir scoped_user_data_dir;
+  ASSERT_TRUE(scoped_user_data_dir.CreateUniqueTempDir());
+  ResetAccountTrackerWithPersistence(scoped_user_data_dir.GetPath());
   TestRemoveAccountDuringUpdate(
       kAccountKeyAlpha,
       base::BindOnce(&AccountTrackerServiceTest::SeedAccountWithAvatarImage,
                      base::Unretained(this), kAccountKeyAlpha));
+  // Flush the queued `SaveImage` -> `RemoveImage` disk tasks and the
+  // `OnAccountImageUpdated()` reply while `account_tracker()` is still alive.
+  task_environment_.RunUntilIdle();
+  EXPECT_THAT(account_tracker()->GetAccounts(), IsEmpty());
+  EXPECT_THAT(prefs()->GetList(prefs::kAccountInfo), IsEmpty());
+  EXPECT_FALSE(base::PathExists(GetImagePathFor(account_id)));
+  ResetAccountTracker();
+  ASSERT_TRUE(scoped_user_data_dir.Delete());
 }

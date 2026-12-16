@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "base/auto_reset.h"
 #include "base/component_export.h"
@@ -18,6 +20,10 @@ namespace fake_ml {
 inline constexpr char kFakeToolCallId[] = "fake_call_1";
 inline constexpr char kFakeToolName[] = "fake_tool";
 
+// The fake ChromeML API fails to append a declaration of a tool with this
+// name, like a real session does for tools it can't be constrained to call.
+inline constexpr char kFakeInvalidToolName[] = "fake_invalid_tool";
+
 // Format prefixes used by PieceToString for tool-related input pieces.
 inline constexpr char kToolDeclPrefix[] = "[ToolDecl:";
 inline constexpr char kToolCallPrefix[] = "[ToolCall:";
@@ -25,6 +31,10 @@ inline constexpr char kToolRespPrefix[] = "[ToolResp:";
 
 // Fake ASR stream output values returned by the fake ChromeML API.
 inline constexpr char kFakeAsrTranscript[] = "test";
+// Final transcript emitted when a fake ASR stream that received audio is
+// ended, mimicking the final results for the remaining audio. Unlike the
+// regular transcript, its timestamps are zero.
+inline constexpr char kFakeAsrEndOfStreamTranscript[] = "end of stream";
 // Test audio start and end timestamps in microseconds (1.0s and 2.5s).
 inline constexpr int64_t kFakeAsrStartTimeMicros = 1000000;
 inline constexpr int64_t kFakeAsrEndTimeMicros = 2500000;
@@ -42,6 +52,7 @@ struct CapturedAsrStreamOptions {
   int32_t final_decoder_prefill_backoff = 0;
 };
 
+COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE)
 const ChromeMLAPI* GetFakeMlApi();
 
 COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE)
@@ -58,6 +69,53 @@ void ResetLastAsrStreamOptionsForTesting();
 // destroyed.
 COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE)
 base::AutoReset<bool> EnableCalculateTokensDecodedForTesting();
+
+// Describes a tool call to emit from `SessionGenerate()` in tests.
+struct COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE) FakeToolCall {
+  FakeToolCall();
+  FakeToolCall(std::string call_id,
+               std::string name,
+               std::string arguments_json = R"({"arg":"value"})");
+  FakeToolCall(const FakeToolCall&);
+  FakeToolCall(FakeToolCall&&);
+  FakeToolCall& operator=(const FakeToolCall&);
+  FakeToolCall& operator=(FakeToolCall&&);
+  ~FakeToolCall();
+
+  std::string call_id;
+  std::string name;
+  std::string arguments_json;
+};
+
+// Describes a single `ChromeMLExecutionOutput` callback carrying tool calls and
+// optional accompanying `text` / `thought` emitted from `SessionGenerate()`.
+struct COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE) FakeToolCallBatch {
+  FakeToolCallBatch();
+  explicit FakeToolCallBatch(std::vector<FakeToolCall> tool_calls,
+                             std::optional<std::string> text = std::nullopt,
+                             std::optional<std::string> thought = std::nullopt);
+  FakeToolCallBatch(const FakeToolCallBatch&);
+  FakeToolCallBatch(FakeToolCallBatch&&);
+  FakeToolCallBatch& operator=(const FakeToolCallBatch&);
+  FakeToolCallBatch& operator=(FakeToolCallBatch&&);
+  ~FakeToolCallBatch();
+
+  std::vector<FakeToolCall> tool_calls;
+  std::optional<std::string> text;
+  std::optional<std::string> thought;
+};
+
+// Overrides the tool calls emitted by `SessionGenerate()` while alive. Each
+// batch is emitted via a separate `ChromeMLExecutionOutput` callback when tool
+// declarations have been appended to the session.
+class COMPONENT_EXPORT(ON_DEVICE_MODEL_FAKE) ScopedFakeToolCalls {
+ public:
+  explicit ScopedFakeToolCalls(std::vector<std::vector<FakeToolCall>> batches);
+  explicit ScopedFakeToolCalls(std::vector<FakeToolCallBatch> batches);
+  ScopedFakeToolCalls(const ScopedFakeToolCalls&) = delete;
+  ScopedFakeToolCalls& operator=(const ScopedFakeToolCalls&) = delete;
+  ~ScopedFakeToolCalls();
+};
 
 }  // namespace fake_ml
 

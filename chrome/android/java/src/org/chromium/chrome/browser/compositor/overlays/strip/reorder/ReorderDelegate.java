@@ -13,7 +13,6 @@ import android.view.View;
 import androidx.annotation.IntDef;
 
 import org.chromium.base.MathUtils;
-import org.chromium.base.Token;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.supplier.SettableNullableObservableSupplier;
@@ -27,8 +26,10 @@ import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutTab;
 import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutTabDelegate;
 import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutUtils;
 import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutView;
+import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab_ui.ActionConfirmationManager;
 import org.chromium.chrome.browser.tabmodel.TabModel;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.base.LocalizationUtils;
 
 import java.lang.annotation.Retention;
@@ -235,7 +236,7 @@ public class ReorderDelegate {
             ActionConfirmationManager actionConfirmationManager,
             Supplier<Float> tabWidthSupplier,
             Supplier<Float> pinnedTabsBoundarySupplier,
-            SettableNullableObservableSupplier<Token> groupIdToHideSupplier,
+            SettableNullableObservableSupplier<TabGroupId> groupIdToHideSupplier,
             View containerView) {
         mStripUpdateDelegate = stripUpdateDelegate;
         mScrollDelegate = scrollDelegate;
@@ -327,6 +328,8 @@ public class ReorderDelegate {
             PointF startPoint,
             @ReorderType int reorderType) {
         assert mInitialized && mActiveStrategy == null && !getInReorderMode();
+        // TODO(crbug.com/590252900): Re-enable reorder once Split View reorder lands.
+        if (hasAnySplitTab()) return;
         mActiveStrategy = getReorderStrategy(interactingView, reorderType);
 
         // Set initial state
@@ -431,6 +434,14 @@ public class ReorderDelegate {
         return mActiveStrategy != null ? mActiveStrategy.getInteractingView() : null;
     }
 
+    private boolean hasAnySplitTab() {
+        for (int i = 0; i < mModel.getCount(); i++) {
+            Tab tab = mModel.getTabAt(i);
+            if (tab != null && tab.getSplitTabId() != null) return true;
+        }
+        return false;
+    }
+
     private float computeScrollOffsetDeltaForAutoScroll(
             long time, float leftBound, float rightBound) {
         // 1. Track the delta time since the last auto scroll.
@@ -458,8 +469,8 @@ public class ReorderDelegate {
         final float dragRange = REORDER_EDGE_SCROLL_START_MAX_DP - REORDER_EDGE_SCROLL_START_MIN_DP;
         final float leftMinX = REORDER_EDGE_SCROLL_START_MIN_DP + leftBound;
         final float leftMaxX = REORDER_EDGE_SCROLL_START_MAX_DP + leftBound;
-        final float rightMinX = rightBound - leftBound - REORDER_EDGE_SCROLL_START_MIN_DP;
-        final float rightMaxX = rightBound - leftBound - REORDER_EDGE_SCROLL_START_MAX_DP;
+        final float rightMinX = rightBound - REORDER_EDGE_SCROLL_START_MIN_DP;
+        final float rightMaxX = rightBound - REORDER_EDGE_SCROLL_START_MAX_DP;
 
         // 3. See if the current draw position is in one of the gutters and figure out how far in.
         // Note that we only allow scrolling in each direction if the user has already manually
@@ -509,6 +520,7 @@ public class ReorderDelegate {
     public boolean handleDropForExternalView(
             StripLayoutGroupTitle[] groupTitles, List<Integer> tabIds, int dropIndex) {
         assert mInitialized && mExternalViewDragDropReorderStrategy != null;
+        if (hasAnySplitTab()) return false;
         return mExternalViewDragDropReorderStrategy.handleDrop(groupTitles, tabIds, dropIndex);
     }
 
@@ -534,6 +546,7 @@ public class ReorderDelegate {
         if (mActiveStrategy != null && getInReorderMode()) {
             stopReorderMode(stripViews, groupTitles, /* isDragCancelled= */ false);
         }
+        if (hasAnySplitTab()) return;
 
         // Set reorder state, then trigger reorder. Intentionally does not use #startReorderMode.
         mInReorderModeSupplier.set(true);

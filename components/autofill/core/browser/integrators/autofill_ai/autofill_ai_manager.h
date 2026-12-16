@@ -67,12 +67,23 @@ class AutofillAiManager
       const FormStructure& form,
       const FormFieldData& trigger_field);
 
-  // Attempts to display an import bubble or wallet reminder notice for `form`
-  // if Autofill AI is interested in the form. Returns whether an import bubble
-  // or a wallet reminder notice was displayed to the user. Also contains
-  // metric logging logic.
+  // Records submission metrics for `form`. If `allow_prompt` is true and
+  // Autofill AI is interested in `form`, attempts to display an import
+  // (save/update/migration) bubble. If `allow_prompt` is false, eligible
+  // candidates are still evaluated to record prompt suppression metrics
+  // (`Autofill.Ai.PromptSuppression.*` and
+  // `Autofill.Ai.PromptSuppressionWithCause.*`) as suppressed without
+  // displaying any bubble or fetching Wallet upsert details. Returns true if
+  // displaying an import bubble was initiated (either synchronously or
+  // asynchronously after fetching Wallet upsert details).
   virtual bool OnFormSubmitted(const FormStructure& form,
-                               ukm::SourceId ukm_source_id);
+                               ukm::SourceId ukm_source_id,
+                               bool allow_prompt);
+
+  // Displays a `kWalletPass` Wallet reminder notice if the last accepted
+  // suggestion on `form` was for an eligible saved Wallet pass. Returns true if
+  // a notice was initiated.
+  virtual bool MaybeShowWalletReminderNotice(const FormStructure& form);
 
   // TODO(crbug.com/389629573): The "On*" methods below are used only for
   // logging purposes. Explore different approaches.
@@ -84,7 +95,6 @@ class AutofillAiManager
       const AutofillSuggestionDelegate::SuggestionUiMetadata& metadata,
       ukm::SourceId ukm_source_id,
       UpdateSuggestionsCallback update_suggestions_callback);
-  virtual void OnFormSeen(const FormStructure& form);
   virtual void OnFormInteracted(const FormStructure& form,
                                 const AutofillField& field,
                                 ukm::SourceId ukm_source_id);
@@ -99,6 +109,9 @@ class AutofillAiManager
                                        ukm::SourceId ukm_source_id);
 
   // AutofillManager::Observer:
+  void OnFieldTypesDetermined(AutofillManager& manager,
+                              FormGlobalId form_id,
+                              FieldTypeSource source) override;
   void OnAfterLoadedServerPredictions(
       AutofillManager& manager,
       base::span<const FormGlobalId> forms) override;
@@ -206,13 +219,15 @@ class AutofillAiManager
       base::span<const EntityInstance> saved_entities,
       const FormStructure& form) const;
 
-  // Attempts to display an import bubble for `form` if Autofill AI is
-  // interested in the form. Returns whether an import bubble will be shown.
-  bool MaybeImportForm(const FormStructure& form, ukm::SourceId ukm_source_id);
-
-  // Displays a Wallet reminder notice if the last accepted suggestion on `form`
-  // was for an eligible saved Wallet pass. Returns true if a notice was shown.
-  bool MaybeShowWalletReminderNotice(const FormStructure& form);
+  // Evaluates import candidates for `form` and records prompt suppression
+  // metrics (`Autofill.Ai.PromptSuppression.*` and
+  // `Autofill.Ai.PromptSuppressionWithCause.*`). If `allow_prompt` is true and
+  // Autofill AI is interested in `form`, attempts to display an import bubble.
+  // Returns true if displaying an import bubble was initiated (either
+  // synchronously or asynchronously after fetching Wallet upsert details).
+  bool MaybeImportForm(const FormStructure& form,
+                       ukm::SourceId ukm_source_id,
+                       bool allow_prompt);
 
   // Handles the logic that needs to run when an import prompt is closed.
   void HandlePromptResult(

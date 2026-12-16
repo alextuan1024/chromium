@@ -22,7 +22,7 @@ import type {BigBuffer} from '//resources/mojo/mojo/public/mojom/base/big_buffer
 import type {UnguessableToken} from '//resources/mojo/mojo/public/mojom/base/unguessable_token.mojom-webui.js';
 import type {Url} from '//resources/mojo/url/mojom/url.mojom-webui.js';
 
-import {ComposeboxFile, ComposeboxFileValidationError, ComposeboxInputModel, ContextType, ContextualSearchInputStateDeletionType, FILE_VALIDATION_ERRORS_MAP, getFileMimeType, getLoadTimeBoolean, getLoadTimeInteger, isContextUploadStatusTerminal, isHeifImage, isValidTabId, mapUploadErrorToProcessFilesError, ProcessFilesError, recordBoolean, recordContextAdditionMethod, recordContextualElementClickedMetric, recordEnumerationValue, recordInputTypeShown, recordModelModeSelection, recordModelModeShown, recordRichImageSuggestClicked, recordSingleTabMenuItemAction, recordToolModeSelection, recordToolModeShown, recordUserAction, SingleTabMenuItemAction, SingleTabType, SubmitButtonIconType, TabSuggestionsState, VoiceSearchAction} from './common.js';
+import {ComposeboxFile, ComposeboxFileValidationError, ComposeboxInputModel, ContextType, ContextualSearchInputStateDeletionType, FILE_VALIDATION_ERRORS_MAP, getFileMimeType, getLoadTimeBoolean, getLoadTimeInteger, hasAllowedInputs, isContextUploadStatusTerminal, isHeifImage, isValidTabId, mapUploadErrorToProcessFilesError, ProcessFilesError, recordBoolean, recordContextAdditionMethod, recordContextualElementClickedMetric, recordEnumerationValue, recordInputTypeShown, recordModelModeSelection, recordModelModeShown, recordRichImageSuggestClicked, recordSingleTabMenuItemAction, recordToolModeSelection, recordToolModeShown, recordUserAction, SingleTabMenuItemAction, SingleTabType, SubmitButtonIconType, TabSuggestionsState, VoiceSearchAction} from './common.js';
 import type {BrowserFileUpload, ComposeboxFuseboxActionRequest, ComposeboxState, ContextualUpload, DriveUpload, TabUpload} from './common.js';
 import type {PageHandlerRemote} from './composebox.mojom-webui.js';
 import {AimButtonMode} from './composebox_aim_button.js';
@@ -99,13 +99,14 @@ export const ComposeboxEmbedderMixin =
               type: Boolean,
             },
             showMenuOnClick: {type: Boolean},
+            unboundedMenuEnabled: {type: Boolean},
             submitButtonIconType: {type: String},
             isCanvasQuerySubmitted: {type: Boolean},
             canSubmitFilesAndInput: {
               type: Boolean,
               reflect: true,
             },
-            contextMenuEnabled: {type: Boolean},
+            contextMenuEnabled: {type: Boolean, reflect: true},
             errorMessage: {type: String},
             attachedContext: {type: Object},
             fileUploadsComplete: {
@@ -161,13 +162,8 @@ export const ComposeboxEmbedderMixin =
               reflect: true,
               type: Boolean,
             },
-            showTypedSuggestWithContext: {type: Boolean},
             showVoiceSearch: {type: Boolean},
             suggestionActivityEnabled: {type: Boolean},
-            usePecApi: {
-              type: Boolean,
-              reflect: true,
-            },
             isOblongShape: {type: Boolean},
             webuiOmniboxSimplificationEnabled: {type: Boolean},
             smartComposeInlineHint: {type: String},
@@ -185,6 +181,7 @@ export const ComposeboxEmbedderMixin =
             tabStateUnificationEnabled: {type: Boolean},
             transcript: {type: String},
             hasVoiceSearchError: {type: Boolean},
+            isVoicePermissionPromptOpen: {type: Boolean},
             voiceSearchCoherenceEnabled: {type: Boolean},
             isListening: {type: Boolean, reflect: true},
             tabFaviconChipsToCoinsEnabled: {type: Boolean},
@@ -240,12 +237,14 @@ export const ComposeboxEmbedderMixin =
         accessor showContextMenuDescription: boolean =
             this.contextMenuDescriptionEnabled;
         accessor showMenuOnClick: boolean = true;
+        accessor unboundedMenuEnabled: boolean = false;
         accessor isCanvasQuerySubmitted: boolean = false;
         accessor recentTabId: number|null = null;
         // If voice search error scrim is showing:
         accessor hasVoiceSearchError: boolean = false;
-        // Voice search is listening if there is no error and voice search
-        // overlay is open (and active).
+        accessor isVoicePermissionPromptOpen: boolean = false;
+        // Voice search is listening if there is no error, no permission prompt
+        // is showing, and voice search overlay is open (and active).
         accessor isListening: boolean = false;
         accessor voiceSearchCoherenceEnabled: boolean = false;
 
@@ -362,8 +361,6 @@ export const ComposeboxEmbedderMixin =
             loadTimeData.getBoolean('composeboxShowZps');
         accessor dropdownNeeded: boolean = true;
         accessor showFileCarousel: boolean = false;
-        accessor showTypedSuggestWithContext: boolean = false;
-        accessor usePecApi: boolean = false;
         accessor isOblongShape: boolean = false;
         accessor webuiOmniboxSimplificationEnabled: boolean = false;
         searchboxListenerIds: number[] = [];
@@ -610,12 +607,6 @@ export const ComposeboxEmbedderMixin =
                 this.hasValidQuery() && this.fileUploadsComplete;
           }
 
-          if (changedPrivateProperties.has('canSubmitFilesAndInput')) {
-            this.fire('can-submit-files-and-input-changed', {
-              canSubmitFilesAndInput: this.canSubmitFilesAndInput,
-            });
-          }
-
           // Hold `willFulfillInAim` steady while `submitting` (so clearing
           // inputs on submit or entering AI Mode on SEND does not flash the UI
           // before navigation), and reconcile once `submitting` clears.
@@ -625,12 +616,9 @@ export const ComposeboxEmbedderMixin =
             this.willFulfillInAim = this.inputState.willFulfillInAim;
           }
 
-          if (changedPrivateProperties.has('inputState') && this.inputState) {
-            this.hasAllowedInputs =
-                (this.inputState.allowedModels.length > 0 ||
-                 this.inputState.allowedTools.length > 0 ||
-                 this.inputState.allowedInputTypes.length > 0);
-            this.inToolMode =
+          if (changedPrivateProperties.has('inputState')) {
+            this.hasAllowedInputs = hasAllowedInputs(this.inputState);
+            this.inToolMode = !!this.inputState &&
                 this.inputState.activeTool !== ToolMode.kUnspecified;
           }
 
@@ -651,11 +639,17 @@ export const ComposeboxEmbedderMixin =
             this.updateInputPlaceholder();
           }
 
-          // Listening is true if there is no error and voice search is open.
+          if (changedProperties.has('inVoiceSearchMode') &&
+              !this.inVoiceSearchMode) {
+            this.isVoicePermissionPromptOpen = false;
+          }
+          // Listening is true if there is no error, no permission prompt, and
+          // voice search is open.
           if (changedProperties.has('inVoiceSearchMode') ||
-              changedProperties.has('hasVoiceSearchError')) {
-            this.isListening =
-                this.inVoiceSearchMode && !this.hasVoiceSearchError;
+              changedProperties.has('hasVoiceSearchError') ||
+              changedProperties.has('isVoicePermissionPromptOpen')) {
+            this.isListening = this.inVoiceSearchMode &&
+                !this.hasVoiceSearchError && !this.isVoicePermissionPromptOpen;
           }
 
           if (!this.hasUpdated) {
@@ -825,6 +819,7 @@ export const ComposeboxEmbedderMixin =
               this.shadowRoot?.querySelector<SearchAnimatedGlowElement>(
                   '#animatedSearchElement');
 
+          this.isVoicePermissionPromptOpen = e.detail.isOpened;
           if (e.detail.isOpened) {
             // Update composebox height/width defaults to be larger
             // for permission prompt showing.
@@ -845,31 +840,53 @@ export const ComposeboxEmbedderMixin =
             if (e.detail.height > 0 && e.detail.width > 0) {
               this.fire('voice-permission-prompt-changed', e.detail);
             }
-            // Not listening if no permission granted. Needed to turn off
-            // animation.
-            this.isListening = false;
 
             // Hide the audio wave animation.
             if (audioAnimation) {
               audioAnimation.classList.add(PERMISSION_PROMPT_CSS_CLASS);
             }
           } else {
-            // Listening is set as `true` if permission is granted.
-            this.isListening =
-                this.inVoiceSearchMode && !this.hasVoiceSearchError;
             this.fire('voice-permission-prompt-changed', e.detail);
+            this.clearVoicePermissionPromptDom_();
+          }
+        }
 
-            if (audioAnimation) {
-              audioAnimation.classList.remove(PERMISSION_PROMPT_CSS_CLASS);
-            }
+        private clearVoicePermissionPromptDom_() {
+          const voiceSearchElement =
+              this.shadowRoot?.querySelector<ComposeboxVoiceSearchElement>(
+                  '#voiceSearch');
+          const audioAnimation =
+              this.shadowRoot?.querySelector<SearchAnimatedGlowElement>(
+                  '#animatedSearchElement');
 
-            if (voiceSearchElement) {
-              voiceSearchElement.classList.remove(PERMISSION_PROMPT_CSS_CLASS);
-              voiceSearchElement.style.removeProperty(
-                  '--cr_composebox_minimum_height');
-              voiceSearchElement.style.removeProperty(
-                  '--cr_composebox_minimum_width');
-            }
+          if (audioAnimation) {
+            audioAnimation.classList.remove(PERMISSION_PROMPT_CSS_CLASS);
+          }
+
+          if (voiceSearchElement) {
+            voiceSearchElement.classList.remove(PERMISSION_PROMPT_CSS_CLASS);
+            voiceSearchElement.style.removeProperty(
+                '--cr_composebox_minimum_height');
+            voiceSearchElement.style.removeProperty(
+                '--cr_composebox_minimum_width');
+          }
+        }
+
+        private clearVoicePermissionPromptState_() {
+          this.clearVoicePermissionPromptDom_();
+          const voiceSearchElement =
+              this.shadowRoot?.querySelector<ComposeboxVoiceSearchElement>(
+                  '#voiceSearch');
+          if (voiceSearchElement) {
+            voiceSearchElement.isPermissionPromptOpen = false;
+          }
+          if (this.isVoicePermissionPromptOpen) {
+            this.isVoicePermissionPromptOpen = false;
+            this.fire('voice-permission-prompt-changed', {
+              isOpened: false,
+              height: 0,
+              width: 0,
+            });
           }
         }
 
@@ -1384,11 +1401,11 @@ export const ComposeboxEmbedderMixin =
           this.inputPlaceholder = this.getDefaultComposePlaceholder_();
         }
 
-        isTogglingOff(tool: ToolMode): boolean {
+        isTogglingOff(tool: number): boolean {
           return this.inputState?.activeTool === tool;
         }
 
-        onToolClick(e: CustomEvent<{toolMode: ToolMode}>) {
+        onToolClick(e: CustomEvent<{toolMode: number}>) {
           if (!this.isTogglingOff(e.detail.toolMode)) {
             recordToolModeSelection(
                 e.detail.toolMode, this.composeboxSource, 'AimPopup');
@@ -1396,7 +1413,7 @@ export const ComposeboxEmbedderMixin =
           this.handleToolClick(e.detail.toolMode);
         }
 
-        handleToolClick(tool: ToolMode, allowToggleOff: boolean = true) {
+        handleToolClick(tool: number, allowToggleOff: boolean = true) {
           const isTogglingOff = allowToggleOff && this.isTogglingOff(tool);
 
           const newToolMode = isTogglingOff ? ToolMode.kUnspecified : tool;
@@ -1418,7 +1435,7 @@ export const ComposeboxEmbedderMixin =
           }
           this.handleToolModeUpdate(newToolMode);
         }
-        handleToolModeUpdate(newTool: ToolMode, isSetByAim: boolean = false) {
+        handleToolModeUpdate(newTool: number, isSetByAim: boolean = false) {
           // If it is canvas added/removed, browser process will notify
           // AIM webpage (client side) so it can respond to these changes.
           // Server is not notified of these changes; side effects are local.
@@ -1427,32 +1444,36 @@ export const ComposeboxEmbedderMixin =
           this.updateInputPlaceholder();
         }
 
-        onModelClick(e: CustomEvent<{model: ModelMode}>) {
+        onModelClick(e: CustomEvent<{model: number}>) {
           recordModelModeSelection(
               e.detail.model, this.composeboxSource, 'AimPopup');
           this.selectModelMode(e.detail.model);
         }
 
         // Records and applies a tool the user selected.
-        selectToolMode(tool: ToolMode) {
+        selectToolMode(tool: number) {
           this.getSearchboxHandler().recordToolSelectionAction(tool);
           this.handleToolModeUpdate(tool);
         }
 
         // Records and applies a model the user selected.
-        selectModelMode(model: ModelMode) {
+        selectModelMode(model: number) {
           this.getSearchboxHandler().recordModelSelectionAction(model);
           this.getSearchboxHandler().setActiveModelMode(
               model, /*isSetByAim=*/ false);
           this.updateInputPlaceholder();
         }
 
-        onOpenImageUpload() {
+        onContextMenuEntrypointClick(_e?: CustomEvent<{
+          anchorRect?: {x: number, y: number, width: number, height: number},
+        }>) {}
+
+        onOpenImageUpload(_e?: Event) {
           recordContextualElementClickedMetric(
               this.composeboxSource, 'AimPopup', ContextType.IMAGE);
         }
 
-        onOpenFileUpload() {
+        onOpenFileUpload(_e?: Event) {
           recordContextualElementClickedMetric(
               this.composeboxSource, 'AimPopup', ContextType.FILE);
         }
@@ -1736,18 +1757,22 @@ export const ComposeboxEmbedderMixin =
         async handleFuseboxAction(request: ComposeboxFuseboxActionRequest) {
           const action = request.fuseboxAction;
           let text = request.suggestion;
-          if (action?.queryActionOverride) {
+          if (action) {
             switch (action.queryActionOverride) {
               case QueryActionOverride.kHint:
-                this.fuseboxChipHint_ = request.suggestion;
+                // An empty suggestion keeps the default placeholder instead of
+                // blanking it.
+                this.fuseboxChipHint_ = request.suggestion || null;
                 this.updateInputPlaceholder();
                 text = '';
                 break;
               case QueryActionOverride.kPaste:
                 this.focusInput();
                 break;
-              default:
+              case QueryActionOverride.kDefault:
                 break;
+              default:
+                assertNotReachedCase(action.queryActionOverride);
             }
           }
           const fuseboxActionState: ComposeboxState = {
@@ -1900,8 +1925,8 @@ export const ComposeboxEmbedderMixin =
               model = this.getDefaultModel_();
             }
             // With dynamic AIM fulfillment, a model enters AI Mode and no model
-            // leaves it, including AI Mode left over from an outside-click
-            // close.
+            // leaves it, including AI Mode left over from an outside click on
+            // a composebox with content.
             this.getSearchboxHandler().setActiveModelMode(
                 model, /*isSetByAim=*/ false);
           }
@@ -1927,12 +1952,14 @@ export const ComposeboxEmbedderMixin =
 
           const selected =
               suggestions.filter(tab => selectedTabIds.has(tab.tabId));
-          const restored = suggestions.filter(
-              tab => restoredTabIds.has(tab.tabId) &&
-                  !selectedTabIds.has(tab.tabId));
-          const other = suggestions.filter(
-              tab => !selectedTabIds.has(tab.tabId) &&
-                  !restoredTabIds.has(tab.tabId));
+          const restored = suggestions.filter(tab => {
+            return restoredTabIds.has(tab.tabId) &&
+                !selectedTabIds.has(tab.tabId);
+          });
+          const other = suggestions.filter(tab => {
+            return !selectedTabIds.has(tab.tabId) &&
+                !restoredTabIds.has(tab.tabId);
+          });
 
           return [...selected, ...restored, ...other];
         }
@@ -1968,14 +1995,14 @@ export const ComposeboxEmbedderMixin =
             });
 
             const {allowedTools, disabledTools} = this.inputState;
-            allowedTools.forEach((tool: ToolMode) => {
+            allowedTools.forEach((tool: number) => {
               if (!disabledTools.includes(tool)) {
                 recordToolModeShown(tool, this.composeboxSource, 'AimPopup');
               }
             });
 
             const {allowedModels, disabledModels} = this.inputState;
-            allowedModels.forEach((model: ModelMode) => {
+            allowedModels.forEach((model: number) => {
               if (!disabledModels.includes(model)) {
                 recordModelModeShown(model, this.composeboxSource, 'AimPopup');
               }
@@ -2421,7 +2448,7 @@ export const ComposeboxEmbedderMixin =
         // Returns the default model if one should be selected: always without
         // dynamic AIM fulfillment, otherwise only to enter AI Mode (e.g. from
         // the AI Mode button).
-        private getDefaultModel_(enterAimMode: boolean = false): ModelMode {
+        private getDefaultModel_(enterAimMode: boolean = false): number {
           if (!this.dynamicAimFulfillmentEnabled || enterAimMode) {
             if (this.inputState && this.inputState.allowedModels.length > 0) {
               return this.inputState.allowedModels[0]!;
@@ -2441,9 +2468,9 @@ export const ComposeboxEmbedderMixin =
         // Re-applies the active model, or selects the default if one should be
         // auto-selected (not with dynamic AIM fulfillment).
         setDefaultModel() {
-          const model = (this.inputState?.activeModel &&
-                         (this.inputState.activeModel as ModelMode) !==
-                             ModelMode.kUnspecified) ?
+          const model =
+              (this.inputState?.activeModel &&
+               this.inputState.activeModel !== ModelMode.kUnspecified) ?
               this.inputState.activeModel :
               this.getDefaultModel_();
           if (model !== ModelMode.kUnspecified) {
@@ -2758,6 +2785,7 @@ export const ComposeboxEmbedderMixin =
               /* shouldBlockAutoSuggestedTabs= */ false);
           this.clearAutocompleteMatches();
           this.resetToolsAndModels();
+          this.clearVoicePermissionPromptState_();
           // <if expr="not is_android">
           // Smart tab sharing choices are per session, but the browser-side
           // state outlives the page's session (e.g. a warm popup), so ask the
@@ -2834,7 +2862,6 @@ export const ComposeboxEmbedderMixin =
                     mimeType,
                     isDeletable: true,
                     selectionTime: new Date(),
-                    thumbnailUrl: null,
                   },
                   bigBuffer);
             } catch (e) {
@@ -2879,7 +2906,6 @@ export const ComposeboxEmbedderMixin =
             uuid: uuid,
             name: fileInfo.fileName,
             dataUrl: fileInfo.imageDataUrl ?? null,
-            thumbnailUrl: fileInfo.thumbnailUrl ?? null,
             objectUrl: null,
             type: fileInfo.mimeType || (fileInfo.imageDataUrl ? 'image' : ''),
             inputType: fileInfo.imageDataUrl ? InputType.kLensImage :
@@ -2921,14 +2947,17 @@ export const ComposeboxEmbedderMixin =
           const composeboxFiles: Map<UnguessableToken, ComposeboxFile> =
               new Map();
           for (const file of driveUploads) {
+            // Drive photos and videos intentionally omit visual sources
+            // (`dataUrl`/`objectUrl`) so they render as file chips with Drive
+            // Picker's `iconUrl` instead of fetching authenticated Drive
+            // thumbnails.
             const attachment = ComposeboxFile.createFromFile(
                 file.token, {name: file.fileName, type: file.mimeType},
                 ContextUploadStatus.kNotUploaded, {
-                  dataUrl: file.thumbnailUrl ?? null,
+                  dataUrl: null,
                   objectUrl: null,
                   iconName: null,
                   supportsUnimodal: true,
-                  thumbnailUrl: file.thumbnailUrl ?? null,
                   iconUrl: file.iconUrl ?? null,
                 });
             composeboxFiles.set(file.token, attachment);
@@ -3031,8 +3060,12 @@ export const ComposeboxEmbedderMixin =
                 return ProcessFilesError.MAX_IMAGES_EXCEEDED;
               case InputType.kLensFile:
                 return ProcessFilesError.MAX_PDFS_EXCEEDED;
-              default:
+              case InputType.kUnspecified:
+              case InputType.kBrowserTab:
+              case InputType.kDrive:
                 return ProcessFilesError.MAX_FILES_EXCEEDED;
+              default:
+                assertNotReachedCase(inputType);
             }
           }
 
@@ -3310,8 +3343,10 @@ export const ComposeboxEmbedderMixin =
 
         voiceSearchEndCleanup() {
           this.inVoiceSearchMode = false;
+          this.hasVoiceSearchError = false;
           this.animationState = GlowAnimationState.VOICE_EXITED;
           this.transcript = '';
+          this.clearVoicePermissionPromptState_();
         }
 
         onVoiceSearchFinalResult(e: CustomEvent<string>) {
@@ -3354,7 +3389,7 @@ export const ComposeboxEmbedderMixin =
         }
 
         onVoiceSearchError(e: CustomEvent<boolean>) {
-          this.hasVoiceSearchError = true;
+          this.hasVoiceSearchError = !e.detail;
           // For contextual tasks composebox voice metrics:
           if (e.detail) {
             // An error that canceled voice search.
@@ -3408,12 +3443,13 @@ export const ComposeboxEmbedderMixin =
           // suggestions.
           const suggestions =
               new Map(this.tabSuggestions.map(tab => [tab.tabId, tab]));
-          return this.inputModel.getSharedTabs().map(
-              tab => ({
-                ...tab,
-                isLoading: tab.isLoading ||
-                    (suggestions.get(tab.tabId)?.isLoading ?? false),
-              }));
+          return this.inputModel.getSharedTabs().map(tab => {
+            return {
+              ...tab,
+              isLoading: tab.isLoading ||
+                  (suggestions.get(tab.tabId)?.isLoading ?? false),
+            };
+          });
         }
 
         hasTabs(): boolean {
@@ -3486,12 +3522,6 @@ export const ComposeboxEmbedderMixin =
           }
 
           if (this.showTypedSuggest && this.lastQueriedInput.trim()) {
-            // If context is present, but not enabled, continue to avoid showing
-            // the dropdown.
-            if (!this.showTypedSuggestWithContext &&
-                this.attachedContext.size > 0) {
-              return false;
-            }
             // Do not show the dropdown for multiline input or if only the
             // verbatim match is present (we always expect a verbatim match for
             // typed suggest, so we ensure the length of the matches is >1).
@@ -3534,6 +3564,7 @@ export interface ComposeboxEmbedderMixinInterface extends I18nMixinLitInterface,
   contextMenuDescriptionEnabled: boolean;
   showContextMenuDescription: boolean;
   showMenuOnClick: boolean;
+  unboundedMenuEnabled: boolean;
   isCanvasQuerySubmitted: boolean;
   browserTabContextAdded: boolean;
   readonly pendingUploads: Set<UnguessableToken>;
@@ -3547,7 +3578,6 @@ export interface ComposeboxEmbedderMixinInterface extends I18nMixinLitInterface,
   recentTabId: number|null;
   attachmentFileTypes: string[];
   imageFileTypes: string[];
-  showTypedSuggestWithContext: boolean;
   queryZpsOnLoad: boolean;
   closeOnEscape: boolean;
   clearAllInputsWhenSubmittingQuery: boolean;
@@ -3582,7 +3612,6 @@ export interface ComposeboxEmbedderMixinInterface extends I18nMixinLitInterface,
   dropdownNeeded: boolean;
   richImageSuggestionsEnabled: boolean;
   showFileCarousel: boolean;
-  usePecApi: boolean;
   showZps: boolean;
   showVoiceSearch: boolean;
   smartComposeInlineHint: string;
@@ -3605,6 +3634,7 @@ export interface ComposeboxEmbedderMixinInterface extends I18nMixinLitInterface,
   haveReceivedSynchronousAutocompleteResponse: boolean;
   lensSendRawFileMediaTypesEnabled: boolean;
   hasVoiceSearchError: boolean;
+  isVoicePermissionPromptOpen: boolean;
   isListening: boolean;
   voiceSearchCoherenceEnabled: boolean;
   energyEffectEnabled: boolean;
@@ -3702,15 +3732,18 @@ export interface ComposeboxEmbedderMixinInterface extends I18nMixinLitInterface,
   onRecordingStopped(e: CustomEvent<string>): void;
   onKeydown(e: KeyboardEvent): void;
   handleEscapeKeyLogic(): void;
-  isTogglingOff(tool: ToolMode): boolean;
-  onToolClick(e: CustomEvent<{toolMode: ToolMode}>): void;
-  handleToolClick(tool: ToolMode, allowToggleOff?: boolean): void;
-  handleToolModeUpdate(newTool: ToolMode, isSetByAim?: boolean): void;
-  onModelClick(e: CustomEvent<{model: ModelMode}>): void;
-  selectToolMode(tool: ToolMode): void;
-  selectModelMode(model: ModelMode): void;
-  onOpenImageUpload(): void;
-  onOpenFileUpload(): void;
+  isTogglingOff(tool: number): boolean;
+  onToolClick(e: CustomEvent<{toolMode: number}>): void;
+  handleToolClick(tool: number, allowToggleOff?: boolean): void;
+  handleToolModeUpdate(newTool: number, isSetByAim?: boolean): void;
+  onModelClick(e: CustomEvent<{model: number}>): void;
+  selectToolMode(tool: number): void;
+  selectModelMode(model: number): void;
+  onContextMenuEntrypointClick(e?: CustomEvent<{
+    anchorRect?: {x: number, y: number, width: number, height: number},
+  }>): void;
+  onOpenImageUpload(e?: Event): void;
+  onOpenFileUpload(e?: Event): void;
   onOpenDriveUpload(): void;
   onSmartTabSharingActiveChanged(e: CustomEvent<{active: boolean}>): void;
   onFileChange(e: CustomEvent<{files: FileList}>): void;

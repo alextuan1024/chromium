@@ -33,7 +33,8 @@
 
 - (UIView*)toolbarSnapshotViewForOverscrollActionsController:
     (OverscrollActionsController*)controller {
-  return nil;
+  ++_toolbarSnapshotRequestCount;
+  return self.toolbarSnapshotView;
 }
 
 - (UIView*)headerViewForOverscrollActionsController:
@@ -43,22 +44,17 @@
 
 - (CGFloat)headerInsetForOverscrollActionsController:
     (OverscrollActionsController*)controller {
-  return 0;
+  return self.headerInset;
 }
 
 - (CGFloat)headerHeightForOverscrollActionsController:
     (OverscrollActionsController*)controller {
-  return 0;
+  return self.headerHeight;
 }
 
 - (CGFloat)initialContentOffsetForOverscrollActionsController:
     (OverscrollActionsController*)controller {
   return 0;
-}
-
-- (FullscreenController*)fullscreenControllerForOverscrollActionsController:
-    (OverscrollActionsController*)controller {
-  return nullptr;
 }
 
 - (id<FullscreenCommands>)fullscreenHandlerForOverscrollActionsController:

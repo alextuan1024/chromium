@@ -2,10 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
-
-import {browserProxyFactory} from './downloads.mojom-webui.js';
-import type {BrowserProxy} from './downloads.mojom-webui.js';
+import {browserProxyFactory} from 'chrome/browser/ui/webui/downloads/downloads.mojom-webui.js';
+import type {BrowserProxy} from 'chrome/browser/ui/webui/downloads/downloads.mojom-webui.js';
+import {loadTimeData} from 'ui/webui/resources/js/load_time_data.js';
 
 export class SearchService {
   private searchTerms_: string[] = [];

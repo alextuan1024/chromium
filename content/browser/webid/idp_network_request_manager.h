@@ -18,8 +18,8 @@
 #include "content/common/content_export.h"
 #include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/browser/webid/identity_request_account.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
 #include "content/public/browser/webid/native_idp_fetcher.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/mojom/client_security_state.mojom-forward.h"
@@ -32,6 +32,7 @@ class Image;
 }
 
 namespace net {
+class HttpRequestHeaders;
 enum class ReferrerPolicy;
 }
 
@@ -120,6 +121,9 @@ class CONTENT_EXPORT IdpNetworkRequestManager : public NetworkRequestManager {
     std::string account_management_url;
     std::string privacy_policy_url;
     std::string terms_of_service_url;
+    // The best matching potentially-trustworthy icon URL from the optional
+    // `branding.icons` list, or empty if absent/invalid.
+    GURL brand_icon_url;
   };
 
   struct CONTENT_EXPORT ClientMetadata {
@@ -325,11 +329,15 @@ class CONTENT_EXPORT IdpNetworkRequestManager : public NetworkRequestManager {
                                    const GURL& accounts_url,
                                    AccountsRequestCallback callback);
 
-  // Request a new token for this user account and RP from the IDP.
+  // Request a new token for this user account and RP from the IDP, with the
+  // `extra_headers`. With `idp_blindness`, the request is the Delegation API's
+  // issuance request: it doesn't reveal the RP to the IDP, and `post_data` is
+  // JSON. Otherwise, `post_data` is form-encoded.
   virtual void SendTokenRequest(
       const GURL& token_url,
       const std::string& account,
-      const std::string& url_encoded_post_data,
+      const std::string& post_data,
+      const net::HttpRequestHeaders& extra_headers,
       bool idp_blindness,
       TokenRequestCallback callback,
       ContinueOnCallback continue_on,

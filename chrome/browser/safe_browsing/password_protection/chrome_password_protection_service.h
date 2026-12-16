@@ -277,9 +277,6 @@ class ChromePasswordProtectionService
   // account and is accessible only when the user is signed in and non syncing.
   password_manager::PasswordStoreInterface* GetAccountPasswordStore() const;
 
-  safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment
-  GetUrlDisplayExperiment() const override;
-
   // Stores |verdict| in the cache based on its |trigger_type|, |url|,
   // reused |password_type|, |verdict| and |receive_time|.
   void CacheVerdict(const GURL& url,
@@ -374,7 +371,7 @@ class ChromePasswordProtectionService
       const LoginReputationClientResponse* response) override;
 
   void HandleUserActionOnModalWarning(
-      content::WebContents* web_contents,
+      base::WeakPtr<content::WebContents> web_contents,
       ReusedPasswordAccountType password_type,
       RequestOutcome outcome,
       LoginReputationClientResponse::VerdictType verdict_type,
@@ -468,6 +465,8 @@ class ChromePasswordProtectionService
                            VerifyGetPingNotSentReason);
   FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
                            VerifyPageLoadToken);
+  FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
+                           ShutdownInvalidatesWeakPtrsAndStopsTimerAndTasks);
   // Browser tests
   FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceBrowserTest,
                            VerifyCheckGaiaPasswordChange);
@@ -480,6 +479,8 @@ class ChromePasswordProtectionService
   FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
                            VerifyAlertModeForEnterprisePasswordEntryPing);
   FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
+                           VerifyUserPopulationForEnterprisePasswordEntryPing);
+  FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
                            VerifyUserPopulationForOtpPing);
 
  private:
@@ -491,6 +492,9 @@ class ChromePasswordProtectionService
       VerifyOnPolicySpecifiedPasswordReuseDetectedEventForPhishingReuse);
   FRIEND_TEST_ALL_PREFIXES(ChromePasswordProtectionServiceTest,
                            VerifyGetWarningDetailTextSavedDomains);
+  FRIEND_TEST_ALL_PREFIXES(
+      ChromePasswordProtectionServiceTest,
+      OnUserActionEnterpriseChangePasswordErasesBeforeOpenUrl);
 
   // Gets prefs associated with |profile_|.
   PrefService* GetPrefs() const;

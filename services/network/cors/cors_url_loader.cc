@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "base/containers/flat_set.h"
 #include "base/dcheck_is_on.h"
 #include "base/debug/crash_logging.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
@@ -70,6 +73,7 @@
 #include "services/network/url_loader.h"
 #include "services/network/url_loader_factory.h"
 #include "services/network/url_loader_util.h"
+#include "url/origin.h"
 #include "url/scheme_host_port.h"
 #include "url/url_util.h"
 
@@ -82,14 +86,6 @@ enum class PreflightRequiredReason {
   kDisallowedMethod,
   kDisallowedHeader
 };
-
-bool IsRevalidatingRequest(const ResourceRequest& request) {
-  if (base::FeatureList::IsEnabled(features::kSafeRevalidation)) {
-    return request.revalidation_etag.has_value() ||
-           request.revalidation_last_modified.has_value();
-  }
-  return request.is_revalidating;
-}
 
 // Returns std::nullopt when a preflight isn't needed. Otherwise returns the
 // reason why a preflight is needed.
@@ -105,13 +101,8 @@ std::optional<PreflightRequiredReason> NeedsPreflight(
   if (!IsCorsSafelistedMethod(request.method))
     return PreflightRequiredReason::kDisallowedMethod;
 
-  const bool is_revalidating_for_headers =
-      base::FeatureList::IsEnabled(features::kSafeRevalidation)
-          ? false
-          : request.is_revalidating;
-
   if (!CorsUnsafeNotForbiddenRequestHeaderNames(
-           request.headers.GetHeaderVector(), is_revalidating_for_headers)
+           request.headers.GetHeaderVector())
            .empty()) {
     return PreflightRequiredReason::kDisallowedHeader;
   }
@@ -134,7 +125,7 @@ base::DictValue NetLogCorsURLLoaderStartParams(
 
   auto params = base::DictValue()
                     .Set("url", SanitizeUrlForNetLog(request.url, capture_mode))
-                    .Set("is_revalidating", request.is_revalidating)
+                    .Set("is_revalidating", request.IsRevalidating())
                     .Set("cors_preflight_policy", cors_preflight_policy);
 
   if (request.url.is_valid()) {
@@ -525,6 +516,10 @@ CorsURLLoader::~CorsURLLoader() {
   network_client_receiver_.reset();
 }
 
+base::WeakPtr<CorsURLLoader> CorsURLLoader::GetWeakPtr() {
+  return weak_factory_.GetWeakPtr();
+}
+
 void CorsURLLoader::Start() {
   TRACE_EVENT("loading", "CorsURLLoader::Start",
               net::NetLogWithSourceToFlow(net_log_));
@@ -594,6 +589,8 @@ void CorsURLLoader::FollowRedirect(
   }
 
   deferred_redirect_url_.reset();
+  const bool should_strip_authorization =
+      std::exchange(should_strip_authorization_on_redirect_, false);
 
   // When the redirect mode is "error", the client is not expected to
   // call this function. Let's abort the request.
@@ -657,9 +654,46 @@ void CorsURLLoader::FollowRedirect(
         "FollowRedirect");
     return;
   }
+
+  // Strip the `Authorization` header on cross-origin redirects per WHATWG
+  // Fetch's HTTP-redirect fetch algorithm:
+  // https://fetch.spec.whatwg.org/#http-redirect-fetch
+  //
+  // Appending to `removed_headers` (rather than only mutating `request_` or
+  // calling `HttpRequestHeadersUpdateParams::RemoveHeader()`) propagates the
+  // removal to `network_loader_->FollowRedirect()` on the in-place path,
+  // clears `request_` in the loop below for restarts and preflights, and still
+  // lets callers explicitly set a new `Authorization` header for the redirect
+  // target via `modified_headers` or `modified_cors_exempt_headers`.
+  //
+  // Note: Client-side stripping in Blink's `ResourceLoader` and
+  // `content::KeepAliveURLLoader` is still required because synthetic
+  // redirectors above `CorsURLLoader` (e.g. `ServiceWorkerSubresourceLoader`,
+  // `WebRequestProxyingURLLoaderFactory`, `DevToolsURLLoaderInterceptor`) can
+  // create a fresh loader without calling `FollowRedirect()`.
+  if (should_strip_authorization &&
+      !ContainsHeaderName(headers_update_params.removed_headers,
+                          net::HttpRequestHeaders::kAuthorization)) {
+    headers_update_params.removed_headers.push_back(
+        net::HttpRequestHeaders::kAuthorization);
+  }
   for (const auto& name : headers_update_params.removed_headers) {
     request_.headers.RemoveHeader(name);
     request_.cors_exempt_headers.RemoveHeader(name);
+  }
+
+  // A User-Agent removed on a redirect must not be sent again when this loader
+  // restarts the request below, or in a later preflight, which reads
+  // `content_user_agent`. A User-Agent set in the same call wins over the
+  // removal, as it does in `URLLoader`, and the preflight keeps using the
+  // browser-supplied User-Agent.
+  if (ContainsHeaderName(headers_update_params.removed_headers,
+                         net::HttpRequestHeaders::kUserAgent) &&
+      !headers_update_params.modified_headers.HasHeader(
+          net::HttpRequestHeaders::kUserAgent) &&
+      !headers_update_params.modified_cors_exempt_headers.HasHeader(
+          net::HttpRequestHeaders::kUserAgent)) {
+    request_.content_user_agent.reset();
   }
 
   request_.headers.MergeFrom(headers_update_params.modified_headers);
@@ -823,7 +857,7 @@ void CorsURLLoader::OnReceiveResponse(
 
   // See 10.7.4 of https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
   const bool is_304_for_revalidation =
-      IsRevalidatingRequest(request_) && response_head->headers &&
+      request_.IsRevalidating() && response_head->headers &&
       response_head->headers->response_code() == 304;
   if (fetch_cors_flag_ && !is_304_for_revalidation) {
     const auto result = CheckAccess(
@@ -977,6 +1011,17 @@ void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
   }
 
   timing_allow_failed_flag_ = !PassesTimingAllowOriginCheck(*response_head);
+  // Exclude navigation requests: browser navigations and WebView manage
+  // redirect header stripping themselves, and renderer-initiated `kNavigate`
+  // requests cannot call `FollowRedirect()`.
+  should_strip_authorization_on_redirect_ =
+      request_.mode != mojom::RequestMode::kNavigate &&
+      (request_.headers.HasHeader(net::HttpRequestHeaders::kAuthorization) ||
+       request_.cors_exempt_headers.HasHeader(
+           net::HttpRequestHeaders::kAuthorization)) &&
+      !url::IsSameOriginWith(last_response_url_, redirect_info.new_url) &&
+      base::FeatureList::IsEnabled(
+          features::kStripAuthorizationOnCrossOriginRedirect);
   last_response_url_ = redirect_info.new_url;
 
   if (request_.redirect_mode == mojom::RedirectMode::kManual) {
@@ -989,6 +1034,14 @@ void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
     // handles these redirects safely. Service worker pass-through navigations
     // (renderer process with kNavigate mode) ARE censored because the
     // redirect URL is sent to the renderer via IPC.
+    //
+    // The Location header is intentionally left unchanged. This censoring is
+    // not meant to keep the redirect target secret from the renderer (HTTP(S)
+    // targets are not censored either); it only protects privileged callers
+    // from acting on an unsafe-scheme URL by accident. Service worker
+    // pass-through navigations also rely on the Location header: the browser
+    // computes the redirect target from it (see
+    // blink::ServiceWorkerLoaderHelpers::ComputeRedirectInfo()).
     net::RedirectInfo censored_redirect_info = redirect_info;
     const bool is_browser_navigation =
         request_.mode == mojom::RequestMode::kNavigate &&
@@ -1431,15 +1484,13 @@ void CorsURLLoader::StartNetworkRequest() {
 
   network_loader_start_time_ = base::TimeTicks::Now();
 
-  if (base::FeatureList::IsEnabled(features::kSafeRevalidation)) {
-    if (request_.revalidation_etag) {
-      request_.headers.SetHeader(net::HttpRequestHeaders::kIfNoneMatch,
-                                 *request_.revalidation_etag);
-    }
-    if (request_.revalidation_last_modified) {
-      request_.headers.SetHeader(net::HttpRequestHeaders::kIfModifiedSince,
-                                 *request_.revalidation_last_modified);
-    }
+  if (request_.revalidation_etag) {
+    request_.headers.SetHeader(net::HttpRequestHeaders::kIfNoneMatch,
+                               *request_.revalidation_etag);
+  }
+  if (request_.revalidation_last_modified) {
+    request_.headers.SetHeader(net::HttpRequestHeaders::kIfModifiedSince,
+                               *request_.revalidation_last_modified);
   }
 
   if (sync_network_loader_factory_) {

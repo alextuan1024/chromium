@@ -20,11 +20,11 @@
 #include "base/metrics/user_metrics_action.h"
 #include "base/notreached.h"
 #include "base/strings/string_split.h"
+#include "base/time/time.h"
 #include "base/types/to_address.h"
 #include "build/branding_buildflags.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/app/vector_icons/vector_icons.h"
-#include "chrome/browser/browsing_data/browsing_data_important_sites_util.h"
 #include "chrome/browser/contextual_cueing/contextual_cueing_controller.h"
 #include "chrome/browser/contextual_cueing/features.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_side_panel_coordinator.h"
@@ -57,7 +57,6 @@
 #include "chrome/browser/ui/accelerator_table.h"
 #include "chrome/browser/ui/autofill/payments/payments_churned_users_bubble_controller.h"
 #include "chrome/browser/ui/bookmarks/bookmark_stats.h"
-#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/page_action/page_action_icon_type.h"
 #include "chrome/browser/ui/page_info/about_this_site_icon.h"
 #include "chrome/browser/ui/startup/default_browser_prompt/default_browser_prompt_manager.h"
@@ -70,11 +69,11 @@
 #include "components/saved_tab_groups/public/tab_group_sync_service.h"
 #include "components/search_engines/ai_mode_button_config.h"
 #include "components/search_engines/ai_mode_button_service.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/page_zoom.h"
 #include "ui/base/interaction/element_identifier.h"
-#include "ui/base/interaction/element_tracker.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/global_keyboard_shortcuts_mac.h"
@@ -82,6 +81,9 @@
 #endif
 #include "base/strings/escape.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/default_browser/default_browser_controller.h"
+#include "chrome/browser/default_browser/default_browser_manager.h"
+#include "chrome/browser/default_browser/default_browser_setter.h"
 #include "chrome/browser/devtools/devtools_policy_dialog.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/feedback/show_feedback_page.h"
@@ -92,7 +94,6 @@
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/profiles/profile_window.h"
 #include "chrome/browser/profiles/profiles_state.h"
-#include "chrome/browser/shell_integration.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/skills/skills_service_factory.h"
@@ -135,6 +136,7 @@
 #include "chrome/browser/ui/global_error/global_error_service.h"
 #include "chrome/browser/ui/global_error/global_error_service_factory.h"
 #include "chrome/browser/ui/intent_picker_tab_helper.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/lens/lens_overlay_controller.h"
 #include "chrome/browser/ui/lens/lens_overlay_entry_point_controller.h"
 #include "chrome/browser/ui/lens/lens_search_controller.h"
@@ -162,6 +164,7 @@
 #include "chrome/browser/ui/singleton_tabs.h"
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
+#include "chrome/browser/ui/tabs/remote_tabs_menu_util.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_strip_prefs.h"
@@ -182,8 +185,8 @@
 #include "chrome/browser/ui/views/js_optimization/js_optimizations_page_action_controller.h"
 #include "chrome/browser/ui/views/location_bar/cookie_controls/cookie_controls_page_action_controller.h"
 #include "chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.h"
-#include "chrome/browser/ui/views/location_bar/record_replay_page_action_controller.h"
 #include "chrome/browser/ui/views/media_router/cast_browser_controller.h"
+#include "chrome/browser/ui/views/side_panel/actor_task/actor_task_side_panel_coordinator.h"
 #include "chrome/browser/ui/views/tabs/groups/recent_activity_bubble_dialog_view.h"
 #include "chrome/browser/ui/views/toolbar/ai_overlay_toolbar_button.h"
 #include "chrome/browser/ui/views/toolbar/chrome_labs/chrome_labs_coordinator.h"
@@ -194,6 +197,7 @@
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/web_applications/web_app_dialog_utils.h"
 #include "chrome/browser/ui/webid/account_selection_view.h"
+#include "chrome/browser/ui/webui/context_hub/context_hub.mojom-features.h"
 #include "chrome/browser/ui/webui/inspect/inspect_ui.h"
 #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_section.h"
 #include "chrome/browser/ui/webui/util/webui_util_desktop.h"
@@ -209,7 +213,6 @@
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
-#include "components/collaboration/public/features.h"
 #include "components/collaboration/public/messaging/activity_log.h"
 #include "components/commerce/core/metrics/discounts_metric_collector.h"
 #include "components/content_settings/core/common/features.h"
@@ -226,8 +229,6 @@
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_member.h"
 #include "components/prefs/pref_service.h"
-#include "components/profile_metrics/browser_profile_type.h"
-#include "components/record_replay/core/common/record_replay_features.h"
 #include "components/saved_tab_groups/public/features.h"
 #include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_service.h"
@@ -259,19 +260,24 @@
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/actions/actions.h"
 #include "ui/base/accelerators/menu_label_accelerator_util.h"
+#include "ui/base/interaction/element_tracker.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
+#include "ui/base/scoped_time.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/image/image_skia_operations.h"
 #include "ui/gfx/text_utils.h"
 #include "ui/gfx/vector_icon_types.h"
 #include "ui/menus/simple_menu_model.h"
+#include "ui/views/bubble/bubble_anchor.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
 
 #if !BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
+#include "chrome/browser/webauthn/passkey_unlock_manager.h"
+#include "components/trusted_vault/trusted_vault_client.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -416,6 +422,13 @@ bool ShouldShowSkillsAndExtensions(Profile* profile) {
          base::FeatureList::IsEnabled(features::kSkillsAndExtensionsAppMenu);
 }
 
+// Returns the time of the input event that invoked the action, or a null time
+// if unknown.
+base::TimeTicks GetInvocationEventTime(
+    const actions::ActionInvocationContext& context) {
+  return context.GetProperty(chrome::kActionInvocationEventTimeKey);
+}
+
 }  // namespace
 
 DEFINE_USER_DATA(BrowserActions);
@@ -462,6 +475,7 @@ void BrowserActions::InitializeBrowserActions() {
   InitializeToolbarAndMiscActions();
   InitializeNavigationActions();
   InitializeSubmenuActions();
+  InitializeActionAccelerators();
 }
 
 void BrowserActions::InitializeSidePanelActions() {
@@ -515,6 +529,16 @@ void BrowserActions::InitializeSidePanelActions() {
                         kActionSidePanelShowTabsFromOtherDevices, bwi, true)
             .Build());
   }
+  if (ActorTaskSidePanelCoordinator::IsSupported(profile)) {
+    root_action_item_->AddChild(
+        SidePanelAction(
+            SidePanelEntryId::kActorTask, IDS_SIDE_PANEL_ACTOR_TASK_TITLE,
+            IDS_SIDE_PANEL_ACTOR_TASK_TITLE,
+            features::IsRoundedIconsEnabled() ? vector_icons::kChecklistIcon
+                                              : vector_icons::kChecklistOldIcon,
+            kActionSidePanelShowActorTask, bwi, false)
+            .Build());
+  }
   root_action_item_->AddChild(
       SidePanelAction(SidePanelEntryId::kAboutThisSite,
                       IDS_PAGE_INFO_ABOUT_THIS_PAGE_TITLE,
@@ -551,8 +575,7 @@ void BrowserActions::InitializeSidePanelActions() {
           kActionSidePanelShowMerchantTrust, bwi, false)
           .Build());
 
-  if (history_clusters::IsSidePanelSupported(profile) &&
-      !base::FeatureList::IsEnabled(features::kByDateHistoryInSidePanel)) {
+  if (history_clusters::IsSidePanelSupported(profile)) {
     root_action_item_->AddChild(
         SidePanelAction(SidePanelEntryId::kHistoryClusters, IDS_HISTORY_TITLE,
                         IDS_HISTORY_CLUSTERS_SHOW_SIDE_PANEL,
@@ -562,17 +585,6 @@ void BrowserActions::InitializeSidePanelActions() {
                         kActionSidePanelShowHistoryCluster, bwi, true)
             .AddSynonyms(GetSynonymsForAction(
                 IDS_ACTION_SYNONYMS_SIDE_PANEL_SHOW_HISTORY_CLUSTER))
-            .Build());
-  }
-
-  if (base::FeatureList::IsEnabled(features::kByDateHistoryInSidePanel)) {
-    root_action_item_->AddChild(
-        SidePanelAction(SidePanelEntryId::kHistory, IDS_HISTORY_TITLE,
-                        IDS_HISTORY_SHOW_SIDE_PANEL,
-                        features::IsRoundedIconsEnabled()
-                            ? vector_icons::kHistoryIcon
-                            : vector_icons::kHistoryChromeRefreshOldIcon,
-                        kActionSidePanelShowHistory, bwi, true)
             .Build());
   }
 
@@ -702,19 +714,6 @@ void BrowserActions::InitializeSidePanelActions() {
                           : vector_icons::kImageSearchOldIcon,
                       kActionSidePanelShowLens, bwi, false)
           .Build());
-
-  if (base::FeatureList::IsEnabled(
-          collaboration::features::kCollaborationComments)) {
-    root_action_item_->AddChild(
-        SidePanelAction(SidePanelEntryId::kComments,
-                        IDS_COLLABORATION_SHARED_TAB_GROUPS_COMMENTS_TITLE,
-                        IDS_COLLABORATION_SHARED_TAB_GROUPS_COMMENTS_TITLE,
-                        features::IsRoundedIconsEnabled()
-                            ? vector_icons::kChatIcon
-                            : vector_icons::kChatOldIcon,
-                        kActionSidePanelShowComments, bwi, false)
-            .Build());
-  }
 
   if (contextual_tasks::IsContextualTasksUIEnabled()) {
     ui::ImageModel contextual_tasks_image = ui::ImageModel::FromVectorIcon(
@@ -884,6 +883,22 @@ void BrowserActions::InitializeSidePanelActions() {
             .SetVisible(glic::GlicEnabling::ShouldShowGlicButton(profile))
             .Build());
   }
+
+  if (base::FeatureList::IsEnabled(
+          browser::context_hub::mojom::kRecordReplay)) {
+    root_action_item_->AddChild(
+        actions::ActionItem::Builder(
+            CreateToggleSidePanelActionCallback(
+                SidePanelEntryKey(SidePanelEntryId::kRecordReplay), bwi))
+            .SetActionId(kActionSidePanelShowRecordReplay)
+            .SetProperty(
+                actions::kActionItemPinnableKey,
+                static_cast<
+                    std::underlying_type_t<actions::ActionPinnableState>>(
+                    actions::ActionPinnableState::kNotPinnable))
+            .SetVisible(false)
+            .Build());
+  }
 }
 
 void BrowserActions::InitializePageActionIconActions() {
@@ -976,28 +991,6 @@ void BrowserActions::InitializePageActionIconActions() {
             .SetImage(ui::ImageModel::FromVectorIcon(
                 vector_icons::kShieldIcon, ui::kColorIcon,
                 ui::SimpleMenuModel::kDefaultIconSize))
-            .SetEnabled(true)
-            .Build());
-  }
-
-  if (base::FeatureList::IsEnabled(
-          record_replay::features::kRecordReplayBase)) {
-    root_action_item_->AddChild(
-        actions::ActionItem::Builder(
-            base::BindRepeating(
-                [](BrowserWindowInterface* bwi, actions::ActionItem* item,
-                   actions::ActionInvocationContext context) {
-                  RecordReplayPageActionController::From(
-                      bwi->GetActiveTabInterface())
-                      ->ExecuteAction(item);
-                },
-                bwi))
-            .SetActionId(kActionRecordReplay)
-            .SetImage(ui::ImageModel::FromVectorIcon(
-                features::IsRoundedIconsEnabled()
-                    ? vector_icons::kScreenRecordIcon
-                    : vector_icons::kScreenRecordOldIcon,
-                ui::kColorIcon, ui::SimpleMenuModel::kDefaultIconSize))
             .SetEnabled(true)
             .Build());
   }
@@ -1201,7 +1194,8 @@ void BrowserActions::InitializeChromeMenuActions() {
                  actions::ActionInvocationContext context) {
                 CHECK(IncognitoModePrefs::IsIncognitoTypeAllowed(
                     profile, IncognitoModePrefs::IncognitoModeType::kStandard));
-                chrome::NewIncognitoWindow(profile);
+                chrome::NewIncognitoWindow(profile,
+                                           GetInvocationEventTime(context));
               },
               profile),
           kActionNewIncognitoWindow, IDS_NEW_INCOGNITO_WINDOW,
@@ -1225,7 +1219,8 @@ void BrowserActions::InitializeChromeMenuActions() {
                  actions::ActionInvocationContext context) {
                 CHECK(enterprise_isolated_mode::IsolatedModeReplacesIncognito(
                     profile));
-                chrome::NewIncognitoWindow(profile);
+                chrome::NewIncognitoWindow(profile,
+                                           GetInvocationEventTime(context));
               },
               profile),
           kActionNewIsolatedWindow, IDS_NEW_ISOLATED_WINDOW,
@@ -1463,18 +1458,6 @@ void BrowserActions::InitializeChromeMenuActions() {
                   chrome::ShowClearBrowsingDataDialog(
                       browser_for_opening_webui);
                 }
-#if !BUILDFLAG(IS_ANDROID)
-                ui::ElementContext browser_element_context =
-                    BrowserElements::From(bwi)->GetContext();
-                ui::TrackedElement* const tracked_element =
-                    ui::ElementTracker::GetElementTracker()->GetUniqueElement(
-                        kBrowserViewElementId, browser_element_context);
-                if (tracked_element) {
-                  ui::ElementTracker::GetFrameworkDelegate()->NotifyCustomEvent(
-                      tracked_element, browsing_data_important_sites_util::
-                                           kShowClearBrowsingDataDialogEventId);
-                }
-#endif  // !BUILDFLAG(IS_ANDROID)
               },
               bwi, is_incognito),
           kActionClearBrowsingData, IDS_CLEAR_BROWSING_DATA,
@@ -1862,6 +1845,8 @@ void BrowserActions::InitializeChromeMenuActions() {
               },
               bwi))
           .SetActionId(kActionDevToolsInspect)
+          .SetText(GetCleanTitleText(
+              l10n_util::GetStringUTF16(IDS_CONTENT_CONTEXT_INSPECTELEMENT)))
           .Build());
 
   root_action_item_->AddChild(
@@ -2184,15 +2169,29 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                ToolbarButtonProvider* toolbar_button_provider =
-                    CHECK_DEREF(BrowserView::GetBrowserViewForBrowser(bwi))
-                        .toolbar_button_provider();
-                CHECK(toolbar_button_provider);
-
-                views::BubbleAnchor page_action_anchor =
-                    toolbar_button_provider->GetPageActionBubbleAnchor(
-                        kActionShowCollaborationRecentActivity);
-                CHECK(page_action_anchor);
+                views::BubbleAnchor page_action_anchor;
+                if (ToolbarButtonProvider* toolbar_button_provider =
+                        ToolbarButtonProvider::From(bwi)) {
+                  page_action_anchor =
+                      toolbar_button_provider->GetPageActionBubbleAnchor(
+                          kActionShowCollaborationRecentActivity);
+                }
+                if (!page_action_anchor) {
+                  if (BrowserElements* elements = BrowserElements::From(bwi)) {
+                    for (const ui::ElementIdentifier id :
+                         {kCollaborationMessagingPageActionIconElementId,
+                          kLocationBarElementId}) {
+                      if (ui::TrackedElement* element =
+                              elements->GetElement(id)) {
+                        page_action_anchor = views::BubbleAnchor(element);
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (!page_action_anchor) {
+                  return;
+                }
 
                 tabs::TabInterface* tab = bwi->GetActiveTabInterface();
                 CHECK(tab);
@@ -2202,7 +2201,9 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
 
                 RecentActivityBubbleCoordinator* bubble_coordinator =
                     RecentActivityBubbleCoordinator::From(bwi);
-                CHECK(bubble_coordinator);
+                if (!bubble_coordinator || bubble_coordinator->IsShowing()) {
+                  return;
+                }
 
                 const std::optional<tab_groups::TabGroupId> group =
                     tab->GetGroup();
@@ -2308,6 +2309,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               GetLensOverlayHomeworkIcon(profile)))
           .SetText(l10n_util::GetStringUTF16(
               IDS_CONTENT_LENS_OVERLAY_ASK_GOOGLE_ENTRYPOINT_LABEL))
+          .SetTooltipText(l10n_util::GetStringUTF16(
+              IDS_CONTENT_LENS_OVERLAY_ASK_GOOGLE_ENTRYPOINT_LABEL))
           .Build());
 
   root_action_item_->AddChild(
@@ -2406,7 +2409,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                chrome::NewWindow(bwi);
+                chrome::NewWindow(bwi, GetInvocationEventTime(context));
               },
               bwi))
           .SetActionId(kActionNewWindow)
@@ -2599,8 +2602,6 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
             features::kGlicSelectionOverlayPromptBox) &&
         glic::GetGlicProviderSpec(bwi->GetProfile())
             .SupportsFeature(glic::GlicFeature::kCaptureRegion)) {
-      auto* identity_manager =
-          IdentityManagerFactory::GetForProfileIfExists(bwi->GetProfile());
       root_action_item_->AddChild(
           ChromeMenuAction(
               base::BindRepeating(
@@ -2625,9 +2626,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               IDS_GLIC_TOOLBAR_ASK_ABOUT_THIS_LABEL,
               IDS_GLIC_TOOLBAR_ASK_ABOUT_THIS_LABEL,
               vector_icons::kCropAutoIcon)
-              .SetVisible(identity_manager &&
-                          identity_manager->HasPrimaryAccount(
-                              signin::ConsentLevel::kSignin))
+              .SetEnabled(false)
+              .SetVisible(false)
               .Build());
     }
   }
@@ -3216,6 +3216,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionCloseTab)
+          .SetText(GetCleanTitleText(
+              l10n_util::GetStringUTF16(IDS_TAB_CXMENU_CLOSETAB)))
           .Build());
 
   root_action_item_->AddChild(
@@ -3408,6 +3410,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionDuplicateTab)
+          .SetText(GetCleanTitleText(
+              l10n_util::GetStringUTF16(IDS_TAB_CXMENU_DUPLICATE)))
           .Build());
 
   root_action_item_->AddChild(
@@ -3459,6 +3463,12 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
+                std::optional<ui::ScopedTime> scoped_event_time;
+                if (const base::TimeTicks event_time =
+                        GetInvocationEventTime(context);
+                    !event_time.is_null()) {
+                  scoped_event_time.emplace(ui::kInputEventTime, event_time);
+                }
                 chrome::MoveActiveTabToNewWindow(bwi);
               },
               bwi))
@@ -3621,6 +3631,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionCloseTabGroup)
+          .SetText(GetCleanTitleText(l10n_util::GetStringUTF16(
+              IDS_TAB_GROUP_HEADER_CXMENU_CLOSE_GROUP)))
           .Build());
 
   root_action_item_->AddChild(
@@ -3718,6 +3730,26 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               bwi))
           .SetActionId(kActionRecentTabsSeeDeviceTabs)
           .Build());
+
+  if (base::FeatureList::IsEnabled(syncer::kCrossDeviceTabsInAppMenu)) {
+    root_action_item_->AddChild(
+        ChromeMenuAction(
+            base::BindRepeating(
+                [](BrowserWindowInterface* bwi, actions::ActionItem* item,
+                   actions::ActionInvocationContext context) {
+                  remote_tabs_menu_util::
+                      EnableHistorySyncFromOtherDeviceTabsMenu(
+                          bwi->GetProfile());
+                },
+                bwi),
+            kActionOtherDeviceTabsSyncHistory,
+            IDS_OTHER_DEVICE_TABS_SYNC_HISTORY,
+            IDS_OTHER_DEVICE_TABS_SYNC_HISTORY,
+            features::IsRoundedIconsEnabled() ? vector_icons::kSyncIcon
+                                              : kSyncRefreshOldIcon,
+            /*is_pinnable=*/false)
+            .Build());
+  }
 
   root_action_item_->AddChild(
       actions::ActionItem::Builder(
@@ -3944,7 +3976,9 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
                 if (!DevToolsWindow::AllowDevToolsFor(bwi->GetProfile(),
                                                       web_contents)) {
 #if !BUILDFLAG(IS_ANDROID)
-                  DevToolsPolicyDialog::Show(web_contents);
+                  DevToolsPolicyDialog::Show(
+                      web_contents, DevToolsWindow::GetBlockReasonFor(
+                                        bwi->GetProfile(), web_contents));
 #endif  // !BUILDFLAG(IS_ANDROID)
                 } else {
                   web_contents->GetPrimaryMainFrame()->ViewSource();
@@ -3952,6 +3986,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionViewSource)
+          .SetText(
+              GetCleanTitleText(l10n_util::GetStringUTF16(IDS_VIEW_SOURCE)))
           .Build());
 
   root_action_item_->AddChild(
@@ -4075,6 +4111,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionDevToolsConsole)
+          .SetText(GetCleanTitleText(
+              l10n_util::GetStringUTF16(IDS_DEV_TOOLS_CONSOLE)))
           .Build());
 
   root_action_item_->AddChild(
@@ -4088,6 +4126,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionDevToolsToggle)
+          .SetText(GetCleanTitleText(l10n_util::GetStringUTF16(IDS_DEV_TOOLS)))
           .Build());
 
   root_action_item_->AddChild(
@@ -4111,6 +4150,21 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionShowSyncPassphraseDialog)
+          .Build());
+
+  root_action_item_->AddChild(
+      actions::ActionItem::Builder(
+          base::BindRepeating(
+              [](BrowserWindowInterface* browser, actions::ActionItem* item,
+                 actions::ActionInvocationContext context) {
+                webauthn::PasskeyUnlockManager::
+                    OpenTabWithPasskeyUnlockChallenge(
+                        browser,
+                        trusted_vault::TrustedVaultUserActionTriggerForUMA::
+                            kPasskeyUnlockAppMenu);
+              },
+              bwi))
+          .SetActionId(kActionShowPasskeyUnlock)
           .Build());
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
@@ -4190,9 +4244,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
                 },
                 bwi),
             kActionShowOffersAndLoyaltyCards,
-            IDS_OFFERS_AND_LOYALTY_CARDS_SUBMENU_OPTION,
-            IDS_OFFERS_AND_LOYALTY_CARDS_SUBMENU_OPTION,
-            vector_icons::kSellIcon,
+            IDS_DEALS_AND_REWARDS_SUBMENU_OPTION,
+            IDS_DEALS_AND_REWARDS_SUBMENU_OPTION, vector_icons::kSellIcon,
             /*is_pinnable=*/false)
             .Build());
   }
@@ -4213,13 +4266,6 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                if (context.GetProperty(chrome::kActionInvocationSourceKey) ==
-                    chrome::ActionInvocationSource::kAppMenu) {
-                  base::UmaHistogramEnumeration(
-                      "Settings.OpenSettingsFromMenu.PerProfileType",
-                      profile_metrics::GetBrowserProfileType(
-                          bwi->GetProfile()));
-                }
                 chrome::ShowSettings(bwi);
               },
               bwi))
@@ -4378,10 +4424,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
                   if (!identity_manager->HasPrimaryAccount(
                           signin::ConsentLevel::kSignin)) {
                     AccountInfo account_for_promos =
-                        signin_ui_util::GetSingleAccountForPromos(
+                        signin::GetSingleAccountForPromos(
                             identity_manager,
                             AccountPreviewDataServiceFactory::GetForProfile(
-                                profile));
+                                profile),
+                            g_browser_process->local_state());
                     if (!account_for_promos.IsEmpty()) {
                       SigninViewController::From(bwi)->ShowChromeSigninBubble(
                           account_for_promos,
@@ -4419,12 +4466,17 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
-                    ->StartSetAsDefault(base::DoNothing());
                 chrome::startup::default_prompt::UpdatePrefsForDismissedPrompt(
                     bwi->GetProfile());
                 DefaultBrowserPromptManager::GetInstance()->CloseAllPrompts(
                     DefaultBrowserPromptManager::CloseReason::kAccept);
+                default_browser::DefaultBrowserController(
+                    CHECK_DEREF(default_browser::DefaultBrowserManager::From(
+                        g_browser_process)),
+                    default_browser::DefaultBrowserSetterType::
+                        kShellIntegration,
+                    default_browser::DefaultBrowserEntrypointType::kAppMenu)
+                    .OnAccepted(base::DoNothing());
               },
               bwi))
           .SetActionId(kActionSetBrowserAsDefault)
@@ -4536,7 +4588,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                chrome::ShowSettingsSubPage(bwi, chrome::kManageProfileSubPage);
+                chrome::ShowEditProfile(bwi);
               },
               bwi),
           kActionCustomizeChrome, IDS_CUSTOMIZE_CHROME, IDS_CUSTOMIZE_CHROME,
@@ -4682,6 +4734,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               features::IsRoundedIconsEnabled()
                   ? vector_icons::kInfoIcon
                   : vector_icons::kInfoRefreshOldIcon))
+          .AddSynonyms(GetSynonymsForAction(IDS_ACTION_SYNONYMS_ABOUT))
           .Build());
 
   root_action_item_->AddChild(
@@ -4854,35 +4907,6 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           base::BindRepeating(
               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
                  actions::ActionInvocationContext context) {
-                chrome::SharingHub(bwi);
-              },
-              bwi))
-          .SetActionId(kActionSharingHub)
-          .Build());
-
-  root_action_item_->AddChild(
-      actions::ActionItem::Builder(
-          base::BindRepeating(
-              [](BrowserWindowInterface* bwi, actions::ActionItem* item,
-                 actions::ActionInvocationContext context) {
-                chrome::ScreenshotCapture(bwi);
-              },
-              bwi))
-          .SetActionId(kActionSharingHubScreenshot)
-          .SetText(GetCleanTitleText(
-              l10n_util::GetStringUTF16(IDS_SHARING_HUB_SCREENSHOT_LABEL)))
-          .SetTooltipText(GetCleanTooltipText(
-              l10n_util::GetStringUTF16(IDS_SHARING_HUB_SCREENSHOT_LABEL)))
-          .SetImage(ui::ImageModel::FromVectorIcon(
-              features::IsRoundedIconsEnabled() ? kScreenshotRegionIcon
-                                                : kSharingHubScreenshotOldIcon))
-          .Build());
-
-  root_action_item_->AddChild(
-      actions::ActionItem::Builder(
-          base::BindRepeating(
-              [](BrowserWindowInterface* bwi, actions::ActionItem* item,
-                 actions::ActionInvocationContext context) {
                 chrome::OpenFeedbackDialog(
                     bwi, feedback::kFeedbackSourceBrowserCommand);
               },
@@ -4967,6 +4991,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
               },
               bwi))
           .SetActionId(kActionHelpPageViaKeyboard)
+          .SetText(GetCleanTitleText(l10n_util::GetStringUTF16(IDS_HELP_PAGE)))
           .Build());
 
 #if BUILDFLAG(IS_CHROMEOS) && defined(OFFICIAL_BUILD)
@@ -5116,6 +5141,18 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           .SetVisible(false)
           .Build());
 
+  root_action_item_->AddChild(
+      actions::ActionItem::Builder()
+          .SetActionId(kActionUpgradeSubmenu)
+          .SetText(AppMenuModel::GetUpgradeDialogTitleText())
+          .SetImage(ui::ImageModel::FromVectorIcon(
+              features::IsRoundedIconsEnabled()
+                  ? kRocketLaunchIcon
+                  : kBrowserToolsUpdateChromeRefreshOldIcon,
+              ui::kColorMenuIconOnEmphasizedBackground))
+          .SetVisible(true)
+          .Build());
+
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   // Required so IDC_SCHEDULED_RESTART_DIALOG is supported when browser
   // commands are routed through actions.
@@ -5213,7 +5250,9 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
                 }
                 if (!DevToolsWindow::AllowDevToolsFor(bwi->GetProfile(),
                                                       web_contents)) {
-                  DevToolsPolicyDialog::Show(web_contents);
+                  DevToolsPolicyDialog::Show(
+                      web_contents, DevToolsWindow::GetBlockReasonFor(
+                                        bwi->GetProfile(), web_contents));
                 } else {
                   chrome::ToggleJavaScriptFromAppleEventsAllowed(bwi);
                 }
@@ -5452,7 +5491,8 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
             .SetText(l10n_util::GetStringUTF16(IDS_ON_DEVICE_AI_READY_TITLE))
             .SetTooltipText(
                 l10n_util::GetStringUTF16(IDS_ON_DEVICE_AI_READY_TITLE))
-            .SetImage(ui::ImageModel::FromVectorIcon(kScreensaverAutoIcon))
+            .SetImage(ui::ImageModel::FromVectorIcon(
+                vector_icons::kWebAssetSparkIcon))
             .Build());
   }
 #endif
@@ -5473,6 +5513,12 @@ void BrowserActions::InitializeNavigationActions() {
               },
               bwi))
           .SetActionId(kActionBack)
+          .SetText(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK))
+          .SetImage(ui::ImageModel::FromVectorIcon(
+              features::IsRoundedIconsEnabled()
+                  ? vector_icons::kArrowBackIcon
+                  : vector_icons::kBackArrowChromeRefreshOldIcon,
+              ui::kColorIcon))
           .Build());
 
   root_action_item_->AddChild(
@@ -5486,6 +5532,12 @@ void BrowserActions::InitializeNavigationActions() {
               },
               bwi))
           .SetActionId(kActionReload)
+          .SetText(l10n_util::GetStringUTF16(IDS_ACCNAME_RELOAD))
+          .SetImage(ui::ImageModel::FromVectorIcon(
+              features::IsRoundedIconsEnabled()
+                  ? vector_icons::kRefreshIcon
+                  : vector_icons::kReloadChromeRefreshOldIcon,
+              ui::kColorIcon))
           .Build());
 
   root_action_item_->AddChild(
@@ -5497,6 +5549,7 @@ void BrowserActions::InitializeNavigationActions() {
               },
               bwi))
           .SetActionId(kActionStop)
+          .SetText(l10n_util::GetStringUTF16(IDS_TOOLTIP_STOP))
           .Build());
 
   root_action_item_->AddChild(
@@ -5548,6 +5601,12 @@ void BrowserActions::InitializeNavigationActions() {
               },
               bwi))
           .SetActionId(kActionHome)
+          .SetText(l10n_util::GetStringUTF16(IDS_ACCNAME_HOME))
+          .SetImage(ui::ImageModel::FromVectorIcon(
+              features::IsRoundedIconsEnabled()
+                  ? kHomeIcon
+                  : kNavigateHomeChromeRefreshOldIcon,
+              ui::kColorIcon))
           .Build());
 
   root_action_item_->AddChild(
@@ -5561,7 +5620,29 @@ void BrowserActions::InitializeNavigationActions() {
               },
               bwi))
           .SetActionId(kActionForward)
+          .SetText(l10n_util::GetStringUTF16(IDS_ACCNAME_FORWARD))
+          .SetImage(ui::ImageModel::FromVectorIcon(
+              features::IsRoundedIconsEnabled()
+                  ? vector_icons::kArrowForwardIcon
+                  : vector_icons::kForwardArrowChromeRefreshOldIcon,
+              ui::kColorIcon))
           .Build());
+}
+
+void BrowserActions::InitializeActionAccelerators() {
+  actions::ActionManager& action_manager = actions::ActionManager::Get();
+  for (const auto& mapping : GetAllAcceleratorsForCurrentPlatform()) {
+    if (!mapping.action_id.has_value()) {
+      continue;
+    }
+    actions::ActionItem* action_item =
+        action_manager.FindAction(*mapping.action_id, root_action_item_);
+    if (!action_item) {
+      continue;
+    }
+    action_item->AddAccelerator(
+        ui::Accelerator(mapping.keycode, mapping.modifiers));
+  }
 }
 
 void BrowserActions::InitializeSubmenuActions() {

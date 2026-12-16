@@ -22,8 +22,11 @@
 #include "base/trace_event/trace_event.h"
 #include "base/trace_event/traced_value.h"
 #include "base/tracing/protos/chrome_track_event.pbzero.h"
-#include "components/viz/common/features.h"
 #include "components/viz/common/frame_sinks/delay_based_time_source.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "ui/display/types/display_constants.h"
+#endif
 
 namespace viz {
 
@@ -221,23 +224,6 @@ void BeginFrameSource::RecordBeginFrameSourceAccuracy(base::TimeDelta delta) {
         /*min=*/base::Microseconds(100),
         /*max=*/base::Milliseconds(33), /*bucket_count=*/30);
   }
-
-  total_delta_ += delta.magnitude();
-  frames_since_last_recording_++;
-
-  // Emit the histogram every 3600 frames.
-  constexpr int kFramesToEmitHistogram = 3600;
-  if (frames_since_last_recording_ < kFramesToEmitHistogram) {
-    return;
-  }
-
-  UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
-      "Viz.BeginFrameSource.Accuracy.AverageDelta2",
-      total_delta_ / kFramesToEmitHistogram,
-      /*min=*/base::Microseconds(100),
-      /*max=*/base::Milliseconds(33), /*bucket_count=*/30);
-  frames_since_last_recording_ = 0;
-  total_delta_ = base::TimeDelta();
 }
 #endif
 
@@ -425,9 +411,6 @@ void DelayBasedBeginFrameSource::AddObserver(BeginFrameObserver* obs) {
           last_begin_frame_args_.frame_time + double_tick_margin) {
     last_begin_frame_args_ = CreateBeginFrameArgs(last_or_missed_tick_time);
   }
-  if (base::FeatureList::IsEnabled(features::kNoLateBeginFrames)) {
-    return;
-  }
   BeginFrameArgs missed_args = last_begin_frame_args_;
   missed_args.type = BeginFrameArgs::MISSED;
   IssueBeginFrameToObserver(obs, missed_args);
@@ -554,9 +537,6 @@ void ExternalBeginFrameSource::AddObserver(BeginFrameObserver* obs) {
   observers_.insert(obs);
   obs->OnBeginFrameSourcePausedChanged(paused_);
 
-  if (base::FeatureList::IsEnabled(features::kNoLateBeginFrames)) {
-    return;
-  }
   // Send a MISSED begin frame if necessary.
   BeginFrameArgs missed_args = GetMissedBeginFrameArgs(obs);
   if (missed_args.IsValid()) {
@@ -662,5 +642,12 @@ base::flat_set<base::TimeDelta>
 ExternalBeginFrameSource::GetSupportedFrameIntervals(base::TimeDelta interval) {
   return GetDefaultSupportedFrameIntervals(interval);
 }
+
+#if BUILDFLAG(IS_MAC)
+int64_t ExternalBeginFrameSource::display_id() const {
+  return display::kInvalidDisplayId;
+}
+
+#endif
 
 }  // namespace viz

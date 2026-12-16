@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -46,14 +47,15 @@ import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.Robolectric;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowContextImpl;
 
-import org.chromium.base.Token;
 import org.chromium.base.UserDataHost;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
@@ -61,8 +63,9 @@ import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.blink.mojom.DisplayMode;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.IntentHandler;
+import org.chromium.chrome.browser.TaskIdActivity;
+import org.chromium.chrome.browser.TestChromeTabbedActivity;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.customtabs.PopupCreator;
 import org.chromium.chrome.browser.customtabs.PopupCreatorFactory;
@@ -70,7 +73,6 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
 import org.chromium.chrome.browser.fullscreen.FullscreenOptions;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
-import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabAttributeKeys;
 import org.chromium.chrome.browser.tab.TabAttributes;
@@ -85,6 +87,7 @@ import org.chromium.chrome.browser.util.AndroidTaskUtils;
 import org.chromium.chrome.browser.util.BrowserUiUtils;
 import org.chromium.chrome.browser.util.PictureInPictureWindowOptions;
 import org.chromium.chrome.browser.util.WindowFeatures;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.RenderFrameHost;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.display.DisplayAndroid;
@@ -176,9 +179,9 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
         }
     }
 
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
-    @Mock Profile mProfile;
     @Mock WebContents mWebContents;
     @Mock WebContents mNewWebContents;
     @Mock Tab mTab;
@@ -199,7 +202,6 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Captor private ArgumentCaptor<CompletableFuture<Boolean>> mFutureCaptor;
 
-    private static final GURL URL_1 = new GURL("https://url1.com");
     private static final GURL TARGET_URL = new GURL("https://foo.com");
 
     private static final int TEST_DISPLAY_ID = 73;
@@ -212,32 +214,19 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     private FrameLayout mContentView;
     private TestActivityTabWebContentsDelegateAndroid mTabWebContentsDelegateAndroid;
 
-    /** An Activity with a fixed task id. */
-    private static class TaskIdActivity extends Activity {
-        @Override
-        public int getTaskId() {
-            return TEST_TASK_ID;
-        }
-    }
-
-    /** A ChromeTabbedActivity with a fixed task id. */
-    private static class TestChromeTabbedActivity extends ChromeTabbedActivity {
-        @Override
-        public int getTaskId() {
-            return TEST_TASK_ID;
-        }
-    }
-
     @Before
     public void setup() {
-        mActivity = Robolectric.buildActivity(TaskIdActivity.class).setup().get();
+        ActivityController<TaskIdActivity> controller =
+                Robolectric.buildActivity(TaskIdActivity.class);
+        TaskIdActivity activity = controller.get();
+        activity.setTaskId(TEST_TASK_ID);
+        controller.setup();
+        mActivity = activity;
         mContentView = new FrameLayout(mActivity);
         mActivity.setContentView(mContentView);
         MultiWindowUtils.setInstanceForTesting(mMultiWindowUtils);
         PopupCreatorFactory.setInstanceForTesting(mPopupCreator);
         TabWindowManagerSingleton.setTabWindowManagerForTesting(mTabWindowManager);
-        when(mTabWindowManager.getIdForWindow(any()))
-                .thenReturn(TabWindowManager.INVALID_WINDOW_ID);
         mTabWebContentsDelegateAndroid =
                 new TestActivityTabWebContentsDelegateAndroid(
                         mTab,
@@ -250,19 +239,9 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
         AndroidTaskUtils.setMoveTaskDelegateForTesting(mMoveTaskDelegate);
         AndroidTaskUtils.setAppTaskForTesting(mAppTask);
 
-        when(mTab.getWebContents()).thenReturn(mWebContents);
-        when(mTab.getProfile()).thenReturn(mProfile);
-        when(mWebContents.getVisibleUrl()).thenReturn(URL_1);
-        when(mTabCreatorManager.getTabCreator(anyBoolean())).thenReturn(mTabCreator);
+        lenient().when(mTabCreatorManager.getTabCreator(anyBoolean())).thenReturn(mTabCreator);
         ShadowContextImpl shadowContext = Shadow.extract(mActivity.getBaseContext());
         shadowContext.setSystemService(Context.ACTIVITY_SERVICE, mActivityManager);
-
-        when(mDisplayAndroid.getDisplayId()).thenReturn(TEST_DISPLAY_ID);
-        when(mDisplayAndroid.getDipScale()).thenReturn(TEST_DENSITY);
-        when(mDisplayAndroid.getBounds()).thenReturn(TEST_BOUNDS);
-        when(mDisplayAndroid.getLocalBounds()).thenReturn(TEST_LOCAL_BOUNDS);
-
-        when(mDisplayAndroidManager.getDisplayMatching(any())).thenReturn(mDisplayAndroid);
     }
 
     /**
@@ -325,10 +304,8 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     @Config(sdk = Build.VERSION_CODES.CINNAMON_BUN)
     public void
             testIsDocumentPictureInPictureBlockedBySystem_BlockedWhenCurrentBrowserNotDefault() {
-        // Test when the current browser is NOT the default browser -> Blocked even in multi-window
-        // mode.
+        // Test when the current browser is NOT the default browser -> Blocked.
         setRepositionPermission(false);
-        when(mMultiWindowUtils.isInMultiWindowMode(mActivity)).thenReturn(true);
         assertTrue(mTabWebContentsDelegateAndroid.isDocumentPictureInPictureBlockedBySystem());
     }
 
@@ -353,7 +330,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     public void testAddNewContentsToTabGroup() {
         Tab parentTab = mock(Tab.class);
         Tab newTab = mock(Tab.class);
-        when(parentTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(parentTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
         when(mTabCreator.createTabWithWebContents(any(), anyBoolean(), any(), anyInt(), any()))
                 .thenReturn(newTab);
         when(mTabModel.isTabInTabGroup(any())).thenReturn(true);
@@ -400,7 +377,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testAddNewContents_NewBackgroundTab_InTabGroup() {
-        when(mTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
 
         mTabWebContentsDelegateAndroid.addNewContents(
                 mWebContents,
@@ -444,7 +421,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testAddNewContents_NewForegroundTab_InTabGroup() {
-        when(mTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
 
         mTabWebContentsDelegateAndroid.addNewContents(
                 mWebContents,
@@ -466,7 +443,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testAddNewContents_NewPopup_InTabGroup_DoesNotUseInGroupLaunchType() {
-        when(mTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
 
         mTabWebContentsDelegateAndroid.addNewContents(
                 mWebContents,
@@ -488,7 +465,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testAddNewContents_NewWindow_InTabGroup_DoesNotUseInGroupLaunchType() {
-        when(mTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
 
         mTabWebContentsDelegateAndroid.addNewContents(
                 mWebContents,
@@ -512,13 +489,12 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     public void testAddNewContents_InTabGroup_AlreadyGrouped_DoesNotReMerge() {
         Tab parentTab = mock(Tab.class);
         Tab newTab = mock(Tab.class);
-        Token tabGroupId = Token.createRandom();
+        TabGroupId tabGroupId = TabGroupId.generateNew();
         when(parentTab.getTabGroupId()).thenReturn(tabGroupId);
         when(newTab.getTabGroupId()).thenReturn(tabGroupId);
         when(mTabCreator.createTabWithWebContents(any(), anyBoolean(), any(), anyInt(), any()))
                 .thenReturn(newTab);
         when(mTabModel.isTabInTabGroup(any())).thenReturn(true);
-        when(mTabModel.isTabStateInitialized()).thenReturn(true);
         Map<WebContents, Tab> tabMap = Map.of(mWebContents, parentTab, mNewWebContents, newTab);
         mTabWebContentsDelegateAndroid.setTabMap(tabMap);
 
@@ -601,6 +577,8 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.USE_ACTIVITY_MANAGER_FOR_TAB_ACTIVATION)
     public void testBringActivityToForeground() {
+        when(mTabWindowManager.getIdForWindow(any()))
+                .thenReturn(TabWindowManager.INVALID_WINDOW_ID);
         mTabWebContentsDelegateAndroid.bringActivityToForeground();
 
         verify(mActivityManager).moveTaskToFront(TEST_TASK_ID, 0);
@@ -613,7 +591,8 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
         int testTabId = 42;
         when(mTab.getId()).thenReturn(testTabId);
 
-        ChromeTabbedActivity tabbedActivity = new TestChromeTabbedActivity();
+        TestChromeTabbedActivity tabbedActivity = new TestChromeTabbedActivity();
+        tabbedActivity.setTaskId(TEST_TASK_ID);
         when(mTabWindowManager.getIdForWindow(tabbedActivity)).thenReturn(windowId);
         MultiWindowUtils.setActivityByWindowIdForTesting(windowId, tabbedActivity);
         MultiWindowUtils.setMultiInstanceApi31EnabledForTesting(true);
@@ -705,6 +684,11 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testSetContentsBoundsClampsBounds() {
+        when(mDisplayAndroid.getDisplayId()).thenReturn(TEST_DISPLAY_ID);
+        when(mDisplayAndroid.getDipScale()).thenReturn(TEST_DENSITY);
+        when(mDisplayAndroid.getBounds()).thenReturn(TEST_BOUNDS);
+        when(mDisplayAndroid.getLocalBounds()).thenReturn(TEST_LOCAL_BOUNDS);
+        when(mDisplayAndroidManager.getDisplayMatching(any())).thenReturn(mDisplayAndroid);
         mTabWebContentsDelegateAndroid.setIsPopup(true);
         mTabWebContentsDelegateAndroid.setContentsBounds(
                 mWebContents, new Rect(-100, -100, 2000, 2000));
@@ -859,7 +843,60 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
     }
 
     @Test
+    public void testFullscreenStateChangedForTab_windowNotFullscreen_ignored() {
+        // E.g. the renderer reports that it entered fullscreen after the browser has already
+        // exited.
+        when(mFullscreenManager.getPersistentFullscreenMode()).thenReturn(false);
+
+        mTabWebContentsDelegateAndroid.fullscreenStateChangedForTab(
+                mRenderFrameHost,
+                /* prefersNavigationBar= */ false,
+                /* prefersStatusBar= */ false,
+                TEST_DISPLAY_ID);
+
+        verify(mExclusiveAccessManager, never()).enterFullscreenModeForTab(any(), any());
+    }
+
+    @Test
+    public void testFullscreenStateChangedForTab_tabNotFullscreen_ignored() {
+        // E.g. browser immersive mode: the window stays fullscreen after tab fullscreen ends.
+        when(mFullscreenManager.getPersistentFullscreenMode()).thenReturn(true);
+        when(mTab.getWebContents()).thenReturn(mWebContents);
+        when(mExclusiveAccessManager.isFullscreenForTabOrPending(mWebContents)).thenReturn(false);
+
+        mTabWebContentsDelegateAndroid.fullscreenStateChangedForTab(
+                mRenderFrameHost,
+                /* prefersNavigationBar= */ false,
+                /* prefersStatusBar= */ false,
+                TEST_DISPLAY_ID);
+
+        verify(mExclusiveAccessManager, never()).enterFullscreenModeForTab(any(), any());
+    }
+
+    @Test
+    public void testFullscreenStateChangedForTab_tabFullscreen_forwardsOptions() {
+        when(mFullscreenManager.getPersistentFullscreenMode()).thenReturn(true);
+        when(mTab.getWebContents()).thenReturn(mWebContents);
+        when(mExclusiveAccessManager.isFullscreenForTabOrPending(mWebContents)).thenReturn(true);
+
+        mTabWebContentsDelegateAndroid.fullscreenStateChangedForTab(
+                mRenderFrameHost,
+                /* prefersNavigationBar= */ true,
+                /* prefersStatusBar= */ false,
+                TEST_DISPLAY_ID);
+
+        verify(mExclusiveAccessManager)
+                .enterFullscreenModeForTab(
+                        mRenderFrameHost,
+                        new FullscreenOptions(
+                                /* showNavigationBar= */ true,
+                                /* showStatusBar= */ false,
+                                TEST_DISPLAY_ID));
+    }
+
+    @Test
     public void testHandleKeyboardEvent_escapeStopsLoadingWhenRepeatCountZero() {
+        when(mTab.getWebContents()).thenReturn(mWebContents);
         when(mWebContents.isLoading()).thenReturn(true);
         KeyEvent escapeEvent = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE);
 
@@ -870,7 +907,6 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testHandleKeyboardEvent_escapeIgnoredWhenRepeatCountNonZero() {
-        when(mWebContents.isLoading()).thenReturn(true);
         KeyEvent escapeRepeatEvent =
                 new KeyEvent(
                         /* downTime= */ 0,
@@ -886,6 +922,7 @@ public class ActivityTabWebContentsDelegateAndroidUnitTest {
 
     @Test
     public void testHandleKeyboardEvent_escapeIgnoredWhenNotLoading() {
+        when(mTab.getWebContents()).thenReturn(mWebContents);
         when(mWebContents.isLoading()).thenReturn(false);
         KeyEvent escapeEvent = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE);
 

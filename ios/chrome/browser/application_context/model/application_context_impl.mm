@@ -76,7 +76,7 @@
 #import "ios/chrome/browser/push_notification/model/push_notification_service.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/paths/paths.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
+#import "ios/chrome/browser/shared/model/prefs/local_state_prefs.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/incognito_session_tracker.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
@@ -211,10 +211,6 @@ void ApplicationContextImpl::StartTearDown() {
 
   net_export_file_writer_.reset();
 
-  if (safe_browsing_service_) {
-    safe_browsing_service_->ShutDown();
-  }
-
   // Ensure that the profiles have all be unloaded. This is required because
   // the profiles' KeyedService may use the AccountProfileMapper, and thus
   // they have to be destroyed before the ProfileManagerIOS. However since
@@ -226,6 +222,13 @@ void ApplicationContextImpl::StartTearDown() {
   account_profile_mapper_.reset();
   push_notification_service_.reset();
   profile_manager_.reset();
+
+  // SafeBrowsingService must be shut down after all profiles have been
+  // destroyed (as profile-scoped KeyedServices access it during execution and
+  // teardown), and while the IO thread is still alive.
+  if (safe_browsing_service_) {
+    safe_browsing_service_->ShutDown();
+  }
 
   // The policy providers managed by `browser_policy_connector_` need to shut
   // down while the IO threads is still alive. The monitoring framework owned by
@@ -469,8 +472,9 @@ ApplicationContextImpl::GetActivityReporter() {
             // Never send cookies for activity reports.
             base::BindRepeating([](const GURL& url) { return false; })),
         base::BindRepeating(&::GetChannel),
-        base::BindRepeating(&ios::provider::GetBrandCode), base::DoNothing(),
-        true);
+        base::BindRepeating(&ios::provider::GetBrandCode),
+        /*custom_tab_in_foreground_provider=*/base::NullCallback(),
+        base::DoNothing(), /*per_user_install=*/true);
   }
   return activity_reporter_.get();
 }

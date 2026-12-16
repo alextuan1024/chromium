@@ -39,9 +39,7 @@ class ThreadedWorkletObjectProxyForTest final
       ThreadedWorkletMessagingProxy* messaging_proxy,
       ParentExecutionContextTaskRunners* parent_execution_context_task_runners)
       : ThreadedWorkletObjectProxy(messaging_proxy,
-                                   parent_execution_context_task_runners,
-                                   /*parent_agent_group_task_runner=*/nullptr) {
-  }
+                                   parent_execution_context_task_runners) {}
 
  protected:
   void CountFeature(WebFeature feature) override {
@@ -88,6 +86,14 @@ class ThreadedWorkletThreadForTest : public WorkerThread {
     // the owner Document's SecurityOrigin shouldn't.
     EXPECT_TRUE(global_scope->GetSecurityOrigin()->IsOpaque());
     EXPECT_FALSE(global_scope->DocumentSecurityOrigin()->IsOpaque());
+    PostCrossThreadTask(*GetParentTaskRunnerForTesting(), FROM_HERE,
+                        CrossThreadBindOnce(std::move(quit_closure)));
+  }
+
+  void TestHttpsState(HttpsState expected_https_state,
+                      CrossThreadOnceClosure quit_closure) {
+    WorkletGlobalScope* global_scope = To<WorkletGlobalScope>(GlobalScope());
+    EXPECT_EQ(expected_https_state, global_scope->GetHttpsState());
     PostCrossThreadTask(*GetParentTaskRunnerForTesting(), FROM_HERE,
                         CrossThreadBindOnce(std::move(quit_closure)));
   }
@@ -321,6 +327,26 @@ TEST_F(ThreadedWorkletTest, SecurityOrigin) {
       *GetWorkerThread()->GetTaskRunner(TaskType::kInternalTest), FROM_HERE,
       CrossThreadBindOnce(&ThreadedWorkletThreadForTest::TestSecurityOrigin,
                           CrossThreadUnretained(GetWorkerThread()),
+                          CrossThreadBindOnce(loop.QuitClosure())));
+  loop.Run();
+}
+
+TEST_F(ThreadedWorkletTest, HttpsStateInSandboxedHttpsFrame) {
+  scoped_refptr<SecurityOrigin> opaque_https_origin =
+      SecurityOrigin::Create(KURL("https://example.com/"))
+          ->DeriveNewOpaqueOrigin();
+  GetExecutionContext()->GetSecurityContext().SetSecurityOriginForTesting(
+      opaque_https_origin);
+  EXPECT_EQ(HttpsState::kModern, GetExecutionContext()->GetHttpsState());
+
+  base::RunLoop loop;
+  MessagingProxy()->Start();
+
+  PostCrossThreadTask(
+      *GetWorkerThread()->GetTaskRunner(TaskType::kInternalTest), FROM_HERE,
+      CrossThreadBindOnce(&ThreadedWorkletThreadForTest::TestHttpsState,
+                          CrossThreadUnretained(GetWorkerThread()),
+                          HttpsState::kModern,
                           CrossThreadBindOnce(loop.QuitClosure())));
   loop.Run();
 }

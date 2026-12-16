@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/whats_new/ui/data_source/whats_new_data_source.h"
 
+#import <Foundation/Foundation.h>
+
 #import "base/apple/bundle_locations.h"
 #import "base/apple/foundation_util.h"
 #import "base/notreached.h"
@@ -18,13 +20,14 @@
 #import "ios/chrome/grit/ios_branded_strings.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/chrome/grit/ios_whats_new_strings.h"
+#import "ui/base/device_form_factor.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 #import "url/gurl.h"
 
 namespace {
 
 // The file names.
-NSString* const kfileName = @"whats_new_entries.plist";
+NSString* const kFileName = @"whats_new_entries.plist";
 
 // Dictionary keys.
 NSString* const kDictionaryFeaturesKey = @"Features";
@@ -42,7 +45,6 @@ NSString* const kDictionaryBackgroundColorKey = @"IconBackgroundColor";
 NSString* const kDictionaryInstructionsKey = @"InstructionSteps";
 NSString* const kDictionaryPrimaryActionKey = @"PrimaryAction";
 NSString* const kDictionaryLearnMoreURLKey = @"LearnMoreUrlString";
-NSString* const kDictionaryIsIphoneOnlyKey = @"IsIphoneOnly";
 
 // Returns the UIColor corresponding to `color`.
 UIColor* GenerateColor(NSString* color) {
@@ -224,7 +226,12 @@ WhatsNewItem* ConstructWhatsNewItem(NSDictionary* entry) {
   if (!subtitle) {
     return nil;
   }
-  whats_new_item.subtitle = l10n_util::GetNSString([subtitle intValue]);
+  int subtitle_id = [subtitle intValue];
+  if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET &&
+      subtitle_id == IDS_IOS_WHATS_NEW_DOCKINGBLING_SUBTITLE) {
+    subtitle_id = IDS_IOS_WHATS_NEW_DOCKINGBLING_SUBTITLE_IPAD;
+  }
+  whats_new_item.subtitle = l10n_util::GetNSString(subtitle_id);
 
   // Load the entry icon.
   BOOL is_symbol = [entry[kDictionaryIsSymbolKey] boolValue];
@@ -299,16 +306,12 @@ WhatsNewItem* ConstructWhatsNewItem(NSDictionary* entry) {
   }
   whats_new_item.screenshotTextProvider = screenshot_text_provider;
 
-  // Load whether or not the feature is iPhone-only.
-  BOOL is_iphone_only = [entry[kDictionaryIsIphoneOnlyKey] boolValue];
-  whats_new_item.isIphoneOnly = is_iphone_only;
-
   return whats_new_item;
 }
 
 NSString* WhatsNewFilePath() {
   NSString* bundle_path = [base::apple::FrameworkBundle() bundlePath];
   NSString* entries_file_path =
-      [bundle_path stringByAppendingPathComponent:kfileName];
+      [bundle_path stringByAppendingPathComponent:kFileName];
   return entries_file_path;
 }

@@ -19,7 +19,6 @@
 #include "ui/base/ui_base_features.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/views/accessibility/view_accessibility.h"
-#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/controls/throbber.h"
@@ -116,15 +115,9 @@ BnplTosDialog::BnplTosDialog(
                          BnplTosDialog::kThrobberId);
   throbber_->GetViewAccessibility().AnnouncePolitely(l10n_util::GetStringUTF16(
       IDS_AUTOFILL_BNPL_PROGRESS_DIALOG_LOADING_MESSAGE));
-}
 
-BnplTosDialog::~BnplTosDialog() = default;
-
-void BnplTosDialog::AddedToWidget() {
   std::u16string title = controller_->GetTitle();
-  // The view needs to be added to the widget before we can get the bubble frame
-  // view.
-  GetBubbleFrameView()->SetTitleView(
+  SetTitleView(
       std::make_unique<TitleWithIconAfterLabelView>(title, GetTitleIcon()));
   SetAccessibleWindowRole(ax::mojom::Role::kDialog);
   SetAccessibleTitle(
@@ -132,33 +125,25 @@ void BnplTosDialog::AddedToWidget() {
                                  GetTitleIconAccessibilityString()));
 }
 
+BnplTosDialog::~BnplTosDialog() = default;
+
 void BnplTosDialog::OnWidgetInitialized() {
   views::DialogDelegateView::OnWidgetInitialized();
   GetOkButton()->RequestFocus();
 }
 
 TitleWithIconAfterLabelView::Icon BnplTosDialog::GetTitleIcon() const {
-  bool is_wallet_branding_enabled =
-      base::FeatureList::IsEnabled(features::kAutofillEnableWalletBranding);
   switch (controller_->GetIssuerId()) {
     case BnplIssuer::IssuerId::kBnplAffirm:
-      return is_wallet_branding_enabled
-                 ? TitleWithIconAfterLabelView::Icon::AFFIRM
-                 : TitleWithIconAfterLabelView::Icon::GOOGLE_PAY_AND_AFFIRM;
+      return TitleWithIconAfterLabelView::Icon::AFFIRM;
     case BnplIssuer::IssuerId::kBnplZip:
-      return is_wallet_branding_enabled
-                 ? TitleWithIconAfterLabelView::Icon::ZIP
-                 : TitleWithIconAfterLabelView::Icon::GOOGLE_PAY_AND_ZIP;
+      return TitleWithIconAfterLabelView::Icon::ZIP;
     // TODO(crbug.com/408268581): Handle Afterpay issuer enum value when adding
     // Afterpay to the BNPL flow.
     case BnplIssuer::IssuerId::kBnplAfterpay:
-      return is_wallet_branding_enabled
-                 ? TitleWithIconAfterLabelView::Icon::AFTERPAY
-                 : TitleWithIconAfterLabelView::Icon::GOOGLE_PAY;
+      return TitleWithIconAfterLabelView::Icon::AFTERPAY;
     case BnplIssuer::IssuerId::kBnplKlarna:
-      return is_wallet_branding_enabled
-                 ? TitleWithIconAfterLabelView::Icon::KLARNA
-                 : TitleWithIconAfterLabelView::Icon::GOOGLE_PAY_AND_KLARNA;
+      return TitleWithIconAfterLabelView::Icon::KLARNA;
   }
   NOTREACHED();
 }

@@ -43,16 +43,6 @@ class GlicBackgroundDelegate {
   virtual bool WouldToggleClose() const = 0;
 };
 
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-// LINT.IfChange(HotkeyUsage)
-enum class HotkeyUsage {
-  kDefault = 0,
-  kCustom = 1,
-  kMaxValue = kCustom,
-};
-// LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicHotkeyUsage)
-
 // This is a global feature in the browser process that manages the
 // enabling/disabling of glic background mode. When background mode is enabled,
 // chrome is set to keep alive the browser process, so that this class can
@@ -102,6 +92,11 @@ class GlicBackgroundModeManager : public GlicLauncherConfiguration::Observer,
   void EnterBackgroundMode(bool show_status_icon);
   void ExitBackgroundMode();
 
+  // Returns the actually registered OS-global toggle hotkey when global hotkey
+  // registration is active (or an empty accelerator if registration failed),
+  // otherwise the configured toggle hotkey.
+  ui::Accelerator GetHotkeyToShow() const;
+
  private:
   class AcceleratorRegistrar;
 
@@ -113,7 +108,6 @@ class GlicBackgroundModeManager : public GlicLauncherConfiguration::Observer,
   bool ShouldRegisterGlobalHotkey() const;
   bool IsEnabledInAnyLoadedProfile();
   bool UpdateExpectedHotkeys();
-  ui::Accelerator GetHotkeyToShow() const;
 
   // A helper class for observing pref changes.
   std::unique_ptr<GlicLauncherConfiguration> configuration_;

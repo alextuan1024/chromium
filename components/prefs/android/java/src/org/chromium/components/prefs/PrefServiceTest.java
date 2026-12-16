@@ -9,6 +9,8 @@ package org.chromium.components.prefs;
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import org.junit.Before;
@@ -28,6 +30,7 @@ public class PrefServiceTest {
     private static final String PREF = "42";
     private static final long NATIVE_HANDLE = 117;
     @Mock private PrefService.Natives mNativeMock;
+    @Mock private PrefChangeRegistrar.PrefObserver mObserver;
 
     PrefService mPrefService;
 
@@ -165,5 +168,125 @@ public class PrefServiceTest {
             doReturn(expected).when(mNativeMock).isDefaultValuePreference(NATIVE_HANDLE, PREF);
             assertEquals(expected, mPrefService.isDefaultValuePreference(PREF));
         }
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_NotifiesOnChange() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        registrar.addObserver(PREF, mObserver);
+
+        prefs.setInteger(PREF, 1);
+        verify(mObserver).onPreferenceChange();
+
+        prefs.setInteger(PREF, 2);
+        verify(mObserver, times(2)).onPreferenceChange();
+
+        prefs.setInteger("other", 1);
+        verify(mObserver, times(2)).onPreferenceChange();
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_DoesNotNotifyOnSameValue() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        registrar.addObserver(PREF, mObserver);
+
+        prefs.setBoolean(PREF, true);
+        prefs.setBoolean(PREF, true);
+        verify(mObserver).onPreferenceChange();
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_NotifiesOnClearPref() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        prefs.setString(PREF, "foo");
+        registrar.addObserver(PREF, mObserver);
+
+        prefs.clearPref(PREF);
+        verify(mObserver).onPreferenceChange();
+
+        // Clearing an unset pref does not change it.
+        prefs.clearPref(PREF);
+        verify(mObserver).onPreferenceChange();
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_DoesNotNotifyAfterRemoveObserver() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        registrar.addObserver(PREF, mObserver);
+        registrar.removeObserver(PREF);
+
+        prefs.setInteger(PREF, 1);
+        verify(mObserver, never()).onPreferenceChange();
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_DoesNotNotifyAfterDestroy() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        registrar.addObserver(PREF, mObserver);
+        registrar.destroy();
+
+        prefs.setInteger(PREF, 1);
+        verify(mObserver, never()).onPreferenceChange();
+    }
+
+    @Test
+    public void testFakePrefChangeRegistrar_DoesNotNotifyRegistrarDestroyedDuringNotification() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar first = prefs.createPrefChangeRegistrar();
+        PrefChangeRegistrar second = prefs.createPrefChangeRegistrar();
+        first.addObserver(PREF, second::destroy);
+        second.addObserver(PREF, mObserver);
+
+        prefs.setInteger(PREF, 1);
+        verify(mObserver, never()).onPreferenceChange();
+    }
+
+    @Test
+    public void testGetDictionaryInteger() {
+        doReturn(3).when(mNativeMock).getDictionaryInteger(NATIVE_HANDLE, PREF, "key");
+
+        assertEquals(3, mPrefService.getDictionaryInteger(PREF, "key"));
+    }
+
+    @Test
+    public void testSetDictionaryLong() {
+        mPrefService.setDictionaryLong(PREF, "key", 5L);
+
+        verify(mNativeMock).setDictionaryLong(eq(NATIVE_HANDLE), eq(PREF), eq("key"), eq(5L));
+    }
+
+    @Test
+    public void testFakeDictionary() {
+        PrefService prefs = PrefService.createForTesting();
+        assertEquals(0, prefs.getDictionaryInteger(PREF, "a"));
+        assertEquals(0L, prefs.getDictionaryLong(PREF + "long", "a"));
+
+        prefs.setDictionaryInteger(PREF, "a.b", 1);
+        prefs.setDictionaryInteger(PREF, "c", 2);
+        prefs.setDictionaryLong(PREF + "long", "a", 3L);
+
+        assertEquals(1, prefs.getDictionaryInteger(PREF, "a.b"));
+        assertEquals(2, prefs.getDictionaryInteger(PREF, "c"));
+        assertEquals(3L, prefs.getDictionaryLong(PREF + "long", "a"));
+        assertEquals(0, prefs.getDictionaryInteger(PREF, "a"));
+    }
+
+    @Test
+    public void testFakeDictionary_NotifiesOnChange() {
+        PrefService prefs = PrefService.createForTesting();
+        PrefChangeRegistrar registrar = prefs.createPrefChangeRegistrar();
+        registrar.addObserver(PREF, mObserver);
+
+        prefs.setDictionaryInteger(PREF, "a", 1);
+        prefs.setDictionaryInteger(PREF, "a", 1);
+        verify(mObserver, times(1)).onPreferenceChange();
+
+        prefs.setDictionaryInteger(PREF, "a", 2);
+        verify(mObserver, times(2)).onPreferenceChange();
     }
 }

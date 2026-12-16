@@ -71,6 +71,13 @@ BASE_DECLARE_FEATURE(kClearUndecryptablePasswordsOnSync);
 BASE_DECLARE_FEATURE(kCredentialManagementUnifiedUi);
 #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
 
+// When enabled, a PasswordStore binds its internal callbacks weakly and is
+// destroyed together with its profile instead of being retained after context
+// destruction. Disabled by default while components that outlive the store are
+// fixed.
+// TODO(crbug.com/595110688): Enable by default, then remove.
+BASE_DECLARE_FEATURE(kDestroyPasswordStoreOnProfileShutdown);
+
 #if BUILDFLAG(IS_WIN)
 // Killswitch for invoking the pending callback and recording kCanceledByChrome
 // when DeviceAuthenticatorWin::Cancel() is called.
@@ -126,9 +133,24 @@ BASE_DECLARE_FEATURE(kMarkAllCredentialsAsLeaked);
 // Enables OTP phishing checks.
 BASE_DECLARE_FEATURE(kOtpPhishGuard);
 
+// Blocks filling and saving on cryptographic origins whose host has an active
+// TLS certificate error allow exception or had one granted or honored in this
+// session. Kill switch. TODO(crbug.com/586381206): Remove in M163.
+BASE_DECLARE_FEATURE(kPasswordBlockCertErrorExceptions);
+
+// Blocks filling on pages that ran subresources with certificate errors or
+// user-allowed mixed content. Kill switch. TODO(crbug.com/568445849): Remove in
+// M163.
+BASE_DECLARE_FEATURE(kPasswordBlockInsecureContent);
+
 // PasswordManagerClient::IsFillingEnabled returns `false` for opaque origins.
 // Intended as a kill-switch.
 BASE_DECLARE_FEATURE(kPasswordBlockOpaqueOrigins);
+
+// Re-checks `PasswordManagerClient::IsFillingEnabled()` (and frame activity at
+// the `ContentPasswordManagerDriver` boundary) before filling passwords.
+// Intended as a kill switch.
+BASE_DECLARE_FEATURE(kPasswordCheckFillingEnabledBeforeFill);
 
 #if BUILDFLAG(IS_ANDROID)
 // When enabled, DeletionOrigin is sent to Android Backend for password
@@ -140,6 +162,16 @@ extern const base::FeatureParam<int> kPassDeletionOriginMinGmsVersion;
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)  // Desktop
+// Kill switch for making the credential list in the manage passwords bubble
+// scrollable when it exceeds the maximum visible height.
+// TODO(crbug.com/591922371): Clean up after M165.
+BASE_DECLARE_FEATURE(kManagePasswordsBubbleScrollableList);
+
+// Kill switch for suppressing password bubbles while in HTML content
+// fullscreen.
+// TODO(crbug.com/577125224): Clean up after M165.
+BASE_DECLARE_FEATURE(kPasswordBubbleSuppressInFullscreen);
+
 // Enables displaying a warning banner for compromised credentials in the
 // password details card.
 BASE_DECLARE_FEATURE(kPasswordCompromiseWarningInDetailsCard);
@@ -157,6 +189,10 @@ BASE_DECLARE_FEATURE(kPasswordFormClientsideClassifier);
 // Kill switch for dropping fullscreen and checking pointer lock before
 // showing or accepting password generation popups.
 BASE_DECLARE_FEATURE(kPasswordGenerationDropFullscreenAndCheckPointerLock);
+
+// Kill switch for ignoring early accepts of password generation popups until
+// the popup has been painted and the minimum display duration has elapsed.
+BASE_DECLARE_FEATURE(kPasswordGenerationIgnoreEarlyAccepts);
 
 // Enables logging the content of chrome://password-manager-internals to the
 // terminal.
@@ -200,6 +236,12 @@ BASE_DECLARE_FEATURE(kPasswordSignInInContextErrorResolution);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
         // BUILDFLAG(IS_CHROMEOS)
 
+#if BUILDFLAG(IS_ANDROID)
+// When enabled, PasswordStoreAndroidBackend requests passwords in pages from
+// GMS Core.
+BASE_DECLARE_FEATURE(kPasswordStoreAndroidBackendPagedReads);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Kill switch for preventing non-HTTP suggestions from being offered in
 // manual fallback flows on HTTP pages.
 // TODO(crbug.com/562975181): Clean up in M160.
@@ -212,6 +254,13 @@ BASE_DECLARE_FEATURE(kPreventPasswordManagerOnFederatedLogin);
 // vault passphrase type.
 BASE_DECLARE_FEATURE(kRecordPasswordReadiness);
 
+#if !BUILDFLAG(IS_IOS)
+// Kill switch for requiring browser-side generation acceptance before presaving
+// a generated password.
+// TODO(crbug.com/580226414): Remove once stable.
+BASE_DECLARE_FEATURE(kRequireAcceptedGenerationForPresave);
+#endif  // !BUILDFLAG(IS_IOS)
+
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 // Enables "Needs access to keychain, restart chrome" bubble and banner.
 BASE_DECLARE_FEATURE(kRestartToGainAccessToKeychain);
@@ -220,6 +269,12 @@ BASE_DECLARE_FEATURE(kRestartToGainAccessToKeychain);
 // Shows a tab with password change instead of bubble/settings page after
 // successful password change.
 BASE_DECLARE_FEATURE(kShowTabWithPasswordChangeOnSuccess);
+
+// When enabled, `PasswordAutofillManager::OnAddPasswordFillData()` does not
+// cancel an ongoing biometric authentication when the incoming fill data has
+// the same origin and identical credentials, or is empty on the same origin.
+// Kill switch.
+BASE_DECLARE_FEATURE(kSkipBiometricReauthCancelOnUnchangedFillData);
 
 #if BUILDFLAG(IS_ANDROID)
 // When enabled, Chrome doesn't trigger its own biometric re-auth before filling
@@ -234,6 +289,18 @@ BASE_DECLARE_FEATURE(kSkipChromeReauthForCredMan);
 // manager
 BASE_DECLARE_FEATURE(kSkipUndecryptablePasswords);
 
+#if BUILDFLAG(IS_ANDROID)
+// When enabled, the Touch To Fill sheet ignores taps that arrive too soon after
+// it is shown.
+// Kill switch. TODO(crbug.com/589713569): Remove in M163.
+BASE_DECLARE_FEATURE(kTouchToFillPasswordInputProtection);
+
+// When enabled, the Touch To Fill sheet names the site by the frame's origin
+// instead of its URL.
+// Kill switch. TODO(crbug.com/585368181): Remove in M163.
+BASE_DECLARE_FEATURE(kTouchToFillSheetShowsFrameOrigin);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Starts passwords resync when undecryptable passwords are detected.
 BASE_DECLARE_FEATURE(kTriggerPasswordResyncWhenUndecryptablePasswordsDetected);
 
@@ -244,6 +311,13 @@ BASE_DECLARE_FEATURE(kTriggerPasswordResyncWhenUndecryptablePasswordsDetected);
 // construction time.
 // TODO(crbug.com/513276101): Remove flag after rollout completes
 BASE_DECLARE_FEATURE(kUseProcessBoundPasswordString);
+
+// When enabled, CSV password imports are parsed by the memory-safe Rust parser
+// (`//components/password_manager/core/browser/import/rust`) instead of the
+// C++ one. Kill switch.
+// TODO(crbug.com/590020637): Remove the C++ parser and this flag once the Rust
+// parser has launched.
+BASE_DECLARE_FEATURE(kUseRustCsvPasswordParser);
 
 // All features parameters in alphabetical order.
 

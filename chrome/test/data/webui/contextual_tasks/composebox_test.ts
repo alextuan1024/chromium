@@ -12,6 +12,7 @@ import {PageHandlerRemote as ComposeboxPageHandlerRemote} from 'chrome://resourc
 import type {ComposeboxDropdownElement} from 'chrome://resources/cr_components/composebox/composebox_dropdown.js';
 import {ComposeboxProxyImpl} from 'chrome://resources/cr_components/composebox/composebox_proxy.js';
 import {InputType, ToolMode} from 'chrome://resources/cr_components/composebox/composebox_query.mojom-webui.js';
+import type {InputState} from 'chrome://resources/cr_components/composebox/composebox_query.mojom-webui.js';
 import type {ComposeboxToolChipElement} from 'chrome://resources/cr_components/composebox/composebox_tool_chip.js';
 import {VoiceSearchAction, VoiceSearchQuerySource} from 'chrome://resources/cr_components/composebox/composebox_voice_search.js';
 import {WindowProxy} from 'chrome://resources/cr_components/composebox/window_proxy.js';
@@ -35,7 +36,7 @@ import {MockTimer} from 'chrome://webui-test/mock_timer.js';
 import {TestMock} from 'chrome://webui-test/test_mock.js';
 import {$$, eventToPromise, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
-import {createCtComposeboxApp, disableAnimationsRecursively, fixtureUrl, getInputValue, getSubmitButton, getSubmitContainer, setupTestHandler, simulateUserInput} from './contextual_tasks_test_utils.js';
+import {createCtComposeboxApp, disableAnimationsRecursively, fixtureUrl, getInputValue, getSubmitButton, getSubmitContainer, setupTestHandler, simulateUserInput, suppressInitialGuestNavigation} from './contextual_tasks_test_utils.js';
 import type {CtComposeboxAppParts} from './contextual_tasks_test_utils.js';
 import type {TestContextualTasksPageHandler} from './test_contextual_tasks_browser_proxy.js';
 import {TestToolbarBrowserProxy} from './test_contextual_tasks_browser_proxy.js';
@@ -62,54 +63,92 @@ function pressEnter(element: HTMLElement) {
   }));
 }
 
-suite('ContextualTasksComposeboxTest', () => {
-  let contextualTasksApp: ContextualTasksAppElement;
-  let composebox: any;
-  let testHandler: TestContextualTasksPageHandler;
-  let callbackRouterRemote: PageRemote;
+let contextualTasksApp: ContextualTasksAppElement;
+let composebox: any;
+let testHandler: TestContextualTasksPageHandler;
+let callbackRouterRemote: PageRemote;
+let mockSearchboxPageHandler: TestMock<SearchboxPageHandlerRemote>&
+    SearchboxPageHandlerRemote;
+let searchboxCallbackRouterRemote: SearchboxPageRemote;
+let mockTimer: MockTimer;
+
+async function setActiveTool(tool: ToolMode) {
+  searchboxCallbackRouterRemote.onInputStateChanged({
+    ...new MockInputState(),
+    activeTool: tool,
+    toolConfigs: tool === ToolMode.kCanvas ? [{
+      tool: ToolMode.kCanvas,
+      disableActiveModelSelection: false,
+      menuLabel: 'Canvas',
+      chipLabel: 'Canvas',
+      chipA11yLabel: '',
+      hintText: 'Canvas hint',
+      aimUrlParams: [{paramKey: 'rc', paramValue: '1'}],
+      menuTooltip: '',
+      icon: 0,
+    }] :
+                                             [],
+  });
+  await searchboxCallbackRouterRemote.$.flushForTesting();
+  await composebox.updateComplete;
+}
+
+class MockResizeObserver {
+  static instances: MockResizeObserver[] = [];
+
+  constructor(private callback: ResizeObserverCallback) {
+    MockResizeObserver.instances.push(this);
+  }
+
+  observe(_target: Element) {}
+  unobserve(_target: Element) {}
+  disconnect() {}
+
+  trigger() {
+    // Trigger with empty entries as the component doesn't use entries
+    this.callback([], this);
+  }
+}
+
+// Registers the hooks shared by the suites below, which are separate so that
+// each one can run as its own browser test.
+function installComposeboxTestHooks() {
+  const originalResizeObserver = window.ResizeObserver;
+  let defaultLoadTimeData: {[key: string]: boolean|number} = {};
   let mockComposeboxPageHandler: TestMock<ComposeboxPageHandlerRemote>&
       ComposeboxPageHandlerRemote;
-  let mockSearchboxPageHandler: TestMock<SearchboxPageHandlerRemote>&
-      SearchboxPageHandlerRemote;
-  let searchboxCallbackRouterRemote: SearchboxPageRemote;
-  let mockTimer: MockTimer;
 
-  async function setActiveTool(tool: ToolMode) {
-    searchboxCallbackRouterRemote.onInputStateChanged({
-      ...new MockInputState(),
-      activeTool: tool,
-      toolConfigs: tool === ToolMode.kCanvas ? [{
-        tool: ToolMode.kCanvas,
-        disableActiveModelSelection: false,
-        menuLabel: 'Canvas',
-        chipLabel: 'Canvas',
-        chipA11yLabel: '',
-        hintText: 'Canvas hint',
-        aimUrlParams: [{paramKey: 'rc', paramValue: '1'}],
-        menuTooltip: '',
-        icon: 0,
-      }] :
-                                               [],
-    });
-    await searchboxCallbackRouterRemote.$.flushForTesting();
-    await composebox.updateComplete;
-  }
-  class MockResizeObserver {
-    static instances: MockResizeObserver[] = [];
-
-    constructor(private callback: ResizeObserverCallback) {
-      MockResizeObserver.instances.push(this);
-    }
-
-    observe(_target: Element) {}
-    unobserve(_target: Element) {}
-    disconnect() {}
-
-    trigger() {
-      // Trigger with empty entries as the component doesn't use entries
-      this.callback([], this);
-    }
-  }
+  suiteSetup(() => {
+    defaultLoadTimeData = {
+      showOnboardingTooltip: loadTimeData.valueExists('showOnboardingTooltip') ?
+          loadTimeData.getBoolean('showOnboardingTooltip') :
+          true,
+      isOnboardingTooltipDismissCountBelowCap:
+          loadTimeData.valueExists('isOnboardingTooltipDismissCountBelowCap') ?
+          loadTimeData.getBoolean('isOnboardingTooltipDismissCountBelowCap') :
+          false,
+      composeboxShowOnboardingTooltipSessionImpressionCap:
+          loadTimeData.valueExists(
+              'composeboxShowOnboardingTooltipSessionImpressionCap') ?
+          loadTimeData.getInteger(
+              'composeboxShowOnboardingTooltipSessionImpressionCap') :
+          0,
+      composeboxShowOnboardingTooltipImpressionDelay:
+          loadTimeData.valueExists(
+              'composeboxShowOnboardingTooltipImpressionDelay') ?
+          loadTimeData.getInteger(
+              'composeboxShowOnboardingTooltipImpressionDelay') :
+          0,
+      webUIOmniboxAskGAboutThisPageEnabled:
+          loadTimeData.valueExists('webUIOmniboxAskGAboutThisPageEnabled') ?
+          loadTimeData.getBoolean('webUIOmniboxAskGAboutThisPageEnabled') :
+          false,
+      contextualTasksUpdatedEntryPointsEnabled:
+          loadTimeData.valueExists('contextualTasksUpdatedEntryPointsEnabled') ?
+          loadTimeData.getBoolean('contextualTasksUpdatedEntryPointsEnabled') :
+          false,
+    };
+  });
 
   setup(async () => {
     if (!window.chrome) {
@@ -125,6 +164,10 @@ suite('ContextualTasksComposeboxTest', () => {
         },
       });
     }
+    Object.defineProperty(window.navigator, 'onLine', {
+      get: () => true,
+      configurable: true,
+    });
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     // Mock ResizeObserver
@@ -134,7 +177,7 @@ suite('ContextualTasksComposeboxTest', () => {
     mockTimer = new MockTimer();
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
+      ...defaultLoadTimeData,
       composeboxSmartTabSharingVisible: false,
       contextManagementInComposeboxEnabled: false,
       enableComposeboxJumpFix: false,
@@ -154,6 +197,7 @@ suite('ContextualTasksComposeboxTest', () => {
     const testSetup = setupTestHandler(fixtureUrl);
     testHandler = testSetup.handler;
     callbackRouterRemote = testSetup.callbackRouterRemote;
+    ToolbarBrowserProxyImpl.setInstance(new TestToolbarBrowserProxy());
 
     mockComposeboxPageHandler = TestMock.fromClass(ComposeboxPageHandlerRemote);
     mockComposeboxPageHandler.setResultFor(
@@ -201,6 +245,7 @@ suite('ContextualTasksComposeboxTest', () => {
         searchboxCallbackRouter));
 
     contextualTasksApp = document.createElement('contextual-tasks-app');
+    suppressInitialGuestNavigation(contextualTasksApp);
     document.body.appendChild(contextualTasksApp);
     await microtasksFinished();
     composebox = contextualTasksApp.$.composebox.$.composebox;
@@ -209,13 +254,24 @@ suite('ContextualTasksComposeboxTest', () => {
         MockResizeObserver.instances.length >= 1,
         'There should be at least one ResizeObserver instance.');
 
-    searchboxCallbackRouterRemote.onInputStateChanged(new MockInputState());
+    searchboxCallbackRouterRemote.onInputStateChanged(
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]}));
+    await searchboxCallbackRouterRemote.$.flushForTesting();
     await microtasksFinished();
   });
 
   teardown(() => {
     mockTimer.uninstall();
+    window.ResizeObserver = originalResizeObserver;
+    MockResizeObserver.instances = [];
+    delete (window.navigator as {onLine?: boolean}).onLine;
+    loadTimeData.overrideValues(defaultLoadTimeData);
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
   });
+}
+
+suite('ContextualTasksComposeboxTest LayoutTooltipsAndNavigation', () => {
+  installComposeboxTestHooks();
 
   test('FocusUpdatesProperty', () => {
     mockTimer.install();
@@ -288,9 +344,9 @@ suite('ContextualTasksComposeboxTest', () => {
 
     // Simulate active tab chip token presence
     const innerComposebox = composeboxElement.$.composebox;
+    const activeTabChip = document.createElement('div');
     innerComposebox.getHasAutomaticActiveTabChipToken = () => true;
-    innerComposebox.getAutomaticActiveTabChipElement = () =>
-        document.createElement('div');
+    innerComposebox.getAutomaticActiveTabChipElement = () => activeTabChip;
 
     contextualTasksApp.updateTooltipVisibilityForTesting();
     const tooltip = contextualTasksApp.shadowRoot.querySelector(
@@ -330,9 +386,9 @@ suite('ContextualTasksComposeboxTest', () => {
     contextualTasksApp.userDismissedTooltipForTesting = false;
 
     // Simulate active tab chip token presence to trigger tooltip.
+    const activeTabChip = document.createElement('div');
     innerComposebox.getHasAutomaticActiveTabChipToken = () => true;
-    innerComposebox.getAutomaticActiveTabChipElement = () =>
-        document.createElement('div');
+    innerComposebox.getAutomaticActiveTabChipElement = () => activeTabChip;
 
     contextualTasksApp.updateTooltipVisibilityForTesting();
 
@@ -369,9 +425,9 @@ suite('ContextualTasksComposeboxTest', () => {
     contextualTasksApp.userDismissedTooltipForTesting = false;
 
     const innerComposebox = composeboxElement.$.composebox;
+    const activeTabChip = document.createElement('div');
     innerComposebox.getHasAutomaticActiveTabChipToken = () => true;
-    innerComposebox.getAutomaticActiveTabChipElement = () =>
-        document.createElement('div');
+    innerComposebox.getAutomaticActiveTabChipElement = () => activeTabChip;
 
     // Trigger update.
     contextualTasksApp.updateTooltipVisibilityForTesting();
@@ -571,6 +627,10 @@ suite('ContextualTasksComposeboxTest', () => {
         assertEquals(
             'visible', window.getComputedStyle(submitContainer).visibility);
       });
+});
+
+suite('ContextualTasksComposeboxTest AutocompleteFocusAndOffline', () => {
+  installComposeboxTestHooks();
 
   test('queries autocomplete on load when isZeroState is true', async () => {
     // Clear the body and reset the mock to test a fresh instance.
@@ -595,8 +655,8 @@ suite('ContextualTasksComposeboxTest', () => {
     loadTimeData.overrideValues({composeboxShowZps: false});
 
     const app = document.createElement('contextual-tasks-app');
-
-    callbackRouterRemote.onZeroStateChange(false);
+    suppressInitialGuestNavigation(app);
+    testHandler.setIsZeroState(false);
 
     document.body.appendChild(app);
     await app.updateComplete;
@@ -610,6 +670,7 @@ suite('ContextualTasksComposeboxTest', () => {
     // Mock `isZeroState_` updating value from parent.
     callbackRouterRemote.onZeroStateChange(true);
     await callbackRouterRemote.$.flushForTesting();
+    await microtasksFinished();
 
     assertEquals(1, mockSearchboxPageHandler.getCallCount('queryAutocomplete'));
   });
@@ -639,8 +700,8 @@ suite('ContextualTasksComposeboxTest', () => {
         loadTimeData.overrideValues({composeboxShowZps: false});
 
         const app = document.createElement('contextual-tasks-app');
-
-        callbackRouterRemote.onZeroStateChange(false);
+        suppressInitialGuestNavigation(app);
+        testHandler.setIsZeroState(false);
 
         document.body.appendChild(app);
 
@@ -654,12 +715,15 @@ suite('ContextualTasksComposeboxTest', () => {
 
         // Mock `isZeroState_` updating value from parent.
         callbackRouterRemote.onZeroStateChange(false);
+        await callbackRouterRemote.$.flushForTesting();
+        await microtasksFinished();
 
         assertEquals(
             0, mockSearchboxPageHandler.getCallCount('queryAutocomplete'));
       });
 
   test('typing clears suggestInventory', async () => {
+    mockTimer.install();
     const innerComposebox = contextualTasksApp.$.composebox.$.composebox;
     const inputElement =
         innerComposebox.getInputElement().shadowRoot.querySelector<HTMLElement>(
@@ -802,6 +866,34 @@ suite('ContextualTasksComposeboxTest', () => {
     assertFalse(contextualComposebox.inToolModeForTesting);
   });
 
+  test('OnInputStateUpdateForwardsUnknownKeysAndIgnoresInvalid', async () => {
+    const contextualComposebox = contextualTasksApp.$.composebox;
+
+    mockSearchboxPageHandler.reset();
+
+    contextualComposebox.onInputStateUpdate(99, 99);
+    await microtasksFinished();
+
+    assertEquals(1, mockSearchboxPageHandler.getCallCount('setActiveToolMode'));
+    assertDeepEquals(
+        [99, true], mockSearchboxPageHandler.getArgs('setActiveToolMode')[0]);
+    assertEquals(
+        1, mockSearchboxPageHandler.getCallCount('setActiveModelMode'));
+    assertDeepEquals(
+        [99, true], mockSearchboxPageHandler.getArgs('setActiveModelMode')[0]);
+
+    mockSearchboxPageHandler.reset();
+
+    contextualComposebox.onInputStateUpdate(-1, -1);
+    contextualComposebox.onInputStateUpdate(1.5, 1.5);
+    contextualComposebox.onInputStateUpdate(2 ** 31, 2 ** 31);
+    await microtasksFinished();
+
+    assertEquals(0, mockSearchboxPageHandler.getCallCount('setActiveToolMode'));
+    assertEquals(
+        0, mockSearchboxPageHandler.getCallCount('setActiveModelMode'));
+  });
+
   test('OfflineStatusReconsideredOnReload', async () => {
     // 1. Initial state: Online.
     Object.defineProperty(window.navigator, 'onLine', {
@@ -820,6 +912,7 @@ suite('ContextualTasksComposeboxTest', () => {
     // Set to zero state to ensure autocomplete is queried.
     callbackRouterRemote.onZeroStateChange(true);
     await callbackRouterRemote.$.flushForTesting();
+    await microtasksFinished();
 
     // Simulate a load to initialize state.
     const loadStartEventOnline =
@@ -881,6 +974,8 @@ suite('ContextualTasksComposeboxTest', () => {
 
     // 5. Simulate reload while online.
     callbackRouterRemote.onZeroStateChange(true);
+    await callbackRouterRemote.$.flushForTesting();
+    await microtasksFinished();
     const loadStartEventBackOnline =
         new Event('loadstart') as Event & {isTopLevel?: boolean, url?: string};
     loadStartEventBackOnline.isTopLevel = true;
@@ -895,6 +990,10 @@ suite('ContextualTasksComposeboxTest', () => {
     assertTrue(
         isVisible(composebox), 'Composebox should be visible after reload');
   });
+});
+
+suite('ContextualTasksComposeboxTest CanvasAndAutoSuggestedTabs', () => {
+  installComposeboxTestHooks();
 
   test('CanvasChipRemovabilityBasedOnQuerySubmission', async () => {
     const innerComposebox = contextualTasksApp.$.composebox.$.composebox;
@@ -1102,6 +1201,7 @@ suite('ContextualTasksComposeboxTest', () => {
   });
 
   test('DoesNotAutoSuggestTabIfAlreadyInAimThreadRestoredTabs', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
     const {innerComposebox} = await createCtComposeboxApp();
     innerComposebox.contextManagementInComposeboxEnabled = true;
 
@@ -1278,6 +1378,10 @@ suite('ContextualTasksComposeboxTest', () => {
 
     assertEquals(defaultApiHint, innerComposebox.inputPlaceholder);
   });
+});
+
+suite('ContextualTasksComposeboxTest', () => {
+  installComposeboxTestHooks();
 
   suite('AutoSuggestedTabContextUploadMode', () => {
     const tabInfo = {
@@ -1462,7 +1566,6 @@ suite('ContextualTasksComposeboxForkSmokeTest', () => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -1490,8 +1593,9 @@ suite('ContextualTasksComposeboxForkSmokeTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
     ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
@@ -1570,7 +1674,6 @@ suite('ContextualTasksComposeboxForkBasicInputTest', () => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -1599,8 +1702,9 @@ suite('ContextualTasksComposeboxForkBasicInputTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
     ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
@@ -1834,6 +1938,39 @@ suite('ContextualTasksComposeboxForkBasicInputTest', () => {
         new CustomEvent('clear-smart-compose'));
     assertEquals('', innerComposebox.smartComposeInlineHint);
   });
+
+  test('inputState changes fire input-state-changed unless null', async () => {
+    const {wrapper, innerComposebox} = parts;
+    const receivedStates: InputState[] = [];
+    let tooltipVisibilityCount = 0;
+    innerComposebox.addEventListener('input-state-changed', (e: Event) => {
+      receivedStates.push(
+          (e as CustomEvent<{inputState: InputState}>).detail.inputState);
+    });
+    wrapper.addEventListener('update-tooltip-visibility', () => {
+      tooltipVisibilityCount++;
+    });
+
+    const nextState =
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]});
+    innerComposebox.inputState = nextState;
+    await innerComposebox.updateComplete;
+
+    assertEquals(1, receivedStates.length);
+    assertEquals(nextState, receivedStates[0]);
+    assertEquals(1, tooltipVisibilityCount);
+
+    // Setting inputState to null must not fire the event.
+    innerComposebox.inputState = null;
+    await innerComposebox.updateComplete;
+    assertEquals(1, receivedStates.length);
+    assertEquals(1, tooltipVisibilityCount);
+
+    // Unrelated property changes must not fire the event.
+    innerComposebox.input = 'hello';
+    await innerComposebox.updateComplete;
+    assertEquals(1, receivedStates.length);
+  });
 });
 
 // =============================================================================
@@ -1866,7 +2003,6 @@ suite('ContextualTasksComposeboxForkDropdownTest', () => {
     mockTimer = new MockTimer();
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -1895,8 +2031,9 @@ suite('ContextualTasksComposeboxForkDropdownTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouterRemote =
         searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
@@ -1905,7 +2042,8 @@ suite('ContextualTasksComposeboxForkDropdownTest', () => {
         searchboxCallbackRouter));
 
     parts = await createCtComposeboxApp();
-    searchboxCallbackRouterRemote.onInputStateChanged(new MockInputState());
+    searchboxCallbackRouterRemote.onInputStateChanged(
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]}));
     await microtasksFinished();
   });
 
@@ -2237,7 +2375,6 @@ suite('ContextualTasksComposeboxForkContextMenuTest', () => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       contextManagementInComposeboxEnabled: false,
       enableComposeboxJumpFix: false,
@@ -2268,8 +2405,9 @@ suite('ContextualTasksComposeboxForkContextMenuTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     // The remote is only needed by the desktop-only tests below.
     // <if expr="is_android">
@@ -2499,7 +2637,8 @@ suite('ContextualTasksComposeboxForkContextMenuTest', () => {
 
     // The wrapper only settles out of tool mode once the browser has sent an
     // input state, and the entrypoint pill is transparent while in tool mode.
-    searchboxCallbackRouterRemote.onInputStateChanged(new MockInputState());
+    searchboxCallbackRouterRemote.onInputStateChanged(
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]}));
     await searchboxCallbackRouterRemote.$.flushForTesting();
 
     // Attach two tabs through the real chain so the coins render inside the
@@ -2584,6 +2723,7 @@ suite('ContextualTasksComposeboxResizeTest', () => {
     static instances: MockResizeObserver[] = [];
 
     observedTargets: Element[] = [];
+    disconnected: boolean = false;
 
     constructor(private callback: ResizeObserverCallback) {
       MockResizeObserver.instances.push(this);
@@ -2593,11 +2733,18 @@ suite('ContextualTasksComposeboxResizeTest', () => {
       this.observedTargets.push(target);
     }
     unobserve(_target: Element) {}
-    disconnect() {}
+    disconnect() {
+      this.disconnected = true;
+    }
 
     trigger() {
       this.callback([], this);
     }
+  }
+
+  function activeObserversFor(target: Element): MockResizeObserver[] {
+    return MockResizeObserver.instances.filter(
+        obs => !obs.disconnected && obs.observedTargets.includes(target));
   }
 
   let mockComposeboxPageHandler: TestMock<ComposeboxPageHandlerRemote>&
@@ -2629,7 +2776,6 @@ suite('ContextualTasksComposeboxResizeTest', () => {
     mockTimer = new MockTimer();
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -2658,8 +2804,9 @@ suite('ContextualTasksComposeboxResizeTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouterRemote =
         searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
@@ -2668,7 +2815,8 @@ suite('ContextualTasksComposeboxResizeTest', () => {
         searchboxCallbackRouter));
 
     parts = await createCtComposeboxApp();
-    searchboxCallbackRouterRemote.onInputStateChanged(new MockInputState());
+    searchboxCallbackRouterRemote.onInputStateChanged(
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]}));
     await microtasksFinished();
 
     assertTrue(
@@ -2724,16 +2872,153 @@ suite('ContextualTasksComposeboxResizeTest', () => {
           value: 50,
         });
 
-        const carouselObservers = MockResizeObserver.instances.filter(
-            obs => obs.observedTargets.includes(carousel));
-        assertTrue(carouselObservers.length > 0);
-        carouselObservers.forEach(obs => obs.trigger());
+        let firedHeight: number|undefined;
+        innerComposebox.addEventListener('carousel-resize', (e: Event) => {
+          firedHeight = (e as CustomEvent<{height: number}>).detail.height;
+        });
+
+        const carouselObservers = activeObserversFor(carousel);
+        assertEquals(1, carouselObservers.length);
+        carouselObservers[0]!.trigger();
         mockTimer.tick(100);
 
-        // The carousel adds CAROUSEL_HEIGHT_PADDING (18) to clientHeight and
-        // the wrapper writes the result to --carousel-height.
+        // The inner composebox reports raw clientHeight and the wrapper adds
+        // CAROUSEL_HEIGHT_PADDING (18) when writing --carousel-height.
+        assertEquals(50, firedHeight);
         assertEquals(
             '68px',
+            innerComposebox.style.getPropertyValue('--carousel-height'));
+
+        // Zero height does not add padding.
+        Object.defineProperty(carousel, 'clientHeight', {
+          writable: true,
+          configurable: true,
+          value: 0,
+        });
+        carouselObservers[0]!.trigger();
+        mockTimer.tick(100);
+
+        assertEquals(0, firedHeight);
+        assertEquals(
+            '0px',
+            innerComposebox.style.getPropertyValue('--carousel-height'));
+      });
+
+  test(
+      'carousel observer stops on unmount and re-attaches on remount',
+      async () => {
+        const {innerComposebox} = parts;
+        const token = {high: 0n, low: 1n} as unknown as UnguessableToken;
+        innerComposebox.addFileContextForTesting(new ComposeboxFile(
+            token, 'unknown.dat', 'unknown/type', InputType.kLensFile));
+        await innerComposebox.updateComplete;
+
+        const carousel = innerComposebox.shadowRoot.querySelector('#carousel');
+        assertTrue(!!carousel);
+        const observers = activeObserversFor(carousel);
+        assertEquals(1, observers.length);
+
+        mockTimer.install();
+        Object.defineProperty(carousel, 'clientHeight', {
+          writable: true,
+          configurable: true,
+          value: 50,
+        });
+        observers[0]!.trigger();
+        mockTimer.tick(100);
+        assertEquals(
+            '68px',
+            innerComposebox.style.getPropertyValue('--carousel-height'));
+
+        let resizeCount = 0;
+        innerComposebox.addEventListener('carousel-resize', () => {
+          resizeCount++;
+        });
+
+        // Trigger a resize, then unmount the carousel before the debounce
+        // elapses. The pending resize must not emit a stale 0px height.
+        observers[0]!.trigger();
+        innerComposebox.deleteFile(token);
+        await innerComposebox.updateComplete;
+
+        assertFalse(!!innerComposebox.shadowRoot.querySelector('#carousel'));
+        assertTrue(observers[0]!.disconnected);
+
+        mockTimer.tick(100);
+        assertEquals(0, resizeCount);
+        assertEquals(
+            '68px',
+            innerComposebox.style.getPropertyValue('--carousel-height'));
+
+        const token2 = {high: 0n, low: 2n} as unknown as UnguessableToken;
+        innerComposebox.addFileContextForTesting(new ComposeboxFile(
+            token2, 'second.dat', 'unknown/type', InputType.kLensFile));
+        await innerComposebox.updateComplete;
+
+        const secondCarousel =
+            innerComposebox.shadowRoot.querySelector('#carousel');
+        assertTrue(!!secondCarousel);
+        const secondObservers = activeObserversFor(secondCarousel);
+        assertEquals(1, secondObservers.length);
+
+        Object.defineProperty(secondCarousel, 'clientHeight', {
+          writable: true,
+          configurable: true,
+          value: 80,
+        });
+        secondObservers[0]!.trigger();
+        mockTimer.tick(100);
+
+        assertEquals(
+            '98px',
+            innerComposebox.style.getPropertyValue('--carousel-height'));
+      });
+
+  test(
+      'carousel observer disconnects and reconnects with inner composebox',
+      async () => {
+        const {innerComposebox} = parts;
+        const token = {high: 0n, low: 1n} as unknown as UnguessableToken;
+        innerComposebox.addFileContextForTesting(new ComposeboxFile(
+            token, 'unknown.dat', 'unknown/type', InputType.kLensFile));
+        await innerComposebox.updateComplete;
+
+        const carousel = innerComposebox.shadowRoot.querySelector('#carousel');
+        assertTrue(!!carousel);
+        const initialObservers = activeObserversFor(carousel);
+        assertEquals(1, initialObservers.length);
+
+        let resizeCount = 0;
+        innerComposebox.addEventListener('carousel-resize', () => {
+          resizeCount++;
+        });
+
+        mockTimer.install();
+        initialObservers[0]!.trigger();
+
+        const parent = innerComposebox.parentElement!;
+        innerComposebox.remove();
+        assertTrue(initialObservers[0]!.disconnected);
+        parent.appendChild(innerComposebox);
+
+        // The resize pending from before disconnect must not emit.
+        mockTimer.tick(100);
+        assertEquals(0, resizeCount);
+
+        const reconnectedObservers = activeObserversFor(carousel);
+        assertEquals(1, reconnectedObservers.length);
+
+        Object.defineProperty(carousel, 'clientHeight', {
+          writable: true,
+          configurable: true,
+          value: 70,
+        });
+        reconnectedObservers[0]!.trigger();
+        mockTimer.tick(100);
+
+        assertEquals(1, resizeCount);
+        assertEquals(
+            '88px',
             innerComposebox.style.getPropertyValue('--carousel-height'));
       });
 });
@@ -2760,7 +3045,6 @@ suite('ContextualTasksComposeboxForkGlowTest', () => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -2791,8 +3075,9 @@ suite('ContextualTasksComposeboxForkGlowTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
     ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
@@ -2864,7 +3149,6 @@ suite('ContextualTasksComposeboxForkErrorScrimTest', () => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues({
-      contextualMenuUsePecApi: false,
       composeboxSmartTabSharingVisible: false,
       enableComposeboxJumpFix: false,
       composeboxShowTypedSuggest: true,
@@ -2893,8 +3177,9 @@ suite('ContextualTasksComposeboxForkErrorScrimTest', () => {
         Promise.resolve({metricSource: 'CO_BROWSING_COMPOSEBOX'}));
     mockSearchboxPageHandler.setResultFor(
         'addTabContext', Promise.resolve({high: BigInt(1), low: BigInt(2)}));
-    mockSearchboxPageHandler.setResultFor(
-        'getInputState', Promise.resolve({state: new MockInputState()}));
+    mockSearchboxPageHandler.setResultFor('getInputState', Promise.resolve({
+      state: new MockInputState({allowedInputTypes: [InputType.kLensImage]}),
+    }));
     const searchboxCallbackRouter = new SearchboxPageCallbackRouter();
     searchboxCallbackRouterRemote =
         searchboxCallbackRouter.$.bindNewPipeAndPassRemote();
@@ -2903,7 +3188,8 @@ suite('ContextualTasksComposeboxForkErrorScrimTest', () => {
         searchboxCallbackRouter));
 
     parts = await createCtComposeboxApp();
-    searchboxCallbackRouterRemote.onInputStateChanged(new MockInputState());
+    searchboxCallbackRouterRemote.onInputStateChanged(
+        new MockInputState({allowedInputTypes: [InputType.kBrowserTab]}));
     await microtasksFinished();
   });
 
@@ -3010,11 +3296,13 @@ class FakeSpeechRecognition {
 
 function createVoiceResults(transcripts: string[]): SpeechRecognitionEvent {
   return {
-    results: transcripts.map(transcript => ({
-                               isFinal: false,
-                               length: 1,
-                               0: {transcript, confidence: 1},
-                             })),
+    results: transcripts.map(transcript => {
+      return {
+        isFinal: false,
+        length: 1,
+        0: {transcript, confidence: 1},
+      };
+    }),
     resultIndex: 0,
   } as unknown as SpeechRecognitionEvent;
 }
@@ -3047,7 +3335,6 @@ function createVoiceResults(transcripts: string[]): SpeechRecognitionEvent {
           document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
           loadTimeData.overrideValues({
-            contextualMenuUsePecApi: false,
             composeboxSmartTabSharingVisible: false,
             enableComposeboxJumpFix: false,
             composeboxShowTypedSuggest: true,
@@ -3057,7 +3344,7 @@ function createVoiceResults(transcripts: string[]): SpeechRecognitionEvent {
             composeboxHintTextLensOverlay: 'Test Lens Hint',
             forcedEmbeddedPageHost: '',
             tabFaviconChipsToCoinsEnabled: false,
-            voiceSearchCoherenceComposeboxesEnabled: coherenceEnabled,
+            voiceSearchCoherenceComposeboxesEnabled: false,
             voiceSearchCoherenceCobrowsingComposeboxEnabled: coherenceEnabled,
             isSystemVoiceSearchEnabled: false,
           });
@@ -3268,6 +3555,36 @@ function createVoiceResults(transcripts: string[]): SpeechRecognitionEvent {
                 assertTrue(getAnimatedGlow().isListening);
                 assertEquals(
                     1,
+                    metrics.count(
+                        'ContextualTasks.VoiceSearch.StateV2',
+                        VoiceSearchState.VOICE_SEARCH_BUTTON_CLICKED));
+              });
+
+          test(
+              'clicking voice button starts platform voice recognition when ' +
+                  'system voice search is enabled',
+              async () => {
+                loadTimeData.overrideValues({isSystemVoiceSearchEnabled: true});
+                const inner = parts.innerComposebox;
+                const voiceSearchButton =
+                    inner.shadowRoot.querySelector<HTMLElement>(
+                        '#voiceSearchButton');
+                assertTrue(!!voiceSearchButton);
+
+                voiceSearchButton.click();
+                await microtasksFinished();
+                await inner.updateComplete;
+
+                assertEquals(
+                    1,
+                    mockComposeboxPageHandler.getCallCount(
+                        'startPlatformVoiceRecognition'));
+                assertFalse(inner.inVoiceSearchMode);
+                assertFalse(
+                    parts.wrapper.hasAttribute('in-voice-search-mode_'));
+                assertFalse(getRecognition().started);
+                assertEquals(
+                    0,
                     metrics.count(
                         'ContextualTasks.VoiceSearch.StateV2',
                         VoiceSearchState.VOICE_SEARCH_BUTTON_CLICKED));

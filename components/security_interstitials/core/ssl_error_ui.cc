@@ -14,7 +14,7 @@
 #include "components/ssl_errors/error_classification.h"
 #include "components/ssl_errors/error_info.h"
 #include "components/strings/grit/components_strings.h"
-#include "net/base/features.h"
+#include "net/net_buildflags.h"
 #include "ui/base/l10n/l10n_util.h"
 
 namespace security_interstitials {
@@ -82,13 +82,11 @@ void SSLErrorUI::PopulateStringsForHTML(base::DictValue& load_time_data) {
           IDS_SSL_V2_PRIMARY_PARAGRAPH,
           common_string_util::GetFormattedHostName(request_url_)));
 
-  load_time_data.Set("is_qwac_enabled",
 #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
-                     base::FeatureList::IsEnabled(net::features::kVerifyQWACs)
+  load_time_data.Set("is_qwac_enabled", true);
 #else
-                     false
+  load_time_data.Set("is_qwac_enabled", false);
 #endif
-  );
 
   if (soft_override_enabled_) {
     PopulateOverridableStrings(load_time_data);
@@ -175,6 +173,9 @@ void SSLErrorUI::PopulateNonOverridableStrings(
     case ssl_errors::ErrorInfo::CERT_INVALID:
       help_string = IDS_SSL_NONOVERRIDABLE_INVALID;
       break;
+    case ssl_errors::ErrorInfo::CERT_WEAK_KEY:
+      help_string = IDS_SSL_NONOVERRIDABLE_WEAK_KEY;
+      break;
     default:
       if (requested_strict_enforcement_) {
         help_string = IDS_SSL_NONOVERRIDABLE_HSTS;
@@ -197,8 +198,9 @@ void SSLErrorUI::HandleCommand(SecurityInterstitialCommand command) {
       if (hard_override_enabled_) {
         controller_->metrics_helper()->RecordUserDecision(
             MetricsHelper::PROCEED);
-        controller_->Proceed();
+        // `Proceed()` may synchronously destroy `this`.
         user_made_decision_ = true;
+        controller_->Proceed();
       }
       break;
     }
@@ -287,6 +289,8 @@ void SSLErrorUI::HandleCommand(SecurityInterstitialCommand command) {
       break;
     }
   }
+  // Do not access `this` here; command handlers above (such as `Proceed()`) may
+  // synchronously destroy `this`.
 }
 
 }  // namespace security_interstitials

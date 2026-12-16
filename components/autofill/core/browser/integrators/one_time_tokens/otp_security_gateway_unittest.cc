@@ -19,10 +19,10 @@
 #include "base/test/test_future.h"
 #include "base/values.h"
 #include "build/build_config.h"
-#include "components/autofill/core/browser/foundations/mock_autofill_manager.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
 #include "components/autofill/core/browser/foundations/test_autofill_driver.h"
 #include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
+#include "components/autofill/core/browser/integrators/one_time_tokens/otp_delivery_policy.h"
 #include "components/autofill/core/browser/integrators/one_time_tokens/otp_phish_guard_delegate.h"
 #include "components/autofill/core/browser/integrators/one_time_tokens/otp_phish_guard_gateway.h"
 #include "components/autofill/core/browser/logging/log_receiver.h"
@@ -45,8 +45,6 @@ using one_time_tokens::OneTimeTokenType;
 using ::testing::_;
 using ::testing::Contains;
 using ::testing::HasSubstr;
-using ::testing::NiceMock;
-using ::testing::Return;
 using ::testing::Test;
 
 class RecordingLogReceiver : public LogReceiver {
@@ -69,12 +67,6 @@ class MockOtpPhishGuardDelegate : public OtpPhishGuardDelegate {
               (override));
 };
 
-class MockAutofillDriver : public TestAutofillDriver {
- public:
-  using TestAutofillDriver::TestAutofillDriver;
-  MOCK_METHOD(bool, DocumentUsedWebOtp, (), (const, override));
-};
-
 class SecurityGatewayTestAutofillClient : public TestAutofillClient {
  public:
   test::AutofillTestingPrefService* GetPrefs() override {
@@ -91,14 +83,11 @@ class SecurityGatewayTestAutofillClient : public TestAutofillClient {
 
 class OtpSecurityGatewayTest : public Test,
                                public WithTestAutofillClientDriverManager<
-                                   SecurityGatewayTestAutofillClient,
-                                   NiceMock<MockAutofillDriver>,
-                                   MockAutofillManager> {
+                                   SecurityGatewayTestAutofillClient> {
  public:
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
-    ActivateAutofillDriver(autofill_driver());
+    CreateAndActivateAutofillDriver();
     autofill_client().log_router().RegisterReceiver(&log_receiver_);
     auto delegate = std::make_unique<MockOtpPhishGuardDelegate>();
     phish_guard_delegate_ = delegate.get();
@@ -130,6 +119,17 @@ class OtpSecurityGatewayTest : public Test,
     return OtpCandidate(OneTimeToken(OneTimeTokenType::kGmail, value,
                                      base::TimeTicks::Now(), "a@example.test"),
                         verified_origin, frame);
+  }
+
+  OtpSecurityGateway::ProactiveTriggerContext MakeValidProactiveContext() {
+    return {
+        .target_field_exists = true,
+        .frame_active = true,
+        .is_otp_field_focused = true,
+        .is_keyboard_visible = true,
+        .has_non_otp_focus_anywhere = false,
+        .any_otp_field_has_typed_input = false,
+    };
   }
 
   base::test::TaskEnvironment task_environment_{
@@ -241,7 +241,7 @@ TEST_F(OtpSecurityGatewayTest,
   OtpTarget target = MakeTarget(origin, frame);
 
   // Case 1: WebOTP already used before `ValidateDelivery` -> skips PhishGuard.
-  ON_CALL(autofill_driver(), DocumentUsedWebOtp).WillByDefault(Return(true));
+  autofill_manager().OnDocumentUsedWebOtp();
   EXPECT_CALL(*phish_guard_delegate_, StartOtpPhishGuardCheck).Times(0);
 
   base::test::TestFuture<OtpTarget, OtpCandidate, OtpDeliveryPolicy::Decision>
@@ -254,7 +254,7 @@ TEST_F(OtpSecurityGatewayTest,
             OtpDeliveryPolicy::SkipReason::kWebOtpBlocked);
 
   // Case 2: WebOTP becomes used while PhishGuard check is in flight.
-  ON_CALL(autofill_driver(), DocumentUsedWebOtp).WillByDefault(Return(false));
+  autofill_client().GetAutofillDriverFactory().Reset(autofill_driver());
   OtpPhishGuardDelegate::VerdictCallback phish_guard_cb;
   EXPECT_CALL(*phish_guard_delegate_, StartOtpPhishGuardCheck(frame, _))
       .WillOnce(MoveArg<1>(&phish_guard_cb));
@@ -265,7 +265,7 @@ TEST_F(OtpSecurityGatewayTest,
                            inflight_blocked.GetCallback());
   ASSERT_TRUE(phish_guard_cb);
 
-  ON_CALL(autofill_driver(), DocumentUsedWebOtp).WillByDefault(Return(true));
+  autofill_manager().OnDocumentUsedWebOtp();
   std::move(phish_guard_cb).Run(OneTimeTokensPhishGuardVerdict::kNotPhishing);
 
   ASSERT_TRUE(inflight_blocked.Wait());
@@ -474,19 +474,16 @@ TEST_F(OtpSecurityGatewayTest,
 
   EXPECT_CALL(*phish_guard_delegate_, StartOtpPhishGuardCheck).Times(0);
 
+  static_assert(
+      !OtpSecurityGateway::ProactiveTriggerContext{}.is_keyboard_visible);
+
   const OtpDeliveryPolicy::Decision default_decision =
       gateway.EvaluateProactiveTrigger(
           target, candidate, OtpSecurityGateway::ProactiveTriggerContext{});
   EXPECT_FALSE(default_decision.allowed);
 
-  const OtpSecurityGateway::ProactiveTriggerContext valid_context{
-      .target_field_exists = true,
-      .frame_active = true,
-      .is_otp_field_focused = true,
-      .is_keyboard_visible = true,
-      .has_non_otp_focus_anywhere = false,
-      .any_otp_field_has_typed_input = false,
-  };
+  const OtpSecurityGateway::ProactiveTriggerContext valid_context =
+      MakeValidProactiveContext();
   EXPECT_TRUE(gateway.EvaluateProactiveTrigger(target, candidate, valid_context)
                   .allowed);
 
@@ -523,35 +520,38 @@ TEST_F(OtpSecurityGatewayTest,
   OtpSecurityGateway::ProactiveTriggerContext hidden_keyboard_context =
       unfocused_context;
   hidden_keyboard_context.is_otp_field_focused = true;
+  OtpSecurityGateway::ProactiveTriggerContext visible_keyboard_context =
+      hidden_keyboard_context;
+  visible_keyboard_context.is_keyboard_visible = true;
 
+  constexpr OtpDeliveryPolicy::Decision kAllowedDecision{
+      .allowed = true,
+      .reason = OtpDeliveryPolicy::SkipReason::kNone,
+  };
 #if BUILDFLAG(IS_ANDROID)
-  EXPECT_EQ(
-      gateway.EvaluateProactiveTrigger(target, candidate, unfocused_context),
-      (OtpDeliveryPolicy::Decision{
-          .allowed = false,
-          .reason = OtpDeliveryPolicy::SkipReason::kProactiveUnfocusedOnAndroid,
-      }));
-  EXPECT_EQ(
-      gateway.EvaluateProactiveTrigger(target, candidate,
-                                       hidden_keyboard_context),
-      (OtpDeliveryPolicy::Decision{
-          .allowed = false,
-          .reason = OtpDeliveryPolicy::SkipReason::kKeyboardNotVisibleOnAndroid,
-      }));
+  constexpr OtpDeliveryPolicy::Decision kExpectedUnfocusedDecision{
+      .allowed = false,
+      .reason = OtpDeliveryPolicy::SkipReason::kProactiveUnfocusedOnAndroid,
+  };
+  constexpr OtpDeliveryPolicy::Decision kExpectedHiddenKeyboardDecision{
+      .allowed = false,
+      .reason = OtpDeliveryPolicy::SkipReason::kKeyboardNotVisibleOnAndroid,
+  };
 #else
+  constexpr OtpDeliveryPolicy::Decision kExpectedUnfocusedDecision =
+      kAllowedDecision;
+  constexpr OtpDeliveryPolicy::Decision kExpectedHiddenKeyboardDecision =
+      kAllowedDecision;
+#endif
   EXPECT_EQ(
       gateway.EvaluateProactiveTrigger(target, candidate, unfocused_context),
-      (OtpDeliveryPolicy::Decision{
-          .allowed = true,
-          .reason = OtpDeliveryPolicy::SkipReason::kNone,
-      }));
+      kExpectedUnfocusedDecision);
   EXPECT_EQ(gateway.EvaluateProactiveTrigger(target, candidate,
                                              hidden_keyboard_context),
-            (OtpDeliveryPolicy::Decision{
-                .allowed = true,
-                .reason = OtpDeliveryPolicy::SkipReason::kNone,
-            }));
-#endif
+            kExpectedHiddenKeyboardDecision);
+  EXPECT_EQ(gateway.EvaluateProactiveTrigger(target, candidate,
+                                             visible_keyboard_context),
+            kAllowedDecision);
 }
 
 // Verifies that `EvaluateReactiveServing` and `EvaluateProactiveTrigger`
@@ -583,14 +583,8 @@ TEST_F(OtpSecurityGatewayTest,
   EXPECT_TRUE(
       gateway.EvaluateReactiveServing(target_a, bound_sms_candidate).allowed);
 
-  const OtpSecurityGateway::ProactiveTriggerContext valid_context{
-      .target_field_exists = true,
-      .frame_active = true,
-      .is_otp_field_focused = true,
-      .is_keyboard_visible = true,
-      .has_non_otp_focus_anywhere = false,
-      .any_otp_field_has_typed_input = false,
-  };
+  const OtpSecurityGateway::ProactiveTriggerContext valid_context =
+      MakeValidProactiveContext();
 
   // Cross-frame or unverified frame (`verified_frame != target.frame`) fails
   // closed with `kPhishingVerdict`.
@@ -651,12 +645,106 @@ TEST_F(OtpSecurityGatewayTest,
 
   // WebOTP usage blocks reactive serving of a previously verified SMS
   // candidate (and takes precedence over SMS origin mismatch).
-  ON_CALL(autofill_driver(), DocumentUsedWebOtp).WillByDefault(Return(true));
+  autofill_manager().OnDocumentUsedWebOtp();
   EXPECT_EQ(gateway.EvaluateReactiveServing(MakeTarget(other_origin, frame_a),
                                             bound_sms_candidate),
             (OtpDeliveryPolicy::Decision{
                 .allowed = false,
                 .reason = OtpDeliveryPolicy::SkipReason::kWebOtpBlocked,
+            }));
+}
+
+// Verifies that `ValidateDelivery`, `EvaluateReactiveServing`, and
+// `EvaluateProactiveTrigger` fail closed with `kInsecureContext` without
+// invoking PhishGuard when either the target origin is non-cryptographic or
+// the client context is not secure.
+TEST_F(OtpSecurityGatewayTest,
+       RejectsPlaintextOriginAndInsecureClientContextWithoutPhishGuard) {
+  prefs::SetAutofillGmailOtpFillingEnabled(autofill_client().GetPrefs(), true);
+  OtpSecurityGateway gateway(autofill_client());
+
+  const LocalFrameToken frame = test::MakeLocalFrameToken();
+  const url::Origin http_origin =
+      url::Origin::Create(GURL("http://example.test"));
+  const url::Origin https_origin =
+      url::Origin::Create(GURL("https://example.test"));
+
+  EXPECT_CALL(*phish_guard_delegate_, StartOtpPhishGuardCheck).Times(0);
+
+  // Plaintext HTTP target origin fails closed for both SMS and Gmail.
+  {
+    base::test::TestFuture<OtpTarget, OtpCandidate, OtpDeliveryPolicy::Decision>
+        sms_future;
+    gateway.ValidateDelivery(MakeTarget(http_origin, frame),
+                             MakeSmsCandidate(frame), sms_future.GetCallback());
+    ASSERT_TRUE(sms_future.Wait());
+    EXPECT_EQ(sms_future.Get<2>(),
+              (OtpDeliveryPolicy::Decision{
+                  .allowed = false,
+                  .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+              }));
+  }
+  {
+    base::test::TestFuture<OtpTarget, OtpCandidate, OtpDeliveryPolicy::Decision>
+        gmail_future;
+    gateway.ValidateDelivery(MakeTarget(http_origin, frame),
+                             MakeGmailCandidate(http_origin, frame),
+                             gmail_future.GetCallback());
+    ASSERT_TRUE(gmail_future.Wait());
+    EXPECT_EQ(gmail_future.Get<2>(),
+              (OtpDeliveryPolicy::Decision{
+                  .allowed = false,
+                  .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+              }));
+  }
+
+  // Reactive and proactive evaluation also fail closed for plaintext HTTP.
+  const OtpSecurityGateway::ProactiveTriggerContext valid_context =
+      MakeValidProactiveContext();
+  EXPECT_EQ(
+      gateway.EvaluateReactiveServing(MakeTarget(http_origin, frame),
+                                      MakeGmailCandidate(http_origin, frame)),
+      (OtpDeliveryPolicy::Decision{
+          .allowed = false,
+          .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+      }));
+  EXPECT_EQ(gateway.EvaluateProactiveTrigger(
+                MakeTarget(http_origin, frame),
+                MakeGmailCandidate(http_origin, frame), valid_context),
+            (OtpDeliveryPolicy::Decision{
+                .allowed = false,
+                .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+            }));
+
+  // Insecure client context blocks even HTTPS target origins.
+  autofill_client().set_last_committed_primary_main_frame_url(
+      GURL("http://example.test"));
+  {
+    base::test::TestFuture<OtpTarget, OtpCandidate, OtpDeliveryPolicy::Decision>
+        insecure_client_future;
+    gateway.ValidateDelivery(MakeTarget(https_origin, frame),
+                             MakeSmsCandidate(frame),
+                             insecure_client_future.GetCallback());
+    ASSERT_TRUE(insecure_client_future.Wait());
+    EXPECT_EQ(insecure_client_future.Get<2>(),
+              (OtpDeliveryPolicy::Decision{
+                  .allowed = false,
+                  .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+              }));
+  }
+  EXPECT_EQ(
+      gateway.EvaluateReactiveServing(MakeTarget(https_origin, frame),
+                                      MakeGmailCandidate(https_origin, frame)),
+      (OtpDeliveryPolicy::Decision{
+          .allowed = false,
+          .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
+      }));
+  EXPECT_EQ(gateway.EvaluateProactiveTrigger(
+                MakeTarget(https_origin, frame),
+                MakeGmailCandidate(https_origin, frame), valid_context),
+            (OtpDeliveryPolicy::Decision{
+                .allowed = false,
+                .reason = OtpDeliveryPolicy::SkipReason::kInsecureContext,
             }));
 }
 

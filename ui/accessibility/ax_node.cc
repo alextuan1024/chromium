@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <string_view>
+#include <utility>
 
 #include "base/memory/raw_ptr.h"
 #include "base/numerics/safe_conversions.h"
@@ -139,7 +140,10 @@ AXNode* AXNode::GetUnignoredChildAtIndex(size_t index) const {
   // (including BrowserAccessibility::PlatformChildCount) are audited.
   CHECK(!tree_->GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
 
-  for (auto it = UnignoredChildrenBegin(), end = UnignoredChildrenEnd();
+  // Each sibling step only reads nodes in this tree. Nothing it does can
+  // start an update, so the check above covers those steps.
+  const UncheckedUnignoredChildIterator end(this, nullptr);
+  for (UncheckedUnignoredChildIterator it(this, GetFirstUnignoredChild());
        it != end; ++it) {
     if (index == 0)
       return it.get();
@@ -201,7 +205,9 @@ AXNode* AXNode::GetParentCrossingTreeBoundary() const {
 }
 
 AXNode* AXNode::GetUnignoredParent() const {
-  CHECK(!tree_->GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
+  // TODO(crbug.com/595029804): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!tree_->GetTreeUpdateInProgressState());
   AXNode* unignored_parent = GetParent();
   while (unignored_parent && unignored_parent->IsIgnored())
     unignored_parent = unignored_parent->GetParent();
@@ -209,7 +215,9 @@ AXNode* AXNode::GetUnignoredParent() const {
 }
 
 AXNode* AXNode::GetUnignoredParentCrossingTreeBoundary() const {
-  CHECK(!tree_->GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
+  // TODO(crbug.com/590105163): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!tree_->GetTreeUpdateInProgressState());
   AXNode* unignored_parent = GetUnignoredParent();
   if (!unignored_parent) {
     const AXTreeManager* manager = GetManager();
@@ -470,6 +478,29 @@ AXNode* AXNode::GetNextUnignoredSibling() const {
 
 AXNode* AXNode::ComputeNextUnignoredSibling(bool crossing) const {
   CHECK(!tree_->GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
+  return ComputeNextUnignoredSiblingUnchecked(crossing);
+}
+
+AXNode* AXNode::GetFirstChildUnchecked() const {
+  return children_.empty() ? nullptr : children_[0].get();
+}
+
+AXNode* AXNode::GetNextSiblingUnchecked() const {
+  if (!parent_) {
+    return nullptr;
+  }
+  const size_t next_index = index_in_parent_ + 1;
+  if (next_index >= parent_->children_.size()) {
+    return nullptr;
+  }
+  return parent_->children_[next_index];
+}
+
+AXNode* AXNode::GetNextUnignoredSiblingUnchecked() const {
+  return ComputeNextUnignoredSiblingUnchecked(/*crossing=*/false);
+}
+
+AXNode* AXNode::ComputeNextUnignoredSiblingUnchecked(bool crossing) const {
   const AXNode* current = this;
 
   // If there are children of the |current| node still to consider.
@@ -481,7 +512,7 @@ AXNode* AXNode::ComputeNextUnignoredSibling(bool crossing) const {
     // Otherwise promote it to |current| and consider its children.
     AXNode* candidate;
 
-    if (considerChildren && (candidate = current->GetFirstChild())) {
+    if (considerChildren && (candidate = current->GetFirstChildUnchecked())) {
       if (!candidate->IsIgnored()) {
         return candidate;
       }
@@ -490,7 +521,7 @@ AXNode* AXNode::ComputeNextUnignoredSibling(bool crossing) const {
       }
       current = candidate;
 
-    } else if ((candidate = current->GetNextSibling())) {
+    } else if ((candidate = current->GetNextSiblingUnchecked())) {
       if (!candidate->IsIgnored()) {
         return candidate;
       }
@@ -524,7 +555,7 @@ AXNode* AXNode::ComputeNextUnignoredSibling(bool crossing) const {
       // If instead node 2 is ignored, then node 4's view of siblings grows to
       // include node 3, and we have more nodes to consider:
       //   unignored tree: null <-- [4] --> 3
-      current = current->GetParent();
+      current = current->parent_;
       if (!current || !current->IsIgnored())
         return nullptr;
 
@@ -561,6 +592,29 @@ AXNode* AXNode::GetPreviousUnignoredSibling() const {
 
 AXNode* AXNode::ComputePreviousUnignoredSibling(bool crossing) const {
   CHECK(!tree_->GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
+  return ComputePreviousUnignoredSiblingUnchecked(crossing);
+}
+
+AXNode* AXNode::GetLastChildUnchecked() const {
+  return children_.empty() ? nullptr : children_.back().get();
+}
+
+AXNode* AXNode::GetPreviousSiblingUnchecked() const {
+  if (!parent_ || index_in_parent_ == 0) {
+    return nullptr;
+  }
+  const size_t previous_index = index_in_parent_ - 1;
+  if (previous_index >= parent_->children_.size()) {
+    return nullptr;
+  }
+  return parent_->children_[previous_index];
+}
+
+AXNode* AXNode::GetPreviousUnignoredSiblingUnchecked() const {
+  return ComputePreviousUnignoredSiblingUnchecked(/*crossing=*/false);
+}
+
+AXNode* AXNode::ComputePreviousUnignoredSiblingUnchecked(bool crossing) const {
   const AXNode* current = this;
 
   // If there are children of the |current| node still to consider.
@@ -572,7 +626,7 @@ AXNode* AXNode::ComputePreviousUnignoredSibling(bool crossing) const {
     // Otherwise promote it to |current| and consider its children.
     AXNode* candidate;
 
-    if (considerChildren && (candidate = current->GetLastChild())) {
+    if (considerChildren && (candidate = current->GetLastChildUnchecked())) {
       if (!candidate->IsIgnored()) {
         return candidate;
       }
@@ -581,7 +635,7 @@ AXNode* AXNode::ComputePreviousUnignoredSibling(bool crossing) const {
       }
       current = candidate;
 
-    } else if ((candidate = current->GetPreviousSibling())) {
+    } else if ((candidate = current->GetPreviousSiblingUnchecked())) {
       if (!candidate->IsIgnored()) {
         return candidate;
       }
@@ -615,7 +669,7 @@ AXNode* AXNode::ComputePreviousUnignoredSibling(bool crossing) const {
       // If instead node 3 is ignored, then node 4's view of siblings grows to
       // include node 2, and we have more nodes to consider:
       //   unignored tree:    2 <-- [4] --> null
-      current = current->GetParent();
+      current = current->parent_;
       if (!current || !current->IsIgnored())
         return nullptr;
 
@@ -802,6 +856,10 @@ bool AXNode::IsLineBreak() const {
 
 void AXNode::SetData(const AXNodeData& src) {
   data_ = src;
+}
+
+void AXNode::SetData(AXNodeData&& src) {
+  data_ = std::move(src);
 }
 
 void AXNode::SetLocation(AXNodeID offset_container_id,
@@ -1901,47 +1959,15 @@ std::optional<int> AXNode::GetHierarchicalLevel() const {
   return std::nullopt;
 }
 
-namespace {
-
-// Return true if we want to count |item| in "X of Y" announcements when
-// |ordered_set| is a content-violated menu owner.
-bool IsCountableFallbackMenuItem(const AXNode* item,
-                                 const AXNode* ordered_set) {
-  CHECK(ordered_set, base::NotFatalUntil::M163);
-  if (!ordered_set->IsContentViolatedMenu()) {
-    return false;
-  }
-  // This is a first approximation to what we don't want to include as countable
-  // in a busted menulist/bar. We'll see how it goes in practice.
-  const ax::mojom::Role item_role = item->GetRole();
-  return !item->IsOrderedSet() && !item->IsIgnoredContainerForOrderedSet() &&
-         item_role != ax::mojom::Role::kSplitter;
-}
-
-}  // namespace
-
 bool AXNode::IsOrderedSetItem() const {
-  const AXNode* ordered_set = GetOrderedSet();
-  if (!ordered_set) {
-    return false;
-  }
-
   // Tree grid rows should be treated as ordered set items. Since we don't have
   // a separate row role for tree grid rows, we can't just add the Role::kRow to
   // IsItemLike. We need to validate that the row is indeed part of a tree grid.
-  if (IsRowInTreeGrid(ordered_set)) {
+  if (IsRowInTreeGrid(GetOrderedSet())) {
     return true;
   }
 
-  if (ui::IsItemLike(GetRole())) {
-    return true;
-  }
-
-  if (IsCountableFallbackMenuItem(this, ordered_set)) {
-    return true;
-  }
-
-  return false;
+  return ui::IsItemLike(GetRole());
 }
 
 bool AXNode::IsOrderedSet() const {
@@ -1953,16 +1979,6 @@ bool AXNode::IsOrderedSet() const {
     return true;
 
   return ui::IsSetLike(GetRole());
-}
-
-bool AXNode::IsContentViolatedMenu() const {
-  if (GetRole() != ax::mojom::Role::kList) {
-    // Content-violated menu owners only have the list role.
-    return false;
-  }
-  const std::string& tag =
-      GetStringAttribute(ax::mojom::StringAttribute::kHtmlTag);
-  return tag == "menubar" || tag == "menulist";
 }
 
 // Uses AXTree's cache to calculate node's PosInSet.
@@ -1992,12 +2008,8 @@ bool AXNode::SetRoleMatchesItemRole(const AXNode* ordered_set) const {
   switch (ordered_set->GetRole()) {
     case ax::mojom::Role::kFeed:
       return item_role == ax::mojom::Role::kArticle;
-    case ax::mojom::Role::kList: {
-      if (item_role == ax::mojom::Role::kListItem) {
-        return true;
-      }
-      return IsCountableFallbackMenuItem(this, ordered_set);
-    }
+    case ax::mojom::Role::kList:
+      return item_role == ax::mojom::Role::kListItem;
     case ax::mojom::Role::kGroup:
       return item_role == ax::mojom::Role::kComment ||
              item_role == ax::mojom::Role::kListItem ||
@@ -2026,8 +2038,6 @@ bool AXNode::SetRoleMatchesItemRole(const AXNode* ordered_set) const {
              item_role == ax::mojom::Role::kMenuItem ||
              item_role == ax::mojom::Role::kMenuItemRadio ||
              item_role == ax::mojom::Role::kMenuItemCheckBox;
-    case ax::mojom::Role::kRadioGroup:
-      return item_role == ax::mojom::Role::kRadioButton;
     case ax::mojom::Role::kDescriptionList:
       // Only the term for each description list entry should receive posinset
       // and setsize.
@@ -2056,10 +2066,9 @@ bool AXNode::IsIgnoredContainerForOrderedSet() const {
 }
 
 bool AXNode::IsRowInTreeGrid(const AXNode* ordered_set) const {
-  CHECK(ordered_set, base::NotFatalUntil::M163);
   // Tree grid rows have the requirement of being focusable, so we use it to
   // avoid iterating over rows that clearly aren't part of a tree grid.
-  if (GetRole() != ax::mojom::Role::kRow || !IsFocusable()) {
+  if (GetRole() != ax::mojom::Role::kRow || !ordered_set || !IsFocusable()) {
     return false;
   }
 

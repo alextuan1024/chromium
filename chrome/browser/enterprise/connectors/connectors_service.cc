@@ -5,9 +5,11 @@
 #include "chrome/browser/enterprise/connectors/connectors_service.h"
 
 #include <memory>
+#include <string_view>
 #include <variant>
 
 #include "base/check_op.h"
+#include "base/feature_list.h"
 #include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
@@ -26,7 +28,9 @@
 #include "components/enterprise/common/proto/connectors.pb.h"
 #include "components/enterprise/connectors/core/connectors_manager_base.h"
 #include "components/enterprise/connectors/core/connectors_prefs.h"
+#include "components/enterprise/connectors/core/features.h"
 #include "components/enterprise/connectors/core/service_provider_config.h"
+#include "components/enterprise/isolated_mode/isolated_mode_features.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/policy/core/common/cloud/cloud_policy_store.h"
 #include "components/policy/core/common/cloud/device_management_service.h"
@@ -154,6 +158,13 @@ std::unique_ptr<ClientMetadata> ConnectorsService::GetBasicClientMetadata(
     metadata->mutable_profile()->set_dm_token(*profile_dm_token);
   }
 
+  if (profile && enterprise_isolated_mode::IsCaaEnabledInIsolatedMode()) {
+    metadata->mutable_profile()->set_profile_type(
+        profile->IsEnterpriseIsolatedModeProfile()
+            ? ClientMetadata::Profile::ISOLATED
+            : ClientMetadata::Profile::REGULAR);
+  }
+
   // In this case, we are just using the client metadata to indicate to
   // WebProtect whether or not the request is coming from a Managed Guest
   // Session on ChromeOS.
@@ -223,12 +234,25 @@ std::string ConnectorsService::GetManagementDomain() {
        {enterprise_connectors::kEnterpriseRealTimeUrlCheckScope,
         AnalysisConnectorScopePref(AnalysisConnector::FILE_ATTACHED),
         AnalysisConnectorScopePref(AnalysisConnector::FILE_DOWNLOADED),
-#if !BUILDFLAG(IS_ANDROID)
         AnalysisConnectorScopePref(AnalysisConnector::BULK_DATA_ENTRY),
+#if !BUILDFLAG(IS_ANDROID)
         AnalysisConnectorScopePref(AnalysisConnector::DATA_COPIED),
         AnalysisConnectorScopePref(AnalysisConnector::PRINT),
 #endif
         kOnSecurityEventScopePref}) {
+#if BUILDFLAG(IS_ANDROID)
+    if (std::string_view(scope_pref) == kOnBulkDataEntryScopePref &&
+        (GetPrefs()->GetList(kOnBulkDataEntryPref).empty() ||
+         !base::FeatureList::IsEnabled(kEnableBulkDataEntryAndroid))) {
+      continue;
+    }
+    if (std::string_view(scope_pref) == kOnFileAttachedScopePref &&
+        (GetPrefs()->GetList(kOnFileAttachedPref).empty() ||
+         !base::FeatureList::IsEnabled(
+             kEnableFileAttachedEnterpriseScanOnClank))) {
+      continue;
+    }
+#endif
     std::optional<DmToken> dm_token = GetDmToken(scope_pref);
     if (dm_token.has_value()) {
       scope = dm_token.value().scope;

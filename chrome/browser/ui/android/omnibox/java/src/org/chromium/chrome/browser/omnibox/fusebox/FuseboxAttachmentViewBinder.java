@@ -4,27 +4,28 @@
 
 package org.chromium.chrome.browser.omnibox.fusebox;
 
-import static org.chromium.build.NullUtil.assumeNonNull;
-
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
+import android.text.TextUtils;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.annotation.ColorInt;
+import androidx.annotation.StringRes;
+import androidx.core.text.BidiFormatter;
 
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.omnibox.R;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentRecyclerViewAdapter.FuseboxAttachmentType;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
+import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.ui.modelutil.PropertyKey;
 import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.ui.util.ColorUtils;
@@ -42,16 +43,13 @@ class FuseboxAttachmentViewBinder {
      * @see PropertyModelChangeProcessor.ViewBinder#bind(Object, Object, Object)
      */
     public void bind(PropertyModel model, FuseboxAttachmentView view, PropertyKey propertyKey) {
-        if (propertyKey == FuseboxAttachmentProperties.ATTACHMENT) {
-            FuseboxAttachment attachment = model.get(FuseboxAttachmentProperties.ATTACHMENT);
-            assert attachment != null : "FuseboxAttachment cannot be null";
-            updateViewForUploadState(attachment, view);
-        } else if (propertyKey == FuseboxAttachmentProperties.COLOR_SCHEME) {
+        if (propertyKey == FuseboxAttachmentProperties.COLOR_SCHEME) {
             adjustColorsForScheme(view);
-            FuseboxAttachment attachment = model.get(FuseboxAttachmentProperties.ATTACHMENT);
-            if (attachment != null) {
-                updateViewForUploadState(attachment, view);
+            if (model.get(FuseboxAttachmentProperties.IS_UPLOAD_COMPLETE)) {
+                updateThumbnail(model, view);
             }
+        } else if (propertyKey == FuseboxAttachmentProperties.IS_UPLOAD_COMPLETE) {
+            updateUploadState(model, view);
         } else if (propertyKey == FuseboxAttachmentProperties.ON_REMOVE) {
             view.getRemoveButton()
                     .setOnClickListener(
@@ -59,58 +57,91 @@ class FuseboxAttachmentViewBinder {
         } else if (propertyKey == FuseboxAttachmentProperties.REMOVE_BUTTON_SELECTED) {
             view.getRemoveButton()
                     .setSelected(model.get(FuseboxAttachmentProperties.REMOVE_BUTTON_SELECTED));
+        } else if (propertyKey == FuseboxAttachmentProperties.TITLE) {
+            updateTitle(model, view);
         }
     }
 
-    private void updateViewForUploadState(
-            FuseboxAttachment attachment, FuseboxAttachmentView view) {
-        View progressView = view.getSpinner();
-        ImageView imageView = view.getThumbnail();
-        ViewGroup.LayoutParams layoutParams = view.getLayoutParams();
-        if (attachment.isUploadComplete() || attachment.isSuggestedTab) {
-            progressView.setVisibility(View.GONE);
-            imageView.setVisibility(View.VISIBLE);
-            imageView.setImageDrawable(getThumbnailDrawable(attachment, view.getContext()));
-            applyTitleAndDescriptionIfPresent(attachment, view);
+    /** Updates spinner, thumbnail, and title visibility to reflect upload completion state. */
+    private void updateUploadState(PropertyModel model, FuseboxAttachmentView view) {
+        boolean isComplete = model.get(FuseboxAttachmentProperties.IS_UPLOAD_COMPLETE);
+        view.getSpinner().setVisibility(isComplete ? View.GONE : View.VISIBLE);
+        view.getThumbnail().setVisibility(isComplete ? View.VISIBLE : View.INVISIBLE);
+        if (isComplete) {
+            updateThumbnail(model, view);
         } else {
-            progressView.setVisibility(View.VISIBLE);
-            imageView.setVisibility(View.INVISIBLE);
-            TextView titleView = view.getTitle();
-            if (titleView != null) {
-                titleView.setText(attachment.title);
-                titleView.setVisibility(View.INVISIBLE);
-            }
+            view.getThumbnail().setImageDrawable(null);
         }
-        view.setLayoutParams(layoutParams);
+        TextView titleView = view.getTitle();
+        if (titleView != null) {
+            titleView.setVisibility(isComplete ? View.VISIBLE : View.INVISIBLE);
+        }
+        view.setLayoutParams(view.getLayoutParams());
     }
 
-    @Nullable Drawable getThumbnailDrawable(FuseboxAttachment attachment, Context context) {
-        return switch (attachment.type) {
-            case FuseboxAttachmentType.ATTACHMENT_IMAGE -> imageThumbnail(attachment);
+    /** Resolves and applies the thumbnail drawable for {@code model} onto {@code view}. */
+    private void updateThumbnail(PropertyModel model, FuseboxAttachmentView view) {
+        ImageView imageView = view.getThumbnail();
+        imageView.setImageDrawable(getThumbnailDrawable(model, view.getContext()));
+    }
+
+    /**
+     * Applies the attachment title text to {@code view} when the layout includes a title view, and
+     * updates the remove button's accessibility label.
+     */
+    private void updateTitle(PropertyModel model, FuseboxAttachmentView view) {
+        TextView titleView = view.getTitle();
+        if (titleView != null) {
+            titleView.setText(model.get(FuseboxAttachmentProperties.TITLE));
+        }
+        updateRemoveButtonContentDescription(model, view);
+    }
+
+    /**
+     * Updates the remove button's content description to include the attachment title when present,
+     * falling back to the image or generic label for untitled attachments.
+     */
+    private void updateRemoveButtonContentDescription(
+            PropertyModel model, FuseboxAttachmentView view) {
+        String title = model.get(FuseboxAttachmentProperties.TITLE);
+        String trimmedTitle = TextUtils.isEmpty(title) ? "" : title.trim();
+        String description;
+        if (!trimmedTitle.isEmpty()) {
+            description =
+                    mResourceProvider.getString(
+                            R.string.acc_remove_attachment_with_title,
+                            BidiFormatter.getInstance().unicodeWrap(trimmedTitle));
+        } else {
+            @StringRes
+            int fallbackRes =
+                    switch (model.get(FuseboxAttachmentProperties.TYPE)) {
+                        case FuseboxAttachmentType.ATTACHMENT_IMAGE,
+                                FuseboxAttachmentType.ATTACHMENT_IMAGE_NO_THUMBNAIL ->
+                                R.string.acc_remove_image_attachment;
+                        default -> R.string.acc_remove_attachment;
+                    };
+            description = mResourceProvider.getString(fallbackRes);
+        }
+        view.getRemoveButton().setContentDescription(description);
+    }
+
+    /** Returns the thumbnail drawable to display for {@code model}, or null if unavailable. */
+    @Nullable Drawable getThumbnailDrawable(PropertyModel model, Context context) {
+        return switch (model.get(FuseboxAttachmentProperties.TYPE)) {
+            case FuseboxAttachmentType.ATTACHMENT_IMAGE, FuseboxAttachmentType.ATTACHMENT_DRIVE ->
+                    model.get(FuseboxAttachmentProperties.THUMBNAIL);
             case FuseboxAttachmentType.ATTACHMENT_IMAGE_NO_THUMBNAIL -> imageFallbackThumbnail();
             case FuseboxAttachmentType.ATTACHMENT_FILE -> fileThumbnail();
             case FuseboxAttachmentType.ATTACHMENT_PDF -> pdfThumbnail();
-            case FuseboxAttachmentType.ATTACHMENT_DRIVE -> driveThumbnail(attachment);
-            case FuseboxAttachmentType.ATTACHMENT_TAB -> tabThumbnail(context, attachment);
+            case FuseboxAttachmentType.ATTACHMENT_TAB -> tabThumbnail(context, model);
             default -> null;
         };
-    }
-
-    private static @Nullable Drawable driveThumbnail(FuseboxAttachment attachment) {
-        return attachment.thumbnail;
     }
 
     private Drawable imageFallbackThumbnail() {
         Drawable fileIcon = mResourceProvider.getDrawable(R.drawable.ic_attach_image_24dp);
         fileIcon.setTint(mResourceProvider.getDefaultIconColor());
         return fileIcon;
-    }
-
-    private static @Nullable Drawable imageThumbnail(FuseboxAttachment attachment) {
-        if (attachment.thumbnail != null) {
-            return attachment.thumbnail;
-        }
-        return null;
     }
 
     private Drawable fileThumbnail() {
@@ -123,28 +154,19 @@ class FuseboxAttachmentViewBinder {
         return mResourceProvider.getDrawable(R.drawable.ic_attach_pdf_24dp);
     }
 
-    private Drawable tabThumbnail(Context context, FuseboxAttachment attachment) {
-        Bitmap favicon = mResourceProvider.getTabFavicon(assumeNonNull(attachment.tab));
-        Drawable drawable =
-                FuseboxTabUtils.getDrawableForTabFavicon(
-                        context,
-                        favicon,
-                        context.getResources()
-                                .getDimensionPixelSize(R.dimen.fusebox_attachment_visible_height));
+    /** Returns the favicon or tinted globe fallback drawable for a tab chip, or null if no tab. */
+    private @Nullable Drawable tabThumbnail(Context context, PropertyModel model) {
+        Tab tab = model.get(FuseboxAttachmentProperties.TAB);
+        if (tab == null) {
+            return null;
+        }
+        Bitmap favicon = mResourceProvider.getTabFavicon(tab);
+        Drawable drawable = FuseboxTabUtils.getDrawableForTabFavicon(context, favicon);
         // Only the fallback needs to be tinted, website favicons should be unchanged.
         if (favicon == null) {
             drawable.setTint(mResourceProvider.getDefaultIconColor());
         }
         return drawable;
-    }
-
-    private static void applyTitleAndDescriptionIfPresent(
-            FuseboxAttachment attachment, FuseboxAttachmentView view) {
-        TextView titleView = view.getTitle();
-        if (titleView == null) return;
-
-        titleView.setVisibility(View.VISIBLE);
-        titleView.setText(attachment.title);
     }
 
     private void adjustColorsForScheme(FuseboxAttachmentView view) {

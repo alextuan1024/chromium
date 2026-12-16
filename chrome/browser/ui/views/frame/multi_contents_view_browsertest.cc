@@ -4,24 +4,37 @@
 
 #include "chrome/browser/ui/views/frame/multi_contents_view.h"
 
+#include <vector>
+
 #include "base/check_deref.h"
 #include "base/files/file_path.h"
+#include "base/i18n/test/scoped_rtl_for_testing.h"
 #include "base/notreached.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/ui_features.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/contents_separator.h"
+#include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/views/frame/custom_floating_corner.h"
+#include "chrome/browser/ui/views/frame/multi_contents_background_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
+#include "chrome/browser/ui/views/frame/multi_contents_view_mini_toolbar.h"
+#include "chrome/browser/ui/views/interaction/browser_elements_views.h"
 #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
 #include "chrome/browser/ui/views/test/split_view_browser_test_mixin.h"
 #include "chrome/common/pref_names.h"
@@ -29,9 +42,15 @@
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/prefs/pref_service.h"
+#include "components/security_interstitials/content/security_interstitial_controller_client.h"
+#include "components/security_interstitials/content/security_interstitial_page.h"
+#include "components/security_interstitials/content/security_interstitial_tab_helper.h"
+#include "components/security_interstitials/content/settings_page_helper.h"
+#include "components/security_interstitials/core/metrics_helper.h"
 #include "components/tabs/public/split_tab_data.h"
 #include "content/public/browser/navigation_controller.h"
-#include "content/public/common/url_constants.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -42,16 +61,22 @@
 #include "ui/base/dragdrop/os_exchange_data.h"
 #include "ui/base/dragdrop/os_exchange_data_provider.h"
 #include "ui/base/interaction/element_tracker.h"
-#include "ui/base/ozone_buildflags.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/compositor/layer.h"
 #include "ui/compositor/layer_tree_owner.h"
-#include "ui/ozone/public/ozone_platform.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/views/controls/label.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/layout/proposed_layout.h"
 #include "ui/views/view_utils.h"
 #include "url/gurl.h"
 #include "url/url_constants.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "ui/base/test/scoped_fake_nswindow_fullscreen.h"
+#include "ui/gfx/geometry/rect.h"
+#endif
 
 using testing::Return;
 using testing::ReturnRef;
@@ -243,32 +268,64 @@ IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
-                       HandleDropTargetViewLinkDrop_BlockJavascriptUrl) {
+                       HandleDropTargetViewLinkDrop_RejectsDisallowedDrops) {
+  ui::OSExchangeData javascript_data;
+  javascript_data.SetURL(GURL("javascript:alert(1)"), u"javascript");
+  ui::OSExchangeData filename_data;
+  filename_data.SetFilename(
+      base::FilePath(FILE_PATH_LITERAL("/tmp/test.html")));
+
+  const gfx::PointF point = {10, 10};
+  for (const ui::OSExchangeData* data : {&javascript_data, &filename_data}) {
+    ui::DropTargetEvent event(*data, point, point,
+                              ui::DragDropTypes::DRAG_LINK);
+    EXPECT_FALSE(drop_target_view()->CanDrop(*data));
+
+    drop_target_view()->Show(
+        MultiContentsDropTargetView::DropSide::START,
+        MultiContentsDropTargetView::DropTargetState::kFull,
+        MultiContentsDropTargetView::DragType::kLink);
+    auto drop_cb = drop_target_view()->GetDropCallback(event);
+    ui::mojom::DragOperation output_drag_op = ui::mojom::DragOperation::kNone;
+    std::move(drop_cb).Run(event, output_drag_op,
+                           /*drag_image_layer_owner=*/nullptr);
+
+    EXPECT_EQ(ui::mojom::DragOperation::kNone, output_drag_op);
+    EXPECT_FALSE(multi_contents_view()->IsInSplitView());
+    EXPECT_EQ(1, browser()->GetTabStripModel()->count());
+  }
+}
+
+IN_PROC_BROWSER_TEST_F(
+    MultiContentsViewBrowserTest,
+    HandleDropTargetViewLinkDrop_IncognitoSingletonRedirectDoesNotSplit) {
+  BrowserWindowInterface* incognito = CreateIncognitoBrowser();
+  MultiContentsView* incognito_mcv =
+      BrowserView::GetBrowserViewForBrowser(incognito)->multi_contents_view();
+  MultiContentsDropTargetView* incognito_drop_target =
+      BrowserElementsViews::From(incognito)
+          ->GetViewAs<MultiContentsDropTargetView>(
+              MultiContentsDropTargetView::kMultiContentsDropTargetElementId);
+  ASSERT_TRUE(incognito_drop_target);
+
   ui::OSExchangeData data;
-  const GURL kDropUrl("javascript:alert(1)");
-  data.SetURL(kDropUrl, u"javascript");
+  data.SetURL(GURL(chrome::kChromeUISettingsURL), u"Settings");
   gfx::PointF point = {10, 10};
   ui::DropTargetEvent event(data, point, point, ui::DragDropTypes::DRAG_LINK);
 
-  drop_target_view()->Show(MultiContentsDropTargetView::DropSide::START,
-                           MultiContentsDropTargetView::DropTargetState::kFull,
-                           MultiContentsDropTargetView::DragType::kLink);
-  auto drop_cb = drop_target_view()->GetDropCallback(event);
-  EXPECT_FALSE(multi_contents_view()->IsInSplitView());
+  for (auto side : {MultiContentsDropTargetView::DropSide::START,
+                    MultiContentsDropTargetView::DropSide::END}) {
+    incognito_drop_target->Show(
+        side, MultiContentsDropTargetView::DropTargetState::kFull,
+        MultiContentsDropTargetView::DragType::kLink);
+    auto drop_cb = incognito_drop_target->GetDropCallback(event);
+    ui::mojom::DragOperation output_drag_op = ui::mojom::DragOperation::kNone;
+    std::move(drop_cb).Run(event, output_drag_op, nullptr);
 
-  ui::mojom::DragOperation output_drag_op = ui::mojom::DragOperation::kNone;
-  std::move(drop_cb).Run(event, output_drag_op,
-                         /*drag_image_layer_owner=*/nullptr);
-
-  EXPECT_TRUE(multi_contents_view()->IsInSplitView());
-
-  // After the drop, a new tab should be created in the split view.
-  // The original tab is at index 0, the new tab from the drop is at index 1.
-  ASSERT_EQ(2, browser()->GetTabStripModel()->count());
-  EXPECT_EQ(GURL(content::kBlockedURL),
-            browser()->GetTabStripModel()->GetWebContentsAt(0)->GetURL());
-  EXPECT_EQ(GURL(url::kAboutBlankURL),
-            browser()->GetTabStripModel()->GetWebContentsAt(1)->GetURL());
+    EXPECT_EQ(ui::mojom::DragOperation::kNone, output_drag_op);
+    EXPECT_FALSE(incognito_mcv->IsInSplitView());
+    EXPECT_EQ(1, incognito->GetTabStripModel()->count());
+  }
 }
 
 IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
@@ -402,8 +459,31 @@ class MultiContentsViewWebContentsReLayoutBrowserTest
     }
   }
 
-  int GetResizeCount(content::WebContents* web_contents) {
-    return content::EvalJs(web_contents, "window.resize_count").ExtractInt();
+  std::vector<gfx::Size> GetResizeSizes(content::WebContents* web_contents) {
+    const content::EvalJsResult result =
+        content::EvalJs(web_contents, "window.resize_sizes");
+    std::vector<gfx::Size> sizes;
+    for (const base::Value& entry : result.ExtractList()) {
+      const base::ListValue& pair = entry.GetList();
+      CHECK_EQ(pair.size(), 2u);
+      sizes.emplace_back(pair[0].GetInt(), pair[1].GetInt());
+    }
+    return sizes;
+  }
+
+  gfx::Size GetViewportSize(content::WebContents* web_contents) {
+    const content::EvalJsResult result = content::EvalJs(
+        web_contents, "[window.innerWidth, window.innerHeight]");
+    const base::ListValue& pair = result.ExtractList();
+    CHECK_EQ(pair.size(), 2u);
+    return gfx::Size(pair[0].GetInt(), pair[1].GetInt());
+  }
+
+  bool WaitForAnimationFrame(content::WebContents* web_contents) {
+    return content::ExecJs(web_contents,
+                           "new Promise(resolve => "
+                           "requestAnimationFrame(() => "
+                           "requestAnimationFrame(resolve)))");
   }
 
   void CreateSplitTabAndLoadReLayoutTestPage() {
@@ -524,10 +604,20 @@ IN_PROC_BROWSER_TEST_F(
 }
 
 IN_PROC_BROWSER_TEST_F(MultiContentsViewWebContentsReLayoutBrowserTest,
-                       EnterAndExitFullscreenInSplitTabShouldResizeTwoTimes) {
-  auto* tab_strip_model = browser()->GetTabStripModel();
+                       EnterAndExitFullscreenInSplitTabShouldResizeDirectly) {
+#if BUILDFLAG(IS_MAC)
+  // Native macOS fullscreen animations emit intermediate NSWindow bounds that
+  // vary asynchronously across runs; fake fullscreen keeps transitions
+  // deterministic in tests.
+  ui::test::ScopedFakeNSWindowFullscreen fake_fullscreen;
+  // `ScopedFakeNSWindowFullscreen` transitions to a hardcoded 1024x768 rect,
+  // which is narrower than default macOS browser windows (up to 1200px wide)
+  // and shorter than tall displays. Start smaller so entering fullscreen always
+  // expands both dimensions.
+  ui_test_utils::SetAndWaitForBounds(*browser(), gfx::Rect(50, 50, 800, 600));
+#endif
 
-  const GURL test_url = embedded_test_server()->GetURL(kReLayoutTestURL);
+  auto* tab_strip_model = browser()->GetTabStripModel();
 
   CreateSplitView();
 
@@ -540,66 +630,96 @@ IN_PROC_BROWSER_TEST_F(MultiContentsViewWebContentsReLayoutBrowserTest,
   RunScheduledLayouts();
 
   // Focus on the split tab.
-  tab_strip_model->GetWebContentsAt(1)->Focus();
+  content::WebContents* split_tab = tab_strip_model->GetWebContentsAt(1);
+  split_tab->Focus();
   RunScheduledLayouts();
+
+  // Wait for an initial compositor frame so any pending navigation visual
+  // properties ACKs settle before entering fullscreen.
+  const gfx::Size initial_size = split_tab->GetSize();
+  ASSERT_TRUE(base::test::RunUntil([this, split_tab, initial_size]() {
+    return GetViewportSize(split_tab) == initial_size;
+  }));
+  ASSERT_TRUE(WaitForAnimationFrame(split_tab));
+  ASSERT_TRUE(GetResizeSizes(split_tab).empty());
+
+  const int pre_fullscreen_contents_width = multi_contents_view()->width();
+  ASSERT_LT(initial_size.width(), pre_fullscreen_contents_width / 2);
 
   // Enter fullscreen in the split tab.
-  content::WebContents* split_tab = tab_strip_model->GetWebContentsAt(1);
-  split_tab->GetDelegate()->EnterFullscreenModeForTab(
-      split_tab->GetPrimaryMainFrame(), {});
-  ui_test_utils::FullscreenWaiter(browser(), {.tab_fullscreen = true}).Wait();
+  {
+    auto waiter = ui_test_utils::CreateAsyncWidgetRequestWaiter(*browser());
+    split_tab->GetDelegate()->EnterFullscreenModeForTab(
+        split_tab->GetPrimaryMainFrame(), {});
+    ui_test_utils::FullscreenWaiter(browser(), {.tab_fullscreen = true}).Wait();
+    waiter.Wait();
+  }
   RunScheduledLayouts();
 
-  int expected_entering_resize = 1;
-#if BUILDFLAG(IS_OZONE)
-  // On Wayland, the 2nd resize is for xdg_toplevel.set_fullscreen, so 2 is
-  // required to enter fullscreen.
-  if (ui::OzonePlatform::RunningOnWaylandForTest()) {
-    expected_entering_resize = 2;
-  }
-#endif
-  EXPECT_TRUE(
-      base::test::RunUntil([this, split_tab, expected_entering_resize]() {
-        return GetResizeCount(split_tab) >= expected_entering_resize;
+  // Wait until Blink commits the settled fullscreen viewport size.
+  ASSERT_TRUE(base::test::RunUntil(
+      [this, split_tab, pre_fullscreen_contents_width, initial_size]() {
+        const gfx::Size target_size = split_tab->GetSize();
+        return !GetResizeSizes(split_tab).empty() &&
+               target_size.width() >= pre_fullscreen_contents_width - 2 &&
+               target_size.height() > initial_size.height() &&
+               GetViewportSize(split_tab) == target_size;
       }));
+  ASSERT_TRUE(WaitForAnimationFrame(split_tab));
+
+  const gfx::Size fullscreen_size = split_tab->GetSize();
+  const std::vector<gfx::Size> enter_resizes = GetResizeSizes(split_tab);
+  ASSERT_FALSE(enter_resizes.empty());
+  for (const gfx::Size& size : enter_resizes) {
+    // Entering fullscreen from split view may emit multiple compositor-driven
+    // resizes on Wayland (immediate layout + async configure), but must never
+    // size split_tab to single-tab width while the toolbar is still visible or
+    // at split width with fullscreen height.
+    EXPECT_GE(size.width(), pre_fullscreen_contents_width - 2);
+    EXPECT_GT(size.height(), initial_size.height());
+  }
 
   // Exit fullscreen in the split tab.
-  split_tab->GetDelegate()->ExitFullscreenModeForTab(split_tab);
-  ui_test_utils::FullscreenWaiter(
-      browser(), ui_test_utils::FullscreenWaiter::kNoFullscreen)
-      .Wait();
-  RunScheduledLayouts();
-
-  int expected_resize = 2;
-#if BUILDFLAG(IS_OZONE)
-  if (ui::OzonePlatform::RunningOnWaylandForTest()) {
-    // On Wayland, entering and exiting fullscreen each trigger 2 resizes. There
-    // is an immediate synchronous layout followed by an async layout after the
-    // Wayland compositor responds.
-    expected_resize = 4;
+  {
+    auto waiter = ui_test_utils::CreateAsyncWidgetRequestWaiter(*browser());
+    split_tab->GetDelegate()->ExitFullscreenModeForTab(split_tab);
+    ui_test_utils::FullscreenWaiter(
+        browser(), ui_test_utils::FullscreenWaiter::kNoFullscreen)
+        .Wait();
+    waiter.Wait();
   }
-#elif BUILDFLAG(IS_MAC)
-  // The WebContents is resized three times when entering and exiting fullscreen
-  // due to the layout process involving the new `main_container_`:
-  // 1. `BrowserViewLayout` sets the bounds of `main_container_`. The default
-  //    layout manager for `main_container_` immediately resizes its child,
-  //    `contents_container_`, to fit.
-  // 2. `BrowserViewLayout` then explicitly sets the bounds of
-  //    `contents_container_` itself, triggering a second layout.
-  // 3. `BrowserViewLayout` also updates separators in `MultiContentsView`,
-  //    which calls `InvalidateLayout()`, scheduling a final, asynchronous
-  //    layout pass.
-  expected_resize = 3;
-#endif
-
-  EXPECT_TRUE(base::test::RunUntil([this, split_tab, expected_resize]() {
-    return GetResizeCount(split_tab) >= expected_resize;
-  }));
   RunScheduledLayouts();
 
-  // The WebContents is resized two times, one each when entering and exiting
-  // fullscreen.
-  EXPECT_EQ(GetResizeCount(split_tab), expected_resize);
+  ASSERT_TRUE(
+      base::test::RunUntil([this, split_tab, &enter_resizes, initial_size]() {
+        return GetResizeSizes(split_tab).size() > enter_resizes.size() &&
+               GetViewportSize(split_tab) == initial_size;
+      }));
+  ASSERT_TRUE(WaitForAnimationFrame(split_tab));
+
+  const std::vector<gfx::Size> all_resizes = GetResizeSizes(split_tab);
+  ASSERT_GT(all_resizes.size(), enter_resizes.size());
+  bool saw_exit_resize = false;
+  for (size_t i = enter_resizes.size(); i < all_resizes.size(); ++i) {
+    const gfx::Size& size = all_resizes[i];
+    // Parallel browser_tests on Windows can lose activation while fullscreen,
+    // causing `HWNDMessageHandler::OnBackgroundFullscreen()` to shrink height
+    // by 1px before exit begins. Allow still-fullscreen sizes strictly before
+    // split restoration begins, then forbid any single-tab-width re-layout.
+    const bool is_still_fullscreen =
+        !saw_exit_resize && size.width() >= fullscreen_size.width() - 2 &&
+        size.height() >= fullscreen_size.height() - 1 &&
+        size.height() > initial_size.height();
+    if (is_still_fullscreen) {
+      continue;
+    }
+    saw_exit_resize = true;
+    // Exiting fullscreen must restore the split ratio directly without an
+    // intermediate single-tab-width re-layout.
+    EXPECT_LT(size.width(), pre_fullscreen_contents_width / 2);
+  }
+  EXPECT_TRUE(saw_exit_resize);
+  EXPECT_EQ(all_resizes.back(), initial_size);
 }
 
 IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest, OnlyFocusTabsInSplitView) {
@@ -833,5 +953,177 @@ IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest, DropTargetLayout) {
                   initial_bounds.bottom() - drop_target_height,
                   initial_bounds.width(), drop_target_height));
     CompareLayouts(expected_child_layouts, actual_child_layouts);
+  }
+}
+
+IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest, TopSeparatorLayerUsage) {
+  MultiContentsView* view = multi_contents_view();
+  view->SetShouldShowTopSeparator(true);
+  RunScheduledLayouts();
+
+  // In normal single-tab mode, background_view_ is hidden so top_separator
+  // should not paint to its own layer.
+  EXPECT_FALSE(view->contents_separators_.top_separator->layer());
+
+  // Showing the drop target makes background_view_ visible, so top_separator
+  // should switch to a layer to stay above background_view_.
+  view->drop_target_view_->Show(
+      MultiContentsDropTargetView::DropSide::START,
+      MultiContentsDropTargetView::DropTargetState::kFull,
+      MultiContentsDropTargetView::DragType::kLink);
+  view->drop_target_view_->animation_for_testing().End();
+  RunScheduledLayouts();
+  EXPECT_TRUE(view->contents_separators_.top_separator->layer());
+
+  // Hiding the drop target hides background_view_, so top_separator should
+  // destroy its layer.
+  view->drop_target_view_->Hide(/*suppress_animation=*/true);
+  RunScheduledLayouts();
+  EXPECT_FALSE(view->contents_separators_.top_separator->layer());
+
+  // In split view, top_separator is hidden so it should not have a layer.
+  chrome::NewSplitTab(browser(), split_tabs::SplitTabLayout::kSideBySide,
+                      split_tabs::SplitTabCreatedSource::kToolbarButton);
+  RunScheduledLayouts();
+  EXPECT_FALSE(view->contents_separators_.top_separator->layer());
+}
+
+namespace {
+
+class UrlHidingInterstitialPage
+    : public security_interstitials::SecurityInterstitialPage {
+ public:
+  UrlHidingInterstitialPage(content::WebContents* web_contents,
+                            const GURL& request_url)
+      : security_interstitials::SecurityInterstitialPage(
+            web_contents,
+            request_url,
+            std::make_unique<
+                security_interstitials::SecurityInterstitialControllerClient>(
+                web_contents,
+                nullptr,
+                nullptr,
+                "en-US",
+                GURL(),
+                nullptr)) {}
+  void OnInterstitialClosing() override {}
+  bool ShouldDisplayURL() const override { return false; }
+
+ protected:
+  void PopulateInterstitialStrings(base::DictValue& load_time_data) override {}
+};
+
+class UrlHidingWebContentsObserver : public content::WebContentsObserver {
+ public:
+  explicit UrlHidingWebContentsObserver(content::WebContents* contents)
+      : content::WebContentsObserver(contents) {
+    security_interstitials::SecurityInterstitialTabHelper::CreateForWebContents(
+        contents);
+  }
+
+  void ReadyToCommitNavigation(content::NavigationHandle* handle) override {
+    security_interstitials::SecurityInterstitialTabHelper::
+        AssociateBlockingPage(handle,
+                              std::make_unique<UrlHidingInterstitialPage>(
+                                  web_contents(), handle->GetURL()));
+  }
+};
+
+}  // namespace
+
+IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
+                       MiniToolbarTooltipFormattingAndHiding) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  chrome::NewSplitTab(browser(), split_tabs::SplitTabLayout::kSideBySide,
+                      split_tabs::SplitTabCreatedSource::kToolbarButton);
+
+  TabStripModel* const tab_strip_model = browser()->tab_strip_model();
+  auto navigate_inactive_tab = [&](const GURL& url) {
+    tab_strip_model->ActivateTabAt(0);
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+    tab_strip_model->ActivateTabAt(1);
+    RunScheduledLayouts();
+  };
+  views::Label* const label = multi_contents_view()
+                                  ->mini_toolbar_for_testing(0)
+                                  ->domain_label_for_testing();
+  const std::u16string expected_origin =
+      u"http://127.0.0.1:" +
+      base::NumberToString16(embedded_test_server()->port());
+
+  // Strip credentials, path, query, and fragment from the tooltip.
+  GURL http_url = embedded_test_server()->GetURL("/title1.html?secret=1#frag");
+  GURL::Replacements add_creds;
+  add_creds.SetUsernameStr("trusted.example");
+  add_creds.SetPasswordStr("secret_pw");
+  navigate_inactive_tab(http_url.ReplaceComponents(add_creds));
+  EXPECT_EQ(label->GetTooltipText(), expected_origin);
+
+  // Wrap tooltip with LTR directional markers in RTL UI locales.
+  {
+    base::i18n::ScopedRTLForTesting scoped_rtl(true);
+    navigate_inactive_tab(embedded_test_server()->GetURL("/title1.html"));
+    EXPECT_EQ(label->GetTooltipText(), u"\u202A" + expected_origin + u"\u202C");
+  }
+
+  // Clear tooltip on NTP.
+  navigate_inactive_tab(GURL(chrome::kChromeUINewTabURL));
+  EXPECT_EQ(label->GetTooltipText(), u"");
+
+  // Clear both text and tooltip when ShouldDisplayURL() is false.
+  UrlHidingWebContentsObserver observer(tab_strip_model->GetWebContentsAt(0));
+  navigate_inactive_tab(http_url);
+  EXPECT_EQ(label->GetText(), u"");
+  EXPECT_EQ(label->GetTooltipText(), u"");
+}
+
+IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
+                       ResizeWebContentsAfterCloseSplitViewDoesNotCrash) {
+  chrome::NewSplitTab(browser(), split_tabs::SplitTabLayout::kSideBySide,
+                      split_tabs::SplitTabCreatedSource::kToolbarButton);
+  RunScheduledLayouts();
+  ASSERT_TRUE(multi_contents_view()->IsInSplitView());
+
+  // Closing the split or all tabs must not crash on ResizeWebContents().
+  browser()->tab_strip_model()->CloseWebContentsAt(1,
+                                                   TabCloseTypes::CLOSE_NONE);
+  EXPECT_FALSE(multi_contents_view()->IsInSplitView());
+  multi_contents_view()->delegate_for_testing()->ResizeWebContents(
+      0.5, /*done_resizing=*/true);
+
+  browser()->tab_strip_model()->CloseWebContentsAt(0,
+                                                   TabCloseTypes::CLOSE_NONE);
+  ASSERT_EQ(browser()->tab_strip_model()->GetActiveTab(), nullptr);
+  multi_contents_view()->delegate_for_testing()->ResizeWebContents(
+      0.5, /*done_resizing=*/true);
+}
+
+// Background layers beneath the rounded web contents must not reach the
+// anti-aliased contents edge, or they bleed through as a light halo at
+// rounded corners.
+IN_PROC_BROWSER_TEST_F(MultiContentsViewBrowserTest,
+                       BackgroundLayersAvoidRoundedContentsEdge) {
+  const gfx::RoundedCornersF radii(0, 0, 12, 12);
+  multi_contents_view()->SetBackgroundRadii(radii);
+  EXPECT_EQ(multi_contents_view()->GetBackgroundRadii(), radii);
+
+  for (const ui::Layer* layer :
+       {multi_contents_view()->background_view_for_testing()->layer(),
+        multi_contents_view()->GetActiveContentsView()->layer()}) {
+    const gfx::RoundedCornersF& layer_radii = layer->rounded_corner_radii();
+    EXPECT_EQ(layer_radii.upper_left(), 0);
+    EXPECT_EQ(layer_radii.upper_right(), 0);
+    EXPECT_GT(layer_radii.lower_right(), radii.lower_right());
+    EXPECT_GT(layer_radii.lower_left(), radii.lower_left());
+  }
+
+  // In RTL, the leading/trailing radii map to physical layer corners.
+  base::i18n::ScopedRTLForTesting scoped_rtl(true);
+  multi_contents_view()->SetBackgroundRadii(gfx::RoundedCornersF(0, 0, 12, 0));
+  for (const ui::Layer* layer :
+       {multi_contents_view()->background_view_for_testing()->layer(),
+        multi_contents_view()->GetActiveContentsView()->layer()}) {
+    EXPECT_EQ(layer->rounded_corner_radii().lower_right(), 0);
+    EXPECT_GT(layer->rounded_corner_radii().lower_left(), 12);
   }
 }

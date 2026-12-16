@@ -88,8 +88,8 @@ class BrowserTabsModelProviderImplTest
             this, &BrowserTabsModelProviderImplTest::open_tabs_ui_delegate));
 
     ON_CALL(open_tabs_ui_delegate_,
-            GetAllForeignSessions(_, sync_sessions::OpenTabsUIDelegate::
-                                         ForeignSessionFilter::kPresentable))
+            GetAllForeignSessions(sync_sessions::OpenTabsUIDelegate::
+                                      ForeignSessionFilter::kPresentable))
         .WillByDefault(Invoke(
             this,
             &BrowserTabsModelProviderImplTest::MockGetAllForeignSessions));
@@ -119,15 +119,10 @@ class BrowserTabsModelProviderImplTest
     return {};
   }
 
-  bool MockGetAllForeignSessions(
-      std::vector<raw_ptr<const sync_sessions::SyncedSession,
-                          DanglingUntriaged>>* sessions,
+  std::vector<const sync_sessions::SyncedSession*> MockGetAllForeignSessions(
       sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter /*filter*/) {
-    if (sessions_) {
-      *sessions = *sessions_;
-      return !sessions->empty();
-    }
-    return false;
+    return sessions_ ? *sessions_
+                     : std::vector<const sync_sessions::SyncedSession*>();
   }
 
   testing::NiceMock<sync_sessions::MockOpenTabsUIDelegate>*
@@ -140,8 +135,7 @@ class BrowserTabsModelProviderImplTest
   void OnSessionSyncEnabledChanged(bool enabled) { NOTREACHED(); }
 
   void set_synced_sessions(
-      std::vector<raw_ptr<const sync_sessions::SyncedSession,
-                          DanglingUntriaged>>* sessions) {
+      std::vector<const sync_sessions::SyncedSession*>* sessions) {
     sessions_ = sessions;
   }
 
@@ -164,9 +158,7 @@ class BrowserTabsModelProviderImplTest
       open_tabs_ui_delegate_;
 
   bool enable_tab_sync_ = true;
-  raw_ptr<std::vector<
-      raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>>
-      sessions_ = nullptr;
+  raw_ptr<std::vector<const sync_sessions::SyncedSession*>> sessions_ = nullptr;
   base::RepeatingClosure foreign_sessions_changed_callback_;
 };
 
@@ -204,8 +196,7 @@ TEST_F(BrowserTabsModelProviderImplTest, AttemptBrowserTabsModelUpdate) {
       fake_browser_tabs_metadata_fetcher()->DoesPendingCallbackExist());
 
   // Test enabling tab sync with no matching pii name with session_name.
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
+  std::vector<const sync_sessions::SyncedSession*> sessions;
   std::unique_ptr<sync_sessions::SyncedSession> session =
       CreateNewSession(kPhoneNameTwo);
   sessions.emplace_back(session.get());
@@ -244,8 +235,8 @@ TEST_F(BrowserTabsModelProviderImplTest, ClearTabMetadataDuringMetadataFetch) {
   SetPiiFreeName(kPhoneNameOne);
   std::unique_ptr<sync_sessions::SyncedSession> new_session =
       CreateNewSession(kPhoneNameOne);
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions({new_session.get()});
+  std::vector<const sync_sessions::SyncedSession*> sessions(
+      {new_session.get()});
 
   set_enable_tab_sync(true);
   set_synced_sessions(&sessions);
@@ -277,9 +268,8 @@ TEST_F(BrowserTabsModelProviderImplTest, SessionCorrectlySelected) {
   std::unique_ptr<sync_sessions::SyncedSession> session_d = CreateNewSession(
       kPhoneNameTwo, base::Time::FromSecondsSinceUnixEpoch(10));
 
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions(
-          {session_a.get(), session_b.get(), session_c.get(), session_d.get()});
+  std::vector<const sync_sessions::SyncedSession*> sessions(
+      {session_a.get(), session_b.get(), session_c.get(), session_d.get()});
 
   set_enable_tab_sync(true);
   set_synced_sessions(&sessions);

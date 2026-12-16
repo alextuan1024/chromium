@@ -118,9 +118,6 @@ class MODULES_EXPORT CanvasRenderingContext2DState final
   void SetLineDash(const Vector<double>&);
   const Vector<double>& LineDash() const { return line_dash_; }
 
-  void SetShouldAntialias(bool);
-  bool ShouldAntialias() const;
-
   void SetLineDashOffset(double);
   double LineDashOffset() const { return line_dash_offset_; }
 
@@ -308,8 +305,8 @@ class MODULES_EXPORT CanvasRenderingContext2DState final
   void SetGlobalAlpha(double);
   double GlobalAlpha() const { return global_alpha_; }
 
-  void SetGlobalHDRHeadroom(double);
-  double GlobalHDRHeadroom() const { return global_hdr_headroom_; }
+  void SetGlobalLinearHDRHeadroom(double);
+  double GlobalLinearHDRHeadroom() const { return global_linear_hdr_headroom_; }
 
   void SetGlobalComposite(SkBlendMode);
   SkBlendMode GlobalComposite() const;
@@ -399,9 +396,9 @@ class MODULES_EXPORT CanvasRenderingContext2DState final
   mutable sk_sp<PaintFilter> shadow_and_foreground_image_filter_;
 
   double global_alpha_ = 1.f;
-  // The default behavior of a 2D canvas is to tone map to SDR (HDR headroom
-  // zero).
-  double global_hdr_headroom_ = 0.f;
+  // The default behavior of a 2D canvas is to tone map to SDR (linear HDR
+  // headroom 1.0, i.e. log2 headroom 0.0).
+  double global_linear_hdr_headroom_ = 1.0;
   AffineTransform transform_;
   Vector<double> line_dash_;
   double line_dash_offset_;

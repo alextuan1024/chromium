@@ -25,7 +25,6 @@
 #include "content/public/common/content_client.h"
 #include "media/base/audio_parameters.h"
 #include "media/base/key_system_info.h"
-#include "media/base/key_systems_support_registration.h"
 #include "media/base/supported_types.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/platform/url_loader_throttle_provider.h"
@@ -92,6 +91,7 @@ class Origin;
 }
 
 namespace content {
+class KeySystemSupportClient;
 class RenderFrame;
 
 // Embedder API for participating in renderer logic.
@@ -210,6 +210,14 @@ class CONTENT_EXPORT ContentRendererClient {
   virtual bool ShouldUseCodeCacheWithHashing(
       const blink::WebURL& request_url) const;
 
+  // Returns the resource ID of the bundled bytecode cache for
+  // `webui_resource_url`, or `std::nullopt` if none is available. Only queried
+  // when `features::kWebUIBundledCodeCache` is enabled in a renderer process
+  // that disallows V8 feature flag overrides. Can be called from any thread
+  // (e.g. the background resource loader), so overrides must be thread-safe.
+  virtual std::optional<int> GetWebUIBundledCodeCacheResourceId(
+      const GURL& webui_resource_url) const;
+
   // Returns true if windows with the given origin should allocate isolated
   // WindowAgents per BrowsingInstance rather than sharing a process-global
   // agent.
@@ -303,10 +311,21 @@ class CONTENT_EXPORT ContentRendererClient {
   virtual std::unique_ptr<blink::WebPrescientNetworking>
   CreatePrescientNetworking(RenderFrame* render_frame);
 
-  // Allows embedder to register the key system(s) it supports.
-  virtual std::unique_ptr<media::KeySystemSupportRegistration>
-  GetSupportedKeySystems(RenderFrame* render_frame,
-                         media::GetSupportedKeySystemsCB cb);
+  // Allows the embedder to report the key systems it supports for
+  // `render_frame`'s current document. Called at most once per document on
+  // the first non-ClearKey EME query, after destroying the previous document's
+  // `KeySystemSupportClient`.
+  //
+  // Embedders that report static key systems synchronously before returning
+  // may return nullptr. Otherwise, the returned `KeySystemSupportClient` keeps
+  // observation alive until destroyed. `cb` must be invoked at least once on
+  // `render_frame`'s main thread (otherwise non-ClearKey queries will wait
+  // indefinitely), and must not be invoked after the returned
+  // `KeySystemSupportClient` is destroyed (or after this method returns if it
+  // returns nullptr), as `content` binds an unretained pointer.
+  virtual std::unique_ptr<KeySystemSupportClient> GetSupportedKeySystems(
+      RenderFrame* render_frame,
+      media::GetSupportedKeySystemsCB cb);
 
   // Allows embedder to describe customized audio decoder capabilities.
   virtual bool IsDecoderSupportedAudioType(const media::AudioType& type);

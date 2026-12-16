@@ -102,6 +102,7 @@ import org.chromium.net.NetworkChangeNotifier;
 import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.insets.InsetObserver;
+import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.url.GURL;
 
 import java.time.Duration;
@@ -181,6 +182,8 @@ public class ReadAloudController
     // Current tab playback data, or null if there is no playback.
     @Nullable private PlaybackData mCurrentPlaybackData;
     private long mDateModified;
+    private int mPlaybackRequestGeneration;
+    private int mVoicePreviewRequestGeneration;
 
     // Playback for voice previews
     @Nullable private Playback mVoicePreviewPlayback;
@@ -208,7 +211,9 @@ public class ReadAloudController
 
                 @Override
                 public void onFailure(Throwable t) {
-                    Log.e(TAG, "Failed to send feedback.", t);
+                    // Expected when playback stopped, the per-playback cap was
+                    // reached or feedback is disallowed by policy.
+                    Log.w(TAG, "Feedback was not sent.", t);
                 }
             };
 
@@ -356,7 +361,9 @@ public class ReadAloudController
         private final boolean mPlaying;
         // Value of dateModified tag or 0
         private final long mDateModified;
-        private final PlaybackData mData;
+        // URL of the page when the state was saved. Used to avoid playing a different page if
+        // the tab navigates before the state is restored.
+        private final GURL mSavedUrl;
         // Word to resume from if the saved playback was a NativePlayback. Always null for legacy.
         private final NativePlayback.@Nullable WordPosition mNativeWordPosition;
 
@@ -372,13 +379,7 @@ public class ReadAloudController
                 Tab tab,
                 @Nullable PlaybackData data,
                 long dateModified) {
-            this(
-                    controller,
-                    tab,
-                    data,
-                    /* useOffsetInParagraph= */ true,
-                    /* shouldPlayOverride= */ null,
-                    dateModified);
+            this(controller, tab, data, /* shouldPlayOverride= */ null, dateModified);
         }
 
         /**
@@ -392,13 +393,11 @@ public class ReadAloudController
                 ReadAloudController controller,
                 Tab tab,
                 @Nullable PlaybackData data,
-                boolean useOffsetInParagraph,
                 @Nullable Boolean shouldPlayOverride,
                 long dateModified) {
             assert !GURL.isEmptyOrInvalid(tab.getUrl());
-            assumeNonNull(data);
             mTab = tab;
-            mData = data;
+            mSavedUrl = tab.getUrl();
             mDateModified = dateModified;
             if (data == null) {
                 mParagraphIndex = 0;
@@ -414,11 +413,7 @@ public class ReadAloudController
                 mPlaying = data == null ? true : data.state() != PAUSED && data.state() != STOPPED;
             }
 
-            // Only capture from the current playback, not from state re-wrapped from another
-            // activity (see onTabSelected()).
-            boolean isCurrentPlaybackData = data != null && data == controller.mCurrentPlaybackData;
-            if (isCurrentPlaybackData
-                    && controller.mPlayback instanceof NativePlayback nativePlayback) {
+            if (controller.mPlayback instanceof NativePlayback nativePlayback) {
                 mNativeWordPosition = nativePlayback.getCurrentWordPosition();
             } else {
                 mNativeWordPosition = null;
@@ -429,21 +424,22 @@ public class ReadAloudController
             return mTab;
         }
 
-        long getDateModified() {
-            return mDateModified;
-        }
-
-        @Nullable
-        PlaybackData getPlaybackData() {
-            return mData;
+        GURL getSavedUrl() {
+            return mSavedUrl;
         }
 
         /** Apply the saved playback state to {@code controller}. */
         void restore(ReadAloudController controller) {
-            restore(controller, /* restorePlaybackPosition= */ true);
+            restore(
+                    controller,
+                    /* restorePlaybackPosition= */ true,
+                    /* isRestoringPlayer= */ false);
         }
 
-        void restore(ReadAloudController controller, boolean restorePlaybackPosition) {
+        void restore(
+                ReadAloudController controller,
+                boolean restorePlaybackPosition,
+                boolean isRestoringPlayer) {
             if (GURL.isEmptyOrInvalid(mTab.getUrl())) {
                 ReadAloudMetrics.recordEmptyURLPlayback(
                         Entrypoint.RESTORED_PLAYBACK, Entrypoint.NUM_ENTRIES);
@@ -452,9 +448,15 @@ public class ReadAloudController
             }
             controller.maybeInitializePlaybackHooks();
             controller
-                    .createTabPlayback(mTab, mDateModified, Entrypoint.RESTORED_PLAYBACK)
+                    .createTabPlayback(
+                            mTab,
+                            mSavedUrl,
+                            mDateModified,
+                            Entrypoint.RESTORED_PLAYBACK,
+                            isRestoringPlayer)
                     .then(
                             playback -> {
+                                if (controller.mPlayback != playback) return;
                                 assumeNonNull(controller.mPlayerCoordinator);
                                 if (mPlaying) {
                                     controller.mPlayerCoordinator.playbackReady(
@@ -854,23 +856,16 @@ public class ReadAloudController
                                     }
                                 }
                                 RestoreState restored =
-                                        tab.getUserDataHost().getUserData(USER_DATA_KEY) != null
-                                                ? tab.getUserDataHost().getUserData(USER_DATA_KEY)
-                                                : null;
-                                if (restored != null
-                                        && restored.getTab().getUrl().equals(tab.getUrl())) {
-                                    mRestoringPlayer = true;
+                                        tab.getUserDataHost().getUserData(USER_DATA_KEY);
+                                if (restored != null) {
                                     Log.d(
                                             TAG,
                                             "Restore state: swapping tab from the old activity with"
                                                     + " this one");
-                                    RestoreState updatedRestored =
-                                            new RestoreState(
-                                                    ReadAloudController.this,
-                                                    tab,
-                                                    restored.getPlaybackData(),
-                                                    restored.getDateModified());
-                                    updatedRestored.restore(ReadAloudController.this);
+                                    restored.restore(
+                                            ReadAloudController.this,
+                                            /* restorePlaybackPosition= */ true,
+                                            /* isRestoringPlayer= */ true);
                                     tab.getUserDataHost().removeUserData(USER_DATA_KEY);
                                 }
                                 maybeAddTranslationObserver(tab);
@@ -1167,6 +1162,7 @@ public class ReadAloudController
         createOverviewPlaybackForUrl(new GURL(url), 0, mEntrypoint)
                 .then(
                         playback -> {
+                            if (mPlayback != playback) return;
                             assumeNonNull(mPlayerCoordinator)
                                     .playbackReady(playback, getInitialPlaybackState(playback));
                             playback.play();
@@ -1184,10 +1180,13 @@ public class ReadAloudController
      * @param tab Tab to play.
      */
     public void playTab(Tab tab, @Entrypoint int entrypoint) {
+        // Pin the requested URL now. Startup is asynchronous and the tab may navigate before
+        // playback is created, in which case playback must not start on the new page.
+        final GURL requestedUrl = tab.getUrl();
         Callback<Boolean> playTabImplCallback =
                 (confirmed) -> {
                     if (confirmed) {
-                        playTabImpl(tab, entrypoint);
+                        playTabImpl(tab, requestedUrl, entrypoint);
                     }
                 };
         if (mCallbackController != null) {
@@ -1201,7 +1200,7 @@ public class ReadAloudController
         }
     }
 
-    private void playTabImpl(Tab tab, @Entrypoint int entrypoint) {
+    private void playTabImpl(Tab tab, GURL requestedUrl, @Entrypoint int entrypoint) {
         if (!isReadable(tab)) {
             ReadAloudMetrics.recordPlaybackWithoutReadabilityCheck(
                     entrypoint, Entrypoint.NUM_ENTRIES);
@@ -1216,10 +1215,51 @@ public class ReadAloudController
             return;
         }
 
+        if (ReadAloudFeatures.isNativeEnabled() && !ReadAloudPrefs.isOptedIn(getPrefService())) {
+            ModalDialogManager modalDialogManager = mActivityWindowAndroid.getModalDialogManager();
+            if (modalDialogManager != null) {
+                showOptInDialog(tab, requestedUrl, entrypoint, modalDialogManager);
+            }
+            return;
+        }
+
+        playTabAfterOptIn(tab, requestedUrl, entrypoint);
+    }
+
+    private void showOptInDialog(
+            Tab tab,
+            GURL requestedUrl,
+            @Entrypoint int entrypoint,
+            ModalDialogManager modalDialogManager) {
+        maybeInitializePlaybackHooks();
+        Player playerCoordinator = assumeNonNull(mPlayerCoordinator);
+        playerCoordinator.showOptInDialog(
+                modalDialogManager,
+                (accepted) -> {
+                    if (mIsDestroyed) {
+                        return;
+                    }
+                    if (accepted) {
+                        ReadAloudPrefs.setOptedIn(getPrefService(), true);
+                        if (tab.isDestroyed()
+                                || tab.isClosing()
+                                || GURL.isEmptyOrInvalid(tab.getUrl())) {
+                            playerCoordinator.dismissPlayers();
+                            return;
+                        }
+                        playTabAfterOptIn(tab, requestedUrl, entrypoint);
+                    }
+                });
+    }
+
+    private void playTabAfterOptIn(Tab tab, GURL requestedUrl, @Entrypoint int entrypoint) {
         // There may be a saved playback state if another ReadAloudController instance interrupted
-        // this one. Restore it if the entrypoint is showing on the same tab, otherwise clear state.
+        // this one. Restore it if the entrypoint is showing on the same tab and page, otherwise
+        // clear state (e.g. the tab navigated while in the background) and start a new playback.
         if (mStateToRestoreOnBringingToForeground != null) {
-            if (mStateToRestoreOnBringingToForeground.getTab() == tab) {
+            if (mStateToRestoreOnBringingToForeground.getTab() == tab
+                    && isSamePage(
+                            mStateToRestoreOnBringingToForeground.getSavedUrl(), requestedUrl)) {
                 restoreStateOnForeground();
                 return;
             } else {
@@ -1231,22 +1271,21 @@ public class ReadAloudController
                 .then(
                         timestamp -> {
                             ReadAloudMetrics.recordHasDateModified(true);
-                            playTabWithDateModified(tab, timestamp, entrypoint);
+                            playTabWithDateModified(tab, requestedUrl, timestamp, entrypoint);
                         },
                         exception -> {
                             ReadAloudMetrics.recordHasDateModified(false);
-                            playTabWithDateModified(tab, 0L, entrypoint);
+                            playTabWithDateModified(tab, requestedUrl, 0L, entrypoint);
                         });
     }
 
-    private void playTabWithDateModified(Tab tab, long dateModified, @Entrypoint int entrypoint) {
-        createTabPlayback(tab, dateModified, entrypoint)
+    private void playTabWithDateModified(
+            Tab tab, GURL requestedUrl, long dateModified, @Entrypoint int entrypoint) {
+        createTabPlayback(
+                        tab, requestedUrl, dateModified, entrypoint, /* isRestoringPlayer= */ false)
                 .then(
                         playback -> {
-                            if (mActivePlaybackTabSupplier.get() == null) {
-                                resetCurrentPlayback(ReasonForStoppingPlayback.MANUAL_CLOSE);
-                                return;
-                            }
+                            if (mPlayback != playback) return;
                             mDateModified = dateModified;
                             assumeNonNull(mPlayerCoordinator)
                                     .playbackReady(playback, getInitialPlaybackState(playback));
@@ -1293,6 +1332,7 @@ public class ReadAloudController
         assert !GURL.isEmptyOrInvalid(url);
 
         resetCurrentPlayback(ReasonForStoppingPlayback.NEW_PLAYBACK_REQUEST);
+        final int requestGeneration = mPlaybackRequestGeneration;
 
         if (!assumeNonNull(mPlaybackHooks).voicesInitialized()) {
             mPlaybackHooks.initVoices();
@@ -1320,6 +1360,10 @@ public class ReadAloudController
         Promise<Playback> promise = createPlayback(args);
         promise.then(
                 playback -> {
+                    if (requestGeneration != mPlaybackRequestGeneration) {
+                        releaseDroppedPlayback(playback);
+                        return;
+                    }
                     Playback.Metadata metadata = assumeNonNull(playback.getMetadata());
                     mFeedbackType.set(FeedbackType.NONE);
                     updateVoiceMenu(getLanguage(metadata.languageCode()));
@@ -1327,6 +1371,9 @@ public class ReadAloudController
                     mPlayback.addListener(ReadAloudController.this);
                 },
                 exception -> {
+                    if (requestGeneration != mPlaybackRequestGeneration) {
+                        return;
+                    }
                     String message = assumeNonNull(assumeNonNull(exception).getMessage());
                     Log.e(TAG, message);
                     if (exception instanceof ReadAloudUnsupportedException) {
@@ -1338,8 +1385,27 @@ public class ReadAloudController
     }
 
     private Promise<Playback> createTabPlayback(
-            Tab tab, long dateModified, @Entrypoint int entrypoint) {
-        assert !GURL.isEmptyOrInvalid(tab.getUrl());
+            Tab tab,
+            GURL requestedUrl,
+            long dateModified,
+            @Entrypoint int entrypoint,
+            boolean isRestoringPlayer) {
+        assert !GURL.isEmptyOrInvalid(requestedUrl);
+        // The tab may have navigated during asynchronous startup or while playback was paused
+        // (e.g. during a voice preview). Don't play a page other than the one requested. This must
+        // happen before any existing playback is stopped or the active tab is changed. Unlike the
+        // exact-match checks elsewhere, fragment-only changes are same-document navigations of the
+        // same page, so they don't count as navigating away.
+        if (!isSamePage(requestedUrl, tab.getUrl())) {
+            Log.d(TAG, "Tab navigated away from the requested page");
+            // Don't touch the player if another playback is still active: it still owns the UI.
+            if (mPlayback == null && mActivePlaybackTabSupplier.get() == null) {
+                assumeNonNull(mPlayerCoordinator).dismissPlayers();
+            }
+            var promise = new Promise<Playback>();
+            promise.reject(new Exception("Tab navigated away from the requested page"));
+            return promise;
+        }
         // only start a new playback if different URL or no active playback for that url
         if (mActivePlaybackTabSupplier.get() != null
                 && tab.getUrl().equals(mActivePlaybackTabSupplier.get().getUrl())) {
@@ -1352,6 +1418,8 @@ public class ReadAloudController
         stopExternalBackgroundPlayback(/* shouldSave= */ true);
         // Stop ongoing playback in this activity.
         resetCurrentPlayback(ReasonForStoppingPlayback.NEW_PLAYBACK_REQUEST);
+        final int requestGeneration = mPlaybackRequestGeneration;
+        mRestoringPlayer = isRestoringPlayer;
         mActivePlaybackTabSupplier.set(tab);
         mPlayingTabTranslationObserver.observeTab(tab);
         mCurrentlyPlayingGurl = tab.getUrl();
@@ -1403,6 +1471,12 @@ public class ReadAloudController
         Promise<Playback> promise = createPlayback(args);
         promise.then(
                 playback -> {
+                    // Playback was stopped, superseded by another request, or the controller was
+                    // destroyed while the request was pending.
+                    if (requestGeneration != mPlaybackRequestGeneration) {
+                        releaseDroppedPlayback(playback);
+                        return;
+                    }
                     ReadAloudMetrics.recordIsTabPlaybackCreationSuccessful(true);
                     ReadAloudMetrics.recordTabCreationSuccess(entrypoint, Entrypoint.NUM_ENTRIES);
                     Playback.Metadata metadata = assumeNonNull(playback.getMetadata());
@@ -1413,11 +1487,10 @@ public class ReadAloudController
                     if (!(playback instanceof NativePlayback)) {
                         maybeSetUpHighlighter(metadata);
                     }
-                    updatePlaybackModeSelectionEnabled(readabilityInfo, playbackLanguage, playback, playbackModes);
+                    updatePlaybackModeSelectionEnabled(
+                            readabilityInfo, playbackLanguage, playback, playbackModes);
                     updateVoiceMenu(
-                            isTranslated
-                                    ? playbackLanguage
-                                    : getLanguage(metadata.languageCode()));
+                            isTranslated ? playbackLanguage : getLanguage(metadata.languageCode()));
                     mPlayback = playback;
                     mPlayback.addListener(ReadAloudController.this);
                     if (ReadAloudFeatures.isNativeEnabled()
@@ -1426,7 +1499,10 @@ public class ReadAloudController
                     }
                 },
                 exception -> {
-                  String message = assumeNonNull(assumeNonNull(exception).getMessage());
+                    if (requestGeneration != mPlaybackRequestGeneration) {
+                        return;
+                    }
+                    String message = assumeNonNull(assumeNonNull(exception).getMessage());
                     Log.e(TAG, message);
                     if (exception instanceof ReadAloudUnsupportedException) {
                         Log.e(TAG, "Attempting to play a non readable website");
@@ -1442,6 +1518,7 @@ public class ReadAloudController
     }
 
     private void onCreatePlaybackFailed(@Entrypoint int entrypoint) {
+        mRestoringPlayer = false;
         ReadAloudMetrics.recordIsTabPlaybackCreationSuccessful(false);
         ReadAloudMetrics.recordTabCreationFailure(entrypoint, Entrypoint.NUM_ENTRIES);
         assumeNonNull(mPlayerCoordinator).playbackFailed();
@@ -1462,7 +1539,19 @@ public class ReadAloudController
         return false;
     }
 
+    private static void releaseDroppedPlayback(Playback playback) {
+        // NativePlayback shares mNativeBridge and has not called initializeSession() yet; calling
+        // release() would invoke mNativeBridge.stop() and tear down active native state (such as
+        // a voice preview).
+        if (!(playback instanceof NativePlayback)) {
+            playback.release();
+        }
+    }
+
     private void resetCurrentPlayback(@ReasonForStoppingPlayback int reason) {
+        ++mPlaybackRequestGeneration;
+        ++mVoicePreviewRequestGeneration;
+        mRestoringPlayer = false;
         // TODO(b/303294007): Investigate exception sometimes thrown by release().
         if (mPlayback != null) {
             maybeClearHighlights();
@@ -1525,7 +1614,6 @@ public class ReadAloudController
             insetObserver.removeObserver(this);
         }
         mActivityLifecycleDispatcher.unregister(this);
-        mRestoringPlayer = false;
         mReadabilityUpdateObserverList.clear();
         if (NetworkChangeNotifier.isInitialized()) {
             NetworkChangeNotifier.removeConnectionTypeObserver(this);
@@ -1596,6 +1684,9 @@ public class ReadAloudController
         if (activeTab == null && mPlayerCoordinator != null) {
             // in case there's an error and UI is drawn
             mPlayerCoordinator.dismissPlayers();
+            if (tab == null) {
+                resetCurrentPlayback(reasonPlaybackStopped);
+            }
         } else if (activeTab != null && (tab == null || activeTab.getId() == tab.getId())) {
             assumeNonNull(mPlayerCoordinator).dismissPlayers();
             resetCurrentPlayback(reasonPlaybackStopped);
@@ -1628,6 +1719,14 @@ public class ReadAloudController
                 /* clearUsername= */ true,
                 /* password= */ null,
                 /* clearPassword= */ true);
+    }
+
+    /** Whether {@code a} and {@code b} are the same page, ignoring same-document fragments. */
+    private static boolean isSamePage(GURL a, GURL b) {
+        if (GURL.isEmptyOrInvalid(a) || GURL.isEmptyOrInvalid(b)) {
+            return false;
+        }
+        return a.equalsIgnoringRef(b);
     }
 
     private static boolean isLanguageSupportedForOverview(String language) {
@@ -1943,7 +2042,8 @@ public class ReadAloudController
             RestoreState state =
                     new RestoreState(this, activeTab, mCurrentPlaybackData, mDateModified);
             resetCurrentPlayback(ReasonForStoppingPlayback.PLAYBACK_MODE_CHANGE);
-            state.restore(this, /* restorePlaybackPosition= */ false);
+            state.restore(
+                    this, /* restorePlaybackPosition= */ false, /* isRestoringPlayer= */ false);
         }
     }
 
@@ -1978,6 +2078,7 @@ public class ReadAloudController
         if (mVoicePreviewPlayback != null) {
             destroyVoicePreview();
         }
+        final int previewGeneration = ++mVoicePreviewRequestGeneration;
 
         // If there is a background playback from another instance, stop it. (The voice selection UI
         // should not be visible in this case, so it should not be possible to preview a voice, but
@@ -2004,21 +2105,31 @@ public class ReadAloudController
                         /* dateModifiedMsSinceEpoch= */ 0);
         Log.d(TAG, "Voice preview args: %s", args);
 
+        Promise<Playback> result = new Promise<>();
         Promise<Playback> promise = createPlayback(args);
         promise.then(
                 playback -> {
+                    if (previewGeneration != mVoicePreviewRequestGeneration) {
+                        releaseDroppedPlayback(playback);
+                        return;
+                    }
                     Log.d(TAG, "Voice preview playback created.");
                     mVoicePreviewPlayback = playback;
                     playback.addListener(mVoicePreviewPlaybackListener);
                     mVoicePreviewPlayback.play();
+                    result.fulfill(playback);
                 },
                 exception -> {
+                    if (previewGeneration != mVoicePreviewRequestGeneration) {
+                        return;
+                    }
                     Log.e(
                             TAG,
                             "Failed to create voice preview: %s",
                             assumeNonNull(exception).getMessage());
+                    result.reject(exception);
                 });
-        return promise;
+        return result;
     }
 
     @Override
@@ -2188,6 +2299,7 @@ public class ReadAloudController
 
     @Override
     public void onVoiceMenuClosed() {
+        ++mVoicePreviewRequestGeneration;
         if (mVoicePreviewPlayback != null) {
             destroyVoicePreview();
         }
@@ -2398,7 +2510,6 @@ public class ReadAloudController
                         this,
                         activeTab,
                         mCurrentPlaybackData,
-                        /* useOffsetInParagraph= */ true,
                         /* shouldPlayOverride= */ false,
                         mDateModified);
     }
@@ -2642,7 +2753,9 @@ public class ReadAloudController
         // resetCurrentPlayback() clears mDateModified, so read it first.
         long dateModified = mDateModified;
         resetCurrentPlayback(ReasonForStoppingPlayback.PLAYBACK_MODE_CHANGE);
-        playTabWithDateModified(tab, dateModified, Entrypoint.RESTORED_PLAYBACK);
+        // The restart is synchronous, so there is no window for the tab to navigate away. A
+        // navigation during playback is already handled by the tab observer.
+        playTabWithDateModified(tab, tab.getUrl(), dateModified, Entrypoint.RESTORED_PLAYBACK);
         return true;
     }
 

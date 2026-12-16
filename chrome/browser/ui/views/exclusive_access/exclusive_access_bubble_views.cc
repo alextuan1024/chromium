@@ -24,8 +24,10 @@
 #include "chrome/browser/ui/views/frame/top_container_view.h"
 #include "components/fullscreen_control/fullscreen_features.h"
 #include "components/fullscreen_control/subtle_notification_view.h"
+#include "components/url_formatter/elide_url.h"
 #include "components/viz/common/frame_timing_details.h"
 #include "content/public/browser/web_contents.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_node_data.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -33,11 +35,13 @@
 #include "ui/display/screen.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/animation/slide_animation.h"
+#include "ui/gfx/text_elider.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/controls/menu/menu_controller.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
 #include "ui/views/widget/widget.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -129,7 +133,9 @@ ExclusiveAccessBubbleViews::ExclusiveAccessBubbleViews(
   bool got_accelerator =
       bubble_view_context_->GetAcceleratorProvider()
           ->GetAcceleratorForCommandId(IDC_FULLSCREEN, &accelerator);
-  CHECK(got_accelerator, base::NotFatalUntil::M162);
+  // TODO(crbug.com/591416690): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(got_accelerator);
   browser_fullscreen_exit_accelerator_ = accelerator.GetShortcutText();
 #endif
 
@@ -199,10 +205,16 @@ void ExclusiveAccessBubbleViews::Update(
     ExclusiveAccessBubbleHideCallback first_hide_callback) {
   CHECK(EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE != params.type || params.has_download,
         base::NotFatalUntil::M162);
-  bool already_shown = IsShowing() || IsVisible();
+  // A bubble mid-fade-out stays visible until opacity reaches 0, so exclude
+  // closing animations when checking whether the notice is already shown.
+  bool already_shown = IsShowing() || (IsVisible() && !animation_->IsClosing());
   if (params_.type == params.type && params_.origin == params.origin &&
       params_.has_download == params.has_download && !params.force_update &&
       already_shown) {
+    if (first_hide_callback) {
+      std::move(first_hide_callback)
+          .Run(ExclusiveAccessBubbleHideReason::kNotShown);
+    }
     return;
   }
 
@@ -229,15 +241,21 @@ void ExclusiveAccessBubbleViews::Update(
   const bool entering_tab_fullscreen =
       !IsTabFullscreenType(params_.type) && IsTabFullscreenType(params.type);
 
-  // When a request to notify about a download is made, the bubble type and
-  // origin should be preserved from the old value, and not be updated.
-  if (!params.has_download) {
+  // A download notice without a type keeps the current type and origin. Any
+  // other update replaces both, so that the origin always belongs to the type.
+  if (!params.has_download ||
+      params.type != EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE) {
     params_.origin = params.origin;
     params_.type = params.type;
   }
-  UpdateViewContent(params_.type);
-  view_->SizeToPreferredSize();
-  popup_->SetBounds(GetPopupRect());
+  if (base::FeatureList::IsEnabled(features::kFullscreenBubbleElideOrigin)) {
+    last_client_area_width_.reset();
+    UpdateBounds();
+  } else {
+    UpdateViewContent(params_.type);
+    view_->SizeToPreferredSize();
+    popup_->SetBounds(GetPopupRect());
+  }
 
   if (entering_tab_fullscreen) {
     DismissMenusObscuringBubble();
@@ -262,11 +280,16 @@ void ExclusiveAccessBubbleViews::RepositionIfVisible() {
 }
 
 void ExclusiveAccessBubbleViews::HideImmediately() {
-  if (!IsShowing() && !popup_->IsVisible()) {
+  if (!IsShowing() && !IsVisible()) {
     return;
   }
 
   RunHideCallbackIfNeeded(ExclusiveAccessBubbleHideReason::kInterrupted);
+  StopHideTimer();
+  presentation_cb_.Reset();
+  presentation_weak_factory_.InvalidateWeakPtrs();
+  waiting_for_bubble_presentation_ = false;
+  presentation_watchdog_timer_.Stop();
 
   animation_->SetSlideDuration(base::Milliseconds(150));
   animation_->Hide();
@@ -281,10 +304,23 @@ views::View* ExclusiveAccessBubbleViews::GetView() {
 }
 
 void ExclusiveAccessBubbleViews::UpdateBounds() {
+  const bool elide_origin =
+      base::FeatureList::IsEnabled(features::kFullscreenBubbleElideOrigin);
+  if (elide_origin &&
+      last_client_area_width_ !=
+          bubble_view_context_->GetClientAreaBoundsInScreen().width()) {
+    // Recompute origin elision for the current client width, including after
+    // resizing to make room for more of the origin.
+    UpdateViewContent(params_.type);
+  }
   gfx::Rect popup_rect(GetPopupRect());
   if (!popup_rect.IsEmpty()) {
     popup_->SetBounds(popup_rect);
-    view_->SetY(popup_rect.height() - view_->height());
+    if (elide_origin) {
+      view_->SetBoundsRect(gfx::Rect(popup_rect.size()));
+    } else {
+      view_->SetY(popup_rect.height() - view_->height());
+    }
   }
 }
 
@@ -301,6 +337,31 @@ std::optional<std::u16string> OriginDisplayName(Profile* profile,
                                     kUrlIdentityAllowedTypes,
                                     kUrlIdentityOptions)
       .name;
+}
+
+bool IsMeaningfulElidedOrigin(const url::Origin& origin,
+                              const std::u16string& elided_origin) {
+  if (elided_origin.empty() || elided_origin == gfx::kEllipsisUTF16) {
+    return false;
+  }
+  const GURL url = origin.GetURL();
+  if (!url.SchemeIsHTTPOrHTTPS()) {
+    return true;
+  }
+
+  const std::string domain =
+      net::registry_controlled_domains::GetDomainAndRegistry(
+          url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+  GURL::Replacements replacements;
+  if (!domain.empty()) {
+    replacements.SetHostStr(domain);
+  }
+  // Keep the entire registrable domain (or IP address) and any port. A suffix
+  // of a registrable domain could misleadingly identify a different site.
+  // i.e. evilgoogle.com eliding to ...google.com
+  return elided_origin.ends_with(url_formatter::FormatUrlForSecurityDisplay(
+      url.ReplaceComponents(replacements),
+      url_formatter::SchemeDisplay::OMIT_HTTP_AND_HTTPS));
 }
 
 }  // namespace
@@ -332,16 +393,39 @@ void ExclusiveAccessBubbleViews::UpdateViewContent(
 #endif
   }
 
-  // This string *may* contain the name of the key surrounded in pipe characters
-  // ('|'), which should be drawn graphically as a key, not displayed literally.
-  // `accelerator` is the name of the key to exit fullscreen mode.
-  view_->UpdateContent(exclusive_access_bubble::GetInstructionTextForType(
-      params_.type, accelerator,
+  auto origin_display_name =
       OriginDisplayName(bubble_view_context_->GetExclusiveAccessManager()
                             ->context()
                             ->GetProfile(),
-                        params_.origin),
-      params_.has_download, notify_overridden_));
+                        params_.origin);
+  // This string *may* contain the name of the key surrounded in pipe characters
+  // ('|'), which should be drawn graphically as a key, not displayed literally.
+  // `accelerator` is the name of the key to exit fullscreen mode.
+  std::u16string instruction_text =
+      exclusive_access_bubble::GetInstructionTextForType(
+          params_.type, accelerator, origin_display_name, params_.has_download,
+          notify_overridden_);
+  const int client_width =
+      bubble_view_context_->GetClientAreaBoundsInScreen().width();
+  if (base::FeatureList::IsEnabled(features::kFullscreenBubbleElideOrigin) &&
+      origin_display_name && client_width > 0 &&
+      exclusive_access_bubble::ShouldDisplayOrigin(params_.type,
+                                                   params_.has_download)) {
+    const std::u16string elided_origin = view_->ElideTextToFit(
+        *origin_display_name, instruction_text, client_width);
+    if (elided_origin != *origin_display_name) {
+      if (IsMeaningfulElidedOrigin(params_.origin, elided_origin)) {
+        origin_display_name = elided_origin;
+      } else {
+        origin_display_name.reset();
+      }
+      instruction_text = exclusive_access_bubble::GetInstructionTextForType(
+          params_.type, accelerator, origin_display_name, params_.has_download,
+          notify_overridden_);
+    }
+  }
+  last_client_area_width_ = client_width;
+  view_->UpdateContent(instruction_text);
 }
 
 bool ExclusiveAccessBubbleViews::IsVisible() const {
@@ -363,19 +447,7 @@ void ExclusiveAccessBubbleViews::AnimationProgressed(
   if (opacity == 0) {
     popup_->Hide();
   } else {
-    if (presentation_cb_) {
-      ui::Compositor* compositor = popup_->GetCompositor();
-      if (simulate_gpu_hang_for_testing_) {
-        // Do nothing. presentation_cb_ will never be called, triggering
-        // watchdog.
-      } else if (!compositor || skip_presentation_delay_for_testing_) {
-        // Start the hide timer immediately, since we won't get any feedback.
-        std::move(presentation_cb_).Run({});
-      } else {
-        compositor->RequestSuccessfulPresentationTimeForNextFrame(
-            std::move(presentation_cb_));
-      }
-    }
+    RequestPresentationFeedback();
     popup_->Show();
     popup_->SetOpacity(opacity);
   }
@@ -461,17 +533,25 @@ void ExclusiveAccessBubbleViews::Hide() {
                               ? ExclusiveAccessBubbleHideReason::kInterrupted
                               : ExclusiveAccessBubbleHideReason::kTimeout);
   presentation_cb_.Reset();
+  presentation_weak_factory_.InvalidateWeakPtrs();
+  waiting_for_bubble_presentation_ = false;
+  presentation_watchdog_timer_.Stop();
 
   animation_->SetSlideDuration(base::Milliseconds(700));
   animation_->Hide();
 }
 
 void ExclusiveAccessBubbleViews::Show() {
-  if (animation_->IsShowing()) {
-    return;
+  const bool already_fully_shown =
+      animation_->IsShowing() && !animation_->is_animating();
+  if (!animation_->IsShowing()) {
+    if (base::FeatureList::IsEnabled(features::kFullscreenBubbleElideOrigin)) {
+      // Layout skips hidden bubbles, so their available width may have changed.
+      UpdateBounds();
+    }
+    animation_->SetSlideDuration(base::Milliseconds(350));
+    animation_->Show();
   }
-  animation_->SetSlideDuration(base::Milliseconds(350));
-  animation_->Show();
 
 #if !BUILDFLAG(IS_MAC)
   // presentation_watchdog_timer_ does not play nicely with the OS-native
@@ -490,6 +570,12 @@ void ExclusiveAccessBubbleViews::Show() {
     ArmPresentationWatchdog();
   }
 #endif
+
+  if (already_fully_shown) {
+    // Already fully visible; AnimationProgressed() will not run, so request
+    // presentation feedback directly to restart the hide timer.
+    RequestPresentationFeedback();
+  }
 }
 
 void ExclusiveAccessBubbleViews::ArmPresentationWatchdog() {
@@ -546,11 +632,33 @@ void ExclusiveAccessBubbleViews::SimulateBrowserWindowPresentedForTesting() {
 }
 
 void ExclusiveAccessBubbleViews::ShowAndStartTimers() {
+  StopHideTimer();
+  presentation_weak_factory_.InvalidateWeakPtrs();
   presentation_cb_ =
       base::BindOnce(&ExclusiveAccessBubbleViews::OnFirstPresentation,
-                     weak_ptr_factory_.GetWeakPtr());
+                     presentation_weak_factory_.GetWeakPtr());
   Show();
   Snooze();
+}
+
+void ExclusiveAccessBubbleViews::RequestPresentationFeedback() {
+  if (!presentation_cb_) {
+    return;
+  }
+  ui::Compositor* compositor = popup_->GetCompositor();
+  if (simulate_gpu_hang_for_testing_) {
+    // Do nothing. presentation_cb_ will never be called, triggering watchdog.
+  } else if (!compositor || skip_presentation_delay_for_testing_) {
+    // Start the hide timer immediately, since we won't get any feedback.
+    std::move(presentation_cb_).Run({});
+  } else {
+    compositor->RequestSuccessfulPresentationTimeForNextFrame(
+        std::move(presentation_cb_));
+    // A re-show that leaves the text and opacity unchanged damages nothing, and
+    // undamaged frames are not drawn, so force minimal damage to guarantee the
+    // presentation feedback.
+    compositor->ScheduleMinimalDamageOnNextCommit();
+  }
 }
 
 void ExclusiveAccessBubbleViews::OnWidgetDestroyed(views::Widget* widget) {

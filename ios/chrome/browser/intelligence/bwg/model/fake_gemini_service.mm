@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/intelligence/bwg/model/fake_gemini_service.h"
 
+#import "ios/chrome/browser/intelligence/actor/public/enterprise_policy_checker.h"
+
 FakeGeminiService::FakeGeminiService() = default;
 FakeGeminiService::~FakeGeminiService() = default;
 
@@ -38,4 +40,17 @@ bool FakeGeminiService::HasGeminiInChromeCapability() {
 
 bool FakeGeminiService::HasModelExecutionCapability() {
   return has_model_execution_capability_;
+}
+
+std::optional<std::string> FakeGeminiService::GetModelQualityClientID() {
+  return std::nullopt;
+}
+
+void FakeGeminiService::SetActuationPolicyChecker(
+    actor::EnterprisePolicyChecker* checker) {
+  actuation_policy_checker_ = checker ? checker->GetWeakPtr() : nullptr;
+}
+
+actor::EnterprisePolicyChecker* FakeGeminiService::GetActuationPolicyChecker() {
+  return actuation_policy_checker_.get();
 }

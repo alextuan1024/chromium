@@ -84,6 +84,17 @@ extern const base::FeatureParam<std::string> kCsdClipboardCopyApiRemoteRunners;
 extern const base::FeatureParam<std::string> kCsdClipboardCopyApiDecoders;
 extern const base::FeatureParam<bool> kCSDClipboardCopyApiSuspiciousTokenFilter;
 
+// Extracts obfuscation signals (additional delimiters, scheme-relative URLs,
+// locator wildcards, and variable expansions) from copied clipboard payloads.
+BASE_DECLARE_FEATURE(kClientSideDetectionClipboardObfuscationSignals);
+extern const base::FeatureParam<std::string>
+    kCsdClipboardCopyApiAdditionalDelimiters;
+extern const base::FeatureParam<std::string> kCsdClipboardCopyApiLocators;
+extern const base::FeatureParam<int>
+    kCsdClipboardCopyApiSubstringExpansionThreshold;
+extern const base::FeatureParam<int>
+    kCsdClipboardCopyApiVariableExpansionThreshold;
+
 // Runs client-side phishing visual classification and image embedding in the
 // browser process, capturing page pixels via
 // `RenderWidgetHostView::CopyFromSurface`, instead of in the renderer process.
@@ -191,17 +202,16 @@ BASE_DECLARE_FEATURE(kClientSideDetectionScamDetectionRequestWithUrl);
 // Controls whether the scam score is included in IntelligentScanInfo.
 BASE_DECLARE_FEATURE(kClientSideDetectionScamScore);
 
+// TODO(crbug.com/595941785): Support delayed second FORCE_REQUEST pings on iOS.
+#if !BUILDFLAG(IS_IOS)
 // Sends a second delayed FORCE_REQUEST ping if the first FORCE_REQUEST
 // verdict is safe.
 BASE_DECLARE_FEATURE(kClientSideDetectionSecondForceRequestWithDelay);
 extern const base::FeatureParam<int> kCsdForceRequestDelayMs;
-
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
-// Inquire the server-side model instead of the on-device model for scam
-// detection on Desktop.
-BASE_DECLARE_FEATURE(kClientSideDetectionServerModelForScamDetectionDesktop);
-extern const base::FeatureParam<int>
-    kClientSideDetectionServerModelMaxScansPerDayDesktop;
+// When true, skips the delayed second FORCE_REQUEST ping if the page's inner
+// text is identical to the first FORCE_REQUEST ping's inner text.
+extern const base::FeatureParam<bool>
+    kCsdForceRequestSkipSecondPingIfInnerTextUnchanged;
 #endif
 
 #if BUILDFLAG(IS_IOS)
@@ -284,12 +294,6 @@ BASE_DECLARE_FEATURE(kCreateNotificationsAcceptedClientSafeBrowsingReports);
 
 // Creates and sends CSBRRs when warnings are first shown to users.
 BASE_DECLARE_FEATURE(kCreateWarningShownClientSafeBrowsingReports);
-
-// Controls whether the delayed warning experiment is enabled.
-BASE_DECLARE_FEATURE(kDelayedWarnings);
-// True if mouse clicks should undelay the warnings immediately when delayed
-// warnings feature is enabled.
-extern const base::FeatureParam<bool> kDelayedWarningsEnableMouseClicks;
 
 // Sends the WebProtect content scanning request to the corresponding regional
 // DLP endpoint based on ChromeDataRegionSetting policy.
@@ -436,25 +440,6 @@ extern const base::FeatureParam<int> kHashPrefixRealTimeLookupsSampleRate;
 // how often the checks are triggered (they are still not in real time).
 BASE_DECLARE_FEATURE(kLocalListsUseSBv5);
 
-#if BUILDFLAG(IS_ANDROID)
-// Enables ClientDownloadRequests for APK downloads on Android.
-BASE_DECLARE_FEATURE(kMaliciousApkDownloadCheck);
-// Sampling percentage for ClientDownloadRequests for APK downloads on Android.
-// If this parameter is N, then a given (supported) download has a N% chance of
-// sending a ClientDownloadRequest. The value should be between 0 and 100, and
-// defaults to 100 (i.e. no downsampling).
-BASE_DECLARE_FEATURE_PARAM(int, kMaliciousApkDownloadCheckSamplePercentage);
-// Allows a fieldtrial config to override the APK download check service URL. If
-// empty (default), the default hardcoded URL will be used.
-extern const base::FeatureParam<std::string>
-    kMaliciousApkDownloadCheckServiceUrlOverride;
-// If true, then ClientDownloadRequests for APK downloads on Android are
-// telemetry-only, and only for Enhanced Protection users. If false (default),
-// then ClientDownloadRequests for APK downloads on Android are active for all
-// Safe Browsing-enabled users, and may show warnings.
-BASE_DECLARE_FEATURE_PARAM(bool, kMaliciousApkDownloadCheckTelemetryOnly);
-#endif
-
 // When enabled, performs a one-time migration that selects the JavaScript
 // optimizer content setting that automatically blocks the browser from using
 // JavaScript optimizers on unfamiliar sites. Only profiles that have Safe
@@ -599,6 +584,10 @@ BASE_DECLARE_FEATURE(kSkipImageClassificationScoringForNonPageLoadTriggers);
 
 // Controls the daily quota for the suspicious site trigger.
 BASE_DECLARE_FEATURE(kSuspiciousSiteTriggerQuotaFeature);
+
+// Preserves active suspicious site warnings across same-origin non-HTTP(S)
+// navigations. Acts as a kill switch.
+BASE_DECLARE_FEATURE(kSuspiciousSiteWarningPersistOnNonHttpNavigation);
 
 // Enables HaTS surveys for users encountering suspicious site warnings.
 BASE_DECLARE_FEATURE(kSuspiciousSiteWarningSurvey);

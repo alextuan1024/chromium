@@ -62,7 +62,6 @@ buildflag_header("buildflags") {
     "ENABLE_BACKGROUND_CONTENTS=$enable_background_contents",
     "ENABLE_CHROME_NOTIFICATIONS=$enable_chrome_notifications",
     "ENABLE_DOWNGRADE_PROCESSING=$enable_downgrade_processing",
-    "ENABLE_HANGOUT_SERVICES_EXTENSION=$enable_hangout_services_extension",
     "ENABLE_PDF_SAVE_TO_DRIVE=$enable_pdf_save_to_drive",
     "ENABLE_SEPARATE_RENDERER_BINARY=$enable_separate_renderer_binary",
     "ENABLE_SERVICE_DISCOVERY=$enable_service_discovery",
@@ -236,7 +235,6 @@ static_library("common_lib") {
     "//components/variations/net",
     "//components/visitedlink/common",
     "//components/web_distiller/core",
-    "//components/webui/flags:switches",
     "//content/public/common:buildflags",
     "//google_apis",
     "//gpu/command_buffer/service",
@@ -340,8 +338,8 @@ static_library("common_lib") {
     public_deps += [ "//ash/keyboard/ui" ]
     deps += [
       "//ash/constants",
-      "//chrome/common/chromeos/extensions",
       "//chromeos/ash/components/logging",
+      "//chromeos/ash/experiences/extensions/common/telemetry",
     ]
   }
 
@@ -536,7 +534,6 @@ static_library("url_constants") {
   ]
   deps = [
     "//components/commerce/core:commerce_constants",
-    "//components/history_clusters/history_clusters_internals/webui:constants",
     "//components/lens:buildflags",
     "//components/optimization_guide/optimization_guide_internals/webui:url_constants",
     "//components/password_manager/content/common",
@@ -555,8 +552,6 @@ static_library("constants") {
     "chrome_paths.h",
     "chrome_paths_internal.h",
     "chrome_result_codes.h",
-    "pref_font_script_names-inl.h",
-    "pref_font_webkit_names.h",
     "pref_names.h",
   ]
 
@@ -565,6 +560,7 @@ static_library("constants") {
     ":chrome_features",
     ":non_code_constants",
     "//components/compose:buildflags",
+    "//components/content_settings/core/common:pref_names",
     "//components/signin/public/base:signin_buildflags",
     "//content/public/common:buildflags",
     "//content/public/common:result_codes",
@@ -920,6 +916,9 @@ source_set("unit_tests") {
   if (enable_pdf) {
     sources += [ "pdf_util_unittest.cc" ]
     deps += [ "//pdf:content_restriction" ]
+  }
+  if (!is_android) {
+    sources += [ "read_anything/read_anything_util_unittest.cc" ]
   }
   if (!is_android && !is_chromeos) {
     sources += [ "channel_info_unittest.cc" ]

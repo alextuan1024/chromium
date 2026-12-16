@@ -2,12 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <stddef.h>
+
+#include <atomic>
+#include <string>
+#include <vector>
+
 #include "base/byte_size.h"
 #include "base/check.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
 #include "base/path_service.h"
+#include "base/run_loop.h"
 #include "base/scoped_observation.h"
 #include "base/strings/escape.h"
 #include "base/strings/strcat.h"
@@ -26,9 +34,15 @@
 #include "content/browser/permissions/permission_controller_impl.h"
 #include "content/browser/process_lock.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
+#include "content/browser/renderer_host/render_process_host_impl.h"
 #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+#include "content/browser/site_info.h"
+#include "content/browser/site_instance_impl.h"
 #include "content/browser/web_contents/web_contents_impl.h"
+#include "content/browser/worker_host/shared_worker_connector_impl.h"
+#include "content/browser/worker_host/shared_worker_host.h"
 #include "content/browser/worker_host/shared_worker_service_impl.h"
+#include "content/browser/worker_host/worker_util.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
@@ -36,17 +50,24 @@
 #include "content/public/browser/dedicated_worker_service.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/prerender_host_id.h"
+#include "content/public/browser/render_process_host.h"
+#include "content/public/browser/render_process_host_factory.h"
 #include "content/public/browser/shared_worker_service.h"
+#include "content/public/browser/site_instance.h"
+#include "content/public/browser/site_isolation_mode.h"
 #include "content/public/browser/site_isolation_policy.h"
+#include "content/public/browser/spare_render_process_host_manager.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_paths.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/url_utils.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test.h"
+#include "content/public/test/content_browser_test_content_browser_client.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/prerender_test_util.h"
 #include "content/public/test/test_navigation_observer.h"
@@ -62,12 +83,15 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/features.h"
 #include "net/base/filename_util.h"
+#include "net/base/net_errors.h"
 #include "net/base/schemeful_site.h"
 #include "net/cookies/canonical_cookie.h"
 #include "net/cookies/cookie_access_result.h"
 #include "net/cookies/cookie_partition_key.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/http/http_response_headers.h"
+#include "net/http/http_status_code.h"
+#include "net/http/http_util.h"
 #include "net/ssl/client_cert_identity.h"
 #include "net/ssl/ssl_server_config.h"
 #include "net/storage_access_api/status.h"
@@ -78,17 +102,24 @@
 #include "net/test/embedded_test_server/install_default_websocket_handlers.h"
 #include "net/test/test_data_directory.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/constants.h"
 #include "services/network/public/cpp/cors/cors_error_status.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_features_bitset.h"
+#include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/mojom/connection_change_observer_client.mojom.h"
+#include "services/network/public/mojom/content_security_policy.mojom.h"
 #include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "services/network/public/mojom/cors.mojom-shared.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/parsed_headers.mojom.h"
+#include "services/network/public/mojom/referrer_policy.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/loader/url_loader_factory_bundle.h"
+#include "third_party/blink/public/common/loader/url_loader_throttle.h"
+#include "third_party/blink/public/common/messaging/message_port_descriptor.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_context.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -99,13 +130,23 @@
 #include "third_party/blink/public/mojom/frame/policy_container.mojom.h"
 #include "third_party/blink/public/mojom/frame/reporting_observer.mojom.h"
 #include "third_party/blink/public/mojom/loader/fetch_client_settings_object.mojom.h"
+#include "third_party/blink/public/mojom/security_context/insecure_request_policy.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/controller_service_worker.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_container.mojom.h"
+#include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "third_party/blink/public/mojom/worker/dedicated_worker_host.mojom.h"
 #include "third_party/blink/public/mojom/worker/dedicated_worker_host_factory.mojom.h"
+#include "third_party/blink/public/mojom/worker/shared_worker_client.mojom.h"
+#include "third_party/blink/public/mojom/worker/shared_worker_connector.mojom.h"
+#include "third_party/blink/public/mojom/worker/shared_worker_creation_context_type.mojom.h"
+#include "third_party/blink/public/mojom/worker/shared_worker_exception_details.mojom.h"
+#include "third_party/blink/public/mojom/worker/shared_worker_info.mojom.h"
 #include "third_party/blink/public/mojom/worker/subresource_loader_updater.mojom.h"
 #include "third_party/blink/public/mojom/worker/worker_main_script_load_params.mojom.h"
+#include "third_party/blink/public/mojom/worker/worker_options.mojom.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace content {
 
@@ -130,6 +171,41 @@ const char kNoCookie[] = "None";
 bool SupportsSharedWorker() {
   return base::FeatureList::IsEnabled(blink::features::kSharedWorker);
 }
+
+class BlockWorkerScriptThrottle final : public blink::URLLoaderThrottle {
+ public:
+  void WillStartRequest(network::ResourceRequest*, bool*) override {
+    delegate_->CancelWithError(net::ERR_BLOCKED_BY_CLIENT);
+  }
+};
+
+class BlockWorkerScriptBrowserClient final
+    : public ContentBrowserTestContentBrowserClient {
+ public:
+  explicit BlockWorkerScriptBrowserClient(const GURL& blocked_url)
+      : blocked_url_(blocked_url) {}
+
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
+  CreateURLLoaderThrottles(
+      const network::ResourceRequest& request,
+      BrowserContext* browser_context,
+      const base::RepeatingCallback<WebContents*()>& wc_getter,
+      NavigationUIData* navigation_ui_data,
+      FrameTreeNodeId frame_tree_node_id,
+      std::optional<int64_t> navigation_id) override {
+    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
+    if ((request.destination == network::mojom::RequestDestination::kWorker ||
+         request.destination ==
+             network::mojom::RequestDestination::kSharedWorker) &&
+        request.url == blocked_url_) {
+      throttles.push_back(std::make_unique<BlockWorkerScriptThrottle>());
+    }
+    return throttles;
+  }
+
+ private:
+  const GURL blocked_url_;
+};
 
 // Writes a worker script response with the given `url_list` populated in the
 // service worker URL list of the response head.
@@ -291,14 +367,24 @@ std::unique_ptr<net::test_server::HttpResponse> ServeCSPSandboxedWorkerScript(
         ws.onmessage = e => { ws.close(); r(JSON.parse(e.data)); };
         ws.onerror = () => r({error: 'ws-error'});
       }) : null;
+      const notificationPermission =
+          params.checkPerm && 'permissions' in navigator
+              ? (await navigator.permissions.query({name: 'notifications'}))
+                    .state
+              : null;
       reply({
         workerOrigin: self.origin,
         blobText,
         nestedResult,
         wsHeaders,
+        notificationPermission,
       });
     };
     self.onmessage = e => runChecks(e.data, d => self.postMessage(d));
+    self.onconnect = e => {
+      const port = e.ports[0];
+      port.onmessage = m => runChecks(m.data, d => port.postMessage(d));
+    };
   )");
   return response;
 }
@@ -425,6 +511,12 @@ class WorkerTest : public ContentBrowserTest {
   }
 
   SharedWorkerHost* GetSharedWorkerHost(const GURL& url) {
+    return GetSharedWorkerHostForOrigin(url, "", url::Origin::Create(url));
+  }
+
+  SharedWorkerHost* GetSharedWorkerHostForOrigin(const GURL& url,
+                                                 const std::string& name,
+                                                 const url::Origin& origin) {
     StoragePartition* partition = shell()
                                       ->web_contents()
                                       ->GetBrowserContext()
@@ -433,7 +525,7 @@ class WorkerTest : public ContentBrowserTest {
     auto* service = static_cast<SharedWorkerServiceImpl*>(
         partition->GetSharedWorkerService());
     return service->FindMatchingSharedWorkerHost(
-        url, "", blink::StorageKey::CreateFirstParty(url::Origin::Create(url)),
+        url, name, blink::StorageKey::CreateFirstParty(origin),
         blink::mojom::SharedWorkerSameSiteCookies::kAll);
   }
 
@@ -520,13 +612,21 @@ class WorkerTest : public ContentBrowserTest {
           wsUrl: $3,
           fetchUrl: $4,
           channelName: channel,
-          checkBlobFetch: $5,
+          checkBlobFetch: $1 === 'shared' || $5,
+          checkPerm: $1 === 'shared',
         };
         const data = await new Promise(async (resolve, reject) => {
-          const w = new Worker($2);
-          w.onmessage = e => resolve(e.data);
-          w.onerror = () => reject('dedicated-worker-error');
-          w.postMessage(msg);
+          if ($1 === 'dedicated') {
+            const w = new Worker($2);
+            w.onmessage = e => resolve(e.data);
+            w.onerror = () => reject('dedicated-worker-error');
+            w.postMessage(msg);
+          } else {
+            const w = new SharedWorker($2);
+            w.port.onmessage = e => resolve(e.data);
+            w.onerror = () => reject('shared-worker-error');
+            w.port.postMessage(msg);
+          }
         });
         await bcDone;
         bc.close();
@@ -621,12 +721,78 @@ class WorkerTest : public ContentBrowserTest {
   base::test::ScopedFeatureList feature_list_;
 };
 
+IN_PROC_BROWSER_TEST_F(WorkerTest, CanceledWorkerScriptAtStart) {
+  const GURL blocked_script = GetTestURL("post_ready.js", "blocked");
+  const GURL allowed_script = GetTestURL("post_ready.js", "allowed");
+  BlockWorkerScriptBrowserClient browser_client(blocked_script);
+  URLLoaderMonitor monitor;
+  ASSERT_TRUE(NavigateToURL(shell(), GetTestURL("empty.html", "")));
+
+  constexpr char kStartWorker[] = R"JS(
+    new Promise(resolve => {
+      const worker = new Worker($1);
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = event => {
+        event.preventDefault();
+        resolve('error');
+      };
+    })
+  )JS";
+  EXPECT_EQ("error", EvalJs(shell(), JsReplace(kStartWorker, blocked_script)));
+  EXPECT_FALSE(monitor.GetRequestInfo(blocked_script).has_value());
+  EXPECT_EQ("ready", EvalJs(shell(), JsReplace(kStartWorker, allowed_script)));
+  EXPECT_TRUE(monitor.GetRequestInfo(allowed_script).has_value());
+}
+
+// Regression test: a throttle that synchronously cancels a shared worker's
+// script fetch inside Start() must not destroy SharedWorkerHost re-entrantly
+// inside SharedWorkerServiceImpl::CreateWorker().
+IN_PROC_BROWSER_TEST_F(WorkerTest, CanceledSharedWorkerScriptAtStart) {
+  if (!SupportsSharedWorker()) {
+    return;
+  }
+  const GURL blocked_script = GetTestURL("shared_post_ready.js", "blocked");
+  const GURL allowed_script = GetTestURL("shared_post_ready.js", "allowed");
+  BlockWorkerScriptBrowserClient browser_client(blocked_script);
+  URLLoaderMonitor monitor;
+  ASSERT_TRUE(NavigateToURL(shell(), GetTestURL("empty.html", "")));
+
+  constexpr char kStartWorker[] = R"JS(
+    new Promise(resolve => {
+      const worker = new SharedWorker($1);
+      worker.port.onmessage = event => resolve(event.data);
+      worker.onerror = () => resolve('error');
+    })
+  )JS";
+  EXPECT_EQ("error", EvalJs(shell(), JsReplace(kStartWorker, blocked_script)));
+  EXPECT_FALSE(monitor.GetRequestInfo(blocked_script).has_value());
+  EXPECT_FALSE(GetSharedWorkerHost(blocked_script));
+  EXPECT_EQ("ready", EvalJs(shell(), JsReplace(kStartWorker, allowed_script)));
+  EXPECT_TRUE(monitor.GetRequestInfo(allowed_script).has_value());
+}
+
 IN_PROC_BROWSER_TEST_F(WorkerTest, SingleWorker) {
   RunTest(GetTestURL("single_worker.html", std::string()));
 }
 
 IN_PROC_BROWSER_TEST_F(WorkerTest, SingleWorkerFromFile) {
   RunTest(GetTestFileURL("single_worker.html"), true /* expect_failure */);
+}
+
+// Verifies that a default `file:` document (without
+// `--allow-file-access-from-files`, where `URL.createObjectURL` mints an
+// opaque `blob:null/<uuid>` URL) can still start a `Blob` DedicatedWorker.
+IN_PROC_BROWSER_TEST_F(WorkerTest, BlobWorkerFromFile) {
+  ASSERT_TRUE(NavigateToURL(shell(), GetTestFileURL("single_worker.html")));
+  EXPECT_EQ("blob_ok", EvalJs(shell(), R"(
+    new Promise(resolve => {
+      const blob = new Blob(['self.postMessage("blob_ok");'],
+                            {type: 'text/javascript'});
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = () => resolve('error');
+    })
+  )"));
 }
 
 class WorkerTestWithAllowFileAccessFromFiles : public WorkerTest {
@@ -712,6 +878,70 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_EQ(*result.GetDict().FindString("corsFetchError"), "TypeError");
 }
 
+// Verifies that `WebPreferences` universal-access exemptions
+// (`allow_universal_access_from_file_urls` on `file:` origins in unlocked
+// WebView-like processes, and `!web_security_enabled`) allow creating and
+// committing cross-origin HTTP(S) DedicatedWorkers.
+IN_PROC_BROWSER_TEST_F(
+    WorkerTestWithoutSiteIsolation,
+    WebPreferencesUniversalAccessAllowsCrossOriginScriptUrl) {
+  const GURL file_worker_url =
+      ssl_server()->GetURL("a.test", "/workers/universal_access_worker.js");
+  const GURL cross_origin_worker_url =
+      ssl_server()->GetURL("b.test", "/workers/web_security_disabled.js");
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != file_worker_url &&
+            params->url_request.url != cross_origin_worker_url) {
+          return false;
+        }
+        URLLoaderInterceptor::WriteResponse(
+            "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+            "self.postMessage('ok');", params->client.get(), std::nullopt,
+            params->url_request.url);
+        return true;
+      }));
+
+  // 1. `file:` creator with `allow_universal_access_from_file_urls` in an
+  // unlocked process (as in Android WebView).
+  {
+    blink::web_pref::WebPreferences prefs =
+        shell()->web_contents()->GetOrCreateWebPreferences();
+    prefs.allow_universal_access_from_file_urls = true;
+    shell()->web_contents()->SetWebPreferences(prefs);
+    ASSERT_TRUE(NavigateToURL(shell(), GetTestFileURL("simple.html")));
+
+    EXPECT_EQ("ok", EvalJs(shell(), JsReplace(R"(
+      new Promise((resolve, reject) => {
+        const w = new Worker($1);
+        w.onmessage = e => resolve(e.data);
+        w.onerror = () => reject('worker-error');
+      })
+    )",
+                                              file_worker_url)));
+  }
+
+  // 2. `!web_security_enabled` across cross-origin HTTPS URLs.
+  {
+    blink::web_pref::WebPreferences prefs =
+        shell()->web_contents()->GetOrCreateWebPreferences();
+    prefs.allow_universal_access_from_file_urls = false;
+    prefs.web_security_enabled = false;
+    shell()->web_contents()->SetWebPreferences(prefs);
+    ASSERT_TRUE(
+        NavigateToURL(shell(), ssl_server()->GetURL("a.test", "/title1.html")));
+
+    EXPECT_EQ("ok", EvalJs(shell(), JsReplace(R"(
+      new Promise((resolve, reject) => {
+        const w = new Worker($1);
+        w.onmessage = e => resolve(e.data);
+        w.onerror = () => reject('worker-error');
+      })
+    )",
+                                              cross_origin_worker_url)));
+  }
+}
+
 IN_PROC_BROWSER_TEST_F(WorkerTest, HttpPageCantCreateFileWorker) {
   GURL url = GetTestURL(
       "single_worker.html",
@@ -747,11 +977,7 @@ IN_PROC_BROWSER_TEST_F(WorkerTest,
   EXPECT_TRUE(NavigateToURL(shell(), main_url));
 
   EXPECT_FALSE(ChildProcessSecurityPolicyImpl::GetInstance()->CanCommitURL(
-      shell()
-          ->web_contents()
-          ->GetPrimaryMainFrame()
-          ->GetProcess()
-          ->GetDeprecatedID(),
+      shell()->web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID(),
       non_committable_url));
 
   EXPECT_EQ("error", EvalJs(shell(), R"(
@@ -808,6 +1034,108 @@ IN_PROC_BROWSER_TEST_F(WorkerTest,
 
   // The worker process is not allowed to commit `non_committable_url`, so it
   // must not have been adopted as the worker's final response URL.
+  EXPECT_TRUE(observer.final_response_urls().empty())
+      << "unexpected final response URL: "
+      << observer.final_response_urls().front();
+  EXPECT_FALSE(GetSharedWorkerHost(worker_url));
+}
+
+// Tests that a dedicated worker main script response whose service worker
+// supplied URL list resolves to a same-site cross-origin URL (which passes
+// CanCommitURL in a site-locked process) is still rejected.
+IN_PROC_BROWSER_TEST_F(
+    WorkerTest,
+    DedicatedWorkerRejectsSameSiteCrossOriginFinalResponseUrl) {
+  const GURL main_url = ssl_server()->GetURL(
+      "sub1.a.test", "/set-header?Origin-Agent-Cluster: ?0");
+  const GURL worker_url =
+      ssl_server()->GetURL("sub1.a.test", "/workers/worker.js");
+  const GURL same_site_other_url =
+      ssl_server()->GetURL("sub2.a.test", "/workers/worker.js");
+
+  WorkerFinalResponseURLObserver observer(shell()
+                                              ->web_contents()
+                                              ->GetBrowserContext()
+                                              ->GetDefaultStoragePartition());
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != worker_url) {
+          return false;
+        }
+        WriteWorkerScriptResponseWithServiceWorkerUrlList(
+            params->client.get(), {same_site_other_url});
+        return true;
+      }));
+
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+  // When origin-keyed processes are not enabled by default, a site-locked
+  // process for `a.test` can commit `sub2.a.test`, so this exercises the
+  // explicit worker same-origin check rather than `CanCommitURL()`.
+  if (!SiteIsolationPolicy::AreOriginKeyedProcessesEnabledByDefault(
+          shell()->web_contents()->GetBrowserContext())) {
+    ASSERT_TRUE(ChildProcessSecurityPolicyImpl::GetInstance()->CanCommitURL(
+        shell()
+            ->web_contents()
+            ->GetPrimaryMainFrame()
+            ->GetProcess()
+            ->GetDeprecatedID(),
+        same_site_other_url));
+  }
+
+  EXPECT_EQ("error", EvalJs(shell(), R"(
+    new Promise(resolve => {
+      const worker = new Worker('/workers/worker.js');
+      worker.onerror = () => resolve('error');
+      worker.onmessage = e => resolve(e.data);
+    })
+  )"));
+
+  EXPECT_TRUE(observer.final_response_urls().empty())
+      << "unexpected final response URL: "
+      << observer.final_response_urls().front();
+}
+
+// Same as DedicatedWorkerRejectsSameSiteCrossOriginFinalResponseUrl, but for
+// shared workers.
+IN_PROC_BROWSER_TEST_F(WorkerTest,
+                       SharedWorkerRejectsSameSiteCrossOriginFinalResponseUrl) {
+  if (!SupportsSharedWorker()) {
+    return;
+  }
+
+  const GURL main_url = ssl_server()->GetURL("sub1.a.test", "/title1.html");
+  const GURL worker_url =
+      ssl_server()->GetURL("sub1.a.test", "/workers/worker.js");
+  const GURL same_site_other_url =
+      ssl_server()->GetURL("sub2.a.test", "/workers/worker.js");
+
+  WorkerFinalResponseURLObserver observer(shell()
+                                              ->web_contents()
+                                              ->GetBrowserContext()
+                                              ->GetDefaultStoragePartition());
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != worker_url) {
+          return false;
+        }
+        WriteWorkerScriptResponseWithServiceWorkerUrlList(
+            params->client.get(), {same_site_other_url});
+        return true;
+      }));
+
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+  EXPECT_EQ("error", EvalJs(shell(), R"(
+    new Promise(resolve => {
+      const worker = new SharedWorker('/workers/worker.js');
+      worker.onerror = () => resolve('error');
+      worker.port.onmessage = e => resolve(e.data);
+    })
+  )"));
+
   EXPECT_TRUE(observer.final_response_urls().empty())
       << "unexpected final response URL: "
       << observer.final_response_urls().front();
@@ -877,6 +1205,52 @@ IN_PROC_BROWSER_TEST_F(WorkerTest, DedicatedWorkerBlockedForPdfProcess) {
       worker.postMessage('ping');
     })
   )"));
+}
+
+// Verifies that a data: subframe inside a PDF subframe (which shares the PDF
+// renderer process even when its SiteInstance has IsPdf() == false) cannot bind
+// blink.mojom.DedicatedWorkerHostFactory.
+IN_PROC_BROWSER_TEST_F(WorkerTest,
+                       DedicatedWorkerBlockedForDataSubframeInPdfProcess) {
+  ASSERT_TRUE(NavigateToURL(
+      shell(), ssl_server()->GetURL("a.test", "/page_with_iframe.html")));
+
+  FrameTreeNode* root = static_cast<WebContentsImpl*>(shell()->web_contents())
+                            ->GetPrimaryFrameTree()
+                            .root();
+  ASSERT_EQ(1u, root->child_count());
+  FrameTreeNode* child = root->child_at(0);
+
+  NavigationController::LoadURLParams params(
+      ssl_server()->GetURL("a.test", "/title1.html"));
+  params.frame_tree_node_id = child->frame_tree_node_id();
+  params.is_pdf = true;
+  TestNavigationObserver nav_observer(shell()->web_contents());
+  shell()->web_contents()->GetController().LoadURLWithParams(params);
+  nav_observer.Wait();
+
+  RenderFrameHostImpl* pdf_frame = child->current_frame_host();
+  ASSERT_TRUE(pdf_frame->GetSiteInstance()->IsPdf());
+  ASSERT_TRUE(pdf_frame->GetProcess()->IsPdf());
+
+  TestNavigationObserver data_nav_observer(shell()->web_contents());
+  ASSERT_TRUE(ExecJs(pdf_frame, R"(
+      const f = document.createElement('iframe');
+      f.src = 'data:text/html,<body></body>';
+      document.body.appendChild(f);
+  )"));
+  data_nav_observer.Wait();
+
+  ASSERT_EQ(1u, child->child_count());
+  RenderFrameHostImpl* data_frame = child->child_at(0)->current_frame_host();
+  ASSERT_EQ(pdf_frame->GetProcess(), data_frame->GetProcess());
+  ASSERT_TRUE(data_frame->GetProcess()->IsPdf());
+  ASSERT_FALSE(data_frame->GetSiteInstance()->IsPdf());
+
+  RenderProcessHostBadIpcMessageWaiter kill_waiter(data_frame->GetProcess());
+  ExecuteScriptAsync(data_frame, "new Worker('data:text/javascript,');");
+  EXPECT_EQ(bad_message::RFH_DEDICATED_WORKER_HOST_FACTORY_PDF_PROCESS_BLOCKED,
+            kill_waiter.Wait());
 }
 
 class WorkerPrerenderBrowserTest : public WorkerTest {
@@ -1160,6 +1534,276 @@ IN_PROC_BROWSER_TEST_F(WorkerTest, SharedWorkerInCOEPRequireCorpDocument) {
   // SharedWorker.
   EXPECT_FALSE(
       worker_lock_require_corp.GetWebExposedIsolationInfo().is_isolated());
+}
+
+class SitePerProcessWorkerTest : public WorkerTest {
+ public:
+  SitePerProcessWorkerTest() {
+    feature_list_.InitAndEnableFeature(
+        blink::features::kIsolateSandboxedIframes);
+  }
+
+ protected:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    WorkerTest::SetUpCommandLine(command_line);
+    command_line->RemoveSwitch(switches::kDisableSiteIsolation);
+#if BUILDFLAG(IS_ANDROID)
+    command_line->RemoveSwitch(switches::kDisableSiteIsolationForPolicy);
+#endif
+    IsolateAllSitesForTesting(command_line);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+// Verify that a cross-origin-isolated subframe locked to a `blob:null/`
+// process whose opaque origin carries a cross-site precursor cannot allocate a
+// `data:` SharedWorker in a process for that precursor site, while a
+// legitimate non-opaque cross-origin-isolated creator on that site succeeds.
+IN_PROC_BROWSER_TEST_F(
+    SitePerProcessWorkerTest,
+    CrossOriginIsolatedBlobNullCreatorCannotAllocatePrecursorWorker) {
+  if (!SupportsSharedWorker()) {
+    GTEST_SKIP();
+  }
+  ASSERT_TRUE(SiteIsolationPolicy::UseDedicatedProcessesForAllSites());
+  ASSERT_TRUE(SiteIsolationPolicy::AreIsolatedSandboxedIframesEnabled());
+
+  class TestSharedWorkerClient : public blink::mojom::SharedWorkerClient {
+   public:
+    mojo::PendingRemote<blink::mojom::SharedWorkerClient>
+    BindNewPipeAndPassRemote() {
+      auto remote = receiver_.BindNewPipeAndPassRemote();
+      receiver_.set_disconnect_handler(run_loop_.QuitClosure());
+      return remote;
+    }
+
+    void WaitUntilFinished() { run_loop_.Run(); }
+    bool created() const { return created_; }
+    bool connected() const { return connected_; }
+    bool script_load_failed() const { return script_load_failed_; }
+
+    void OnCreated(blink::mojom::SharedWorkerCreationContextType) override {
+      created_ = true;
+    }
+    void OnConnected(const std::vector<blink::mojom::WebFeature>&) override {
+      connected_ = true;
+      run_loop_.Quit();
+    }
+    void OnScriptLoadFailed(const std::string&) override {
+      script_load_failed_ = true;
+      run_loop_.Quit();
+    }
+    void OnReportException(
+        blink::mojom::SharedWorkerExceptionDetailsPtr) override {}
+    void OnFeatureUsed(blink::mojom::WebFeature) override {}
+
+   private:
+    base::RunLoop run_loop_;
+    bool created_ = false;
+    bool connected_ = false;
+    bool script_load_failed_ = false;
+    mojo::Receiver<blink::mojom::SharedWorkerClient> receiver_{this};
+  };
+
+  ASSERT_TRUE(NavigateToURL(
+      shell(), ssl_server()->GetURL("a.test", "/cross-origin-isolated.html")));
+  RenderFrameHostImpl* main_rfh = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(main_rfh->GetSiteInstance()->IsCrossOriginIsolated());
+
+  // 1. Load a sandboxed cross-origin subframe on `b.test` so its opaque origin
+  // carries `b.test` as precursor.
+  const GURL b_subframe_url = ssl_server()->GetURL(
+      "b.test",
+      "/set-header?Cross-Origin-Embedder-Policy: require-corp&"
+      "Cross-Origin-Resource-Policy: cross-origin");
+  const url::Origin b_origin = url::Origin::Create(b_subframe_url);
+  ASSERT_TRUE(ExecJs(main_rfh, JsReplace(R"(
+    new Promise(resolve => {
+      const f = document.createElement('iframe');
+      f.id = 'target_frame';
+      f.sandbox = 'allow-scripts';
+      f.src = $1;
+      f.onload = resolve;
+      document.body.appendChild(f);
+    })
+  )",
+                                         b_subframe_url)));
+  RenderFrameHostImpl* subframe =
+      static_cast<RenderFrameHostImpl*>(ChildFrameAt(main_rfh, 0));
+  ASSERT_TRUE(subframe);
+  ASSERT_TRUE(subframe->GetSiteInstance()->GetSiteInfo().IsSandboxed());
+  ASSERT_TRUE(subframe->GetStorageKey().origin().opaque());
+  ASSERT_EQ(
+      subframe->GetStorageKey().origin().GetTupleOrPrecursorTupleIfOpaque(),
+      b_origin.GetTupleOrPrecursorTupleIfOpaque());
+
+  // 2. Remove the iframe sandbox attribute and navigate the subframe to a
+  // `blob:null/` document created by the opaque-origin subframe.
+  ASSERT_TRUE(ExecJs(main_rfh, R"(
+    document.getElementById('target_frame').removeAttribute('sandbox');
+  )"));
+  TestNavigationObserver blob_nav_observer(shell()->web_contents());
+  ASSERT_TRUE(ExecJs(subframe, R"(
+    const blob = new Blob(['<!doctype html>blob'], {type: 'text/html'});
+    location.href = URL.createObjectURL(blob);
+  )"));
+  blob_nav_observer.Wait();
+
+  RenderFrameHostImpl* blob_rfh =
+      static_cast<RenderFrameHostImpl*>(ChildFrameAt(main_rfh, 0));
+  ASSERT_TRUE(blob_rfh);
+  ASSERT_TRUE(blob_rfh->GetSiteInstance()->IsCrossOriginIsolated());
+  ASSERT_FALSE(blob_rfh->GetSiteInstance()->GetSiteInfo().IsSandboxed());
+  ASSERT_TRUE(blob_rfh->GetProcess()
+                  ->GetProcessLock()
+                  .GetProcessLockURL()
+                  .SchemeIsBlob());
+  ASSERT_TRUE(blob_rfh->GetStorageKey().origin().opaque());
+  ASSERT_EQ(
+      blob_rfh->GetStorageKey().origin().GetTupleOrPrecursorTupleIfOpaque(),
+      b_origin.GetTupleOrPrecursorTupleIfOpaque());
+  auto* policy = ChildProcessSecurityPolicyImpl::GetInstance();
+  ASSERT_TRUE(
+      policy->CanAccessDataForOrigin(blob_rfh->GetProcess()->GetID().value(),
+                                     blob_rfh->GetStorageKey().origin()));
+  ASSERT_FALSE(
+      policy->CanCommitNewOrigin(blob_rfh->GetProcess()->GetID(), b_origin));
+
+  // 3. Send a SharedWorkerConnector.Connect request for a `data:` SharedWorker
+  // from the `blob:null/` subframe and verify the browser rejects it before
+  // allocating or adopting any new RenderProcessHost (including transiently).
+  class ScopedProcessAllocationRecorder
+      : public RenderProcessHostFactory,
+        public SpareRenderProcessHostManager::Observer {
+   public:
+    ScopedProcessAllocationRecorder()
+        : previous_factory_(RenderProcessHostImpl::
+                                get_render_process_host_factory_for_testing()) {
+      RenderProcessHostImpl::set_render_process_host_factory_for_testing(this);
+      spare_observation_.Observe(&SpareRenderProcessHostManager::Get());
+    }
+    ~ScopedProcessAllocationRecorder() override {
+      RenderProcessHostImpl::set_render_process_host_factory_for_testing(
+          previous_factory_);
+    }
+
+    void CleanupSpares() {
+      ignoring_spare_cleanup_ = true;
+      SpareRenderProcessHostManager::Get().CleanupSparesForTesting();
+      ignoring_spare_cleanup_ = false;
+    }
+
+    RenderProcessHost* CreateRenderProcessHost(
+        BrowserContext* browser_context,
+        SiteInstance* site_instance) override {
+      if (site_instance) {
+        ++allocated_or_adopted_count_;
+      }
+      RenderProcessHostImpl::set_render_process_host_factory_for_testing(
+          previous_factory_);
+      RenderProcessHost* host =
+          site_instance
+              ? RenderProcessHostImpl::CreateRenderProcessHostForTesting(
+                    browser_context,
+                    static_cast<SiteInstanceImpl*>(site_instance))
+              : RenderProcessHostImpl::CreateSpareRenderProcessHost(
+                    browser_context, nullptr);
+      RenderProcessHostImpl::set_render_process_host_factory_for_testing(this);
+      return host;
+    }
+
+    void OnSpareRenderProcessHostRemoved(RenderProcessHost* host) override {
+      if (!ignoring_spare_cleanup_) {
+        ++allocated_or_adopted_count_;
+      }
+    }
+
+    size_t allocated_or_adopted_count() const {
+      return allocated_or_adopted_count_;
+    }
+
+   private:
+    raw_ptr<RenderProcessHostFactory> previous_factory_ = nullptr;
+    base::ScopedObservation<SpareRenderProcessHostManager,
+                            SpareRenderProcessHostManager::Observer>
+        spare_observation_{this};
+    bool ignoring_spare_cleanup_ = false;
+    size_t allocated_or_adopted_count_ = 0;
+  };
+  ScopedProcessAllocationRecorder allocation_recorder;
+  allocation_recorder.CleanupSpares();
+  ASSERT_TRUE(SpareRenderProcessHostManager::Get().GetSpareIds().empty());
+
+  const GURL data_worker_url(
+      "data:text/javascript,onconnect=e=>e.ports[0].postMessage('ready');");
+  auto options = blink::mojom::WorkerOptions::New();
+  options->name = "blob-null-precursor-worker";
+  auto policies = blink::mojom::PolicyContainerPolicies::New();
+  policies->referrer_policy = network::mojom::ReferrerPolicy::kDefault;
+  auto info = blink::mojom::SharedWorkerInfo::New(
+      data_worker_url, std::move(options),
+      std::vector<network::mojom::ContentSecurityPolicyPtr>(),
+      blink::mojom::FetchClientSettingsObject::New(
+          std::move(policies), GURL(),
+          blink::mojom::InsecureRequestsPolicy::kDoNotUpgrade),
+      /*outside_settings_reporter=*/mojo::NullRemote(),
+      blink::mojom::SharedWorkerSameSiteCookies::kNone,
+      /*extended_lifetime=*/false, network::PermissionsPolicyFeaturesBitset());
+
+  mojo::Remote<blink::mojom::SharedWorkerConnector> connector;
+  SharedWorkerConnectorImpl::Create(*blob_rfh,
+                                    connector.BindNewPipeAndPassReceiver());
+  TestSharedWorkerClient client;
+  blink::MessagePortDescriptorPair pipe;
+  connector->Connect(std::move(info), client.BindNewPipeAndPassRemote(),
+                     blink::mojom::SharedWorkerCreationContextType::kSecure,
+                     pipe.TakePort1(), mojo::NullRemote());
+  client.WaitUntilFinished();
+
+  EXPECT_TRUE(client.script_load_failed());
+  EXPECT_FALSE(client.created());
+  EXPECT_FALSE(client.connected());
+  EXPECT_TRUE(blob_rfh->IsRenderFrameLive());
+  EXPECT_EQ(allocation_recorder.allocated_or_adopted_count(), 0u);
+  for (RenderProcessHost::iterator it(RenderProcessHost::AllHostsIterator());
+       !it.IsAtEnd(); it.Advance()) {
+    EXPECT_FALSE(CanWorkerProcessHostOrigin(it.GetCurrentValue(), b_origin));
+  }
+
+  // 4. Positive control: a legitimate non-opaque cross-origin-isolated page on
+  // `b.test` creates a `data:` SharedWorker in a non-COI process locked to
+  // `b.test` (and exercises `allocation_recorder` to confirm it is active).
+  Shell* b_shell = CreateBrowser();
+  ASSERT_TRUE(NavigateToURL(
+      b_shell, ssl_server()->GetURL("b.test", "/cross-origin-isolated.html")));
+  RenderFrameHostImpl* b_rfh = static_cast<RenderFrameHostImpl*>(
+      b_shell->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(b_rfh->GetSiteInstance()->IsCrossOriginIsolated());
+
+  allocation_recorder.CleanupSpares();
+  ASSERT_TRUE(SpareRenderProcessHostManager::Get().GetSpareIds().empty());
+  const size_t count_before_control_worker =
+      allocation_recorder.allocated_or_adopted_count();
+
+  EXPECT_EQ("ready", EvalJs(b_rfh, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.controlWorker = new SharedWorker($1, 'b-control-data-worker');
+      window.controlWorker.onerror = () => reject(new Error('worker error'));
+      window.controlWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                             data_worker_url)));
+  SharedWorkerHost* b_host = GetSharedWorkerHostForOrigin(
+      data_worker_url, "b-control-data-worker", b_origin);
+  ASSERT_TRUE(b_host);
+  EXPECT_FALSE(b_host->site_instance()->IsCrossOriginIsolated());
+  EXPECT_NE(b_host->GetProcessHost(), b_rfh->GetProcess());
+  EXPECT_TRUE(CanWorkerProcessHostOrigin(b_host->GetProcessHost(), b_origin));
+  EXPECT_GT(allocation_recorder.allocated_or_adopted_count(),
+            count_before_control_worker);
 }
 
 // Create a SharedWorker from a COEP:credentialless document.
@@ -1945,12 +2589,15 @@ IN_PROC_BROWSER_TEST_F(
   GrantPermission(subframe_url, top_url,
                   blink::PermissionType::STORAGE_ACCESS_GRANT);
 
-  // Monitor the subresource requests made by the two workers.
+  // Monitor the subresource requests made by the workers.
   const GURL sandboxed_mod_url =
       ssl_server()->GetURL("a.test", "/workers/empty.js?saa-sandboxed");
   const GURL same_origin_mod_url =
       ssl_server()->GetURL("a.test", "/workers/empty.js?saa-allow-same-origin");
-  URLLoaderMonitor monitor({sandboxed_mod_url, same_origin_mod_url});
+  const GURL sw_sub_url =
+      ssl_server()->GetURL("a.test", "/workers/empty.js?sw-saa-sandboxed");
+  URLLoaderMonitor monitor(
+      {sandboxed_mod_url, same_origin_mod_url, sw_sub_url});
 
   // Activate Storage Access in the `a.test` iframe and start two
   // DedicatedWorkers: one with `CSP: sandbox allow-scripts` (opaque origin) and
@@ -1987,6 +2634,33 @@ IN_PROC_BROWSER_TEST_F(
             same_origin_req->storage_access_api_status);
   EXPECT_EQ(kSameSiteNoneCookie,
             GetReceivedCookie("/workers/empty.js?saa-allow-same-origin"));
+
+  // SharedWorker subresource requests also clear storage access status to
+  // `kNone`.
+  if (SupportsSharedWorker()) {
+    ASSERT_TRUE(EvalJs(subframe_rfh, JsReplace(R"(
+      (async () => {
+        const handle =
+            await document.requestStorageAccess({SharedWorker: true});
+        return await new Promise((resolve, reject) => {
+          const sw = handle.SharedWorker('/workers/csp_sandbox_worker.js');
+          sw.port.onmessage = e => resolve(e.data);
+          sw.onerror = () => reject('shared-worker-error');
+          sw.port.postMessage({fetchUrl: $1, checkBlobFetch: false});
+        });
+      })()
+    )",
+                                               sw_sub_url))
+                    .TakeValue()
+                    .is_dict());
+    std::optional<network::ResourceRequest> sw_req =
+        monitor.GetRequestInfo(sw_sub_url);
+    ASSERT_TRUE(sw_req.has_value());
+    EXPECT_EQ(sw_req->storage_access_api_status,
+              net::StorageAccessApiStatus::kNone);
+    EXPECT_EQ(GetReceivedCookie("/workers/empty.js?sw-saa-sandboxed"),
+              kNoCookie);
+  }
 }
 
 // Verify that CSP-sandboxed DedicatedWorkers use an opaque origin and
@@ -2061,6 +2735,63 @@ IN_PROC_BROWSER_TEST_F(WorkerTest,
   ASSERT_TRUE(nested);
   EXPECT_EQ(*nested->FindString("nestedOrigin"), "null");
   ExpectWebSocketHeaders(*nested, "null", std::nullopt);
+}
+
+IN_PROC_BROWSER_TEST_F(WorkerTest,
+                       CSPSandboxedSharedWorkerWebSocketAndSubresources) {
+  if (!SupportsSharedWorker()) {
+    GTEST_SKIP() << "SharedWorker not supported";
+  }
+  SetAllCookiesForHost("a.test");
+  const GURL page_url = ssl_server()->GetURL("a.test", "/workers/simple.html");
+  ASSERT_TRUE(NavigateToURL(shell(), page_url));
+  GrantPermission(page_url, page_url, blink::PermissionType::NOTIFICATIONS);
+  const GURL ws_url = net::test_server::ToWebSocketUrl(
+      ssl_server()->GetURL("a.test", "/echo-request-headers"));
+
+  // 1. HTTPS SharedWorker sandboxed without `allow-same-origin`.
+  base::DictValue sandboxed = RunCSPSandboxedWorkerProbe(
+      "shared", "/workers/csp_sandbox_worker.js", ws_url,
+      "/workers/empty.js?sw-sandboxed", /*expect_same_origin=*/false);
+  EXPECT_EQ(sandboxed.FindStr("workerOrigin"), "null");
+  EXPECT_EQ(sandboxed.FindStr("blobText"), "blob-ok");
+  EXPECT_EQ(sandboxed.FindStr("notificationPermission"), "denied");
+  ASSERT_TRUE(sandboxed.FindBool("receivedBroadcast").has_value());
+  EXPECT_FALSE(sandboxed.FindBool("receivedBroadcast").value());
+  ExpectWebSocketHeaders(sandboxed, "null", ExpectedCrossSiteCookies());
+  EXPECT_EQ(GetReceivedCookie("/workers/empty.js?sw-sandboxed"),
+            ExpectedCrossSiteCookies());
+
+  // 2. HTTPS SharedWorker sandboxed with `allow-same-origin`.
+  base::DictValue same_origin = RunCSPSandboxedWorkerProbe(
+      "shared", "/workers/csp_sandbox_worker.js?allow-same-origin", ws_url,
+      "/workers/empty.js?sw-allow-same-origin", /*expect_same_origin=*/true);
+  const std::string page_origin = url::Origin::Create(page_url).Serialize();
+  EXPECT_EQ(same_origin.FindStr("workerOrigin"), page_origin);
+  EXPECT_EQ(same_origin.FindStr("blobText"), "blob-ok");
+  EXPECT_EQ(same_origin.FindStr("notificationPermission"), "granted");
+  ASSERT_TRUE(same_origin.FindBool("receivedBroadcast").has_value());
+  EXPECT_TRUE(same_origin.FindBool("receivedBroadcast").value());
+  ExpectWebSocketHeaders(same_origin, page_origin, ExpectedFirstPartyCookies());
+  EXPECT_EQ(GetReceivedCookie("/workers/empty.js?sw-allow-same-origin"),
+            ExpectedFirstPartyCookies());
+
+  // Also verify HTTP SharedWorker WebSocket + Blob URL isolation.
+  const GURL http_ws_url = SetUpHTTPWorkerTestPage();
+  base::Value http_res = EvalJs(shell(), JsReplace(R"(
+    new Promise((resolve, reject) => {
+      const w = new SharedWorker('/workers/csp_sandbox_worker.js');
+      w.port.onmessage = e => resolve(e.data);
+      w.onerror = () => reject('http-shared-worker-error');
+      w.port.postMessage({wsUrl: $1});
+    })
+  )",
+                                                   http_ws_url))
+                             .TakeValue();
+  ASSERT_TRUE(http_res.is_dict());
+  EXPECT_EQ(http_res.GetDict().FindStr("workerOrigin"), "null");
+  EXPECT_EQ(http_res.GetDict().FindStr("blobText"), "blob-ok");
+  ExpectWebSocketHeaders(http_res.GetDict(), "null", std::nullopt);
 }
 
 // Test for the SharedWorker extendedLifetime option.
@@ -2276,6 +3007,13 @@ class CrossOriginWorkerScriptTest : public WorkerTest,
         FeatureEnabled());
   }
 
+  void SetUpOnMainThread() override {
+    ssl_server()->RegisterRequestHandler(base::BindRepeating(
+        &CrossOriginWorkerScriptTest::HandleRedirectTestRequest,
+        base::Unretained(this)));
+    WorkerTest::SetUpOnMainThread();
+  }
+
  protected:
   bool FeatureEnabled() { return GetParam(); }
 
@@ -2296,7 +3034,88 @@ class CrossOriginWorkerScriptTest : public WorkerTest,
                                      worker_url));
   }
 
+  EvalJsResult CreateModuleWorker(const GURL& worker_url) {
+    return EvalJs(shell(), JsReplace(R"(
+      new Promise(resolve => {
+        let worker;
+        try {
+          worker = new Worker($1, {type: 'module'});
+        } catch (e) {
+          resolve('exception: ' + e.name);
+          return;
+        }
+        worker.onmessage = () => resolve('message');
+        worker.onerror = () => resolve('error');
+      })
+    )",
+                                     worker_url));
+  }
+
+  EvalJsResult CreateSharedWorker(const GURL& worker_url,
+                                  const std::string& name) {
+    return EvalJs(shell(), JsReplace(R"(
+      new Promise(resolve => {
+        let worker;
+        try {
+          worker = new SharedWorker($1, $2);
+        } catch (e) {
+          resolve('exception: ' + e.name);
+          return;
+        }
+        worker.port.onmessage = () => resolve('message');
+        worker.onerror = () => resolve('error');
+      })
+    )",
+                                     worker_url, name));
+  }
+
  private:
+  std::unique_ptr<net::test_server::HttpResponse> HandleRedirectTestRequest(
+      const net::test_server::HttpRequest& request) {
+    if (request.relative_url == "/worker_redirect_test_sw.js") {
+      auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+      response->set_code(net::HTTP_OK);
+      response->set_content_type("text/javascript");
+      response->set_content(R"(
+        let handledFetchCount = 0;
+        self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));
+        self.addEventListener('activate',
+                              e => e.waitUntil(self.clients.claim()));
+        self.addEventListener('fetch', event => {
+          const url = new URL(event.request.url);
+          if (url.pathname === '/sw_redirect') {
+            event.respondWith(
+                Response.redirect(url.searchParams.get('to'), 302));
+            return;
+          }
+          if (event.request.destination === 'worker' ||
+              event.request.destination === 'sharedworker') {
+            handledFetchCount++;
+          }
+          if (url.pathname === '/sw_data_script.js') {
+            event.respondWith(
+                fetch("data:text/javascript,postMessage('from-data-script');"));
+            return;
+          }
+          event.respondWith(fetch(event.request));
+        });
+        self.addEventListener('message', event => {
+          event.source.postMessage(handledFetchCount);
+        });
+      )");
+      return response;
+    }
+    if (request.relative_url == "/shared_worker_ready.js") {
+      auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+      response->set_code(net::HTTP_OK);
+      response->set_content_type("text/javascript");
+      response->set_content(
+          "self.onconnect = e => e.ports[0].postMessage('ready');");
+      return response;
+    }
+    return nullptr;
+  }
+
   base::test::ScopedFeatureList feature_list_;
 };
 
@@ -2369,29 +3188,150 @@ IN_PROC_BROWSER_TEST_P(CrossOriginWorkerScriptTest, SameOriginScriptStillRuns) {
   EXPECT_FALSE(status->cors_error_status);
 }
 
-class XMLHttpRequestLoadIgnoreLimitsTest
-    : public WorkerTest,
-      public testing::WithParamInterface<bool> {
- public:
-  XMLHttpRequestLoadIgnoreLimitsTest() {
-    feature_list_.InitWithFeatureState(
-        blink::features::kRequiresLoadIgnoreLimitsForDomWindowsOnly,
-        GetParam());
+IN_PROC_BROWSER_TEST_P(CrossOriginWorkerScriptTest,
+                       SameSiteCrossOriginRedirectRejectedBeforeFollowing) {
+  const GURL sub_page_url = ssl_server()->GetURL("sub.a.test", "/title1.html");
+  const GURL page_url = ssl_server()->GetURL("a.test", "/title1.html");
+  const GURL sub_classic_target =
+      ssl_server()->GetURL("sub.a.test", "/workers/post_ready.js");
+  const GURL sub_data_target =
+      ssl_server()->GetURL("sub.a.test", "/sw_data_script.js");
+  const GURL sub_shared_target =
+      ssl_server()->GetURL("sub.a.test", "/shared_worker_ready.js");
+  const GURL same_origin_worker_target =
+      ssl_server()->GetURL("a.test", "/workers/post_ready.js");
+  const GURL same_origin_shared_target =
+      ssl_server()->GetURL("a.test", "/shared_worker_ready.js");
+
+  ASSERT_EQ(net::SchemefulSite(page_url), net::SchemefulSite(sub_page_url));
+  ASSERT_FALSE(url::Origin::Create(page_url).IsSameOriginWith(sub_page_url));
+
+  // Activate a Service Worker on `sub.a.test` (same-site, cross-origin with
+  // `a.test`) that counts worker fetch events and responds to
+  // `/sw_data_script.js` with a `data:` script response.
+  ASSERT_TRUE(NavigateToURL(shell(), sub_page_url));
+  ASSERT_TRUE(ExecJs(shell(), R"(
+    (async () => {
+      await navigator.serviceWorker.register('/worker_redirect_test_sw.js',
+                                             {scope: '/'});
+      await navigator.serviceWorker.ready;
+      if (!navigator.serviceWorker.controller) {
+        await new Promise(resolve => {
+          navigator.serviceWorker.addEventListener('controllerchange', resolve,
+                                                   {once: true});
+        });
+      }
+    })()
+  )"));
+
+  // Navigate to `a.test` (initially without a Service Worker on `a.test` so
+  // HTTP 302 redirects go through `CorsURLLoader` -> `WorkerScriptLoader`).
+  ASSERT_TRUE(NavigateToURL(shell(), page_url));
+
+  URLLoaderMonitor monitor;
+
+  // Same-site, cross-origin HTTP 302 redirects must fail in
+  // `WorkerScriptLoader::OnReceiveRedirect` without starting a second loader
+  // for `sub.a.test`.
+  const GURL classic_cross_origin_redirect = ssl_server()->GetURL(
+      "a.test", "/server-redirect?" + sub_classic_target.spec());
+  EXPECT_EQ("error", CreateWorker(classic_cross_origin_redirect));
+  EXPECT_TRUE(monitor.GetRequestInfo(classic_cross_origin_redirect));
+  EXPECT_FALSE(monitor.GetRequestInfo(sub_classic_target));
+
+  const GURL module_cross_origin_redirect = ssl_server()->GetURL(
+      "a.test", "/server-redirect?" + sub_data_target.spec());
+  EXPECT_EQ("error", CreateModuleWorker(module_cross_origin_redirect));
+  EXPECT_TRUE(monitor.GetRequestInfo(module_cross_origin_redirect));
+  EXPECT_FALSE(monitor.GetRequestInfo(sub_data_target));
+
+  if (SupportsSharedWorker()) {
+    const GURL shared_cross_origin_redirect = ssl_server()->GetURL(
+        "a.test", "/server-redirect?" + sub_shared_target.spec());
+    EXPECT_EQ("error", CreateSharedWorker(shared_cross_origin_redirect,
+                                          "http_cross_origin_redirect"));
+    EXPECT_TRUE(monitor.GetRequestInfo(shared_cross_origin_redirect));
+    EXPECT_FALSE(monitor.GetRequestInfo(sub_shared_target));
   }
 
-  bool IsRequiresLoadIgnoreLimitsForDomWindowsOnlyEnabled() const {
-    return GetParam();
+  // Positive non-regression check: same-origin HTTP 302 redirects still
+  // succeed for dedicated (classic & module) and shared workers.
+  const GURL same_origin_redirect = ssl_server()->GetURL(
+      "a.test", "/server-redirect?" + same_origin_worker_target.spec());
+  EXPECT_EQ("message", CreateWorker(same_origin_redirect));
+  EXPECT_EQ("message", CreateModuleWorker(same_origin_redirect));
+  if (SupportsSharedWorker()) {
+    const GURL same_origin_shared_redirect = ssl_server()->GetURL(
+        "a.test", "/server-redirect?" + same_origin_shared_target.spec());
+    EXPECT_EQ("message", CreateSharedWorker(same_origin_shared_redirect,
+                                            "http_same_origin_redirect"));
   }
 
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
+  // Activate a Service Worker on `a.test` to test synthetic
+  // `Response.redirect()` handling in `WorkerScriptLoader`.
+  ASSERT_TRUE(ExecJs(shell(), R"(
+    (async () => {
+      await navigator.serviceWorker.register('/worker_redirect_test_sw.js',
+                                             {scope: '/'});
+      await navigator.serviceWorker.ready;
+      if (!navigator.serviceWorker.controller) {
+        await new Promise(resolve => {
+          navigator.serviceWorker.addEventListener('controllerchange', resolve,
+                                                   {once: true});
+        });
+      }
+    })()
+  )"));
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         XMLHttpRequestLoadIgnoreLimitsTest,
-                         testing::Bool());
+  const GURL sw_cross_origin_redirect = ssl_server()->GetURL(
+      "a.test",
+      "/sw_redirect?to=" + base::EscapeQueryParamValue(sub_data_target.spec(),
+                                                       /*use_plus=*/false));
+  EXPECT_EQ("error", CreateModuleWorker(sw_cross_origin_redirect));
+  EXPECT_FALSE(monitor.GetRequestInfo(sub_data_target));
 
-IN_PROC_BROWSER_TEST_P(XMLHttpRequestLoadIgnoreLimitsTest, WorkerContext) {
+  if (SupportsSharedWorker()) {
+    const GURL sw_shared_cross_origin_redirect = ssl_server()->GetURL(
+        "a.test",
+        "/sw_redirect?to=" + base::EscapeQueryParamValue(
+                                 sub_shared_target.spec(), /*use_plus=*/false));
+    EXPECT_EQ("error", CreateSharedWorker(sw_shared_cross_origin_redirect,
+                                          "sw_cross_origin_redirect"));
+    EXPECT_FALSE(monitor.GetRequestInfo(sub_shared_target));
+  }
+
+  // Non-network scheme redirect target (`chrome-extension://`) via synthetic
+  // Service Worker `Response.redirect()` is also rejected.
+  const GURL sw_extension_redirect = ssl_server()->GetURL(
+      "a.test",
+      "/sw_redirect?to=" +
+          base::EscapeQueryParamValue(
+              "chrome-extension://abcdefghijklmnopabcdefghijklmnop/worker.js",
+              /*use_plus=*/false));
+  EXPECT_EQ("error", CreateWorker(sw_extension_redirect));
+
+  const GURL sw_same_origin_redirect = ssl_server()->GetURL(
+      "a.test", "/sw_redirect?to=" +
+                    base::EscapeQueryParamValue(
+                        same_origin_worker_target.spec(), /*use_plus=*/false));
+  EXPECT_EQ("message", CreateWorker(sw_same_origin_redirect));
+
+  // Verify `sub.a.test`'s Service Worker received zero worker fetch events
+  // across all cross-origin redirect attempts.
+  ASSERT_TRUE(NavigateToURL(shell(), sub_page_url));
+  EXPECT_EQ(0, EvalJs(shell(), R"(
+    (async () => {
+      const reg = await navigator.serviceWorker.ready;
+      return await new Promise(resolve => {
+        navigator.serviceWorker.addEventListener(
+            'message', e => resolve(e.data), {once: true});
+        reg.active.postMessage('count');
+      });
+    })()
+  )"));
+}
+
+IN_PROC_BROWSER_TEST_F(WorkerTest, WorkerLoadIgnoreLimits) {
   ASSERT_TRUE(embedded_test_server()->Start());
   ASSERT_TRUE(NavigateToURL(
       shell(), embedded_test_server()->GetURL("/workers/simple.html")));
@@ -2422,11 +3362,10 @@ IN_PROC_BROWSER_TEST_P(XMLHttpRequestLoadIgnoreLimitsTest, WorkerContext) {
   std::optional<network::ResourceRequest> worker_async_request =
       monitor.GetRequestInfo(worker_async_url);
   ASSERT_TRUE(worker_async_request.has_value());
-  EXPECT_FALSE(
-      (bool)(worker_async_request->load_flags & net::LOAD_IGNORE_LIMITS));
+  EXPECT_FALSE((bool)worker_async_request->load_flags &
+               net::LOAD_IGNORE_LIMITS);
 
-  // Sync XHR in a Worker context should set LOAD_IGNORE_LIMITS,
-  // only if kRequiresLoadIgnoreLimitsForDomWindowsOnly is disabled.
+  // Sync XHR in a Worker context should also not set LOAD_IGNORE_LIMITS.
   EXPECT_EQ("Echo", EvalJs(shell(), JsReplace(R"(
     new Promise((resolve, reject) => {
       const blob = new Blob([`
@@ -2446,8 +3385,7 @@ IN_PROC_BROWSER_TEST_P(XMLHttpRequestLoadIgnoreLimitsTest, WorkerContext) {
   std::optional<network::ResourceRequest> worker_sync_request =
       monitor.GetRequestInfo(worker_sync_url);
   ASSERT_TRUE(worker_sync_request.has_value());
-  EXPECT_EQ(!IsRequiresLoadIgnoreLimitsForDomWindowsOnlyEnabled(),
-            (bool)(worker_sync_request->load_flags & net::LOAD_IGNORE_LIMITS));
+  EXPECT_FALSE((bool)worker_sync_request->load_flags & net::LOAD_IGNORE_LIMITS);
 }
 
 // Regression test for https://crbug.com/571966729.
@@ -2593,7 +3531,8 @@ class TestDedicatedWorkerHostFactoryClient
       mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker>
           browser_interface_broker,
       mojo::PendingRemote<blink::mojom::DedicatedWorkerHost> host,
-      const url::Origin& origin) override {
+      const url::Origin& origin,
+      const blink::DevToolsWorkerToken& devtools_worker_token) override {
     browser_interface_broker_.Bind(std::move(browser_interface_broker));
     remote_host_.Bind(std::move(host));
   }
@@ -2655,7 +3594,8 @@ void StartDedicatedWorkerScriptLoadForFrame(
   factory_out->CreateWorkerHostAndStartScriptLoad(
       blink::DedicatedWorkerToken(), script_url,
       network::mojom::CredentialsMode::kSameOrigin, std::move(fetch_settings),
-      mojo::NullRemote(), client_out.BindNewPipeAndPassRemote());
+      mojo::NullRemote(), client_out.BindNewPipeAndPassRemote(),
+      /*allow_parameter=*/{});
   client_out.WaitUntilFinished();
 }
 
@@ -2891,6 +3831,737 @@ IN_PROC_BROWSER_TEST_F(
       w.onerror = () => reject(new Error('data worker failed'));
     })
   )"));
+}
+
+namespace {
+
+void WriteRedirectResponse(network::mojom::URLLoaderClient* client,
+                           const GURL& new_url) {
+  net::RedirectInfo redirect_info;
+  redirect_info.status_code = net::HTTP_TEMPORARY_REDIRECT;
+  redirect_info.new_method = "GET";
+  redirect_info.new_url = new_url;
+
+  auto response = network::mojom::URLResponseHead::New();
+  std::string raw_headers = net::HttpUtil::AssembleRawHeaders(base::StrCat(
+      {"HTTP/1.1 307 Internal Redirect\nLocation: ", new_url.spec(), "\n\n"}));
+  response->headers =
+      base::MakeRefCounted<net::HttpResponseHeaders>(raw_headers);
+  response->parsed_headers = network::mojom::ParsedHeaders::New();
+  client->OnReceiveRedirect(redirect_info, std::move(response));
+}
+
+class RedirectingWorkerScriptThrottle : public blink::URLLoaderThrottle {
+ public:
+  RedirectingWorkerScriptThrottle(const GURL& match_url, const GURL& target_url)
+      : match_url_(match_url), target_url_(target_url) {}
+  ~RedirectingWorkerScriptThrottle() override = default;
+
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    if (request->url == match_url_) {
+      request->url = target_url_;
+    }
+  }
+
+ private:
+  const GURL match_url_;
+  const GURL target_url_;
+};
+
+class WorkerThrottleTestContentBrowserClient
+    : public ContentBrowserTestContentBrowserClient {
+ public:
+  WorkerThrottleTestContentBrowserClient(const GURL& match_url,
+                                         const GURL& target_url)
+      : match_url_(match_url), target_url_(target_url) {}
+  ~WorkerThrottleTestContentBrowserClient() override = default;
+
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
+  CreateURLLoaderThrottles(
+      const network::ResourceRequest& request,
+      BrowserContext* browser_context,
+      const base::RepeatingCallback<WebContents*()>& wc_getter,
+      NavigationUIData* navigation_ui_data,
+      FrameTreeNodeId frame_tree_node_id,
+      std::optional<int64_t> navigation_id) override {
+    auto throttles =
+        ContentBrowserTestContentBrowserClient::CreateURLLoaderThrottles(
+            request, browser_context, wc_getter, navigation_ui_data,
+            frame_tree_node_id, navigation_id);
+    if (request.destination == network::mojom::RequestDestination::kWorker ||
+        request.destination ==
+            network::mojom::RequestDestination::kSharedWorker) {
+      throttles.push_back(std::make_unique<RedirectingWorkerScriptThrottle>(
+          match_url_, target_url_));
+    }
+    return throttles;
+  }
+
+ private:
+  const GURL match_url_;
+  const GURL target_url_;
+};
+
+}  // namespace
+
+// Verifies that worker main-script requests starting from local schemes
+// (`about:`, `filesystem:`, `data:`) reject redirects (both from URL loaders
+// and from `URLLoaderThrottle::WillStartRequest`) without requesting the
+// redirect target or masking a non-committable URL, sanitize unexpected
+// service worker metadata on local-scheme responses, and preserve legitimate
+// same-origin HTTPS redirects and unredirected local-scheme workers.
+IN_PROC_BROWSER_TEST_F(WorkerTest,
+                       WorkerMainScriptRejectsRedirectsFromLocalSchemes) {
+  const GURL main_url = ssl_server()->GetURL("a.test", "/title1.html");
+  const GURL plain_https_worker_url =
+      ssl_server()->GetURL("a.test", "/workers/plain_worker.js");
+  const GURL redirected_https_worker_url = ssl_server()->GetURL(
+      "a.test", "/server-redirect?" + plain_https_worker_url.spec());
+  const GURL non_committable_target("noncommittable-scheme:worker.js");
+  const GURL non_committable_sw_url("file:///non_committable_path");
+  const GURL about_blank_url(url::kAboutBlankURL);
+  const GURL filesystem_worker_url(
+      base::StrCat({"filesystem:", main_url.DeprecatedGetOriginAsURL().spec(),
+                    "temporary/worker.js"}));
+  const GURL throttle_redirected_data_url(
+      "data:text/javascript,postMessage('redirected-data');");
+
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+  RenderFrameHostImpl* main_rfh = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(main_rfh);
+  ASSERT_TRUE(IsSafeRedirectTarget(about_blank_url, non_committable_target));
+  ASSERT_TRUE(
+      IsSafeRedirectTarget(filesystem_worker_url, non_committable_target));
+  ASSERT_FALSE(
+      IsSafeRedirectTarget(non_committable_target, non_committable_sw_url));
+  ASSERT_FALSE(ChildProcessSecurityPolicyImpl::GetInstance()->CanCommitURL(
+      main_rfh->GetProcess()->GetDeprecatedID(), non_committable_target));
+  ASSERT_FALSE(ChildProcessSecurityPolicyImpl::GetInstance()->CanCommitURL(
+      main_rfh->GetProcess()->GetDeprecatedID(), non_committable_sw_url));
+
+  WorkerFinalResponseURLObserver observer(shell()
+                                              ->web_contents()
+                                              ->GetBrowserContext()
+                                              ->GetDefaultStoragePartition());
+
+  // 1. DedicatedWorker `about:blank` main-script load redirected by a loader
+  // must fail without following the redirect or delivering response bytes.
+  {
+    std::atomic<bool> initial_request_intercepted{false};
+    std::atomic<bool> redirect_target_requested{false};
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url == about_blank_url) {
+            initial_request_intercepted.store(true);
+            WriteRedirectResponse(params->client.get(), non_committable_target);
+            return true;
+          }
+          if (params->url_request.url == non_committable_target) {
+            redirect_target_requested.store(true);
+            URLLoaderInterceptor::WriteResponse(
+                "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+                "self.postMessage('unexpected-body');", params->client.get(),
+                /*ssl_info=*/std::nullopt, non_committable_target);
+            return true;
+          }
+          return false;
+        }));
+
+    mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> factory;
+    TestDedicatedWorkerHostFactoryClient client;
+    StartDedicatedWorkerScriptLoadForFrame(main_rfh, about_blank_url, factory,
+                                           client);
+    EXPECT_TRUE(initial_request_intercepted.load());
+    EXPECT_TRUE(client.script_load_start_failed());
+    EXPECT_FALSE(client.script_load_started());
+    EXPECT_FALSE(client.main_script_load_params());
+    EXPECT_FALSE(redirect_target_requested.load());
+    EXPECT_TRUE(observer.final_response_urls().empty());
+  }
+
+  // 2. SharedWorker same-origin `filesystem:` main-script load redirected by a
+  // loader must also fail without requesting the redirect target or adopting a
+  // final response URL.
+  if (SupportsSharedWorker()) {
+    std::atomic<bool> initial_request_intercepted{false};
+    std::atomic<bool> redirect_target_requested{false};
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url == filesystem_worker_url) {
+            initial_request_intercepted.store(true);
+            WriteRedirectResponse(params->client.get(), non_committable_target);
+            return true;
+          }
+          if (params->url_request.url == non_committable_target) {
+            redirect_target_requested.store(true);
+            URLLoaderInterceptor::WriteResponse(
+                "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+                "onconnect = e => e.ports[0].postMessage('unexpected-body');",
+                params->client.get(), /*ssl_info=*/std::nullopt,
+                non_committable_target);
+            return true;
+          }
+          return false;
+        }));
+
+    EXPECT_EQ("error", EvalJs(main_rfh, JsReplace(R"(
+      new Promise(resolve => {
+        const worker = new SharedWorker($1);
+        worker.onerror = () => resolve('error');
+        worker.port.onmessage = e => resolve(e.data);
+      })
+    )",
+                                                  filesystem_worker_url)));
+    EXPECT_TRUE(initial_request_intercepted.load());
+    EXPECT_FALSE(redirect_target_requested.load());
+    EXPECT_TRUE(observer.final_response_urls().empty());
+    EXPECT_FALSE(GetSharedWorkerHost(filesystem_worker_url));
+  }
+
+  // 3. Worker `data:` main-script loads redirected via
+  // `URLLoaderThrottle::WillStartRequest` (before `WorkerScriptLoader` is
+  // created) must fail cleanly without crashing or following the redirect.
+  {
+    std::atomic<bool> redirect_target_requested{false};
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url == non_committable_target) {
+            redirect_target_requested.store(true);
+            URLLoaderInterceptor::WriteResponse(
+                "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+                "self.postMessage('unexpected-body');", params->client.get(),
+                /*ssl_info=*/std::nullopt, non_committable_target);
+            return true;
+          }
+          return false;
+        }));
+
+    WorkerThrottleTestContentBrowserClient throttle_browser_client(
+        throttle_redirected_data_url, non_committable_target);
+    mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> factory;
+    TestDedicatedWorkerHostFactoryClient client;
+    StartDedicatedWorkerScriptLoadForFrame(
+        main_rfh, throttle_redirected_data_url, factory, client);
+    EXPECT_TRUE(client.script_load_start_failed());
+    EXPECT_FALSE(client.script_load_started());
+    EXPECT_FALSE(client.main_script_load_params());
+    EXPECT_FALSE(redirect_target_requested.load());
+    EXPECT_TRUE(observer.final_response_urls().empty());
+
+    if (SupportsSharedWorker()) {
+      EXPECT_EQ("error",
+                EvalJs(main_rfh, JsReplace(R"(
+        new Promise(resolve => {
+          const worker = new SharedWorker($1);
+          worker.onerror = () => resolve('error');
+          worker.port.onmessage = e => resolve(e.data);
+        })
+      )",
+                                           throttle_redirected_data_url)));
+      EXPECT_FALSE(redirect_target_requested.load());
+      EXPECT_TRUE(observer.final_response_urls().empty());
+    }
+  }
+
+  // 3b. Non-local, non-HTTP(S) main-script load redirected via
+  // `URLLoaderThrottle::WillStartRequest` to an unsafe target (`file:`) must
+  // also be rejected by `!IsSafeRedirectTarget(...)` in `WorkerScriptFetcher`.
+  {
+    std::atomic<bool> unsafe_target_requested{false};
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url == non_committable_sw_url) {
+            unsafe_target_requested.store(true);
+            URLLoaderInterceptor::WriteResponse(
+                "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+                "self.postMessage('unexpected-body');", params->client.get(),
+                /*ssl_info=*/std::nullopt, non_committable_sw_url);
+            return true;
+          }
+          return false;
+        }));
+
+    WorkerThrottleTestContentBrowserClient throttle_browser_client(
+        non_committable_target, non_committable_sw_url);
+    mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> factory;
+    TestDedicatedWorkerHostFactoryClient client;
+    StartDedicatedWorkerScriptLoadForFrame(main_rfh, non_committable_target,
+                                           factory, client);
+    EXPECT_TRUE(client.script_load_start_failed());
+    EXPECT_FALSE(client.script_load_started());
+    EXPECT_FALSE(client.main_script_load_params());
+    EXPECT_FALSE(unsafe_target_requested.load());
+    EXPECT_TRUE(observer.final_response_urls().empty());
+  }
+
+  // 4. Local-scheme response sanitization: an unredirected `about:blank`
+  // response carrying unexpected `url_list_via_service_worker` metadata must
+  // have its service worker metadata stripped before reaching the renderer.
+  {
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url != about_blank_url) {
+            return false;
+          }
+          WriteWorkerScriptResponseWithServiceWorkerUrlList(
+              params->client.get(), {non_committable_sw_url});
+          return true;
+        }));
+
+    mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> factory;
+    TestDedicatedWorkerHostFactoryClient client;
+    StartDedicatedWorkerScriptLoadForFrame(main_rfh, about_blank_url, factory,
+                                           client);
+    EXPECT_TRUE(client.script_load_started());
+    EXPECT_FALSE(client.script_load_start_failed());
+    ASSERT_TRUE(client.main_script_load_params());
+    EXPECT_FALSE(client.main_script_load_params()
+                     ->response_head->was_fetched_via_service_worker);
+    EXPECT_TRUE(client.main_script_load_params()
+                    ->response_head->url_list_via_service_worker.empty());
+    ASSERT_EQ(1u, observer.final_response_urls().size());
+    EXPECT_EQ(about_blank_url, observer.final_response_urls().back());
+  }
+
+  // 5. Positive controls: legitimate same-origin HTTPS worker redirects and
+  // unredirected `blob:` and `data:` workers continue to succeed.
+  {
+    URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+        [&](URLLoaderInterceptor::RequestParams* params) {
+          if (params->url_request.url != plain_https_worker_url) {
+            return false;
+          }
+          URLLoaderInterceptor::WriteResponse(
+              "HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n",
+              "self.postMessage('https-redirect-ok');", params->client.get(),
+              /*ssl_info=*/std::nullopt, plain_https_worker_url);
+          return true;
+        }));
+
+    EXPECT_EQ("https-redirect-ok",
+              EvalJs(main_rfh, JsReplace(R"(
+      new Promise((resolve, reject) => {
+        const worker = new Worker($1);
+        worker.onmessage = e => resolve(e.data);
+        worker.onerror = () => reject(new Error('https worker failed'));
+      })
+    )",
+                                         redirected_https_worker_url)));
+    EXPECT_EQ(plain_https_worker_url, observer.final_response_urls().back());
+  }
+
+  EXPECT_EQ("blob-ok", EvalJs(main_rfh, R"(
+    new Promise((resolve, reject) => {
+      const blob = new Blob(["postMessage('blob-ok');"],
+                            {type: 'text/javascript'});
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = () => reject(new Error('blob worker failed'));
+    })
+  )"));
+  EXPECT_TRUE(observer.final_response_urls().back().SchemeIsBlob());
+
+  EXPECT_EQ("data-ok", EvalJs(main_rfh, R"(
+    new Promise((resolve, reject) => {
+      const worker = new Worker("data:text/javascript,postMessage('data-ok');");
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = () => reject(new Error('data worker failed'));
+    })
+  )"));
+  EXPECT_TRUE(observer.final_response_urls().back().SchemeIs(url::kDataScheme));
+}
+
+class PartialSiteIsolationSharedWorkerBrowserTest : public WorkerTest {
+ public:
+  PartialSiteIsolationSharedWorkerBrowserTest() {
+    partial_site_isolation_feature_list_.InitWithFeatures(
+        /*enabled_features=*/{features::kDefaultSiteInstanceGroups,
+                              features::
+                                  kSiteIsolationForCrossOriginOpenerPolicy},
+        /*disabled_features=*/{features::kOriginKeyedProcessesByDefault,
+                               features::kStrictOriginIsolation});
+  }
+
+ protected:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    WorkerTest::SetUpCommandLine(command_line);
+    command_line->RemoveSwitch(switches::kSitePerProcess);
+  }
+
+  void SetUpOnMainThread() override {
+    SiteIsolationPolicy::DisableFlagCachingForTesting();
+    test_browser_client_ =
+        std::make_unique<PartialSiteIsolationContentBrowserClient>();
+    ssl_server()->RegisterRequestHandler(base::BindRepeating(
+        &PartialSiteIsolationSharedWorkerBrowserTest::HandleSameOriginModule,
+        base::Unretained(this)));
+    WorkerTest::SetUpOnMainThread();
+  }
+
+  void TearDownOnMainThread() override {
+    RenderProcessHost::SetMaxRendererProcessCount(0);
+    WorkerTest::TearDownOnMainThread();
+    test_browser_client_.reset();
+  }
+
+ private:
+  class PartialSiteIsolationContentBrowserClient
+      : public ContentBrowserTestContentBrowserClient {
+   public:
+    bool ShouldDisableSiteIsolation(
+        SiteIsolationMode site_isolation_mode) override {
+      return site_isolation_mode == SiteIsolationMode::kStrictSiteIsolation;
+    }
+
+    bool ShouldEnableStrictSiteIsolation() override { return false; }
+  };
+
+  std::unique_ptr<net::test_server::HttpResponse> HandleSameOriginModule(
+      const net::test_server::HttpRequest& request) {
+    if (request.relative_url != "/corp_same_origin_module.js") {
+      return nullptr;
+    }
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("text/javascript");
+    response->AddCustomHeader("Cross-Origin-Resource-Policy", "same-origin");
+    auto cookie_it = request.headers.find("Cookie");
+    const std::string cookie_value =
+        cookie_it != request.headers.end() ? cookie_it->second : kNoCookie;
+    response->set_content(
+        base::StrCat({"export const receivedCookie = '", cookie_value, "';"}));
+    return response;
+  }
+
+  std::unique_ptr<PartialSiteIsolationContentBrowserClient>
+      test_browser_client_;
+  base::test::ScopedFeatureList partial_site_isolation_feature_list_;
+};
+
+// Verifies that under partial Site Isolation at the renderer process limit,
+// SharedWorkers (data:, blob:, and HTTPS) created by a cross-origin-isolated
+// page of a process-isolated site/origin remain locked to the creator's
+// site/origin rather than being pooled into an unlocked renderer process, while
+// non-isolated sites continue to share unlocked processes normally.
+IN_PROC_BROWSER_TEST_F(
+    PartialSiteIsolationSharedWorkerBrowserTest,
+    CrossOriginIsolatedCreatorSharedWorkerPreservesSiteIsolation) {
+  if (!SupportsSharedWorker()) {
+    return;
+  }
+
+  ASSERT_FALSE(SiteIsolationPolicy::UseDedicatedProcessesForAllSites());
+  ASSERT_TRUE(SiteIsolationPolicy::AreDynamicIsolatedOriginsEnabled());
+  ASSERT_TRUE(SiteIsolationPolicy::IsSiteIsolationForCOOPEnabled());
+
+  RenderProcessHost::SetMaxRendererProcessCount(1);
+
+  // 1. Load a non-isolated site (`b.test`) so that an unlocked renderer process
+  // exists and the renderer process limit is reached.
+  Shell* non_isolated_shell = CreateBrowser();
+  ASSERT_TRUE(NavigateToURL(non_isolated_shell,
+                            ssl_server()->GetURL("b.test", "/title1.html")));
+  RenderFrameHostImpl* non_isolated_rfh = static_cast<RenderFrameHostImpl*>(
+      non_isolated_shell->web_contents()->GetPrimaryMainFrame());
+  RenderProcessHost* unlocked_rph = non_isolated_rfh->GetProcess();
+  ASSERT_TRUE(unlocked_rph->GetProcessLock().AllowsAnySite());
+  ASSERT_TRUE(RenderProcessHost::IsProcessLimitReached());
+
+  // 2. Configure SameSite=None and SameSite=Strict cookies on `a.test` and load
+  // a cross-origin-isolated (`COOP: same-origin` + `COEP: require-corp`) page
+  // on `a.test` without user activation.
+  ASSERT_TRUE(SetCookie(
+      shell()->web_contents()->GetBrowserContext(),
+      ssl_server()->GetURL("a.test", "/"),
+      base::StrCat({kSameSiteNoneCookie, "; SameSite=None; Secure"})));
+  ASSERT_TRUE(SetCookie(
+      shell()->web_contents()->GetBrowserContext(),
+      ssl_server()->GetURL("a.test", "/"),
+      base::StrCat({kSameSiteStrictCookie, "; SameSite=Strict; Secure"})));
+
+  const GURL a_module_url =
+      ssl_server()->GetURL("a.test", "/corp_same_origin_module.js");
+  const GURL a_data_worker_url(base::StrCat(
+      {"data:text/javascript,",
+       base::EscapeQueryParamValue(
+           JsReplace("import {receivedCookie} from $1;"
+                     "onconnect = e => e.ports[0].postMessage(receivedCookie);",
+                     a_module_url),
+           /*use_plus=*/false)}));
+
+  // Cross-site control: `b.test`'s data: module SharedWorker cannot import
+  // `a.test`'s `Cross-Origin-Resource-Policy: same-origin` module. Run before
+  // creating `coi_shell` so `non_isolated_shell` stays frontmost/unoccluded.
+  EXPECT_EQ("worker-error",
+            EvalJs(non_isolated_rfh, JsReplace(R"(
+    new Promise(resolve => {
+      window.crossWorker =
+          new SharedWorker($1, {type: 'module', name: 'b-cross-worker'});
+      window.crossWorker.onerror = () => resolve('worker-error');
+      window.crossWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                               a_data_worker_url)));
+
+  Shell* coi_shell = CreateBrowser();
+  const GURL coi_url =
+      ssl_server()->GetURL("a.test", "/cross-origin-isolated.html");
+  const url::Origin a_origin = url::Origin::Create(coi_url);
+  ASSERT_TRUE(NavigateToURL(coi_shell, coi_url));
+  RenderFrameHostImpl* coi_rfh = static_cast<RenderFrameHostImpl*>(
+      coi_shell->web_contents()->GetPrimaryMainFrame());
+  RenderProcessHost* coi_rph = coi_rfh->GetProcess();
+  ASSERT_NE(coi_rph, unlocked_rph);
+  ASSERT_TRUE(coi_rph->GetProcessLock().IsLockedToSite());
+  ASSERT_TRUE(
+      coi_rph->GetProcessLock().GetWebExposedIsolationInfo().is_isolated());
+
+  // 3. Create a data: module SharedWorker from `a.test` that statically imports
+  // a CORP: same-origin module from `a.test`. Because data: workers derive a
+  // cross-site opaque StorageKey, the static import must succeed using outside
+  // settings with the SameSite=None cookie (and without SameSite=Strict), and
+  // the worker must run in a non-COI process locked to `a.test` rather than
+  // `unlocked_rph`.
+  EXPECT_EQ(kSameSiteNoneCookie, EvalJs(coi_rfh, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.dataWorker = new SharedWorker($1, {
+        type: 'module',
+        name: 'coi-data-worker'
+      });
+      window.dataWorker.onerror = () => reject(new Error('worker error'));
+      window.dataWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                                           a_data_worker_url)));
+
+  SharedWorkerHost* a_data_host = GetSharedWorkerHostForOrigin(
+      a_data_worker_url, "coi-data-worker", a_origin);
+  ASSERT_TRUE(a_data_host);
+  RenderProcessHost* a_data_worker_rph = a_data_host->GetProcessHost();
+  EXPECT_NE(a_data_worker_rph, unlocked_rph);
+  EXPECT_NE(a_data_worker_rph, coi_rph);
+  EXPECT_TRUE(a_data_worker_rph->GetProcessLock().IsLockedToSite());
+  EXPECT_FALSE(a_data_worker_rph->GetProcessLock()
+                   .GetWebExposedIsolationInfo()
+                   .is_isolated());
+  EXPECT_EQ(GURL("https://a.test/"),
+            a_data_worker_rph->GetProcessLock().GetProcessLockURL());
+
+  // 4. A same-origin HTTPS SharedWorker created from `a.test` before user
+  // activation must likewise preserve COOP-requested site isolation in its new
+  // BrowsingInstance rather than pooling into `unlocked_rph`.
+  const GURL a_https_worker_url = ssl_server()->GetURL(
+      "a.test", "/workers/messageport_worker_coep_require_corp.js");
+  EXPECT_EQ("Worker connected.", EvalJs(coi_rfh, R"(
+    new Promise(resolve => {
+      window.httpsWorker =
+          new SharedWorker('/workers/messageport_worker_coep_require_corp.js');
+      window.httpsWorker.onerror = () => resolve('Worker blocked.');
+      window.httpsWorker.port.onmessage = e => resolve(e.data);
+    })
+  )"));
+  SharedWorkerHost* a_https_host = GetSharedWorkerHost(a_https_worker_url);
+  ASSERT_TRUE(a_https_host);
+  RenderProcessHost* a_https_worker_rph = a_https_host->GetProcessHost();
+  EXPECT_NE(a_https_worker_rph, unlocked_rph);
+  EXPECT_TRUE(a_https_worker_rph->GetProcessLock().IsLockedToSite());
+  EXPECT_EQ(GURL("https://a.test/"),
+            a_https_worker_rph->GetProcessLock().GetProcessLockURL());
+
+  // 5. Explicitly isolated origins (e.g. post-activation dynamic isolated
+  // origins or `--isolate-origins`) with cross-origin isolation also isolate
+  // data: SharedWorkers to their isolated origin/site.
+  const GURL isolated_b_coi_url =
+      ssl_server()->GetURL("isolated.b.test", "/cross-origin-isolated.html");
+  const url::Origin isolated_b_origin = url::Origin::Create(isolated_b_coi_url);
+  ChildProcessSecurityPolicy::GetInstance()->AddFutureIsolatedOrigins(
+      {isolated_b_origin},
+      ChildProcessSecurityPolicy::IsolatedOriginSource::USER_TRIGGERED,
+      shell()->web_contents()->GetBrowserContext());
+
+  Shell* isolated_origin_shell = CreateBrowser();
+  ASSERT_TRUE(NavigateToURL(isolated_origin_shell, isolated_b_coi_url));
+  const GURL d_data_worker_url(
+      "data:text/javascript,onconnect=e=>e.ports[0].postMessage('ready');");
+  EXPECT_EQ("ready",
+            EvalJs(isolated_origin_shell, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.dWorker = new SharedWorker($1, 'isolated-origin-data-worker');
+      window.dWorker.onerror = () => reject(new Error('worker error'));
+      window.dWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                                    d_data_worker_url)));
+  SharedWorkerHost* d_data_host = GetSharedWorkerHostForOrigin(
+      d_data_worker_url, "isolated-origin-data-worker", isolated_b_origin);
+  ASSERT_TRUE(d_data_host);
+  RenderProcessHost* d_worker_rph = d_data_host->GetProcessHost();
+  EXPECT_NE(d_worker_rph, unlocked_rph);
+  EXPECT_TRUE(d_worker_rph->GetProcessLock().IsLockedToSite());
+  EXPECT_EQ(GURL("https://isolated.b.test/"),
+            d_worker_rph->GetProcessLock().GetProcessLockURL());
+
+  // 6. Origin-Agent-Cluster (`?1`) + COI creator preserves origin-keyed process
+  // isolation for blob: URL SharedWorkers rather than pooling into
+  // `unlocked_rph`.
+  Shell* oac_shell = CreateBrowser();
+  const GURL sub_d_url = ssl_server()->GetURL(
+      "sub.d.test",
+      "/set-header?Cross-Origin-Opener-Policy: same-origin&"
+      "Cross-Origin-Embedder-Policy: require-corp&"
+      "Origin-Agent-Cluster: ?1");
+  const url::Origin sub_d_origin = url::Origin::Create(sub_d_url);
+  ASSERT_TRUE(NavigateToURL(oac_shell, sub_d_url));
+  RenderFrameHostImpl* sub_d_rfh = static_cast<RenderFrameHostImpl*>(
+      oac_shell->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(sub_d_rfh->GetSiteInstance()->IsCrossOriginIsolated());
+
+  const std::string blob_worker_url_str = EvalJs(sub_d_rfh, R"(
+    new Promise((resolve, reject) => {
+      const blob = new Blob(
+          ["onconnect = e => e.ports[0].postMessage('blob-ready');"],
+          {type: 'text/javascript'});
+      const blobUrl = URL.createObjectURL(blob);
+      window.oacBlobWorker = new SharedWorker(blobUrl, 'oac-blob-worker');
+      window.oacBlobWorker.onerror = () => reject(new Error('blob error'));
+      window.oacBlobWorker.port.onmessage = () => resolve(blobUrl);
+    })
+  )")
+                                              .ExtractString();
+  SharedWorkerHost* oac_blob_host = GetSharedWorkerHostForOrigin(
+      GURL(blob_worker_url_str), "oac-blob-worker", sub_d_origin);
+  ASSERT_TRUE(oac_blob_host);
+  RenderProcessHost* oac_blob_worker_rph = oac_blob_host->GetProcessHost();
+  EXPECT_NE(oac_blob_worker_rph, unlocked_rph);
+  EXPECT_TRUE(oac_blob_worker_rph->GetProcessLock().IsLockedToSite());
+  ASSERT_TRUE(oac_blob_worker_rph->GetProcessLock()
+                  .agent_cluster_key()
+                  .IsOriginKeyed());
+  EXPECT_EQ(
+      sub_d_origin,
+      oac_blob_worker_rph->GetProcessLock().agent_cluster_key().GetOrigin());
+
+  // 7. A same-site subframe (`other.d.test`, without OAC) inside the
+  // pre-activation COOP+COEP+OAC main frame (`sub.d.test`) gets a distinct
+  // SiteInstance whose own `does_site_request_dedicated_process_for_coop()` is
+  // false; its SharedWorker still preserves BrowsingInstance-scoped COOP site
+  // isolation rather than pooling into `unlocked_rph`.
+  const GURL other_d_url = ssl_server()->GetURL(
+      "other.d.test",
+      "/set-header?Cross-Origin-Embedder-Policy: require-corp&"
+      "Cross-Origin-Resource-Policy: same-site");
+  const url::Origin other_d_origin = url::Origin::Create(other_d_url);
+  ASSERT_TRUE(ExecJs(sub_d_rfh, JsReplace(R"(
+    new Promise(resolve => {
+      const f = document.createElement('iframe');
+      f.src = $1;
+      f.onload = resolve;
+      document.body.appendChild(f);
+    })
+  )",
+                                          other_d_url)));
+  RenderFrameHostImpl* other_d_rfh =
+      static_cast<RenderFrameHostImpl*>(ChildFrameAt(sub_d_rfh, 0));
+  ASSERT_TRUE(other_d_rfh);
+  ASSERT_NE(other_d_rfh->GetSiteInstance(), sub_d_rfh->GetSiteInstance());
+  ASSERT_FALSE(other_d_rfh->GetSiteInstance()
+                   ->GetSiteInfo()
+                   .does_site_request_dedicated_process_for_coop());
+
+  const GURL subframe_data_worker_url(
+      "data:text/javascript,onconnect=e=>e.ports[0].postMessage('sub-ok');");
+  EXPECT_EQ("sub-ok", EvalJs(other_d_rfh, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.subWorker = new SharedWorker($1, 'subframe-data-worker');
+      window.subWorker.onerror = () => reject(new Error('subframe error'));
+      window.subWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                                    subframe_data_worker_url)));
+  SharedWorkerHost* subframe_host = GetSharedWorkerHostForOrigin(
+      subframe_data_worker_url, "subframe-data-worker", other_d_origin);
+  ASSERT_TRUE(subframe_host);
+  RenderProcessHost* subframe_worker_rph = subframe_host->GetProcessHost();
+  EXPECT_NE(subframe_worker_rph, unlocked_rph);
+  EXPECT_TRUE(subframe_worker_rph->GetProcessLock().IsLockedToSite());
+  EXPECT_EQ(GURL("https://d.test/"),
+            subframe_worker_rph->GetProcessLock().GetProcessLockURL());
+
+  // 8. A page cross-origin isolated via Document-Isolation-Policy (without COOP
+  // or OAC) likewise isolates its data: SharedWorker to its origin rather than
+  // pooling into `unlocked_rph`, without over-isolating sibling origins on
+  // `c.test` below.
+  Shell* dip_shell = CreateBrowser();
+  const GURL dip_url = ssl_server()->GetURL(
+      "dip.c.test",
+      "/set-header?Document-Isolation-Policy: isolate-and-require-corp");
+  const url::Origin dip_origin = url::Origin::Create(dip_url);
+  ASSERT_TRUE(NavigateToURL(dip_shell, dip_url));
+  RenderFrameHostImpl* dip_rfh = static_cast<RenderFrameHostImpl*>(
+      dip_shell->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(dip_rfh->GetSiteInstance()->IsCrossOriginIsolated());
+  ASSERT_FALSE(dip_rfh->GetSiteInstance()
+                   ->GetSiteInfo()
+                   .does_site_request_dedicated_process_for_coop());
+
+  const GURL dip_data_worker_url(
+      "data:text/javascript,onconnect=e=>e.ports[0].postMessage('dip-ok');");
+  EXPECT_EQ("dip-ok", EvalJs(dip_rfh, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.dipWorker = new SharedWorker($1, 'dip-data-worker');
+      window.dipWorker.onerror = () => reject(new Error('dip error'));
+      window.dipWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                                dip_data_worker_url)));
+  SharedWorkerHost* dip_host = GetSharedWorkerHostForOrigin(
+      dip_data_worker_url, "dip-data-worker", dip_origin);
+  ASSERT_TRUE(dip_host);
+  RenderProcessHost* dip_worker_rph = dip_host->GetProcessHost();
+  EXPECT_NE(dip_worker_rph, unlocked_rph);
+  EXPECT_TRUE(dip_worker_rph->GetProcessLock().IsLockedToSite());
+  ASSERT_TRUE(
+      dip_worker_rph->GetProcessLock().agent_cluster_key().IsOriginKeyed());
+  EXPECT_EQ(dip_origin,
+            dip_worker_rph->GetProcessLock().agent_cluster_key().GetOrigin());
+
+  // 9. Positive / non-regression check: another non-isolated site (`c.test`)
+  // continues to pool into the existing unlocked renderer process and run data:
+  // module SharedWorkers with static imports normally.
+  Shell* other_non_isolated_shell = CreateBrowser();
+  const GURL c_url = ssl_server()->GetURL("c.test", "/title1.html");
+  const url::Origin c_origin = url::Origin::Create(c_url);
+  ASSERT_TRUE(NavigateToURL(other_non_isolated_shell, c_url));
+  RenderFrameHostImpl* c_rfh = static_cast<RenderFrameHostImpl*>(
+      other_non_isolated_shell->web_contents()->GetPrimaryMainFrame());
+  EXPECT_EQ(c_rfh->GetProcess(), unlocked_rph);
+
+  const GURL c_module_url =
+      ssl_server()->GetURL("c.test", "/corp_same_origin_module.js");
+  const GURL c_data_worker_url(base::StrCat(
+      {"data:text/javascript,",
+       base::EscapeQueryParamValue(
+           JsReplace("import {receivedCookie} from $1;"
+                     "onconnect = e => e.ports[0].postMessage(receivedCookie);",
+                     c_module_url),
+           /*use_plus=*/false)}));
+  EXPECT_EQ(kNoCookie, EvalJs(c_rfh, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      window.cWorker = new SharedWorker($1, {
+        type: 'module',
+        name: 'non-isolated-data-worker'
+      });
+      window.cWorker.onerror = () => reject(new Error('worker error'));
+      window.cWorker.port.onmessage = e => resolve(e.data);
+    })
+  )",
+                                               c_data_worker_url)));
+  SharedWorkerHost* c_data_host = GetSharedWorkerHostForOrigin(
+      c_data_worker_url, "non-isolated-data-worker", c_origin);
+  ASSERT_TRUE(c_data_host);
+  EXPECT_EQ(c_data_host->GetProcessHost(), unlocked_rph);
 }
 
 }  // namespace content

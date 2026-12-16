@@ -153,7 +153,9 @@ class AccountSelectionBridge implements AccountSelectionComponent.Delegate {
             @JniType("std::vector") List<Account> accounts,
             @JniType("std::vector") List<IdentityProviderData> idpDataList,
             @JniType("std::vector") List<Account> newAccounts) {
-        assert accounts != null && !accounts.isEmpty();
+        assert accounts != null;
+        assert idpDataList != null && !idpDataList.isEmpty();
+        assert !accounts.isEmpty() || idpDataList.size() > 1;
         return mAccountSelectionComponent.showAccounts(rpData, accounts, idpDataList, newAccounts);
     }
 
@@ -342,6 +344,13 @@ class AccountSelectionBridge implements AccountSelectionComponent.Delegate {
     }
 
     @Override
+    public void onModalDialogAssociated(WebContents webContents) {
+        if (mNativeView != null) {
+            AccountSelectionBridgeJni.get().onModalDialogAssociated(mNativeView, webContents);
+        }
+    }
+
+    @Override
     public @Nullable WebContents getWebContents() {
         return mAccountSelectionComponent.getWebContents();
     }
@@ -382,5 +391,9 @@ class AccountSelectionBridge implements AccountSelectionComponent.Delegate {
                 @JniType("GURL") GURL url);
 
         void onNativeAppLoginFinished(JniPtr<NativeAccountSelectionViewAndroid> self);
+
+        void onModalDialogAssociated(
+                JniPtr<NativeAccountSelectionViewAndroid> self,
+                @JniType("content::WebContents*") WebContents webContents);
     }
 }

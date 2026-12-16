@@ -9,11 +9,13 @@
 
 #include "base/component_export.h"
 
-class Profile;
-
 namespace gfx {
 class Rect;
 }  // namespace gfx
+
+namespace user_manager {
+class User;
+}  // namespace user_manager
 
 namespace chromeos {
 
@@ -26,9 +28,10 @@ class ReadWriteCardController {
 
   // Called when the context menu is shown but the surrounding text still
   // pending.
-  // `profile` is the profile that is associated with the browser in which the
-  // context menu is shown.
-  virtual void OnContextMenuShown(Profile* profile) = 0;
+  // `user` is the user the context menu's browser context belongs to. A menu
+  // over a context with no user behind it is not observed at all, so no
+  // controller is ever fetched for one.
+  virtual void OnContextMenuShown(user_manager::User& user) = 0;
 
   // Called when the surrounding text is available.
   // `anchor_bounds` is the bounds of the anchor view, which is the context menu

@@ -45,7 +45,6 @@ import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.DisableFeatures;
-import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
@@ -54,6 +53,8 @@ import org.chromium.chrome.browser.sync.FakeSyncServiceImpl;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.browser.sync.SyncTestRule;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
 import org.chromium.chrome.test.util.browser.signin.SigninTestRule;
 import org.chromium.components.signin.SigninFeatures;
@@ -81,6 +82,9 @@ public class AccountManagementFragmentTest {
                     new ParameterSet().value(false).name("withAccountManagerFacadeSource"),
                     new ParameterSet().value(true).name("withIdentityManagerSource"));
 
+    private final FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
+
     private final SyncTestRule mSyncTestRule = new SyncTestRule();
     private static final int RENDER_TEST_REVISION = 4;
 
@@ -94,7 +98,7 @@ public class AccountManagementFragmentTest {
             new SettingsTestRule<>(AccountManagementFragment.class);
 
     // SettingsActivity has to be finished before the outer CTA can be finished or trying to finish
-    // CTA won't work (SyncTestRule extends CTARule).
+    // CTA won't work.
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     public final TestRule mFeatureOverridesRule =
@@ -113,6 +117,7 @@ public class AccountManagementFragmentTest {
     public final RuleChain mRuleChain =
             RuleChain.outerRule(mFeatureOverridesRule)
                     .around(mSyncTestRule)
+                    .around(mCtaTestRule)
                     .around(mSettingsTestRule);
 
     @Rule
@@ -126,6 +131,7 @@ public class AccountManagementFragmentTest {
 
     @Before
     public void setUp() {
+        mCtaTestRule.startOnBlankPage();
         mFakeSyncService = overrideSyncService();
     }
 
@@ -292,27 +298,6 @@ public class AccountManagementFragmentTest {
 
         CriteriaHelper.pollUiThread(
                 () -> mSyncTestRule.getSigninTestRule().getPrimaryAccount() == null);
-    }
-
-    @Test
-    @SmallTest
-    public void testIdentityErrorCardNotShown() {
-        // Fake an identity error.
-        mFakeSyncService.setRequiresClientUpgrade(true);
-
-        // Expect no records.
-        HistogramWatcher watchIdentityErrorCardShownHistogram =
-                HistogramWatcher.newBuilder()
-                        .expectNoRecords("Sync.IdentityErrorCard.ClientOutOfDate")
-                        .build();
-
-        // Sign in, enable sync and open settings.
-        mSyncTestRule.setUpAccountAndSignInForTesting();
-        mSettingsTestRule.startSettingsActivity();
-
-        waitForView(is(mSettingsTestRule.getFragment().getView()));
-        onView(withId(R.id.signin_settings_card)).check(doesNotExist());
-        watchIdentityErrorCardShownHistogram.assertExpected();
     }
 
     private FakeSyncServiceImpl overrideSyncService() {

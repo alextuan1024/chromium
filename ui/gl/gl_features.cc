@@ -117,9 +117,18 @@ BASE_FEATURE(kUseCompositorClockVSyncInterval,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool UseCompositorClockVSyncInterval() {
-  return base::win::GetVersion() >= base::win::Version::WIN11_24H2 &&
-         base::FeatureList::IsEnabled(
-             features::kUseCompositorClockVSyncInterval);
+  // Prior 24H2 + kMinCompositorClockPatch, DCompositionWaitForCompositorClock
+  // had a bug where the API would stop working on certain variable framerate
+  // monitors. Fallback to WaitForVBlank on Windows versions prior.
+  constexpr auto kMinCompositorClockPatch = 9818u;
+  const auto* os_info = base::win::OSInfo::GetInstance();
+  if (os_info->version() < base::win::Version::WIN11_24H2 ||
+      os_info->version_number().patch < kMinCompositorClockPatch) {
+    return false;
+  }
+
+  return base::FeatureList::IsEnabled(
+      features::kUseCompositorClockVSyncInterval);
 }
 
 // Killswitch to enables the use of `IDCompositionBrush` and DComp visual layout
@@ -363,6 +372,10 @@ BASE_FEATURE(kAndroidLimitRgb565DisplayToApi32,
 
 BASE_FEATURE(kAndroidSurfaceControlPartialDamage,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Marks software-protected video overlays secure with
+// ASurfaceTransaction_setSecure, on OS builds that have it.
+BASE_FEATURE(kAndroidSurfaceControlSetSecure, base::FEATURE_ENABLED_BY_DEFAULT);
 
 bool PreferRGB565ResourcesForDisplay() {
   return base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() <= 512 &&

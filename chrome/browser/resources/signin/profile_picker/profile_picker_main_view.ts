@@ -28,9 +28,9 @@ import type {DraggableTileListInterface} from './drag_drop_reorder_tile_list_del
 import {DragDropReorderTileListDelegate} from './drag_drop_reorder_tile_list_delegate.js';
 import type {ManageProfilesBrowserProxy, ProfileState} from './manage_profiles_browser_proxy.js';
 import {ManageProfilesBrowserProxyImpl, ProfileOrderUpdateType} from './manage_profiles_browser_proxy.js';
-import {navigateTo, NavigationMixin, Routes} from './navigation_mixin.js';
+import {navigateTo, NavigationMixin, ProfileCreationSteps, Routes} from './navigation_mixin.js';
 import type {ProfileCardElement} from './profile_card.js';
-import {isAskOnStartupAllowed, isGlicVersion, isProfileCreationAllowed, isProfilesReorderingEnabled, isUseRefreshedUI} from './profile_picker_flags.js';
+import {isAskOnStartupAllowed, isGlicVersion, isOmniboxEverywhereVersion, isProfileCreationAllowed, isProfilesReorderingEnabled, isUseRefreshedUI} from './profile_picker_flags.js';
 import {getCss} from './profile_picker_main_view.css.js';
 import {getHtml} from './profile_picker_main_view.html.js';
 import type {SigninErrorDialogElement} from './signin_error_dialog.js';
@@ -44,7 +44,7 @@ export interface ProfilePickerMainViewElement {
   $: {
     addProfile: CrButtonElement,
     pickerLogo: HTMLElement,
-    browseAsGuestButton: HTMLElement,
+    browseAsGuestButton: CrButtonElement,
     profilesContainer: HTMLElement,
     profilesWrapper: HTMLElement,
     signinErrorDialog: SigninErrorDialogElement,
@@ -84,7 +84,6 @@ export class ProfilePickerMainViewElement extends
       isGlic_: {type: Boolean, reflect: true},
       // Exposed to CSS as 'is-refreshed-ui_'.
       isRefreshedUI_: {type: Boolean, reflect: true},
-      webuiRoundedIconsEnabled_: {type: Boolean},
     };
   }
 
@@ -100,6 +99,7 @@ export class ProfilePickerMainViewElement extends
   protected accessor profileCreationAllowed_: boolean =
       isProfileCreationAllowed();
   protected accessor isGlic_: boolean = isGlicVersion();
+  private isOmniboxEverywhere_: boolean = isOmniboxEverywhereVersion();
   private manageProfilesBrowserProxy_: ManageProfilesBrowserProxy =
       ManageProfilesBrowserProxyImpl.getInstance();
   private resizeObserver_: ResizeObserver|null = null;
@@ -113,7 +113,7 @@ export class ProfilePickerMainViewElement extends
   protected accessor pickerButtonsDisabled_: boolean = false;
 
   protected accessor isRefreshedUI_: boolean = isUseRefreshedUI();
-  protected accessor webuiRoundedIconsEnabled_: boolean =
+  protected readonly webuiRoundedIconsEnabled_: boolean =
       loadTimeData.getBoolean('webuiRoundedIconsEnabled');
 
   private eventTracker_: EventTracker = new EventTracker();
@@ -128,7 +128,7 @@ export class ProfilePickerMainViewElement extends
     this.addWebUiListener('reset-picker-buttons', () => {
       this.enableAllPickerButtons_();
     });
-    if (!this.isGlic_) {
+    if (!this.isGlic_ && !this.isOmniboxEverywhere_) {
       this.addWebUiListener(
           'guest-mode-availability-updated',
           this.maybeUpdateGuestMode_.bind(this));
@@ -153,7 +153,8 @@ export class ProfilePickerMainViewElement extends
     this.hideAskOnStartup_ = this.computeHideAskOnStartup_();
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.addEventListener('view-enter-finish', this.onViewEnterFinish_);
   }
 
@@ -173,12 +174,15 @@ export class ProfilePickerMainViewElement extends
     }
   }
 
-  override onRouteChange(route: Routes) {
+  override onRouteChange(route: Routes, step: string) {
     if (route === Routes.MAIN) {
       // Every time we go back to the main route, we re-enable all the profile
       // card buttons.
       this.enableAllPickerButtons_();
       return;
+    }
+    if (step === ProfileCreationSteps.LOAD_FORCE_SIGNIN) {
+      this.disableAllPickerButtons_();
     }
     this.previousRoute_ = route;
   }
@@ -282,6 +286,7 @@ export class ProfilePickerMainViewElement extends
     if (!this.guestModeEnabled_) {
       return;
     }
+    this.disableAllPickerButtons_();
     this.manageProfilesBrowserProxy_.launchGuestProfile();
   }
 

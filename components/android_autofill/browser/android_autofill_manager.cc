@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/check_op.h"
+#include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/memory/ptr_util.h"
 #include "base/notreached.h"
@@ -44,8 +45,7 @@ namespace {
 // `FormStructure::GetFormTypes()`.
 FieldTypeGroup ComputeFieldTypeGroup(
     const AutofillField& field,
-    const password_manager::PasswordForm* pw_form,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+    const password_manager::PasswordForm* pw_form) {
   if (pw_form && pw_form->IsLikelyLoginForm()) {
     if (field.renderer_id() == pw_form->username_element_renderer_id) {
       return FieldTypeGroup::kUsernameField;
@@ -54,8 +54,7 @@ FieldTypeGroup ComputeFieldTypeGroup(
       return FieldTypeGroup::kPasswordField;
     }
   }
-  if (field.ShouldSuppressSuggestionsAndFillingByDefault(
-          ac_unrecognized_behavior)) {
+  if (field.ShouldSuppressSuggestionsAndFillingByDefault()) {
     return FieldTypeGroup::kNoGroup;
   }
   return GroupTypeOfFieldType(GetMostRelevantFieldType(field.Type()));
@@ -63,13 +62,11 @@ FieldTypeGroup ComputeFieldTypeGroup(
 
 DenseSet<FormType> GetFormTypesForLogging(
     const FormStructure& form_structure,
-    const password_manager::PasswordForm* pw_form,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+    const password_manager::PasswordForm* pw_form) {
   DenseSet<FormType> form_types(
       form_structure.fields(),
       [&](const std::unique_ptr<AutofillField>& field) {
-        return FieldTypeGroupToFormType(
-            ComputeFieldTypeGroup(*field, pw_form, ac_unrecognized_behavior));
+        return FieldTypeGroupToFormType(ComputeFieldTypeGroup(*field, pw_form));
       });
   form_types.erase(FormType::kUnknownFormType);
   return form_types;
@@ -115,7 +112,6 @@ using base::TimeTicks;
 AndroidAutofillManager::AndroidAutofillManager(AutofillDriver* driver)
     : AutofillManager(driver) {
   StartNewLoggingSession();
-  autofill_manager_observation.Observe(this);
 }
 
 AndroidAutofillManager::~AndroidAutofillManager() {
@@ -186,15 +182,6 @@ void AndroidAutofillManager::OnTextFieldValueChangedImpl(
   }
 }
 
-void AndroidAutofillManager::OnTextFieldDidScrollImpl(
-    const FormData& form,
-    const FieldGlobalId& field_id) {
-  if (auto* provider = GetAutofillProvider())
-    if (const FormFieldData* field = form.FindFieldByGlobalId(field_id)) {
-      provider->OnTextFieldDidScroll(this, form, *field);
-    }
-}
-
 void AndroidAutofillManager::OnAskForValuesToFillImpl(
     const FormData& form,
     const FieldGlobalId& field_id,
@@ -258,13 +245,6 @@ void AndroidAutofillManager::OnHidePopupImpl() {
     provider->OnHidePopup(this);
 }
 
-void AndroidAutofillManager::OnFormProcessed(
-    const FormStructure& form_structure) {
-  for (AndroidFormEventLogger* logger : GetEventFormLoggers(form_structure)) {
-    logger->OnDidParseForm();
-  }
-}
-
 void AndroidAutofillManager::Reset() {
   // Inform the provider before resetting state in case it needs to access it.
   if (auto* rfh =
@@ -283,25 +263,31 @@ void AndroidAutofillManager::Reset() {
   StartNewLoggingSession();
 }
 
-void AndroidAutofillManager::OnFieldTypesDetermined(
-    AutofillManager& manager,
-    FormGlobalId form,
+void AndroidAutofillManager::OnFieldTypesDeterminedImpl(
+    base::span<const FormGlobalId> forms,
     FieldTypeSource source,
-    bool small_forms_were_parsed) {
-  CHECK_EQ(&manager, this);
-  // The cached `PasswordForm` may be outdated now. `FindCachedPasswordForm()`
-  // parses it again when it's needed.
-  password_forms_.erase(form);
-  switch (source) {
-    case FieldTypeSource::kAutofillAiModel:
-    case FieldTypeSource::kAutofillServer:
-      forms_with_server_predictions_.insert(form);
-      if (auto* provider = GetAutofillProvider()) {
-        provider->OnServerPredictionsAvailable(*this, form);
+    bool triggered_by_forms_seen) {
+  for (FormGlobalId form : forms) {
+    // The cached `PasswordForm` may be outdated now. `FindCachedPasswordForm()`
+    // parses it again when it's needed.
+    password_forms_.erase(form);
+    switch (source) {
+      case FieldTypeSource::kAutofillAiModel:
+      case FieldTypeSource::kAutofillServer:
+        forms_with_server_predictions_.insert(form);
+        if (auto* provider = GetAutofillProvider()) {
+          provider->OnServerPredictionsAvailable(*this, form);
+        }
+        break;
+      case FieldTypeSource::kHeuristicsOrAutocomplete:
+        break;
+    }
+    if (const FormStructure* form_structure = FindCachedFormById(form)) {
+      for (AndroidFormEventLogger* logger :
+           GetEventFormLoggers(*form_structure)) {
+        logger->OnDidParseForm();
       }
-      break;
-    case FieldTypeSource::kHeuristicsOrAutocomplete:
-      break;
+    }
   }
 }
 
@@ -442,8 +428,7 @@ AndroidAutofillManager::GetEventFormLoggers(
     const FormStructure& form_structure) {
   DenseSet<FormTypeNameForLogging> form_type_names;
   for (FormType form_type : GetFormTypesForLogging(
-           form_structure, FindCachedPasswordForm(form_structure),
-           GetAcUnrecognizedBehavior(client()))) {
+           form_structure, FindCachedPasswordForm(form_structure))) {
     form_type_names.insert_all(
         GetFormTypeNamesForLogging(form_structure, form_type));
   }
@@ -469,8 +454,7 @@ AndroidAutofillManager::GetEventFormLoggers(const FormGlobalId& form_id,
     return {};
   }
   const FormType form_type = FieldTypeGroupToFormType(
-      ComputeFieldTypeGroup(*field, FindCachedPasswordForm(*form),
-                            GetAcUnrecognizedBehavior(client())));
+      ComputeFieldTypeGroup(*field, FindCachedPasswordForm(*form)));
   std::vector<AndroidFormEventLogger*> loggers;
   for (FormTypeNameForLogging form_type_name :
        GetFormTypeNamesForLogging(*form, form_type)) {

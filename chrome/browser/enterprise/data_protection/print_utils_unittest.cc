@@ -4,7 +4,11 @@
 
 #include "chrome/browser/enterprise/data_protection/print_utils.h"
 
+#include <memory>
+
 #include "base/containers/span.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
@@ -17,6 +21,7 @@
 #include "chrome/browser/enterprise/connectors/reporting/realtime_reporting_client_factory.h"
 #include "chrome/browser/enterprise/connectors/test/deep_scanning_test_utils.h"
 #include "chrome/browser/policy/dm_token_utils.h"
+#include "chrome/browser/printing/print_attribution.h"
 #include "chrome/browser/printing/print_preview_test.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile_manager.h"
@@ -25,11 +30,17 @@
 #include "components/enterprise/connectors/core/reporting_constants.h"
 #include "components/policy/core/common/cloud/mock_cloud_policy_client.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
+#include "components/tabs/public/mock_tab_interface.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/test/browser_task_environment.h"
+#include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
 #include "printing/printing_features.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 #if BUILDFLAG(IS_LINUX)
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
@@ -235,6 +246,30 @@ class PrintContentAnalysisUtilsTest
 #endif
 };
 
+// Like a browser tab, a WebContents with this delegate is its own responsible
+// WebContents.
+class TabDelegate : public content::WebContentsDelegate {
+ public:
+  content::WebContents* GetResponsibleWebContents(
+      content::WebContents* web_contents) override {
+    return web_contents;
+  }
+};
+
+// Creates a WebContents at `url` and embeds it in `outer`.
+content::WebContents* Embed(const GURL& url, content::WebContents* outer) {
+  auto inner = content::WebContentsTester::CreateTestWebContents(
+      outer->GetBrowserContext(), nullptr);
+  content::WebContents* inner_ptr = inner.get();
+  content::WebContentsTester::For(inner_ptr)->NavigateAndCommit(url);
+  outer->AttachInnerWebContents(
+      std::move(inner),
+      content::RenderFrameHostTester::For(outer->GetPrimaryMainFrame())
+          ->AppendChild("child"),
+      /*is_full_page=*/false);
+  return inner_ptr;
+}
+
 }  // namespace
 
 // Tests that `GetPrintAnalysisData` returns populated analysis data for
@@ -341,6 +376,43 @@ TEST_P(PrintContentAnalysisUtilsTest,
             data->settings.cloud_or_local_settings.is_cloud_analysis());
 }
 #endif  // BUILDFLAG(IS_MAC)
+
+// Tests that a print from a tab hosted by browser UI, or from content embedded
+// in that tab, is analyzed with the URL of the tab.
+TEST_P(PrintContentAnalysisUtilsTest, TabHostedByBrowserUI) {
+  ContentAnalysisDelegate::SetFactoryForTesting(
+      base::BindRepeating(&PrintTestContentAnalysisDelegate::Create));
+  enterprise_connectors::PagePrintRequestHandler::SetFactoryForTesting(
+      base::BindRepeating(
+          &TestPagePrintRequestHandler::Create,
+          ContentAnalysisResponse::Result::TriggeredRule::BLOCK));
+  // Blocked prints are reported asynchronously. Other tests cover that.
+  enterprise_connectors::test::SetOnSecurityEventReporting(
+      profile()->GetPrefs(), false);
+
+  NavigateAndCommit(GURL("chrome://browser-ui/"));
+  const GURL tab_url("https://tab.test/");
+  TabDelegate tab_delegate;
+  content::WebContents* tab = Embed(tab_url, contents());
+  tab->SetDelegate(&tab_delegate);
+  content::WebContents* embedded = Embed(GURL("https://embedded.test/"), tab);
+
+  for (content::WebContents* printed : {tab, embedded}) {
+    SCOPED_TRACE(printed->GetLastCommittedURL());
+    auto data = GetPrintAnalysisData(
+        printed, PrintScanningContext::kNormalPrintAfterPreview);
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data->url, tab_url);
+
+    // The analysis blocks every print, so an allowed print was not analyzed.
+    base::test::TestFuture<bool> allowed;
+    PrintIfAllowedByPolicy(CreateData(), printed, kPrinterName,
+                           PrintScanningContext::kNormalPrintAfterPreview,
+                           allowed.GetCallback(),
+                           /*hide_preview=*/base::DoNothing());
+    EXPECT_FALSE(allowed.Get());
+  }
+}
 
 // Tests that `PrintIfAllowedByPolicy` allows printing without reporting an
 // event when the scan verdict is allowed.
@@ -623,9 +695,125 @@ TEST_P(PrintContentAnalysisUtilsTest, PrintIfAllowedByPolicyNullInitiator) {
   EXPECT_FALSE(future.Get());
 }
 
+// Tests that a print of a `WebContents` attributed to a tab is analyzed and
+// scanned as the tab.
+class PrintAttributedToTabTest : public PrintContentAnalysisUtilsTest {
+ public:
+  void SetUp() override {
+    PrintContentAnalysisUtilsTest::SetUp();
+    // Warned and blocked prints are reported asynchronously. Other tests cover
+    // that.
+    enterprise_connectors::test::SetOnSecurityEventReporting(
+        profile()->GetPrefs(), false);
+
+    ContentAnalysisDelegate::SetFactoryForTesting(base::BindLambdaForTesting(
+        [this](content::WebContents* web_contents,
+               ContentAnalysisDelegate::Data data,
+               ContentAnalysisDelegate::CompletionCallback callback,
+               enterprise_connectors::DeepScanAccessPoint access_point) {
+          scanned_contents_ = web_contents;
+          return PrintTestContentAnalysisDelegate::Create(
+              web_contents, std::move(data), std::move(callback), access_point);
+        }));
+
+    NavigateAndCommit(tab_url_);
+    printed_ = CreateTestWebContents();
+    content::WebContentsTester::For(printed_.get())
+        ->NavigateAndCommit(GURL("https://printed.test/"));
+    ON_CALL(tab_, GetWeakPtr()).WillByDefault([this] {
+      return tab_weak_factory_.GetWeakPtr();
+    });
+    ON_CALL(tab_, GetContents()).WillByDefault(testing::Return(contents()));
+    printing::SetPrintAttributionTab(*printed_, tab_);
+  }
+
+  void TearDown() override {
+    scanned_contents_ = nullptr;
+    printed_.reset();
+    ContentAnalysisDelegate::ResetFactoryForTesting();
+    PrintContentAnalysisUtilsTest::TearDown();
+  }
+
+  // Prints `printed_` as `PrintViewManagerBase` does for system dialog prints,
+  // with a scan that returns `action`. Expects the print to be analyzed and
+  // scanned as the tab, and its verdict to be `allowed`.
+  void PrintAndExpect(
+      ContentAnalysisResponse::Result::TriggeredRule::Action action,
+      bool allowed) {
+    enterprise_connectors::PagePrintRequestHandler::SetFactoryForTesting(
+        base::BindRepeating(&TestPagePrintRequestHandler::Create, action));
+
+    auto data = GetPrintAnalysisData(printed_.get(),
+                                     PrintScanningContext::kBeforeSystemDialog);
+    ASSERT_TRUE(data);
+    EXPECT_EQ(data->url, tab_url_);
+    data->printer_name = kPrinterName;
+    base::test::TestFuture<bool> verdict;
+    PrintIfAllowedByPolicy(CreateData(), printed_.get(), std::move(*data),
+                           verdict.GetCallback());
+    EXPECT_EQ(verdict.Get(), allowed);
+    EXPECT_EQ(scanned_contents_, contents());
+  }
+
+  // Cancels or bypasses the warning once the scan's verdict is received.
+  void RespondToWarning(bool bypass) {
+    ContentAnalysisDelegate::SetOnAckAllRequestsCallbackForTesting(
+        base::BindOnce(
+            [](bool bypass,
+               const std::map<std::string,
+                              enterprise_connectors::
+                                  ContentAnalysisAcknowledgement::FinalAction>&
+                   map) {
+              ASSERT_TRUE(test_delegate_);
+              if (bypass) {
+                test_delegate_->SetPageWarningForTesting();
+                test_delegate_->BypassWarnings(kUserJustification);
+              } else {
+                test_delegate_->Cancel(/*warning=*/true);
+              }
+            },
+            bypass));
+  }
+
+ private:
+  const GURL tab_url_{"https://tab.test/"};
+  tabs::MockTabInterface tab_;
+  base::WeakPtrFactory<tabs::TabInterface> tab_weak_factory_{&tab_};
+  std::unique_ptr<content::WebContents> printed_;
+  raw_ptr<content::WebContents> scanned_contents_ = nullptr;
+};
+
+TEST_P(PrintAttributedToTabTest, Allowed) {
+  PrintAndExpect(
+      ContentAnalysisResponse::Result::TriggeredRule::ACTION_UNSPECIFIED,
+      /*allowed=*/true);
+}
+
+TEST_P(PrintAttributedToTabTest, WarnThenCancel) {
+  RespondToWarning(/*bypass=*/false);
+  PrintAndExpect(ContentAnalysisResponse::Result::TriggeredRule::WARN,
+                 /*allowed=*/false);
+}
+
+TEST_P(PrintAttributedToTabTest, WarnedThenBypass) {
+  RespondToWarning(/*bypass=*/true);
+  PrintAndExpect(ContentAnalysisResponse::Result::TriggeredRule::WARN,
+                 /*allowed=*/true);
+}
+
+TEST_P(PrintAttributedToTabTest, Blocked) {
+  PrintAndExpect(ContentAnalysisResponse::Result::TriggeredRule::BLOCK,
+                 /*allowed=*/false);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     All,
     PrintContentAnalysisUtilsTest,
+    /*policy_value=*/testing::Values(kLocalPolicy, kCloudPolicy));
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    PrintAttributedToTabTest,
     /*policy_value=*/testing::Values(kLocalPolicy, kCloudPolicy));
 
 }  // namespace enterprise_data_protection

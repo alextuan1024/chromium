@@ -5,8 +5,12 @@
 #include "third_party/blink/renderer/core/svg/graphics/svg_image.h"
 
 #include <memory>
+#include <utility>
 
+#include "base/containers/span.h"
+#include "base/location.h"
 #include "base/memory/ptr_util.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "cc/paint/paint_flags.h"
@@ -15,6 +19,9 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/scheme_registry.h"
 #include "third_party/blink/public/platform/scheduler/test/renderer_scheduler_test_support.h"
+#include "third_party/blink/renderer/core/dom/document_lifecycle.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
@@ -22,18 +29,28 @@
 #include "third_party/blink/renderer/core/layout/layout_shift_tracker.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_root.h"
+#include "third_party/blink/renderer/core/loader/resource/image_resource_content.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
 #include "third_party/blink/renderer/core/svg/animation/smil_time_container.h"
 #include "third_party/blink/renderer/core/svg/graphics/svg_image_chrome_client.h"
 #include "third_party/blink/renderer/core/svg/graphics/svg_image_for_container.h"
+#include "third_party/blink/renderer/core/svg/svg_image_element.h"
 #include "third_party/blink/renderer/core/svg/svg_svg_element.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_canvas.h"
+#include "third_party/blink/renderer/platform/heap/thread_state.h"
+#include "third_party/blink/renderer/platform/loader/fetch/ad_tagging_utils.h"
+#include "third_party/blink/renderer/platform/loader/fetch/memory_cache.h"
+#include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/timer.h"
+#include "third_party/blink/renderer/platform/weborigin/kurl.h"
+#include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/utils/SkNullCanvas.h"
@@ -1322,6 +1339,295 @@ TEST_F(SVGImageTest, DeferredShutdownDetachesChromeClientImmediately) {
   chrome_client->SetDidEncounterXSL();
 
   test::RunPendingTasks();
+}
+
+TEST_F(SVGImageTest, AllowedDuringOuterSlotAssignmentRecalcForbiddenScope) {
+  static constexpr char kUseDocument[] = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <rect id="r" width="100" height="100" fill="green"/>
+      </defs>
+      <use href="#r"/>
+    </svg>
+  )SVG";
+  Load(base::span_from_cstring(kUseDocument), /*should_pause=*/false);
+
+  SlotAssignmentRecalcForbiddenScope outer_forbid;
+  ASSERT_TRUE(SlotAssignmentRecalcForbiddenScope::IsForbidden());
+  PumpFrame();
+  EXPECT_TRUE(SlotAssignmentRecalcForbiddenScope::IsForbidden());
+}
+
+TEST_F(SVGImageTest, PaintRecordForCurrentFrameForbidsScript) {
+  class ScriptForbiddenLifecycleObserver final
+      : public GarbageCollected<ScriptForbiddenLifecycleObserver>,
+        public LocalFrameView::LifecycleNotificationObserver {
+   public:
+    void WillStartLifecycleUpdate(const LocalFrameView&) override {
+      ++call_count_;
+      was_script_forbidden_ = ScriptForbiddenScope::IsScriptForbidden();
+    }
+    void DidFinishLifecycleUpdate(const LocalFrameView&) override {}
+
+    int CallCount() const { return call_count_; }
+    bool WasScriptForbidden() const { return was_script_forbidden_; }
+
+   private:
+    int call_count_ = 0;
+    bool was_script_forbidden_ = false;
+  };
+
+  static constexpr char kSimpleSvg[] = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <rect width="100" height="100" fill="green"/>
+    </svg>
+  )SVG";
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+
+    Load(base::span_from_cstring(kSimpleSvg), /*should_pause=*/false);
+    auto* frame = To<LocalFrame>(GetImage().GetPageForTesting()->MainFrame());
+    auto* observer = MakeGarbageCollected<ScriptForbiddenLifecycleObserver>();
+    frame->View()->RegisterForLifecycleNotifications(observer);
+
+    PumpFrame();
+
+    EXPECT_EQ(observer->CallCount(), 1);
+    EXPECT_EQ(observer->WasScriptForbidden(), preserve);
+    frame->View()->UnregisterFromLifecycleNotifications(observer);
+    ResetImage();
+  }
+}
+
+TEST_F(SVGImageTest, IsolatedDocumentHostForbidsScriptDuringLoad) {
+  static constexpr char kSvgWithDataImage[] = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+      <image id="img" href="data:image/gif;base64,R0lGODdhCQAJAKEAAO6C7v8A/6Ag8AAAACwAAAAACQAJAAACFISPaWLhLhh4UNIQG81zswiGIlgAADs="/>
+    </svg>
+  )SVG";
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+    MemoryCache::Get()->EvictResources();
+
+    scoped_refptr<SVGImage> image = SVGImage::CreateForTesting(nullptr);
+    image->SetData(
+        SharedBuffer::Create(base::span_from_cstring(kSvgWithDataImage)),
+        /*all_data_received=*/true);
+
+    // When PreserveScriptForbiddenInLifecycle is enabled,
+    // IsolatedSVGDocumentHost enters ScriptForbiddenScope during setup,
+    // suppressing FinishedParsing()'s ad-hoc microtask checkpoint so the nested
+    // <image> loader microtask has not yet populated CachedImage().
+    Document* svg_doc =
+        To<LocalFrame>(image->GetPageForTesting()->MainFrame())->GetDocument();
+    ASSERT_TRUE(svg_doc);
+    auto* img =
+        To<SVGImageElement>(svg_doc->getElementById(AtomicString("img")));
+    ASSERT_TRUE(img);
+    EXPECT_EQ(img->CachedImage() == nullptr, preserve);
+
+    svg_doc->GetAgent().PerformMicrotaskCheckpoint();
+    EXPECT_NE(img->CachedImage(), nullptr);
+  }
+}
+
+TEST_F(SVGImageSimTest, ClearImageDefersSVGImageRelease) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  SimSubresourceRequest image_resource("https://example.com/image.svg",
+                                       "image/svg+xml");
+
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(<img id="img" src="image.svg">)HTML");
+  image_resource.Complete(
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+              <rect width="40" height="40" fill="green"/>
+            </svg>)SVG");
+  Compositor().BeginFrame();
+
+  auto* img =
+      To<HTMLImageElement>(GetDocument().getElementById(AtomicString("img")));
+  ASSERT_TRUE(img);
+  ImageResourceContent* content = img->CachedImage();
+  ASSERT_TRUE(content);
+  auto* svg_image = DynamicTo<SVGImage>(content->GetImage());
+  ASSERT_TRUE(svg_image);
+  Persistent<SVGImageChromeClient> chrome_client =
+      &svg_image->ChromeClientForTesting();
+  Persistent<LocalFrame> svg_frame =
+      To<LocalFrame>(svg_image->GetPageForTesting()->MainFrame());
+  ASSERT_TRUE(svg_frame);
+  EXPECT_FALSE(svg_frame->IsDetached());
+
+  // Clearing the image drops ImageResourceContent's reference, but the
+  // SVGImage must stay alive on CleanupTaskRunner until the current task ends.
+  EXPECT_EQ(
+      ImageResourceContent::UpdateImageResult::kNoDecodeError,
+      content->UpdateImage(nullptr, ResourceStatus::kLoadError,
+                           ImageResourceContent::kClearImageAndNotifyObservers,
+                           /*all_data_received=*/true, /*is_multipart=*/false));
+  EXPECT_FALSE(content->HasImage());
+  ASSERT_EQ(svg_image, chrome_client->GetImage());
+  EXPECT_EQ(nullptr, svg_image->GetImageObserver());
+
+  // Raw SVGImage* accesses during the same task must not UAF.
+  EXPECT_EQ(PaintImage::CompletionState::kDone,
+            svg_image->PaintImageForCurrentFrame().completion_state());
+
+  // Verify that ReleaseOnCleanupTask() shuts down the document host
+  // synchronously on the first CleanupTaskRunner task without posting a second
+  // shutdown task behind this probe.
+  bool probe_ran = false;
+  bool detached_after_first_cleanup_task = false;
+  ThreadScheduler::Current()->CleanupTaskRunner()->PostTask(
+      FROM_HERE,
+      blink::BindOnce(
+          [](LocalFrame* frame, bool* ran, bool* detached) {
+            *ran = true;
+            *detached = frame->IsDetached();
+          },
+          WrapPersistent(svg_frame.Get()), blink::Unretained(&probe_ran),
+          blink::Unretained(&detached_after_first_cleanup_task)));
+
+  // Once CleanupTaskRunner runs, ReleaseOnCleanupTask() detaches
+  // SVGImageChromeClient and shuts down the document host.
+  test::RunPendingTasks();
+  EXPECT_TRUE(probe_ran);
+  EXPECT_TRUE(detached_after_first_cleanup_task);
+  EXPECT_EQ(nullptr, chrome_client->GetImage());
+}
+
+TEST_F(SVGImageTest, ImageResourceContentDestructorDefersSVGImageRelease) {
+  static constexpr char kStaticDocument[] =
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+              <rect width="40" height="40" fill="green"/>
+            </svg>)SVG";
+  scoped_refptr<SVGImage> owned_image = SVGImage::CreateForTesting();
+  owned_image->SetData(
+      SharedBuffer::Create(base::span_from_cstring(kStaticDocument)),
+      /*all_data_received=*/true);
+  SVGImage* raw_svg_image = owned_image.get();
+  Persistent<SVGImageChromeClient> chrome_client =
+      &raw_svg_image->ChromeClientForTesting();
+
+  WeakPersistent<ImageResourceContent> weak_content =
+      ImageResourceContent::CreateLoaded(std::move(owned_image));
+  ASSERT_TRUE(weak_content);
+
+  // Sweeping ImageResourceContent must defer releasing SVGImage onto
+  // CleanupTaskRunner rather than destroying it synchronously mid-sweep.
+  ThreadState::Current()->CollectAllGarbageForTesting();
+  ASSERT_EQ(nullptr, weak_content);
+  ASSERT_EQ(raw_svg_image, chrome_client->GetImage());
+
+  EXPECT_EQ(PaintImage::CompletionState::kDone,
+            raw_svg_image->PaintImageForCurrentFrame().completion_state());
+
+  test::RunPendingTasks();
+  EXPECT_EQ(nullptr, chrome_client->GetImage());
+}
+
+TEST_F(SVGImageTest, ReleaseOnCleanupTaskKeepsSVGImageAliveWithExtraRef) {
+  static constexpr char kStaticDocument[] =
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+              <rect width="40" height="40" fill="green"/>
+            </svg>)SVG";
+  scoped_refptr<SVGImage> extra_ref = SVGImage::CreateForTesting();
+  extra_ref->SetData(
+      SharedBuffer::Create(base::span_from_cstring(kStaticDocument)),
+      /*all_data_received=*/true);
+  Persistent<SVGImageChromeClient> chrome_client =
+      &extra_ref->ChromeClientForTesting();
+
+  WeakPersistent<ImageResourceContent> weak_content =
+      ImageResourceContent::CreateLoaded(extra_ref);
+  ASSERT_TRUE(weak_content);
+
+  // Sweeping ImageResourceContent queues ReleaseOnCleanupTask, which must not
+  // tear down the SVGImage while another reference is still held.
+  ThreadState::Current()->CollectAllGarbageForTesting();
+  ASSERT_EQ(nullptr, weak_content);
+  test::RunPendingTasks();
+
+  ASSERT_EQ(extra_ref.get(), chrome_client->GetImage());
+  EXPECT_EQ(PaintImage::CompletionState::kDone,
+            extra_ref->PaintImageForCurrentFrame().completion_state());
+
+  // Dropping the final reference tears down the SVGImage cleanly.
+  extra_ref.reset();
+  test::RunPendingTasks();
+  EXPECT_EQ(nullptr, chrome_client->GetImage());
+}
+
+TEST_F(SVGImageSimTest, AdImageNotifyFinishedDoesNotPaintSVGImage) {
+  LoadURL("about:blank");
+  Compositor().BeginFrame();
+
+  Element* body = GetDocument().body();
+  body->SetIsAdRelated(NoProvenance{});
+
+  scoped_refptr<SVGImage> svg_image = SVGImage::CreateForTesting();
+  svg_image->SetData(
+      SharedBuffer::Create(base::span_from_cstring(
+          "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>")),
+      /*all_data_received=*/true);
+  Document* svg_document =
+      To<LocalFrame>(svg_image->GetPageForTesting()->MainFrame())
+          ->GetDocument();
+  ASSERT_LT(svg_document->Lifecycle().GetState(),
+            DocumentLifecycle::kPaintClean);
+
+  body->GetLayoutObject()->ImageNotifyFinished(
+      ImageResourceContent::CreateLoaded(svg_image));
+
+  EXPECT_LT(svg_document->Lifecycle().GetState(),
+            DocumentLifecycle::kPaintClean);
+}
+
+TEST_F(SVGImageTest, CreateViewInfoStripsFragmentDirective) {
+  static constexpr char kViewDocument[] = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+      <view id="named-view" viewBox="100 0 100 100"/>
+      <view id="view-with:~:in-id" viewBox="100 0 100 100"/>
+      <view id=":~:directive-only" viewBox="50 0 50 100"/>
+    </svg>
+  )SVG";
+  Load(base::span_from_cstring(kViewDocument), /*should_pause=*/false);
+
+  const KURL url_with_directive(
+      "https://example.com/icons.svg#named-view:~:text=foo");
+  const SVGImageViewInfo* view_info =
+      SVGImageForContainer::CreateViewInfo(GetImage(), url_with_directive);
+  ASSERT_TRUE(view_info);
+  ASSERT_TRUE(view_info->ViewSpec());
+  ASSERT_TRUE(view_info->Target());
+  EXPECT_EQ("named-view", view_info->Target()->GetIdAttribute());
+
+  // Strip the literal ":~:" directive before percent-decoding "%3A~%3A".
+  const SVGImageViewInfo* view_info_with_encoded_delimiter =
+      SVGImageForContainer::CreateViewInfo(
+          GetImage(), KURL("https://example.com/"
+                           "icons.svg#view-with%3A~%3Ain-id:~:text=foo"));
+  ASSERT_TRUE(view_info_with_encoded_delimiter);
+  ASSERT_TRUE(view_info_with_encoded_delimiter->ViewSpec());
+  ASSERT_TRUE(view_info_with_encoded_delimiter->Target());
+  EXPECT_EQ("view-with:~:in-id",
+            view_info_with_encoded_delimiter->Target()->GetIdAttribute());
+
+  // Stripping the directive leaves an empty fragment, so it must not match
+  // ":~:directive-only".
+  EXPECT_EQ(
+      nullptr,
+      SVGImageForContainer::CreateViewInfo(
+          GetImage(), KURL("https://example.com/icons.svg#:~:directive-only")));
+
+  ScopedSvgImageStripFragmentDirectiveForTest strip_fragment_directive(
+      /*enabled=*/false);
+  EXPECT_EQ(nullptr, SVGImageForContainer::CreateViewInfo(GetImage(),
+                                                          url_with_directive));
 }
 
 }  // namespace blink

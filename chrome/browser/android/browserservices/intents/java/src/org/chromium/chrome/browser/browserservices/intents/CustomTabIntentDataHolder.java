@@ -93,6 +93,8 @@ public class CustomTabIntentDataHolder implements Parcelable {
     public final boolean mTabbedCctAllowedByEmbedder;
     public final boolean mTabbedCctEnabledByEmbedder;
     public final @Nullable String mTabbedCctAccountId;
+    public final boolean mTabbedCctOpenTabSwitcher;
+    public final boolean mDisableAppTabRetention;
     public final @Nullable String mAuthRedirectScheme;
     public final @Nullable String mAuthRedirectHost;
     public final @Nullable String mAuthRedirectPath;
@@ -125,6 +127,7 @@ public class CustomTabIntentDataHolder implements Parcelable {
     public final @Nullable Integer mMaxResumptionTabs;
     public final @Nullable Long mResumptionTabTtlMs;
     public final @Nullable Integer mFedCmId;
+    public final @Nullable Bundle mInternalExtras;
 
     private CustomTabIntentDataHolder(Builder builder) {
         mSessionHolder = builder.mSessionHolder;
@@ -170,6 +173,8 @@ public class CustomTabIntentDataHolder implements Parcelable {
         mTabbedCctAllowedByEmbedder = builder.mTabbedCctAllowedByEmbedder;
         mTabbedCctEnabledByEmbedder = builder.mTabbedCctEnabledByEmbedder;
         mTabbedCctAccountId = builder.mTabbedCctAccountId;
+        mTabbedCctOpenTabSwitcher = builder.mTabbedCctOpenTabSwitcher;
+        mDisableAppTabRetention = builder.mDisableAppTabRetention;
         mAuthRedirectScheme = builder.mAuthRedirectScheme;
         mAuthRedirectHost = builder.mAuthRedirectHost;
         mAuthRedirectPath = builder.mAuthRedirectPath;
@@ -202,6 +207,7 @@ public class CustomTabIntentDataHolder implements Parcelable {
         mMaxResumptionTabs = builder.mMaxResumptionTabs;
         mResumptionTabTtlMs = builder.mResumptionTabTtlMs;
         mFedCmId = builder.mFedCmId;
+        mInternalExtras = builder.mInternalExtras;
     }
 
     private CustomTabIntentDataHolder(Parcel in) {
@@ -249,6 +255,8 @@ public class CustomTabIntentDataHolder implements Parcelable {
         mTabbedCctAllowedByEmbedder = in.readBoolean();
         mTabbedCctEnabledByEmbedder = in.readBoolean();
         mTabbedCctAccountId = in.readString();
+        mTabbedCctOpenTabSwitcher = in.readBoolean();
+        mDisableAppTabRetention = in.readBoolean();
         mAuthRedirectScheme = in.readString();
         mAuthRedirectHost = in.readString();
         mAuthRedirectPath = in.readString();
@@ -285,6 +293,7 @@ public class CustomTabIntentDataHolder implements Parcelable {
         mMaxResumptionTabs = readNullableInt(in);
         mResumptionTabTtlMs = readNullableLong(in);
         mFedCmId = readNullableInt(in);
+        mInternalExtras = in.readBundle(classLoader);
     }
 
     @Override
@@ -336,6 +345,8 @@ public class CustomTabIntentDataHolder implements Parcelable {
         dest.writeBoolean(mTabbedCctAllowedByEmbedder);
         dest.writeBoolean(mTabbedCctEnabledByEmbedder);
         dest.writeString(mTabbedCctAccountId);
+        dest.writeBoolean(mTabbedCctOpenTabSwitcher);
+        dest.writeBoolean(mDisableAppTabRetention);
         dest.writeString(mAuthRedirectScheme);
         dest.writeString(mAuthRedirectHost);
         dest.writeString(mAuthRedirectPath);
@@ -369,6 +380,7 @@ public class CustomTabIntentDataHolder implements Parcelable {
         writeNullableInt(dest, mMaxResumptionTabs);
         writeNullableLong(dest, mResumptionTabTtlMs);
         writeNullableInt(dest, mFedCmId);
+        dest.writeBundle(mInternalExtras);
     }
 
     @Override
@@ -643,6 +655,8 @@ public class CustomTabIntentDataHolder implements Parcelable {
         private boolean mTabbedCctAllowedByEmbedder;
         private boolean mTabbedCctEnabledByEmbedder;
         private @Nullable String mTabbedCctAccountId;
+        private boolean mTabbedCctOpenTabSwitcher;
+        private boolean mDisableAppTabRetention;
         private @Nullable String mAuthRedirectScheme;
         private @Nullable String mAuthRedirectHost;
         private @Nullable String mAuthRedirectPath;
@@ -681,6 +695,7 @@ public class CustomTabIntentDataHolder implements Parcelable {
         private @Nullable Integer mMaxResumptionTabs;
         private @Nullable Long mResumptionTabTtlMs;
         private @Nullable Integer mFedCmId;
+        private @Nullable Bundle mInternalExtras;
 
         public Builder setSessionHolder(@Nullable SessionHolder sessionHolder) {
             mSessionHolder = sessionHolder;
@@ -902,6 +917,16 @@ public class CustomTabIntentDataHolder implements Parcelable {
             return this;
         }
 
+        public Builder setTabbedCctOpenTabSwitcher(boolean tabbedCctOpenTabSwitcher) {
+            mTabbedCctOpenTabSwitcher = tabbedCctOpenTabSwitcher;
+            return this;
+        }
+
+        public Builder setDisableAppTabRetention(boolean disableAppTabRetention) {
+            mDisableAppTabRetention = disableAppTabRetention;
+            return this;
+        }
+
         public Builder setAuthRedirectScheme(@Nullable String authRedirectScheme) {
             mAuthRedirectScheme = authRedirectScheme;
             return this;
@@ -1064,6 +1089,11 @@ public class CustomTabIntentDataHolder implements Parcelable {
 
         public Builder setFedCmId(@Nullable Integer fedCmId) {
             mFedCmId = fedCmId;
+            return this;
+        }
+
+        public Builder setInternalExtras(@Nullable Bundle internalExtras) {
+            mInternalExtras = internalExtras;
             return this;
         }
 

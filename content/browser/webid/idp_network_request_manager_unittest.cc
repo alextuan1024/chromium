@@ -28,7 +28,7 @@
 #include "content/common/features.h"
 #include "content/public/browser/manifest_icon_downloader.h"
 #include "content/public/browser/weak_document_ptr.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/browser/webid/native_idp_fetcher.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/test_renderer_host.h"
@@ -313,10 +313,10 @@ class IdpNetworkRequestManagerTest : public RenderViewHostTestHarness {
         });
 
     std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-    manager->SendTokenRequest(token_endpoint, account, request, idp_blindness,
-                              std::move(callback), base::DoNothing(),
-                              base::DoNothing(),
-                              CreateErrorMetricsCallback(run_loop));
+    manager->SendTokenRequest(
+        token_endpoint, account, request, net::HttpRequestHeaders(),
+        idp_blindness, std::move(callback), base::DoNothing(),
+        base::DoNothing(), CreateErrorMetricsCallback(run_loop));
     run_loop.Run();
     return {std::move(fetch_status), std::move(token_result)};
   }
@@ -1138,6 +1138,68 @@ TEST_F(IdpNetworkRequestManagerTest, ParseWellKnown) {
             well_known.provider_urls);
 }
 
+// The optional `branding.icons` list in `.well-known/web-identity` uses the
+// FedCM config format. The best matching icon is selected and resolved against
+// the well-known URL, and a missing or malformed `branding` does not fail the
+// fetch.
+TEST_F(IdpNetworkRequestManagerTest, FetchWellKnownParsesBranding) {
+  struct {
+    const char* name;
+    const char* branding_member;  // Raw JSON, or nullptr to omit `branding`.
+    const char* expected_icon_url;
+  } kCases[] = {
+      {"absent", nullptr, ""},
+      {"not a dict", R"("logo.png")", ""},
+      {"no icons", R"({"background_color": "#fff"})", ""},
+      {"icons not a list", R"({"icons": "logo.png"})", ""},
+      {"single absolute icon",
+       R"({"icons": [{"url": "https://cdn.example/logo.png", "size": 40}]})",
+       "https://cdn.example/logo.png"},
+      {"relative icon is resolved",
+       R"({"icons": [{"url": "/logo.png", "size": 40}]})",
+       "https://idp.test/logo.png"},
+      {"prefers the ideal size",
+       R"({"icons": [{"url": "/32.png", "size": 32},
+                     {"url": "/40.png", "size": 40},
+                     {"url": "/96.png", "size": 96}]})",
+       "https://idp.test/40.png"},
+      {"accepts icon at minimum size",
+       R"({"icons": [{"url": "/20.png", "size": 20}]})",
+       "https://idp.test/20.png"},
+      {"rejects icons below the minimum size",
+       R"({"icons": [{"url": "/16.png", "size": 16}]})", ""},
+      {"rejects non-http icons",
+       R"({"icons": [{"url": "data:image/png;base64,AAAA", "size": 40}]})", ""},
+      {"rejects insecure icons",
+       R"({"icons": [{"url": "http://cdn.example/logo.png", "size": 40}]})",
+       ""},
+  };
+
+  for (const auto& test : kCases) {
+    SCOPED_TRACE(test.name);
+    std::string body = R"({"provider_urls": ["https://idp.test/fedcm.json"])";
+    if (test.branding_member) {
+      body += base::StrCat({R"(, "branding": )", test.branding_member});
+    }
+    body += "}";
+
+    auto [fetch_status, well_known] =
+        SendWellKnownRequestAndWaitForResponse(body.c_str());
+    EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+    EXPECT_EQ(GURL(test.expected_icon_url), well_known.brand_icon_url);
+  }
+
+  // Also parsed when `provider_urls` is omitted in favor of
+  // `accounts_endpoint` and `login_url`.
+  auto [fetch_status, well_known] = SendWellKnownRequestAndWaitForResponse(R"({
+    "accounts_endpoint": "/accounts.php",
+    "login_url": "/login",
+    "branding": {"icons": [{"url": "/logo.png", "size": 40}]}
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(GURL("https://idp.test/logo.png"), well_known.brand_icon_url);
+}
+
 // Test that the "alpha" value in the "branding" JSON is ignored.
 TEST_F(IdpNetworkRequestManagerTest, ParseConfigBrandingRemoveAlpha) {
   const char test_json[] = R"({
@@ -1700,6 +1762,63 @@ TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestWithCORS) {
   EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
   ASSERT_EQ("token", token_result.token);
   ASSERT_EQ(false, fetch_status.cors_error);
+}
+
+// Tests that, with IdP blindness, the token request is the Delegation API's
+// issuance request: it sends its JSON body and its extra headers, and doesn't
+// reveal the RP to the IdP.
+TEST_F(IdpNetworkRequestManagerTest, IssuanceRequest) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmDelegation);
+
+  const GURL issuance_endpoint(kTestTokenEndpoint);
+  bool called = false;
+  auto interceptor =
+      base::BindLambdaForTesting([&](const network::ResourceRequest& request) {
+        called = true;
+        EXPECT_EQ(issuance_endpoint, request.url);
+        EXPECT_EQ(network::mojom::RequestMode::kNoCors, request.mode);
+        ASSERT_TRUE(request.request_initiator);
+        EXPECT_TRUE(request.request_initiator->opaque());
+        EXPECT_EQ(
+            "application/json",
+            request.headers.GetHeader(net::HttpRequestHeaders::kContentType));
+        EXPECT_EQ("value", request.headers.GetHeader("Signature"));
+
+        ASSERT_NE(request.request_body, nullptr);
+        ASSERT_EQ(1ul, request.request_body->elements()->size());
+        const network::DataElement& elem =
+            request.request_body->elements()->at(0);
+        ASSERT_EQ(network::DataElement::Tag::kBytes, elem.type());
+        EXPECT_EQ(R"({"format":"hvt+jwt"})",
+                  elem.As<network::DataElementBytes>().AsStringPiece());
+      });
+  test_url_loader_factory().SetInterceptor(interceptor);
+  AddResponse(issuance_endpoint, net::HTTP_OK, "application/json",
+              R"({"issuance_token": "token"})");
+
+  net::HttpRequestHeaders extra_headers;
+  extra_headers.SetHeader("Signature", "value");
+
+  FetchStatus fetch_status;
+  TokenResult token_result;
+  base::RunLoop run_loop;
+  std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
+  manager->SendTokenRequest(
+      issuance_endpoint, "account", R"({"format":"hvt+jwt"})", extra_headers,
+      /*idp_blindness=*/true,
+      base::BindLambdaForTesting([&](FetchStatus status, TokenResult&& result) {
+        fetch_status = status;
+        token_result = std::move(result);
+        run_loop.Quit();
+      }),
+      base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
+  run_loop.Run();
+
+  ASSERT_TRUE(called);
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ("token", token_result.token);
 }
 
 // Tests the ID assertion request implementation when CORS is enforced on the
@@ -2373,10 +2492,10 @@ TEST_F(IdpNetworkRequestManagerTest, FetchingTokenLeadsToAContinuationUrl) {
   });
 
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
-                            std::move(callback), std::move(on_continue),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request", net::HttpRequestHeaders(), false,
+      std::move(callback), std::move(on_continue), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(TokenResponseType::
                 kTokenNotReceivedAndErrorNotReceivedAndContinueOnReceived,
@@ -2405,10 +2524,10 @@ TEST_F(IdpNetworkRequestManagerTest, FetchingTokenLeadsToARedirectToUrl) {
       });
 
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
-                            std::move(callback), base::DoNothing(),
-                            std::move(on_redirect),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request", net::HttpRequestHeaders(), false,
+      std::move(callback), base::DoNothing(), std::move(on_redirect),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(
       TokenResponseType::
@@ -2426,9 +2545,9 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithToken) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
+  manager->SendTokenRequest(token_endpoint, "account", "request",
+                            net::HttpRequestHeaders(), false, base::DoNothing(),
                             base::DoNothing(), base::DoNothing(),
-                            base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(
@@ -2447,9 +2566,9 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithErrorAndToken) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
+  manager->SendTokenRequest(token_endpoint, "account", "request",
+                            net::HttpRequestHeaders(), false, base::DoNothing(),
                             base::DoNothing(), base::DoNothing(),
-                            base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(
@@ -2467,9 +2586,9 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithError) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
+  manager->SendTokenRequest(token_endpoint, "account", "request",
+                            net::HttpRequestHeaders(), false, base::DoNothing(),
                             base::DoNothing(), base::DoNothing(),
-                            base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(
@@ -2498,7 +2617,8 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnCanBeRelativeUrl) {
   });
 
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request", false,
+  manager->SendTokenRequest(token_endpoint, "account", "request",
+                            net::HttpRequestHeaders(), false,
                             std::move(callback), std::move(on_continue),
                             base::DoNothing(), base::DoNothing());
   run_loop.Run();
@@ -2691,6 +2811,80 @@ TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestErrorWithLocalHostUrl) {
     ASSERT_TRUE(error_url_type());
     EXPECT_EQ(ErrorUrlType::kSameOrigin, *error_url_type());
   }
+}
+
+TEST_F(IdpNetworkRequestManagerTest,
+       IdAssertionRequestErrorWithNonHttpOrHttpsUrl) {
+  constexpr const char* kNonHttpUrls[] = {
+      "filesystem:https://idp.test/temporary/details.html",
+      "filesystem:https://cross-origin.idp.test/temporary/details.html",
+      "blob:https://idp.test/1234-5678",
+      "blob:https://cross-origin.idp.test/1234-5678",
+      "data:text/html,details",
+      "javascript:void(0)",
+      "file:///tmp/details.html",
+      "about:blank",
+  };
+
+  for (const char* non_http_url : kNonHttpUrls) {
+    SCOPED_TRACE(non_http_url);
+    std::string response = base::StringPrintf(
+        R"({
+          "error": {
+            "error": "invalid_request",
+            "url": "%s"
+          }
+        })",
+        non_http_url);
+    auto [fetch_status, token_result] = SendTokenRequestAndWaitForResponse(
+        "account", "request", net::HTTP_OK, "application/json",
+        response.c_str());
+
+    ASSERT_TRUE(token_result.error);
+    EXPECT_EQ("invalid_request", token_result.error->code);
+    EXPECT_EQ(GURL(), token_result.error->url);
+    EXPECT_EQ(TokenResponseType::
+                  kTokenNotReceivedAndErrorReceivedAndContinueOnNotReceived,
+              token_response_type());
+    ASSERT_TRUE(error_dialog_type());
+    EXPECT_EQ(ErrorDialogType::kInvalidRequestWithoutUrl, *error_dialog_type());
+    EXPECT_FALSE(error_url_type());
+  }
+}
+
+TEST_F(IdpNetworkRequestManagerTest,
+       FetchConfigRejectsNonHttpOrHttpsEndpoints) {
+  GURL config_url(kTestConfigUrl);
+  AddResponse(config_url, net::HTTP_OK, "application/json", R"({
+    "accounts_endpoint": "filesystem:https://idp.test/temporary/accounts",
+    "id_assertion_endpoint": "blob:https://idp.test/1234-5678",
+    "metrics_endpoint": "data:text/plain,metrics",
+    "login_url": "filesystem:https://idp.test/temporary/login.html"
+  })");
+
+  base::RunLoop run_loop;
+  FetchStatus parsed_fetch_status;
+  Endpoints parsed_endpoints;
+  IdentityProviderMetadata parsed_idp_metadata;
+  auto callback = base::BindLambdaForTesting(
+      [&](FetchStatus fetch_status, Endpoints endpoints,
+          IdentityProviderMetadata idp_metadata) {
+        parsed_fetch_status = fetch_status;
+        parsed_endpoints = std::move(endpoints);
+        parsed_idp_metadata = std::move(idp_metadata);
+        run_loop.Quit();
+      });
+
+  std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
+  manager->FetchConfig(config_url, kTestBrandIconIdealSize,
+                       kTestBrandIconMinimumSize, std::move(callback));
+  run_loop.Run();
+
+  EXPECT_EQ(ParseStatus::kSuccess, parsed_fetch_status.parse_status);
+  EXPECT_EQ(GURL(), parsed_endpoints.accounts);
+  EXPECT_EQ(GURL(), parsed_endpoints.token);
+  EXPECT_EQ(GURL(), parsed_endpoints.metrics);
+  EXPECT_EQ(GURL(), parsed_idp_metadata.idp_login_url);
 }
 
 TEST_F(IdpNetworkRequestManagerTest, IdAssertionResponse200NonParsable) {
@@ -2973,10 +3167,10 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenSuccess) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kSuccess, token_fetch_status.parse_status);
@@ -3012,10 +3206,10 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenFetchError) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kNoResponseError, token_fetch_status.parse_status);
@@ -3050,10 +3244,10 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenInvalidJson) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kInvalidResponseError,
@@ -3090,10 +3284,10 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenErrorResponse) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kSuccess, token_fetch_status.parse_status);
@@ -3127,9 +3321,9 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenContinueOn) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            base::DoNothing(), std::move(on_continue),
-                            base::DoNothing(),
+  manager->SendTokenRequest(token_endpoint, "account", "request_body",
+                            net::HttpRequestHeaders(), false, base::DoNothing(),
+                            std::move(on_continue), base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
   EXPECT_EQ(TokenResponseType::
@@ -3159,10 +3353,10 @@ TEST_F(IdpNetworkRequestManagerTest,
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kSuccess, token_fetch_status.parse_status);
@@ -3195,10 +3389,10 @@ TEST_F(IdpNetworkRequestManagerTest, NativeIdpTokenFallbackWhenDisabled) {
         run_loop.Quit();
       });
 
-  manager->SendTokenRequest(token_endpoint, "account", "request_body", false,
-                            std::move(callback), base::DoNothing(),
-                            base::DoNothing(),
-                            CreateErrorMetricsCallback(run_loop));
+  manager->SendTokenRequest(
+      token_endpoint, "account", "request_body", net::HttpRequestHeaders(),
+      false, std::move(callback), base::DoNothing(), base::DoNothing(),
+      CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
 
   EXPECT_EQ(ParseStatus::kSuccess, token_fetch_status.parse_status);

@@ -6,14 +6,24 @@
 #define COMPONENTS_OPTIMIZATION_GUIDE_CORE_MODEL_EXECUTION_MANIFEST_BROKER_MANIFEST_BROKER_STATE_H_
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "base/callback_list.h"
+#include "base/files/file_path.h"
+#include "base/functional/callback.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
+#include "base/timer/elapsed_timer.h"
+#include "base/types/expected.h"
 #include "components/component_updater/component_updater_service.h"
 #include "components/optimization_guide/core/model_execution/broker_init.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_monitor.h"
-#include "components/optimization_guide/core/model_execution/manifest_broker/manifest_solution_factory.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_validation.h"
 #include "components/optimization_guide/core/model_execution/on_device_capability.h"
 #include "components/optimization_guide/core/model_execution/on_device_model_access_controller.h"
@@ -32,11 +42,19 @@ class ManifestBrokerState final : public OnDeviceCapability,
                                   public OnDeviceModelControl,
                                   mojom::ModelBrokerDebug {
  public:
+  // Callback returning whether a model from the manifest is enabled for
+  // user-facing `OnDeviceModelControl` surfaces (e.g. client-side feature
+  // flags). Only filters `GetModels()`, `InstallCapability()`, and
+  // `UninstallCapability()`; does not gate background downloads or execution.
+  using IsModelEnabledCallback =
+      base::RepeatingCallback<bool(OnDeviceBaseModel, OnDeviceModelCategory)>;
+
   ManifestBrokerState(
       PrefService& local_state,
       std::unique_ptr<ManifestAssetManagerDelegate> delegate,
       on_device_model::ServiceClient::LaunchFn launch_fn,
-      component_updater::ComponentUpdateService* component_update_service);
+      component_updater::ComponentUpdateService* component_update_service,
+      IsModelEnabledCallback is_model_enabled);
   ~ManifestBrokerState() override;
 
   // OnDeviceCapability
@@ -94,13 +112,24 @@ class ManifestBrokerState final : public OnDeviceCapability,
   }
 
  private:
+  // Promotes initialization priority for disk checks, performance class, and
+  // manifest loading.
+  void PromoteInitialization();
   // Ensure any delayed initialization tasks are complete, then call `callback`.
   void EnsureInitialization(BrokerInit::TaskCallback callback);
-  // Called by ManifestMonitor whenever the Manifest is updated.
-  void OnManifestUpdated();
-  // Called whenever a ManifestSolutionFactory finishes loading its initial
-  // asset states and solution configs.
-  void OnSolutionFactoryInit();
+  // Escalates initialization on behalf of an active consumer.
+  void EnsureConsumerInitialization(BrokerInit::TaskCallback callback);
+  // Refreshes stale disk-space status and runs `callback` once updated (or
+  // immediately if `asset_manager_` is not yet created or status is fresh).
+  void EnsureDiskSpaceEvaluated(base::OnceClosure callback);
+  // Called by ManifestMonitor whenever the manifest or load error is updated.
+  void OnManifestUpdated(
+      base::expected<Manifest, Manifest::ParseError> manifest);
+  // Clears initialization disk-check priority and resolves queued init tasks.
+  void FinishManifestInitialization();
+  // Called whenever a PerManifestState's solution factory finishes loading its
+  // initial asset states and solution configs.
+  void OnSolutionFactoryInit(bool has_assets);
 
   on_device_model::Capabilities GetPossibleOnDeviceCapabilities() const;
 
@@ -118,22 +147,36 @@ class ManifestBrokerState final : public OnDeviceCapability,
       const std::string& use_case,
       mojo::PendingRemote<on_device_model::mojom::DownloadObserver> observer);
 
+  // Returns `asset_manager_` capabilities enabled by `is_model_enabled_`.
+  std::vector<std::pair<OnDeviceModelControl::ModelInfo, base::FilePath>>
+  GetVisibleCapabilities() const;
+  // Returns whether `base_model` is in `GetVisibleCapabilities()`.
+  bool IsModelVisible(OnDeviceBaseModel base_model) const;
+
   // Notify `debug_observers_` of changes to the broker's internal state.
   void NotifyObserversOfBrokerStateChange();
 
+  const base::ElapsedTimer construction_timer_;
   raw_ref<PrefService> local_state_;
   std::unique_ptr<ManifestAssetManagerDelegate> delegate_;
   on_device_model::ServiceClient service_client_;
+  base::CallbackListSubscription service_disconnect_subscription_;
   const raw_ptr<component_updater::ComponentUpdateService>
       component_update_service_;
+  IsModelEnabledCallback is_model_enabled_;
   UsageTracker usage_tracker_;
   OnDeviceModelAccessController access_controller_{*local_state_};
+  // Must outlive `model_broker_impl_` so Mojo receivers are closed before
+  // queued `BrokerInit` tasks holding response callbacks are destroyed.
+  BrokerInit broker_init_;
   ModelBrokerImpl model_broker_impl_;
   PerformanceClassifier performance_classifier_;
-  BrokerInit broker_init_;
+  // Unlike `broker_init_`, this resets for each replacement manifest.
+  bool manifest_initialization_complete_ = false;
   ManifestMonitor manifest_monitor_;
   ManifestValidator manifest_validator_;
   base::ObserverList<OnDeviceModelControl::Observer> model_observers_;
+  AssetLedger ledger_{*local_state_};
   std::unique_ptr<ManifestAssetManager> asset_manager_;
   mojo::ReceiverSet<ModelBrokerDebug> receivers_;
   mojo::RemoteSet<mojom::ModelBrokerDebugObserver> debug_observers_;

@@ -6,6 +6,7 @@
 
 #import "base/apple/bundle_locations.h"
 #import "base/apple/foundation_util.h"
+#import "base/check_op.h"
 #import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
@@ -37,6 +38,7 @@
 #import "ios/chrome/browser/collaboration/model/collaboration_service_factory.h"
 #import "ios/chrome/browser/collaboration/model/ios_collaboration_controller_delegate.h"
 #import "ios/chrome/browser/commerce/ui_bundled/price_card/price_card_mediator.h"
+#import "ios/chrome/browser/default_browser/promo/non_modal/model/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/favicon/model/ios_chrome_favicon_loader_factory.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/find_in_page/model/find_tab_helper.h"
@@ -45,8 +47,6 @@
 #import "ios/chrome/browser/history/ui_bundled/history_coordinator_factory.h"
 #import "ios/chrome/browser/history/ui_bundled/public/history_presentation_delegate.h"
 #import "ios/chrome/browser/incognito_reauth/ui_bundled/incognito_reauth_scene_agent.h"
-#import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
-#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/intelligence/page_action_menu/coordinator/page_action_menu_coordinator.h"
 #import "ios/chrome/browser/main/ui/browser_layout_view_controller.h"
 #import "ios/chrome/browser/menu/ui_bundled/tab_context_menu_delegate.h"
@@ -64,7 +64,6 @@
 #import "ios/chrome/browser/share_kit/model/share_kit_service_factory.h"
 #import "ios/chrome/browser/share_kit/model/share_kit_share_group_configuration.h"
 #import "ios/chrome/browser/shared/coordinator/alert/action_sheet_coordinator.h"
-#import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/browser_layout_state.h"
@@ -99,6 +98,7 @@
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator_delegate.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_params.h"
 #import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/browser/sync/model/session_sync_service_factory.h"
@@ -184,6 +184,7 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
                                   InactiveTabsCoordinatorDelegate,
                                   SceneStateObserver,
                                   SendTabToSelfCoordinatorDelegate,
+                                  SharingCoordinatorDelegate,
                                   TabContextMenuDelegate,
                                   TabGridCommands,
                                   TabGridTransitionLayoutProviding,
@@ -350,6 +351,9 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
 - (void)setIncognitoBrowser:(Browser*)incognitoBrowser {
   DCHECK(_incognitoGridCoordinator);
+  if ([self.sharingCoordinator isOffTheRecord]) {
+    [self stopSharingCoordinator];
+  }
   if (incognitoBrowser) {
     [incognitoBrowser->GetCommandDispatcher()
         startDispatchingToTarget:self
@@ -592,38 +596,23 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
       // When swapping between browsers (e.g. Regular <-> Incognito)
       // without going through the tab grid, we must manually swap the
       // container views in the hierarchy.
-      CGRect frame = self.browserLayoutViewController.view.frame;
       [self.browserLayoutViewController.view removeFromSuperview];
       [self.browserLayoutViewController removeFromParentViewController];
       self.browserLayoutViewController = viewController;
 
       UIViewController* parentViewController =
-          (IsChromeNextIaEnabled() && IsFullscreenRefactoringEnabled())
-              ? _viewController.parentViewController
-              : _viewController;
+          _viewController.parentViewController;
       [parentViewController addChildViewController:viewController];
-      if (IsChromeNextIaEnabled()) {
-        UIView* appContentGuide = [LayoutGuideCenterForScene(sceneState)
-            referencedViewUnderName:kAppContentGuide];
-        [appContentGuide addSubview:viewController.view];
-        if (IsFullscreenRefactoringEnabled()) {
-          AddSameConstraints(viewController.view, appContentGuide);
-        } else {
-          viewController.view.frame = frame;
-        }
-      } else {
-        [_viewController.view addSubview:viewController.view];
-        if (IsFullscreenRefactoringEnabled()) {
-          AddSameConstraints(viewController.view, _viewController.view);
-        } else {
-          viewController.view.frame = frame;
-        }
-      }
+      UIView* appContentGuide = [LayoutGuideCenterForScene(sceneState)
+          referencedViewUnderName:kAppContentGuide];
+      [appContentGuide addSubview:viewController.view];
+      AddSameConstraints(viewController.view, appContentGuide);
 
       [parentViewController.view layoutIfNeeded];
       [viewController didMoveToParentViewController:parentViewController];
     }
     _viewController.childViewControllerForStatusBarStyle = viewController;
+    _viewController.childViewControllerForStatusBarHidden = viewController;
     [_viewController setNeedsStatusBarAppearanceUpdate];
     if (completion) {
       completion();
@@ -660,12 +649,7 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
     }
 
     [strongSelf.delegate tabGridDismissTransitionDidEnd:strongSelf];
-    if (IsChromeNextIaEnabled() && !IsFullscreenRefactoringEnabled()) {
-      [strongSelf->_viewController setContentVisible:NO];
-    }
-    if (IsChromeNextIaEnabled()) {
-      [strongSelf showPage:strongSelf->_viewController.activePage animated:NO];
-    }
+    [strongSelf showPage:strongSelf->_viewController.activePage animated:NO];
     // In search mode, the tabgrid mode is not reset before the animation so
     // the animation can start from the correct cell. Once the animation is
     // complete, reset the tab grid mode.
@@ -698,7 +682,10 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   };
 
   _viewController.childViewControllerForStatusBarStyle =
-      self.browserLayoutViewController.browserViewController;
+      viewController.browserViewController;
+  // The browser layout hides the status bar in unfolded fullscreen on iPhone
+  // Duo.
+  _viewController.childViewControllerForStatusBarHidden = viewController;
 
   [_viewController contentWillDisappearAnimated:animated];
 
@@ -710,6 +697,29 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
 #pragma mark - Private
 
+// Stops and releases `self.sharingCoordinator`.
+- (void)stopSharingCoordinator {
+  SharingCoordinator* coordinator = self.sharingCoordinator;
+  coordinator.delegate = nil;
+  [coordinator stop];
+  self.sharingCoordinator = nil;
+}
+
+// Starts a new sharing coordinator for `browser` and `params` anchored to
+// `sourceItem`.
+- (void)startSharingCoordinatorWithBrowser:(Browser*)browser
+                                    params:(SharingParams*)params
+                                sourceItem:(UIView*)sourceItem {
+  [self stopSharingCoordinator];
+  SharingCoordinator* coordinator =
+      [[SharingCoordinator alloc] initWithBaseViewController:_viewController
+                                                     browser:browser
+                                                      params:params
+                                                  sourceItem:sourceItem];
+  coordinator.delegate = self;
+  self.sharingCoordinator = coordinator;
+  [coordinator start];
+}
 // Handles the completion of a guided tour step.
 - (void)guidedTourStepCompleted {
   [_guidedTourBubbleCoordinator stop];
@@ -783,15 +793,9 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
   SceneState* sceneState = browser->GetSceneState();
 
-  UIView* appContentView = IsChromeNextIaEnabled()
-                               ? [LayoutGuideCenterForScene(sceneState)
-                                     referencedViewUnderName:kAppContentGuide]
-                               : nil;
-
-  UIViewController* parentViewController = _viewController;
-  if (IsChromeNextIaEnabled() && IsFullscreenRefactoringEnabled()) {
-    parentViewController = _viewController.parentViewController;
-  }
+  UIView* appContentView = [LayoutGuideCenterForScene(sceneState)
+      referencedViewUnderName:kAppContentGuide];
+  UIViewController* parentViewController = _viewController.parentViewController;
 
   auto params = std::make_unique<TabGridTransitionHandlerInitParams>(
       direction, self.browserLayoutViewController, _viewController,
@@ -851,14 +855,7 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
             shouldDisplayAndroidTabsPrompt:
                 (BOOL)shouldDisplayBringAndroidTabsPrompt {
   _viewController.childViewControllerForStatusBarStyle = nil;
-
-  if (IsPageActionMenuEnabled() && !IsChromeNextIaEnabled()) {
-    id<GeminiCommands> geminiHandler = HandlerForProtocol(
-        self.regularBrowser->GetCommandDispatcher(), GeminiCommands);
-    [geminiHandler
-        hideFloatyIfInvokedAnimated:NO
-                         fromSource:gemini::FloatyUpdateSource::TabGrid];
-  }
+  _viewController.childViewControllerForStatusBarHidden = nil;
 
   __weak __typeof(self) weakSelf = self;
   ProceduralBlock transitionCompletionBlock = ^{
@@ -972,9 +969,6 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 // Activates the first tab of the currently visible tab group, if there is one
 // visible and if the current active tab is not part of the tab group.
 - (void)activateTabGroupWebStateIfNecessaryInPage:(TabGridPage)targetPage {
-  if (!IsChromeNextIaEnabled()) {
-    return;
-  }
   TabGridState* tabGridState =
       self.regularBrowser->GetSceneState().tabGridState;
   const TabGroup* visibleGroup = tabGridState.visibleTabGroup;
@@ -1005,6 +999,32 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   if (visibleGroup->range().valid()) {
     int firstTabIndex = visibleGroup->range().range_begin();
     webStateList->ActivateWebStateAt(firstTabIndex);
+  }
+}
+
+// Stops the history coordinator after dismissal and restores Tab Grid search
+// mode if the Tab Grid is still visible on the regular tabs page.
+- (void)historyDidDismiss {
+  // Save the string in the History search bar before switching back
+  // to TabGridMode::kSearch. See `-showHistoryForText:` for why presenting
+  // History switched from kSearch to kNormal.
+  HistoryCoordinator* historyCoordinator = self.historyCoordinator;
+  NSString* previousString = historyCoordinator.searchTerms;
+  [historyCoordinator stop];
+  self.historyCoordinator = nil;
+  // Only restore TabGridMode::kSearch if the current page is regular tabs and
+  // the Tab Grid is still visible; if `completion` dismissed the Tab Grid
+  // (e.g. opening a link from History in a tab), switching back to kSearch
+  // would focus the search bar and briefly flash the keyboard over the newly
+  // opened tab.
+  Browser* regularBrowser = self.regularBrowser;
+  if (_viewController.currentPage == TabGridPageRegularTabs && regularBrowser &&
+      regularBrowser->GetSceneState().tabGridState.tabGridVisible) {
+    [self setActiveMode:TabGridMode::kSearch];
+    // When setting TabGridMode to kSearch, the string in the search bar
+    // is initialized to an empty string, so we override with the previous
+    // string.
+    [_viewController.topToolbar setSearchBarText:previousString];
   }
 }
 
@@ -1062,6 +1082,8 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   [_toolbarsCoordinator start];
   _viewController.topToolbar = _toolbarsCoordinator.topToolbar;
   _viewController.bottomToolbar = _toolbarsCoordinator.bottomToolbar;
+  _viewController.verticalSidebarViewController =
+      _toolbarsCoordinator.verticalSidebarViewController;
 
   _regularGridCoordinator = [[RegularGridCoordinator alloc]
       initWithBaseViewController:_viewController
@@ -1161,10 +1183,6 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
   self.firstPresentation = YES;
 
-  if (!IsUseSceneViewControllerEnabled()) {
-    sceneState.window.rootViewController = _viewController;
-  }
-
   _mediator.regularPageMutator = _regularGridCoordinator.regularGridMediator;
   _mediator.incognitoPageMutator = self.incognitoTabsMediator;
   _mediator.tabGroupsPageMutator = _tabGroupsPanelCoordinator.mediator;
@@ -1205,8 +1223,7 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   _viewController.handler = nil;
   _viewController.geminiHandler = nil;
   _viewController = nil;
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator = nil;
+  [self stopSharingCoordinator];
   [self.sendTabToSelfCoordinator stop];
   self.sendTabToSelfCoordinator = nil;
   [self.incognitoBrowser->GetCommandDispatcher() stopDispatchingToTarget:self];
@@ -1371,17 +1388,16 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 - (void)baseGridMediator:(BaseGridMediator*)baseGridMediator
                shareURLs:(NSArray<URLWithTitle*>*)URLs
                   anchor:(UIView*)buttonAnchor {
+  Browser* browser = baseGridMediator.browser;
+  if (!browser) {
+    return;
+  }
   SharingParams* params = [[SharingParams alloc]
       initWithURLs:URLs
           scenario:SharingScenario::TabGridSelectionMode];
-
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator =
-      [[SharingCoordinator alloc] initWithBaseViewController:_viewController
-                                                     browser:self.regularBrowser
-                                                      params:params
-                                                  sourceItem:buttonAnchor];
-  [self.sharingCoordinator start];
+  [self startSharingCoordinatorWithBrowser:browser
+                                    params:params
+                                sourceItem:buttonAnchor];
 }
 
 - (void)dismissActionSheetCoordinator {
@@ -1391,8 +1407,7 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
 - (void)dismissPopovers {
   [self dismissActionSheetCoordinator];
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator = nil;
+  [self stopSharingCoordinator];
   [self.sendTabToSelfCoordinator stop];
   self.sendTabToSelfCoordinator = nil;
   [self.pageActionMenuCoordinator stop];
@@ -1529,28 +1544,11 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 
 - (void)closeHistoryWithCompletion:(ProceduralBlock)completion {
   __weak __typeof(self) weakSelf = self;
-  __weak __typeof(_viewController) weakViewController = _viewController;
   [self.historyCoordinator dismissWithCompletion:^{
     if (completion) {
       completion();
     }
-    // Save the string in the History search bar before switching back
-    // to TabGridMode::kSearch. See `-showHistoryForText:` for why presenting
-    // History switched from kSearch to kNormal.
-    NSString* previousString = self.historyCoordinator.searchTerms;
-    [weakSelf.historyCoordinator stop];
-    weakSelf.historyCoordinator = nil;
-    // Only if current page is TabGridPageRegularTabs, restore TabGridMode to
-    // kSearch to keep the tab search filter is still active, as we set
-    // TabGridMode to kNormal before opening history search. For other pages,
-    // there is no need to restore kSearch mode.
-    if (weakViewController.currentPage == TabGridPageRegularTabs) {
-      [weakSelf setActiveMode:TabGridMode::kSearch];
-      // When setting TabGridMode to kSearch, the string in the search bar
-      // is initialized to an empty string, so we override with the previous
-      // string
-      [weakViewController.topToolbar setSearchBarText:previousString];
-    }
+    [weakSelf historyDidDismiss];
   }];
 }
 
@@ -1563,17 +1561,18 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 - (void)shareURL:(const GURL&)URL
            title:(NSString*)title
         scenario:(SharingScenario)scenario
-        fromView:(UIView*)view {
+        fromView:(UIView*)view
+       incognito:(BOOL)incognito {
+  Browser* browser = incognito ? self.incognitoBrowser : self.regularBrowser;
+  if (!browser) {
+    return;
+  }
   SharingParams* params = [[SharingParams alloc] initWithURL:URL
                                                        title:title
                                                     scenario:scenario];
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator =
-      [[SharingCoordinator alloc] initWithBaseViewController:_viewController
-                                                     browser:self.regularBrowser
-                                                      params:params
-                                                  sourceItem:view];
-  [self.sharingCoordinator start];
+  [self startSharingCoordinatorWithBrowser:browser
+                                    params:params
+                                sourceItem:view];
 }
 
 - (void)removeSessionAtTableSectionWithIdentifier:(NSInteger)sectionIdentifier {
@@ -1670,21 +1669,6 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   [self.regularTabsMediator closeTabsExceptID:identifier];
 }
 
-- (void)deleteTabGroup:(base::WeakPtr<const TabGroup>)group
-            sourceView:(UIView*)sourceView {
-  [self.regularTabsMediator deleteTabGroup:group sourceView:sourceView];
-}
-
-- (void)leaveSharedTabGroup:(base::WeakPtr<const TabGroup>)group
-                 sourceView:(UIView*)sourceView {
-  [self.regularTabsMediator leaveSharedTabGroup:group sourceView:sourceView];
-}
-
-- (void)deleteSharedTabGroup:(base::WeakPtr<const TabGroup>)group
-                  sourceView:(UIView*)sourceView {
-  [self.regularTabsMediator deleteSharedTabGroup:group sourceView:sourceView];
-}
-
 - (void)closeTabGroup:(base::WeakPtr<const TabGroup>)group
             incognito:(BOOL)incognito {
   if (incognito) {
@@ -1693,17 +1677,6 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   }
 
   [self.regularTabsMediator closeTabGroup:group];
-}
-
-- (void)ungroupTabGroup:(base::WeakPtr<const TabGroup>)group
-              incognito:(BOOL)incognito
-             sourceView:(UIView*)sourceView {
-  if (incognito) {
-    [self.incognitoTabsMediator ungroupTabGroup:group sourceView:sourceView];
-    return;
-  }
-
-  [self.regularTabsMediator ungroupTabGroup:group sourceView:sourceView];
 }
 
 - (void)manageTabGroup:(base::WeakPtr<const TabGroup>)group {
@@ -1755,6 +1728,13 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
         [weakSelf.sendTabToSelfCoordinator start];
       },
       _viewController);
+}
+
+#pragma mark - SharingCoordinatorDelegate
+
+- (void)sharingCoordinatorShouldStop:(SharingCoordinator*)coordinator {
+  CHECK_EQ(self.sharingCoordinator, coordinator);
+  [self stopSharingCoordinator];
 }
 
 #pragma mark - SendTabToSelfCoordinatorDelegate
@@ -1895,12 +1875,8 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
   // being triggered on release after tabs have been closed and the button
   // disabled. Ensure that action is only taken on a valid state.
   if (![self tabsPresentForPage:targetPage]) {
-    if (!IsChromeNextIaEnabled()) {
-      return;
-    }
-
     // TODO(crbug.com/503398101): Fix the page transition being visible when
-    // the grid exits from the tab groups page with ChromeNextIa enabled.
+    // the grid exits from the tab groups page.
     if (self.regularBrowser->GetWebStateList()->empty()) {
       [self openLinkWithURL:GURL(kChromeUINewTabURL)];
       return;
@@ -2073,11 +2049,6 @@ bool FindNavigatorShouldBePresentedInBrowser(Browser* browser) {
 #pragma mark - TabGroupPositioner
 
 - (UIView*)viewAboveTabGroup {
-  if (IsChromeNextIaEnabled() && !IsFullscreenRefactoringEnabled()) {
-    SceneState* sceneState = self.regularBrowser->GetSceneState();
-    return [LayoutGuideCenterForScene(sceneState)
-        referencedViewUnderName:kAppContentGuide];
-  }
   return self.browserLayoutViewController.view;
 }
 

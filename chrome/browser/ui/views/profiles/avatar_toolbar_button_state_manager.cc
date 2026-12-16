@@ -4,7 +4,9 @@
 
 #include "chrome/browser/ui/views/profiles/avatar_toolbar_button_state_manager.h"
 
+#include <memory>
 #include <optional>
+#include <utility>
 
 #include "base/auto_reset.h"
 #include "base/callback_list.h"
@@ -14,7 +16,10 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ref.h"
+#include "base/memory/ref_counted_memory.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/scoped_observation.h"
@@ -84,6 +89,8 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
 #include "ui/base/ui_base_features.h"
+#include "ui/color/color_id.h"
+#include "ui/gfx/image/image.h"
 #include "ui/gfx/image/image_skia.h"
 
 namespace {
@@ -121,21 +128,6 @@ ProfileAttributesEntry* GetProfileAttributesEntry(Profile& profile) {
       profile.GetPath());
 }
 
-gfx::Image GetGaiaAccountImage(Profile* profile) {
-  signin::IdentityManager* identity_manager =
-      IdentityManagerFactory::GetForProfile(profile);
-  if (identity_manager &&
-      identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin)) {
-    return identity_manager
-        ->FindExtendedAccountInfoByAccountId(
-            identity_manager->GetPrimaryAccountId(
-                signin::ConsentLevel::kSignin))
-        .GetAvatarImage()
-        .value_or(gfx::Image());
-  }
-  return gfx::Image();
-}
-
 std::u16string GetShortProfileName(Profile& profile) {
   ProfileAttributesEntry* entry = GetProfileAttributesEntry(profile);
   // If the profile is being deleted, it doesn't matter what name is shown.
@@ -156,33 +148,6 @@ std::pair<gfx::Image, AvatarIconType> GetProfileAvatarImage(
             AvatarIconType::kPlaceholder};
   }
 
-  // TODO(crbug.com/40102223): it should suffice to call entry->GetAvatarIcon().
-  // For this to work well, this class needs to observe ProfileAttributesStorage
-  // instead of (or on top of) IdentityManager. Only then we can rely on |entry|
-  // being up to date (as the storage also observes IdentityManager so there's
-  // no guarantee on the order of notifications).
-  // Early-return here (rather than relying on GetAvatarIconWithType()) to avoid
-  // using a potentially stale |entry| for the GAIA picture check.
-  if (entry->IsUsingGAIAPicture() && entry->GetGAIAPicture()) {
-    return {*entry->GetGAIAPicture(), AvatarIconType::kNonPlaceholder};
-  }
-
-  // Show |user_identity_image| when the following conditions are satisfied:
-  //  - the user is migrated to Dice
-  //  - the user isn't syncing
-  //  - the profile icon wasn't explicitly changed
-  gfx::Image gaia_account_image = GetGaiaAccountImage(&profile);
-  if (!gaia_account_image.IsEmpty() &&
-      AccountConsistencyModeManager::IsDiceEnabledForProfile(&profile) &&
-      !IdentityManagerFactory::GetForProfile(&profile)->HasPrimaryAccount(
-          signin::ConsentLevel::kSync) &&
-      entry->IsUsingDefaultAvatar()) {
-    return {gaia_account_image, AvatarIconType::kNonPlaceholder};
-  }
-
-  // At this point, no GAIA picture or account image overrides the avatar,
-  // so the icon type is determined by
-  // ProfileAttributesEntry::GetAvatarIconWithType().
   return entry->GetAvatarIconWithType(
       preferred_size, /*use_high_res_file=*/true,
       GetPlaceholderAvatarIconParamsDependingOnTheme(
@@ -190,20 +155,93 @@ std::pair<gfx::Image, AvatarIconType> GetProfileAvatarImage(
           /*background_color_id=*/kColorToolbar, color_provider));
 }
 
+// Keeps the last toolbar icon rendered from a profile photo, so that refreshing
+// the button doesn't decode and resize the full-size photo again.
+class ToolbarAvatarCache : public base::SupportsUserData::Data {
+ public:
+  static ToolbarAvatarCache& GetOrCreateForProfile(Profile& profile) {
+    ToolbarAvatarCache* cache = static_cast<ToolbarAvatarCache*>(
+        profile.GetUserData(kToolbarAvatarCacheKey));
+    if (!cache) {
+      auto owned_cache = std::make_unique<ToolbarAvatarCache>();
+      cache = owned_cache.get();
+      profile.SetUserData(kToolbarAvatarCacheKey, std::move(owned_cache));
+    }
+    return *cache;
+  }
+
+  // Returns the last icon if `source`, `icon_size` and `dotted_ring_color`
+  // match the previous call. Otherwise, returns the result of `render`.
+  gfx::Image Get(const gfx::Image& source,
+                 int icon_size,
+                 std::optional<SkColor> dotted_ring_color,
+                 base::FunctionRef<gfx::Image()> render) {
+    // Photos loaded from disk are identified by their PNG bytes. Other images
+    // aren't cached, as As1xPNGBytes() would encode them.
+    scoped_refptr<base::RefCountedMemory> png;
+    if (source.HasRepresentation(gfx::Image::kImageRepPNG)) {
+      scoped_refptr<base::RefCountedMemory> bytes = source.As1xPNGBytes();
+      if (bytes->size() > 0) {
+        png = std::move(bytes);
+      }
+    }
+    if (png && png == png_ && icon_size == icon_size_ &&
+        dotted_ring_color == dotted_ring_color_ && !icon_.IsEmpty()) {
+      return icon_;
+    }
+    gfx::Image icon = render();
+    png_ = std::move(png);
+    icon_size_ = icon_size;
+    dotted_ring_color_ = dotted_ring_color;
+    icon_ = png_ ? icon : gfx::Image();
+    return icon;
+  }
+
+ private:
+  constexpr static const void* const kToolbarAvatarCacheKey =
+      &kToolbarAvatarCacheKey;
+
+  scoped_refptr<base::RefCountedMemory> png_;
+  int icon_size_ = 0;
+  std::optional<SkColor> dotted_ring_color_;
+  gfx::Image icon_;
+};
+
+std::pair<gfx::Image, AvatarIconType> GetProfileAvatarIcon(
+    Profile& profile,
+    const ui::ColorProvider& color_provider,
+    int icon_size) {
+  auto [image, type] =
+      GetProfileAvatarImage(profile, color_provider, icon_size);
+  gfx::Image icon = ToolbarAvatarCache::GetOrCreateForProfile(profile).Get(
+      image, icon_size, /*dotted_ring_color=*/std::nullopt, [&] {
+        return profiles::GetSizedAvatarIcon(image, icon_size, icon_size,
+                                            profiles::SHAPE_CIRCLE);
+      });
+  return {icon, type};
+}
+
 ui::ImageModel GetAvatarImageWithDottedRing(
     Profile& profile,
     const ui::ColorProvider& color_provider,
     int icon_size) {
-  // Square image with a dotted ring.
-  gfx::ImageSkia image_with_ring = profiles::GetAvatarWithDottedRing(
-      ui::ImageModel::FromImage(
-          GetProfileAvatarImage(profile, color_provider, icon_size).first),
-      icon_size,
-      /*has_padding=*/false, /*has_background=*/false, color_provider);
-  // Crop to a circle.
-  return ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
-      gfx::Image(image_with_ring), image_with_ring.size().width(),
-      image_with_ring.size().height(), profiles::AvatarShape::SHAPE_CIRCLE));
+  const gfx::Image image =
+      GetProfileAvatarImage(profile, color_provider, icon_size).first;
+  return ui::ImageModel::FromImage(
+      ToolbarAvatarCache::GetOrCreateForProfile(profile).Get(
+          image, icon_size,
+          color_provider.GetColor(ui::kColorSysStateInactiveRing), [&] {
+            // Square image with a dotted ring.
+            gfx::ImageSkia image_with_ring = profiles::GetAvatarWithDottedRing(
+                ui::ImageModel::FromImage(image), icon_size,
+                /*has_padding=*/false, /*has_background=*/false,
+                color_provider);
+            // Crop to a circle.
+            return profiles::GetSizedAvatarIcon(
+                gfx::Image(image_with_ring), image_with_ring.size().width(),
+                image_with_ring.size().height(),
+                profiles::AvatarShape::SHAPE_CIRCLE);
+          }));
 }
 
 // Adjust the layout insets so the the avatar rings fits comfortable
@@ -386,12 +424,9 @@ class EnterpriseIsolatedStateProvider : public PrivateBaseStateProvider {
       int icon_size,
       SkColor /*icon_color*/,
       const ui::ColorProvider& color_provider) const override {
-    auto [image, icon_type] = GetProfileAvatarImage(
+    auto [image, icon_type] = GetProfileAvatarIcon(
         *profile().GetOriginalProfile(), color_provider, icon_size);
-    ui::ImageModel avatar_model =
-        ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
-            image, icon_size, icon_size, profiles::SHAPE_CIRCLE));
-    return {avatar_model, icon_type};
+    return {ui::ImageModel::FromImage(image), icon_type};
   }
 
   std::u16string GetAvatarTooltipText() const override {
@@ -566,6 +601,14 @@ class OnSigninCoordinator : public signin::IdentityManager::Observer,
         return;
       case signin::PrimaryAccountChangeEvent::Type::kSet:
         has_signed_in_in_current_session_ = true;
+        // Smart Account Switching shows its own post-switch confirmation bubble
+        // and aligned avatar pill ("Account changed" or "Profile created"), so
+        // suppress the generic "Making Chrome yours" pill.
+        if (event.GetSetPrimaryAccountAccessPoint() ==
+            signin_metrics::AccessPoint::kAccountSwitchingPromo) {
+          Collapse();
+          return;
+        }
         Trigger();
         return;
       case signin::PrimaryAccountChangeEvent::Type::kCleared:
@@ -818,7 +861,20 @@ class ShowIdentityNameStateProvider : public StateProvider,
   // Should be called when the icon is updated. This may trigger the showing of
   // the identity name if waiting for the account image.
   void MaybeShowIdentityNameWhenImageReady() {
-    if (!waiting_for_image_ || GetGaiaAccountImage(&profile()).IsEmpty()) {
+    if (!waiting_for_image_) {
+      return;
+    }
+
+    ProfileAttributesEntry* entry = GetProfileAttributesEntry(profile());
+    if (!entry) {
+      return;
+    }
+
+    // Only wait for the GAIA picture if the profile would display it; custom
+    // local avatars are already ready and should not trigger loading an unused
+    // GAIA picture from disk.
+    if ((entry->IsUsingDefaultAvatar() || entry->IsUsingGAIAPicture()) &&
+        !entry->GetGAIAPicture()) {
       return;
     }
 
@@ -2098,10 +2154,8 @@ std::pair<ui::ImageModel, AvatarIconType> StateProvider::GetAvatarIcon(
     SkColor /*icon_color*/,
     const ui::ColorProvider& color_provider) const {
   auto [image, icon_type] =
-      GetProfileAvatarImage(profile(), color_provider, icon_size);
-  ui::ImageModel avatar_model =
-      ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
-          image, icon_size, icon_size, profiles::SHAPE_CIRCLE));
+      GetProfileAvatarIcon(profile(), color_provider, icon_size);
+  ui::ImageModel avatar_model = ui::ImageModel::FromImage(image);
 
   if (ShouldShowGradientAvatarRing()) {
     gfx::ImageSkia avatar_with_ai_ring =
@@ -2110,6 +2164,25 @@ std::pair<ui::ImageModel, AvatarIconType> StateProvider::GetAvatarIcon(
   }
 
   return {avatar_model, icon_type};
+}
+
+ui::ImageModel StateProvider::GetForcedColorsHoveredPlaceholderIcon(
+    int icon_size,
+    const ui::ColorProvider& color_provider) const {
+  const SkColor hovered_color =
+      color_provider.GetColor(kColorToolbarButtonIconHovered);
+  ui::ImageModel hovered_icon =
+      ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
+          profiles::GetPlaceholderAvatarIconWithColors(
+              hovered_color, hovered_color, icon_size,
+              profiles::PlaceholderAvatarIconParams{.has_padding = false,
+                                                    .has_background = false}),
+          icon_size, icon_size, profiles::SHAPE_CIRCLE));
+  if (ShouldShowGradientAvatarRing()) {
+    hovered_icon = ui::ImageModel::FromImageSkia(
+        AddLinearGradientRingToAvatar(hovered_icon, color_provider, icon_size));
+  }
+  return hovered_icon;
 }
 
 bool StateProvider::ShouldShowGradientAvatarRing() const {
@@ -2264,6 +2337,15 @@ base::ScopedClosureRunner AvatarToolbarButtonStateManager::SetExplicitState(
 bool AvatarToolbarButtonStateManager::HasExplicitButtonState() const {
   CHECK(current_active_state_pair_);
   return current_active_state_pair_->first == ButtonState::kExplicitTextShowing;
+}
+
+bool AvatarToolbarButtonStateManager::HasActivePromo() const {
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  auto it = states_.find(ButtonState::kPromo);
+  return it != states_.end() && it->second->IsActive();
+#else
+  return false;
+#endif
 }
 
 gfx::Insets AvatarToolbarButtonStateManager::GetLayoutInsets(

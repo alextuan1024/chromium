@@ -131,7 +131,6 @@ class ChromeMetricsServiceClient
   void LoadingStateChanged(bool is_loading) override;
   bool IsReportingPolicyManaged() override;
   metrics::EnableMetricsDefault GetMetricsReportingDefaultState() override;
-  bool IsOnCellularConnection() override;
   bool IsUkmAllowedForAllProfiles() override;
   bool IsDwaAllowedForAllProfiles() override;
   bool AreNotificationListenersEnabledOnAllProfiles() override;
@@ -139,11 +138,11 @@ class ChromeMetricsServiceClient
   std::string GetUploadSigningKey() override;
   static void SetNotificationListenerSetupFailedForTesting(
       bool simulate_failure);
-  bool ShouldResetClientIdsOnClonedInstall() override;
+  bool ShouldResetUkmClientIdOnClonedInstall() override;
   base::CallbackListSubscription AddOnClonedInstallDetectedCallback(
       base::OnceClosure callback) override;
 #if BUILDFLAG(IS_CHROMEOS)
-  bool IsUkmDebugDataAllowed() const override;
+  bool IsMetricsDebugDataAllowed() const override;
   bool ShouldUploadMetricsForUserId(const uint64_t user_id) override;
   void InitPerUserMetrics() override;
   void UpdateCurrentUserMetricsChoice(bool user_choice) override;

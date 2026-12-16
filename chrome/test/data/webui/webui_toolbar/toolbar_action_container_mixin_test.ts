@@ -2,15 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {CrLitElement, html} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import {assertEquals, assertFalse, assertThrows, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import {AnimationTracker, FlatEdge, ToolbarActionContainerMixin} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import type {KeyedActionState, ToolbarActionContainerMixinInterface} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {PinnedToolbarAction, PinnedToolbarActionEngagedIndicatorStyle} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {AnimationTracker, FlatEdge, PinnedToolbarAction, PinnedToolbarActionEngagedIndicatorStyle, ToolbarActionContainerMixin} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {KeyedActionState, ToolbarActionContainerMixinInterface} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 interface TestState {
   id: string;
@@ -697,7 +696,7 @@ suite('ToolbarActionContainerMixinTest', function() {
         forceVisible: false,
         icon: {handleId: 0n},
         isPinnedByDefaultIphAnchor: false,
-        highlighted: false,
+        isContextMenuVisible: false,
         text: '',
         flatEdge: FlatEdge.kNone,
       }];
@@ -708,6 +707,7 @@ suite('ToolbarActionContainerMixinTest', function() {
           action: PinnedToolbarAction.kNewIncognitoWindow,
           highlighted: false,
           enabled: true,
+          reorderable: true,
           activated: false,
           engagedIndicatorStyle:
               PinnedToolbarActionEngagedIndicatorStyle.kUnderline,
@@ -718,6 +718,7 @@ suite('ToolbarActionContainerMixinTest', function() {
           progressRing: null,
           badgeNumber: null,
           iconSizeDelta: 0,
+          isContextMenuVisible: false,
         },
       ];
       await microtasksFinished();
@@ -727,6 +728,7 @@ suite('ToolbarActionContainerMixinTest', function() {
           action: PinnedToolbarAction.kDivider,
           highlighted: false,
           enabled: false,
+          reorderable: false,
           activated: false,
           engagedIndicatorStyle:
               PinnedToolbarActionEngagedIndicatorStyle.kUnderline,
@@ -737,6 +739,7 @@ suite('ToolbarActionContainerMixinTest', function() {
           progressRing: null,
           badgeNumber: null,
           iconSizeDelta: 0,
+          isContextMenuVisible: false,
         },
       ];
       await microtasksFinished();

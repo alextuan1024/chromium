@@ -4,32 +4,41 @@
 #include "chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/base_paths.h"
 #include "base/command_line.h"
-#include "base/files/file_util.h"
-#include "base/files/scoped_temp_dir.h"
+#include "base/containers/flat_map.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/functional/function_ref.h"
 #include "base/i18n/language_tag.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
-#include "base/strings/stringprintf.h"
+#include "base/strings/strcat.h"
+#include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/metrics/user_action_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_command_line.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "base/test/values_test_util.h"
-#include "base/threading/thread_restrictions.h"
 #include "base/values.h"
 #include "chrome/browser/feedback/public/feedback_source.h"
 #include "chrome/browser/pdf/pdf_extension_test_util.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/readaloud/read_aloud_service.h"
+#include "chrome/browser/readaloud/read_aloud_service_factory.h"
 #include "chrome/browser/translate/chrome_translate_client.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
@@ -42,54 +51,77 @@
 #include "chrome/browser/ui/side_panel/side_panel_registry.h"
 #include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/toasts/api/toast_id.h"
+#include "chrome/browser/ui/toasts/toast_controller.h"
 #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/translate/translate_bubble_controller.h"
 #include "chrome/browser/ui/webui/feedback/feedback_dialog.h"
+#include "chrome/browser/ui/webui/side_panel/read_anything/mock_read_anything_untrusted_page.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/read_anything/read_anything.mojom-shared.h"
 #include "chrome/common/read_anything/read_anything.mojom.h"
+#include "chrome/common/read_anything/read_anything_util.h"
 #include "chrome/test/base/chrome_test_path_utils.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "chrome/test/user_education/mock_browser_user_education_interface.h"
 #include "components/feature_engagement/public/feature_constants.h"
+#include "components/keyed_service/core/keyed_service.h"
 #include "components/language_detection/core/constants.h"
-#include "components/pdf/browser/pdf_frame_util.h"
+#include "components/policy/core/browser/browser_policy_connector.h"
+#include "components/policy/core/common/mock_configuration_policy_provider.h"
+#include "components/policy/core/common/policy_map.h"
+#include "components/policy/core/common/policy_types.h"
+#include "components/policy/policy_constants.h"
+#include "components/prefs/pref_service.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/translate/content/browser/content_translate_driver.h"
 #include "components/translate/content/browser/translate_waiter.h"
 #include "components/translate/content/common/translate.mojom.h"
 #include "components/translate/core/browser/language_state.h"
+#include "components/translate/core/browser/translate_download_manager.h"
 #include "components/translate/core/browser/translate_manager.h"
+#include "components/translate/core/browser/translate_pref_names.h"
+#include "components/translate/core/browser/translate_script.h"
 #include "components/translate/core/common/language_detection_details.h"
 #include "components/translate/core/common/translate_errors.h"
 #include "components/translate/core/common/translate_features.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/result_codes.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test_utils.h"
+#include "content/public/test/no_renderer_crashes_assertion.h"
 #include "content/public/test/test_web_ui.h"
-#include "extensions/browser/mime_handler/mime_handler_stream_manager.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/test_support/test_utils.h"
-#include "net/base/filename_util.h"
 #include "net/dns/mock_host_resolver.h"
-#include "services/metrics/public/cpp/ukm_source_id.h"
+#include "pdf/buildflags.h"
+#include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+#include "services/network/test/test_url_loader_factory.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/accessibility/accessibility_features.h"
+#include "ui/accessibility/ax_enums.mojom-shared.h"
+#include "ui/accessibility/ax_node_data.h"
 #include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/ax_tree_id.h"
-#include "ui/accessibility/ax_updates_and_events.h"
+#include "ui/accessibility/ax_tree_update.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/clipboard_sequence_number_token.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+#include "url/gurl.h"
+#include "url/url_constants.h"
 #if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/speech/extension_api/tts_engine_extension_api.h"
 #include "chrome/browser/ui/webui/side_panel/read_anything/chrome_os_extension_wrapper.h"
@@ -108,93 +140,16 @@ namespace {
 
 using testing::_;
 
-class MockPage : public read_anything::mojom::UntrustedPage {
- public:
-  MockPage() = default;
-  ~MockPage() override = default;
+constexpr std::string_view kLinkClickHistogram =
+    "Accessibility.ReadAnything.RendererRequestForLinkClick.Result";
 
-  mojo::PendingRemote<read_anything::mojom::UntrustedPage> BindAndGetRemote() {
-    receiver_.reset();
-    return receiver_.BindNewPipeAndPassRemote();
-  }
+std::string GetHtmlId(const ui::AXNodeData& node) {
+  return node.GetStringAttribute(ax::mojom::StringAttribute::kHtmlId);
+}
 
-  MOCK_METHOD3(AccessibilityEventReceived,
-               void(const ui::AXTreeID& tree_id,
-                    const std::vector<ui::AXTreeUpdate>& updates,
-                    const std::vector<ui::AXEvent>& events));
-  MOCK_METHOD(void,
-              OnSettingsRestoredFromPrefs,
-              (read_anything::mojom::LineSpacing line_spacing,
-               read_anything::mojom::LetterSpacing letter_spacing,
-               const std::string& font,
-               double font_size,
-               bool links_enabled,
-               bool images_enabled,
-               read_anything::mojom::Colors color,
-               double speech_rate,
-               base::DictValue voices,
-               base::ListValue languages_enabled_in_pref,
-               read_anything::mojom::HighlightGranularity granularity,
-               read_anything::mojom::LineFocus last_non_disabled_line_focus,
-               bool line_focus_enabled));
-  MOCK_METHOD(void,
-              OnImageDataDownloaded,
-              (const ui::AXTreeID&, int, const SkBitmap&));
-  MOCK_METHOD3(OnActiveAXTreeIDChanged,
-               void(const ui::AXTreeID& tree_id,
-                    ukm::SourceId ukm_source_id,
-                    bool is_pdf));
-  MOCK_METHOD(void, OnAXTreeDestroyed, (const ui::AXTreeID&));
-  MOCK_METHOD(void, SetLanguageCode, (const std::string&));
-  MOCK_METHOD(void, SetDefaultLanguageCode, (const std::string&));
-  MOCK_METHOD(void, ScreenAIServiceReady, ());
-  MOCK_METHOD(
-      void,
-      OnReadingModeHidden,
-      (bool tab_active,
-       read_anything::mojom::ReadAnythingPresentationState presentation_state));
-  MOCK_METHOD(void, OnTabWillDetach, ());
-  MOCK_METHOD(void, OnTabMuteStateChange, (bool muted));
-  MOCK_METHOD(void,
-              OnGetVoicePackInfo,
-              (read_anything::mojom::VoicePackInfoPtr voice_pack_info));
-  MOCK_METHOD(void, OnPinStatusReceived, (bool pin_state), (override));
-
-#if BUILDFLAG(IS_CHROMEOS)
-  MOCK_METHOD(void, OnDeviceLocked, ());
-#else
-  MOCK_METHOD(void, OnTtsEngineInstalled, ());
-#endif
-  MOCK_METHOD(void,
-              UpdateContent,
-              (const std::string& title, const std::string& content));
-  MOCK_METHOD(void,
-              OnReadabilityDistillationStateChanged,
-              (read_anything::mojom::ReadAnythingDistillationState state),
-              (override));
-  MOCK_METHOD(void,
-              OnMainFrameSameDocumentNavigation,
-              (const GURL& url),
-              (override));
-  MOCK_METHOD(
-      void,
-      OnReadingModeShown,
-      (read_anything::mojom::ReadAnythingOpenTrigger open_trigger,
-       read_anything::mojom::ReadAnythingPresentationState presentation_state));
-  MOCK_METHOD(
-      void,
-      OnPresentationTransitioned,
-      (read_anything::mojom::ReadAnythingOpenTrigger open_trigger,
-       read_anything::mojom::ReadAnythingPresentationState presentation_state),
-      (override));
-  MOCK_METHOD(void,
-              OnTranslationStateChanged,
-              (bool is_translated),
-              (override));
-  MOCK_METHOD(void, OnTranslationFailed, (), (override));
-
-  mojo::Receiver<read_anything::mojom::UntrustedPage> receiver_{this};
-};
+std::string GetLinkRoleKey(const ui::AXNodeData& node) {
+  return node.role == ax::mojom::Role::kLink ? "link" : "";
+}
 
 #if BUILDFLAG(IS_CHROMEOS)
 class MockChromeOsExtensionWrapper : public ChromeOsExtensionWrapper {
@@ -240,7 +195,6 @@ class TestReadAnythingUntrustedPageHandler
                                          test_web_ui,
                                          /*use_screen_ai_service=*/false) {}
 #endif
-  using ReadAnythingUntrustedPageHandler::OnImageDataDownloaded;
 };
 
 class FakeTtsEngineDelegate : public content::TtsEngineDelegate {
@@ -290,12 +244,15 @@ class FakeTtsEngineDelegate : public content::TtsEngineDelegate {
   std::string last_requested_uninstall_ = "";
 };
 
+}  // namespace
+
 // TODO: b/40927698 - Add more tests.
 class ReadAnythingUntrustedPageHandlerTest : public InProcessBrowserTest {
  public:
   ReadAnythingUntrustedPageHandlerTest() {
     std::vector<base::test::FeatureRef> enabled_features = {
-        features::kReadAnythingImprovedUi};
+        features::kReadAnythingImprovedUi,
+        features::kPdfAccessibilityHeuristicEnhancements};
     std::vector<base::test::FeatureRef> disabled_features;
     scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
     // `TestReadAnythingUntrustedPageHandler` disables ScreenAI service, which
@@ -334,11 +291,14 @@ class ReadAnythingUntrustedPageHandlerTest : public InProcessBrowserTest {
     test_web_ui_ = std::make_unique<content::TestWebUI>();
     test_web_ui_->set_web_contents(web_contents_.get());
 
-    // Normally this would be done by the glue class as it
-    // creates the WebView, but this unit test skips that step.
-    ReadAnythingControllerGlue::CreateForWebContents(
-        web_contents_.get(),
-        ReadAnythingController::From(browser()->GetActiveTabInterface()));
+    // Normally GetOrCreateWebUIWrapper() creates the WebUI, sets the WebUI
+    // owner, and attaches the glue, but this test skips that step.
+    auto* controller =
+        ReadAnythingController::From(browser()->GetActiveTabInterface());
+    ReadAnythingControllerGlue::CreateForWebContents(web_contents_.get(),
+                                                     controller);
+    controller->set_web_ui_owner(
+        ReadAnythingController::WebUiOwner::kController);
   }
 
   void TearDownOnMainThread() override {
@@ -522,21 +482,127 @@ class ReadAnythingUntrustedPageHandlerTest : public InProcessBrowserTest {
     handler_->UninstallVoice(language);
   }
 
-  void AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details) {
-    handler_->AccessibilityEventReceived(details);
+  void ClickLinkAndFlush(const ui::AXTreeID& tree_id, ui::AXNodeID node_id) {
+    handler_remote_->OnLinkClicked(tree_id, node_id);
+    handler_remote_.FlushForTesting();
   }
 
-  void OnImageDataDownloaded(const ui::AXTreeID& target_tree_id,
-                             ui::AXNodeID node_id,
-                             int id,
-                             int http_status_code,
-                             const GURL& image_url,
-                             const std::vector<SkBitmap>& bitmaps,
-                             const std::vector<gfx::Size>& sizes) {
-    static_cast<TestReadAnythingUntrustedPageHandler*>(handler_.get())
-        ->OnImageDataDownloaded(target_tree_id, node_id, id, http_status_code,
-                                image_url, bitmaps, sizes);
+  void CrashRenderFrame(content::RenderFrameHost* rfh) {
+    content::ScopedAllowRendererCrashes allow_crashes(rfh->GetProcess());
+    content::RenderFrameDeletedObserver deleted_observer(rfh);
+    ASSERT_TRUE(rfh->GetProcess()->Shutdown(content::RESULT_CODE_KILLED));
+    ASSERT_TRUE(deleted_observer.WaitUntilDeleted());
   }
+
+  // Runs `trigger` and waits until `expected_tree_id` reports a node for every
+  // key in `keys`, where `get_key` returns a node's key. Resets the mock
+  // callback before returning so later events cannot access the local map.
+  base::flat_map<std::string, ui::AXNodeID> RunAndWaitForNodes(
+      base::FunctionRef<void()> trigger,
+      const ui::AXTreeID& expected_tree_id,
+      base::span<const std::string_view> keys,
+      base::FunctionRef<std::string(const ui::AXNodeData&)> get_key) {
+    base::flat_map<std::string, ui::AXNodeID> node_ids;
+    ON_CALL(page_, AccessibilityEventReceived)
+        .WillByDefault([&](const ui::AXTreeID& tree_id,
+                           const std::vector<ui::AXTreeUpdate>& updates,
+                           const std::vector<ui::AXEvent>&) {
+          if (tree_id != expected_tree_id) {
+            return;
+          }
+          for (const ui::AXTreeUpdate& update : updates) {
+            for (const ui::AXNodeData& node : update.nodes) {
+              std::string key = get_key(node);
+              if (std::ranges::contains(keys, key)) {
+                node_ids[std::move(key)] = node.id;
+              }
+            }
+          }
+        });
+    trigger();
+    EXPECT_TRUE(
+        base::test::RunUntil([&]() { return node_ids.size() == keys.size(); }));
+    ON_CALL(page_, AccessibilityEventReceived).WillByDefault(testing::Return());
+    return node_ids;
+  }
+
+  base::flat_map<std::string, ui::AXNodeID> SetUpHandlerAndWaitForNodesByHtmlId(
+      const ui::AXTreeID& expected_tree_id,
+      base::span<const std::string_view> html_ids) {
+    return RunAndWaitForNodes([this]() { SetUpHandler(); }, expected_tree_id,
+                              html_ids, &GetHtmlId);
+  }
+
+  // Runs `script` in `contents` and appends a marker paragraph so we can wait
+  // until the bridge has received the resulting accessibility updates.
+  void ExecJsAndWaitForAccessibilityUpdate(content::WebContents* contents,
+                                           const ui::AXTreeID& tree_id,
+                                           std::string_view script) {
+    constexpr std::array<std::string_view, 1> kMarkerIds = {"ax-update-marker"};
+    const base::flat_map<std::string, ui::AXNodeID> marker_ids =
+        RunAndWaitForNodes(
+            [&]() {
+              ASSERT_TRUE(
+                  content::ExecJs(contents, base::StrCat({script, R"(
+                    document.getElementById('ax-update-marker')?.remove();
+                    const marker = document.createElement('p');
+                    marker.id = 'ax-update-marker';
+                    marker.textContent = 'done';
+                    document.body.appendChild(marker);
+                  )"}),
+                                  content::EXECUTE_SCRIPT_NO_USER_GESTURE));
+            },
+            tree_id, kMarkerIds, &GetHtmlId);
+    ASSERT_EQ(marker_ids.size(), kMarkerIds.size());
+  }
+
+  void SetBodyHtml(const content::ToRenderFrameHost& target,
+                   const std::string& html) {
+    ASSERT_TRUE(content::ExecJs(
+        target, content::JsReplace("document.body.innerHTML = $1;", html),
+        content::EXECUTE_SCRIPT_NO_USER_GESTURE));
+  }
+
+  bool EvalBoolWithoutUserGesture(content::WebContents* contents,
+                                  std::string_view script) {
+    return content::EvalJs(contents, script,
+                           content::EXECUTE_SCRIPT_NO_USER_GESTURE)
+        .ExtractBool();
+  }
+
+#if BUILDFLAG(ENABLE_PDF)
+  // Sets up the handler and waits for the first node with `role` in
+  // `pdf_tree_id` to be received via AccessibilityEventReceived().
+  ui::AXNodeID SetUpHandlerAndFindPdfNodeWithRole(
+      const ui::AXTreeID& pdf_tree_id,
+      ax::mojom::Role role) {
+    ui::AXNodeID found_node_id = ui::kInvalidAXNodeID;
+    EXPECT_CALL(page_, AccessibilityEventReceived)
+        .WillRepeatedly([&](const ui::AXTreeID& tree_id,
+                            const std::vector<ui::AXTreeUpdate>& updates,
+                            const std::vector<ui::AXEvent>&) {
+          if (tree_id != pdf_tree_id || found_node_id != ui::kInvalidAXNodeID) {
+            return;
+          }
+          for (const auto& update : updates) {
+            for (const auto& node : update.nodes) {
+              if (node.role == role) {
+                found_node_id = node.id;
+                return;
+              }
+            }
+          }
+        });
+    SetUpHandler();
+    EXPECT_TRUE(base::test::RunUntil(
+        [&]() { return found_node_id != ui::kInvalidAXNodeID; }));
+    // Clear the expectation before returning: the lambda above captures local
+    // variables (`found_node_id` and `role`) by reference, so leaving it
+    // active would access destroyed stack memory on later accessibility events.
+    testing::Mock::VerifyAndClearExpectations(&page_);
+    return found_node_id;
+  }
+#endif  // BUILDFLAG(ENABLE_PDF)
 
   void OnActiveAXTreeIDChanged() { handler_->OnActiveAXTreeIDChanged(); }
 
@@ -570,11 +636,21 @@ class ReadAnythingUntrustedPageHandlerTest : public InProcessBrowserTest {
     return pdf_extension_test_util::GetOnlyPdfExtensionHost(web_contents);
   }
 
+  // Returns the PDF content frame, unlike LoadPdf() which returns the PDF
+  // extension host. Returns nullptr if the PDF fails to load.
+  content::RenderFrameHost* LoadPdfAndGetContentFrame(const GURL& url) {
+    if (!LoadPdf(url)) {
+      return nullptr;
+    }
+    return pdf_extension_test_util::GetOnlyPdfPluginFrame(
+        browser()->tab_strip_model()->GetActiveWebContents());
+  }
+
  protected:
 #if BUILDFLAG(IS_CHROMEOS)
   raw_ptr<MockChromeOsExtensionWrapper> extension_wrapper_ptr_ = nullptr;
 #endif
-  testing::NiceMock<MockPage> page_;
+  testing::NiceMock<MockReadAnythingUntrustedPage> page_;
   FakeTtsEngineDelegate engine_delegate_;
   mojo::Remote<read_anything::mojom::UntrustedPageHandler> handler_remote_;
   std::unique_ptr<ReadAnythingUntrustedPageHandler> handler_;
@@ -586,6 +662,8 @@ class ReadAnythingUntrustedPageHandlerTest : public InProcessBrowserTest {
   std::vector<mojo::PendingReceiver<translate::mojom::TranslateAgent>>
       translate_agent_receivers_;
 };
+
+namespace {
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        OnHandlerConstructed_SendsStoredPrefs) {
@@ -707,38 +785,26 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        NavigateToPdfAfterHandlerCreated_NotifiesOfPdfChange) {
   ASSERT_TRUE(embedded_test_server()->Start());
   handler_ = CreateHandler();
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
 
   EXPECT_CALL(page_, OnActiveAXTreeIDChanged(_, _, /*is_pdf=*/false)).Times(1);
   ui::AXTreeID notified_pdf_tree_id;
   EXPECT_CALL(page_, OnActiveAXTreeIDChanged(_, _, /*is_pdf=*/true))
       .WillOnce(testing::SaveArg<0>(&notified_pdf_tree_id));
 
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-  handler_->DidStopLoading();
-
-  content::RenderFrameHost* pdf_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(web_contents);
+  content::RenderFrameHost* pdf_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
   ASSERT_TRUE(pdf_rfh);
-  EXPECT_EQ(notified_pdf_tree_id, pdf_rfh->GetAXTreeID());
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return notified_pdf_tree_id == pdf_rfh->GetAXTreeID(); }));
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        NavigateToPdfBeforeHandlerCreated_NotifiesOfPdfChange) {
   ASSERT_TRUE(embedded_test_server()->Start());
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-
-  content::RenderFrameHost* pdf_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(web_contents);
+  content::RenderFrameHost* pdf_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
   ASSERT_TRUE(pdf_rfh);
+
   EXPECT_CALL(page_, OnActiveAXTreeIDChanged(pdf_rfh->GetAXTreeID(), _,
                                              /*is_pdf=*/true))
       .Times(1);
@@ -750,15 +816,10 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        OnActiveAXTreeIDChanged_NotifiesOfPdfChange) {
   ASSERT_TRUE(embedded_test_server()->Start());
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-
-  content::RenderFrameHost* pdf_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(web_contents);
+  content::RenderFrameHost* pdf_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
   ASSERT_TRUE(pdf_rfh);
+
   EXPECT_CALL(page_, OnActiveAXTreeIDChanged(pdf_rfh->GetAXTreeID(), _,
                                              /*is_pdf=*/true))
       .Times(2);
@@ -769,29 +830,23 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   handler_->OnActiveAXTreeIDChanged();
 }
 
-// Deleting the PDF content frame must clear the cached "found a PDF frame"
-// state, otherwise the handler stops looking for a content frame and never
-// notifies of the PDF again.
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       PdfContentFrameDeleted_ChecksForPdfContentAgain) {
+                       HtmlWithIframePdf_NotTreatedAsPdf) {
   ASSERT_TRUE(embedded_test_server()->Start());
   content::WebContents* web_contents =
       browser()->tab_strip_model()->GetActiveWebContents();
   ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
+      browser(), embedded_test_server()->GetURL("/pdf/test-iframe.html")));
+  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
+  content::RenderFrameHost* iframe = content::ChildFrameAt(main_frame, 0);
+  ASSERT_TRUE(iframe);
+  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(iframe));
 
-  content::RenderFrameHost* pdf_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(web_contents);
-  ASSERT_TRUE(pdf_rfh);
-  // Once on construction, then again after the content frame is deleted.
-  EXPECT_CALL(page_, OnActiveAXTreeIDChanged(pdf_rfh->GetAXTreeID(), _,
-                                             /*is_pdf=*/true))
-      .Times(2);
-
+  EXPECT_CALL(page_, OnActiveAXTreeIDChanged(main_frame->GetAXTreeID(), _,
+                                             /*is_pdf=*/false))
+      .Times(1);
+  EXPECT_CALL(page_, OnActiveAXTreeIDChanged(_, _, /*is_pdf=*/true)).Times(0);
   handler_ = CreateHandler();
-  handler_->RenderFrameDeleted(pdf_rfh);
-  handler_->DidStopLoading();
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -1310,151 +1365,6 @@ IN_PROC_BROWSER_TEST_F(
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       AccessibilityEventReceived) {
-  handler_ = CreateHandler();
-  content::RenderFrameHost* main_frame = browser()
-                                             ->tab_strip_model()
-                                             ->GetActiveWebContents()
-                                             ->GetPrimaryMainFrame();
-
-  ui::AXUpdatesAndEvents details;
-  details.events = {};
-  details.updates = {};
-  details.ax_tree_id = main_frame->GetAXTreeID();
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  EXPECT_CALL(page_, AccessibilityEventReceived(details.ax_tree_id, _, _))
-      .Times(testing::AtLeast(1));
-  AccessibilityEventReceived(details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       AccessibilityEventReceived_UnknownTreeNotForwarded) {
-  handler_ = CreateHandler();
-
-  ui::AXUpdatesAndEvents details;
-  details.events = {};
-  details.updates = {};
-  details.ax_tree_id = ui::AXTreeID::CreateNewAXTreeID();
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  EXPECT_CALL(page_, AccessibilityEventReceived(details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       AccessibilityEventReceived_OtherTabNotForwarded) {
-  handler_ = CreateHandler();
-
-  ui_test_utils::NavigateToURLWithDisposition(
-      browser(), GURL(url::kAboutBlankURL),
-      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
-
-  content::RenderFrameHost* second_tab_main_frame = browser()
-                                                        ->tab_strip_model()
-                                                        ->GetActiveWebContents()
-                                                        ->GetPrimaryMainFrame();
-
-  ui::AXUpdatesAndEvents details;
-  details.events = {};
-  details.updates = {};
-  details.ax_tree_id = second_tab_main_frame->GetAXTreeID();
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  EXPECT_CALL(page_, AccessibilityEventReceived(details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       AccessibilityEventReceived_CrossSiteIframeNotForwarded) {
-  base::FilePath test_data_dir;
-  ASSERT_TRUE(
-      base::PathService::Get(base::DIR_SRC_TEST_DATA_ROOT, &test_data_dir));
-  embedded_test_server()->ServeFilesFromDirectory(
-      test_data_dir.AppendASCII("content/test/data/"));
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  GURL url = embedded_test_server()->GetURL(
-      "a.com", "/cross_site_iframe_factory.html?a(b)");
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
-
-  handler_ = CreateHandler();
-
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
-  ASSERT_TRUE(child_frame);
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectations below are checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  ui::AXUpdatesAndEvents main_details;
-  main_details.ax_tree_id = main_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(main_details.ax_tree_id, _, _))
-      .Times(testing::AtLeast(1));
-  AccessibilityEventReceived(main_details);
-  page_.receiver_.FlushForTesting();
-
-  ui::AXUpdatesAndEvents child_details;
-  child_details.ax_tree_id = child_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(child_details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(child_details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(
-    ReadAnythingUntrustedPageHandlerTest,
-    AccessibilityEventReceived_SameSiteCrossOriginIframeNotForwarded) {
-  base::FilePath test_data_dir;
-  ASSERT_TRUE(
-      base::PathService::Get(base::DIR_SRC_TEST_DATA_ROOT, &test_data_dir));
-  embedded_test_server()->ServeFilesFromDirectory(
-      test_data_dir.AppendASCII("content/test/data/"));
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  GURL url = embedded_test_server()->GetURL(
-      "a.com", "/cross_site_iframe_factory.html?a.com(sub.a.com)");
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
-
-  handler_ = CreateHandler();
-
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
-  ASSERT_TRUE(child_frame);
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  ui::AXUpdatesAndEvents child_details;
-  child_details.ax_tree_id = child_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(child_details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(child_details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        AccessibilityEventReceived_SameOriginIframeForwarded) {
   base::HistogramTester histogram_tester;
   base::FilePath test_data_dir;
@@ -1468,29 +1378,22 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       "a.com", "/cross_site_iframe_factory.html?a(a)");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
 
-  SetUpHandler();
-
   content::WebContents* web_contents =
       browser()->tab_strip_model()->GetActiveWebContents();
   content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
   content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
   ASSERT_TRUE(child_frame);
+  SetBodyHtml(child_frame, R"(<a id="link" href="#clicked">Link</a>)");
 
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-  ui::AXUpdatesAndEvents child_details;
-  child_details.ax_tree_id = child_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(child_details.ax_tree_id, _, _))
-      .Times(testing::AtLeast(1));
-  AccessibilityEventReceived(child_details);
-  page_.receiver_.FlushForTesting();
+  // The child frame's link node is forwarded and can be clicked.
+  const ui::AXTreeID child_tree_id = child_frame->GetAXTreeID();
+  constexpr std::array<std::string_view, 1> kHtmlIds = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(child_tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
 
-  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
-  GrantUserActivation(rfh);
-  handler_remote_->OnLinkClicked(child_frame->GetAXTreeID(),
-                                 /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  ClickLinkAndFlush(child_tree_id, node_ids.at("link"));
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForLinkClick.Result",
       ReadAnythingRendererRequestResult::kAllowed,
@@ -1547,197 +1450,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       "Accessibility.ReadAnything.RendererRequestForImageDataDownload.Result",
       ReadAnythingRendererRequestResult::kNotObservedTree,
       /*expected_bucket_count=*/1);
-
-  handler_remote_->ScrollToTargetNode(child_tree_id, /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
-      ReadAnythingRendererRequestResult::kNotObservedTree,
-      /*expected_bucket_count=*/1);
-}
-
-IN_PROC_BROWSER_TEST_F(
-    ReadAnythingUntrustedPageHandlerTest,
-    AccessibilityEventReceived_OpaqueMainFrameSubframeNotForwarded) {
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GURL("data:text/html,<iframe srcdoc='hello'></iframe>")));
-
-  handler_ = CreateHandler();
-
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
-  ASSERT_TRUE(child_frame);
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  ui::AXUpdatesAndEvents child_details;
-  child_details.ax_tree_id = child_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(child_details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(child_details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(
-    ReadAnythingUntrustedPageHandlerTest,
-    AccessibilityEventReceived_FileSchemeSubframeNotForwarded) {
-  base::ScopedAllowBlockingForTesting allow_blocking;
-  base::ScopedTempDir temp_dir;
-  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
-
-  base::FilePath b_html = temp_dir.GetPath().AppendASCII("b.html");
-  ASSERT_TRUE(base::WriteFile(b_html, "<html><body>Subframe</body></html>"));
-
-  base::FilePath a_html = temp_dir.GetPath().AppendASCII("a.html");
-  std::string a_content = base::StringPrintf(
-      "<html><body><iframe src=\"%s\"></iframe></body></html>",
-      net::FilePathToFileURL(b_html).spec().c_str());
-  ASSERT_TRUE(base::WriteFile(a_html, a_content));
-
-  ASSERT_TRUE(
-      ui_test_utils::NavigateToURL(browser(), net::FilePathToFileURL(a_html)));
-
-  handler_ = CreateHandler();
-
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
-  ASSERT_TRUE(child_frame);
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectation below is checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  ui::AXUpdatesAndEvents child_details;
-  child_details.ax_tree_id = child_frame->GetAXTreeID();
-  EXPECT_CALL(page_, AccessibilityEventReceived(child_details.ax_tree_id, _, _))
-      .Times(0);
-  AccessibilityEventReceived(child_details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       AccessibilityEventReceived_PdfFramesForwarded) {
-  ASSERT_TRUE(embedded_test_server()->Start());
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-
-  handler_ = CreateHandler();
-
-  content::RenderFrameHost* pdf_plugin_frame =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(web_contents);
-  ASSERT_TRUE(pdf_plugin_frame);
-
-  // The observed tab also sends its own accessibility events while the test
-  // runs; allow those so only the expectations below are checked.
-  EXPECT_CALL(page_, AccessibilityEventReceived).Times(testing::AnyNumber());
-
-  ui::AXUpdatesAndEvents plugin_details;
-  plugin_details.ax_tree_id = pdf_plugin_frame->GetAXTreeID();
-  EXPECT_CALL(page_,
-              AccessibilityEventReceived(plugin_details.ax_tree_id, _, _))
-      .Times(testing::AtLeast(1));
-  AccessibilityEventReceived(plugin_details);
-  page_.receiver_.FlushForTesting();
-
-  content::RenderFrameHost* pdf_extension_host =
-      pdf_frame_util::FindFullPagePdfExtensionHost(web_contents);
-  ASSERT_TRUE(pdf_extension_host);
-
-  ui::AXUpdatesAndEvents extension_details;
-  extension_details.ax_tree_id = pdf_extension_host->GetAXTreeID();
-  EXPECT_CALL(page_,
-              AccessibilityEventReceived(extension_details.ax_tree_id, _, _))
-      .Times(testing::AtLeast(1));
-  AccessibilityEventReceived(extension_details);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       TreeRemoved_OnlyForwardsSentTrees) {
-  handler_ = CreateHandler();
-  auto* registry = ui::AXActionHandlerRegistry::GetInstance();
-
-  // Unknown/unsent tree ID is not forwarded.
-  ui::AXTreeID random_id = ui::AXTreeID::CreateNewAXTreeID();
-  EXPECT_CALL(page_, OnAXTreeDestroyed(random_id)).Times(0);
-  registry->RemoveAXTreeID(random_id);
-  page_.receiver_.FlushForTesting();
-
-  // Main frame tree sent during construction is forwarded.
-  content::RenderFrameHost* main_frame = browser()
-                                             ->tab_strip_model()
-                                             ->GetActiveWebContents()
-                                             ->GetPrimaryMainFrame();
-  ui::AXTreeID main_tree_id = main_frame->GetAXTreeID();
-  EXPECT_CALL(page_, OnAXTreeDestroyed(main_tree_id)).Times(1);
-  registry->RemoveAXTreeID(main_tree_id);
-  page_.receiver_.FlushForTesting();
-
-  // Removing the same tree ID again produces no call.
-  EXPECT_CALL(page_, OnAXTreeDestroyed(main_tree_id)).Times(0);
-  registry->RemoveAXTreeID(main_tree_id);
-  page_.receiver_.FlushForTesting();
-
-  // Tree for an event that was dropped is not forwarded.
-  ui::AXTreeID dropped_tree_id = ui::AXTreeID::CreateNewAXTreeID();
-  ui::AXUpdatesAndEvents dropped_details;
-  dropped_details.ax_tree_id = dropped_tree_id;
-  AccessibilityEventReceived(dropped_details);
-  page_.receiver_.FlushForTesting();
-
-  EXPECT_CALL(page_, OnAXTreeDestroyed(dropped_tree_id)).Times(0);
-  registry->RemoveAXTreeID(dropped_tree_id);
-  page_.receiver_.FlushForTesting();
-}
-
-IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
-                       OnImageDataDownloaded_FrameGone_NoCrash) {
-  base::FilePath test_data_dir;
-  ASSERT_TRUE(
-      base::PathService::Get(base::DIR_SRC_TEST_DATA_ROOT, &test_data_dir));
-  embedded_test_server()->ServeFilesFromDirectory(
-      test_data_dir.AppendASCII("content/test/data/"));
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  GURL url = embedded_test_server()->GetURL(
-      "a.com", "/cross_site_iframe_factory.html?a(a)");
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
-
-  SetUpHandler();
-
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
-  ASSERT_TRUE(child_frame);
-
-  const ui::AXTreeID child_tree_id = child_frame->GetAXTreeID();
-
-  // Remove the iframe so the frame is no longer part of the page.
-  ASSERT_TRUE(content::ExecJs(web_contents,
-                              "document.querySelector('iframe').remove();"));
-
-  // Completing the download after the frame is gone should safely return
-  // without crashing or forwarding to page_.
-  SkBitmap bitmap;
-  bitmap.allocN32Pixels(10, 10);
-  std::vector<SkBitmap> bitmaps = {bitmap};
-  std::vector<gfx::Size> sizes = {gfx::Size(10, 10)};
-
-  EXPECT_CALL(page_, OnImageDataDownloaded(_, _, _)).Times(0);
-  OnImageDataDownloaded(child_tree_id, /*node_id=*/1, /*id=*/0,
-                        /*http_status_code=*/200, GURL(), bitmaps, sizes);
-  page_.receiver_.FlushForTesting();
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -2326,17 +2038,15 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   auto* controller =
       ReadAnythingController::From(browser()->GetActiveTabInterface());
   ReadAnythingContentsWrapper web_ui = controller->GetOrCreateWebUIWrapper(
-      ReadAnythingController::PresentationState::kInSidePanel);
+      ReadAnythingController::WebUiOwner::kSidePanel);
   Activate(true);
   page_.receiver_.FlushForTesting();
   // A closing side panel returns the WebUI before the session ends.
   controller->TransferWebUiOwnership(
-      std::move(web_ui),
-      ReadAnythingController::PresentationState::kInSidePanel);
+      std::move(web_ui), ReadAnythingController::WebUiOwner::kSidePanel);
 
-  EXPECT_CALL(page_,
-              OnReadingModeHidden(
-                  true, ReadAnythingController::PresentationState::kInactive))
+  EXPECT_CALL(page_, OnReadingModeHidden(
+                         true, ReadAnythingController::WebUiOwner::kController))
       .Times(1);
   Activate(false);
   page_.receiver_.FlushForTesting();
@@ -2406,7 +2116,7 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   // The side panel keeps the WebUI while its tab is in the background.
   ReadAnythingContentsWrapper web_ui =
       original_controller->GetOrCreateWebUIWrapper(
-          ReadAnythingController::PresentationState::kInSidePanel);
+          ReadAnythingController::WebUiOwner::kSidePanel);
 
   // Open a new tab.
   ui_test_utils::NavigateToURLWithDisposition(
@@ -2414,10 +2124,8 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
 
-  EXPECT_CALL(
-      page_,
-      OnReadingModeHidden(
-          false, ReadAnythingController::PresentationState::kInSidePanel))
+  EXPECT_CALL(page_, OnReadingModeHidden(
+                         false, ReadAnythingController::WebUiOwner::kSidePanel))
       .Times(1);
   // Indicate the original tab is now hidden.
   original_controller->OnEntryHidden();
@@ -2428,8 +2136,7 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
             ReadAnythingController::From(browser()->GetActiveTabInterface()));
 
   original_controller->TransferWebUiOwnership(
-      std::move(web_ui),
-      ReadAnythingController::PresentationState::kInSidePanel);
+      std::move(web_ui), ReadAnythingController::WebUiOwner::kSidePanel);
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -2537,8 +2244,8 @@ IN_PROC_BROWSER_TEST_F(
   handler_->OnDistillationStateChanged(
       read_anything::mojom::ReadAnythingDistillationState::kDistillationEmpty);
 
-  EXPECT_EQ(controller->GetPresentationState(),
-            ReadAnythingController::PresentationState::kInSidePanel);
+  EXPECT_EQ(controller->GetWebUiOwner(),
+            ReadAnythingController::WebUiOwner::kSidePanel);
 }
 
 IN_PROC_BROWSER_TEST_F(
@@ -2554,31 +2261,86 @@ IN_PROC_BROWSER_TEST_F(
       read_anything::mojom::ReadAnythingDistillationState::
           kDistillationWithContent);
 
-  EXPECT_EQ(controller->GetPresentationState(),
-            ReadAnythingController::PresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller->GetWebUiOwner(),
+            ReadAnythingController::WebUiOwner::kImmersiveOverlay);
 }
 
 class ReadAnythingUntrustedPageHandlerTranslateEntryPointTest
     : public ReadAnythingUntrustedPageHandlerTest {
  public:
-  ReadAnythingUntrustedPageHandlerTranslateEntryPointTest()
-      : ReadAnythingUntrustedPageHandlerTest(
-            {features::kReadAnythingTranslateEntryPoint}) {}
+  explicit ReadAnythingUntrustedPageHandlerTranslateEntryPointTest(
+      std::vector<base::test::FeatureRef> enabled_features =
+          {features::kReadAnythingTranslation},
+      std::vector<base::test::FeatureRef> disabled_features = {})
+      : ReadAnythingUntrustedPageHandlerTest(std::move(enabled_features),
+                                             std::move(disabled_features)) {}
+
+  void SetUpInProcessBrowserTestFixture() override {
+    ReadAnythingUntrustedPageHandlerTest::SetUpInProcessBrowserTestFixture();
+    policy_provider_.SetDefaultReturns(
+        /*is_initialization_complete_return=*/true,
+        /*is_first_policy_load_complete_return=*/true);
+    policy::BrowserPolicyConnector::SetPolicyProviderForTesting(
+        &policy_provider_);
+  }
+
+  void SetUpOnMainThread() override {
+    ReadAnythingUntrustedPageHandlerTest::SetUpOnMainThread();
+    ASSERT_TRUE(embedded_test_server()->Start());
+    translate::TranslateManager::SetIgnoreMissingKeyForTesting(true);
+  }
+
+  void TearDownOnMainThread() override {
+    translate::TranslateManager::SetIgnoreMissingKeyForTesting(false);
+    ReadAnythingUntrustedPageHandlerTest::TearDownOnMainThread();
+  }
+
+  void SetTranslateEnabledPolicy(bool enabled) {
+    policy::PolicyMap policies;
+    policies.Set(policy::key::kTranslateEnabled, policy::POLICY_LEVEL_MANDATORY,
+                 policy::POLICY_SCOPE_USER, policy::POLICY_SOURCE_CLOUD,
+                 base::Value(enabled), nullptr);
+    policy_provider_.UpdateChromePolicy(policies);
+  }
+
+  void ClearPolicies() {
+    policy_provider_.UpdateChromePolicy(policy::PolicyMap());
+  }
+
+  void NavigateAndWaitForLanguage(const GURL& url) {
+    translate::TranslateWaiter translate_waiter(
+        GetChromeTranslateClient()->translate_driver(),
+        translate::TranslateWaiter::WaitEvent::kLanguageDetermined);
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+    translate_waiter.Wait();
+  }
+
+  void RequestTranslationOverMojo() {
+    handler_remote_->OnTranslationRequested();
+    handler_remote_.FlushForTesting();
+  }
+
+  bool QueryCanManuallyTranslate() {
+    base::test::TestFuture<bool> future;
+    handler_remote_->CanManuallyTranslate(future.GetCallback());
+    return future.Get();
+  }
+
+ private:
+  testing::NiceMock<policy::MockConfigurationPolicyProvider> policy_provider_;
 };
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
                        OnTranslationRequested_TranslatesMainPage) {
-  // Navigate to a simple page and set up the handler.
-  ASSERT_TRUE(embedded_test_server()->Start());
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/simple.html")));
-  translate::TranslateManager::SetIgnoreMissingKeyForTesting(true);
-
+  // Navigate to a simple page and wait for language detection so the page is
+  // manually translatable.
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
   handler_ = CreateHandler();
+
   TranslateController* controller = TranslateController::From(browser());
   EXPECT_TRUE(!controller || !controller->GetTranslateBubble());
 
-  OnTranslationRequested();
+  RequestTranslationOverMojo();
 
   // Translation is requested on the tab, which also covers the reading mode
   // content. See ContentTranslateDriver::GetTranslateAgents().
@@ -2594,6 +2356,168 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
   controller = TranslateController::From(browser());
   ASSERT_NE(controller, nullptr);
   EXPECT_NE(controller->GetTranslateBubble(), nullptr);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+                       OnTranslationRequested_BlockedByTranslateEnabledPolicy) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  SetTranslateEnabledPolicy(false);
+  handler_ = CreateHandler();
+
+  RequestTranslationOverMojo();
+
+  ChromeTranslateClient* main_translate_client = GetChromeTranslateClient();
+  ASSERT_NE(main_translate_client, nullptr);
+  EXPECT_FALSE(main_translate_client->GetLanguageState().translate_enabled());
+
+  TranslateController* controller = TranslateController::From(browser());
+  EXPECT_TRUE(!controller || !controller->GetTranslateBubble());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+    OnTranslationRequested_AllowedAfterPolicyUnsetWithUserPrefFalse) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
+      translate::prefs::kOfferTranslateEnabled, false);
+  SetTranslateEnabledPolicy(false);
+  handler_ = CreateHandler();
+
+  RequestTranslationOverMojo();
+  TranslateController* controller = TranslateController::From(browser());
+  EXPECT_TRUE(!controller || !controller->GetTranslateBubble());
+
+  // Clearing the mandatory policy restores manual translation even though the
+  // unmanaged user preference remains false.
+  ClearPolicies();
+  RequestTranslationOverMojo();
+  controller = TranslateController::From(browser());
+  ASSERT_NE(controller, nullptr);
+  EXPECT_NE(controller->GetTranslateBubble(), nullptr);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+                       OnTranslationRequested_BlockedOnUntranslatableUrl) {
+  ASSERT_TRUE(
+      ui_test_utils::NavigateToURL(browser(), GURL("chrome://version")));
+  handler_ = CreateHandler();
+
+  RequestTranslationOverMojo();
+
+  TranslateController* controller = TranslateController::From(browser());
+  EXPECT_TRUE(!controller || !controller->GetTranslateBubble());
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+                       CanManuallyTranslate_ReturnsTrueOnTranslatablePage) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  handler_ = CreateHandler();
+
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+    CanManuallyTranslate_ReflectsTranslateEnabledPolicyAndUnset) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  handler_ = CreateHandler();
+
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+
+  // Unmanaged user preference false does not block manual translation.
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
+      translate::prefs::kOfferTranslateEnabled, false);
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+
+  // Mandatory TranslateEnabled=false disables manual translation.
+  SetTranslateEnabledPolicy(false);
+  EXPECT_FALSE(QueryCanManuallyTranslate());
+
+  // Mandatory TranslateEnabled=true re-enables manual translation.
+  SetTranslateEnabledPolicy(true);
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+
+  // Disabling via policy and then unsetting it while the unmanaged user pref
+  // remains false restores manual translation.
+  SetTranslateEnabledPolicy(false);
+  EXPECT_FALSE(QueryCanManuallyTranslate());
+  ClearPolicies();
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+                       CanManuallyTranslate_UpdatesAcrossNavigation) {
+  ASSERT_TRUE(
+      ui_test_utils::NavigateToURL(browser(), GURL("chrome://version")));
+  handler_ = CreateHandler();
+
+  EXPECT_FALSE(QueryCanManuallyTranslate());
+
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+
+  ASSERT_TRUE(
+      ui_test_utils::NavigateToURL(browser(), GURL("chrome://version")));
+  EXPECT_FALSE(QueryCanManuallyTranslate());
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTranslateEntryPointTest,
+                       CanManuallyTranslate_ReturnsFalseAfterTabDiscarded) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  tabs::TabInterface* tab = browser()->GetActiveTabInterface();
+  handler_ = CreateHandler();
+  EXPECT_TRUE(QueryCanManuallyTranslate());
+
+  // Switch away from the tab so it can be discarded.
+  ui_test_utils::NavigateToURLWithDisposition(
+      browser(), GURL(url::kAboutBlankURL),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
+  ASSERT_NE(browser()->GetActiveTabInterface(), tab);
+
+  std::unique_ptr<content::WebContents> new_contents =
+      content::WebContents::Create(
+          content::WebContents::CreateParams(browser()->GetProfile()));
+  browser()->tab_strip_model()->DiscardWebContents(tab->GetContents(),
+                                                   std::move(new_contents));
+
+  EXPECT_FALSE(QueryCanManuallyTranslate());
+}
+
+class ReadAnythingUntrustedPageHandlerTranslateEntryPointDisabledTest
+    : public ReadAnythingUntrustedPageHandlerTranslateEntryPointTest {
+ public:
+  ReadAnythingUntrustedPageHandlerTranslateEntryPointDisabledTest()
+      : ReadAnythingUntrustedPageHandlerTranslateEntryPointTest(
+            /*enabled_features=*/{},
+            /*disabled_features=*/{features::kReadAnythingTranslation}) {}
+};
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerTranslateEntryPointDisabledTest,
+    OnTranslationRequested_ReportsBadMessageWhenFlagDisabled) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  handler_ = CreateHandler();
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  handler_remote_->OnTranslationRequested();
+  EXPECT_EQ("Translate entry point not enabled",
+            bad_message_observer.WaitForBadMessage());
+
+  TranslateController* controller = TranslateController::From(browser());
+  EXPECT_TRUE(!controller || !controller->GetTranslateBubble());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerTranslateEntryPointDisabledTest,
+    CanManuallyTranslate_ReportsBadMessageWhenFlagDisabled) {
+  NavigateAndWaitForLanguage(embedded_test_server()->GetURL("/simple.html"));
+  handler_ = CreateHandler();
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  handler_remote_->CanManuallyTranslate(base::DoNothing());
+  EXPECT_EQ("Translate entry point not enabled",
+            bad_message_observer.WaitForBadMessage());
 }
 
 class ReadAnythingUntrustedPageHandlerSendFeedbackTest
@@ -2695,10 +2619,9 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerSendFeedbackTest,
 
   base::DictValue diagnostics =
       base::test::ParseJsonDict(*extra_diagnostics_str);
-  EXPECT_EQ(
-      diagnostics.FindInt("presentation_state"),
-      std::to_underlying(
-          ReadAnythingController::PresentationState::kInImmersiveOverlay));
+  EXPECT_EQ(diagnostics.FindInt("presentation_state"),
+            std::to_underlying(
+                ReadAnythingController::WebUiOwner::kImmersiveOverlay));
   EXPECT_EQ(diagnostics.FindInt("distillation_state"),
             std::to_underlying(expected_distillation_state));
   EXPECT_EQ(diagnostics.FindBool("is_pdf"), false);
@@ -2878,6 +2801,25 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerPdfTranslationStateTest,
   FlushAndVerifyPage();
 
   EXPECT_CALL(page_, OnTranslationFailed()).Times(0);
+  // Reported both when the page becomes translated and when the translation
+  // finishes.
+  EXPECT_CALL(page_, OnTranslationStateChanged(true))
+      .Times(testing::AtLeast(1));
+  FinishTabTranslation(translate::TranslateErrors::NONE);
+  FlushAndVerifyPage();
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerPdfTranslationStateTest,
+                       TabRetranslationSucceeded_SendsTranslatedAgain) {
+  TranslateTab();
+  EXPECT_CALL(page_, OnTranslationStateChanged(true)).Times(1);
+  handler_ = CreateHandler();
+  FlushAndVerifyPage();
+
+  // Finishing a translation of an already-translated tab (e.g. after Reading
+  // Mode redistills a translated PDF) still notifies the page so it exits
+  // kAwaiting.
+  EXPECT_CALL(page_, OnTranslationFailed()).Times(0);
   EXPECT_CALL(page_, OnTranslationStateChanged(true)).Times(1);
   FinishTabTranslation(translate::TranslateErrors::NONE);
   FlushAndVerifyPage();
@@ -2950,13 +2892,57 @@ IN_PROC_BROWSER_TEST_F(
   FlushAndVerifyPage();
 }
 
+class FakeTranslateAgent : public translate::mojom::TranslateAgent {
+ public:
+  mojo::PendingRemote<translate::mojom::TranslateAgent> BindToNewRemote() {
+    receiver_.reset();
+    return receiver_.BindNewPipeAndPassRemote();
+  }
+
+  void TranslateFrame(const std::string& translate_script,
+                      const std::string& source_lang,
+                      const std::string& target_lang,
+                      TranslateFrameCallback callback) override {
+    translate_count_++;
+    std::move(callback).Run(/*cancelled=*/false, source_lang, target_lang,
+                            translate::TranslateErrors::NONE);
+  }
+
+  void RevertTranslation() override { revert_count_++; }
+
+#if BUILDFLAG(ENABLE_PDF)
+  void PdfPageCaptured(const std::u16string& contents,
+                       const std::string& pdf_lang,
+                       const GURL& url) override {}
+#endif
+
+  void FlushForTesting() { receiver_.FlushForTesting(); }
+
+  int translate_count() const { return translate_count_; }
+  int revert_count() const { return revert_count_; }
+  void ResetCounts() {
+    translate_count_ = 0;
+    revert_count_ = 0;
+  }
+
+ private:
+  int translate_count_ = 0;
+  int revert_count_ = 0;
+  mojo::Receiver<translate::mojom::TranslateAgent> receiver_{this};
+};
+
 class ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest
     : public ReadAnythingUntrustedPageHandlerTest {
  public:
   ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest()
       : ReadAnythingUntrustedPageHandlerTest(
-            {features::kReadAnythingTranslateEntryPoint,
+            {features::kReadAnythingTranslation,
              translate::kEnableTranslatePdf}) {}
+
+  void TearDownOnMainThread() override {
+    translate::TranslateDownloadManager::GetInstance()->ResetForTesting();
+    ReadAnythingUntrustedPageHandlerTest::TearDownOnMainThread();
+  }
 
  protected:
   // Loads a PDF in the tab, registers a side panel translate agent with the
@@ -2976,16 +2962,13 @@ class ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest
     // Reading Mode's page isn't loaded in these tests, so register a side panel
     // agent so that ContentTranslateDriver::MaybeTriggerPendingPdfTranslation()
     // can translate.
-    mojo::PendingRemote<translate::mojom::TranslateAgent> side_panel_agent;
-    side_panel_agent_receiver_ =
-        side_panel_agent.InitWithNewPipeAndPassReceiver();
     translate::LanguageDetectionDetails side_panel_details;
     side_panel_details.url =
         GURL("chrome-untrusted://read-anything-side-panel.top-chrome/");
     side_panel_details.adopted_language = "en";
     side_panel_details.is_model_reliable = true;
     chrome_translate_client->translate_driver()->RegisterPage(
-        std::move(side_panel_agent), side_panel_details, true);
+        side_panel_agent_.BindToNewRemote(), side_panel_details, true);
 
     handler_ = CreateHandler();
 
@@ -3001,9 +2984,44 @@ class ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest
     return language_state;
   }
 
- private:
-  mojo::PendingReceiver<translate::mojom::TranslateAgent>
-      side_panel_agent_receiver_;
+  // Loads a PDF, translates it once via Reading Mode, and resets the fake
+  // translate agent's counters.
+  void LoadTranslatedPdf() {
+    translate::TranslateDownloadManager::GetInstance()->set_url_loader_factory(
+        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
+            &test_url_loader_factory_));
+    test_url_loader_factory_.SetInterceptor(base::BindLambdaForTesting(
+        [&](const network::ResourceRequest& request) {
+          test_url_loader_factory_.AddResponse(request.url.spec(),
+                                               "dummy_script_content");
+        }));
+
+    translate::LanguageState* language_state = LoadPdfWithPendingTranslation();
+    ASSERT_TRUE(language_state);
+    // Re-translating goes through TranslateManager::TranslatePage(), which
+    // needs the translate script and a translatable PDF. Fetch the script up
+    // front, as a real translation would have, so that the re-translation is
+    // dispatched synchronously when the content is redistilled.
+    language_state->set_pdf_translatability_status(
+        translate::LanguageState::PdfTranslatabilityStatus::kTranslatable);
+    base::test::TestFuture<bool> script_fetched;
+    translate::TranslateDownloadManager::GetInstance()->script()->Request(
+        script_fetched.GetCallback(), /*is_incognito=*/false,
+        browser()->GetProfile()->GetPrefs());
+    ASSERT_TRUE(script_fetched.Get());
+
+    Activate(true);
+    handler_->OnDistillationStateChanged(
+        read_anything::mojom::ReadAnythingDistillationState::
+            kDistillationWithContent);
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return language_state->IsPageTranslated(); }));
+    side_panel_agent_.FlushForTesting();
+    side_panel_agent_.ResetCounts();
+  }
+
+  network::TestURLLoaderFactory test_url_loader_factory_;
+  FakeTranslateAgent side_panel_agent_;
 };
 
 IN_PROC_BROWSER_TEST_F(
@@ -3177,22 +3195,60 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_TRUE(language_state->pending_target_language().has_value());
 }
 
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest,
+    DistilledWithContent_AlreadyTranslated_RetranslatesPdf) {
+  LoadTranslatedPdf();
+
+  // Redistilling a translated PDF (e.g. after rotating it) re-translates the
+  // newly drawn content in Reading Mode.
+  handler_->OnDistillationStateChanged(
+      read_anything::mojom::ReadAnythingDistillationState::
+          kDistillationInProgress);
+  handler_->OnDistillationStateChanged(
+      read_anything::mojom::ReadAnythingDistillationState::
+          kDistillationWithContent);
+
+  EXPECT_TRUE(base::test::RunUntil(
+      [&]() { return side_panel_agent_.translate_count() == 1; }));
+  side_panel_agent_.FlushForTesting();
+  EXPECT_EQ(1, side_panel_agent_.revert_count());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerPendingPdfTranslationTest,
+    ShownAndTransitioned_AlreadyTranslated_DoesNotRetranslatePdf) {
+  LoadTranslatedPdf();
+
+  // Switching tabs away and back does not redraw Reading Mode's DOM, so it
+  // should not revert or re-translate the PDF.
+  Activate(false);
+  SidePanelOpenTrigger trigger = SidePanelOpenTrigger::kTabChanged;
+  Activate(true, &trigger);
+
+  // Toggling between side panel and immersive mode also preserves the DOM and
+  // should not re-translate.
+  handler_->OnPresentationTransitioned(
+      ReadAnythingOpenTrigger::kReadAnythingTogglePresentationButton);
+
+  base::RunLoop().RunUntilIdle();
+  side_panel_agent_.FlushForTesting();
+  EXPECT_EQ(0, side_panel_agent_.revert_count());
+  EXPECT_EQ(0, side_panel_agent_.translate_count());
+}
+
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        OnActiveAXTreeIDChanged_ResetsWaitingForPdfFrame) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  content::RenderFrameHost* pdf_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
+  ASSERT_TRUE(pdf_rfh);
   handler_ = CreateHandler();
-  content::WebContents* contents = GetReadAnythingWebContents();
   page_.receiver_.FlushForTesting();
 
-  // Manually attach a MimeHandlerStreamManager to the contents. This simulates
-  // the scenario where we identify the page as a PDF but the PDF frame has not
-  // loaded yet, setting is_waiting_for_pdf_frame_ to true.
-  extensions::mime_handler::MimeHandlerStreamManager::Create(contents);
-  handler_->OnActiveAXTreeIDChanged();
-
-  // Remove MimeHandlerStreamManager so  subsequent navigations are treated as
-  // normal pages.
-  contents->RemoveUserData(
-      extensions::mime_handler::MimeHandlerStreamManager::UserDataKey());
+  // Crash the PDF content frame's process, so the page is identified as a PDF
+  // that is still waiting for its content frame.
+  CrashRenderFrame(pdf_rfh);
 
   // Verify that navigating to a normal page correctly resets the PDF waiting
   // state. If the state isn't reset, we would return early and be stuck in a
@@ -3217,8 +3273,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerTest,
                        NavigateToPdfAfterHandlerCreated_NotifiesOfPdfChange) {
   ASSERT_TRUE(embedded_test_server()->Start());
   handler_ = CreateHandler();
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
 
   // Regression test for crbug.com/487308693. RM receives 3 sequential signals
   // about the current page when it's a pdf.
@@ -3235,10 +3289,8 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerTest,
   // kDistillationInProgress, once for kDistillationEmpty).
   EXPECT_CALL(page_, OnReadabilityDistillationStateChanged).Times(2);
 
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-  handler_->DidStopLoading();
+  ASSERT_TRUE(LoadPdf(embedded_test_server()->GetURL("/pdf/test.pdf")));
+  page_.receiver_.FlushForTesting();
 }
 
 // TODO(crbug.com/531483974): Failing on ChromiumOS Msan.
@@ -3362,12 +3414,11 @@ IN_PROC_BROWSER_TEST_F(
       ReadAnythingController::From(browser()->GetActiveTabInterface());
   // The side panel takes the WebUI before Reading Mode is shown in it.
   ReadAnythingContentsWrapper web_ui = controller->GetOrCreateWebUIWrapper(
-      ReadAnythingController::PresentationState::kInSidePanel);
+      ReadAnythingController::WebUiOwner::kSidePanel);
 
-  EXPECT_CALL(page_,
-              OnReadingModeShown(
-                  ReadAnythingOpenTrigger::kOmniboxChip,
-                  ReadAnythingController::PresentationState::kInSidePanel))
+  EXPECT_CALL(
+      page_, OnReadingModeShown(ReadAnythingOpenTrigger::kOmniboxChip,
+                                ReadAnythingController::WebUiOwner::kSidePanel))
       .Times(1);
 
   SidePanelOpenTrigger trigger = SidePanelOpenTrigger::kReadAnythingOmniboxChip;
@@ -3375,8 +3426,7 @@ IN_PROC_BROWSER_TEST_F(
   page_.receiver_.FlushForTesting();
 
   controller->TransferWebUiOwnership(
-      std::move(web_ui),
-      ReadAnythingController::PresentationState::kInSidePanel);
+      std::move(web_ui), ReadAnythingController::WebUiOwner::kSidePanel);
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -3388,23 +3438,21 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   page_.receiver_.FlushForTesting();
   // The other host takes the WebUI when the session moves to it.
   ReadAnythingContentsWrapper web_ui = controller->GetOrCreateWebUIWrapper(
-      ReadAnythingController::PresentationState::kInSidePanel);
+      ReadAnythingController::WebUiOwner::kSidePanel);
 
   // The session moves to the other presentation without being hidden or
   // shown again.
   EXPECT_CALL(page_, OnReadingModeHidden).Times(0);
   EXPECT_CALL(page_, OnReadingModeShown).Times(0);
-  EXPECT_CALL(page_,
-              OnPresentationTransitioned(
-                  ReadAnythingOpenTrigger::kAppMenu,
-                  ReadAnythingController::PresentationState::kInSidePanel))
+  EXPECT_CALL(page_, OnPresentationTransitioned(
+                         ReadAnythingOpenTrigger::kAppMenu,
+                         ReadAnythingController::WebUiOwner::kSidePanel))
       .Times(1);
   handler_->OnPresentationTransitioned(ReadAnythingOpenTrigger::kAppMenu);
   page_.receiver_.FlushForTesting();
 
   controller->TransferWebUiOwnership(
-      std::move(web_ui),
-      ReadAnythingController::PresentationState::kInSidePanel);
+      std::move(web_ui), ReadAnythingController::WebUiOwner::kSidePanel);
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -3748,15 +3796,14 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerRefactorTest,
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerRefactorTest,
                        RequestReadabilityDistillation_WaitingForPdfFrame) {
   ASSERT_TRUE(embedded_test_server()->Start());
+  content::RenderFrameHost* pdf_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
+  ASSERT_TRUE(pdf_rfh);
   handler_ = CreateHandler();
-  content::WebContents* contents = GetReadAnythingWebContents();
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/simple.html")));
 
-  // Simulate identifying the page as a PDF but the PDF frame has not
-  // loaded yet.
-  extensions::mime_handler::MimeHandlerStreamManager::Create(contents);
-  handler_->OnActiveAXTreeIDChanged();
+  // Crash the PDF content frame's process, so the page is identified as a PDF
+  // that is still waiting for its content frame.
+  CrashRenderFrame(pdf_rfh);
 
   // Attempt to make a readability distillation. With the refactor, the renderer
   // owns distillation state transitions.
@@ -3778,9 +3825,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerRefactorTest,
   EXPECT_TRUE(content.empty());
   EXPECT_FALSE(handler_->readability_content().has_value());
   page_.receiver_.FlushForTesting();
-
-  contents->RemoveUserData(
-      extensions::mime_handler::MimeHandlerStreamManager::UserDataKey());
 }
 
 IN_PROC_BROWSER_TEST_F(
@@ -4071,7 +4115,7 @@ IN_PROC_BROWSER_TEST_F(
       ReadabilityDistillationReason::kRedistill, future.GetCallback());
 
   // Simulate PrimaryPageChanged while distillation is in flight.
-  handler_->PrimaryPageChanged();
+  handler_->PrimaryPageChanged(handler_->web_contents()->GetPrimaryPage());
 
   auto [result, title, content] = future.Get();
   EXPECT_EQ(result,
@@ -4084,17 +4128,12 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerDistillerRefactorTest,
                        NavigateToPdfAfterHandlerCreated_NotifiesOfPdfChange) {
   ASSERT_TRUE(embedded_test_server()->Start());
   handler_ = CreateHandler();
-  content::WebContents* web_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
 
   // The renderer starts Readability distillation, so the browser never
   // sends distillation state changes on its own.
   EXPECT_CALL(page_, OnReadabilityDistillationStateChanged).Times(0);
 
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), embedded_test_server()->GetURL("/pdf/test.pdf")));
-  ASSERT_TRUE(pdf_extension_test_util::EnsurePDFHasLoaded(web_contents));
-  handler_->DidStopLoading();
+  ASSERT_TRUE(LoadPdf(embedded_test_server()->GetURL("/pdf/test.pdf")));
   page_.receiver_.FlushForTesting();
 }
 
@@ -4298,27 +4337,264 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   ASSERT_TRUE(embedded_test_server()->Start());
   ASSERT_TRUE(ui_test_utils::NavigateToURL(
       browser(), embedded_test_server()->GetURL("/simple.html")));
-  SetUpHandler();
-
-  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
   content::RenderFrameHost* main_rfh =
       browser()->GetActiveTabInterface()->GetContents()->GetPrimaryMainFrame();
-  ui::AXTreeID tree_id = main_rfh->GetAXTreeID();
-  ui::AXNodeID node_id = 1;
+  SetBodyHtml(main_rfh, R"(<a id="link" href="#clicked">Link</a>)");
+  const ui::AXTreeID tree_id = main_rfh->GetAXTreeID();
+  constexpr std::array<std::string_view, 1> kHtmlIds = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
+  const ui::AXNodeID link_id = node_ids.at("link");
+
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
 
   // Initial state with no transient user activation
   EXPECT_FALSE(rfh->HasTransientUserActivation());
-  handler_remote_->OnLinkClicked(tree_id, node_id);
+  handler_remote_->OnLinkClicked(tree_id, link_id);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectTotalCount(histogram_name, 0);
 
   // Grant User Activation via simulated mouse click.
   GrantUserActivation(rfh);
-  handler_remote_->OnLinkClicked(tree_id, node_id);
+  handler_remote_->OnLinkClicked(tree_id, link_id);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       histogram_name, ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_RejectsNonLinkNodes) {
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/simple.html")));
+
+  content::WebContents* main_contents =
+      browser()->GetActiveTabInterface()->GetContents();
+  ASSERT_TRUE(content::ExecJs(main_contents,
+                              R"(
+    document.body.innerHTML = `
+      <button id="danger" onclick="window.buttonClicked = true">Transfer</button>
+      <div id="aria-link" role="link" onclick="window.ariaLinkClicked = true">
+        Aria Link
+      </div>
+      <a id="js-link" href="javascript:window.jsLinkClicked = true">JS Link</a>
+      <a id="safe" href="#clicked" onclick="window.linkClicked = true">Safe</a>
+    `;
+  )",
+                              content::EXECUTE_SCRIPT_NO_USER_GESTURE));
+
+  const ui::AXTreeID main_tree_id =
+      main_contents->GetPrimaryMainFrame()->GetAXTreeID();
+  constexpr std::array<std::string_view, 4> kHtmlIds = {"danger", "aria-link",
+                                                        "js-link", "safe"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(main_tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
+
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+
+  // Buttons, non-anchor ARIA links, and javascript: links must be rejected
+  // without clicking or granting user activation to the observed page.
+  ClickLinkAndFlush(main_tree_id, node_ids.at("danger"));
+  ClickLinkAndFlush(main_tree_id, node_ids.at("aria-link"));
+  ClickLinkAndFlush(main_tree_id, node_ids.at("js-link"));
+
+  EXPECT_FALSE(
+      EvalBoolWithoutUserGesture(main_contents, "!!window.buttonClicked"));
+  EXPECT_FALSE(
+      EvalBoolWithoutUserGesture(main_contents, "!!window.ariaLinkClicked"));
+  EXPECT_FALSE(
+      EvalBoolWithoutUserGesture(main_contents, "!!window.jsLinkClicked"));
+  EXPECT_FALSE(EvalBoolWithoutUserGesture(main_contents,
+                                          "navigator.userActivation.isActive"));
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
+      /*expected_bucket_count=*/3);
+
+  // A real HTTP(S) link is allowed and clicked.
+  ClickLinkAndFlush(main_tree_id, node_ids.at("safe"));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return EvalBoolWithoutUserGesture(main_contents, "!!window.linkClicked");
+  }));
+  histogram_tester.ExpectBucketCount(
+      kLinkClickHistogram, ReadAnythingRendererRequestResult::kAllowed, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_RejectsLinkMutatedToNonLink) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/simple.html")));
+  content::WebContents* main_contents =
+      browser()->GetActiveTabInterface()->GetContents();
+  SetBodyHtml(main_contents, R"(
+      <a id="link" href="#link" onclick="window.clicked = true">Link</a>
+  )");
+
+  const ui::AXTreeID tree_id =
+      main_contents->GetPrimaryMainFrame()->GetAXTreeID();
+  constexpr std::array<std::string_view, 1> kHtmlIds = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
+  const ui::AXNodeID link_id = node_ids.at("link");
+
+  ExecJsAndWaitForAccessibilityUpdate(
+      main_contents, tree_id,
+      "document.getElementById('link').setAttribute('role', 'button');");
+
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  base::HistogramTester histogram_tester;
+  ClickLinkAndFlush(tree_id, link_id);
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode, 1);
+  EXPECT_FALSE(EvalBoolWithoutUserGesture(main_contents, "!!window.clicked"));
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_RejectsRemovedOrHiddenLinks) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/simple.html")));
+  content::WebContents* main_contents =
+      browser()->GetActiveTabInterface()->GetContents();
+  SetBodyHtml(main_contents, R"(
+      <a id="removed" href="#removed" onclick="window.clicked = true">A</a>
+      <a id="aria-hidden" href="#hidden" onclick="window.clicked = true">B</a>
+      <a id="invisible" href="#invisible" onclick="window.clicked = true">C</a>
+      <div id="inert-container">
+        <a id="inert" href="#inert" onclick="window.clicked = true">D</a>
+      </div>
+      <a id="surviving" href="#surviving">E</a>
+  )");
+
+  const ui::AXTreeID tree_id =
+      main_contents->GetPrimaryMainFrame()->GetAXTreeID();
+  constexpr std::array<std::string_view, 5> kHtmlIds = {
+      "removed", "aria-hidden", "invisible", "inert", "surviving"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
+
+  // These changes can drop a link from its parent's children without sending
+  // the link node again.
+  ExecJsAndWaitForAccessibilityUpdate(main_contents, tree_id, R"(
+      document.getElementById('removed').remove();
+      const hidden = document.getElementById('aria-hidden');
+      hidden.removeAttribute('href');
+      hidden.setAttribute('aria-hidden', 'true');
+      document.getElementById('invisible').style.visibility = 'hidden';
+      document.getElementById('inert-container').inert = true;
+      document.getElementById('inert').setAttribute('role', 'button');
+  )");
+
+  constexpr std::array<std::string_view, 4> kRejectedHtmlIds = {
+      "removed", "aria-hidden", "invisible", "inert"};
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  base::HistogramTester histogram_tester;
+  for (std::string_view html_id : kRejectedHtmlIds) {
+    ClickLinkAndFlush(tree_id, node_ids.at(std::string(html_id)));
+  }
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
+      kRejectedHtmlIds.size());
+  EXPECT_FALSE(EvalBoolWithoutUserGesture(main_contents, "!!window.clicked"));
+
+  ClickLinkAndFlush(tree_id, node_ids.at("surviving"));
+  histogram_tester.ExpectBucketCount(
+      kLinkClickHistogram, ReadAnythingRendererRequestResult::kAllowed, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_AllowsLinksAfterAccessibilityReset) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/simple.html")));
+  content::WebContents* main_contents =
+      browser()->GetActiveTabInterface()->GetContents();
+  SetBodyHtml(main_contents, R"(
+      <a id="removed" href="#removed">Removed</a>
+      <a id="link" href="#link">Link</a>
+  )");
+
+  const ui::AXTreeID tree_id =
+      main_contents->GetPrimaryMainFrame()->GetAXTreeID();
+  constexpr std::array<std::string_view, 2> kHtmlIds = {"removed", "link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids =
+      SetUpHandlerAndWaitForNodesByHtmlId(tree_id, kHtmlIds);
+  ASSERT_EQ(node_ids.size(), kHtmlIds.size());
+  ExecJsAndWaitForAccessibilityUpdate(
+      main_contents, tree_id, "document.getElementById('removed').remove();");
+
+  // Resetting accessibility sends the whole tree again, which replaces the
+  // bridge's copy of it.
+  constexpr std::array<std::string_view, 1> kLinkHtmlId = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> reset_node_ids =
+      RunAndWaitForNodes([&]() { main_contents->ResetAccessibility(); },
+                         tree_id, kLinkHtmlId, &GetHtmlId);
+  ASSERT_EQ(reset_node_ids.size(), kLinkHtmlId.size());
+
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  base::HistogramTester histogram_tester;
+  ClickLinkAndFlush(tree_id, reset_node_ids.at("link"));
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram, ReadAnythingRendererRequestResult::kAllowed, 1);
+
+  ClickLinkAndFlush(tree_id, node_ids.at("removed"));
+  histogram_tester.ExpectBucketCount(
+      kLinkClickHistogram,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_PdfAllowsHttpLink) {
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+  content::RenderFrameHost* pdf_content_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test-link.pdf"));
+  ASSERT_TRUE(pdf_content_rfh);
+
+  const ui::AXTreeID pdf_tree_id = pdf_content_rfh->GetAXTreeID();
+  constexpr std::array<std::string_view, 1> kKeys = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids = RunAndWaitForNodes(
+      [this]() { SetUpHandler(); }, pdf_tree_id, kKeys, &GetLinkRoleKey);
+  ASSERT_EQ(node_ids.size(), kKeys.size());
+
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  ClickLinkAndFlush(pdf_tree_id, node_ids.at("link"));
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram, ReadAnythingRendererRequestResult::kAllowed, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnLinkClicked_PdfRejectsInternalLink) {
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+  content::RenderFrameHost* pdf_content_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test-internal-link.pdf"));
+  ASSERT_TRUE(pdf_content_rfh);
+
+  const ui::AXTreeID pdf_tree_id = pdf_content_rfh->GetAXTreeID();
+  constexpr std::array<std::string_view, 1> kKeys = {"link"};
+  const base::flat_map<std::string, ui::AXNodeID> node_ids = RunAndWaitForNodes(
+      [this]() { SetUpHandler(); }, pdf_tree_id, kKeys, &GetLinkRoleKey);
+  ASSERT_EQ(node_ids.size(), kKeys.size());
+
+  // Internal links have no HTTP(S) URL.
+  GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+  ClickLinkAndFlush(pdf_tree_id, node_ids.at("link"));
+  histogram_tester.ExpectUniqueSample(
+      kLinkClickHistogram,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode, 1);
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -4406,10 +4682,11 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        OnCopy_RequiresTransientUserActivation) {
+  ASSERT_TRUE(embedded_test_server()->Start());
   content::WebContents* main_contents =
       browser()->GetActiveTabInterface()->GetContents();
   ASSERT_TRUE(content::NavigateToURL(
-      main_contents, GURL("data:text/html,<div>Hello World</div>")));
+      main_contents, embedded_test_server()->GetURL("/simple.html")));
   main_contents->Focus();
   main_contents->SelectAll();
 
@@ -4446,10 +4723,11 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        OnCollapseSelection_RequiresTransientUserActivation) {
+  ASSERT_TRUE(embedded_test_server()->Start());
   content::WebContents* main_contents =
       browser()->GetActiveTabInterface()->GetContents();
   ASSERT_TRUE(content::NavigateToURL(
-      main_contents, GURL("data:text/html,<div>Selected Text</div>")));
+      main_contents, embedded_test_server()->GetURL("/simple.html")));
   main_contents->Focus();
   main_contents->SelectAll();
 
@@ -4483,6 +4761,69 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   }));
 }
 
+// Copy and collapse-selection act on the tab's focused frame, so they are
+// refused while that frame is one Reading Mode may not act on.
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnCopyAndCollapseSelection_FocusedCrossSiteIframe) {
+  base::FilePath test_data_dir;
+  ASSERT_TRUE(
+      base::PathService::Get(base::DIR_SRC_TEST_DATA_ROOT, &test_data_dir));
+  embedded_test_server()->ServeFilesFromDirectory(
+      test_data_dir.AppendASCII("content/test/data/"));
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL(
+                     "a.com", "/cross_site_iframe_factory.html?a(b)")));
+
+  content::WebContents* main_contents =
+      browser()->GetActiveTabInterface()->GetContents();
+  content::RenderFrameHost* main_frame = main_contents->GetPrimaryMainFrame();
+  content::RenderFrameHost* child_frame = content::ChildFrameAt(main_frame, 0);
+  ASSERT_TRUE(child_frame);
+  main_contents->Focus();
+  auto focus = [&](content::RenderFrameHost* frame) {
+    ASSERT_TRUE(content::ExecJs(frame, "window.focus();"));
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return main_contents->GetFocusedFrame() == frame; }));
+  };
+
+  SetUpHandler();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+  base::HistogramTester histogram_tester;
+  // WebContents::Copy() records this action when it sends the command on.
+  base::UserActionTester user_action_tester;
+  base::test::TestFuture<bool> collapse_applied;
+
+  focus(child_frame);
+  GrantUserActivation(rfh);
+  handler_remote_->OnCopy();
+  handler_remote_->OnCollapseSelection(collapse_applied.GetCallback());
+  EXPECT_FALSE(collapse_applied.Take());
+  EXPECT_EQ(user_action_tester.GetActionCount("Copy"), 0);
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCopy.Result",
+      ReadAnythingRendererRequestResult::kNotObservedTree,
+      /*expected_bucket_count=*/1);
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCollapseSelection.Result",
+      ReadAnythingRendererRequestResult::kNotObservedTree,
+      /*expected_bucket_count=*/1);
+
+  // With focus in the main frame instead, both go through.
+  focus(main_frame);
+  GrantUserActivation(rfh);
+  handler_remote_->OnCopy();
+  handler_remote_->OnCollapseSelection(collapse_applied.GetCallback());
+  EXPECT_TRUE(collapse_applied.Take());
+  EXPECT_EQ(user_action_tester.GetActionCount("Copy"), 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.ReadAnything.RendererRequestForCopy.Result",
+      ReadAnythingRendererRequestResult::kAllowed, 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.ReadAnything.RendererRequestForCollapseSelection.Result",
+      ReadAnythingRendererRequestResult::kAllowed, 1);
+}
+
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        PrivilegedScheme_DisallowsActions) {
   base::HistogramTester histogram_tester;
@@ -4514,14 +4855,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       ReadAnythingRendererRequestResult::kDisallowedActionOnPageType,
       /*expected_bucket_count=*/1);
 
-  // Scroll requests succeed on privileged schemes.
-  handler_remote_->ScrollToTargetNode(tree_id, /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
-      /*expected_bucket_count=*/1);
-
   // Selection change requests are dropped without error.
   base::test::TestFuture<bool> selection_applied;
   handler_remote_->OnSelectionChange(tree_id, /*anchor_node_id=*/1, 0,
@@ -4530,6 +4863,22 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   EXPECT_FALSE(selection_applied.Get());
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForSelection.Result",
+      ReadAnythingRendererRequestResult::kDisallowedActionOnPageType,
+      /*expected_bucket_count=*/1);
+
+  // Copy and collapse-selection requests are dropped: they act on the tab's
+  // focused frame, here the chrome:// main frame.
+  GrantUserActivation(rfh);
+  base::test::TestFuture<bool> collapse_applied;
+  handler_remote_->OnCopy();
+  handler_remote_->OnCollapseSelection(collapse_applied.GetCallback());
+  EXPECT_FALSE(collapse_applied.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCopy.Result",
+      ReadAnythingRendererRequestResult::kDisallowedActionOnPageType,
+      /*expected_bucket_count=*/1);
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCollapseSelection.Result",
       ReadAnythingRendererRequestResult::kDisallowedActionOnPageType,
       /*expected_bucket_count=*/1);
 }
@@ -4568,14 +4917,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       ReadAnythingRendererRequestResult::kDisallowedActionOnPageType,
       /*expected_bucket_count=*/1);
 
-  // Scroll requests are dropped on error documents without logging a scroll
-  // request result histogram.
-  handler_remote_->ScrollToTargetNode(tree_id, /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectTotalCount(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
-      /*expected_count=*/0);
-
   // Selection change requests are dropped on error documents.
   base::test::TestFuture<bool> selection_applied;
   handler_remote_->OnSelectionChange(tree_id, /*anchor_node_id=*/1, 0,
@@ -4601,12 +4942,12 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
   GrantUserActivation(rfh);
 
-  // Link clicks succeed for PDF tree.
+  // Link clicks pass the tree checks, but node 1 isn't a link.
   handler_remote_->OnLinkClicked(pdf_rfh->GetAXTreeID(), /*target_node_id=*/1);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForLinkClick.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
       /*expected_bucket_count=*/1);
 
   // Image data requests succeed for PDF tree.
@@ -4618,15 +4959,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 
-  // Scroll requests succeed for PDF tree.
-  handler_remote_->ScrollToTargetNode(pdf_rfh->GetAXTreeID(),
-                                      /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
-      /*expected_bucket_count=*/1);
-
   // Selection change requests succeed for PDF tree.
   base::test::TestFuture<bool> selection_applied;
   handler_remote_->OnSelectionChange(
@@ -4635,6 +4967,17 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   EXPECT_TRUE(selection_applied.Get());
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForSelection.Result",
+      ReadAnythingRendererRequestResult::kAllowed,
+      /*expected_bucket_count=*/1);
+
+  // Copy requests succeed: the tab's focused frame is a PDF frame.
+  GrantUserActivation(rfh);
+  base::UserActionTester user_action_tester;
+  handler_remote_->OnCopy();
+  handler_remote_.FlushForTesting();
+  EXPECT_EQ(user_action_tester.GetActionCount("Copy"), 1);
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCopy.Result",
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 }
@@ -4652,12 +4995,12 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
   GrantUserActivation(rfh);
 
-  // Link clicks succeed for local PDF tree.
+  // Link clicks pass the tree checks, but node 1 isn't a link.
   handler_remote_->OnLinkClicked(pdf_rfh->GetAXTreeID(), /*target_node_id=*/1);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForLinkClick.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
       /*expected_bucket_count=*/1);
 
   // Image data requests succeed for local PDF tree.
@@ -4666,15 +5009,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForImageDataDownload.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
-      /*expected_bucket_count=*/1);
-
-  // Scroll requests succeed for local PDF tree.
-  handler_remote_->ScrollToTargetNode(pdf_rfh->GetAXTreeID(),
-                                      /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 
@@ -4688,6 +5022,17 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       "Accessibility.ReadAnything.RendererRequestForSelection.Result",
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
+
+  // Copy succeeds on a local PDF: the tab's focused frame is a PDF frame.
+  GrantUserActivation(rfh);
+  base::UserActionTester user_action_tester;
+  handler_remote_->OnCopy();
+  handler_remote_.FlushForTesting();
+  EXPECT_EQ(user_action_tester.GetActionCount("Copy"), 1);
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForCopy.Result",
+      ReadAnythingRendererRequestResult::kAllowed,
+      /*expected_bucket_count=*/1);
 }
 
 IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
@@ -4695,24 +5040,21 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   base::HistogramTester histogram_tester;
 
   ASSERT_TRUE(embedded_test_server()->Start());
-  ASSERT_TRUE(LoadPdf(embedded_test_server()->GetURL("/pdf/test.pdf")));
-  SetUpHandler();
-
-  content::RenderFrameHost* pdf_content_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(
-          browser()->tab_strip_model()->GetActiveWebContents());
+  content::RenderFrameHost* pdf_content_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/test.pdf"));
   ASSERT_TRUE(pdf_content_rfh);
+  SetUpHandler();
 
   content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
   GrantUserActivation(rfh);
 
-  // Link clicks succeed for PDF content frame tree.
+  // Link clicks pass the tree checks, but node 1 isn't a link.
   handler_remote_->OnLinkClicked(pdf_content_rfh->GetAXTreeID(),
                                  /*target_node_id=*/1);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForLinkClick.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
       /*expected_bucket_count=*/1);
 
   // Image data requests succeed for PDF content frame tree.
@@ -4721,15 +5063,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForImageDataDownload.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
-      /*expected_bucket_count=*/1);
-
-  // Scroll requests succeed for PDF content frame tree.
-  handler_remote_->ScrollToTargetNode(pdf_content_rfh->GetAXTreeID(),
-                                      /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 
@@ -4749,26 +5082,23 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
                        LocalPdfContentFrame_AllowsActions) {
   base::HistogramTester histogram_tester;
 
-  ASSERT_TRUE(LoadPdf(chrome_test_utils::GetTestUrl(
-      base::FilePath(FILE_PATH_LITERAL("pdf")),
-      base::FilePath(FILE_PATH_LITERAL("test.pdf")))));
-  SetUpHandler();
-
   content::RenderFrameHost* pdf_content_rfh =
-      pdf_extension_test_util::GetOnlyPdfPluginFrame(
-          browser()->tab_strip_model()->GetActiveWebContents());
+      LoadPdfAndGetContentFrame(chrome_test_utils::GetTestUrl(
+          base::FilePath(FILE_PATH_LITERAL("pdf")),
+          base::FilePath(FILE_PATH_LITERAL("test.pdf"))));
   ASSERT_TRUE(pdf_content_rfh);
+  SetUpHandler();
 
   content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
   GrantUserActivation(rfh);
 
-  // Link clicks succeed for local PDF content frame tree.
+  // Link clicks pass the tree checks, but node 1 isn't a link.
   handler_remote_->OnLinkClicked(pdf_content_rfh->GetAXTreeID(),
                                  /*target_node_id=*/1);
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForLinkClick.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
+      ReadAnythingRendererRequestResult::kDisallowedActionOnNode,
       /*expected_bucket_count=*/1);
 
   // Image data requests succeed for local PDF content frame tree.
@@ -4777,15 +5107,6 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
   handler_remote_.FlushForTesting();
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.RendererRequestForImageDataDownload.Result",
-      ReadAnythingRendererRequestResult::kAllowed,
-      /*expected_bucket_count=*/1);
-
-  // Scroll requests succeed for local PDF content frame tree.
-  handler_remote_->ScrollToTargetNode(pdf_content_rfh->GetAXTreeID(),
-                                      /*target_node_id=*/1);
-  handler_remote_.FlushForTesting();
-  histogram_tester.ExpectUniqueSample(
-      "Accessibility.ReadAnything.RendererRequestForScrollToTargetNode.Result",
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 
@@ -4800,6 +5121,35 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
       ReadAnythingRendererRequestResult::kAllowed,
       /*expected_bucket_count=*/1);
 }
+
+#if BUILDFLAG(ENABLE_PDF)
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerTest,
+                       OnImageDataRequested_Pdf_ForwardsImageBitmap) {
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+  content::RenderFrameHost* pdf_content_rfh = LoadPdfAndGetContentFrame(
+      embedded_test_server()->GetURL("/pdf/accessibility/image_alt_text.pdf"));
+  ASSERT_TRUE(pdf_content_rfh);
+  const ui::AXTreeID pdf_tree_id = pdf_content_rfh->GetAXTreeID();
+
+  const ui::AXNodeID image_node_id =
+      SetUpHandlerAndFindPdfNodeWithRole(pdf_tree_id, ax::mojom::Role::kImage);
+  ASSERT_NE(image_node_id, ui::kInvalidAXNodeID);
+
+  base::test::TestFuture<ui::AXTreeID, int, SkBitmap> bitmap_future;
+  EXPECT_CALL(page_, OnImageDataDownloaded(pdf_tree_id, image_node_id, _))
+      .WillOnce(base::test::InvokeFuture(bitmap_future));
+
+  handler_remote_->OnImageDataRequested(pdf_tree_id, image_node_id);
+  EXPECT_FALSE(bitmap_future.Get<2>().drawsNothing());
+
+  histogram_tester.ExpectUniqueSample(
+      "Accessibility.ReadAnything.RendererRequestForImageDataDownload.Result",
+      ReadAnythingRendererRequestResult::kAllowed,
+      /*expected_bucket_count=*/1);
+}
+#endif  // BUILDFLAG(ENABLE_PDF)
 
 class ReadAnythingUntrustedPageHandlerUserEducationTest
     : public ReadAnythingUntrustedPageHandlerTest {
@@ -4849,4 +5199,307 @@ IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerUserEducationTest,
   handler_->OnLineFocusChanged(read_anything::mojom::LineFocus::kLineStatic,
                                read_anything::mojom::LineFocus::kLineStatic);
 }
+
+class MockReadAloudService : public readaloud::ReadAloudService {
+ public:
+  explicit MockReadAloudService(Profile* profile)
+      : readaloud::ReadAloudService(profile) {}
+  ~MockReadAloudService() override = default;
+  MOCK_METHOD(bool,
+              SendAiPlaybackFeedback,
+              (content::WebContents*,
+               AiPlaybackFeedbackSurface,
+               FeedbackType,
+               NegativeFeedbackReasons,
+               std::string_view),
+              (override));
+};
+
+class ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest
+    : public ReadAnythingUntrustedPageHandlerTest {
+ public:
+  explicit ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest(
+      std::vector<base::test::FeatureRef> enabled_features =
+          {features::kReadAnythingReadAloudExperimentalPlaybackUi},
+      std::vector<base::test::FeatureRef> disabled_features =
+          {features::kReadAnythingAiPlaybackFeedbackOther})
+      : ReadAnythingUntrustedPageHandlerTest(std::move(enabled_features),
+                                             std::move(disabled_features)) {}
+
+  void SetUpBrowserContextKeyedServices(
+      content::BrowserContext* context) override {
+    ReadAnythingUntrustedPageHandlerTest::SetUpBrowserContextKeyedServices(
+        context);
+    readaloud::ReadAloudServiceFactory::GetInstance()->SetTestingFactory(
+        context, base::BindRepeating([](content::BrowserContext* context)
+                                         -> std::unique_ptr<KeyedService> {
+          return std::make_unique<testing::StrictMock<MockReadAloudService>>(
+              Profile::FromBrowserContext(context));
+        }));
+  }
+
+  void SetUpOnMainThread() override {
+    ReadAnythingUntrustedPageHandlerTest::SetUpOnMainThread();
+    browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kUserFeedbackAllowed,
+                                                    true);
+  }
+
+  MockReadAloudService* GetOrCreateMockService() {
+    return static_cast<MockReadAloudService*>(
+        readaloud::ReadAloudServiceFactory::GetForProfile(
+            browser()->GetProfile()));
+  }
+
+  MockReadAloudService* SetUpService() {
+    SetUpHandler();
+    return GetOrCreateMockService();
+  }
+
+  void SendPositiveFeedback() {
+    handler_remote_->OnAiPlaybackFeedback(
+        read_anything::mojom::AiPlaybackFeedback::NewPositive({}));
+    handler_remote_.FlushForTesting();
+  }
+
+  void SendNegativeFeedback(
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasonsPtr reasons) {
+    handler_remote_->OnAiPlaybackFeedback(
+        read_anything::mojom::AiPlaybackFeedback::NewNegative(
+            std::move(reasons)));
+    handler_remote_.FlushForTesting();
+  }
+
+  void ExpectNegativeFeedbackBadMessage(
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasonsPtr reasons,
+      std::string_view expected_error) {
+    SetUpService();
+    GrantUserActivation(web_contents_->GetPrimaryMainFrame());
+    mojo::test::BadMessageObserver bad_message_observer;
+    handler_remote_->OnAiPlaybackFeedback(
+        read_anything::mojom::AiPlaybackFeedback::NewNegative(
+            std::move(reasons)));
+    EXPECT_EQ(expected_error, bad_message_observer.WaitForBadMessage());
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+    OnAiPlaybackFeedback_IgnoredWhenDisallowedOrNoActiveService) {
+  SetUpHandler();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+
+  // Dropped without consuming activation when no service exists.
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_EQ(readaloud::ReadAloudServiceFactory::GetForProfileIfExists(
+                browser()->GetProfile()),
+            nullptr);
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+
+  // Dropped without consuming activation when disallowed by policy.
+  MockReadAloudService* service = GetOrCreateMockService();
+  browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kUserFeedbackAllowed,
+                                                  false);
+  EXPECT_CALL(*service, SendAiPlaybackFeedback).Times(0);
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+  testing::Mock::VerifyAndClearExpectations(service);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+                       OnAiPlaybackFeedback_ForwardsPositiveAndNegative) {
+  using Service = readaloud::ReadAloudService;
+  MockReadAloudService* service = SetUpService();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+
+  // Ignored without user activation.
+  EXPECT_CALL(*service, SendAiPlaybackFeedback).Times(0);
+  SendPositiveFeedback();
+  testing::Mock::VerifyAndClearExpectations(service);
+
+  // Positive feedback consumes activation so a replay is ignored.
+  EXPECT_CALL(*service,
+              SendAiPlaybackFeedback(
+                  GetReadAnythingWebContents(),
+                  Service::AiPlaybackFeedbackSurface::kDesktopReadingMode,
+                  Service::FeedbackType::kPositive,
+                  Service::NegativeFeedbackReasons(), testing::IsEmpty()))
+      .Times(1);
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
+  SendPositiveFeedback();
+  testing::Mock::VerifyAndClearExpectations(service);
+
+  EXPECT_CALL(*service,
+              SendAiPlaybackFeedback(
+                  GetReadAnythingWebContents(),
+                  Service::AiPlaybackFeedbackSurface::kDesktopReadingMode,
+                  Service::FeedbackType::kNegative,
+                  Service::NegativeFeedbackReasons(
+                      {Service::NegativeFeedbackReason::kNotFactuallyCorrect,
+                       Service::NegativeFeedbackReason::kBadVoice,
+                       Service::NegativeFeedbackReason::kNotEngaging,
+                       Service::NegativeFeedbackReason::kOffensiveContent,
+                       Service::NegativeFeedbackReason::kTechnicalIssue}),
+                  testing::IsEmpty()))
+      .Times(1);
+  GrantUserActivation(rfh);
+  SendNegativeFeedback(
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New(
+          /*not_factually_correct=*/true, /*bad_voice=*/true,
+          /*not_engaging=*/true, /*offensive_content=*/true,
+          /*technical_issue=*/true, /*other_text=*/std::nullopt));
+  testing::Mock::VerifyAndClearExpectations(service);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+                       OnAiPlaybackFeedback_ReportsBadMessageWhenNoReasons) {
+  ExpectNegativeFeedbackBadMessage(
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New(),
+      "AI Playback feedback has no reasons");
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+                       OnAiPlaybackFeedback_ShowsToastOnlyWhenAccepted) {
+  MockReadAloudService* service = SetUpService();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+  ToastController* toast_controller = ToastController::From(browser());
+  ASSERT_TRUE(toast_controller);
+
+  // Rejected feedback should not show a confirmation toast.
+  EXPECT_CALL(*service, SendAiPlaybackFeedback)
+      .WillOnce(testing::Return(false));
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_FALSE(toast_controller->IsShowingToast());
+  testing::Mock::VerifyAndClearExpectations(service);
+
+  // Accepted positive feedback shows the confirmation toast.
+  EXPECT_CALL(*service, SendAiPlaybackFeedback).WillOnce(testing::Return(true));
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_TRUE(toast_controller->IsShowingToast());
+  EXPECT_EQ(toast_controller->GetCurrentToastId(),
+            ToastId::kReadAnythingAiPlaybackFeedback);
+  testing::Mock::VerifyAndClearExpectations(service);
+
+  // Accepted negative feedback also shows the confirmation toast.
+  toast_controller->ClearTabScopedToastsForTesting(/*is_navigation=*/false);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !toast_controller->IsShowingToast(); }));
+  EXPECT_CALL(*service, SendAiPlaybackFeedback).WillOnce(testing::Return(true));
+  GrantUserActivation(rfh);
+  read_anything::mojom::AiPlaybackNegativeFeedbackReasonsPtr reasons =
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New();
+  reasons->not_factually_correct = true;
+  SendNegativeFeedback(std::move(reasons));
+  EXPECT_TRUE(toast_controller->IsShowingToast());
+  EXPECT_EQ(toast_controller->GetCurrentToastId(),
+            ToastId::kReadAnythingAiPlaybackFeedback);
+  testing::Mock::VerifyAndClearExpectations(service);
+}
+
+IN_PROC_BROWSER_TEST_F(ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+                       OnAiPlaybackFeedback_DoesNotShowToastWhenTabInactive) {
+  MockReadAloudService* service = SetUpService();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+  ToastController* toast_controller = ToastController::From(browser());
+  ASSERT_TRUE(toast_controller);
+  tabs::TabInterface* original_tab = browser()->GetActiveTabInterface();
+  ASSERT_TRUE(original_tab);
+
+  AddBlankTabAndShow(browser());
+  ASSERT_FALSE(original_tab->IsActivated());
+  EXPECT_CALL(*service, SendAiPlaybackFeedback).WillOnce(testing::Return(true));
+  GrantUserActivation(rfh);
+  SendPositiveFeedback();
+  EXPECT_FALSE(toast_controller->IsShowingToast());
+  testing::Mock::VerifyAndClearExpectations(service);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest,
+    OnAiPlaybackFeedback_ReportsBadMessageOnOtherTextWhenFlagDisabled) {
+  auto reasons = read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New();
+  reasons->other_text = "Audio cut out near the end";
+  ExpectNegativeFeedbackBadMessage(
+      std::move(reasons),
+      "AI Playback feedback other_text received while feature disabled");
+}
+
+class ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackOtherEnabledTest
+    : public ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest {
+ public:
+  ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackOtherEnabledTest()
+      : ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackTest(
+            {features::kReadAnythingReadAloudExperimentalPlaybackUi,
+             features::kReadAnythingAiPlaybackFeedbackOther},
+            /*disabled_features=*/{}) {}
+};
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackOtherEnabledTest,
+    OnAiPlaybackFeedback_ForwardsOtherText) {
+  using Service = readaloud::ReadAloudService;
+  MockReadAloudService* service = SetUpService();
+  content::RenderFrameHost* rfh = web_contents_->GetPrimaryMainFrame();
+
+  EXPECT_CALL(*service,
+              SendAiPlaybackFeedback(
+                  GetReadAnythingWebContents(),
+                  Service::AiPlaybackFeedbackSurface::kDesktopReadingMode,
+                  Service::FeedbackType::kNegative,
+                  Service::NegativeFeedbackReasons(
+                      {Service::NegativeFeedbackReason::kOther}),
+                  "Audio \xEF\xBF\xBE cut out near the end"))
+      .Times(1);
+  GrantUserActivation(rfh);
+  SendNegativeFeedback(
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New(
+          /*not_factually_correct=*/false, /*bad_voice=*/false,
+          /*not_engaging=*/false, /*offensive_content=*/false,
+          /*technical_issue=*/false,
+          "Audio \xEF\xBF\xBE cut out near the end"));
+  testing::Mock::VerifyAndClearExpectations(service);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ReadAnythingUntrustedPageHandlerAiPlaybackFeedbackOtherEnabledTest,
+    OnAiPlaybackFeedback_ReportsBadMessageOnInvalidOtherText) {
+  struct InvalidCase {
+    std::string_view label;
+    std::string_view text;
+    bool also_bad_voice;
+  };
+  constexpr auto kInvalidCases = std::to_array<InvalidCase>({
+      {"empty", "", false},
+      {"whitespace_only", "   \t\n", false},
+      {"leading_whitespace", " text", false},
+      {"trailing_whitespace", "text ", false},
+      {"embedded_nul", std::string_view("bad\0text", 8), false},
+      {"invalid_utf8", "\xff\xfe", false},
+      {"empty_with_valid_reason", "", true},
+  });
+  for (const InvalidCase& test_case : kInvalidCases) {
+    SCOPED_TRACE(test_case.label);
+    auto reasons =
+        read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New();
+    reasons->bad_voice = test_case.also_bad_voice;
+    reasons->other_text = std::string(test_case.text);
+    ExpectNegativeFeedbackBadMessage(
+        std::move(reasons), "AI Playback feedback has invalid other_text");
+  }
+
+  SCOPED_TRACE("exceeds_max_bytes");
+  auto oversized_reasons =
+      read_anything::mojom::AiPlaybackNegativeFeedbackReasons::New();
+  oversized_reasons->other_text =
+      std::string(kMaxAiPlaybackFeedbackOtherTextBytes + 1, 'a');
+  ExpectNegativeFeedbackBadMessage(
+      std::move(oversized_reasons),
+      "AI Playback feedback has invalid other_text");
+}
+
 }  // namespace

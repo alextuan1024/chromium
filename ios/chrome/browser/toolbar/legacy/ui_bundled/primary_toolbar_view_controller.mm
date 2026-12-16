@@ -11,7 +11,6 @@
 #import "ios/chrome/browser/banner_promo/model/default_browser_banner_promo_app_agent.h"
 #import "ios/chrome/browser/content_suggestions/ui/content_suggestions_collection_utils.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
 #import "ios/chrome/browser/keyboard/ui_bundled/UIKeyCommand+Chrome.h"
 #import "ios/chrome/browser/omnibox/public/omnibox_ui_features.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
@@ -204,6 +203,12 @@ const base::TimeDelta kBannerPromoAnimationDuration = base::Seconds(0.5);
   return self.view.shareButton;
 }
 
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden {
+  [super setControlButtonsHiddenForVerticalSidebar:hidden];
+  // The location bar is left on its own when the toolbar isn't split.
+  self.view.locationBarSpansFullWidth = hidden;
+}
+
 #pragma mark - Property accessors
 
 - (void)setIsNTP:(BOOL)isNTP {
@@ -223,14 +228,6 @@ const base::TimeDelta kBannerPromoAnimationDuration = base::Seconds(0.5);
   // This is hiding/showing and positionning the omnibox. This is only needed
   // if the omnibox should be hidden when there is only one toolbar.
   [self setScrollProgressForTabletOmnibox:(isNTP ? 0 : 1)];
-}
-
-- (void)setLocationBarFocused:(BOOL)locationBarFocused {
-  if (self.locationBarFocused == locationBarFocused) {
-    return;
-  }
-  [super setLocationBarFocused:locationBarFocused];
-
 }
 
 - (BOOL)locationBarIsExpanded {

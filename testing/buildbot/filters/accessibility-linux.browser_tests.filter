@@ -89,9 +89,6 @@
 # Flaky on Linux: crbug.com/483855009
 -ExtensionWebRequestApiTest.ExtensionRequestRedirectToServer
 
-# Flaky on most bots: crbug.com/483085067
--FlagsUiBrowserTest.App
-
 # Flaky on most bots: crbug.com/483506399
 -GlicInstanceCoordinatorBrowserTest.DeactivationWhenSwitchingToUnboundTab
 
@@ -100,9 +97,6 @@
 
 # Flaky on Linux: crbug.com/350991033, which was closed as a duplicate of restricted-access crbug.com/377951068
 -LensOverlayControllerContextualFeaturesDisabledTest.PreselectionToastOmniboxFocusState
-
-# Flaky on Linux: crbug.com/460308418
--LensOverlayControllerReinvocationBrowserTest.NotifiesSidePanelOfOverlayVisibilityChanges
 
 # Flaky on most bots: crbug.com/474801547
 -MLPromotionBrowserTest.MLPipelineNoCrashForExistingTracker
@@ -181,10 +175,6 @@
 # Flaky on Linux: crbug.com/483092912
 -TabRestoreTest.RestoreGroupWithUnloadHandlerRejected
 
-# Flaky on most bots: crbug.com/483855026
--TabSearchTest.Item
--TabSearchTest.Item__TabSearchItemTest_CloseButtonPresence
-
 # Flaky on Linux: crbug.com/483903191
 -TranslateBubbleViewBrowserTest.OpeningFindBarClosesTranslateBubble
 
@@ -221,7 +211,6 @@
 # is some other AXMode during the test, which will not be the case when
 # --force-renderer-accessibility is used.
 -AccessibilityLabelsBrowserTest.NotEnabledWithoutScreenReader
--AXMainNodeAnnotatorControllerBrowserTest.NotEnabledWithoutScreenReader
 -DownloadToolbarUIControllerBrowserTest.AutoCloseDelayDefaultAndAccessibility
 -PersistentBackground/AutomationApiTestWithContextType.ImageLabels/0
 -PersistentBackground/AutomationApiTestWithContextType.TestRendererAccessibilityEnabled/0

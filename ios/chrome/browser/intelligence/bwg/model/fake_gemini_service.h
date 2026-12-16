@@ -6,7 +6,9 @@
 #define IOS_CHROME_BROWSER_INTELLIGENCE_BWG_MODEL_FAKE_GEMINI_SERVICE_H_
 
 #import <optional>
+#import <string>
 
+#import "base/memory/weak_ptr.h"
 #import "base/observer_list.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service.h"
@@ -25,6 +27,8 @@ class FakeGeminiService : public GeminiService {
       override;
   bool IsWorkspacePolicyCheckPending() override;
   void CheckGeminiEnterpriseEligibilityIfNeeded() override;
+  std::optional<std::string> GetModelQualityClientID() override;
+  actor::EnterprisePolicyChecker* GetActuationPolicyChecker() override;
 
   // Test helpers:
   void SetIsEligible(bool is_eligible) {
@@ -87,7 +91,10 @@ class FakeGeminiService : public GeminiService {
     has_model_execution_capability_ = allowed;
   }
 
+  void SetActuationPolicyChecker(actor::EnterprisePolicyChecker* checker);
+
  private:
+  base::WeakPtr<actor::EnterprisePolicyChecker> actuation_policy_checker_;
   base::ObserverList<GeminiService::Observer> observers_;
   std::optional<gemini::IneligibilityReasons> ineligibility_reasons_;
   bool workspace_policy_check_pending_ = false;

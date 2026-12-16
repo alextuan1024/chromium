@@ -5,6 +5,7 @@
 #include "components/autofill/core/browser/payments/credit_card_risk_based_authenticator.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -24,6 +25,7 @@
 #include "components/autofill/core/browser/payments/payments_network_interface.h"
 #include "components/autofill/core/browser/payments/payments_request_details.h"
 #include "components/autofill/core/browser/payments/payments_util.h"
+#include "url/origin.h"
 
 namespace autofill {
 namespace {
@@ -72,9 +74,20 @@ void CreditCardRiskBasedAuthenticator::Authenticate(
   if (card_.record_type() == CreditCard::RecordType::kVirtualCard ||
       card_.card_info_retrieval_enrollment_state() ==
           CreditCard::CardInfoRetrievalEnrollmentState::kRetrievalEnrolled) {
+    std::optional<url::Origin> last_committed_primary_main_frame_origin =
+        payments::GetPrimaryMainFrameOriginForUnmask(*autofill_client_);
+    if (!last_committed_primary_main_frame_origin) {
+      // TODO(crbug.com/597120448): Log the risk-based auth attempt at the start
+      // of `Authenticate()` so that this early return is counted as well.
+      OnUnmaskResponseReceived(
+          card_.record_type() == CreditCard::RecordType::kVirtualCard
+              ? PaymentsRpcResult::kVcnRetrievalTryAgainFailure
+              : PaymentsRpcResult::kTryAgainFailure,
+          payments::UnmaskResponseDetails());
+      return;
+    }
     unmask_request_details_->last_committed_primary_main_frame_origin =
-        autofill_client_->GetLastCommittedPrimaryMainFrameURL()
-            .DeprecatedGetOriginAsURL();
+        *std::move(last_committed_primary_main_frame_origin);
   }
 
   // Add appropriate ClientBehaviorConstants to the request based on the
@@ -102,6 +115,7 @@ void CreditCardRiskBasedAuthenticator::Authenticate(
 void CreditCardRiskBasedAuthenticator::OnDidGetUnmaskRiskData(
     const std::string& risk_data) {
   unmask_request_details_->risk_data = risk_data;
+  // TODO(crbug.com/597120448): Move this to the start of `Authenticate()`.
   autofill_metrics::LogRiskBasedAuthAttempt(card_.record_type());
   unmask_card_request_timestamp_ = base::TimeTicks::Now();
   GetPaymentsNetworkInterface().UnmaskCard(
@@ -145,7 +159,7 @@ void CreditCardRiskBasedAuthenticator::OnUnmaskResponseReceived(
       if (record_type == CreditCard::RecordType::kVirtualCard) {
         card_.SetExpirationMonthFromString(
             base::UTF8ToUTF16(response_details.expiration_month),
-            /*app_locale=*/std::string());
+            /*app_locale=*/std::nullopt);
         card_.SetExpirationYearFromString(
             base::UTF8ToUTF16(response_details.expiration_year));
       }

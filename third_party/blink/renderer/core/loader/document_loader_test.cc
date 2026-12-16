@@ -51,6 +51,7 @@
 #include "third_party/blink/renderer/platform/loader/static_data_navigation_body_loader.h"
 #include "third_party/blink/renderer/platform/network/blink_schemeful_site.h"
 #include "third_party/blink/renderer/platform/storage/blink_storage_key.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/testing_platform_support.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/url_loader_mock_factory.h"
@@ -413,7 +414,7 @@ class DocumentLoaderSimTest : public SimTest {
     // Operations like print preview or a devtools debugger breakpoint
     // instantiate a `ScopedPagePauser` to prevent loading and other work from
     // making forward progress inside a nested loop.
-    ScopedPagePauser pauser;
+    ScopedPagePauser pauser(frame->DomWindow()->GetIsolate());
 
     if (main_resource_for_reenter_) {
       main_resource_for_reenter_->Write("<div id='reentered'></div>");
@@ -616,6 +617,83 @@ TEST_F(DocumentLoaderSimTest, CanUseDeviceBoundSessionJsApiOnReusedWindow) {
   child_resource.Complete("");
 }
 
+// When a same-origin navigation from an initial empty document reuses the
+// LocalDOMWindow, any StorageAccessApiStatus from the previous document must be
+// cleared if the new document does not load with storage access.
+TEST_F(DocumentLoaderSimTest, StorageAccessApiStatusClearedOnReusedWindow) {
+  SimRequest main_resource("https://example.com", "text/html");
+  SimRequest child_resource("https://example.com/child.html", "text/html");
+  LoadURL("https://example.com");
+  main_resource.Complete("<iframe src='child.html'></iframe>");
+
+  LocalFrame* child =
+      To<WebLocalFrameImpl>(MainFrame().FirstChild())->GetFrame();
+  ASSERT_TRUE(child->GetDocument()->IsInitialEmptyDocument());
+  LocalDOMWindow* initial_window = child->DomWindow();
+  initial_window->SetStorageAccessApiStatus(
+      net::StorageAccessApiStatus::kAccessViaAPI);
+
+  const KURL url("https://example.com/child.html");
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+  params->storage_key =
+      BlinkStorageKey::CreateFirstParty(SecurityOrigin::Create(url));
+  MockPolicyContainerHost mock_policy_container_host;
+  params->policy_container = std::make_unique<WebPolicyContainer>(
+      WebPolicyContainerPolicies(),
+      mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
+  params->load_with_storage_access = net::StorageAccessApiStatus::kNone;
+  base::HistogramTester histogram_tester;
+  child->Loader().CommitNavigation(std::move(params), nullptr);
+
+  EXPECT_EQ(initial_window, child->DomWindow());
+  EXPECT_EQ(child->DomWindow()->GetStorageAccessApiStatus(),
+            net::StorageAccessApiStatus::kNone);
+  histogram_tester.ExpectUniqueSample(
+      "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/false,
+      /*expected_bucket_count=*/1);
+
+  test::RunPendingTasks();
+  child_resource.Complete("");
+}
+
+// Conversely, a same-origin commit from an initial empty document that reuses
+// the LocalDOMWindow must apply `load_with_storage_access` to the kept window.
+TEST_F(DocumentLoaderSimTest, StorageAccessApiStatusSetOnReusedWindow) {
+  SimRequest main_resource("https://example.com", "text/html");
+  SimRequest child_resource("https://example.com/child.html", "text/html");
+  LoadURL("https://example.com");
+  main_resource.Complete("<iframe src='child.html'></iframe>");
+
+  LocalFrame* child =
+      To<WebLocalFrameImpl>(MainFrame().FirstChild())->GetFrame();
+  ASSERT_TRUE(child->GetDocument()->IsInitialEmptyDocument());
+  LocalDOMWindow* initial_window = child->DomWindow();
+
+  const KURL url("https://example.com/child.html");
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+  params->storage_key =
+      BlinkStorageKey::CreateFirstParty(SecurityOrigin::Create(url));
+  MockPolicyContainerHost mock_policy_container_host;
+  params->policy_container = std::make_unique<WebPolicyContainer>(
+      WebPolicyContainerPolicies(),
+      mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
+  params->load_with_storage_access = net::StorageAccessApiStatus::kAccessViaAPI;
+  base::HistogramTester histogram_tester;
+  child->Loader().CommitNavigation(std::move(params), nullptr);
+
+  EXPECT_EQ(initial_window, child->DomWindow());
+  EXPECT_EQ(child->DomWindow()->GetStorageAccessApiStatus(),
+            net::StorageAccessApiStatus::kAccessViaAPI);
+  histogram_tester.ExpectUniqueSample(
+      "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/true,
+      /*expected_bucket_count=*/1);
+
+  test::RunPendingTasks();
+  child_resource.Complete("");
+}
+
 TEST_F(DocumentLoaderSimTest, FramePolicyIntegrityOnNavigationCommit) {
   SimRequest main_resource("https://example.com", "text/html");
   SimRequest iframe_resource("https://example.com/foo.html", "text/html");
@@ -789,6 +867,34 @@ TEST_P(DocumentLoaderTest, SameOriginNavigation_WithStorageAccess) {
   histogram_tester.ExpectUniqueSample(
       "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/true,
       /*expected_bucket_count=*/1);
+}
+
+TEST_P(DocumentLoaderTest,
+       SameOriginNavigation_WithStorageAccess_BlockedByPermissionsPolicy) {
+  const KURL requestor_url(NullUrl(), "https://www.example.com/foo.html");
+  const KURL same_origin_url(NullUrl(), "https://www.example.com/bar.html");
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(same_origin_url);
+  params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
+  params->load_with_storage_access = net::StorageAccessApiStatus::kAccessViaAPI;
+  params->response.SetHttpHeaderField(WebString::FromUtf8("Permissions-Policy"),
+                                      WebString::FromUtf8("storage-access=()"));
+  LocalFrame* local_frame = MainFrame()->GetFrame();
+  base::HistogramTester histogram_tester;
+  local_frame->Loader().CommitNavigation(std::move(params), nullptr);
+
+  EXPECT_EQ(local_frame->DomWindow()->GetStorageAccessApiStatus(),
+            net::StorageAccessApiStatus::kNone);
+  histogram_tester.ExpectUniqueSample(
+      "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/false,
+      /*expected_bucket_count=*/1);
+
+  // Discarding the frame clones the document via
+  // `CreateWebNavigationParamsToCloneDocument`, which must also preserve the
+  // clamped `kNone` status.
+  local_frame->Discard();
+  EXPECT_EQ(local_frame->DomWindow()->GetStorageAccessApiStatus(),
+            net::StorageAccessApiStatus::kNone);
 }
 
 TEST_P(DocumentLoaderTest, CanUseDeviceBoundSessionJsApiFromCommitParams) {
@@ -1323,6 +1429,51 @@ TEST(DocumentLoaderDidCommitDocumentReplacementTest,
   local_frame_host.FlushForTesting();
   EXPECT_EQ(local_frame_host.count(), 1);
   EXPECT_EQ(web_frame_client.count(), 1);
+}
+
+TEST_F(DocumentLoaderSimTest, TrustworthySecureContextRootStopsAncestorWalk) {
+  ScopedDataUrlSubframeSecureContextForTest data_url_secure(true);
+
+  SimRequest top_request("http://insecure.example/top.html", "text/html");
+  SimRequest mid_request("https://root.example/mid.html", "text/html");
+
+  LoadURL("http://insecure.example/top.html");
+  top_request.Complete(
+      R"HTML(<iframe id="mid" src="https://root.example/mid.html"></iframe>)HTML");
+  mid_request.Complete("<body></body>");
+  test::RunPendingTasks();
+
+  LocalFrame* mid_frame = To<LocalFrame>(MainFrame().GetFrame()->FirstChild());
+  ASSERT_NE(mid_frame, nullptr);
+  ASSERT_TRUE(
+      mid_frame->DomWindow()->GetSecurityOrigin()->IsPotentiallyTrustworthy());
+  mid_frame->DomWindow()->GetSecurityContext().SetIsSecureContextRoot(true);
+
+  mid_frame->GetDocument()->body()->SetInnerHTMLWithoutTrustedTypes(
+      R"HTML(<iframe id="leaf"></iframe>)HTML");
+  LocalFrame* leaf_frame = To<LocalFrame>(mid_frame->FirstChild());
+  ASSERT_NE(leaf_frame, nullptr);
+
+  auto commit_leaf = [&](const KURL& url) {
+    auto params = WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+    MockPolicyContainerHost mock_policy_container_host;
+    params->policy_container = std::make_unique<blink::WebPolicyContainer>(
+        blink::WebPolicyContainerPolicies(),
+        mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
+    params->initiator_state_token = InitiatorStateToken();
+    leaf_frame->Loader().CommitNavigation(std::move(params),
+                                          /*extra_data=*/nullptr);
+    test::RunPendingTasks();
+  };
+
+  commit_leaf(KURL("https://leaf.example/leaf.html"));
+  EXPECT_TRUE(leaf_frame->DomWindow()->IsSecureContext());
+
+  commit_leaf(KURL("data:text/html,hello"));
+  ASSERT_TRUE(leaf_frame->DomWindow()->GetSecurityOrigin()->IsOpaque());
+  EXPECT_TRUE(
+      leaf_frame->DomWindow()->GetSecurityOrigin()->IsPotentiallyTrustworthy());
+  EXPECT_TRUE(leaf_frame->DomWindow()->IsSecureContext());
 }
 
 }  // namespace

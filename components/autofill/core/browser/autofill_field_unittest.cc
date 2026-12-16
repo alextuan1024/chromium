@@ -20,6 +20,7 @@
 #include "components/autofill/core/browser/test_utils/field_prediction_test_matchers.h"
 #include "components/autofill/core/common/autofill_clock.h"
 #include "components/autofill/core/common/autofill_features.h"
+#include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/autofill/core/common/form_field_data.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -493,9 +494,6 @@ struct AutocompleteUnrecognizedTypeTestCase {
   bool is_server_overwrite = false;
   // Expected value of `ShouldSuppressSuggestionsAndFillingByDefault()`.
   bool expect_should_suppress_suggestions_and_filling;
-  // Whether the unrecognized autocomplete attribute value should lead to
-  // suppressing suggestions.
-  AutocompleteUnrecognizedBehavior ac_unrecognized_behavior;
   const AutofillPredictionSource expected_source;
 };
 
@@ -512,8 +510,7 @@ TEST_P(AutocompleteUnrecognizedTypeTest, TypePredictions) {
 
   // Expect that the predicted type wins over ac=unrecognized.
   EXPECT_THAT(field.Type().GetTypes(), ElementsAre(test.predicted_type));
-  EXPECT_EQ(field.ShouldSuppressSuggestionsAndFillingByDefault(
-                test.ac_unrecognized_behavior),
+  EXPECT_EQ(field.ShouldSuppressSuggestionsAndFillingByDefault(),
             test.expect_should_suppress_suggestions_and_filling);
   EXPECT_EQ(field.PredictionSource(), test.expected_source);
 }
@@ -526,49 +523,20 @@ INSTANTIATE_TEST_SUITE_P(
         AutocompleteUnrecognizedTypeTestCase{
             .predicted_type = ADDRESS_HOME_CITY,
             .expect_should_suppress_suggestions_and_filling = true,
-            .ac_unrecognized_behavior =
-                AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed,
             .expected_source = AutofillPredictionSource::kServerCrowdsourcing},
         // Server overwrite: Expect suggestions/filling.
         AutocompleteUnrecognizedTypeTestCase{
             .predicted_type = ADDRESS_HOME_CITY,
             .is_server_overwrite = true,
             .expect_should_suppress_suggestions_and_filling = false,
-            .ac_unrecognized_behavior =
-                AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed,
             .expected_source = AutofillPredictionSource::kServerOverride},
         // Credit card prediction: They ignore ac=unrecognized independently of
         // the feature. Thus, expect suggestions/filling.
         AutocompleteUnrecognizedTypeTestCase{
             .predicted_type = CREDIT_CARD_NUMBER,
             .expect_should_suppress_suggestions_and_filling = false,
-            .ac_unrecognized_behavior =
-                AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed,
-            .expected_source = AutofillPredictionSource::kServerCrowdsourcing},
-        // Predicted address type but suppressing ac=unrecognized is disabled.
-        // This expect suggestions/filling.
-        AutocompleteUnrecognizedTypeTestCase{
-            .predicted_type = ADDRESS_HOME_LINE1,
-            .expect_should_suppress_suggestions_and_filling = false,
-            .ac_unrecognized_behavior =
-                AutocompleteUnrecognizedBehavior::kSuggestionsAllowed,
             .expected_source =
                 AutofillPredictionSource::kServerCrowdsourcing}));
-
-// Tests the kill switch: when disabled, unrecognized fields are suppressed
-// by default even if the caller suggests otherwise.
-TEST(AutocompleteUnrecognizedTypeKillSwitchTest,
-     AlwaysSuppressIfFieldEligible) {
-  base::test::ScopedFeatureList features;
-  features.InitAndDisableFeature(
-      features::kAutofillEnableSkippingUnrecognizedAttribute);
-
-  AutofillField field;
-  field.SetHtmlType(HtmlFieldType::kUnrecognized, HtmlFieldMode::kNone);
-
-  EXPECT_TRUE(field.ShouldSuppressSuggestionsAndFillingByDefault(
-      AutocompleteUnrecognizedBehavior::kSuggestionsAllowed));
-}
 
 // Parameters for `AutofillPredictionPreferenceTest`
 struct AutofillPredictionPreferenceTestParams {
@@ -971,6 +939,35 @@ INSTANTIATE_TEST_SUITE_P(
             .password_manager_predicted_type = PASSWORD,
             .expected_result = PHONE_HOME_NUMBER,
             .expected_source = AutofillPredictionSource::kHeuristics}));
+
+// Tests that password manager OTP classifications do not override autofill
+// merchant promo code heuristics if Wallet direct offers are enabled.
+TEST_F(AutofillFieldTest, PasswordManagerOtpDoesNotOverridePromoCode) {
+  base::test::ScopedFeatureList feature_list(
+      features::kAutofillEnableWalletDirectOffers);
+  AutofillField field;
+  field.set_heuristic_type(GetActiveHeuristicSource(), MERCHANT_PROMO_CODE);
+  field.set_heuristic_type(HeuristicSource::kPasswordManagerMachineLearning,
+                           ONE_TIME_CODE);
+  EXPECT_THAT(field.ComputedType().GetTypes(),
+              ElementsAre(MERCHANT_PROMO_CODE));
+  EXPECT_EQ(field.PredictionSource(), AutofillPredictionSource::kHeuristics);
+}
+
+// Tests that password manager OTP classifications override autofill merchant
+// promo code heuristics if Wallet direct offers are disabled.
+TEST_F(AutofillFieldTest,
+       PasswordManagerOtpOverridesPromoCode_WalletDirectOffersDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAutofillEnableWalletDirectOffers);
+  AutofillField field;
+  field.set_heuristic_type(GetActiveHeuristicSource(), MERCHANT_PROMO_CODE);
+  field.set_heuristic_type(HeuristicSource::kPasswordManagerMachineLearning,
+                           ONE_TIME_CODE);
+  EXPECT_THAT(field.ComputedType().GetTypes(), ElementsAre(ONE_TIME_CODE));
+  EXPECT_EQ(field.PredictionSource(), AutofillPredictionSource::kHeuristics);
+}
 
 // Tests the behavior of `AutofillField::last_modifier()` when the purpose is to
 // figure out whether a field was last modified by autofill.

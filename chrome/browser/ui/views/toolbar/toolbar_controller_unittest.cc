@@ -13,10 +13,8 @@
 #include "base/memory/raw_ptr.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
-#include "base/test/scoped_feature_list.h"
 #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
 #include "chrome/browser/ui/toolbar_controller_util.h"
-#include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
 #include "chrome/browser/ui/views/toolbar/overflow_button.h"
 #include "chrome/browser/ui/views/toolbar/overflow_menu.h"
@@ -109,9 +107,7 @@ class TestDelegate : public ToolbarController::PinnedActionsDelegate {
   int overflowed_count_ = 0;
   std::vector<actions::ActionId> action_ids_ = {0, 1, 2};
   std::vector<std::unique_ptr<actions::ActionItem>> action_items_;
-  base::flat_map<actions::ActionId,
-                 raw_ptr<actions::ActionItem, DanglingUntriaged>>
-      kIdToItemMap_;
+  base::flat_map<actions::ActionId, raw_ptr<actions::ActionItem>> kIdToItemMap_;
   base::flat_map<actions::ActionId, bool> kIdToOverflowedMap_;
   raw_ptr<views::View> container_view_;
 };
@@ -224,8 +220,8 @@ class PopOutHandlerTest : public ChromeViewsTestBase {
 
  private:
   std::unique_ptr<views::Widget> widget_;
-  raw_ptr<views::View, DanglingUntriaged> container_view_;
-  raw_ptr<OverflowButton, DanglingUntriaged> overflow_button_;
+  raw_ptr<views::View> container_view_;
+  raw_ptr<OverflowButton> overflow_button_;
 
   void SetUp() override {
     ChromeViewsTestBase::SetUp();
@@ -258,6 +254,8 @@ class PopOutHandlerTest : public ChromeViewsTestBase {
   }
 
   void TearDown() override {
+    overflow_button_ = nullptr;
+    container_view_ = nullptr;
     widget_.reset();
     ChromeViewsTestBase::TearDown();
   }
@@ -432,6 +430,7 @@ class ToolbarControllerUnitTest : public ChromeViewsTestBase {
     overflow_button_->set_toolbar_controller(nullptr);
     overflow_button_ = nullptr;
     toolbar_container_view_ = nullptr;
+    test_buttons_.clear();
     event_generator_.reset();
     toolbar_controller_.reset();
     widget_.reset();
@@ -455,7 +454,7 @@ class ToolbarControllerUnitTest : public ChromeViewsTestBase {
   ui::test::EventGenerator* event_generator() { return event_generator_.get(); }
   views::View* toolbar_container_view() { return toolbar_container_view_; }
   OverflowButton* overflow_button() { return overflow_button_; }
-  const std::vector<raw_ptr<views::View, DanglingUntriaged>>& test_buttons() {
+  const std::vector<raw_ptr<views::View>>& test_buttons() {
     return test_buttons_;
   }
   const ui::SimpleMenuModel* overflow_menu_for_testing() {
@@ -510,7 +509,7 @@ class ToolbarControllerUnitTest : public ChromeViewsTestBase {
   std::unique_ptr<TestingProfile> testing_profile_;
 
   // Buttons being tested.
-  std::vector<raw_ptr<views::View, DanglingUntriaged>> test_buttons_;
+  std::vector<raw_ptr<views::View>> test_buttons_;
 };
 
 TEST_F(ToolbarControllerUnitTest, OverflowButtonVisibility) {
@@ -1056,71 +1055,65 @@ TEST_F(ToolbarControllerUnitTest, CreateScopedPopOutRestoresOriginalSpec) {
   const gfx::VectorIcon* icon =
       &(features::IsRoundedIconsEnabled() ? vector_icons::kErrorFilledIcon
                                           : vector_icons::kErrorOldIcon);
-  for (bool chip_resizing_enabled : {true, false}) {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitWithFeatureState(features::kToolbarProfileChipResizing,
-                                      chip_resizing_enabled);
 
-    views::View* button3 = test_buttons()[2];
-    const auto initial_spec =
-        views::FlexSpecification(
-            views::LayoutOrientation::kHorizontal,
-            views::MinimumFlexSizeRule::kScaleToMinimumSnapToZero,
-            views::MaximumFlexSizeRule::kPreferred)
-            .WithOrder(1)
-            .WithWeight(2);
-    button3->SetProperty(views::kFlexBehaviorKey, initial_spec);
+  views::View* button3 = test_buttons()[2];
+  const auto initial_spec =
+      views::FlexSpecification(
+          views::LayoutOrientation::kHorizontal,
+          views::MinimumFlexSizeRule::kScaleToMinimumSnapToZero,
+          views::MaximumFlexSizeRule::kPreferred)
+          .WithOrder(1)
+          .WithWeight(2);
+  button3->SetProperty(views::kFlexBehaviorKey, initial_spec);
 
-    auto test_delegate = std::make_unique<TestDelegate>();
-    auto test_controller = std::make_unique<TestToolbarController>(
-        std::vector<ToolbarController::ResponsiveElementInfo>(
-            {ToolbarController::ResponsiveElementInfo(
-                 ToolbarController::ElementIdInfo(kDummyButton1, 0, icon,
-                                                  kDummyActivateView,
-                                                  kDummyObservedView),
-                 false),
-             ToolbarController::ResponsiveElementInfo(
-                 ToolbarController::ElementIdInfo(kDummyButton2, 0, icon,
-                                                  kDummyActivateView,
-                                                  kDummyObservedView),
-                 false),
-             ToolbarController::ResponsiveElementInfo(
-                 ToolbarController::ElementIdInfo(kDummyButton3, 0, icon,
-                                                  kDummyActivateView,
-                                                  kDummyObservedView),
-                 false)}),
-        std::vector<ui::ElementIdentifier>(
-            {kDummyButton3, kDummyButton2, kDummyButton1}),
-        kElementFlexOrderStart, toolbar_container_view(),
-        /*webui_toolbar_controller_delegate=*/nullptr,
-        const_cast<OverflowButton*>(overflow_button()), test_delegate.get(),
-        GetPinnedToolbarActionsModel());
+  auto test_delegate = std::make_unique<TestDelegate>();
+  auto test_controller = std::make_unique<TestToolbarController>(
+      std::vector<ToolbarController::ResponsiveElementInfo>(
+          {ToolbarController::ResponsiveElementInfo(
+               ToolbarController::ElementIdInfo(kDummyButton1, 0, icon,
+                                                kDummyActivateView,
+                                                kDummyObservedView),
+               false),
+           ToolbarController::ResponsiveElementInfo(
+               ToolbarController::ElementIdInfo(kDummyButton2, 0, icon,
+                                                kDummyActivateView,
+                                                kDummyObservedView),
+               false),
+           ToolbarController::ResponsiveElementInfo(
+               ToolbarController::ElementIdInfo(kDummyButton3, 0, icon,
+                                                kDummyActivateView,
+                                                kDummyObservedView),
+               false)}),
+      std::vector<ui::ElementIdentifier>(
+          {kDummyButton3, kDummyButton2, kDummyButton1}),
+      kElementFlexOrderStart, toolbar_container_view(),
+      /*webui_toolbar_controller_delegate=*/nullptr,
+      const_cast<OverflowButton*>(overflow_button()), test_delegate.get(),
+      GetPinnedToolbarActionsModel());
 
-    const auto& saved_state =
-        *test_controller->pop_out_state_for_testing().at(kDummyButton3);
-    ASSERT_TRUE(saved_state.original_spec.has_value());
-    EXPECT_EQ(saved_state.original_spec->order(), 1);
-    EXPECT_EQ(saved_state.original_spec->weight(), 2);
+  const auto& saved_state =
+      *test_controller->pop_out_state_for_testing().at(kDummyButton3);
+  ASSERT_TRUE(saved_state.original_spec.has_value());
+  EXPECT_EQ(saved_state.original_spec->order(), 1);
+  EXPECT_EQ(saved_state.original_spec->weight(), 2);
 
-    base::ScopedClosureRunner token =
-        test_controller->CreateScopedPopOut(kDummyButton3);
-    ASSERT_TRUE(token);
-    const views::FlexSpecification* popped_spec =
-        button3->GetProperty(views::kFlexBehaviorKey);
-    ASSERT_TRUE(popped_spec);
-    EXPECT_EQ(popped_spec->order(), 1);
-    EXPECT_EQ(popped_spec->weight(), 2);
-    const gfx::Size zero_bounds_size = popped_spec->rule().Run(
-        button3, views::SizeBounds(0, kButtonSize.height()));
-    EXPECT_EQ(zero_bounds_size.width(),
-              chip_resizing_enabled ? kButtonSize.width() : 0);
+  base::ScopedClosureRunner token =
+      test_controller->CreateScopedPopOut(kDummyButton3);
+  ASSERT_TRUE(token);
+  const views::FlexSpecification* popped_spec =
+      button3->GetProperty(views::kFlexBehaviorKey);
+  ASSERT_TRUE(popped_spec);
+  EXPECT_EQ(popped_spec->order(), 1);
+  EXPECT_EQ(popped_spec->weight(), 2);
+  const gfx::Size zero_bounds_size = popped_spec->rule().Run(
+      button3, views::SizeBounds(0, kButtonSize.height()));
+  EXPECT_EQ(zero_bounds_size.width(), kButtonSize.width());
 
-    token.RunAndReset();
-    const views::FlexSpecification* restored_spec =
-        button3->GetProperty(views::kFlexBehaviorKey);
-    ASSERT_TRUE(restored_spec);
-    EXPECT_EQ(restored_spec->order(), saved_state.responsive_spec.order());
-  }
+  token.RunAndReset();
+  const views::FlexSpecification* restored_spec =
+      button3->GetProperty(views::kFlexBehaviorKey);
+  ASSERT_TRUE(restored_spec);
+  EXPECT_EQ(restored_spec->order(), saved_state.responsive_spec.order());
 }
 
 TEST_F(ToolbarControllerUnitTest, CreateScopedPopOutSafeAfterElementRemoved) {

@@ -4,16 +4,17 @@
 
 #include "ui/android/window_android.h"
 
+#include <ranges>
 #include <utility>
 #include <vector>
 
 #include "base/android/jni_android.h"
 #include "base/android/jni_array.h"
 #include "base/android/jni_string.h"
-#include "base/android/jni_weak_ref.h"
 #include "base/android/scoped_java_ref.h"
 #include "base/check.h"
-#include "base/feature_list.h"
+#include "base/check_op.h"
+#include "base/containers/to_vector.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/observer_list.h"
@@ -21,12 +22,10 @@
 #include "ui/android/color_utils_android.h"
 #include "ui/android/display_android_manager.h"
 #include "ui/android/modal_dialog_manager_bridge.h"
-#include "ui/android/ui_android_features.h"
 #include "ui/android/view_android.h"
 #include "ui/android/window_android_compositor.h"
 #include "ui/android/window_android_observer.h"
 #include "ui/base/ui_base_features.h"
-#include "ui/color/android/color_provider_bridge.h"
 #include "ui/color/color_provider.h"
 #include "ui/color/color_provider_manager.h"
 #include "ui/color/color_provider_utils.h"
@@ -80,6 +79,13 @@ void WindowAndroid::ScopedWindowAndroidForTesting::SetModalDialogManager(
   JNIEnv* env = AttachCurrentThread();
   Java_WindowAndroid_setModalDialogManagerForTesting(  // IN-TEST
       env, window_->GetJavaObject(), modal_dialog_manager);
+}
+
+void WindowAndroid::ScopedWindowAndroidForTesting::SetSoftKeyboardVisible(
+    bool visible) {
+  JNIEnv* env = AttachCurrentThread();
+  window_->java_window_->setSoftKeyboardVisibleForTesting(  // IN-TEST
+      env, visible);
 }
 
 WindowAndroid::AdaptiveRefreshRateInfo::AdaptiveRefreshRateInfo() = default;
@@ -267,12 +273,14 @@ void WindowAndroid::OnAdaptiveRefreshRateInfoChanged(
   adaptive_refresh_rate_info_.suggested_frame_rate_high =
       suggested_frame_rate_high;
 
-  adaptive_refresh_rate_info_.velocity_mapping.clear();
   CHECK_EQ(frame_per_second.size(), dp_per_second.size());
-  for (size_t i = 0; i < frame_per_second.size(); ++i) {
-    adaptive_refresh_rate_info_.velocity_mapping.push_back(
-        {frame_per_second[i], dp_per_second[i]});
-  }
+  adaptive_refresh_rate_info_.velocity_mapping =
+      base::ToVector(std::views::zip_transform(
+          [](float fps, float dps) {
+            return FrameRateVelocityPoint{.frame_per_second = fps,
+                                          .dp_per_second = dps};
+          },
+          frame_per_second, dp_per_second));
 }
 
 void WindowAndroid::OnOverlayTransformUpdated(JNIEnv* env) {
@@ -419,6 +427,16 @@ bool WindowAndroid::SetHasKeyboardCapture(bool keyboard_capture) {
   return java_window_->setHasKeyboardCapture(env, keyboard_capture);
 }
 
+bool WindowAndroid::IsSoftKeyboardVisible(ViewAndroid& view_android) const {
+  DCHECK_EQ(view_android.GetWindowAndroid(), this);
+  ScopedJavaLocalRef<jobject> container_view = view_android.GetContainerView();
+  if (!container_view) {
+    return false;
+  }
+  JNIEnv* env = AttachCurrentThread();
+  return java_window_->isSoftKeyboardVisible(env, container_view.As<JView>());
+}
+
 std::optional<gfx::Rect> WindowAndroid::GetBoundsInScreenCoordinates() {
   TRACE_EVENT("ui", "WindowAndroid::GetBoundsInScreenCoordinates");
   const base::TimeTicks start_time = base::TimeTicks::Now();
@@ -455,6 +473,15 @@ void WindowAndroid::SetTestHooks(TestHooks* hooks) {
   }
 }
 
+void WindowAndroid::SetColorProviderKeyDelegate(
+    std::unique_ptr<ColorProviderKeyDelegate> delegate) {
+  if (color_provider_key_delegate_ == delegate) {
+    return;
+  }
+  color_provider_key_delegate_ = std::move(delegate);
+  NotifyColorProviderChanged();
+}
+
 const ui::ColorProvider* WindowAndroid::GetColorProvider() const {
   return ui::ColorProviderManager::Get().GetColorProviderFor(
       GetColorProviderKey());
@@ -473,31 +500,16 @@ ui::RendererColorMap WindowAndroid::GetRendererColorMap(
 }
 
 ui::ColorProviderKey WindowAndroid::GetColorProviderKey() const {
-  return GetColorProviderKeyImpl(ColorProviderBridge::HasInstance());
+  auto key = ui::NativeTheme::GetInstanceForWeb()->GetColorProviderKey(nullptr);
+  if (color_provider_key_delegate_) {
+    key =
+        color_provider_key_delegate_->CustomizeColorProviderKey(std::move(key));
+  }
+  return key;
 }
 
 void WindowAndroid::OnNativeThemeUpdated(ui::NativeTheme* observed_theme) {
   NotifyColorProviderChanged();
-}
-
-ui::ColorProviderKey WindowAndroid::GetColorProviderKeyForTesting(
-    bool has_color_provider_bridge) const {
-  return GetColorProviderKeyImpl(has_color_provider_bridge);
-}
-
-ui::ColorProviderKey WindowAndroid::GetColorProviderKeyImpl(
-    bool has_color_provider_bridge) const {
-  auto key = ui::NativeTheme::GetInstanceForWeb()->GetColorProviderKey(nullptr);
-  // Keying ColorProviders by Context is only useful when Java can actually
-  // resolve per-Context theme colors.
-  if (base::FeatureList::IsEnabled(kAvoidPerContextColorProviders) &&
-      !has_color_provider_bridge) {
-    return key;
-  }
-  key.context_hash = GetContextHash();
-  JNIEnv* env = AttachCurrentThread();
-  key.context = JavaObjectWeakGlobalRef(env, GetContext());
-  return key;
 }
 
 base::android::ScopedJavaLocalRef<jobject> WindowAndroid::GetContext() const {
@@ -506,14 +518,6 @@ base::android::ScopedJavaLocalRef<jobject> WindowAndroid::GetContext() const {
   }
   JNIEnv* env = AttachCurrentThread();
   return Java_WindowAndroid_getContextForNative(env, java_window_);
-}
-
-int64_t WindowAndroid::GetContextHash() const {
-  if (java_window_.is_null()) {
-    return 0;
-  }
-  JNIEnv* env = AttachCurrentThread();
-  return Java_WindowAndroid_getContextHashId(env, java_window_);
 }
 
 // ----------------------------------------------------------------------------

@@ -15,8 +15,6 @@
 #include "base/containers/flat_map.h"
 #include "base/synchronization/lock.h"
 #include "base/thread_annotations.h"
-#include "components/sync/protocol/agile_encryption_keys.pb.h"
-#include "components/sync/protocol/encryption.pb.h"
 #include "components/sync/protocol/tab_context_container_access_token.pb.h"
 #include "components/sync_tab_context/container_id.h"
 #include "net/http/http_status_code.h"
@@ -26,6 +24,10 @@
 
 class GaiaId;
 
+namespace crypto::tink {
+class Aead;
+}  // namespace crypto::tink
+
 namespace sync_tab_context {
 
 // Mimics behavior of the ephemeral key server. This class is designed to be
@@ -34,6 +36,11 @@ namespace sync_tab_context {
 class FakeEphemeralKeyServer {
  public:
   static GURL GetServerURL(const GURL& base_url);
+
+  // Generates a random serialized Tink AEAD container keyset
+  // (`ProtoKeysetFormat`) suitable for injecting test container specifics into
+  // a fake Sync server.
+  static std::string GenerateSerializedContainerKeysetForTesting();
 
   explicit FakeEphemeralKeyServer(const GURL& base_url);
   FakeEphemeralKeyServer(const FakeEphemeralKeyServer&) = delete;
@@ -51,14 +58,16 @@ class FakeEphemeralKeyServer {
   // `std::nullopt` to resume returning valid ephemeral keys.
   void SetHttpErrorToReturn(std::optional<net::HttpStatusCode> http_error);
 
-  // Decrypts and decompresses `encrypted_content` using the container key
-  // wrapped inside `serialized_access_token` (which must have been encrypted
-  // with an ephemeral key previously issued by this server). Returns
+  // Decrypts and decompresses `encrypted_content` for `item_id` using the
+  // container key wrapped inside `serialized_access_token` (which must have
+  // been encrypted with an ephemeral key previously issued by this server),
+  // authenticating `<container_id>:<item_id>` as AEAD associated data. Returns
   // `std::nullopt` if the token is unknown/invalid or decryption/decompression
   // fails.
   std::optional<std::string> DecryptContent(
       std::string_view serialized_access_token,
-      const sync_pb::EncryptedData& encrypted_content) const;
+      std::string_view item_id,
+      std::string_view encrypted_content) const;
 
   // Decrypts `serialized_access_token` (which must have been encrypted with an
   // ephemeral key previously issued by this server) and returns true iff its
@@ -78,7 +87,8 @@ class FakeEphemeralKeyServer {
   // thread, so mutable state is protected by `lock_`.
   mutable base::Lock lock_;
   uint64_t next_server_token_id_ GUARDED_BY(lock_) = 0;
-  base::flat_map<std::string, sync_pb::AgileSymmetricKeySet> issued_key_sets_
+  // Maps issued ephemeral key names to their Tink AEAD primitives.
+  base::flat_map<std::string, std::unique_ptr<crypto::tink::Aead>> issued_aeads_
       GUARDED_BY(lock_);
 };
 

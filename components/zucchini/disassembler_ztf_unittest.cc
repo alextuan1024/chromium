@@ -16,6 +16,8 @@
 
 #include "components/zucchini/buffer_view.h"
 #include "components/zucchini/element_detection.h"
+#include "components/zucchini/image_utils.h"
+#include "components/zucchini/type_ztf.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace zucchini {
@@ -74,10 +76,12 @@ void WriteReferences(MutableBufferView image,
     ReferenceKey key = {
         static_cast<DisassemblerZtf::ReferencePool>(group.pool_tag().value()),
         static_cast<DisassemblerZtf::ReferenceType>(group.type_tag().value())};
-    if (!refs_to_write.count(key))
+    if (!refs_to_write.count(key)) {
       continue;
-    for (const auto& ref : refs_to_write.at(key))
+    }
+    for (const auto& ref : refs_to_write.at(key)) {
       writer->PutNext(ref);
+    }
   }
 }
 
@@ -141,8 +145,8 @@ size_t CountDistinct(const std::vector<T>& v) {
 }  // namespace
 
 TEST(ZtfTranslatorTest, Translate) {
-  ztf::dim_t kMaxVal = INT16_MAX;
-  ztf::dim_t kMinVal = INT16_MIN;
+  constexpr ztf::dim_t kMaxVal = INT16_MAX;
+  constexpr ztf::dim_t kMinVal = INT16_MIN;
 
   const std::vector<uint8_t> text(StrToData(kOutOfBoundsText));
   ConstBufferView image(text.data(), text.size());

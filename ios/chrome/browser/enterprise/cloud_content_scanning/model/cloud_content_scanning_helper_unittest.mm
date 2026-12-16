@@ -39,6 +39,7 @@
 #import "ios/web/public/test/fakes/fake_navigation_context.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
 #import "ios/web/public/test/web_task_environment.h"
+#import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
 #import "testing/platform_test.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
@@ -188,7 +189,7 @@ TEST_F(CloudContentScanningHelperTest, ScanResultSuccess) {
 
 // Tests that file download can proceed if scan result is warning and user
 // choose to ignore.
-TEST_F(CloudContentScanningHelperTest, ScanResultWarnProcceed) {
+TEST_F(CloudContentScanningHelperTest, ScanResultWarnProceed) {
   base::test::TestFuture<bool> future;
 
   RequestHandlerResult result =
@@ -226,7 +227,7 @@ TEST_F(CloudContentScanningHelperTest, ScanResultLargeFiles) {
                      future.GetCallback(), result);
 
   EXPECT_FALSE(future.Get());
-  [mock_snackbar_handler_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 }
 
 // Tests that file download is blocked if scan result is failure.
@@ -241,7 +242,7 @@ TEST_F(CloudContentScanningHelperTest, ScanResultFailure) {
                      future.GetCallback(), result);
 
   EXPECT_FALSE(future.Get());
-  [mock_snackbar_handler_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 }
 
 // Tests that file download is blocked if scan result is file closed.
@@ -256,7 +257,7 @@ TEST_F(CloudContentScanningHelperTest, ScanResultClosed) {
                      future.GetCallback(), result);
 
   EXPECT_FALSE(future.Get());
-  [mock_snackbar_handler_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 }
 
 // Tests that file download is blocked if web_state is null.
@@ -317,7 +318,7 @@ TEST_F(CloudContentScanningHelperTest, DeferredSnackbarNotification) {
   OCMExpect([mock_snackbar_handler_
       showSnackbarMessageAfterDismissingKeyboard:[OCMArg any]]);
   web_state_->WasShown();
-  [mock_snackbar_handler_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
 }
 
 // Tests that closing the tab while a decision is pending correctly blocks the

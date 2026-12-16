@@ -70,6 +70,13 @@ std::string TestMetricsServiceClient::GetVersionString() {
   return version_string_;
 }
 
+void TestMetricsServiceClient::OnEnvironmentUpdate(
+    std::string* serialized_environment) {
+  if (serialized_environment) {
+    last_environment_for_crash_reporting_ = *serialized_environment;
+  }
+}
+
 void TestMetricsServiceClient::CollectFinalMetricsForLog(
     base::OnceClosure done_callback) {
   std::move(done_callback).Run();
@@ -113,13 +120,17 @@ std::string TestMetricsServiceClient::GetAppPackageNameIfLoggable() {
   return "test app";
 }
 
-bool TestMetricsServiceClient::ShouldResetClientIdsOnClonedInstall() {
-  return should_reset_client_ids_on_cloned_install_;
+bool TestMetricsServiceClient::ShouldResetUkmClientIdOnClonedInstall() {
+  return should_reset_ukm_client_id_on_cloned_install_;
 }
 
 MetricsLogStore::StorageLimits TestMetricsServiceClient::GetStorageLimits()
     const {
   return storage_limits_;
+}
+
+bool TestMetricsServiceClient::IsMetricsDebugDataAllowed() const {
+  return metrics_debug_data_allowed_;
 }
 
 void TestMetricsServiceClient::AllowMetricUploadForUserId(uint64_t user_id) {

@@ -4,6 +4,8 @@
 package org.chromium.ui.display;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.doReturn;
 
 import android.content.Context;
@@ -75,6 +77,7 @@ public class DisplayAndroidManagerTest {
     public void teardown() {
         DisplayAndroidManager.resetInstanceForTesting();
         DisplayAndroidManager.resetIsDisplayTopologyAvailableForTesting();
+        DisplayAndroidManager.resetDisableDisplayTopologyForTesting();
         ShadowDisplayManager.reset();
         mBounds.clear();
     }
@@ -209,6 +212,32 @@ public class DisplayAndroidManagerTest {
     }
 
     @Test
+    @DisableFeatures({UiAndroidFeatures.ANDROID_USE_DISPLAY_TOPOLOGY})
+    public void testGetDisplayAndroidForRemovedDisplay() {
+        final DisplayAndroidManager displayAndroidManager = DisplayAndroidManager.getInstance();
+        final int externalDisplayId = ShadowDisplayManager.addDisplay("");
+        // A context on the display keeps returning this Display object after the display is gone.
+        final Display externalDisplay = mDisplayManager.getDisplay(externalDisplayId);
+        assertEquals(
+                externalDisplayId,
+                displayAndroidManager.getDisplayAndroid(externalDisplay).getDisplayId());
+
+        ShadowDisplayManager.removeDisplay(externalDisplayId);
+        ShadowLooper.idleMainLooper();
+        assertNull(
+                "The removed display should be unregistered",
+                displayAndroidManager.mIdMap.get(externalDisplayId));
+
+        assertEquals(
+                "A removed display should resolve to the primary display",
+                Display.DEFAULT_DISPLAY,
+                displayAndroidManager.getDisplayAndroid(externalDisplay).getDisplayId());
+        assertNull(
+                "A removed display should not be registered again",
+                displayAndroidManager.mIdMap.get(externalDisplayId));
+    }
+
+    @Test
     public void testIsDisplayTopologyAvailableHistogram() {
         final HistogramWatcher histogramWatcher =
                 HistogramWatcher.newBuilder()
@@ -281,6 +310,31 @@ public class DisplayAndroidManagerTest {
         updateDisplayTopology(displayAndroidManager);
         ShadowLooper.runMainLooperToNextTask();
 
+        histogramWatcher.assertExpected("Incorrect histogram values.");
+    }
+
+    @Test
+    public void testDisableDisplayTopology() {
+        DisplayAndroidManager.disableDisplayTopology();
+
+        final int externalDisplayId =
+                addDisplay(3840, 2160, DisplayMetrics.DENSITY_HIGH, "externalDisplay");
+        mBounds.put(externalDisplayId, new RectF(0, -1440, 2560, 0));
+        doReturn(mBounds.clone()).when(mDisplayTopologyDelegate).getAbsoluteBounds(mDisplayManager);
+
+        final HistogramWatcher histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(
+                                DisplayAndroidManager.IS_DISPLAY_TOPOLOGY_AVAILABLE_HISTOGRAM_NAME,
+                                false)
+                        .build();
+
+        final DisplayAndroidManager displayAndroidManager = DisplayAndroidManager.getInstance();
+
+        assertFalse(DisplayAndroidManager.isDisplayTopologyAvailable());
+        assertEquals(1, displayAndroidManager.mIdMap.size());
+        assertEquals(
+                Display.DEFAULT_DISPLAY, displayAndroidManager.mIdMap.valueAt(0).getDisplayId());
         histogramWatcher.assertExpected("Incorrect histogram values.");
     }
 

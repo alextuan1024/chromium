@@ -4,7 +4,9 @@
 
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_broker_state.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "base/run_loop.h"
 #include "base/task/execution_fence.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
@@ -36,6 +39,8 @@
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/proto/features/example_for_testing.pb.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
+#include "components/optimization_guide/public/mojom/model_broker.mojom.h"
+#include "mojo/public/cpp/base/proto_wrapper.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "services/on_device_model/public/cpp/features.h"
 #include "services/on_device_model/public/cpp/test_support/fake_service.h"
@@ -46,6 +51,12 @@ namespace optimization_guide {
 class ManifestBrokerStateTest : public testing::Test {
  public:
   ManifestBrokerStateTest() {}
+
+  void SetUp() override {
+    if (!features::IsOnDeviceExecutionEnabled()) {
+      GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+    }
+  }
 
  protected:
   ScopedModelBrokerFeatureList scoped_feature_list_;
@@ -85,7 +96,7 @@ TEST_F(ManifestBrokerStateTest, CreateSessionFailedOnDeviceIncapable) {
       "OptimizationGuide.OnDeviceModel.ManifestBrokerInstantiated", true, 1);
   EXPECT_TRUE(fake_.launcher().did_launch_service());
   // Service should idle-out again after the performance class check.
-  EXPECT_TRUE(base::test::RunUntil(
+  ASSERT_TRUE(base::test::RunUntil(
       [&]() { return !fake_.launcher().is_service_running(); }));
 }
 
@@ -139,7 +150,7 @@ TEST_F(ManifestBrokerStateTest, TestAvailabilityObserver) {
   fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
       mojom::OnDeviceFeature::kTest, &obs);
   fake_.client().RequestAssetsFor("test");
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return obs.reason_ == OnDeviceModelEligibilityReason::kSuccess;
   }));
 }
@@ -243,7 +254,7 @@ TEST_F(ManifestBrokerStateTest, UninstallModels) {
   fake_.state().UninstallModels();
 
   EXPECT_TRUE(fake_.component_state().WaitForUninstall("model_A_key"));
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client().GetSubscriber("test").unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
   }));
@@ -256,6 +267,27 @@ TEST_F(ManifestBrokerStateTest, UninstallModels) {
                                SessionConfigParams{},
                                session_future2.GetCallback());
   EXPECT_TRUE(session_future2.Take());
+}
+
+TEST_F(ManifestBrokerStateTest, RequestAssetsForBestEffortPriority) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  fake_.Startup();
+
+  fake_.client().RequestAssetsFor(mojom::OnDeviceFeature::kTest,
+                                  mojom::AssetRequestPriority::kBestEffort);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return fake_.component_state().IsRegistered("model_A_key"); }));
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(
+      fake_.component_state().WasOnDemandUpdateRequested("model_A_key"));
+
+  // A subsequent default (kUserBlocking) request triggers an on-demand fetch.
+  fake_.client().RequestAssetsFor(mojom::OnDeviceFeature::kTest);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return fake_.component_state().WasOnDemandUpdateRequested("model_A_key");
+  }));
 }
 
 TEST_F(ManifestBrokerStateTest, SetUseCaseRequested) {
@@ -272,7 +304,7 @@ TEST_F(ManifestBrokerStateTest, SetUseCaseRequested) {
   fake_.state().SetUseCaseRequested("test", false);
 
   EXPECT_TRUE(fake_.component_state().WaitForUninstall("model_A_key"));
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client().GetSubscriber("test").unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
   }));
@@ -299,7 +331,7 @@ TEST_F(ManifestBrokerStateTest, SetUseCaseRequestedFalseBeforeManifestLoaded) {
   // manager initializes.
   fake_.client().GetSubscriber("test");
   EXPECT_TRUE(fake_.component_state().WaitForUninstall("model_A_key"));
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client().GetSubscriber("test").unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
   }));
@@ -318,7 +350,7 @@ TEST_F(ManifestBrokerStateTest, UninstallCapabilityBeforeManifestLoaded) {
 
   EXPECT_TRUE(
       fake_.component_state().WaitForUninstall("gemma4_component_key"));
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client().GetSubscriber("test").unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
   }));
@@ -388,14 +420,14 @@ TEST_F(ManifestBrokerStateTest,
     EXPECT_TRUE(asr_future.Take());
   }
 
-  // Advance past the 30-day retention window so that "test"
+  // Advance past the 45-day retention window so that "test"
   // (nano_v3_gpu_component), "summarizer_api"
   // (summarizer_small_expert_model_component), and
   // "speech_recognition_small_expert_model"
   // (speech_recognition_small_expert_model_component) become kEvictable. With
   // Auto-Removal disabled, uninstalling kV3NanoGpu should still retain the
   // other expired models.
-  task_environment_.FastForwardBy(base::Days(31));
+  task_environment_.FastForwardBy(base::Days(46));
 
   OnDeviceModelControl* model_control = fake_.state().GetModelControl();
   ASSERT_NE(model_control, nullptr);
@@ -414,7 +446,7 @@ TEST_F(ManifestBrokerStateTest,
       "speech_recognition_small_expert_model_component_key"));
   EXPECT_FALSE(fake_.component_state().WasUninstallRequested("polisher_key"));
 
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client().GetSubscriber("test").unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
   }));
@@ -437,7 +469,7 @@ TEST_F(ManifestBrokerStateTest,
   EXPECT_TRUE(fake_.component_state().WaitForUninstall("polisher_key"));
   EXPECT_FALSE(fake_.component_state().WasUninstallRequested(
       "summarizer_small_expert_model_component_key"));
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return fake_.client()
                .GetSubscriber("speech_recognition_small_expert_model")
                .unavailable_reason() ==
@@ -465,7 +497,7 @@ TEST_F(ManifestBrokerStateTest,
   fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
       mojom::OnDeviceFeature::kTest, &obs);
   fake_.client().RequestAssetsFor("test");
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return obs.reason_ == OnDeviceModelEligibilityReason::kSuccess;
   }));
 
@@ -474,7 +506,7 @@ TEST_F(ManifestBrokerStateTest,
   task_environment_.FastForwardBy(base::Seconds(11));
   // Request a different use case to trigger a fresh disk space evaluation.
   fake_.client().RequestAssetsFor("compose");
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return obs.reason_ ==
            OnDeviceModelEligibilityReason::kInsufficientDiskSpaceForCaches;
   }));
@@ -494,7 +526,7 @@ TEST_F(ManifestBrokerStateTest,
   fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
       mojom::OnDeviceFeature::kTest, &obs);
   fake_.client().RequestAssetsFor("test");
-  EXPECT_TRUE(base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return obs.reason_ == OnDeviceModelEligibilityReason::kSuccess;
   }));
 
@@ -514,32 +546,271 @@ TEST_F(ManifestBrokerStateTest,
   EXPECT_EQ(obs.reason_, OnDeviceModelEligibilityReason::kSuccess);
 }
 
-TEST_F(ManifestBrokerStateTest, EnsureInitializationBypassesBestEffortFence) {
-  base::ScopedBestEffortExecutionFence best_effort_fence;
+TEST_F(ManifestBrokerStateTest,
+       InsufficientDiskSpaceBetween5And20GiBAndRecoveryViaStartSession) {
   ScenarioBuilder::MinimalTestScenario(fake_.component_state());
-  // Pre-seed the performance class so that ManifestMonitor::OnInputsChanged
-  // posts Manifest::Load during startup while the best-effort execution fence
-  // is active.
-  UpdatePerformanceClassPref(&fake_.local_state(),
-                             OnDeviceModelPerformanceClass::kHigh);
+  fake_.component_state().SetFreeDiskSpace(base::GiB(15));
   fake_.Startup();
-  base::RunLoop().RunUntilIdle();
 
-  // Before EnsureInitialization is called, the manifest load is queued at
-  // BEST_EFFORT priority and blocked by the execution fence.
+  base::test::TestFuture<OnDeviceModelEligibilityReason> eligibility_future;
+  fake_.state().GetOnDeviceModelEligibilityAsync(
+      mojom::OnDeviceFeature::kTest, {}, eligibility_future.GetCallback());
+  EXPECT_EQ(eligibility_future.Get(),
+            OnDeviceModelEligibilityReason::kInsufficientDiskSpace);
+
+  // StartSession fails while disk space is < 20 GiB, but records usage.
+  EXPECT_FALSE(
+      fake_.state().StartSession(mojom::OnDeviceFeature::kTest, {}, nullptr));
+  EXPECT_FALSE(fake_.component_state().IsRegistered(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  // Once disk space recovers to >= 20 GiB after the freshness TTL, calling
+  // StartSession again re-evaluates disk space even though priority was already
+  // kUserBlocking, triggering registration and installation.
+  fake_.component_state().SetFreeDiskSpace(base::GiB(25));
+  task_environment_.FastForwardBy(base::Seconds(11));
+
+  TestOnDeviceModelAvailabilityObserver obs(mojom::OnDeviceFeature::kTest);
+  fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
+      mojom::OnDeviceFeature::kTest, &obs);
+  EXPECT_FALSE(
+      fake_.state().StartSession(mojom::OnDeviceFeature::kTest, {}, nullptr));
+
+  EXPECT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return obs.reason_ == OnDeviceModelEligibilityReason::kSuccess;
+  }));
+  EXPECT_TRUE(
+      fake_.state().StartSession(mojom::OnDeviceFeature::kTest, {}, nullptr));
+}
+
+TEST_F(ManifestBrokerStateTest, CheckAvailabilityRefreshesStaleDiskSpace) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetFreeDiskSpace(base::GiB(15));
+  fake_.Startup();
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> initial_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   initial_future.GetCallback());
+  EXPECT_EQ(
+      initial_future.Get(),
+      mojom::ModelUnavailableInfo::New(
+          mojom::ModelUnavailableReason::kTransientError,
+          mojom::ModelNotSupportedDetailedReason::kInsufficientDiskSpace));
+
+  fake_.component_state().SetFreeDiskSpace(base::GiB(25));
+  task_environment_.FastForwardBy(base::Seconds(11));
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> recovered_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   recovered_future.GetCallback());
+  EXPECT_EQ(recovered_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
+}
+
+TEST_F(ManifestBrokerStateTest,
+       BrokerDestructionWithPendingCheckAvailabilityDiskRefresh) {
+  auto broker = std::make_unique<FakeManifestBroker>();
+  ScenarioBuilder::MinimalTestScenario(broker->component_state());
+  broker->component_state().SetFreeDiskSpace(base::GiB(15));
+  broker->Startup();
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> initial_future;
+  broker->client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                     initial_future.GetCallback());
+  EXPECT_EQ(
+      initial_future.Get(),
+      mojom::ModelUnavailableInfo::New(
+          mojom::ModelUnavailableReason::kTransientError,
+          mojom::ModelNotSupportedDetailedReason::kInsufficientDiskSpace));
+
+  task_environment_.FastForwardBy(base::Seconds(11));
+  broker->component_state().SetDeferDiskSpaceCallbacks(true);
+
+  ModelBrokerClient client(broker->state().BindAndPassRemoteBroker(),
+                           /*logger=*/nullptr);
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> pending_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                           pending_future.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return broker->component_state().pending_disk_space_checks() == 1;
+  }));
+  EXPECT_FALSE(pending_future.IsReady());
+
+  broker.reset();
+  EXPECT_EQ(pending_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kNotSupported, std::nullopt));
+}
+
+TEST_F(ManifestBrokerStateTest, EnsureInitializationBypassesBestEffortFence) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(fake_.WarmupPrefsAndAssets());
+  fake_.SimulateShutdown();
+
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  base::ScopedBestEffortExecutionFence best_effort_fence;
+  fake_.Startup();
+
+  // An availability request must promote initialization disk checks and
+  // manifest loading so initialization can finish while BEST_EFFORT work is
+  // fenced.
   EXPECT_EQ(
       fake_.state().GetOnDeviceModelEligibility(mojom::OnDeviceFeature::kTest),
       OnDeviceModelEligibilityReason::kUnknown);
 
-  // Triggering EnsureInitialization should raise the manifest load priority to
-  // USER_VISIBLE and complete even while the best-effort execution fence is
-  // active.
-  fake_.client().RequestAssetsFor("test");
-  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> session_future;
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   can_create_future.GetCallback());
+  EXPECT_FALSE(can_create_future.Get());
+  EXPECT_EQ(
+      fake_.state().GetOnDeviceModelEligibility(mojom::OnDeviceFeature::kTest),
+      OnDeviceModelEligibilityReason::kSuccess);
+
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true, false}));
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  EXPECT_TRUE(fake_.CreateSession());
+  EXPECT_TRUE(fake_.component_state().disk_space_priority_changes().empty());
+}
+
+TEST_F(ManifestBrokerStateTest, PromotesDiskChecksForReplacementManifest) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(fake_.WarmupPrefsAndAssets());
+  fake_.Startup();
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> initial_config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest,
+                           initial_config.GetCallback());
+  ASSERT_TRUE(initial_config.Wait());
+
+  task_environment_.FastForwardBy(base::Seconds(11));
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  fake_.component_state().SetDeferDiskSpaceCallbacks(true);
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().pending_disk_space_checks() == 1;
+  }));
+  EXPECT_TRUE(fake_.component_state().disk_space_priority_changes().empty());
+
+  // The one-shot broker initialization is complete, but this request must
+  // still promote disk checks needed by the replacement manifest.
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest, config.GetCallback());
+  ASSERT_TRUE(config.Wait());
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true}));
+
+  fake_.component_state().RunPendingDiskSpaceCallbacks();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().disk_space_priority_changes().size() == 2;
+  }));
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true, false}));
+}
+
+TEST_F(ManifestBrokerStateTest, LaterAssetRequestPromotesDiskEvaluation) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  fake_.Startup();
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest, config.GetCallback());
+  ASSERT_TRUE(config.Wait());
+
+  task_environment_.FastForwardBy(base::Seconds(11));
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  fake_.component_state().SetDeferDiskSpaceCallbacks(true);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> session;
   fake_.client().CreateSession(mojom::OnDeviceFeature::kTest,
-                               SessionConfigParams{},
-                               session_future.GetCallback());
-  EXPECT_TRUE(session_future.Take());
+                               SessionConfigParams{}, session.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().pending_disk_space_checks() == 1;
+  }));
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true}));
+
+  fake_.component_state().RunPendingDiskSpaceCallbacks();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().WasOnDemandUpdateRequested("model_A_key");
+  }));
+  // The disk evaluation is no longer foreground work, even though the model
+  // download and the session request are still pending.
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true, false}));
+  EXPECT_FALSE(session.IsReady());
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kHealthy);
+  EXPECT_TRUE(session.Take());
+}
+
+TEST_F(ManifestBrokerStateTest, ReadyAssetsDoNotNeedForegroundDiskEvaluation) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(fake_.WarmupPrefsAndAssets());
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest, config.GetCallback());
+  ASSERT_TRUE(config.Wait());
+
+  task_environment_.FastForwardBy(base::Seconds(11));
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  fake_.component_state().SetDeferDiskSpaceCallbacks(true);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> session;
+  fake_.client().CreateSession(mojom::OnDeviceFeature::kTest,
+                               SessionConfigParams{}, session.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().pending_disk_space_checks() == 1;
+  }));
+  // An unrelated disk refresh must neither delay a ready model nor become
+  // foreground work just because its use case was requested.
+  EXPECT_TRUE(session.Take());
+  EXPECT_EQ(fake_.component_state().pending_disk_space_checks(), 1u);
+  EXPECT_TRUE(fake_.component_state().disk_space_priority_changes().empty());
+  fake_.component_state().RunPendingDiskSpaceCallbacks();
+}
+
+TEST_F(ManifestBrokerStateTest,
+       ForegroundRequestPromotesPendingCheckWithoutEarlyDemotion) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  fake_.Startup();
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> initial_config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest,
+                           initial_config.GetCallback());
+  ASSERT_TRUE(initial_config.Wait());
+
+  task_environment_.FastForwardBy(base::Seconds(11));
+  fake_.component_state().ClearDiskSpacePriorityChanges();
+  fake_.component_state().SetDeferDiskSpaceCallbacks(true);
+  fake_.component_state().SetDeferRegistrationCallbacks(true);
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().pending_disk_space_checks() == 1;
+  }));
+  EXPECT_TRUE(fake_.component_state().disk_space_priority_changes().empty());
+
+  fake_.client().RequestAssetsFor("test");
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest, config.GetCallback());
+  ASSERT_TRUE(config.Wait());
+  EXPECT_EQ(fake_.component_state().pending_disk_space_checks(), 1u);
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true}));
+
+  fake_.component_state().RunPendingDiskSpaceCallbacks();
+  ASSERT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  // Finishing the disk evaluation must not demote checks while the requested
+  // manifest initialization is still waiting for registration callbacks.
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true}));
+  fake_.component_state().RunPendingRegistrations();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return fake_.component_state().disk_space_priority_changes().size() == 2;
+  }));
+  EXPECT_EQ(fake_.component_state().disk_space_priority_changes(),
+            (std::vector<bool>{true, false}));
 }
 
 TEST_F(ManifestBrokerStateTest,
@@ -555,17 +826,14 @@ TEST_F(ManifestBrokerStateTest,
   EXPECT_TRUE(fake_.component_state().WaitForRegistration(
       {"model_A_key", base::Version("1.0.0.0")}));
 
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      can_create_future;
-  fake_.client()
-      .GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({}, can_create_future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   can_create_future.GetCallback());
   base::RunLoop().RunUntilIdle();
   EXPECT_FALSE(can_create_future.IsReady());
 
   fake_.component_state().RunPendingRegistrations();
-  EXPECT_EQ(can_create_future.Get<0>(), std::nullopt);
+  EXPECT_FALSE(can_create_future.Get());
 }
 
 TEST_F(ManifestBrokerStateTest, ManifestUpdatedBeforeInitCompletes) {
@@ -577,12 +845,9 @@ TEST_F(ManifestBrokerStateTest, ManifestUpdatedBeforeInitCompletes) {
   EXPECT_TRUE(fake_.component_state().WaitForRegistration(
       {"model_A_key", base::Version("1.0.0.0")}));
 
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      can_create_future;
-  fake_.client()
-      .GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({}, can_create_future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   can_create_future.GetCallback());
   base::RunLoop().RunUntilIdle();
   EXPECT_FALSE(can_create_future.IsReady());
 
@@ -591,28 +856,27 @@ TEST_F(ManifestBrokerStateTest, ManifestUpdatedBeforeInitCompletes) {
   fake_.local_state().SetBoolean(
       model_execution::prefs::localstate::kOnDeviceAiUserSettingsEnabled,
       false);
-  EXPECT_EQ(can_create_future.Get<0>(),
+  ASSERT_TRUE(can_create_future.Get());
+  EXPECT_EQ(can_create_future.Get()->reason,
             mojom::ModelUnavailableReason::kNotSupported);
 
   // Letting pending registrations complete and re-enabling the user setting
   // triggers another manifest update after init is already complete; subsequent
-  // `BrokerInit::Complete()` calls are no-ops and the subscriber reflects the
-  // reloaded manifest (`kPendingAssets` since the opt-out uninstalled the
-  // model).
+  // `BrokerInit::Complete()` calls are no-ops and `CheckAvailability()`
+  // reflects the reloaded manifest (`kPendingAssets` since the opt-out
+  // uninstalled the model).
   fake_.component_state().SetDeferRegistrationCallbacks(false);
   fake_.component_state().RunPendingRegistrations();
   fake_.local_state().SetBoolean(
       model_execution::prefs::localstate::kOnDeviceAiUserSettingsEnabled, true);
   task_environment_.RunUntilIdle();
 
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      reenabled_future;
-  fake_.client()
-      .GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({}, reenabled_future.GetCallback());
-  EXPECT_EQ(reenabled_future.Get<0>(),
-            mojom::ModelUnavailableReason::kPendingAssets);
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> reenabled_future;
+  fake_.client().CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                   reenabled_future.GetCallback());
+  EXPECT_EQ(reenabled_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
 }
 
 TEST_F(ManifestBrokerStateTest,
@@ -640,16 +904,15 @@ TEST_F(ManifestBrokerStateTest,
   base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config_future;
   client.GetConfig(mojom::OnDeviceFeature::kTest, config_future.GetCallback());
 
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      can_create_future;
-  client.GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({on_device_model::CapabilityFlags::kImageInput},
-                        can_create_future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest,
+                           {on_device_model::CapabilityFlags::kImageInput},
+                           can_create_future.GetCallback());
 
   EXPECT_TRUE(config_future.Get().has_value());
-  EXPECT_EQ(can_create_future.Get<0>(),
-            mojom::ModelUnavailableReason::kPendingUsage);
+  EXPECT_EQ(can_create_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
 }
 
 TEST_F(ManifestBrokerStateTest,
@@ -673,14 +936,13 @@ TEST_F(ManifestBrokerStateTest,
   task_environment_.RunUntilIdle();
 
   ModelBrokerClient& client = fake_.client();
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      can_create_future;
-  client.GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({on_device_model::CapabilityFlags::kImageInput},
-                        can_create_future.GetCallback());
-  EXPECT_EQ(can_create_future.Get<0>(),
-            mojom::ModelUnavailableReason::kPendingUsage);
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest,
+                           {on_device_model::CapabilityFlags::kImageInput},
+                           can_create_future.GetCallback());
+  EXPECT_EQ(can_create_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
 }
 
 TEST_F(ManifestBrokerStateTest, GetModelsBeforeManifestLoaded) {
@@ -786,6 +1048,234 @@ TEST_F(ManifestBrokerStateTest, GetModelsInstallAndUninstall) {
     EXPECT_EQ(models[0].status, OnDeviceModelControl::ModelStatus::kReady);
     EXPECT_GT(models[0].size_bytes, 0u);
   }
+}
+
+TEST_F(
+    ManifestBrokerStateTest,
+    InitLatencyRecordedForConstructorSyncUninstallManifestAndSingleEmissionOnReload) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+
+  // Cached performance class + disabled user setting runs
+  // `UseUninstallManifest()` -> `OnManifestUpdated()` ->
+  // `OnSolutionFactoryInit()` synchronously inside `ManifestBrokerState`'s
+  // constructor.
+  UpdatePerformanceClassPref(&fake_.local_state(),
+                             OnDeviceModelPerformanceClass::kHigh);
+  fake_.local_state().SetBoolean(
+      model_execution::prefs::localstate::kOnDeviceAiUserSettingsEnabled,
+      false);
+
+  base::HistogramTester histogram_tester;
+  fake_.Startup();
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "UninstallManifest",
+      1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest",
+      0);
+
+  // Re-enable user settings with `"test"` requested to reload an active
+  // manifest. Wait for `"model_A_key"` registration so the replacement factory
+  // is active (`kPendingAssets` rather than the uninstall manifest's terminal
+  // `kNotSupported`), then `CreateSession()` waits for download and solution
+  // config loading (after which the reloaded factory's
+  // `OnSolutionFactoryInit()` has run).
+  fake_.state().SetUseCaseRequested("test", true);
+  fake_.local_state().SetBoolean(
+      model_execution::prefs::localstate::kOnDeviceAiUserSettingsEnabled, true);
+  ASSERT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  ASSERT_TRUE(fake_.CreateSession());
+
+  // Reloads must not emit a second `ManifestBrokerInitLatency` sample.
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "UninstallManifest",
+      1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest",
+      0);
+}
+
+TEST_F(ManifestBrokerStateTest,
+       InitLatencySupportsUnclippedStartupDelayAndActiveManifest) {
+  base::test::ScopedFeatureList startup_delay_feature;
+  startup_delay_feature.InitAndEnableFeatureWithParameters(
+      kLogOnDeviceMetricsOnStartup, {{"on_device_startup_metric_delay", "4m"}});
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+
+  base::HistogramTester histogram_tester;
+  fake_.Startup();
+  fake_.state().performance_classifier().ScheduleEvaluation();
+
+  task_environment_.FastForwardBy(base::Minutes(3));
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest",
+      0);
+
+  task_environment_.FastForwardBy(base::Minutes(1));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return !histogram_tester
+                .GetAllSamples(
+                    "OptimizationGuide.OnDeviceModel."
+                    "ManifestBrokerInitLatency.ActiveManifest")
+                .empty();
+  }));
+
+  const std::vector<base::Bucket> samples = histogram_tester.GetAllSamples(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest");
+  ASSERT_EQ(samples.size(), 1u);
+  EXPECT_EQ(samples[0].count, 1);
+  // Verify the 4-minute startup delay lands above `UmaHistogramMediumTimes`'s
+  // 3-minute ceiling without clipping into the 1-hour overflow bucket.
+  EXPECT_GT(samples[0].min, base::Minutes(3).InMilliseconds());
+  EXPECT_LT(samples[0].min, base::Hours(1).InMilliseconds());
+  EXPECT_GE(histogram_tester.GetTotalSum(
+                "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+                "ActiveManifest"),
+            base::Minutes(4).InMilliseconds());
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "UninstallManifest",
+      0);
+}
+
+TEST_F(ManifestBrokerStateTest,
+       ConsumerWaitLatencyRecordedOnceForPreInitRequest) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetInstalled(
+      {"model_A_key", base::Version("1.0.0.0")});
+  fake_.settings().set_estimated_performance_delay(base::Seconds(35));
+  base::HistogramTester histogram_tester;
+  fake_.Startup();
+  fake_.state().SetUseCaseRequested("test", true);
+
+  task_environment_.FastForwardBy(base::Seconds(5));
+  // Administrative `OnDeviceModelControl` calls and synchronous
+  // `OnDeviceCapability` methods must not start consumer wait telemetry.
+  // `GetModels()` starts performance classification at t=5s, which finishes
+  // 35s later at t=40s.
+  base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>>
+      models_future;
+  fake_.state().GetModelControl()->GetModels(models_future.GetCallback());
+  EXPECT_EQ(
+      fake_.state().GetOnDeviceModelEligibility(mojom::OnDeviceFeature::kTest),
+      OnDeviceModelEligibilityReason::kUnknown);
+  TestOnDeviceModelAvailabilityObserver obs(mojom::OnDeviceFeature::kTest);
+  fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
+      mojom::OnDeviceFeature::kTest, &obs);
+  EXPECT_FALSE(fake_.state().StartSession(mojom::OnDeviceFeature::kTest,
+                                          SessionConfigParams{}, nullptr));
+
+  // First consumer `BrokerInit` request at t=25s; subsequent request at t=29s
+  // must not overwrite the first wait timestamp.
+  task_environment_.FastForwardBy(base::Seconds(20));
+  base::test::TestFuture<OnDeviceModelEligibilityReason> async_future;
+  fake_.state().GetOnDeviceModelEligibilityAsync(
+      mojom::OnDeviceFeature::kTest, {}, async_future.GetCallback());
+  task_environment_.FastForwardBy(base::Seconds(4));
+  fake_.client().GetSubscriber("test");
+
+  // Complete initialization at t=40s.
+  task_environment_.FastForwardBy(base::Seconds(11));
+  ASSERT_TRUE(models_future.Wait());
+  EXPECT_EQ(async_future.Get(), OnDeviceModelEligibilityReason::kSuccess);
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest",
+      1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 1);
+  const int64_t init_ms = histogram_tester.GetTotalSum(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest");
+  const int64_t wait_ms = histogram_tester.GetTotalSum(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency");
+  EXPECT_GE(init_ms, base::Seconds(40).InMilliseconds());
+  EXPECT_GE(wait_ms, base::Seconds(15).InMilliseconds());
+  // First consumer request arrived at t=25s (neither control/synchronous calls
+  // at t=5s nor the repeat consumer call at t=29s shifted its start time).
+  EXPECT_NEAR(init_ms - wait_ms, base::Seconds(25).InMilliseconds(), 1);
+
+  // Post-init consumer calls do not emit again.
+  task_environment_.FastForwardBy(base::Seconds(5));
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config_future;
+  fake_.client().GetConfig(mojom::OnDeviceFeature::kTest,
+                           config_future.GetCallback());
+  ASSERT_TRUE(config_future.Wait());
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 1);
+  fake_.state().RemoveOnDeviceModelAvailabilityChangeObserver(
+      mojom::OnDeviceFeature::kTest, &obs);
+}
+
+TEST_F(ManifestBrokerStateTest,
+       ConsumerWaitLatencyRecordedZeroForPostInitRequest) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  fake_.component_state().SetInstalled(
+      {"model_A_key", base::Version("1.0.0.0")});
+  base::HistogramTester histogram_tester;
+  fake_.Startup();
+  fake_.state().SetUseCaseRequested("test", true);
+
+  task_environment_.FastForwardBy(base::Seconds(12));
+  base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>>
+      models_future;
+  fake_.state().GetModelControl()->GetModels(models_future.GetCallback());
+  ASSERT_TRUE(models_future.Wait());
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+      "ActiveManifest",
+      1);
+  EXPECT_GE(histogram_tester.GetTotalSum(
+                "OptimizationGuide.OnDeviceModel.ManifestBrokerInitLatency."
+                "ActiveManifest"),
+            base::Seconds(12).InMilliseconds());
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 0);
+
+  task_environment_.FastForwardBy(base::Seconds(5));
+  EXPECT_EQ(
+      fake_.state().GetOnDeviceModelEligibility(mojom::OnDeviceFeature::kTest),
+      OnDeviceModelEligibilityReason::kSuccess);
+  TestOnDeviceModelAvailabilityObserver obs(mojom::OnDeviceFeature::kTest);
+  fake_.state().AddOnDeviceModelAvailabilityChangeObserver(
+      mojom::OnDeviceFeature::kTest, &obs);
+  ASSERT_TRUE(fake_.state().StartSession(mojom::OnDeviceFeature::kTest,
+                                         SessionConfigParams{}, nullptr));
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 0);
+
+  // First post-init consumer request via `mojom::ModelBroker` records `0 ms`;
+  // subsequent requests do not emit a second sample.
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult>
+      client_session_future;
+  fake_.client().CreateSession(mojom::OnDeviceFeature::kTest,
+                               SessionConfigParams{},
+                               client_session_future.GetCallback());
+  ASSERT_TRUE(client_session_future.Take());
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 1);
+  EXPECT_EQ(histogram_tester.GetTotalSum("OptimizationGuide.OnDeviceModel."
+                                         "ModelBrokerConsumerWaitLatency"),
+            0);
+
+  base::test::TestFuture<OnDeviceModelEligibilityReason> async_future;
+  fake_.state().GetOnDeviceModelEligibilityAsync(
+      mojom::OnDeviceFeature::kTest, {}, async_future.GetCallback());
+  EXPECT_EQ(async_future.Get(), OnDeviceModelEligibilityReason::kSuccess);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency", 1);
+  fake_.state().RemoveOnDeviceModelAvailabilityChangeObserver(
+      mojom::OnDeviceFeature::kTest, &obs);
 }
 
 }  // namespace optimization_guide

@@ -187,6 +187,7 @@ const char kEnterpriseAttestationKey[] = "ep";
 const char kLargeBlobsKey[] = "largeBlobs";
 const char kAlwaysUvKey[] = "alwaysUv";
 const char kMakeCredUvNotRqdKey[] = "makeCredUvNotRqd";
+const char kCleanUpAllowedMapKey[] = "cleanUpAllowed";
 
 const base::TimeDelta kDeviceTimeout = base::Seconds(20);
 const base::TimeDelta kU2fRetryDelay = base::Milliseconds(200);
@@ -235,7 +236,7 @@ const char kExtensionPRFEvalByCredential[] = "evalByCredential";
 const char kExtensionPRFFirst[] = "first";
 const char kExtensionPRFResults[] = "results";
 const char kExtensionPRFSecond[] = "second";
-const char kExtensionCmtgKey[] = "cmtgKey";
+const char kExtensionCmtgKeys[] = "cmtgKeys";
 
 const char kExtensionLargeBlobBlob[] = "blob";
 const char kExtensionLargeBlobOriginalSize[] = "originalSize";

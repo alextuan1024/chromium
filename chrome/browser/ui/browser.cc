@@ -282,7 +282,9 @@ Browser::Browser(BrowserWindowCreateParams params)
                                             KeepAliveRestartOption::DISABLED)) {
   const bool user_gesture = params.from_user_gesture;
   const bool in_tab_dragging = params.in_tab_dragging;
-  BrowserWindow* const custom_window = params.window;
+  // Clear `params.window` before moving `params` into `init_state_` so
+  // `BrowserInitState` does not retain a raw_ptr that outlives `window_`.
+  BrowserWindow* const custom_window = std::exchange(params.window, nullptr);
 
   // Constructed first so that downstream features and window setup (e.g.
   // BrowserWindowFeatures and the window sizer) can query the creation and
@@ -569,8 +571,10 @@ void Browser::OnTabStripModelChanged(TabStripModel* tab_strip_model,
     case TabStripModelChange::kInserted: {
       // Initialize find bar when tab having active find session
       // is inserted in a new window.
+      tabs::TabInterface* const new_tab = selection.new_state.active_tab();
       find_in_page::FindTabHelper* find_tab_helper =
-          find_in_page::FindTabHelper::FromWebContents(selection.new_contents);
+          find_in_page::FindTabHelper::FromWebContents(
+              new_tab ? new_tab->GetContents() : nullptr);
       if (!FindBarController::From(this)->HasFindBar() && find_tab_helper &&
           find_tab_helper->is_find_session_active()) {
         FindBarController::From(this)->find_bar();
@@ -586,7 +590,9 @@ void Browser::OnTabStripModelChanged(TabStripModel* tab_strip_model,
         if (TabRemoveReasonUtils::WillDeleteTab(contents.remove_reason)) {
           OnTabClosing(contents.tab, &had_active_modal_dialog);
         }
-        OnTabDetached(contents.tab, contents.contents == selection.old_contents,
+        OnTabDetached(contents.tab,
+                      contents.tab->GetHandle() ==
+                          selection.old_state.active_tab_handle(),
                       had_active_modal_dialog);
       }
       break;
@@ -607,8 +613,14 @@ void Browser::OnTabStripModelChanged(TabStripModel* tab_strip_model,
     return;
   }
 
-  if (selection.old_contents) {
-    OnTabDeactivated(selection.old_contents);
+  WebContents* const old_contents =
+      change.type() == TabStripModelChange::kReplaced
+          ? change.GetReplace()->old_contents.get()
+          : (selection.old_state.active_tab()
+                 ? selection.old_state.active_tab()->GetContents()
+                 : nullptr);
+  if (old_contents) {
+    OnTabDeactivated(old_contents);
   }
 
   OnActiveTabChanged(change, selection);
@@ -752,6 +764,17 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
                                  const TabStripSelectionChange& selection) {
   TRACE_EVENT0("ui", "Browser::OnActiveTabChanged");
 
+  WebContents* const old_contents =
+      change.type() == TabStripModelChange::kReplaced
+          ? change.GetReplace()->old_contents.get()
+          : (selection.old_state.active_tab()
+                 ? selection.old_state.active_tab()->GetContents()
+                 : nullptr);
+  WebContents* const new_contents =
+      selection.new_state.active_tab()
+          ? selection.new_state.active_tab()->GetContents()
+          : nullptr;
+
   // The side panel state needs to be updated on active tab changed
   // even if the tab strip is empty.
   if (change.type() != TabStripModelChange::kReplaced &&
@@ -759,7 +782,7 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
     SidePanelUI* side_panel_ui = SidePanelUI::From(this);
     if (side_panel_ui) {
       side_panel_ui->OnActiveTabChanged(
-          selection.old_contents, selection.new_contents,
+          old_contents, new_contents,
           /*tab_removed_for_deletion=*/
           (change.type() == TabStripModelChange::kRemoved) &&
               (TabRemoveReasonUtils::WillDeleteTab(
@@ -782,14 +805,14 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
   // loaded any contents. As a result, we avoid flashing white when moving to
   // a new tab. (There is also code in RenderFrameHostManager to do something
   // similar for intra-tab navigations.)
-  if (selection.old_contents && selection.new_contents) {
+  if (old_contents && new_contents) {
     // While GetPrimaryMainFrame() is guaranteed to return non-null, GetView()
     // is not, e.g. between WebContents creation and creation of the
     // RenderWidgetHostView.
     RenderWidgetHostView* old_view =
-        selection.old_contents->GetPrimaryMainFrame()->GetView();
+        old_contents->GetPrimaryMainFrame()->GetView();
     RenderWidgetHostView* new_view =
-        selection.new_contents->GetPrimaryMainFrame()->GetView();
+        new_contents->GetPrimaryMainFrame()->GetView();
     if (old_view && new_view) {
       new_view->CopyBackgroundColorIfPresentFrom(*old_view);
     }
@@ -814,17 +837,17 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
   // focused object, which should happen before we update the toolbar below,
   // since the omnibox expects the correct element to already be focused when
   // it is updated.
-  int index = selection.new_model.active().has_value()
-                  ? static_cast<int>(selection.new_model.active().value())
+  int index = selection.new_state.active_tab()
+                  ? tab_strip_model_->GetIndexOfTab(
+                        selection.new_state.active_tab_handle())
                   : TabStripModel::kNoTab;
-  window_->OnActiveTabChanged(selection.old_contents, selection.new_contents,
-                              index, selection.reason);
+  window_->OnActiveTabChanged(old_contents, new_contents, index,
+                              selection.reason);
 
-  ExclusiveAccessManager::From(this)->OnTabDetachedFromView(
-      selection.old_contents);
+  ExclusiveAccessManager::From(this)->OnTabDetachedFromView(old_contents);
 
   // If we have any update pending, do it now.
-  if (selection.old_contents) {
+  if (old_contents) {
     BrowserUiController::From(this)->ProcessPendingUIUpdates();
   }
 
@@ -835,8 +858,8 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
   // Update reload/stop state.
   chrome::BrowserCommandController* const browser_command_controller =
       chrome::BrowserCommandController::From(this);
-  browser_command_controller->LoadingStateChanged(
-      selection.new_contents->IsLoading(), true);
+  browser_command_controller->LoadingStateChanged(new_contents->IsLoading(),
+                                                  true);
 
   // Update commands to reflect current state.
   browser_command_controller->TabStateChanged();
@@ -857,8 +880,7 @@ void Browser::OnActiveTabChanged(const TabStripModelChange& change,
   }
 
   if (FindBarController::From(this)->HasFindBar()) {
-    FindBarController::From(this)->HandleActiveTabChanged(
-        selection.new_contents);
+    FindBarController::From(this)->HandleActiveTabChanged(new_contents);
   }
 
   did_active_tab_change_callback_list_.Notify(this);

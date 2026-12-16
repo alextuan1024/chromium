@@ -12,8 +12,11 @@
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/rtl.h"
+#include "base/location.h"
 #include "base/memory/weak_ptr.h"
-#include "base/test/metrics/histogram_tester.h"
+#include "base/run_loop.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/test/mock_callback.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/ui/autofill/email_verifier/email_verification_popup_view.h"
 #include "chrome/browser/ui/autofill/email_verifier/mock_email_verification_popup_view.h"
@@ -24,7 +27,11 @@
 #include "content/public/browser/web_contents.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
+#include "ui/events/keycodes/dom/dom_key.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/image/image.h"
 #include "url/gurl.h"
@@ -69,6 +76,13 @@ class EmailVerificationPopupControllerTest
   EmailVerificationPopupController& controller() { return *controller_; }
   void ResetController() { controller_.reset(); }
 
+  void FlushPostedTasks() {
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+
   std::unique_ptr<MockEmailVerificationPopupView> SetupMockViewFactory() {
     auto mock_view = std::make_unique<MockEmailVerificationPopupView>();
     controller().set_view_factory_for_testing(base::BindRepeating(
@@ -76,9 +90,11 @@ class EmailVerificationPopupControllerTest
            base::WeakPtr<EmailVerificationPopupController> delegate,
            views::Widget* parent_widget, const url::Origin& issuer_origin,
            const gfx::Image& issuer_logo, const std::u16string& email,
-           base::OnceCallback<void(bool)> callback)
+           base::OnceCallback<void(bool)> callback,
+           base::RepeatingClosure on_settings_link_clicked)
             -> base::WeakPtr<EmailVerificationPopupView> {
           view->set_decision_callback(std::move(callback));
+          view->set_settings_link_callback(std::move(on_settings_link_clicked));
           return view->GetWeakPtr();
         },
         mock_view->GetWeakPtr()));
@@ -109,7 +125,8 @@ TEST_F(EmailVerificationPopupControllerTest, ShowInvokesViewFactory) {
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_EQ(controller().element_bounds(), kDefaultBounds);
   EXPECT_FALSE(controller().is_loading());
@@ -128,7 +145,8 @@ TEST_F(EmailVerificationPopupControllerTest, HasFocusReflectsViewFocus) {
   std::unique_ptr<MockEmailVerificationPopupView> mock_view =
       SetupMockViewFactory();
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, base::DoNothing());
+                    kDefaultEmail, base::DoNothing(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, IsActive)
       .WillOnce(Return(true))
@@ -142,58 +160,50 @@ TEST_F(EmailVerificationPopupControllerTest, HasFocusReflectsViewFocus) {
 }
 
 // Tests that calling Show with a `nullptr` WebContents resolves callback with
-// kOther and logs Blink.Evp.PermissionUi.Status.
+// kOther.
 TEST_F(EmailVerificationPopupControllerTest,
        ShowWithNullWebContentsResolvesCallbackWithOther) {
-  base::HistogramTester histogram_tester;
   auto controller = std::make_unique<EmailVerificationPopupController>(
       /*web_contents=*/nullptr);
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller->Show(kDefaultBounds, DefaultOrigin(), gfx::Image(), kDefaultEmail,
-                   future.GetCallback());
+                   future.GetCallback(), base::DoNothing(), base::DoNothing());
 
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kOther);
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOther, 1);
 }
 
-// Tests that if view creation fails, Show resolves callback with kOther and
-// logs Blink.Evp.PermissionUi.Status.
+// Tests that if view creation fails, Show resolves callback with kOther.
 TEST_F(EmailVerificationPopupControllerTest,
        ShowEarlyReturnWhenViewFactoryFailsResolvesCallback) {
-  base::HistogramTester histogram_tester;
   controller().set_view_factory_for_testing(base::BindRepeating(
       [](base::WeakPtr<EmailVerificationPopupController>, views::Widget*,
          const url::Origin&, const gfx::Image&, const std::u16string&,
-         base::OnceCallback<void(bool)>)
-          -> base::WeakPtr<EmailVerificationPopupView> {
+         base::OnceCallback<void(bool)>,
+         base::RepeatingClosure) -> base::WeakPtr<EmailVerificationPopupView> {
         return base::WeakPtr<EmailVerificationPopupView>();
       }));
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kOther);
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOther, 1);
 }
 
 // Tests that confirming the prompt (clicking Verify) transitions the popup view
 // to loading, sets is_loading to true, and resolves the callback with kAllowed.
 TEST_F(EmailVerificationPopupControllerTest,
        ConfirmPromptTransitionsToLoadingAndResolvesAllowed) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   EXPECT_CALL(*mock_view, Hide).Times(0);
@@ -202,9 +212,6 @@ TEST_F(EmailVerificationPopupControllerTest,
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kAllowed);
   EXPECT_TRUE(controller().is_loading());
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kAllowed, 1);
 
   // Clean up the active loading view.
   testing::Mock::VerifyAndClearExpectations(mock_view.get());
@@ -217,12 +224,12 @@ TEST_F(EmailVerificationPopupControllerTest,
 // resets is_loading to false, and resolves callback with kDeclined.
 TEST_F(EmailVerificationPopupControllerTest,
        CancelPromptHidesViewAndResolvesDeclined) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, Hide);
   mock_view->RunDecisionCallback(false);
@@ -230,21 +237,18 @@ TEST_F(EmailVerificationPopupControllerTest,
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kDeclined);
   EXPECT_FALSE(controller().is_loading());
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kDeclined, 1);
 }
 
 // Tests that user interaction on the WebContents (clicking outside) while the
 // prompt is showing hides the view and resolves callback with kUserAborted.
 TEST_F(EmailVerificationPopupControllerTest,
        UserInteractionDismissesWhenNotLoading) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, Hide);
   blink::WebMouseEvent mouse_event;
@@ -253,9 +257,6 @@ TEST_F(EmailVerificationPopupControllerTest,
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kUserAborted);
   EXPECT_FALSE(controller().is_loading());
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kUserAborted, 1);
 }
 
 // Tests that user interaction on the WebContents while the prompt is loading
@@ -266,7 +267,8 @@ TEST_F(EmailVerificationPopupControllerTest,
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   mock_view->RunDecisionCallback(true);
@@ -284,11 +286,195 @@ TEST_F(EmailVerificationPopupControllerTest,
 
 // Tests that user interaction when no view is open is a safe no-op.
 TEST_F(EmailVerificationPopupControllerTest, UserInteractionIgnoredWhenNoView) {
-  base::HistogramTester histogram_tester;
   blink::WebMouseEvent mouse_event;
   controller().DidGetUserInteraction(mouse_event);
   EXPECT_FALSE(controller().is_loading());
-  histogram_tester.ExpectTotalCount("Blink.Evp.PermissionUi.Status", 0);
+}
+
+// Tests that when `WebContents` loses focus to something other than the popup
+// (e.g., browser chrome or another app), the inactive popup is dismissed once
+// activation settles.
+TEST_F(EmailVerificationPopupControllerTest,
+       WebContentsLostFocusDismissesWhenPopupInactive) {
+  auto mock_view = SetupMockViewFactory();
+  ON_CALL(*mock_view, IsActive).WillByDefault(Return(false));
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
+
+  EXPECT_CALL(*mock_view, Hide);
+  controller().OnWebContentsLostFocus(/*render_widget_host=*/nullptr);
+  // Dismissal is deferred so focus moving into the popup can settle first.
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(future.Wait());
+  EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kUserAborted);
+}
+
+// Tests that when `WebContents` loses focus because the popup itself became
+// active, the popup is not dismissed.
+TEST_F(EmailVerificationPopupControllerTest,
+       WebContentsLostFocusDoesNotDismissWhenPopupActive) {
+  auto mock_view = SetupMockViewFactory();
+  ON_CALL(*mock_view, IsActive).WillByDefault(Return(true));
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
+
+  EXPECT_CALL(*mock_view, Hide).Times(0);
+  controller().OnWebContentsLostFocus(/*render_widget_host=*/nullptr);
+  FlushPostedTasks();
+  EXPECT_FALSE(future.IsReady());
+
+  testing::Mock::VerifyAndClearExpectations(mock_view.get());
+  EXPECT_CALL(*mock_view, Hide);
+  controller().Dismiss();
+}
+
+// Tests that `WebContents` losing focus while the popup is in the loading state
+// does not dismiss the popup.
+TEST_F(EmailVerificationPopupControllerTest,
+       WebContentsLostFocusIgnoredWhenLoading) {
+  auto mock_view = SetupMockViewFactory();
+  ON_CALL(*mock_view, IsActive).WillByDefault(Return(false));
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
+
+  EXPECT_CALL(*mock_view, ShowLoadingState);
+  mock_view->RunDecisionCallback(true);
+  ASSERT_TRUE(controller().is_loading());
+
+  EXPECT_CALL(*mock_view, Hide).Times(0);
+  controller().OnWebContentsLostFocus(/*render_widget_host=*/nullptr);
+  FlushPostedTasks();
+  EXPECT_TRUE(controller().is_loading());
+
+  testing::Mock::VerifyAndClearExpectations(mock_view.get());
+  EXPECT_CALL(*mock_view, Hide);
+  controller().Dismiss();
+}
+
+// Tests that non-Escape browser keyboard shortcuts (such as Alt+Shift+A or F6)
+// do not dismiss the popup before the shortcut executes.
+TEST_F(EmailVerificationPopupControllerTest,
+       UserInteractionBrowserShortcutDoesNotDismiss) {
+  auto mock_view = SetupMockViewFactory();
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
+
+  EXPECT_CALL(*mock_view, Hide).Times(0);
+
+  static constexpr struct {
+    ui::KeyboardCode key_code;
+    int modifiers;
+  } kBrowserShortcuts[] = {
+      {ui::VKEY_A,
+       blink::WebInputEvent::kAltKey | blink::WebInputEvent::kShiftKey},
+      {ui::VKEY_F6, blink::WebInputEvent::kNoModifiers},
+      {ui::VKEY_F6, blink::WebInputEvent::kShiftKey},
+  };
+  for (const auto& shortcut : kBrowserShortcuts) {
+    blink::WebKeyboardEvent key_event(
+        blink::WebInputEvent::Type::kRawKeyDown, shortcut.modifiers,
+        blink::WebInputEvent::GetStaticTimeStampForTests());
+    key_event.windows_key_code = shortcut.key_code;
+    key_event.is_browser_shortcut = true;
+    controller().DidGetUserInteraction(key_event);
+  }
+
+  EXPECT_FALSE(future.IsReady());
+
+  testing::Mock::VerifyAndClearExpectations(mock_view.get());
+  EXPECT_CALL(*mock_view, Hide);
+  controller().Dismiss();
+}
+
+// Tests that standalone modifier keydowns (pressed while entering a focus
+// shortcut chord like Alt+Shift+A, Shift+F6, or Fn+F6) do not dismiss the
+// popup.
+TEST_F(EmailVerificationPopupControllerTest,
+       UserInteractionModifierKeyDoesNotDismiss) {
+  static constexpr ui::DomKey kModifierDomKeys[] = {
+      ui::DomKey::SHIFT,     ui::DomKey::CONTROL, ui::DomKey::ALT,
+      ui::DomKey::ALT_GRAPH, ui::DomKey::META,    ui::DomKey::FN,
+      ui::DomKey::CAPS_LOCK,
+  };
+
+  auto mock_view = SetupMockViewFactory();
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
+
+  EXPECT_CALL(*mock_view, Hide).Times(0);
+  for (ui::DomKey dom_key : kModifierDomKeys) {
+    blink::WebKeyboardEvent modifier_event(
+        blink::WebInputEvent::Type::kRawKeyDown,
+        blink::WebInputEvent::kNoModifiers,
+        blink::WebInputEvent::GetStaticTimeStampForTests());
+    modifier_event.dom_key = dom_key;
+    controller().DidGetUserInteraction(modifier_event);
+  }
+  EXPECT_FALSE(future.IsReady());
+
+  testing::Mock::VerifyAndClearExpectations(mock_view.get());
+  EXPECT_CALL(*mock_view, Hide);
+  controller().Dismiss();
+}
+
+// Tests that regular keys and Escape (including when marked as a browser
+// shortcut via IDC_CLOSE_FIND_OR_STOP) dismiss the popup with kUserAborted.
+TEST_F(EmailVerificationPopupControllerTest,
+       UserInteractionRegularKeyDismisses) {
+  static constexpr struct {
+    ui::KeyboardCode key_code;
+    ui::DomKey dom_key;
+    int modifiers;
+    bool is_browser_shortcut;
+  } kDismissingKeys[] = {
+      {ui::VKEY_A, ui::DomKey::FromCharacter('a'),
+       blink::WebInputEvent::kNoModifiers, false},
+      {ui::VKEY_TAB, ui::DomKey::TAB, blink::WebInputEvent::kNoModifiers,
+       false},
+      {ui::VKEY_ESCAPE, ui::DomKey::ESCAPE, blink::WebInputEvent::kNoModifiers,
+       false},
+      {ui::VKEY_ESCAPE, ui::DomKey::ESCAPE, blink::WebInputEvent::kNoModifiers,
+       true},
+  };
+
+  for (const auto& test_case : kDismissingKeys) {
+    SCOPED_TRACE(testing::Message()
+                 << "KeyCode: " << static_cast<int>(test_case.key_code)
+                 << ", is_browser_shortcut: " << test_case.is_browser_shortcut);
+    auto mock_view = SetupMockViewFactory();
+
+    TestFuture<EmailVerificationPermissionUiStatus> future;
+    controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                      kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                      base::DoNothing());
+
+    EXPECT_CALL(*mock_view, Hide);
+    blink::WebKeyboardEvent key_event(
+        blink::WebInputEvent::Type::kRawKeyDown, test_case.modifiers,
+        blink::WebInputEvent::GetStaticTimeStampForTests());
+    key_event.windows_key_code = test_case.key_code;
+    key_event.dom_key = test_case.dom_key;
+    key_event.is_browser_shortcut = test_case.is_browser_shortcut;
+    controller().DidGetUserInteraction(key_event);
+
+    ASSERT_TRUE(future.IsReady());
+    EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kUserAborted);
+  }
 }
 
 // Tests mapping of SuggestionHidingReason to
@@ -325,20 +511,18 @@ TEST_F(EmailVerificationPopupControllerTest, HideReasonsMappingWhenNotLoading) {
   for (const auto& test_case : kTestCases) {
     SCOPED_TRACE(testing::Message()
                  << "Reason: " << static_cast<int>(test_case.reason));
-    base::HistogramTester histogram_tester;
     auto mock_view = SetupMockViewFactory();
 
     TestFuture<EmailVerificationPermissionUiStatus> future;
     controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                      kDefaultEmail, future.GetCallback());
+                      kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                      base::DoNothing());
 
     EXPECT_CALL(*mock_view, Hide);
     controller().Hide(test_case.reason);
 
     ASSERT_TRUE(future.IsReady());
     EXPECT_EQ(future.Get(), test_case.expected_status);
-    histogram_tester.ExpectUniqueSample("Blink.Evp.PermissionUi.Status",
-                                        test_case.expected_status, 1);
   }
 }
 
@@ -363,7 +547,8 @@ TEST_F(EmailVerificationPopupControllerTest,
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   EXPECT_CALL(*mock_view, Hide).Times(0);
@@ -399,7 +584,8 @@ TEST_F(EmailVerificationPopupControllerTest,
 
     TestFuture<EmailVerificationPermissionUiStatus> future;
     controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                      kDefaultEmail, future.GetCallback());
+                      kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                      base::DoNothing());
 
     EXPECT_CALL(*mock_view, ShowLoadingState);
     mock_view->RunDecisionCallback(true);
@@ -415,12 +601,12 @@ TEST_F(EmailVerificationPopupControllerTest,
 // Tests that calling Dismiss while a popup is showing resolves callback with
 // kOther and hides the view.
 TEST_F(EmailVerificationPopupControllerTest, DismissWhileShowingResolvesOther) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, Hide);
   controller().Dismiss();
@@ -428,9 +614,6 @@ TEST_F(EmailVerificationPopupControllerTest, DismissWhileShowingResolvesOther) {
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kOther);
   EXPECT_FALSE(controller().is_loading());
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOther, 1);
 }
 
 // Tests that calling Dismiss while a popup is loading hides the view and resets
@@ -440,7 +623,8 @@ TEST_F(EmailVerificationPopupControllerTest, DismissWhileLoadingResetsLoading) {
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   mock_view->RunDecisionCallback(true);
@@ -463,26 +647,24 @@ TEST_F(EmailVerificationPopupControllerTest, DismissWhenClosedIsNoOp) {
 // popup.
 TEST_F(EmailVerificationPopupControllerTest,
        OverlappingShowWhileShowingReplacesPopup) {
-  base::HistogramTester histogram_tester;
   auto first_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> first_future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, first_future.GetCallback());
+                    kDefaultEmail, first_future.GetCallback(),
+                    base::DoNothing(), base::DoNothing());
 
   auto second_view = SetupMockViewFactory();
   EXPECT_CALL(*first_view, Hide);
 
   TestFuture<EmailVerificationPermissionUiStatus> second_future;
   controller().Show(gfx::RectF(20, 20, 10, 10), DefaultOrigin(), gfx::Image(),
-                    u"second@example.com", second_future.GetCallback());
+                    u"second@example.com", second_future.GetCallback(),
+                    base::DoNothing(), base::DoNothing());
   EXPECT_EQ(controller().element_bounds(), gfx::RectF(20, 20, 10, 10));
 
   ASSERT_TRUE(first_future.IsReady());
   EXPECT_EQ(first_future.Get(), EmailVerificationPermissionUiStatus::kOther);
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOther, 1);
   EXPECT_FALSE(second_future.IsReady());
 
   EXPECT_CALL(*second_view, Hide);
@@ -496,12 +678,12 @@ TEST_F(EmailVerificationPopupControllerTest,
 // active loading popup.
 TEST_F(EmailVerificationPopupControllerTest,
        OverlappingShowWhileLoadingRejected) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> first_future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, first_future.GetCallback());
+                    kDefaultEmail, first_future.GetCallback(),
+                    base::DoNothing(), base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   mock_view->RunDecisionCallback(true);
@@ -512,15 +694,13 @@ TEST_F(EmailVerificationPopupControllerTest,
   EXPECT_CALL(*mock_view, Hide).Times(0);
   TestFuture<EmailVerificationPermissionUiStatus> second_future;
   controller().Show(gfx::RectF(20, 20, 10, 10), DefaultOrigin(), gfx::Image(),
-                    u"second@example.com", second_future.GetCallback());
+                    u"second@example.com", second_future.GetCallback(),
+                    base::DoNothing(), base::DoNothing());
 
   EXPECT_EQ(second_future.Get(),
             EmailVerificationPermissionUiStatus::kOverlappingPrompt);
   EXPECT_TRUE(controller().is_loading());
   EXPECT_EQ(controller().element_bounds(), kDefaultBounds);
-  histogram_tester.ExpectBucketCount(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOverlappingPrompt, 1);
 
   // Clean up first popup.
   testing::Mock::VerifyAndClearExpectations(mock_view.get());
@@ -532,20 +712,17 @@ TEST_F(EmailVerificationPopupControllerTest,
 // kViewDestroyedDirectly.
 TEST_F(EmailVerificationPopupControllerTest,
        ViewDestroyedDirectlyResolvesCallback) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   controller().ViewDestroyed();
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(),
             EmailVerificationPermissionUiStatus::kViewDestroyedDirectly);
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kViewDestroyedDirectly, 1);
 }
 
 // Tests that calling ViewDestroyed while a popup is loading resets is_loading
@@ -556,7 +733,8 @@ TEST_F(EmailVerificationPopupControllerTest,
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, ShowLoadingState);
   mock_view->RunDecisionCallback(true);
@@ -578,21 +756,62 @@ TEST_F(EmailVerificationPopupControllerTest,
 // and resolves callback with kOther.
 TEST_F(EmailVerificationPopupControllerTest,
        ControllerDestructionWhileShowingResolvesCallback) {
-  base::HistogramTester histogram_tester;
   auto mock_view = SetupMockViewFactory();
 
   TestFuture<EmailVerificationPermissionUiStatus> future;
   controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
-                    kDefaultEmail, future.GetCallback());
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    base::DoNothing());
 
   EXPECT_CALL(*mock_view, Hide);
   ResetController();
 
   ASSERT_TRUE(future.IsReady());
   EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kOther);
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Evp.PermissionUi.Status",
-      EmailVerificationPermissionUiStatus::kOther, 1);
+}
+
+// Tests that clicking the settings link invokes the callback and ignores stale
+// clicks after the popup is dismissed.
+TEST_F(EmailVerificationPopupControllerTest,
+       SettingsLinkClickInvokesCallbackAndIgnoresStaleClicksAfterDismiss) {
+  auto mock_view = SetupMockViewFactory();
+  base::MockCallback<base::RepeatingClosure> on_settings_link_clicked;
+
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, base::DoNothing(), base::DoNothing(),
+                    on_settings_link_clicked.Get());
+
+  EXPECT_CALL(on_settings_link_clicked, Run).Times(1);
+  mock_view->RunSettingsLinkCallback();
+
+  EXPECT_CALL(*mock_view, Hide);
+  controller().Dismiss();
+
+  // Stale clicks after HideImpl() invalidates weak pointers must be ignored.
+  EXPECT_CALL(on_settings_link_clicked, Run).Times(0);
+  mock_view->RunSettingsLinkCallback();
+}
+
+// Tests that synchronously dismissing the popup inside the settings link
+// callback (e.g. when opening settings switches tabs) is safe.
+TEST_F(EmailVerificationPopupControllerTest,
+       SettingsLinkClickSafeOnReentrantDismiss) {
+  auto mock_view = SetupMockViewFactory();
+  base::MockCallback<base::RepeatingClosure> on_settings_link_clicked;
+
+  TestFuture<EmailVerificationPermissionUiStatus> future;
+  controller().Show(kDefaultBounds, DefaultOrigin(), gfx::Image(),
+                    kDefaultEmail, future.GetCallback(), base::DoNothing(),
+                    on_settings_link_clicked.Get());
+
+  EXPECT_CALL(on_settings_link_clicked, Run).WillOnce([&]() {
+    controller().Hide(SuggestionHidingReason::kTabGone);
+  });
+  EXPECT_CALL(*mock_view, Hide);
+  mock_view->RunSettingsLinkCallback();
+
+  ASSERT_TRUE(future.IsReady());
+  EXPECT_EQ(future.Get(), EmailVerificationPermissionUiStatus::kTabGone);
 }
 
 }  // namespace

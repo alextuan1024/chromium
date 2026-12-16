@@ -9,10 +9,10 @@ import {loadTimeData} from '//resources/js/load_time_data.js';
 import type {TemplateResult} from '//resources/lit/v3_0/lit.rollup.js';
 import {html} from '//resources/lit/v3_0/lit.rollup.js';
 
-import type {OrganizerAction, OrganizerListSectionClient, OrganizerListSectionDelegate} from '../organizer_list_section_delegate.js';
+import type {OrganizerListSectionClient, OrganizerListSectionDelegate} from '../organizer_list_section_delegate.js';
 import type {OrganizerListSectionItem} from '../organizer_list_section_item.js';
 import type {OrganizerListSectionItemDescriptionPart} from '../organizer_list_section_item_description.js';
-import {SectionId} from '../organizer_panel.mojom-webui.js';
+import {Action, SectionId} from '../organizer_panel.mojom-webui.js';
 import type {BrowserProxy, ProfileData, RecentlyClosedSplitView, RecentlyClosedTab, RecentlyClosedTabGroup, TabsRemovedInfo} from '../tab_search.mojom-webui.js';
 import {browserProxyFactory} from '../tab_search.mojom-webui.js';
 
@@ -81,7 +81,8 @@ export class RecentTabsDelegate implements
     </organizer-zero-state>`;
   }
 
-  onItemClick(item: OrganizerListSectionItem<RecentlyClosedItem>) {
+  onItemClick(item: OrganizerListSectionItem<RecentlyClosedItem>):
+      Promise<void> {
     const data = item.data;
     assert(data);
     if (isTabGroup(data)) {
@@ -96,11 +97,11 @@ export class RecentTabsDelegate implements
     }
     const id =
         isTabGroup(data) || isSplitView(data) ? data.sessionId : data.tabId;
-    this.browserProxy_.handler.openRecentlyClosedEntry(id);
+    return this.browserProxy_.handler.openRecentlyClosedEntry(id);
   }
 
-  getItemClickAction(): OrganizerAction {
-    return 'OpenRecentlyClosedEntry';
+  getItemClickAction(): Action {
+    return Action.kOpenRecentlyClosedEntry;
   }
 
   private async updateItems_() {
@@ -146,9 +147,10 @@ export class RecentTabsDelegate implements
         new Set(this.tabGroups_.map(group => tokenToString(group.id)));
     const splitViewIds =
         new Set(this.splitViews_.map(split => tokenToString(split.id)));
-    const filteredTabs = this.tabs_.filter(
-        tab => (!tab.groupId || !groupIds.has(tokenToString(tab.groupId))) &&
-            (!tab.splitId || !splitViewIds.has(tokenToString(tab.splitId))));
+    const filteredTabs = this.tabs_.filter(tab => {
+      return (!tab.groupId || !groupIds.has(tokenToString(tab.groupId))) &&
+          (!tab.splitId || !splitViewIds.has(tokenToString(tab.splitId)));
+    });
 
     const allItems: RecentlyClosedItem[] =
         [...filteredTabs, ...this.tabGroups_, ...this.splitViews_];
@@ -176,6 +178,7 @@ export class RecentTabsDelegate implements
   private tabToSectionItem_(tab: RecentlyClosedTab):
       OrganizerListSectionItem<RecentlyClosedItem> {
     return {
+      id: tab.tabId.toString(),
       title: [tab.title],
       description: tab.lastActiveElapsedText ?
           [{text: tab.lastActiveElapsedText, matchable: false}] :
@@ -202,6 +205,7 @@ export class RecentTabsDelegate implements
         {text: splitView.tabTitles[0]!}, {text: splitView.tabTitles[1]!});
 
     return {
+      id: splitView.sessionId.toString(),
       title: [loadTimeData.getString('splitView')],
       ariaLabel: [
         loadTimeData.getString('splitView'),
@@ -230,6 +234,7 @@ export class RecentTabsDelegate implements
       ariaDescription.push(tabGroup.lastActiveElapsedText);
     }
     return {
+      id: tabGroup.sessionId.toString(),
       title: [title],
       ariaLabel: [loadTimeData.getString('tabGroup'), title],
       description: tabGroup.lastActiveElapsedText ?

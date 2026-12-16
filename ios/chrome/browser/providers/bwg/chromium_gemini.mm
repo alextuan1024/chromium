@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#import "base/functional/bind.h"
+#import "base/location.h"
+#import "base/task/sequenced_task_runner.h"
 #import "ios/public/provider/chrome/browser/bwg/gemini_api.h"
 
 namespace ios::provider {
@@ -18,7 +21,20 @@ id<BWGGatewayProtocol> CreateGeminiGateway() {
 void CheckGeminiEligibility(AuthenticationService* auth_service,
                             GeminiEligibilityCallback completion) {}
 
+void ConfirmNavigationToOrigin(
+    AuthenticationService* auth_service,
+    NSString* conversation_id,
+    const url::Origin& destination_origin,
+    GeminiNavigationConfirmationCallback completion) {
+  if (completion) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(completion, NO));
+  }
+}
+
 void ResetGemini() {}
+
+void StopGeminiResponse(NSString* conversation_id) {}
 
 void UpdatePageAttachmentState(
     GeminiPageContextAttachmentState gemini_attachment_state) {}
@@ -87,9 +103,17 @@ int GetLiveCaptionsNumberOfLines() {
   return 0;
 }
 
+UIView* GetLiveVoiceCaptionsView() {
+  return nil;
+}
+
 void SetShouldShowSuggestionChips(bool should_show) {}
 
 void SetShouldShowInputPlate(bool should_show) {}
+
+void FocusInputPlate() {}
+
+void SetShouldShowHeader(bool should_show) {}
 
 void SetBlockQuerySubmissionWhileLoading(bool block_submission) {}
 

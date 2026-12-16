@@ -45,8 +45,10 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.view.View;
 import android.view.View.MeasureSpec;
 import android.view.ViewGroup.LayoutParams;
@@ -408,6 +410,17 @@ public final class ToolbarTabletUnitTest {
                 /* wanted= */ false, /* active= */ true, /* onClickListener= */ null);
         assertTrue(ttcButton.isActivated());
         assertNotEquals(defaultBackground, ttcButton.getBackground());
+        assertTrue(ttcButton.getBackground() instanceof LayerDrawable);
+        LayerDrawable activeBackground = (LayerDrawable) ttcButton.getBackground();
+        int expectedSize =
+                ttcButton.getResources().getDimensionPixelSize(R.dimen.large_icon_background_size);
+        assertEquals(expectedSize, activeBackground.getLayerWidth(0));
+        assertEquals(expectedSize, activeBackground.getLayerHeight(0));
+        // Keep the active highlight a centered circle even inside non-square button bounds.
+        activeBackground.setBounds(0, 0, expectedSize + 8, expectedSize + 16);
+        assertEquals(
+                new Rect(4, 8, expectedSize + 4, expectedSize + 8),
+                activeBackground.getDrawable(0).getBounds());
 
         // Back to the default background once the session ends.
         mToolbarTablet.setTtcButtonState(
@@ -728,7 +741,7 @@ public final class ToolbarTabletUnitTest {
     }
 
     @Test
-    public void testOptionalButtonWithErrorBadge() {
+    public void testOptionalButtonPadding() {
         updateOptionalButton(
                 /* buttonVariant= */ AdaptiveToolbarButtonVariant.READER_MODE,
                 /* tooltipTextResId= */ 0);
@@ -742,26 +755,6 @@ public final class ToolbarTabletUnitTest {
                 mActivity
                         .getResources()
                         .getDimensionPixelSize(R.dimen.optional_toolbar_tablet_button_padding_top),
-                mToolbarTablet.getOptionalButtonViewForTesting().getPaddingTop());
-
-        // Test whether the paddings are set correctly.
-        updateOptionalButton(
-                /* buttonVariant= */ AdaptiveToolbarButtonVariant.SHARE,
-                /* tooltipTextResId= */ 0,
-                /* hasErrorBadge= */ true);
-        assertEquals(
-                mActivity
-                        .getResources()
-                        .getDimensionPixelSize(
-                                R.dimen
-                                        .optional_toolbar_tablet_button_with_error_badge_padding_start),
-                mToolbarTablet.getOptionalButtonViewForTesting().getPaddingStart());
-        assertEquals(
-                mActivity
-                        .getResources()
-                        .getDimensionPixelSize(
-                                R.dimen
-                                        .optional_toolbar_tablet_button_with_error_badge_padding_top),
                 mToolbarTablet.getOptionalButtonViewForTesting().getPaddingTop());
     }
 
@@ -1731,13 +1724,6 @@ public final class ToolbarTabletUnitTest {
 
     private void updateOptionalButton(
             @AdaptiveToolbarButtonVariant int buttonVariant, int tooltipTextResId) {
-        updateOptionalButton(buttonVariant, tooltipTextResId, /* hasErrorBadge= */ false);
-    }
-
-    private void updateOptionalButton(
-            @AdaptiveToolbarButtonVariant int buttonVariant,
-            int tooltipTextResId,
-            boolean hasErrorBadge) {
         // Verify reader mode tooltip text is null.
         ButtonSpec buttonSpec =
                 new ButtonSpec.Builder(
@@ -1747,7 +1733,6 @@ public final class ToolbarTabletUnitTest {
                         .setOnLongClickListener(v -> false)
                         .setButtonVariant(buttonVariant)
                         .setHoverTooltipTextId(tooltipTextResId)
-                        .setHasErrorBadge(hasErrorBadge)
                         .build();
 
         ButtonDataImpl buttonData =

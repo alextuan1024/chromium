@@ -9,14 +9,16 @@ import("//build/config/android/rules.gni")
 import("//build/config/coverage/coverage.gni")
 import("//build/config/cronet/config.gni")
 import("//build/config/gclient_args.gni")
+import("//build/config/python.gni")
 import("//build/config/zip.gni")
+import("//build/rust/crubit/assert_no_deps_on_rust_api_from_cpp.gni")
 import("//build/util/lastchange.gni")
 import("//build/util/process_version.gni")
 import("//chrome/version.gni")
 import("//components/cronet/android/cronet_test_templates.gni")
+import("//components/metrics/generate_expired_histograms_array.gni")
 import("//testing/test.gni")
 import("//third_party/jni_zero/jni_zero.gni")
-import("//third_party/netty4/netty4.gni")
 import("//third_party/protobuf/proto_library.gni")
 import("//tools/binary_size/sizes.gni")
 import("//url/features.gni")
@@ -168,7 +170,7 @@ static_library("cronet_base_feature") {
   ]
 }
 
-static_library("cronet_base_feature_unittest") {
+source_set("cronet_base_feature_unittest") {
   testonly = true
   sources = [ "cronet_base_feature_unittest.cc" ]
   deps = [
@@ -179,10 +181,26 @@ static_library("cronet_base_feature_unittest") {
   ]
 }
 
+generate_expired_histograms_array("cronet_expired_histograms_array") {
+  namespace = "cronet"
+  header_filename = "cronet_expired_histograms_array.h"
+  major_branch_date_filepath = "//chrome/MAJOR_BRANCH_DATE"
+  milestone_filepath = "//chrome/VERSION"
+  inputs = [
+    "//tools/metrics/histograms/metadata/cookie/histograms.xml",
+    "//tools/metrics/histograms/metadata/disk/histograms.xml",
+    "//tools/metrics/histograms/metadata/net/histograms.xml",
+    "//tools/metrics/histograms/metadata/others/histograms.xml",
+    "//tools/metrics/histograms/metadata/scheduler/histograms.xml",
+    "//tools/metrics/histograms/variants.xml",
+  ]
+}
+
 source_set("cronet_static") {
   deps = [
     ":base_feature_overrides_proto",
     ":cronet_base_feature",
+    ":cronet_expired_histograms_array",
     ":cronet_final_jni_source_set",
     ":cronet_jni_headers",
     "//base",
@@ -190,6 +208,7 @@ source_set("cronet_static") {
     "//components/cronet:cronet_version_header",
     "//components/cronet:metrics_util",
     "//components/cronet:request_context_config_proto",
+    "//components/metrics:expired_histograms_checker",
     "//components/prefs",
     "//net",
     "//third_party/boringssl",
@@ -256,6 +275,11 @@ shared_library("cronet") {
     "//base",
     "//net",
   ]
+
+  # Cronet target binaries must not link ICU (b/431972096). Qualify with
+  # $default_toolchain so build-time host tools (e.g. tld_cleanup) may still
+  # use ICU in $host_toolchain.
+  assert_no_deps = [ "//third_party/icu/*($default_toolchain)" ]
 }
 
 sizes_test("cronet_sizes") {
@@ -1209,6 +1233,10 @@ cronet_package_apk("cronet_package_with_nativejava_apk") {
   proguard_configs = [ "cronet_package_proguard.cfg" ]
 }
 
+python_binary("jar_src_py") {
+  script = "//components/cronet/tools/jar_src.py"
+}
+
 # Generates a source jar.
 #
 # The main purpose of us packaging source jars is for downstream consumers to be
@@ -1223,11 +1251,11 @@ cronet_package_apk("cronet_package_with_nativejava_apk") {
 # jar unless we take extra steps to post-process it. See also
 # https://crbug.com/498920641 for some context.
 template("jar_src") {
-  action_with_pydeps(target_name) {
+  python_action(target_name) {
     _rebased_src_search_dirs =
         rebase_path(invoker.src_search_dirs, root_build_dir)
 
-    script = "//components/cronet/tools/jar_src.py"
+    python_binary = ":jar_src_py"
     depfile = "$target_gen_dir/$target_name.d"
     outputs = [ invoker.jar_path ]
     args = [
@@ -1576,7 +1604,10 @@ shared_library("cronet_tests") {
   include_dirs = [ _cronet_version_header_include_dir ]
 
   configs -= [ "//build/config/android:hide_all_but_jni_onload" ]
-  configs += [ "//build/config/android:hide_all_but_jni" ]
+  configs += [
+    "//build/config/android:hide_all_but_jni",
+    "//third_party/jni_zero:jni_undefined_glob",
+  ]
 
   # TODO(crbug.com/40031409): Fix code that adds exit-time destructors and
   # enable the diagnostic by removing this line.
@@ -1586,6 +1617,8 @@ shared_library("cronet_tests") {
 android_resources("cronet_test_apk_resources") {
   testonly = true
   sources = [
+    "test/res/raw/quic_root_additional.pem",
+
     # TODO(crbug.com/40283951): Modify quicroot.pem to become a build time copy
     # of
     # net/data/ssl/certificates/cronet-quic-chain.pem.
@@ -1620,8 +1653,6 @@ android_library("cronet_test_apk_java") {
   sources = [
     "test/src/org/chromium/net/CronetTestApplication.java",
     "test/src/org/chromium/net/CronetTestUtil.java",
-    "test/src/org/chromium/net/Http2TestHandler.java",
-    "test/src/org/chromium/net/Http2TestServer.java",
     "test/src/org/chromium/net/MockCertVerifier.java",
     "test/src/org/chromium/net/MockUrlRequestJobFactory.java",
     "test/src/org/chromium/net/NativeTestServer.java",
@@ -1642,7 +1673,6 @@ android_library("cronet_test_apk_java") {
     "//third_party/google-truth:google_truth_java",
     "//third_party/jni_zero:jni_zero_java",
     "//third_party/junit",
-    "//third_party/netty4:netty_all_java",
   ]
 }
 
@@ -1832,7 +1862,9 @@ android_library("cronet_javatests") {
     "test/javatests/src/org/chromium/net/impl/CronetLoggerTest.java",
     "test/javatests/src/org/chromium/net/impl/CronetManifestTest.java",
     "test/javatests/src/org/chromium/net/impl/CronetPccAuditLoggerTest.java",
+    "test/javatests/src/org/chromium/net/impl/DebugFlagsTest.java",
     "test/javatests/src/org/chromium/net/impl/NativeCronetProviderTest.java",
+    "test/javatests/src/org/chromium/net/impl/QuicLocalTrustAnchorsTest.java",
     "test/javatests/src/org/chromium/net/impl/UserAgentIntegrationTest.java",
     "test/javatests/src/org/chromium/net/impl/UserAgentTest.java",
     "test/javatests/src/org/chromium/net/impl/UserAgentTestUtil.java",
@@ -1877,7 +1909,6 @@ android_library("cronet_javatests") {
     "//third_party/hamcrest:hamcrest_core_java",
     "//third_party/junit",
     "//third_party/mockito:mockito_java",
-    "//third_party/netty4:netty_all_java",
   ]
   deps += cronet_javatests_deps_to_package
   data = [
@@ -1897,7 +1928,6 @@ cronet_instrumentation_test_apk("cronet_test_instrumentation_apk") {
   android_manifest = "test/javatests/AndroidManifest.xml"
 
   shared_libraries = [ ":cronet_tests" ]
-  loadable_modules = [ "$root_out_dir/libnetty-tcnative.so" ]
 
   sources = cronet_smoketests_native_common_srcs +
             [ "test/smoketests/src/org/chromium/net/smoke/QuicTest.java" ]
@@ -1945,7 +1975,6 @@ cronet_instrumentation_test_apk("cronet_test_instrumentation_apk") {
            "//third_party/hamcrest:hamcrest_core_java",
            "//third_party/junit",
            "//third_party/mockito:mockito_java",
-           "//third_party/netty-tcnative:netty-tcnative-so",
          ] + cronet_tests_androidx_common_srcs
 
   data_deps = [ "//net:test_support" ]
@@ -2103,7 +2132,6 @@ cronet_test("cronet_unittests_android") {
 _test_deps = cronet_javatests_deps_to_package + [
                ":cronet_build_config_java",
                ":cronet_javatests",
-               "//third_party/netty4:netty_all_java",
              ]
 
 # First, generate an intermediate jar with the various source GEN_JNI classes
@@ -2225,6 +2253,7 @@ action("generate_licenses") {
     "//components/cronet/android:cronet_non_test_package",
     "--gn-out-dir",
     ".",
+    "--exclude-build-tool-deps",
   ]
 }
 
@@ -2269,30 +2298,18 @@ copy("cronet_package_copy_native_lib_unstripped") {
 
 copy("cronet_package_copy_native_test_lib") {
   testonly = true
-  sources = [
-    "$root_out_dir/lib${_cronet_shared_library_for_testing_name}.so",
-    "$root_out_dir/libnetty-tcnative.so",
-  ]
+  sources = [ "$root_out_dir/lib${_cronet_shared_library_for_testing_name}.so" ]
   outputs =
       [ "$_test_package_dir/libs/${android_app_abi}/{{source_file_part}}" ]
-  deps = [
-    ":cronet_tests",
-    "//third_party/netty-tcnative:netty-tcnative-so",
-  ]
+  deps = [ ":cronet_tests" ]
 }
 
 copy("cronet_package_copy_native_test_lib_unstripped") {
   testonly = true
-  sources = [
-    "$root_out_dir/lib.unstripped/lib${_cronet_shared_library_for_testing_name}.so",
-    "$root_out_dir/lib.unstripped/libnetty-tcnative.so",
-  ]
+  sources = [ "$root_out_dir/lib.unstripped/lib${_cronet_shared_library_for_testing_name}.so" ]
   outputs =
       [ "$_test_package_dir/symbols/${android_app_abi}/{{source_file_part}}" ]
-  deps = [
-    ":cronet_tests",
-    "//third_party/netty-tcnative:netty-tcnative-so",
-  ]
+  deps = [ ":cronet_tests" ]
 }
 
 copy("cronet_package_copy_test_assets") {
@@ -2315,6 +2332,7 @@ copy("cronet_package_copy_test_files") {
     "//net/data/ssl/certificates/cronet-quic-leaf-cert.key.pkcs8.pem",
     "//net/data/ssl/certificates/cronet-quic-root.pem",
     "//net/data/ssl/certificates/expired_cert.pem",
+    "//net/data/ssl/certificates/localhost_cert.pem",
     "//net/data/ssl/certificates/ok_cert.pem",
     "//net/data/ssl/certificates/quic-chain.pem",
     "//net/data/ssl/certificates/quic-leaf-cert.key",
@@ -2416,6 +2434,8 @@ LICENSE_SOURCES = [
   "//components/cronet/license/metadata_dictionary.py",
 ]
 
+# Root target groups queried via `gn desc` by
+# //components/cronet/gn2bp/targets.py. Keep even without in-GN dependents.
 group("gn2bp_production_targets") {
   deps = [
     ":cronet",
@@ -2425,6 +2445,9 @@ group("gn2bp_production_targets") {
     ":cronet_impl_native_java",
     ":httpengine_combine_proguard_flags",
   ]
+
+  # See //build/rust/crubit/assert_no_deps_on_rust_api_from_cpp.gni.
+  assert_no_deps = assert_no_deps_on_rust_api_from_cpp
 }
 
 group("gn2bp_test_targets") {
@@ -2441,28 +2464,17 @@ group("gn2bp_test_targets") {
     "//build/rust/tests/test_rust_static_library",
     "//net:net_unittests",
   ]
+
+  # See //build/rust/crubit/assert_no_deps_on_rust_api_from_cpp.gni.
+  assert_no_deps = assert_no_deps_on_rust_api_from_cpp
 }
 
 action("cronet_gn2bp_aosp_feedback_loop") {
-  # This is only added here to allow GN2BP to depend on
-  # test-only libraries. See below for more information
-  testonly = true
   script = "//components/cronet/gn2bp/run_gn2bp.py"
   sources = GN2BP_SOURCES + LICENSE_SOURCES + [
               "$_gclient_path",
               "//components/cronet/gn2bp/copy.bara.sky",
             ]
-  deps = [
-    # This dependency exists to work around the issue of the gn2bp trybot
-    # skipping CLs that touch Cronet code but not gn2bp itself.
-    # TODO(https://crbug.com/414789446): this is a hack. It forces the
-    # bot to pointlessly build Cronet. Surely there is a cleaner way.
-    # This is still prone to failure if we decide to run GN2BP against
-    # a change that does not affect these particular targets.
-    ":cronet_non_test_package",
-    ":gn2bp_production_targets",
-    ":gn2bp_test_targets",
-  ]
   _stamp_path = "$target_gen_dir/$target_name.stamp"
   args = [
     # Do not specify the channel via --channel`. Doing so risks misconfiguring

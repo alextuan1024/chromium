@@ -22,18 +22,20 @@
 #include "build/build_config.h"
 #include "components/enterprise/common/proto/connectors.pb.h"
 #include "components/enterprise/common/proto/synced/browser_events.pb.h"
-#include "components/enterprise/connectors/core/reporting_utils.h"
+#include "components/enterprise/connectors/core/net_utils.h"
 #include "components/prefs/pref_service.h"
 #include "components/safe_browsing/core/browser/client_side_detection/intelligent_scan_delegate/intelligent_scan_delegate.h"
 #include "components/safe_browsing/core/browser/referrer_chain_provider.h"
 #include "components/safe_browsing/core/browser/verdict_cache_manager.h"
 #include "components/safe_browsing/core/common/features.h"
+#include "components/safe_browsing/core/common/proto/csd.pb.h"
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #include "components/safe_browsing/core/common/safebrowsing_constants.h"
 #include "components/safe_browsing/core/common/utils.h"
 #include "net/base/ip_address.h"
 #include "net/base/load_flags.h"
 #include "net/base/network_anonymization_key.h"
+#include "net/base/request_priority.h"
 #include "net/base/schemeful_site.h"
 #include "net/base/url_util.h"
 #include "net/http/http_status_code.h"
@@ -45,6 +47,7 @@
 #include "services/network/public/mojom/fetch_api.mojom-shared.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
+#include "url/scheme_host_port.h"
 
 namespace safe_browsing {
 
@@ -271,10 +274,14 @@ GURL RealTimeUrlLookupServiceBase::SanitizeURL(const GURL& url) {
 void RealTimeUrlLookupServiceBase::SanitizeReferrerChainEntries(
     ReferrerChain* referrer_chain,
     std::optional<base::Time> min_allowed_timestamp,
-    bool should_remove_subresource_url) {
+    bool should_remove_subresource_url,
+    bool should_remove_ip_addresses) {
   for (ReferrerChainEntry& entry : *referrer_chain) {
-    // Remove URLs in the entry if the referrer chain is collected
-    // before the min_timestamp.
+    if (should_remove_ip_addresses) {
+      entry.clear_ip_addresses();
+    }
+    // Remove URLs and IP addresses in the entry if the referrer chain is
+    // collected before the min_timestamp.
     if (min_allowed_timestamp.has_value() &&
         entry.navigation_time_msec() <
             min_allowed_timestamp->InMillisecondsSinceUnixEpoch()) {
@@ -282,6 +289,7 @@ void RealTimeUrlLookupServiceBase::SanitizeReferrerChainEntries(
       entry.clear_main_frame_url();
       entry.clear_referrer_url();
       entry.clear_referrer_main_frame_url();
+      entry.clear_ip_addresses();
       for (ReferrerChainEntry::ServerRedirect& server_redirect_entry :
            *entry.mutable_server_redirect_chain()) {
         server_redirect_entry.clear_url();
@@ -296,6 +304,17 @@ void RealTimeUrlLookupServiceBase::SanitizeReferrerChainEntries(
     // subframe. Thus replace the url with the main_frame_url and clear
     // the main_frame_url field.
     if (entry.has_main_frame_url()) {
+      // `ip_addresses` is keyed by the host of `url`, not `main_frame_url`.
+      // Clear it unless the subframe and main frame share the same host.
+      if (!entry.ip_addresses().empty()) {
+        GURL entry_url(entry.url());
+        GURL main_frame_url(entry.main_frame_url());
+        if (!entry_url.is_valid() || !main_frame_url.is_valid() ||
+            !entry_url.has_host() ||
+            entry_url.host() != main_frame_url.host()) {
+          entry.clear_ip_addresses();
+        }
+      }
       entry.set_url(entry.main_frame_url());
       entry.clear_main_frame_url();
       entry.set_is_subframe_url_removed(true);
@@ -356,12 +375,10 @@ RealTimeUrlLookupServiceBase::GetCachedRealTimeUrlVerdict(const GURL& url) {
 }
 
 void RealTimeUrlLookupServiceBase::MayBeCacheRealTimeUrlVerdict(
-    RTLookupResponse response) {
+    const RTLookupResponse& response) {
   if (cache_manager_ && response.threat_info_size() > 0) {
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&VerdictCacheManager::CacheRealTimeUrlVerdict,
-                                  cache_manager_->GetWeakPtr(), response,
-                                  base::Time::Now()));
+    // Cache synchronously so a queued lookup can reuse this verdict.
+    cache_manager_->CacheRealTimeUrlVerdict(response, base::Time::Now());
   }
 }
 
@@ -595,14 +612,27 @@ void RealTimeUrlLookupServiceBase::OnURLLoaderComplete(
 
   RecordBooleanWithAndWithoutSuffix("SafeBrowsing.RT.IsLookupSuccessful",
                                     GetMetricSuffix(), is_rt_lookup_successful);
-  base::UmaHistogramBoolean(
-      "SafeBrowsing.RT.IsLookupSuccessful" + report_type_suffix,
-      is_rt_lookup_successful);
 
   MayBeCacheRealTimeUrlVerdict(*response);
 
+  // Updating content settings notifies observers synchronously. An observer
+  // may shut down the service and clear the pending requests.
+  it = pending_requests_.find(url);
+  if (it == pending_requests_.end()) {
+    return;
+  }
+
   if (is_rt_lookup_successful) {
     LogLookupResponseForToken(webui_token, *response);
+    if (response->client_side_detection_type() ==
+            ClientSideDetectionType::FORCE_REQUEST &&
+        response->has_llama_forced_trigger_info()) {
+      for (const auto& rule_info :
+           response->llama_forced_trigger_info().llama_trigger_rule_infos()) {
+        base::UmaHistogramSparse("SafeBrowsing.RT.Response.LlamaTriggerRuleId",
+                                 rule_info.llama_trigger_rule_id());
+      }
+    }
   }
 
   RecordCount100WithAndWithoutSuffix("SafeBrowsing.RT.ThreatInfoSize",
@@ -740,6 +770,8 @@ void RealTimeUrlLookupServiceBase::StartFillingRequestProto(
   }
 
   *request->mutable_population() = get_user_population_callback_.Run();
+  const bool can_include_ip_addresses =
+      referrer_chain_provider_ && CanIncludeIpAddressesInReferrerChain();
   if (referrer_chain_provider_) {
     ReferrerChainProvider::AttributionResult attribution_result =
         referrer_chain_provider_->IdentifyReferrerChainByPendingEventURL(
@@ -760,7 +792,9 @@ void RealTimeUrlLookupServiceBase::StartFillingRequestProto(
     SanitizeReferrerChainEntries(request->mutable_referrer_chain(),
                                  GetMinAllowedTimestampForReferrerChains(),
                                  /*should_remove_subresource_url=*/
-                                 !CanIncludeSubframeUrlInReferrerChain());
+                                 !CanIncludeSubframeUrlInReferrerChain(),
+                                 /*should_remove_ip_addresses=*/
+                                 !can_include_ip_addresses);
   }
 
   if (CanSendPageLoadToken() && cache_manager_) {
@@ -795,7 +829,9 @@ void RealTimeUrlLookupServiceBase::StartFillingRequestProto(
                                         : network_context_getter_.Run();
 
   bool should_resolve_dns =
-      network_context && url.is_valid() && request->referrer_chain_size() > 0 &&
+      can_include_ip_addresses && network_context && url.is_valid() &&
+      url.SchemeIsHTTPOrHTTPS() && request->referrer_chain_size() > 0 &&
+      !request->referrer_chain(0).url().empty() &&  // Scrubbed by policy.
       request->referrer_chain(0).ip_addresses_size() == 0 &&
       base::FeatureList::IsEnabled(kSafeBrowsingWaitForDnsForRealTimeLookup);
 
@@ -839,10 +875,11 @@ void RealTimeUrlLookupServiceBase::StartFillingRequestProto(
     // privacy leak or inaccurate, so skip these.
     auto optional_parameters = network::mojom::ResolveHostParameters::New();
     optional_parameters->direct_only = true;
+    optional_parameters->initial_priority = net::HIGHEST;
 
     pending_state->simple_host_resolver->ResolveHost(
-        network::mojom::HostResolverHost::NewHostPortPair(
-            net::HostPortPair::FromURL(url)),
+        network::mojom::HostResolverHost::NewSchemeHostPort(
+            url::SchemeHostPort(url)),
         nak, std::move(optional_parameters),
         base::BindOnce(&RealTimeUrlLookupServiceBase::OnDnsResolved,
                        GetWeakPtr(), url, barrier_closure));

@@ -38,21 +38,18 @@ class OpenTabsUIDelegateImpl : public OpenTabsUIDelegate {
   ~OpenTabsUIDelegateImpl() override;
 
   // OpenTabsUIDelegate implementation.
-  bool GetAllForeignSessions(
-      std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>>* sessions,
+  std::vector<const SyncedSession*> GetAllForeignSessions(
       ForeignSessionFilter filter) override;
   base::flat_map<std::string, base::Time>
   GetAllForeignSessionLastModifiedTimes() const override;
   std::vector<const sessions::SessionWindow*> GetForeignSession(
       const std::string& tag) override;
-  bool GetForeignTab(const std::string& tag,
-                     SessionID tab_id,
-                     const sessions::SessionTab** tab) override;
-  bool GetForeignSessionTabs(
-      const std::string& tag,
-      std::vector<const sessions::SessionTab*>* tabs) override;
+  const sessions::SessionTab* GetForeignTab(const std::string& tag,
+                                            SessionID tab_id) override;
+  std::vector<const sessions::SessionTab*> GetForeignSessionTabs(
+      const std::string& tag) override;
   void DeleteForeignSession(const std::string& tag) override;
-  bool GetLocalSession(const SyncedSession** local_session) override;
+  const SyncedSession* GetLocalSession() override;
 
  private:
   const raw_ptr<SyncSessionsClient> sessions_client_;

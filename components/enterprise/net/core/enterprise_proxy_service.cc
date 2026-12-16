@@ -4,14 +4,19 @@
 
 #include "components/enterprise/net/core/enterprise_proxy_service.h"
 
+#include <algorithm>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/check.h"
+#include "base/containers/flat_set.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/escape.h"
 #include "base/strings/strcat.h"
@@ -19,23 +24,26 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/values.h"
-#include "components/enterprise/browser/identifiers/profile_id_service.h"
 #include "components/enterprise/net/core/enterprise_network_auth_service.h"
 #include "components/enterprise/net/core/features.h"
 #include "components/enterprise/net/core/prefs.h"
 #include "components/enterprise/net/core/proxy_provisioning_domain_manager.h"
 #include "components/enterprise/net/core/utils.h"
-#include "components/language/core/browser/pref_names.h"
 #include "components/policy/core/common/policy_logger.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "components/proxy_config/dynamic_routing_overlay_provider.h"
 #include "net/base/auth.h"
+#include "net/base/proxy_chain.h"
+#include "net/base/proxy_server.h"
 #include "net/http/http_util.h"
 #include "net/log/net_log.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source_type.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace enterprise_net {
 
@@ -122,6 +130,52 @@ const base::DictValue* FindMatchingCachedConfig(
   return cached_configs_dict->FindDict(policy_hash);
 }
 
+// Extracts unique HTTP/HTTPS proxy origins from `proxy_chains` for use in
+// `HttpAuthCache` clear filters. Non-HTTP proxies (e.g. SOCKS5) are skipped
+// because they do not store entries in `net::HttpAuthCache`.
+std::vector<url::Origin> ExtractProxyOrigins(
+    const base::flat_set<net::ProxyChain>& proxy_chains) {
+  base::flat_set<url::Origin> origins;
+  for (const net::ProxyChain& chain : proxy_chains) {
+    if (!chain.IsValid() || chain.is_direct()) {
+      continue;
+    }
+    for (const net::ProxyServer& server : chain.proxy_servers()) {
+      if (!server.is_http_like()) {
+        // Non-HTTP proxies (e.g. SOCKS5) do not store entries in
+        // net::HttpAuthCache.
+        continue;
+      }
+      const std::string_view scheme =
+          server.is_secure_http_like() ? url::kHttpsScheme : url::kHttpScheme;
+      GURL proxy_url(
+          base::StrCat({scheme, "://", server.host_port_pair().ToString()}));
+      url::Origin origin = url::Origin::Create(proxy_url);
+      if (!origin.opaque()) {
+        origins.insert(std::move(origin));
+      }
+    }
+  }
+  return std::vector<url::Origin>(origins.begin(), origins.end());
+}
+
+// Resolves `proxy_id` within `config` to its endpoint if it maps to a valid,
+// non-direct proxy chain; returns nullptr for "DIRECT", unknown IDs, or
+// invalid/direct chains.
+const ProvisioningDomainProxyConfig::ProxyEndpoint* FindActiveProxyEndpoint(
+    const ProvisioningDomainProxyConfig& config,
+    const std::string& proxy_id) {
+  if (proxy_id == "DIRECT") {
+    return nullptr;
+  }
+  auto it = config.proxy_endpoints.find(proxy_id);
+  if (it == config.proxy_endpoints.end() || !it->second.proxy_chain.IsValid() ||
+      it->second.proxy_chain.is_direct()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
 // Emits the NetLog event that closes out a challenge. Only terminal states do
 // this: `kNeedsCredentials` is still in flight, and the fetch closes it later.
 void RecordResolved(std::string_view decision,
@@ -187,6 +241,13 @@ EnterpriseProxyService::ProxyAuthChallengeMatch::operator=(
 EnterpriseProxyService::ProxyAuthChallengeMatch::~ProxyAuthChallengeMatch() =
     default;
 
+struct EnterpriseProxyService::EndpointAuthSnapshot {
+  std::optional<ProxyAuthConfig> auth;
+  std::string resolved_extra_headers;
+
+  bool operator==(const EndpointAuthSnapshot&) const = default;
+};
+
 struct EnterpriseProxyService::PendingAuthRequest {
   struct CallbackWithNetLog {
     ProxyAuthChallengeCallback callback;
@@ -232,14 +293,14 @@ EnterpriseProxyService::EnterpriseProxyService(
     PrefService* pref_service,
     EnterpriseNetworkAuthService* auth_service,
     GetURLLoaderFactoryCallback url_loader_factory_callback,
-    enterprise::ProfileIdService* profile_id_service,
     net::NetLog* net_log,
-    std::optional<std::string> user_agent)
+    std::optional<std::string> user_agent,
+    FlushProxyStateCallback flush_proxy_state_callback)
     : pref_service_(pref_service),
       auth_service_(auth_service),
       url_loader_factory_callback_(std::move(url_loader_factory_callback)),
-      profile_id_service_(profile_id_service),
       user_agent_(std::move(user_agent)),
+      flush_proxy_state_callback_(std::move(flush_proxy_state_callback)),
       net_log_(net::NetLogWithSource::Make(
           net_log,
           net::NetLogSourceType::ENTERPRISE_PROXY_SERVICE)) {
@@ -260,6 +321,7 @@ EnterpriseProxyService::EnterpriseProxyService(
 
 EnterpriseProxyService::~EnterpriseProxyService() {
   net::NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
+  NotifyObserversOfDestruction();
 }
 
 void EnterpriseProxyService::AddObserver(Observer* observer) {
@@ -268,6 +330,16 @@ void EnterpriseProxyService::AddObserver(Observer* observer) {
 
 void EnterpriseProxyService::RemoveObserver(Observer* observer) {
   observers_.RemoveObserver(observer);
+}
+
+void EnterpriseProxyService::AddDynamicRoutingOverlayObserver(
+    proxy_config::DynamicRoutingOverlayProvider::Observer* observer) {
+  dynamic_routing_overlay_observers_.AddObserver(observer);
+}
+
+void EnterpriseProxyService::RemoveDynamicRoutingOverlayObserver(
+    proxy_config::DynamicRoutingOverlayProvider::Observer* observer) {
+  dynamic_routing_overlay_observers_.RemoveObserver(observer);
 }
 
 std::vector<ProvisioningDomainProxyConfig>
@@ -281,7 +353,18 @@ EnterpriseProxyService::GetProvisioningDomainConfigs() const {
 }
 
 bool EnterpriseProxyService::IsRefreshInProgress() const {
-  return !refreshing_managers_.empty();
+  return !refreshing_managers_.empty() || is_post_refresh_flush_in_progress_;
+}
+
+bool EnterpriseProxyService::HasDomainsPendingInitialRules() const {
+  return std::ranges::any_of(
+      provisioning_domain_managers_,
+      [](const std::unique_ptr<ProxyProvisioningDomainManager>& manager) {
+        return manager->fetched_config().routing_rules.empty() &&
+               (manager->is_refresh_in_progress() ||
+                manager->state() ==
+                    ProvisioningDomainProxyConfig::State::kFailedTransient);
+      });
 }
 
 std::optional<ProvisioningDomainProxyConfig::ProxyEndpoint>
@@ -352,6 +435,13 @@ EnterpriseProxyService::ClassifyProxyAuthChallenge(
 
   if (!auth_info.is_proxy) {
     return terminal(Decision::kNotApplicable);
+  }
+
+  // Enterprise proxy authentication and disguised error handling only apply to
+  // TLS-protected HTTPS proxies. Never attach bearer tokens or honor disguised
+  // error realms over an unencrypted proxy connection.
+  if (auth_info.challenger.scheme() != url::kHttpsScheme) {
+    return terminal(Decision::kNotApplicable, "non_https_challenger");
   }
 
   net::ProxyChain proxy_chain = net::ProxyChain::FromSchemeHostAndPort(
@@ -428,7 +518,12 @@ void EnterpriseProxyService::FetchProxyAuthCredentials(
     return;
   }
 
-  const auto& challenger = match.endpoint->proxy_chain.First().host_port_pair();
+  // `ClassifyProxyAuthChallenge()` only emits `kNeedsCredentials` for HTTPS
+  // proxies; enforce that invariant here so `proxy_url` below never fabricates
+  // an `https://` scheme for a non-HTTPS proxy endpoint.
+  const net::ProxyServer& proxy_server = match.endpoint->proxy_chain.First();
+  CHECK(proxy_server.is_https());
+  const auto& challenger = proxy_server.host_port_pair();
 
   // Deduplicate concurrent auth requests for the same challenger host/port.
   for (const auto& req : pending_auth_requests_) {
@@ -465,21 +560,27 @@ void EnterpriseProxyService::Shutdown() {
   pending_auth_requests_.clear();
 
   // No pending request can be resolved after this point, so drop any
-  // outstanding token-fetch callbacks rather than letting them run against a
-  // shut-down service with a stale PendingAuthRequest pointer.
+  // outstanding token-fetch or flush callbacks rather than letting them run
+  // against a shut-down service.
+  post_refresh_flush_weak_factory_.InvalidateWeakPtrs();
   weak_ptr_factory_.InvalidateWeakPtrs();
+  is_post_refresh_flush_in_progress_ = false;
+  pending_refresh_trigger_.reset();
+  pending_policy_recreate_ = false;
 
   pref_change_registrar_.RemoveAll();
-  if (!refreshing_managers_.empty()) {
-    // Close any open network pause event if refreshes were in progress.
+  if (network_pause_start_time_.has_value()) {
+    // Close any open network pause event if refreshes or a post-refresh flush
+    // were in progress.
     EndNetworkPause();
   }
   refreshing_managers_.clear();
+  active_proxy_endpoints_.clear();
+  flush_proxy_state_callback_.Reset();
   provisioning_domain_observations_.RemoveAllObservations();
   provisioning_domain_managers_.clear();
   auth_service_observation_.Reset();
-  observers_.Notify(&Observer::OnEnterpriseProxyServiceDestroyed);
-  observers_.Clear();
+  NotifyObserversOfDestruction();
 }
 
 void EnterpriseProxyService::UpdateManagerRefreshStateAndCache(
@@ -490,8 +591,16 @@ void EnterpriseProxyService::UpdateManagerRefreshStateAndCache(
     refreshing_managers_.erase(domain_manager);
   }
 
+  // Isolated Mode uses an ephemeral OTR overlay pref store; skip writing to
+  // the persisted config cache.
+  if (auth_service_->is_isolated_mode()) {
+    return;
+  }
+
   // Only persist valid or refresh-needed states; do not overwrite previously
-  // cached configurations with in-flight fetches or failure states.
+  // cached configurations with in-flight fetches or transient/recoverable
+  // failure states, while evicting entries whose routes were explicitly
+  // cleared.
   const ProvisioningDomainProxyConfig::State state = domain_manager->state();
   if (state == ProvisioningDomainProxyConfig::State::kValid ||
       state == ProvisioningDomainProxyConfig::State::kRefreshNeeded) {
@@ -501,29 +610,81 @@ void EnterpriseProxyService::UpdateManagerRefreshStateAndCache(
                                   kProvisioningDomainProxyConfigs);
       update->Set(policy_hash, domain_manager->ToDict());
     }
+  } else if (domain_manager->ShouldEvictCachedConfig()) {
+    std::string policy_hash = ComputePolicyHash(domain_manager->policy());
+    if (!policy_hash.empty() &&
+        pref_service_->GetDict(kProvisioningDomainProxyConfigs)
+            .contains(policy_hash)) {
+      ScopedDictPrefUpdate update(pref_service_,
+                                  kProvisioningDomainProxyConfigs);
+      update->Remove(policy_hash);
+    }
   }
 }
 
 void EnterpriseProxyService::OnProvisioningDomainStateChanged(
     ProxyProvisioningDomainManager* domain_manager) {
-  const size_t old_count = refreshing_managers_.size();
+  const bool was_paused = network_pause_start_time_.has_value();
   UpdateManagerRefreshStateAndCache(domain_manager);
-  const size_t new_count = refreshing_managers_.size();
+  const bool had_domains_pending_initial_rules = std::exchange(
+      has_domains_pending_initial_rules_, HasDomainsPendingInitialRules());
+  const bool pending_initial_rules_changed =
+      has_domains_pending_initial_rules_ != had_domains_pending_initial_rules;
 
-  if (old_count == 0 && new_count > 0) {
+  if (is_post_refresh_flush_in_progress_) {
+    if (pending_initial_rules_changed) {
+      observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
+    }
+    return;
+  }
+
+  if (!was_paused && !refreshing_managers_.empty()) {
     VLOG_POLICY(1, ENTERPRISE_PROXY)
         << "Enterprise proxy configuration refresh in progress; pausing "
            "network traffic.";
     BeginNetworkPause();
-    observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
-  } else if (old_count > 0 && new_count == 0) {
-    LOG_POLICY(INFO, ENTERPRISE_PROXY)
-        << "Enterprise proxy configuration refresh completed ("
-        << GetDynamicRoutingConfig().routing_rules.size()
-        << " active routing rule(s)).";
-    EndNetworkPause();
-    observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
+    NotifyDynamicRoutingStatusChanged();
+    return;
   }
+
+  if (!refreshing_managers_.empty()) {
+    if (pending_initial_rules_changed) {
+      // Unlike the dynamic routing overlay observers, `Observer`s also track
+      // whether domains are pending their initial rules, which can change while
+      // other domains still refresh, e.g. when the last domain without cached
+      // rules gets them while a domain with cached rules still refreshes.
+      observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
+    }
+    return;
+  }
+
+  // Defer endpoint-diff flushes until all sibling domain managers finish
+  // refreshing so `CloseAllConnections()` cannot abort an in-flight PvD fetch.
+  // Compute changed chains and finish flushing before unpausing because
+  // `ProxyConfigClient` and `NetworkContext` use separate Mojo pipes; unpausing
+  // first would let resumed navigations hit stale `HttpAuthCache` entries or
+  // get aborted with `net::ERR_ABORTED` when `CloseAllConnections()` arrives.
+  base::flat_set<net::ProxyChain> chains_to_flush =
+      ConsumeChangedProxyEndpoints();
+  if (!was_paused) {
+    FlushProxyChains(chains_to_flush, base::DoNothing());
+    if (pending_initial_rules_changed) {
+      observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
+    }
+    return;
+  }
+
+  if (chains_to_flush.empty() || !flush_proxy_state_callback_) {
+    FinishNetworkPauseAndNotify();
+    return;
+  }
+
+  is_post_refresh_flush_in_progress_ = true;
+  post_refresh_flush_weak_factory_.InvalidateWeakPtrs();
+  FlushProxyChains(
+      chains_to_flush,
+      base::BindOnce(&EnterpriseProxyService::OnPostRefreshFlushComplete,
+                     post_refresh_flush_weak_factory_.GetWeakPtr()));
 }
 
 void EnterpriseProxyService::OnNetworkChanged(
@@ -553,6 +714,12 @@ void EnterpriseProxyService::ForceRefreshAllConfigs() {
 
 void EnterpriseProxyService::ForceRefreshAllConfigsWithTrigger(
     ProvisioningDomainRefreshTrigger trigger) {
+  if (is_post_refresh_flush_in_progress_) {
+    // Defer new fetches while `CloseAllConnections()` is in flight so the flush
+    // cannot abort the newly started PvD requests.
+    pending_refresh_trigger_ = trigger;
+    return;
+  }
   for (auto& manager : provisioning_domain_managers_) {
     manager->ForceRefresh(trigger);
   }
@@ -573,6 +740,60 @@ void EnterpriseProxyService::EndNetworkPause() {
   net_log_.EndEvent(net::NetLogEventType::ENTERPRISE_PROXY_NETWORK_PAUSE);
 }
 
+void EnterpriseProxyService::FinishNetworkPauseAndNotify() {
+  LOG_POLICY(INFO, ENTERPRISE_PROXY)
+      << "Enterprise proxy configuration refresh completed ("
+      << GetDynamicRoutingConfig().routing_rules.size()
+      << " active routing rule(s)).";
+  EndNetworkPause();
+  NotifyDynamicRoutingStatusChanged();
+}
+
+void EnterpriseProxyService::OnPostRefreshFlushComplete() {
+  if (std::exchange(pending_policy_recreate_, false)) {
+    // Keep `is_post_refresh_flush_in_progress_` true until
+    // `RecreateProvisioningDomainManagers()` snapshots `old_routing_config`
+    // (with `is_update_in_progress == true`), so routing observers are notified
+    // even if the recreated policy leaves the service unpaused with identical
+    // routing rules.
+    RecreateProvisioningDomainManagers(
+        pref_service_->GetList(kProxyProvisioningDomains));
+    return;
+  }
+
+  is_post_refresh_flush_in_progress_ = false;
+
+  // Consume any deferred full refresh before checking `refreshing_managers_`,
+  // otherwise a single domain's expiration timer firing mid-flush would return
+  // early and strand a pending `ForceRefreshAllConfigs()` for sibling domains.
+  if (std::optional<ProvisioningDomainRefreshTrigger> trigger =
+          std::exchange(pending_refresh_trigger_, std::nullopt)) {
+    ForceRefreshAllConfigsWithTrigger(*trigger);
+    if (!network_pause_start_time_.has_value() || IsRefreshInProgress()) {
+      return;
+    }
+  }
+
+  if (!refreshing_managers_.empty()) {
+    return;
+  }
+
+  // Re-check for endpoint or resolved-header changes (e.g. from a domain
+  // refresh that completed while this flush was in flight).
+  base::flat_set<net::ProxyChain> chains_to_flush =
+      ConsumeChangedProxyEndpoints();
+  if (!chains_to_flush.empty() && flush_proxy_state_callback_) {
+    is_post_refresh_flush_in_progress_ = true;
+    FlushProxyChains(
+        chains_to_flush,
+        base::BindOnce(&EnterpriseProxyService::OnPostRefreshFlushComplete,
+                       post_refresh_flush_weak_factory_.GetWeakPtr()));
+    return;
+  }
+
+  FinishNetworkPauseAndNotify();
+}
+
 base::DictValue EnterpriseProxyService::GetDebugInfo() const {
   base::DictValue dict;
   dict.Set("is_refresh_in_progress", IsRefreshInProgress());
@@ -588,6 +809,12 @@ base::DictValue EnterpriseProxyService::GetDebugInfo() const {
 }
 
 void EnterpriseProxyService::OnPolicyPrefChanged() {
+  if (is_post_refresh_flush_in_progress_) {
+    // Defer recreating managers while `CloseAllConnections()` is in flight so
+    // the pending flush cannot abort newly started initial PvD fetches.
+    pending_policy_recreate_ = true;
+    return;
+  }
   const base::ListValue& policy_domains =
       pref_service_->GetList(kProxyProvisioningDomains);
 
@@ -604,30 +831,43 @@ void EnterpriseProxyService::RecreateProvisioningDomainManagers(
         << policy_domains.size() << " domain(s).";
   }
 
-  // If managers were currently refreshing, close the pause NetLog event before
-  // destroying them, since manager destruction does not trigger
-  // OnProvisioningDomainStateChanged.
-  if (!refreshing_managers_.empty()) {
+  post_refresh_flush_weak_factory_.InvalidateWeakPtrs();
+  is_post_refresh_flush_in_progress_ = false;
+  pending_refresh_trigger_.reset();
+  pending_policy_recreate_ = false;
+
+  // If managers were currently refreshing (or waiting for a post-refresh
+  // flush), close the pause NetLog event before destroying them, since manager
+  // destruction does not trigger OnProvisioningDomainStateChanged.
+  if (network_pause_start_time_.has_value()) {
     EndNetworkPause();
   }
   refreshing_managers_.clear();
   provisioning_domain_observations_.RemoveAllObservations();
   provisioning_domain_managers_.clear();
 
-  const base::DictValue& cached_configs_dict =
-      pref_service_->GetDict(kProvisioningDomainProxyConfigs);
+  // Isolated Mode uses an OTR OverlayUserPrefStore that falls through to the
+  // regular profile's prefs; skip reading or pruning the persisted cache so
+  // Isolated Mode does not inherit the regular profile's cached routes.
+  const bool is_isolated_mode = auth_service_->is_isolated_mode();
+  const base::DictValue* cached_configs_dict =
+      is_isolated_mode
+          ? nullptr
+          : &pref_service_->GetDict(kProvisioningDomainProxyConfigs);
 
   std::set<std::string> active_policy_hashes;
 
   for (const auto& domain_val : policy_domains) {
     const base::DictValue* matching_cached_config =
-        FindMatchingCachedConfig(domain_val, &cached_configs_dict);
+        FindMatchingCachedConfig(domain_val, cached_configs_dict);
     auto manager = std::make_unique<ProxyProvisioningDomainManager>(
         domain_val, matching_cached_config, auth_service_,
         url_loader_factory_callback_);
-    std::string policy_hash = ComputePolicyHash(manager->policy());
-    if (!policy_hash.empty()) {
-      active_policy_hashes.insert(policy_hash);
+    if (!is_isolated_mode) {
+      std::string policy_hash = ComputePolicyHash(manager->policy());
+      if (!policy_hash.empty()) {
+        active_policy_hashes.insert(std::move(policy_hash));
+      }
     }
     ProxyProvisioningDomainManager* manager_ptr = manager.get();
     provisioning_domain_observations_.AddObservation(manager_ptr);
@@ -643,10 +883,12 @@ void EnterpriseProxyService::RecreateProvisioningDomainManagers(
   }
 
   // Prune cache entries for policy hashes that are no longer configured.
-  ScopedDictPrefUpdate update(pref_service_, kProvisioningDomainProxyConfigs);
-  update->EraseIf([&](const auto& entry) {
-    return !active_policy_hashes.contains(entry.first);
-  });
+  if (!is_isolated_mode) {
+    ScopedDictPrefUpdate update(pref_service_, kProvisioningDomainProxyConfigs);
+    update->EraseIf([&](const auto& entry) {
+      return !active_policy_hashes.contains(entry.first);
+    });
+  }
 
   const net::ProxyConfig::DynamicRoutingConfig new_routing_config =
       GetDynamicRoutingConfig();
@@ -656,30 +898,121 @@ void EnterpriseProxyService::RecreateProvisioningDomainManagers(
         << new_routing_config.routing_rules.size()
         << " active routing rule(s)).";
   }
+  const bool had_domains_pending_initial_rules = std::exchange(
+      has_domains_pending_initial_rules_, HasDomainsPendingInitialRules());
+  // Dispatch any proxy state flush before notifying observers so the
+  // `NetworkContext` flush IPC is sent before `ProxyConfigClient` updates.
+  // When refreshes are in progress, intentionally skip snapshotting
+  // disk-restored endpoints: `HttpAuthCache` and socket pools are in-memory
+  // only and `BeginNetworkPause()` holds traffic until the initial refresh
+  // finishes, so pre-snapshotting would trigger spurious
+  // `CloseAllConnections(net::ERR_ABORTED)` calls on cold startup (aborting
+  // unrelated startup traffic) whenever a config rotated offline or startup
+  // failed.
+  if (refreshing_managers_.empty()) {
+    MaybeFlushChangedProxyEndpoints();
+  }
   if (new_routing_config != old_routing_config) {
+    NotifyDynamicRoutingStatusChanged();
+  } else if (has_domains_pending_initial_rules_ !=
+             had_domains_pending_initial_rules) {
+    // Unlike the dynamic routing overlay observers, `Observer`s also track
+    // whether domains are pending their initial rules, which can change without
+    // changing the routing config, e.g. when the policy is removed while every
+    // domain waits in `kFailedTransient` for a retry.
     observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
   }
 }
 
-std::string EnterpriseProxyService::BuildBasicAuthUsername(
-    const std::vector<ProxyExtraHeader>& proxy_headers) const {
-  std::string profile_id;
-  if (profile_id_service_) {
-    std::optional<std::string> pid = profile_id_service_->GetProfileId();
-    if (pid.has_value()) {
-      profile_id = *pid;
+EnterpriseProxyService::ActiveProxyEndpointsMap
+EnterpriseProxyService::CollectActiveProxyEndpoints() const {
+  ActiveProxyEndpointsMap result;
+  for (const auto& domain_manager : provisioning_domain_managers_) {
+    if (domain_manager->state() ==
+        ProvisioningDomainProxyConfig::State::kFailedPermanent) {
+      continue;
+    }
+    CollectConfigProxyEndpoints(domain_manager->fetched_config(), result);
+  }
+  return result;
+}
+
+void EnterpriseProxyService::CollectConfigProxyEndpoints(
+    const ProvisioningDomainProxyConfig& config,
+    ActiveProxyEndpointsMap& endpoints) const {
+  for (const auto& rule : config.routing_rules) {
+    for (const std::string& proxy_id : rule.proxies) {
+      const ProvisioningDomainProxyConfig::ProxyEndpoint* endpoint =
+          FindActiveProxyEndpoint(config, proxy_id);
+      if (!endpoint) {
+        continue;
+      }
+      EndpointAuthSnapshot snapshot{
+          .auth = endpoint->auth,
+          .resolved_extra_headers =
+              auth_service_->ResolveExtraHeaders(endpoint->extra_headers)
+                  .ToString(),
+      };
+      auto& snapshots = endpoints[endpoint->proxy_chain];
+      if (!std::ranges::contains(snapshots, snapshot)) {
+        snapshots.push_back(std::move(snapshot));
+      }
     }
   }
-  std::string accept_languages;
-  if (pref_service_ &&
-      pref_service_->FindPreference(language::prefs::kAcceptLanguages)) {
-    accept_languages =
-        pref_service_->GetString(language::prefs::kAcceptLanguages);
-  }
+}
 
+base::flat_set<net::ProxyChain>
+EnterpriseProxyService::ConsumeChangedProxyEndpoints() {
+  ActiveProxyEndpointsMap new_endpoints = CollectActiveProxyEndpoints();
+  base::flat_set<net::ProxyChain> chains_to_flush;
+  for (const auto& [proxy_chain, old_chain_endpoints] :
+       active_proxy_endpoints_) {
+    auto new_it = new_endpoints.find(proxy_chain);
+    if (new_it == new_endpoints.end() ||
+        new_it->second != old_chain_endpoints) {
+      chains_to_flush.insert(proxy_chain);
+    }
+  }
+  active_proxy_endpoints_ = std::move(new_endpoints);
+  return chains_to_flush;
+}
+
+void EnterpriseProxyService::MaybeFlushChangedProxyEndpoints() {
+  FlushProxyChains(ConsumeChangedProxyEndpoints(), base::DoNothing());
+}
+
+void EnterpriseProxyService::FlushProxyChains(
+    const base::flat_set<net::ProxyChain>& proxy_chains,
+    base::OnceClosure done_callback) {
+  if (proxy_chains.empty() || !flush_proxy_state_callback_) {
+    if (done_callback) {
+      std::move(done_callback).Run();
+    }
+    return;
+  }
+  flush_proxy_state_callback_.Run(ExtractProxyOrigins(proxy_chains),
+                                  std::move(done_callback));
+}
+
+void EnterpriseProxyService::NotifyDynamicRoutingStatusChanged() {
+  observers_.Notify(&Observer::OnDynamicProxyConfigsStatusChanged);
+  dynamic_routing_overlay_observers_.Notify(
+      &proxy_config::DynamicRoutingOverlayProvider::Observer::
+          OnDynamicRoutingOverlayChanged);
+}
+
+void EnterpriseProxyService::NotifyObserversOfDestruction() {
+  observers_.Notify(&Observer::OnEnterpriseProxyServiceDestroyed);
+  observers_.Clear();
+  dynamic_routing_overlay_observers_.Notify(
+      &proxy_config::DynamicRoutingOverlayProvider::Observer::
+          OnDynamicRoutingOverlayProviderDestroyed);
+}
+
+std::string EnterpriseProxyService::BuildBasicAuthUsername(
+    const std::vector<ProxyExtraHeader>& proxy_headers) const {
   net::HttpRequestHeaders resolved_proxy_headers =
-      ResolveExtraHeadersWithValues(proxy_headers, profile_id,
-                                    accept_languages);
+      auth_service_->ResolveExtraHeaders(proxy_headers);
   if (user_agent_.has_value()) {
     // Secure Gateway matches the key case-sensitively, and `SetHeader()` would
     // keep the casing of a PvD entry, so that entry is removed first.

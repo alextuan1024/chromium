@@ -87,6 +87,8 @@
 #include "chrome/browser/themes/theme_service_aura_linux.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
+#include "chrome/browser/ui/views/frame/scrim_view.h"
+#include "chrome/browser/ui/views/picture_in_picture/document_pip_contents_view.h"
 #include "chrome/browser/ui/views/picture_in_picture/document_pip_frame_view_linux.h"
 #include "chrome/browser/ui/views/theme_profile_key.h"  // nogncheck
 #include "components/keyed_service/core/keyed_service.h"
@@ -94,6 +96,7 @@
 #include "third_party/skia/include/core/SkRRect.h"
 #include "ui/gfx/geometry/insets_f.h"
 #include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/skia_conversions.h"
 #include "ui/gfx/shadow_value.h"
 #include "ui/linux/fake_linux_ui.h"
@@ -1369,10 +1372,10 @@ namespace {
 
 class TestWindowFrameProvider : public ui::WindowFrameProvider {
  public:
-  explicit TestWindowFrameProvider(int top_corner_radius)
-      : top_corner_radius_(top_corner_radius) {}
+  explicit TestWindowFrameProvider(const gfx::RoundedCornersF& corner_radii)
+      : corner_radii_(corner_radii) {}
 
-  int GetTopCornerRadiusDip() override { return top_corner_radius_; }
+  gfx::RoundedCornersF GetCornerRadiiDip() override { return corner_radii_; }
   bool IsTopFrameTranslucent() override { return false; }
   gfx::Insets GetFrameThicknessDip() override { return gfx::Insets(12); }
   int GetTopAreaMinHeightDip() override { return 24; }
@@ -1385,7 +1388,7 @@ class TestWindowFrameProvider : public ui::WindowFrameProvider {
                         const gfx::Insets& input_insets) override {}
 
  private:
-  const int top_corner_radius_;
+  const gfx::RoundedCornersF corner_radii_;
 };
 
 class TestLinuxUiGetter : public ChromeLinuxUiGetter {
@@ -1412,8 +1415,8 @@ class TestLinuxUiGetter : public ChromeLinuxUiGetter {
     }
 
    private:
-    TestWindowFrameProvider frame_provider_{12};
-    TestWindowFrameProvider tiled_frame_provider_{0};
+    TestWindowFrameProvider frame_provider_{gfx::RoundedCornersF(12)};
+    TestWindowFrameProvider tiled_frame_provider_{gfx::RoundedCornersF()};
   };
 
   LinuxUiWithFrameProvider linux_ui_;
@@ -1460,25 +1463,58 @@ TEST_F(DocumentPipFrameViewTest, RefreshesFrameOnThemeChange) {
   ASSERT_TRUE(frame);
   auto* widget = frame->GetWidget();
   const gfx::Insets classic_insets = frame->RestoredMirroredFrameBorderInsets();
+  // The classic frame rounds its bottom corners only when the platform
+  // supports a client-drawn shadow, and the scrim follows them.
+  const float classic_bottom_radius =
+      frame->GetRestoredClipRegion().radii(SkRRect::kLowerLeft_Corner).x();
   base::HistogramTester histogram_tester;
+
+  auto* contents = views::AsViewClass<DocumentPipContentsView>(
+      widget->widget_delegate()->GetContentsView());
+  ASSERT_TRUE(contents);
+  AutoPipSettingOverlayView* overlay = InjectAutoPipOverlay(frame);
 
   theme_service->UseNativeTheme();
   ASSERT_TRUE(theme_service->UsingSystemTheme());
   widget->ThemeChanged();
   ASSERT_EQ(frame, widget->non_client_view()->frame_view());
   EXPECT_EQ(gfx::Insets(12), frame->RestoredMirroredFrameBorderInsets());
+  EXPECT_EQ(
+      gfx::RoundedCornersF(0, 0, 12, 12),
+      contents->dialog_scrim_for_testing()->layer()->rounded_corner_radii());
+  EXPECT_EQ(gfx::RoundedCornersF(0, 0, 12, 12),
+            overlay->layer()->rounded_corner_radii());
+  EXPECT_TRUE(overlay->layer()->is_fast_rounded_corner());
 
   frame->SetTiled(true);
   EXPECT_EQ(SkVector::Make(0, 0),
             frame->GetRestoredClipRegion().radii(SkRRect::kUpperLeft_Corner));
+  EXPECT_EQ(SkVector::Make(0, 0),
+            frame->GetRestoredClipRegion().radii(SkRRect::kLowerLeft_Corner));
+  EXPECT_TRUE(contents->dialog_scrim_for_testing()
+                  ->layer()
+                  ->rounded_corner_radii()
+                  .IsEmpty());
   frame->SetTiled(false);
   EXPECT_EQ(SkVector::Make(12, 12),
             frame->GetRestoredClipRegion().radii(SkRRect::kUpperLeft_Corner));
+  EXPECT_EQ(SkVector::Make(12, 12),
+            frame->GetRestoredClipRegion().radii(SkRRect::kLowerLeft_Corner));
+  EXPECT_EQ(SkVector::Make(12, 12),
+            frame->GetRestoredClipRegion().radii(SkRRect::kLowerRight_Corner));
+  EXPECT_EQ(
+      gfx::RoundedCornersF(0, 0, 12, 12),
+      contents->dialog_scrim_for_testing()->layer()->rounded_corner_radii());
 
   theme_service->UseDefaultTheme();
   widget->ThemeChanged();
   ASSERT_EQ(frame, widget->non_client_view()->frame_view());
   EXPECT_EQ(classic_insets, frame->RestoredMirroredFrameBorderInsets());
+  EXPECT_EQ(SkVector::Make(classic_bottom_radius, classic_bottom_radius),
+            frame->GetRestoredClipRegion().radii(SkRRect::kLowerLeft_Corner));
+  EXPECT_EQ(
+      gfx::RoundedCornersF(0, 0, classic_bottom_radius, classic_bottom_radius),
+      contents->dialog_scrim_for_testing()->layer()->rounded_corner_radii());
   histogram_tester.ExpectTotalCount(
       "Media.DocumentPictureInPicture.CloseReason", 0);
 }
@@ -1536,8 +1572,19 @@ TEST_F(DocumentPipFrameViewTest, LinuxClassicFrameWithShadow) {
 
   gfx::RectF expected_clip(frame->GetLocalBounds());
   expected_clip.Inset(gfx::InsetsF(border));
-  EXPECT_EQ(expected_clip,
-            gfx::SkRectToRectF(frame->GetRestoredClipRegion().rect()));
+  const SkRRect clip = frame->GetRestoredClipRegion();
+  EXPECT_EQ(expected_clip, gfx::SkRectToRectF(clip.rect()));
+  // With a client-drawn shadow, all four corners are rounded.
+  const int radius = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
+      views::Emphasis::kHigh);
+  EXPECT_EQ(SkVector::Make(radius, radius),
+            clip.radii(SkRRect::kUpperLeft_Corner));
+  EXPECT_EQ(SkVector::Make(radius, radius),
+            clip.radii(SkRRect::kUpperRight_Corner));
+  EXPECT_EQ(SkVector::Make(radius, radius),
+            clip.radii(SkRRect::kLowerLeft_Corner));
+  EXPECT_EQ(SkVector::Make(radius, radius),
+            clip.radii(SkRRect::kLowerRight_Corner));
 }
 #endif
 

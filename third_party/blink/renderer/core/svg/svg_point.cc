@@ -49,7 +49,7 @@ String SVGPoint::ValueAsString() const {
   builder.AppendNumber(X());
   builder.Append(' ');
   builder.AppendNumber(Y());
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 bool SVGPoint::Add(const SVGPropertyBase* other, const SVGElement*) {
@@ -60,7 +60,7 @@ bool SVGPoint::Add(const SVGPropertyBase* other, const SVGElement*) {
 void SVGPoint::CalculateAnimatedValue(
     const SMILAnimationEffectParameters&,
     float percentage,
-    unsigned repeat_count,
+    wtf_size_t repeat_count,
     const SVGPropertyBase* from_value,
     const SVGPropertyBase* to_value,
     const SVGPropertyBase* to_at_end_of_duration_value,

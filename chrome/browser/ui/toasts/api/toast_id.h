@@ -27,7 +27,7 @@ enum class ToastId {
   // kLensOverlay = 4,
   kNonMilestoneUpdate = 5,
   // kAddedToComparisonTable = 6,
-  kClearBrowsingData = 7,
+  // kClearBrowsingData = 7,
   // kPlusAddressOverride = 8,
   kSyncEsbOn = 9,
   kSyncEsbOnWithoutActionButton = 10,
@@ -39,7 +39,7 @@ enum class ToastId {
   kClosePinnedTab = 16,
   kGeminiWorkingOnTask = 17,
   kDiceUserMigrated = 18,
-  kTabGroupSharingVersionUpToDate = 19,
+  // kTabGroupSharingVersionUpToDate = 19,
   kEmailVerified = 20,
   kGlicShareImageFailed = 21,
   kCopiedToClipboard = 22,
@@ -49,7 +49,7 @@ enum class ToastId {
   kAutofillAiFetchEntityErrorMessage = 26,
   kTranslate = 27,
   kAutofillAiSaveToWalletErrorMessage = 28,
-  kRecordReplay = 29,
+  // kRecordReplay = 29,
   kAutoSignIn = 30,
   kMultistepFilterSuggestion = 31,        // Deprecated: Feature removed.
   kMultistepFilterSuggestionRecent = 32,  // Deprecated: Feature removed.
@@ -75,7 +75,7 @@ enum class ToastId {
   kEnterpriseCopyBlocked = 52,
   kIndigoDeleteError = 53,
   kIndigoDeleteSuccess = 54,
-  kAtMemorySpiiFetchErrorMessage = 55,
+  // kAtMemorySpiiFetchErrorMessage = 55,
   kDictationNoMicrophoneError = 56,
   kEmailVerificationLoading = 57,
   kScheduledRestartOnIdle = 58,
@@ -89,7 +89,15 @@ enum class ToastId {
   kGlic = 66,
   kTtcMicrophoneMuted = 67,
   kTtcPermissionDenied = 68,
-  kMaxValue = kTtcPermissionDenied,
+  kTtcSpeakerMuted = 69,
+  kTtcSpeakerVolumeLow = 70,
+  kContextualTasksCitationNotFound = 71,
+  kTtcSafetyBlockedError = 72,
+  kIndigoWebAndAppActivityOff = 73,
+  kEnterpriseNetworkRequestMonitoringDisclaimer = 74,
+  kTtcPageRestricted = 75,
+  kReadAnythingAiPlaybackFeedback = 76,
+  kMaxValue = kReadAnythingAiPlaybackFeedback,
 };
 // LINT.ThenChange(/tools/metrics/histograms/metadata/toasts/enums.xml:ToastId)
 

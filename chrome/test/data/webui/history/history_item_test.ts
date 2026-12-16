@@ -7,7 +7,8 @@ import 'chrome://history/history.js';
 import type {CriticalAction, HistoryEntry, HistoryItemElement, HistoryListElement} from 'chrome://history/history.js';
 import {BrowserProxyImpl, CriticalActionType} from 'chrome://history/history.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
-import {assertEquals, assertFalse, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {pressAndReleaseKeyOn} from 'chrome://webui-test/keyboard_mock_interactions.js';
 import {eventToPromise, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
 import {TestHistoryBrowserProxy} from './test_browser_proxy.js';
@@ -32,6 +33,27 @@ const SEARCH_HISTORY_RESULTS = [
   createSearchEntry('2016-03-14 11:00', 'http://calendar.google.com'),
   createSearchEntry('2016-03-14 10:00', 'http://mail.google.com'),
 ];
+
+function createCriticalAction(overrides: Partial<CriticalAction> = {}):
+    CriticalAction {
+  return {
+    id: 'action-1',
+    label: 'Card details filled',
+    tooltip: 'Payment methods',
+    serviceLinkoutUrl: 'chrome://settings/payments',
+    actionType: CriticalActionType.kFormFillPayments,
+    canOpenChat: false,
+    visitTime: new Date('2016-03-16T14:05:00'),
+    isFirstInVisit: true,
+    ...overrides,
+  };
+}
+
+// Formats `time` the way <history-item> shows a visit's time.
+function visitTimeText(time: Date): string {
+  return time.toLocaleTimeString(
+      undefined, {hour: 'numeric', minute: '2-digit'});
+}
 
 suite('<history-item> unit test', function() {
   let item: HistoryItemElement;
@@ -103,6 +125,41 @@ suite('<history-item> unit test', function() {
                 .trim());
       });
   // </if>
+
+  test('debug info visibility follows isUrlInLocalDatabase', async function() {
+    item.item = {
+      ...createHistoryEntry('2016-03-16 10:00', 'http://www.google.com'),
+      debug: {
+        isUrlInLocalDatabase: true,
+        visitCount: 5,
+        typedCount: 2,
+      },
+    };
+    await microtasksFinished();
+
+    let debugInfos = item.shadowRoot.querySelectorAll<HTMLElement>(
+        '#debug-container .debug-info');
+    assertEquals(5, debugInfos.length);
+    assertEquals('typed count: 2', debugInfos[3]!.textContent.trim());
+    assertEquals('visit count: 5', debugInfos[4]!.textContent.trim());
+    assertTrue(isVisible(debugInfos[3]!));
+    assertTrue(isVisible(debugInfos[4]!));
+
+    item.item = {
+      ...createHistoryEntry('2016-03-16 10:00', 'http://www.google.com'),
+      debug: {
+        isUrlInLocalDatabase: false,
+        visitCount: 5,
+        typedCount: 2,
+      },
+    };
+    await microtasksFinished();
+
+    debugInfos = item.shadowRoot.querySelectorAll<HTMLElement>(
+        '#debug-container .debug-info');
+    assertFalse(isVisible(debugInfos[3]!));
+    assertFalse(isVisible(debugInfos[4]!));
+  });
 });
 
 // <if expr="is_android">
@@ -168,9 +225,13 @@ suite('<history-item> android test', function() {
     document.body.appendChild(item);
     await microtasksFinished();
     const titleRect = rectOf(item, '.website-title');
+    const iconRect = rectOf(item, '.website-icon');
+    const actorIconRect = rectOf(item, '#title-and-domain #actor-icon');
     assertPx(titleRect.left, rectOf(item, '#domain').left);
-    assertTrue(
-        rectOf(item, '#title-and-domain #actor-icon').right <= titleRect.left);
+    assertTrue(actorIconRect.right <= titleRect.left);
+    assertPx(
+        (iconRect.top + iconRect.bottom) / 2,
+        (actorIconRect.top + actorIconRect.bottom) / 2);
   });
 
   function corners(item: HistoryItemElement, selector: string): string {
@@ -452,25 +513,31 @@ suite('<history-item> integration test', function() {
         id: 'phone',
         label: 'Phone number filled',
         tooltip: 'Contact info',
-        linkoutUrl: 'chrome://settings/addresses',
+        serviceLinkoutUrl: 'chrome://settings/addresses',
         actionType: CriticalActionType.kFormFill,
         canOpenChat: false,
+        visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+        isFirstInVisit: true,
       },
       {
         id: 'email',
         label: 'Email filled',
         tooltip: 'Contact info',
-        linkoutUrl: 'chrome://settings/addresses',
+        serviceLinkoutUrl: 'chrome://settings/addresses',
         actionType: CriticalActionType.kFormFill,
         canOpenChat: false,
+        visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+        isFirstInVisit: false,
       },
       {
         id: 'payment',
         label: 'Payment method filled',
         tooltip: 'Payment methods',
-        linkoutUrl: 'chrome://settings/payments',
+        serviceLinkoutUrl: 'chrome://settings/payments',
         actionType: CriticalActionType.kFormFill,
         canOpenChat: false,
+        visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+        isFirstInVisit: false,
       },
     ];
 
@@ -511,7 +578,11 @@ suite('<history-item> integration test', function() {
     const timeGapSeparator =
         items[1]!.shadowRoot.querySelector<HTMLElement>('#time-gap-separator');
     // <if expr="not is_android">
-    assertTrue(isVisible(timeGapSeparator));
+    // The time gap separator is removed when the history page refresh is
+    // enabled.
+    const showsSeparator =
+        !loadTimeData.getBoolean('isHistoryPageRefreshEnabled');
+    assertEquals(showsSeparator, isVisible(timeGapSeparator));
     // </if>
 
     actorExpandBtn!.click();
@@ -544,50 +615,93 @@ suite('<history-item> integration test', function() {
     actionRows.forEach((row, i) => {
       const expectedAction = expectedCriticalActions[i]!;
       assertEquals('listitem', row.getAttribute('role'));
-      assertEquals('critical-action', row.getAttribute('focus-type'));
-      assertEquals(expectedAction.label, row.getAttribute('aria-label'));
-      assertEquals(
-          `critical-action-icon-${i}`, row.getAttribute('aria-describedby'));
+      assertFalse(row.hasAttribute('focus-row-control'));
+      assertFalse(row.hasAttribute('focus-type'));
+      assertFalse(row.hasAttribute('tabindex'));
+      assertFalse(row.hasAttribute('aria-label'));
+      assertFalse(row.hasAttribute('aria-describedby'));
 
-      const label = row.querySelector('.critical-action-label');
+      const label = row.querySelector<HTMLElement>('.critical-action-label');
       assertTrue(!!label);
+      assertEquals(`critical-action-label-${i}`, label.id);
       assertEquals(expectedAction.label, label.textContent.trim());
+      // Rows with a linkout button don't make the label a focus stop.
+      assertFalse(label.hasAttribute('focus-row-control'));
+      assertFalse(label.hasAttribute('role'));
 
-      const icon = row.querySelector<HTMLElement>('.critical-action-button');
-      assertTrue(!!icon);
-      assertEquals('CR-ICON', icon.tagName);
-      assertEquals(`critical-action-icon-${i}`, icon.id);
-      assertEquals('cr:open-in-new', icon.getAttribute('icon'));
-      assertEquals('img', icon.getAttribute('role'));
-      assertEquals(expectedAction.tooltip, icon.getAttribute('title'));
+      const linkoutBtn = row.querySelector<HTMLElement>(
+          '.critical-action-service-linkout-button');
+      assertTrue(!!linkoutBtn);
+      assertEquals('CR-ICON-BUTTON', linkoutBtn.tagName);
+      assertEquals(`critical-action-service-linkout-${i}`, linkoutBtn.id);
+      assertTrue(linkoutBtn.hasAttribute('focus-row-control'));
+      assertEquals(
+          'critical-action-service-linkout',
+          linkoutBtn.getAttribute('focus-type'));
+      assertEquals('cr:open-in-new', linkoutBtn.getAttribute('iron-icon'));
+      assertEquals(expectedAction.tooltip, linkoutBtn.getAttribute('title'));
       assertEquals(
           `${expectedAction.tooltip}, opens in a new tab`,
-          icon.getAttribute('aria-label'));
+          linkoutBtn.getAttribute('aria-label'));
+      assertEquals(
+          `critical-action-label-${i} critical-action-time-0`,
+          linkoutBtn.getAttribute('aria-describedby'));
     });
 
-    let openedUrl = '';
-    const originalOpen = window.open;
-    try {
-      window.open = (url) => {
-        openedUrl = url as string;
-        return null;
-      };
-      actionRows[0]!.click();
-      assertEquals(expectedCriticalActions[0]!.linkoutUrl, openedUrl);
-      assertEquals(
-          1,
-          testProxy.histogramMap['HistoryPage.CriticalAction.Click']!
-              [CriticalActionType.kFormFill]);
-    } finally {
-      window.open = originalOpen;
-    }
+    // Clicking the non-interactive row itself should do nothing.
+    actionRows[0]!.click();
+    assertEquals(0, testProxy.handler.getCallCount('navigateToUrl'));
+    assertFalse(items[1]!.selected);
+
+    // Clicking the service linkout icon button opens the destination URL and
+    // records the click histogram.
+    const linkoutBtn = actionRows[0]!.querySelector<HTMLElement>(
+        '.critical-action-service-linkout-button')!;
+    linkoutBtn.click();
+    const [url, openInNewTab, modifiers] =
+        await testProxy.handler.whenCalled('navigateToUrl');
+    assertEquals(expectedCriticalActions[0]!.serviceLinkoutUrl, url);
+    assertTrue(openInNewTab);
+    assertDeepEquals(
+        {
+          middleButton: false,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+        },
+        modifiers);
+    assertFalse(items[1]!.selected);
+    assertEquals(
+        1,
+        testProxy.histogramMap['HistoryPage.CriticalAction.Click']!
+            [CriticalActionType.kFormFill]);
+
+    testProxy.handler.resetResolver('navigateToUrl');
+    const secondLinkoutBtn = actionRows[2]!.querySelector<HTMLElement>(
+        '.critical-action-service-linkout-button')!;
+    secondLinkoutBtn.dispatchEvent(
+        new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+    const [keyboardUrl, keyboardOpenInNewTab, keyboardModifiers] =
+        await testProxy.handler.whenCalled('navigateToUrl');
+    assertEquals(expectedCriticalActions[2]!.serviceLinkoutUrl, keyboardUrl);
+    assertTrue(keyboardOpenInNewTab);
+    assertDeepEquals(
+        {
+          middleButton: false,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+        },
+        keyboardModifiers);
 
     // Collapsing the item should restore the time gap separator.
     actorExpandBtn!.click();
     await microtasksFinished();
     assertFalse(collapse.hasAttribute('opened'));
     // <if expr="not is_android">
-    assertTrue(isVisible(timeGapSeparator));
+    assertEquals(showsSeparator, isVisible(timeGapSeparator));
     // </if>
     assertEquals(
         1, testProxy.actionMap['HistoryPage_CriticalActionsCollapsed']);
@@ -606,17 +720,21 @@ suite('<history-item> integration test', function() {
             id: 'phone',
             label: 'Phone number filled',
             tooltip: 'Contact info',
-            linkoutUrl: 'chrome://settings/addresses',
+            serviceLinkoutUrl: 'chrome://settings/addresses',
             actionType: CriticalActionType.kFormFill,
             canOpenChat: false,
+            visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+            isFirstInVisit: true,
           },
           {
             id: 'webmcp',
             label: 'Used a WebMCP tool',
             tooltip: 'Website actions',
-            linkoutUrl: null,
+            serviceLinkoutUrl: null,
             actionType: CriticalActionType.kWebMcpTool,
             canOpenChat: false,
+            visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+            isFirstInVisit: false,
           },
         ];
 
@@ -637,54 +755,272 @@ suite('<history-item> integration test', function() {
             '.critical-action-row');
         assertEquals(2, actionRows.length);
 
-        // First row (FormFill) has linkout button and interactive attributes.
+        // First row (FormFill) is a non-interactive listitem with a focusable
+        // linkout button.
         const formFillRow = actionRows[0]!;
-        assertTrue(formFillRow.classList.contains('with-linkout'));
-        assertTrue(formFillRow.hasAttribute('focus-row-control'));
-        assertTrue(formFillRow.hasAttribute('tabindex'));
-        assertEquals('critical-action', formFillRow.getAttribute('focus-type'));
+        assertEquals('listitem', formFillRow.getAttribute('role'));
+        assertFalse(formFillRow.hasAttribute('focus-row-control'));
+        assertFalse(formFillRow.hasAttribute('tabindex'));
+        const formFillLinkoutBtn = formFillRow.querySelector<HTMLElement>(
+            '.critical-action-service-linkout-button');
+        assertTrue(!!formFillLinkoutBtn);
         assertEquals(
-            'Phone number filled', formFillRow.getAttribute('aria-label'));
+            'critical-action-service-linkout',
+            formFillLinkoutBtn.getAttribute('focus-type'));
         assertEquals(
-            'critical-action-icon-0',
-            formFillRow.getAttribute('aria-describedby'));
-        assertEquals(null, formFillRow.getAttribute('title'));
-        assertTrue(!!formFillRow.querySelector('.critical-action-button'));
+            'critical-action-label-0 critical-action-time-0',
+            formFillLinkoutBtn.getAttribute('aria-describedby'));
 
-        // Second row (WebMcpTool) is keyboard-focusable and accessible, but
-        // has no linkout button.
+        // Second row (WebMcpTool) is a non-interactive listitem with no
+        // linkout button. Its label is a non-actionable focus stop so that it
+        // stays reachable by keyboard and screen reader users.
         const webMcpRow = actionRows[1]!;
-        assertFalse(webMcpRow.classList.contains('with-linkout'));
-        assertTrue(webMcpRow.hasAttribute('focus-row-control'));
-        assertTrue(webMcpRow.hasAttribute('tabindex'));
-        assertEquals('critical-action', webMcpRow.getAttribute('focus-type'));
+        assertEquals('listitem', webMcpRow.getAttribute('role'));
+        assertFalse(webMcpRow.hasAttribute('focus-row-control'));
+        assertFalse(webMcpRow.hasAttribute('tabindex'));
         assertEquals(
-            'Used a WebMCP tool', webMcpRow.getAttribute('aria-label'));
-        assertEquals('', webMcpRow.getAttribute('aria-describedby'));
-        assertEquals(null, webMcpRow.getAttribute('title'));
+            null,
+            webMcpRow.querySelector('.critical-action-service-linkout-button'));
+        const webMcpLabel =
+            webMcpRow.querySelector<HTMLElement>('.critical-action-label');
+        assertTrue(!!webMcpLabel);
+        assertEquals('Used a WebMCP tool', webMcpLabel.textContent.trim());
+        assertTrue(webMcpLabel.hasAttribute('focus-row-control'));
         assertEquals(
-            'Used a WebMCP tool',
-            webMcpRow.querySelector('.critical-action-label')!
-                .textContent.trim());
-        assertEquals(null, webMcpRow.querySelector('.critical-action-button'));
+            'critical-action-time-0',
+            webMcpLabel.getAttribute('aria-describedby'));
+        assertEquals(
+            'critical-action-label', webMcpLabel.getAttribute('focus-type'));
+        assertEquals('note', webMcpLabel.getAttribute('role'));
+        assertEquals(
+            'Used a WebMCP tool', webMcpLabel.getAttribute('aria-label'));
+        assertTrue(webMcpLabel.hasAttribute('tabindex'));
 
-        let openedUrl = '';
-        const originalOpen = window.open;
+        // FocusRow includes the linkout button and the WebMCP label when
+        // expanded.
+        assertDeepEquals(
+            [
+              'cr-checkbox',
+              'link',
+              'expand-button',
+              'critical-action-service-linkout',
+              'critical-action-label',
+              'cr-menu-button',
+            ],
+            items[1]!.getFocusRow().getFocusableElements().map(
+                el => el.getAttribute('focus-type')));
+      });
+
+  const OPEN_CHAT_TEST_ACTIONS: CriticalAction[] = [
+    {
+      id: 'action-with-chat',
+      label: 'Contact info filled',
+      tooltip: 'Go to contact info',
+      serviceLinkoutUrl: 'chrome://settings/addresses',
+      actionType: CriticalActionType.kFormFill,
+      canOpenChat: true,
+      visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+      isFirstInVisit: true,
+    },
+    {
+      id: 'action-without-chat',
+      label: 'File downloaded',
+      tooltip: 'Go to downloads',
+      serviceLinkoutUrl: 'chrome://downloads',
+      actionType: CriticalActionType.kDownload,
+      canOpenChat: false,
+      visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+      isFirstInVisit: false,
+    },
+    {
+      id: 'webmcp-with-chat',
+      label: 'Used website tool: book_flight',
+      tooltip: 'See website actions',
+      serviceLinkoutUrl: null,
+      actionType: CriticalActionType.kWebMcpTool,
+      canOpenChat: true,
+      visitTime: new Date(TEST_HISTORY_RESULTS[1]!.time),
+      isFirstInVisit: false,
+    },
+  ];
+
+  // Enables critical actions and sets whether action-level chat linkouts are
+  // enabled. Returns a function that restores the overridden values.
+  function overrideOpenChatFlags(actionLevelChatLinkoutsEnabled: boolean): () =>
+      void {
+    const previousValues = {
+      isCriticalActionsEnabled:
+          loadTimeData.getBoolean('isCriticalActionsEnabled'),
+      isCriticalActionsActionLevelChatLinkoutsEnabled: loadTimeData.getBoolean(
+          'isCriticalActionsActionLevelChatLinkoutsEnabled'),
+    };
+    loadTimeData.overrideValues({
+      isCriticalActionsEnabled: true,
+      isCriticalActionsActionLevelChatLinkoutsEnabled:
+          actionLevelChatLinkoutsEnabled,
+    });
+    return () => loadTimeData.overrideValues(previousValues);
+  }
+
+  // Renders the second history entry as an actor visit with
+  // OPEN_CHAT_TEST_ACTIONS, expands it and returns its action rows.
+  async function renderExpandedOpenChatItem():
+      Promise<{item: HistoryItemElement, rows: HTMLElement[]}> {
+    const newResults = [...TEST_HISTORY_RESULTS];
+    newResults[1] = {
+      ...TEST_HISTORY_RESULTS[1]!,
+      isActorVisit: true,
+      criticalActions: OPEN_CHAT_TEST_ACTIONS,
+    };
+    element.addNewResults(newResults, false, true);
+    await microtasksFinished();
+
+    const item = element.shadowRoot.querySelectorAll('history-item')[1]!;
+    const expandBtn =
+        item.shadowRoot.querySelector<HTMLElement>('#expand-button');
+    assertTrue(!!expandBtn);
+    expandBtn.click();
+    await microtasksFinished();
+
+    const rows = Array.from(
+        item.shadowRoot.querySelectorAll<HTMLElement>('.critical-action-row'));
+    assertEquals(OPEN_CHAT_TEST_ACTIONS.length, rows.length);
+    return {item, rows};
+  }
+
+  test(
+      'Open chat hidden when action-level chat linkouts disabled',
+      async function() {
+        const restoreFlags = overrideOpenChatFlags(false);
         try {
-          window.open = (url) => {
-            openedUrl = url as string;
-            return null;
-          };
-          webMcpRow.click();
-          assertEquals('', openedUrl);
+          const {item, rows} = await renderExpandedOpenChatItem();
           assertEquals(
-              undefined,
-              testProxy.histogramMap['HistoryPage.CriticalAction.Click']
-                  ?.[CriticalActionType.kWebMcpTool]);
+              0,
+              item.shadowRoot
+                  .querySelectorAll('.critical-action-chat-linkout-button')
+                  .length);
+          // Without Open chat, the WebMCP row has no actionable control, so
+          // its label is the focus stop.
+          assertTrue(
+              rows[2]!.querySelector('.critical-action-label')!.hasAttribute(
+                  'focus-row-control'));
         } finally {
-          window.open = originalOpen;
+          restoreFlags();
         }
       });
+
+  test('Open chat rendered only for canOpenChat rows', async function() {
+    const restoreFlags = overrideOpenChatFlags(true);
+    try {
+      const {item, rows} = await renderExpandedOpenChatItem();
+
+      // Row 0: both Open chat and linkout buttons.
+      const row0ChatBtn = rows[0]!.querySelector<HTMLElement>(
+          '.critical-action-chat-linkout-button');
+      assertTrue(!!row0ChatBtn);
+      assertTrue(
+          !!rows[0]!.querySelector('.critical-action-service-linkout-button'));
+      assertEquals('CR-BUTTON', row0ChatBtn.tagName);
+      assertEquals('critical-action-chat-linkout-0', row0ChatBtn.id);
+      assertEquals('Open chat', row0ChatBtn.textContent.trim());
+      assertEquals(
+          'Open chat for Contact info filled',
+          row0ChatBtn.getAttribute('aria-label'));
+      assertEquals(
+          'critical-action-chat-linkout',
+          row0ChatBtn.getAttribute('focus-type'));
+
+      // Row 1: canOpenChat=false -> only the linkout button.
+      assertEquals(
+          null, rows[1]!.querySelector('.critical-action-chat-linkout-button'));
+      assertTrue(
+          !!rows[1]!.querySelector('.critical-action-service-linkout-button'));
+
+      // Row 2 (WebMCP): canOpenChat=true, serviceLinkoutUrl=null -> only Open
+      // chat, so its label is no longer a focus stop.
+      const row2ChatBtn = rows[2]!.querySelector<HTMLElement>(
+          '.critical-action-chat-linkout-button');
+      assertTrue(!!row2ChatBtn);
+      assertEquals(
+          'Open chat for Used website tool: book_flight',
+          row2ChatBtn.getAttribute('aria-label'));
+      assertEquals(
+          null,
+          rows[2]!.querySelector('.critical-action-service-linkout-button'));
+      assertFalse(
+          rows[2]!.querySelector('.critical-action-label')!.hasAttribute(
+              'focus-row-control'));
+
+      // FocusRow places each row's Open chat button before its linkout.
+      assertDeepEquals(
+          [
+            'cr-checkbox',
+            'link',
+            'expand-button',
+            'critical-action-chat-linkout',
+            'critical-action-service-linkout',
+            'critical-action-service-linkout',
+            'critical-action-chat-linkout',
+            'cr-menu-button',
+          ],
+          item.getFocusRow().getFocusableElements().map(
+              el => el.getAttribute('focus-type')));
+    } finally {
+      restoreFlags();
+    }
+  });
+
+  test('Open chat click fires event and records metrics', async function() {
+    const restoreFlags = overrideOpenChatFlags(true);
+    try {
+      const {item, rows} = await renderExpandedOpenChatItem();
+      const chatBtn = rows[2]!.querySelector<HTMLElement>(
+          '.critical-action-chat-linkout-button');
+      assertTrue(!!chatBtn);
+
+      const whenOpenChat = eventToPromise('open-critical-action-chat', item);
+      chatBtn.click();
+      const chatEvent = await whenOpenChat;
+      assertEquals('webmcp-with-chat', chatEvent.detail.actionId);
+      assertEquals(
+          1, testProxy.actionMap['HistoryPage_CriticalActionOpenChat']);
+      assertEquals(
+          1,
+          testProxy.histogramMap['HistoryPage.CriticalAction.OpenChatClick']!
+              [CriticalActionType.kWebMcpTool]);
+      // Open chat doesn't record the linkout click histogram.
+      assertEquals(
+          undefined,
+          testProxy.histogramMap['HistoryPage.CriticalAction.Click']);
+    } finally {
+      restoreFlags();
+    }
+  });
+
+  test('Open chat activates with Enter and Space', async function() {
+    const restoreFlags = overrideOpenChatFlags(true);
+    try {
+      const {item, rows} = await renderExpandedOpenChatItem();
+      const chatBtn = rows[0]!.querySelector<HTMLElement>(
+          '.critical-action-chat-linkout-button');
+      assertTrue(!!chatBtn);
+
+      let whenOpenChat = eventToPromise('open-critical-action-chat', item);
+      pressAndReleaseKeyOn(chatBtn, 13, [], 'Enter');
+      let chatEvent = await whenOpenChat;
+      assertEquals('action-with-chat', chatEvent.detail.actionId);
+
+      whenOpenChat = eventToPromise('open-critical-action-chat', item);
+      pressAndReleaseKeyOn(chatBtn, 32, [], ' ');
+      chatEvent = await whenOpenChat;
+      assertEquals('action-with-chat', chatEvent.detail.actionId);
+
+      assertEquals(
+          2, testProxy.actionMap['HistoryPage_CriticalActionOpenChat']);
+    } finally {
+      restoreFlags();
+    }
+  });
 
   test(
       'actor visit without critical actions has no expand button',
@@ -744,9 +1080,11 @@ suite('<history-item> integration test', function() {
             id: 'action-456',
             label: 'Password filled',
             tooltip: 'Saved passwords',
-            linkoutUrl: 'chrome://password-manager',
+            serviceLinkoutUrl: 'chrome://password-manager',
             actionType: CriticalActionType.kCredentialAccess,
             canOpenChat: false,
+            visitTime: new Date('2016-03-16T10:00:00'),
+            isFirstInVisit: true,
           },
         ];
         element.addNewResults(newResults, false, true);
@@ -769,6 +1107,171 @@ suite('<history-item> integration test', function() {
             items[0]!.shadowRoot.querySelectorAll('.critical-action-row');
         assertEquals(1, actionRows.length);
       });
+
+  // Shows browse or search results whose first entry has `criticalActions`,
+  // with `readableTimestamp` set as history-list does, and returns that
+  // entry's <history-item>. In browse results, the entry's latest visit is at
+  // `latestVisitTime`: by default, the first action's visit time.
+  async function showCriticalActions(
+      isSearch: boolean, criticalActions: CriticalAction[],
+      latestVisitTime: Date =
+          criticalActions[0]!.visitTime): Promise<HistoryItemElement> {
+    loadTimeData.overrideValues({isCriticalActionsEnabled: true});
+    const results = (isSearch ? SEARCH_HISTORY_RESULTS : TEST_HISTORY_RESULTS)
+                        .map(result => {
+                          return {
+                            ...result,
+                            readableTimestamp: isSearch ? result.dateShort :
+                                                          result.dateTimeOfDay,
+                          };
+                        });
+    results[0] = {...results[0]!, isActorVisit: true, criticalActions};
+    if (isSearch) {
+      element.searchedTerm = 'google';
+    } else {
+      results[0].time = latestVisitTime.getTime();
+      results[0].dateTimeOfDay = visitTimeText(latestVisitTime);
+      results[0].readableTimestamp = visitTimeText(latestVisitTime);
+    }
+    element.addNewResults(results, false, true);
+    await microtasksFinished();
+    return element.shadowRoot.querySelector('history-item')!;
+  }
+
+  // Clicks the expand button and skips the row time's transition.
+  async function clickExpandButton(item: HistoryItemElement) {
+    item.shadowRoot.querySelector<HTMLElement>('#expand-button')!.click();
+    await microtasksFinished();
+    item.$.timeAccessed.getAnimations().forEach(
+        animation => animation.finish());
+  }
+
+  [false, true].forEach(isSearch => {
+    test(
+        `expanded critical actions group by visit (search: ${isSearch})`,
+        async function() {
+          const firstVisitTime = new Date('2016-03-16T14:05:00');
+          const secondVisitTime = new Date('2016-03-16T12:30:00');
+          const item = await showCriticalActions(isSearch, [
+            createCriticalAction({id: 'a1', visitTime: firstVisitTime}),
+            createCriticalAction(
+                {id: 'a2', visitTime: firstVisitTime, isFirstInVisit: false}),
+            createCriticalAction({
+              id: 'a3',
+              serviceLinkoutUrl: 'chrome://downloads',
+              actionType: CriticalActionType.kDownload,
+              visitTime: secondVisitTime,
+            }),
+          ]);
+          const iconLeft = item.$.icon.getBoundingClientRect().left;
+          await clickExpandButton(item);
+
+          // Browse results hide the entry's time and move the favicon into its
+          // place. Search results keep it, since it shows the date.
+          if (isSearch) {
+            assertEquals(
+                SEARCH_HISTORY_RESULTS[0]!.dateShort,
+                item.$.timeAccessed.textContent.trim());
+            assertEquals(iconLeft, item.$.icon.getBoundingClientRect().left);
+          } else {
+            assertFalse(isVisible(item.$.timeAccessed));
+            assertTrue(item.$.icon.getBoundingClientRect().left < iconLeft);
+          }
+
+          // Each visit's time is shown once and describes each of its actions.
+          const times =
+              Array.from(item.shadowRoot.querySelectorAll<HTMLElement>(
+                  '.critical-action-time'));
+          assertDeepEquals(
+              [
+                ['critical-action-time-0', visitTimeText(firstVisitTime)],
+                ['critical-action-time-1', visitTimeText(secondVisitTime)],
+              ],
+              times.map(time => [time.id, time.textContent.trim()]));
+          const rows = Array.from(item.shadowRoot.querySelectorAll<HTMLElement>(
+              '.critical-action-row'));
+          const linkoutBtns =
+              Array.from(item.shadowRoot.querySelectorAll<HTMLElement>(
+                  '.critical-action-service-linkout-button'));
+          assertDeepEquals(
+              [
+                'critical-action-label-0 critical-action-time-0',
+                'critical-action-label-1 critical-action-time-0',
+                'critical-action-label-2 critical-action-time-1',
+              ],
+              linkoutBtns.map(btn => btn.getAttribute('aria-describedby')));
+
+          // All labels line up after the widest time, which isn't truncated,
+          // even in locales with long times.
+          times[1]!.textContent = '12:30 nachm. (long localized time)';
+          const rowLefts = rows.map(row => row.getBoundingClientRect().left);
+          assertDeepEquals(rows.map(() => rowLefts[0]), rowLefts);
+          for (const time of times) {
+            assertTrue(time.scrollWidth <= time.clientWidth);
+          }
+
+          // Clicking an action's linkout button in a later visit uses its flat
+          // index.
+          linkoutBtns[2]!.click();
+          const [url, openInNewTab] =
+              await testProxy.handler.whenCalled('navigateToUrl');
+          assertEquals('chrome://downloads', url);
+          assertTrue(openInNewTab);
+          assertEquals(
+              1,
+              testProxy.histogramMap['HistoryPage.CriticalAction.Click']!
+                  [CriticalActionType.kDownload]);
+
+          // Collapsing shows the row's time again.
+          await clickExpandButton(item);
+          assertTrue(isVisible(item.$.timeAccessed));
+          assertEquals(iconLeft, item.$.icon.getBoundingClientRect().left);
+        });
+  });
+
+  // The action's visit is at 2:05 PM, and the latest visit has no actions.
+  const latestVisitsWithoutActions = [
+    {name: 'an hour later', latestVisitTime: new Date('2016-03-16T15:10:00')},
+    {name: 'same minute', latestVisitTime: new Date('2016-03-16T14:05:20')},
+  ];
+  latestVisitsWithoutActions.forEach(({name, latestVisitTime}) => {
+    test(
+        'expanded critical actions list a latest visit without actions ' +
+            `(${name})`,
+        async function() {
+          const actionVisitTime = new Date('2016-03-16T14:05:00');
+          const item = await showCriticalActions(
+              /*isSearch=*/ false,
+              [createCriticalAction({visitTime: actionVisitTime})],
+              latestVisitTime);
+          await clickExpandButton(item);
+
+          // The row's time is hidden, so the latest visit is listed first.
+          assertDeepEquals(
+              [
+                ['critical-action-time-0', visitTimeText(latestVisitTime)],
+                ['critical-action-time-1', visitTimeText(actionVisitTime)],
+              ],
+              Array.from(
+                  item.shadowRoot.querySelectorAll<HTMLElement>(
+                      '.critical-action-time'),
+                  time => [time.id, time.textContent.trim()]));
+          const noActions = item.shadowRoot.querySelector<HTMLElement>(
+              '.critical-action-no-actions')!;
+          assertEquals(
+              loadTimeData.getString('criticalActionNoActionsLogged'),
+              noActions.textContent.trim());
+          assertFalse(noActions.hasAttribute('focus-row-control'));
+          assertEquals(
+              'critical-action-time-0',
+              noActions.getAttribute('aria-describedby'));
+          assertEquals(
+              'critical-action-label-0 critical-action-time-1',
+              item.shadowRoot
+                  .querySelector('.critical-action-service-linkout-button')!
+                  .getAttribute('aria-describedby'));
+        });
+  });
 
   test('day card collapse disabled by default', async function() {
     loadTimeData.overrideValues({

@@ -13,14 +13,13 @@
 #include <vector>
 
 #include "base/check.h"
-#include "base/feature_list.h"
 #include "base/i18n/language_tag.h"
 #include "base/i18n/tag_converters.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "build/buildflag.h"
 #include "chrome/browser/browser_process.h"
@@ -39,10 +38,11 @@
 #include "components/services/app_service/public/cpp/share_target.h"
 #include "components/webapps/browser/installable/installable_logging.h"
 #include "components/webapps/browser/installable/installable_metrics.h"
+#include "content/public/browser/page.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/test/navigation_simulator.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/manifest/manifest.h"
 #include "third_party/blink/public/common/safe_url_pattern.h"
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
@@ -62,6 +62,9 @@ namespace {
 using testing::ElementsAre;
 
 constexpr SquareSizePx kIconSize = 64;
+
+constexpr std::string_view kIwaOrigin =
+    "isolated-app://berugqztij5biqquuk3mfwpsaibuegaqcitgfchwuosuofdjabzqaaic";
 
 // This value is greater than `kMaxIcons` in web_app_install_utils.cc.
 constexpr unsigned int kNumMaxIcons = 30;
@@ -165,11 +168,8 @@ class ManifestToWebAppInstallInfoJobTest : public WebAppTest {
 };
 
 TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitWithFeatures({blink::features::kWebAppManifestLockScreen,
-                                 blink::features::kUnframedIwa},
-                                /*disabled_features=*/{});
-
+  start_url_ = GURL(base::StrCat({kIwaOrigin, "/index.html"}));
+  icon_url_ = GURL(base::StrCat({kIwaOrigin, "/icon.png"}));
   SetupBasicPageState();
   auto& manifest = GetPageManifest();
 
@@ -179,13 +179,13 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
       blink::Manifest::DisplayOverride::CreateUnframed({FooUrlPattern()})};
 
   blink::Manifest::FileHandler handler;
-  handler.action = GURL("https://www.foo.bar/open-files");
+  handler.action = GURL(base::StrCat({kIwaOrigin, "/open-files"}));
   handler.accept[u"image/png"].push_back(u".png");
   handler.name = u"Images";
 
   blink::Manifest::ProtocolHandler protocol_handler;
   protocol_handler.protocol = u"mailto";
-  protocol_handler.url = GURL("https://www.foo.bar/handle=%s");
+  protocol_handler.url = GURL(base::StrCat({kIwaOrigin, "/handle=%s"}));
 
   blink::Manifest::ScopeExtension scope_extension;
   scope_extension.origin =
@@ -197,11 +197,8 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
   related_app.url = GURL("http://www.example.com");
   related_app.id = u"id";
 
-  blink::Manifest::LockScreen lock_screen;
-  lock_screen.start_url = GURL("https://www.foo.bar/lock-screen-start-url");
-
   blink::Manifest::NoteTaking note_taking;
-  note_taking.new_note_url = GURL("https://www.foo.bar/new-note-url");
+  note_taking.new_note_url = GURL(base::StrCat({kIwaOrigin, "/new-note-url"}));
 
   manifest = manifest.ToBuilder()
                  .SetDisplayOverride(std::move(display_override))
@@ -209,7 +206,6 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
                  .SetProtocolHandlers({std::move(protocol_handler)})
                  .SetScopeExtensions({std::move(scope_extension)})
                  .SetRelatedApplications({std::move(related_app)})
-                 .SetLockScreen(std::move(lock_screen))
                  .SetNoteTaking(std::move(note_taking))
                  .BuildChecked();
 
@@ -248,7 +244,8 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
   EXPECT_EQ(1u, web_app_info->protocol_handlers.size());
   auto protocol_handler_info = web_app_info->protocol_handlers[0];
   EXPECT_EQ(protocol_handler_info.protocol, "mailto");
-  EXPECT_EQ(protocol_handler_info.url, GURL("https://www.foo.bar/handle=%s"));
+  EXPECT_EQ(protocol_handler_info.url,
+            GURL(base::StrCat({kIwaOrigin, "/handle=%s"})));
 
   // Check scope extensions were updated.
   EXPECT_EQ(1u, web_app_info->scope_extensions.size());
@@ -257,10 +254,7 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, BasicFieldsPopulated) {
             url::Origin::Create(GURL("https://scope_extensions_origin.com/")));
   EXPECT_FALSE(scope_extension_info.has_origin_wildcard);
 
-  EXPECT_EQ(GURL("https://www.foo.bar/lock-screen-start-url"),
-            web_app_info->lock_screen_start_url);
-
-  EXPECT_EQ(GURL("https://www.foo.bar/new-note-url"),
+  EXPECT_EQ(GURL(base::StrCat({kIwaOrigin, "/new-note-url"})),
             web_app_info->note_taking_new_note_url);
 
   // Check related applications were updated.
@@ -684,16 +678,10 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, LargeIconsDiscardedForShortcut) {
 }
 
 TEST_F(ManifestToWebAppInstallInfoJobTest, OutOfScopeUrls_DropFields) {
-  base::test::ScopedFeatureList feature_list(
-      blink::features::kWebAppManifestLockScreen);
   SetupBasicPageState();
   auto& manifest = GetPageManifest();
   GURL start_url("https://www.foo.bar/scope/index.html");
   GURL scope("https://www.foo.bar/scope/");
-
-  blink::Manifest::LockScreen lock_screen;
-  lock_screen.start_url =
-      GURL("https://www.foo.bar/out_of_scope/lock-screen-start-url");
 
   blink::Manifest::NoteTaking note_taking;
   note_taking.new_note_url =
@@ -703,12 +691,10 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, OutOfScopeUrls_DropFields) {
                  .SetStartUrl(start_url)
                  .SetId(start_url)
                  .SetScope(scope)
-                 .SetLockScreen(std::move(lock_screen))
                  .SetNoteTaking(std::move(note_taking))
                  .BuildChecked();
 
   auto web_app_info = GetWebAppInstallInfoFromJob(manifest);
-  EXPECT_TRUE(web_app_info->lock_screen_start_url.is_empty());
   EXPECT_TRUE(web_app_info->note_taking_new_note_url.is_empty());
 }
 
@@ -906,8 +892,8 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, DeferIconFetching) {
   auto job = ManifestToWebAppInstallInfoJob::CreateAndStart(
       manifest, *retriever.get(), /*background_installation=*/false,
       webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
-      web_contents()->GetWeakPtr(), [](IconUrlSizeSet&) {}, debug_data,
-      future.GetCallback(), options);
+      web_contents()->GetPrimaryPage().GetWeakPtr(), [](IconUrlSizeSet&) {},
+      debug_data, future.GetCallback(), options);
   ASSERT_TRUE(future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
 
   std::unique_ptr<WebAppInstallInfo> web_app_info = future.Take();
@@ -924,7 +910,8 @@ TEST_F(ManifestToWebAppInstallInfoJobTest, DeferIconFetching) {
       base::BindLambdaForTesting([&]() { product_icon_fetched = true; });
 
   base::test::TestFuture<void> icons_fetched;
-  job->FetchIcons(*web_app_info, *web_contents(), icons_fetched.GetCallback(),
+  job->FetchIcons(*web_app_info, web_contents()->GetPrimaryPage().GetWeakPtr(),
+                  icons_fetched.GetCallback(),
                   /*icon_url_modifications=*/std::nullopt,
                   {.shortcut_menu_item_icons = false});
   ASSERT_TRUE(icons_fetched.Wait(base::RunLoop::Type::kNestableTasksAllowed));
@@ -2389,13 +2376,9 @@ TEST_F(ManifestToWebAppInstallInfoLocalizationTest,
   EXPECT_EQ(default_icon_url, icons[0].url);
 }
 
-TEST_F(ManifestToWebAppInstallInfoJobTest,
-       AcceptsUnframedDisplayOverrideWhenTheFeatureIsEnabled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeature(blink::features::kUnframedIwa);
-
-  ASSERT_TRUE(base::FeatureList::IsEnabled(blink::features::kUnframedIwa));
-
+TEST_F(ManifestToWebAppInstallInfoJobTest, AcceptsUnframedDisplayOverride) {
+  start_url_ = GURL(base::StrCat({kIwaOrigin, "/index.html"}));
+  icon_url_ = GURL(base::StrCat({kIwaOrigin, "/icon.png"}));
   SetupBasicPageState();
   auto& manifest = GetPageManifest();
   manifest =
@@ -2411,21 +2394,24 @@ TEST_F(ManifestToWebAppInstallInfoJobTest,
 }
 
 TEST_F(ManifestToWebAppInstallInfoJobTest,
-       IgnoresUnframedDisplayOverrideWhenTheFeatureIsDisabled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndDisableFeature(blink::features::kUnframedIwa);
-
-  ASSERT_FALSE(base::FeatureList::IsEnabled(blink::features::kUnframedIwa));
-
+       SkipsUnframedDisplayOverrideForNonIsolatedApp) {
   SetupBasicPageState();
   auto& manifest = GetPageManifest();
-  manifest = manifest.ToBuilder()
-                 .SetDisplayOverride(
-                     {blink::Manifest::DisplayOverride::CreateUnframed()})
-                 .BuildChecked();
+  manifest =
+      manifest.ToBuilder()
+          .SetDisplayOverride({blink::Manifest::DisplayOverride::CreateUnframed(
+                                   {FooUrlPattern()}),
+                               blink::Manifest::DisplayOverride::Create(
+                                   DisplayMode::kWindowControlsOverlay),
+                               blink::Manifest::DisplayOverride::Create(
+                                   DisplayMode::kMinimalUi)})
+          .BuildChecked();
 
   auto web_app_info = GetWebAppInstallInfoFromJob(manifest);
-  EXPECT_THAT(web_app_info->display_override, testing::IsEmpty());
+  EXPECT_THAT(web_app_info->display_override,
+              testing::ElementsAre(
+                  DisplayOverride::Create(DisplayMode::kWindowControlsOverlay),
+                  DisplayOverride::Create(DisplayMode::kMinimalUi)));
 }
 
 TEST_F(ManifestToWebAppInstallInfoJobTest, PopulateAnyIconsWithSvgMimeType) {
@@ -2582,6 +2568,174 @@ TEST_F(ManifestToWebAppInstallInfoJobTest,
             web_app_info->trusted_icon_bitmaps.any[kIconSize].width());
   EXPECT_EQ(kIconSize,
             web_app_info->trusted_icon_bitmaps.any[kIconSize].height());
+}
+
+TEST_F(ManifestToWebAppInstallInfoJobTest, NullOrStalePageFailsClosed) {
+  SetupBasicPageState();
+  auto& manifest = GetPageManifest();
+
+  base::DictValue debug_data;
+  base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> start_future;
+  auto null_page_job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+      manifest, *fake_retriever_, /*background_installation=*/false,
+      webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON, nullptr,
+      [](IconUrlSizeSet&) {}, debug_data, start_future.GetCallback());
+  EXPECT_FALSE(start_future.IsReady());
+  ASSERT_TRUE(start_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  EXPECT_EQ(start_future.Take(), nullptr);
+  EXPECT_EQ(null_page_job->icon_download_result(),
+            IconsDownloadedResult::kPrimaryPageChanged);
+
+  base::DictValue defer_debug_data;
+  base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> defer_future;
+  WebAppInstallInfoConstructOptions options;
+  options.defer_icon_fetching = true;
+  auto defer_job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+      manifest, *fake_retriever_, /*background_installation=*/false,
+      webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
+      web_contents()->GetPrimaryPage().GetWeakPtr(), [](IconUrlSizeSet&) {},
+      defer_debug_data, defer_future.GetCallback(), options);
+  ASSERT_TRUE(defer_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  std::unique_ptr<WebAppInstallInfo> info = defer_future.Take();
+  ASSERT_TRUE(info);
+
+  base::test::TestFuture<void> fetch_future;
+  defer_job->FetchIcons(*info, nullptr, fetch_future.GetCallback());
+  EXPECT_FALSE(fetch_future.IsReady());
+  ASSERT_TRUE(fetch_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  EXPECT_EQ(defer_job->icon_download_result(),
+            IconsDownloadedResult::kPrimaryPageChanged);
+
+  // Stale / navigated-away Page WeakPtr fails closed on CreateAndStart and
+  // FetchIcons.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("https://foo.example/"));
+  base::WeakPtr<content::Page> stale_page =
+      web_contents()->GetPrimaryPage().GetWeakPtr();
+  ASSERT_TRUE(stale_page);
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("https://bar.example/"));
+
+  base::DictValue stale_debug_data;
+  base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> stale_future;
+  auto stale_page_job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+      manifest, *fake_retriever_, /*background_installation=*/false,
+      webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON, stale_page,
+      [](IconUrlSizeSet&) {}, stale_debug_data, stale_future.GetCallback());
+  EXPECT_FALSE(stale_future.IsReady());
+  ASSERT_TRUE(stale_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  EXPECT_EQ(stale_future.Take(), nullptr);
+  EXPECT_EQ(stale_page_job->icon_download_result(),
+            IconsDownloadedResult::kPrimaryPageChanged);
+
+  base::WeakPtr<content::Page> defer_stale_page =
+      web_contents()->GetPrimaryPage().GetWeakPtr();
+  ASSERT_TRUE(defer_stale_page);
+  base::DictValue defer_stale_debug_data;
+  base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> defer_stale_future;
+  auto defer_stale_job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+      manifest, *fake_retriever_, /*background_installation=*/false,
+      webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON, defer_stale_page,
+      [](IconUrlSizeSet&) {}, defer_stale_debug_data,
+      defer_stale_future.GetCallback(), options);
+  ASSERT_TRUE(
+      defer_stale_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  std::unique_ptr<WebAppInstallInfo> defer_stale_info =
+      defer_stale_future.Take();
+  ASSERT_TRUE(defer_stale_info);
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("https://baz.example/"));
+  base::test::TestFuture<void> fetch_stale_future;
+  defer_stale_job->FetchIcons(*defer_stale_info, defer_stale_page,
+                              fetch_stale_future.GetCallback());
+  EXPECT_FALSE(fetch_stale_future.IsReady());
+  ASSERT_TRUE(
+      fetch_stale_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+  EXPECT_EQ(defer_stale_job->icon_download_result(),
+            IconsDownloadedResult::kPrimaryPageChanged);
+}
+
+TEST_F(ManifestToWebAppInstallInfoJobTest,
+       OnIconsFetchedPrimaryPageChangedFailsClosed) {
+  SetupBasicPageState();
+  auto& manifest = GetPageManifest();
+
+  // Direct CreateAndStart path: kPrimaryPageChanged during icon fetch must
+  // return nullptr, record kPrimaryPageChanged in icon_download_result(), and
+  // record UMA without generating fallback icons.
+  {
+    base::HistogramTester histogram_tester;
+    web_contents_manager()
+        .GetOrCreateIconState(icon_url_)
+        .trigger_primary_page_changed_if_fetched = true;
+
+    base::DictValue debug_data;
+    base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> future;
+    auto job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+        manifest, *fake_retriever_, /*background_installation=*/false,
+        webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
+        web_contents()->GetPrimaryPage().GetWeakPtr(), [](IconUrlSizeSet&) {},
+        debug_data, future.GetCallback());
+    ASSERT_TRUE(future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+
+    EXPECT_EQ(future.Take(), nullptr);
+    EXPECT_EQ(job->icon_download_result(),
+              IconsDownloadedResult::kPrimaryPageChanged);
+    histogram_tester.ExpectUniqueSample(
+        "WebApp.Icon.DownloadedResultOnCreate",
+        IconsDownloadedResult::kPrimaryPageChanged, 1);
+  }
+
+  // Deferred FetchIcons path: kPrimaryPageChanged during FetchIcons must set
+  // icon_download_result(), record UMA, and must NOT mutate the caller-owned
+  // WebAppInstallInfo (no generated icons or bitmaps).
+  {
+    web_contents_manager()
+        .GetOrCreateIconState(icon_url_)
+        .trigger_primary_page_changed_if_fetched = false;
+
+    base::DictValue defer_debug_data;
+    base::test::TestFuture<std::unique_ptr<WebAppInstallInfo>> defer_future;
+    WebAppInstallInfoConstructOptions options;
+    options.defer_icon_fetching = true;
+    options.record_icon_results_on_update = true;
+    auto defer_job = ManifestToWebAppInstallInfoJob::CreateAndStart(
+        manifest, *fake_retriever_, /*background_installation=*/false,
+        webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
+        web_contents()->GetPrimaryPage().GetWeakPtr(), [](IconUrlSizeSet&) {},
+        defer_debug_data, defer_future.GetCallback(), options);
+    ASSERT_TRUE(defer_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+    std::unique_ptr<WebAppInstallInfo> info = defer_future.Take();
+    ASSERT_TRUE(info);
+    ASSERT_TRUE(info->icon_bitmaps.empty());
+    ASSERT_TRUE(info->trusted_icon_bitmaps.empty());
+    ASSERT_TRUE(info->other_icon_bitmaps.empty());
+    ASSERT_FALSE(info->is_generated_icon);
+
+    base::HistogramTester histogram_tester;
+    web_contents_manager()
+        .GetOrCreateIconState(icon_url_)
+        .trigger_primary_page_changed_if_fetched = true;
+
+    base::test::TestFuture<void> fetch_future;
+    defer_job->FetchIcons(*info, web_contents()->GetPrimaryPage().GetWeakPtr(),
+                          fetch_future.GetCallback());
+    ASSERT_TRUE(fetch_future.Wait(base::RunLoop::Type::kNestableTasksAllowed));
+
+    EXPECT_EQ(defer_job->icon_download_result(),
+              IconsDownloadedResult::kPrimaryPageChanged);
+    EXPECT_TRUE(info->icon_bitmaps.empty());
+    EXPECT_TRUE(info->trusted_icon_bitmaps.empty());
+    EXPECT_TRUE(info->other_icon_bitmaps.empty());
+    EXPECT_FALSE(info->is_generated_icon);
+    histogram_tester.ExpectUniqueSample(
+        "WebApp.Icon.DownloadedResultOnCreate",
+        IconsDownloadedResult::kPrimaryPageChanged, 1);
+    histogram_tester.ExpectUniqueSample(
+        "WebApp.Icon.DownloadedResultOnUpdate",
+        IconsDownloadedResult::kPrimaryPageChanged, 1);
+  }
 }
 
 }  // namespace

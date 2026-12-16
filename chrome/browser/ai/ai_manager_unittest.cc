@@ -15,6 +15,7 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/task/current_thread.h"
 #include "base/test/mock_callback.h"
 #include "base/test/run_until.h"
@@ -223,6 +224,8 @@ class AIManagerTest : public AITestUtils::AITestBase {
   }
 
  protected:
+  bool RequiresOnDeviceExecution() const override { return false; }
+
   optimization_guide::ModelInfo GetTestEmbeddingsModelInfo(
       uint32_t input_window_size = 2048) const {
     optimization_guide::proto::PassageEmbeddingsModelMetadata metadata;
@@ -274,8 +277,18 @@ class AIManagerTest : public AITestUtils::AITestBase {
         .AddUnsafeSolution("prompt_api", "base", CreateSolution())
         .AddUnsafeSolution("writing_assistance_api", "base", CreateSolution())
         .AddUnsafeSolution("summarizer_api", "base", CreateSolution())
-        .AddBaseModel("laya_en_wint8")
-        .AddBaseModel("laya_ml_wint8")
+        .AddBaseModel(
+            "laya_en_wint8",
+            optimization_guide::BaseModelRecipeArgs(
+                proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {},
+                100, {proto::BaseModelRecipe::MODEL_INTERFACE_DECISION}))
+        .AddBaseModel(
+            "laya_ml_wint8",
+            optimization_guide::BaseModelRecipeArgs(
+                proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {},
+                100, {proto::BaseModelRecipe::MODEL_INTERFACE_DECISION}))
         .AddUnsafeSolution("laya_en_wint8", "laya_en_wint8")
         .AddUnsafeSolution("laya_ml_wint8", "laya_ml_wint8")
         .SetFeatureConfig("prompt_api",
@@ -317,6 +330,9 @@ class AIManagerTest : public AITestUtils::AITestBase {
 };
 
 TEST_F(AIManagerTest, CanCreate) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   // Model is not downloaded until first session is created, so `CanCreate`
   // returns `kDownloadable`.
   // Android hasn't implement other APIs beside CanCreateSummarizer, so only
@@ -349,7 +365,50 @@ TEST_F(AIManagerTest, CanCreate) {
 #endif  // !BUILDFLAG(IS_ANDROID)
 }
 
+#if !BUILDFLAG(IS_ANDROID)
+TEST_F(AIManagerTest, CanCreateMeteredNetwork) {
+  using blink::mojom::ModelAvailabilityCheckResult;
+
+  auto check_can_create = [](auto fn) {
+    base::test::TestFuture<ModelAvailabilityCheckResult> future;
+    fn(future.GetCallback());
+    return future.Get();
+  };
+
+  fake_broker_->component_state().SetConnectionMetered(true);
+
+  EXPECT_EQ(check_can_create([&](auto cb) {
+              ai_manager_->CanCreateLanguageModel(/*options=*/{},
+                                                  std::move(cb));
+            }),
+            ModelAvailabilityCheckResult::kUnavailableMeteredNetwork);
+  EXPECT_EQ(check_can_create([&](auto cb) {
+              ai_manager_->CanCreateSummarizer(/*options=*/{}, std::move(cb));
+            }),
+            ModelAvailabilityCheckResult::kUnavailableMeteredNetwork);
+  EXPECT_EQ(check_can_create([&](auto cb) {
+              ai_manager_->CanCreateWriter(/*options=*/{}, std::move(cb));
+            }),
+            ModelAvailabilityCheckResult::kUnavailableMeteredNetwork);
+  EXPECT_EQ(check_can_create([&](auto cb) {
+              ai_manager_->CanCreateRewriter(/*options=*/{}, std::move(cb));
+            }),
+            ModelAvailabilityCheckResult::kUnavailableMeteredNetwork);
+
+  fake_broker_->component_state().SetConnectionMetered(false);
+
+  EXPECT_EQ(check_can_create([&](auto cb) {
+              ai_manager_->CanCreateLanguageModel(/*options=*/{},
+                                                  std::move(cb));
+            }),
+            ModelAvailabilityCheckResult::kDownloadable);
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
+
 TEST_F(AIManagerTest, CanCreateSpeculativeDecodingSamplingOptions) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndEnableFeature(
       on_device_model::features::kOnDeviceModelSpeculativeDecoding);
@@ -745,6 +804,9 @@ void EnableDecisionModel(base::test::ScopedFeatureList& feature_list,
 }
 
 TEST_F(AIManagerTest, CanCreateDecisionModel) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   {
     base::test::ScopedFeatureList feature_list;
     feature_list.InitAndDisableFeature(blink::features::kAIDecisionModelAPI);
@@ -875,6 +937,9 @@ TEST_F(AIManagerTest, CanCreateDecisionModelWithEmbeddingGemmaV1Backend) {
 }
 
 TEST_F(AIManagerTest, CanCreateDecisionModelWithLayaBackend) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   for (const char* variant : {"laya_en_wint8", "laya_ml_wint8"}) {
     base::test::ScopedFeatureList variant_feature_list;
     variant_feature_list.InitAndEnableFeatureWithParameters(
@@ -906,7 +971,159 @@ TEST_F(AIManagerTest, CanCreateDecisionModelWithLayaBackend) {
              blink::mojom::ModelAvailabilityCheckResult::kAvailable;
     }));
     EXPECT_TRUE(fake_broker_->component_state().IsRegistered(component_key));
+
+    // A fresh AIManager without an active subscription also reports available.
+    ai_manager_.reset();
+    ai_manager_ = std::make_unique<AIManager>(main_rfh()->GetBrowserContext(),
+                                              main_rfh());
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult>
+        fresh_future;
+    ai_manager_->CanCreateDecisionModel(MakeBooleanDecisionModelOptions(),
+                                        fresh_future.GetCallback());
+    EXPECT_EQ(fresh_future.Get(),
+              blink::mojom::ModelAvailabilityCheckResult::kAvailable);
   }
+}
+
+TEST_F(AIManagerTest, CreateDecisionModelWithLayaBackend) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
+  for (AIManager::DecisionModelBackend backend :
+       {AIManager::DecisionModelBackend::kLayaEnWint8,
+        AIManager::DecisionModelBackend::kLayaMlWint8}) {
+    base::test::ScopedFeatureList feature_list;
+    EnableDecisionModel(feature_list, backend);
+
+    TestCreateDecisionModelClient client;
+    GetAIManagerRemote()->CreateDecisionModel(client.BindNewPipeAndPassRemote(),
+                                              MakeBooleanDecisionModelOptions(),
+                                              /*monitor=*/mojo::NullRemote());
+    auto created = client.result().Take();
+    ASSERT_TRUE(created.has_value());
+    mojo::Remote<blink::mojom::AIDecisionModel> decision_model(
+        std::move(created).value());
+
+    base::test::TestFuture<
+        base::expected<blink::mojom::AIDecisionModelResultPtr,
+                       blink::mojom::AIDecisionModelDecideErrorPtr>>
+        decided;
+    decision_model->Decide("This is true.", decided.GetCallback());
+    auto result = decided.Take();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result.value()->decisions.size(), 1u);
+    const auto& decision = result.value()->decisions[0];
+    EXPECT_EQ(decision->question_id, "urgent");
+    EXPECT_EQ(decision->top_label, "true");
+    // FakeDecisionModel gives 0.8 to matching option labels ("true") and 0.2
+    // to non-matching options ("false").
+    ASSERT_EQ(decision->probabilities.size(), 2u);
+    EXPECT_FLOAT_EQ(decision->probabilities[0]->probability, 0.8f);
+    EXPECT_FLOAT_EQ(decision->probabilities[1]->probability, 0.2f);
+  }
+}
+
+TEST_F(AIManagerTest, LayaBackendRejectsMoreThanMaxOptions) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
+  base::test::ScopedFeatureList feature_list;
+  EnableDecisionModel(feature_list,
+                      AIManager::DecisionModelBackend::kLayaEnWint8);
+
+  auto make_choice_options = [](size_t num_options) {
+    auto options = blink::mojom::AIDecisionModelCreateOptions::New();
+    auto question = blink::mojom::AIDecisionModelQuestion::New();
+    question->id = "choice";
+    question->prompt = "Pick one";
+    question->type = blink::mojom::AIDecisionModelQuestionType::kChoice;
+    for (size_t i = 0; i < num_options; ++i) {
+      question->options.push_back(blink::mojom::AIDecisionModelOption::New(
+          "opt_" + base::NumberToString(i), std::nullopt));
+    }
+    options->questions.push_back(std::move(question));
+    return options;
+  };
+
+  {
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+    ai_manager_->CanCreateDecisionModel(make_choice_options(16),
+                                        future.GetCallback());
+    EXPECT_EQ(future.Get(),
+              blink::mojom::ModelAvailabilityCheckResult::kDownloadable);
+  }
+  {
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+    ai_manager_->CanCreateDecisionModel(make_choice_options(17),
+                                        future.GetCallback());
+    EXPECT_EQ(future.Get(),
+              blink::mojom::ModelAvailabilityCheckResult::kUnavailableUnknown);
+  }
+  {
+    TestCreateDecisionModelClient client;
+    GetAIManagerRemote()->CreateDecisionModel(client.BindNewPipeAndPassRemote(),
+                                              make_choice_options(17),
+                                              /*monitor=*/mojo::NullRemote());
+    auto created = client.result().Take();
+    ASSERT_FALSE(created.has_value());
+    EXPECT_EQ(created.error(),
+              blink::mojom::AIManagerCreateClientError::kInitialInputTooLarge);
+    ASSERT_TRUE(client.quota_error_info());
+    EXPECT_EQ(client.quota_error_info()->requested, 17u);
+    EXPECT_EQ(client.quota_error_info()->quota, 16u);
+  }
+}
+
+// Serves a Laya model recipe that lacks `MODEL_INTERFACE_DECISION`.
+class AIManagerLayaWithoutDecisionInterfaceTest : public AIManagerTest {
+ protected:
+  bool RequiresOnDeviceExecution() const override { return true; }
+
+  void SetupBroker() override {
+    fake_broker_ = std::make_unique<optimization_guide::FakeManifestBroker>();
+    optimization_guide::ScenarioBuilder(fake_broker_->component_state())
+        .AddBaseModel("laya_en_wint8")
+        .AddUnsafeSolution("laya_en_wint8", "laya_en_wint8")
+        .Finish();
+    fake_broker_->settings().performance_class =
+        on_device_model::mojom::PerformanceClass::kHigh;
+    fake_broker_->Startup();
+  }
+};
+
+TEST_F(AIManagerLayaWithoutDecisionInterfaceTest,
+       CreateFailsAndReportsUnavailable) {
+  base::test::ScopedFeatureList feature_list;
+  EnableDecisionModel(feature_list,
+                      AIManager::DecisionModelBackend::kLayaEnWint8);
+
+  TestCreateDecisionModelClient client;
+  GetAIManagerRemote()->CreateDecisionModel(client.BindNewPipeAndPassRemote(),
+                                            MakeBooleanDecisionModelOptions(),
+                                            /*monitor=*/mojo::NullRemote());
+  auto created = client.result().Take();
+  ASSERT_FALSE(created.has_value());
+  EXPECT_EQ(created.error(),
+            blink::mojom::AIManagerCreateClientError::kUnableToCreateSession);
+  EXPECT_EQ(GetAIManagerContextBoundObjectSetSize(), 0u);
+
+  // The downloaded model is reported as unavailable, not as available.
+  base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+  ai_manager_->CanCreateDecisionModel(MakeBooleanDecisionModelOptions(),
+                                      future.GetCallback());
+  EXPECT_EQ(future.Get(),
+            blink::mojom::ModelAvailabilityCheckResult::kUnavailableUnknown);
+
+  // A fresh AIManager without an active subscription also reports unavailable.
+  ai_manager_.reset();
+  ai_manager_ =
+      std::make_unique<AIManager>(main_rfh()->GetBrowserContext(), main_rfh());
+  base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult>
+      fresh_future;
+  ai_manager_->CanCreateDecisionModel(MakeBooleanDecisionModelOptions(),
+                                      fresh_future.GetCallback());
+  EXPECT_EQ(fresh_future.Get(),
+            blink::mojom::ModelAvailabilityCheckResult::kUnavailableUnknown);
 }
 
 TEST_F(AIManagerTest, CanCreateDecisionModelWithLanguageModelBackend) {
@@ -939,6 +1156,9 @@ TEST_F(AIManagerTest, CanCreateDecisionModelWithLanguageModelBackend) {
 }
 
 TEST_F(AIManagerTest, CreateDecisionModelWithLanguageModelBackend) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   base::test::ScopedFeatureList feature_list;
   EnableDecisionModel(feature_list,
                       AIManager::DecisionModelBackend::kLanguageModel);
@@ -969,6 +1189,9 @@ TEST_F(AIManagerTest, CreateDecisionModelWithLanguageModelBackend) {
 }
 
 TEST_F(AIManagerTest, CreateDecisionModelForwardsQuotaErrorInfo) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   base::test::ScopedFeatureList feature_list;
   EnableDecisionModel(feature_list,
                       AIManager::DecisionModelBackend::kLanguageModel);
@@ -991,6 +1214,9 @@ TEST_F(AIManagerTest, CreateDecisionModelForwardsQuotaErrorInfo) {
 }
 
 TEST_F(AIManagerTest, CreateDecisionModelWithExplicitBackendOption) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   base::test::ScopedFeatureList feature_list;
   // Enable Decisions API and requirements for both backends.
   feature_list.InitWithFeaturesAndParameters(
@@ -1072,6 +1298,9 @@ TEST_F(AIManagerTest, CreateDecisionModelWithExplicitBackendOption) {
 }
 
 TEST_F(AIManagerTest, DecisionModelRejectsDisabledBackendOption) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   for (bool enable_embedding_gemma_v1 : {true, false}) {
     SCOPED_TRACE(enable_embedding_gemma_v1);
     base::test::ScopedFeatureList feature_list;
@@ -1195,6 +1424,9 @@ TEST_F(AIManagerTest, CanCreateLocalStateUserSettingsDisabled) {
 
 TEST_F(AIManagerTest,
        DoesNotLogSettingsDisabledWarningForOtherUnavailabilityReasons) {
+  if (!optimization_guide::features::IsOnDeviceExecutionEnabled()) {
+    GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+  }
   auto* tester = content::RenderFrameHostTester::For(main_rfh());
   const size_t baseline_count = tester->GetConsoleMessages().size();
 

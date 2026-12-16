@@ -78,6 +78,7 @@
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/ui_base_types.h"
 #include "ui/base/user_activity/user_activity_detector.h"
+#include "ui/display/screen.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
@@ -544,7 +545,7 @@ void AmbientController::OnBacklightsForcedOffChanged(bool forced_off) {
 }
 
 void AmbientController::SuspendImminent(
-    power_manager::SuspendImminent::Reason reason) {
+    power_manager::SuspendImminent_Reason reason) {
   // If about to suspend, turn everything off. This covers:
   //   1. Clicking power button.
   //   2. Close lid.

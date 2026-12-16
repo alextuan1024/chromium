@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 
+#include <array>
 #include <string>
 
 #include "base/android/feature_map.h"
@@ -94,7 +95,6 @@
 #include "extensions/common/extension_features.h"
 #include "gpu/config/gpu_finch_features.h"
 #include "media/base/media_switches.h"
-#include "net/base/features.h"
 #include "services/device/public/cpp/device_features.h"
 #include "services/network/public/cpp/features.h"
 #include "third_party/blink/public/common/features.h"
@@ -144,7 +144,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &autofill::features::kAutofillAndroidDesktopSuppressAccessoryOnEmpty,
     &autofill::features::kAutofillAndroidKeyboardAccessoryDynamicPositioning,
     &autofill::features::kAutofillAndroidKeyboardAccessoryHoverPreview,
-    &autofill::features::kAutofillAtMemory,
     &autofill::features::kAutofillCardScanningBugfixes,
     &autofill::features::kAutofillEnableAiBasedAmountExtraction,
     &autofill::features::kAutofillEnableBuyNowPayLater,
@@ -196,6 +195,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &download::features::kShowDownloadScanningState,
     &download::features::kSmartSuggestionForLargeDownloads,
     &feature_engagement::kIPHBookmarkBarVisibilityFeature,
+    &feature_engagement::kIPHNtpFuseboxAnimationFeature,
     &feature_engagement::kIPHTabSwitcherButtonFeature,
     &features::kAAPMBlocksWebGPU,
     &features::kAiOverlayDialog,
@@ -212,14 +212,14 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &features::kFedCmPermissionUiWithContainer,
     &features::kGenericSensorExtraClasses,
     &features::kGlic,
+    &features::kGlicActivityHub,
     &features::kGlicAndroidTablet,
     &features::kGlicBackgroundActuation,
     &features::kGlicBackgroundTriggering,
+    &features::kGlicCameraSetting,
     &features::kGlicNativeFreAndroid,
-    &features::kGlicNoWebview,
-    &features::kGlicShareImage,
-    &features::kGlicVoice,
     &features::kHttpsFirstBalancedMode,
+    &features::kHttpsUpgradesExplicitHttpOptOut,
     &features::kLoadingPredictorLimitPreconnectSocketCount,
     &features::kMigrateManagementPageToWebUIOnMobile,
     &features::kNetworkServiceInProcess,
@@ -230,6 +230,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &features::kSafetyHubLocalPasswordsModule,
     &features::kSafetyHubUnifiedPasswordsModule,
     &features::kSafetyHubWeakAndReusedPasswords,
+    &features::kTabCopyLinks,
     &features::kTaskManagerClank,
     &features::kTaskManagerToolbar,
     &feed::kAndroidOpenIncognitoAsWindow,
@@ -256,6 +257,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kAccountPickerDialog,
     &kActorLiveNotification,
     &kActorNotificationIntentRouting,
+    &kActorNotificationOptInMessage,
     &kActorSilenceNotificationsAfterFirstWorking,
     &kActorStepProgressNotification,
     &kAllocInstanceIdIncreasedDefaultRange,
@@ -278,7 +280,9 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kAndroidDesktopBookmarkLayout,
     &kAndroidDesktopBookmarkPopup,
     &kAndroidDesktopHistoryLayout,
+    &kAndroidDesktopWebUiDownloads,
     &kAndroidDesktopWebUiHistory,
+    &kAndroidDevToolsDocking,
     &kAndroidDeviceSignalsDisclaimer,
     &kAndroidElegantTextHeight,
     &kAndroidFirstRunLaunchBounds,
@@ -292,23 +296,24 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kAndroidOmniboxFocusedNewTabPage,
     &kAndroidOpenIncognitoAsWindowRestrictions,
     &kAndroidPageInfoAsAppMenuItem,
+    &kAndroidPrewarmPluralRules,
     &kAndroidProgressBarCancelOnWindowInvisible,
     &kAndroidProgressBarVisualUpdate,
+    &kAndroidRestoreOnStartupPolicy,
     &kAndroidSaveCardNonBlockingDialog,
     &kAndroidSetGoogleAccountInHelp,
     &kAndroidSettingsUrl,
-    &kAndroidStartupImprovements,
     &kAndroidTabDeclutterArchiveOnDesktop,
     &kAndroidTabDeclutterDedupeTabIdsKillSwitch,
     &kAndroidTabPersistentStoreActiveTabPrefs,
     &kAndroidTabSkipSaveTabsKillswitch,
     &kAndroidTabUiRefactor,
     &kAndroidTabstripStartupCaptureBugFix,
-    &kAndroidThemeModule,
     &kAndroidThemeResourceProvider,
     &kAndroidToolbarCaptureOnDesktop,
     &kAndroidToolbarScrollAblation,
     &kAndroidVerticalTabs,
+    &kAndroidWebUiTabGroupsPane,
     &kAndroidXRUsesSurfaceControl,
     &kAndroidXrImmersivePlayer,
     &kAndroidZoomImmersive,
@@ -336,11 +341,11 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kBookmarkPaneAndroid,
     &kBookmarkWidgetV2,
     &kBookmarksBarContextMenu,
+    &kBookmarksBarCutCopyPaste,
     &kBookmarksBarNTP,
     &kBottomControlsJankImprovement,
     &kBottomSheetAsBrowserControls,
     &kBottomSheetOnDesktopWindowing,
-    &kBrowserControlsDebugging,
     &kBrowserControlsEarlyResize,
     &kBrowserControlsHidingToken,
     &kBrowserControlsLockoutDuration,
@@ -373,6 +378,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kCCTResetTimeoutSkipConfigurationChanges,
     &kCCTResizableForThirdParties,
     &kCCTTabModalDialog,
+    &kCCTVerifySessionCallerUid,
     &kCacheIsGoogleSigned,
     &kCacheIsMultiInstanceApi31Enabled,
     &kCctTabResumption,
@@ -380,15 +386,14 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kChromeNativeUrlOverriding,
     &kChromeSurveyNextAndroid,
     &kClampAutomotiveScaling,
+    &kClankBubbles,
     &kClankGlicContextMenu,
     &kClankOmniboxMinimization,
     &kClankStartupLatencyInjection,
     &kClankStartupTabOptimizations,
-    &kClankWhatsNew,
     &kClearIntentWhenRecreated,
     &kCommandLineOnNonRooted,
     &kCompositorViewRemeasureFix,
-    &kCompositorViewShrinkWhenKeyboardHidden,
     &kContextualPanelCloseButton,
     &kContextualSearchDisableOnlineDetection,
     &kContextualSearchSuppressShortView,
@@ -396,29 +401,32 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kCopyLinkToHighlight,
     &kCrossDeviceTabPaneAndroid,
     &kCrossDeviceTaskHandoff,
+    &kCrossDeviceTaskHandoffPropagateFormFields,
     &kCrossWindowTabGroupOperations,
     &kDebugToolbarPositioning,
-    &kDefaultBrowserPromoEntryPoint,
-    &kDefaultBrowserPromoFre,
+    &kDedupeMediaRouterSessionRegistration,
     &kDeferArchivedTabModelCreation,
     &kDeferDetachedNativePageFreeze,
     &kDeferNavigationStateChanged,
+    &kDensityChangeRecreationRaceFix,
     &kDesktopAndroidLinkCapturing,
     &kDesktopAndroidTWADeleteBrowserData,
     &kDesktopAndroidTWADisclosures,
     &kDesktopAndroidTWADisclosuresHelpLink,
     &kDesktopAndroidWebAppHeaderAppName,
+    &kDestroyOrphanedReparentingTabs,
     &kDisableGridTabSwitcher,
     &kDisablePartnerHomepageAndroid,
     &kDisableScrollbarOfFadingEdgeScrollView,
     &kDownloadToolbarButtonForDesktop,
     &kEdgeToEdgeAutomotive,
     &kEdgeToEdgeBottomChin,
-    &kEdgeToEdgeEverywhere,
+    &kEdgeToEdgeEverywhereFullRollout,
     &kEdgeToEdgeExtraLogs,
     &kEdgeToEdgeMonitorConfigurations,
     &kEdgeToEdgeTablet,
     &kEdgeToEdgeTopInset,
+    &kEdgeToEdgeTopPageColorSampling,
     &kEdgeToEdgeUseBackupNavbarInsets,
     &kEnableAndroidSidePanel,
     &kEnableAndroidSidePanelDevFeature,
@@ -433,6 +441,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kExcludeChromeInIncognitoShareSheet,
     &kFREStringChanges,
     &kFixToolbarHairlineRegression,
+    &kFloatingPillLayer,
     &kFlyoutInBookmarksBar,
     &kForceTranslucentNotificationTrampoline,
     &kFullscreenInsetsApiMigration,
@@ -443,6 +452,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kHighPrioritySiteNotifications,
     &kHistoryPaneAndroid,
     &kHomeButtonRemoval,
+    &kIgnoreNewIntentsDuringStartup,
     &kInAppUpdateFlow,
     &kInAppWindowManagerDeprecation,
     &kIncognitoAsWindowFullScreen,
@@ -459,6 +469,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kLongScreenshotsNoMemoryCheck,
     &kLongScreenshotsNumViewports,
     &kMayLaunchUrlUsesSeparateStoragePartition,
+    &kMediaCaptureDeferBringTabToFront,
     &kMediaCaptureNotificationRefreshMediaTypes,
     &kMostVisitedTilesReselect,
     &kMoveToFrontInLaunchIntentDispatcher,
@@ -469,11 +480,11 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kNotificationTrampolineNoNewTask,
     &kNtpAurora,
     &kNtpAuroraV2,
-    &kNtpVision,
+    &kOffloadStartupSettingsObservers,
     &kOmahaMinSdkVersionAndroid,
+    &kOmniboxFuseboxUserEdTabPickerHeader,
     &kOnDemandBackgroundTabContextCaptureOptimization,
     &kOnStartupSettingsUiDesktop,
-    &kOnStartupWindowPolicy,
     &kOneStepAimAccess,
     &kOpenDownloadInPreferredApp,
     &kPageAnnotationsService,
@@ -485,16 +496,17 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kPersistAcrossRebootsDebugLogs,
     &kPictureInPictureMovesToolbarAndroid,
     &kPreconnectOnTabCreation,
-    &kPriceChangeModule,
     &kPrintFallbackToPrimaryMainFrame,
     &kPrintSelectionMenu,
     &kProtectRecentlyVisibleTab,
-    &kPwaRestoreUi,
-    &kPwaRestoreUiAtStartup,
     &kQueuedCompositorWebContentsUpdates,
     &kReadAloudAudioOverviews,
     &kReadAloudIPHMenuButtonHighlightCCT,
     &kReaderModeCpaReentry,
+    &kReaderModeCpaSnoozePolicy,
+    &kReaderModeDelayBottomSheetPeek,
+    &kReaderModeToggleLinks,
+    &kRecoverFromUncreatableNativePage,
     &kReengagementNotification,
     &kRemoveExtraHeadersOnCrossOriginRedirect,
     &kRestoreTabGroupsOnFre,
@@ -507,6 +519,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kSettingsInTabUrlNav,
     &kSettingsSearchCollapsibleSearchBox,
     &kShareCustomActionsInCCT,
+    &kShowBottomChinOnSmallTablets,
     &kShowTabListAnimations,
     &kSidePanelTopHairlineRefactorAndroid,
     &kSkipDetachedTabResizeOnSizeChanged,
@@ -515,7 +528,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kSubmenusInAppMenu,
     &kSubmenusInAppMenuLff,
     &kSuppressAccessibilityOnDeferredContentView,
-    &kSyncRestoreOnStartupPref,
     &kTabBottomSheet,
     &kTabBottomSheetEdgeToEdge,
     &kTabBottomSheetFullHeight,
@@ -529,7 +541,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kTabSharingToolbarAndroid,
     &kTabStateAttributesMarkDirtyEagerly,
     &kTabStorageSqlitePrototype,
-    &kTabStripHeightTransitionGlitchFix,
     &kTabStripLayoutTransitionDebounceFix,
     &kTabStripLinkDragDrop,
     &kTabStripStopSpinnerOnLoadStop,
@@ -550,7 +561,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kToolbarPhoneAnimationRefactor,
     &kToolbarProgressBarRefactor,
     &kToolbarSnapshotRefactor,
-    &kToolbarTabletResizeRefactor,
     &kTopToolbarSceneLayerSkipUpdateOnProgress,
     &kTouchToSearchCallout,
     &kTrimMemoryBackgroundIsSevere,
@@ -578,7 +588,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &kWebAppNavigationBarThemeColor,
     &kWebAppShortEdgesCutoutMode,
     &kWebOtpCrossDeviceSimpleString,
-    &kWebUiAndroidTheming,
     &kXplatSyncedSetupThemes,
     &language::kCctAutoTranslate,
     &language::kDetailedLanguageSettings,
@@ -591,7 +600,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &media::kContextMenuPictureInPictureAndroid,
     &media::kContextMenuSaveVideoFrameAs,
     &media::kFullscreenVideoPictureInPicture,
-    &net::features::kVerifyQWACs,
     &network::features::kLocalNetworkAccessChecks,
     &notifications::features::kUseChimeAndroidSdk,
     &ntp_features::kNtpCustomizeWebUiAndroid,
@@ -600,6 +608,9 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &password_manager::features::kActorLoginPermissionsUi,
     &password_manager::features::kBiometricTouchToFill,
     &password_manager::features::kDeviceReauthRefactor,
+    &password_manager::features::kPasswordSaveInContextErrorResolution,
+    &password_manager::features::kPasswordStoreAndroidBackendPagedReads,
+    &password_manager::features::kTouchToFillPasswordInputProtection,
     &payments::facilitated::kEnablePixAccountLinkingNative,
     &permissions::features::kAndroidWindowManagementWebApi,
     &permissions::features::kPermissionDedicatedCpssSettingAndroid,
@@ -608,7 +619,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &safe_browsing::kAutoRevokeSuspiciousNotification,
     &safe_browsing::kExtendedReportingRemovePrefDependency,
     &safe_browsing::kHashPrefixRealTimeLookups,
-    &safe_browsing::kMaliciousApkDownloadCheck,
     &safe_browsing::kReportNotificationContentDetectionData,
     &safe_browsing::kShowWarningsForSuspiciousNotifications,
     &safety_check::features::kSafetyHub,
@@ -629,6 +639,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &sensitive_content::features::kSensitiveContent,
     &sensitive_content::features::kSensitiveContentWhileSwitchingTabs,
     &site_isolation::features::kSiteIsolationEnableMemoryThresholdAndroid,
+    &switches::kChoiceEngineDseActuation,
     &switches::kChoiceEngineStatusReporting,
     &switches::kChromeSearchOnlyClayScope,
     &switches::kClankDefaultSearchApi,
@@ -637,6 +648,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &sync_preferences::features::kCrossDevicePrefTrackerExtraLogs,
     &sync_sessions::kOptimizeAssociateWindowsAndroid,
     &syncer::kNewTabPageCustomizationThemeSync,
+    &syncer::kSyncCrossDevice14DayExpiry,
     &syncer::kSyncTrustedVaultErrorMessageDuration,
     &tab_groups::kUpdateTabGroupColors,
     &tab_groups::kUseAlternateHistorySyncIllustration,
@@ -661,18 +673,33 @@ const base::Feature* const kFeaturesExposedToJava[] = {
 // Alphabetical:
 const base::FeatureParam<bool>* const kBooleanParamsExposedToJava[] = {
 // go/keep-sorted start
-    &kAndroidThemeModuleForceDependencies,
+    &features::kGlicNativeFreAndroidUseTrainEnterpriseCopy,
+    &kAndroidDeviceSignalsDisclaimerClearConsent,
     &kAndroidThemeResourceProviderForceLight,
+    &kFREStringChangesPersonalized,
+    &kFREStringChangesSafety,
+    &kFREStringChangesSeamlessness,
     &kNtpAuroraChangeButtonColor,
+    &kXplatSyncedSetupThemesObservationOnly,
 // go/keep-sorted end
 };
 
 // Alphabetical:
 const base::FeatureParam<int>* const kIntParamsExposedToJava[] = {
 // go/keep-sorted start
+    &features::kGlicNativeFreAndroidSkeletonTimeoutMs,
     &kNtpAuroraPaddingStyle,
     &kNtpAuroraV2ActionChips,
     &kNtpAuroraV2LayoutType,
+// go/keep-sorted end
+};
+
+const std::array<const base::FeatureParam<double>*, 0> kDoubleParamsExposedToJava = {};
+
+// Alphabetical:
+const base::FeatureParam<std::string>* const kStringParamsExposedToJava[] = {
+// go/keep-sorted start
+    &kUsePLinkInHelpHomepageContexts,
 // go/keep-sorted end
 };
 
@@ -680,7 +707,8 @@ const base::FeatureParam<int>* const kIntParamsExposedToJava[] = {
 base::android::FeatureMap* GetFeatureMap() {
   static base::NoDestructor<base::android::FeatureMap> kFeatureMap(
       kFeaturesExposedToJava, kBooleanParamsExposedToJava,
-      kIntParamsExposedToJava);
+      kIntParamsExposedToJava, kDoubleParamsExposedToJava,
+      kStringParamsExposedToJava);
   return kFeatureMap.get();
 }
 
@@ -697,10 +725,11 @@ BASE_FEATURE(kAccountForSuppressedKeyboardInsets, base::FEATURE_ENABLED_BY_DEFAU
 BASE_FEATURE(kAccountPickerDialog, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kActorLiveNotification, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kActorNotificationIntentRouting, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kActorNotificationOptInMessage, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kActorSilenceNotificationsAfterFirstWorking, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kActorStepProgressNotification, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAllocInstanceIdIncreasedDefaultRange, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kAllowMultipleMediaNotifications, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAllowMultipleMediaNotifications, base::FEATURE_ENABLED_BY_DEFAULT);
 // Don't clean up this flag yet, BCIV is launched, so this needs to be enabled by
 // default, but some render tests need to disable this so that the hairline isn't
 // included in the screenshot. See crbug.com/394842006 for more details.
@@ -726,7 +755,10 @@ BASE_FEATURE(kAndroidDesktopBookmarkDialog, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidDesktopBookmarkLayout, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidDesktopBookmarkPopup, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidDesktopHistoryLayout, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAndroidDesktopWebUiDownloads, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidDesktopWebUiHistory, base::FEATURE_DISABLED_BY_DEFAULT);
+// Enables docking DevTools inside normal tabbed Chrome windows on Android.
+BASE_FEATURE(kAndroidDevToolsDocking, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enables additional text shown during profile creation for managed users,
 // informing them about device signal collection for security purposes.
 BASE_FEATURE(kAndroidDeviceSignalsDisclaimer, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -744,12 +776,15 @@ BASE_FEATURE(kAndroidNewTabButtonTabstripWebUI, base::FEATURE_DISABLED_BY_DEFAUL
 BASE_FEATURE(kAndroidOmniboxFocusedNewTabPage, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidOpenIncognitoAsWindowRestrictions, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidPageInfoAsAppMenuItem, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kAndroidPrewarmPluralRules, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidProgressBarCancelOnWindowInvisible, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidProgressBarVisualUpdate, base::FEATURE_DISABLED_BY_DEFAULT);
+// Enables enforcing RestoreOnStartup and RestoreOnStartupURLs enterprise
+// policies across all Android form factors.
+BASE_FEATURE(kAndroidRestoreOnStartupPolicy, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidSaveCardNonBlockingDialog, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidSetGoogleAccountInHelp, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidSettingsUrl, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kAndroidStartupImprovements, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidSwapPressureTabDiscard, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidTabDeclutterArchiveOnDesktop, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidTabDeclutterDedupeTabIdsKillSwitch, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -757,11 +792,11 @@ BASE_FEATURE(kAndroidTabPersistentStoreActiveTabPrefs, base::FEATURE_DISABLED_BY
 BASE_FEATURE(kAndroidTabSkipSaveTabsKillswitch,"AndroidTabSkipSaveTabsTaskKillswitch", base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidTabUiRefactor, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidTabstripStartupCaptureBugFix, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kAndroidThemeModule, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidThemeResourceProvider, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidToolbarCaptureOnDesktop, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidToolbarScrollAblation, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidVerticalTabs, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAndroidWebUiTabGroupsPane, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidXRUsesSurfaceControl, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidXrImmersivePlayer, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidZoomImmersive, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -791,11 +826,11 @@ BASE_FEATURE(kBookmarkPaneAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 // RemoteViews.RemoteCollectionItems instead of RemoteViewsService.
 BASE_FEATURE(kBookmarkWidgetV2, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kBookmarksBarContextMenu, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kBookmarksBarCutCopyPaste, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kBookmarksBarNTP, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kBottomControlsJankImprovement, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kBottomSheetAsBrowserControls, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kBottomSheetOnDesktopWindowing, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kBrowserControlsDebugging, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kBrowserControlsEarlyResize, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kBrowserControlsHidingToken, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kBrowserControlsLockoutDuration, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -828,6 +863,7 @@ BASE_FEATURE(kCCTResetTimeoutAllowed, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kCCTResetTimeoutSkipConfigurationChanges, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kCCTResizableForThirdParties, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kCCTTabModalDialog, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kCCTVerifySessionCallerUid, base::FEATURE_ENABLED_BY_DEFAULT);
 // Used in downstream code.
 BASE_FEATURE(kCacheIsGoogleSigned, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kCacheIsMultiInstanceApi31Enabled, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -836,15 +872,14 @@ BASE_FEATURE(kChangeUnfocusedPriority, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kChromeNativeUrlOverriding, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kChromeSurveyNextAndroid, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kClampAutomotiveScaling, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kClankBubbles, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kClankGlicContextMenu, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kClankOmniboxMinimization, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kClankStartupLatencyInjection, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kClankStartupTabOptimizations, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kClankWhatsNew, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kClearIntentWhenRecreated, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kCommandLineOnNonRooted, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kCompositorViewRemeasureFix, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kCompositorViewShrinkWhenKeyboardHidden, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kContextualPanelCloseButton, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kContextualSearchDisableOnlineDetection, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kContextualSearchSuppressShortView, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -852,36 +887,41 @@ BASE_FEATURE(kControlsInBrowserToolbarSwipeMock, base::FEATURE_DISABLED_BY_DEFAU
 BASE_FEATURE(kCopyLinkToHighlight, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kCrossDeviceTabPaneAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kCrossDeviceTaskHandoff, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kCrossDeviceTaskHandoffPropagateFormFields, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kCrossWindowTabGroupOperations, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDebugToolbarPositioning, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kDefaultBrowserPromoEntryPoint, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kDefaultBrowserPromoFre, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kDedupeMediaRouterSessionRegistration, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDeferArchivedTabModelCreation, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kDeferDetachedNativePageFreeze, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDeferNavigationStateChanged, base::FEATURE_ENABLED_BY_DEFAULT);
+// Killswitch for recreating the activity after a configuration change (e.g.
+// a density change) that arrived before native initialization.
+BASE_FEATURE(kDensityChangeRecreationRaceFix, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidBackgroundTabLoading, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidLinkCapturing, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidTWADeleteBrowserData, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidTWADisclosures, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidTWADisclosuresHelpLink, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDesktopAndroidWebAppHeaderAppName, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kDestroyOrphanedReparentingTabs, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDisableGridTabSwitcher, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kDisablePartnerHomepageAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kDisablePartnerHomepageAndroid, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDisableScrollbarOfFadingEdgeScrollView, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDiscardPageWithCrashedSubframePolicy, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDownloadToolbarButtonForDesktop, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeAutomotive, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeBottomChin, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kEdgeToEdgeEverywhere, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kEdgeToEdgeEverywhereFullRollout, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeExtraLogs, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeMonitorConfigurations, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeTablet, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeTopInset, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kEdgeToEdgeTopPageColorSampling, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEdgeToEdgeUseBackupNavbarInsets, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableAndroidSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableAndroidSidePanelDevFeature, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableAndroidSidePanelLogs, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kEnableAndroidSidePanelManualResizing, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kEnableAndroidSidePanelManualResizing, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableAndroidSplitView, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableBrowserWindowInterfaceForCustomTabActivity, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEnableSwipeToSwitchPane, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -891,6 +931,7 @@ BASE_FEATURE(kEnforceIncognitoIsolation, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kExcludeChromeInIncognitoShareSheet, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kFREStringChanges, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kFixToolbarHairlineRegression, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kFloatingPillLayer, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kFlyoutInBookmarksBar, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kForceTranslucentNotificationTrampoline, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kFullscreenInsetsApiMigration, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -901,6 +942,7 @@ BASE_FEATURE(kGmsCoreBindServiceOptimization, base::FEATURE_DISABLED_BY_DEFAULT)
 BASE_FEATURE(kHighPrioritySiteNotifications, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kHistoryPaneAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kHomeButtonRemoval, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kHungRendererDialogAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kInAppUpdateFlow, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kInAppWindowManagerDeprecation, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIncognitoAsWindowFullScreen, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -920,6 +962,7 @@ BASE_FEATURE(kLongScreenshotsNumViewports, base::FEATURE_DISABLED_BY_DEFAULT);
 // storage partition. This may reduce performance. This should not be enabled by
 // default.
 BASE_FEATURE(kMayLaunchUrlUsesSeparateStoragePartition, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kMediaCaptureDeferBringTabToFront, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kMediaCaptureNotificationRefreshMediaTypes, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kMostVisitedTilesReselect, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kMoveToFrontInLaunchIntentDispatcher, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -928,14 +971,14 @@ BASE_FEATURE(kNewTabPageCustomizationThemeDebug, base::FEATURE_DISABLED_BY_DEFAU
 BASE_FEATURE(kNotificationPermissionVariant, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kNotificationTrampoline, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kNotificationTrampolineNoNewTask, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kNtpAurora, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kNtpAurora, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kNtpAuroraV2, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kNtpVision, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kOctoberTestUXR, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kOffloadStartupSettingsObservers, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kOmahaMinSdkVersionAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kOnDemandBackgroundTabContextCaptureOptimization, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kOmniboxFuseboxUserEdTabPickerHeader, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kOnDemandBackgroundTabContextCaptureOptimization, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kOnStartupSettingsUiDesktop, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kOnStartupWindowPolicy, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kOneStepAimAccess, base::FEATURE_DISABLED_BY_DEFAULT);
 // TODO(crbug.com/521890621): Enable on all form factors once the non-desktop
 // rollout is complete.
@@ -949,19 +992,22 @@ BASE_FEATURE(kPersistAcrossReboots, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kPersistAcrossRebootsDebugLogs, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kPictureInPictureMovesToolbarAndroid, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kPreconnectOnTabCreation, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kPriceChangeModule, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kPrintFallbackToPrimaryMainFrame, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kPrintSelectionMenu, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kProtectRecentlyVisibleTab, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kPwaRestoreUi, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kPwaRestoreUiAtStartup, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kQueuedCompositorWebContentsUpdates, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kReadAloudAudioOverviews, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kReadAloudIPHMenuButtonHighlightCCT, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kReadAloudServerExperiments, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kReaderModeBlurTransitionAnimation, base::FEATURE_DISABLED_BY_DEFAULT);
 // Kill switch for letting permanently suppressed users see the Reading Mode CPA
 // again. Remove once it has shipped. See crbug.com/585792505.
 BASE_FEATURE(kReaderModeCpaReentry, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kReaderModeCpaSnoozePolicy, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kReaderModeDelayBottomSheetPeek, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kReaderModeToggleLinks, base::FEATURE_DISABLED_BY_DEFAULT);
+// Kill switch for recovering from wedged NativePages during tab unfreezing.
+BASE_FEATURE(kRecoverFromUncreatableNativePage, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kReengagementNotification, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kRemoveExtraHeadersOnCrossOriginRedirect, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kRestoreTabGroupsOnFre, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -975,6 +1021,7 @@ BASE_FEATURE(kSettingsInTabDesktop, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kSettingsInTabUrlNav, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kSettingsSearchCollapsibleSearchBox, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kShareCustomActionsInCCT, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kShowBottomChinOnSmallTablets, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kShowTabListAnimations, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSidePanelTopHairlineRefactorAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSkipDetachedTabResizeOnSizeChanged, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -983,7 +1030,6 @@ BASE_FEATURE(kStartSurfaceReturnTime, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kSubmenusInAppMenu, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSubmenusInAppMenuLff, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSuppressAccessibilityOnDeferredContentView, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kSyncRestoreOnStartupPref, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTabBottomSheet, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTabBottomSheetEdgeToEdge, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTabBottomSheetFullHeight, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -997,7 +1043,6 @@ BASE_FEATURE(kTabSearchForDesktop, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTabSharingToolbarAndroid, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTabStateAttributesMarkDirtyEagerly, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTabStorageSqlitePrototype, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kTabStripHeightTransitionGlitchFix, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTabStripLayoutTransitionDebounceFix, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTabStripLinkDragDrop, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTabStripStopSpinnerOnLoadStop, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1018,7 +1063,6 @@ BASE_FEATURE(kToolbarCaptureFixForSPAs, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kToolbarPhoneAnimationRefactor, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kToolbarProgressBarRefactor, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kToolbarSnapshotRefactor, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kToolbarTabletResizeRefactor, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kTopToolbarSceneLayerSkipUpdateOnProgress, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTouchToSearchCallout, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kTrimMemoryBackgroundIsSevere, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1044,7 +1088,7 @@ BASE_FEATURE(kUserEducationFramework, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kUserEducationInterruptiveCooldownGroup, base::FEATURE_DISABLED_BY_DEFAULT);
 // Verify sign-in state on startup.
 BASE_FEATURE(kVerifyStartupSigninState, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kVirtualKeyboardLiveHeightOnceSettled, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kVirtualKeyboardLiveHeightOnceSettled, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kVirtualKeyboardResizesContentTransientOvershootFix, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kVirtualKeyboardTransientInnerHeightFix, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kWebAppNavigationBarThemeColor, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1052,9 +1096,9 @@ BASE_FEATURE(kWebAppShortEdgesCutoutMode, base::FEATURE_DISABLED_BY_DEFAULT);
 // Shows only the remote device name on the Android notification instead of
 // a descriptive text.
 BASE_FEATURE(kWebOtpCrossDeviceSimpleString, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kWebUiAndroidTheming, BUILDFLAG(IS_DESKTOP_ANDROID) ? base::FEATURE_ENABLED_BY_DEFAULT : base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kXplatSyncedSetupThemes, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_RUNTIME_MUTABLE_FEATURE(kAvoidTaskTrampolines, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_RUNTIME_MUTABLE_FEATURE(kIgnoreNewIntentsDuringStartup, base::FEATURE_ENABLED_BY_DEFAULT);
 // go/keep-sorted end
 // BASE_FEATURE_END
 
@@ -1062,9 +1106,9 @@ BASE_RUNTIME_MUTABLE_FEATURE(kAvoidTaskTrampolines, base::FEATURE_ENABLED_BY_DEF
 // Alphabetical:
 // go/keep-sorted start sticky_comments=yes
 BASE_FEATURE_PARAM(bool,
-                   kAndroidThemeModuleForceDependencies,
-                   &kAndroidThemeModule,
-                   "force_theme_module_dependencies",
+                   kAndroidDeviceSignalsDisclaimerClearConsent,
+                   &kAndroidDeviceSignalsDisclaimer,
+                   "clear_device_signals_permission_on_startup",
                    false);
 BASE_FEATURE_PARAM(bool,
                    kAndroidThemeResourceProviderForceLight,
@@ -1072,15 +1116,35 @@ BASE_FEATURE_PARAM(bool,
                    "force_light_theme",
                    false);
 BASE_FEATURE_PARAM(bool,
+                   kFREStringChangesPersonalized,
+                   &kFREStringChanges,
+                   "personalized",
+                   false);
+BASE_FEATURE_PARAM(bool,
+                   kFREStringChangesSafety,
+                   &kFREStringChanges,
+                   "safety",
+                   false);
+BASE_FEATURE_PARAM(bool,
+                   kFREStringChangesSeamlessness,
+                   &kFREStringChanges,
+                   "seamlessness",
+                   false);
+BASE_FEATURE_PARAM(bool,
                    kNtpAuroraChangeButtonColor,
                    &kNtpAurora,
                    "change_button_color",
+                   true);
+BASE_FEATURE_PARAM(bool,
+                   kXplatSyncedSetupThemesObservationOnly,
+                   &kXplatSyncedSetupThemes,
+                   "observation_only",
                    false);
 BASE_FEATURE_PARAM(int,
                    kNtpAuroraPaddingStyle,
                    &kNtpAurora,
                    "padding_style",
-                   0);
+                   1);
 BASE_FEATURE_PARAM(int,
                    kNtpAuroraV2ActionChips,
                    &kNtpAuroraV2,
@@ -1091,6 +1155,11 @@ BASE_FEATURE_PARAM(int,
                    &kNtpAuroraV2,
                    "layout_type",
                    0);
+BASE_FEATURE_PARAM(std::string,
+                   kUsePLinkInHelpHomepageContexts,
+                   &kUsePLinkInHelp,
+                   "extra_homepage_help_contexts",
+                   "");
 // go/keep-sorted end
 
 // clang-format on

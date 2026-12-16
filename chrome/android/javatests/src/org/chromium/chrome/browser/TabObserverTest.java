@@ -8,7 +8,6 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import androidx.test.filters.SmallTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.After;
 import org.junit.Before;
@@ -28,12 +27,10 @@ import org.chromium.chrome.browser.layouts.LayoutTestUtils;
 import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
-import org.chromium.chrome.browser.tasks.tab_management.TabUiTestHelper;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.util.ChromeTabUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.ui.base.DeviceFormFactor;
 
@@ -100,7 +97,7 @@ public class TabObserverTest {
         int interactableCallCount = interactabilityHelper.getCallCount();
 
         // Enter tab switcher mode and make sure the event is triggered.
-        TabUiTestHelper.enterTabSwitcher(mActivity);
+        mPage.openRegularTabSwitcher();
 
         interactabilityHelper.waitForCallback(interactableCallCount);
         interactableCallCount = interactabilityHelper.getCallCount();
@@ -133,12 +130,8 @@ public class TabObserverTest {
     @Test
     @SmallTest
     public void testTabDetach_observerUnregistered() throws TimeoutException {
-        final Tab tempTab =
-                ChromeTabUtils.fullyLoadUrlInNewTab(
-                        InstrumentationRegistry.getInstrumentation(),
-                        mActivity,
-                        "about:blank",
-                        false);
+        mPage = mPage.openWebPageInNewTab("about:blank");
+        final Tab tempTab = mPage.getTab();
 
         final TestTabObserver tempObserver = new TestTabObserver();
 

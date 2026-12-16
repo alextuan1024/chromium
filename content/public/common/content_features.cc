@@ -47,6 +47,13 @@ BASE_FEATURE(kAndroidFallbackToNextSlot, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidForceTextInputStateUpdateUponFocus,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+// Posts showIme() on window focus gain when a hardware keyboard is attached to
+// restore InsetsController IME visibility (for Gboard accessory UI such as
+// Quick Insert / dictation), while preserving editable state across window
+// focus loss.
+BASE_FEATURE(kAndroidForceTextInputStateUpdateUponWindowFocus,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 // Enables IMEs to insert media content such as images, gifs and stickers.
 BASE_FEATURE(kAndroidMediaInsertion, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -79,60 +86,13 @@ BASE_FEATURE(kAndroidRemoveSetLocalFocusWorkaroundOnBaklava,
 // text.
 BASE_FEATURE(kAndroidReplayDelKeyEvent, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Warm up a spare renderer after each navigation on Android.
-BASE_FEATURE(kAndroidWarmUpSpareRendererWithTimeout,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Create the spare renderer in DidStopLoading rather than in
-// SpareRenderProcessHostManager::PrepareForFutureRequests.
-const base::FeatureParam<std::string> kAndroidSpareRendererCreationTiming{
-    &kAndroidWarmUpSpareRendererWithTimeout, "spare_renderer_creation_timing",
-    kAndroidSpareRendererCreationAfterLoading};
-
-// Whether to add a navigation throttle on Android to wait for the
-// priority of the spare renderer to be graduated before starting
-// the network request.
-const base::FeatureParam<bool> kAndroidSpareRendererAddNavigationThrottle{
-    &kAndroidWarmUpSpareRendererWithTimeout, "add_navigation_throttle", false};
-
-// The delay for creating the Android spare renderer in
-// SpareRenderProcessHostManager::PrepareForFutureRequests.
-// The parameter will not be effective if
-// `spare_renderer_creation_after_stop_loading` is enabled.
-// Since the function is called during loading, a delay is introduced to avoid
-// interfering with critical loading procedures.
-const base::FeatureParam<int> kAndroidSpareRendererCreationDelayMs{
-    &kAndroidWarmUpSpareRendererWithTimeout, "spare_renderer_creation_delay_ms",
-    2000};
-
-// The timeout for the created spare renderer after each navigation on Android.
-// The created renderer will be destroyed after the timeout.
-// A negative value indicates that no timeout will be set for the spare
-// renderer.
-const base::FeatureParam<int> kAndroidSpareRendererTimeoutSeconds{
-    &kAndroidWarmUpSpareRendererWithTimeout, "spare_renderer_timeout_seconds",
-    60};
-
-// The lower memory limit to create a spare renderer after each navigation on
-// Android.
-const base::FeatureParam<int> kAndroidSpareRendererMemoryThreshold{
-    &kAndroidWarmUpSpareRendererWithTimeout, "spare_renderer_memory_threshold",
-    1077};
-
-// Kill the spare renderer when the browser goes to the background to free
-// resources.
-const base::FeatureParam<bool> kAndroidSpareRendererKillWhenBackgrounded{
-    &kAndroidWarmUpSpareRendererWithTimeout, "kill_when_backgrounded", false};
-
-// Only allow the navigation related allocation to use the spare renderer.
-const base::FeatureParam<bool> kAndroidSpareRendererOnlyForNavigation{
-    &kAndroidWarmUpSpareRendererWithTimeout, "only_for_navigation", false};
-
-// Only allow the navigation related allocation to use the spare renderer.
-const base::FeatureParam<bool>
-    kAndroidSpareRendererOnlyWarmupAfterWebPageLoaded{
-        &kAndroidWarmUpSpareRendererWithTimeout,
-        "only_warmup_after_web_page_loaded", false};
+#if BUILDFLAG(IS_ANDROID)
+// Forwards live speech recognition audio RMS levels from Android's
+// SpeechRecognitionImpl to SpeechRecognitionEventListener::OnAudioLevelsChange
+// (e.g., for embedder audio-level visualizers). Kill switch for b/581955136.
+BASE_FEATURE(kAndroidSpeechRecognitionAudioLevels,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 // Whether to allow attaching an inner WebContents not owned by the outer
 // WebContents. This is for prototyping purposes and should not be enabled in
@@ -191,11 +151,11 @@ BASE_FEATURE(kBackForwardCacheMemoryControls,
 #endif
 );
 
-// WHen this flag is enabled, the cookies modification without cookie value
+// When this flag is enabled, the cookies modification without cookie value
 // change will not cause eviction of the back/forward cache entries with
 // Cache-control: no-store header.
 BASE_FEATURE(kBackForwardCacheCCNSIgnoreUnchangedCookies,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // If enabled, skips over ad-related entries that were silently inserted into
 // session history when navigating via back/forward buttons. This extends the
@@ -246,8 +206,15 @@ BASE_FEATURE(kCaseInsensitiveMhtmlMustDownload,
 // This includes managing global state but not per-process ProcessState (which
 // is handled by the ChildProcessSecurityPolicyRustProcessState feature). See
 // https://crbug.com/482216433.
+// TODO(crbug.com/482216433): Enable by default on Android once it finishes
+// field trials there.
 BASE_FEATURE(kChildProcessSecurityPolicyRust,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_ANDROID)
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 // Controls whether the Rust implementation of ChildProcessSecurityPolicy
 // manages per-process ProcessState. Only takes effect if
@@ -265,32 +232,6 @@ BASE_FEATURE(kClearCrossSiteCrossBrowsingContextGroupWindowName,
 // the critical path of startup.
 BASE_FEATURE(kDeferSessionStorageScavengingOnStartup,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Enables deferring the creation of the speculative RFH when the navigation
-// starts. The creation of a speculative RFH consumes about 2ms and is blocking
-// the network request. With this feature the creation will be deferred until
-// the browser initializes the network request. The speculative RFH will be
-// created while the network service is sending the request in parallel.
-BASE_FEATURE(kDeferSpeculativeRFHCreation, base::FEATURE_DISABLED_BY_DEFAULT);
-// When enabled, the browser will create the render process if necessary even
-// if the speculative render frame host creation is deferred by feature
-// DeferSpeculativeRFHCreation.
-const base::FeatureParam<bool> kWarmupSpareProcessCreationWhenDeferRFH{
-    &kDeferSpeculativeRFHCreation, "warmup_spare_process", false};
-// When enabled, the browser will not try to create a speculative RFH after
-// loading starts for BFCache restore and prerender activation. The
-// `OnResponseStarted` function will be called immediately and the RFH will be
-// created there.
-const base::FeatureParam<bool> kCreateSpeculativeRFHFilterRestore{
-    &kDeferSpeculativeRFHCreation, "create_speculative_rfh_filter_restore",
-    false};
-// When enabled, the creation of the speculative RFH will be delayed for
-// a short time after the loading starts. The loading start functions are
-// critical for performance. We try not to interfere with it.
-// Zero or negative value will disable the delay and create the speculative
-// RFH instantly.
-const base::FeatureParam<int> kCreateSpeculativeRFHDelayMs{
-    &kDeferSpeculativeRFHCreation, "create_speculative_rfh_delay_ms", 0};
 
 // Lets the browser tell each document at commit whether it may bind
 // RestrictedDeviceBoundSessionManager, and bind it for those that may. Also
@@ -382,6 +323,13 @@ BASE_FEATURE(kWebRtcHWEncoding,
              "webrtc-hw-encoding",
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+// When enabled, active WebRTC peer connections hold a kPreventAppSuspension
+// wake lock so the system does not suspend mid-call. Disabling this lets use
+// cases such as persistent security camera dashboards or receive-only
+// livestreams allow the system to suspend normally. Does not affect WebRTC
+// connectivity or any other wake lock mechanism.
+BASE_FEATURE(kWebRtcSuspendInhibition, base::FEATURE_ENABLED_BY_DEFAULT);
+
 // Enables a discard operation on WebContents to free associated resources.
 // Eliminates the need to destroy the WebContents object to free its resources.
 BASE_FEATURE(kWebContentsDiscard,
@@ -397,8 +345,9 @@ BASE_FEATURE(kWebContentsDiscard,
 const base::FeatureParam<bool> kUrgentDiscardIgnoreWorkers{
     &kWebContentsDiscard, "urgent_discard_ignore_workers", false};
 
-// When this feature is enabled, partial storage cleanup will be
-// disabled for the GPU disk cache. (Performance improvement)
+// When this feature is enabled, deletions that are scoped to particular origins
+// (e.g. from Clear-Site-Data) don't clear the GPU shader disk caches, which
+// can't be filtered by origin. (Performance improvement)
 BASE_FEATURE(kDisablePartialStorageCleanupForGPUDiskCache,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -508,7 +457,7 @@ BASE_FEATURE(kFencedFramesEnforceFocus, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enforces a minimum top-level window size for file chooser dialogs to mitigate
 // UI occlusion spoofing (see crbug.com/479258455).
-BASE_FEATURE(kFileChooserMinWindowSize, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kFileChooserMinWindowSize, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // This is a kill switch for focusing the RenderWidgetHostViewAndroid on
 // ActionDown on every touch sequence if not focused already, please see
@@ -538,6 +487,16 @@ BASE_FEATURE(kWebIdentityDigitalCredentialsCreation,
 // set by the experiment (regardless of the actual quality).
 BASE_FEATURE(kNetworkQualityEstimatorWebHoldback,
              base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables a site permission that gates web APIs that run code on the GPU
+// (WebGL, WebGPU and WebNN). The params control which APIs are covered.
+// This lives here rather than in gpu/config/ because the browser decides when
+// the permission applies and tells the GPU process, and
+// components/permissions needs to read it.
+BASE_FEATURE(kGpuApiPermission, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(bool, kGpuApiPermissionWebGPU, &kGpuApiPermission, true);
+BASE_FEATURE_PARAM(bool, kGpuApiPermissionWebGL, &kGpuApiPermission, true);
+BASE_FEATURE_PARAM(bool, kGpuApiPermissionWebNN, &kGpuApiPermission, true);
 
 // Whether GuestViews (see components/guest_view/README.md) are implemented
 // using MPArch inner pages. See https://crbug.com/40202416
@@ -579,18 +538,6 @@ BASE_FEATURE_PARAM(std::string,
 // the WebUI implementation of top chrome. Individual features will be
 // additionally gated by this flag.
 BASE_FEATURE(kInitialWebUI, base::FEATURE_DISABLED_BY_DEFAULT);
-
-// If enabled, the initial WebUI will not share processes with other WebUIs,
-// including non-initial topchrome WebUIs. Process sharing will still happen
-// between initial WebUIs.
-// NOTE: This is explicitly not enabled by default, and exists only as a
-// pre-emptive killswitch if other topchrome WebUIs are incompatible with the
-// optimizations done for the initial WebUI.
-BASE_FEATURE_PARAM(bool,
-                   kInitialWebUIUseSeparateProcess,
-                   &features::kInitialWebUI,
-                   "use_separate_process",
-                   false);
 
 // If enabled, the initial WebUI GPU stream is set to UI priority.
 BASE_FEATURE_PARAM(bool,
@@ -634,9 +581,6 @@ BASE_FEATURE_PARAM(base::TimeDelta,
 // Kill switch for the GetInstalledRelatedApps API.
 BASE_FEATURE(kInstalledApp, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Allow Windows specific implementation for the GetInstalledRelatedApps API.
-BASE_FEATURE(kInstalledAppProvider, base::FEATURE_ENABLED_BY_DEFAULT);
-
 // When enabled, derives isolate priority from the more granular process
 // priority (user-blocking, user-visible, best-effort) instead of renderer
 // visibility (visible, hidden).
@@ -644,17 +588,23 @@ BASE_FEATURE(kInstalledAppProvider, base::FEATURE_ENABLED_BY_DEFAULT);
 // Subtlety: A renderer hosting a hidden frame playing audio will have
 // user-blocking priority. Without this feature, an isolate in this renderer
 // would have best-effort priority (derived from the visibility), whereas with
-// the feature it would be user-blocking. To keep isolates in hidden renderers
-// at best-effort priority, but otherwise use the process priority, enable this
-// feature along with "IsolatesPriorityBestEffortWhenHidden".
+// the feature it would be user-blocking.
 BASE_FEATURE(kIsolatesPriorityUseProcessPriority,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
-// When enabled, forces the priority of isolates in hidden renderers to
-// best-effort, overriding the effect of kIsolatesPriorityUseProcessPriority
-// (isolates in visible renderer will still get their priority derived from
-// process priority).
-BASE_FEATURE(kIsolatesPriorityBestEffortWhenHidden,
+// When enabled along with kIsolatesPriorityUseProcessPriority, renderers with
+// user-visible process priority get best-effort isolate priority. In v8, the
+// user-visible and best-effort isolate priorities only differ in memory-saving
+// GC behaviour (memory-optimized GC and memory reducer activation), so this
+// keeps the memory savings of best-effort isolates for renderers that are not
+// user-blocking (e.g. hidden renderers loading in the background), while still
+// deriving isolate priority from process priority.
+//
+// Works best with performance_manager's kAudibleFrameUserVisiblePriority
+// feature enabled: otherwise, hidden renderers playing audio have user-blocking
+// process priority, so they get user-blocking isolates and lose the memory
+// savings.
+BASE_FEATURE(kIsolatesPriorityUserVisibleAsBestEffort,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enable support for isolated web apps. This will guard features like serving
@@ -784,6 +734,19 @@ BASE_FEATURE(kNoSelectionMenuCaching, base::FEATURE_DISABLED_BY_DEFAULT);
 // Feature which holdbacks NoStatePrefetch on all surfaces.
 BASE_FEATURE(kNoStatePrefetchHoldback, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Kill-switch for observing in-process URLLoaderFactory disconnects in
+// RenderFrameHostImpl and DedicatedWorkerHost when
+// StoragePartition::ResetURLLoaderFactories() runs (e.g., when
+// extensions::WebRequestAPI's MayHaveProxies() flips on extension load/unload).
+// Disabled by default to avoid extra monitoring pipe overhead on Android
+// WebView and non-desktop Android; overridden to enabled on Desktop Android in
+// ChromeBrowserFieldTrials::RegisterFeatureOverrides().
+// TODO(crbug.com/588357243): Replace this kill-switch with a
+// BUILDFLAG(IS_DESKTOP_ANDROID) check (or remove it if Desktop Android moves
+// to an out-of-process Network Service) once verified.
+BASE_FEATURE(kObserveURLLoaderFactoryDisconnectInProcess,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Controls the Origin-Agent-Cluster header. Tracking bug
 // https://crbug.com/1042415; flag removal bug (for when this is fully launched)
 // https://crbug.com/1148057.
@@ -863,6 +826,14 @@ const base::FeatureParam<
         PrefetchAheadOfImminentNavigationForceWaitNVSHeaderPolicy::kUseIfNoHint,
         &kPrefetchAheadOfImminentNavigationForceWaitNVSHeaderPolicyOptions};
 
+// If true, `PrefetchResponseReader` bypasses `PrefetchDataPipeTee` for a
+// prefetch ahead of an imminent navigation, handing off the unbuffered Network
+// Service data pipe directly to the single navigating consumer.
+const base::FeatureParam<bool>
+    kPrefetchAheadOfImminentNavigationShouldBypassDataPipeTee{
+        &kPrefetchAheadOfImminentNavigation, "should_bypass_data_pipe_tee",
+        false};
+
 // If true, `PrefetchMatchResolver` uses `BlockUntilHeadTimeout` also for a
 // prefetch ahead of an imminent navigation.
 const base::FeatureParam<bool>
@@ -872,11 +843,19 @@ const base::FeatureParam<bool>
 
 // If true, `PrefetchStreamingURLLoader` uses the prefetch timeout (see
 // `PrefetchTimeoutDuration()`) also for a prefetch ahead of an imminent
-// navigation.
+// navigation, unless overridden by a positive `prefetch_loader_timeout`.
 const base::FeatureParam<bool>
     kPrefetchAheadOfImminentNavigationUsePrefetchLoaderTimeout{
         &kPrefetchAheadOfImminentNavigation, "use_prefetch_loader_timeout",
         false};
+
+// If positive, overrides the `PrefetchStreamingURLLoader` timeout (see
+// `PrefetchTimeoutDuration()`) for a prefetch ahead of an imminent navigation.
+// Takes precedence over `use_prefetch_loader_timeout`.
+const base::FeatureParam<base::TimeDelta>
+    kPrefetchAheadOfImminentNavigationPrefetchLoaderTimeout{
+        &kPrefetchAheadOfImminentNavigation, "prefetch_loader_timeout",
+        base::Seconds(0)};
 
 // Allow starting prefetch request from off the main thread. Please see
 // crbug.com/452389538 for more details.
@@ -890,7 +869,7 @@ const base::FeatureParam<bool>
 const base::FeatureParam<bool>
     kPrefetchOffTheMainThreadCheckWillCreateURLLoaderFactory{
         &kPrefetchOffTheMainThread, "check_will_create_url_loader_factory",
-        false};
+        true};
 
 // Kill switch for attaching browser-initiated privacy request headers
 // (`Sec-GPC` and `DNT`) to prefetch requests.
@@ -941,6 +920,14 @@ BASE_FEATURE(kPrerenderActivationBeacon, base::FEATURE_DISABLED_BY_DEFAULT);
 // If enabled, the feature allows user to see a preview of their handwriting
 // gestures (Select and Delete gestures).
 BASE_FEATURE(kPreviewHandwritingGesture, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Allows `RenderFrameHostManager::CreateRenderFrameHostForPrewarmedProcess()`
+// to pre-create an idle speculative RenderFrameHost in a prerender's warm
+// site-locked renderer process on unassigned tabs (e.g., Android native NTP /
+// about:blank) when invoked by the embedder, while keeping the primary main
+// frame in the initial process. See crbug.com/592806032.
+BASE_FEATURE(kPrewarmNonPrerenderSpeculativeRFH,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables exposure of ads APIs in the renderer: Attribution Reporting,
 // FLEDGE, Topics, along with a number of other features actively in development
@@ -1048,13 +1035,6 @@ BASE_FEATURE(kRestrictThreadPoolInBackground,
 // When the View for a RenderFrameHost is HiddenButPainting, report the
 // RenderFrameHost VisibilityState as Hidden.
 BASE_FEATURE(kRFHHiddenWhenHiddenButPainting, base::FEATURE_ENABLED_BY_DEFAULT);
-
-// When enabled, sends the spare renderer information when setting the
-// priority of renderers. Currently only Android handles the spare renderer
-// information in priority.
-// The target priority of a spare renderer in Android is decided by the feature
-// parameters in ContentFeatureList.java.
-BASE_FEATURE(kSpareRendererProcessPriority, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // If enabled, set a soft limit on the number of renderer processes on
 // Android, after which Chrome will reuse existing processes when possible.
@@ -1284,6 +1264,13 @@ const base::FeatureParam<base::TimeDelta>
 // unrelated tabs.
 BASE_FEATURE(kDisableProcessReuse, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// When enabled, SpareRenderProcessHostManager::MaybeTakeSpare() allows a
+// privileged SiteInstance (SiteInstanceImpl::IsPrivileged()) to adopt a warm
+// generic spare RenderProcessHost instead of refusing it and cold-spawning a
+// new process.
+BASE_FEATURE(kSpareRendererForPrivilegedWebContents,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Controls whether SpareRenderProcessHostManager tries to always have a warm
 // spare renderer process around for the most recently requested BrowserContext.
 // This feature is only consulted in site-per-process mode.
@@ -1342,7 +1329,7 @@ BASE_FEATURE(kTrackEmptyRendererProcessesForReuse,
 // Enables migration of the network context data from `unsandboxed_data_path` to
 // `data_path`. See the explanation in network_context.mojom.
 BASE_FEATURE(kTriggerNetworkDataMigration,
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
              base::FEATURE_ENABLED_BY_DEFAULT
 #else
              base::FEATURE_DISABLED_BY_DEFAULT
@@ -1464,10 +1451,6 @@ BASE_FEATURE(kWebUICodeCache, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enables build-time generated resource-bundled code caches for WebUI pages.
 // See crbug.com/375509504 for details.
 BASE_FEATURE(kWebUIBundledCodeCache, base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Enables populating the WebUI URL to code cache resource map.
-const base::FeatureParam<bool> kWebUIBundledCodeCacheGenerateResourceMap{
-    &kWebUIBundledCodeCache, "WebUIBundledCodeCacheGenerateResourceMap", true};
 
 #if !BUILDFLAG(IS_ANDROID)
 // Reports WebUI Javascript errors to the crash server on all desktop platforms.
@@ -1602,10 +1585,6 @@ BASE_FEATURE(kSmartZoom, base::FEATURE_DISABLED_BY_DEFAULT);
 // when gin java bridge is enabled.
 BASE_FEATURE(kGinJavaBridgeMojoSkipClearObjectsOnMainDocumentReady,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-// Reduce the priority of GPU process when in background so it is more likely
-// to be killed first if the OS needs more memory.
-BASE_FEATURE(kReduceGpuPriorityOnBackground, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Restricts interactions like soft keyboard (IME) in system gesture regions
 // during fullscreen mode to prevent user lock-in.

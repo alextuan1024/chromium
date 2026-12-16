@@ -631,11 +631,29 @@ class SupportLibWebSettingsAdapter implements WebSettingsBoundaryInterface {
     }
 
     @Override
-    public boolean getWebGraphicsEnabled() {
+    public boolean isWebGraphicsEnabled() {
         try (TraceEvent ignored =
-                TraceEvent.scoped("WebView.APICall.AndroidX.GET_WEB_GRAPHICS_ENABLED")) {
-            recordApiCall(ApiCall.GET_WEB_GRAPHICS_ENABLED);
-            return mAwSettings.getWebGraphicsEnabled();
+                TraceEvent.scoped("WebView.APICall.AndroidX.IS_WEB_GRAPHICS_ENABLED")) {
+            recordApiCall(ApiCall.IS_WEB_GRAPHICS_ENABLED);
+            return mAwSettings.isWebGraphicsEnabled();
+        }
+    }
+
+    @Override
+    public void setWebSearchHandledByApp(boolean enabled) {
+        try (TraceEvent ignored =
+                TraceEvent.scoped("WebView.APICall.AndroidX.SET_WEB_SEARCH_HANDLED_BY_APP")) {
+            recordApiCall(ApiCall.SET_WEB_SEARCH_HANDLED_BY_APP);
+            mAwSettings.setWebSearchHandledByApp(enabled);
+        }
+    }
+
+    @Override
+    public boolean isWebSearchHandledByApp() {
+        try (TraceEvent ignored =
+                TraceEvent.scoped("WebView.APICall.AndroidX.IS_WEB_SEARCH_HANDLED_BY_APP")) {
+            recordApiCall(ApiCall.IS_WEB_SEARCH_HANDLED_BY_APP);
+            return mAwSettings.isWebSearchHandledByApp();
         }
     }
 }

@@ -94,10 +94,9 @@ CancelCallback CrxDownloader::StartDownload(
   }
 
   if (error != CrxDownloaderError::NONE) {
-    Result result;
-    result.error = static_cast<int>(error);
     main_task_runner()->PostTask(
-        FROM_HERE, base::BindOnce(std::move(download_callback), result));
+        FROM_HERE, base::BindOnce(std::move(download_callback),
+                                  Result{.error = std::to_underlying(error)}));
     return base::DoNothing();
   }
 
@@ -193,7 +192,7 @@ void CrxDownloader::OnDownloadComplete(
               return;
             }
             result.response.clear();
-            result.error = static_cast<int>(error);
+            result.error = std::to_underlying(error);
             download_metrics.error = result.error;
             downloader->main_task_runner()->PostTask(
                 FROM_HERE,
@@ -240,16 +239,15 @@ void CrxDownloader::HandleDownloadError(
   // error. Don't start a new transfer in that case.
   if (is_cancelled_) {
     // The metrics keep the actual error and extra code of the transfer.
-    Result cancelled_result;
-    cancelled_result.error = std::to_underlying(CrxDownloaderError::CANCELLED);
-    FinishDownload(cancelled_result);
+    FinishDownload(
+        {.error = std::to_underlying(CrxDownloaderError::CANCELLED)});
     return;
   }
 
-  // If an error has occured, try the next url if there is any,
+  // If an error has occurred, try the next url if there is any,
   // or try the successor in the chain if there is any successor.
-  // If this downloader has received a 5xx error for the current url,
-  // as indicated by the |is_handled| flag, remove that url from the list of
+  // If this downloader has received a 5xx or 429 error for the current url,
+  // as indicated by the `is_handled` flag, remove that url from the list of
   // urls so the url is never tried again down the chain.
   if (is_handled) {
     current_url_ = urls_.erase(current_url_);

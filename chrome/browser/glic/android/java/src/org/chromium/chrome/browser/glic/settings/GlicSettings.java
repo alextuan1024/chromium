@@ -28,7 +28,6 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.chromium.base.Callback;
 import org.chromium.base.metrics.RecordUserAction;
-import org.chromium.base.shared_preferences.SharedPreferencesManager;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
@@ -42,13 +41,12 @@ import org.chromium.chrome.browser.glic.GlicKeyedServiceFactory;
 import org.chromium.chrome.browser.glic.GlicPrefNames;
 import org.chromium.chrome.browser.glic.GlicUtils;
 import org.chromium.chrome.browser.glic.R;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.prefs.LocalStatePrefs;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.settings.ChromeBaseSettingsFragment;
 import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
 import org.chromium.chrome.browser.settings.search.ChromeBaseSearchIndexProvider;
+import org.chromium.chrome.browser.settings.search.SettingsIndexDataHolder;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.browser.toolbar.adaptive.settings.AdaptiveToolbarSettingsFragment;
@@ -84,6 +82,7 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
 
     @VisibleForTesting static final String PERMISSION_LOCATION = "permissions_location";
     @VisibleForTesting static final String PERMISSION_MICROPHONE = "permissions_microphone";
+    @VisibleForTesting static final String PERMISSION_CAMERA = "permissions_camera";
     private static final String PERMISSION_DEFAULT_TAB_ACCESS =
             "glic_permissions_default_tab_access";
     private static final String PERMISSION_AUTO_BROWSE = "glic_permissions_auto_browse";
@@ -120,8 +119,6 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
     @VisibleForTesting static final int LOCATION_PERMISSION_REQUEST_CODE = 1;
     @VisibleForTesting static final int MICROPHONE_PERMISSION_REQUEST_CODE = 2;
 
-    private final SharedPreferencesManager mSharedPreferencesManager =
-            ChromeSharedPreferences.getInstance();
     private final SettableMonotonicObservableSupplier<String> mPageTitle =
             ObservableSuppliers.createMonotonic();
     private @Nullable PrefChangeRegistrar mPrefChangeRegistrar;
@@ -145,6 +142,8 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
             highlightPrefKey = PERMISSION_LOCATION;
         } else if (GlicNavigationUtils.FIELD_MICROPHONE_PERMISSION.equals(highlightField)) {
             highlightPrefKey = PERMISSION_MICROPHONE;
+        } else if (GlicNavigationUtils.FIELD_CAMERA_PERMISSION.equals(highlightField)) {
+            highlightPrefKey = PERMISSION_CAMERA;
         }
         if (highlightPrefKey == null) return;
 
@@ -199,7 +198,7 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
         CustomTabLauncher customTabLauncher = getCustomTabLauncher();
 
         PrefService prefService = UserPrefs.get(getProfile());
-        mPrefChangeRegistrar = new PrefChangeRegistrar(prefService);
+        mPrefChangeRegistrar = prefService.createPrefChangeRegistrar();
 
         GlicKeyedService glicService = GlicKeyedServiceFactory.getForProfile(getProfile());
 
@@ -272,13 +271,27 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
 
         if (KeyboardUtils.isHardKeyboardConnected(context)) {
             PrefService localPrefs = LocalStatePrefs.get();
-            boolean enabled = localPrefs.getBoolean(GlicPrefNames.GLIC_LAUNCHER_ENABLED);
+            // TODO(b/531824318): Remove after 2027-11 once users have migrated from
+            // GLIC_LAUNCHER_ENABLED.
+            if (localPrefs.hasPrefPath(GlicPrefNames.GLIC_LAUNCHER_ENABLED)) {
+                if (!localPrefs.getBoolean(GlicPrefNames.GLIC_LAUNCHER_ENABLED)) {
+                    localPrefs.setString(GlicPrefNames.GLIC_LAUNCHER_HOTKEY, "");
+                }
+                localPrefs.clearPref(GlicPrefNames.GLIC_LAUNCHER_ENABLED);
+            }
+            boolean enabled =
+                    !localPrefs.hasPrefPath(GlicPrefNames.GLIC_LAUNCHER_HOTKEY)
+                            || !localPrefs.getString(GlicPrefNames.GLIC_LAUNCHER_HOTKEY).isEmpty();
             if (mLauncherEnabledPref != null) {
                 mLauncherEnabledPref.setChecked(enabled);
                 mLauncherEnabledPref.setOnPreferenceChangeListener(
                         (preference, newValue) -> {
                             boolean boolValue = (boolean) newValue;
-                            localPrefs.setBoolean(GlicPrefNames.GLIC_LAUNCHER_ENABLED, boolValue);
+                            if (boolValue) {
+                                localPrefs.clearPref(GlicPrefNames.GLIC_LAUNCHER_HOTKEY);
+                            } else {
+                                localPrefs.setString(GlicPrefNames.GLIC_LAUNCHER_HOTKEY, "");
+                            }
                             updateHotkeyVisibility(boolValue);
                             return true;
                         });
@@ -292,7 +305,6 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
         ChromeSwitchPreference locationPref =
                 setupSwitchPreference(
                         PERMISSION_LOCATION,
-                        ChromePreferenceKeys.GLIC_PRECISE_LOCATION_SETTING_ENABLED,
                         GlicPrefNames.GLIC_GEOLOCATION_ENABLED,
                         (preference, newValue) -> {
                             boolean enabled = (boolean) newValue;
@@ -306,11 +318,10 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
             ensureFineLocationPermissionGranted();
         }
 
-        if (ChromeFeatureList.isEnabled(ChromeFeatureList.GLIC_VOICE)) {
+        if (GlicEnabling.isVoiceEnabled()) {
             ChromeSwitchPreference microphonePref =
                     setupSwitchPreference(
                             PERMISSION_MICROPHONE,
-                            ChromePreferenceKeys.GLIC_MICROPHONE_SETTING_ENABLED,
                             GlicPrefNames.GLIC_MICROPHONE_ENABLED,
                             (preference, newValue) -> {
                                 boolean enabled = (boolean) newValue;
@@ -336,10 +347,30 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
             }
         }
 
+        if (ChromeFeatureList.isEnabled(ChromeFeatureList.GLIC_CAMERA_SETTING)) {
+            setupSwitchPreference(
+                    PERMISSION_CAMERA,
+                    GlicPrefNames.GLIC_CAMERA_ENABLED,
+                    (preference, newValue) -> {
+                        if ((boolean) newValue) {
+                            // Gemini's camera dialog is shown again if Camera is turned off
+                            // later, even if the user tapped "Don't allow" in it before.
+                            UserPrefs.get(getProfile())
+                                    .clearPref(
+                                            GlicPrefNames.GLIC_CAMERA_PERMISSION_DIALOG_DECLINED);
+                        }
+                        return true;
+                    });
+        } else {
+            Preference cameraPref = findPreference(PERMISSION_CAMERA);
+            if (cameraPref != null) {
+                cameraPref.setVisible(false);
+            }
+        }
+
         ChromeExpandableSwitchPreference tabAccessPref =
                 setupSwitchPreference(
                         PERMISSION_DEFAULT_TAB_ACCESS,
-                        ChromePreferenceKeys.GLIC_SHARE_CURRENT_TAB_DEFAULT_ACCESS_ENABLED,
                         GlicPrefNames.GLIC_DEFAULT_TAB_CONTEXT_ENABLED,
                         /* extraListener= */ null);
         String summary =
@@ -355,23 +386,14 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
         if (!GlicEnabling.shouldShowWebActuationToggle(getProfile())) {
             autoBrowsePref.setVisible(false);
         } else if (glicService != null) {
-            boolean value = glicService.getUserEnabledActuationOnWeb();
-            mSharedPreferencesManager.writeBoolean(
-                    ChromePreferenceKeys.GLIC_AUTO_BROWSE_SETTING_ENABLED, value);
             setupServiceBackedSwitch(
                     autoBrowsePref,
-                    value,
-                    boolValue -> {
-                        mSharedPreferencesManager.writeBoolean(
-                                ChromePreferenceKeys.GLIC_AUTO_BROWSE_SETTING_ENABLED, boolValue);
-                        glicService.setUserEnabledActuationOnWeb(boolValue);
-                    });
+                    glicService.getUserEnabledActuationOnWeb(),
+                    glicService::setUserEnabledActuationOnWeb);
             mUserEnabledActuationOnWebObserver =
                     enabled -> {
                         if (autoBrowsePref.isChecked() != enabled) {
                             autoBrowsePref.setChecked(enabled);
-                            mSharedPreferencesManager.writeBoolean(
-                                    ChromePreferenceKeys.GLIC_AUTO_BROWSE_SETTING_ENABLED, enabled);
                         }
                     };
             glicService.addUserEnabledActuationOnWebObserver(mUserEnabledActuationOnWebObserver);
@@ -463,6 +485,7 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
                 PREFERENCE_BOTTOM_BAR_BUTTON_TOGGLE,
                 PERMISSION_LOCATION,
                 PERMISSION_MICROPHONE,
+                PERMISSION_CAMERA,
                 PREF_KEY_GLIC_PERMISSIONS_ACTIVITY,
                 PREF_KEY_GLIC_EXTENSIONS,
                 PREF_LAUNCHER_ENABLED,
@@ -560,13 +583,13 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
                 } else {
                     bottomBarButtonTogglePref.setEnabled(true);
                     bottomBarButtonTogglePref.setChecked(
-                            BottomBarConfigUtils.isGlicButtonEnabled());
+                            BottomBarConfigUtils.isGlicButtonEnabled(getProfile()));
                 }
                 if (attachListener) {
                     bottomBarButtonTogglePref.setOnPreferenceChangeListener(
                             (preference, newValue) -> {
                                 boolean enabled = (boolean) newValue;
-                                BottomBarConfigUtils.setGlicButtonEnabled(enabled);
+                                BottomBarConfigUtils.setGlicButtonEnabled(getProfile(), enabled);
                                 if (enabled) {
                                     RecordUserAction.record(
                                             "Glic.Settings.BottomBarGlicButton.Enabled");
@@ -582,7 +605,7 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
     }
 
     private void updateButtonPreference(Preference preference) {
-        int currentSetting = AdaptiveToolbarPrefs.getCustomizationSetting();
+        int currentSetting = AdaptiveToolbarPrefs.getCustomizationSetting(getProfile());
         int titleId;
         int summaryId;
         if (currentSetting == AdaptiveToolbarButtonVariant.GLIC) {
@@ -629,14 +652,12 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
     }
 
     private void updateButtonSearchIndexEntry(@StringRes int titleId, @StringRes int summaryId) {
-        var indexData = SettingsIndexData.getInstance();
-        if (indexData != null) {
-            String className = GlicSettings.class.getName();
-            if (indexData.getEntryForKey(className, PREFERENCE_BUTTON) != null) {
-                indexData.updateEntryForKey(className, PREFERENCE_BUTTON, titleId);
-                indexData.updateEntrySummaryForKey(className, PREFERENCE_BUTTON, summaryId);
-                indexData.setRefreshResult(true);
-            }
+        var indexData = SettingsIndexDataHolder.getForProfile(getProfile());
+        String className = GlicSettings.class.getName();
+        if (indexData.getEntryForKey(className, PREFERENCE_BUTTON) != null) {
+            indexData.updateEntryForKey(className, PREFERENCE_BUTTON, titleId);
+            indexData.updateEntrySummaryForKey(className, PREFERENCE_BUTTON, summaryId);
+            indexData.setRefreshResult(true);
         }
     }
 
@@ -654,12 +675,12 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
     private static @StringRes int getGeminiShortcutSummaryRes(Context context, Profile profile) {
         if (GlicEnabling.isDisabledByPolicy(profile)) return R.string.text_off;
         if (BottomBarConfigUtils.isBottomBarEnabled(context)) {
-            return BottomBarConfigUtils.isGlicButtonEnabled()
+            return BottomBarConfigUtils.isGlicButtonEnabled(profile)
                     ? R.string.settings_show_gemini_shortcut_in_toolbar
                     : R.string.text_off;
         }
-        return AdaptiveToolbarPrefs.isCustomizationPreferenceEnabled()
-                        && AdaptiveToolbarPrefs.getCustomizationSetting()
+        return AdaptiveToolbarPrefs.isCustomizationPreferenceEnabled(profile)
+                        && AdaptiveToolbarPrefs.getCustomizationSetting(profile)
                                 == AdaptiveToolbarButtonVariant.GLIC
                 ? R.string.settings_show_gemini_shortcut_in_address_bar
                 : R.string.text_off;
@@ -671,6 +692,7 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
             mPrefChangeRegistrar.removeObserver(GlicPrefNames.GLIC_PINNED_TO_TABSTRIP);
             mPrefChangeRegistrar.removeObserver(GlicPrefNames.GLIC_GEOLOCATION_ENABLED);
             mPrefChangeRegistrar.removeObserver(GlicPrefNames.GLIC_MICROPHONE_ENABLED);
+            mPrefChangeRegistrar.removeObserver(GlicPrefNames.GLIC_CAMERA_ENABLED);
             mPrefChangeRegistrar.removeObserver(GlicPrefNames.GLIC_DEFAULT_TAB_CONTEXT_ENABLED);
             mPrefChangeRegistrar.destroy();
             mPrefChangeRegistrar = null;
@@ -715,42 +737,35 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
     }
 
     /**
-     * Sets up a switch preference by syncing its state between the UI, Android SharedPreferences,
-     * and the Profile PrefService.
+     * Sets up a switch preference by syncing its state between the UI and the Profile PrefService.
      *
      * <p>This helper:
      *
      * <ol>
      *   <li>Finds the preference in the hierarchy.
      *   <li>Initializes its state from the Profile preference (native).
-     *   <li>Syncs that value to the Android SharedPreferences (Java).
-     *   <li>Updates both preference locations when the UI value changes.
-     *   <li>Listens for changes in the Profile preference to update the UI and SharedPreferences.
+     *   <li>Updates the Profile preference when the UI value changes.
+     *   <li>Listens for changes in the Profile preference (e.g. from the Glic web client) to update
+     *       the UI.
      * </ol>
      *
      * @param preferenceKey The key used to find the preference in the XML layout.
-     * @param sharedPreferenceKey The key for local Android SharedPreferences.
      * @param profilePreferenceKey The key for the native Profile PrefService.
      * @param extraListener Optional extra listener to handle preference changes.
      * @return The configured preference.
      */
     private <T extends ChromeSwitchPreference> T setupSwitchPreference(
             String preferenceKey,
-            String sharedPreferenceKey,
             String profilePreferenceKey,
             @Nullable OnPreferenceChangeListener extraListener) {
         T preference = assertNonNull(findPreference(preferenceKey));
-        // Note: We are always using the profile preference over the java shared preference manager.
-        // This could be changed if the conflict handling is decided later.
         PrefService prefService = UserPrefs.get(getProfile());
         boolean value = prefService.getBoolean(profilePreferenceKey);
-        mSharedPreferencesManager.writeBoolean(sharedPreferenceKey, value);
 
         preference.setChecked(value);
         preference.setOnPreferenceChangeListener(
                 (pref, newValue) -> {
                     boolean boolValue = (boolean) newValue;
-                    mSharedPreferencesManager.writeBoolean(sharedPreferenceKey, boolValue);
                     prefService.setBoolean(profilePreferenceKey, boolValue);
                     if (extraListener != null) {
                         return extraListener.onPreferenceChange(pref, newValue);
@@ -765,7 +780,6 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
                         boolean newValue = prefService.getBoolean(profilePreferenceKey);
                         if (preference.isChecked() != newValue) {
                             preference.setChecked(newValue);
-                            mSharedPreferencesManager.writeBoolean(sharedPreferenceKey, newValue);
                         }
                     });
         }
@@ -987,7 +1001,8 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
                         if (BottomBarConfigUtils.isBottomBarEnabled(context)) {
                             indexData.removeEntryForKey(prefFrag, PREFERENCE_BUTTON);
                         } else {
-                            int currentSetting = AdaptiveToolbarPrefs.getCustomizationSetting();
+                            int currentSetting =
+                                    AdaptiveToolbarPrefs.getCustomizationSetting(profile);
                             if (currentSetting == AdaptiveToolbarButtonVariant.GLIC) {
                                 indexData.updateEntryForKey(
                                         prefFrag,
@@ -1021,8 +1036,11 @@ public class GlicSettings extends ChromeBaseSettingsFragment {
                             ChromeFeatureList.ACTOR_LOGIN_PERMISSIONS_UI)) {
                         indexData.removeEntryForKey(prefFrag, PERMISSION_ACTOR_LOGIN);
                     }
-                    if (!ChromeFeatureList.isEnabled(ChromeFeatureList.GLIC_VOICE)) {
+                    if (!GlicEnabling.isVoiceEnabled()) {
                         indexData.removeEntryForKey(prefFrag, PERMISSION_MICROPHONE);
+                    }
+                    if (!ChromeFeatureList.isEnabled(ChromeFeatureList.GLIC_CAMERA_SETTING)) {
+                        indexData.removeEntryForKey(prefFrag, PERMISSION_CAMERA);
                     }
                     boolean shouldShowWebActuation =
                             GlicEnabling.shouldShowWebActuationToggle(profile);

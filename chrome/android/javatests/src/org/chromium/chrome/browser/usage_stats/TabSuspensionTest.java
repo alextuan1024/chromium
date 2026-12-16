@@ -15,7 +15,6 @@ import android.media.AudioManager;
 
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.filters.MediumTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.After;
 import org.junit.Before;
@@ -50,9 +49,10 @@ import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
-import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.util.ChromeTabUtils;
-import org.chromium.chrome.test.util.MenuUtils;
+import org.chromium.chrome.test.transit.hub.RegularTabSwitcherStation;
+import org.chromium.chrome.test.transit.page.CctPageStation;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
+import org.chromium.chrome.test.transit.tabmodel.TabCountChangedCondition;
 import org.chromium.components.safe_browsing.SafeBrowsingApiBridge;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.test.util.DOMUtils;
@@ -96,7 +96,7 @@ public class TabSuspensionTest {
     @Mock private SuspensionTracker mSuspensionTracker;
 
     private ChromeTabbedActivity mActivity;
-    private WebPageStation mPage;
+    private CtaPageStation mPage;
     private PageViewObserver mPageViewObserver;
     private PageViewObserver mPageViewObserver2;
     private TokenTracker mTokenTracker;
@@ -105,10 +105,15 @@ public class TabSuspensionTest {
     private EmbeddedTestServer mTestServer;
     private String mStartingUrl;
     private String mDifferentUrl;
+    private final MockSafeBrowsingApiHandler mSafeBrowsingApiHandler =
+            new MockSafeBrowsingApiHandler();
 
     @Before
     public void setUp() throws InterruptedException {
-        SafeBrowsingApiBridge.setSafeBrowsingApiHandler(new MockSafeBrowsingApiHandler());
+        ThreadUtils.runOnUiThreadBlocking(
+                () ->
+                        SafeBrowsingApiBridge.setSafeBrowsingApiHandlerForTesting(
+                                mSafeBrowsingApiHandler));
         UsageStatsBridgeJni.setInstanceForTesting(mUsageStatsNativeMock);
         doReturn(123456L).when(mUsageStatsNativeMock).init(any(), any());
         // TokenTracker and EventTracker hold a promise, and Promises can only be used on a single
@@ -160,8 +165,7 @@ public class TabSuspensionTest {
         startLoadingUrl(mTab, mStartingUrl);
         waitForSuspendedTabToShow(mTab, STARTING_FQDN);
 
-        startLoadingUrl(mTab, mDifferentUrl);
-        ChromeTabUtils.waitForTabPageLoaded(mTab, mDifferentUrl);
+        mPage = mPage.loadWebPageProgrammatically(mDifferentUrl);
         assertSuspendedTabHidden(mTab);
     }
 
@@ -179,14 +183,13 @@ public class TabSuspensionTest {
     @Test
     @MediumTest
     public void testNewTabSuspended() {
-        mActivityTestRule.loadUrl(mStartingUrl);
+        mPage = mPage.loadWebPageProgrammatically(mStartingUrl);
 
         doReturn(true).when(mSuspensionTracker).isWebsiteSuspended(DIFFERENT_FQDN);
         // We can't use loadUrlInNewTab because the site being suspended will prevent loading from
         // completing, and loadUrlInNewTab expects loading to succeed.
-        ChromeTabUtils.newTabFromMenu(
-                InstrumentationRegistry.getInstrumentation(), mActivityTestRule.getActivity());
-        Tab tab2 = ThreadUtils.runOnUiThreadBlocking(() -> mActivity.getActivityTab());
+        mPage = mPage.openNewTabFast();
+        Tab tab2 = mPage.getTab();
 
         startLoadingUrl(tab2, mDifferentUrl);
         waitForSuspendedTabToShow(tab2, DIFFERENT_FQDN);
@@ -285,10 +288,7 @@ public class TabSuspensionTest {
 
         MultiWindowUtils.getInstance().setIsInMultiWindowModeForTesting(true);
 
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                mActivity,
-                R.id.move_to_other_window_menu_id);
+        ChromeTriggers.invokeCustomMenuAction(R.id.move_to_other_window_menu_id, mActivity);
         final ChromeTabbedActivity2 activity2 =
                 MultiWindowTestHelper.waitForSecondChromeTabbedActivity();
         // Each PageViewObserver is associated with a single ChromeTabbedActivity, so we need to
@@ -330,34 +330,33 @@ public class TabSuspensionTest {
                 CustomTabsIntentTestUtils.createMinimalCustomTabIntent(
                         ApplicationProvider.getApplicationContext(), mStartingUrl);
         IntentUtils.addTrustedIntentExtras(intent);
-        mCustomTabActivityTestRule.startCustomTabActivityWithIntent(intent);
+        CctPageStation cctPage =
+                mPage.runTo(
+                                () ->
+                                        mCustomTabActivityTestRule.startCustomTabActivityWithIntent(
+                                                intent))
+                        .reach(CctPageStation.newBuilder().inNewWindow());
         doReturn(true).when(mSuspensionTracker).isWebsiteSuspended(STARTING_FQDN);
 
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                mCustomTabActivityTestRule.getActivity(),
-                R.id.open_in_browser_id);
-
-        MultiWindowTestHelper.waitForTabs("CustomTab", mActivity, 2, Tab.INVALID_TAB_ID);
+        ChromeTriggers.invokeCustomMenuActionTo(R.id.open_in_browser_id, cctPage)
+                .waitFor(new TabCountChangedCondition(mPage.getTabModel(), +1));
         waitForSuspendedTabToShow(
-                ThreadUtils.runOnUiThreadBlocking(() -> mActivity.getActivityTab()),
-                STARTING_FQDN);
+                ThreadUtils.runOnUiThreadBlocking(() -> mActivity.getActivityTab()), STARTING_FQDN);
     }
 
     @Test
     @MediumTest
     public void testTabAddedInBackground() throws ExecutionException {
         Tab bgTab =
-                ThreadUtils.runOnUiThreadBlocking(
-                        () -> {
-                            return mActivity
-                                    .getCurrentTabCreator()
-                                    .createNewTab(
-                                            new LoadUrlParams(mStartingUrl),
-                                            TabLaunchType.FROM_LONGPRESS_BACKGROUND,
-                                            mTab);
-                        });
-        ChromeTabUtils.waitForTabPageLoaded(bgTab, mStartingUrl);
+                mPage.runOnUiThreadTo(
+                                () ->
+                                        mActivity
+                                                .getCurrentTabCreator()
+                                                .createNewTab(
+                                                        new LoadUrlParams(mStartingUrl),
+                                                        TabLaunchType.FROM_LONGPRESS_BACKGROUND,
+                                                        mTab))
+                        .reach(mPage.backgroundTabLoaded(mStartingUrl));
 
         suspendDomain(STARTING_FQDN);
         assertSuspendedTabHidden(bgTab);
@@ -394,8 +393,10 @@ public class TabSuspensionTest {
         startLoadingUrl(mTab, mStartingUrl);
         waitForSuspendedTabToShow(mTab, STARTING_FQDN);
 
-        MockSafeBrowsingApiHandler.addMockResponse(
-                mDifferentUrl, MockSafeBrowsingApiHandler.SOCIAL_ENGINEERING_CODE);
+        ThreadUtils.runOnUiThreadBlocking(
+                () ->
+                        mSafeBrowsingApiHandler.addMockResponse(
+                                mDifferentUrl, MockSafeBrowsingApiHandler.SOCIAL_ENGINEERING_CODE));
         startLoadingUrl(mTab, mDifferentUrl);
 
         waitForSuspendedTabToHide(mTab);
@@ -419,17 +420,16 @@ public class TabSuspensionTest {
     @Restriction(DeviceFormFactor.PHONE)
     @DisableIf.Device(DeviceFormFactor.ONLY_TABLET) // crbug.com/339003346
     public void testSuspendNullCurrentTab() {
-        mActivityTestRule.loadUrl(mStartingUrl);
-        ChromeTriggers.closeAllTabsProgrammatically(mPage);
+        mPage = mPage.loadWebPageProgrammatically(mStartingUrl);
+        RegularTabSwitcherStation tabSwitcher = ChromeTriggers.closeAllTabsProgrammatically(mPage);
 
         doReturn(true).when(mSuspensionTracker).isWebsiteSuspended(STARTING_FQDN);
         suspendDomain(STARTING_FQDN);
 
         // We can't use loadUrlInNewTab because the site being suspended will prevent loading from
         // completing, and loadUrlInNewTab expects loading to succeed.
-        ChromeTabUtils.newTabFromMenu(
-                InstrumentationRegistry.getInstrumentation(), mActivityTestRule.getActivity());
-        Tab tab2 = ThreadUtils.runOnUiThreadBlocking(() -> mActivity.getActivityTab());
+        mPage = tabSwitcher.openNewTabFast();
+        Tab tab2 = mPage.getTab();
 
         startLoadingUrl(tab2, mStartingUrl);
         waitForSuspendedTabToShow(tab2, STARTING_FQDN);
@@ -453,8 +453,7 @@ public class TabSuspensionTest {
     private void assertSuspendedTabState(Tab tab, boolean showing, String fqdn) {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    SuspendedTab suspendedTab =
-                            SuspendedTab.from(tab, mActivity.getTabContentManagerSupplier());
+                    SuspendedTab suspendedTab = SuspendedTab.from(tab);
                     assertEquals(suspendedTab.isShowing(), showing);
                     assertEquals(suspendedTab.isViewAttached(), showing);
                     assertTrue(
@@ -480,8 +479,7 @@ public class TabSuspensionTest {
     private void waitForSuspendedTabToShow(Tab tab, String fqdn) {
         CriteriaHelper.pollUiThread(
                 () -> {
-                    return SuspendedTab.from(tab, mActivity.getTabContentManagerSupplier())
-                            .isShowing();
+                    return SuspendedTab.from(tab).isShowing();
                 },
                 "Suspended tab should be showing",
                 10000,
@@ -492,7 +490,7 @@ public class TabSuspensionTest {
 
     private void waitForSuspendedTabToHide(Tab tab) {
         CriteriaHelper.pollUiThread(
-                () -> !SuspendedTab.from(tab, mActivity.getTabContentManagerSupplier()).isShowing(),
+                () -> !SuspendedTab.from(tab).isShowing(),
                 "Suspended tab should be hidden",
                 10000,
                 50);

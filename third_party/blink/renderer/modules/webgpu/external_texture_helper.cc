@@ -5,12 +5,14 @@
 #include "third_party/blink/renderer/modules/webgpu/external_texture_helper.h"
 
 #include "base/debug/crash_logging.h"
+#include "base/types/expected.h"
 #include "cc/paint/paint_recorder.h"
 #include "gpu/command_buffer/client/raster_interface.h"
 #include "media/base/video_frame.h"
 #include "media/base/video_transformation.h"
 #include "media/base/video_util.h"
 #include "media/gfx/paint_canvas_video_renderer.h"
+#include "third_party/angle/include/GLES2/gl2.h"
 #include "third_party/blink/renderer/core/html/media/html_video_element.h"
 #include "third_party/blink/renderer/modules/webcodecs/video_frame.h"
 #include "third_party/blink/renderer/modules/webgpu/dawn_conversions.h"
@@ -19,6 +21,8 @@
 #include "third_party/blink/renderer/modules/webgpu/gpu_supported_features.h"
 #include "third_party/blink/renderer/modules/webgpu/gpu_texture.h"
 #include "third_party/blink/renderer/modules/webgpu/gpu_texture_view.h"
+#include "third_party/blink/renderer/platform/bindings/exception_code.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/graphics/canvas_image_provider.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/canvas_utils.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"
@@ -59,6 +63,7 @@ bool DstColorSpaceSupportedByZeroCopy(
   }
   return false;
 }
+
 }  // namespace
 
 std::array<float, 12> GetYUVToRGBMatrix(gfx::ColorSpace color_space,
@@ -141,74 +146,147 @@ bool IsSameGamutAndGamma(gfx::ColorSpace src_color_space,
   return false;
 }
 
-ExternalTextureSource GetExternalTextureSourceFromVideoElement(
-    HTMLVideoElement* video,
-    ExceptionState& exception_state) {
-  ExternalTextureSource source;
+ExternalImageErrorMapping GetExternalImageErrorMapping(
+    ExternalImageError error) {
+  switch (error) {
+    case ExternalImageError::kDetachedImageBitmap:
+      return {
+          DOMExceptionCode::kInvalidStateError,
+          GL_INVALID_VALUE,
+          "ImageBitmap has been detached.",
+      };
 
+    case ExternalImageError::kDetachedImageData:
+      return {
+          DOMExceptionCode::kInvalidStateError,
+          GL_INVALID_VALUE,
+          "The source data has been detached.",
+      };
+
+    case ExternalImageError::kMissingVideoFrame:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_NO_ERROR,
+          "Failed to import texture from video source that doesn't have "
+          "back resource.",
+      };
+
+    case ExternalImageError::kMissingVideoSource:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_NO_ERROR,
+          "Missing video source.",
+      };
+
+    case ExternalImageError::kNoRenderingContext:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_NO_ERROR,
+          "copyExternalImageToTexture() doesn't support canvas without "
+          "rendering context.",
+      };
+
+    case ExternalImageError::kOutOfMemory:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_OUT_OF_MEMORY,
+          "Could not get the source image.",
+      };
+
+    case ExternalImageError::kPlaceholderCanvas:
+      return {
+          DOMExceptionCode::kInvalidStateError,
+          GL_NO_ERROR,
+          "Cannot copy from a canvas that has had "
+          "transferControlToOffscreen() called.",
+      };
+
+    case ExternalImageError::kTaintedOrigin:
+      return {
+          DOMExceptionCode::kSecurityError,
+          GL_NO_ERROR,
+          "The external image is tainted by cross-origin data.",
+      };
+
+    case ExternalImageError::kTransferredOffscreenCanvas:
+      return {
+          DOMExceptionCode::kInvalidStateError,
+          GL_INVALID_VALUE,
+          "OffscreenCanvas has been transferred.",
+      };
+
+    case ExternalImageError::kUnexpectedError:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_INVALID_VALUE,
+          "Could not get the source image.",
+      };
+
+    case ExternalImageError::kZeroSizedVideoFrame:
+      return {
+          DOMExceptionCode::kOperationError,
+          GL_NO_ERROR,
+          "Cannot import from zero sized video frame.",
+      };
+  }
+}
+
+void ThrowExternalImageError(ExternalImageError error,
+                             ExceptionState& exception_state) {
+  ExternalImageErrorMapping mapping = GetExternalImageErrorMapping(error);
+  if (mapping.dom_exception == DOMExceptionCode::kSecurityError) {
+    exception_state.ThrowSecurityError(mapping.message);
+  } else {
+    exception_state.ThrowDOMException(mapping.dom_exception, mapping.message);
+  }
+}
+
+base::expected<ExternalTextureSource, ExternalImageError>
+GetExternalTextureSourceFromVideoElement(HTMLVideoElement* video) {
   if (!video) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kOperationError,
-                                      "Missing video source");
-    return source;
+    return base::unexpected(ExternalImageError::kMissingVideoSource);
   }
 
   if (video->WouldTaintOrigin()) {
-    exception_state.ThrowSecurityError(
-        "Video element is tainted by cross-origin data and may not be "
-        "loaded.");
-    return source;
+    return base::unexpected(ExternalImageError::kTaintedOrigin);
   }
 
+  scoped_refptr<media::VideoFrame> media_video_frame;
   if (auto* wmp = video->GetWebMediaPlayer()) {
-    source.media_video_frame = wmp->GetCurrentFrameThenUpdate();
+    media_video_frame = wmp->GetCurrentFrameThenUpdate();
   }
 
-  if (!source.media_video_frame) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kOperationError,
-                                      "Failed to import texture from video "
-                                      "element that doesn't have back "
-                                      "resource.");
-    return source;
+  if (!media_video_frame) {
+    return base::unexpected(ExternalImageError::kMissingVideoFrame);
   }
 
-  source.media_video_frame_unique_id = source.media_video_frame->unique_id();
-  source.valid = true;
-
-  return source;
+  const media::VideoFrame::ID unique_id = media_video_frame->unique_id();
+  return ExternalTextureSource{
+      .media_video_frame = std::move(media_video_frame),
+      .media_video_frame_unique_id = unique_id,
+  };
 }
 
-ExternalTextureSource GetExternalTextureSourceFromVideoFrame(
-    VideoFrame* frame,
-    ExceptionState& exception_state) {
-  ExternalTextureSource source;
-
+base::expected<ExternalTextureSource, ExternalImageError>
+GetExternalTextureSourceFromVideoFrame(VideoFrame* frame) {
   if (!frame) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kOperationError,
-                                      "Missing video frame");
-    return source;
+    return base::unexpected(ExternalImageError::kMissingVideoSource);
   }
   // Tainted blink::VideoFrames are not supposed to be possible.
   DCHECK(!frame->WouldTaintOrigin());
 
-  source.media_video_frame = frame->frame();
-  if (!source.media_video_frame) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kOperationError,
-                                      "Failed to import texture from video "
-                                      "frame that doesn't have back resource");
-    return source;
+  scoped_refptr<media::VideoFrame> media_video_frame = frame->frame();
+  if (!media_video_frame) {
+    return base::unexpected(ExternalImageError::kMissingVideoFrame);
   }
 
-  if (!source.media_video_frame->coded_size().width() ||
-      !source.media_video_frame->coded_size().height()) {
-    exception_state.ThrowDOMException(
-        DOMExceptionCode::kOperationError,
-        "Cannot import from zero sized video frame");
-    return source;
+  if (media_video_frame->coded_size().IsEmpty()) {
+    return base::unexpected(ExternalImageError::kZeroSizedVideoFrame);
   }
 
-  source.valid = true;
-
-  return source;
+  return ExternalTextureSource{
+      .media_video_frame = std::move(media_video_frame),
+  };
 }
 
 std::optional<ExternalTexture> CreateExternalTexture(
@@ -457,12 +535,8 @@ std::optional<ExternalTexture> CreateExternalTexture(
 
       auto& context_provider = context_provider_wrapper->ContextProvider();
       CanvasImageProvider image_provider(
-          context_provider.ImageDecodeCache(kN32_SkColorType),
-          shared_image->format() == viz::SinglePlaneFormat::kRGBA_F16
-              ? context_provider.ImageDecodeCache(kRGBA_F16_SkColorType)
-              : nullptr,
-          shared_image->color_space(), shared_image->format(),
-          cc::PlaybackImageProvider::RasterMode::kGpu,
+          context_provider.ImageDecodeCache(), shared_image->color_space(),
+          shared_image->format(), cc::PlaybackImageProvider::RasterMode::kGpu,
           context_provider_wrapper);
 
       lease->SetSyncToken(context_provider.RasterInterface()->RasterSharedImage(

@@ -4,12 +4,14 @@
 
 #import "components/autofill/ios/browser/autofill_agent.h"
 
+#import <cstdint>
 #import <optional>
 #import <string>
 #import <string_view>
 #import <variant>
 
 #import "base/apple/bundle_locations.h"
+#import "base/check_deref.h"
 #import "base/functional/callback_helpers.h"
 #import "base/json/json_writer.h"
 #import "base/memory/raw_ptr.h"
@@ -19,11 +21,14 @@
 #import "base/strings/string_number_conversions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
+#import "base/test/gmock_callback_support.h"
 #import "base/test/gtest_util.h"
 #import "base/test/ios/wait_util.h"
+#import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/test_future.h"
 #import "base/test/test_timeouts.h"
+#import "base/time/time.h"
 #import "base/values.h"
 #import "components/autofill/core/browser/autofill_field.h"
 #import "components/autofill/core/browser/data_model/payments/credit_card.h"
@@ -53,7 +58,9 @@
 #import "components/autofill/ios/browser/test_autofill_manager_injector.h"
 #import "components/autofill/ios/common/features.h"
 #import "components/autofill/ios/common/field_data_manager_factory_ios.h"
+#import "components/autofill/ios/form_util/form_activity_params.h"
 #import "components/autofill/ios/form_util/form_handlers_java_script_feature.h"
+#import "components/autofill/ios/form_util/test_form_activity_tab_helper.h"
 #import "components/feature_engagement/public/feature_constants.h"
 #import "components/prefs/pref_service.h"
 #import "ios/web/public/test/fakes/fake_browser_state.h"
@@ -69,6 +76,7 @@
 #import "third_party/ocmock/OCMock/OCMock.h"
 #import "third_party/ocmock/gtest_support.h"
 #import "ui/base/resource/resource_bundle.h"
+#import "ui/gfx/apple/owned_objc.h"
 #import "ui/gfx/geometry/rect.h"
 #import "ui/gfx/image/image_unittest_util.h"
 #import "url/gurl.h"
@@ -82,6 +90,7 @@ using autofill::FormRendererId;
 using autofill::Section;
 using autofill::SuggestionType;
 using ActivityType = autofill::FormActivityParams::ActivityType;
+using FieldType = autofill::FormActivityParams::FieldType;
 using base::test::ios::WaitUntilConditionOrTimeout;
 
 namespace {
@@ -104,6 +113,25 @@ class MockAutofillManager : public autofill::BrowserAutofillManager {
        std::optional<autofill::PasswordSuggestionRequest> password_request,
        autofill::AutofillManager::RendererEventPassKey pass_key),
       (override));
+  MOCK_METHOD(void,
+              OnTextFieldValueChanged,
+              (const autofill::FormData& form,
+               const autofill::FieldGlobalId& field_id,
+               base::TimeTicks timestamp,
+               autofill::AutofillManager::RendererEventPassKey pass_key),
+              (override));
+  MOCK_METHOD(void,
+              OnSelectControlSelectionChanged,
+              (const autofill::FormData& form,
+               const autofill::FieldGlobalId& field_id,
+               autofill::AutofillManager::RendererEventPassKey pass_key),
+              (override));
+  MOCK_METHOD(void,
+              OnFormSubmitted,
+              (const autofill::FormData& form,
+               autofill::mojom::SubmissionSource source,
+               autofill::AutofillManager::RendererEventPassKey pass_key),
+              (override));
 };
 
 constexpr char kTestFrameId[] = "11111111111111111111111111111111";
@@ -117,6 +145,9 @@ constexpr char kExtractFormsFunction[] = "autofill.extractForms";
 // Payload returned by `kExtractFormsFunction` that isn't valid JSON, which
 // makes form extraction yield `std::nullopt`.
 constexpr char kInvalidExtractedFormsJson[] = "not json";
+// Renderer ID of the field of the form described by
+// `ExtractedFormWithFieldJson()`.
+constexpr uint32_t kTestFieldRendererId = 2;
 
 // Returns the JSON payload `kExtractFormsFunction` returns when the main frame
 // contains `form_count` field-less forms, all named `kTestFormName`.
@@ -132,6 +163,38 @@ std::string ExtractedFormsJson(size_t form_count) {
     forms.Append(std::move(form));
   }
   return base::WriteJson(forms).value_or("");
+}
+
+// Returns the JSON payload `kExtractFormsFunction` returns when the main frame
+// contains a single form named `kTestFormName`, with a single focusable field
+// of `form_control_type` whose renderer ID is `kTestFieldRendererId`.
+std::string ExtractedFormWithFieldJson(std::string_view form_control_type) {
+  base::DictValue field;
+  field.Set("name", "field");
+  field.Set("renderer_id", base::NumberToString(kTestFieldRendererId));
+  field.Set("form_control_type", form_control_type);
+  field.Set("is_focusable", true);
+  base::DictValue form;
+  form.Set("name", kTestFormName);
+  form.Set("origin", kTestFrameOrigin);
+  form.Set("host_frame", kTestFrameId);
+  form.Set("renderer_id", "1");
+  form.Set("fields", base::ListValue().Append(std::move(field)));
+  return base::WriteJson(base::ListValue().Append(std::move(form)))
+      .value_or("");
+}
+
+// The type of a field in a form activity, and the control type that form
+// extraction reports for this field.
+struct FieldTypeTestParam {
+  FieldType field_type;
+  std::string_view form_control_type;
+};
+
+// Names each test after the control type of its field, e.g. "tel".
+std::string FieldTypeTestParamName(
+    const testing::TestParamInfo<FieldTypeTestParam>& info) {
+  return std::string(info.param.form_control_type);
 }
 
 // Returns the minimal FormData content for testing filling.
@@ -154,6 +217,13 @@ FormSuggestion* FormSuggestionWithPayload(
     base::WeakPtr<autofill::AutofillSuggestionDelegate> delegate) {
   FormSuggestionMetadata metadata;
   metadata.suggestion_delegate = delegate;
+  if (delegate) {
+    const std::optional<base::UnguessableToken> token =
+        autofill::DeserializeJavaScriptFrameId(kTestFrameId);
+    CHECK(token.has_value());
+    metadata.field_id = autofill::FieldGlobalId(
+        autofill::LocalFrameToken(*token), autofill::FieldRendererId(2));
+  }
   return [FormSuggestion suggestionWithValue:base::SysUTF16ToNSString(value)
                                   minorValue:nil
                           displayDescription:@""
@@ -267,6 +337,79 @@ class AutofillAgentTest : public web::WebTest {
         web::FakeWebFrame::CreateChildWebFrame();
     frame->set_browser_state(GetBrowserState());
     return frame;
+  }
+
+  web::FakeWebFrame* AddChildWebFrame(
+      const GURL& url = GURL("https://pay.example.com"),
+      const std::string& frame_id = web::kChildFakeFrameId) {
+    auto child_frame =
+        web::FakeWebFrame::Create(frame_id, /*is_main_frame=*/false, url);
+    child_frame->set_browser_state(GetBrowserState());
+    web::FakeWebFrame* raw_frame = child_frame.get();
+    AddWebFrame(std::move(child_frame));
+    return raw_frame;
+  }
+
+  autofill::LocalFrameToken FrameTokenForId(const std::string& frame_id) {
+    std::optional<base::UnguessableToken> token =
+        autofill::DeserializeJavaScriptFrameId(frame_id);
+    CHECK(token.has_value());
+    return autofill::LocalFrameToken(*token);
+  }
+
+  void ShowPopupWithSuggestion(
+      AutofillAgent* agent,
+      testing::StrictMock<autofill::MockAutofillSuggestionDelegate>& delegate,
+      const autofill::FormGlobalId& form_id,
+      const autofill::FieldGlobalId& field_id,
+      autofill::SuggestionType type =
+          autofill::SuggestionType::kCreditCardEntry,
+      autofill::FillingProduct filling_product =
+          autofill::FillingProduct::kCreditCard,
+      const std::u16string& label = u"card") {
+    EXPECT_CALL(delegate, OnSuggestionsShown).Times(1);
+    EXPECT_CALL(delegate, GetMainFillingProduct)
+        .WillRepeatedly(testing::Return(filling_product));
+    std::vector<autofill::Suggestion> suggestions = {
+        autofill::Suggestion(label, type)};
+    [agent showAutofillPopup:suggestions
+          suggestionDelegate:delegate.GetWeakPtr()
+                      formId:form_id
+                     fieldId:field_id];
+  }
+
+  bool SelectSuggestion(AutofillAgent* agent,
+                        FormSuggestion* suggestion,
+                        NSString* frame_id,
+                        FormRendererId form_id = FormRendererId(1),
+                        FieldRendererId field_id = FieldRendererId(2)) {
+    __block BOOL completion_called = NO;
+    [agent didSelectSuggestion:suggestion
+                       atIndex:0
+                          form:@"form"
+                formRendererID:form_id
+               fieldIdentifier:@"field"
+               fieldRendererID:field_id
+                       frameID:frame_id
+             completionHandler:^{
+               completion_called = YES;
+             }];
+    return completion_called;
+  }
+
+  FormSuggestion* BoundCreditCardSuggestion(
+      const FormSuggestionMetadata& metadata) {
+    return [FormSuggestion
+                suggestionWithValue:@"Visa **** 1111"
+                         minorValue:nil
+                 displayDescription:@""
+                               icon:nil
+                               type:autofill::SuggestionType::kCreditCardEntry
+                            payload:autofill::Suggestion::Guid("card-guid")
+        fieldByFieldFillingTypeUsed:autofill::FieldType::EMPTY_TYPE
+                     requiresReauth:NO
+         acceptanceA11yAnnouncement:nil
+                           metadata:metadata];
   }
 
   // Calls `checkIfSuggestionsAvailableForForm:` for a user-initiated focus on
@@ -515,45 +658,6 @@ TEST_F(AutofillAgentTest, DriverFillSpecificFormField) {
       u"__gCrWeb.callFunctionInGcrWeb('autofill', 'fillSpecificFormField', "
       u"[{\"renderer_id\":2,\"should_insert_at_cursor\":false,"
       u"\"value\":\"mattwashere\"}]);",
-      fake_main_frame_->GetLastJavaScriptCall());
-}
-
-// Tests that `ApplyFieldAction` with `kReplaceSelectionForAtMemory` dispatches
-// should_insert_at_cursor true to JS.
-TEST_F(AutofillAgentTest,
-       DriverFillSpecificFormField_ReplaceSelectionForAtMemory) {
-  autofill::FormFieldData field;
-  field.set_form_control_type(autofill::FormControlType::kInputText);
-  field.set_label(u"Card number");
-  field.set_name(u"number");
-  field.set_name_attribute(field.name());
-  field.set_id_attribute(u"number");
-  field.set_value(u"number_value");
-  field.set_is_autofilled_according_to_renderer(true);
-  field.set_renderer_id(FieldRendererId(2));
-
-  AutofillDriverIOS* main_frame_driver =
-      AutofillDriverIOS::FromWebStateAndWebFrame(
-          &fake_web_state_, fake_web_frames_manager_->GetMainWebFrame());
-  field.set_host_frame(main_frame_driver->GetFrameToken());
-
-  autofill::FormData form;
-  form.set_host_frame(main_frame_driver->GetFrameToken());
-  form.set_renderer_id(autofill::FormRendererId(1));
-  field.set_host_form_id(form.renderer_id());
-  form.set_fields({field});
-  main_frame_driver->FormsSeen({form}, {});
-
-  main_frame_driver->ApplyFieldAction(
-      autofill::mojom::FieldActionType::kReplaceSelectionForAtMemory,
-      autofill::mojom::ActionPersistence::kFill, field.global_id(),
-      u"replacement");
-
-  fake_web_state_.WasShown();
-  EXPECT_EQ(
-      u"__gCrWeb.callFunctionInGcrWeb('autofill', 'fillSpecificFormField', "
-      u"[{\"renderer_id\":2,\"should_insert_at_cursor\":true,"
-      u"\"value\":\"replacement\"}]);",
       fake_main_frame_->GetLastJavaScriptCall());
 }
 
@@ -1114,8 +1218,9 @@ TEST_F(AutofillAgentTest, showAutofillPopup_ShowVirtualCards) {
   EXPECT_NSEQ(@"Quicksilver ••1111", virtual_card_suggestion.minorValue);
   EXPECT_NSEQ(expiration_date_display_description,
               virtual_card_suggestion.displayDescription);
-  EXPECT_TRUE(
-      gfx::test::PlatformImagesEqual(virtual_card_suggestion.icon, visa_icon));
+  EXPECT_TRUE(gfx::test::PlatformImagesEqual(
+      ui::OwnedUIImage(virtual_card_suggestion.icon),
+      ui::OwnedUIImage(visa_icon)));
   EXPECT_EQ(autofill::SuggestionType::kVirtualCreditCardEntry,
             virtual_card_suggestion.type);
   EXPECT_EQ(autofill::Suggestion::Payload(), virtual_card_suggestion.payload);
@@ -1127,8 +1232,9 @@ TEST_F(AutofillAgentTest, showAutofillPopup_ShowVirtualCards) {
   EXPECT_NSEQ(nil, credit_card_suggestion.minorValue);
   EXPECT_NSEQ(expiration_date_display_description,
               credit_card_suggestion.displayDescription);
-  EXPECT_TRUE(
-      gfx::test::PlatformImagesEqual(credit_card_suggestion.icon, visa_icon));
+  EXPECT_TRUE(gfx::test::PlatformImagesEqual(
+      ui::OwnedUIImage(credit_card_suggestion.icon),
+      ui::OwnedUIImage(visa_icon)));
   EXPECT_EQ(autofill::SuggestionType::kCreditCardEntry,
             credit_card_suggestion.type);
   EXPECT_EQ(autofill::Suggestion::Payload(), credit_card_suggestion.payload);
@@ -1141,7 +1247,8 @@ TEST_F(AutofillAgentTest, showAutofillPopup_ShowVirtualCards) {
 TEST_F(AutofillAgentTest, showAutofillPopup_EmptyIconInCreditCardSuggestion) {
   // Deliberately initialize this as non-nil, as we are expecting it to be set
   // to nil by the test.
-  __block UIImage* completion_handler_icon = gfx::test::CreatePlatformImage();
+  __block UIImage* completion_handler_icon =
+      gfx::test::CreatePlatformImage().Get();
   ASSERT_NE(nil, completion_handler_icon);
 
   testing::NiceMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
@@ -1210,8 +1317,9 @@ TEST_F(AutofillAgentTest,
   [autofill_agent_ retrieveSuggestionsForForm:nil
                                      webState:&fake_web_state_
                             completionHandler:completionHandler];
-  EXPECT_TRUE(gfx::test::PlatformImagesEqual(completion_handler_icon,
-                                             network_icon_image));
+  EXPECT_TRUE(
+      gfx::test::PlatformImagesEqual(ui::OwnedUIImage(completion_handler_icon),
+                                     ui::OwnedUIImage(network_icon_image)));
 
   // Now set a custom icon, which should override the default.
   autofillSuggestions[0].custom_icon = custom_icon;
@@ -1222,8 +1330,9 @@ TEST_F(AutofillAgentTest,
   [autofill_agent_ retrieveSuggestionsForForm:nil
                                      webState:&fake_web_state_
                             completionHandler:completionHandler];
-  EXPECT_TRUE(gfx::test::PlatformImagesEqual(completion_handler_icon,
-                                             custom_icon.ToUIImage()));
+  EXPECT_TRUE(gfx::test::PlatformImagesEqual(
+      ui::OwnedUIImage(completion_handler_icon),
+      ui::OwnedUIImage(custom_icon.ToUIImage())));
 }
 
 // Tests that, when Autofill suggestions are made available to AutofillAgent,
@@ -1608,6 +1717,25 @@ TEST_F(AutofillAgentTest, FillData_UnknowFieldIdInResults) {
   web::test::WaitForBackgroundTasks();
 }
 
+// Tests that deferred form data is not sent when the target frame's driver is
+// deleted before the `WebState` becomes visible again.
+TEST_F(AutofillAgentTest, FillData_SkipsDeferredFillAfterDriverDeleted) {
+  ASSERT_FALSE(fake_web_state_.IsVisible());
+  [autofill_agent_ fillData:MinimalFormFieldDataForFilling()
+                    inFrame:fake_main_frame_
+             withActionType:autofill::mojom::FormActionType::kFill];
+
+  client_->GetAutofillDriverFactory().DeleteDriver(
+      fake_main_frame_->GetFrameId());
+
+  // Verify no fill JavaScript was dispatched to the frame after calling
+  // `WasShown()`.
+  fake_main_frame_->ClearJavaScriptCallHistory();
+  fake_web_state_.WasShown();
+
+  EXPECT_TRUE(fake_main_frame_->GetLastJavaScriptCall().empty());
+}
+
 // Tests selecting an autocomplete suggestion.
 TEST_F(AutofillAgentTest, DidSelectSuggestion_AutocompleteEntry) {
   FormRendererId form_id(1);
@@ -1736,14 +1864,13 @@ TEST_F(AutofillAgentTest, DidSelectSuggestion_RoutesToSuggestionBoundDelegate) {
                         formRendererID:FormRendererId(1)
                        fieldIdentifier:@"field_a"
                        fieldRendererID:FieldRendererId(2)
-                               frameID:@"frame_a"
+                               frameID:base::SysUTF8ToNSString(kTestFrameId)
                      completionHandler:^{
                      }];
 }
 
 // Tests selecting the Undo autofill suggestion.
 TEST_F(AutofillAgentTest, DidSelectSuggestion_Undo) {
-
   // Mock the suggestion delegate that will be called by the "Undo" action
   autofill::MockAutofillSuggestionDelegate mock_delegate;
   EXPECT_CALL(
@@ -2102,12 +2229,9 @@ TEST_F(AutofillAgentTest,
 TEST_F(AutofillAgentTest, ShowAutofillPopup_AttachesFormAndFieldIdToMetadata) {
   std::vector<autofill::Suggestion> suggestions = {
       autofill::Suggestion(u"test", autofill::SuggestionType::kAddressEntry)};
-  autofill::FormGlobalId form_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FormRendererId(123));
-  autofill::FieldGlobalId field_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FieldRendererId(456));
+  const autofill::LocalFrameToken frame_token = FrameTokenForId(kTestFrameId);
+  autofill::FormGlobalId form_id(frame_token, autofill::FormRendererId(123));
+  autofill::FieldGlobalId field_id(frame_token, autofill::FieldRendererId(456));
 
   __block std::vector<FormSuggestion*> received_suggestions;
   auto completionHandler = ^(NSArray<FormSuggestion*>* form_suggestions,
@@ -2158,12 +2282,12 @@ TEST_F(AutofillAgentTest,
       autofill::Suggestion(u"Address", autofill::SuggestionType::kAddressEntry),
       autofill::Suggestion(u"", u"", autofill::Suggestion::Icon::kUndo,
                            autofill::SuggestionType::kUndo)};
-  autofill::FormGlobalId form_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FormRendererId(123));
-  autofill::FieldGlobalId field_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FieldRendererId(456));
+  const std::optional<base::UnguessableToken> frame_token_raw =
+      autofill::DeserializeJavaScriptFrameId(kTestFrameId);
+  ASSERT_TRUE(frame_token_raw.has_value());
+  const autofill::LocalFrameToken frame_token(*frame_token_raw);
+  autofill::FormGlobalId form_id(frame_token, autofill::FormRendererId(123));
+  autofill::FieldGlobalId field_id(frame_token, autofill::FieldRendererId(456));
 
   __block std::vector<FormSuggestion*> received_suggestions;
   auto completionHandler = ^(NSArray<FormSuggestion*>* form_suggestions,
@@ -2238,12 +2362,9 @@ TEST_F(AutofillAgentTest,
        DidSelectSuggestion_UnboundSuggestionFallsBackToLastReceivedIds) {
   std::vector<autofill::Suggestion> suggestions = {autofill::Suggestion(
       u"test", autofill::SuggestionType::kCreditCardEntry)};
-  autofill::FormGlobalId form_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FormRendererId(123));
-  autofill::FieldGlobalId field_id(
-      autofill::LocalFrameToken(base::UnguessableToken::Create()),
-      autofill::FieldRendererId(456));
+  const autofill::LocalFrameToken frame_token = FrameTokenForId(kTestFrameId);
+  autofill::FormGlobalId form_id(frame_token, autofill::FormRendererId(123));
+  autofill::FieldGlobalId field_id(frame_token, autofill::FieldRendererId(456));
 
   testing::NiceMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
   [autofill_agent_ showAutofillPopup:suggestions
@@ -2271,3 +2392,642 @@ TEST_F(AutofillAgentTest,
                      completionHandler:^{
                      }];
 }
+
+// Tests that removing a child frame clears `_lastReceived*` fallback state so
+// subsequent unbound suggestions targeting that frame fail closed.
+TEST_F(AutofillAgentTest, FrameBecameUnavailableClearsChildFrameFallbackState) {
+  AddChildWebFrame();
+  const autofill::LocalFrameToken child_token =
+      FrameTokenForId(web::kChildFakeFrameId);
+  const autofill::FormGlobalId child_form(child_token, FormRendererId(10));
+  const autofill::FieldGlobalId child_field(child_token, FieldRendererId(20));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(autofill_agent_, mock_delegate, child_form,
+                          child_field);
+  EXPECT_EQ([autofill_agent_ mainFillingProduct],
+            autofill::FillingProduct::kCreditCard);
+
+  RemoveWebFrame(web::kChildFakeFrameId);
+
+  // Verify `_lastReceivedDelegate` and `_mostRecentSuggestions` were actually
+  // cleared by `webFramesManager:frameBecameUnavailable:`, independently of
+  // `didSelectSuggestion:` checking `GetFrameWithId`.
+  EXPECT_EQ([autofill_agent_ mainFillingProduct],
+            autofill::FillingProduct::kNone);
+
+  FormSuggestion* unbound_suggestion =
+      SimpleFormSuggestion(u"card", autofill::SuggestionType::kCreditCardEntry);
+  EXPECT_TRUE(SelectSuggestion(autofill_agent_, unbound_suggestion,
+                               base::SysUTF8ToNSString(web::kChildFakeFrameId),
+                               child_form.renderer_id,
+                               child_field.renderer_id));
+}
+
+// Tests that `webStateDestroyed:` clears `_lastReceived*` and cached suggestion
+// fallback state so subsequent unbound suggestions fail closed.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_FailsClosedAfterWebStateDestroyed) {
+  base::HistogramTester histogram_tester;
+  auto local_web_state = std::make_unique<web::FakeWebState>();
+  local_web_state->SetBrowserState(GetBrowserState());
+  local_web_state->SetContentIsHTML(true);
+  for (auto content_world : {web::ContentWorld::kIsolatedWorld,
+                             web::ContentWorld::kPageContentWorld}) {
+    local_web_state->SetWebFramesManager(
+        content_world, std::make_unique<web::FakeWebFramesManager>());
+  }
+  AutofillAgent* local_agent =
+      [[AutofillAgent alloc] initWithPrefService:prefs_.get()
+                                        webState:local_web_state.get()];
+
+  const autofill::LocalFrameToken main_token = FrameTokenForId(kTestFrameId);
+  const autofill::FormGlobalId main_form(main_token, FormRendererId(10));
+  const autofill::FieldGlobalId main_field(main_token, FieldRendererId(20));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(local_agent, mock_delegate, main_form, main_field);
+  EXPECT_EQ([local_agent mainFillingProduct],
+            autofill::FillingProduct::kCreditCard);
+
+  // Destroying the WebState triggers `webStateDestroyed:`, which resets
+  // `_lastReceived*` and cached fallback state.
+  local_web_state.reset();
+  EXPECT_EQ([local_agent mainFillingProduct], autofill::FillingProduct::kNone);
+
+  FormSuggestion* unbound_suggestion =
+      SimpleFormSuggestion(u"card", autofill::SuggestionType::kCreditCardEntry);
+  EXPECT_TRUE(SelectSuggestion(local_agent, unbound_suggestion,
+                               base::SysUTF8ToNSString(kTestFrameId),
+                               main_form.renderer_id, main_field.renderer_id));
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.SuggestionAcceptedFailureReasonIOS",
+      autofill::SuggestionAcceptedFailureReason::kNoFallbackState, 1);
+}
+
+// Tests that an unbound credit-card suggestion fails closed (invoking
+// completion and never calling `DidAcceptSuggestion`) when `frameID` mismatches
+// `_lastReceivedFieldId.frame_token`.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_UnboundCreditCardFailsClosedOnFrameMismatch) {
+  AddChildWebFrame(GURL("https://evil.example.com"));
+  const autofill::LocalFrameToken child_token =
+      FrameTokenForId(web::kChildFakeFrameId);
+  const autofill::FormGlobalId child_form(child_token, FormRendererId(30));
+  const autofill::FieldGlobalId child_field(child_token, FieldRendererId(40));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(autofill_agent_, mock_delegate, child_form,
+                          child_field);
+
+  // Mismatched `frameID` (main frame vs. child frame in `_lastReceived*`).
+  FormSuggestion* unbound_suggestion =
+      SimpleFormSuggestion(u"card", autofill::SuggestionType::kCreditCardEntry);
+  EXPECT_TRUE(SelectSuggestion(autofill_agent_, unbound_suggestion,
+                               base::SysUTF8ToNSString(kTestFrameId)));
+
+  RemoveWebFrame(web::kChildFakeFrameId);
+}
+
+// Tests that unbound payment suggestions (`kCreditCardEntry`,
+// `kVirtualCreditCardEntry`, and `kSaveAndFillCreditCardEntry`) fail closed
+// when `frameID` is empty.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_UnboundPaymentTypesFailClosedOnEmptyFrameId) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      autofill::features::kAutofillEnableBottomSheetScanCardAndFill);
+
+  AddChildWebFrame(GURL("https://evil.example.com"));
+  const autofill::LocalFrameToken child_token =
+      FrameTokenForId(web::kChildFakeFrameId);
+  const autofill::FormGlobalId child_form(child_token, FormRendererId(30));
+  const autofill::FieldGlobalId child_field(child_token, FieldRendererId(40));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(autofill_agent_, mock_delegate, child_form,
+                          child_field);
+
+  const autofill::SuggestionType kPaymentTypes[] = {
+      autofill::SuggestionType::kCreditCardEntry,
+      autofill::SuggestionType::kVirtualCreditCardEntry,
+      autofill::SuggestionType::kSaveAndFillCreditCardEntry,
+  };
+  for (autofill::SuggestionType type : kPaymentTypes) {
+    SCOPED_TRACE(static_cast<int>(type));
+    EXPECT_TRUE(SelectSuggestion(autofill_agent_,
+                                 SimpleFormSuggestion(u"card", type), @""));
+  }
+
+  RemoveWebFrame(web::kChildFakeFrameId);
+}
+
+// Tests that a bound suggestion whose `suggestion_delegate` has died fails
+// closed instead of falling back to `_lastReceivedDelegate`.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_BoundSuggestionWithDeadDelegateFailsClosed) {
+  const autofill::LocalFrameToken main_token = FrameTokenForId(kTestFrameId);
+  const autofill::FormGlobalId main_form(main_token, FormRendererId(10));
+  const autofill::FieldGlobalId main_field(main_token, FieldRendererId(20));
+
+  // Populate `_lastReceived*` with a live delegate on the same frame.
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> live_delegate;
+  EXPECT_CALL(live_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(autofill_agent_, live_delegate, main_form,
+                          main_field);
+
+  // Create a bound suggestion whose own `suggestion_delegate` dies before
+  // selection.
+  FormSuggestionMetadata stale_metadata;
+  {
+    testing::StrictMock<autofill::MockAutofillSuggestionDelegate> dead_delegate;
+    stale_metadata.suggestion_delegate = dead_delegate.GetWeakPtr();
+    stale_metadata.form_id = main_form;
+    stale_metadata.field_id = main_field;
+  }
+  ASSERT_FALSE(stale_metadata.suggestion_delegate);
+
+  base::HistogramTester histogram_tester;
+  EXPECT_TRUE(SelectSuggestion(autofill_agent_,
+                               BoundCreditCardSuggestion(stale_metadata),
+                               base::SysUTF8ToNSString(kTestFrameId),
+                               main_form.renderer_id, main_field.renderer_id));
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.SuggestionAcceptedFailureReasonIOS",
+      autofill::SuggestionAcceptedFailureReason::kDeadDelegate, 1);
+}
+
+// Tests that for a FormForest-flattened form (where `suggestion_delegate` and
+// `form_id` belong to the live main frame, while `field_id` belongs to a child
+// iframe), removing the child iframe causes `didSelectSuggestion:` to fail
+// closed even though `suggestion_delegate` is still alive.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_FlattenedChildFrameDeathFailsClosed) {
+  AddChildWebFrame();
+  const autofill::FormGlobalId main_form(FrameTokenForId(kTestFrameId),
+                                         FormRendererId(10));
+  const autofill::FieldGlobalId child_field(
+      FrameTokenForId(web::kChildFakeFrameId), FieldRendererId(20));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> main_delegate;
+  EXPECT_CALL(main_delegate, DidAcceptSuggestion).Times(0);
+
+  FormSuggestionMetadata flattened_metadata;
+  flattened_metadata.suggestion_delegate = main_delegate.GetWeakPtr();
+  flattened_metadata.form_id = main_form;
+  flattened_metadata.field_id = child_field;
+
+  // Remove the child iframe while the main frame and `main_delegate` stay live.
+  RemoveWebFrame(web::kChildFakeFrameId);
+
+  base::HistogramTester histogram_tester;
+  EXPECT_TRUE(SelectSuggestion(autofill_agent_,
+                               BoundCreditCardSuggestion(flattened_metadata),
+                               base::SysUTF8ToNSString(web::kChildFakeFrameId),
+                               main_form.renderer_id, child_field.renderer_id));
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.SuggestionAcceptedFailureReasonIOS",
+      autofill::SuggestionAcceptedFailureReason::kDeadFrame, 1);
+}
+
+// Tests that a non-payment suggestion with a non-empty `frameID` that
+// mismatches `field_id.frame_token` fails closed and records `kFrameMismatch`.
+TEST_F(AutofillAgentTest,
+       DidSelectSuggestion_NonPaymentMismatchedFrameIdFailsClosed) {
+  AddChildWebFrame(GURL("https://other.example.com"));
+  const autofill::LocalFrameToken child_token =
+      FrameTokenForId(web::kChildFakeFrameId);
+  const autofill::FormGlobalId child_form(child_token, FormRendererId(30));
+  const autofill::FieldGlobalId child_field(child_token, FieldRendererId(40));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion).Times(0);
+  ShowPopupWithSuggestion(autofill_agent_, mock_delegate, child_form,
+                          child_field, autofill::SuggestionType::kAddressEntry,
+                          autofill::FillingProduct::kAddress, u"123 Main St");
+
+  base::HistogramTester histogram_tester;
+  FormSuggestion* unbound_suggestion = SimpleFormSuggestion(
+      u"123 Main St", autofill::SuggestionType::kAddressEntry);
+  EXPECT_TRUE(SelectSuggestion(autofill_agent_, unbound_suggestion,
+                               base::SysUTF8ToNSString(kTestFrameId),
+                               child_form.renderer_id,
+                               child_field.renderer_id));
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.SuggestionAcceptedFailureReasonIOS",
+      autofill::SuggestionAcceptedFailureReason::kFrameMismatch, 1);
+}
+
+// Tests that removing an unrelated frame leaves `_lastReceived*` intact so
+// selecting a suggestion for the still-live frame succeeds.
+TEST_F(AutofillAgentTest,
+       FrameBecameUnavailable_UnrelatedFrameKeepsLastReceivedState) {
+  AddChildWebFrame(GURL("https://unrelated.example.com"));
+  const autofill::LocalFrameToken main_token = FrameTokenForId(kTestFrameId);
+  const autofill::FormGlobalId main_form(main_token, FormRendererId(10));
+  const autofill::FieldGlobalId main_field(main_token, FieldRendererId(20));
+
+  testing::StrictMock<autofill::MockAutofillSuggestionDelegate> mock_delegate;
+  EXPECT_CALL(mock_delegate, DidAcceptSuggestion(testing::_, testing::_,
+                                                 main_form, main_field))
+      .Times(1);
+  ShowPopupWithSuggestion(autofill_agent_, mock_delegate, main_form,
+                          main_field);
+
+  // Removing an unrelated child frame must not clear main-frame fallback state.
+  RemoveWebFrame(web::kChildFakeFrameId);
+
+  FormSuggestion* unbound_suggestion =
+      SimpleFormSuggestion(u"card", autofill::SuggestionType::kCreditCardEntry);
+  SelectSuggestion(autofill_agent_, unbound_suggestion,
+                   base::SysUTF8ToNSString(kTestFrameId), main_form.renderer_id,
+                   main_field.renderer_id);
+}
+
+// Tests that `frameBecameUnavailable:` clears `_pendingFormData` queued for
+// that frame while the WebState is hidden, so `WasShown()` does not attempt to
+// send fill data to the removed frame.
+TEST_F(AutofillAgentTest, FrameBecameUnavailable_ClearsPendingFormData) {
+  web::FakeWebFrame* raw_child_frame = AddChildWebFrame();
+
+  std::vector<autofill::FormFieldData::FillData> fill_data;
+  autofill::FormFieldData field;
+  field.set_form_control_type(autofill::FormControlType::kInputText);
+  field.set_name(u"number");
+  field.set_value(u"4242");
+  field.set_renderer_id(FieldRendererId(2));
+  fill_data.push_back(autofill::FormFieldData::FillData(field));
+
+  // WebState is hidden by default, so `fillData:inFrame:` queues
+  // `_pendingFormData` for `raw_child_frame`.
+  [autofill_agent_ fillData:fill_data
+                    inFrame:raw_child_frame
+             withActionType:autofill::mojom::FormActionType::kFill];
+
+  // Removing the child frame must clear `_pendingFormData` so a newly added
+  // frame with the same ID does not receive stale fill data on `WasShown`.
+  RemoveWebFrame(web::kChildFakeFrameId);
+  web::FakeWebFrame* raw_replacement_frame =
+      AddChildWebFrame(GURL("https://other.example.com"));
+
+  fake_web_state_.WasShown();
+
+  EXPECT_TRUE(raw_replacement_frame->GetLastJavaScriptCall().empty());
+}
+
+// Tests that `frameBecameUnavailable:` resets `_lastQueriedFieldID` and invokes
+// any pending `_suggestionsAvailableCompletion` with `NO` so callers do not
+// stall.
+TEST_F(AutofillAgentTest,
+       FrameBecameUnavailable_ResetsLastQueriedFieldAndCompletesPendingQuery) {
+  web::FakeWebFrame* raw_child_frame = AddChildWebFrame();
+
+  AutofillDriverIOS* child_driver = AutofillDriverIOS::FromWebStateAndWebFrame(
+      &fake_web_state_, raw_child_frame);
+  ASSERT_NE(nullptr, child_driver);
+
+  autofill::FormFieldData field;
+  field.set_form_control_type(autofill::FormControlType::kInputText);
+  field.set_name(u"card");
+  field.set_renderer_id(FieldRendererId(7));
+  field.set_is_focusable(true);
+  field.set_host_frame(child_driver->GetFrameToken());
+
+  autofill::FormData form;
+  form.set_host_frame(child_driver->GetFrameToken());
+  form.set_renderer_id(autofill::FormRendererId(3));
+  field.set_host_form_id(form.renderer_id());
+  form.set_fields({field});
+  child_driver->FormsSeen({form}, {});
+
+  const autofill::FieldGlobalId queried_field(child_driver->GetFrameToken(),
+                                              field.renderer_id());
+
+  __block BOOL completion_called = NO;
+  __block BOOL completion_success = YES;
+  [autofill_agent_
+      queryAutofillForForm:form
+           fieldIdentifier:field.renderer_id()
+                      type:autofill::FormActivityParams::ActivityType::kFocus
+                typedValue:@""
+                     frame:raw_child_frame->AsWeakPtr()
+                  webState:fake_web_state_.GetWeakPtr()
+         completionHandler:^(BOOL success) {
+           completion_called = YES;
+           completion_success = success;
+         }];
+
+  EXPECT_TRUE([autofill_agent_ isLastQueriedField:queried_field]);
+  EXPECT_FALSE(completion_called);
+
+  RemoveWebFrame(web::kChildFakeFrameId);
+
+  EXPECT_FALSE([autofill_agent_ isLastQueriedField:queried_field]);
+  EXPECT_TRUE(completion_called);
+  EXPECT_FALSE(completion_success);
+}
+
+// Tests that removing an unrelated frame leaves `_lastQueriedFieldID` intact
+// and does not complete the in-flight query.
+TEST_F(AutofillAgentTest,
+       FrameBecameUnavailable_UnrelatedFrameKeepsLastQueriedField) {
+  web::FakeWebFrame* raw_child_frame = AddChildWebFrame();
+  AddChildWebFrame(GURL("https://unrelated.example.com"),
+                   web::kChildFakeFrameId2);
+
+  AutofillDriverIOS* child_driver = AutofillDriverIOS::FromWebStateAndWebFrame(
+      &fake_web_state_, raw_child_frame);
+  ASSERT_NE(nullptr, child_driver);
+
+  autofill::FormFieldData field;
+  field.set_form_control_type(autofill::FormControlType::kInputText);
+  field.set_name(u"card");
+  field.set_renderer_id(FieldRendererId(7));
+  field.set_is_focusable(true);
+  field.set_host_frame(child_driver->GetFrameToken());
+
+  autofill::FormData form;
+  form.set_host_frame(child_driver->GetFrameToken());
+  form.set_renderer_id(autofill::FormRendererId(3));
+  field.set_host_form_id(form.renderer_id());
+  form.set_fields({field});
+  child_driver->FormsSeen({form}, {});
+
+  const autofill::FieldGlobalId queried_field(child_driver->GetFrameToken(),
+                                              field.renderer_id());
+
+  __block BOOL completion_called = NO;
+  [autofill_agent_
+      queryAutofillForForm:form
+           fieldIdentifier:field.renderer_id()
+                      type:autofill::FormActivityParams::ActivityType::kFocus
+                typedValue:@""
+                     frame:raw_child_frame->AsWeakPtr()
+                  webState:fake_web_state_.GetWeakPtr()
+         completionHandler:^(BOOL success) {
+           completion_called = YES;
+         }];
+
+  EXPECT_TRUE([autofill_agent_ isLastQueriedField:queried_field]);
+  EXPECT_FALSE(completion_called);
+
+  RemoveWebFrame(web::kChildFakeFrameId2);
+
+  EXPECT_TRUE([autofill_agent_ isLastQueriedField:queried_field]);
+  EXPECT_FALSE(completion_called);
+}
+
+// Test fixture for the form activity that `AutofillAgent` reports to
+// `BrowserAutofillManager`.
+class AutofillAgentFormActivityTest : public AutofillAgentTest {
+ public:
+  void SetUp() override {
+    AutofillAgentTest::SetUp();
+    // The injector needs the `AutofillClientIOS` and the main frame, which
+    // `AutofillAgentTest::SetUp()` creates.
+    injector_.emplace(&fake_web_state_);
+    // `AutofillAgent` ignores form activity in frames that it hasn't processed.
+    main_frame_driver().set_processed(true);
+  }
+
+  AutofillDriverIOS& main_frame_driver() {
+    return CHECK_DEREF(AutofillDriverIOS::FromWebStateAndWebFrame(
+        &fake_web_state_, fake_main_frame_));
+  }
+
+  MockAutofillManager& main_frame_manager() {
+    return CHECK_DEREF(injector_->GetForMainFrame());
+  }
+
+  // Returns the global ID of the field described by
+  // `ExtractedFormWithFieldJson()`.
+  autofill::FieldGlobalId field_id() {
+    return {main_frame_driver().GetFrameToken(),
+            FieldRendererId(kTestFieldRendererId)};
+  }
+
+  // Registers a form activity of `type` in the main frame, in the field of
+  // `field_type` described by `ExtractedFormWithFieldJson(form_control_type)`,
+  // which form extraction in the main frame then returns.
+  void RegisterFormActivity(ActivityType type,
+                            FieldType field_type,
+                            std::string_view form_control_type,
+                            bool has_user_gesture) {
+    extracted_forms_ =
+        base::Value(ExtractedFormWithFieldJson(form_control_type));
+    fake_main_frame_->AddJsResultForFunctionCall(&extracted_forms_,
+                                                 kExtractFormsFunction);
+
+    autofill::FormActivityParams params;
+    params.frame_id = kTestFrameId;
+    params.form_name = kTestFormName;
+    params.form_renderer_id = FormRendererId(1);
+    params.field_identifier = "field";
+    params.field_renderer_id = FieldRendererId(kTestFieldRendererId);
+    params.field_type = field_type;
+    params.type = type;
+    params.has_user_gesture = has_user_gesture;
+    autofill::TestFormActivityTabHelper(&fake_web_state_)
+        .FormActivityRegistered(fake_main_frame_, params);
+  }
+
+ private:
+  // Result of form extraction in the main frame, which `FakeWebFrame` points
+  // to.
+  base::Value extracted_forms_;
+  std::optional<autofill::TestAutofillManagerInjectorIOS<
+      testing::NiceMock<MockAutofillManager>>>
+      injector_;
+};
+
+// Tests that 'change' events in text fields are not reported to
+// `BrowserAutofillManager`, which already got the 'input' events before them.
+TEST_F(AutofillAgentFormActivityTest, ChangeInTextFieldNotReported) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kChange, FieldType::kText, "text",
+                       /*has_user_gesture=*/true);
+  web::test::WaitForBackgroundTasks();
+}
+
+// Tests that 'input' events in fields that aren't text fields, such as date
+// fields, are not reported to `BrowserAutofillManager`.
+TEST_F(AutofillAgentFormActivityTest, InputInDateFieldNotReported) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kInput, FieldType::kDate, "date",
+                       /*has_user_gesture=*/true);
+  web::test::WaitForBackgroundTasks();
+}
+
+// Tests that 'input' events in <select> fields are not reported.
+TEST_F(AutofillAgentFormActivityTest, InputInSelectFieldNotReported) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+  EXPECT_CALL(main_frame_manager(), OnSelectControlSelectionChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kInput, FieldType::kSelectOne,
+                       "select-one", /*has_user_gesture=*/true);
+  web::test::WaitForBackgroundTasks();
+}
+
+// Tests that <select> changes are reported if the feature is enabled.
+TEST_F(AutofillAgentFormActivityTest,
+       SelectionChangeReportedWithFeatureEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  base::test::TestFuture<void> selection_changed;
+  EXPECT_CALL(main_frame_manager(), OnSelectControlSelectionChanged(
+                                        testing::_, field_id(), testing::_))
+      .WillOnce(base::test::RunOnceClosure(selection_changed.GetCallback()));
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kChange, FieldType::kSelectOne,
+                       "select-one", /*has_user_gesture=*/true);
+
+  EXPECT_TRUE(selection_changed.Wait());
+}
+
+// Tests that <select> changes are not reported if the feature is disabled.
+TEST_F(AutofillAgentFormActivityTest,
+       SelectionChangeNotReportedWithFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+  EXPECT_CALL(main_frame_manager(), OnSelectControlSelectionChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kChange, FieldType::kSelectOne,
+                       "select-one", /*has_user_gesture=*/true);
+  web::test::WaitForBackgroundTasks();
+}
+
+// Tests that <select> changes without a user gesture are not reported.
+TEST_F(AutofillAgentFormActivityTest,
+       SelectionChangeWithoutUserGestureNotReported) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+  EXPECT_CALL(main_frame_manager(), OnSelectControlSelectionChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kChange, FieldType::kSelectOne,
+                       "select-one", /*has_user_gesture=*/false);
+  web::test::WaitForBackgroundTasks();
+}
+
+// Tests that a `form.removal` message only reporting the last interacted form
+// as hidden triggers a submission detection.
+TEST_F(AutofillAgentFormActivityTest, HiddenLastInteractedFormSubmitted) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionHiddenFormsIos);
+  base::test::TestFuture<void> text_field_value_changed;
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged)
+      .WillOnce(
+          base::test::RunOnceClosure(text_field_value_changed.GetCallback()));
+  RegisterFormActivity(ActivityType::kInput, FieldType::kText, "text",
+                       /*has_user_gesture=*/true);
+  ASSERT_TRUE(text_field_value_changed.Wait());
+
+  base::test::TestFuture<void> form_submitted;
+  EXPECT_CALL(main_frame_manager(),
+              OnFormSubmitted(testing::_,
+                              autofill::mojom::SubmissionSource::XHR_SUCCEEDED,
+                              testing::_))
+      .WillOnce(base::test::RunOnceClosure(form_submitted.GetCallback()));
+  autofill::FormRemovalParams params;
+  params.frame_id = kTestFrameId;
+  params.hidden_forms = {FormRendererId(1)};
+  autofill::TestFormActivityTabHelper(&fake_web_state_)
+      .FormRemovalRegistered(fake_main_frame_, params);
+
+  EXPECT_TRUE(form_submitted.Wait());
+}
+
+// Test fixture for 'input' events in "text" and "password" fields.
+class AutofillAgentTextFieldInputTest
+    : public AutofillAgentFormActivityTest,
+      public testing::WithParamInterface<FieldTypeTestParam> {};
+
+// Tests that 'input' events in "text" and "password" fields are reported to
+// `BrowserAutofillManager`, even if `kAutofillSubmissionDetectionIframesIos` is
+// disabled.
+TEST_P(AutofillAgentTextFieldInputTest, ReportedWithFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kAutofillSubmissionDetectionIframesIos);
+  base::test::TestFuture<void> text_field_value_changed;
+  EXPECT_CALL(
+      main_frame_manager(),
+      OnTextFieldValueChanged(testing::_, field_id(), testing::_, testing::_))
+      .WillOnce(
+          base::test::RunOnceClosure(text_field_value_changed.GetCallback()));
+
+  RegisterFormActivity(ActivityType::kInput, GetParam().field_type,
+                       GetParam().form_control_type,
+                       /*has_user_gesture=*/true);
+
+  EXPECT_TRUE(text_field_value_changed.Wait());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    AutofillAgentTextFieldInputTest,
+    testing::Values(FieldTypeTestParam{FieldType::kText, "text"},
+                    FieldTypeTestParam{FieldType::kObfuscated, "password"}),
+    FieldTypeTestParamName);
+
+// Test fixture for 'input' events in text fields other than "text" and
+// "password" fields.
+class AutofillAgentOtherTextFieldInputTest
+    : public AutofillAgentFormActivityTest,
+      public testing::WithParamInterface<FieldTypeTestParam> {};
+
+// Tests that 'input' events in tel, number, email, search and url fields are
+// reported to `BrowserAutofillManager` if
+// `kAutofillSubmissionDetectionIframesIos` is enabled.
+TEST_P(AutofillAgentOtherTextFieldInputTest, ReportedWithFeatureEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      kAutofillSubmissionDetectionIframesIos);
+  base::test::TestFuture<void> text_field_value_changed;
+  EXPECT_CALL(
+      main_frame_manager(),
+      OnTextFieldValueChanged(testing::_, field_id(), testing::_, testing::_))
+      .WillOnce(
+          base::test::RunOnceClosure(text_field_value_changed.GetCallback()));
+
+  RegisterFormActivity(ActivityType::kInput, GetParam().field_type,
+                       GetParam().form_control_type,
+                       /*has_user_gesture=*/true);
+
+  EXPECT_TRUE(text_field_value_changed.Wait());
+}
+
+// Tests that 'input' events in tel, number, email, search and url fields are
+// not reported to `BrowserAutofillManager` if
+// `kAutofillSubmissionDetectionIframesIos` is disabled.
+TEST_P(AutofillAgentOtherTextFieldInputTest, NotReportedWithFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kAutofillSubmissionDetectionIframesIos);
+  EXPECT_CALL(main_frame_manager(), OnTextFieldValueChanged).Times(0);
+
+  RegisterFormActivity(ActivityType::kInput, GetParam().field_type,
+                       GetParam().form_control_type,
+                       /*has_user_gesture=*/true);
+  web::test::WaitForBackgroundTasks();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    AutofillAgentOtherTextFieldInputTest,
+    testing::Values(FieldTypeTestParam{FieldType::kEmail, "email"},
+                    FieldTypeTestParam{FieldType::kNumber, "number"},
+                    FieldTypeTestParam{FieldType::kSearch, "search"},
+                    FieldTypeTestParam{FieldType::kTel, "tel"},
+                    FieldTypeTestParam{FieldType::kUrl, "url"}),
+    FieldTypeTestParamName);

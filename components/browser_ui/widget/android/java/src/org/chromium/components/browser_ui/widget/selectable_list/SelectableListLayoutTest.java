@@ -5,6 +5,7 @@
 package org.chromium.components.browser_ui.widget.selectable_list;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
@@ -17,6 +18,7 @@ import android.view.View.MeasureSpec;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import androidx.core.view.ViewCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.junit.Before;
@@ -171,6 +173,30 @@ public class SelectableListLayoutTest {
         assertToolbarPadding(expectedPaddingDp(innerWidthDp));
         assertEquals(dpToPx(expectedPaddingDp(innerWidthDp)), mRecyclerView.getPaddingStart());
         assertEquals(dpToPx(expectedPaddingDp(innerWidthDp)), mRecyclerView.getPaddingEnd());
+    }
+
+    @Test
+    public void defaultFocusHighlightDisabledOnContainerViews() {
+        initializeLayout(/* itemCount= */ 0);
+        mLayout.initializeEmptyStateView(
+                R.drawable.test_ic_more_vert_black_24dp, R.string.test_toolbar_title, "");
+
+        assertTrue(mLayout.isFocusable());
+        assertTrue(mLayout.isFocusableInTouchMode());
+        assertFalse(mLayout.getDefaultFocusHighlightEnabled());
+        assertFalse(mToolbar.getDefaultFocusHighlightEnabled());
+        assertFalse(
+                mLayout.findViewById(R.id.empty_state_container).getDefaultFocusHighlightEnabled());
+    }
+
+    @Test
+    public void toolbarTitle_screenReaderFocusableWithoutKeyboardFocus() {
+        initializeLayout(/* itemCount= */ 1);
+        TextView title = findTitleView();
+
+        assertFalse(title.isFocusable());
+        assertFalse(title.isFocusableInTouchMode());
+        assertTrue(ViewCompat.isScreenReaderFocusable(title));
     }
 
     private void initializeLayout(int itemCount) {

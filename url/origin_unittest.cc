@@ -9,7 +9,9 @@
 
 #include <type_traits>
 
+#include "base/base64.h"
 #include "base/memory/raw_ptr.h"
+#include "base/pickle.h"
 #include "base/test/scoped_feature_list.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -270,13 +272,13 @@ TEST_F(OriginTest, Serialization) {
       {"git:/", "null", "null [internally: (nonce TBD) anonymous]"},
       {"git://host/path", "null", "null [internally: (nonce TBD) anonymous]"},
       {"local-and-standard://host/path", "local-and-standard://host"},
-      // A port is omitted if the scheme doesn't have the default port.
-      // See SchemeHostPort::SerializeInternal for details.
+      // `SCHEME_WITH_HOST` schemes do not support ports.
       {"local-and-standard://host:123/path", "local-and-standard://host"},
       {"standard-but-noaccess://host/path", "null",
        "null [internally: (nonce TBD) anonymous]"},
       {"local-but-nonstandard://host/path", "local-but-nonstandard://host"},
-      {"local-but-nonstandard://host:123/path", "local-but-nonstandard://host"},
+      {"local-but-nonstandard://host:123/path",
+       "local-but-nonstandard://host:123"},
   };
   for (const auto& test_case : cases) {
     TestSerialization(test_case);
@@ -392,7 +394,11 @@ TEST_F(OriginTest, UnsafelyCreateUniqueOnInvalidInput) {
                {"host-only", "\r", 0},
                {"host-only", "example.com", 22},
                {"host-only", "", 0},  // Only file: may have an empty host.
-               {"file", "", 123}};    // file: shouldn't have a port.
+               {"HTTPS", "example.com", 443},
+               {"STANDARD-BUT-NOACCESS", "example.com", 0},
+               {"local-but-nonstandard", "", 1},
+               {"local-but-nonstandard", "\x15", 0},
+               {"file", "", 123}};  // file: shouldn't have a port.
 
   for (const auto& test : cases) {
     SCOPED_TRACE(testing::Message()
@@ -743,6 +749,12 @@ TEST_F(OriginTest, DeserializeInvalid) {
   EXPECT_EQ(std::nullopt, Deserialize("0123456789"));
   EXPECT_EQ(std::nullopt, Deserialize("https://a.com"));
   EXPECT_EQ(std::nullopt, Deserialize("https://192.168.1.1"));
+
+  // A non-opaque origin needs a valid tuple. "data:,foo" is a valid URL, but it
+  // doesn't have a valid tuple.
+  base::Pickle pickle;
+  pickle.WriteString("data:,foo");
+  EXPECT_EQ(std::nullopt, Deserialize(base::Base64Encode(pickle.AsBytes())));
 }
 
 TEST_F(OriginTest, SerializeTBDNonce) {

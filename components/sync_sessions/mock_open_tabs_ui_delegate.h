@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
-#include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
 #include "components/sessions/core/session_id.h"
 #include "components/sync_sessions/open_tabs_ui_delegate.h"
@@ -33,33 +32,28 @@ class MockOpenTabsUIDelegate : public OpenTabsUIDelegate {
 
   ~MockOpenTabsUIDelegate() override;
 
-  MOCK_METHOD(bool,
+  MOCK_METHOD(std::vector<const SyncedSession*>,
               GetAllForeignSessions,
-              ((std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>> *
-                sessions),
-               ForeignSessionFilter filter),
+              (ForeignSessionFilter filter),
               (override));
   MOCK_METHOD((base::flat_map<std::string, base::Time>),
               GetAllForeignSessionLastModifiedTimes,
               (),
               (const, override));
-  MOCK_METHOD(bool,
+  MOCK_METHOD(const sessions::SessionTab*,
               GetForeignTab,
-              (const std::string& tag,
-               SessionID tab_id,
-               const sessions::SessionTab** tab),
+              (const std::string& tag, SessionID tab_id),
               (override));
   MOCK_METHOD(void, DeleteForeignSession, (const std::string& tag), (override));
   MOCK_METHOD(std::vector<const sessions::SessionWindow*>,
               GetForeignSession,
               (const std::string& tag),
               (override));
-  MOCK_METHOD(bool,
+  MOCK_METHOD(std::vector<const sessions::SessionTab*>,
               GetForeignSessionTabs,
-              (const std::string& tag,
-               std::vector<const sessions::SessionTab*>* tabs),
+              (const std::string& tag),
               (override));
-  MOCK_METHOD(bool, GetLocalSession, (const SyncedSession** local), (override));
+  MOCK_METHOD(const SyncedSession*, GetLocalSession, (), (override));
 };
 
 }  // namespace sync_sessions

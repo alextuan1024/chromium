@@ -38,6 +38,8 @@
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/test/base/testing_profile_manager.h"
+#include "chromeos/ash/components/system/fake_statistics_provider.h"
+#include "chromeos/ash/components/system/statistics_provider.h"
 #include "components/account_id/account_id_literal.h"
 #include "components/session_manager/test/user_session_test_environment.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
@@ -205,6 +207,14 @@ class TestAmbientObserver
 
 class PersonalizationAppAmbientProviderImplTest : public ChromeAshTestBase {
  public:
+  // ChromeAshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    ChromeAshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). SetUp()
+    // registers and logs in a user to UserManager by itself.
+    init_params.use_legacy_login = true;
+  }
+
   PersonalizationAppAmbientProviderImplTest()
       : ChromeAshTestBase(std::make_unique<content::BrowserTaskEnvironment>(
             base::test::TaskEnvironment::TimeSource::MOCK_TIME)),

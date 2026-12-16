@@ -77,6 +77,7 @@
 #include "components/user_prefs/user_prefs.h"
 #include "components/webauthn/content/browser/immediate_request_rate_limiter.h"
 #include "components/webauthn/core/browser/passkey_model.h"
+#include "components/webauthn/core/browser/webauthn_metrics_util.h"
 #include "content/public/browser/authenticator_request_client_delegate.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/global_routing_id.h"
@@ -652,11 +653,11 @@ void ChromeAuthenticatorRequestDelegate::OnTransactionSuccessful(
     }
     switch (request_type) {
       case device::FidoRequestType::kGetAssertion:
-        RecordGPMGetAssertionEvent(
+        webauthn::metrics::RecordGPMGetAssertionEvent(
             webauthn::metrics::GPMGetAssertionEvents::kSuccess);
         break;
       case device::FidoRequestType::kMakeCredential:
-        RecordGPMMakeCredentialEvent(
+        webauthn::metrics::RecordGPMMakeCredentialEvent(
             webauthn::metrics::GPMMakeCredentialEvents::kSuccess);
         break;
     }
@@ -820,7 +821,7 @@ void ChromeAuthenticatorRequestDelegate::MaybeStartPasswordFetch(
     }
     password_fetcher_ = PasswordCredentialFetcher::Create(GetRenderFrameHost());
     password_fetcher_->FetchPasswords(
-        origin.GetURL(),
+        origin,
         base::BindOnce(
             &ChromeAuthenticatorRequestDelegate::OnPasswordCredentialsReceived,
             AsWeakPtr()));
@@ -1507,10 +1508,9 @@ bool ChromeAuthenticatorRequestDelegate::ShouldCreateInICloudKeychain(
   if (request_is_for_google_com || is_icloud_keychain_configured) {
     return true;
   }
-  return base::FeatureList::IsEnabled(
-      is_active_profile_authenticator_user
-          ? device::kWebAuthnICloudKeychainForActiveWithoutDrive
-          : device::kWebAuthnICloudKeychainForInactiveWithoutDrive);
+  return !is_active_profile_authenticator_user &&
+         base::FeatureList::IsEnabled(
+             device::kWebAuthnICloudKeychainForInactiveWithoutDrive);
 }
 
 void ChromeAuthenticatorRequestDelegate::ConfigureNSWindow(

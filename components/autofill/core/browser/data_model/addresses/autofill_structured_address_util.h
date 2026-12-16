@@ -245,8 +245,7 @@ std::string CaptureTypeWithPatternOptional(
 //    incorrectly tagged fields).
 // 2. The value is expected to be a full country name.
 //    It attempts to find a matching country code from the name.
-std::string ParseCountry(std::u16string_view value,
-                         std::string_view app_locale);
+std::string ParseCountry(std::u16string_view value);
 
 // Returns true of both vectors contain the same tokens in the same order.
 bool AreSortedTokensEqual(const std::vector<AddressToken>& first,

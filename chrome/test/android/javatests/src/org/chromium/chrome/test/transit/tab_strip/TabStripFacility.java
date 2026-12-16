@@ -4,6 +4,8 @@
 
 package org.chromium.chrome.test.transit.tab_strip;
 
+import static org.chromium.base.test.transit.Condition.fulfilled;
+import static org.chromium.base.test.transit.Condition.notFulfilled;
 import static org.chromium.base.test.transit.Condition.whether;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
@@ -17,16 +19,30 @@ import org.chromium.build.annotations.Initializer;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.compositor.layouts.components.CompositorButton;
+import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutGroupTitle;
+import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutHelper;
 import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutHelperManager;
+import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutTab;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tab.TabId;
+import org.chromium.chrome.browser.tabmodel.TabGroupMergeNotificationType;
+import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.test.transit.ntp.IncognitoNewTabPageStation;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.BasePageStation;
 import org.chromium.chrome.test.transit.page.CtaPageStation;
 import org.chromium.chrome.test.transit.tab_search.TabSearchOverlayFacility;
+import org.chromium.chrome.test.transit.tabmodel.TabGroupCreatedCondition;
+import org.chromium.chrome.test.transit.tabmodel.TabModelSelectedCondition;
+import org.chromium.chrome.test.transit.tabmodel.TabsPinnedStatusCondition;
+import org.chromium.components.tab_groups.TabGroupId;
+import org.chromium.ui.base.LocalizationUtils;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The horizontal tab strip of tablets and desktop, entered with {@link
@@ -42,8 +58,11 @@ import org.chromium.chrome.test.transit.tab_search.TabSearchOverlayFacility;
  */
 @NullMarked
 public class TabStripFacility<HostStationT extends CtaPageStation> extends Facility<HostStationT> {
-    // Same timeout as TabStripUtils.clickNewTabButton().
+    // Creating and loading a new tab can exceed Transit's default timeout.
     private static final long NEW_TAB_TIMEOUT_MS = 10000L;
+
+    // How far after the new tab button openContextMenu() long-presses.
+    private static final float EMPTY_SPACE_OFFSET_DP = 50f;
 
     public Element<StripLayoutHelperManager> stripLayoutHelperManagerElement;
     public StripViewElement<CompositorButton> newTabButtonElement;
@@ -109,6 +128,25 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
         return noopTo().enterFacility(new StripTabFacility<>(this, tabId));
     }
 
+    /** Expects the host Station's tab to be clickable on the strip, see {@link #expectTab(int)}. */
+    public StripTabFacility<HostStationT> expectCurrentTab() {
+        return expectTab(mHostStation.getTab().getId());
+    }
+
+    /** Expects the title of the tab group {@code tabGroupId} to be clickable on the strip. */
+    public StripGroupTitleFacility<HostStationT> expectGroupTitle(TabGroupId tabGroupId) {
+        return noopTo().enterFacility(new StripGroupTitleFacility<>(this, tabGroupId));
+    }
+
+    public StripLayoutHelperManager getStripLayoutHelperManager() {
+        return stripLayoutHelperManagerElement.value();
+    }
+
+    /** Returns the {@link StripLayoutHelper} of the host Station's model (regular or incognito). */
+    public StripLayoutHelper getStripLayoutHelper() {
+        return getStripLayoutHelperManager().getStripLayoutHelper(mHostStation.isIncognito());
+    }
+
     /**
      * Outcome: the strip is fully shown and settled, see {@link StripViewCondition}. It's already
      * reached if the strip is settled before the Trigger.
@@ -132,7 +170,7 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
         return newTabButtonElement
                 .clickTo()
                 .withTimeout(NEW_TAB_TIMEOUT_MS)
-                .arriveAt(RegularNewTabPageStation.newBuilder().initOpeningNewTab().build());
+                .reach(RegularNewTabPageStation.newBuilder().inNewTab());
     }
 
     /** Clicks the new tab button of the incognito strip and arrives at the new tab's NTP. */
@@ -141,7 +179,7 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
         return newTabButtonElement
                 .clickTo()
                 .withTimeout(NEW_TAB_TIMEOUT_MS)
-                .arriveAt(IncognitoNewTabPageStation.newBuilder().initOpeningNewTab().build());
+                .reach(IncognitoNewTabPageStation.newBuilder().inNewTab());
     }
 
     /**
@@ -154,6 +192,23 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
      */
     public <PageStationT extends CtaPageStation> PageStationT switchModel(
             BasePageStation.Builder<PageStationT> destinationBuilder) {
+        return switchModelTo().reach(otherModelSelected(destinationBuilder));
+    }
+
+    /** Starts a Trip clicking the model selector button. Reach {@link #otherModelSelected}. */
+    public TripBuilder switchModelTo() {
+        assert modelSelectorButtonElement != null : "No incognito tabs in this window";
+        return modelSelectorButtonElement.clickTo();
+    }
+
+    /**
+     * Outcome: the other model (regular or incognito) is selected and shows its selected tab.
+     *
+     * @param destinationBuilder Builder of the expected {@link CtaPageStation}, e.g. {@code
+     *     WebPageStation.newBuilder()}.
+     */
+    public <PageStationT extends CtaPageStation> Outcome<PageStationT> otherModelSelected(
+            BasePageStation.Builder<PageStationT> destinationBuilder) {
         boolean expectIncognito = !mHostStation.isIncognito();
         @Nullable Tab otherModelTab =
                 ThreadUtils.runOnUiThreadBlocking(
@@ -163,35 +218,38 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
                                                 .getTabModelSelector()
                                                 .getModel(expectIncognito)));
         assert otherModelTab != null : "No selected tab in the other model";
-        return switchModelTo()
-                .arriveAt(
-                        destinationBuilder
-                                .withIncognito(expectIncognito)
-                                .withTabAlreadySelected(otherModelTab)
-                                .build());
+        return destinationBuilder
+                .withIncognito(expectIncognito)
+                .inTab(otherModelTab)
+                .andWaitFor(
+                        new TabModelSelectedCondition(
+                                mHostStation.tabModelSelectorElement, expectIncognito));
     }
 
     /**
-     * Starts a Trip clicking the model selector button, which waits for the other model (regular or
-     * incognito) to be selected.
-     *
-     * <p>Prefer {@link #switchModel}. Completing this Trip without arriving at a Station of the
-     * other model leaves the host Station on the wrong model; only legacy tests should do that.
+     * Long-presses the empty space after the new tab button and opens the tab strip context menu.
      */
-    public TripBuilder switchModelTo() {
-        assert modelSelectorButtonElement != null : "No incognito tabs in this window";
-        boolean expectIncognito = !mHostStation.isIncognito();
-        return modelSelectorButtonElement
-                .clickTo()
-                .waitForAnd(
-                        SimpleConditions.uiThreadCondition(
-                                (expectIncognito ? "Incognito" : "Regular") + " model selected",
-                                mHostStation.tabModelSelectorElement,
-                                selector ->
-                                        whether(
-                                                selector.isIncognitoSelected() == expectIncognito,
-                                                "isIncognitoSelected=%b",
-                                                selector.isIncognitoSelected())));
+    public TabStripContextMenuFacility<HostStationT> openContextMenu() {
+        return runOnUiThreadTo(
+                        () -> {
+                            StripLayoutHelperManager manager =
+                                    stripLayoutHelperManagerElement.value();
+                            CompositorButton newTabButton = newTabButtonElement.value();
+                            // See StripLayoutHelper#getViewAtPositionX().
+                            float x =
+                                    LocalizationUtils.isLayoutRtl()
+                                            ? newTabButton.getDrawX() - EMPTY_SPACE_OFFSET_DP
+                                            : newTabButton.getDrawX()
+                                                    + newTabButton.getWidth()
+                                                    + EMPTY_SPACE_OFFSET_DP;
+                            float y = manager.getHeight() / 2;
+                            assert x >= 0
+                                            && x <= manager.getWidth()
+                                            && manager.getClickedViewForTesting(x, y) == null
+                                    : "No empty space at x=" + x;
+                            manager.simulateLongPress(x, y);
+                        })
+                .enterFacility(new TabStripContextMenuFacility<>());
     }
 
     /** Clicks the tab search button and opens the Tab Search overlay. */
@@ -201,6 +259,135 @@ public class TabStripFacility<HostStationT extends CtaPageStation> extends Facil
                 .clickTo()
                 .withTimeout(TabSearchOverlayFacility.OPEN_TIMEOUT_MS)
                 .enterFacility(new TabSearchOverlayFacility<>());
+    }
+
+    /**
+     * Pins the unpinned tabs at {@code indices} programmatically and waits until they are pinned
+     * and the strip settles.
+     */
+    public void pinTabsFast(int... indices) {
+        assert indices.length > 0 : "Must specify at least one tab index to pin";
+        TabModel model = mHostStation.getTabModel();
+        List<@TabId Integer> tabIds = new ArrayList<>(indices.length);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    for (int index : indices) {
+                        Tab tab = model.getTabAt(index);
+                        assert tab != null : "No tab at index " + index;
+                        assert !tab.getIsPinned()
+                                : "Tab "
+                                        + tab.getId()
+                                        + " at index "
+                                        + index
+                                        + " is already pinned";
+                        tabIds.add(tab.getId());
+                    }
+                });
+        mHostStation
+                .runOnUiThreadTo(
+                        () -> {
+                            for (int tabId : tabIds) {
+                                model.pinTab(tabId, /* showUngroupDialog= */ false);
+                            }
+                        })
+                .waitForAnd(
+                        new TabsPinnedStatusCondition(model, tabIds, /* shouldBePinned= */ true))
+                .reach(settled());
+    }
+
+    /**
+     * Groups the ungrouped tabs at {@code indices} programmatically and waits until the tab group
+     * is created and the strip settles.
+     */
+    public TabGroupId createTabGroupFast(int... indices) {
+        assert indices.length > 0 : "Must specify at least one tab index to group";
+        TabModel model = mHostStation.getTabModel();
+        TabGroupCreatedCondition groupCreated =
+                new TabGroupCreatedCondition(mHostStation::getTabModel);
+        mHostStation
+                .runOnUiThreadTo(
+                        () -> {
+                            List<Tab> tabs = new ArrayList<>(indices.length);
+                            for (int index : indices) {
+                                Tab tab = model.getTabAt(index);
+                                assert tab != null : "No tab at index " + index;
+                                assert tab.getTabGroupId() == null
+                                        : "Tab at index " + index + " is already in a group";
+                                assert !tabs.contains(tab) : "Duplicate tab index " + index;
+                                tabs.add(tab);
+                            }
+                            Tab destinationTab = tabs.get(0);
+                            if (tabs.size() == 1) {
+                                model.createSingleTabGroup(destinationTab);
+                            } else {
+                                model.mergeListOfTabsToGroup(
+                                        tabs.subList(1, tabs.size()),
+                                        destinationTab,
+                                        TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP);
+                            }
+                        })
+                .waitForAnd(groupCreated)
+                .reach(settled());
+        return groupCreated.getFromPast();
+    }
+
+    /**
+     * Collapses the expanded tab group {@code tabGroupId} programmatically and waits until the
+     * compositor frame hides its tabs and the strip settles.
+     *
+     * <p>Only for expanded groups that have at least one visible tab on the strip (so {@link
+     * StripLayoutTab#isVisible()} waits for the compositor layout frame) and do not contain the
+     * selected tab (collapsing the active tab's group selects an adjacent tab or opens a new tab
+     * page, making the host Station inaccurate).
+     */
+    public void collapseTabGroupFast(TabGroupId tabGroupId) {
+        TabModel model = mHostStation.getTabModel();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    List<Tab> groupedTabs = model.getTabsInGroup(tabGroupId);
+                    assert !groupedTabs.isEmpty() : "Tab group " + tabGroupId + " does not exist";
+                    assert !tabGroupId.equals(mHostStation.getTab().getTabGroupId())
+                            : "Group " + tabGroupId + " contains the selected tab";
+                    assert !model.getTabGroupCollapsed(tabGroupId)
+                            : "Tab group " + tabGroupId + " is already collapsed";
+                    StripLayoutHelper helper = getStripLayoutHelper();
+                    boolean hasVisibleGroupedTab = false;
+                    for (Tab tab : groupedTabs) {
+                        StripLayoutTab stripTab = helper.findTabById(tab.getId());
+                        if (stripTab != null && stripTab.isVisible()) {
+                            hasVisibleGroupedTab = true;
+                            break;
+                        }
+                    }
+                    assert hasVisibleGroupedTab
+                            : "Group " + tabGroupId + " has no visible tabs on the strip";
+                });
+        mHostStation
+                .runOnUiThreadTo(
+                        () -> model.setTabGroupCollapsed(tabGroupId, /* isCollapsed= */ true))
+                .waitForAnd(
+                        SimpleConditions.<StripLayoutHelperManager>uiThreadCondition(
+                                "Tab group " + tabGroupId + " collapsed on strip",
+                                stripLayoutHelperManagerElement,
+                                manager -> {
+                                    StripLayoutHelper helper =
+                                            manager.getStripLayoutHelper(
+                                                    mHostStation.isIncognito());
+                                    StripLayoutGroupTitle groupTitle =
+                                            helper.findGroupTitle(tabGroupId);
+                                    if (groupTitle == null || !groupTitle.isCollapsed()) {
+                                        return notFulfilled("Group title not collapsed");
+                                    }
+                                    for (Tab tab : model.getTabsInGroup(tabGroupId)) {
+                                        StripLayoutTab stripTab = helper.findTabById(tab.getId());
+                                        if (stripTab != null && stripTab.isVisible()) {
+                                            return notFulfilled(
+                                                    "Grouped tab %d still visible", tab.getId());
+                                        }
+                                    }
+                                    return fulfilled("Grouped tabs hidden on strip");
+                                }))
+                .reach(settled());
     }
 
     private boolean hasIncognitoTabs() {

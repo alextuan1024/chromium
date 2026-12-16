@@ -34,6 +34,7 @@ android_library("public_transit_java") {
     "ConditionWaiter.java",
     "ConditionWithResult.java",
     "ConditionalState.java",
+    "Conditions.java",
     "DisplayedCondition.java",
     "DisplayedPortion.java",
     "Element.java",
@@ -84,7 +85,6 @@ robolectric_library("public_transit_robolectric_tests_java") {
     "//base:base_java_test_support",
     "//base:base_junit_test_support",
     "//base:callback_java",
-    "//base:log_java",
     "//third_party/android_deps:com_google_errorprone_error_prone_annotations_java",
     "//third_party/android_deps:espresso_java",
     "//third_party/google-truth:google_truth_java",
@@ -93,7 +93,9 @@ robolectric_library("public_transit_robolectric_tests_java") {
   ]
 
   sources = [
+    "ActivityRecreationUnitTest.java",
     "ConditionsSummaryUnitTest.java",
+    "ConditionsUnitTest.java",
     "DefaultFacilitiesUnitTest.java",
     "DisplayedConditionUnitTest.java",
     "ElementFactoryUnitTest.java",

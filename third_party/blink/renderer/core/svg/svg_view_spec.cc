@@ -62,11 +62,17 @@ const SVGViewSpec* SVGViewSpec::CreateForViewElement(
 }
 
 const SVGViewSpec* SVGViewSpec::CreateFromAspectRatio(
-    const SVGPreserveAspectRatio* preserve_aspect_ratio) {
+    const SVGPreserveAspectRatio* preserve_aspect_ratio,
+    const SVGViewSpec* base) {
   if (!preserve_aspect_ratio) {
-    return nullptr;
+    return base;
   }
   SVGViewSpec* view_spec = MakeGarbageCollected<SVGViewSpec>();
+  if (base) {
+    view_spec->view_box_ = base->view_box_;
+    view_spec->transform_ = base->transform_;
+    view_spec->zoom_and_pan_ = base->zoom_and_pan_;
+  }
   view_spec->preserve_aspect_ratio_ = preserve_aspect_ratio;
   return view_spec;
 }
@@ -79,7 +85,7 @@ bool SVGViewSpec::ParseViewSpec(const String& spec) {
 }
 
 const SVGViewSpec* SVGViewSpec::CreateFromSpatialFragment(
-    const String& fragment,
+    const StringView& fragment,
     const NaturalSizingInfo& sizing_info) {
   // Use MediaFragmentURIParser for spatial dimension parsing.
   MediaFragmentURIParser media_parser(fragment);
@@ -193,7 +199,6 @@ bool SVGViewSpec::ParseViewSpecInternal(base::span<const CharType> chars) {
   if (!SkipExactly<CharType>(chars, '(', position)) {
     return false;
   }
-  SkipOptionalSVGSpaces(chars, position);
 
   while (position < chars.size() && chars[position] != ')') {
     ViewSpecFunctionType function_type = ScanViewSpecFunction(chars, position);
@@ -257,7 +262,7 @@ bool SVGViewSpec::ParseViewSpecInternal(base::span<const CharType> chars) {
       return false;
     }
 
-    position = SkipOptionalSVGSpacesOrDelimiter(chars, position, ';');
+    SkipExactly<CharType>(chars, ';', position);
   }
   return SkipExactly<CharType>(chars, ')', position);
 }

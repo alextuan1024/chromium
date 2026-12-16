@@ -37,6 +37,9 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
       prefs::kReadAloudHighlightingEnabled, true,
       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
   registry->RegisterBooleanPref(
+      prefs::kReadAloudOptedIn, false,
+      user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+  registry->RegisterBooleanPref(
       prefs::kListenToThisPageEnabled, true,
       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
   registry->RegisterUint64Pref(kReadAloudSalt, 0);
@@ -47,9 +50,10 @@ void RegisterLocalPrefs(PrefRegistrySimple* registry) {
   registry->RegisterDictionaryPref(prefs::kReadAloudSyntheticTrials);
 }
 
-static void JNI_ReadAloudPrefs_GetVoices(JNIEnv* env,
-                                         PrefService* prefs,
-                                         const JavaRef<jobject>& j_output_map) {
+static void JNI_ReadAloudPrefs_GetVoices(
+    JNIEnv* env,
+    PrefService* prefs,
+    const JavaRef<JMap<jstring, jstring>>& j_output_map) {
   const base::DictValue& dict = prefs->GetDict(prefs::kReadAloudVoiceSettings);
   for (auto [language, value] : dict) {
     jni_zero::MapPut(env, j_output_map, language, value.GetString());

@@ -27,7 +27,6 @@
 #include "content/public/browser/frame_type.h"
 #include "content/public/browser/navigation_discard_reason.h"
 #include "services/network/public/cpp/connection_allowlist.h"
-#include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/mojom/content_security_policy.mojom-forward.h"
 #include "services/network/public/mojom/referrer_policy.mojom-forward.h"
 #include "third_party/blink/public/common/frame/frame_owner_element_type.h"
@@ -770,9 +769,9 @@ class CONTENT_EXPORT FrameTreeNode : public RenderFrameHostOwner {
   // Verify that the renderer process is allowed to set user activation on this
   // frame by checking whether this frame's RenderWidgetHost had previously seen
   // an input event that might lead to user activation. If user activation
-  // should be allowed, this returns true and also decrements
-  // `expected_user_activation_notifications_` in the widget. Otherwise, this
-  // returns false.
+  // should be allowed, this returns true and also removes the oldest unexpired
+  // entry from `expected_user_activation_notifications_` in the widget.
+  // Otherwise, this returns false.
   bool VerifyUserActivation();
 
   // See `RestartBackForwardCachedNavigationAsync()`.

@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/toasts/toast_controller.h"
 #include "chrome/browser/ui/toasts/toast_view.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/indigo/indigo_toolbar.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/indigo/indigo.mojom.h"
 #include "chrome/test/base/in_process_browser_test.h"
@@ -47,23 +48,25 @@
 #include "components/page_content_annotations/core/tracked_element_feature.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/viz/common/surfaces/tracked_element_rects.h"
+#include "content/public/browser/back_forward_cache.h"
 #include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/download_test_observer.h"
+#include "content/public/test/render_frame_host_test_support.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "content/public/test/test_utils.h"
 #include "extensions/common/constants.h"
 #include "extensions/common/extension.h"
 #include "mojo/public/cpp/base/big_buffer.h"
+#include "mojo/public/cpp/bindings/associated_receiver.h"
 #include "mojo/public/cpp/bindings/associated_receiver_set.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
-#include "mojo/public/cpp/bindings/pending_receiver.h"
-#include "mojo/public/cpp/bindings/receiver.h"
-#include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/test_support/test_utils.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -80,8 +83,10 @@
 #include "ui/gfx/codec/png_codec.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/skia_util.h"
+#include "ui/gfx/switches.h"
 #include "ui/views/accessibility/ax_update_notifier.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/test/ax_event_counter.h"
 #include "ui/views/widget/root_view.h"
 
@@ -173,6 +178,11 @@ const std::vector<uint8_t> kImageBytes = {
     0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07,
     0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00};
 
+constexpr char kSecondImageUrl[] =
+    "data:image/"
+    "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "YPjfDwAEhQGA6R1ykwAAAABJRU5ErkJggg==";
+
 GURL GetComponentExtensionUrl() {
   return extensions::Extension::GetResourceURL(
       extensions::Extension::GetBaseURLFromExtensionId(
@@ -213,6 +223,17 @@ bool WaitUntilReplacementImageSrcMatches(content::RenderFrameHost* rfh,
       .ExtractBool();
 }
 
+std::string GetReplacementObjectFit(content::RenderFrameHost* rfh) {
+  return content::EvalJs(rfh, R"js(
+    (() => {
+      const app = document.body.querySelector('indigo-image-replacement-app');
+      const img = app.shadowRoot.getElementById('image');
+      return window.getComputedStyle(img).objectFit;
+    })()
+  )js")
+      .ExtractString();
+}
+
 bool WaitForOverlayToHide(content::RenderFrameHost* rfh) {
   return content::EvalJs(rfh, R"js(
     (async () => {
@@ -241,10 +262,16 @@ class MockImageReplacement : public blink::mojom::ImageReplacement {
       : web_contents_(web_contents), frame_index_(frame_index) {}
 
   void StartReplacement(
-      mojo::PendingRemote<blink::mojom::ImageReplacementHost> host_remote,
+      mojo::PendingAssociatedRemote<blink::mojom::ImageReplacementHost>
+          host_remote,
       std::optional<int32_t> tracked_element_feature_id) override {
     host_remote_.Bind(std::move(host_remote));
     host_remote_.set_disconnect_handler(disconnect_future_.GetCallback());
+
+    if (defer_attach_) {
+      start_replacement_future_.SetValue();
+      return;
+    }
 
     // Create a subframe in the main frame.
     EXPECT_TRUE(
@@ -257,9 +284,12 @@ class MockImageReplacement : public blink::mojom::ImageReplacement {
         web_contents_->GetPrimaryMainFrame(), frame_index_);
     ASSERT_TRUE(raw_subframe);
     frame_tree_node_id_ = raw_subframe->GetFrameTreeNodeId();
+    frame_token_ = raw_subframe->GetFrameToken();
 
     blink::mojom::ImageDataPtr image_data = blink::mojom::ImageData::New();
-    image_data->webp_bytes = mojo_base::BigBuffer(kImageBytes);
+    if (!empty_original_image_) {
+      image_data->webp_bytes = mojo_base::BigBuffer(kImageBytes);
+    }
     // Like Blink, only report an id when the element is tracked.
     std::optional<base::Token> tracked_element_id;
     if (tracked_element_feature_id) {
@@ -300,6 +330,8 @@ class MockImageReplacement : public blink::mojom::ImageReplacement {
 
   void Disconnect() { host_remote_.reset(); }
 
+  size_t frame_index() const { return frame_index_; }
+
   // Waits until the host has handled ReplacementFrameAttached().
   void FlushHost() { host_remote_.FlushForTesting(); }
 
@@ -311,17 +343,36 @@ class MockImageReplacement : public blink::mojom::ImageReplacement {
     object_fit_ = object_fit;
   }
 
+  // Skips creating the subframe and `ReplacementFrameAttached()`.
+  void set_defer_attach(bool defer_attach) { defer_attach_ = defer_attach; }
+
+  void set_empty_original_image(bool empty_original_image) {
+    empty_original_image_ = empty_original_image;
+  }
+
+  // Sends `ReplacementFrameAttached()` again, for the same subframe.
+  void AttachAgain() {
+    blink::mojom::ImageDataPtr image_data = blink::mojom::ImageData::New();
+    image_data->webp_bytes = mojo_base::BigBuffer(kImageBytes);
+    host_remote_->ReplacementFrameAttached(
+        frame_token_, blink::mojom::ReplacementData::New(
+                          std::move(image_data), std::nullopt, object_fit_));
+  }
+
   const base::Token& tracked_element_id() const { return tracked_element_id_; }
 
  private:
   raw_ptr<content::WebContents> web_contents_;
   const size_t frame_index_;
-  mojo::Remote<blink::mojom::ImageReplacementHost> host_remote_;
+  mojo::AssociatedRemote<blink::mojom::ImageReplacementHost> host_remote_;
   base::test::TestFuture<void> start_replacement_future_;
   base::test::TestFuture<void> render_replacement_future_;
   base::test::TestFuture<void> disconnect_future_;
   content::FrameTreeNodeId frame_tree_node_id_;
+  blink::LocalFrameToken frame_token_;
   blink::mojom::ObjectFit object_fit_ = blink::mojom::ObjectFit::kNone;
+  bool defer_attach_ = false;
+  bool empty_original_image_ = false;
   const base::Token tracked_element_id_ = base::Token::CreateRandom();
 };
 
@@ -352,7 +403,7 @@ class IndigoImageReplacementManagerBrowserTest : public InProcessBrowserTest {
            {features::kIndigoDeleteUrl.name, fake_api_.GetDeleteUrl().spec()},
            {features::kIndigoSkipEnterpriseCheck.name, "true"}}},
          {features::kIndigoContextMenuCopy, {}}},
-        {});
+        {features::kIndigoToolbarFollowsReplacedImage});
 
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
     script_path_ = temp_dir_.GetPath().AppendASCII("test_script.js");
@@ -363,6 +414,8 @@ class IndigoImageReplacementManagerBrowserTest : public InProcessBrowserTest {
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
     command_line->AppendSwitchPath("indigo-script", script_path_);
+    // Don't let the machine's reduced motion setting change the overlay.
+    command_line->AppendSwitch(switches::kForcePrefersNoReducedMotion);
   }
 
   void SetUpOnMainThread() override {
@@ -402,7 +455,8 @@ class IndigoImageReplacementManagerBrowserTest : public InProcessBrowserTest {
 
   struct PrimaryReplacementTestContext {
     std::unique_ptr<MockImageReplacement> mock_replacement;
-    std::unique_ptr<mojo::Receiver<blink::mojom::ImageReplacement>> receiver;
+    std::unique_ptr<mojo::AssociatedReceiver<blink::mojom::ImageReplacement>>
+        receiver;
   };
 
   void SetupPrimaryReplacementAndCopyImage(
@@ -422,12 +476,12 @@ class IndigoImageReplacementManagerBrowserTest : public InProcessBrowserTest {
 
     context.mock_replacement =
         std::make_unique<MockImageReplacement>(web_contents);
-    context.receiver =
-        std::make_unique<mojo::Receiver<blink::mojom::ImageReplacement>>(
-            context.mock_replacement.get());
+    context.receiver = std::make_unique<
+        mojo::AssociatedReceiver<blink::mojom::ImageReplacement>>(
+        context.mock_replacement.get());
 
     manager->RegisterImageReplacement(
-        context.receiver->BindNewPipeAndPassRemote(),
+        context.receiver->BindNewEndpointAndPassDedicatedRemote(),
         /*is_primary=*/true);
     context.mock_replacement->WaitForStartReplacement();
     context.mock_replacement->WaitForRenderReplacement();
@@ -511,10 +565,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   GURL component_extension_url = GetComponentExtensionUrl();
@@ -561,10 +617,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -597,10 +655,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -641,6 +701,115 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   )js"));
 }
 
+class IndigoImageReplacementManagerReducedMotionBrowserTest
+    : public IndigoImageReplacementManagerBrowserTest {
+ protected:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    IndigoImageReplacementManagerBrowserTest::SetUpCommandLine(command_line);
+    command_line->RemoveSwitch(switches::kForcePrefersNoReducedMotion);
+    command_line->AppendSwitch(switches::kForcePrefersReducedMotion);
+  }
+};
+
+// Checks that with reduced motion the spark fades in and stays instead of
+// being swapped for the Lottie, the steps cross-fade instead of wiping, and the
+// overlay's blur fades while its swipe and loading glow don't move.
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerReducedMotionBrowserTest,
+                       StopsMovement) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content::RenderFrameHostWrapper main_rfh(web_contents->GetPrimaryMainFrame());
+
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(main_rfh->GetPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement mock_replacement(web_contents);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_replacement.WaitForStartReplacement();
+  mock_replacement.WaitForRenderReplacement();
+
+  content::RenderFrameHostWrapper subframe(
+      content::ChildFrameAt(main_rfh.get(), 0));
+  ASSERT_TRUE(subframe.get());
+  // Reduced motion applies, no cr-lottie, the steps show right away, the spark
+  // and first step fade in, and moving to the next step cross-fades.
+  EXPECT_EQ("true,false,true,fade-in,fade-in,fade-out,0s",
+            content::EvalJs(subframe.get(), R"js(
+    (async () => {
+      await import('./text_overlay.js');
+      const overlay = document.createElement('indigo-text-overlay');
+      document.body.appendChild(overlay);
+      try {
+        overlay.startSequence();
+        await overlay.updateComplete;
+        const root = overlay.shadowRoot;
+        const icon = root.querySelector('#icon');
+        const firstStep = root.querySelector('#steps > div.wipe-in');
+        const result = [
+          matchMedia('(prefers-reduced-motion: reduce)').matches,
+          !!root.querySelector('#lottie'),
+          !!firstStep,
+          getComputedStyle(icon).animationName,
+          getComputedStyle(firstStep).animationName,
+        ];
+        // Moves to the next step without waiting for the step timer.
+        overlay.currentStep_ = 2;
+        await overlay.updateComplete;
+        result.push(
+            getComputedStyle(root.querySelector('#steps > div.wipe-out'))
+                .animationName,
+            getComputedStyle(root.querySelector('#steps > div.wipe-in'))
+                .animationDelay);
+        return result.join(',');
+      } finally {
+        overlay.remove();
+      }
+    })();
+  )js"));
+
+  // Only the max blur layer fades in, right away, and fades out without a sweep
+  // mask, and the swipe and loading glow don't move.
+  EXPECT_EQ("none,none,none,0s,blurFade-exit,none",
+            content::EvalJs(subframe.get(), R"js(
+    (async () => {
+      await import('./motion_overlay.js');
+      const motion = document.createElement('indigo-motion-overlay');
+      document.body.appendChild(motion);
+      try {
+        // The reduced motion blur fade only applies in the entry state.
+        motion.animationState = 'entry';
+        await motion.updateComplete;
+        const style =
+            id => getComputedStyle(motion.shadowRoot.getElementById(id));
+        const entry = [
+          style('swipeEllipse1').display,
+          style('loadingCircleDark').animationName,
+          style('blurLayer').display,
+          style('maxBlurLayer').animationDelay,
+        ];
+        motion.animationState = 'exit';
+        await motion.updateComplete;
+        const exit = [
+          style('maxBlurLayer').animationName,
+          style('maxBlurLayer').maskImage,
+        ];
+        return [...entry, ...exit].join(',');
+      } finally {
+        motion.remove();
+      }
+    })();
+  )js"));
+}
+
 IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
                        SendsGenerateRequest) {
   GURL test_url = embedded_test_server()->GetURL("/empty.html");
@@ -655,10 +824,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -683,10 +854,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   GURL component_extension_url = GetComponentExtensionUrl();
@@ -731,10 +904,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -777,10 +952,12 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_EQ(0, ax_counter.GetCount(ax::mojom::Event::kLiveRegionChanged));
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -826,10 +1003,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -866,9 +1045,10 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
   base::test::TestFuture<void> disconnect_future;
-  auto pending_remote = receiver.BindNewPipeAndPassRemote();
+  auto pending_remote = receiver.BindNewEndpointAndPassDedicatedRemote();
   receiver.set_disconnect_handler(disconnect_future.GetCallback());
 
   // A non-primary replacement registered before any primary should be ignored
@@ -898,16 +1078,20 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register first primary replacement.
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
 
   // Register second primary replacement - should reset the first one.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
 
   mock_replacement1.WaitForDisconnect();
   mock_replacement2.WaitForStartReplacement();
@@ -936,16 +1120,20 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register primary replacement.
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
 
   // Register non-primary replacement.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mock_replacement2.WaitForStartReplacement();
 
   // Disconnect primary before generated image is ready.
@@ -968,6 +1156,227 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
       IndigoTransformationResult::kPrimaryImageDisconnected, 1);
 }
 
+class IndigoImageReplacementManagerCrossSiteBrowserTest
+    : public IndigoImageReplacementManagerBrowserTest {
+ protected:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    IndigoImageReplacementManagerBrowserTest::SetUpCommandLine(command_line);
+    content::IsolateAllSitesForTesting(command_line);
+  }
+
+  void SetUpOnMainThread() override {
+    host_resolver()->AddRule("*", "127.0.0.1");
+    IndigoImageReplacementManagerBrowserTest::SetUpOnMainThread();
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerCrossSiteBrowserTest,
+                       NonPrimaryPageDisconnectDoesNotResetPrimaryPage) {
+  GURL url_a = embedded_test_server()->GetURL("a.com", "/empty.html");
+  GURL url_b = embedded_test_server()->GetURL("b.com", "/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url_a));
+
+  base::HistogramTester histogram_tester;
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content::RenderFrameHostWrapper rfh_a(web_contents->GetPrimaryMainFrame());
+  IndigoImageReplacementManager* manager_a =
+      IndigoImageReplacementManager::GetOrCreateForPage(rfh_a->GetPage());
+  MockImageReplacement mock_a(web_contents);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver_a(&mock_a);
+  manager_a->RegisterImageReplacement(
+      receiver_a.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_a.WaitForStartReplacement();
+  mock_a.WaitForRenderReplacement();
+  fake_api_.WaitForGenerateRequest();
+
+  // Keep page A alive, but no longer primary, after navigating to B.
+  content::DisableBackForwardCacheForTesting(
+      web_contents, content::BackForwardCache::TEST_REQUIRES_NO_CACHING);
+  content::LeaveInPendingDeletionState(rfh_a.get());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url_b));
+  ASSERT_FALSE(rfh_a.IsDestroyed());
+  ASSERT_EQ(rfh_a->GetLifecycleState(),
+            content::RenderFrameHost::LifecycleState::kPendingDeletion);
+  ASSERT_FALSE(rfh_a->GetPage().IsPrimary());
+  ASSERT_NE(rfh_a->GetProcess(),
+            web_contents->GetPrimaryMainFrame()->GetProcess());
+
+  IndigoImageReplacementManager* manager_b =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  MockImageReplacement mock_b(web_contents);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver_b(&mock_b);
+  manager_b->RegisterImageReplacement(
+      receiver_b.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_b.WaitForStartReplacement();
+  mock_b.WaitForRenderReplacement();
+
+  mock_a.Disconnect();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return histogram_tester.GetBucketCount(
+               "Indigo.Transformation.Result",
+               IndigoTransformationResult::kPrimaryImageDisconnected) == 1;
+  }));
+
+  EXPECT_FALSE(manager_a->active_invocation_id());
+  EXPECT_TRUE(manager_b->active_invocation_id());
+  ToastController* const toast_controller =
+      ToastController::MaybeGetForWebContents(web_contents);
+  EXPECT_FALSE(toast_controller && toast_controller->IsShowingToast());
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       RegenerateFailsBeforePrimaryAttaches) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement mock_replacement(web_contents);
+  mock_replacement.set_defer_attach(true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(), /*is_primary=*/true);
+  mock_replacement.WaitForStartReplacement();
+  mock_replacement.FlushHost();
+
+  EXPECT_FALSE(manager->RegenerateImage());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    IndigoImageReplacementManagerBrowserTest,
+    DisconnectsAllIfNewPrimaryDisconnectsBeforeAttachWithCachedImage) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement mock_replacement1(web_contents, 0);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_replacement1.WaitForStartReplacement();
+  CompleteGeneration(*manager);
+
+  auto* controller = IndigoPageActionController::From(
+      tabs::TabInterface::GetFromContents(web_contents));
+  ASSERT_TRUE(controller);
+  controller->Reset(ResetType::kResetReplacementsAndContentScript);
+  ASSERT_TRUE(manager->HasCachedImage());
+  base::HistogramTester histogram_tester;
+
+  // The new primary doesn't attach, so it creates no subframe.
+  MockImageReplacement mock_replacement2(web_contents);
+  mock_replacement2.set_defer_attach(true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_replacement2.WaitForStartReplacement();
+
+  MockImageReplacement mock_replacement3(web_contents, 1);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver3(
+      &mock_replacement3);
+  manager->RegisterImageReplacement(
+      receiver3.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  mock_replacement3.WaitForStartReplacement();
+  mock_replacement3.FlushHost();
+
+  mock_replacement2.Disconnect();
+  mock_replacement3.WaitForDisconnect();
+
+  ToastController* const toast_controller =
+      ToastController::MaybeGetForWebContents(web_contents);
+  ASSERT_TRUE(toast_controller && toast_controller->IsShowingToast());
+  EXPECT_EQ(toast_controller->GetCurrentToastId(), ToastId::kIndigoInvokeError);
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kPrimaryImageDisconnected, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       DisconnectsAllIfPrimaryAttachesTwiceWhileGenerating) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement mock_replacement1(web_contents, 0);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_replacement1.WaitForStartReplacement();
+
+  MockImageReplacement mock_replacement2(web_contents, 1);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  mock_replacement2.WaitForStartReplacement();
+  mock_replacement2.FlushHost();
+  fake_api_.WaitForGenerateRequest();
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  mock_replacement1.AttachAgain();
+  EXPECT_EQ("Replacement frame already attached!",
+            bad_message_observer.WaitForBadMessage());
+  EXPECT_FALSE(manager->active_invocation_id());
+  mock_replacement1.WaitForDisconnect();
+  mock_replacement2.WaitForDisconnect();
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       RejectsPrimaryWithEmptyOriginalImage) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+  mojo::test::BadMessageObserver bad_message_observer;
+
+  MockImageReplacement mock_replacement(web_contents);
+  mock_replacement.set_empty_original_image(true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  EXPECT_EQ("Replacement has no original image!",
+            bad_message_observer.WaitForBadMessage());
+  EXPECT_FALSE(manager->active_invocation_id());
+  mock_replacement.WaitForDisconnect();
+}
+
 IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
                        SharesGeneratedImageUrlWithNonPrimaryReplacement) {
   GURL test_url = embedded_test_server()->GetURL("/empty.html");
@@ -985,16 +1394,20 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register primary replacement.
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
 
   // Register non-primary replacement.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mock_replacement2.WaitForStartReplacement();
 
   mock_replacement1.WaitForRenderReplacement();
@@ -1036,15 +1449,19 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(controller);
 
   MockImageReplacement primary(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> primary_receiver(&primary);
-  manager->RegisterImageReplacement(primary_receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> primary_receiver(
+      &primary);
+  manager->RegisterImageReplacement(
+      primary_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   primary.WaitForStartReplacement();
 
   MockImageReplacement mirror(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> mirror_receiver(&mirror);
-  manager->RegisterImageReplacement(mirror_receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> mirror_receiver(
+      &mirror);
+  manager->RegisterImageReplacement(
+      mirror_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mirror.WaitForStartReplacement();
   mirror.FlushHost();
   CompleteGeneration(*manager);
@@ -1089,6 +1506,13 @@ class IndigoImageReplacementManagerToolbarFollowsBrowserTest
 
   // Registers a primary and `mirror_count` mirrors, then completes generation.
   void SetUpReplacements(size_t mirror_count) {
+    ASSERT_NO_FATAL_FAILURE(RegisterReplacements(mirror_count));
+    CompleteGeneration(*manager_);
+  }
+
+  // Registers a primary and `mirror_count` mirrors.
+  void RegisterReplacements(size_t mirror_count,
+                            bool defer_primary_attach = false) {
     ASSERT_TRUE(ui_test_utils::NavigateToURL(
         browser(), embedded_test_server()->GetURL("/empty.html")));
     content::WebContents* web_contents =
@@ -1101,27 +1525,71 @@ class IndigoImageReplacementManagerToolbarFollowsBrowserTest
     ASSERT_TRUE(controller_);
 
     for (size_t i = 0; i <= mirror_count; ++i) {
+      // A deferred primary creates no subframe.
+      size_t frame_index = defer_primary_attach && i > 0 ? i - 1 : i;
       MockImageReplacement& replacement = *replacements_.emplace_back(
-          std::make_unique<MockImageReplacement>(web_contents, i));
-      mojo::Receiver<blink::mojom::ImageReplacement>& receiver =
+          std::make_unique<MockImageReplacement>(web_contents, frame_index));
+      if (i == 0 && defer_primary_attach) {
+        replacement.set_defer_attach(true);
+      }
+      mojo::AssociatedReceiver<blink::mojom::ImageReplacement>& receiver =
           *receivers_.emplace_back(
-              std::make_unique<mojo::Receiver<blink::mojom::ImageReplacement>>(
+              std::make_unique<
+                  mojo::AssociatedReceiver<blink::mojom::ImageReplacement>>(
                   &replacement));
-      manager_->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                         /*is_primary=*/i == 0);
+      manager_->RegisterImageReplacement(
+          receiver.BindNewEndpointAndPassDedicatedRemote(),
+          /*is_primary=*/i == 0);
       replacement.WaitForStartReplacement();
       replacement.FlushHost();
     }
-    CompleteGeneration(*manager_);
   }
 
   IndigoImageReplacementManager& manager() { return *manager_; }
+  IndigoPageActionController& controller() { return *controller_; }
   MockImageReplacement& primary() { return *replacements_[0]; }
+  MockImageReplacement& mirror(size_t index) {
+    return *replacements_[index + 1];
+  }
+  content::RenderFrameHost* MirrorFrame(size_t index) {
+    return content::ChildFrameAt(browser()
+                                     ->GetTabStripModel()
+                                     ->GetActiveWebContents()
+                                     ->GetPrimaryMainFrame(),
+                                 mirror(index).frame_index());
+  }
   base::Token primary_id() const {
     return replacements_[0]->tracked_element_id();
   }
   base::Token mirror_id(size_t index) const {
     return replacements_[index + 1]->tracked_element_id();
+  }
+
+  // The frame drops a regenerate that starts while it's still loading the
+  // first image, so wait until it shows that image.
+  void WaitForMirrorToShowGeneratedImage(size_t index) {
+    mirror(index).WaitForRenderReplacement();
+    ASSERT_TRUE(WaitUntilReplacementImageSrcMatches(
+        MirrorFrame(index), manager().generated_image_url().spec()));
+  }
+
+  void DisconnectPrimary() {
+    primary().Disconnect();
+    ASSERT_TRUE(base::test::RunUntil(
+        [&] { return !manager().GetPrimaryTrackedElementId(); }));
+  }
+
+  bool IsShowingToast() const {
+    ToastController* toast_controller = ToastController::MaybeGetForWebContents(
+        browser()->GetTabStripModel()->GetActiveWebContents());
+    return toast_controller && toast_controller->IsShowingToast();
+  }
+
+  bool IsShowingErrorToast() const {
+    return IsShowingToast() &&
+           ToastController::MaybeGetForWebContents(
+               browser()->GetTabStripModel()->GetActiveWebContents())
+                   ->GetCurrentToastId() == ToastId::kIndigoInvokeError;
   }
 
   // Sends `rects` to the controller and returns the toolbar's tracked bounds.
@@ -1136,7 +1604,8 @@ class IndigoImageReplacementManagerToolbarFollowsBrowserTest
   raw_ptr<IndigoImageReplacementManager> manager_ = nullptr;
   raw_ptr<IndigoPageActionController> controller_ = nullptr;
   std::vector<std::unique_ptr<MockImageReplacement>> replacements_;
-  std::vector<std::unique_ptr<mojo::Receiver<blink::mojom::ImageReplacement>>>
+  std::vector<
+      std::unique_ptr<mojo::AssociatedReceiver<blink::mojom::ImageReplacement>>>
       receivers_;
 };
 
@@ -1171,6 +1640,86 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       TrackedElementRectsBeforeReplacementFrameAttached) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content::RenderFrameHost* main_rfh = web_contents->GetPrimaryMainFrame();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(main_rfh->GetPage());
+  ASSERT_TRUE(manager);
+  IndigoPageActionController* controller = IndigoPageActionController::From(
+      tabs::TabInterface::GetFromContents(web_contents));
+  ASSERT_TRUE(controller);
+
+  // Detach from the real main-frame `RenderWidgetHost` first so compositor
+  // frames from `ExecJs()` do not overwrite the synthetic tracked-element rects
+  // with empty metadata.
+  main_rfh->GetRenderWidgetHost()->RemoveTrackedElementObserver(controller);
+
+  MockImageReplacement mock_replacement(web_contents, 0);
+  const gfx::Rect expected_bounds(50, 60, 200, 200);
+  controller->OnTrackedElementRectsChanged(
+      IndigoRects({{mock_replacement.tracked_element_id(), expected_bounds}}),
+      /*device_scale_factor=*/1.0f);
+  EXPECT_FALSE(controller->tracked_bounds_for_testing());
+
+  GURL component_extension_url = GetComponentExtensionUrl();
+  content::TestNavigationObserver navigation_observer(component_extension_url);
+  navigation_observer.WatchExistingWebContents();
+
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  mock_replacement.WaitForStartReplacement();
+  mock_replacement.FlushHost();
+
+  EXPECT_EQ(controller->tracked_bounds_for_testing(), expected_bounds);
+
+  CompleteGeneration(*manager);
+  navigation_observer.Wait();
+  mock_replacement.WaitForRenderReplacement();
+
+  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
+  ASSERT_TRUE(browser_view);
+  views::View* toolbar_view =
+      views::ElementTrackerViews::GetInstance()->GetUniqueView(
+          IndigoToolbar::kToolbarElementId,
+          views::ElementTrackerViews::GetContextForView(browser_view));
+  ASSERT_TRUE(toolbar_view);
+  EXPECT_TRUE(toolbar_view->GetVisible());
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       TrackedElementRectsBeforeMirrorFrameAttached) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/0));
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  web_contents->GetPrimaryMainFrame()
+      ->GetRenderWidgetHost()
+      ->RemoveTrackedElementObserver(&controller());
+
+  MockImageReplacement mirror(web_contents, 1);
+  const gfx::Rect mirror_bounds(0, 400, 400, 400);
+  EXPECT_FALSE(
+      TrackedBoundsFor({{mirror.tracked_element_id(), mirror_bounds}}));
+
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> mirror_receiver(
+      &mirror);
+  manager().RegisterImageReplacement(
+      mirror_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  mirror.WaitForStartReplacement();
+  mirror.FlushHost();
+
+  EXPECT_EQ(controller().tracked_bounds_for_testing(), mirror_bounds);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
                        HandlesDelayedResponseAfterNewPrimaryIsRegistered) {
   GURL test_url = embedded_test_server()->GetURL("/empty.html");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
@@ -1185,9 +1734,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Create the first image replacement (primary).
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -1197,9 +1748,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   // Create a second primary image replacement. This should automatically reset
   // the first one.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -1242,10 +1795,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   auto* tab = tabs::TabInterface::GetFromContents(web_contents);
@@ -1380,10 +1935,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   // Trigger a same-document navigation using pushState so that the path changes
@@ -1426,8 +1983,9 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   // processed in the renderer process to simulate a replacement being
   // registered while a reset is ongoing.
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  auto pending_remote = receiver.BindNewPipeAndPassRemote();
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  auto pending_remote = receiver.BindNewEndpointAndPassRemote();
 
   base::test::TestFuture<void> disconnect_future;
   receiver.set_disconnect_handler(disconnect_future.GetCallback());
@@ -1462,10 +2020,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Subsequent registrations should succeed.
   MockImageReplacement mock_replacement2(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
   base::test::TestFuture<void> start_replacement_callback_future2;
   fake_agent->host()->StartImageReplacement(
-      receiver2.BindNewPipeAndPassRemote(),
+      receiver2.BindNewEndpointAndPassRemote(),
       /*is_primary=*/true, start_replacement_callback_future2.GetCallback());
 
   EXPECT_TRUE(start_replacement_callback_future2.Wait());
@@ -1495,10 +2054,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBFCacheBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -1525,16 +2086,20 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
   // Register primary replacement.
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
 
   // Register non-primary replacement.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mock_replacement2.WaitForStartReplacement();
 
   mock_replacement1.WaitForRenderReplacement();
@@ -1587,6 +2152,235 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
             2);
 }
 
+// Flag off: the mirrors can't be regenerated without the primary.
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       RegenerateFailsAfterPrimaryIsLost) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement primary(web_contents, 0);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> primary_receiver(
+      &primary);
+  manager->RegisterImageReplacement(
+      primary_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  primary.WaitForStartReplacement();
+
+  MockImageReplacement mirror(web_contents, 1);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> mirror_receiver(
+      &mirror);
+  manager->RegisterImageReplacement(
+      mirror_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  mirror.WaitForStartReplacement();
+  mirror.FlushHost();
+  CompleteGeneration(*manager);
+
+  primary.Disconnect();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return !manager->GetPrimaryTrackedElementId(); }));
+  EXPECT_FALSE(manager->RegenerateImage());
+  // No request went out, so the generated image wasn't cleared.
+  EXPECT_FALSE(manager->generated_image_url().is_empty());
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       RegenerateResetsWhenPrimaryIsLostMidRegenerate) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(
+          web_contents->GetPrimaryPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement primary(web_contents, 0);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> primary_receiver(
+      &primary);
+  manager->RegisterImageReplacement(
+      primary_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  primary.WaitForStartReplacement();
+
+  MockImageReplacement mirror(web_contents, 1);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> mirror_receiver(
+      &mirror);
+  manager->RegisterImageReplacement(
+      mirror_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  mirror.WaitForStartReplacement();
+  mirror.FlushHost();
+  CompleteGeneration(*manager);
+  mirror.WaitForRenderReplacement();
+  ASSERT_TRUE(WaitUntilReplacementImageSrcMatches(
+      content::ChildFrameAt(web_contents->GetPrimaryMainFrame(), 1),
+      manager->generated_image_url().spec()));
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(manager->RegenerateImage());
+  fake_api_.WaitForGenerateRequest(1);
+  primary.Disconnect();
+  mirror.WaitForDisconnect();
+
+  ToastController* const toast_controller =
+      ToastController::MaybeGetForWebContents(web_contents);
+  ASSERT_TRUE(toast_controller);
+  EXPECT_TRUE(toast_controller->IsShowingToast());
+  EXPECT_EQ(toast_controller->GetCurrentToastId(), ToastId::kIndigoInvokeError);
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kPrimaryImageDisconnected, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateUpdatesMirrorAfterPrimaryIsLost) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/2));
+  ASSERT_NO_FATAL_FAILURE(WaitForMirrorToShowGeneratedImage(0));
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+
+  ASSERT_TRUE(manager().RegenerateImage());
+  fake_api_.WaitForGenerateRequest(1);
+  EXPECT_TRUE(fake_api_.RequestHasValidProductImage(kImageBytes, 1));
+  // Losing one of several mirrors doesn't reset.
+  mirror(1).Disconnect();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !manager().GetTrackedReplacementIds().contains(mirror_id(1));
+  }));
+  fake_api_.SendSuccessResponse(GURL(kSecondImageUrl), 1);
+
+  EXPECT_TRUE(
+      WaitUntilReplacementImageSrcMatches(MirrorFrame(0), kSecondImageUrl));
+  EXPECT_EQ(manager().generated_image_url(), GURL(kSecondImageUrl));
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateFailsWithNoReplacementsLeft) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/1));
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+  mirror(0).Disconnect();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return manager().GetTrackedReplacementIds().empty(); }));
+
+  EXPECT_TRUE(manager().active_invocation_id());
+  EXPECT_FALSE(manager().RegenerateImage());
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateContinuesWhenPrimaryIsLostMidRegenerate) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/1));
+  ASSERT_NO_FATAL_FAILURE(WaitForMirrorToShowGeneratedImage(0));
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(manager().RegenerateImage());
+  fake_api_.WaitForGenerateRequest(1);
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+  ASSERT_TRUE(manager().active_invocation_id());
+  EXPECT_FALSE(IsShowingToast());
+
+  fake_api_.SendSuccessResponse(GURL(kSecondImageUrl), 1);
+  EXPECT_TRUE(
+      WaitUntilReplacementImageSrcMatches(MirrorFrame(0), kSecondImageUrl));
+  EXPECT_EQ(manager().generated_image_url(), GURL(kSecondImageUrl));
+  histogram_tester.ExpectUniqueSample("Indigo.Transformation.Result",
+                                      IndigoTransformationResult::kSuccess, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateResetsWhenOnlyPrimaryIsLostMidRegenerate) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/0));
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(manager().RegenerateImage());
+  fake_api_.WaitForGenerateRequest(1);
+  primary().Disconnect();
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return !manager().active_invocation_id(); }));
+  EXPECT_TRUE(IsShowingErrorToast());
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kPrimaryImageDisconnected, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateResetsWhenLastMirrorIsLostMidRegenerate) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/1));
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+  base::HistogramTester histogram_tester;
+
+  ASSERT_TRUE(manager().RegenerateImage());
+  fake_api_.WaitForGenerateRequest(1);
+  mirror(0).Disconnect();
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return !manager().active_invocation_id(); }));
+  EXPECT_TRUE(IsShowingErrorToast());
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kPrimaryImageDisconnected, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       InitialGenerationContinuesWhenPrimaryIsLostAfterAttach) {
+  base::HistogramTester histogram_tester;
+  ASSERT_NO_FATAL_FAILURE(RegisterReplacements(/*mirror_count=*/1));
+  fake_api_.WaitForGenerateRequest();
+
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+  ASSERT_TRUE(manager().active_invocation_id());
+  EXPECT_FALSE(IsShowingToast());
+
+  fake_api_.SendSuccessResponse(GURL(kSecondImageUrl));
+  mirror(0).WaitForRenderReplacement();
+  EXPECT_TRUE(
+      WaitUntilReplacementImageSrcMatches(MirrorFrame(0), kSecondImageUrl));
+  histogram_tester.ExpectUniqueSample("Indigo.Transformation.Result",
+                                      IndigoTransformationResult::kSuccess, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+    InitialGenerationResetsWhenPrimaryDisconnectsBeforeAttach) {
+  base::HistogramTester histogram_tester;
+  ASSERT_NO_FATAL_FAILURE(RegisterReplacements(/*mirror_count=*/1,
+                                               /*defer_primary_attach=*/true));
+
+  primary().Disconnect();
+  mirror(0).WaitForDisconnect();
+  EXPECT_FALSE(manager().active_invocation_id());
+  EXPECT_TRUE(IsShowingErrorToast());
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kPrimaryImageDisconnected, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerToolbarFollowsBrowserTest,
+                       RegenerateErrorAfterPrimaryIsLostResets) {
+  ASSERT_NO_FATAL_FAILURE(SetUpReplacements(/*mirror_count=*/1));
+  ASSERT_NO_FATAL_FAILURE(DisconnectPrimary());
+  base::HistogramTester histogram_tester;
+
+  controller().OnRegenerate(/*toolbar=*/nullptr);
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.TriggerSource",
+      IndigoTransformationTriggerSource::kRegenerate, 1);
+  fake_api_.WaitForGenerateRequest(1);
+  fake_api_.SendErrorResponse(1);
+
+  mirror(0).WaitForDisconnect();
+  EXPECT_TRUE(IsShowingErrorToast());
+  histogram_tester.ExpectUniqueSample(
+      "Indigo.Transformation.Result",
+      IndigoTransformationResult::kGenerateImageError, 1);
+}
+
 IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
                        RegenerateInOneTabDoesNotAffectAnotherTab) {
   GURL test_url = embedded_test_server()->GetURL("/empty.html");
@@ -1603,9 +2397,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager1);
 
   MockImageReplacement mock_replacement1(web_contents1, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager1->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                     /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager1->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -1624,9 +2420,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager2);
 
   MockImageReplacement mock_replacement2(web_contents2, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager2->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                     /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager2->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -1705,9 +2503,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register primary replacement.
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -1786,9 +2586,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register primary replacement.
   MockImageReplacement mock_replacement(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -1861,9 +2663,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register primary replacement.
   MockImageReplacement mock_replacement(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -1965,10 +2769,12 @@ IN_PROC_BROWSER_TEST_P(IndigoImageReplacementManagerBrowserTestWithParam,
   ASSERT_TRUE(controller);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   // An initial 0x0 frame size notification before the replacement has rendered
@@ -2027,10 +2833,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest, ObjectFit) {
 
   MockImageReplacement mock_replacement(web_contents);
   mock_replacement.set_object_fit(blink::mojom::ObjectFit::kFill);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
 
   GURL expected_url = GetComponentExtensionUrl();
@@ -2046,14 +2854,84 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest, ObjectFit) {
   mock_replacement.WaitForRenderReplacement();
 
   // Verify that the object-fit style is set correctly on the image.
-  EXPECT_EQ("fill", content::EvalJs(subframe.get(), R"js(
-        (() => {
-          const app =
-              document.body.querySelector('indigo-image-replacement-app');
-          const img = app.shadowRoot.getElementById('image');
-          return window.getComputedStyle(img).objectFit;
-        })()
-      )js"));
+  EXPECT_EQ("fill", GetReplacementObjectFit(subframe.get()));
+}
+
+IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
+                       ReplacementObjectFitFollowsFrameSize) {
+  GURL test_url = embedded_test_server()->GetURL("/empty.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content::RenderFrameHostWrapper main_rfh(web_contents->GetPrimaryMainFrame());
+
+  IndigoImageReplacementManager* manager =
+      IndigoImageReplacementManager::GetOrCreateForPage(main_rfh->GetPage());
+  ASSERT_TRUE(manager);
+
+  MockImageReplacement primary(web_contents, /*frame_index=*/0);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> primary_receiver(
+      &primary);
+  manager->RegisterImageReplacement(
+      primary_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
+  primary.WaitForStartReplacement();
+
+  // Simulate a copy on a display:none <img>, whose frame is 0x0 when the look
+  // arrives.
+  MockImageReplacement copy(web_contents, /*frame_index=*/1);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> copy_receiver(&copy);
+  manager->RegisterImageReplacement(
+      copy_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
+  copy.WaitForStartReplacement();
+  primary.WaitForRenderReplacement();
+  copy.WaitForRenderReplacement();
+
+  constexpr char kResizeCopy[] =
+      "document.querySelectorAll('iframe')[1].style.cssText = $1;";
+  ASSERT_TRUE(content::ExecJs(
+      web_contents, content::JsReplace(kResizeCopy, "width: 0; height: 0;")));
+  content::RenderFrameHostWrapper copy_frame(
+      content::ChildFrameAt(main_rfh.get(), 1));
+  ASSERT_TRUE(copy_frame.get());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return content::EvalJs(copy_frame.get(),
+                           "innerWidth === 0 && innerHeight === 0")
+        .ExtractBool();
+  }));
+
+  const GURL generated_url(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAD"
+      "UlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+  fake_api_.WaitForGenerateRequest();
+  fake_api_.SendSuccessResponse(generated_url);
+  ASSERT_TRUE(WaitUntilReplacementImageSrcMatches(copy_frame.get(),
+                                                  generated_url.spec()));
+
+  auto resize_copy_and_wait_for_fit = [&](const std::string& size,
+                                          const std::string& fit) {
+    if (!content::ExecJs(web_contents, content::JsReplace(kResizeCopy, size))) {
+      return false;
+    }
+    return base::test::RunUntil(
+        [&] { return GetReplacementObjectFit(copy_frame.get()) == fit; });
+  };
+  // The page lays the <img> out in boxes of different aspect ratios. Generated
+  // looks cover boxes from 1:2 to 1:1.
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 200px; height: 300px;", "cover"));
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 300px; height: 150px;", "contain"));
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 150px; height: 300px;", "cover"));
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 140px; height: 300px;", "contain"));
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 200px; height: 200px;", "cover"));
+  EXPECT_TRUE(
+      resize_copy_and_wait_for_fit("width: 210px; height: 200px;", "contain"));
 }
 
 IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
@@ -2073,9 +2951,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // First invocation (Cache Miss).
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -2110,9 +2990,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Second invocation (Cache Hit).
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -2149,9 +3031,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   base::HistogramTester histogram_tester;
 
   MockImageReplacement mock_replacement(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -2205,9 +3089,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   base::HistogramTester histogram_tester;
 
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -2241,9 +3127,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Re-invocation should miss the cache and send a new Generate request.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -2277,9 +3165,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager1);
 
   MockImageReplacement mock_replacement1(web_contents1, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager1->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                     /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager1->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -2346,9 +3236,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager1);
 
   MockImageReplacement mock_replacement(web_contents1, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager1->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                     /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager1->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -2428,9 +3320,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerCacheDisabledBrowserTest,
   base::HistogramTester histogram_tester;
 
   MockImageReplacement mock_replacement1(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver1(&mock_replacement1);
-  manager->RegisterImageReplacement(receiver1.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver1(
+      &mock_replacement1);
+  manager->RegisterImageReplacement(
+      receiver1.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement1.WaitForStartReplacement();
   mock_replacement1.WaitForRenderReplacement();
 
@@ -2459,9 +3353,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerCacheDisabledBrowserTest,
 
   // Second invocation should issue another Generate request.
   MockImageReplacement mock_replacement2(web_contents, 1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -2495,9 +3391,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents, 0);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -2545,10 +3443,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -2568,9 +3468,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register a secondary (non-primary) replacement to verify disambiguation.
   MockImageReplacement mock_replacement2(web_contents, /*frame_index=*/1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -2694,10 +3596,12 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 
@@ -2736,9 +3640,11 @@ IN_PROC_BROWSER_TEST_F(IndigoImageReplacementManagerBrowserTest,
 
   // Register a secondary (non-primary) replacement to verify disambiguation.
   MockImageReplacement mock_replacement2(web_contents, /*frame_index=*/1);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver2(&mock_replacement2);
-  manager->RegisterImageReplacement(receiver2.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/false);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver2(
+      &mock_replacement2);
+  manager->RegisterImageReplacement(
+      receiver2.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/false);
   mock_replacement2.WaitForStartReplacement();
   mock_replacement2.WaitForRenderReplacement();
 
@@ -2938,10 +3844,12 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_TRUE(manager);
 
   MockImageReplacement mock_replacement(web_contents);
-  mojo::Receiver<blink::mojom::ImageReplacement> receiver(&mock_replacement);
+  mojo::AssociatedReceiver<blink::mojom::ImageReplacement> receiver(
+      &mock_replacement);
 
-  manager->RegisterImageReplacement(receiver.BindNewPipeAndPassRemote(),
-                                    /*is_primary=*/true);
+  manager->RegisterImageReplacement(
+      receiver.BindNewEndpointAndPassDedicatedRemote(),
+      /*is_primary=*/true);
   mock_replacement.WaitForStartReplacement();
   mock_replacement.WaitForRenderReplacement();
 

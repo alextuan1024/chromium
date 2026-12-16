@@ -11,7 +11,6 @@
 #import "ios/chrome/browser/app_bar/ui/app_bar_container_view_delegate.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_view_controller.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/browser_layout_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/incognito_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
@@ -124,11 +123,6 @@
   [self updateCutoutRadius:assistantContainerCutoutRadius];
 }
 
-- (void)layoutState:(SceneLayoutState*)layoutState
-    didChangeAssistantContainerInvoked:(BOOL)assistantContainerInvoked {
-  [self updateAndApplyLayout];
-}
-
 #pragma mark - BrowserLayoutStateObserver
 
 - (void)browserLayoutState:(BrowserLayoutState*)browserLayoutState
@@ -161,13 +155,6 @@
 
 - (void)appBarContainerDidMoveToWindow:(AppBarContainerView*)appBarContainer {
   [self updateLayout];
-}
-
-#pragma mark - FullscreenUIElement
-
-- (void)updateForFullscreenProgress:(CGFloat)progress {
-  _fullscreenProgress = progress;
-  [self updateAndApplyLayout];
 }
 
 #pragma mark - FullscreenBrowserAgentObserving
@@ -251,8 +238,6 @@
   }
 
   self.view.transform = CGAffineTransformMakeRotation(angle);
-  self.view.assistantContainerInvoked =
-      self.sceneLayoutState.assistantContainerInvoked;
   self.view.fullscreenProgress = _fullscreenProgress;
   self.view.appBarPosition = position;
   [_appBar updateForAngle:-angle];
@@ -270,22 +255,15 @@
   [_appBar updateCornerRadius:clampedRadius];
 }
 
-// Updates the layout and triggers a redraw of the view.
-- (void)updateAndApplyLayout {
-  [self updateLayout];
-  [self.view setNeedsLayout];
-  [self.view layoutIfNeeded];
-}
-
-- (CGFloat)appBarHeightPortrait {
-  return [_appBar currentAppBarHeightPortrait];
-}
-
 // Returns the portrait App Bar height above the bottom safe area inset, since
 // the bottom safe area inset is owned and reported by `BrowserViewController`.
+// Reads from `rootViewController.viewIfLoaded` rather than `UIWindow` to match
+// `SafeAreaProvider` and avoid `-[UIWindow safeAreaInsets]` dynamically
+// recomputing window/scene safe area insets on every fullscreen update.
 - (CGFloat)appBarHeightAboveSafeAreaPortrait {
-  return std::max<CGFloat>(0.0, [self appBarHeightPortrait] -
-                                    self.view.window.safeAreaInsets.bottom);
+  CGFloat bottomSafeAreaInset = self.viewIfLoaded.window.rootViewController
+                                    .viewIfLoaded.safeAreaInsets.bottom;
+  return std::max<CGFloat>(0.0, AppBarHeightPortrait() - bottomSafeAreaInset);
 }
 
 @end

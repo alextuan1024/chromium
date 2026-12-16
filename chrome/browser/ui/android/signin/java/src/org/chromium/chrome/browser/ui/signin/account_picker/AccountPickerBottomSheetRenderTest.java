@@ -47,6 +47,8 @@ import org.chromium.chrome.browser.night_mode.ChromeNightModeTestUtils;
 import org.chromium.chrome.browser.signin.services.AccountPreviewDataService;
 import org.chromium.chrome.browser.signin.services.AccountPreviewPreference;
 import org.chromium.chrome.browser.signin.services.SigninManager;
+import org.chromium.chrome.browser.signin.services.SigninPreferencesManager;
+import org.chromium.chrome.browser.ui.signin.SigninUtils;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
@@ -63,7 +65,6 @@ import org.chromium.components.sync.protocol.SyncEnums;
 import org.chromium.ui.test.util.DeviceRestriction;
 import org.chromium.ui.test.util.NightModeTestUtils;
 import org.chromium.ui.test.util.RenderTestRule;
-import org.chromium.ui.test.util.ViewUtils;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -131,6 +132,8 @@ public class AccountPickerBottomSheetRenderTest {
     // TODO(crbug.com/433919394): Use FakeSigninManager instead.
     @Mock(strictness = Mock.Strictness.LENIENT)
     private SigninManager mSigninManagerMock;
+
+    @Mock private SigninPreferencesManager mSigninPreferencesManagerMock;
 
     // TODO(crbug.com/553426053): Use real implementation of AccountPreviewDataService instead.
     @Mock private AccountPreviewDataService mAccountPreviewDataServiceMock;
@@ -466,12 +469,9 @@ public class AccountPickerBottomSheetRenderTest {
                             .findViewById(R.id.account_picker_continue_as_button)
                             .performClick();
                 });
-        CriteriaHelper.pollUiThread(
-                bottomSheetView.findViewById(R.id.account_picker_signin_spinner_view)::isShown);
-
-        // Wait for the end of layout updates, since the progress view height can change after the
-        // view is shown.
-        ViewUtils.waitForStableView(bottomSheetView);
+        // Wait for the spinner and layout updates, since the progress view height can change after
+        // the view is shown.
+        waitForView(withId(R.id.account_picker_signin_spinner_view));
 
         // Currently the ProgressBar animation cannot be disabled with animations disabled.
         // Hide the ProgressBar manually here to enable checks of other elements on the screen.
@@ -484,13 +484,20 @@ public class AccountPickerBottomSheetRenderTest {
                 });
 
         // To cover the sign-in in progress view's height in test, the container is used instead of
-        // the bottom sheet content view to ensure the bottom sheet has a colored background with
+        // the bottom sheet content view to ensure the container has a colored background with
         // correct height in the screenshot.
         // This is needed since the sign-in in progress view's height is defined by the previously
         // shown view's height, and can change from one test to another.
-        View bottomSheetContainer =
-                mActivityTestRule.getActivity().findViewById(R.id.sheet_container);
-        mRenderTestRule.render(bottomSheetContainer, testId);
+        View containerView =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () ->
+                                SigninUtils.shouldShowAccountPickerDialog(
+                                                mActivityTestRule.getActivity())
+                                        ? bottomSheetView.getRootView()
+                                        : mActivityTestRule
+                                                .getActivity()
+                                                .findViewById(R.id.sheet_container));
+        mRenderTestRule.render(containerView, testId);
     }
 
     private void expandBottomSheet() {
@@ -510,6 +517,7 @@ public class AccountPickerBottomSheetRenderTest {
                                     mActivityTestRule.getActivity().getWindowAndroid(),
                                     mAccountManagerTestRule.getIdentityManager(),
                                     mSigninManagerMock,
+                                    mSigninPreferencesManagerMock,
                                     mAccountPreviewDataServiceMock,
                                     mActivityTestRule.getActivity().getModalDialogManager(),
                                     getBottomSheetController(),

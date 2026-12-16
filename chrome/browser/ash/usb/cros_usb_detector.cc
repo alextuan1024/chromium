@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -427,8 +428,6 @@ CrosUsbDetector::CrosUsbDetector() {
   guest_os_usb_int_all_filter_.emplace_back(
       UsbFilterByClassCode(USB_CLASS_MASS_STORAGE));
   guest_os_usb_int_all_filter_.emplace_back(
-      UsbFilterByClassCode(USB_CLASS_VIDEO));
-  guest_os_usb_int_all_filter_.emplace_back(
       UsbFilterByClassCode(USB_CLASS_BILLBOARD));
   guest_os_usb_int_all_filter_.emplace_back(
       UsbFilterByClassCode(USB_CLASS_PERSONAL_HEALTHCARE));
@@ -437,6 +436,12 @@ CrosUsbDetector::CrosUsbDetector() {
   // be shown.
   guest_os_usb_int_any_filter_.emplace_back(UsbFilterByClassAndSubclassCode(
       USB_CLASS_COMM, USB_COMM_SUBCLASS_ETHERNET));
+
+  // Webcams often expose a vendor-specific interface alongside video/audio
+  // interfaces, and USB video devices require isochronous transfers which are
+  // not supported in guest VMs anyway.
+  guest_os_usb_int_any_filter_.emplace_back(
+      UsbFilterByClassCode(USB_CLASS_VIDEO));
 
   // Wacom graphics tablets have a storage partition that is usually disabled
   // when first used on other platforms with their driver. This causes them to
@@ -686,15 +691,16 @@ void CrosUsbDetector::OnDeviceChecked(
   CHECK(profile);
 
   // If device exists in persistent passthrough dict, skip notifications and
-  // connect it to the appropriate guest.
-  const std::string* device =
+  // connect it to the appropriate guest. This copies the string because the
+  // observers notified below could modify the pref.
+  std::optional<std::string> device(
       profile->GetPrefs()
           ->GetDict(guest_os::prefs::kGuestOsUSBPersistentPassthroughDevices)
-          .FindString(UsbDeviceIdentifier(device_info));
+          .FindStr(UsbDeviceIdentifier(device_info)));
 
   LOG(WARNING) << "Checking for persistence of USB device ["
                << UsbDeviceIdentifier(device_info) << "], "
-               << (device == nullptr ? "not persisted" : "persisted");
+               << (!device ? "not persisted" : "persisted");
 
   new_device.info = std::move(device_info);
   auto result = usb_devices_.emplace(guid, std::move(new_device));
@@ -707,9 +713,7 @@ void CrosUsbDetector::OnDeviceChecked(
   SignalUsbDeviceObservers();
 
   if (device) {
-    const std::string& device_ref = CHECK_DEREF(device);
-    std::optional<guest_os::GuestId> guest_id =
-        guest_os::Deserialize(device_ref);
+    std::optional<guest_os::GuestId> guest_id = guest_os::Deserialize(*device);
     if (guest_id.has_value()) {
       LOG(WARNING) << "Persisted USB device has valid guestId: "
                    << guest_id->Serialize() << ", will attach";

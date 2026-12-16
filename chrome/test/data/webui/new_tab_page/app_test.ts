@@ -3,17 +3,19 @@
 // found in the LICENSE file.
 
 import {VoiceSearchAction} from 'chrome://new-tab-page/lazy_load.js';
-import type {ActionChipClickDetail, ComposeboxFuseboxActionRequest, ComposeboxVoiceSearchElement, CustomizeButtonsElement, Module} from 'chrome://new-tab-page/lazy_load.js';
-import {ActionChipsRetrievalState, ComposeboxProxyImpl, ModuleRegistry, NtpComposeboxElement} from 'chrome://new-tab-page/lazy_load.js';
+import type {ActionChipClickDetail, BrowseWidgetsElement, ComposeboxFuseboxActionRequest, ComposeboxVoiceSearchElement, CustomizeButtonsElement, FocusModeToggleElement, Module, OnboardingBannerElement} from 'chrome://new-tab-page/lazy_load.js';
+import {ActionChipsRetrievalState, ComposeboxProxyImpl, ModuleRegistry, NtpComposeboxElement, WidgetPlatformProxy} from 'chrome://new-tab-page/lazy_load.js';
 import {ActionChipsHandlerRemote, actionChipsProxyFactory, IconType, InputSource, QueryActionOverride, SearchboxOverride} from 'chrome://new-tab-page/new_tab_page.js';
 import type {ActionChipsPageRemote, CustomizeButtonsDocumentRemote, FuseboxAction, TabInfo} from 'chrome://new-tab-page/new_tab_page.js';
 import {$$, BackgroundManager, browserCommandProxyFactory, CONTEXTUAL_ENTRYPOINT_ELEMENT_ID, CUSTOMIZE_CHROME_BUTTON_ELEMENT_ID, CustomizeButtonsHandlerRemote, customizeButtonsProxyFactory, CustomizeChromeSection, CustomizeDialogPage, GlifAnimationState, newTabPageProxyFactory, NtpCustomizeChromeEntryPoint, NtpElement, SearchboxBrowserProxy, SidePanelOpenTrigger, VoiceAction, WindowProxy} from 'chrome://new-tab-page/new_tab_page.js';
-import type {AppElement, NtpSearchboxElement, PageRemote} from 'chrome://new-tab-page/new_tab_page.js';
-import {BrowserPromoType, NtpBackgroundImageSource, ntpPromoProxyFactory, PageHandlerRemote, ShowNtpPromosResult} from 'chrome://new-tab-page/new_tab_page.js';
+import type {AppElement, Doodle, NtpSearchboxElement, PageRemote, PresetDetails, WidgetPlatformPageRemote} from 'chrome://new-tab-page/new_tab_page.js';
+import {BrowserPromoType, NtpBackgroundImageSource, ntpPromoProxyFactory, PageHandlerRemote, ShowNtpPromosResult, WidgetPlatformPageHandlerRemote, widgetPlatformProxyFactory} from 'chrome://new-tab-page/new_tab_page.js';
 import {ComposeboxFile} from 'chrome://resources/cr_components/composebox/common.js';
 import {PageHandlerRemote as ComposeboxPageHandlerRemote} from 'chrome://resources/cr_components/composebox/composebox.mojom-webui.js';
-import {ContextUploadStatus, ModelMode, ToolMode} from 'chrome://resources/cr_components/composebox/composebox_query.mojom-webui.js';
+import type {ComposeboxFileInputsElement} from 'chrome://resources/cr_components/composebox/composebox_file_inputs.js';
+import {ContextUploadStatus, InputType, ModelMode, ToolMode} from 'chrome://resources/cr_components/composebox/composebox_query.mojom-webui.js';
 import {WindowProxy as ComposeboxWindowProxy} from 'chrome://resources/cr_components/composebox/window_proxy.js';
+import {browserProxyFactory as mostVisitedProxyFactory, MostVisitedPageHandlerRemote} from 'chrome://resources/cr_components/most_visited/most_visited.mojom-webui.js';
 import type {CrButtonElement} from 'chrome://resources/cr_elements/cr_button/cr_button.js';
 import type {CrToastElement} from 'chrome://resources/cr_elements/cr_toast/cr_toast.js';
 import {Command, CommandHandlerRemote} from 'chrome://resources/js/browser_command.mojom-webui.js';
@@ -21,19 +23,22 @@ import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {isMac} from 'chrome://resources/js/platform.js';
 import {PromiseResolver} from 'chrome://resources/js/promise_resolver.js';
 import {getDeepActiveElement} from 'chrome://resources/js/util.js';
+import {TileSource} from 'chrome://resources/mojo/components/ntp_tiles/tile_source.mojom-webui.js';
 import {SuggestInventory} from 'chrome://resources/mojo/components/omnibox/browser/fusebox_action.mojom-webui.js';
 import {PageCallbackRouter as SearchboxPageCallbackRouter, PageHandlerRemote as SearchboxPageHandlerRemote, TabAttachmentSource} from 'chrome://resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
-import {assertDeepEquals, assertEquals, assertFalse, assertGT, assertNear, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {TextDirection} from 'chrome://resources/mojo/mojo/public/mojom/base/text_direction.mojom-webui.js';
+import {assertDeepEquals, assertEquals, assertFalse, assertGT, assertLE, assertNear, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {createSuggestTemplateInfo, MockInputState} from 'chrome://webui-test/cr_components/searchbox/searchbox_test_utils.js';
 import type {MetricsTracker} from 'chrome://webui-test/metrics_test_support.js';
 import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
-import type {TestMock} from 'chrome://webui-test/test_mock.js';
+import {TestMock} from 'chrome://webui-test/test_mock.js';
 import {eventToPromise, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
 import {TestNtpPromoHandler} from './ntp_promo/ntp_promo_test_common.js';
 import {assertCenterAligned, assertEffectiveBorderRadiiCloseTo, assertNotStyle, assertStyle, createBackgroundImage, createFuseboxAction, createTheme, getCenter, getEffectiveBorderRadii, getTextCenter, installMock, LAYOUT_TOLERANCE_PX, queryShadowPath} from './test_support.js';
 
 const VOICE_ACTIONS_METRIC = 'NewTabPage.VoiceActions';
+const SHOW_RESULT_METRIC = 'UserEducation.NtpPromos.ShowResult';
 
 suite('NewTabPageAppTest', () => {
   class MockSpeechRecognition {
@@ -102,15 +107,16 @@ suite('NewTabPageAppTest', () => {
         'getModulesEligibleForRemoval', {moduleIds: []});
     handler.setPromiseResolveFor(
         'canShowRealboxContextMenuAnimation', {canShow: false});
-    windowProxy.setResultMapperFor(
-        'matchMedia', (query: string) => ({
-                        matches: false,
-                        media: query,
-                        addListener: () => {},
-                        addEventListener: () => {},
-                        removeListener: () => {},
-                        removeEventListener: () => {},
-                      }));
+    windowProxy.setResultMapperFor('matchMedia', (query: string) => {
+      return {
+        matches: false,
+        media: query,
+        addListener: () => {},
+        addEventListener: () => {},
+        removeListener: () => {},
+        removeEventListener: () => {},
+      };
+    });
     windowProxy.setPromiseResolveFor('waitForLazyRender');
     windowProxy.setPromiseResolveFor('ensureLazyLoaded');
     windowProxy.setResultFor('createIframeSrc', '');
@@ -126,11 +132,11 @@ suite('NewTabPageAppTest', () => {
     ntpPromoProxyFactory.setInstance(
         ntpPromoProxyFactory.createForTest(ntpPromoHandler).instance);
 
-    installMock(
-        ComposeboxPageHandlerRemote,
-        mock => ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
-            mock, new SearchboxPageHandlerRemote(),
-            new SearchboxPageCallbackRouter())));
+    installMock(ComposeboxPageHandlerRemote, mock => {
+      ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
+          mock, new SearchboxPageHandlerRemote(),
+          new SearchboxPageCallbackRouter()));
+    });
     searchboxHandler = installMock(SearchboxPageHandlerRemote, mock => {
       ComposeboxProxyImpl.getInstance().searchboxHandler = mock;
       SearchboxBrowserProxy.getInstance().handler = mock;
@@ -194,8 +200,6 @@ suite('NewTabPageAppTest', () => {
   }
 
   suite('BrowserPromos', () => {
-    const SHOW_RESULT_METRIC = 'UserEducation.NtpPromos.ShowResult';
-
     let browserPromoTypeResolver: PromiseResolver<{type: BrowserPromoType}>;
 
     async function createAppWithPromos(
@@ -558,6 +562,8 @@ suite('NewTabPageAppTest', () => {
       assertStyle(
           $$(app, '#rhsContent')!, 'background-color', 'rgb(255, 0, 0)');
       assertStyle(
+          $$(app, '#backgroundImageContainer')!, 'visibility', 'hidden');
+      assertStyle(
           $$(app, '#content')!, '--color-new-tab-page-attribution-foreground',
           'rgba(0, 0, 255, 1.00)');
       assertEquals(1, backgroundManager.getCallCount('setShowBackgroundImage'));
@@ -605,6 +611,8 @@ suite('NewTabPageAppTest', () => {
       assertTrue(await backgroundManager.whenCalled('setShowBackgroundImage'));
       assertStyle(
           $$(app, '#rhsContent')!, 'background-color', 'rgba(0, 0, 0, 0)');
+      assertStyle(
+          $$(app, '#backgroundImageContainer')!, 'visibility', 'visible');
 
       // Scrim removal will remove text shadows as background protection is
       // applied to the background element instead.
@@ -2114,10 +2122,17 @@ suite('NewTabPageAppTest', () => {
           loadTimeData.overrideValues({
             ntpRealboxNextEnabled: true,
             contextManagementInComposeboxEnabled: true,
-            contextualMenuUsePecApi: false,
             energyEffectEnabled,
             energyEffectVariant,
             energyEffectAnimationEnabled,
+          });
+        });
+
+        // The "+" entrypoint renders only when the input state allows an input.
+        setup(() => {
+          searchboxHandler.setPromiseResolveFor('getInputState', {
+            state: new MockInputState(
+                {allowedInputTypes: [InputType.kBrowserTab]}),
           });
         });
 
@@ -2362,10 +2377,11 @@ suite('NewTabPageAppTest', () => {
 
               const fileCarousel = $$(composebox, '#carousel');
               assertTrue(!!fileCarousel);
-              const toolChipsContainer = $$(composebox, '#toolChipsContainer');
-              assertTrue(!!toolChipsContainer);
+              const contextMenuContainer =
+                  $$(composebox, '#contextMenuContainer');
+              assertTrue(!!contextMenuContainer);
               const toolChip =
-                  toolChipsContainer.querySelector('cr-composebox-tool-chip');
+                  contextMenuContainer.querySelector('cr-composebox-tool-chip');
               assertTrue(!!toolChip);
               const toolChipButton = $$(toolChip, '#toolEnabledButton');
               assertTrue(!!toolChipButton);
@@ -2417,10 +2433,11 @@ suite('NewTabPageAppTest', () => {
               composebox.requestUpdate();
               await composebox.updateComplete;
 
-              const toolChipsContainer = $$(composebox, '#toolChipsContainer');
-              assertTrue(!!toolChipsContainer);
+              const contextMenuContainer =
+                  $$(composebox, '#contextMenuContainer');
+              assertTrue(!!contextMenuContainer);
               const toolChip =
-                  toolChipsContainer.querySelector('cr-composebox-tool-chip');
+                  contextMenuContainer.querySelector('cr-composebox-tool-chip');
               assertTrue(!!toolChip);
               const toolChipButton = $$(toolChip, '#toolEnabledButton');
               assertTrue(!!toolChipButton);
@@ -2632,10 +2649,11 @@ suite('NewTabPageAppTest', () => {
               composebox.requestUpdate();
               await composebox.updateComplete;
 
-              const toolChipsContainer = $$(composebox, '#toolChipsContainer');
-              assertTrue(!!toolChipsContainer);
+              const contextMenuContainer =
+                  $$(composebox, '#contextMenuContainer');
+              assertTrue(!!contextMenuContainer);
               const toolChip =
-                  toolChipsContainer.querySelector('cr-composebox-tool-chip');
+                  contextMenuContainer.querySelector('cr-composebox-tool-chip');
               assertTrue(!!toolChip);
               const toolChipButton = $$(toolChip, '#toolEnabledButton');
               assertTrue(!!toolChipButton);
@@ -2674,6 +2692,79 @@ suite('NewTabPageAppTest', () => {
                   LAYOUT_TOLERANCE_PX,
                   'Tool chip button and submit button should be bottom ' +
                       'aligned');
+            });
+
+        test(
+            'tool chip is inline with + pill with 8px gap when tab context ' +
+                'is attached',
+            async () => {
+              loadTimeData.overrideValues({
+                composeboxShowContextMenu: true,
+                tabFaviconChipsToCoinsEnabled: true,
+              });
+              await recreateApp();
+              await microtasksFinished();
+
+              const searchbox = $$(app, '#searchbox');
+              assertTrue(!!searchbox);
+
+              searchbox.dispatchEvent(new CustomEvent('open-composebox', {
+                detail: {
+                  text: 'test query',
+                  files: [],
+                },
+              }));
+              await microtasksFinished();
+
+              const composebox = $$(app, '#composebox') as NtpComposeboxElement;
+              assertTrue(!!composebox);
+              const tabFile = ComposeboxFile.createFromTab(
+                  'test-tab-uuid', 1, 'Example Tab', 'https://example.com');
+              composebox.attachedContext = new Map([[tabFile.uuid, tabFile]]);
+              composebox.inputState = new MockInputState({
+                allowedInputTypes: [InputType.kBrowserTab],
+                activeTool: ToolMode.kCanvas,
+              });
+              await microtasksFinished();
+
+              const contextMenuContainer =
+                  $$(composebox, '#contextMenuContainer');
+              assertTrue(!!contextMenuContainer);
+              const entrypoint = queryShadowPath(
+                  composebox, '#contextEntrypoint', '#entrypointButton',
+                  '#entrypoint');
+              assertTrue(!!entrypoint);
+              const toolChip =
+                  contextMenuContainer.querySelector('cr-composebox-tool-chip');
+              assertTrue(!!toolChip);
+              const toolChipButton = $$(toolChip, '#toolEnabledButton');
+              assertTrue(!!toolChipButton);
+              const toolChipPill =
+                  $$(toolChip, '.chip-content') ?? toolChipButton;
+
+              const submitElement = $$(composebox, 'cr-composebox-submit');
+              assertTrue(!!submitElement);
+              const submitIcon = $$(submitElement, '#submitContainer');
+              assertTrue(!!submitIcon);
+
+              const entrypointRect = entrypoint.getBoundingClientRect();
+              const toolChipRect = toolChipPill.getBoundingClientRect();
+              assertNear(
+                  entrypointRect.top, toolChipRect.top, LAYOUT_TOLERANCE_PX,
+                  'Tool chip and + pill should be top aligned');
+              assertNear(
+                  entrypointRect.bottom, toolChipRect.bottom,
+                  LAYOUT_TOLERANCE_PX,
+                  'Tool chip and + pill should be bottom aligned');
+              assertNear(
+                  8, toolChipRect.left - entrypointRect.right,
+                  LAYOUT_TOLERANCE_PX,
+                  'Horizontal gap between + pill and tool chip should be 8px');
+              assertNear(
+                  toolChipButton.getBoundingClientRect().bottom,
+                  submitIcon.getBoundingClientRect().bottom,
+                  LAYOUT_TOLERANCE_PX,
+                  'Tool chip and submit button should be bottom aligned');
             });
       });
     });
@@ -3173,27 +3264,25 @@ suite('NewTabPageAppTest', () => {
   });
 
   suite('MicrosoftAuth', () => {
-    [true, false].forEach(
-        (microsoftModuleEnabled) =>
-            suite(`microsoftModuleEnabled ${microsoftModuleEnabled}`, () => {
-              suiteSetup(() => {
-                loadTimeData.overrideValues({microsoftModuleEnabled});
-              });
+    [true, false].forEach((microsoftModuleEnabled) => {
+      suite(`microsoftModuleEnabled ${microsoftModuleEnabled}`, () => {
+        suiteSetup(() => {
+          loadTimeData.overrideValues({microsoftModuleEnabled});
+        });
 
-              test('Show iframe when appropriate', () => {
-                const iframe =
-                    $$<HTMLIFrameElement>(app, 'iframe#microsoftAuth');
+        test('Show iframe when appropriate', () => {
+          const iframe = $$<HTMLIFrameElement>(app, 'iframe#microsoftAuth');
 
-                if (!microsoftModuleEnabled) {
-                  assertFalse(!!iframe);
-                  return;
-                }
+          if (!microsoftModuleEnabled) {
+            assertFalse(!!iframe);
+            return;
+          }
 
-                assertTrue(!!iframe);
-                assertEquals(
-                    'chrome-untrusted://ntp-microsoft-auth/', iframe.src);
-              });
-            }));
+          assertTrue(!!iframe);
+          assertEquals('chrome-untrusted://ntp-microsoft-auth/', iframe.src);
+        });
+      });
+    });
   });
 
   suite('AutoRemovalToast', () => {
@@ -3474,7 +3563,15 @@ suite('NewTabPageAppTest', () => {
       assertStyle($$(app, '#searchbox')!, 'visibility', 'hidden');
     });
 
-    test('Contextual entrypoint IPH', () => {
+    test('Contextual entrypoint IPH waits for the "+"', async () => {
+      // setup()'s input state allows no inputs, so the "+" isn't rendered.
+      assertFalse(app.canShowHelpBubble(CONTEXTUAL_ENTRYPOINT_ELEMENT_ID));
+
+      searchboxHandler.setPromiseResolveFor('getInputState', {
+        state: new MockInputState({allowedTools: [ToolMode.kDeepSearch]}),
+      });
+      await recreateApp();
+
       assertTrue(app.canShowHelpBubble(CONTEXTUAL_ENTRYPOINT_ELEMENT_ID));
     });
 
@@ -3625,7 +3722,8 @@ suite('NewTabPageAppTest', () => {
             assertPageBlocked(false);
             assertEquals(composebox, getComposebox());
             assertEquals('draft', composebox.input);
-            assertEquals(queryId, composebox.activeQueryId);
+            assertEquals(-1, composebox.activeQueryId);
+            assertEquals(null, composebox.result);
           });
 
       test('focus returning to the searchbox restores blocking', async () => {
@@ -3692,25 +3790,181 @@ suite('NewTabPageAppTest', () => {
             await openComposebox();
             assertPageBlocked(true);
           });
+
+      suite('LeaveAimMode', () => {
+        let originalDynamicAimFulfillment: boolean;
+
+        suiteSetup(() => {
+          originalDynamicAimFulfillment =
+              loadTimeData.valueExists('dynamicAimFulfillmentEnabled') &&
+              loadTimeData.getBoolean('dynamicAimFulfillmentEnabled');
+          loadTimeData.overrideValues({dynamicAimFulfillmentEnabled: true});
+        });
+
+        suiteTeardown(() => {
+          loadTimeData.overrideValues(
+              {dynamicAimFulfillmentEnabled: originalDynamicAimFulfillment});
+        });
+
+        async function openInMode(
+            text: string, willFulfillInAim: boolean,
+            activeTool: ToolMode =
+                ToolMode.kUnspecified): Promise<NtpComposeboxElement> {
+          const composebox = await openComposebox(text);
+          composebox.onInputStateChanged(new MockInputState({
+            activeTool,
+            activeModel: willFulfillInAim ? ModelMode.kGeminiPro :
+                                            ModelMode.kUnspecified,
+            willFulfillInAim,
+          }));
+          await microtasksFinished();
+          searchboxHandler.resetResolver('setActiveModelMode');
+          searchboxHandler.resetResolver('setActiveToolMode');
+          searchboxHandler.resetResolver('clearFiles');
+          return composebox;
+        }
+
+        test(
+            'empty composebox in AI Mode stays open, keeps AI Mode, and ' +
+                'clears suggestions',
+            async () => {
+              const composebox =
+                  await openInMode('', /*willFulfillInAim=*/ true);
+              composebox.queryAutocomplete(/*clearMatches=*/ false);
+              assertTrue(composebox.activeQueryId >= 0);
+
+              await clickOutside();
+
+              assertPageBlocked(false);
+              assertEquals(composebox, getComposebox());
+              assertEquals(-1, composebox.activeQueryId);
+              assertEquals(null, composebox.result);
+              assertEquals(
+                  0, searchboxHandler.getCallCount('setActiveModelMode'));
+              assertEquals(
+                  0, searchboxHandler.getCallCount('setActiveToolMode'));
+              assertEquals(0, searchboxHandler.getCallCount('clearFiles'));
+            });
+
+        test(
+            'composebox with input stays in AI Mode and clears suggestions',
+            async () => {
+              const composebox =
+                  await openInMode('draft', /*willFulfillInAim=*/ true);
+              composebox.queryAutocomplete(/*clearMatches=*/ false);
+              assertTrue(composebox.activeQueryId >= 0);
+
+              await clickOutside();
+
+              assertEquals(composebox, getComposebox());
+              assertEquals('draft', composebox.input);
+              assertEquals(-1, composebox.activeQueryId);
+              assertEquals(null, composebox.result);
+              assertEquals(
+                  0, searchboxHandler.getCallCount('setActiveModelMode'));
+            });
+
+        test('composebox with a tool stays in AI Mode', async () => {
+          const composebox = await openInMode(
+              '', /*willFulfillInAim=*/ true, ToolMode.kDeepSearch);
+
+          await clickOutside();
+
+          assertEquals(composebox, getComposebox());
+          assertEquals(0, searchboxHandler.getCallCount('setActiveModelMode'));
+          assertEquals(0, searchboxHandler.getCallCount('setActiveToolMode'));
+        });
+
+        test('composebox with an attachment stays in AI Mode', async () => {
+          const composebox = await openInMode('', /*willFulfillInAim=*/ true);
+          const file = ComposeboxFile.createFromFile(
+              'test-uuid', {name: 'test.pdf', type: 'application/pdf'},
+              ContextUploadStatus.kUploadSuccessful);
+          composebox.attachedContext = new Map([[file.uuid, file]]);
+          await microtasksFinished();
+
+          await clickOutside();
+
+          assertEquals(composebox, getComposebox());
+          assertEquals(0, searchboxHandler.getCallCount('setActiveModelMode'));
+          assertEquals(0, searchboxHandler.getCallCount('clearFiles'));
+        });
+
+        test('empty composebox in SRP mode closes composebox', async () => {
+          await openInMode('', /*willFulfillInAim=*/ false);
+
+          await clickOutside();
+
+          assertPageBlocked(false);
+          assertFalse(!!getComposebox());
+        });
+
+        test(
+            'composebox in SRP mode with content stays open and clears ' +
+                'suggestions',
+            async () => {
+              const composebox =
+                  await openInMode('draft', /*willFulfillInAim=*/ false);
+              composebox.queryAutocomplete(/*clearMatches=*/ false);
+              assertTrue(composebox.activeQueryId >= 0);
+
+              await clickOutside();
+
+              assertPageBlocked(false);
+              assertEquals(composebox, getComposebox());
+              assertEquals('draft', composebox.input);
+              assertEquals(-1, composebox.activeQueryId);
+              assertEquals(null, composebox.result);
+            });
+
+        test('empty composebox stays in AI Mode while submitting', async () => {
+          // Submitting empties the composebox, but the submitted query may
+          // still need the model.
+          const composebox = await openInMode('', /*willFulfillInAim=*/ true);
+          composebox.submitting = true;
+
+          await clickOutside();
+
+          assertEquals(composebox, getComposebox());
+          assertEquals(0, searchboxHandler.getCallCount('setActiveModelMode'));
+          assertEquals(0, searchboxHandler.getCallCount('setActiveToolMode'));
+        });
+
+        test(
+            'model is kept and suggestions cleared without dynamic AIM ' +
+                'fulfillment',
+            async () => {
+              const composebox =
+                  await openInMode('', /*willFulfillInAim=*/ true);
+              composebox.dynamicAimFulfillmentEnabled = false;
+              composebox.queryAutocomplete(/*clearMatches=*/ false);
+              assertTrue(composebox.activeQueryId >= 0);
+
+              await clickOutside();
+
+              assertEquals(composebox, getComposebox());
+              assertEquals(-1, composebox.activeQueryId);
+              assertEquals(null, composebox.result);
+              assertEquals(
+                  0, searchboxHandler.getCallCount('setActiveModelMode'));
+              assertEquals(
+                  0, searchboxHandler.getCallCount('setActiveToolMode'));
+            });
+      });
     });
   });
 
   suite('ActionChips', () => {
     let actionChipsPageRemote: ActionChipsPageRemote;
 
-    setup(async () => {
+    suiteSetup(() => {
       loadTimeData.overrideValues({
         ntpNextFeaturesEnabled: true,
         ntpRealboxNextEnabled: true,
         actionChipsEnabled: true,
         addTabUploadDelayOnActionChipClick: true,
-        ntpNextDisablementEnabled: true,
         searchboxShowComposebox: true,
       });
-      await recreateApp();
-      await actionChipsPageRemote.$.flushForTesting();
-    });
-    suiteSetup(() => {
       const actionChipshandler = installMock(ActionChipsHandlerRemote, mock => {
         const {instance, remote} = actionChipsProxyFactory.createForTest(mock);
         actionChipsProxyFactory.setInstance(instance);
@@ -3767,427 +4021,123 @@ suite('NewTabPageAppTest', () => {
       });
     });
 
-    // Testing Action Chips visibility on initial flag load values.
-    [true, false].forEach(
-        (actionChipsEnabled) => [true, false].forEach(
-            (ntpNextFeaturesEnabled) => suite(
-                'Action Chips settings rendered with actionChipsEnabled: ' +
-                    actionChipsEnabled +
-                    ' and ntpNextFeaturesEnabled: ' + ntpNextFeaturesEnabled,
-                () => {
-                  setup(async () => {
-                    loadTimeData.overrideValues({
-                      ntpNextFeaturesEnabled,
-                      actionChipsEnabled,
-                    });
-                    await recreateApp();
-                  });
-
-                  // Assert.
-                  test('Show action chips when appropriate', () => {
-                    const expectedVisibility =
-                        ntpNextFeaturesEnabled && actionChipsEnabled;
-                    const chips = $$<HTMLElement>(app, 'ntp-action-chips');
-                    assertEquals(!!chips, expectedVisibility);
-                  });
-                })));
-
-    // Testing Action Chips visibility on changing visibility prefs.
-    [true, false].forEach(
-        (isActionChipsVisible) => test(
-            'Action chips are rendered/hidden on changing visibility to ' +
-                isActionChipsVisible,
-            async () => {
-              // Act.
-              callbackRouterRemote.setActionChipsVisibility(
-                  isActionChipsVisible);
-              await callbackRouterRemote.$.flushForTesting();
-              await microtasksFinished();
-
-              // Assert.
-              const chips = $$(app, 'ntp-action-chips');
-              assertEquals(!!chips, isActionChipsVisible);
-            }));
-
-    test(
-        'action chip click opens composebox and passes fuseboxAction',
-        async () => {
-          const handledRequests: ComposeboxFuseboxActionRequest[] = [];
-          const originalHandleFuseboxAction =
-              NtpComposeboxElement.prototype.handleFuseboxAction;
-          NtpComposeboxElement.prototype.handleFuseboxAction = function(
-              request: ComposeboxFuseboxActionRequest) {
-            handledRequests.push(request);
-            return originalHandleFuseboxAction.call(this, request);
-          };
-          try {
-            const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
-            let setInputTextCallCount = 0;
-            searchbox.setInputText = () => setInputTextCallCount++;
-
-            const action: FuseboxAction = createFuseboxAction({
-              preselectedTool: ToolMode.kDeepSearch,
-              preferredInventory: SuggestInventory.kBrainstorm,
-              preselectedModel: ModelMode.kGeminiPro,
-              queryActionOverride: QueryActionOverride.kPaste,
-              preselectedInputSource: InputSource.kInputSourceGallery,
-              searchboxOverride: SearchboxOverride.kComposebox,
-            });
-            const firstRequest: ActionChipClickDetail = {
-              suggestion: 'paste suggestion',
-              files: [{
-                tabId: 1,
-                url: 'https://example.com/test',
-                title: 'Test Title',
-                delayUpload: true,
-                origin: TabAttachmentSource.kActionChip,
-              }],
-              fuseboxAction: action,
-            };
-
-            const actionChips = $$(app, 'ntp-action-chips')!;
-            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-              detail: firstRequest,
-            }));
-            await microtasksFinished();
-
-            const composebox =
-                app.shadowRoot.querySelector<NtpComposeboxElement>(
-                    '#composebox');
-            assertTrue(!!composebox);
-            assertDeepEquals([firstRequest], handledRequests);
-            assertEquals('paste suggestion', composebox.input);
-            const state = composebox.state;
-            assertTrue(!!state);
-            assertEquals(SuggestInventory.kBrainstorm, state.suggestInventory);
-            assertEquals(1, searchboxHandler.getCallCount('setActiveToolMode'));
-            assertEquals(
-                ToolMode.kDeepSearch,
-                searchboxHandler.getArgs('setActiveToolMode')[0][0]);
-            assertEquals(
-                1, searchboxHandler.getCallCount('setActiveModelMode'));
-            assertEquals(
-                ModelMode.kGeminiPro,
-                searchboxHandler.getArgs('setActiveModelMode')[0][0]);
-            assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
-            const [tabId, delayUpload] =
-                searchboxHandler.getArgs('addTabContext')[0];
-            assertEquals(1, tabId);
-            assertEquals(true, delayUpload);
-            assertEquals(
-                1, handler.getCallCount('onContextualSearchIPHEngaged'));
-            assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
-            assertEquals(0, windowProxy.getCallCount('navigate'));
-            assertEquals(0, setInputTextCallCount);
-
-            const secondRequest: ActionChipClickDetail = {
-              suggestion: 'second suggestion',
-              files: [],
-              fuseboxAction: createFuseboxAction({
-                queryActionOverride: QueryActionOverride.kPaste,
-                searchboxOverride: SearchboxOverride.kComposebox,
-              }),
-            };
-            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-              detail: secondRequest,
-            }));
-            await microtasksFinished();
-
-            assertEquals(
-                composebox,
-                app.shadowRoot.querySelector<NtpComposeboxElement>(
-                    '#composebox'));
-            assertEquals('second suggestion', composebox.input);
-            assertDeepEquals([firstRequest, secondRequest], handledRequests);
-          } finally {
-            NtpComposeboxElement.prototype.handleFuseboxAction =
-                originalHandleFuseboxAction;
-          }
-        });
-
-    test('Already-open hint action keeps user input', async () => {
-      const actionChips = $$(app, 'ntp-action-chips')!;
-      actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-        detail: {
-          suggestion: 'initial suggestion',
-          files: [],
-          fuseboxAction: createFuseboxAction({
-            queryActionOverride: QueryActionOverride.kPaste,
-            searchboxOverride: SearchboxOverride.kComposebox,
-          }),
-        },
-      }));
+    setup(async () => {
+      await actionChipsPageRemote.$.flushForTesting();
       await microtasksFinished();
-
-      const composebox =
-          app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox');
-      assertTrue(!!composebox);
-      composebox.input = 'user input';
-      await composebox.updateComplete;
-      assertEquals('user input', composebox.input);
-
-      actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-        detail: {
-          suggestion: 'hint suggestion',
-          files: [],
-          fuseboxAction: createFuseboxAction({
-            queryActionOverride: QueryActionOverride.kHint,
-            searchboxOverride: SearchboxOverride.kComposebox,
-          }),
-        },
-      }));
-      await microtasksFinished();
-
-      assertEquals(
-          composebox,
-          app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox'));
-      assertEquals('user input', composebox.input);
-      assertEquals('hint suggestion', composebox.inputPlaceholder);
     });
 
-    test(
-        'Action hint does not replay state from a closed Realbox', async () => {
-          const searchbox = $$(app, '#searchbox')!;
-          searchbox.dispatchEvent(new CustomEvent('open-composebox', {
-            detail: {
-              text: 'realbox text',
-              files: [],
-              mode: ToolMode.kUnspecified,
-              model: ModelMode.kUnspecified,
-              smartTabSharingActive: false,
-            },
-          }));
-          await microtasksFinished();
+    suite('Visibility', () => {
+      test('Show background when non-GM3 theme', async () => {
+        // Arrange.
+        const theme = createTheme({isGm3: false});
+        callbackRouterRemote.setTheme(theme);
+        await callbackRouterRemote.$.flushForTesting();
 
-          const realboxComposebox =
-              app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox');
-          assertTrue(!!realboxComposebox);
-          assertEquals('realbox text', realboxComposebox.input);
-          realboxComposebox.fire('close-composebox', {composeboxText: ''});
-          await microtasksFinished();
-          assertFalse(!!app.shadowRoot.querySelector<NtpComposeboxElement>(
-              '#composebox'));
-
-          const actionChips = $$(app, 'ntp-action-chips')!;
-          actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-            detail: {
-              suggestion: 'hint suggestion',
-              files: [],
-              fuseboxAction: createFuseboxAction({
-                queryActionOverride: QueryActionOverride.kHint,
-                searchboxOverride: SearchboxOverride.kComposebox,
-              }),
-            },
-          }));
-          await microtasksFinished();
-
-          const actionComposebox =
-              app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox');
-          assertTrue(!!actionComposebox);
-          await actionComposebox.updateComplete;
-          await actionComposebox.getInputElement().updateComplete;
-          assertEquals('', actionComposebox.input);
-          assertEquals('hint suggestion', actionComposebox.inputPlaceholder);
-        });
-
-    test('Add tab chip click calls searchbox.handleFuseboxAction', async () => {
-      const actionChips = $$(app, 'ntp-action-chips')!;
-      let handleFuseboxActionCalled = false;
-      let passedAction: FuseboxAction|undefined;
-      const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
-      assertTrue(!!searchbox);
-      searchbox.handleFuseboxAction = (action?: FuseboxAction) => {
-        handleFuseboxActionCalled = true;
-        passedAction = action;
-        return Promise.resolve();
-      };
-
-      const fuseboxAction: FuseboxAction = createFuseboxAction({
-        preselectedInputSource: InputSource.kInputSourceTabPicker,
-        searchboxOverride: SearchboxOverride.kRealbox,
+        // Assert.
+        const chips = $$(app, 'ntp-action-chips')!;
+        assertTrue(chips.showBackground);
       });
 
-      actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-        detail: {
-          suggestion: '',
-          files: [],
-          fuseboxAction: fuseboxAction,
-        },
-      }));
-      await microtasksFinished();
+      test('Show background when background image', async () => {
+        // Arrange.
+        const theme = createTheme({isGm3: true});
+        theme.backgroundImage = createBackgroundImage('https://img.png');
+        callbackRouterRemote.setTheme(theme);
+        await callbackRouterRemote.$.flushForTesting();
 
-      assertTrue(handleFuseboxActionCalled);
-      assertDeepEquals(fuseboxAction, passedAction);
-    });
+        // Assert.
+        const chips = $$(app, 'ntp-action-chips')!;
+        assertTrue(chips.showBackground);
+      });
 
-    test('Show background when non-GM3 theme', async () => {
-      // Arrange.
-      const theme = createTheme({isGm3: false});
-      callbackRouterRemote.setTheme(theme);
-      await callbackRouterRemote.$.flushForTesting();
+      test(
+          'Do not show background when GM2 w/ no background image',
+          async () => {
+            // Arrange.
+            const theme = createTheme({isGm3: true});
+            callbackRouterRemote.setTheme(theme);
+            await callbackRouterRemote.$.flushForTesting();
 
-      // Assert.
-      const chips = $$(app, 'ntp-action-chips')!;
-      assertTrue(chips.showBackground);
-    });
+            // Assert.
+            const chips = $$(app, 'ntp-action-chips')!;
+            assertFalse(chips.showBackground);
+          });
 
-    test('Show background when background image', async () => {
-      // Arrange.
-      const theme = createTheme({isGm3: true});
-      theme.backgroundImage = createBackgroundImage('https://img.png');
-      callbackRouterRemote.setTheme(theme);
-      await callbackRouterRemote.$.flushForTesting();
+      // Testing Action Chips visibility on initial flag load values.
+      [true, false].forEach((actionChipsEnabled) => {
+        [true, false].forEach(
+            (ntpNextFeaturesEnabled) => {
+              suite(
+                  'Action Chips settings rendered with actionChipsEnabled: ' +
+                      actionChipsEnabled +
+                      ' and ntpNextFeaturesEnabled: ' + ntpNextFeaturesEnabled,
+                  () => {
+                    suiteSetup(() => {
+                      loadTimeData.overrideValues({
+                        ntpNextFeaturesEnabled,
+                        actionChipsEnabled,
+                      });
+                    });
 
-      // Assert.
-      const chips = $$(app, 'ntp-action-chips')!;
-      assertTrue(chips.showBackground);
-    });
+                    suiteTeardown(() => {
+                      loadTimeData.overrideValues({
+                        ntpNextFeaturesEnabled: true,
+                        actionChipsEnabled: true,
+                      });
+                    });
 
-    test('Do not show background when GM2 w/ no background image', async () => {
-      // Arrange.
-      const theme = createTheme({isGm3: true});
-      callbackRouterRemote.setTheme(theme);
-      await callbackRouterRemote.$.flushForTesting();
-
-      // Assert.
-      const chips = $$(app, 'ntp-action-chips')!;
-      assertFalse(chips.showBackground);
-    });
-
-    test(
-        'Nano Banana chip click opens composebox create image mode',
-        async () => {
-          searchboxHandler.setPromiseResolveFor('getRecentTabs', {tabs: []});
-          const actionChipsElement =
-              app.shadowRoot.querySelector('ntp-action-chips');
-          assertTrue(!!actionChipsElement);
-          const nanoBananaChip =
-              actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
-                  '.icon-type-banana');
-          assertTrue(!!nanoBananaChip);
-
-          // Act.
-          nanoBananaChip.click();
-          await microtasksFinished();
-
-          // Assert.
-          const composebox = app.shadowRoot.getElementById('composebox');
-          assertTrue(!!composebox);
-          assertEquals(1, searchboxHandler.getCallCount('setActiveToolMode'));
-          assertEquals(
-              ToolMode.kImageGen,
-              searchboxHandler.getArgs('setActiveToolMode')[0][0]);
-        });
-    test(
-        'Deep search chip click opens composebox deep search mode',
-        async () => {
-          const actionChipsElement =
-              app.shadowRoot.querySelector('ntp-action-chips');
-          assertTrue(!!actionChipsElement);
-
-          // Setup.
-          const deepSearchChip =
-              actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
-                  '.icon-type-globe-with-search-loop');
-          assertTrue(!!deepSearchChip);
-          deepSearchChip.click();
-          await microtasksFinished();
-
-          // Assert.
-          const composebox = app.shadowRoot.getElementById('composebox');
-          assertTrue(!!composebox);
-          assertEquals(1, searchboxHandler.getCallCount('setActiveToolMode'));
-          assertEquals(
-              ToolMode.kDeepSearch,
-              searchboxHandler.getArgs('setActiveToolMode')[0][0]);
-        });
-    test('Recent tab chip click opens composebox with context', async () => {
-      const actionChipsElement =
-          app.shadowRoot.querySelector('ntp-action-chips');
-      assertTrue(!!actionChipsElement);
-
-      // Setup.
-      const tabChip =
-          actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
-              '.icon-type-favicon');
-      assertTrue(!!tabChip);
-      tabChip.click();
-      await microtasksFinished();
-
-      // Assert.
-      const composebox = app.shadowRoot.getElementById('composebox');
-      assertTrue(!!composebox);
-      assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
-      const [tabId, delayUpload] = searchboxHandler.getArgs('addTabContext')[0];
-      assertEquals(1, tabId);
-      assertEquals(true, delayUpload);
-    });
-    test(
-        'Action chip click sets preselected model in composebox state',
-        async () => {
-          actionChipsPageRemote.onActionChipsChanged([{
-            suggestion: 'test suggestion',
-            suggestTemplateInfo: createSuggestTemplateInfo({
-              typeIcon: IconType.kSubArrowRight,
-              primaryText: 'Model test',
-              secondaryText: 'subtitle',
-              fuseboxAction: createFuseboxAction({
-                preselectedTool: ToolMode.kUnspecified,
-                preselectedModel: ModelMode.kGeminiPro,
-              }),
-            }),
-            tab: null,
-          }]);
-          await microtasksFinished();
-          const actionChipsElement =
-              app.shadowRoot.querySelector('ntp-action-chips');
-          assertTrue(!!actionChipsElement);
-          const button =
-              actionChipsElement.shadowRoot.querySelector<HTMLButtonElement>(
-                  'button');
-          assertTrue(!!button);
-
-          button.click();
-          await microtasksFinished();
-
-          assertTrue(!!app.shadowRoot.querySelector('#composebox'));
-          assertEquals(1, searchboxHandler.getCallCount('setActiveModelMode'));
-          assertEquals(
-              ModelMode.kGeminiPro,
-              searchboxHandler.getArgs('setActiveModelMode')[0][0]);
-        });
-
-    test(
-        'Explicit hint and composebox click passes the action and suggestion',
-        async () => {
-          let handleFuseboxActionCallCount = 0;
-          let handleFuseboxActionRequest: ComposeboxFuseboxActionRequest|null =
-              null;
-          const originalHandleFuseboxAction =
-              NtpComposeboxElement.prototype.handleFuseboxAction;
-          NtpComposeboxElement.prototype.handleFuseboxAction = function(
-              request: ComposeboxFuseboxActionRequest) {
-            handleFuseboxActionCallCount++;
-            handleFuseboxActionRequest = request;
-            return originalHandleFuseboxAction.call(this, request);
-          };
-          try {
-            const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
-            let setInputTextCallCount = 0;
-            searchbox.setInputText = () => setInputTextCallCount++;
-            const action: FuseboxAction = createFuseboxAction({
-              preselectedTool: ToolMode.kDeepSearch,
-              preferredInventory: SuggestInventory.kBrainstorm,
-              preselectedModel: ModelMode.kGeminiPro,
-              queryActionOverride: QueryActionOverride.kHint,
-              searchboxOverride: SearchboxOverride.kComposebox,
+                    // Assert.
+                    test('Show action chips when appropriate', () => {
+                      const expectedVisibility =
+                          ntpNextFeaturesEnabled && actionChipsEnabled;
+                      const chips = $$<HTMLElement>(app, 'ntp-action-chips');
+                      assertEquals(!!chips, expectedVisibility);
+                    });
+                  });
             });
+      });
+    });
 
-            // Act.
-            const actionChips = $$(app, 'ntp-action-chips')!;
-            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-              detail: {
-                suggestion: 'hint suggestion',
+    suite('Composebox', () => {
+      test(
+          'action chip click opens composebox and passes fuseboxAction',
+          async () => {
+            // Stub `openImagePicker()` so `kInputSourceGallery` does not launch
+            // a native OS file chooser dialog.
+            const fileInputsCtor =
+                customElements.get('cr-composebox-file-inputs') as
+                typeof ComposeboxFileInputsElement;
+            assertTrue(!!fileInputsCtor);
+
+            const handledRequests: ComposeboxFuseboxActionRequest[] = [];
+            const originalHandleFuseboxAction =
+                NtpComposeboxElement.prototype.handleFuseboxAction;
+            let openImagePickerCallCount = 0;
+            const originalOpenImagePicker =
+                fileInputsCtor.prototype.openImagePicker;
+            NtpComposeboxElement.prototype.handleFuseboxAction = function(
+                request: ComposeboxFuseboxActionRequest) {
+              handledRequests.push(request);
+              return originalHandleFuseboxAction.call(this, request);
+            };
+            fileInputsCtor.prototype.openImagePicker = () => {
+              openImagePickerCallCount++;
+            };
+            try {
+              const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+              let setInputTextCallCount = 0;
+              searchbox.setInputText = () => setInputTextCallCount++;
+
+              const action: FuseboxAction = createFuseboxAction({
+                preselectedTool: ToolMode.kDeepSearch,
+                preferredInventory: SuggestInventory.kBrainstorm,
+                preselectedModel: ModelMode.kGeminiPro,
+                queryActionOverride: QueryActionOverride.kPaste,
+                preselectedInputSource: InputSource.kInputSourceGallery,
+                searchboxOverride: SearchboxOverride.kComposebox,
+              });
+              const firstRequest: ActionChipClickDetail = {
+                suggestion: 'paste suggestion',
                 files: [{
                   tabId: 1,
                   url: 'https://example.com/test',
@@ -4196,55 +4146,393 @@ suite('NewTabPageAppTest', () => {
                   origin: TabAttachmentSource.kActionChip,
                 }],
                 fuseboxAction: action,
+              };
+
+              const actionChips = $$(app, 'ntp-action-chips')!;
+              actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+                detail: firstRequest,
+              }));
+              await microtasksFinished();
+
+              const composebox =
+                  app.shadowRoot.querySelector<NtpComposeboxElement>(
+                      '#composebox');
+              assertTrue(!!composebox);
+              assertDeepEquals([firstRequest], handledRequests);
+              assertEquals(1, openImagePickerCallCount);
+              assertEquals('paste suggestion', composebox.input);
+              const state = composebox.state;
+              assertTrue(!!state);
+              assertEquals(
+                  SuggestInventory.kBrainstorm, state.suggestInventory);
+              assertEquals(
+                  1, searchboxHandler.getCallCount('setActiveToolMode'));
+              assertEquals(
+                  ToolMode.kDeepSearch,
+                  searchboxHandler.getArgs('setActiveToolMode')[0][0]);
+              assertEquals(
+                  1, searchboxHandler.getCallCount('setActiveModelMode'));
+              assertEquals(
+                  ModelMode.kGeminiPro,
+                  searchboxHandler.getArgs('setActiveModelMode')[0][0]);
+              assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
+              const [tabId, delayUpload] =
+                  searchboxHandler.getArgs('addTabContext')[0];
+              assertEquals(1, tabId);
+              assertEquals(true, delayUpload);
+              assertEquals(
+                  1, handler.getCallCount('onContextualSearchIPHEngaged'));
+              assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
+              assertEquals(0, windowProxy.getCallCount('navigate'));
+              assertEquals(0, setInputTextCallCount);
+
+              const secondRequest: ActionChipClickDetail = {
+                suggestion: 'second suggestion',
+                files: [],
+                fuseboxAction: createFuseboxAction({
+                  queryActionOverride: QueryActionOverride.kPaste,
+                  searchboxOverride: SearchboxOverride.kComposebox,
+                }),
+              };
+              actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+                detail: secondRequest,
+              }));
+              await microtasksFinished();
+
+              assertEquals(
+                  composebox,
+                  app.shadowRoot.querySelector<NtpComposeboxElement>(
+                      '#composebox'));
+              assertEquals('second suggestion', composebox.input);
+              assertDeepEquals([firstRequest, secondRequest], handledRequests);
+            } finally {
+              fileInputsCtor.prototype.openImagePicker =
+                  originalOpenImagePicker;
+              NtpComposeboxElement.prototype.handleFuseboxAction =
+                  originalHandleFuseboxAction;
+            }
+          });
+
+      test('Already-open hint action keeps user input', async () => {
+        const actionChips = $$(app, 'ntp-action-chips')!;
+        actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+          detail: {
+            suggestion: 'initial suggestion',
+            files: [],
+            fuseboxAction: createFuseboxAction({
+              queryActionOverride: QueryActionOverride.kPaste,
+              searchboxOverride: SearchboxOverride.kComposebox,
+            }),
+          },
+        }));
+        await microtasksFinished();
+
+        const composebox =
+            app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox');
+        assertTrue(!!composebox);
+        composebox.input = 'user input';
+        await composebox.updateComplete;
+        assertEquals('user input', composebox.input);
+
+        actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+          detail: {
+            suggestion: 'hint suggestion',
+            files: [],
+            fuseboxAction: createFuseboxAction({
+              queryActionOverride: QueryActionOverride.kHint,
+              searchboxOverride: SearchboxOverride.kComposebox,
+            }),
+          },
+        }));
+        await microtasksFinished();
+
+        assertEquals(
+            composebox,
+            app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox'));
+        assertEquals('user input', composebox.input);
+        assertEquals('hint suggestion', composebox.inputPlaceholder);
+      });
+
+      test(
+          'Action hint does not replay state from a closed Realbox',
+          async () => {
+            const searchbox = $$(app, '#searchbox')!;
+            searchbox.dispatchEvent(new CustomEvent('open-composebox', {
+              detail: {
+                text: 'realbox text',
+                files: [],
+                mode: ToolMode.kUnspecified,
+                model: ModelMode.kUnspecified,
+                smartTabSharingActive: false,
               },
             }));
             await microtasksFinished();
 
-            // Assert: The composebox opened with an empty input and the child
-            // received the full action and raw suggestion once, without
-            // submitting or navigating.
-            const composebox =
+            const realboxComposebox =
                 app.shadowRoot.querySelector<NtpComposeboxElement>(
                     '#composebox');
-            assertTrue(!!composebox);
-            assertEquals('', composebox.input);
-            assertEquals(1, handleFuseboxActionCallCount);
-            assertDeepEquals(action, handleFuseboxActionRequest!.fuseboxAction);
-            assertEquals(
-                'hint suggestion', handleFuseboxActionRequest!.suggestion);
-            assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
-            assertEquals(
-                1, handler.getCallCount('onContextualSearchIPHEngaged'));
-            assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
-            assertEquals(0, windowProxy.getCallCount('navigate'));
-            assertEquals(0, setInputTextCallCount);
-          } finally {
-            NtpComposeboxElement.prototype.handleFuseboxAction =
-                originalHandleFuseboxAction;
-          }
-        });
+            assertTrue(!!realboxComposebox);
+            assertEquals('realbox text', realboxComposebox.input);
+            realboxComposebox.fire('close-composebox', {composeboxText: ''});
+            await microtasksFinished();
+            assertFalse(!!app.shadowRoot.querySelector<NtpComposeboxElement>(
+                '#composebox'));
 
-    // Any click with a missing override field keeps the existing
-    // open-Composebox behavior instead of being treated as an explicit zero
-    // value or as an unsupported combination.
-    const missingOverrideCases:
-        Array<{caseName: string, fuseboxAction: FuseboxAction | undefined}> = [
-          {caseName: 'action missing', fuseboxAction: undefined},
-          {
-            caseName: 'query action override missing',
-            fuseboxAction: createFuseboxAction({
-              searchboxOverride: SearchboxOverride.kComposebox,
-            }),
-          },
-          {
-            caseName: 'searchbox override missing',
-            fuseboxAction: createFuseboxAction({
-              queryActionOverride: QueryActionOverride.kPaste,
-            }),
-          },
-        ];
-    missingOverrideCases.forEach(
-        ({caseName, fuseboxAction}) => test(
+            const actionChips = $$(app, 'ntp-action-chips')!;
+            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+              detail: {
+                suggestion: 'hint suggestion',
+                files: [],
+                fuseboxAction: createFuseboxAction({
+                  queryActionOverride: QueryActionOverride.kHint,
+                  searchboxOverride: SearchboxOverride.kComposebox,
+                }),
+              },
+            }));
+            await microtasksFinished();
+
+            const actionComposebox =
+                app.shadowRoot.querySelector<NtpComposeboxElement>(
+                    '#composebox');
+            assertTrue(!!actionComposebox);
+            await actionComposebox.updateComplete;
+            await actionComposebox.getInputElement().updateComplete;
+            assertEquals('', actionComposebox.input);
+            assertEquals('hint suggestion', actionComposebox.inputPlaceholder);
+          });
+
+      test(
+          'Add tab chip click calls searchbox.handleFuseboxAction',
+          async () => {
+            const actionChips = $$(app, 'ntp-action-chips')!;
+            let handleFuseboxActionCalled = false;
+            let passedAction: FuseboxAction|undefined;
+            const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+            assertTrue(!!searchbox);
+            searchbox.handleFuseboxAction = (action?: FuseboxAction) => {
+              handleFuseboxActionCalled = true;
+              passedAction = action;
+              return Promise.resolve();
+            };
+
+            const fuseboxAction: FuseboxAction = createFuseboxAction({
+              preselectedInputSource: InputSource.kInputSourceTabPicker,
+              searchboxOverride: SearchboxOverride.kRealbox,
+            });
+
+            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+              detail: {
+                suggestion: '',
+                files: [],
+                fuseboxAction: fuseboxAction,
+              },
+            }));
+            await microtasksFinished();
+
+            assertTrue(handleFuseboxActionCalled);
+            assertDeepEquals(fuseboxAction, passedAction);
+          });
+
+      test(
+          'Nano Banana chip click opens composebox create image mode',
+          async () => {
+            searchboxHandler.setPromiseResolveFor('getRecentTabs', {tabs: []});
+            const actionChipsElement =
+                app.shadowRoot.querySelector('ntp-action-chips');
+            assertTrue(!!actionChipsElement);
+            const nanoBananaChip =
+                actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
+                    '.icon-type-banana');
+            assertTrue(!!nanoBananaChip);
+
+            // Act.
+            nanoBananaChip.click();
+            await microtasksFinished();
+
+            // Assert.
+            const composebox = app.shadowRoot.getElementById('composebox');
+            assertTrue(!!composebox);
+            assertEquals(1, searchboxHandler.getCallCount('setActiveToolMode'));
+            assertEquals(
+                ToolMode.kImageGen,
+                searchboxHandler.getArgs('setActiveToolMode')[0][0]);
+          });
+
+      test(
+          'Deep search chip click opens composebox deep search mode',
+          async () => {
+            const actionChipsElement =
+                app.shadowRoot.querySelector('ntp-action-chips');
+            assertTrue(!!actionChipsElement);
+
+            // Setup.
+            const deepSearchChip =
+                actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
+                    '.icon-type-globe-with-search-loop');
+            assertTrue(!!deepSearchChip);
+            deepSearchChip.click();
+            await microtasksFinished();
+
+            // Assert.
+            const composebox = app.shadowRoot.getElementById('composebox');
+            assertTrue(!!composebox);
+            assertEquals(1, searchboxHandler.getCallCount('setActiveToolMode'));
+            assertEquals(
+                ToolMode.kDeepSearch,
+                searchboxHandler.getArgs('setActiveToolMode')[0][0]);
+          });
+
+      test('Recent tab chip click opens composebox with context', async () => {
+        const actionChipsElement =
+            app.shadowRoot.querySelector('ntp-action-chips');
+        assertTrue(!!actionChipsElement);
+
+        // Setup.
+        const tabChip =
+            actionChipsElement.shadowRoot.querySelector<HTMLDivElement>(
+                '.icon-type-favicon');
+        assertTrue(!!tabChip);
+        tabChip.click();
+        await microtasksFinished();
+
+        // Assert.
+        const composebox = app.shadowRoot.getElementById('composebox');
+        assertTrue(!!composebox);
+        assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
+        const [tabId, delayUpload] =
+            searchboxHandler.getArgs('addTabContext')[0];
+        assertEquals(1, tabId);
+        assertEquals(true, delayUpload);
+      });
+    });
+
+    suite('Overrides', () => {
+      test(
+          'Action chip click sets preselected model in composebox state',
+          async () => {
+            actionChipsPageRemote.onActionChipsChanged([{
+              suggestion: 'test suggestion',
+              suggestTemplateInfo: createSuggestTemplateInfo({
+                typeIcon: IconType.kSubArrowRight,
+                primaryText: 'Model test',
+                secondaryText: 'subtitle',
+                fuseboxAction: createFuseboxAction({
+                  preselectedTool: ToolMode.kUnspecified,
+                  preselectedModel: ModelMode.kGeminiPro,
+                }),
+              }),
+              tab: null,
+            }]);
+            await microtasksFinished();
+            const actionChipsElement =
+                app.shadowRoot.querySelector('ntp-action-chips');
+            assertTrue(!!actionChipsElement);
+            const button =
+                actionChipsElement.shadowRoot.querySelector<HTMLButtonElement>(
+                    'button');
+            assertTrue(!!button);
+
+            button.click();
+            await microtasksFinished();
+
+            assertTrue(!!app.shadowRoot.querySelector('#composebox'));
+            assertEquals(
+                1, searchboxHandler.getCallCount('setActiveModelMode'));
+            assertEquals(
+                ModelMode.kGeminiPro,
+                searchboxHandler.getArgs('setActiveModelMode')[0][0]);
+          });
+
+      test(
+          'Explicit hint and composebox click passes the action and suggestion',
+          async () => {
+            let handleFuseboxActionCallCount = 0;
+            let handleFuseboxActionRequest: ComposeboxFuseboxActionRequest|
+                null = null;
+            const originalHandleFuseboxAction =
+                NtpComposeboxElement.prototype.handleFuseboxAction;
+            NtpComposeboxElement.prototype.handleFuseboxAction = function(
+                request: ComposeboxFuseboxActionRequest) {
+              handleFuseboxActionCallCount++;
+              handleFuseboxActionRequest = request;
+              return originalHandleFuseboxAction.call(this, request);
+            };
+            try {
+              const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+              let setInputTextCallCount = 0;
+              searchbox.setInputText = () => setInputTextCallCount++;
+              const action: FuseboxAction = createFuseboxAction({
+                preselectedTool: ToolMode.kDeepSearch,
+                preferredInventory: SuggestInventory.kBrainstorm,
+                preselectedModel: ModelMode.kGeminiPro,
+                queryActionOverride: QueryActionOverride.kHint,
+                searchboxOverride: SearchboxOverride.kComposebox,
+              });
+
+              // Act.
+              const actionChips = $$(app, 'ntp-action-chips')!;
+              actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+                detail: {
+                  suggestion: 'hint suggestion',
+                  files: [{
+                    tabId: 1,
+                    url: 'https://example.com/test',
+                    title: 'Test Title',
+                    delayUpload: true,
+                    origin: TabAttachmentSource.kActionChip,
+                  }],
+                  fuseboxAction: action,
+                },
+              }));
+              await microtasksFinished();
+
+              // Assert: The composebox opened with an empty input and the child
+              // received the full action and raw suggestion once, without
+              // submitting or navigating.
+              const composebox =
+                  app.shadowRoot.querySelector<NtpComposeboxElement>(
+                      '#composebox');
+              assertTrue(!!composebox);
+              assertEquals('', composebox.input);
+              assertEquals(1, handleFuseboxActionCallCount);
+              assertDeepEquals(
+                  action, handleFuseboxActionRequest!.fuseboxAction);
+              assertEquals(
+                  'hint suggestion', handleFuseboxActionRequest!.suggestion);
+              assertEquals(1, searchboxHandler.getCallCount('addTabContext'));
+              assertEquals(
+                  1, handler.getCallCount('onContextualSearchIPHEngaged'));
+              assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
+              assertEquals(0, windowProxy.getCallCount('navigate'));
+              assertEquals(0, setInputTextCallCount);
+            } finally {
+              NtpComposeboxElement.prototype.handleFuseboxAction =
+                  originalHandleFuseboxAction;
+            }
+          });
+
+      // Any click with a missing override field keeps the existing
+      // open-Composebox behavior instead of being treated as an explicit zero
+      // value or as an unsupported combination.
+      const missingOverrideCases:
+          Array<{caseName: string, fuseboxAction: FuseboxAction | undefined}> =
+              [
+                {caseName: 'action missing', fuseboxAction: undefined},
+                {
+                  caseName: 'query action override missing',
+                  fuseboxAction: createFuseboxAction({
+                    searchboxOverride: SearchboxOverride.kComposebox,
+                  }),
+                },
+                {
+                  caseName: 'searchbox override missing',
+                  fuseboxAction: createFuseboxAction({
+                    queryActionOverride: QueryActionOverride.kPaste,
+                  }),
+                },
+              ];
+      missingOverrideCases.forEach(({caseName, fuseboxAction}) => {
+        test(
             'Click with ' + caseName + ' keeps composebox behavior',
             async () => {
               const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
@@ -4290,97 +4578,99 @@ suite('NewTabPageAppTest', () => {
                 NtpComposeboxElement.prototype.handleFuseboxAction =
                     originalHandleFuseboxAction;
               }
-            }));
+            });
+      });
 
-    test('Explicit unsupported override combination is a no-op', async () => {
-      const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
-      let setInputTextCallCount = 0;
-      searchbox.setInputText = () => setInputTextCallCount++;
-      let handleFuseboxActionCallCount = 0;
-      const originalHandleFuseboxAction =
-          NtpComposeboxElement.prototype.handleFuseboxAction;
-      NtpComposeboxElement.prototype.handleFuseboxAction = function(
-          request: ComposeboxFuseboxActionRequest) {
-        handleFuseboxActionCallCount++;
-        return originalHandleFuseboxAction.call(this, request);
-      };
-      try {
-        const actionChips = $$(app, 'ntp-action-chips')!;
+      test('Explicit unsupported override combination is a no-op', async () => {
+        const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+        let setInputTextCallCount = 0;
+        searchbox.setInputText = () => setInputTextCallCount++;
+        let handleFuseboxActionCallCount = 0;
+        const originalHandleFuseboxAction =
+            NtpComposeboxElement.prototype.handleFuseboxAction;
+        NtpComposeboxElement.prototype.handleFuseboxAction = function(
+            request: ComposeboxFuseboxActionRequest) {
+          handleFuseboxActionCallCount++;
+          return originalHandleFuseboxAction.call(this, request);
+        };
+        try {
+          const actionChips = $$(app, 'ntp-action-chips')!;
 
-        // Act: The searchbox override is explicitly set to surfaces other than
-        // the Composebox.
-        actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-          detail: {
-            suggestion: 'unsupported suggestion',
-            files: [],
-            fuseboxAction: createFuseboxAction({
-              queryActionOverride: QueryActionOverride.kPaste,
-              searchboxOverride: SearchboxOverride.kUnspecified,
-            }),
-          },
-        }));
-        await microtasksFinished();
+          // Act: The searchbox override is explicitly set to surfaces other
+          // than the Composebox.
+          actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+            detail: {
+              suggestion: 'unsupported suggestion',
+              files: [],
+              fuseboxAction: createFuseboxAction({
+                queryActionOverride: QueryActionOverride.kPaste,
+                searchboxOverride: SearchboxOverride.kUnspecified,
+              }),
+            },
+          }));
+          await microtasksFinished();
 
-        // Assert: No surface opens and no side effects run.
-        assertFalse(!!app.shadowRoot.querySelector('#composebox'));
-        assertEquals(0, handler.getCallCount('onContextualSearchIPHEngaged'));
-        assertEquals(0, handleFuseboxActionCallCount);
-        assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
-        assertEquals(0, windowProxy.getCallCount('navigate'));
-        assertEquals(0, setInputTextCallCount);
-      } finally {
-        NtpComposeboxElement.prototype.handleFuseboxAction =
-            originalHandleFuseboxAction;
-      }
+          // Assert: No surface opens and no side effects run.
+          assertFalse(!!app.shadowRoot.querySelector('#composebox'));
+          assertEquals(0, handler.getCallCount('onContextualSearchIPHEngaged'));
+          assertEquals(0, handleFuseboxActionCallCount);
+          assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
+          assertEquals(0, windowProxy.getCallCount('navigate'));
+          assertEquals(0, setInputTextCallCount);
+        } finally {
+          NtpComposeboxElement.prototype.handleFuseboxAction =
+              originalHandleFuseboxAction;
+        }
+      });
+
+      test(
+          'Action chip event while composebox is unavailable is a no-op',
+          async () => {
+            const actionChips = $$(app, 'ntp-action-chips');
+            assertTrue(!!actionChips);
+            const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+            let setInputTextCallCount = 0;
+            searchbox.setInputText = () => setInputTextCallCount++;
+            let handleFuseboxActionCallCount = 0;
+            const originalHandleFuseboxAction =
+                NtpComposeboxElement.prototype.handleFuseboxAction;
+            NtpComposeboxElement.prototype.handleFuseboxAction = function(
+                request: ComposeboxFuseboxActionRequest) {
+              handleFuseboxActionCallCount++;
+              return originalHandleFuseboxAction.call(this, request);
+            };
+            try {
+              // Act: Availability flips after the chips were rendered, then a
+              // stale click for the supported combination arrives.
+              app.composeboxEnabled = false;
+              await microtasksFinished();
+              assertFalse(!!$$(app, 'ntp-action-chips'));
+              actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
+                detail: {
+                  suggestion: 'stale suggestion',
+                  files: [],
+                  fuseboxAction: createFuseboxAction({
+                    queryActionOverride: QueryActionOverride.kPaste,
+                    searchboxOverride: SearchboxOverride.kComposebox,
+                  }),
+                },
+              }));
+              await microtasksFinished();
+
+              // Assert: No surface opens and no side effects run.
+              assertFalse(!!app.shadowRoot.querySelector('#composebox'));
+              assertEquals(
+                  0, handler.getCallCount('onContextualSearchIPHEngaged'));
+              assertEquals(0, handleFuseboxActionCallCount);
+              assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
+              assertEquals(0, windowProxy.getCallCount('navigate'));
+              assertEquals(0, setInputTextCallCount);
+            } finally {
+              NtpComposeboxElement.prototype.handleFuseboxAction =
+                  originalHandleFuseboxAction;
+            }
+          });
     });
-
-    test(
-        'Action chip event while composebox is unavailable is a no-op',
-        async () => {
-          const actionChips = $$(app, 'ntp-action-chips');
-          assertTrue(!!actionChips);
-          const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
-          let setInputTextCallCount = 0;
-          searchbox.setInputText = () => setInputTextCallCount++;
-          let handleFuseboxActionCallCount = 0;
-          const originalHandleFuseboxAction =
-              NtpComposeboxElement.prototype.handleFuseboxAction;
-          NtpComposeboxElement.prototype.handleFuseboxAction = function(
-              request: ComposeboxFuseboxActionRequest) {
-            handleFuseboxActionCallCount++;
-            return originalHandleFuseboxAction.call(this, request);
-          };
-          try {
-            // Act: Availability flips after the chips were rendered, then a
-            // stale click for the supported combination arrives.
-            app.composeboxEnabled = false;
-            await microtasksFinished();
-            assertFalse(!!$$(app, 'ntp-action-chips'));
-            actionChips.dispatchEvent(new CustomEvent('action-chip-click', {
-              detail: {
-                suggestion: 'stale suggestion',
-                files: [],
-                fuseboxAction: createFuseboxAction({
-                  queryActionOverride: QueryActionOverride.kPaste,
-                  searchboxOverride: SearchboxOverride.kComposebox,
-                }),
-              },
-            }));
-            await microtasksFinished();
-
-            // Assert: No surface opens and no side effects run.
-            assertFalse(!!app.shadowRoot.querySelector('#composebox'));
-            assertEquals(
-                0, handler.getCallCount('onContextualSearchIPHEngaged'));
-            assertEquals(0, handleFuseboxActionCallCount);
-            assertEquals(0, searchboxHandler.getCallCount('submitQuery'));
-            assertEquals(0, windowProxy.getCallCount('navigate'));
-            assertEquals(0, setInputTextCallCount);
-          } finally {
-            NtpComposeboxElement.prototype.handleFuseboxAction =
-                originalHandleFuseboxAction;
-          }
-        });
   });
 
   suite('LeftHandSide', () => {
@@ -4447,9 +4737,10 @@ suite('NewTabPageAppTest', () => {
       leftHandSide.style.width = `${width}px`;
     }
 
-    async function showBackgroundImageAttribution() {
+    async function showBackgroundImageAttribution(attribution2 = '') {
       const theme = createTheme();
       theme.backgroundImageAttribution1 = 'foo';
+      theme.backgroundImageAttribution2 = attribution2;
       callbackRouterRemote.setTheme(theme);
       await callbackRouterRemote.$.flushForTesting();
       await microtasksFinished();
@@ -4485,6 +4776,31 @@ suite('NewTabPageAppTest', () => {
       await callbackRouterRemote.$.flushForTesting();
       await microtasksFinished();
       assertEquals(false, leftHandSide.isDark);
+    });
+
+    test('LHS receives doodle from logo', async () => {
+      const doodle: Doodle = {
+        image: null,
+        description: 'Finding the Sheep',
+        superGUrl: 'https://www.google.com/logos/light_super_g.png',
+        darkSuperGUrl: 'https://www.google.com/logos/dark_super_g.png',
+        smallDoodle: {
+          imageUrl: 'https://www.google.com/logos/light_small.png',
+          width: 120,
+          height: 44,
+        },
+        darkSmallDoodle: {
+          imageUrl: 'https://www.google.com/logos/dark_small.png',
+          width: 240,
+          height: 88,
+        },
+      };
+      handler.setPromiseResolveFor('getDoodle', {doodle});
+      await setThreadsRailEnabled(true);
+
+      const leftHandSide = $$(app, 'cr-left-hand-side');
+      assertTrue(!!leftHandSide);
+      assertDeepEquals(doodle, leftHandSide.doodle);
     });
 
     test('RHS content fills the RHS height', async () => {
@@ -4530,6 +4846,65 @@ suite('NewTabPageAppTest', () => {
       assertEquals(700, mostVisited.containerWidth);
     });
 
+    test(
+        'shortcuts reflowing to a narrower RHS do not cause a ResizeObserver ' +
+            'loop',
+        async () => {
+          // <cr-most-visited> gets its browser proxy when the app is created.
+          const mostVisitedHandler =
+              TestMock.fromClass(MostVisitedPageHandlerRemote);
+          mostVisitedHandler.setResultFor(
+              'getMostVisitedExpandedState',
+              Promise.resolve({isExpanded: false}));
+          const {instance, remote: mostVisitedPage} =
+              mostVisitedProxyFactory.createForTest(mostVisitedHandler);
+          mostVisitedProxyFactory.setInstance(instance);
+          await setThreadsRailEnabled(true);
+          // Give #rhsWrapper's horizontal scrollbar layout space on every
+          // platform, like the default non-overlay scrollbars on Windows.
+          const scrollbarStyle = new CSSStyleSheet();
+          scrollbarStyle.replaceSync(
+              '#rhsWrapper::-webkit-scrollbar { height: 15px; }');
+          app.shadowRoot.adoptedStyleSheets =
+              [...app.shadowRoot.adoptedStyleSheets, scrollbarStyle];
+          await setRhsWrapperWidth(700);
+          const tiles = Array(10).fill(0).map((_x, i) => {
+            return {
+              title: `Tile ${i}`,
+              titleDirection: TextDirection.LEFT_TO_RIGHT,
+              url: `https://tile${i}.example/`,
+              isQueryTile: false,
+              allowUserEdit: true,
+              allowUserDelete: true,
+              source: TileSource.CUSTOM_LINKS,
+              titleSource: 0,
+            };
+          });
+          mostVisitedPage.setMostVisitedInfo({
+            customLinksEnabled: true,
+            enterpriseShortcutsEnabled: false,
+            visible: true,
+            tiles,
+          });
+          await mostVisitedPage.$.flushForTesting();
+          await microtasksFinished();
+          const mostVisited = app.shadowRoot.querySelector('cr-most-visited');
+          assertTrue(!!mostVisited);
+          // Laid out for 700px, the shortcuts overflow a 460px RHS until the
+          // RHS ResizeObserver passes them the new width.
+          assertGT(mostVisited.offsetWidth, 460);
+
+          const errors: string[] = [];
+          const onError = (e: ErrorEvent) => errors.push(e.message);
+          window.addEventListener('error', onError);
+          await setRhsWrapperWidth(460);
+          window.removeEventListener('error', onError);
+
+          assertDeepEquals([], errors);
+          assertEquals(460, mostVisited.containerWidth);
+          assertLE(mostVisited.offsetWidth, 460);
+        });
+
     test('LHS open-composebox event opens and focuses composebox', async () => {
       await setThreadsRailEnabled(true);
 
@@ -4544,6 +4919,7 @@ suite('NewTabPageAppTest', () => {
           app.shadowRoot.querySelector<NtpComposeboxElement>('#composebox');
       assertTrue(!!composebox);
       assertTrue(!!composebox.state);
+      assertEquals(true, composebox.state.enterAimMode);
 
       let focusCalled = false;
       composebox.focusInput = () => {
@@ -4554,6 +4930,7 @@ suite('NewTabPageAppTest', () => {
       await microtasksFinished();
 
       assertTrue(focusCalled);
+      assertEquals(true, composebox.state.enterAimMode);
     });
 
     test(
@@ -4599,6 +4976,8 @@ suite('NewTabPageAppTest', () => {
           assertNear(
               16, parseFloat(getComputedStyle(attribution).left),
               LAYOUT_TOLERANCE_PX);
+          assertStyle(attribution, 'bottom', '16px');
+          assertStyle(attribution, 'translate', 'none');
         });
 
     test('attribution starts at the RHS when feature enabled', async () => {
@@ -4652,17 +5031,29 @@ suite('NewTabPageAppTest', () => {
         });
 
     test(
-        'attribution is centered on the customize button when feature enabled',
+        'attribution is inset 20px from the bottom when feature enabled',
         async () => {
           await setThreadsRailEnabled(true);
           await showBackgroundImageAttribution();
+          const attribution = $$(app, '#backgroundImageAttribution');
+          assertTrue(!!attribution);
+          const buttons = $$(app, '#customizeButtons');
+          assertTrue(!!buttons);
+          assertStyle(attribution, 'bottom', '20px');
+          assertStyle(attribution, 'translate', 'none');
+          assertNear(
+              buttons.getBoundingClientRect().bottom,
+              attribution.getBoundingClientRect().bottom, LAYOUT_TOLERANCE_PX);
+          const singleLineHeight = attribution.getBoundingClientRect().height;
 
-          assertCenterAligned(
-              app, {
-                'Attribution': '#backgroundImageAttribution',
-                'Customize button': ['#customizeButtons', '#customizeButton'],
-              },
-              'y');
+          await showBackgroundImageAttribution('bar');
+          assertGT(
+              attribution.getBoundingClientRect().height, singleLineHeight);
+          assertStyle(attribution, 'bottom', '20px');
+          assertStyle(attribution, 'translate', 'none');
+          assertNear(
+              buttons.getBoundingClientRect().bottom,
+              attribution.getBoundingClientRect().bottom, LAYOUT_TOLERANCE_PX);
         });
 
     test(
@@ -5879,16 +6270,18 @@ suite('NewTabPageAppTest', () => {
           'createSpeechRecognition',
           () => new MockSpeechRecognition() as unknown as SpeechRecognition);
       composeboxWindowProxy.setResultMapperFor(
-          'matchMedia', (query: string) => ({
-                          matches: false,
-                          media: query,
-                          onchange: null,
-                          addListener: () => {},
-                          removeListener: () => {},
-                          addEventListener: () => {},
-                          removeEventListener: () => {},
-                          dispatchEvent: () => false,
-                        }));
+          'matchMedia', (query: string) => {
+            return {
+              matches: false,
+              media: query,
+              onchange: null,
+              addListener: () => {},
+              removeListener: () => {},
+              addEventListener: () => {},
+              removeEventListener: () => {},
+              dispatchEvent: () => false,
+            };
+          });
 
       interface VoiceSearchStatic {
         activeRecognition_: unknown;
@@ -6513,19 +6906,1246 @@ suite('NewTabPageAppTest', () => {
   });
 
   suite('EnergyEffectVariant', () => {
-    ['energy-effect-original',
-     'energy-effect-darker-shadow',
-     'pre-energy-effect-with-border',
-     'energy-effect-fusebox',
-    ]
-        .forEach(
-            (variant) => test(`reflects ${variant} to attribute`, async () => {
-              loadTimeData.overrideValues({
-                energyEffectVariant: variant,
-              });
-              await recreateApp();
-              assertEquals(variant, app.getAttribute('energy-effect-variant_'));
-            }));
+    const cases: Array<{
+      variant: string,
+      expectedBorderColor: string,
+      expectedShadow?: string,
+    }> =
+        [
+          {
+            variant: 'energy-effect-original',
+            expectedBorderColor: 'rgb(218, 220, 224)',
+            expectedShadow: 'rgba(60, 64, 67, 0.12) 0px 4px 18px -2px',
+          },
+          {
+            variant: 'energy-effect-darker-shadow',
+            expectedBorderColor: 'rgb(218, 220, 224)',
+            expectedShadow: 'rgba(60, 64, 67, 0.2) 0px 4px 18px -2px',
+          },
+          {
+            variant: 'pre-energy-effect-with-border',
+            expectedBorderColor: 'rgb(204, 207, 217)',
+          },
+          {
+            variant: 'energy-effect-fusebox',
+            expectedBorderColor: 'rgb(218, 220, 224)',
+            expectedShadow: 'rgba(60, 64, 67, 0.16) 0px 2px 6px 0px',
+          },
+        ];
+
+    cases.forEach(({variant, expectedBorderColor, expectedShadow}) => {
+      test(`reflects ${variant} and applies shared CSS values`, async () => {
+        loadTimeData.overrideValues({
+          ntpRealboxNextEnabled: true,
+          energyEffectEnabled: true,
+          energyEffectVariant: variant,
+        });
+        await recreateApp();
+        app.style.setProperty(
+            '--color-searchbox-shadow', 'rgba(32, 33, 36, 0.28)');
+        assertEquals(variant, app.getAttribute('energy-effect-variant_'));
+
+        const searchbox = $$(app, '#searchbox') as NtpSearchboxElement;
+        assertTrue(!!searchbox);
+        searchbox.dispatchEvent(new CustomEvent('open-composebox', {
+          detail: {text: '', files: []},
+        }));
+        await microtasksFinished();
+
+        const composebox = $$(app, '#composebox') as NtpComposeboxElement;
+        assertTrue(!!composebox);
+
+        assertEquals(
+            expectedBorderColor,
+            getComputedStyle(searchbox.$.inputWrapper, '::after').borderColor);
+        assertEquals(
+            expectedBorderColor,
+            getComputedStyle(composebox, '::after').borderColor);
+        if (expectedShadow) {
+          assertStyle(searchbox.$.inputWrapper, 'box-shadow', expectedShadow);
+          assertStyle(composebox.$.composebox, 'box-shadow', expectedShadow);
+        } else {
+          const defaultShadow =
+              getComputedStyle(searchbox.$.inputWrapper).boxShadow;
+          assertNotEquals('none', defaultShadow);
+          assertStyle(composebox.$.composebox, 'box-shadow', defaultShadow);
+        }
+      });
+    });
+  });
+
+  suite('WidgetPlatform', () => {
+    let origFocusModeEnabled: boolean;
+    let origModulesEnabled: boolean;
+    let origBrowserPromosEnabled: boolean;
+    let origShortcutsEnabled: boolean;
+    let origNtpRealboxNextEnabled: boolean;
+    let origNtpNextFeaturesEnabled: boolean;
+    let origActionChipsEnabled: boolean;
+    let origSearchboxShowComposebox: boolean;
+    let widgetPlatformHandler: TestMock<WidgetPlatformPageHandlerRemote>;
+    let widgetPlatformCallbackRouterRemote: WidgetPlatformPageRemote;
+
+    suiteSetup(() => {
+      origFocusModeEnabled = loadTimeData.valueExists('focusModeEnabled') ?
+          loadTimeData.getBoolean('focusModeEnabled') :
+          false;
+      origModulesEnabled = loadTimeData.getBoolean('modulesEnabled');
+      origBrowserPromosEnabled =
+          loadTimeData.getBoolean('browserPromosEnabled');
+      origShortcutsEnabled = loadTimeData.getBoolean('shortcutsEnabled');
+      origNtpRealboxNextEnabled =
+          loadTimeData.getBoolean('ntpRealboxNextEnabled');
+      origNtpNextFeaturesEnabled =
+          loadTimeData.getBoolean('ntpNextFeaturesEnabled');
+      origActionChipsEnabled = loadTimeData.getBoolean('actionChipsEnabled');
+      origSearchboxShowComposebox =
+          loadTimeData.getBoolean('searchboxShowComposebox');
+    });
+
+    function createPresetDetails(id: string, label: string): PresetDetails {
+      return {
+        id,
+        label,
+        description: `${label} description`,
+        onboardingThumbnailUrl: `chrome://new-tab-page/${id}.png`,
+        edited: false,
+        sidePanelDescription: `${label} side panel description`,
+      };
+    }
+
+    function createDefaultPresetDetails(): PresetDetails[] {
+      return [
+        createPresetDetails('classic', 'Classic preset'),
+        createPresetDetails('productivity', 'Productivity preset'),
+      ];
+    }
+
+    async function createOnboardingApp(
+        overrides: Record<string, boolean> = {},
+        presetDetails: PresetDetails[]|null = createDefaultPresetDetails()) {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+        modulesEnabled: true,
+        ...overrides,
+      });
+      await recreateApp();
+      if (presetDetails !== null) {
+        widgetPlatformCallbackRouterRemote.setWidgetPresetDetails(
+            presetDetails);
+        await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+        await microtasksFinished();
+      }
+    }
+
+    async function pushWidgetPlatformState(
+        activePresetId: string|null, previewing: boolean) {
+      widgetPlatformCallbackRouterRemote.setWidgetPlatformState({
+        activePresetId,
+        layout: [],
+        previewing,
+        browseWidgetsDismissed: false,
+      });
+      await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+      await microtasksFinished();
+    }
+
+    function getOnboardingBanner(): OnboardingBannerElement|null {
+      return app.shadowRoot.querySelector<OnboardingBannerElement>(
+          'ntp-onboarding-banner');
+    }
+
+    function isOnboardingBannerShown(): boolean {
+      const banner = getOnboardingBanner();
+      return !!banner && banner.hasAttribute('shown') &&
+          !!banner.shadowRoot.querySelector('#container');
+    }
+
+    setup(() => {
+      widgetPlatformHandler =
+          installMock(WidgetPlatformPageHandlerRemote, mock => {
+            const {instance, remote} =
+                widgetPlatformProxyFactory.createForTest(mock);
+            widgetPlatformProxyFactory.setInstance(instance);
+            widgetPlatformCallbackRouterRemote = remote;
+          });
+      WidgetPlatformProxy.resetInstanceForTesting();
+      moduleRegistry.setResultFor(
+          'initializeWidgetPlatformModules', moduleResolver.promise);
+    });
+    teardown(() => {
+      WidgetPlatformProxy.resetInstanceForTesting();
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: false,
+        focusModeEnabled: origFocusModeEnabled,
+        browseWidgetsDismissed: false,
+        modulesEnabled: origModulesEnabled,
+        browserPromosEnabled: origBrowserPromosEnabled,
+        shortcutsEnabled: origShortcutsEnabled,
+        ntpRealboxNextEnabled: origNtpRealboxNextEnabled,
+        ntpNextFeaturesEnabled: origNtpNextFeaturesEnabled,
+        actionChipsEnabled: origActionChipsEnabled,
+        searchboxShowComposebox: origSearchboxShowComposebox,
+      });
+    });
+
+    test(
+        'preset chip is not rendered when widgetPlatformEnabled is false',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: false,
+          });
+          await recreateApp();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-preset-chip'));
+          assertEquals(
+              0,
+              widgetPlatformHandler.getCallCount('updateWidgetPlatformState'));
+          assertEquals(
+              0, widgetPlatformHandler.getCallCount('updatePresetDetails'));
+        });
+
+    test(
+        'preset chip is rendered when widgetPlatformEnabled is true',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+          });
+          await recreateApp();
+
+          const presetChip = app.shadowRoot.querySelector('ntp-preset-chip');
+          assertTrue(!!presetChip);
+          assertFalse(presetChip.hasAttribute('show-background-image'));
+          assertFalse(!!presetChip.shadowRoot.querySelector('#presetButton'));
+          assertEquals(
+              1,
+              widgetPlatformHandler.getCallCount('updateWidgetPlatformState'));
+        });
+
+    test(
+        'preset chip receives show-background-image when theme has ' +
+            'background image',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+          });
+          await recreateApp();
+
+          const theme = createTheme({isDark: true});
+          theme.backgroundImage = createBackgroundImage('https://foo.com');
+          callbackRouterRemote.setTheme(theme);
+          await callbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          const presetChip = app.shadowRoot.querySelector('ntp-preset-chip');
+          assertTrue(!!presetChip);
+          assertTrue(presetChip.hasAttribute('show-background-image'));
+        });
+
+    test(
+        'preset chip and modules share a single updateWidgetPlatformState call',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          handler.setResultFor('getModulesIdNames', {data: []});
+          moduleRegistry.setResultFor('initializeWidgetPlatformModules', []);
+          await recreateApp();
+
+          assertTrue(!!app.shadowRoot.querySelector('ntp-preset-chip'));
+          assertTrue(!!app.shadowRoot.querySelector('ntp-modules'));
+          assertEquals(
+              1,
+              widgetPlatformHandler.getCallCount('updateWidgetPlatformState'));
+          assertEquals(
+              1, widgetPlatformHandler.getCallCount('updatePresetDetails'));
+        });
+
+    test(
+        'focus mode toggle is not rendered when widgetPlatformEnabled is false',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: false,
+          });
+          await recreateApp();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-focus-mode-toggle'));
+        });
+
+    test(
+        'focus mode toggle is rendered when widgetPlatformEnabled is true',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+          });
+          await recreateApp();
+
+          const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+              'ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          assertFalse(toggle.focusMode);
+          assertFalse(toggle.hasAttribute('focus-mode'));
+          assertFalse(toggle.hasAttribute('show-background-image'));
+        });
+
+    test(
+        'focus mode toggle receives show-background-image when theme has ' +
+            'background image',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+          });
+          await recreateApp();
+
+          const theme = createTheme({isDark: true});
+          theme.backgroundImage = createBackgroundImage('https://foo.com');
+          callbackRouterRemote.setTheme(theme);
+          await callbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          const toggle = app.shadowRoot.querySelector('ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          assertTrue(toggle.hasAttribute('show-background-image'));
+        });
+
+    test(
+        'switching to focus mode removes widgets and switching back ' +
+            'restores widgets',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+
+          const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+          assertTrue(!!modules);
+          modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 1}));
+          await microtasksFinished();
+
+          assertNotStyle(modules, 'display', 'none');
+
+          const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+              'ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#focusButton')!.click();
+          await microtasksFinished();
+
+          assertTrue(toggle.focusMode);
+          assertStyle(modules, 'display', 'none');
+
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#startButton')!.click();
+          await microtasksFinished();
+
+          assertFalse(toggle.focusMode);
+          assertNotStyle(modules, 'display', 'none');
+        });
+
+    test('focus mode suppresses individual promos', async () => {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+        modulesEnabled: true,
+        browserPromosEnabled: true,
+      });
+      ntpPromoHandler.browserPromoTypeResponse =
+          Promise.resolve({type: BrowserPromoType.kSimple});
+      await recreateApp();
+      await pushWidgetPlatformState('classic', /*previewing=*/ false);
+
+      const modules = app.shadowRoot.querySelector('#modules');
+      assertTrue(!!modules);
+      modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 0}));
+      await microtasksFinished();
+
+      assertTrue(!!app.shadowRoot.querySelector('individual-promos'));
+
+      const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+          'ntp-focus-mode-toggle');
+      assertTrue(!!toggle);
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#focusButton')!.click();
+      await microtasksFinished();
+
+      assertTrue(toggle.focusMode);
+      assertFalse(!!app.shadowRoot.querySelector('individual-promos'));
+
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#startButton')!.click();
+      await microtasksFinished();
+
+      assertFalse(toggle.focusMode);
+      assertTrue(!!app.shadowRoot.querySelector('individual-promos'));
+    });
+
+    test(
+        'focus mode toggle stacks above steady-state searchbox and drops ' +
+            'behind scrim',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            ntpRealboxNextEnabled: true,
+          });
+          await recreateApp();
+
+          const toggle = app.shadowRoot.querySelector('ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          assertEquals('45', getComputedStyle(toggle).zIndex);
+
+          const searchboxContainer =
+              app.shadowRoot.querySelector('#searchboxContainer');
+          assertTrue(!!searchboxContainer);
+          searchboxContainer.dispatchEvent(new FocusEvent('focusin'));
+          await microtasksFinished();
+
+          assertTrue(app.hasAttribute('show-scrim_'));
+          assertEquals('0', getComputedStyle(toggle).zIndex);
+
+          searchboxContainer.dispatchEvent(new FocusEvent('focusout'));
+          await microtasksFinished();
+
+          assertFalse(app.hasAttribute('show-scrim_'));
+          assertEquals('45', getComputedStyle(toggle).zIndex);
+        });
+
+    test(
+        'focus mode shifts logo, searchbox, action chips, and shortcuts up ' +
+            'by 12px',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            shortcutsEnabled: true,
+            ntpRealboxNextEnabled: true,
+            ntpNextFeaturesEnabled: true,
+            actionChipsEnabled: true,
+            searchboxShowComposebox: true,
+          });
+          installMock(ActionChipsHandlerRemote, mock => {
+            actionChipsProxyFactory.setInstance(
+                actionChipsProxyFactory.createForTest(mock).instance);
+          });
+          document.documentElement.style.setProperty(
+              '--cr-animations-disabled', '1');
+          try {
+            await recreateApp();
+
+            const logo = app.$.logo;
+            const searchboxContainer =
+                app.shadowRoot.querySelector('#searchboxContainer')!;
+            const actionChips =
+                app.shadowRoot.querySelector('ntp-action-chips')!;
+            const mostVisited = app.shadowRoot.querySelector('#mostVisited')!;
+            assertTrue(!!searchboxContainer);
+            assertTrue(!!actionChips);
+            assertTrue(!!mostVisited);
+
+            const shiftedElements =
+                [logo, searchboxContainer, actionChips, mostVisited];
+            for (const el of shiftedElements) {
+              assertEquals('none', getComputedStyle(el).translate);
+            }
+
+            const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+                'ntp-focus-mode-toggle');
+            assertTrue(!!toggle);
+            toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                                 '#focusButton')!.click();
+            await microtasksFinished();
+
+            assertTrue(app.hasAttribute('focus-mode-enabled_'));
+            for (const el of shiftedElements) {
+              assertEquals('0px -12px', getComputedStyle(el).translate);
+            }
+
+            toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                                 '#startButton')!.click();
+            await microtasksFinished();
+
+            assertFalse(app.hasAttribute('focus-mode-enabled_'));
+            for (const el of shiftedElements) {
+              assertEquals('none', getComputedStyle(el).translate);
+            }
+          } finally {
+            document.documentElement.style.removeProperty(
+                '--cr-animations-disabled');
+          }
+        });
+
+    test('toggling focus mode notifies page handler', async () => {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+      });
+      await recreateApp();
+
+      const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+          'ntp-focus-mode-toggle');
+      assertTrue(!!toggle);
+
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#focusButton')!.click();
+      await microtasksFinished();
+      assertEquals(
+          true, await widgetPlatformHandler.whenCalled('setFocusModeEnabled'));
+
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#startButton')!.click();
+      await microtasksFinished();
+
+      assertDeepEquals(
+          [true, false], widgetPlatformHandler.getArgs('setFocusModeEnabled'));
+    });
+
+    test(
+        'initializes in focus mode when widgetPlatformEnabled and ' +
+            'focusModeEnabled are true',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            focusModeEnabled: true,
+            modulesEnabled: true,
+            browserPromosEnabled: true,
+          });
+          ntpPromoHandler.browserPromoTypeResponse =
+              Promise.resolve({type: BrowserPromoType.kSimple});
+          document.documentElement.style.setProperty(
+              '--cr-animations-disabled', '1');
+          try {
+            assertEquals(
+                0,
+                widgetPlatformHandler.getCallCount('updateFocusModeEnabled'));
+            await recreateApp();
+
+            const modules =
+                app.shadowRoot.querySelector<HTMLElement>('#modules');
+            assertTrue(!!modules);
+            modules.dispatchEvent(
+                new CustomEvent('modules-loaded', {detail: 1}));
+            await microtasksFinished();
+
+            const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+                'ntp-focus-mode-toggle');
+            assertTrue(!!toggle);
+            assertTrue(toggle.focusMode);
+            assertStyle(modules, 'display', 'none');
+            assertFalse(!!app.shadowRoot.querySelector('individual-promos'));
+            assertEquals('0px -12px', getComputedStyle(app.$.logo).translate);
+            assertEquals(
+                1,
+                widgetPlatformHandler.getCallCount('updateFocusModeEnabled'));
+          } finally {
+            document.documentElement.style.removeProperty(
+                '--cr-animations-disabled');
+          }
+        });
+
+    test(
+        'stays in start mode and ignores sync when widgetPlatformEnabled is ' +
+            'false',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: false,
+            focusModeEnabled: true,
+          });
+          assertEquals(
+              0, widgetPlatformHandler.getCallCount('updateFocusModeEnabled'));
+          await recreateApp();
+
+          assertFalse(app.hasAttribute('focus-mode-enabled_'));
+          assertEquals(
+              0, widgetPlatformHandler.getCallCount('updateFocusModeEnabled'));
+
+          widgetPlatformCallbackRouterRemote.setFocusModeEnabled(true);
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertFalse(app.hasAttribute('focus-mode-enabled_'));
+        });
+
+    test(
+        'updates focus mode when page callback router sends ' +
+            'setFocusModeEnabled',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+
+          const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+          assertTrue(!!modules);
+          modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 1}));
+          await microtasksFinished();
+          assertNotStyle(modules, 'display', 'none');
+
+          const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+              'ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          assertFalse(toggle.focusMode);
+
+          widgetPlatformCallbackRouterRemote.setFocusModeEnabled(true);
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertTrue(toggle.focusMode);
+          assertStyle(modules, 'display', 'none');
+
+          widgetPlatformCallbackRouterRemote.setFocusModeEnabled(false);
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertFalse(toggle.focusMode);
+          assertNotStyle(modules, 'display', 'none');
+        });
+
+    function parseTranslateY(value: unknown): number {
+      assertEquals('string', typeof value);
+      const parts = (value as string).trim().split(/\s+/);
+      return parseFloat(parts[1] ?? parts[0]!);
+    }
+
+    function getTranslateTransition(el: HTMLElement): CSSTransition|undefined {
+      return el.getAnimations().find((anim): anim is CSSTransition => {
+        return anim instanceof CSSTransition &&
+            anim.transitionProperty === 'translate';
+      });
+    }
+
+    async function setupScrolledWidgetPlatformApp() {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+        modulesEnabled: true,
+        shortcutsEnabled: true,
+      });
+      await recreateApp();
+
+      const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+      assertTrue(!!modules);
+      modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 1}));
+      await microtasksFinished();
+
+      modules.style.minHeight = '2000px';
+      app.$.rhsContent.scrollTop = 200;
+      assertNear(200, app.$.rhsContent.scrollTop, 1);
+    }
+
+    test(
+        'animates NTP contents when enabling focus mode while scrolled down',
+        async () => {
+          document.documentElement.style.setProperty(
+              '--cr-animations-disabled', '0');
+          try {
+            await setupScrolledWidgetPlatformApp();
+
+            const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+                'ntp-focus-mode-toggle');
+            assertTrue(!!toggle);
+            toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                                 '#focusButton')!.click();
+            await microtasksFinished();
+
+            assertEquals(0, app.$.rhsContent.scrollTop);
+
+            const searchboxContainer =
+                app.shadowRoot.querySelector<HTMLElement>(
+                    '#searchboxContainer');
+            assertTrue(!!searchboxContainer);
+            const animatedElements: HTMLElement[] =
+                [app.$.logo, searchboxContainer];
+            const mostVisited =
+                app.shadowRoot.querySelector<HTMLElement>('#mostVisited');
+            if (mostVisited && !mostVisited.hidden &&
+                getComputedStyle(mostVisited).display !== 'none') {
+              animatedElements.push(mostVisited);
+            }
+
+            for (const el of animatedElements) {
+              assertEquals('', el.style.transition);
+              assertEquals('', el.style.translate);
+              const transition = getTranslateTransition(el);
+              assertTrue(!!transition);
+              const effect = transition.effect as KeyframeEffect;
+              assertEquals(500, effect.getTiming().duration);
+              const keyframes = effect.getKeyframes();
+              assertNear(-200, parseTranslateY(keyframes[0]!['translate']), 1);
+              assertEquals(
+                  '0px -12px', keyframes[keyframes.length - 1]!['translate']);
+            }
+          } finally {
+            document.documentElement.style.removeProperty(
+                '--cr-animations-disabled');
+          }
+        });
+
+    test(
+        'skips scroll FLIP transition when reduced motion is enabled',
+        async () => {
+          document.documentElement.style.setProperty(
+              '--cr-animations-disabled', '1');
+          try {
+            await setupScrolledWidgetPlatformApp();
+
+            const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+                'ntp-focus-mode-toggle');
+            assertTrue(!!toggle);
+            toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                                 '#focusButton')!.click();
+            await microtasksFinished();
+
+            assertEquals(0, app.$.rhsContent.scrollTop);
+            assertFalse(!!getTranslateTransition(app.$.logo));
+            assertEquals('0px -12px', getComputedStyle(app.$.logo).translate);
+          } finally {
+            document.documentElement.style.removeProperty(
+                '--cr-animations-disabled');
+          }
+        });
+
+    test(
+        'skips scroll FLIP transition on external focus mode sync while ' +
+            'scrolled down',
+        async () => {
+          document.documentElement.style.setProperty(
+              '--cr-animations-disabled', '0');
+          try {
+            await setupScrolledWidgetPlatformApp();
+
+            widgetPlatformCallbackRouterRemote.setFocusModeEnabled(true);
+            await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+            await microtasksFinished();
+
+            const transition = getTranslateTransition(app.$.logo);
+            if (transition) {
+              const keyframes =
+                  (transition.effect as KeyframeEffect).getKeyframes();
+              assertNotEquals(
+                  -200,
+                  Math.round(parseTranslateY(keyframes[0]!['translate'])));
+            }
+          } finally {
+            document.documentElement.style.removeProperty(
+                '--cr-animations-disabled');
+          }
+        });
+
+    async function dispatchModulesLoaded(count: number = 0) {
+      const modules = app.shadowRoot.querySelector('#modules');
+      assertTrue(!!modules);
+      modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: count}));
+      await microtasksFinished();
+    }
+    test(
+        'browse widgets is not rendered when widgetPlatformEnabled is false',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: false,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+        });
+
+    test(
+        'browse widgets is not rendered when modulesEnabled is false',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: false,
+          });
+          await recreateApp();
+
+          assertFalse(!!app.shadowRoot.querySelector('#modules'));
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+        });
+
+    test(
+        'browse widgets stays hidden until modules load and unhides #modules',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+
+          const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+          assertTrue(!!modules);
+          assertFalse(!!modules.querySelector('ntp-browse-widgets'));
+          assertStyle(modules, 'display', 'none');
+
+          await dispatchModulesLoaded(0);
+
+          let browseWidgets =
+              modules.querySelector<BrowseWidgetsElement>('ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertNotStyle(modules, 'display', 'none');
+
+          browseWidgets.$.closeButton.click();
+          await microtasksFinished();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+          assertStyle(modules, 'display', 'none');
+
+          app.shadowRoot.querySelector<HTMLElement>('#undoButton')!.click();
+          await microtasksFinished();
+
+          browseWidgets =
+              modules.querySelector<BrowseWidgetsElement>('ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertNotStyle(modules, 'display', 'none');
+        });
+
+    test('browse widgets stays rendered when modules are shown', async () => {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+        modulesEnabled: true,
+      });
+      await recreateApp();
+
+      const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+      assertTrue(!!modules);
+      assertFalse(!!modules.querySelector('ntp-browse-widgets'));
+      assertStyle(modules, 'display', 'none');
+
+      modules.dispatchEvent(new CustomEvent(
+          'modules-shown-to-user-changed', {detail: {value: true}}));
+      await dispatchModulesLoaded(1);
+
+      assertTrue(!!modules.querySelector('ntp-browse-widgets'));
+      assertNotStyle(modules, 'display', 'none');
+    });
+
+    test(
+        'unhides #modules when widgets load dynamically while browse widgets ' +
+            'is dismissed',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            browseWidgetsDismissed: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded(0);
+
+          const modules = app.shadowRoot.querySelector<HTMLElement>('#modules');
+          assertTrue(!!modules);
+          assertFalse(!!modules.querySelector('ntp-browse-widgets'));
+          assertStyle(modules, 'display', 'none');
+
+          modules.dispatchEvent(new CustomEvent(
+              'modules-shown-to-user-changed', {detail: {value: true}}));
+          await microtasksFinished();
+
+          assertNotStyle(modules, 'display', 'none');
+
+          const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+              'ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#focusButton')!.click();
+          await microtasksFinished();
+          assertStyle(modules, 'display', 'none');
+
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#startButton')!.click();
+          await microtasksFinished();
+          assertNotStyle(modules, 'display', 'none');
+
+          modules.dispatchEvent(new CustomEvent(
+              'modules-shown-to-user-changed', {detail: {value: false}}));
+          await microtasksFinished();
+          assertStyle(modules, 'display', 'none');
+        });
+
+    test('focus mode hides browse widgets and restores it', async () => {
+      loadTimeData.overrideValues({
+        widgetPlatformEnabled: true,
+        modulesEnabled: true,
+      });
+      await recreateApp();
+      await dispatchModulesLoaded();
+
+      assertTrue(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+
+      const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+          'ntp-focus-mode-toggle');
+      assertTrue(!!toggle);
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#focusButton')!.click();
+      await microtasksFinished();
+
+      assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+
+      toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                           '#startButton')!.click();
+      await microtasksFinished();
+
+      assertTrue(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+    });
+
+    test(
+        'clicking browse widgets opens Customize Chrome modules section',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          const browseWidgets =
+              app.shadowRoot.querySelector<BrowseWidgetsElement>(
+                  'ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          browseWidgets.$.container.click();
+          await microtasksFinished();
+
+          assertDeepEquals(
+              [
+                true,
+                CustomizeChromeSection.kModules,
+                SidePanelOpenTrigger.kNewTabPage,
+              ],
+              customizeButtonsHandler.getArgs(
+                  'setCustomizeChromeSidePanelVisible')[0]);
+        });
+
+    test(
+        'dismissing browse widgets shows undo toast and undo restores it',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          const browseWidgets =
+              app.shadowRoot.querySelector<BrowseWidgetsElement>(
+                  'ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          browseWidgets.$.closeButton.click();
+          await microtasksFinished();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+          assertDeepEquals(
+              [true],
+              widgetPlatformHandler.getArgs('setBrowseWidgetsDismissed'));
+          const undoToast =
+              app.shadowRoot.querySelector<CrToastElement>('#undoToast');
+          assertTrue(!!undoToast);
+          assertTrue(undoToast.open);
+          assertEquals(
+              loadTimeData.getString('browseWidgetsDismissedToast'),
+              app.shadowRoot.querySelector(
+                                '#undoToastMessage')!.textContent.trim());
+
+          app.shadowRoot.querySelector<HTMLElement>('#undoButton')!.click();
+          await microtasksFinished();
+
+          assertFalse(undoToast.open);
+          assertTrue(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+          assertDeepEquals(
+              [true, false],
+              widgetPlatformHandler.getArgs('setBrowseWidgetsDismissed'));
+        });
+
+    test(
+        'browse widgets is not rendered when browseWidgetsDismissed ' +
+            'loadTimeData is true',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            browseWidgetsDismissed: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+        });
+
+    test(
+        'setWidgetPlatformState updates browse widgets dismissed state',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            browseWidgetsDismissed: false,
+            modulesEnabled: true,
+          });
+          handler.setResultFor('getModulesIdNames', {data: []});
+          moduleRegistry.setResultFor('initializeWidgetPlatformModules', []);
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          assertTrue(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+
+          widgetPlatformCallbackRouterRemote.setWidgetPlatformState({
+            activePresetId: null,
+            layout: [],
+            previewing: false,
+            browseWidgetsDismissed: true,
+          });
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertFalse(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+
+          widgetPlatformCallbackRouterRemote.setWidgetPlatformState({
+            activePresetId: null,
+            layout: [],
+            previewing: false,
+            browseWidgetsDismissed: false,
+          });
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertTrue(!!app.shadowRoot.querySelector('ntp-browse-widgets'));
+        });
+
+    test(
+        'browse widgets receives show-background-image when theme has ' +
+            'background image',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+          });
+          await recreateApp();
+          await dispatchModulesLoaded();
+
+          const browseWidgets =
+              app.shadowRoot.querySelector('ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertFalse(browseWidgets.hasAttribute('show-background-image'));
+
+          const theme = createTheme({isDark: true});
+          theme.backgroundImage = createBackgroundImage('https://foo.com');
+          callbackRouterRemote.setTheme(theme);
+          await callbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertTrue(browseWidgets.hasAttribute('show-background-image'));
+        });
+
+    test(
+        'browse widgets heading toggles with module loading and visibility ' +
+            'when modulesEnabled is true',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+            browserPromosEnabled: false,
+          });
+          await recreateApp();
+          await pushWidgetPlatformState('classic', /*previewing=*/ false);
+
+          const modules = app.shadowRoot.querySelector('#modules');
+          assertTrue(!!modules);
+          assertFalse(!!modules.querySelector('ntp-browse-widgets'));
+
+          await dispatchModulesLoaded(0);
+          const browseWidgets =
+              modules.querySelector<BrowseWidgetsElement>('ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertTrue(!!browseWidgets.shadowRoot.querySelector('#heading'));
+
+          modules.dispatchEvent(new CustomEvent(
+              'modules-shown-to-user-changed', {detail: {value: true}}));
+          await dispatchModulesLoaded(1);
+
+          assertFalse(!!browseWidgets.shadowRoot.querySelector('#heading'));
+
+          modules.dispatchEvent(new CustomEvent(
+              'modules-shown-to-user-changed', {detail: {value: false}}));
+          await microtasksFinished();
+
+          assertTrue(!!browseWidgets.shadowRoot.querySelector('#heading'));
+        });
+
+    test(
+        'browse widgets heading is shown when no modules or promo are shown',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+            browserPromosEnabled: false,
+          });
+          await recreateApp();
+          await pushWidgetPlatformState('classic', /*previewing=*/ false);
+
+          const modules = app.shadowRoot.querySelector('#modules');
+          assertTrue(!!modules);
+          modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 0}));
+          await microtasksFinished();
+
+          const browseWidgets =
+              app.shadowRoot.querySelector<BrowseWidgetsElement>(
+                  'ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertTrue(!!browseWidgets.shadowRoot.querySelector('#heading'));
+        });
+
+    test(
+        'browse widgets heading is hidden when individual promos are shown',
+        async () => {
+          loadTimeData.overrideValues({
+            widgetPlatformEnabled: true,
+            modulesEnabled: true,
+            browserPromosEnabled: true,
+          });
+          ntpPromoHandler.browserPromoTypeResponse =
+              Promise.resolve({type: BrowserPromoType.kSimple});
+          await recreateApp();
+          await pushWidgetPlatformState('classic', /*previewing=*/ false);
+
+          const modules = app.shadowRoot.querySelector('#modules');
+          assertTrue(!!modules);
+          modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 0}));
+          await microtasksFinished();
+
+          assertTrue(!!app.shadowRoot.querySelector('individual-promos'));
+          const browseWidgets =
+              app.shadowRoot.querySelector<BrowseWidgetsElement>(
+                  'ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertFalse(!!browseWidgets.shadowRoot.querySelector('#heading'));
+        });
+
+    test(
+        'browse widgets heading is hidden while onboarding banner is shown',
+        async () => {
+          await createOnboardingApp(
+              {browserPromosEnabled: false}, /*presetDetails=*/ null);
+          await dispatchModulesLoaded(0);
+
+          const browseWidgets =
+              app.shadowRoot.querySelector<BrowseWidgetsElement>(
+                  'ntp-browse-widgets');
+          assertTrue(!!browseWidgets);
+          assertFalse(!!browseWidgets.shadowRoot.querySelector('#heading'));
+
+          widgetPlatformCallbackRouterRemote.setWidgetPresetDetails(
+              createDefaultPresetDetails());
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+          assertTrue(isOnboardingBannerShown());
+          assertFalse(!!browseWidgets.shadowRoot.querySelector('#heading'));
+
+          await pushWidgetPlatformState('classic', /*previewing=*/ false);
+          assertFalse(isOnboardingBannerShown());
+          assertTrue(!!browseWidgets.shadowRoot.querySelector('#heading'));
+        });
+
+    test(
+        'onboarding banner waits for lazy render before mounting', async () => {
+          const lazyRenderResolver = new PromiseResolver<void>();
+          windowProxy.setResultFor(
+              'waitForLazyRender', lazyRenderResolver.promise);
+          await createOnboardingApp({}, /*presetDetails=*/ null);
+
+          assertFalse(!!getOnboardingBanner());
+
+          lazyRenderResolver.resolve();
+          await microtasksFinished();
+          assertTrue(!!getOnboardingBanner());
+
+          widgetPlatformCallbackRouterRemote.setWidgetPresetDetails(
+              createDefaultPresetDetails());
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+
+          assertTrue(isOnboardingBannerShown());
+        });
+
+    test(
+        'onboarding banner is not mounted when modules are unavailable',
+        async () => {
+          await createOnboardingApp({modulesEnabled: false});
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+          assertFalse(!!getOnboardingBanner());
+        });
+
+    test(
+        'onboarding banner hides in focus mode and returns on exit',
+        async () => {
+          await createOnboardingApp();
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+          const banner = getOnboardingBanner();
+          assertTrue(isOnboardingBannerShown());
+
+          const toggle = app.shadowRoot.querySelector<FocusModeToggleElement>(
+              'ntp-focus-mode-toggle');
+          assertTrue(!!toggle);
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#focusButton')!.click();
+          await microtasksFinished();
+          assertFalse(isOnboardingBannerShown());
+          assertEquals(banner, getOnboardingBanner());
+
+          toggle.shadowRoot.querySelector<HTMLButtonElement>(
+                               '#startButton')!.click();
+          await microtasksFinished();
+          assertTrue(isOnboardingBannerShown());
+          assertEquals(banner, getOnboardingBanner());
+        });
+
+    test(
+        'onboarding banner suppresses individual promos without flashing',
+        async () => {
+          ntpPromoHandler.browserPromoTypeResponse =
+              Promise.resolve({type: BrowserPromoType.kSimple});
+          metrics = fakeMetricsPrivate();
+          await createOnboardingApp(
+              {browserPromosEnabled: true}, /*presetDetails=*/ null);
+
+          const modules = app.shadowRoot.querySelector('#modules')!;
+          modules.dispatchEvent(new CustomEvent('modules-loaded', {detail: 0}));
+          await microtasksFinished();
+          assertFalse(!!app.shadowRoot.querySelector('individual-promos'));
+          assertEquals(0, metrics.count(SHOW_RESULT_METRIC));
+
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+          assertFalse(!!app.shadowRoot.querySelector('individual-promos'));
+          assertEquals(0, metrics.count(SHOW_RESULT_METRIC));
+
+          widgetPlatformCallbackRouterRemote.setWidgetPresetDetails(
+              createDefaultPresetDetails());
+          await widgetPlatformCallbackRouterRemote.$.flushForTesting();
+          await microtasksFinished();
+
+          assertTrue(isOnboardingBannerShown());
+          assertFalse(!!app.shadowRoot.querySelector('individual-promos'));
+          assertEquals(1, metrics.count(SHOW_RESULT_METRIC));
+          assertEquals(
+              1,
+              metrics.count(
+                  SHOW_RESULT_METRIC,
+                  ShowNtpPromosResult.kNotShownDueToPolicy));
+        });
+
+    test(
+        'unavailable modules do not delay or double-record promo metrics',
+        async () => {
+          ntpPromoHandler.browserPromoTypeResponse =
+              Promise.resolve({type: BrowserPromoType.kSimple});
+          metrics = fakeMetricsPrivate();
+          await createOnboardingApp({
+            modulesEnabled: false,
+            browserPromosEnabled: true,
+          });
+
+          assertTrue(!!app.shadowRoot.querySelector('individual-promos'));
+          assertEquals(
+              1, metrics.count(SHOW_RESULT_METRIC, ShowNtpPromosResult.kShown));
+
+          await pushWidgetPlatformState('classic', /*previewing=*/ true);
+          assertEquals(
+              1, metrics.count(SHOW_RESULT_METRIC, ShowNtpPromosResult.kShown));
+          assertEquals(1, metrics.count(SHOW_RESULT_METRIC));
+        });
   });
 });
 
@@ -6568,10 +8188,10 @@ suite('NewTabPageAppReducedMotionTest', () => {
       addListener: () => {},
       removeListener: () => {},
     });
-    handler = installMock(
-        PageHandlerRemote,
-        mock => newTabPageProxyFactory.setInstance(
-            newTabPageProxyFactory.createForTest(mock).instance));
+    handler = installMock(PageHandlerRemote, mock => {
+      newTabPageProxyFactory.setInstance(
+          newTabPageProxyFactory.createForTest(mock).instance);
+    });
     handler.setResultFor('getMostVisitedSettings', Promise.resolve({
       customLinksEnabled: false,
       shortcutsVisible: false,
@@ -6594,11 +8214,11 @@ suite('NewTabPageAppReducedMotionTest', () => {
         installMock(ModuleRegistry, (mock) => ModuleRegistry.setInstance(mock));
     moduleResolver = new PromiseResolver();
     moduleRegistry.setResultFor('initializeModules', moduleResolver.promise);
-    installMock(
-        ComposeboxPageHandlerRemote,
-        mock => ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
-            mock, new SearchboxPageHandlerRemote(),
-            new SearchboxPageCallbackRouter())));
+    installMock(ComposeboxPageHandlerRemote, mock => {
+      ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
+          mock, new SearchboxPageHandlerRemote(),
+          new SearchboxPageCallbackRouter()));
+    });
     searchboxHandler = installMock(SearchboxPageHandlerRemote, mock => {
       ComposeboxProxyImpl.getInstance().searchboxHandler = mock;
       SearchboxBrowserProxy.getInstance().handler = mock;
@@ -6628,10 +8248,10 @@ suite('NewTabPageAppReducedMotionTest', () => {
     searchboxHandler.setResultFor(
         'resetSmartTabSharing', Promise.resolve({active: false}));
     // </if>
-    installMock(
-        ActionChipsHandlerRemote,
-        mock => actionChipsProxyFactory.setInstance(
-            actionChipsProxyFactory.createForTest(mock).instance));
+    installMock(ActionChipsHandlerRemote, mock => {
+      actionChipsProxyFactory.setInstance(
+          actionChipsProxyFactory.createForTest(mock).instance);
+    });
   }
 
   async function createAndAppendApp() {
@@ -6645,9 +8265,14 @@ suite('NewTabPageAppReducedMotionTest', () => {
       document.documentElement.style.setProperty(
           '--cr-animations-disabled', '1');
     } else {
-      document.documentElement.style.removeProperty('--cr-animations-disabled');
+      document.documentElement.style.setProperty(
+          '--cr-animations-disabled', '0');
     }
   }
+
+  suiteTeardown(() => {
+    document.documentElement.style.removeProperty('--cr-animations-disabled');
+  });
 
   suite('Initialization', () => {
     test(
@@ -6728,6 +8353,30 @@ suite('NewTabPageAppReducedMotionTest', () => {
           });
     });
   });
+
+  suite('ReducedMotionFocusModeShift', () => {
+    setup(createSetup);
+
+    [false, true].forEach(preferred => {
+      test(
+          `focus mode shift transition is ${
+              preferred ? '' : 'not '}none when reduced motion is ${
+              preferred ? '' : 'not '}preferred`,
+          async () => {
+            setReducedMotionPreference(preferred);
+            try {
+              await createAndAppendApp();
+              const assertionFn = preferred ? assertStyle : assertNotStyle;
+              assertionFn(app.$.logo, 'transition-property', 'none');
+              assertionFn(
+                  app.shadowRoot.querySelector('#searchboxContainer')!,
+                  'transition-property', 'none');
+            } finally {
+              setReducedMotionPreference(false);
+            }
+          });
+    });
+  });
 });
 
 suite('NewTabPageAppContextMenuAnimationTest', () => {
@@ -6751,10 +8400,10 @@ suite('NewTabPageAppContextMenuAnimationTest', () => {
       addListener: () => {},
       removeListener: () => {},
     });
-    handler = installMock(
-        PageHandlerRemote,
-        mock => newTabPageProxyFactory.setInstance(
-            newTabPageProxyFactory.createForTest(mock).instance));
+    handler = installMock(PageHandlerRemote, mock => {
+      newTabPageProxyFactory.setInstance(
+          newTabPageProxyFactory.createForTest(mock).instance);
+    });
     handler.setResultFor('getMostVisitedSettings', Promise.resolve({
       customLinksEnabled: false,
       shortcutsVisible: false,
@@ -6775,11 +8424,11 @@ suite('NewTabPageAppContextMenuAnimationTest', () => {
         installMock(ModuleRegistry, (mock) => ModuleRegistry.setInstance(mock));
     moduleRegistry.setResultFor(
         'initializeModules', new PromiseResolver().promise);
-    installMock(
-        ComposeboxPageHandlerRemote,
-        mock => ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
-            mock, new SearchboxPageHandlerRemote(),
-            new SearchboxPageCallbackRouter())));
+    installMock(ComposeboxPageHandlerRemote, mock => {
+      ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
+          mock, new SearchboxPageHandlerRemote(),
+          new SearchboxPageCallbackRouter()));
+    });
     const searchboxHandler = installMock(SearchboxPageHandlerRemote, mock => {
       ComposeboxProxyImpl.getInstance().searchboxHandler = mock;
       SearchboxBrowserProxy.getInstance().handler = mock;
@@ -6809,10 +8458,10 @@ suite('NewTabPageAppContextMenuAnimationTest', () => {
     searchboxHandler.setResultFor(
         'resetSmartTabSharing', Promise.resolve({active: false}));
     // </if>
-    installMock(
-        ActionChipsHandlerRemote,
-        mock => actionChipsProxyFactory.setInstance(
-            actionChipsProxyFactory.createForTest(mock).instance));
+    installMock(ActionChipsHandlerRemote, mock => {
+      actionChipsProxyFactory.setInstance(
+          actionChipsProxyFactory.createForTest(mock).instance);
+    });
   }
 
   async function createAndAppendApp() {

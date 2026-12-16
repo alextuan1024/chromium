@@ -62,11 +62,6 @@ const char kChromeSuggestionsSettings[] =
     "contextual_cueing.chrome_suggestions_settings";
 
 const char kGeminiSettings[] = "browser.gemini_settings";
-
-// LINT.IfChange(FindAndFillWithGeminiSettings)
-const char kFindAndFillWithGeminiSettings[] =
-    "autofill.personal_context.find_and_fill_with_gemini_settings";
-// LINT.ThenChange(//chrome/browser/ui/android/autofill/internal/java/src/org/chromium/chrome/browser/ui/autofill/AtMemoryBottomSheetMediator.java:FindAndFillWithGeminiSettings)
 }  // namespace prefs
 
 namespace features {
@@ -97,8 +92,6 @@ BASE_FEATURE(kGeminiAntiscamProtectionMqlsLogging,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kFindsMqlsLogging, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kAtMemoryMqlsLogging, base::FEATURE_DISABLED_BY_DEFAULT);
 
 }  // namespace features
 
@@ -288,20 +281,6 @@ void RegisterContextualCueing() {
   SettingsUiRegistry::GetInstance().Register(std::move(ui_metadata));
 }
 
-void RegisterAtMemory() {
-  const char kAtMemoryName[] = "AtMemory";
-
-  EnterprisePolicyPref enterprise_policy =
-      EnterprisePolicyRegistry::GetInstance().Register(
-          prefs::kFindAndFillWithGeminiSettings);
-
-  auto mqls_metadata = std::make_unique<MqlsFeatureMetadata>(
-      kAtMemoryName, proto::LogAiDataRequest::FeatureCase::kAtMemory,
-      enterprise_policy, &features::kAtMemoryMqlsLogging,
-      FeedbackUnspecified());
-  MqlsFeatureRegistry::GetInstance().Register(std::move(mqls_metadata));
-}
-
 }  // anonymous namespace
 
 void RegisterGenAiFeatures(PrefRegistrySimple* pref_registry) {
@@ -325,7 +304,6 @@ void RegisterGenAiFeatures(PrefRegistrySimple* pref_registry) {
     RegisterGeminiAntiscamProtection();
     RegisterFinds();
     RegisterContextualCueing();
-    RegisterAtMemory();
     features_registered = true;
   }
   EnterprisePolicyRegistry::GetInstance().RegisterProfilePrefs(pref_registry);

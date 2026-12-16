@@ -5,6 +5,8 @@
 package org.chromium.components.browser_ui.modaldialog;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Robolectric.buildActivity;
 
@@ -15,6 +17,7 @@ import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.View.MeasureSpec;
+import android.view.ViewGroup;
 import android.view.ViewGroup.MarginLayoutParams;
 import android.widget.FrameLayout;
 
@@ -29,6 +32,7 @@ import org.robolectric.shadows.ShadowSystemClock;
 
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.modaldialog.ModalDialogProperties;
@@ -36,6 +40,7 @@ import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.ui.modelutil.PropertyModelChangeProcessor;
 
 import java.time.Duration;
+import java.util.ArrayList;
 
 /** Unit tests for {@link ModalDialogView}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -336,6 +341,52 @@ public class ModalDialogViewUnitTest {
                 "The scroll view should be hidden once it no longer holds the custom view.",
                 View.GONE,
                 mDialogView.findViewById(R.id.modal_dialog_scroll_view).getVisibility());
+    }
+
+    @Test
+    public void testWrapCustomViewInScrollable_NotFocusableWhenCustomViewFits() {
+        var shortCustomView = new FrameLayout(mActivity);
+        shortCustomView.setMinimumHeight(MIN_DIALOG_HEIGHT / 2);
+        var model =
+                mModelBuilder
+                        .with(ModalDialogProperties.CUSTOM_VIEW, shortCustomView)
+                        .with(ModalDialogProperties.WRAP_CUSTOM_VIEW_IN_SCROLLABLE, true)
+                        .build();
+        PropertyModelChangeProcessor.create(model, mDialogView, new ModalDialogViewBinder());
+
+        var widthMeasureSpec = MeasureSpec.makeMeasureSpec(MIN_DIALOG_WIDTH, MeasureSpec.AT_MOST);
+        var heightMeasureSpec = MeasureSpec.makeMeasureSpec(MIN_DIALOG_HEIGHT, MeasureSpec.AT_MOST);
+        mDialogView.measure(widthMeasureSpec, heightMeasureSpec);
+        mDialogView.layout(0, 0, mDialogView.getMeasuredWidth(), mDialogView.getMeasuredHeight());
+
+        View scrollView = mDialogView.findViewById(R.id.modal_dialog_scroll_view);
+        assertFalse(scrollView.canScrollVertically(-1));
+        assertFalse(scrollView.canScrollVertically(1));
+        assertFalse(scrollView.isFocusable());
+    }
+
+    @Test
+    public void testWrapCustomViewInScrollable_FocusableWhenCustomViewScrolls() {
+        var tallCustomView = new FrameLayout(mActivity);
+        tallCustomView.setMinimumHeight(MIN_DIALOG_HEIGHT * 2);
+        var model =
+                mModelBuilder
+                        .with(ModalDialogProperties.CUSTOM_VIEW, tallCustomView)
+                        .with(ModalDialogProperties.WRAP_CUSTOM_VIEW_IN_SCROLLABLE, true)
+                        .build();
+        PropertyModelChangeProcessor.create(model, mDialogView, new ModalDialogViewBinder());
+
+        // ScrollView starts focusable. Clear it so the test fails if layout doesn't set it back.
+        View scrollView = mDialogView.findViewById(R.id.modal_dialog_scroll_view);
+        scrollView.setFocusable(false);
+
+        var widthMeasureSpec = MeasureSpec.makeMeasureSpec(MIN_DIALOG_WIDTH, MeasureSpec.AT_MOST);
+        var heightMeasureSpec = MeasureSpec.makeMeasureSpec(MIN_DIALOG_HEIGHT, MeasureSpec.AT_MOST);
+        mDialogView.measure(widthMeasureSpec, heightMeasureSpec);
+        mDialogView.layout(0, 0, mDialogView.getMeasuredWidth(), mDialogView.getMeasuredHeight());
+
+        assertTrue(scrollView.canScrollVertically(1));
+        assertTrue(scrollView.isFocusable());
     }
 
     @Test
@@ -655,6 +706,162 @@ public class ModalDialogViewUnitTest {
     }
 
     @Test
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testButtonBarSpacing() {
+        var model =
+                mModelBuilder
+                        .with(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK")
+                        .with(ModalDialogProperties.NEGATIVE_BUTTON_TEXT, "Cancel")
+                        .build();
+        PropertyModelChangeProcessor.create(model, mDialogView, new ModalDialogViewBinder());
+        measureAndLayout(mDialogView);
+
+        View positiveButton = mDialogView.findViewById(R.id.positive_button);
+        View negativeButton = mDialogView.findViewById(R.id.negative_button);
+        assertEquals(
+                "Buttons should be side by side.",
+                positiveButton.getTop(),
+                negativeButton.getTop());
+        assertEquals(
+                "Wrong space between the buttons.",
+                12,
+                positiveButton.getLeft() - negativeButton.getRight());
+    }
+
+    @Test
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testContentPadding_Phone() {
+        assertContentPadding(/* sidePadding= */ 24, /* titleTopPadding= */ 24, /* bottom= */ 20);
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testContentPadding_Tablet_KeepsPhonePadding() {
+        assertContentPadding(/* sidePadding= */ 24, /* titleTopPadding= */ 24, /* bottom= */ 20);
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testContentPadding_Desktop() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        mDialogView = inflateDialogView();
+
+        assertContentPadding(/* sidePadding= */ 20, /* titleTopPadding= */ 20, /* bottom= */ 16);
+    }
+
+    /**
+     * Checks the padding, in dp, around the content of a newly inflated dialog. {@code bottom} is
+     * the bottom padding of the button bar.
+     */
+    private void assertContentPadding(int sidePadding, int titleTopPadding, int bottom) {
+        ArrayList<CharSequence> paragraphs = new ArrayList<>();
+        paragraphs.add("Paragraph");
+        ArrayList<ModalDialogProperties.ModalDialogMenuItem> menuItems = new ArrayList<>();
+        menuItems.add(new ModalDialogProperties.ModalDialogMenuItem(/* icon= */ null, "Item"));
+        PropertyModel model =
+                mModelBuilder
+                        .with(ModalDialogProperties.TITLE, "Title")
+                        .with(ModalDialogProperties.MESSAGE_PARAGRAPHS, paragraphs)
+                        .with(ModalDialogProperties.MENU_ITEMS, menuItems)
+                        .with(ModalDialogProperties.CHECKBOX_TEXT, "Checkbox")
+                        .with(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK")
+                        .build();
+        PropertyModelChangeProcessor.create(model, mDialogView, new ModalDialogViewBinder());
+
+        View titleRow = mDialogView.findViewById(R.id.title_container);
+        assertEquals("Wrong title top padding.", titleTopPadding, titleRow.getPaddingTop());
+        assertSidePadding("title", sidePadding, titleRow);
+        assertSidePadding(
+                "paragraph", sidePadding, mDialogView.getMessageParagraphAtIndexForTesting(0));
+        ViewGroup menuItemsContainer = mDialogView.findViewById(R.id.menu_items_container);
+        assertSidePadding("menu item", sidePadding, menuItemsContainer.getChildAt(0));
+
+        MarginLayoutParams checkboxParams =
+                (MarginLayoutParams)
+                        mDialogView.findViewById(R.id.modal_dialog_checkbox).getLayoutParams();
+        assertEquals("Wrong checkbox start margin.", sidePadding, checkboxParams.getMarginStart());
+        assertEquals("Wrong checkbox end margin.", sidePadding, checkboxParams.getMarginEnd());
+
+        View buttonBar = mDialogView.findViewById(R.id.button_bar);
+        assertSidePadding("button bar", sidePadding, buttonBar);
+        assertEquals("Wrong button bar top padding.", 16, buttonBar.getPaddingTop());
+        assertEquals("Wrong button bar bottom padding.", bottom, buttonBar.getPaddingBottom());
+    }
+
+    private static void assertSidePadding(String name, int expected, View view) {
+        assertEquals("Wrong " + name + " start padding.", expected, view.getPaddingStart());
+        assertEquals("Wrong " + name + " end padding.", expected, view.getPaddingEnd());
+    }
+
+    @Test
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testCloseButtonBox_Phone() {
+        assertCloseButtonBox(/* titleScrollable= */ false, /* topInset= */ 14, /* endInset= */ 12);
+    }
+
+    @Test
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testCloseButtonBox_Phone_ScrollableTitle() {
+        assertCloseButtonBox(/* titleScrollable= */ true, /* topInset= */ 14, /* endInset= */ 12);
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @EnableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testCloseButtonBox_Desktop() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        mDialogView = inflateDialogView();
+
+        assertCloseButtonBox(/* titleScrollable= */ false, /* topInset= */ 10, /* endInset= */ 8);
+    }
+
+    /**
+     * Checks that the close button of a newly inflated dialog keeps its full 48dp box inside the
+     * title row, at the given distances in dp from the top and the end of the row.
+     */
+    private void assertCloseButtonBox(boolean titleScrollable, int topInset, int endInset) {
+        var model =
+                mModelBuilder
+                        .with(ModalDialogProperties.TITLE, "Title")
+                        .with(ModalDialogProperties.TITLE_CLOSE_BUTTON_VISIBLE, true)
+                        .with(ModalDialogProperties.TITLE_SCROLLABLE, titleScrollable)
+                        .build();
+        PropertyModelChangeProcessor.create(model, mDialogView, new ModalDialogViewBinder());
+        measureAndLayout(mDialogView);
+
+        View titleRow =
+                mDialogView.findViewById(
+                        titleScrollable ? R.id.scrollable_title_container : R.id.title_container);
+        View closeButton = titleRow.findViewById(R.id.title_close_button);
+        assertEquals("Close button should be 48dp wide.", 48, closeButton.getWidth());
+        assertEquals("Close button should be 48dp tall.", 48, closeButton.getHeight());
+        assertTrue(
+                "Close button should not extend past the title row.",
+                closeButton.getBottom() <= titleRow.getHeight());
+        assertEquals("Wrong close button top inset.", topInset, closeButton.getTop());
+        assertEquals(
+                "Wrong close button end inset.",
+                endInset,
+                titleRow.getWidth() - closeButton.getRight());
+    }
+
+    private ModalDialogView inflateDialogView() {
+        int theme = R.style.ThemeOverlay_BrowserUI_ModalDialog_TextPrimaryButton;
+        return (ModalDialogView)
+                LayoutInflater.from(new ContextThemeWrapper(mActivity, theme))
+                        .inflate(R.layout.modal_dialog_view, null);
+    }
+
+    private static void measureAndLayout(ModalDialogView dialogView) {
+        dialogView.measure(
+                MeasureSpec.makeMeasureSpec(MAX_DIALOG_WIDTH_LFF, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(MIN_DIALOG_HEIGHT, MeasureSpec.AT_MOST));
+        dialogView.layout(0, 0, dialogView.getMeasuredWidth(), dialogView.getMeasuredHeight());
+    }
+
+    @Test
     public void testCloseButtonStaysAtEndWithoutTitle() {
         var model =
                 mModelBuilder.with(ModalDialogProperties.TITLE_CLOSE_BUTTON_VISIBLE, true).build();
@@ -672,5 +879,81 @@ public class ModalDialogViewUnitTest {
                 "The close button should be at the end of the title row.",
                 titleRow.getWidth() - titleRow.getPaddingRight() - params.rightMargin,
                 closeButton.getRight());
+    }
+
+    // TODO(crbug.com/552592781): Remove once ModalDialogUiPolish is removed.
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @DisableFeatures(ModalDialogFeatureList.MODAL_DIALOG_UI_POLISH)
+    public void testUiPolishDisabled_KeepsLegacySpacing() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        ModalDialogView dialogView = inflateDialogView();
+        var model =
+                mModelBuilder
+                        .with(ModalDialogProperties.TITLE, "Title")
+                        .with(ModalDialogProperties.TITLE_CLOSE_BUTTON_VISIBLE, true)
+                        .with(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK")
+                        .with(ModalDialogProperties.NEGATIVE_BUTTON_TEXT, "Cancel")
+                        .build();
+        PropertyModelChangeProcessor.create(model, dialogView, new ModalDialogViewBinder());
+        // Title icon keeps legacy 36dp size, and desktop 20dp padding is not applied.
+        View titleRow = dialogView.findViewById(R.id.title_container);
+        View titleIcon = titleRow.findViewById(R.id.title_icon);
+        assertEquals(36, titleIcon.getLayoutParams().width);
+        assertEquals(24, titleRow.getPaddingStart());
+        assertEquals(24, titleRow.getPaddingEnd());
+    }
+
+    /**
+     * Tests that binding {@link ModalDialogProperties.ButtonStyles#PRIMARY_FILLED_NEGATIVE_FILLED}
+     * succeeds when both buttons are present and throws an {@link AssertionError} if either is
+     * missing or cleared after binding.
+     */
+    @Test
+    public void testFilledButtonConsistency_PrimaryAndNegativeFilled() {
+        ModalDialogViewBinder viewBinder = new ModalDialogViewBinder();
+        PropertyModel bothButtons =
+                new PropertyModel.Builder(ModalDialogProperties.ALL_KEYS)
+                        .with(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK")
+                        .with(ModalDialogProperties.NEGATIVE_BUTTON_TEXT, "Cancel")
+                        .with(
+                                ModalDialogProperties.BUTTON_STYLES,
+                                ModalDialogProperties.ButtonStyles.PRIMARY_FILLED_NEGATIVE_FILLED)
+                        .build();
+        PropertyModelChangeProcessor.create(bothButtons, mDialogView, viewBinder);
+
+        assertThrows(
+                AssertionError.class,
+                () -> bothButtons.set(ModalDialogProperties.POSITIVE_BUTTON_TEXT, ""));
+        bothButtons.set(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK");
+        assertThrows(
+                AssertionError.class,
+                () -> bothButtons.set(ModalDialogProperties.NEGATIVE_BUTTON_TEXT, ""));
+
+        PropertyModel missingNegative =
+                new PropertyModel.Builder(ModalDialogProperties.ALL_KEYS)
+                        .with(ModalDialogProperties.POSITIVE_BUTTON_TEXT, "OK")
+                        .with(
+                                ModalDialogProperties.BUTTON_STYLES,
+                                ModalDialogProperties.ButtonStyles.PRIMARY_FILLED_NEGATIVE_FILLED)
+                        .build();
+        assertThrows(
+                AssertionError.class,
+                () ->
+                        PropertyModelChangeProcessor.create(
+                                missingNegative, mDialogView, viewBinder));
+
+        PropertyModel missingPositive =
+                new PropertyModel.Builder(ModalDialogProperties.ALL_KEYS)
+                        .with(ModalDialogProperties.NEGATIVE_BUTTON_TEXT, "Cancel")
+                        .with(
+                                ModalDialogProperties.BUTTON_STYLES,
+                                ModalDialogProperties.ButtonStyles.PRIMARY_FILLED_NEGATIVE_FILLED)
+                        .build();
+        assertThrows(
+                AssertionError.class,
+                () ->
+                        PropertyModelChangeProcessor.create(
+                                missingPositive, mDialogView, viewBinder));
     }
 }

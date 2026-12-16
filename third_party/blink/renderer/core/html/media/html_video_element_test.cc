@@ -5,7 +5,9 @@
 #include "third_party/blink/renderer/core/html/media/html_video_element.h"
 
 #include "base/memory/raw_ptr.h"
+#include "base/token.h"
 #include "cc/layers/layer.h"
+#include "components/viz/common/surfaces/tracked_element_rects.h"
 #include "components/viz/test/test_context_provider.h"
 #include "media/base/video_frame.h"
 #include "media/gfx/paint_canvas_video_renderer.h"
@@ -14,8 +16,10 @@
 #include "third_party/blink/public/common/frame/frame_ad_evidence.h"
 #include "third_party/blink/public/platform/web_fullscreen_video_status.h"
 #include "third_party/blink/public/platform/web_media_player.h"
+#include "third_party/blink/public/platform/web_string.h"
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/fileapi/public_url_manager.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/picture_in_picture_controller.h"
@@ -37,6 +41,7 @@
 #include "third_party/blink/renderer/platform/graphics/test/gpu_test_utils.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/loader/fetch/ad_tagging_utils.h"
+#include "third_party/blink/renderer/platform/scheduler/public/event_loop.h"
 #include "third_party/blink/renderer/platform/testing/empty_web_media_player.h"
 #include "third_party/blink/renderer/platform/testing/paint_test_configurations.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
@@ -290,6 +295,42 @@ class HTMLVideoElementTest : public PaintTestConfigurations,
   std::unique_ptr<SaveVideoFrameLocalFrameHost> frame_host_;
 };
 INSTANTIATE_PAINT_TEST_SUITE_P(HTMLVideoElementTest);
+
+TEST_P(HTMLVideoElementTest, TracksMediaRedirectionTargetOnlyWhileRemoting) {
+  constexpr auto feature = viz::TrackedElementFeature::kMediaRedirection;
+  const base::Token first_id(1, 2);
+  video()->SetMediaRedirectionTargetId(first_id);
+  EXPECT_FALSE(video()->GetTrackedElementSubRect(feature));
+
+  video()->MediaRemotingStarted(WebString());
+  const auto* tracked = video()->GetTrackedElementSubRect(feature);
+  ASSERT_TRUE(tracked);
+  EXPECT_EQ(first_id, tracked->id.value());
+  EXPECT_FALSE(tracked->should_add_to_compositor_frame_metadata);
+
+  video()->MediaRemotingStopped(MediaPlayerClient::kMediaRemotingStopNoText);
+  EXPECT_FALSE(video()->GetTrackedElementSubRect(feature));
+
+  video()->MediaRemotingStarted(WebString());
+  EXPECT_FALSE(video()->GetTrackedElementSubRect(feature));
+  video()->MediaRemotingStopped(MediaPlayerClient::kMediaRemotingStopNoText);
+
+  const base::Token second_id(3, 4);
+  video()->SetMediaRedirectionTargetId(second_id);
+  video()->MediaRemotingStarted(WebString());
+  tracked = video()->GetTrackedElementSubRect(feature);
+  ASSERT_TRUE(tracked);
+  EXPECT_EQ(second_id, tracked->id.value());
+}
+
+TEST_P(HTMLVideoElementTest, StopDiscardsPendingMediaRedirectionTargetId) {
+  constexpr auto feature = viz::TrackedElementFeature::kMediaRedirection;
+  video()->SetMediaRedirectionTargetId(base::Token(1, 2));
+  video()->MediaRemotingStopped(MediaPlayerClient::kMediaRemotingStopNoText);
+
+  video()->MediaRemotingStarted(WebString());
+  EXPECT_FALSE(video()->GetTrackedElementSubRect(feature));
+}
 
 TEST_P(HTMLVideoElementTest, TrackChangeEventPropagationTest) {
   scoped_refptr<cc::Layer> layer = cc::Layer::Create();
@@ -1030,6 +1071,65 @@ TEST_P(HTMLVideoElementTest, AdVideoHDRUseCounter_NonHDR) {
   video()->OnFirstFrame(base::TimeTicks::Now(), 0);
 
   EXPECT_FALSE(GetDocument().IsUseCounted(WebFeature::kAdVideoHDR));
+}
+
+TEST_P(HTMLVideoElementTest,
+       PosterLazyLoadDoesNotDeferActiveMediaPlayerAfterSrcRemoval) {
+  ScopedLazyLoadVideoAndAudioForTest scoped_feature(true);
+
+  video()->SetSrc(AtomicString("http://example.com/foo.mp4"));
+  test::RunPendingTasks();
+  ASSERT_TRUE(video()->GetWebMediaPlayer());
+  ASSERT_FALSE(video()->IsLazyLoadDeferred());
+
+  // Removing the src attribute does not tear down the active player.
+  // Setting poster + loading="lazy" (microtask path) or reinserting the
+  // element (InsertedInto path) must not put an active player into kDeferred.
+  video()->removeAttribute(html_names::kSrcAttr);
+  video()->setAttribute(html_names::kPosterAttr,
+                        AtomicString("http://example.com/poster.jpg"));
+  video()->setAttribute(html_names::kLoadingAttr, AtomicString("lazy"));
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  test::RunPendingTasks();
+
+  EXPECT_FALSE(video()->IsLazyLoadDeferred());
+
+  video()->remove();
+  GetDocument().body()->appendChild(video());
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  test::RunPendingTasks();
+
+  EXPECT_FALSE(video()->IsLazyLoadDeferred());
+}
+
+TEST_P(HTMLVideoElementTest,
+       PosterLazyLoadDoesNotDeferPreloadNoneVideoAfterSrcRemoval) {
+  ScopedLazyLoadVideoAndAudioForTest scoped_feature(true);
+
+  video()->setAttribute(html_names::kPreloadAttr, AtomicString("none"));
+  video()->SetSrc(AtomicString("http://example.com/foo.mp4"));
+  test::RunPendingTasks();
+  ASSERT_EQ(video()->getNetworkState(), HTMLMediaElement::kNetworkIdle);
+  ASSERT_FALSE(video()->GetWebMediaPlayer());
+
+  // Removing src leaves preload="none" deferred load armed. Setting poster +
+  // loading="lazy" or reinserting must not also put the video into
+  // LazyMediaLoadState::kDeferred.
+  video()->removeAttribute(html_names::kSrcAttr);
+  video()->setAttribute(html_names::kPosterAttr,
+                        AtomicString("http://example.com/poster.jpg"));
+  video()->setAttribute(html_names::kLoadingAttr, AtomicString("lazy"));
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  test::RunPendingTasks();
+
+  EXPECT_FALSE(video()->IsLazyLoadDeferred());
+
+  video()->remove();
+  GetDocument().body()->appendChild(video());
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  test::RunPendingTasks();
+
+  EXPECT_FALSE(video()->IsLazyLoadDeferred());
 }
 
 }  // namespace blink

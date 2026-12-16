@@ -10,15 +10,15 @@ include_rules = [
   "+ios/chrome/browser/sessions/model",
   "+ios/chrome/browser/snapshots/model",
   "+ios/chrome/browser/tab_insertion/model",
+  "+ios/chrome/browser/voice/model",
   "+ios/chrome/browser/web/model",
   # keep-sorted end
 ]
 
 specific_include_rules = {
-  # TODO(crbug.com/40820398): Remove these dependencies.
+  # TODO(crbug.com/40820398): Remove this dependency.
   "^url_loading_browser_agent.mm": [
     "+ios/chrome/browser/incognito_reauth/ui_bundled/incognito_reauth_scene_agent.h",
-    "+ios/chrome/browser/ntp/ui_bundled/new_tab_page_util.h",
   ],
 }
 

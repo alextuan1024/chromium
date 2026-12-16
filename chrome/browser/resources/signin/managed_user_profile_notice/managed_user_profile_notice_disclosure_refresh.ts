@@ -12,6 +12,7 @@ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {assert} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import type {ManagedUserProfileNoticeBrowserProxy} from './managed_user_profile_notice_browser_proxy.js';
 import {AppMode, ManagedUserProfileNoticeBrowserProxyImpl} from './managed_user_profile_notice_browser_proxy.js';
@@ -60,8 +61,6 @@ export class ManagedUserProfileNoticeDisclosureRefreshElement extends
         attribute: 'revamp-enabled',
       },
       isDarkMode_: {type: Boolean},
-      disableAnimations_: {type: Boolean},
-      webuiRoundedIconsEnabled_: {type: Boolean},
     };
   }
 
@@ -73,9 +72,9 @@ export class ManagedUserProfileNoticeDisclosureRefreshElement extends
   protected accessor revampEnabled_: boolean =
       loadTimeData.getBoolean('isFirstRunDesktopRevampEnabled');
   private accessor isDarkMode_: boolean = false;
-  protected accessor disableAnimations_: boolean =
+  protected readonly disableAnimations_: boolean =
       loadTimeData.getBoolean('disableAnimations');
-  protected accessor webuiRoundedIconsEnabled_: boolean =
+  protected readonly webuiRoundedIconsEnabled_: boolean =
       loadTimeData.getBoolean('webuiRoundedIconsEnabled');
 
   private browserProxy_: ManagedUserProfileNoticeBrowserProxy =
@@ -113,7 +112,8 @@ export class ManagedUserProfileNoticeDisclosureRefreshElement extends
     return this.appMode === AppMode.FIRST_RUN && this.revampEnabled_;
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     const titleElement = this.shadowRoot.querySelector<HTMLElement>('.title');
     assert(titleElement);
     titleElement.focus();

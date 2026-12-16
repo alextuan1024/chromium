@@ -3,10 +3,12 @@
 // found in the LICENSE file.
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "base/containers/span.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/uuid.h"
 #include "build/build_config.h"
@@ -70,8 +72,10 @@ PasswordForm MakePasswordForm() {
 class InvitationCommittedChecker
     : public fake_server::FakeServerMatchStatusChecker {
  public:
-  explicit InvitationCommittedChecker(size_t expected_entities_count)
-      : expected_entities_count_(expected_entities_count) {}
+  InvitationCommittedChecker(fake_server::FakeServer* fake_server,
+                             size_t expected_entities_count)
+      : FakeServerMatchStatusChecker(fake_server),
+        expected_entities_count_(expected_entities_count) {}
 
   bool IsExitConditionSatisfied(std::ostream* os) override {
     *os << "Waiting for outgoing password sharing invitation to be committed.";
@@ -139,7 +143,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientOutgoingPasswordSharingInvitationTest,
           syncer::CrossUserSharingPublicPrivateKeyPair::GenerateNewKeyPair()))};
   GetPasswordSenderService()->SendPasswords({MakePasswordForm()}, recipient);
 
-  ASSERT_TRUE(InvitationCommittedChecker(/*expected_entities_count=*/1).Wait());
+  ASSERT_TRUE(
+      InvitationCommittedChecker(GetFakeServer(), /*expected_entities_count=*/1)
+          .Wait());
   std::vector<sync_pb::SyncEntity> entities =
       GetFakeServer()->GetSyncEntitiesByDataType(
           syncer::OUTGOING_PASSWORD_SHARING_INVITATION);
@@ -152,6 +158,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientOutgoingPasswordSharingInvitationTest,
   EXPECT_FALSE(specifics.has_client_only_unencrypted_data());
   EXPECT_FALSE(specifics.encrypted_password_sharing_invitation_data().empty());
   EXPECT_EQ(specifics.recipient_key_version(), kRecipientPublicKeyVersion);
+  EXPECT_TRUE(specifics.has_sender_key_version());
+  EXPECT_EQ(specifics.sender_key_version(),
+            base::checked_cast<uint32_t>(GetPublicKeyFromServer().version()));
 }
 
 IN_PROC_BROWSER_TEST_P(SingleClientOutgoingPasswordSharingInvitationTest,
@@ -168,7 +177,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientOutgoingPasswordSharingInvitationTest,
   form2.username_element = base::UTF8ToUTF16(std::string("username_element_2"));
   GetPasswordSenderService()->SendPasswords({form1, form2}, recipient);
 
-  ASSERT_TRUE(InvitationCommittedChecker(/*expected_entities_count=*/1).Wait());
+  ASSERT_TRUE(
+      InvitationCommittedChecker(GetFakeServer(), /*expected_entities_count=*/1)
+          .Wait());
   std::vector<sync_pb::SyncEntity> entities =
       GetFakeServer()->GetSyncEntitiesByDataType(
           syncer::OUTGOING_PASSWORD_SHARING_INVITATION);
@@ -182,6 +193,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientOutgoingPasswordSharingInvitationTest,
   EXPECT_FALSE(specifics.has_client_only_unencrypted_data());
   EXPECT_FALSE(specifics.encrypted_password_sharing_invitation_data().empty());
   EXPECT_EQ(specifics.recipient_key_version(), kRecipientPublicKeyVersion);
+  EXPECT_TRUE(specifics.has_sender_key_version());
+  EXPECT_EQ(specifics.sender_key_version(),
+            base::checked_cast<uint32_t>(GetPublicKeyFromServer().version()));
 
   // Verify the invitation data fields.
   sync_pb::PasswordSharingInvitationData decrypted_invitation_data =

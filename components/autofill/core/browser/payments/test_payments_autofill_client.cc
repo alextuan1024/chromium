@@ -13,12 +13,10 @@
 #include "base/test/gmock_callback_support.h"
 #include "build/build_config.h"
 #include "components/autofill/core/browser/data_manager/personal_data_manager.h"
-#include "components/autofill/core/browser/data_model/payments/bnpl_issuer.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/integrators/touch_to_fill/touch_to_fill_payment_method_delegate.h"
 #include "components/autofill/core/browser/payments/autofill_offer_manager.h"
 #include "components/autofill/core/browser/payments/bnpl_strategy.h"
-#include "components/autofill/core/browser/payments/bnpl_util.h"
 #include "components/autofill/core/browser/payments/credit_card_cvc_authenticator.h"
 #include "components/autofill/core/browser/payments/credit_card_otp_authenticator.h"
 #include "components/autofill/core/browser/payments/mandatory_reauth_manager.h"
@@ -30,7 +28,6 @@
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
 #include "components/autofill/core/browser/ui/payments/autofill_progress_ui_type.h"
 #include "components/autofill/core/browser/ui/payments/bnpl_ui_delegate.h"
-#include "components/autofill/core/browser/ui/payments/payments_churned_users_ui_delegate.h"
 #include "components/autofill/core/common/autofill_prefs.h"
 
 #if BUILDFLAG(IS_ANDROID)
@@ -102,7 +99,7 @@ void TestPaymentsAutofillClient::ShowWebauthnVerifyPendingDialog(
 void TestPaymentsAutofillClient::UpdateWebauthnOfferDialogWithError() {}
 
 bool TestPaymentsAutofillClient::CloseWebauthnDialog() {
-  return true;
+  return is_webauthn_dialog_showing_;
 }
 
 void TestPaymentsAutofillClient::HideVirtualCardEnrollBubbleAndIconIfVisible() {
@@ -395,44 +392,7 @@ bool TestPaymentsAutofillClient::ShowTouchToFillForAllLoyaltyCards(
   return false;
 }
 
-bool TestPaymentsAutofillClient::OnPurchaseAmountExtracted(
-    base::span<const BnplIssuerContext> bnpl_issuer_contexts,
-    std::optional<int64_t> extracted_amount,
-    bool is_amount_supported_by_any_issuer,
-    const std::optional<std::string>& app_locale,
-    base::OnceCallback<void(BnplIssuer)> selected_issuer_callback,
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool TestPaymentsAutofillClient::ShowTouchToFillProgress(
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool TestPaymentsAutofillClient::ShowTouchToFillBnplIssuers(
-    base::span<const BnplIssuerContext> bnpl_issuer_contexts,
-    const std::string& app_locale,
-    base::OnceCallback<void(BnplIssuer)> selected_issuer_callback,
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool TestPaymentsAutofillClient::ShowTouchToFillError(
-    const AutofillErrorDialogContext& context) {
-  return false;
-}
-
-bool TestPaymentsAutofillClient::ShowTouchToFillBnplTos(
-    BnplTosModel bnpl_tos_model,
-    base::OnceClosure accept_callback,
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
 void TestPaymentsAutofillClient::HideTouchToFillPaymentMethod() {}
-
-void TestPaymentsAutofillClient::SetTouchToFillVisible(bool visible) {}
 
 PaymentsDataManager& TestPaymentsAutofillClient::GetPaymentsDataManager() {
   return client_->GetPersonalDataManager().payments_data_manager();
@@ -499,11 +459,6 @@ TestPaymentsAutofillClient::GetWalletReminderNoticeManager() {
         std::make_unique<WalletReminderNoticeManager>(&client_.get());
   }
   return wallet_reminder_notice_manager_.get();
-}
-
-PaymentsChurnedUsersUiDelegate*
-TestPaymentsAutofillClient::GetPaymentsChurnedUsersUiDelegate() {
-  return payments_churned_users_ui_delegate_.get();
 }
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)

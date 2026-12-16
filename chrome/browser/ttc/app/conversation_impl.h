@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/containers/span.h"
@@ -16,22 +17,20 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "chrome/browser/ttc/app/audio_logger.h"
 #include "chrome/browser/ttc/app/playback_status_reporter.h"
 #include "chrome/browser/ttc/app/public/audio_controller.h"
 #include "chrome/browser/ttc/app/speaker_tracker.h"
+#include "chrome/browser/ttc/app/user_audio_end_signaller.h"
 #include "chrome/browser/ttc/core/states.h"
 #include "components/ttc/app/public/conversation.h"
-#include "components/ttc/app/public/tab_context_info.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "components/ttc/app/ttc_backend.h"
 
 namespace media {
 class AudioParameters;
 }
-
-namespace optimization_guide::proto {
-class AnnotatedPageContent;
-}  // namespace optimization_guide::proto
 
 namespace ttc {
 
@@ -59,12 +58,11 @@ class ConversationImpl : public Conversation,
   void Start() override;
   void Stop() override;
   void SendTextInput(const std::string& text) override;
-  void SendContextUpdate(
-      const TabContextInfo& tab,
-      const optimization_guide::proto::AnnotatedPageContent& apc) override;
+  void SendContextUpdate(PageContextUpdate update) override;
   void OnPageContextInvalidated() override;
   void SetMicMuted(bool muted) override;
   void SetHotlAudioSink(HotlAudioSinkCallback sink) override;
+  void SetAudioCaptureTap(AudioCaptureTapCallback tap) override;
   SessionJournal& GetJournal() override;
 
   // AudioController::Observer implementation:
@@ -94,8 +92,6 @@ class ConversationImpl : public Conversation,
   void OnModelTurnStateUpdate(ModelTurnStateUpdate update,
                               int64_t generation_id) override;
   void OnUserTurnStateUpdate(UserTurnStateUpdate update) override;
-  void OnToolCall(const ToolRequest& tool_request,
-                  ToolResponseCallback response_callback) override;
   void OnToolCallBatch(std::vector<PendingToolCall> tool_calls) override;
   void OnJournalEvent(const ServerJournalEvent& journal_event) override;
 
@@ -104,10 +100,20 @@ class ConversationImpl : public Conversation,
   Speaker speaker() const { return speaker_tracker_.speaker(); }
 
  private:
+  enum class HotlDrainState {
+    kIdle,
+    kDraining,
+    kTailGuard,
+  };
+
+  bool IsHotlRoutingActive() const;
+  void FinishHotlPlaybackDrain(std::string_view reason);
+  void ActivatePendingHotlAudioSink(std::string_view reason);
   void OnSpeakerChanged(Speaker old_speaker, Speaker new_speaker);
   void SendPlaybackStatusReport(base::TimeDelta playback_progress,
                                 bool playback_complete,
                                 int64_t generation_id);
+  void SendAudioStreamEnd();
 
   std::unique_ptr<TtcBackend> backend_;
   std::unique_ptr<AudioController> audio_controller_;
@@ -120,9 +126,21 @@ class ConversationImpl : public Conversation,
   const raw_ref<SessionController> session_controller_;
 
   SpeakerTracker speaker_tracker_;
+  UserAudioEndSignaller user_audio_end_signaller_;
   std::unique_ptr<PlaybackStatusReporter> playback_status_reporter_;
 
   HotlAudioSinkCallback hotl_audio_sink_;
+  // Non-null while waiting for already-queued model playback to drain and for
+  // the post-drain tail guard before activating `hotl_audio_sink_`. Mutually
+  // exclusive with `hotl_audio_sink_`.
+  HotlAudioSinkCallback pending_hotl_audio_sink_;
+  HotlDrainState hotl_drain_state_ = HotlDrainState::kIdle;
+  base::OneShotTimer hotl_playback_drain_timer_;
+  // Tracks whether incoming model audio for the active turn was dropped during
+  // a pending drain so clearing the sink early does not resume playback
+  // mid-sentence on trailing chunks from that same turn.
+  bool suppressed_current_turn_audio_ = false;
+  AudioCaptureTapCallback audio_capture_tap_;
 
   base::ScopedObservation<AudioController, AudioController::Observer>
       audio_controller_observation_{this};

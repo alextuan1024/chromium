@@ -5,6 +5,7 @@
 import {html} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import {InvocationSource} from '../glic_enums.mojom-webui.js';
+import {GlicFeature} from '../glic_provider_feature.mojom-webui.js';
 
 import type {GlicInternalsAppElement} from './glic_internals_app.js';
 
@@ -64,7 +65,8 @@ export function getHtml(this: GlicInternalsAppElement) {
                 ${this.getFormFactorString_(this.data_.debugInfo.formFactor)}
               </span>
             ` : ''}
-            ${this.data_?.tieredRolloutInfo && !this.isGeminiEnterprise_() ?
+            ${this.data_?.tieredRolloutInfo &&
+                    this.data_.enablement.geminiAccountEligibilityChecked ?
                 html`
               <span class="badge badge-neutral">
                 Tier: ${
@@ -148,36 +150,43 @@ export function getHtml(this: GlicInternalsAppElement) {
           <tbody>
             <tr>
               <td class="status-cell-left">
-                <span
-                    class="badge ${this.data_.enablement.liveAllowed ?
-                        'badge-success' :
-                        'badge-error'}">
-                  ${this.data_.enablement.liveAllowed ? 'Allowed' :
-                                                      'Disallowed'}
-                </span>
+                ${this.supportsFeature_(GlicFeature.kLive) ? html`
+                  <span
+                      class="badge ${this.data_.enablement.liveAllowed ?
+                          'badge-success' :
+                          'badge-error'}">
+                    ${this.data_.enablement.liveAllowed ? 'Allowed' :
+                                                        'Disallowed'}
+                  </span>
+                ` : html`
+                  <span class="badge badge-neutral">Not supported</span>
+                `}
               </td>
               <td class="property-name">Account is eligible for Live</td>
             </tr>
             <tr>
               <td class="status-cell-left">
-                <span
-                    class="badge ${this.data_.enablement.shareImageAllowed ?
-                        'badge-success' :
-                        'badge-error'}">
-                  ${this.data_.enablement.shareImageAllowed ? 'Allowed' :
-                                                            'Disallowed'}
-                </span>
+                ${this.supportsFeature_(GlicFeature.kShareImage) ? html`
+                  <span
+                      class="badge ${this.data_.enablement.shareImageAllowed ?
+                          'badge-success' :
+                          'badge-error'}">
+                    ${this.data_.enablement.shareImageAllowed ? 'Allowed' :
+                                                              'Disallowed'}
+                  </span>
+                ` : html`
+                  <span class="badge badge-neutral">Not supported</span>
+                `}
               </td>
               <td class="property-name">
-                Account is eligible for 'Create Image with Gemini'
+                'Create Image with Gemini' Eligibility
               </td>
             </tr>
             <tr>
               <td class="status-cell-left">
                 <span
-                    class="badge ${
-                             this.isActuationEligible_() ? 'badge-success' :
-                                                           'badge-error'}">
+                    class="badge ${this.getActuationEligibilityBadgeClass_(
+                        this.data_.enablement.actuationEligibility)}">
                   ${this.getActuationEligibilityString_(
                       this.data_.enablement.actuationEligibility)}
                 </span>
@@ -187,9 +196,8 @@ export function getHtml(this: GlicInternalsAppElement) {
             <tr>
               <td class="status-cell-left">
                 <span
-                    class="badge ${this.isGlicApiActuationEligible_() ?
-                        'badge-success' :
-                        'badge-error'}">
+                    class="badge ${this.getActuationEligibilityBadgeClass_(
+                        this.data_.enablement.glicApiActuationEligibility)}">
                   ${this.getActuationEligibilityString_(
                       this.data_.enablement.glicApiActuationEligibility)}
                 </span>
@@ -199,8 +207,12 @@ export function getHtml(this: GlicInternalsAppElement) {
             <tr>
               <td class="status-cell-left">
                 <span class="badge badge-neutral">
-                  ${this.getExperimentalTriggeringStateString_(
-                      this.data_.enablement.glicExperimentalTriggeringState)}
+                  ${this.supportsFeature_(
+                      GlicFeature.kExperimentalTriggering) ?
+                      this.getExperimentalTriggeringStateString_(
+                          this.data_.enablement
+                              .glicExperimentalTriggeringState) :
+                      'Not supported'}
                 </span>
               </td>
               <td class="property-name">Experimental Triggering State</td>
@@ -219,9 +231,11 @@ export function getHtml(this: GlicInternalsAppElement) {
           Rollout / User Tier & Benefits
         </a>
       </div>
-      ${this.isGeminiEnterprise_() ? html`
+      ${this.data_ && !this.data_.enablement.geminiAccountEligibilityChecked ?
+          html`
         <div style="padding: 16px;">
-          Not applicable: Gemini Enterprise doesn't use the consumer rollout.
+          Not applicable: the provider doesn't use the Gemini account
+          eligibility checks.
         </div>
       ` : html`
         ${this.data_?.tieredRolloutInfo ? html`
@@ -462,7 +476,7 @@ export function getHtml(this: GlicInternalsAppElement) {
         </a>
       </div>
       <div class="warning-banner">
-        <span>⚠️</span>
+        <span>&#x26a0;&#xfe0f;</span>
         <span>
           These settings are not dynamically observed. Click Refresh to get the latest settings.
         </span>
@@ -543,21 +557,22 @@ export function getHtml(this: GlicInternalsAppElement) {
                 aria-controls="uiLocaleListbox"
                 @mousedown="${this.onUiLocaleToggleMousedown_}"
                 @click="${this.onUiLocaleToggleClick_}">
-              ▾
+              &#x25be;
             </button>
             ${this.uiLocaleDropdownOpen_ ? html`
               <div id="uiLocaleListbox" class="ui-locale-listbox" role="listbox"
                   aria-labelledby="debug.language">
-                ${this.getFilteredUiLocaleOptions_().map((opt, idx) => html`
-                  <div id="uiLocaleOption-${idx}"
+                ${this.getFilteredUiLocaleOptions_().map(
+                    (item, index) => html`
+                  <div id="uiLocaleOption-${index}"
                       class="ui-locale-option ${
-                          idx === this.uiLocaleActiveIndex_ ? 'active' : ''}"
+                          index === this.uiLocaleActiveIndex_ ? 'active' : ''}"
                       role="option" aria-selected="${
-                          this.isUiLocaleOptionSelected_(opt.code)}"
-                      data-code="${opt.code}"
+                          this.isUiLocaleOptionSelected_(item.code)}"
+                      data-code="${item.code}"
                       @mousedown="${this.onUiLocaleOptionMousedown_}"
                       @click="${this.onUiLocaleOptionClick_}">
-                    ${opt.display}
+                    ${item.display}
                   </div>
                 `)}
               </div>
@@ -585,7 +600,7 @@ export function getHtml(this: GlicInternalsAppElement) {
         ${this.getOverridingGuestUrlHl_() ? html`
           <div id="uiLocaleIgnoredBanner"
               class="warning-banner language-warning-banner">
-            <span>⚠️</span>
+            <span>&#x26a0;&#xfe0f;</span>
             <span>
               Glic UI Language already overridden in guest URL
               <code>(${'hl=' + this.getOverridingGuestUrlHl_()})</code>.
@@ -596,7 +611,7 @@ export function getHtml(this: GlicInternalsAppElement) {
             html`
           <div id="uiLocaleReloadBanner"
               class="warning-banner language-warning-banner">
-            <span>⚠️</span>
+            <span>&#x26a0;&#xfe0f;</span>
             <span>
               Reload any existing conversations for it to take effect.
             </span>
@@ -604,7 +619,7 @@ export function getHtml(this: GlicInternalsAppElement) {
                 class="banner-dismiss-button" type="button"
                 aria-label="Dismiss reload warning"
                 @click="${this.onDismissUiLocaleReloadClick_}">
-              ✕
+              &#x2715;
             </button>
           </div>
         ` : ''}
@@ -621,15 +636,17 @@ export function getHtml(this: GlicInternalsAppElement) {
         ${this.invokePrompts_.length > 1 ? 'Prompts' : 'Prompt'}
       </label>
       <div class="prompts-container">
-        ${this.invokePrompts_.map((prompt, index) => html`
+        ${this.invokePrompts_.map((item, index) => html`
           <div class="prompt-row">
             <input id="invokePromptInput${index}" class="prompt-input"
-                .value="${prompt}" data-index="${index}"
+                .value="${item}" data-index="${index}"
                 aria-label="Prompt ${index + 1}"
+                ?disabled="${!this.supportsClientInvoke_()}"
                 @input="${this.onInvokePromptInput_}">
             ${this.invokePrompts_.length > 1 ? html`
               <cr-button class="remove-prompt-button" data-index="${index}"
                   aria-label="Remove prompt ${index + 1}"
+                  ?disabled="${!this.supportsClientInvoke_()}"
                   @click="${this.onRemovePromptClick_}">
                 x
               </cr-button>
@@ -637,6 +654,7 @@ export function getHtml(this: GlicInternalsAppElement) {
           </div>
         `)}
         <cr-button id="addPromptButton" aria-label="Add prompt"
+            ?disabled="${!this.supportsClientInvoke_()}"
             @click="${this.onAddPromptClick_}">
           +
         </cr-button>
@@ -649,7 +667,9 @@ export function getHtml(this: GlicInternalsAppElement) {
           style="display: flex; flex-wrap: wrap; gap: 16px;
              align-items: center;">
         <label style="flex: 1 1 calc(50% - 8px);">
-          <input type="checkbox" .checked="${this.invokeAutoSubmit_}"
+          <input id="invokeAutoSubmitCheckbox" type="checkbox"
+              .checked="${this.autoSubmits_()}"
+              ?disabled="${!this.supportsClientInvoke_()}"
               @change="${this.onInvokeAutoSubmitChange_}">
           Auto Submit
         </label>
@@ -664,7 +684,10 @@ export function getHtml(this: GlicInternalsAppElement) {
           Focus Panel on Show
         </label>
         <label style="flex: 1 1 calc(50% - 8px);">
-          <input type="checkbox" .checked="${this.invokeTakeScreenshot_}"
+          <input id="invokeTakeScreenshotCheckbox" type="checkbox"
+              .checked="${this.takesScreenshot_()}"
+              ?disabled="${!this.supportsFeature_(
+                  GlicFeature.kExperimentalTriggeringScreenshot)}"
               @change="${this.onInvokeTakeScreenshotChange_}">
           Test Take Screenshot
         </label>
@@ -674,7 +697,7 @@ export function getHtml(this: GlicInternalsAppElement) {
           Supersede if In Progress
         </label>
       </div>
-      ${this.invokeTakeScreenshot_ ? html`
+      ${this.takesScreenshot_() ? html`
         <div
             style="display: flex; flex-direction: column; gap: 8px;
                margin: 8px 0;">
@@ -691,7 +714,7 @@ export function getHtml(this: GlicInternalsAppElement) {
         </div>
       ` : html``}
       <div style="display: flex; gap: 16px; align-items: center;">
-        ${this.invokeAutoSubmit_ ? html`
+        ${this.autoSubmits_() ? html`
           <label style="flex: 1;">
             <input type="checkbox" .checked="${this.invokeShowPanel_}"
                 @change="${this.onInvokeShowPanelChange_}">
@@ -703,10 +726,10 @@ export function getHtml(this: GlicInternalsAppElement) {
       <select id="invokeInvocationSourceSelect"
           .value="${this.invokeInvocationSource_.toString()}"
           @change="${this.onInvokeInvocationSourceChange_}">
-        ${this.getInvocationSourceOptions_().map(option => html`
-          <option value="${option.value}"
-              ?selected="${option.value === this.invokeInvocationSource_}">
-            ${option.name}
+        ${this.getInvocationSourceOptions_().map(item => html`
+          <option value="${item.value}"
+              ?selected="${item.value === this.invokeInvocationSource_}">
+            ${item.name}
           </option>
         `)}
       </select>
@@ -724,12 +747,14 @@ export function getHtml(this: GlicInternalsAppElement) {
           </label>
           <input id="payloadUniversalCartMetadataInput"
               .value="${this.invokePayloadUniversalCartMetadata_}"
+              ?disabled="${!this.supportsClientInvoke_()}"
               @input="${this.onPayloadUniversalCartMetadataInput_}">
         </div>
       ` : html``}
       <label for="invokeFreOverrideSelect">FRE Override</label>
       <select id="invokeFreOverrideSelect"
           .value="${this.invokeFreOverride_.toString()}"
+          ?disabled="${!this.supportsClientInvoke_()}"
           @change="${this.onInvokeFreOverrideChange_}">
         <option value="0">Unspecified</option>
         <option value="1">TrustFirstText</option>
@@ -741,6 +766,7 @@ export function getHtml(this: GlicInternalsAppElement) {
       </label>
       <select id="invokeFreCompletionWaitModeSelect"
           .value="${this.invokeFreCompletionWaitMode_.toString()}"
+          ?disabled="${!this.supportsClientInvoke_()}"
           @change="${this.onInvokeFreCompletionWaitModeChange_}">
         ${this.freCompletionWaitModeEnumValues_.map(item => html`
           <option value="${item.value}"
@@ -752,6 +778,7 @@ export function getHtml(this: GlicInternalsAppElement) {
       <label for="invokeFeatureModeSelect">Feature Mode</label>
       <select id="invokeFeatureModeSelect"
           .value="${this.invokeFeatureMode_.toString()}"
+          ?disabled="${!this.supportsClientInvoke_()}"
           @change="${this.onInvokeFeatureModeChange_}">
         ${this.featureModeEnumValues_.map(item => html`
           <option value="${item.value}"
@@ -762,7 +789,8 @@ export function getHtml(this: GlicInternalsAppElement) {
       </select>
       <label for="invokeActuationTargetSelect">Actuation Target</label>
       <select id="invokeActuationTargetSelect"
-          .value="${this.invokeActuationTarget_.toString()}"
+          .value="${this.invokeActuationTarget_.toString()}" ?disabled="${
+              !this.isActuationSupported_() || !this.supportsClientInvoke_()}"
           @change="${this.onInvokeActuationTargetChange_}">
         ${this.actuationTargetEnumValues_.map(item => html`
           <option value="${item.value}"
@@ -776,13 +804,13 @@ export function getHtml(this: GlicInternalsAppElement) {
           <label>
             <input id="invokeHeadlessActuationCheckbox" type="checkbox"
                 .checked="${this.invokeHeadlessActuation_}"
-                ?disabled="${!this.invokeAutoSubmit_}"
+                ?disabled="${!this.autoSubmits_()}"
                 @change="${this.onInvokeHeadlessActuationChange_}">
             Use Headless Page
-            ${!this.invokeAutoSubmit_ ? html`
+            ${!this.autoSubmits_() ? html`
               <span
                   style="color: var(--cr-secondary-text-color, #5f6368);
-                      font-size: 12px; margin-left: 8px;">
+                    font-size: 12px; margin-left: 8px;">
                 (requires Auto Submit)
               </span>
             ` : ''}
@@ -792,7 +820,9 @@ export function getHtml(this: GlicInternalsAppElement) {
 
       <div style="display: flex; gap: 16px; align-items: center;">
         <label>
-          <input type="checkbox" .checked="${this.invokeZssOverride_}"
+          <input id="invokeZssOverrideCheckbox" type="checkbox"
+              .checked="${this.invokeZssOverride_}" ?disabled="${
+                  !this.supportsFeature_(GlicFeature.kZeroStateSuggestions)}"
               @change="${this.onInvokeZssOverrideChange_}">
           ZSS Override
         </label>
@@ -821,8 +851,8 @@ export function getHtml(this: GlicInternalsAppElement) {
           <select id="invokeSpecificTabIndexSelect"
               .value="${this.invokeSpecificTabIndex_.toString()}"
               @change="${this.onInvokeSpecificTabIndexChange_}">
-            ${this.availableTabs_.map((tabTitle, index) => html`
-              <option value="${index}">${index}: ${tabTitle}</option>
+            ${this.availableTabs_.map((item, index) => html`
+              <option value="${index}">${index}: ${item}</option>
             `)}
           </select>
           <cr-button @click="${this.onRefreshTabsClick_}">
@@ -908,8 +938,8 @@ export function getHtml(this: GlicInternalsAppElement) {
           style="margin-top: 10px; padding: 5px; border: 1px solid #ccc;
                      max-height: 200px; overflow-y: auto;
                      font-family: monospace;">
-        ${this.invokeLogs_.map(log => html`
-          <pre style="margin: 0;">${log}</pre>
+        ${this.invokeLogs_.map(item => html`
+          <pre style="margin: 0;">${item}</pre>
         `)}
       </div>
     </div>
@@ -926,18 +956,20 @@ export function getHtml(this: GlicInternalsAppElement) {
             @change="${this.onGlicConsentChange_}">
           Glic Consent
         </cr-checkbox>
-        <cr-checkbox
+        <cr-checkbox id="actuationConsentCheckbox"
             ?checked="${!!this.data_?.enablement?.actuationIsConsented}"
-            ?disabled="${!this.data_?.enablement?.actuationIsConsented}"
+            ?disabled="${!this.isActuationSupported_() ||
+                !this.data_?.enablement?.actuationIsConsented}"
             @change="${this.onActuationConsentChange_}">
           Actuation Consent
         </cr-checkbox>
         <cr-checkbox id="hotkeyGlobalScopeMigratedCheckbox"
             ?checked="${!!this.data_?.hotkeyGlobalScopeMigratedV2}"
+            ?disabled="${!this.supportsFeature_(GlicFeature.kOsEntryPoints)}"
             @change="${this.onHotkeyGlobalScopeMigratedChange_}">
           Hotkey Global Scope Migrated V2
         </cr-checkbox>
-        ${this.data_?.experimentalTriggeringEnabled ? html`
+        ${this.supportsFeature_(GlicFeature.kExperimentalTriggering) ? html`
           <cr-checkbox ?checked="${this.isExperimentalOptInConsentMet_()}"
               ?disabled="${!this.isExperimentalOptInConsentMet_()}"
               @change="${this.onExperimentalConsentChange_}">
@@ -953,27 +985,34 @@ export function getHtml(this: GlicInternalsAppElement) {
     <h2 id="debug.guesturl">
       <a class="section-link" href="#debug.guesturl"
           @click="${this.onSectionLinkClick_}">
-        Guest URL Presets
+        Guest URL
       </a>
     </h2>
     ${this.data_?.config ? html`
       <div class="presets-container">
         <label for="autopushInput">Autopush</label>
         <input id="autopushInput" .value="${this.data_.config.autopushGuestUrl}"
+            ?disabled="${!this.supportsGuestUrlPresets_()}"
             @change="${this.onAutopushInputChange}">
         <label for="stagingInput">Staging</label>
         <input id="stagingInput" .value="${this.data_.config.stagingGuestUrl}"
+            ?disabled="${!this.supportsGuestUrlPresets_()}"
             @change="${this.onStagingInputChange}">
         <label for="preprodInput">Preprod</label>
         <input id="preprodInput" .value="${this.data_.config.preprodGuestUrl}"
+            ?disabled="${!this.supportsGuestUrlPresets_()}"
             @change="${this.onPreprodInputChange}">
         <label for="prodInput">Prod</label>
         <input id="prodInput" .value="${this.data_.config.prodGuestUrl}"
+            ?disabled="${!this.supportsGuestUrlPresets_()}"
             @change="${this.onProdInputChange}">
         <div id="inputErrorMsg" class="hiddenElement">
           Invalid URL submitted: presets not updated
         </div>
-        <cr-button @click="${this.onSavePresetsClick_}">Save</cr-button>
+        <cr-button ?disabled="${!this.supportsGuestUrlPresets_()}"
+            @click="${this.onSavePresetsClick_}">
+          Save
+        </cr-button>
         <label for="guestUrlQueryParamsInput">
           Guest URL Query Params (e.g. param=abc&amp;foo=bar)
         </label>
@@ -998,11 +1037,14 @@ export function getHtml(this: GlicInternalsAppElement) {
         <label for="webContinuityInput">Web Continuity</label>
         <input id="webContinuityInput"
             .value="${this.data_.config.webContinuityOriginatingHostUrl}"
+            ?disabled="${!this.supportsFeature_(GlicFeature.kGooglePageInvocation)}"
             @change="${this.onWebContinuityInputChange}">
         <div id="webContinuityInputErrorMsg" class="hiddenElement">
           Invalid URL submitted: presets not updated
         </div>
-        <cr-button @click="${this.onSaveWebContinuityPresetClick_}">
+        <cr-button
+            ?disabled="${!this.supportsFeature_(GlicFeature.kGooglePageInvocation)}"
+            @click="${this.onSaveWebContinuityPresetClick_}">
           Save
         </cr-button>
       </div>

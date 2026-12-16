@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <optional>
+#include <ranges>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -12,18 +13,25 @@
 #include "base/files/file_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/path_service.h"
+#include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/bind.h"
+#include "base/test/run_until.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/values.h"
 #include "build/build_config.h"
-#include "build/config/chromebox_for_meetings/buildflags.h"  // PLATFORM_CFM
 #include "chrome/browser/apps/platform_apps/app_browsertest_util.h"
+#include "chrome/browser/extensions/api/tab_capture/tab_capture_registry.h"
+#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+#include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
+#include "chrome/browser/media/webrtc/tab_capture_access_handler.h"
 #include "chrome/browser/media/webrtc/webrtc_browsertest_base.h"
+#include "chrome/browser/media/webrtc/webrtc_getdisplaymedia_browsertest_base.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -45,32 +53,33 @@
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
 #include "components/url_formatter/elide_url.h"
-#include "content/public/browser/audio_service.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/desktop_media_id.h"
 #include "content/public/browser/host_zoom_map.h"
+#include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_media_capture_id.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/mock_captured_surface_controller.h"
 #include "media/audio/audio_features.h"
-#include "media/audio/audio_system.h"
 #include "media/base/media_switches.h"
+#include "media/mojo/mojom/display_media_information.mojom.h"
 #include "net/base/filename_util.h"
+#include "net/dns/mock_host_resolver.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/mediastream/media_stream_request.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
+#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/gl/gl_switches.h"
-
-#if BUILDFLAG(IS_MAC)
-#include "base/mac/mac_util.h"
-#endif
-
-#if BUILDFLAG(IS_CHROMEOS)
-#include "chrome/browser/chromeos/policy/dlp/dlp_content_restriction_set.h"
-#include "chrome/browser/chromeos/policy/dlp/test/dlp_content_manager_test_helper.h"
-#endif
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace {
 
@@ -95,7 +104,6 @@ using CapturedSurfaceControllerFactoryCallback =
         GlobalRenderFrameHostId,
         WebContentsMediaCaptureId)>;
 
-static const char kMainHtmlPage[] = "/webrtc/webrtc_getdisplaymedia_test.html";
 static const char kMainHtmlFileName[] = "webrtc_getdisplaymedia_test.html";
 static const char kSameOriginRenamedTitle[] = "Renamed Same Origin Tab";
 static const char kMainHtmlTitle[] = "WebRTC Automated Test";
@@ -109,32 +117,6 @@ constexpr TabSharingInfoBarButton kCscIndicator =
 
 enum class DisplaySurfaceType { kTab, kWindow, kScreen };
 
-enum class GetDisplayMediaVariant : int {
-  kStandard = 0,
-  kPreferCurrentTab = 1
-};
-
-struct TestConfigForPicker {
-  TestConfigForPicker(bool should_prefer_current_tab,
-                      bool accept_this_tab_capture)
-      : should_prefer_current_tab(should_prefer_current_tab),
-        accept_this_tab_capture(accept_this_tab_capture) {}
-
-  explicit TestConfigForPicker(std::tuple<bool, bool> input_tuple)
-      : TestConfigForPicker(std::get<0>(input_tuple),
-                            std::get<1>(input_tuple)) {}
-
-  // If true, specify {preferCurrentTab: true}.
-  // Otherwise, either don't specify it, or set it to false.
-  bool should_prefer_current_tab;
-
-  // |accept_this_tab_capture| is only applicable if
-  // |should_prefer_current_tab| is set to true. Then, setting
-  // |accept_this_tab_capture| to true accepts the current tab, and
-  // |accept_this_tab_capture| set to false implies dismissing the media picker.
-  bool accept_this_tab_capture;
-};
-
 struct TestConfigForFakeUI {
   bool should_prefer_current_tab;
   const char* display_surface;
@@ -143,19 +125,6 @@ struct TestConfigForFakeUI {
 struct TestConfigForMediaResolution {
   int constraint_width;
   int constraint_height;
-};
-
-struct TestConfigForRestrictOwnAudio {
-  TestConfigForRestrictOwnAudio(bool restrict_own_audio,
-                                bool suppress_local_audio_playback)
-      : restrict_own_audio(restrict_own_audio),
-        suppress_local_audio_playback(suppress_local_audio_playback) {}
-
-  explicit TestConfigForRestrictOwnAudio(std::tuple<bool, bool> input_tuple)
-      : TestConfigForRestrictOwnAudio(std::get<0>(input_tuple),
-                                      std::get<1>(input_tuple)) {}
-  bool restrict_own_audio;
-  bool suppress_local_audio_playback;
 };
 
 constexpr char kAppWindowTitle[] = "AppWindow Display Capture Test";
@@ -174,29 +143,6 @@ std::string DisplaySurfaceTypeAsString(
       return "screen";
   }
   NOTREACHED();
-}
-
-void RunGetDisplayMedia(content::WebContents* tab,
-                        const std::string& constraints,
-                        bool expect_success,
-                        const std::string& expected_error = "",
-                        bool with_user_gesture = true) {
-  DCHECK(!expect_success || expected_error.empty());
-
-  const content::ToRenderFrameHost& adapter = tab->GetPrimaryMainFrame();
-  const std::string script = base::StringPrintf(
-      "runGetDisplayMedia(%s, \"top-level-document\", \"%s\");",
-      constraints.c_str(), expected_error.c_str());
-  std::string result =
-      content::EvalJs(adapter, script,
-                      with_user_gesture
-                          ? content::EXECUTE_SCRIPT_DEFAULT_OPTIONS
-                          : content::EXECUTE_SCRIPT_NO_USER_GESTURE)
-          .ExtractString();
-
-  EXPECT_EQ(result, expect_success           ? "capture-success"
-                    : expected_error.empty() ? "capture-failure"
-                                             : "expected-error");
 }
 
 void RunGetUserMedia(content::WebContents* tab,
@@ -299,6 +245,85 @@ void ClickShareThisTabInsteadButton(content::WebContents* web_contents,
   AsTabSharingDelegate(delegate)->ShareThisTabInstead();
 }
 
+bool IsShareThisTabInsteadButtonEnabled(content::WebContents* web_contents,
+                                        size_t infobar_index = 0) {
+  DCHECK(HasShareThisTabInsteadButton(web_contents));  // Test error otherwise.
+  infobars::InfoBarDelegate* delegate =
+      GetDelegate(web_contents, infobar_index);
+  if (ConfirmInfoBarDelegate* confirm_delegate =
+          delegate->AsConfirmInfoBarDelegate()) {
+    return confirm_delegate->GetButtonEnabled(
+        ConfirmInfoBarDelegate::BUTTON_CANCEL);
+  }
+  return AsTabSharingDelegate(delegate)->IsButtonEnabled(
+      TabSharingInfoBarButton::kShareThisTabInstead);
+}
+
+[[nodiscard]] bool WaitForInfoBar(content::WebContents* web_contents) {
+  return base::test::RunUntil([web_contents]() {
+    return !GetInfoBarManager(web_contents)->infobars().empty();
+  });
+}
+
+content::DesktopMediaID GetTabMediaId(content::WebContents* tab) {
+  content::RenderFrameHost* const main_frame = tab->GetPrimaryMainFrame();
+  return content::DesktopMediaID(
+      content::DesktopMediaID::TYPE_WEB_CONTENTS,
+      content::DesktopMediaID::kNullId,
+      content::WebContentsMediaCaptureId(
+          main_frame->GetProcess()->GetDeprecatedID(),
+          main_frame->GetRoutingID()));
+}
+
+// A tab-capture stream that is registered with the capture indicator the way
+// the access handlers register one once they have approved a capture, without
+// involving the rest of the media stream stack. This makes it possible to
+// deterministically test how capture policy is enforced when a stream starts.
+class TestTabCaptureStream {
+ public:
+  // `request_origin` is the origin on whose behalf `capturing_tab` captures
+  // `captured_tab`.
+  TestTabCaptureStream(content::WebContents* capturing_tab,
+                       content::WebContents* captured_tab,
+                       const url::Origin& request_origin)
+      : media_id_(GetTabMediaId(captured_tab)) {
+    blink::MediaStreamDevice device(
+        blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE,
+        media_id_.ToString(), /*name=*/"tab");
+    device.display_media_info = media::mojom::DisplayMediaInformation::New(
+        media::mojom::DisplayCaptureSurfaceType::BROWSER,
+        /*logical_surface=*/true, media::mojom::CursorCaptureType::NEVER,
+        /*capture_handle=*/nullptr, /*initial_zoom_level=*/100);
+    blink::mojom::StreamDevices devices;
+    devices.video_device = std::move(device);
+    ui_ = MediaCaptureDevicesDispatcher::GetInstance()
+              ->GetMediaStreamCaptureIndicator()
+              ->RegisterMediaStream(capturing_tab, devices, /*ui=*/nullptr,
+                                    /*application_title=*/std::u16string(),
+                                    media_id_, request_origin);
+  }
+
+  // Notifies the capture indicator that the stream has started. Returns
+  // whether the capture indicator stopped the stream in response.
+  bool StartAndCheckIfStopped() {
+    ui_->OnStarted(base::BindLambdaForTesting([this]() { ++stop_count_; }),
+                   content::MediaStreamUI::SourceCallback(), /*label=*/"label",
+                   /*screen_capture_ids=*/{media_id_},
+                   content::MediaStreamUI::StateChangeCallback());
+    return stopped();
+  }
+
+  bool stopped() const { return stop_count_ > 0; }
+
+  // The number of times that the capture indicator has stopped the stream.
+  int stop_count() const { return stop_count_; }
+
+ private:
+  const content::DesktopMediaID media_id_;
+  int stop_count_ = 0;
+  std::unique_ptr<content::MediaStreamUI> ui_;
+};
+
 void AdjustCommandLineForZeroCopyCapture(base::CommandLine* command_line) {
   CHECK(command_line);
 
@@ -333,214 +358,6 @@ void SetZoomFactor(WebContents* wc, double zoom_factor) {
 }
 
 }  // namespace
-
-// Base class for top level tests for getDisplayMedia().
-class WebRtcScreenCaptureBrowserTest : public WebRtcTestBase {
- public:
-  ~WebRtcScreenCaptureBrowserTest() override = default;
-
-  void SetUpInProcessBrowserTestFixture() override {
-    DetectErrorsInJavaScript();
-  }
-
-  virtual bool PreferCurrentTab() const = 0;
-
-  std::string GetConstraints(bool video,
-                             bool audio,
-                             bool prefer_current_tab) const {
-    return base::StringPrintf("{video: %s, audio: %s, preferCurrentTab: %s}",
-                              base::ToString(video), base::ToString(audio),
-                              base::ToString(prefer_current_tab));
-  }
-
-  std::string GetConstraints(bool video,
-                             bool audio,
-                             GetDisplayMediaVariant variant) const {
-    return GetConstraints(video, audio,
-                          variant == GetDisplayMediaVariant::kPreferCurrentTab);
-  }
-
-  std::string GetConstraints(bool video, bool audio) const {
-    return GetConstraints(video, audio, PreferCurrentTab());
-  }
-};
-
-// Top level test for getDisplayMedia().
-// Pops picker UI and shares by default.
-class WebRtcScreenCaptureBrowserTestWithPicker
-    : public WebRtcScreenCaptureBrowserTest,
-      public testing::WithParamInterface<std::tuple<bool, bool>> {
- public:
-  WebRtcScreenCaptureBrowserTestWithPicker() : test_config_(GetParam()) {
-#if BUILDFLAG(IS_MAC)
-    feature_list_.InitAndEnableFeature(media::kUseSCContentSharingPicker);
-#endif
-  }
-
-  void SetUpOnMainThread() override {
-    WebRtcScreenCaptureBrowserTest::SetUpOnMainThread();
-#if BUILDFLAG(PLATFORM_CFM)
-    if (test_config_.should_prefer_current_tab &&
-        !test_config_.accept_this_tab_capture) {
-      GTEST_SKIP() << "Skipping test: CFMs always automatically accept "
-                      "current-tab captures.";
-    }
-#endif
-
-#if BUILDFLAG(IS_WIN)
-    if (!test_config_.should_prefer_current_tab) {
-      // Win bots don't usually have GPU adapter, therefore DXGI capturers
-      // aren't available. WGC capturers aren't available on older platforms.
-      // Therefore we can't capture screens.
-      GTEST_SKIP() << "Skipping desktop capture tests";
-    }
-#elif BUILDFLAG(IS_MAC)
-    if (!test_config_.should_prefer_current_tab &&
-        base::mac::MacOSVersion() < 26'04'00) {
-      // Automated desktop capture without system-level TCC permissions uses
-      // the fake native picker, which is only enabled on macOS 26.4+.
-      GTEST_SKIP() << "Skipping desktop capture tests on macOS < 26.4";
-    }
-#endif
-  }
-
-  void SetUpCommandLine(base::CommandLine* command_line) override {
-    command_line->AppendSwitch(
-        switches::kEnableExperimentalWebPlatformFeatures);
-    if (test_config_.should_prefer_current_tab) {
-      command_line->AppendSwitch(test_config_.accept_this_tab_capture
-                                     ? switches::kThisTabCaptureAutoAccept
-                                     : switches::kThisTabCaptureAutoReject);
-    } else {
-      command_line->AppendSwitch(switches::kAutoSelectScreenCaptureSource);
-#if BUILDFLAG(IS_MAC)
-      command_line->AppendSwitch(switches::kUseFakeNativeScreenCapturePicker);
-#endif
-    }
-  }
-
-  bool PreferCurrentTab() const override {
-    return test_config_.should_prefer_current_tab;
-  }
-
-  const TestConfigForPicker test_config_;
-
-#if BUILDFLAG(IS_MAC)
- private:
-  base::test::ScopedFeatureList feature_list_;
-#endif
-};
-
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    WebRtcScreenCaptureBrowserTestWithPicker,
-    Combine(
-        /*should_prefer_current_tab=*/Bool(),
-        /*accept_this_tab_capture=*/Bool()),
-    [](const testing::TestParamInfo<
-        WebRtcScreenCaptureBrowserTestWithPicker::ParamType>& info) {
-      return base::JoinString(
-          {std::get<0>(info.param) ? "PreferCurrentTab" : "Standard",
-           std::get<1>(info.param) ? "Accept" : "Reject"},
-          "_");
-    });
-
-// TODO(crbug.com/40744542): Real desktop capture is flaky on below platforms.
-// TODO(crbug.com/41493366): enable this flaky test.
-// TODO(crbug.com/461258716): enable this flaky test.
-#if BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-#define MAYBE_ScreenCaptureVideo DISABLED_ScreenCaptureVideo
-#else
-#define MAYBE_ScreenCaptureVideo ScreenCaptureVideo
-#endif  // BUILDFLAG(IS_LINUX) && defined(MEMORY_SANITIZER)
-IN_PROC_BROWSER_TEST_P(WebRtcScreenCaptureBrowserTestWithPicker,
-                       MAYBE_ScreenCaptureVideo) {
-  if (!test_config_.should_prefer_current_tab &&
-      !test_config_.accept_this_tab_capture) {
-    GTEST_SKIP();
-  }
-
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  content::WebContents* tab = OpenTestPageInNewTab(kMainHtmlPage);
-  RunGetDisplayMedia(tab,
-                     GetConstraints(
-                         /*video=*/true, /*audio=*/false),
-                     /*expect_success=*/test_config_.accept_this_tab_capture);
-}
-
-#if BUILDFLAG(IS_CHROMEOS)
-IN_PROC_BROWSER_TEST_P(WebRtcScreenCaptureBrowserTestWithPicker,
-                       ScreenCaptureVideoWithDlp) {
-  if (!test_config_.should_prefer_current_tab &&
-      !test_config_.accept_this_tab_capture) {
-    GTEST_SKIP();
-  }
-
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  policy::DlpContentManagerTestHelper helper;
-  content::WebContents* tab = OpenTestPageInNewTab(kMainHtmlPage);
-  RunGetDisplayMedia(tab,
-                     GetConstraints(
-                         /*video=*/true, /*audio=*/false),
-                     /*expect_success=*/test_config_.accept_this_tab_capture);
-
-  if (!test_config_.accept_this_tab_capture) {
-    // This test is not relevant for this parameterized test case because it
-    // does not capture the tab/display surface.
-    return;
-  }
-
-  EXPECT_EQ(content::EvalJs(tab->GetPrimaryMainFrame(), "waitVideoUnmuted();"),
-            "unmuted");
-
-  const policy::DlpContentRestrictionSet kScreenShareRestricted(
-      policy::DlpContentRestriction::kScreenShare,
-      policy::DlpRulesManager::Level::kBlock);
-
-  helper.ChangeConfidentiality(tab, kScreenShareRestricted);
-  content::WaitForLoadStop(tab);
-
-  EXPECT_EQ(content::EvalJs(tab->GetPrimaryMainFrame(), "waitVideoMuted();"),
-            "muted");
-
-  const policy::DlpContentRestrictionSet kEmptyRestrictionSet;
-  helper.ChangeConfidentiality(tab, kEmptyRestrictionSet);
-
-  EXPECT_EQ(content::EvalJs(tab->GetPrimaryMainFrame(), "waitVideoUnmuted();"),
-            "unmuted");
-}
-#endif  // BUILDFLAG(IS_CHROMEOS)
-
-// TODO(crbug.com/40744542): Real desktop capture is flaky on below platforms.
-// TODO(crbug.com/41493366): enable this flaky test.
-// TODO(crbug.com/461258716): enable this flaky test.
-// On linux debug bots, it's flaky as well.
-#if BUILDFLAG(IS_LINUX) && !defined(NDEBUG)
-#define MAYBE_ScreenCaptureVideoAndAudio DISABLED_ScreenCaptureVideoAndAudio
-// On linux asan and msan bots, it's flaky as well.
-#elif BUILDFLAG(IS_LINUX) && \
-    (defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER))
-#define MAYBE_ScreenCaptureVideoAndAudio DISABLED_ScreenCaptureVideoAndAudio
-#else
-#define MAYBE_ScreenCaptureVideoAndAudio ScreenCaptureVideoAndAudio
-#endif
-IN_PROC_BROWSER_TEST_P(WebRtcScreenCaptureBrowserTestWithPicker,
-                       MAYBE_ScreenCaptureVideoAndAudio) {
-  if (!test_config_.should_prefer_current_tab &&
-      !test_config_.accept_this_tab_capture) {
-    GTEST_SKIP();
-  }
-
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  content::WebContents* tab = OpenTestPageInNewTab(kMainHtmlPage);
-  RunGetDisplayMedia(tab,
-                     GetConstraints(
-                         /*video=*/true, /*audio=*/true),
-                     /*expect_success=*/test_config_.accept_this_tab_capture);
-}
 
 // Top level test for getDisplayMedia().
 // Skips picker UI and uses fake device with specified type.
@@ -914,6 +731,284 @@ IN_PROC_BROWSER_TEST_F(WebRtcSameOriginPolicyBrowserTest,
   EXPECT_EQ(content::EvalJs(capturing_tab->GetPrimaryMainFrame(),
                             "video_track.readyState;"),
             "live");
+}
+
+// The capture indicator is the last line of defense of the same-origin policy.
+// If the captured tab is not same-origin with the capturer by the time the
+// stream starts, e.g. because the tab navigated while the capture request was
+// still being processed, the stream must be stopped.
+IN_PROC_BROWSER_TEST_F(WebRtcSameOriginPolicyBrowserTest,
+                       StopsCaptureOfTabThatIsCrossOriginWhenStreamStarts) {
+  content::WebContents* target_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  content::WebContents* other_target_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  content::WebContents* capturing_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  const url::Origin capturer_origin =
+      capturing_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  const GURL same_origin_url = target_tab->GetLastCommittedURL();
+
+  // A stream that starts while the tab is same-origin is not stopped.
+  TestTabCaptureStream started_stream(capturing_tab, target_tab,
+                                      capturer_origin);
+  EXPECT_FALSE(started_stream.StartAndCheckIfStopped());
+
+  // A stream that is approved while the tab is same-origin, but which only
+  // starts after the tab has navigated cross-origin.
+  TestTabCaptureStream pending_stream(capturing_tab, target_tab,
+                                      capturer_origin);
+
+  // A stream with which the same capturer captures another tab.
+  TestTabCaptureStream unrelated_stream(capturing_tab, other_target_tab,
+                                        capturer_origin);
+  EXPECT_FALSE(unrelated_stream.StartAndCheckIfStopped());
+
+  ASSERT_TRUE(
+      content::NavigateToURL(target_tab, GetFileURL(kMainHtmlFileName)));
+  ASSERT_FALSE(capturer_origin.IsSameOriginWith(
+      target_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin()));
+
+  // The navigation stops the stream that has already started.
+  EXPECT_TRUE(started_stream.stopped());
+
+  // The pending stream cannot be stopped before it starts, but it is stopped
+  // as soon as it does.
+  EXPECT_FALSE(pending_stream.stopped());
+  EXPECT_TRUE(pending_stream.StartAndCheckIfStopped());
+
+  // The same applies to a stream that is only registered after the navigation.
+  TestTabCaptureStream late_stream(capturing_tab, target_tab, capturer_origin);
+  EXPECT_TRUE(late_stream.StartAndCheckIfStopped());
+
+  // A stream is stopped only once. It takes a while until a stream that has
+  // been stopped is torn down, and the tab may become same-origin, and then
+  // cross-origin again, in the meantime.
+  ASSERT_TRUE(content::NavigateToURL(target_tab, same_origin_url));
+  ASSERT_TRUE(capturer_origin.IsSameOriginWith(
+      target_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin()));
+  ASSERT_TRUE(
+      content::NavigateToURL(target_tab, GetFileURL(kMainHtmlFileName)));
+  EXPECT_EQ(started_stream.stop_count(), 1);
+  EXPECT_EQ(pending_stream.stop_count(), 1);
+  EXPECT_EQ(late_stream.stop_count(), 1);
+
+  // Only the streams that capture the tab that navigated are stopped.
+  EXPECT_EQ(unrelated_stream.stop_count(), 0);
+}
+
+// chrome.tabCapture is subject to the same-origin policy too. A capture that
+// is approved while the tab is same-origin with the capturer is stopped when
+// it starts if the tab has navigated cross-origin in the meantime.
+IN_PROC_BROWSER_TEST_F(WebRtcSameOriginPolicyBrowserTest,
+                       StopsTabCaptureOfTabThatIsCrossOriginWhenStreamStarts) {
+  content::WebContents* target_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  content::WebContents* capturing_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  const url::Origin capturer_origin =
+      capturing_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  content::RenderFrameHost* const capturing_frame =
+      capturing_tab->GetPrimaryMainFrame();
+  content::RenderFrameHost* const target_frame =
+      target_tab->GetPrimaryMainFrame();
+  const int target_process_id = target_frame->GetProcess()->GetDeprecatedID();
+  const int target_frame_id = target_frame->GetRoutingID();
+
+  extensions::TabCaptureRegistry::Get(browser()->GetProfile())
+      ->AddRequest(target_tab, /*extension_id=*/"", /*is_anonymous=*/false,
+                   capturer_origin.GetURL(), GetTabMediaId(target_tab),
+                   capturing_frame->GetProcess()->GetDeprecatedID(),
+                   capturing_frame->GetRoutingID());
+  const content::MediaStreamRequest request(
+      target_process_id, target_frame_id, /*page_request_id=*/0,
+      capturer_origin, /*user_gesture=*/false, blink::MEDIA_GENERATE_STREAM,
+      /*requested_audio_device_ids=*/{}, /*requested_video_device_ids=*/{},
+      blink::mojom::MediaStreamType::NO_SERVICE,
+      blink::mojom::MediaStreamType::GUM_TAB_VIDEO_CAPTURE,
+      /*disable_local_echo=*/false, /*request_pan_tilt_zoom_permission=*/false,
+      /*captured_surface_control_active=*/false);
+
+  TabCaptureAccessHandler access_handler;
+  std::optional<blink::mojom::MediaStreamRequestResult> result;
+  std::unique_ptr<content::MediaStreamUI> ui;
+  access_handler.HandleRequest(
+      capturing_tab, request,
+      base::BindLambdaForTesting(
+          [&](const blink::mojom::StreamDevicesSet& stream_devices_set,
+              blink::mojom::MediaStreamRequestResult request_result,
+              std::unique_ptr<content::MediaStreamUI> stream_ui) {
+            result = request_result;
+            ui = std::move(stream_ui);
+          }),
+      /*extension=*/nullptr);
+  ASSERT_EQ(result, blink::mojom::MediaStreamRequestResult::OK);
+  ASSERT_TRUE(ui);
+
+  // The capture cannot be stopped before it has started.
+  ASSERT_TRUE(
+      content::NavigateToURL(target_tab, GetFileURL(kMainHtmlFileName)));
+  ASSERT_FALSE(capturer_origin.IsSameOriginWith(
+      target_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin()));
+
+  // It is stopped as soon as it starts.
+  bool stopped = false;
+  ui->OnStarted(base::BindLambdaForTesting([&]() { stopped = true; }),
+                content::MediaStreamUI::SourceCallback(), /*label=*/"label",
+                /*screen_capture_ids=*/{},
+                content::MediaStreamUI::StateChangeCallback());
+  EXPECT_TRUE(stopped);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    WebRtcSameOriginPolicyBrowserTest,
+    ChangeSourceToSameOriginTabSucceedsAndTerminatesOnNavigation) {
+  content::WebContents* initial_target = OpenTestPageInNewTab(kMainHtmlPage);
+  content::WebContents* other_same_origin_tab =
+      OpenTestPageInNewTab(kCapturedPageMain);
+  content::WebContents* capturing_tab = OpenTestPageInNewTab(kMainHtmlPage);
+
+  UpdateWebContentsTitle(
+      initial_target, base::UTF8ToUTF16(std::string(kSameOriginRenamedTitle)));
+
+  RunGetDisplayMedia(
+      capturing_tab,
+      "{video: true, audio: true, surfaceSwitching: \"include\"}",
+      /*expect_success=*/true);
+
+  EXPECT_TRUE(initial_target->IsBeingCaptured());
+  EXPECT_FALSE(other_same_origin_tab->IsBeingCaptured());
+
+  // Wait for the infobar on other_same_origin_tab.
+  ASSERT_TRUE(WaitForInfoBar(other_same_origin_tab));
+  EXPECT_TRUE(HasShareThisTabInsteadButton(other_same_origin_tab));
+  EXPECT_TRUE(IsShareThisTabInsteadButtonEnabled(other_same_origin_tab));
+
+  // Switch capture to the other same-origin tab. The capture of the new tab
+  // starts and the capture of the old tab stops independently of each other,
+  // in no particular order, so wait for both.
+  ClickShareThisTabInsteadButton(other_same_origin_tab);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return other_same_origin_tab->IsBeingCaptured() &&
+           !initial_target->IsBeingCaptured();
+  }));
+
+  EXPECT_EQ(content::EvalJs(capturing_tab->GetPrimaryMainFrame(),
+                            "video_track.readyState;"),
+            "live");
+
+  // Navigate the newly captured tab to a cross-origin URL.
+  int target_index = browser()->GetTabStripModel()->GetIndexOfWebContents(
+      other_same_origin_tab);
+  browser()->GetTabStripModel()->ActivateTabAt(
+      target_index, TabStripUserGestureDetails(
+                        TabStripUserGestureDetails::GestureType::kOther));
+  EXPECT_TRUE(
+      ui_test_utils::NavigateToURL(browser(), GetFileURL(kMainHtmlFileName)));
+
+  // Verify that the video stream ends due to policy enforcement.
+  EXPECT_EQ(content::EvalJs(capturing_tab->GetPrimaryMainFrame(),
+                            "waitVideoEnded();"),
+            "ended");
+}
+
+// Runs tests where the capturing page is restricted to capturing same-origin
+// tabs, but embeds a cross-origin subframe which is allowed to capture any tab.
+// Capture policy applies to the origin that requests the capture, which is not
+// necessarily the origin of the page's main frame.
+class WebRtcSubframeCapturePolicyBrowserTest
+    : public WebRtcSameOriginPolicyBrowserTest {
+ public:
+  // The capturing page is served from the embedded test server's default
+  // host. The other hosts are on localhost so that they are secure contexts.
+  static constexpr char kCapturingPageHost[] = "127.0.0.1";
+  static constexpr char kSubframeHost[] = "subframe.localhost";
+  static constexpr char kCapturedPageHost[] = "captured.localhost";
+
+  void SetUpOnMainThread() override {
+    host_resolver()->AddRule("*", "127.0.0.1");
+    WebRtcSameOriginPolicyBrowserTest::SetUpOnMainThread();
+
+    PrefService* const prefs = browser()->GetProfile()->GetPrefs();
+    base::ListValue same_origin_matchlist;
+    same_origin_matchlist.Append(kCapturingPageHost);
+    prefs->SetList(prefs::kSameOriginTabCaptureAllowedByOrigins,
+                   std::move(same_origin_matchlist));
+    base::ListValue tab_matchlist;
+    tab_matchlist.Append(kSubframeHost);
+    prefs->SetList(prefs::kTabCaptureAllowedByOrigins,
+                   std::move(tab_matchlist));
+  }
+
+  void TearDownOnMainThread() override {
+    browser()->GetProfile()->GetPrefs()->SetList(
+        prefs::kTabCaptureAllowedByOrigins, base::ListValue());
+    WebRtcSameOriginPolicyBrowserTest::TearDownOnMainThread();
+  }
+
+  content::WebContents* OpenPageInNewTab(const std::string& host,
+                                         const std::string& path) {
+    chrome::AddTabAt(browser(), GURL(url::kAboutBlankURL), -1, true);
+    EXPECT_TRUE(ui_test_utils::NavigateToURL(
+        browser(), embedded_test_server()->GetURL(host, path)));
+    return browser()->GetTabStripModel()->GetActiveWebContents();
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(WebRtcSubframeCapturePolicyBrowserTest,
+                       SubframeCanCaptureTabThatIsCrossOriginWithMainFrame) {
+  content::WebContents* target_tab =
+      OpenPageInNewTab(kCapturedPageHost, kCapturedPageMain);
+  content::WebContents* capturing_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  UpdateWebContentsTitle(
+      target_tab, base::UTF8ToUTF16(std::string(kSameOriginRenamedTitle)));
+
+  ASSERT_TRUE(content::NavigateIframeToURL(
+      capturing_tab, "allowedFrame",
+      embedded_test_server()->GetURL(
+          kSubframeHost,
+          "/webrtc/webrtc_getdisplaymedia_embedded_document.html")));
+  content::RenderFrameHost* const subframe =
+      content::ChildFrameAt(capturing_tab->GetPrimaryMainFrame(), 0);
+  ASSERT_TRUE(subframe);
+  ASSERT_FALSE(subframe->GetLastCommittedOrigin().IsSameOriginWith(
+      capturing_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin()));
+
+  EXPECT_EQ(
+      content::EvalJs(subframe,
+                      "navigator.mediaDevices.getDisplayMedia({video: true})"
+                      "    .then(stream => {"
+                      "      window.stream = stream;"
+                      "      return 'capture-success';"
+                      "    })"
+                      "    .catch(error => error.toString());"),
+      "capture-success");
+  EXPECT_TRUE(
+      base::test::RunUntil([&]() { return target_tab->IsBeingCaptured(); }));
+  EXPECT_EQ(content::EvalJs(subframe,
+                            "window.stream.getVideoTracks()[0].readyState;"),
+            "live");
+}
+
+IN_PROC_BROWSER_TEST_F(WebRtcSubframeCapturePolicyBrowserTest,
+                       CaptureIndicatorEnforcesPolicyOfRequestOrigin) {
+  content::WebContents* target_tab =
+      OpenPageInNewTab(kCapturedPageHost, kCapturedPageMain);
+  content::WebContents* restricted_tab = OpenTestPageInNewTab(kMainHtmlPage);
+  content::WebContents* unrestricted_tab =
+      OpenPageInNewTab(kSubframeHost, kCapturedPageMain);
+  const url::Origin restricted_origin =
+      restricted_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  const url::Origin unrestricted_origin =
+      unrestricted_tab->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+
+  // A request from an unrestricted origin, embedded in a page whose main frame
+  // is restricted to same-origin capture, may capture a cross-origin tab.
+  TestTabCaptureStream unrestricted_request(restricted_tab, target_tab,
+                                            unrestricted_origin);
+  EXPECT_FALSE(unrestricted_request.StartAndCheckIfStopped());
+
+  // A request from an origin that is restricted to same-origin capture may not
+  // capture a cross-origin tab, even if it is embedded in a page whose main
+  // frame is unrestricted.
+  TestTabCaptureStream restricted_request(unrestricted_tab, target_tab,
+                                          restricted_origin);
+  EXPECT_TRUE(restricted_request.StartAndCheckIfStopped());
 }
 
 class GetDisplayMediaVideoTrackBrowserTest
@@ -2295,8 +2390,8 @@ IN_PROC_BROWSER_TEST_F(CapturedSurfaceControlTest,
   EXPECT_TRUE(result.has_value());
   const std::vector<int>& values = result.value();
   ASSERT_GE(values.size(), 2u);
-  for (size_t i = 0; i < values.size() - 1; ++i) {
-    EXPECT_GT(values[i + 1], values[i]);
+  for (auto [curr, next] : std::views::pairwise(values)) {
+    EXPECT_GT(next, curr);
   }
 }
 
@@ -2859,147 +2954,3 @@ IN_PROC_BROWSER_TEST_P(WebRtcScreenCaptureBrowserTestUserRejection,
       /*expect_success=*/false,
       /*expected_error=*/"NotAllowedError: Permission denied by user");
 }
-
-// RestrictOwnAudio is only supported on macOS and Windows.
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-class GetDisplayMediaRestrictOwnAudioTest
-    : public WebRtcTestBase,
-      public testing::WithParamInterface<std::tuple<bool, bool>> {
- public:
-  GetDisplayMediaRestrictOwnAudioTest() : test_config_(GetParam()) {}
-
-  void SetUpCommandLine(base::CommandLine* command_line) override {
-    command_line->AppendSwitch(switches::kAutoSelectScreenCaptureSource);
-    command_line->AppendSwitch(switches::kSystemAudioCaptureDefaultChecked);
-#if BUILDFLAG(IS_MAC)
-    command_line->AppendSwitch(switches::kUseFakeNativeScreenCapturePicker);
-#endif
-  }
-
-  void SetUpOnMainThread() override {
-    WebRtcTestBase::SetUpOnMainThread();
-    // Ensure that the bot has audio devices since we know that the test will
-    // fail without it. getDisplayMedia() hangs on bots without audio devices
-    // unless fake audio is used. A real audio track is required to verify that
-    // both the device ID and track label are correct; hence using a fake audio
-    // device will not work for this test.
-    if (!HasAudioOutputDevices() || !HasAudioInputDevices()) {
-      GTEST_SKIP() << "Missing audio devices: skipping test...";
-    }
-#if BUILDFLAG(IS_MAC)
-    // Automated screen capture without system-level TCC permissions uses the
-    // fake native picker, which is only enabled from macOS 26.4.
-    if (base::mac::MacOSVersion() < 26'04'00) {
-      GTEST_SKIP() << "Skipping test on macOS < 26.4...";
-    }
-#endif
-  }
-
-  void SetUpInProcessBrowserTestFixture() override {
-#if BUILDFLAG(IS_MAC)
-    feature_list_.InitWithFeatures(
-        {blink::features::kRestrictOwnAudio, media::kUseSCContentSharingPicker},
-        {});
-#elif BUILDFLAG(IS_WIN)
-    feature_list_.InitWithFeatures({blink::features::kRestrictOwnAudio}, {});
-#endif
-
-    WebRtcTestBase::SetUpInProcessBrowserTestFixture();
-
-    DetectErrorsInJavaScript();
-  }
-
-  // Synchronously checks if the system/bot has audio output devices.
-  bool HasAudioOutputDevices() {
-    bool has_devices = false;
-    base::RunLoop run_loop;
-    auto audio_system = content::CreateAudioSystemForAudioService();
-    audio_system->HasOutputDevices(base::BindOnce(
-        [](base::OnceClosure finished_callback, bool* result, bool received) {
-          *result = received;
-          std::move(finished_callback).Run();
-        },
-        run_loop.QuitClosure(), &has_devices));
-    run_loop.Run();
-    return has_devices;
-  }
-  // Synchronously checks if the system/bot has audio input devices.
-  bool HasAudioInputDevices() {
-    bool has_devices = false;
-    base::RunLoop run_loop;
-    auto audio_system = content::CreateAudioSystemForAudioService();
-    audio_system->HasInputDevices(base::BindOnce(
-        [](base::OnceClosure finished_callback, bool* result, bool received) {
-          *result = received;
-          std::move(finished_callback).Run();
-        },
-        run_loop.QuitClosure(), &has_devices));
-    run_loop.Run();
-    return has_devices;
-  }
-
-  std::string GetConstraintsSystemAudio(bool suppress_local_audio_playback,
-                                        bool restrict_own_audio) const {
-    return base::StringPrintf(
-        "{video: true, audio: {suppressLocalAudioPlayback: %s, "
-        "restrictOwnAudio: %s}, preferCurrentTab: false, systemAudio: "
-        "\"include\"}",
-        base::ToString(suppress_local_audio_playback),
-        base::ToString(restrict_own_audio));
-  }
-
-  const TestConfigForRestrictOwnAudio test_config_;
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    GetDisplayMediaRestrictOwnAudioTest,
-    Combine(
-        /*restrict_own_audio=*/Bool(),
-        /*suppress_local_audio_playback=*/Bool()),
-    [](const testing::TestParamInfo<
-        GetDisplayMediaRestrictOwnAudioTest::ParamType>& info) {
-      return base::JoinString(
-          {
-              std::get<0>(info.param) ? "RestrictOwnAudio"
-                                      : "NoRestrictOwnAudio",
-              std::get<1>(info.param) ? "SuppressLocalAudio"
-                                      : "NoSuppressLocalAudio",
-          },
-          "_");
-    });
-
-IN_PROC_BROWSER_TEST_P(GetDisplayMediaRestrictOwnAudioTest,
-                       ScreenCaptureWithRestrictOwnAudio) {
-  ASSERT_TRUE(embedded_test_server()->Start());
-  content::WebContents* tab = OpenTestPageInNewTab(kMainHtmlPage);
-  RunGetDisplayMedia(
-      tab,
-      GetConstraintsSystemAudio(test_config_.suppress_local_audio_playback,
-                                test_config_.restrict_own_audio),
-      /*expect_success=*/true);
-  EXPECT_EQ(content::EvalJs(tab->GetPrimaryMainFrame(), "hasAudioTrack();"),
-            "true");
-  EXPECT_EQ(
-      content::EvalJs(tab->GetPrimaryMainFrame(), "getAudioTrackLabel();"),
-      "System Audio");
-
-  if (test_config_.restrict_own_audio) {
-    EXPECT_EQ(
-        content::EvalJs(tab->GetPrimaryMainFrame(), "getAudioDeviceId();"),
-        "loopbackWithoutChrome");
-  } else if (test_config_.suppress_local_audio_playback) {
-    EXPECT_EQ(
-        content::EvalJs(tab->GetPrimaryMainFrame(), "getAudioDeviceId();"),
-        "loopbackWithMute");
-  } else {
-    EXPECT_EQ(
-        content::EvalJs(tab->GetPrimaryMainFrame(), "getAudioDeviceId();"),
-        "loopback");
-  }
-}
-
-#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)

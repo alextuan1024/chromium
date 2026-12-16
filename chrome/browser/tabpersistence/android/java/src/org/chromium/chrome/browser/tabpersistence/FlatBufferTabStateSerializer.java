@@ -23,6 +23,7 @@ import org.chromium.chrome.browser.tab.flatbuffer.TabGroupIdToken;
 import org.chromium.chrome.browser.tab.flatbuffer.TabLaunchTypeAtCreation;
 import org.chromium.chrome.browser.tab.flatbuffer.TabStateFlatBufferV1;
 import org.chromium.chrome.browser.tab.flatbuffer.UserAgentType;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.url.GURL;
 
 import java.lang.annotation.Retention;
@@ -108,8 +109,8 @@ public class FlatBufferTabStateSerializer implements TabStateSerializer {
         long tokenHigh = NO_TAB_GROUP_ID;
         long tokenLow = NO_TAB_GROUP_ID;
         if (state.tabGroupId != null) {
-            tokenHigh = state.tabGroupId.getHigh();
-            tokenLow = state.tabGroupId.getLow();
+            tokenHigh = state.tabGroupId.getToken().getHigh();
+            tokenLow = state.tabGroupId.getToken().getLow();
         }
         TabStateFlatBufferV1.addTabGroupId(
                 fbb, TabGroupIdToken.createTabGroupIdToken(fbb, tokenHigh, tokenLow));
@@ -141,11 +142,13 @@ public class FlatBufferTabStateSerializer implements TabStateSerializer {
             state.lastNavigationCommittedTimestampMillis =
                     tabStateFlatBuffer.lastNavigationCommittedTimestampMillis();
 
-            Token tabGroupId = null;
+            TabGroupId tabGroupId = null;
             var flatBufferTabGroupId = tabStateFlatBuffer.tabGroupId();
             if (flatBufferTabGroupId != null
                     && (flatBufferTabGroupId.high() != 0 || flatBufferTabGroupId.low() != 0)) {
-                tabGroupId = new Token(flatBufferTabGroupId.high(), flatBufferTabGroupId.low());
+                tabGroupId =
+                        TabGroupId.fromRawToken(
+                                new Token(flatBufferTabGroupId.high(), flatBufferTabGroupId.low()));
             }
             state.tabGroupId = tabGroupId;
             state.userAgent = getTabUserAgentTypeFromFlatBuffer(tabStateFlatBuffer.userAgent());
@@ -290,6 +293,8 @@ public class FlatBufferTabStateSerializer implements TabStateSerializer {
                 return TabLaunchType.FROM_SESSION_STARTUP_WITH_URLS_PREF;
             case TabLaunchTypeAtCreation.FROM_UNDO_CLOSURE:
                 return TabLaunchType.FROM_UNDO_CLOSURE;
+            case TabLaunchTypeAtCreation.FROM_AUTO_TOPLEVEL:
+                return TabLaunchType.FROM_AUTO_TOPLEVEL;
             case TabLaunchTypeAtCreation.SIZE:
                 return TabLaunchType.SIZE;
             case TabLaunchTypeAtCreation.UNKNOWN:
@@ -382,6 +387,8 @@ public class FlatBufferTabStateSerializer implements TabStateSerializer {
                 return TabLaunchTypeAtCreation.FROM_SESSION_STARTUP_WITH_URLS_PREF;
             case TabLaunchType.FROM_UNDO_CLOSURE:
                 return TabLaunchTypeAtCreation.FROM_UNDO_CLOSURE;
+            case TabLaunchType.FROM_AUTO_TOPLEVEL:
+                return TabLaunchTypeAtCreation.FROM_AUTO_TOPLEVEL;
             case TabLaunchType.SIZE:
                 return TabLaunchTypeAtCreation.SIZE;
             default:

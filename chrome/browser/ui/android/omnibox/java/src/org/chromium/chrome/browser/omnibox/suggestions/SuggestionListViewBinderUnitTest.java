@@ -13,6 +13,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -123,6 +124,38 @@ public class SuggestionListViewBinderUnitTest {
     }
 
     @Test
+    public void containerAlwaysVisible_containerPersistsAcrossWindowFocusChanges() {
+        mListModel.set(SuggestionListProperties.CONTAINER_ALWAYS_VISIBLE, true);
+        mListModel.set(SuggestionListProperties.OMNIBOX_SESSION_ACTIVE, true);
+
+        // Empty list: the container stays visible regardless of focus, the dropdown stays hidden.
+        mListModel.set(SuggestionListProperties.ACTIVITY_WINDOW_FOCUSED, true);
+        assertVisibility(View.VISIBLE, View.GONE);
+        mListModel.set(SuggestionListProperties.ACTIVITY_WINDOW_FOCUSED, false);
+        assertVisibility(View.VISIBLE, View.GONE);
+
+        // Populated list: only the dropdown follows window focus.
+        populateSuggestionModels();
+        assertVisibility(View.VISIBLE, View.GONE);
+        mListModel.set(SuggestionListProperties.ACTIVITY_WINDOW_FOCUSED, true);
+        assertVisibility(View.VISIBLE, View.VISIBLE);
+        mListModel.set(SuggestionListProperties.ACTIVITY_WINDOW_FOCUSED, false);
+        assertVisibility(View.VISIBLE, View.GONE);
+    }
+
+    @Test
+    public void containerAlwaysVisible_hiddenWhenOmniboxSessionEnds() {
+        populateSuggestionModels();
+        mListModel.set(SuggestionListProperties.CONTAINER_ALWAYS_VISIBLE, true);
+        mListModel.set(SuggestionListProperties.ACTIVITY_WINDOW_FOCUSED, true);
+        mListModel.set(SuggestionListProperties.OMNIBOX_SESSION_ACTIVE, true);
+        assertVisibility(View.VISIBLE, View.VISIBLE);
+
+        mListModel.set(SuggestionListProperties.OMNIBOX_SESSION_ACTIVE, false);
+        assertVisibility(View.GONE, View.GONE);
+    }
+
+    @Test
     public void suggestionsDropdownVisible_onTopResumedPosition() {
         assertEquals(0, mSuggestionModels.size());
         assertEquals(View.GONE, mContainer.getVisibility());
@@ -158,6 +191,10 @@ public class SuggestionListViewBinderUnitTest {
         mListModel.set(SuggestionListProperties.COLOR_SCHEME, BrandedColorScheme.APP_DEFAULT);
         mListModel.set(SuggestionListProperties.CONTAINER_ALWAYS_VISIBLE, false);
         assertEquals(0, ((ColorDrawable) mContainer.getBackground()).getAlpha());
+        // On large screens the dropdown owns the opaque background instead.
+        assertEquals(
+                ContextCompat.getColor(mActivity, R.color.omnibox_suggestion_dropdown_bg),
+                ((ColorDrawable) mDropdown.getBackground()).getColor());
     }
 
     @Test
@@ -170,6 +207,7 @@ public class SuggestionListViewBinderUnitTest {
         ColorDrawable background = (ColorDrawable) mContainer.getBackground();
         assertEquals(
                 mActivity.getColor(R.color.omnibox_dropdown_bg_incognito), background.getColor());
+        assertEquals(Color.TRANSPARENT, ((ColorDrawable) mDropdown.getBackground()).getColor());
     }
 
     @Test
@@ -183,6 +221,9 @@ public class SuggestionListViewBinderUnitTest {
         assertEquals(
                 ContextCompat.getColor(mActivity, R.color.omnibox_suggestion_dropdown_bg),
                 background.getColor());
+        // The container is sized to the viewport on phones, so the dropdown stays transparent to
+        // avoid painting the same color twice.
+        assertEquals(Color.TRANSPARENT, ((ColorDrawable) mDropdown.getBackground()).getColor());
     }
 
     @Test
@@ -200,6 +241,25 @@ public class SuggestionListViewBinderUnitTest {
                 mResourceProvider.getSuggestionBackgroundColor(
                         FuseboxLayoutMode.SUGGESTIONS_POPOVER, /* isDropdownContainer= */ true),
                 background.getColor());
+        assertEquals(Color.TRANSPARENT, ((ColorDrawable) mDropdown.getBackground()).getColor());
+    }
+
+    @Test
+    public void suggestionsContainerVisible_popoverLayoutMode_largeScreen() {
+        // Popover mode wins over the large-screen rule: the container (hosting the reparented
+        // LocationBar) owns the background and the dropdown stays transparent.
+        mListModel.set(SuggestionListProperties.IS_LARGE_SCREEN, true);
+        mListModel.set(
+                SuggestionListProperties.FUSEBOX_LAYOUT_MODE,
+                FuseboxLayoutMode.SUGGESTIONS_POPOVER);
+        mListModel.set(SuggestionListProperties.COLOR_SCHEME, BrandedColorScheme.APP_DEFAULT);
+        mListModel.set(SuggestionListProperties.CONTAINER_ALWAYS_VISIBLE, true);
+
+        assertEquals(
+                mResourceProvider.getSuggestionBackgroundColor(
+                        FuseboxLayoutMode.SUGGESTIONS_POPOVER, /* isDropdownContainer= */ true),
+                ((ColorDrawable) mContainer.getBackground()).getColor());
+        assertEquals(Color.TRANSPARENT, ((ColorDrawable) mDropdown.getBackground()).getColor());
     }
 
     @Test
@@ -257,5 +317,16 @@ public class SuggestionListViewBinderUnitTest {
         mListModel.set(SuggestionListProperties.APPLY_VERTICAL_PADDING, true);
         assertEquals(mResourceProvider.getDropdownTopPadding(), mDropdown.getPaddingTop());
         assertEquals(mResourceProvider.getDropdownBottomPadding(), mDropdown.getPaddingBottom());
+    }
+
+    private void populateSuggestionModels() {
+        List<ListItem> suggestionsList = new ArrayList<>();
+        suggestionsList.add(mDropdownItem);
+        mSuggestionModels.set(suggestionsList);
+    }
+
+    private void assertVisibility(int containerVisibility, int dropdownVisibility) {
+        assertEquals(containerVisibility, mContainer.getVisibility());
+        assertEquals(dropdownVisibility, mDropdown.getVisibility());
     }
 }

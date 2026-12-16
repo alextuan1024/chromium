@@ -6,6 +6,8 @@
 
 #import <Foundation/Foundation.h>
 
+#import <cmath>
+#import <cstdint>
 #import <memory>
 #import <optional>
 #import <string>
@@ -17,12 +19,11 @@
 #import "base/base64.h"
 #import "base/check.h"
 #import "base/check_op.h"
-#import "base/feature_list.h"
 #import "base/functional/bind.h"
 #import "base/logging.h"
 #import "base/memory/weak_ptr.h"
 #import "base/not_fatal_until.h"
-#import "base/strings/string_util.h"
+#import "base/numerics/safe_conversions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
 #import "base/task/bind_post_task.h"
@@ -37,9 +38,6 @@
 #import "components/autofill/ios/form_util/child_frame_registrar.h"
 #import "components/optimization_guide/core/page_content_proto_serializer.h"
 #import "components/optimization_guide/proto/features/common_quality_data.pb.h"
-#import "components/security_state/core/security_state.h"
-#import "components/security_state/ios/security_state_utils.h"
-#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/intelligence/proto_wrappers/annotated_page_content_extraction_utils.h"
 #import "ios/chrome/browser/intelligence/proto_wrappers/frame_grafter.h"
 #import "ios/chrome/browser/intelligence/proto_wrappers/page_context_extractor_java_script_feature.h"
@@ -49,9 +47,11 @@
 #import "ios/chrome/browser/snapshots/model/snapshot_tab_helper.h"
 #import "ios/public/provider/chrome/browser/intelligence/proto_wrappers/page_context_wrapper_api.h"
 #import "ios/web/find_in_page/find_in_page_java_script_feature.h"
-#import "ios/web/public/js_messaging/content_world.h"
 #import "ios/web/public/js_messaging/web_frame.h"
+#import "ios/web/public/js_messaging/web_frame_user_data.h"
 #import "ios/web/public/js_messaging/web_frames_manager.h"
+#import "ios/web/public/navigation/navigation_item.h"
+#import "ios/web/public/navigation/navigation_manager.h"
 #import "ios/web/public/ui/crw_web_view_proxy.h"
 #import "ios/web/public/ui/crw_web_view_scroll_view_proxy.h"
 #import "ios/web/public/web_state.h"
@@ -113,171 +113,49 @@ constexpr optimization_guide::proto::AnnotatedPageContentVersion
         AnnotatedPageContentVersion::ANNOTATED_PAGE_CONTENT_VERSION_1_0;
 // LINT.ThenChange(//components/optimization_guide/core/optimization_guide_proto_util.h:AnnotatedPageContentVersion)
 
-// The JavaScript to be executed on each WebState's WebFrames, which retrieves
-// the innerText of the document body, and recursively traverses through
-// same-origin nested iframes to retrieve their innerTexts as well,
-// constructing a tree structure. The innerText of a node also includes text
-// inside open Shadow DOM roots, which is otherwise excluded from
-// Element.innerText. iframes are marked as processed with a nonce to avoid
-// duplicate text from frames, but only for the current run. Early returns if
-// the PageContext should be detached, or the frame is not the top-most
-// same-origin frame.
-constexpr const char16_t* kInnerTextTreeJavaScript = uR"DELIM(
-(() => {
-    // Checks whether the PageContext should be detached.
-    const shouldDetachPageContext = () => {
-      // PageContext detachment logic injected below.
-      $1
-    };
-
-    // If the PageContext should be detached, early return.
-    if (shouldDetachPageContext()) {
-        return { shouldDetachPageContext: true };
-    }
-
-    // The script should only run if it has no same-origin parent. (The script
-    // should only start execution on top-most nodes of a given origin).
-    if (window.self !== window.top &&
-        location.ancestorOrigins?.[0] === location.origin) {
-        // Not the top-most same-origin frame, early exit.
-        return null;
-    }
-
-    // Direct references to `Element` members, used to read shadow roots and
-    // query descendants without going through instance properties that a
-    // hostile page could clobber (e.g. a form control named `querySelectorAll`
-    // or `shadowRoot`).
-    const shadowRootGetter =
-        Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')?.get;
-    const querySelectorAllMethod = Element.prototype.querySelectorAll;
-    const safeShadowRoot = (element) =>
-        element ? (shadowRootGetter ? shadowRootGetter.call(element) :
-                                      element.shadowRoot) :
-                  null;
-    const safeQuerySelectorAllAsArray = (element, selector) =>
-        Array.from(querySelectorAllMethod.call(element, selector));
-
-    // Keep this implementation in sync with `getInnerTextIncludingShadowDom()`
-    // in page_context_extractor.ts.
-    // Collects the innerText of a node, additionally piercing open Shadow DOM
-    // roots whose text is not reflected in Element.innerText. Nested shadow
-    // roots are handled through the recursion. Closed shadow roots are
-    // inaccessible from script and are skipped.
-    const getInnerTextIncludingShadowDom = (node) => {
-        if (!node) {
-            return '';
-        }
-        const texts = [];
-        const nodeText = (node.innerText || '').trim();
-        if (nodeText) {
-            texts.push(nodeText);
-        }
-        // The node itself and its light-DOM descendants may be shadow hosts.
-        // querySelectorAll does not cross shadow boundaries, so shadow hosts
-        // nested inside another shadow tree are reached via the recursion.
-        const hosts = safeQuerySelectorAllAsArray(node, '*');
-        if (safeShadowRoot(node)) {
-            hosts.unshift(node);
-        }
-        for (const host of hosts) {
-            const shadowRoot = safeShadowRoot(host);
-            if (!shadowRoot) {
-                continue;
-            }
-            // Iterate all child nodes (not just elements) so text authored
-            // directly under the shadow root is not dropped.
-            for (const shadowChild of shadowRoot.childNodes) {
-                let shadowText = '';
-                if (shadowChild.nodeType === Node.ELEMENT_NODE) {
-                    shadowText = getInnerTextIncludingShadowDom(shadowChild);
-                } else if (shadowChild.nodeType === Node.TEXT_NODE) {
-                    shadowText = (shadowChild.textContent || '').trim();
-                }
-                if (shadowText) {
-                    texts.push(shadowText);
-                }
-            }
-        }
-        // `innerText` above collects all light-DOM text at once. Shadow-DOM
-        // chunks are therefore appended after it rather than inserted at their
-        // visual positions.
-        return texts.join('\n');
-    };
-
-    // Recursively constructs the innerText tree for the passed node and its
-    // children same-origin iframes.
-    const constructSameOriginInnerTextTree = (node, frameURL, frameTitle, nonceAttributeValue) => {
-        // Early return if the node is null or already processed.
-        if (!node || node.getAttribute('data-__gCrWeb-innerText-processed') === nonceAttributeValue) {
-            return null;
-        }
-
-        // Mark node as processed.
-        node.setAttribute('data-__gCrWeb-innerText-processed', nonceAttributeValue);
-
-        // Get all nested iframes within the current node.
-        const nestedIframes = node.getElementsByTagName('iframe');
-        const childNodeInnerTexts = [...nestedIframes].map(iframe => {
-            if (!iframe) {
-                return null;
-            }
-
-            // Try to access the iframe's body, failure is possible (cross-origin iframes).
-            let iframeBody;
-            let iframeTitle;
-            try {
-                const contentDoc = iframe.contentDocument;
-                iframeBody = contentDoc ? contentDoc.body : null;
-                iframeTitle = contentDoc ? contentDoc.title : '';
-            } catch (error) {
-                return null;
-            }
-
-            // Recursively construct the innerText tree for the iframe's body.
-            return iframeBody ? constructSameOriginInnerTextTree(iframeBody,
-                iframe.src, iframeTitle, nonceAttributeValue) : null;
-        });
-
-        const result = {
-            currentNodeInnerText: getInnerTextIncludingShadowDom(node),
-            children: childNodeInnerTexts.filter(item => item !== null),
-            sourceUrl: frameURL,
-            title: frameTitle,
-        };
-
-        // Anchor tag retrieval logic injected below.
-        $2
-
-        return result;
-    };
-
-    return constructSameOriginInnerTextTree(document.body, window.location.href, document.title, "$3");
-})();
-  )DELIM";
-
-// The JavaScript to be executed in each WebFrame which gets all of a frame's
-// anchor tags and adds them to an array with their corresponding URL and
-// textContent (which includes all text, including text that is not visually
-// rendered). Injected into the main script.
-constexpr const char16_t* kAnchorTagsJavaScript = uR"DELIM(
-// Add all the frame's anchor tags to a links array with their HREF/URL and
-// textContent.
-const linksArray = [];
-const anchorElements = node.querySelectorAll('a[href]');
-anchorElements.forEach((anchor) => {
-    linksArray.push({
-        href: (anchor instanceof SVGAElement) ? anchor.href.baseVal : anchor.href,
-        linkText: anchor.textContent
-    });
-});
-
-result.links = linksArray;
-  )DELIM";
-
 // We match Blue*'s PDF size limit of 64 MB.
 // TODO(crbug.com/485311221): make this configurable per-provider, e.g.
 // via Gemini's configurable params, instead of hardcoding it here.
 const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
+
+// Holds the main frame `DocumentIdentifier` token for the life of the
+// document, like `DocumentIdentifierUserData` on desktop, since the actor
+// server keys element IDs on it across turns. Unlike desktop, a back/forward
+// cache restore gets a new token. The server keeps IDs only for the latest
+// document, so this does not change its behavior today.
+class MainFrameDocumentIdentifier
+    : public web::WebFrameUserData<MainFrameDocumentIdentifier> {
+ public:
+  MainFrameDocumentIdentifier(const MainFrameDocumentIdentifier&) = delete;
+  MainFrameDocumentIdentifier& operator=(const MainFrameDocumentIdentifier&) =
+      delete;
+  ~MainFrameDocumentIdentifier() override = default;
+
+  // Returns the token of the document in `web_frame`. Creates it on first use.
+  static autofill::RemoteFrameToken GetOrCreateToken(web::WebFrame& web_frame) {
+    CreateForWebFrame(&web_frame);
+    return FromWebFrame(&web_frame)->token_;
+  }
+
+ private:
+  friend class web::WebFrameUserData<MainFrameDocumentIdentifier>;
+
+  explicit MainFrameDocumentIdentifier(web::WebFrame* web_frame) {}
+
+  const autofill::RemoteFrameToken token_ =
+      autofill::RemoteFrameToken(base::UnguessableToken::Create());
+};
+
+// Returns the unique ID of the last committed `NavigationItem` of
+// `web_state`, or 0 if there is none. Uses the const overload of
+// `GetNavigationManager()`, which does not force realization.
+int LastCommittedNavigationItemID(const web::WebState& web_state) {
+  const web::NavigationManager* navigation_manager =
+      web_state.GetNavigationManager();
+  const web::NavigationItem* item =
+      navigation_manager ? navigation_manager->GetLastCommittedItem() : nullptr;
+  return item ? item->GetUniqueID() : 0;
+}
 
 }  // namespace
 
@@ -303,6 +181,10 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 
   // Whether the PageContext should be detached. Likely a protected page.
   BOOL _forceDetachPageContext;
+
+  // Whether `PageContextTask::kAnnotatedPageContent` or `kInnerText` metrics
+  // timers have been started.
+  BOOL _APCOrInnerTextTasksStarted;
 
   // Whether the PageContext is not extractable.
   BOOL _notExtractable;
@@ -334,6 +216,12 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   // The SchemefulSite of the main frame, captured synchronously at the start
   // of extraction to prevent TOCTOU race conditions.
   net::SchemefulSite _mainFrameSite;
+
+  // Unique ID of the last committed `NavigationItem` when this wrapper was
+  // constructed (i.e. when the `PageContext` url/title were latched). A
+  // different ID when extraction starts or completes means that another
+  // history entry committed, so the content might not match the url/title.
+  int _constructionNavigationItemID;
 
   // Graft frames across origins.
   FrameGrafter _grafter;
@@ -367,6 +255,7 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
     _webState = webState->GetWeakPtr();
     _config = config;
     _mainFrameSite = net::SchemefulSite(webState->GetLastCommittedURL());
+    _constructionNavigationItemID = LastCommittedNavigationItemID(*webState);
     _completionCallback = std::move(completionCallback);
 
     // Create the PageContext proto/object.
@@ -503,12 +392,56 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 // Returns the WebFramesManager to use for executing Page Context script on
 // frames.
 - (web::WebFramesManager*)webFramesManager {
-  web::ContentWorld world =
-      base::FeatureList::IsEnabled(kPageContextExtractorRefactored)
-          ? PageContextExtractorJavaScriptFeature::GetInstance()
-                ->GetSupportedContentWorld()
-          : web::ContentWorld::kPageContentWorld;
-  return _webState->GetWebFramesManager(world);
+  if (!_webState) {
+    return nullptr;
+  }
+  return _webState->GetWebFramesManager(
+      PageContextExtractorJavaScriptFeature::GetInstance()
+          ->GetSupportedContentWorld());
+}
+
+// Returns YES if the WebState's committed URL, visible URL, or any of its
+// WebFrames' URLs is protected.
+- (BOOL)hasProtectedURL {
+  if (!_webState) {
+    return NO;
+  }
+  if (ios::provider::IsProtectedUrl(_webState->GetLastCommittedURL()) ||
+      ios::provider::IsProtectedUrl(_webState->GetVisibleURL())) {
+    return YES;
+  }
+  web::WebFramesManager* manager = [self webFramesManager];
+  if (!manager) {
+    return NO;
+  }
+  for (web::WebFrame* webFrame : manager->GetAllWebFrames()) {
+    if (webFrame && ios::provider::IsProtectedUrl(webFrame->GetUrl())) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+// Marks the page context as force-detached and records `kProtected` metrics
+// for started APC/InnerText tasks once.
+- (void)markForceDetachPageContext {
+  if (_forceDetachPageContext) {
+    return;
+  }
+  _forceDetachPageContext = YES;
+
+  if (_APCOrInnerTextTasksStarted) {
+    if (_shouldGetAnnotatedPageContent) {
+      [_pageContextMetrics
+          executionFinishedForTask:PageContextTask::kAnnotatedPageContent
+              withCompletionStatus:PageContextCompletionStatus::kProtected];
+    }
+    if (_shouldGetInnerText) {
+      [_pageContextMetrics
+          executionFinishedForTask:PageContextTask::kInnerText
+              withCompletionStatus:PageContextCompletionStatus::kProtected];
+    }
+  }
 }
 
 // Populates the fields of the PageContext proto which necessitate async
@@ -518,22 +451,28 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   _pageContextMetrics = [[PageContextWrapperMetrics alloc]
       initWithAPCConfigVariant:_config->GetApcConfigVariant()];
 
-  if (!_webState || _asyncTasksToComplete == 0) {
+  if (!_webState || [self hasNavigatedSinceConstruction]) {
     [self asyncWorkCompletedForPageContext];
     return;
   }
 
-  if (!CanExtractPageContextForWebState(_webState.get(),
+  if (_asyncTasksToComplete > 0 &&
+      !CanExtractPageContextForWebState(_webState.get(),
                                         _shouldGetFullPagePDF)) {
     _notExtractable = YES;
     [self asyncWorkCompletedForPageContext];
     return;
   }
 
-  if (_config->block_unsafe_pages() && _webState->GetNavigationManager() &&
-      security_state::GetSecurityLevelForWebState(_webState.get()) ==
-          security_state::SecurityLevel::DANGEROUS) {
+  if (_config->block_unsafe_pages() &&
+      IsWebStateSecurityLevelDangerous(_webState.get())) {
     _unsafePageBlocked = YES;
+    [self asyncWorkCompletedForPageContext];
+    return;
+  }
+
+  if ([self hasProtectedURL]) {
+    [self markForceDetachPageContext];
     [self asyncWorkCompletedForPageContext];
     return;
   }
@@ -545,13 +484,18 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
                         [weakSelf onTimeout];
                       }));
 
+  const BOOL needsStandaloneDetachCheck =
+      !_shouldGetAnnotatedPageContent && !_shouldGetInnerText;
+  const NSInteger totalAsyncTasks =
+      _asyncTasksToComplete + (needsStandaloneDetachCheck ? 1 : 0);
+
   // Use a `BarrierClosure` to ensure all async tasks are completed before
   // executing the overall completion callback. The BarrierClosure will wait
-  // until the `pageContextBarrier` callback is itself run
-  // `_asyncTasksToComplete` times, then post the completion handler to
-  // execute on the next loop of the current sequence.
+  // until the `pageContextBarrier` callback is itself run `totalAsyncTasks`
+  // times, then post the completion handler to execute on the next loop of the
+  // current sequence.
   base::RepeatingClosure pageContextBarrier = base::BarrierClosure(
-      _asyncTasksToComplete,
+      totalAsyncTasks,
       base::BindPostTask(base::SequencedTaskRunner::GetCurrentDefault(),
                          base::BindOnce(^{
                            [weakSelf asyncWorkCompletedForPageContext];
@@ -571,6 +515,8 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 
   if (_shouldGetAnnotatedPageContent || _shouldGetInnerText) {
     [self processAnnotatedPageContentWithBarrier:pageContextBarrier];
+  } else {
+    [self processDetachCheckWithBarrier:pageContextBarrier];
   }
 
   // Create full page PDF representation of the WebState, if enabled.
@@ -669,11 +615,7 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
                      const url::Origin& securityOrigin,
                      std::optional<autofill::LocalFrameToken> frameId,
                      std::optional<base::Value> value) {
-    // TODO(crbug.com/454261374): Remove `withError` from args once we
-    // cleanup the old code. Can't provide an error object since the
-    // javascript feature doesn't support that.
     [weakWrapper aggregateJavaScriptValue:value ? &value.value() : nullptr
-                                withError:nil
                               isMainFrame:isMainFrame
                            securityOrigin:securityOrigin
                           localFrameToken:frameId];
@@ -703,6 +645,51 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
                      DeserializeFrameIdAsLocalFrameToken(frame->GetFrameId())));
 }
 
+// Runs the JS detach check on `frame` and marks force-detach if it returns
+// true. Always invokes `barrier`.
+- (void)checkShouldDetachForFrame:(web::WebFrame*)frame
+                          barrier:(base::RepeatingClosure)barrier {
+  PageContextExtractorJavaScriptFeature* extractorFeature =
+      PageContextExtractorJavaScriptFeature::GetInstance();
+  __weak PageContextWrapper* weakSelf = self;
+  base::TimeDelta jsTimeout = _timeoutTimer.GetCurrentDelay() * 2;
+
+  extractorFeature->CheckShouldDetach(
+      frame, jsTimeout, base::BindOnce(^(std::optional<bool> shouldDetach) {
+                          if (shouldDetach.value_or(false)) {
+                            [weakSelf markForceDetachPageContext];
+                          }
+                        }).Then(std::move(barrier)));
+}
+
+// Evaluates detach signals across all WebFrames when APC/InnerText extraction
+// is not enabled. Always invokes `barrier`.
+- (void)processDetachCheckWithBarrier:(base::RepeatingClosure)barrier {
+  web::WebFramesManager* manager = [self webFramesManager];
+  if (!manager) {
+    barrier.Run();
+    return;
+  }
+
+  std::set<web::WebFrame*> webFrames = manager->GetAllWebFrames();
+  if (webFrames.empty()) {
+    barrier.Run();
+    return;
+  }
+
+  base::RepeatingClosure detachBarrier =
+      base::BarrierClosure(webFrames.size(), barrier);
+
+  for (web::WebFrame* webFrame : webFrames) {
+    if (!webFrame) {
+      detachBarrier.Run();
+      continue;
+    }
+
+    [self checkShouldDetachForFrame:webFrame barrier:detachBarrier];
+  }
+}
+
 // Get the WebState's AnnotatedPageContent filled with innerTexts. The
 // barrier's callback will be executed for all codepaths in this method.
 - (void)processAnnotatedPageContentWithBarrier:(base::RepeatingClosure)barrier {
@@ -714,10 +701,15 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   if (_shouldGetInnerText) {
     [_pageContextMetrics executionStartedForTask:PageContextTask::kInnerText];
   }
+  _APCOrInnerTextTasksStarted = YES;
 
   web::WebFramesManager* manager = [self webFramesManager];
-  std::set<web::WebFrame*> webFrames = manager->GetAllWebFrames();
-  web::WebFrame* mainFrame = manager->GetMainWebFrame();
+  std::set<web::WebFrame*> webFrames;
+  web::WebFrame* mainFrame = nullptr;
+  if (manager) {
+    webFrames = manager->GetAllWebFrames();
+    mainFrame = manager->GetMainWebFrame();
+  }
 
   if (webFrames.empty() || !mainFrame) {
     if (_shouldGetAnnotatedPageContent) {
@@ -770,128 +762,43 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 
   std::string nonce = base::Token::CreateRandom().ToString();
 
-  if (_config->use_refactored_extractor()) {
-    // Use the new way for extracting context.
+  // Autofill information is only needed when extracting detailed annotated
+  // page content. It is not needed when extracting inner text.
+  // TODO(crbug.com/493904351): Add kill switch by using autofill config bit.
+  if (_shouldGetAnnotatedPageContent) {
+    optimization_guide::proto::AutofillInformation* autofillInformation =
+        _rootAPCNode->mutable_profile_information()
+            ->mutable_autofill_information();
+    PopulateAutofillInformation(_webState.get(), autofillInformation);
+  }
 
-    // Autofill information is only needed when extracting detailed annotated
-    // page content. It is not needed when extracting inner text.
-    // TODO(crbug.com/493904351): Add kill switch by using autofill config bit.
-    if (_shouldGetAnnotatedPageContent) {
-      optimization_guide::proto::AutofillInformation* autofillInformation =
-          _rootAPCNode->mutable_profile_information()
-              ->mutable_autofill_information();
-      PopulateAutofillInformation(_webState.get(), autofillInformation);
-    }
+  [self extractPageContextForFrame:mainFrame
+                       isMainFrame:YES
+                             nonce:nonce
+       annotatedPageContentBarrier:annotatedPageContentBarrier];
 
-    if (ios::provider::IsProtectedUrl(mainFrame->GetUrl())) {
-      _forceDetachPageContext = YES;
+  // Execute the JavaScript on each other WebFrame and pass in the callback
+  // (which executes the barrier when run).
+  for (web::WebFrame* webFrame : webFrames) {
+    // Skip if it's the main frame since it was already processed above.
+    if (!webFrame || webFrame->IsMainFrame()) {
       annotatedPageContentBarrier.Run();
-    } else {
-      [self extractPageContextForFrame:mainFrame
-                           isMainFrame:YES
-                                 nonce:nonce
-           annotatedPageContentBarrier:annotatedPageContentBarrier];
+      continue;
     }
 
-    // Execute the JavaScript on each other WebFrame and pass in the callback
-    // (which executes the barrier when run).
-    for (web::WebFrame* webFrame : webFrames) {
-      if (ios::provider::IsProtectedUrl(webFrame->GetUrl())) {
-        _forceDetachPageContext = YES;
-      }
-
-      // Skip if it's the main frame since it was already processed above, or
-      // if Page Context should already be force detached.
-      if (!webFrame || webFrame->IsMainFrame() || _forceDetachPageContext) {
-        annotatedPageContentBarrier.Run();
+    if (_config->include_same_site_only()) {
+      net::SchemefulSite childSite(webFrame->GetSecurityOrigin());
+      if (_mainFrameSite != childSite) {
+        [self checkShouldDetachForFrame:webFrame
+                                barrier:annotatedPageContentBarrier];
         continue;
       }
-
-      if (_config->include_same_site_only()) {
-        net::SchemefulSite childSite(webFrame->GetSecurityOrigin());
-        if (_mainFrameSite != childSite) {
-          annotatedPageContentBarrier.Run();
-          continue;
-        }
-      }
-
-      [self extractPageContextForFrame:webFrame
-                           isMainFrame:NO
-                                 nonce:nonce
-           annotatedPageContentBarrier:annotatedPageContentBarrier];
-    }
-  } else {
-    // Use the legacy way for extracting context.
-
-    // Callback to aggregate values from the JS execution.
-    auto callback = [](PageContextWrapper* weakWrapper,
-                       base::RepeatingClosure barrier, BOOL isMainFrame,
-                       const url::Origin& securityOrigin,
-                       std::optional<autofill::LocalFrameToken> frameId,
-                       const base::Value* value, NSError* error) {
-      [weakWrapper aggregateJavaScriptValue:value
-                                  withError:error
-                                isMainFrame:isMainFrame
-                             securityOrigin:securityOrigin
-                            localFrameToken:frameId];
-      barrier.Run();
-    };
-
-    // Construct the JavaScript script to be executed on each Web Frame with a
-    // random token as nonce to differentiate between runs/executions.
-    std::u16string script = base::ReplaceStringPlaceholders(
-        kInnerTextTreeJavaScript,
-        base::span<const std::u16string>(
-            {ios::provider::GetPageContextShouldDetachScript(),
-             kAnchorTagsJavaScript, base::UTF8ToUTF16(nonce)}),
-        nullptr);
-
-    // TODO(crbug.com/452568673): Refactor the force detach logic.
-
-    // If the page is not protected, execute the JavaScript on the main
-    // WebFrame first and pass in the callback (which executes the barrier
-    // when run).
-    if (ios::provider::IsProtectedUrl(mainFrame->GetUrl())) {
-      _forceDetachPageContext = YES;
-      annotatedPageContentBarrier.Run();
-    } else {
-      mainFrame->ExecuteJavaScript(
-          script,
-          base::BindOnce(
-              callback, weakSelf, annotatedPageContentBarrier,
-              /*isMainFrame=*/YES, mainFrame->GetSecurityOrigin(),
-              DeserializeFrameIdAsLocalFrameToken(mainFrame->GetFrameId())));
     }
 
-    // Execute the JavaScript on each other WebFrame and pass in the callback
-    // (which executes the barrier when run).
-    for (web::WebFrame* webFrame : webFrames) {
-      if (ios::provider::IsProtectedUrl(webFrame->GetUrl())) {
-        _forceDetachPageContext = YES;
-      }
-
-      // Skip if it's the main frame since it was already processed above, or
-      // if Page Context should already be force detached.
-      if (!webFrame || webFrame->IsMainFrame() || _forceDetachPageContext) {
-        annotatedPageContentBarrier.Run();
-        continue;
-      }
-
-      if (_config->include_same_site_only()) {
-        net::SchemefulSite childSite(webFrame->GetSecurityOrigin());
-        if (_mainFrameSite != childSite) {
-          annotatedPageContentBarrier.Run();
-          continue;
-        }
-      }
-
-      webFrame->ExecuteJavaScript(
-          script,
-          base::BindOnce(
-              callback, weakSelf, annotatedPageContentBarrier,
-              /*isMainFrame=*/NO, webFrame->GetSecurityOrigin(),
-              DeserializeFrameIdAsLocalFrameToken(webFrame->GetFrameId())));
-    }
+    [self extractPageContextForFrame:webFrame
+                         isMainFrame:NO
+                               nonce:nonce
+         annotatedPageContentBarrier:annotatedPageContentBarrier];
   }
 }
 
@@ -906,12 +813,33 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 
   [self stopTextHighlighting];
 
+  // Re-check the security level because the page may have become dangerous
+  // while its context was being extracted.
+  if (_webState && _config->block_unsafe_pages() &&
+      IsWebStateSecurityLevelDangerous(_webState.get())) {
+    _unsafePageBlocked = YES;
+  }
+
+  // Re-check protected URLs in case a frame navigated to a protected URL while
+  // extraction was in flight, unless the request is already failing for another
+  // reason.
+  if (_webState && !_forceDetachPageContext && !_notExtractable &&
+      !_unsafePageBlocked && ![self hasNavigatedSinceConstruction] &&
+      [self hasProtectedURL]) {
+    [self markForceDetachPageContext];
+  }
+
   PageContextWrapperCallbackResponse response;
   PageContextCompletionStatus completionStatus;
 
   // Construct the response and completion status, either with the expected
   // value or an error.
   if (!_webState) {
+    response = base::unexpected(PageContextWrapperError::kGenericError);
+    completionStatus = PageContextCompletionStatus::kFailure;
+  } else if ([self hasNavigatedSinceConstruction]) {
+    // The asynchronously captured content (innerText/APC/screenshot) may come
+    // from a different document than the url/title latched at construction.
     response = base::unexpected(PageContextWrapperError::kGenericError);
     completionStatus = PageContextCompletionStatus::kFailure;
   } else if (_notExtractable) {
@@ -946,24 +874,28 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
                           _pageContext->mutable_annotated_page_content());
     }
 
-    if (_config->graft_cross_origin_frame_content() && registrar) {
+    const bool shouldGraft =
+        _config->graft_cross_origin_frame_content() && registrar;
+    if (shouldGraft) {
       ResolveCrossSiteFrameContent(
           _grafter, registrar, _config->include_same_site_only(),
           _pageContext->mutable_annotated_page_content(),
           [self webFramesManager]);
     }
-    if (_rawScreenshotImage) {
-      [self applyRedactionsAndEncodeScreenshot:_rawScreenshotImage];
-    }
-    // TODO(crbug.com/573337154): Translate the tree before screenshot redaction
-    // and screenshot info so `FrameGrafter` can reuse the translated geometry
-    // once password screenshot redaction is fully launched. `FrameGrafter`
-    // currently offsets redaction boxes by the iframe's `visible_bounding_box`
-    // rather than its `outer_bounding_box`, so this will also fix redaction
-    // offsets for partially scrolled iframes.
+    // `FrameGrafter` reads the translated geometry for `iframe_info` and
+    // screenshot redaction boxes, so translate exactly once, after grafting.
     if (_pageContext->has_annotated_page_content()) {
       TranslateIframeNodeGeometries(
           _pageContext->mutable_annotated_page_content());
+    }
+    // Always runs after `ResolveCrossSiteFrameContent()`: it releases the
+    // grafter's raw pointers into `_pageContext` before `_pageContext` moves.
+    if (shouldGraft) {
+      _grafter.PopulateScreenshotInfo(
+          _pageContext->mutable_annotated_page_content());
+    }
+    if (_rawScreenshotImage) {
+      [self applyRedactionsAndEncodeScreenshot:_rawScreenshotImage];
     }
     if (_shouldGetSnapshot && !_pageContext->has_tab_screenshot()) {
       response = base::unexpected(PageContextWrapperError::kScreenshotError);
@@ -1105,6 +1037,8 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   }
 }
 
+// Applies form-control redactions to `image`, updates `screenshot_info`, and
+// encodes the PNG into `_pageContext`. Assumes `image` is non-nil.
 - (void)applyRedactionsAndEncodeScreenshot:(UIImage*)image {
   if (_pageContext && _pageContext->has_annotated_page_content()) {
     _grafter.CollectFormControlRedactionBoxesFromTree(
@@ -1115,33 +1049,45 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   // coordinates by zoomScale so that they align 1:1 with the pixels in the
   // screenshot bitmap captured from WKWebView.
   CGFloat zoomScale = 1.0;
-  if (_webState && _webState->GetWebViewProxy() &&
-      _webState->GetWebViewProxy().scrollViewProxy) {
-    zoomScale = _webState->GetWebViewProxy().scrollViewProxy.zoomScale;
+  CRWWebViewScrollViewProxy* scrollViewProxy =
+      _webState ? _webState->GetWebViewProxy().scrollViewProxy : nil;
+  if (scrollViewProxy) {
+    const CGFloat proxyZoomScale = scrollViewProxy.zoomScale;
+    const BOOL isValidZoomScale =
+        std::isfinite(proxyZoomScale) && proxyZoomScale > 0;
+    if (isValidZoomScale) {
+      zoomScale = proxyZoomScale;
+    }
   }
 
-  if (_pageContext && _pageContext->has_annotated_page_content() &&
-      _pageContext->annotated_page_content()
-          .gemini_in_chrome_page_metadata()
-          .has_screenshot_info()) {
-    auto* screenshot_info = _pageContext->mutable_annotated_page_content()
-                                ->mutable_gemini_in_chrome_page_metadata()
-                                ->mutable_screenshot_info();
+  const BOOL hasScreenshotInfo = _pageContext &&
+                                 _pageContext->has_annotated_page_content() &&
+                                 _pageContext->annotated_page_content()
+                                     .gemini_in_chrome_page_metadata()
+                                     .has_screenshot_info();
+  if (hasScreenshotInfo) {
+    optimization_guide::proto::ScreenshotInfo* screenshotInfo =
+        _pageContext->mutable_annotated_page_content()
+            ->mutable_gemini_in_chrome_page_metadata()
+            ->mutable_screenshot_info();
     // Centralize screenshot_size to match the captured screenshot image size.
-    screenshot_info->mutable_screenshot_size()->set_width(
-        static_cast<int32_t>(image.size.width));
-    screenshot_info->mutable_screenshot_size()->set_height(
-        static_cast<int32_t>(image.size.height));
+    screenshotInfo->mutable_screenshot_size()->set_width(
+        base::saturated_cast<int32_t>(image.size.width));
+    screenshotInfo->mutable_screenshot_size()->set_height(
+        base::saturated_cast<int32_t>(image.size.height));
 
     // Scale iframe bounding boxes by zoomScale to align with the screenshot
     // image.
-    if (zoomScale != 1.0 && zoomScale > 0) {
-      for (auto& info : *screenshot_info->mutable_iframe_info()) {
-        auto* box = info.mutable_bounding_box();
-        box->set_x(static_cast<int32_t>(box->x() * zoomScale));
-        box->set_y(static_cast<int32_t>(box->y() * zoomScale));
-        box->set_width(static_cast<int32_t>(box->width() * zoomScale));
-        box->set_height(static_cast<int32_t>(box->height() * zoomScale));
+    if (zoomScale != 1.0) {
+      for (optimization_guide::proto::IframeInfo& info :
+           *screenshotInfo->mutable_iframe_info()) {
+        optimization_guide::proto::BoundingRect* box =
+            info.mutable_bounding_box();
+        box->set_x(base::saturated_cast<int32_t>(box->x() * zoomScale));
+        box->set_y(base::saturated_cast<int32_t>(box->y() * zoomScale));
+        box->set_width(base::saturated_cast<int32_t>(box->width() * zoomScale));
+        box->set_height(
+            base::saturated_cast<int32_t>(box->height() * zoomScale));
       }
     }
   }
@@ -1216,6 +1162,9 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 // If it exists, convert the PDF data to base64 encoded string and set it in
 // the PageContext proto.
 - (void)setEncodedPDFData:(std::string)base64PDFData {
+  if (_forceDetachPageContext) {
+    return;
+  }
   _pageContext->set_pdf_data(std::move(base64PDFData));
 
   [_pageContextMetrics
@@ -1227,6 +1176,11 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 // the PageContext proto.
 - (void)encodeAndSetFullPagePDF:(NSData*)PDFData
                         barrier:(base::RepeatingClosure)barrier {
+  if (_forceDetachPageContext) {
+    barrier.Run();
+    return;
+  }
+
   if (!PDFData || PDFData.length > kMaxPDFByteLimit) {
     [_pageContextMetrics
         executionFinishedForTask:PageContextTask::kPDF
@@ -1264,6 +1218,10 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   }
 }
 
+// If a corresponding Blink APC change needs to be done as a follow-up, please
+// add a TODO and/or file a bug to track the work.
+// LINT.IfChange(ConvertAIPageContentToProto)
+
 // Helper to populate the Rich Extraction content for both the main frame and
 // iframes.
 - (void)populateForRichExtractionWithValue:(const base::DictValue&)value
@@ -1295,15 +1253,27 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
     destinationFrameData = _rootAPCNode->mutable_main_frame_data();
 
     // Populate DocumentIdentifier for the Main Frame. It is not provided from
-    // the renderer so we need to do it here.
-    autofill::RemoteFrameToken token = static_cast<autofill::RemoteFrameToken>(
-        base::UnguessableToken::Create());
+    // the renderer. Reuse the token of the frame's document so that it stays
+    // the same across extractions. Look the frame up by `localFrameToken`, so
+    // a result that arrives after a navigation gets a one-off token instead of
+    // the new document's token.
+    web::WebFrame* mainFrame = _webState && localFrameToken
+                                   ? [self webFramesManager]->GetFrameWithId(
+                                         localFrameToken->ToString())
+                                   : nullptr;
+    CHECK(!mainFrame || mainFrame->IsMainFrame());
+    autofill::RemoteFrameToken token =
+        mainFrame
+            ? MainFrameDocumentIdentifier::GetOrCreateToken(*mainFrame)
+            : autofill::RemoteFrameToken(base::UnguessableToken::Create());
     destinationFrameData->mutable_document_identifier()->set_serialized_token(
         token.ToString());
 
     // Register the Main Frame token to allow lookups (e.g. for actions).
+    // Skip stale results whose `mainFrame` is already gone so they do not
+    // leak an entry in the registrar.
     autofill::ChildFrameRegistrar* registrar = [self frameRegistrar];
-    if (registrar && localFrameToken) {
+    if (registrar && mainFrame) {
       registrar->RegisterMapping(token, *localFrameToken);
     }
 
@@ -1393,6 +1363,7 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
     }
   }
 }
+// LINT.ThenChange(//components/optimization_guide/content/browser/page_content_proto_util.cc:ConvertAIPageContentToProto)
 
 // Helper to populate the main frame's content for light extraction.
 - (void)populateMainFrameForLightExtractionWithValue:
@@ -1461,17 +1432,11 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 // If it exists, parse the returned JavaScript value from the WebFrame,
 // construct its ContentNode subtree and insert it into the APC tree.
 - (void)aggregateJavaScriptValue:(const base::Value*)value
-                       withError:(NSError*)error
                      isMainFrame:(BOOL)isMainFrame
                   securityOrigin:(const url::Origin&)securityOrigin
                  localFrameToken:
                      (std::optional<autofill::LocalFrameToken>)localFrameToken {
-  if (error || !value || !value->is_dict() || !_webState) {
-    if (error) {
-      // TODO(crbug.com/401282824): Log the failure rate of aggregation.
-      DLOG(WARNING) << "Failed to fetch frame's innerText tree."
-                    << base::SysNSStringToUTF8([error localizedDescription]);
-    }
+  if (!value || !value->is_dict() || !_webState) {
     return;
   }
 
@@ -1482,25 +1447,10 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   const base::DictValue& valueAsDict = value->GetDict();
 
   // Check if PageContext should be force detached.
-  // TODO(crbug.com/471244309): Force detaching PageContext shouldn't depend on
-  // fetching innerText/APC, it should always be enabled.
   std::optional<bool> shouldDetachPageContext =
       valueAsDict.FindBool(kShouldDetachPageContext);
   if (shouldDetachPageContext.has_value() && shouldDetachPageContext.value()) {
-    _forceDetachPageContext = YES;
-
-    if (_shouldGetAnnotatedPageContent) {
-      [_pageContextMetrics
-          executionFinishedForTask:PageContextTask::kAnnotatedPageContent
-              withCompletionStatus:PageContextCompletionStatus::kProtected];
-    }
-
-    if (_shouldGetInnerText) {
-      [_pageContextMetrics
-          executionFinishedForTask:PageContextTask::kInnerText
-              withCompletionStatus:PageContextCompletionStatus::kProtected];
-    }
-
+    [self markForceDetachPageContext];
     return;
   }
 
@@ -1549,6 +1499,11 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
 // frame registration waiting logic before finalizing the APC tree.
 - (void)handlePageContentExtractionCompletedWithBarrier:
     (base::RepeatingClosure)barrier {
+  if (_forceDetachPageContext) {
+    barrier.Run();
+    return;
+  }
+
   [self webFramesAnnotatedPageContentFetchCompleted];
 
   if (!_config->graft_cross_origin_frame_content()) {
@@ -1691,10 +1646,6 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   if (remoteTokenString) {
     // Register a placeholder for the frame content when the frame is on a
     // different origin from the parent frame.
-    //
-    // TODO(crbug.com/460823916): The grafter should re-attempt registering the
-    // placeholder upon registration completion via DeclareNewRemoteToken(). We
-    // could use extra barriers for that.
     std::optional<autofill::RemoteFrameToken> remote =
         DeserializeFrameIdAsRemoteFrameToken(*remoteTokenString);
     if (remote) {
@@ -1840,6 +1791,17 @@ const NSUInteger kMaxPDFByteLimit = 64 * 1024 * 1024;
   }
 
   find_in_page_feature->Stop(mainFrame);
+}
+
+// Returns YES if a different `NavigationItem` committed since construction.
+// Navigations that keep the construction-time item are not detected: a
+// back/forward round trip to it (`A -> B -> A`), a same-URL reload, and
+// `history.replaceState()`. Navigations that create a new item, including
+// `history.pushState()` and fragment navigations, are detected.
+- (BOOL)hasNavigatedSinceConstruction {
+  CHECK(_webState);
+  return LastCommittedNavigationItemID(*_webState) !=
+         _constructionNavigationItemID;
 }
 
 // Called when the overall execution times out. Cancels the timer and executes

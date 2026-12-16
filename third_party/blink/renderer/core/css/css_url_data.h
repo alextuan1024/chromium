@@ -37,6 +37,7 @@ namespace blink {
 class Document;
 class ExecutionContext;
 class KURL;
+class ResourceRequest;
 class StringBuilder;
 class TextEncoding;
 
@@ -54,6 +55,22 @@ struct CORE_EXPORT CSSUrlRequestModifiers {
   bool operator==(const CSSUrlRequestModifiers&) const = default;
   void AppendCssText(StringBuilder&) const;
 };
+
+// Sets the referrer and the referrer policy of `resource_request` for a request
+// for a CSS subresource referenced with `modifiers`:
+// - The referrer is `referrer`: the style sheet's URL, or the document's URL
+//   for inline styles.
+// - The referrer policy is `referrer_policy`, the referrer policy that applies
+//   without request URL modifiers (the style sheet's, or the document's for
+//   inline styles), then modified by the `<referrer-policy-modifier>` in
+//   `modifiers`, if any.
+// https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
+// https://drafts.csswg.org/css-values-5/#typedef-request-url-modifier-referrer-policy-modifier
+void SetCSSSubresourceReferrer(
+    ResourceRequest& resource_request,
+    const String& referrer,
+    network::mojom::blink::ReferrerPolicy referrer_policy,
+    const CSSUrlRequestModifiers& modifiers);
 
 // Stores data for a <url> value (url(), src()).
 class CORE_EXPORT CSSUrlData : public GarbageCollected<CSSUrlData> {
@@ -144,7 +161,7 @@ class CORE_EXPORT CSSUrlData : public GarbageCollected<CSSUrlData> {
   // The 'local url flag': https://drafts.csswg.org/css-values/#local-urls
   const bool is_local_;
 
-  // Whether the stylesheet that requested this image is origin-clean:
+  // Whether the stylesheet that requested this resource is origin-clean:
   // https://drafts.csswg.org/cssom-1/#concept-css-style-sheet-origin-clean-flag
   const bool is_from_origin_clean_style_sheet_;
 

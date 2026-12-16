@@ -27,6 +27,7 @@
 #include "components/autofill/content/renderer/custom_form_control_util.h"
 #include "components/autofill/content/renderer/form_autofill_util.h"
 #include "components/autofill/core/common/form_field_data.h"
+#include "components/autofill/core/common/mojom/autofill_types.mojom-shared.h"
 #include "content/public/common/isolated_world_ids.h"
 #include "content/public/renderer/render_frame.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
@@ -37,6 +38,7 @@
 #include "third_party/blink/public/web/web_form_control_element.h"
 #include "third_party/blink/public/web/web_form_element.h"
 #include "third_party/blink/public/web/web_local_frame.h"
+#include "third_party/blink/public/web/web_script_forbidden_scope.h"
 #include "third_party/blink/public/web/web_script_source.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
@@ -163,9 +165,12 @@ std::optional<std::u16string> GetStringProperty(v8::Isolate* isolate,
     return std::nullopt;
   }
   v8::Local<v8::String> str = val.As<v8::String>();
-  std::u16string utf16(str->Length(), u'\0');
-  str->Write(isolate, 0, str->Length(),
-             reinterpret_cast<uint16_t*>(utf16.data()));
+  std::optional<uint32_t> length = base::try_cast<uint32_t>(str->Length());
+  if (!length) {
+    return std::nullopt;
+  }
+  std::u16string utf16(*length, u'\0');
+  str->Write(isolate, 0, *length, reinterpret_cast<uint16_t*>(utf16.data()));
   return utf16;
 }
 
@@ -307,29 +312,33 @@ std::optional<CustomFormControlOptions> ParseCustomFormControlOptions(
 }
 
 // Transforms `result`, the result of `setValue()`, into a
-// `CustomFormControlSetValueResult`. Returns `kExecutionError` if its `status`
-// isn't one of the statuses of the manager contract or its getter throws.
-CustomFormControlSetValueResult ParseSetValueResult(
+// `mojom::CustomFormControlOperationResult`. Returns `kScriptError` if its
+// `status` isn't one of the statuses of the manager contract or its getter
+// throws.
+mojom::CustomFormControlOperationResult ParseSetValueResult(
     v8::Isolate* isolate,
     v8::Local<v8::Context> context,
     v8::Local<v8::Value> result) {
-  using enum CustomFormControlSetValueResult;
+  using enum mojom::CustomFormControlOperationResult;
   if (!result->IsObject()) {
-    return kExecutionError;
+    return kScriptError;
   }
   v8::TryCatch try_catch(isolate);
   std::optional<std::u16string> status =
       GetStringProperty(isolate, context, result.As<v8::Object>(), "status");
   if (try_catch.HasCaught() || !status) {
-    return kExecutionError;
+    return kScriptError;
   }
   if (*status == u"OK") {
-    return kOk;
+    return kSuccess;
   }
   if (*status == u"OPTION_NOT_FOUND") {
     return kOptionNotFound;
   }
-  return kExecutionError;
+  if (*status == u"EXECUTION_ERROR") {
+    return kScriptReportedError;
+  }
+  return kScriptError;
 }
 
 }  // namespace
@@ -471,7 +480,11 @@ void CustomFormControlScriptExecutor::CallFunction(
   v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
   // Fails while a previous call of this executor still waits for its promise.
   // `GetCallsAwaitingPromise()` has one such call for each executor (frame).
-  if (pending_call_ || manager_.IsEmpty()) {
+  // Also fails while Blink forbids scripts, e.g. during
+  // `RenderFrameObserver::DidDispatchDOMContentLoadedEvent()`, which may run
+  // synchronously inside scripts that call `document.close()`.
+  if (pending_call_ || manager_.IsEmpty() ||
+      blink::WebScriptForbiddenScope::IsForbidden()) {
     std::move(callback).Run(isolate, {}, {});
     return;
   }
@@ -653,19 +666,21 @@ void CustomFormControlScriptExecutor::ExtractOptions(
 void CustomFormControlScriptExecutor::SetValue(
     const blink::WebNode& node,
     SelectOption option,
-    base::OnceCallback<void(CustomFormControlSetValueResult)> callback) {
+    base::OnceCallback<void(mojom::CustomFormControlOperationResult)>
+        callback) {
   CallFunction(
       MayReturnPromise(true), "setValue",
       {node, std::move(option.value), std::move(option.text)},
       base::BindOnce(
-          [](base::OnceCallback<void(CustomFormControlSetValueResult)> callback,
+          [](base::OnceCallback<void(mojom::CustomFormControlOperationResult)>
+                 callback,
              v8::Isolate* isolate, v8::Local<v8::Context> context,
              v8::MaybeLocal<v8::Value> maybe_result) {
             v8::Local<v8::Value> result;
             std::move(callback).Run(
                 maybe_result.ToLocal(&result)
                     ? ParseSetValueResult(isolate, context, result)
-                    : CustomFormControlSetValueResult::kExecutionError);
+                    : mojom::CustomFormControlOperationResult::kScriptError);
           },
           std::move(callback)));
 }

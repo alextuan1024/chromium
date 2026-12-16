@@ -44,14 +44,29 @@ BASE_DECLARE_FEATURE(kWebAuthnRegisterForCloudMessages);
 // Controls deletion of passkeys that have been hidden for a while.
 BASE_DECLARE_FEATURE(kDeleteOldHiddenPasskeys);
 
+// Disable WebAuthn requests and capability queries inside Controlled Frame
+// guests.
+BASE_DECLARE_FEATURE(kWebAuthnDisableInControlledFrame);
+
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 // Reject RP IDs inside the caller's public suffix.
 BASE_DECLARE_FEATURE(kRejectRpIdsInsideCallersPublicSuffix);
 
+// Rejects WebAuthn requests whose RP ID is not already in canonical host form
+// (e.g. Unicode or uppercase RP IDs).
+BASE_DECLARE_FEATURE(kWebAuthnRejectNonCanonicalRpIds);
+
 // Gives GPM passkeys a 5-minute recency tolerance when deduplicating against
 // passwords for the same account.
 BASE_DECLARE_FEATURE(kWebAuthnGpmPasskeyRecencyTolerance);
+
+#if BUILDFLAG(IS_CHROMEOS)
+// Kill switch: allows the WebAuthenticationRemoteDesktopAllowedOrigins policy
+// to apply in ChromeOS kiosk sessions, which are device-local accounts without
+// user affiliation IDs.
+BASE_DECLARE_FEATURE(kWebAuthnRemoteDesktopClientOverrideForKiosk);
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 }  // namespace webauthn::features
 

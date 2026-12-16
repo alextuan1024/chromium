@@ -16,12 +16,15 @@ namespace {
 // Array of features exposed through the Java AccessibilityFeaturesMap API.
 const base::Feature* const kFeaturesExposedToJava[] = {
     &features::kAccessibilityAndroidMath,
+    &features::kAccessibilityClearCacheOnCrossDocumentNav,
+    &features::kAccessibilityDeprecateEditorialAnnotationsRoleDescriptions,
     &features::kAccessibilityHandleOccludingViews,
-    &features::kAccessibilityMapToNewClassNames,
+    &features::kAccessibilityMapToNewEditorialAnnotationsClassNames,
     &features::kAccessibilitySelectionOffsetTypes,
     &features::kAccessibilityTextFormatting,
     &features::kReadAloudNative,
     &features::kReadAloudServerSynthesizer,
+    &features::kReadAloudSystemTtsFallback,
 };
 
 // static

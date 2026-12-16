@@ -38,7 +38,6 @@ source_set("utility") {
     "//components/on_device_translation/buildflags",
     "//components/services/storage",
     "//components/services/storage/public/mojom",
-    "//components/webrtc:features",
     "//content:export",
     "//content/child",
     "//content/public/child:child_sources",
@@ -68,6 +67,7 @@ source_set("utility") {
     "//services/shape_detection:lib",
     "//services/shape_detection/public/mojom",
     "//services/tracing:lib",
+    "//services/tracing:trace_json_exporter",
     "//services/tracing/public/mojom",
     "//services/video_capture:lib",
     "//services/video_capture/public/mojom",
@@ -145,7 +145,7 @@ source_set("utility") {
     deps += [ "//services/screen_ai:screen_ai_sandbox_hook" ]
   }
 
-  if (enable_on_device_translation) {
+  if (enable_on_device_translation && (is_linux || is_chromeos)) {
     deps += [ "//components/on_device_translation/service:on_device_translation_service" ]
   }
 

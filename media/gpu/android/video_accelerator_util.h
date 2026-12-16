@@ -5,6 +5,7 @@
 #ifndef MEDIA_GPU_ANDROID_VIDEO_ACCELERATOR_UTIL_H_
 #define MEDIA_GPU_ANDROID_VIDEO_ACCELERATOR_UTIL_H_
 
+#include <optional>
 #include <vector>
 
 #include "media/base/video_codecs.h"
@@ -31,12 +32,6 @@ enum class SecureCodecCapability {
   kEncrypted,  // Decoder only supports secure playback.
 };
 
-enum class LowLatencyCapability {
-  kNone,      // Decoder doesn't support low latency playback.
-  kAny,       // Decoder supports both low latency and normal playback.
-  kRequired,  // Decoder only supports low latency playback.
-};
-
 struct MediaCodecDecoderInfo {
   MediaCodecDecoderInfo();
   MediaCodecDecoderInfo(const MediaCodecDecoderInfo& other);
@@ -46,7 +41,6 @@ struct MediaCodecDecoderInfo {
   gfx::Size coded_size_min;
   gfx::Size coded_size_max;
   bool is_software_codec;
-  LowLatencyCapability low_latency_capability;
   SecureCodecCapability secure_codec_capability;
   std::string name;
 };
@@ -59,6 +53,9 @@ struct MediaCodecDecoderInfo {
 // https://developer.android.com/guide/topics/media/media-formats
 MEDIA_GPU_EXPORT const std::vector<MediaCodecDecoderInfo>&
 GetDecoderInfoCache();
+
+MEDIA_GPU_EXPORT void SetDecoderInfoCacheForTesting(
+    std::optional<std::vector<MediaCodecDecoderInfo>> decoder_infos);
 
 }  // namespace media
 

@@ -655,14 +655,12 @@ TEST_F(CompositingStructTraitsTest, CompositorFrame) {
   const float device_scale_factor = 2.6f;
   const gfx::PointF root_scroll_offset(1234.5f, 6789.1f);
   const float page_scale_factor = 1337.5f;
-  const gfx::SizeF scrollable_viewport_size(1337.7f, 1234.5f);
   const BeginFrameAck begin_frame_ack(5, 10, false);
 
   CompositorFrame input;
   input.metadata.device_scale_factor = device_scale_factor;
   input.metadata.root_scroll_offset = root_scroll_offset;
   input.metadata.page_scale_factor = page_scale_factor;
-  input.metadata.scrollable_viewport_size = scrollable_viewport_size;
   input.render_pass_list.push_back(std::move(render_pass));
   input.resource_list.push_back(single_plane_resource);
   input.resource_list.push_back(multi_plane_resource);
@@ -675,7 +673,6 @@ TEST_F(CompositingStructTraitsTest, CompositorFrame) {
   EXPECT_EQ(device_scale_factor, output.metadata.device_scale_factor);
   EXPECT_EQ(root_scroll_offset, output.metadata.root_scroll_offset);
   EXPECT_EQ(page_scale_factor, output.metadata.page_scale_factor);
-  EXPECT_EQ(scrollable_viewport_size, output.metadata.scrollable_viewport_size);
   EXPECT_EQ(begin_frame_ack, output.metadata.begin_frame_ack);
 
   ASSERT_EQ(2u, output.resource_list.size());
@@ -859,7 +856,6 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   const gfx::PointF root_scroll_offset(1234.5f, 6789.1f);
   const float page_scale_factor = 1337.5f;
   const float surface_backing_size_scale_factor = 2.5f;
-  const gfx::SizeF scrollable_viewport_size(1337.7f, 1234.5f);
   const bool may_contain_video = true;
   const SkColor4f root_background_color = {0.0f, 0.02f, 0.224f, 0.0f};
   ui::LatencyInfo latency_info;
@@ -877,7 +873,6 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   uint32_t frame_token = 0xdeadbeef;
   uint64_t begin_frame_ack_sequence_number = 0xdeadbeef;
   FrameDeadline frame_deadline(base::TimeTicks(), 4u, base::TimeDelta(), true);
-  const float min_page_scale_factor = 3.5f;
   const float top_controls_visible_height = 12.f;
   constexpr uint32_t view_transition_deadline_in_frames = 240u;
 
@@ -886,8 +881,8 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   input.root_scroll_offset = root_scroll_offset;
   input.page_scale_factor = page_scale_factor;
   input.surface_backing_size_scale_factor = surface_backing_size_scale_factor;
-  input.scrollable_viewport_size = scrollable_viewport_size;
   input.may_contain_video = may_contain_video;
+  input.is_main_thread_scroll = true;
   input.root_background_color = root_background_color;
   input.latency_info = latency_infos;
   input.referenced_surfaces = referenced_surfaces;
@@ -896,10 +891,10 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   input.frame_token = frame_token;
   input.begin_frame_ack.frame_id.sequence_number =
       begin_frame_ack_sequence_number;
-  input.min_page_scale_factor = min_page_scale_factor;
   input.top_controls_visible_height.emplace(top_controls_visible_height);
   input.view_transition_deadline_in_frames.emplace(
       view_transition_deadline_in_frames);
+  input.prefers_low_latency = true;
 
   CompositorFrameMetadata output;
   mojo::test::SerializeAndDeserialize<mojom::CompositorFrameMetadata>(input,
@@ -909,8 +904,8 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   EXPECT_EQ(page_scale_factor, output.page_scale_factor);
   EXPECT_EQ(surface_backing_size_scale_factor,
             output.surface_backing_size_scale_factor);
-  EXPECT_EQ(scrollable_viewport_size, output.scrollable_viewport_size);
   EXPECT_EQ(may_contain_video, output.may_contain_video);
+  EXPECT_TRUE(output.is_main_thread_scroll);
   EXPECT_EQ(root_background_color, output.root_background_color);
   EXPECT_EQ(latency_infos.size(), output.latency_info.size());
   EXPECT_TRUE(output.latency_info[0].FindLatency(
@@ -926,10 +921,10 @@ TEST_F(CompositingStructTraitsTest, CompositorFrameMetadata) {
   EXPECT_EQ(frame_token, output.frame_token);
   EXPECT_EQ(begin_frame_ack_sequence_number,
             output.begin_frame_ack.frame_id.sequence_number);
-  EXPECT_EQ(min_page_scale_factor, output.min_page_scale_factor);
   EXPECT_EQ(*output.top_controls_visible_height, top_controls_visible_height);
   EXPECT_EQ(output.view_transition_deadline_in_frames,
             view_transition_deadline_in_frames);
+  EXPECT_TRUE(output.prefers_low_latency);
 }
 
 TEST_F(CompositingStructTraitsTest,
@@ -1007,7 +1002,6 @@ TEST_F(CompositingStructTraitsTest, RenderPass) {
   constexpr bool kHasTransparentBackground = true;
   constexpr bool kCacheRenderPass = true;
   constexpr bool kHasDamageFromContributingContent = true;
-  constexpr bool kGenerateMipmap = true;
   constexpr bool kHasPerQuadDamage = true;
 
   auto input = CompositorRenderPass::Create();
@@ -1015,7 +1009,7 @@ TEST_F(CompositingStructTraitsTest, RenderPass) {
                 kSubtreeCaptureId, kOutputRect.size(),
                 ViewTransitionElementResourceId(), kHasTransparentBackground,
                 kCacheRenderPass, kHasDamageFromContributingContent,
-                kGenerateMipmap, kHasPerQuadDamage);
+                kHasPerQuadDamage);
   input->copy_requests.push_back(CopyOutputRequest::CreateStubForTesting());
   constexpr gfx::Rect kCopyOutputArea(24, 42, 75, 57);
   input->copy_requests.back()->set_area(kCopyOutputArea);
@@ -1210,7 +1204,6 @@ TEST_F(CompositingStructTraitsTest, RenderPassWithEmptySharedQuadStateList) {
   constexpr bool kHasTransparentBackground = true;
   constexpr bool kCacheRenderPass = false;
   constexpr bool kHasDamageFromContributingContent = false;
-  constexpr bool kGenerateMipmap = false;
   constexpr bool kHasPerQuadDamage = false;
 
   auto input = CompositorRenderPass::Create();
@@ -1218,7 +1211,7 @@ TEST_F(CompositingStructTraitsTest, RenderPassWithEmptySharedQuadStateList) {
                 kEmptySubtreeCaptureId, kOutputRect.size(),
                 ViewTransitionElementResourceId(), kHasTransparentBackground,
                 kCacheRenderPass, kHasDamageFromContributingContent,
-                kGenerateMipmap, kHasPerQuadDamage);
+                kHasPerQuadDamage);
 
   // Unlike the previous test, don't add any quads to the list; we need to
   // verify that the serialization code can deal with that.
@@ -1246,8 +1239,7 @@ TEST_F(CompositingStructTraitsTest, BackdropFilterWithNullBounds) {
   auto input = CompositorRenderPass::Create();
   input->SetAll(CompositorRenderPassId{1u}, gfx::Rect(100, 100), gfx::Rect(),
                 gfx::Transform(), SubtreeCaptureId(), gfx::Size(100, 100),
-                ViewTransitionElementResourceId(), false, false, false, false,
-                false);
+                ViewTransitionElementResourceId(), false, false, false, false);
 
   SharedQuadState* sqs = input->CreateAndAppendSharedQuadState();
 
@@ -1885,7 +1877,7 @@ TEST_F(CompositingStructTraitsTest, CopyOutputResult_Texture) {
   if (base::FeatureList::IsEnabled(
           features::kUseAutomaticSyncTokenManagement)) {
     EXPECT_EQ(input->GetSharedImage()->GetSyncTokensForDisplayCompositor(
-                  gpu::SyncToken()),
+                  gpu::SyncToken(), /*readonly=*/false),
               std::vector<gpu::SyncToken>{sync_token});
   }
 }

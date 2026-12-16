@@ -572,7 +572,9 @@ public class TabContentManager {
      * @param deferUntilNextFrame Whether to defer thumbnail capture until the next frame.
      */
     public void cacheTabThumbnail(final Tab tab, boolean deferUntilNextFrame) {
-        cacheTabThumbnailWithCallback(tab, /* returnBitmap= */ false, null);
+        if (mNativeTabContentManager == null || !mSnapshotsEnabled) return;
+
+        captureThumbnail(tab, /* returnBitmap= */ false, deferUntilNextFrame, /* callback= */ null);
     }
 
     /**
@@ -588,7 +590,7 @@ public class TabContentManager {
             final Tab tab, boolean returnBitmap, @Nullable Callback<@Nullable Bitmap> callback) {
         if (mNativeTabContentManager == null || !mSnapshotsEnabled) return;
 
-        captureThumbnail(tab, returnBitmap, callback);
+        captureThumbnail(tab, returnBitmap, /* deferUntilNextFrame= */ false, callback);
     }
 
     private @Nullable Bitmap cacheNativeTabThumbnail(final Tab tab) {
@@ -606,14 +608,18 @@ public class TabContentManager {
     }
 
     /**
-     * Capture the content of a tab as a thumbnail.
+     * Captures the content of a tab as a thumbnail.
      *
      * @param tab The tab whose content we will capture.
      * @param returnBitmap Whether to return a bitmap to the callback.
+     * @param deferUntilNextFrame Whether to defer thumbnail capture until the next frame.
      * @param callback The callback to send the {@link Bitmap} with.
      */
     private void captureThumbnail(
-            final Tab tab, boolean returnBitmap, @Nullable Callback<@Nullable Bitmap> callback) {
+            final Tab tab,
+            boolean returnBitmap,
+            boolean deferUntilNextFrame,
+            @Nullable Callback<@Nullable Bitmap> callback) {
         JniUniquePtr<NativeTabContentManager> nativePtr = assertNonNull(mNativeTabContentManager);
         assert mSnapshotsEnabled;
 
@@ -667,7 +673,12 @@ public class TabContentManager {
                     };
             TabContentManagerJni.get()
                     .captureThumbnail(
-                            nativePtr, tab, mThumbnailScale, returnBitmap, wrappedCallback);
+                            nativePtr,
+                            tab,
+                            mThumbnailScale,
+                            returnBitmap,
+                            deferUntilNextFrame,
+                            wrappedCallback);
         }
     }
 
@@ -734,6 +745,24 @@ public class TabContentManager {
         }
     }
 
+    /**
+     * Remaps cached thumbnail files on disk from {@code oldTabId} to {@code newTabId} when a closed
+     * tab is restored with a new ID on undo.
+     *
+     * @param oldTabId The pre-closure tab ID whose cached thumbnail should be moved.
+     * @param newTabId The newly assigned restored tab ID.
+     */
+    public void remapTabThumbnail(int oldTabId, int newTabId) {
+        if (oldTabId == newTabId
+                || oldTabId == Tab.INVALID_TAB_ID
+                || newTabId == Tab.INVALID_TAB_ID) {
+            return;
+        }
+        JniUniquePtr<NativeTabContentManager> nativePtr = mNativeTabContentManager;
+        if (nativePtr == null) return;
+        TabContentManagerJni.get().remapTabThumbnail(nativePtr, oldTabId, newTabId);
+    }
+
     public void setCaptureMinRequestTimeForTesting(int timeMs) {
         TabContentManagerJni.get()
                 .setCaptureMinRequestTimeForTesting(
@@ -777,13 +806,13 @@ public class TabContentManager {
                 @JniType("TabAndroid*") Tab tab,
                 float thumbnailScale,
                 boolean returnBitmap,
-                @JniType("base::OnceCallback<void(const base::android::JavaRef<jobject>&)>")
-                        Callback<@Nullable Bitmap> callback);
+                boolean deferUntilNextFrame,
+                @JniType("base::OnceCallback<void(SkBitmap)>") Callback<@Nullable Bitmap> callback);
 
         void cacheTabWithBitmap(
                 JniPtr<NativeTabContentManager> self,
                 @JniType("TabAndroid*") Tab tab,
-                Bitmap bitmap,
+                @JniType("SkBitmap") Bitmap bitmap,
                 float thumbnailScale);
 
         void invalidateIfChanged(
@@ -795,6 +824,8 @@ public class TabContentManager {
                 int primaryTabId);
 
         void removeTabThumbnail(JniPtr<NativeTabContentManager> self, int tabId);
+
+        void remapTabThumbnail(JniPtr<NativeTabContentManager> self, int oldTabId, int newTabId);
 
         void removeAllTabThumbnailsExceptForIds(
                 JniPtr<NativeTabContentManager> self,
@@ -808,8 +839,7 @@ public class TabContentManager {
         void getEtc1TabThumbnail(
                 JniPtr<NativeTabContentManager> self,
                 int tabId,
-                @JniType("base::OnceCallback<void(const base::android::JavaRef<jobject>&)>")
-                        Callback<@Nullable Bitmap> callback);
+                @JniType("base::OnceCallback<void(SkBitmap)>") Callback<@Nullable Bitmap> callback);
 
         void setCaptureMinRequestTimeForTesting(JniPtr<NativeTabContentManager> self, int timeMs);
 

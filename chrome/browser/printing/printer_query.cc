@@ -16,7 +16,9 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/printing/print_job_worker.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/crash/core/common/crash_keys.h"
 #include "components/device_event_log/device_event_log.h"
 #include "content/public/browser/browser_task_traits.h"
@@ -122,7 +124,9 @@ PrinterQuery::PrinterQuery(content::GlobalRenderFrameHostId rfh_id)
 
 PrinterQuery::~PrinterQuery() {
   // The job should be finished (or at least canceled) when it is destroyed.
-  CHECK(!is_print_dialog_box_shown_, base::NotFatalUntil::M162);
+  // TODO(crbug.com/588916303): CHECK-exclusion: Convert to a CHECK once we
+  // are confident it won't be triggered.
+  DCHECK(!is_print_dialog_box_shown_);
 }
 
 void PrinterQuery::GetSettingsDone(base::OnceClosure callback,
@@ -255,8 +259,8 @@ void PrinterQuery::UpdatePrintableArea(
     PrintSettings* print_settings,
     OnDidUpdatePrintableAreaCallback callback) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-  scoped_refptr<PrintBackend> print_backend =
-      PrintBackend::CreateInstance(g_browser_process->GetApplicationLocale());
+  scoped_refptr<PrintBackend> print_backend = PrintBackend::CreateInstance(
+      g_browser_process->GetFeatures()->application_locale_storage()->GetTag());
 
   // Blocking is needed here because Windows printer drivers are oftentimes
   // not thread-safe and have to be accessed on the UI thread.
@@ -330,7 +334,9 @@ void PrinterQuery::UpdatePrintSettings(base::DictValue new_settings,
     base::ScopedAllowBlocking allow_blocking;
 #endif
     scoped_refptr<PrintBackend> print_backend =
-        PrintBackend::CreateInstance(g_browser_process->GetApplicationLocale());
+        PrintBackend::CreateInstance(g_browser_process->GetFeatures()
+                                         ->application_locale_storage()
+                                         ->GetTag());
     std::string printer_name = *new_settings.FindString(kSettingDeviceName);
     crash_key.emplace(printer_name,
                       print_backend->GetPrinterDriverInfo(printer_name));

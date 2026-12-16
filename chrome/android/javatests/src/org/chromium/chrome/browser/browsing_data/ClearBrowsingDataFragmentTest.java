@@ -32,6 +32,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import static org.chromium.base.test.transit.ViewFinder.expectView;
 import static org.chromium.base.test.transit.ViewFinder.waitForView;
 
 import android.app.Activity;
@@ -53,6 +54,7 @@ import androidx.fragment.app.FragmentManager;
 import androidx.preference.CheckBoxPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceScreen;
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.espresso.NoMatchingViewException;
 import androidx.test.espresso.UiController;
@@ -77,11 +79,14 @@ import org.mockito.stubbing.Answer;
 
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.transit.TravelException;
+import org.chromium.base.test.transit.ViewPresence;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.CriteriaNotSatisfiedException;
 import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -104,9 +109,9 @@ import org.chromium.chrome.browser.password_manager.FakePasswordCheckupClientHel
 import org.chromium.chrome.browser.password_manager.FakePasswordManagerBackendSupportHelper;
 import org.chromium.chrome.browser.password_manager.PasswordCheckupClientHelperFactory;
 import org.chromium.chrome.browser.password_manager.PasswordManagerBackendSupportHelper;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.privacy.settings.PrivacySettings;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.searchwidget.SearchActivity;
 import org.chromium.chrome.browser.settings.SettingsActivity;
@@ -132,10 +137,12 @@ import org.chromium.components.search_engines.TemplateUrl;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.signin.test.util.TestAccounts;
 import org.chromium.components.sync.DataType;
+import org.chromium.components.user_prefs.UserPrefs;
 
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Tests for ClearBrowsingDataFragment interaction with underlying data model. */
 @RunWith(ChromeJUnit4ClassRunner.class)
@@ -156,6 +163,7 @@ public class ClearBrowsingDataFragmentTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Mock private BrowsingDataBridge.Natives mBrowsingDataBridgeMock;
+    @Mock private BrowsingDataCounterBridge.Natives mBrowsingDataCounterBridgeMock;
 
     @Mock private HelpAndFeedbackLauncher mHelpAndFeedbackLauncher;
 
@@ -178,6 +186,7 @@ public class ClearBrowsingDataFragmentTest {
     @Before
     public void setUp() throws Exception {
         BrowsingDataBridgeJni.setInstanceForTesting(mBrowsingDataBridgeMock);
+        BrowsingDataCounterBridgeJni.setInstanceForTesting(mBrowsingDataCounterBridgeMock);
         // Ensure that whenever the mock is asked to clear browsing data, the callback is
         // immediately called.
         doAnswer(
@@ -244,6 +253,12 @@ public class ClearBrowsingDataFragmentTest {
                         ClearBrowsingDataFragment.createFragmentArgs(
                                 mActivityTestRule.getActivity().getClass().getName()));
         ClearBrowsingDataFragment fragment = mSettingsActivityTestRule.getFragment();
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    RecyclerView recyclerView = fragment.getListView();
+                    Criteria.checkThat(recyclerView, Matchers.notNullValue());
+                    Criteria.checkThat(recyclerView.getChildCount(), Matchers.greaterThan(0));
+                });
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     fragment.getClearBrowsingDataFetcher()
@@ -271,10 +286,11 @@ public class ClearBrowsingDataFragmentTest {
         onView(withText(R.string.sign_out_title)).inRoot(isDialog()).check(matches(isDisplayed()));
         onView(withText(R.string.sign_out)).inRoot(isDialog()).perform(click());
 
+        Profile profile = mActivityTestRule.getProfile(false);
         CriteriaHelper.pollUiThread(
                 () ->
                         !IdentityServicesProvider.get()
-                                .getIdentityManager(ProfileManager.getLastUsedRegularProfile())
+                                .getIdentityManager(profile)
                                 .hasPrimaryAccount(),
                 "Account should be signed out!");
         // Footer should be hidden after sign-out.
@@ -310,10 +326,11 @@ public class ClearBrowsingDataFragmentTest {
                 .inRoot(isDialog())
                 .perform(click());
 
+        Profile profile = mActivityTestRule.getProfile(false);
         CriteriaHelper.pollUiThread(
                 () ->
                         !IdentityServicesProvider.get()
-                                .getIdentityManager(ProfileManager.getLastUsedRegularProfile())
+                                .getIdentityManager(profile)
                                 .hasPrimaryAccount(),
                 "Account should be signed out!");
         // Footer should be hidden after sign-out.
@@ -634,6 +651,13 @@ public class ClearBrowsingDataFragmentTest {
         }
     }
 
+    private static void waitForPreferenceScreenClosed(SettingsActivityInterface settingsActivity) {
+        CriteriaHelper.pollUiThread(
+                new PreferenceScreenClosedCriterion(settingsActivity),
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+    }
+
     /**
      * Tests that if the dialog about other forms of browsing history is enabled, it will be shown
      * after the deletion completes, if and only if browsing history was checked for deletion and it
@@ -644,7 +668,13 @@ public class ClearBrowsingDataFragmentTest {
     public void testDialogAboutOtherFormsOfBrowsingHistory() throws Exception {
         // Sign in.
         mSigninTestRule.addAccountThenSignin(TestAccounts.ACCOUNT1);
-        OtherFormsOfHistoryDialogFragment.clearShownPreferenceForTesting();
+        // Start with the dialog not shown yet.
+        ThreadUtils.runOnUiThreadBlocking(
+                () ->
+                        UserPrefs.get(mActivityTestRule.getProfile(false))
+                                .setBoolean(
+                                        Pref.CLEAR_BROWSING_DATA_OTHER_FORMS_OF_HISTORY_DIALOG_SHOWN,
+                                        false));
 
         // History is not selected. We still need to select some other datatype, otherwise the
         // "Clear" button won't be enabled.
@@ -658,7 +688,7 @@ public class ClearBrowsingDataFragmentTest {
 
         // The dialog about other forms of history is not shown. The Clear Browsing Data preferences
         // is closed as usual.
-        CriteriaHelper.pollUiThread(new PreferenceScreenClosedCriterion(settingsActivity1));
+        waitForPreferenceScreenClosed(settingsActivity1);
         // Reopen Clear Browsing Data preferences, this time with history selected for clearing.
         setDataTypesToClear(DialogOption.CLEAR_HISTORY);
         final SettingsActivityInterface settingsActivity2 = startPreferences();
@@ -674,6 +704,8 @@ public class ClearBrowsingDataFragmentTest {
                             fragment.getDialogAboutOtherFormsOfBrowsingHistory();
                     Criteria.checkThat(dialog, Matchers.notNullValue());
                     Criteria.checkThat(dialog.getActivity(), Matchers.notNullValue());
+                    Criteria.checkThat(dialog.getDialog(), Matchers.notNullValue());
+                    Criteria.checkThat(dialog.getDialog().isShowing(), Matchers.is(true));
                 });
 
         // Close that dialog.
@@ -681,12 +713,18 @@ public class ClearBrowsingDataFragmentTest {
                 () -> {
                     ClearBrowsingDataFragment fragment =
                             (ClearBrowsingDataFragment) settingsActivity2.getMainFragment();
-                    fragment.getDialogAboutOtherFormsOfBrowsingHistory()
-                            .onClick(null, AlertDialog.BUTTON_POSITIVE);
+                    AlertDialog dialog =
+                            (AlertDialog)
+                                    fragment.getDialogAboutOtherFormsOfBrowsingHistory()
+                                            .getDialog();
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
                 });
 
         // That should close the preference screen as well.
-        CriteriaHelper.pollUiThread(new PreferenceScreenClosedCriterion(settingsActivity2));
+        waitForPreferenceScreenClosed(settingsActivity2);
+        if (SettingsInTab.shouldOpenSettingsInTab()) {
+            assertFalse(mSettingsActivityTestRule.getActivity().isFinishing());
+        }
 
         mCallbackHelper.waitForCallback(1);
         // Verify history cleared.
@@ -702,7 +740,7 @@ public class ClearBrowsingDataFragmentTest {
         // The dialog about other forms of browsing history is still enabled, and history has been
         // selected for deletion. However, the dialog has already been shown before, and therefore
         // we won't show it again. Expect that the preference screen closes.
-        CriteriaHelper.pollUiThread(new PreferenceScreenClosedCriterion(settingsActivity3));
+        waitForPreferenceScreenClosed(settingsActivity3);
 
         int[] expectedTypes = new int[] {BrowsingDataType.HISTORY};
         // Should be cleared again.
@@ -1271,15 +1309,36 @@ public class ClearBrowsingDataFragmentTest {
         verifyPrefWithTextHidden(myActivityLinkOutTitle);
     }
 
+    private ViewPresence<View> scrollToAndWaitForPrefWithText(String text) {
+        ViewPresence<View> recyclerView =
+                waitForView(
+                        allOf(
+                                withId(R.id.recycler_view),
+                                isDescendantOfA(withId(R.id.preferences_detail))));
+        AtomicReference<ViewPresence<View>> prefView = new AtomicReference<>();
+        CriteriaHelper.pollInstrumentationThread(
+                () -> {
+                    recyclerView.performViewAction(
+                            RecyclerViewActions.scrollTo(hasDescendant(withText(text))));
+                    try {
+                        prefView.set(
+                                expectView(
+                                        allOf(
+                                                withText(text),
+                                                isDescendantOfA(withId(R.id.preferences_detail)))));
+                    } catch (TravelException e) {
+                        throw new CriteriaNotSatisfiedException(e);
+                    }
+                });
+        return prefView.get();
+    }
+
     private void clickOnPrefWithTitle(String title) {
-        onView(allOf(withId(R.id.recycler_view), isDescendantOfA(withId(R.id.preferences_detail))))
-                .perform(RecyclerViewActions.actionOnItem(hasDescendant(withText(title)), click()));
+        scrollToAndWaitForPrefWithText(title).click();
     }
 
     private void verifyPrefWithTextVisible(String text) {
-        onView(allOf(withId(R.id.recycler_view), isDescendantOfA(withId(R.id.preferences_detail))))
-                .perform(RecyclerViewActions.scrollTo(hasDescendant(withText(text))));
-        onView(withText(text)).check(matches(isDisplayed()));
+        scrollToAndWaitForPrefWithText(text);
     }
 
     private void verifyPrefWithTextHidden(String text) {

@@ -18,6 +18,7 @@ import org.chromium.components.omnibox.OmniboxCapabilities;
 import org.chromium.content_public.common.ContentUrlConstants;
 import org.chromium.url.GURL;
 
+import java.util.Locale;
 import java.util.Set;
 
 /** Encapsulates all data that is necessary for the URL bar to display its contents. */
@@ -29,6 +30,7 @@ public class UrlBarData {
             Set.of(
                     UrlConstants.BLOB_SCHEME,
                     UrlConstants.DISTILLER_SCHEME,
+                    UrlConstants.FILESYSTEM_SCHEME,
                     UrlConstants.HTTP_SCHEME,
                     UrlConstants.HTTPS_SCHEME);
 
@@ -130,26 +132,32 @@ public class UrlBarData {
         // displayText begins with what we know to be the current URL scheme.
         String scheme = url.getScheme();
         int pathSearchOffset = 0;
-        if (!scheme.isEmpty() && displayTextStr.startsWith(scheme + ":")) {
+        if (!scheme.isEmpty()
+                && displayTextStr.regionMatches(
+                        /* ignoreCase= */ true, 0, scheme, 0, scheme.length())
+                && displayTextStr.length() > scheme.length()
+                && displayTextStr.charAt(scheme.length()) == ':') {
             if (!SCHEMES_TO_SPLIT.contains(scheme)) {
                 return create(url, displayTextStr, 0, displayTextStr.length(), editingText);
             }
 
-            if (UrlConstants.BLOB_SCHEME.equals(scheme)) {
+            int schemeEndOffset = scheme.length();
+            if (UrlConstants.BLOB_SCHEME.equals(scheme)
+                    || UrlConstants.FILESYSTEM_SCHEME.equals(scheme)) {
                 int innerSchemeSearchOffset =
                         findFirstIndexAfterSchemeSeparator(displayTextStr, scheme.length());
                 Uri innerUri = Uri.parse(displayTextStr.substring(innerSchemeSearchOffset));
                 String innerScheme = innerUri.getScheme();
                 // Substitute the scheme to allow for proper display of end of inner origin.
                 if (!TextUtils.isEmpty(innerScheme)) {
-                    scheme = innerScheme;
+                    scheme = innerScheme.toLowerCase(Locale.ROOT);
+                    schemeEndOffset = innerSchemeSearchOffset + scheme.length();
                 }
             }
 
             if (ACCEPTED_SCHEMES.contains(scheme)) {
                 pathSearchOffset =
-                        findFirstIndexAfterSchemeSeparator(
-                                displayTextStr, displayTextStr.indexOf(scheme) + scheme.length());
+                        findFirstIndexAfterSchemeSeparator(displayTextStr, schemeEndOffset);
             }
         }
         int pathOffset = -1;
@@ -235,5 +243,67 @@ public class UrlBarData {
     public static void setShouldShowUrlForTesting(boolean shouldShow) {
         sShouldShowUrlForTesting = shouldShow;
         ResettersForTesting.register(() -> sShouldShowUrlForTesting = null);
+    }
+
+    /**
+     * Returns the character index in {@code displayText} where the domain (host, before any port or
+     * path) ends, or 0 if {@code url} has no host or {@code displayText} is empty.
+     */
+    public static int getDomainEndIndex(@Nullable GURL url, @Nullable CharSequence displayText) {
+        if (url == null || TextUtils.isEmpty(displayText)) {
+            return 0;
+        }
+        String text = displayText.toString();
+        int searchStart = 0;
+        String scheme = url.getScheme();
+        if (UrlConstants.BLOB_SCHEME.equals(scheme)
+                || UrlConstants.FILESYSTEM_SCHEME.equals(scheme)) {
+            String outerPrefix = scheme + ":";
+            if (!text.regionMatches(
+                    /* ignoreCase= */ true, 0, outerPrefix, 0, outerPrefix.length())) {
+                return 0;
+            }
+            int innerStart = findFirstIndexAfterSchemeSeparator(text, scheme.length());
+            Uri innerUri = Uri.parse(text.substring(innerStart));
+            if (TextUtils.isEmpty(innerUri.getHost())) {
+                return 0;
+            }
+            String innerScheme = innerUri.getScheme();
+            int innerSchemeLen = innerScheme != null ? innerScheme.length() : 0;
+            searchStart = findFirstIndexAfterSchemeSeparator(text, innerStart + innerSchemeLen);
+        } else {
+            if (TextUtils.isEmpty(url.getHost())) {
+                return 0;
+            }
+            if (!TextUtils.isEmpty(scheme)) {
+                String schemePrefix = scheme + "://";
+                if (text.regionMatches(
+                        /* ignoreCase= */ true, 0, schemePrefix, 0, schemePrefix.length())) {
+                    searchStart = schemePrefix.length();
+                }
+            }
+        }
+        int authorityEnd = text.length();
+        for (int i = searchStart; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                authorityEnd = i;
+                break;
+            }
+        }
+        int atIndex = text.lastIndexOf('@', authorityEnd - 1);
+        int hostStart = atIndex >= searchStart ? atIndex + 1 : searchStart;
+        boolean inBrackets = false;
+        for (int i = hostStart; i < authorityEnd; i++) {
+            char c = text.charAt(i);
+            if (c == '[') {
+                inBrackets = true;
+            } else if (c == ']') {
+                inBrackets = false;
+            } else if (c == ':' && !inBrackets) {
+                return i;
+            }
+        }
+        return authorityEnd;
     }
 }

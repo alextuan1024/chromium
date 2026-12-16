@@ -9,24 +9,18 @@
 
 #import "base/apple/foundation_util.h"
 #import "base/cancelable_callback.h"
-#import "base/metrics/user_metrics.h"
-#import "base/metrics/user_metrics_action.h"
 #import "base/notimplemented.h"
 #import "base/notreached.h"
 #import "base/task/sequenced_task_runner.h"
 #import "base/time/time.h"
 #import "ios/chrome/browser/composebox/public/composebox_entrypoint.h"
-#import "ios/chrome/browser/intents/model/intents_donation_helper.h"
-#import "ios/chrome/browser/ntp/shared/metrics/home_metrics.h"
+#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_color_palette.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_feature.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_image_background_trait.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_trait.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
-#import "ios/chrome/browser/shared/public/commands/activity_service_commands.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
-#import "ios/chrome/browser/shared/public/commands/popup_menu_commands.h"
-#import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/rtl_geometry.h"
@@ -39,11 +33,11 @@
 #import "ios/chrome/browser/toolbar/tab_group/ui/tab_group_indicator_constants.h"
 #import "ios/chrome/browser/toolbar/tab_group/ui/tab_group_indicator_view.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button.h"
+#import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button_actions.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button_constants.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button_factory.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button_visibility.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_buttons_utils.h"
-#import "ios/chrome/browser/toolbar/ui/buttons/toolbar_element_with_background.h"
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_tab_grid_badge_button.h"
 #import "ios/chrome/browser/toolbar/ui/toolbar_constants.h"
 #import "ios/chrome/browser/toolbar/ui/toolbar_height_delegate.h"
@@ -55,7 +49,7 @@
 #import "ios/chrome/common/ui/util/ui_util.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ui/base/device_form_factor.h"
-#import "ui/base/l10n/l10n_util.h"
+#import "ui/base/l10n/l10n_util_mac.h"
 
 namespace {
 
@@ -77,9 +71,6 @@ const base::TimeDelta kBannerPromoAnimationDuration = base::Seconds(0.5);
 // The minimum scale factor for a button.
 constexpr CGFloat kButtonMinScale = 0.37;
 
-// Duration of standard toolbar transition animations (fade, scale).
-constexpr CGFloat kAnimationDuration = 0.2;
-
 // Duration of the toolbar slide-in animation.
 const base::TimeDelta kToolbarSlideInAnimationDuration =
     base::Milliseconds(500);
@@ -93,7 +84,6 @@ constexpr CGFloat kStackViewMarginRegularRegular = 16;
 // iPhone landscape margin.
 constexpr CGFloat kStackViewMarginLandscape = 46;
 // iPhone portrait margin.
-constexpr CGFloat kStackViewMarginPortrait = 9;
 constexpr CGFloat kGlassStackViewMarginPortrait = 10;
 
 // The margin between the stack views and the location bar.
@@ -193,8 +183,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 }  // namespace
 
 @interface ToolbarViewController () <TabGroupIndicatorViewDelegate,
-                                     ToolbarViewDelegate,
-                                     UIContextMenuInteractionDelegate>
+                                     ToolbarViewDelegate>
 @end
 
 @implementation ToolbarViewController {
@@ -209,8 +198,10 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   ToolbarButton* _assistantButton;
   UIMenu* _assistantButtonMenu;
   ToolbarTabGridBadgeButton* _tabGridButton;
-  UIMenu* _tabGridButtonMenu;
   ToolbarButton* _toolsMenuButton;
+  // Whether the control buttons are hidden while the vertical sidebar shows
+  // them.
+  BOOL _controlButtonsHiddenForVerticalSidebar;
 
   // Button taking the full size of the toolbar. Exits fullscreen mode to expand
   // the toolbar when tapped.
@@ -243,11 +234,13 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   // Closure to cancel hiding the progress bar when a new page load starts.
   base::CancelableOnceClosure _hideProgressBarClosure;
 
-  // Dynamic container for the `_backButton` and `_forwardButton` Toolbar
-  // navigation buttons in the `_leadingStackView`.
-  UIView<ToolbarElementWithBackground>* _navigationButtonsContainer;
   // The stack views that hold the buttons on the leading side.
   UIStackView* _leadingStackView;
+  // Whether the active tab is currently controlled by the actor.
+  BOOL _actorControlled;
+  // Tap recognizer for disabled back, forward, reload, and stop buttons while
+  // actor-controlled.
+  UIGestureRecognizer* _disabledNavigationTapRecognizer;
   // The container for the location bar, which is transparent.
   UIView* _locationBarContainer;
   // The background for the location bar, which is a pill-shaped view.
@@ -268,7 +261,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   UIStackView* _trailingStackView;
 
   // Array containing all the buttons in the toolbar.
-  NSArray<UIView<ToolbarElementWithBackground>*>* _allButtons;
+  NSArray<ToolbarButton*>* _allButtons;
 
   // Container view with shadow for the glass effect. Adding a shadow on the
   // VisualEffectView containing the glass effect directly doesn't work, so add
@@ -329,14 +322,15 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   // Whether the visible page is the NTP.
   BOOL _NTPVisible;
 
-  // Whether the NTP is showing the Start Surface.
-  BOOL _isStartSurface;
-
   // Whether the visible page is loading.
   BOOL _isLoading;
 
   // Whether the share button in this toolbar is enabled.
   BOOL _shareEnabled;
+
+  // Whether the reload and stop buttons in this toolbar are enabled.
+  BOOL _canReload;
+  BOOL _canStop;
 
   // Used to record the latest fullscreen progress.
   CGFloat _fullscreenProgress;
@@ -385,6 +379,8 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     _incognito = incognito;
     _topPosition = topPosition;
     _fullscreenProgress = 1.0;
+    _canReload = YES;
+    _canStop = YES;
   }
   return self;
 }
@@ -462,6 +458,20 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
       [_locationBarBackground convertRect:_locationBarBackground.bounds
                                    toView:nil];
   return locationBarContainerCopy;
+}
+
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden {
+  if (_controlButtonsHiddenForVerticalSidebar == hidden) {
+    return;
+  }
+  _controlButtonsHiddenForVerticalSidebar = hidden;
+  [self loadViewIfNeeded];
+  _backButton.forceHidden = hidden;
+  _forwardButton.forceHidden = hidden;
+  _tabGridButton.forceHidden = hidden;
+  _toolsMenuButton.forceHidden = hidden;
+  [self updateLoadingButtonsHidden];
+  [self updateLayoutGuides];
 }
 
 #pragma mark - Properties
@@ -567,6 +577,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
   [self updateToolbarElementsVisibility];
   [self updateToolbarVisibility];
+  [self updateLoadingButtonsHidden];
   [self updateTabGroupIndicatorAvailability];
 
   if (_topPosition) {
@@ -597,7 +608,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
 - (void)viewWillLayoutSubviews {
   [super viewWillLayoutSubviews];
-  if (!IsGlassToolbarEnabled()) {
+  if (!_hasOmnibox || !IsGlassToolbarEnabled()) {
     return;
   }
 
@@ -652,62 +663,65 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
 #pragma mark - ToolbarConsumer
 
-- (void)setAssistantButtonVisible:(BOOL)visible enabled:(BOOL)enabled {
+- (void)setAssistantButtonVisible:(BOOL)visible
+                          enabled:(BOOL)enabled
+                          invoked:(BOOL)invoked {
+  if (!_assistantButton) {
+    return;
+  }
+  BOOL visibilityChanged = _assistantButton.forceHidden != !visible;
+  BOOL invokedChanged = _assistantButton.showsActiveHighlight != invoked;
+  if (!visibilityChanged && _assistantButton.enabled == enabled &&
+      !invokedChanged) {
+    return;
+  }
   _assistantButton.forceHidden = !visible;
   _assistantButton.enabled = enabled;
-  if (self.isViewLoaded) {
+  if (invokedChanged) {
+    _assistantButton.showsActiveHighlight = invoked;
+    _assistantButton.accessibilityLabel = l10n_util::GetNSString(
+        invoked ? IDS_IOS_APP_BAR_CLOSE_GEMINI : IDS_IOS_APP_BAR_ASK_GEMINI);
+  }
+  if (visibilityChanged && self.isViewLoaded) {
     [self updateLayoutGuides];
   }
+}
+
+- (void)setActorControlled:(BOOL)actorControlled {
+  if (_actorControlled == actorControlled) {
+    return;
+  }
+  _actorControlled = actorControlled;
+  _disabledNavigationTapRecognizer.enabled = _actorControlled;
+  [self updateNavigationButtonsAccessibilityHints];
 }
 
 - (void)setCanGoBack:(BOOL)canGoBack {
   _backButton.enabled = canGoBack;
 }
 
-- (void)setCanGoForward:(BOOL)canGoForward animated:(BOOL)animated {
+- (void)setCanGoForward:(BOOL)canGoForward {
   if (_forwardButton.enabled == canGoForward) {
     return;
   }
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _forwardButton.enabled = canGoForward;
-    return;
-  } else if (IsNextOldDesignEnabled()) {
-    _forwardButton.enabled = canGoForward;
-    if (IsRegularXRegularSizeClass(self)) {
-      _forwardButton.hidden = NO;
-    } else {
-      _forwardButton.hidden = !canGoForward;
-    }
+  _forwardButton.enabled = canGoForward;
+}
+
+- (void)setCanReload:(BOOL)canReload {
+  if (canReload == _canReload) {
     return;
   }
+  _canReload = canReload;
+  _reloadButton.enabled = canReload;
+}
 
-  if (canGoForward) {
-    _forwardButton.enabled = YES;
-  }
-
-  // If no animation is requested, snap instantly.
-  if (!animated) {
-    _forwardButton.hidden = !canGoForward;
-    if (!canGoForward) {
-      _forwardButton.enabled = NO;
-    }
+- (void)setCanStop:(BOOL)canStop {
+  if (canStop == _canStop) {
     return;
   }
-
-  // Otherwise, do the smooth fade.
-  __weak __typeof(self) weakSelf = self;
-  ToolbarButton* forwardButton = _forwardButton;
-  [UIView animateWithDuration:kAnimationDuration
-      animations:^{
-        forwardButton.hidden = !canGoForward;
-        [weakSelf.view layoutIfNeeded];
-      }
-      completion:^(BOOL) {
-        if (!canGoForward) {
-          forwardButton.enabled = NO;
-        }
-      }];
+  _canStop = canStop;
+  _stopButton.enabled = canStop;
 }
 
 - (void)setShareEnabled:(BOOL)enabled {
@@ -715,10 +729,12 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     return;
   }
   _shareEnabled = enabled;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _leadingShareButton.enabled = enabled;
-  }
+  _leadingShareButton.enabled = enabled;
   _trailingShareButton.enabled = enabled;
+}
+
+- (void)setNewTabEnabled:(BOOL)enabled {
+  // The toolbar has no new tab button.
 }
 
 - (void)setHasOmnibox:(BOOL)hasOmnibox {
@@ -735,16 +751,16 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   }
   [self loadViewIfNeeded];
   [self updateToolbarElementsVisibility];
+  if (_hasOmnibox) {
+    [self updateForFullscreenProgress:_fullscreenProgress];
+  }
   [self updateTabGroupIndicatorAvailability];
   [self updateLayoutGuides];
 }
 
 - (void)setNTPVisible:(BOOL)NTPVisible
-       isStartSurface:(BOOL)isStartSurface
             isLoading:(BOOL)isLoading
       loadingProgress:(double)progress {
-  _isStartSurface = isStartSurface;
-
   BOOL ntpVisibilityChanged = (NTPVisible != _NTPVisible);
   BOOL loadingStateChanged = (isLoading != _isLoading);
 
@@ -758,8 +774,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     // Loading UI should not be shown on the NTP.
     BOOL mustHideLoadingUI = !isLoading || NTPVisible;
     _isLoading = !mustHideLoadingUI;
-    _reloadButton.forceHidden = !mustHideLoadingUI;
-    _stopButton.forceHidden = mustHideLoadingUI;
+    [self updateLoadingButtonsHidden];
 
     if (_hasOmnibox && loadingStateChanged && isLoading) {
       [_progressBar setProgress:0.0 animated:NO];
@@ -799,7 +814,9 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
       _assistantButton.menu = menu;
       return;
     case ToolbarButtonTypeTabGrid:
-      _tabGridButtonMenu = menu;
+      NOTREACHED() << "The tab grid menu is given to ToolbarButtonActions";
+    case ToolbarButtonTypeNewTab:
+      // The toolbar has no new tab button.
       return;
     case ToolbarButtonTypeReload:
     case ToolbarButtonTypeStop:
@@ -970,6 +987,27 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     _isFullscreen = YES;
   }
   _fullscreenProgress = progress;
+
+  CGFloat alphaValue = fmax(progress * 2 - 1, 0);
+  _tabGroupIndicatorView.alpha = alphaValue;
+  if (_bannerPromoVisible) {
+    _bannerPromoBackground.alpha = alphaValue;
+  }
+  if (_bannerPromoBackgroundHeightConstraint) {
+    CGFloat bannerPromoHeight =
+        [self bannerPromoBackgroundHeightForFullscreenProgress:progress];
+    if (_bannerPromoBackgroundHeightConstraint.constant != bannerPromoHeight) {
+      _bannerPromoBackgroundHeightConstraint.constant = bannerPromoHeight;
+    }
+  }
+
+  // All remaining toolbar elements (location bar, glass pill, buttons, and
+  // collapsed tap target) are hidden when this toolbar does not host the
+  // omnibox; skip updating them until `-setHasOmnibox:YES` activates it.
+  if (!_hasOmnibox) {
+    return;
+  }
+
   CGFloat locationBarExpandedHeight;
   if (IsGlassToolbarEnabled()) {
     locationBarExpandedHeight = kGlassLocationBarExpandedHeight;
@@ -1011,20 +1049,11 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
   [self updateVerticalPositionForFullscreenProgress:progress];
 
-  _bannerPromoBackgroundHeightConstraint.constant =
-      [self bannerPromoBackgroundHeightForFullscreenProgress:progress];
-
   [self updateButtonsForFullscreenProgress:progress];
 
   if (IsGlassToolbarEnabled()) {
     _glassBackgroundOverlay.backgroundColor =
         ToolbarElementBackgroundColor(_incognito, 1 - progress);
-  }
-
-  CGFloat alphaValue = fmax(progress * 2 - 1, 0);
-  _tabGroupIndicatorView.alpha = alphaValue;
-  if (_bannerPromoVisible) {
-    _bannerPromoBackground.alpha = alphaValue;
   }
 
   CGFloat offset = 0;
@@ -1063,7 +1092,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   // location bar's own constraint updates. Only request a layout pass, which
   // re-applies the interpolation with the new content, and only while
   // collapsed, as the pill geometry is otherwise unaffected.
-  if (_fullscreenProgress < kFullscreenProgressThreshold) {
+  if (_hasOmnibox && _fullscreenProgress < kFullscreenProgressThreshold) {
     [self.view setNeedsLayout];
   }
 }
@@ -1098,7 +1127,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   CGFloat backgroundAlpha = ButtonBackgroundAlphaForProgress(progress);
   CGFloat buttonAlpha = ButtonAlphaForProgress(progress);
 
-  for (UIView<ToolbarElementWithBackground>* button in _allButtons) {
+  for (ToolbarButton* button in _allButtons) {
     if (progress > kFullscreenProgressThreshold) {
       button.alpha = 1;
       button.transform = CGAffineTransformIdentity;
@@ -1257,7 +1286,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 // Returns the base leading and trailing margin of the button stack views for
 // the current layout, without any fullscreen collapse offset.
 - (CGFloat)stackViewBaseMargin {
-  if (IsNextOldDesignEnabled()) {
+  if (!IsGlassToolbarEnabled()) {
     return kLegacyOutsideMargin;
   }
   if (IsRegularXRegularSizeClass(self)) {
@@ -1266,9 +1295,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   if (IsIPhoneLandscape(self)) {
     return kStackViewMarginLandscape;
   }
-  return IsGlassToolbarEnabled()
-             ? kGlassStackViewMarginPortrait + kGlassToolbarMargin
-             : kStackViewMarginPortrait;
+  return kGlassStackViewMarginPortrait + kGlassToolbarMargin;
 }
 
 // Sole writer of the glass pill's horizontal insets. Interpolates between the
@@ -1367,46 +1394,6 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   [self.mutator tabGroupIndicatorVisibilityUpdated:visible];
 }
 
-#pragma mark - UIContextMenuInteractionDelegate
-
-- (UIContextMenuConfiguration*)contextMenuInteraction:
-                                   (UIContextMenuInteraction*)interaction
-                       configurationForMenuAtLocation:(CGPoint)location {
-  if (interaction.view == _tabGridButton) {
-    UIMenu* menu = _tabGridButtonMenu;
-    if (!menu) {
-      return nil;
-    }
-    return [UIContextMenuConfiguration
-        configurationWithIdentifier:nil
-                    previewProvider:nil
-                     actionProvider:^UIMenu*(
-                         NSArray<UIMenuElement*>* suggestedActions) {
-                       base::RecordAction(base::UserMetricsAction(
-                           "MobileMenuToolbarMenuTriggered"));
-                       return menu;
-                     }];
-  }
-  return nil;
-}
-
-- (UITargetedPreview*)contextMenuInteraction:
-                          (UIContextMenuInteraction*)interaction
-                               configuration:
-                                   (UIContextMenuConfiguration*)configuration
-       highlightPreviewForItemWithIdentifier:(id<NSCopying>)identifier {
-  UIView* view = interaction.view;
-  if ([view isKindOfClass:[ToolbarTabGridBadgeButton class]]) {
-    ToolbarTabGridBadgeButton* tabGridButton = (ToolbarTabGridBadgeButton*)view;
-    UIPreviewParameters* parameters = [[UIPreviewParameters alloc] init];
-    parameters.visiblePath = [tabGridButton visiblePath];
-    parameters.backgroundColor = self.view.backgroundColor;
-
-    return [[UITargetedPreview alloc] initWithView:view parameters:parameters];
-  }
-  return nil;
-}
-
 #pragma mark - Private
 
 // Updates the background colors of the toolbar view and location bar.
@@ -1427,7 +1414,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     return colorPalette ? colorPalette.omniboxColor
                         : [UIColor colorNamed:kSolidWhiteColor];
   }
-  if (IsNextOldDesignEnabled() && !IsGlassToolbarEnabled()) {
+  if (!IsGlassToolbarEnabled()) {
     return _incognito ? [UIColor colorNamed:kStaticGrey900Color]
                       : [UIColor colorNamed:kTextfieldBackgroundColor];
   }
@@ -1737,7 +1724,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 // Called when the collapsed toolbar button is tapped.
 - (void)collapsedToolbarButtonTapped {
   [self.mutator exitFullscreen];
-  [GetFirstResponder() resignFirstResponder];
+  [GetFirstResponderView() resignFirstResponder];
 }
 
 // Creates a loading progress bar.
@@ -1763,6 +1750,8 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 // Creates the views.
 - (void)createView {
   CHECK(self.buttonFactory);
+  ToolbarButtonActions* actions = self.buttonActions;
+  CHECK(actions);
   _locationBarBackground = [self createLocationBarBackground];
   _locationBarContainer =
       [self createLocationBarContainerWithBackground:_locationBarBackground];
@@ -1779,69 +1768,29 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
   _backButton = [self.buttonFactory makeBackButton];
   _backButton.menu = _backButtonMenu;
-  [_backButton addTarget:self
-                  action:@selector(backButtonTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-  [_backButton addAction:[UIAction actionWithHandler:^(UIAction*) {
-                 base::RecordAction(
-                     base::UserMetricsAction("MobileMenuToolbarMenuTriggered"));
-                 TriggerHapticFeedbackForImpact(UIImpactFeedbackStyleHeavy);
-               }]
-        forControlEvents:UIControlEventMenuActionTriggered];
+  [actions configureButton:_backButton ofType:ToolbarButtonTypeBack];
   _forwardButton = [self.buttonFactory makeForwardButton];
   _forwardButton.menu = _forwardButtonMenu;
-  [_forwardButton addTarget:self
-                     action:@selector(forwardButtonTapped)
-           forControlEvents:UIControlEventTouchUpInside];
-  [_forwardButton addAction:[UIAction actionWithHandler:^(UIAction*) {
-                    base::RecordAction(base::UserMetricsAction(
-                        "MobileMenuToolbarMenuTriggered"));
-                    TriggerHapticFeedbackForImpact(UIImpactFeedbackStyleHeavy);
-                  }]
-           forControlEvents:UIControlEventMenuActionTriggered];
-  if (!IsNextOldDesignEnabled()) {
-    _navigationButtonsContainer =
-        [self.buttonFactory makeConjoinedBackButton:_backButton
-                                      forwardButton:_forwardButton];
-  }
+  [actions configureButton:_forwardButton ofType:ToolbarButtonTypeForward];
   _reloadButton = [self.buttonFactory makeReloadButton];
-  [_reloadButton addTarget:self
-                    action:@selector(reloadButtonTapped)
-          forControlEvents:UIControlEventTouchUpInside];
+  _reloadButton.enabled = _canReload;
+  [actions configureButton:_reloadButton ofType:ToolbarButtonTypeReload];
   _stopButton = [self.buttonFactory makeStopButton];
-  [_stopButton addTarget:self
-                  action:@selector(stopButtonTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _leadingShareButton = [self.buttonFactory makeShareButton];
-    _leadingShareButton.visibilityMask = ToolbarButtonVisibility::kCompactWidth;
-    _leadingShareButton.enabled = _shareEnabled;
-    [_leadingShareButton addTarget:self
-                            action:@selector(shareButtonTapped:)
-                  forControlEvents:UIControlEventTouchUpInside];
-  }
+  _stopButton.enabled = _canStop;
+  [actions configureButton:_stopButton ofType:ToolbarButtonTypeStop];
+  _leadingShareButton = [self.buttonFactory makeShareButton];
+  _leadingShareButton.visibilityMask = ToolbarButtonVisibility::kCompactWidth;
+  _leadingShareButton.enabled = _shareEnabled;
+  [actions configureButton:_leadingShareButton ofType:ToolbarButtonTypeShare];
   _trailingShareButton = [self.buttonFactory makeShareButton];
   _trailingShareButton.enabled = _shareEnabled;
-  [_trailingShareButton addTarget:self
-                           action:@selector(shareButtonTapped:)
-                 forControlEvents:UIControlEventTouchUpInside];
+  [actions configureButton:_trailingShareButton ofType:ToolbarButtonTypeShare];
   _assistantButton = [self.buttonFactory makeAssistantButton];
-  [_assistantButton addTarget:self
-                       action:@selector(assistantButtonTapped)
-             forControlEvents:UIControlEventTouchUpInside];
+  [actions configureButton:_assistantButton ofType:ToolbarButtonTypeAssistant];
   _tabGridButton = [self.buttonFactory makeTabGridButton];
-  [_tabGridButton addTarget:self
-                     action:@selector(tabGridTouchDown)
-           forControlEvents:UIControlEventTouchDown];
-  [_tabGridButton addTarget:self
-                     action:@selector(tabGridTouchUp)
-           forControlEvents:UIControlEventTouchUpInside];
-  [_tabGridButton
-      addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
+  [actions configureButton:_tabGridButton ofType:ToolbarButtonTypeTabGrid];
   _toolsMenuButton = [self.buttonFactory makeToolsMenuButton];
-  [_toolsMenuButton addTarget:self
-                       action:@selector(toolsMenuButtonTapped)
-             forControlEvents:UIControlEventTouchUpInside];
+  [actions configureButton:_toolsMenuButton ofType:ToolbarButtonTypeTools];
 }
 
 // Sets up the banner promo view and its constraints if not already done.
@@ -1852,7 +1801,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   _bannerPromoBackground = [[UIView alloc] init];
   _bannerPromoBackground.translatesAutoresizingMaskIntoConstraints = NO;
   _bannerPromoBackground.backgroundColor =
-      [UIColor colorNamed:@"banner_promo_background_color"];
+      [UIColor colorNamed:kBannerPromoBackgroundColor];
   _bannerPromoBackground.clipsToBounds = YES;
   _bannerPromoBackground.alpha = 0;
   [self.view addSubview:_bannerPromoBackground];
@@ -1901,7 +1850,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
 // Returns the stack view spacing depending on feature flags.
 - (CGFloat)stackViewSpacing {
-  return IsNextOldDesignEnabled() ? kLegacyStackViewSpacing : kStackViewSpacing;
+  return IsGlassToolbarEnabled() ? kStackViewSpacing : kLegacyStackViewSpacing;
 }
 
 - (UIStackView*)makeStackViewWithButtons:(NSArray<UIView*>*)buttons {
@@ -1995,46 +1944,29 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
 
 // Sets up the hierarchy of the buttons.
 - (void)setUpHierarchy {
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _leadingStackView = [self makeStackViewWithButtons:@[
-      _backButton, _forwardButton, _reloadButton, _stopButton,
-      _leadingShareButton
-    ]];
-  } else if (IsNextOldDesignEnabled()) {
-    _leadingStackView = [self makeStackViewWithButtons:@[
-      _backButton,
-      _forwardButton,
-      _reloadButton,
-      _stopButton,
-    ]];
-  } else {
-    _leadingStackView = [self makeStackViewWithButtons:@[
-      _navigationButtonsContainer,
-      _reloadButton,
-      _stopButton,
-    ]];
+  _leadingStackView = [self makeStackViewWithButtons:@[
+    _backButton, _forwardButton, _reloadButton, _stopButton, _leadingShareButton
+  ]];
+  if (IsActorEnabled()) {
+    _disabledNavigationTapRecognizer =
+        [self.buttonActions disabledNavigationTapRecognizerForButtons:@[
+          _backButton, _forwardButton, _reloadButton, _stopButton
+        ]];
+    _disabledNavigationTapRecognizer.enabled = _actorControlled;
+    [_leadingStackView addGestureRecognizer:_disabledNavigationTapRecognizer];
+  }
+  if (_actorControlled) {
+    [self updateNavigationButtonsAccessibilityHints];
   }
   _trailingStackView = [self makeStackViewWithButtons:@[
     _assistantButton, _trailingShareButton, _tabGridButton, _toolsMenuButton
   ]];
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _allButtons = @[
-      _backButton, _forwardButton, _reloadButton, _stopButton,
-      _leadingShareButton, _trailingShareButton, _assistantButton,
-      _tabGridButton, _toolsMenuButton
-    ];
-  } else if (IsNextOldDesignEnabled()) {
-    _allButtons = @[
-      _backButton, _forwardButton, _reloadButton, _stopButton,
-      _trailingShareButton, _assistantButton, _tabGridButton, _toolsMenuButton
-    ];
-  } else {
-    _allButtons = @[
-      _navigationButtonsContainer, _reloadButton, _stopButton,
-      _trailingShareButton, _assistantButton, _tabGridButton, _toolsMenuButton
-    ];
-  }
+  _allButtons = @[
+    _backButton, _forwardButton, _reloadButton, _stopButton,
+    _leadingShareButton, _trailingShareButton, _assistantButton, _tabGridButton,
+    _toolsMenuButton
+  ];
 
   [self setUpGlassEffectHierarchy];
 
@@ -2152,23 +2084,20 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
       constraintEqualToAnchor:self.view.widthAnchor];
   widthConstraint.priority = UILayoutPriorityRequired - 1;
 
-  if (!IsNextOldDesignEnabled()) {
+  if (IsGlassToolbarEnabled()) {
     [_locationBarContainer.widthAnchor
         constraintLessThanOrEqualToConstant:kLocationBarMaxWidth]
         .active = YES;
-  }
-
-  if (IsNextOldDesignEnabled()) {
+    _leadingStackLeadingConstraint = [_leadingStackView.leadingAnchor
+        constraintEqualToAnchor:self.view.leadingAnchor];
+    _trailingStackTrailingConstraint = [self.view.trailingAnchor
+        constraintEqualToAnchor:_trailingStackView.trailingAnchor];
+  } else {
     _leadingStackLeadingConstraint = [_leadingStackView.leadingAnchor
         constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor];
     _trailingStackTrailingConstraint =
         [self.view.safeAreaLayoutGuide.trailingAnchor
             constraintEqualToAnchor:_trailingStackView.trailingAnchor];
-  } else {
-    _leadingStackLeadingConstraint = [_leadingStackView.leadingAnchor
-        constraintEqualToAnchor:self.view.leadingAnchor];
-    _trailingStackTrailingConstraint = [self.view.trailingAnchor
-        constraintEqualToAnchor:_trailingStackView.trailingAnchor];
   }
   _leadingStackLeadingConstraint.active = YES;
   _trailingStackTrailingConstraint.active = YES;
@@ -2183,11 +2112,12 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     [_locationBarContainer.trailingAnchor
         constraintEqualToAnchor:_trailingStackView.leadingAnchor
                        constant:-locationBarMargin],
+    widthConstraint,
   ];
 
-  CGFloat regularMargin = IsNextOldDesignEnabled()
-                              ? kLegacyLocationBarStackViewMarginRegularRegular
-                              : kLocationBarStackViewMarginRegularRegular;
+  CGFloat regularMargin = IsGlassToolbarEnabled()
+                              ? kLocationBarStackViewMarginRegularRegular
+                              : kLegacyLocationBarStackViewMarginRegularRegular;
   _regularRegularConstraints = @[
     [_locationBarContainer.leadingAnchor
         constraintGreaterThanOrEqualToAnchor:_leadingStackView.trailingAnchor
@@ -2240,26 +2170,7 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   [NSLayoutConstraint deactivateConstraints:_landscapeOrientationConstraints];
   [NSLayoutConstraint deactivateConstraints:_regularRegularConstraints];
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    if (IsRegularXRegularSizeClass(self)) {
-      [NSLayoutConstraint activateConstraints:_regularRegularConstraints];
-    } else if (IsIPhoneLandscape(self)) {
-      [NSLayoutConstraint activateConstraints:_landscapeOrientationConstraints];
-    } else {
-      [NSLayoutConstraint activateConstraints:_portraitOrientationConstraints];
-    }
-  } else if (IsNextOldDesignEnabled()) {
-    if (IsRegularXRegularSizeClass(self)) {
-      _forwardButton.hidden = NO;
-      [NSLayoutConstraint activateConstraints:_regularRegularConstraints];
-    } else if (IsIPhoneLandscape(self)) {
-      _forwardButton.hidden = !_forwardButton.enabled;
-      [NSLayoutConstraint activateConstraints:_landscapeOrientationConstraints];
-    } else {
-      _forwardButton.hidden = !_forwardButton.enabled;
-      [NSLayoutConstraint activateConstraints:_portraitOrientationConstraints];
-    }
-  } else if (IsRegularXRegularSizeClass(self)) {
+  if (IsRegularXRegularSizeClass(self)) {
     [NSLayoutConstraint activateConstraints:_regularRegularConstraints];
   } else if (IsIPhoneLandscape(self)) {
     [NSLayoutConstraint activateConstraints:_landscapeOrientationConstraints];
@@ -2286,87 +2197,6 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
               action:@selector(showComposebox)];
   [fakeOmniboxTarget addGestureRecognizer:tapRecognizer];
   return fakeOmniboxTarget;
-}
-
-// Handles back button tap.
-- (void)backButtonTapped {
-  if (_NTPVisible) {
-    base::RecordAction(base::UserMetricsAction("MobileToolbarBackOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarBack"));
-
-  [self.mutator goBack];
-}
-
-// Handles forward button tap.
-- (void)forwardButtonTapped {
-  if (_NTPVisible) {
-    base::RecordAction(base::UserMetricsAction("MobileToolbarForwardOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarForward"));
-
-  [self.mutator goForward];
-}
-
-// Handles reload button tap.
-- (void)reloadButtonTapped {
-  if (_NTPVisible) {
-    base::RecordAction(base::UserMetricsAction("MobileToolbarReloadOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarReload"));
-  [self.mutator reload];
-}
-
-// Handles stop button tap.
-- (void)stopButtonTapped {
-  if (_NTPVisible) {
-    base::RecordAction(base::UserMetricsAction("MobileToolbarStopOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarStop"));
-  [self.mutator stop];
-}
-
-// Handles share button tap.
-- (void)shareButtonTapped:(UIView*)sender {
-  if (_NTPVisible) {
-    base::RecordAction(base::UserMetricsAction("MobileToolbarShareMenuOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarShareMenu"));
-  [self.activityServiceHandler showShareSheetFromShareButton:sender];
-}
-
-// Handles assistant button tap.
-- (void)assistantButtonTapped {
-  if (_NTPVisible) {
-    base::RecordAction(
-        base::UserMetricsAction("MobileToolbarShowAssistantOnNTP"));
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarShowAssistant"));
-  [self.mutator assistantButtonTapped];
-}
-
-// Handles tools menu button tap.
-- (void)toolsMenuButtonTapped {
-  [self.mutator recordUserActionsForToolsMenuTapped];
-  [self.popupMenuHandler showToolsMenuPopup];
-}
-
-// Handles tab grid button touch down.
-- (void)tabGridTouchDown {
-  [IntentDonationHelper donateIntent:IntentType::kOpenTabGrid];
-  [self.sceneHandler prepareTabSwitcher];
-}
-
-// Handles tab grid button touch up.
-- (void)tabGridTouchUp {
-  if (_NTPVisible) {
-    base::RecordAction(
-        base::UserMetricsAction("MobileToolbarShowStackViewOnNTP"));
-    RecordHomeAction(IOSHomeActionType::kTabSwitcher, _isStartSurface);
-  }
-  base::RecordAction(base::UserMetricsAction("MobileToolbarShowStackView"));
-
-  [self.sceneHandler displayTabGridInMode:TabGridOpeningMode::kDefault];
 }
 
 // Returns whether the toolbar should be hidden. The toolbar is typically hidden
@@ -2465,6 +2295,8 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
     _glassBackgroundContainer.hidden = !_hasOmnibox;
     _glassBackgroundView.hidden = !_hasOmnibox;
   }
+  _collapsedToolbarButton.hidden =
+      !_hasOmnibox || _fullscreenProgress > kFullscreenCollapsedThreshold;
   [self updateSeparatorVisibility];
   [self.toolbarHeightDelegate toolbarsHeightChanged];
 }
@@ -2546,34 +2378,37 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   }
 
   BOOL hideToolbar = [self shouldHideToolbar];
+  // The vertical sidebar's buttons own these guides while it shows them.
+  BOOL hideControlButtons =
+      hideToolbar || _controlButtonsHiddenForVerticalSidebar;
 
-  [self updateGuide:kToolsMenuGuide withView:_toolsMenuButton hide:hideToolbar];
+  [self updateGuide:kToolsMenuGuide
+           withView:_toolsMenuButton
+               hide:hideControlButtons];
 
   [self updateGuide:kBackButtonGuide
            withView:_backButton
-               hide:hideToolbar || _backButton.isHidden];
+               hide:hideControlButtons || _backButton.isHidden];
   [self updateGuide:kForwardButtonGuide
            withView:_forwardButton
-               hide:hideToolbar || _forwardButton.isHidden];
+               hide:hideControlButtons || _forwardButton.isHidden];
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    // The leading share button in the toolbar is visible in a window with
-    // compact width and regular height).
-    BOOL isLeadingShareVisibleInLayout =
-        !IsCompactHeight(self) && IsCompactWidth(self);
-    BOOL hideLeadingShare = hideToolbar || !isLeadingShareVisibleInLayout ||
-                            _leadingShareButton.forceHidden;
-    [self updateGuide:kShareButtonGuide
-             withView:_leadingShareButton
-                 hide:hideLeadingShare];
-  }
+  // The leading share button in the toolbar is visible in a window with
+  // compact width and regular height).
+  BOOL isLeadingShareVisibleInLayout =
+      !IsCompactHeight(self) && IsCompactWidth(self);
+  BOOL hideLeadingShare = hideToolbar || !isLeadingShareVisibleInLayout ||
+                          _leadingShareButton.forceHidden;
+  [self updateGuide:kShareButtonGuide
+           withView:_leadingShareButton
+               hide:hideLeadingShare];
 
-  // The toolbar share button is only visible in compact height (or in
-  // Regular-Regular when NextOldDesign is enabled); otherwise, the location bar
-  // steady view owns `kShareButtonGuide`.
+  // The trailing share button is only visible in compact height (or in
+  // Regular-Regular when glass toolbar is disabled); otherwise, the leading
+  // share button owns `kShareButtonGuide` in compact width.
   BOOL isTrailingShareVisibleInLayout =
       IsCompactHeight(self) ||
-      (IsNextOldDesignEnabled() && IsRegularXRegularSizeClass(self));
+      (!IsGlassToolbarEnabled() && IsRegularXRegularSizeClass(self));
   BOOL hideShare = hideToolbar || !isTrailingShareVisibleInLayout ||
                    _trailingShareButton.forceHidden;
   [self updateGuide:kShareButtonGuide
@@ -2592,6 +2427,15 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   [self updateTabSwitcherGuide];
 }
 
+// Shows the reload or the stop button for the loading state, unless the
+// control buttons are hidden for the vertical sidebar.
+- (void)updateLoadingButtonsHidden {
+  _reloadButton.forceHidden =
+      _controlButtonsHiddenForVerticalSidebar || _isLoading;
+  _stopButton.forceHidden =
+      _controlButtonsHiddenForVerticalSidebar || !_isLoading;
+}
+
 // Conditionally registers the Tab Switcher layout guide.
 // It should only be registered to the toolbar if the App Bar is not visible.
 - (void)updateTabSwitcherGuide {
@@ -2605,6 +2449,29 @@ CGFloat ButtonAlphaForProgress(CGFloat progress) {
   [self updateGuide:kTabSwitcherGuide
            withView:_tabGridButton
                hide:hideTabSwitcher];
+}
+
+// Updates the VoiceOver accessibility hints of the navigation buttons based on
+// `_actorControlled`.
+- (void)updateNavigationButtonsAccessibilityHints {
+  if (!self.isViewLoaded) {
+    return;
+  }
+  if (_actorControlled) {
+    NSString* actorHint = l10n_util::GetNSString(
+        IDS_IOS_ACTOR_OVERLAY_INTERACTION_LIMITED_SNACKBAR);
+    _backButton.accessibilityHint = actorHint;
+    _forwardButton.accessibilityHint = actorHint;
+    _reloadButton.accessibilityHint = actorHint;
+    _stopButton.accessibilityHint = actorHint;
+    return;
+  }
+  _backButton.accessibilityHint =
+      l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_BACK);
+  _forwardButton.accessibilityHint =
+      l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_FORWARD);
+  _reloadButton.accessibilityHint = nil;
+  _stopButton.accessibilityHint = nil;
 }
 
 @end

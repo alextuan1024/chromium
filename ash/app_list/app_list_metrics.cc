@@ -25,6 +25,7 @@
 #include "base/notreached.h"
 #include "base/strings/strcat.h"
 #include "ui/compositor/compositor.h"
+#include "ui/display/screen.h"
 
 namespace ash {
 
@@ -394,8 +395,6 @@ bool IsCommandIdAnAppLaunch(int command_id_number) {
     case CommandId::MENU_CLOSE:
     case CommandId::SWAP_WITH_NEXT:
     case CommandId::SWAP_WITH_PREVIOUS:
-    // Used by AppMenuModelAdapter
-    case CommandId::NOTIFICATION_CONTAINER:
     // Used by CrostiniShelfContextMenu.
     case CommandId::CROSTINI_USE_LOW_DENSITY:
     case CommandId::CROSTINI_USE_HIGH_DENSITY:
@@ -425,6 +424,7 @@ bool IsCommandIdAnAppLaunch(int command_id_number) {
     case CommandId::DEPRECATED_MENU_PIN:
     case CommandId::DEPRECATED_MENU_NEW_WINDOW:
     case CommandId::DEPRECATED_MENU_NEW_INCOGNITO_WINDOW:
+    case CommandId::DEPRECATED_NOTIFICATION_CONTAINER:
     case CommandId::DEPRECATED_LAUNCH_TYPE_PINNED_TAB:
     case CommandId::DEPRECATED_LAUNCH_TYPE_REGULAR_TAB:
     case CommandId::DEPRECATED_LAUNCH_TYPE_WINDOW:

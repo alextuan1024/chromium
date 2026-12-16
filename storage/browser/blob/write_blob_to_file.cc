@@ -181,6 +181,12 @@ mojom::WriteBlobToFileResult CopyFileAndMaybeWriteTimeModified(
       base::DeleteFile(copy_to);
       return mojom::WriteBlobToFileResult::kIOError;
     }
+    // The destination must always be the same size after the copy (see
+    // crbug.com/513713744).
+    if (base::GetFileSize(copy_to) != size) {
+      base::DeleteFile(copy_to);
+      return mojom::WriteBlobToFileResult::kInvalidBlob;
+    }
     // TODO(crbug.com/503013398): Flush `copy_to` if `flush_on_close` is true.
     return last_modified
                ? SetFileModificationTime(copy_to, last_modified.value())
@@ -327,9 +333,8 @@ void WriteConstructedBlobToFile(
       snapshot->items().front()->type() == BlobDataItem::Type::kFile) {
     const BlobDataItem& item = *snapshot->items().front();
     bool enforce_exact_size = false;
-    if (item.length() == blink::BlobUtils::kUnknownSize) {
-      // The blob system uses a special value (max uint64_t) to denote an
-      // unknown file size. This means the whole file should be copied.
+    if (!item.length()) {
+      // An unknown file size means the whole file should be copied.
       // `CopyFileAndMaybeWriteTimeModified()` enforces that the file size is
       // exactly `expected_size`.
       CHECK_EQ(item.offset(), 0u);
@@ -362,7 +367,7 @@ void WriteConstructedBlobToFile(
   }
 
   // Only single-file blobs can have an unknown size.
-  CHECK(blob_handle->size() != blink::BlobUtils::kUnknownSize);
+  CHECK(blob_handle->size());
   if (blob_handle->size() != expected_size) {
     std::move(callback).Run(mojom::WriteBlobToFileResult::kInvalidBlob);
     return;

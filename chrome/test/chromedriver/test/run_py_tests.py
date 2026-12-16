@@ -98,6 +98,14 @@ if util.IsLinux():
 
 _ELEMENT_REF_REGEX = r'f\.[a-zA-Z0-9]+\.d\.[a-zA-Z0-9]+\.e\.\d+'
 
+# Default host-resolver-rules switch that makes any non-localhost hostname fail
+# to resolve, to prevent accidental access of external sites by tests.
+_DEFAULT_HOST_RESOLVER_RULES_SWITCH = (
+  '--host-resolver-rules='
+  'MAP * ^NOTFOUND, EXCLUDE localhost, EXCLUDE *.localhost, '
+  'EXCLUDE 127.0.0.1, EXCLUDE ::1'
+)
+
 _NEGATIVE_FILTER = [
   # This test is too flaky on the bots, but seems to run perfectly fine
   # on developer workstations.
@@ -220,6 +228,8 @@ _BROWSER_AND_PLATFORM_SPECIFIC_FILTER['chrome-headless-shell']['mac'] = [
 _BROWSER_AND_PLATFORM_SPECIFIC_FILTER['chrome-headless-shell']['win'] = [
   # https://crbug.com/40176424
   'ChromeDriverTest.testWindowFullScreenHeadless',
+  # https://crbug.com/592805675
+  'ChromeDriverSiteIsolation.testNestedCrossSiteIframeTreesAfterConsent',
 ]
 
 _DESKTOP_NEGATIVE_FILTER = [
@@ -291,6 +301,8 @@ _ANDROID_NEGATIVE_FILTER['chrome'] = _NEGATIVE_FILTER + [
   'ChromeLogPathCapabilityTest.testChromeLogPath',
   # Connecting to running browser is not supported on Android.
   'RemoteBrowserTest.*',
+  # Android does not support command line switches, which this test needs.
+  'ChromeDriverSiteIsolation.testNestedCrossSiteIframeTreesAfterConsent',
   # Don't enable perf testing on Android yet.
   'PerfTest.*',
   # Android doesn't support multiple sessions on one device.
@@ -570,9 +582,17 @@ class ChromeDriverBaseTest(unittest.TestCase):
     browser_name=None,
     **kwargs,
   ):
-    kwargs.setdefault('chrome_switches', []).append(
-      '--force-device-scale-factor=1'
-    )
+    switches = list(kwargs.get('chrome_switches') or [])
+    switches.append('--force-device-scale-factor=1')
+    # If a test does not specify its own host-resolver-rules, supply a default
+    # that makes any non localhost fail to resolve, to prevent accidental
+    # access of external sites by tests.
+    if not any(
+      s.strip().removeprefix('--').startswith('host-resolver-rules=')
+      for s in switches
+    ):
+      switches.append(_DEFAULT_HOST_RESOLVER_RULES_SWITCH)
+    kwargs['chrome_switches'] = switches
     if server_url is None:
       server_url = _CHROMEDRIVER_SERVER_URL
     if server_pid is None:
@@ -2959,6 +2979,36 @@ class ChromeDriverTest(ChromeDriverBaseTestWithWebServer):
         chromedriver.InvalidArgument, elem.SendKeys, "/blah/blah/blah"
       )
 
+  def testSendKeysToMultipleInputFileElementAppends(self):
+    """Files sent to a multi-file input are appended to previously sent files.
+
+    ChromeDriver only re-sends previously selected files that it uploaded
+    itself, matching the paths reported by the renderer against the paths it
+    sent (crbug.com/586651946). The first path uses forward slashes, which on
+    Windows checks that the path is reported back verbatim.
+    """
+    if _ANDROID_PACKAGE_KEY:
+      return
+    first_file = os.path.join(_TEST_DATA_DIR, 'anchor_download_test.png')
+    second_file = os.path.join(_TEST_DATA_DIR, 'empty.html')
+    if util.IsWindows():
+      first_file = first_file.replace('\\', '/')
+
+    self._driver.Load(
+      ChromeDriverTest.GetHttpUrlForFile('/chromedriver/file_input.html')
+    )
+    elem = self._driver.FindElement('css selector', '#id_file')
+    self._driver.ExecuteScript(
+      'document.getElementById("id_file").multiple = true;'
+    )
+    elem.SendKeys(first_file)
+    elem.SendKeys(second_file)
+    names = self._driver.ExecuteScript(
+      'return Array.from(document.getElementById("id_file").files)'
+      '.map(f => f.name);'
+    )
+    self.assertEqual(['anchor_download_test.png', 'empty.html'], names)
+
   def testSendKeysToNonTypeableInputElement(self):
     self._driver.Load("about:blank")
     self._driver.ExecuteScript(
@@ -4699,7 +4749,11 @@ class ChromeDriverTest(ChromeDriverBaseTestWithWebServer):
     self._driver.Load(self.GetHttpUrlForFile('/chromedriver/empty.html'))
     different_domain = self._driver.NewWindow()['handle']
     self._driver.SwitchToWindow(different_domain)
-    self._driver.Load('https://google.com')
+    self._driver.Load(
+      self.ReplaceHostName(
+        self.GetHttpUrlForFile('/chromedriver/empty.html'), 'localhost'
+      )
+    )
     self._driver.SetPermission(
       {'descriptor': {'name': 'geolocation'}, 'state': 'denied'}
     )
@@ -4733,7 +4787,7 @@ class ChromeDriverTest(ChromeDriverBaseTestWithWebServer):
       'minPinLength',
       'credBlob',
       'prf',
-      'cmtgKey',
+      'cmtgKeys',
     ]:
       self.assertEqual(
         is_desktop, self._driver.capabilities['webauthn:extension:' + extension]
@@ -5997,7 +6051,7 @@ class ChromeDriverSecureContextTest(ChromeDriverBaseTestWithWebServer):
       hasResidentKey=True,
       hasUserVerification=True,
       isUserVerified=True,
-      extensions=['cmtgKey'],
+      extensions=['cmtgKeys'],
     )
 
     safe_credential_id = self.URLSafeBase64Encode("cred-safe")
@@ -6044,13 +6098,13 @@ class ChromeDriverSecureContextTest(ChromeDriverBaseTestWithWebServer):
         transports: ["usb"],
       }, {
         extensions: {
-          cmtgKey: true,
+          cmtgKeys: true,
         }
       }).then(done);
     """
     result = self._driver.ExecuteAsyncScript(assert_script)
     self.assertEqual("OK", result['status'])
-    self.assertIn('cmtgKey', result['extensions'])
+    self.assertIn('cmtgKeys', result['extensions'])
 
     # Verify the store now has 2 CMTG keys and active index is updated.
     credentials = self._driver.GetCredentials(authenticatorId)
@@ -6071,7 +6125,7 @@ class ChromeDriverSecureContextTest(ChromeDriverBaseTestWithWebServer):
       hasResidentKey=True,
       hasUserVerification=True,
       isUserVerified=True,
-      extensions=['cmtgKey'],
+      extensions=['cmtgKeys'],
     )
 
     # Try adding a credential with cmtgKeys not being a list.
@@ -7102,7 +7156,14 @@ class ChromeDriverSiteIsolation(ChromeDriverBaseTestWithWebServer):
   """
 
   def setUp(self):
-    self._driver = self.CreateDriver(chrome_switches=['--site-per-process'])
+    self._driver = self.CreateDriver(
+      chrome_switches=[
+        '--site-per-process',
+        # Any host name resolves to the test server, e.g. to load cross-site
+        # frames from made-up hosts.
+        '--host-resolver-rules=MAP * 127.0.0.1',
+      ]
+    )
 
   def testCanClickOOPIF(self):
     """Test that you can click into an Out of Process I-Frame (OOPIF).
@@ -7146,6 +7207,134 @@ class ChromeDriverSiteIsolation(ChromeDriverBaseTestWithWebServer):
     a_inner.Click()
     frame_url = self._driver.ExecuteScript('return window.location.href')
     self.assertTrue(frame_url.endswith('#two'))
+
+  def testNestedCrossSiteIframeTreesAfterConsent(self):
+    """Regression test for crbug.com/574174045.
+
+    Emulates an ad-supported page once its cookie consent is accepted: the
+    consent unlocks ad "user sync" scripts, each creating a tree of nested
+    cross-site iframes. ChromeDriver auto-attaches to the nested OOPIFs only
+    after connecting to their parent OOPIF, and it used to connect to them
+    recursively, overflowing the stack.
+    """
+    # 16 trees of 15 OOPIFs: 240 OOPIFs, well above the ~190 nesting levels
+    # that overflowed the 1 MiB stack of the session thread on Windows.
+    top_level_count, depth, fanout = 16, 3, 2
+    frame_count = top_level_count * sum(fanout**d for d in range(depth + 1))
+    # Number of frames whose document ran, i.e. that were committed. The web
+    # server runs the callback for one request at a time.
+    loaded_frame_count = 0
+
+    def OnFrameLoaded(request):
+      nonlocal loaded_frame_count
+      loaded_frame_count += 1
+      return {'Cache-Control': 'no-store'}, b'ok'
+
+    self._http_server.SetCallbackForPath('/frame_loaded', OnFrameLoaded)
+    self.addCleanup(self._http_server.SetCallbackForPath, '/frame_loaded', None)
+    self._http_server.SetDataForPath(
+      '/sync_frame.html',
+      b'''<!DOCTYPE html>
+      <html><body><script>
+      const params = new URLSearchParams(location.search);
+      const depth = Number(params.get('depth'));
+      const fanout = Number(params.get('fanout'));
+      for (let i = 0; depth > 0 && i < fanout; ++i) {
+        // The host depends on the depth: every frame is cross-site with its
+        // parent, hence out-of-process.
+        const host = `sync${i}.level${depth - 1}.test`;
+        const iframe = document.createElement('iframe');
+        iframe.src = `http://${host}:${location.port}/sync_frame.html` +
+            `?depth=${depth - 1}&fanout=${fanout}`;
+        document.body.appendChild(iframe);
+      }
+      const maxRetries = 10;
+      const reportLoaded = (attempt = 0) => {
+        fetch('/frame_loaded', {cache: 'no-store'})
+            .then((response) => {
+              if (!response.ok) {
+                throw new Error(response.status);
+              }
+            })
+            .catch(() => {
+              if (attempt < maxRetries) {
+                const delayMs = Math.min(100 * (2 ** attempt), 2000);
+                setTimeout(() => reportLoaded(attempt + 1), delayMs);
+              }
+            });
+      };
+      reportLoaded();
+      </script></body></html>''',
+    )
+    self._http_server.SetDataForPath(
+      '/consent_page.html',
+      bytes(
+        '''<!DOCTYPE html>
+      <html><body>
+      <button id="consent"
+          onclick="document.cookie = 'consent=1'">Accept all</button>
+      <script>
+      window.addEventListener('load', () => setTimeout(async () => {
+        if (!document.cookie.includes('consent=1')) {
+          return;
+        }
+        // Load trees in small batches so concurrent loopback connections stay
+        // below Windows 10's 200-connection listen backlog cap while still
+        // attaching all OOPIFs before ChromeDriver handles the burst.
+        const total = %d;
+        const batchSize = 4;
+        for (let start = 0; start < total; start += batchSize) {
+          const end = Math.min(start + batchSize, total);
+          const batchLoaded = [];
+          for (let i = start; i < end; ++i) {
+            const iframe = document.createElement('iframe');
+            batchLoaded.push(new Promise((resolve) => {
+              iframe.addEventListener('load', resolve, {once: true});
+              iframe.addEventListener('error', resolve, {once: true});
+            }));
+            iframe.src = `http://ads${i}.test:${location.port}/sync_frame.html` +
+                '?depth=%d&fanout=%d';
+            document.body.appendChild(iframe);
+          }
+          await Promise.all(batchLoaded);
+        }
+      }, 100));
+      </script>
+      </body></html>'''
+        % (top_level_count, depth, fanout),
+        'utf-8',
+      ),
+    )
+    url = self._http_server.GetUrl('www.publisher.test') + '/consent_page.html'
+    self._driver.Load(url)
+    self._driver.FindElement('css selector', '#consent').Click()
+    self._driver.Load(url)
+    # The crash needs the whole tree attached before ChromeDriver handles the
+    # attach burst, so wait for every frame to load while ChromeDriver is idle:
+    # any driver command would handle the burst of the frames loaded so far.
+    if not self.WaitForCondition(
+      lambda: loaded_frame_count >= frame_count, timeout=90
+    ):
+      self.fail(
+        'Expected %d frames to load, got %d' % (frame_count, loaded_frame_count)
+      )
+    window_handle = self._driver.GetCurrentWindowHandle()
+    for _ in range(3):
+      self._driver.SwitchToWindow(window_handle)
+      self._driver.GetTitle()
+      self.assertRaises(chromedriver.NoSuchAlert, self._driver.GetAlertMessage)
+    self.assertEqual(window_handle, self._driver.GetCurrentWindowHandle())
+    # The sessions of the nested OOPIFs were connected one after another while
+    # handling the burst. They must be usable: run a script in a frame at the
+    # deepest level.
+    for _ in range(depth + 1):
+      self._driver.SwitchToFrame(self._driver.FindElement('tag name', 'iframe'))
+    self.assertEqual(
+      0,
+      self._driver.ExecuteScript(
+        'return Number(new URLSearchParams(location.search).get("depth"))'
+      ),
+    )
 
   def testClickOnOverlayOverCrossOriginIframe(self):
     """Regression test for crbug.com/42321834 and duplicate 42322220."""
@@ -9021,6 +9210,7 @@ class ChromeDriverLogTest(CustomChromeDriverInstanceTest):
         chromedriver_server.GetPid(),
         chrome_binary=_CHROME_BINARY,
         http_timeout=_HTTP_TIMEOUT,
+        chrome_switches=[_DEFAULT_HOST_RESOLVER_RULES_SWITCH],
       )
       # Cause the renderer to crash.
       driver.SendCommandAndGetResult("Page.crash", {})
@@ -9202,6 +9392,8 @@ class RemoteBrowserTest(ChromeDriverBaseTest):
         '--no-first-run',
         '--use-mock-keychain',
         '--password-store=basic',
+        '--disable-background-networking',
+        _DEFAULT_HOST_RESOLVER_RULES_SWITCH,
         'data:,',
       ]
       process = subprocess.Popen(cmd)
@@ -9477,6 +9669,7 @@ class PureBidiTest(ChromeDriverBaseTestWithWebServer):
     chrome_switches.append('force-color-profile=srgb')
     # Resampling can change the distance of a synthetic scroll.
     chrome_switches.append('disable-features=ResamplingScrollEvents')
+    chrome_switches.append(_DEFAULT_HOST_RESOLVER_RULES_SWITCH)
     options['args'] = chrome_switches
     # TODO(crbug.com/40101714): Work around a bug with headless on Mac.
     if (
@@ -10568,18 +10761,12 @@ class CustomBidiMapperTest(CustomChromeDriverInstanceTest):
       _CHROMEDRIVER_BINARY, log_path=log_path, bidi_mapper_path=bidi_mapper_path
     )
 
-    driver = chromedriver.ChromeDriver(
+    return super().CreateDriver(
       server_url=chromedriver_server.GetUrl(),
       server_pid=chromedriver_server.GetPid(),
-      chrome_binary=_CHROME_BINARY,
-      http_timeout=_HTTP_TIMEOUT,
-      test_name=self.id(),
       web_socket_url=True,
-      browser_name=_BROWSER_NAME,
       **kwargs,
     )
-    self._drivers += [driver]
-    return driver
 
   def testInvalidCustomBidiMapperPath(self):
     # Test that an invalid bidi mapper path raises an exception.

@@ -20,7 +20,6 @@
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/lens/ui_bundled/lens_entrypoint.h"
 #import "ios/chrome/browser/lens_overlay/coordinator/lens_omnibox_client.h"
 #import "ios/chrome/browser/lens_overlay/coordinator/lens_omnibox_client_delegate.h"
@@ -51,7 +50,6 @@
 #import "ios/chrome/browser/lens_overlay/ui/lens_toolbar_consumer.h"
 #import "ios/chrome/browser/menu/ui_bundled/browser_action_factory.h"
 #import "ios/chrome/browser/omnibox/coordinator/omnibox_coordinator.h"
-#import "ios/chrome/browser/omnibox/model/chrome_omnibox_client_ios.h"
 #import "ios/chrome/browser/omnibox/public/omnibox_presentation_context.h"
 #import "ios/chrome/browser/omnibox/ui/omnibox_focus_delegate.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_presentation_context.h"
@@ -66,7 +64,6 @@
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
-#import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/lens_commands.h"
@@ -105,7 +102,7 @@ namespace {
 const int kExpectedExitAnimationCount = 2;
 
 // TODO(crbug.com/399297003): Use the value provided by the dynamic framework.
-// The ammount of padding needed to compensate for the top header.
+// The amount of padding needed to compensate for the top header.
 const CGFloat kTopHeaderPadding = 52;
 
 // The delay for showing the search with camera tooltip hint.
@@ -189,7 +186,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   /// Presenter for the lens container.
   LensOverlayContainerPresenter* _containerPresenter;
 
-  /// Constraints for the initial visible area layout guide.
+  /// Bottom constraint for `visibleAreaLayoutGuide`.
   NSLayoutConstraint* _bottomVisibleAreaConstraint;
 
   // The entrypoint associated with the current session.
@@ -497,6 +494,8 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
                                          completion(YES);
                                        }
                                      }];
+  // Refresh now that the container is in the window, before `-viewDidAppear:`.
+  [self refreshVisibleAreaBottomConstraint];
 }
 
 - (void)presentConsentFlow {
@@ -774,12 +773,14 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   }
 
   _associatedTabHelper->SetLensOverlayUIAttachedAndAlive(false);
+  _associatedTabHelper->SetSnapshotController(nullptr);
+  _associatedTabHelper->SetLensOverlayCommandsHandler(nil);
   _associatedTabHelper->RecordSheetDimensionState(SheetDimensionState::kHidden);
   _associatedTabHelper->ClearViewportSnapshot();
   _associatedTabHelper->UpdateSnapshot();
   if (self.browser &&
       IsLensOverlaySameTabNavigationEnabled(self.profile->GetPrefs())) {
-    _associatedTabHelper->ClearInvokationNavigationId();
+    _associatedTabHelper->ClearInvocationNavigationId();
   }
 }
 
@@ -987,13 +988,15 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
 }
 
 - (void)lensOverlayResultsPagePresenter:
-            (LensOverlayResultsPagePresenter*)presenter
+            (id<LensOverlayResultsPagePresenting>)presenter
         didAdjustVisibleAreaLayoutGuide:(UILayoutGuide*)visibleAreaLayoutGuide {
-  _bottomVisibleAreaConstraint.active = NO;
-  _bottomVisibleAreaConstraint =
-      [_selectionViewController.visibleAreaLayoutGuide.bottomAnchor
-          constraintEqualToAnchor:visibleAreaLayoutGuide.bottomAnchor];
-  [self refreshVisibleAreaBottomConstraint];
+  BOOL shouldTrackResultsSheet = ![self usesSidePanelPresentation] &&
+                                 [self isResultsBottomSheetCreated] &&
+                                 visibleAreaLayoutGuide != nil;
+  NSLayoutYAxisAnchor* targetAnchor =
+      shouldTrackResultsSheet ? visibleAreaLayoutGuide.bottomAnchor
+                              : [self defaultVisibleAreaBottomAnchor];
+  [self updateBottomVisibleAreaConstraintWithAnchor:targetAnchor];
 }
 
 - (void)lensOverlayResultsPagePresenter:
@@ -1009,7 +1012,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   // navigation (e.g., user taps the "Learn More" button) to preserve the
   // current state.
   if (_associatedTabHelper) {
-    _associatedTabHelper->RecordViewportSnaphot();
+    _associatedTabHelper->RecordViewportSnapshot();
   }
   [_metricsRecorder recordOverflowMenuOpened];
 }
@@ -1022,7 +1025,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   // the storage until the web state is marked hidden, as by that point all
   // other updates should be issued.
   if (_associatedTabHelper) {
-    _associatedTabHelper->RecordViewportSnaphot();
+    _associatedTabHelper->RecordViewportSnapshot();
     _associatedTabHelper->RecordSheetDimensionState(
         _resultsPagePresenter.sheetDimension);
   }
@@ -1045,7 +1048,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
     return;
   }
 
-  _associatedTabHelper->RecordViewportSnaphot();
+  _associatedTabHelper->RecordViewportSnapshot();
   _associatedTabHelper->RecordSheetDimensionState(
       _resultsPagePresenter.sheetDimension);
   _associatedTabHelper->UpdateSnapshotStorage();
@@ -1303,7 +1306,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
 
   /// Record a snapshot of the current viewport before navigating to the URL.
   if (_associatedTabHelper) {
-    _associatedTabHelper->RecordViewportSnaphot();
+    _associatedTabHelper->RecordViewportSnapshot();
   }
 
   UIImage* viewportSnapshot =
@@ -1449,23 +1452,11 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
     return;
   }
 
-  if (IsFullscreenRefactoringEnabled()) {
-    id<FullscreenCommands> fullscreenHandler =
-        HandlerForProtocol(browser->GetCommandDispatcher(), FullscreenCommands);
-    [fullscreenHandler
-        exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
-                         animated:animated];
-  } else {
-    FullscreenController* fullscreenController =
-        FullscreenController::FromBrowser(browser);
-
-    if (animated) {
-      fullscreenController->ExitFullscreen(
-          FullscreenModeTransitionTrigger::kForcedByCode);
-    } else {
-      fullscreenController->ExitFullscreenWithoutAnimation();
-    }
-  }
+  id<FullscreenCommands> fullscreenHandler =
+      HandlerForProtocol(browser->GetCommandDispatcher(), FullscreenCommands);
+  [fullscreenHandler
+      exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                       animated:animated];
 }
 
 // Enters the fullscreen state.
@@ -1474,9 +1465,13 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   if (!browser) {
     return;
   }
-  id<BrowserCoordinatorCommands> handler = HandlerForProtocol(
-      browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
-  [handler forceFullscreenMode:FullscreenModeTransitionTrigger::kForcedByCode];
+  // TODO(crbug.com/500414020): Force fullscreen with
+  // `ForceFullscreenFeature::kLensOverlay` instead of simply entering it.
+  id<FullscreenCommands> fullscreenHandler =
+      HandlerForProtocol(browser->GetCommandDispatcher(), FullscreenCommands);
+  [fullscreenHandler enterFullscreenWithTrigger:
+                         FullscreenModeTransitionTrigger::kForcedByLensOverlay
+                                       animated:YES];
 }
 
 // Ends the lifecycle of the presented result bottom sheet.
@@ -1493,6 +1488,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   _mediator.omniboxClient = nil;
   [_omniboxCoordinator stop];
   _omniboxCoordinator = nil;
+  [self refreshVisibleAreaBottomConstraint];
 }
 
 // Indicates whether the UI has been created.
@@ -1561,26 +1557,15 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
     return NO;
   }
 
-  FullscreenController* fullscreenController =
-      IsFullscreenRefactoringEnabled()
-          ? nullptr
-          : FullscreenController::FromBrowser(browser);
-
   FullscreenBrowserAgent* fullscreenAgent =
-      IsFullscreenRefactoringEnabled()
-          ? FullscreenBrowserAgent::FromBrowser(browser)
-          : nullptr;
-
+      FullscreenBrowserAgent::FromBrowser(browser);
   id<FullscreenCommands> fullscreenHandler =
-      IsFullscreenRefactoringEnabled()
-          ? HandlerForProtocol(browser->GetCommandDispatcher(),
-                               FullscreenCommands)
-          : nil;
+      HandlerForProtocol(browser->GetCommandDispatcher(), FullscreenCommands);
 
   _associatedTabHelper->SetSnapshotController(
       std::make_unique<LensOverlaySnapshotController>(
-          SnapshotTabHelper::FromWebState(activeWebState), fullscreenController,
-          fullscreenAgent, fullscreenHandler, sceneWindow,
+          SnapshotTabHelper::FromWebState(activeWebState), fullscreenAgent,
+          fullscreenHandler, sceneWindow,
           IsCurrentLayoutBottomOmnibox(browser)));
 
   return YES;
@@ -1600,6 +1585,7 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   _associatedTabHelper->CaptureFullscreenSnapshot(base::BindOnce(completion));
 }
 
+// Creates `visibleAreaLayoutGuide` and pins its top and horizontal edges.
 - (void)createVisibleAreaLayoutGuideIfNeeded {
   if (!_containerViewController || !_selectionViewController ||
       _selectionViewController.visibleAreaLayoutGuide) {
@@ -1610,62 +1596,89 @@ const base::TimeDelta kSearchWithCameraTooltipHintDelay = base::Seconds(2.0);
   [_selectionViewController.view addLayoutGuide:visibleAreaLayoutGuide];
   _selectionViewController.visibleAreaLayoutGuide = visibleAreaLayoutGuide;
 
-  UILayoutGuide* visibleAreaGuide =
-      _selectionViewController.visibleAreaLayoutGuide;
-  NSLayoutYAxisAnchor* bottomAnchor = [self defaultVisibleAreaBottomAnchor];
-  NSLayoutConstraint* defaultBottomConstraint =
-      [visibleAreaGuide.bottomAnchor constraintEqualToAnchor:bottomAnchor];
-  defaultBottomConstraint.priority = UILayoutPriorityDefaultHigh;
-
-  [NSLayoutConstraint activateConstraints:@[
-    defaultBottomConstraint,
-    [visibleAreaGuide.topAnchor
-        constraintEqualToAnchor:_selectionViewController.view.topAnchor],
-    [visibleAreaGuide.leadingAnchor
-        constraintEqualToAnchor:_selectionViewController.view.leadingAnchor],
-    [visibleAreaGuide.trailingAnchor
-        constraintEqualToAnchor:_selectionViewController.view.trailingAnchor],
-  ]];
+  AddSameConstraintsToSides(visibleAreaLayoutGuide,
+                            _selectionViewController.view,
+                            LayoutSides::kTop | LayoutSides::kHorizontal);
 }
 
-// Returns the default visible area bottom anchor.
-- (NSLayoutYAxisAnchor*)defaultVisibleAreaBottomAnchor {
-  BOOL snapToAppBarAllowed =
-      IsChromeNextIaEnabled() && IsFullscreenRefactoringEnabled();
-  BOOL usesSidePanel =
-      lens::ResultPagePresentationFor(self.baseViewController) ==
-      lens::ResultPagePresentationType::kSidePanel;
-  BOOL appBarAtBottom =
-      self.browser->GetSceneState().layoutState.appBarPosition ==
-      AppBarPosition::kBottom;
-  BOOL viewInWindow = _selectionViewController.view.window != nil;
-  BOOL shouldSnapToAppBar =
-      snapToAppBarAllowed && appBarAtBottom && viewInWindow && !usesSidePanel;
+// Returns YES if the results page is displayed in a side panel.
+- (BOOL)usesSidePanelPresentation {
+  return lens::ResultPagePresentationFor(self.baseViewController) ==
+         lens::ResultPagePresentationType::kSidePanel;
+}
 
-  if (shouldSnapToAppBar) {
-    LayoutGuideCenter* layoutGuideCenter =
-        LayoutGuideCenterForBrowser(self.browser);
-    UIView* appBarView =
-        [layoutGuideCenter referencedViewUnderName:kAppBarGuide];
-    if (appBarView) {
-      return appBarView.topAnchor;
-    }
+// Returns YES if the overlay is hosted in the browser with a bottom App Bar.
+- (BOOL)canSnapVisibleAreaToAppBar {
+  if (!IsChromeNextIaEnabled() || !self.browser) {
+    return NO;
+  }
+  // Skip App Bar anchoring when hosted outside `self.baseViewController` (e.g.
+  // `kFREPromo` or modal LVF).
+  return self.browser->GetSceneState().layoutState.appBarPosition ==
+             AppBarPosition::kBottom &&
+         _selectionViewController.view.window != nil &&
+         _containerViewController.parentViewController ==
+             self.baseViewController &&
+         ![self usesSidePanelPresentation];
+}
+
+// Returns the bottom App Bar's top anchor if it overlaps the overlay, or the
+// selection view's bottom anchor otherwise.
+- (NSLayoutYAxisAnchor*)defaultVisibleAreaBottomAnchor {
+  UIView* selectionView = _selectionViewController.view;
+  Browser* browser = self.browser;
+  if (!browser || ![self canSnapVisibleAreaToAppBar]) {
+    return selectionView.bottomAnchor;
   }
 
-  return _selectionViewController.view.bottomAnchor;
+  UIView* appBarView = [LayoutGuideCenterForBrowser(browser)
+      referencedViewUnderName:kAppBarGuide];
+  // Require a shared window to avoid an Auto Layout common-ancestor crash.
+  if (appBarView && appBarView.window == selectionView.window) {
+    return appBarView.topAnchor;
+  }
+  return selectionView.bottomAnchor;
 }
 
-// Refreshes the visible area layout guide, to ensure that it takes into account
-// the AppBar when it overlaps the browser.
-- (void)refreshVisibleAreaBottomConstraint {
+// Anchors `visibleAreaLayoutGuide`'s bottom to `bottomAnchor` if changed.
+- (void)updateBottomVisibleAreaConstraintWithAnchor:
+    (NSLayoutYAxisAnchor*)bottomAnchor {
   [self createVisibleAreaLayoutGuideIfNeeded];
-  // Only update selection VC's visible area layout guide if results bottom
-  // sheet is not currently visible or if it's a side panel.
-  BOOL usesSidePanel =
-      lens::ResultPagePresentationFor(self.baseViewController) ==
-      lens::ResultPagePresentationType::kSidePanel;
-  BOOL snapToEdges = usesSidePanel || !self.isResultsBottomSheetCreated;
-  _bottomVisibleAreaConstraint.active = !snapToEdges;
+  UILayoutGuide* visibleAreaGuide =
+      _selectionViewController.visibleAreaLayoutGuide;
+  if (!visibleAreaGuide || !bottomAnchor) {
+    return;
+  }
+
+  BOOL alreadyAnchored =
+      _bottomVisibleAreaConstraint.active &&
+      [_bottomVisibleAreaConstraint.secondAnchor isEqual:bottomAnchor];
+  if (alreadyAnchored) {
+    return;
+  }
+
+  _bottomVisibleAreaConstraint.active = NO;
+  _bottomVisibleAreaConstraint =
+      [visibleAreaGuide.bottomAnchor constraintEqualToAnchor:bottomAnchor];
+  _bottomVisibleAreaConstraint.active = YES;
+}
+
+// Updates `_bottomVisibleAreaConstraint` to the default anchor when no results
+// bottom sheet is active.
+- (void)refreshVisibleAreaBottomConstraint {
+  if (self.suspended) {
+    return;
+  }
+
+  BOOL needsRefresh = [self usesSidePanelPresentation] ||
+                      ![self isResultsBottomSheetCreated] ||
+                      !_bottomVisibleAreaConstraint.active;
+  if (!needsRefresh) {
+    return;
+  }
+
+  [self updateBottomVisibleAreaConstraintWithAnchor:
+            [self defaultVisibleAreaBottomAnchor]];
 }
 
 #pragma mark - Low memory warning

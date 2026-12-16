@@ -57,6 +57,7 @@
 class GURL;
 
 namespace base {
+class SingleThreadTaskRunner;
 class Time;
 }
 
@@ -593,8 +594,7 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
 
     // Returns true if this transaction can write headers to the entry.
     bool CanTransactionWriteResponseHeaders(Transaction* transaction,
-                                            bool is_partial,
-                                            bool is_match) const;
+                                            bool is_partial) const;
 
     // Returns the priority-based task runner, considering request priority
     // among all transactions.
@@ -665,6 +665,12 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
   static std::optional<std::string> GenerateCacheKeyInternal(
       const HttpRequestInfo& request,
       bool include_url);
+
+  // Returns the prioritized `base::SingleThreadTaskRunner` matching `priority`
+  // if `features::kNetTaskSchedulerHttpCache` is enabled. Falls back to the
+  // current default `base::SingleThreadTaskRunner`.
+  static const scoped_refptr<base::SingleThreadTaskRunner>& GetTaskRunner(
+      RequestPriority priority);
 
   // Generates a cache key for `request_info` and informs the backend it should
   // consider it used if it exists.
@@ -806,7 +812,7 @@ class NET_EXPORT HttpCache : public HttpTransactionFactory {
 
   // Processes either writer's failure to write response body or
   // headers_transactions's failure to write headers.
-  void ProcessEntryFailure(ActiveEntry* entry);
+  void ProcessEntryFailure(scoped_refptr<ActiveEntry> entry);
 
   // Resumes processing the queued transactions of |entry|.
   void ProcessQueuedTransactions(scoped_refptr<ActiveEntry> entry);

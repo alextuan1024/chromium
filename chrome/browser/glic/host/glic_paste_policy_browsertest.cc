@@ -27,8 +27,8 @@
 #include "chrome/browser/enterprise/data_controls/desktop_data_controls_dialog_test_helper.h"
 #include "chrome/browser/enterprise/data_protection/data_protection_clipboard_utils.h"
 #include "chrome/browser/enterprise/data_protection/paste_allowed_request.h"
+#include "chrome/browser/glic/host/glic_guest_contents_manager.h"
 #include "chrome/browser/glic/host/glic_web_client_access.h"
-#include "chrome/browser/glic/host/glic_web_client_manager.h"
 #include "chrome/browser/glic/host/glic_web_client_responsiveness_monitor.h"
 #include "chrome/browser/glic/host/glic_webui.mojom.h"
 #include "chrome/browser/glic/host/guest_util.h"
@@ -75,6 +75,7 @@
 #include "chrome/browser/enterprise/connectors/test/fake_content_analysis_delegate.h"
 #include "components/enterprise/connectors/core/cloud_content_scanning/clipboard_request_handler.h"
 #include "components/enterprise/connectors/core/features.h"
+#include "ui/base/clipboard/clipboard_format_type.h"
 #endif
 
 namespace glic {
@@ -154,25 +155,26 @@ class ControllableClipboardAnalysisDelegate
   }
 
   void FakeUploadClipboardDataForDeepScanning(
-      enterprise_connectors::ClipboardRequestHandler::Type type,
+      ui::ClipboardFormatType format_type,
       std::unique_ptr<enterprise_connectors::BinaryUploadRequest> request)
       override {
     if (!controller_) {
       FakeContentAnalysisDelegate::FakeUploadClipboardDataForDeepScanning(
-          type, std::move(request));
+          std::move(format_type), std::move(request));
       return;
     }
     controller_->HoldScan(
         base::BindOnce(&ControllableClipboardAnalysisDelegate::ResumeUpload,
-                       weak_factory_.GetWeakPtr(), type, std::move(request)));
+                       weak_factory_.GetWeakPtr(), std::move(format_type),
+                       std::move(request)));
   }
 
  private:
   void ResumeUpload(
-      enterprise_connectors::ClipboardRequestHandler::Type type,
+      ui::ClipboardFormatType format_type,
       std::unique_ptr<enterprise_connectors::BinaryUploadRequest> request) {
     FakeContentAnalysisDelegate::FakeUploadClipboardDataForDeepScanning(
-        type, std::move(request));
+        std::move(format_type), std::move(request));
   }
 
   raw_ptr<PendingClipboardScanController> controller_;
@@ -306,14 +308,14 @@ class GlicPastePolicyBrowserTest : public GlicBrowserTest {
   }
 
   void InstallBlockedNoticesRecorder(content::WebContents* glic_guest) {
-    ASSERT_TRUE(content::ExecJs(glic_guest, R"(
+    ASSERT_TRUE(content::ExecJs(glic_guest, R"js(
       (async () => {
         window.__capturedBlockedNotices = [];
         await window.client.getInitialized();
         window.client.browser.getDataTransferActionsBlockedNotices().subscribe(
             notice => window.__capturedBlockedNotices.push(notice));
       })()
-    )"));
+    )js"));
   }
 
   base::ListValue GetCapturedBlockedNotices(content::WebContents* glic_guest) {
@@ -423,10 +425,12 @@ IN_PROC_BROWSER_TEST_F(
         ]
       })"});
   ASSERT_TRUE(content::NavigateToURL(source_contents, eligible_url));
-  ASSERT_TRUE(content::ExecJs(
-      source_contents,
-      "const f = document.createElement('iframe'); f.id = 'sub'; "
-      "f.src = '/title2.html'; document.body.appendChild(f);"));
+  ASSERT_TRUE(content::ExecJs(source_contents, R"js(
+    const f = document.createElement('iframe');
+    f.id = 'sub';
+    f.src = '/title2.html';
+    document.body.appendChild(f);
+  )js"));
   ASSERT_TRUE(content::WaitForLoadStop(source_contents));
   content::RenderFrameHost* child_rfh =
       content::ChildFrameAt(source_contents->GetPrimaryMainFrame(), 0);
@@ -944,9 +948,9 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_NE(block_dialog.dialog_delegate(), nullptr);
   views::Widget* dialog_widget = block_dialog.dialog_delegate()->GetWidget();
   ASSERT_NE(dialog_widget, nullptr);
-  ASSERT_NE(instance->host().webui_contents(), nullptr);
+  ASSERT_NE(instance->host().active_web_contents(), nullptr);
   views::Widget* floaty_widget = views::Widget::GetTopLevelWidgetForNativeView(
-      instance->host().webui_contents()->GetNativeView());
+      instance->host().active_web_contents()->GetNativeView());
   views::Widget* browser_widget = views::Widget::GetWidgetForNativeWindow(
       GetBrowser()->GetWindow()->GetNativeWindow());
   ASSERT_NE(floaty_widget, nullptr);
@@ -1891,19 +1895,7 @@ IN_PROC_BROWSER_TEST_F(GlicPastePolicyBrowserTest,
   ASSERT_TRUE(base::test::RunUntil(
       [&]() { return ReadCurrentClipboardText() == u"warned secret"; }));
 
-  if (content::WebContents* outer_contents =
-          glic_guest->GetOuterWebContents()) {
-    outer_contents->Focus();
-    ASSERT_TRUE(content::ExecJs(outer_contents, R"js(
-      const webview = document.getElementById('guestFrame');
-      if (webview) {
-        webview.focus();
-        webview.shadowRoot?.querySelector('iframe')?.focus();
-      }
-    )js"));
-  } else {
-    glic_guest->Focus();
-  }
+  glic_guest->Focus();
   ASSERT_TRUE(content::ExecJs(glic_guest, R"js(
     const target = document.createElement('textarea');
     target.id = 'glic-paste-target';
@@ -1921,7 +1913,7 @@ IN_PROC_BROWSER_TEST_F(GlicPastePolicyBrowserTest,
 
   Host& host = GetOnlyGlicInstance()->host();
   GlicWebClientResponsivenessMonitor* monitor =
-      host.GetWebClientManagerForTesting()
+      host.GetGuestContentsManagerForTesting()
           ->web_client_access()
           ->responsiveness_monitor_for_testing();
   ASSERT_TRUE(monitor);

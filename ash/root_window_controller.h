@@ -230,6 +230,9 @@ class ASH_EXPORT RootWindowController {
   void ShowContextMenu(const gfx::Point& location_in_screen,
                        ui::mojom::MenuSourceType source_type);
 
+  // Closes the context menu if one is currently shown.
+  void CloseContextMenu();
+
   // Called when the login status changes after login (such as lock/unlock).
   void UpdateAfterLoginStatusChange(LoginStatus status);
 
@@ -339,9 +342,8 @@ class ASH_EXPORT RootWindowController {
 
   // Heads-up displays for touch events. These HUDs are not owned by the root
   // window controller and manage their own lifetimes.
-  raw_ptr<TouchHudDebug, DanglingUntriaged> touch_hud_debug_ = nullptr;
-  raw_ptr<TouchHudProjection, DanglingUntriaged> touch_hud_projection_ =
-      nullptr;
+  raw_ptr<TouchHudDebug> touch_hud_debug_ = nullptr;
+  raw_ptr<TouchHudProjection> touch_hud_projection_ = nullptr;
 
   std::unique_ptr<::wm::ScopedCaptureClient> capture_client_;
 

@@ -454,6 +454,7 @@ IN_PROC_BROWSER_TEST_P(ContextualTasksLensOverlayControllerInteractiveUiTest,
       // selection to trigger a Lens query.
       InAnyContext(PressButton(kToolbarAppMenuButtonElementId),
                    WaitForShow(AppMenuModel::kShowLensOverlay),
+                   ScrollIntoView(AppMenuModel::kShowLensOverlay),
                    SelectMenuItem(AppMenuModel::kShowLensOverlay),
                    WaitForHide(AppMenuModel::kShowLensOverlay),
                    WaitForShow(LensOverlayController::kOverlayId)),
@@ -948,14 +949,15 @@ IN_PROC_BROWSER_TEST_P(
       EnsureNotPresent(
           kPinnedToolbarActionShowSidePanelContextualTasksElementId),
       OpenLensOverlayWithRegionSearch(kFirstTab, kOverlayId, off_center_point),
-      WaitForShow(kContextualTasksSidePanelWebViewElementId),
-      Do([&]() {
+      WaitForShow(kContextualTasksSidePanelWebViewElementId), Do([&]() {
         // Close the panel after it is opened.
         controller->Close();
       }),
       WaitForContextualPanelAndLensToClose(),
+      // In Incognito, the toolbar button is only shown while the side panel is
+      // open, so it hides once the panel closes.
       GetParam() == contextual_tasks::UserVariation::kIncognito
-          ? Steps(EnsureNotPresent(
+          ? Steps(WaitForHide(
                 kPinnedToolbarActionShowSidePanelContextualTasksElementId))
           : Steps(WaitForShow(
                 kPinnedToolbarActionShowSidePanelContextualTasksElementId)));
@@ -1345,6 +1347,7 @@ IN_PROC_BROWSER_TEST_P(ContextualTasksContextMenuAskGoogleInteractiveUiTest,
 
       PressButton(kToolbarAppMenuButtonElementId),
       WaitForShow(AppMenuModel::kAskGoogleAboutThisPageItem),
+      ScrollIntoView(AppMenuModel::kAskGoogleAboutThisPageItem),
       SelectMenuItem(AppMenuModel::kAskGoogleAboutThisPageItem),
 
       WaitForShow(kContextualTasksSidePanelWebViewElementId),
@@ -1633,8 +1636,10 @@ IN_PROC_BROWSER_TEST_P(ContextualTasksContextMenuSubmenuInteractiveUiTest,
 
       PressButton(kToolbarAppMenuButtonElementId),
       WaitForShow(AppMenuModel::kContextualTasksSubmenuItem),
+      ScrollIntoView(AppMenuModel::kContextualTasksSubmenuItem),
       SelectMenuItem(AppMenuModel::kContextualTasksSubmenuItem),
       WaitForShow(AppMenuModel::kAskGoogleAboutThisPageItem),
+      ScrollIntoView(AppMenuModel::kAskGoogleAboutThisPageItem),
       SelectMenuItem(AppMenuModel::kAskGoogleAboutThisPageItem),
 
       WaitForShow(kContextualTasksSidePanelWebViewElementId),
@@ -1790,6 +1795,7 @@ IN_PROC_BROWSER_TEST_P(ContextualTasksContextMenuRouteOmniboxInteractiveUiTest,
 
       PressButton(kToolbarAppMenuButtonElementId),
       WaitForShow(AppMenuModel::kAskGoogleAboutThisPageItem),
+      ScrollIntoView(AppMenuModel::kAskGoogleAboutThisPageItem),
       SelectMenuItem(AppMenuModel::kAskGoogleAboutThisPageItem),
 
       PollUntil(

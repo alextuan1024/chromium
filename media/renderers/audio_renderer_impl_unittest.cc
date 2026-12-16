@@ -318,6 +318,12 @@ class AudioRendererImplTest : public ::testing::Test,
     Initialize();
   }
 
+  void SetAudioDecoderConfig(AudioCodec codec, ChannelLayoutConfig layout) {
+    demuxer_stream_.set_audio_decoder_config(
+        AudioDecoderConfig(codec, kSampleFormat, layout, kInputSamplesPerSecond,
+                           EmptyExtraData(), EncryptionScheme::kUnencrypted));
+  }
+
   void InitializeWithStatus(PipelineStatus expected) {
     SCOPED_TRACE(
         base::StringPrintf("InitializeWithStatus(%d)", expected.code()));
@@ -504,7 +510,7 @@ class AudioRendererImplTest : public ::testing::Test,
   bool ConsumeBitstreamBufferedData(OutputFrames requested_frames,
                                     base::TimeDelta delay = base::TimeDelta()) {
     std::unique_ptr<AudioBus> bus =
-        AudioBus::Create(kChannels, requested_frames.value);
+        AudioBus::CreateBitstream(kChannels, requested_frames.value);
     int total_frames_read = 0;
     while (total_frames_read != requested_frames.value) {
       int frames_read = 0;
@@ -1201,6 +1207,98 @@ TEST_F(AudioRendererImplTest, IamfStreamParamsWithoutDecoderTarget) {
   EXPECT_EQ(ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_NONE>(),
             decoder_config_.target_output_channel_layout());
   EXPECT_EQ(kLayout714, audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest, IamfWebAudioSinkTargetsStreamLayout) {
+  sink_->SetIsOptimizedForHardwareParameters(false);
+  sink_->SetPrefersStreamChannelLayout(true);
+  const ChannelLayoutConfig kLayout714 =
+      ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_7_1_4>();
+  SetAudioDecoderConfig(AudioCodec::kIAMF, kLayout714);
+
+  Initialize();
+
+  EXPECT_TRUE(audio_parameters().IsValid());
+  EXPECT_EQ(kLayout714, decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(kLayout714, audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest,
+       IamfWebAudioSinkWithUnavailableDeviceTargetsStreamLayout) {
+  const AudioParameters unavailable_params =
+      AudioParameters::UnavailableDeviceParams();
+  ConfigureConfigChangeRenderer(unavailable_params, unavailable_params);
+  sink_->SetIsOptimizedForHardwareParameters(false);
+  sink_->SetPrefersStreamChannelLayout(true);
+  const ChannelLayoutConfig kLayout714 =
+      ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_7_1_4>();
+  SetAudioDecoderConfig(AudioCodec::kIAMF, kLayout714);
+
+  Initialize();
+
+  EXPECT_TRUE(audio_parameters().IsValid());
+  EXPECT_EQ(kLayout714, decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(kLayout714, audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest, IamfHardwareSinkKeepsHardwareTarget) {
+  SetAudioDecoderConfig(
+      AudioCodec::kIAMF,
+      ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_7_1_4>());
+
+  Initialize();
+
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest,
+       IamfNonWebAudioUnoptimizedSinkKeepsHardwareTarget) {
+  sink_->SetIsOptimizedForHardwareParameters(false);
+  SetAudioDecoderConfig(
+      AudioCodec::kIAMF,
+      ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_7_1_4>());
+
+  Initialize();
+
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest, NonIamfWebAudioSinkKeepsHardwareTarget) {
+  SetAudioDecoderConfig(AudioCodec::kOpus,
+                        ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_5_1>());
+  sink_->SetIsOptimizedForHardwareParameters(false);
+  sink_->SetPrefersStreamChannelLayout(true);
+
+  Initialize();
+
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_5_1>(),
+            audio_parameters().channel_layout_config());
+}
+
+TEST_F(AudioRendererImplTest,
+       IamfWebAudioSinkKillswitchFallsBackToHardwareTarget) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kIamfWebAudioStreamLayout);
+  SetAudioDecoderConfig(
+      AudioCodec::kIAMF,
+      ChannelLayoutConfig::FromLayout<CHANNEL_LAYOUT_7_1_4>());
+  sink_->SetIsOptimizedForHardwareParameters(false);
+  sink_->SetPrefersStreamChannelLayout(true);
+
+  Initialize();
+
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            decoder_config_.target_output_channel_layout());
+  EXPECT_EQ(ChannelLayoutConfig::FromLayout<kChannelLayout>(),
+            audio_parameters().channel_layout_config());
 }
 
 TEST_F(AudioRendererImplTest, Underflow_Flush) {
@@ -2083,7 +2181,7 @@ TEST_F(AudioRendererImplTest, LowLatencyHint) {
 
   // Force underflow by reading 1 frame past the buffered amount.
   EXPECT_CALL(*this, OnBufferingStateChange(BUFFERING_HAVE_NOTHING, _));
-  ConsumeBitstreamBufferedData(OutputFrames(frames_buffered().value + 1));
+  ConsumeBufferedData(OutputFrames(frames_buffered().value + 1));
   base::RunLoop().RunUntilIdle();  // Let HAVE_NOTHING post.
   testing::Mock::VerifyAndClearExpectations(this);
 
@@ -2125,7 +2223,7 @@ TEST_F(AudioRendererImplTest, LowLatencyHint) {
 
   // Again force underflow by reading 1 frame past the buffered amount.
   EXPECT_CALL(*this, OnBufferingStateChange(BUFFERING_HAVE_NOTHING, _));
-  ConsumeBitstreamBufferedData(OutputFrames(frames_buffered().value + 1));
+  ConsumeBufferedData(OutputFrames(frames_buffered().value + 1));
   base::RunLoop().RunUntilIdle();  // Let HAVE_NOTHING post.
   testing::Mock::VerifyAndClearExpectations(this);
 
@@ -2172,7 +2270,7 @@ TEST_F(AudioRendererImplTest, HighLatencyHint) {
 
   // Force underflow by reading 1 frame past the buffered amount.
   EXPECT_CALL(*this, OnBufferingStateChange(BUFFERING_HAVE_NOTHING, _));
-  ConsumeBitstreamBufferedData(OutputFrames(frames_buffered().value + 1));
+  ConsumeBufferedData(OutputFrames(frames_buffered().value + 1));
   base::RunLoop().RunUntilIdle();  // Let HAVE_NOTHING post.
   testing::Mock::VerifyAndClearExpectations(this);
 
@@ -2212,7 +2310,7 @@ TEST_F(AudioRendererImplTest, HighLatencyHint) {
 
   // Again force underflow by reading 1 frame past the buffered amount.
   EXPECT_CALL(*this, OnBufferingStateChange(BUFFERING_HAVE_NOTHING, _));
-  ConsumeBitstreamBufferedData(OutputFrames(frames_buffered().value + 1));
+  ConsumeBufferedData(OutputFrames(frames_buffered().value + 1));
   base::RunLoop().RunUntilIdle();  // Let HAVE_NOTHING post.
   testing::Mock::VerifyAndClearExpectations(this);
 

@@ -330,6 +330,7 @@ class BleV2GattClient;
 class BleV2Medium;
 class ScheduledExecutor;
 class SubmittableExecutor;
+class WifiDirectServerSocket;
 class WifiDirectSocket;
 }  // namespace nearby::chrome
 namespace media {
@@ -452,6 +453,7 @@ class SystemctlLauncherScopedAllowBaseSyncPrimitives;
 }
 namespace viz {
 class DisplayCompositorMemoryAndTaskController;
+class GpuLogMessageManager;
 class SkiaOutputSurfaceImpl;
 class SharedImageInterfaceProvider;
 }  // namespace viz
@@ -486,6 +488,7 @@ class StackTrace;
 namespace internal {
 class GetAppOutputScopedAllowBaseSyncPrimitives;
 class JobTaskSource;
+class MessagePumpForIOEventScopedAllowBaseSyncPrimitives;
 class TaskTracker;
 bool ReadProcFile(const FilePath& file,
                   const FilePath& proc_dir,
@@ -791,6 +794,7 @@ class BASE_EXPORT ScopedAllowBaseSyncPrimitives {
   friend class nearby::chrome::SubmittableExecutor;
   friend class nearby::chrome::BleV2GattClient;
   friend class nearby::chrome::BleV2Medium;
+  friend class nearby::chrome::WifiDirectServerSocket;
   friend class nearby::chrome::WifiDirectSocket;
   friend class media::AudioOutputDevice;
   friend class media::BlockingUrlProtocol;
@@ -867,6 +871,8 @@ class BASE_EXPORT
   friend class base::ScopedAllowThreadRecallForStackSamplingProfiler;
   friend class base::StackSamplingProfiler;
   friend class base::internal::JobTaskSource;
+  friend class base::internal::
+      MessagePumpForIOEventScopedAllowBaseSyncPrimitives;
   friend class base::sequence_manager::internal::TaskQueueImpl;
   friend class base::sequence_manager::internal::WorkTracker;
   friend class base::win::ObjectWatcher;
@@ -898,6 +904,7 @@ class BASE_EXPORT
   friend class net::NetworkConfigWatcherAppleThread;
   friend class ::tracing::EmergencyTraceFinalisationCoordinator;
   friend class ui::DrmThreadProxy;
+  friend class viz::GpuLogMessageManager;
   friend class vr::VrShell;
 
   // Usage that should be fixed:

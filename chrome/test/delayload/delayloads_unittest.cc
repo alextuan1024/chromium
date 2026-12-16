@@ -4,18 +4,26 @@
 
 #include <windows.h>
 
+#include <delayimp.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/base_paths.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/containers/fixed_flat_set.h"
 #include "base/files/file_path.h"
 #include "base/files/memory_mapped_file.h"
 #include "base/functional/bind.h"
 #include "base/path_service.h"
+#include "base/strings/cstring_view.h"
 #include "base/strings/pattern.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -25,6 +33,8 @@
 #include "base/win/pe_image.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
+#include "chrome/common/buildflags.h"
+#include "chrome/common/win/core_dlls.h"
 #include "chrome/install_static/test/scoped_install_details.h"
 #include "mojo/buildflags.h"
 #include "testing/gmock/include/gmock/gmock-matchers.h"
@@ -38,19 +48,20 @@ using DetailedImports = std::map<std::string, std::set<std::string>>;
 using SupportedApiSets = std::map<std::string, size_t>;
 
 // Generated static data - see `generate_allowed_imports.py` - module must be
-// lowercase as we force imports to lowercase when we read the module.
+// lowercase as we force imports to lowercase when we read the module. The
+// ordinal of each function is also listed, as "#<ordinal>".
 // e.g. const DetailedImports kAvailableImports = {
-//     {"kernel32.dll", {"Function1", "Function2"}}};
+//     {"kernel32.dll", {"Function1", "#1", "Function2", "#2"}}};
 const DetailedImports kAvailableImports = {
 #include "chrome/test/delayload/supported_imports.inc"
 };
 
 // Highest min version of each ApiSet that is allowed - this file is checked in
-// but can be regenerated using `generate_allowed_apisets.py`.
+// but can be regenerated using `generate_supported_apisets.py`.
 // e.g. { "api-ms-win-core-synch-l1-2", 2}
 // allows "api-ms-win-core-synch-l1-2-1.dll"
 const SupportedApiSets kSupportedApiSets = {
-#include "chrome/test/delayload/supported_apisets_10.0.10240.inc"
+#include "chrome/test/delayload/supported_apisets_10.0.17763.inc"
 };
 
 class DelayloadsTest : public testing::Test {
@@ -66,6 +77,32 @@ class DelayloadsTest : public testing::Test {
     return true;
   }
 
+  static bool DelayImportChunksCallback(const base::win::PEImage& image,
+                                        PImgDelayDescr delay_descriptor,
+                                        LPCSTR module,
+                                        PIMAGE_THUNK_DATA name_table,
+                                        PIMAGE_THUNK_DATA iat,
+                                        PVOID cookie) {
+    std::vector<std::string>* import_list =
+        reinterpret_cast<std::vector<std::string>*>(cookie);
+    import_list->push_back(module);
+    return true;
+  }
+
+  static bool ModuleImportsCallback(const base::win::PEImage& image,
+                                    LPCSTR module,
+                                    DWORD ordinal,
+                                    LPCSTR import_name,
+                                    DWORD hint,
+                                    PIMAGE_THUNK_DATA iat,
+                                    PVOID cookie) {
+    std::vector<std::string>* import_list =
+        reinterpret_cast<std::vector<std::string>*>(cookie);
+    import_list->push_back(import_name ? std::string(import_name)
+                                       : "#" + base::NumberToString(ordinal));
+    return true;
+  }
+
   static std::vector<std::string> GetImports(
       const base::FilePath& module_path) {
     std::vector<std::string> imports;
@@ -77,6 +114,35 @@ class DelayloadsTest : public testing::Test {
         reinterpret_cast<HMODULE>(module_mmap.mutable_bytes().data()));
     pe_image_data.EnumImportChunks(DelayloadsTest::ImportsCallback, &imports,
                                    nullptr);
+    return imports;
+  }
+
+  static std::vector<std::string> GetImportsForModule(
+      const base::FilePath& module_path,
+      const char* target_module_name) {
+    std::vector<std::string> imports;
+
+    base::MemoryMappedFile module_mmap;
+    CHECK(module_mmap.Initialize(module_path));
+
+    base::win::PEImageAsData pe_image_data(
+        reinterpret_cast<HMODULE>(module_mmap.mutable_bytes().data()));
+    pe_image_data.EnumAllImports(DelayloadsTest::ModuleImportsCallback,
+                                 &imports, target_module_name);
+    return imports;
+  }
+
+  static std::vector<std::string> GetDelayImports(
+      const base::FilePath& module_path) {
+    std::vector<std::string> imports;
+
+    base::MemoryMappedFile module_mmap;
+    CHECK(module_mmap.Initialize(module_path));
+
+    base::win::PEImageAsData pe_image_data(
+        reinterpret_cast<HMODULE>(module_mmap.mutable_bytes().data()));
+    pe_image_data.EnumDelayImportChunks(
+        DelayloadsTest::DelayImportChunksCallback, &imports, nullptr);
     return imports;
   }
 };
@@ -154,6 +220,22 @@ class MinimumWindowsSupportTest : public DelayloadsTest {
       empty_fn_names.emplace(import_name);
       imports->emplace(std::move(mod_str), std::move(empty_fn_names));
     }
+    return true;
+  }
+
+  // Records every import in `cookie`, a DetailedImports. Module names keep
+  // their case. An import by ordinal is recorded as "#<ordinal>".
+  static bool DelayImportsCallback(const base::win::PEImage& image,
+                                   const char* module,
+                                   DWORD ordinal,
+                                   const char* import_name,
+                                   DWORD hint,
+                                   IMAGE_THUNK_DATA* iat,
+                                   void* cookie) {
+    DetailedImports* imports = reinterpret_cast<DetailedImports*>(cookie);
+    (*imports)[module].insert(import_name
+                                  ? std::string(import_name)
+                                  : "#" + base::NumberToString(ordinal));
     return true;
   }
 
@@ -450,6 +532,122 @@ TEST_F(DelayloadsTest, ChromeExeDelayloadsCheck) {
   }
 }
 
+#if BUILDFLAG(ENABLE_SEPARATE_RENDERER_BINARY) && !defined(ADDRESS_SANITIZER)
+// Advisory test verifying that chrome_renderer.dll does not gain any new
+// loaded or delayloaded imports, or new ntdll.dll imported functions, beyond
+// the current allowlisted sets.
+//
+// This test is advisory and its allowlists can be updated, but any changes
+// require OWNERS review from a delayloads owner (chrome/test/delayload/OWNERS)
+// while basic process compatibility is being developed.
+//
+// Module names are compared case-insensitively (lowercased); function names
+// are compared case-sensitively.
+TEST_F(DelayloadsTest, CheckChromeRendererImports) {
+  base::FilePath dll;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &dll));
+  dll = dll.Append(L"chrome_renderer.dll");
+
+  std::vector<std::string> dll_imports = GetImports(dll);
+  ASSERT_LT(0u, dll_imports.size())
+      << "Ensure the delayloads_unittests "
+         "target was built, instead of delayloads_unittests.exe";
+
+  static constexpr auto kAllowedImports =
+      base::MakeFixedFlatSet<std::string_view>({
+          "chrome_elf.dll",
+          "crypt32.dll",
+          "dwrite.dll",
+          "kernel32.dll",
+          "ntdll.dll",
+          "version.dll",
+          "winmm.dll",
+          "ws2_32.dll",
+      });
+
+  for (const std::string& dll_import : dll_imports) {
+    EXPECT_TRUE(kAllowedImports.contains(base::ToLowerASCII(dll_import)))
+        << "Unexpected import in chrome_renderer.dll: " << dll_import;
+  }
+
+  std::vector<std::string> ntdll_imports =
+      GetImportsForModule(dll, "ntdll.dll");
+  static constexpr auto kAllowedNtdllImports =
+      base::MakeFixedFlatSet<std::string_view>({
+          "NtQueryInformationProcess",
+          "NtQueryObject",
+          "NtQueryVolumeInformationFile",
+          "NtWriteFile",
+          "RtlGetLastNtStatus",
+          "RtlNtStatusToDosError",
+      });
+
+  for (const std::string& ntdll_import : ntdll_imports) {
+    EXPECT_TRUE(kAllowedNtdllImports.contains(ntdll_import))
+        << "Unexpected ntdll.dll import in chrome_renderer.dll: "
+        << ntdll_import;
+  }
+
+  std::vector<std::string> delay_imports = GetDelayImports(dll);
+  static constexpr auto kAllowedDelayImports =
+      base::MakeFixedFlatSet<std::string_view>({
+          "advapi32.dll",
+          "api-ms-win-core-handle-l1-1-0.dll",
+          "api-ms-win-core-realtime-l1-1-1.dll",
+          "api-ms-win-core-synch-l1-2-0.dll",
+          "api-ms-win-core-winrt-l1-1-0.dll",
+          "api-ms-win-core-winrt-string-l1-1-0.dll",
+          "api-ms-win-power-base-l1-1-0.dll",
+          "api-ms-win-shcore-scaling-l1-1-1.dll",
+          "bcrypt.dll",
+          "bcryptprimitives.dll",
+          "bthprops.cpl",
+          "cfgmgr32.dll",
+          "comctl32.dll",
+          "d3d11.dll",
+          "d3d12.dll",
+          "dbghelp.dll",
+          "dcomp.dll",
+          "dhcpcsvc.dll",
+          "dwmapi.dll",
+          "dxgi.dll",
+          "gdi32.dll",
+          "hid.dll",
+          "iphlpapi.dll",
+          "mf.dll",
+          "mfplat.dll",
+          "mfreadwrite.dll",
+          "mmdevapi.dll",
+          "ncrypt.dll",
+          "ole32.dll",
+          "oleacc.dll",
+          "oleaut32.dll",
+          "pdh.dll",
+          "propsys.dll",
+          "secur32.dll",
+          "setupapi.dll",
+          "shell32.dll",
+          "shlwapi.dll",
+          "tbs.dll",
+          "uiautomationcore.dll",
+          "urlmon.dll",
+          "user32.dll",
+          "userenv.dll",
+          "uxtheme.dll",
+          "winhttp.dll",
+          "winusb.dll",
+          "wtsapi32.dll",
+      });
+
+  for (const std::string& delay_import : delay_imports) {
+    EXPECT_TRUE(kAllowedDelayImports.contains(base::ToLowerASCII(delay_import)))
+        << "Unexpected delayload import in chrome_renderer.dll: "
+        << delay_import;
+  }
+}
+#endif  // BUILDFLAG(ENABLE_SEPARATE_RENDERER_BINARY) &&
+        // !defined(ADDRESS_SANITIZER)
+
 TEST_F(MinimumWindowsSupportTest, ChromeElf) {
 #if defined(ADDRESS_SANITIZER)
   SetExtraAllowedImports({"clang_rt.asan_dynamic-x86_64.dll"});
@@ -482,6 +680,44 @@ TEST_F(MinimumWindowsSupportTest, ChromeDll) {
 #endif
   });
   Validate(L"chrome.dll");
+}
+
+// Verifies that the functions that chrome.dll delay-loads from core DLLs, which
+// are all resolved at browser startup, exist on the earliest supported Windows
+// version.
+TEST_F(MinimumWindowsSupportTest, ChromeDllCoreDllsDelayImports) {
+  base::FilePath dll;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &dll));
+  base::MemoryMappedFile dll_mmap;
+  ASSERT_TRUE(dll_mmap.Initialize(dll.Append(L"chrome.dll")));
+  base::win::PEImageAsData pe_image_data(
+      reinterpret_cast<HMODULE>(dll_mmap.mutable_bytes().data()));
+  ASSERT_TRUE(pe_image_data.VerifyMagic());
+  DetailedImports delay_imports;
+  ASSERT_TRUE(pe_image_data.EnumAllDelayImports(
+      MinimumWindowsSupportTest::DelayImportsCallback, &delay_imports,
+      nullptr));
+
+  for (base::cstring_view core_dll : kCoreDlls) {
+    // Exact case match: `base::win::LoadAllImportsForDll()` is case-sensitive.
+    const auto imports = delay_imports.find(std::string(core_dll));
+    ASSERT_TRUE(imports != delay_imports.end())
+        << "chrome.dll does not delay-load " << core_dll
+        << " (the name must match the case of the delay-import directory)";
+
+    const std::string module = base::ToLowerASCII(core_dll);
+
+    const auto available = kAvailableImports.find(module);
+    ASSERT_TRUE(available != kAvailableImports.end())
+        << "No Windows 10 17763 export data for " << core_dll;
+
+    for (const std::string& function : imports->second) {
+      EXPECT_TRUE(available->second.contains(function))
+          << core_dll << " does not export " << function
+          << " on Windows 10 17763. Resolve it with GetProcAddress() instead "
+             "of importing it.";
+    }
+  }
 }
 
 TEST_F(MinimumWindowsSupportTest, ChromeExtraDlls) {
@@ -527,12 +763,17 @@ TEST_F(DelayloadsTest, ChromeExeLoadSanityCheck) {
 }
 
 TEST_F(MinimumWindowsSupportTest, ValidateImportChecker) {
-  // These may need to be updated if the checked-in apiset file is updated.
-  DetailedImports expected_ok = {{"ntdll.dll", {"DbgPrint"}}};
+  // These may need to be updated if the checked-in imports file is updated.
+  DetailedImports expected_ok = {
+      {"ntdll.dll", {"DbgPrint"}},
+      {"kernel32.dll", {"IsEnclaveTypeSupported", "CreatePseudoConsole"}},
+  };
   AreImportsOk(expected_ok, {});
   // Tests exist to catch a repeat of crbug.com/40072176.
+  // GetDpiAwarenessContextForProcess was added in Windows 10 1903 (18362).
   DetailedImports expected_missing = {
-      {"kernel32.dll", {"IsEnclaveTypeSupported"}}};
+      {"user32.dll", {"GetDpiAwarenessContextForProcess"}},
+  };
   EXPECT_NONFATAL_FAILURE(AreImportsOk(expected_missing, {}), "");
 }
 
@@ -541,6 +782,8 @@ TEST_F(MinimumWindowsSupportTest, ValidateApisetChecker) {
   ASSERT_TRUE(SupportedApiSet("api-ms-win-core-synch-l1-2-0.dll"));
   ASSERT_FALSE(SupportedApiSet("api-ms-win-core-synch-l1-2-2.dll"));
   ASSERT_FALSE(SupportedApiSet("api-ms-win-core-synch-l1-3-0.dll"));
+  ASSERT_TRUE(SupportedApiSet("api-ms-win-core-com-l1-1-2.dll"));
+  ASSERT_FALSE(SupportedApiSet("api-ms-win-core-com-l1-1-3.dll"));
 }
 
 }  // namespace

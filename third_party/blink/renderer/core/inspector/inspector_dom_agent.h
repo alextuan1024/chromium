@@ -87,6 +87,7 @@ class CORE_EXPORT InspectorDOMAgent final
 
   static protocol::Response ToResponse(DummyExceptionStateForTesting&);
   static protocol::DOM::PseudoType ProtocolPseudoElementType(PseudoId);
+  // Returns kPseudoIdInvalid for unknown protocol pseudo types.
   static PseudoId ProtocolPseudoTypeToPseudoId(protocol::DOM::PseudoType);
   static protocol::DOM::ShadowRootType GetShadowRootType(ShadowRoot*);
   static protocol::DOM::CompatibilityMode GetDocumentCompatibilityMode(
@@ -370,6 +371,9 @@ class CORE_EXPORT InspectorDOMAgent final
                            base::RepeatingCallback<bool(Node*)>,
                            HeapVector<Member<Node>>* result);
 
+  // Checks that the agent is enabled and has a document, which is required
+  // by commands that operate on |document_| or use |dom_editor_|.
+  protocol::Response AssertEnabledWithDocument() const;
   protocol::Response AssertNode(int node_id, Node*&);
   protocol::Response AssertNode(const std::optional<int>& node_id,
                                 const std::optional<int>& backend_node_id,
@@ -381,9 +385,6 @@ class CORE_EXPORT InspectorDOMAgent final
       std::unique_ptr<protocol::Array<int>>* node_ids) override;
 
  private:
-  // Returns the node with `backend_node_id` if it belongs to a frame inspected
-  // by this agent, nullptr otherwise.
-  Node* NodeForBackendId(int backend_node_id) const;
   void SetDocument(Document*);
   // Unconditionally enables the agent, even if |enabled_.Get()==true|.
   // For idempotence, call enable().

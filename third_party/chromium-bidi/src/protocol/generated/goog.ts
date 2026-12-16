@@ -21,21 +21,46 @@
  * @see https://github.com/w3c/webdriver-bidi/blob/master/index.bs
  */
 
-import type {BrowsingContext, Script} from './webdriver-bidi.js';
+import type {
+  Browser,
+  BrowsingContext,
+  Network,
+  Script,
+  Storage,
+} from './webdriver-bidi.js';
 
 export type GoogCommand =
   | GoogBrowsingContext.GetAccessibilityTree
   | GoogCdp.GetSession
   | GoogCdp.ResolveRealm
   | GoogCdp.SendCommand
-  | GoogSession.SetAcl;
+  | GoogSession.RequestAccess
+  | GoogSession.RevokeAccess
+  | GoogWebmcp.CancelInvocation
+  | GoogWebmcp.GetTools
+  | GoogWebmcp.InvokeTool;
 export type GoogResult =
   | GoogBrowsingContext.GetAccessibilityTreeResult
   | GoogCdp.GetSessionResult
   | GoogCdp.ResolveRealmResult
   | GoogCdp.SendCommandResult
-  | GoogSession.SetAclResult;
-export type GoogEvent = GoogCdp.Event;
+  | GoogSession.RequestAccessResult
+  | GoogWebmcp.GetToolsResult
+  | GoogWebmcp.InvokeToolResult;
+export type GoogEvent =
+  | GoogCdp.Event
+  | GoogSession.Changed
+  | GoogWebmcp.ToolInvoked
+  | GoogWebmcp.ToolResponded
+  | GoogWebmcp.ToolsAdded
+  | GoogWebmcp.ToolsRemoved;
+export namespace GoogBrowser {
+  export type CreateUserContextParameters =
+    Browser.CreateUserContextParameters & {
+      'goog:proxyServer'?: string;
+      'goog:proxyBypassList'?: [...string[]];
+    };
+}
 export namespace GoogBrowsingContext {
   export type AccessibilityNode = {
     accessibilityId: string;
@@ -133,38 +158,339 @@ export namespace GoogCdp {
     session?: GoogCdp.SessionId;
   };
 }
-export namespace GoogSession {
-  export type AclEntry = {
-    commands?: [...string[]];
-    events?: [...string[]];
+export namespace GoogNetwork {
+  export const CookiePriority = {
+    Low: 'Low',
+    Medium: 'Medium',
+    High: 'High',
+  } as const;
+  export type CookiePriority =
+    (typeof CookiePriority)[keyof typeof CookiePriority];
+}
+export namespace GoogNetwork {
+  export const CookieSourceScheme = {
+    Unset: 'Unset',
+    NonSecure: 'NonSecure',
+    Secure: 'Secure',
+  } as const;
+  export type CookieSourceScheme =
+    (typeof CookieSourceScheme)[keyof typeof CookieSourceScheme];
+}
+export namespace GoogNetwork {
+  export type CookiePartitionKey = {
+    topLevelSite: string;
+    hasCrossSiteAncestor: boolean;
+  };
+}
+export namespace GoogNetwork {
+  export type Cookie = Network.Cookie & {
+    'goog:session'?: boolean;
+    'goog:priority'?: GoogNetwork.CookiePriority;
+    'goog:sourceScheme'?: GoogNetwork.CookieSourceScheme;
+    'goog:sourcePort'?: number;
+    'goog:partitionKey'?: GoogNetwork.CookiePartitionKey;
+    'goog:partitionKeyOpaque'?: boolean;
+  };
+}
+export namespace GoogNetwork {
+  export type RequestData = Network.RequestData & {
+    cookies: [...GoogNetwork.Cookie[]];
+    'goog:postData'?: string;
+    'goog:hasPostData'?: boolean;
+    'goog:resourceType'?: string;
+    'goog:resourceInitiator'?: any;
+  };
+}
+export namespace GoogNetwork {
+  export type ResponseData = Network.ResponseData & {
+    'goog:securityDetails'?: any;
+  };
+}
+export namespace GoogScript {
+  export type CallFunctionParameters = Script.CallFunctionParameters & {
+    'goog:useSandboxWorld'?: boolean;
+  };
+}
+export namespace GoogScript {
+  export type EvaluateParameters = Script.EvaluateParameters & {
+    'goog:useSandboxWorld'?: boolean;
   };
 }
 export namespace GoogSession {
-  export type Acl = {
-    default?: GoogSession.AclEntry;
-    perNavigable?: {
-      [key: BrowsingContext.BrowsingContext]: GoogSession.AclEntry;
-    };
+  export type GrantId = string;
+}
+export namespace GoogSession {
+  export const GrantSource = {
+    Agent: 'agent',
+    User: 'user',
+    UserAgent: 'userAgent',
+  } as const;
+  export type GrantSource = (typeof GrantSource)[keyof typeof GrantSource];
+}
+export namespace GoogSession {
+  export type AccessGrant = {
+    grant: GoogSession.GrantId;
+    source: GoogSession.GrantSource;
+    reason: string | null;
+    commands: [...string[]];
+    events: [...string[]];
+    context: BrowsingContext.BrowsingContext | null;
+    active: boolean;
   };
 }
 export namespace GoogSession {
-  export type SetAcl = {
-    method: 'goog:session.setAcl';
-    params: GoogSession.SetAclParameters;
+  export type AccessGrantRequest = {
+    commands: [...string[]];
+    events: [...string[]];
+    context?: BrowsingContext.BrowsingContext | null;
   };
 }
 export namespace GoogSession {
-  export type SetAclParameters = {
-    acl: GoogSession.Acl;
+  export type RequestAccess = {
+    method: 'goog:session.requestAccess';
+    params: GoogSession.RequestAccessParameters;
+  };
+}
+export namespace GoogSession {
+  export type RequestAccessParameters = {
+    grants: [
+      GoogSession.AccessGrantRequest,
+      ...GoogSession.AccessGrantRequest[],
+    ];
     reason?: string;
   };
 }
 export namespace GoogSession {
-  export type SetAclResult = {
-    acl: GoogSession.Acl;
-    denied?: {
-      acl: GoogSession.Acl;
-      reason?: string;
+  export type RequestAccessResult = {
+    grants: [GoogSession.AccessGrant, ...GoogSession.AccessGrant[]];
+  };
+}
+export namespace GoogSession {
+  export type RevokeAccess = {
+    method: 'goog:session.revokeAccess';
+    params: GoogSession.RevokeAccessParameters;
+  };
+}
+export namespace GoogSession {
+  export type RevokeAccessParameters = {
+    grants: [GoogSession.GrantId, ...GoogSession.GrantId[]];
+  };
+}
+export namespace GoogSession {
+  export type Changed = {
+    method: 'goog:session.changed';
+    params: GoogSession.ChangedParameters;
+  };
+}
+export namespace GoogSession {
+  export type ChangedParameters = {
+    grants: [...GoogSession.AccessGrant[]];
+    reason?: string;
+  };
+}
+export namespace GoogStorage {
+  export type PartitionKey = Storage.PartitionKey & {
+    'goog:hasCrossSiteAncestor'?: boolean;
+  };
+}
+export namespace GoogStorage {
+  export type StorageKeyPartitionDescriptor =
+    Storage.StorageKeyPartitionDescriptor & {
+      'goog:hasCrossSiteAncestor'?: boolean;
     };
+}
+export namespace GoogStorage {
+  export type PartitionDescriptor =
+    | Storage.BrowsingContextPartitionDescriptor
+    | GoogStorage.StorageKeyPartitionDescriptor;
+}
+export namespace GoogStorage {
+  export type PartialCookie = Storage.PartialCookie & {
+    'goog:url'?: string;
+    'goog:priority'?: GoogNetwork.CookiePriority;
+    'goog:sourceScheme'?: GoogNetwork.CookieSourceScheme;
+    'goog:sourcePort'?: number;
+    'goog:partitionKey'?: GoogNetwork.CookiePartitionKey;
+  };
+}
+export namespace GoogStorage {
+  export type DeleteCookiesParameters = Storage.DeleteCookiesParameters & {
+    partition?: GoogStorage.PartitionDescriptor;
+  };
+}
+export namespace GoogStorage {
+  export type DeleteCookiesResult = Storage.DeleteCookiesResult & {
+    partitionKey: GoogStorage.PartitionKey;
+  };
+}
+export namespace GoogStorage {
+  export type GetCookiesParameters = Storage.GetCookiesParameters & {
+    partition?: GoogStorage.PartitionDescriptor;
+  };
+}
+export namespace GoogStorage {
+  export type GetCookiesResult = Storage.GetCookiesResult & {
+    cookies: [...GoogNetwork.Cookie[]];
+    partitionKey: GoogStorage.PartitionKey;
+  };
+}
+export namespace GoogStorage {
+  export type SetCookieParameters = Storage.SetCookieParameters & {
+    cookie: GoogStorage.PartialCookie;
+    partition?: GoogStorage.PartitionDescriptor;
+  };
+}
+export namespace GoogStorage {
+  export type SetCookieResult = Storage.SetCookieResult & {
+    partitionKey: GoogStorage.PartitionKey;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolId = string;
+}
+export namespace GoogWebmcp {
+  export type InvocationId = string;
+}
+export namespace GoogWebmcp {
+  export const InvocationStatus = {
+    Completed: 'completed',
+    Canceled: 'canceled',
+    Error: 'error',
+  } as const;
+  export type InvocationStatus =
+    (typeof InvocationStatus)[keyof typeof InvocationStatus];
+}
+export namespace GoogWebmcp {
+  export type Annotations = {
+    readOnly?: boolean;
+    untrustedContent?: boolean;
+    consequential?: boolean;
+    debugging?: boolean;
+    autosubmit?: boolean;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolInfo = {
+    tool: GoogWebmcp.ToolId;
+    context: BrowsingContext.BrowsingContext;
+    name: string;
+    description: string;
+    inputSchema?: {
+      [key: string]: any;
+    };
+    outputSchema?: {
+      [key: string]: any;
+    };
+    annotations?: GoogWebmcp.Annotations;
+    stackTrace?: Script.StackTrace;
+  };
+}
+export namespace GoogWebmcp {
+  export type RemovedToolInfo = {
+    tool: GoogWebmcp.ToolId;
+    name: string;
+  };
+}
+export namespace GoogWebmcp {
+  export type GetTools = {
+    method: 'goog:webmcp.getTools';
+    params: GoogWebmcp.GetToolsParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type GetToolsParameters = {
+    context: BrowsingContext.BrowsingContext;
+  };
+}
+export namespace GoogWebmcp {
+  export type GetToolsResult = {
+    tools: [...GoogWebmcp.ToolInfo[]];
+  };
+}
+export namespace GoogWebmcp {
+  export type InvokeTool = {
+    method: 'goog:webmcp.invokeTool';
+    params: GoogWebmcp.InvokeToolParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type InvokeToolParameters = {
+    context: BrowsingContext.BrowsingContext;
+    tool: GoogWebmcp.ToolId;
+    input: {
+      [key: string]: any;
+    };
+  };
+}
+export namespace GoogWebmcp {
+  export type InvokeToolResult = {
+    invocation: GoogWebmcp.InvocationId;
+  };
+}
+export namespace GoogWebmcp {
+  export type CancelInvocation = {
+    method: 'goog:webmcp.cancelInvocation';
+    params: GoogWebmcp.CancelInvocationParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type CancelInvocationParameters = {
+    context: BrowsingContext.BrowsingContext;
+    invocation: GoogWebmcp.InvocationId;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolsAdded = {
+    method: 'goog:webmcp.toolsAdded';
+    params: GoogWebmcp.ToolsAddedParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolsAddedParameters = {
+    context: BrowsingContext.BrowsingContext;
+    tools: [GoogWebmcp.ToolInfo, ...GoogWebmcp.ToolInfo[]];
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolsRemoved = {
+    method: 'goog:webmcp.toolsRemoved';
+    params: GoogWebmcp.ToolsRemovedParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolsRemovedParameters = {
+    context: BrowsingContext.BrowsingContext;
+    tools: [GoogWebmcp.RemovedToolInfo, ...GoogWebmcp.RemovedToolInfo[]];
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolInvoked = {
+    method: 'goog:webmcp.toolInvoked';
+    params: GoogWebmcp.ToolInvokedParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolInvokedParameters = {
+    context: BrowsingContext.BrowsingContext;
+    invocation: GoogWebmcp.InvocationId;
+    tool: GoogWebmcp.ToolId;
+    name: string;
+    input: any;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolResponded = {
+    method: 'goog:webmcp.toolResponded';
+    params: GoogWebmcp.ToolRespondedParameters;
+  };
+}
+export namespace GoogWebmcp {
+  export type ToolRespondedParameters = {
+    context: BrowsingContext.BrowsingContext;
+    invocation: GoogWebmcp.InvocationId;
+    status: GoogWebmcp.InvocationStatus;
+    output?: any;
+    errorText?: string;
+    exception?: Script.RemoteValue;
   };
 }

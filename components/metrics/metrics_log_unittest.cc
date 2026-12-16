@@ -19,6 +19,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/system/sys_info.h"
+#include "base/test/scoped_command_line.h"
 #include "base/test/simple_test_clock.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "base/test/task_environment.h"
@@ -37,6 +38,8 @@
 #include "components/prefs/pref_service.h"
 #include "components/prefs/testing_pref_service.h"
 #include "components/variations/active_field_trials.h"
+#include "components/variations/hashing.h"
+#include "components/webui/flags/flags_ui_switches.h"
 #include "services/network/test/test_shared_url_loader_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/metrics_proto/chrome_user_metrics_extension.pb.h"
@@ -46,10 +49,6 @@
 #include "base/android/device_info.h"
 #include "components/metrics/version_utils.h"
 #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
-#endif
-
-#if BUILDFLAG(IS_WIN)
-#include "base/win/current_module.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -262,6 +261,36 @@ TEST_F(MetricsLogTest, ClearSessionIdentifiersMatchesExclude) {
   EXPECT_EQ(excluded.SerializeAsString(), cleared.SerializeAsString());
 }
 
+TEST_F(MetricsLogTest, ClearUmaIdentifiers) {
+  SystemProfileProto system_profile;
+  MetricsLog::RecordCoreSystemProfile(&client_, &system_profile,
+                                      MetricsLog::SessionIdentifiers::kInclude);
+  system_profile.set_client_uuid(kClientId);
+  auto* cloned_install_info = system_profile.mutable_cloned_install_info();
+  cloned_install_info->set_first_timestamp(100);
+  cloned_install_info->set_last_timestamp(200);
+  cloned_install_info->set_cloned_from_client_id(12345);
+  cloned_install_info->set_count(1);
+  system_profile.set_fg_bg_id(1);
+
+  ASSERT_TRUE(system_profile.has_client_uuid());
+  ASSERT_TRUE(system_profile.has_cloned_install_info());
+  ASSERT_TRUE(system_profile.has_session_hash());
+  ASSERT_TRUE(system_profile.has_fg_bg_id());
+
+  MetricsLog::ClearUmaIdentifiers(&system_profile);
+
+  EXPECT_FALSE(system_profile.has_client_uuid());
+  EXPECT_FALSE(system_profile.has_cloned_install_info());
+  EXPECT_FALSE(system_profile.has_session_hash());
+  EXPECT_FALSE(system_profile.has_fg_bg_id());
+
+  EXPECT_EQ(client_.GetVersionString(), system_profile.app_version());
+  EXPECT_EQ(client_.GetChannel(), system_profile.channel());
+  EXPECT_EQ(TestMetricsServiceClient::kBrandForTesting,
+            system_profile.brand_code());
+}
+
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 TEST_F(MetricsLogTest, FgBgId) {
   MetricsLog log1(kClientId, kSessionId, MetricsLog::ONGOING_LOG, &client_);
@@ -360,9 +389,6 @@ TEST_F(MetricsLogTest, BasicRecord) {
   hardware->set_system_ram_mb(
       base::SysInfo::AmountOfTotalPhysicalMemory().InMiB());
   hardware->set_hardware_class(GetExpectedHardwareClass());
-#if BUILDFLAG(IS_WIN)
-  hardware->set_dll_base(reinterpret_cast<uint64_t>(CURRENT_MODULE()));
-#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
   system_profile->mutable_os()->set_name("CrOS");
@@ -407,6 +433,36 @@ TEST_F(MetricsLogTest, BasicRecord) {
   expected.mutable_time_log_closed()->CopyFrom(parsed.time_log_closed());
 
   EXPECT_EQ(expected.SerializeAsString(), encoded);
+}
+
+// Verifies that the system profile omits filtered switches from
+// `command_line_key_hash` while recording other switches.
+TEST_F(MetricsLogTest, CommandLineKeyHash) {
+  constexpr char kDummySwitch[] = "dummy-unfiltered-switch";
+  base::test::ScopedCommandLine scoped_command_line;
+  base::CommandLine* command_line = scoped_command_line.GetProcessCommandLine();
+  command_line->AppendSwitch(kDummySwitch);
+  command_line->AppendSwitch(switches::kFlagSwitchesBegin);
+  command_line->AppendSwitch(switches::kFlagSwitchesEnd);
+
+  MetricsLog log(kClientId, kSessionId, MetricsLog::INITIAL_STABILITY_LOG,
+                 &client_);
+  std::string encoded;
+  // Don't set the close_time param since this is an initial stability log.
+  log.FinalizeLog(/*truncate_events=*/false, client_.GetVersionString(),
+                  /*close_time=*/std::nullopt, &encoded);
+  ChromeUserMetricsExtension uma_proto;
+  ASSERT_TRUE(uma_proto.ParseFromString(encoded));
+
+  bool found_dummy_switch = false;
+  for (const auto hash : uma_proto.system_profile().command_line_key_hash()) {
+    EXPECT_NE(variations::HashName(switches::kFlagSwitchesBegin), hash);
+    EXPECT_NE(variations::HashName(switches::kFlagSwitchesEnd), hash);
+    if (hash == variations::HashName(kDummySwitch)) {
+      found_dummy_switch = true;
+    }
+  }
+  EXPECT_TRUE(found_dummy_switch);
 }
 
 TEST_F(MetricsLogTest, FinalizeLog) {

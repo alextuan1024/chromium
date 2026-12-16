@@ -123,15 +123,7 @@ void ClientLayerTreeHostImpl::FinishCommit(
     const ThreadUnsafeCommitState& unsafe_state) {
   TRACE_EVENT0("cc,benchmark", "LayerTreeHostImpl::FinishCommit");
   LayerTreeImpl* tree = sync_tree();
-  {
-    // Instead of individual `Layer::PushPropertiesTo` triggering separate
-    // thread hops to the main-thread, to complete releasing resources. Batch
-    // all of them together for after `PullPropertiesFrom` completes.
-    viz::ClientResourceProvider::ScopedBatchResourcesRelease
-        scoped_resource_release =
-            resource_provider_->CreateScopedBatchResourcesRelease();
-    tree->PullPropertiesFrom(state, unsafe_state);
-  }
+  tree->PullPropertiesFrom(state, unsafe_state);
 
   // Check whether the impl scroll animating nodes were removed by the commit.
   mutator_host()->HandleRemovedScrollAnimatingElements(CommitsToActiveTree());
@@ -206,13 +198,10 @@ void ClientLayerTreeHostImpl::CommitComplete() {
     ActivateAnimations();
   }
 
-  // We clear the entries that were never mutated by CC animations from the last
-  // commit until now. Moreover, we reset the values of input properties and
-  // relies on the fact that CC animation will mutate those values when pending
-  // tree is animated below.
-  // With that, when CC finishes animating an input property, the value of that
-  // property stays at finish state until a commit kicks in, which is consistent
-  // with current composited animations.
+  // Remove entries that are no longer referenced by any PaintWorkletInput on
+  // the sync tree. Tracked values for remaining properties are preserved until
+  // overwritten by an animation tick or explicitly reset (on main-acked cancel
+  // or rewind out of the active interval).
   base::flat_set<PaintWorkletInput::PropertyKey> used_properties;
   for (auto* layer : sync_tree()->picture_layers_with_paint_worklets()) {
     for (const auto& map_entry : layer->GetPaintWorkletRecords()) {
@@ -381,10 +370,13 @@ void ClientLayerTreeHostImpl::
   pending_invalidation_raster_inducing_scrolls_.clear();
 
   // This frame's animations have already ticked, so the sync tree gets the
-  // progress they just set.
-  // TODO(crbug.com/582257806): Invalidate the returned keys on the sync tree.
-  std::ignore = mutator_host_->UpdateDeferredValues(
-      sync_tree()->deferred_values_mutable());
+  // progress they just set, then invalidates the returned keys.
+  //
+  // Unlike paint worklets below, this doesn't request a commit under
+  // PropertyChangeForcesCommitCriteria::kAny. Deferred values only change
+  // colors, which can't change IntersectionObserver visibility.
+  sync_tree()->InvalidateDeferredValues(mutator_host_->UpdateDeferredValues(
+      sync_tree()->deferred_values_mutable()));
 
   base::flat_map<PaintWorkletInput::PropertyKey,
                  std::pair<PaintWorkletInput::PropertyValue,

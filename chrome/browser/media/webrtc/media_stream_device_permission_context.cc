@@ -7,17 +7,18 @@
 #include "base/command_line.h"
 #include "chrome/browser/media/webrtc/media_stream_device_permissions.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/common/pref_names.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/content_settings/core/common/content_settings_utils.h"
+#include "components/content_settings/core/common/pref_names.h"
 #include "components/permissions/permission_decision.h"
 #include "components/permissions/permission_request_data.h"
 #include "components/permissions/permission_util.h"
 #include "content/public/browser/permission_descriptor_util.h"
 #include "content/public/browser/permission_request_description.h"
 #include "content/public/browser/permission_result.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
@@ -320,11 +321,15 @@ void MediaStreamDevicePermissionContext::DecidePermission(
               [](base::WeakPtr<MediaStreamDevicePermissionContext> context,
                  const GURL& requesting_origin, bool allowed) {
                 if (context) {
-                  context->NotifyObservers(
+                  ContentSettingsPattern primary_pattern =
                       ContentSettingsPattern::FromURLNoWildcard(
-                          requesting_origin),
-                      ContentSettingsPattern::Wildcard(),
-                      ContentSettingsTypeSet(context->content_settings_type_));
+                          requesting_origin);
+                  if (primary_pattern.IsValid()) {
+                    context->NotifyObservers(
+                        primary_pattern, ContentSettingsPattern::Wildcard(),
+                        ContentSettingsTypeSet(
+                            context->content_settings_type_));
+                  }
                 }
                 return content::PermissionResult(
                     allowed ? blink::mojom::PermissionStatus::GRANTED

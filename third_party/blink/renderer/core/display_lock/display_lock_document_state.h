@@ -5,8 +5,10 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_DISPLAY_LOCK_DISPLAY_LOCK_DOCUMENT_STATE_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_DISPLAY_LOCK_DISPLAY_LOCK_DOCUMENT_STATE_H_
 
+#include <cstddef>
 #include <utility>
 
+#include "base/auto_reset.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
@@ -37,6 +39,44 @@ class CORE_EXPORT DisplayLockDocumentState final
   void AddDisplayLockContext(DisplayLockContext*);
   void RemoveDisplayLockContext(DisplayLockContext*);
   int DisplayLockCount() const;
+  int FocusedDisplayLockCount() const;
+  int DescendantIsViewTransitionElementDisplayLockCount() const;
+
+  // Returns true while `ValidationLoopScope` is validating pending display
+  // locks against their `LayoutObject`s.
+  bool InContainmentValidation() const { return in_containment_validation_; }
+
+  // Returns true while inside a retry pass triggered by `ValidationLoopScope`.
+  bool InContainmentValidationRetry() const {
+    return containment_validation_retry_count_ > 0;
+  }
+
+  // Drives a style/layout retry loop around post-rebuild or post-layout
+  // display-lock containment validation for a document, tracking
+  // validation/retry state on `DisplayLockDocumentState` and enforcing a
+  // conservative iteration bound.
+  class CORE_EXPORT ValidationLoopScope {
+    STACK_ALLOCATED();
+
+   public:
+    explicit ValidationLoopScope(Document& document);
+    ValidationLoopScope(const ValidationLoopScope&) = delete;
+    ValidationLoopScope& operator=(const ValidationLoopScope&) = delete;
+    ~ValidationLoopScope();
+
+    // Validates pending display locks (scoped to strict flat-tree descendants
+    // of `interleaving_root` when non-null). Returns true if another
+    // style/layout pass is needed, or false if validation is complete.
+    bool ValidateAndContinue(Element* interleaving_root = nullptr);
+
+   private:
+    bool ValidatePendingDisplayLocks(Element* interleaving_root);
+
+    Document& document_;
+    size_t iterations_ = 0;
+    const bool enabled_ = false;
+    bool is_retrying_ = false;
+  };
 
   // Bookkeeping: the count of all locked display locks.
   void AddLockedDisplayLock();
@@ -64,9 +104,28 @@ class CORE_EXPORT DisplayLockDocumentState final
   // (if not `is_auto`), are forced.
   bool ActivatableDisplayLocksForced(bool is_auto) const;
 
-  // Notifications for elements entering/exiting top layer.
+  // Notifications for elements entering/exiting top layer, or updating
+  // ancestor locks after node moves.
   void ElementAddedToTopLayer(Element*);
   void ElementRemovedFromTopLayer(Element*);
+  void UpdateTopLayerElementAncestorLocks();
+  void UpdateFocusInclusiveAncestorLocks();
+
+  // Returns true if node moves need to update display-lock ancestor state
+  // (for top-layer elements, focus, or active view transitions).
+  bool NeedsNodeMoveUpdate() const;
+
+  // Returns true if flat-tree traversal for display-lock updates must be
+  // deferred because slot assignment recalc is already in progress or
+  // forbidden while dirty.
+  bool ShouldDeferFlatTreeTraversal() const;
+
+  // Suppresses re-entrant ElementRemovedFromTopLayer() handling while
+  // detaching top-layer layout trees (which clears ::backdrop pseudos before
+  // clearing computed style on the originating element).
+  base::AutoReset<bool> ScopedDetachingTopLayerElements() {
+    return base::AutoReset<bool>(&detaching_top_layer_elements_, true);
+  }
 
   class CORE_EXPORT ScopedForceActivatableDisplayLocks {
     STACK_ALLOCATED();
@@ -112,10 +171,6 @@ class CORE_EXPORT DisplayLockDocumentState final
   // Notify the display locks that view transition pseudo-elements have
   // changed.
   void NotifyViewTransitionPseudoTreeChanged();
-
-  // Updates only the ancestor locks of the view transition elements. This is an
-  // optimization to be used by the display lock context.
-  void UpdateViewTransitionElementAncestorLocks();
 
   // This is called when the forced scope is created or destroyed in
   // |ScopedForcedUpdate::Impl|. This is used to ensure that we can create new
@@ -215,6 +270,30 @@ class CORE_EXPORT DisplayLockDocumentState final
   void IssueForcedRenderWarning(Element*);
 
  private:
+  friend class DisplayLockContext;
+  friend class DisplayLockContextTest;
+
+  // Bookkeeping for display lock contexts whose `SubtreeHasFocus()` or
+  // `DescendantIsViewTransitionElement()` is true. Restricted to
+  // `DisplayLockContext` so membership stays in lockstep with
+  // `RenderAffectingState`.
+  void AddFocusedDisplayLockContext(DisplayLockContext*);
+  void RemoveFocusedDisplayLockContext(DisplayLockContext*);
+  void AddViewTransitionDisplayLockContext(DisplayLockContext*);
+  void RemoveViewTransitionDisplayLockContext(DisplayLockContext*);
+
+  // Tracks display locks whose containment eligibility needs validation after
+  // layout tree building completes.
+  void AddPendingContainmentValidation(DisplayLockContext*);
+  void RemovePendingContainmentValidation(DisplayLockContext*);
+  bool HasPendingContainmentValidation() const {
+    return !pending_containment_validation_contexts_.empty();
+  }
+  HeapVector<Member<DisplayLockContext>> TakePendingContainmentValidation();
+#if DCHECK_IS_ON()
+  void VerifyDisplayLockContextBookkeeping() const;
+#endif
+
   IntersectionObserver& EnsureIntersectionObserver();
 
   void ProcessDisplayLockActivationObservation(
@@ -222,15 +301,43 @@ class CORE_EXPORT DisplayLockDocumentState final
 
   void ScheduleAnimation();
 
-  // Mark element's ancestor contexts as having a top layer element. If at least
-  // one of the contexts skips its descendants, this return true. Otherwise, it
-  // returns false.
-  bool MarkAncestorContextsHaveTopLayerElement(Element*);
+  // Returns true while style recalc, layout tree rebuild, or layout is active.
+  bool IsInStyleOrLayout() const;
+
+  // Returns true when top-layer display-lock updates must wait for the next
+  // lifecycle start instead of traversing the flat tree, unlocking unrelated
+  // locks, or detaching layout trees mid-update.
+  bool ShouldDeferTopLayerUpdate() const;
+
+  // Schedules a deferred top-layer check on every registered display lock.
+  void ScheduleTopLayerChecks();
+
+  // Mark element's ancestor contexts as having a top layer element. If
+  // `contexts_with_top_layer` is non-null, inserts each marked ancestor
+  // context into it. Returns true if at least one ancestor context is locked.
+  bool MarkAncestorContextsHaveTopLayerElement(
+      Element*,
+      HeapHashSet<Member<DisplayLockContext>>* contexts_with_top_layer =
+          nullptr);
 
   Member<Document> document_;
 
   Member<IntersectionObserver> intersection_observer_ = nullptr;
   HeapHashSet<WeakMember<DisplayLockContext>> display_lock_contexts_;
+  // Subset of `display_lock_contexts_` containing every live context in this
+  // document whose `SubtreeHasFocus()` is true (regardless of lock state). Both
+  // sets hold `WeakMember` so garbage-collected contexts are removed atomically
+  // from both.
+  HeapHashSet<WeakMember<DisplayLockContext>> focused_display_lock_contexts_;
+  // Subset of `display_lock_contexts_` containing every live context in this
+  // document where a descendant participates in a ViewTransition (i.e.
+  // `kDescendantIsViewTransitionElement` is set, regardless of lock state).
+  // Holds `WeakMember` so garbage-collected contexts are removed atomically
+  // alongside `display_lock_contexts_`.
+  HeapHashSet<WeakMember<DisplayLockContext>>
+      view_transition_display_lock_contexts_;
+  HeapHashSet<WeakMember<DisplayLockContext>>
+      pending_containment_validation_contexts_;
 
   // Contains all of the currently forced node infos, each of which represents
   // the node that caused the scope to be created.
@@ -247,6 +354,9 @@ class CORE_EXPORT DisplayLockDocumentState final
   int auto_display_locks_forced_ = 0;
 
   bool printing_ = false;
+  bool detaching_top_layer_elements_ = false;
+  bool in_containment_validation_ = false;
+  int containment_validation_retry_count_ = 0;
 
   base::TimeTicks last_lock_update_timestamp_ = base::TimeTicks();
 

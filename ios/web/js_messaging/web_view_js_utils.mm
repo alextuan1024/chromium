@@ -7,8 +7,11 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <WebKit/WebKit.h>
 
+#import <string>
+
 #import "base/apple/foundation_util.h"
 #import "base/debug/crash_logging.h"
+#import "base/debug/dump_without_crashing.h"
 #import "base/location.h"
 #import "base/logging.h"
 #import "base/notreached.h"
@@ -52,13 +55,24 @@ std::unique_ptr<base::Value> ValueResultFromWKResult(id wk_result,
     base::DictValue dictionary;
     for (id key in wk_result) {
       NSString* obj_c_string = base::apple::ObjCCast<NSString>(key);
-      const std::string path = base::SysNSStringToUTF8(obj_c_string);
-      SCOPED_CRASH_KEY_STRING32("ScriptMessage", "path", path);
+      if (!obj_c_string) {
+        continue;
+      }
+      const std::string key_utf8 = base::SysNSStringToUTF8(obj_c_string);
+      // `SysNSStringToUTF8` returns an empty string on conversion failure
+      // (e.g., unpaired UTF-16 surrogates), so distinguish failure from a
+      // genuine empty key via `obj_c_string.length`.
+      if (obj_c_string.length > 0 && key_utf8.empty()) {
+        continue;
+      }
+      SCOPED_CRASH_KEY_STRING32("ScriptMessage", "path", key_utf8);
       std::unique_ptr<base::Value> value =
           ValueResultFromWKResult(wk_result[obj_c_string], max_depth - 1);
       if (value) {
-        dictionary.SetByDottedPath(
-            path, base::Value::FromUniquePtrValue(std::move(value)));
+        // Insert keys literally rather than via `SetByDottedPath` so untrusted
+        // JS keys with dots cannot create unbounded nesting past `max_depth`.
+        dictionary.Set(key_utf8,
+                       base::Value::FromUniquePtrValue(std::move(value)));
       }
     }
     result = std::make_unique<base::Value>(std::move(dictionary));
@@ -73,10 +87,17 @@ std::unique_ptr<base::Value> ValueResultFromWKResult(id wk_result,
     }
     result = std::make_unique<base::Value>(std::move(list));
   } else {
-    NOTREACHED();  // Convert other types as needed.
+    SCOPED_CRASH_KEY_STRING64(
+        "ScriptMessage", "class",
+        base::SysNSStringToUTF8(NSStringFromClass([wk_result class])));
+    base::debug::DumpWithoutCrashing();  // Convert other types as needed.
   }
   return result;
 }
+
+// Forward-declared for mutual recursion with `NSObjectFromValueResult`.
+NSDictionary<NSString*, id>* NSDictionaryFromValue(const base::DictValue& dict,
+                                                   int max_depth);
 
 // Converts base::Value to an equivalent Foundation object, parsing,
 // `value_result` up to a depth of `max_depth`.
@@ -108,15 +129,7 @@ id NSObjectFromValueResult(const base::Value* value_result, int max_depth) {
     result = [NSNull null];
     DCHECK([result isKindOfClass:[NSNull class]]);
   } else if (value_result->is_dict()) {
-    NSMutableDictionary* dictionary = [[NSMutableDictionary alloc] init];
-    for (const auto pair : value_result->GetDict()) {
-      NSString* key = base::SysUTF8ToNSString(pair.first);
-      id wk_result = NSObjectFromValueResult(&pair.second, max_depth - 1);
-      if (wk_result) {
-        [dictionary setValue:wk_result forKey:key];
-      }
-    }
-    result = [dictionary copy];
+    result = NSDictionaryFromValue(value_result->GetDict(), max_depth);
   } else if (value_result->is_list()) {
     NSMutableArray* array = [[NSMutableArray alloc] init];
     for (const base::Value& value : value_result->GetList()) {
@@ -130,6 +143,30 @@ id NSObjectFromValueResult(const base::Value* value_result, int max_depth) {
     NOTREACHED();  // Convert other types as needed.
   }
   return result;
+}
+
+// Converts `dict` to an equivalent `NSDictionary`, parsing up to a depth of
+// `max_depth`.
+NSDictionary<NSString*, id>* NSDictionaryFromValue(const base::DictValue& dict,
+                                                   int max_depth) {
+  if (max_depth < 0) {
+    DLOG(WARNING) << "JS maximum recursion depth exceeded.";
+    return nil;
+  }
+
+  NSMutableDictionary<NSString*, id>* dictionary =
+      [[NSMutableDictionary alloc] initWithCapacity:dict.size()];
+  for (const auto pair : dict) {
+    NSString* key = base::SysUTF8ToNSString(pair.first);
+    if (!key) {
+      continue;
+    }
+    id wk_result = NSObjectFromValueResult(&pair.second, max_depth - 1);
+    if (wk_result) {
+      dictionary[key] = wk_result;
+    }
+  }
+  return [dictionary copy];
 }
 
 // Runs completion_handler with an error representing that no web view currently
@@ -164,25 +201,16 @@ id NSObjectFromValueResult(const base::Value* value_result) {
   return ::NSObjectFromValueResult(value_result, kMaximumParsingRecursionDepth);
 }
 
-id NSDictionaryFromValue(const base::DictValue& dict) {
-  NSMutableDictionary* dictionary = [[NSMutableDictionary alloc] init];
-
-  for (const auto pair : dict) {
-    NSString* key = base::SysUTF8ToNSString(pair.first);
-    id wk_result =
-        ::NSObjectFromValueResult(&pair.second, kMaximumParsingRecursionDepth);
-    if (wk_result) {
-      [dictionary setValue:wk_result forKey:key];
-    }
-  }
-  return dictionary;
+NSDictionary<NSString*, id>* NSDictionaryFromValue(
+    const base::DictValue& dict) {
+  return ::NSDictionaryFromValue(dict, kMaximumParsingRecursionDepth);
 }
 
 void ExecuteJavaScript(WKWebView* web_view,
                        NSString* script,
                        void (^completion_handler)(id, NSError*),
                        const base::Location& location) {
-  DCHECK([script length]);
+  DCHECK([script length] > 0);
 
   if (!web_view) {
     if (completion_handler) {
@@ -271,8 +299,11 @@ void ExecuteAsyncJavaScript(WKWebView* web_view,
   DCHECK(frame_info);
 
   DCHECK([script length] > 0);
-  if (!web_view && completion_handler) {
-    NotifyCompletionHandlerNullWebView(completion_handler);
+
+  if (!web_view) {
+    if (completion_handler) {
+      NotifyCompletionHandlerNullWebView(completion_handler);
+    }
     return;
   }
 

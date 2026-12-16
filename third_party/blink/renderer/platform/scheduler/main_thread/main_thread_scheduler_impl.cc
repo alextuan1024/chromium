@@ -24,6 +24,7 @@
 #include "base/observer_list.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/system/sys_info.h"
+#include "base/task/common/lazy_now.h"
 #include "base/task/common/scoped_defer_task_posting.h"
 #include "base/task/common/task_annotator.h"
 #include "base/task/sequenced_task_runner.h"
@@ -73,16 +74,16 @@
 #include "v8/include/v8.h"
 
 #if BUILDFLAG(IS_ANDROID)
+#include <string>
+#include <string_view>
+
 #include "base/android/self_compaction_manager.h"
 #include "base/functional/callback_forward.h"
 #include "base/functional/callback_helpers.h"
+#include "base/strings/strcat.h"
 #include "base/task/thread_pool.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
 #endif
-
-namespace base {
-class LazyNow;
-}  // namespace base
 
 namespace blink {
 namespace scheduler {
@@ -116,10 +117,6 @@ BASE_FEATURE(kLowerPriorityForCompositorGestures,
 
 
 #if BUILDFLAG(IS_ANDROID)
-// If set, the PerformanceHelper determines when to boost CPU performance
-// via affinity hints.
-BASE_FEATURE(kUsePerformanceHelper, base::FEATURE_DISABLED_BY_DEFAULT);
-
 enum class PerformanceHintMode {
   kNone = 0,
   kAffinity = 1,
@@ -132,18 +129,32 @@ constexpr base::FeatureParam<
 
 [[maybe_unused]] const base::FeatureParam<PerformanceHintMode>
     kUsePerformanceHelperParam{
-        &kUsePerformanceHelper,
+        &features::kUsePerformanceHelper,
         "helper_mode",
         PerformanceHintMode::kAffinity,
         &kUsePerformanceHelperModeOption,
     };
 
 const base::FeatureParam<base::TimeDelta> kPageLoadBoostParam{
-    &kUsePerformanceHelper, "page_load_boost", base::Seconds(3.0)};
+    &features::kUsePerformanceHelper, "page_load_boost", base::Seconds(3.0)};
 const base::FeatureParam<base::TimeDelta> kUserInputBoostParam{
-    &kUsePerformanceHelper, "user_input_boost", base::Seconds(0.5)};
+    &features::kUsePerformanceHelper, "user_input_boost", base::Seconds(2.0)};
 const base::FeatureParam<base::TimeDelta> kScrollBoostParam{
-    &kUsePerformanceHelper, "scroll_boost", base::Seconds(0.2)};
+    &features::kUsePerformanceHelper, "scroll_boost", base::Seconds(0.2)};
+
+// If set, CrRendererMain is not allowed to run on the little core cluster
+// during foreground page loads, see `ApplyPerformanceState()`.
+BASE_FEATURE(kRendererNeverLittleAffinity, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Duration for which CrRendererMain avoids the little core cluster after a
+// visible outermost main-frame load starts (field-trial-tunable).
+const base::FeatureParam<base::TimeDelta> kNeverLittlePageLoadBoostParam{
+    &kRendererNeverLittleAffinity, "page_load_boost", base::Seconds(1.0)};
+
+// Minimum interval between periodic `kMidAndBigCores` re-applications on Linux
+// < 6.2, where async Android cpuset transitions overwrite `sched_setaffinity()`
+// masks without notifying userspace.
+constexpr base::TimeDelta kCoreAffinityReapplyInterval = base::Milliseconds(50);
 
 namespace {
 PerformanceHintMode GetPerformanceHelperMode() {
@@ -151,11 +162,33 @@ PerformanceHintMode GetPerformanceHelperMode() {
     // Control.
     return PerformanceHintMode::kNone;
   }
-  if (!base::FeatureList::IsEnabled(kUsePerformanceHelper)) {
+  if (!base::FeatureList::IsEnabled(features::kUsePerformanceHelper)) {
     return PerformanceHintMode::kNone;
   }
 
   return kUsePerformanceHelperParam.Get();
+}
+
+bool ShouldUseNeverLittleAffinity() {
+  // Check CPU topology before `FeatureList::IsEnabled()` so ineligible devices
+  // (<3 clusters or <4 non-little cores) are not activated into either field
+  // trial. Bail out before querying `kRendererNeverLittleAffinity` if
+  // `kRestrictBigCoreThreadAffinity` is enabled, because
+  // `base::SetThreadCoreAffinityPolicy()` enforces mutual exclusion via
+  // `CHECK`.
+  return base::IsEligibleForCoreAffinityPolicy(
+             base::CoreAffinityPolicy::kMidAndBigCores) &&
+         !base::FeatureList::IsEnabled(base::kRestrictBigCoreThreadAffinity) &&
+         base::FeatureList::IsEnabled(kRendererNeverLittleAffinity);
+}
+
+bool KernelResetsAffinityOnCpusetMove() {
+  // Linux 6.2 (https://git.kernel.org/linus/da019032819a) preserves
+  // `sched_setaffinity()` masks across `cpuset_attach()` via `user_cpus_ptr`;
+  // older kernels overwrite them without notifying userspace.
+  static const bool resets = base::SysInfo::KernelVersionNumber::Current() <
+                             base::SysInfo::KernelVersionNumber(6, 2, 0);
+  return resets;
 }
 }  // namespace
 #endif  // BUILDFLAG(IS_ANDROID)
@@ -199,6 +232,33 @@ bool IsBlockingEvent(const blink::WebInputEvent& web_input_event) {
       static_cast<const WebMouseWheelEvent&>(web_input_event);
   return mouse_event.dispatch_type ==
          blink::WebInputEvent::DispatchType::kBlocking;
+}
+
+bool IsScrollUseCase(UseCase use_case) {
+  return use_case == UseCase::kCompositorGesture ||
+         use_case == UseCase::kMainThreadGesture ||
+         use_case == UseCase::kSynchronizedGesture;
+}
+
+std::optional<MainThreadSchedulerImpl::SchedulingSettings::
+                  CrossOriginScrollThrottlingSettings>
+MakeCrossOriginScrollThrottlingSettings() {
+  if (!base::FeatureList::IsEnabled(kThrottleCrossOriginFrameTasksOnScroll)) {
+    return std::nullopt;
+  }
+  const int wake_up_interval_millis =
+      kCrossOriginFrameScrollThrottledWakeUpIntervalMillis.Get();
+  if (wake_up_interval_millis <= 0) {
+    return std::nullopt;
+  }
+  return MainThreadSchedulerImpl::SchedulingSettings::
+      CrossOriginScrollThrottlingSettings{
+          .wake_up_interval = base::Milliseconds(wake_up_interval_millis),
+          .skip_user_activated =
+              kThrottleCrossOriginFrameTasksOnScrollSkipUserActivated.Get(),
+          .skip_large_frames =
+              kThrottleCrossOriginFrameTasksOnScrollSkipLargeFrames.Get(),
+      };
 }
 
 perfetto::StaticString InputEventStateToString(
@@ -389,18 +449,42 @@ MainThreadSchedulerImpl::MainThreadSchedulerImpl(
 
 
 #if BUILDFLAG(IS_ANDROID)
-  PerformanceHelper::Params perf_params = {
-      .loading_boost = kPageLoadBoostParam.Get(),
-      .scrolling_boost = kScrollBoostParam.Get(),
-      .input_boost = kUserInputBoostParam.Get(),
-      .callback = GetPerformanceHelperMode() != PerformanceHintMode::kNone
-                      ? base::BindRepeating(
-                            &MainThreadSchedulerImpl::ApplyPerformanceState,
-                            base::Unretained(this))
-                      : base::NullCallback()};
-  performance_helper_.Configure(std::move(perf_params));
-  // Start in high-performance mode.
-  performance_helper_.Add(PerformanceHelper::BoostType::kPageLoad);
+  const bool enable_efficiency_mode =
+      GetPerformanceHelperMode() != PerformanceHintMode::kNone;
+  const base::TimeDelta high_perf_load_boost =
+      ShouldUseNeverLittleAffinity() ? kNeverLittlePageLoadBoostParam.Get()
+                                     : base::TimeDelta();
+  const bool enable_high_perf_mode = high_perf_load_boost.is_positive();
+  if (enable_efficiency_mode || enable_high_perf_mode) {
+    PerformanceHelper::Params perf_params;
+    perf_params.enable_efficiency_mode = enable_efficiency_mode;
+    if (enable_efficiency_mode) {
+      perf_params.loading_boost = kPageLoadBoostParam.Get();
+      perf_params.scrolling_boost = kScrollBoostParam.Get();
+      perf_params.input_boost = kUserInputBoostParam.Get();
+    }
+    if (enable_high_perf_mode) {
+      perf_params.high_performance_loading_boost = high_perf_load_boost;
+      if (KernelResetsAffinityOnCpusetMove()) {
+        perf_params.high_performance_reapply_interval =
+            kCoreAffinityReapplyInterval;
+      }
+    }
+    perf_params.callback = base::BindRepeating(
+        &MainThreadSchedulerImpl::ApplyPerformanceState, base::Unretained(this),
+        /*use_core_affinity_policy=*/enable_high_perf_mode);
+    performance_helper_.Configure(std::move(perf_params));
+    base::LazyNow lazy_now(GetTickClock());
+    if (enable_high_perf_mode) {
+      performance_helper_.SetHighPerformanceAllowed(
+          IsHighPerformanceAffinityAllowed(), &lazy_now);
+    }
+    if (enable_efficiency_mode) {
+      // Start in unrestricted mode while the renderer initializes.
+      performance_helper_.Add(PerformanceHelper::BoostType::kPageLoad,
+                              &lazy_now);
+    }
+  }
 #endif
 }
 
@@ -431,14 +515,11 @@ MainThreadSchedulerImpl::~MainThreadSchedulerImpl() {
 }
 
 void MainThreadSchedulerImpl::MaybeUpdateThreadTypeLease() {
-  // Boost the main thread priority to kPresentation for performance, except:
-  // 1. (under kLowerPriorityForCompositorGestures) During compositor gestures
-  // (to avoid contending with the compositor).
-  // 2. When default thread type is explicitly requested (e.g. by WebRTC being
-  // in use).
-  if ((base::FeatureList::IsEnabled(kLowerPriorityForCompositorGestures) &&
-       main_thread_only().current_use_case == UseCase::kCompositorGesture) ||
-      default_thread_type_usage_count_ > 0) {
+  // Boost the main thread priority to kPresentation for performance, except
+  // (under kLowerPriorityForCompositorGestures) during compositor gestures (to
+  // avoid contending with the compositor).
+  if (base::FeatureList::IsEnabled(kLowerPriorityForCompositorGestures) &&
+      main_thread_only().current_use_case == UseCase::kCompositorGesture) {
     raise_thread_type_lease_ = std::nullopt;
   } else if (!raise_thread_type_lease_) {
     raise_thread_type_lease_.emplace(base::ThreadType::kPresentation);
@@ -652,7 +733,9 @@ MainThreadSchedulerImpl::SchedulingSettings::SchedulingSettings()
           base::FeatureList::IsEnabled(features::kDeferRendererTasksAfterInput)
               ? std::optional<features::TaskDeferralPolicy>(
                     features::kTaskDeferralPolicyParam.Get())
-              : std::nullopt) {}
+              : std::nullopt),
+      cross_origin_scroll_throttling_settings(
+          MakeCrossOriginScrollThrottlingSettings()) {}
 
 MainThreadSchedulerImpl::AnyThread::~AnyThread() = default;
 
@@ -1001,25 +1084,26 @@ void MainThreadSchedulerImpl::WillBeginFrame(const viz::BeginFrameArgs& args) {
   // Determine e.g. which gesture/loading thing is happening during this frame,
   // then (perhaps) uncap the CPU's performance for this and a few subsequent
   // frames. Only takes effect on Android platforms.
-  const base::TimeTicks time_now = base::TimeTicks::LowResolutionNow();
+  base::LazyNow lazy_now(GetTickClock());
   switch (main_thread_only().current_use_case) {
     case UseCase::kEarlyLoading:
     case UseCase::kLoading:
       performance_helper_.Add(PerformanceHelper::BoostType::kPageLoad,
-                              time_now);
+                              &lazy_now);
       break;
     case UseCase::kSynchronizedGesture:
     case UseCase::kMainThreadCustomInputHandling:
-      performance_helper_.Add(PerformanceHelper::BoostType::kScroll, time_now);
+      performance_helper_.Add(PerformanceHelper::BoostType::kScroll, &lazy_now);
       break;
     case UseCase::kDiscreteInputResponse:
       performance_helper_.Add(PerformanceHelper::BoostType::kTapOrTyping,
-                              time_now);
+                              &lazy_now);
       break;
     default:
+      // Calls ::ApplyPerformanceState if something's changed.
+      performance_helper_.MaybeUpdateStateAndInvokeCallback(&lazy_now);
+      break;
   }
-  // Calls ::ApplyPerformanceState if something's changed.
-  performance_helper_.Check(time_now);
 
   EndIdlePeriod();
   main_thread_only().estimated_next_frame_begin =
@@ -1060,9 +1144,10 @@ void MainThreadSchedulerImpl::BeginFrameNotExpectedSoon() {
   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("renderer.scheduler"),
                "MainThreadSchedulerImpl::BeginFrameNotExpectedSoon");
   helper_.CheckOnValidThread();
-  performance_helper_.Check();
   if (helper_.IsShutdown())
     return;
+  base::LazyNow lazy_now(GetTickClock());
+  performance_helper_.MaybeUpdateStateAndInvokeCallback(&lazy_now);
 
   // TODO(crbug.com/394906646): The main thread can be hosting multiple widgets
   // producing frames at the same time, e.g. multiple monitors or popup windows.
@@ -1098,7 +1183,8 @@ void MainThreadSchedulerImpl::BeginMainFrameNotExpectedUntil(
     // TODO(rmcilroy): Consider reducing the idle period based on the runtime of
     // the next pending delayed tasks (as currently done in for long idle times)
     idle_helper_.StartShortIdlePeriod(now, time);
-    performance_helper_.Check(time);
+    base::LazyNow lazy_now(now);
+    performance_helper_.MaybeUpdateStateAndInvokeCallback(&lazy_now);
   }
 }
 
@@ -1141,6 +1227,8 @@ void MainThreadSchedulerImpl::SetAllRenderWidgetsHidden(bool hidden) {
     EndIdlePeriod();
   }
 
+  UpdateHighPerformanceAffinityAllowed();
+
   // TODO(alexclarke): Should we update policy here?
   CreateTraceEventObjectSnapshot();
 }
@@ -1162,8 +1250,9 @@ void MainThreadSchedulerImpl::SetRendererBackgrounded(bool backgrounded) {
 
   main_thread_only().renderer_backgrounded = backgrounded;
   internal::ProcessState::Get()->is_process_backgrounded = backgrounded;
-
   base::TimeTicks now = NowTicks();
+  UpdateHighPerformanceAffinityAllowed(now);
+
   main_thread_only().background_status_changed_at = now;
   main_thread_only().metrics_helper.SetRendererBackgrounded(backgrounded, now);
 
@@ -1201,11 +1290,13 @@ bool MainThreadSchedulerImpl::IsBatterySaverEnabled() const {
 #if BUILDFLAG(IS_ANDROID)
 void MainThreadSchedulerImpl::PauseTimersForAndroidWebView() {
   main_thread_only().pause_timers_for_webview = true;
+  UpdateHighPerformanceAffinityAllowed();
   UpdatePolicy();
 }
 
 void MainThreadSchedulerImpl::ResumeTimersForAndroidWebView() {
   main_thread_only().pause_timers_for_webview = false;
+  UpdateHighPerformanceAffinityAllowed();
   UpdatePolicy();
 }
 #endif
@@ -1267,33 +1358,43 @@ bool MainThreadSchedulerImpl::PolicyNeedsUpdateForTesting() {
 void MainThreadSchedulerImpl::PerformMicrotaskCheckpoint() {
   TRACE_EVENT("toplevel", "BlinkScheduler_PerformMicrotaskCheckpoint");
 
-  // This will fallback to execute the microtask checkpoint for the
-  // default EventLoop for the isolate.
-  if (isolate())
-    EventLoop::PerformIsolateGlobalMicrotasksCheckpoint(isolate());
+  // Re-run a pass if a microtask entered and exited a scripted deferral scope
+  // (e.g., `Promise.resolve().then(() => window.print())`), so microtasks
+  // queued onto the isolate-global queue or earlier-visited Agents during the
+  // pause are not left stranded.
+  do {
+    EventLoop::ClearDeferredMicrotaskCheckpointPending();
 
-  // Perform a microtask checkpoint for each AgentSchedulingGroup. This
-  // really should only be the ones that are not frozen but AgentSchedulingGroup
-  // does not have that concept yet.
-  // TODO(dtapuska): Move this to EndAgentGroupSchedulerScope so that we only
-  // run the microtask checkpoint for a given AgentGroupScheduler.
-  //
-  // This code is performance sensitive so we do not wish to allocate
-  // memory, use an inline vector of 10. 10 is an appropriate size as typically
-  // we only see a few AgentGroupSchedulers (this will change in the future).
-  // We use an inline HeapVector here because cloning to a HeapHashSet was
-  // causing floating garbage even with ClearCollectionScope. See
-  // crbug.com/1376394.
-  HeapVector<Member<AgentGroupSchedulerImpl>, 10> schedulers;
-  for (AgentGroupSchedulerImpl* scheduler :
-       *main_thread_only().agent_group_schedulers) {
-    schedulers.push_back(scheduler);
-  }
-  for (AgentGroupSchedulerImpl* agent_group_scheduler : schedulers) {
-    DCHECK(main_thread_only().agent_group_schedulers->Contains(
-        agent_group_scheduler));
-    agent_group_scheduler->PerformMicrotaskCheckpoint();
-  }
+    // This will fallback to execute the microtask checkpoint for the
+    // default EventLoop for the isolate.
+    if (isolate()) {
+      EventLoop::PerformIsolateGlobalMicrotasksCheckpoint(isolate());
+    }
+
+    // Perform a microtask checkpoint for each AgentSchedulingGroup. This
+    // really should only be the ones that are not frozen but
+    // AgentSchedulingGroup does not have that concept yet.
+    // TODO(dtapuska): Move this to EndAgentGroupSchedulerScope so that we only
+    // run the microtask checkpoint for a given AgentGroupScheduler.
+    //
+    // This code is performance sensitive so we do not wish to allocate
+    // memory, use an inline vector of 10. 10 is an appropriate size as
+    // typically we only see a few AgentGroupSchedulers (this will change in
+    // the future). We use an inline HeapVector here because cloning to a
+    // HeapHashSet was causing floating garbage even with ClearCollectionScope.
+    // See crbug.com/1376394.
+    HeapVector<Member<AgentGroupSchedulerImpl>, 10> schedulers;
+    for (AgentGroupSchedulerImpl* scheduler :
+         *main_thread_only().agent_group_schedulers) {
+      schedulers.push_back(scheduler);
+    }
+    for (AgentGroupSchedulerImpl* agent_group_scheduler : schedulers) {
+      DCHECK(main_thread_only().agent_group_schedulers->Contains(
+          agent_group_scheduler));
+      agent_group_scheduler->PerformMicrotaskCheckpoint();
+    }
+  } while (EventLoop::HasDeferredMicrotaskCheckpointPending() &&
+           !EventLoop::IsMainThreadMicrotaskCheckpointDeferred());
 }
 
 // static
@@ -1721,6 +1822,9 @@ void MainThreadSchedulerImpl::UpdatePolicyLocked(UpdateType update_type) {
   Policy old_policy = main_thread_only().current_policy;
   main_thread_only().current_policy = new_policy;
 
+  const bool local_scroll_changed = IsScrollUseCase(old_policy.use_case) !=
+                                    IsScrollUseCase(new_policy.use_case);
+
   UpdateStateForAllTaskQueues(old_policy);
 
   if (are_all_pages_frozen) {
@@ -1735,16 +1839,19 @@ void MainThreadSchedulerImpl::UpdatePolicyLocked(UpdateType update_type) {
 
   MaybeUpdateThreadTypeLease();
 
+  if (local_scroll_changed &&
+      scheduling_settings_.cross_origin_scroll_throttling_settings) {
+    UpdatePagePoliciesForScroll();
+  }
 }
 
-void MainThreadSchedulerImpl::IncreaseDefaultThreadTypeUsageCount() {
-  default_thread_type_usage_count_++;
-  MaybeUpdateThreadTypeLease();
-}
-
-void MainThreadSchedulerImpl::DecreaseDefaultThreadTypeUsageCount() {
-  default_thread_type_usage_count_--;
-  MaybeUpdateThreadTypeLease();
+void MainThreadSchedulerImpl::UpdatePagePoliciesForScroll() {
+  if (helper_.IsShutdown()) {
+    return;
+  }
+  for (PageSchedulerImpl* page_scheduler : main_thread_only().page_schedulers) {
+    page_scheduler->OnScrollStateChanged();
+  }
 }
 
 bool MainThreadSchedulerImpl::ComputeIsInputHandlingFromPerformanceScenario(
@@ -2264,8 +2371,23 @@ void MainThreadSchedulerImpl::DidCommitProvisionalLoad(
     }
   }
 
-  performance_helper_.Add(PerformanceHelper::BoostType::kPageLoad);
+  if (!helper_.IsShutdown()) {
+    base::LazyNow lazy_now(GetTickClock());
+    performance_helper_.Add(PerformanceHelper::BoostType::kPageLoad, &lazy_now);
+  }
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void MainThreadSchedulerImpl::OnVisibleOutermostMainFrameLoad() {
+  helper_.CheckOnValidThread();
+  if (helper_.IsShutdown()) {
+    return;
+  }
+  base::LazyNow lazy_now(GetTickClock());
+  performance_helper_.Add(
+      PerformanceHelper::BoostType::kHighPerformancePageLoad, &lazy_now);
+}
+#endif
 
 void MainThreadSchedulerImpl::OnMainFramePaint() {
   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("renderer.scheduler"),
@@ -2555,15 +2677,17 @@ void MainThreadSchedulerImpl::OnPageFrozen(
   base::android::SelfCompactionManager::SetOnStartSelfCompactionCallback(
       base::BindRepeating(
           [](scoped_refptr<base::SequencedTaskRunner> task_runner,
-             base::WeakPtr<MainThreadSchedulerImpl> s) {
+             base::WeakPtr<MainThreadSchedulerImpl> s,
+             std::string_view metric_prefix) {
             task_runner->PostTask(
                 FROM_HERE,
                 base::BindOnce(
-                    [](base::WeakPtr<MainThreadSchedulerImpl> s) {
+                    [](base::WeakPtr<MainThreadSchedulerImpl> s,
+                       std::string metric_name) {
                       s->memory_purge_manager_.RecordAreAllPagesFrozenMetric(
-                          "Memory.SelfCompact2.Renderer.AreAllPagesFrozen");
+                          metric_name);
                     },
-                    s));
+                    s, base::StrCat({metric_prefix, "AreAllPagesFrozen2"})));
           },
           base::SequencedTaskRunner::GetCurrentDefault(),
           // |memory_purge_manager_| is a member of |this|, and will be deleted
@@ -2616,8 +2740,14 @@ void MainThreadSchedulerImpl::OnTaskCompleted(
     base::LazyNow* lazy_now) {
   TRACE_EVENT("renderer.scheduler", "BlinkScheduler_OnTaskCompleted");
 
-  // Microtasks may detach the task queue and invalidate |queue|.
-  PerformMicrotaskCheckpoint();
+  // Defer microtask checkpoints while an EventLoop::ScopedDeferMicrotasks is
+  // active (e.g., scripted window.print() or a DevTools pause nested run loop),
+  // so cross-Agent microtasks cannot run while the outer script is still on the
+  // call stack.
+  if (!EventLoop::IsMainThreadMicrotaskCheckpointDeferred()) {
+    // Microtasks may detach the task queue and invalidate |queue|.
+    PerformMicrotaskCheckpoint();
+  }
 
   task_timing->RecordTaskEnd(lazy_now);
 
@@ -2743,6 +2873,10 @@ UseCase MainThreadSchedulerImpl::current_use_case() const {
   return main_thread_only().current_use_case;
 }
 
+bool MainThreadSchedulerImpl::IsLocalScrollInProgress() const {
+  return IsScrollUseCase(main_thread_only().current_use_case);
+}
+
 const MainThreadSchedulerImpl::SchedulingSettings&
 MainThreadSchedulerImpl::scheduling_settings() const {
   return scheduling_settings_;
@@ -2796,23 +2930,83 @@ void MainThreadSchedulerImpl::UpdateCompositorTaskQueuePriority() {
 }
 
 #if BUILDFLAG(IS_ANDROID)
-void MainThreadSchedulerImpl::ApplyPerformanceState(
-    const bool prefer_efficient_scheduling) {
-  DCHECK(base::FeatureList::IsEnabled(kUsePerformanceHelper));
-  if (GetPerformanceHelperMode() == PerformanceHintMode::kAffinity) {
-    base::SetCanRunOnBigCore(base::PlatformThread::CurrentId(),
-                             !prefer_efficient_scheduling);
+bool MainThreadSchedulerImpl::ApplyPerformanceState(
+    const bool use_core_affinity_policy,
+    const PerformanceHelper::State state) {
+  const bool prefer_efficient = state == PerformanceHelper::State::kEfficient;
+
+  if (use_core_affinity_policy) {
+    const base::CoreAffinityPolicy target_policy = [&] {
+      switch (state) {
+        case PerformanceHelper::State::kEfficient:
+          CHECK_EQ(GetPerformanceHelperMode(), PerformanceHintMode::kAffinity);
+          return base::CoreAffinityPolicy::kLittleAndMidCores;
+        case PerformanceHelper::State::kNormal:
+          return base::CoreAffinityPolicy::kAllCores;
+        case PerformanceHelper::State::kHighPerformance:
+          return base::CoreAffinityPolicy::kMidAndBigCores;
+      }
+    }();
+    const bool applied = base::SetThreadCoreAffinityPolicy(
+        base::PlatformThread::CurrentId(), target_policy);
+    // Only update the trace state once the kernel accepts the transition so an
+    // `EINVAL` failure does not desync tracing from `current_state()`.
+    if (applied) {
+      main_thread_only().restrict_cpu_performance = prefer_efficient;
+    }
+    // Record actual policy transitions and any failed attempts (skipping
+    // successful periodic Linux < 6.2 re-applies and teardown cleanup so
+    // neither inflates counts).
+    if (!helper_.IsShutdown() &&
+        (state != performance_helper_.current_state() || !applied)) {
+      base::UmaHistogramBoolean(
+          "RendererScheduler.CoreAffinityPolicyApplySuccess", applied);
+      if (applied) {
+        base::UmaHistogramEnumeration(
+            "RendererScheduler.CoreAffinityPolicyApplied", target_policy);
+      }
+    }
+    return applied;
   }
-  // Emit for tracking.
-  main_thread_only().restrict_cpu_performance = prefer_efficient_scheduling;
+
+  // Fallback when `kRendererNeverLittleAffinity` is inactive: keep
+  // `SetCanRunOnBigCore()`, which does not enforce mutual exclusion with
+  // `kRestrictBigCoreThreadAffinity`.
+  CHECK_EQ(GetPerformanceHelperMode(), PerformanceHintMode::kAffinity);
+  main_thread_only().restrict_cpu_performance = prefer_efficient;
+  base::SetCanRunOnBigCore(base::PlatformThread::CurrentId(),
+                           !prefer_efficient);
+  return true;
+}
+
+bool MainThreadSchedulerImpl::IsHighPerformanceAffinityAllowed() const {
+  return !main_thread_only().renderer_backgrounded &&
+         !main_thread_only().renderer_hidden &&
+         !main_thread_only().pause_timers_for_webview;
+}
+
+void MainThreadSchedulerImpl::UpdateHighPerformanceAffinityAllowed(
+    std::optional<base::TimeTicks> now) {
+  if (helper_.IsShutdown()) {
+    return;
+  }
+  base::LazyNow lazy_now(now, GetTickClock());
+  performance_helper_.SetHighPerformanceAllowed(
+      IsHighPerformanceAffinityAllowed(), &lazy_now);
 }
 #endif
 
 void MainThreadSchedulerImpl::MaybeUpdatePolicyOnTaskCompleted(
     MainThreadTaskQueue* queue,
     const base::sequence_manager::TaskQueue::TaskTiming& task_timing) {
-  // Re-restrict CPU performance if required.
-  performance_helper_.Check();
+  // Re-evaluate CPU performance state if required.
+  if (!helper_.IsShutdown()) {
+    base::LazyNow lazy_now(task_timing.has_wall_time()
+                               ? std::optional(task_timing.end_time())
+                               : std::nullopt,
+                           GetTickClock());
+    performance_helper_.MaybeUpdateStateAndInvokeCallback(&lazy_now);
+  }
 
   bool needs_policy_update = false;
 

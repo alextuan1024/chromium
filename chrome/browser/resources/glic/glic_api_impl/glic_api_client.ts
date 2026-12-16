@@ -9,12 +9,11 @@ import type {PageMetadata as PageMetadataMojo} from '../ai_page_content_metadata
 import {ContentSettingsType} from '../content_settings_types.mojom-webui.js';
 import {enumFromClient, enumToClient} from '../enum_conversions.js';
 import {                                               //
-  AssistantTarget as AssistantTargetMojo,              //
+  ActionFirstSuggestionsHandlerReceiver,               //
   CaptureRegionObserverReceiver,                       //
   PinCandidatesObserverReceiver,                       //
   PromptType as PromptTypeMojo,                        //
   ResponseStopCause as ResponseStopCauseMojo,          //
-  SettingsPageField as SettingsPageFieldMojo,          //
   TabDataHandlerReceiver,                              //
   TabFaviconHandlerReceiver,                           //
   TooltipImpressionType as TooltipImpressionTypeMojo,  //
@@ -22,6 +21,7 @@ import {                                               //
   WebClientReceiver,                                   //
 } from '../glic.mojom-webui.js';
 import type {                                                          //
+             ActuationLocalityState as ActuationLocalityStateMojo,     //
              AdditionalContext as AdditionalContextMojo,               //
              CaptureRegionErrorReason as CaptureRegionErrorReasonMojo, //
              CaptureRegionObserverInterface,                           //
@@ -41,15 +41,24 @@ import type {                                                          //
              TabFaviconHandlerInterface,                               //
              WebClientInterface,                                       //
 } from '../glic.mojom-webui.js';
-import {CaptureRegionErrorReason, ClientCapabilities, HostCapability, ResponseStopCause} from '../glic_api/glic_api.js';
+import {                     //
+  AssistantTarget,           //
+  CaptureRegionErrorReason,  //
+  ClientCapabilities,        //
+  HostCapability,            //
+  ResponseStopCause,         //
+} from '../glic_api/glic_api.js';
 import type {                                  //
+             ActionFirstSuggestions,           //
              ActivateTabOptions,               //
+             ActuationLocalityState,           //
              AdditionalContext,                //
              CaptureRegionParams,              //
              CaptureRegionResult,              //
              ChromeVersion,                    //
              ClientErrorDialogType,            //
              ConversationInfo,                 //
+             ConversationStatus,               //
              CounterAbuseVerdict,              //
              CreateTabOptions,                 //
              DataTransferActionsBlockedNotice, //
@@ -82,7 +91,10 @@ import type {                                  //
              Platform,                         //
              PromptType,                       //
              ResizeWindowOptions,              //
+             ScriptToolRejection,              //
+             ScriptToolRejectionDocument,      //
              SendTabToSelfDevice,              //
+             SendTabToSelfRequest,             //
              SwitchAssistantOptions,           //
              SwitchAssistantResponse,          //
              TabContextOptions,                //
@@ -99,10 +111,16 @@ import {ObservableValue as ObservableValueImpl, Subject} from '../observable.js'
 import {GlicBrowserHostActor} from './actor/actor_client.js';
 import {GlicBrowserHostAnnotation} from './annotation/annotation_client.js';
 import {                                     //
+  actionFirstSuggestionsToClient,            //
+  activateTabOptionsFromClient,              //
+  actuationLocalityStateToClient,            //
   additionalContextToClient,                 //
   bitmapN32ToRGBAImage,                      //
+  captureRegionParamsFromClient,             //
   captureRegionResultToClient,               //
+  clampPdfSizeLimit,                         //
   conversationInfoFromClient,                //
+  conversationStatusToMojo,                  //
   conversionSettings,                        //
   counterAbuseVerdictFromClient,             //
   createTabOptionsFromClient,                //
@@ -111,35 +129,41 @@ import {                                     //
   drivePickerResultToClient,                 //
   fileUploadPolicyStateToClient,             //
   focusedTabDataToClient,                    //
+  geminiEnterpriseSettingsToClient,          //
   getPinCandidatesOptionsFromClient,         //
   idFromClient,                              //
   idToClient,                                //
   imageBytesResultToClient,                  //
   invokeOptionsToClient,                     //
   microphoneStatusToMojo,                    //
-  openPinnedTabPickerOptionsToMojo,          //
+  openPinnedTabPickerOptionsFromClient,      //
+  openSettingsOptionsFromClient,             //
   optionalFromClient,                        //
   pageMetadataToClient,                      //
   panelOpeningDataToClient,                  //
   panelStateToClient,                        //
   pinCandidateToClient,                      //
-  pinTabsOptionsToMojo,                      //
-  replaceProperties,                         //
+  pinTabsOptionsFromClient,                  //
+  scriptToolRejectionFromClient,             //
   sendTabToSelfDeviceToClient,               //
+  sendTabToSelfRequestFromClient,            //
+  switchAssistantOptionsFromClient,          //
+  switchAssistantResponseToClient,           //
   tabContextOptionsFromClient,               //
   tabContextToClient,                        //
   tabDataToClient,                           //
   timeDeltaFromClient,                       //
-  unpinTabsOptionsToMojo,                    //
+  unpinTabsOptionsFromClient,                //
   urlFromClient,                             //
-  urlToClient,                               //
+  userProfileInfoToClientBase,               //
   webClientModeToMojo,                       //
+  zeroStateSuggestionsToClient,              //
 } from './conversions.js';
 import {GlicBrowserHostExperimentalTriggering} from './experimental_triggering/experimental_triggering_client.js';
 import {GlicBrowserHostGeic} from './geic/geic_client.js';
 import {assertNever, createDelegationProxy, ErrorWithReasonImpl} from './glic_client_common.js';
 import {rgbaImageToBlob} from './image_utils.js';
-import {maybeWrapWithLogging} from './mojo_logging.js';
+import {wrapMojoRemote} from './mojo_remote.js';
 import {TabObservable, TabObservableSet} from './observable_set_by_tab_id.js';
 import {GlicBrowserHostSkills} from './skills/skills_client.js';
 import {GlicBrowserHostTools} from './tools/tools_client.js';
@@ -148,6 +172,67 @@ import {GlicBrowserHostZeroStateSuggestions} from './zero_state_suggestions/zero
 enum PanelOpenState {
   OPEN,
   CLOSED,
+}
+
+const UNGUESSABLE_TOKEN_REGEX = /^[0-9A-F]{32}$/;
+const ZERO_UNGUESSABLE_TOKEN = '0'.repeat(32);
+const MAX_INT32 = 0x7fffffff;
+
+// Validates and normalizes an UnguessableToken hex string before Mojo
+// serialization. `UnguessableTokenConverter` throws on non-uppercase / invalid
+// tokens, and an all-zero token fails C++ StructTraits::Read and disconnects
+// the Mojo pipe.
+function normalizeUnguessableToken(token: unknown): string|null {
+  if (typeof token !== 'string' || token.length !== 32) {
+    return null;
+  }
+  const normalized = token.toUpperCase();
+  if (!UNGUESSABLE_TOKEN_REGEX.test(normalized) ||
+      normalized === ZERO_UNGUESSABLE_TOKEN) {
+    return null;
+  }
+  return normalized;
+}
+
+function sanitizeScriptToolRejections(rejections: ScriptToolRejection[]):
+    ScriptToolRejection[] {
+  const sanitized: ScriptToolRejection[] = [];
+  for (const rejection of rejections) {
+    if (!rejection || typeof rejection !== 'object' ||
+        typeof rejection.reason !== 'number' ||
+        !Number.isInteger(rejection.reason) || rejection.reason < 0 ||
+        rejection.reason > MAX_INT32 || !Array.isArray(rejection.documents)) {
+      continue;
+    }
+    const documents: ScriptToolRejectionDocument[] = [];
+    for (const doc of rejection.documents) {
+      if (!doc || typeof doc !== 'object' || !Array.isArray(doc.toolNames)) {
+        continue;
+      }
+      const documentId = normalizeUnguessableToken(doc.documentId);
+      if (documentId === null) {
+        continue;
+      }
+      const toolNames = doc.toolNames.filter(
+          (name): name is string => typeof name === 'string');
+      if (toolNames.length === 0) {
+        continue;
+      }
+      documents.push({
+        tabId: typeof doc.tabId === 'string' ? doc.tabId : undefined,
+        documentId,
+        toolNames,
+      });
+    }
+    if (documents.length === 0) {
+      continue;
+    }
+    sanitized.push({
+      reason: rejection.reason,
+      documents,
+    });
+  }
+  return sanitized;
 }
 
 // Web client side of the Glic API.
@@ -199,6 +284,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   private platform?: Platform;
   private formFactor?: FormFactor;
   private panelState = ObservableValueImpl.withNoValue<PanelState>();
+  private actuationLocalityState =
+      ObservableValueImpl.withNoValue<ActuationLocalityState>();
   canAttachPanelValue = ObservableValueImpl.withNoValue<boolean>();
   private focusedTabStateV2 = ObservableValueImpl.withNoValue<FocusedTabData>();
   // @deprecated Legacy settings no longer populated; returns undefined.
@@ -229,6 +316,30 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   private cachedUserProfile?: Promise<UserProfileInfo>;
   private enableCachedGetUserProfileInfo?: boolean;
   pinnedTabs = ObservableValueImpl.withNoValue<TabData[]>();
+  private actionFirstSuggestionsReceiver?:
+      ActionFirstSuggestionsHandlerReceiver;
+  private actionFirstSuggestions =
+      ObservableValueImpl.withNoValue<ActionFirstSuggestions|undefined>(
+          (isActive: boolean) => {
+            // Closing the pipe ends the subscription in Chrome.
+            this.actionFirstSuggestionsReceiver?.$.close();
+            this.actionFirstSuggestionsReceiver = undefined;
+            if (!isActive) {
+              // New subscribers should wait for a fresh value.
+              this.actionFirstSuggestions.reset();
+              return;
+            }
+            this.actionFirstSuggestionsReceiver =
+                new ActionFirstSuggestionsHandlerReceiver({
+                  onActionFirstSuggestionsChanged: (suggestions) => {
+                    this.actionFirstSuggestions.assignAndSignal(
+                        actionFirstSuggestionsToClient(suggestions));
+                  },
+                });
+            this.handler.subscribeToActionFirstSuggestions(
+                this.actionFirstSuggestionsReceiver.$
+                    .bindNewPipeAndPassRemote());
+          });
   pinCandidates: PinCandidatesObservable|undefined;
   captureRegionObservable?: CaptureRegionObservable;
   private cachedPinnedTabs: TabData[]|undefined = undefined;
@@ -238,27 +349,22 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   readonly additionalContextSubject = new Subject<AdditionalContext>();
   readonly dataTransferActionsBlockedNoticesSubject =
       new Subject<DataTransferActionsBlockedNotice>();
-  pageMetadataObservers: Map<string, ObservableValueImpl<PageMetadata>> =
-      new Map();
-
+  private readonly pageMetadataObservableSet: PageMetadataObservableSet;
   private readonly getTabByIdObservableSet: TabDataObservableSet;
   private readonly getTabFaviconByIdObservableSet: TabFaviconObservableSet;
   notifyPanelWillOpenCompleted = Promise.withResolvers<void>();
   private panelOpenState = PanelOpenState.CLOSED;
 
   private handler: WebClientHandlerRemote;
-  private isDestroyed = false;
 
   constructor(
       public webClient: GlicWebClient,
   ) {
-    this.handler = maybeWrapWithLogging(
-        new WebClientHandlerRemote(), {prefix: 'WebClientHandler'});
+    this.handler = wrapMojoRemote(
+        new WebClientHandlerRemote(),
+        {prefix: 'WebClientHandler', hangOnDisconnect: true});
     this.handler.onConnectionError.addListener(() => {
-      if (this.isDestroyed) {
-        return;
-      }
-      console.warn(`Mojo connection error in glic host`);
+      console.warn('Mojo connection error in glic host');
     });
     const receiver = this.handler.$.bindNewPipeAndPassReceiver();
     receiver.bindInBrowser();
@@ -270,6 +376,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     this.toolsClient = new GlicBrowserHostTools();
     this.geicClient = new GlicBrowserHostGeic();
 
+    this.pageMetadataObservableSet =
+        new PageMetadataObservableSet(this.handler);
     this.getTabByIdObservableSet = new TabDataObservableSet(this.handler);
     this.getTabFaviconByIdObservableSet =
         new TabFaviconObservableSet(this.handler);
@@ -307,23 +415,6 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     return this.handler;
   }
 
-  destroy() {
-    this.isDestroyed = true;
-    this.dataTransferActionsBlockedNoticesSubject.complete();
-    this.pinCandidates?.setObsolete();
-    this.actorClient.destroyActor();
-    this.skillsClient.destroySkills();
-    this.toolsClient.destroyTools();
-    this.annotationClient.destroyAnnotation();
-    this.geicClient.destroy();
-    this.suggestionsClient.destroySuggestions();
-    this.experimentalTriggeringClient.destroy();
-    if (this.webClientReceiver) {
-      this.webClientReceiver.$.close();
-      this.webClientReceiver = undefined;
-    }
-  }
-
   async webClientCreated(clientCapabilities: Set<ClientCapabilities>) {
     conversionSettings.omitFaviconInTabData =
         clientCapabilities.has(ClientCapabilities.IGNORES_TAB_DATA_FAVICONS);
@@ -341,9 +432,15 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
     const state = initialState;
     this.geminiEnterpriseSettings.assignAndSignal(
-        state.geminiEnterpriseSettings ?? undefined);
+        geminiEnterpriseSettingsToClient(state.geminiEnterpriseSettings));
     this.zoomLevel.assignAndSignal(state.zoomFactor);
     this.panelState.assignAndSignal(panelStateToClient(state.panelState));
+    // Guard against a `NotifyActuationLocalityChanged` push on the `WebClient`
+    // pipe arriving before `WebClientCreated()` resolves on `WebClientHandler`.
+    if (this.actuationLocalityState.getCurrentValue() === undefined) {
+      this.actuationLocalityState.assignAndSignal(
+          actuationLocalityStateToClient(state.actuationLocality));
+    }
     this.focusedTabStateV2.assignAndSignal(
         focusedTabDataToClient(state.focusedTabData));
     this.permissionStateMicrophone.assignAndSignal(
@@ -392,6 +489,9 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
       this.clientStorage.initialize(state.clientStorage);
     } else {
       this.getClientStorage = undefined;
+    }
+    if (!state.enableActionFirstSuggestions) {
+      this.getActionFirstSuggestions = undefined;
     }
 
     // Set the method to undefined since it's gated behind a mojo
@@ -457,6 +557,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     if (!this.hostCapabilities.has(HostCapability.SEND_TAB_TO_SELF)) {
       // MOJO_RUNTIME_FEATURE_GATED GetSendTabToSelfDevices
       this.getSendTabToSelfDevices = undefined;
+      // MOJO_RUNTIME_FEATURE_GATED SendTabToSelf
+      this.sendTabToSelf = undefined;
     }
 
     if (!this.hostCapabilities.has(HostCapability.DRIVE_PICKER)) {
@@ -552,7 +654,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   // TODO(b/570016708): Remove once web client usages are eliminated.
   notifyGeminiEnterpriseSettingsChanged(
       settings: GeminiEnterpriseSettingsMojo|null): void {
-    this.geminiEnterpriseSettings.assignAndSignal(settings || undefined);
+    this.geminiEnterpriseSettings.assignAndSignal(
+        geminiEnterpriseSettingsToClient(settings));
   }
 
   notifyMicrophonePermissionStateChanged(enabled: boolean): void {
@@ -636,21 +739,7 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   notifyPageMetadataChanged(tabId: number, metadata: PageMetadataMojo|null):
       void {
-    const tabIdStr = idToClient(tabId);
-    const observable = this.pageMetadataObservers.get(tabIdStr);
-    if (!observable) {
-      return;
-    }
-
-    const clientMetadata = pageMetadataToClient(metadata);
-    if (clientMetadata) {
-      observable.assignAndSignal(clientMetadata);
-    } else {
-      if (!observable.isStopped()) {
-        observable.complete();
-      }
-      this.pageMetadataObservers.delete(tabIdStr);
-    }
+    this.pageMetadataObservableSet.notifyPageMetadataChanged(tabId, metadata);
   }
 
   notifyAdditionalContext(context: AdditionalContextMojo): void {
@@ -665,6 +754,11 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   notifyActOnWebCapabilityChanged(canActOnWeb: boolean): void {
     this.actorClient.actOnWebCapabilityValue.assignAndSignal(canActOnWeb);
+  }
+
+  notifyActuationLocalityChanged(state: ActuationLocalityStateMojo): void {
+    this.actuationLocalityState.assignAndSignal(
+        actuationLocalityStateToClient(state));
   }
 
   notifyOnboardingCompletedChanged(completed: boolean): void {
@@ -713,11 +807,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   async activateTabWithUrl(exactUrl: string, options: ActivateTabOptions = {}):
       Promise<TabData> {
-    const response =
-        await this.handler.activateTabWithUrl(urlFromClient(exactUrl), {
-          pattern: options.pattern ?? '',
-          fallbackWindowId: idFromClient(options.fallbackWindowId),
-        });
+    const response = await this.handler.activateTabWithUrl(
+        urlFromClient(exactUrl), activateTabOptionsFromClient(options));
     if (!response.tabData) {
       throw new Error('activateTabWithUrl: failed');
     }
@@ -725,10 +816,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   }
 
   openGlicSettingsPage(options?: OpenSettingsOptions): void {
-    this.handler.openGlicSettingsPage({
-      highlightField: enumFromClient(options?.highlightField) ??
-          SettingsPageFieldMojo.kNone,
-    });
+    this.handler.openGlicSettingsPage(
+        openSettingsOptionsFromClient(options ?? {}));
   }
 
   openPasswordManagerSettingsPage?(): void {
@@ -747,6 +836,18 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
       (tabId: string, verdict: CounterAbuseVerdict): void {
     const mojoVerdict = counterAbuseVerdictFromClient(verdict);
     this.handler.processCounterAbuseVerdict(idFromClient(tabId), mojoVerdict);
+  }
+
+  reportScriptToolRejections(rejections: ScriptToolRejection[]): void {
+    if (!Array.isArray(rejections)) {
+      return;
+    }
+    const sanitized = sanitizeScriptToolRejections(rejections);
+    if (sanitized.length === 0) {
+      return;
+    }
+    this.handler.reportScriptToolRejections(
+        sanitized.map(r => scriptToolRejectionFromClient(r)));
   }
 
   async closePanel(): Promise<void> {
@@ -781,7 +882,22 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   async getSendTabToSelfDevices?(): Promise<SendTabToSelfDevice[]> {
     const {devices} = await this.handler.getSendTabToSelfDevices();
-    return devices.map(sendTabToSelfDeviceToClient);
+    return devices.map(d => sendTabToSelfDeviceToClient(d));
+  }
+
+  async sendTabToSelf?(request: SendTabToSelfRequest): Promise<void> {
+    // Invalid non-empty GURL closes the Mojo pipe; map to '' so C++ returns
+    // kInvalidUrl.
+    const {errorReason} =
+        await this.handler.sendTabToSelf(sendTabToSelfRequestFromClient({
+          ...request,
+          url: request.url !== undefined && !URL.canParse(request.url) ?
+              '' :
+              request.url,
+        }));
+    if (errorReason !== null) {
+      throw new ErrorWithReasonImpl('sendTabToSelf', errorReason.valueOf());
+    }
   }
 
   async getModelQualityClientId?(): Promise<string> {
@@ -818,11 +934,15 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     }
   }
 
+  updateConversationStatus(status: ConversationStatus): void {
+    this.handler.updateConversationStatus(conversationStatusToMojo(status));
+  }
+
   async getContextFromFocusedTab(options: TabContextOptions):
       Promise<TabContextResult> {
     const {result: {errorReason, tabContext}} =
         await this.handler.getContextFromFocusedTab(
-            tabContextOptionsFromClient(options));
+            tabContextOptionsFromClient(clampPdfSizeLimit(options)));
     if (!tabContext) {
       throw new Error(`getContextFromFocusedTab failed: ${errorReason}`);
     }
@@ -839,7 +959,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
       (tabId: string, options: TabContextOptions): Promise<TabContextResult> {
     const {result: {errorReason, tabContext}} =
         await this.handler.getContextFromTab(
-            idFromClient(tabId), tabContextOptionsFromClient(options));
+            idFromClient(tabId),
+            tabContextOptionsFromClient(clampPdfSizeLimit(options)));
     if (!tabContext) {
       throw new Error(`getContextFromTab failed: ${errorReason}`);
     }
@@ -919,6 +1040,10 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   getPanelState?(): ObservableValueImpl<PanelState> {
     return this.panelState;
+  }
+
+  getActuationLocalityState?(): ObservableValueImpl<ActuationLocalityState> {
+    return this.actuationLocalityState;
   }
 
   panelActive(): ObservableValueImpl<boolean> {
@@ -1015,10 +1140,11 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     const avatarIcon = profileInfo.avatarIcon ?
         bitmapN32ToRGBAImage(profileInfo.avatarIcon) :
         undefined;
-    return replaceProperties(profileInfo, {
+    return {
+      ...userProfileInfoToClientBase(profileInfo),
       avatarIcon: async () =>
           avatarIcon && Promise.resolve(rgbaImageToBlob(avatarIcon)),
-    });
+    };
   }
 
   private async fetchUserProfileCached(): Promise<UserProfileInfo> {
@@ -1040,7 +1166,8 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
         profileInfo.avatarIcon = null;
 
         let blobPromise: Promise<Blob|undefined>|undefined;
-        return replaceProperties(profileInfo, {
+        return {
+          ...userProfileInfoToClientBase(profileInfo),
           avatarIcon: () => {
             if (blobPromise) {
               return blobPromise;
@@ -1055,7 +1182,7 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
             blobPromise = Promise.resolve(newBlob);
             return blobPromise;
           },
-        });
+        };
       } catch (e) {
         this.cachedUserProfile = undefined;
         throw e;
@@ -1084,6 +1211,11 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
     return this.clientStorage;
   }
 
+  getActionFirstSuggestions?
+      (): ObservableValue<ActionFirstSuggestions|undefined> {
+    return this.actionFirstSuggestions;
+  }
+
   getGeicClient(): GeicBrowserHost {
     return this.geicClient;
   }
@@ -1096,10 +1228,12 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
   // `AssistantTarget` is [Extensible], and rejects them.
   async switchAssistant?
       (options: SwitchAssistantOptions): Promise<SwitchAssistantResponse> {
-    const {response} = await this.handler.switchAssistant({
-      target: enumFromClient(options?.target) ?? AssistantTargetMojo.kUnknown,
-    });
-    return {result: enumToClient(response.result)};
+    const {response} =
+        await this.handler.switchAssistant(switchAssistantOptionsFromClient({
+          ...options,
+          target: options?.target ?? AssistantTarget.UNKNOWN,
+        }));
+    return switchAssistantResponseToClient(response);
   }
 
   setSyntheticExperimentState(trialName: string, groupName: string): void {
@@ -1145,24 +1279,25 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   async pinTabs?(tabIds: string[], options?: PinTabsOptions): Promise<boolean> {
     const {pinnedAll} = await this.handler.pinTabs(
-        tabIds.map((x) => idFromClient(x)), pinTabsOptionsToMojo(options));
+        tabIds.map((x) => idFromClient(x)), pinTabsOptionsFromClient(options));
     return pinnedAll;
   }
 
   async unpinTabs?
       (tabIds: string[], options?: UnpinTabsOptions): Promise<boolean> {
     const {unpinnedAll} = await this.handler.unpinTabs(
-        tabIds.map((x) => idFromClient(x)), unpinTabsOptionsToMojo(options));
+        tabIds.map((x) => idFromClient(x)),
+        unpinTabsOptionsFromClient(options));
     return unpinnedAll;
   }
 
   unpinAllTabs?(options?: UnpinTabsOptions): void {
-    this.handler.unpinAllTabs(unpinTabsOptionsToMojo(options));
+    this.handler.unpinAllTabs(unpinTabsOptionsFromClient(options));
   }
 
   openPinnedTabPicker?(options?: OpenPinnedTabPickerOptions): Promise<void> {
     return this.handler.openPinnedTabPicker(
-        openPinnedTabPickerOptionsToMojo(options));
+        openPinnedTabPickerOptionsFromClient(options));
   }
 
   getPinCandidates?
@@ -1184,11 +1319,7 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
         url: '',
       };
     }
-    return {
-      tabId: idToClient(zeroStateData.tabId),
-      url: urlToClient(zeroStateData.url),
-      suggestions: zeroStateData.suggestions,
-    };
+    return zeroStateSuggestionsToClient(zeroStateData);
   }
 
   maybeRefreshUserStatus?(): void {
@@ -1211,31 +1342,7 @@ export class GlicBrowserHostImpl implements GlicBrowserHost,
 
   getPageMetadata?
       (tabId: string, names: string[]): ObservableValueImpl<PageMetadata> {
-    if (this.pageMetadataObservers.has(tabId)) {
-      // Currently, we assume that names do not change and keep only
-      // one observer per tabId.
-      return this.pageMetadataObservers.get(tabId)!;
-    }
-
-    if (names.length === 0) {
-      throw Error('names must not be empty');
-    }
-
-    const observableValue = ObservableValueImpl.withNoValue<PageMetadata>(
-        async (isActive: boolean) => {
-          // If the client subscribes to an Observable with an invalid tabId,
-          // it will emit nothing, even if the tab later becomes valid.
-          const {success} = await this.handler.subscribeToPageMetadata(
-              idFromClient(tabId), isActive ? names : []);
-          if (!success) {
-            if (!observableValue.isStopped()) {
-              observableValue.complete();
-            }
-            this.pageMetadataObservers.delete(tabId);
-          }
-        });
-    this.pageMetadataObservers.set(tabId, observableValue);
-    return observableValue;
+    return this.pageMetadataObservableSet.getObservable(tabId, names);
   }
 
   setOnboardingCompleted?(): void {
@@ -1478,11 +1585,10 @@ export class CaptureRegionObservable extends
       const remote = this.receiver.$.bindNewPipeAndPassRemote();
       this.handler.captureRegion(
           remote,
-          this.params ? {
-            tabId: idFromClient(this.params.tabId),
-            options: tabContextOptionsFromClient(this.params.options),
-            captureRegionHandoff: this.params.captureRegionHandoff ?? false,
-          } :
+          this.params ? captureRegionParamsFromClient({
+            ...this.params,
+            options: clampPdfSizeLimit(this.params.options),
+          }) :
                         null);
     } else {
       this.complete();
@@ -1548,7 +1654,7 @@ class PinCandidatesObservable extends ObservableValueImpl<PinCandidate[]>
   override activeSubscriptionChanged(hasActiveSubscription: boolean): void {
     super.activeSubscriptionChanged(hasActiveSubscription);
     if (this.isObsolete) {
-      console.warn(`getPinCandidates() observable is in use while obsolete.`);
+      console.warn('getPinCandidates() observable is in use while obsolete.');
       return;
     }
     if (hasActiveSubscription) {
@@ -1590,7 +1696,7 @@ class PinCandidatesObservable extends ObservableValueImpl<PinCandidate[]>
   setObsolete() {
     if (this.hasActiveSubscription()) {
       console.warn(
-          `getPinCandidates() observable was made obsolete with subscribers.`);
+          'getPinCandidates() observable was made obsolete with subscribers.');
     }
     this.isObsolete = true;
     this.disconnectFromSource();
@@ -1691,5 +1797,158 @@ export class TabFaviconObservable extends TabObservable<Blob|undefined>
       }
     }
     this.assignAndSignal(blob);
+  }
+}
+
+export interface PageMetadataHandler {
+  subscribeToPageMetadata(tabId: number, names: string[]):
+      Promise<{success: boolean}>;
+}
+
+// Kept separate from `TabObservableSet` because `getPageMetadata()` requires
+// validating and passing `names` on initial creation, and updates arrive over
+// `WebClient.notifyPageMetadataChanged()` (requiring a non-creating lookup by
+// `tabId`) rather than on a per-tab Mojo receiver.
+export class PageMetadataObservableSet {
+  private observables = new Map<string, PageMetadataObservable>();
+
+  constructor(private handler: PageMetadataHandler) {}
+
+  getObservable(tabId: string, names: string[]):
+      ObservableValueImpl<PageMetadata> {
+    const existing = this.observables.get(tabId);
+    if (existing) {
+      // Currently, we assume that names do not change and keep only
+      // one observer per tabId.
+      return existing;
+    }
+
+    if (names.length === 0) {
+      throw Error('names must not be empty');
+    }
+
+    const observable =
+        new PageMetadataObservable(tabId, names, this.handler, () => {
+          if (this.observables.get(tabId) === observable) {
+            this.observables.delete(tabId);
+          }
+        });
+    this.observables.set(tabId, observable);
+    return observable;
+  }
+
+  notifyPageMetadataChanged(tabId: number, metadata: PageMetadataMojo|null):
+      void {
+    const tabIdStr = idToClient(tabId);
+    const observable = this.observables.get(tabIdStr);
+    if (!observable) {
+      return;
+    }
+
+    const clientMetadata = pageMetadataToClient(metadata);
+    if (clientMetadata) {
+      observable.onMetadataChanged(clientMetadata);
+    } else {
+      observable.complete();
+    }
+  }
+}
+
+// Kept separate from `TabObservable` so that unsubscribing resets the stored
+// value and tears down the browser observer synchronously rather than after a
+// debounce delay. Because `PageMetadataManager` drops mid-navigation `nullptr`
+// updates, retaining the prior value across a grace window would replay stale
+// metadata from the previous page if a client unsubscribes and re-subscribes
+// while a navigation is in flight.
+class PageMetadataObservable extends ObservableValueImpl<PageMetadata> {
+  private readonly names: string[];
+  private subscriptionState: 'unsubscribed'|'subscribed'|'unsubscribing'|
+      'completed' = 'unsubscribed';
+  private wantsSubscription = false;
+
+  constructor(
+      private readonly tabId: string, names: readonly string[],
+      private readonly handler: PageMetadataHandler,
+      private readonly onComplete: () => void) {
+    super(/*isSet=*/ false);
+    this.names = [...names];
+  }
+
+  onMetadataChanged(metadata: PageMetadata): void {
+    if (this.subscriptionState !== 'subscribed' || this.isStopped()) {
+      return;
+    }
+    this.assignAndSignal(metadata);
+  }
+
+  protected override activeSubscriptionChanged(hasActiveSubscription: boolean):
+      void {
+    super.activeSubscriptionChanged(hasActiveSubscription);
+    if (this.subscriptionState === 'completed' || this.isStopped()) {
+      this.wantsSubscription = false;
+      return;
+    }
+    this.wantsSubscription = hasActiveSubscription;
+    if (hasActiveSubscription) {
+      this.maybeSubscribe();
+      return;
+    }
+    this.reset();
+    if (this.subscriptionState !== 'subscribed') {
+      return;
+    }
+    this.subscriptionState = 'unsubscribing';
+    // Passing [] unsubscribes on the host. Defer any re-subscription until this
+    // resolves so in-flight updates from the prior browser observer are ignored
+    // (full ordering across the separate WebClient and WebClientHandler Mojo
+    // pipes would require a subscription ID or per-subscription receiver).
+    this.handler.subscribeToPageMetadata(idFromClient(this.tabId), [])
+        .then(
+            ({success}) => {
+              if (this.subscriptionState !== 'unsubscribing') {
+                return;
+              }
+              this.subscriptionState = 'unsubscribed';
+              if (!success) {
+                this.complete();
+                return;
+              }
+              this.maybeSubscribe();
+            },
+            () => {
+              this.complete();
+            });
+  }
+
+  private maybeSubscribe(): void {
+    if (!this.wantsSubscription || this.subscriptionState !== 'unsubscribed' ||
+        this.isStopped()) {
+      return;
+    }
+    this.subscriptionState = 'subscribed';
+    // If the client subscribes to an Observable with an invalid tabId,
+    // it will emit nothing, even if the tab later becomes valid.
+    this.handler
+        .subscribeToPageMetadata(idFromClient(this.tabId), [...this.names])
+        .then(
+            ({success}) => {
+              if (!success) {
+                this.complete();
+              }
+            },
+            () => {
+              this.complete();
+            });
+  }
+
+  override complete(): void {
+    if (this.subscriptionState === 'completed' || this.isStopped()) {
+      return;
+    }
+    this.subscriptionState = 'completed';
+    this.wantsSubscription = false;
+    this.reset();
+    this.onComplete();
+    super.complete();
   }
 }

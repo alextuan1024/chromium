@@ -11,21 +11,21 @@
 #include "base/check_deref.h"
 #include "base/feature_list.h"
 #include "base/time/time.h"
-#include "chrome/browser/android/preferences/autofill/settings_navigation_helper.h"
 #include "chrome/browser/ui/autofill/autofill_suggestion_controller.h"
-#include "components/autofill/content/browser/content_autofill_client.h"
 #include "components/autofill/core/browser/data_manager/autofill_ai/entity_data_manager.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/foundations/autofill_driver.h"
 #include "components/autofill/core/browser/foundations/browser_autofill_manager.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_manager.h"
+#include "components/autofill/core/browser/integrators/personal_context/personal_context_autofill_util.h"
+#include "components/autofill/core/browser/integrators/personal_context/personal_context_notice_tracker.h"
 #include "components/autofill/core/browser/suggestions/suggestion.h"
+#include "components/autofill/core/browser/suggestions/suggestion_type.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_prefs.h"
 #include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/form_field_data.h"
-#include "components/personal_context/first_run/personal_context_first_run_service.h"
 #include "components/prefs/pref_service.h"
 
 namespace autofill {
@@ -92,10 +92,7 @@ TouchToFillAutofillDelegateAndroidImpl::GetNoticeToShow(
 bool TouchToFillAutofillDelegateAndroidImpl::CanShowPersonalContextNotice(
     const FormStructure& form,
     const AutofillField& field) {
-  personal_context::PersonalContextFirstRunService* first_run_service =
-      manager_->client().GetPersonalContextFirstRunService();
-  if (!first_run_service ||
-      !first_run_service->ShouldShowPersonalContextAmbientAutofillNotice()) {
+  if (!ShouldShowPersonalContextAmbientAutofillNotice(manager_->client())) {
     return false;
   }
 
@@ -151,11 +148,10 @@ bool TouchToFillAutofillDelegateAndroidImpl::ShowNotice(NoticeType notice) {
               weak_ptr_factory_.GetWeakPtr())) {
         return false;
       }
-      if (personal_context::PersonalContextFirstRunService* service =
-              manager_->client().GetPersonalContextFirstRunService()) {
-        service->RecordAmbientAutofillNoticeImpression(
-            AutofillSuggestionController::GenerateSuggestionUiSessionId()
-                .value());
+      if (PersonalContextNoticeTracker* tracker =
+              manager_->client().GetPersonalContextNoticeTracker()) {
+        tracker->RecordAmbientAutofillNoticeImpression(
+            AutofillSuggestionController::GenerateSuggestionUiSessionId());
       }
       return true;
     case NoticeType::kPrivateInference:
@@ -231,10 +227,8 @@ void TouchToFillAutofillDelegateAndroidImpl::HideTouchToFill() {
 
 void TouchToFillAutofillDelegateAndroidImpl::
     OnPersonalContextNoticeAcknowledged() {
-  if (personal_context::PersonalContextFirstRunService* service =
-          manager_->client().GetPersonalContextFirstRunService()) {
-    service->MarkPersonalContextAmbientAutofillNoticeAsAcknowledged();
-  }
+  MarkPersonalContextAmbientAutofillNoticeAsAcknowledged(
+      manager_->client().GetPrefs());
 }
 
 void TouchToFillAutofillDelegateAndroidImpl::
@@ -269,20 +263,14 @@ void TouchToFillAutofillDelegateAndroidImpl::OnSettingsLinkClicked() {
     case NoticeType::kPersonalContext:
       // Opening the settings counts as an acknowledgement of the notice.
       OnPersonalContextNoticeAcknowledged();
-      if (content::WebContents* web_contents =
-              static_cast<ContentAutofillClient&>(manager_->client())
-                  .web_contents()) {
-        ShowAutofillPersonalContextSettings(web_contents);
-      }
+      manager_->client().ShowAutofillSettings(
+          SuggestionType::kManageEnhancedAutofill);
       break;
     case NoticeType::kPrivateInference:
       // Opening the settings counts as an acknowledgement of the notice.
       OnPrivateInferenceNoticeAcknowledged();
-      if (content::WebContents* web_contents =
-              static_cast<ContentAutofillClient&>(manager_->client())
-                  .web_contents()) {
-        ShowAutofillSettingsPage(web_contents);
-      }
+      manager_->client().ShowAutofillSettings(
+          SuggestionType::kAutofillAiPrivateInferenceNotice);
       break;
   }
 }

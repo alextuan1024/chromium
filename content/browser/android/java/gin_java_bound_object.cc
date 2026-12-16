@@ -4,10 +4,15 @@
 
 #include "content/browser/android/java/gin_java_bound_object.h"
 
+#include <algorithm>
+#include <utility>
+
 #include "base/android/jni_android.h"
 #include "base/android/scoped_java_ref.h"
+#include "base/check.h"
 #include "content/browser/android/java/jni_reflect.h"
 #include "third_party/jni_zero/system_jni/Object_jni.h"
+#include "url/origin.h"
 
 using base::android::AttachCurrentThread;
 using base::android::ScopedJavaLocalRef;
@@ -17,48 +22,100 @@ namespace content {
 // static
 GinJavaBoundObject* GinJavaBoundObject::CreateNamed(
     const JavaObjectWeakGlobalRef& ref,
-    const base::android::JavaRef<jclass>& safe_annotation_clazz) {
-  return new GinJavaBoundObject(ref, safe_annotation_clazz);
+    const base::android::JavaRef<jclass>& safe_annotation_clazz,
+    OriginMatcherRef matcher) {
+  return new GinJavaBoundObject(ref, safe_annotation_clazz, std::move(matcher));
 }
 
 // static
 GinJavaBoundObject* GinJavaBoundObject::CreateTransient(
     const JavaObjectWeakGlobalRef& ref,
     const base::android::JavaRef<jclass>& safe_annotation_clazz,
-    const GlobalRenderFrameHostId& holder) {
-  std::set<GlobalRenderFrameHostId> holders;
+    const blink::DocumentToken& holder,
+    url::Origin origin) {
+  std::set<blink::DocumentToken> holders;
   holders.insert(holder);
-  return new GinJavaBoundObject(ref, safe_annotation_clazz, holders);
-}
-
-GinJavaBoundObject::GinJavaBoundObject(
-    const JavaObjectWeakGlobalRef& ref,
-    const base::android::JavaRef<jclass>& safe_annotation_clazz)
-    : ref_(ref),
-      names_count_(1),
-      are_methods_set_up_(false),
-      safe_annotation_clazz_(safe_annotation_clazz) {
+  return new GinJavaBoundObject(ref, safe_annotation_clazz, holders,
+                                std::move(origin));
 }
 
 GinJavaBoundObject::GinJavaBoundObject(
     const JavaObjectWeakGlobalRef& ref,
     const base::android::JavaRef<jclass>& safe_annotation_clazz,
-    const std::set<GlobalRenderFrameHostId>& holders)
+    OriginMatcherRef matcher)
     : ref_(ref),
-      names_count_(0),
+      are_methods_set_up_(false),
+      safe_annotation_clazz_(safe_annotation_clazz) {
+  CHECK(matcher);
+  named_matchers_.push_back(std::move(matcher));
+}
+
+GinJavaBoundObject::GinJavaBoundObject(
+    const JavaObjectWeakGlobalRef& ref,
+    const base::android::JavaRef<jclass>& safe_annotation_clazz,
+    const std::set<blink::DocumentToken>& holders,
+    url::Origin transient_origin)
+    : ref_(ref),
       holders_(holders),
+      transient_origins_{std::move(transient_origin)},
       are_methods_set_up_(false),
       safe_annotation_clazz_(safe_annotation_clazz) {}
 
 GinJavaBoundObject::~GinJavaBoundObject() {
 }
 
+void GinJavaBoundObject::AddName(OriginMatcherRef matcher) {
+  CHECK(matcher);
+  named_matchers_.push_back(std::move(matcher));
+}
+
+void GinJavaBoundObject::RemoveName(const OriginMatcherRef& matcher) {
+  CHECK(matcher);
+  auto it = std::ranges::find(named_matchers_, matcher);
+  if (it != named_matchers_.end()) {
+    named_matchers_.erase(it);
+  }
+  removed_named_matchers_.insert(matcher);
+}
+
+void GinJavaBoundObject::RemoveHolder(const blink::DocumentToken& holder) {
+  holders_.erase(holder);
+  if (holders_.empty()) {
+    transient_origins_.clear();
+  }
+}
+
+void GinJavaBoundObject::AddTransientOrigin(const url::Origin& origin) {
+  transient_origins_.insert(origin);
+}
+
+void GinJavaBoundObject::ReplaceTransientOrigin(const url::Origin& old_origin,
+                                                const url::Origin& new_origin) {
+  CHECK(old_origin.opaque() &&
+        !old_origin.GetTupleOrPrecursorTupleIfOpaque().IsValid());
+  if (transient_origins_.erase(old_origin) > 0) {
+    transient_origins_.insert(new_origin);
+  }
+}
+
+bool GinJavaBoundObject::IsAllowedForOrigin(const url::Origin& origin,
+                                            bool include_removed) const {
+  if (transient_origins_.contains(origin)) {
+    return true;
+  }
+  auto matches_origin = [&origin](const OriginMatcherRef& matcher_ref) {
+    return matcher_ref->data.Matches(origin);
+  };
+  return std::ranges::any_of(named_matchers_, matches_origin) ||
+         (include_removed &&
+          std::ranges::any_of(removed_named_matchers_, matches_origin));
+}
+
 std::set<std::string> GinJavaBoundObject::GetMethodNames() {
   EnsureMethodsAreSetUp();
   std::set<std::string> result;
   for (JavaMethodMap::const_iterator it = methods_.begin();
-       it != methods_.end();
-       ++it) {
+       it != methods_.end(); ++it) {
     result.insert(it->first);
   }
   return result;
@@ -69,9 +126,8 @@ bool GinJavaBoundObject::HasMethod(const std::string& method_name) {
   return methods_.contains(method_name);
 }
 
-const JavaMethod* GinJavaBoundObject::FindMethod(
-    const std::string& method_name,
-    size_t num_parameters) {
+const JavaMethod* GinJavaBoundObject::FindMethod(const std::string& method_name,
+                                                 size_t num_parameters) {
   EnsureMethodsAreSetUp();
 
   // Get all methods with the correct name.

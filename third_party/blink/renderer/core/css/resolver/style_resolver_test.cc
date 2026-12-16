@@ -16,6 +16,7 @@
 #include "third_party/blink/renderer/core/css/css_flip_revert_value.h"
 #include "third_party/blink/renderer/core/css/css_image_set_value.h"
 #include "third_party/blink/renderer/core/css/css_image_value.h"
+#include "third_party/blink/renderer/core/css/css_selector.h"
 #include "third_party/blink/renderer/core/css/css_style_declaration.h"
 #include "third_party/blink/renderer/core/css/css_test_helpers.h"
 #include "third_party/blink/renderer/core/css/css_value_list.h"
@@ -28,11 +29,13 @@
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/css/resolver/scoped_style_resolver.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver_state.h"
+#include "third_party/blink/renderer/core/css/resolver/style_resolver_stats.h"
 #include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/css/style_scope_data.h"
 #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
 #include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/dom_node_ids.h"
 #include "third_party/blink/renderer/core/dom/dom_token_list.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
@@ -40,6 +43,9 @@
 #include "third_party/blink/renderer/core/execution_context/security_context.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
+#include "third_party/blink/renderer/core/highlight/highlight.h"
+#include "third_party/blink/renderer/core/highlight/highlight_pseudo_element.h"
+#include "third_party/blink/renderer/core/highlight/highlight_registry.h"
 #include "third_party/blink/renderer/core/html/html_dialog_element.h"
 #include "third_party/blink/renderer/core/html/html_style_element.h"
 #include "third_party/blink/renderer/core/layout/anchor_evaluator_impl.h"
@@ -235,6 +241,225 @@ TEST_F(StyleResolverTest, AnimationBaseComputedStyle) {
   ASSERT_TRUE(style1->GetBaseComputedStyle());
   EXPECT_EQ(20, style1->GetBaseComputedStyle()->FontSize());
   EXPECT_EQ(20, resolver.ResolveStyle(div, recalc_context)->FontSize());
+}
+
+TEST_F(StyleResolverTest, HighlightPseudoSelfResolutionAndLifecycle) {
+  ScopedCSSCustomHighlightExtensionsForTest feature(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target::highlight(one) { color: red; }
+      #target::before { content: "before"; }
+    </style>
+    <span id="target">Text</span>
+  )HTML");
+  auto* registry = HighlightRegistry::From(*GetDocument().domWindow());
+  registry->SetForTesting(AtomicString("one"), Highlight::Create({}));
+  UpdateAllLifecyclePhasesForTest();
+  Element* origin = GetElementById("target");
+  EXPECT_FALSE(
+      origin->GetPseudoElement(kPseudoIdHighlight, AtomicString("one")));
+  StyleRequest request(kPseudoIdHighlight, nullptr, origin->GetComputedStyle());
+  request.pseudo_argument = AtomicString("one");
+  {
+    ScopedCSSCustomHighlightExtensionsForTest disabled(false);
+    EXPECT_FALSE(HighlightPseudoElement::EnsureTarget(*origin, request));
+  }
+  StyleRequest ineligible = request;
+  ineligible.pseudo_argument = AtomicString("missing");
+  EXPECT_FALSE(HighlightPseudoElement::EnsureTarget(*origin, ineligible));
+  ineligible.pseudo_argument = CSSSelector::UniversalSelectorAtom();
+  EXPECT_FALSE(HighlightPseudoElement::EnsureTarget(*origin, ineligible));
+
+  PseudoElement* target =
+      HighlightPseudoElement::EnsureTarget(*origin, request);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target, origin->GetStyledPseudoElement(kPseudoIdHighlight,
+                                                   AtomicString("one")));
+  EXPECT_EQ(target, HighlightPseudoElement::FindTarget(*origin, request));
+  EXPECT_EQ(origin, target->parentNode());
+  EXPECT_EQ(&origin->GetTreeScope(), &target->GetTreeScope());
+  EXPECT_TRUE(target->isConnected());
+  EXPECT_FALSE(target->GetLayoutObject());
+  EXPECT_FALSE(origin->PseudoElementStylesAffectCounters());
+  EXPECT_FALSE(origin->PseudoElementStylesDependOnAttr());
+  StyleRequest self_request(kPseudoIdNone, nullptr, origin->GetComputedStyle());
+  self_request.can_trigger_animations = false;
+  const ComputedStyle* style =
+      target->StyleForPseudoElement(StyleRecalcContext(), self_request);
+  ASSERT_TRUE(style);
+  EXPECT_EQ(style, target->GetComputedStyle());
+  target->SetComputedStyle(nullptr);
+  request.can_trigger_animations = false;
+  style = origin->StyleForPseudoElement(StyleRecalcContext(), request);
+  ASSERT_TRUE(style);
+  EXPECT_EQ(style, target->GetComputedStyle());
+  EXPECT_FALSE(target->GetElementAnimations());
+  PseudoElement* before = origin->GetPseudoElement(kPseudoIdBefore);
+  ASSERT_TRUE(before);
+  EXPECT_EQ(before, origin->PseudoAwareFirstChild());
+  EXPECT_EQ(origin->firstChild(), before->PseudoAwareNextSibling());
+  EXPECT_FALSE(origin->firstChild()->PseudoAwareNextSibling());
+
+  origin->remove();
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(target->parentNode());
+  EXPECT_FALSE(target->isConnected());
+  EXPECT_FALSE(target->GetComputedStyle());
+}
+
+TEST_F(StyleResolverTest, HighlightPseudoBuiltinSelfResolution) {
+  ScopedCSSCustomHighlightExtensionsForTest feature(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target::selection, #target::target-text, #target::spelling-error,
+      #target::grammar-error, #target::search-text { color: rgb(200, 100, 0); }
+      #target::search-text:current { color: rgb(0, 100, 200); }
+    </style>
+    <span id="target">Text</span>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  Element* origin = GetElementById("target");
+  for (PseudoId pseudo :
+       {kPseudoIdSelection, kPseudoIdTargetText, kPseudoIdSpellingError,
+        kPseudoIdGrammarError, kPseudoIdSearchText}) {
+    SCOPED_TRACE(pseudo);
+    EXPECT_FALSE(origin->GetPseudoElement(pseudo));
+    const ComputedStyle* parent_style =
+        origin->parentElement()->GetComputedStyle()->HighlightData().Style(
+            pseudo);
+    StyleRequest request(pseudo, parent_style, origin->GetComputedStyle());
+    PseudoElement* target =
+        HighlightPseudoElement::EnsureTarget(*origin, request);
+    ASSERT_TRUE(target);
+    for (bool resolve_on_origin : {false, true}) {
+      SCOPED_TRACE(resolve_on_origin);
+      target->SetComputedStyle(nullptr);
+      StyleRequest resolve_request(resolve_on_origin ? pseudo : kPseudoIdNone,
+                                   parent_style, origin->GetComputedStyle());
+      resolve_request.can_trigger_animations = false;
+      Element* resolve_element = resolve_on_origin ? origin : target;
+      const ComputedStyle* style = resolve_element->StyleForPseudoElement(
+          StyleRecalcContext(), resolve_request);
+      ASSERT_TRUE(style);
+      EXPECT_EQ(style, target->GetComputedStyle());
+      EXPECT_EQ(Color(200, 100, 0),
+                style->VisitedDependentColor(GetCSSPropertyColor()));
+    }
+    EXPECT_FALSE(target->GetLayoutObject());
+    EXPECT_FALSE(target->GetElementAnimations());
+  }
+  const ComputedStyle* current_parent = origin->parentElement()
+                                            ->GetComputedStyle()
+                                            ->HighlightData()
+                                            .SearchTextCurrent();
+  StyleRequest current_request(kPseudoIdSearchText, current_parent,
+                               origin->GetComputedStyle());
+  current_request.search_text_request = StyleRequest::kCurrent;
+  PseudoElement* current =
+      HighlightPseudoElement::EnsureTarget(*origin, current_request);
+  ASSERT_TRUE(current);
+  EXPECT_NE(current, origin->GetPseudoElement(kPseudoIdSearchText));
+  for (bool resolve_on_origin : {false, true}) {
+    SCOPED_TRACE(resolve_on_origin);
+    current->SetComputedStyle(nullptr);
+    StyleRequest resolve_request = current_request;
+    if (!resolve_on_origin) {
+      resolve_request.pseudo_id = kPseudoIdNone;
+    }
+    resolve_request.can_trigger_animations = false;
+    Element* resolve_element = resolve_on_origin ? origin : current;
+    const ComputedStyle* style = resolve_element->StyleForPseudoElement(
+        StyleRecalcContext(), resolve_request);
+    ASSERT_TRUE(style);
+    EXPECT_EQ(style, current->GetComputedStyle());
+    EXPECT_EQ(Color(0, 100, 200),
+              style->VisitedDependentColor(GetCSSPropertyColor()));
+  }
+}
+
+TEST_F(StyleResolverTest, HighlightPseudoSelfLinkState) {
+  ScopedCSSCustomHighlightExtensionsForTest feature(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target:link::highlight(test) { color: rgb(200, 0, 0); }
+      #target:visited::highlight(test) { color: rgb(0, 200, 0); }
+    </style>
+    <a id="target" href="">Text</a>
+  )HTML");
+  HighlightRegistry::From(*GetDocument().domWindow())
+      ->SetForTesting(AtomicString("test"), Highlight::Create({}));
+  Element* origin = GetElementById("target");
+  for (bool is_visited : {true, false}) {
+    SCOPED_TRACE(is_visited);
+    origin->setAttribute(
+        html_names::kHrefAttr,
+        AtomicString(is_visited ? "" : "https://example.test/unvisited"));
+    UpdateAllLifecyclePhasesForTest();
+    const ComputedStyle* parent_style =
+        origin->parentElement()
+            ->GetComputedStyle()
+            ->HighlightData()
+            .CustomHighlight(AtomicString("test"));
+    StyleRequest request(kPseudoIdHighlight, parent_style,
+                         origin->GetComputedStyle());
+    request.pseudo_argument = AtomicString("test");
+    PseudoElement* target =
+        HighlightPseudoElement::EnsureTarget(*origin, request);
+    ASSERT_TRUE(target);
+    StyleRequest self_request(kPseudoIdNone, parent_style,
+                              origin->GetComputedStyle());
+    self_request.can_trigger_animations = false;
+    const ComputedStyle* style =
+        target->StyleForPseudoElement(StyleRecalcContext(), self_request);
+    ASSERT_TRUE(style);
+    EXPECT_EQ(is_visited ? EInsideLink::kInsideVisitedLink
+                         : EInsideLink::kInsideUnvisitedLink,
+              style->InsideLink());
+    EXPECT_EQ(is_visited ? Color(0, 200, 0) : Color(200, 0, 0),
+              style->VisitedDependentColor(GetCSSPropertyColor()));
+  }
+}
+
+TEST_F(StyleResolverTest, HighlightPseudoUnregisteredTargetLookup) {
+  ScopedCSSCustomHighlightExtensionsForTest feature(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target::highlight(one) { color: red; }
+      #target.changed::highlight(one) { color: blue; }
+    </style>
+    <span id="target">Text</span>
+  )HTML");
+  auto* registry = HighlightRegistry::From(*GetDocument().domWindow());
+  auto* highlight = Highlight::Create({});
+  const AtomicString name("one");
+  registry->SetForTesting(name, highlight);
+  UpdateAllLifecyclePhasesForTest();
+  Element* origin = GetElementById("target");
+  StyleRequest request(kPseudoIdHighlight, nullptr, origin->GetComputedStyle(),
+                       name);
+  request.can_trigger_animations = false;
+  PseudoElement* target =
+      HighlightPseudoElement::EnsureTarget(*origin, request);
+  ASSERT_TRUE(target);
+  const ComputedStyle* initial_style =
+      origin->StyleForPseudoElement(StyleRecalcContext(), request);
+  ASSERT_TRUE(initial_style);
+  EXPECT_EQ(initial_style,
+            origin->EnsureComputedStyle(kPseudoIdHighlight, name));
+
+  registry->RemoveForTesting(name, highlight);
+  origin->setAttribute(html_names::kClassAttr, AtomicString("changed"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_EQ(target, origin->GetPseudoElement(kPseudoIdHighlight, name));
+  EXPECT_FALSE(HighlightPseudoElement::FindTarget(*origin, request));
+  EXPECT_FALSE(origin->GetStyledPseudoElement(kPseudoIdHighlight, name));
+  const ComputedStyle* queried_style =
+      origin->EnsureComputedStyle(kPseudoIdHighlight, name);
+  ASSERT_TRUE(queried_style);
+  EXPECT_NE(initial_style, queried_style);
+  EXPECT_EQ(Color(0, 0, 255),
+            queried_style->VisitedDependentColor(GetCSSPropertyColor()));
+  EXPECT_EQ(initial_style, target->GetComputedStyle());
 }
 
 TEST_F(StyleResolverTest, HasEmUnits) {
@@ -806,7 +1031,7 @@ TEST_F(StyleResolverTest, SingleAxisAdjustOverflow) {
     builder.Append("<div id='target' style='overflow-x: ");
     builder.Append(overflow_style);
     builder.Append("; overflow-y: scroll;'></div>");
-    SetBodyInnerHTML(builder.ToString());
+    SetBodyInnerHTML(builder.ReleaseString());
     const auto* style = StyleForId("target");
     EXPECT_EQ(expected_x, style->OverflowX());
     EXPECT_EQ(expected_y, style->OverflowY());
@@ -4912,6 +5137,64 @@ TEST_F(StyleResolverTest, PreserveParentColorSkipsFastPath) {
   EXPECT_EQ(color_of("parent"), color_of("preserve"));
 }
 
+TEST_F(StyleResolverTest, ForcedColorsInheritedColorChange) {
+  ColorSchemeHelper color_scheme_helper(GetDocument());
+  color_scheme_helper.SetInForcedColors(GetDocument(), true);
+  SetBodyInnerHTML(R"HTML(
+    <div id="canvas"
+         style="forced-color-adjust: none; background-color: Canvas"></div>
+    <div id="mark" style="forced-color-adjust: none; background-color: Mark"></div>
+    <div id="button-face"
+         style="forced-color-adjust: none; background-color: ButtonFace"></div>
+    <div id="parent" style="color: red">
+      <div id="target" style="background-color: red"></div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  const auto background_color = [this](const char* id) {
+    return GetElementById(id)->GetComputedStyle()->VisitedDependentColor(
+        GetCSSPropertyBackgroundColor());
+  };
+  const Color canvas = background_color("canvas");
+  const Color mark = background_color("mark");
+  const Color button_face = background_color("button-face");
+  ASSERT_NE(canvas, mark);
+  EXPECT_EQ(canvas, background_color("target"));
+
+  const auto check_color_change = [this, &background_color](
+                                      const char* new_color,
+                                      const Color& expected_background,
+                                      bool expect_propagation,
+                                      const char* context) {
+    SCOPED_TRACE(new_color);
+    GetStyleEngine().SetStatsEnabled(true);
+    GetElementById("parent")->SetInlineStyleProperty(CSSPropertyID::kColor,
+                                                     new_color);
+    GetDocument().Lifecycle().AdvanceTo(DocumentLifecycle::kInStyleRecalc);
+    GetStyleEngine().RecalcStyle();
+    GetDocument().Lifecycle().AdvanceTo(DocumentLifecycle::kStyleClean);
+
+    EXPECT_EQ(expected_background, background_color("target"));
+    EXPECT_EQ(expect_propagation ? 1u : 0u,
+              GetStyleEngine().Stats()->independent_inherited_styles_propagated)
+        << context;
+  };
+  check_color_change(/*new_color=*/"MarkText", /*expected_background=*/mark,
+                     /*expect_propagation=*/false,
+                     /*context=*/"Non-system to system color requires recalc");
+  check_color_change(/*new_color=*/"ButtonText",
+                     /*expected_background=*/button_face,
+                     /*expect_propagation=*/false,
+                     /*context=*/"Changing system colors requires recalc");
+  check_color_change(/*new_color=*/"blue", /*expected_background=*/canvas,
+                     /*expect_propagation=*/false,
+                     /*context=*/"System to non-system color requires recalc");
+  check_color_change(
+      /*new_color=*/"green", /*expected_background=*/canvas,
+      /*expect_propagation=*/true,
+      /*context=*/"Non-system to non-system color can propagate");
+}
+
 TEST_F(StyleResolverTest, PrecomputeHover) {
   ScopedCompositeHoverStyleForTest precompute(true);
 
@@ -5270,13 +5553,18 @@ TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationState) {
   const ComputedStyle& t5_style = *GetElementById("t5")->GetComputedStyle();
 
   // The current style shows the decoration.
-  EXPECT_TRUE(t1.GetPrecomputedHoverState());
+  ASSERT_TRUE(t1.GetPrecomputedHoverState());
+  EXPECT_EQ(t1.GetPrecomputedHoverState()->source_id,
+            DOMNodeIds::IdForNode(GetElementById("t1")));
   EXPECT_TRUE(t1.IsInEffect());
   EXPECT_EQ(t1.GetColor(), Color::FromRGB(255, 0, 0));
 
   // Only the :hover style shows the decoration, as the current one is
   // transparent. The decoration is that of the :hover style (an overline, not
   // the current underline), transparent until it applies.
+  ASSERT_TRUE(t2.GetPrecomputedHoverState());
+  EXPECT_EQ(t2.GetPrecomputedHoverState()->source_id,
+            DOMNodeIds::IdForNode(GetElementById("t2")));
   EXPECT_FALSE(t2.IsInEffect());
   EXPECT_EQ(t2.Lines(), TextDecorationLine::kOverline);
   EXPECT_EQ(t2.GetColor(), Color::kTransparent);
@@ -5289,6 +5577,9 @@ TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationState) {
   // The :hover style doesn't change the decoration.
   ASSERT_TRUE(t4_style.GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
   EXPECT_FALSE(t4_style.AppliedTextDecorations()[0].GetPrecomputedHoverState());
+  // So the element isn't given a DOMNodeId for it.
+  EXPECT_EQ(DOMNodeIds::ExistingIdForNode(GetElementById("t4")),
+            kInvalidDOMNodeId);
 
   // Only the :hover style has a decoration, which is invisible.
   ASSERT_TRUE(t5_style.GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
@@ -5384,11 +5675,109 @@ TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationStateInvalidation) {
 
   // Only the precomputed :hover style of the link changes, but the state of
   // the decoration still needs to propagate to the descendants.
-  GetElementById("link")->classList().Add(AtomicString("green"));
+  Element* link = GetElementById("link");
+  link->classList().Add(AtomicString("green"));
   UpdateAllLifecyclePhasesForTest();
-  EXPECT_TRUE(span->GetComputedStyle()
-                  ->AppliedTextDecorations()[0]
-                  .GetPrecomputedHoverState());
+  const AppliedTextDecoration& decoration =
+      span->GetComputedStyle()->AppliedTextDecorations()[0];
+  ASSERT_TRUE(decoration.GetPrecomputedHoverState());
+  EXPECT_EQ(decoration.GetPrecomputedHoverState()->source_id,
+            DOMNodeIds::IdForNode(link));
+}
+
+TEST_F(StyleResolverTest,
+       AppliedTextDecorationEqualityIndependentOfVisitedState) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      a { text-decoration: underline; }
+      a:link { text-decoration-color: rgb(255, 0, 0); }
+      a:visited { text-decoration-color: rgb(0, 0, 255); }
+      a.toggled:link { text-decoration-color: rgb(0, 0, 255); }
+      #sibling { text-decoration: underline rgb(0, 0, 255); }
+    </style>
+    <span id="sibling">Sibling</span>
+    <a id="visited" href=""><span id="visited-child">Visited</span></a>
+    <a id="unvisited" href="https://example.test/unvisited"><span id="unvisited-child">Unvisited</span></a>
+  )HTML");
+
+  Element* sibling = GetElementById("sibling");
+  Element* visited = GetElementById("visited");
+  Element* visited_child = GetElementById("visited-child");
+  Element* unvisited = GetElementById("unvisited");
+  Element* unvisited_child = GetElementById("unvisited-child");
+
+  const ComputedStyle* visited_before = visited->GetComputedStyle();
+  const ComputedStyle* unvisited_before = unvisited->GetComputedStyle();
+  const ComputedStyle* visited_child_before = visited_child->GetComputedStyle();
+  const ComputedStyle* unvisited_child_before =
+      unvisited_child->GetComputedStyle();
+  ASSERT_EQ(visited_before->InsideLink(), EInsideLink::kInsideVisitedLink);
+  ASSERT_EQ(unvisited_before->InsideLink(), EInsideLink::kInsideUnvisitedLink);
+
+  // Paint colors differ by visited state, while AppliedTextDecorations()
+  // equality must be identical for both links and must not match the sibling.
+  EXPECT_EQ(visited_before->AppliedTextDecorations()[0].GetColor(),
+            Color::FromRGB(0, 0, 255));
+  EXPECT_EQ(unvisited_before->AppliedTextDecorations()[0].GetColor(),
+            Color::FromRGB(255, 0, 0));
+  EXPECT_EQ(visited_before->AppliedTextDecorations(),
+            unvisited_before->AppliedTextDecorations());
+  EXPECT_NE(sibling->GetComputedStyle()->AppliedTextDecorations(),
+            visited_before->AppliedTextDecorations());
+  EXPECT_NE(sibling->GetComputedStyle()->AppliedTextDecorations(),
+            unvisited_before->AppliedTextDecorations());
+
+  // Toggling .toggled changes unvisited text-decoration-color from red to blue
+  // (matching the visited color). Both links must trigger inherited recalc so
+  // descendants update identically regardless of :visited state.
+  visited->classList().Add(AtomicString("toggled"));
+  unvisited->classList().Add(AtomicString("toggled"));
+  UpdateAllLifecyclePhasesForTest();
+
+  const ComputedStyle* visited_after = visited->GetComputedStyle();
+  const ComputedStyle* unvisited_after = unvisited->GetComputedStyle();
+  EXPECT_NE(visited_before->AppliedTextDecorations(),
+            visited_after->AppliedTextDecorations());
+  EXPECT_NE(unvisited_before->AppliedTextDecorations(),
+            unvisited_after->AppliedTextDecorations());
+  EXPECT_EQ(visited_after->AppliedTextDecorations(),
+            unvisited_after->AppliedTextDecorations());
+  EXPECT_NE(visited_child_before, visited_child->GetComputedStyle());
+  EXPECT_NE(unvisited_child_before, unvisited_child->GetComputedStyle());
+}
+
+TEST_F(StyleResolverTest,
+       PrecomputedHoverTextDecorationIndependentOfVisitedState) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      a { text-decoration: underline; }
+      a:link { text-decoration-color: rgb(255, 0, 0); }
+      a:visited { text-decoration-color: rgb(0, 0, 255); }
+      a:hover { text-decoration-color: rgb(0, 0, 255); }
+    </style>
+    <a id="visited" href="">Visited</a>
+    <a id="unvisited" href="https://example.test/unvisited">Unvisited</a>
+  )HTML");
+
+  const ComputedStyle* visited_style =
+      GetElementById("visited")->GetComputedStyle();
+  const ComputedStyle* unvisited_style =
+      GetElementById("unvisited")->GetComputedStyle();
+  ASSERT_EQ(visited_style->InsideLink(), EInsideLink::kInsideVisitedLink);
+  ASSERT_EQ(unvisited_style->InsideLink(), EInsideLink::kInsideUnvisitedLink);
+
+  const AppliedTextDecoration& visited_decoration =
+      visited_style->AppliedTextDecorations()[0];
+  const AppliedTextDecoration& unvisited_decoration =
+      unvisited_style->AppliedTextDecorations()[0];
+  ASSERT_TRUE(visited_decoration.GetPrecomputedHoverState().has_value());
+  ASSERT_TRUE(unvisited_decoration.GetPrecomputedHoverState().has_value());
+  EXPECT_EQ(
+      visited_decoration.GetPrecomputedHoverState()->is_current_visible,
+      unvisited_decoration.GetPrecomputedHoverState()->is_current_visible);
+  EXPECT_EQ(visited_decoration.IsInEffect(), unvisited_decoration.IsInEffect());
 }
 
 }  // namespace blink

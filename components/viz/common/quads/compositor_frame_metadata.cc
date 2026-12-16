@@ -33,15 +33,14 @@ void CompositorFrameMetadata::AsValueInto(
   value->SetDouble("page_scale_factor", page_scale_factor);
   value->SetDouble("surface_backing_size_scale_factor",
                    surface_backing_size_scale_factor);
-  cc::MathUtil::AddToTracedValue("scrollable_viewport_size",
-                                 scrollable_viewport_size, value);
   cc::MathUtil::AddToTracedValue("visible_viewport_size", visible_viewport_size,
                                  value);
   value->SetBoolean("may_contain_video", may_contain_video);
   value->SetBoolean("may_throttle_if_undrawn_frames",
                     may_throttle_if_undrawn_frames);
   value->SetBoolean("is_handling_interaction", is_handling_interaction);
-  value->SetBoolean("is_handling_animation", is_handling_animation);
+  value->SetBoolean("prefers_low_latency", prefers_low_latency);
+  value->SetBoolean("is_main_thread_scroll", is_main_thread_scroll);
   value->SetString(
       "root_background_color",
       base::StringPrintf("rgba_f(%.2f, %.2f, %.2f, %.2f)",
@@ -77,7 +76,6 @@ void CompositorFrameMetadata::AsValueInto(
   value->SetInteger("frame_token", static_cast<int>(frame_token));
   value->SetBoolean("send_frame_token_to_embedder",
                     send_frame_token_to_embedder);
-  value->SetDouble("min_page_scale_factor", min_page_scale_factor);
 
   if (top_controls_visible_height) {
     value->SetDouble("top_controls_visible_height",
@@ -142,11 +140,11 @@ CompositorFrameMetadata::CompositorFrameMetadata(
       page_scale_factor(other.page_scale_factor),
       surface_backing_size_scale_factor(
           other.surface_backing_size_scale_factor),
-      scrollable_viewport_size(other.scrollable_viewport_size),
       visible_viewport_size(other.visible_viewport_size),
       may_contain_video(other.may_contain_video),
       is_handling_interaction(other.is_handling_interaction),
-      is_handling_animation(other.is_handling_animation),
+      prefers_low_latency(other.prefers_low_latency),
+      is_main_thread_scroll(other.is_main_thread_scroll),
       root_background_color(other.root_background_color),
       latency_info(other.latency_info),
       referenced_surfaces(other.referenced_surfaces),
@@ -155,7 +153,6 @@ CompositorFrameMetadata::CompositorFrameMetadata(
       begin_frame_ack(other.begin_frame_ack),
       frame_token(other.frame_token),
       send_frame_token_to_embedder(other.send_frame_token_to_embedder),
-      min_page_scale_factor(other.min_page_scale_factor),
       top_controls_visible_height(other.top_controls_visible_height),
       view_transition_deadline_in_frames(
           other.view_transition_deadline_in_frames),

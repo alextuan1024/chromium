@@ -6,8 +6,13 @@
 
 #include <tuple>
 
+#include "base/feature_list.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
+#include "base/strings/strcat.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
@@ -19,6 +24,7 @@
 #include "chrome/browser/policy/dm_token_utils.h"
 #include "chrome/browser/policy/profile_policy_connector.h"
 #include "chrome/browser/profiles/profile_testing_helper.h"
+#include "chrome/browser/profiles/reporting_util.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile_manager.h"
@@ -27,6 +33,7 @@
 #include "components/enterprise/connectors/core/common.h"
 #include "components/enterprise/connectors/core/connectors_prefs.h"
 #include "components/enterprise/connectors/core/service_provider_config.h"
+#include "components/enterprise/isolated_mode/isolated_mode_features.h"
 #include "components/policy/core/common/policy_types.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "content/public/test/browser_task_environment.h"
@@ -34,8 +41,19 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
 
+#if BUILDFLAG(IS_ANDROID)
+#include "base/files/file_path.h"
+#include "base/task/sequenced_task_runner.h"
+#include "components/enterprise/connectors/core/features.h"
+#include "components/policy/core/common/cloud/cloud_external_data_manager.h"
+#include "components/policy/core/common/cloud/cloud_policy_constants.h"
+#include "components/policy/core/common/cloud/machine_level_user_cloud_policy_manager.h"
+#include "components/policy/core/common/cloud/machine_level_user_cloud_policy_store.h"
+#include "components/policy/proto/device_management_backend.pb.h"
+#include "services/network/test/test_network_connection_tracker.h"
+#endif
+
 #if BUILDFLAG(IS_CHROMEOS)
-#include "base/strings/strcat.h"
 #include "chrome/browser/ash/login/users/fake_chrome_user_manager.h"
 #include "chrome/browser/ash/settings/device_settings_service.h"
 #include "chromeos/ash/components/dbus/session_manager/fake_session_manager_client.h"
@@ -375,6 +393,100 @@ TEST_F(ConnectorsServiceTest, RealtimeURLCheck) {
   EXPECT_TRUE(identifier.empty());
 }
 
+#if BUILDFLAG(IS_ANDROID)
+struct DomainAndroidTestParam {
+  AnalysisConnector connector;
+  raw_ref<const base::Feature> feature;
+  bool enabled;
+};
+
+// The paste and file upload connectors only contribute the management domain
+// on Android while their feature flag is on.
+class ConnectorsServiceDomainAndroidTest
+    : public ConnectorsServiceTestBase,
+      public testing::WithParamInterface<DomainAndroidTestParam> {
+ public:
+  ConnectorsServiceDomainAndroidTest()
+      : ConnectorsServiceTestBase("test-user") {
+    scoped_feature_list_.InitWithFeatureState(*GetParam().feature,
+                                              GetParam().enabled);
+  }
+
+  void SetUp() override {
+    ConnectorsServiceTestBase::SetUp();
+
+    auto policy_data = std::make_unique<enterprise_management::PolicyData>();
+    policy_data->set_username("admin@example.com");
+
+    auto machine_store =
+        std::make_unique<policy::MachineLevelUserCloudPolicyStore>(
+            policy::DMToken::CreateValidToken(kFakeDmToken), std::string(),
+            base::FilePath(), base::FilePath(), base::FilePath(),
+            base::FilePath(),
+            policy::dm_protocol::kChromeMachineLevelUserCloudPolicyType,
+            scoped_refptr<base::SequencedTaskRunner>());
+    machine_store->set_policy_data_for_testing(std::move(policy_data));
+
+    machine_policy_manager_ =
+        std::make_unique<policy::MachineLevelUserCloudPolicyManager>(
+            std::move(machine_store), /*extension_install_store=*/nullptr,
+            /*external_data_manager=*/nullptr, /*policy_dir=*/base::FilePath(),
+            scoped_refptr<base::SequencedTaskRunner>(),
+            network::TestNetworkConnectionTracker::CreateGetter());
+    TestingBrowserProcess::GetGlobal()
+        ->browser_policy_connector()
+        ->SetMachineLevelUserCloudPolicyManagerForTesting(
+            machine_policy_manager_.get());
+  }
+
+  void TearDown() override {
+    TestingBrowserProcess::GetGlobal()
+        ->browser_policy_connector()
+        ->SetMachineLevelUserCloudPolicyManagerForTesting(nullptr);
+    machine_policy_manager_.reset();
+    ConnectorsServiceTestBase::TearDown();
+  }
+
+ private:
+  std::unique_ptr<policy::MachineLevelUserCloudPolicyManager>
+      machine_policy_manager_;
+};
+
+TEST_P(ConnectorsServiceDomainAndroidTest, ManagementDomain) {
+  test::SetAnalysisConnector(profile_->GetPrefs(), GetParam().connector,
+                             R"({
+                               "service_provider": "google",
+                               "enable": [{"url_list": ["*"], "tags": ["dlp"]}]
+                             })",
+                             /*machine_scope=*/true);
+
+  auto* service = ConnectorsServiceFactory::GetForBrowserContext(profile_);
+  EXPECT_EQ(GetParam().enabled ? "example.com" : "",
+            service->GetManagementDomain());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    ConnectorsServiceDomainAndroidTest,
+    testing::Values(
+        DomainAndroidTestParam{BULK_DATA_ENTRY,
+                               raw_ref(kEnableBulkDataEntryAndroid), false},
+        DomainAndroidTestParam{BULK_DATA_ENTRY,
+                               raw_ref(kEnableBulkDataEntryAndroid), true},
+        DomainAndroidTestParam{
+            FILE_ATTACHED, raw_ref(kEnableFileAttachedEnterpriseScanOnClank),
+            false},
+        DomainAndroidTestParam{
+            FILE_ATTACHED, raw_ref(kEnableFileAttachedEnterpriseScanOnClank),
+            true}),
+    [](const testing::TestParamInfo<DomainAndroidTestParam>& info) {
+      return base::StrCat({info.param.connector == BULK_DATA_ENTRY
+                               ? "BulkDataEntry"
+                               : "FileAttached",
+                           info.param.enabled ? "Enabled" : "Disabled"});
+    });
+#endif  // BUILDFLAG(IS_ANDROID)
+
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
 class ConnectorsServiceExemptURLsTest
     : public ConnectorsServiceTest,
@@ -590,6 +702,111 @@ TEST_F(ConnectorsServiceProfileTypeBrowserTest, IsEnabled) {
   EXPECT_TRUE(CreateService(lockscreen_profile())->ConnectorsEnabled());
   EXPECT_FALSE(CreateService(lockscreen_profile_otr())->ConnectorsEnabled());
 #endif
+}
+
+class ConnectorsServiceClientMetadataProfileTypeTest : public testing::Test {
+ protected:
+  TestingProfile* regular_profile() {
+    return profile_testing_helper_.regular_profile();
+  }
+  Profile* isolated_mode_profile() {
+    return profile_testing_helper_.isolated_mode_profile();
+  }
+
+ private:
+  void SetUp() override {
+    testing::Test::SetUp();
+    profile_testing_helper_.SetUp();
+  }
+
+  // Must be declared before `profile_testing_helper_` so feature flags are
+  // initialized before `BrowserTaskEnvironment` and profiles are created.
+  base::test::ScopedFeatureList scoped_feature_list_{
+      enterprise_isolated_mode::kEnterpriseIsolatedModeMilestone2};
+  ProfileTestingHelper profile_testing_helper_;
+};
+
+TEST_F(ConnectorsServiceClientMetadataProfileTypeTest,
+       BuildClientMetadata_ProfileType_ReportingOff) {
+  auto regular_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(regular_profile())
+          ->BuildClientMetadata(/*is_cloud=*/true);
+  ASSERT_TRUE(regular_metadata);
+  EXPECT_EQ(regular_metadata->profile().profile_type(),
+            ClientMetadata::Profile::REGULAR);
+
+  auto isolated_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(isolated_mode_profile())
+          ->BuildClientMetadata(/*is_cloud=*/true);
+  ASSERT_TRUE(isolated_metadata);
+  EXPECT_EQ(isolated_metadata->profile().profile_type(),
+            ClientMetadata::Profile::ISOLATED);
+}
+
+TEST_F(ConnectorsServiceClientMetadataProfileTypeTest,
+       BuildClientMetadata_ProfileType_ReportingOn) {
+  policy::SetDMTokenForTesting(policy::DMToken::CreateValidToken(kFakeDmToken));
+  base::ScopedClosureRunner reset_dm_token(base::BindOnce(
+      &policy::SetDMTokenForTesting, policy::DMToken::CreateEmptyToken()));
+#if !BUILDFLAG(IS_CHROMEOS)
+  policy::FakeBrowserDMTokenStorage fake_browser_dm_token_storage;
+  fake_browser_dm_token_storage.SetClientId(kFakeDeviceId);
+  policy::BrowserDMTokenStorage::SetForTesting(&fake_browser_dm_token_storage);
+  base::ScopedClosureRunner reset_dm_token_storage(
+      base::BindOnce(&policy::BrowserDMTokenStorage::SetForTesting, nullptr));
+#endif
+
+  auto enable_reporting = [](Profile* profile) {
+    profile->GetPrefs()->Set(
+        kOnSecurityEventPref,
+        *base::JSONReader::Read(R"([{"service_provider": "google"}])",
+                                base::JSON_PARSE_CHROMIUM_EXTENSIONS));
+    profile->GetPrefs()->SetInteger(kOnSecurityEventScopePref,
+                                    policy::POLICY_SCOPE_MACHINE);
+  };
+  enable_reporting(regular_profile());
+  enable_reporting(isolated_mode_profile());
+
+  auto regular_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(regular_profile())
+          ->BuildClientMetadata(/*is_cloud=*/true);
+  ASSERT_TRUE(regular_metadata);
+  EXPECT_EQ(regular_metadata->profile().profile_type(),
+            ClientMetadata::Profile::REGULAR);
+
+  auto isolated_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(isolated_mode_profile())
+          ->BuildClientMetadata(/*is_cloud=*/true);
+  ASSERT_TRUE(isolated_metadata);
+  EXPECT_EQ(isolated_metadata->profile().profile_type(),
+            ClientMetadata::Profile::ISOLATED);
+
+  auto local_regular_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(regular_profile())
+          ->BuildClientMetadata(/*is_cloud=*/false);
+  ASSERT_TRUE(local_regular_metadata);
+  EXPECT_EQ(local_regular_metadata->profile().profile_type(),
+            ClientMetadata::Profile::REGULAR);
+
+  auto local_isolated_metadata =
+      ConnectorsServiceFactory::GetForBrowserContext(isolated_mode_profile())
+          ->BuildClientMetadata(/*is_cloud=*/false);
+  ASSERT_TRUE(local_isolated_metadata);
+  EXPECT_EQ(local_isolated_metadata->profile().profile_type(),
+            ClientMetadata::Profile::ISOLATED);
+}
+
+TEST_F(ConnectorsServiceClientMetadataProfileTypeTest,
+       GetContextAsClientMetadata_ProfileType) {
+  EXPECT_FALSE(reporting::GetContextAsClientMetadata(nullptr).has_profile());
+  EXPECT_EQ(reporting::GetContextAsClientMetadata(regular_profile())
+                .profile()
+                .profile_type(),
+            ClientMetadata::Profile::REGULAR);
+  EXPECT_EQ(reporting::GetContextAsClientMetadata(isolated_mode_profile())
+                .profile()
+                .profile_type(),
+            ClientMetadata::Profile::ISOLATED);
 }
 
 #if BUILDFLAG(ENTERPRISE_WATERMARK)

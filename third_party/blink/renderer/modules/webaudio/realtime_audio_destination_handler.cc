@@ -149,7 +149,7 @@ void RealtimeAudioDestinationHandler::SetChannelCount(
   scoped_refptr<AudioDestination> new_platform_destination =
       AudioDestination::Create(*this, sink_descriptor_, channel_count,
                                latency_hint_, sample_rate_,
-                               Context()->renderQuantumSize());
+                               Context()->RenderQuantumFrames());
   if (!new_platform_destination) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kNotSupportedError,
@@ -386,7 +386,7 @@ void RealtimeAudioDestinationHandler::CreatePlatformDestination() {
 
   platform_destination_ = AudioDestination::Create(
       *this, sink_descriptor_, ChannelCount(), latency_hint_, sample_rate_,
-      Context()->renderQuantumSize());
+      Context()->RenderQuantumFrames());
 
   if (!platform_destination_) {
     Context()->SetAllocationFailed();
@@ -493,12 +493,21 @@ void RealtimeAudioDestinationHandler::StopPlatformDestination() {
 
 void RealtimeAudioDestinationHandler::PrepareTaskRunnerForWorklet() {
   DCHECK(IsMainThread());
-  DCHECK_EQ(Context()->ContextState(), V8AudioContextState::Enum::kSuspended);
-  DCHECK(Context()->audioWorklet());
-  DCHECK(Context()->audioWorklet()->IsReady());
+  const V8AudioContextState::Enum state = Context()->ContextState();
+  DCHECK(state == V8AudioContextState::Enum::kSuspended ||
+         state == V8AudioContextState::Enum::kInterrupted);
+  AudioWorklet* audio_worklet = Context()->audioWorklet();
+  DCHECK(audio_worklet);
+  DCHECK(audio_worklet->IsReady());
+
+  // Stop any active destination before setting the worklet task runner so
+  // `SetWorkletTaskRunner()` does not restart playback while interrupted.
+  if (state == V8AudioContextState::Enum::kInterrupted) {
+    StopPlatformDestination();
+  }
 
   platform_destination_->SetWorkletTaskRunner(
-      Context()->audioWorklet()->GetMessagingProxy()
+      audio_worklet->GetMessagingProxy()
           ->GetBackingWorkerThread()
           ->GetTaskRunner(TaskType::kInternalMediaRealTime));
 }
@@ -529,7 +538,7 @@ void RealtimeAudioDestinationHandler::SetSinkDescriptor(
   scoped_refptr<AudioDestination> pending_platform_destination =
       AudioDestination::Create(*this, sink_descriptor, ChannelCount(),
                                latency_hint_, sample_rate_,
-                               Context()->renderQuantumSize());
+                               Context()->RenderQuantumFrames());
 
   if (!pending_platform_destination) {
     Context()->SetAllocationFailed();

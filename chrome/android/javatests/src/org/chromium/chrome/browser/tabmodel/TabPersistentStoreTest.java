@@ -58,7 +58,6 @@ import org.chromium.chrome.browser.app.tabmodel.HeadlessTabModelOrchestrator;
 import org.chromium.chrome.browser.app.tabmodel.ShadowTabStoreValidator;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
-import org.chromium.chrome.browser.crypto.CipherFactory;
 import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
@@ -68,6 +67,7 @@ import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
+import org.chromium.chrome.browser.session_crypto.SessionStateCryptor;
 import org.chromium.chrome.browser.tab.MockTab;
 import org.chromium.chrome.browser.tab.MockTabAttributes;
 import org.chromium.chrome.browser.tab.Tab;
@@ -182,7 +182,7 @@ public class TabPersistentStoreTest {
                                                     TestTabModelSelector.this,
                                                     getTabCreatorManager(),
                                                     TabWindowManagerSingleton.getInstance(),
-                                                    sCipherFactory,
+                                                    sSessionStateCryptor,
                                                     /* isAuthoritative= */ true,
                                                     /* recordLegacyTabCountMetrics= */ true);
                                     tabPersistentStore.addObserver(mTabPersistentStoreObserver);
@@ -277,7 +277,7 @@ public class TabPersistentStoreTest {
                 }
             };
     private static TabWindowManager sTabWindowManager;
-    private static CipherFactory sCipherFactory;
+    private static SessionStateCryptor sSessionStateCryptor;
 
     /** Class for mocking out the directory containing all of the TabState files. */
     private TestTabModelDirectory mMockDirectory;
@@ -306,7 +306,7 @@ public class TabPersistentStoreTest {
                     sTabWindowManager = TabWindowManagerSingleton.getInstance();
                 });
 
-        sCipherFactory = new CipherFactory();
+        sSessionStateCryptor = new SessionStateCryptor();
     }
 
     @AfterClass
@@ -434,7 +434,7 @@ public class TabPersistentStoreTest {
                             modelSelector,
                             creatorManager,
                             TabWindowManagerSingleton.getInstance(),
-                            sCipherFactory,
+                            sSessionStateCryptor,
                             /* isAuthoritative= */ true,
                             /* recordLegacyTabCountMetrics= */ true);
                 });
@@ -807,7 +807,7 @@ public class TabPersistentStoreTest {
         return TabStateFileManager.restoreTabState(
                         mMockDirectory.getDataDirectory(),
                         tab.getId(),
-                        sCipherFactory,
+                        sSessionStateCryptor,
                         /* useFlatBuffer= */ true)
                 .rootId;
     }
@@ -903,7 +903,8 @@ public class TabPersistentStoreTest {
         // maintenance function doesn't impact maintenance.
         MockTab[] tabs = new MockTab[6];
         for (int tabId = 1; tabId < tabs.length; tabId++) {
-            tabs[tabId] = createTabAndPersistedEntry(tabId);
+            tabs[tabId] =
+                    createTabAndPersistedEntry(tabId, mockSelector.getModel(false).getProfile());
         }
 
         // Maintenance should remove the entry for Tab 2 which is orphaned.
@@ -922,14 +923,13 @@ public class TabPersistentStoreTest {
         }
     }
 
-    private static MockTab createTabAndPersistedEntry(final int tabId)
+    private static MockTab createTabAndPersistedEntry(final int tabId, Profile profile)
             throws TimeoutException, ExecutionException {
         CallbackHelper helper = new CallbackHelper();
         MockTab tab =
                 ThreadUtils.runOnUiThreadBlocking(
                         () -> {
-                            MockTab newTab =
-                                    new MockTab(tabId, ProfileManager.getLastUsedRegularProfile());
+                            MockTab newTab = new MockTab(tabId, profile);
                             SettableNonNullObservableSupplier<Boolean> observableSupplier =
                                     ObservableSuppliers.createNonNull(true);
                             ShoppingPersistedTabData.from(newTab)
@@ -1281,7 +1281,11 @@ public class TabPersistentStoreTest {
         ThreadUtils.runOnUiThreadBlocking(() -> store.addObserver(mockObserver));
         store.waitForMigrationToFinish();
 
-        assertNotNull(store.getPrefetchTabStateActiveTabTaskForTesting());
+        AsyncTask<@Nullable TabState> prefetchTask =
+                store.getPrefetchTabStateActiveTabTaskForTesting();
+        assertNotNull(prefetchTask);
+        CriteriaHelper.pollInstrumentationThread(
+                () -> prefetchTask.getStatus() == AsyncTask.Status.FINISHED);
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1292,12 +1296,10 @@ public class TabPersistentStoreTest {
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    // Confirm that the pre-fetched active tab state was used, must be done here on
-                    // the
-                    // UI thread as the message to finish the task is posted here.
-                    assertEquals(
-                            AsyncTask.Status.FINISHED,
-                            store.getPrefetchTabStateActiveTabTaskForTesting().getStatus());
+                    // Confirm that the pre-fetched active tab state was used and cleared.
+                    assertEquals(AsyncTask.Status.FINISHED, prefetchTask.getStatus());
+                    assertFalse(prefetchTask.isCancelled());
+                    assertNull(store.getPrefetchTabStateActiveTabTaskForTesting());
 
                     // Confirm that the correct active tab ID is updated when saving state.
                     mPreferences.writeInt(ChromePreferenceKeys.TABMODEL_ACTIVE_TAB_ID, -1);
@@ -1391,8 +1393,8 @@ public class TabPersistentStoreTest {
                                     mChromeActivity, ActivityState.STARTED);
                             var profileProvider =
                                     new ActivityProfileProvider(
-                                            mChromeActivity.getLifecycleDispatcher());
-                            Profile profile = ProfileManager.getLastUsedRegularProfile();
+                                            mChromeActivity.getLifecycleDispatcher(),
+                                            /* profileToken= */ null);
 
                             int windowId = 0;
                             TabCreatorManager tabCreatorManager =
@@ -1582,7 +1584,7 @@ public class TabPersistentStoreTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     new ShadowTabStoreValidator(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mockSelector.getModel(false).getProfile(),
                             store,
                             shadowStore,
                             recordingTabCreator,

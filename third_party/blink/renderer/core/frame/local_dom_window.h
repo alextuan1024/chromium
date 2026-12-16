@@ -53,6 +53,7 @@
 #include "third_party/blink/renderer/core/frame/window_or_worker_global_scope.h"
 #include "third_party/blink/renderer/core/html/closewatcher/close_watcher.h"
 #include "third_party/blink/renderer/core/loader/frame_loader.h"
+#include "third_party/blink/renderer/platform/bindings/union_base.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
@@ -96,8 +97,10 @@ class SerializedScriptValue;
 class SoftNavigationHeuristics;
 class SourceLocation;
 class StyleMedia;
+class SystemClipboard;
 class TrustedTypePolicyFactory;
 class V8FrameRequestCallback;
+class V8UnionEventOrUndefined;
 struct WebPictureInPictureWindowOptions;
 class WindowAgent;
 
@@ -203,6 +206,9 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   TrustedTypePolicyFactory* GetTrustedTypes() const final {
     return GetTrustedTypesForWorld(*GetCurrentWorld());
   }
+  TrustedTypePolicyFactory* GetTrustedTypesForWorld(
+      const DOMWrapperWorld&) const final;
+  bool RequireTrustedTypesForWorld(const DOMWrapperWorld& world) const final;
   ScriptWrappable* ToScriptWrappable() final { return this; }
   void ReportPermissionsPolicyViolation(
       network::mojom::PermissionsPolicyFeature,
@@ -223,7 +229,6 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
       // If source_file is set to empty string,
       // current JS file would be used as source_file instead.
       const String& source_file = g_empty_string) const final;
-  void SetIsInBackForwardCache(bool) final;
   net::StorageAccessApiStatus GetStorageAccessApiStatus() const final;
   std::optional<mojom::blink::PolicyDisposition> GetGuardrailsPolicyState()
       const final;
@@ -267,6 +272,7 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
       const DOMWrapperWorld* world,
       const KURL& url,
       Element* element,
+      ExecutionContext* initiator_context,
       network::mojom::CSPDisposition csp_disposition =
           network::mojom::CSPDisposition::CHECK);
 
@@ -485,12 +491,9 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   void AcceptLanguagesChanged();
 
   // https://dom.spec.whatwg.org/#dom-window-event
-  ScriptValue event(ScriptState*);
-  Event* CurrentEvent() const;
-  void SetCurrentEvent(Event*);
-
-  TrustedTypePolicyFactory* GetTrustedTypesForWorld(
-      const DOMWrapperWorld&) const;
+  // Current event state is stored per ScriptStateImpl (1:1 with Window realm /
+  // DOMWrapperWorld).
+  bindings::OptimizedReturnProxy<V8UnionEventOrUndefined> event(ScriptState*);
 
   // Returns true if this window is cross-site to the outermost main frame.
   // Defaults to false in a detached window. Note: This uses an outdated
@@ -581,11 +584,6 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
     digital_credentials_get_token_.Activate();
   }
 
-  // Called when a network request buffered an additional `num_bytes` while this
-  // frame is in back-forward cache.
-  void DidBufferLoadWhileInBackForwardCache(bool update_process_wide_count,
-                                            size_t num_bytes);
-
   // Whether the window is credentialless or not.
   bool credentialless() const;
 
@@ -632,6 +630,8 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   }
 
   void requestResize(ExceptionState&);
+
+  SystemClipboard* GetSystemClipboard();
 
  protected:
   // EventTarget overrides.
@@ -707,10 +707,6 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   DelegatedCapabilityRequestToken digital_credentials_get_token_;
   DelegatedCapabilityRequestToken popup_request_token_;
 
-  // https://dom.spec.whatwg.org/#window-current-event
-  // We represent the "undefined" value as nullptr.
-  Member<Event> current_event_;
-
   // Store TrustedTypesPolicyFactory, per DOMWrapperWorld.
   mutable HeapHashMap<Member<const DOMWrapperWorld>,
                       Member<TrustedTypePolicyFactory>>
@@ -761,16 +757,13 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
   // Fire "online" and "offline" events.
   Member<NetworkStateObserver> network_state_observer_;
 
-  // The total bytes buffered by all network requests in this frame while frozen
-  // due to back-forward cache. This number gets reset when the frame gets out
-  // of the back-forward cache.
-  size_t total_bytes_buffered_while_in_back_forward_cache_ = 0;
-
   Member<CrashReportContext> crash_report_storage_;
 
   Member<CloseWatcher::WatcherStack> closewatcher_stack_;
 
   Member<SoftNavigationHeuristics> soft_navigation_heuristics_;
+
+  Member<SystemClipboard> system_clipboard_;
 
   // If set, this window is a Document Picture in Picture window.
   // https://wicg.github.io/document-picture-in-picture/

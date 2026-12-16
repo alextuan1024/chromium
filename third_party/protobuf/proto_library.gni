@@ -188,6 +188,7 @@ if (host_os == "win") {
 _this_dir = get_path_info(".", "abspath")
 
 _protoc_label = "$_this_dir:protoc($host_toolchain)"
+_protoc_build_tool_dep = get_label_info(_protoc_label, "label_with_toolchain")
 _protoc_path = get_label_info(_protoc_label, "root_out_dir") + "/protoc" +
                _host_executable_suffix
 _protoc_gen_js_label =
@@ -531,6 +532,7 @@ template("proto_library") {
     }
 
     deps = [ _protoc_label ]
+    _build_tool_deps = [ _protoc_build_tool_dep ]
     if (host_toolchain_is_msan) {
       deps += [ "//third_party/instrumented_libs:ld-linux($host_toolchain)" ]
       configs = [
@@ -593,6 +595,8 @@ template("proto_library") {
       ]
       inputs += [ _protoc_gen_js_path ]
       deps += [ _protoc_gen_js_label ]
+      _build_tool_deps +=
+          [ get_label_info(_protoc_gen_js_label, "label_with_toolchain") ]
     }
 
     if (_generate_typescript) {
@@ -621,6 +625,8 @@ template("proto_library") {
             get_label_info(_plugin_host_label, "root_out_dir") + "/" +
             get_label_info(_plugin_host_label, "name") + _host_executable_suffix
         deps += [ _plugin_host_label ]
+        _build_tool_deps +=
+            [ get_label_info(_plugin_host_label, "label_with_toolchain") ]
       } else {
         _plugin_path = invoker.generator_plugin_script
       }
@@ -694,6 +700,13 @@ template("proto_library") {
     _import_dirs += [ "//third_party/protobuf/src" ]
     foreach(_path, _import_dirs) {
       args += [ "--import-dir=" + rebase_path(_path, root_build_dir) ]
+    }
+
+    # Record host build-tool dependency edges so //tools/licenses/licenses.py
+    # (and Cronet dependency checks) can exclude build-time-only host tool
+    # dependencies from shipped license and dependency lists.
+    metadata = {
+      build_tool_deps = _build_tool_deps
     }
   }
 
@@ -889,6 +902,13 @@ template("protoc_convert") {
       deps += invoker.deps
     }
 
+    # Record host build-tool dependency edges so //tools/licenses/licenses.py
+    # (and Cronet dependency checks) can exclude build-time-only host tool
+    # dependencies from shipped license and dependency lists.
+    metadata = {
+      build_tool_deps = [ _protoc_build_tool_dep ]
+    }
+
     if (defined(invoker.testonly)) {
       testonly = invoker.testonly
     }
@@ -904,7 +924,11 @@ template("protoc_convert") {
       rebase_path(invoker.output_pattern, root_build_dir),
     ]
 
-    if (treat_warnings_as_errors) {
+    # Fuzzer seed corpora (e.g., MojoLPM) intentionally encode partial proto2
+    # messages that omit required fields; protoc v37+ treats that warning as
+    # fatal under --fatal_warnings. Match proto_library's fuzzer exclusion
+    # (crbug.com/409484308).
+    if (treat_warnings_as_errors && !fuzzing_engine_supports_custom_main) {
       args += [ "--fatal_warnings" ]
     }
 

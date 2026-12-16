@@ -4,9 +4,10 @@
 
 #import "ios/chrome/browser/credential_exchange/coordinator/credential_import_mediator.h"
 
+#import <vector>
+
 #import "base/check.h"
 #import "base/functional/callback_helpers.h"
-#import "base/not_fatal_until.h"
 #import "base/task/bind_post_task.h"
 #import "components/password_manager/core/browser/import/import_results.h"
 #import "components/password_manager/core/browser/ui/saved_passwords_presenter.h"
@@ -16,6 +17,7 @@
 #import "components/signin/public/identity_manager/account_info.h"
 #import "components/signin/public/identity_manager/identity_manager.h"
 #import "components/sync/service/sync_service.h"
+#import "components/trusted_vault/trusted_vault_key_and_version.h"
 #import "components/webauthn/core/browser/passkey_model.h"
 #import "ios/chrome/browser/credential_exchange/model/credential_importer.h"
 #import "ios/chrome/browser/credential_exchange/public/credential_import_stage.h"
@@ -111,8 +113,7 @@ bool ImportBlockedByPolicy(const PrefService* pref_service,
   _consumer = consumer;
 
   // Sign-in is required as a first step in the import flow.
-  CHECK(_identityManager->HasPrimaryAccount(signin::ConsentLevel::kSignin),
-        base::NotFatalUntil::M152);
+  CHECK(_identityManager->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   [_consumer
       setUserEmail:_identityManager
                        ->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
@@ -122,7 +123,7 @@ bool ImportBlockedByPolicy(const PrefService* pref_service,
 #pragma mark - Public
 
 - (void)startImportingCredentialsWithTrustedVaultKeys:
-    (webauthn::SharedKeyList)trustedVaultKeys {
+    (std::vector<trusted_vault::TrustedVaultKeyAndVersion>)trustedVaultKeys {
   [_consumer transitionToImportStage:CredentialImportStage::kImporting];
   self.importStage = CredentialImportStage::kImporting;
   [_credentialImporter

@@ -433,6 +433,12 @@
     "module_scheme": "gtest",
     "skip_usage_check": True,
   },
+  "cast_streaming_unittests": {
+    "label": "//components/cast_streaming:cast_streaming_unittests",
+    "type": "windowed_test_launcher",
+    "module_scheme": "gtest",
+    "skip_usage_check": True,
+  },
   "cast_test_lists": {
     "label": "//chromecast:cast_test_lists",
     "type": "additional_compile_target",
@@ -1040,6 +1046,12 @@
     "module_scheme": "mocha",
     "skip_usage_check": True,
   },
+  "devtools_script_tests": {
+    "label": "//:devtools_script_tests",
+    "type": "generated_script",
+    "module_scheme": "mocha",
+    "skip_usage_check": True,
+  },
   "devtools_unit_tests": {
     "label": "//:devtools_unit_tests",
     "type": "generated_script",
@@ -1497,6 +1509,11 @@
     "label": "//chrome:linux_symbols",
     "type": "additional_compile_target",
   },
+  "litert_conversation_e2e_tests": {
+    "label": "//components/optimization_guide/internal/testing:litert_conversation_e2e_tests",
+    "type": "generated_script",
+    "module_scheme": "flat",
+  },
   "litert_e2e_tests": {
     "label": "//components/optimization_guide/internal/testing:litert_e2e_tests",
     "type": "generated_script",
@@ -1543,6 +1560,12 @@
       "--isolated-script-test-filter=*::-*_unoptimized::*_unaligned::*unoptimized_aligned",
     ],
   },
+  "media_remoting_unittests": {
+    "label": "//media/remoting:media_remoting_unittests",
+    "type": "windowed_test_launcher",
+    "module_scheme": "gtest",
+    "skip_usage_check": True,
+  },
   "media_router_e2e_tests": {
     "label": "//chrome/test/media_router:media_router_e2e_tests",
     "type": "script",
@@ -1584,6 +1607,12 @@
   "minidump_uploader_test": {
     "label": "//components/minidump_uploader:minidump_uploader_test",
     "type": "console_test_launcher",
+    "module_scheme": "gtest",
+    "skip_usage_check": True,
+  },
+  "mirroring_unittests": {
+    "label": "//components/mirroring:mirroring_unittests",
+    "type": "windowed_test_launcher",
     "module_scheme": "gtest",
     "skip_usage_check": True,
   },
@@ -1705,6 +1734,7 @@
     "label": "//chrome/browser/media/router:openscreen_unittests",
     "type": "console_test_launcher",
     "module_scheme": "gtest",
+    "skip_usage_check": True,
   },
   "optimization_guide_gpu_unittests": {
     "label": "//components/optimization_guide/internal:optimization_guide_gpu_unittests",
@@ -2588,6 +2618,12 @@
     "args": [
       "--test-launcher-timeout=400000",
     ],
+  },
+  "zucchini_dex_integration_test": {
+    "label": "//components/zucchini:zucchini_dex_integration_test",
+    "type": "generated_script",
+    "module_scheme": "gtest",
+    "skip_usage_check": True,
   },
   "zucchini_unittests": {
     "label": "//components/zucchini:zucchini_unittests",

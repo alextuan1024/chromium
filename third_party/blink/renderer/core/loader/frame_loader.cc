@@ -37,6 +37,7 @@
 #include "third_party/blink/renderer/core/loader/frame_loader.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/auto_reset.h"
@@ -45,6 +46,7 @@
 #include "base/time/time.h"
 #include "base/trace_event/typed_macros.h"
 #include "base/unguessable_token.h"
+#include "base/uuid.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "services/metrics/public/cpp/metrics_utils.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
@@ -137,6 +139,7 @@
 #include "third_party/blink/renderer/platform/network/http_parsers.h"
 #include "third_party/blink/renderer/platform/network/mime/mime_type_registry.h"
 #include "third_party/blink/renderer/platform/network/network_utils.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/runtime_feature_state/runtime_feature_state_override_context.h"
 #include "third_party/blink/renderer/platform/scheduler/public/frame_scheduler.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
@@ -275,19 +278,21 @@ void FrameLoader::Init(
     const StorageKey& storage_key,
     ukm::SourceId document_ukm_source_id,
     const KURL& creator_base_url,
-    std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+    std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+    const base::UnguessableToken& devtools_navigation_token) {
   DCHECK(policy_container);
+  CHECK(!devtools_navigation_token.is_empty());
   ScriptForbiddenScope forbid_scripts;
 
   // Load the initial empty document:
-  auto navigation_params = std::make_unique<WebNavigationParams>();
+  auto navigation_params = std::make_unique<WebNavigationParams>(
+      document_token, devtools_navigation_token, initiator_state_token,
+      base::Uuid::GenerateRandomV4());
   navigation_params->url = KURL(g_empty_string);
   if (!creator_base_url.IsEmpty()) {
     navigation_params->fallback_base_url = creator_base_url;
   }
   navigation_params->storage_key = storage_key;
-  navigation_params->document_token = document_token;
-  navigation_params->initiator_state_token = initiator_state_token;
   navigation_params->frame_policy =
       frame_->Owner() ? frame_->Owner()->GetFramePolicy() : FramePolicy();
   navigation_params->document_ukm_source_id = document_ukm_source_id;
@@ -304,6 +309,7 @@ void FrameLoader::Init(
 
   CommitDocumentLoader(new_document_loader, nullptr,
                        CommitReason::kInitialization);
+  new_document_loader->StartLoadingResponse();
 
   frame_->GetDocument()->CancelParsing();
 
@@ -855,6 +861,12 @@ void FrameLoader::StartNavigation(FrameLoadRequest& request,
     return;
   }
 
+  if (RuntimeEnabledFeatures::
+          BlockDanglingMarkupInRemoteAndNewWindowEnabled() &&
+      request.IsBlockedByDanglingMarkup()) {
+    return;
+  }
+
   // If we're navigating and there's still a text fragment permission token on
   // the document loader, it means this navigation didn't try to invoke a text
   // fragment. In this case, we want to propagate this to the next document to
@@ -906,10 +918,9 @@ void FrameLoader::StartNavigation(FrameLoadRequest& request,
                       origin_window, request.GetFrameType());
 
   DCHECK(Client()->HasWebView());
-  // Check for non-escaped new lines in the url.
-  if (url.PotentiallyDanglingMarkup() && url.ProtocolIsInHttpFamily()) {
-    Deprecation::CountDeprecation(
-        origin_window, WebFeature::kCanRequestURLHTTPContainingNewline);
+  if (!RuntimeEnabledFeatures::
+          BlockDanglingMarkupInRemoteAndNewWindowEnabled() &&
+      request.IsBlockedByDanglingMarkup()) {
     return;
   }
 
@@ -934,8 +945,8 @@ void FrameLoader::StartNavigation(FrameLoadRequest& request,
           LogJavaScriptUrlHistogram(origin_window, url.GetPath());
         }
 
-        frame_->GetDocument()->ProcessJavaScriptUrl(url,
-                                                    request.JavascriptWorld());
+        frame_->GetDocument()->ProcessJavaScriptUrl(
+            url, request.JavascriptWorld(), origin_window);
       } else {
         // Any possible navigation policy that ends up creating a new browsing
         // context will create a browsing context with no opener relation. The
@@ -964,6 +975,7 @@ void FrameLoader::StartNavigation(FrameLoadRequest& request,
     auto* params = MakeGarbageCollected<NavigateEventDispatchParams>(
         url, NavigateEventType::kCrossDocument, frame_load_type);
     params->source_element = request.GetSourceElement();
+    params->has_transient_user_activation = resource_request.HasUserGesture();
     if (request.GetTriggeringEventInfo() ==
         mojom::blink::TriggeringEventInfo::kFromTrustedEvent) {
       params->involvement = UserNavigationInvolvement::kActivation;
@@ -1230,15 +1242,14 @@ void FrameLoader::CommitNavigation(
   //   with regards to the last commit.
   // In this rare case, we intentionally proceed as cross-document.
 
-  {
-    // CancelProvisionalLoaderForNewNavigation() calls Document::Abort(), which
-    // can synchronously fire readystatechange. Disable navigations and
-    // re-entrant commits while aborting the previous document, matching
-    // DetachDocument() below.
-    FrameNavigationDisabler navigation_disabler(*frame_);
-    if (!CancelProvisionalLoaderForNewNavigation()) {
-      return;
-    }
+  std::optional<FrameNavigationDisabler> navigation_disabler(std::in_place,
+                                                             *frame_);
+  // CancelProvisionalLoaderForNewNavigation() calls Document::Abort(), which
+  // can synchronously fire readystatechange. Disable navigations and
+  // re-entrant commits while aborting the previous document, detaching it,
+  // swapping in provisional frames, and committing the new DocumentLoader.
+  if (!CancelProvisionalLoaderForNewNavigation()) {
+    return;
   }
 
   FillStaticResponseIfNeeded(navigation_params.get(), frame_);
@@ -1384,6 +1395,8 @@ void FrameLoader::CommitNavigation(
       new_document_loader,
       ScopedOldDocumentInfoForCommitCapturer::CurrentInfo()->history_item.Get(),
       commit_reason);
+  navigation_disabler.reset();
+  new_document_loader->StartLoadingResponse();
 
   RestoreScrollPositionAndViewState();
 
@@ -1532,6 +1545,11 @@ void FrameLoader::CommitDocumentLoader(DocumentLoader* document_loader,
   base::ElapsedTimer timer;
   document_loader_ = document_loader;
   CHECK(document_loader_);
+
+  // Prior `SetDefersLoading()` calls only updated the previously committed
+  // `DocumentLoader`, so apply the frame's current freeze mode (paused or
+  // frozen) to the new loader before `StartLoading()` initializes body loading.
+  document_loader_->SetDefersLoading(frame_->GetLoaderFreezeMode());
 
   document_loader_->SetCommitReason(commit_reason);
   document_loader_->StartLoading();

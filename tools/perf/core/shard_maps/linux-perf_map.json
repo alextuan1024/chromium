@@ -29,6 +29,18 @@
                     "--test-launcher-retry-limit=0"
                 ],
                 "path": "partition_alloc_perftests"
+            },
+            "performance_browser_tests": {
+                "arguments": [
+                    "--full-performance-run",
+                    "--test-launcher-jobs=1",
+                    "--test-launcher-retry-limit=0",
+                    "--ui-test-action-timeout=60000",
+                    "--ui-test-action-max-timeout=60000",
+                    "--test-launcher-timeout=60000",
+                    "--gtest_filter=*TabCapturePerformanceTest.*"
+                ],
+                "path": "browser_tests"
             }
         },
         "crossbench": {
@@ -44,14 +56,14 @@
                     "--enable-field-trials=benchmarking"
                 ]
             },
-            "blink-ai-v4.crossbench": {
-                "crossbench_name": "blink-ai",
+            "chiaperf-v4.crossbench": {
+                "crossbench_name": "chiaperf",
                 "arguments": [
                     "--model=v4"
                 ]
             },
-            "blink-ai.crossbench": {
-                "crossbench_name": "blink-ai",
+            "chiaperf.crossbench": {
+                "crossbench_name": "chiaperf",
                 "arguments": []
             },
             "jetstream3-turbolev_future.crossbench": {

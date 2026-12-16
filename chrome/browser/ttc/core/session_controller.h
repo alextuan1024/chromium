@@ -11,6 +11,7 @@
 #include "base/observer_list_types.h"
 #include "chrome/browser/ttc/app/public/audio_envelope.h"
 #include "chrome/browser/ttc/core/states.h"
+#include "chrome/browser/ttc/core/warning_codes.h"
 #include "components/ttc/app/public/error_codes.h"
 #include "components/ttc/app/public/tool_types.h"
 
@@ -38,9 +39,10 @@ class SessionController {
     virtual void OnModelTurnComplete() {}
     virtual void OnModelInterrupted() {}
     virtual void OnError(ErrorCode error) {}
+    virtual void OnWarning(WarningCode warning) {}
     virtual void OnToolExecutionCompleted(const std::string& tool_name,
                                           const base::DictValue& arguments,
-                                          bool success) {}
+                                          const ToolResponse& response) {}
     virtual void OnInputTranscription(const std::string& text) {}
     virtual void OnOutputTranscription(const std::string& text) {}
     virtual void OnTranscriptionsUpdated(const std::string& user_transcript,
@@ -52,15 +54,21 @@ class SessionController {
     virtual void OnMicMutedChanged(bool muted) {}
     // The party currently speaking changed.
     virtual void OnSpeakerChanged(Speaker speaker) {}
+    // The voice-focused tab changed, maybe to one in another window: the
+    // session follows the window the user is in, see
+    // `SessionViewDelegate::GetBrowserWindowInterface()`. First sent
+    // asynchronously after the session starts, and not once it's finished.
+    // TODO(b/594443768): Also send when only the window changes, e.g. on
+    // Android from one window without contents to another.
+    virtual void OnVoiceFocusChanged() {}
     // Microphone capture started or stopped.
     virtual void OnMicCaptureChanged(bool capturing) {}
-    // The OS or hardware muted or unmuted the microphone. Capture keeps
-    // running, so audio levels continue at zero while muted. See
-    // `SessionController::OnSystemMicMuteChanged()`.
-    virtual void OnSystemMicMuteChanged(bool muted, bool at_stream_start) {}
-    // The get_pointer tool told the model that the user is pointing at
-    // `points`, in DIPs relative to the top left of the voice-focused
-    // contents.
+    // The user is taken to be pointing at `points`, in DIPs relative to the
+    // top left of the voice-focused contents. Reported when the get_pointer
+    // tool tells the model so. With speech capture, a point that comes from a
+    // word such as "this" is reported when the word is heard instead, whether
+    // or not the tool later answers with it. A report adds to those before
+    // it: a view that marks the points keeps the marks that it is showing.
     virtual void OnPointerLocationsReported(
         base::span<const gfx::Point> points) {}
   };
@@ -100,15 +108,11 @@ class SessionController {
   // Sets the server-assigned session ID for this session.
   virtual void SetSessionId(const std::string& session_id) = 0;
 
-  // Runs a tool (using parameters provided in `tool_request`) and calls
-  // `tool_response_callback` with the result (or an error).
-  virtual void ProcessToolCall(const ToolRequest& tool_request,
-                               ToolResponseCallback tool_response_callback) = 0;
-
-  // Runs the tools in `tool_calls` in order, calling each call's callback with
-  // its result (or an error). Once a call fails, the later ones aren't run and
-  // are answered with errors. The whole batch is rejected with errors if any
-  // earlier tool call hasn't finished yet. `tool_calls` must not be empty.
+  // Queues the tools in `tool_calls` to run one at a time, in order, calling
+  // each call's callback with its result (or an error). Once a call fails,
+  // remaining queued and subsequent calls from the same model turn are
+  // cancelled with `kActionsCancelled` without being run. `tool_calls` must
+  // not be empty.
   virtual void ProcessToolCallBatch(
       std::vector<PendingToolCall> tool_calls) = 0;
 
@@ -132,7 +136,8 @@ class SessionController {
   virtual void OnSystemMicMuteChanged(bool muted, bool at_stream_start) = 0;
 
   // Called by `Conversation` to notify about model turn lifecycle and
-  // transcripts.
+  // transcripts. `OnModelTurnStarted()` also starts a new model turn for queued
+  // tool execution.
   virtual void OnModelTurnStarted() = 0;
   virtual void OnModelTurnComplete() = 0;
   virtual void OnModelInterrupted() = 0;

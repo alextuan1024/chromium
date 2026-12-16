@@ -26,7 +26,6 @@
 #include "chrome/browser/ash/policy/core/user_cloud_policy_manager_ash.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/webui/ash/edu_coexistence/edu_coexistence_state_tracker.h"
-#include "chrome/browser/ui/webui/signin/ash/inline_login_dialog.h"
 #include "chromeos/ash/components/channel/channel_info.h"
 #include "components/application_locale_storage/application_locale_storage.h"
 #include "components/policy/core/common/cloud/cloud_policy_core.h"
@@ -202,8 +201,9 @@ void EduCoexistenceLoginHandler::OnRefreshTokenUpdatedForAccount(
   Profile* profile = Profile::FromWebUI(web_ui());
 
   edu_coexistence::UpdateAcceptedToSVersionPref(
-      profile, edu_coexistence::UserConsentInfo(
-                   account_info.gaia, terms_of_service_version_number_));
+      CHECK_DEREF(profile->GetPrefs()),
+      edu_coexistence::UserConsentInfo(account_info.gaia,
+                                       terms_of_service_version_number_));
 
   EduCoexistenceStateTracker::Get()->OnWebUiStateChanged(
       web_ui(), EduCoexistenceStateTracker::FlowResult::kAccountAdded);
@@ -308,7 +308,9 @@ void EduCoexistenceLoginHandler::SendInitializeEduArgs() {
 
 void EduCoexistenceLoginHandler::ConsentValid(const base::ListValue& args) {
   AllowJavascript();
-  CHECK(!in_error_state_, base::NotFatalUntil::M162);
+  // TODO(crbug.com/589803821): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!in_error_state_);
   EduCoexistenceStateTracker::Get()->OnWebUiStateChanged(
       web_ui(), EduCoexistenceStateTracker::FlowResult::kConsentValid);
 }
@@ -318,7 +320,9 @@ void EduCoexistenceLoginHandler::ConsentLogged(const base::ListValue& args) {
     return;
   }
 
-  CHECK(!in_error_state_, base::NotFatalUntil::M162);
+  // TODO(crbug.com/589804577): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!in_error_state_);
 
   account_added_callback_ = args[0].GetString();
 

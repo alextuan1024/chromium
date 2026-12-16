@@ -8,6 +8,7 @@
 
 #import "base/functional/bind.h"
 #import "base/memory/raw_ptr.h"
+#import "base/metrics/histogram_functions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/values.h"
 #import "components/contextual_search/pref_names.h"
@@ -20,6 +21,7 @@
 #import "ios/chrome/browser/cobrowse/model/cobrowse_util.h"
 #import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
+#import "ios/chrome/browser/shared/coordinator/scene/state/tab_grid_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
@@ -59,11 +61,17 @@ base::DictValue BuildSessionPrefDict(CobrowseContext* context) {
   return session_dict;
 }
 
+// Maximum window after an automatic ephemeral dismissal during which reopening
+// the bottom sheet is logged to `TimeToReopenAfterAutoDismissal`.
+constexpr base::TimeDelta kReopenAfterAutoDismissalWindow = base::Minutes(3);
+
 }  // namespace
 
-// Observes SceneState transitions to terminate cobrowse when returning to the
-// foreground after the Start Surface inactivity timeout.
-@interface CobrowseSceneStateObserver : NSObject <SceneStateObserver>
+// Observes `SceneState` and `TabGridState` transitions to terminate cobrowse
+// when returning to the foreground after the Start Surface inactivity timeout,
+// or when entering the Tab Grid in ephemeral mode.
+@interface CobrowseSceneStateObserver
+    : NSObject <SceneStateObserver, TabGridStateObserving>
 - (instancetype)initWithBrowserAgent:(CobrowseBrowserAgent*)browserAgent;
 @end
 
@@ -83,13 +91,27 @@ base::DictValue BuildSessionPrefDict(CobrowseContext* context) {
 
 - (void)sceneState:(SceneState*)sceneState
     transitionedToActivationLevel:(SceneActivationLevel)level {
+  if (level == SceneActivationLevelBackground) {
+    _browserAgent->RecordEphemeralPreservedEvent(
+        AssistantAimEphemeralPreservedEvent::kAppBackgrounded);
+    return;
+  }
   if (level >= SceneActivationLevelForegroundActive) {
     // If the scene returns to foreground after the Start Surface timeout has
     // elapsed, terminate the active cobrowse session so it is not restored with
     // stale context.
     if (ShouldShowStartSurfaceForSceneState(sceneState)) {
-      _browserAgent->TerminateSession();
+      _browserAgent->TerminateSession(
+          AssistantAimDismissalReason::kStartSurfaceTimeout);
     }
+  }
+}
+
+#pragma mark - TabGridStateObserving
+
+- (void)willEnterTabGrid {
+  if (IsEphemeralBottomSheetEnabled() && _browserAgent->IsSessionActive()) {
+    _browserAgent->TerminateSession(AssistantAimDismissalReason::kTabGrid);
   }
 }
 
@@ -99,6 +121,9 @@ CobrowseBrowserAgent::CobrowseBrowserAgent(Browser* browser)
     : BrowserUserData<CobrowseBrowserAgent>(browser) {
   CHECK(IsAimCobrowseEnabled());
   StartObserving(browser);
+  if (WebStateList* web_state_list = browser_->GetWebStateList()) {
+    web_state_list_observation_.Observe(web_state_list);
+  }
 
   AimEligibilityService* aim_eligibility_service =
       IOSChromeAimEligibilityServiceFactory::GetForProfile(
@@ -124,6 +149,7 @@ CobrowseBrowserAgent::CobrowseBrowserAgent(Browser* browser)
     scene_state_observer_ =
         [[CobrowseSceneStateObserver alloc] initWithBrowserAgent:this];
     [scene_state addObserver:scene_state_observer_];
+    [scene_state.tabGridState addObserver:scene_state_observer_];
   }
 
   if (IsEphemeralBottomSheetEnabled() || !scene_state ||
@@ -135,7 +161,7 @@ CobrowseBrowserAgent::CobrowseBrowserAgent(Browser* browser)
   // timeout threshold has elapsed since last backgrounding, discard any saved
   // session pref to avoid restoring a stale cobrowse session.
   if (ShouldShowStartSurfaceForSceneState(scene_state)) {
-    TerminateSession();
+    TerminateSession(AssistantAimDismissalReason::kStartSurfaceTimeout);
     return;
   }
 
@@ -177,10 +203,12 @@ CobrowseBrowserAgent::CobrowseBrowserAgent(Browser* browser)
 }
 
 CobrowseBrowserAgent::~CobrowseBrowserAgent() {
+  web_state_list_observation_.Reset();
   StopObserving();
   SceneState* scene_state = browser_->GetSceneState();
   if (scene_state && scene_state_observer_) {
     [scene_state removeObserver:scene_state_observer_];
+    [scene_state.tabGridState removeObserver:scene_state_observer_];
     scene_state_observer_ = nil;
   }
 }
@@ -197,7 +225,7 @@ bool CobrowseBrowserAgent::ShouldAcceptContextUpdate(
   }
 
   // Reject contexts that are not AIM URLs.
-  if (!IsAimURL(context.url) && !IsAimZeroStateURL(context.url)) {
+  if (!IsAimOrZeroStateURL(context.url)) {
     return false;
   }
 
@@ -236,6 +264,13 @@ void CobrowseBrowserAgent::SetCobrowseContext(CobrowseContext* context) {
     return;
   }
 
+  if (!context) {
+    // Clearing context signals session teardown (e.g., confirmed close button
+    // or container dismissal); reset preserved-event deduplication for the
+    // next session without disturbing close-snackbar Undo pause/resume.
+    recorded_preserved_events_.Clear();
+  }
+
   if (context_ == context || [context_ isEqual:context]) {
     return;
   }
@@ -259,6 +294,12 @@ void CobrowseBrowserAgent::SetCobrowseContext(CobrowseContext* context) {
 
 void CobrowseBrowserAgent::SetUIStateProvider(UIStateProvider* provider) {
   ui_state_provider_ = provider;
+  if (!provider) {
+    // The coordinator detaches its UI state provider when stopping, marking
+    // the end of the session even if `SetSessionActive(false)` was not paired
+    // with `TerminateSession()` (e.g., replacing an active session).
+    recorded_preserved_events_.Clear();
+  }
 }
 
 #pragma mark - CobrowseTabHelper::Delegate
@@ -303,7 +344,7 @@ void CobrowseBrowserAgent::ConfigureAssistantContextForWebState(
   web::WebState* opener = web_state_list->GetOpenerOfWebStateAt(index).opener;
   if (opener) {
     GURL opener_url = opener->GetLastCommittedURL();
-    if (IsAimURL(opener_url) || IsAimZeroStateURL(opener_url)) {
+    if (IsAimOrZeroStateURL(opener_url)) {
       CobrowseContext* new_context =
           [[CobrowseContext alloc] initWithURL:opener_url];
 
@@ -344,6 +385,17 @@ void CobrowseBrowserAgent::SetSessionActive(bool active) {
   }
   is_session_active_ = active;
 
+  if (active && last_auto_dismissal_.has_value()) {
+    const base::TimeDelta elapsed =
+        base::TimeTicks::Now() - last_auto_dismissal_->timestamp;
+    if (elapsed <= kReopenAfterAutoDismissalWindow) {
+      base::UmaHistogramMediumTimes(
+          kAssistantAimTimeToReopenAfterAutoDismissalHistogram, elapsed);
+      base::UmaHistogramMediumTimes(last_auto_dismissal_->reopen_histogram,
+                                    elapsed);
+    }
+    last_auto_dismissal_.reset();
+  }
   SceneState* scene_state = browser_->GetSceneState();
   if (!scene_state || scene_state.sceneSessionID.empty() ||
       (active && IsEphemeralBottomSheetEnabled())) {
@@ -362,18 +414,35 @@ void CobrowseBrowserAgent::SetSessionActive(bool active) {
   browser_->GetProfile()->GetPrefs()->CommitPendingWrite();
 }
 
-void CobrowseBrowserAgent::TerminateSession() {
+void CobrowseBrowserAgent::TerminateSession(
+    AssistantAimDismissalReason reason) {
+  if (std::optional<std::string_view> reopen_histogram =
+          is_session_active_
+              ? AssistantAimReopenHistogramForDismissalReason(reason)
+              : std::nullopt;
+      reopen_histogram.has_value()) {
+    last_auto_dismissal_ = AutoDismissal{
+        .timestamp = base::TimeTicks::Now(),
+        .reopen_histogram = *reopen_histogram,
+    };
+  } else {
+    // Clear any stale auto-dismissal state on non-automatic or inactive
+    // termination (e.g., `kEligibilityRevoked` or `kStartSurfaceTimeout`).
+    last_auto_dismissal_.reset();
+  }
+
   if (is_session_active_) {
     CommandDispatcher* dispatcher = browser_->GetCommandDispatcher();
     if ([dispatcher dispatchingForProtocol:@protocol(SceneCommands)]) {
       id<SceneCommands> scene_commands_handler =
           HandlerForProtocol(dispatcher, SceneCommands);
-      [scene_commands_handler closeAssistant];
+      [scene_commands_handler closeAssistantWithReason:reason];
     }
   }
 
   SetSessionActive(false);
   context_ = nil;
+  recorded_preserved_events_.Clear();
 
   SceneState* scene_state = browser_->GetSceneState();
   if (scene_state && !scene_state.sceneSessionID.empty()) {
@@ -384,9 +453,20 @@ void CobrowseBrowserAgent::TerminateSession() {
   }
 }
 
+void CobrowseBrowserAgent::RecordEphemeralPreservedEvent(
+    AssistantAimEphemeralPreservedEvent event) {
+  if (!IsEphemeralBottomSheetEnabled() || !is_session_active_ ||
+      recorded_preserved_events_.Has(event)) {
+    return;
+  }
+  recorded_preserved_events_.Put(event);
+  base::UmaHistogramEnumeration(kAssistantAimEphemeralPreservedEventHistogram,
+                                event);
+}
+
 void CobrowseBrowserAgent::OnEligibilityChanged() {
   if (!IsAimCobrowseEligible(browser_->GetProfile())) {
-    TerminateSession();
+    TerminateSession(AssistantAimDismissalReason::kEligibilityRevoked);
   }
 }
 
@@ -431,5 +511,50 @@ void CobrowseBrowserAgent::OnWebStateDeleted(web::WebState* web_state) {
 
 void CobrowseBrowserAgent::OnActiveWebStateChanged(web::WebState* old_active,
                                                    web::WebState* new_active) {
-  // Nothing to do.
+  // Handled in `WebStateListDidChange` so the dismissal reason can distinguish
+  // tab switches, new tabs, and closed tabs.
+}
+
+#pragma mark - WebStateListObserver
+
+void CobrowseBrowserAgent::WebStateListDidChange(
+    WebStateList* web_state_list,
+    const WebStateListChange& change,
+    const WebStateListStatus& status) {
+  // Ignore background tab mutations (e.g., opening a tab in the background or
+  // background tab sync updates); only dismiss when the active tab changes.
+  if (!status.active_web_state_change() || !IsEphemeralBottomSheetEnabled() ||
+      !is_session_active_) {
+    return;
+  }
+
+  AssistantAimDismissalReason reason = AssistantAimDismissalReason::kTabSwitch;
+  switch (change.type()) {
+    case WebStateListChange::Type::kInsert:
+      reason = AssistantAimDismissalReason::kNewTab;
+      break;
+    case WebStateListChange::Type::kDetach:
+      reason = change.As<WebStateListChangeDetach>().is_closing()
+                   ? AssistantAimDismissalReason::kTabClosed
+                   : AssistantAimDismissalReason::kTabSwitch;
+      break;
+    case WebStateListChange::Type::kReplace:
+      // Replacing the active WebState (e.g., prerender activation) represents
+      // an in-tab navigation.
+      reason = AssistantAimDismissalReason::kWebpageNavigation;
+      break;
+    case WebStateListChange::Type::kStatusOnly:
+    case WebStateListChange::Type::kMove:
+    case WebStateListChange::Type::kGroupCreate:
+    case WebStateListChange::Type::kGroupVisualDataUpdate:
+    case WebStateListChange::Type::kGroupMove:
+    case WebStateListChange::Type::kGroupDelete:
+      reason = AssistantAimDismissalReason::kTabSwitch;
+      break;
+  }
+  TerminateSession(reason);
+}
+
+void CobrowseBrowserAgent::WebStateListDestroyed(WebStateList* web_state_list) {
+  web_state_list_observation_.Reset();
 }

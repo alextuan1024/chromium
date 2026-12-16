@@ -3,9 +3,14 @@
 // found in the LICENSE file.
 #include "chrome/browser/safe_browsing/password_protection/chrome_password_protection_service.h"
 
+#include <utility>
+
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/field_trial.h"
 #include "base/run_loop.h"
 #include "base/strings/utf_string_conversions.h"
@@ -15,6 +20,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/password_manager/factories/password_reuse_manager_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/safe_browsing/password_protection/chrome_password_reuse_detection_manager_client.h"
 #include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
 #include "chrome/browser/ssl/chrome_security_state_util.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -62,6 +68,7 @@
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/browser_test.h"
@@ -107,6 +114,51 @@ void AddFormToStore(PasswordStoreInterface* password_store,
   auto passwords_map = GetAllLoginsSync(password_store);
   ASSERT_THAT(passwords_map.at(form.signon_realm), ElementsAre(form));
 }
+
+// Intercepts WebContents::IsFullscreen() and ExitFullscreen() so tests can
+// deterministically exercise synchronous tab closure or normal fullscreen exit
+// during ShowModalWarning().
+class FullscreenTestWebContentsDelegate : public content::WebContentsDelegate {
+ public:
+  FullscreenTestWebContentsDelegate(content::WebContents* web_contents,
+                                    base::OnceClosure on_exit_fullscreen)
+      : web_contents_(web_contents->GetWeakPtr()),
+        original_delegate_(web_contents->GetDelegate()),
+        on_exit_fullscreen_(std::move(on_exit_fullscreen)) {
+    web_contents->SetDelegate(this);
+  }
+
+  ~FullscreenTestWebContentsDelegate() override {
+    if (web_contents_ && web_contents_->GetDelegate() == this) {
+      web_contents_->SetDelegate(std::exchange(original_delegate_, nullptr));
+    }
+  }
+
+  bool IsFullscreenForTabOrPending(
+      const content::WebContents* web_contents) override {
+    return is_fullscreen_;
+  }
+
+  void ExitFullscreenModeForTab(content::WebContents* web_contents) override {
+    is_fullscreen_ = false;
+    content::WebContentsDelegate* original_delegate =
+        std::exchange(original_delegate_, nullptr);
+    if (web_contents_ && web_contents_->GetDelegate() == this) {
+      web_contents_->SetDelegate(original_delegate);
+    }
+    if (on_exit_fullscreen_) {
+      std::move(on_exit_fullscreen_).Run();
+    }
+  }
+
+  bool is_fullscreen() const { return is_fullscreen_; }
+
+ private:
+  base::WeakPtr<content::WebContents> web_contents_;
+  raw_ptr<content::WebContentsDelegate> original_delegate_;
+  base::OnceClosure on_exit_fullscreen_;
+  bool is_fullscreen_ = true;
+};
 
 }  // namespace
 
@@ -928,11 +980,9 @@ IN_PROC_BROWSER_TEST_F(ChromePasswordProtectionServiceBrowserTest,
   // --- Test PHISHING verdict ---
   {
     base::RunLoop run_loop;
-    bool is_phishing_verdict = false;
     PasswordProtectionRequest::OtpPhishingVerdictCallback callback =
-        base::BindLambdaForTesting([&](bool verdict) {
-          EXPECT_TRUE(verdict);
-          is_phishing_verdict = verdict;
+        base::BindLambdaForTesting([&](OtpPhishingVerdict verdict) {
+          EXPECT_EQ(verdict, OtpPhishingVerdict::kPhishing);
           run_loop.Quit();
         });
 
@@ -955,17 +1005,14 @@ IN_PROC_BROWSER_TEST_F(ChromePasswordProtectionServiceBrowserTest,
                                 std::move(phishing_response));
 
     run_loop.Run();
-    EXPECT_TRUE(is_phishing_verdict);
   }
 
   // --- Test SAFE verdict ---
   {
     base::RunLoop run_loop;
-    bool is_phishing_verdict = true;  // Start with opposite value
     PasswordProtectionRequest::OtpPhishingVerdictCallback callback =
-        base::BindLambdaForTesting([&](bool verdict) {
-          EXPECT_FALSE(verdict);
-          is_phishing_verdict = verdict;
+        base::BindLambdaForTesting([&](OtpPhishingVerdict verdict) {
+          EXPECT_EQ(verdict, OtpPhishingVerdict::kNotPhishing);
           run_loop.Quit();
         });
 
@@ -986,7 +1033,6 @@ IN_PROC_BROWSER_TEST_F(ChromePasswordProtectionServiceBrowserTest,
                                 std::move(safe_response));
 
     run_loop.Run();
-    EXPECT_FALSE(is_phishing_verdict);
   }
 }
 
@@ -1288,6 +1334,400 @@ IN_PROC_BROWSER_TEST_F(
 
   ASSERT_TRUE(navigation.WaitForNavigationFinished());
   ASSERT_TRUE(navigation.was_successful());
+}
+
+// Tests that synchronous tab destruction during ShowModalWarning()'s
+// ExitFullscreen() completes cleanly without use-after-free or leaking the
+// request in `warning_requests_` when `pending_requests_` holds the sole
+// owning reference.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    ModalWarningFullscreenExitClosesTab) {
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+  service->StartRequestForTesting(
+      target_web_contents, embedded_test_server()->GetURL(kLoginPageUrl),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(1u, service->get_pending_requests_for_testing().size());
+
+  // Hold only a raw pointer and WeakPtr on the stack so `pending_requests_`
+  // holds the sole scoped_refptr, matching production URL loader callbacks.
+  PasswordProtectionRequest* raw_request =
+      service->get_pending_requests_for_testing().begin()->get();
+  base::WeakPtr<PasswordProtectionRequest> weak_request =
+      raw_request->AsWeakPtr();
+  base::WeakPtr<content::WebContents> weak_web_contents =
+      target_web_contents->GetWeakPtr();
+
+  TabStripModel* secondary_tab_strip = secondary_browser->GetTabStripModel();
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      target_web_contents, base::BindLambdaForTesting([secondary_tab_strip]() {
+        secondary_tab_strip->CloseAllTabs();
+      }));
+
+  base::HistogramTester histograms;
+  FinishRequest(raw_request, LoginReputationClientResponse::PHISHING);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_web_contents);
+  EXPECT_FALSE(weak_request);
+  EXPECT_TRUE(service->get_pending_requests_for_testing().empty());
+  EXPECT_TRUE(service->get_warning_requests_for_testing().empty());
+  histograms.ExpectUniqueSample(kAnyPasswordEntryRequestOutcomeHistogram,
+                                RequestOutcome::SUCCEEDED, 1);
+}
+
+// Tests that synchronous tab destruction during ShowInterstitial()'s
+// ExitFullscreen() returns early without dereferencing the destroyed
+// WebContents.
+IN_PROC_BROWSER_TEST_F(ChromePasswordProtectionServiceBrowserTest,
+                       ShowInterstitialFullscreenExitClosesTab) {
+  ConfigureEnterprisePasswordProtection(
+      /*is_gsuite=*/false, PasswordProtectionTrigger::PASSWORD_REUSE);
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  ReusedPasswordAccountType account_type;
+  account_type.set_account_type(ReusedPasswordAccountType::NON_GAIA_ENTERPRISE);
+  service->set_reused_password_account_type_for_last_shown_warning(
+      account_type);
+
+  base::WeakPtr<content::WebContents> weak_web_contents =
+      target_web_contents->GetWeakPtr();
+  TabStripModel* secondary_tab_strip = secondary_browser->GetTabStripModel();
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      target_web_contents, base::BindLambdaForTesting([secondary_tab_strip]() {
+        secondary_tab_strip->CloseAllTabs();
+      }));
+
+  base::HistogramTester histograms;
+  service->ShowInterstitial(target_web_contents, account_type);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_web_contents);
+  histograms.ExpectTotalCount(
+      "PasswordProtection.InterstitialAction.NonGaiaEnterprisePasswordEntry",
+      0);
+}
+
+// Tests the normal fullscreen-exit modal warning path and verifies that closing
+// the tab while the modal warning is active removes the request from
+// `warning_requests_`.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    ModalWarningFullscreenExitShowsDialogAndCleansUpOnTabClose) {
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+  service->StartRequestForTesting(
+      target_web_contents, embedded_test_server()->GetURL(kLoginPageUrl),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(1u, service->get_pending_requests_for_testing().size());
+
+  PasswordProtectionRequest* raw_request =
+      service->get_pending_requests_for_testing().begin()->get();
+  base::WeakPtr<PasswordProtectionRequest> weak_request =
+      raw_request->AsWeakPtr();
+
+  FullscreenTestWebContentsDelegate fullscreen_delegate(target_web_contents,
+                                                        base::DoNothing());
+  FinishRequest(raw_request, LoginReputationClientResponse::PHISHING);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  ASSERT_TRUE(weak_request);
+  EXPECT_TRUE(weak_request->is_modal_warning_showing());
+  EXPECT_TRUE(service->get_pending_requests_for_testing().empty());
+  EXPECT_EQ(1u, service->get_warning_requests_for_testing().size());
+
+  // Closing the tab while the modal warning is displayed cleans up
+  // `warning_requests_`.
+  secondary_browser->GetTabStripModel()->CloseAllTabs();
+  EXPECT_FALSE(weak_request);
+  EXPECT_TRUE(service->get_warning_requests_for_testing().empty());
+}
+
+// Tests that when two concurrent password reuse requests are in flight and a
+// navigation defers on one while the other finishes first and displays a modal
+// warning, finishing the second request (which hits duplicate modal
+// suppression) keeps the navigation deferred until the modal is dismissed.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    DuplicateModalWarningKeepsDeferredNavigationBlocked) {
+  const GURL kNextPage = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL(kLoginPageUrl)));
+
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+
+  service->StartRequestForTesting(
+      GetWebContents(), /*main_frame_url=*/GURL(),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  service->StartRequestForTesting(
+      GetWebContents(), /*main_frame_url=*/GURL(),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username2", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(2u, service->get_pending_requests_for_testing().size());
+
+  auto it = service->get_pending_requests_for_testing().begin();
+  PasswordProtectionRequest* first_in_set = it->get();
+  ++it;
+  PasswordProtectionRequest* second_in_set = it->get();
+
+  // Start a renderer-initiated navigation; MaybeCreateCommitDeferringCondition
+  // binds the condition to `first_in_set`.
+  content::TestNavigationManager navigation(GetWebContents(), kNextPage);
+  ASSERT_TRUE(content::ExecJs(GetWebContents()->GetPrimaryMainFrame(),
+                              content::JsReplace("location = $1", kNextPage)));
+  ASSERT_TRUE(RunUntilRequestDefersCommit(first_in_set, navigation));
+
+  // Finish `second_in_set` first so its modal warning is displayed, then finish
+  // `first_in_set` while the modal warning is already open.
+  FinishRequest(second_in_set, LoginReputationClientResponse::PHISHING);
+  ASSERT_TRUE(second_in_set->is_modal_warning_showing());
+  FinishRequest(first_in_set, LoginReputationClientResponse::PHISHING);
+  EXPECT_TRUE(first_in_set->is_modal_warning_showing());
+  EXPECT_EQ(2u, service->get_warning_requests_for_testing().size());
+  ASSERT_TRUE(navigation.GetNavigationHandle()
+                  ->IsCommitDeferringConditionDeferredForTesting());
+
+  // Dismissing the modal warning cleans up both warning requests and resumes
+  // the deferred navigation.
+  DismissModalDialog(WarningAction::IGNORE_WARNING);
+  ASSERT_TRUE(navigation.WaitForNavigationFinished());
+  EXPECT_TRUE(navigation.was_successful());
+  EXPECT_TRUE(service->get_warning_requests_for_testing().empty());
+}
+
+// Tests that
+// ChromePasswordReuseDetectionManagerClient::CheckProtectedPasswordEntry
+// returns safely without accessing freed `this` when ShowInterstitial()'s
+// ExitFullscreen() synchronously destroys the WebContents on an extension URL.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceBrowserTest,
+    CheckProtectedPasswordEntryOnExtensionPageFullscreenExitClosesTab) {
+  ConfigureEnterprisePasswordProtection(
+      /*is_gsuite=*/false, PasswordProtectionTrigger::PASSWORD_REUSE);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  auto* reuse_client =
+      ChromePasswordReuseDetectionManagerClient::FromWebContents(
+          target_web_contents);
+  ASSERT_TRUE(reuse_client);
+
+  base::WeakPtr<content::WebContents> weak_web_contents =
+      target_web_contents->GetWeakPtr();
+  TabStripModel* secondary_tab_strip = secondary_browser->GetTabStripModel();
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      target_web_contents, base::BindLambdaForTesting([secondary_tab_strip]() {
+        secondary_tab_strip->CloseAllTabs();
+      }));
+
+  reuse_client->CheckProtectedPasswordEntry(
+      PasswordType::ENTERPRISE_PASSWORD, "username@example.com",
+      /*matching_reused_credentials=*/{}, /*password_field_exists=*/true,
+      /*reused_password_hash=*/12345u,
+      "chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html");
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_web_contents);
+}
+
+// Tests that closing the sole Incognito browser window synchronously during
+// ShowModalWarning()'s ExitFullscreen() (which tears down the OTR tab and may
+// destroy the OTR ChromePasswordProtectionService) unwinds safely without
+// dereferencing freed objects.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    ModalWarningFullscreenExitClosesIncognitoBrowser) {
+  BrowserWindowInterface* incognito_browser =
+      CreateIncognitoBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      incognito_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* incognito_web_contents =
+      incognito_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(incognito_web_contents);
+
+  ChromePasswordProtectionService* otr_service =
+      GetService(/*is_incognito=*/true);
+  ASSERT_TRUE(otr_service);
+  base::WeakPtr<PasswordProtectionServiceBase> weak_otr_service =
+      otr_service->GetWeakPtr();
+
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+  otr_service->StartRequestForTesting(
+      incognito_web_contents, /*main_frame_url=*/GURL(),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(1u, otr_service->get_pending_requests_for_testing().size());
+
+  PasswordProtectionRequest* raw_request =
+      otr_service->get_pending_requests_for_testing().begin()->get();
+  base::WeakPtr<PasswordProtectionRequest> weak_request =
+      raw_request->AsWeakPtr();
+  base::WeakPtr<content::WebContents> weak_web_contents =
+      incognito_web_contents->GetWeakPtr();
+
+  TabStripModel* incognito_tab_strip = incognito_browser->GetTabStripModel();
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      incognito_web_contents,
+      base::BindLambdaForTesting(
+          [incognito_tab_strip]() { incognito_tab_strip->CloseAllTabs(); }));
+
+  FinishRequest(raw_request, LoginReputationClientResponse::PHISHING);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_web_contents);
+  EXPECT_FALSE(weak_request);
+  if (weak_otr_service) {
+    EXPECT_TRUE(weak_otr_service->get_pending_requests_for_testing().empty());
+    EXPECT_TRUE(weak_otr_service->get_warning_requests_for_testing().empty());
+  }
+}
+
+// Tests that canceling a request during ShowModalWarning()'s ExitFullscreen()
+// skips showing the modal dialog and cleans up warning state cleanly.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    ModalWarningFullscreenExitCancelsRequestSkipsDialog) {
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+  service->StartRequestForTesting(
+      target_web_contents, embedded_test_server()->GetURL(kLoginPageUrl),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(1u, service->get_pending_requests_for_testing().size());
+
+  PasswordProtectionRequest* raw_request =
+      service->get_pending_requests_for_testing().begin()->get();
+  base::WeakPtr<PasswordProtectionRequest> weak_request =
+      raw_request->AsWeakPtr();
+
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      target_web_contents, base::BindLambdaForTesting([raw_request]() {
+        raw_request->Cancel(/*timed_out=*/false);
+      }));
+
+  base::HistogramTester histograms;
+  FinishRequest(raw_request, LoginReputationClientResponse::PHISHING);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_request);
+  EXPECT_TRUE(service->get_pending_requests_for_testing().empty());
+  EXPECT_TRUE(service->get_warning_requests_for_testing().empty());
+  EXPECT_EQ(security_state::NONE, GetSecurityLevel(target_web_contents));
+
+  secondary_browser->GetTabStripModel()->CloseAllTabs();
+  histograms.ExpectTotalCount(
+      "PasswordProtection.ModalWarningDialogAction.SavedPasswordEntry", 0);
+}
+
+// Tests that KeyedService::Shutdown() during ShowModalWarning()'s
+// ExitFullscreen() skips showing the modal dialog and clears warning state.
+IN_PROC_BROWSER_TEST_F(
+    ChromePasswordProtectionServiceNavigationDeferralBrowserTest,
+    ModalWarningFullscreenExitShutdownSkipsDialog) {
+  ChromePasswordProtectionService* service = GetService(/*is_incognito=*/false);
+  BrowserWindowInterface* secondary_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      secondary_browser, embedded_test_server()->GetURL(kLoginPageUrl)));
+  content::WebContents* target_web_contents =
+      secondary_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(target_web_contents);
+
+  const std::string kSignonRealm = "https://example.test";
+  std::vector<password_manager::MatchingReusedCredential> credentials = {
+      {kSignonRealm, GURL(kSignonRealm), u"username1"}};
+  service->StartRequestForTesting(
+      target_web_contents, embedded_test_server()->GetURL(kLoginPageUrl),
+      /*password_form_action=*/GURL(), /*password_form_frame_url=*/GURL(),
+      /*username=*/"username1", PasswordType::SAVED_PASSWORD, credentials,
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      /*password_field_exists=*/true);
+  ASSERT_EQ(1u, service->get_pending_requests_for_testing().size());
+
+  PasswordProtectionRequest* raw_request =
+      service->get_pending_requests_for_testing().begin()->get();
+  base::WeakPtr<PasswordProtectionRequest> weak_request =
+      raw_request->AsWeakPtr();
+
+  FullscreenTestWebContentsDelegate fullscreen_delegate(
+      target_web_contents,
+      base::BindLambdaForTesting([service]() { service->Shutdown(); }));
+
+  base::HistogramTester histograms;
+  FinishRequest(raw_request, LoginReputationClientResponse::PHISHING);
+
+  EXPECT_FALSE(fullscreen_delegate.is_fullscreen());
+  EXPECT_FALSE(weak_request);
+  EXPECT_TRUE(service->get_pending_requests_for_testing().empty());
+  EXPECT_TRUE(service->get_warning_requests_for_testing().empty());
+  EXPECT_EQ(security_state::NONE, GetSecurityLevel(target_web_contents));
+
+  secondary_browser->GetTabStripModel()->CloseAllTabs();
+  histograms.ExpectTotalCount(
+      "PasswordProtection.ModalWarningDialogAction.SavedPasswordEntry", 0);
 }
 
 // Extends the test fixture with support for testing prerendered and

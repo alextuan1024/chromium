@@ -123,8 +123,6 @@
 #include "chrome/browser/ui/webui/ash/set_time/set_time_ui.h"
 #include "chrome/browser/ui/webui/ash/settings/os_settings_ui.h"
 #include "chrome/browser/ui/webui/ash/skyvault/local_files_migration_ui.h"
-#include "chrome/browser/ui/webui/ash/slow/slow_trace_ui.h"
-#include "chrome/browser/ui/webui/ash/slow/slow_ui.h"
 #include "chrome/browser/ui/webui/ash/smb_shares/smb_credentials_dialog.h"
 #include "chrome/browser/ui/webui/ash/smb_shares/smb_share_dialog.h"
 #include "chrome/browser/ui/webui/ash/sys_internals/sys_internals_ui.h"
@@ -136,6 +134,7 @@
 #include "chromeos/ash/components/manta/manta_service_provider.h"
 #include "chromeos/ash/components/media_device_salt/media_device_salt_service_provider.h"
 #include "components/application_locale_storage/application_locale_storage.h"
+#include "components/services/app_service/public/cpp/app_service_registry.h"
 #include "components/user_manager/user_names.h"
 #include "content/public/browser/webui_config.h"
 #include "content/public/browser/webui_config_map.h"
@@ -266,6 +265,22 @@ std::unique_ptr<content::WebUIConfig> MakeHelpAppUIConfig(
   return std::make_unique<HelpAppUIConfig>(create_controller_func);
 }
 
+std::unique_ptr<content::WebUIConfig> MakeMediaAppUIConfig() {
+  CreateWebUIControllerFunc create_controller_func = base::BindRepeating(
+      [](content::WebUI* web_ui,
+         const GURL& url) -> std::unique_ptr<content::WebUIController> {
+        // In a guest session the media app runs in the off-the-record guest
+        // profile, but the AccountId is annotated on the original profile.
+        const AccountId& account_id = CHECK_DEREF(AnnotatedAccountId::Get(
+            Profile::FromWebUI(web_ui)->GetOriginalProfile()));
+        return std::make_unique<MediaAppUI>(
+            web_ui,
+            std::make_unique<ChromeMediaAppUIDelegate>(
+                web_ui, apps::AppServiceRegistry::Get()->Find(account_id)));
+      });
+  return std::make_unique<MediaAppUIConfig>(create_controller_func);
+}
+
 std::unique_ptr<content::WebUIConfig> MakeCameraAppUIConfig() {
   CreateWebUIControllerFunc create_controller_func = base::BindRepeating(
       [](content::WebUI* web_ui,
@@ -299,9 +314,12 @@ std::unique_ptr<content::WebUIConfig> MakeDemoModeAppUntrustedUIConfig() {
   auto create_controller_func = base::BindRepeating(
       [](content::WebUI* web_ui,
          const GURL& url) -> std::unique_ptr<content::WebUIController> {
+        const AccountId& account_id = CHECK_DEREF(AnnotatedAccountId::Get(
+            Profile::FromWebUI(web_ui)->GetOriginalProfile()));
         return std::make_unique<DemoModeAppUntrustedUI>(
             web_ui, DemoSession::Get()->GetDemoAppComponentPath(),
-            std::make_unique<ChromeDemoModeAppDelegate>(web_ui));
+            std::make_unique<ChromeDemoModeAppDelegate>(
+                apps::AppServiceRegistry::Get()->Find(account_id)));
       });
   return std::make_unique<DemoModeAppUntrustedUIConfig>(create_controller_func);
 }
@@ -332,8 +350,7 @@ std::unique_ptr<content::WebUIConfig> MakeOSFeedbackUIConfig(
          const GURL& url) -> std::unique_ptr<content::WebUIController> {
         auto delegate = std::make_unique<ChromeOsFeedbackDelegate>(web_ui);
         return std::make_unique<OSFeedbackUI>(
-            web_ui, std::move(delegate),
-            std::string(application_locale_storage->GetTag().tag_string()));
+            web_ui, std::move(delegate), application_locale_storage->GetTag());
       },
       base::Unretained(application_locale_storage));
 
@@ -510,9 +527,7 @@ void AshWebUIConfigManager::RegisterWebUIConfigs() {
   AddWebUIConfig(MakeComponentConfigWithDelegate<MallUIConfig, MallUI,
                                                  ChromeMallUIDelegate>(),
                  /*is_stateful=*/false);
-  AddWebUIConfig(MakeComponentConfigWithDelegate<MediaAppUIConfig, MediaAppUI,
-                                                 ChromeMediaAppUIDelegate>(),
-                 /*is_stateful=*/false);
+  AddWebUIConfig(MakeMediaAppUIConfig(), /*is_stateful=*/false);
   AddWebUIConfig(std::make_unique<MultideviceInternalsUIConfig>(),
                  /*is_stateful=*/false);
   AddWebUIConfig(
@@ -606,9 +621,6 @@ void AshWebUIConfigManager::RegisterWebUIConfigs() {
                  /*is_stateful=*/true);
   AddWebUIConfig(std::make_unique<ShortcutCustomizationAppUIConfig>(),
                  /*is_stateful=*/false);
-  AddWebUIConfig(std::make_unique<SlowTraceControllerConfig>(),
-                 /*is_stateful=*/false);
-  AddWebUIConfig(std::make_unique<SlowUIConfig>(), /*is_stateful=*/false);
   AddWebUIConfig(std::make_unique<smb_dialog::SmbCredentialsDialogUIConfig>(),
                  /*is_stateful=*/false);
   AddWebUIConfig(std::make_unique<smb_dialog::SmbShareDialogUIConfig>(),

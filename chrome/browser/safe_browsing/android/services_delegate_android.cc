@@ -8,10 +8,8 @@
 #include "base/memory/ptr_util.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/notreached.h"
-#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/safe_browsing/download_protection/download_protection_delegate_android.h"
 #include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
-#include "chrome/browser/safe_browsing/telemetry/android/android_telemetry_service.h"
 #include "components/safe_browsing/android/remote_database_manager.h"
 #include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/features.h"
@@ -79,7 +77,6 @@ void ServicesDelegateAndroid::SetDatabaseManagerForTest(
 }
 
 void ServicesDelegateAndroid::ShutdownServices() {
-  telemetry_service_.reset();
   download_service_.reset();
   ServicesDelegate::ShutdownServices();
 }
@@ -114,23 +111,6 @@ void ServicesDelegateAndroid::StartOnUIThread(
 
 void ServicesDelegateAndroid::StopOnUIThread(bool shutdown) {
   database_manager_->StopOnUIThread(shutdown);
-}
-
-void ServicesDelegateAndroid::CreateTelemetryService(Profile* profile) {
-  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-  CHECK(profile, base::NotFatalUntil::M162);
-
-  if (profile->IsOffTheRecord())
-    return;
-
-  CHECK(!telemetry_service_, base::NotFatalUntil::M162);
-  telemetry_service_ = std::make_unique<AndroidTelemetryService>(profile);
-}
-
-void ServicesDelegateAndroid::RemoveTelemetryService(Profile* profile) {
-  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-  if (telemetry_service_ && telemetry_service_->profile() == profile)
-    telemetry_service_.reset();
 }
 
 DownloadProtectionService*

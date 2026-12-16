@@ -54,7 +54,7 @@ struct MEDIA_EXPORT CdmCapability {
   CdmCapability();
   CdmCapability(base::flat_set<AudioCodec> audio_codecs,
                 VideoCodecMap video_codecs,
-                base::flat_set<EncryptionScheme> encryption_schemes,
+                EncryptionSchemeSet encryption_schemes,
                 base::flat_set<CdmSessionType> session_types,
                 base::Version version);
   CdmCapability(const CdmCapability& other);
@@ -71,7 +71,7 @@ struct MEDIA_EXPORT CdmCapability {
   VideoCodecMap video_codecs;
 
   // List of encryption schemes supported by the CDM (e.g. cenc).
-  base::flat_set<EncryptionScheme> encryption_schemes;
+  EncryptionSchemeSet encryption_schemes;
 
   // List of session types supported by the CDM.
   base::flat_set<CdmSessionType> session_types;
@@ -118,7 +118,8 @@ enum class CdmCapabilityQueryStatus {
   kNoMediaDrmSupport = 11,
   // Creation of IMFExtendedDRMTypeSupport failed.
   kMediaFoundationGetExtendedDRMTypeSupportFailed = 12,
-  // Capability query still in progress.
+  // Lazy capability check has not started yet (key system not requested) or is
+  // still in progress.
   kPending = 13,
   kMaxValue = kPending,
 };

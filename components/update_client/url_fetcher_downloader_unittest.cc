@@ -5,13 +5,18 @@
 #include "components/update_client/url_fetcher_downloader.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/notreached.h"
 #include "base/run_loop.h"
@@ -35,6 +40,7 @@ namespace update_client {
 namespace {
 
 constexpr char kUrl[] = "http://localhost/download/test.crx";
+constexpr char kOtherUrl[] = "http://localhost/download/other.crx";
 constexpr char kHash[] =
     "6fc4b93fd11134de1300c2c0bb88c12b644a4ec0fd7c9b12cb7cc067667bde87";
 
@@ -99,6 +105,83 @@ class CompletingOnCancelNetworkFetcherFactory : public NetworkFetcherFactory {
   base::RepeatingClosure on_start_;
 };
 
+// A factory that fails to create network fetchers.
+class NullNetworkFetcherFactory : public NetworkFetcherFactory {
+ public:
+  // NetworkFetcherFactory:
+  std::unique_ptr<NetworkFetcher> Create() const override { return nullptr; }
+
+ private:
+  ~NullNetworkFetcherFactory() override = default;
+};
+
+// A network fetcher that completes synchronously inside DownloadToFile() and
+// returns a non-null cancel closure that fails the test if invoked.
+class SynchronousCompletingNetworkFetcher : public NetworkFetcher {
+ public:
+  // `destroyed` and `survived_sync_callback` must be non-null and outlive this
+  // instance.
+  SynchronousCompletingNetworkFetcher(bool* destroyed,
+                                      bool* survived_sync_callback)
+      : destroyed_(raw_ref<bool>::from_ptr(destroyed)),
+        survived_sync_callback_(
+            raw_ref<bool>::from_ptr(survived_sync_callback)) {}
+  ~SynchronousCompletingNetworkFetcher() override { *destroyed_ = true; }
+
+  void PostRequest(
+      const GURL& url,
+      const std::string& post_data,
+      const std::string& content_type,
+      const base::flat_map<std::string, std::string>& post_additional_headers,
+      ResponseStartedCallback response_started_callback,
+      ProgressCallback progress_callback,
+      PostRequestCompleteCallback post_request_complete_callback) override {
+    NOTREACHED();
+  }
+
+  base::OnceClosure DownloadToFile(
+      const GURL& url,
+      const base::FilePath& file_path,
+      ResponseStartedCallback response_started_callback,
+      ProgressCallback progress_callback,
+      DownloadToFileCompleteCallback download_to_file_complete_callback)
+      override {
+    bool& destroyed = destroyed_.get();
+    bool& survived_sync_callback = survived_sync_callback_.get();
+    std::move(download_to_file_complete_callback)
+        .Run(net::ERR_FAILED, /*content_size=*/-1);
+    survived_sync_callback = !destroyed;
+    return base::BindOnce([] { ADD_FAILURE() << "stale cancel invoked"; });
+  }
+
+ private:
+  const raw_ref<bool> destroyed_;
+  const raw_ref<bool> survived_sync_callback_;
+};
+
+class SynchronousCompletingNetworkFetcherFactory
+    : public NetworkFetcherFactory {
+ public:
+  // `destroyed` and `survived_sync_callback` must be non-null and outlive this
+  // instance and any created fetchers.
+  SynchronousCompletingNetworkFetcherFactory(bool* destroyed,
+                                             bool* survived_sync_callback)
+      : destroyed_(raw_ref<bool>::from_ptr(destroyed)),
+        survived_sync_callback_(
+            raw_ref<bool>::from_ptr(survived_sync_callback)) {}
+
+  std::unique_ptr<NetworkFetcher> Create() const override {
+    return std::make_unique<SynchronousCompletingNetworkFetcher>(
+        &destroyed_.get(), &survived_sync_callback_.get());
+  }
+
+ private:
+  ~SynchronousCompletingNetworkFetcherFactory() override = default;
+
+  const raw_ref<bool> destroyed_;
+  const raw_ref<bool> survived_sync_callback_;
+};
+
 }  // namespace
 
 class UrlFetcherDownloaderTest : public testing::Test {
@@ -115,7 +198,7 @@ class UrlFetcherDownloaderTest : public testing::Test {
         base::MakeRefCounted<NetworkFetcherChromiumFactory>(
             shared_url_loader_factory_,
             base::BindRepeating([](const GURL& url) { return false; })),
-        "UrlFetcherDownloaderTest");
+        "app_id", "UrlFetcherDownloaderTest", std::nullopt);
   }
 
   // Returns a download callback that records the result and quits `run_loop`.
@@ -229,7 +312,7 @@ TEST_F(UrlFetcherDownloaderTest, CancelWithFetcherCompletingOnCancel) {
       /*successor=*/nullptr,
       base::MakeRefCounted<CompletingOnCancelNetworkFetcherFactory>(
           start_loop.QuitClosure()),
-      "UrlFetcherDownloaderTest");
+      "app_id", "UrlFetcherDownloaderTest", std::nullopt);
 
   base::RunLoop run_loop;
   CancelCallback cancel = downloader->StartDownloadFromUrl(
@@ -264,6 +347,73 @@ TEST_F(UrlFetcherDownloaderTest, CancelTwice) {
 
   EXPECT_EQ(1, num_complete_calls_);
   EXPECT_EQ(std::to_underlying(CrxDownloaderError::CANCELLED), result_.error);
+}
+
+// A factory that fails to create network fetchers fails the download once,
+// after trying every URL, without leaking the download directories.
+TEST_F(UrlFetcherDownloaderTest, NoNetworkFetcher) {
+  auto downloader = base::MakeRefCounted<UrlFetcherDownloader>(
+      /*successor=*/nullptr, base::MakeRefCounted<NullNetworkFetcherFactory>(),
+      "app_id", "UrlFetcherDownloaderTest", std::nullopt);
+
+  base::RunLoop run_loop;
+  downloader->StartDownload({GURL(kUrl), GURL(kOtherUrl)}, kHash,
+                            base::DoNothing(), RecordingCallback(run_loop));
+  run_loop.Run();
+  ExpectNoFurtherCompletion();
+
+  EXPECT_EQ(1, num_complete_calls_);
+  EXPECT_EQ(std::to_underlying(CrxDownloaderError::NO_NETWORK_FETCHER),
+            result_.error);
+  // The downloader doesn't treat this error as handled, so it tries each URL.
+  const std::vector<CrxDownloader::DownloadMetrics> metrics =
+      downloader->download_metrics();
+  ASSERT_EQ(2u, metrics.size());
+  EXPECT_EQ(GURL(kUrl), metrics[0].url);
+  EXPECT_EQ(GURL(kOtherUrl), metrics[1].url);
+  for (const CrxDownloader::DownloadMetrics& attempt : metrics) {
+    EXPECT_EQ(std::to_underlying(CrxDownloaderError::NO_NETWORK_FETCHER),
+              attempt.error);
+  }
+  // `download_dir_` holds the directory of the last attempt.
+  ASSERT_FALSE(downloader->download_dir_.empty());
+  EXPECT_FALSE(base::DirectoryExists(downloader->download_dir_));
+}
+
+// Synchronous fetcher completion defers fetcher destruction across stack
+// unwinding and does not arm the returned cancel closure.
+TEST_F(UrlFetcherDownloaderTest,
+       SynchronousFetcherCompletionDefersDeletionAndIgnoresCancel) {
+  bool destroyed = false;
+  bool destroyed_before_complete = false;
+  bool survived_sync_callback = false;
+  auto downloader = base::MakeRefCounted<UrlFetcherDownloader>(
+      /*successor=*/nullptr,
+      base::MakeRefCounted<SynchronousCompletingNetworkFetcherFactory>(
+          &destroyed, &survived_sync_callback),
+      "app_id", "UrlFetcherDownloaderTest", std::nullopt);
+
+  base::RunLoop run_loop;
+  CancelCallback cancel = downloader->StartDownloadFromUrl(
+      GURL(kUrl), kHash, base::DoNothing(),
+      base::BindLambdaForTesting([&](const CrxDownloader::Result& result) {
+        destroyed_before_complete = destroyed;
+        ++num_complete_calls_;
+        result_ = result;
+        run_loop.Quit();
+      }));
+  run_loop.Run();
+
+  EXPECT_TRUE(survived_sync_callback);
+  EXPECT_TRUE(destroyed_before_complete);
+  EXPECT_TRUE(destroyed);
+  EXPECT_FALSE(downloader->cancel_callback_);
+  EXPECT_EQ(1, num_complete_calls_);
+  EXPECT_EQ(net::ERR_FAILED, result_.error);
+
+  downloader->Cancel(CancelMode::kDeletePartialDownload);
+  std::move(cancel).Run(CancelMode::kDeletePartialDownload);
+  ExpectNoFurtherCompletion();
 }
 
 }  // namespace update_client

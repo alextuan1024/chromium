@@ -13,7 +13,6 @@ import android.util.AttributeSet;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityEvent;
 
 import androidx.annotation.Px;
@@ -34,6 +33,7 @@ import org.chromium.chrome.browser.omnibox.OmniboxMetrics;
 import org.chromium.chrome.browser.omnibox.R;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
 import org.chromium.chrome.browser.omnibox.suggestions.SelectionController.TraversalMode;
+import org.chromium.chrome.browser.omnibox.suggestions.omt_prefetch.SuggestionsOmtOverlayView;
 import org.chromium.components.omnibox.OmniboxFeatures;
 import org.chromium.ui.base.KeyNavigationUtil;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
@@ -99,8 +99,8 @@ public class OmniboxSuggestionsDropdown extends RecyclerView {
     }
 
     /**
-     * Interface that will receive notifications when the user navigates the Suggestions list
-     * using tab or arrow keys.
+     * Interface that will receive notifications when the user navigates the Suggestions list using
+     * tab or arrow keys.
      */
     public interface NavigationListener {
         /**
@@ -401,11 +401,6 @@ public class OmniboxSuggestionsDropdown extends RecyclerView {
         }
     }
 
-    /** Get the Android View implementing suggestion list. */
-    public ViewGroup getViewGroup() {
-        return this;
-    }
-
     /** Clean up resources and remove observers installed by this class. */
     public void destroy() {
         if (mOmtOverlayView != null) {
@@ -611,10 +606,13 @@ public class OmniboxSuggestionsDropdown extends RecyclerView {
         if (KeyNavigationUtil.isTabNavigation(event)) {
             boolean maybeProcessed = super.onKeyDown(keyCode, event);
             if (maybeProcessed) return true;
+            // Tab navigation traverses the broader LocationBar cycle rather than wrapping
+            // internally within the suggestions list. Return false at list boundaries so
+            // LocationBarMediator can advance focus to the next/previous LocationBar element.
             boolean ret =
                     event.isShiftPressed()
-                            ? mSelectionController.selectPreviousItem()
-                            : mSelectionController.selectNextItem();
+                            ? mSelectionController.selectPreviousItemWithoutWrapping()
+                            : mSelectionController.selectNextItemWithoutWrapping();
             handleSelectionChange();
             return ret;
         }
@@ -684,8 +682,7 @@ public class OmniboxSuggestionsDropdown extends RecyclerView {
     public void emitWindowContentChangedAnnouncement() {
         cancelWindowContentChangedAnnouncement();
 
-        @StringRes
-        int announcedStringRes = R.string.accessibility_omnibox_suggested_items;
+        @StringRes int announcedStringRes = R.string.accessibility_omnibox_suggested_items;
 
         // Note: can't use postDelayed until minSdk is 28.
         mHandler.postAtTime(
@@ -745,7 +742,7 @@ public class OmniboxSuggestionsDropdown extends RecyclerView {
     }
 
     /** Sets the active OMT overlay SurfaceView instance. */
-    void setOmtOverlayView(@Nullable SuggestionsOmtOverlayView view) {
+    public void setOmtOverlayView(@Nullable SuggestionsOmtOverlayView view) {
         mOmtOverlayView = view;
     }
 

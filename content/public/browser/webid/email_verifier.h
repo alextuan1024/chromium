@@ -5,6 +5,10 @@
 #ifndef CONTENT_PUBLIC_BROWSER_WEBID_EMAIL_VERIFIER_H_
 #define CONTENT_PUBLIC_BROWSER_WEBID_EMAIL_VERIFIER_H_
 
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "base/functional/callback.h"
 #include "base/supports_user_data.h"
 #include "base/time/time.h"
@@ -38,8 +42,10 @@ class EmailVerifier : public base::SupportsUserData::Data {
     // The JWKS URI to fetch public keys.
     GURL jwks_uri;
 
-    // The signing algorithms supported by the issuer.
-    std::vector<std::string> signing_alg_values_supported;
+    // The fully-specified signing algorithm (RFC 9864, e.g. "ML-DSA-44",
+    // "RS256", "ES256", "Ed25519") negotiated by `CheckIfVerifiable()` from
+    // the intersection of browser, issuer, and relying party support.
+    std::string signing_alg;
 
     // The issuer's logo, if any.
     gfx::Image brand_icon;
@@ -58,6 +64,9 @@ class EmailVerifier : public base::SupportsUserData::Data {
       blink::mojom::EmailVerificationRequestResult status,
       base::TimeDelta verify_duration)>;
 
+  // Destroying `this` cancels any in-flight `CheckIfVerifiable()` and
+  // `Verify()` requests; their callbacks are not invoked after `this` is
+  // destroyed.
   ~EmailVerifier() override = default;
 
   // Phase 1: Pre-Prompt Validation
@@ -66,22 +75,31 @@ class EmailVerifier : public base::SupportsUserData::Data {
   // .well-known fetches and the accounts list fetch) to confirm that:
   //   1) The email domain supports EVP.
   //   2) The user is actively logged into that issuer.
+  //   3) The browser, the issuer, and (if provided) the relying party share a
+  //      signing algorithm, which is returned in `Result::signing_alg`.
   //
   // Embedders MUST call this before showing a permission prompt to ensure
   // the browser only requests permission for flows it is confident it can
   // fulfill.
-  // `on_dns_resolved_callback` is invoked immediately after DNS TXT record
-  // lookup confirms the domain supports EVP, before well-known and account
-  // metadata fetches begin.
+  // `on_dns_resolved_callback` may be null; if non-null, it is invoked
+  // immediately after DNS TXT record lookup confirms the domain supports EVP,
+  // before well-known and account metadata fetches begin.
   // `is_verifiable_duration` measures the elapsed time from when
   // `CheckIfVerifiable()` was initiated until discovery completed or failed.
+  // `relying_party_accepted_algs` is the list of fully-specified signing
+  // algorithms (RFC 9864) accepted by the relying party, or `std::nullopt` if
+  // omitted (no RP-side algorithm restriction). Entries not supported by the
+  // browser are ignored, so an explicit empty list or a list containing only
+  // unsupported entries fails algorithm negotiation.
   using IsVerifiableCallback = base::OnceCallback<void(
       std::optional<Result> result,
       blink::mojom::EmailVerificationRequestResult status,
       base::TimeDelta is_verifiable_duration)>;
-  virtual void CheckIfVerifiable(const std::string& email,
-                                 base::OnceClosure on_dns_resolved_callback,
-                                 IsVerifiableCallback callback) = 0;
+  virtual void CheckIfVerifiable(
+      const std::string& email,
+      std::optional<std::vector<std::string>> relying_party_accepted_algs,
+      base::OnceClosure on_dns_resolved_callback,
+      IsVerifiableCallback callback) = 0;
 
   // Phase 2: Post-Prompt Execution
   // Generates and fetches the signed cryptographic verification token.
@@ -96,7 +114,7 @@ class EmailVerifier : public base::SupportsUserData::Data {
                       OnEmailVerifiedCallback callback) = 0;
 
   // Returns the EmailVerifier associated with the given RenderFrameHost, or
-  // creates one if none exists yet.
+  // creates one if none exists yet. Returns nullptr in Off-The-Record contexts.
   // The RenderFrameHost must outlive it.
   CONTENT_EXPORT static EmailVerifier* GetOrCreateForFrame(
       content::RenderFrameHost* render_frame_host);

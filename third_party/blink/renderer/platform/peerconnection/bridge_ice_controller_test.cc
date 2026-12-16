@@ -669,6 +669,48 @@ TEST_P(BridgeIceControllerProposalTest, StartPingingAfterSortAndSwitch) {
   env.FastForwardBy(base::Milliseconds(recheck_delay_ms));
 }
 
+TEST_F(BridgeIceControllerTest,
+       UpdatesStateAndStartsPingingWhenControlledBeforeNomination) {
+  NiceMock<MockIceAgent> agent;
+  auto will_move = std::make_unique<NiceMock<MockIceController>>();
+  ON_CALL(*will_move, HasPingableConnection).WillByDefault(Return(true));
+  BridgeIceController controller(env.GetMainThreadTaskRunner(), &agent,
+                                 std::move(will_move));
+
+  // Controlled side with no selected, and hence no nominated, connection.
+  ON_CALL(agent, GetIceRole).WillByDefault(Return(webrtc::ICEROLE_CONTROLLED));
+
+  // Pruning is not permitted yet, but the agent state is still updated and
+  // pinging starts.
+  EXPECT_CALL(agent, PruneConnections).Times(0);
+  EXPECT_CALL(agent, UpdateState);
+  EXPECT_CALL(agent, OnStartedPinging);
+
+  controller.OnImmediateSortAndSwitchRequest(
+      IceSwitchReason::NEW_CONNECTION_FROM_REMOTE_CANDIDATE);
+}
+
+TEST_F(BridgeIceControllerTest,
+       CoalescesSortRequestsMadeWhileUpdatingConnectionStates) {
+  NiceMock<MockIceAgent> agent;
+  auto will_move = std::make_unique<NiceMock<MockIceController>>();
+  MockIceController* wrapped = will_move.get();
+  BridgeIceController controller(env.GetMainThreadTaskRunner(), &agent,
+                                 std::move(will_move));
+
+  // Updating the connection states can change the state of a connection, which
+  // requests another sort.
+  EXPECT_CALL(agent, UpdateConnectionStates).WillOnce([&] {
+    controller.OnSortAndSwitchRequest(IceSwitchReason::CONNECT_STATE_CHANGE);
+  });
+
+  // The sort that updated the states satisfies that request.
+  EXPECT_CALL(*wrapped, SortAndSwitchConnection).Times(1);
+
+  controller.OnSortAndSwitchRequest(IceSwitchReason::DATA_RECEIVED);
+  env.FastForwardBy(kTick);
+}
+
 // Tests that verify correct handling of invalid proposals.
 class BridgeIceControllerInvalidProposalTest : public BridgeIceControllerTest {
  protected:

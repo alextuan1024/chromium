@@ -22,6 +22,24 @@ IOS_PACKAGE_PATTERN = r'^ios'
 BOXED_BOOL_PATTERN = r'@\((YES|NO)\)'
 USER_DEFAULTS_PATTERN = r'\[NSUserDefaults standardUserDefaults]'
 UMBRELLA_HEADER_PATTERN = r'#import\s+<([\w]+)\/(?!\1\.h)[^>]+>'
+# System include directories under `/usr/include/` that are not Apple
+# frameworks and do not provide a single umbrella header (e.g. `<objc/objc.h>`
+# does not include `<objc/runtime.h>`).
+_NON_FRAMEWORK_HEADER_DIRS = frozenset(
+    {
+        'CommonCrypto',
+        'arpa',
+        'libkern',
+        'mach',
+        'net',
+        'netinet',
+        'netinet6',
+        'objc',
+        'os',
+        'sys',
+        'xpc',
+    }
+)
 UNITTEST_FILE_PATTERN = r'_unittests?\.(mm|cc)$'
 CHROME_COORDINATOR_SUBCLASSING_IMPORT_PATTERN = (
     r'^\s*#\s*(import|include)\s+"ios/chrome/browser/shared/coordinator/'
@@ -622,6 +640,8 @@ def _CheckUmbrellaHeaderUsage(input_api, output_api):
             match = umbrella_regex.search(line)
             if match:
                 framework_name = match.group(1)
+                if framework_name in _NON_FRAMEWORK_HEADER_DIRS:
+                    continue
                 errors.append(
                     '%s:%s (Found: %s. Use <%s/%s.h> instead)'
                     % (
@@ -1106,6 +1126,26 @@ def _CheckEarlGreyHeaderDocstrings(input_api, output_api):
     return [output_api.PresubmitError(error_message, items=errors)]
 
 
+_TEST_EXPECTATIONS_FILES = ('ios/testing/test_expectations.txt',)
+
+
+def _CheckRemovedTestsInExpectations(input_api, output_api):
+    """Warns when deleted or renamed tests leave stale expectations behind."""
+    import sys
+
+    old_sys_path = sys.path[:]
+    try:
+        sys.path.append(
+            input_api.os_path.join(input_api.PresubmitLocalPath(), os.pardir)
+        )
+        from build.ios import presubmit_support
+    finally:
+        sys.path = old_sys_path
+    return presubmit_support.CheckRemovedTestsInExpectations(
+        input_api, output_api, _TEST_EXPECTATIONS_FILES
+    )
+
+
 def CheckChange(input_api, output_api):
     results = []
     results.extend(_CheckBugInToDo(input_api, output_api))
@@ -1135,6 +1175,7 @@ def CheckChange(input_api, output_api):
     results.extend(_CheckLargeImagesets(input_api, output_api))
     results.extend(_CheckSvgHasUpdatedPng(input_api, output_api))
     results.extend(_CheckEarlGreyHeaderDocstrings(input_api, output_api))
+    results.extend(_CheckRemovedTestsInExpectations(input_api, output_api))
     results.extend(input_api.canned_checks.RunRuff(input_api, output_api))
     results.extend(
         input_api.canned_checks.CheckPatchFormatted(

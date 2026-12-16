@@ -22,6 +22,7 @@
 #include "chrome/browser/ui/ash/keyboard/chrome_keyboard_controller_client.h"
 #include "chromeos/ash/services/ime/public/cpp/assistive_suggestions.h"
 #include "chromeos/ash/services/ime/public/mojom/connection_factory.mojom.h"
+#include "chromeos/ash/services/ime/public/mojom/ime_service.mojom.h"
 #include "chromeos/ash/services/ime/public/mojom/input_engine.mojom.h"
 #include "chromeos/ash/services/ime/public/mojom/input_method.mojom.h"
 #include "chromeos/ash/services/ime/public/mojom/input_method_host.mojom.h"
@@ -40,7 +41,12 @@ namespace input_method {
 
 class EditorMediator;
 
-bool CanRouteToNativeMojoEngine(std::string_view engine_id);
+// Returns whether `engine_id` should be handled without activating the CrOS 1P
+// VK+IME extension, i.e. handling should be via the CrOS 1P IME Service (which
+// may or may not fall back to system XKB) or directly by system XKB (skipping
+// both the VK+IME extension and the IME Service).
+bool ShouldHandleWithoutExtension(bool use_ime_service,
+                                  std::string_view engine_id);
 
 class NativeInputMethodEngineObserver : public InputMethodEngineObserver,
                                         public ime::mojom::InputMethodHost {
@@ -137,7 +143,9 @@ class NativeInputMethodEngineObserver : public InputMethodEngineObserver,
   void OnSuggestionsGathered(RequestSuggestionsCallback request_callback,
                              ime::mojom::SuggestionsResponsePtr response);
 
-  bool IsReadyForTesting();
+  // Queries the native IME asynchronously and invokes `callback` with whether
+  // it is ready for testing (or `false` if disconnected).
+  void IsReadyForTesting(TextInputMethod::IsReadyForTestingCallback callback);
 
   // Flush all relevant Mojo pipes.
   void FlushForTesting();
@@ -167,12 +175,11 @@ class NativeInputMethodEngineObserver : public InputMethodEngineObserver,
   void SendSurroundingTextToNativeMojoEngine(
       const SurroundingText& surrounding_text);
 
-  bool ShouldRouteToRuleBasedEngine(std::string_view engine_id) const;
-  bool ShouldRouteToNativeMojoEngine(std::string_view engine_id) const;
-
   void OnConnectionFactoryBound(bool bound);
 
   void ConnectToImeService(const std::string& engine_id);
+  void ResetEngineConnection();
+  void OnInputEngineManagerDisconnected();
 
   void HandleOnFocusAsyncForNativeMojoEngine(
       const std::string& engine_id,

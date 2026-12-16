@@ -67,9 +67,14 @@ std::vector<std::string> SelectionSuggestionTool::GetCapabilities() const {
   return capabilities;
 }
 
+bool SelectionSuggestionTool::IsAllowedForEndpoint(
+    ::selection::mojom::PromptEndpointId endpoint_id) const {
+  return endpoint_id == ::selection::mojom::PromptEndpointId::kGemini;
+}
+
 std::unique_ptr<::selection::Suggestion>
 SelectionSuggestionTool::CreateSuggestion(
-    const ::selection::AreaOfInterest& processed_area,
+    const ::selection::PageContextWithSelection& context,
     const optimization_guide::proto::SmartSelectionSuggestion&
         server_suggestion) {
   if (server_suggestion.label().empty()) {

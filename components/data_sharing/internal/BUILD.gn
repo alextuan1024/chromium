@@ -170,7 +170,7 @@ if (is_android) {
     visibility = [
       ":*",
       "//chrome/android:chrome_all_java",
-      "//chrome/android/javatests:chrome_test_java_org.chromium.chrome.browser.collaboration",
+      "//chrome/android/javatests:*",
       "//components:*",
       "//components/data_sharing/internal:native_test_helper_java",
     ]
@@ -190,7 +190,6 @@ if (is_android) {
       "//components/data_sharing/public:logger_java",
       "//components/data_sharing/public:public_java",
       "//components/data_sharing/public/protocol:proto_java",
-      "//net/android:net_java",
       "//third_party/android_deps:protobuf_lite_runtime_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/jni_zero:jni_zero_java",

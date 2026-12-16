@@ -9,14 +9,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "base/barrier_closure.h"
 #include "base/base64.h"
 #include "base/byte_size.h"
+#include "base/callback_list.h"
 #include "base/check_deref.h"
 #include "base/command_line.h"
 #include "base/containers/queue.h"
@@ -26,9 +31,12 @@
 #include "base/i18n/i18n_constants.h"
 #include "base/i18n/icu_string_conversions.h"
 #include "base/memory/raw_ptr.h"
+#include "base/no_destructor.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/process/process_handle.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/string_view_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
@@ -38,12 +46,14 @@
 #include "content/browser/background_sync/background_sync_manager.h"
 #include "content/browser/devtools/devtools_agent_host_impl.h"
 #include "content/browser/devtools/devtools_io_context.h"
+#include "content/browser/devtools/devtools_response_store.h"
 #include "content/browser/devtools/devtools_stream_file.h"
 #include "content/browser/devtools/devtools_stream_pipe.h"
 #include "content/browser/devtools/protocol/debugger.h"
 #include "content/browser/devtools/protocol/devtools_network_resource_loader.h"
 #include "content/browser/devtools/protocol/handler_helpers.h"
 #include "content/browser/devtools/protocol/network.h"
+#include "content/browser/devtools/protocol/network_event_builders.h"
 #include "content/browser/devtools/protocol/page.h"
 #include "content/browser/devtools/protocol/protocol.h"
 #include "content/browser/devtools/protocol/security.h"
@@ -51,6 +61,7 @@
 #include "content/browser/devtools/service_worker_devtools_agent_host.h"
 #include "content/browser/devtools/service_worker_devtools_manager.h"
 #include "content/browser/loader/url_loader_factory_utils.h"
+#include "content/browser/network_service_instance_impl.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
 #include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/render_frame_host_csp_context.h"
@@ -74,6 +85,7 @@
 #include "content/public/browser/site_instance.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/child_process_id_util.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_features.h"
 #include "ipc/constants.mojom.h"
@@ -82,8 +94,6 @@
 #include "net/base/ip_endpoint.h"
 #include "net/base/net_errors.h"
 #include "net/base/upload_bytes_element_reader.h"
-#include "net/cert/ct_policy_status.h"
-#include "net/cert/ct_sct_to_string.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "net/cookies/canonical_cookie.h"
@@ -92,18 +102,18 @@
 #include "net/cookies/cookie_setting_override.h"
 #include "net/cookies/cookie_util.h"
 #include "net/device_bound_sessions/session.h"
+#include "net/device_bound_sessions/session_error.h"
 #include "net/filter/source_stream_type.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_status_code.h"
 #include "net/http/http_util.h"
-#include "net/ssl/ssl_cipher_suite_names.h"
-#include "net/ssl/ssl_connection_status_flags.h"
+#include "net/http/http_version.h"
 #include "net/url_request/referrer_policy.h"
 #include "services/network/public/cpp/constants.h"
+#include "services/network/public/cpp/cors/cors_error_status.h"
 #include "services/network/public/cpp/data_element.h"
 #include "services/network/public/cpp/devtools_observer_util.h"
 #include "services/network/public/cpp/features.h"
-#include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/mojom/client_security_state.mojom-shared.h"
@@ -116,10 +126,8 @@
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
-#include "third_party/blink/public/common/loader/referrer_utils.h"
+#include "third_party/blink/public/mojom/devtools/devtools_network_event.mojom.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
-#include "third_party/blink/public/platform/resource_request_blocked_reason.h"
-#include "third_party/boringssl/src/include/openssl/ssl.h"
 #include "third_party/re2/src/re2/re2.h"
 #include "url/third_party/mozilla/url_parse.h"
 
@@ -228,24 +236,6 @@ void DispatchSearchResults(
   }
   callback->sendSuccess(std::move(protocol_matches));
 }
-Network::CertificateTransparencyCompliance SerializeCTPolicyCompliance(
-    net::ct::CTPolicyCompliance ct_compliance) {
-  switch (ct_compliance) {
-    case net::ct::CTPolicyCompliance::CT_POLICY_COMPLIES_VIA_SCTS:
-      return Network::CertificateTransparencyComplianceEnum::Compliant;
-    case net::ct::CTPolicyCompliance::CT_POLICY_NOT_ENOUGH_SCTS:
-    case net::ct::CTPolicyCompliance::CT_POLICY_NOT_DIVERSE_SCTS:
-      return Network::CertificateTransparencyComplianceEnum::NotCompliant;
-    case net::ct::CTPolicyCompliance::CT_POLICY_BUILD_NOT_TIMELY:
-    case net::ct::CTPolicyCompliance::
-        CT_POLICY_COMPLIANCE_DETAILS_NOT_AVAILABLE:
-      return Network::CertificateTransparencyComplianceEnum::Unknown;
-    case net::ct::CTPolicyCompliance::CT_POLICY_COUNT:
-      NOTREACHED();
-  }
-  NOTREACHED();
-}
-
 namespace {
 Network::CookiePriority BuildCookiePriority(net::CookiePriority priority) {
   switch (priority) {
@@ -694,74 +684,6 @@ std::vector<GURL> ComputeCookieURLs(
   return urls;
 }
 
-String resourcePriority(net::RequestPriority priority) {
-  switch (priority) {
-    case net::MINIMUM_PRIORITY:
-    case net::IDLE:
-      return Network::ResourcePriorityEnum::VeryLow;
-    case net::LOWEST:
-      return Network::ResourcePriorityEnum::Low;
-    case net::LOW:
-      return Network::ResourcePriorityEnum::Medium;
-    case net::MEDIUM:
-      return Network::ResourcePriorityEnum::High;
-    case net::HIGHEST:
-      return Network::ResourcePriorityEnum::VeryHigh;
-  }
-  NOTREACHED();
-}
-
-String referrerPolicy(network::mojom::ReferrerPolicy referrer_policy) {
-  switch (referrer_policy) {
-    case network::mojom::ReferrerPolicy::kAlways:
-      return Network::Request::ReferrerPolicyEnum::UnsafeUrl;
-    case network::mojom::ReferrerPolicy::kDefault:
-      return referrerPolicy(blink::ReferrerUtils::NetToMojoReferrerPolicy(
-          blink::ReferrerUtils::GetDefaultNetReferrerPolicy()));
-    case network::mojom::ReferrerPolicy::kNoReferrerWhenDowngrade:
-      return Network::Request::ReferrerPolicyEnum::NoReferrerWhenDowngrade;
-    case network::mojom::ReferrerPolicy::kNever:
-      return Network::Request::ReferrerPolicyEnum::NoReferrer;
-    case network::mojom::ReferrerPolicy::kOrigin:
-      return Network::Request::ReferrerPolicyEnum::Origin;
-    case network::mojom::ReferrerPolicy::kOriginWhenCrossOrigin:
-      return Network::Request::ReferrerPolicyEnum::OriginWhenCrossOrigin;
-    case network::mojom::ReferrerPolicy::kSameOrigin:
-      return Network::Request::ReferrerPolicyEnum::SameOrigin;
-    case network::mojom::ReferrerPolicy::kStrictOrigin:
-      return Network::Request::ReferrerPolicyEnum::StrictOrigin;
-    case network::mojom::ReferrerPolicy::kStrictOriginWhenCrossOrigin:
-      return Network::Request::ReferrerPolicyEnum::StrictOriginWhenCrossOrigin;
-  }
-  NOTREACHED();
-}
-
-String referrerPolicy(net::ReferrerPolicy referrer_policy) {
-  return referrerPolicy(
-      blink::ReferrerUtils::NetToMojoReferrerPolicy(referrer_policy));
-}
-
-String securityState(const GURL& url, const net::CertStatus& cert_status) {
-  if (!url.SchemeIsCryptographic()) {
-    // Some origins are considered secure even though they're not cryptographic,
-    // so treat them as secure in the UI.
-    if (network::IsUrlPotentiallyTrustworthy(url)) {
-      return Security::SecurityStateEnum::Secure;
-    }
-    return Security::SecurityStateEnum::Insecure;
-  }
-  if (net::IsCertStatusError(cert_status)) {
-    return Security::SecurityStateEnum::Insecure;
-  }
-  return Security::SecurityStateEnum::Secure;
-}
-
-double timeDelta(base::TimeTicks time,
-                 base::TimeTicks start,
-                 double invalid_value = -1) {
-  return time.is_null() ? invalid_value : (time - start).InMillisecondsF();
-}
-
 std::unique_ptr<Network::ResourceTiming> GetTiming(
     const net::LoadTimingInfo& load_timing) {
   if (load_timing.receive_headers_end.is_null()) {
@@ -858,28 +780,37 @@ std::unique_ptr<base::DictValue> GetRawHeaders(
   return headers_dict;
 }
 
+// `http_version` is the HTTP version of the response headers. It is 0.0 when
+// the response has no headers.
 String GetProtocol(const GURL& url,
-                   const network::mojom::URLResponseHeadDevToolsInfo& info) {
-  std::string protocol = info.alpn_negotiated_protocol;
+                   const std::string& alpn_negotiated_protocol,
+                   bool was_fetched_via_spdy,
+                   net::HttpVersion http_version) {
+  std::string protocol = alpn_negotiated_protocol;
   if (protocol.empty() || protocol == "unknown") {
-    if (info.was_fetched_via_spdy) {
+    if (was_fetched_via_spdy) {
       protocol = "h2";
     } else if (url.SchemeIsHTTPOrHTTPS()) {
       protocol = "http";
-      if (info.headers) {
-        if (info.headers->GetHttpVersion() == net::HttpVersion(0, 9)) {
-          protocol = "http/0.9";
-        } else if (info.headers->GetHttpVersion() == net::HttpVersion(1, 0)) {
-          protocol = "http/1.0";
-        } else if (info.headers->GetHttpVersion() == net::HttpVersion(1, 1)) {
-          protocol = "http/1.1";
-        }
+      if (http_version == net::HttpVersion(0, 9)) {
+        protocol = "http/0.9";
+      } else if (http_version == net::HttpVersion(1, 0)) {
+        protocol = "http/1.0";
+      } else if (http_version == net::HttpVersion(1, 1)) {
+        protocol = "http/1.1";
       }
     } else {
       protocol = url.GetScheme();
     }
   }
   return protocol;
+}
+
+String GetProtocol(const GURL& url,
+                   const network::mojom::URLResponseHeadDevToolsInfo& info) {
+  return GetProtocol(
+      url, info.alpn_negotiated_protocol, info.was_fetched_via_spdy,
+      info.headers ? info.headers->GetHttpVersion() : net::HttpVersion());
 }
 
 bool GetPostData(
@@ -1333,6 +1264,161 @@ class BackgroundSyncRestorer {
       blink::mojom::kInvalidServiceWorkerRegistrationId;
 };
 
+namespace {
+
+// Owns the single DevToolsResponseRecordSink pipe from the network service
+// into the browser process. Keeps one DevToolsResponseStore for each
+// renderer process that has an enabled NetworkHandler, and counts these
+// handlers for each process.
+class DevToolsResponseRecordRegistry
+    : public network::mojom::DevToolsResponseRecordSink {
+ public:
+  static DevToolsResponseRecordRegistry& GetInstance() {
+    static base::NoDestructor<DevToolsResponseRecordRegistry> instance;
+    return *instance;
+  }
+
+  DevToolsResponseRecordRegistry(const DevToolsResponseRecordRegistry&) =
+      delete;
+  DevToolsResponseRecordRegistry& operator=(
+      const DevToolsResponseRecordRegistry&) = delete;
+
+  // Starts the records of `process_id` when this is the first enabled handler
+  // of the process.
+  void Acquire(ChildProcessId process_id) {
+    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    DCHECK(process_id);
+    EnsureConnected();
+    if (++enabled_handler_counts_[process_id] == 1) {
+      stores_.try_emplace(process_id);
+      SendEnabled(process_id, true);
+    }
+  }
+
+  // Stops the records of `process_id` and drops its store when this was the
+  // last enabled handler of the process.
+  void Release(ChildProcessId process_id) {
+    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    auto it = enabled_handler_counts_.find(process_id);
+    CHECK(it != enabled_handler_counts_.end());
+    if (--it->second == 0) {
+      enabled_handler_counts_.erase(it);
+      stores_.erase(process_id);
+      if (sink_receiver_.is_bound()) {
+        SendEnabled(process_id, false);
+      }
+      if (enabled_handler_counts_.empty()) {
+        sink_receiver_.reset();
+        network_service_gone_subscription_ = {};
+      }
+    }
+  }
+
+  DevToolsResponseStore* GetStore(ChildProcessId process_id) {
+    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    if (!process_id) {
+      return nullptr;
+    }
+    auto it = stores_.find(process_id);
+    return it == stores_.end() ? nullptr : &it->second;
+  }
+
+  // network::mojom::DevToolsResponseRecordSink:
+  void OnResponseRecord(
+      network::RendererProcessId process_id,
+      const std::string& devtools_request_id,
+      const GURL& url,
+      network::mojom::DevToolsResponseRecordPtr record) override {
+    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    const ChildProcessId child_pid = ToChildProcessId(process_id);
+    auto store_it = stores_.find(child_pid);
+    if (store_it == stores_.end()) {
+      return;
+    }
+    DevToolsResponseStore::Record trusted_record;
+    trusted_record.cert_status =
+        record->ssl_info ? record->ssl_info->cert_status : 0;
+    trusted_record.ssl_info = record->ssl_info;
+    trusted_record.remote_endpoint = record->remote_endpoint;
+    trusted_record.protocol =
+        GetProtocol(url, record->alpn_negotiated_protocol,
+                    record->was_fetched_via_spdy, record->http_version);
+    trusted_record.connection_reused = record->connection_reused;
+    trusted_record.connection_id = record->connection_id;
+    trusted_record.alternate_protocol_usage = record->alternate_protocol_usage;
+    store_it->second.Add(devtools_request_id, url, std::move(trusted_record));
+  }
+
+  void OnNetworkServiceProcessGoneForTesting() {
+    OnNetworkServiceProcessGone(/*crashed=*/true);
+  }
+
+ private:
+  friend class base::NoDestructor<DevToolsResponseRecordRegistry>;
+
+  DevToolsResponseRecordRegistry() = default;
+  ~DevToolsResponseRecordRegistry() override = default;
+
+  void EnsureConnected() {
+    if (!network_service_gone_subscription_) {
+      network_service_gone_subscription_ =
+          RegisterNetworkServiceProcessGoneHandler(base::BindRepeating(
+              &DevToolsResponseRecordRegistry::OnNetworkServiceProcessGone,
+              base::Unretained(this)));
+    }
+    if (!sink_receiver_.is_bound()) {
+      GetNetworkService()->SetDevToolsResponseRecordSink(
+          sink_receiver_.BindNewPipeAndPassRemote());
+      sink_receiver_.set_disconnect_handler(
+          base::BindOnce(&DevToolsResponseRecordRegistry::OnSinkDisconnected,
+                         base::Unretained(this)));
+    }
+  }
+
+  void SendEnabled(ChildProcessId process_id, bool enabled) {
+    GetNetworkService()->SetDevToolsResponseRecordsEnabled(
+        ToRendererProcessId(process_id), enabled);
+  }
+
+  void OnSinkDisconnected() {
+    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    sink_receiver_.reset();
+  }
+
+  void OnNetworkServiceProcessGone(bool crashed) {
+    sink_receiver_.reset();
+    if (enabled_handler_counts_.empty()) {
+      return;
+    }
+    // A new network service does not have the sink or the enabled processes.
+    // Re-bind and re-send them in a new task, because the handlers of this
+    // event have no order.
+    GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE,
+        base::BindOnce(&DevToolsResponseRecordRegistry::ReconnectAndSendAll,
+                       base::Unretained(this)));
+  }
+
+  void ReconnectAndSendAll() {
+    if (enabled_handler_counts_.empty()) {
+      return;
+    }
+    EnsureConnected();
+    for (const auto& [process_id, count] : enabled_handler_counts_) {
+      SendEnabled(process_id, true);
+    }
+  }
+
+  // The number of enabled handlers for each renderer process.
+  std::map<ChildProcessId, int> enabled_handler_counts_;
+  std::map<ChildProcessId, DevToolsResponseStore> stores_;
+  mojo::Receiver<network::mojom::DevToolsResponseRecordSink> sink_receiver_{
+      this};
+  base::CallbackListSubscription network_service_gone_subscription_;
+};
+
+}  // namespace
+
 NetworkHandler::NetworkHandler(
     const std::string& host_id,
     const base::UnguessableToken& devtools_token,
@@ -1360,7 +1446,9 @@ NetworkHandler::NetworkHandler(
       cleanup_after_modifications_callback_(
           std::move(cleanup_after_modifications_callback)),
       root_session_(*session->GetRootSession()),
-      throttling_client_id_(base::UnguessableToken::Create()) {
+      throttling_client_id_(base::UnguessableToken::Create()),
+      events_in_browser_(base::FeatureList::IsEnabled(
+          network::features::kDevToolsNetworkEventsInBrowser)) {
   DCHECK(io_context_);
   static bool have_configured_service_worker_context = false;
   if (have_configured_service_worker_context) {
@@ -1370,6 +1458,10 @@ NetworkHandler::NetworkHandler(
 }
 
 NetworkHandler::~NetworkHandler() {
+  if (response_record_gate_process_id_) {
+    DevToolsResponseRecordRegistry::GetInstance().Release(
+        response_record_gate_process_id_);
+  }
   if (did_modifications_ && cleanup_after_modifications_callback_) {
     std::move(cleanup_after_modifications_callback_).Run();
   }
@@ -1489,12 +1581,55 @@ void NetworkHandler::SetRenderer(int render_process_host_id,
     storage_partition_ = nullptr;
     browser_context_ = nullptr;
   }
+  renderer_process_id_ =
+      process_host ? process_host->GetID() : ChildProcessId();
+  UpdateResponseRecordGate();
   MaybeEnableDurableMessages(base::DoNothing());
   host_ = frame_host;
   if (background_sync_restorer_) {
     background_sync_restorer_->SetStoragePartition(storage_partition_);
   }
   UpdateSocketLayerNetworkConditions(/*conditions_changed=*/false);
+}
+
+void NetworkHandler::UpdateResponseRecordGate() {
+  ChildProcessId wanted_process_id;
+  if (enabled_ && events_in_browser_) {
+    wanted_process_id = renderer_process_id_;
+  }
+  if (wanted_process_id == response_record_gate_process_id_) {
+    return;
+  }
+  // Acquire the new process before the release of the old process. The IPCs
+  // to the network service (SetDevToolsResponseRecordSink and
+  // SetDevToolsResponseRecordsEnabled) are sent asynchronously without
+  // blocking Enable(). A fetch that starts immediately after Network.enable
+  // can race ahead of them and emit without network-service metadata, the
+  // same accepted degradation as the response-vs-record race.
+  if (wanted_process_id) {
+    DevToolsResponseRecordRegistry::GetInstance().Acquire(wanted_process_id);
+  }
+  if (response_record_gate_process_id_) {
+    DevToolsResponseRecordRegistry::GetInstance().Release(
+        response_record_gate_process_id_);
+  }
+  response_record_gate_process_id_ = wanted_process_id;
+}
+
+// static
+void NetworkHandler::OnResponseRecordForTesting(
+    ChildProcessId process_id,
+    const std::string& request_id,
+    const GURL& url,
+    network::mojom::DevToolsResponseRecordPtr record) {
+  DevToolsResponseRecordRegistry::GetInstance().OnResponseRecord(
+      ToRendererProcessId(process_id), request_id, url, std::move(record));
+}
+
+// static
+void NetworkHandler::OnNetworkServiceProcessGoneForTesting() {
+  DevToolsResponseRecordRegistry::GetInstance()
+      .OnNetworkServiceProcessGoneForTesting();
 }
 
 void NetworkHandler::SetStoragePartition(StoragePartition* storage_partition) {
@@ -1518,6 +1653,7 @@ Response NetworkHandler::Enable(
   }
   enable_durable_messages_ = enable_durable_messages.value_or(false);
   enabled_ = true;
+  UpdateResponseRecordGate();
   if (enable_durable_messages_) {
     // MaybeEnableDurableMessages will asynchronously enable durable messages
     // collection if possible, if used with enable(). This will be deprecated,
@@ -1535,8 +1671,9 @@ Response NetworkHandler::Enable(
 
 DispatchResponse NetworkHandler::Disable() {
   enabled_ = false;
+  UpdateResponseRecordGate();
   if (network_conditions_configured_) {
-    SetNetworkConditions({}, /*offline=*/false);
+    SetNetworkConditions({}, /*offline=*/false, /*block_p2p=*/false);
   }
   ClearSocketLayerNetworkConditions();
   extra_headers_.clear();
@@ -2075,10 +2212,6 @@ String BuildProtocolDeviceBoundSessionFetchResult(
       return protocol::Network::DeviceBoundSessionFetchResultEnum::
           CrossOriginRegistrationSiteNotIncluded;
     case net::device_bound_sessions::SessionError::ErrorType::
-        kInvalidPreProvisionedKeyInitiatorMissing:
-      return protocol::Network::DeviceBoundSessionFetchResultEnum::
-          InvalidPreProvisionedKeyInitiatorMissing;
-    case net::device_bound_sessions::SessionError::ErrorType::
         kPreProvisionedKeyAccessNotGranted:
       return protocol::Network::DeviceBoundSessionFetchResultEnum::
           PreProvisionedKeyAccessNotGranted;
@@ -2102,6 +2235,18 @@ String BuildProtocolDeviceBoundSessionFetchResult(
         kCrossSiteRefreshSessionConfig:
       return protocol::Network::DeviceBoundSessionFetchResultEnum::
           CrossSiteRefreshSessionConfig;
+    case net::device_bound_sessions::SessionError::ErrorType::
+        kPreProvisionedKeyInUse:
+      return protocol::Network::DeviceBoundSessionFetchResultEnum::
+          PreProvisionedKeyInUse;
+    case net::device_bound_sessions::SessionError::ErrorType::
+        kPreProvisionedKeyDeletedDuringRegistration:
+      return protocol::Network::DeviceBoundSessionFetchResultEnum::
+          PreProvisionedKeyDeletedDuringRegistration;
+    case net::device_bound_sessions::SessionError::ErrorType::
+        kCrossSiteRegistrationSessionConfig:
+      return protocol::Network::DeviceBoundSessionFetchResultEnum::
+          CrossSiteRegistrationSessionConfig;
   }
 }
 // LINT.ThenChange(//third_party/blink/public/devtools_protocol/domains/Network.pdl:DeviceBoundSessionFetchResult)
@@ -2628,11 +2773,10 @@ void NetworkHandler::SetCookies(
     callback->sendFailure(Response::InternalError());
     return;
   }
-  CHECK(host_);
-
+  // Worker targets have a storage partition, but no frame.
   NetworkHandler::SetCookies(
       storage_partition_.get(), std::move(cookies), CHECK_DEREF(client_.get()),
-      host_->web_ui(),
+      host_ && host_->web_ui(),
       base::BindOnce(
           [](std::unique_ptr<SetCookiesCallback> callback, bool success) {
             if (success) {
@@ -2728,6 +2872,16 @@ Response NetworkHandler::EmulateNetworkConditions(
     std::optional<double> packet_loss,
     std::optional<int> packet_queue_length,
     std::optional<bool> packet_reordering) {
+  // The renderer doesn't support this command for dedicated workers, as it
+  // overrides the network state of the whole process. Reject it before it
+  // applies the conditions to the requests of the worker, so that it has no
+  // effect when it fails. Network.emulateNetworkConditionsByRule is the
+  // command that dedicated workers support.
+  if (scoped_refptr<DevToolsAgentHostImpl> host =
+          DevToolsAgentHostImpl::GetForId(host_id_);
+      host && host->GetType() == DevToolsAgentHost::kTypeDedicatedWorker) {
+    return Response::ServerError("Not supported");
+  }
   std::vector<network::mojom::MatchedNetworkConditionsPtr> network_conditions;
   bool throttling_enabled = offline || latency > 0 || download_throughput > 0 ||
                             upload_throughput > 0;
@@ -2758,7 +2912,8 @@ Response NetworkHandler::EmulateNetworkConditions(
     network_conditions.back()->conditions->packet_reordering =
         packet_reordering.value_or(false);
   }
-  SetNetworkConditions(std::move(network_conditions), offline);
+  SetNetworkConditions(std::move(network_conditions), offline,
+                       /*block_p2p=*/offline);
   return Response::FallThrough();
 }
 
@@ -2767,6 +2922,7 @@ Response NetworkHandler::EmulateNetworkConditionsByRule(
     std::optional<bool> emulate_offline_service_worker,
     std::unique_ptr<protocol::Array<protocol::Network::NetworkConditions>>
         matched_network_conditions,
+    std::optional<bool> block_p2p,
     std::unique_ptr<protocol::Array<String>>* rule_ids_result) {
   const bool socket_layer = IsSocketLayerNetworkThrottlingEnabled();
   if (socket_layer) {
@@ -2829,7 +2985,8 @@ Response NetworkHandler::EmulateNetworkConditionsByRule(
   *rule_ids_result = std::move(rule_ids);
   SetNetworkConditions(
       std::move(matched_conditions),
-      emulate_offline_service_worker.value_or(offline.value_or(false)));
+      emulate_offline_service_worker.value_or(offline.value_or(false)),
+      block_p2p.value_or(offline.value_or(false)));
   return Response::Success();
 }
 
@@ -2839,102 +2996,6 @@ Response NetworkHandler::SetBypassServiceWorker(bool bypass) {
 }
 
 namespace {
-
-std::unique_ptr<protocol::Network::SecurityDetails> BuildSecurityDetails(
-    const net::SSLInfo& ssl_info) {
-  // This function should be kept in sync with the corresponding function in
-  // inspector_network_agent.cc in //third_party/blink.
-  if (!ssl_info.cert) {
-    return nullptr;
-  }
-  auto signed_certificate_timestamp_list =
-      std::make_unique<protocol::Array<Network::SignedCertificateTimestamp>>();
-  for (auto const& sct : ssl_info.signed_certificate_timestamps) {
-    std::unique_ptr<protocol::Network::SignedCertificateTimestamp>
-        signed_certificate_timestamp =
-            Network::SignedCertificateTimestamp::Create()
-                .SetStatus(net::ct::StatusToString(sct.status))
-                .SetOrigin(net::ct::OriginToString(sct.sct->origin))
-                .SetLogDescription(sct.sct->log_description)
-                .SetLogId(base::HexEncode(sct.sct->log_id))
-                .SetTimestamp((sct.sct->timestamp - base::Time::UnixEpoch())
-                                  .InMillisecondsF())
-                .SetHashAlgorithm(net::ct::HashAlgorithmToString(
-                    sct.sct->signature.hash_algorithm))
-                .SetSignatureAlgorithm(net::ct::SignatureAlgorithmToString(
-                    sct.sct->signature.signature_algorithm))
-                .SetSignatureData(
-                    base::HexEncode(sct.sct->signature.signature_data))
-                .Build();
-    signed_certificate_timestamp_list->emplace_back(
-        std::move(signed_certificate_timestamp));
-  }
-  std::vector<std::string> san_dns;
-  std::vector<std::string> san_ip;
-  ssl_info.cert->GetSubjectAltName(&san_dns, &san_ip);
-  auto san_list = std::make_unique<protocol::Array<String>>(std::move(san_dns));
-  for (const std::string& san : san_ip) {
-    san_list->emplace_back(net::IPAddress(base::as_byte_span(san)).ToString());
-  }
-
-  const char* protocol = "";
-  const char* key_exchange = "";
-  const char* cipher = "";
-  const char* mac = nullptr;
-
-  int ssl_version =
-      net::SSLConnectionStatusToVersion(ssl_info.connection_status);
-
-  if (ssl_info.connection_status) {
-    net::SSLVersionToString(&protocol, ssl_version);
-
-    bool is_aead;
-    bool is_tls13;
-    uint16_t cipher_suite =
-        net::SSLConnectionStatusToCipherSuite(ssl_info.connection_status);
-    net::SSLCipherSuiteToStrings(&key_exchange, &cipher, &mac, &is_aead,
-                                 &is_tls13, cipher_suite);
-    if (key_exchange == nullptr) {
-      DCHECK(is_tls13);
-      key_exchange = "";
-    }
-  }
-
-  std::unique_ptr<protocol::Network::SecurityDetails> security_details =
-      protocol::Network::SecurityDetails::Create()
-          .SetProtocol(protocol)
-          .SetKeyExchange(key_exchange)
-          .SetCipher(cipher)
-          .SetSubjectName(ssl_info.cert->subject().common_name)
-          .SetSanList(std::move(san_list))
-          .SetIssuer(ssl_info.cert->issuer().common_name)
-          .SetValidFrom(ssl_info.cert->valid_start().InSecondsFSinceUnixEpoch())
-          .SetValidTo(ssl_info.cert->valid_expiry().InSecondsFSinceUnixEpoch())
-          .SetCertificateId(0)  // Keep this in protocol for compatibility.
-          .SetSignedCertificateTimestampList(
-              std::move(signed_certificate_timestamp_list))
-          .SetCertificateTransparencyCompliance(
-              SerializeCTPolicyCompliance(ssl_info.ct_policy_compliance))
-          .SetEncryptedClientHello(ssl_info.encrypted_client_hello)
-          .Build();
-
-  if (ssl_info.key_exchange_group != 0) {
-    const char* key_exchange_group =
-        SSL_get_curve_name(ssl_info.key_exchange_group);
-    if (key_exchange_group) {
-      security_details->SetKeyExchangeGroup(key_exchange_group);
-    }
-  }
-  if (mac) {
-    security_details->SetMac(mac);
-  }
-  if (ssl_info.peer_signature_algorithm != 0) {
-    security_details->SetServerSignatureAlgorithm(
-        ssl_info.peer_signature_algorithm);
-  }
-
-  return security_details;
-}
 
 std::unique_ptr<base::DictValue> BuildResponseHeaders(
     const net::HttpResponseHeaders* headers) {
@@ -2978,71 +3039,6 @@ std::unique_ptr<base::DictValue> BuildRequestHeaders(
   return headers_dict;
 }
 
-String BuildServiceWorkerResponseSource(
-    const network::mojom::URLResponseHeadDevToolsInfo& info) {
-  switch (info.service_worker_response_source) {
-    case network::mojom::FetchResponseSource::kCacheStorage:
-      return protocol::Network::ServiceWorkerResponseSourceEnum::CacheStorage;
-    case network::mojom::FetchResponseSource::kHttpCache:
-      return protocol::Network::ServiceWorkerResponseSourceEnum::HttpCache;
-    case network::mojom::FetchResponseSource::kNetwork:
-      return protocol::Network::ServiceWorkerResponseSourceEnum::Network;
-    case network::mojom::FetchResponseSource::kUnspecified:
-      return protocol::Network::ServiceWorkerResponseSourceEnum::FallbackCode;
-  }
-}
-
-String BuildServiceWorkerRouterSourceType(
-    const network::mojom::ServiceWorkerRouterSourceType& type) {
-  switch (type) {
-    case network::mojom::ServiceWorkerRouterSourceType::kNetwork:
-      return protocol::Network::ServiceWorkerRouterSourceEnum::Network;
-    case network::mojom::ServiceWorkerRouterSourceType::
-        kRaceNetworkAndFetchEvent:
-      return protocol::Network::ServiceWorkerRouterSourceEnum::
-          RaceNetworkAndFetchHandler;
-    case network::mojom::ServiceWorkerRouterSourceType::kFetchEvent:
-      return protocol::Network::ServiceWorkerRouterSourceEnum::FetchEvent;
-    case network::mojom::ServiceWorkerRouterSourceType::kCache:
-      return protocol::Network::ServiceWorkerRouterSourceEnum::Cache;
-    case network::mojom::ServiceWorkerRouterSourceType::kRaceNetworkAndCache:
-      return protocol::Network::ServiceWorkerRouterSourceEnum::
-          RaceNetworkAndCache;
-  }
-}
-
-String AlternateProtocolUsageToString(
-    net::AlternateProtocolUsage alternate_protocol_usage) {
-  switch (alternate_protocol_usage) {
-    case net::AlternateProtocolUsage::ALTERNATE_PROTOCOL_USAGE_NO_RACE:
-      return protocol::Network::AlternateProtocolUsageEnum::
-          AlternativeJobWonWithoutRace;
-    case net::AlternateProtocolUsage::ALTERNATE_PROTOCOL_USAGE_WON_RACE:
-      return protocol::Network::AlternateProtocolUsageEnum::
-          AlternativeJobWonRace;
-    case net::AlternateProtocolUsage::
-        ALTERNATE_PROTOCOL_USAGE_MAIN_JOB_WON_RACE:
-      return protocol::Network::AlternateProtocolUsageEnum::MainJobWonRace;
-    case net::AlternateProtocolUsage::ALTERNATE_PROTOCOL_USAGE_MAPPING_MISSING:
-      return protocol::Network::AlternateProtocolUsageEnum::MappingMissing;
-    case net::AlternateProtocolUsage::ALTERNATE_PROTOCOL_USAGE_BROKEN:
-      return protocol::Network::AlternateProtocolUsageEnum::Broken;
-    case net::AlternateProtocolUsage::
-        ALTERNATE_PROTOCOL_USAGE_DNS_ALPN_H3_JOB_WON_WITHOUT_RACE:
-      return protocol::Network::AlternateProtocolUsageEnum::
-          DnsAlpnH3JobWonWithoutRace;
-    case net::AlternateProtocolUsage::
-        ALTERNATE_PROTOCOL_USAGE_DNS_ALPN_H3_JOB_WON_RACE:
-      return protocol::Network::AlternateProtocolUsageEnum::DnsAlpnH3JobWonRace;
-    case net::AlternateProtocolUsage::
-        ALTERNATE_PROTOCOL_USAGE_UNSPECIFIED_REASON:
-      return protocol::Network::AlternateProtocolUsageEnum::UnspecifiedReason;
-    case net::AlternateProtocolUsage::ALTERNATE_PROTOCOL_USAGE_MAX:
-      return protocol::Network::AlternateProtocolUsageEnum::UnspecifiedReason;
-  }
-  return protocol::Network::AlternateProtocolUsageEnum::UnspecifiedReason;
-}
-
 std::unique_ptr<Network::Response> BuildResponse(
     const GURL& url,
     const network::mojom::URLResponseHeadDevToolsInfo& info) {
@@ -3079,7 +3075,7 @@ std::unique_ptr<Network::Response> BuildResponse(
   response->SetFromServiceWorker(info.was_fetched_via_service_worker);
   if (info.was_fetched_via_service_worker) {
     response->SetServiceWorkerResponseSource(
-        BuildServiceWorkerResponseSource(info));
+        BuildServiceWorkerResponseSource(info.service_worker_response_source));
   }
   response->SetFromPrefetchCache(info.was_in_prefetch_cache);
   if (!info.response_time.is_null()) {
@@ -3090,26 +3086,8 @@ std::unique_ptr<Network::Response> BuildResponse(
     response->SetCacheStorageCacheName(info.cache_storage_cache_name);
   }
   if (!info.service_worker_router_info.is_null()) {
-    auto service_worker_router_info =
-        protocol::Network::ServiceWorkerRouterInfo::Create().Build();
-    if (info.service_worker_router_info->rule_id_matched) {
-      service_worker_router_info->SetRuleIdMatched(
-          *info.service_worker_router_info->rule_id_matched);
-    }
-
-    if (info.service_worker_router_info->matched_source_type) {
-      service_worker_router_info->SetMatchedSourceType(
-          BuildServiceWorkerRouterSourceType(
-              *info.service_worker_router_info->matched_source_type));
-    }
-
-    if (info.service_worker_router_info->actual_source_type) {
-      service_worker_router_info->SetActualSourceType(
-          BuildServiceWorkerRouterSourceType(
-              *info.service_worker_router_info->actual_source_type));
-    }
-
-    response->SetServiceWorkerRouterInfo(std::move(service_worker_router_info));
+    response->SetServiceWorkerRouterInfo(
+        BuildServiceWorkerRouterInfo(*info.service_worker_router_info));
   }
 
   response->SetProtocol(GetProtocol(url, info));
@@ -3141,149 +3119,6 @@ std::unique_ptr<Network::Response> BuildRedirectResponse(
     redirect_response = BuildResponse(previous_url, head);
   }
   return redirect_response;
-}
-
-String blockedReason(blink::ResourceRequestBlockedReason reason) {
-  switch (reason) {
-    case blink::ResourceRequestBlockedReason::kCSP:
-      return protocol::Network::BlockedReasonEnum::Csp;
-    case blink::ResourceRequestBlockedReason::kMixedContent:
-      return protocol::Network::BlockedReasonEnum::MixedContent;
-    case blink::ResourceRequestBlockedReason::kOrigin:
-      return protocol::Network::BlockedReasonEnum::Origin;
-    case blink::ResourceRequestBlockedReason::kInspector:
-      return protocol::Network::BlockedReasonEnum::Inspector;
-    case blink::ResourceRequestBlockedReason::kIntegrity:
-      return protocol::Network::BlockedReasonEnum::Integrity;
-    case blink::ResourceRequestBlockedReason::kSubresourceFilter:
-      return protocol::Network::BlockedReasonEnum::SubresourceFilter;
-    case blink::ResourceRequestBlockedReason::kContentType:
-      return protocol::Network::BlockedReasonEnum::ContentType;
-    case blink::ResourceRequestBlockedReason::kOther:
-      return protocol::Network::BlockedReasonEnum::Other;
-    case blink::ResourceRequestBlockedReason::kCoepFrameResourceNeedsCoepHeader:
-      return protocol::Network::BlockedReasonEnum::
-          CoepFrameResourceNeedsCoepHeader;
-    case blink::ResourceRequestBlockedReason::
-        kCoopSandboxedIFrameCannotNavigateToCoopPage:
-      return protocol::Network::BlockedReasonEnum::
-          CoopSandboxedIframeCannotNavigateToCoopPage;
-    case blink::ResourceRequestBlockedReason::kCorpNotSameOrigin:
-      return protocol::Network::BlockedReasonEnum::CorpNotSameOrigin;
-    case blink::ResourceRequestBlockedReason::
-        kCorpNotSameOriginAfterDefaultedToSameOriginByCoep:
-      return protocol::Network::BlockedReasonEnum::
-          CorpNotSameOriginAfterDefaultedToSameOriginByCoep;
-    case blink::ResourceRequestBlockedReason::
-        kCorpNotSameOriginAfterDefaultedToSameOriginByDip:
-      return protocol::Network::BlockedReasonEnum::
-          CorpNotSameOriginAfterDefaultedToSameOriginByDip;
-    case blink::ResourceRequestBlockedReason::
-        kCorpNotSameOriginAfterDefaultedToSameOriginByCoepAndDip:
-      return protocol::Network::BlockedReasonEnum::
-          CorpNotSameOriginAfterDefaultedToSameOriginByCoep;
-    case blink::ResourceRequestBlockedReason::kCorpNotSameSite:
-      return protocol::Network::BlockedReasonEnum::CorpNotSameSite;
-    case blink::ResourceRequestBlockedReason::kSRIMessageSignatureMismatch:
-      return protocol::Network::BlockedReasonEnum::SriMessageSignatureMismatch;
-    case blink::ResourceRequestBlockedReason::kConversionRequest:
-      // This is actually never reached, as the conversion request
-      // is marked as successful and no blocking reason is reported.
-      NOTREACHED();
-  }
-  NOTREACHED();
-}
-
-std::optional<String> GetBlockedReasonFor(
-    const network::URLLoaderCompletionStatus& status) {
-  if (status.blocked_by_response_reason) {
-    switch (*status.blocked_by_response_reason) {
-      case network::mojom::BlockedByResponseReason::
-          kCoepFrameResourceNeedsCoepHeader:
-        return {protocol::Network::BlockedReasonEnum::
-                    CoepFrameResourceNeedsCoepHeader};
-      case network::mojom::BlockedByResponseReason::
-          kCoopSandboxedIFrameCannotNavigateToCoopPage:
-        return {protocol::Network::BlockedReasonEnum::
-                    CoopSandboxedIframeCannotNavigateToCoopPage};
-      case network::mojom::BlockedByResponseReason::
-          kCorpNotSameOriginAfterDefaultedToSameOriginByCoep:
-        return {protocol::Network::BlockedReasonEnum::
-                    CorpNotSameOriginAfterDefaultedToSameOriginByCoep};
-      case network::mojom::BlockedByResponseReason::
-          kCorpNotSameOriginAfterDefaultedToSameOriginByDip:
-        return {protocol::Network::BlockedReasonEnum::
-                    CorpNotSameOriginAfterDefaultedToSameOriginByDip};
-      case network::mojom::BlockedByResponseReason::
-          kCorpNotSameOriginAfterDefaultedToSameOriginByCoepAndDip:
-        return {protocol::Network::BlockedReasonEnum::
-                    CorpNotSameOriginAfterDefaultedToSameOriginByCoepAndDip};
-      case network::mojom::BlockedByResponseReason::kCorpNotSameOrigin:
-        return {protocol::Network::BlockedReasonEnum::CorpNotSameOrigin};
-      case network::mojom::BlockedByResponseReason::kCorpNotSameSite:
-        return {protocol::Network::BlockedReasonEnum::CorpNotSameSite};
-      case network::mojom::BlockedByResponseReason::
-          kSRIMessageSignatureMismatch:
-        return {
-            protocol::Network::BlockedReasonEnum::SriMessageSignatureMismatch};
-    }
-    NOTREACHED();
-  }
-  if (status.error_code != net::ERR_BLOCKED_BY_CLIENT &&
-      status.error_code != net::ERR_BLOCKED_BY_RESPONSE) {
-    return std::nullopt;
-  }
-
-  if (status.extended_error_code <=
-      static_cast<int>(blink::ResourceRequestBlockedReason::kMax)) {
-    return blockedReason(static_cast<blink::ResourceRequestBlockedReason>(
-        status.extended_error_code));
-  }
-
-  // TODO(karandeepb): Embedder would know how to interpret the
-  // `status.extended_error_code` in this case. For now just return Other.
-  return {protocol::Network::BlockedReasonEnum::Other};
-}
-
-String GetTrustTokenOperationType(
-    network::mojom::TrustTokenOperationType operation) {
-  switch (operation) {
-    case network::mojom::TrustTokenOperationType::kIssuance:
-      return protocol::Network::TrustTokenOperationTypeEnum::Issuance;
-    case network::mojom::TrustTokenOperationType::kRedemption:
-      return protocol::Network::TrustTokenOperationTypeEnum::Redemption;
-    case network::mojom::TrustTokenOperationType::kSigning:
-      return protocol::Network::TrustTokenOperationTypeEnum::Signing;
-  }
-}
-
-String GetTrustTokenRefreshPolicy(
-    network::mojom::TrustTokenRefreshPolicy policy) {
-  switch (policy) {
-    case network::mojom::TrustTokenRefreshPolicy::kUseCached:
-      return protocol::Network::TrustTokenParams::RefreshPolicyEnum::UseCached;
-    case network::mojom::TrustTokenRefreshPolicy::kRefresh:
-      return protocol::Network::TrustTokenParams::RefreshPolicyEnum::Refresh;
-  }
-}
-
-std::unique_ptr<protocol::Network::TrustTokenParams> BuildTrustTokenParams(
-    const network::mojom::TrustTokenParams& params) {
-  auto protocol_params =
-      protocol::Network::TrustTokenParams::Create()
-          .SetOperation(GetTrustTokenOperationType(params.operation))
-          .SetRefreshPolicy(GetTrustTokenRefreshPolicy(params.refresh_policy))
-          .Build();
-
-  if (!params.issuers.empty()) {
-    auto issuers = std::make_unique<protocol::Array<protocol::String>>();
-    for (const auto& issuer : params.issuers) {
-      issuers->push_back(issuer.Serialize());
-    }
-    protocol_params->SetIssuers(std::move(issuers));
-  }
-
-  return protocol_params;
 }
 
 }  // namespace
@@ -3623,14 +3458,161 @@ void NetworkHandler::LoadingComplete(
         status.cors_error_status
             ? BuildCorsErrorStatus(*status.cors_error_status)
             : nullptr);
+  } else {
+    frontend_->LoadingFinished(
+        request_id,
+        status.completion_time.ToInternalValue() /
+            static_cast<double>(base::Time::kMicrosecondsPerSecond),
+        status.encoded_data_length.InBytesF(),
+        status.encoded_body_length.InBytesF());
+  }
+}
+
+namespace {
+
+// Sends Network.requestWillBeSent for `report` to `frontend`.
+void EmitRequestWillBeSent(
+    const blink::mojom::DevToolsRendererRequestWillBeSent& report,
+    Network::Frontend& frontend,
+    DevToolsResponseStore* response_records) {
+  std::unique_ptr<Network::Response> redirect_response;
+  if (report.redirect_response) {
+    redirect_response = BuildResponseFromRenderer(
+        *report.redirect_response,
+        FindResponseRecord(response_records, report.request_id,
+                           *report.redirect_response));
+  }
+  frontend.RequestWillBeSent(
+      SanitizeRendererString(report.request_id),
+      BuildIdFromRenderer(report.loader_id).value_or(std::string()),
+      report.document_url.possibly_invalid_spec(),
+      BuildRequestFromRenderer(*report.request),
+      report.timestamp.since_origin().InSecondsF(),
+      report.wall_time.InSecondsFSinceUnixEpoch(),
+      BuildInitiatorFromRenderer(*report.initiator),
+      report.redirect_has_extra_info, std::move(redirect_response),
+      BuildResourceTypeFromRenderer(report.resource_type),
+      BuildIdFromRenderer(report.frame_id), report.has_user_gesture,
+      BuildRenderBlockingBehaviorFromRenderer(report.render_blocking_behavior));
+}
+
+// Sends Network.loadingFailed for `report` to `frontend`.
+void EmitLoadingFailed(
+    const blink::mojom::DevToolsRendererLoadingFailed& report,
+    Network::Frontend& frontend) {
+  if (report.blocked_before_start) {
+    // Blink reports a request that it blocked before the start with an
+    // empty error text and without a CORS error.
+    network::URLLoaderCompletionStatus status(net::ERR_BLOCKED_BY_CLIENT);
+    status.extended_error_code = report.extended_error_code;
+    frontend.LoadingFailed(SanitizeRendererString(report.request_id),
+                           report.timestamp.since_origin().InSecondsF(),
+                           BuildResourceTypeFromRenderer(report.resource_type),
+                           /*errorText=*/"", /*canceled=*/false,
+                           GetBlockedReasonForRendererReport(status));
     return;
   }
-  frontend_->LoadingFinished(
-      request_id,
-      status.completion_time.ToInternalValue() /
-          static_cast<double>(base::Time::kMicrosecondsPerSecond),
-      status.encoded_data_length.InBytesF(),
-      status.encoded_body_length.InBytesF());
+  network::URLLoaderCompletionStatus status(report.error_code);
+  status.extended_error_code = report.extended_error_code;
+  status.blocked_by_response_reason = report.blocked_by_response_reason;
+  std::unique_ptr<protocol::Network::CorsErrorStatus> cors_error_status;
+  if (report.cors_error) {
+    cors_error_status =
+        NetworkHandler::BuildCorsErrorStatus(network::CorsErrorStatus(
+            report.cors_error->error,
+            SanitizeRendererString(report.cors_error->failed_parameter)));
+  }
+  frontend.LoadingFailed(SanitizeRendererString(report.request_id),
+                         report.timestamp.since_origin().InSecondsF(),
+                         BuildResourceTypeFromRenderer(report.resource_type),
+                         BuildErrorTextLikeBlink(status), report.canceled,
+                         GetBlockedReasonForRendererReport(status),
+                         std::move(cors_error_status));
+}
+
+void EmitRendererReportedNetworkEvent(
+    const blink::mojom::DevToolsNetworkEvent& event,
+    Network::Frontend& frontend,
+    DevToolsResponseStore* response_records) {
+  // Each case sends one event. The client can destroy the session when it
+  // receives an event.
+  using Tag = blink::mojom::DevToolsNetworkEvent::Tag;
+  switch (event.which()) {
+    case Tag::kRequestWillBeSent:
+      EmitRequestWillBeSent(*event.get_request_will_be_sent(), frontend,
+                            response_records);
+      return;
+    case Tag::kResponseReceived: {
+      const auto& report = *event.get_response_received();
+      frontend.ResponseReceived(
+          SanitizeRendererString(report.request_id),
+          BuildIdFromRenderer(report.loader_id).value_or(std::string()),
+          report.timestamp.since_origin().InSecondsF(),
+          BuildResourceTypeFromRenderer(report.resource_type),
+          BuildResponseFromRenderer(
+              *report.response,
+              FindResponseRecord(response_records, report.request_id,
+                                 *report.response)),
+          report.has_extra_info, BuildIdFromRenderer(report.frame_id));
+      return;
+    }
+    case Tag::kDataReceived: {
+      const auto& report = *event.get_data_received();
+      std::optional<protocol::Binary> data;
+      if (report.data) {
+        // Copy the bytes: the renderer can change a shared memory buffer.
+        data = protocol::Binary::fromVector(
+            std::vector<uint8_t>(report.data->begin(), report.data->end()));
+      }
+      frontend.DataReceived(
+          SanitizeRendererString(report.request_id),
+          report.timestamp.since_origin().InSecondsF(),
+          base::saturated_cast<int>(report.data_length),
+          base::saturated_cast<int>(report.encoded_data_length),
+          std::move(data));
+      return;
+    }
+    case Tag::kLoadingFinished: {
+      const auto& report = *event.get_loading_finished();
+      frontend.LoadingFinished(SanitizeRendererString(report.request_id),
+                               report.timestamp.since_origin().InSecondsF(),
+                               report.encoded_data_length,
+                               report.encoded_body_length);
+      return;
+    }
+    case Tag::kLoadingFailed:
+      EmitLoadingFailed(*event.get_loading_failed(), frontend);
+      return;
+    case Tag::kPriorityChanged: {
+      const auto& report = *event.get_priority_changed();
+      frontend.ResourceChangedPriority(
+          SanitizeRendererString(report.request_id),
+          resourcePriority(report.priority),
+          report.timestamp.since_origin().InSecondsF());
+      return;
+    }
+    case Tag::kRequestServedFromCache: {
+      const auto& report = *event.get_request_served_from_cache();
+      frontend.RequestServedFromCache(
+          SanitizeRendererString(report.request_id));
+      return;
+    }
+  }
+}
+
+}  // namespace
+
+void NetworkHandler::RendererReportedNetworkEvent(
+    blink::mojom::DevToolsNetworkEventPtr event) {
+  if (!enabled_) {
+    return;
+  }
+  // The handler does not wait for the record of a response. A record that
+  // arrives after this call is not used.
+  EmitRendererReportedNetworkEvent(
+      *event, *frontend_,
+      DevToolsResponseRecordRegistry::GetInstance().GetStore(
+          response_record_gate_process_id_));
 }
 
 void NetworkHandler::FetchKeepAliveRequestWillBeSent(
@@ -4002,7 +3984,8 @@ void NetworkHandler::ApplyCookieControlsOverrides(
 
 void NetworkHandler::SetNetworkConditions(
     std::vector<network::mojom::MatchedNetworkConditionsPtr> matched_conditions,
-    bool offline) {
+    bool offline,
+    bool block_p2p) {
   // With socket-layer network throttling, the network context only applies
   // the conditions' offline emulation to requests (and still applies all of
   // them to P2P sockets), so their latency and throughputs are applied to the
@@ -4013,13 +3996,14 @@ void NetworkHandler::SetNetworkConditions(
   if (!storage_partition_) {
     return;
   }
-  network_conditions_configured_ = !matched_conditions.empty() || offline;
+  network_conditions_configured_ =
+      !matched_conditions.empty() || offline || block_p2p;
   network::mojom::NetworkContext* context =
       storage_partition_->GetNetworkContext();
 
   if (!devtools_token_.is_empty()) {
     context->SetNetworkConditions(devtools_token_, throttling_client_id_,
-                                  std::move(matched_conditions));
+                                  std::move(matched_conditions), block_p2p);
   }
 
   if (offline == !!background_sync_restorer_) {
@@ -4028,6 +4012,52 @@ void NetworkHandler::SetNetworkConditions(
   background_sync_restorer_.reset(
       offline ? new BackgroundSyncRestorer(host_id_, storage_partition_)
               : nullptr);
+}
+
+base::OnceClosure NetworkHandler::TakeNetworkConditionsCleanup() {
+  std::vector<base::OnceClosure> cleanups;
+  if (network_conditions_configured_ && storage_partition_ &&
+      !devtools_token_.is_empty()) {
+    network_conditions_configured_ = false;
+    cleanups.push_back(base::BindOnce(
+        [](base::WeakPtr<StoragePartitionImpl> storage_partition,
+           const base::UnguessableToken& token,
+           const base::UnguessableToken& client_id) {
+          if (storage_partition) {
+            storage_partition->GetNetworkContext()->SetNetworkConditions(
+                token, client_id, {}, /*block_p2p=*/false);
+          }
+        },
+        storage_partition_, devtools_token_, throttling_client_id_));
+  }
+  if (socket_layer_storage_partition_) {
+    cleanups.push_back(base::BindOnce(
+        [](base::WeakPtr<StoragePartitionImpl> storage_partition,
+           const base::UnguessableToken& token,
+           const base::UnguessableToken& client_id) {
+          if (storage_partition) {
+            storage_partition->GetNetworkContext()
+                ->ClearSocketLayerNetworkConditions(token, client_id);
+          }
+        },
+        socket_layer_storage_partition_, socket_layer_throttling_token_,
+        throttling_client_id_));
+    // ClearSocketLayerNetworkConditions() then has nothing to clear.
+    socket_layer_storage_partition_ = nullptr;
+    socket_layer_throttling_token_ = base::UnguessableToken();
+    socket_layer_conditions_.reset();
+    network_conditions_order_.reset();
+  }
+  if (cleanups.empty()) {
+    return base::OnceClosure();
+  }
+  return base::BindOnce(
+      [](std::vector<base::OnceClosure> cleanups) {
+        for (base::OnceClosure& cleanup : cleanups) {
+          std::move(cleanup).Run();
+        }
+      },
+      std::move(cleanups));
 }
 
 // The sockets of the session's requests apply the conditions of its first rule
@@ -4479,6 +4509,19 @@ void NetworkHandler::LoadNetworkResource(
       callback->sendFailure(
           Response::InvalidParams("Frame not under control of agent host"));
       return;
+    }
+
+    // The frame token identifies a frame rather than a document, and the
+    // request below is issued on behalf of whichever document is current in
+    // that frame. If the client named the document that it wants the resource
+    // for, make sure that the frame has not moved on to another one.
+    if (options->HasLoaderId()) {
+      if (frame->GetDevToolsNavigationToken().ToString() !=
+          options->GetLoaderId("")) {
+        callback->sendFailure(Response::InvalidParams(
+            "Document identified by loaderId is not current in the frame"));
+        return;
+      }
     }
 
     if (!frame->policy_container_host()) {

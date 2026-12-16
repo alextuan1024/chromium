@@ -356,6 +356,7 @@ source_set("ondevice") {
         "model_execution/android/model_broker_android.h",
       ]
       deps += [
+        ":manifest_provider",
         "//build:branding_buildflags",
         "//components/optimization_guide/core/model_execution/configs:summarize_config",
         "//services/on_device_model:on_device_model_service",
@@ -370,6 +371,8 @@ if (build_with_model_execution) {
   source_set("manifest_broker") {
     public_deps = [ ":manifest_provider" ]
     sources = [
+      "model_execution/manifest_broker/asset_ledger.cc",
+      "model_execution/manifest_broker/asset_ledger.h",
       "model_execution/manifest_broker/asset_priorities.cc",
       "model_execution/manifest_broker/asset_priorities.h",
       "model_execution/manifest_broker/disk_space_status.cc",
@@ -390,6 +393,8 @@ if (build_with_model_execution) {
       "model_execution/manifest_broker/manifest_validation.h",
       "model_execution/manifest_broker/override_manifest_asset_manager_delegate.cc",
       "model_execution/manifest_broker/override_manifest_asset_manager_delegate.h",
+      "model_execution/manifest_broker/per_manifest_state.cc",
+      "model_execution/manifest_broker/per_manifest_state.h",
     ]
     deps = [
       ":core_util",
@@ -513,7 +518,11 @@ static_library("prediction") {
     "delivery/prefs.h",
     "delivery/profile_download_service_tracker.h",
   ]
-  public_deps = [ "//components/download/public/background_service:public" ]
+  public_deps = [
+    "//base/i18n:language_tag",
+    "//components/download/public/background_service:public",
+    "//url",
+  ]
   deps = [
     ":core_util",
     ":features",
@@ -654,7 +663,6 @@ if (build_with_model_execution) {
       "//services/on_device_model/public/cpp/test_support",
       "//testing/gmock",
       "//testing/gtest",
-      "//third_party/dawn/src/dawn:proc",
     ]
     if (is_android) {
       sources += [
@@ -663,6 +671,7 @@ if (build_with_model_execution) {
         "model_execution/test/fake_model_broker_android.cc",
         "model_execution/test/fake_model_broker_android.h",
       ]
+      public_deps += [ ":manifest_provider" ]
       deps += [
         "//services/on_device_model/android",
         "//services/on_device_model/android:test_support",
@@ -780,6 +789,7 @@ source_set("delivery_unit_tests") {
     "//services/network:test_support",
     "//testing/gtest",
     "//third_party/zlib/google:zip",
+    "//url",
   ]
 }
 
@@ -846,6 +856,7 @@ if (build_with_model_execution && !is_chrome_for_testing) {
       "model_execution/manifest_broker/manifest_validation_unittest.cc",
       "model_execution/manifest_broker/override_manifest_asset_manager_delegate_unittest.cc",
       "model_execution/model_broker_client_unittest.cc",
+      "model_execution/model_broker_impl_unittest.cc",
       "model_execution/multimodal_message_unittest.cc",
       "model_execution/on_device_model_download_progress_manager_unittest.cc",
       "model_execution/on_device_model_execution_proto_descriptors_unittest.cc",
@@ -884,6 +895,8 @@ if (build_with_model_execution && !is_chrome_for_testing) {
       "//components/sync_preferences:test_support",
       "//components/update_client",
       "//components/version_info",
+      "//mojo/public/cpp/base:protobuf_support",
+      "//mojo/public/cpp/test_support:test_utils",
       "//services/on_device_model/public/cpp",
       "//services/on_device_model/public/cpp/test_support",
       "//services/on_device_model/public/mojom",
@@ -898,6 +911,8 @@ if (build_with_model_execution && !is_chrome_for_testing) {
         "model_execution/android/model_broker_android_unittest.cc",
       ]
       deps += [
+        ":manifest_provider",
+        "//services/on_device_model:on_device_model_service",
         "//services/on_device_model/android",
         "//services/on_device_model/android:test_support",
       ]
@@ -925,7 +940,6 @@ source_set("unit_tests") {
     ":filters_unit_tests",
     ":hints_unit_tests",
     ":model_execution_unit_tests",
-    ":unit_tests_bundle_data",
     "//base",
     "//base/test:test_support",
     "//build:branding_buildflags",
@@ -941,18 +955,9 @@ source_set("unit_tests") {
   if (build_with_model_execution && !is_chrome_for_testing) {
     deps += [ ":ondevice_unit_tests" ]
   }
-}
-
-bundle_data("unit_tests_bundle_data") {
-  visibility = [ ":unit_tests" ]
-  testonly = true
-  sources = [
-    "//components/test/data/optimization_guide/bert_page_topics_model.tflite",
-    "//components/test/data/optimization_guide/invalid_model.crx3",
-    "//components/test/data/optimization_guide/simple_test.tflite",
-  ]
-  outputs = [ "{{bundle_resources_dir}}/" +
-              "{{source_root_relative_dir}}/{{source_file_part}}" ]
+  if (is_ios) {
+    deps += [ "//components/test:optimization_guide_test_bundle_data" ]
+  }
 }
 
 if (is_android) {

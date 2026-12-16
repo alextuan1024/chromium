@@ -20,6 +20,7 @@
 #include "chrome/updater/registration_data.h"
 #include "chrome/updater/util/util.h"
 #include "chrome/updater/util/win_util.h"
+#include "third_party/abseil-cpp/absl/strings/str_format.h"
 
 namespace updater {
 
@@ -39,7 +40,8 @@ HRESULT IsCOMCallerAllowed() {
   }
 
   ASSIGN_OR_RETURN(const bool result, IsCOMCallerAdmin(), [](HRESULT error) {
-    LOG(ERROR) << "IsCOMCallerAdmin failed: " << std::hex << error;
+    LOG(ERROR) << "IsCOMCallerAdmin failed: "
+               << absl::StreamFormat("%#x", error);
     return error;
   });
 
@@ -53,8 +55,8 @@ std::optional<std::string> ValidateStringEmptyNotOk(const wchar_t* value,
   }
   const std::wstring_view value_view(value);
   std::string value_s;
-  return base::WideToUTF8(value_view.data(), value_view.size(), &value_s) &&
-                 !value_s.empty() && (value_s.length() <= max_length)
+  return base::WideToUTF8(value_view, &value_s) && !value_s.empty() &&
+                 (value_s.length() <= max_length)
              ? std::make_optional(value_s)
              : std::nullopt;
 }
@@ -66,7 +68,7 @@ std::optional<std::string> ValidateStringEmptyOk(const wchar_t* value,
   }
   const std::wstring_view value_view(value);
   std::string value_s;
-  return base::WideToUTF8(value_view.data(), value_view.size(), &value_s) &&
+  return base::WideToUTF8(value_view, &value_s) &&
                  (value_s.length() <= max_length)
              ? std::make_optional(value_s)
              : std::nullopt;

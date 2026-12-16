@@ -21,7 +21,6 @@
 #include "base/containers/lru_cache.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/shared_memory_mapping.h"
 #include "base/rand_util.h"
 #include "base/task/sequenced_task_runner.h"
@@ -59,6 +58,7 @@
 #include "cc/trees/layer_tree_host.h"
 #include "cc/trees/layer_tree_mutator.h"
 #include "cc/trees/layer_tree_settings.h"
+#include "cc/trees/low_latency_decider.h"
 #include "cc/trees/managed_memory_policy.h"
 #include "cc/trees/mutator_host_delegate.h"
 #include "cc/trees/presentation_time_callback_buffer.h"
@@ -470,14 +470,21 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   size_t SourceAnimationFrameNumberForTesting() const;
 
-  void RegisterScrollbarAnimationController(ElementId scroll_element_id,
-                                            float initial_opacity);
+  void RegisterScrollbarAnimationController(
+      ElementId scroll_element_id,
+      float initial_opacity,
+      LayerTreeSettings::ScrollbarAnimator animator);
   void DidRegisterScrollbarLayer(ElementId scroll_element_id,
                                  ScrollbarOrientation orientation);
   void DidUnregisterScrollbarLayer(ElementId scroll_element_id,
                                    ScrollbarOrientation orientation);
   ScrollbarAnimationController* ScrollbarAnimationControllerForElementId(
       ElementId scroll_element_id) const;
+
+  // Copy any scrollbar opacity values already in the active tree to
+  // |target_property_trees|, because the active tree value always takes
+  // precedence for overlay scrollbars across commits and activations.
+  void PushScrollbarOpacitiesFromActiveTo(PropertyTrees& target_property_trees);
 
   // Flashes scrollbars when the page scale is updated.
   void OnPageScaleUpdated();
@@ -533,6 +540,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   void SetExternalTilePriorityConstraints(
       const gfx::Rect& viewport_rect,
       const gfx::Transform& transform) override;
+  void SetTopControlsVisibleHeight(int height) override;
   std::optional<viz::HitTestRegionList> BuildHitTestData() override;
   void DidLoseLayerTreeFrameSink() override;
   void DidReceiveCompositorFrameAck() override;
@@ -562,6 +570,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
                                const viz::LocalSurfaceId& local_surface_id);
   void DismissUnboundedFrameSink();
   void SetUnboundedLocalSurfaceId(const viz::LocalSurfaceId& local_surface_id);
+  void ReclaimUnboundedResources(std::vector<viz::ReturnedResource> resources);
 
   // Called from LayerTreeImpl.
   void OnCanDrawStateChangedForTree();
@@ -680,6 +689,13 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   // See comment in equivalent InputHandler method for what this means.
   ActivelyScrollingType GetActivelyScrollingType() const;
   bool IsHandlingInteraction() const;
+  void SetLowLatencyDeadlineState(
+      scoped_refptr<LowLatencyDeadlineState> deadline_state);
+  std::optional<base::TimeTicks> UpdateAndQueryLowLatencyUntil();
+  bool UpdateAndQueryPrefersLowLatency();
+  LowLatencyDecider& low_latency_decider_for_testing() {
+    return low_latency_decider_;
+  }
   bool IsCurrentScrollMainRepainted() const;
   void SetExternalPinchGestureActive(bool active);
   void set_force_smooth_wheel_scrolling_for_testing(bool enabled) {
@@ -982,6 +998,9 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   bool AnimatePageScale(base::TimeTicks monotonic_time);
   bool AnimateScrollbars(base::TimeTicks monotonic_time);
   bool AnimateBrowserControls(base::TimeTicks monotonic_time);
+  // Scrolls the viewport by `scroll_delta` so that the page stays where it is
+  // on screen while the top controls move. Returns true if it scrolled.
+  bool CounterScrollForBrowserControls(const gfx::Vector2dF& scroll_delta);
 
   void UpdateTileManagerMemoryPolicy(const ManagedMemoryPolicy& policy);
 
@@ -1024,10 +1043,6 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   void SetContextVisibility(bool is_visible);
 
   void ShowScrollbarsForImplScroll(ElementId element_id);
-
-  // Copy any opacity values already in the active tree to the pending
-  // tree, because the active tree value always takes precedence for scrollbars.
-  void PushScrollbarOpacitiesFromActiveToPending();
 
   // Pushes state for image animations and checkerboarded images from the
   // pending to active tree. This is called during activation when a pending
@@ -1333,6 +1348,10 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   EventsMetricsManager events_metrics_manager_;
 
+  // See `SubmitInfo::animated_scroll_element_ids`. Collected for the frame
+  // being produced and handed to it in `DrawLayers()`.
+  std::vector<ElementId> animated_scroll_element_ids_;
+
   bool has_input_for_frame_interval_ = false;
   DelayedUniqueNotifier has_input_resetter_;
   bool has_non_fling_input_since_last_frame_ = false;
@@ -1392,6 +1411,8 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   // InputDelegate, which normally provides this information, is not present
   // in the Viz process.
   bool is_handling_interaction_from_client_ = false;
+
+  LowLatencyDecider low_latency_decider_;
 
   // Only used in TreesInViz mode. Stores tracked element rects passed from the
   // client so that they can be added to generated frame metadata in Viz.

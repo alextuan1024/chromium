@@ -816,14 +816,13 @@ std::optional<bool> WaylandSurface::ApplyPendingState() {
   }
 
   CHECK_LE(pending_state_.damage_px.size(), 1u, base::NotFatalUntil::M163);
+  // Damage is meaningless without a buffer, so drop it in that case.
   if (pending_state_.damage_px.empty() ||
-      pending_state_.damage_px.back().IsEmpty()) {
+      pending_state_.damage_px.back().IsEmpty() || !pending_state_.buffer) {
     pending_state_.damage_px.clear();
     state_ = pending_state_;
     return needs_commit;
   }
-
-  CHECK(pending_state_.buffer, base::NotFatalUntil::M163);
 
   gfx::Rect damage = ScaleToEnclosingRect(
       pending_state_.damage_px.back(), 1.f / GetWaylandScale(pending_state_));
@@ -897,7 +896,7 @@ void WaylandSurface::OnEnter(void* data,
   }
 
   if (self->root_window_) {
-    self->root_window_->OnEnteredOutput();
+    self->root_window_->OnEnteredOutputsChanged();
   }
 }
 
@@ -955,7 +954,7 @@ void WaylandSurface::RemoveEnteredOutput(uint32_t output_id) {
   entered_outputs_.erase(it);
 
   if (root_window_)
-    root_window_->OnLeftOutput();
+    root_window_->OnEnteredOutputsChanged();
 }
 
 void WaylandSurface::SetImageDescription(const gfx::ColorSpace& color_space,

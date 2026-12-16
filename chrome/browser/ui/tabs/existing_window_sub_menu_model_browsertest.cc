@@ -53,8 +53,9 @@ class ExistingWindowSubMenuModelTest : public InProcessBrowserTest {
         popup ? BrowserWindowInterface::TYPE_POPUP
               : BrowserWindowInterface::TYPE_NORMAL;
 
-    BrowserWindowInterface* browser = CreateBrowserWindow(
-        BrowserWindowCreateParams(type, profile, /*from_user_gesture=*/true));
+    BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
+        BrowserWindowCreateParams(type, profile,
+                                  /*from_user_gesture=*/true));
     ActivateBrowser(browser);
     // Self deleting.
     return browser;
@@ -65,7 +66,8 @@ class ExistingWindowSubMenuModelTest : public InProcessBrowserTest {
                                      browser()->GetProfile(),
                                      /*from_user_gesture=*/true);
     params.initial_workspace = desk_index;
-    BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
+    BrowserWindowInterface* browser =
+        CreateBrowserWindowForTesting(std::move(params));
     ActivateBrowser(browser);
     return browser;
   }
@@ -232,6 +234,10 @@ IN_PROC_BROWSER_TEST_F(ExistingWindowSubMenuModelTest, BuildSubmenuOrder) {
   CheckBrowserTitle(menu3->GetLabelAt(3), "Browser 1", 1);
   CheckBrowserTitle(menu3->GetLabelAt(4), kLongTabTitleExample, 3);
 
+  // Reset submenus referencing secondary browsers before closing them.
+  menu2.reset();
+  menu3.reset();
+
   // Clean up.
   CloseBrowserSynchronously(browser_2);
   CloseBrowserSynchronously(browser_3);
@@ -273,6 +279,9 @@ IN_PROC_BROWSER_TEST_F(ExistingWindowSubMenuModelTest, BuildSubmenuIncognito) {
       incognito_browser_1->GetTabStripModel()->GetTabAtIndex(0)->GetHandle());
   ASSERT_EQ(3u, menu_incognito->GetItemCount());
   ASSERT_EQ(kIncognitoBrowser2ExpectedTitle, menu_incognito->GetLabelAt(2));
+
+  // Reset submenu referencing `incognito_browser_1` before closing it.
+  menu_incognito.reset();
 
   // Clean up.
   CloseBrowserSynchronously(browser_2);

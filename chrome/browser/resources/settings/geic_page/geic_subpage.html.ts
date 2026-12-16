@@ -4,7 +4,7 @@
 
 import {html} from '//resources/lit/v3_0/lit.rollup.js';
 
-import {RestartType} from '../relaunch_mixin_lit.js';
+import {GlicAssistantSelection} from '../ai_page/constants.js';
 
 import type {SettingsGeicSubpageElement} from './geic_subpage.js';
 
@@ -12,6 +12,12 @@ export function getHtml(this: SettingsGeicSubpageElement) {
   return html`<!--_html_template_start_-->
 <settings-subpage page-title="$i18n{geicSectionTitle}"
     route-path="${this.routePath}">
+  <div id="introSection" class="section">
+    <h2 id="introHeading" class="cr-title-text">$i18n{geicIntroHeading}</h2>
+    <div id="introDescription" class="secondary">
+      $i18n{geicIntroDescription}
+    </div>
+  </div>
   <div class="section">
     <h2 class="cr-title-text">$i18n{glicPreferencesSection}</h2>
     <settings-toggle-button id="tabstripButtonToggle"
@@ -22,24 +28,29 @@ export function getHtml(this: SettingsGeicSubpageElement) {
   </div>
   <div class="section">
     <h2 class="cr-title-text">$i18n{glicDataSection}</h2>
-    <settings-toggle-button id="defaultTabAccessToggle"
-        pref-key="glic.default_tab_context_enabled"
-        label="$i18n{glicDefaultTabAccessToggle}"
-        sub-label-with-link="${this.getDefaultTabAccessSubLabel_()}"
-        @sub-label-link-clicked="${
-            this.onDefaultTabAccessToggleSubLabelLinkClicked_}"
-        no-toggle-on-host-click @click="${this.onDefaultTabAccessExpandClick_}">
-      <div id="defaultTabAccessToggleActions" class="toggle-actions-container"
-          slot="more-actions">
+    <div class="settings-row">
+      <div id="defaultTabAccessExpandRow" class="expand-toggle-row flex"
+          @click="${this.onDefaultTabAccessExpandClick_}">
+        <div class="expand-toggle-label flex">
+          <div>$i18n{glicDefaultTabAccessToggle}</div>
+          <div class="cr-secondary-text"
+              .innerHTML="${this.getDefaultTabAccessSubLabel_()}"
+              @click="${this.onDefaultTabAccessSubLabelClick_}">
+          </div>
+        </div>
         <cr-expand-button id="defaultTabAccessExpandButton" no-hover
             ?expanded="${this.defaultTabAccessToggleExpanded_}"
             @expanded-changed="${
                 this.onDefaultTabAccessToggleExpandedChanged_}"
             aria-label="$i18n{glicDefaultTabAccessToggle}">
         </cr-expand-button>
-        <div class="separator"></div>
       </div>
-    </settings-toggle-button>
+      <div class="separator"></div>
+      <settings-toggle-button id="defaultTabAccessToggle"
+          pref-key="glic.default_tab_context_enabled"
+          aria-label="$i18n{glicDefaultTabAccessToggle}">
+      </settings-toggle-button>
+    </div>
     <cr-collapse id="defaultTabAccessInfoCollapse"
         ?opened="${this.defaultTabAccessToggleExpanded_}">
       <div class="settings-columned-section">
@@ -97,29 +108,12 @@ export function getHtml(this: SettingsGeicSubpageElement) {
       </div>
     </cr-collapse>
   </div>
+  <settings-glic-web-actuation-section></settings-glic-web-actuation-section>
   ${this.showDevicePolicyToggle_ ? html`
-    <div id="devicePolicyRow" class="cr-row">
-      <div class="flex cr-padded-text">
-        <div id="devicePolicyLabel">$i18n{geicDevicePolicyToggle}</div>
-        <div id="devicePolicySublabel" class="secondary">
-          ${this.i18n('geicDevicePolicyToggleSublabel')}
-        </div>
-      </div>
-      <cr-button id="devicePolicyButton"
-          aria-describedby="devicePolicyLabel devicePolicySublabel"
-          ?disabled="${this.devicePolicyButtonDisabled_}"
-          @click="${this.onDevicePolicyButtonClick_}">
-        $i18n{geicDevicePolicyButton}
-      </cr-button>
-    </div>
+    <settings-geic-assistant-switcher id="assistantSwitcher"
+        .targetSelection="${GlicAssistantSelection.CONSUMER}">
+    </settings-geic-assistant-switcher>
   ` : ''}
-<if expr="not is_chromeos">
-  ${this.shouldShowRelaunchDialog ? html`
-    <relaunch-confirmation-dialog .restartType="${RestartType.RESTART}"
-        @close="${this.onRelaunchDialogClose}">
-    </relaunch-confirmation-dialog>
-  ` : ''}
-</if>
 </settings-subpage>
 <!--_html_template_end_-->`;
 }

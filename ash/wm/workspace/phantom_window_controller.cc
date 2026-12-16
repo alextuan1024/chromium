@@ -6,12 +6,13 @@
 
 #include <math.h>
 
+#include <utility>
+
 #include "ash/public/cpp/shell_window_ids.h"
 #include "ash/root_window_controller.h"
 #include "ash/strings/grit/ash_strings.h"
 #include "ash/style/ash_color_id.h"
 #include "ash/style/style_util.h"
-#include "ash/style/system_decoration.h"
 #include "ash/wm/window_util.h"
 #include "ui/aura/window.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -216,6 +217,9 @@ std::unique_ptr<views::Widget> PhantomWindowController::CreatePhantomWidget(
   params.name = "PhantomWindow";
   params.layer_type = ui::LAYER_NOT_DRAWN;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+  params.rounded_corners = gfx::RoundedCornersF(kPhantomWindowCornerRadius);
+  params.init_properties_container.SetProperty(
+      wm::kWindowHighlightBorderKey, wm::HighlightBorderType::kInside);
   params.parent = root_window->GetChildById(kShellWindowId_ShelfContainer);
 
   phantom_widget->set_focus_on_creation(false);
@@ -227,17 +231,14 @@ std::unique_ptr<views::Widget> PhantomWindowController::CreatePhantomWidget(
   // Ensure the phantom and its shadow do not cover the shelf.
   phantom_widget_window->parent()->StackChildAtBottom(phantom_widget_window);
 
+  auto background = views::CreateLayerBasedRoundedBackground(
+      kColorAshPhantomWindowBackgroundColor,
+      gfx::RoundedCornersF(kPhantomWindowCornerRadius));
+  background->SetInternalName("PhantomWindow:Background");
+
   views::View* content_view =
       phantom_widget->SetContentsView(std::make_unique<views::View>());
-  content_view->SetBackground(views::CreateLayerBasedRoundedBackground(
-      kColorAshPhantomWindowBackgroundColor,
-      gfx::RoundedCornersF(kPhantomWindowCornerRadius)));
-  content_view->GetBackground()->SetInternalName("PhantomWindow:Background");
-  phantom_window_decoration_ = SystemDecoration::CreateForView(
-      content_view, SystemDecoration::ShadowType::kNone,
-      SystemDecoration::HighlightBorderMode::kHighlightBorder);
-  phantom_window_decoration_->SetRoundedCornerRadius(
-      kPhantomWindowCornerRadius);
+  content_view->SetBackground(std::move(background));
   return phantom_widget;
 }
 
@@ -253,6 +254,9 @@ std::unique_ptr<views::Widget> PhantomWindowController::CreateMaximizeCue(
   params.name = "MaximizeCueWidget";
   params.layer_type = ui::LAYER_NOT_DRAWN;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+  params.rounded_corners = gfx::RoundedCornersF(kMaximizeCueHeight / 2.f);
+  params.init_properties_container.SetProperty(
+      wm::kWindowHighlightBorderKey, wm::HighlightBorderType::kInside);
   params.parent = root_window->GetChildById(kShellWindowId_OverlayContainer);
 
   maximize_cue_widget->set_focus_on_creation(false);
@@ -287,11 +291,6 @@ std::unique_ptr<views::Widget> PhantomWindowController::CreateMaximizeCue(
   layer->SetBackgroundBlur(StyleUtil::kBackgroundBlurSigma);
   layer->SetBackdropFilterQuality(StyleUtil::kBackgroundBlurQuality);
   layer->SetRoundedCornerRadius(gfx::RoundedCornersF(kMaximizeCueHeight / 2.f));
-
-  maximize_cue_decoration_ = SystemDecoration::CreateForView(
-      maximize_cue_view, SystemDecoration::ShadowType::kNone,
-      SystemDecoration::HighlightBorderMode::kHighlightBorder);
-  maximize_cue_decoration_->SetRoundedCornerRadius(kMaximizeCueHeight / 2);
 
   const display::Display& display =
       display::Screen::Get()->GetDisplayNearestWindow(root_window);

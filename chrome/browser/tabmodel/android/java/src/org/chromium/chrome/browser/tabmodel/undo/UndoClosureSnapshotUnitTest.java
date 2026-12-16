@@ -19,8 +19,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.annotation.Config;
 
-import org.chromium.base.Token;
+import org.chromium.base.lifetime.LifetimeAssert;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.build.BuildConfig;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.tab.TabRestoreEntryId;
 import org.chromium.chrome.browser.tabmodel.TabClosingSource;
@@ -28,6 +29,7 @@ import org.chromium.chrome.browser.tabmodel.TabList;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.ClosedTab;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.ClosureKind;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.GroupData;
+import org.chromium.components.tab_groups.TabGroupId;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -38,11 +40,11 @@ import java.util.Map;
 @RunWith(BaseRobolectricTestRunner.class)
 @Config(manifest = Config.NONE)
 public class UndoClosureSnapshotUnitTest {
-    private static final Token GROUP_1 = new Token(1, 1);
+    private static final TabGroupId GROUP_1 = TabGroupId.generateNew();
 
     @Test
     public void testConstruction() {
-        Runnable runnable = () -> {};
+        UndoClosureCallback undoCallback = oldToNewTabIds -> {};
         UndoClosureSnapshot snapshot =
                 forTabModel(
                         List.of(
@@ -67,7 +69,7 @@ public class UndoClosureSnapshotUnitTest {
                         /* isAllTabs= */ false,
                         /* entryId= */ 42,
                         /* closingSource= */ TabClosingSource.TABLET_TAB_STRIP,
-                        runnable);
+                        undoCallback);
 
         assertEquals(ClosureKind.TAB_MODEL, snapshot.kind);
         assertEquals(1, snapshot.tabs.size());
@@ -90,7 +92,7 @@ public class UndoClosureSnapshotUnitTest {
 
         assertEquals(42, snapshot.entryId);
         assertEquals(TabClosingSource.TABLET_TAB_STRIP, snapshot.closingSource);
-        assertSame(runnable, snapshot.undoRunnable);
+        assertSame(undoCallback, snapshot.undoCallback);
     }
 
     @Test
@@ -120,7 +122,7 @@ public class UndoClosureSnapshotUnitTest {
         assertEquals(3, snapshot.savedGroupTabCount);
         assertEquals(TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID, snapshot.entryId);
         assertEquals(TabClosingSource.UNKNOWN, snapshot.closingSource);
-        assertNull(snapshot.undoRunnable);
+        assertNull(snapshot.undoCallback);
     }
 
     @Test
@@ -136,7 +138,7 @@ public class UndoClosureSnapshotUnitTest {
                         /* pinned= */ false,
                         /* wasSelected= */ false));
 
-        Map<Token, GroupData> groups = new HashMap<>();
+        Map<TabGroupId, GroupData> groups = new HashMap<>();
         groups.put(
                 GROUP_1,
                 new GroupData(
@@ -155,7 +157,7 @@ public class UndoClosureSnapshotUnitTest {
                         /* isAllTabs= */ false,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
                         /* closingSource= */ TabClosingSource.UNKNOWN,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         // Mutate original collections after construction.
         tabs.clear();
@@ -192,6 +194,111 @@ public class UndoClosureSnapshotUnitTest {
                         .hasReopenableHiddenGroups());
     }
 
+    @Test
+    public void testHasSelectedTab() {
+        assertFalse(createTabsSnapshot().hasSelectedTab());
+        assertFalse(
+                createTabsSnapshot(
+                                createClosedTab(/* id= */ 1, /* wasSelected= */ false),
+                                createClosedTab(/* id= */ 2, /* wasSelected= */ false))
+                        .hasSelectedTab());
+        assertTrue(
+                createTabsSnapshot(
+                                createClosedTab(/* id= */ 1, /* wasSelected= */ false),
+                                createClosedTab(/* id= */ 2, /* wasSelected= */ true))
+                        .hasSelectedTab());
+    }
+
+    @Test
+    public void testCleanupRunnable_runsOnceAndCancelOrTransferDisarms() {
+        UndoClosureSnapshot emptySnapshot = createTabsSnapshot();
+        // No-op when no cleanup runnable is attached.
+        emptySnapshot.cleanup();
+        emptySnapshot.cancelCleanup();
+
+        int[] runCount = new int[1];
+        Runnable cleanup = () -> runCount[0]++;
+
+        // cleanup() runs once and is idempotent on subsequent calls.
+        UndoClosureSnapshot cleanedSnapshot = createTabsSnapshot();
+        cleanedSnapshot.setCleanupRunnable(cleanup);
+        cleanedSnapshot.cleanup();
+        assertEquals(1, runCount[0]);
+        cleanedSnapshot.cleanup();
+        assertEquals(1, runCount[0]);
+
+        // cancelCleanup() disarms without running.
+        UndoClosureSnapshot cancelledSnapshot = createTabsSnapshot();
+        cancelledSnapshot.setCleanupRunnable(cleanup);
+        cancelledSnapshot.cancelCleanup();
+        assertEquals(1, runCount[0]);
+        cancelledSnapshot.cleanup();
+        assertEquals(1, runCount[0]);
+
+        // transferCleanupTo() moves ownership to target and disarms source without running.
+        UndoClosureSnapshot sourceSnapshot = createTabsSnapshot();
+        UndoClosureSnapshot targetSnapshot = createTabsSnapshot();
+        sourceSnapshot.setCleanupRunnable(cleanup);
+        sourceSnapshot.transferCleanupTo(targetSnapshot);
+        sourceSnapshot.cleanup();
+        assertEquals(1, runCount[0]);
+        targetSnapshot.cleanup();
+        assertEquals(2, runCount[0]);
+        targetSnapshot.cleanup();
+        assertEquals(2, runCount[0]);
+    }
+
+    @Test
+    public void testCleanupRunnable_unhandledCleanupFailsLifetimeAssert() {
+        if (!BuildConfig.ENABLE_ASSERTS) return;
+
+        UndoClosureSnapshot leakedSource = createTabsSnapshot();
+        UndoClosureSnapshot leakedTarget = createTabsSnapshot();
+        leakedSource.setCleanupRunnable(() -> {});
+        leakedSource.transferCleanupTo(leakedTarget);
+        try {
+            RuntimeException exception =
+                    assertThrows(
+                            RuntimeException.class,
+                            LifetimeAssert::assertAllInstancesDestroyedForTesting);
+            assertNotNull(exception.getMessage());
+            assertTrue(exception.getMessage().contains("was not destroyed"));
+        } finally {
+            leakedTarget.cancelCleanup();
+        }
+    }
+
+    @Test
+    public void testClaim() {
+        UndoClosureSnapshot snapshot = createTabsSnapshot();
+        assertFalse(snapshot.isClaimed());
+
+        snapshot.claim();
+        assertTrue(snapshot.isClaimed());
+    }
+
+    private static UndoClosureSnapshot createTabsSnapshot(ClosedTab... tabs) {
+        return forTabModel(
+                List.of(tabs),
+                /* groups= */ Map.of(),
+                /* isTabGroupSyncEnabled= */ false,
+                /* isAllTabs= */ false,
+                /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
+                /* closingSource= */ TabClosingSource.UNKNOWN,
+                /* undoCallback= */ null);
+    }
+
+    private static ClosedTab createClosedTab(int id, boolean wasSelected) {
+        return new ClosedTab(
+                id,
+                "Tab " + id,
+                /* groupId= */ null,
+                /* indexInGroup= */ TabList.INVALID_TAB_INDEX,
+                /* modelIndex= */ TabList.INVALID_TAB_INDEX,
+                /* pinned= */ false,
+                wasSelected);
+    }
+
     private static UndoClosureSnapshot createGroupSnapshot(
             boolean isHiding, boolean survivesInModel, @Nullable String savedTabGroupSyncId) {
         return forTabModel(
@@ -209,6 +316,6 @@ public class UndoClosureSnapshotUnitTest {
                 /* isAllTabs= */ false,
                 /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
                 /* closingSource= */ TabClosingSource.UNKNOWN,
-                /* undoRunnable= */ null);
+                /* undoCallback= */ null);
     }
 }

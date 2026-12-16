@@ -4,11 +4,11 @@
 
 package org.chromium.chrome.browser.tabmodel;
 
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.components.embedder_support.util.UrlUtilities;
+import org.chromium.components.split_tabs.SplitTabId;
 import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.url.GURL;
 
@@ -57,6 +57,8 @@ public class NextTabSelectionUtil {
      *   <li>If closing a tab in a non-active model, return current tab of active model.
      *   <li>If the current tab is not closing, stay on the current tab.
      *   <li>If closing upon exit, return the most recent active tab.
+     *   <li>If the closing current tab is in a Split View, prefer a non-closing tab in the same
+     *       Split View.
      *   <li>If hierarchical next tab policy is active, prefer the hierarchical next tab.
      *   <li>Prefer a non-closing tab in the same expanded tab group as the closing tab.
      *   <li>Fall back to finding the nearest expanded non-closing tab (or collapsed if no expanded
@@ -93,6 +95,15 @@ public class NextTabSelectionUtil {
             Tab nextMostRecentTab = TabModelUtils.getMostRecentTab(model, closingTabs);
             if (validNextTab(nextMostRecentTab)) {
                 return nextMostRecentTab;
+            }
+        }
+
+        // At this point, the current tab is closing. If it is in a Split View, select the other tab
+        // in the same Split View.
+        if (tabCloseType != TabCloseType.ALL) {
+            Tab tabInSameSplitView = findNotClosingTabInSameSplit(model, currentTab, closingTabs);
+            if (tabInSameSplitView != null) {
+                return tabInSameSplitView;
             }
         }
 
@@ -222,6 +233,33 @@ public class NextTabSelectionUtil {
     }
 
     /**
+     * Returns a non-closing tab that shares a Split View with {@code tab}.
+     *
+     * @param model The {@link TabModel} to act on.
+     * @param tab The {@link Tab} whose Split View to search.
+     * @param closingTabs The list of tabs that are closing.
+     * @return A non-closing partner tab in the same Split View, or null if {@code tab} is not in a
+     *     Split View or all tabs in the Split View are closing.
+     */
+    private static @Nullable Tab findNotClosingTabInSameSplit(
+            TabModel model, @Nullable Tab tab, List<Tab> closingTabs) {
+        if (tab == null) return null;
+
+        SplitTabId splitTabId = tab.getSplitTabId();
+        if (splitTabId == null) return null;
+
+        SplitTabData splitTabData = model.getSplitTabData(splitTabId);
+        if (splitTabData == null) return null;
+
+        for (Tab splitTab : splitTabData.tabs) {
+            if (splitTab != tab && validNextTab(splitTab, closingTabs)) {
+                return splitTab;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Returns the nearest non-closing tab that shares a tab group with the tab at {@code
      * anchorIndex}. This mirrors the desktop behavior in {@code
      * TabStripModel::DetermineNewSelectedIndex}, which prefers a tab in the closing tab's parent
@@ -241,12 +279,12 @@ public class NextTabSelectionUtil {
         if (anchorTab == null) return null;
 
         // Don't keep selection inside a collapsed tab group.
-        Token groupId = anchorTab.getTabGroupId();
-        if (groupId == null || model.getTabGroupCollapsed(TabGroupId.fromRawToken(groupId))) {
+        TabGroupId groupId = anchorTab.getTabGroupId();
+        if (groupId == null || model.getTabGroupCollapsed(groupId)) {
             return null;
         }
 
-        List<Tab> tabsInGroup = model.getTabsInGroup(TabGroupId.fromOptionalToken(groupId));
+        List<Tab> tabsInGroup = model.getTabsInGroup(groupId);
         int indexInGroup = tabsInGroup.indexOf(anchorTab);
         if (indexInGroup == -1) return null;
 
@@ -254,8 +292,8 @@ public class NextTabSelectionUtil {
     }
 
     private static boolean isTabGroupCollapsed(TabModel model, Tab tab) {
-        Token groupId = tab.getTabGroupId();
-        return groupId != null && model.getTabGroupCollapsed(TabGroupId.fromRawToken(groupId));
+        TabGroupId groupId = tab.getTabGroupId();
+        return groupId != null && model.getTabGroupCollapsed(groupId);
     }
 
     private static boolean validNextTab(@Nullable Tab tab, Collection<Tab> closingTabs) {

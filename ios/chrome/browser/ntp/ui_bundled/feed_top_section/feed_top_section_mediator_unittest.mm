@@ -17,8 +17,6 @@
 #import "ios/chrome/browser/ntp/ui_bundled/feed_top_section/feed_top_section_view_controller.h"
 #import "ios/chrome/browser/policy/model/policy_util.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
-#import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
@@ -68,6 +66,11 @@ class FeedTopSectionMediatorTest : public PlatformTest {
     histogram_tester_ = std::make_unique<base::HistogramTester>();
   }
 
+  void TearDown() override {
+    [feed_top_section_mediator_ shutdown];
+    PlatformTest::TearDown();
+  }
+
   AuthenticationService* GetAuthenticationService() {
     return AuthenticationServiceFactory::GetForProfile(fake_profile_.get());
   }
@@ -86,9 +89,7 @@ class FeedTopSectionMediatorTest : public PlatformTest {
 
 #pragma mark - Test signin promo
 
-// TODO(crbug.com/584853494): Fails on iOS simulator due to state pollution
-// from FirstRun recency.
-TEST_F(FeedTopSectionMediatorTest, DISABLED_TestPromoForEngagedUser) {
+TEST_F(FeedTopSectionMediatorTest, TestPromoForEngagedUser) {
   base::HistogramTester histogram_tester;
   NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
   [defaults setBool:YES forKey:kEngagedWithFeedKey];

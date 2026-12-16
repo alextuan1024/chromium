@@ -28,23 +28,25 @@
 #import "ios/chrome/browser/cobrowse/model/assistant_aim_tab_helper.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_browser_agent.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_context.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_recorder.h"
 #import "ios/chrome/browser/cobrowse/ui/assistant_aim_consumer.h"
 #import "ios/chrome/browser/cobrowse/ui/assistant_aim_history_item.h"
 #import "ios/chrome/browser/cobrowse/ui/assistant_aim_ui_constants.h"
 #import "ios/chrome/browser/lens_overlay/model/lens_overlay_url_utils.h"
 #import "ios/chrome/browser/net/model/network_change_observer_bridge.h"
-#import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
-#import "ios/chrome/browser/shared/public/commands/scene_commands.h"
+#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/features/system_flags.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/system_identity.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ios/chrome/browser/web/model/blocked_popup_tab_helper.h"
 #import "ios/web/public/js_messaging/web_frame.h"
 #import "ios/web/public/js_messaging/web_frames_manager_observer_bridge.h"
 #import "ios/web/public/navigation/navigation_context.h"
 #import "ios/web/public/navigation/navigation_manager.h"
+#import "ios/web/public/navigation/referrer.h"
 #import "ios/web/public/navigation/web_state_policy_decider_bridge.h"
 #import "ios/web/public/web_client.h"
 #import "ios/web/public/web_state.h"
@@ -235,7 +237,7 @@
   GURL URL = net::GURLWithNSURL(request.URL);
 
   // 1. Allow main-frame navigation to Google/AIM domains.
-  if (IsAimURL(URL) || IsAimZeroStateURL(URL)) {
+  if (IsAimOrZeroStateURL(URL)) {
     decisionHandler(web::WebStatePolicyDecider::PolicyDecision::Allow());
     return;
   }
@@ -255,15 +257,7 @@
     decisionHandler(web::WebStatePolicyDecider::PolicyDecision::Cancel());
     // Only replay valid HTTP or HTTPS URLs in the main browser.
     if (URL.is_valid() && URL.SchemeIsHTTPOrHTTPS()) {
-      [self.metricsRecorder recordLinkClicked];
-      UrlLoadParams params = UrlLoadParams::InNewTab(URL);
-      params.web_params.is_renderer_initiated = true;
-      params.web_params.transition_type = ui::PAGE_TRANSITION_LINK;
-      _urlLoader->Load(params);
-      [_containerHandler
-          animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
-                                   duration:kSheetDetentAnimationDuration
-                                      curve:UIViewAnimationCurveEaseInOut];
+      [self openURLInNewTab:URL userInitiated:requestInfo.is_user_initiated];
     }
   } else {
     decisionHandler(web::WebStatePolicyDecider::PolicyDecision::Allow());
@@ -276,18 +270,22 @@
     createNewWebStateForURL:(const GURL&)URL
                   openerURL:(const GURL&)openerURL
             initiatedByUser:(BOOL)initiatedByUser {
-  [self.metricsRecorder recordLinkClicked];
-  // Cobrowse is not supported in incognito, so new tabs are always opened in
-  // regular mode.
-  OpenNewTabCommand* command = [OpenNewTabCommand commandWithURLFromChrome:URL
-                                                               inIncognito:NO];
+  if (!URL.is_valid() || !URL.SchemeIsHTTPOrHTTPS()) {
+    return nullptr;
+  }
 
-  [self.sceneHandler openURLInNewTab:command];
+  // Check if requested web state is a popup and block it if necessary.
+  if (!initiatedByUser) {
+    BlockedPopupTabHelper* helper =
+        webState ? BlockedPopupTabHelper::FromWebState(webState) : nullptr;
+    if (!helper || helper->ShouldBlockPopup(openerURL)) {
+      // The standalone Co-browse WebState does not present infobar overlays, so
+      // drop blocked popups directly without invoking `HandlePopup()`.
+      return nullptr;
+    }
+  }
 
-  [_containerHandler
-      animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
-                               duration:kSheetDetentAnimationDuration
-                                  curve:UIViewAnimationCurveEaseInOut];
+  [self openURLInNewTab:URL userInitiated:initiatedByUser];
 
   return nullptr;
 }
@@ -319,6 +317,43 @@
 }
 
 #pragma mark - Private helpers
+
+// Opens `URL` in a new regular tab as a renderer-initiated link navigation
+// with an empty referrer so the AIM query URL is not leaked, records the link
+// click when `userInitiated` is YES, and minimizes or closes the assistant.
+- (void)openURLInNewTab:(const GURL&)URL userInitiated:(BOOL)userInitiated {
+  if (!_urlLoader) {
+    return;
+  }
+  if (userInitiated) {
+    [self.metricsRecorder recordLinkClicked];
+  }
+  // Capture `URLLoader` and build `params` locally before terminating or
+  // minimizing so ephemeral dismissal is attributed to `kSheetLinkClick` rather
+  // than a tab change; ephemeral termination synchronously stops the
+  // coordinator and calls `-disconnect`, which clears `_urlLoader` and resets
+  // `_webState`.
+  UrlLoadingBrowserAgent* URLLoader = _urlLoader;
+  // Cobrowse is not supported in incognito, so new tabs are always opened in
+  // regular mode.
+  UrlLoadParams params = UrlLoadParams::InNewTab(URL);
+  params.web_params.is_renderer_initiated = true;
+  params.web_params.transition_type = ui::PAGE_TRANSITION_LINK;
+  params.web_params.referrer = web::Referrer();
+  params.user_initiated = userInitiated;
+  if (IsEphemeralBottomSheetEnabled()) {
+    if (_cobrowseBrowserAgent) {
+      _cobrowseBrowserAgent->TerminateSession(
+          AssistantAimDismissalReason::kSheetLinkClick);
+    }
+  } else {
+    [_containerHandler
+        animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
+                                 duration:kSheetDetentAnimationDuration
+                                    curve:UIViewAnimationCurveEaseInOut];
+  }
+  URLLoader->Load(params);
+}
 
 // Loads the URL defined in the cobrowse context.
 - (void)loadAIMURL {
@@ -500,7 +535,7 @@
   if (webFrame->IsMainFrame()) {
     // Stop the handshake timer if the user navigated away from an AIM page.
     const GURL URL = _webState->GetLastCommittedURL();
-    if (!IsAimURL(URL) && !IsAimZeroStateURL(URL)) {
+    if (!IsAimOrZeroStateURL(URL)) {
       _handshakeTimer.Stop();
       _capabilities = std::nullopt;
       return;
@@ -540,7 +575,7 @@
 
   // Do not send a handshake ping if the user is no longer on an AIM page.
   const GURL URL = _webState->GetLastCommittedURL();
-  if (!IsAimURL(URL) && !IsAimZeroStateURL(URL)) {
+  if (!IsAimOrZeroStateURL(URL)) {
     _handshakeTimer.Stop();
     return;
   }
@@ -658,7 +693,7 @@
   GURL url = webState->GetVisibleURL();
   CobrowseContext* context = [[CobrowseContext alloc] initWithURL:url];
 
-  if (IsAimURL(url) || IsAimZeroStateURL(url)) {
+  if (IsAimOrZeroStateURL(url)) {
     _context = context;
     if (_cobrowseBrowserAgent) {
       _cobrowseBrowserAgent->SetCobrowseContext(_context);

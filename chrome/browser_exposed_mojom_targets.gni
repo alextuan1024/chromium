@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 #
 
+import("//chrome/browser/ttc/core/buildflags.gni")
 import("//ui/webui/webui_features.gni")
 
 # This file represents global knowledge about all the mojom targets building
@@ -22,14 +23,18 @@ browser_exposed_mojom_targets = [
   "//chrome/browser/contextual_cueing/internals:mojo_bindings",
   "//chrome/browser/contextual_tasks:mojo_bindings",
   "//chrome/browser/glic:mojo_bindings",
+  "//chrome/browser/launchpad/mojom:mojo_bindings",
   "//chrome/browser/lens/core/mojom:mojo_bindings",
   "//chrome/browser/media:mojo_bindings",
+  "//chrome/browser/new_tab_page/modules/chrome_shortcuts:mojo_bindings",
   "//chrome/browser/new_tab_page/modules/file_suggestion:mojo_bindings",
   "//chrome/browser/new_tab_page/modules/v2/calendar:mojo_bindings",
   "//chrome/browser/new_tab_page/modules/v2/most_relevant_tab_resumption:mojo_bindings",
+  "//chrome/browser/new_tab_page/modules/widget_platform:mojo_bindings",
   "//chrome/browser/resource_coordinator:mojo_bindings",
   "//chrome/browser/resources/certificate_manager:mojom",
   "//chrome/browser/ui/webui/access_code_cast:mojo_bindings",
+  "//chrome/browser/ui/webui/actor_task/side_panel:mojo_bindings",
   "//chrome/browser/ui/webui/app_home:mojo_bindings",
   "//chrome/browser/ui/webui/app_service_internals:mojo_bindings",
   "//chrome/browser/ui/webui/bluetooth_internals:mojo_bindings",
@@ -37,6 +42,7 @@ browser_exposed_mojom_targets = [
   "//chrome/browser/ui/webui/content_settings:mojo_bindings",
   "//chrome/browser/ui/webui/critical_actions:mojo_bindings",
   "//chrome/browser/ui/webui/customize_buttons:mojo_bindings",
+  "//chrome/browser/ui/webui/customize_toolbar:mojo_bindings",
   "//chrome/browser/ui/webui/default_browser:modal_mojo_bindings",
   "//chrome/browser/ui/webui/discards:mojo_bindings",
   "//chrome/browser/ui/webui/downloads:mojo_bindings",
@@ -64,7 +70,6 @@ browser_exposed_mojom_targets = [
   "//chrome/browser/ui/webui/segmentation_internals:mojo_bindings",
   "//chrome/browser/ui/webui/settings/search/mojom:mojom",
   "//chrome/browser/ui/webui/side_panel/bookmarks:mojo_bindings",
-  "//chrome/browser/ui/webui/side_panel/comments:mojo_bindings",
   "//chrome/browser/ui/webui/side_panel/customize_chrome:mojo_bindings",
   "//chrome/browser/ui/webui/side_panel/reading_list:mojo_bindings",
   "//chrome/browser/ui/webui/signin/batch_upload:mojo_bindings",
@@ -89,7 +94,6 @@ browser_exposed_mojom_targets = [
   "//chrome/common/read_anything:mojo_bindings",
   "//chrome/common/compose:mojo_bindings",
   "//chrome/common/importer:interfaces",
-  "//components/record_replay/core/common:mojom",
   "//chrome/common/search:mojo_bindings",
   "//chrome/services/file_util/public/mojom:mojom",
   "//components/media_gallery_util/public/mojom:mojom",
@@ -122,7 +126,6 @@ browser_exposed_mojom_targets = [
   "//components/guest_contents/common:mojom",
   "//components/guest_view/common:mojom",
   "//components/heap_profiling/in_process:mojom",
-  "//components/history_clusters/history_clusters_internals/webui:mojo_bindings",
   "//components/history_clusters/public/mojom:mojo_bindings",
   "//components/language_detection/content/common:common",
   "//components/lens:lens_mojo",
@@ -365,8 +368,14 @@ if (!is_chromeos) {
       [ "//ui/webui/resources/cr_components/signin:mojo_bindings" ]
 }
 
+if (enable_ttc_debug_tools) {
+  browser_exposed_mojom_targets +=
+      [ "//chrome/browser/ttc/debug:mojo_bindings" ]
+}
+
 if (enable_webui_ntp) {
   browser_exposed_mojom_targets += [
+    "//chrome/browser/new_tab_page/modules/widget_platform/widgets/recently_closed:mojo_bindings",
     "//chrome/browser/ui/webui/new_tab_page_third_party:mojo_bindings",
     "//chrome/browser/ui/webui/new_tab_page:mojo_bindings",
     "//chrome/browser/ui/webui/new_tab_page/action_chips:mojo_bindings",

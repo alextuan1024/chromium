@@ -9,6 +9,8 @@
 
 #include <array>
 #include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,10 +37,10 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/string_util_win.h"
-#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/threading/scoped_blocking_call.h"
 #include "base/threading/scoped_thread_priority.h"
+#include "base/timer/elapsed_timer.h"
 #include "base/types/expected.h"
 #include "base/types/expected_macros.h"
 #include "base/types/optional_util.h"
@@ -195,31 +197,41 @@ SecurityStatusOr<void> SetNCryptProperty(NCRYPT_HANDLE handle,
                            : base::unexpected(status);
 }
 
+SecurityStatusOr<void> SetNCryptStringProperty(
+    NCRYPT_HANDLE handle,
+    LPCWSTR property,
+    base::span<const wchar_t> value_with_nul) {
+  CHECK(!value_with_nul.empty() && value_with_nul.back() == L'\0');
+  base::span<const uint8_t> bytes = base::as_bytes(value_with_nul);
+  SECURITY_STATUS status =
+      NCryptSetProperty(handle, property, const_cast<PBYTE>(bytes.data()),
+                        base::checked_cast<DWORD>(bytes.size()), /*dwFlags=*/0);
+  return SUCCEEDED(status) ? SecurityStatusOr<void>()
+                           : base::unexpected(status);
+}
+
 // Logs `status` and `selected_algorithm` to an error histogram capturing that
 // `operation` failed for a TPM-backed key.
-void LogTPMOperationError(TPMOperation operation,
+void LogTPMOperationError(UnexportableKeyOperation operation,
                           HRESULT status,
                           std::optional<sign::SignatureKind> selected_algorithm,
                           bool open_storage_provider_error = false) {
-  static constexpr char kTPMOperationErrorHistogramFormat[] =
-      "Crypto.TPMOperation.Win.%s%s.Error";
   // There are two cases that can be recorded without a `selected_algorithm`:
   //    1- OpenStorageProvider errors because these happen before an algorithm
   //       is chosen.
   //    2- Errors during `kWrappedKeyCreation` TPM operation.
   if (!open_storage_provider_error) {
     CHECK_EQ(!selected_algorithm.has_value(),
-             (operation == TPMOperation::kWrappedKeyCreation ||
-              operation == TPMOperation::kWrappedAttestationKeyCreation));
+             (operation == UnexportableKeyOperation::kWrappedKeyCreation ||
+              operation ==
+                  UnexportableKeyOperation::kWrappedAttestationKeyCreation));
   }
 
   std::string algorithm_string =
       selected_algorithm ? AlgorithmToString(*selected_algorithm) : "";
-  base::UmaHistogramSparse(
-      base::StringPrintf(kTPMOperationErrorHistogramFormat,
-                         OperationToString(operation).c_str(),
-                         algorithm_string.c_str()),
-      status);
+  base::UmaHistogramSparse(absl::StrFormat("Crypto.TPMOperation.Win.%v%s.Error",
+                                           operation, algorithm_string),
+                           status);
 }
 
 // BCryptAlgorithmFor returns the BCrypt algorithm ID for the given Chromium
@@ -232,8 +244,57 @@ std::optional<LPCWSTR> BCryptAlgorithmFor(sign::SignatureKind algo) {
     case sign::ECDSA_SHA256:
       return BCRYPT_ECDSA_P256_ALGORITHM;
 
+    case sign::ECDSA_SHA384:
+      return BCRYPT_ECDSA_P384_ALGORITHM;
+
     default:
       return std::nullopt;
+  }
+}
+
+// The curve-specific constants of an ECDSA signing algorithm.
+struct EcdsaCurve {
+  // `dwMagic` of a `BCRYPT_ECCKEY_BLOB` holding a public key on this curve.
+  uint32_t public_magic = 0;
+  // Value of `NCRYPT_ECC_CURVE_NAME_PROPERTY` for keys on this curve.
+  std::wstring_view curve_name;
+  // Size of a field element in bytes.
+  size_t field_size = 0;
+  // The hash that the signing algorithm pairs with this curve.
+  hash::HashKind hash = hash::kSha256;
+  // The same hash as a TPM algorithm ID.
+  tpm::TpmAlgHash tpm_hash = tpm::TPM_ALG_SHA256;
+  // Imports an X9.62 point on this curve.
+  std::optional<keypair::PublicKey> (*from_x962_point)(
+      base::span<const uint8_t>) = nullptr;
+};
+
+// `algo` must be `ECDSA_SHA256`, `ECDSA_SHA384` or `ECDSA_SHA512`.
+EcdsaCurve EcdsaCurveFor(sign::SignatureKind algo) {
+  switch (algo) {
+    case sign::ECDSA_SHA256:
+      return {.public_magic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
+              .curve_name = BCRYPT_ECC_CURVE_NISTP256,
+              .field_size = 32,
+              .hash = hash::kSha256,
+              .tpm_hash = tpm::TPM_ALG_SHA256,
+              .from_x962_point = &keypair::PublicKey::FromEcP256Point};
+    case sign::ECDSA_SHA384:
+      return {.public_magic = BCRYPT_ECDSA_PUBLIC_P384_MAGIC,
+              .curve_name = BCRYPT_ECC_CURVE_NISTP384,
+              .field_size = 48,
+              .hash = hash::kSha384,
+              .tpm_hash = tpm::TPM_ALG_SHA384,
+              .from_x962_point = &keypair::PublicKey::FromEcP384Point};
+    case sign::ECDSA_SHA512:
+      return {.public_magic = BCRYPT_ECDSA_PUBLIC_P521_MAGIC,
+              .curve_name = BCRYPT_ECC_CURVE_NISTP521,
+              .field_size = 66,
+              .hash = hash::kSha512,
+              .tpm_hash = tpm::TPM_ALG_SHA512,
+              .from_x962_point = &keypair::PublicKey::FromEcP521Point};
+    default:
+      NOTREACHED();
   }
 }
 
@@ -258,7 +319,8 @@ std::optional<sign::SignatureKind> GetBestSupported(
       //
       // https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptisalgsupported#return-value
       if (status != NTE_NOT_SUPPORTED) {
-        LogTPMOperationError(TPMOperation::kSelectAlgorithm, status, algo);
+        LogTPMOperationError(UnexportableKeyOperation::kSelectAlgorithm, status,
+                             algo);
       }
       continue;
     }
@@ -335,6 +397,67 @@ SecurityStatusOr<std::vector<uint8_t>> ExportKey(NCRYPT_KEY_HANDLE key,
   return output;
 }
 
+SecurityStatusOr<std::vector<uint8_t>> SignMldsa(
+    NCRYPT_KEY_HANDLE key,
+    base::span<const uint8_t> message) {
+  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                base::BlockingType::WILL_BLOCK);
+  // ML-DSA signs the message itself, so `NCryptSignHash()` takes it in place of
+  // a hash. Null padding info selects pure ML-DSA with an empty context.
+  DWORD signature_size = 0;
+  SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();
+  SECURITY_STATUS status = NCryptSignHash(
+      key, /*pPaddingInfo=*/nullptr, const_cast<BYTE*>(message.data()),
+      base::checked_cast<DWORD>(message.size()), /*pbSignature=*/nullptr,
+      /*cbSignature=*/0, &signature_size, NCRYPT_SILENT_FLAG);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  std::vector<uint8_t> signature(signature_size);
+  status = NCryptSignHash(
+      key, /*pPaddingInfo=*/nullptr, const_cast<BYTE*>(message.data()),
+      base::checked_cast<DWORD>(message.size()), signature.data(),
+      signature.size(), &signature_size, NCRYPT_SILENT_FLAG);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  signature.resize(signature_size);
+  return signature;
+}
+
+SecurityStatusOr<keypair::PublicKey> ExportMldsaPublicKey(
+    NCRYPT_KEY_HANDLE key,
+    sign::SignatureKind signature_kind) {
+  // The blob is a `BCRYPT_PQDSA_KEY_BLOB` header, followed by the parameter set
+  // name and the raw public key.
+  // https://learn.microsoft.com/en-us/windows/win32/seccng/bcrypt/ns-bcrypt-bcrypt_pqdsa_key_blob
+  ASSIGN_OR_RETURN(const std::vector<uint8_t> blob,
+                   ExportKey(key, BCRYPT_PQDSA_PUBLIC_BLOB));
+  base::SpanReader reader(base::span{blob});
+  const auto header = reader.ReadNativeEndian<BCRYPT_PQDSA_KEY_BLOB>();
+  if (!header || !reader.Skip(header->cbParameterSet)) {
+    return base::unexpected(NTE_FAIL);
+  }
+  std::optional<keypair::PublicKey> public_key;
+  switch (signature_kind) {
+    case sign::MLDSA_44:
+      public_key =
+          keypair::PublicKey::FromMldsa44PublicKey(reader.remaining_span());
+      break;
+    case sign::MLDSA_65:
+      public_key =
+          keypair::PublicKey::FromMldsa65PublicKey(reader.remaining_span());
+      break;
+    case sign::MLDSA_87:
+      public_key =
+          keypair::PublicKey::FromMldsa87PublicKey(reader.remaining_span());
+      break;
+    default:
+      NOTREACHED();
+  }
+  return base::OptionalToExpected(std::move(public_key), NTE_FAIL);
+}
+
 // Returns whether the provider of `provider_type` can create an ML-DSA-65 key
 // with `creation_flags` and sign with it, or the first step that failed.
 internal::WinMldsaSupport ProbeMldsaSupport(ProviderType provider_type,
@@ -371,121 +494,134 @@ internal::WinMldsaSupport ProbeMldsaSupport(ProviderType provider_type,
     return WinMldsaSupport::kKeyCreationFailed;
   }
 
-  // ML-DSA signs the message itself, so `NCryptSignHash()` takes it in place of
-  // a hash. Null padding info selects pure ML-DSA with an empty context.
   std::array<uint8_t, 4> message = {1, 2, 3, 4};
-  DWORD signature_size = 0;
-  if (FAILED(NCryptSignHash(key.get(), /*pPaddingInfo=*/nullptr, message.data(),
-                            message.size(), /*pbSignature=*/nullptr,
-                            /*cbSignature=*/0, &signature_size,
-                            NCRYPT_SILENT_FLAG))) {
-    return WinMldsaSupport::kSigningFailed;
-  }
-  std::vector<uint8_t> signature(signature_size);
-  if (FAILED(NCryptSignHash(key.get(), /*pPaddingInfo=*/nullptr, message.data(),
-                            message.size(), signature.data(), signature.size(),
-                            &signature_size, NCRYPT_SILENT_FLAG))) {
-    return WinMldsaSupport::kSigningFailed;
-  }
-  signature.resize(signature_size);
-
-  // The blob is a `BCRYPT_PQDSA_KEY_BLOB` header, followed by the parameter set
-  // name and the raw public key.
-  // https://learn.microsoft.com/en-us/windows/win32/seccng/bcrypt/ns-bcrypt-bcrypt_pqdsa_key_blob
-  ASSIGN_OR_RETURN(const std::vector<uint8_t> blob,
-                   ExportKey(key.get(), BCRYPT_PQDSA_PUBLIC_BLOB), [](auto) {
-                     return WinMldsaSupport::kPublicKeyExportFailed;
-                   });
-  base::SpanReader reader(base::span{blob});
-  const auto header = reader.ReadNativeEndian<BCRYPT_PQDSA_KEY_BLOB>();
-  if (!header || !reader.Skip(header->cbParameterSet)) {
-    return WinMldsaSupport::kPublicKeyExportFailed;
-  }
+  ASSIGN_OR_RETURN(
+      const std::vector<uint8_t> signature, SignMldsa(key.get(), message),
+      [](SECURITY_STATUS) { return WinMldsaSupport::kSigningFailed; });
   ASSIGN_OR_RETURN(
       const keypair::PublicKey public_key,
-      keypair::PublicKey::FromMldsa65PublicKey(reader.remaining_span()),
-      [] { return WinMldsaSupport::kPublicKeyExportFailed; });
+      ExportMldsaPublicKey(key.get(), sign::MLDSA_65),
+      [](SECURITY_STATUS) { return WinMldsaSupport::kPublicKeyExportFailed; });
 
   return sign::Verify(sign::MLDSA_65, public_key, message, signature)
              ? WinMldsaSupport::kSupported
              : WinMldsaSupport::kVerificationFailed;
 }
 
-std::optional<std::vector<uint8_t>> GetP256ECDSASPKI(NCRYPT_KEY_HANDLE key) {
-  ASSIGN_OR_RETURN(const std::vector<uint8_t> pub_key,
-                   ExportKey(key, BCRYPT_ECCPUBLIC_BLOB),
-                   [](auto) { return std::nullopt; });
+// Parses the public key in `blob`, the `BCRYPT_ECCPUBLIC_BLOB` exported from
+// `key`, or returns nullopt if it is not on the curve of `algo`.
+std::optional<keypair::PublicKey> EcdsaPublicKeyFromBlob(
+    NCRYPT_KEY_HANDLE key,
+    base::span<const uint8_t> blob,
+    sign::SignatureKind algo) {
+  const EcdsaCurve curve = EcdsaCurveFor(algo);
 
   // The exported key is a `BCRYPT_ECCKEY_BLOB` followed by the bytes of the
   // public key itself.
   // https://docs.microsoft.com/en-us/windows/win32/api/bcrypt/ns-bcrypt-bcrypt_ecckey_blob
-  base::SpanReader reader(base::span{pub_key});
+  base::SpanReader reader(blob);
   ASSIGN_OR_RETURN(const auto header,
                    reader.ReadNativeEndian<BCRYPT_ECCKEY_BLOB>());
   base::span key_bytes = reader.remaining_span();
   // |cbKey| is documented[1] as "the length, in bytes, of the key". It is
   // not. For ECDSA public keys it is the length of a field element.
-  if ((header.dwMagic != BCRYPT_ECDSA_PUBLIC_P256_MAGIC &&
+  if ((header.dwMagic != curve.public_magic &&
        header.dwMagic != BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC) ||
-      header.cbKey != 256 / 8 || key_bytes.size() != 64) {
+      header.cbKey != curve.field_size ||
+      key_bytes.size() != 2 * curve.field_size) {
     return std::nullopt;
   }
 
-  // Sometimes NCrypt will return a generic dwMagic even when asked for a P-256
-  // key. In that case, do extra validation to make sure that `key` is in fact
-  // a P-256 key.
+  // Sometimes NCrypt will return a generic dwMagic even when asked for a
+  // specific curve. In that case, do extra validation to make sure that `key`
+  // is in fact on the expected curve.
   if (header.dwMagic == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC) {
     if (GetKeyStringProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY) !=
-        BCRYPT_ECC_CURVE_NISTP256) {
+        curve.curve_name) {
       return std::nullopt;
     }
   }
 
-  std::array<uint8_t, 1 + 32 + 32> x962 = {POINT_CONVERSION_UNCOMPRESSED};
-  base::span(x962).last<64>().copy_from(key_bytes);
+  std::vector<uint8_t> x962 = {POINT_CONVERSION_UNCOMPRESSED};
+  x962.append_range(key_bytes);
 
-  return keypair::PublicKey::FromEcP256Point(x962).transform(
-      [](const auto& key) { return key.ToSubjectPublicKeyInfo(); });
+  return curve.from_x962_point(x962);
 }
 
-std::optional<std::vector<uint8_t>> GetRSASPKI(NCRYPT_KEY_HANDLE key) {
+// Returns the SPKI of the public key in `blob`, the `BCRYPT_ECCPUBLIC_BLOB`
+// exported from `key`, or nullopt if it is not on the curve of `algo`.
+std::optional<std::vector<uint8_t>> EcdsaSpkiFromBlob(
+    NCRYPT_KEY_HANDLE key,
+    base::span<const uint8_t> blob,
+    sign::SignatureKind algo) {
+  return EcdsaPublicKeyFromBlob(key, blob, algo).transform([](const auto& key) {
+    return key.ToSubjectPublicKeyInfo();
+  });
+}
+
+SecurityStatusOr<keypair::PublicKey> ExportEcdsaPublicKey(
+    NCRYPT_KEY_HANDLE key,
+    sign::SignatureKind algo) {
+  ASSIGN_OR_RETURN(const std::vector<uint8_t> blob,
+                   ExportKey(key, BCRYPT_ECCPUBLIC_BLOB));
+  return base::OptionalToExpected(EcdsaPublicKeyFromBlob(key, blob, algo),
+                                  NTE_FAIL);
+}
+
+// Returns the SPKI of `key`, or nullopt if it is not an ECDSA key on the curve
+// of `algo`.
+std::optional<std::vector<uint8_t>> GetECDSASPKI(NCRYPT_KEY_HANDLE key,
+                                                 sign::SignatureKind algo) {
+  return base::OptionalFromExpected(ExportEcdsaPublicKey(key, algo))
+      .transform([](const auto& key) { return key.ToSubjectPublicKeyInfo(); });
+}
+
+SecurityStatusOr<keypair::PublicKey> ExportRsaPublicKey(NCRYPT_KEY_HANDLE key) {
   ASSIGN_OR_RETURN(const std::vector<uint8_t> pub_key,
-                   ExportKey(key, BCRYPT_RSAPUBLIC_BLOB),
-                   [](auto) { return std::nullopt; });
+                   ExportKey(key, BCRYPT_RSAPUBLIC_BLOB));
 
   // The exported key is a `BCRYPT_RSAKEY_BLOB` followed by the bytes of the
   // key itself.
   // https://docs.microsoft.com/en-us/windows/win32/api/bcrypt/ns-bcrypt-bcrypt_rsakey_blob
   base::SpanReader reader(base::span{pub_key});
-  ASSIGN_OR_RETURN(const auto header,
-                   reader.ReadNativeEndian<BCRYPT_RSAKEY_BLOB>());
+  const auto header = reader.ReadNativeEndian<BCRYPT_RSAKEY_BLOB>();
+  if (!header) {
+    return base::unexpected(NTE_FAIL);
+  }
   base::span key_bytes = reader.remaining_span();
-  if (header.Magic != static_cast<ULONG>(BCRYPT_RSAPUBLIC_MAGIC)) {
-    return std::nullopt;
+  if (header->Magic != static_cast<ULONG>(BCRYPT_RSAPUBLIC_MAGIC)) {
+    return base::unexpected(NTE_FAIL);
   }
 
   if (key_bytes.size() <
-      base::ClampedNumeric<size_t>(header.cbPublicExp) + header.cbModulus) {
-    return std::nullopt;
+      base::ClampedNumeric<size_t>(header->cbPublicExp) + header->cbModulus) {
+    return base::unexpected(NTE_FAIL);
   }
 
-  auto [e_bytes, rest_bytes] = key_bytes.split_at(header.cbPublicExp);
-  auto n_bytes = rest_bytes.first(header.cbModulus);
+  auto [e_bytes, rest_bytes] = key_bytes.split_at(header->cbPublicExp);
+  auto n_bytes = rest_bytes.first(header->cbModulus);
 
-  return keypair::PublicKey::FromRsaPublicKeyComponents(n_bytes, e_bytes)
+  return base::OptionalToExpected(
+      keypair::PublicKey::FromRsaPublicKeyComponents(n_bytes, e_bytes),
+      NTE_FAIL);
+}
+
+std::optional<std::vector<uint8_t>> GetRSASPKI(NCRYPT_KEY_HANDLE key) {
+  return base::OptionalFromExpected(ExportRsaPublicKey(key))
       .transform([](const auto& key) { return key.ToSubjectPublicKeyInfo(); });
 }
 
 SecurityStatusOr<std::vector<uint8_t>> SignECDSA(
     NCRYPT_KEY_HANDLE key,
+    sign::SignatureKind algo,
     base::span<const uint8_t> data) {
   base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
                                                 base::BlockingType::WILL_BLOCK);
 
-  std::array<uint8_t, hash::kSha256Size> digest = hash::Sha256(data);
-  // The signature is written as a pair of big-endian field elements for P-256
-  // ECDSA.
-  std::vector<uint8_t> sig(64);
+  const EcdsaCurve curve = EcdsaCurveFor(algo);
+  std::vector<uint8_t> digest = hash::Hash(curve.hash, data);
+  // The signature is written as a pair of big-endian field elements.
+  std::vector<uint8_t> sig(2 * curve.field_size);
   DWORD sig_size;
   {
     SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();
@@ -498,7 +634,7 @@ SecurityStatusOr<std::vector<uint8_t>> SignECDSA(
   }
   CHECK_EQ(sig.size(), sig_size);
 
-  auto [r_bytes, s_bytes] = base::span(sig).split_at<32>();
+  auto [r_bytes, s_bytes] = base::span(sig).split_at(curve.field_size);
   return base::OptionalToExpected(
       ConvertEcdsaRawComponentsToDer(r_bytes, s_bytes), NTE_FAIL);
 }
@@ -542,9 +678,10 @@ ScopedNCryptKey LoadWrappedKey(base::span<const uint8_t> wrapped,
       NCryptOpenStorageProvider(ScopedNCryptProvider::Receiver(provider).get(),
                                 GetWindowsIdentifierForProvider(provider_type),
                                 /*flags=*/0);
-  TPMOperation operation = usage == KeyUsage::kAttestation
-                               ? TPMOperation::kWrappedAttestationKeyCreation
-                               : TPMOperation::kWrappedKeyCreation;
+  UnexportableKeyOperation operation =
+      usage == KeyUsage::kAttestation
+          ? UnexportableKeyOperation::kWrappedAttestationKeyCreation
+          : UnexportableKeyOperation::kWrappedKeyCreation;
   if (FAILED(status)) {
     LogTPMOperationError(operation, status, std::nullopt,
                          /*open_storage_provider_error=*/true);
@@ -623,7 +760,8 @@ std::vector<uint8_t> BuildWrappedAttestationKey(
   return wrapped_key;
 }
 
-// ECDSASigningKey wraps a P-256 ECDSA key stored in the given provider.
+// ECDSASigningKey wraps a P-256 or P-384 ECDSA key stored in the given
+// provider.
 class ECDSASigningKey : public WinKeyImpl<UnexportableSigningKey> {
  public:
   ECDSASigningKey(ProviderType provider_type, KeyDetails details)
@@ -632,10 +770,10 @@ class ECDSASigningKey : public WinKeyImpl<UnexportableSigningKey> {
   std::optional<std::vector<uint8_t>> SignSlowly(
       base::span<const uint8_t> data) override {
     return base::OptionalFromExpected(
-        SignECDSA(key_.get(), data)
+        SignECDSA(key_.get(), Algorithm(), data)
             .transform_error([&](SECURITY_STATUS status) {
-              LogTPMOperationError(TPMOperation::kMessageSigning, status,
-                                   Algorithm());
+              LogTPMOperationError(UnexportableKeyOperation::kMessageSigning,
+                                   status, Algorithm());
               return status;
             }));
   }
@@ -653,8 +791,8 @@ class RSASigningKey : public WinKeyImpl<UnexportableSigningKey> {
       base::span<const uint8_t> data) override {
     return base::OptionalFromExpected(
         SignRSA(key_.get(), data).transform_error([&](SECURITY_STATUS status) {
-          LogTPMOperationError(TPMOperation::kMessageSigning, status,
-                               Algorithm());
+          LogTPMOperationError(UnexportableKeyOperation::kMessageSigning,
+                               status, Algorithm());
           return status;
         }));
   }
@@ -748,25 +886,27 @@ std::optional<UINT32> GetTpmVersion() {
   return tpm_version;
 }
 
-// Maps a TPM operation (represented by a TPM command) to a TPMOperation enum.
+// Maps a TPM operation (represented by a TPM command) to a
+// UnexportableKeyOperation enum.
 //
 // NOTE: Right now only restricted signing keys directly issue commands to the
 // TPM. Regular signing keys are completely supported by the higher level NCrypt
 // library. The mapping here needs to be changed should this cease to be the
 // case.
-std::optional<TPMOperation> TpmCommandToOperation(tpm::TpmCommand command) {
+std::optional<UnexportableKeyOperation> TpmCommandToOperation(
+    tpm::TpmCommand command) {
   switch (command) {
     case tpm::TpmCommand::kCreate:
     case tpm::TpmCommand::kCreatePrimary:
-      return TPMOperation::kNewAttestationKeyCreation;
+      return UnexportableKeyOperation::kNewAttestationKeyCreation;
     case tpm::TpmCommand::kSign:
-      return TPMOperation::kRestrictedMessageSigning;
+      return UnexportableKeyOperation::kRestrictedMessageSigning;
 
     case tpm::TpmCommand::kHash:
     case tpm::TpmCommand::kHashSequenceStart:
     case tpm::TpmCommand::kSequenceComplete:
     case tpm::TpmCommand::kSequenceUpdate:
-      return TPMOperation::kMessageHashing;
+      return UnexportableKeyOperation::kMessageHashing;
     case tpm::TpmCommand::kFlushContext:
       return std::nullopt;
   }
@@ -844,7 +984,8 @@ std::optional<std::vector<uint8_t>> SubmitTbsCommand(
   if (tbs_result != TBS_SUCCESS) {
     base::UmaHistogramSparse("Crypto.TPMOperation.Win.TbsSubmitCommand.Error",
                              tbs_result);
-    ASSIGN_OR_RETURN(TPMOperation op, TpmCommandToOperation(command));
+    ASSIGN_OR_RETURN(UnexportableKeyOperation op,
+                     TpmCommandToOperation(command));
     LogTPMOperationError(op, tbs_result, algorithm);
     return std::nullopt;
   }
@@ -886,9 +1027,6 @@ struct HashResult {
 constexpr std::optional<hash::HashKind> ToHashKind(
     sign::SignatureKind algorithm) {
   switch (algorithm) {
-    case sign::RSA_PKCS1_SHA1:
-    case sign::ECDSA_SHA1:
-      return hash::kSha1;
     case sign::RSA_PKCS1_SHA256:
     case sign::ECDSA_SHA256:
     case sign::RSA_PSS_SHA256:
@@ -901,6 +1039,8 @@ constexpr std::optional<hash::HashKind> ToHashKind(
     case sign::ECDSA_SHA512:
     case sign::RSA_PSS_SHA512:
       return hash::kSha512;
+    case sign::RSA_PKCS1_SHA1:
+    case sign::ECDSA_SHA1:
     case sign::ED25519:
     case sign::MLDSA_44:
     case sign::MLDSA_65:
@@ -1019,19 +1159,18 @@ std::optional<std::vector<uint8_t>> ConvertRawToTpmtSignature(
     sign::SignatureKind alg,
     base::span<const uint8_t> raw_sig) {
   switch (alg) {
-    case sign::ECDSA_SHA256: {
-      static constexpr size_t kPrimeSize = 32;
-      if (raw_sig.size() != kPrimeSize * 2) {
+    case sign::ECDSA_SHA256:
+    case sign::ECDSA_SHA384: {
+      const EcdsaCurve curve = EcdsaCurveFor(alg);
+      if (raw_sig.size() != 2 * curve.field_size) {
         return std::nullopt;
       }
-      auto sig_span = base::span<const uint8_t, kPrimeSize * 2>(raw_sig);
-      auto [r_bytes, s_bytes] = sig_span.split_at<kPrimeSize>();
+      auto [r_bytes, s_bytes] = raw_sig.split_at(curve.field_size);
 
-      constexpr size_t kEcdsaTpmSigSize = 2 + 2 + 2 * (2 + kPrimeSize);
-      std::vector<uint8_t> signature(kEcdsaTpmSigSize);
+      std::vector<uint8_t> signature(2 + 2 + 2 * (2 + curve.field_size));
       base::SpanWriter<uint8_t> sig_writer(signature);
       sig_writer.WriteEnumBigEndian(tpm::TPM_ALG_ECDSA);
-      sig_writer.WriteEnumBigEndian(tpm::TPM_ALG_SHA256);
+      sig_writer.WriteEnumBigEndian(curve.tpm_hash);
       WriteTpm2b(sig_writer, r_bytes);
       WriteTpm2b(sig_writer, s_bytes);
       CHECK_EQ(sig_writer.remaining(), 0u);
@@ -1171,8 +1310,8 @@ class AttestationKeyWin : public WinKeyImpl<UnexportableAttestationKey> {
     };
 
     // Pre-allocate a 1024-byte buffer which is sufficient for ECDSA P-256
-    // (~330 bytes) and RSA 2048 (~730 bytes) attestation statements. This
-    // avoids an extra TPM transaction for size querying.
+    // (~330 bytes), ECDSA P-384 and RSA 2048 (~730 bytes) attestation
+    // statements. This avoids an extra TPM transaction for size querying.
     std::vector<uint8_t> claim_blob(1024);
     DWORD bytes_written = 0;
     SECURITY_STATUS status = NCryptCreateClaim(
@@ -1181,7 +1320,7 @@ class AttestationKeyWin : public WinKeyImpl<UnexportableAttestationKey> {
         static_cast<DWORD>(claim_blob.size()), &bytes_written, /*dwFlags=*/0);
 
     if (FAILED(status)) {
-      LogTPMOperationError(TPMOperation::kKeyCertification, status,
+      LogTPMOperationError(UnexportableKeyOperation::kKeyCertification, status,
                            Algorithm());
       return std::nullopt;
     }
@@ -1312,7 +1451,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
           ScopedNCryptProvider::Receiver(provider).get(),
           GetWindowsIdentifierForProvider(provider_type_), /*flags=*/0);
       if (FAILED(status)) {
-        LogTPMOperationError(TPMOperation::kSelectAlgorithm, status,
+        LogTPMOperationError(UnexportableKeyOperation::kSelectAlgorithm, status,
                              std::nullopt,
                              /*open_storage_provider_error=*/true);
         return std::nullopt;
@@ -1334,7 +1473,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
           ScopedNCryptProvider::Receiver(provider).get(),
           GetWindowsIdentifierForProvider(provider_type_), /*flags=*/0);
       if (FAILED(status)) {
-        LogTPMOperationError(TPMOperation::kNewKeyCreation, status,
+        LogTPMOperationError(UnexportableKeyOperation::kNewKeyCreation, status,
                              std::nullopt,
                              /*open_storage_provider_error=*/true);
         return nullptr;
@@ -1343,14 +1482,15 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
 
     ASSIGN_OR_RETURN(sign::SignatureKind algo,
                      GetBestSupported(provider.get(), acceptable_algorithms),
-                     [] { return nullptr; });
+                     nullptr);
 
     ASSIGN_OR_RETURN(KeyDetails key_details,
                      GenerateKeyImpl(provider.get(), algo, KeyUsage::kSigning),
-                     [] { return nullptr; });
+                     nullptr);
 
     switch (algo) {
       case sign::ECDSA_SHA256:
+      case sign::ECDSA_SHA384:
         return std::make_unique<ECDSASigningKey>(provider_type_,
                                                  std::move(key_details));
       case sign::RSA_PKCS1_SHA256:
@@ -1393,25 +1533,27 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
           ScopedNCryptProvider::Receiver(provider).get(),
           GetWindowsIdentifierForProvider(provider_type_), /*flags=*/0);
       if (FAILED(status)) {
-        LogTPMOperationError(TPMOperation::kNewAttestationKeyCreation, status,
-                             std::nullopt,
-                             /*open_storage_provider_error=*/true);
+        LogTPMOperationError(
+            UnexportableKeyOperation::kNewAttestationKeyCreation, status,
+            std::nullopt,
+            /*open_storage_provider_error=*/true);
         return nullptr;
       }
     }
 
     ASSIGN_OR_RETURN(sign::SignatureKind algo,
                      GetBestSupported(provider.get(), acceptable_algorithms),
-                     [] { return nullptr; });
+                     nullptr);
 
     switch (algo) {
       case sign::ECDSA_SHA256:
+      case sign::ECDSA_SHA384:
         return GenerateAttestationKeyECDSA(provider.get(), algo);
       case sign::RSA_PKCS1_SHA256:
         return GenerateAttestationKeyRSA(provider.get(), algo);
       default:
         // `GetBestSupported()` only returns algorithms that
-        // `BCryptAlgorithmFor()` maps, which is exactly these two.
+        // `BCryptAlgorithmFor()` maps, which is exactly these three.
         NOTREACHED();
     }
   }
@@ -1427,15 +1569,15 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
                          provider, NCRYPT_PCP_PLATFORMHANDLE_PROPERTY),
                      [&](SECURITY_STATUS status) {
                        LogTPMOperationError(
-                           TPMOperation::kNewAttestationKeyCreation, status,
-                           algo);
+                           UnexportableKeyOperation::kNewAttestationKeyCreation,
+                           status, algo);
                        return nullptr;
                      });
 
     // 2. Construct and submit the TPM2_Create command to generate the AIK under
     // the ECC Storage Root Key (SRK).
     ASSIGN_OR_RETURN(hash::HashKind hash_kind, ToHashKind(algo), [&] {
-      LogTPMOperationError(TPMOperation::kNewAttestationKeyCreation,
+      LogTPMOperationError(UnexportableKeyOperation::kNewAttestationKeyCreation,
                            NTE_NOT_SUPPORTED, algo);
       return nullptr;
     });
@@ -1445,7 +1587,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
                                       tpm::BuildCreateEcdsaAikCommand(
                                           kEccSrkHandle, hash_kind),
                                       kMaxTpmResponseSize, algo),
-                     [] { return nullptr; });
+                     nullptr);
 
     // 3. Parse the TPM2_Create response to extract the public and private key
     // areas, falling back to a transient SRK if the persistent one is missing.
@@ -1456,7 +1598,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
                                return CreateAikUnderTransientSrk(
                                    error, h_context, algo);
                              })),
-                     [] { return nullptr; });
+                     nullptr);
 
     // 4. Build a BCRYPT_OPAQUE_KEY_BLOB (PCP_KEY_BLOB_WIN8) from the
     // TPM2_Create output and import it to obtain a functional key handle.
@@ -1472,7 +1614,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
       sign::SignatureKind algo) {
     ASSIGN_OR_RETURN(KeyDetails key_details,
                      GenerateKeyImpl(provider, algo, KeyUsage::kAttestation),
-                     [] { return nullptr; });
+                     nullptr);
 
     return std::make_unique<AttestationKeyWin>(provider_type_,
                                                std::move(key_details));
@@ -1486,9 +1628,9 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
                                             sign::SignatureKind algo,
                                             KeyUsage usage) {
     const bool is_attestation = usage == KeyUsage::kAttestation;
-    const TPMOperation creation_operation =
-        is_attestation ? TPMOperation::kNewAttestationKeyCreation
-                       : TPMOperation::kNewKeyCreation;
+    const UnexportableKeyOperation creation_operation =
+        is_attestation ? UnexportableKeyOperation::kNewAttestationKeyCreation
+                       : UnexportableKeyOperation::kNewKeyCreation;
 
     std::vector<uint8_t> key_id;
     ScopedNCryptKey key;
@@ -1560,22 +1702,24 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
       }
     }
     if (provider_type_ == ProviderType::kTPM) {
-      ASSIGN_OR_RETURN(key_id, ExportKey(key.get(), BCRYPT_OPAQUE_KEY_BLOB),
-                       [&](SECURITY_STATUS status) {
-                         LogTPMOperationError(
-                             is_attestation
-                                 ? TPMOperation::kWrappedAttestationKeyExport
-                                 : TPMOperation::kWrappedKeyExport,
-                             status, algo);
-                         return std::nullopt;
-                       });
+      ASSIGN_OR_RETURN(
+          key_id, ExportKey(key.get(), BCRYPT_OPAQUE_KEY_BLOB),
+          [&](SECURITY_STATUS status) {
+            LogTPMOperationError(
+                is_attestation
+                    ? UnexportableKeyOperation::kWrappedAttestationKeyExport
+                    : UnexportableKeyOperation::kWrappedKeyExport,
+                status, algo);
+            return std::nullopt;
+          });
     }
 
     ASSIGN_OR_RETURN(std::vector<uint8_t> spki,
                      [&]() -> std::optional<std::vector<uint8_t>> {
                        switch (algo) {
                          case sign::ECDSA_SHA256:
-                           return GetP256ECDSASPKI(key.get());
+                         case sign::ECDSA_SHA384:
+                           return GetECDSASPKI(key.get(), algo);
                          case sign::RSA_PKCS1_SHA256:
                            return GetRSASPKI(key.get());
                          default:
@@ -1601,18 +1745,30 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
       return std::nullopt;
     }
 
-    // The documentation suggests that |NCRYPT_ALGORITHM_PROPERTY| should return
-    // the original algorithm, i.e. |BCRYPT_ECDSA_P256_ALGORITHM| for ECDSA. But
+    // The documentation suggests that `NCRYPT_ALGORITHM_PROPERTY` should return
+    // the original algorithm, e.g. `BCRYPT_ECDSA_P256_ALGORITHM` for ECDSA. But
     // it actually returns just "ECDSA" for keys backed by the TPM.
     ASSIGN_OR_RETURN(
         std::wstring algorithm,
         GetKeyStringProperty(key.get(), NCRYPT_ALGORITHM_PROPERTY));
 
     if (algorithm == BCRYPT_ECDSA_P256_ALGORITHM ||
+        algorithm == BCRYPT_ECDSA_P384_ALGORITHM ||
         algorithm == BCRYPT_ECDSA_ALGORITHM) {
-      ASSIGN_OR_RETURN(std::vector<uint8_t> spki, GetP256ECDSASPKI(key.get()));
-      return KeyDetails{std::move(key), base::ToVector(wrapped),
-                        std::move(spki), sign::ECDSA_SHA256};
+      // Export the public key once: `EcdsaSpkiFromBlob()` checks the curve, so
+      // try each in turn.
+      ASSIGN_OR_RETURN(const std::vector<uint8_t> blob,
+                       ExportKey(key.get(), BCRYPT_ECCPUBLIC_BLOB),
+                       std::nullopt);
+      for (sign::SignatureKind algo :
+           {sign::ECDSA_SHA256, sign::ECDSA_SHA384}) {
+        if (std::optional<std::vector<uint8_t>> spki =
+                EcdsaSpkiFromBlob(key.get(), blob, algo)) {
+          return KeyDetails{std::move(key), base::ToVector(wrapped),
+                            std::move(*spki), algo};
+        }
+      }
+      return std::nullopt;
     }
 
     if (algorithm == BCRYPT_RSA_ALGORITHM) {
@@ -1627,11 +1783,11 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
   std::unique_ptr<UnexportableSigningKey> FromWrappedSigningKeySlowly(
       base::span<const uint8_t> wrapped) override {
     ASSIGN_OR_RETURN(KeyDetails key,
-                     FromWrappedKeyImpl(wrapped, KeyUsage::kSigning),
-                     [] { return nullptr; });
+                     FromWrappedKeyImpl(wrapped, KeyUsage::kSigning), nullptr);
 
     switch (key.algo) {
       case sign::ECDSA_SHA256:
+      case sign::ECDSA_SHA384:
         return std::make_unique<ECDSASigningKey>(provider_type_,
                                                  std::move(key));
       case sign::RSA_PKCS1_SHA256:
@@ -1645,7 +1801,7 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
       base::span<const uint8_t> wrapped) override {
     ASSIGN_OR_RETURN(KeyDetails key,
                      FromWrappedKeyImpl(wrapped, KeyUsage::kAttestation),
-                     [] { return nullptr; });
+                     nullptr);
 
     return std::make_unique<AttestationKeyWin>(provider_type_, std::move(key));
   }
@@ -1659,6 +1815,274 @@ class UnexportableKeyProviderWin : public UnexportableKeyProvider {
  private:
   ProviderType provider_type_;
 };
+
+struct SoftwareAlgorithmSpec {
+  internal::KeyAlgorithm key_algorithm;
+  sign::SignatureKind signature_kind;
+  LPCWSTR cng_algorithm;
+  // Non-zero for RSA keys (set via NCRYPT_LENGTH_PROPERTY).
+  DWORD rsa_bit_length = 0;
+  // Non-empty for ML-DSA keys (null-terminated parameter set name).
+  base::span<const wchar_t> mldsa_parameter_set;
+  // Null-terminated hash name passed in
+  // NCRYPTBUFFER_ATTESTATION_STATEMENT_SIGNATURE_HASH. ML-DSA attestation keys
+  // need it too: they sign the hash of the claim.
+  base::span<const wchar_t> claim_hash_algorithm;
+};
+
+// The algorithms `ProbeSoftwareKeysWin()` probes, in this order.
+constexpr SoftwareAlgorithmSpec kSoftwareAlgorithms[] = {
+    {
+        .key_algorithm = internal::KeyAlgorithm::kEcdsaP256Sha256,
+        .signature_kind = sign::ECDSA_SHA256,
+        .cng_algorithm = BCRYPT_ECDSA_P256_ALGORITHM,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kEcdsaP384Sha384,
+        .signature_kind = sign::ECDSA_SHA384,
+        .cng_algorithm = BCRYPT_ECDSA_P384_ALGORITHM,
+        .claim_hash_algorithm = BCRYPT_SHA384_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kEcdsaP521Sha512,
+        .signature_kind = sign::ECDSA_SHA512,
+        .cng_algorithm = BCRYPT_ECDSA_P521_ALGORITHM,
+        .claim_hash_algorithm = BCRYPT_SHA512_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kRsa2048Pkcs1Sha256,
+        .signature_kind = sign::RSA_PKCS1_SHA256,
+        .cng_algorithm = BCRYPT_RSA_ALGORITHM,
+        .rsa_bit_length = 2048,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kRsa3072Pkcs1Sha256,
+        .signature_kind = sign::RSA_PKCS1_SHA256,
+        .cng_algorithm = BCRYPT_RSA_ALGORITHM,
+        .rsa_bit_length = 3072,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kMldsa44,
+        .signature_kind = sign::MLDSA_44,
+        .cng_algorithm = NCRYPT_MLDSA_ALGORITHM,
+        .mldsa_parameter_set = BCRYPT_MLDSA_PARAMETER_SET_44,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kMldsa65,
+        .signature_kind = sign::MLDSA_65,
+        .cng_algorithm = NCRYPT_MLDSA_ALGORITHM,
+        .mldsa_parameter_set = BCRYPT_MLDSA_PARAMETER_SET_65,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+    {
+        .key_algorithm = internal::KeyAlgorithm::kMldsa87,
+        .signature_kind = sign::MLDSA_87,
+        .cng_algorithm = NCRYPT_MLDSA_ALGORITHM,
+        .mldsa_parameter_set = BCRYPT_MLDSA_PARAMETER_SET_87,
+        .claim_hash_algorithm = BCRYPT_SHA256_ALGORITHM,
+    },
+};
+
+SecurityStatusOr<ScopedNCryptKey> CreateEphemeralSoftwareKey(
+    NCRYPT_PROV_HANDLE provider,
+    const SoftwareAlgorithmSpec& spec,
+    KeyUsage usage,
+    DWORD creation_flags) {
+  ScopedNCryptKey key;
+  // A null key name creates an ephemeral key so nothing is persisted.
+  SECURITY_STATUS status = NCryptCreatePersistedKey(
+      provider, ScopedNCryptKey::Receiver(key).get(), spec.cng_algorithm,
+      /*pszKeyName=*/nullptr, /*dwLegacyKeySpec=*/0, creation_flags);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  if (spec.rsa_bit_length != 0) {
+    RETURN_IF_ERROR(SetNCryptProperty(key.get(), NCRYPT_LENGTH_PROPERTY,
+                                      spec.rsa_bit_length));
+  }
+  if (!spec.mldsa_parameter_set.empty()) {
+    RETURN_IF_ERROR(SetNCryptStringProperty(key.get(),
+                                            NCRYPT_PARAMETER_SET_NAME_PROPERTY,
+                                            spec.mldsa_parameter_set));
+  }
+  if (usage == KeyUsage::kAttestation) {
+    RETURN_IF_ERROR(
+        SetNCryptProperty(key.get(), NCRYPT_KEY_USAGE_PROPERTY,
+                          DWORD{NCRYPT_ALLOW_KEY_ATTESTATION_FLAG}));
+  }
+  status = NCryptFinalizeKey(key.get(), NCRYPT_SILENT_FLAG);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  return key;
+}
+
+SecurityStatusOr<std::vector<uint8_t>> CreateVbsIdentityClaim(
+    NCRYPT_KEY_HANDLE subject_key,
+    NCRYPT_KEY_HANDLE authority_key,
+    const SoftwareAlgorithmSpec& spec,
+    base::span<const uint8_t, 32> nonce) {
+  base::span<const uint8_t> hash_bytes =
+      base::as_bytes(spec.claim_hash_algorithm);
+  DWORD pad_scheme = BCRYPT_PAD_PSS;
+  DWORD salt_size = 32;
+  // RSA attestation keys sign the claim with RSASSA-PSS and need the last
+  // three buffers: without them `NCryptCreateClaim()` fails with
+  // `NTE_INVALID_PARAMETER`. Other keys don't take them.
+  auto buffers = std::to_array<NCryptBuffer>({
+      {.cbBuffer = base::checked_cast<ULONG>(nonce.size()),
+       .BufferType = NCRYPTBUFFER_ATTESTATION_STATEMENT_NONCE,
+       .pvBuffer = const_cast<uint8_t*>(nonce.data())},
+      {.cbBuffer = base::checked_cast<ULONG>(hash_bytes.size()),
+       .BufferType = NCRYPTBUFFER_ATTESTATION_STATEMENT_SIGNATURE_HASH,
+       .pvBuffer = const_cast<uint8_t*>(hash_bytes.data())},
+      {.cbBuffer = sizeof(pad_scheme),
+       .BufferType =
+           NCRYPTBUFFER_ATTESTATION_STATEMENT_SIGNATURE_PADDING_SCHEME,
+       .pvBuffer = &pad_scheme},
+      {.cbBuffer = base::checked_cast<ULONG>(hash_bytes.size()),
+       .BufferType = NCRYPTBUFFER_ATTESTATION_STATEMENT_SIGNATURE_PADDING_ALGO,
+       .pvBuffer = const_cast<uint8_t*>(hash_bytes.data())},
+      {.cbBuffer = sizeof(salt_size),
+       .BufferType =
+           NCRYPTBUFFER_ATTESTATION_STATEMENT_SIGNATURE_PADDING_SALT_SIZE,
+       .pvBuffer = &salt_size},
+  });
+  NCryptBufferDesc params = {
+      .ulVersion = NCRYPTBUFFER_VERSION,
+      .cBuffers = spec.rsa_bit_length != 0 ? 5u : 2u,
+      .pBuffers = buffers.data(),
+  };
+
+  // Passing NCRYPT_SILENT_FLAG to NCryptCreateClaim fails with
+  // NTE_INVALID_PARAMETER.
+  DWORD claim_size = 0;
+  SECURITY_STATUS status = NCryptCreateClaim(
+      subject_key, authority_key, NCRYPT_CLAIM_VBS_IDENTITY, &params,
+      /*pbClaimBlob=*/nullptr, /*cbClaimBlob=*/0, &claim_size, /*dwFlags=*/0);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  std::vector<uint8_t> claim(claim_size);
+  status = NCryptCreateClaim(
+      subject_key, authority_key, NCRYPT_CLAIM_VBS_IDENTITY, &params,
+      claim.data(), base::checked_cast<DWORD>(claim.size()), &claim_size,
+      /*dwFlags=*/0);
+  if (FAILED(status)) {
+    return base::unexpected(status);
+  }
+  claim.resize(claim_size);
+  return claim;
+}
+
+bool IsWellFormedVbsIdentityClaim(base::span<const uint8_t> claim) {
+  base::SpanReader reader(claim);
+  const auto statement =
+      reader.ReadNativeEndian<NCRYPT_VBS_KEY_ATTESTATION_STATEMENT>();
+  const auto header =
+      reader.ReadNativeEndian<NCRYPT_VBS_IDENTITY_ATTESTATION_HEADER>();
+  if (!statement || !header ||
+      statement->Magic != VBS_KEY_ATTESTATION_STATEMENT_MAGIC ||
+      statement->ClaimType != NCRYPT_CLAIM_VBS_IDENTITY ||
+      header->Magic != VBS_IDENTITY_ATTESTATION_HEADER_MAGIC ||
+      header->cbSignature == 0) {
+    return false;
+  }
+  base::CheckedNumeric<size_t> payload_size = header->cbAttributes;
+  payload_size += header->cbNonce;
+  payload_size += header->cbHashAlg;
+  payload_size += header->cbPadding;
+  payload_size += header->cbSignatureAlg;
+  payload_size += header->cbSignature;
+  return payload_size.IsValid() &&
+         reader.remaining() == payload_size.ValueOrDie();
+}
+
+// Probes the algorithm of `spec` with ephemeral keys of `kind` in `provider`.
+// Returns after the first failed step that later steps depend on.
+internal::SoftwareKeyAlgorithmResult ProbeSoftwareAlgorithm(
+    NCRYPT_PROV_HANDLE provider,
+    const SoftwareAlgorithmSpec& spec,
+    internal::SoftwareKeyKind kind) {
+  static constexpr auto kMessage = std::to_array<uint8_t>({1, 2, 3, 4});
+  static constexpr auto kNonce = std::to_array<uint8_t>(
+      {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+       0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+       0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f});
+  const DWORD creation_flags = kind == internal::SoftwareKeyKind::kVbs
+                                   ? NCRYPT_USE_VIRTUAL_ISOLATION_FLAG
+                                   : 0;
+  internal::SoftwareKeyAlgorithmResult result{.algorithm = spec.key_algorithm};
+
+  // Creating the signing key includes exporting and parsing its public key.
+  base::ElapsedTimer create_timer;
+  if (SECURITY_STATUS status =
+          NCryptIsAlgSupported(provider, spec.cng_algorithm, /*dwFlags=*/0);
+      FAILED(status)) {
+    result.new_key_creation = {.status = status,
+                               .duration = create_timer.Elapsed()};
+    return result;
+  }
+  SecurityStatusOr<ScopedNCryptKey> signing_key = CreateEphemeralSoftwareKey(
+      provider, spec, KeyUsage::kSigning, creation_flags);
+  SecurityStatusOr<keypair::PublicKey> public_key =
+      signing_key.and_then([&spec](const ScopedNCryptKey& key) {
+        if (spec.rsa_bit_length != 0) {
+          return ExportRsaPublicKey(key.get());
+        }
+        return spec.mldsa_parameter_set.empty()
+                   ? ExportEcdsaPublicKey(key.get(), spec.signature_kind)
+                   : ExportMldsaPublicKey(key.get(), spec.signature_kind);
+      });
+  result.new_key_creation = {.status = public_key.error_or(S_OK),
+                             .duration = create_timer.Elapsed()};
+  if (!public_key) {
+    return result;
+  }
+
+  // The signing duration leaves out verifying the signature.
+  base::ElapsedTimer sign_timer;
+  SecurityStatusOr<std::vector<uint8_t>> signature =
+      spec.rsa_bit_length != 0 ? SignRSA(signing_key->get(), kMessage)
+      : spec.mldsa_parameter_set.empty()
+          ? SignECDSA(signing_key->get(), spec.signature_kind, kMessage)
+          : SignMldsa(signing_key->get(), kMessage);
+  result.message_signing = {.status = signature.error_or(S_OK),
+                            .duration = sign_timer.Elapsed()};
+  if (signature &&
+      !sign::Verify(spec.signature_kind, *public_key, kMessage, *signature)) {
+    result.message_signing->status = NTE_BAD_SIGNATURE;
+  }
+  if (kind != internal::SoftwareKeyKind::kVbs) {
+    return result;
+  }
+
+  base::ElapsedTimer attestation_timer;
+  SecurityStatusOr<ScopedNCryptKey> attestation_key =
+      CreateEphemeralSoftwareKey(provider, spec, KeyUsage::kAttestation,
+                                 creation_flags);
+  result.new_attestation_key_creation = {
+      .status = attestation_key.error_or(S_OK),
+      .duration = attestation_timer.Elapsed()};
+  if (!attestation_key) {
+    return result;
+  }
+
+  // The certification duration leaves out checking the claim.
+  base::ElapsedTimer certify_timer;
+  SecurityStatusOr<std::vector<uint8_t>> claim = CreateVbsIdentityClaim(
+      signing_key->get(), attestation_key->get(), spec, kNonce);
+  result.key_certification = {.status = claim.error_or(S_OK),
+                              .duration = certify_timer.Elapsed()};
+  if (claim && !IsWellFormedVbsIdentityClaim(*claim)) {
+    result.key_certification->status = NTE_VALIDATION_FAILED;
+  }
+  return result;
+}
 
 }  // namespace
 
@@ -1719,6 +2143,31 @@ internal::WinMldsaSupport GetMicrosoftSoftwareMldsaSupportWin() {
 internal::WinMldsaSupport GetMicrosoftSoftwareVbsMldsaSupportWin() {
   return ProbeMldsaSupport(ProviderType::kSoftware,
                            NCRYPT_USE_VIRTUAL_ISOLATION_FLAG);
+}
+
+internal::SoftwareKeyProbeResult ProbeSoftwareKeysWin(
+    internal::SoftwareKeyKind kind) {
+  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                base::BlockingType::WILL_BLOCK);
+  // Plain and VBS keys of each algorithm may load different DLLs, so boost on
+  // every call.
+  SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY_REPEATEDLY();
+
+  ScopedNCryptProvider provider;
+  SECURITY_STATUS open_status = NCryptOpenStorageProvider(
+      ScopedNCryptProvider::Receiver(provider).get(),
+      GetWindowsIdentifierForProvider(ProviderType::kSoftware), /*flags=*/0);
+  if (FAILED(open_status)) {
+    return {.provider_open_error = open_status};
+  }
+
+  internal::SoftwareKeyProbeResult result;
+  result.algorithms.reserve(std::size(kSoftwareAlgorithms));
+  for (const SoftwareAlgorithmSpec& spec : kSoftwareAlgorithms) {
+    result.algorithms.push_back(
+        ProbeSoftwareAlgorithm(provider.get(), spec, kind));
+  }
+  return result;
 }
 
 }  // namespace crypto

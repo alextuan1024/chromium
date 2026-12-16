@@ -11,7 +11,7 @@ import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {TabAttachmentSource} from 'chrome://resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
 import type {UnguessableToken} from 'chrome://resources/mojo/mojo/public/mojom/base/unguessable_token.mojom-webui.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
-import {MockInputState} from 'chrome://webui-test/cr_components/searchbox/searchbox_test_utils.js';
+import {assertStyle, MockInputState} from 'chrome://webui-test/cr_components/searchbox/searchbox_test_utils.js';
 import {MockTimer} from 'chrome://webui-test/mock_timer.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
 
@@ -43,6 +43,14 @@ suite('NewTabPageComposeboxContextMenuTest', () => {
     setup(() => {
       window.addEventListener('blur', dropTrustedWindowEvent, true);
       window.addEventListener('resize', dropTrustedWindowEvent, true);
+      testProxy.searchboxHandler.setPromiseResolveFor('getInputState', {
+        state: new MockInputState({
+          allowedInputTypes: [InputType.kBrowserTab],
+          toolConfigs: [],
+          toolsSectionConfig: {header: ''},
+          modelSectionConfig: {header: ''},
+        }),
+      });
     });
 
     teardown(() => {
@@ -56,6 +64,16 @@ suite('NewTabPageComposeboxContextMenuTest', () => {
 
       const contextMenuButton = $$(testProxy.element, '#contextEntrypoint');
       assertTrue(!!contextMenuButton);
+    });
+
+    test('pins light ptm-tool icon custom properties', () => {
+      createComposeboxElement(testProxy);
+
+      assertStyle(
+          testProxy.element, '--cr-composebox-ptm-tool-light-display',
+          'inline');
+      assertStyle(
+          testProxy.element, '--cr-composebox-ptm-tool-dark-display', 'none');
     });
 
     test(
@@ -170,6 +188,7 @@ suite('NewTabPageComposeboxContextMenuTest', () => {
       testProxy.searchboxHandler.setResultFor(
           'getRecentTabs', Promise.resolve({tabs: sampleTabs}));
       createComposeboxElement(testProxy);
+      await microtasksFinished();
 
       const entrypointAndMenu = testProxy.element.shadowRoot.querySelector(
           'cr-composebox-contextual-entrypoint-and-menu');
@@ -231,6 +250,7 @@ suite('NewTabPageComposeboxContextMenuTest', () => {
           testProxy.searchboxHandler.setResultFor(
               'getRecentTabs', Promise.resolve({tabs: sampleTabs}));
           createComposeboxElement(testProxy);
+          await microtasksFinished();
 
           const entrypointAndMenu = testProxy.element.shadowRoot.querySelector(
               'cr-composebox-contextual-entrypoint-and-menu');
@@ -433,6 +453,7 @@ suite('NewTabPageComposeboxContextMenuTest', () => {
           'getRecentTabs', Promise.resolve({tabs: sampleTabs}));
 
       createComposeboxElement(testProxy);
+      await microtasksFinished();
 
       // Select tabId 2 by setting it in addedTabsIds.
       testProxy.element.addedTabsIds = new Map([[2, '1']]);

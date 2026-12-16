@@ -4,7 +4,10 @@
 
 #import "ios/chrome/browser/settings/manage_accounts/ui/manage_accounts_table_view_controller.h"
 
+#import <UIKit/UIKit.h>
+
 #import "base/apple/foundation_util.h"
+#import "base/containers/flat_map.h"
 #import "base/metrics/user_metrics.h"
 #import "base/notreached.h"
 #import "google_apis/gaia/gaia_id.h"
@@ -13,8 +16,10 @@
 #import "ios/chrome/browser/settings/manage_accounts/ui/identity_view_data.h"
 #import "ios/chrome/browser/settings/manage_accounts/ui/manage_accounts_model_identity_data_source.h"
 #import "ios/chrome/browser/settings/manage_accounts/ui/manage_accounts_mutator.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
+#import "ios/chrome/browser/shared/ui/list_model/list_model.h"
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_text_item.h"
+#import "ios/chrome/browser/shared/ui/table_view/legacy_chrome_table_view_controller.h"
+#import "ios/chrome/browser/shared/ui/table_view/table_view_model.h"
 #import "ios/chrome/browser/shared/ui/table_view/table_view_utils.h"
 #import "ios/chrome/browser/signin/model/constants.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
@@ -186,6 +191,19 @@ typedef NS_ENUM(NSInteger, EditAccountListItemType) {
 
 #pragma mark - UITableViewDelegate
 
+- (BOOL)tableView:(UITableView*)tableView
+    shouldHighlightRowAtIndexPath:(NSIndexPath*)indexPath {
+  return [self isRowSelectableAtIndexPath:indexPath];
+}
+
+- (NSIndexPath*)tableView:(UITableView*)tableView
+    willSelectRowAtIndexPath:(NSIndexPath*)indexPath {
+  if (![self isRowSelectableAtIndexPath:indexPath]) {
+    return nil;
+  }
+  return [super tableView:tableView willSelectRowAtIndexPath:indexPath];
+}
+
 - (void)tableView:(UITableView*)tableView
     didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
   [super tableView:tableView didSelectRowAtIndexPath:indexPath];
@@ -251,13 +269,22 @@ typedef NS_ENUM(NSInteger, EditAccountListItemType) {
                         withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
-- (void)popView {
-  // No need to implement this here as the coordinator is handling this. Once
-  // LegacyAccountsTableViewController is deleted, this method can be remove
-  // from ManageAccountsConsumer
-}
-
 #pragma mark - Private
+
+// Returns `YES` if the row at `indexPath` can be highlighted and selected.
+- (BOOL)isRowSelectableAtIndexPath:(NSIndexPath*)indexPath {
+  EditAccountListItemType itemType = static_cast<EditAccountListItemType>(
+      [self.tableViewModel itemTypeForIndexPath:indexPath]);
+  switch (itemType) {
+    case ItemTypeAccount:
+      return NO;
+    case ItemTypeRemoveAccount:
+    case ItemTypeAddAccount:
+    case ItemTypeSignOut:
+      return YES;
+  }
+  NOTREACHED();
+}
 
 - (GaiaId)gaiaIDWithAccountItem:(TableViewItem*)accountItem {
   for (const std::pair<GaiaId, TableViewItem*>& id_item : _identityMap) {

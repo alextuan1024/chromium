@@ -23,10 +23,13 @@
 #include "components/autofill/core/browser/form_structure.h"
 #include "components/autofill/core/browser/form_types.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
+#include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_manager.h"
 #include "components/autofill/core/browser/metrics/autofill_metrics.h"
+#include "components/autofill/core/browser/metrics/payments/wallet_reminder_notice_metrics.h"
 #include "components/autofill/core/browser/payments/credit_card_save_manager.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/payments/virtual_card_enrollment_manager.h"
+#include "components/autofill/core/browser/payments/wallet_reminder_notice_manager.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/signatures.h"
 #include "components/history/core/browser/history_service.h"
@@ -84,7 +87,10 @@ void FormDataImporter::ImportAndProcessFormData(
       ->SetPreliminarilyImportedAutofillProfile(
           preliminary_imported_address_profiles);
 
-  bool payments_prompt_potentially_shown = false;
+  using CreditCardImportOutcome =
+      payments::PaymentsFormDataImporter::CreditCardImportOutcome;
+  CreditCardImportOutcome credit_card_outcome =
+      CreditCardImportOutcome::kNoPrompt;
   if (GetPaymentsFormDataImporter().ShouldProcessExtractedCreditCard()) {
     // Only check IsCreditCardUploadEnabled() if conditions that enable
     // processing of the extracted credit card are true, in order to prevent
@@ -96,11 +102,13 @@ void FormDataImporter::ImportAndProcessFormData(
     bool credit_card_upload_enabled = GetPaymentsFormDataImporter()
                                           .GetCreditCardSaveManager()
                                           ->IsCreditCardUploadEnabled();
-    payments_prompt_potentially_shown =
+    credit_card_outcome =
         GetPaymentsFormDataImporter().ProcessExtractedCreditCard(
             submitted_form, extracted_data.extracted_credit_card,
             credit_card_upload_enabled, ukm_source_id);
   }
+  const bool payments_prompt_potentially_shown =
+      credit_card_outcome == CreditCardImportOutcome::kPromptPotentiallyShown;
 
   bool iban_prompt_potentially_shown = false;
   if (extracted_data.extracted_iban.has_value() &&
@@ -115,6 +123,19 @@ void FormDataImporter::ImportAndProcessFormData(
   GetPaymentsFormDataImporter().fetched_payments_data_context() =
       payments::PaymentsFormDataImporter::FetchedPaymentsDataContext();
 
+  const bool prioritize_payments_over_autofill_ai =
+      base::FeatureList::IsEnabled(
+          features::kAutofillPrioritizePaymentsSaveOverAutofillAi);
+  // TODO(crbug.com/592164165): Move Autofill AI import logic into an
+  // `AutofillAiFormDataImporter` under `form_import/autofill_ai/`.
+  AutofillAiManager* const ai_manager = client_->GetAutofillAiManager();
+  const bool autofill_ai_prompt_potentially_shown =
+      prioritize_payments_over_autofill_ai && ai_manager &&
+      ai_manager->OnFormSubmitted(
+          submitted_form, ukm_source_id,
+          /*allow_prompt=*/!payments_prompt_potentially_shown &&
+              !iban_prompt_potentially_shown);
+
   // Record the prompt status iff at least one prompt could have been displayed.
   // Recording that status isn't pertinent otherwise. When there is a full
   // profile candidate available for import, it is reasonable to think that
@@ -125,7 +146,10 @@ void FormDataImporter::ImportAndProcessFormData(
   if (has_full_profile_candidate && payments_prompt_potentially_shown) {
     AutofillMetrics::LogAutofillPromptStatus(
         AutofillMetrics::AutofillPromptStatus::kAddressAndCreditCardShown);
-  } else if (has_full_profile_candidate) {
+  } else if (has_full_profile_candidate &&
+             !autofill_ai_prompt_potentially_shown) {
+    // Autofill AI prompts take precedence over address prompts, so only record
+    // `kAddressShown` when Autofill AI did not show a prompt.
     AutofillMetrics::LogAutofillPromptStatus(
         AutofillMetrics::AutofillPromptStatus::kAddressShown);
   } else if (payments_prompt_potentially_shown) {
@@ -142,13 +166,40 @@ void FormDataImporter::ImportAndProcessFormData(
         unedited_autofilled_profile_guids;
   }
 
-  GetAddressFormDataImporter().ProcessExtractedAddressProfiles(
-      extracted_data.extracted_address_profiles,
-      // If a payments prompt is potentially shown, do not allow for a second
-      // address profile import dialog.
-      /*allow_prompt=*/!payments_prompt_potentially_shown &&
-          !iban_prompt_potentially_shown,
-      ukm_source_id);
+  const bool address_prompt_shown =
+      GetAddressFormDataImporter().ProcessExtractedAddressProfiles(
+          extracted_data.extracted_address_profiles,
+          // If a payments or Autofill AI prompt is potentially shown, do not
+          // allow for a second address profile import dialog.
+          /*allow_prompt=*/!payments_prompt_potentially_shown &&
+              !iban_prompt_potentially_shown &&
+              !autofill_ai_prompt_potentially_shown,
+          ukm_source_id);
+
+  // Trigger the Wallet reminder notice (Payments > Autofill AI). Autofill AI
+  // prompts suppress a `kChromeDownstream` notice, and Autofill AI notices are
+  // only shown when `kAutofillPrioritizePaymentsSaveOverAutofillAi` is enabled
+  // and no higher-priority prompt or Payments notice applies.
+  if (credit_card_outcome ==
+      CreditCardImportOutcome::kWalletReminderNoticeEligible) {
+    if (autofill_ai_prompt_potentially_shown) {
+      // `autofill_ai_prompt_potentially_shown` can only be true when
+      // `prioritize_payments_over_autofill_ai` is true.
+      autofill_metrics::LogWalletReminderNoticeShowResult(
+          autofill_metrics::WalletReminderNoticeShowResult::
+              kNotShownDueToAutofillAi,
+          payments::WalletReminderNoticeManager::FlowType::kChromeDownstream);
+    } else {
+      GetPaymentsFormDataImporter().ShowWalletReminderNotice();
+    }
+  } else if (prioritize_payments_over_autofill_ai && ai_manager &&
+             !payments_prompt_potentially_shown &&
+             !iban_prompt_potentially_shown &&
+             !autofill_ai_prompt_potentially_shown && !address_prompt_shown) {
+    // Only show a Wallet reminder if no other save or update prompts have
+    // triggered (and no Payments Wallet reminder was eligible).
+    ai_manager->MaybeShowWalletReminderNotice(submitted_form);
+  }
 }
 
 FormDataImporter::ExtractedFormData FormDataImporter::ExtractFormData(

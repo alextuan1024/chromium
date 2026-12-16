@@ -33,12 +33,14 @@
 #include "extensions/common/extension.h"
 #include "extensions/common/extension_id.h"
 #include "extensions/common/features/feature.h"
-#include "extensions/common/mojom/context_type.mojom.h"
-#include "extensions/common/mojom/extra_response_data.mojom.h"
+#include "extensions/common/mojom/context_type.mojom-shared.h"
+#include "extensions/common/mojom/extra_response_data.mojom-forward.h"
 #include "extensions/common/mojom/response_wrapper.mojom-forward.h"
 #include "extensions/common/stack_frame.h"
+#include "mojo/public/cpp/base/big_buffer.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "third_party/blink/public/mojom/blob/blob.mojom-forward.h"
+#include "third_party/blink/public/mojom/blob/serialized_blob.mojom-forward.h"
 #include "third_party/blink/public/mojom/devtools/console_message.mojom-forward.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-forward.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_database.mojom-forward.h"
@@ -357,9 +359,19 @@ class ExtensionFunction : public base::RefCountedThreadSafe<
     return include_incognito_information_;
   }
 
-  // Note: consider using ScopedUserGestureForTests instead of calling
-  // set_user_gesture directly.
+  // Note: Avoid calling set_user_gesture() directly from tests. Use
+  // ScopedUserGestureForTests instead.
   void set_user_gesture(bool user_gesture) { user_gesture_ = user_gesture; }
+
+  // Returns whether the renderer reported an active user gesture for this call
+  // (or whether a `ScopedUserGestureForTests` is active).
+  //
+  // WARNING: This value comes directly from the renderer without browser-side
+  // validation, and is not consumed when checked. Do not treat it as a security
+  // boundary against a compromised renderer or assume a single gesture can only
+  // trigger one call.
+  // TODO(crbug.com/40055124): Validate `RequestParams::user_gesture` in
+  // `ExtensionFunctionDispatcher` and update this comment.
   bool user_gesture() const;
 
   void set_histogram_value(
@@ -456,11 +468,6 @@ class ExtensionFunction : public base::RefCountedThreadSafe<
   // unsure, please consult the extensions team.
   virtual bool ShouldKeepWorkerAliveIndefinitely();
 
-  // Notifies the function that the renderer received the reply from the
-  // browser. The function will only receive this notification if it registers
-  // via `AddResponseTarget()`.
-  virtual void OnResponseAck();
-
   // Returns original args, as they were set by `SetArgs()`. Must not be called
   // after `GetMutableArgs()`.
   const base::ListValue& GetOriginalArgs() const;
@@ -494,6 +501,10 @@ class ExtensionFunction : public base::RefCountedThreadSafe<
   ResponseValue NoArguments();
   // Success, a list of arguments `results` to pass to caller.
   ResponseValue ArgumentList(base::ListValue results);
+  // Success, a single argument serialized as UTF-8 JSON in `json` to pass to
+  // caller. Allows large results to be serialized off the UI thread and sent
+  // to the renderer in shared memory.
+  ResponseValue JsonArgument(mojo_base::BigBuffer json);
 
   // Success, a variadic list of arguments to pass to the caller.
   template <typename... Args>
@@ -575,10 +586,6 @@ class ExtensionFunction : public base::RefCountedThreadSafe<
   // More specifically: call this iff Run() has already executed, it returned
   // RespondLater(), and Respond(...) hasn't already been called.
   void Respond(ResponseValue result);
-
-  // Adds this instance to the set of targets waiting for an ACK from the
-  // renderer.
-  void AddResponseTarget();
 
   virtual ~ExtensionFunction();
 
@@ -667,6 +674,11 @@ class ExtensionFunction : public base::RefCountedThreadSafe<
   // RespondNow() methods. In legacy implementations, this is set directly, and
   // should be set before calling SendResponse().
   std::optional<base::ListValue> results_;
+
+  // The single result of the API, serialized as UTF-8 JSON. Populated by
+  // JsonArgument(), mutually exclusive with `results_` (except in
+  // SendResponseImpl() when `preserve_results_for_testing_` is set).
+  std::optional<mojo_base::BigBuffer> results_json_;
 
   // Any detailed error from the API. This should be populated by the derived
   // class before Run() returns.

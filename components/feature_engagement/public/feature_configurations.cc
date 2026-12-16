@@ -747,6 +747,32 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
 
 #if BUILDFLAG(IS_ANDROID)
   // CONFIGURATION_ANDROID_START
+  if (kIPHAccountSettingsAvatarCustomization.name == feature->name) {
+    // "You can now easily update your profile picture", anchored to the avatar
+    // of the Account settings, which opens the Google Account profile picture
+    // picker.
+    // * At most 3 times in its lifetime, with a 7-day cooldown.
+    // * Never once the user has tapped the avatar.
+    FeatureConfig config;
+    config.valid = true;
+    config.availability = kAlwaysAvailable;
+    config.session_rate = Comparator(EQUAL, 0);
+    config.trigger =
+        EventConfig("account_settings_avatar_customization_trigger",
+                    Comparator(LESS_THAN, 3),
+                    /*window=*/k10YearsInDays,
+                    /*storage=*/k10YearsInDays);
+    config.event_configs.insert(
+        EventConfig("account_settings_avatar_customization_trigger",
+                    Comparator(EQUAL, 0), /*window=*/7,
+                    /*storage=*/k10YearsInDays));
+    config.used = EventConfig("account_settings_avatar_customization_used",
+                              Comparator(EQUAL, 0),
+                              /*window=*/k10YearsInDays,
+                              /*storage=*/k10YearsInDays);
+    return config;
+  }
+
   if (kIPHAndroidBottomBarAddressBar.name == feature->name) {
     FeatureConfig config;
     config.valid = true;
@@ -800,6 +826,13 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.used =
         EventConfig("android_bottom_bar_education_used", Comparator(EQUAL, 0),
                     /*window=*/360, /*storage=*/360);
+
+    // Keep storage for this event even before
+    // IPH_AndroidBottomBarGlicStandalone is enabled, so onboarding that already
+    // introduced Gemini still suppresses the standalone tooltip later.
+    config.event_configs.insert(
+        EventConfig("android_bottom_bar_education_glic_shown", kAlwaysTrue,
+                    /*window=*/0, /*storage=*/360));
     return config;
   }
 
@@ -845,6 +878,37 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
                     Comparator(GREATER_THAN_OR_EQUAL, 1), /*window=*/360,
                     /*storage=*/360));
 
+    return config;
+  }
+
+  if (kIPHAndroidBottomBarGlicStandalone.name == feature->name) {
+    FeatureConfig config;
+    config.valid = true;
+
+    // IPH is always available at start-up.
+    config.availability = kAlwaysAvailable;
+
+    // IPH only shows if no other IPH has shown this session.
+    config.session_rate = Comparator(EQUAL, 0);
+
+    // IPH only shows once per 360 days.
+    config.trigger = EventConfig("android_bottom_bar_glic_standalone_trigger",
+                                 Comparator(EQUAL, 0),
+                                 /*window=*/360, /*storage=*/360);
+
+    // IPH will not show if the user has already used Gemini on Android.
+    config.used = EventConfig("glic_android_used", Comparator(EQUAL, 0),
+                              /*window=*/360, /*storage=*/360);
+
+    // Require that the bottom bar education flow has already been shown.
+    config.event_configs.insert(EventConfig(
+        "android_bottom_bar_education_trigger",
+        Comparator(GREATER_THAN_OR_EQUAL, 1), /*window=*/360, /*storage=*/360));
+
+    // Do not show if onboarding already showed the Gemini bubble or tooltip.
+    config.event_configs.insert(EventConfig(
+        "android_bottom_bar_education_glic_shown", Comparator(EQUAL, 0),
+        /*window=*/360, /*storage=*/360));
     return config;
   }
 
@@ -982,14 +1046,19 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
 
   if (kIPHFuseboxPlusButtonHintFeature.name == feature->name) {
     // Shows the IPH callout on the fusebox (+) button for users who have
-    // not yet engaged with the fusebox attachment menu.
+    // not yet engaged with the fusebox attachment menu (after a 7-day
+    // availability delay, at most 3 times in its lifetime, with a 7-day
+    // cooldown between impressions).
     FeatureConfig config;
     config.valid = true;
-    config.availability = kAlwaysAvailable;
+    config.availability = Comparator(GREATER_THAN_OR_EQUAL, 7);
     config.session_rate = Comparator(EQUAL, 0);
     config.trigger = EventConfig(
         "fusebox_plus_button_hint_trigger", Comparator(LESS_THAN, 3),
         /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
+    config.event_configs.insert(
+        EventConfig("fusebox_plus_button_hint_trigger", Comparator(EQUAL, 0),
+                    /*window=*/7, /*storage=*/k10YearsInDays));
     config.used =
         EventConfig("fusebox_attachment_popup_used", Comparator(EQUAL, 0),
                     /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
@@ -1124,6 +1193,30 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.used =
         EventConfig("incognito_indicator_close_all_windows_used",
                     Comparator(EQUAL, 0), /*window=*/360, /*storage=*/360);
+    return config;
+  }
+
+  if (kIPHTabGroupSyncAppMenuFeature.name == feature->name) {
+    // Allows an IPH telling the user they can find all their tab groups in
+    // the "Tab groups" app menu entry:
+    // * Only when no other session IPHs have been shown.
+    // * At most once every 14 days, up to 2 times total.
+    // * Only if the user has never opened the "Tab groups" app menu submenu.
+    FeatureConfig config;
+    config.valid = true;
+    config.availability = kAlwaysAvailable;
+    config.session_rate = Comparator(EQUAL, 0);
+    config.trigger =
+        EventConfig("tab_group_sync_app_menu_iph_triggered",
+                    Comparator(LESS_THAN, 2), /*window=*/kMaxWindowPeriod,
+                    /*storage=*/kMaxStoragePeriod);
+    config.event_configs.insert(
+        EventConfig("tab_group_sync_app_menu_iph_triggered",
+                    Comparator(EQUAL, 0), /*window=*/14,
+                    /*storage=*/kMaxStoragePeriod));
+    config.used = EventConfig("tab_group_sync_app_menu_opened",
+                              Comparator(EQUAL, 0), /*window=*/kMaxWindowPeriod,
+                              /*storage=*/kMaxStoragePeriod);
     return config;
   }
 
@@ -1551,9 +1644,8 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
   if (kIPHNtpFuseboxAnimationFeature.name == feature->name) {
     // A config for the NTP Fusebox animation that animates the (+) button and
     // cycles the search box hint text.
-    // Triggers up to 5 times lifetime without blocking, being blocked by, or
-    // impacting other IPH features. Once-per-session gating is enforced
-    // client-side in SearchBoxMediator so other IPHs do not suppress it.
+    // Triggers at most once per day and up to 5 times lifetime without
+    // blocking, being blocked by, or impacting other IPH features.
     FeatureConfig config;
     config.valid = true;
     config.availability = kAlwaysAvailable;
@@ -1564,6 +1656,9 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.trigger =
         EventConfig("ntp_fusebox_animation_triggered", Comparator(LESS_THAN, 5),
                     /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
+    config.event_configs.insert(
+        EventConfig("ntp_fusebox_animation_triggered", Comparator(EQUAL, 0),
+                    /*window=*/1, /*storage=*/k10YearsInDays));
     config.used = EventConfig("ntp_fusebox_animation_used", kAlwaysTrue,
                               /*window=*/0, /*storage=*/0);
     return config;
@@ -1755,7 +1850,7 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     // * Once per week.
     // * Up to 3 times per year.
     // * And only as long as the user has never initiated price tracking from
-    // the menu.
+    // the menu or the toolbar button.
     FeatureConfig config;
     config.valid = true;
     config.availability = kAlwaysAvailable;
@@ -1766,6 +1861,9 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.event_configs.insert(
         EventConfig("shopping_list_menu_item_iph_triggered",
                     Comparator(LESS_THAN, 3), /*window=*/360, /*storage=*/360));
+    config.event_configs.insert(
+        EventConfig("shopping_list_track_price_from_toolbar",
+                    Comparator(EQUAL, 0), /*window=*/360, /*storage=*/360));
     config.used =
         EventConfig("shopping_list_track_price_from_menu", Comparator(EQUAL, 0),
                     /*window=*/360, /*storage=*/360);
@@ -1866,14 +1964,19 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
   }
   if (kIPHTabPickerSelectTabsFeature.name == feature->name) {
     // Shows an educational callout inside the Tab Picker prompting first-time
-    // users to select one or more tabs to attach to their query.
+    // users to select one or more tabs to attach to their query (after a 7-day
+    // availability delay, at most 3 times in its lifetime, with a 7-day
+    // cooldown between impressions).
     FeatureConfig config;
     config.valid = true;
-    config.availability = kAlwaysAvailable;
+    config.availability = Comparator(GREATER_THAN_OR_EQUAL, 7);
     config.session_rate = Comparator(EQUAL, 0);
     config.trigger = EventConfig("tab_picker_select_tabs_iph_triggered",
                                  Comparator(LESS_THAN, 3), kMaxStoragePeriod,
                                  kMaxStoragePeriod);
+    config.event_configs.insert(EventConfig(
+        "tab_picker_select_tabs_iph_triggered", Comparator(EQUAL, 0),
+        /*window=*/7, /*storage=*/kMaxStoragePeriod));
     config.used =
         EventConfig("fusebox_tab_picker_tab_attached", Comparator(EQUAL, 0),
                     kMaxStoragePeriod, kMaxStoragePeriod);
@@ -2293,13 +2396,19 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
   }
 
   if (kIPHDefaultBrowserPromoMagicStackFeature.name == feature->name) {
-    // A config that allows the default browser promo Magic Stack to be shown:
-    // * Up to 3 times
-    // * Neither Magic Stack, Messages, nor the settings card has been triggered
-    // in the last 7 days.
+    // Allows the default browser promo Magic Stack card to be shown:
+    // * Up to 3 times total.
+    // * Without per-session IPH rate or blocking limits. Magic Stack handles
+    //   card ranking and session frequency separately.
+    // * Only when no default browser promo in the shared group was triggered
+    //   in the last 7 days.
     FeatureConfig config;
     config.valid = true;
     config.availability = kAlwaysAvailable;
+    config.session_rate = kNoRestrictions;
+    config.session_rate_impact.type = SessionRateImpact::Type::NONE;
+    config.blocked_by.type = BlockedBy::Type::NONE;
+    config.blocking.type = Blocking::Type::NONE;
     config.trigger = EventConfig(
         "default_browser_promo_magic_stack_trigger", Comparator(LESS_THAN, 3),
         /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
@@ -2316,6 +2425,7 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     FeatureConfig config;
     config.valid = true;
     config.availability = kAlwaysAvailable;
+    config.session_rate = Comparator(EQUAL, 0);
     config.trigger = EventConfig(
         "default_browser_promo_messages_trigger", Comparator(LESS_THAN, 2),
         /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
@@ -2336,6 +2446,7 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     FeatureConfig config;
     config.valid = true;
     config.availability = kAlwaysAvailable;
+    config.session_rate = Comparator(EQUAL, 0);
     config.trigger = EventConfig(
         "default_browser_promo_setting_card_trigger", Comparator(LESS_THAN, 4),
         /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays);
@@ -2345,36 +2456,6 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
         "default_browser_promo_setting_card_dismissed", Comparator(EQUAL, 0),
         /*window=*/k10YearsInDays, /*storage=*/k10YearsInDays));
     config.groups.push_back(kClankDefaultBrowserPromosGroup.name);
-
-    return config;
-  }
-
-  if (kIPHAutofillAtMemoryFeature.name == feature->name) {
-    // A config that allows the Autofill At Memory IPH to be shown when:
-    // * it has been shown less than 3 times in the last 90 days;
-    // * the feature has not been used yet.
-    // The IPH will not be shown if any other IPH has been shown in the same
-    // session.
-    FeatureConfig config;
-    config.valid = true;
-    config.availability = kAlwaysAvailable;
-    config.session_rate = Comparator(EQUAL, 0);
-    config.trigger =
-        EventConfig("autofill_at_memory_iph_trigger", Comparator(LESS_THAN, 3),
-                    /*window=*/90, /*storage=*/360);
-    config.used =
-        EventConfig("autofill_at_memory_iph_used", Comparator(EQUAL, 0),
-                    /*window=*/90, /*storage=*/360);
-
-    // This promo blocks specific promos in the same session.
-    config.session_rate_impact.type = SessionRateImpact::Type::EXPLICIT;
-    config.session_rate_impact.affected_features.emplace();
-    config.session_rate_impact.affected_features->push_back(
-        "IPH_AutofillVirtualCardSuggestion");
-    config.session_rate_impact.affected_features->push_back(
-        "IPH_AutofillVirtualCardCVCSuggestion");
-    config.session_rate_impact.affected_features->push_back(
-        "IPH_AutofillCardInfoRetrievalSuggestion");
 
     return config;
   }
@@ -2543,9 +2624,9 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
   }
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
-  // This is enabled on both Desktop and Desktop Android. However, this feature
-  // is auto-configured dynamically by the Feature Engagement service on Desktop
-  // (see
+  // These are enabled on both Desktop and Desktop Android. However, these
+  // features are auto-configured dynamically by the Feature Engagement service
+  // on Desktop (see
   // components/feature_engagement/browser/user_data/feature_engagement_tracker.h).
   // Manual configuration is explicitly bypassed on Desktop (and only done here
   // on Android) to prevent test failures in
@@ -2563,6 +2644,26 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.used =
         EventConfig("extensions_pinned_by_default_used", Comparator(EQUAL, 0),
                     /*window=*/360, /*storage=*/360);
+    return config;
+  }
+
+  if (kIPHExtensionsManageSiteAccessTutorial.name == feature->name) {
+    FeatureConfig config;
+    config.valid = true;
+    config.availability = kAlwaysAvailable;
+    // Installing an extension on Desktop Android can show a post-install IPH
+    // (e.g. `kIPHExtensionsManageToolbarFeature` or
+    // `kIPHExtensionsPinnedByDefaultFeature`) in the same session; allow `< 2`
+    // so this promo can still trigger when the user navigates to a site to try
+    // the extension.
+    config.session_rate = Comparator(LESS_THAN, 2);
+    config.trigger =
+        EventConfig("extensions_manage_site_access_tutorial_trigger",
+                    Comparator(LESS_THAN, 1), /*window=*/k10YearsInDays,
+                    /*storage=*/k10YearsInDays);
+    config.used = EventConfig(events::kExtensionsManageSiteAccessUsed,
+                              Comparator(EQUAL, 0), /*window=*/k10YearsInDays,
+                              /*storage=*/k10YearsInDays);
     return config;
   }
 #endif
@@ -2953,9 +3054,16 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.event_configs.insert(EventConfig("default_browser_promo_shown",
                                             Comparator(EQUAL, 0), /*window=*/14,
                                             /*storage=*/360));
-    config.event_configs.insert(EventConfig(events::kIOSDefaultBrowserFREShown,
-                                            Comparator(EQUAL, 0), /*window=*/21,
-                                            /*storage=*/360));
+    // Read First Run cooldown events from device storage so they apply across
+    // profiles, and gate on `kIOSFirstRunComplete` in addition to
+    // `kIOSDefaultBrowserFREShown` so clients whose initial default browser
+    // promo was skipped or deferred still wait 21 days.
+    config.event_configs.insert(EventConfig(
+        events::kIOSDefaultBrowserFREShown, Comparator(EQUAL, 0), /*window=*/21,
+        /*storage=*/360, StorageType::DEVICE));
+    config.event_configs.insert(EventConfig(
+        events::kIOSFirstRunComplete, Comparator(EQUAL, 0), /*window=*/21,
+        /*storage=*/360, StorageType::DEVICE));
     config.event_configs.insert(
         EventConfig(events::kDefaultBrowserPromosGroupTrigger,
                     Comparator(EQUAL, 0), /*window=*/14, /*storage=*/360));
@@ -3578,8 +3686,8 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
                     Comparator(LESS_THAN, 5), /*window=*/kMaxWindowPeriod,
                     /*storage=*/kMaxStoragePeriod);
     config.used =
-        EventConfig(events::kIOSGeminiWhatCanGeminiDoTapped, kAlwaysTrue,
-                    kMaxStoragePeriod, kMaxStoragePeriod);
+        EventConfig(events::kIOSGeminiWhatCanGeminiDoTapped,
+                    Comparator(EQUAL, 0), kMaxStoragePeriod, kMaxStoragePeriod);
     return config;
   }
 
@@ -3603,9 +3711,6 @@ std::optional<FeatureConfig> GetClientSideFeatureConfig(
     config.event_configs.insert(
         EventConfig("gemini_external_app_store_event_trigger",
                     Comparator(EQUAL, 0), /*window=*/3, /*storage=*/365));
-    config.event_configs.insert(EventConfig("new_ia_promo_trigger",
-                                            Comparator(EQUAL, 0), /*window=*/3,
-                                            /*storage=*/365));
     return config;
   }
 

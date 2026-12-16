@@ -95,6 +95,11 @@ class OpaqueBrowserFrameViewLayout : public views::LayoutManager {
   // acts as if the window is restored regardless of the real mode.
   virtual int CaptionButtonY(views::FrameButton button_id, bool restored) const;
 
+  // Returns the y coordinate, in the frame view's coordinate space, of the
+  // bottom edge of the row that kMdButton caption buttons are vertically
+  // centered in. The buttons themselves only cover their hover circle.
+  int GetCaptionButtonAreaBottom() const;
+
   // Returns the insets from the native window edge to the flat portion of the
   // window border.  That is, this function returns the "3D portion" of the
   // border.  If |restored| is true, acts as if the window is restored
@@ -196,6 +201,10 @@ class OpaqueBrowserFrameViewLayout : public views::LayoutManager {
   // Sets the visibility of all buttons associated with |button_id| to false.
   void HideButton(views::FrameButton button_id);
 
+  // Returns the height of the row that kMdButton caption buttons are centered
+  // in.
+  int GetCaptionButtonRowHeight() const;
+
   // Adds a window caption button to either the leading or trailing side.
   void SetBoundsForButton(views::FrameButton button_id,
                           views::Button* button,
@@ -245,7 +254,7 @@ class OpaqueBrowserFrameViewLayout : public views::LayoutManager {
   raw_ptr<views::Button> close_button_ = nullptr;
 
   raw_ptr<views::View> window_icon_ = nullptr;
-  raw_ptr<views::Label, DanglingUntriaged> window_title_ = nullptr;
+  raw_ptr<views::Label> window_title_ = nullptr;
 
   std::vector<views::FrameButton> leading_buttons_;
   std::vector<views::FrameButton> trailing_buttons_{
@@ -256,7 +265,7 @@ class OpaqueBrowserFrameViewLayout : public views::LayoutManager {
 
   bool is_window_controls_overlay_enabled_ = false;
   bool is_unframed_mode_enabled_ = false;
-  raw_ptr<CaptionButtonPlaceholderContainer, DanglingUntriaged>
+  raw_ptr<CaptionButtonPlaceholderContainer>
       caption_button_placeholder_container_ = nullptr;
 };
 

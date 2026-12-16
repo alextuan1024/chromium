@@ -379,10 +379,10 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
                             super.onEnd(wasForcedToFinish);
                             doneShowing();
                             if (!wasForcedToFinish) {
-                                // We don't want to hide the tab if the animation was forced to
-                                // finish since that means another layout is going to show and
-                                // hiding the tab could leave the tab in a bad state.
-                                hideCurrentTab();
+                                // We don't want to hide the foreground tabs if the animation was
+                                // forced to finish since that means another layout is going to
+                                // show and hiding them could leave them in a bad state.
+                                hideForegroundTabs();
                             }
                         }
                     });
@@ -450,10 +450,7 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
             forceAnimationToFinish();
 
             assumeNonNull(mTabModelSelector);
-            Tab currentTab = mTabModelSelector.getCurrentTab();
-            if (currentTab != null && currentTab.isHidden()) {
-                currentTab.show(TabSelectionType.FROM_USER);
-            }
+            TabModelUtils.showForegroundTabs(mTabModelSelector, TabSelectionType.FROM_USER);
 
             int tabId = mTabModelSelector.getCurrentTabId();
             @LayoutType int nextLayoutType = mLayoutStateProvider.getNextLayoutType();
@@ -667,12 +664,6 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
     }
 
     @Override
-    public boolean handlesTabClosing() {
-        // Tabs can be closed from the Tab Switcher panes without changing layout.
-        return true;
-    }
-
-    @Override
     public boolean handlesTabCreating() {
         // For the new tab animation.
         return true;
@@ -811,7 +802,7 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
     private void forceShowLayout() {
         queueAnimation();
         forceAnimationToFinish();
-        hideCurrentTab();
+        hideForegroundTabs();
         maybeUpdateLayout();
     }
 
@@ -840,7 +831,7 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
     @EnsuresNonNull("mTabSceneLayer")
     private void ensureSceneLayersExist() {
         if (mTabSceneLayer == null) {
-            mTabSceneLayer = new StaticTabSceneLayer();
+            mTabSceneLayer = new StaticTabSceneLayer(/* canUseThumbnail= */ true);
             if (mTabContentManager != null) {
                 mTabSceneLayer.setTabContentManager(mTabContentManager);
             }
@@ -872,8 +863,7 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
     }
 
     private void createLayoutTabForTabId(@TabId int tabId) {
-        assumeNonNull(mTabModelSelector);
-        LayoutTab layoutTab = createLayoutTab(tabId, mTabModelSelector.isIncognitoSelected());
+        LayoutTab layoutTab = createLayoutTab(tabId);
         layoutTab.set(LayoutTab.CONTENT_OFFSET_X, mContentOffsetX);
         mLayoutTabs = new LayoutTab[] {layoutTab};
         updateCacheVisibleIds(Collections.singletonList(tabId));
@@ -892,12 +882,9 @@ public class HubLayout extends Layout implements HubLayoutController, AppHeaderO
         mLayoutTabs = null;
     }
 
-    private void hideCurrentTab() {
+    private void hideForegroundTabs() {
         assumeNonNull(mTabModelSelector);
-        Tab currentTab = mTabModelSelector.getCurrentTab();
-        if (currentTab != null) {
-            currentTab.hide(TabHidingType.TAB_SWITCHER_SHOWN);
-        }
+        TabModelUtils.hideForegroundTabs(mTabModelSelector, TabHidingType.TAB_SWITCHER_SHOWN);
     }
 
     private void updateEmptyLayerColor(@Nullable Pane pane) {

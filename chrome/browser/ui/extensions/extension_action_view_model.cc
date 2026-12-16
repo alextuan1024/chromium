@@ -17,6 +17,7 @@
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "build/build_config.h"
 #include "chrome/browser/extensions/api/side_panel/side_panel_service.h"
 #include "chrome/browser/extensions/commands/command_service.h"
 #include "chrome/browser/extensions/extension_action_runner.h"
@@ -54,6 +55,10 @@
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/native_theme/native_theme.h"
+
+#if BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/platform_util.h"
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
 
@@ -250,8 +255,6 @@ ExtensionActionViewModel::ExtensionActionViewModel(
       icon_factory_(extension_.get(), extension_action, this),
       extension_registry_(extension_registry) {
   delegate_->AttachToModel(this);
-  command_service_observation_.Observe(
-      extensions::CommandService::Get(profile_));
 }
 
 ExtensionActionViewModel::~ExtensionActionViewModel() {
@@ -550,10 +553,15 @@ void ExtensionActionViewModel::RegisterCommand() {
     return;
   }
 
+  // Observe CommandService for any changes to the command.
+  command_service_observation_.Observe(
+      extensions::CommandService::Get(profile_));
+
   delegate_->RegisterCommand();
 }
 
 void ExtensionActionViewModel::UnregisterCommand() {
+  command_service_observation_.Reset();
   delegate_->UnregisterCommand();
 }
 
@@ -583,7 +591,11 @@ void ExtensionActionViewModel::OnExtensionCommandAdded(
     return;
   }
 
-  RegisterCommand();
+  if (!ExtensionIsValid()) {
+    return;
+  }
+
+  delegate_->RegisterCommand();
 }
 
 void ExtensionActionViewModel::OnExtensionCommandRemoved(
@@ -602,7 +614,10 @@ void ExtensionActionViewModel::OnExtensionCommandRemoved(
     return;  // Command has not been removed.
   }
 
-  UnregisterCommand();
+  // Unregister the accelerator without resetting `command_service_observation_`
+  // so subsequent command additions are still observed while this model has
+  // commands registered.
+  delegate_->UnregisterCommand();
 }
 
 void ExtensionActionViewModel::OnCommandServiceDestroying() {
@@ -722,6 +737,15 @@ bool ExtensionActionViewModel::CanHandleAccelerators() const {
   if (!ExtensionIsValid()) {
     return false;
   }
+
+#if BUILDFLAG(IS_CHROMEOS)
+  // Extension action shortcuts are suppressed while the ChromeOS session is in
+  // locked fullscreen mode (including popups stacked over a locked window),
+  // matching browser commands.
+  if (platform_util::IsSessionLockedFullscreen()) {
+    return false;
+  }
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if DCHECK_IS_ON()
   {

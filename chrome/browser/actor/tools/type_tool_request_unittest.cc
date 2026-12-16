@@ -8,8 +8,8 @@
 
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/shared_types.h"
 #include "components/tabs/public/tab_interface.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -35,7 +35,7 @@ TEST(TypeToolRequestTest, GetObservationPageStabilityConfig_Default) {
                           TypeToolRequest::Mode::kAppend);
   auto config = request.GetObservationPageStabilityConfig();
   EXPECT_TRUE(config.supports_paint_stability);
-  EXPECT_EQ(config.start_delay, base::Seconds(1));
+  EXPECT_EQ(config.start_delay, base::Milliseconds(500));
 }
 
 TEST(TypeToolRequestTest, GetObservationPageStabilityConfig_FeatureEnabled) {

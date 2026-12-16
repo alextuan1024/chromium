@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
@@ -24,6 +25,7 @@
 #include "chrome/browser/devtools/devtools_desktop_media_id.h"
 #include "chrome/browser/devtools/devtools_remote_server_infobar_delegate.h"
 #include "chrome/browser/devtools/devtools_window.h"
+#include "chrome/browser/devtools/features.h"
 #include "chrome/browser/devtools/protocol/target_handler.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
 #include "chrome/browser/infobars/browser_infobar_manager.h"
@@ -91,6 +93,7 @@
 
 #if BUILDFLAG(ENTERPRISE_CDP_ATTRIBUTION)
 #include "chrome/browser/enterprise/connectors/reporting/cdp_actor_session_tracker.h"
+#include "net/base/ip_endpoint.h"
 #endif
 
 static_assert(!BUILDFLAG(IS_ANDROID),
@@ -485,6 +488,17 @@ void ChromeDevToolsManagerDelegate::ClientDetached(
   sessions_.erase(channel);
 }
 
+void ChromeDevToolsManagerDelegate::TargetCreatedFromHttpRequest(
+    content::DevToolsAgentHost* agent_host,
+    const net::IPEndPoint& remote_endpoint) {
+#if BUILDFLAG(ENTERPRISE_CDP_ATTRIBUTION)
+  if (cdp_actor_session_tracker_ && agent_host) {
+    cdp_actor_session_tracker_->OnHttpTargetCreated(
+        remote_endpoint, agent_host->GetWebContents());
+  }
+#endif  // BUILDFLAG(ENTERPRISE_CDP_ATTRIBUTION)
+}
+
 scoped_refptr<DevToolsAgentHost> ChromeDevToolsManagerDelegate::CreateNewTarget(
     const GURL& url,
     DevToolsManagerDelegate::TargetType target_type,
@@ -689,6 +703,11 @@ void ChromeDevToolsManagerDelegate::AcceptDebugging(AcceptCallback callback) {
   BrowserWindowInterface* last_active =
       collection ? collection->GetLastActiveBrowser() : nullptr;
   DevToolsConnectionDialog::Show(last_active, std::move(wrapped_callback));
+}
+
+bool ChromeDevToolsManagerDelegate::ShouldIssueDebuggingAuthTokens() const {
+  return base::FeatureList::IsEnabled(
+      features::kDevToolsRemoteDebuggingAuthTokens);
 }
 
 void ChromeDevToolsManagerDelegate::SetActiveWebSocketConnections(

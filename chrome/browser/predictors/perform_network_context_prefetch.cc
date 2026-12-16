@@ -13,6 +13,7 @@
 #include "chrome/browser/predictors/prefetch_manager.h"
 #include "chrome/browser/predictors/prefetch_traffic_annotation.h"
 #include "chrome/browser/predictors/resource_prefetch_predictor.h"
+#include "chrome/browser/preloading/preloading_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "components/language/core/browser/language_prefs.h"
@@ -94,6 +95,7 @@ void PrefetchResource(network::mojom::NetworkContext* network_context,
                       blink::UserAgentMetadata& ua_metadata,
                       const std::string& user_agent,
                       const std::string& accept_language,
+                      const PrefService* prefs,
                       ResourceType type,
                       const GURL& page,
                       const url::Origin& page_origin,
@@ -117,6 +119,7 @@ void PrefetchResource(network::mojom::NetworkContext* network_context,
   auto& headers = request.headers;
   headers.SetHeader(blink::kSecPurposeHeaderName,
                     blink::kSecPurposePrefetchHeaderValue);
+  preloading_utils::AddPrefetchPrivacyHeaders(prefs, headers);
 
   // Client hints headers.
   //
@@ -142,8 +145,8 @@ void PrefetchResource(network::mojom::NetworkContext* network_context,
       blink::network_utils::GetAcceptHeaderForDestination(destination));
 
   // Add the X-Client-Data header for requests to Google properties.
-  variations::AppendVariationsHeaderUnknownSignedIn(
-      url, variations::InIncognito::kNo, &request);
+  variations::AppendVariationsHeader(url, variations::InIncognito::kNo,
+                                     variations::SignedIn::kUnknown, &request);
 
   request.load_flags =
       net::LOAD_SUPPORT_ASYNC_REVALIDATION | net::LOAD_PREFETCH;
@@ -270,8 +273,8 @@ void PerformNetworkContextPrefetch(Profile* profile,
     }
 
     PrefetchResource(network_context, ua_metadata, user_agent, accept_language,
-                     resource_type.value(), page, page_origin, url, destination,
-                     network_restrictions_id);
+                     prefs, resource_type.value(), page, page_origin, url,
+                     destination, network_restrictions_id);
   }
 }
 

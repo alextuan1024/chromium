@@ -4,13 +4,13 @@
 
 #include "components/autofill/core/browser/payments/multiple_request_payments_network_interface.h"
 
+#include "base/i18n/language_tag.h"
 #include "base/test/values_test_util.h"
 #include "components/autofill/core/browser/data_model/payments/credit_card.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/payments/payments_network_interface_test_base.h"
 #include "components/autofill/core/browser/payments/payments_request_details.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
-#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace autofill::payments {
@@ -56,7 +56,7 @@ class CreateCardTest : public MultipleRequestPaymentsNetworkInterfaceTest {
     UploadCardRequestDetails details;
     details.upload_card_source = UploadCardSource::kUpstreamSaveAndFill;
     details.client_behavior_signals = {};
-    details.app_locale = "language-LOCALE";
+    details.app_locale = base::i18n::GetKnownLanguageTag("en-US");
     details.billing_customer_number = 111222333444L;
     details.profiles = {test::GetFullProfile(AddressCountryCode("US"))};
 
@@ -75,7 +75,7 @@ class CreateCardTest : public MultipleRequestPaymentsNetworkInterfaceTest {
         ClientBehaviorConstants::kOfferingToSaveCvc};
     request_details.context_token = u"some context token";
     request_details.risk_data = "some risk data";
-    request_details.app_locale = "en";
+    request_details.app_locale = base::i18n::GetKnownLanguageTag("en");
     request_details.profiles.emplace_back(
         test::GetFullProfile(AddressCountryCode("US")));
     request_details.upload_card_source = UploadCardSource::kUpstreamSaveAndFill;
@@ -363,7 +363,7 @@ TEST_P(MultipleRequestGetVirtualCardEnrollmentDetailsTest,
   request_details.instrument_id = 12345678;
   request_details.billing_customer_number = 555666777888;
   request_details.risk_data = "fake risk data";
-  request_details.app_locale = "en";
+  request_details.app_locale = base::i18n::GetKnownLanguageTag("en");
 
   id_ = payments_network_interface_->GetVirtualCardEnrollmentDetails(
       request_details,
@@ -424,7 +424,7 @@ class MultipleRequestGetDetailsForUpdateCardTest
  protected:
   void SendGetDetailsForUpdateCardRequest() {
     GetDetailsForUpdateCardRequestDetails request_details;
-    request_details.app_locale = "en-US";
+    request_details.app_locale = base::i18n::GetKnownLanguageTag("en-US");
     request_details.billing_customer_number = 111222333444L;
     request_details.instrument_id = 123456789L;
 
@@ -483,7 +483,7 @@ class MultipleRequestUpdateCardTest
  protected:
   void SendUpdateCardRequest() {
     UpdateCardRequestDetails request_details;
-    request_details.app_locale = "en-US";
+    request_details.app_locale = base::i18n::GetKnownLanguageTag("en-US");
     request_details.billing_customer_number = 111222333444L;
     request_details.instrument_id = 123456789L;
     request_details.cardholder_name = u"John Doe";
@@ -537,7 +537,7 @@ class MultipleRequestGetDataForAgentTest
   void SendGetDataForAgentRequest() {
     GetDataForAgentRequestDetails request_details;
     request_details.opaque_token = "OPAQUE_TOKEN";
-    request_details.app_locale = "en-US";
+    request_details.app_locale = base::i18n::GetKnownLanguageTag("en-US");
 
     id_ = payments_network_interface_->GetDataForAgent(
         request_details,
@@ -567,8 +567,7 @@ TEST_F(MultipleRequestGetDataForAgentTest, GetDataForAgent_Success) {
   SendGetDataForAgentRequest();
   IssueOAuthToken();
   base::DictValue upload_data = base::test::ParseJsonDict(GetUploadData());
-  EXPECT_THAT(upload_data.FindString("encrypted_token"),
-              testing::Pointee(std::string("OPAQUE_TOKEN")));
+  EXPECT_EQ(upload_data.FindStr("encrypted_token"), "OPAQUE_TOKEN");
 
   ReturnResponse(net::HTTP_OK,
                  R"({"payment_token":"{\"paymentMethodDetails\":{)"

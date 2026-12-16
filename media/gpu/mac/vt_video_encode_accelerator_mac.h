@@ -5,6 +5,8 @@
 #ifndef MEDIA_GPU_MAC_VT_VIDEO_ENCODE_ACCELERATOR_MAC_H_
 #define MEDIA_GPU_MAC_VT_VIDEO_ENCODE_ACCELERATOR_MAC_H_
 
+#include <CoreVideo/CVPixelBufferPool.h>
+
 #include <memory>
 
 #include "base/apple/scoped_cftyperef.h"
@@ -15,15 +17,20 @@
 #include "base/sequence_checker.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
+#include "gpu/command_buffer/service/sequence_id.h"
 #include "media/base/bitrate.h"
 #include "media/base/encoder_status.h"
-#include "media/base/mac/videotoolbox_helpers.h"
 #include "media/base/video_codecs.h"
+#include "media/gpu/mac/videotoolbox_helpers.h"
 #include "media/gpu/media_gpu_export.h"
 #include "media/media_buildflags.h"
 #include "media/video/video_encode_accelerator.h"
 #include "ui/gfx/color_space.h"
 #include "ui/gfx/hdr_metadata.h"
+
+namespace gpu {
+class Scheduler;
+}  // namespace gpu
 
 namespace media {
 
@@ -38,7 +45,7 @@ struct SharedImageEncodeAccess;
 class MEDIA_GPU_EXPORT VTVideoEncodeAccelerator
     : public VideoEncodeAccelerator {
  public:
-  VTVideoEncodeAccelerator();
+  explicit VTVideoEncodeAccelerator(gpu::Scheduler* gpu_scheduler = nullptr);
 
   VTVideoEncodeAccelerator(const VTVideoEncodeAccelerator&) = delete;
   VTVideoEncodeAccelerator& operator=(const VTVideoEncodeAccelerator&) = delete;
@@ -147,6 +154,8 @@ class MEDIA_GPU_EXPORT VTVideoEncodeAccelerator
 
   bool CanEncodeOpaqueSharedImage(const VideoFrame& frame) const;
 
+  bool IsInputFrameFormatSupported(const VideoFrame& frame) const;
+
   video_toolbox::ScopedVTCompressionSessionRef compression_session_;
 
   gfx::Size input_visible_size_;
@@ -208,9 +217,15 @@ class MEDIA_GPU_EXPORT VTVideoEncodeAccelerator
   scoped_refptr<base::SingleThreadTaskRunner> gpu_task_runner_;
   scoped_refptr<CommandBufferHelper> command_buffer_helper_;
   bool command_buffer_helper_failed_ = false;
+  const raw_ptr<gpu::Scheduler> gpu_scheduler_;
+  gpu::SequenceId wait_sequence_id_;
 
   // Input frames waiting for in-order submission to VideoToolbox.
   base::circular_deque<std::unique_ptr<PendingEncode>> pending_encode_queue_;
+
+  // Lazily created pool for CPU frames that require copying into a
+  // CoreVideo-owned CVPixelBuffer before encoding.
+  base::apple::ScopedCFTypeRef<CVPixelBufferPoolRef> copy_pixel_buffer_pool_;
 
   // Declared last to ensure that all weak pointers are invalidated before
   // other destructors run.

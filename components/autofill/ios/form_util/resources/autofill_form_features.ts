@@ -18,9 +18,11 @@ declare const gCrWebPlaceholderAutofillDedupeFormSubmission: boolean;
 declare const gCrWebPlaceholderAutofillEmailVerification: boolean;
 declare const gCrWebPlaceholderAutofillReportFormSubmissionErrors: boolean;
 declare const gCrWebPlaceholderAutofillCountFormSubmissionInRenderer: boolean;
-declare const gCrWebPlaceholderAutofillTrackPasswordFieldsIos: boolean;
 declare const gCrWebPlaceholderAutofillSupportContentEditable: boolean;
 declare const gCrWebPlaceholderAutofillIgnoreTabIndexForFocusability: boolean;
+declare const gCrWebPlaceholderAutofillScopeFormActivityToFocusedField: boolean;
+declare const gCrWebPlaceholderAutofillReportHiddenForms: boolean;
+declare const gCrWebPlaceholderAutofillSubmissionDetectionIframes: boolean;
 
 // LINT.IfChange(autofill_disallow_more_hyphen_like_labels)
 /**
@@ -88,16 +90,6 @@ function isAutofillCountFormSubmissionInRendererEnabled(): boolean {
 }
 // LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_count_form_submission_in_renderer)
 
-// LINT.IfChange(autofill_track_password_fields_ios)
-/**
- * Whether or not tracking password fields is enabled.
- * Corresponds to kAutofillTrackPasswordFieldsIos.
- */
-function isAutofillTrackPasswordFieldsEnabled(): boolean {
-  return gCrWebPlaceholderAutofillTrackPasswordFieldsIos;
-}
-// LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_track_password_fields_ios)
-
 // LINT.IfChange(autofill_support_content_editable_ios)
 /**
  * Whether or not contenteditable support is enabled.
@@ -116,6 +108,36 @@ function isAutofillIgnoreTabIndexForFocusabilityEnabled(): boolean {
   return gCrWebPlaceholderAutofillIgnoreTabIndexForFocusability;
 }
 // LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_ignore_tab_index_for_focusability_ios)
+
+// LINT.IfChange(autofill_scope_form_activity_to_focused_field_ios)
+/**
+ * Returns true if form activity event delivery is scoped to the active focused
+ * field.
+ */
+function isAutofillScopeFormActivityToFocusedFieldEnabled(): boolean {
+  return gCrWebPlaceholderAutofillScopeFormActivityToFocusedField;
+}
+// LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_scope_form_activity_to_focused_field_ios)
+
+// LINT.IfChange(autofill_report_hidden_forms_ios)
+/**
+ * Returns true if the typed-in forms and fields that become hidden are reported
+ * in `form.removal` messages.
+ */
+function isAutofillReportHiddenFormsEnabled(): boolean {
+  return gCrWebPlaceholderAutofillReportHiddenForms;
+}
+// LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_report_hidden_forms_ios)
+
+// LINT.IfChange(autofill_submission_detection_iframes_ios)
+/**
+ * Returns true if the edits of all text field types and `<select>` elements
+ * update the last interacted form, rather than only text and password fields.
+ */
+function isAutofillSubmissionDetectionIframesEnabled(): boolean {
+  return gCrWebPlaceholderAutofillSubmissionDetectionIframes;
+}
+// LINT.ThenChange(//components/autofill/ios/common/features.mm:autofill_submission_detection_iframes_ios)
 
 // Expose globally via `gCrWeb` under the 'autofill_form_features' API name.
 const autofillFormFeatures = new CrWebApi('autofill_form_features');
@@ -140,13 +162,18 @@ autofillFormFeatures.addFunction(
     'isAutofillCountFormSubmissionInRendererEnabled',
     isAutofillCountFormSubmissionInRendererEnabled);
 autofillFormFeatures.addFunction(
-    'isAutofillTrackPasswordFieldsEnabled',
-    isAutofillTrackPasswordFieldsEnabled);
-autofillFormFeatures.addFunction(
     'isAutofillSupportContentEditableEnabled',
     isAutofillSupportContentEditableEnabled);
 autofillFormFeatures.addFunction(
     'isAutofillIgnoreTabIndexForFocusabilityEnabled',
     isAutofillIgnoreTabIndexForFocusabilityEnabled);
+autofillFormFeatures.addFunction(
+    'isAutofillScopeFormActivityToFocusedFieldEnabled',
+    isAutofillScopeFormActivityToFocusedFieldEnabled);
+autofillFormFeatures.addFunction(
+    'isAutofillReportHiddenFormsEnabled', isAutofillReportHiddenFormsEnabled);
+autofillFormFeatures.addFunction(
+    'isAutofillSubmissionDetectionIframesEnabled',
+    isAutofillSubmissionDetectionIframesEnabled);
 
 gCrWeb.registerApi(autofillFormFeatures);

@@ -50,6 +50,7 @@ CSSParserContext::CSSParserContext(const CSSParserContext* other,
                        use_counter_document,
                        other->resource_fetch_restriction_) {
   is_ad_related_ = other->is_ad_related_;
+  check_ad_script_on_url_parse_ = other->check_ad_script_on_url_parse_;
 }
 
 CSSParserContext::CSSParserContext(const CSSParserContext* other,
@@ -69,6 +70,8 @@ CSSParserContext::CSSParserContext(const CSSParserContext* other,
                        use_counter_document,
                        other->resource_fetch_restriction_) {
   is_ad_related_ = other->is_ad_related_;
+  // Only used by `Document::ElementSheet()`, which has no `@import` rules.
+  check_ad_script_on_url_parse_ = false;
 }
 
 CSSParserContext::CSSParserContext(CSSParserMode mode,
@@ -156,17 +159,15 @@ CSSParserContext::CSSParserContext(
       referrer_(referrer),
       is_html_document_(is_html_document),
       secure_context_mode_(secure_context_mode),
+      charset_(charset),
       document_(use_counter_document),
-      resource_fetch_restriction_(resource_fetch_restriction) {
-  if (!RuntimeEnabledFeatures::CSSParserIgnoreCharsetForURLsEnabled()) {
-    charset_ = charset;
-  }
-}
+      resource_fetch_restriction_(resource_fetch_restriction) {}
 
 bool CSSParserContext::operator==(const CSSParserContext& other) const {
   return base_url_ == other.base_url_ && origin_clean_ == other.origin_clean_ &&
          charset_ == other.charset_ && mode_ == other.mode_ &&
          is_ad_related_ == other.is_ad_related_ &&
+         check_ad_script_on_url_parse_ == other.check_ad_script_on_url_parse_ &&
          is_html_document_ == other.is_html_document_ &&
          secure_context_mode_ == other.secure_context_mode_ &&
          world_ == other.world_ && referrer_ == other.referrer_ &&
@@ -207,7 +208,8 @@ KURL CSSParserContext::CompleteURL(const String& url) const {
   if (url.IsNull()) {
     return KURL();
   }
-  if (!Charset().IsValid()) {
+  if (RuntimeEnabledFeatures::CSSParserIgnoreCharsetForURLsEnabled() ||
+      !Charset().IsValid()) {
     return KURL(BaseURL(), url);
   }
   return KURL(BaseURL(), url, Charset());

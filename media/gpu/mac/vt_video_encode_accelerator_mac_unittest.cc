@@ -4,30 +4,48 @@
 
 #include "media/gpu/mac/vt_video_encode_accelerator_mac.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "base/bits.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/read_only_shared_memory_region.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/memory/shared_memory_mapping.h"
 #include "base/memory/unsafe_shared_memory_region.h"
+#include "base/notreached.h"
 #include "base/run_loop.h"
 #include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/viz/common/resources/shared_image_format.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/test_shared_image_interface.h"
 #include "gpu/command_buffer/service/memory_tracking.h"
+#include "gpu/command_buffer/service/scheduler.h"
 #include "gpu/command_buffer/service/shared_image/shared_image_backing.h"
 #include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
 #include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
+#include "gpu/command_buffer/service/sync_point_manager.h"
+#include "media/base/bitrate.h"
 #include "media/base/bitstream_buffer.h"
+#include "media/base/color_plane_layout.h"
+#include "media/base/encoder_status.h"
 #include "media/base/media_switches.h"
 #include "media/base/media_util.h"
 #include "media/base/video_codecs.h"
 #include "media/base/video_frame.h"
+#include "media/base/video_frame_layout.h"
 #include "media/base/video_types.h"
 #include "media/gpu/command_buffer_helper.h"
 #include "media/media_buildflags.h"
@@ -38,6 +56,9 @@
 #include "media/video/video_encode_accelerator.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/gfx/color_space.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/gfx/mac/io_surface.h"
 
 namespace media {
@@ -211,6 +232,58 @@ class ErrorExpectingVEAClient : public BaseTestVEAClient {
   base::OnceClosure error_cb_;
 };
 
+class ErrorTolerantVEAClient : public BaseTestVEAClient {
+ public:
+  void SetEncoder(VideoEncodeAccelerator* encoder) { encoder_ = encoder; }
+  void DetachEncoder() { encoder_ = nullptr; }
+  void SetErrorCallback(base::OnceClosure error_cb) {
+    error_cb_ = std::move(error_cb);
+  }
+
+  size_t bitstream_buffer_count() const { return bitstream_buffer_count_; }
+
+  void RequireBitstreamBuffers(unsigned int /*input_count*/,
+                               const gfx::Size& /*input_coded_size*/,
+                               size_t output_buffer_size) override {
+    output_buffer_size_ = output_buffer_size;
+    ProvideBitstreamBuffer();
+  }
+
+  void BitstreamBufferReady(
+      int32_t bitstream_buffer_id,
+      const BitstreamBufferMetadata& /*metadata*/) override {
+    ++bitstream_buffer_count_;
+    mappings_.erase(bitstream_buffer_id);
+    ProvideBitstreamBuffer();
+  }
+
+  void NotifyErrorStatus(const EncoderStatus& status) override {
+    BaseTestVEAClient::NotifyErrorStatus(status);
+    if (error_cb_) {
+      std::move(error_cb_).Run();
+    }
+  }
+
+ private:
+  void ProvideBitstreamBuffer() {
+    auto region = base::UnsafeSharedMemoryRegion::Create(output_buffer_size_);
+    ASSERT_TRUE(region.IsValid());
+    auto mapping = region.Map();
+    ASSERT_TRUE(mapping.IsValid());
+    const int32_t buffer_id = next_buffer_id_++;
+    mappings_[buffer_id] = std::move(mapping);
+    encoder_->UseOutputBitstreamBuffer(
+        BitstreamBuffer(buffer_id, std::move(region), output_buffer_size_));
+  }
+
+  raw_ptr<VideoEncodeAccelerator> encoder_ = nullptr;
+  base::OnceClosure error_cb_;
+  size_t output_buffer_size_ = 0;
+  int32_t next_buffer_id_ = 0;
+  size_t bitstream_buffer_count_ = 0;
+  std::map<int32_t, base::WritableSharedMemoryMapping> mappings_;
+};
+
 class TestIOSurfaceVideoImageRepresentation
     : public gpu::VideoImageRepresentation {
  public:
@@ -302,11 +375,7 @@ class TestCommandBufferHelper : public CommandBufferHelper {
 
   void WaitForSyncToken(gpu::SyncToken sync_token,
                         base::OnceClosure done_cb) override {
-    std::move(done_cb).Run();
-  }
-  void WaitForSyncTokens(std::vector<gpu::SyncToken> sync_tokens,
-                         base::OnceClosure done_cb) override {
-    std::move(done_cb).Run();
+    NOTREACHED();
   }
   gpu::SharedImageStub* GetSharedImageStub() override { return nullptr; }
   gpu::MemoryTypeTracker* GetMemoryTypeTracker() override { return &tracker_; }
@@ -619,7 +688,7 @@ TEST(VTVideoEncodeAcceleratorTest, EncodeCameraCaptureNv12Frame) {
     // Matches VideoCaptureImpl::OnBufferReady in
     // third_party/blink/renderer/platform/video_capture/video_capture_impl.cc:
     // Camera capture SharedImages on macOS are created with GLES2_READ |
-    // RASTER_READ | DISPLAY_READ | SCANOUT | MACOS_VIDEO_TOOLBOX.
+    // RASTER_READ | DISPLAY_READ | SCANOUT | VIDEO_ENCODE_ACCELERATOR.
     auto test_sii = base::MakeRefCounted<gpu::TestSharedImageInterface>();
     gpu::SharedImageInfo si_info(
         viz::MultiPlaneFormat::kNV12, frame_size,
@@ -628,7 +697,7 @@ TEST(VTVideoEncodeAcceleratorTest, EncodeCameraCaptureNv12Frame) {
             gpu::SHARED_IMAGE_USAGE_RASTER_READ |
             gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
             gpu::SHARED_IMAGE_USAGE_SCANOUT |
-            gpu::SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX,
+            gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR,
         "CameraCaptureFrame");
     auto shared_image = test_sii->CreateSharedImage(
         si_info, gpu::kNullSurfaceHandle,
@@ -679,18 +748,23 @@ TEST(VTVideoEncodeAcceleratorTest, EncodeOpaqueSharedImageRgbFrames) {
 
   // Matches DrawingBuffer (WebGL) and WebGPUSwapBufferProvider (WebGPU)
   // SharedImage usage flags. Notably omits
-  // SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX, verifying that SCANOUT
+  // SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR, verifying that SCANOUT
   // allows encoding opaque SharedImages produced by general rendering
-  // pipelines that were not specifically tagged for VideoToolbox at
+  // pipelines that were not specifically tagged for video encode at
   // allocation time.
   const gpu::SharedImageUsageSet kScanoutUsage =
       gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT |
       gpu::SHARED_IMAGE_USAGE_GLES2_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_READ;
   // Matches a standalone 2D OffscreenCanvas under
-  // kWebRtcMacSharedImageEncode: MACOS_VIDEO_TOOLBOX without SCANOUT.
-  const gpu::SharedImageUsageSet kVideoToolboxUsage =
+  // kWebRtcMacSharedImageEncode: VIDEO_ENCODE_ACCELERATOR without SCANOUT.
+  const gpu::SharedImageUsageSet kVideoEncodeUsage =
       gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
-      gpu::SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX;
+      gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR;
+  // Matches video decoder output whose SCANOUT usage was removed: VIDEO_DECODE
+  // without SCANOUT.
+  const gpu::SharedImageUsageSet kVideoDecodeUsage =
+      gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
+      gpu::SHARED_IMAGE_USAGE_VIDEO_DECODE;
   struct FrameCase {
     VideoPixelFormat rgb_format;
     gpu::SharedImageUsageSet usage;
@@ -698,19 +772,24 @@ TEST(VTVideoEncodeAcceleratorTest, EncodeOpaqueSharedImageRgbFrames) {
   const std::vector<FrameCase> frame_cases = {
       {PIXEL_FORMAT_ARGB, kScanoutUsage},
       {PIXEL_FORMAT_XRGB, kScanoutUsage},
-      {PIXEL_FORMAT_ARGB, kVideoToolboxUsage},
-      {PIXEL_FORMAT_XRGB, kVideoToolboxUsage},
+      {PIXEL_FORMAT_ARGB, kVideoEncodeUsage},
+      {PIXEL_FORMAT_XRGB, kVideoEncodeUsage},
+      {PIXEL_FORMAT_ARGB, kVideoDecodeUsage},
+      {PIXEL_FORMAT_XRGB, kVideoDecodeUsage},
   };
 
   for (VideoCodecProfile profile : profiles) {
     for (const auto& [rgb_format, usage] : frame_cases) {
+      gpu::SyncPointManager sync_point_manager;
+      std::unique_ptr<gpu::Scheduler> gpu_scheduler =
+          gpu::Scheduler::Create(&sync_point_manager);
       gpu::SharedImageManager shared_image_manager;
       auto command_buffer_helper =
           base::MakeRefCounted<TestCommandBufferHelper>(
               task_environment.GetMainThreadTaskRunner(),
               &shared_image_manager);
 
-      auto* vt_encoder = new VTVideoEncodeAccelerator();
+      auto* vt_encoder = new VTVideoEncodeAccelerator(gpu_scheduler.get());
       std::unique_ptr<VideoEncodeAccelerator> encoder(vt_encoder);
 
       base::RunLoop encode_loop;
@@ -980,7 +1059,7 @@ TEST(VTVideoEncodeAcceleratorTest, RejectsOpaqueSharedImagesInI420Session) {
       metadata.alpha_type = kOpaque_SkAlphaType;
       metadata.usage = gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
                        gpu::SHARED_IMAGE_USAGE_SCANOUT |
-                       gpu::SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX;
+                       gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR;
       auto shared_image = gpu::ClientSharedImage::CreateForTesting(metadata);
 
       auto frame = VideoFrame::WrapSharedImage(
@@ -1084,5 +1163,615 @@ TEST(VTVideoEncodeAcceleratorTest,
   }
 }
 #endif  // BUILDFLAG(ENABLE_HEVC_PARSER_AND_HW_DECODER)
+
+TEST(VTVideoEncodeAcceleratorTest, RejectsTooSmallInitializeDimensions) {
+  base::test::TaskEnvironment task_environment;
+
+  std::vector<gfx::Size> invalid_sizes = {
+      gfx::Size(1, 64),  gfx::Size(64, 1),  gfx::Size(1, 1),
+      gfx::Size(15, 16), gfx::Size(16, 15),
+  };
+#if defined(ARCH_CPU_X86_FAMILY)
+  invalid_sizes.push_back(gfx::Size(639, 2));
+  invalid_sizes.push_back(gfx::Size(17, 480));
+#endif  // defined(ARCH_CPU_X86_FAMILY)
+
+  for (const gfx::Size& invalid_size : invalid_sizes) {
+    ErrorExpectingVEAClient client(base::NullCallback());
+    std::unique_ptr<VideoEncodeAccelerator> encoder(
+        new VTVideoEncodeAccelerator());
+
+    VideoEncodeAccelerator::Config config(
+        PIXEL_FORMAT_NV12, invalid_size, H264PROFILE_BASELINE,
+        Bitrate::ConstantBitrate(300000u), 30,
+        VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer,
+        VideoEncodeAccelerator::Config::ContentType::kCamera);
+    config.require_low_delay = kRequireLowDelay;
+
+    EXPECT_EQ(
+        encoder->Initialize(config, &client, std::make_unique<NullMediaLog>())
+            .code(),
+        EncoderStatus::Codes::kEncoderInitializationError)
+        << invalid_size.ToString();
+  }
+}
+
+// Regression test for crbug.com/594747437: VideoToolbox's internal pixel
+// transfer fails on 1-pixel coded or visible dimensions. Verify that
+// VTVideoEncodeAccelerator rejects such inputs before submitting them to
+// VideoToolbox across mappable SharedImage, opaque SharedImage, and CPU paths.
+TEST(VTVideoEncodeAcceleratorTest, RejectsDegenerateInputFrameDimensions) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {
+          kVTVideoEncodeAcceleratorOpaqueSharedImageEncode,
+          kVTVideoEncodeAcceleratorOpaqueRgbSharedImageEncode,
+      },
+      {});
+
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size encoder_size(640, 480);
+
+  auto expect_rejected =
+      [&](VideoPixelFormat session_format,
+          VideoEncodeAccelerator::Config::StorageType storage_type,
+          scoped_refptr<VideoFrame> frame) {
+        base::RunLoop error_loop;
+        ErrorExpectingVEAClient client(error_loop.QuitClosure());
+        std::unique_ptr<VideoEncodeAccelerator> encoder(
+            new VTVideoEncodeAccelerator());
+
+        VideoEncodeAccelerator::Config config(
+            session_format, encoder_size, H264PROFILE_BASELINE,
+            Bitrate::ConstantBitrate(300000u), 30, storage_type,
+            VideoEncodeAccelerator::Config::ContentType::kCamera);
+        config.require_low_delay = kRequireLowDelay;
+
+        ASSERT_TRUE(
+            encoder
+                ->Initialize(config, &client, std::make_unique<NullMediaLog>())
+                .is_ok());
+
+        encoder->Encode(std::move(frame), /*force_keyframe=*/true);
+        error_loop.Run();
+
+        ASSERT_TRUE(client.last_status().has_value());
+        EXPECT_EQ(client.last_status()->code(),
+                  EncoderStatus::Codes::kInvalidInputFrame);
+      };
+
+  // Mappable NV12 SharedImage frames with valid coded sizes and 1-pixel
+  // visible_rect (matching readback of 1x361 and 16384x1 canvases).
+  for (const auto& [coded_size, visible_rect] :
+       std::vector<std::pair<gfx::Size, gfx::Rect>>{
+           {gfx::Size(4, 362), gfx::Rect(0, 0, 1, 361)},
+           {gfx::Size(64, 2), gfx::Rect(0, 0, 64, 1)},
+       }) {
+    gfx::ScopedIOSurface io_surface =
+        gfx::CreateIOSurface(coded_size, viz::MultiPlaneFormat::kNV12);
+    ASSERT_TRUE(io_surface);
+    gfx::GpuMemoryBufferHandle gmb_handle(std::move(io_surface));
+    auto test_sii = base::MakeRefCounted<gpu::TestSharedImageInterface>();
+    gpu::SharedImageInfo si_info(
+        viz::MultiPlaneFormat::kNV12, coded_size,
+        gfx::ColorSpace::CreateREC709(),
+        gpu::SHARED_IMAGE_USAGE_GLES2_READ |
+            gpu::SHARED_IMAGE_USAGE_RASTER_READ |
+            gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
+            gpu::SHARED_IMAGE_USAGE_SCANOUT |
+            gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR,
+        "DegenerateMappableNv12Frame");
+    auto shared_image = test_sii->CreateSharedImage(
+        si_info, gpu::kNullSurfaceHandle,
+        gfx::BufferUsage::SCANOUT_VEA_CPU_READ, std::move(gmb_handle));
+    auto frame = VideoFrame::WrapMappableSharedImage(
+        std::move(shared_image), gpu::SyncToken(),
+        VideoFrame::ReleaseMailboxCB(), visible_rect, visible_rect.size(),
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(
+        PIXEL_FORMAT_NV12,
+        VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer,
+        std::move(frame));
+  }
+
+  // Opaque RGB SharedImage frames with 1-pixel dimensions (matching direct
+  // canvas SharedImage encode).
+  for (const gfx::Size& frame_size : {gfx::Size(1, 361), gfx::Size(16384, 1)}) {
+    gpu::SharedImageMetadata metadata;
+    metadata.format = viz::SinglePlaneFormat::kBGRA_8888;
+    metadata.size = frame_size;
+    metadata.color_space = gfx::ColorSpace::CreateSRGB();
+    metadata.surface_origin = kTopLeft_GrSurfaceOrigin;
+    metadata.alpha_type = kOpaque_SkAlphaType;
+    metadata.usage =
+        gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT;
+    auto shared_image = gpu::ClientSharedImage::CreateForTesting(metadata);
+    auto frame = VideoFrame::WrapSharedImage(
+        PIXEL_FORMAT_ARGB, std::move(shared_image), gpu::SyncToken(),
+        VideoFrame::ReleaseMailboxCB(), gfx::Rect(frame_size), frame_size,
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(
+        PIXEL_FORMAT_NV12,
+        VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer,
+        std::move(frame));
+  }
+
+  // CPU I420 frames with valid coded size and 1-pixel visible_rect.
+  for (const gfx::Rect& visible_rect :
+       {gfx::Rect(0, 0, 1, encoder_size.height()),
+        gfx::Rect(0, 0, encoder_size.width(), 1)}) {
+    auto frame = VideoFrame::CreateZeroInitializedFrame(
+        PIXEL_FORMAT_I420, encoder_size, visible_rect, visible_rect.size(),
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(PIXEL_FORMAT_I420,
+                    VideoEncodeAccelerator::Config::StorageType::kShmem,
+                    std::move(frame));
+  }
+}
+
+// Regression test for crbug.com/597013304: verify VTVideoEncodeAccelerator
+// rejects frames whose pixel format is incompatible with the configured session
+// (such as NV16 4:2:2 frames sent to a 4:2:0 H.264 session) across both CPU
+// and mappable SharedImage paths.
+TEST(VTVideoEncodeAcceleratorTest, RejectsUnsupportedInputFrameFormats) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {kVTVideoEncodeAcceleratorOpaqueSharedImageEncode},
+      {kVTVideoEncodeAcceleratorOpaqueRgbSharedImageEncode});
+
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size encoder_size(640, 480);
+
+  auto expect_rejected =
+      [&](VideoPixelFormat session_format,
+          VideoEncodeAccelerator::Config::StorageType storage_type,
+          scoped_refptr<VideoFrame> frame) {
+        base::RunLoop error_loop;
+        ErrorExpectingVEAClient client(error_loop.QuitClosure());
+        std::unique_ptr<VideoEncodeAccelerator> encoder(
+            new VTVideoEncodeAccelerator());
+
+        VideoEncodeAccelerator::Config config(
+            session_format, encoder_size, H264PROFILE_BASELINE,
+            Bitrate::ConstantBitrate(300000u), 30, storage_type,
+            VideoEncodeAccelerator::Config::ContentType::kCamera);
+        config.require_low_delay = kRequireLowDelay;
+
+        ASSERT_TRUE(
+            encoder
+                ->Initialize(config, &client, std::make_unique<NullMediaLog>())
+                .is_ok());
+
+        encoder->Encode(std::move(frame), /*force_keyframe=*/true);
+        error_loop.Run();
+
+        ASSERT_TRUE(client.last_status().has_value());
+        EXPECT_EQ(client.last_status()->code(),
+                  EncoderStatus::Codes::kInvalidInputFrame);
+      };
+
+  // CPU NV16 frame with odd bottom-edge visible_rect (matching
+  // crbug.com/597013304) sent to an I420 H.264 session.
+  {
+    const gfx::Rect odd_bottom_crop(0, 477, encoder_size.width(), 3);
+    auto frame = VideoFrame::CreateZeroInitializedFrame(
+        PIXEL_FORMAT_NV16, encoder_size, odd_bottom_crop,
+        odd_bottom_crop.size(), base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(PIXEL_FORMAT_I420,
+                    VideoEncodeAccelerator::Config::StorageType::kShmem,
+                    std::move(frame));
+  }
+
+  // CPU frames with formats incompatible with 4:2:0 I420/NV12 sessions.
+  for (VideoPixelFormat unsupported_format :
+       {PIXEL_FORMAT_NV16, PIXEL_FORMAT_NV24, PIXEL_FORMAT_P010LE,
+        PIXEL_FORMAT_ARGB}) {
+    for (const auto& [session_format, storage_type] :
+         std::vector<std::pair<VideoPixelFormat,
+                               VideoEncodeAccelerator::Config::StorageType>>{
+             {PIXEL_FORMAT_I420,
+              VideoEncodeAccelerator::Config::StorageType::kShmem},
+             {PIXEL_FORMAT_NV12,
+              VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer},
+         }) {
+      auto frame = VideoFrame::CreateZeroInitializedFrame(
+          unsupported_format, encoder_size, gfx::Rect(encoder_size),
+          encoder_size, base::Microseconds(0));
+      ASSERT_TRUE(frame);
+
+      expect_rejected(session_format, storage_type, std::move(frame));
+    }
+  }
+
+  // CPU NV12 frame into an I420 session must be rejected.
+  {
+    auto frame = VideoFrame::CreateZeroInitializedFrame(
+        PIXEL_FORMAT_NV12, encoder_size, gfx::Rect(encoder_size), encoder_size,
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(PIXEL_FORMAT_I420,
+                    VideoEncodeAccelerator::Config::StorageType::kShmem,
+                    std::move(frame));
+  }
+
+  // Mappable SharedImage with NV16 format into I420 and NV12 4:2:0 sessions.
+  for (const auto& [session_format, storage_type] :
+       std::vector<std::pair<VideoPixelFormat,
+                             VideoEncodeAccelerator::Config::StorageType>>{
+           {PIXEL_FORMAT_I420,
+            VideoEncodeAccelerator::Config::StorageType::kShmem},
+           {PIXEL_FORMAT_NV12,
+            VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer},
+       }) {
+    gfx::ScopedIOSurface io_surface =
+        gfx::CreateIOSurface(encoder_size, viz::MultiPlaneFormat::kNV16);
+    ASSERT_TRUE(io_surface);
+    gfx::GpuMemoryBufferHandle gmb_handle(std::move(io_surface));
+    auto test_sii = base::MakeRefCounted<gpu::TestSharedImageInterface>();
+    gpu::SharedImageInfo si_info(
+        viz::MultiPlaneFormat::kNV16, encoder_size,
+        gfx::ColorSpace::CreateREC709(),
+        gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT |
+            gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR,
+        "UnsupportedMappableNv16Frame");
+    auto shared_image = test_sii->CreateSharedImage(
+        si_info, gpu::kNullSurfaceHandle,
+        gfx::BufferUsage::SCANOUT_VEA_CPU_READ, std::move(gmb_handle));
+    auto frame = VideoFrame::WrapMappableSharedImage(
+        std::move(shared_image), gpu::SyncToken(),
+        VideoFrame::ReleaseMailboxCB(), gfx::Rect(encoder_size), encoder_size,
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(session_format, storage_type, std::move(frame));
+  }
+
+  // Mappable ARGB SharedImage into an NV12 session when RGB encode is disabled.
+  {
+    gfx::ScopedIOSurface io_surface =
+        gfx::CreateIOSurface(encoder_size, viz::SinglePlaneFormat::kBGRA_8888);
+    ASSERT_TRUE(io_surface);
+    gfx::GpuMemoryBufferHandle gmb_handle(std::move(io_surface));
+    auto test_sii = base::MakeRefCounted<gpu::TestSharedImageInterface>();
+    gpu::SharedImageInfo si_info(
+        viz::SinglePlaneFormat::kBGRA_8888, encoder_size,
+        gfx::ColorSpace::CreateSRGB(),
+        gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT,
+        "UnsupportedMappableArgbFrame");
+    auto shared_image = test_sii->CreateSharedImage(
+        si_info, gpu::kNullSurfaceHandle,
+        gfx::BufferUsage::SCANOUT_VEA_CPU_READ, std::move(gmb_handle));
+    auto frame = VideoFrame::WrapMappableSharedImage(
+        std::move(shared_image), gpu::SyncToken(),
+        VideoFrame::ReleaseMailboxCB(), gfx::Rect(encoder_size), encoder_size,
+        base::Microseconds(0));
+    ASSERT_TRUE(frame);
+
+    expect_rejected(
+        PIXEL_FORMAT_NV12,
+        VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer,
+        std::move(frame));
+  }
+}
+
+// Verify VTVideoEncodeAccelerator rejects CPU frames whose coded_size or
+// visible_rect does not match the session's configured input_visible_size_.
+TEST(VTVideoEncodeAcceleratorTest, RejectsMismatchedCpuFrameGeometry) {
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size encoder_size(640, 480);
+
+  struct SessionCase {
+    VideoPixelFormat session_format;
+    VideoPixelFormat frame_format;
+    VideoEncodeAccelerator::Config::StorageType storage_type;
+  };
+  const SessionCase kSessionCases[] = {
+      {PIXEL_FORMAT_I420, PIXEL_FORMAT_I420,
+       VideoEncodeAccelerator::Config::StorageType::kShmem},
+      {PIXEL_FORMAT_NV12, PIXEL_FORMAT_NV12,
+       VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer},
+      {PIXEL_FORMAT_NV12, PIXEL_FORMAT_I420,
+       VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer},
+  };
+
+  for (const auto& [coded_size, visible_rect] :
+       std::vector<std::pair<gfx::Size, gfx::Rect>>{
+           {encoder_size, gfx::Rect(0, 477, encoder_size.width(), 3)},
+           {encoder_size, gfx::Rect(0, 0, 320, 240)},
+           {gfx::Size(320, 240), gfx::Rect(0, 0, 320, 240)},
+       }) {
+    for (const auto& [session_format, frame_format, storage_type] :
+         kSessionCases) {
+      base::RunLoop error_loop;
+      ErrorExpectingVEAClient client(error_loop.QuitClosure());
+      std::unique_ptr<VideoEncodeAccelerator> encoder(
+          new VTVideoEncodeAccelerator());
+
+      VideoEncodeAccelerator::Config config(
+          session_format, encoder_size, H264PROFILE_BASELINE,
+          Bitrate::ConstantBitrate(300000u), 30, storage_type,
+          VideoEncodeAccelerator::Config::ContentType::kCamera);
+      config.require_low_delay = kRequireLowDelay;
+
+      ASSERT_TRUE(
+          encoder->Initialize(config, &client, std::make_unique<NullMediaLog>())
+              .is_ok());
+
+      auto frame = VideoFrame::CreateZeroInitializedFrame(
+          frame_format, coded_size, visible_rect, visible_rect.size(),
+          base::Microseconds(0));
+      ASSERT_TRUE(frame);
+
+      encoder->Encode(std::move(frame), /*force_keyframe=*/true);
+      error_loop.Run();
+
+      ASSERT_TRUE(client.last_status().has_value());
+      EXPECT_EQ(client.last_status()->code(),
+                EncoderStatus::Codes::kInvalidInputFrame);
+    }
+  }
+}
+
+// Verify that an NV12 session continues to accept and encode full-frame CPU
+// I420 frames (used by VideoEncodeAcceleratorAdapter::PrepareCpuFrame and
+// RTCVideoEncoder software fallback).
+TEST(VTVideoEncodeAcceleratorTest, EncodeCpuI420FrameInNv12Session) {
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size frame_size(640, 480);
+
+  std::unique_ptr<VideoEncodeAccelerator> encoder(
+      new VTVideoEncodeAccelerator());
+  base::RunLoop encode_loop;
+  TestVEAClient client(encoder.get(), H264PROFILE_BASELINE,
+                       encode_loop.QuitClosure());
+
+  VideoEncodeAccelerator::Config config(
+      PIXEL_FORMAT_NV12, frame_size, H264PROFILE_BASELINE,
+      Bitrate::ConstantBitrate(300000u), 30,
+      VideoEncodeAccelerator::Config::StorageType::kGpuMemoryBuffer,
+      VideoEncodeAccelerator::Config::ContentType::kCamera);
+  config.require_low_delay = kRequireLowDelay;
+
+  ASSERT_TRUE(
+      encoder->Initialize(config, &client, std::make_unique<NullMediaLog>())
+          .is_ok());
+
+  auto frame = VideoFrame::CreateZeroInitializedFrame(
+      PIXEL_FORMAT_I420, frame_size, gfx::Rect(frame_size), frame_size,
+      base::Microseconds(0));
+  ASSERT_TRUE(frame);
+
+  const bool encoder_available = EncodeKeyFrameAndWaitForOutput(
+      encoder.get(), std::move(frame), encode_loop, client);
+  client.DetachEncoder();
+  encoder.reset();
+  if (!encoder_available) {
+    GTEST_SKIP() << "VideoToolbox encoder is not available now";
+  }
+
+  EXPECT_EQ(client.bitstream_buffer_count(), 1u);
+  EXPECT_EQ(client.keyframe_count(), 1u);
+  EXPECT_FALSE(client.last_status().has_value());
+}
+
+// Regression test for crbug.com/597012836: when VideoToolbox's internal pixel
+// transfer fails during a low-latency encode (for example, a frame carrying a
+// SMPTE 240M matrix and custom transfer function sent into a BT.709 session),
+// the encoder must report an error or finish cleanly without crashing.
+TEST(VTVideoEncodeAcceleratorTest, HandlesPixelTransferErrorWithoutCrashing) {
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size encoder_size(640, 480);
+
+  base::RunLoop warmup_loop;
+  base::RunLoop error_loop;
+  ErrorTolerantVEAClient client;
+  std::unique_ptr<VideoEncodeAccelerator> encoder(
+      new VTVideoEncodeAccelerator());
+  client.SetEncoder(encoder.get());
+  base::ScopedClosureRunner detach_encoder(base::BindLambdaForTesting([&] {
+    client.SetErrorCallback(base::NullCallback());
+    client.DetachEncoder();
+    encoder.reset();
+  }));
+
+  VideoEncodeAccelerator::Config config(
+      PIXEL_FORMAT_I420, encoder_size, H264PROFILE_BASELINE,
+      Bitrate::ConstantBitrate(1000000u), 30,
+      VideoEncodeAccelerator::Config::StorageType::kShmem,
+      VideoEncodeAccelerator::Config::ContentType::kCamera);
+  config.require_low_delay = kRequireLowDelay;
+
+  if (!encoder->Initialize(config, &client, std::make_unique<NullMediaLog>())
+           .is_ok()) {
+    GTEST_SKIP() << "VideoToolbox compression session unavailable";
+  }
+
+  // Encode one valid BT.709 frame so the session locks to BT.709 and warms up
+  // low-latency rate control.
+  auto warmup_frame = VideoFrame::CreateZeroInitializedFrame(
+      PIXEL_FORMAT_I420, encoder_size, gfx::Rect(encoder_size), encoder_size,
+      base::Microseconds(0));
+  ASSERT_TRUE(warmup_frame);
+  warmup_frame->set_color_space(gfx::ColorSpace::CreateREC709());
+
+  client.SetErrorCallback(warmup_loop.QuitClosure());
+  encoder->Encode(std::move(warmup_frame), /*force_keyframe=*/true);
+  encoder->Flush(base::IgnoreArgs<bool>(warmup_loop.QuitClosure()));
+  warmup_loop.Run();
+  client.SetErrorCallback(base::NullCallback());
+
+  if (client.last_status().has_value() &&
+      client.last_status()->code() ==
+          EncoderStatus::Codes::kOutOfPlatformEncoders) {
+    GTEST_SKIP() << "VideoToolbox encoder is not available now";
+  }
+  ASSERT_FALSE(client.last_status().has_value())
+      << client.last_status()->message();
+  ASSERT_GE(client.bitstream_buffer_count(), 1u);
+
+  // Submit an I420 frame with a custom transfer function and SMPTE 240M
+  // matrix. VideoToolbox's pixel transfer cannot convert SMPTE 240M to BT.709
+  // and fails asynchronously with kVTPixelTransferNotSupportedErr.
+  auto bad_frame = VideoFrame::CreateZeroInitializedFrame(
+      PIXEL_FORMAT_I420, encoder_size, gfx::Rect(encoder_size), encoder_size,
+      base::Microseconds(33333));
+  ASSERT_TRUE(bad_frame);
+  bad_frame->set_color_space(gfx::ColorSpace(
+      gfx::ColorSpace::PrimaryID::BT709, gfx::ColorSpace::TransferID::CUSTOM,
+      gfx::ColorSpace::MatrixID::SMPTE240M, gfx::ColorSpace::RangeID::LIMITED));
+
+  client.SetErrorCallback(error_loop.QuitClosure());
+  encoder->Encode(std::move(bad_frame), /*force_keyframe=*/false);
+  encoder->Flush(base::IgnoreArgs<bool>(error_loop.QuitClosure()));
+  error_loop.Run();
+  client.SetErrorCallback(base::NullCallback());
+
+  // Depending on OS version or software fallback, VideoToolbox either reports
+  // an encode error or completes cleanly without crashing.
+  if (client.last_status().has_value()) {
+    EXPECT_THAT(client.last_status()->code(),
+                AnyOf(EncoderStatus::Codes::kSystemAPICallError,
+                      EncoderStatus::Codes::kEncoderFailedFlush,
+                      EncoderStatus::Codes::kOutOfPlatformEncoders));
+  }
+}
+
+// Regression test for crbug.com/597318759: encoding an odd-height NV12 shared
+// memory frame with out-of-order planes (CbCr before Y, with Y ending at the
+// end of a page-aligned mapping) and a custom transfer function must copy into
+// a CoreVideo-owned buffer and complete without reading past the mapping.
+TEST(VTVideoEncodeAcceleratorTest,
+     EncodesOddHeightOutOfOrderNv12FrameWithoutCrashing) {
+  base::test::TaskEnvironment task_environment;
+  const gfx::Size encoder_size(640, 481);
+
+  base::RunLoop warmup_loop;
+  base::RunLoop encode_loop;
+  ErrorTolerantVEAClient client;
+  std::unique_ptr<VideoEncodeAccelerator> encoder(
+      new VTVideoEncodeAccelerator());
+  client.SetEncoder(encoder.get());
+  base::ScopedClosureRunner detach_encoder(base::BindLambdaForTesting([&] {
+    client.SetErrorCallback(base::NullCallback());
+    client.DetachEncoder();
+    encoder.reset();
+  }));
+
+  VideoEncodeAccelerator::Config config(
+      PIXEL_FORMAT_NV12, encoder_size, H264PROFILE_BASELINE,
+      Bitrate::ConstantBitrate(1000000u), 30,
+      VideoEncodeAccelerator::Config::StorageType::kShmem,
+      VideoEncodeAccelerator::Config::ContentType::kCamera);
+  config.require_low_delay = kRequireLowDelay;
+
+  if (!encoder->Initialize(config, &client, std::make_unique<NullMediaLog>())
+           .is_ok()) {
+    GTEST_SKIP() << "VideoToolbox compression session unavailable";
+  }
+
+  const size_t y_stride = static_cast<size_t>(encoder_size.width());
+  const size_t y_rows = VideoFrame::Rows(
+      VideoFrame::Plane::kY, PIXEL_FORMAT_NV12, encoder_size.height());
+  const size_t y_size = y_stride * y_rows;
+  const size_t uv_stride = static_cast<size_t>(encoder_size.width());
+  const size_t uv_rows = VideoFrame::Rows(
+      VideoFrame::Plane::kUV, PIXEL_FORMAT_NV12, encoder_size.height());
+  const size_t uv_size = uv_stride * uv_rows;
+  constexpr size_t kPageSize = 16384;
+  const size_t region_size = base::bits::AlignUp(y_size + uv_size, kPageSize);
+
+  auto make_nv12_shmem_frame =
+      [&](bool swap_planes, const gfx::ColorSpace& color_space,
+          base::TimeDelta timestamp) -> scoped_refptr<VideoFrame> {
+    auto mapped = base::ReadOnlySharedMemoryRegion::Create(region_size);
+    if (!mapped.IsValid()) {
+      return nullptr;
+    }
+    std::ranges::fill(mapped.mapping.GetMemoryAsSpan<uint8_t>(), uint8_t{0x80});
+    mapped.mapping = {};
+    auto ro_mapping = mapped.region.Map();
+    if (!ro_mapping.IsValid()) {
+      return nullptr;
+    }
+
+    const size_t y_offset = swap_planes ? region_size - y_size : 0;
+    const size_t uv_offset = swap_planes ? 0 : y_size;
+    auto layout = VideoFrameLayout::CreateWithPlanes(
+        PIXEL_FORMAT_NV12, encoder_size,
+        {ColorPlaneLayout(y_stride, y_offset, y_size),
+         ColorPlaneLayout(uv_stride, uv_offset, uv_size)});
+    if (!layout) {
+      return nullptr;
+    }
+
+    auto frame = VideoFrame::WrapExternalDataWithLayout(
+        *layout, gfx::Rect(encoder_size), encoder_size,
+        ro_mapping.GetMemoryAsSpan<uint8_t>(), timestamp);
+    if (!frame) {
+      return nullptr;
+    }
+    frame->BackWithOwnedSharedMemory(std::move(mapped.region),
+                                     std::move(ro_mapping));
+    frame->set_color_space(color_space);
+    return frame;
+  };
+
+  // Encode one BT.709 frame so the compression session locks to BT.709.
+  auto warmup_frame = make_nv12_shmem_frame(
+      /*swap_planes=*/false, gfx::ColorSpace::CreateREC709(),
+      base::Microseconds(0));
+  ASSERT_TRUE(warmup_frame);
+
+  client.SetErrorCallback(warmup_loop.QuitClosure());
+  encoder->Encode(std::move(warmup_frame), /*force_keyframe=*/true);
+  encoder->Flush(base::IgnoreArgs<bool>(warmup_loop.QuitClosure()));
+  warmup_loop.Run();
+  client.SetErrorCallback(base::NullCallback());
+
+  if (client.last_status().has_value() &&
+      client.last_status()->code() ==
+          EncoderStatus::Codes::kOutOfPlatformEncoders) {
+    GTEST_SKIP() << "VideoToolbox encoder is not available now";
+  }
+  ASSERT_FALSE(client.last_status().has_value())
+      << client.last_status()->message();
+  ASSERT_GE(client.bitstream_buffer_count(), 1u);
+
+  // Encode a second odd-height NV12 frame with CbCr before Y (Y flush against
+  // the end of the page-aligned SHMEM mapping) and a custom transfer function
+  // so VideoToolbox runs color conversion without recreating the session.
+  auto reordered_frame = make_nv12_shmem_frame(
+      /*swap_planes=*/true,
+      gfx::ColorSpace(gfx::ColorSpace::PrimaryID::BT709,
+                      gfx::ColorSpace::TransferID::CUSTOM,
+                      gfx::ColorSpace::MatrixID::BT709,
+                      gfx::ColorSpace::RangeID::LIMITED),
+      base::Microseconds(33333));
+  ASSERT_TRUE(reordered_frame);
+
+  client.SetErrorCallback(encode_loop.QuitClosure());
+  encoder->Encode(std::move(reordered_frame), /*force_keyframe=*/false);
+  encoder->Flush(base::IgnoreArgs<bool>(encode_loop.QuitClosure()));
+  encode_loop.Run();
+  client.SetErrorCallback(base::NullCallback());
+
+  if (client.last_status().has_value()) {
+    EXPECT_THAT(client.last_status()->code(),
+                AnyOf(EncoderStatus::Codes::kSystemAPICallError,
+                      EncoderStatus::Codes::kEncoderFailedFlush,
+                      EncoderStatus::Codes::kOutOfPlatformEncoders));
+  } else {
+    EXPECT_GE(client.bitstream_buffer_count(), 2u);
+  }
+}
 
 }  // namespace media

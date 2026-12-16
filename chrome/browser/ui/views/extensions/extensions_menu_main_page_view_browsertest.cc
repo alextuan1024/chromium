@@ -12,7 +12,9 @@
 #include "base/test/metrics/user_action_tester.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/extensions/chrome_test_extension_loader.h"
+#include "chrome/browser/extensions/commands/command_service.h"
 #include "chrome/browser/extensions/extension_action_runner.h"
+#include "chrome/browser/extensions/extension_management_test_util.h"
 #include "chrome/browser/extensions/extension_service.h"
 #include "chrome/browser/extensions/extension_ui_util.h"
 #include "chrome/browser/ui/color/chrome_color_id.h"
@@ -30,26 +32,38 @@
 #include "chrome/common/chrome_features.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/crx_file/id_util.h"
+#include "components/policy/core/browser/browser_policy_connector.h"
+#include "components/policy/core/common/mock_configuration_policy_provider.h"
+#include "components/strings/grit/components_strings.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
-#include "extensions/browser/extension_util.h"
 #include "extensions/browser/host_access_request_helper.h"
 #include "extensions/browser/permissions/active_tab_permission_granter.h"
 #include "extensions/browser/permissions/scripting_permissions_modifier.h"
 #include "extensions/browser/permissions/site_permissions_helper.h"
 #include "extensions/browser/permissions_manager.h"
 #include "extensions/browser/test_extension_registry_observer.h"
+#include "extensions/common/command.h"
 #include "extensions/common/extension_features.h"
+#include "extensions/common/manifest_constants.h"
 #include "extensions/test/permissions_manager_waiter.h"
 #include "extensions/test/test_extension_dir.h"
 #include "testing/gmock/include/gmock/gmock.h"
+#include "ui/base/accelerators/accelerator.h"
+#include "ui/base/l10n/l10n_util.h"
 #include "ui/base/ui_base_features.h"
+#include "ui/events/event_constants.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/image/image_unittest_util.h"
 #include "ui/gfx/paint_vector_icon.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/controls/button/toggle_button.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/scroll_view.h"
+#include "ui/views/focus/focus_manager.h"
+#include "ui/views/interaction/element_tracker_views.h"
+#include "ui/views/test/widget_test.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/views_switches.h"
 
@@ -79,7 +93,7 @@ class ExtensionsMenuMainPageViewBrowserTest
       const ExtensionsMenuMainPageViewBrowserTest&) = delete;
 
   // Opens menu on "main page" by default.
-  void ShowMenu();
+  void ShowMenu(base::RepeatingClosure on_back_button_clicked = {});
 
   // Asserts there is exactly one menu entry and then returns it.
   ExtensionsMenuEntryView* GetOnlyMenuEntry();
@@ -107,6 +121,7 @@ class ExtensionsMenuMainPageViewBrowserTest
   ExtensionsMenuMainPageView* main_page();
   ExtensionsMenuSitePermissionsPageView* site_permissions_page();
   std::vector<ExtensionsMenuEntryView*> menu_entries();
+  views::Button* GetBackButton();
 
   // Appends the embedded test server port to the expected site settings label.
   // In browser tests, embedded_test_server() binds to an ephemeral non-standard
@@ -120,8 +135,12 @@ class ExtensionsMenuMainPageViewBrowserTest
   }
 
   // ExtensionsToolbarBrowserTest:
+  void SetUpInProcessBrowserTestFixture() override;
   void SetUpCommandLine(base::CommandLine* command_line) override;
   void TearDownOnMainThread() override;
+
+ protected:
+  testing::NiceMock<policy::MockConfigurationPolicyProvider> policy_provider_;
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
@@ -133,9 +152,11 @@ ExtensionsMenuMainPageViewBrowserTest::ExtensionsMenuMainPageViewBrowserTest() {
       /*disabled_features=*/{features::kWebUIExtensionsContainer});
 }
 
-void ExtensionsMenuMainPageViewBrowserTest::ShowMenu() {
+void ExtensionsMenuMainPageViewBrowserTest::ShowMenu(
+    base::RepeatingClosure on_back_button_clicked) {
   menu_coordinator()->Show(views::BubbleAnchor(extensions_button()),
-                           extensions_container());
+                           extensions_container(),
+                           std::move(on_back_button_clicked));
   if (views::Widget* menu_widget =
           menu_coordinator()->GetExtensionsMenuWidget()) {
     if (auto* bubble_delegate =
@@ -214,6 +235,27 @@ ExtensionsMenuMainPageViewBrowserTest::menu_entries() {
   ExtensionsMenuMainPageView* page = main_page();
   return page ? page->GetMenuEntries()
               : std::vector<ExtensionsMenuEntryView*>();
+}
+
+views::Button* ExtensionsMenuMainPageViewBrowserTest::GetBackButton() {
+  views::Widget* widget = menu_coordinator()->GetExtensionsMenuWidget();
+  if (!widget) {
+    return nullptr;
+  }
+  return views::ElementTrackerViews::GetInstance()
+      ->GetUniqueViewAs<views::Button>(
+          ExtensionsMenuMainPageView::kBackButtonElementId,
+          views::ElementTrackerViews::GetContextForWidget(widget));
+}
+
+void ExtensionsMenuMainPageViewBrowserTest::SetUpInProcessBrowserTestFixture() {
+  ExtensionsToolbarBrowserTest::SetUpInProcessBrowserTestFixture();
+  policy_provider_.SetDefaultReturns(
+      /*is_initialization_complete_return=*/true,
+      /*is_first_policy_load_complete_return=*/true);
+  policy_provider_.SetAutoRefresh();
+  policy::BrowserPolicyConnector::SetPolicyProviderForTesting(
+      &policy_provider_);
 }
 
 void ExtensionsMenuMainPageViewBrowserTest::SetUpCommandLine(
@@ -627,14 +669,10 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
       InstallExtensionWithHostPermissions("Extension", {"<all_urls>"});
 
   // Set up policy-blocked host pattern.
-  URLPattern default_policy_blocked_pattern =
-      URLPattern(URLPattern::SCHEME_ALL, "*://*.policy-blocked.com/*");
-  extensions::URLPatternSet default_allowed_hosts;
-  extensions::URLPatternSet default_blocked_hosts;
-  default_blocked_hosts.AddPattern(default_policy_blocked_pattern);
-  extensions::PermissionsData::SetDefaultPolicyHostRestrictions(
-      extensions::util::GetBrowserContextId(browser()->GetProfile()),
-      default_blocked_hosts, default_allowed_hosts);
+  {
+    extensions::ExtensionManagementPolicyUpdater pref(&policy_provider_);
+    pref.AddPolicyBlockedHost("*", "*://*.policy-blocked.com");
+  }
 
   const GURL policy_blocked_url("https://www.policy-blocked.com");
   NavigateAndCommit(policy_blocked_url);
@@ -1315,14 +1353,10 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
   InstallExtensionWithPermissions("Extension: activeTab", {"activeTab"});
 
   // Add a policy-blocked site.
-  URLPattern default_policy_blocked_pattern =
-      URLPattern(URLPattern::SCHEME_ALL, "*://*.policy-blocked.com/*");
-  extensions::URLPatternSet default_allowed_hosts;
-  extensions::URLPatternSet default_blocked_hosts;
-  default_blocked_hosts.AddPattern(default_policy_blocked_pattern);
-  extensions::PermissionsData::SetDefaultPolicyHostRestrictions(
-      extensions::util::GetBrowserContextId(browser()->GetProfile()),
-      default_blocked_hosts, default_allowed_hosts);
+  {
+    extensions::ExtensionManagementPolicyUpdater pref(&policy_provider_);
+    pref.AddPolicyBlockedHost("*", "*://*.policy-blocked.com");
+  }
 
   // Navigate to the policy-blocked site.
   const GURL policy_blocked_url("https://www.policy-blocked.com");
@@ -1389,27 +1423,23 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
 // informs the user that enterprise extensions still have access.
 IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
                        PolicyBlockedSite_EnterpriseExtension) {
-  // Add a policy-blocked site.
-  URLPattern default_policy_blocked_pattern =
-      URLPattern(URLPattern::SCHEME_ALL, "*://*.policy-blocked.com/*");
-  extensions::URLPatternSet default_allowed_hosts;
-  extensions::URLPatternSet default_blocked_hosts;
-  default_blocked_hosts.AddPattern(default_policy_blocked_pattern);
-  extensions::PermissionsData::SetDefaultPolicyHostRestrictions(
-      extensions::util::GetBrowserContextId(browser()->GetProfile()),
-      default_blocked_hosts, default_allowed_hosts);
+  // Add a policy-blocked site and allow the enterprise extension access to it
+  // before installing the enterprise extension so the policy update does not
+  // trigger ExternalPolicyLoader to uninstall the synthetic kExternalPolicy
+  // extension.
+  constexpr char kEnterpriseExtensionName[] = "Extension: enterprise";
+  {
+    extensions::ExtensionManagementPolicyUpdater pref(&policy_provider_);
+    pref.AddPolicyBlockedHost("*", "*://*.policy-blocked.com");
+    pref.AddPolicyAllowedHost(
+        crx_file::id_util::GenerateId(kEnterpriseExtensionName),
+        "*://*.policy-blocked.com");
+  }
 
   // Install extensions requesting host permissions or activeTab.
   auto enterprise_extension =
-      InstallEnterpriseExtension("Extension: enterprise",
+      InstallEnterpriseExtension(kEnterpriseExtensionName,
                                  /*host_permissions=*/{"<all_urls>"});
-
-  // Allow enterprise extension access to policy-blocked site.
-  extensions::URLPatternSet allowed_hosts;
-  extensions::URLPatternSet blocked_hosts;
-  allowed_hosts.AddPattern(default_policy_blocked_pattern);
-  enterprise_extension->permissions_data()->SetPolicyHostRestrictions(
-      blocked_hosts, allowed_hosts);
 
   // Navigate to the policy-blocked site.
   const GURL policy_blocked_url("https://www.policy-blocked.com");
@@ -2229,4 +2259,179 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
   main_page()->ScrollToMenuEntry(last_extension->id());
   EXPECT_GT(scroll_view->GetVisibleRect().y(), 0);
   EXPECT_EQ(last_entry->GetVisibleBounds(), last_entry->GetLocalBounds());
+}
+
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
+                       BackButtonVisibilityAndNavigation) {
+  InstallExtensionWithHostPermissions("Extension", {"<all_urls>"});
+  NavigateAndCommit(GURL("http://www.example.com"));
+
+  // Default toolbar invocation does not show a back button.
+  ShowMenu();
+  LayoutMenuIfNecessary();
+  EXPECT_EQ(GetBackButton(), nullptr);
+  menu_coordinator()->Hide();
+
+  // Providing a back callback renders the back button, preserves it across
+  // subpage navigation, and closes the bubble + runs the callback once when
+  // clicked.
+  int back_click_count = 0;
+  auto back_callback =
+      base::BindRepeating([](int* count) { ++(*count); }, &back_click_count);
+  ShowMenu(back_callback);
+  LayoutMenuIfNecessary();
+  views::Button* back_button = GetBackButton();
+  ASSERT_NE(back_button, nullptr);
+  EXPECT_EQ(back_button->GetTooltipText(),
+            l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+  EXPECT_EQ(back_button->GetViewAccessibility().GetCachedName(),
+            l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+
+  // Navigate to site permissions subpage and back to main page; the main page
+  // back button should still be present.
+  ClickSitePermissionsButton(GetOnlyMenuEntry());
+  ASSERT_NE(site_permissions_page(), nullptr);
+  menu_coordinator()->GetDelegateForTesting()->OpenMainPage();
+  LayoutMenuIfNecessary();
+  back_button = GetBackButton();
+  ASSERT_NE(back_button, nullptr);
+
+  views::Widget* first_widget_raw =
+      menu_coordinator()->GetExtensionsMenuWidget();
+  ASSERT_NE(first_widget_raw, nullptr);
+  base::WeakPtr<views::Widget> first_widget = first_widget_raw->GetWeakPtr();
+
+  // Rapid repeated clicks while closing asynchronously must only invoke the
+  // callback once.
+  ClickButton(back_button);
+  ClickButton(back_button);
+  EXPECT_EQ(back_click_count, 1);
+  EXPECT_TRUE(!first_widget || first_widget->IsClosed());
+
+  // Reopening immediately while the previous widget is still closing tears down
+  // the closing widget synchronously and opens a fresh menu.
+  ShowMenu(back_callback);
+  EXPECT_FALSE(first_widget);
+  LayoutMenuIfNecessary();
+  back_button = GetBackButton();
+  ASSERT_NE(back_button, nullptr);
+
+  views::Widget* second_widget = menu_coordinator()->GetExtensionsMenuWidget();
+  ASSERT_NE(second_widget, nullptr);
+  views::test::WidgetDestroyedWaiter destroyed_waiter(second_widget);
+  ClickButton(back_button);
+  EXPECT_EQ(back_click_count, 2);
+  destroyed_waiter.Wait();
+  EXPECT_FALSE(menu_coordinator()->IsShowing());
+}
+
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
+                       EmptyMenuInitialOpenAndSubpageRemoval) {
+  NavigateAndCommit(GURL("http://www.example.com"));
+
+  // Initial open with zero extensions populates `main_page()` without leaving
+  // `current_page_` null, so subsequent model updates work without crashing.
+  ShowMenu();
+  LayoutMenuIfNecessary();
+  ASSERT_NE(main_page(), nullptr);
+  EXPECT_TRUE(menu_entries().empty());
+  EXPECT_EQ(GetBackButton(), nullptr);
+
+  auto temp_extension = InstallExtension("Temp Extension");
+  LayoutMenuIfNecessary();
+  EXPECT_EQ(menu_entries().size(), 1u);
+  menu_coordinator()->Hide();
+  UninstallExtension(temp_extension->id());
+
+  // Initial open with zero extensions and a back callback keeps the menu open
+  // with the back button visible and functional.
+  bool back_clicked = false;
+  ShowMenu(base::BindRepeating([](bool* clicked) { *clicked = true; },
+                               &back_clicked));
+  LayoutMenuIfNecessary();
+  ASSERT_NE(main_page(), nullptr);
+  EXPECT_TRUE(menu_entries().empty());
+  views::Button* back_button = GetBackButton();
+  ASSERT_NE(back_button, nullptr);
+
+  views::Widget* empty_menu_widget =
+      menu_coordinator()->GetExtensionsMenuWidget();
+  ASSERT_NE(empty_menu_widget, nullptr);
+  views::test::WidgetDestroyedWaiter empty_menu_waiter(empty_menu_widget);
+  ClickButton(back_button);
+  EXPECT_TRUE(back_clicked);
+  empty_menu_waiter.Wait();
+  EXPECT_FALSE(menu_coordinator()->IsShowing());
+
+  // When returning from a site permissions subpage after the last extension is
+  // removed (`current_page_` is non-null), the menu closes automatically.
+  auto extension =
+      InstallExtensionWithHostPermissions("Extension", {"<all_urls>"});
+  ShowMenu(base::DoNothing());
+  LayoutMenuIfNecessary();
+  ClickSitePermissionsButton(GetOnlyMenuEntry());
+  ASSERT_NE(site_permissions_page(), nullptr);
+
+  views::Widget* subpage_widget = menu_coordinator()->GetExtensionsMenuWidget();
+  ASSERT_NE(subpage_widget, nullptr);
+  views::test::WidgetDestroyedWaiter subpage_waiter(subpage_widget);
+  UninstallExtension(extension->id());
+  subpage_waiter.Wait();
+  EXPECT_FALSE(menu_coordinator()->IsShowing());
+}
+
+// Verifies that updating an extension's action keybinding while the extensions
+// menu is open does not leave a dangling accelerator target registered on the
+// browser's FocusManager after the extension is uninstalled.
+// Regression test for crbug.com/586896815.
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuMainPageViewBrowserTest,
+                       CommandUpdateWhileMenuOpenDoesNotLeakAccelerator) {
+  extensions::TestExtensionDir test_dir;
+  test_dir.WriteManifest(R"({
+    "name": "Command Extension",
+    "version": "1.0",
+    "manifest_version": 3,
+    "action": {},
+    "commands": {
+      "_execute_action": {
+        "suggested_key": {
+          "default": "Ctrl+Shift+U"
+        }
+      }
+    }
+  })");
+
+  extensions::ChromeTestExtensionLoader loader(profile());
+  scoped_refptr<const extensions::Extension> extension =
+      loader.LoadExtension(test_dir.UnpackedPath());
+  ASSERT_TRUE(extension);
+
+  ShowMenu();
+  LayoutMenuIfNecessary();
+  ASSERT_EQ(menu_entries().size(), 1u);
+
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_TRUE(focus_manager);
+
+  ui::Accelerator old_accelerator(
+      ui::VKEY_U, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN);
+  EXPECT_TRUE(focus_manager->IsAcceleratorRegistered(old_accelerator));
+
+  // Update the action keybinding while the menu is open.
+  ui::Accelerator new_accelerator(
+      ui::VKEY_Y, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN);
+  extensions::CommandService::Get(profile())->UpdateKeybindingPrefs(
+      extension->id(), extensions::manifest_values::kActionCommandEvent,
+      extensions::Command::AcceleratorToString(new_accelerator));
+
+  EXPECT_FALSE(focus_manager->IsAcceleratorRegistered(old_accelerator));
+  EXPECT_TRUE(focus_manager->IsAcceleratorRegistered(new_accelerator));
+
+  // Uninstall the extension while the menu is still open. Both the toolbar
+  // action and the menu entry are removed, so no accelerator target should
+  // remain registered for the extension.
+  UninstallExtension(extension->id());
+
+  EXPECT_FALSE(focus_manager->IsAcceleratorRegistered(new_accelerator));
+  EXPECT_FALSE(focus_manager->ProcessAccelerator(new_accelerator));
 }

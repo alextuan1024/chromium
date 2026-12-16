@@ -7,9 +7,15 @@
 #include <memory>
 #include <utility>
 
+#include "base/functional/callback.h"
+#include "chrome/browser/ui/autofill/payments/desktop_bnpl_ui_delegate.h"
+#include "chrome/browser/ui/autofill/payments/payments_churned_users_bubble_controller.h"
 #include "chrome/browser/ui/autofill/payments/wallet_reminder_notice_bubble_controller.h"
 #include "chrome/browser/ui/autofill/payments/wallet_reminder_notice_page_action_controller.h"
+#include "components/autofill/core/browser/payments/desktop_bnpl_strategy.h"
+#include "components/signin/public/identity_manager/account_info.h"
 #include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/web_contents.h"
 
 namespace autofill::payments {
 
@@ -25,6 +31,38 @@ ChromePaymentsAutofillClientDesktop::ChromePaymentsAutofillClientDesktop(
 
 ChromePaymentsAutofillClientDesktop::~ChromePaymentsAutofillClientDesktop() =
     default;
+
+BnplStrategy* ChromePaymentsAutofillClientDesktop::GetBnplStrategy() {
+  if (!bnpl_strategy_) {
+    bnpl_strategy_ = std::make_unique<DesktopBnplStrategy>();
+  }
+  return bnpl_strategy_.get();
+}
+
+BnplUiDelegate* ChromePaymentsAutofillClientDesktop::GetBnplUiDelegate() {
+  if (!bnpl_ui_delegate_) {
+    bnpl_ui_delegate_ = std::make_unique<DesktopBnplUiDelegate>(client());
+  }
+  return bnpl_ui_delegate_.get();
+}
+
+void ChromePaymentsAutofillClientDesktop::ShowPaymentsChurnedUsersUI(
+    AccountInfo account_info,
+    base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback) {
+  if (!web_contents()) {
+    return;
+  }
+  tabs::TabInterface* tab_interface =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  if (!tab_interface) {
+    return;
+  }
+
+  if (PaymentsChurnedUsersBubbleController* controller =
+          PaymentsChurnedUsersBubbleController::From(*tab_interface)) {
+    controller->Show(std::move(closed_callback), std::move(account_info));
+  }
+}
 
 void ChromePaymentsAutofillClientDesktop::ShowWalletReminderNotice(
     LegalMessageLines legal_message_lines) {

@@ -8,6 +8,7 @@ import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.util.Pair;
 import android.util.SparseBooleanArray;
+import android.util.SparseIntArray;
 
 import androidx.annotation.VisibleForTesting;
 import androidx.annotation.WorkerThread;
@@ -29,6 +30,7 @@ import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.tab.TabId;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tabpersistence.TabMetadataFileManager;
 import org.chromium.chrome.browser.tabpersistence.TabStateDirectory;
@@ -40,7 +42,6 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -498,7 +499,7 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
     }
 
     @Override
-    public void setTabContentManager(TabContentManager cache) {
+    public void setTabContentManager(@Nullable TabContentManager cache) {
         mTabContentManager = cache;
     }
 
@@ -545,17 +546,13 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
 
         @Override
         protected void onPostExecute(Void unused) {
-            synchronized (CLEAN_UP_TASK_LOCK) {
-                sCleanupTask = null;
-            }
+            clearCleanupTask(this);
         }
 
         @Override
         protected void onCancelled(@Nullable Void result) {
             super.onCancelled(null);
-            synchronized (CLEAN_UP_TASK_LOCK) {
-                sCleanupTask = null;
-            }
+            clearCleanupTask(this);
         }
     }
 
@@ -564,7 +561,7 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
         private final Supplier<SparseBooleanArray> mOtherTabSupplier;
 
         private String @Nullable [] mTabFileNames;
-        private String @Nullable [] mThumbnailFileNames;
+        private @Nullable SparseIntArray mThumbnailFileCounts;
         // Tab in use by other selectors, not be deleted.
         private @Nullable SparseBooleanArray mOtherTabIds;
 
@@ -581,7 +578,24 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
 
             mTabFileNames = getOrCreateStateDirectory().list();
             String thumbnailDirectory = PathUtils.getThumbnailCacheDirectory();
-            mThumbnailFileNames = new File(thumbnailDirectory).list();
+            String[] thumbnailFileNames = new File(thumbnailDirectory).list();
+            if (thumbnailFileNames != null) {
+                SparseIntArray fileCounts = new SparseIntArray();
+                for (String fileName : thumbnailFileNames) {
+                    // Handle *.jpeg.
+                    int lastDotIdx = fileName.lastIndexOf(".");
+                    if (lastDotIdx != -1) {
+                        fileName = fileName.substring(0, lastDotIdx);
+                    }
+                    try {
+                        int tabId = Integer.parseInt(fileName);
+                        fileCounts.put(tabId, fileCounts.get(tabId) + 1);
+                    } catch (NumberFormatException expected) {
+                        // This is an unknown file name, we'll leave it there.
+                    }
+                }
+                mThumbnailFileCounts = fileCounts;
+            }
             mOtherTabIds = mOtherTabSupplier.get();
 
             ContextUtils.getApplicationContext()
@@ -596,11 +610,14 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
 
         @Override
         protected void onPostExecute(Void unused) {
-            if (mDestroyed) return;
+            if (mDestroyed) {
+                // Still release the task, which would otherwise retain the destroyed policy.
+                clearCleanupTask(this);
+                return;
+            }
 
             // Populated in doInBackground().
             assumeNonNull(mTabFileNames);
-            assumeNonNull(mThumbnailFileNames);
             assumeNonNull(mOtherTabIds);
 
             TabWindowManager tabWindowManager = TabWindowManagerSingleton.getInstance();
@@ -612,8 +629,9 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
                             TabStateFileManager.parseInfoFromFilename(fileName);
                     if (data != null) {
                         int tabId = data.first;
-                        if (shouldDeleteTabFile(tabId, tabWindowManager)) {
-                            storedTabDataToDelete.addTabStateFileInfo(tabId, data.second);
+                        boolean isIncognito = data.second;
+                        if (shouldDeleteTabFile(tabId, isIncognito, tabWindowManager)) {
+                            storedTabDataToDelete.addTabStateFileInfo(tabId, isIncognito);
                         }
                     }
                 }
@@ -622,44 +640,45 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
             // cleanups.
             mTabDataToDelete.onResult(storedTabDataToDelete);
 
-            if (mTabContentManager != null && mThumbnailFileNames != null) {
-                HashSet<Integer> checkedTabIds = new HashSet<>();
-                for (String fileName : mThumbnailFileNames) {
-                    // Handle *.jpeg.
-                    int lastDotIdx = fileName.lastIndexOf(".");
-                    if (lastDotIdx != -1) {
-                        fileName = fileName.substring(0, lastDotIdx);
-                    }
-                    try {
-                        int tabId = Integer.parseInt(fileName);
-                        // Avoid double removal which could be expensive.
-                        if (!checkedTabIds.add(tabId)) continue;
-
-                        if (shouldDeleteTabFile(tabId, tabWindowManager)) {
-                            mTabContentManager.removeTabThumbnail(tabId);
-                        }
-                    } catch (NumberFormatException expected) {
-                        // This is an unknown file name, we'll leave it there.
+            if (mTabContentManager != null
+                    && !mTabContentManager.isDestroyed()
+                    && mThumbnailFileCounts != null
+                    && tabWindowManager.isCleanupReady()) {
+                int totalFileCount = 0;
+                int orphanFileCount = 0;
+                for (int i = 0; i < mThumbnailFileCounts.size(); i++) {
+                    @TabId int tabId = mThumbnailFileCounts.keyAt(i);
+                    int fileCount = mThumbnailFileCounts.valueAt(i);
+                    totalFileCount += fileCount;
+                    // Check TabWindowManager#canTabThumbnailBeDeleted here so orphanFileCount only
+                    // counts deletable thumbnails, and pass forceRemoval=true to avoid re-checking
+                    // and double-recording cleanup histograms inside TabContentManager.
+                    if (!mOtherTabIds.get(tabId)
+                            && tabWindowManager.canTabThumbnailBeDeleted(tabId)) {
+                        mTabContentManager.removeTabThumbnail(tabId, /* forceRemoval= */ true);
+                        orphanFileCount += fileCount;
                     }
                 }
+                RecordHistogram.recordCount100000Histogram(
+                        "Android.ThumbnailCache.Disk.TotalFileCount", totalFileCount);
+                RecordHistogram.recordCount100000Histogram(
+                        "Android.ThumbnailCache.Disk.OrphanFileCount", orphanFileCount);
             }
 
-            synchronized (CLEAN_UP_TASK_LOCK) {
-                sCleanupTask = null;
-            }
+            clearCleanupTask(this);
         }
 
-        private boolean shouldDeleteTabFile(int tabId, TabWindowManager tabWindowManager) {
+        private boolean shouldDeleteTabFile(
+                int tabId, boolean isIncognito, TabWindowManager tabWindowManager) {
             assumeNonNull(mOtherTabIds);
-            return tabWindowManager.canTabStateBeDeleted(tabId) && !mOtherTabIds.get(tabId);
+            return tabWindowManager.canTabStateBeDeleted(tabId, isIncognito)
+                    && !mOtherTabIds.get(tabId);
         }
 
         @Override
         protected void onCancelled(@Nullable Void result) {
             super.onCancelled(null);
-            synchronized (CLEAN_UP_TASK_LOCK) {
-                sCleanupTask = null;
-            }
+            clearCleanupTask(this);
         }
     }
 
@@ -688,6 +707,22 @@ public class TabbedModeTabPersistencePolicy implements TabPersistencePolicy {
             metadataFileNames.add(getMetadataFileNameForIndex(i));
         }
         return metadataFileNames;
+    }
+
+    /**
+     * Clears {@link #sCleanupTask} if it is still {@code task}. A cancelled task finishes after
+     * {@link #sCleanupTask} has been replaced, and must not clear the task that replaced it.
+     */
+    private static void clearCleanupTask(AsyncTask<Void> task) {
+        synchronized (CLEAN_UP_TASK_LOCK) {
+            if (sCleanupTask == task) sCleanupTask = null;
+        }
+    }
+
+    static @Nullable AsyncTask<Void> getCleanupTaskForTesting() {
+        synchronized (CLEAN_UP_TASK_LOCK) {
+            return sCleanupTask;
+        }
     }
 
     protected static void resetMigrationTaskForTesting() {

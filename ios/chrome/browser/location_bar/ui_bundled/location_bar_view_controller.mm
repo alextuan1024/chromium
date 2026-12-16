@@ -7,6 +7,7 @@
 #import "base/check.h"
 #import "base/functional/bind.h"
 #import "base/ios/ios_util.h"
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
 #import "base/strings/sys_string_conversions.h"
@@ -20,7 +21,6 @@
 #import "components/prefs/pref_service.h"
 #import "components/strings/grit/components_strings.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_context.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
@@ -56,13 +56,16 @@
 #import "ios/chrome/browser/shared/public/commands/page_action_menu_commands.h"
 #import "ios/chrome/browser/shared/public/commands/page_action_menu_entry_point_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
+#import "ios/chrome/browser/shared/ui/util/vertical_bar_util.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_metrics.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/public/toolbar_type.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/common/NSString+Chromium.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
@@ -216,6 +219,9 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
 
   // Cached share icon image with balanced vertical padding.
   UIImage* _cachedPaddedShareImage;
+
+  raw_ptr<PrefService> _profilePrefs;
+  raw_ptr<feature_engagement::Tracker> _tracker;
 }
 
 #pragma mark - public
@@ -318,7 +324,8 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
 }
 
 - (void)updateTrailingButtonState {
-  if (IsFiveButtonAppBarLayoutEnabled()) {
+  // With Chrome Next IA, the share button is in the toolbar, never the omnibox.
+  if (IsChromeNextIaEnabled()) {
     BOOL shouldShowVoiceSearch =
         IsRegularXRegularSizeClass(self) || IsCompactHeight(self);
     self.trailingButtonState =
@@ -326,18 +333,31 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
     return;
   }
 
-  if (IsChromeNextIaEnabled() && !IsNextOldDesignEnabled()) {
-    BOOL shouldShowVoiceSearch = IsCompactHeight(self);
-
-    self.trailingButtonState =
-        shouldShowVoiceSearch ? kVoiceSearchButton : kShareButton;
-    return;
-  }
-
-  BOOL shouldShowVoiceSearch = !IsCompactWidth(self) || IsCompactHeight(self);
+  // In the iPhone Duo folded layout, the share button moves from the toolbar
+  // into the omnibox, also in landscape (compact height); the toolbar hides
+  // its own in the same layout, as only one of them may claim
+  // `kShareButtonGuide`. A width that isn't
+  // compact, including the unspecified one before the view is in a window,
+  // keeps voice search, so that Share isn't shown (and logged) spuriously.
+  BOOL shouldShowVoiceSearch =
+      !IsCompactWidth(self) ||
+      (IsCompactHeight(self) && !IsDuoFoldedLayout(self.traitCollection));
 
   self.trailingButtonState =
       shouldShowVoiceSearch ? kVoiceSearchButton : kShareButton;
+}
+
+- (void)updateShareButtonGuide {
+  if (!self.viewLoaded || _textOnly) {
+    return;
+  }
+  BOOL isActive = self.active || !IsChromeNextIaEnabled();
+  BOOL isShareButtonActive =
+      isActive && self.trailingButtonState == kShareButton &&
+      !self.hideShareButtonWhileOnIncognitoNTP && self.shareButtonEnabled;
+  [self updateLayoutGuide:kShareButtonGuide
+                  forView:self.locationBarSteadyView.trailingButton
+                   active:isShareButtonActive];
 }
 
 - (id<ContextualPanelEntrypointVisibilityDelegate>)
@@ -360,6 +380,22 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
 
 - (void)setHelpCommandsHandler:(id<HelpCommands>)helpCommandsHandler {
   _helpCommandsHandler = helpCommandsHandler;
+}
+
+- (PrefService*)profilePrefs {
+  return _profilePrefs.get();
+}
+
+- (void)setProfilePrefs:(PrefService*)profilePrefs {
+  _profilePrefs = profilePrefs;
+}
+
+- (feature_engagement::Tracker*)tracker {
+  return _tracker.get();
+}
+
+- (void)setTracker:(feature_engagement::Tracker*)tracker {
+  _tracker = tracker;
 }
 
 #pragma mark - UIViewController
@@ -403,7 +439,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
 
   if (IsLensOverlayAllowedByPolicy(_profilePrefs)) {
     _lensOverlayPlaceholderView = [[LensOverlayEntrypointButton alloc]
-        initWithProfilePrefs:_profilePrefs];
+        initWithProfilePrefs:_profilePrefs.get()];
 
     [_lensOverlayPlaceholderView
                addTarget:self
@@ -424,7 +460,6 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
   UIIndirectScribbleInteraction* scribbleInteraction =
       [[UIIndirectScribbleInteraction alloc] initWithDelegate:self];
   [_locationBarSteadyView addInteraction:scribbleInteraction];
-
 
   [self.view addSubview:self.locationBarSteadyView];
   self.locationBarSteadyView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -510,7 +545,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
       _defaultSearchEngineIconView,
       CGSizeMake(kOmniboxLeadingImageSize + 12.0f, kOmniboxLeadingImageSize));
 
-  if (IsProactiveSuggestionsFrameworkEnabled()) {
+  if (IsPageActionMenuEnabled()) {
     _locationBarSteadyView.pageActionMenuHandler = self.pageActionMenuHandler;
   }
 
@@ -533,13 +568,15 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
   self.locationBarSteadyView.trailingButton.alpha = alphaValue;
   self.locationBarSteadyView.badgesContainerView.placeholderView.alpha =
       alphaValue;
-  if (IsProactiveSuggestionsFrameworkEnabled()) {
+  if (IsPageActionMenuEnabled()) {
     [self.locationBarSteadyView.badgesContainerView
         updateForFullscreenAlpha:alphaValue];
   }
-  BOOL badgeViewShouldCollapse = progress <= kFullscreenProgressThreshold;
-  [self.locationBarSteadyView
-      setFullScreenCollapsedMode:badgeViewShouldCollapse];
+  if (!IsChromeNextIaEnabled()) {
+    BOOL badgeViewShouldCollapse = progress <= kFullscreenProgressThreshold;
+    [self.locationBarSteadyView
+        setFullScreenCollapsedMode:badgeViewShouldCollapse];
+  }
   if (!IsGlassToolbarEnabled()) {
     CGFloat scaleValue =
         IsChromeNextIaEnabled()
@@ -549,19 +586,6 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
         CGAffineTransformMakeScale(scaleValue, scaleValue);
   }
   [self updateCustomLeadingViewVisibilityAnimated:YES];
-}
-
-- (void)updateForFullscreenEnabled:(BOOL)enabled {
-  if (!enabled) {
-    [self updateForFullscreenProgress:1.0];
-  }
-}
-
-- (void)animateFullscreenWithAnimator:(FullscreenAnimator*)animator {
-  CGFloat finalProgress = animator.finalProgress;
-  [animator addAnimations:^{
-    [self updateForFullscreenProgress:finalProgress];
-  }];
 }
 
 #pragma mark - LocationBarConsumer
@@ -951,7 +975,8 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
       referenceView:self.locationBarSteadyView.trailingButton
           underName:kVoiceSearchButtonGuide];
   base::RecordAction(base::UserMetricsAction("MobileOmniboxVoiceSearch"));
-  [self.dispatcher startVoiceSearch];
+  [self.dispatcher
+      startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kOmnibox];
 }
 
 // Called when the share button is pressed.
@@ -998,70 +1023,44 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
         forControlEvents:UIControlEventTouchUpInside];
 }
 
-// Updates `kShareButtonGuide` to reference the trailing button when this
-// location bar is active and displaying an enabled Share button.
-- (void)updateShareButtonGuide {
-  if (!self.isViewLoaded || _textOnly) {
+// Registers `view` under `guide` when `active` is YES, or clears `guide` if it
+// currently references `view` when `active` is NO.
+- (void)updateLayoutGuide:(GuideName*)guide
+                  forView:(UIView*)view
+                   active:(BOOL)active {
+  if (!view) {
     return;
   }
-  BOOL isActive = _active || !IsChromeNextIaEnabled();
-  BOOL isShareButtonActive =
-      isActive && self.trailingButtonState == kShareButton &&
-      !self.hideShareButtonWhileOnIncognitoNTP && self.shareButtonEnabled;
-  UIView* trailingButton = self.locationBarSteadyView.trailingButton;
-  if (isShareButtonActive) {
-    [self.layoutGuideCenter referenceView:trailingButton
-                                underName:kShareButtonGuide];
-  } else if ([self.layoutGuideCenter
-                 referencedViewUnderName:kShareButtonGuide] == trailingButton) {
-    [self.layoutGuideCenter referenceView:nil underName:kShareButtonGuide];
+  LayoutGuideCenter* layoutGuideCenter = self.layoutGuideCenter;
+  if (active) {
+    [layoutGuideCenter referenceView:view underName:guide];
+  } else if ([layoutGuideCenter referencedViewUnderName:guide] == view) {
+    [layoutGuideCenter referenceView:nil underName:guide];
   }
 }
 
 // Updates the layout guides to point to the entrypoints in this toolbar.
 - (void)updateLayoutGuides {
-  if (!self.isViewLoaded || _textOnly) {
+  if (!self.viewLoaded || _textOnly) {
     return;
   }
   [self updateShareButtonGuide];
   // The _active flag is only used when NextIA is enabled. When it is disabled,
   // the location bar should always be treated as active for layout guides.
   BOOL isActive = _active || !IsChromeNextIaEnabled();
-  if (isActive) {
-    if (self.readerModeChipView) {
-      [self.layoutGuideCenter referenceView:self.readerModeChipView
-                                  underName:kReaderModeOptionsEntrypointGuide];
-    }
-    if (_pageActionMenuEntrypointView) {
-      [self.layoutGuideCenter referenceView:_pageActionMenuEntrypointView
-                                  underName:kPageActionMenuEntrypointGuide];
-    }
-    if (IsLensOverlayAllowedByPolicy(_profilePrefs)) {
-      [self.layoutGuideCenter referenceView:_lensOverlayPlaceholderView
-                                  underName:kLensOverlayEntrypointGuide];
-    }
-  } else {
-    if (self.readerModeChipView &&
-        [self.layoutGuideCenter
-            referencedViewUnderName:kReaderModeOptionsEntrypointGuide] ==
-            self.readerModeChipView) {
-      [self.layoutGuideCenter referenceView:nil
-                                  underName:kReaderModeOptionsEntrypointGuide];
-    }
-    if (_pageActionMenuEntrypointView &&
-        [self.layoutGuideCenter
-            referencedViewUnderName:kPageActionMenuEntrypointGuide] ==
-            _pageActionMenuEntrypointView) {
-      [self.layoutGuideCenter referenceView:nil
-                                  underName:kPageActionMenuEntrypointGuide];
-    }
-    if (IsLensOverlayAllowedByPolicy(_profilePrefs) &&
-        [self.layoutGuideCenter
-            referencedViewUnderName:kLensOverlayEntrypointGuide] ==
-            _lensOverlayPlaceholderView) {
-      [self.layoutGuideCenter referenceView:nil
-                                  underName:kLensOverlayEntrypointGuide];
-    }
+  [self updateLayoutGuide:kLocationBarSteadyViewGuide
+                  forView:self.locationBarSteadyView
+                   active:isActive];
+  [self updateLayoutGuide:kReaderModeOptionsEntrypointGuide
+                  forView:self.readerModeChipView
+                   active:isActive];
+  [self updateLayoutGuide:kPageActionMenuEntrypointGuide
+                  forView:_pageActionMenuEntrypointView
+                   active:isActive];
+  if (IsLensOverlayAllowedByPolicy(_profilePrefs)) {
+    [self updateLayoutGuide:kLensOverlayEntrypointGuide
+                    forView:_lensOverlayPlaceholderView
+                     active:isActive];
   }
 }
 
@@ -1091,7 +1090,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
                                               kSymbolActionPointSize)
                identifier:nil
                   handler:^(UIAction* action) {
-                    [weakSelf.delegate locationBarCopyTapped];
+                    [weakSelf.mutator copyURL];
                   }];
       [menuElements addObject:copyAction];
     }
@@ -1111,13 +1110,13 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
     [menuElements addObject:sendTabAction];
   }
 
-  std::optional<std::set<ClipboardContentType>> clipboard_content_types =
+  std::optional<ClipboardContentTypeSet> clipboard_content_types =
       ClipboardRecentContent::GetInstance()->GetCachedClipboardContentTypes();
 
   if (clipboard_content_types.has_value()) {
-    std::set<ClipboardContentType> clipboard_content_types_values =
+    ClipboardContentTypeSet clipboard_content_types_values =
         clipboard_content_types.value();
-    if (clipboard_content_types_values.contains(ClipboardContentType::Image)) {
+    if (clipboard_content_types_values.Has(ClipboardContentType::Image)) {
       // Either add an option to search the copied image with Lens, or via the
       // default search engine's reverse image search functionality.
       if (self.shouldUseLensInLongPressMenu) {
@@ -1143,8 +1142,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
                               handler:searchCopiedImageHandler];
         [menuElements addObject:searchCopiedImageAction];
       }
-    } else if (clipboard_content_types_values.contains(
-                   ClipboardContentType::URL)) {
+    } else if (clipboard_content_types_values.Has(ClipboardContentType::URL)) {
       id visitCopiedLinkHandler = ^(UIAction* action) {
         [self visitCopiedLink:nil];
       };
@@ -1154,8 +1152,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
                identifier:nil
                   handler:visitCopiedLinkHandler];
       [menuElements addObject:visitCopiedLinkAction];
-    } else if (clipboard_content_types_values.contains(
-                   ClipboardContentType::Text)) {
+    } else if (clipboard_content_types_values.Has(ClipboardContentType::Text)) {
       id searchCopiedTextHandler = ^(UIAction* action) {
         [self searchCopiedText:nil];
       };
@@ -1318,7 +1315,7 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
 }
 
 - (void)copy:(id)sender {
-  [self.delegate locationBarCopyTapped];
+  [self.mutator copyURL];
 }
 
 - (void)searchCopiedImage:(id)sender {
@@ -1367,7 +1364,6 @@ const CGFloat kGeminiLiveCircleSize = 20.0;
         });
       }));
 }
-
 
 /// Set the preferred omnibox position to `toolbarType`.
 - (void)moveOmniboxToToolbarType:(ToolbarType)toolbarType {

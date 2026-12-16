@@ -14,7 +14,9 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_throttle.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/security_principal.h"
+#include "content/public/browser/site_instance.h"
 #include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/url_constants.h"
@@ -22,6 +24,7 @@
 #include "extensions/browser/extension_host_registry.h"
 #include "extensions/browser/extension_navigation_registry.h"
 #include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_util.h"
 #include "extensions/browser/extensions_browser_client.h"
 #include "extensions/browser/url_request_util.h"
 #include "extensions/browser/view_type_utils.h"
@@ -82,10 +85,10 @@ bool ShouldBlockNavigationToPlatformAppResource(
 
 #if BUILDFLAG(IS_CHROMEOS)
     // Platform apps can be embedded by other platform apps using an <appview>
-    // tag.
+    // tag. The appview must belong to `platform_app`.
     auto* app_view = AppViewGuest::FromGuestViewBase(guest);
     if (app_view) {
-      return false;
+      return app_view->guest_extension_id() != platform_app->id();
     }
 #endif
 
@@ -136,11 +139,22 @@ bool ShouldBlockNavigationToPlatformAppResource(
   return true;
 }
 
+bool IsPdfNavigationInitiator(content::NavigationHandle& navigation_handle) {
+  if (content::SiteInstance* source_site_instance =
+          navigation_handle.GetSourceSiteInstance();
+      source_site_instance && source_site_instance->HasProcess() &&
+      source_site_instance->GetProcess()->IsPdf()) {
+    return true;
+  }
+  return util::IsPdfProcess(navigation_handle.GetInitiatorProcessId());
+}
+
 }  // namespace
 
 ExtensionNavigationThrottle::ExtensionNavigationThrottle(
     content::NavigationThrottleRegistry& registry)
-    : content::NavigationThrottle(registry) {}
+    : content::NavigationThrottle(registry),
+      is_pdf_initiator_(IsPdfNavigationInitiator(*navigation_handle())) {}
 
 ExtensionNavigationThrottle::~ExtensionNavigationThrottle() = default;
 
@@ -193,10 +207,17 @@ ExtensionNavigationThrottle::WillStartOrRedirectRequest() {
         registry->enabled_extensions().GetByID(target_origin.host());
   } else {
 #if BUILDFLAG(ENABLE_GUEST_VIEW)
-    // If this navigation is in a guest, check if the URL maps to the Chrome
-    // Web Store hosted app. If so, block the navigation to avoid a renderer
-    // kill later, see https://crbug.com/1197674.
     if (guest) {
+#if BUILDFLAG(IS_CHROMEOS)
+      // AppViews cannot navigate their main frame to non-extension URLs.
+      if (AppViewGuest::FromGuestViewBase(guest) &&
+          navigation_handle()->IsInOutermostMainFrame()) {
+        return content::NavigationThrottle::CANCEL;
+      }
+#endif
+      // If this navigation is in a guest, check if the URL maps to the Chrome
+      // Web Store hosted app. If so, block the navigation to avoid a renderer
+      // kill later, see https://crbug.com/1197674.
       const Extension* hosted_app =
           registry->enabled_extensions().GetHostedAppByURL(url);
       if (hosted_app && hosted_app->id() == kWebStoreAppId) {
@@ -240,10 +261,17 @@ ExtensionNavigationThrottle::WillStartOrRedirectRequest() {
   // Block all navigations to blob: or filesystem: URLs with extension
   // origin from non-extension processes.  See https://crbug.com/40085339 and
   // https://crbug.com/40091207.
+  content::SiteInstance* starting_site_instance =
+      navigation_handle()->GetStartingSiteInstance();
+  const bool starting_frame_is_pdf =
+      starting_site_instance->HasProcess() &&
+      starting_site_instance->GetProcess()->IsPdf();
   const auto& starting_principal =
-      navigation_handle()->GetStartingSiteInstance()->GetSecurityPrincipal();
+      starting_site_instance->GetSecurityPrincipal();
+  const bool is_pdf_initiator =
+      is_pdf_initiator_ || IsPdfNavigationInitiator(*navigation_handle());
   bool current_frame_is_extension_process =
-      starting_principal.SchemeIs(kExtensionScheme) &&
+      !starting_frame_is_pdf && starting_principal.SchemeIs(kExtensionScheme) &&
       !!registry->enabled_extensions().GetByID(
           ExtensionId(starting_principal.GetHost()));
 
@@ -291,7 +319,8 @@ ExtensionNavigationThrottle::WillStartOrRedirectRequest() {
     url_request_util::AllowCrossRendererResourceLoadHelper(
         is_guest, target_extension, owner_extension,
         storage_partition_config.partition_name(), url.GetPath(),
-        navigation_handle()->GetPageTransition(), &allowed);
+        navigation_handle()->GetPageTransition(),
+        /*is_pdf_process=*/starting_frame_is_pdf || is_pdf_initiator, &allowed);
     if (!allowed) {
       return content::NavigationThrottle::BLOCK_REQUEST;
     }
@@ -323,7 +352,10 @@ ExtensionNavigationThrottle::WillStartOrRedirectRequest() {
     // right one to use.
     std::optional<url::Origin> initiator_origin;
     if (navigation_handle()->GetInitiatorOrigin().has_value()) {
-      initiator_origin = *navigation_handle()->GetInitiatorOrigin();
+      initiator_origin = is_pdf_initiator
+                             ? util::SanitizeInitiatorOriginForPdfProcess(
+                                   navigation_handle()->GetInitiatorOrigin())
+                             : navigation_handle()->GetInitiatorOrigin();
     } else if (navigation_handle()->WasServerRedirect()) {
       initiator_origin = upstream_origin;
     }
@@ -368,8 +400,14 @@ ExtensionNavigationThrottle::WillStartOrRedirectRequest() {
   //   handlers in an allow list. For example, there are a variety of mechanisms
   //   that can initiate navigations from the PDF viewer. The extension isn't
   //   navigated, but the page that contains the PDF can be.
-  const url::Origin& initiator_origin =
-      navigation_handle()->GetInitiatorOrigin().value();
+  // Strip any extension initiator (or precursor) for dedicated PDF content
+  // processes so they cannot bypass MIME-handler, same-origin, or
+  // `web_accessible_resources` checks.
+  const url::Origin initiator_origin =
+      is_pdf_initiator ? util::SanitizeInitiatorOriginForPdfProcess(
+                             navigation_handle()->GetInitiatorOrigin())
+                             .value()
+                       : navigation_handle()->GetInitiatorOrigin().value();
   if (initiator_origin.scheme() == kExtensionScheme &&
       std::ranges::contains(MimeTypesHandler::GetMIMETypeAllowlist(),
                             initiator_origin.host())) {

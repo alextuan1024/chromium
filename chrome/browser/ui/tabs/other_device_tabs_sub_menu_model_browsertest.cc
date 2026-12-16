@@ -28,7 +28,9 @@
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
+#include "chrome/browser/sync/device_info_sync_service_factory.h"
 #include "chrome/browser/sync/session_sync_service_factory.h"
+#include "chrome/browser/sync/sync_invalidations_service_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/tabs/recent_tabs_builder.h"
 #include "chrome/browser/ui/tabs/recent_tabs_builder_test_helper.h"
@@ -49,7 +51,11 @@
 #include "components/policy/core/common/policy_types.h"
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/public/base/consent_level.h"
+#include "components/signin/public/base/signin_buildflags.h"
+#include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
+#include "components/strings/grit/components_strings.h"
 #include "components/sync/base/client_tag_hash.h"
 #include "components/sync/base/data_type.h"
 #include "components/sync/base/features.h"
@@ -66,10 +72,15 @@
 #include "components/sync/service/sync_service.h"
 #include "components/sync/service/sync_user_settings.h"
 #include "components/sync/test/mock_commit_queue.h"
+#include "components/sync/test/mock_sync_invalidations_service.h"
 #include "components/sync_device_info/device_info.h"
+#include "components/sync_device_info/fake_device_info_sync_service.h"
+#include "components/sync_device_info/fake_device_info_tracker.h"
+#include "components/sync_device_info/test_device_info_builder.h"
 #include "components/sync_sessions/open_tabs_ui_delegate.h"
 #include "components/sync_sessions/session_store.h"
 #include "components/sync_sessions/session_sync_service.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -175,6 +186,25 @@ class OtherDeviceTabsSubMenuModelTest : public InProcessBrowserTest {
   OtherDeviceTabsSubMenuModelTest()
       : OtherDeviceTabsSubMenuModelTest(/*enable_feature=*/true) {}
 
+  // InProcessBrowserTest:
+  void SetUpBrowserContextKeyedServices(
+      content::BrowserContext* context) override {
+    InProcessBrowserTest::SetUpBrowserContextKeyedServices(context);
+    SyncInvalidationsServiceFactory::GetInstance()->SetTestingFactory(
+        context,
+        base::BindRepeating(
+            [](content::BrowserContext*) -> std::unique_ptr<KeyedService> {
+              return std::make_unique<
+                  testing::NiceMock<syncer::MockSyncInvalidationsService>>();
+            }));
+    DeviceInfoSyncServiceFactory::GetInstance()->SetTestingFactory(
+        context,
+        base::BindRepeating(
+            [](content::BrowserContext*) -> std::unique_ptr<KeyedService> {
+              return std::make_unique<syncer::FakeDeviceInfoSyncService>();
+            }));
+  }
+
   // Starts session sync so that OpenTabsUIDelegate becomes available.
   void StartSessionSync() {
     auto* session_sync_service =
@@ -203,10 +233,45 @@ class OtherDeviceTabsSubMenuModelTest : public InProcessBrowserTest {
         std::make_unique<testing::NiceMock<syncer::MockCommitQueue>>());
   }
 
+  // Completes initial session sync with no foreign sessions so
+  // `GetOpenTabsUIDelegate()` becomes non-null.
+  void CompleteInitialSessionSync() {
+    SendSessionSpecifics({}, base::Time::Now());
+  }
+
+  syncer::FakeDeviceInfoTracker* device_info_tracker() {
+    return static_cast<syncer::FakeDeviceInfoSyncService*>(
+               DeviceInfoSyncServiceFactory::GetForProfile(
+                   browser()->GetProfile()))
+        ->GetDeviceInfoTracker();
+  }
+
+  std::unique_ptr<syncer::DeviceInfo> BuildDeviceInfo(
+      const std::string& guid,
+      const std::string& client_name,
+      base::Time last_updated,
+      bool has_sessions,
+      const std::string& user_agent = "Chrome macOS") {
+    return syncer::TestDeviceInfoBuilder(syncer::DeviceInfo::OsType::kLinux)
+        .WithGuid(guid)
+        .WithClientName(client_name)
+        .WithLastUpdatedTimestamp(last_updated)
+        .WithSyncUserAgent(user_agent)
+        .WithInterestedDataTypes(
+            has_sessions
+                ? syncer::DataTypeSet({syncer::DEVICE_INFO, syncer::SESSIONS})
+                : syncer::DataTypeSet({syncer::DEVICE_INFO}))
+        .Build();
+  }
+
   void SignIn() {
-    signin::MakePrimaryAccountAvailable(
-        IdentityManagerFactory::GetForProfile(browser()->GetProfile()),
-        "test@gmail.com", signin::ConsentLevel::kSignin);
+    signin::IdentityManager* identity_manager =
+        IdentityManagerFactory::GetForProfile(browser()->GetProfile());
+    AccountInfo account_info = signin::MakePrimaryAccountAvailable(
+        identity_manager, "test@gmail.com", signin::ConsentLevel::kSignin);
+    // The history sync opt-in flow needs extended account info.
+    signin::UpdateAccountInfoForAccount(
+        identity_manager, signin::WithGeneratedUserInfo(account_info, "Test"));
   }
 
   void SetTabSyncSelected(bool selected) {
@@ -215,11 +280,18 @@ class OtherDeviceTabsSubMenuModelTest : public InProcessBrowserTest {
         ->SetSelectedType(syncer::UserSelectableType::kTabs, selected);
   }
 
-  // Signs in, turns tab sync on and starts session sync: the preconditions
-  // for the submenu to list devices.
+  void SetHistorySyncSelected(bool selected) {
+    SyncServiceFactory::GetForProfile(browser()->GetProfile())
+        ->GetUserSettings()
+        ->SetSelectedType(syncer::UserSelectableType::kHistory, selected);
+  }
+
+  // Signs in, turns history and tab sync on and starts session sync: the
+  // preconditions for the submenu to list devices.
   void SetUpSignedInWithTabSync() {
     SignIn();
     SetTabSyncSelected(true);
+    SetHistorySyncSelected(true);
     StartSessionSync();
   }
 
@@ -387,8 +459,12 @@ class OtherDeviceTabsSubMenuModelFlagOffTest
 IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelFlagOffTest, NoAppMenuRow) {
   SetUpSignedInWithTabSync();
   RegisterDevices({0, 1});
+  device_info_tracker()->Add(BuildDeviceInfo("remote_guid_1", "iPad Air",
+                                             base::Time::Now(),
+                                             /*has_sessions=*/false));
 
   std::unique_ptr<AppMenuModel> app_menu_model = CreateAppMenuModel(browser());
+  EXPECT_EQ(0u, CreateModel()->GetItemCount());
 
   EXPECT_FALSE(
       app_menu_model
@@ -409,6 +485,11 @@ IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelFlagOffTest, NoAppMenuRow) {
 
 IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
                        AppMenuRowHiddenWhenSignedOut) {
+  std::unique_ptr<syncer::DeviceInfo> off_device = BuildDeviceInfo(
+      "remote_guid_1", "iPad Air", base::Time::Now(), /*has_sessions=*/false);
+  const syncer::DeviceInfo* off_device_ptr = off_device.get();
+  device_info_tracker()->Add(std::move(off_device));
+
   EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/false));
   EXPECT_EQ(0u, CreateModel()->GetItemCount());
 
@@ -418,6 +499,8 @@ IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
       "web@gmail.com");
   EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/false));
   EXPECT_EQ(0u, CreateModel()->GetItemCount());
+
+  device_info_tracker()->Remove(off_device_ptr);
 
   // Signing in with sync allowed reveals the top-level row.
   SetUpSignedInWithTabSync();
@@ -453,6 +536,35 @@ IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
   EXPECT_EQ(0u, CreateModel()->GetItemCount());
 }
 
+IN_PROC_BROWSER_TEST_F(
+    OtherDeviceTabsSubMenuModelTest,
+    AppMenuRowHiddenWhenSyncingUserDisablesTabOrHistorySync) {
+  signin::MakePrimaryAccountAvailable(
+      IdentityManagerFactory::GetForProfile(browser()->GetProfile()),
+      "test@gmail.com", signin::ConsentLevel::kSync);
+  StartSessionSync();
+  RegisterDevices({1});
+  EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/true));
+
+  syncer::SyncUserSettings* user_settings =
+      SyncServiceFactory::GetForProfile(browser()->GetProfile())
+          ->GetUserSettings();
+  user_settings->SetSelectedTypes(/*sync_everything=*/false,
+                                  {syncer::UserSelectableType::kHistory});
+  EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/false));
+  EXPECT_EQ(0u, CreateModel()->GetItemCount());
+
+  user_settings->SetSelectedTypes(/*sync_everything=*/false,
+                                  {syncer::UserSelectableType::kTabs});
+  EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/false));
+  EXPECT_EQ(0u, CreateModel()->GetItemCount());
+
+  user_settings->SetSelectedTypes(
+      /*sync_everything=*/true, user_settings->GetRegisteredSelectableTypes());
+  EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/true));
+  EXPECT_EQ(2u, CreateModel()->GetItemCount());
+}
+
 IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest, EmptyWhenNotEligible) {
   SetUpSignedInWithTabSync();
   RegisterDevices({3});
@@ -467,22 +579,365 @@ IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest, EmptyWhenNotEligible) {
   ASSERT_EQ(4u, CreateModel()->GetItemCount());
   EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/true));
 
-  // User-disabled tab or history sync keeps the top-level row eligible.
-  syncer::SyncUserSettings* user_settings =
-      SyncServiceFactory::GetForProfile(browser()->GetProfile())
-          ->GetUserSettings();
+  // User-disabled tab or history sync keeps the top-level row eligible, and on
+  // DICE platforms shows the history sync prompt inside the submenu.
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  constexpr size_t kTypeOffItemCount = 2u;
+#else
+  constexpr size_t kTypeOffItemCount = 4u;
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
   SetTabSyncSelected(false);
-  user_settings->SetSelectedType(syncer::UserSelectableType::kHistory, false);
   EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/true));
-  EXPECT_EQ(4u, CreateModel()->GetItemCount());
+  EXPECT_EQ(kTypeOffItemCount, CreateModel()->GetItemCount());
   SetTabSyncSelected(true);
-  user_settings->SetSelectedType(syncer::UserSelectableType::kHistory, true);
+  ASSERT_EQ(4u, CreateModel()->GetItemCount());
+
+  SetHistorySyncSelected(false);
+  EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/true));
+  EXPECT_EQ(kTypeOffItemCount, CreateModel()->GetItemCount());
+  SetHistorySyncSelected(true);
   ASSERT_EQ(4u, CreateModel()->GetItemCount());
 
   // Equivalent of the SyncDisabled enterprise policy.
   pref_service->SetBoolean(syncer::prefs::internal::kSyncManaged, true);
   EXPECT_EQ(0u, CreateModel()->GetItemCount());
   EXPECT_TRUE(VerifyAppMenuRowVisible(browser(), /*expected_visible=*/false));
+}
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
+                       SyncHistoryStartsOptInAndLogsMetrics) {
+  SignIn();
+  // Remote history-sync-off devices must not leak into the local opt-in state.
+  device_info_tracker()->Add(BuildDeviceInfo("remote_guid_1", "iPad Air",
+                                             base::Time::Now(),
+                                             /*has_sessions=*/false));
+
+  std::unique_ptr<AppMenuModel> app_menu_model = CreateAppMenuModel(browser());
+  const std::optional<size_t> index = app_menu_model->GetIndexOfCommandId(
+      AppMenuModel::kOtherDeviceTabsMenuPlaceholder);
+  ASSERT_TRUE(index.has_value());
+  ui::MenuModel* submenu = app_menu_model->GetSubmenuModelAt(index.value());
+  ASSERT_NE(nullptr, submenu);
+
+  ASSERT_THAT(LabelsInRange(*submenu, 0, submenu->GetItemCount()),
+              ElementsAre(l10n_util::GetStringUTF16(
+                              IDS_SEND_TAB_TO_SELF_NO_OTHER_DEVICE_FOUND_TITLE),
+                          l10n_util::GetStringUTF16(
+                              IDS_OTHER_DEVICE_TABS_SYNC_HISTORY)));
+  VerifyModel(*submenu, {{ui::MenuModel::TYPE_TITLE, false},
+                         {ui::MenuModel::TYPE_COMMAND, true}});
+  EXPECT_EQ(IDC_OTHER_DEVICE_TABS_SYNC_HISTORY, submenu->GetCommandIdAt(1));
+  EXPECT_FALSE(submenu->GetIconAt(1).IsEmpty());
+
+  base::HistogramTester histogram_tester;
+  base::UserActionTester user_action_tester;
+  submenu->ActivatedAt(1);
+
+  histogram_tester.ExpectBucketCount(
+      "WrenchMenu.MenuAction", MENU_ACTION_OTHER_DEVICE_TABS_SYNC_HISTORY, 1);
+  histogram_tester.ExpectTotalCount(
+      "WrenchMenu.TimeToAction.OtherDeviceTabsSyncHistory", 1);
+  EXPECT_EQ(1, user_action_tester.GetActionCount(
+                   "Signin_Signin_FromOtherDeviceTabsMenu"));
+}
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
+                       RemoteDeviceWithHistorySyncOff) {
+  SetUpSignedInWithTabSync();
+
+  device_info_tracker()->Add(BuildDeviceInfo("remote_guid_1", "iPad Air",
+                                             base::Time::Now(),
+                                             /*has_sessions=*/false));
+
+  // History-sync-off devices are omitted while session sync is not yet active.
+  ASSERT_EQ(nullptr,
+            SessionSyncServiceFactory::GetForProfile(browser()->GetProfile())
+                ->GetOpenTabsUIDelegate());
+  EXPECT_EQ(0u, CreateModel()->GetItemCount());
+
+  CompleteInitialSessionSync();
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"iPad Air"),
+            model->GetLabelAt(0));
+}
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
+                       MixedActiveAndHistorySyncOffDevices) {
+  SetUpSignedInWithTabSync();
+  RegisterDevices({2});
+
+  // A DeviceInfo matching an already-active foreign session is not duplicated.
+  const std::string active_session_tag =
+      "session_tag" +
+      base::NumberToString(recent_tabs_builder_.GetSessionID(0).id());
+  device_info_tracker()->Add(BuildDeviceInfo(active_session_tag,
+                                             "Active Device", base::Time::Now(),
+                                             /*has_sessions=*/false));
+  device_info_tracker()->Add(BuildDeviceInfo("remote_guid_1", "iPad Air",
+                                             base::Time::Now(),
+                                             /*has_sessions=*/false));
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false},
+                       {ui::MenuModel::TYPE_COMMAND, true},
+                       {ui::MenuModel::TYPE_COMMAND, true},
+                       {ui::MenuModel::TYPE_SEPARATOR, true},
+                       {ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_THAT(LabelsInRange(*model, 0, 3),
+              ElementsAre(DeviceName(0), TabTitle(0, 0), TabTitle(0, 1)));
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"iPad Air"),
+            model->GetLabelAt(4));
+}
+
+class OtherDeviceTabsSubMenuModelDisambiguationTest
+    : public OtherDeviceTabsSubMenuModelTest {
+ public:
+  OtherDeviceTabsSubMenuModelDisambiguationTest() {
+    disambiguation_feature_.InitAndEnableFeature(
+        syncer::kSyncDisambiguateDeviceNamesWithChannel);
+  }
+
+ private:
+  base::test::ScopedFeatureList disambiguation_feature_;
+};
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelDisambiguationTest,
+                       MultipleHistorySyncOffDevicesOrderedAndDisambiguated) {
+  SetUpSignedInWithTabSync();
+  CompleteInitialSessionSync();
+
+  const base::Time now = base::Time::Now();
+  device_info_tracker()->Add(
+      BuildDeviceInfo("guid_older", "Work Laptop", now - base::Minutes(10),
+                      /*has_sessions=*/false, "Chrome macOS channel(beta)"));
+  device_info_tracker()->Add(
+      BuildDeviceInfo("guid_newer", "Work Laptop", now - base::Minutes(1),
+                      /*has_sessions=*/false, "Chrome macOS channel(canary)"));
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false},
+                       {ui::MenuModel::TYPE_SEPARATOR, true},
+                       {ui::MenuModel::TYPE_TITLE, false}});
+  const std::u16string expected_newer = l10n_util::GetStringFUTF16(
+      IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+      l10n_util::GetStringFUTF16(
+          IDS_SYNC_DEVICE_NAME_WITH_DISAMBIGUATION_FORMAT, u"Work Laptop",
+          l10n_util::GetStringUTF16(IDS_SYNC_DEVICE_NAME_CANARY_CHANNEL)));
+  const std::u16string expected_older = l10n_util::GetStringFUTF16(
+      IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+      l10n_util::GetStringFUTF16(
+          IDS_SYNC_DEVICE_NAME_WITH_DISAMBIGUATION_FORMAT, u"Work Laptop",
+          l10n_util::GetStringUTF16(IDS_SYNC_DEVICE_NAME_BETA_CHANNEL)));
+  EXPECT_EQ(expected_newer, model->GetLabelAt(0));
+  EXPECT_EQ(expected_older, model->GetLabelAt(2));
+}
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelDisambiguationTest,
+                       HistorySyncOffDisambiguatedAgainstActiveDevice) {
+  SetUpSignedInWithTabSync();
+
+  const base::Time now = base::Time::Now();
+  RegisterDeviceWithTabUrl("active_guid", "Work Laptop", "https://example.com",
+                           "Example Tab", now);
+  device_info_tracker()->Add(BuildDeviceInfo("active_guid", "Work Laptop", now,
+                                             /*has_sessions=*/true,
+                                             "Chrome macOS"));
+  device_info_tracker()->Add(
+      BuildDeviceInfo("off_guid", "Work Laptop", now - base::Minutes(1),
+                      /*has_sessions=*/false, "Chrome macOS channel(canary)"));
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false},
+                       {ui::MenuModel::TYPE_COMMAND, true},
+                       {ui::MenuModel::TYPE_SEPARATOR, true},
+                       {ui::MenuModel::TYPE_TITLE, false}});
+  const std::u16string expected_off = l10n_util::GetStringFUTF16(
+      IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+      l10n_util::GetStringFUTF16(
+          IDS_SYNC_DEVICE_NAME_WITH_DISAMBIGUATION_FORMAT, u"Work Laptop",
+          l10n_util::GetStringUTF16(IDS_SYNC_DEVICE_NAME_CANARY_CHANNEL)));
+  EXPECT_EQ(u"Work Laptop", model->GetLabelAt(0));
+  EXPECT_EQ(expected_off, model->GetLabelAt(3));
+}
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelDisambiguationTest,
+                       HistorySyncOffDisambiguatedAgainstLocalDevice) {
+  SetUpSignedInWithTabSync();
+  CompleteInitialSessionSync();
+
+  static_cast<syncer::FakeDeviceInfoSyncService*>(
+      DeviceInfoSyncServiceFactory::GetForProfile(browser()->GetProfile()))
+      ->GetLocalDeviceInfoProvider()
+      ->UpdateClientName("Work Laptop");
+  device_info_tracker()->Add(
+      BuildDeviceInfo("off_guid", "Work Laptop", base::Time::Now(),
+                      /*has_sessions=*/false, "Chrome macOS channel(canary)"));
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  const std::u16string expected_off = l10n_util::GetStringFUTF16(
+      IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+      l10n_util::GetStringFUTF16(
+          IDS_SYNC_DEVICE_NAME_WITH_DISAMBIGUATION_FORMAT, u"Work Laptop",
+          l10n_util::GetStringUTF16(IDS_SYNC_DEVICE_NAME_CANARY_CHANNEL)));
+  EXPECT_EQ(expected_off, model->GetLabelAt(0));
+}
+
+class OtherDeviceTabsSubMenuModel14DayExpiryTest
+    : public OtherDeviceTabsSubMenuModelTest {
+ public:
+  OtherDeviceTabsSubMenuModel14DayExpiryTest() {
+    expiry_feature_.InitAndEnableFeature(syncer::kSyncCrossDevice14DayExpiry);
+  }
+
+ private:
+  base::test::ScopedFeatureList expiry_feature_;
+};
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModel14DayExpiryTest,
+                       HistorySyncOffUses14DayExpiry) {
+  SetUpSignedInWithTabSync();
+  CompleteInitialSessionSync();
+
+  const base::Time now = base::Time::Now();
+  device_info_tracker()->Add(BuildDeviceInfo("stale_guid", "Old Phone",
+                                             now - base::Days(15),
+                                             /*has_sessions=*/false));
+  device_info_tracker()->Add(BuildDeviceInfo("recent_guid", "Recent Tablet",
+                                             now - base::Days(13),
+                                             /*has_sessions=*/false));
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"Recent Tablet"),
+            model->GetLabelAt(0));
+}
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
+                       LocalAndStaleDevicesWithHistorySyncOffExcluded) {
+  SetUpSignedInWithTabSync();
+  CompleteInitialSessionSync();
+
+  const base::Time now = base::Time::Now();
+  device_info_tracker()->Add(BuildDeviceInfo("local_guid", "Local Laptop", now,
+                                             /*has_sessions=*/false));
+  device_info_tracker()->SetLocalCacheGuid("local_guid");
+  device_info_tracker()->Add(BuildDeviceInfo("stale_guid", "Old Phone",
+                                             now - base::Days(29),
+                                             /*has_sessions=*/false));
+  // Non-Chrome clients, unpopulated invalidation metadata, and blank display
+  // names are omitted.
+  device_info_tracker()->Add(
+      syncer::TestDeviceInfoBuilder(syncer::DeviceInfo::OsType::kLinux)
+          .WithGuid("non_chrome_guid")
+          .WithClientName("Non-Chrome Device")
+          .WithChromeVersion("")
+          .WithLastUpdatedTimestamp(now)
+          .WithInterestedDataTypes({syncer::DEVICE_INFO})
+          .Build());
+  device_info_tracker()->Add(
+      syncer::TestDeviceInfoBuilder(syncer::DeviceInfo::OsType::kLinux)
+          .WithGuid("uninitialized_guid")
+          .WithClientName("Initializing Device")
+          .WithLastUpdatedTimestamp(now)
+          .WithInterestedDataTypes({})
+          .Build());
+  device_info_tracker()->Add(
+      syncer::TestDeviceInfoBuilder(syncer::DeviceInfo::OsType::kIOS)
+          .WithGuid("empty_name_guid")
+          .WithClientName("")
+          .WithModelName("")
+          .WithLastUpdatedTimestamp(now)
+          .WithInterestedDataTypes({syncer::DEVICE_INFO})
+          .Build());
+  device_info_tracker()->Add(
+      syncer::TestDeviceInfoBuilder(syncer::DeviceInfo::OsType::kLinux)
+          .WithGuid("whitespace_name_guid")
+          .WithClientName("   ")
+          .WithLastUpdatedTimestamp(now)
+          .WithInterestedDataTypes({syncer::DEVICE_INFO})
+          .Build());
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  EXPECT_EQ(0u, model->GetItemCount());
+
+  // A device within the 28-day window still shows the "History sync is off"
+  // row.
+  device_info_tracker()->Add(BuildDeviceInfo("recent_guid", "Recent Tablet",
+                                             now - base::Days(27),
+                                             /*has_sessions=*/false));
+  model = CreateModel();
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"Recent Tablet"),
+            model->GetLabelAt(0));
+
+  // Devices are omitted while DeviceInfo sync is not syncing.
+  device_info_tracker()->SetIsSyncingOverride(false);
+  EXPECT_EQ(0u, CreateModel()->GetItemCount());
+}
+
+IN_PROC_BROWSER_TEST_F(OtherDeviceTabsSubMenuModelTest,
+                       RebuildsLiveOnDeviceInfoChange) {
+  SetUpSignedInWithTabSync();
+  CompleteInitialSessionSync();
+
+  std::unique_ptr<OtherDeviceTabsSubMenuModel> model = CreateModel();
+  TestMenuModelDelegate delegate(model.get());
+  const int initial_changes = delegate.structure_changes();
+
+  const base::Time now = base::Time::Now();
+  std::unique_ptr<syncer::DeviceInfo> off_device =
+      BuildDeviceInfo("remote_guid_1", "iPad Air", now,
+                      /*has_sessions=*/false);
+  const syncer::DeviceInfo* off_device_ptr = off_device.get();
+  device_info_tracker()->Add(std::move(off_device));
+
+  EXPECT_GT(delegate.structure_changes(), initial_changes);
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"iPad Air"),
+            model->GetLabelAt(0));
+
+  // Enabling SESSIONS removes the "History sync is off" row.
+  const int changes_before_on = delegate.structure_changes();
+  std::unique_ptr<syncer::DeviceInfo> on_device =
+      BuildDeviceInfo("remote_guid_1", "iPad Air", now, /*has_sessions=*/true);
+  const syncer::DeviceInfo* on_device_ptr = on_device.get();
+  device_info_tracker()->Remove(off_device_ptr);
+  device_info_tracker()->Add(std::move(on_device));
+  EXPECT_GT(delegate.structure_changes(), changes_before_on);
+  EXPECT_EQ(0u, model->GetItemCount());
+
+  // Disabling SESSIONS brings it back.
+  const int changes_before_off = delegate.structure_changes();
+  std::unique_ptr<syncer::DeviceInfo> off_again =
+      BuildDeviceInfo("remote_guid_1", "iPad Air", now,
+                      /*has_sessions=*/false);
+  const syncer::DeviceInfo* off_again_ptr = off_again.get();
+  device_info_tracker()->Remove(on_device_ptr);
+  device_info_tracker()->Add(std::move(off_again));
+  EXPECT_GT(delegate.structure_changes(), changes_before_off);
+  VerifyModel(*model, {{ui::MenuModel::TYPE_TITLE, false}});
+  EXPECT_EQ(l10n_util::GetStringFUTF16(IDS_OTHER_DEVICE_TABS_HISTORY_SYNC_OFF,
+                                       u"iPad Air"),
+            model->GetLabelAt(0));
+
+  // Expiring beyond 28 days removes it.
+  const int changes_before_expire = delegate.structure_changes();
+  device_info_tracker()->Remove(off_again_ptr);
+  device_info_tracker()->Add(BuildDeviceInfo("remote_guid_1", "iPad Air",
+                                             now - base::Days(29),
+                                             /*has_sessions=*/false));
+  EXPECT_GT(delegate.structure_changes(), changes_before_expire);
+  EXPECT_EQ(0u, model->GetItemCount());
 }
 
 class OtherDeviceTabsSubMenuModelPolicyTest

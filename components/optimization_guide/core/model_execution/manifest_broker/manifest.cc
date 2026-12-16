@@ -5,13 +5,18 @@
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest.h"
 
 #include <optional>
+#include <string>
+#include <string_view>
 
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/metrics/field_trial_params.h"
+#include "base/strings/string_split.h"
 #include "base/task/task_runner.h"
 #include "base/trace_event/trace_event.h"
+#include "components/optimization_guide/core/model_execution/on_device_model_names.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
@@ -21,7 +26,15 @@ namespace optimization_guide {
 BASE_FEATURE(kOnDeviceWebSpeechPolisherModel,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kOnDeviceModelQuarantine, base::FEATURE_DISABLED_BY_DEFAULT);
+
 namespace {
+
+BASE_FEATURE_PARAM(std::string,
+                   kOnDeviceModelQuarantineSolutionRecipeIds,
+                   &kOnDeviceModelQuarantine,
+                   "solution_recipe_ids",
+                   "");
 
 base::expected<Manifest, Manifest::ParseError> ReadManifestFile(
     const base::FilePath& directory,
@@ -162,6 +175,23 @@ void DisablePostprocessedModels(proto::Recipes& recipes) {
   recipes.clear_postprocessed_models();
 }
 
+// Marks solutions listed in `kOnDeviceModelQuarantineSolutionRecipeIds` as
+// quarantined in memory.
+void ApplyQuarantineOverrides(proto::Recipes& recipes) {
+  if (!base::FeatureList::IsEnabled(kOnDeviceModelQuarantine)) {
+    return;
+  }
+  for (const std::string& id :
+       base::SplitString(kOnDeviceModelQuarantineSolutionRecipeIds.Get(), ",",
+                         base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+    if (auto it = recipes.mutable_solutions()->find(id);
+        it != recipes.mutable_solutions()->end()) {
+      it->second.set_serving_policy(
+          proto::SolutionRecipe::SERVING_POLICY_QUARANTINED);
+    }
+  }
+}
+
 struct References {
   absl::flat_hash_set<std::string> solutions;
   absl::flat_hash_set<std::string> adaptations;
@@ -174,18 +204,6 @@ struct References {
     for (const auto& [_, use_case_config] : config.use_cases()) {
       solutions.insert(use_case_config.solution_recipe_id());
     }
-  }
-
-  // Adds the solution for the given use case, if it is defined.  Returns true
-  // if the use case was found, false otherwise.
-  bool AddUseCase(const proto::DeviceCategoryConfig& config,
-                  const Manifest::UseCaseName& name) {
-    auto it = config.use_cases().find(name);
-    if (it != config.use_cases().end()) {
-      solutions.insert(it->second.solution_recipe_id());
-      return true;
-    }
-    return false;
   }
 
   // Adds all of the recipes and assets that are needed to support the already
@@ -270,20 +288,166 @@ std::optional<Manifest::ParseError> ValidateUniqueComponent(
   return std::nullopt;
 }
 
-absl::flat_hash_map<Manifest::UseCaseName,
+absl::flat_hash_map<Manifest::SolutionRecipeId,
                     absl::flat_hash_set<Manifest::AssetId>>
-ComputeRequiredAssetsByUseCase(const proto::DeviceCategoryConfig& config,
-                               const proto::Recipes& recipes) {
-  absl::flat_hash_map<Manifest::UseCaseName,
+ComputeRequiredAssetsBySolution(const proto::Recipes& recipes) {
+  absl::flat_hash_map<Manifest::SolutionRecipeId,
                       absl::flat_hash_set<Manifest::AssetId>>
       result;
-  for (const auto& [use_case_name, _] : config.use_cases()) {
+  for (const auto& [solution_id, _] : recipes.solutions()) {
     References references;
-    references.AddUseCase(config, use_case_name);
+    references.solutions.insert(solution_id);
     references.AddDependencies(recipes);
-    result.emplace(use_case_name, std::move(references.assets));
+    result.emplace(solution_id, std::move(references.assets));
   }
   return result;
+}
+
+// LINT.IfChange(OnDeviceBaseModelEnum)
+OnDeviceBaseModel ConvertProtoToBaseModel(proto::ModelId model_id) {
+  switch (model_id) {
+    case proto::MODEL_ID_V3_NANO_CPU:
+      return OnDeviceBaseModel::kV3NanoCpu;
+    case proto::MODEL_ID_V3_NANO_GPU:
+      return OnDeviceBaseModel::kV3NanoGpu;
+    case proto::MODEL_ID_GEMMA_4:
+      return OnDeviceBaseModel::kGemma4;
+    case proto::MODEL_ID_GEMMA_4_4B:
+      return OnDeviceBaseModel::kGemma4_4B;
+    case proto::MODEL_ID_GEMMA_4_12B:
+      return OnDeviceBaseModel::kGemma4_12B;
+    case proto::MODEL_ID_CLASSIFIER:
+      return OnDeviceBaseModel::kClassifier;
+    case proto::MODEL_ID_LANGUAGE_DETECTION:
+      return OnDeviceBaseModel::kLanguageDetection;
+    case proto::MODEL_ID_PROOFREADER_SMALL_EXPERT:
+      return OnDeviceBaseModel::kProofreaderSmallExpert;
+    case proto::MODEL_ID_SPEECH_RECOGNITION_SMALL_EXPERT:
+      return OnDeviceBaseModel::kSpeechRecognitionSmallExpert;
+    case proto::MODEL_ID_SPEECH_RECOGNITION_POLISHER:
+      return OnDeviceBaseModel::kSpeechRecognitionPolisher;
+    case proto::MODEL_ID_SUMMARIZER_SMALL_EXPERT:
+      return OnDeviceBaseModel::kSummarizerSmallExpert;
+    case proto::MODEL_ID_LAYA_EN_WINT8:
+      return OnDeviceBaseModel::kLayaEnWint8;
+    case proto::MODEL_ID_LAYA_ML_WINT8:
+      return OnDeviceBaseModel::kLayaMlWint8;
+    case proto::MODEL_ID_UNSPECIFIED:
+    default:
+      return OnDeviceBaseModel::kUnknown;
+  }
+}
+// LINT.ThenChange(//components/optimization_guide/proto/manifest.proto:OnDeviceBaseModelEnum)
+
+// LINT.IfChange(OnDeviceModelCategory)
+std::optional<OnDeviceModelCategory> ConvertProtoToModelCategory(
+    proto::ModelCategory proto_category) {
+  switch (proto_category) {
+    case proto::MODEL_CATEGORY_GENERAL_PURPOSE:
+      return OnDeviceModelCategory::kGeneralPurpose;
+    case proto::MODEL_CATEGORY_PROOFREADING:
+      return OnDeviceModelCategory::kProofreading;
+    case proto::MODEL_CATEGORY_SUMMARIZING:
+      return OnDeviceModelCategory::kSummarizing;
+    case proto::MODEL_CATEGORY_SPEECH_RECOGNITION:
+      return OnDeviceModelCategory::kLiveTranscription;
+    case proto::MODEL_CATEGORY_UNSPECIFIED:
+    default:
+      return std::nullopt;
+  }
+}
+// LINT.ThenChange(//components/optimization_guide/proto/manifest.proto:OnDeviceModelCategory)
+
+// TODO(crbug.com/582309438): Remove once a new manifest populating
+// `OnDemandComponent::ui_metadata` is synced.
+std::optional<proto::ModelCategory> GetLegacyModelCategory(
+    OnDeviceBaseModel base_model) {
+  switch (base_model) {
+    case OnDeviceBaseModel::kGemma4:
+    case OnDeviceBaseModel::kV3NanoGpu:
+    case OnDeviceBaseModel::kV3NanoCpu:
+      return proto::MODEL_CATEGORY_GENERAL_PURPOSE;
+    case OnDeviceBaseModel::kProofreaderSmallExpert:
+      return proto::MODEL_CATEGORY_PROOFREADING;
+    case OnDeviceBaseModel::kSummarizerSmallExpert:
+      return proto::MODEL_CATEGORY_SUMMARIZING;
+    case OnDeviceBaseModel::kSpeechRecognitionSmallExpert:
+      return proto::MODEL_CATEGORY_SPEECH_RECOGNITION;
+    case OnDeviceBaseModel::kUnknown:
+    case OnDeviceBaseModel::kGemma4_4B:
+    case OnDeviceBaseModel::kGemma4_12B:
+    case OnDeviceBaseModel::kClassifier:
+    case OnDeviceBaseModel::kLanguageDetection:
+    case OnDeviceBaseModel::kSpeechRecognitionPolisher:
+    case OnDeviceBaseModel::kLayaEnWint8:
+    case OnDeviceBaseModel::kLayaMlWint8:
+      return std::nullopt;
+  }
+}
+
+// TODO(crbug.com/582309438): Remove once a new manifest populating
+// `OnDemandComponent::ui_metadata` is synced.
+std::string_view GetLegacyModelDisplayName(OnDeviceBaseModel base_model) {
+  switch (base_model) {
+    case OnDeviceBaseModel::kGemma4:
+      return "Gemma 4";
+    case OnDeviceBaseModel::kV3NanoGpu:
+    case OnDeviceBaseModel::kV3NanoCpu:
+      return "Gemini Nano";
+    case OnDeviceBaseModel::kProofreaderSmallExpert:
+    case OnDeviceBaseModel::kSummarizerSmallExpert:
+      return "Gemma 197M";
+    case OnDeviceBaseModel::kSpeechRecognitionSmallExpert:
+      return "Gemma 500M";
+    case OnDeviceBaseModel::kUnknown:
+    case OnDeviceBaseModel::kGemma4_4B:
+    case OnDeviceBaseModel::kGemma4_12B:
+    case OnDeviceBaseModel::kClassifier:
+    case OnDeviceBaseModel::kLanguageDetection:
+    case OnDeviceBaseModel::kSpeechRecognitionPolisher:
+    case OnDeviceBaseModel::kLayaEnWint8:
+    case OnDeviceBaseModel::kLayaMlWint8:
+      return {};
+  }
+}
+
+// Validates that any component specifying a UI category also provides a
+// non-empty display name.
+std::optional<Manifest::ParseError> ValidateUiMetadata(
+    const proto::Assets& assets) {
+  for (const auto& [_, component] : assets.on_demand_components()) {
+    if (component.ui_metadata().category() !=
+            proto::MODEL_CATEGORY_UNSPECIFIED &&
+        component.ui_metadata().display_name().empty()) {
+      return Manifest::ParseError::kInvalidUiMetadata;
+    }
+  }
+  return std::nullopt;
+}
+
+// Populates `ui_metadata` from hardcoded legacy mappings for components in
+// legacy manifests that set neither `model_id` nor `ui_metadata`.
+// TODO(crbug.com/582309438): Remove once a new manifest populating
+// `OnDemandComponent::ui_metadata` is synced.
+void PatchLegacyUiMetadata(proto::Assets& assets) {
+  for (auto& [asset_id, component] : *assets.mutable_on_demand_components()) {
+    if (component.model_id() != proto::MODEL_ID_UNSPECIFIED ||
+        component.ui_metadata().category() !=
+            proto::MODEL_CATEGORY_UNSPECIFIED ||
+        !component.ui_metadata().display_name().empty()) {
+      continue;
+    }
+    OnDeviceBaseModel base_model = ConvertComponentKeyToEnum(asset_id);
+    std::optional<proto::ModelCategory> category =
+        GetLegacyModelCategory(base_model);
+    if (!category.has_value()) {
+      continue;
+    }
+    proto::ModelUiMetadata* ui_metadata = component.mutable_ui_metadata();
+    ui_metadata->set_category(*category);
+    ui_metadata->set_display_name(
+        std::string(GetLegacyModelDisplayName(base_model)));
+  }
 }
 
 }  // namespace
@@ -316,6 +480,10 @@ base::expected<Manifest, Manifest::ParseError> Manifest::Create(
     return base::unexpected(error.value());
   }
 
+  if (auto error = ValidateUiMetadata(manifest.assets()); error.has_value()) {
+    return base::unexpected(error.value());
+  }
+
   if (!base::FeatureList::IsEnabled(kOnDeviceWebSpeechPolisherModel)) {
     DisablePostprocessedModels(*manifest.mutable_recipes());
   }
@@ -329,10 +497,13 @@ base::expected<Manifest, Manifest::ParseError> Manifest::Create(
   references.AddAllUseCases(device_category_config);
   references.AddDependencies(manifest.recipes());
   proto::Recipes recipes = references.CopyReferencedRecipes(manifest.recipes());
+  ApplyQuarantineOverrides(recipes);
   proto::Assets assets = references.CopyReferencedAssets(manifest.assets());
   if (auto error = ValidateUniqueComponent(assets); error.has_value()) {
     return base::unexpected(error.value());
   }
+
+  PatchLegacyUiMetadata(assets);
 
   return Manifest(directory, std::move(device_category_config),
                   std::move(recipes), std::move(assets));
@@ -359,8 +530,7 @@ Manifest::Manifest(base::FilePath directory,
       recipes_(std::move(recipes)),
       assets_(std::move(assets)),
       asset_id_by_public_key_(ComputeAssetIdByPublicKey(assets_)),
-      required_assets_by_use_case_(
-          ComputeRequiredAssetsByUseCase(device_category_config_, recipes_)) {}
+      required_assets_by_solution_(ComputeRequiredAssetsBySolution(recipes_)) {}
 
 Manifest::~Manifest() = default;
 
@@ -394,34 +564,75 @@ const proto::OnDemandComponent* Manifest::GetAssetByPublicKey(
 std::vector<Manifest::UseCaseName> Manifest::GetUseCasesRequiringAsset(
     const AssetId& asset_id) const {
   std::vector<UseCaseName> use_cases;
-  for (const auto& [use_case_name, required_assets] :
-       required_assets_by_use_case_) {
-    if (required_assets.contains(asset_id)) {
+  for (const auto& [use_case_name, use_case_config] :
+       device_category_config_.use_cases()) {
+    if (required_assets_by_solution_.at(use_case_config.solution_recipe_id())
+            .contains(asset_id)) {
       use_cases.push_back(use_case_name);
     }
   }
   return use_cases;
 }
 
+bool Manifest::IsSolutionQuarantined(
+    const SolutionRecipeId& solution_id) const {
+  auto it = recipes_.solutions().find(solution_id);
+  return it != recipes_.solutions().end() &&
+         it->second.serving_policy() ==
+             proto::SolutionRecipe::SERVING_POLICY_QUARANTINED;
+}
+
 base::optional_ref<const absl::flat_hash_set<Manifest::AssetId>>
-Manifest::GetRequiredAssets(const UseCaseName& use_case) const {
-  auto it = required_assets_by_use_case_.find(use_case);
-  if (it == required_assets_by_use_case_.end()) {
+Manifest::GetRequiredAssetsForSolution(
+    const SolutionRecipeId& solution_id) const {
+  auto it = required_assets_by_solution_.find(solution_id);
+  if (it == required_assets_by_solution_.end()) {
     return std::nullopt;
   }
   return it->second;
+}
+
+base::optional_ref<const absl::flat_hash_set<Manifest::AssetId>>
+Manifest::GetRequiredAssets(const UseCaseName& use_case) const {
+  auto it = device_category_config_.use_cases().find(use_case);
+  if (it == device_category_config_.use_cases().end()) {
+    return std::nullopt;
+  }
+  return GetRequiredAssetsForSolution(it->second.solution_recipe_id());
 }
 
 absl::flat_hash_set<Manifest::AssetId> Manifest::GetRequiredAssets(
     const std::vector<UseCaseName>& use_cases) const {
   absl::flat_hash_set<AssetId> assets;
   for (const auto& use_case : use_cases) {
-    if (auto it = required_assets_by_use_case_.find(use_case);
-        it != required_assets_by_use_case_.end()) {
-      assets.insert(it->second.begin(), it->second.end());
+    if (base::optional_ref<const absl::flat_hash_set<AssetId>> required =
+            GetRequiredAssets(use_case)) {
+      assets.insert(required->begin(), required->end());
     }
   }
   return assets;
+}
+
+OnDeviceBaseModel GetBaseModelForComponent(
+    const std::string& asset_id,
+    const proto::OnDemandComponent& component) {
+  if (component.model_id() != proto::MODEL_ID_UNSPECIFIED) {
+    return ConvertProtoToBaseModel(component.model_id());
+  }
+  return ConvertComponentKeyToEnum(asset_id);
+}
+
+std::optional<ManifestUiMetadata> GetManifestUiMetadata(
+    const proto::OnDemandComponent& component) {
+  std::optional<OnDeviceModelCategory> category =
+      ConvertProtoToModelCategory(component.ui_metadata().category());
+  if (!category.has_value() || component.ui_metadata().display_name().empty()) {
+    return std::nullopt;
+  }
+  return ManifestUiMetadata{
+      .category = *category,
+      .display_name = component.ui_metadata().display_name(),
+  };
 }
 
 }  // namespace optimization_guide

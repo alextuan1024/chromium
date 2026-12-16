@@ -18,7 +18,9 @@ import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
 import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
+// <if expr="_google_chrome">
 import type {SettingsToggleButtonElement} from '../controls/settings_toggle_button.js';
+// </if>
 import {loadTimeData} from '../i18n_setup.js';
 import type {MetricsBrowserProxy} from '../metrics_browser_proxy.js';
 import {AiPageInteractions, MetricsBrowserProxyImpl} from '../metrics_browser_proxy.js';
@@ -51,40 +53,26 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
     return getHtml.bind(this)();
   }
 
-  static override get properties() {
-    return {
-      showComposeControl_: {type: Boolean},
-      showPasswordChangeControl_: {type: Boolean},
-      showAiSuggestionsControl_: {type: Boolean},
-      showInlineCueMenuControl_: {type: Boolean},
-      showSkillsSettingPage_: {type: Boolean},
-      showIndigoControl_: {type: Boolean},
-      showGoogleSearchAiModeWorkspaceControl_: {type: Boolean},
-      showDictationControl_: {type: Boolean},
-      // <if expr="_google_chrome">
-      showOnDeviceAiAdvancedSettings_: {type: Boolean},
-      // </if>
-    };
-  }
-
-  protected accessor showComposeControl_: boolean =
+  protected readonly showComposeControl_: boolean =
       loadTimeData.getBoolean('showComposeControl');
-  protected accessor showPasswordChangeControl_: boolean =
+  protected readonly showPasswordChangeControl_: boolean =
       loadTimeData.getBoolean('showPasswordChangeControl');
-  protected accessor showAiSuggestionsControl_: boolean =
+  protected readonly showAiSuggestionsControl_: boolean =
       loadTimeData.getBoolean('showAiSuggestionsControl');
-  protected accessor showInlineCueMenuControl_: boolean =
+  protected readonly showInlineCueMenuControl_: boolean =
       loadTimeData.getBoolean('showInlineCueMenuControl');
-  protected accessor showSkillsSettingPage_: boolean =
+  protected readonly showSkillsSettingPage_: boolean =
       loadTimeData.getBoolean('showSkillsSettingPage');
-  protected accessor showIndigoControl_: boolean =
+  protected readonly showIndigoControl_: boolean =
       loadTimeData.getBoolean('showIndigoControl');
-  protected accessor showGoogleSearchAiModeWorkspaceControl_: boolean =
+  protected readonly showGoogleSearchAiModeWorkspaceControl_: boolean =
       loadTimeData.getBoolean('showGoogleSearchAiModeWorkspaceControl');
-  protected accessor showDictationControl_: boolean =
+  protected readonly showDictationControl_: boolean =
       loadTimeData.getBoolean('showDictationControl');
+  protected readonly showAgentsSettings_: boolean =
+      loadTimeData.getBoolean('showAgentsSettings');
   // <if expr="_google_chrome">
-  protected accessor showOnDeviceAiAdvancedSettings_: boolean =
+  protected readonly showOnDeviceAiAdvancedSettings_: boolean =
       loadTimeData.getBoolean('showOnDeviceAiAdvancedSettings');
   // </if>
 
@@ -185,6 +173,11 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
     router.navigateTo(router.getRoutes().DICTATION);
   }
 
+  protected onAgentsRowClick_() {
+    const router = Router.getInstance();
+    router.navigateTo(router.getRoutes().AI_AGENTS);
+  }
+
   protected getIndigoStartIcon_(): string {
     // <if expr="not _google_chrome">
     return 'settings20:button-magic';
@@ -232,7 +225,6 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
 
     OpenWindowProxyImpl.getInstance().openUrl(url);
   }
-
 
   private recordInteractionMetrics_(
       interaction: AiPageInteractions, action: string) {
@@ -310,6 +302,10 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
       map.set(routes.DICTATION.path, '#dictationRow');
     }
 
+    if (routes.AI_AGENTS) {
+      map.set(routes.AI_AGENTS.path, '#agentsRow');
+    }
+
     // <if expr="_google_chrome">
     if (routes.ON_DEVICE_AI) {
       map.set(routes.ON_DEVICE_AI.path, '#onDeviceAiRow');
@@ -322,6 +318,7 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
   // SettingsViewMixinLit implementation.
   override getAssociatedControlFor(childViewId: string): HTMLElement {
     const ids = [
+      'agents',
       'compose',
       'dictation',
       'aiSuggestions',
@@ -335,6 +332,10 @@ export class SettingsAiPageElement extends SettingsAiPageElementBase {
 
     let triggerId: string|null = null;
     switch (childViewId) {
+      case 'agents':
+        assert(this.showAgentsSettings_);
+        triggerId = 'agentsRow';
+        break;
       case 'compose':
         assert(this.showComposeControl_);
         triggerId = 'composeRowV2';

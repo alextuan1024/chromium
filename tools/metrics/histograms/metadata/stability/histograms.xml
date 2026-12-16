@@ -97,7 +97,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ChildProcess.Launched.UtilityProcessHash"
-    enum="UtilityProcessNameHash" expires_after="2027-03-21">
+    enum="UtilityProcessNameHash" expires_after="2027-05-23">
   <owner>wfh@chromium.org</owner>
   <summary>
     Count of child utility process launches, bucketed by the hash of their
@@ -169,16 +169,6 @@ chromium-metrics-reviews@google.com.
     consecutive crash count to reach the threshold and trip the circuit breaker
     in ChildModuleManager. Note that this only captures the cause of the final
     triggering crash in the consecutive crash sequence.
-  </summary>
-</histogram>
-
-<histogram name="ChildProcess.ProcessLifetime.Utility" units="ms"
-    expires_after="2025-05-11">
-  <owner>olivierli@chromium.org</owner>
-  <owner>fdoray@chromium.org</owner>
-  <summary>
-    The time elapsed between the creation and destruction of a utility process.
-    Recorded when the process is recorded as destroyed in PerformanceManager.
   </summary>
 </histogram>
 
@@ -381,16 +371,6 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
-<histogram name="Stability.Android.MinidumpUploadingTime" units="ms"
-    expires_after="2023-12-24">
-  <owner>shaktisahu@chromium.org</owner>
-  <owner>src/components/minidump_uploader/OWNERS</owner>
-  <summary>
-    Records the time (uptimeMillis) taken by a minidump uploading task to
-    complete. Recorded when the task finished callback is invoked.
-  </summary>
-</histogram>
-
 <histogram name="Stability.Android.ProcessedCrashCounts"
     enum="AndroidProcessedCrashCounts" expires_after="never">
 <!-- expires-never: Critical stability metric that includes OOM rate. -->
@@ -410,7 +390,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.Android.ProcessedRealMinidumps"
-    enum="AndroidProcessedMinidumps" expires_after="2027-03-22">
+    enum="AndroidProcessedMinidumps" expires_after="2027-05-23">
   <owner>wnwen@chromium.org</owner>
   <owner>src/components/minidump_uploader/OWNERS</owner>
   <summary>
@@ -422,7 +402,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.Android.RendererCrash" enum="Boolean"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>wnwen@chromium.org</owner>
   <summary>
     Counts renderer crashes including OOMs. Android only. Mirrors old stability
@@ -431,7 +411,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.Android.SystemExitReason{AndroidProcessExitReasons}"
-    enum="AndroidProcessExitReason" expires_after="2027-04-11">
+    enum="AndroidProcessExitReason" expires_after="2027-06-13">
   <owner>boliu@chromium.org</owner>
   <owner>ssid@chromium.org</owner>
   <owner>wnwen@chromium.org</owner>
@@ -540,7 +520,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.ChildFrameCrash.PageEligibleToDiscard"
-    enum="Boolean" expires_after="2027-01-10">
+    enum="Boolean" expires_after="2027-12-09">
   <owner>kawasin@google.com</owner>
   <owner>boliu@chromium.org</owner>
   <summary>
@@ -551,7 +531,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.ChildFrameCrash.PageWillReload" enum="Boolean"
-    expires_after="2027-01-17">
+    expires_after="2027-12-09">
   <owner>kawasin@google.com</owner>
   <owner>boliu@chromium.org</owner>
   <summary>
@@ -598,7 +578,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.ChildFrameCrash.Visibility" enum="CrashVisibility"
-    expires_after="2027-01-17">
+    expires_after="2028-01-17">
   <owner>alexmos@chromium.org</owner>
   <owner>boliu@chromium.org</owner>
   <owner>lukasza@chromium.org</owner>
@@ -696,19 +676,6 @@ chromium-metrics-reviews@google.com.
   <summary>
     Keeps a count of number of times uploading the dump was throttled when
     calling DumpWithoutCrashing.
-  </summary>
-</histogram>
-
-<histogram name="Stability.Experimental.PageLoads" enum="StabilityPageLoadType"
-    expires_after="2025-08-31">
-  <owner>fdoray@chromium.org</owner>
-  <owner>catan-team@chromium.org</owner>
-  <summary>
-    Counts &quot;pageloads&quot; by type. This is recorded when a page stops
-    loading, i.e. from WebContentsObserver::DidStopLoading. The sum of all
-    buckets of this histogram should be equal to the &quot;Total pageloads&quot;
-    shown on Stability dashboards and can be used to diagnose changes to this
-    value.
   </summary>
 </histogram>
 
@@ -819,7 +786,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.iOS.UTE.HasPossibleExplanation"
-    enum="BooleanHasPossibleExplanation" expires_after="2027-04-11">
+    enum="BooleanHasPossibleExplanation" expires_after="2027-06-13">
   <owner>michaeldo@chromium.org</owner>
   <owner>olivierrobin@chromium.org</owner>
   <summary>
@@ -902,7 +869,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.iOS.UTE.OSVersion" enum="VersionComparison"
-    expires_after="2026-06-01">
+    expires_after="2027-12-07">
   <owner>michaeldo@chromium.org</owner>
   <owner>olivierrobin@chromium.org</owner>
   <summary>
@@ -915,11 +882,14 @@ chromium-metrics-reviews@google.com.
     current session's logs, configuration changes (e.g., OS version, Finch
     configurations) that might have affected the shutdown may not be correctly
     logged with the session they occurred in.
+
+    Warning: this histogram was expired from 2026-06-01 to 2026-12-07; data may
+    be missing.
   </summary>
 </histogram>
 
 <histogram name="Stability.iOS.UTE.TimeBetweenUTEAndNextLaunch" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>michaeldo@chromium.org</owner>
   <owner>olivierrobin@chromium.org</owner>
   <summary>
@@ -1037,7 +1007,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.RendererAbnormalTermination2.HostedContentType"
-    enum="RendererHostedContentType" expires_after="2027-04-11">
+    enum="RendererHostedContentType" expires_after="2027-06-13">
   <owner>fdoray@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
   <summary>
@@ -1047,7 +1017,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Stability.RendererAbnormalTermination2.{HostedContentType}"
-    enum="TerminationStatus" expires_after="2027-04-11">
+    enum="TerminationStatus" expires_after="2027-06-13">
   <owner>fdoray@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
   <summary>

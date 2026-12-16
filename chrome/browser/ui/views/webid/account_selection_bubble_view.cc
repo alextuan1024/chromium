@@ -45,6 +45,7 @@
 #include "ui/gfx/image/image_skia_operations.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/checkbox.h"
 #include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/button/image_button_factory.h"
@@ -52,6 +53,7 @@
 #include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/image_view.h"
 #include "ui/views/controls/label.h"
+#include "ui/views/controls/progress_bar.h"
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/controls/styled_label.h"
@@ -307,8 +309,11 @@ void AccountSelectionBubbleView::ShowSingleAccountConfirmDialog(
 
   // If the screen reader is active, request focus so that the creation of
   // this button is announced to the user. Do not do this when screen reader
-  // is not active because it looks bad.
-  if (ui::AXPlatform::GetInstance().IsScreenReaderActive()) {
+  // is not active because it looks bad. Do not do this while the bubble is
+  // inactive either, since requesting focus would activate the bubble and take
+  // focus from the page.
+  if (ui::AXPlatform::GetInstance().IsScreenReaderActive() && GetWidget() &&
+      GetWidget()->IsActive()) {
     chooser_and_button.second->RequestFocus();
   }
   PreferredSizeChanged();
@@ -844,8 +849,7 @@ void AccountSelectionBubbleView::UpdateHeader(
 }
 
 void AccountSelectionBubbleView::RemoveNonHeaderChildViews() {
-  const std::vector<raw_ptr<views::View, DanglingUntriaged>> child_views =
-      children();
+  const Views child_views = children();
   for (views::View* child_view : child_views) {
     if (child_view != header_view_) {
       RemoveChildViewT(child_view);

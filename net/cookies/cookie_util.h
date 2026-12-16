@@ -58,49 +58,6 @@ enum class StorageAccessStatus {
   kActive = 2
 };
 
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-// The values of this enum correspond to possible reasons a request's
-// StorageAccessStatus may be absent (nullopt), as well as the possible values
-// when it is non-nullopt.
-//
-// LINT.IfChange(StorageAccessStatusOutcome)
-enum class StorageAccessStatusOutcome {
-  // The feature is disabled.
-  // kOmittedFeatureDisabled = 0, // Deprecated (feature is always enabled).
-  // The request is same-site.
-  kOmittedSameSite = 1,
-  // The storage access status is `none`.
-  kValueNone = 2,
-  // The storage access status is `inactive`.
-  kValueInactive = 3,
-  // The storage access status is `active`.
-  kValueActive = 4,
-  kMaxValue = kValueActive
-};
-// LINT.ThenChange(//tools/metrics/histograms/metadata/storage/enums.xml:StorageAccessStatusOutcome)
-
-// These values are persisted to logs. Entries should not be renumbered and
-// numeric values should never be reused.
-// The values of this enum correspond to the possible outcomes of a call to
-// URLRequest::ShouldSetLoadWithStorageAccess().
-//
-// LINT.IfChange(ActivateStorageAccessLoadOutcome)
-enum class ActivateStorageAccessLoadOutcome {
-  // Applies when the `Activate-Storage-Access` header behavior is not enabled
-  // under the existing feature flags or content settings.
-  // kFailureHeaderDisabled = 0, // Deprecated (feature is always enabled).
-  // Applies when a response includes the `Activate-Storage-Access: load`
-  // header, but its corresponding request either has an omitted storage access
-  // status, or has a storage access status of `none`.
-  kFailureInvalidStatus = 1,
-  // Applies when a response includes the `Activate-Storage-Access: load`
-  // header, and that header is honored by the browser.
-  kSuccess = 2,
-  kMaxValue = kSuccess
-};
-// LINT.ThenChange(//tools/metrics/histograms/metadata/storage/enums.xml:ActivateStorageAccessLoadOutcome)
-
 // Returns the effective TLD+1 for a given host. This only makes sense for http
 // and https schemes. For other schemes, the host will be returned unchanged
 // (minus any leading period).
@@ -136,6 +93,12 @@ NET_EXPORT bool DomainIsHostOnly(std::string_view domain_string);
 // |cookie_domain|. This is useful for converting from CanonicalCookie's
 // representation of a cookie domain to the RFC's notion of a cookie's domain.
 NET_EXPORT std::string CookieDomainAsHost(std::string_view cookie_domain);
+
+// Parses a cookie Max-Age attribute value per RFC 6265bis section 5.6.2.
+// Returns std::nullopt if the value is invalid and should be ignored. On
+// overflow/underflow, returns base::TimeDelta::Max()/Min().
+NET_EXPORT std::optional<base::TimeDelta> ParseCookieMaxAge(
+    std::string_view max_age_string);
 
 // Parses the string with the cookie expiration time (very forgivingly).
 // Returns the "null" time on failure.

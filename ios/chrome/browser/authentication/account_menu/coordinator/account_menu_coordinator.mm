@@ -259,9 +259,10 @@ typedef NS_ENUM(NSUInteger, AccountMenuReauthAction) {
   [self stopChildrenAndViewControllerAnimated:NO];
 
   // Sets to nil the account menu objects.
-  [_mediator disconnect];
   _mediator.delegate = nil;
+  [_mediator disconnect];
   _mediator = nil;
+  _signinInProgress.reset();
 
   // Sets the service to nil.
   _authenticationService = nil;
@@ -318,14 +319,16 @@ typedef NS_ENUM(NSUInteger, AccountMenuReauthAction) {
   // Manage Accounts allows to add an account, so we must be certain that the
   // Account Menu’s Add Account and reauth account coordinator are stopped.
   [self stopChildrenCoordinators];
-  _manageAccountsNavigationController = [SettingsNavigationController
-             accountsControllerForBrowser:self.browser
-                       baseViewController:_navigationController
-                                 delegate:self
-                closeSettingsOnAddAccount:NO
-                        showSignoutButton:NO
-                           showDoneButton:YES
-      signoutDismissalByParentCoordinator:YES];
+  _manageAccountsNavigationController =
+      [SettingsNavigationController accountsControllerForBrowser:self.browser
+                                                        delegate:self
+                                       closeSettingsOnAddAccount:NO
+                                               showSignoutButton:NO
+                                                  showDoneButton:YES];
+  [_navigationController
+      presentViewController:_manageAccountsNavigationController
+                   animated:YES
+                 completion:nil];
 }
 
 - (void)signOutFromTargetRect:(CGRect)targetRect
@@ -375,7 +378,7 @@ typedef NS_ENUM(NSUInteger, AccountMenuReauthAction) {
   _addAccountSigninCoordinator.signinCompletion =
       ^(SigninCoordinator* coordinator,
         SigninCoordinatorResultOrIdentity result) {
-        [weakSelf signinCoordinatorCompletionWithCoordinator:coordinator];
+        [weakSelf addAccountCompletionWithCoordinator:coordinator];
       };
   [_addAccountSigninCoordinator start];
 }
@@ -585,8 +588,7 @@ typedef NS_ENUM(NSUInteger, AccountMenuReauthAction) {
 }
 
 // Clean up the add account coordinator.
-- (void)signinCoordinatorCompletionWithCoordinator:
-    (SigninCoordinator*)coordinator {
+- (void)addAccountCompletionWithCoordinator:(SigninCoordinator*)coordinator {
   CHECK_EQ(_addAccountSigninCoordinator, coordinator);
   [self.mediator accountMenuIsUsable];
   [self stopAddAccountCoordinator];

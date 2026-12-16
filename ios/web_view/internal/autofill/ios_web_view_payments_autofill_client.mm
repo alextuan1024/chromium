@@ -12,9 +12,7 @@
 #import "base/functional/callback_helpers.h"
 #import "base/notimplemented.h"
 #import "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
-#import "components/autofill/core/browser/data_model/payments/bnpl_issuer.h"
 #import "components/autofill/core/browser/payments/autofill_error_dialog_context.h"
-#import "components/autofill/core/browser/payments/bnpl_util.h"
 #import "components/autofill/core/browser/payments/card_unmask_challenge_option.h"
 #import "components/autofill/core/browser/payments/credit_card_cvc_authenticator.h"
 #import "components/autofill/core/browser/payments/credit_card_otp_authenticator.h"
@@ -33,7 +31,7 @@
 #import "ios/web_view/internal/autofill/cwv_autofill_prefs.h"
 #import "ios/web_view/internal/autofill/web_view_autofill_client_ios.h"
 #import "ios/web_view/internal/web_view_browser_state.h"
-#import "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+#import "services/network/public/cpp/shared_url_loader_factory.h"
 
 namespace autofill::payments {
 
@@ -45,8 +43,7 @@ IOSWebViewPaymentsAutofillClient::IOSWebViewPaymentsAutofillClient(
       bridge_(bridge),
       payments_network_interface_(
           std::make_unique<payments::PaymentsNetworkInterface>(
-              base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
-                  web_state->GetBrowserState()->GetURLLoaderFactory()),
+              web_state->GetBrowserState()->GetSharedURLLoaderFactory(),
               client->GetIdentityManager(),
               &client->GetPersonalDataManager().payments_data_manager(),
               web_state->GetBrowserState()->IsOffTheRecord())),
@@ -376,44 +373,7 @@ bool IOSWebViewPaymentsAutofillClient::ShowTouchToFillForAllLoyaltyCards(
   return false;
 }
 
-bool IOSWebViewPaymentsAutofillClient::OnPurchaseAmountExtracted(
-    base::span<const payments::BnplIssuerContext> bnpl_issuer_contexts,
-    std::optional<int64_t> extracted_amount,
-    bool is_amount_supported_by_any_issuer,
-    const std::optional<std::string>& app_locale,
-    base::OnceCallback<void(BnplIssuer)> selected_issuer_callback,
-    base::OnceClosure cancel_callback) {
-  NOTREACHED();
-}
-
-bool IOSWebViewPaymentsAutofillClient::ShowTouchToFillProgress(
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool IOSWebViewPaymentsAutofillClient::ShowTouchToFillBnplIssuers(
-    base::span<const payments::BnplIssuerContext> bnpl_issuer_contexts,
-    const std::string& app_locale,
-    base::OnceCallback<void(BnplIssuer)> selected_issuer_callback,
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool IOSWebViewPaymentsAutofillClient::ShowTouchToFillBnplTos(
-    BnplTosModel bnpl_tos_model,
-    base::OnceClosure accept_callback,
-    base::OnceClosure cancel_callback) {
-  return false;
-}
-
-bool IOSWebViewPaymentsAutofillClient::ShowTouchToFillError(
-    const AutofillErrorDialogContext& context) {
-  return false;
-}
-
 void IOSWebViewPaymentsAutofillClient::HideTouchToFillPaymentMethod() {}
-
-void IOSWebViewPaymentsAutofillClient::SetTouchToFillVisible(bool visible) {}
 
 PaymentsDataManager&
 IOSWebViewPaymentsAutofillClient::GetPaymentsDataManager() {

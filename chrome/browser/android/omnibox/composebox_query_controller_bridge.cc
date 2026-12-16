@@ -5,6 +5,7 @@
 #include "chrome/browser/android/omnibox/composebox_query_controller_bridge.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/android/callback_android.h"
@@ -13,10 +14,15 @@
 #include "base/android/jni_string.h"
 #include "base/base64.h"
 #include "base/check.h"
+#include "base/check_is_test.h"
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/location.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/unguessable_token.h"
 #include "chrome/browser/android/omnibox/tab_context_capture_request.h"
@@ -34,8 +40,12 @@
 #include "chrome/browser/ui/contextual_search/tab_contextualization_controller.h"
 #include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/common/channel_info.h"
+#include "components/contextual_search/contextual_search_context_controller.h"
+#include "components/contextual_search/contextual_search_metrics_recorder.h"
 #include "components/contextual_search/contextual_search_service.h"
 #include "components/contextual_search/contextual_search_types.h"
+#include "components/contextual_search/input_state_model.h"
+#include "components/contextual_search/input_state_model_routing.h"
 #include "components/contextual_search/internal/composebox_query_controller.h"
 #include "components/contextual_tasks/public/account_utils.h"
 #include "components/contextual_tasks/public/features.h"
@@ -46,6 +56,8 @@
 #include "components/lens/lens_url_utils.h"
 #include "components/omnibox/browser/aim_eligibility_service.h"
 #include "components/omnibox/browser/omnibox_field_trial.h"
+#include "components/omnibox/common/composebox_features.h"
+#include "components/omnibox/common/input_state.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/page_content_annotations/content/page_content_extraction_service.h"
 #include "components/page_content_annotations/core/page_content_annotations_features.h"
@@ -57,7 +69,9 @@
 #include "mojo/public/cpp/base/big_buffer.h"
 #include "net/base/url_util.h"
 #include "third_party/jni_zero/default_conversions.h"
+#include "third_party/omnibox_proto/aim_eligibility_response.pb.h"
 #include "third_party/omnibox_proto/chrome_aim_entry_point.pb.h"
+#include "third_party/omnibox_proto/searchbox_config.pb.h"
 #include "third_party/omnibox_proto/tool_config.pb.h"
 #include "ui/base/unowned_user_data/user_data_factory.h"
 #include "ui/gfx/codec/png_codec.h"
@@ -69,14 +83,15 @@ template <>
 inline omnibox::InputType FromJniType<omnibox::InputType>(
     JNIEnv* env,
     const JavaRef<jobject>& val) {
-  return static_cast<omnibox::InputType>(FromJavaInteger(env, val));
+  return static_cast<omnibox::InputType>(
+      FromJniType<int32_t>(val.As<JInteger>()));
 }
 
 template <>
 inline ScopedJavaLocalRef<jobject> ToJniType<omnibox::InputType>(
     JNIEnv* env,
     const omnibox::InputType& val) {
-  return ToJavaInteger(env, std::to_underlying(val));
+  return ToJniType<JInteger>(std::to_underlying(val));
 }
 }  // namespace jni_zero
 
@@ -97,6 +112,36 @@ bool IsFuseboxEligibleForProfileInternal(Profile* profile) {
   AimEligibilityService* aim_service =
       AimEligibilityServiceFactory::GetForProfile(profile);
   return aim_service && aim_service->IsFuseboxEligible();
+}
+
+struct IdentityState {
+  bool is_signed_in = false;
+  bool browser_identity_matches_aim_identity = false;
+};
+
+IdentityState GetIdentityState(Profile* profile) {
+  IdentityState identity;
+  if (auto* ui_service =
+          profile ? contextual_tasks::ContextualTasksUiServiceFactory::
+                        GetForBrowserContext(profile)
+                  : nullptr) {
+    identity.is_signed_in =
+        ui_service->IsSignedInToBrowserWithValidCredentials();
+    identity.browser_identity_matches_aim_identity =
+        identity.is_signed_in && ui_service->IsUrlForPrimaryAccount(GURL());
+  } else if (profile && omnibox::kComposeboxDriveIdentityFallback.Get()) {
+    // `ContextualTasksUiService` is null when the Contextual Tasks UI is
+    // disabled. Fall back to `IdentityManager`.
+    signin::IdentityManager* identity_manager =
+        IdentityManagerFactory::GetForProfile(profile);
+    identity.is_signed_in =
+        contextual_tasks::IsSignedInToBrowserWithValidCredentials(
+            identity_manager);
+    identity.browser_identity_matches_aim_identity =
+        identity.is_signed_in &&
+        contextual_tasks::IsUrlForPrimaryAccount(identity_manager, GURL());
+  }
+  return identity;
 }
 }  // namespace
 
@@ -152,6 +197,14 @@ ComposeboxQueryControllerBridge::ComposeboxQueryControllerBridge(
     return;
   }
 
+  if (AimEligibilityService* aim_service =
+          AimEligibilityServiceFactory::GetForProfile(profile_)) {
+    aim_eligibility_subscription_ =
+        aim_service->RegisterEligibilityChangedCallback(base::BindRepeating(
+            &ComposeboxQueryControllerBridge::OnAimEligibilityChanged,
+            weak_ptr_factory_.GetWeakPtr()));
+  }
+
   InitializeInputStateModel();
 
   contextual_tasks::ContextualTasksService* tasks_service =
@@ -160,18 +213,39 @@ ComposeboxQueryControllerBridge::ComposeboxQueryControllerBridge(
       std::make_unique<contextual_tasks::QueryContextualizer>(tasks_service,
                                                               this);
 
-  query_controller()->AddObserver(this);
-}
-
-ComposeboxQueryControllerBridge::~ComposeboxQueryControllerBridge() {
-  // Query controller is accessed through a weak ptr, possible that during
-  // shutdown it's already gone.
-  contextual_search::ContextualSearchContextController* controller =
-      query_controller();
-  if (controller) {
-    controller->RemoveObserver(this);
+  if (auto* controller = session_handle_->GetController()) {
+    controller_observation_.Observe(controller);
   }
 }
+
+ComposeboxQueryControllerBridge::ComposeboxQueryControllerBridge(
+    std::unique_ptr<contextual_search::ContextualSearchSessionHandle>
+        session_handle)
+    : profile_(nullptr), session_handle_(std::move(session_handle)) {
+  CHECK_IS_TEST();
+  CHECK(session_handle_);
+  query_contextualizer_ =
+      std::make_unique<contextual_tasks::QueryContextualizer>(nullptr, this);
+  if (auto* controller = session_handle_->GetController()) {
+    controller_observation_.Observe(controller);
+  }
+}
+
+ComposeboxQueryControllerBridge::PendingSearchUrlRequest::
+    PendingSearchUrlRequest(GURL url, base::OnceCallback<void(GURL)> callback)
+    : url(std::move(url)), callback(std::move(callback)) {}
+
+ComposeboxQueryControllerBridge::PendingSearchUrlRequest::
+    PendingSearchUrlRequest(PendingSearchUrlRequest&&) noexcept = default;
+
+ComposeboxQueryControllerBridge::PendingSearchUrlRequest&
+ComposeboxQueryControllerBridge::PendingSearchUrlRequest::operator=(
+    PendingSearchUrlRequest&&) noexcept = default;
+
+ComposeboxQueryControllerBridge::PendingSearchUrlRequest::
+    ~PendingSearchUrlRequest() = default;
+
+ComposeboxQueryControllerBridge::~ComposeboxQueryControllerBridge() = default;
 
 size_t ComposeboxQueryControllerBridge::GetAttachmentCount() const {
   // Uploaded context tokens are updated as soon as
@@ -236,6 +310,14 @@ void ComposeboxQueryControllerBridge::NotifySessionStarted() {
 }
 
 void ComposeboxQueryControllerBridge::NotifySessionAbandoned() {
+  pending_tab_context_tokens_.clear();
+  if (pending_search_url_request_) {
+    base::OnceCallback<void(GURL)> callback =
+        std::move(pending_search_url_request_->callback);
+    pending_search_url_request_.reset();
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), GURL()));
+  }
   session_handle_->NotifySessionAbandoned();
 }
 
@@ -244,12 +326,9 @@ std::string ComposeboxQueryControllerBridge::AddFile(
     const std::string& file_name,
     const std::string& file_type,
     const jni_zero::JavaRef<jbyteArray>& file_data) {
-  base::UnguessableToken file_token = session_handle_->CreateContextToken();
-
   std::optional<lens::ImageEncodingOptions> image_options;
   if (file_type.find("image") != std::string::npos) {
-    image_options = lens::ImageEncodingOptions{
-                                               .max_size = 1500000,
+    image_options = lens::ImageEncodingOptions{.max_size = 1500000,
                                                .max_height = 1600,
                                                .max_width = 1600,
                                                .compression_quality = 40};
@@ -257,7 +336,7 @@ std::string ComposeboxQueryControllerBridge::AddFile(
              lens::features::IsLensSendRawFileMediaTypesEnabled()) {
     AimEligibilityService* aim_service =
         AimEligibilityServiceFactory::GetForProfile(profile_);
-    if (!aim_service->IsPdfUploadEligible()) {
+    if (!aim_service || !aim_service->IsPdfUploadEligible()) {
       return {};
     }
   } else {
@@ -269,6 +348,7 @@ std::string ComposeboxQueryControllerBridge::AddFile(
   mojo_base::BigBuffer file_buffer(file_data.GetSize(env));
   base::android::JavaByteArrayToByteSpan(env, file_data,
                                          base::span(file_buffer));
+  base::UnguessableToken file_token = session_handle_->CreateContextToken();
   session_handle_->StartFileContextUploadFlow(file_token, file_name, file_type,
                                               std::move(file_buffer),
                                               std::move(image_options));
@@ -312,6 +392,7 @@ std::string ComposeboxQueryControllerBridge::AddTabContext(
 
   SessionID tab_session_id = sessions::SessionTabHelper::IdForTab(web_contents);
   base::UnguessableToken file_token = session_handle_->CreateContextToken();
+  pending_tab_context_tokens_.insert(file_token);
   // Leak this pointer it will delete itself when it's done.
   TabContextCaptureRequest* tab_context_capture = new TabContextCaptureRequest(
       tab_contextualization_controller, tab,
@@ -335,6 +416,7 @@ std::string ComposeboxQueryControllerBridge::AddTabContextFromCache(
   }
 
   base::UnguessableToken file_token = session_handle_->CreateContextToken();
+  pending_tab_context_tokens_.insert(file_token);
 
   service->GetPageContentFromOnDiskCache(
       tab_id,
@@ -417,22 +499,97 @@ void ComposeboxQueryControllerBridge::ContextualizeAndCreateSearchUrl(
   query_contextualizer_->Contextualize(std::move(params));
 }
 
-
 void ComposeboxQueryControllerBridge::GetAimUrlFromInputState(
     GURL url,
     base::OnceCallback<void(GURL)> callback) {
+  if (pending_search_url_request_) {
+    base::OnceCallback<void(GURL)> stale_callback =
+        std::move(pending_search_url_request_->callback);
+    pending_search_url_request_.reset();
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(std::move(stale_callback), GURL()));
+  }
+  if (!pending_tab_context_tokens_.empty()) {
+    pending_search_url_request_.emplace(std::move(url), std::move(callback));
+    return;
+  }
   auto search_url_request_info =
       CreateSearchUrlRequestInfoFromUrl(std::move(url));
-
-  if (input_state_model_) {
-    for (const auto& [key, value] :
-         input_state_model_->GetAdditionalQueryParams()) {
-      search_url_request_info->additional_params[key] = value;
+  ApplyInputStateToRequest(input_state_model_.get(), *search_url_request_info);
+  if (input_state_model_ &&
+      input_state_model_->dynamic_aim_fulfillment_enabled()) {
+    if (auto* metrics_recorder = session_handle_->GetMetricsRecorder()) {
+      using Destination =
+          contextual_search::ContextualSearchDynamicAimFulfillmentDestination;
+      metrics_recorder->RecordDynamicAimFulfillmentDestination(
+          search_url_request_info->search_url_type ==
+                  ComposeboxQueryController::SearchUrlType::kAim
+              ? Destination::kAim
+              : Destination::kSrp);
     }
   }
-
   ContextualizeAndCreateSearchUrl(std::move(search_url_request_info),
                                   std::move(callback));
+}
+
+// static
+void ComposeboxQueryControllerBridge::ApplyInputStateToRequest(
+    contextual_search::InputStateModel* model,
+    ComposeboxQueryController::CreateSearchUrlRequestInfo& request_info) {
+  if (!model) {
+    return;
+  }
+  if (model->dynamic_aim_fulfillment_enabled()) {
+    // Typed queries go where the model decided (AIM or SRP). Suggestions carry
+    // their own params for routing.
+    contextual_search::FulfillmentDecision decision =
+        contextual_search::ResolveSubmitFulfillment(
+            model->GetFulfillmentDecision(),
+            std::move(request_info.additional_params));
+    request_info.additional_params = std::move(decision.url_params);
+    request_info.search_url_type =
+        decision.will_fulfill_in_aim
+            ? ComposeboxQueryController::SearchUrlType::kAim
+            : ComposeboxQueryController::SearchUrlType::kSrp;
+    return;
+  }
+  for (const auto& [key, value] : model->GetAdditionalQueryParams()) {
+    request_info.additional_params[key] = value;
+  }
+}
+
+// static
+void ComposeboxQueryControllerBridge::EnableDynamicAimFulfillment(
+    contextual_search::InputStateModel& model,
+    const omnibox::AimEligibilityResponse& response) {
+  model.EnableDynamicAimFulfillment();
+  UpdateServerSrpInputMode(model, &response);
+}
+
+// static
+void ComposeboxQueryControllerBridge::UpdateServerSrpInputMode(
+    contextual_search::InputStateModel& model,
+    const omnibox::AimEligibilityResponse* response) {
+  if (!model.dynamic_aim_fulfillment_enabled()) {
+    return;
+  }
+  model.SetServerSrpInputMode(
+      response ? contextual_search::ServerSrpInputModeFromResponse(*response)
+               : std::nullopt);
+}
+
+// static
+void ComposeboxQueryControllerBridge::RemoveAttachmentFromSession(
+    contextual_search::ContextualSearchSessionHandle& session_handle,
+    const base::UnguessableToken& token) {
+  if (session_handle.DeleteFile(token)) {
+    return;
+  }
+  contextual_search::ContextualSearchContextController* controller =
+      session_handle.GetController();
+  if (!controller || !controller->GetFileInfo(token)) {
+    session_handle.RemoveUploadedContextToken(token);
+  }
 }
 
 void ComposeboxQueryControllerBridge::RemoveAttachment(
@@ -440,9 +597,14 @@ void ComposeboxQueryControllerBridge::RemoveAttachment(
   std::optional<base::UnguessableToken> unguessable_token =
       base::UnguessableToken::DeserializeFromString(token);
   if (unguessable_token.has_value()) {
-    session_handle_->DeleteFile(unguessable_token.value());
+    base::WeakPtr<ComposeboxQueryControllerBridge> weak_this =
+        weak_ptr_factory_.GetWeakPtr();
+    RemoveAttachmentFromSession(*session_handle_, unguessable_token.value());
     if (input_state_model_) {
       input_state_model_->OnContextChanged();
+    }
+    if (weak_this) {
+      OnTabContextCaptureFinished(unguessable_token.value());
     }
   }
 }
@@ -451,23 +613,23 @@ bool ComposeboxQueryControllerBridge::IsFuseboxEligible() {
   return IsFuseboxEligibleForProfileInternal(profile_);
 }
 
-bool ComposeboxQueryControllerBridge::IsPdfUploadEligible() {
-  AimEligibilityService* aim_service =
-      AimEligibilityServiceFactory::GetForProfile(profile_);
-  return aim_service && aim_service->IsPdfUploadEligible();
-}
-
 void ComposeboxQueryControllerBridge::SetActiveTool(
-    omnibox::ToolMode tool_mode) {
+    omnibox::ToolKey tool_mode) {
   if (input_state_model_) {
     input_state_model_->SetActiveTool(tool_mode);
   }
 }
 
 void ComposeboxQueryControllerBridge::SetActiveModel(
-    omnibox::ModelMode model_mode) {
+    omnibox::ModelKey model_mode) {
   if (input_state_model_) {
     input_state_model_->SetActiveModel(model_mode);
+  }
+}
+
+void ComposeboxQueryControllerBridge::EnterExplicitAimMode() {
+  if (input_state_model_) {
+    input_state_model_->EnterAimMode();
   }
 }
 
@@ -488,16 +650,44 @@ void ComposeboxQueryControllerBridge::OnContextUploadStatusChanged(
     contextual_search::ContextUploadStatus context_upload_status,
     const std::optional<contextual_search::ContextUploadErrorType>&
         error_type) {
-  JNIEnv* env = base::android::AttachCurrentThread();
-  int native_error_type = static_cast<int>(
-      error_type.value_or(contextual_search::ContextUploadErrorType::kUnknown));
-  Java_ComposeboxQueryControllerBridge_onContextUploadStatusChanged(
-      env, java_obj_, context_token.ToString(),
-      static_cast<int>(context_upload_status), native_error_type);
-
-  if (input_state_model_) {
+  const bool update_before_java =
+      contextual_search::IsValidContextUploadStatusForMultimodalRequest(
+          context_upload_status);
+  // For active or successful uploads, update `input_state_model_` first so
+  // synchronous Java observers (such as zero-suggest reloads once wired to
+  // `InputState`) read up-to-date state. For failed or expired statuses, notify
+  // Java first so it can remove the failed token before `InputStateModel`
+  // recalculates routing and avoid latching AI Mode on a failed pending tab.
+  if (update_before_java && input_state_model_) {
     input_state_model_->OnContextChanged();
   }
+
+  base::WeakPtr<ComposeboxQueryControllerBridge> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
+  NotifyJavaContextUploadStatusChanged(
+      context_token, context_upload_status,
+      error_type.value_or(contextual_search::ContextUploadErrorType::kUnknown));
+  if (!weak_this) {
+    return;
+  }
+
+  if (!update_before_java && input_state_model_) {
+    input_state_model_->OnContextChanged();
+  }
+}
+
+void ComposeboxQueryControllerBridge::NotifyJavaContextUploadStatusChanged(
+    const base::UnguessableToken& context_token,
+    contextual_search::ContextUploadStatus context_upload_status,
+    contextual_search::ContextUploadErrorType error_type) {
+  JNIEnv* env = base::android::AttachCurrentThread();
+  Java_ComposeboxQueryControllerBridge_onContextUploadStatusChanged(
+      env, java_obj_, context_token.ToString(),
+      static_cast<int>(context_upload_status), static_cast<int>(error_type));
+}
+
+void ComposeboxQueryControllerBridge::OnControllerDestroyed() {
+  controller_observation_.Reset();
 }
 
 void ComposeboxQueryControllerBridge::OnGetPageContentFromCache(
@@ -507,10 +697,8 @@ void ComposeboxQueryControllerBridge::OnGetPageContentFromCache(
   // TODO(crbug.com/457869241): Merge this and the code in
   // TabContextualizationController.
   if (!page_context.has_value()) {
-    OnContextUploadStatusChanged(
-        context_token, lens::MimeType::kUnknown,
-        contextual_search::ContextUploadStatus::kValidationFailed,
-        contextual_search::ContextUploadErrorType::kBrowserProcessingError);
+    StartTabContextUploadFlow(context_token, /*tab_session_id=*/std::nullopt,
+                              /*was_cached=*/true, start_time, nullptr);
     return;
   }
 
@@ -563,16 +751,22 @@ void ComposeboxQueryControllerBridge::StartTabContextUploadFlow(
     bool was_cached,
     base::TimeTicks start_time,
     std::unique_ptr<lens::ContextualInputData> page_content_data) {
+  base::WeakPtr<ComposeboxQueryControllerBridge> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
   if (page_content_data && tab_session_id.has_value() &&
       tab_session_id->is_valid()) {
     page_content_data->tab_session_id = *tab_session_id;
   }
   if (!page_content_data || !page_content_data->context_input.has_value() ||
       page_content_data->context_input->size() <= 0) {
+    session_handle_->RemoveUploadedContextToken(context_token);
     OnContextUploadStatusChanged(
         context_token, lens::MimeType::kUnknown,
         contextual_search::ContextUploadStatus::kValidationFailed,
         contextual_search::ContextUploadErrorType::kBrowserProcessingError);
+    if (weak_this) {
+      OnTabContextCaptureFinished(context_token);
+    }
     return;
   }
   base::UmaHistogramMediumTimes(
@@ -582,42 +776,59 @@ void ComposeboxQueryControllerBridge::StartTabContextUploadFlow(
       base::TimeTicks::Now() - start_time);
 
   std::optional<lens::ImageEncodingOptions> image_options =
-      lens::ImageEncodingOptions{
-                                 .max_size = 1500000,
+      lens::ImageEncodingOptions{.max_size = 1500000,
                                  .max_height = 1600,
                                  .max_width = 1600,
                                  .compression_quality = 40};
 
   session_handle_->StartTabContextUploadFlow(
       context_token, std::move(page_content_data), std::move(image_options));
+  if (weak_this) {
+    OnTabContextCaptureFinished(context_token);
+  }
+}
+
+void ComposeboxQueryControllerBridge::OnTabContextCaptureFinished(
+    const base::UnguessableToken& context_token) {
+  pending_tab_context_tokens_.erase(context_token);
+  if (pending_tab_context_tokens_.empty() && pending_search_url_request_) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            &ComposeboxQueryControllerBridge::RunPendingSearchUrlRequest,
+            weak_ptr_factory_.GetWeakPtr()));
+  }
+}
+
+void ComposeboxQueryControllerBridge::RunPendingSearchUrlRequest() {
+  if (pending_tab_context_tokens_.empty() && pending_search_url_request_) {
+    PendingSearchUrlRequest request = std::move(*pending_search_url_request_);
+    pending_search_url_request_.reset();
+    GetAimUrlFromInputState(std::move(request.url),
+                            std::move(request.callback));
+  }
 }
 
 void ComposeboxQueryControllerBridge::OnInputStateChanged(
     const contextual_search::InputState& state) {
   JNIEnv* env = base::android::AttachCurrentThread();
 
-  std::vector<std::vector<uint8_t>> tool_configs;
+  std::vector<std::string> tool_configs;
+  tool_configs.reserve(state.tool_configs.size());
   for (const auto& config : state.tool_configs) {
-    std::string serialized;
-    config.SerializeToString(&serialized);
-    tool_configs.emplace_back(
-        std::vector<uint8_t>(serialized.begin(), serialized.end()));
+    config.SerializeToString(&tool_configs.emplace_back());
   }
 
-  std::vector<std::vector<uint8_t>> model_configs;
+  std::vector<std::string> model_configs;
+  model_configs.reserve(state.model_configs.size());
   for (const auto& config : state.model_configs) {
-    std::string serialized;
-    config.SerializeToString(&serialized);
-    model_configs.emplace_back(
-        std::vector<uint8_t>(serialized.begin(), serialized.end()));
+    config.SerializeToString(&model_configs.emplace_back());
   }
 
-  std::vector<std::vector<uint8_t>> input_type_configs;
+  std::vector<std::string> input_type_configs;
+  input_type_configs.reserve(state.input_type_configs.size());
   for (const auto& config : state.input_type_configs) {
-    std::string serialized;
-    config.SerializeToString(&serialized);
-    input_type_configs.emplace_back(
-        std::vector<uint8_t>(serialized.begin(), serialized.end()));
+    config.SerializeToString(&input_type_configs.emplace_back());
   }
 
   std::vector<uint8_t> tools_section_config;
@@ -639,21 +850,36 @@ void ComposeboxQueryControllerBridge::OnInputStateChanged(
       contextual_search::Java_InputState_Constructor(
           env, state.hint_text, state.allowed_input_types,
           state.disabled_input_types, state.max_total_inputs,
-          state.max_inputs_by_type,
-          base::android::ToJavaArrayOfByteArray(env, input_type_configs),
-          state.active_tool, state.allowed_tools, state.disabled_tools,
-          state.image_gen_upload_active,
-          base::android::ToJavaArrayOfByteArray(env, tool_configs),
-          tools_section_config, state.active_model, state.GetDefaultModel(),
-          state.allowed_models, state.disabled_models,
-          base::android::ToJavaArrayOfByteArray(env, model_configs),
-          model_section_config);
+          state.max_inputs_by_type, input_type_configs, state.active_tool,
+          state.allowed_tools, state.disabled_tools,
+          state.image_gen_upload_active, tool_configs, tools_section_config,
+          state.active_model, state.GetDefaultModel(), state.allowed_models,
+          state.disabled_models, model_configs, model_section_config,
+          state.will_fulfill_in_aim);
 
   Java_ComposeboxQueryControllerBridge_onInputStateChanged(env, java_obj_,
                                                            j_input_state);
   base::UmaHistogramTimes(
       "Android.ComposeboxQueryController.OnInputStateChangedDuration",
       base::TimeTicks::Now() - start_time);
+}
+
+void ComposeboxQueryControllerBridge::OnAimEligibilityChanged() {
+  if (!input_state_model_) {
+    return;
+  }
+  IdentityState identity = GetIdentityState(profile_);
+  input_state_model_->SetIdentityState(
+      identity.is_signed_in, identity.browser_identity_matches_aim_identity);
+  AimEligibilityService* aim_service =
+      AimEligibilityServiceFactory::GetForProfile(profile_);
+  if (const omnibox::SearchboxConfig* config =
+          aim_service ? aim_service->GetSearchboxConfig() : nullptr) {
+    input_state_model_->UpdateConfig(*config);
+  }
+  UpdateServerSrpInputMode(
+      *input_state_model_,
+      aim_service ? &aim_service->GetMostRecentResponse() : nullptr);
 }
 
 void ComposeboxQueryControllerBridge::ResetInputStateModel() {
@@ -683,33 +909,21 @@ void ComposeboxQueryControllerBridge::OnTaskChanged() {
 void ComposeboxQueryControllerBridge::InitializeInputStateModel() {
   AimEligibilityService* aim_service =
       AimEligibilityServiceFactory::GetForProfile(profile_);
-  auto* ui_service = profile_
-                         ? contextual_tasks::ContextualTasksUiServiceFactory::
-                               GetForBrowserContext(profile_)
-                         : nullptr;
-  bool is_signed_in = false;
-  bool browser_identity_matches_aim_identity = false;
-  if (ui_service) {
-    is_signed_in = ui_service->IsSignedInToBrowserWithValidCredentials();
-    browser_identity_matches_aim_identity =
-        is_signed_in && ui_service->IsUrlForPrimaryAccount(GURL());
-  } else if (profile_ && omnibox::kComposeboxDriveIdentityFallback.Get()) {
-    // ContextualTasksUiService is null when the Contextual Tasks UI is
-    // disabled. Fall back to IdentityManager.
-    signin::IdentityManager* identity_manager =
-        IdentityManagerFactory::GetForProfile(profile_);
-    is_signed_in = contextual_tasks::IsSignedInToBrowserWithValidCredentials(
-        identity_manager);
-    browser_identity_matches_aim_identity =
-        is_signed_in &&
-        contextual_tasks::IsUrlForPrimaryAccount(identity_manager, GURL());
-  }
+  IdentityState identity = GetIdentityState(profile_);
   const omnibox::SearchboxConfig* config_ptr =
-      aim_service->GetSearchboxConfig();
+      aim_service ? aim_service->GetSearchboxConfig() : nullptr;
   input_state_model_ = std::make_unique<contextual_search::InputStateModel>(
       *session_handle_, config_ptr ? *config_ptr : omnibox::SearchboxConfig(),
-      GURL(), profile_ ? profile_->IsOffTheRecord() : false, is_signed_in,
-      browser_identity_matches_aim_identity);
+      GURL(), profile_ ? profile_->IsOffTheRecord() : false,
+      identity.is_signed_in, identity.browser_identity_matches_aim_identity);
+  if (omnibox::IsDynamicAimFulfillmentEnabledForAndroidOmnibox()) {
+    if (aim_service) {
+      EnableDynamicAimFulfillment(*input_state_model_,
+                                  aim_service->GetMostRecentResponse());
+    } else {
+      input_state_model_->EnableDynamicAimFulfillment();
+    }
+  }
   input_state_subscription_ = input_state_model_->Subscribe(
       base::BindRepeating(&ComposeboxQueryControllerBridge::OnInputStateChanged,
                           weak_ptr_factory_.GetWeakPtr()));
@@ -728,6 +942,18 @@ void ComposeboxQueryControllerBridge::UpdateStateFromUrl(const GURL& url) {
 std::vector<int32_t> ComposeboxQueryControllerBridge::GetSelectedTabIds()
     const {
   return {};
+}
+
+// static
+std::unique_ptr<ComposeboxQueryControllerBridge>
+ComposeboxQueryControllerBridge::CreateForTesting(
+    Profile* profile,
+    content::WebContents* web_contents) {
+  CHECK_IS_TEST();
+  JNIEnv* env = base::android::AttachCurrentThread();
+  return std::make_unique<ComposeboxQueryControllerBridge>(
+      Java_ComposeboxQueryControllerBridge_Constructor(env),  // IN-TEST
+      profile, web_contents);
 }
 
 static bool JNI_ComposeboxQueryControllerBridge_IsFuseboxEligibleForProfile(

@@ -5,9 +5,11 @@
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_location_bar_host.h"
 
 #include <memory>
+#include <ostream>
 #include <string>
 #include <vector>
 
+#include "base/base64.h"
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/run_loop.h"
@@ -20,6 +22,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_timeouts.h"
 #include "build/build_config.h"
+#include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_edit_model.h"
@@ -28,17 +31,23 @@
 #include "chrome/browser/ui/omnibox/omnibox_tab_helper.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/contents_web_view.h"
+#include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_full_popup_webui_content.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_host.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_view_full_webui.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+#include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+#include "chrome/browser/ui/views/toolbar/reload_button.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+#include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_handler.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/interactive_test_utils.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/omnibox/browser/aim_eligibility_service.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "content/public/browser/render_widget_host_view.h"
@@ -49,15 +58,21 @@
 #include "content/public/test/test_navigation_observer.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "testing/gmock/include/gmock/gmock.h"
+#include "third_party/omnibox_proto/aim_eligibility_response.pb.h"
 #include "ui/accessibility/ax_enums.mojom.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/base/test/ui_controls.h"
 #include "ui/events/keycodes/dom/dom_code.h"
 #include "ui/events/keycodes/dom/dom_key.h"
-#include "ui/events/keycodes/dom/keycode_converter.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/animation/animation_test_api.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/range/range.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/focus/focus_manager.h"
+#include "ui/views/test/views_test_utils.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -65,9 +80,33 @@
 #include "ui/ozone/public/ozone_platform.h"
 #endif
 
+#if BUILDFLAG(IS_LINUX)
+#include "ui/views/widget/desktop_aura/desktop_window_tree_host_platform.h"
+#endif
+
 #if defined(USE_AURA)
 #include "ui/aura/window.h"
 #include "ui/wm/core/window_util.h"
+#endif
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#endif
+
+#if BUILDFLAG(IS_MAC)
+#include "base/memory/raw_ref.h"
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+#include "chrome/browser/ui/status_bubble.h"
+#include "chrome/browser/ui/views/omnibox/omnibox_popup_location_bar_host_interactive_uitest_mac.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_service.h"
+#include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/clipboard_buffer.h"
+#include "ui/base/clipboard/test/clipboard_test_util.h"
+#include "ui/base/mojom/menu_source_type.mojom-shared.h"
 #endif
 
 namespace {
@@ -166,6 +205,47 @@ class OmniboxStateRecorder : public OmniboxTabHelper::Observer {
   base::CallbackListSubscription subscription_;
 };
 
+#if BUILDFLAG(IS_MAC)
+// Records Views focus transitions while alive.
+class FocusChangeRecorder : public views::FocusChangeListener {
+ public:
+  struct Change {
+    std::string before_class;
+    std::string now_class;
+    views::FocusManager::FocusChangeReason reason;
+  };
+
+  explicit FocusChangeRecorder(views::FocusManager& focus_manager)
+      : focus_manager_(focus_manager) {
+    observation_.Observe(&focus_manager);
+  }
+
+  const std::vector<Change>& changes() const { return changes_; }
+
+  // views::FocusChangeListener:
+  void OnWillChangeFocus(views::View* focused_before,
+                         views::View* focused_now) override {}
+  void OnDidChangeFocus(views::View* focused_before,
+                        views::View* focused_now) override {
+    changes_.push_back(
+        {std::string(focused_before ? focused_before->GetClassName() : "null"),
+         std::string(focused_now ? focused_now->GetClassName() : "null"),
+         focus_manager_->focus_change_reason()});
+  }
+
+ private:
+  const raw_ref<views::FocusManager> focus_manager_;
+  std::vector<Change> changes_;
+  base::ScopedObservation<views::FocusManager, views::FocusChangeListener>
+      observation_{this};
+};
+
+void PrintTo(const FocusChangeRecorder::Change& change, std::ostream* os) {
+  *os << change.before_class << " -> " << change.now_class
+      << " (reason=" << static_cast<int>(change.reason) << ")";
+}
+#endif  // BUILDFLAG(IS_MAC)
+
 }  // namespace
 
 class OmniboxPopupLocationBarHostTest : public InProcessBrowserTest {
@@ -177,8 +257,7 @@ class OmniboxPopupLocationBarHostTest : public InProcessBrowserTest {
          {omnibox::internal::kWebUIOmniboxPopup, {}},
          {omnibox::internal::kWebUIOmniboxAimPopup, {}},
          {omnibox::kOmniboxFullWebUIEvictOnHide, {}},
-         {omnibox::kOmniboxFullWebUIDetachWebContentsOnHide, {}},
-         {omnibox::kOmniboxWebUIPopupMarkAsHidden, {}}},
+         {omnibox::kOmniboxFullWebUIDetachWebContentsOnHide, {}}},
         {omnibox::kOmniboxAimPopupRequireEligibility,
          // Avoid macOS menu bar NSStatusItem setup stalling
          // PreRunTestOnMainThread.
@@ -337,36 +416,20 @@ class OmniboxPopupLocationBarHostTest : public InProcessBrowserTest {
     ASSERT_EQ(true, Eval("return true;"));
   }
 
-  // Sends one Escape key event to the popup page. Unlike `PressKey()`, this
-  // lets a test act between the keydown and the keyup.
-  void SendEscapeKeyEvent(blink::WebInputEvent::Type type) {
-    input::NativeWebKeyboardEvent event(
-        type, blink::WebInputEvent::kNoModifiers, base::TimeTicks::Now());
-    event.windows_key_code = ui::VKEY_ESCAPE;
-    event.native_key_code =
-        ui::KeycodeConverter::DomCodeToNativeKeycode(ui::DomCode::ESCAPE);
-    event.dom_code = static_cast<int>(ui::DomCode::ESCAPE);
-    event.dom_key = ui::DomKey::ESCAPE;
-    popup_contents()
-        ->GetPrimaryMainFrame()
-        ->GetRenderWidgetHost()
-        ->ForwardKeyboardEvent(event);
-  }
-
-  // Presses Escape as a user does: the keyup comes after the unbounded window,
-  // which consumes the keydown, requested a dismissal.
+  // Presses Escape as a user does, and counts the dismissal requests of the
+  // unbounded window in `window.escapeDismissals`.
   void PressEscape() {
     ASSERT_EQ(true, Eval(R"(
-      window.escapeDismissals = 0;
-      wrapper.addEventListener('beforetoggle', e => {
-        if (e.cancelable) {
-          ++window.escapeDismissals;
-        }
-      }, {once: true});
+      if (window.escapeDismissals === undefined) {
+        window.escapeDismissals = 0;
+        wrapper.addEventListener('beforetoggle', e => {
+          if (e.cancelable) {
+            ++window.escapeDismissals;
+          }
+        });
+      }
       return true;)"));
-    SendEscapeKeyEvent(blink::WebInputEvent::Type::kRawKeyDown);
-    ASSERT_TRUE(WaitForJs("window.escapeDismissals > 0"));
-    SendEscapeKeyEvent(blink::WebInputEvent::Type::kKeyUp);
+    PressKey(ui::DomKey::ESCAPE, ui::DomCode::ESCAPE, ui::VKEY_ESCAPE);
   }
 
   // Sends a trusted key press to the popup WebContents.
@@ -453,6 +516,16 @@ class OmniboxPopupLocationBarHostTest : public InProcessBrowserTest {
     run_loop.Run();
   }
 
+#if BUILDFLAG(IS_LINUX)
+  // Returns the browser window's host, whose `OnActivationChanged()` simulates
+  // the platform (de)activating the window, synchronously and without the
+  // window manager.
+  views::DesktopWindowTreeHostPlatform* GetBrowserWindowTreeHost() {
+    return static_cast<views::DesktopWindowTreeHostPlatform*>(
+        browser_view()->GetWidget()->GetNativeWindow()->GetHost());
+  }
+#endif  // BUILDFLAG(IS_LINUX)
+
   std::unique_ptr<views::Widget> other_widget_;
 
   // Waits until the omnibox is focused everywhere: the edit model, views focus
@@ -479,6 +552,221 @@ class OmniboxPopupLocationBarHostTest : public InProcessBrowserTest {
     browser_view()->GetActiveContentsWebView()->RequestFocus();
     active_tab()->Focus();
   }
+
+  [[nodiscard]] testing::AssertionResult ClickView(views::View* view) {
+    gfx::NativeWindow window =
+        view->GetWidget() ? view->GetWidget()->GetNativeWindow()
+                          : browser_view()->GetWidget()->GetNativeWindow();
+    const gfx::Point center = ui_test_utils::GetCenterInScreenCoordinates(view);
+    if (!ui_test_utils::SendMouseMoveSync(center, window) ||
+        !ui_test_utils::SendMouseEventsSync(ui_controls::LEFT,
+                                            ui_controls::DOWN, window) ||
+        !ui_test_utils::SendMouseEventsSync(ui_controls::LEFT, ui_controls::UP,
+                                            window)) {
+      return testing::AssertionFailure()
+             << "Failed to click " << view->GetClassName();
+    }
+    return testing::AssertionSuccess();
+  }
+
+  // Starts dragging `active_index` onto `other_index` past the drag threshold
+  // and waits for `TabDragController::IsActive()`.
+  [[nodiscard]] testing::AssertionResult StartActiveTabDragLeft(
+      int active_index,
+      int other_index,
+      gfx::Point* return_point,
+      gfx::NativeWindow* drag_window) {
+    TabStripModel* tab_strip_model = browser()->GetTabStripModel();
+    views::View* other_tab_view =
+        browser_view()->tab_strip_view()->GetTabAnchorView(
+            tab_strip_model->GetTabAtIndex(other_index)->GetHandle());
+    views::View* active_tab_view =
+        browser_view()->tab_strip_view()->GetTabAnchorView(
+            tab_strip_model->GetTabAtIndex(active_index)->GetHandle());
+    if (!other_tab_view || !active_tab_view) {
+      return testing::AssertionFailure() << "Missing tab anchor view";
+    }
+    *drag_window = active_tab_view->GetWidget()->GetNativeWindow();
+    *return_point =
+        ui_test_utils::GetCenterInScreenCoordinates(active_tab_view);
+    const gfx::Point mid =
+        ui_test_utils::GetCenterInScreenCoordinates(other_tab_view);
+
+    if (!ui_test_utils::SendMouseMoveSync(*return_point, *drag_window) ||
+        !ui_test_utils::SendMouseEventsSync(ui_controls::LEFT,
+                                            ui_controls::DOWN, *drag_window) ||
+        !ui_test_utils::SendMouseMoveSync(
+            gfx::Point(return_point->x() - 30, return_point->y()),
+            *drag_window) ||
+        !ui_test_utils::SendMouseMoveSync(mid, *drag_window)) {
+      return testing::AssertionFailure()
+             << "Failed sending tab drag mouse events";
+    }
+    if (!base::test::RunUntil([] { return TabDragController::IsActive(); })) {
+      return testing::AssertionFailure()
+             << "TabDragController did not become active";
+    }
+    return testing::AssertionSuccess();
+  }
+
+  // Drops the dragged tab back at `return_point` and waits for drag teardown.
+  [[nodiscard]] testing::AssertionResult FinishActiveTabDrag(
+      const gfx::Point& return_point,
+      gfx::NativeWindow drag_window) {
+    if (!ui_test_utils::SendMouseMoveSync(return_point, drag_window) ||
+        !ui_test_utils::SendMouseEventsSync(ui_controls::LEFT, ui_controls::UP,
+                                            drag_window)) {
+      return testing::AssertionFailure()
+             << "Failed finishing tab drag mouse events";
+    }
+    if (!base::test::RunUntil([] { return !TabDragController::IsActive(); })) {
+      return testing::AssertionFailure()
+             << "TabDragController stayed active after release";
+    }
+    return testing::AssertionSuccess();
+  }
+
+  [[nodiscard]] testing::AssertionResult EnableAimEligibility() {
+    auto* aim_service =
+        AimEligibilityServiceFactory::GetForProfile(browser()->GetProfile());
+    if (!aim_service) {
+      return testing::AssertionFailure() << "Missing AimEligibilityService";
+    }
+    omnibox::AimEligibilityResponse response;
+    response.set_is_eligible(true);
+    aim_service->SetEligibilityResponseForDebugging(
+        base::Base64Encode(response.SerializeAsString()));
+    return testing::AssertionSuccess();
+  }
+
+#if BUILDFLAG(IS_MAC)
+  void EnterImmersiveFullscreen() {
+    ui_test_utils::ToggleFullscreenModeAndWait(browser());
+    ASSERT_TRUE(base::test::RunUntil([&] {
+      return browser_view()->IsFullscreen() &&
+             ImmersiveModeController::From(browser())->IsEnabled() &&
+             location_bar()->GetWidget() == browser_view()->overlay_widget();
+    }));
+    ASSERT_TRUE(ActivateBrowserWindow());
+    ASSERT_TRUE(browser_view()->GetWidget()->IsActive());
+    ASSERT_FALSE(location_bar()->GetWidget()->IsActive());
+  }
+
+  void ExitImmersiveFullscreen() {
+    ui_test_utils::ToggleFullscreenModeAndWait(browser());
+    ASSERT_TRUE(base::test::RunUntil([&] {
+      return !browser_view()->IsFullscreen() &&
+             location_bar()->GetWidget() == browser_view()->GetWidget();
+    }));
+  }
+
+  // Shows two `ZOrderLevel::kNormal` direct child widgets of `BrowserWidget`
+  // (`StatusBubble` and a non-activating page-anchored bubble) so
+  // `SublevelManager` reorders siblings on `BrowserNativeWidgetWindow`.
+  testing::AssertionResult TriggerNormalChildWindowOrdering() {
+    for (StatusBubble* status_bubble : browser_view()->GetStatusBubbles()) {
+      status_bubble->SetURL(GURL("https://example.com/status-bubble"));
+    }
+    auto bubble_delegate = std::make_unique<views::BubbleDialogDelegate>(
+        browser_view()->GetActiveContentsWebView(),
+        views::BubbleBorder::TOP_CENTER);
+    bubble_delegate->SetCanActivate(false);
+    auto bubble_widget = views::BubbleDialogDelegate::CreateScopedBubble(
+        std::move(bubble_delegate));
+    bubble_widget->Show();
+    if (!base::test::RunUntil([&] { return bubble_widget->IsVisible(); })) {
+      return testing::AssertionFailure()
+             << "waiting for page-anchored bubble widget to become visible";
+    }
+    return testing::AssertionSuccess();
+  }
+
+  // Verifies plain typing reaches the hosted omnibox input and main-menu Edit
+  // shortcuts (Cmd+A/C/X/Z/V) act on it rather than silently failing on the
+  // browser window responder.
+  testing::AssertionResult VerifyOmniboxTypingAndEditShortcutsWork() {
+    if (Eval("input.focus(); input.select(); return true;") != true) {
+      return testing::AssertionFailure() << "focusing omnibox input failed";
+    }
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_A,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/false) ||
+        !ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_B,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/false)) {
+      return testing::AssertionFailure() << "sending plain \"ab\" failed";
+    }
+    if (!WaitForInputValue("ab")) {
+      return testing::AssertionFailure() << "plain typing \"ab\" failed";
+    }
+
+    if (Eval(R"(
+      input.setSelectionRange(input.value.length, input.value.length);
+      return true;)") != true) {
+      return testing::AssertionFailure() << "clearing selection failed";
+    }
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_A,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/true) ||
+        !WaitForJs("input.selectionStart === 0 && "
+                   "input.selectionEnd === input.value.length")) {
+      return testing::AssertionFailure() << "Cmd+A failed";
+    }
+
+    ui::Clipboard* clipboard = ui::Clipboard::GetForCurrentThread();
+    clipboard->Clear(ui::ClipboardBuffer::kCopyPaste);
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_C,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/true) ||
+        !base::test::RunUntil([&] {
+          return ui::clipboard_test_util::ReadAsciiText(
+                     clipboard, ui::ClipboardBuffer::kCopyPaste,
+                     /*data_dst=*/nullptr) == "ab";
+        })) {
+      return testing::AssertionFailure() << "Cmd+C failed";
+    }
+
+    clipboard->Clear(ui::ClipboardBuffer::kCopyPaste);
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_X,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/true) ||
+        !WaitForInputValue("")) {
+      return testing::AssertionFailure() << "Cmd+X failed";
+    }
+    if (!base::test::RunUntil([&] {
+          return ui::clipboard_test_util::ReadAsciiText(
+                     clipboard, ui::ClipboardBuffer::kCopyPaste,
+                     /*data_dst=*/nullptr) == "ab";
+        })) {
+      return testing::AssertionFailure() << "Cmd+X clipboard write failed";
+    }
+
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_Z,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/true) ||
+        !WaitForInputValue("ab")) {
+      return testing::AssertionFailure() << "Cmd+Z failed";
+    }
+
+    if (Eval(R"(
+      input.setSelectionRange(0, input.value.length);
+      return true;)") != true ||
+        !ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_X,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/false) ||
+        !WaitForInputValue("x")) {
+      return testing::AssertionFailure() << "replacing input with \"x\" failed";
+    }
+    if (!ui_test_utils::SendKeyPressSync(browser(), ui::VKEY_V,
+                                         /*control=*/false, /*shift=*/false,
+                                         /*alt=*/false, /*command=*/true) ||
+        !WaitForInputValue("xab")) {
+      return testing::AssertionFailure() << "Cmd+V failed";
+    }
+
+    return testing::AssertionSuccess();
+  }
+#endif  // BUILDFLAG(IS_MAC)
 
  private:
   base::test::ScopedFeatureList feature_list_;
@@ -642,10 +930,10 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
   EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
 }
 
-// A trusted Escape reaches the searchbox's staged Escape handling: the
-// unbounded window consumes the keydown and requests a dismissal, which the
-// page cancels and replays the keydown on keyup. The first Escape reverts
-// the selected suggestion to the typed text, the second closes the dropdown.
+// A trusted Escape reaches the searchbox's staged Escape handling, which
+// consumes the keydown, so the unbounded window doesn't request a dismissal.
+// The first Escape reverts the selected suggestion to the typed text, the
+// second closes the dropdown.
 IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
                        SearchboxEscapeIsStaged) {
   NavigateTo("/title1.html");
@@ -662,6 +950,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
   PressEscape();
   EXPECT_TRUE(WaitForJs(kDropdownClosed));
   EXPECT_EQ(u"title", edit_model()->user_text());
+  EXPECT_EQ(0, Eval("return window.escapeDismissals;"));
 }
 
 // Closing the unbounded element, as light dismiss (a real Escape or an outside
@@ -691,6 +980,35 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
   EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
   EXPECT_FALSE(edit_model()->has_focus());
   EXPECT_TRUE(omnibox_view()->GetVisible());
+}
+
+// Normal-window baseline: blurring the omnibox in an active window reverts
+// text that still matches the page's URL rather than preserving it as a draft,
+// so it passes regardless of overlay-widget activation handling in macOS
+// fullscreen.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       BlurRevertsUneditedText) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  const std::string permanent_text =
+      base::UTF16ToUTF8(edit_model()->GetPermanentDisplayText());
+  // Change the input first so replacing it back to `permanent_text` registers
+  // as an edit matching the page's URL.
+  TypeAndWaitForDropdown("other");
+  TypeAndWaitForDropdown(permanent_text);
+  ASSERT_TRUE(edit_model()->user_input_in_progress());
+  ASSERT_TRUE(edit_model()->HasDraft());
+
+  BlurToWebContents();
+
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(edit_model()->user_input_in_progress());
+  EXPECT_FALSE(edit_model()->HasDraft());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+  EXPECT_EQ(browser_view()->GetActiveContentsWebView(),
+            browser_view()->GetFocusManager()->GetStoredFocusView());
 }
 
 // Tab / Shift+Tab in the WebUI move focus out of LocationBarView (not trapped
@@ -821,6 +1139,65 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
   EXPECT_EQ(0, starts.count());
 }
 
+// The task posted after a deactivation blurs the omnibox runs once the window
+// is active again, e.g. as the window a tab was dragged out into closes. If
+// `FocusManager` couldn't restore focus to the hidden content, the task
+// restores it to `LocationBarView`, which refocuses the omnibox without a
+// zero-prefix query. Real deactivations only reach this by timing, so set up
+// the state the task sees and run it directly.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ReactivationTaskRestoresFocusToLocationBar) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_EQ(web_view(), focus_manager->GetFocusedView());
+
+  // Blur the omnibox, then leave nothing focused with the hidden content
+  // stored, as after a failed restore on reactivation.
+  focus_manager->ClearFocus();
+  ASSERT_TRUE(WaitForPopupClosed());
+  ASSERT_FALSE(edit_model()->has_focus());
+  focus_manager->SetStoredFocusView(web_view());
+  ASSERT_FALSE(focus_manager->GetFocusedView());
+
+  AutocompleteStartCounter starts(controller()->autocomplete_controller());
+  ASSERT_TRUE(ActivateBrowserWindow());
+  static_cast<OmniboxPopupLocationBarHost*>(popup_view()->popup_host())
+      ->StoreLocationBarForReactivationForTesting();
+  EXPECT_EQ(location_bar(), focus_manager->GetFocusedView());
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+  EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+  EXPECT_EQ(0, starts.count());
+}
+
+// The task posted after a deactivation blurs the omnibox does nothing once the
+// content is no longer the stored focus view, e.g. because focus was stored or
+// restored elsewhere before it ran.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ReactivationTaskSkipsWhenContentIsNotStored) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_EQ(web_view(), focus_manager->GetFocusedView());
+
+  focus_manager->ClearFocus();
+  ASSERT_TRUE(WaitForPopupClosed());
+  ASSERT_FALSE(edit_model()->has_focus());
+  views::View* reload_button = browser_view()->toolbar()->reload_button();
+  focus_manager->SetStoredFocusView(reload_button);
+  ASSERT_FALSE(focus_manager->GetFocusedView());
+
+  ASSERT_TRUE(ActivateBrowserWindow());
+  static_cast<OmniboxPopupLocationBarHost*>(popup_view()->popup_host())
+      ->StoreLocationBarForReactivationForTesting();
+  EXPECT_FALSE(focus_manager->GetFocusedView());
+  EXPECT_EQ(reload_button, focus_manager->GetStoredFocusView());
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(web_view()->GetVisible());
+}
+
 #if !BUILDFLAG(IS_MAC)
 // Clicking the page to reactivate the window focuses the page and leaves the
 // omnibox unfocused, without showing the content in between.
@@ -904,6 +1281,432 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
   EXPECT_EQ(0, starts.count());
 }
 
+#if BUILDFLAG(IS_LINUX)
+// A reactivation that comes before the tasks posted for the deactivation run,
+// as `wl_keyboard::enter` does right after a short Wayland compositor grab such
+// as GNOME Shell's input source switcher, keeps the omnibox focused rather than
+// restoring focus to the hidden (or, with a draft, blurred) content.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ImmediateReactivationKeepsFocus) {
+  NavigateTo("/title1.html");
+  for (const bool with_draft : {false, true}) {
+    SCOPED_TRACE(with_draft ? "with draft" : "without draft");
+    FocusAndWaitForPopup();
+    if (with_draft) {
+      TypeAndWaitForDropdown("draft");
+    }
+    ASSERT_TRUE(ActivateBrowserWindow());
+    ASSERT_EQ(web_view(), browser_view()->GetFocusManager()->GetFocusedView());
+
+    GetBrowserWindowTreeHost()->OnActivationChanged(false);
+    GetBrowserWindowTreeHost()->OnActivationChanged(true);
+    RunPostedActivationTasks();
+
+    EXPECT_TRUE(web_view()->GetVisible());
+    EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+    EXPECT_TRUE(WaitForOmniboxRefocused());
+    if (with_draft) {
+      EXPECT_EQ(u"draft", edit_model()->user_text());
+      EXPECT_TRUE(WaitForInputValue("draft"));
+    }
+  }
+}
+
+// A transient Wayland compositor grab (such as GNOME Shell's input source
+// switcher on Super+Space / Ctrl+Space) revokes keyboard focus while keeping
+// the browser window painting as active (`xdg_toplevel::activated`). The
+// omnibox must stay focused and visible across the grab, both with and without
+// a draft, and restore DOM input focus on reactivation.
+IN_PROC_BROWSER_TEST_F(
+    OmniboxPopupLocationBarHostTest,
+    KeepsFocusAcrossTransientGrabWhileBrowserPaintsAsActive) {
+  NavigateTo("/title1.html");
+  for (const bool with_draft : {false, true}) {
+    SCOPED_TRACE(with_draft ? "with draft" : "without draft");
+    FocusAndWaitForPopup();
+    if (with_draft) {
+      TypeAndWaitForDropdown("draft");
+    }
+    ASSERT_TRUE(ActivateBrowserWindow());
+
+    auto wayland_paint_as_active_lock =
+        browser_view()->GetWidget()->LockPaintAsActive();
+    ASSERT_TRUE(DeactivateBrowserWindow())
+        << "The browser window stayed active.";
+    RunPostedActivationTasks();
+
+    EXPECT_TRUE(edit_model()->has_focus());
+    EXPECT_TRUE(popup_view()->is_focused());
+    EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+    EXPECT_TRUE(web_view()->GetVisible());
+    EXPECT_EQ(web_view(),
+              browser_view()->GetFocusManager()->GetStoredFocusView());
+
+    AutocompleteStartCounter starts(controller()->autocomplete_controller());
+    other_widget_.reset();
+    ASSERT_TRUE(ActivateBrowserWindow());
+    ASSERT_TRUE(WaitForOmniboxRefocused());
+    EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+    if (with_draft) {
+      EXPECT_EQ(u"draft", edit_model()->user_text());
+      EXPECT_TRUE(WaitForInputValue("draft"));
+    }
+    EXPECT_EQ(0, starts.count());
+
+    wayland_paint_as_active_lock.reset();
+    if (!with_draft) {
+      BlurToWebContents();
+      ASSERT_TRUE(WaitForPopupClosed());
+    }
+  }
+}
+
+// If the browser window later stops painting as active (e.g. Alt+Tab completes
+// to another window), the deferred blur must run, hide the popup without a
+// draft, and store `LocationBarView` so reactivation refocuses the omnibox.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       BlursWhenBrowserStopsPaintingAsActive) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+
+  auto wayland_paint_as_active_lock =
+      browser_view()->GetWidget()->LockPaintAsActive();
+  ASSERT_TRUE(DeactivateBrowserWindow()) << "The browser window stayed active.";
+  RunPostedActivationTasks();
+  ASSERT_TRUE(edit_model()->has_focus());
+  ASSERT_TRUE(web_view()->GetVisible());
+
+  wayland_paint_as_active_lock.reset();
+  ASSERT_TRUE(base::test::RunUntil([&] { return !edit_model()->has_focus(); }));
+  EXPECT_FALSE(popup_view()->is_focused());
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(location_bar(),
+            browser_view()->GetFocusManager()->GetStoredFocusView());
+
+  other_widget_.reset();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+}
+
+// An owned widget (such as a bubble) taking activation also keeps the browser
+// window painting as active, and must still blur and close the popup.
+IN_PROC_BROWSER_TEST_F(
+    OmniboxPopupLocationBarHostTest,
+    BlursWhenOwnedWidgetActivatesWhileBrowserPaintsAsActive) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+
+  auto wayland_paint_as_active_lock =
+      browser_view()->GetWidget()->LockPaintAsActive();
+  auto bubble_delegate = std::make_unique<views::BubbleDialogDelegate>(
+      browser_view()->GetActiveContentsWebView(),
+      views::BubbleBorder::TOP_CENTER);
+  auto bubble_widget = views::BubbleDialogDelegate::CreateScopedBubble(
+      std::move(bubble_delegate));
+  bubble_widget->Show();
+  ASSERT_TRUE(base::test::RunUntil([&] { return bubble_widget->IsActive(); }));
+  RunPostedActivationTasks();
+
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(popup_view()->is_focused());
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(location_bar(),
+            browser_view()->GetFocusManager()->GetStoredFocusView());
+
+  bubble_widget->CloseNow();
+  wayland_paint_as_active_lock.reset();
+}
+
+// A widget owned by the browser window, such as a bubble, taking activation
+// after the blur was deferred also blurs the omnibox.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       BlursWhenOwnedWidgetActivatesAfterDeferral) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+
+  auto wayland_paint_as_active_lock =
+      browser_view()->GetWidget()->LockPaintAsActive();
+  GetBrowserWindowTreeHost()->OnActivationChanged(false);
+  RunPostedActivationTasks();
+  ASSERT_TRUE(edit_model()->has_focus());
+  ASSERT_TRUE(web_view()->GetVisible());
+
+  auto bubble_delegate = std::make_unique<views::BubbleDialogDelegate>(
+      browser_view()->GetActiveContentsWebView(),
+      views::BubbleBorder::TOP_CENTER);
+  auto bubble_widget = views::BubbleDialogDelegate::CreateScopedBubble(
+      std::move(bubble_delegate));
+  bubble_widget->Show();
+  ASSERT_TRUE(base::test::RunUntil([&] { return !edit_model()->has_focus(); }));
+  EXPECT_FALSE(popup_view()->is_focused());
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(web_view()->GetVisible());
+
+  bubble_widget->CloseNow();
+  wayland_paint_as_active_lock.reset();
+}
+#endif  // BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(IS_MAC)
+// In macOS fullscreen, `LocationBarView` lives in a non-activatable overlay
+// widget, so `OnViewBlurred()` must check the top-level browser widget's
+// activation; blurring in an active fullscreen window reverts unedited text
+// and does not store `LocationBarView` for reactivation.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       FullscreenActiveBlurRevertsUneditedText) {
+  NavigateTo("/title1.html");
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+
+  FocusAndWaitForPopup();
+  TypeAndWaitForDropdown("other");
+  TypeAndWaitForDropdown(
+      base::UTF16ToUTF8(edit_model()->GetPermanentDisplayText()));
+  ASSERT_TRUE(edit_model()->user_input_in_progress());
+  ASSERT_TRUE(edit_model()->HasDraft());
+
+  BlurToWebContents();
+  RunPostedActivationTasks();
+
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(edit_model()->user_input_in_progress());
+  EXPECT_FALSE(edit_model()->HasDraft());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  EXPECT_EQ(browser_view()->GetActiveContentsWebView(),
+            focus_manager->GetFocusedView());
+  EXPECT_EQ(browser_view()->GetActiveContentsWebView(),
+            focus_manager->GetStoredFocusView());
+  ASSERT_TRUE(active_tab()->GetRenderWidgetHostView());
+  EXPECT_TRUE(active_tab()->GetRenderWidgetHostView()->HasFocus());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+
+// Switching between tabs whose omnibox is focused in an active macOS
+// fullscreen window must not post `StoreLocationBarForReactivation()`, which
+// would otherwise clear native focus and bounce Views focus through
+// `LocationBarView` on the next message-loop turn.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       FullscreenTabSwitchDoesNotBounceFocus) {
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
+      browser(), embedded_test_server()->GetURL("/title2.html"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  ASSERT_EQ(2, browser()->tab_strip_model()->count());
+
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+
+  ASSERT_EQ(1, browser()->tab_strip_model()->active_index());
+  ASSERT_TRUE(FocusAndWaitForPopup());
+  browser()->GetTabStripModel()->ActivateTabAt(0);
+  ASSERT_TRUE(FocusAndWaitForPopup());
+  RunPostedActivationTasks();
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  browser()->GetTabStripModel()->ActivateTabAt(1);
+  ASSERT_EQ(web_view(), focus_manager->GetFocusedView());
+  ASSERT_EQ(web_view(), focus_manager->GetStoredFocusView());
+
+  FocusChangeRecorder recorder(*focus_manager);
+  RunPostedActivationTasks();
+
+  EXPECT_THAT(recorder.changes(), testing::IsEmpty());
+  EXPECT_EQ(web_view(), focus_manager->GetFocusedView());
+  EXPECT_EQ(web_view(), focus_manager->GetStoredFocusView());
+  EXPECT_TRUE(edit_model()->has_focus());
+  ASSERT_TRUE(popup_contents());
+  ASSERT_TRUE(popup_contents()->GetRenderWidgetHostView());
+  EXPECT_TRUE(popup_contents()->GetRenderWidgetHostView()->HasFocus());
+  EXPECT_TRUE(WaitForOmniboxRefocused());
+
+  BlurToWebContents();
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(edit_model()->has_focus());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+
+// Genuine-deactivation control for macOS fullscreen: when the top-level
+// browser window really loses activation, both the overlay widget and the
+// browser window are inactive, so blurring keeps unedited text, stores
+// `LocationBarView` for reactivation, and refocuses the omnibox once the
+// browser window becomes active again.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       FullscreenDeactivationBlursAndReactivationRefocuses) {
+  NavigateTo("/title1.html");
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+
+  FocusAndWaitForPopup();
+  const std::u16string permanent_text = edit_model()->GetPermanentDisplayText();
+  TypeAndWaitForDropdown("other");
+  TypeAndWaitForDropdown(base::UTF16ToUTF8(permanent_text));
+  ASSERT_TRUE(edit_model()->user_input_in_progress());
+
+  BrowserWindowInterface* second_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(second_browser);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return !browser_view()->GetWidget()->IsActive(); }));
+  ASSERT_TRUE(base::test::RunUntil([&] { return !edit_model()->has_focus(); }));
+  RunPostedActivationTasks();
+
+  EXPECT_FALSE(popup_view()->is_focused());
+  EXPECT_TRUE(edit_model()->user_input_in_progress());
+  EXPECT_EQ(permanent_text, edit_model()->user_text());
+  EXPECT_TRUE(web_view()->GetVisible());
+  EXPECT_TRUE(WaitForJs(kDropdownClosed));
+  EXPECT_EQ(location_bar(),
+            browser_view()->GetFocusManager()->GetStoredFocusView());
+
+  AutocompleteStartCounter starts(controller()->autocomplete_controller());
+  CloseBrowserSynchronously(second_browser);
+  ASSERT_TRUE(ActivateBrowserWindow());
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+  EXPECT_EQ(permanent_text, edit_model()->user_text());
+  EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+  EXPECT_TRUE(WaitForInputValue(base::UTF16ToUTF8(permanent_text)));
+  EXPECT_EQ(0, starts.count());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+
+// Right-clicking an unfocused omnibox in macOS fullscreen hands the deferred
+// context menu request to the Full WebUI host, which must check top-level
+// activation rather than the non-activatable overlay widget.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       FullscreenRightClickContextMenu) {
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return location_bar()->IsFullWebUiOmniboxReady(); }));
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+  ASSERT_NO_FATAL_FAILURE(BlurToWebContents());
+  ASSERT_FALSE(edit_model()->has_focus());
+
+  omnibox_test_mac::ScopedNativeMenuObserver menu_observer;
+  omnibox_view()->ShowContextMenu(
+      omnibox_view()->GetBoundsInScreen().CenterPoint(),
+      ui::mojom::MenuSourceType::kMouse);
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return menu_observer.menu_show_count() > 0; }));
+  EXPECT_GT(menu_observer.last_item_count(), 0);
+  EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+  EXPECT_TRUE(edit_model()->has_focus());
+  ASSERT_TRUE(web_view());
+  EXPECT_TRUE(web_view()->popup_presented_for_testing());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+
+// Detaching AppKit's `NSToolbarFullScreenWindow` clears responder sharing,
+// so typing reaches the hosted omnibox while Edit shortcuts (Cmd+A/C/X/Z/V)
+// silently fail. Reordering `ZOrderLevel::kNormal` direct children of
+// `BrowserWidget` while active in macOS fullscreen must keep it attached and
+// preserve Edit shortcuts.
+IN_PROC_BROWSER_TEST_F(
+    OmniboxPopupLocationBarHostTest,
+    FullscreenChildWindowOrderingPreservesOmniboxEditShortcuts) {
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return location_bar()->IsFullWebUiOmniboxReady();
+  })) << "waiting for Full WebUI omnibox to become ready";
+
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+  ASSERT_TRUE(TriggerNormalChildWindowOrdering());
+
+  ASSERT_TRUE(FocusAndWaitForPopup())
+      << "focusing omnibox and waiting for Full WebUI popup";
+  ASSERT_TRUE(VerifyOmniboxTypingAndEditShortcutsWork());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+
+// Detaching AppKit's `NSToolbarFullScreenWindow` while the browser window is
+// inactive clears responder sharing and leaves the toolbar window non-key
+// after reactivation, so typing and Edit shortcuts in the Full WebUI omnibox
+// fail both after reactivation and in a new tab. Reordering
+// `ZOrderLevel::kNormal` direct children while inactive must keep it attached.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       FullscreenChildWindowOrderingPreservesOmniboxTyping) {
+  browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kShowFullscreenToolbar,
+                                                  true);
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return location_bar()->IsFullWebUiOmniboxReady();
+  })) << "waiting for Full WebUI omnibox to become ready";
+  ASSERT_NO_FATAL_FAILURE(EnterImmersiveFullscreen());
+
+  ASSERT_TRUE(FocusAndWaitForPopup())
+      << "focusing omnibox and waiting for Full WebUI popup";
+  TypeAndWaitForDropdown("z");
+
+  // Keep the deactivation widget in the existing fullscreen Space so
+  // WindowServer never switches Spaces off `browser_window_` before
+  // `TriggerNormalChildWindowOrdering()`.
+  other_widget_ = std::make_unique<views::Widget>();
+  views::Widget::InitParams deactivate_params(
+      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+      views::Widget::InitParams::TYPE_WINDOW);
+  deactivate_params.bounds = gfx::Rect(0, 0, 200, 200);
+  other_widget_->Init(std::move(deactivate_params));
+  other_widget_->SetCanAppearInExistingFullscreenSpaces(true);
+  other_widget_->Show();
+  other_widget_->Activate();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !browser_view()->GetWidget()->IsActive();
+  })) << "deactivating browser window";
+  RunPostedActivationTasks();
+  ASSERT_TRUE(TriggerNormalChildWindowOrdering());
+
+  other_widget_.reset();
+  ASSERT_TRUE(ActivateBrowserWindow()) << "reactivating browser window";
+  RunPostedActivationTasks();
+  ASSERT_TRUE(WaitForOmniboxRefocused())
+      << "waiting for omnibox refocus after reactivation";
+
+  ASSERT_TRUE(ui_test_utils::SendKeyPressSync(
+      browser(), ui::VKEY_A, /*control=*/false, /*shift=*/false,
+      /*alt=*/false, /*command=*/false))
+      << "sending 'a' to omnibox after reactivation";
+  EXPECT_TRUE(WaitForInputValue("za"));
+  EXPECT_TRUE(base::test::RunUntil([&] {
+    return edit_model()->user_text() == u"za";
+  })) << "waiting for user_text \"za\" (got "
+      << edit_model()->user_text() << ")";
+
+  chrome::ExecuteCommand(browser(), IDC_NEW_TAB);
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return browser()->GetTabStripModel()->count() == 2 && popup_contents();
+  })) << "waiting for second tab and Full WebUI popup";
+  RunPostedActivationTasks();
+  ASSERT_TRUE(WaitForOmniboxRefocused())
+      << "waiting for omnibox refocus in new tab";
+
+  ASSERT_TRUE(ui_test_utils::SendKeyPressSync(
+      browser(), ui::VKEY_B, /*control=*/false, /*shift=*/false,
+      /*alt=*/false, /*command=*/false))
+      << "sending 'b' to omnibox in new tab";
+  EXPECT_TRUE(WaitForInputValue("b"));
+  EXPECT_TRUE(base::test::RunUntil([&] {
+    return edit_model()->user_text() == u"b";
+  })) << "waiting for user_text \"b\" (got "
+      << edit_model()->user_text() << ")";
+  ASSERT_TRUE(VerifyOmniboxTypingAndEditShortcutsWork());
+
+  ASSERT_NO_FATAL_FAILURE(ExitImmersiveFullscreen());
+}
+#endif  // BUILDFLAG(IS_MAC)
+
 // With kOmniboxFullWebUIShadow, `ShouldDrawFullPopupShadowInWebUI()` stays
 // false while every Full popup is hosted in the location bar, so
 // `webui-shadow-enabled_` is omitted and `omnibox_popup_document_style.css`
@@ -929,4 +1732,229 @@ IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostShadowTest,
     const app = document.querySelector('omnibox-full-app');
     return !sb.hasAttribute('webui-shadow-enabled_') &&
            !app.hasAttribute('webui-shadow-enabled_');)"));
+}
+
+// Moving Views focus programmatically from the hosted omnibox to another view
+// keeps focus on that view instead of letting hiding `content_` bounce native
+// focus to the tab contents.
+IN_PROC_BROWSER_TEST_F(
+    OmniboxPopupLocationBarHostTest,
+    SetFocusedViewAwayFromHostedOmniboxPreservesTargetFocus) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+
+  ToolbarView* toolbar = browser_view()->toolbar();
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_EQ(web_view(), focus_manager->GetFocusedView());
+
+  focus_manager->SetFocusedView(toolbar->reload_button());
+  EXPECT_EQ(toolbar->reload_button(), focus_manager->GetFocusedView())
+      << "actual focused view: "
+      << (focus_manager->GetFocusedView()
+              ? focus_manager->GetFocusedView()->GetClassName()
+              : "null");
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+}
+
+// Focusing the active tab's WebContents directly while the hosted omnibox is
+// focused must not have its Cocoa first responder cleared by
+// `ClearFocusFromContent()`.
+IN_PROC_BROWSER_TEST_F(
+    OmniboxPopupLocationBarHostTest,
+    NativeWebContentsFocusFromHostedOmniboxKeepsNativeFocus) {
+  NavigateTo("/title1.html");
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+
+  views::FocusManager* focus_manager = browser_view()->GetFocusManager();
+  ASSERT_EQ(web_view(), focus_manager->GetFocusedView());
+
+  active_tab()->Focus();
+  views::View* contents_view = browser_view()->GetActiveContentsWebView();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return focus_manager->GetFocusedView() == contents_view &&
+           active_tab()->GetRenderWidgetHostView() &&
+           active_tab()->GetRenderWidgetHostView()->HasFocus();
+  }));
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+}
+
+// Regression tests for b/587000811: dragging the active tab while the hosted
+// WebUI omnibox is focused must blur/hide during the drag, refocus with the
+// saved text and partial selection without a zero-prefix query when dropped
+// back (matching Views), and dismiss cleanly on page blur.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ActiveTabDragRestoresFocusAndSelectionOnDrop) {
+  auto animation_mode_reset = gfx::AnimationTestApi::SetRichAnimationRenderMode(
+      gfx::Animation::RichAnimationRenderMode::FORCE_DISABLED);
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(AddTabAtIndex(0, embedded_test_server()->GetURL("/title2.html"),
+                            ui::PAGE_TRANSITION_TYPED));
+  TabStripModel* tab_strip_model = browser()->GetTabStripModel();
+  ASSERT_EQ(2, tab_strip_model->count());
+  tab_strip_model->ActivateTabAt(1);
+  ASSERT_TRUE(ActivateBrowserWindow());
+  views::test::RunScheduledLayout(browser_view());
+
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  ASSERT_EQ(web_view(), browser_view()->GetFocusManager()->GetFocusedView());
+  ASSERT_TRUE(edit_model()->has_focus());
+  ASSERT_TRUE(web_view()->GetVisible());
+  ASSERT_TRUE(popup_contents()->GetRenderWidgetHostView()->HasFocus());
+  // The renderer learns of page focus asynchronously, so wait for it.
+  ASSERT_TRUE(WaitForJs(kInputFocused));
+
+  const std::string expected_text =
+      base::UTF16ToUTF8(omnibox_view()->GetText());
+  ASSERT_GE(expected_text.size(), 7u);
+  ASSERT_EQ(true, Eval(R"(
+    input.setSelectionRange(2, 7);
+    input.dispatchEvent(new Event('selectionchange', {bubbles: true}));
+    return true;)"));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    auto* handler = popup_view()->popup_handler_for_testing();
+    return handler && handler->latest_selection() == gfx::Range(2, 7);
+  }));
+
+  AutocompleteStartCounter starts(controller()->autocomplete_controller());
+  gfx::Point return_point;
+  gfx::NativeWindow drag_window;
+  ASSERT_TRUE(StartActiveTabDragLeft(/*active_index=*/1, /*other_index=*/0,
+                                     &return_point, &drag_window));
+
+  // Mid-drag: like Views (`TabDragController::SaveFocus()`), the omnibox is
+  // blurred and its popup hidden and detached.
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+  EXPECT_TRUE(
+      base::test::RunUntil([&] { return !web_view()->web_contents(); }));
+
+  ASSERT_TRUE(FinishActiveTabDrag(return_point, drag_window));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return popup_state() == OmniboxPopupState::kFull &&
+           web_view()->GetVisible();
+  }));
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+
+  // Matching `OmniboxViewViews`, dropping the tab back restores omnibox focus,
+  // URL text, and partial selection without running a zero-prefix query.
+  EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+  EXPECT_TRUE(web_view()->GetVisible());
+  EXPECT_TRUE(edit_model()->has_focus());
+  EXPECT_EQ(web_view(), browser_view()->GetFocusManager()->GetFocusedView());
+  ASSERT_TRUE(popup_contents());
+  ASSERT_TRUE(popup_contents()->GetRenderWidgetHostView());
+  EXPECT_TRUE(popup_contents()->GetRenderWidgetHostView()->HasFocus());
+  EXPECT_TRUE(WaitForInputValue(expected_text));
+  EXPECT_TRUE(
+      WaitForJs("input.selectionStart === 2 && input.selectionEnd === 7"));
+  EXPECT_EQ(true, Eval(std::string("return ") + kDropdownClosed + ";"));
+  EXPECT_EQ(0, starts.count());
+}
+
+// After dropping the active tab back, clicking page content blurs and hides the
+// hosted omnibox, and click-reopening it allows a subsequent page click to
+// close it instead of leaving it stuck visible.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ActiveTabDragReopenAndBlurClosesPopup) {
+  auto animation_mode_reset = gfx::AnimationTestApi::SetRichAnimationRenderMode(
+      gfx::Animation::RichAnimationRenderMode::FORCE_DISABLED);
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(AddTabAtIndex(0, embedded_test_server()->GetURL("/title2.html"),
+                            ui::PAGE_TRANSITION_TYPED));
+  TabStripModel* tab_strip_model = browser()->GetTabStripModel();
+  ASSERT_EQ(2, tab_strip_model->count());
+  tab_strip_model->ActivateTabAt(1);
+  ASSERT_TRUE(ActivateBrowserWindow());
+  views::test::RunScheduledLayout(browser_view());
+
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  ASSERT_EQ(web_view(), browser_view()->GetFocusManager()->GetFocusedView());
+
+  gfx::Point return_point;
+  gfx::NativeWindow drag_window;
+  ASSERT_TRUE(StartActiveTabDragLeft(/*active_index=*/1, /*other_index=*/0,
+                                     &return_point, &drag_window));
+  ASSERT_TRUE(FinishActiveTabDrag(return_point, drag_window));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return popup_state() == OmniboxPopupState::kFull &&
+           web_view()->GetVisible();
+  }));
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+
+  // Clicking into page content blurs and hides the hosted omnibox.
+  ASSERT_TRUE(ClickView(browser_view()->GetActiveContentsWebView()));
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_TRUE(active_tab()->GetRenderWidgetHostView()->HasFocus());
+
+  // Wait for `LocationBarView`'s state-transition debounce to clear before
+  // clicking the omnibox to reopen it in `kFull` with focus, then click page
+  // content again to confirm it closes instead of leaving it stuck.
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return !location_bar()->in_popup_state_transition(); }));
+  ASSERT_TRUE(ClickView(omnibox_view()));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return popup_state() == OmniboxPopupState::kFull &&
+           web_view()->GetVisible();
+  }));
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+
+  ASSERT_TRUE(ClickView(browser_view()->GetActiveContentsWebView()));
+  ASSERT_TRUE(WaitForPopupClosed());
+  EXPECT_FALSE(web_view()->GetVisible());
+  EXPECT_EQ(OmniboxPopupState::kNone, popup_state());
+  EXPECT_FALSE(edit_model()->has_focus());
+  EXPECT_TRUE(active_tab()->GetRenderWidgetHostView()->HasFocus());
+}
+
+// Same active-tab drag flow on the New Tab Page, where the AI Mode button is
+// eligible when focused: the button remains visible after post-drag restore.
+IN_PROC_BROWSER_TEST_F(OmniboxPopupLocationBarHostTest,
+                       ActiveTabDragOnNewTabPreservesAimButton) {
+  auto animation_mode_reset = gfx::AnimationTestApi::SetRichAnimationRenderMode(
+      gfx::Animation::RichAnimationRenderMode::FORCE_DISABLED);
+  ASSERT_TRUE(EnableAimEligibility());
+  NavigateTo("/title1.html");
+  ASSERT_TRUE(AddTabAtIndex(1, GURL(chrome::kChromeUINewTabPageURL),
+                            ui::PAGE_TRANSITION_TYPED));
+  TabStripModel* tab_strip_model = browser()->GetTabStripModel();
+  ASSERT_EQ(2, tab_strip_model->count());
+  tab_strip_model->ActivateTabAt(1);
+  ASSERT_TRUE(content::WaitForLoadStop(active_tab()));
+  ASSERT_TRUE(ActivateBrowserWindow());
+  views::test::RunScheduledLayout(browser_view());
+
+  FocusAndWaitForPopup();
+  ASSERT_TRUE(ActivateBrowserWindow());
+  ASSERT_EQ(web_view(), browser_view()->GetFocusManager()->GetFocusedView());
+  ASSERT_TRUE(WaitForJs("sb.aimButtonVisible_ === true"));
+  ASSERT_TRUE(popup_contents()->GetRenderWidgetHostView()->HasFocus());
+
+  gfx::Point return_point;
+  gfx::NativeWindow drag_window;
+  ASSERT_TRUE(StartActiveTabDragLeft(/*active_index=*/1, /*other_index=*/0,
+                                     &return_point, &drag_window));
+  ASSERT_TRUE(FinishActiveTabDrag(return_point, drag_window));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return popup_state() == OmniboxPopupState::kFull &&
+           web_view()->GetVisible();
+  }));
+  ASSERT_TRUE(WaitForOmniboxRefocused());
+
+  EXPECT_EQ(OmniboxPopupState::kFull, popup_state());
+  EXPECT_TRUE(web_view()->GetVisible());
+  EXPECT_TRUE(edit_model()->has_focus());
+  EXPECT_TRUE(popup_contents()->GetRenderWidgetHostView()->HasFocus());
+  EXPECT_TRUE(WaitForJs("sb.aimButtonVisible_ === true"));
 }

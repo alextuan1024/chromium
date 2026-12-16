@@ -5,8 +5,17 @@
 #ifndef CHROME_BROWSER_UI_WEBUI_OMNIBOX_EVERYWHERE_OMNIBOX_EVERYWHERE_UI_H_
 #define CHROME_BROWSER_UI_WEBUI_OMNIBOX_EVERYWHERE_OMNIBOX_EVERYWHERE_UI_H_
 
-#include <memory>
+#include <stdint.h>
 
+#include <memory>
+#include <vector>
+
+#include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
+#include "base/functional/callback_forward.h"
+#include "base/unguessable_token.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/desktop_windows/desktop_window_service.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/desktop_windows/window_chips.h"
 #include "chrome/browser/ui/webui/cr_components/searchbox/contextual_searchbox_screenshare_controller.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/debug/omnibox_everywhere_debug.mojom.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/mojom/omnibox_everywhere.mojom.h"
@@ -36,6 +45,10 @@ class OmniboxEverywhereHandler;
 class OmniboxEverywherePageHandler;
 class OmniboxEverywhereUI;
 class Profile;
+
+namespace content {
+struct DesktopMediaID;
+}
 
 namespace contextual_search {
 class ContextualSearchSessionHandle;
@@ -100,6 +113,27 @@ class OmniboxEverywhereUI
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/omnibox/enums.xml:OmniboxEverywhereScreenshareOption)
 
+  // What happened when the user clicked a window chip. These values are
+  // persisted to logs. Entries should not be renumbered and numeric values
+  // should never be reused.
+  //
+  // LINT.IfChange(OmniboxEverywhereWindowChipResult)
+  enum class WindowChipResult {
+    kAttached = 0,
+    // The chip came from an older chip list.
+    kStaleChip = 1,
+    kWindowClosed = 2,
+    // Minimized, on another desktop, or otherwise hidden.
+    kWindowNotVisible = 3,
+    // Another capture was running.
+    kBusy = 4,
+    // Capture, attach (including attachment limits or active tool mode), or
+    // mid-capture teardown failed after the window re-check.
+    kCaptureFailed = 5,
+    kMaxValue = kCaptureFailed,
+  };
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/omnibox/enums.xml:OmniboxEverywhereWindowChipResult)
+
   ~OmniboxEverywhereUI() override;
 
   static constexpr std::string_view GetWebUIName() {
@@ -159,6 +193,7 @@ class OmniboxEverywhereUI
   // Shows the native Views context menu anchored below the WebUI entrypoint
   // button. `anchor_rect` is in WebUI viewport coordinates (CSS DIPs).
   void ShowContextActionMenu(const gfx::Rect& anchor_rect);
+  void OpenFileUploadDialog(bool is_image);
 
   // Shows the native overflow (three-dot) menu containing Omnibox Everywhere
   // settings, anchored below the WebUI overflow button. `anchor_rect` is in
@@ -217,6 +252,9 @@ class OmniboxEverywhereUI
   void ShowRegionSelectOverlay(const SkBitmap& screenshot,
                                const RegionCaptureSource& source,
                                RegionSelectedCallback callback) override;
+  void ShowRegionSelectOverlayForDisplays(
+      const RegionSelectDisplaysParams& params,
+      RegionSelectDisplaysCallback callback) override;
   void OnScreenshotMenuClosed();
   bool CancelChromeDefaultPicker();
 
@@ -225,6 +263,17 @@ class OmniboxEverywhereUI
   bool IsCommandIdChecked(int command_id) const override;
   bool IsCommandIdEnabled(int command_id) const override;
   bool IsCommandIdVisible(int command_id) const override;
+
+  void ExecuteScreenshotOption(
+      int command_id,
+      base::WeakPtr<ContextualSearchboxScreenshareController> controller);
+  void OnLensSearchClicked();
+
+  // Window chips.
+  void GetWindowChips(
+      omnibox_everywhere::WindowChips::GetChipsCallback callback);
+  void AddWindowChipContext(uint32_t chip_id,
+                            base::OnceCallback<void(bool attached)> callback);
 
   void OnFileChooserOpened();
   void OnFileChooserClosed();
@@ -256,15 +305,53 @@ class OmniboxEverywhereUI
   void ClearContextualSessionHandle();
   void FocusInput();
   void OnDemoted();
+  std::vector<omnibox_everywhere::mojom::OtherEligibleProfileInfoPtr>
+  BuildOtherEligibleProfilesForSwitch();
+  void PushOtherEligibleProfilesForSwitch();
+  // Switches to the profile identified by the opaque `profile_id` token from
+  // `other_profile_paths_`, or opens the profile picker if sign-in is
+  // required.
+  void SwitchToProfile(const base::UnguessableToken& profile_id);
+
+  OmniboxEverywhereFileSelector* file_selector_for_testing() const {
+    return file_selector_.get();
+  }
 
  private:
+  // Whether this WebUI's WebContents is the popup owned by the UI manager,
+  // rather than a tab or any other host. Production handlers are only bound
+  // there.
+  bool IsOwnedByUIManager() const;
+
   void OnComposeboxHandlerDisconnected();
   void ExecuteScreenshotCommand(
       int command_id,
       base::WeakPtr<ContextualSearchboxScreenshareController> controller);
+  // Runs `task` now, or once the user accepts the one-time screenshot
+  // disclosure.
+  void RunAfterScreenshotDisclosure(base::OnceClosure task);
+  // Opens the composebox in its pending upload state before a capture starts.
+  // Returns false, after resetting the page, if AI Mode is no longer
+  // available.
+  bool OpenPendingComposebox();
+  // Whether the page may list window chips and attach their windows.
+  bool CanUseWindowChips() const;
+  // Whether the controller is ready to capture and attach a window chip.
+  bool CanCaptureWindowChip() const;
+  // Checks `CanCaptureWindowChip()` and records `kBusy` if a screenshare is
+  // already in progress. Call only once per click stage.
+  bool CanStartWindowChipCaptureOrRecordBusy();
+  // Whether either handler has a screenshot in progress.
+  bool IsAnyScreenshareInProgress() const;
+  void CaptureWindowChip(omnibox_everywhere::WindowId window,
+                         base::OnceCallback<void(bool attached)> callback);
+  void StartWindowChipCapture(
+      const content::DesktopMediaID& window,
+      omnibox_everywhere::WindowChips::CaptureDoneCallback done);
   void OnScreenshotCaptureDone(
       const std::optional<base::UnguessableToken>& token);
   void OnContextUploadCanceled();
+  void EnsureFileSelector(content::WebContents* web_contents);
   void ResetScreenshotMenu();
   void SynthesizeMouseMoveEvent();
 
@@ -283,6 +370,9 @@ class OmniboxEverywhereUI
 
   std::vector<PendingUploadStatus> pending_upload_statuses_;
   std::vector<base::UnguessableToken> pending_screenshot_tokens_;
+  // Maps opaque per-session profile tokens sent to WebUI back to profile paths
+  // so WebUI never passes raw filesystem paths over Mojo.
+  base::flat_map<base::UnguessableToken, base::FilePath> other_profile_paths_;
 
   std::unique_ptr<ComposeboxEverywhereHandler> composebox_handler_;
   std::unique_ptr<OmniboxEverywhereHandler> omnibox_handler_;
@@ -305,6 +395,9 @@ class OmniboxEverywhereUI
       active_screenshot_controller_;
 
   std::unique_ptr<OmniboxEverywhereFileSelector> file_selector_;
+  // Null unless `kOmniboxEverywhereSmartChips` is enabled and the page handler
+  // is bound.
+  std::unique_ptr<omnibox_everywhere::WindowChips> window_chips_;
   std::unique_ptr<OmniboxContextMenu> context_menu_;
   mojo::Receiver<composebox::mojom::PageHandlerFactory>
       composebox_page_factory_receiver_{this};

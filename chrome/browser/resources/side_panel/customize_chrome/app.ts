@@ -7,6 +7,7 @@ import 'chrome://resources/cr_components/help_bubble/new_badge.js';
 import 'chrome://resources/cr_elements/cr_button/cr_button.js';
 import 'chrome://resources/cr_elements/cr_chip/cr_chip.js';
 import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import 'chrome://resources/cr_elements/cr_page_selector/cr_page_selector.js';
 import 'chrome://resources/cr_elements/icons.html.js';
 import './appearance.js';
@@ -14,7 +15,7 @@ import './cards.js';
 import './categories.js';
 import './customize_toolbar/toolbar.js';
 import './footer.js';
-import './tools.js';
+import './presets.js';
 import './shortcuts.js';
 import './themes.js';
 import './wallpaper_search/wallpaper_search.js';
@@ -78,46 +79,47 @@ export class AppElement extends AppElementBase {
   static override get properties() {
     return {
       page_: {type: String},
-      modulesEnabled_: {type: Boolean},
       selectedCollection_: {type: Object},
+      attachedTabStateReceived_: {type: Boolean},
       extensionPolicyEnabled_: {type: Boolean},
-      extensionsCardEnabled_: {type: Boolean},
-      ntpNextFeaturesEnabled_: {type: Boolean},
-      ntpNextDisablementEnabled_: {type: Boolean},
-      aimPolicyEnabled_: {type: Boolean},
-      footerEnabled_: {type: Boolean},
-      wallpaperSearchEnabled_: {type: Boolean},
       newTabPageType_: {type: Number},
       showEditTheme_: {type: Boolean},
       showFooter_: {type: Boolean},
       showFooterForManagedBrowser_: {type: Boolean},
-      toolbarCustomizationEnabled_: {type: Boolean},
+
+      sidePanelHeaderEnabled_: {
+        type: Boolean,
+        reflect: true,
+      },
     };
   }
 
   protected accessor page_: CustomizeChromePage = CustomizeChromePage.OVERVIEW;
-  protected accessor modulesEnabled_: boolean =
+  protected readonly modulesEnabled_: boolean =
       loadTimeData.getBoolean('modulesEnabled');
   protected accessor selectedCollection_: BackgroundCollection|null = null;
-  protected accessor extensionsCardEnabled_: boolean =
+  protected readonly extensionsCardEnabled_: boolean =
       loadTimeData.getBoolean('extensionsCardEnabled');
-  protected accessor ntpNextFeaturesEnabled_: boolean =
-      loadTimeData.getBoolean('ntpNextFeaturesEnabled');
-  protected accessor ntpNextDisablementEnabled_: boolean =
-      loadTimeData.getBoolean('ntpNextDisablementEnabled');
   private accessor extensionPolicyEnabled_: boolean = false;
-  protected accessor aimPolicyEnabled_: boolean =
-      loadTimeData.getBoolean('aimPolicyEnabled');
-  private accessor footerEnabled_: boolean =
+  private readonly footerEnabled_: boolean =
       loadTimeData.getBoolean('footerEnabled');
-  protected accessor wallpaperSearchEnabled_: boolean =
+  protected readonly wallpaperSearchEnabled_: boolean =
       loadTimeData.getBoolean('wallpaperSearchEnabled');
+  protected readonly widgetPlatformEnabled_: boolean =
+      loadTimeData.getBoolean('widgetPlatformEnabled');
+  // Wait for the real attached tab type before mounting #presets so non-1P
+  // tabs do not trigger WidgetPlatformPageHandler initialization.
+  protected accessor attachedTabStateReceived_: boolean = false;
   private accessor newTabPageType_: NewTabPageType =
       NewTabPageType.kFirstPartyWebUI;
   protected accessor showEditTheme_: boolean = true;
   protected accessor showFooter_: boolean = false;
   private accessor showFooterForManagedBrowser_: boolean = false;
-  protected accessor toolbarCustomizationEnabled_: boolean =
+  // Reactive only so that it is reflected to the host attribute that app.css
+  // keys on.
+  protected accessor sidePanelHeaderEnabled_: boolean =
+      loadTimeData.getBoolean('sidePanelHeaderEnabled');
+  protected readonly toolbarCustomizationEnabled_: boolean =
       loadTimeData.getBoolean('toolbarCustomizationEnabled');
 
   private listenerIds_: number[] = [];
@@ -178,15 +180,15 @@ export class AppElement extends AppElementBase {
 
     const changedPrivateProperties =
         changedProperties as Map<PropertyKey, unknown>;
-    if (changedPrivateProperties.has('footerEnabled_') ||
-        changedPrivateProperties.has('newTabPageType_') ||
+    if (changedPrivateProperties.has('newTabPageType_') ||
         changedPrivateProperties.has('showFooterForManagedBrowser_') ||
         changedPrivateProperties.has('extensionPolicyEnabled_')) {
       this.showFooter_ = this.computeShowFooter_();
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     ColorChangeUpdater.forDocument().start();
     this.registerHelpBubble(
         CHANGE_CHROME_THEME_BUTTON_ELEMENT_ID,
@@ -219,6 +221,7 @@ export class AppElement extends AppElementBase {
 
 
   private onAttachedTabStateUpdated_(newTabPageType: NewTabPageType) {
+    this.attachedTabStateReceived_ = true;
     if (this.newTabPageType_ === newTabPageType) {
       return;
     }
@@ -259,6 +262,58 @@ export class AppElement extends AppElementBase {
     return this.newTabPageType_ === NewTabPageType.kFirstPartyWebUI;
   }
 
+  protected onCloseClick_() {
+    this.apiProxy_.handler.closeSidePanel();
+  }
+
+  // Whether the side panel header shows the heading and the back button of
+  // the current page, which then hides its own. Only for the subpages that
+  // can be reached where there is a side panel header. Keep in sync with
+  // `getHeaderTitle_()` and the pages that get `hideHeading`.
+  protected headerShowsSubpage_(): boolean {
+    return this.page_ === CustomizeChromePage.CATEGORIES ||
+        this.page_ === CustomizeChromePage.THEMES;
+  }
+
+  protected getHeaderTitle_(): string {
+    switch (this.page_) {
+      case CustomizeChromePage.CATEGORIES:
+        return loadTimeData.getString('categoriesHeader');
+      case CustomizeChromePage.THEMES:
+        // Unlike the page's own heading, the header always shows a title.
+        return this.selectedCollection_?.label ||
+            loadTimeData.getString('categoriesHeader');
+      case CustomizeChromePage.OVERVIEW:
+      case CustomizeChromePage.TOOLBAR:
+      case CustomizeChromePage.WALLPAPER_SEARCH:
+        return loadTimeData.getString('title');
+      default:
+        assertNotReachedCase(this.page_);
+    }
+  }
+
+  // Focuses the back button of `pageSelector`, which is in the side panel
+  // header if there is one.
+  private focusOnBackButton_(pageSelector: '#categoriesPage'|'#themesPage') {
+    if (this.sidePanelHeaderEnabled_) {
+      const backButton =
+          this.shadowRoot.querySelector<HTMLElement>('#backButton');
+      assert(backButton);
+      backButton.focus();
+      // Focusing the page's own back button would scroll the page to its top,
+      // but the header is outside the scrolling container.
+      const container =
+          this.shadowRoot.querySelector<HTMLElement>('#container');
+      assert(container);
+      container.scrollTop = 0;
+      return;
+    }
+    const page = this.shadowRoot.querySelector<CategoriesElement|ThemesElement>(
+        pageSelector);
+    assert(page);
+    page.focusOnBackButton();
+  }
+
   protected async onBackClick_() {
     switch (this.page_) {
       case CustomizeChromePage.CATEGORIES:
@@ -271,8 +326,7 @@ export class AppElement extends AppElementBase {
       case CustomizeChromePage.WALLPAPER_SEARCH:
         this.page_ = CustomizeChromePage.CATEGORIES;
         await this.updateComplete;
-        this.shadowRoot.querySelector<CategoriesElement>(
-                           '#categoriesPage')!.focusOnBackButton();
+        this.focusOnBackButton_('#categoriesPage');
         break;
       case CustomizeChromePage.OVERVIEW:
         assertNotReached();
@@ -284,8 +338,7 @@ export class AppElement extends AppElementBase {
   protected async onEditThemeClick_() {
     this.page_ = CustomizeChromePage.CATEGORIES;
     await this.updateComplete;
-    this.shadowRoot.querySelector<CategoriesElement>(
-                       '#categoriesPage')!.focusOnBackButton();
+    this.focusOnBackButton_('#categoriesPage');
   }
 
   protected async onCollectionSelect_(
@@ -293,8 +346,7 @@ export class AppElement extends AppElementBase {
     this.selectedCollection_ = event.detail;
     this.page_ = CustomizeChromePage.THEMES;
     await this.updateComplete;
-    this.shadowRoot.querySelector<ThemesElement>(
-                       '#themesPage')!.focusOnBackButton();
+    this.focusOnBackButton_('#themesPage');
   }
 
   protected async onLocalImageUpload_() {

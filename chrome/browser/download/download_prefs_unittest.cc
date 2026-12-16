@@ -6,7 +6,9 @@
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/json/values_util.h"
+#include "base/scoped_environment_variable_override.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "chrome/browser/download/download_prompt_status.h"
@@ -15,13 +17,17 @@
 #include "components/download/public/common/download_features.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
-#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "content/public/test/browser_task_environment.h"
 #include "google_apis/gaia/gaia_id.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
+#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
@@ -48,10 +54,26 @@
 #include "chrome/browser/flags/android/chrome_feature_list.h"
 #endif
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 using safe_browsing::FileTypePolicies;
+#endif
 
 namespace {
 
+// Returns the directory that invalid download paths, e.g. relative paths, fall
+// back to for `profile`.
+base::FilePath GetFallbackDownloadDirectory(Profile* profile) {
+#if BUILDFLAG(IS_CHROMEOS)
+  // On ChromeOS, it is the MyFiles folder. For Profiles not associated with
+  // any user, such as TestingProfile in the tests below, it is under the
+  // Profile directory.
+  return file_manager::util::GetMyFilesFolderForProfile(profile);
+#else
+  return DownloadPrefs::GetDefaultDownloadDirectory();
+#endif
+}
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST(DownloadPrefsTest, Prerequisites) {
   // Most of the tests below are based on the assumption that .swf files are not
   // allowed to open automatically, and that .txt files are allowed. If this
@@ -61,6 +83,7 @@ TEST(DownloadPrefsTest, Prerequisites) {
   ASSERT_TRUE(FileTypePolicies::GetInstance()->IsAllowedToOpenAutomatically(
       base::FilePath(FILE_PATH_LITERAL("a.txt"))));
 }
+#endif
 
 // Verifies prefs are registered correctly.
 TEST(DownloadPrefsTest, RegisterPrefs) {
@@ -79,6 +102,7 @@ TEST(DownloadPrefsTest, RegisterPrefs) {
 #endif  // BUILDFLAG(IS_ANDROID)
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST(DownloadPrefsTest, NoAutoOpenByUserForDisallowedFileTypes) {
   const base::FilePath kDangerousFilePath(FILE_PATH_LITERAL("/b/very-bad.swf"));
   const GURL kURL("http://basic.com");
@@ -90,6 +114,7 @@ TEST(DownloadPrefsTest, NoAutoOpenByUserForDisallowedFileTypes) {
   EXPECT_FALSE(prefs.EnableAutoOpenByUserBasedOnExtension(kDangerousFilePath));
   EXPECT_FALSE(prefs.IsAutoOpenEnabled(kURL, kDangerousFilePath));
 }
+#endif
 
 TEST(DownloadPrefsTest, NoAutoOpenByUserForFilesWithNoExtension) {
   const base::FilePath kFileWithNoExtension(FILE_PATH_LITERAL("abcd"));
@@ -120,6 +145,7 @@ TEST(DownloadPrefsTest, AutoOpenForSafeFiles) {
   EXPECT_TRUE(prefs.IsAutoOpenEnabled(kURL, kAnotherSafeFilePath));
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST(DownloadPrefsTest, AutoOpenPrefSkipsDangerousFileTypesInPrefs) {
   const base::FilePath kDangerousFilePath(FILE_PATH_LITERAL("/b/very-bad.swf"));
   const base::FilePath kSafeFilePath(
@@ -135,6 +161,7 @@ TEST(DownloadPrefsTest, AutoOpenPrefSkipsDangerousFileTypesInPrefs) {
   EXPECT_FALSE(prefs.IsAutoOpenEnabled(kURL, kDangerousFilePath));
   EXPECT_TRUE(prefs.IsAutoOpenEnabled(kURL, kSafeFilePath));
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 TEST(DownloadPrefsTest, PrefsInitializationSkipsInvalidFileTypes) {
   const GURL kURL("http://basic.com");
@@ -147,19 +174,23 @@ TEST(DownloadPrefsTest, PrefsInitializationSkipsInvalidFileTypes) {
   prefs.DisableAutoOpenByUserBasedOnExtension(
       base::FilePath(FILE_PATH_LITERAL("x.baz")));
 
-  EXPECT_FALSE(prefs.IsAutoOpenEnabled(
-      kURL, base::FilePath(FILE_PATH_LITERAL("x.swf"))));
+  // Which file types may open automatically is decided by Safe Browsing's
+  // file type policies, so .swf is only skipped when those are available.
+  const bool swf_skipped = BUILDFLAG(SAFE_BROWSING_AVAILABLE);
+  EXPECT_NE(swf_skipped, prefs.IsAutoOpenEnabled(
+                             kURL, base::FilePath(FILE_PATH_LITERAL("x.swf"))));
   EXPECT_TRUE(prefs.IsAutoOpenEnabled(
       kURL, base::FilePath(FILE_PATH_LITERAL("x.txt"))));
   EXPECT_FALSE(prefs.IsAutoOpenEnabled(
       kURL, base::FilePath(FILE_PATH_LITERAL("x.foo"))));
 
-  // .swf is skipped because it's not an allowed auto-open file type.
+  // .swf may be skipped because it's not an allowed auto-open file type.
   // The empty entry and .foo are skipped because they are malformed.
   // "baz" is removed by the DisableAutoOpenByUserBasedOnExtension() call.
-  // The only entry that should be remaining is 'txt'.
+  // The only entry that should be remaining is 'txt', next to 'swf' if it
+  // wasn't skipped.
   EXPECT_STREQ(
-      "txt",
+      swf_skipped ? "txt" : "swf:txt",
       profile.GetPrefs()->GetString(prefs::kDownloadExtensionsToOpen).c_str());
 }
 
@@ -219,6 +250,7 @@ TEST(DownloadPrefsTest, IsAutoOpenByPolicy) {
   EXPECT_TRUE(prefs.IsAutoOpenByPolicy(kURL, kFilePathType2));
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST(DownloadPrefsTest, AutoOpenSetByPolicyDangerousType) {
   const base::FilePath kDangerousFilePath(
       FILE_PATH_LITERAL("/good/dangerout-type.swf"));
@@ -237,6 +269,7 @@ TEST(DownloadPrefsTest, AutoOpenSetByPolicyDangerousType) {
   EXPECT_TRUE(prefs.IsAutoOpenEnabled(kURL, kDangerousFilePath));
   EXPECT_TRUE(prefs.IsAutoOpenByPolicy(kURL, kDangerousFilePath));
 }
+#endif
 
 TEST(DownloadPrefsTest, AutoOpenSetByPolicyDynamicUpdates) {
   const base::FilePath kDangerousFilePath(
@@ -433,7 +466,7 @@ TEST(DownloadPrefsTest, RelativeDefaultPathCorrected) {
       base::ValueToFilePath(*(profile.GetTestingPrefService()->GetUserPref(
                                 prefs::kDownloadDefaultDirectory)))
           .value(),
-      download_prefs.GetDefaultDownloadDirectory());
+      download_prefs.GetDefaultDownloadDirectoryForProfile());
 }
 
 TEST(DownloadPrefsTest, ManagedRelativePathDoesNotChangeUserPref) {
@@ -464,7 +497,7 @@ TEST(DownloadPrefsTest, RecommendedRelativePathDoesNotChangeUserPref) {
   content::BrowserTaskEnvironment task_environment;
   TestingProfile profile;
 
-  base::FilePath save_dir = DownloadPrefs::GetDefaultDownloadDirectory().Append(
+  base::FilePath save_dir = GetFallbackDownloadDirectory(&profile).Append(
       base::FilePath::FromUTF8Unsafe("tmp"));
   profile.GetTestingPrefService()->SetRecommendedPref(
       prefs::kDownloadDefaultDirectory,
@@ -489,7 +522,7 @@ TEST(DownloadPrefsTest, RecommendedRelativePathDoesNotChangeUserPref) {
             save_dir);
 
   EXPECT_EQ(download_prefs.DownloadPath(),
-            DownloadPrefs::GetDefaultDownloadDirectory());
+            GetFallbackDownloadDirectory(&profile));
   EXPECT_EQ(download_prefs.SaveFilePath(), save_dir);
 }
 
@@ -507,7 +540,7 @@ TEST(DownloadPrefsTest, DefaultPathChangedToInvalidValue) {
 
   download_prefs.SetDownloadPath(base::FilePath::FromUTF8Unsafe(".."));
   EXPECT_EQ(download_prefs.DownloadPath(),
-            download_prefs.GetDefaultDownloadDirectory());
+            GetFallbackDownloadDirectory(&profile));
 }
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -522,6 +555,18 @@ void ExpectValidDownloadDir(Profile* profile,
 
 TEST(DownloadPrefsTest, DownloadDirSanitization) {
   content::BrowserTaskEnvironment task_environment;
+
+  // Away from a device the removable media mount point lives under /tmp, and
+  // SanitizeDownloadTargetPath() accepts anything under the temp directory,
+  // which would make the removable media root below look like a valid
+  // download directory. Point the temp directory somewhere else so the two
+  // cannot overlap. base::GetTempDir() reads TMPDIR and otherwise answers
+  // /tmp, so this has to go through the environment rather than DIR_TEMP;
+  // bots already set TMPDIR, which is why this only failed locally.
+  base::ScopedTempDir scoped_temp_dir;
+  ASSERT_TRUE(scoped_temp_dir.CreateUniqueTempDir());
+  base::ScopedEnvironmentVariableOverride temp_dir_override(
+      "TMPDIR", scoped_temp_dir.GetPath().value());
 
   TestingProfile profile(base::FilePath("/home/chronos/u-0123456789abcdef"));
   DownloadPrefs prefs(&profile);
@@ -546,11 +591,13 @@ TEST(DownloadPrefsTest, DownloadDirSanitization) {
                                 "/home/chronos");
   EXPECT_EQ(prefs.DownloadPath(), default_dir);
 
-  // Test with an invalid path containing parent references.
+  // Test with an invalid path containing parent references. It falls back to
+  // the MyFiles folder.
   base::FilePath parent_reference = default_dir.AppendASCII("..");
   profile.GetPrefs()->SetString(prefs::kDownloadDefaultDirectory,
                                 parent_reference.value());
-  EXPECT_EQ(prefs.DownloadPath(), default_dir);
+  EXPECT_EQ(prefs.DownloadPath(),
+            file_manager::util::GetMyFilesFolderForProfile(&profile));
 
   // Test a valid path for Android files.
   ExpectValidDownloadDir(&profile, &prefs,

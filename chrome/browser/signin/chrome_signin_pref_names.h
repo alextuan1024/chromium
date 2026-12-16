@@ -28,9 +28,8 @@ inline constexpr char
 inline constexpr char kHistoryPageHistorySyncPromoShownCountPerProfile[] =
     "signin.HistoryPageHistorySyncPromoShownCount";
 
-// Integer pref to store the number of times any autofill bubble signin promo
-// has been dismissed per profile while the user is signed out. This also
-// includes the bookmark bubble after `UnoPhase2FollowUp` is enabled.
+// Integer pref to store the number of times any autofill or bookmark bubble
+// signin promo has been dismissed per profile while the user is signed out.
 inline constexpr char kAutofillSignInPromoDismissCountPerProfile[] =
     "signin.AutofillSignInPromoDismissCount";
 
@@ -51,7 +50,10 @@ inline constexpr char
         "signin.SearchAIModeSignInPromoLastImpressionTimestamp";
 
 // Dictionary pref to store Desktop Smart Account Switching promo global
-// throttling state (ignore/dismissal cooldowns and caps).
+// throttling and impression state (shown count, ignore/dismissal/post-switch
+// cooldowns, and ignore cap).
+// TODO(crbug.com/597314951): Evaluate whether shown, ignore, and dismissal
+// counts should be stored per profile or per account pair.
 inline constexpr char kAccountSwitchingPromoState[] =
     "signin.account_switching_promo_state";
 

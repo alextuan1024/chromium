@@ -60,6 +60,7 @@
 #import "ios/chrome/browser/shared/ui/table_view/content_configuration/switch_content_view.h"
 #import "ios/chrome/browser/shared/ui/table_view/content_configuration/table_view_cell_content_view.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
+#import "ios/chrome/browser/shared/ui/util/vertical_bar_util.h"
 #import "ios/chrome/browser/tab_switcher/tab_strip/ui/swift_constants_for_objective_c.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/grid/grid_constants.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/inactive_tabs/inactive_tabs_constants.h"
@@ -73,6 +74,7 @@
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/confirmation_alert/constants.h"
 #import "ios/chrome/common/ui/promo_style/constants.h"
+#import "ios/chrome/common/ui/util/ui_util.h"
 #import "ios/chrome/grit/ios_branded_strings.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/chrome/test/app/tab_test_util.h"
@@ -84,6 +86,46 @@
 #import "ui/base/test/ios/ui_image_test_utils.h"
 
 namespace {
+
+// Returns a matcher for the sufficiently visible button with `identifier` in
+// the vertical sidebar. In the iPhone Duo folded layout, the sidebar hosts the
+// toolbar buttons (with the Next IA toolbar identifiers, in both IAs) instead
+// of the toolbars, the App Bar and the NTP header.
+id<GREYMatcher> VerticalSidebarButton(NSString* identifier) {
+  return grey_allOf(
+      grey_accessibilityID(identifier),
+      grey_ancestor(grey_accessibilityID(kVerticalSidebarIdentifier)),
+      grey_sufficientlyVisible(), nil);
+}
+
+// Returns a matcher for a navigation button that lives in the toolbar in
+// Regular x Regular size classes, in the vertical sidebar on Duo folded, and in
+// the App Bar otherwise.
+id<GREYMatcher> AppBarOrToolbarButtonMatcher(NSString* toolbar_id,
+                                             NSString* app_bar_id,
+                                             NSString* description_text) {
+  id<GREYMatcher> vertical_sidebar_button = VerticalSidebarButton(toolbar_id);
+  GREYMatchesBlock matches = ^BOOL(id element) {
+    UIView* view = base::apple::ObjCCast<UIView>(element);
+    if (!view || !view.window) {
+      return NO;
+    }
+    NSString* view_id = view.accessibilityIdentifier;
+    if (IsRegularXRegularSizeClass(view)) {
+      if (![view_id isEqualToString:toolbar_id]) {
+        return NO;
+      }
+    } else if (![view_id isEqualToString:app_bar_id]) {
+      return [vertical_sidebar_button matches:element];
+    }
+    return [grey_sufficientlyVisible() matches:element];
+  };
+  GREYDescribeToBlock describe = ^void(id<GREYDescription> description) {
+    [description appendText:description_text];
+  };
+  return [[GREYElementMatcherBlock alloc] initWithMatchesBlock:matches
+                                              descriptionBlock:describe];
+}
 
 // Identifier the for cell at given `index` in the tab grid.
 NSString* IdentifierForGridCellAtIndex(unsigned int index) {
@@ -557,8 +599,9 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
 
 + (id<GREYMatcher>)forwardButton {
   if (IsChromeNextIaEnabled()) {
-    return grey_allOf(grey_accessibilityID(kToolbarForwardButtonIdentifier),
-                      grey_sufficientlyVisible(), nil);
+    return AppBarOrToolbarButtonMatcher(kToolbarForwardButtonIdentifier,
+                                        kAppBarForwardButtonIdentifier,
+                                        @"forwardButton");
   }
   return [ChromeMatchersAppInterface
       buttonWithAccessibilityLabelID:(IDS_ACCNAME_FORWARD)];
@@ -566,8 +609,9 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
 
 + (id<GREYMatcher>)backButton {
   if (IsChromeNextIaEnabled()) {
-    return grey_allOf(grey_accessibilityID(kToolbarBackButtonIdentifier),
-                      grey_sufficientlyVisible(), nil);
+    return AppBarOrToolbarButtonMatcher(kToolbarBackButtonIdentifier,
+                                        kAppBarBackButtonIdentifier,
+                                        @"backButton");
   }
   return [ChromeMatchersAppInterface
       buttonWithAccessibilityLabelID:(IDS_ACCNAME_BACK)];
@@ -727,16 +771,21 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
                    grey_accessibilityID(kNTPToolsMenuButtonIdentifier), nil),
         grey_sufficientlyVisible(), nil);
   }
-  return grey_allOf(
-      grey_accessibilityID(kLegacyToolbarToolsMenuButtonIdentifier),
-      grey_sufficientlyVisible(), nil);
+  return grey_anyOf(
+      grey_allOf(grey_accessibilityID(kLegacyToolbarToolsMenuButtonIdentifier),
+                 grey_sufficientlyVisible(), nil),
+      VerticalSidebarButton(kToolbarToolsMenuButtonIdentifier), nil);
 }
 
 + (id<GREYMatcher>)toolsMenuNTPButton {
   CHECK(IsChromeNextIaEnabled());
-  return grey_allOf(grey_accessibilityID(kNTPToolsMenuButtonIdentifier),
-                    grey_accessibilityTrait(UIAccessibilityTraitButton),
-                    grey_sufficientlyVisible(), nil);
+  // In the iPhone Duo folded layout, the NTP header hides its tools menu button
+  // and the vertical sidebar has the only one.
+  return grey_anyOf(
+      grey_allOf(grey_accessibilityID(kNTPToolsMenuButtonIdentifier),
+                 grey_accessibilityTrait(UIAccessibilityTraitButton),
+                 grey_sufficientlyVisible(), nil),
+      VerticalSidebarButton(kToolbarToolsMenuButtonIdentifier), nil);
 }
 
 + (id<GREYMatcher>)openNewTabButton {
@@ -746,7 +795,9 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
                    grey_sufficientlyVisible(), nil);
     id<GREYMatcher> tabStripNewTabButton =
         grey_accessibilityID(@"TabStripNewTabButtonAccessibilityIdentifier");
-    return grey_anyOf(appBarNewTabButton, tabStripNewTabButton, nil);
+    return grey_anyOf(appBarNewTabButton, tabStripNewTabButton,
+                      VerticalSidebarButton(kToolbarOpenNewTabButtonIdentifier),
+                      nil);
   }
   return grey_allOf(
       [ChromeMatchersAppInterface
@@ -759,21 +810,6 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
       [ChromeMatchersAppInterface
           contextMenuItemWithAccessibilityLabelID:(IDS_IOS_TOOLS_MENU_SHARE)],
       grey_not([self tabShareButton]), grey_sufficientlyVisible(), nil);
-}
-
-+ (id<GREYMatcher>)contextMenuButtonContainingText:(NSString*)text {
-  GREYElementMatcherBlock* matcher = [GREYElementMatcherBlock
-      matcherWithMatchesBlock:^BOOL(UILabel* element) {
-        return [element.text containsString:text];
-      }
-      descriptionBlock:^void(id<GREYDescription> description) {
-        [description
-            appendText:[NSString
-                           stringWithFormat:@"Label contains text '%@'", text]];
-      }];
-
-  return grey_allOf(grey_kindOfClassName(@"UILabel"), matcher,
-                    grey_sufficientlyVisible(), nil);
 }
 
 + (id<GREYMatcher>)tabShareButton {
@@ -790,6 +826,8 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
 }
 
 + (id<GREYMatcher>)showTabsButton {
+  id<GREYMatcher> verticalSidebarTabGridButton =
+      VerticalSidebarButton(kToolbarTabGridButtonIdentifier);
   GREYMatchesBlock matches = ^BOOL(id element) {
     UIView* view = base::apple::ObjCCast<UIView>(element);
     if (!view) {
@@ -798,6 +836,9 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
     UIWindow* window = view.window;
     if (!window) {
       return NO;
+    }
+    if ([verticalSidebarTabGridButton matches:element]) {
+      return YES;
     }
     NSString* accessibilityIdentifier = kToolbarStackButtonIdentifier;
     if (IsChromeNextIaEnabled()) {
@@ -919,8 +960,8 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
 + (id<GREYMatcher>)bookmarksNavigationBarBackButton {
   if (@available(iOS 26, *)) {
     return grey_allOf(grey_accessibilityID(@"BackButton"),
-                      grey_kindOfClassName(@"UIAccessibilityBackButtonElement"),
-                      nil);
+                      grey_kindOfClassName(@"_UIButtonBarButton"),
+                      grey_sufficientlyVisible(), nil);
   } else {
     UINavigationBar* navBar = base::apple::ObjCCastStrict<UINavigationBar>(
         SubviewWithAccessibilityIdentifier(kBookmarkNavigationBarIdentifier,
@@ -1528,7 +1569,9 @@ UIWindow* WindowWithAccessibilityIdentifier(NSString* accessibility_id) {
                                traitCollection.horizontalSizeClass ==
                                    UIUserInterfaceSizeClassRegular;
 
-      if (isRegularXRegular) {
+      // The iPhone Duo folded layout has no App Bar: like in Regular x Regular,
+      // the tab grid shows its own "Done" button.
+      if (isRegularXRegular || IsDuoFoldedLayout(traitCollection)) {
         id<GREYMatcher> tabGridDoneMatcher = grey_allOf(
             grey_accessibilityID(kTabGridExitTabGridButtonIdentifier),
             grey_sufficientlyVisible(), nil);

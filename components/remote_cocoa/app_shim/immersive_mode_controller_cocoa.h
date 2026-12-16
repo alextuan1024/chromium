@@ -136,18 +136,15 @@ class REMOTE_COCOA_APP_SHIM_EXPORT ImmersiveModeControllerCocoa
   virtual bool IsTabbed();
   bool IsContentFullscreen();
 
+  // Reanchors the overlay window with its anchor view.
+  virtual void Reanchor();
+
   ImmersiveModeTitlebarViewController*
   immersive_mode_titlebar_view_controller_for_testing() {
     return immersive_mode_titlebar_view_controller_;
   }
 
  protected:
-  // Used by derived classes to manually set last_used_style_. Typically this is
-  // used while a RevealLock is active, allowing for a style change after the
-  // last RevealLock has been released.
-  void set_last_used_style(std::optional<mojom::ToolbarVisibilityStyle> style) {
-    last_used_style_ = style;
-  }
   std::optional<mojom::ToolbarVisibilityStyle> last_used_style() {
     return last_used_style_;
   }
@@ -158,9 +155,6 @@ class REMOTE_COCOA_APP_SHIM_EXPORT ImmersiveModeControllerCocoa
   // to handle drag events.
   // If the `anchor_view` is offscreen, the `window` will be moved offscreen.
   void LayoutWindowWithAnchorView(NSWindow* window, NSView* anchor_view);
-
-  // Reanchor the overlay window with its anchor view.
-  virtual void Reanchor();
 
  private:
   // Get offscreen y origin. Used for moving overlay windows offscreen.

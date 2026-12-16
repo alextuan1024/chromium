@@ -141,6 +141,19 @@ export namespace Session {
   } & Extensible;
 }
 export namespace Session {
+  export type CapabilityResponse = {
+    acceptInsecureCerts: boolean;
+    browserName: string;
+    browserVersion: string;
+    platformName: string;
+    setWindowRect: boolean;
+    userAgent: string;
+    proxy?: Session.ProxyConfiguration;
+    unhandledPromptBehavior?: Session.UserPromptHandler;
+    webSocketUrl?: string;
+  } & Extensible;
+}
+export namespace Session {
   export type ProxyConfiguration =
     | Session.AutodetectProxyConfiguration
     | Session.DirectProxyConfiguration
@@ -255,17 +268,7 @@ export namespace Session {
 export namespace Session {
   export type NewResult = {
     sessionId: string;
-    capabilities: {
-      acceptInsecureCerts: boolean;
-      browserName: string;
-      browserVersion: string;
-      platformName: string;
-      setWindowRect: boolean;
-      userAgent: string;
-      proxy?: Session.ProxyConfiguration;
-      unhandledPromptBehavior?: Session.UserPromptHandler;
-      webSocketUrl?: string;
-    } & Extensible;
+    capabilities: Session.CapabilityResponse;
   };
 }
 export namespace Session {
@@ -308,7 +311,8 @@ export type BrowserCommand =
   | Browser.GetUserContexts
   | Browser.RemoveUserContext
   | Browser.SetClientWindowState
-  | Browser.SetDownloadBehavior;
+  | Browser.SetDownloadBehavior
+  | Browser.SetFileDialogBehavior;
 export type BrowserResult =
   | Browser.CloseResult
   | Browser.CreateUserContextResult
@@ -316,7 +320,8 @@ export type BrowserResult =
   | Browser.GetUserContextsResult
   | Browser.RemoveUserContextResult
   | Browser.SetClientWindowStateResult
-  | Browser.SetDownloadBehaviorResult;
+  | Browser.SetDownloadBehaviorResult
+  | Browser.SetFileDialogBehaviorResult;
 export namespace Browser {
   export type ClientWindow = string;
 }
@@ -458,6 +463,36 @@ export namespace Browser {
 export namespace Browser {
   export type SetDownloadBehaviorResult = EmptyResult;
 }
+export namespace Browser {
+  export type SetFileDialogBehavior = {
+    method: 'browser.setFileDialogBehavior';
+    params: Browser.SetFileDialogBehaviorParameters;
+  };
+}
+export namespace Browser {
+  export type SetFileDialogBehaviorParameters = {
+    fileDialogBehavior: Browser.FileDialogBehavior | null;
+    userContexts?: [Browser.UserContext, ...Browser.UserContext[]];
+  };
+}
+export namespace Browser {
+  export type FileDialogBehavior =
+    Browser.FileDialogBehaviorAccept | Browser.FileDialogBehaviorDismiss;
+}
+export namespace Browser {
+  export type FileDialogBehaviorAccept = {
+    type: 'accept';
+    paths: [string, ...string[]];
+  };
+}
+export namespace Browser {
+  export type FileDialogBehaviorDismiss = {
+    type: 'dismiss';
+  };
+}
+export namespace Browser {
+  export type SetFileDialogBehaviorResult = EmptyResult;
+}
 export type BrowsingContextCommand =
   | BrowsingContext.Activate
   | BrowsingContext.CaptureScreenshot
@@ -512,7 +547,7 @@ export namespace BrowsingContext {
   export type InfoList = [...BrowsingContext.Info[]];
 }
 export namespace BrowsingContext {
-  export type Info = {
+  export type BaseInfo = {
     children: BrowsingContext.InfoList | null;
     clientWindow: Browser.ClientWindow;
     context: BrowsingContext.BrowsingContext;
@@ -520,7 +555,11 @@ export namespace BrowsingContext {
     url: string;
     userContext: Browser.UserContext;
     parent?: BrowsingContext.BrowsingContext | null;
+    title?: string;
   };
+}
+export namespace BrowsingContext {
+  export type Info = BrowsingContext.BaseInfo;
 }
 export namespace BrowsingContext {
   export type Locator =
@@ -1013,7 +1052,12 @@ export namespace BrowsingContext {
 export namespace BrowsingContext {
   export type ContextCreated = {
     method: 'browsingContext.contextCreated';
-    params: BrowsingContext.Info;
+    params: BrowsingContext.ContextCreatedParameters;
+  };
+}
+export namespace BrowsingContext {
+  export type ContextCreatedParameters = BrowsingContext.BaseInfo & {
+    hasPlannedNavigation: boolean;
   };
 }
 export namespace BrowsingContext {
@@ -2140,18 +2184,18 @@ export namespace Script {
   };
 }
 export namespace Script {
-  export type EvaluateResult =
-    Script.EvaluateResultSuccess | Script.EvaluateResultException;
+  export type EvaluationResult =
+    Script.EvaluationResultSuccess | Script.EvaluationResultException;
 }
 export namespace Script {
-  export type EvaluateResultSuccess = {
+  export type EvaluationResultSuccess = {
     type: 'success';
     result: Script.RemoteValue;
     realm: Script.Realm;
   };
 }
 export namespace Script {
-  export type EvaluateResultException = {
+  export type EvaluationResultException = {
     type: 'exception';
     exceptionDetails: Script.ExceptionDetails;
     realm: Script.Realm;
@@ -2693,7 +2737,7 @@ export namespace Script {
   };
 }
 export namespace Script {
-  export type CallFunctionResult = Script.EvaluateResult;
+  export type CallFunctionResult = Script.EvaluationResult;
 }
 export namespace Script {
   export type Evaluate = {
@@ -2713,6 +2757,9 @@ export namespace Script {
      */
     userActivation?: boolean;
   };
+}
+export namespace Script {
+  export type EvaluateResult = Script.EvaluationResult;
 }
 export namespace Script {
   export type GetRealms = {

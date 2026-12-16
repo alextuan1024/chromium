@@ -27,12 +27,14 @@
 #import "ios/chrome/browser/shared/public/commands/save_to_photos_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/search_image_with_lens_command.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/pasteboard_util.h"
 #import "ios/chrome/browser/url_loading/model/image_search_param_generator.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/web/public/ui/context_menu_params.h"
 #import "ui/base/l10n/l10n_util_mac.h"
@@ -106,11 +108,21 @@
 - (UIAction*)actionToOpenInNewWindowWithURL:(const GURL&)URL
                              activityOrigin:
                                  (WindowActivityOrigin)activityOrigin {
-  NSUserActivity* activity = ActivityToLoadURL(activityOrigin, URL);
-  return [self actionToOpenInNewWindowWithActivity:activity];
+  return [self actionToOpenInNewWindowWithURL:URL
+                               activityOrigin:activityOrigin
+                                   completion:nil];
 }
 
-- (UIAction*)actionToOpenInNewWindowWithActivity:(NSUserActivity*)activity {
+- (UIAction*)actionToOpenInNewWindowWithURL:(const GURL&)URL
+                             activityOrigin:(WindowActivityOrigin)activityOrigin
+                                 completion:(ProceduralBlock)completion {
+  NSUserActivity* activity = ActivityToLoadURL(activityOrigin, URL);
+  return [self actionToOpenInNewWindowWithActivity:activity
+                                        completion:completion];
+}
+
+- (UIAction*)actionToOpenInNewWindowWithActivity:(NSUserActivity*)activity
+                                      completion:(ProceduralBlock)completion {
   AttachMenuScenarioToActivity(activity, self.scenario);
   base::WeakPtr<Browser> weakBrowser = self.browser->AsWeakPtr();
   UIWindowSceneActivationAction* action = [UIWindowSceneActivationAction
@@ -122,8 +134,14 @@
         if (!browser || !browser->GetProfile()) {
           return nil;
         }
-        return CreateWindowSceneActivationConfiguration(
-            activity, browser->GetProfile(), browser->GetSceneState().scene);
+        UIWindowSceneActivationConfiguration* config =
+            CreateWindowSceneActivationConfiguration(
+                activity, browser->GetProfile(),
+                browser->GetSceneState().scene);
+        if (completion) {
+          completion();
+        }
+        return config;
       }];
   action.title =
       l10n_util::GetNSString(IDS_IOS_CONTENT_CONTEXT_OPENINNEWWINDOW);
@@ -306,15 +324,16 @@
 }
 
 - (UIAction*)actionToStartVoiceSearch {
-  id<BrowserCoordinatorCommands> handler = HandlerForProtocol(
-      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
+  id<VoiceSearchCommands> handler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), VoiceSearchCommands);
   return [self
       actionWithTitle:l10n_util::GetNSString(IDS_IOS_TOOLS_MENU_VOICE_SEARCH)
                 image:SymbolWithPointSize(SymbolMicrophone,
                                           kSymbolActionPointSize)
                  type:MenuActionType::StartVoiceSearch
                 block:^{
-                  [handler startVoiceSearch];
+                  [handler startVoiceSearchFromEntryPoint:
+                               VoiceSearchEntryPoint::kOther];
                 }];
 }
 

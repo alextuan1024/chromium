@@ -32,6 +32,7 @@
 #include "net/ssl/ssl_cert_request_info.h"
 #include "net/ssl/ssl_platform_key_android.h"
 #include "net/ssl/ssl_private_key.h"
+#include "services/device/public/mojom/screen_orientation_lock_types.mojom-shared.h"
 #include "third_party/jni_zero/default_conversions.h"
 #include "third_party/jni_zero/jni_zero.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -185,19 +186,10 @@ void AwContentsClientBridge::SelectClientCertificate(
   std::vector<std::string> key_types = net::SignatureAlgorithmsToJavaKeyTypes(
       cert_request_info->signature_algorithms);
 
-  // Build the |encoded_principals| JNI parameter, as a byte[][]
-  ScopedJavaLocalRef<jobjectArray> principals_ref =
-      base::android::ToJavaArrayOfByteArray(
-          env, cert_request_info->cert_authorities);
-  if (!principals_ref) {
-    LOG(ERROR) << "Could not create principals array (byte[][])";
-    return;
-  }
-
   int request_id =
       pending_client_cert_request_delegates_.Add(std::move(delegate));
   Java_AwContentsClientBridge_selectClientCertificate(
-      env, obj, request_id, key_types, principals_ref,
+      env, obj, request_id, key_types, cert_request_info->cert_authorities,
       cert_request_info->host_and_port.host(),
       cert_request_info->host_and_port.port());
 }
@@ -208,7 +200,7 @@ void AwContentsClientBridge::SelectClientCertificate(
 void AwContentsClientBridge::ProvideClientCertificateResponse(
     JNIEnv* env,
     int request_id,
-    const JavaRef<jobjectArray>& encoded_chain_ref,
+    const std::optional<std::vector<std::string>>& encoded_chain_strings,
     const JavaRef<jobject>& private_key_ref) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
 
@@ -217,21 +209,14 @@ void AwContentsClientBridge::ProvideClientCertificateResponse(
   pending_client_cert_request_delegates_.Remove(request_id);
   DCHECK(delegate);
 
-  if (!encoded_chain_ref || !private_key_ref) {
+  if (!encoded_chain_strings || !private_key_ref) {
     LOG(ERROR) << "No client certificate selected";
     delegate->ContinueWithCertificate(nullptr, nullptr);
     return;
   }
 
-  // Convert the encoded chain to a vector of strings.
-  std::vector<std::string> encoded_chain_strings;
-  if (encoded_chain_ref) {
-    base::android::JavaArrayOfByteArrayToStringVector(env, encoded_chain_ref,
-                                                      &encoded_chain_strings);
-  }
-
   std::vector<std::string_view> encoded_chain;
-  for (const auto& encoded_chain_string : encoded_chain_strings) {
+  for (const auto& encoded_chain_string : *encoded_chain_strings) {
     encoded_chain.push_back(encoded_chain_string);
   }
 
@@ -533,6 +518,38 @@ void AwContentsClientBridge::CancelPendingJsDialogs() {
       }
     }
   }
+}
+
+bool AwContentsClientBridge::IsScreenOrientationLockSupported() const {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  JNIEnv* env = AttachCurrentThread();
+  ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
+  if (!obj) {
+    return false;
+  }
+  return Java_AwContentsClientBridge_isScreenOrientationLockSupported(env, obj);
+}
+
+bool AwContentsClientBridge::LockScreenOrientation(
+    device::mojom::ScreenOrientationLockType requested_orientation) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  JNIEnv* env = AttachCurrentThread();
+  ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
+  if (!obj) {
+    return false;
+  }
+  return Java_AwContentsClientBridge_lockScreenOrientation(
+      env, obj, static_cast<int>(requested_orientation));
+}
+
+void AwContentsClientBridge::UnlockScreenOrientation() {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  JNIEnv* env = AttachCurrentThread();
+  ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
+  if (!obj) {
+    return;
+  }
+  Java_AwContentsClientBridge_unlockScreenOrientation(env, obj);
 }
 
 }  // namespace android_webview

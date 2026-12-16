@@ -39,6 +39,7 @@ import org.chromium.support_lib_glue.SupportLibWebViewChromiumFactory.ApiCall;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -478,6 +479,7 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
                 throw new IllegalStateException(
                         "Support lib method called on WebView that no longer exists.");
             }
+            Objects.requireNonNull(url, "Navigate called with null URL.");
             return BoundaryInterfaceReflectionUtil.createInvocationHandlerFor(
                     new SupportLibWebViewNavigationAdapter(
                             sharedWebViewChromium
@@ -744,6 +746,26 @@ class SupportLibWebViewChromium implements WebViewProviderBoundaryInterface {
                         "Support lib method called on WebView that no longer exists.");
             }
             sharedWebViewChromium.getAwContents().clearDownloadHandler();
+        }
+    }
+
+    @Override
+    public void setInset(@InsetType int type, int visualInset, int layoutInset) {
+        ThreadUtils.checkUiThread();
+        try (TraceEvent event = TraceEvent.scoped("WebView.APICall.AndroidX.SET_INSET")) {
+            recordApiCall(ApiCall.SET_INSET);
+            SharedWebViewChromium sharedWebViewChromium = mSharedWebViewChromium.get();
+            if (sharedWebViewChromium == null) {
+                throw new IllegalStateException(
+                        "Support lib method called on WebView that no longer exists.");
+            }
+            switch (type) {
+                case InsetType.TOP:
+                    sharedWebViewChromium.getAwContents().setTopInsets(visualInset, layoutInset);
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unknown inset type: " + type);
+            }
         }
     }
 }

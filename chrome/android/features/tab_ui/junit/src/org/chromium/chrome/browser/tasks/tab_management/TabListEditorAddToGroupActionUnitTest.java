@@ -36,7 +36,6 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.Token;
 import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.supplier.SupplierUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
@@ -88,14 +87,14 @@ public class TabListEditorAddToGroupActionUnitTest {
     @Mock private TabGroupListBottomSheetCoordinatorFactory mFactory;
 
     private TabListEditorAddToGroupAction mAction;
-    private Token mTabGroupId;
+    private TabGroupId mTabGroupId;
     private Activity mActivity;
 
     @Before
     public void setUp() {
         mActivityScenarioRule.getScenario().onActivity(activity -> mActivity = activity);
 
-        mTabGroupId = Token.createRandom();
+        mTabGroupId = TabGroupId.generateNew();
         when(mTabModel.getProfile()).thenReturn(mProfile);
         when(mTab1.getProfile()).thenReturn(mProfile);
         when(mTabModelSupplier.get()).thenReturn(mTabModel);
@@ -112,8 +111,7 @@ public class TabListEditorAddToGroupActionUnitTest {
         when(mTabGroupSyncService.getAllGroupIds()).thenReturn(new String[] {"sync_group_id"});
         when(mTabGroupSyncService.getGroup("sync_group_id")).thenReturn(savedGroup);
         when(mTabModel.getTabGroupCount()).thenReturn(1);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(mTabGroupId)))
-                .thenReturn(true);
+        when(mTabModel.containsTabGroup(mTabGroupId)).thenReturn(true);
 
         mAction =
                 new TabListEditorAddToGroupAction(
@@ -273,16 +271,17 @@ public class TabListEditorAddToGroupActionUnitTest {
     }
 
     @Test
-    @SuppressWarnings("DirectInvocationOnMock")
     public void testPerformAction_NoTabGroups() {
         List<Tab> tabs = new ArrayList<>(Arrays.asList(mTab1, mTab2));
+        when(mTab1.getTabGroupId()).thenReturn(mTabGroupId);
         when(mTabModel.getTabGroupCount()).thenReturn(0);
         when(mTabModel.containsTabGroup(any())).thenReturn(false);
         when(mTabGroupSyncService.getAllGroupIds()).thenReturn(new String[0]);
 
         assertTrue(mAction.performAction(tabs, Collections.emptyList()));
         verify(mTabModel).mergeListOfTabsToGroup(eq(tabs), eq(mTab1), anyInt());
-        verify(mTabGroupCreationDialogManager).showDialog(eq(mTab1.getTabGroupId()), eq(mTabModel));
+        verify(mTabGroupCreationDialogManager)
+                .showDialog(eq(mTabGroupId.getToken()), eq(mTabModel));
         verify(mCoordinator, never()).showBottomSheet(tabs);
     }
 

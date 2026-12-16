@@ -34,6 +34,7 @@
 #include "third_party/blink/renderer/platform/bindings/v8_object_constructor.h"
 #include "third_party/blink/renderer/platform/bindings/v8_per_context_data.h"
 #include "third_party/blink/renderer/platform/bindings/v8_per_isolate_data.h"
+#include "v8/include/v8-isolate.h"
 
 namespace blink {
 
@@ -42,6 +43,13 @@ v8::Local<v8::Object> V8DOMWrapper::CreateWrapper(ScriptState* script_state,
   auto* isolate = script_state->GetIsolate();
   RUNTIME_CALL_TIMER_SCOPE(isolate,
                            RuntimeCallStats::CounterId::kCreateWrapper);
+
+  // An inspector sandbox world accepts wrappers of one type only.
+  // DOMDataStore::Set() enforces this rule for all non-main-world wrapper
+  // associations, including ScriptWrappable::Wrap() overrides that bypass
+  // CreateWrapper(). Checking here fails early before V8 instantiates
+  // interface templates in the context.
+  CHECK(script_state->World().CanCreateWrapperOfType(type));
 
   const V8WrapperInstantiationScope scope(script_state);
 
@@ -56,6 +64,9 @@ v8::Local<v8::Object> V8DOMWrapper::CreateWrapper(ScriptState* script_state,
     // the correct settings.  Should follow the same way as
     // V8PerContextData::createWrapperFromCache, though there is no need to
     // cache resulting objects or their constructors.
+    v8::Isolate::DisallowJavascriptExecutionScope disallow_js(
+        isolate,
+        v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
     const DOMWrapperWorld& world = script_state->World();
     wrapper = type->GetV8ClassTemplate(isolate, world)
                   .As<v8::FunctionTemplate>()

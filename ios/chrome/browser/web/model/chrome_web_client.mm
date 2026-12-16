@@ -31,12 +31,10 @@
 #import "components/language/ios/browser/language_detection_java_script_feature.h"
 #import "components/password_manager/ios/password_manager_java_script_feature.h"
 #import "components/prefs/pref_service.h"
-#import "components/safe_browsing/core/common/features.h"
 #import "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #import "components/safe_browsing/core/common/utils.h"
-#import "components/search_engines/template_url.h"
-#import "components/search_engines/template_url_service.h"
 #import "components/strings/grit/components_strings.h"
+#import "components/supervised_user/core/browser/supervised_user_error_page.h"
 #import "components/supervised_user/core/browser/supervised_user_interstitial.h"
 #import "components/sync/base/features.h"
 #import "components/translate/ios/browser/translate_java_script_feature.h"
@@ -55,6 +53,7 @@
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error.h"
 #import "ios/chrome/browser/flags/chrome_switches.h"
 #import "ios/chrome/browser/https_upgrades/model/https_upgrade_service_factory.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/action_target_java_script_feature.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/attempt_form_filling_tool_java_script_feature.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/click_tool_java_script_feature.h"
@@ -75,11 +74,11 @@
 #import "ios/chrome/browser/prerender/model/prerender_tab_helper.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_java_script_feature.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_scroll_anchor_java_script_feature.h"
-#import "ios/chrome/browser/safe_browsing/model/client_side_detection/client_side_detection_java_script_feature.h"
 #import "ios/chrome/browser/safe_browsing/model/password_protection_java_script_feature.h"
 #import "ios/chrome/browser/safe_browsing/model/safe_browsing_blocking_page.h"
 #import "ios/chrome/browser/search_engines/model/search_engine_java_script_feature.h"
 #import "ios/chrome/browser/search_engines/model/search_engine_tab_helper_factory.h"
+#import "ios/chrome/browser/search_engines/model/search_engines_util.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/send_tab_to_self/model/send_tab_to_self_text_fragment_selector_generator.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
@@ -136,7 +135,6 @@
 #import "ios/components/webui/web_ui_url_constants.h"
 #import "ios/net/protocol_handler_util.h"
 #import "ios/public/provider/chrome/browser/cobalt/cobalt_api.h"
-#import "ios/public/provider/chrome/browser/fullscreen/fullscreen_api.h"
 #import "ios/public/provider/chrome/browser/url_rewriters/url_rewriters_api.h"
 #import "ios/web/common/features.h"
 #import "ios/web/common/user_agent.h"
@@ -151,8 +149,6 @@
 #import "ui/base/l10n/l10n_util.h"
 #import "ui/base/resource/resource_bundle.h"
 #import "url/gurl.h"
-#import "url/origin.h"
-#import "url/url_constants.h"
 
 namespace {
 // The tag describing the product name with a placeholder for the version.
@@ -256,7 +252,8 @@ NSString* GetHttpsOnlyModeErrorPageHtml(web::WebState* web_state,
   return base::SysUTF8ToNSString(error_page_content);
 }
 
-// Returns the Supervised User Error Page Interstitial HTML.
+// Returns the Supervised User Error Page Interstitial HTML, or nil if no error
+// info is stored.
 NSString* GetSupervisedUserErrorPageHTML(web::WebState* web_state,
                                          int64_t navigation_id,
                                          const GURL& url) {
@@ -264,9 +261,15 @@ NSString* GetSupervisedUserErrorPageHTML(web::WebState* web_state,
   SupervisedUserErrorContainer* container =
       SupervisedUserErrorContainer::FromWebState(web_state);
   CHECK(container);
-  std::unique_ptr<SupervisedUserErrorContainer::SupervisedUserErrorInfo>
-      error_info = container->ReleaseSupervisedUserErrorInfo();
-  CHECK(error_info);
+  const SupervisedUserErrorContainer::SupervisedUserErrorInfo* error_info =
+      container->supervised_user_error_info();
+  if (!error_info) {
+    // Returning `nil` shows no error page (per
+    // `web::WebClient::PrepareErrorPage`) when no blocked main-frame info is
+    // stored; blocked iframes are canceled directly rather than hitting this
+    // branch.
+    return nil;
+  }
 
   std::unique_ptr<supervised_user::SupervisedUserInterstitial> interstitial =
       container->CreateSupervisedUserInterstitial(*error_info);
@@ -277,17 +280,22 @@ NSString* GetSupervisedUserErrorPageHTML(web::WebState* web_state,
 
   ProfileIOS* profile =
       ProfileIOS::FromBrowserState(web_state->GetBrowserState());
+  // Evaluated once when the page is built, so a handler attached later only
+  // takes effect after a reload.
+  const bool is_local_web_approvals_supported =
+      container->IsLocalWebApprovalSupported();
   std::string error_page_content =
       supervised_user::SupervisedUserInterstitial::GetHTMLContentsWithApprovals(
           supervised_user::SupervisedUserServiceFactory::GetForProfile(profile),
-          error_info->filtering_result().reason,
-          container->IsRemoteApprovalPendingForUrl(url),
-          error_info->is_main_frame(),
-          std::string(GetApplicationContext()
-                          ->GetApplicationLocaleStorage()
-                          ->GetTag()
-                          .tag_string()),
-          ui_util::SystemSuggestedFontSizeMultiplier());
+          GetApplicationContext()->GetApplicationLocaleStorage()->GetTag(),
+          {.reason = error_info->filtering_result().reason,
+           .already_sent_remote_request =
+               container->IsRemoteApprovalPendingForUrl(url),
+           // Supervised user interstitials on iOS are main-frame only.
+           .is_main_frame = true,
+           .is_local_web_approvals_supported = is_local_web_approvals_supported,
+           .ios_font_size_multiplier =
+               ui_util::SystemSuggestedFontSizeMultiplier()});
 
   security_interstitials::IOSBlockingPageTabHelper::FromWebState(web_state)
       ->AssociateBlockingPage(navigation_id, std::move(page));
@@ -309,16 +317,6 @@ std::string GetMobileProduct() {
 std::string GetDesktopProduct() {
   return base::StringPrintf(kProductTagWithPlaceholder,
                             version_info::GetMajorVersionNumber().c_str());
-}
-
-// Filter javascript: URLs and replace them by about:blank.
-bool WillHandleWebBrowserJavascriptURLs(GURL* url, web::BrowserState*) {
-  if (url->is_valid() && url->SchemeIs(url::kJavaScriptScheme)) {
-    *url = GURL(url::kAboutBlankURL);
-    return true;
-  }
-
-  return false;
 }
 
 }  // namespace
@@ -415,7 +413,6 @@ void ChromeWebClient::GetAdditionalWebUISchemes(
 
 void ChromeWebClient::PostBrowserURLRewriterCreation(
     web::BrowserURLRewriter* rewriter) {
-  rewriter->AddURLRewriter(&WillHandleWebBrowserJavascriptURLs);
   rewriter->AddURLRewriter(&WillHandleWebBrowserNewTabPageURLForPolicy);
   rewriter->AddURLRewriter(&WillHandleWebBrowserAboutURL);
   ios::provider::AddURLRewriters(rewriter);
@@ -426,10 +423,6 @@ std::vector<web::JavaScriptFeature*> ChromeWebClient::GetJavaScriptFeatures(
   static base::NoDestructor<PrintJavaScriptFeature> print_feature;
   std::vector<web::JavaScriptFeature*> features;
   features.push_back(PasswordProtectionJavaScriptFeature::GetInstance());
-  if (base::FeatureList::IsEnabled(
-          safe_browsing::kClientSideDetectionEnabledIos)) {
-    features.push_back(ClientSideDetectionJavaScriptFeature::GetInstance());
-  }
 
   ProfileIOS* profile = ProfileIOS::FromBrowserState(browser_state);
   JavaScriptConsoleFeature* java_script_console_feature =
@@ -577,8 +570,8 @@ void ChromeWebClient::PrepareErrorPage(
         ssl_info.value(), url, ssl_info.value().is_fatal_cert_error,
         navigation_id, std::move(callback));
   } else {
-    std::move(callback).Run(
-        GetErrorPage(url, error, is_post, is_off_the_record));
+    std::move(callback).Run(GetErrorPage(url, error, is_post, is_off_the_record,
+                                         IsDinoEasterEggEnabled(web_state)));
   }
 }
 
@@ -693,12 +686,14 @@ bool ChromeWebClient::CanRunOpenPanel(web::WebState* source) const
 void ChromeWebClient::RunOpenPanel(
     web::WebState* source,
     WKOpenPanelParameters* parameters,
-    WKFrameInfo* frame,
+    const url::Origin& frame_origin,
+    bool is_main_frame,
     base::OnceCallback<void(NSArray<NSURL*>*)> completion) const
     API_AVAILABLE(ios(18.4)) {
   ChooseFileTabHelper* tab_helper = ChooseFileTabHelper::FromWebState(source);
   CHECK(tab_helper);
-  tab_helper->RunOpenPanel(parameters, frame, std::move(completion));
+  tab_helper->RunOpenPanel(parameters, frame_origin, is_main_frame,
+                           std::move(completion));
 }
 
 web::JSErrorReportLoggingLevel ChromeWebClient::GetJSErrorReportLoggingLevel(
@@ -723,11 +718,12 @@ web::CobaltController* ChromeWebClient::GetCobaltController(
   return ios::provider::GetCobaltController(profile);
 }
 
+// TODO(crbug.com/593054245): Remove this method now that it always returns
+// true.
 bool ChromeWebClient::IsSmoothScrollingSupported() const {
-  // For the purpose of ChromeWebClient, FullscreenRefactoring can be
-  // considered the same as FullscreenSmoothScrolling.
-  return IsFullscreenRefactoringEnabled() ||
-         ios::provider::IsFullscreenSmoothScrollingSupported();
+  // The fullscreen implementation based on `FullscreenBrowserAgent` always
+  // supports smooth scrolling.
+  return true;
 }
 
 web::UniversalOptOutState ChromeWebClient::GetUniversalOptOutState(
@@ -746,38 +742,19 @@ web::ExtensionController* ChromeWebClient::GetExtensionController(
   return service ? service->GetExtensionController() : nullptr;
 }
 
-bool ChromeWebClient::ShouldBlockUniversalLinksForURL(
-    web::BrowserState* browser_state,
-    const GURL& url) const {
-  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || !browser_state) {
+bool ChromeWebClient::ShouldBlockUniversalLinksForURL(web::WebState* web_state,
+                                                      const GURL& url) const {
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || !web_state) {
+    return false;
+  }
+  if (ActorTabHelper::IsActorControlled(web_state)) {
+    return true;
+  }
+  web::BrowserState* browser_state = web_state->GetBrowserState();
+  if (!browser_state) {
     return false;
   }
   ProfileIOS* profile = ProfileIOS::FromBrowserState(browser_state);
-  TemplateURLService* template_url_service =
-      ios::TemplateURLServiceFactory::GetForProfile(profile);
-  if (!template_url_service) {
-    return false;
-  }
-  const TemplateURL* default_provider =
-      template_url_service->GetDefaultSearchProvider();
-  if (!default_provider) {
-    return false;
-  }
-  const SearchTermsData& search_terms_data =
-      template_url_service->search_terms_data();
-  if (default_provider->IsSearchURL(url, search_terms_data)) {
-    return true;
-  }
-
-  // Match the DSE homepage/root URL while excluding non-search paths on the
-  // same origin (e.g., `https://www.google.com/maps/...`) and other
-  // subdomains (e.g., `maps.google.com`, `drive.google.com`) so native
-  // Universal Links are not blocked for non-search ecosystem apps.
-  GURL dse_url = default_provider->GenerateSearchURL(search_terms_data);
-  if (url::Origin::Create(url) == url::Origin::Create(dse_url) &&
-      (url.path().empty() || url.path() == "/")) {
-    return true;
-  }
-
-  return false;
+  return search_engines::IsDefaultSearchEngineSearchOrRootURL(
+      ios::TemplateURLServiceFactory::GetForProfile(profile), url);
 }

@@ -43,9 +43,13 @@ android_library("config_java") {
     "//build/android:build_java",
     "//chrome/browser/flags:java",
     "//chrome/browser/preferences:java",
+    "//chrome/browser/profiles/android:java",
     "//chrome/browser/tab:java",
     "//chrome/browser/ui/android/native_page:java",
     "//components/embedder_support/android:util_java",
+    "//components/prefs/android:java",
+    "//components/user_prefs/android:java",
+    "//content/public/android:content_full_java",
     "//third_party/androidx:androidx_annotation_annotation_java",
     "//ui/android:ui_no_recycler_view_java",
     "//url:url_java",
@@ -107,7 +111,6 @@ android_library("java") {
     "//chrome/browser/tab:java",
     "//chrome/browser/ui/android/actions:java",
     "//chrome/browser/ui/android/bars_common:java",
-    "//chrome/browser/ui/android/edge_to_edge:java",
     "//chrome/browser/ui/android/layouts:java",
     "//chrome/browser/ui/android/strings:ui_strings_grd",
     "//chrome/browser/ui/android/theme:java",
@@ -116,17 +119,16 @@ android_library("java") {
     "//components/browser_ui/styles/android:java",
     "//components/browser_ui/theme/android:java_resources",
     "//components/browser_ui/widget/android:java",
-    "//components/embedder_support/android:util_java",
     "//components/feature_engagement/public:public_java",
-    "//components/signin/public/android:java",
-    "//components/sync/android:sync_java",
+    "//components/prefs/android:java",
+    "//components/user_prefs/android:java",
+    "//content/public/android:content_full_java",
     "//third_party/android_deps:material_design_java",
     "//third_party/androidx:androidx_annotation_annotation_java",
     "//third_party/androidx:androidx_appcompat_appcompat_resources_java",
     "//third_party/androidx:androidx_core_core_java",
     "//ui/accessibility:ax_base_java",
     "//ui/android:ui_no_recycler_view_java",
-    "//url:url_java",
   ]
   public_deps = [
     ":config_java",
@@ -136,13 +138,47 @@ android_library("java") {
   resources_package = "org.chromium.chrome.browser.ui.bottombar"
 }
 
+android_library("container_java") {
+  sources = [
+    "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarAppMenuUpdateBadgeController.java",
+    "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarContainerCoordinator.java",
+  ]
+  deps = [
+    ":config_java",
+    ":java",
+    ":java_resources",
+    "//base:base_java",
+    "//base:supplier_java",
+    "//build/android:build_java",
+    "//chrome/browser/browser_controls/android:java",
+    "//chrome/browser/omaha/android:ui_java",
+    "//chrome/browser/profiles/android:java",
+    "//chrome/browser/tab:java",
+    "//chrome/browser/ui/android/actions:java",
+    "//chrome/browser/ui/android/appmenu:java",
+    "//chrome/browser/ui/android/layouts:java",
+    "//chrome/browser/ui/android/theme:java",
+    "//chrome/browser/ui/android/toolbar:core_java",
+    "//chrome/browser/ui/android/toolbar:java_resources",
+    "//components/browser_ui/util/android:java",
+    "//components/browser_ui/widget/android:java",
+    "//third_party/androidx:androidx_annotation_annotation_java",
+    "//ui/android:ui_java_resources",
+    "//ui/android:ui_no_recycler_view_java",
+  ]
+
+  resources_package = "org.chromium.chrome.browser.ui.bottombar"
+}
+
 robolectric_library("junit") {
   sources = [
     "java/src/org/chromium/chrome/browser/ui/bottombar/AppMenuActionButtonBinderUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarActionEligibilityUnitTest.java",
+    "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarAppMenuUpdateBadgeControllerUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarButtonContainerUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarButtonManagerUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarConfigUtilsUnitTest.java",
+    "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarContainerCoordinatorUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarCoordinatorUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarEducationContentViewBinderUnitTest.java",
     "java/src/org/chromium/chrome/browser/ui/bottombar/BottomBarEducationCoordinatorUnitTest.java",
@@ -159,7 +195,9 @@ robolectric_library("junit") {
   ]
   deps = [
     ":config_java",
+    ":container_java",
     ":java",
+    ":java_resources",
     ":metrics_java",
     "//base:base_java",
     "//base:base_java_test_support",
@@ -173,30 +211,32 @@ robolectric_library("junit") {
     "//chrome/browser/flags:java",
     "//chrome/browser/glic:public_java",
     "//chrome/browser/glic/android:jni_headers_java",
+    "//chrome/browser/omaha/android:ui_java",
     "//chrome/browser/preferences:java",
     "//chrome/browser/profiles/android:java",
     "//chrome/browser/settings:factory_java",
     "//chrome/browser/signin/services/android:java",
-    "//chrome/browser/sync/android:java",
     "//chrome/browser/tab:java",
     "//chrome/browser/ui/android/actions:java",
+    "//chrome/browser/ui/android/appmenu:java",
     "//chrome/browser/ui/android/bars_common:java",
-    "//chrome/browser/ui/android/edge_to_edge:java",
     "//chrome/browser/ui/android/layouts:java",
     "//chrome/browser/ui/android/native_page:java",
     "//chrome/browser/ui/android/theme:java",
-    "//chrome/browser/user_education:java",
-    "//chrome/test/android:chrome_java_unit_test_support",
+    "//chrome/browser/ui/android/toolbar:core_java",
+    "//chrome/test/android:empty_attribute_set_resources",
     "//components/browser_ui/settings/android:java",
-    "//components/browser_ui/styles/android:java",
     "//components/browser_ui/theme/android:java_resources",
     "//components/browser_ui/util/android:java",
     "//components/browser_ui/widget/android:java",
     "//components/embedder_support/android:util_java",
     "//components/feature_engagement:feature_engagement_java",
     "//components/feature_engagement/public:public_java",
+    "//components/prefs/android:java",
     "//components/signin/public/android:java",
     "//components/sync/android:sync_java",
+    "//components/user_prefs/android:java",
+    "//content/public/android:content_full_java",
     "//google_apis/gaia/android:java",
     "//third_party/androidx:androidx_test_core_java",
     "//third_party/androidx:androidx_test_ext_junit_java",
@@ -209,4 +249,6 @@ robolectric_library("junit") {
     "//url:gurl_junit_test_support",
     "//url:url_java",
   ]
+
+  resources_package = "org.chromium.chrome.browser.ui.bottombar"
 }

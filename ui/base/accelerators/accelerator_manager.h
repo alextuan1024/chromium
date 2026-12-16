@@ -7,6 +7,7 @@
 
 #include <list>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "base/component_export.h"
@@ -15,10 +16,6 @@
 #include "build/build_config.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/accelerators/accelerator_map.h"
-
-#if BUILDFLAG(IS_CHROMEOS)
-#include "ui/base/ui_base_features.h"
-#endif
 
 namespace ui {
 
@@ -87,8 +84,11 @@ class COMPONENT_EXPORT(UI_BASE) AcceleratorManager {
   // is called, and if that handler processes the event (i.e. returns true),
   // this method immediately returns. If not, we do the same thing on the next
   // target, and so on.
+  // If `priority_filter` is set, only targets registered with that priority
+  // are tried.
   // Returns true if an accelerator was activated.
-  bool Process(const Accelerator& accelerator);
+  bool Process(const Accelerator& accelerator,
+               std::optional<HandlerPriority> priority_filter = std::nullopt);
 
   // Whether the given |accelerator| has a priority handler associated with it.
   bool HasPriorityHandler(const Accelerator& accelerator) const;
@@ -97,11 +97,7 @@ class COMPONENT_EXPORT(UI_BASE) AcceleratorManager {
   bool IsEmpty() const { return accelerators_.empty(); }
 
 #if BUILDFLAG(IS_CHROMEOS)
-  void SetUsePositionalLookup(bool use_positional_lookup) {
-    CHECK(::features::IsImprovedKeyboardShortcutsEnabled(),
-          base::NotFatalUntil::M163);
-    accelerators_.set_use_positional_lookup(use_positional_lookup);
-  }
+  void SetUsePositionalLookup(bool use_positional_lookup);
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
  private:
@@ -124,8 +120,11 @@ class COMPONENT_EXPORT(UI_BASE) AcceleratorManager {
     bool Unregister(AcceleratorTarget* target);
 
     // Iterate through the targets in priority order attempting to process
-    // |accelerator|. Returns true if a target processed |accelerator|.
-    bool TryProcess(const Accelerator& accelerator);
+    // |accelerator|. If |priority_filter| is set, only targets registered with
+    // that priority are tried. Returns true if a target processed
+    // |accelerator|.
+    bool TryProcess(const Accelerator& accelerator,
+                    std::optional<HandlerPriority> priority_filter);
 
     // Returns true if this set of targets has a priority handler and it can
     // currently handle an accelerator.

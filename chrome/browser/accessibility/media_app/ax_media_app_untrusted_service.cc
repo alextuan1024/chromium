@@ -15,7 +15,6 @@
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
-#include "base/memory/ptr_util.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
@@ -28,6 +27,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"  // nogncheck crbug.com/40147906
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "components/accessibility/ocr/ocr_service_handler_factory.h"
 #include "components/strings/grit/components_strings.h"
 #include "content/public/browser/web_contents.h"
 #include "mojo/public/cpp/bindings/message.h"
@@ -633,7 +633,9 @@ content::WebContents* AXMediaAppUntrustedService::GetMediaAppWebContents()
   }
   content::WebContents* web_contents =
       browser->GetTabStripModel()->GetActiveWebContents();
-  CHECK(web_contents, base::NotFatalUntil::M161);
+  // TODO(crbug.com/591635037): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(web_contents);
   return web_contents;
 }
 
@@ -899,10 +901,10 @@ void AXMediaAppUntrustedService::InitializeOcrService() {
   if (IsOcrServiceEnabled()) {
     return;
   }
-  auto* profile =
-      Profile::FromBrowserContext(base::to_address(browser_context_));
   ocr_ = screen_ai::OpticalCharacterRecognizer::CreateWithStatusCallback(
-      profile, screen_ai::mojom::OcrClientType::kMediaApp,
+      screen_ai::OcrServiceHandlerFactory::GetForBrowserContext(
+          base::to_address(browser_context_)),
+      screen_ai::mojom::OcrClientType::kMediaApp,
       base::BindOnce(&AXMediaAppUntrustedService::OnOCRServiceInitialized,
                      weak_ptr_factory_.GetWeakPtr()));
 }
@@ -1162,10 +1164,8 @@ void AXMediaAppUntrustedService::UpdateDocumentTree(
     document_update.tree_data.tree_id = document_tree_id_;
     // TODO(b/319543924): Add a localized version of an accessible name.
     document_update.tree_data.title = "PDF document";
-    auto document_tree =
-        std::make_unique<ui::AXSerializableTree>(document_update);
-    document_source_ =
-        base::WrapUnique<TreeSource>(document_tree->CreateTreeSource());
+    auto document_tree = std::make_unique<ui::AXTree>(document_update);
+    document_source_ = ui::CreateAXTreeSource(document_tree.get());
     document_serializer_ = std::make_unique<TreeSerializer>(
         document_source_.get(), /* crash_on_error */ true);
     document_ = std::make_unique<ui::AXTreeManager>();
@@ -1208,7 +1208,9 @@ bool AXMediaAppUntrustedService::IsOcrServiceEnabled() const {
   switch (ocr_status_) {
     case OcrStatus::kUninitialized:
     case OcrStatus::kInitializationFailed:
-      CHECK(!ocr_ || !ocr_->is_ready(), base::NotFatalUntil::M161);
+      // TODO(crbug.com/589738325): CHECK-exclusion: Convert to a CHECK once we
+      // are confident it won't be triggered.
+      DCHECK(!ocr_ || !ocr_->is_ready());
       return false;
     case OcrStatus::kInProgressWithNoTextExtractedYet:
     case OcrStatus::kInProgressWithTextExtracted:
@@ -1362,12 +1364,10 @@ void AXMediaAppUntrustedService::OnPageOcred(
   auto pages_it = pages_.find(dirty_page_id);
   if (pages_it == pages_.end()) {
     // Add a newly generated tree id to the tree update so that the new
-    // `AXSerializableTree` that's generated has a non-empty tree id.
+    // `AXTree` that's generated has a non-empty tree id.
     complete_tree_update.tree_data.tree_id = ui::AXTreeID::CreateNewAXTreeID();
-    auto page_tree =
-        std::make_unique<ui::AXSerializableTree>(complete_tree_update);
-    page_sources_[dirty_page_id] =
-        base::WrapUnique<TreeSource>(page_tree->CreateTreeSource());
+    auto page_tree = std::make_unique<ui::AXTree>(complete_tree_update);
+    page_sources_[dirty_page_id] = ui::CreateAXTreeSource(page_tree.get());
     page_serializers_[dirty_page_id] = std::make_unique<TreeSerializer>(
         page_sources_[dirty_page_id].get(), /* crash_on_error */ true);
     pages_it =

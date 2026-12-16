@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "ash/constants/ash_features.h"
@@ -46,6 +47,7 @@
 #include "chrome/browser/ash/certificate_provider/pin_dialog_manager.h"
 #include "chrome/browser/ash/login/error_screens_histogram_helper.h"
 #include "chrome/browser/ash/login/helper.h"
+#include "chrome/browser/ash/login/oobe_metrics_helper.h"
 #include "chrome/browser/ash/login/profile_auth_data.h"
 #include "chrome/browser/ash/login/reauth_stats.h"
 #include "chrome/browser/ash/login/saml/public_saml_url_fetcher.h"
@@ -1555,9 +1557,9 @@ void GaiaScreenHandler::LoadAuthenticator(bool force) {
     // TODO(http://b/314902371): Figure out if we can read
     // `populated_account_id_.GetGaiaId()` instead of searching inside
     // `known_user`.
-    if (const std::string* gaia_id =
+    if (std::optional<std::string_view> gaia_id =
             known_user.FindGaiaID(AccountId::FromUserEmail(context.email))) {
-      context.gaia_id = GaiaId(*gaia_id);
+      context.gaia_id = GaiaId(std::string(*gaia_id));
     }
 
     // TODO(http://b/314902371): This may be dangerous.

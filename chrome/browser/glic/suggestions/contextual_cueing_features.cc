@@ -27,6 +27,9 @@ BASE_FEATURE(kEnableAutoOpenGlicSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicBrowsingHistoryZeroStateSuggestions,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kContextualCueingDemandDrivenPageContent,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 bool IsContextualCueingEnabled(content::BrowserContext* context) {
   if (!GetGlicProviderSpec(Profile::FromBrowserContext(context))
            .SupportsFeature(GlicFeature::kContextualCueing)) {
@@ -113,15 +116,10 @@ const base::FeatureParam<base::TimeDelta> kPdfPageCountCaptureDelay(
     "PdfPageCountCaptureDelay",
     base::Seconds(4));
 
-const base::FeatureParam<int> kMinWindowWidthForPdfAutoOpen(
+const base::FeatureParam<base::TimeDelta> kAutoOpenGlicCooldown(
     &kEnableAutoOpenGlicSidePanel,
-    "MinWindowWidthForPdfAutoOpen",
-    1000);
-
-const base::FeatureParam<int> kMinPageCountForPdfAutoOpen(
-    &kEnableAutoOpenGlicSidePanel,
-    "MinPageCountForPdfAutoOpen",
-    5);
+    "AutoOpenGlicCooldown",
+    base::Hours(1));
 
 const base::FeatureParam<bool> kEnablePageContentExtraction(
     &kContextualCueing,

@@ -6,6 +6,7 @@
 
 #include "ash/constants/ash_features.h"
 #include "base/feature_list.h"
+#include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ash/account_manager/account_apps_availability.h"
@@ -23,6 +24,8 @@ namespace ash {
 namespace {
 constexpr char kSecondaryGoogleAccountUsageHistogramName[] =
     "Enterprise.SecondaryGoogleAccountUsage.PolicyFetch.Status";
+constexpr char kIdTokenGaiaIdVerificationResultHistogramName[] =
+    "AccountManager.InlineLogin.IdTokenGaiaIdVerificationResult";
 }  // namespace
 
 using SigninRestrictionPolicyFetcher = UserCloudSigninRestrictionPolicyFetcher;
@@ -78,7 +81,9 @@ SigninHelper::SigninHelper(
       email_(email),
       url_loader_factory_(std::move(url_loader_factory)),
       gaia_auth_fetcher_(this, gaia::GaiaSource::kChrome, url_loader_factory_) {
-  CHECK(!signin_scoped_device_id.empty(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/588538451): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!signin_scoped_device_id.empty());
   CHECK(account_upsertion_finished_callback_);
   CHECK(show_signin_error_);
   CHECK(arc_helper_, base::NotFatalUntil::M162);
@@ -100,6 +105,16 @@ bool SigninHelper::IsAvailableInArc() const {
 }
 
 void SigninHelper::OnClientOAuthSuccess(const ClientOAuthResult& result) {
+  if (!IsIdTokenGaiaIdValid(result)) {
+    DVLOG(1) << "SigninHelper: OAuth ID token Gaia ID does not match "
+                "claimed account.";
+    show_signin_error_.Run(email_, /*hosted_domain=*/std::string());
+    ReportAccountUpsertionFailure(
+        account_manager::AccountUpsertionResult::Status::kUnexpectedResponse);
+    Exit();
+    return;
+  }
+
   refresh_token_ = result.refresh_token;
   if (!IsInitialPrimaryAccount()) {
     restriction_fetcher_->GetSecondaryGoogleAccountUsage(
@@ -114,6 +129,24 @@ void SigninHelper::OnClientOAuthSuccess(const ClientOAuthResult& result) {
   }
   UpsertAccount(refresh_token_);
   CloseDialogAndExit();
+}
+
+bool SigninHelper::IsIdTokenGaiaIdValid(const ClientOAuthResult& result) const {
+  const bool is_valid = !result.gaia_id.has_value() ||
+                        *result.gaia_id == GaiaId(account_key_.id());
+  base::UmaHistogramBoolean(kIdTokenGaiaIdVerificationResultHistogramName,
+                            is_valid);
+  if (!base::FeatureList::IsEnabled(
+          features::kInlineLoginVerifyIdTokenGaiaId)) {
+    return true;
+  }
+  return is_valid;
+}
+
+void SigninHelper::ReportAccountUpsertionFailure(
+    account_manager::AccountUpsertionResult::Status status) {
+  std::move(account_upsertion_finished_callback_)
+      .Run(account_manager::AccountUpsertionResult::FromStatus(status));
 }
 
 void SigninHelper::OnClientOAuthFailure(const GoogleServiceAuthError& error) {

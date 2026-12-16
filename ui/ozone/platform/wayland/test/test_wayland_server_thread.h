@@ -20,6 +20,7 @@
 #include "ui/ozone/platform/wayland/test/global_object.h"
 #include "ui/ozone/platform/wayland/test/mock_wp_presentation.h"
 #include "ui/ozone/platform/wayland/test/mock_xdg_activation_v1.h"
+#include "ui/ozone/platform/wayland/test/mock_xdg_dialog_v1.h"
 #include "ui/ozone/platform/wayland/test/mock_xdg_foreign_v2.h"
 #include "ui/ozone/platform/wayland/test/mock_xdg_shell.h"
 #include "ui/ozone/platform/wayland/test/mock_xdg_toplevel_drag.h"
@@ -29,6 +30,7 @@
 #include "ui/ozone/platform/wayland/test/test_compositor.h"
 #include "ui/ozone/platform/wayland/test/test_data_device_manager.h"
 #include "ui/ozone/platform/wayland/test/test_fractional_scale.h"
+#include "ui/ozone/platform/wayland/test/test_gtk_shell1.h"
 #include "ui/ozone/platform/wayland/test/test_org_kde_kwin_appmenu.h"
 #include "ui/ozone/platform/wayland/test/test_output.h"
 #include "ui/ozone/platform/wayland/test/test_overlay_prioritizer.h"
@@ -38,7 +40,10 @@
 #include "ui/ozone/platform/wayland/test/test_wp_color_manager.h"
 #include "ui/ozone/platform/wayland/test/test_wp_linux_drm_syncobj.h"
 #include "ui/ozone/platform/wayland/test/test_wp_pointer_gestures.h"
+#include "ui/ozone/platform/wayland/test/test_xdg_session_manager.h"
 #include "ui/ozone/platform/wayland/test/test_xx_session_manager.h"
+#include "ui/ozone/platform/wayland/test/test_zwp_pointer_constraints.h"
+#include "ui/ozone/platform/wayland/test/test_zwp_relative_pointer_manager.h"
 #include "ui/ozone/platform/wayland/test/test_zwp_tablet.h"
 #include "ui/ozone/platform/wayland/test/test_zwp_text_input_manager.h"
 #include "ui/ozone/platform/wayland/test/test_zxdg_decoration_manager.h"
@@ -78,6 +83,8 @@ struct ServerConfig {
   bool supports_xdg_toplevel_drag = false;
   // Whether to advertise the xx_session_manager_v1 global.
   bool supports_session_management = false;
+  // Whether to advertise the xdg_session_manager_v1 global.
+  bool supports_xdg_session_management = false;
   // Whether to advertise the zxdg_output_manager_v1 global.
   bool supports_xdg_output = false;
   // Whether to advertise the zwp_tablet_manager_v2 and
@@ -87,6 +94,13 @@ struct ServerConfig {
   bool supports_cursor_shape = true;
   // Whether to advertise the zxdg_decoration_manager_v1 global.
   bool supports_xdg_decoration = false;
+  // Whether to advertise the Mutter-specific gtk_shell1 global.
+  bool supports_gtk_shell = false;
+  // Version advertised by the xdg_wm_base global.
+  uint32_t xdg_shell_version = MockXdgShell::kDefaultVersion;
+  // Whether to advertise zwp_pointer_constraints_v1 and
+  // zwp_relative_pointer_manager_v1 globals.
+  bool supports_pointer_lock = false;
 };
 
 class TestWaylandServerThread;
@@ -168,7 +182,15 @@ class TestWaylandServerThread : public base::Thread,
   }
   MockZwpLinuxDmabufV1* zwp_linux_dmabuf_v1() { return &zwp_linux_dmabuf_v1_; }
   TestWpColorManager* wp_color_manager() { return &wp_color_manager_; }
+  TestXdgSessionManager* xdg_session_manager() { return &xdg_session_manager_; }
   TestZwpTabletManager* zwp_tablet_manager() { return &zwp_tablet_manager_; }
+  TestZwpPointerConstraints* zwp_pointer_constraints() {
+    return &zwp_pointer_constraints_;
+  }
+  TestZwpRelativePointerManager* zwp_relative_pointer_manager() {
+    return &zwp_relative_pointer_manager_;
+  }
+  TestGtkShell1* gtk_shell1() { return &gtk_shell1_; }
 
   wl_display* display() const { return display_.get(); }
 
@@ -179,6 +201,7 @@ class TestWaylandServerThread : public base::Thread,
   TestWpPointerGestures& wp_pointer_gestures() { return wp_pointer_gestures_; }
 
   MockXdgActivationV1* xdg_activation_v1() { return &xdg_activation_v1_; }
+  MockXdgWmDialogV1* xdg_wm_dialog_v1() { return &xdg_wm_dialog_v1_; }
 
   MockXdgExporterV2* xdg_exporter_v2() { return &xdg_exporter_v2_; }
 
@@ -256,13 +279,18 @@ class TestWaylandServerThread : public base::Thread,
   MockXdgActivationV1 xdg_activation_v1_;
   MockXdgExporterV2 xdg_exporter_v2_;
   MockXdgToplevelDragManagerV1 xdg_toplevel_drag_manager_v1_;
+  MockXdgWmDialogV1 xdg_wm_dialog_v1_;
   MockXdgToplevelIconManagerV1 xdg_toplevel_icon_manager_v1_;
   TestWpColorManager wp_color_manager_;
   TestOrgKdeKwinAppmenuManager org_kde_kwin_appmenu_manager_;
+  TestXdgSessionManager xdg_session_manager_;
   TestXxSessionManager xx_session_manager_;
   TestZwpTabletManager zwp_tablet_manager_;
   TestWpCursorShapeManager wp_cursor_shape_manager_;
   TestZxdgDecorationManagerV1 zxdg_decoration_manager_v1_;
+  TestGtkShell1 gtk_shell1_;
+  TestZwpPointerConstraints zwp_pointer_constraints_;
+  TestZwpRelativePointerManager zwp_relative_pointer_manager_;
   std::unique_ptr<TestSelectionDeviceManager> primary_selection_device_manager_;
 
   std::vector<std::unique_ptr<GlobalObject>> globals_;

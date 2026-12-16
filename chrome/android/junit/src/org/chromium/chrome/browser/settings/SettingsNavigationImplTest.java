@@ -39,6 +39,7 @@ import org.chromium.chrome.browser.document.ChromeLauncherActivity;
 import org.chromium.chrome.browser.download.settings.DownloadSettings;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.toolbar.adaptive.settings.AdaptiveToolbarSettingsFragment;
+import org.chromium.chrome.browser.ttc.settings.TtcSettings;
 import org.chromium.components.browser_ui.settings.EmbeddableSettingsPage;
 import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.embedder_support.util.UrlConstants;
@@ -117,6 +118,18 @@ public class SettingsNavigationImplTest {
         assertEquals(
                 intent.getStringExtra(SettingsIntentUtil.EXTRA_SHOW_FRAGMENT),
                 FinancialAccountsManagementFragment.class.getName());
+    }
+
+    @Test
+    public void testCreateSettingsIntent_ttc() {
+        Intent intent =
+                mSettingsNavigationImpl.createSettingsIntent(
+                        mContext,
+                        SettingsNavigation.SettingsFragment.TTC,
+                        /* fragmentArgs= */ null);
+        assertEquals(
+                intent.getStringExtra(SettingsIntentUtil.EXTRA_SHOW_FRAGMENT),
+                TtcSettings.class.getName());
     }
 
     @Test
@@ -274,8 +287,7 @@ public class SettingsNavigationImplTest {
      * crbug.com/562619494.
      */
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
-    public void testFinishCurrentSettings_SettingsInTabDisabled_DelegatesToHostFragment() {
+    public void testFinishCurrentSettings_NarrowScreen_DelegatesToHostFragment() {
         var scenario = Robolectric.buildActivity(TestActivity.class).setup();
         TestActivity activity = scenario.get();
         TestSettingsHostFragment hostFragment = new TestSettingsHostFragment();
@@ -417,8 +429,7 @@ public class SettingsNavigationImplTest {
      * become false (e.g. screen width changed on a foldable device).
      */
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
-    public void testStartSettings_SettingsInTabDisabled_ShowsInHostFragment() {
+    public void testStartSettings_NarrowScreen_ShowsInHostFragment() {
         var scenario = Robolectric.buildActivity(TestActivity.class).setup();
         TestActivity activity = scenario.get();
         TestSettingsHostFragment hostFragment = new TestSettingsHostFragment();
@@ -443,9 +454,8 @@ public class SettingsNavigationImplTest {
      * SettingsInTab#shouldOpenSettingsInTab()} is false.
      */
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     public void
-            testCreateSettingsIntent_SettingsInTabDisabled_WithHostFragment_LaunchesChromeLauncherActivity() {
+            testCreateSettingsIntent_NarrowScreen_WithHostFragment_LaunchesChromeLauncherActivity() {
         var scenario = Robolectric.buildActivity(TestActivity.class).setup();
         TestActivity activity = scenario.get();
         TestSettingsHostFragment hostFragment = new TestSettingsHostFragment();

@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_GLIC_GLIC_ZERO_STATE_SUGGESTIONS_MANAGER_H_
 #define CHROME_BROWSER_GLIC_GLIC_ZERO_STATE_SUGGESTIONS_MANAGER_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +17,7 @@
 #include "chrome/browser/glic/host/glic.mojom.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "url/gurl.h"
 
 namespace glic {
 class CachingZeroStateSuggestionsManager;
@@ -34,20 +36,21 @@ class GlicZeroStateSuggestionsManager
       ContextualCueingService* contextual_cueing_service);
   ~GlicZeroStateSuggestionsManager() override;
 
-  // Callback to send zero state suggestions to the webui on tab changes.
+  // Callback to send zero state suggestions to the web client on tab changes.
   void NotifyZeroStateSuggestionsOnFocusedTabDataChanged(
       bool is_first_run,
       const std::vector<std::string>& supported_tools,
       const mojom::TabData* focused_tab_data);
 
-  // Callback to send zero state suggestions to the webui on pinned tab changes.
+  // Callback to send zero state suggestions to the web client on pinned tab
+  // changes.
   void NotifyZeroStateSuggestionsOnPinnedTabChanged(
       bool is_first_run,
       const std::vector<std::string>& supported_tools,
       const std::vector<raw_ptr<tabs::TabInterface>>& pinned_tabs);
 
-  // Callback to send zero state suggestions to the webui when pinned tab data
-  // changes.
+  // Callback to send zero state suggestions to the web client when pinned tab
+  // data changes.
   void NotifyZeroStateSuggestionsOnPinnedTabDataChanged(
       bool is_first_run,
       const std::vector<std::string>& supported_tools,
@@ -65,15 +68,31 @@ class GlicZeroStateSuggestionsManager
   void Reset();
 
  private:
+  struct SuggestionsRequestContext {
+    uint64_t request_id = 0;
+    GURL focused_url;
+    bool is_new_tab_page = false;
+    bool is_recent_pages_candidate = false;
+  };
+
   void FilterTabs(std::vector<raw_ptr<content::WebContents>>& tabs);
+
+  // Captures active tab state and starts tracking a pending impression.
+  SuggestionsRequestContext BeginSuggestionsRequest(
+      const std::vector<raw_ptr<content::WebContents>>& shared_tabs);
+
+  void RecordSuggestionsShown(const SuggestionsRequestContext& request_context,
+                              const std::vector<std::string>& suggestions);
 
   // A helper function to route GetZeroStateSuggestionsForFocusedTabCallback
   // callbacks.
   void OnZeroStateSuggestionsFetched(
+      const SuggestionsRequestContext& request_context,
       GetZeroStateSuggestionsAndSubscribeCallback callback,
       std::vector<std::string> returned_suggestions);
   // A helper function to route NotifyZeroStateSuggestions callbacks.
   void OnZeroStateSuggestionsNotify(
+      const SuggestionsRequestContext& request_context,
       bool is_first_run,
       const std::vector<std::string>& supported_tools,
       std::vector<std::string> returned_suggestions);
@@ -107,6 +126,7 @@ class GlicZeroStateSuggestionsManager
       current_zero_state_suggestions_pinned_tab_data_change_subscription_;
 
   bool pause_pinned_subscription_updates_ = false;
+  uint64_t current_request_id_ = 0;
 
   mojo::Receiver<mojom::ZeroStateSuggestionsHandler> receiver_{this};
   mojo::Remote<mojom::ZeroStateSuggestionsClient> client_remote_;

@@ -74,7 +74,7 @@ CommandBufferTaskExecutor* InProcessGpuThreadHolder::GetTaskExecutor() {
 void InProcessGpuThreadHolder::InitializeOnGpuThread(
     base::WaitableEvent* completion) {
   sync_point_manager_ = std::make_unique<SyncPointManager>();
-  scheduler_ = std::make_unique<Scheduler>(sync_point_manager_.get());
+  scheduler_ = Scheduler::Create(sync_point_manager_.get());
   shared_image_manager_ = std::make_unique<SharedImageManager>();
 
   bool use_passthrough_cmd_decoder =
@@ -108,8 +108,8 @@ void InProcessGpuThreadHolder::InitializeOnGpuThread(
     share_group_->SetSharedContext(context_.get());
 
   context_state_ = base::MakeRefCounted<SharedContextState>(
-      share_group_, surface_, context_, use_virtualized_gl_context,
-      base::DoNothing(), gpu_preferences_.gr_context_type);
+      context_, use_virtualized_gl_context, base::DoNothing(),
+      gpu_preferences_.gr_context_type);
   context_state_->InitializeGL(gpu_preferences_, gpu_driver_bug_workarounds,
                                gpu_feature_info_);
   context_state_->InitializeSkia(gpu_preferences_, gpu_driver_bug_workarounds);

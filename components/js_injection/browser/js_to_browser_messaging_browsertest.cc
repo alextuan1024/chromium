@@ -14,6 +14,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "components/js_injection/browser/js_communication_host.h"
 #include "components/js_injection/browser/web_message.h"
 #include "components/js_injection/browser/web_message_host.h"
 #include "components/js_injection/browser/web_message_host_factory.h"
@@ -31,6 +32,7 @@
 #include "content/shell/browser/shell.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_associated_remote.h"
+#include "mojo/public/cpp/test_support/test_utils.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/messaging/message_port_descriptor.h"
@@ -124,7 +126,8 @@ class JsToBrowserMessagingBrowserTest : public content::ContentBrowserTest {
   // a fresh factory. `remote` is the test's end of the mojo endpoint.
   std::unique_ptr<JsToBrowserMessaging> CreateMessaging(
       content::RenderFrameHost* rfh,
-      mojo::AssociatedRemote<mojom::JsToBrowserMessaging>* remote) {
+      mojo::AssociatedRemote<mojom::JsToBrowserMessaging>* remote,
+      bool window_object_cleared = true) {
     factory_ = std::make_unique<CountingWebMessageHostFactory>(log_);
     origin_matcher::OriginMatcher origin_matcher;
     CHECK(origin_matcher.AddRuleFromString("*"));
@@ -134,8 +137,10 @@ class JsToBrowserMessagingBrowserTest : public content::ContentBrowserTest {
         factory_->GetWeakPtr(), origin_matcher, u"testObject",
         /*world_id=*/0);
     // Mirrors the renderer's window-object-cleared notification, which
-    // installs the reply proxy PostMessage() requires.
-    messaging->SetBrowserToJsMessaging({});
+    // installs the reply proxy.
+    if (window_object_cleared) {
+      messaging->SetBrowserToJsMessaging({});
+    }
     return messaging;
   }
 
@@ -166,6 +171,25 @@ class JsToBrowserMessagingBrowserTest : public content::ContentBrowserTest {
   std::unique_ptr<CountingWebMessageHostFactory> factory_;
   MessageLog log_;
 };
+
+// The renderer reports that the window object was cleared before a document
+// can post a message.
+IN_PROC_BROWSER_TEST_F(JsToBrowserMessagingBrowserTest,
+                       PostMessageWithoutWindowObjectClearedIsBadMessage) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(content::NavigateToURL(
+      shell(), embedded_test_server()->GetURL("/title1.html")));
+
+  mojo::AssociatedRemote<mojom::JsToBrowserMessaging> remote;
+  std::unique_ptr<JsToBrowserMessaging> messaging =
+      CreateMessaging(web_contents()->GetPrimaryMainFrame(), &remote,
+                      /*window_object_cleared=*/false);
+  mojo::test::BadMessageObserver bad_message_observer;
+  PostMessage(&remote, u"message");
+  EXPECT_EQ("PostMessage received before OnWindowObjectCleared.",
+            bad_message_observer.WaitForBadMessage());
+  EXPECT_EQ(0, log().count);
+}
 
 // A message posted after the factory is removed must be dropped, not
 // delivered to the host created before removal. The frame stays in the
@@ -266,6 +290,27 @@ IN_PROC_BROWSER_TEST_F(JsToBrowserMessagingBrowserTest,
   FlushPendingMessages(&remote);
   EXPECT_EQ(0, log().count);
   EXPECT_TRUE(log().payloads.empty());
+}
+
+// Content shell's renderer never reports a set of JS objects as installed.
+IN_PROC_BROWSER_TEST_F(JsToBrowserMessagingBrowserTest,
+                       PrerenderActivationWithoutInstalledJsObjects) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  JsCommunicationHost host(web_contents());
+  host.AddWebMessageHostFactory(
+      std::make_unique<CountingWebMessageHostFactory>(log()), u"testObject",
+      {"*"}, /*world_identifier=*/0);
+
+  GURL url_a = embedded_test_server()->GetURL("/title1.html");
+  ASSERT_TRUE(content::NavigateToURL(shell(), url_a));
+
+  GURL url_b = embedded_test_server()->GetURL("/title2.html");
+  content::PrerenderHostId host_id = prerender_helper_.AddPrerender(url_b);
+  content::test::PrerenderHostObserver observer(*web_contents(), host_id);
+  prerender_helper_.NavigatePrimaryPage(url_b);
+
+  EXPECT_TRUE(observer.was_activated());
+  EXPECT_EQ(0, log().count);
 }
 
 }  // namespace js_injection

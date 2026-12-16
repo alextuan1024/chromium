@@ -93,6 +93,7 @@ Bəzilərini silənə qədər yeni əlfəcinləri hesabınızda yadda saxlamaq o
 <translation id="2640367368802736659">Chromium məsləhəti: Google Linza ilə gördüklərinizi axtarın</translation>
 <translation id="2650312721222849884">Chromium istifadə etdiyiniz hər yerdən tabları görmək üçün sinxronizasiyanı aktiv edin</translation>
 <translation id="2684230048001240293">Tablar, parollar və ödəniş məlumatlarınızı bütün cihazlarınızda sinxronlaşdırmaq üçün defolt olaraq Chromium'u ayarlayın</translation>
+<translation id="2718579559592158649">Chromium avtonaviqasiya ilə işləri yerinə yetirin</translation>
 <translation id="2730884209570016437">Digər tətbiq tərəfindən istifadə olunduğu üçün Chromium kameranı istifadə edə bilməz</translation>
 <translation id="2798503587425057129">Chromium oxu siyahısını açır.</translation>
 <translation id="28276745681323897">Google Hesabında <ph name="BEGIN_LINK" />yadda saxlanan Chromium datasını idarə edə bilərsiniz<ph name="END_LINK" />.
@@ -121,6 +122,7 @@ Chromium təcrübənizi təkmilləşdirmək məqsədilə data istifadə edən di
 Hesabları dəyişməzdən əvvəl bir neçə dəqiqə gözləyin. İndi hesabları dəyişsəniz, bu data silinəcək.</translation>
 <translation id="3440830787838130530">Google Parol Menecerində parolun nüsxəsini ailə qrupunuzla asanlıqla və təhlükəsiz şəkildə paylaşın</translation>
 <translation id="3445351634096573377">Mesaj və sənədlərdəki keçidləri birbaşa Chromium-da açın.</translation>
+<translation id="3452692166512968448">Chromium-da Gemini tablarınızda işləmək və ona verdiyiniz tapşırıqları yerinə yetirmək üçün avtonaviqasiyadan istifadə edir. <ph name="BEGIN_LINK" />Ətraflı məlumat<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Chromium Canary'də dəstəklənmir</translation>
 <translation id="347967311580159871">Chromium təcrübənizi təkmilləşdirmək məqsədilə datadan istifadə edən daha çox ayar üçün <ph name="BEGIN_LINK" />Google Xidmətlərinə<ph name="END_LINK" /> keçin.</translation>
 <translation id="3512168799938877162">Parol paylaşılmadı. İnternet bağlantısını yoxlayın və Chromium-a daxil olun. Sonra yenidən cəhd edin.</translation>
@@ -286,11 +288,11 @@ Nəzərə alın ki:
 <translation id="6680609900732453726">Chromium-u bağladıqda cihaz identifikasiyası ilə axtarışı məxfi saxlayın</translation>
 <translation id="6696512128741076907">Digər tətbiqlərdən keçidləri dərhal açmaq üçün Chromium-u defolt olaraq ayarlayın.</translation>
 <translation id="6752854822223394465">Təşkilatınız Chromium'u ayarlayır...</translation>
-<translation id="6777348401413221846">Chromium-u defolt kimi ayarlamaq qaydası ilə bağlı tam ekran video: iOS-da Chromium ayarlarını açın, "Defolt brauzer tətbiqi" seçiminə toxunun və Chromium seçin.</translation>
 <translation id="6794054469102824109">Chromium Dino açılır.</translation>
 <translation id="6820823224820483452">Chromium bütün parolları yoxlaya bilmədi. Sabah yenidən cəhd edin.</translation>
 <translation id="6830782797004194206">Chromium avto-doldurma ilə daha sürətli daxil olun</translation>
 <translation id="6831043979455480757">Tərcümə et</translation>
+<translation id="6832746847700888936">Chromium-da Gemini-ı sınayın</translation>
 <translation id="6852419005633611413">Əsas ekran dokundan Chromium-a tez daxil olun</translation>
 <translation id="6852799557929001644">Bu cihazdakı digər tətbiqlərdə Chromium parol və s. məlumatlarına giriş.</translation>
 <translation id="6911341667534646387">Google Hesabında Chromium datasından istifadəyə davam edin</translation>
@@ -321,6 +323,7 @@ Yalnız parol ifadəsini bilən şəxs şifrələnmiş datanı oxuya bilər. Goo
 <translation id="7531461704633548377">Chromium-dan</translation>
 <translation id="7554983317097061001">Chromium ipucusu: Chromium-u doka köçürün</translation>
 <translation id="7576863740961052505">Chromium ayarlarını idarə edin</translation>
+<translation id="7656340475565475526">Chromium-a sizin üçün axtarış etməyə icazə verin</translation>
 <translation id="7674213385180944843">Ayarlar &gt; Gizlilik &gt; Kamera &gt; Chromium tətbiqini açın və kameranı aktiv edin.</translation>
 <translation id="7733418656985455268">Chromium məsləhəti: Linza ilə axtarın</translation>
 <translation id="7747820849741499258">Chromium-da axtarın</translation>
@@ -364,6 +367,7 @@ Yalnız parol ifadəsini bilən şəxs şifrələnmiş datanı oxuya bilər. Goo
 <translation id="8663480472502753423">Chromium'u yeni saxlayın</translation>
 <translation id="8671588626059602995">Bütün keçidlərin həmişə Chromium-da açıldığına əmin olun.</translation>
 <translation id="8685813584220679697">Bu sayta və Chromium'a daxil olun.</translation>
+<translation id="86879825373524322">Chromium-da Gemini tablarında işləmək və görüş təyin etmək, alış-veriş səbəti yaratmaq və s. kimi işləri görməyə kömək etməsi üçün avtonaviqasiyadan istifadə edir. Addımlarını göstərir və həssas olanları yerinə yetirməzdən əvvəl təsdiqləməyə çalışır. İstənilən vaxt dayandıra və ya özünüz davam etdirə bilərsiniz.</translation>
 <translation id="8697693743327341604">Təklifi seçsəniz və ya nəzərə almasanız, Chromium gələcəkdə sizə daha uyğun təkliflər göstərmək üçün uyğunlaşacaq.</translation>
 <translation id="869832267508702259">Axtarış etdiyiniz hər yerdə Gemini-dan statistik məlumatlar əldə etmək üçün Chromium-u defolt brauzer edin</translation>
 <translation id="8698780336333802489">Chromium-a import edin</translation>

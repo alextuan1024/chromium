@@ -1,0 +1,26 @@
+include_rules = [
+  "+components/grit",
+  "+components/guest_view/browser",
+  "+components/sessions/content",
+  "+components/sessions/core",
+  "+components/strings/grit",
+  "+content/public/browser",
+  "+content/public/common",
+  "+gpu/ipc/common",
+  "+mojo/public/cpp/bindings",
+  "+pdf/buildflags.h",
+  "+services/network/public",
+  "+services/resource_coordinator/public/cpp/memory_instrumentation",
+  "+sql",
+  "+third_party/blink/public/common/tokens",
+  "+third_party/blink/public/common/web_cache",
+  "+ui/base/l10n",
+  "+ui/base/resource",
+  "+ui/gfx",
+]
+
+specific_include_rules = {
+  ".*_unittest\\.cc": [
+    "+content/public/test",
+  ],
+}

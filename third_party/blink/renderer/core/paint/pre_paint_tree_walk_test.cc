@@ -6,9 +6,11 @@
 
 #include "cc/base/features.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_document_state.h"
 #include "third_party/blink/renderer/core/dom/events/native_event_listener.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/html_names.h"
+#include "third_party/blink/renderer/core/layout/layout_box.h"
 #include "third_party/blink/renderer/core/layout/layout_tree_as_text.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/paint/object_paint_properties.h"
@@ -527,6 +529,182 @@ TEST_P(PrePaintTreeWalkTest, ScrollTranslationNodeForNonZeroScrollPosition) {
   EXPECT_TRUE(object->FirstFragment().PaintProperties()->ScrollTranslation());
 }
 
+TEST_P(PrePaintTreeWalkTest, ForcedSubtreeUpdateReachesRepeatedSvgDescendants) {
+  GetDocument().GetSettings()->SetScriptEnabled(true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #wrapper {
+        width: 100px;
+        height: 200px;
+        contain: paint;
+      }
+      #multicol {
+        columns: 2;
+        column-fill: auto;
+        column-gap: 0;
+        height: 200px;
+      }
+      table {
+        border-spacing: 0;
+      }
+      thead {
+        break-inside: avoid;
+      }
+      td {
+        padding: 0;
+      }
+      svg {
+        display: block;
+      }
+      #isolator {
+        contain: paint;
+      }
+      #target {
+        width: 20px;
+        height: 20px;
+        opacity: 0.5;
+      }
+    </style>
+    <canvas content="drawable" width="100" height="200">
+      <div id="wrapper">
+        <div id="multicol">
+          <table>
+            <thead>
+              <tr>
+                <td>
+                  <svg id="svg" width="20" height="20">
+                    <g>
+                      <foreignObject width="20" height="20">
+                        <div id="isolator">
+                          <div id="target"></div>
+                        </div>
+                      </foreignObject>
+                    </g>
+                  </svg>
+                </td>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><div id="spacer" style="height: 20px"></div></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </canvas>
+  )HTML");
+
+  auto* wrapper = GetElementById("wrapper");
+  const auto* svg = GetLayoutBoxByElementId("svg");
+  auto target_effect = [this]() {
+    return GetLayoutObjectByElementId("target")
+        ->FirstFragment()
+        .PaintProperties()
+        ->Effect();
+  };
+  ASSERT_EQ(svg->PhysicalFragmentCount(), 1u);
+  ASSERT_TRUE(target_effect());
+  EXPECT_FALSE(target_effect()->IsInDrawableCanvasSubtree());
+
+  // Make the table header repeat in the second column, so that the SVG root
+  // gets multiple fragments, and make #wrapper drawable in the same lifecycle
+  // update. The drawable change forces an isolation-piercing subtree paint
+  // property update, which needs to reach the descendants of the SVG root.
+  GetElementById("spacer")->setAttribute(html_names::kStyleAttr,
+                                         AtomicString("height: 500px"));
+  wrapper->setAttribute(html_names::kDrawableAttr, g_empty_atom);
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_EQ(svg->PhysicalFragmentCount(), 3u);
+  EXPECT_TRUE(target_effect()->IsInDrawableCanvasSubtree());
+
+  // The same goes for the forced update when #wrapper is no longer drawable,
+  // while the SVG root still has multiple fragments.
+  wrapper->removeAttribute(html_names::kDrawableAttr);
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_EQ(svg->PhysicalFragmentCount(), 3u);
+  EXPECT_FALSE(target_effect()->IsInDrawableCanvasSubtree());
+}
+
+TEST_P(PrePaintTreeWalkTest, RepeatedSvgRootChildrenUseFirstFragment) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #multicol {
+        columns: 2;
+        column-fill: auto;
+        column-gap: 0;
+        width: 100px;
+        height: 200px;
+      }
+      table {
+        border-spacing: 0;
+      }
+      thead {
+        break-inside: avoid;
+      }
+      td {
+        padding: 0;
+      }
+      svg {
+        display: block;
+      }
+    </style>
+    <div id="multicol">
+      <table>
+        <thead>
+          <tr>
+            <td>
+              <svg id="svg" width="20" height="20">
+                <g id="group" style="transform: translate(5px)">
+                  <rect width="10" height="10"/>
+                </g>
+              </svg>
+            </td>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><div style="height: 500px"></div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  )HTML");
+
+  // The table header is repeated, so the SVG root has multiple fragments, each
+  // with its own FragmentData and paint properties.
+  const auto* svg = GetLayoutBoxByElementId("svg");
+  ASSERT_EQ(svg->PhysicalFragmentCount(), 3u);
+  ASSERT_EQ(svg->FragmentList().size(), svg->PhysicalFragmentCount());
+  ASSERT_NE(&svg->FirstFragment().ContentsTransform(),
+            &svg->FragmentList().back().ContentsTransform());
+
+  // The children of the SVG root only have one FragmentData, though. They get
+  // pre-painted along with the first fragment of the SVG root.
+  const auto* group = GetLayoutObjectByElementId("group");
+  auto group_transform = [group]() -> const TransformPaintPropertyNode* {
+    const auto* properties = group->FirstFragment().PaintProperties();
+    return properties ? properties->Transform() : nullptr;
+  };
+  ASSERT_TRUE(group_transform());
+  EXPECT_EQ(gfx::Vector2dF(5, 0), group_transform()->Get2dTranslation());
+  EXPECT_EQ(&svg->FirstFragment().ContentsTransform(),
+            group_transform()->Parent());
+
+  // A paint property change inside the SVG root is picked up.
+  GetElementById("group")->setAttribute(
+      html_names::kStyleAttr, AtomicString("transform: translate(7px)"));
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_EQ(svg->PhysicalFragmentCount(), 3u);
+  ASSERT_TRUE(group_transform());
+  EXPECT_EQ(gfx::Vector2dF(7, 0), group_transform()->Get2dTranslation());
+  EXPECT_EQ(&svg->FirstFragment().ContentsTransform(),
+            group_transform()->Parent());
+}
+
 TEST_P(PrePaintTreeWalkTest,
        ForcedSubtreeUpdateReasonsPersistedAcrossDisplayLock) {
   GetDocument().GetSettings()->SetScriptEnabled(true);
@@ -589,6 +767,227 @@ TEST_P(PrePaintTreeWalkTest,
       GetLayoutObjectByElementId("lock")->SubtreePaintPropertyUpdateReasons(),
       static_cast<unsigned>(SubtreePaintPropertyUpdateReason::kNone));
   EXPECT_TRUE(target_properties->Effect()->IsInDrawableCanvasSubtree());
+}
+
+TEST_P(PrePaintTreeWalkTest,
+       ForcedSubtreeUpdateReasonsNotClearedDuringForcedActivatableLockWalk) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #wrapper { columns: 1; contain: paint; width: 100px; height: 100px; }
+      #lock { column-span: all; contain: strict; width: 100px; height: 200px; }
+      #target { overflow: scroll; width: 50px; height: 50px; }
+    </style>
+    <div id="wrapper">
+      <div>
+        <div id="lock">
+          <div id="target"><div style="height: 200px"></div></div>
+        </div>
+      </div>
+    </div>
+  )HTML");
+
+  auto* wrapper = GetElementById("wrapper");
+  auto* lock = GetElementById("lock");
+  const auto* target_scroll = GetLayoutObjectByElementId("target")
+                                  ->FirstFragment()
+                                  .PaintProperties()
+                                  ->Scroll();
+  ASSERT_TRUE(target_scroll);
+
+  // Lock #lock and flush once while forced open to clear the blocked
+  // compositing-flag re-arm.
+  lock->setAttribute(html_names::kHiddenAttr, AtomicString("until-found"));
+  UpdateAllLifecyclePhasesForTest();
+  {
+    auto forced_scope = GetDocument()
+                            .GetDisplayLockDocumentState()
+                            .GetScopedForceActivatableLocks();
+    UpdateAllLifecyclePhasesForTest();
+  }
+
+  // Add a scroll node on #wrapper; the piercing update stops at #lock.
+  wrapper->setAttribute(html_names::kStyleAttr,
+                        AtomicString("overflow: scroll"));
+  UpdateAllLifecyclePhasesForTest();
+  const auto* wrapper_scroll =
+      wrapper->GetLayoutObject()->FirstFragment().PaintProperties()->Scroll();
+  ASSERT_TRUE(wrapper_scroll);
+  EXPECT_NE(target_scroll->Parent(), wrapper_scroll);
+  EXPECT_EQ(lock->GetLayoutObject()->SubtreePaintPropertyUpdateReasons(),
+            static_cast<unsigned>(
+                SubtreePaintPropertyUpdateReason::kPreviouslySkipped));
+  EXPECT_FALSE(lock->GetLayoutObject()->DescendantNeedsPaintPropertyUpdate());
+
+  // Force #lock open and run a PrePaint subtree walk on #wrapper (which walks
+  // spanner #lock directly, bypassing its DOM parent).
+  {
+    auto forced_scope = GetDocument()
+                            .GetDisplayLockDocumentState()
+                            .GetScopedForceActivatableLocks();
+    wrapper->GetLayoutObject()->MarkBlockingWheelEventHandlerChanged();
+    UpdateAllLifecyclePhasesForTest();
+  }
+  EXPECT_EQ(lock->GetLayoutObject()->SubtreePaintPropertyUpdateReasons(),
+            static_cast<unsigned>(SubtreePaintPropertyUpdateReason::kNone));
+  EXPECT_EQ(target_scroll->Parent(), wrapper_scroll);
+}
+
+TEST_P(PrePaintTreeWalkTest,
+       PersistedSubtreeUpdateReasonOnMissedOOFDoesNotDirtyParent) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #wrapper { columns: 2; height: 20px; }
+      #cb { position: relative; height: 40px; }
+      #parent { height: 10px; }
+      #lock {
+        position: absolute;
+        top: 30px;
+        contain: strict;
+        content-visibility: hidden;
+      }
+    </style>
+    <div id="wrapper">
+      <div id="cb">
+        <div id="parent">
+          <div id="lock"></div>
+        </div>
+      </div>
+    </div>
+  )HTML");
+
+  // Trigger a piercing subtree paint property update on #wrapper; #parent
+  // finishes walking in column 1 before missed OOF #lock is walked in column 2
+  // and records kPreviouslySkipped.
+  GetElementById("wrapper")->setAttribute(
+      html_names::kStyleAttr, AtomicString("transform-style: preserve-3d"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(GetLayoutObjectByElementId("parent")
+                   ->DescendantNeedsPaintPropertyUpdate());
+
+  // A subsequent context-less walk on #wrapper must not trip
+  // CheckTreeBuilderContextState DCHECKs on #parent.
+  GetLayoutObjectByElementId("wrapper")->MarkBlockingWheelEventHandlerChanged();
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_P(PrePaintTreeWalkTest,
+       OverscrollContainerDisplayLockSetNeedsPaintPropertyUpdate) {
+  ScopedCSSScrollSnapTypePairForTest scroll_snap_type_pair_enabled(true);
+  ScopedOverscrollAreasForTest overscroll_areas_enabled(true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #lock {
+        contain: strict;
+        overscroll-container-type: overlay;
+        width: 100px; height: 100px; border-radius: 5px;
+      }
+      #menu { width: 50px; height: 50px; bottom: 100%; }
+      #child { width: 20px; height: 20px; }
+    </style>
+    <div id="wrapper">
+      <div id="lock" overscrollcontainer>
+        <div id="menu" overscrollarea></div>
+        <div id="child"></div>
+      </div>
+    </div>
+    <button command="toggle-overscroll" commandfor="menu"></button>
+  )HTML");
+
+  auto* wrapper = GetElementById("wrapper");
+  auto* lock = GetElementById("lock");
+  auto* child = GetElementById("child");
+  lock->setAttribute(html_names::kStyleAttr,
+                     AtomicString("content-visibility: hidden"));
+  UpdateAllLifecyclePhasesForTest();
+
+  child->setAttribute(html_names::kStyleAttr, AtomicString("opacity: 0.5"));
+  GetDocument().UpdateStyleAndLayoutForNode(child, DocumentUpdateReason::kTest);
+  UpdateAllLifecyclePhasesForTest();
+
+  // #lock now preserves DescendantNeedsPaintPropertyUpdate while #wrapper is
+  // clean.
+  lock->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString("content-visibility: hidden; border-radius: 10px"));
+  auto* listener = MakeGarbageCollected<PrePaintTreeWalkMockEventListener>();
+  wrapper->addEventListener(event_type_names::kWheel, listener);
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(lock->GetLayoutObject()->NeedsPaintPropertyUpdate());
+  EXPECT_EQ(lock->GetLayoutObject()
+                ->FirstFragment()
+                .PaintProperties()
+                ->InnerBorderRadiusClip()
+                ->PaintClipRect()
+                .GetRadii()
+                .TopLeft()
+                .width(),
+            10.f);
+}
+
+TEST_P(PrePaintTreeWalkTest, DisplayLockUnionsPrePaintSubtreeWalkReasons) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #lock { contain: strict; width: 100px; height: 100px; }
+      #child { width: 50px; height: 50px; }
+    </style>
+    <div id="ancestor">
+      <div id="lock"><div id="child"></div></div>
+    </div>
+  )HTML");
+
+  auto* ancestor = GetElementById("ancestor");
+  auto* lock = GetElementById("lock");
+  auto* child = GetLayoutObjectByElementId("child");
+  lock->setAttribute(html_names::kStyleAttr,
+                     AtomicString("content-visibility: hidden"));
+  UpdateAllLifecyclePhasesForTest();
+
+  // First blocked walk records kBlockingWheelEventHandler.
+  auto* listener = MakeGarbageCollected<PrePaintTreeWalkMockEventListener>();
+  ancestor->addEventListener(event_type_names::kWheel, listener);
+  UpdateAllLifecyclePhasesForTest();
+
+  // Second blocked walk records kEffectiveAllowedTouchAction and must not
+  // overwrite the earlier wheel reason.
+  ancestor->addEventListener(event_type_names::kTouchstart, listener);
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(child->InsideBlockingTouchEventHandler());
+  EXPECT_FALSE(child->InsideBlockingWheelEventHandler());
+
+  lock->removeAttribute(html_names::kStyleAttr);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(child->InsideBlockingTouchEventHandler());
+  EXPECT_TRUE(child->InsideBlockingWheelEventHandler());
+}
+
+TEST_P(PrePaintTreeWalkTest, PrePaintSubtreeWalkOnLockedElementItself) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #lock { contain: strict; width: 100px; height: 100px; }
+      #child { width: 50px; height: 50px; }
+    </style>
+    <div id="lock"><div id="child"></div></div>
+  )HTML");
+
+  auto* lock = GetElementById("lock");
+  auto* child = GetLayoutObjectByElementId("child");
+  lock->setAttribute(html_names::kStyleAttr,
+                     AtomicString("content-visibility: hidden"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(lock->GetLayoutObject()->InsideBlockingWheelEventHandler());
+  EXPECT_FALSE(child->InsideBlockingWheelEventHandler());
+
+  auto* listener = MakeGarbageCollected<PrePaintTreeWalkMockEventListener>();
+  lock->addEventListener(event_type_names::kWheel, listener);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(lock->GetLayoutObject()->InsideBlockingWheelEventHandler());
+  EXPECT_FALSE(child->InsideBlockingWheelEventHandler());
+
+  lock->removeAttribute(html_names::kStyleAttr);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(child->InsideBlockingWheelEventHandler());
 }
 
 class SoftNavigationPrePaintTreeWalkTest : public RenderingTest {
@@ -686,12 +1085,13 @@ TEST_F(SoftNavigationPrePaintTreeWalkTest,
 
 class ContainerTimingPrePaintTreeWalkTest : public RenderingTest {
  public:
-  ContainerTimingPrePaintTreeWalkTest() = default;
+  ContainerTimingPrePaintTreeWalkTest()
+      : RenderingTest(MakeGarbageCollected<SingleChildLocalFrameClient>()) {}
   ~ContainerTimingPrePaintTreeWalkTest() override = default;
 
   ContainerTimingPaintAttributionTracker* GetTracker() {
     return ContainerTiming::From(*GetDocument().domWindow())
-        .PaintAttributionTracker();
+        ->PaintAttributionTracker();
   }
 
  private:
@@ -783,6 +1183,31 @@ TEST_F(ContainerTimingPrePaintTreeWalkTest,
   ContainerTimingPaintAttributionTracker* tracker = GetTracker();
   ASSERT_TRUE(tracker);
   EXPECT_EQ(tracker->GetContainerRootFor(content.GetNode()), target_element);
+}
+
+TEST_F(ContainerTimingPrePaintTreeWalkTest, ContainerTimingInsideIframe) {
+  SetBodyInnerHTML(R"HTML(
+    <iframe style="width: 200px; height: 200px;"></iframe>
+  )HTML");
+  SetChildFrameHTML(R"HTML(
+    <div id="target" style="width: 100px; height: 100px;">
+      <div id="content">Hello</div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* target = ChildDocument().getElementById(AtomicString("target"));
+  auto* content = ChildDocument().getElementById(AtomicString("content"));
+  target->setAttribute(html_names::kContainertimingAttr,
+                       AtomicString("iframe-container"));
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(target->GetLayoutObject()->ShouldInheritContainerTimingRoot());
+  auto* container_timing = ContainerTiming::From(*ChildDocument().domWindow());
+  ASSERT_TRUE(container_timing);
+  auto* tracker = container_timing->PaintAttributionTracker();
+  ASSERT_TRUE(tracker);
+  EXPECT_EQ(tracker->GetContainerRootFor(content), target);
 }
 
 }  // namespace blink

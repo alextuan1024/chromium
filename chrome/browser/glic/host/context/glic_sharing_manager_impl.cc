@@ -10,8 +10,13 @@
 #include <utility>
 
 #include "base/check.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
 #include "base/types/expected.h"
+#include "chrome/browser/actor/actor_util.h"
+#include "chrome/browser/glic/actor/glic_actor_policy_checker.h"
 #include "chrome/browser/glic/common/future_browser_features.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/host/context/glic_focused_browser_manager_impl.h"
@@ -22,11 +27,15 @@
 #include "chrome/browser/glic/host/glic.mojom.h"
 #include "chrome/browser/glic/host/glic_features.mojom.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/glic_keyed_service.h"
+#include "chrome/browser/glic/public/glic_keyed_service_factory.h"
 #include "chrome/browser/page_content_annotations/multi_source_page_context_fetcher.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/webui_url_constants.h"
+#include "components/actor/core/actor_features.h"
 #include "components/optimization_guide/content/browser/page_content_image_extractor.h"
 #include "components/prefs/pref_service.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/common/url_constants.h"
 #include "glic_pinned_tab_manager.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
@@ -98,7 +107,31 @@ GlicSharingManagerImpl::GlicSharingManagerImpl(
       pinned_tab_manager_(pinned_tab_manager),
       profile_(profile) {}
 
+GlicSharingManagerImpl::GlicSharingManagerImpl(
+    std::unique_ptr<GlicFocusedTabManagerInterface> focused_tab_manager,
+    GlicFocusedBrowserManager* focused_browser_manager,
+    GlicPinnedTabManager* pinned_tab_manager,
+    Profile* profile)
+    : focused_browser_manager_(focused_browser_manager),
+      focused_tab_manager_(std::move(focused_tab_manager)),
+      pinned_tab_manager_(pinned_tab_manager),
+      profile_(profile) {}
+
 GlicSharingManagerImpl::~GlicSharingManagerImpl() = default;
+
+GlicFocusedBrowserManager* GlicSharingManagerImpl::focused_browser_manager()
+    const {
+  return std::visit(
+      absl::Overload{[](const std::unique_ptr<GlicFocusedBrowserManager>&
+                            focused_browser_manager) {
+                       return focused_browser_manager.get();
+                     },
+                     [](const raw_ptr<GlicFocusedBrowserManager>&
+                            focused_browser_manager) {
+                       return focused_browser_manager.get();
+                     }},
+      focused_browser_manager_);
+}
 
 GlicPinnedTabManager* GlicSharingManagerImpl::pinned_tab_manager() const {
   return std::visit(
@@ -226,16 +259,16 @@ GlicSharingManagerImpl::AddFocusedBrowserChangedCallback(
     FocusedBrowserChangedCallback callback) {
   // This callback itself keeps the `FocusedBrowserChangedWatcher` alive
   // while the subscription exists.
-  return focused_browser_manager_->AddFocusedBrowserChangedCallback(
+  return focused_browser_manager()->AddFocusedBrowserChangedCallback(
       base::BindRepeating(
           &FocusedBrowserChangedWatcher::OnFocusedBrowserChanged,
           std::make_unique<FocusedBrowserChangedWatcher>(
-              focused_browser_manager_->GetFocusedBrowser(),
+              focused_browser_manager()->GetFocusedBrowser(),
               std::move(callback))));
 }
 
 BrowserWindowInterface* GlicSharingManagerImpl::GetFocusedBrowser() const {
-  return focused_browser_manager_->GetFocusedBrowser();
+  return focused_browser_manager()->GetFocusedBrowser();
 }
 
 base::CallbackListSubscription
@@ -301,7 +334,8 @@ void GlicSharingManagerImpl::GetContextFromTab(
 
   tabs::TabInterface* tab = tab_handle.Get();
   CHECK(tab);
-  GetContextFromTabImpl(tab, options, std::move(callback));
+  GetContextFromTabImpl(tab, options, std::move(callback),
+                        UrlChangePolicy::kAllowSameDocument);
 }
 
 void GlicSharingManagerImpl::GetContextForActorFromTab(
@@ -319,12 +353,42 @@ void GlicSharingManagerImpl::GetContextForActorFromTab(
         GlicGetContextFromTabError::kPermissionDenied, "profile mismatch"}));
     return;
   }
+  content::WebContents* web_contents = tab->GetContents();
+  if (!web_contents || web_contents->IsBeingDestroyed()) {
+    std::move(callback).Run(base::unexpected(
+        GlicGetContextError{GlicGetContextFromTabError::kTabNotFound,
+                            "tab web contents not found"}));
+    return;
+  }
   if (!IsTabValidForSharing(tab)) {
     std::move(callback).Run(base::unexpected(GlicGetContextError{
         GlicGetContextFromTabError::kPermissionDenied, "permission denied"}));
     return;
   }
-  GetContextFromTabImpl(tab, options, std::move(callback));
+  const bool withhold_blocked = base::FeatureList::IsEnabled(
+      actor::kGlicActorWithholdEnterpriseBlockedObservations);
+  UrlChangePolicy url_change_policy = UrlChangePolicy::kAllowSameDocument;
+  if (withhold_blocked) {
+    GlicKeyedService* glic_service =
+        GlicKeyedServiceFactory::GetGlicKeyedService(profile_);
+    if (!glic_service || !glic_service->HasActorPolicyChecker()) {
+      std::move(callback).Run(base::unexpected(GlicGetContextError{
+          GlicGetContextFromTabError::kPageContextNotEligible,
+          "enterprise policy checker unavailable"}));
+      return;
+    }
+    if (actor::IsWebContentsBlockedByEnterprisePolicy(
+            glic_service->actor_policy_checker(), *web_contents)) {
+      std::move(callback).Run(base::unexpected(GlicGetContextError{
+          GlicGetContextFromTabError::kPageContextNotEligible,
+          "blocked by enterprise policy"}));
+      return;
+    }
+    if (glic_service->actor_policy_checker().HasUrlPolicy()) {
+      url_change_policy = UrlChangePolicy::kFailOnChange;
+    }
+  }
+  GetContextFromTabImpl(tab, options, std::move(callback), url_change_policy);
 }
 
 void GlicSharingManagerImpl::GetImageBytes(
@@ -360,13 +424,6 @@ std::vector<raw_ptr<tabs::TabInterface>> GlicSharingManagerImpl::GetPinnedTabs()
   return pinned_tab_manager()->GetPinnedTabs();
 }
 
-void GlicSharingManagerImpl::SubscribeToPinCandidates(
-    mojom::GetPinCandidatesOptionsPtr options,
-    mojo::PendingRemote<mojom::PinCandidatesObserver> observer) {
-  pinned_tab_manager()->SubscribeToPinCandidates(std::move(options),
-                                                 std::move(observer));
-}
-
 void GlicSharingManagerImpl::OnConversationTurnSubmitted() {
   pinned_tab_manager()->OnAllPinnedTabsContextEvent(GlicPinnedTabContextEvent(
       GlicPinnedTabContextEventType::kConversationTurnSubmitted));
@@ -379,12 +436,13 @@ base::WeakPtr<GlicSharingManagerInternal> GlicSharingManagerImpl::GetWeakPtr() {
 void GlicSharingManagerImpl::GetContextFromTabImpl(
     tabs::TabInterface* tab,
     const mojom::TabContextOptions& options,
-    base::OnceCallback<void(GlicGetContextResult)> callback) {
+    base::OnceCallback<void(GlicGetContextResult)> callback,
+    UrlChangePolicy url_change_policy) {
   FetchPageContext(
       tab, options,
       base::BindOnce(&TransformFetcherResult).Then(std::move(callback)),
       /*progress_listener=*/nullptr,
-      /*is_screenshot_annotated=*/false);
+      /*is_screenshot_annotated=*/false, url_change_policy);
 }
 
 }  // namespace glic

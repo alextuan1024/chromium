@@ -2484,16 +2484,13 @@ void WebTransport::Init(const String& url_for_diagnostics,
         connector_.BindNewPipeAndPassReceiver(
             execution_context->GetTaskRunner(TaskType::kNetworking)));
 
-    std::optional<base::UnguessableToken> devtools_throttling_token;
-    probe::WillCreateWebTransport(execution_context,
-                                  &devtools_throttling_token);
     connector_->Connect(
         url_, std::move(fingerprints),
         options.hasProtocols() ? options.protocols() : Vector<String>(),
         BlinkCongestionControlToMojo(congestion_control_),
         anticipated_concurrent_incoming_unidirectional_streams_,
         anticipated_concurrent_incoming_bidirectional_streams_,
-        std::move(additional_headers), devtools_throttling_token,
+        std::move(additional_headers),
         handshake_client_receiver_.BindNewPipeAndPassRemote(
             execution_context->GetTaskRunner(TaskType::kNetworking)));
 
@@ -2804,13 +2801,13 @@ void WebTransport::OnCreateSendStreamResponse(
   if (!resolver || !create_stream_resolvers_.Take(resolver))
     return;
 
-  ScriptState::Scope scope(script_state_);
   if (!succeeded) {
-    resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-        script_state_->GetIsolate(), DOMExceptionCode::kNetworkError,
-        "Failed to create send stream."));
+    resolver->RejectWithDOMException(DOMExceptionCode::kNetworkError,
+                                     "Failed to create send stream.");
     return;
   }
+
+  ScriptState::Scope scope(script_state_);
 
   // TODO(crbug.com/487117768): Remove old SendStream path when
   // WebTransportSendGroup ships.
@@ -2869,14 +2866,14 @@ void WebTransport::OnCreateBidirectionalStreamResponse(
   if (!resolver || !create_stream_resolvers_.Take(resolver))
     return;
 
-  ScriptState::Scope scope(script_state_);
-  auto* isolate = script_state_->GetIsolate();
   if (!succeeded) {
-    resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-        isolate, DOMExceptionCode::kNetworkError,
-        "Failed to create bidirectional stream."));
+    resolver->RejectWithDOMException(DOMExceptionCode::kNetworkError,
+                                     "Failed to create bidirectional stream.");
     return;
   }
+
+  ScriptState::Scope scope(script_state_);
+  auto* isolate = script_state_->GetIsolate();
 
   auto* bidirectional_stream = MakeGarbageCollected<BidirectionalStream>(
       script_state_, this, stream_id, std::move(outgoing_producer),

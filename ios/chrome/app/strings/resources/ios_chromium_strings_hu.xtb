@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">Chromium-tipp: A Google Lens segítségével bármire rákereshet, amit csak meglát</translation>
 <translation id="2650312721222849884">Kapcsolja be a szinkronizálást, hogy bárhol hozzáférhessen a lapjaihoz, ahol a Chromiumot használja.</translation>
 <translation id="2684230048001240293">A Chromiumot alapértelmezett böngészőként beállítva az összes eszközén szinkronizálhatja a lapfüleket, jelszavakat és fizetési adatokat</translation>
+<translation id="2718579559592158649">Intézze el dolgait a Chromium automatikus böngészés funkciójával</translation>
 <translation id="2730884209570016437">A Chromium nem tudja használni a kamerát, mivel egy másik alkalmazás használja</translation>
 <translation id="2798503587425057129">Megnyitja a Chromium-olvasólistát.</translation>
 <translation id="28276745681323897"><ph name="BEGIN_LINK" />Kezelheti, hogy milyen Chromium-adatokat mentsen<ph name="END_LINK" /> a rendszer az Ön Google-fiókjába.
@@ -286,11 +287,11 @@ Megjegyzések:
 <translation id="6680609900732453726">Az eszközhitelesítéssel megőrizheti böngészése privát jellegét, amikor bezárja a Chromiumot.</translation>
 <translation id="6696512128741076907">Állítsa be a Chromiumot alapértelmezettként, hogy azonnal megnyithassa a más alkalmazásokból származó linkeket</translation>
 <translation id="6752854822223394465">A szervezete beállítja a Chromiumot…</translation>
-<translation id="6777348401413221846">Teljes képernyős videó arról, hogyan állítható be a Chromium alapértelmezettként: Nyissa meg a Chromium beállításait iOS rendszeren, koppintson az „Alapértelmezett böngésző” elemre, és válassza ki a Chromiumot.</translation>
 <translation id="6794054469102824109">Megnyitja a Chromium dinós játékát.</translation>
 <translation id="6820823224820483452">A Chromium nem tudta ellenőrizni az összes jelszót. Próbálkozzon újra holnap.</translation>
 <translation id="6830782797004194206">Gyorsabban bejelentkezhet a Chromium automatikus kitöltésével</translation>
 <translation id="6831043979455480757">Fordítás</translation>
+<translation id="6832746847700888936">A Gemini kipróbálása a Chromiumban</translation>
 <translation id="6852419005633611413">Gyorsabb hozzáférés a Chromiumhoz a főképernyő Dockjáról</translation>
 <translation id="6852799557929001644">Hozzáférhet Chromium-jelszavaihoz és még sok máshoz az erre az eszközre telepített más alkalmazásokban.</translation>
 <translation id="6911341667534646387">Továbbra is használhatja a Google-fiókjában lévő Chromium-adatokat</translation>
@@ -321,6 +322,7 @@ Csak az Ön összetett jelszava ismeretében tudja bárki is megtekinteni a titk
 <translation id="7531461704633548377">A Chromiumból</translation>
 <translation id="7554983317097061001">Chromium-tipp: Helyezze át a Chromiumot a Dockra</translation>
 <translation id="7576863740961052505">A Chromium beállításainak kezelése</translation>
+<translation id="7656340475565475526">A Chromium böngészhet Ön helyett</translation>
 <translation id="7674213385180944843">Nyissa meg a Beállítások &gt; Adatvédelem &gt; Kamera &gt; Chromium elemet, és kapcsolja be a kamerát.</translation>
 <translation id="7733418656985455268">Chromium-tipp: Kereshet a Lens segítségével</translation>
 <translation id="7747820849741499258">Keresés a Chromiumban</translation>
@@ -364,6 +366,7 @@ Csak az Ön összetett jelszava ismeretében tudja bárki is megtekinteni a titk
 <translation id="8663480472502753423">Chromium böngészője legyen mindig naprakész</translation>
 <translation id="8671588626059602995">Biztosíthatja, hogy az összes link mindig a Chromiumban nyíljon meg.</translation>
 <translation id="8685813584220679697">Jelentkezzen be erre a webhelyre és a Chromiumba.</translation>
+<translation id="86879825373524322">A Gemini a Chromiumban az automatikus böngészés funkciót használja a lapokon való munkavégzéshez, és hogy segítsen a különféle dolgok elintézésében, például időpontok foglalásában, bevásárlókosarak létrehozásában és egyebekben. Megmutatja az elvégzendő lépéseit, és megpróbál megerősítést kérni az érzékeny lépésekhez, mielőtt végrehajtaná őket. Bármikor leállíthatja, vagy átveheti az irányítást.</translation>
 <translation id="8697693743327341604">Ha kiválaszt egy javaslatot, vagy ha figyelmen kívül hagyja azt, a Chromium igazodik hozzá, hogy a jövőben relevánsabb javaslatokat jeleníthessen meg Önnek.</translation>
 <translation id="869832267508702259">Állítsa be a Chromiumot alapértelmezettként, hogy hozzáférhessen a Gemini statisztikáihoz, bárhol is böngésszen</translation>
 <translation id="8698780336333802489">Importálás a Chromiumba</translation>

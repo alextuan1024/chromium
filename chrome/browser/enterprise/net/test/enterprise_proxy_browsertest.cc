@@ -26,6 +26,7 @@
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
 #include "components/proxy_config/proxy_prefs.h"
+#include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
@@ -1118,6 +1119,158 @@ IN_PROC_BROWSER_TEST_F(EnterpriseProxyBrowserTest,
   EXPECT_TRUE(proxy2->was_accessed());
   EXPECT_TRUE(proxy2->was_auth_header_received());
   EXPECT_EQ(1u, origin_request_count());
+}
+
+// Verifies that when dynamic proxy routing rules match the Gaia OAuth2 host
+// (`kGaiaHost`) in addition to `kDestinationHost` with no cached access token,
+// Android acquires the OAuth2 token out-of-band via OS `AccountManagerFacade`
+// without looping on a 407 proxy challenge.
+// TODO(crbug.com/532559920): Enable on Desktop once OAuth2 token fetches bypass
+// proxy authentication loops when Gaia matches proxy routing rules.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_AuthenticatesWhenGaiaTokenEndpointMatchesProxyRoute \
+  AuthenticatesWhenGaiaTokenEndpointMatchesProxyRoute
+#else
+#define MAYBE_AuthenticatesWhenGaiaTokenEndpointMatchesProxyRoute \
+  DISABLED_AuthenticatesWhenGaiaTokenEndpointMatchesProxyRoute
+#endif
+IN_PROC_BROWSER_TEST_F(
+    EnterpriseProxyBrowserTest,
+    MAYBE_AuthenticatesWhenGaiaTokenEndpointMatchesProxyRoute) {
+  signin::DisableAccessTokenFetchRetries(GetIdentityManager());
+  SetPvdJsonForDomain(
+      kTestPvdDomain,
+      BuildValidPvdJson(kTestPvdDomain,
+                        default_proxy_server().host_port_pair().ToString(),
+                        {kDestinationHost, kGaiaHost},
+                        /*require_auth=*/true));
+
+  base::ListValue domains;
+  domains.Append(CreateDomainPolicyEntry(kTestPvdDomain, /*use_oauth=*/false));
+  SetUserProxyProvisioningDomains(std::move(domains));
+  WaitForDynamicRoutesReady();
+
+  EvictCachedProxyAccessToken();
+
+  GURL destination_url = GetOriginURL(kDestinationHost, "/simple.html");
+  EXPECT_TRUE(chrome_test_utils::NavigateToURL(
+      chrome_test_utils::GetActiveWebContents(this), destination_url));
+  EXPECT_TRUE(was_proxy_accessed());
+  EXPECT_TRUE(was_auth_header_received());
+  EXPECT_GE(GetTokenFetchRequestCount(), 1u);
+}
+
+// Verifies end-to-end that when a PvD refresh mutates a proxy endpoint's
+// `extra-headers`, `EnterpriseProxyServiceFactory`'s `FlushProxyStateCallback`
+// clears cached proxy credentials (`ClearHttpAuthCache`) and closes active
+// tunnels (`CloseAllConnections`) so subsequent navigations open a fresh
+// CONNECT tunnel carrying the updated header value.
+IN_PROC_BROWSER_TEST_F(
+    EnterpriseProxyBrowserTest,
+    FlushesProxyAuthCacheAndConnectionsOnExtraHeadersUpdate) {
+  auto make_pvd_json = [&](const char* resource_key) {
+    return base::StringPrintf(
+        R"({
+          "identifier": "%s",
+          "proxies": [{
+            "protocol": "https-connect",
+            "identity": "proxy1",
+            "proxy": "%s",
+            "google_chrome": {
+              "auth": {
+                "type": "profile_bearer_token",
+                "scope": "cloud_secure_gateway"
+              },
+              "extra-headers": [{
+                "key": "x-resource-key",
+                "constant": "%s"
+              }]
+            }
+          }],
+          "proxy-match": [{
+            "proxies": ["proxy1"],
+            "domains": ["%s"]
+          }]
+        })",
+        kTestPvdDomain,
+        default_proxy_server().host_port_pair().ToString().c_str(),
+        resource_key, kDestinationHost);
+  };
+
+  auto decode_basic_username = [](const std::string& auth_header) {
+    EXPECT_TRUE(auth_header.starts_with("Basic "));
+    std::string decoded_creds;
+    EXPECT_TRUE(base::Base64Decode(auth_header.substr(6), &decoded_creds));
+    size_t colon_pos = decoded_creds.find(':');
+    EXPECT_NE(std::string::npos, colon_pos);
+    if (colon_pos == std::string::npos) {
+      return std::string();
+    }
+    EXPECT_EQ(decoded_creds.substr(colon_pos + 1), kExpectedAccessToken);
+    return decoded_creds.substr(0, colon_pos);
+  };
+
+  SetPvdJsonForDomain(kTestPvdDomain, make_pvd_json("resource-v1"));
+  base::ListValue domains;
+  domains.Append(CreateDomainPolicyEntry(kTestPvdDomain, /*use_oauth=*/false));
+  SetUserProxyProvisioningDomains(std::move(domains));
+  WaitForDynamicRoutesReady();
+
+  content::WebContents* web_contents =
+      chrome_test_utils::GetActiveWebContents(this);
+  EXPECT_TRUE(chrome_test_utils::NavigateToURL(
+      web_contents, GetOriginURL(kDestinationHost, "/simple.html?v=1")));
+  EXPECT_TRUE(was_proxy_accessed());
+  EXPECT_FALSE(default_proxy_server().tunneled_targets().empty());
+  EXPECT_TRUE(was_auth_header_received());
+  EXPECT_EQ("x-resource-key=resource-v1",
+            decode_basic_username(last_received_auth_header()));
+
+  const size_t initial_resolved_challenges =
+      net_log_observer()
+          .GetEntriesWithType(
+              net::NetLogEventType::ENTERPRISE_PROXY_AUTH_CHALLENGE_RESOLVED)
+          .size();
+  ASSERT_GE(initial_resolved_challenges, 1u);
+
+  // Update the PvD response to mutate `x-resource-key` while keeping the same
+  // proxy host/port and destination rule, then refresh and wait until the
+  // post-refresh flush completes (`IsRefreshInProgress()` becomes false).
+  SetPvdJsonForDomain(kTestPvdDomain, make_pvd_json("resource-v2"));
+  const size_t prior_pvd_requests = GetPvdRequestCountForDomain(kTestPvdDomain);
+  default_proxy_server().ResetStats();
+
+  enterprise_net::EnterpriseProxyService* service = GetEnterpriseProxyService();
+  ASSERT_TRUE(service);
+  service->ForceRefreshAllConfigs();
+  ASSERT_TRUE(base::test::RunUntil([this, service, prior_pvd_requests]() {
+    return GetPvdRequestCountForDomain(kTestPvdDomain) > prior_pvd_requests &&
+           !service->IsRefreshInProgress() &&
+           service->GetProvisioningDomainConfigs().size() == 1u &&
+           service->GetProvisioningDomainConfigs()[0].state ==
+               enterprise_net::ProvisioningDomainProxyConfig::State::kValid;
+  }));
+  ProfileNetworkContextServiceFactory::GetForContext(
+      chrome_test_utils::GetProfile(this))
+      ->FlushProxyConfigMonitorForTesting();
+
+  // Navigating again to the same destination must open a fresh CONNECT tunnel
+  // (previous keep-alive tunnel closed) and answer a fresh 407 challenge with
+  // the updated `x-resource-key=resource-v2` header (stale HttpAuthCache entry
+  // cleared).
+  EXPECT_TRUE(chrome_test_utils::NavigateToURL(
+      web_contents, GetOriginURL(kDestinationHost, "/simple.html?v=2")));
+  EXPECT_TRUE(was_proxy_accessed());
+  EXPECT_FALSE(default_proxy_server().tunneled_targets().empty());
+  EXPECT_TRUE(was_auth_header_received());
+  EXPECT_EQ("x-resource-key=resource-v2",
+            decode_basic_username(last_received_auth_header()));
+  EXPECT_GT(
+      net_log_observer()
+          .GetEntriesWithType(
+              net::NetLogEventType::ENTERPRISE_PROXY_AUTH_CHALLENGE_RESOLVED)
+          .size(),
+      initial_resolved_challenges);
 }
 
 }  // namespace enterprise::test

@@ -9,6 +9,8 @@
 #include <string>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/escape.h"
 #include "base/strings/strcat.h"
@@ -96,7 +98,7 @@ PasswordProtectionRequest::PasswordProtectionRequest(
       matching_reused_credentials_(matching_reused_credentials),
       trigger_type_(type),
       password_field_exists_(password_field_exists),
-      password_protection_service_(pps),
+      password_protection_service_(pps ? pps->GetWeakPtr() : nullptr),
       request_timeout_in_ms_(request_timeout_in_ms),
       is_modal_warning_showing_(false),
       otp_phishing_verdict_callback_(std::move(otp_phishing_verdict_callback)) {
@@ -110,19 +112,23 @@ PasswordProtectionRequest::PasswordProtectionRequest(
          password_type_ != PasswordType::SAVED_PASSWORD ||
          !matching_reused_credentials_.empty());
   request_proto_->set_trigger_type(trigger_type_);
-  *request_proto_->mutable_url_display_experiment() =
-      pps->GetUrlDisplayExperiment();
 }
 
 PasswordProtectionRequest::~PasswordProtectionRequest() = default;
 
 void PasswordProtectionRequest::Start() {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_) {
+    return;
+  }
   CheckAllowlist();
 }
 
 void PasswordProtectionRequest::CheckAllowlist() {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_) {
+    return;
+  }
 
   // In order to send pings for about:blank, we skip the allowlist check for
   // URLs with unsupported schemes.
@@ -146,6 +152,9 @@ void PasswordProtectionRequest::CheckAllowlist() {
 
 void PasswordProtectionRequest::OnAllowlistCheckDone(bool match_allowlist) {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_) {
+    return;
+  }
   if (match_allowlist) {
     if (password_protection_service_->CanSendSamplePing()) {
       FillRequestProto(/*is_sampled_ping=*/true);
@@ -162,6 +171,9 @@ void PasswordProtectionRequest::OnAllowlistCheckDone(bool match_allowlist) {
 
 void PasswordProtectionRequest::CheckCachedVerdicts() {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished()) {
+    return;
+  }
   if (!password_protection_service_) {
     Finish(RequestOutcome::SERVICE_DESTROYED, nullptr);
     return;
@@ -222,7 +234,7 @@ void PasswordProtectionRequest::FillRequestProto(bool is_sampled_ping) {
       password_protection_service_->UserClickedThroughSBInterstitial(this);
   request_proto_->set_clicked_through_interstitial(
       clicked_through_interstitial);
-  request_proto_->set_content_type(*mime_type_);
+  request_proto_->set_content_type(mime_type_);
 
 #if BUILDFLAG(FULL_SAFE_BROWSING)
   if (password_protection_service_->IsExtendedReporting() &&
@@ -314,6 +326,9 @@ bool PasswordProtectionRequest::IsVisualFeaturesEnabled() {
 
 void PasswordProtectionRequest::SendRequest() {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_) {
+    return;
+  }
   if (password_protection_service_->CanGetAccessToken() &&
       password_protection_service_->token_fetcher()) {
     password_protection_service_->token_fetcher()->Start(base::BindOnce(
@@ -327,6 +342,9 @@ void PasswordProtectionRequest::SendRequest() {
 void PasswordProtectionRequest::SendRequestWithToken(
     const std::string& access_token) {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_) {
+    return;
+  }
 
   MaybeAddPingToWebUI(access_token);
 
@@ -352,6 +370,7 @@ void PasswordProtectionRequest::SendRequestWithToken(
             "URL and referrer of the current page, password form action, and "
             "iframe structure."
           destination: GOOGLE_OWNED_SERVICE
+          legacy_api_url: "https://sb-ssl.google.com/safebrowsing/clientreport/login"
         }
         policy {
           cookies_allowed: YES
@@ -394,10 +413,9 @@ void PasswordProtectionRequest::SendRequestWithToken(
 void PasswordProtectionRequest::StartTimeout() {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
 
-  // If request is not done withing 10 seconds, we cancel this request.
-  // The weak pointer used for the timeout will be invalidated (and
-  // hence would prevent the timeout) if the check completes on time and
-  // execution reaches Finish().
+  // If request is not done within 10 seconds, we cancel this request.
+  // If the check completes before the timeout fires, Cancel(true) will be a
+  // no-op because `is_finished()` is true.
   ui_task_runner()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(&PasswordProtectionRequest::Cancel, AsWeakPtr(), true),
@@ -407,6 +425,9 @@ void PasswordProtectionRequest::StartTimeout() {
 void PasswordProtectionRequest::OnURLLoaderComplete(
     std::optional<std::string> response_body) {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished() || !password_protection_service_ || !url_loader_) {
+    return;
+  }
   int response_code = 0;
   if (url_loader_->ResponseInfo() && url_loader_->ResponseInfo()->headers) {
     response_code = url_loader_->ResponseInfo()->headers->response_code();
@@ -439,7 +460,22 @@ void PasswordProtectionRequest::Finish(
     RequestOutcome outcome,
     std::unique_ptr<LoginReputationClientResponse> response) {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  if (is_finished()) {
+    return;
+  }
+  state_ = outcome == RequestOutcome::CANCELED ? RequestState::kCanceled
+                                               : RequestState::kFinished;
+
+  // Keep `this` alive until RequestFinished() and all subclass overrides
+  // return, as RequestFinished() removes `this` from `pending_requests_`.
+  scoped_refptr<PasswordProtectionRequest> self(this);
   tracker_.TryCancelAll();
+  url_loader_.reset();
+
+  if (!password_protection_service_) {
+    otp_phishing_verdict_callback_.reset();
+    return;
+  }
 
   // If the request is canceled, the PasswordProtectionServiceBase is already
   // partially destroyed, and we won't be able to log accurate metrics.
@@ -466,31 +502,63 @@ void PasswordProtectionRequest::Finish(
                                    response->verdict_type());
     }
   }
-
-  // A CSD allowlist match means the site is trusted. Other outcomes without a
-  // response are not reported: a bool cannot tell a failed check from phishing.
-  if (otp_phishing_verdict_callback_ &&
-      (response || outcome == RequestOutcome::MATCHED_ALLOWLIST)) {
+  base::OnceClosure run_otp_callback;
+  // A CSD allowlist match means the site is trusted. On cancellation, the tab
+  // or the service is going away, so nobody waits for the verdict.
+  if (otp_phishing_verdict_callback_ && outcome != RequestOutcome::CANCELED) {
     bool is_phishing =
         response &&
         (response->verdict_type() == LoginReputationClientResponse::PHISHING ||
          response->verdict_type() ==
              LoginReputationClientResponse::LOW_REPUTATION);
-    OtpPhishingVerdictCallback callback =
-        std::move(*otp_phishing_verdict_callback_);
+    OtpPhishingVerdict verdict = OtpPhishingVerdict::kCheckFailed;
+    if (is_phishing) {
+      verdict = OtpPhishingVerdict::kPhishing;
+    } else if ((response && response->verdict_type() ==
+                                LoginReputationClientResponse::SAFE) ||
+               outcome == RequestOutcome::MATCHED_ALLOWLIST) {
+      verdict = OtpPhishingVerdict::kNotPhishing;
+    }
+    run_otp_callback =
+        base::BindOnce(std::move(*otp_phishing_verdict_callback_), verdict);
     otp_phishing_verdict_callback_.reset();
-    std::move(callback).Run(is_phishing);
   }
 
-  password_protection_service_->RequestFinished(this, outcome,
-                                                std::move(response));
+  if (password_protection_service_) {
+    password_protection_service_->RequestFinished(this, outcome,
+                                                  std::move(response));
+  }
+  // Run last: RequestFinished() caches the verdict and may delete `this`.
+  if (run_otp_callback) {
+    std::move(run_otp_callback).Run();
+  }
 }
 
 void PasswordProtectionRequest::Cancel(bool timed_out) {
   DCHECK(ui_task_runner()->RunsTasksInCurrentSequence());
+  scoped_refptr<PasswordProtectionRequest> self(this);
   url_loader_.reset();
-  Finish(timed_out ? RequestOutcome::TIMEDOUT : RequestOutcome::CANCELED,
-         nullptr);
+  if (timed_out) {
+    if (is_finished()) {
+      return;
+    }
+    Finish(RequestOutcome::TIMEDOUT, nullptr);
+    return;
+  }
+
+  if (state_ == RequestState::kCanceled) {
+    return;
+  }
+  const bool was_pending = !is_finished();
+  is_modal_warning_showing_ = false;
+  if (was_pending) {
+    Finish(RequestOutcome::CANCELED, nullptr);
+  } else {
+    state_ = RequestState::kCanceled;
+    if (password_protection_service_) {
+      password_protection_service_->RemoveWarningRequest(this);
+    }
+  }
 }
 
 }  // namespace safe_browsing

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "chrome/browser/selection/mojom/action.mojom-shared.h"
 #include "chrome/browser/selection/suggestion.h"
 
 namespace optimization_guide::proto {
@@ -17,6 +18,8 @@ enum SmartSelectionToolId : int;
 }  // namespace optimization_guide::proto
 
 namespace selection {
+
+struct PageContextWithSelection;
 
 // Interface for Chrome features to register as suggestion tools.
 class SuggestionTool {
@@ -31,10 +34,15 @@ class SuggestionTool {
   // can invoke).
   virtual std::vector<std::string> GetCapabilities() const;
 
+  // Returns whether this tool may be advertised and executed when
+  // `endpoint_id` is the active prompt endpoint.
+  virtual bool IsAllowedForEndpoint(
+      mojom::PromptEndpointId endpoint_id) const = 0;
+
   // Turns the `server_suggestion` into a `Suggestion`. That is, it acts as a
   // factory function for suggestions that used this tool.
   virtual std::unique_ptr<Suggestion> CreateSuggestion(
-      const AreaOfInterest& processed_area,
+      const PageContextWithSelection& context,
       const optimization_guide::proto::SmartSelectionSuggestion&
           server_suggestion) = 0;
 };

@@ -5,21 +5,23 @@
 #ifndef CHROME_BROWSER_ACTOR_TRANSPORT_ACTOR_KEYED_SERVICE_ADAPTER_H_
 #define CHROME_BROWSER_ACTOR_TRANSPORT_ACTOR_KEYED_SERVICE_ADAPTER_H_
 
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
-#include <vector>
 
-#include "base/containers/flat_map.h"
+#include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
 #include "chrome/browser/actor/actor_keyed_service_proto_wrapper.h"
-#include "chrome/browser/actor/actor_task_delegate.h"
+#include "chrome/browser/actor/actuation_flow_logger.h"
+#include "chrome/browser/actor/transport/actuation_yield_coordinator.h"
+#include "chrome/browser/actor/transport/browser_actuator_actor_flow_delegate.h"
+#include "chrome/browser/actor/transport/browser_actuator_actor_task_delegate.h"
+#include "chrome/browser/actor/transport/tab_context_item_uploader.h"
 #include "components/actor/core/task_id.h"
 #include "components/actor/transport/actuation_delegate.h"
-#include "components/autofill/core/browser/integrators/actor/actor_form_filling_types.h"
-#include "components/password_manager/core/browser/actor_login/actor_login_types.h"
-#include "components/tabs/public/tab_interface.h"
-#include "ui/gfx/image/image.h"
-#include "url/origin.h"
 
 namespace actor {
 
@@ -28,17 +30,28 @@ class ObservationConfig;
 }  // namespace proto
 
 class ActorKeyedService;
-class AutofillSelectionDialogEventHandler;
+class ActorTask;
 class EnterprisePolicyChecker;
 
 // Adapts ActorKeyedService to the ActuationDelegate interface used by
 // ActuationTransportHandler.
-class ActorKeyedServiceAdapter : public ActuationDelegate,
-                                 public ActorTaskDelegate {
+class ActorKeyedServiceAdapter : public ActuationDelegate {
  public:
+  // `actor_service` and `enterprise_policy_checker` must be non-null and
+  // outlive this adapter. `transport_session_id` identifies the transport
+  // session this adapter serves; every task it starts is tagged with it. Must
+  // not be empty. `flow_log_sink` receives flushed actuation flow batches; it
+  // may be null to disable flow logging, and may be invoked during task
+  // teardown and profile shutdown. Passing nullptr for
+  // `tab_context_item_uploader` causes credential selection requests to fail
+  // the task as unsupported instead of yielding.
   ActorKeyedServiceAdapter(
       ActorKeyedService* actor_service,
-      const EnterprisePolicyChecker* enterprise_policy_checker);
+      const EnterprisePolicyChecker* enterprise_policy_checker,
+      std::string transport_session_id,
+      ActuationFlowLogger::FlowSink flow_log_sink = {},
+      std::unique_ptr<TabContextItemUploader> tab_context_item_uploader =
+          nullptr);
   ActorKeyedServiceAdapter(const ActorKeyedServiceAdapter&) = delete;
   ActorKeyedServiceAdapter& operator=(const ActorKeyedServiceAdapter&) = delete;
   ~ActorKeyedServiceAdapter() override;
@@ -58,38 +71,9 @@ class ActorKeyedServiceAdapter : public ActuationDelegate,
   void Act(TaskId task_id,
            const proto::PerformActionsRequest& request,
            ActCallback callback) override;
-
-  // ActorTaskDelegate:
-  void OnTabAddedToTask(TaskId task_id,
-                        const tabs::TabInterface::Handle& tab_handle) override;
-  void OnTaskTabsVisibilityChanged(TaskId task_id,
-                                   bool has_visible_tab) override;
-  void RequestToShowCredentialSelectionDialog(
-      TaskId task_id,
-      const base::flat_map<std::string, gfx::Image>& icons,
-      const std::vector<actor_login::Credential>& credentials,
-      CredentialSelectedCallback callback) override;
-  void RequestToShowUserConfirmationDialog(
-      TaskId task_id,
-      const url::Origin& navigation_origin,
-      bool for_blocklisted_origin,
-      UserConfirmationDialogCallback callback) override;
-  void RequestToConfirmNavigation(
-      TaskId task_id,
-      const url::Origin& navigation_origin,
-      NavigationConfirmationCallback callback) override;
-  void RequestToShowAutofillSuggestionsDialog(
-      TaskId task_id,
-      std::vector<autofill::ActorFormFillingRequest> requests,
-      base::WeakPtr<AutofillSelectionDialogEventHandler> event_handler,
-      AutofillSuggestionSelectedCallback callback) override;
-  void RequestToShowGmailOtpOptInDialog(
-      TaskId task_id,
-      GmailOtpOptInCallback callback) override;
-  void RequestToShowGmailOtpConfirmationDialog(
-      TaskId task_id,
-      const std::string& verification_code,
-      GmailOtpConfirmationCallback callback) override;
+  void ResolveYield(TaskId task_id,
+                    const proto::ResolveYieldRequest& request,
+                    ResolveYieldCallback callback) override;
 
  private:
   friend class ActorKeyedServiceAdapterTest;
@@ -104,11 +88,61 @@ class ActorKeyedServiceAdapter : public ActuationDelegate,
       optimization_guide::proto::ActionsResult result,
       const proto::ObservationConfig* observation_config);
 
+  // Returns the flow logger of `task_id`, or nullptr if the task is gone or
+  // does not log flows.
+  ActuationFlowLogger* GetFlowLogger(TaskId task_id) const;
+
+  // Starts the next turn of this transport session and returns its index.
+  int32_t StartNextSessionTurn();
+
+  // Logs the start of a turn of `action_count` actions for `task_id`. Returns
+  // false if the task cannot accept a turn or has no flow logger.
+  bool LogTurnStart(TaskId task_id, int32_t action_count);
+
+  // Runs `callback` with the observations collected after a resume.
+  void OnObservationsCollectedForResume(
+      TaskId task_id,
+      base::TimeTicks start_time,
+      std::optional<proto::ObservationConfig> observation_config,
+      ResumeTaskCallback callback,
+      optimization_guide::proto::ActionsResult result);
+
+  void OnActionsPerformed(TaskId task_id,
+                          base::TimeTicks start_time,
+                          bool turn_started,
+                          ActuationFlowLogger::Actions actions,
+                          ActuationYieldCoordinator::StartedAct started_act,
+                          optimization_guide::proto::ActionsResult result);
+  void OnTaskStateChanged(ActorTask& task);
+  void OnYieldBegan(TaskId task_id);
+  void OnYieldResolved(TaskId task_id);
+  void OnYieldCancelled(TaskId task_id);
+
   // ActorKeyedService and EnterprisePolicyChecker outlive this adapter.
   raw_ptr<ActorKeyedService> actor_service_;
   raw_ptr<const EnterprisePolicyChecker> enterprise_policy_checker_;
+  const std::string transport_session_id_;
+  const ActuationFlowLogger::FlowSink flow_log_sink_;
+  // Index of the latest turn in this transport session. Valid once
+  // `has_started_any_turn_` is true.
+  int32_t session_turn_index_ = 0;
+  bool has_started_any_turn_ = false;
   ActorKeyedServiceProtoWrapper actor_keyed_service_proto_wrapper_{
       actor_service_};
+  BrowserActuatorActorFlowDelegate flow_delegate_;
+  // Must be declared after `actor_service_`, `flow_log_sink_`, and
+  // `actor_keyed_service_proto_wrapper_`, and before
+  // `task_state_changed_subscription_` and `weak_ptr_factory_`. Its yield
+  // callbacks use `base::Unretained(this)`, so it must be destroyed after
+  // state callbacks unsubscribe and before the members those callbacks use.
+  // The wrapper owns in-flight completion closures that hold `StartedAct`
+  // tokens, so destroying `yield_coordinator_` first ensures dropped tokens
+  // do not invoke `ActCallback`s during adapter destruction.
+  ActuationYieldCoordinator yield_coordinator_;
+  // Declared after `yield_coordinator_` so `yield_coordinator_` outlives
+  // `task_delegate_` and its in-flight uploads tear down before yield state.
+  BrowserActuatorActorTaskDelegate task_delegate_;
+  base::CallbackListSubscription task_state_changed_subscription_;
   base::WeakPtrFactory<ActorKeyedServiceAdapter> weak_ptr_factory_{this};
 };
 

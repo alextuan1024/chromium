@@ -4,7 +4,7 @@
 
 import 'chrome://new-tab-page/lazy_load.js';
 
-import {ActionChipsRetrievalState} from 'chrome://new-tab-page/lazy_load.js';
+import {ActionChipsRetrievalState, resetRequestTimingRecordedForTesting} from 'chrome://new-tab-page/lazy_load.js';
 import type {ActionChipClickDetail, ActionChipsElement} from 'chrome://new-tab-page/lazy_load.js';
 import {ActionChipsHandlerRemote, actionChipsProxyFactory, IconType, InputSource, QueryActionOverride, SearchboxOverride, SuggestInventory} from 'chrome://new-tab-page/new_tab_page.js';
 import type {ActionChip, ActionChipsPageRemote as PageRemote, TabInfo} from 'chrome://new-tab-page/new_tab_page.js';
@@ -41,7 +41,7 @@ suite('NewTabPageActionChipsTest', () => {
         preselectedTool: ToolMode.kUnspecified,
         preferredInventory: null,
         preselectedModel: ModelMode.kUnspecified,
-        queryActionOverride: null,
+        queryActionOverride: QueryActionOverride.kPaste,
         searchboxOverride: null,
       },
       suggestion: 'Suggestion for recent tab',
@@ -62,7 +62,7 @@ suite('NewTabPageActionChipsTest', () => {
         preselectedTool: ToolMode.kImageGen,
         preferredInventory: null,
         preselectedModel: ModelMode.kUnspecified,
-        queryActionOverride: null,
+        queryActionOverride: QueryActionOverride.kPaste,
         searchboxOverride: null,
       },
       suggestion: 'Suggestion for image',
@@ -78,7 +78,7 @@ suite('NewTabPageActionChipsTest', () => {
         preselectedTool: ToolMode.kDeepSearch,
         preferredInventory: null,
         preselectedModel: ModelMode.kUnspecified,
-        queryActionOverride: null,
+        queryActionOverride: QueryActionOverride.kPaste,
         searchboxOverride: null,
       },
       suggestion: 'Suggestion for deep search',
@@ -101,7 +101,7 @@ suite('NewTabPageActionChipsTest', () => {
     windowTimestampStart: number;
     windowTimestampEnd: number;
     prefersReducedMotion: boolean;
-    disablementContextMenuEnabled: boolean;
+    isAndroid: boolean;
     ntpSmallActionChipsEnabled: boolean;
     ntpSmallActionChipsUncappedWidthEnabled: boolean;
   }
@@ -113,24 +113,22 @@ suite('NewTabPageActionChipsTest', () => {
       windowTimestampStart: Date.now().valueOf(),
       windowTimestampEnd: Date.now().valueOf() + 1,
       prefersReducedMotion: false,
-      disablementContextMenuEnabled: true,
+      isAndroid: false,
       ntpSmallActionChipsEnabled: false,
       ntpSmallActionChipsUncappedWidthEnabled: false,
     };
     const options = {...defaultOptions, ...providedOptions};
-    const actionChips: ActionChip[] = options.actionChips.map(
-        ({fuseboxAction, ...chip}) => ({
-          ...chip,
-          suggestTemplateInfo: createSuggestTemplateInfo({
-            ...chip.suggestTemplateInfo,
-            fuseboxAction: fuseboxAction ? createFuseboxAction({
-              preselectedTool: ToolMode.kUnspecified,
-              preselectedModel: ModelMode.kUnspecified,
-              ...fuseboxAction,
-            }) :
-                                           null,
-          }),
-        }));
+    const actionChips: ActionChip[] =
+        options.actionChips.map(({fuseboxAction, ...chip}) => {
+          return {
+            ...chip,
+            suggestTemplateInfo: createSuggestTemplateInfo({
+              ...chip.suggestTemplateInfo,
+              fuseboxAction:
+                  fuseboxAction ? createFuseboxAction(fuseboxAction) : null,
+            }),
+          };
+        });
     handler.setResultMapperFor('startActionChipsRetrieval', () => {
       pageRemote.onActionChipsChanged(actionChips);
       pageRemote.$.flushForTesting();
@@ -141,8 +139,7 @@ suite('NewTabPageActionChipsTest', () => {
 
     loadTimeData.overrideValues({
       addTabUploadDelayOnActionChipClick: true,
-      ntpNextDisablementContextMenuEnabled:
-          options.disablementContextMenuEnabled,
+      isAndroid: options.isAndroid,
       ntpSmallActionChipsEnabled: options.ntpSmallActionChipsEnabled,
       ntpSmallActionChipsUncappedWidthEnabled:
           options.ntpSmallActionChipsUncappedWidthEnabled,
@@ -220,6 +217,8 @@ suite('NewTabPageActionChipsTest', () => {
     assertEquals(1, event.detail.files.length);
     assertDeepEquals(expectedTab, event.detail.files[0]);
     assertEquals(undefined, event.detail.fuseboxAction);
+    assertEquals(
+        'RecentTabChip', await handler.whenCalled('activateMetricsFunnel'));
   });
 
   test('recent tab chip renders favicon', async () => {
@@ -325,15 +324,17 @@ suite('NewTabPageActionChipsTest', () => {
             IconType.kImageCreate,
           ];
           await initializeChips({
-            actionChips: iconTypes.map(typeIcon => ({
-                                         suggestTemplateInfo: {
-                                           typeIcon,
-                                           primaryText: 'Title',
-                                           secondaryText: '',
-                                         },
-                                         suggestion: 'Suggestion',
-                                         tab: null,
-                                       })),
+            actionChips: iconTypes.map(typeIcon => {
+              return {
+                suggestTemplateInfo: {
+                  typeIcon,
+                  primaryText: 'Title',
+                  secondaryText: '',
+                },
+                suggestion: 'Suggestion',
+                tab: null,
+              };
+            }),
           });
 
           const icons =
@@ -357,6 +358,7 @@ suite('NewTabPageActionChipsTest', () => {
           secondaryText: '',
         },
         fuseboxAction: {
+          preselectedTool: ToolMode.kImageGen,
           queryActionOverride: QueryActionOverride.kDefault,
         },
         suggestion: 'click-direct',
@@ -369,6 +371,7 @@ suite('NewTabPageActionChipsTest', () => {
           secondaryText: '',
         },
         fuseboxAction: {
+          preselectedTool: ToolMode.kImageGen,
           queryActionOverride: QueryActionOverride.kPaste,
         },
         suggestion: 'click-paste',
@@ -387,13 +390,44 @@ suite('NewTabPageActionChipsTest', () => {
     chip0.click();
     assertEquals(
         'click-direct', (await handler.whenCalled('navigateToAim'))[0]);
+    assertEquals(0, handler.getCallCount('activateMetricsFunnel'));
 
     const whenActionChipClicked = eventToPromise<ActionChipClickEvent>(
         'action-chip-click', document.body);
     chip1.click();
     const event = await whenActionChipClicked;
     assertEquals('click-paste', event.detail.suggestion);
+    assertEquals(
+        'CreateImageChip', await handler.whenCalled('activateMetricsFunnel'));
   });
+
+  test(
+      'skips funnel activation for unspecified searchboxOverride', async () => {
+        await initializeChips({
+          actionChips: [{
+            suggestTemplateInfo: {
+              typeIcon: IconType.kBanana,
+              primaryText: 'Unsupported surface',
+              secondaryText: '',
+            },
+            fuseboxAction: {
+              preselectedTool: ToolMode.kImageGen,
+              searchboxOverride: SearchboxOverride.kUnspecified,
+            },
+            suggestion: 'unsupported-surface',
+            tab: null,
+          }],
+        });
+
+        const chip =
+            chips.shadowRoot.querySelector<HTMLDivElement>('.icon-type-banana');
+        assertTrue(!!chip);
+        const whenActionChipClicked = eventToPromise<ActionChipClickEvent>(
+            'action-chip-click', document.body);
+        chip.click();
+        await whenActionChipClicked;
+        assertEquals(0, handler.getCallCount('activateMetricsFunnel'));
+      });
 
   suite('metrics collection', () => {
     let metrics: MetricsTracker;
@@ -437,6 +471,7 @@ suite('NewTabPageActionChipsTest', () => {
         preselectedTool: ToolMode.kImageGen,
       },
       suggestion: 'Suggestion for image',
+      expectedFunnel: 'CreateImageChip',
     },
      {
        name: 'deep search',
@@ -446,6 +481,7 @@ suite('NewTabPageActionChipsTest', () => {
          preselectedTool: ToolMode.kDeepSearch,
        },
        suggestion: 'Suggestion for deep search',
+       expectedFunnel: 'DeepSearchChip',
      },
      {
        name: 'tab context',
@@ -453,6 +489,7 @@ suite('NewTabPageActionChipsTest', () => {
        iconClass: '.icon-type-favicon',
        fuseboxAction: {},
        suggestion: 'Suggestion for recent tab',
+       expectedFunnel: 'RecentTabChip',
      },
      {
        name: 'deep dive',
@@ -460,6 +497,7 @@ suite('NewTabPageActionChipsTest', () => {
        iconClass: '.icon-type-sub-arrow-right',
        fuseboxAction: {},
        suggestion: 'Suggestion for deep dive',
+       expectedFunnel: 'DeepDiveChip',
      },
      {
        name: 'canvas',
@@ -469,6 +507,7 @@ suite('NewTabPageActionChipsTest', () => {
          preselectedTool: ToolMode.kCanvas,
        },
        suggestion: 'Suggestion for canvas',
+       expectedFunnel: 'CanvasChip',
      },
      {
        name: 'conversation starter',
@@ -480,6 +519,7 @@ suite('NewTabPageActionChipsTest', () => {
          searchboxOverride: SearchboxOverride.kComposebox,
        },
        suggestion: '',
+       expectedFunnel: 'PromptSuggestionChip',
      },
      {
        name: 'brainstorm',
@@ -489,6 +529,7 @@ suite('NewTabPageActionChipsTest', () => {
          preferredInventory: SuggestInventory.kBrainstorm,
        },
        suggestion: '',
+       expectedFunnel: undefined,
      },
      {
        name: 'attach file',
@@ -498,6 +539,7 @@ suite('NewTabPageActionChipsTest', () => {
          preselectedInputSource: InputSource.kInputSourceGallery,
        },
        suggestion: '',
+       expectedFunnel: undefined,
      },
      {
        name: 'help me learn',
@@ -507,6 +549,7 @@ suite('NewTabPageActionChipsTest', () => {
          preferredInventory: SuggestInventory.kHelpMeLearn,
        },
        suggestion: '',
+       expectedFunnel: undefined,
      },
      {
        name: 'write or edit',
@@ -516,15 +559,19 @@ suite('NewTabPageActionChipsTest', () => {
          preferredInventory: SuggestInventory.kWriteOrEdit,
        },
        suggestion: '',
+       expectedFunnel: undefined,
      },
-    ].forEach(({name, iconType, iconClass, fuseboxAction, suggestion}) => {
+    ].forEach(({
+                name,
+                iconType,
+                iconClass,
+                fuseboxAction,
+                suggestion,
+                expectedFunnel,
+              }) => {
       test(`${name} chip triggers chip click event`, async () => {
-        const expectedFuseboxAction = fuseboxAction ? createFuseboxAction({
-          preselectedTool: ToolMode.kUnspecified,
-          preselectedModel: ModelMode.kUnspecified,
-          ...fuseboxAction,
-        }) :
-                                                      null;
+        const expectedFuseboxAction =
+            fuseboxAction ? createFuseboxAction(fuseboxAction) : null;
         await initializeChips({
           actionChips: [{
             suggestTemplateInfo: {
@@ -548,6 +595,13 @@ suite('NewTabPageActionChipsTest', () => {
         assertEquals(suggestion, event.detail.suggestion);
         if (expectedFuseboxAction) {
           assertDeepEquals(expectedFuseboxAction, event.detail.fuseboxAction);
+        }
+        if (expectedFunnel) {
+          assertEquals(
+              expectedFunnel,
+              await handler.whenCalled('activateMetricsFunnel'));
+        } else {
+          assertEquals(0, handler.getCallCount('activateMetricsFunnel'));
         }
         assertEquals(1, metrics.count('NewTabPage.ActionChips.Click2'));
         assertEquals(
@@ -576,6 +630,87 @@ suite('NewTabPageActionChipsTest', () => {
         metrics.count(
             'NewTabPage.ActionChips.WebUI.InitialLoadLatency',
             expectedLatency));
+  });
+
+  suite('request timing', () => {
+    setup(() => {
+      resetRequestTimingRecordedForTesting();
+    });
+
+    test('records timing when the prefetch is triggered first', async () => {
+      // Setup.
+      const metrics: MetricsTracker = fakeMetricsPrivate();
+      loadTimeData.overrideValues({ntpLoadDuringStartup: false});
+      windowProxy.setResultFor('waitForLoadEventEnd', Promise.resolve(300));
+
+      // Act. `now()` returns `windowTimestampEnd` when chips are requested.
+      await initializeChips({windowTimestampStart: 0, windowTimestampEnd: 400});
+      await microtasksFinished();
+
+      // Assert.
+      assertEquals(
+          1,
+          metrics.count(
+              'NewTabPage.RequestTiming.ActionChipsRetrievalStart.NonStartup',
+              400));
+      assertEquals(
+          1,
+          metrics.count(
+              'NewTabPage.RequestTiming.ZeroSuggestPrefetchTrigger.NonStartup',
+              300));
+      assertEquals(
+          1,
+          metrics.count(
+              'NewTabPage.RequestTiming.ZeroSuggestPrefetchTriggerLead' +
+                  '.NonStartup',
+              100));
+      assertEquals(
+          0,
+          metrics.count(
+              'NewTabPage.RequestTiming.ZeroSuggestPrefetchTriggerLag' +
+              '.NonStartup'));
+    });
+
+    test('records timing when chips are requested first', async () => {
+      // Setup.
+      const metrics: MetricsTracker = fakeMetricsPrivate();
+      loadTimeData.overrideValues({ntpLoadDuringStartup: true});
+      windowProxy.setResultFor('waitForLoadEventEnd', Promise.resolve(500));
+
+      // Act.
+      await initializeChips({windowTimestampStart: 0, windowTimestampEnd: 400});
+      await microtasksFinished();
+
+      // Assert.
+      assertEquals(
+          1,
+          metrics.count(
+              'NewTabPage.RequestTiming.ZeroSuggestPrefetchTriggerLag.Startup',
+              100));
+      assertEquals(
+          0,
+          metrics.count(
+              'NewTabPage.RequestTiming.ZeroSuggestPrefetchTriggerLead' +
+              '.Startup'));
+    });
+
+    test('records timing at most once per NTP load', async () => {
+      // Setup.
+      const metrics: MetricsTracker = fakeMetricsPrivate();
+      loadTimeData.overrideValues({ntpLoadDuringStartup: false});
+      windowProxy.setResultFor('waitForLoadEventEnd', Promise.resolve(300));
+
+      // Act.
+      await initializeChips({windowTimestampStart: 0, windowTimestampEnd: 400});
+      await initializeChips({windowTimestampStart: 0, windowTimestampEnd: 400});
+      await microtasksFinished();
+
+      // Assert.
+      assertEquals(
+          1,
+          metrics.count(
+              'NewTabPage.RequestTiming.ActionChipsRetrievalStart.NonStartup'));
+    });
   });
 
   test('latency is not recorded for empty action chips', async () => {
@@ -766,99 +901,6 @@ suite('NewTabPageActionChipsTest', () => {
           assertTrue(!!chip);
           const bodyElement = chip.querySelector('.chip-body');
           assertEquals(null, bodyElement);
-        });
-
-    test('should dismiss a chip when remove button is clicked', async () => {
-      loadTimeData.overrideValues({
-        ntpNextShowDismissalUIEnabled: true,
-      });
-      await initializeChips({});
-      let allChips =
-          chips.shadowRoot.querySelectorAll<HTMLButtonElement>('.action-chip');
-      assertEquals(3, allChips.length);
-
-      const removeButton = chips.shadowRoot.querySelector<HTMLButtonElement>(
-          '.chip-remove-button');
-      assertTrue(!!removeButton, 'Remove button should be present');
-
-      removeButton.click();
-      await microtasksFinished();
-
-      allChips =
-          chips.shadowRoot.querySelectorAll<HTMLButtonElement>('.action-chip');
-      assertEquals(2, allChips.length);
-    });
-
-    test('does not show context menu when killswitch is disabled', async () => {
-      loadTimeData.overrideValues({
-        ntpNextShowSimplificationUIEnabled: true,
-      });
-      await initializeChips({
-        disablementContextMenuEnabled: false,
-      });
-      chips.showBackground = true;
-      await microtasksFinished();
-
-      const container = chips.shadowRoot.querySelector<HTMLElement>(
-          '.action-chips-container');
-      assertTrue(!!container);
-
-      const actionMenu = chips.$.actionMenu;
-
-      container.dispatchEvent(
-          new MouseEvent('contextmenu', {cancelable: true}));
-      await microtasksFinished();
-
-      assertFalse(actionMenu.open);
-
-      const allChips =
-          chips.shadowRoot.querySelectorAll<HTMLButtonElement>('.action-chip');
-      const firstChip = allChips[0]!;
-      firstChip.dispatchEvent(
-          new MouseEvent('contextmenu', {cancelable: true}));
-      await microtasksFinished();
-
-      assertFalse(actionMenu.open);
-    });
-
-    test(
-        'disables action chips when context menu option is clicked',
-        async () => {
-          await initializeChips({});
-          const allChips = chips.shadowRoot.querySelectorAll<HTMLButtonElement>(
-              '.action-chip');
-          assertEquals(3, allChips.length);
-
-          const firstChip = allChips[0]!;
-          const actionMenu = chips.$.actionMenu;
-
-          firstChip.dispatchEvent(
-              new MouseEvent('contextmenu', {cancelable: true}));
-          await microtasksFinished();
-
-          const disableButton =
-              actionMenu.querySelector<HTMLButtonElement>('.dropdown-item');
-          assertTrue(!!disableButton);
-
-          const whenActionChipsDisabled =
-              eventToPromise<CustomEvent<{message: string, undo: () => void}>>(
-                  'action-chips-disabled', chips);
-
-          disableButton.click();
-          await microtasksFinished();
-
-          const event = await whenActionChipsDisabled;
-          assertEquals(
-              event.detail.message,
-              loadTimeData.getString('actionChipsUndoDisablementToastMessage'));
-          assertTrue(!!event.detail.undo);
-
-          assertEquals(1, handler.getCallCount('setActionChipsVisibility'));
-          assertFalse(handler.getArgs('setActionChipsVisibility')[0]);
-
-          event.detail.undo();
-          assertEquals(2, handler.getCallCount('setActionChipsVisibility'));
-          assertTrue(handler.getArgs('setActionChipsVisibility')[1]);
         });
   });
 
@@ -1098,6 +1140,80 @@ suite('NewTabPageActionChipsTest', () => {
             tab: null,
           };
           await initializeChips({
+            ntpSmallActionChipsEnabled: true,
+            actionChips: [chip, chip, chip],
+          });
+          chips.style.display = 'block';
+          chips.style.width = '1000px';
+          const allChips = chips.shadowRoot.querySelectorAll<HTMLButtonElement>(
+              '.action-chip');
+          assertEquals(3, allChips.length);
+          assertEquals(allChips[0]!.offsetTop, allChips[2]!.offsetTop);
+        });
+
+    // Android Desktop Tests
+    test('applies Android typography and cap-height alignment', async () => {
+      await initializeChips({
+        isAndroid: true,
+        ntpSmallActionChipsEnabled: true,
+      });
+      assertTrue(chips.hasAttribute('is-android'));
+      const title = chips.shadowRoot.querySelector<HTMLElement>('.chip-title');
+      assertTrue(!!title);
+      const style = getComputedStyle(title);
+      assertEquals('14px', style.fontSize);
+      assertEquals('500', style.fontWeight);
+      assertEquals('20px', style.lineHeight);
+      assertEquals('clip', style.overflowX);
+      assertEquals('visible', style.overflowY);
+      assertEquals('trim-both', style.getPropertyValue('text-box-trim'));
+      assertEquals('cap alphabetic', style.getPropertyValue('text-box-edge'));
+    });
+
+    test(
+        'keeps desktop typography and alignment when not Android', async () => {
+          await initializeChips({
+            isAndroid: false,
+            ntpSmallActionChipsEnabled: true,
+          });
+          assertFalse(chips.hasAttribute('is-android'));
+          const title =
+              chips.shadowRoot.querySelector<HTMLElement>('.chip-title');
+          assertTrue(!!title);
+          const style = getComputedStyle(title);
+          assertEquals('13px', style.fontSize);
+          assertEquals('400', style.fontWeight);
+          assertEquals('20px', style.lineHeight);
+          assertEquals('hidden', style.overflowX);
+          assertEquals('hidden', style.overflowY);
+          assertEquals('none', style.getPropertyValue('text-box-trim'));
+        });
+
+    test(
+        'does not truncate a 45 character title or wrap 3 chips on Android',
+        async () => {
+          const chip: TestActionChip = {
+            suggestTemplateInfo: {
+              typeIcon: IconType.kGlobeWithSearchLoop,
+              primaryText: 'Ask about the pages you have recently visited',
+              secondaryText: null,
+            },
+            suggestion: '',
+            tab: null,
+          };
+          await initializeChips({
+            isAndroid: true,
+            ntpSmallActionChipsEnabled: true,
+            ntpSmallActionChipsUncappedWidthEnabled: true,
+            actionChips: [chip],
+          });
+          const title =
+              chips.shadowRoot.querySelector<HTMLElement>('.chip-title');
+          assertTrue(!!title);
+          assertEquals(title.clientWidth, title.scrollWidth);
+
+          await initializeChips({
+            isAndroid: true,
             ntpSmallActionChipsEnabled: true,
             actionChips: [chip, chip, chip],
           });

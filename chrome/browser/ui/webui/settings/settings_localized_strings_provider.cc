@@ -16,12 +16,12 @@
 #include "base/i18n/number_formatting.h"
 #include "base/json/json_writer.h"
 #include "base/strings/escape.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "build/buildflag.h"
-#include "chrome/browser/autofill/personal_data_manager_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/browser_process_platform_part.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -39,17 +39,16 @@
 #include "chrome/browser/obsolete_system/obsolete_system.h"
 #include "chrome/browser/performance_manager/public/user_tuning/battery_saver_mode_manager.h"
 #include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
+#include "chrome/browser/policy/profile_policy_connector.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_shortcut_manager.h"
 #include "chrome/browser/regional_capabilities/regional_capabilities_service_factory.h"
-#include "chrome/browser/signin/account_consistency_mode_manager.h"
 #include "chrome/browser/signin/account_consistency_mode_manager_factory.h"
 #include "chrome/browser/signin/account_preview_data_service_factory.h"
 #include "chrome/browser/signin/chrome_signin_client_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
-#include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/skills/skills_service_factory.h"
 #include "chrome/browser/subscription_eligibility/subscription_eligibility_service_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
@@ -77,20 +76,9 @@
 #include "chrome/common/url_constants.h"
 #include "chrome/grit/branded_strings.h"
 #include "chrome/grit/generated_resources.h"
-#include "components/autofill/content/browser/content_autofill_client.h"
-#include "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
-#include "components/autofill/core/browser/data_manager/personal_data_manager.h"
-#include "components/autofill/core/browser/foundations/browser_autofill_manager.h"
-#include "components/autofill/core/browser/payments/credit_card_access_manager.h"
 #include "components/autofill/core/browser/payments/payments_service_url.h"
-#include "components/autofill/core/browser/payments/payments_util.h"
-#include "components/autofill/core/browser/permissions/autofill_ai/autofill_ai_permission_util.h"
-#include "components/autofill/core/browser/permissions/device_reauth_util.h"
-#include "components/autofill/core/browser/studies/autofill_experiments.h"
-#include "components/autofill/core/common/autofill_constants.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_payments_features.h"
-#include "components/autofill/core/common/autofill_prefs.h"
 #include "components/commerce/core/commerce_constants.h"
 #include "components/content_settings/core/common/features.h"
 #include "components/google/core/common/google_util.h"
@@ -102,6 +90,11 @@
 #include "components/performance_manager/public/features.h"
 #include "components/permissions/features.h"
 #include "components/personal_context/core/url_constants.h"
+#include "components/policy/core/common/policy_map.h"
+#include "components/policy/core/common/policy_namespace.h"
+#include "components/policy/core/common/policy_service.h"
+#include "components/policy/core/common/policy_types.h"
+#include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
 #include "components/regional_capabilities/regional_capabilities_service.h"
 #include "components/safe_browsing/core/common/features.h"
@@ -109,12 +102,12 @@
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #include "components/saved_tab_groups/public/features.h"
 #include "components/search/ntp_features.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/signin/core/browser/account_preview_data_service.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "components/signin/public/base/signin_switches.h"
 #include "components/strings/grit/components_branded_strings.h"
 #include "components/strings/grit/components_strings.h"
-#include "components/subresource_filter/core/browser/subresource_filter_features.h"
 #include "components/subscription_eligibility/subscription_eligibility_service.h"
 #include "components/supervised_user/core/common/features.h"
 #include "components/sync/base/features.h"
@@ -122,16 +115,12 @@
 #include "components/sync/service/sync_service_utils.h"
 #include "components/sync/service/sync_user_settings.h"
 #include "components/translate/core/common/translate_features.h"
-#include "components/wallet/core/browser/walletable_permission_utils.h"
-#include "components/wallet/core/common/wallet_features.h"
 #include "components/web_distiller/core/web_distiller_features.h"
 #include "components/zoom/page_zoom_constants.h"
-#include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui_data_source.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
 #include "crypto/crypto_buildflags.h"
-#include "media/base/media_switches.h"
 #include "net/base/url_util.h"
 #include "net/net_buildflags.h"
 #include "services/device/public/cpp/device_features.h"
@@ -146,6 +135,7 @@
 #include "ui/base/webui/web_ui_util.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/webui/webui_util.h"
+#include "url/gurl.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
@@ -184,10 +174,6 @@
 #include "extensions/common/extension_urls.h"
 #endif
 
-#if BUILDFLAG(ENABLE_VR)
-#include "device/vr/public/cpp/features.h"
-#endif
-
 namespace settings {
 namespace {
 
@@ -222,6 +208,7 @@ void AddCommonStrings(content::WebUIDataSource* html_source, Profile* profile) {
       {"columnHeadingWhenOn", IDS_SETTINGS_COLUMN_HEADING_WHEN_ON},
       {"columnHeadingConsider", IDS_SETTINGS_COLUMN_HEADING_CONSIDER},
       {"columnHeadingWhenUsed", IDS_SETTINGS_COLUMN_HEADING_WHEN_USED},
+      {"relatedSettingsTitle", IDS_SETTINGS_RELATED_SETTINGS_TITLE},
 #if !BUILDFLAG(IS_CHROMEOS)
       {"relaunchConfirmationDialogTitle",
        IDS_RELAUNCH_CONFIRMATION_DIALOG_TITLE},
@@ -265,6 +252,7 @@ void AddCommonStrings(content::WebUIDataSource* html_source, Profile* profile) {
 
 void AddA11yStrings(content::WebUIDataSource* html_source) {
   static constexpr webui::LocalizedString kLocalizedStrings[] = {
+      {"a11yPageContentTitle", IDS_SETTINGS_ACCESSIBILITY_PAGE_CONTENT_TITLE},
       {"moreFeaturesLink", IDS_SETTINGS_MORE_FEATURES_LINK},
       {"a11yPageTitle", IDS_SETTINGS_ACCESSIBILITY},
       {"a11yWebStore", IDS_SETTINGS_ACCESSIBILITY_WEB_STORE},
@@ -317,7 +305,6 @@ void AddA11yStrings(content::WebUIDataSource* html_source) {
                           features::IsPageColorsSettingsEnabled());
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
-  AddAxAnnotationsSectionStrings(html_source);
   AddCaptionSubpageStrings(html_source);
 }
 
@@ -390,13 +377,22 @@ void AddAboutStrings(content::WebUIDataSource* html_source, Profile* profile) {
     BUILDFLAG(GOOGLE_CHROME_FOR_TESTING_BRANDING)
   html_source->AddString("aboutTermsURL", chrome::kChromeUITermsURL);
 #endif
+#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+  html_source->AddBoolean(
+      "feedbackDisabledDialogEnabled",
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+      base::FeatureList::IsEnabled(features::kFeedbackDisabledDialog));
+#else
+      false);
+#endif
+#endif
 }
 
 void AddAiStrings(content::WebUIDataSource* html_source) {
   static constexpr webui::LocalizedString kLocalizedStrings[] = {
       {"aiPageMainTitle", IDS_SETTINGS_AI_PAGE_MAIN_TITLE},
       {"aiPageMainSublabel1", IDS_SETTINGS_AI_PAGE_MAIN_SUBLABEL_1},
-      {"aiPageMainSublabel2", IDS_SETTINGS_AI_PAGE_MAIN_SUBLABEL_2},
+      {"aiPageMainSublabel2", IDS_SETTINGS_AI_PAGE_MAIN_SUBLABEL_2_DESKTOP},
       {"aiPageMainSublabel3", IDS_SETTINGS_AI_PAGE_MAIN_SUBLABEL_3},
       {"aiPageMainManagedSublabel3",
        IDS_SETTINGS_AI_PAGE_MAIN_MANAGED_SUBLABEL_3},
@@ -444,6 +440,14 @@ void AddAiStrings(content::WebUIDataSource* html_source) {
       {"passwordChangeSettingEncryption",
        IDS_SETTINGS_PASSWORD_CHANGE_ENCRYPTION},
       {"passwordChangeLearnMore", IDS_SETTINGS_PASSWORD_CHANGE_SUBLABEL},
+
+      // Agents settings.
+      {"agentsSettingLabel", IDS_SETTINGS_AGENTS_SETTING_LABEL},
+      {"agentsSettingSublabel", IDS_SETTINGS_AGENTS_SETTING_SUBLABEL},
+      {"agentsAutoApprovePermissionsLabel",
+       IDS_SETTINGS_AGENTS_AUTO_APPROVE_PERMISSIONS_LABEL},
+      {"agentsAutoApprovePermissionsSublabel",
+       IDS_SETTINGS_AGENTS_AUTO_APPROVE_PERMISSIONS_SUBLABEL},
 
       // Skills settings.
       {"skillsGalleryHeader", IDS_SETTINGS_SKILLS_GALLERY_HEADER},
@@ -503,6 +507,8 @@ void AddAiStrings(content::WebUIDataSource* html_source) {
        IDS_SETTINGS_DICTATION_SHORTCUT_EDIT_LABEL},
       {"dictationShortcutClearLabel",
        IDS_SETTINGS_DICTATION_SHORTCUT_CLEAR_LABEL},
+      {"dictationOnDeviceLabel", IDS_SETTINGS_DICTATION_ON_DEVICE_LABEL},
+      {"dictationOnDeviceSublabel", IDS_SETTINGS_DICTATION_ON_DEVICE_SUBLABEL},
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
       {"onDeviceAiEnabledLabel",
        IDS_SETTINGS_SYSTEM_FEATURE_ON_DEVICE_AI_ENABLED_LABEL},
@@ -536,6 +542,7 @@ void AddAiStrings(content::WebUIDataSource* html_source) {
       {"onDeviceAiModelDownloading",
        IDS_SETTINGS_ON_DEVICE_AI_MODEL_DOWNLOADING},
       {"onDeviceAiModelUpdating", IDS_SETTINGS_ON_DEVICE_AI_MODEL_UPDATING},
+      {"onDeviceAiSearch", IDS_SETTINGS_ON_DEVICE_AI_SEARCH},
 #endif
   };
   html_source->AddLocalizedStrings(kLocalizedStrings);
@@ -572,6 +579,12 @@ void AddAiStrings(content::WebUIDataSource* html_source) {
   html_source->AddString("googleSearchAiModeWorkspaceUrl",
                          chrome::kMyActivitySearchServicesAppsUrl);
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+  html_source->AddString(
+      "dictationOnDeviceSublabelWithLink",
+      l10n_util::GetStringFUTF16(
+          IDS_SETTINGS_DICTATION_ON_DEVICE_SUBLABEL_WITH_LINK,
+          base::ASCIIToUTF16(base::StrCat(
+              {chrome::kChromeUISettingsURL, chrome::kOnDeviceAiSubpage}))));
   html_source->AddString("onDeviceAiLearnMoreUrl",
                          chrome::kOnDeviceAiLearnMoreUrl);
   html_source->AddString(
@@ -718,6 +731,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
                                       ->GetPlatformRuntimeProperties()
                                       .supports_server_side_window_decorations;
   html_source->AddBoolean("showCustomChromeFrame", show_custom_chrome_frame);
+  html_source->AddBoolean("showQtThemeButton", ui::IsQtAvailable());
 #endif
 }
 
@@ -859,35 +873,92 @@ void AddDownloadsStrings(content::WebUIDataSource* html_source) {
   html_source->AddLocalizedStrings(kLocalizedStrings);
 }
 
-void AddGeicStrings(content::WebUIDataSource* html_source) {
+std::optional<policy::PolicyScope> GetGeminiEnterpriseUrlPolicyScope(
+    Profile* profile) {
+  if (!profile || !profile->GetProfilePolicyConnector() ||
+      !profile->GetProfilePolicyConnector()->policy_service()) {
+    return std::nullopt;
+  }
+  const policy::PolicyMap& policies =
+      profile->GetProfilePolicyConnector()->policy_service()->GetPolicies(
+          policy::PolicyNamespace(policy::POLICY_DOMAIN_CHROME, std::string()));
+  const policy::PolicyMap::Entry* entry =
+      policies.Get(policy::key::kGeminiEnterpriseUrl);
+  return entry ? std::optional(entry->scope) : std::nullopt;
+}
+
+void AddGeicStrings(content::WebUIDataSource* html_source, Profile* profile) {
   // Also registers the GEiC switcher strings shown on `glic_subpage` so that
   // `GetDeviceManagerIdentity()` is only queried once.
   static constexpr webui::LocalizedString kLocalizedStrings[] = {
       {"geicSectionTitle", IDS_SETTINGS_GEIC_SECTION_TITLE},
       {"geicRowSublabel", IDS_SETTINGS_GEIC_ROW_SUBLABEL},
-      {"geicDevicePolicyToggle",
-       IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE},
+      {"geicIntroHeading", IDS_SETTINGS_GEIC_INTRO_HEADING},
       {"geicDevicePolicyButton",
        IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_BUTTON},
-      {"glicSwitchToGeicToggle", IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE},
+      {"geicSwitchConsiderChatHistory",
+       IDS_SETTINGS_GEIC_SWITCH_CONSIDER_CHAT_HISTORY},
+      {"glicSwitchToGeicConsider1",
+       IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_CONSIDER_1},
+      {"glicSwitchToGeicConsider2",
+       IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_CONSIDER_2},
   };
   html_source->AddLocalizedStrings(kLocalizedStrings);
 
+  const std::u16string default_domain =
+      l10n_util::GetStringUTF16(IDS_SETTINGS_GEIC_DEFAULT_MANAGEMENT_DOMAIN);
   std::optional<std::string> device_manager = GetDeviceManagerIdentity();
-  const std::u16string manager_domain =
+  const std::u16string device_manager_domain =
       device_manager && !device_manager->empty()
           ? base::UTF8ToUTF16(*device_manager)
-          : l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GEIC_DEFAULT_MANAGEMENT_DOMAIN);
+          : default_domain;
+  std::optional<std::string> account_manager =
+      GetAccountManagerIdentity(profile);
+  const std::u16string account_manager_domain =
+      account_manager && !account_manager->empty()
+          ? base::UTF8ToUTF16(*account_manager)
+          : default_domain;
+  std::u16string intro_manager_domain;
+  const std::optional<policy::PolicyScope> policy_scope =
+      GetGeminiEnterpriseUrlPolicyScope(profile);
+  if (policy_scope == policy::POLICY_SCOPE_MACHINE) {
+    intro_manager_domain = device_manager_domain;
+  } else if (policy_scope == policy::POLICY_SCOPE_USER) {
+    intro_manager_domain = account_manager_domain;
+  } else {
+    intro_manager_domain = account_manager && !account_manager->empty()
+                               ? base::UTF8ToUTF16(*account_manager)
+                               : device_manager_domain;
+  }
+  html_source->AddString(
+      "geicIntroDescription",
+      l10n_util::GetStringFUTF16(IDS_SETTINGS_GEIC_INTRO_DESCRIPTION,
+                                 intro_manager_domain));
+  html_source->AddString("geicDevicePolicyToggle",
+                         l10n_util::GetStringFUTF16(
+                             IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE,
+                             device_manager_domain));
   html_source->AddString(
       "geicDevicePolicyToggleSublabel",
       l10n_util::GetStringFUTF16(
           IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE_SUBLABEL,
-          manager_domain));
+          device_manager_domain));
   html_source->AddString(
-      "glicSwitchToGeicToggleSublabel",
-      l10n_util::GetStringFUTF16(
-          IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE_SUBLABEL, manager_domain));
+      "geicDevicePolicyConsider1",
+      l10n_util::GetStringFUTF16(IDS_SETTINGS_GEIC_SWITCH_TO_GIC_CONSIDER_1,
+                                 device_manager_domain));
+  html_source->AddString(
+      "geicDevicePolicyConsider2",
+      l10n_util::GetStringFUTF16(IDS_SETTINGS_GEIC_SWITCH_TO_GIC_CONSIDER_2,
+                                 device_manager_domain));
+  html_source->AddString(
+      "glicSwitchToGeicToggle",
+      l10n_util::GetStringFUTF16(IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE,
+                                 device_manager_domain));
+  html_source->AddString("glicSwitchToGeicToggleSublabel",
+                         l10n_util::GetStringFUTF16(
+                             IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE_SUBLABEL,
+                             device_manager_domain));
 
   html_source->AddString(
       "geicDefaultTabAccessToggleLearnMoreUrl",
@@ -902,6 +973,79 @@ void AddGeneralStrings(content::WebUIDataSource* html_source) {
       {"generalPageTitle", IDS_SETTINGS_GENERAL},
   };
   html_source->AddLocalizedStrings(kLocalizedStrings);
+}
+
+void AddGlicWebActuationStrings(content::WebUIDataSource* html_source,
+                                Profile* profile,
+                                const std::string& application_locale) {
+  const glic::GlicProviderSpec& spec = glic::GetGlicProviderSpec(profile);
+  const glic::GlicWebActuationOptionalSettings optional_settings =
+      spec.GetWebActuationOptionalSettings();
+
+  static constexpr struct {
+    const char* name;
+    glic::WebActuationStringId key;
+  } kSimpleStrings[] = {
+      {"webActuationToggleWhenOn1", glic::WebActuationStringId::kWhenOn1},
+      {"webActuationToggleWhenOn2", glic::WebActuationStringId::kWhenOn2},
+      {"webActuationToggleConsider1", glic::WebActuationStringId::kConsider1},
+  };
+  for (const auto& entry : kSimpleStrings) {
+    html_source->AddLocalizedString(entry.name,
+                                    spec.GetWebActuationStringId(entry.key));
+  }
+
+  html_source->AddString(
+      "webActuationToggleSublabel",
+      l10n_util::GetStringFUTF16(
+          spec.GetWebActuationStringId(glic::WebActuationStringId::kSublabel),
+          base::EscapeForHTML(
+              l10n_util::GetStringUTF16(spec.GetWebActuationStringId(
+                  glic::WebActuationStringId::kSublabelLearnMoreAriaLabel))),
+          base::EscapeForHTML(
+              l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
+  const int consider_2_id =
+      (optional_settings.consider_2_country_variant_id.has_value() &&
+       glic::GlicEnabling::ShouldUseWebActuationDisclosureCountryVariant())
+          ? *optional_settings.consider_2_country_variant_id
+          : spec.GetWebActuationStringId(
+                glic::WebActuationStringId::kConsider2);
+  if (optional_settings.consider_2_links.has_value()) {
+    const auto& links = *optional_settings.consider_2_links;
+    html_source->AddString(
+        "webActuationToggleConsider2",
+        l10n_util::GetStringFUTF16(
+            consider_2_id,
+            base::EscapeForHTML(base::UTF8ToUTF16(links.safely_url)),
+            base::EscapeForHTML(
+                base::UTF8ToUTF16(links.unexpected_results_url)),
+            base::EscapeForHTML(
+                l10n_util::GetStringUTF16(links.safely_aria_label_id)),
+            base::EscapeForHTML(l10n_util::GetStringUTF16(
+                links.unexpected_results_aria_label_id)),
+            base::EscapeForHTML(
+                l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
+  } else {
+    html_source->AddLocalizedString("webActuationToggleConsider2",
+                                    consider_2_id);
+  }
+  html_source->AddString(
+      "webActuationLearnMoreUrl",
+      google_util::AppendGoogleLocaleParam(spec.GetWebActuationLearnMoreUrl(),
+                                           application_locale)
+          .spec());
+  static constexpr struct {
+    const char* name;
+    glic::WebActuationAction action;
+  } kActions[] = {
+      {"webActuationEnabledAction", glic::WebActuationAction::kEnabled},
+      {"webActuationDisabledAction", glic::WebActuationAction::kDisabled},
+      {"webActuationLearnMoreAction", glic::WebActuationAction::kLearnMore},
+  };
+  for (const auto& entry : kActions) {
+    html_source->AddString(entry.name,
+                           spec.GetWebActuationAction(entry.action));
+  }
 }
 
 void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
@@ -1025,12 +1169,6 @@ void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
       {"glicInstructionsSettingButton", IDS_SETTINGS_GLIC_INSTRUCTIONS_BUTTON},
       {"glicInstructionsSettingSublabel",
        IDS_SETTINGS_GLIC_INSTRUCTIONS_BUTTON_SUBLABEL},
-      {"glicWebActuationToggleWhenOn1",
-       IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_WHEN_ON_1},
-      {"glicWebActuationToggleWhenOn2",
-       IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_WHEN_ON_2},
-      {"glicWebActuationToggleConsider1",
-       IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_1},
       {"glicExperimentalTriggering",
        IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_TOGGLE},
       {"glicExperimentalTriggeringWhenOn1",
@@ -1120,52 +1258,7 @@ void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
                     features::kGlicSettingsPageLearnMoreURL.Get());
   add_localized_url("glicExtensionsManagementUrl",
                     features::kGlicExtensionsManagementUrl.Get());
-  add_localized_url("glicWebActuationToggleLearnMoreUrl",
-                    features::kGlicWebActuationToggleLearnMoreURL.Get());
-  const bool use_disclosure_country_variant =
-      glic::GlicEnabling::ShouldUseWebActuationDisclosureCountryVariant();
-  if (base::FeatureList::IsEnabled(features::kGlicSettingsA11yContextFix)) {
-    html_source->AddString(
-        "glicWebActuationToggleSublabelV2",
-        l10n_util::GetStringFUTF16(
-            IDS_SETTINGS_GLIC_PERMISSIONS_CHROME_WEB_ACTUATION_TOGGLE_SUBLABEL_V2,
-            base::EscapeForHTML(l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GLIC_PERMISSIONS_CHROME_WEB_ACTUATION_TOGGLE_LEARN_MORE_ARIA_LABEL)),
-            base::EscapeForHTML(
-                l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
-    html_source->AddString(
-        "glicWebActuationToggleConsider2V2",
-        l10n_util::GetStringFUTF16(
-            use_disclosure_country_variant
-                ? IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_2_V2_COUNTRY_VARIANT
-                : IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_2_V2,
-            base::EscapeForHTML(base::UTF8ToUTF16(
-                features::kGlicWebActuationToggleConsiderSafelyURL.Get())),
-            base::EscapeForHTML(base::UTF8ToUTF16(
-                features::kGlicWebActuationToggleConsiderUnexpectedResultsURL
-                    .Get())),
-            base::EscapeForHTML(l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_SAFELY_ARIA_LABEL)),
-            base::EscapeForHTML(l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_UNEXPECTED_RESULTS_ARIA_LABEL)),
-            base::EscapeForHTML(
-                l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
-  } else {
-    html_source->AddLocalizedString(
-        "glicWebActuationToggleSublabelV2",
-        IDS_SETTINGS_GLIC_PERMISSIONS_CHROME_WEB_ACTUATION_TOGGLE_SUBLABEL);
-    html_source->AddString(
-        "glicWebActuationToggleConsider2V2",
-        l10n_util::GetStringFUTF16(
-            use_disclosure_country_variant
-                ? IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_2_COUNTRY_VARIANT
-                : IDS_SETTINGS_GLIC_PERMISSIONS_WEB_ACTUATION_TOGGLE_CONSIDER_2,
-            base::EscapeForHTML(base::UTF8ToUTF16(
-                features::kGlicWebActuationToggleConsiderSafelyURL.Get())),
-            base::EscapeForHTML(base::UTF8ToUTF16(
-                features::kGlicWebActuationToggleConsiderUnexpectedResultsURL
-                    .Get()))));
-  }
+  AddGlicWebActuationStrings(html_source, profile, application_locale);
 
   const std::string experimental_triggering_learn_more_url =
       google_util::AppendGoogleLocaleParam(
@@ -1182,37 +1275,24 @@ void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
           application_locale)
           .spec();
 
-  if (base::FeatureList::IsEnabled(
-          features::kGlicSparkSettingsAccessibleLabels)) {
-    html_source->AddString(
-        "glicExperimentalTriggeringSublabel",
-        l10n_util::GetStringFUTF16(
-            IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_SUB_LABEL_V2,
-            base::UTF8ToUTF16(experimental_triggering_learn_more_url),
-            base::EscapeForHTML(l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_SUB_LABEL_LEARN_MORE_LINK_LABEL)),
-            base::EscapeForHTML(
-                l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
-    html_source->AddString(
-        "glicExperimentalTriggeringConsider3",
-        l10n_util::GetStringFUTF16(
-            IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_CONSIDER_3_V2,
-            base::UTF8ToUTF16(experimental_triggering_safety_url),
-            base::EscapeForHTML(l10n_util::GetStringUTF16(
-                IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_CONSIDER_REVIEW_RISKS_LINK_LABEL)),
-            base::EscapeForHTML(
-                l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
-  } else {
-    html_source->AddString(
-        "glicExperimentalTriggeringSublabel",
-        l10n_util::GetStringUTF16(
-            IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_SUB_LABEL));
-    html_source->AddString(
-        "glicExperimentalTriggeringConsider3",
-        l10n_util::GetStringFUTF16(
-            IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_CONSIDER_3,
-            base::UTF8ToUTF16(experimental_triggering_safety_url)));
-  }
+  html_source->AddString(
+      "glicExperimentalTriggeringSublabel",
+      l10n_util::GetStringFUTF16(
+          IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_SUB_LABEL_V2,
+          base::UTF8ToUTF16(experimental_triggering_learn_more_url),
+          base::EscapeForHTML(l10n_util::GetStringUTF16(
+              IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_SUB_LABEL_LEARN_MORE_LINK_LABEL)),
+          base::EscapeForHTML(
+              l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
+  html_source->AddString(
+      "glicExperimentalTriggeringConsider3",
+      l10n_util::GetStringFUTF16(
+          IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_CONSIDER_3_V2,
+          base::UTF8ToUTF16(experimental_triggering_safety_url),
+          base::EscapeForHTML(l10n_util::GetStringUTF16(
+              IDS_SETTINGS_GLIC_EXPERIMENTAL_TRIGGERING_CONSIDER_REVIEW_RISKS_LINK_LABEL)),
+          base::EscapeForHTML(
+              l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB))));
 
   html_source->AddBoolean(
       "glicExtensionsFeatureEnabled",
@@ -1258,6 +1338,17 @@ void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
           features::kGlicShakeTriggerShouldTrigger.Get());
 }
 
+void AddHomeStrings(content::WebUIDataSource* html_source) {
+  static constexpr webui::LocalizedString kLocalizedStrings[] = {
+      {"homeCustomizeAppearance", IDS_SETTINGS_HOME_CUSTOMIZE_APPEARANCE},
+      {"homeManagePasswords", IDS_SETTINGS_HOME_MANAGE_PASSWORDS},
+#if !BUILDFLAG(IS_CHROMEOS)
+      {"homeSeeWhatsNew", IDS_SETTINGS_HOME_SEE_WHATS_NEW},
+#endif
+  };
+  html_source->AddLocalizedStrings(kLocalizedStrings);
+}
+
 void AddResetStrings(content::WebUIDataSource* html_source, Profile* profile) {
   static constexpr webui::LocalizedString kLocalizedStrings[] = {
       {"resetPageTitle", IDS_SETTINGS_RESET},
@@ -1282,6 +1373,16 @@ void AddResetStrings(content::WebUIDataSource* html_source, Profile* profile) {
        IDS_SETTINGS_RESET_LEARN_MORE_ACCESSIBILITY_TEXT},
   };
   html_source->AddLocalizedStrings(kLocalizedStrings);
+
+  html_source->AddLocalizedString("resetDialogLearnMore",
+                                  features::IsSettingsRefresh2026Enabled()
+                                      ? IDS_SETTINGS_RESET_DIALOG_LEARN_MORE
+                                      : IDS_LEARN_MORE);
+  html_source->AddLocalizedString(
+      "resetDialogLearnMoreAccessibilityText",
+      features::IsSettingsRefresh2026Enabled()
+          ? IDS_SETTINGS_RESET_DIALOG_LEARN_MORE
+          : IDS_SETTINGS_RESET_LEARN_MORE_ACCESSIBILITY_TEXT);
 
   html_source->AddBoolean(
       "showResetProfileBanner",
@@ -1636,23 +1737,6 @@ void AddOnStartupStrings(content::WebUIDataSource* html_source) {
 #endif
 }
 
-bool CheckDeviceAuthAvailability(content::WebContents* web_contents) {
-  // If `client` is not available, then don't show toggle switch.
-  autofill::ContentAutofillClient* client =
-      autofill::ContentAutofillClient::FromWebContents(web_contents);
-  return client && autofill::SupportsDeviceReauth(*client);
-}
-
-bool IsWalletServerStorageEnabled() {
-  return base::FeatureList::IsEnabled(syncer::kSyncWalletFlightReservations) ||
-         base::FeatureList::IsEnabled(syncer::kSyncWalletVehicleRegistrations);
-}
-
-bool AutofillSettingsEnterprisePolicyEnabled() {
-  return base::FeatureList::IsEnabled(
-      autofill::features::kAutofillEnableAutofillSettingsEnterprisePolicy);
-}
-
 // Returns the label with Google Wallet links shown on the payments settings
 // page.
 std::u16string GetManageCreditCardsLabel() {
@@ -1731,10 +1815,16 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
     {"yourSavedInfoFlightReservationsChip",
      IDS_AUTOFILL_AI_FLIGHT_RESERVATIONS_TITLE},
     {"shoppingCardTitle", IDS_AUTOFILL_SHOPPING_TITLE},
-    {"offersAndLoyaltyCardsCardTitle",
-     IDS_AUTOFILL_OFFERS_AND_LOYALTY_CARDS_TITLE},
+    {"offersAndLoyaltyCardsCardTitle", IDS_AUTOFILL_DEALS_AND_REWARDS_TITLE},
     {"offersAndLoyaltyCardsSublabel",
      IDS_SETTINGS_YOUR_SAVED_INFO_OFFERS_AND_LOYALTY_CARDS_SUBLABEL},
+    {"offersAndLoyaltyCardsOptInToggleLabel",
+     IDS_AUTOFILL_DEALS_AND_REWARDS_OPT_IN_TOGGLE_LABEL},
+    {"offersAndLoyaltyCardsOptInToggleSubLabel",
+     IDS_AUTOFILL_OFFERS_AND_LOYALTY_CARDS_OPT_IN_TOGGLE_SUB_LABEL},
+    {"offersExpirationLabel", IDS_AUTOFILL_OFFERS_EXPIRES_ON},
+    {"offersPromoCodeLabel", IDS_AUTOFILL_PROMO_CODE_SUGGESTION_CODE_LABEL},
+    {"offersTitle", IDS_AUTOFILL_OFFERS_TITLE},
     {"yourSavedInfoOrdersChip", IDS_AUTOFILL_AI_ORDERS_TITLE},
     {"yourSavedInfoShipmentsChip", IDS_AUTOFILL_AI_SHIPMENTS_TITLE},
     {"shoppingOptInToggleLabel", IDS_AUTOFILL_SHOPPING_OPT_IN_TOGGLE_LABEL},
@@ -1785,8 +1875,6 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
      IDS_AUTOFILL_SETTINGS_PAGE_ENABLE_PAYMENT_METHOD_MANDATORY_REAUTH_SUBLABEL},
     {"bulkRemoveCvcConfirmationTitle",
      IDS_AUTOFILL_SETTINGS_PAGE_BULK_REMOVE_CVC_TITLE},
-    {"bulkRemoveCvcConfirmationDescription",
-     IDS_AUTOFILL_SETTINGS_PAGE_BULK_REMOVE_CVC_DESCRIPTION},
     {"bulkRemoveCvcFromWalletConfirmationDescription",
      IDS_AUTOFILL_SETTINGS_PAGE_BULK_REMOVE_CVC_FROM_WALLET_DESCRIPTION},
     {"addresses", IDS_AUTOFILL_ADDRESSES},
@@ -1870,8 +1958,6 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
     {"removeLocalIbanConfirmationTitle",
      IDS_SETTINGS_LOCAL_IBAN_REMOVE_CONFIRMATION_TITLE},
     {"loyaltyCardsTitle", IDS_AUTOFILL_LOYALTY_CARDS_SUBMENU_TITLE},
-    {"remotePaymentMethodsLinkLabel",
-     IDS_SETTINGS_REMOTE_PAYMENT_METHODS_LINK_LABEL},
     {"remotePaymentMethodsWalletLinkLabel",
      IDS_SETTINGS_REMOTE_PAYMENT_METHODS_WALLET_LINK_LABEL},
     {"remoteWalletPassesLinkLabel",
@@ -1906,9 +1992,10 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
     {"searchResultsSingular", IDS_SEARCH_RESULTS_SINGULAR},
     {"addVirtualCard", IDS_AUTOFILL_ADD_VIRTUAL_CARD},
     {"savedToThisDeviceOnly", IDS_SETTINGS_PAYMENTS_SAVED_TO_THIS_DEVICE_ONLY},
+    {"paymentsSavedToGoogleAccount",
+     IDS_SETTINGS_PAYMENTS_SAVED_TO_GOOGLE_ACCOUNT},
     {"localPasswordManager", IDS_PASSWORD_MANAGER_BRAND_NAME},
     {"removeVirtualCard", IDS_AUTOFILL_REMOVE_VIRTUAL_CARD},
-    {"editServerCard", IDS_AUTOFILL_EDIT_SERVER_CREDIT_CARD},
     {"editServerCardInWallet", IDS_AUTOFILL_EDIT_SERVER_CREDIT_CARD_IN_WALLET},
     {"virtualCardTurnedOn", IDS_AUTOFILL_VIRTUAL_CARD_TURNED_ON_LABEL},
     {"unenrollVirtualCardDialogTitle",
@@ -1975,8 +2062,6 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
      IDS_SETTINGS_AUTOFILL_AI_ADD_OR_EDIT_DIALOG_VALIDATION_ERROR},
     {"autofillAiAddOrEditDialogRequiredFieldError",
      IDS_AUTOFILL_AI_ADD_OR_EDIT_DIALOG_REQUIRED_FIELD_ERROR},
-    {"saveInfoToWalletAccountNotice",
-     IDS_AUTOFILL_AI_SAVE_ENTITY_TO_WALLET_DIALOG_SUBTITLE},
     {"saveInfoToWalletSettingsAccountNotice",
      IDS_AUTOFILL_AI_SAVE_ENTITY_TO_WALLET_DIALOG_SUBTITLE_NEW},
     {"saveInfoToWalletPrivatePassAccountNotice",
@@ -2046,9 +2131,7 @@ constexpr webui::LocalizedString kAutofillLocalizedStrings[] = {
     {"autofillPersonalContextSettingsManageConnectedAppsSummary",
      IDS_AUTOFILL_PERSONAL_CONTEXT_SETTINGS_MANAGE_CONNECTED_APPS_SUMMARY}};
 
-void AddAutofillStrings(content::WebUIDataSource* html_source,
-                        Profile* profile,
-                        content::WebContents* web_contents) {
+void AddAutofillStrings(content::WebUIDataSource* html_source) {
   html_source->AddString("manageAddressesUrl",
                          autofill::payments::GetManageAddressesUrl().spec());
   html_source->AddString("manageCreditCardsLabel", GetManageCreditCardsLabel());
@@ -2080,30 +2163,6 @@ void AddAutofillStrings(content::WebUIDataSource* html_source,
                          chrome::kSyncTrustedVaultLearnMoreURL);
   html_source->AddString("autofillPayOverTimeSettingsLearnMoreUrl",
                          chrome::kPayOverTimeLearnMoreUrl);
-
-  autofill::PaymentsDataManager& payments_data =
-      autofill::PersonalDataManagerFactory::GetForBrowserContext(profile)
-          ->payments_data_manager();
-  html_source->AddBoolean("migrationEnabled", false);
-
-  html_source->AddBoolean("showIbansSettings",
-                          autofill::ShouldShowIbanOnSettingsPage(
-                              payments_data.GetCountryCodeForExperimentGroup(),
-                              profile->GetPrefs()));
-
-  html_source->AddBoolean("deviceAuthAvailable",
-                          CheckDeviceAuthAvailability(web_contents));
-
-  html_source->AddBoolean("cvcStorageAvailable", true);
-
-  bool is_mandatory_reauth_feature_flag_enabled = false;
-
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_CHROMEOS)
-  // The feature is already launched on Windows, Mac and ChromeOS.
-  is_mandatory_reauth_feature_flag_enabled = true;
-#endif
-  html_source->AddBoolean("mandatoryReauthFeatureFlagEnabled",
-                          is_mandatory_reauth_feature_flag_enabled);
 
   const std::u16string opens_in_new_tab = base::EscapeForHTML(
       l10n_util::GetStringUTF16(IDS_SETTINGS_OPENS_IN_NEW_TAB));
@@ -2149,18 +2208,6 @@ void AddAutofillStrings(content::WebUIDataSource* html_source,
           ? IDS_SETTINGS_AUTOFILL_AI_TO_CONSIDER_DATA_USAGE_V2
           : IDS_SETTINGS_AUTOFILL_AI_TO_CONSIDER_DATA_USAGE);
 
-  html_source->AddBoolean(
-      "emailVerificationProtocolEnabled",
-      base::FeatureList::IsEnabled(features::kEmailVerificationProtocol));
-  // The Gmail OTP filling opt-in is shared by Actor OTP filling and Autofill
-  // Gmail OTP suggestions. Show it when either feature is enabled so that the
-  // two features don't depend on each other for launch.
-  html_source->AddBoolean(
-      "autofillGmailOtpFillingEnabled",
-      base::FeatureList::IsEnabled(
-          features::kGlicActorAutofillOneTimePassword) ||
-          base::FeatureList::IsEnabled(
-              autofill::features::kAutofillShowGmailOtpSuggestions));
   html_source->AddString(
       "enableGmailOtpFillingDescription",
       l10n_util::GetStringFUTF16(
@@ -2184,41 +2231,6 @@ void AddAutofillStrings(content::WebUIDataSource* html_source,
           base::EscapeForHTML(chrome::kGmailSmartFeaturesURL),
           opens_in_new_tab));
 
-  auto* autofill_client =
-      autofill::ContentAutofillClient::FromWebContents(web_contents);
-  html_source->AddBoolean(
-      "userEligibleForAutofillAi",
-      autofill_client &&
-          autofill::MayPerformAutofillAiAction(
-              *autofill_client, autofill::AutofillAiAction::kOptIn));
-  // TODO(crbug.com/515356902): Check enable/disable eligibility per entity
-  // type, similar to how it is done on Clank. See crrev.com/c/7847781
-  html_source->AddBoolean(
-      "canEnableOrDisableAutofillAi",
-      autofill_client &&
-          (autofill::MayPerformAutofillAiAction(
-              *autofill_client, autofill::AutofillAiAction::kEnableOrDisable)));
-  html_source->AddBoolean(
-      "isAutofillAiWalletPassBranding2026Enabled",
-      base::FeatureList::IsEnabled(
-          autofill::features::kAutofillAiWalletPassBranding2026));
-  html_source->AddBoolean(
-      "isAutofillRegionalizedPrivatePassesUxRefineEnabled",
-      base::FeatureList::IsEnabled(
-          autofill::features::kAutofillRegionalizedPrivatePassesUxRefine));
-  html_source->AddBoolean("isWalletServerStorageEnabled",
-                          IsWalletServerStorageEnabled());
-  html_source->AddBoolean("AutofillSettingsEnterprisePolicyEnabled",
-                          AutofillSettingsEnterprisePolicyEnabled());
-
-  html_source->AddBoolean(
-      "isUserEligibleForWalletablePassDetection",
-      autofill_client &&
-          wallet::IsEligibleForWalletablePassDetection(
-              autofill_client->GetIdentityManager(),
-              wallet::GeoIpCountryCode(
-                  autofill_client->GetVariationConfigCountryCode().value())));
-
   html_source->AddString(
       "autofillPayOverTimeSettingsSublabel",
       l10n_util::GetStringFUTF16(
@@ -2234,10 +2246,6 @@ void AddAutofillStrings(content::WebUIDataSource* html_source,
                          chrome::kGoogleAccountWorkAddressURL);
   html_source->AddString("googleAccountNameEmailAddressEditUrl",
                          chrome::kGoogleAccountNameEmailAddressEditURL);
-
-  html_source->AddBoolean("autofillAiReauthOnViewingSensitiveDataEnabled",
-                          base::FeatureList::IsEnabled(
-                              autofill::features::kAutofillAiReauthRequired));
 
   html_source->AddString("personalContextConnectedAppsUrl",
                          personal_context::kPersonalContextConnectedAppsURL);
@@ -2375,6 +2383,8 @@ void AddBrowserSyncPageStrings(content::WebUIDataSource* html_source) {
        IDS_SETTINGS_PERSONALIZE_GOOGLE_SERVICES_DESC_WITH_LINKED_SERVICES},
       {"personalizeGoogleServicesWaaTitle",
        IDS_SETTINGS_PERSONALIZE_GOOGLE_SERVICES_WAA_TITLE},
+      {"personalizeGoogleServicesWaaDesc",
+       IDS_SETTINGS_PERSONALIZE_GOOGLE_SERVICES_WAA_DESC},
       {"personalizeGoogleServicesLinkedServicesTitle",
        IDS_SETTINGS_PERSONALIZE_GOOGLE_SERVICES_LINKED_SERVICES_TITLE},
       {"personalizeGoogleServicesLinkedServicesDesc",
@@ -2458,9 +2468,9 @@ std::string GetPeopleSignInPromptSecondaryWithAccount(Profile* profile) {
       signin::IdentityManager* identity_manager =
           IdentityManagerFactory::GetForProfile(profile);
       std::vector<AccountInfo> ordered_accounts =
-          signin_ui_util::GetOrderedAccountsForDisplay(
-              identity_manager, account_preview_data_service,
-              /*restrict_to_accounts_eligible_for_signin=*/true);
+          signin::GetOrderedAccountsForDisplay(
+              CHECK_DEREF(identity_manager), account_preview_data_service,
+              g_browser_process->local_state());
       std::optional<signin::AccountPreviewDataService::AccountPreviewPreference>
           preferred_account =
               account_preview_data_service->GetPreferredAccountForSignin();
@@ -2483,6 +2493,7 @@ std::string GetPeopleSignInPromptSecondaryWithAccount(Profile* profile) {
 void AddPeopleStrings(content::WebUIDataSource* html_source, Profile* profile) {
   static constexpr webui::LocalizedString kLocalizedStrings[] = {
       // Top level people strings:
+      {"homePageTitle", IDS_SETTINGS_HOME},
       {"peoplePageTitle", IDS_SETTINGS_PEOPLE},
       {"syncSettingsSavedToast", IDS_SETTINGS_SYNC_SETTINGS_SAVED_TOAST_LABEL},
       {"manageGoogleAccount", IDS_SETTINGS_MANAGE_GOOGLE_ACCOUNT},
@@ -2491,11 +2502,15 @@ void AddPeopleStrings(content::WebUIDataSource* html_source, Profile* profile) {
       {"syncUnavailableForNonGoogleAccount",
        IDS_SYNC_UNAVAILABLE_FOR_NON_GOOGLE_ACCOUNT},
       {"accountPageTitle", IDS_SETTINGS_ACCOUNT_PAGE_TITLE},
+      {"yourAccountInChrome", IDS_SETTINGS_YOUR_ACCOUNT_IN_CHROME},
       {"accountDataTypesHeading", IDS_SETTINGS_ACCOUNT_DATATYPES_HEADING},
 #if BUILDFLAG(IS_CHROMEOS)
       {"accountDataTypesBody", IDS_SETTINGS_ACCOUNT_BODY_CHROMEOS},
+      {"accountDataTypesBodyWithEmail",
+       IDS_SETTINGS_ACCOUNT_BODY_CHROMEOS_WITH_EMAIL},
 #else
       {"accountDataTypesBody", IDS_SETTINGS_ACCOUNT_BODY},
+      {"accountDataTypesBodyWithEmail", IDS_SETTINGS_ACCOUNT_BODY_WITH_EMAIL},
 #endif
       {"googleServicesPageTitle", IDS_SETTINGS_GOOGLE_SERVICES_PAGE_TITLE},
       {"syncDisabledUserInformation", IDS_SETTINGS_ACCOUNT_SYNC_DISABLED},
@@ -2584,15 +2599,8 @@ void AddPeopleStrings(content::WebUIDataSource* html_source, Profile* profile) {
                           ProfileShortcutManager::IsFeatureEnabled());
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
-  auto* profile_entry =
-      g_browser_process->profile_manager()
-          ? g_browser_process->profile_manager()
-                ->GetProfileAttributesStorage()
-                .GetProfileAttributesWithPath(profile->GetPath())
-          : nullptr;
-  html_source->AddBoolean(
-      "signinAvailable",
-      AccountConsistencyModeManager::IsDiceSignInAllowed(profile_entry));
+  html_source->AddBoolean("signinAvailable",
+                          settings_utils::IsSigninAvailable(profile));
 #endif
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -3102,6 +3110,8 @@ void AddSearchStrings(content::WebUIDataSource* html_source, Profile* profile) {
       {"searchPageTitle", IDS_SETTINGS_SEARCH},
       {"searchExplanationLearnMoreA11yLabel",
        IDS_SETTINGS_SEARCH_EXPLANATION_ACCESSIBILITY_LABEL},
+      {"searchExplanationLearnMore",
+       IDS_SETTINGS_SEARCH_EXPLANATION_LEARN_MORE},
       {"searchEngineChoiceEntryPointSubtitle",
        IDS_SEARCH_ENGINE_CHOICE_SETTINGS_ENTRY_POINT_SUBTITLE},
       {"searchEnginesChange",
@@ -3513,10 +3523,6 @@ void AddSiteSettingsStrings(content::WebUIDataSource* html_source,
       {"siteSettingsNoZoomedSites", IDS_SETTINGS_SITE_SETTINGS_NO_ZOOMED_SITES},
       {"siteSettingsAskBeforeSending",
        IDS_SETTINGS_SITE_SETTINGS_ASK_BEFORE_SENDING},
-      {"siteSettingsHandlersAskRecommended",
-       IDS_SETTINGS_SITE_SETTINGS_HANDLERS_ASK_RECOMMENDED},
-      {"siteSettingsHandlersBlocked",
-       IDS_SETTINGS_SITE_SETTINGS_HANDLERS_BLOCKED},
       {"siteSettingsAllow", IDS_SETTINGS_SITE_SETTINGS_ALLOW},
       {"siteSettingsBlock", IDS_SETTINGS_SITE_SETTINGS_BLOCK},
       {"siteSettingsSessionOnly", IDS_SETTINGS_SITE_SETTINGS_SESSION_ONLY},
@@ -4216,10 +4222,7 @@ void AddSiteSettingsStrings(content::WebUIDataSource* html_source,
        base::FeatureList::IsEnabled(features::kGenericSensorExtraClasses)
            ? IDS_SETTINGS_SITE_SETTINGS_MOTION_AND_LIGHT_SENSORS_BLOCKED_EXCEPTIONS
            : IDS_SETTINGS_SITE_SETTINGS_MOTION_SENSORS_BLOCKED_EXCEPTIONS},
-      {"siteSettingsSensors",
-       base::FeatureList::IsEnabled(features::kGenericSensorExtraClasses)
-           ? IDS_SITE_SETTINGS_TYPE_MOTION_AND_LIGHT_SENSORS
-           : IDS_SITE_SETTINGS_TYPE_MOTION_SENSORS},
+      {"siteSettingsSensors", settings_utils::GetSensorsSiteSettingTitleId()},
       {"siteSettingsSensorsMidSentence",
        base::FeatureList::IsEnabled(features::kGenericSensorExtraClasses)
            ? IDS_SITE_SETTINGS_TYPE_MOTION_AND_LIGHT_SENSORS_MID_SENTENCE
@@ -4227,37 +4230,32 @@ void AddSiteSettingsStrings(content::WebUIDataSource* html_source,
   };
   html_source->AddLocalizedStrings(kSensorsLocalizedStrings);
 
-  html_source->AddBoolean(
-      "enableSafeBrowsingSubresourceFilter",
-      base::FeatureList::IsEnabled(
-          subresource_filter::kSafeBrowsingSubresourceFilter));
+  html_source->AddBoolean("enableSafeBrowsingSubresourceFilter",
+                          settings_utils::IsAdsContentSettingEnabled());
 
   html_source->AddBoolean(
       "enableBlockAutoplayContentSetting",
-      base::FeatureList::IsEnabled(media::kAutoplayDisableSettings));
+      settings_utils::IsBlockAutoplayContentSettingEnabled());
 
   html_source->AddBoolean(
       "enablePaymentHandlerContentSetting",
-      base::FeatureList::IsEnabled(features::kServiceWorkerPaymentApps));
+      settings_utils::IsPaymentHandlerContentSettingEnabled());
 
-  html_source->AddBoolean("enableHandTrackingContentSetting",
-#if BUILDFLAG(ENABLE_VR)
-                          device::features::IsHandTrackingEnabled());
-#else
-                          false);
-#endif
+  html_source->AddBoolean(
+      "enableHandTrackingContentSetting",
+      settings_utils::IsHandTrackingContentSettingEnabled());
 
-  html_source->AddBoolean("enableFederatedIdentityApiContentSetting",
-                          base::FeatureList::IsEnabled(features::kFedCm));
+  html_source->AddBoolean(
+      "enableFederatedIdentityApiContentSetting",
+      settings_utils::IsFederatedIdentityApiContentSettingEnabled());
 
-  base::CommandLine& cmd = *base::CommandLine::ForCurrentProcess();
   html_source->AddBoolean(
       "enableExperimentalWebPlatformFeatures",
-      cmd.HasSwitch(::switches::kEnableExperimentalWebPlatformFeatures));
+      settings_utils::AreExperimentalWebPlatformFeaturesEnabled());
 
-  html_source->AddBoolean("enableWebBluetoothNewPermissionsBackend",
-                          base::FeatureList::IsEnabled(
-                              features::kWebBluetoothNewPermissionsBackend));
+  html_source->AddBoolean(
+      "enableWebBluetoothNewPermissionsBackend",
+      settings_utils::IsBluetoothDevicesContentSettingEnabled());
 
   html_source->AddBoolean(
       "enablePersistentPermissions",
@@ -4541,10 +4539,18 @@ std::optional<int> GetAutofillLocalizedStringId(std::string_view name) {
   return it->id;
 }
 
-void AddAutofillStringsForTesting(content::WebUIDataSource* html_source,
-                                  Profile* profile,
-                                  content::WebContents* web_contents) {
-  AddAutofillStrings(html_source, profile, web_contents);
+void AddAutofillStringsForTesting(content::WebUIDataSource* html_source) {
+  AddAutofillStrings(html_source);
+}
+
+void AddGeicStringsForTesting(content::WebUIDataSource* html_source,
+                              Profile* profile) {
+  AddGeicStrings(html_source, profile);
+}
+
+void AddGlicStringsForTesting(content::WebUIDataSource* html_source,
+                              Profile* profile) {
+  AddGlicStrings(html_source, profile);
 }
 
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -4555,20 +4561,20 @@ std::string GetPeopleSignInPromptSecondaryWithAccountForTesting(
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
 void AddLocalizedStrings(content::WebUIDataSource* html_source,
-                         Profile* profile,
-                         content::WebContents* web_contents) {
+                         Profile* profile) {
   AddA11yStrings(html_source);
   AddAboutStrings(html_source, profile);
   AddAiStrings(html_source);
-  AddAutofillStrings(html_source, profile, web_contents);
+  AddAutofillStrings(html_source);
   AddAppearanceStrings(html_source, profile);
   AddClearBrowsingDataStrings(html_source, profile);
   AddCommonStrings(html_source, profile);
   AddDownloadsStrings(html_source);
   AddExtensionsStrings(html_source);
-  AddGeicStrings(html_source);
+  AddGeicStrings(html_source, profile);
   AddGeneralStrings(html_source);
   AddGlicStrings(html_source, profile);
+  AddHomeStrings(html_source);
   AddPerformanceStrings(html_source);
   AddLanguagesStrings(html_source, profile);
   AddOnStartupStrings(html_source);

@@ -6,7 +6,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
@@ -14,7 +17,14 @@
 #include "base/files/platform_file.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/string_split.h"
+#include "base/strings/string_util.h"
+#include "base/synchronization/condition_variable.h"
+#include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/task_environment.h"
 #include "base/threading/thread.h"
@@ -515,4 +525,261 @@ TEST_F(PipeConnectionTest, CloseRemoteWriteCausesShutdown) {
   EXPECT_FALSE(connection->Send("1"));
   EXPECT_EQ(SyncWebSocket::StatusCode::kDisconnected,
             connection->ReceiveNextMessage(&message, long_timeout()));
+}
+
+namespace {
+
+// Collects the messages that the reader thread gives to a CDP session handler.
+// The callback owns a reference to the collector. Thus, the collector stays
+// valid while the reader thread can run the callback.
+class MessageCollector : public base::RefCountedThreadSafe<MessageCollector> {
+ public:
+  SyncWebSocket::MessageCallback GetCallback() {
+    return base::BindRepeating(&MessageCollector::OnMessage, this);
+  }
+
+  // Waits until `count` messages are available, then returns all messages.
+  std::vector<std::string> WaitForMessages(size_t count) {
+    Timeout timeout(base::Minutes(1));
+    base::AutoLock lock(lock_);
+    while (messages_.size() < count && !timeout.IsExpired()) {
+      on_message_.TimedWait(timeout.GetRemainingTime());
+    }
+    return messages_;
+  }
+
+ private:
+  friend class base::RefCountedThreadSafe<MessageCollector>;
+
+  ~MessageCollector() = default;
+
+  void OnMessage(std::string message) {
+    base::AutoLock lock(lock_);
+    messages_.push_back(std::move(message));
+    on_message_.Signal();
+  }
+
+  base::Lock lock_;
+  base::ConditionVariable on_message_{&lock_};
+  std::vector<std::string> messages_;
+};
+
+}  // namespace
+
+TEST_F(PipeConnectionTest, PostMessage) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+  const std::string expected_message = "Hello, World!";
+  connection->PostMessage(expected_message);
+
+  std::vector<uint8_t> actual_message_bytes =
+      ReadFromPipe(read_pipe.get(), expected_message.size() + 1);
+  ASSERT_EQ(expected_message.size() + 1, actual_message_bytes.size());
+  std::string actual_message(
+      reinterpret_cast<char*>(actual_message_bytes.data()),
+      actual_message_bytes.size());
+  EXPECT_EQ(static_cast<char>(0), actual_message.back());
+  actual_message.resize(expected_message.size());
+  EXPECT_EQ(expected_message, actual_message);
+}
+
+// The session thread calls Send() while a different thread posts messages with
+// the callback of GetPostMessageCallback(). Run this test under TSan and ASan
+// too.
+TEST_F(PipeConnectionTest, ConcurrentSendAndPostMessage) {
+  const int kMessageCount = 100;
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+
+  size_t expected_size = 0;
+  for (int i = 0; i < kMessageCount; ++i) {
+    // Each message has the trailing zero character.
+    expected_size += ("send:" + base::NumberToString(i)).size() + 1;
+    expected_size += ("post:" + base::NumberToString(i)).size() + 1;
+  }
+
+  base::Thread poster_thread("PosterThread");
+  ASSERT_TRUE(poster_thread.Start());
+  poster_thread.task_runner()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](SyncWebSocket::PostMessageCallback post_message, int count) {
+            for (int i = 0; i < count; ++i) {
+              post_message.Run("post:" + base::NumberToString(i));
+            }
+          },
+          connection->GetPostMessageCallback(), kMessageCount));
+  for (int i = 0; i < kMessageCount; ++i) {
+    ASSERT_TRUE(connection->Send("send:" + base::NumberToString(i)));
+  }
+
+  std::vector<uint8_t> bytes = ReadFromPipe(read_pipe.get(), expected_size);
+  ASSERT_EQ(expected_size, bytes.size());
+  std::string received(reinterpret_cast<char*>(bytes.data()), bytes.size());
+  // The last message has the trailing zero character too.
+  ASSERT_EQ(static_cast<char>(0), received.back());
+  received.pop_back();
+  std::vector<std::string> messages =
+      base::SplitString(received, std::string(1, '\0'), base::KEEP_WHITESPACE,
+                        base::SPLIT_WANT_ALL);
+
+  // The writer thread never interleaves the bytes of two messages, and each
+  // writer keeps its own FIFO order.
+  ASSERT_EQ(static_cast<size_t>(2 * kMessageCount), messages.size());
+  int next_sent = 0;
+  int next_posted = 0;
+  for (const std::string& message : messages) {
+    if (base::StartsWith(message, "send:")) {
+      EXPECT_EQ("send:" + base::NumberToString(next_sent++), message);
+    } else {
+      EXPECT_EQ("post:" + base::NumberToString(next_posted++), message);
+    }
+  }
+  EXPECT_EQ(kMessageCount, next_sent);
+  EXPECT_EQ(kMessageCount, next_posted);
+}
+
+TEST_F(PipeConnectionTest, PostMessageCallbackAfterShutdown) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+  SyncWebSocket::PostMessageCallback post_message =
+      connection->GetPostMessageCallback();
+  connection.reset();
+  // The write is a safe no-op: the writer thread is gone.
+  post_message.Run("late");
+}
+
+TEST_F(PipeConnectionTest, ShutdownDuringBlockedWrite) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+  // The messages do not fit into the pipe buffer, and the test reads only one
+  // byte. Thus the writer thread cannot complete the writes.
+  const std::string large_message(1 << 20, 'x');
+  for (int i = 0; i < 4; ++i) {
+    connection->PostMessage(large_message);
+  }
+  // Wait until the writer thread is in the first write.
+  std::vector<uint8_t> received = ReadFromPipe(read_pipe.get(), 1);
+  ASSERT_EQ(1u, received.size());
+  EXPECT_EQ('x', received[0]);
+  // The destruction must cancel the write and return.
+  connection.reset();
+}
+
+// The writer thread does not run before Connect(). PostMessage() and the
+// callback of GetPostMessageCallback() drop the message.
+TEST_F(PipeConnectionTest, PostMessageBeforeConnect) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  connection->PostMessage("dropped1");
+  SyncWebSocket::PostMessageCallback post_message =
+      connection->GetPostMessageCallback();
+  post_message.Run("dropped2");
+
+  ASSERT_TRUE(Start(connection.get()));
+  // The callback from the time before Connect() drops the message, also after
+  // Connect().
+  post_message.Run("dropped3");
+
+  // The pipe contains only the message that Send() wrote.
+  const std::string message = "sent";
+  ASSERT_TRUE(connection->Send(message));
+  std::vector<uint8_t> received =
+      ReadFromPipe(read_pipe.get(), message.size() + 1);
+  ASSERT_EQ(message.size() + 1, received.size());
+  EXPECT_EQ(message, std::string(received.begin(), received.end() - 1));
+  EXPECT_EQ(0, received.back());
+}
+
+TEST_F(PipeConnectionTest, PostMessageAfterRemoteDisconnect) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+  SyncWebSocket::PostMessageCallback post_message =
+      connection->GetPostMessageCallback();
+  // The remote end closes its reading end.
+  read_pipe = base::ScopedPlatformFile();
+
+  // The writer thread discovers the connection loss during this write.
+  connection->PostMessage("ignore");
+  // Send() runs on the writer thread after the posted write.
+  EXPECT_FALSE(connection->Send("2"));
+  EXPECT_FALSE(connection->IsConnected());
+
+  // The writer thread drops the later messages.
+  connection->PostMessage("late1");
+  post_message.Run("late2");
+  EXPECT_FALSE(connection->Send("3"));
+}
+
+// The destruction starts when the reader thread and the writer thread are at
+// different points of their startup. It must return in each case.
+TEST_F(PipeConnectionTest, RepeatedStartAndShutdown) {
+  for (int i = 0; i < 20; ++i) {
+    std::unique_ptr<PipeConnection> connection;
+    base::ScopedPlatformFile read_pipe;
+    base::ScopedPlatformFile write_pipe;
+    ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+    ASSERT_TRUE(Start(connection.get()));
+    if (i % 2 == 0) {
+      // Wait until the writer thread runs. The reader thread starts at
+      // approximately the same time.
+      connection->PostMessage("x");
+      std::vector<uint8_t> received = ReadFromPipe(read_pipe.get(), 2);
+      ASSERT_EQ(2u, received.size());
+    }
+    connection.reset();
+  }
+}
+
+TEST_F(PipeConnectionTest, RoutesCdpSessionToHandler) {
+  std::unique_ptr<PipeConnection> connection;
+  base::ScopedPlatformFile read_pipe;
+  base::ScopedPlatformFile write_pipe;
+  ASSERT_TRUE(CreatePipeConnection(&connection, &read_pipe, &write_pipe));
+  ASSERT_TRUE(Start(connection.get()));
+  auto collector = base::MakeRefCounted<MessageCollector>();
+  connection->RegisterCdpSessionHandler("CLIENT", collector->GetCallback());
+
+  const std::string client_message =
+      R"({"method":"Runtime.bindingCalled","sessionId":"CLIENT"})";
+  const std::string page_message =
+      R"({"method":"Page.loadEventFired","sessionId":"PAGE"})";
+  SendResponse(write_pipe.get(), client_message);
+  SendResponse(write_pipe.get(), page_message);
+
+  // The session thread receives only the message of the other CDP session.
+  std::string message;
+  ASSERT_EQ(SyncWebSocket::StatusCode::kOk,
+            connection->ReceiveNextMessage(&message, long_timeout()));
+  EXPECT_EQ(page_message, message);
+  EXPECT_FALSE(connection->HasNextMessage());
+
+  std::vector<std::string> client_messages = collector->WaitForMessages(1);
+  ASSERT_EQ(1u, client_messages.size());
+  EXPECT_EQ(client_message, client_messages[0]);
+
+  // After the removal of the handler the session thread receives the
+  // messages of that CDP session again.
+  connection->UnregisterCdpSessionHandler("CLIENT");
+  SendResponse(write_pipe.get(), client_message);
+  ASSERT_EQ(SyncWebSocket::StatusCode::kOk,
+            connection->ReceiveNextMessage(&message, long_timeout()));
+  EXPECT_EQ(client_message, message);
 }

@@ -4,42 +4,87 @@
 
 #include "chrome/browser/component_updater/translate_kit_language_pack_component_installer.h"
 
-#include <stdint.h>
-
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "base/containers/flat_set.h"
+#include "base/check.h"
 #include "base/feature_list.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
-#include "base/functional/callback_forward.h"
-#include "base/logging.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/sequence_checker.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_split.h"
+#include "base/values.h"
+#include "base/version.h"
 #include "chrome/browser/browser_process.h"
 #include "components/component_updater/component_updater_service.h"
 #include "components/crx_file/id_util.h"
 #include "components/on_device_translation/features.h"
 #include "components/on_device_translation/public/language_pack.h"
 #include "components/on_device_translation/public/paths.h"
+#include "components/on_device_translation/public/supported_languages.h"
+#include "components/prefs/pref_service.h"
 #include "components/update_client/update_client_errors.h"
-#include "content/public/browser/browser_thread.h"
 
 namespace component_updater {
 namespace {
 
 using ::on_device_translation::LanguagePackKey;
+using ::on_device_translation::LanguagePackKeySet;
+using Manager = TranslateKitLanguagePackComponentManager;
 
 // The manifest name prefix of the TranslateKit language pack component.
 constexpr char kTranslateKitLanguagePackManifestNamePrefix[] =
     "Chrome TranslateKit ";
+
+bool IsBrowserShuttingDown() {
+  return g_browser_process && g_browser_process->IsShuttingDown();
+}
+
+std::string GetPackComponentId(LanguagePackKey key) {
+  return crx_file::id_util::GenerateIdFromHash(
+      on_device_translation::GetLanguagePackComponentConfig(key)
+          .public_key_sha);
+}
+
+bool IsComponentRegistered(const ComponentUpdateService* cus,
+                           LanguagePackKey key) {
+  return std::ranges::contains(cus->GetComponentIDs(), GetPackComponentId(key));
+}
+
+bool VerifyLanguagePackDirectory(LanguagePackKey language_pack_key,
+                                 const base::FilePath& install_dir) {
+  return std::ranges::all_of(
+      on_device_translation::GetPackageInstallSubDirNamesForVerification(
+          language_pack_key),
+      [&install_dir](const std::string& sub_dir_name) {
+        const base::FilePath sub_dir = install_dir.AppendASCII(sub_dir_name);
+        if (!base::DirectoryExists(sub_dir)) {
+          return false;
+        }
+        base::FileEnumerator enumerator(sub_dir, /*recursive=*/true,
+                                        base::FileEnumerator::FILES);
+        for (base::FilePath file = enumerator.Next(); !file.empty();
+             file = enumerator.Next()) {
+          if (enumerator.GetInfo().GetSize() > 0) {
+            return true;
+          }
+        }
+        return false;
+      });
+}
 
 }  // namespace
 
@@ -58,12 +103,7 @@ TranslateKitLanguagePackComponentInstallerPolicy::
 bool TranslateKitLanguagePackComponentInstallerPolicy::VerifyInstallation(
     const base::DictValue& manifest,
     const base::FilePath& install_dir) const {
-  // Check that the sub-directories of the package install directory exist.
-  return std::ranges::all_of(
-      GetPackageInstallSubDirNamesForVerification(language_pack_key_),
-      [&install_dir](const std::string& sub_dir_name) {
-        return base::PathExists(install_dir.AppendASCII(sub_dir_name));
-      });
+  return VerifyLanguagePackDirectory(language_pack_key_, install_dir);
 }
 
 bool TranslateKitLanguagePackComponentInstallerPolicy::
@@ -84,6 +124,12 @@ bool TranslateKitLanguagePackComponentInstallerPolicy::AllowCachedCopies()
   return false;
 }
 
+bool TranslateKitLanguagePackComponentInstallerPolicy::
+    AllowUpdatesOnMeteredConnections() const {
+  return !base::FeatureList::IsEnabled(
+      on_device_translation::kTranslationAPIBlockDownloadsOnMeteredNetwork);
+}
+
 update_client::CrxInstaller::Result
 TranslateKitLanguagePackComponentInstallerPolicy::OnCustomInstall(
     const base::DictValue& manifest,
@@ -99,9 +145,13 @@ void TranslateKitLanguagePackComponentInstallerPolicy::ComponentReady(
     const base::FilePath& install_dir,
     base::DictValue manifest) {
   CHECK(pref_service_);
-  pref_service_->SetFilePath(
-      on_device_translation::GetComponentPathPrefName(GetConfig()),
-      install_dir);
+  const std::string path_pref =
+      on_device_translation::GetComponentPathPrefName(GetConfig());
+  const bool changed = pref_service_->GetFilePath(path_pref) != install_dir;
+  pref_service_->SetFilePath(path_pref, install_dir);
+  if (changed) {
+    pref_service_->CommitPendingWrite();
+  }
   if (on_ready_callback_) {
     on_ready_callback_.Run();
   }
@@ -148,11 +198,8 @@ void TranslateKitLanguagePackComponentInstallerPolicy::UpdateComponentOnDemand(
     component_updater::ComponentUpdateService* cus,
     LanguagePackKey language_pack_key,
     base::OnceCallback<void(update_client::Error)> callback) {
-  auto language_pack_crx_id = crx_file::id_util::GenerateIdFromHash(
-      on_device_translation::GetLanguagePackComponentConfig(language_pack_key)
-          .public_key_sha);
   cus->GetOnDemandUpdater().OnDemandUpdate(
-      language_pack_crx_id,
+      GetPackComponentId(language_pack_key),
       component_updater::OnDemandUpdater::Priority::FOREGROUND,
       base::BindOnce(
           [](base::OnceCallback<void(update_client::Error)> callback,
@@ -168,46 +215,66 @@ void TranslateKitLanguagePackComponentInstallerPolicy::UpdateComponentOnDemand(
           std::move(callback)));
 }
 
-void RegisterTranslateKitLanguagePackComponent(
+TranslateKitLanguagePackComponentManager::
+    TranslateKitLanguagePackComponentManager() {
+  DETACH_FROM_SEQUENCE(sequence_checker_);
+}
+
+TranslateKitLanguagePackComponentManager::
+    ~TranslateKitLanguagePackComponentManager() {
+  Shutdown();
+}
+
+void TranslateKitLanguagePackComponentManager::Shutdown() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  weak_ptr_factory_.InvalidateWeakPtrs();
+  is_shut_down_ = true;
+}
+
+void TranslateKitLanguagePackComponentManager::Register(
     ComponentUpdateService* cus,
     PrefService* pref_service,
-    LanguagePackKey language_pack_key,
+    LanguagePackKey key,
     base::OnceClosure registered_callback,
     base::RepeatingClosure on_ready_callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_shut_down_ || IsBrowserShuttingDown()) {
+    return;
+  }
   // If the component is already installed, do nothing.
-  const std::vector<std::string> component_ids = cus->GetComponentIDs();
-  if (std::ranges::find(
-          component_ids,
-          crx_file::id_util::GenerateIdFromHash(
-              on_device_translation::GetLanguagePackComponentConfig(
-                  language_pack_key)
-                  .public_key_sha)) != component_ids.end()) {
+  if (IsComponentRegistered(cus, key)) {
     return;
   }
 
-  pref_service->SetBoolean(
+  const std::string registered_pref =
       on_device_translation::GetRegisteredFlagPrefName(
-          *on_device_translation::kLanguagePackComponentConfigMap.at(
-              language_pack_key)),
-      true);
+          on_device_translation::GetLanguagePackComponentConfig(key));
+  if (!pref_service->GetBoolean(registered_pref)) {
+    pref_service->SetBoolean(registered_pref, true);
+    pref_service->CommitPendingWrite();
+  }
   base::MakeRefCounted<ComponentInstaller>(
       std::make_unique<TranslateKitLanguagePackComponentInstallerPolicy>(
-          pref_service, language_pack_key, std::move(on_ready_callback)))
+          pref_service, key, std::move(on_ready_callback)))
       ->Register(cus, std::move(registered_callback));
 }
 
-void RegisterTranslateKitLanguagePackComponentsForUpdate(
+void TranslateKitLanguagePackComponentManager::RegisterComponentsForUpdate(
     ComponentUpdateService* cus,
     PrefService* pref_service,
     bool resume_unfinished_downloads) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_shut_down_ || IsBrowserShuttingDown()) {
+    return;
+  }
   int installed_pack_count = 0;
+  bool cleared_uninstalled_flag = false;
   for (const auto& [language_pack_key, config] :
        on_device_translation::kLanguagePackComponentConfigMap) {
-    const bool installed =
-        !pref_service
-             ->GetFilePath(
-                 on_device_translation::GetComponentPathPrefName(*config))
-             .empty();
+    const std::string path_pref =
+        on_device_translation::GetComponentPathPrefName(*config);
+    const base::FilePath installed_path = pref_service->GetFilePath(path_pref);
+    const bool installed = !installed_path.empty();
     if (installed) {
       ++installed_pack_count;
     }
@@ -218,13 +285,38 @@ void RegisterTranslateKitLanguagePackComponentsForUpdate(
     if (!installed && !resume_unfinished_downloads) {
       // No request waits for this pack and no download check runs here. The
       // next `create()` registers it again.
-      pref_service->SetBoolean(
-          on_device_translation::GetRegisteredFlagPrefName(*config), false);
+      pref_service->ClearPref(
+          on_device_translation::GetRegisteredFlagPrefName(*config));
+      cleared_uninstalled_flag = true;
       continue;
     }
-    RegisterTranslateKitLanguagePackComponent(
-        cus, pref_service, language_pack_key, base::OnceClosure(),
-        base::RepeatingClosure());
+    if (installed) {
+      auto ready_called =
+          base::MakeRefCounted<base::RefCountedData<bool>>(false);
+      // `ComponentInstaller::StartRegistration` verifies `manifest.json` and
+      // calls `VerifyInstallation()` before `FinishRegistration()` invokes
+      // `ComponentReady()` (setting `ready_called->data`) and then
+      // `registered_callback`.
+      Register(
+          cus, pref_service, language_pack_key,
+          /*registered_callback=*/
+          base::BindOnce(&Manager::OnUpdateRegistrationComplete,
+                         weak_ptr_factory_.GetWeakPtr(), base::Unretained(cus),
+                         base::Unretained(pref_service), language_pack_key,
+                         installed_path, ready_called),
+          /*on_ready_callback=*/
+          base::BindRepeating(
+              [](scoped_refptr<base::RefCountedData<bool>> ready_called) {
+                ready_called->data = true;
+              },
+              ready_called));
+    } else {
+      Register(cus, pref_service, language_pack_key, base::OnceClosure(),
+               base::RepeatingClosure());
+    }
+  }
+  if (cleared_uninstalled_flag) {
+    pref_service->CommitPendingWrite();
   }
   if (installed_pack_count > 0) {
     base::UmaHistogramExactLinear(
@@ -233,9 +325,13 @@ void RegisterTranslateKitLanguagePackComponentsForUpdate(
   }
 }
 
-void RegisterTranslateKitLanguagePackComponentsForAutoDownload(
-    ComponentUpdateService* cus,
-    PrefService* pref_service) {
+void TranslateKitLanguagePackComponentManager::
+    RegisterComponentsForAutoDownload(ComponentUpdateService* cus,
+                                      PrefService* pref_service) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_shut_down_ || IsBrowserShuttingDown()) {
+    return;
+  }
   if (!base::FeatureList::IsEnabled(
           on_device_translation::kAutoDownloadTranslateLanguagePacks)) {
     return;
@@ -251,7 +347,7 @@ void RegisterTranslateKitLanguagePackComponentsForAutoDownload(
     return;
   }
 
-  base::flat_set<LanguagePackKey> keys_to_register;
+  LanguagePackKeySet keys_to_register;
   for (std::string_view pair :
        base::SplitStringPiece(language_pairs_str, ",", base::TRIM_WHITESPACE,
                               base::SPLIT_WANT_NONEMPTY)) {
@@ -267,33 +363,59 @@ void RegisterTranslateKitLanguagePackComponentsForAutoDownload(
          on_device_translation::kLanguagePackComponentConfigMap) {
       if ((language1 == config->language1 && language2 == config->language2) ||
           (language1 == config->language2 && language2 == config->language1)) {
-        keys_to_register.insert(key);
+        keys_to_register.Put(key);
         break;
       }
     }
   }
 
-  for (const auto& key : keys_to_register) {
-    RegisterTranslateKitLanguagePackComponent(
-        cus, pref_service, key, base::OnceClosure(), base::RepeatingClosure());
+  for (LanguagePackKey key : keys_to_register) {
+    Register(cus, pref_service, key, base::OnceClosure(),
+             base::RepeatingClosure());
   }
 }
 
-void UninstallTranslateKitLanguagePackComponent(
+void TranslateKitLanguagePackComponentManager::Uninstall(
     ComponentUpdateService* cus,
     PrefService* pref_service,
-    LanguagePackKey language_pack_key) {
+    LanguagePackKey key) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_shut_down_ || IsBrowserShuttingDown()) {
+    return;
+  }
   const auto* config =
-      on_device_translation::kLanguagePackComponentConfigMap.at(
-          language_pack_key);
-  pref_service->SetBoolean(
-      on_device_translation::GetRegisteredFlagPrefName(*config), false);
-  pref_service->SetFilePath(
-      on_device_translation::GetComponentPathPrefName(*config),
-      base::FilePath());
-  cus->UnregisterComponent(crx_file::id_util::GenerateIdFromHash(
-      on_device_translation::GetLanguagePackComponentConfig(language_pack_key)
-          .public_key_sha));
+      on_device_translation::kLanguagePackComponentConfigMap.at(key);
+  const std::string registered_pref =
+      on_device_translation::GetRegisteredFlagPrefName(*config);
+  const std::string path_pref =
+      on_device_translation::GetComponentPathPrefName(*config);
+  const bool changed = pref_service->HasPrefPath(registered_pref) ||
+                       pref_service->HasPrefPath(path_pref);
+  pref_service->ClearPref(registered_pref);
+  pref_service->ClearPref(path_pref);
+  if (changed) {
+    pref_service->CommitPendingWrite();
+  }
+  if (cus) {
+    cus->UnregisterComponent(GetPackComponentId(key));
+  }
+}
+
+void TranslateKitLanguagePackComponentManager::OnUpdateRegistrationComplete(
+    ComponentUpdateService* cus,
+    PrefService* pref_service,
+    LanguagePackKey key,
+    base::FilePath expected_path,
+    scoped_refptr<base::RefCountedData<bool>> ready_called) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (ready_called->data) {
+    return;
+  }
+  if (pref_service->GetFilePath(on_device_translation::GetComponentPathPrefName(
+          on_device_translation::GetLanguagePackComponentConfig(key))) ==
+      expected_path) {
+    Uninstall(cus, pref_service, key);
+  }
 }
 
 }  // namespace component_updater

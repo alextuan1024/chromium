@@ -114,7 +114,6 @@ import org.mockito.junit.MockitoRule;
 import org.chromium.base.Callback;
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.params.ParameterAnnotations;
 import org.chromium.base.test.params.ParameterizedRunner;
 import org.chromium.base.test.transit.TrafficControl;
@@ -1384,7 +1383,7 @@ public class TabGridDialogTest {
         verifyAllTabsHaveThumbnail(cta.getCurrentTabModel());
 
         // Rotate to landscape mode and create a tab group.
-        ActivityTestUtils.rotateActivityToOrientation(cta, Configuration.ORIENTATION_LANDSCAPE);
+        rotateToLandscapeAndWaitForLayout(cta);
         mergeAllNormalTabsToAGroup(cta);
         verifyTabSwitcherCardCount(cta, 1);
         openDialogFromTabSwitcherAndVerify(cta, 3, null);
@@ -1568,9 +1567,8 @@ public class TabGridDialogTest {
         TabModel tabModel = selector.getModel(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    Token tabGroupId = tabModel.getTabAt(0).getTabGroupId();
-                    tabModel.setTabGroupTitle(
-                            TabGroupId.fromRawToken(tabGroupId), CUSTOMIZED_TITLE1);
+                    TabGroupId tabGroupId = tabModel.getTabAt(0).getTabGroupId();
+                    tabModel.setTabGroupTitle(tabGroupId, CUSTOMIZED_TITLE1);
                 });
         collapseTargetString = "Collapse " + CUSTOMIZED_TITLE1 + " tab group with 3 tabs.";
         verifyDialogBackButtonContentDescription(cta, collapseTargetString);
@@ -1608,8 +1606,8 @@ public class TabGridDialogTest {
         openDialogFromTabSwitcherAndVerify(cta, 2, CUSTOMIZED_TITLE1);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    Token tabGroupId = tabModel.getTabAt(0).getTabGroupId();
-                    tabModel.deleteTabGroupTitle(TabGroupId.fromRawToken(tabGroupId));
+                    TabGroupId tabGroupId = tabModel.getTabAt(0).getTabGroupId();
+                    tabModel.deleteTabGroupTitle(tabGroupId);
                 });
         verifyShowingDialog(cta, 2, null);
         collapseTargetString = "Collapse tab group with 2 tabs.";
@@ -1951,14 +1949,62 @@ public class TabGridDialogTest {
 
     private void openDialogFromTabSwitcherAndVerify(
             ChromeTabbedActivity cta, int tabCount, String customizedTitle) {
+        waitForTabSwitcherLayout(cta);
+        clickFirstCardFromTabSwitcher(cta);
+        CriteriaHelper.pollUiThread(
+                () -> isDialogFullyVisible(cta),
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+        verifyShowingDialog(cta, tabCount, customizedTitle);
+    }
+
+    private void rotateToLandscapeAndWaitForLayout(ChromeTabbedActivity cta) {
+        ActivityTestUtils.rotateActivityToOrientation(cta, Configuration.ORIENTATION_LANDSCAPE);
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    View decorView = cta.getWindow().getDecorView();
+                    Criteria.checkThat(
+                            cta.getResources().getConfiguration().orientation,
+                            Matchers.is(Configuration.ORIENTATION_LANDSCAPE));
+                    Criteria.checkThat(decorView.hasWindowFocus(), Matchers.is(true));
+                    Criteria.checkThat(decorView.getWidth(), Matchers.greaterThan(0));
+                    Criteria.checkThat(decorView.getHeight(), Matchers.greaterThan(0));
+                    Criteria.checkThat(
+                            decorView.getWidth() > decorView.getHeight(), Matchers.is(true));
+                    Criteria.checkThat(decorView.isLayoutRequested(), Matchers.is(false));
+                },
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+        waitForTabSwitcherLayout(cta);
+    }
+
+    private void waitForTabSwitcherLayout(ChromeTabbedActivity cta) {
         CriteriaHelper.pollUiThread(
                 () -> {
                     RecyclerView recyclerView = getRecyclerView(cta);
+                    Criteria.checkThat(recyclerView, notNullValue());
+                    Criteria.checkThat(recyclerView.isLaidOut(), Matchers.is(true));
+                    Criteria.checkThat(recyclerView.isComputingLayout(), Matchers.is(false));
+                    Criteria.checkThat(recyclerView.isLayoutRequested(), Matchers.is(false));
+                    Criteria.checkThat(recyclerView.hasPendingAdapterUpdates(), Matchers.is(false));
                     Criteria.checkThat(recyclerView.isAnimating(), Matchers.is(false));
-                });
-        clickFirstCardFromTabSwitcher(cta);
-        CriteriaHelper.pollUiThread(() -> isDialogFullyVisible(cta));
-        verifyShowingDialog(cta, tabCount, customizedTitle);
+                    if (recyclerView instanceof TabListRecyclerView tabListRecyclerView) {
+                        Criteria.checkThat(
+                                tabListRecyclerView.isTouchInputBlockedForTesting(),
+                                Matchers.is(false));
+                    }
+                    RecyclerView.ViewHolder holder =
+                            recyclerView.findViewHolderForAdapterPosition(0);
+                    Criteria.checkThat(holder, notNullValue());
+                    Criteria.checkThat(holder.itemView.isAttachedToWindow(), Matchers.is(true));
+                    Criteria.checkThat(holder.itemView.isShown(), Matchers.is(true));
+                    Criteria.checkThat(holder.itemView.getWidth(), Matchers.greaterThan(0));
+                    Criteria.checkThat(holder.itemView.getHeight(), Matchers.greaterThan(0));
+                    Criteria.checkThat(holder.itemView.isLaidOut(), Matchers.is(true));
+                    Criteria.checkThat(holder.itemView.isLayoutRequested(), Matchers.is(false));
+                },
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
     }
 
     private void openDialogFromStripAndVerify(

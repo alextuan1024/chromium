@@ -153,13 +153,17 @@ enum class TaskIds {
   // owner: asvitkine@google.com, rkaplow@google.com, lucnguyen@google.com
   UMA_UPLOAD_JOB_ID = 115,
   UKM_UPLOAD_JOB_ID = 116,
-  DWA_UPLOAD_JOB_ID = 117,
-  PUMA_UPLOAD_JOB_ID = 118,
+  DEPRECATED_DWA_UPLOAD_JOB_ID = 117,
+  DEPRECATED_PUMA_UPLOAD_JOB_ID = 118,
   STRUCTURED_METRICS_UPLOAD_JOB_ID = 119,
   // component: Internals>Installer
   // team_email: chrome-counter-abuse-alerts@google.com
   // owner: anunoy@chromium.org
   IN_APP_UPDATE_RESTART_JOB_ID = 120,
+  // component: UI>Browser>Glic
+  // team_email: chrome-glic@google.com
+  // owner: harringtond@chromium.org
+  GLIC_NETWORK_WARMUP_JOB_ID = 121,
 };
 
 }  // namespace background_task

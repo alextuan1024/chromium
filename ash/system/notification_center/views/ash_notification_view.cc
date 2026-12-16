@@ -102,6 +102,7 @@
 #include "ui/views/metadata/view_factory.h"
 #include "ui/views/style/typography.h"
 #include "ui/views/view.h"
+#include "ui/views/widget/widget.h"
 
 namespace {
 
@@ -286,20 +287,6 @@ using Orientation = views::BoxLayout::Orientation;
 
 BEGIN_METADATA(AshNotificationView, NotificationTitleRow)
 END_METADATA
-
-void AshNotificationView::AddedToWidget() {
-  MessageView::AddedToWidget();
-
-  // crbug/1337661: We need to abort animations in a grouped parent view when
-  // it's widget is being destroyed. By default when a widget is destroyed, all
-  // current animations are forced to finish. The grouped notification removal
-  // animation triggers an additional resize animation when it is finished. This
-  // needs to be aborted explicitly to prevent a crash. We do not need to this
-  // observation for grouped notification views.
-  if (!is_grouped_child_view_) {
-    widget_observation_.Observe(GetWidget());
-  }
-}
 
 void AshNotificationView::Layout(PassKey) {
   if (is_animating_) {
@@ -651,7 +638,7 @@ AshNotificationView::~AshNotificationView() {
   // the views hierarchy to make sure there are no dangling pointers associated
   // with an animations' OnAborted callback.
   weak_factory_.InvalidateWeakPtrs();
-  layer()->GetAnimator()->AbortAllAnimations();
+  AbortAllAnimations();
 }
 
 void AshNotificationView::SetGroupedChildExpanded(bool expanded) {
@@ -1500,15 +1487,6 @@ void AshNotificationView::OnNotificationRemoved(
   RemoveGroupNotification(notification_id);
 }
 
-void AshNotificationView::OnWidgetClosing(views::Widget* widget) {
-  widget_observation_.Reset();
-  AbortAllAnimations();
-}
-
-void AshNotificationView::OnWidgetDestroying(views::Widget* widget) {
-  OnWidgetClosing(widget);
-}
-
 void AshNotificationView::AbortAllAnimations() {
   std::vector<scoped_refptr<ui::LayerAnimator>> animators;
   animators.push_back(layer()->GetAnimator());
@@ -1669,13 +1647,19 @@ void AshNotificationView::UpdateIconViewBackground() {
 
 void AshNotificationView::AnimateResizeAfterRemoval(
     views::View* to_be_removed) {
+  auto weak_ptr = weak_factory_.GetWeakPtr();
+
   size_t removed_index =
       grouped_notifications_container_->GetIndexOf(to_be_removed).value();
 
   grouped_notifications_container_->RemoveChildViewT(to_be_removed).reset();
+  if (!weak_ptr) {
+    return;
+  }
 
-  aura::Window* window = GetWidget() ? GetWidget()->GetNativeWindow() : nullptr;
-  if (!window || window->is_destroying()) {
+  views::Widget* widget = GetWidget();
+  aura::Window* window = widget ? widget->GetNativeWindow() : nullptr;
+  if (!widget || widget->IsClosed() || !window || window->is_destroying()) {
     return;
   }
 
@@ -1697,10 +1681,16 @@ void AshNotificationView::AnimateResizeAfterRemoval(
       },
       weak_factory_.GetWeakPtr());
 
+  // `AnimateResize()` and the layout calls below can run the notifier collision
+  // handler, which may synchronously close the hosting popup widget and delete
+  // `this`.
   auto* notification_view_controller = message_center_utils::
       GetActiveNotificationViewControllerForNotificationView(this);
   if (notification_view_controller) {
     notification_view_controller->AnimateResize();
+    if (!weak_ptr) {
+      return;
+    }
   }
 
   if (shown_in_popup_) {
@@ -1709,6 +1699,9 @@ void AshNotificationView::AnimateResizeAfterRemoval(
     DeprecatedLayoutImmediately();
     PreferredSizeChanged();
   }
+  if (!weak_ptr) {
+    return;
+  }
 
   int grouped_container_height_reduction =
       group_container_previous_height -
@@ -1716,8 +1709,7 @@ void AshNotificationView::AnimateResizeAfterRemoval(
 
   views::AnimationBuilder animation_builder;
 
-  if (grouped_notifications_container_->children().begin() + removed_index >=
-      grouped_notifications_container_->children().end()) {
+  if (removed_index >= grouped_notifications_container_->children().size()) {
     return;
   }
   set_is_animating(true);

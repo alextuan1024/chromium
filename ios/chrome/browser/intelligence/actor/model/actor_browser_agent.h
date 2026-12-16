@@ -18,6 +18,8 @@ class WebStateList;
 
 // Observes the `WebStateList` and the active tab's `ActorTabHelper` to dispatch
 // commands to show/hide the overlay UI based on the tab's `ActorControlState`.
+// Also ends the actor task controlling a tab when the tab is closed, whichever
+// UI closes it.
 class ActorBrowserAgent : public BrowserUserData<ActorBrowserAgent>,
                           public WebStateListObserver,
                           public ActorTabHelperObserver {
@@ -54,11 +56,7 @@ class ActorBrowserAgent : public BrowserUserData<ActorBrowserAgent>,
                             web::WebState* new_web_state);
 
   // Dispatches commands to update the overlay UI based on `control_state`.
-  // `web_state` is forwarded to the show command.
-  // TODO(crbug.com/548051839): `web_state` is unused by the overlay; remove it
-  // from `ActorOverlayCommands`, `ActorOverlayCoordinator`, and here.
-  void UpdateOverlayForControlState(actor::ActorControlState control_state,
-                                    web::WebState* web_state);
+  void UpdateOverlayForControlState(actor::ActorControlState control_state);
 
   // The active `WebState`'s tab helper observation.
   base::ScopedObservation<ActorTabHelper, ActorTabHelperObserver>

@@ -9,6 +9,9 @@
 #include "base/android/jni_android.h"
 #include "base/android/jni_array.h"
 #include "base/android/jni_string.h"
+#include "base/containers/to_vector.h"
+#include "base/i18n/language_tag.h"
+#include "base/i18n/tag_converters.h"
 #include "components/payments/content/android/byte_buffer_helper.h"
 #include "third_party/blink/public/mojom/payments/payment_request.mojom.h"
 #include "third_party/jni_zero/jni_zero.h"
@@ -44,7 +47,9 @@ static jni_zero::JniUniquePtr<PaymentRequestSpec> JNI_PaymentRequestSpec_Create(
       std::make_unique<payments::PaymentRequestSpec>(
           std::move(options), std::move(details), std::move(method_data),
           /*delegate=*/nullptr,
-          base::android::ConvertJavaStringToUTF8(env, japp_locale)));
+          base::i18n::GetLanguageTagFromString(
+              base::android::ConvertJavaStringToUTF8(env, japp_locale))
+              .value_or(base::i18n::GetKnownLanguageTag("und"))));
 }
 
 // static
@@ -108,9 +113,11 @@ PaymentRequestSpec::GetPaymentOptions(JNIEnv* env) {
       env, mojom::PaymentOptions::Serialize(&spec_->payment_options()));
 }
 
-base::android::ScopedJavaLocalRef<jobjectArray>
-PaymentRequestSpec::GetMethodData(JNIEnv* env) {
-  return SerializeToJavaArrayOfByteArrays(env, spec_->method_data());
+std::vector<std::vector<uint8_t>> PaymentRequestSpec::GetMethodData(
+    JNIEnv* env) {
+  return base::ToVector(spec_->method_data(), [](const auto& method_data) {
+    return mojom::PaymentMethodData::Serialize(&method_data);
+  });
 }
 
 PaymentRequestSpec::~PaymentRequestSpec() = default;

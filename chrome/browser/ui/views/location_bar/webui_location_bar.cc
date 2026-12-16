@@ -55,6 +55,7 @@
 #include "chrome/browser/ui/views/permissions/chip/chip_controller.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_chip_view.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_dashboard_controller.h"
+#include "chrome/browser/ui/views/permissions/chip/webui_permission_chip.h"
 #include "chrome/browser/ui/views/permissions/chip/webui_permission_dashboard.h"
 #include "chrome/browser/ui/views/permissions/permission_prompt_factory.h"
 #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view.h"
@@ -88,6 +89,7 @@
 #include "ui/views/button_drag_utils.h"
 #include "ui/views/controls/menu/menu_controller.h"
 #include "ui/views/focus/focus_manager.h"
+#include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
@@ -337,6 +339,53 @@ WebUILocationBar::OnOmniboxAction(
   return result;
 }
 
+void WebUILocationBar::SetDomFocusWithin(bool focused) {
+  dom_focus_within_ = focused;
+  if (!focused) {
+    // The chips are in `<location-bar>`, so they don't have focus either. This
+    // also covers resets, e.g. when the renderer is gone.
+    permission_dashboard_->request_chip()->OnFocusChanged(false);
+    permission_dashboard_->indicator_chip()->OnFocusChanged(false);
+  }
+  UpdateFocusWithin();
+}
+
+void WebUILocationBar::RestoreFocusWithinIfDomFocused() {
+  // Full-popup mode derives `IsFocusWithin()` from the omnibox edit model and
+  // handles reactivation in `OnToolbarFocused()`. Also skip while a Views menu
+  // is active (matching `OnToolbarFocused()`).
+  if (using_full_popup_ || views::MenuController::GetActiveInstance() ||
+      !dom_focus_within_) {
+    return;
+  }
+  const views::View* web_view =
+      toolbar_delegate_ ? toolbar_delegate_->GetInternalWebView() : nullptr;
+  if (!web_view || !web_view->HasFocus()) {
+    return;
+  }
+  // Only restore synchronously on `kFocusRestore` or `kDirectFocusChange` (the
+  // latter is required for `ChromeWebContentsViewFocusHelper::RestoreFocus()`,
+  // whereas `IDC_FOCUS_TOOLBAR` goes through
+  // `WebUIToolbarWebView::FocusFirstFocusable()` so `kFirstFocusable` skips
+  // this restore). Native clicks (`kFocusNativeView`) and tab traversal
+  // (`kFocusTraversal`) may target another toolbar control, so let the
+  // renderer report post-interaction DOM focus instead.
+  if (const views::FocusManager* focus_manager = web_view->GetFocusManager()) {
+    const auto reason = focus_manager->focus_change_reason();
+    if (reason != views::FocusManager::FocusChangeReason::kFocusRestore &&
+        reason != views::FocusManager::FocusChangeReason::kDirectFocusChange) {
+      return;
+    }
+  }
+  SetFocusWithin(/*focused=*/true);
+}
+
+void WebUILocationBar::UpdateFocusWithin() {
+  const views::View* web_view =
+      toolbar_delegate_ ? toolbar_delegate_->GetInternalWebView() : nullptr;
+  SetFocusWithin(dom_focus_within_ && web_view && web_view->HasFocus());
+}
+
 void WebUILocationBar::SetFocusWithin(bool focused) {
   if (focus_within_ == focused) {
     return;
@@ -492,6 +541,11 @@ bool WebUILocationBar::ShouldCloseOmniboxPopup(ui::MouseEvent* event) {
 
 ChipController* WebUILocationBar::GetChipController() {
   return permission_dashboard_controller_->request_chip_controller();
+}
+
+bool WebUILocationBar::IsPermissionPromptChipVisible() const {
+  return permission_dashboard_controller_ &&
+         permission_dashboard_controller_->IsPermissionPromptChipVisible();
 }
 
 PermissionDashboardController*
@@ -1149,6 +1203,66 @@ void WebUILocationBar::OnLhsChipDrag(
                                           allowed_operations, source);
 }
 
+void WebUILocationBar::OnLhsChipFocusChanged(
+    toolbar_ui_api::mojom::LhsChipIdentifier identifier,
+    bool focused) {
+  if (identifier ==
+      toolbar_ui_api::mojom::LhsChipIdentifier::kPermissionRequest) {
+    permission_dashboard_->request_chip()->OnFocusChanged(focused);
+  } else if (identifier ==
+             toolbar_ui_api::mojom::LhsChipIdentifier::kPermissionIndicator) {
+    permission_dashboard_->indicator_chip()->OnFocusChanged(focused);
+  }
+}
+
+bool WebUILocationBar::IsPermissionChipFocused() const {
+  // The WebUI reports DOM focus, so also check that its page has views focus.
+  // A hidden chip doesn't have focus, even if the WebUI hasn't reported that
+  // yet.
+  views::View* const web_view =
+      toolbar_delegate_ ? toolbar_delegate_->GetInternalWebView() : nullptr;
+  WebUIPermissionChip* const request_chip =
+      permission_dashboard_->request_chip();
+  WebUIPermissionChip* const indicator_chip =
+      permission_dashboard_->indicator_chip();
+  return web_view && web_view->HasFocus() &&
+         permission_dashboard_->GetVisible() &&
+         ((request_chip->GetVisible() && request_chip->HasFocus()) ||
+          (indicator_chip->GetVisible() && indicator_chip->HasFocus()));
+}
+
+bool WebUILocationBar::FocusPermissionChip() {
+  if (!HasFocusablePermissionChip() || !toolbar_delegate_) {
+    return false;
+  }
+  // Prefer the request chip, since it needs a response.
+  WebUIPermissionChip* const chip =
+      permission_dashboard_->request_chip()->GetVisible()
+          ? permission_dashboard_->request_chip()
+          : permission_dashboard_->indicator_chip();
+  toolbar_delegate_->OnFocusRequested(
+      chip == permission_dashboard_->request_chip()
+          ? toolbar_ui_api::mojom::FocusRequestTarget::kPermissionRequestChip
+          : toolbar_ui_api::mojom::FocusRequestTarget::
+                kPermissionIndicatorChip);
+  // The WebView can't take focus if it isn't drawn, e.g. in fullscreen.
+  views::View* const web_view = toolbar_delegate_->GetInternalWebView();
+  if (!web_view || !web_view->HasFocus()) {
+    return false;
+  }
+  // Assume that the chip takes focus, so that pane traversal knows right away,
+  // e.g. if F6 is pressed again before the WebUI reports focus. The WebUI
+  // reports otherwise if it can't focus the chip.
+  chip->OnFocusChanged(true);
+  return true;
+}
+
+bool WebUILocationBar::HasFocusablePermissionChip() const {
+  return permission_dashboard_->GetVisible() &&
+         (permission_dashboard_->request_chip()->GetVisible() ||
+          permission_dashboard_->indicator_chip()->GetVisible());
+}
+
 void WebUILocationBar::AnnounceAlert(const std::u16string& announcement) {
   if (toolbar_delegate_) {
     toolbar_delegate_->AnnounceAlert(announcement);
@@ -1476,6 +1590,10 @@ void WebUILocationBar::RefreshAiModePageAction() {
       omnibox::AiModePageActionController::From(browser_);
   if (aim_page_action_controller) {
     aim_page_action_controller->UpdatePageAction();
+  }
+  // Keep the popup's AI Mode button in sync with the page action.
+  if (omnibox_popup_view_) {
+    omnibox_popup_view_->UpdateAimButtonVisibility();
   }
 
   // TODO(crbug.com/491707187): kShowRhsAimHint support, if relevant.

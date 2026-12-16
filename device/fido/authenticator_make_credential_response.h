@@ -72,7 +72,7 @@ class COMPONENT_EXPORT(DEVICE_FIDO) AuthenticatorMakeCredentialResponse {
 
   // transports contains the full set of transports supported by the
   // authenticator, if known.
-  std::optional<base::flat_set<FidoTransportProtocol>> transports;
+  std::optional<FidoTransportProtocolSet> transports;
 
   // Contains the transport used to register the credential in this case. It is
   // nullopt for cases where we cannot determine the transport (Windows).
@@ -94,9 +94,9 @@ class COMPONENT_EXPORT(DEVICE_FIDO) AuthenticatorMakeCredentialResponse {
   // The values have already been decrypted.
   std::optional<std::vector<uint8_t>> prf_results;
 
-  // `cmtg_key` is present if the client requested a CMTG key and the
-  // authenticator supported it.
-  std::optional<CmtgKeyResponse> cmtg_key;
+  // `cmtg_keys` is present if the client requested CMTG keys and the
+  // authenticator supported them.
+  std::optional<std::vector<CmtgKeyResponse>> cmtg_keys;
 };
 
 // Through cbor::Writer, produces a CTAP style CBOR-encoded byte array

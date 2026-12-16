@@ -383,7 +383,6 @@ component("network_service") {
     "//components/vrp_flags:buildflags",
     "//components/web_package",
     "//components/webrtc:fake_ssl_socket",
-    "//components/webrtc:features",
     "//crypto",
     "//mojo/public/cpp/base",
     "//mojo/public/cpp/base:protobuf_support",
@@ -434,10 +433,6 @@ component("network_service") {
       "//services/network/public/cpp:cpp_p2p",
       "//third_party/webrtc_overrides:webrtc_component",
     ]
-  }
-
-  if (is_android) {
-    deps += [ "//third_party/boringssl" ]
   }
 
   if (is_win) {
@@ -538,6 +533,7 @@ source_set("tests") {
     "shared_dictionary/shared_dictionary_writer_on_disk_unittest.cc",
     "socket_data_pump_unittest.cc",
     "ssl_config_service_mojo_unittest.cc",
+    "ssl_private_key_proxy_unittest.cc",
     "stringify_enum_unittest.cc",
     "tcp_bound_socket_unittest.cc",
     "tcp_socket_unittest.cc",
@@ -637,7 +633,6 @@ source_set("tests") {
     "//components/vrp_flags:buildflags",
     "//components/web_package",
     "//components/webrtc:fake_ssl_socket",
-    "//components/webrtc:features",
     "//crypto",
     "//crypto:test_support",
     "//mojo/public/cpp/bindings",
@@ -648,6 +643,7 @@ source_set("tests") {
     "//net:quic_test_tools",
     "//net:simple_quic_tools",
     "//net:test_support",
+    "//services/network/mole:tests",
     "//services/network/public/cpp",
     "//services/network/public/cpp:buildflags",
     "//services/network/public/mojom",

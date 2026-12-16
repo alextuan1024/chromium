@@ -15,11 +15,8 @@
 BrowserFrameViewLinuxNative::BrowserFrameViewLinuxNative(
     BrowserWidget* widget,
     BrowserView* browser_view,
-    BrowserFrameViewLayoutLinuxNative* layout,
-    std::unique_ptr<ui::NavButtonProvider> nav_button_provider)
-    : BrowserFrameViewLinux(widget, browser_view, layout),
-      nav_button_provider_(std::move(nav_button_provider)),
-      layout_(layout) {}
+    BrowserFrameViewLayoutLinuxNative* layout)
+    : BrowserFrameViewLinux(widget, browser_view, layout), layout_(layout) {}
 
 BrowserFrameViewLinuxNative::~BrowserFrameViewLinuxNative() = default;
 
@@ -61,14 +58,20 @@ BrowserLayoutParams BrowserFrameViewLinuxNative::GetBrowserLayoutParams()
 void BrowserFrameViewLinuxNative::OnThemeChanged() {
   cache_ = std::nullopt;
   BrowserFrameViewLinux::OnThemeChanged();
+  UpdateWindowRoundedCorners();
   InvalidateLayout();
   if (GetBrowserView()) {
     GetBrowserView()->InvalidateLayout();
   }
 }
 
-float BrowserFrameViewLinuxNative::GetRestoredCornerRadiusDip() const {
-  return layout_->GetFrameProvider()->GetTopCornerRadiusDip();
+gfx::RoundedCornersF BrowserFrameViewLinuxNative::GetRestoredCornerRadiiDip()
+    const {
+  if (IsTiled() || !UseCustomFrame() ||
+      !views::Widget::IsWindowCompositingSupported()) {
+    return gfx::RoundedCornersF();
+  }
+  return layout_->GetFrameProvider()->GetCornerRadiiDip();
 }
 
 void BrowserFrameViewLinuxNative::PaintRestoredFrameBorder(
@@ -92,7 +95,7 @@ void BrowserFrameViewLinuxNative::MaybeUpdateCachedFrameButtonImages() {
       GetTopAreaHeight() - layout()->FrameEdgeInsets(!IsMaximized()).top(),
       IsMaximized(), ShouldPaintAsActive()};
   views::MaybeUpdateCachedFrameButtonImages(
-      nav_button_provider_.get(), params, cache_,
+      layout_->nav_button_provider(), params, cache_,
       [this](ui::NavButtonProvider::FrameButtonDisplayType type) {
         return GetButtonFromDisplayType(type);
       });

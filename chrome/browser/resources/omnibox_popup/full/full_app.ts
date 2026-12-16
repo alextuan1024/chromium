@@ -11,6 +11,7 @@ import {EventTracker} from '//resources/js/event_tracker.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+import {connectOmniboxPopupWindowSessions} from 'chrome://omnibox-popup.top-chrome/shared/omnibox_popup_window_session_client.js';
 
 import {getHtml} from './full_app.html.js';
 import type {OmniboxPopupSearchboxElement} from './omnibox_popup_searchbox.js';
@@ -58,10 +59,11 @@ export class OmniboxFullAppElement extends CrLitElement {
     // case, so clicks on the transparent shadow margin, the focus ring, or the
     // searchbox padding don't blur the input.
     this.eventTracker_.add(document, 'mousedown', (e: MouseEvent) => {
-      const hitsFocusable = e.composedPath().some(
-          el => el instanceof HTMLElement &&
-              (el.tabIndex >= 0 || el.hasAttribute('tabindex') ||
-               el.isContentEditable));
+      const hitsFocusable = e.composedPath().some(el => {
+        return el instanceof HTMLElement &&
+            (el.tabIndex >= 0 || el.hasAttribute('tabindex') ||
+             el.isContentEditable);
+      });
       if (!hitsFocusable) {
         e.preventDefault();
       }
@@ -109,4 +111,6 @@ declare global {
   }
 }
 
+// Does nothing without window sessions.
+connectOmniboxPopupWindowSessions(OmniboxFullAppElement.is);
 customElements.define(OmniboxFullAppElement.is, OmniboxFullAppElement);

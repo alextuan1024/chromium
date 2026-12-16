@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/android/webid/account_selection_view_android.h"
 
 #include <memory>
+#include <utility>
 
 #include "base/android/jni_android.h"
 #include "base/android/jni_string.h"
@@ -15,7 +16,7 @@
 #include "chrome/browser/ui/webid/identity_ui_utils.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "third_party/blink/public/mojom/webid/federated_request.mojom.h"
 #include "third_party/jni_zero/default_conversions.h"
 #include "third_party/jni_zero/jni_zero.h"
@@ -38,7 +39,7 @@
 using jni_zero::AttachCurrentThread;
 using jni_zero::JavaRef;
 using jni_zero::ScopedJavaLocalRef;
-using DismissReason = content::IdentityRequestDialogController::DismissReason;
+using DismissReason = content::webid::DialogController::DismissReason;
 
 namespace {
 
@@ -381,8 +382,12 @@ void AccountSelectionViewAndroid::ShowUrl(LinkType link_type, const GURL& url) {
 content::WebContents* AccountSelectionViewAndroid::ShowModalDialog(
     const GURL& url,
     blink::mojom::RpMode rp_mode,
-    content::IdentityRequestDialogController::ShownModalAsyncCallback
-        on_shown_async) {
+    content::webid::DialogController::ShownModalAsyncCallback on_shown_async) {
+  // Content only passes valid HTTP(S) URLs, so this check is preventative, as
+  // in desktop's `FedCmModalDialogView::ShowPopupWindow()`.
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+    return nullptr;
+  }
   if (!MaybeCreateJavaObject(rp_mode)) {
     // The Java object is tied to the bottomsheet availability, so if we hadn't
     // created one and the bottomsheet is not available then the CCT will not be
@@ -390,6 +395,7 @@ content::WebContents* AccountSelectionViewAndroid::ShowModalDialog(
     delegate_->OnDismiss(DismissReason::kOther);
     return nullptr;
   }
+  on_shown_async_ = std::move(on_shown_async);
   JNIEnv* env = AttachCurrentThread();
   return Java_AccountSelectionBridge_showModalDialog(env, java_object_internal_,
                                                      url);
@@ -473,6 +479,13 @@ void AccountSelectionViewAndroid::OnNativeAppError(const std::string& code,
 
 void AccountSelectionViewAndroid::OnNativeAppLoginFinished() {
   delegate_->OnNativeAppLoginFinished();
+}
+
+void AccountSelectionViewAndroid::OnModalDialogAssociated(
+    content::WebContents* web_contents) {
+  if (on_shown_async_) {
+    std::move(on_shown_async_).Run(web_contents);
+  }
 }
 
 bool AccountSelectionViewAndroid::MaybeCreateJavaObject(

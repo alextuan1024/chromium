@@ -4,13 +4,15 @@
 
 package org.chromium.chrome.browser.tab_group_sync;
 
+import static org.junit.Assert.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -26,7 +28,6 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.Token;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.browser.tab.Tab;
@@ -36,6 +37,7 @@ import org.chromium.components.tab_group_sync.LocalTabGroupId;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.SavedTabGroupTab;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.ui.base.PageTransition;
 import org.chromium.url.GURL;
@@ -48,9 +50,9 @@ import java.util.List;
 public class NavigationObserverUnitTest {
     private static final int TAB_ID_1 = 5;
     private static final int TAB_ID_2 = 6;
-    private static final Token TOKEN_1 = new Token(2, 3);
-    private static final Token TOKEN_2 = new Token(4, 5);
-    private static final LocalTabGroupId LOCAL_TAB_GROUP_ID_1 = new LocalTabGroupId(TOKEN_1);
+    private static final TabGroupId TAB_GROUP_ID_1 = TabGroupId.generateNew();
+    private static final TabGroupId TAB_GROUP_ID_2 = TabGroupId.generateNew();
+    private static final LocalTabGroupId LOCAL_TAB_GROUP_ID_1 = new LocalTabGroupId(TAB_GROUP_ID_1);
     private static final GURL CHROME_HISTORY_URL = new GURL("chrome://history");
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
@@ -81,12 +83,12 @@ public class NavigationObserverUnitTest {
         mSavedTabGroup = new SavedTabGroup();
         mSavedTabGroup.collaborationId = null;
         doReturn(mSavedTabGroup).when(mTabGroupSyncService).getGroup(LOCAL_TAB_GROUP_ID_1);
-        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), anyLong())).thenReturn(true);
+        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), any())).thenReturn(true);
     }
 
     private void mockTab(
             int tabId,
-            Token tabGroupId,
+            TabGroupId tabGroupId,
             String title,
             GURL url,
             boolean isIncognito,
@@ -116,7 +118,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -130,7 +132,7 @@ public class NavigationObserverUnitTest {
                         eq(mTestUrl),
                         eq(-1));
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
     }
 
     @Test
@@ -138,7 +140,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -152,21 +154,20 @@ public class NavigationObserverUnitTest {
                         eq(mTestUrl),
                         eq(-1));
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
 
         mockTab(
                 TAB_ID_2,
-                TOKEN_2,
+                TAB_GROUP_ID_2,
                 mTestTitle,
                 mTestUrl2,
                 /* isIncognito= */ false,
                 /* isGrouped= */ true);
         simulateNavigation(PageTransition.LINK);
-        LocalTabGroupId id2 = new LocalTabGroupId(TOKEN_2);
+        LocalTabGroupId id2 = new LocalTabGroupId(TAB_GROUP_ID_2);
         verify(mTabGroupSyncService)
                 .updateTab(eq(id2), eq(TAB_ID_2), eq(mTestTitle), eq(mTestUrl2), eq(-1));
-        verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(id2), eq(TAB_ID_2), anyLong());
+        verify(mTabGroupSyncUtilsJni).onDidFinishNavigation(any(), eq(id2), eq(TAB_ID_2), any());
     }
 
     @Test
@@ -174,7 +175,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(false);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -182,7 +183,7 @@ public class NavigationObserverUnitTest {
         simulateNavigation(PageTransition.LINK);
         verifyNoInteractions(mTabGroupSyncService);
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
     }
 
     @Test
@@ -190,7 +191,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ true,
@@ -205,7 +206,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 CHROME_HISTORY_URL,
                 /* isIncognito= */ false,
@@ -219,7 +220,7 @@ public class NavigationObserverUnitTest {
                         eq(TabGroupSyncUtils.UNSAVEABLE_URL_OVERRIDE),
                         eq(-1));
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
     }
 
     @Test
@@ -227,7 +228,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 new GURL("ftp://someurl.com"),
                 /* isIncognito= */ false,
@@ -241,7 +242,7 @@ public class NavigationObserverUnitTest {
                         eq(TabGroupSyncUtils.UNSAVEABLE_URL_OVERRIDE),
                         eq(-1));
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
     }
 
     @Test
@@ -249,7 +250,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 new GURL(getOriginalNativeNtpUrl()),
                 /* isIncognito= */ false,
@@ -263,7 +264,7 @@ public class NavigationObserverUnitTest {
                         eq(TabGroupSyncUtils.NTP_URL),
                         eq(-1));
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
     }
 
     @Test
@@ -271,7 +272,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -292,16 +293,103 @@ public class NavigationObserverUnitTest {
         verify(mTabGroupSyncService).getGroup(LOCAL_TAB_GROUP_ID_1);
         verifyNoMoreInteractions(mTabGroupSyncService);
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
+        verify(mTabGroupSyncUtilsJni, never())
+                .updateTabRedirectChain(any(), any(), anyInt(), any());
+    }
+
+    @Test
+    public void testSyncInitiatedNavigationUpdatesRedirectChainWhenNotSaveable() {
+        mNavigationObserver.enableObservers(true);
+        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), any())).thenReturn(false);
+        mockTab(
+                TAB_ID_1,
+                TAB_GROUP_ID_1,
+                mTestTitle,
+                mTestUrl,
+                /* isIncognito= */ false,
+                /* isGrouped= */ true);
+
+        NavigationHandle navigation =
+                spy(
+                        NavigationHandle.createForTesting(
+                                mTestUrl,
+                                /* isInPrimaryMainFrame= */ true,
+                                /* isSameDocument= */ false,
+                                /* isRendererInitiated= */ true,
+                                PageTransition.LINK,
+                                /* hasUserGesture= */ false,
+                                /* isReload= */ false));
+        doReturn(true).when(navigation).hasCommitted();
+        mNavigationTracker.setNavigationWasFromSync(navigation.getUserDataHost());
+        mNavigationObserver.onDidFinishNavigationInPrimaryMainFrame(mTab, navigation);
+
+        assertFalse(mNavigationTracker.wasNavigationFromSync(navigation.getUserDataHost()));
+        verify(mTabGroupSyncUtilsJni)
+                .updateTabRedirectChain(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
+        verify(mTabGroupSyncService).getGroup(LOCAL_TAB_GROUP_ID_1);
+        verifyNoMoreInteractions(mTabGroupSyncService);
+    }
+
+    @Test
+    public void testRestoreNavigationUpdatesRedirectChainWithoutSyncing() {
+        mNavigationObserver.enableObservers(true);
+        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), any())).thenReturn(false);
+        mockTab(
+                TAB_ID_1,
+                TAB_GROUP_ID_1,
+                mTestTitle,
+                mTestUrl,
+                /* isIncognito= */ false,
+                /* isGrouped= */ true);
+
+        NavigationHandle errorRestore =
+                spy(
+                        NavigationHandle.createForTesting(
+                                mTestUrl,
+                                /* isInPrimaryMainFrame= */ true,
+                                /* isSameDocument= */ false,
+                                /* isRendererInitiated= */ false,
+                                PageTransition.RELOAD,
+                                /* hasUserGesture= */ false,
+                                /* isReload= */ false));
+        doReturn(true).when(errorRestore).hasCommitted();
+        doReturn(true).when(errorRestore).isRestore();
+        doReturn(true).when(errorRestore).isErrorPage();
+        mNavigationObserver.onDidFinishNavigationInPrimaryMainFrame(mTab, errorRestore);
+        doReturn(false).when(errorRestore).isErrorPage();
+        doReturn(true).when(errorRestore).isBack();
+        mNavigationObserver.onDidFinishNavigationInPrimaryMainFrame(mTab, errorRestore);
+        verify(mTabGroupSyncUtilsJni, never())
+                .updateTabRedirectChain(any(), any(), anyInt(), any());
+
+        NavigationHandle navigation =
+                spy(
+                        NavigationHandle.createForTesting(
+                                mTestUrl,
+                                /* isInPrimaryMainFrame= */ true,
+                                /* isSameDocument= */ false,
+                                /* isRendererInitiated= */ false,
+                                PageTransition.RELOAD,
+                                /* hasUserGesture= */ false,
+                                /* isReload= */ false));
+        doReturn(true).when(navigation).hasCommitted();
+        doReturn(true).when(navigation).isRestore();
+        mNavigationObserver.onDidFinishNavigationInPrimaryMainFrame(mTab, navigation);
+
+        verify(mTabGroupSyncUtilsJni)
+                .updateTabRedirectChain(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
+        verify(mTabGroupSyncService, times(3)).getGroup(LOCAL_TAB_GROUP_ID_1);
+        verifyNoMoreInteractions(mTabGroupSyncService);
     }
 
     @Test
     public void testNotSaveableNavigation() {
         mNavigationObserver.enableObservers(true);
-        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), anyLong())).thenReturn(false);
+        when(mTabGroupSyncUtilsJni.isSaveableNavigation(anyBoolean(), any())).thenReturn(false);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -310,7 +398,9 @@ public class NavigationObserverUnitTest {
         verify(mTabGroupSyncService).getGroup(LOCAL_TAB_GROUP_ID_1);
         verifyNoMoreInteractions(mTabGroupSyncService);
         verify(mTabGroupSyncUtilsJni)
-                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), anyLong());
+                .onDidFinishNavigation(any(), eq(LOCAL_TAB_GROUP_ID_1), eq(TAB_ID_1), any());
+        verify(mTabGroupSyncUtilsJni, never())
+                .updateTabRedirectChain(any(), any(), anyInt(), any());
     }
 
     @Test
@@ -318,7 +408,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -344,7 +434,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(false);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -358,7 +448,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ true,
@@ -386,7 +476,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -401,7 +491,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 CHROME_HISTORY_URL,
                 /* isIncognito= */ false,
@@ -416,7 +506,7 @@ public class NavigationObserverUnitTest {
         mSavedTabGroup.collaborationId = "colab";
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 "New Title",
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -436,7 +526,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 "New Title",
                 mTestUrl2,
                 /* isIncognito= */ false,
@@ -456,7 +546,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -468,7 +558,13 @@ public class NavigationObserverUnitTest {
     @Test
     public void testOnTitleUpdatedEmptyTitle() {
         mNavigationObserver.enableObservers(true);
-        mockTab(TAB_ID_1, TOKEN_1, "", mTestUrl, /* isIncognito= */ false, /* isGrouped= */ true);
+        mockTab(
+                TAB_ID_1,
+                TAB_GROUP_ID_1,
+                "",
+                mTestUrl,
+                /* isIncognito= */ false,
+                /* isGrouped= */ true);
         SavedTabGroupTab savedTab = new SavedTabGroupTab();
         savedTab.localId = TAB_ID_1;
         savedTab.title = mTestTitle;
@@ -485,7 +581,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 mTestTitle,
                 mTestUrl,
                 /* isIncognito= */ false,
@@ -505,7 +601,7 @@ public class NavigationObserverUnitTest {
         mNavigationObserver.enableObservers(true);
         mockTab(
                 TAB_ID_1,
-                TOKEN_1,
+                TAB_GROUP_ID_1,
                 "New Title",
                 mTestUrl,
                 /* isIncognito= */ false,

@@ -718,7 +718,8 @@ class TemplateURL {
   struct AssociatedExtensionInfo {
     AssociatedExtensionInfo(const std::string& extension_id,
                             base::Time install_time,
-                            bool wants_to_be_default_engine);
+                            bool wants_to_be_default_engine,
+                            bool is_agent_extension);
     ~AssociatedExtensionInfo();
 
     // Estimates dynamic memory usage.
@@ -733,6 +734,10 @@ class TemplateURL {
 
     // Whether the search engine is supposed to be default.
     bool wants_to_be_default_engine;
+
+    // Whether this extension declares the "agent" manifest key (with
+    // `features::kAgents` enabled).
+    bool is_agent_extension = false;
   };
 
   explicit TemplateURL(const TemplateURLData& data, Type type = NORMAL);
@@ -746,7 +751,8 @@ class TemplateURL {
               Type type,
               std::string extension_id,
               base::Time install_time,
-              bool wants_to_be_default_engine);
+              bool wants_to_be_default_engine,
+              bool is_agent_extension);
 
   TemplateURL(const TemplateURL&) = delete;
   TemplateURL& operator=(const TemplateURL&) = delete;
@@ -894,7 +900,9 @@ class TemplateURL {
                template_url_starter_pack_data::StarterPackId::kGemini ||
            starter_pack_id() ==
                template_url_starter_pack_data::StarterPackId::kAiMode ||
-           policy_origin() == TemplateURLData::PolicyOrigin::kSearchAggregator;
+           policy_origin() ==
+               TemplateURLData::PolicyOrigin::kSearchAggregator ||
+           (extension_info_ && extension_info_->is_agent_extension);
   }
 
   const std::vector<TemplateURLRef>& url_refs() const { return url_refs_; }
@@ -978,13 +986,17 @@ class TemplateURL {
       const SearchTermsData& search_terms_data) const;
 
   // Returns true if this engine can be trusted to be Google, i.e. its search
-  // URL resolves to Google and, if set, its suggestions URL does too. Both URLs
-  // must use a cryptographic scheme (or point to localhost, for tests). This
-  // prevents engines that pair a Google search URL with a third-party
-  // suggestions URL (e.g. registered via OpenSearch) from being trusted with
-  // Google-only suggest features. The result is cached until
-  // InvalidateCachedValues() is called.
+  // URL resolves to Google and, if set, its suggestions URL resolves to Google
+  // and its image URL resolves to Google or `lens.google.com`. All configured
+  // URLs must use HTTPS (or HTTP on localhost, for tests). This prevents
+  // engines that pair a Google search URL with a third-party endpoint (e.g. via
+  // OpenSearch or Sync) from being trusted with Google-only features or image
+  // uploads. The result is cached until InvalidateCachedValues() is called.
   bool IsTrustedGoogleEngine(const SearchTermsData& search_terms_data) const;
+
+  // Returns true if `image_url()` is non-empty, valid, and trusted for image
+  // search. Google-classified engines must pass IsTrustedGoogleEngine().
+  bool IsImageURLValid(const SearchTermsData& search_terms_data) const;
 
   // Returns the type of this search engine, i.e. whether the engine is a
   // prepopulated engine, starter pack engine, or not built-in.

@@ -43,6 +43,7 @@ import org.chromium.chrome.browser.omnibox.suggestions.SuggestionListViewBinder.
 import org.chromium.chrome.browser.omnibox.suggestions.action.OmniboxActionDelegateImpl;
 import org.chromium.chrome.browser.omnibox.suggestions.base.BaseSuggestionViewBinder;
 import org.chromium.chrome.browser.omnibox.suggestions.basic.BasicSuggestionProcessor.BookmarkState;
+import org.chromium.chrome.browser.omnibox.suggestions.omt_prefetch.SuggestionsOmtOverlayView;
 import org.chromium.chrome.browser.omnibox.voice.VoiceRecognitionIntentHandler;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.share.ShareDelegate;
@@ -51,6 +52,7 @@ import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.components.omnibox.AutocompleteMatch;
 import org.chromium.components.omnibox.AutocompleteStopReason;
 import org.chromium.components.omnibox.OmniboxFeatures;
+import org.chromium.omnibox.mojom.NavigationPredictor;
 import org.chromium.ui.AsyncViewProvider;
 import org.chromium.ui.AsyncViewStub;
 import org.chromium.ui.ViewProvider;
@@ -435,20 +437,34 @@ public class AutocompleteCoordinator implements OmniboxSuggestionsVisualState {
      * position of the list.
      *
      * @param index The index of the suggestion to fetch.
-     * @return The suggestion at the given index.
+     * @return The suggestion at the given index, or {@code null} if unavailable or out of bounds.
      */
-    public @Nullable AutocompleteMatch getSuggestionAt(int index) {
-        return mMediator.getSuggestionAt(index);
+    public @Nullable AutocompleteMatch getSuggestionAtForTest(int index) {
+        return mMediator.getSuggestionAtForTest(index);
     }
 
-    /** Triggers a prefetch for the default (first) autocomplete suggestion, if available. */
-    public void prefetchDefaultMatch(long eventTime) {
-        if (getSuggestionCount() > 0) {
-            AutocompleteMatch suggestion = getSuggestionAt(0);
-            if (suggestion != null) {
-                mMediator.onSuggestionTouchDown(suggestion, 0, eventTime);
-            }
-        }
+    /**
+     * Triggers a prefetch for the default (first) autocomplete suggestion, if available and not
+     * already forwarded by the IME action key-down signal.
+     *
+     * @param eventTime Uptime of the triggering input event in milliseconds.
+     * @param navigationPredictor The user interaction that triggered this signal.
+     */
+    public void prefetchDefaultMatch(
+            long eventTime, @NavigationPredictor.EnumType int navigationPredictor) {
+        mMediator.prefetchDefaultMatch(eventTime, navigationPredictor);
+    }
+
+    /**
+     * Handles the IME signal for a touch-down on its action key (e.g. Go/Search), sent before the
+     * key is released. Triggers a prefetch for the default (first) autocomplete suggestion, only if
+     * the suggestions were computed for the current Omnibox text.
+     *
+     * @param downTimeMs The validated touch-down time in the uptimeMillis time base, or {@code
+     *     null} if the IME did not provide a valid timestamp.
+     */
+    public void onImeActionKeyDown(@Nullable Long downTimeMs) {
+        mMediator.onImeActionKeyDown(downTimeMs);
     }
 
     /** Signals that native initialization has completed. */
@@ -539,6 +555,14 @@ public class AutocompleteCoordinator implements OmniboxSuggestionsVisualState {
     }
 
     /**
+     * Whether the first item of the suggestions list is selected by default simultaneously with the
+     * URL bar (i.e. the dropdown is in {@link SelectionController.TraversalMode#WRAPPING} mode).
+     */
+    public boolean isFirstItemSelectedByDefault() {
+        return mMediator.isFirstItemSelectedByDefault();
+    }
+
+    /**
      * Whether the first item of the suggestions list is currently keyboard selected. False if
      * parked at the sentinel.
      */
@@ -558,6 +582,7 @@ public class AutocompleteCoordinator implements OmniboxSuggestionsVisualState {
     public void resetSelection() {
         if (mDropdown == null) return;
         mDropdown.resetSelection();
+        mMediator.onSelectionReset(mDropdown.getSelectedIndex());
     }
 
     /**
@@ -650,6 +675,18 @@ public class AutocompleteCoordinator implements OmniboxSuggestionsVisualState {
     public static void prefetchZeroSuggestResults(
             Profile profile, LocationBarDataProvider dataProvider) {
         AutocompleteMediator.startPrefetch(profile, dataProvider);
+    }
+
+    /**
+     * Triggers prewarming on focus when focus-time zero-suggest prefetch is skipped.
+     *
+     * <p>This call is static to guarantee no dependency on AutocompleteMediator's internal state.
+     *
+     * @param profile The profile to prewarm for.
+     * @param dataProvider Context describing page to prewarm for.
+     */
+    public static void maybeStartPrewarm(Profile profile, LocationBarDataProvider dataProvider) {
+        AutocompleteMediator.maybeStartPrewarm(profile, dataProvider);
     }
 
     /** Stop current suggestions requests and clear the suggestions list. */

@@ -5,11 +5,15 @@
 #ifndef CHROME_BROWSER_UI_SIGNIN_ACCOUNT_PREVIEW_UTILS_H_
 #define CHROME_BROWSER_UI_SIGNIN_ACCOUNT_PREVIEW_UTILS_H_
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include "components/signin/core/browser/account_preview_data_service.h"
+#include "components/sync/base/data_type.h"
+#include "components/sync_device_info/device_info.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 
 namespace signin {
 
@@ -75,6 +79,38 @@ std::u16string GetAccountPreviewBookmarkManagerPromoTitle(
 // based on the account preview preference.
 std::u16string GetAccountPreviewPasswordManagerPromoTitle(
     const AccountPreviewDataService::AccountPreviewPreference& preference);
+
+// Returns the formatted title string for the Smart Account Switching startup
+// prompt bubble based on the remote device form factor and experiment arm.
+std::u16string GetAccountPreviewAccountSwitchingBubbleTitle(
+    const AccountPreviewDataService::AccountPreviewPreference& preference);
+
+// Returns the formatted body string for the Smart Account Switching startup
+// prompt bubble based on the remote device form factor and experiment arm.
+std::u16string GetAccountPreviewAccountSwitchingBubbleBody(
+    const AccountPreviewDataService::AccountPreviewPreference& preference);
+
+// Returns a formatted summary of up to two non-zero saved-data counts for the
+// target account in the Smart Account Switching startup prompt bubble (e.g.
+// "36 passwords · 124 bookmarks"), ordered by `preference.preferred_data_types`
+// priority (falling back to the default heuristic priority order for any
+// remaining slots), or std::nullopt if no supported type has a non-zero count.
+std::optional<std::u16string> GetAccountPreviewAccountSwitchingCountsSummary(
+    const AccountPreviewDataService::AccountPreviewPreference& preference,
+    const absl::flat_hash_map<syncer::DataType, size_t>& counts);
+
+// Returns a formatted label for the Profile Menu "Change back to [Account]"
+// row.
+std::u16string GetAccountSwitchingProfileMenuButtonLabel(
+    std::string_view email);
+
+// Returns the formatted primary body string for the Smart Account Switching
+// switch-back confirmation dialog for `current_account_email`, tailored to
+// `remote_device_form_factor` (the most recently updated other signed-in Chrome
+// device, or `std::nullopt` when no other Chrome device is available).
+std::u16string GetAccountSwitchingSwitchBackConfirmationDialogBody(
+    std::string_view current_account_email,
+    std::optional<syncer::DeviceInfo::FormFactor> remote_device_form_factor);
 
 }  // namespace signin
 

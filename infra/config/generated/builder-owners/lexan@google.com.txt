@@ -17,6 +17,7 @@ ci/ToTLinux
 ci/ToTLinux (dbg)
 ci/ToTLinuxASan
 ci/ToTLinuxASanLibfuzzer
+ci/ToTLinuxArm64
 ci/ToTLinuxCoverage
 ci/ToTLinuxMSan
 ci/ToTLinuxPGO
@@ -40,6 +41,7 @@ ci/ToTWin64(dbg)
 ci/ToTWin64(dll)
 ci/ToTWin64PGO
 ci/ToTWinASanLibfuzzer
+ci/ToTWinArm64
 ci/ToTWinArm64PGO
 ci/ToTWindowsCoverage
 ci/ToTiOS

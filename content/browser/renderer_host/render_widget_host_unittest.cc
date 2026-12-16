@@ -15,6 +15,7 @@
 
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/i18n/rtl.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
@@ -23,6 +24,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
+#include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "base/time/time.h"
@@ -51,6 +53,7 @@
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
 #include "content/browser/renderer_host/text_input_manager.h"
 #include "content/browser/renderer_host/visible_time_request_trigger.h"
+#include "content/browser/security/cpsp/child_process_security_policy_impl.h"
 #include "content/browser/site_instance_group.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/common/content_constants_internal.h"
@@ -61,11 +64,13 @@
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/drop_data.h"
+#include "content/public/common/page_visibility_state.h"
 #include "content/public/common/url_constants.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/fake_frame_widget.h"
 #include "content/public/test/mock_render_process_host.h"
+#include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/test/mock_render_input_router.h"
 #include "content/test/mock_widget.h"
@@ -85,13 +90,16 @@
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/input/synthetic_web_input_event_builders.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
+#include "third_party/blink/public/common/page/content_to_visible_time_request.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
+#include "third_party/blink/public/common/widget/constants.h"
 #include "third_party/blink/public/common/widget/visual_properties.h"
 #include "third_party/blink/public/mojom/drag/drag.mojom.h"
 #include "third_party/blink/public/mojom/input/input_handler.mojom-shared.h"
 #include "third_party/blink/public/mojom/input/touch_event.mojom.h"
 #include "ui/base/clipboard/clipboard_constants.h"
 #include "ui/base/cursor/cursor.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/display/display_util.h"
 #include "ui/display/screen.h"
 #include "ui/events/base_event_utils.h"
@@ -102,7 +110,9 @@
 #include "ui/events/keycodes/keyboard_code_conversion.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/image/image.h"
+#include "ui/gfx/image/image_skia.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "content/browser/renderer_host/render_widget_host_view_android.h"
@@ -160,6 +170,11 @@ class RenderWidgetHostProcess : public MockRenderProcessHost {
   ~RenderWidgetHostProcess() override {}
 
   bool IsInitializedAndNotDead() override { return true; }
+  void SetBlocked(bool blocked) override { is_blocked_ = blocked; }
+  bool IsBlocked() override { return is_blocked_; }
+
+ private:
+  bool is_blocked_ = false;
 };
 
 // TestView --------------------------------------------------------------------
@@ -296,6 +311,34 @@ class TestView : public TestRenderWidgetHostView {
     return std::move(copy_from_surface_callbacks_);
   }
 
+  void set_has_active_unbounded_surface(bool has_active_unbounded_surface) {
+    has_active_unbounded_surface_ = has_active_unbounded_surface;
+  }
+  bool HasActiveUnboundedSurface() const override {
+    return has_active_unbounded_surface_;
+  }
+  void UpdateTooltipFromKeyboard(const std::u16string& tooltip_text,
+                                 const gfx::Rect& bounds) override {
+    ++keyboard_tooltip_update_count_;
+    last_keyboard_tooltip_text_ = tooltip_text;
+    last_keyboard_tooltip_bounds_ = bounds;
+  }
+  void ClearKeyboardTriggeredTooltip() override {
+    ++keyboard_tooltip_clear_count_;
+  }
+  int keyboard_tooltip_update_count() const {
+    return keyboard_tooltip_update_count_;
+  }
+  int keyboard_tooltip_clear_count() const {
+    return keyboard_tooltip_clear_count_;
+  }
+  const std::u16string& last_keyboard_tooltip_text() const {
+    return last_keyboard_tooltip_text_;
+  }
+  const gfx::Rect& last_keyboard_tooltip_bounds() const {
+    return last_keyboard_tooltip_bounds_;
+  }
+
  protected:
   WebMouseWheelEvent unhandled_wheel_event_;
   int unhandled_wheel_event_count_;
@@ -311,6 +354,11 @@ class TestView : public TestRenderWidgetHostView {
   gfx::Insets insets_;
   std::vector<base::OnceCallback<void(const CopyFromSurfaceResult&)>>
       copy_from_surface_callbacks_;
+  bool has_active_unbounded_surface_ = false;
+  int keyboard_tooltip_update_count_ = 0;
+  int keyboard_tooltip_clear_count_ = 0;
+  std::u16string last_keyboard_tooltip_text_;
+  gfx::Rect last_keyboard_tooltip_bounds_;
 };
 
 // MockRenderViewHostDelegateView ------------------------------------------
@@ -327,6 +375,8 @@ class MockRenderViewHostDelegateView : public RenderViewHostDelegateView {
 
   int start_dragging_count() const { return start_dragging_count_; }
   const DropData& drop_data() const { return drop_data_; }
+  const gfx::ImageSkia& image() const { return image_; }
+  const gfx::Vector2d& cursor_offset() const { return cursor_offset_; }
 
   // RenderViewHostDelegateView:
   void StartDragging(
@@ -339,11 +389,15 @@ class MockRenderViewHostDelegateView : public RenderViewHostDelegateView {
       const blink::mojom::DragEventSourceInfo& event_info) override {
     ++start_dragging_count_;
     drop_data_ = drop_data;
+    image_ = image;
+    cursor_offset_ = cursor_offset;
   }
 
  private:
   int start_dragging_count_ = 0;
   DropData drop_data_;
+  gfx::ImageSkia image_;
+  gfx::Vector2d cursor_offset_;
 };
 
 // FakeRenderFrameMetadataObserver -----------------------------------------
@@ -428,12 +482,24 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
     return unhandled_keyboard_event_called_;
   }
 
+  void reset_unhandled_keyboard_event_called() {
+    unhandled_keyboard_event_called_ = false;
+  }
+
+  void set_page_visibility_state(PageVisibilityState state) {
+    page_visibility_state_ = state;
+  }
+
   WebInputEvent::Type unhandled_keyboard_event_type() const {
     return unhandled_keyboard_event_type_;
   }
 
   bool prehandle_keyboard_event_called() const {
     return prehandle_keyboard_event_called_;
+  }
+
+  void reset_prehandle_keyboard_event_called() {
+    prehandle_keyboard_event_called_ = false;
   }
 
   WebInputEvent::Type prehandle_keyboard_event_type() const {
@@ -461,6 +527,10 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
     handle_wheel_event_ = handle;
   }
 
+  void set_handle_wheel_event_closure(base::OnceClosure closure) {
+    handle_wheel_event_closure_ = std::move(closure);
+  }
+
   void set_prehandle_keyboard_event_is_shortcut(bool is_shortcut) {
     prehandle_keyboard_event_is_shortcut_ = is_shortcut;
   }
@@ -470,6 +540,9 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
   bool unresponsive_timer_fired() const { return unresponsive_timer_fired_; }
   void reset_unresponsive_timer_fired() { unresponsive_timer_fired_ = false; }
   int renderer_responsive_count() const { return renderer_responsive_count_; }
+  void set_renderer_responsive_closure(base::OnceClosure closure) {
+    renderer_responsive_closure_ = std::move(closure);
+  }
 
   MockRenderViewHostDelegateView* mock_delegate_view() {
     return render_view_host_delegate_view_.get();
@@ -572,6 +645,9 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
 
   bool HandleWheelEvent(const blink::WebMouseWheelEvent& event) override {
     handle_wheel_event_called_ = true;
+    if (handle_wheel_event_closure_) {
+      std::move(handle_wheel_event_closure_).Run();
+    }
     return handle_wheel_event_;
   }
 
@@ -583,6 +659,9 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
 
   void RendererResponsive(RenderWidgetHostImpl* render_widget_host) override {
     ++renderer_responsive_count_;
+    if (renderer_responsive_closure_) {
+      std::move(renderer_responsive_closure_).Run();
+    }
   }
 
   bool ShouldIgnoreInputEvents() override { return ignore_input_events_; }
@@ -606,6 +685,14 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
     return visible_time_request_trigger_;
   }
 
+  bool IsWidgetForPrimaryMainFrame(RenderWidgetHostImpl*) override {
+    return true;
+  }
+
+  PageVisibilityState GetPageVisibilityState() const override {
+    return page_visibility_state_;
+  }
+
  private:
   bool prehandle_keyboard_event_;
   bool prehandle_keyboard_event_is_shortcut_;
@@ -617,12 +704,15 @@ class MockRenderWidgetHostDelegate : public RenderWidgetHostDelegate {
   bool unhandled_keyboard_event_called_;
   WebInputEvent::Type unhandled_keyboard_event_type_;
   bool handle_keyboard_event_result_ = true;
+  PageVisibilityState page_visibility_state_ = PageVisibilityState::kVisible;
 
   bool handle_wheel_event_;
   bool handle_wheel_event_called_;
+  base::OnceClosure handle_wheel_event_closure_;
 
   bool unresponsive_timer_fired_;
   int renderer_responsive_count_ = 0;
+  base::OnceClosure renderer_responsive_closure_;
 
   bool ignore_input_events_;
 
@@ -718,7 +808,8 @@ class RenderWidgetHostTest : public testing::Test {
     host_ = MockRenderWidgetHost::Create(
         /* frame_tree= */ nullptr, delegate_.get(),
         site_instance_group_->GetSafeRef(), process_->GetNextRoutingID(),
-        widget_.GetNewRemote());
+        widget_.GetNewRemote(), /*hidden=*/false,
+        /*renderer_initiated_creation=*/false);
     // Set up the RenderWidgetHost as being for a main frame.
     host_->set_owner_delegate(&mock_owner_delegate_);
     // Act like there is no RenderWidget present in the renderer yet.
@@ -1101,6 +1192,47 @@ TEST_F(RenderWidgetHostTest, PopupBoundsAreClamped) {
 
   popup_widget_host->SetPopupBounds(kHugeBounds, base::DoNothing());
   EXPECT_EQ(kClampedBounds, view_->GetViewBounds());
+}
+
+TEST_F(RenderWidgetHostTest, DoNotAcceptPopupBoundsWhileWaitingForInit) {
+  ClearScreenRects();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !host_->waiting_for_screen_rects_ack_; }));
+
+  const gfx::Rect initial_bounds(10, 20, 100, 100);
+  view_->SetBounds(initial_bounds);
+
+  // Simulate a renderer-created popup widget that has not completed `Init()`.
+  host_->waiting_for_init_ = true;
+
+  const gfx::Rect updated_bounds(30, 40, 200, 150);
+  bool uninitialized_callback_ran = false;
+  static_cast<blink::mojom::PopupWidgetHost*>(host_.get())
+      ->SetPopupBounds(updated_bounds, base::BindLambdaForTesting([&]() {
+                         uninitialized_callback_ran = true;
+                       }));
+  EXPECT_TRUE(uninitialized_callback_ran);
+  EXPECT_EQ(initial_bounds, view_->GetViewBounds());
+
+  host_->Init();
+  ClearScreenRects();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !host_->waiting_for_screen_rects_ack_; }));
+
+  static_cast<blink::mojom::PopupWidgetHost*>(host_.get())
+      ->SetPopupBounds(updated_bounds, base::DoNothing());
+  EXPECT_EQ(updated_bounds, view_->GetViewBounds());
+
+  // Once the delegate is detached, subsequent bounds updates are ignored.
+  host_->DetachDelegate();
+  const gfx::Rect post_detach_bounds(60, 70, 220, 180);
+  bool post_detach_callback_ran = false;
+  static_cast<blink::mojom::PopupWidgetHost*>(host_.get())
+      ->SetPopupBounds(post_detach_bounds, base::BindLambdaForTesting([&]() {
+                         post_detach_callback_ran = true;
+                       }));
+  EXPECT_TRUE(post_detach_callback_ran);
+  EXPECT_EQ(updated_bounds, view_->GetViewBounds());
 }
 
 TEST_F(RenderWidgetHostTest, SynchronizeVisualProperties) {
@@ -1827,6 +1959,94 @@ TEST_F(RenderWidgetHostTest, HideShowMessages) {
   EXPECT_FALSE(widget_.IsHidden().value());
 }
 
+// Test that the RecordContentToVisibleTimeRequest sent with the WasShown and
+// RequestSuccessfulPresentationTimeForNextFrame IPCs has a
+// `browser_dispatch_time` equal to the time when RenderWidgetHostImpl sends
+// the IPC.
+TEST_F(RenderWidgetHostTest, VisibleTimeRequestHasBrowserDispatchTime) {
+  const blink::RecordContentToVisibleTimeRequest request{
+      .events = {blink::VisibleTimeEvent{
+          .event_start_time = base::TimeTicks::Now(),
+          .reason = blink::VisibleTimeEvent::TabSwitchReason{
+              .destination_is_loaded = true}}}};
+  {
+    base::RunLoop run_loop;
+    widget_.SetShownHiddenCallback(run_loop.QuitClosure());
+    host_->WasHidden();
+    run_loop.Run();
+  }
+
+  // WasShown().
+  task_environment_.FastForwardBy(base::Milliseconds(10));
+  base::TimeTicks dispatch_time = base::TimeTicks::Now();
+  {
+    base::RunLoop run_loop;
+    widget_.SetShownHiddenCallback(run_loop.QuitClosure());
+    host_->WasShown(request);
+    run_loop.Run();
+  }
+  ASSERT_TRUE(widget_.last_visible_time_request());
+  EXPECT_EQ(widget_.last_visible_time_request()->events, request.events);
+  EXPECT_EQ(widget_.last_visible_time_request()->browser_dispatch_time,
+            dispatch_time);
+
+  // RequestSuccessfulPresentationTimeForNextFrame().
+  task_environment_.FastForwardBy(base::Milliseconds(10));
+  dispatch_time = base::TimeTicks::Now();
+  host_->RequestSuccessfulPresentationTimeForNextFrame(request);
+  EXPECT_TRUE(base::test::RunUntil([&] {
+    return widget_.last_visible_time_request()->browser_dispatch_time ==
+           dispatch_time;
+  }));
+  EXPECT_EQ(widget_.last_visible_time_request()->events, request.events);
+}
+
+// Test that when RenderWidgetHostImpl::WasShown() is called before Init(),
+// the RecordContentToVisibleTimeRequest sent with the WasShown IPC has a
+// `browser_dispatch_time` equal to the time of Init(), which sends the
+// deferred IPC, rather than the time of WasShown().
+TEST_F(RenderWidgetHostTest, VisibleTimeRequestHasBrowserDispatchTimeOfInit) {
+  // With `renderer_initiated_creation`, RenderWidgetHostImpl::WasShown() saves
+  // the request in `pending_show_params_` until Init() sends the WasShown IPC.
+  // With `hidden`, WasShown() does not return early.
+  MockWidget widget;
+  std::unique_ptr<MockRenderWidgetHost> host = MockRenderWidgetHost::Create(
+      /*frame_tree=*/nullptr, delegate_.get(),
+      site_instance_group_->GetSafeRef(), process_->GetNextRoutingID(),
+      widget.GetNewRemote(), /*hidden=*/true,
+      /*renderer_initiated_creation=*/true);
+  auto view = std::make_unique<TestView>(host.get());
+  host->SetView(view.get());
+  host->BindFrameWidgetInterfaces(
+      mojo::PendingAssociatedRemote<blink::mojom::FrameWidgetHost>()
+          .InitWithNewEndpointAndPassReceiver(),
+      TestRenderWidgetHost::CreateStubFrameWidgetRemote());
+  host->RendererWidgetCreated(/*for_frame_widget=*/true);
+
+  const blink::RecordContentToVisibleTimeRequest request{
+      .events = {blink::VisibleTimeEvent{
+          .event_start_time = base::TimeTicks::Now(),
+          .reason = blink::VisibleTimeEvent::TabSwitchReason{
+              .destination_is_loaded = true}}}};
+  host->WasShown(request);
+
+  task_environment_.FastForwardBy(base::Milliseconds(10));
+  const base::TimeTicks init_time = base::TimeTicks::Now();
+  {
+    base::RunLoop run_loop;
+    widget.SetShownHiddenCallback(run_loop.QuitClosure());
+    host->Init();
+    run_loop.Run();
+  }
+  ASSERT_TRUE(widget.last_visible_time_request());
+  EXPECT_EQ(widget.last_visible_time_request()->events, request.events);
+  EXPECT_EQ(widget.last_visible_time_request()->browser_dispatch_time,
+            init_time);
+
+  view.reset();
+  host.reset();
+}
+
 TEST_F(RenderWidgetHostTest, IgnoreKeyEventsHandledByRenderer) {
   // Simulate a keyboard event.
   SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown);
@@ -2030,8 +2250,67 @@ TEST_F(RenderWidgetHostTest, PreHandleRawKeyDownEvent) {
             delegate_->unhandled_keyboard_event_type());
 }
 
+TEST_F(RenderWidgetHostTest, UnhandledKeyboardEventIgnoredWhenPageNotVisible) {
+  auto forward_and_get_dispatched = [this]() {
+    delegate_->reset_unhandled_keyboard_event_called();
+    SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown);
+    return host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  };
+
+  // A delayed ack arriving after the page enters kHiddenButPainting (where
+  // RenderWidgetHostImpl::IsHidden() stays false) must not bubble up to the
+  // delegate.
+  {
+    MockWidgetInputHandler::MessageVector dispatched =
+        forward_and_get_dispatched();
+    ASSERT_EQ(1u, dispatched.size());
+    ASSERT_TRUE(dispatched[0]->ToEvent());
+
+    delegate_->set_page_visibility_state(
+        PageVisibilityState::kHiddenButPainting);
+    ASSERT_FALSE(host_->IsHidden());
+
+    dispatched[0]->ToEvent()->CallCallback(
+        blink::mojom::InputEventResultState::kNotConsumed);
+    EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+  }
+
+  // Same when the page reports kHidden while the widget is still unhidden.
+  {
+    delegate_->set_page_visibility_state(PageVisibilityState::kVisible);
+    MockWidgetInputHandler::MessageVector dispatched =
+        forward_and_get_dispatched();
+    ASSERT_EQ(1u, dispatched.size());
+    ASSERT_TRUE(dispatched[0]->ToEvent());
+
+    delegate_->set_page_visibility_state(PageVisibilityState::kHidden);
+    ASSERT_FALSE(host_->IsHidden());
+
+    dispatched[0]->ToEvent()->CallCallback(
+        blink::mojom::InputEventResultState::kNotConsumed);
+    EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+  }
+
+  // When the page is kVisible again, unhandled acks reach the delegate.
+  {
+    delegate_->set_page_visibility_state(PageVisibilityState::kVisible);
+    MockWidgetInputHandler::MessageVector dispatched =
+        forward_and_get_dispatched();
+    ASSERT_EQ(1u, dispatched.size());
+    ASSERT_TRUE(dispatched[0]->ToEvent());
+
+    dispatched[0]->ToEvent()->CallCallback(
+        blink::mojom::InputEventResultState::kNotConsumed);
+    EXPECT_TRUE(delegate_->unhandled_keyboard_event_called());
+    EXPECT_EQ(WebInputEvent::Type::kRawKeyDown,
+              delegate_->unhandled_keyboard_event_type());
+  }
+}
+
 TEST_F(RenderWidgetHostTest,
        DismissUnboundedSurfaceOnHandledKeyboardShortcuts) {
+  view_->set_has_active_unbounded_surface(true);
+
   // Pre-handled kRawKeyDown and kKeyDown dismiss; kKeyUp does not.
   delegate_->set_prehandle_keyboard_event(true);
   SimulateKeyboardEvent(WebInputEvent::Type::kKeyUp);
@@ -2133,6 +2412,39 @@ TEST_F(RenderWidgetHostTest,
       blink::mojom::InputEventResultState::kNotConsumed);
   EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
 
+  // Handled browser zoom shortcuts (Cmd/Ctrl + -, +, 0) must not dismiss,
+  // while adding Alt/Option still dismisses.
+  delegate_->set_prehandle_keyboard_event_result(
+      KeyboardEventProcessingResult::HANDLED);
+#if BUILDFLAG(IS_MAC)
+  constexpr int kPrimaryModifier = WebInputEvent::kMetaKey;
+#else
+  constexpr int kPrimaryModifier = WebInputEvent::kControlKey;
+#endif
+  for (ui::KeyboardCode key_code :
+       {ui::VKEY_OEM_MINUS, ui::VKEY_SUBTRACT, ui::VKEY_OEM_PLUS, ui::VKEY_ADD,
+        ui::VKEY_0, ui::VKEY_NUMPAD0}) {
+    auto zoom_event = CreateNativeWebKeyboardEvent(
+        WebInputEvent::Type::kRawKeyDown, key_code);
+    zoom_event.SetModifiers(kPrimaryModifier);
+    host_->ForwardKeyboardEvent(zoom_event);
+    EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  }
+  {
+    auto shift_plus_event = CreateNativeWebKeyboardEvent(
+        WebInputEvent::Type::kRawKeyDown, ui::VKEY_OEM_PLUS);
+    shift_plus_event.SetModifiers(kPrimaryModifier | WebInputEvent::kShiftKey);
+    host_->ForwardKeyboardEvent(shift_plus_event);
+    EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  }
+  {
+    auto alt_minus_event = CreateNativeWebKeyboardEvent(
+        WebInputEvent::Type::kRawKeyDown, ui::VKEY_OEM_MINUS);
+    alt_minus_event.SetModifiers(kPrimaryModifier | WebInputEvent::kAltKey);
+    host_->ForwardKeyboardEvent(alt_minus_event);
+    EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  }
+
   delegate_->set_prehandle_keyboard_event_result(std::nullopt);
 
   // Synchronous destruction of the host/view during PreHandleKeyboardEvent
@@ -2144,6 +2456,140 @@ TEST_F(RenderWidgetHostTest,
         host_.reset();
       }));
   SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown);
+}
+
+// An Escape keydown goes to the renderer first, and dismisses the active
+// unbounded surface only if the renderer doesn't consume it, like a popover's
+// light dismiss. The dismissal replaces the delegate's handling of the key.
+TEST_F(RenderWidgetHostTest, DismissUnboundedSurfaceOnUnconsumedEscapeKeyDown) {
+  // Forwards a key event, checks that it reaches the renderer without
+  // dismissing the surface, and acks it with `ack_result`.
+  auto forward_and_ack =
+      [this](WebInputEvent::Type type, ui::KeyboardCode key_code,
+             blink::mojom::InputEventResultState ack_result) {
+        delegate_->reset_unhandled_keyboard_event_called();
+        SimulateKeyboardEvent(type, key_code);
+        EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+        MockWidgetInputHandler::MessageVector dispatched_events =
+            host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+        ASSERT_EQ(1u, dispatched_events.size());
+        ASSERT_TRUE(dispatched_events[0]->ToEvent());
+        dispatched_events[0]->ToEvent()->CallCallback(ack_result);
+      };
+  constexpr auto kNotConsumed =
+      blink::mojom::InputEventResultState::kNotConsumed;
+  constexpr auto kConsumed = blink::mojom::InputEventResultState::kConsumed;
+
+  view_->set_has_active_unbounded_surface(true);
+
+  // An unconsumed Escape kRawKeyDown or kKeyDown dismisses the surface without
+  // reaching the delegate.
+  forward_and_ack(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE,
+                  kNotConsumed);
+  EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+
+  forward_and_ack(WebInputEvent::Type::kKeyDown, ui::VKEY_ESCAPE, kNotConsumed);
+  EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+
+  // A consumed Escape keydown doesn't dismiss.
+  forward_and_ack(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE, kConsumed);
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+
+  // An unconsumed Escape kKeyUp doesn't dismiss, and reaches the delegate.
+  forward_and_ack(WebInputEvent::Type::kKeyUp, ui::VKEY_ESCAPE, kNotConsumed);
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_TRUE(delegate_->unhandled_keyboard_event_called());
+
+  // Neither does an unconsumed keydown of another key.
+  forward_and_ack(WebInputEvent::Type::kRawKeyDown, ui::VKEY_A, kNotConsumed);
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_TRUE(delegate_->unhandled_keyboard_event_called());
+
+  // Without an active surface, an unconsumed Escape keydown reaches the
+  // delegate as usual.
+  view_->set_has_active_unbounded_surface(false);
+  forward_and_ack(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE,
+                  kNotConsumed);
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  EXPECT_TRUE(delegate_->unhandled_keyboard_event_called());
+}
+
+// An Escape keydown that isn't forwarded to the renderer, e.g. because its
+// process is blocked by a dialog in another frame, can't be consumed by the
+// page, so it dismisses the active unbounded surface right away.
+TEST_F(RenderWidgetHostTest,
+       DismissUnboundedSurfaceOnUnforwardedEscapeKeyDown) {
+  view_->set_has_active_unbounded_surface(true);
+  process_->SetBlocked(true);
+
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE);
+  EXPECT_TRUE(host_->mock_render_input_router()
+                  ->GetAndResetDispatchedMessages()
+                  .empty());
+  EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+
+  // Other keys and Escape keyups don't.
+  SimulateKeyboardEvent(WebInputEvent::Type::kKeyUp, ui::VKEY_ESCAPE);
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_A);
+  EXPECT_TRUE(host_->mock_render_input_router()
+                  ->GetAndResetDispatchedMessages()
+                  .empty());
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+
+  process_->SetBlocked(false);
+}
+
+// If the renderer becomes unresponsive before it acks an Escape keydown sent
+// with an active unbounded surface, the surface is dismissed then.
+TEST_F(RenderWidgetHostTest, DismissUnboundedSurfaceOnHangWithPendingEscape) {
+  view_->set_has_active_unbounded_surface(true);
+
+  // A pending keydown of another key doesn't dismiss on a hang.
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_A);
+  WaitForHang();
+  ASSERT_TRUE(delegate_->unresponsive_timer_fired());
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  MockWidgetInputHandler::MessageVector dispatched_events =
+      host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  ASSERT_EQ(1u, dispatched_events.size());
+  dispatched_events[0]->ToEvent()->CallCallback(
+      blink::mojom::InputEventResultState::kConsumed);
+  delegate_->reset_unresponsive_timer_fired();
+
+  // A pending Escape keydown does, before its ack arrives.
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE);
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+  WaitForHang();
+  ASSERT_TRUE(delegate_->unresponsive_timer_fired());
+  EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+
+  // While the renderer is unresponsive, another Escape keydown dismisses right
+  // away, without waiting for another hang monitor cycle.
+  ASSERT_TRUE(host_->IsCurrentlyUnresponsive());
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_ESCAPE);
+  EXPECT_TRUE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
+
+  // Late acks for them still don't reach the delegate.
+  delegate_->reset_unhandled_keyboard_event_called();
+  dispatched_events =
+      host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  ASSERT_EQ(2u, dispatched_events.size());
+  dispatched_events[0]->ToEvent()->CallCallback(
+      blink::mojom::InputEventResultState::kNotConsumed);
+  dispatched_events[1]->ToEvent()->CallCallback(
+      blink::mojom::InputEventResultState::kNotConsumed);
+  EXPECT_FALSE(delegate_->unhandled_keyboard_event_called());
+
+  // Once acked, the hang monitor doesn't dismiss again.
+  delegate_->reset_unresponsive_timer_fired();
+  view_->TakeDismissUnboundedSurfaceCalledForTesting();
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown, ui::VKEY_A);
+  WaitForHang();
+  ASSERT_TRUE(delegate_->unresponsive_timer_fired());
+  EXPECT_FALSE(view_->TakeDismissUnboundedSurfaceCalledForTesting());
 }
 
 TEST_F(RenderWidgetHostTest, RawKeyDownShortcutEvent) {
@@ -2252,6 +2698,30 @@ TEST_F(RenderWidgetHostTest, HandleWheelEvent) {
 
   // and that it suppressed the unhandled wheel event handler.
   EXPECT_EQ(0, view_->unhandled_wheel_event_count());
+}
+
+// Regression test for b/590106538: HandleWheelEvent() can delete the host
+// (e.g. a popup closed by browser UI); the ack must not touch it afterwards.
+TEST_F(RenderWidgetHostTest, DestroyingHostDuringHandleWheelEvent) {
+  delegate_->set_handle_wheel_event(true);
+  delegate_->set_handle_wheel_event_closure(
+      base::BindLambdaForTesting([this]() {
+        view_.reset();
+        host_.reset();
+      }));
+
+  SimulateWheelEvent(-5, 0, 0, true, WebMouseWheelEvent::kPhaseBegan);
+
+  MockWidgetInputHandler::MessageVector dispatched_events =
+      host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  ASSERT_EQ(1u, dispatched_events.size());
+  ASSERT_TRUE(dispatched_events[0]->ToEvent());
+
+  dispatched_events[0]->ToEvent()->CallCallback(
+      blink::mojom::InputEventResultState::kNotConsumed);
+
+  EXPECT_TRUE(delegate_->handle_wheel_event_called());
+  EXPECT_FALSE(host_);
 }
 
 TEST_F(RenderWidgetHostTest, EventsCausingFocus) {
@@ -2381,6 +2851,60 @@ TEST_F(RenderWidgetHostTest, HidingUnresponsiveWidgetDoesNotReportResponsive) {
   EXPECT_FALSE(host_->IsCurrentlyUnresponsive());
 }
 
+// Synchronous destruction of RenderWidgetHostImpl during RendererResponsive
+// triggered by a gesture event ack must unwind without accessing the destroyed
+// input router.
+TEST_F(RenderWidgetHostTest,
+       DestroyingHostDuringRendererResponsiveOnGestureAck) {
+  SimulateGestureEvent(WebInputEvent::Type::kGestureScrollBegin,
+                       blink::WebGestureDevice::kSyntheticAutoscroll);
+  WaitForHang();
+  ASSERT_TRUE(delegate_->unresponsive_timer_fired());
+  ASSERT_TRUE(host_->IsCurrentlyUnresponsive());
+
+  MockWidgetInputHandler::MessageVector dispatched_events =
+      host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  ASSERT_EQ(1u, dispatched_events.size());
+  ASSERT_TRUE(dispatched_events[0]->ToEvent());
+
+  delegate_->set_renderer_responsive_closure(
+      base::BindLambdaForTesting([this]() {
+        view_.reset();
+        host_.reset();
+      }));
+
+  dispatched_events[0]->ToEvent()->CallCallback(
+      blink::mojom::InputEventResultSource::kCompositorThread,
+      ui::LatencyInfo(), blink::mojom::InputEventResultState::kNotConsumed,
+      nullptr, nullptr);
+
+  EXPECT_EQ(1, delegate_->renderer_responsive_count());
+  EXPECT_EQ(nullptr, host_);
+  EXPECT_EQ(nullptr, view_);
+}
+
+// Synchronous destruction of RenderWidgetHostImpl during RendererResponsive
+// triggered by SetupInputRouter must unwind safely.
+TEST_F(RenderWidgetHostTest,
+       DestroyingHostDuringRendererResponsiveOnSetupInputRouter) {
+  SimulateKeyboardEvent(WebInputEvent::Type::kRawKeyDown);
+  WaitForHang();
+  ASSERT_TRUE(delegate_->unresponsive_timer_fired());
+  ASSERT_TRUE(host_->IsCurrentlyUnresponsive());
+
+  delegate_->set_renderer_responsive_closure(
+      base::BindLambdaForTesting([this]() {
+        view_.reset();
+        host_.reset();
+      }));
+
+  host_->GetInitialVisualProperties();
+
+  EXPECT_EQ(1, delegate_->renderer_responsive_count());
+  EXPECT_EQ(nullptr, host_);
+  EXPECT_EQ(nullptr, view_);
+}
+
 // An unresponsive widget that is hidden and shown again with input still in
 // flight re-arms the hang monitor and reports unresponsive again, without an
 // intervening responsive notification.
@@ -2448,6 +2972,174 @@ TEST_F(RenderWidgetHostTest, IgnoreInputEvent) {
   PressTouchPoint(100, 100);
   SendTouchEvent();
   EXPECT_FALSE(host_->mock_input_router()->send_touch_event_not_cancelled_);
+}
+
+TEST_F(RenderWidgetHostTest,
+       BlockedProcessPreHandlesEscWithoutForwardingToRenderer) {
+  host_->SetupForInputRouterTest();
+
+  // Mirror RenderViewHostImpl::MayRenderWidgetForwardKeyboardEvent, which
+  // blocks forwarding whenever IsIgnoringWebInputEvents() is true.
+  class BlockingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    explicit BlockingOwnerDelegate(RenderWidgetHostImpl* host) : host_(host) {}
+    bool MayRenderWidgetForwardKeyboardEvent(
+        const input::NativeWebKeyboardEvent& key_event) override {
+      ++may_forward_calls_;
+      return !host_->IsIgnoringWebInputEvents(key_event);
+    }
+    int may_forward_calls() const { return may_forward_calls_; }
+    void reset_may_forward_calls() { may_forward_calls_ = 0; }
+
+   private:
+    raw_ptr<RenderWidgetHostImpl> host_;
+    int may_forward_calls_ = 0;
+  };
+
+  BlockingOwnerDelegate blocking_owner_delegate(host_.get());
+  host_->set_owner_delegate(&blocking_owner_delegate);
+  process_->SetBlocked(true);
+
+  bool key_press_listener_called = false;
+  auto listener =
+      base::BindLambdaForTesting([&](const input::NativeWebKeyboardEvent&) {
+        key_press_listener_called = true;
+        return true;
+      });
+  host_->AddKeyPressEventCallback(listener);
+
+  auto send_esc = [&](WebInputEvent::Type type) {
+    input::NativeWebKeyboardEvent esc(type, WebInputEvent::kNoModifiers,
+                                      ui::EventTimeForNow());
+    esc.windows_key_code = ui::VKEY_ESCAPE;
+    host_->ForwardKeyboardEvent(esc);
+  };
+
+  // Unhandled Esc RawKeyDown and KeyUp (e.g. Keyboard Lock hold-Esc path) must
+  // still reach PreHandleKeyboardEvent while never forwarding to the blocked
+  // renderer or invoking page keypress listeners.
+  delegate_->set_prehandle_keyboard_event(false);
+  send_esc(WebInputEvent::Type::kRawKeyDown);
+  EXPECT_FALSE(key_press_listener_called);
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_EQ(WebInputEvent::Type::kRawKeyDown,
+            delegate_->prehandle_keyboard_event_type());
+  EXPECT_EQ(1, blocking_owner_delegate.may_forward_calls());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+
+  delegate_->reset_prehandle_keyboard_event_called();
+  blocking_owner_delegate.reset_may_forward_calls();
+  send_esc(WebInputEvent::Type::kKeyUp);
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_EQ(WebInputEvent::Type::kKeyUp,
+            delegate_->prehandle_keyboard_event_type());
+  EXPECT_EQ(1, blocking_owner_delegate.may_forward_calls());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+
+  // Handled Esc RawKeyDown (e.g. fullscreen/pointer-lock exit) must return
+  // without treating the event as ignored, and a subsequent Esc KeyUp must
+  // still be pre-handled while suppressed.
+  delegate_->set_prehandle_keyboard_event(true);
+  delegate_->reset_prehandle_keyboard_event_called();
+  blocking_owner_delegate.reset_may_forward_calls();
+  send_esc(WebInputEvent::Type::kRawKeyDown);
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_EQ(0, blocking_owner_delegate.may_forward_calls());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+
+  delegate_->reset_prehandle_keyboard_event_called();
+  send_esc(WebInputEvent::Type::kKeyUp);
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_EQ(WebInputEvent::Type::kKeyUp,
+            delegate_->prehandle_keyboard_event_type());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+
+  host_->RemoveKeyPressEventCallback(listener);
+  host_->set_owner_delegate(&mock_owner_delegate_);
+}
+
+TEST_F(RenderWidgetHostTest, BlockedProcessChildFramePreHandlesKeyboardEvent) {
+  host_->SetupForInputRouterTest();
+  host_->set_owner_delegate(nullptr);
+  process_->SetBlocked(true);
+
+  input::NativeWebKeyboardEvent esc(WebInputEvent::Type::kRawKeyDown,
+                                    WebInputEvent::kNoModifiers,
+                                    ui::EventTimeForNow());
+  esc.windows_key_code = ui::VKEY_ESCAPE;
+  host_->ForwardKeyboardEvent(esc);
+
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+}
+
+TEST_F(RenderWidgetHostTest, DelegateIgnoreInputSkipsPreHandleKeyboardEvent) {
+  host_->SetupForInputRouterTest();
+
+  class CountingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    bool MayRenderWidgetForwardKeyboardEvent(
+        const input::NativeWebKeyboardEvent&) override {
+      ++calls_;
+      return false;
+    }
+    int calls() const { return calls_; }
+
+   private:
+    int calls_ = 0;
+  };
+
+  CountingOwnerDelegate counting_owner_delegate;
+  host_->set_owner_delegate(&counting_owner_delegate);
+  delegate_->SetIgnoreInputEvents(true);
+
+  input::NativeWebKeyboardEvent esc(WebInputEvent::Type::kRawKeyDown,
+                                    WebInputEvent::kNoModifiers,
+                                    ui::EventTimeForNow());
+  esc.windows_key_code = ui::VKEY_ESCAPE;
+  host_->ForwardKeyboardEvent(esc);
+
+  EXPECT_FALSE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_EQ(1, counting_owner_delegate.calls());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
+
+  host_->set_owner_delegate(&mock_owner_delegate_);
+}
+
+TEST_F(RenderWidgetHostTest,
+       BlockedProcessDestructionDuringPreHandleKeyboardEvent) {
+  host_->SetupForInputRouterTest();
+  process_->SetBlocked(true);
+  delegate_->set_prehandle_keyboard_event(false);
+  delegate_->set_prehandle_keyboard_event_closure(
+      base::BindLambdaForTesting([this]() {
+        view_.reset();
+        host_.reset();
+      }));
+
+  input::NativeWebKeyboardEvent esc(WebInputEvent::Type::kRawKeyDown,
+                                    WebInputEvent::kNoModifiers,
+                                    ui::EventTimeForNow());
+  esc.windows_key_code = ui::VKEY_ESCAPE;
+  host_->ForwardKeyboardEvent(esc);
+}
+
+TEST_F(RenderWidgetHostTest,
+       BlockedProcessReentrantUnblockDoesNotForwardKeyboardEvent) {
+  host_->SetupForInputRouterTest();
+  process_->SetBlocked(true);
+  delegate_->set_prehandle_keyboard_event(false);
+  delegate_->set_prehandle_keyboard_event_closure(
+      base::BindLambdaForTesting([this]() { process_->SetBlocked(false); }));
+
+  input::NativeWebKeyboardEvent esc(WebInputEvent::Type::kRawKeyDown,
+                                    WebInputEvent::kNoModifiers,
+                                    ui::EventTimeForNow());
+  esc.windows_key_code = ui::VKEY_ESCAPE;
+  host_->ForwardKeyboardEvent(esc);
+
+  EXPECT_TRUE(delegate_->prehandle_keyboard_event_called());
+  EXPECT_FALSE(host_->mock_input_router()->sent_keyboard_event_);
 }
 
 TEST_F(RenderWidgetHostTest, KeyboardListenerIgnoresEvent) {
@@ -2980,6 +3672,12 @@ class DragTestContentBrowserClient : public ContentBrowserClient {
   bool IsHandledURL(const GURL& url) override {
     return url.SchemeIs(url::kFileScheme);
   }
+
+#if BUILDFLAG(IS_CHROMEOS)
+  bool CanUseFileSystemCustomData(const url::Origin& origin) const override {
+    return origin == url::Origin::Create(GURL("chrome://file-manager/"));
+  }
+#endif
 };
 
 class DragCaptureFrameWidget : public FakeFrameWidget {
@@ -3034,6 +3732,14 @@ class RenderWidgetHostDragTest : public RenderViewHostImplTestHarness {
         blink::mojom::DragEventSourceInfo::New());
   }
 
+  void StartDragWithImage(const SkBitmap& bitmap,
+                          const gfx::Vector2d& cursor_offset) {
+    GetRenderWidgetHost()->StartDragging(
+        *main_test_rfh(), blink::mojom::DragData::New(),
+        blink::kDragOperationEvery, bitmap, cursor_offset, gfx::Rect(),
+        blink::mojom::DragEventSourceInfo::New());
+  }
+
   RenderWidgetHostImpl* GetRenderWidgetHost() {
     return static_cast<RenderWidgetHostImpl*>(
         main_test_rfh()->GetRenderWidgetHost());
@@ -3054,6 +3760,14 @@ class RenderWidgetHostDragTest : public RenderViewHostImplTestHarness {
   }
 
   const DropData& drop_data() const { return mock_delegate_view_.drop_data(); }
+
+  const gfx::ImageSkia& drag_image() const {
+    return mock_delegate_view_.image();
+  }
+
+  const gfx::Vector2d& drag_image_cursor_offset() const {
+    return mock_delegate_view_.cursor_offset();
+  }
 
  private:
   DragTestContentBrowserClient drag_browser_client_;
@@ -3151,6 +3865,72 @@ TEST_F(RenderWidgetHostDragTest, SanitizeFilenameExtensionOnDrag) {
   EXPECT_EQ(drop_data().file_contents_filename_extension,
             FILE_PATH_LITERAL("payload.so"));
 }
+
+#if BUILDFLAG(IS_CHROMEOS)
+TEST_F(RenderWidgetHostDragTest, StartDragging_StripsFsCustomDataByOrigin) {
+  auto make_fs_drop_data = []() {
+    DropData data;
+    data.custom_data[u"fs/tag"] = u"filemanager-data";
+    data.custom_data[u"fs/sources"] =
+        u"filesystem:chrome://file-manager/external/Downloads-hash/a.txt";
+    data.custom_data[u"FS/Upper"] = u"upper";
+    data.custom_data[u"text/custom"] = u"other";
+    return data;
+  };
+
+  auto start_drag_from = [&](RenderFrameHost* source_rfh,
+                             const DropData& data) {
+    auto* rwh =
+        static_cast<RenderWidgetHostImpl*>(source_rfh->GetRenderWidgetHost());
+    rwh->StartDragging(
+        *source_rfh,
+        DropDataToDragData(data, GetFileSystemAccessManager(),
+                           source_rfh->GetProcess()->GetDeprecatedID(),
+                           GetChromeBlobStorageContext()),
+        blink::kDragOperationEvery, SkBitmap(), gfx::Vector2d(), gfx::Rect(),
+        blink::mojom::DragEventSourceInfo::New());
+  };
+
+  // A chrome:// main frame retains fs/* custom types.
+  NavigateAndCommit(GURL("chrome://file-manager/main.html"));
+  start_drag_from(main_test_rfh(), make_fs_drop_data());
+  ASSERT_EQ(start_dragging_count(), 1);
+  EXPECT_TRUE(drop_data().custom_data.contains(u"fs/tag"));
+  EXPECT_TRUE(drop_data().custom_data.contains(u"fs/sources"));
+  EXPECT_TRUE(drop_data().custom_data.contains(u"text/custom"));
+
+  // A cross-origin subframe inside a chrome:// main frame has fs/* custom types
+  // stripped.
+  // Like FileManagerUI, let the parent navigate to chrome-untrusted:// URLs.
+  ChildProcessSecurityPolicyImpl::GetInstance()->GrantRequestScheme(
+      main_test_rfh()->GetProcess()->GetDeprecatedID(),
+      kChromeUIUntrustedScheme);
+  RenderFrameHost* child_subframe =
+      NavigationSimulator::NavigateAndCommitFromDocument(
+          GURL("chrome-untrusted://test/"),
+          RenderFrameHostTester::For(main_test_rfh())->AppendChild("child"));
+  ASSERT_EQ(url::Origin::Create(GURL("chrome-untrusted://test/")),
+            child_subframe->GetLastCommittedOrigin());
+  EXPECT_TRUE(child_subframe->IsCrossProcessSubframe());
+  start_drag_from(child_subframe, make_fs_drop_data());
+  ASSERT_EQ(start_dragging_count(), 2);
+  EXPECT_FALSE(drop_data().custom_data.contains(u"fs/tag"));
+  EXPECT_FALSE(drop_data().custom_data.contains(u"fs/sources"));
+  EXPECT_FALSE(drop_data().custom_data.contains(u"FS/Upper"));
+  ASSERT_TRUE(drop_data().custom_data.contains(u"text/custom"));
+  EXPECT_EQ(u"other", drop_data().custom_data.at(u"text/custom"));
+
+  // Regular web origins also have fs/* custom types stripped.
+  NavigateAndCommit(GURL("https://example.com/"));
+  start_drag_from(main_test_rfh(), make_fs_drop_data());
+  ASSERT_EQ(start_dragging_count(), 3);
+  EXPECT_FALSE(drop_data().custom_data.contains(u"fs/tag"));
+  EXPECT_FALSE(drop_data().custom_data.contains(u"fs/sources"));
+  EXPECT_FALSE(drop_data().custom_data.contains(u"FS/Upper"));
+  ASSERT_TRUE(drop_data().custom_data.contains(u"text/custom"));
+  EXPECT_EQ(u"other", drop_data().custom_data.at(u"text/custom"));
+}
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 // Internal drag_id in DropData must never be exposed to untrusted
 // drop target renderers in outgoing DragData.
@@ -3305,6 +4085,49 @@ TEST_F(RenderWidgetHostDragTest, JsFileDragWithSourceUrlProducesBinaryItem) {
   }
   EXPECT_EQ(binary_items, 1);
   EXPECT_TRUE(image_accessible);
+}
+
+// The platform draws drag images outside of the web contents too, so drag
+// images from the renderer are cropped to a maximum size, and the cursor
+// offset is clamped so that the pointer stays within the image. See
+// crbug.com/582885948.
+TEST_F(RenderWidgetHostDragTest, DragImageAndCursorOffsetAreClamped) {
+  // Pixels and DIP are the same at this scale.
+  ASSERT_EQ(1.f, GetRenderWidgetHost()->GetView()->GetDeviceScaleFactor());
+
+  // An oversized image keeps only its top-left region, and an offset that puts
+  // the image away from the pointer is clamped to the cropped image.
+  SkBitmap large_bitmap;
+  large_bitmap.allocN32Pixels(1400, 700);
+  large_bitmap.eraseColor(SK_ColorRED);
+  large_bitmap.erase(SK_ColorGREEN,
+                     SkIRect::MakeWH(blink::kMaxDragImageSize.width(),
+                                     blink::kMaxDragImageSize.height()));
+  StartDragWithImage(large_bitmap, gfx::Vector2d(700, -500));
+  EXPECT_EQ(blink::kMaxDragImageSize, drag_image().size());
+  EXPECT_EQ(SK_ColorGREEN, drag_image().bitmap()->getColor(
+                               blink::kMaxDragImageSize.width() - 1,
+                               blink::kMaxDragImageSize.height() - 1));
+  EXPECT_EQ(gfx::Vector2d(blink::kMaxDragImageSize.width(), 0),
+            drag_image_cursor_offset());
+
+  StartDragWithImage(large_bitmap, gfx::Vector2d(-300, 2000));
+  EXPECT_EQ(blink::kMaxDragImageSize, drag_image().size());
+  EXPECT_EQ(gfx::Vector2d(0, blink::kMaxDragImageSize.height()),
+            drag_image_cursor_offset());
+
+  // A smaller image is left alone, and so is an offset within it.
+  SkBitmap small_bitmap;
+  small_bitmap.allocN32Pixels(100, 80);
+  small_bitmap.eraseColor(SK_ColorBLUE);
+  StartDragWithImage(small_bitmap, gfx::Vector2d(30, 20));
+  EXPECT_EQ(gfx::Size(100, 80), drag_image().size());
+  EXPECT_EQ(gfx::Vector2d(30, 20), drag_image_cursor_offset());
+
+  // An offset outside of a smaller image is clamped to that image.
+  StartDragWithImage(small_bitmap, gfx::Vector2d(-50, 500));
+  EXPECT_EQ(gfx::Size(100, 80), drag_image().size());
+  EXPECT_EQ(gfx::Vector2d(0, 80), drag_image_cursor_offset());
 }
 
 // Hiding the RenderWidgetHostImpl instance via a call to WasHidden should
@@ -3721,6 +4544,22 @@ TEST_F(RenderWidgetHostTest, SetHungRendererDelayUpdatesTimeout) {
   EXPECT_EQ(host_->GetHungRendererDelayForTesting(), base::Seconds(3));
 }
 
+// The renderer can send AutoscrollFling when the browser has no autoscroll in
+// progress, for example when the browser rejected its AutoscrollStart. The
+// fling must be ignored.
+TEST_F(RenderWidgetHostTest, AutoscrollFlingWithoutAutoscrollIsIgnored) {
+  ASSERT_FALSE(host_->IsAutoscrollInProgress());
+  host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+
+  static_cast<blink::mojom::FrameWidgetHost*>(host_.get())
+      ->AutoscrollFling(gfx::Vector2dF(0, 1));
+
+  EXPECT_FALSE(host_->IsAutoscrollInProgress());
+  MockWidgetInputHandler::MessageVector dispatched_events =
+      host_->mock_render_input_router()->GetAndResetDispatchedMessages();
+  EXPECT_EQ(0u, dispatched_events.size());
+}
+
 TEST_F(RenderWidgetHostTest, ZoomToFindInPageRectBoundsCheck) {
   view_->SetBounds(gfx::Rect(0, 0, 200, 200));
 
@@ -4130,9 +4969,6 @@ TEST_F(RenderWidgetHostTest, ExpectedUserActivationNotification) {
   SendTouchEvent();
   EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
 
-  // Flush pending touch ACKs before FastForwardBy triggers Android's timeout.
-  host_->mock_render_input_router()->GetAndResetDispatchedMessages();
-
   // Two events allow 2 activation notifications.
   SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
   SimulateKeyboardEvent(blink::WebInputEvent::Type::kKeyDown);
@@ -4140,12 +4976,172 @@ TEST_F(RenderWidgetHostTest, ExpectedUserActivationNotification) {
   EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
   EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
 
-  // Timer resets the expected activation notifications.
+  // Navigation clears expected activation notifications.
   SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
   SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
-  task_environment_.FastForwardBy(
-      RenderWidgetHostImpl::kUserActivationVerificationTimeout);
+  host_->DidNavigate();
   EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+}
+
+TEST_F(RenderWidgetHostTest, ExpectedUserActivationNotificationExpiry) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      blink::features::kTrustedUserActivationTriggers);
+
+  const base::TimeDelta timeout = RenderWidgetHostImpl::
+      ExpectedUserActivationNotificationQueue::kVerificationTimeout;
+  const base::TimeDelta epsilon = base::Milliseconds(10);
+
+  // An event is still valid right at the timeout boundary, and expires
+  // afterwards.
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout);
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  task_environment_.FastForwardBy(epsilon);
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+
+  // Each logged event has its own independent expiry: a newer event does not
+  // extend the lifetime of an older event.
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout / 2);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout / 2 + epsilon);
+  // First event is expired; only the second event remains valid.
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+
+  // Claiming a notification dequeues the oldest unexpired timestamp, keeping
+  // newer timestamps valid for their full lifetime.
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout / 2);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout / 4);
+  // Both events are unexpired; this should dequeue the first (oldest) one.
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  // Advance past the first event's expiry while the second is still valid.
+  task_environment_.FastForwardBy(timeout / 4 + epsilon);
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+}
+
+TEST_F(RenderWidgetHostTest, ExpectedUserActivationNotificationQueueLimit) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      blink::features::kTrustedUserActivationTriggers);
+
+  const size_t max_notifications =
+      RenderWidgetHostImpl::ExpectedUserActivationNotificationQueue::kMaxSize;
+  const base::TimeDelta timeout = RenderWidgetHostImpl::
+      ExpectedUserActivationNotificationQueue::kVerificationTimeout;
+  const base::TimeDelta epsilon = base::Milliseconds(10);
+
+  // Queueing more than `kMaxSize` events caps the number of claimable
+  // notifications at the maximum.
+  for (size_t i = 0; i < max_notifications + 5; ++i) {
+    SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  }
+  for (size_t i = 0; i < max_notifications; ++i) {
+    EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  }
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+
+  // Overflowing the queue evicts the oldest timestamps, preserving the newest
+  // ones with their later expiry times.
+  for (size_t i = 0; i < max_notifications; ++i) {
+    SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  }
+  task_environment_.FastForwardBy(timeout / 2);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  task_environment_.FastForwardBy(timeout / 2 + epsilon);
+  // All older events have expired; the 2 newer events remain claimable.
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+}
+
+TEST_F(RenderWidgetHostTest, ExpectedUserActivationNotificationHistograms) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      blink::features::kTrustedUserActivationTriggers);
+  base::HistogramTester histogram_tester;
+
+  const size_t max_notifications =
+      RenderWidgetHostImpl::ExpectedUserActivationNotificationQueue::kMaxSize;
+  const base::TimeDelta timeout = RenderWidgetHostImpl::
+      ExpectedUserActivationNotificationQueue::kVerificationTimeout;
+  const base::TimeDelta epsilon = base::Milliseconds(10);
+
+  // Basic Add() queue-size and RemoveIfAvailable() result histograms.
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_TRUE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+  EXPECT_FALSE(host_->RemoveExpectedUserActivationNotificationIfAvailable());
+
+  histogram_tester.ExpectBucketCount(
+      "Event.UserActivation.Verification.QueueSize", 0, 1);
+  histogram_tester.ExpectBucketCount(
+      "Event.UserActivation.Verification.QueueSize", 1, 1);
+  histogram_tester.ExpectTotalCount(
+      "Event.UserActivation.Verification.QueueSize", 2);
+  histogram_tester.ExpectBucketCount("Event.UserActivation.Verification.Result",
+                                     true, 2);
+  histogram_tester.ExpectBucketCount("Event.UserActivation.Verification.Result",
+                                     false, 1);
+
+  // Expired entries are pruned at Add() before recording the queue size, so
+  // adding after all entries expire records 0 rather than `kMaxSize`.
+  for (size_t i = 0; i < max_notifications; ++i) {
+    SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  }
+  task_environment_.FastForwardBy(timeout + epsilon);
+  SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  histogram_tester.ExpectBucketCount(
+      "Event.UserActivation.Verification.QueueSize", 0, 3);
+  histogram_tester.ExpectBucketCount(
+      "Event.UserActivation.Verification.QueueSize", max_notifications, 0);
+
+  // Adding when the queue is full of unexpired entries records `kMaxSize`,
+  // indicating eviction of an unexpired entry.
+  for (size_t i = 0; i < max_notifications; ++i) {
+    SimulateMouseEvent(blink::WebInputEvent::Type::kMouseDown);
+  }
+  histogram_tester.ExpectBucketCount(
+      "Event.UserActivation.Verification.QueueSize", max_notifications, 1);
+}
+
+TEST_F(RenderWidgetHostTest, UpdateTooltipFromKeyboardFeatureGate) {
+  const gfx::Rect bounds(10, 20, 30, 40);
+
+  // Disabled by default: requests are ignored.
+  host_->UpdateTooltipFromKeyboard(u"tooltip", base::i18n::LEFT_TO_RIGHT,
+                                   bounds);
+  host_->ClearKeyboardTriggeredTooltip();
+  EXPECT_EQ(0, view_->keyboard_tooltip_update_count());
+  EXPECT_EQ(0, view_->keyboard_tooltip_clear_count());
+
+  // Enabled via kKeyboardAccessibleTooltip feature flag.
+  {
+    base::test::ScopedFeatureList scoped_feature_list(
+        features::kKeyboardAccessibleTooltip);
+    host_->UpdateTooltipFromKeyboard(u"tooltip", base::i18n::LEFT_TO_RIGHT,
+                                     bounds);
+    host_->ClearKeyboardTriggeredTooltip();
+    EXPECT_EQ(1, view_->keyboard_tooltip_update_count());
+    EXPECT_EQ(1, view_->keyboard_tooltip_clear_count());
+    EXPECT_EQ(bounds, view_->last_keyboard_tooltip_bounds());
+  }
+
+  // Enabled via --enable-experimental-web-platform-features switch.
+  {
+    base::test::ScopedCommandLine scoped_command_line;
+    scoped_command_line.GetProcessCommandLine()->AppendSwitch(
+        switches::kEnableExperimentalWebPlatformFeatures);
+    host_->UpdateTooltipFromKeyboard(u"tooltip", base::i18n::LEFT_TO_RIGHT,
+                                     bounds);
+    host_->ClearKeyboardTriggeredTooltip();
+    EXPECT_EQ(2, view_->keyboard_tooltip_update_count());
+    EXPECT_EQ(2, view_->keyboard_tooltip_clear_count());
+  }
 }
 
 }  // namespace content

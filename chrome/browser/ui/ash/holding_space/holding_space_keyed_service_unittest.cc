@@ -22,6 +22,7 @@
 #include "ash/public/cpp/holding_space/holding_space_util.h"
 #include "ash/public/cpp/image_util.h"
 #include "ash/session/session_controller_impl.h"
+#include "ash/session/test_pref_service_provider.h"
 #include "ash/shell.h"
 #include "base/containers/fixed_flat_set.h"
 #include "base/files/file_path.h"
@@ -726,7 +727,7 @@ class HoldingSpaceKeyedServiceTest : public BrowserWithTestWindowTest {
   }
 
  private:
-  std::map<Profile*,
+  std::map<raw_ptr<Profile, DanglingUntriaged>,
            raw_ptr<testing::NiceMock<MockDownloadManager>, DanglingUntriaged>>
       download_managers_;
   arc::ArcServiceManager arc_service_manager_;

@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Point;
 import android.graphics.drawable.Drawable;
+import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,15 +22,19 @@ import android.widget.ListView;
 
 import androidx.annotation.ColorRes;
 import androidx.annotation.DrawableRes;
+import androidx.annotation.IntDef;
 import androidx.annotation.StyleRes;
 import androidx.appcompat.content.res.AppCompatResources;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.chromium.base.Callback;
+import org.chromium.base.CallbackController;
 import org.chromium.base.supplier.LazyOneshotSupplier;
 import org.chromium.base.supplier.LazyOneshotSupplierImpl;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.NonNullObservableSupplier;
+import org.chromium.base.supplier.OneshotSupplier;
+import org.chromium.bookmark_bar_api.mojom.BookmarkBarUiControllerBridge;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.bookmarks.BookmarkAddNewFolderCoordinator;
@@ -51,6 +56,8 @@ import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.theme.ThemeUtils;
+import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTask;
+import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTaskFeatureKey;
 import org.chromium.chrome.browser.ui.favicon.FaviconUtils;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
@@ -60,6 +67,8 @@ import org.chromium.components.bookmarks.BookmarkItem;
 import org.chromium.components.browser_ui.util.GlobalDiscardableReferencePool;
 import org.chromium.components.image_fetcher.ImageFetcherConfig;
 import org.chromium.components.image_fetcher.ImageFetcherFactory;
+import org.chromium.components.url_formatter.UrlFormatter;
+import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.KeyNavigationUtil;
 import org.chromium.ui.listmenu.ListItemType;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
@@ -71,6 +80,8 @@ import org.chromium.ui.modelutil.PropertyKey;
 import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.url.GURL;
 
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -87,9 +98,27 @@ class BookmarkBarMediator
         void onClick(BookmarkItem item, int metaState, int buttonState);
     }
 
+    @IntDef({
+        BookmarkOpenAction.CURRENT_TAB,
+        BookmarkOpenAction.NEW_BACKGROUND_TAB,
+        BookmarkOpenAction.NEW_FOREGROUND_TAB,
+        BookmarkOpenAction.NEW_WINDOW,
+        BookmarkOpenAction.EXPAND_FOLDER
+    })
+    @Retention(RetentionPolicy.SOURCE)
+    private @interface BookmarkOpenAction {
+        int CURRENT_TAB = 0;
+        int NEW_BACKGROUND_TAB = 1;
+        int NEW_FOREGROUND_TAB = 2;
+        int NEW_WINDOW = 3;
+        int EXPAND_FOLDER = 4;
+    }
+
     private static final int INVALID_INDEX = -1;
     private @Nullable Bitmap mFolderIconBitmap;
     private final Activity mActivity;
+    private final ActivityWindowAndroid mWindowAndroid;
+    private final OneshotSupplier<ChromeAndroidTask> mChromeAndroidTaskSupplier;
     private final PropertyModel mAllBookmarksButtonModel;
 
     private final ModelList mItemsModel;
@@ -118,6 +147,14 @@ class BookmarkBarMediator
 
     private BookmarkBarPopupCoordinator mPopupCoordinator;
     private final BookmarkBarContextMenuMediator mContextMenuMediator;
+    private @Nullable CallbackController mCallbackController = new CallbackController();
+
+    /**
+     * Used to cancel the pending instantiation of dependencies scoped to the active profile when
+     * the active profile changes or the mediator is destroyed.
+     */
+    private @Nullable CallbackController mProfileChangeCallbackController;
+
     private @Nullable BookmarkImageFetcher mImageFetcher;
     private @Nullable BookmarkBarItemsProvider mItemsProvider;
 
@@ -125,6 +162,8 @@ class BookmarkBarMediator
      * Constructs the bookmark bar mediator.
      *
      * @param activity The activity which is hosting the bookmark bar.
+     * @param windowAndroid The window of the activity which is hosting the bookmark bar.
+     * @param chromeAndroidTaskSupplier Supplies the activity's task, which owns the controllers.
      * @param allBookmarksButtonModel The model for the 'All Bookmarks' button.
      * @param itemsModel The model for the items which are rendered within the bookmark bar.
      * @param bookmarkBarItemsLayoutManager The layout manager used to render the horizontal list of
@@ -144,6 +183,8 @@ class BookmarkBarMediator
      */
     BookmarkBarMediator(
             Activity activity,
+            ActivityWindowAndroid windowAndroid,
+            OneshotSupplier<ChromeAndroidTask> chromeAndroidTaskSupplier,
             PropertyModel allBookmarksButtonModel,
             ModelList itemsModel,
             BookmarkBarItemsLayoutManager bookmarkBarItemsLayoutManager,
@@ -159,6 +200,8 @@ class BookmarkBarMediator
             BookmarkBarPopupCoordinator popupCoordinator,
             NonNullObservableSupplier<Boolean> xrSpaceModeObservableSupplier) {
         mActivity = activity;
+        mWindowAndroid = windowAndroid;
+        mChromeAndroidTaskSupplier = chromeAndroidTaskSupplier;
         mSnackbarManagerSupplier = snackbarManagerSupplier;
         mModalDialogManagerSupplier = modalDialogManagerSupplier;
 
@@ -219,6 +262,10 @@ class BookmarkBarMediator
 
     /** Destroys the bookmark bar mediator. */
     public void destroy() {
+        if (mCallbackController != null) {
+            mCallbackController.destroy();
+            mCallbackController = null;
+        }
         mBookmarkBarView.setEmptySpaceContextMenuCallback(null);
         mPopupCoordinator.dismiss();
         mAllBookmarksButtonModel.set(BookmarkBarButtonProperties.CLICK_CALLBACK, null);
@@ -226,20 +273,7 @@ class BookmarkBarMediator
 
         mFolderIconBitmap = null;
 
-        if (mImageFetcher != null) {
-            mImageFetcher.destroy();
-            mImageFetcher = null;
-        }
-
-        if (mItemsProvider != null) {
-            mItemsProvider.destroy();
-            mItemsProvider = null;
-        }
-
-        if (mBookmarkUndoController != null) {
-            mBookmarkUndoController.destroy();
-            mBookmarkUndoController = null;
-        }
+        destroyProfileDependencies();
 
         mProfileSupplier.removeObserver(mProfileSupplierObserver);
     }
@@ -406,8 +440,8 @@ class BookmarkBarMediator
             if (anchorView == null) return;
             runIfStillRelevantAfterFinishLoadingBookmarkModel(
                     (profileAfterLoading, model) -> {
-                        // Build the entire model list for this folder. The grandchildren are
-                        // stored in SUBMENU_PROVIDER.
+                        // Build the direct children of this folder. Each child folder builds its
+                        // own children when its submenu opens (see SUBMENU_PROVIDER).
                         ModelList menuModel = buildMenuModelListForFolder(model, item.getId());
                         BookmarkBarUtils.recordClick(BookmarkBarClickType.BOOKMARK_BAR_FOLDER);
                         BookmarkBarUtils.recordClickModifier(
@@ -420,7 +454,54 @@ class BookmarkBarMediator
 
         BookmarkBarUtils.recordClick(BookmarkBarClickType.BOOKMARK_BAR_URL);
         BookmarkBarUtils.recordClickModifier(isCtrlPressed, isShiftPressed, isMiddleClick);
+        if (ChromeFeatureList.sAndroidBookmarkBarUiController.isEnabled()) {
+            getController()
+                    .onBookmarkPressed(
+                            item.getId().getId(),
+                            BookmarkBarControllerFeature.toEventFlags(metaState, buttonState));
+            return;
+        }
         openBookmarkItem(item, isCtrlPressed, isShiftPressed, isMiddleClick);
+    }
+
+    /** Returns the controller of the active profile's window. */
+    private BookmarkBarUiControllerBridge getController() {
+        final ChromeAndroidTask task = assertNonNull(mChromeAndroidTaskSupplier.get());
+        final Profile profile = assertNonNull(mProfileSupplier.get());
+        final var feature =
+                (BookmarkBarControllerFeature)
+                        task.addFeature(
+                                new ChromeAndroidTaskFeatureKey(
+                                        BookmarkBarControllerFeature.class,
+                                        profile,
+                                        mWindowAndroid),
+                                BookmarkBarControllerFeature::new);
+        return assertNonNull(feature).getControllerBridge();
+    }
+
+    /**
+     * Resolves how a bookmark item should open for the given modifier state, matching desktop's
+     * {@code ui::DispositionFromClick} except Alt (save-to-disk / split view) is ignored until
+     * Android supports those dispositions.
+     */
+    private static @BookmarkOpenAction int resolveOpenAction(
+            boolean isFolder,
+            boolean isCtrlPressed,
+            boolean isShiftPressed,
+            boolean isMiddleClick) {
+        if (isCtrlPressed || isMiddleClick) {
+            return isShiftPressed
+                    ? BookmarkOpenAction.NEW_FOREGROUND_TAB
+                    : BookmarkOpenAction.NEW_BACKGROUND_TAB;
+        }
+        if (isFolder) {
+            // For folders, Shift has no special open effect and triggers standard folder expansion.
+            return BookmarkOpenAction.EXPAND_FOLDER;
+        }
+        if (isShiftPressed) {
+            return BookmarkOpenAction.NEW_WINDOW;
+        }
+        return BookmarkOpenAction.CURRENT_TAB;
     }
 
     /**
@@ -438,25 +519,24 @@ class BookmarkBarMediator
         final Profile profile = assertNonNull(mProfileSupplier.get());
         final boolean isOffTheRecord = profile.isOffTheRecord();
 
-        if (item.isFolder()) {
-            if (isCtrlPressed || isMiddleClick) {
-                openBookmarkItemInNewTabs(item, isOffTheRecord);
+        switch (resolveOpenAction(item.isFolder(), isCtrlPressed, isShiftPressed, isMiddleClick)) {
+            case BookmarkOpenAction.NEW_FOREGROUND_TAB:
+                openBookmarkItemInNewTabs(item, isOffTheRecord, TabLaunchType.FROM_CHROME_UI);
                 return true;
-            }
-            // For folders, Shift has no special open effect and is treated as a regular click to
-            // trigger folder expansion, maintaining parity with desktop Chrome bookmarks bar
-            // behavior.
-            return false;
+            case BookmarkOpenAction.NEW_BACKGROUND_TAB:
+                openBookmarkItemInNewTabs(
+                        item, isOffTheRecord, TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND);
+                return true;
+            case BookmarkOpenAction.NEW_WINDOW:
+                mBookmarkOpener.openBookmarksInNewWindow(List.of(item.getId()), isOffTheRecord);
+                return true;
+            case BookmarkOpenAction.CURRENT_TAB:
+                mBookmarkOpener.openBookmarkInCurrentTab(item.getId(), isOffTheRecord);
+                return true;
+            case BookmarkOpenAction.EXPAND_FOLDER:
+                return false;
         }
-
-        if (isCtrlPressed || isMiddleClick) {
-            openBookmarkItemInNewTabs(item, isOffTheRecord);
-        } else if (isShiftPressed) {
-            mBookmarkOpener.openBookmarksInNewWindow(List.of(item.getId()), isOffTheRecord);
-        } else {
-            mBookmarkOpener.openBookmarkInCurrentTab(item.getId(), isOffTheRecord);
-        }
-        return true;
+        return false;
     }
 
     private void onBookmarkItemLongClick(BookmarkItem item) {
@@ -486,9 +566,9 @@ class BookmarkBarMediator
     }
 
     private void onOverflowButtonClick() {
-        // Open the manager iff the active profile and model are unchanged to prevent accidentally
-        // opening the manager for the wrong profile/model. We will only record the click event if
-        // this guard passes, so the data shows only actions that resulted in a change.
+        // Open the overflow popup iff the active profile and model are unchanged to prevent
+        // accidentally opening the popup for the wrong profile/model. We will only record the click
+        // event if this guard passes, so the data shows only actions that resulted in a change.
         runIfStillRelevantAfterFinishLoadingBookmarkModel(
                 (profile, model) -> {
                     // Get an ordered list of all the children (both folders and web pages) of the
@@ -514,7 +594,7 @@ class BookmarkBarMediator
                     if (anchorView == null) return;
 
                     // Show the popup with the filtered model. Notice that when we call
-                    // mContextMenuCoordinator.showContextMenu inside #onBookmarkItemClick, we are
+                    // mPopupCoordinator.showFolderItemsPopup inside #onBookmarkItemClick, we are
                     // calling it for one specific folder in the bookmarks bar, whereas here it is
                     // for all the hidden items in the entire bookmarks bar ("desktopFolder").
                     BookmarkBarUtils.recordClick(BookmarkBarClickType.OVERFLOW_MENU);
@@ -524,32 +604,25 @@ class BookmarkBarMediator
     }
 
     private void onProfileChange(@Nullable Profile newProfile) {
-        if (mImageFetcher != null) {
-            mImageFetcher.destroy();
-            mImageFetcher = null;
-        }
-
-        if (mItemsProvider != null) {
-            mItemsProvider.destroy();
-            mItemsProvider = null;
-        }
-
-        if (mBookmarkUndoController != null) {
-            mBookmarkUndoController.destroy();
-            mBookmarkUndoController = null;
-        }
+        // NOTE: This also cancels any pending instantiation of dependencies for a previously
+        // active profile. Otherwise, if the active profile changes more than once before the
+        // bookmark model finishes loading (e.g. A -> B -> A), multiple callbacks could pass the
+        // relevance check below and all but the last set of dependencies would be leaked.
+        destroyProfileDependencies();
 
         mItemsModel.clear();
 
         mPopupCoordinator.dismiss();
 
-        if (newProfile == null) {
+        if (newProfile == null || mCallbackController == null) {
             return;
         }
 
         // Instantiate dependencies iff the active profile and model are unchanged to prevent
         // accidentally instantiating dependencies for the wrong profile/model.
+        mProfileChangeCallbackController = new CallbackController();
         runIfStillRelevantAfterFinishLoadingBookmarkModel(
+                mProfileChangeCallbackController,
                 (profile, model) -> {
                     mImageFetcher =
                             new BookmarkImageFetcher(
@@ -572,26 +645,60 @@ class BookmarkBarMediator
                 });
     }
 
+    /**
+     * Destroys dependencies scoped to the active profile and cancels their pending instantiation,
+     * if any.
+     */
+    private void destroyProfileDependencies() {
+        if (mProfileChangeCallbackController != null) {
+            mProfileChangeCallbackController.destroy();
+            mProfileChangeCallbackController = null;
+        }
+
+        if (mImageFetcher != null) {
+            mImageFetcher.destroy();
+            mImageFetcher = null;
+        }
+
+        if (mItemsProvider != null) {
+            mItemsProvider.destroy();
+            mItemsProvider = null;
+        }
+
+        if (mBookmarkUndoController != null) {
+            mBookmarkUndoController.destroy();
+            mBookmarkUndoController = null;
+        }
+    }
+
     private void runIfStillRelevantAfterFinishLoadingBookmarkModel(
             BiConsumer<Profile, BookmarkModel> callback) {
+        if (mCallbackController == null) return;
+        runIfStillRelevantAfterFinishLoadingBookmarkModel(mCallbackController, callback);
+    }
+
+    private void runIfStillRelevantAfterFinishLoadingBookmarkModel(
+            CallbackController callbackController, BiConsumer<Profile, BookmarkModel> callback) {
         final var profile = mProfileSupplier.get();
         if (profile == null) return;
 
         final var model = BookmarkModel.getForProfile(profile);
         model.finishLoadingBookmarkModel(
-                () -> {
-                    // Ensure the active profile hasn't changed while loading the model.
-                    final var profileAfterLoading = assertNonNull(mProfileSupplier.get());
-                    if (!Objects.equals(profile, profileAfterLoading)) return;
+                callbackController.makeCancelable(
+                        () -> {
+                            // Ensure the active profile hasn't changed while loading the model.
+                            final var profileAfterLoading = assertNonNull(mProfileSupplier.get());
+                            if (!Objects.equals(profile, profileAfterLoading)) return;
 
-                    // Ensure the active model hasn't changed while loading the model.
-                    final var modelAfterLoading = BookmarkModel.getForProfile(profileAfterLoading);
-                    if (!Objects.equals(model, modelAfterLoading)) return;
+                            // Ensure the active model hasn't changed while loading the model.
+                            final var modelAfterLoading =
+                                    BookmarkModel.getForProfile(profileAfterLoading);
+                            if (!Objects.equals(model, modelAfterLoading)) return;
 
-                    // Run the callback iff the active profile and model are unchanged to avoid
-                    // running the callback for the wrong profile/model.
-                    callback.accept(profileAfterLoading, modelAfterLoading);
-                });
+                            // Run the callback iff the active profile and model are unchanged to
+                            // avoid running the callback for the wrong profile/model.
+                            callback.accept(profileAfterLoading, modelAfterLoading);
+                        }));
     }
 
     // BookmarkBarContextMenuDelegate implementation.
@@ -609,9 +716,9 @@ class BookmarkBarMediator
     @Override
     public void openInNewWindow(BookmarkId id) {
         runIfStillRelevantAfterFinishLoadingBookmarkModel(
-                (_, _) ->
+                (Profile profile, BookmarkModel _) ->
                         mBookmarkOpener.openBookmarksInNewWindow(
-                                List.of(id), /* incognito= */ false));
+                                List.of(id), profile.isOffTheRecord()));
     }
 
     @Override
@@ -635,7 +742,8 @@ class BookmarkBarMediator
     @Override
     public void openBookmarksInNewWindow(List<BookmarkId> ids) {
         runIfStillRelevantAfterFinishLoadingBookmarkModel(
-                (_, _) -> mBookmarkOpener.openBookmarksInNewWindow(ids, /* incognito= */ false));
+                (Profile profile, BookmarkModel _) ->
+                        mBookmarkOpener.openBookmarksInNewWindow(ids, profile.isOffTheRecord()));
     }
 
     @Override
@@ -666,10 +774,9 @@ class BookmarkBarMediator
     @Override
     public void openFolderInNewWindow(BookmarkId folderId) {
         runIfStillRelevantAfterFinishLoadingBookmarkModel(
-                (profile, model) -> {
-                    mBookmarkOpener.openFolderBookmarksInNewWindow(
-                            folderId, /* incognito= */ false);
-                });
+                (profile, model) ->
+                        mBookmarkOpener.openFolderBookmarksInNewWindow(
+                                folderId, profile.isOffTheRecord()));
     }
 
     @Override
@@ -815,9 +922,9 @@ class BookmarkBarMediator
         return (holder != null) ? holder.itemView : null;
     }
 
-    // Recursive method that builds the entire model list for a clicked bookmark in the bookmarks
-    // bar. The size of the returned model list will just be the number of the direct children
-    // because each folder's SUBMENU_PROVIDER contains the children list as a separate model list.
+    // Builds the menu model list for a clicked folder in the bookmarks bar. Only the direct
+    // children are built here; each child folder builds its own children the first time its
+    // submenu opens (see SUBMENU_PROVIDER in #createListItemForBookmarkFolder).
     ModelList buildMenuModelListForFolder(BookmarkModel bookmarkModel, BookmarkId folderId) {
         List<BookmarkId> childIds = bookmarkModel.getChildIds(folderId);
         return buildMenuModelListFromIds(bookmarkModel, childIds);
@@ -833,11 +940,7 @@ class BookmarkBarMediator
             BookmarkItem childBookmarkItem = bookmarkModel.getBookmarkById(childId);
             if (childBookmarkItem == null) continue;
             if (childBookmarkItem.isFolder()) {
-                modelList.add(
-                        createListItemForBookmarkFolder(
-                                childBookmarkItem,
-                                buildMenuModelListForFolder(
-                                        bookmarkModel, childBookmarkItem.getId())));
+                modelList.add(createListItemForBookmarkFolder(bookmarkModel, childBookmarkItem));
             } else {
                 modelList.add(createListItemForBookmarkLeaf(childBookmarkItem));
             }
@@ -853,10 +956,17 @@ class BookmarkBarMediator
             PropertyKey[] keys, BookmarkItem bookmarkItem) {
         final Profile profile = mProfileSupplier.get();
         final boolean isIncognito = profile != null && profile.isOffTheRecord();
+        final @StyleRes int textAppearanceId =
+                isIncognito
+                        ? R.style.TextAppearance_DensityAdaptive_TextLarge_Primary_Baseline_Light
+                        : Resources.ID_NULL;
 
         return new PropertyModel.Builder(keys)
-                .with(ListMenuItemProperties.TITLE, bookmarkItem.getTitle())
-                .with(ListMenuItemProperties.TOOLTIP, bookmarkItem.getTitle())
+                .with(ListMenuItemProperties.TITLE, getTitle(bookmarkItem))
+                .with(
+                        ListMenuItemProperties.CONTENT_DESCRIPTION,
+                        getContentDescription(bookmarkItem))
+                .with(ListMenuItemProperties.TOOLTIP, getTooltip(bookmarkItem))
                 .with(ListMenuItemProperties.IS_TEXT_ELLIPSIZED_AT_END, true)
                 .with(ListMenuItemProperties.ENABLED, true)
                 .with(
@@ -881,19 +991,15 @@ class BookmarkBarMediator
                 .with(
                         ListMenuItemProperties.GENERIC_MOTION_LISTENER,
                         (v, event) -> handlePopupItemGenericMotion(bookmarkItem, event))
-                .with(
-                        ListMenuItemProperties.TEXT_APPEARANCE_ID,
-                        isIncognito ? R.style.TextAppearance_TextLarge_Primary_Baseline_Light : 0);
+                .with(ListMenuItemProperties.TEXT_APPEARANCE_ID, textAppearanceId);
     }
 
     // Folders do not have urls.
     @SuppressLint("ClickableViewAccessibility")
     private ListItem createListItemForBookmarkFolder(
-            BookmarkItem bookmarkItem, ModelList children) {
+            BookmarkModel bookmarkModel, BookmarkItem bookmarkItem) {
 
         if (mFolderIconBitmap == null) {
-            BookmarkModel bookmarkModel =
-                    BookmarkModel.getForProfile(assertNonNull(mProfileSupplier.get()));
             Drawable folderIcon =
                     BookmarkViewUtils.getFolderIcon(
                             mActivity,
@@ -904,27 +1010,43 @@ class BookmarkBarMediator
             mFolderIconBitmap = drawableToBitmap(folderIcon);
         }
 
-        // Convert ModelList to ArrayList.
-        List<ListItem> childrenList = new ArrayList<>();
-        for (ListItem item : children) {
-            childrenList.add(item);
-        }
-        if (childrenList.isEmpty()) {
-            childrenList.add(createEmptyFolderListItem());
-        }
+        final Profile profile = mProfileSupplier.get();
+        final boolean isIncognito = profile != null && profile.isOffTheRecord();
+
+        // Build the children (and fetch their favicons) only when the submenu first opens, so
+        // opening a folder costs O(direct children) instead of O(entire subtree).
+        LazyOneshotSupplier<List<ListItem>> childrenSupplier =
+                LazyOneshotSupplier.fromSupplier(
+                        () -> {
+                            // Ignore late submenu opens after mediator teardown or a profile swap.
+                            if (mCallbackController == null
+                                    || !Objects.equals(profile, mProfileSupplier.get())) {
+                                return List.of();
+                            }
+                            List<ListItem> childrenList = new ArrayList<>();
+                            // The folder may have been deleted (e.g. by sync) or the model torn
+                            // down while the parent popup stayed open.
+                            if (bookmarkModel.isBookmarkModelLoaded()
+                                    && bookmarkModel.doesBookmarkExist(bookmarkItem.getId())) {
+                                for (ListItem item :
+                                        buildMenuModelListForFolder(
+                                                bookmarkModel, bookmarkItem.getId())) {
+                                    childrenList.add(item);
+                                }
+                            }
+                            if (childrenList.isEmpty()) {
+                                childrenList.add(createEmptyFolderListItem());
+                            }
+                            return childrenList;
+                        });
 
         View.OnClickListener clickListener = (v) -> handlePopupItemClick(bookmarkItem);
 
-        final Profile profile = mProfileSupplier.get();
-        final boolean isIncognito = profile != null && profile.isOffTheRecord();
         final PropertyModel model =
                 createBasePopupMenuItemBuilder(ListMenuSubmenuItemProperties.ALL_KEYS, bookmarkItem)
                         .with(
-                                ListMenuItemProperties.CONTENT_DESCRIPTION,
-                                mActivity.getString(
-                                        R.string.bookmark_bar_folder_content_description,
-                                        bookmarkItem.getTitle()))
-                        .with(ListMenuSubmenuItemProperties.SUBMENU_PROVIDER, () -> childrenList)
+                                ListMenuSubmenuItemProperties.SUBMENU_PROVIDER,
+                                () -> assertNonNull(childrenSupplier.get()))
                         .with(ListMenuItemProperties.START_ICON_BITMAP, mFolderIconBitmap)
                         .with(ListMenuItemProperties.CLICK_LISTENER, clickListener)
                         .with(
@@ -1071,17 +1193,18 @@ class BookmarkBarMediator
             return false;
         }
 
+        final int metaState = event.getMetaState();
+        final boolean isCtrlPressed = (metaState & KeyEvent.META_CTRL_ON) != 0;
+        final boolean isShiftPressed = (metaState & KeyEvent.META_SHIFT_ON) != 0;
+
         BookmarkBarUtils.recordClick(
                 bookmarkItem.isFolder()
                         ? BookmarkBarClickType.POP_UP_FOLDER
                         : BookmarkBarClickType.POP_UP_URL);
         BookmarkBarUtils.recordClickModifier(
-                /* isCtrlPressed= */ false, /* isShiftPressed= */ false, /* isMiddleClick= */ true);
+                isCtrlPressed, isShiftPressed, /* isMiddleClick= */ true);
         if (openBookmarkItem(
-                bookmarkItem,
-                /* isCtrlPressed= */ false,
-                /* isShiftPressed= */ false,
-                /* isMiddleClick= */ true)) {
+                bookmarkItem, isCtrlPressed, isShiftPressed, /* isMiddleClick= */ true)) {
             mPopupCoordinator.dismiss();
         }
         return true;
@@ -1089,19 +1212,16 @@ class BookmarkBarMediator
 
     // End of popup event handlers
 
-    private void openBookmarkItemInNewTabs(BookmarkItem item, boolean isOffTheRecord) {
+    private void openBookmarkItemInNewTabs(
+            BookmarkItem item, boolean isOffTheRecord, @TabLaunchType int tabLaunchType) {
         if (item.isFolder()) {
             runIfStillRelevantAfterFinishLoadingBookmarkModel(
                     (profile, model) ->
                             mBookmarkOpener.openFolderBookmarksInNewTabs(
-                                    item.getId(),
-                                    isOffTheRecord,
-                                    TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND));
+                                    item.getId(), isOffTheRecord, tabLaunchType));
         } else {
             mBookmarkOpener.openBookmarksInNewTabs(
-                    List.of(item.getId()),
-                    isOffTheRecord,
-                    TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND);
+                    List.of(item.getId()), isOffTheRecord, tabLaunchType);
         }
     }
 
@@ -1246,23 +1366,6 @@ class BookmarkBarMediator
             @ColorRes int iconTintRes,
             @StyleRes int textStyleRes,
             @DrawableRes int backgroundResId) {
-
-        View.OnKeyListener keyListener =
-                (v, keyCode, event) -> {
-                    // Check whether the Enter key is released.
-                    if (event.getAction() == KeyEvent.ACTION_UP
-                            && keyCode == KeyEvent.KEYCODE_ENTER) {
-                        // clickCallback is an object that represents
-                        // BookmarkBarMediator#onBookmarkItemClick.
-                        clickCallback.onClick(item, event.getMetaState(), /* buttonState= */ 0);
-                        // Returning true handles the event, avoids triggering a normal click
-                        // (double action).
-                        return true;
-                    }
-                    // We do not handle other keys.
-                    return false;
-                };
-
         PropertyModel.Builder modelBuilder =
                 new PropertyModel.Builder(BookmarkBarButtonProperties.ALL_KEYS)
                         .with(
@@ -1281,19 +1384,14 @@ class BookmarkBarMediator
                         .with(
                                 BookmarkBarButtonProperties.POINT_CALLBACK,
                                 point -> mLastTouchPoint.set(point.x, point.y))
-                        .with(BookmarkBarButtonProperties.KEY_LISTENER, keyListener)
                         .with(
                                 BookmarkBarButtonProperties.ICON_TINT_LIST_ID,
                                 item.isFolder() ? iconTintRes : Resources.ID_NULL)
                         .with(
                                 BookmarkBarButtonProperties.FOLDER_CONTENT_DESCRIPTION,
-                                item.isFolder()
-                                        ? mActivity.getString(
-                                                R.string.bookmark_bar_folder_content_description,
-                                                item.getTitle())
-                                        : null)
-                        .with(BookmarkBarButtonProperties.TITLE, item.getTitle())
-                        .with(BookmarkBarButtonProperties.TOOLTIP, item.getTitle())
+                                getContentDescription(item))
+                        .with(BookmarkBarButtonProperties.TITLE, getTitle(item))
+                        .with(BookmarkBarButtonProperties.TOOLTIP, getTooltip(item))
                         .with(BookmarkBarButtonProperties.BOOKMARK_ITEM, item)
                         .with(BookmarkBarButtonProperties.TEXT_APPEARANCE_ID, textStyleRes)
                         .with(BookmarkBarButtonProperties.BACKGROUND_DRAWABLE_ID, backgroundResId);
@@ -1304,6 +1402,31 @@ class BookmarkBarMediator
                     createIconSupplierFor(imageFetcher, item));
         }
         return new ListItem(BookmarkBarUtils.ViewType.ITEM, modelBuilder.build());
+    }
+
+    private static String getTitle(BookmarkItem item) {
+        return item.getTitle();
+    }
+
+    private @Nullable String getContentDescription(BookmarkItem item) {
+        if (!item.isFolder()) return null;
+        return mActivity.getString(
+                R.string.bookmark_bar_folder_content_description, item.getTitle());
+    }
+
+    private String getTooltip(BookmarkItem item) {
+        String title = item.getTitle();
+        if (item.isFolder()) {
+            return TextUtils.isEmpty(title)
+                    ? mActivity.getString(R.string.unnamed_bookmark_folder)
+                    : title;
+        }
+        String urlSpec = item.getUrl().getSpec();
+        String formattedUrl = UrlFormatter.formatUrlForDisplayOmitHTTPScheme(urlSpec);
+        if (TextUtils.isEmpty(title)) return formattedUrl;
+        if (TextUtils.isEmpty(formattedUrl)) return title;
+        if (title.equals(urlSpec) || title.equals(formattedUrl)) return formattedUrl;
+        return title + "\n" + formattedUrl;
     }
 
     private LazyOneshotSupplier<Drawable> createIconSupplierFor(
@@ -1323,10 +1446,9 @@ class BookmarkBarMediator
     }
 
     /**
-     * Called by the Coordinator when the theme changes or when the tabs are switched. This method
-     * is responsible for updating the theme for all bookmark bar components. The flow is:
-     * Mediator#onThemeChanged -> Mediator#onProfileChange ->
-     * BookmarkBarItemsProvider#onBookmarkItemAdded -> Mediator#onBookmarkItemAdded
+     * Called by the Coordinator when the theme changes or when the tabs are switched. Updates the
+     * cached theme resources, All Bookmarks and overflow buttons, and existing {@code mItemsModel}
+     * entries in place.
      *
      * @param isIncognito Whether the current theme is incognito.
      * @param brandedColorScheme The brandedColorScheme, which accounts for incognito.

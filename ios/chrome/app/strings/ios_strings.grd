@@ -350,6 +350,18 @@
       <message name="IDS_IOS_ACTOR_BACKGROUND_TASK_STOPPED" desc="Title of the system-provided Live Activity shown for an actor task running in the background, displayed when the task is paused. [iOS only]">
         Task stopped
       </message>
+      <message name="IDS_IOS_ACTOR_CLOSE_TAB_ALERT_END_TASK_BUTTON" desc="Primary button label of the alert shown when the user closes a tab on which an AI actor is performing a task. Tapping it closes the tab and ends the task. [iOS only]">
+        End this task
+      </message>
+      <message name="IDS_IOS_ACTOR_CLOSE_TAB_ALERT_KEEP_TASK_BUTTON" desc="Secondary button label of the alert shown when the user closes a tab on which an AI actor is performing a task. Tapping it dismisses the alert, keeping the tab open and the task going. [iOS only]">
+        No thanks
+      </message>
+      <message name="IDS_IOS_ACTOR_CLOSE_TAB_ALERT_MESSAGE" desc="Message of the alert shown when the user closes a tab on which an AI actor is performing a task, explaining that closing the tab ends the task. [iOS only]">
+        If you close this tab your task will end. To keep this task going while you visit other sites, open a new tab.
+      </message>
+      <message name="IDS_IOS_ACTOR_CLOSE_TAB_ALERT_TITLE" desc="Title of the alert shown when the user closes a tab on which an AI actor is performing a task, asking whether to close the tab and end the task. [iOS only]">
+        Close tab and end task?
+      </message>
       <message name="IDS_IOS_ACTOR_HEADER_INPUT_NEEDED" desc="Title of the minimized actuation header when the actor is waiting for input or confirmation from the user. The task title is displayed below it. [iOS only]">
         Input needed
       </message>
@@ -361,6 +373,9 @@
       </message>
       <message name="IDS_IOS_ACTOR_HEADER_TASK_STOPPED" desc="Title of the minimized actuation header when the user stopped the task. The task title is displayed below it. [iOS only]">
         Task stopped
+      </message>
+      <message name="IDS_IOS_ACTOR_HEADER_VIEW_BUTTON" desc="Label of the button in the minimized actuation header, shown next to 'Input needed' when the actor is waiting for input or confirmation from the user. Tapping it expands the panel to show what the actor needs. This text is a verb. [iOS only] [CHAR_LIMIT=15]">
+        View
       </message>
       <message name="IDS_IOS_ACTOR_INPUT_PLATE_PLACEHOLDER" desc="Placeholder shown in the empty text field where the user types an answer to the actor while it performs a task for them. [iOS only]">
         Answer
@@ -391,6 +406,18 @@
       </message>
       <message name="IDS_IOS_ACTOR_WORKLOG_CHIP_WAITING" desc="Worklog chip label indicating the actor is waiting. [iOS only]">
         Waiting
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_NAVIGATION_CONFIRMATION_CONTINUE_BUTTON" desc="Primary button label allowing Gemini to continue navigating to a sensitive site. [iOS only]">
+        Continue
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_NAVIGATION_CONFIRMATION_DECLINE_BUTTON" desc="Secondary button label declining Gemini navigation to a sensitive site. [iOS only]">
+        Don't use this site
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_NAVIGATION_CONFIRMATION_SUBTITLE" desc="Subtitle in the actuation worklog explaining that Gemini is about to act on a site that may have sensitive info. [iOS only]">
+        Gemini is about to act on a site that may have your sensitive info
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_NAVIGATION_CONFIRMATION_TITLE" desc="Title in the actuation worklog asking the user whether to let Gemini navigate to a specific domain. [iOS only]">
+        Let Gemini go to <ph name="SITE_DOMAIN">$1<ex>healthequity.com</ex></ph>?
       </message>
       <message name="IDS_IOS_ACTOR_WORKLOG_SUGGESTIONS_ADDRESS_TITLE" desc="Title of worklog card prompting the user to select an address. [iOS only]">
         Select address
@@ -425,8 +452,14 @@
       <message name="IDS_IOS_ACTOR_WORKLOG_TASK_CONTINUES" desc="Title of the worklog step shown when an actor task resumes after the user responded. [iOS only]">
         Task continues
       </message>
-      <message name="IDS_IOS_ACTOR_WORKLOG_TASK_ENDED" desc="Title of the worklog step shown when an actor task ends. [iOS only]">
+      <message name="IDS_IOS_ACTOR_WORKLOG_TASK_DONE" desc="Title of the worklog step shown when an actor task successfully completes. [iOS only]">
+        Task done
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_TASK_ENDED" desc="Title of the worklog step shown when an actor task ends without a known outcome, e.g. when it is stopped. [iOS only]">
         Task ended
+      </message>
+      <message name="IDS_IOS_ACTOR_WORKLOG_TASK_FAILED_TITLE" desc="Title of the worklog step shown when an actor task fails. [iOS only]">
+        Something went wrong
       </message>
       <message name="IDS_IOS_ACTOR_WORKLOG_USER_RESPONDED_TITLE" desc="Title of the worklog step shown when the user responds to the actor, either by typing a message or by tapping a button. [iOS only]">
         You responded
@@ -692,9 +725,6 @@
       <message name="IDS_IOS_APP_BAR_ALL_TABS" desc="Title of the button opening the TabGrid where all the tabs are visible. Note that if the translation is too long, the 'all' can be dropped and translate only 'Tabs'. [CHAR_LIMIT=14]" meaning="Tap this button to see all your tabs.">
           All Tabs
       </message>
-      <message name="IDS_IOS_APP_BAR_ASK" desc="Title of the button opening a gemini prompt when the text is too long to fit in one line. [CHAR_LIMIT=14]" meaning="Tap this button to ask something to Gemini">
-          Ask
-          </message>
       <message name="IDS_IOS_APP_BAR_ASK_GEMINI" desc="Title of the button opening a gemini prompt." meaning="Tap this button to ask something to Gemini">
           Ask Gemini
           </message>
@@ -710,23 +740,17 @@
       <message name="IDS_IOS_APP_BAR_ASSISTANT_IPH_TITLE" desc="Title for the in-product help letting the users know they can customize the action of the button">
         Customize your toolbar
       </message>
-      <message name="IDS_IOS_APP_BAR_CONTEXT_MENU_NEW_TAB_GROUP" desc="The text for the button opening a new tab group from the app bar's context menu in the tab groups page of the tab grid.">
-        New Tab Group...
+      <message name="IDS_IOS_APP_BAR_CLOSE_GEMINI" is_accessibility_with_no_ui="true" desc="Accessibility label for the assistant button when Gemini is open. Tapping this button closes Gemini. [iOS only]">
+        Close Gemini
       </message>
       <message name="IDS_IOS_APP_BAR_GEMINI_NOT_AVAILABLE_INCOGNITO" desc="Snackbar message informing the user that Gemini is not available in Incognito mode.">
         Gemini isn't available in Incognito mode
       </message>
-      <message name="IDS_IOS_APP_BAR_NEW" desc="Title of the button that is either creating a new tab or a new tab group. [CHAR_LIMIT=14]" meaning="Tap this button to create a new entity based on your current context">
-          New
-          </message>
       <message name="IDS_IOS_APP_BAR_SIGN_IN" desc="Title of the button opening the sign-in flow. [CHAR_LIMIT=14]" meaning="Tap this button to sign in.">
         Sign in
       </message>
       <message name="IDS_IOS_APP_BAR_SWITCH_MODES" desc="Title of the button on the snackbar allowing the user to switch modes from Incognito to regular tabs. [CHAR_LIMIT=15]">
         Switch modes
-      </message>
-      <message name="IDS_IOS_APP_BAR_TABS" desc="Title of the button opening the TabGrid where all the tabs are visible, used when the text is too long to fit in one line. [CHAR_LIMIT=14]" meaning="Tap this button to see all your tabs.">
-          Tabs
       </message>
       <message name="IDS_IOS_APP_LAUNCHER_OPEN_APP_BUTTON_LABEL" desc="Label of a button to open an application. [Length: 10em] [iOS only]">
         Open
@@ -766,9 +790,6 @@
       </message>
       <message name="IDS_IOS_ASSISTANT_SHEET_GRABBER_ACCESSIBILITY_LABEL" desc="Accessibility label for the bottom sheet grabber in Assistant. Read by Text To Speech [iOS only]." meaning="Voice Over will read this to the user followed by 'Button' when the grabber is focused.">
         Sheet grabber
-      </message>
-      <message name="IDS_IOS_AT_MEMORY_AI_DISCLOSURE" desc="The text shown at the bottom of the AtMemory bottom sheet to set user expectations regarding potential incorrect suggestions. [iOS only]">
-        Gemini is AI and can make mistakes. <ph name="BEGIN_LINK">BEGIN_LINK</ph>More about relevant data sent to Google<ph name="END_LINK">END_LINK</ph>
       </message>
       <message name="IDS_IOS_AUTH_REASON" desc="A description that appears when the user needs to authenticate to use a suggestion.">
       Chrome keeps your sensitive data secure with Face ID
@@ -813,9 +834,6 @@
       </message>
       <message name="IDS_IOS_AUTOFILL_AI_CONTEXT_MENU_PERSONAL_CONTEXT_DESCRIPTION" desc="Description text displayed at the top of the context menu for Autofill AI suggestions that are from personal context. [iOS only]" translateable="false">
         From Gemini and connected apps. Manage enhanced autofill in settings.
-      </message>
-      <message name="IDS_IOS_AUTOFILL_AI_FIND_AND_FILL_TITLE" desc="Title for the Autofill AI suggestions popup. [iOS only]">
-        Find and fill
       </message>
       <message name="IDS_IOS_AUTOFILL_AI_FOOTER_SAVE_TO_DEVICE" desc="Footer text in the save/update dialog indicating that the entity data will be saved locally on the device. [iOS only]">
       Your info is saved to your device.
@@ -930,11 +948,6 @@
       </message>
       <message name="IDS_IOS_AUTOFILL_AI_WALLET_FETCH_FAILURE_TITLE" desc="Title of the error the user sees if they attempt to autofill information but the request fails due to network connectivity issues.">
         Trouble filling your info
-      </message>
-      <message name="IDS_IOS_AUTOFILL_AT_MEMORY_SEARCH_RESULTS_AVAILABLE_ACCESSIBILITY_ANNOUNCEMENT" is_accessibility_with_no_ui="true" desc="The accessibility announcement read by VoiceOver once the AtMemory search completed and its results are presented to the user. According to the number of available results, the string goes from singular to plural. [iOS only]">
-        {count, plural,
-           =1 {{count} result available.}
-           other {{count} results available.}}
       </message>
       <message name="IDS_IOS_AUTOFILL_AUTOCOMPLETE_OPTIONS_AVAILABLE_ACCESSIBILITY_ANNOUNCEMENT" is_accessibility_with_no_ui="true" desc="The accessibility announcement to indicate the number of options available to the user above the keyboard in relation to autocomplete. This announcement is triggered when the user enters edit mode in an autocomplete-related form field and has options available in the keyboard accessory for autofill purposes. According to the number of available options, the string goes from singular to plural. [iOS only]">
         {count, plural,
@@ -1279,30 +1292,6 @@
       <message name="IDS_IOS_BEST_FEATURES_SUBTITLE" desc="Subtitle for the Chrome iOS Best Features Promo">
         Explore features that can help you do more as you browse
       </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_ANIMATION_TEXT_1" desc="Text featured on the Tab Groups animation used by Chrome iOS Best Features." meaning="The name of the demonstrated Tab Group.">
-        Trip to Tokyo
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_CAPTION" desc="Caption for the Tab Groups button on the Chrome iOS Best Features Promo">
-        Stay organized by creating tab groups
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_STEP_1" desc="The first step for using Tab Groups">
-        Go to your tab grid
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_STEP_2" desc="The second step for using Tab Groups">
-        Tap and hold any open tabs
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_STEP_3" desc="The third step for using Tab Groups">
-        Tap "Add Tab to New Group"
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_STEP_4" desc="The fourth step for using Tab Groups">
-        Create your new tab group by giving it a name and color
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_SUBTITLE" desc="Subtitle for the Tab Groups Chrome iOS Best Features Promo">
-        Create tab groups to organize your open tabs
-      </message>
-      <message name="IDS_IOS_BEST_FEATURES_TAB_GROUPS_TITLE" desc="Title for the Tab Groups Chrome iOS Best Features Promo">
-        Tab groups
-      </message>
       <message name="IDS_IOS_BEST_FEATURES_TITLE" desc="Title for the Chrome iOS Best Features Promo">
         A safer, more powerful browser for you
       </message>
@@ -1626,14 +1615,8 @@
       <message name="IDS_IOS_BWG_IPH_TEXT" desc="Text for the BWG In-Product Help bubble.">
           You can open Gemini here
       </message>
-      <message name="IDS_IOS_BWG_LIGHTWEIGHT_PROMO_CONVENIENCE_TITLE" desc="Convenience variant main title text for the Lightweight Gemini First Run Experience.">
+      <message name="IDS_IOS_BWG_LIGHTWEIGHT_PROMO_CONVENIENCE_TITLE" desc="Main title text for the Lightweight Gemini First Run Experience.">
           Ask anything, right where you are, with Gemini in Chrome
-      </message>
-      <message name="IDS_IOS_BWG_LIGHTWEIGHT_PROMO_DIVERSE_TITLE" desc="Diverse variant main title text for the Lightweight Gemini First Run Experience.">
-          Shop, plan and do more with Gemini in Chrome
-      </message>
-      <message name="IDS_IOS_BWG_LIGHTWEIGHT_PROMO_PAGE_SHARING_TITLE" desc="Page sharing variant main title text for the Lightweight Gemini First Run Experience.">
-          Ask about anything on your page with Gemini in Chrome
       </message>
       <message name="IDS_IOS_BWG_LOCATION_BACK_BUTTON_TITLE" desc="The back button text of BWG location settings page.">
         Gemini
@@ -1659,50 +1642,8 @@
       <message name="IDS_IOS_BWG_PAGE_CONTENT_SHARING_ALERT_TITLE" desc="The title of the alert asking a user to turn on Page Content sharing.">
           Turn on tab sharing
       </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_GEMINI_IN_CHROME" desc="Product branding suffix text for the Gemini Promo carousel slide titles.">
-          Gemini in Chrome
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_PLANNING_ANIMATION_ACCESSIBILITY_LABEL" desc="Accessibility label for the third Gemini Promo carousel slide animation.">
-          Prompt: Add this to my calendar, 3 of 3
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_PLANNING_TITLE" desc="Planning slide title text prefix for the Gemini Promo carousel.">
-          Plan your weekend with
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_SHOPPING_ANIMATION_ACCESSIBILITY_LABEL" desc="Accessibility label for the second Gemini Promo carousel slide animation.">
-          Prompt: Which should I buy? 2 of 3
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_SHOPPING_TITLE" desc="Shopping slide title text prefix for the Gemini Promo carousel.">
-          Shop confidently with
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_SUMMARIZE_ANIMATION_ACCESSIBILITY_LABEL" desc="Accessibility label for the first Gemini Promo carousel slide animation.">
-          Prompt: Summarize this article, 1 of 3
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_CAROUSEL_SUMMARIZE_TITLE" desc="Summarize slide title text prefix for the Gemini Promo carousel.">
-          Sum it up with
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_FIRST_BOX_BODY" desc="First box body text for the Gemini Promo page.">
-          Get relevant answers based on the content of the page you're on
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_FIRST_BOX_TITLE" desc="First box title text for the Gemini Promo page.">
-          Ask about any page
-      </message>
       <message name="IDS_IOS_BWG_PROMO_GRADIENT_TEXT" desc="Text for the BWG Promo that will have a gradient color.">
           Gemini
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_MAIN_TITLE" desc="Main title text for the Gemini Promo page.">
-          Do more with Gemini in Chrome
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_PRIMARY_BUTTON" desc="Primary button text for the Gemini Promo page.">
-          Get started
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_SECONDARY_BUTTON" desc="Secondary button text for the Gemini Promo page.">
-          Cancel
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_SECOND_BOX_BODY" desc="Second box body text for the Gemini Promo page.">
-          Get an overview and key insights for any page or topic
-      </message>
-      <message name="IDS_IOS_BWG_PROMO_SECOND_BOX_TITLE" desc="Second box title text for the Gemini Promo page.">
-          Summarize
       </message>
       <message name="IDS_IOS_BWG_SETTINGS_EXTENSIONS_TITLE" desc="The title text of extensions row in BWG settings page.">
         Connected apps
@@ -2130,6 +2071,9 @@
       <message name="IDS_IOS_CONTENT_CONTEXT_MOVETABTOGROUP" desc="The iOS context menu item for moving a tab to an existing tab group. [iOS only]">
         Move to Tab Group
       </message>
+      <message name="IDS_IOS_CONTENT_CONTEXT_NEWTABGROUP" desc="The iOS context menu item for creating a new tab group. [iOS only]">
+        New Tab Group...
+      </message>
       <message name="IDS_IOS_CONTENT_CONTEXT_NEWTABINGROUP" desc="The iOS context menu item for adding a new tab in a tab group. [iOS only]">
         New Tab in Group
       </message>
@@ -2429,9 +2373,6 @@
       </message>
       <message name="IDS_IOS_CONTENT_SUGGESTIONS_SHOW" desc="The label in the header to show/uncollapse Content Suggestions [Length: 10em]">
         Show
-      </message>
-      <message name="IDS_IOS_CONTENT_SUGGESTIONS_TRENDING_QUERIES_MODULE_TITLE" desc="The Trending Queries module title on the new tab page [Length: 10em]">
-        Trending searches
       </message>
       <message name="IDS_IOS_CONTENT_SUGGESTIONS_UNPIN_SITE" desc="The name of the 'Unpin Site' command in the Content Suggestions articles context menu">
         Unpin site
@@ -2868,8 +2809,8 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_DOCKING_PROMO_SECOND_INSTRUCTION" desc="Title of the second step instruction shown in the Docking Promo, which tells users to drag the app icon to their iOS dock.">
         Drag it to the dock at the bottom of your Home Screen
       </message>
-      <message name="IDS_IOS_DOWNLOAD_CALENDAR_FILE_WARNING_MESSAGE" desc="Warning message displayed inside an alert before downloading a calendar file.[iOS only]">
-          This website wants to download a file and add it to your calendar.
+      <message name="IDS_IOS_DOWNLOAD_CALENDAR_FILE_WARNING_MESSAGE" desc="Warning message displayed inside an alert before downloading a calendar file. WEBSITE is the website origin (e.g., example.com) requesting the download. [iOS only]">
+          <ph name="WEBSITE">$1<ex>example.com</ex></ph> wants to download a file and add it to your calendar.
       </message>
       <message name="IDS_IOS_DOWNLOAD_CALENDAR_FILE_WARNING_TITLE" desc="Title of the alert displaying a warning message before downloading a calendar file.[iOS only]">
           Calendar file available
@@ -3075,8 +3016,8 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_DOWNLOAD_STATE_PAUSED" desc="Label for the download state when a file is paused. [iOS only]">
         Download Paused
       </message>
-      <message name="IDS_IOS_DOWNLOAD_WALLET_ORDER_FILE_WARNING_MESSAGE" desc="Warning message displayed inside an alert before downloading a .order file. The file represents an order that can be tracked in Apple Wallet. 'Wallet' should be translated according to the 'Wallet' app title on iOS. [iOS only]">
-          This website wants to download a file and open it in your Wallet.
+      <message name="IDS_IOS_DOWNLOAD_WALLET_ORDER_FILE_WARNING_MESSAGE" desc="Warning message displayed inside an alert before downloading a .order file. The file represents an order that can be tracked in Apple Wallet. 'Wallet' should be translated according to the 'Wallet' app title on iOS. WEBSITE is the website origin (e.g., example.com) requesting the download. [iOS only]">
+          <ph name="WEBSITE">$1<ex>example.com</ex></ph> wants to download a file and open it in your Wallet.
       </message>
       <message name="IDS_IOS_DOWNLOAD_WALLET_ORDER_FILE_WARNING_TITLE" desc="Title of the alert displaying a warning message before downloading a .order file. The file represents an order that can be tracked in Apple Wallet. 'Wallet' should be translated according to the 'Wallet' app title on iOS. [iOS only]">
           Open in Wallet?
@@ -3522,6 +3463,9 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_FIRST_RUN_DEFAULT_BROWSER_SCREEN_SWITCHER_LENS_ROW" desc="Text of the row on the Android switcher Default Browser screen in First Run explaining Google Lens integration [iOS only]">
         Search what you see with Lens
       </message>
+      <message name="IDS_IOS_FIRST_RUN_DEFAULT_BROWSER_SCREEN_SWITCHER_SAFE_BROWSING_ROW" desc="Text of the row on the Android switcher Default Browser screen in First Run explaining that Chrome protects the user from unsafe websites. Shown instead of the Google Lens row when Lens is not available on the device [iOS only]">
+        Protect yourself from unsafe sites
+      </message>
       <message name="IDS_IOS_FIRST_RUN_DEFAULT_BROWSER_SCREEN_SWITCHER_YOUTUBE_MAPS_ROW" desc="Text of the row on the Android switcher Default Browser screen in First Run explaining YouTube and Google Maps links integration [iOS only]">
         Quickly open links in YouTube, Maps, and more
       </message>
@@ -3573,7 +3517,7 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_FIRST_RUN_SIGNIN_STAY_SIGNED_OUT" desc="Button on the sign in screen of the FRE to stay signed out on Chrome. [iOS only]">
         Stay signed out
       </message>
-      <message name="IDS_IOS_FIRST_RUN_SIGNIN_TITLE_1" desc="Variations option 2. Title of the screen suggesting to the user to sign in. [iOS only]">
+      <message name="IDS_IOS_FIRST_RUN_SIGNIN_TITLE_1" desc="Title of the screen suggesting to the user to sign in. [iOS only]">
         Pick Up Where You Left Off
       </message>
       <message name="IDS_IOS_FIRST_RUN_SYNC_SCREEN_PRIMARY_ACTION" desc="The primary action string on the sync screen presented to the user on First Run [iOS only]">
@@ -3605,6 +3549,51 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       </message>
       <message name="IDS_IOS_GEMINI_ACCORDION_EXPANDED" desc="Accessibility value spoken to signify that the focused accordion row is expanded. [iOS only].">
         Expanded
+      </message>
+      <message name="IDS_IOS_GEMINI_ACTOR_CONSENT_SECOND_BOX_BODY" desc="Body text for the second box on the Gemini Actor (Chrome auto browse) Consent page.">
+        The page content and URLs that Gemini uses during a task will be shared with Google.
+      </message>
+      <message name="IDS_IOS_GEMINI_ACTOR_CONSENT_THIRD_BOX_BODY" desc="Body text for the third box on the Gemini Actor (Chrome auto browse) Consent page.">
+        Use Gemini carefully and <ph name="BEGIN_LINK">BEGIN_LINK</ph>safely<ph name="END_LINK">END_LINK</ph>. You are responsible for Gemini's actions during a task, including mistakes and <ph name="BEGIN_LINK">BEGIN_LINK</ph>unexpected results<ph name="END_LINK">END_LINK</ph> like purchases.
+      </message>
+      <message name="IDS_IOS_GEMINI_ACTUATION_CLARIFICATION_TITLE" desc="Title of the worklog step shown above a question Gemini asks the user to continue the current task step. [iOS only]">
+        Gemini needs your help with this step
+      </message>
+      <message name="IDS_IOS_GEMINI_ACTUATION_TASK_FAILED_SUBTITLE" desc="Subtitle of the worklog step shown when a Gemini browsing task fails, telling the user that Gemini can't complete the task and that they can try again later. [iOS only]">
+        Gemini can’t complete your task at the moment. Try again later.
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_CONSIDER_SAFETY_DESCRIPTION" desc="Second point in the 'Things to consider' section of the Gemini Auto Browse settings page, reminding users to use Gemini safely and that they are responsible for Gemini's actions. [iOS only]">
+        Use Gemini carefully and <ph name="BEGIN_LINK">BEGIN_LINK</ph>safely<ph name="END_LINK">END_LINK</ph>. You are responsible for Gemini's actions during a task, including mistakes and <ph name="BEGIN_LINK">BEGIN_LINK</ph>unexpected results<ph name="END_LINK">END_LINK</ph> like purchases.
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_CONSIDER_SHARING_DESCRIPTION" desc="First point in the 'Things to consider' section of the Gemini Auto Browse settings page, explaining that page content and URLs used during a task are shared with Google. [iOS only]">
+        The page content and URLs that Gemini uses during a task will be shared with Google and may be reviewed for safety.
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_THINGS_TO_CONSIDER_HEADER" desc="Header for the 'Things to consider' section in the Gemini Auto Browse settings page. [iOS only]">
+        Things to consider
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_WHEN_ON_HEADER" desc="Header for the 'When on' section in the Gemini Auto Browse settings page. [iOS only]">
+        When on
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_WHEN_ON_STEPS_DESCRIPTION" desc="Second point in the 'When on' section of the Gemini Auto Browse settings page, explaining that Gemini shows its steps, confirms sensitive actions, and can be stopped anytime. [iOS only]">
+        Gemini shows its steps and tries to confirm before taking sensitive ones. You can stop or take over anytime.
+      </message>
+      <message name="IDS_IOS_GEMINI_AUTO_BROWSE_WHEN_ON_TASKS_DESCRIPTION" desc="First point in the 'When on' section of the Gemini Auto Browse settings page, describing examples of tasks Gemini can help with. [iOS only]">
+        Gemini can help you book appointments, create shopping carts, or do other tasks you give it.
+      </message>
+      <message name="IDS_IOS_GEMINI_CONFIRMATION_CARD_APPROVE_PLAN_BUTTON" desc="Label of the button on the card Gemini shows in the chat before it starts a browsing task on the user's behalf. Tapping it approves Gemini's plan for the task. [iOS only]">
+        Approve plan
+      </message>
+      <message name="IDS_IOS_GEMINI_CONFIRMATION_CARD_DISCLAIMER" desc="Small print on the card Gemini shows in the chat before it starts a browsing task on the user's behalf, above the button that approves Gemini's plan for the task. [iOS only]">
+        Gemini chooses which sites to use to complete the task, and may share your personal info. You are responsible for Gemini’s actions during tasks.
+      </message>
+      <message name="IDS_IOS_GEMINI_CONFIRMATION_CARD_SENSITIVE_SITES_WARNING" desc="Warning on the card Gemini shows in the chat before it starts a browsing task on the user's behalf, shown when the planned task visits sites that may hold sensitive information, such as banking or health sites. [iOS only]">
+        Includes a site that may have sensitive info
+      </message>
+      <message name="IDS_IOS_GEMINI_CONFIRMATION_CARD_START_TASK_PROMPT" desc="Text sent as the user's message to Gemini when they tap the button that approves Gemini's plan on the card Gemini shows before it starts a browsing task on the user's behalf. Not shown on the button. The translation must match the 'Start task' button of the Gemini web app exactly since the server only recognizes those translations. [iOS only]">
+        Start task
+      </message>
+      <message name="IDS_IOS_GEMINI_CONFIRMATION_CARD_TITLE" desc="Title of the card Gemini shows in the chat before it starts a browsing task on the user's behalf, above Gemini's plan for the task and the button to approve it. 'Auto browse' is the feature where Gemini browses websites on the user's behalf. [iOS only]">
+        Review auto browse plan
       </message>
       <message name="IDS_IOS_GEMINI_CONSENT_CONNECTED_SERVICES_BODY" desc="Connected services body text for the Gemini Consent page.">
         To provide tailored help, Gemini shares some of your data (like parts of your chats, location, and other relevant info) with other Google services, like Maps and Flights. These services may use that info to improve, even if you later delete your Gemini history. Learn more in the <ph name="BEGIN_LINK">BEGIN_LINK</ph>Gemini Apps Privacy Hub<ph name="END_LINK">END_LINK</ph>.
@@ -3783,29 +3772,14 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_GEMINI_PERMISSION_MICROPHONE_PROMPT_TITLE" desc="Title of the Gemini-specific microphone permission prompt.">
         Allow “Gemini” to use your microphone
       </message>
-      <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_PLANNING_FLOATY_TEXT" desc="Text inside the floaty bubble in the Planning carousel slide animation.">
-          Add this to my calendar
-      </message>
-      <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_PLANNING_TAB_TEXT" desc="Text inside the browser tab in the Planning carousel slide animation.">
-          Dan’s Birthday
-      </message>
-      <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_SHOPPING_FLOATY_TEXT" desc="Text inside the floaty bubble in the Shopping carousel slide animation.">
-          Which should I buy?
-      </message>
-      <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_SHOPPING_TAB_TEXT" desc="Text inside the browser tab in the Shopping carousel slide animation.">
-          Headphones
-      </message>
       <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_SUMMARIZE_FLOATY_TEXT" desc="Text inside the floaty bubble in the Summarize carousel slide animation.">
           Summarize this article
       </message>
       <message name="IDS_IOS_GEMINI_PROMO_CAROUSEL_SUMMARIZE_TAB_TEXT" desc="Text inside the browser tab in the Summarize carousel slide animation.">
           Market Report
       </message>
-      <message name="IDS_IOS_GEMINI_PROMO_REMIX_IMAGE_BOX_BODY" desc="'Remix an image' body text for the Gemini Promo page.">
-        Long press an image on the web to edit with Gemini
-      </message>
-      <message name="IDS_IOS_GEMINI_PROMO_REMIX_IMAGE_BOX_TITLE" desc="'Remix an image' title text for the Gemini Promo page.">
-        Remix an image
+      <message name="IDS_IOS_GEMINI_SETTINGS_AUTO_BROWSE_TITLE" desc="Title for settings within Gemini related to Auto browse. Used as a section header, settings row title, and subpage title. [iOS only]">
+        Auto browse
       </message>
       <message name="IDS_IOS_GEMINI_SETTINGS_CAMERA_FOOTER_TEXT" desc="The footer text of a camera permission row in the Gemini settings pages.">
         Take photos and share with Gemini to create and remix images.
@@ -3886,9 +3860,6 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       </message>
       <message name="IDS_IOS_GEOLOCATION_SYSTEM_PERMISSION_INFOBAR_BANNER_TITLE" desc="Title for the banner infobar shown when a website requests location permissions while system location access is denied. [iOS only]">
         Allow Geolocation?
-      </message>
-      <message name="IDS_IOS_GOOGLE_ACCOUNTS_MANAGEMENT_FROM_ACCOUNT_SETTINGS_TITLE" desc="Title of a page that shows all accounts on the user's device and lets them add, remove and otherwise manage their accounts. Avoid long strings given the limited space between surrounding buttons.">
-        Accounts on this device
       </message>
       <message name="IDS_IOS_GOOGLE_ACCOUNT_SETTINGS_BATCH_UPLOAD_BUTTON_ITEM" desc="Title shown on the batch upload button item. [iOS only]">
         Save in account…
@@ -4781,9 +4752,6 @@ To continue from your computer, switch to <ph name="OTHER_EMAIL">$2<ex>john.doe@
       <message name="IDS_IOS_LENS_PRODUCT_NAME" desc="The brand name of Google Lens that will appear in menu titles as a single string.">
         Google Lens
       </message>
-      <message name="IDS_IOS_LENS_PRODUCT_NAME_TRUNCATED" desc="The brand name of Google Lens that will appear in menu titles as a single string, truncated." meaning="Refers to the Google Lens product and should follow the translation rules for it.">
-        Lens
-      </message>
       <message name="IDS_IOS_LENS_PROMO_INSTRUCTIONS_STEP1" desc="The text for step 1 in the Lens Promo instructions view.">
         Go to your homepage or keyboard
       </message>
@@ -5176,6 +5144,15 @@ You can restart anytime.
       <message name="IDS_IOS_MAGIC_STACK_TIP_CONTEXT_MENU_TURN_ON_NOTIFICATIONS" desc="The description of the Turn On Chrome Tips button located in the Chrome Tips Magic Stack context menu.">
         Turn on notifications for <ph name="Module_Name"><ex>Chrome Tips</ex>$1</ph>
       </message>
+      <message name="IDS_IOS_MAGIC_STACK_TIP_GEMINI_DESCRIPTION_CUJS" desc="The description of the Gemini tip for the Magic Stack highlighting shopping, planning, and asking about the current page.">
+        Shop, plan, and ask about anything on your page
+      </message>
+      <message name="IDS_IOS_MAGIC_STACK_TIP_GEMINI_DESCRIPTION_MULTI_TAB" desc="The description of the Gemini tip for the Magic Stack highlighting comparing and summarizing across multiple tabs.">
+        Compare and summarize across multiple tabs
+      </message>
+      <message name="IDS_IOS_MAGIC_STACK_TIP_GEMINI_DESCRIPTION_TAB_SHARING" desc="The description of the Gemini tip for the Magic Stack highlighting asking about anything on the current page.">
+        Ask about anything on your page
+      </message>
       <message name="IDS_IOS_MAGIC_STACK_TIP_GOT_IT" desc="Button label to dismiss a full-screen tip promo triggered via the Magic Stack.">
         Got It
       </message>
@@ -5269,9 +5246,6 @@ You can restart anytime.
       <message name="IDS_IOS_MANAGE_SYNC_PERSONALIZE_GOOGLE_SERVICES_TITLE_EEA" desc="This is the title of a setting that directs users to other settings where they can control how Chrome history can be used to personalize other Google services. It appears in Chrome’s Advanced Sync settings and is before the “Control how browsing history is used with your other data across Google services” string. “Linking” refers to the ability to link Google services; this verb should align with the verb for the branded term “linked Google services” in Glossary Manager: https://localization.google.com/glossary/termset?gid=27517723&amp;tsid=517bace2. [CHAR_LIMIT=30]">
         Personalization &amp; linking
       </message>
-      <message name="IDS_IOS_MANAGE_YOUR_GOOGLE_ACCOUNT_TITLE" desc="Title for the view in the Settings to open 'Google Account' web page.">
-        Manage your Google Account
-      </message>
       <message name="IDS_IOS_MANUAL_FALLBACK_ADDRESS_CELL_INDEX" desc="Accessibility label for the address suggestions in the manual fallback view to indicate the position of the address suggestion in the list of address suggestions.">
         {count, plural,
              =1 {{position} of {count} address}
@@ -5303,6 +5277,15 @@ You can restart anytime.
       </message>
       <message name="IDS_IOS_MANUAL_FALLBACK_EXPIRATION_YEAR_CHIP_ACCESSIBILITY_LABEL" desc="Accessibility label for the expiration year chip button displayed in the payment method manual fallback screen and that's allowing the user to autofill a specific form field with their payment method's expiration year.">
         Autofill the expiration year <ph name="YEAR">$1<ex>26</ex></ph>
+      </message>
+      <message name="IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_CONFIRM_BUTTON" desc="Confirm button label (verb phrase) in a confirmation alert asking whether to fill a password saved for a related site or app into the current site. [CHAR_LIMIT=25]">
+        Use password
+      </message>
+      <message name="IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_MESSAGE" desc="Message in a confirmation alert warning the user before filling a password saved for a related site or app into the current site. PASSWORD_DOMAIN is the saved password's site or app name (e.g. example.com), and DOMAIN is the current site (e.g. example.de).">
+        <ph name="PASSWORD_DOMAIN">$1<ex>example.com</ex></ph> and <ph name="DOMAIN">$2<ex>example.de</ex></ph> seem to be related. Make sure you trust <ph name="DOMAIN">$2<ex>example.de</ex></ph> before using your password.
+      </message>
+      <message name="IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_TITLE" desc="Title of a confirmation alert asking whether to fill a password saved for a related site or app into the current site. PROVIDER is the saved password's site or app name (e.g. example.com).">
+        Use your <ph name="PROVIDER">$1<ex>example.com</ex></ph> password?
       </message>
       <message name="IDS_IOS_MANUAL_FALLBACK_MANAGE_ADDRESSES_AND_MORE" desc="The title for the button in the manual fallback UI that takes the user to the contact info settings. In this screen they see all the addresses and Autofill AI entities and can erase them. [30em]">
         Manage contact info…
@@ -5464,15 +5447,6 @@ You can restart anytime.
       <message name="IDS_IOS_NEW_IA_PROMO_IPH_BOTTOM_OMNIBOX_TITLE" desc="Title of the in-product help informing the user that they can press and hold to move the address bar to the bottom of the screen [iOS only]">
         Press and hold to move
       </message>
-      <message name="IDS_IOS_NEW_IA_PROMO_IPH_GEMINI_TEXT" desc="Main text for the second in-product help bubble suggesting Gemini built-in. [Length: unlimited] [iOS only]">
-        Get help with your tabs and tasks
-      </message>
-      <message name="IDS_IOS_NEW_IA_PROMO_IPH_TEXT" desc="Main text for the in-product help bubble suggesting a faster way to use the app. [Length: unlimited] [iOS only]">
-        Browse faster with the new toolbar
-      </message>
-      <message name="IDS_IOS_NEW_IA_PROMO_IPH_TITLE" desc="Title for the in-product help bubble suggesting a faster way to use the app. [Length: unlimited] [iOS only]">
-        Your controls, where you need them
-      </message>
       <message name="IDS_IOS_NEW_INCOGNITO_TAB" desc="Label for text saying the tab is a new Incognito tab.">
         New Incognito tab
       </message>
@@ -5607,7 +5581,7 @@ You can restart anytime.
         Not available on your device
       </message>
       <message name="IDS_IOS_NTP_QUICK_ACTIONS_ADD" desc="The title of the attach image button in the quick actions buttons in NTP. Used to attach an image to a prompt. [iOS only]">
-        Add Image
+        Add images
       </message>
       <message name="IDS_IOS_NTP_QUICK_ACTIONS_AIM" desc="The title of the AI Mode button in the quick actions buttons in NTP">
         AI Mode
@@ -5762,9 +5736,6 @@ You can restart anytime.
       <message name="IDS_IOS_OPTIONS_ACCOUNTS_ADD_ACCOUNT_BUTTON" desc="The title of the Add account button on the accounts settings screen [iOS only] [30em]">
         Add account…
       </message>
-      <message name="IDS_IOS_OPTIONS_ACCOUNTS_DESCRIPTION" desc="Text informing the user of the accounts they are signed in to Chrome with [iOS only] [150em]">
-        Signed in to Google as
-      </message>
       <message name="IDS_IOS_OPTIONS_ACCOUNTS_RESTRICTED_IDENTITIES" desc="Message shown in the settings account switcher when enterprise policy has restricted some unseen identities. [iOS only]">
         Your organization allows you to sign in only with certain accounts. Accounts that aren't allowed are hidden. <ph name="BEGIN_LINK">BEGIN_LINK</ph>Learn more<ph name="END_LINK">END_LINK</ph>
       </message>
@@ -5789,7 +5760,7 @@ You can restart anytime.
       <message name="IDS_IOS_OPTIONS_CONTINUITY_LABEL" desc="Title for group of items in the Privacy settings table, including Handoff. [Length: 10em] [iOS only]">
         Other Devices
       </message>
-      <message name="IDS_IOS_OPTIONS_DATA_USAGE_ALWAYS" desc="Title for the option to always send usage data and/or preload webpages. [Length: 20em] [iOS only]">
+      <message name="IDS_IOS_OPTIONS_DATA_USAGE_ALWAYS" desc="Title for the option to always preload webpages. [Length: 20em] [iOS only]" meaning="Setting option to always preload webpages (on Wi-Fi and cellular).">
         Always
       </message>
       <message name="IDS_IOS_OPTIONS_DATA_USAGE_NEVER" desc="Title for the option to never send usage data and/or preload webpages. [Length: 20em] [iOS only]">
@@ -7193,9 +7164,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       <message name="IDS_IOS_REMOTE_ACTOR_NO_PASSWORD_DIALOG_TITLE" desc="Title of the remote actor credential sharing bottom sheet, shown when there is no saved password for the site. [iOS only]">
         No saved passwords for <ph name="DOMAIN">$1<ex>example.com</ex></ph>
       </message>
-      <message name="IDS_IOS_REMOVE_ACCOUNT_ALERT_TITLE" desc="Title of the alert view when the remove account button is clicked.">
-        Remove account <ph name="USER_EMAIL">$1<ex>janedoe@google.com</ex></ph>?
-      </message>
       <message name="IDS_IOS_REMOVE_ACCOUNT_LABEL" desc="Button label for removing an account.">
         Remove
       </message>
@@ -7207,15 +7175,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       </message>
       <message name="IDS_IOS_RESTORE_WARNING" desc="Button or dialog title which is shown on Password Details Screen to allow the user to restore a dismissed compromised password warning. [iOS only]" meaning="Title-cased">
         Restore Warning
-      </message>
-      <message name="IDS_IOS_RETURN_TO_RECENT_TAB_TIME_DAYS" desc="Type in days for time since the recent tab was opened, shortened to d.">
-          <ph name="TIME">$1</ph> d ago
-          </message>
-      <message name="IDS_IOS_RETURN_TO_RECENT_TAB_TIME_HOURS" desc="Type in hours for time since the recent tab was opened, shortened to h.">
-          <ph name="TIME">$1</ph> h ago
-          </message>
-      <message name="IDS_IOS_RETURN_TO_RECENT_TAB_TITLE" desc="Title of the Return to Recent Tab Content Suggestons Tile.">
-        Return to recent tab
       </message>
       <message name="IDS_IOS_REUSED_PASSWORD_ISSUES_DESCRIPTION" desc="Header displayed on the password manager screen displaying credentials that share passwords with other credentials in the password manager [iOS only]" meaning="This header explains the risks of reusing passwords for multiple sites and apps. It suggests the user changing reused passwords.">
         Use a unique password for every site or app. If someone discovers a reused password, it can be used to access your other accounts. Click to open the website and change them now.
@@ -7498,6 +7457,18 @@ Handoff must also be enabled in the General section of Settings, and your device
       </message>
       <message name="IDS_IOS_SAFETY_CHECK_TITLE_UPDATE_CHROME" desc="Tag label title displayed for the Safety Check module in the Magic Stack when the Update Chrome check finds an issue. [iOS only]">
         Update your Browser
+      </message>
+      <message name="IDS_IOS_SAFETY_PROMO_KEEP_PASSWORDS_SAFE" desc="Text on the iOS Safety promo sheet explaining that Chrome keeps the user's passwords safe. [iOS only]">
+        Keep your passwords safe
+      </message>
+      <message name="IDS_IOS_SAFETY_PROMO_PROTECT_UNSAFE_SITES" desc="Text on the iOS Safety promo sheet explaining that Chrome protects the user from unsafe sites. [iOS only]">
+        Protect yourself from unsafe sites
+      </message>
+      <message name="IDS_IOS_SAFETY_PROMO_START_BROWSING_BUTTON" desc="Primary button label on the iOS Safety promo sheet that dismisses the promo to start browsing. [iOS only]">
+        Start browsing
+      </message>
+      <message name="IDS_IOS_SAFETY_PROMO_SYNC_SAFE_BROWSING" desc="Text on the iOS Safety promo sheet explaining that Safe Browsing preferences sync across devices. [iOS only]">
+        Sync safe browsing preferences across devices
       </message>
       <message name="IDS_IOS_SAFE_BROWSING_ENHANCED_OFF_INFOBAR_TITLE" desc="The title to display in an infobar when Enhanced protection is disabled by sync.">
         Enhanced protection is off
@@ -8380,9 +8351,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       <message name="IDS_IOS_SHOW_DETAILS_ACTION_TITLE" desc="Title of the action used to show the details of a selected item. [iOS only]">
         Show Details
       </message>
-      <message name="IDS_IOS_SHOW_FULL_URL_BUTTON_ACCESSIBILITY_LABEL" desc="Accessibility Label of a button which will initiate the popup message with the full URL in the web context menu. [iOS only]">
-        Show full URL
-      </message>
       <message name="IDS_IOS_SHOW_LINK_PREVIEWS" desc="Title for the view and option in Settings for showing link previews. [Length: unlimited] [iOS only]" meaning="Title for the Chrome Settings option for showing link previews. [Length: unlimited]">
         Show link previews
       </message>
@@ -8842,6 +8810,9 @@ Handoff must also be enabled in the General section of Settings, and your device
       <message name="IDS_IOS_TAB_GRID_CANCEL_BUTTON" desc="Title of the Cancel button in the tab grid search UI. [iOS only]">
         Cancel
       </message>
+      <message name="IDS_IOS_TAB_GRID_CELL_ACTUATING" is_accessibility_with_no_ui="true" desc="Accessibility value of the title of a tab grid cell when Gemini is actively controlling the tab. Read by VoiceOver">
+        <ph name="TAB_TITLE">$1<ex>Google Search</ex></ph>, Gemini is working on this tab
+      </message>
       <message name="IDS_IOS_TAB_GRID_CELL_DESELECTED" desc="Accessibility value of a tab grid cell while the tab grid is in edit mode. This string is read by VoiceOver to describe the state of a tab grid cell which is not currently selected.">
         Not selected
       </message>
@@ -9111,9 +9082,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       <message name="IDS_IOS_TAB_RESUMPTION_TAB_TITLE_PLACEHOLDER" desc="Label displayed when the last opened tab title is empty. This module presents the last open tab, on the new tab page.">
         Your last open tab
       </message>
-      <message name="IDS_IOS_TAB_RESUMPTION_TILE_HOST_LABEL" desc="Label that displays the name of the last synced device. This module presents the last open tab, on the new tab page.">
-        From "<ph name="SOURCE_DEVICE">$1<ex>iPad</ex></ph>"
-      </message>
       <message name="IDS_IOS_TAB_RESUMPTION_TITLE" desc="Title for the module that presents the last opened tab, on the new tab page." meaning="iOS only.">
         Continue with this tab
       </message>
@@ -9278,9 +9246,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       </message>
       <message name="IDS_IOS_TOOLS_MENU_CUSTOMIZATION_IPH" desc="The text on an IPH for the iOS menu telling users they can customize the menu">
         Customize your menu
-      </message>
-      <message name="IDS_IOS_TOOLS_MENU_CUSTOMIZE_HOME_PAGE" desc="The iOS menu item to open the Home Customization menu [iOS only]" meaning="[Length: unlimited]">
-        Customize home page
       </message>
       <message name="IDS_IOS_TOOLS_MENU_DOWNLOADS" desc="The iOS menu item for opening the downloads folder [iOS only]" meaning="[Length: 16em] [iOS only] This is a feature name in title case.">
         Downloads
@@ -9528,7 +9493,7 @@ Handoff must also be enabled in the General section of Settings, and your device
       <message name="IDS_IOS_UNO_UPGRADE_PROMO_SIGNIN_SUBTITLE" desc="This string is on a sign-in page, shown several weeks after the user has installed Chrome. It explains the overarching user benefit of signing in (access to bookmarks, passwords, history, settings, etc.). We want users to understand why signing in is beneficial, and click 'Continue as name' to sign in to their Google Account. The tone should be informative and lightweight.">
         Get your bookmarks, passwords, and more on all your devices.
       </message>
-      <message name="IDS_IOS_UNO_UPGRADE_PROMO_SIGNIN_TITLE_1" desc="Variations option 2. Title of the screen suggesting to the user to sign in. The user may see this screen when Chrome is opened, but only several weeks after installation.">
+      <message name="IDS_IOS_UNO_UPGRADE_PROMO_SIGNIN_TITLE_1" desc="Title of the screen suggesting to the user to sign in. The user may see this screen when Chrome is opened, but only several weeks after installation.">
         Pick Up Where You Left Off
       </message>
       <message name="IDS_IOS_UPGRADE_AVAILABLE_BUTTON" desc="Displayed on a button the user can use to upgrade the a more recent version of the application. [Length: 10em]">
@@ -9583,7 +9548,7 @@ Handoff must also be enabled in the General section of Settings, and your device
         Default - <ph name="DEFAULT_LOCALE">$1<ex>English (United States)</ex></ph>
       </message>
       <message name="IDS_IOS_VOICE_SEARCH_SETTING_AUTO_SUBMIT" desc="The label for the setting switch enabling automatic submission of voice search queries when the user stops speaking [iOS only]">
-        Auto submit
+        Auto search
       </message>
       <message name="IDS_IOS_VOICE_SEARCH_SETTING_AUTO_SUBMIT_SUBTITLE" desc="The subtitle explaining the setting switch that enables automatic submission of voice search queries when the user stops speaking [iOS only]">
         Submits your search automatically when you stop speaking
@@ -9745,9 +9710,6 @@ Handoff must also be enabled in the General section of Settings, and your device
       </message>
       <message name="IDS_IOS_WHATS_NEW_INCOGNITO_TABS_FROM_OTHER_APPS_TITLE" desc="Open in incognito tabs from other apps title displayed in What's New. [iOS only]">
         Open links from other apps in Incognito
-      </message>
-      <message name="IDS_IOS_WHATS_NEW_IPHONE_ONLY_TITLE" desc="Title of a label in the What's New instructions notifies the user that the feature is exclusively available on iPhone.">
-        Only available on iPhone
       </message>
       <message name="IDS_IOS_WHATS_NEW_IPH_TEXT" desc="An in product help message to inform the user about the feature What's New.">
         Explore new features and tips in What’s New

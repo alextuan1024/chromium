@@ -7,7 +7,9 @@
 
 #include "base/files/file_path.h"
 #include "build/branding_buildflags.h"
+#include "remoting/base/branding.h"
 #include "remoting/host/installer/win/setup/payload_files.h"
+#include "remoting/host/win/config_dir_entry_security.h"
 
 namespace remoting::installer {
 
@@ -20,11 +22,12 @@ inline constexpr wchar_t kOmahaAppId[] =
     L"{b210701e-ffc4-49e3-932b-370728c72662}";
 
 // Legacy WiX MSI UpgradeCode used to detect and migrate existing 32-bit MSI
-// installations.
+// installations. Windows Installer GUIDs require uppercase hex digits
+// (matching the compiled WiX MSI's `UpgradeCode`).
 inline constexpr wchar_t kLegacyMsiUpgradeCode[] =
-    L"{2b21f767-e157-4fa6-963c-55834c1433a6}";
+    L"{2B21F767-E157-4FA6-963C-55834C1433A6}";
 
-// Branding-dependent product strings and registry paths.
+// Branding-dependent product strings.
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
 inline constexpr wchar_t kServiceDisplayName[] =
     L"Chrome Remote Desktop Service";
@@ -32,19 +35,28 @@ inline constexpr wchar_t kServiceDescription[] =
     L"This service enables incoming Chrome Remote Desktop connections.";
 inline constexpr wchar_t kProductName[] = L"Chrome Remote Desktop Host";
 inline constexpr wchar_t kManufacturer[] = L"Google LLC";
-inline constexpr wchar_t kChromotingKeyPath[] =
-    L"Google\\Chrome Remote Desktop";
-inline constexpr wchar_t kUrlForwarderName[] =
-    L"Chrome Remote Desktop URL Forwarder";
-inline constexpr wchar_t kUrlForwarderProgId[] =
-    L"ChromeRemoteDesktopUrlForwarder";
 #else
 inline constexpr wchar_t kServiceDisplayName[] = L"Chromoting Service";
 inline constexpr wchar_t kServiceDescription[] =
     L"This service enables incoming Chromoting connections.";
 inline constexpr wchar_t kProductName[] = L"Chromoting Host";
 inline constexpr wchar_t kManufacturer[] = L"The Chromium Authors";
-inline constexpr wchar_t kChromotingKeyPath[] = L"Chromoting";
+#endif
+
+// Registry key path under `HKLM\SOFTWARE\`, shared with
+// `//remoting/host/win:config_dir_security` (switches on `OFFICIAL_BUILD` to
+// match the host runtime readers and `chromoting.wxs`) so installer
+// registration/uninstall and `SecureConfigDirectory()` never drift.
+inline constexpr const wchar_t* kChromotingKeyPath = kChromotingRegistryKeyPath;
+
+// URL forwarder identifiers, switching on `OFFICIAL_BUILD` to match
+// `remote_open_url_constants.cc` and `chromoting.wxs`.
+#if defined(OFFICIAL_BUILD)
+inline constexpr wchar_t kUrlForwarderName[] =
+    L"Chrome Remote Desktop URL Forwarder";
+inline constexpr wchar_t kUrlForwarderProgId[] =
+    L"ChromeRemoteDesktopUrlForwarder";
+#else
 inline constexpr wchar_t kUrlForwarderName[] = L"Chromoting URL Forwarder";
 inline constexpr wchar_t kUrlForwarderProgId[] = L"ChromotingUrlForwarder";
 #endif
@@ -56,7 +68,8 @@ inline constexpr wchar_t kCurtainBinaryName[] = L"remoting_curtain.exe";
 inline constexpr wchar_t kRemoteSecurityKeyBinaryName[] =
     L"remote_security_key.exe";
 inline constexpr wchar_t kRemoteOpenUrlBinaryName[] = L"remote_open_url.exe";
-inline constexpr wchar_t kHostConfigFileName[] = L"host.json";
+using remoting::kHostConfigFileName;
+using remoting::kUnprivilegedHostConfigFileName;
 
 // Windows EventLog source name.
 inline constexpr wchar_t kEventSourceName[] = L"chromoting";

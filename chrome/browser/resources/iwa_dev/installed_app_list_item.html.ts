@@ -25,7 +25,7 @@ export function getHtml(this: InstalledAppListItemElement) {
         <cr-icon class="icon-16" icon="cr:open-in-new"></cr-icon>
       </span>
       <span id="version">v${this.app.installedVersion}</span>
-      <span id="source-text">• ${this.sourceMetadata.label}</span>
+      <span id="source-text">&#x2022; ${this.sourceMetadata.label}</span>
     </div>
     <div id="id">ID: ${this.app.webBundleId}</div>
     <div id="source">
@@ -44,18 +44,21 @@ export function getHtml(this: InstalledAppListItemElement) {
   <div id="actions">
     ${this.isManifestApp_() ? html`
       <div id="split-button">
-        <cr-button id="update-btn" ?disabled="${this.isUpdating}"
+        <cr-button id="update-btn"
+            ?disabled="${this.isUpdating || this.isApplyingPendingUpdate}"
             @click="${this.onUpdateClick}">
           Update
         </cr-button>
         <cr-button id="update-options-btn" aria-label="Update options"
-            title="Update options" ?disabled="${this.isUpdating}"
+            title="Update options"
+            ?disabled="${this.isUpdating || this.isApplyingPendingUpdate}"
             @click="${this.onUpdateOptionsClick}">
           <cr-icon class="icon-16" icon="cr:settings-filled"></cr-icon>
         </cr-button>
       </div>
     ` : html`
-      <cr-button id="update-btn" ?disabled="${this.isUpdating}"
+      <cr-button id="update-btn"
+          ?disabled="${this.isUpdating || this.isApplyingPendingUpdate}"
           @click="${this.onUpdateClick}">
         Update
       </cr-button>
@@ -65,6 +68,24 @@ export function getHtml(this: InstalledAppListItemElement) {
     </cr-button>
   </div>
 </div>
+${this.app.pendingUpdateVersion ? html`
+  <div id="pending-update-notice">
+    <div class="pending-update-message">
+      <cr-icon class="icon-16" icon="cr:info" aria-hidden="true"></cr-icon>
+      <span>
+        <strong>v${this.app.pendingUpdateVersion} ready</strong> &#x2014; Close open
+        app windows to apply.
+      </span>
+    </div>
+    <cr-button id="apply-pending-update-btn"
+        ?disabled="${this.isApplyingPendingUpdate || this.isUpdating}"
+        title="${this.getApplyPendingUpdateLabel_()}"
+        aria-label="${this.getApplyPendingUpdateLabel_()}"
+        @click="${this.onApplyPendingUpdateClick_}">
+      ${this.isApplyingPendingUpdate ? 'Applying…' : 'Close windows'}
+    </cr-button>
+  </div>
+` : ''}
 ${this.app.subApps.length > 0 ? html`
   <div id="sub-apps-section">
     <button id="sub-apps-toggle" type="button"
@@ -78,24 +99,24 @@ ${this.app.subApps.length > 0 ? html`
     </button>
     ${this.subAppsExpanded_ ? html`
       <div id="sub-apps-list" role="list">
-        ${this.app.subApps.map(subApp => html`
+        ${this.app.subApps.map(item => html`
           <div class="sub-app-item" role="listitem">
             <div class="icon-circle sub-app-icon-circle"
-                title="Launch ${subApp.name}" data-app-id="${subApp.appId}"
+                title="Launch ${item.name}" data-app-id="${item.appId}"
                 @click="${this.onLaunchClick}">
               <img class="app-icon" draggable="false"
-                  src="chrome://app-icon/${subApp.appId}/32" alt="">
+                  src="chrome://app-icon/${item.appId}/32" alt="">
               <div class="launch-overlay">
                 <cr-icon icon="cr:open-in-new"></cr-icon>
               </div>
             </div>
-            <span class="app-name sub-app-name" title="Launch ${subApp.name}"
-                data-app-id="${subApp.appId}" @click="${this.onLaunchClick}">
-              ${subApp.name}
+            <span class="app-name sub-app-name" title="Launch ${item.name}"
+                data-app-id="${item.appId}" @click="${this.onLaunchClick}">
+              ${item.name}
               <cr-icon class="icon-16" icon="cr:open-in-new"></cr-icon>
             </span>
-            <cr-button class="sub-app-uninstall-btn"
-                data-app-id="${subApp.appId}" @click="${this.onUninstallClick}">
+            <cr-button class="sub-app-uninstall-btn" data-app-id="${item.appId}"
+                @click="${this.onUninstallClick}">
               Uninstall
             </cr-button>
           </div>

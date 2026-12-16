@@ -36,14 +36,21 @@
 #include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "url/gurl.h"
 
+namespace base::i18n {
+class LanguageTag;
+}  // namespace base::i18n
+
 namespace sync_pb {
 class AutofillValuableSpecifics;
 }
 
 namespace personal_context::proto {
 class Entity;
-class TypedValue;
 }  // namespace personal_context::proto
+
+namespace url {
+class Origin;
+}  // namespace url
 
 namespace autofill {
 
@@ -96,7 +103,8 @@ class AttributeInstance final {
   // instance, formatted according to the given `app_locale`.
   //
   // For more control over the return value, see GetInfo().
-  std::u16string GetCompleteInfo(std::string_view app_locale) const {
+  std::u16string GetCompleteInfo(
+      const base::i18n::LanguageTag& app_locale) const {
     return GetInfo(std::nullopt, app_locale, std::nullopt);
   }
 
@@ -125,7 +133,7 @@ class AttributeInstance final {
   // - `f.format_string()` for `format_string`.
   std::u16string GetInfo(
       std::optional<FieldType> field_type,
-      std::string_view app_locale,
+      const base::i18n::LanguageTag& app_locale,
       base::optional_ref<const AutofillFormatString> format_string) const;
 
   // Same as `GetInfo` but returns the value as stored with no formatting
@@ -140,15 +148,6 @@ class AttributeInstance final {
   // See GetInfo() for the meaning of `field_type`.
   VerificationStatus GetVerificationStatus(
       std::optional<FieldType> field_type) const;
-
-  // Returns a TypedValue representation of the attribute if available (e.g.,
-  // country code for CountryInfo or calendar date for DateInfo).
-  // If the attribute has no typed representation or is empty/unset, returns a
-  // default-constructed TypedValue whose oneof value is not set. We return a
-  // TypedValue by value (instead of std::optional<TypedValue>) so that
-  // TypedValue can be forward-declared in this header without including the
-  // protobuf header.
-  personal_context::proto::TypedValue GetTypedValue() const;
 
   // Populates the attribute with a value for a specific `type`, according to a
   // given `app_locale`.
@@ -167,7 +166,7 @@ class AttributeInstance final {
   // See AutofillField::format_string() for the grammar of format strings.
   void SetInfo(std::optional<FieldType> field_type,
                const std::u16string& value,
-               std::string_view app_locale,
+               const base::i18n::LanguageTag& app_locale,
                base::optional_ref<const AutofillFormatString> format_string,
                VerificationStatus status);
 
@@ -590,10 +589,11 @@ class EntityInstance final {
   bool IsUnmaskedEntity() const;
 
   // Returns whether the entity's domain attribute (e.g., merchant domain for
-  // orders or carrier domain for shipments) matches `url` via extended public
-  // suffix domain matching. Returns `false` if the entity type is not
-  // domain-constrained or if the domain attribute is missing or empty.
-  bool IsAffiliatedWithUrl(const GURL& url) const;
+  // orders or carrier domain for shipments) matches `origin` via extended
+  // public suffix domain matching. Returns `false` for opaque origins, if the
+  // entity type is not domain-constrained, or if the domain attribute is
+  // missing or empty.
+  bool IsAffiliatedWithOrigin(const url::Origin& origin) const;
 
   // Returns a copy of `this` with a new `id`.
   EntityInstance CopyWithNewEntityId(EntityId id) const;

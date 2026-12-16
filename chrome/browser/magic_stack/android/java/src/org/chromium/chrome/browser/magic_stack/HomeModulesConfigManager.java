@@ -12,14 +12,20 @@ import org.chromium.base.ObserverList;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.shared_preferences.SharedPreferencesManager;
 import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.profiles.PreNativeProfileKeyedMap;
+import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.profiles.ProfileKeyedMap;
 
 /**
  * Provides information regarding chrome home modules enabled states.
  *
- * <p>This class serves as a single chrome home modules setting logic gateway.
+ * <p>This class serves as a single chrome home modules setting logic gateway. There is one instance
+ * per regular profile, shared with its off-the-record profiles. When AndroidMultiprofile is
+ * disabled, all profiles share a single instance.
  */
 @NullMarked
 public class HomeModulesConfigManager {
@@ -32,23 +38,63 @@ public class HomeModulesConfigManager {
         default void allCardsConfigChanged(boolean isEnabled) {}
     }
 
+    private static PreNativeProfileKeyedMap<HomeModulesConfigManager> sProfileMap =
+            createProfileMap();
+
+    private static @Nullable HomeModulesConfigManager sInstanceForTesting;
+
+    // TODO(crbug.com/579838538): Make the preference keys profile-scoped. Until then, all
+    // profiles share the same values, but a change only notifies the listeners of the instance
+    // that made it. The pre-native instance only gets its profile in initForProfile() once native
+    // has added that profile, so until then it will need to know the profile whose keys it reads,
+    // e.g. from ProfileManager#getLastUsedProfileBaseName().
     private final SharedPreferencesManager mSharedPreferencesManager;
     private final ObserverList<HomeModulesStateListener> mHomepageStateListeners;
 
-    /** Static class that implements the initialization-on-demand holder idiom. */
-    private static class LazyHolder {
-        static HomeModulesConfigManager sInstance = new HomeModulesConfigManager();
+    // The original profile. Null for the pre-native instance until it is moved to its profile, and
+    // for the single instance when AndroidMultiprofile is disabled until the map gives it its
+    // profile, see PreNativeProfileKeyedMap.
+    private @Nullable Profile mProfile;
+
+    /**
+     * Returns the HomeModulesConfigManager of a profile.
+     *
+     * @param profile The profile, or null before native is initialized for the profile that Chrome
+     *     is expected to start with, see {@link PreNativeProfileKeyedMap}.
+     */
+    public static HomeModulesConfigManager getForProfile(@Nullable Profile profile) {
+        if (sInstanceForTesting != null) return sInstanceForTesting;
+
+        return sProfileMap.getForProfile(profile);
     }
 
-    /** Returns the singleton instance of HomeModulesConfigManager. */
-    public static HomeModulesConfigManager getInstance() {
-        return LazyHolder.sInstance;
+    private static PreNativeProfileKeyedMap<HomeModulesConfigManager> createProfileMap() {
+        return new PreNativeProfileKeyedMap<>(
+                ProfileKeyedMap.ProfileSelection.REDIRECTED_TO_ORIGINAL,
+                HomeModulesConfigManager::new,
+                HomeModulesConfigManager::initForProfile,
+                ProfileKeyedMap.noRequiredCleanupAction());
     }
 
+    /**
+     * @param profile The original profile of this instance, or null for the pre-native instance, or
+     *     for the single instance when AndroidMultiprofile is disabled, see {@link
+     *     PreNativeProfileKeyedMap}.
+     */
     @VisibleForTesting
-    HomeModulesConfigManager() {
+    HomeModulesConfigManager(@Nullable Profile profile) {
         mSharedPreferencesManager = ChromeSharedPreferences.getInstance();
         mHomepageStateListeners = new ObserverList<>();
+        if (profile != null) initForProfile(profile);
+    }
+
+    /**
+     * Does the profile-dependent setup, from the constructor, or when the map gives the pre-native
+     * instance, or the single instance when AndroidMultiprofile is disabled, its profile.
+     */
+    private void initForProfile(Profile profile) {
+        assert mProfile == null;
+        mProfile = profile;
     }
 
     /**
@@ -119,10 +165,22 @@ public class HomeModulesConfigManager {
         }
     }
 
-    /** Sets a mocked instance for testing. */
+    /** Sets a mocked instance for testing, returned for all profiles. */
     public static void setInstanceForTesting(HomeModulesConfigManager instance) {
-        var oldValue = LazyHolder.sInstance;
-        LazyHolder.sInstance = instance;
-        ResettersForTesting.register(() -> LazyHolder.sInstance = oldValue);
+        sInstanceForTesting = instance;
+        ResettersForTesting.register(() -> sInstanceForTesting = null);
+    }
+
+    /** Clears the instances of all profiles after the test, for tests that use real instances. */
+    public static void resetProfileMapAfterTestForTesting() {
+        ResettersForTesting.register(
+                () -> {
+                    sProfileMap.destroy();
+                    sProfileMap = createProfileMap();
+                });
+    }
+
+    @Nullable Profile getProfileForTesting() {
+        return mProfile;
     }
 }

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
@@ -54,8 +55,63 @@ std::unique_ptr<HttpResponse> CreateDashboardResponse() {
   return CreateHttpResponse(net::HTTP_OK, html, "text/html; charset=utf-8");
 }
 
-std::string_view EnumNameOrUnknown(std::string_view name) {
-  return name.empty() ? "UNKNOWN" : name;
+std::string_view RemoteCommandTypeToString(em::RemoteCommand::Type type) {
+  switch (type) {
+    case em::RemoteCommand::COMMAND_ECHO_TEST:
+      return "COMMAND_ECHO_TEST";
+    case em::RemoteCommand::DEVICE_REBOOT:
+      return "DEVICE_REBOOT";
+    case em::RemoteCommand::DEVICE_SCREENSHOT:
+      return "DEVICE_SCREENSHOT";
+    case em::RemoteCommand::DEVICE_SET_VOLUME:
+      return "DEVICE_SET_VOLUME";
+    case em::RemoteCommand::DEVICE_FETCH_STATUS:
+      return "DEVICE_FETCH_STATUS";
+    case em::RemoteCommand::USER_ARC_COMMAND:
+      return "USER_ARC_COMMAND";
+    case em::RemoteCommand::DEVICE_WIPE_USERS:
+      return "DEVICE_WIPE_USERS";
+    case em::RemoteCommand::DEVICE_START_CRD_SESSION:
+      return "DEVICE_START_CRD_SESSION";
+    case em::RemoteCommand::DEVICE_REMOTE_POWERWASH:
+      return "DEVICE_REMOTE_POWERWASH";
+    case em::RemoteCommand::DEVICE_REFRESH_ENTERPRISE_MACHINE_CERTIFICATE:
+      return "DEVICE_REFRESH_ENTERPRISE_MACHINE_CERTIFICATE";
+    case em::RemoteCommand::DEVICE_GET_AVAILABLE_DIAGNOSTIC_ROUTINES:
+      return "DEVICE_GET_AVAILABLE_DIAGNOSTIC_ROUTINES";
+    case em::RemoteCommand::DEVICE_RUN_DIAGNOSTIC_ROUTINE:
+      return "DEVICE_RUN_DIAGNOSTIC_ROUTINE";
+    case em::RemoteCommand::DEVICE_GET_DIAGNOSTIC_ROUTINE_UPDATE:
+      return "DEVICE_GET_DIAGNOSTIC_ROUTINE_UPDATE";
+    case em::RemoteCommand::BROWSER_CLEAR_BROWSING_DATA:
+      return "BROWSER_CLEAR_BROWSING_DATA";
+    case em::RemoteCommand::DEVICE_RESET_EUICC:
+      return "DEVICE_RESET_EUICC";
+    case em::RemoteCommand::BROWSER_ROTATE_ATTESTATION_CREDENTIAL:
+      return "BROWSER_ROTATE_ATTESTATION_CREDENTIAL";
+    case em::RemoteCommand::FETCH_CRD_AVAILABILITY_INFO:
+      return "FETCH_CRD_AVAILABILITY_INFO";
+    case em::RemoteCommand::FETCH_SUPPORT_PACKET:
+      return "FETCH_SUPPORT_PACKET";
+    case em::RemoteCommand::QUERY_GEOLOCATION:
+      return "QUERY_GEOLOCATION";
+    case em::RemoteCommand::BROWSER_EXTENSION_UPDATE_CHECK:
+      return "BROWSER_EXTENSION_UPDATE_CHECK";
+  }
+  return "UNKNOWN";
+}
+
+std::string_view RemoteCommandResultTypeToString(
+    em::RemoteCommandResult::ResultType result) {
+  switch (result) {
+    case em::RemoteCommandResult::RESULT_IGNORED:
+      return "RESULT_IGNORED";
+    case em::RemoteCommandResult::RESULT_FAILURE:
+      return "RESULT_FAILURE";
+    case em::RemoteCommandResult::RESULT_SUCCESS:
+      return "RESULT_SUCCESS";
+  }
+  return "UNKNOWN";
 }
 
 std::unique_ptr<HttpResponse> CreateJsonResponse(net::HttpStatusCode code,
@@ -94,6 +150,12 @@ std::unique_ptr<HttpResponse> CheckPostRequest(
   return nullptr;
 }
 
+void AddFilePath(const base::FilePath& file_path, base::DictValue& dict) {
+  if (!file_path.empty()) {
+    dict.Set("file_path", file_path.AsUTF8Unsafe());
+  }
+}
+
 template <typename EntryType, typename FieldExtractor>
 base::ListValue BuildReportList(const std::vector<EntryType>& reports,
                                 FieldExtractor extract_fields) {
@@ -104,6 +166,7 @@ base::ListValue BuildReportList(const std::vector<EntryType>& reports,
     dict.Set(
         "timestamp_ms",
         static_cast<double>(entry.timestamp.InMillisecondsSinceUnixEpoch()));
+    AddFilePath(entry.file_path, dict);
     extract_fields(entry, dict);
     list.Append(std::move(dict));
   }
@@ -182,14 +245,12 @@ base::DictValue BuildCommandDict(const IssuedRemoteCommand& issued) {
   const em::RemoteCommand& command = issued.command;
   base::DictValue dict;
   dict.Set("command_id", static_cast<double>(command.command_id()));
-  dict.Set("type",
-           EnumNameOrUnknown(em::RemoteCommand::Type_Name(command.type())));
+  dict.Set("type", RemoteCommandTypeToString(command.type()));
   dict.Set("payload", command.payload());
   dict.Set("status", IssuedCommandStatusToString(issued.status));
   if (issued.result) {
     dict.Set("result",
-             EnumNameOrUnknown(em::RemoteCommandResult::ResultType_Name(
-                 issued.result->result())));
+             RemoteCommandResultTypeToString(issued.result->result()));
     dict.Set("result_payload", issued.result->payload());
     dict.Set("timestamp_ms", static_cast<double>(issued.result->timestamp()));
   }
@@ -238,12 +299,29 @@ std::unique_ptr<HttpResponse> RequestHandlerForAdmin::HandleRequest(
 
   if (path == "/admin/api/reports/events") {
     base::ListValue events_list;
-    for (const auto& event : report_storage()->GetRealtimeEvents()) {
-      events_list.Append(base::DictValue().Set(
-          "event_type",
-          enterprise_connectors::GetEventName(event.event_case())));
+    for (const auto& entry : report_storage()->GetRealtimeEventEntries()) {
+      base::DictValue dict;
+      dict.Set("event_type",
+               enterprise_connectors::GetEventName(entry.event.event_case()));
+      AddFilePath(entry.file_path, dict);
+      events_list.Append(std::move(dict));
     }
     return CreateJsonListResponse("events", std::move(events_list));
+  }
+
+  static constexpr std::string_view kFilesPrefix = "/admin/api/files/";
+  if (base::StartsWith(path, kFilesPrefix)) {
+    if (request.method != net::test_server::METHOD_GET) {
+      return CreateHttpResponse(net::HTTP_METHOD_NOT_ALLOWED, "");
+    }
+    base::FilePath file_path = report_storage()->FindReportFile(
+        std::string_view(path).substr(kFilesPrefix.size()));
+    std::string contents;
+    if (file_path.empty() || !base::ReadFileToString(file_path, &contents)) {
+      return CreateHttpResponse(net::HTTP_NOT_FOUND, "File not found.");
+    }
+    return CreateHttpResponse(net::HTTP_OK, contents,
+                              "text/plain; charset=utf-8");
   }
 
   if (path == "/admin/api/clients") {
@@ -300,8 +378,13 @@ std::unique_ptr<HttpResponse> RequestHandlerForAdmin::HandleRequest(
 
   if (path == "/admin/api/policies") {
     if (request.method == net::test_server::METHOD_GET) {
-      return CreateHttpResponse(net::HTTP_OK, delegate_->GetPoliciesJson(),
-                                "application/json");
+      auto response = std::make_unique<CustomHttpResponse>();
+      response->set_code(net::HTTP_OK);
+      response->set_content_type("application/json");
+      response->set_content(delegate_->GetPoliciesJson());
+      response->AddCustomHeader(
+          "X-Policy-Path", delegate_->GetPoliciesFilePath().AsUTF8Unsafe());
+      return response;
     }
 
     if (request.method == net::test_server::METHOD_POST) {

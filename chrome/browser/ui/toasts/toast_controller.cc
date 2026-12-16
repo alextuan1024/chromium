@@ -44,6 +44,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/base/models/menu_model.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/focus/focus_manager.h"
@@ -388,13 +389,12 @@ void ToastController::CreateToast(ToastParams params,
     toast_view->AddMenu(std::move(params.menu_model));
   }
 
+  // Get rid of the border that is drawn by default when we set the toast to
+  // have a shadow.
+  toast_view->set_border_style({.draw_border_stroke = false});
   toast_view_ = toast_view.get();
   toast_widget_ =
       views::BubbleDialogDelegateView::CreateBubble(std::move(toast_view));
-  // Get rid of the border that is drawn by default when we set the toast to
-  // have a shadow.
-  toast_view_->GetBubbleFrameView()->bubble_border()->set_draw_border_stroke(
-      false);
   toast_observer_.Observe(toast_widget_);
   fullscreen_subscription_ =
       ExclusiveAccessManager::From(browser_window_interface_)

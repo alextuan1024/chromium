@@ -12,6 +12,7 @@ import static org.hamcrest.Matchers.is;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import static org.chromium.base.test.transit.ViewFinder.waitForView;
 import static org.chromium.base.test.util.CriteriaHelper.pollUiThread;
@@ -37,6 +38,8 @@ import static java.util.Arrays.asList;
 import android.text.method.PasswordTransformationMethod;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewGroup.MarginLayoutParams;
 import android.widget.TextView;
 
 import androidx.recyclerview.widget.RecyclerView;
@@ -196,6 +199,45 @@ public class TouchToFillPasswordManagerViewTest {
     public void testInitializesHomeScreen() {
         assertNotNull(mTouchToFillView.getSheetItemListView());
         assertNotNull(mTouchToFillView.getSheetItemListView().getAdapter());
+    }
+
+    @Test
+    @MediumTest
+    public void testUsesBuiltInHandlebar() {
+        assertTrue(mTouchToFillView.showHandlebar());
+
+        ViewGroup contentView = (ViewGroup) mTouchToFillView.getContentView();
+        assertEquals(1, contentView.getChildCount());
+        RecyclerView sheetItemList = mTouchToFillView.getSheetItemListView();
+        assertEquals(sheetItemList, contentView.getChildAt(0));
+        MarginLayoutParams listParams = (MarginLayoutParams) sheetItemList.getLayoutParams();
+        assertEquals(
+                getActivity()
+                        .getResources()
+                        .getDimensionPixelSize(R.dimen.ttf_drag_handlebar_margin),
+                listParams.topMargin);
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    mModel.get(SHEET_ITEMS)
+                            .addAll(
+                                    asList(
+                                            buildCredentialItem(ANA, mItemCollectionInfo),
+                                            buildConfirmationButton(ANA, true),
+                                            buildFooterItem(false)));
+                    mModel.set(VISIBLE, true);
+                });
+        BottomSheetTestSupport.waitForOpen(mBottomSheetController);
+
+        View handlebar = getActivity().findViewById(R.id.handlebar);
+        assertNotNull(handlebar);
+        assertEquals(View.VISIBLE, handlebar.getVisibility());
+        int handlebarHeight = handlebar.getMeasuredHeight();
+        assertTrue(handlebarHeight > 0);
+        View contentContainer = getActivity().findViewById(R.id.bottom_sheet_content);
+        MarginLayoutParams containerParams =
+                (MarginLayoutParams) contentContainer.getLayoutParams();
+        assertEquals(handlebarHeight, containerParams.topMargin);
     }
 
     @Test
@@ -442,6 +484,36 @@ public class TouchToFillPasswordManagerViewTest {
 
         assertThat(
                 subtitle.getText().toString(), is("You'll sign in to m.example.org (not secure)"));
+    }
+
+    @Test
+    @MediumTest
+    public void testSubtitleWithMarkupDisplayedAsText() {
+        String subtitleWithMarkup = "You'll sign in to about:blank#<br><b>login.example.org</b>";
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    PropertyModel header =
+                            new PropertyModel.Builder(HeaderProperties.ALL_KEYS)
+                                    .with(SUBTITLE, subtitleWithMarkup)
+                                    .with(
+                                            IMAGE_DRAWABLE_ID,
+                                            R.drawable.touch_to_fill_default_header_image)
+                                    .build();
+                    mModel.get(SHEET_ITEMS)
+                            .addAll(
+                                    asList(
+                                            new MVCListAdapter.ListItem(
+                                                    TouchToFillPasswordManagerProperties.ItemType
+                                                            .HEADER,
+                                                    header),
+                                            buildFooterItem(false)));
+                    mModel.set(VISIBLE, true);
+                });
+        BottomSheetTestSupport.waitForOpen(mBottomSheetController);
+        TextView subtitle =
+                mTouchToFillView.getContentView().findViewById(R.id.touch_to_fill_sheet_subtitle);
+
+        assertThat(subtitle.getText().toString(), is(subtitleWithMarkup));
     }
 
     @Test

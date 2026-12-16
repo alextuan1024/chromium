@@ -40,6 +40,7 @@
 #include "ui/message_center/public/cpp/notification.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
 #include "ui/wm/public/activation_change_observer.h"
 
 using ash::ArcNotificationItem;
@@ -231,7 +232,7 @@ TEST_F(ArcAccessibilityHelperBridgeTest, AnnouncementEvent) {
   ASSERT_EQ(event_name, helper_bridge->last_event->event_name);
   const base::ListValue& arg = helper_bridge->last_event->args()[0].GetList();
   ASSERT_EQ(1U, arg.size());
-  ASSERT_EQ(announce_text, arg[0].GetString());
+  ASSERT_EQ(announce_text, arg[0].GetStr());
 }
 
 TEST_F(ArcAccessibilityHelperBridgeTest, NotificationStateChangedEvent) {
@@ -260,7 +261,7 @@ TEST_F(ArcAccessibilityHelperBridgeTest, NotificationStateChangedEvent) {
   ASSERT_EQ(event_name, helper_bridge->last_event->event_name);
   const base::ListValue& arg = helper_bridge->last_event->args()[0].GetList();
   ASSERT_EQ(1U, arg.size());
-  ASSERT_EQ(toast_text, arg[0].GetString());
+  ASSERT_EQ(toast_text, arg[0].GetStr());
 
   // Do not announce for non-toast event.
   event->string_properties->clear();

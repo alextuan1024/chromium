@@ -15,6 +15,7 @@
 #include "ash/shelf/shelf_controller.h"
 #include "ash/shelf/shelf_test_util.h"
 #include "ash/shelf/shelf_view_test_api.h"
+#include "ash/shelf/shelf_widget.h"
 #include "ash/shell.h"
 #include "ash/test/ash_test_base.h"
 #include "ash/wm/tablet_mode/tablet_mode_controller.h"
@@ -25,7 +26,10 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "ui/compositor/layer.h"
+#include "ui/display/manager/display_manager.h"
+#include "ui/display/screen.h"
 #include "ui/gfx/scoped_animation_duration_scale_mode.h"
+#include "ui/wm/core/cursor_manager.h"
 
 namespace ash {
 
@@ -101,6 +105,14 @@ class LauncherNudgeControllerTest : public AshTestBase {
   LauncherNudgeControllerTest& operator=(const LauncherNudgeControllerTest&) =
       delete;
   ~LauncherNudgeControllerTest() override = default;
+
+  // AshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Some
+    // tests use ClearLogin(), which is not supported with LogIn().
+    init_params.use_legacy_login = true;
+  }
 
   void SetUp() override {
     AshTestBase::SetUp();

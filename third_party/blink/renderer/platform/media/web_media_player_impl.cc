@@ -590,12 +590,6 @@ WebMediaPlayerImpl::WebMediaPlayerImpl(
   media_log_->SetProperty<MediaLogProperty::kFrameTitle>(
       SanitizeUserStringProperty(document_title));
 
-  if (initial_cdm)
-    SetCdmInternal(initial_cdm);
-
-  // Report a false "EncryptedEvent" here as a baseline.
-  RecordEncryptedEvent(false);
-
   auto on_audio_source_provider_set_client_callback =
       ConvertToBaseOnceCallback(CrossThreadBindOnce(
           [](base::WeakPtr<WebMediaPlayerImpl> self,
@@ -613,6 +607,13 @@ WebMediaPlayerImpl::WebMediaPlayerImpl(
   audio_source_provider_ = base::MakeRefCounted<WebAudioSourceProviderImpl>(
       std::move(audio_renderer_sink), media_log_.get(),
       std::move(on_audio_source_provider_set_client_callback));
+
+  if (initial_cdm) {
+    SetCdmInternal(initial_cdm);
+  }
+
+  // Report a false "EncryptedEvent" here as a baseline.
+  RecordEncryptedEvent(false);
 
   if (observer_)
     observer_->SetClient(this);
@@ -1589,6 +1590,7 @@ void WebMediaPlayerImpl::Paint(cc::PaintCanvas* canvas,
   paint_params.transformation =
       pipeline_metadata_.video_decoder_config.video_transformation();
   paint_params.acquire_texture_backing = acquire_texture_backing;
+  paint_params.is_read_back_disallowed = WouldTaintOrigin();
 
   video_renderer_.Paint(video_frame, canvas, flags, paint_params,
                         raster_context_provider_.get());
@@ -1757,12 +1759,17 @@ void WebMediaPlayerImpl::GetUrlData(
     const GURL& gurl,
     media::DataSource::CacheMode cache_mode,
     media::DataSource::EncodingMode encoding_mode,
+    media::DataSource::CorsMode request_cors_mode,
     base::OnceCallback<void(scoped_refptr<UrlData>)> cb) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
+  auto cors_mode = static_cast<UrlData::CorsMode>(cors_mode_);
+  if (cors_mode == UrlData::CORS_UNSPECIFIED &&
+      request_cors_mode == media::DataSource::CorsMode::kRequireCors) {
+    cors_mode = UrlData::CORS_ANONYMOUS;
+  }
   auto url_data = url_index_->GetByUrl(
-      KURL(gurl), static_cast<UrlData::CorsMode>(cors_mode_),
-      TranslateCacheMode(is_cache_disabled_, cache_mode), security_origin_,
-      encoding_mode);
+      KURL(gurl), cors_mode, TranslateCacheMode(is_cache_disabled_, cache_mode),
+      security_origin_, encoding_mode);
   std::move(cb).Run(std::move(url_data));
 }
 
@@ -1831,6 +1838,14 @@ void WebMediaPlayerImpl::SetCdmInternal(WebContentDecryptionModule* cdm) {
   // Keep the reference to the CDM, as it shouldn't be destroyed until
   // after the pipeline is done with the `cdm_context`.
   pending_cdm_context_ref_ = std::move(cdm_context_ref);
+
+  // Apply W3C EME section 7.6 media element restrictions by tainting audio
+  // output accessible to script once a CDM is set.
+  //
+  // https://w3c.github.io/encrypted-media/#media-element-restrictions
+  if (base::FeatureList::IsEnabled(media::kEncryptedMediaWebAudioRestriction)) {
+    audio_source_provider_->TaintOrigin();
+  }
   pipeline_controller_->SetCdm(
       cdm_context,
       blink::BindOnce(&WebMediaPlayerImpl::OnCdmAttached, weak_this_));
@@ -2015,10 +2030,6 @@ void WebMediaPlayerImpl::StopForDemuxerReset() {
   // delete the thread dumper on the media thread.
   media_task_runner_->DeleteSoon(FROM_HERE,
                                  std::move(media_thread_mem_dumper_));
-}
-
-void WebMediaPlayerImpl::UpdateLoadedUrl(const GURL& url) {
-  demuxer_manager_->SetLoadedUrl(url);
 }
 
 void WebMediaPlayerImpl::DemuxerRequestsSeek(base::TimeDelta seek_time) {
@@ -2643,6 +2654,16 @@ void WebMediaPlayerImpl::OnVideoPipelineInfoChange(
     return;
 
   UpdateSecondaryProperties();
+}
+
+void WebMediaPlayerImpl::OnRendererSwitchRequired() {
+  DVLOG(1) << __func__;
+  DCHECK(main_task_runner_->BelongsToCurrentThread());
+  // A Renderer was already created, so startup did not suspend after metadata.
+  // Clear `attempting_suspended_start_` before ScheduleRestart() queues a
+  // Suspend() that may run before OnPipelineSeeked().
+  attempting_suspended_start_ = false;
+  ScheduleRestart();
 }
 
 void WebMediaPlayerImpl::OnPageHidden() {
@@ -3916,6 +3937,14 @@ void WebMediaPlayerImpl::SwitchToRemoteRenderer(
   if (client_) {
     client_->MediaRemotingStarted(
         WebString::FromUtf8(remote_device_friendly_name));
+  }
+}
+
+void WebMediaPlayerImpl::SetMediaRedirectionTargetId(
+    const base::Token& tracked_element_id) {
+  DCHECK(main_task_runner_->BelongsToCurrentThread());
+  if (client_) {
+    client_->SetMediaRedirectionTargetId(tracked_element_id);
   }
 }
 

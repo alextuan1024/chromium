@@ -55,6 +55,7 @@ import type {EventManager} from './modules/session/EventManager.js';
 import {SessionProcessor} from './modules/session/SessionProcessor.js';
 import {StorageProcessor} from './modules/storage/StorageProcessor.js';
 import {WebExtensionProcessor} from './modules/webExtension/WebExtensionProcessor.js';
+import type {WebMcpProcessor} from './modules/webmcp/WebMcpProcessor.js';
 import type {DigitalCredentialsProcessor} from './modules/digitalCredentials/DigitalCredentialsProcessor.js';
 import {OutgoingMessage} from './OutgoingMessage.js';
 
@@ -93,6 +94,7 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
   #sessionProcessor: SessionProcessor;
   #storageProcessor: StorageProcessor;
   #webExtensionProcessor: WebExtensionProcessor;
+  #webMcpProcessor: WebMcpProcessor;
   // keep-sorted end
 
   #parser: BidiCommandParameterParser;
@@ -109,6 +111,7 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
     contextConfigStorage: ContextConfigStorage,
     bluetoothProcessor: BluetoothProcessor,
     digitalCredentialsProcessor: DigitalCredentialsProcessor,
+    webMcpProcessor: WebMcpProcessor,
     userContextStorage: UserContextStorage,
     aclManager: AclManager,
     parser: BidiCommandParameterParser = new BidiNoOpParser(),
@@ -124,6 +127,7 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
 
     this.#bluetoothProcessor = bluetoothProcessor;
     this.#digitalCredentialsProcessor = digitalCredentialsProcessor;
+    this.#webMcpProcessor = webMcpProcessor;
 
     // keep-sorted start block=yes
     this.#autofillProcessor = new AutofillProcessor(browsingContextStorage);
@@ -145,7 +149,10 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
       cdpConnection,
       browserCdpClient,
     );
-    this.#emulationProcessor = new EmulationProcessor(contextConfigStorage);
+    this.#emulationProcessor = new EmulationProcessor(
+      contextConfigStorage,
+      browserCdpClient,
+    );
     this.#inputProcessor = new InputProcessor(browsingContextStorage);
     this.#networkProcessor = new NetworkProcessor(
       browsingContextStorage,
@@ -160,6 +167,7 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
       realmStorage,
       preloadScriptStorage,
       userContextStorage,
+      this.#aclManager,
       logger,
     );
     this.#sessionProcessor = new SessionProcessor(
@@ -294,6 +302,13 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
         return await this.#browserProcessor.setDownloadBehavior(
           this.#parser.parseSetDownloadBehaviorParameters(command.params),
         );
+      case 'browser.setFileDialogBehavior':
+        // Validate parameters even while command handling is unimplemented.
+        this.#parser.parseSetFileDialogBehaviorParameters(command.params);
+        // Reject execution until browser file dialog interception is implemented.
+        throw new UnsupportedOperationException(
+          `Method ${command.method} is not implemented.`,
+        );
       // keep-sorted end
 
       // Browsing Context module
@@ -383,6 +398,22 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
       case 'goog:browsingContext.getAccessibilityTree':
         return await this.#browsingContextProcessor.getAccessibilityTree(
           this.#parser.parseGetAccessibilityTreeParams(command.params),
+        );
+      // keep-sorted end
+
+      // Goog WebMCP module
+      // keep-sorted start block=yes
+      case 'goog:webmcp.cancelInvocation':
+        return await this.#webMcpProcessor.cancelInvocation(
+          this.#parser.parseCancelInvocationParams(command.params),
+        );
+      case 'goog:webmcp.getTools':
+        return await this.#webMcpProcessor.getTools(
+          this.#parser.parseGetToolsParams(command.params),
+        );
+      case 'goog:webmcp.invokeTool':
+        return await this.#webMcpProcessor.invokeTool(
+          this.#parser.parseInvokeToolParams(command.params),
         );
       // keep-sorted end
 
@@ -576,9 +607,13 @@ export class CommandProcessor extends EventEmitter<CommandProcessorEventsMap> {
 
       // Session module
       // keep-sorted start block=yes
-      case 'goog:session.setAcl':
-        return await this.#sessionProcessor.setAcl(
-          this.#parser.parseSetAclParams(command.params),
+      case 'goog:session.requestAccess':
+        return await this.#sessionProcessor.requestAccess(
+          this.#parser.parseRequestAccessParams(command.params),
+        );
+      case 'goog:session.revokeAccess':
+        return this.#sessionProcessor.revokeAccess(
+          this.#parser.parseRevokeAccessParams(command.params),
         );
       case 'session.end':
         throw new UnsupportedOperationException(

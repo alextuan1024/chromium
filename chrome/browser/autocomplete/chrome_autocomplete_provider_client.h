@@ -88,6 +88,7 @@ class ChromeAutocompleteProviderClient : public AutocompleteProviderClient {
   scoped_refptr<ShortcutsBackend> GetShortcutsBackendIfExists() override;
   std::unique_ptr<KeywordExtensionsDelegate> GetKeywordExtensionsDelegate(
       KeywordProvider* keyword_provider) override;
+  bool IsAgentExtensionEnabled(const std::string& extension_id) const override;
   std::unique_ptr<UnscopedExtensionProviderDelegate>
   GetUnscopedExtensionProviderDelegate(
       UnscopedExtensionProvider* provider) override;
@@ -134,7 +135,6 @@ class ChromeAutocompleteProviderClient : public AutocompleteProviderClient {
   void StartServiceWorker(const GURL& destination_url) override;
   const TabMatcher& GetTabMatcher() const override;
   bool IsIncognitoModeAvailable() const override;
-  bool IsSharingHubAvailable() const override;
   bool IsLensEnabled() const override;
   bool AreLensEntrypointsVisible() const override;
   bool CanOpenCoBrowsePanelWithoutLens() const override;
@@ -151,7 +151,6 @@ class ChromeAutocompleteProviderClient : public AutocompleteProviderClient {
   bool IsWebUiNtpEnabledForDesktopAndroid() const override;
 
   // OmniboxAction::Client:
-  void OpenSharingHub() override;
   void NewIncognitoWindow() override;
   void OpenIncognitoClearBrowsingDataDialog() override;
   void CloseIncognitoWindows() override;

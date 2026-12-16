@@ -5,21 +5,38 @@
 module omnibox_everywhere.mojom;
 
 import "components/omnibox/browser/searchbox.mojom";
-import "components/omnibox/composebox/composebox_query.mojom";
 import "mojo/public/mojom/base/unguessable_token.mojom";
 import "ui/base/mojom/menu_source_type.mojom";
 import "ui/gfx/geometry/mojom/geometry.mojom";
+import "url/mojom/url.mojom";
+
+// Summary of another non-omitted Chrome profile shown in the inline switcher.
+struct OtherEligibleProfileInfo {
+  // Opaque per-session token mapped to the target profile path server-side.
+  mojo_base.mojom.UnguessableToken id;
+  // Display name of the profile shown in the profile switcher menu.
+  string name;
+  // Data URL of the profile's avatar bitmap.
+  url.mojom.Url avatar_url;
+};
 
 // Initial state when transitioning into composebox mode (e.g. from context
-// menu actions).
+// menu actions). Only sent from the browser to WebUI (via Page.OpenComposebox).
 struct ComposeboxInitialState {
   // Pre-selected tool mode (e.g. Deep Search, Create Images) chosen from the
-  // context menu before opening the composebox.
-  composebox_query.mojom.ToolMode tool = kUnspecified;
+  // context menu before opening the composebox. Valid values are non-negative
+  // server-defined keys whose well-known values are in
+  // `composebox_query.mojom.ToolMode` (0 is unspecified). Unknown non-negative
+  // keys are treated as opaque keys (and fall back to default UI if absent from
+  // `InputState`); negative values are invalid (`CHECK`ed by the browser if
+  // sent back via `searchbox.mojom.PageHandler`).
+  int32 tool = 0;
 
   // Pre-selected model mode (e.g. Thinking, Pro) chosen from the context menu
-  // before opening the composebox.
-  composebox_query.mojom.ModelMode model = kUnspecified;
+  // before opening the composebox. Same non-negative key and invalid-value
+  // semantics as `tool`, with well-known values in
+  // `composebox_query.mojom.ModelMode` (0 is unspecified).
+  int32 model = 0;
 
   // Browser tab context selected from the context menu to be staged or
   // shared upon entering the composebox.
@@ -51,6 +68,9 @@ interface PageHandler {
   // Shows the native contextual '+' dropdown menu anchored at `anchor_rect`.
   ShowContextActionMenu(gfx.mojom.Rect anchor_rect);
 
+  // Opens the native file/image picker dialog.
+  OpenFileUploadDialog(bool is_image);
+
   // Shows the native overflow (three-dot) menu containing Omnibox Everywhere
   // settings, anchored below `anchor_rect` (WebUI viewport coordinates, CSS
   // DIPs). `source_type` is how the button was activated (e.g. keyboard), so
@@ -65,6 +85,18 @@ interface PageHandler {
   // Notifies the browser that the user dismissed the Most Visited tiles row in
   // Omnibox Everywhere.
   OnDismissMostVisited();
+
+  // Notifies the browser that the user clicked the Lens button to open the
+  // unbounded WebUI screenshot menu so the Lens IPH records engagement.
+  OnLensSearchClicked();
+
+  // Returns the list of other non-omitted profiles available for inline
+  // switching.
+  GetOtherEligibleProfilesForSwitch() => (array<OtherEligibleProfileInfo> profiles);
+
+  // Switches Omnibox Everywhere to the profile identified by `profile_id`
+  // (or opens the profile picker if reauth is required).
+  SwitchToProfile(mojo_base.mojom.UnguessableToken profile_id);
 };
 
 // The WebUI page for Omnibox Everywhere lifecycle events.
@@ -91,4 +123,7 @@ interface Page {
   // Notifies the WebUI that the widget was demoted (sent to the background in
   // persistent mode) or minimized.
   OnDemoted();
+
+  // Pushes an updated list of other non-omitted profiles to the WebUI.
+  UpdateOtherEligibleProfilesForSwitch(array<OtherEligibleProfileInfo> profiles);
 };

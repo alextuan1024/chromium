@@ -14,52 +14,53 @@ import android.view.KeyEvent;
 import android.view.ViewGroup;
 
 import androidx.annotation.ColorInt;
+import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.IntentUtils;
+import org.chromium.base.ServiceLoaderUtil;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.SnackbarActivity;
 import org.chromium.chrome.browser.back_press.BackPressHelper;
 import org.chromium.chrome.browser.back_press.BackPressHelper.OnKeyDownHandler;
 import org.chromium.chrome.browser.bookmarks.BookmarkManagerCoordinator;
 import org.chromium.chrome.browser.bookmarks.BookmarkManagerOpenerImpl;
-import org.chromium.chrome.browser.bookmarks.BookmarkModel;
 import org.chromium.chrome.browser.bookmarks.BookmarkOpener;
 import org.chromium.chrome.browser.bookmarks.BookmarkOpenerImpl;
 import org.chromium.chrome.browser.bookmarks.BookmarkPage;
 import org.chromium.chrome.browser.bookmarks.BookmarkUiPrefs;
 import org.chromium.chrome.browser.bookmarks.BookmarkUtils;
-import org.chromium.chrome.browser.device_lock.DeviceLockActivityLauncherImpl;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
-import org.chromium.chrome.browser.price_tracking.PriceDropNotificationManagerFactory;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
+import org.chromium.chrome.browser.price_tracking.PriceDropNotificationManager;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.signin.SigninAndHistorySyncActivityLauncherImpl;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeController;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeControllerFactory;
-import org.chromium.chrome.browser.ui.system.StatusBarColorController;
+import org.chromium.chrome.browser.ui.signin.SigninAndHistorySyncActivityLauncher;
 import org.chromium.chrome.browser.url_constants.UrlConstantResolver;
 import org.chromium.chrome.browser.url_constants.UrlConstantResolverFactory;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetControllerFactory;
+import org.chromium.components.browser_ui.device_lock.DeviceLockActivityLauncher;
 import org.chromium.components.browser_ui.modaldialog.AppModalPresenter;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
 import org.chromium.components.browser_ui.widget.scrim.ScrimManager;
 import org.chromium.components.browser_ui.widget.scrim.ScrimManager.ScrimClient;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.edge_to_edge.EdgeToEdgeSystemBarColorHelper;
+import org.chromium.ui.edge_to_edge.StatusBarColorUtils;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.ui.modaldialog.ModalDialogManager.ModalDialogType;
 import org.chromium.ui.util.ColorUtils;
 
 /**
- * The activity that displays the bookmark UI on the phone. It keeps a {@link
- * BookmarkManagerCoordinator} inside of it and creates a snackbar manager. This activity should
- * only be shown on phones; on tablet the bookmark UI is shown inside of a tab (see {@link
- * BookmarkPage}).
+ * The activity that displays the native bookmark UI on the phone, and serves as the native Reading
+ * List fallback on tablets when WebUI Bookmarks is enabled. It keeps a {@link
+ * BookmarkManagerCoordinator} inside of it and creates a snackbar manager. On tablets without WebUI
+ * Bookmarks, the native bookmark UI is shown inside of a tab (see {@link BookmarkPage}).
  */
 @NullMarked
 public class BookmarkActivity extends SnackbarActivity {
@@ -83,19 +84,19 @@ public class BookmarkActivity extends SnackbarActivity {
         setContentView(R.layout.bookmark_activity);
         mIsTabletDisplay = BookmarkUtils.isCurrentDisplayTabletWidth(this);
         mIsIncognito = profile.isOffTheRecord();
-        mPendingSwapToTab = mIsTabletDisplay && BookmarkUtils.isDesktopBookmarksLayoutEnabled();
+        mPendingSwapToTab = shouldSwapToTab(mIsTabletDisplay);
 
         @Nullable ComponentName parentComponent =
                 IntentUtils.safeGetParcelableExtra(
-                        getIntent(), IntentHandler.EXTRA_PARENT_COMPONENT);
-        // Use the original profile: `profile` may be an OTR profile that gets destroyed while this
-        // activity is still showing (e.g. last incognito tab closed), which would make the
-        // supplier return null.
+                        getIntent(), BrowserIntentUtils.EXTRA_PARENT_COMPONENT);
+        // Eagerly resolve the original profile: `profile` may be an OTR profile that gets
+        // destroyed while this activity is still showing (e.g. last incognito tab closed),
+        // zeroing its native pointer before the supplier is read.
         Profile originalProfile = profile.getOriginalProfile();
         mOriginalProfile = originalProfile;
         mBookmarkOpener =
                 new BookmarkOpenerImpl(
-                        () -> BookmarkModel.getForProfile(originalProfile),
+                        () -> originalProfile,
                         /* context= */ this,
                         /* componentName= */ parentComponent,
                         /* multiInstanceManager= */ null,
@@ -121,7 +122,17 @@ public class BookmarkActivity extends SnackbarActivity {
                                 .sBottomSheetOnDesktopWindowing
                                 .isEnabled());
 
-        mBookmarkUiPrefs = new BookmarkUiPrefs(ChromeSharedPreferences.getInstance());
+        PriceDropNotificationManager.Factory priceDropNotificationManagerFactory =
+                ServiceLoaderUtil.maybeCreate(PriceDropNotificationManager.Factory.class);
+        assert priceDropNotificationManagerFactory != null;
+        SigninAndHistorySyncActivityLauncher signinAndHistorySyncActivityLauncher =
+                ServiceLoaderUtil.maybeCreate(SigninAndHistorySyncActivityLauncher.class);
+        assert signinAndHistorySyncActivityLauncher != null;
+        DeviceLockActivityLauncher deviceLockActivityLauncher =
+                ServiceLoaderUtil.maybeCreate(DeviceLockActivityLauncher.class);
+        assert deviceLockActivityLauncher != null;
+
+        mBookmarkUiPrefs = new BookmarkUiPrefs(UserPrefs.get(originalProfile));
         mBookmarkManagerCoordinator =
                 new BookmarkManagerCoordinator(
                         getWindowAndroid(),
@@ -134,13 +145,13 @@ public class BookmarkActivity extends SnackbarActivity {
                         mBookmarkUiPrefs,
                         mBookmarkOpener,
                         new BookmarkManagerOpenerImpl(),
-                        PriceDropNotificationManagerFactory.create(originalProfile),
+                        priceDropNotificationManagerFactory.create(originalProfile),
                         /* edgeToEdgePadAdjusterGenerator= */ view ->
                                 EdgeToEdgeControllerFactory.createForViewAndObserveSupplier(
                                         view, getEdgeToEdgeSupplier()),
                         /* backPressManager= */ null,
-                        SigninAndHistorySyncActivityLauncherImpl.get(),
-                        DeviceLockActivityLauncherImpl.get());
+                        signinAndHistorySyncActivityLauncher,
+                        deviceLockActivityLauncher);
         String url = getIntent().getDataString();
         UrlConstantResolver resolver = UrlConstantResolverFactory.getForProfile(profile);
         if (TextUtils.isEmpty(url)) url = resolver.getBookmarksPageUrl();
@@ -175,8 +186,23 @@ public class BookmarkActivity extends SnackbarActivity {
         boolean isTabletDisplay = BookmarkUtils.isCurrentDisplayTabletWidth(this);
         if (isTabletDisplay == mIsTabletDisplay) return;
         mIsTabletDisplay = isTabletDisplay;
-        mPendingSwapToTab = isTabletDisplay && BookmarkUtils.isDesktopBookmarksLayoutEnabled();
+        mPendingSwapToTab = shouldSwapToTab(isTabletDisplay);
         maybeSwapToTab();
+    }
+
+    // TODO(crbug.com/573205576): Confirm tablet/desktop Reading List presentation and
+    // up-navigation behavior with UX before launch.
+    /**
+     * Returns whether {@link BookmarkActivity} should swap itself into a tab for the current
+     * display width. When WebUI Bookmarks is enabled, {@link BookmarkActivity} is only used as a
+     * native fallback for Reading List, so do not swap to a tab since {@code NativePage} disables
+     * native {@link BookmarkPage} tabs.
+     */
+    @VisibleForTesting
+    public static boolean shouldSwapToTab(boolean isTabletDisplay) {
+        return isTabletDisplay
+                && BookmarkUtils.isDesktopBookmarksLayoutEnabled()
+                && !BookmarkManagerOpenerImpl.isWebUiBookmarksEnabled();
     }
 
     @Override
@@ -198,10 +224,10 @@ public class BookmarkActivity extends SnackbarActivity {
         mPendingSwapToTab = false;
         int parentTabId =
                 IntentUtils.safeGetIntExtra(
-                        getIntent(), IntentHandler.EXTRA_PARENT_TAB_ID, Tab.INVALID_TAB_ID);
+                        getIntent(), BrowserIntentUtils.EXTRA_PARENT_TAB_ID, Tab.INVALID_TAB_ID);
         @Nullable ComponentName parentComponent =
                 IntentUtils.safeGetParcelableExtra(
-                        getIntent(), IntentHandler.EXTRA_PARENT_COMPONENT);
+                        getIntent(), BrowserIntentUtils.EXTRA_PARENT_COMPONENT);
         Profile profile =
                 mIsIncognito && mOriginalProfile.hasPrimaryOtrProfile()
                         ? assumeNonNull(
@@ -260,8 +286,7 @@ public class BookmarkActivity extends SnackbarActivity {
                 (getEdgeToEdgeManager() != null)
                         ? getEdgeToEdgeManager().getEdgeToEdgeSystemBarColorHelper()
                         : null;
-        StatusBarColorController.setStatusBarColor(
-                edgeToEdgeSystemBarColorHelper, this, finalColor);
+        StatusBarColorUtils.setStatusBarColor(edgeToEdgeSystemBarColorHelper, this, finalColor);
     }
 
     private int getEdgeToEdgeInset() {

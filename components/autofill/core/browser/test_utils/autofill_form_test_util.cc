@@ -4,9 +4,11 @@
 
 #include "components/autofill/core/browser/test_utils/autofill_form_test_util.h"
 
+#include <algorithm>
 #include <string_view>
 
 #include "base/containers/to_vector.h"
+#include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/country_type.h"
 #include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/form_parsing/determine_regex_types.h"
@@ -353,6 +355,7 @@ FormFieldData CreateFieldByRole::operator()(FieldType role) const {
     case FieldType::ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY:
     case FieldType::ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK:
     case FieldType::ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK:
+    case FieldType::ADDRESS_HOME_DEPENDENT_SUB_LOCALITY:
     case FieldType::SINGLE_USERNAME_FORGOT_PASSWORD:
     case FieldType::ADDRESS_HOME_APT_TYPE:
     case FieldType::ORDER_ID:
@@ -501,6 +504,7 @@ FormFieldData CreateFieldByRole::operator()(FieldType role) const {
     case FieldType::ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY:
     case FieldType::ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK:
     case FieldType::ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK:
+    case FieldType::ADDRESS_HOME_DEPENDENT_SUB_LOCALITY:
     case FieldType::SINGLE_USERNAME_FORGOT_PASSWORD:
     case FieldType::ADDRESS_HOME_APT_TYPE:
     case FieldType::ORDER_ID:
@@ -562,9 +566,9 @@ void FormStructureTest::CheckFormStructureTestData(
     auto form_structure = std::make_unique<FormStructure>(form);
 
     if (test_case.form_flags.determine_heuristic_type) {
-      const RegexPredictions regex_predictions = DetermineRegexTypes(
-          GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-          nullptr, /*ignore_small_forms=*/true);
+      const RegexPredictions regex_predictions =
+          DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                              form_structure->ToFormData(), nullptr);
       regex_predictions.ApplyTo(form_structure->fields());
       form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                    LanguageCode(""), nullptr);
@@ -574,17 +578,14 @@ void FormStructureTest::CheckFormStructureTestData(
       EXPECT_TRUE(IsAutofillable(*form_structure));
     }
     if (test_case.form_flags.should_be_parsed) {
-      EXPECT_FALSE(
-          GetFormParsingPermissions(form, /*ignore_small_forms=*/true).empty());
+      EXPECT_FALSE(GetFormParsingPermissions(form).empty());
     }
     if (test_case.form_flags.should_be_queried) {
-      EXPECT_TRUE(GetFormParsingPermissions(*form_structure,
-                                            /*ignore_small_forms=*/true)
+      EXPECT_TRUE(GetFormParsingPermissions(*form_structure)
                       .contains(FormParsingPermission::kServerQuery));
     }
     if (test_case.form_flags.should_be_uploaded) {
-      EXPECT_TRUE(GetFormParsingPermissions(*form_structure,
-                                            /*ignore_small_forms=*/true)
+      EXPECT_TRUE(GetFormParsingPermissions(*form_structure)
                       .contains(FormParsingPermission::kServerUpload));
     }
     if (test_case.form_flags.has_author_specified_types) {
@@ -605,11 +606,10 @@ void FormStructureTest::CheckFormStructureTestData(
                 static_cast<int>(form_structure->field_count()));
     }
     if (test_case.form_flags.autofill_count) {
-      ASSERT_EQ(*test_case.form_flags.autofill_count,
-                static_cast<int>(std::ranges::count_if(
-                    form_structure->fields(), [](const auto& field) {
-                      return field->IsFieldFillable();
-                    })));
+      ASSERT_EQ(
+          *test_case.form_flags.autofill_count,
+          static_cast<int>(std::ranges::count_if(
+              form_structure->fields(), &AutofillField::IsFieldFillable)));
     }
     if (test_case.form_flags.section_count) {
       std::set<Section> section_names;

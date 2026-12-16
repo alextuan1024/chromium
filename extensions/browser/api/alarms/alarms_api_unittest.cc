@@ -12,8 +12,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
@@ -23,7 +25,6 @@
 #include "base/scoped_observation.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/run_until.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_clock.h"
 #include "base/test/test_future.h"
 #include "base/test/values_test_util.h"
@@ -37,7 +38,6 @@
 #include "extensions/browser/state_store.h"
 #include "extensions/common/api/alarms.h"
 #include "extensions/common/extension_builder.h"
-#include "extensions/common/extension_features.h"
 #include "extensions/common/extension_id.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -60,11 +60,66 @@ class AlarmsObjectTest : public testing::Test {
     if (period_in_minutes) {
       value.Set("periodInMinutes", *period_in_minutes);
     }
-    std::optional<JsAlarm> alarm = api::alarms::Alarm::FromValue(value);
+    std::optional<JsAlarm> alarm = JsAlarm::FromValue(value);
     CHECK(alarm);
     return std::move(*alarm);
   }
 };
+
+// Test for api::alarms::Alarm::FromValue to ensure old alarms on disk
+// are parsed correctly. Prior to CL 8824771, alarms contained "granularity"
+// key. This test ensures old alarms continue to be parsed correctly.
+using AlarmJSON = testing::Test;
+TEST_F(AlarmJSON, AlarmFromValue) {
+  {
+    base::DictValue value = base::DictValue()
+                                .Set("name", "")
+                                .Set("scheduledTime", 1000000.)
+                                .Set("persistAcrossSessions", true);
+    std::optional<JsAlarm> alarm = api::alarms::Alarm::FromValue(value);
+    ASSERT_TRUE(alarm);
+    EXPECT_EQ(alarm->ToValue(), value);
+    EXPECT_EQ("", alarm->name);
+    EXPECT_EQ(1000000, alarm->scheduled_time);
+    EXPECT_FALSE(alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+
+  // Tests old format one-time alarm with "granularity" key.
+  {
+    base::DictValue value = base::DictValue()
+                                .Set("name", "has granularity")
+                                .Set("scheduledTime", 1000000)
+                                .Set("persistAcrossSessions", true)
+                                .Set("granularity", "1000");
+    std::optional<JsAlarm> alarm = api::alarms::Alarm::FromValue(value);
+    ASSERT_TRUE(alarm);
+    // Exported alarm should not contain "granularity".
+    EXPECT_FALSE(alarm->ToValue().contains("granularity"));
+    EXPECT_EQ("has granularity", alarm->name);
+    EXPECT_EQ(1000000, alarm->scheduled_time);
+    EXPECT_FALSE(alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+
+  // Tests old format repeating alarm with "granularity" key.
+  {
+    base::DictValue value = base::DictValue()
+                                .Set("name", "has granularity")
+                                .Set("scheduledTime", 1000000.)
+                                .Set("periodInMinutes", 10)
+                                .Set("persistAcrossSessions", true)
+                                .Set("granularity", "1000");
+    std::optional<JsAlarm> alarm = api::alarms::Alarm::FromValue(value);
+    ASSERT_TRUE(alarm);
+    // Exported alarm should not contain "granularity".
+    EXPECT_FALSE(alarm->ToValue().contains("granularity"));
+    EXPECT_EQ("has granularity", alarm->name);
+    EXPECT_EQ(1000000, alarm->scheduled_time);
+    EXPECT_EQ(10., alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+}
 
 TEST_F(AlarmsObjectTest, OperatorEqualsEquals) {
   // Everything is the same.
@@ -229,18 +284,18 @@ class ExtensionAlarmsTest : public ApiUnitTest {
 };
 
 void ExtensionAlarmsTestGetAllAlarmsCallback(
-    const AlarmManager::AlarmList* alarms) {
+    std::vector<api::alarms::Alarm> alarms) {
   // Ensure the alarm is gone.
-  ASSERT_FALSE(alarms);
+  ASSERT_TRUE(alarms.empty());
 }
 
 void ExtensionAlarmsTestGetAlarmCallback(ExtensionAlarmsTest* test,
-                                         Alarm* alarm) {
+                                         std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10000, alarm->js_alarm->scheduled_time);
-  EXPECT_FALSE(alarm->js_alarm->period_in_minutes);
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("", alarm->name);
+  EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+  EXPECT_FALSE(alarm->period_in_minutes);
+  EXPECT_TRUE(alarm->persist_across_sessions);
 
   // Now wait for the alarm to fire. Our test delegate will quit the
   // MessageLoop when that happens.
@@ -270,15 +325,15 @@ TEST_F(ExtensionAlarmsTest, CreateNameInObject) {
   // Create 1 non-repeating alarm passing name in object.
   CreateAlarm("[null, {\"name\": \"Alarm Name\", \"delayInMinutes\": 0}]");
 
-  base::test::TestFuture<Alarm*> alarm_future;
+  base::test::TestFuture<std::optional<JsAlarm>> alarm_future;
   alarm_manager_->GetAlarm(extension()->id(), "Alarm Name",
                            alarm_future.GetCallback());
-  Alarm* alarm = alarm_future.Get();
+  const std::optional<JsAlarm>& alarm = alarm_future.Get();
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("Alarm Name", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10000, alarm->js_alarm->scheduled_time);
-  EXPECT_FALSE(alarm->js_alarm->period_in_minutes);
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("Alarm Name", alarm->name);
+  EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+  EXPECT_FALSE(alarm->period_in_minutes);
+  EXPECT_TRUE(alarm->persist_across_sessions);
 
   // Now wait for the alarm to fire. Our test delegate will quit the
   // `MessageLoop` when that happens.
@@ -288,11 +343,11 @@ TEST_F(ExtensionAlarmsTest, CreateNameInObject) {
   EXPECT_EQ("Alarm Name", alarm_delegate_->alarms_seen[0]);
 
   // Ensure the alarm is gone.
-  base::test::TestFuture<const AlarmList*> alarm_list_future;
+  base::test::TestFuture<std::vector<api::alarms::Alarm>> alarm_list_future;
   alarm_manager_->GetAllAlarms(extension()->id(),
                                alarm_list_future.GetCallback());
-  const AlarmList* alarm_list = alarm_list_future.Get();
-  ASSERT_FALSE(alarm_list);
+  const std::vector<api::alarms::Alarm>& alarms = alarm_list_future.Get();
+  ASSERT_TRUE(alarms.empty());
 }
 
 // Passing alarm name twice is not valid.
@@ -304,12 +359,12 @@ TEST_F(ExtensionAlarmsTest, CreateNameInvalid) {
 
 void ExtensionAlarmsTestCreateRepeatingGetAlarmCallback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10060, alarm->js_alarm->scheduled_time);
-  EXPECT_THAT(alarm->js_alarm->period_in_minutes, testing::Eq(0.001));
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("", alarm->name);
+  EXPECT_DOUBLE_EQ(10060, alarm->scheduled_time);
+  EXPECT_THAT(alarm->period_in_minutes, testing::Eq(0.001));
+  EXPECT_TRUE(alarm->persist_across_sessions);
 
   test->test_clock_.Advance(base::Seconds(1));
   // Now wait for the alarm to fire. Our test delegate will quit the
@@ -338,7 +393,7 @@ TEST_F(ExtensionAlarmsTest, CreateRepeating) {
 
 void ExtensionAlarmsTestCreateAbsoluteGetAlarm2Callback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_FALSE(alarm);
 
   ASSERT_EQ(1u, test->alarm_delegate_->alarms_seen.size());
@@ -347,12 +402,12 @@ void ExtensionAlarmsTestCreateAbsoluteGetAlarm2Callback(
 
 void ExtensionAlarmsTestCreateAbsoluteGetAlarm1Callback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10001, alarm->js_alarm->scheduled_time);
-  EXPECT_FALSE(alarm->js_alarm->period_in_minutes.has_value());
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("", alarm->name);
+  EXPECT_DOUBLE_EQ(10001, alarm->scheduled_time);
+  EXPECT_FALSE(alarm->period_in_minutes.has_value());
+  EXPECT_TRUE(alarm->persist_across_sessions);
 
   test->test_clock_.SetNow(base::Time::FromSecondsSinceUnixEpoch(10.1));
   // Now wait for the alarm to fire. Our test delegate will quit the
@@ -375,14 +430,14 @@ TEST_F(ExtensionAlarmsTest, CreateAbsolute) {
 
 void ExtensionAlarmsTestCreateRepeatingWithQuickFirstCallGetAlarm3Callback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
   EXPECT_THAT(test->alarm_delegate_->alarms_seen, testing::ElementsAre("", ""));
 }
 
 void ExtensionAlarmsTestCreateRepeatingWithQuickFirstCallGetAlarm2Callback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
   EXPECT_THAT(test->alarm_delegate_->alarms_seen, testing::ElementsAre(""));
 
@@ -399,12 +454,12 @@ void ExtensionAlarmsTestCreateRepeatingWithQuickFirstCallGetAlarm2Callback(
 
 void ExtensionAlarmsTestCreateRepeatingWithQuickFirstCallGetAlarm1Callback(
     ExtensionAlarmsTest* test,
-    Alarm* alarm) {
+    std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10001, alarm->js_alarm->scheduled_time);
-  EXPECT_THAT(alarm->js_alarm->period_in_minutes, testing::Eq(0.001));
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("", alarm->name);
+  EXPECT_DOUBLE_EQ(10001, alarm->scheduled_time);
+  EXPECT_THAT(alarm->period_in_minutes, testing::Eq(0.001));
+  EXPECT_TRUE(alarm->persist_across_sessions);
 
   test->test_clock_.SetNow(base::Time::FromSecondsSinceUnixEpoch(10.1));
   // Now wait for the alarm to fire. Our test delegate will quit the
@@ -430,10 +485,9 @@ TEST_F(ExtensionAlarmsTest, CreateRepeatingWithQuickFirstCall) {
 }
 
 void ExtensionAlarmsTestCreateDupeGetAllAlarmsCallback(
-    const AlarmManager::AlarmList* alarms) {
-  ASSERT_TRUE(alarms);
-  EXPECT_EQ(1u, alarms->size());
-  EXPECT_DOUBLE_EQ(430000, (*alarms)[0].js_alarm->scheduled_time);
+    std::vector<api::alarms::Alarm> alarms) {
+  ASSERT_EQ(1u, alarms.size());
+  EXPECT_DOUBLE_EQ(430000, alarms[0].scheduled_time);
 }
 
 TEST_F(ExtensionAlarmsTest, CreateDupe) {
@@ -594,19 +648,17 @@ TEST_F(ExtensionAlarmsTest, GetAll) {
 }
 
 void ExtensionAlarmsTestClearGetAllAlarms2Callback(
-    const AlarmManager::AlarmList* alarms) {
+    std::vector<api::alarms::Alarm> alarms) {
   // Ensure the 0.001-minute alarm is still there, since it's repeating.
-  ASSERT_TRUE(alarms);
-  EXPECT_EQ(1u, alarms->size());
-  EXPECT_THAT((*alarms)[0].js_alarm->period_in_minutes, testing::Eq(0.001));
+  ASSERT_EQ(1u, alarms.size());
+  EXPECT_THAT(alarms[0].period_in_minutes, testing::Eq(0.001));
 }
 
 void ExtensionAlarmsTestClearGetAllAlarms1Callback(
     ExtensionAlarmsTest* test,
-    const AlarmManager::AlarmList* alarms) {
-  ASSERT_TRUE(alarms);
-  EXPECT_EQ(1u, alarms->size());
-  EXPECT_THAT((*alarms)[0].js_alarm->period_in_minutes, testing::Eq(0.001));
+    std::vector<api::alarms::Alarm> alarms) {
+  ASSERT_EQ(1u, alarms.size());
+  EXPECT_THAT(alarms[0].period_in_minutes, testing::Eq(0.001));
 
   // Now wait for the alarms to fire, and ensure the cancelled alarms don't
   // fire.
@@ -650,15 +702,14 @@ TEST_F(ExtensionAlarmsTest, Clear) {
 }
 
 void ExtensionAlarmsTestClearAllGetAllAlarms2Callback(
-    const AlarmManager::AlarmList* alarms) {
-  ASSERT_FALSE(alarms);
+    std::vector<api::alarms::Alarm> alarms) {
+  ASSERT_TRUE(alarms.empty());
 }
 
 void ExtensionAlarmsTestClearAllGetAllAlarms1Callback(
     ExtensionAlarmsTest* test,
-    const AlarmManager::AlarmList* alarms) {
-  ASSERT_TRUE(alarms);
-  EXPECT_EQ(3u, alarms->size());
+    std::vector<api::alarms::Alarm> alarms) {
+  EXPECT_EQ(3u, alarms.size());
 
   // Clear them.
   test->RunFunction(base::MakeRefCounted<AlarmsClearAllFunction>(), "[]");
@@ -668,51 +719,19 @@ void ExtensionAlarmsTestClearAllGetAllAlarms1Callback(
 }
 
 TEST_F(ExtensionAlarmsTest, ClearAll) {
-  // ClearAll with no alarms set and new behavior.
+  // ClearAll with no alarms set.
   {
-    base::test::ScopedFeatureList features;
-    features.InitAndEnableFeature(
-        extensions_features::kApiAlarmsClearAllReturnUndefined);
     std::optional<base::Value> result = RunFunctionAndReturnValue(
         base::MakeRefCounted<AlarmsClearAllFunction>(), "[]");
     EXPECT_FALSE(result);
   }
 
-  // ClearAll with an alarm set and new behavior.
+  // ClearAll with an alarm set.
   {
-    base::test::ScopedFeatureList features;
-    features.InitAndEnableFeature(
-        extensions_features::kApiAlarmsClearAllReturnUndefined);
     CreateAlarm("[null, {\"delayInMinutes\": 10}]");
     std::optional<base::Value> result = RunFunctionAndReturnValue(
         base::MakeRefCounted<AlarmsClearAllFunction>(), "[]");
     EXPECT_FALSE(result);
-  }
-
-  // ClearAll with no alarms set and old behavior.
-  {
-    base::test::ScopedFeatureList features;
-    features.InitAndDisableFeature(
-        extensions_features::kApiAlarmsClearAllReturnUndefined);
-    std::optional<base::Value> result = RunFunctionAndReturnValue(
-        base::MakeRefCounted<AlarmsClearAllFunction>(), "[]");
-    ASSERT_TRUE(result->is_bool());
-    EXPECT_TRUE(result->GetBool());
-  }
-
-  // ClearAll with an alarm set and old behavior.
-  {
-    // Disable feature, create 1 non-repeating alarm and remove it, ensuring the
-    // return value is always true irrespective of existence of alarms.
-    base::test::ScopedFeatureList features;
-    features.InitAndDisableFeature(
-        extensions_features::kApiAlarmsClearAllReturnUndefined);
-    CreateAlarm("[null, {\"delayInMinutes\": 10}]");
-    // alarms.clearAll() always returns true matching legacy behavior.
-    std::optional<base::Value> result = RunFunctionAndReturnValue(
-        base::MakeRefCounted<AlarmsClearAllFunction>(), "[]");
-    ASSERT_TRUE(result->is_bool());
-    EXPECT_TRUE(result->GetBool());
   }
 
   // Create 3 alarms.
@@ -723,11 +742,10 @@ TEST_F(ExtensionAlarmsTest, ClearAll) {
 }
 
 class ExtensionAlarmsSchedulingTest : public ExtensionAlarmsTest {
-  void GetAlarmCallback(Alarm* alarm) {
+  void GetAlarmCallback(std::optional<JsAlarm> alarm) {
     CHECK(alarm);
     const base::Time scheduled_time =
-        base::Time::FromMillisecondsSinceUnixEpoch(
-            alarm->js_alarm->scheduled_time);
+        base::Time::FromMillisecondsSinceUnixEpoch(alarm->scheduled_time);
     EXPECT_EQ(scheduled_time, alarm_manager_->next_poll_time_);
   }
 
@@ -875,11 +893,63 @@ TEST_F(ExtensionAlarmsSchedulingTest, MinimumGranularity) {
       alarm_manager_->next_poll_time_.InMillisecondsFSinceUnixEpoch());
 }
 
-void FrequencyTestGetAlarmsCallback(ExtensionAlarmsTest* test, Alarm* alarm) {
+// Tests that adding an alarm does not schedule a poll earlier than the
+// extension's last poll time plus the minimum granularity. Otherwise the early
+// poll would be a no-op in PollAlarms() and cause an extra poll.
+TEST_F(ExtensionAlarmsSchedulingTest, AddAlarmMinimumGranularity) {
+  // If extension was never polled, it is not limited by granularity.
+  test_clock_.SetNow(base::Time::FromSecondsSinceUnixEpoch(10));
+  ASSERT_TRUE(alarm_manager_->next_poll_time_.is_null());
+  CreateAlarm("[null, {\"name\": \"a\", \"when\": 10200}]");
+  EXPECT_EQ(base::Time::FromMillisecondsSinceUnixEpoch(10200),
+            alarm_manager_->next_poll_time_);
+  EXPECT_LT(
+      base::Time::FromMillisecondsSinceUnixEpoch(10200),
+      base::Time::FromSecondsSinceUnixEpoch(10) +
+          alarm_manager_->alarms_[extension()->id()][0].minimum_granularity);
+  ClearAlarm("a");
+
+  const base::Time last_poll_time = base::Time::FromSecondsSinceUnixEpoch(10);
+  test_clock_.SetNow(last_poll_time);
+  alarm_manager_->last_poll_times_[extension()->id()] = last_poll_time;
+
+  // Unpacked extensions have a minimum granularity of 1 second.
+  const base::Time earliest_poll_time = last_poll_time + base::Seconds(1);
+
+  // No poll scheduled yet. The alarm is due 0.2s after the last poll, but the
+  // poll must be pushed back to the minimum granularity.
+  ASSERT_TRUE(alarm_manager_->next_poll_time_.is_null());
+  CreateAlarm("[null, {\"name\": \"a\", \"when\": 10200}]");
+  EXPECT_EQ(earliest_poll_time, alarm_manager_->next_poll_time_);
+
+  // A poll is already scheduled, and a new alarm is due even earlier. It must
+  // not schedule the next alarm poll before the minimum granularity.
+  CreateAlarm("[null, {\"name\": \"b\", \"when\": 10100}]");
+  EXPECT_EQ(earliest_poll_time, alarm_manager_->next_poll_time_);
+
+  // An alarm due after the minimum granularity is still scheduled at its own
+  // time.
+  RemoveAllAlarms();
+  CreateAlarm("[null, {\"name\": \"c\", \"when\": 15000}]");
+  EXPECT_EQ(last_poll_time + base::Seconds(5), alarm_manager_->next_poll_time_);
+
+  // Only one poll is needed: polling at the scheduled time fires the alarm
+  // and does not leave an extra poll scheduled.
+  RemoveAllAlarms();
+  CreateAlarm("[null, {\"name\": \"d\", \"when\": 10200}]");
+  test_clock_.SetNow(earliest_poll_time);
+  alarm_manager_->PollAlarms();
+  ASSERT_EQ(1u, alarm_delegate_->alarms_seen.size());
+  EXPECT_EQ("d", alarm_delegate_->alarms_seen[0]);
+  EXPECT_FALSE(alarm_manager_->timer_.IsRunning());
+}
+
+void FrequencyTestGetAlarmCallback(ExtensionAlarmsTest* test,
+                                   std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("hello", alarm->js_alarm->name);
-  EXPECT_DOUBLE_EQ(10000, alarm->js_alarm->scheduled_time);
-  EXPECT_THAT(alarm->js_alarm->period_in_minutes, testing::Eq(0.0001));
+  EXPECT_EQ("hello", alarm->name);
+  EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+  EXPECT_THAT(alarm->period_in_minutes, testing::Eq(0.0001));
 
   test->test_clock_.Advance(base::Milliseconds(10));
   // Now wait for the alarm to fire. Our test delegate will quit the
@@ -921,7 +991,7 @@ TEST_F(ExtensionAlarmsSchedulingTest, PollFrequencyFromStoredAlarm) {
     // Let the alarm fire once, we will verify the next polling time afterwards.
     alarm_manager_->GetAlarm(
         extension()->id(), "hello",
-        base::BindOnce(FrequencyTestGetAlarmsCallback, this));
+        base::BindOnce(FrequencyTestGetAlarmCallback, this));
 
     // The stored alarm's "periodInMinutes" is much smaller than allowed minimum
     // in this test (alarms_api_constants::kDevDelayMinimum or
@@ -931,7 +1001,7 @@ TEST_F(ExtensionAlarmsSchedulingTest, PollFrequencyFromStoredAlarm) {
     base::Time expected_poll_time =
         // 10s initial clock.
         base::Time::FromSecondsSinceUnixEpoch(10) +
-        // 10ms in FrequencyTestGetAlarmsCallback.
+        // 10ms in FrequencyTestGetAlarmCallback.
         base::Milliseconds(10) + entry.delay_minimum;
     // The alarm should not trigger before our expected poll time...
     EXPECT_GE(alarm_manager_->next_poll_time_, expected_poll_time);
@@ -943,10 +1013,11 @@ TEST_F(ExtensionAlarmsSchedulingTest, PollFrequencyFromStoredAlarm) {
   }
 }
 
-void OldAlarmTestGetAlarmsCallback(ExtensionAlarmsTest* test, Alarm* alarm) {
+void OldAlarmsTestGetAlarmCallback(ExtensionAlarmsTest* test,
+                                   std::optional<JsAlarm> alarm) {
   ASSERT_TRUE(alarm);
-  EXPECT_EQ("hello", alarm->js_alarm->name);
-  EXPECT_TRUE(alarm->js_alarm->persist_across_sessions);
+  EXPECT_EQ("hello", alarm->name);
+  EXPECT_TRUE(alarm->persist_across_sessions);
 }
 
 // Tests that when reading an alarm from storage that was created before we had
@@ -961,11 +1032,84 @@ TEST_F(ExtensionAlarmsTest, OldPersistentAlarmFromStorage) {
                                   base::test::ParseJson(alarm_args));
 
   alarm_manager_->GetAlarm(extension()->id(), "hello",
-                           base::BindOnce(OldAlarmTestGetAlarmsCallback, this));
+                           base::BindOnce(OldAlarmsTestGetAlarmCallback, this));
 
   // This looks racy (we're removing the alarm that the callback is waiting to
   // fire on), but the callback is run synchronously, so this is fine.
   alarm_manager_->RemoveAlarm(extension()->id(), "hello", base::DoNothing());
+}
+
+// Tests that when reading an alarm from storage that was created with legacy
+// "granularity" key, the alarm will be loaded properly.
+TEST_F(ExtensionAlarmsTest, OldGranularityAlarmFromStorage) {
+  // Mimic retrieving a few alarms from StateStore.
+  std::string alarms =
+      // Old format one-time alarm with "granularity" key.
+      "[{\"name\": \"old one-time\", \"scheduledTime\": 10000, "
+      "\"granularity\": \"1000\", \"persistAcrossSessions\": true},"
+      // Old format repeating alarm with "granularity" key.
+      "{\"name\": \"old repeating\", \"scheduledTime\": 10000, "
+      "\"granularity\": \"1000\", \"periodInMinutes\": 10, "
+      "\"persistAcrossSessions\": true},"
+      // Modern one-time alarm without "granularity" key.
+      "{\"name\": \"modern one-time\", \"scheduledTime\": 10000, "
+      "\"persistAcrossSessions\": true},"
+      // Modern repeating alarm without "granularity" key.
+      "{\"name\": \"modern repeating\", \"scheduledTime\": 10000, "
+      "\"periodInMinutes\": 10, \"persistAcrossSessions\": true}]";
+
+  alarm_manager_->ReadFromStorage(extension()->id(),
+                                  /*min_delay=*/base::Seconds(1),
+                                  base::test::ParseJson(alarms));
+
+  // Old format one-time alarm with "granularity" key.
+  {
+    base::test::TestFuture<std::optional<JsAlarm>> alarm_future;
+    alarm_manager_->GetAlarm(extension()->id(), "old one-time",
+                             alarm_future.GetCallback());
+    const std::optional<JsAlarm>& alarm = alarm_future.Get();
+    ASSERT_TRUE(alarm);
+    EXPECT_EQ("old one-time", alarm->name);
+    EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+    EXPECT_FALSE(alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+  // Old format repeating alarm with "granularity" key.
+  {
+    base::test::TestFuture<std::optional<JsAlarm>> alarm_future;
+    alarm_manager_->GetAlarm(extension()->id(), "old repeating",
+                             alarm_future.GetCallback());
+    const std::optional<JsAlarm>& alarm = alarm_future.Get();
+    ASSERT_TRUE(alarm);
+    EXPECT_EQ("old repeating", alarm->name);
+    EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+    EXPECT_EQ(10, alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+  // Modern one-time alarm without "granularity" key.
+  {
+    base::test::TestFuture<std::optional<JsAlarm>> alarm_future;
+    alarm_manager_->GetAlarm(extension()->id(), "modern one-time",
+                             alarm_future.GetCallback());
+    const std::optional<JsAlarm>& alarm = alarm_future.Get();
+    ASSERT_TRUE(alarm);
+    EXPECT_EQ("modern one-time", alarm->name);
+    EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+    EXPECT_FALSE(alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
+  // Modern repeating alarm without "granularity" key.
+  {
+    base::test::TestFuture<std::optional<JsAlarm>> alarm_future;
+    alarm_manager_->GetAlarm(extension()->id(), "modern repeating",
+                             alarm_future.GetCallback());
+    const std::optional<JsAlarm>& alarm = alarm_future.Get();
+    ASSERT_TRUE(alarm);
+    EXPECT_EQ("modern repeating", alarm->name);
+    EXPECT_DOUBLE_EQ(10000, alarm->scheduled_time);
+    EXPECT_EQ(10, alarm->period_in_minutes);
+    EXPECT_TRUE(alarm->persist_across_sessions);
+  }
 }
 
 // Test that scheduled alarms go off at set intervals, even if their actual
@@ -1226,6 +1370,50 @@ TEST_F(ExtensionAlarmsSchedulingTest, RemoveAlarmStorageWrite) {
     EXPECT_TRUE(found);
     EXPECT_EQ(2, write_counter.write_counts[extension()->id()]);
   }
+}
+
+// Tests that newly created persistent alarms are written to storage without
+// the legacy "granularity" key.
+TEST_F(ExtensionAlarmsSchedulingTest, PersistedAlarmsOmitGranularity) {
+  extension_system()->SetStateStore(std::make_unique<StateStore>(
+      browser_context(),
+      base::MakeRefCounted<value_store::TestValueStoreFactory>(),
+      StateStore::BackendType::STATE, /*deferred_load=*/false));
+
+  // Relative one-shot, relative repeating and absolute alarms all take
+  // different scheduling paths in AlarmManager.
+  CreateAlarm(
+      "[null, {\"name\": \"delay\", \"delayInMinutes\": 10, "
+      "\"persistAcrossSessions\": true}]");
+  CreateAlarm(
+      "[null, {\"name\": \"period\", \"periodInMinutes\": 10, "
+      "\"persistAcrossSessions\": true}]");
+  CreateAlarm(
+      "[null, {\"name\": \"when\", \"when\": 100000, "
+      "\"persistAcrossSessions\": true}]");
+  // Non-persistent alarms are not stored at all.
+  CreateAlarm(
+      "[null, {\"name\": \"session\", \"delayInMinutes\": 10, "
+      "\"persistAcrossSessions\": false}]");
+
+  base::test::TestFuture<std::optional<base::Value>> alarms_future;
+  extension_system()->state_store()->GetExtensionValue(
+      extension()->id(), "alarms", alarms_future.GetCallback());
+  const std::optional<base::Value>& alarms = alarms_future.Get();
+  ASSERT_TRUE(alarms);
+  ASSERT_TRUE(alarms->is_list());
+
+  std::set<std::string> names;
+  for (const base::Value& item : alarms->GetList()) {
+    ASSERT_TRUE(item.is_dict());
+    const base::DictValue& alarm = item.GetDict();
+    EXPECT_FALSE(alarm.contains("granularity"));
+    EXPECT_TRUE(alarm.contains("scheduledTime"));
+    const std::string* name = alarm.FindString("name");
+    ASSERT_TRUE(name);
+    names.insert(*name);
+  }
+  EXPECT_THAT(names, testing::UnorderedElementsAre("delay", "period", "when"));
 }
 
 class ExtensionAlarmsCreateStateStoreWriteEfficiency

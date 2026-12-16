@@ -4,6 +4,8 @@
 
 #include "chrome/browser/ui/views/desktop_capture/desktop_media_tab_list.h"
 
+#include <memory>
+
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/test/scoped_feature_list.h"
@@ -25,7 +27,7 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/views/controls/table/table_view.h"
-#include "ui/views/test/scoped_views_test_helper.h"
+#include "ui/views/test/views_test_helper.h"
 #include "ui/views/test/widget_test.h"
 #include "ui/views/widget/any_widget_observer.h"
 
@@ -50,7 +52,7 @@ class DesktopMediaTabListTest : public testing::Test {
     const std::u16string kAppName = u"foo";
     DesktopMediaPicker::Params picker_params{
         DesktopMediaPicker::Params::RequestSource::kUnknown};
-    picker_params.context = test_helper_.GetContext();
+    picker_params.context = test_helper_->GetContext();
     picker_params.app_name = kAppName;
     picker_params.target_name = kAppName;
     picker_params.request_audio = true;
@@ -111,8 +113,9 @@ class DesktopMediaTabListTest : public testing::Test {
 
  protected:
   content::BrowserTaskEnvironment task_environment_;
-  views::ScopedViewsTestHelper test_helper_{
-      std::make_unique<ChromeTestViewsDelegate<>>()};
+  std::unique_ptr<views::ViewsTestHelper> test_helper_ =
+      views::ViewsTestHelper::Create(
+          std::make_unique<ChromeTestViewsDelegate<>>());
   raw_ptr<FakeDesktopMediaList, DanglingUntriaged> media_list_;
   std::unique_ptr<DesktopMediaPickerImpl> picker_views_;
   DesktopMediaPickerViewsTestApi test_api_;
@@ -204,6 +207,45 @@ TEST_F(DesktopMediaTabListTest, LongPageTitle) {
   media_list_->SetSourceName(0, long_title);
 
   EXPECT_EQ(preview_label_->GetText(), short_title);
+}
+
+TEST_F(DesktopMediaTabListTest, RemoveSelectedSourceClearsSelectionAndPreview) {
+  test_api_.PressMouseOnSourceAtIndex(0);
+  ASSERT_EQ(tab_list_->GetSelection(), kDesktopMediaID0);
+  ASSERT_TRUE(preview_->GetVisible());
+  ASSERT_FALSE(empty_preview_label_->GetVisible());
+  ASSERT_EQ(preview_label_->GetText(), kSourceName0);
+  ASSERT_TRUE(GetPickerDialogView()->IsDialogButtonEnabled(
+      ui::mojom::DialogButton::kOk));
+
+  media_list_->RemoveSource(0);
+
+  EXPECT_EQ(tab_list_->GetSelection(), std::nullopt);
+  EXPECT_FALSE(preview_->GetVisible());
+  EXPECT_TRUE(empty_preview_label_->GetVisible());
+  EXPECT_TRUE(preview_label_->GetText().empty());
+  EXPECT_FALSE(GetPickerDialogView()->IsDialogButtonEnabled(
+      ui::mojom::DialogButton::kOk));
+}
+
+TEST_F(DesktopMediaTabListTest,
+       RemoveUnselectedSourcePreservesSelectionAndPreview) {
+  test_api_.PressMouseOnSourceAtIndex(1);
+  ASSERT_EQ(tab_list_->GetSelection(), kDesktopMediaID1);
+  ASSERT_TRUE(preview_->GetVisible());
+  ASSERT_TRUE(preview_->GetImage().BackedBySameObjectAs(preview_1_));
+  ASSERT_EQ(preview_label_->GetText(), kSourceName1);
+  ASSERT_TRUE(GetPickerDialogView()->IsDialogButtonEnabled(
+      ui::mojom::DialogButton::kOk));
+
+  media_list_->RemoveSource(0);
+
+  EXPECT_EQ(tab_list_->GetSelection(), kDesktopMediaID1);
+  EXPECT_TRUE(preview_->GetVisible());
+  EXPECT_TRUE(preview_->GetImage().BackedBySameObjectAs(preview_1_));
+  EXPECT_EQ(preview_label_->GetText(), kSourceName1);
+  EXPECT_TRUE(GetPickerDialogView()->IsDialogButtonEnabled(
+      ui::mojom::DialogButton::kOk));
 }
 
 #if BUILDFLAG(ENTERPRISE_SCREENSHOT_PROTECTION)

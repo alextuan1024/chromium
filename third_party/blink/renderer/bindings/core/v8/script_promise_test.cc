@@ -30,6 +30,8 @@
 
 #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
 
+#include <tuple>
+
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h"
@@ -42,9 +44,11 @@
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/dom_exception.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+#include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
 #include "third_party/blink/renderer/core/testing/null_execution_context.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
+#include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "v8/include/v8.h"
 
 namespace blink {
@@ -440,6 +444,85 @@ TEST(ScriptPromiseTest, ChainPromisesWithDifferentResolveTypes) {
   EXPECT_TRUE(resolve2->react_called);
   EXPECT_FALSE(reject2->react_called);
   EXPECT_EQ("hello", resolve2->resolve_string);
+}
+
+TEST(ScriptPromiseTest, ReactionPreservesExecutionTermination) {
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope(KURL("https://a.example.com/"));
+  V8TestingScope uncached_scope(KURL("https://b.example.com/"));
+  v8::Isolate* isolate = scope.GetIsolate();
+  ScriptState* script_state = scope.GetScriptState();
+
+  auto promise = ToResolvedPromise<IDLString>(script_state, "hello");
+  auto* on_fulfilled = MakeGarbageCollected<ResolveString>();
+  auto* on_rejected = MakeGarbageCollected<AnyCallable>();
+
+  v8::TryCatch outer_try_catch(isolate);
+  isolate->TerminateExecution();
+
+  auto then_promise = promise.Then(script_state, on_fulfilled, on_rejected);
+  if (outer_try_catch.HasTerminated()) {
+    EXPECT_TRUE(then_promise.IsEmpty());
+    EXPECT_TRUE(isolate->IsExecutionTerminating());
+  } else {
+    // `v8::Promise::Then` does not perform an interrupt check; verify that the
+    // pending termination request was not swallowed and trigger it for the
+    // remaining checks below.
+    EXPECT_FALSE(isolate->IsExecutionTerminating());
+    v8::Local<v8::Script> script =
+        v8::Script::Compile(scope.GetContext(), V8String(isolate, "0"))
+            .ToLocalChecked();
+    EXPECT_TRUE(script->Run(scope.GetContext()).IsEmpty());
+    EXPECT_TRUE(isolate->IsExecutionTerminating());
+    EXPECT_TRUE(outer_try_catch.HasTerminated());
+  }
+
+  // Subsequent reaction attachment and factory calls in a context without
+  // cached wrapper boilerplates must also return empty while preserving
+  // termination.
+  auto* uncached_rejected = MakeGarbageCollected<AnyCallable>();
+  auto catch_promise =
+      promise.Catch(uncached_scope.GetScriptState(), uncached_rejected);
+  EXPECT_TRUE(catch_promise.IsEmpty());
+  EXPECT_TRUE(
+      ToResolvedPromise<IDLString>(uncached_scope.GetScriptState(), "ignored")
+          .IsEmpty());
+  EXPECT_TRUE(
+      ScriptPromise<IDLString>::Reject(uncached_scope.GetScriptState(),
+                                       V8String(isolate, "ignored_reject"))
+          .IsEmpty());
+  EXPECT_TRUE(isolate->IsExecutionTerminating());
+  EXPECT_TRUE(outer_try_catch.HasTerminated());
+
+  isolate->CancelTerminateExecution();
+  outer_try_catch.Reset();
+}
+
+TEST(ScriptPromiseTest, TopLevelTerminationDoesNotLeaveDanglingException) {
+  test::TaskEnvironment task_environment;
+  auto page_holder =
+      DummyPageHolder::CreateAndCommitNavigation(KURL("https://example.com/"));
+  ScriptState* script_state =
+      ToScriptStateForMainWorld(page_holder->GetDocument().GetFrame());
+  v8::Isolate* isolate = script_state->GetIsolate();
+  ScriptState::Scope script_state_scope(script_state);
+
+  auto promise = ToResolvedPromise<IDLString>(script_state, "hello");
+  auto* on_fulfilled = MakeGarbageCollected<ResolveString>();
+  auto* on_rejected = MakeGarbageCollected<AnyCallable>();
+
+  isolate->TerminateExecution();
+  // `v8::Promise::Then` does not check pending termination interrupts, so we
+  // only verify that no dangling termination exception is left behind.
+  std::ignore = promise.Then(script_state, on_fulfilled, on_rejected);
+  EXPECT_FALSE(isolate->IsExecutionTerminating());
+
+  // Subsequent V8 API calls using EnterV8Scope must succeed without hitting
+  // DCHECK(!i_isolate->is_execution_terminating()).
+  auto rejected = ScriptPromise<IDLString>::Reject(
+      script_state, V8String(isolate, "after_terminate"));
+  EXPECT_FALSE(rejected.IsEmpty());
+  isolate->CancelTerminateExecution();
 }
 
 }  // namespace

@@ -6,6 +6,9 @@
 
 #include "base/command_line.h"
 #include "base/test/run_until.h"
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
@@ -13,20 +16,35 @@
 #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+#include "chrome/browser/ui/views/frame/browser_frame_view_linux.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/browser_widget.h"
+#include "chrome/common/pref_names.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "third_party/skia/include/core/SkRRect.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host_platform.h"
+#include "ui/base/models/menu_model.h"
+#include "ui/base/ui_base_types.h"
+#include "ui/display/display.h"
+#include "ui/display/headless/headless_screen_manager.h"
+#include "ui/display/screen.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/switches.h"
 #include "ui/ozone/public/ozone_switches.h"
 #include "ui/platform_window/platform_window.h"
+#include "ui/views/view_utils.h"
+#include "ui/views/widget/widget.h"
 
 namespace {
 
@@ -167,6 +185,43 @@ IN_PROC_BROWSER_TEST_F(BrowserDesktopWindowTreeHostLinuxTest,
   CloseBrowserSynchronously(pip_browser);
 }
 
+// Without client-drawn frame shadows (e.g. on X11 window managers that don't
+// support _GTK_FRAME_EXTENTS), classic frames draw a solid border and keep
+// their bottom corners square so that rounding the client view doesn't leave
+// transparent holes inside the border.
+IN_PROC_BROWSER_TEST_F(BrowserDesktopWindowTreeHostLinuxTest,
+                       ClassicFrameBottomCornersSquareWithoutFrameShadow) {
+  browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kUseCustomChromeFrame,
+                                                  true);
+  ASSERT_TRUE(views::Widget::IsWindowCompositingSupported());
+  ASSERT_FALSE(platform_window()->CanSetDecorationInsets());
+
+  auto check_frame = [](BrowserFrameView* frame_view) {
+    const gfx::RoundedCornersF radii = frame_view->GetWindowRoundedCorners();
+    EXPECT_EQ(0, radii.lower_right());
+    EXPECT_EQ(0, radii.lower_left());
+    const SkRRect clip = frame_view->GetRestoredClipRegion();
+    EXPECT_EQ(SkVector::Make(0, 0), clip.radii(SkRRect::kLowerLeft_Corner));
+    EXPECT_EQ(SkVector::Make(0, 0), clip.radii(SkRRect::kLowerRight_Corner));
+  };
+
+  auto* frame_view = views::AsViewClass<BrowserFrameViewLinux>(
+      browser_view()->browser_widget()->GetFrameView());
+  ASSERT_TRUE(frame_view);
+  EXPECT_GT(frame_view->GetWindowRoundedCorners().upper_left(), 0);
+  check_frame(frame_view);
+
+  BrowserWindowInterface* pip_browser =
+      CreateBrowserWindow(BrowserWindowCreateParams::CreateForPictureInPicture(
+          "", /*trusted_source=*/false, browser()->GetProfile(),
+          /*user_gesture=*/true));
+  pip_browser->GetWindow()->Show();
+  check_frame(BrowserView::GetBrowserViewForBrowser(pip_browser)
+                  ->browser_widget()
+                  ->GetFrameView());
+  CloseBrowserSynchronously(pip_browser);
+}
+
 // Bounds exposed through BrowserWindow exclude the parts of the widget that the
 // window manager does not treat as part of the window (e.g. client-drawn
 // shadows advertised in _GTK_FRAME_EXTENTS on X11).
@@ -294,4 +349,140 @@ IN_PROC_BROWSER_TEST_F(BrowserDesktopWindowTreeHostLinuxScreenTest,
   EXPECT_EQ(gfx::Rect(60, 70, 320, 240), popup_view->GetBounds());
 
   popup_view->browser_widget()->SetInvisibleFrameInsetsForTesting(std::nullopt);
+}
+
+// Exiting cross-screen fullscreen restores the window onto its original
+// display even when disconnecting and reconnecting a display on the left
+// shifted the original display's origin during fullscreen (crbug.com/40855258).
+IN_PROC_BROWSER_TEST_F(BrowserDesktopWindowTreeHostLinuxScreenTest,
+                       CrossScreenFullscreenExitAfterDisplayReconnect) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  const GURL url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+  HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
+      ->SetContentSettingDefaultScope(url, GURL(),
+                                      ContentSettingsType::WINDOW_MANAGEMENT,
+                                      CONTENT_SETTING_ALLOW);
+
+  display::Screen* screen = display::Screen::Get();
+  auto* screen_manager = display::HeadlessScreenManager::Get();
+
+  // Configure Display B at (0, 0) and Display A at (1280, 0), and place the
+  // browser window on Display A.
+  display::Display display_a = screen->GetPrimaryDisplay();
+  display_a.set_bounds(gfx::Rect(1280, 0, 1280, 800));
+  display_a.set_work_area(display_a.bounds());
+  screen_manager->UpdateDisplay(display_a);
+  const display::Display display_b_spec(0, gfx::Rect(0, 0, 1280, 800));
+  int64_t display_b_id = screen_manager->AddDisplay(display_b_spec);
+
+  const auto insets = gfx::Insets::TLBR(19, 22, 25, 22);
+  browser_view()->browser_widget()->SetInvisibleFrameInsetsForTesting(insets);
+  browser_view()->SetBounds(gfx::Rect(1380, 80, 800, 600));
+  ASSERT_EQ(display_a.id(),
+            screen->GetDisplayMatching(browser_view()->GetBounds()).id());
+
+  // Disconnect Display B: Display A shifts to (0, 0) with a top panel work area
+  // inset, and the window manager shifts the window on Display A to match.
+  screen_manager->RemoveDisplay(display_b_id);
+  display_a.set_bounds(gfx::Rect(0, 0, 1280, 800));
+  display_a.set_work_area(gfx::Rect(0, 32, 1280, 768));
+  screen_manager->UpdateDisplay(display_a);
+  browser_view()->SetBounds(gfx::Rect(100, 80, 800, 600));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  FullscreenController* fullscreen_controller =
+      ExclusiveAccessManager::From(browser())->fullscreen_controller();
+
+  // Enter fullscreen on Display A while Display B is disconnected.
+  {
+    ui_test_utils::FullscreenWaiter waiter(
+        browser(), {.tab_fullscreen = true, .display_id = display_a.id()});
+    fullscreen_controller->EnterFullscreenModeForTab(
+        web_contents->GetPrimaryMainFrame(), {display_a.id()});
+    waiter.Wait();
+  }
+
+  // Reconnect Display B at (0, 0): Display A shifts back to (1280, 0) and the
+  // fullscreen window remains on Display A.
+  display_b_id = screen_manager->AddDisplay(display_b_spec);
+  display_a.set_bounds(gfx::Rect(1280, 0, 1280, 800));
+  display_a.set_work_area(display_a.bounds());
+  screen_manager->UpdateDisplay(display_a);
+  browser_view()->GetWidget()->SetBounds(display_a.bounds());
+
+  // Move fullscreen to Display B, back to Display A, and exit fullscreen.
+  {
+    ui_test_utils::FullscreenWaiter waiter(
+        browser(), {.tab_fullscreen = true, .display_id = display_b_id});
+    fullscreen_controller->EnterFullscreenModeForTab(
+        web_contents->GetPrimaryMainFrame(), {display_b_id});
+    waiter.Wait();
+  }
+  {
+    ui_test_utils::FullscreenWaiter waiter(
+        browser(), {.tab_fullscreen = true, .display_id = display_a.id()});
+    fullscreen_controller->EnterFullscreenModeForTab(
+        web_contents->GetPrimaryMainFrame(), {display_a.id()});
+    waiter.Wait();
+  }
+  {
+    ui_test_utils::FullscreenWaiter waiter(browser(),
+                                           {.tab_fullscreen = false});
+    fullscreen_controller->ExitFullscreenModeForTab(web_contents);
+    waiter.Wait();
+  }
+
+  EXPECT_EQ(display_a.id(),
+            screen->GetDisplayMatching(browser_view()->GetBounds()).id());
+  EXPECT_EQ(gfx::Rect(1380, 80, 800, 600), browser_view()->GetBounds());
+
+  browser_view()->browser_widget()->SetInvisibleFrameInsetsForTesting(
+      std::nullopt);
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserDesktopWindowTreeHostLinuxTest,
+                       WmCapabilitiesUpdateFrameAndSystemMenu) {
+  browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kUseCustomChromeFrame,
+                                                  true);
+  auto* frame_view = views::AsViewClass<BrowserFrameViewLinux>(
+      browser_view()->browser_widget()->GetFrameView());
+  ASSERT_TRUE(frame_view);
+
+  ui::MenuModel* menu = browser_view()->browser_widget()->GetSystemMenuModel();
+  ASSERT_TRUE(menu);
+  auto is_menu_item_visible = [menu](int command_id) {
+    for (size_t i = 0; i < menu->GetItemCount(); ++i) {
+      if (menu->GetCommandIdAt(i) == command_id) {
+        return menu->IsVisibleAt(i);
+      }
+    }
+    ADD_FAILURE() << "Command not found in system menu: " << command_id;
+    return false;
+  };
+
+  EXPECT_TRUE(frame_view->CanMinimize());
+  EXPECT_TRUE(frame_view->CanMaximize());
+  EXPECT_TRUE(is_menu_item_visible(IDC_MINIMIZE_WINDOW));
+  EXPECT_TRUE(is_menu_item_visible(IDC_MAXIMIZE_WINDOW));
+
+  GetPlatformWindowDelegate()->OnWindowManagerCapabilitiesChanged(
+      {.window_menu = false,
+       .maximize = false,
+       .fullscreen = true,
+       .minimize = false});
+
+  EXPECT_FALSE(frame_view->CanMinimize());
+  EXPECT_FALSE(frame_view->CanMaximize());
+  EXPECT_FALSE(is_menu_item_visible(IDC_MINIMIZE_WINDOW));
+  EXPECT_FALSE(is_menu_item_visible(IDC_MAXIMIZE_WINDOW));
+
+  GetPlatformWindowDelegate()->OnWindowManagerCapabilitiesChanged(
+      ui::WindowManagerCapabilities{});
+
+  EXPECT_TRUE(frame_view->CanMinimize());
+  EXPECT_TRUE(frame_view->CanMaximize());
+  EXPECT_TRUE(is_menu_item_visible(IDC_MINIMIZE_WINDOW));
+  EXPECT_TRUE(is_menu_item_visible(IDC_MAXIMIZE_WINDOW));
 }

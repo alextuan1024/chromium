@@ -247,8 +247,8 @@ void AwSettings::UpdateUserAgentLocked(JNIEnv* env,
     // 3. Finally, if the above two cases don't match, we only populate system
     // default low-entropy client hints.
     if (ua_metadata_overridden) {
-      ScopedJavaLocalRef<jobject> java_ua_metadata =
-          Java_AwSettings_getUserAgentMetadataLocked(env, obj);
+      ScopedJavaLocalRef<JAwUserAgentMetadata> java_ua_metadata =
+          obj.As<JAwSettings>()->getUserAgentMetadataLocked(env);
       override_ua_with_metadata.ua_metadata_override =
           FromJavaAwUserAgentMetadata(env, java_ua_metadata);
       LogUserAgentMetadataAvailableType(
@@ -743,7 +743,7 @@ void AwSettings::PopulateWebPreferencesLocked(JNIEnv* env,
   // no more brokenness for user. This makes it easier for apps that want to
   // start running webgl content before webview is first attached.
   bool web_graphics_enabled =
-      Java_AwSettings_getWebGraphicsEnabledLocked(env, obj);
+      Java_AwSettings_isWebGraphicsEnabledLocked(env, obj);
   web_prefs->webgl1_enabled = web_prefs->webgl1_enabled && web_graphics_enabled;
   web_prefs->webgl2_enabled = web_prefs->webgl2_enabled && web_graphics_enabled;
   web_prefs->webgpu_enabled = web_prefs->webgpu_enabled && web_graphics_enabled;
@@ -876,8 +876,8 @@ void JNI_AwSettings_SetShouldDownloadFaviconsGlobal(JNIEnv* env) {
   g_should_download_favicons = true;
 }
 
-static ScopedJavaLocalRef<jobject> JNI_AwSettings_GetDefaultUserAgentMetadata(
-    JNIEnv* env) {
+static ScopedJavaLocalRef<JAwUserAgentMetadata>
+JNI_AwSettings_GetDefaultUserAgentMetadata(JNIEnv* env) {
   return ToJavaAwUserAgentMetadata(
       env,
       AwClientHintsControllerDelegate::GetUserAgentMetadataOverrideBrand());

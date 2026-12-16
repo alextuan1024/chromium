@@ -10,7 +10,6 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
-#include "base/test/scoped_feature_list.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
@@ -26,7 +25,6 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
-#include "chrome/browser/ui/toasts/toast_features.h"
 #include "chrome/browser/ui/toasts/toast_view.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/view_ids.h"
@@ -50,11 +48,13 @@
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/interaction/interactive_test.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/animation/animation.h"
 #include "ui/gfx/animation/animation_test_api.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/controls/button/button.h"
 #include "ui/views/controls/button/md_text_button.h"
+#include "ui/views/controls/focus_ring.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/interaction/interactive_views_test.h"
@@ -148,13 +148,6 @@ class ToastControllerInteractiveTest
     ASSERT_TRUE(embedded_test_server()->Start());
   }
 
-  const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
-      override {
-    return {{toast_features::kLinkCopiedToast, {}},
-            {toast_features::kImageCopiedToast, {}},
-            {toast_features::kReadingListToast, {}}};
-  }
-
   GURL GetURL(std::string_view hostname = "example.com",
               std::string_view path = "/title1.html") {
     return embedded_test_server()->GetURL(hostname, path);
@@ -226,7 +219,6 @@ class ToastControllerInteractiveTest
     return Steps(
         ShowToast(ToastParams(ToastId::kAddedToReadingList)),
         WaitForShow(toasts::ToastView::kToastViewId),
-        ActivateSurface(toasts::ToastView::kToastViewId),
         SendAccelerator(kBrowserViewElementId, next_pane),
         WaitForToastView(
             base::BindRepeating([](const toasts::ToastView* toast) {
@@ -306,9 +298,6 @@ class ToastControllerInteractiveTest
     params.body_string_cardinality_param = count;
     return params;
   }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
 };
 
 IN_PROC_BROWSER_TEST_F(ToastControllerInteractiveTest, ShowToast) {
@@ -558,6 +547,50 @@ IN_PROC_BROWSER_TEST_F(ToastControllerInteractiveTest,
                   EnsurePresent(toasts::ToastView::kToastViewId),
                   MoveMouseTo(toasts::ToastView::kToastMenuButton),
                   ClickMouse(), WaitForHide(toasts::ToastView::kToastViewId));
+}
+
+// Regression test for http://crbug.com/389666208. Verifies that activating the
+// toast and pressing the menu button with the mouse opens the menu without
+// showing a focus ring, while keyboard navigation still focuses the button and
+// shows its focus ring.
+IN_PROC_BROWSER_TEST_F(ToastControllerInteractiveTest,
+                       MenuButtonMouseClickDoesNotShowFocusRing) {
+  ToastParams params(ToastId::kEmailVerified);
+  params.body_string_replacement_params = {u"dummy"};
+  params.menu_model = std::make_unique<TestMenuModel>(base::DoNothing());
+  RunTestSequence(
+      ShowToast(std::move(params)),
+      WaitForShow(toasts::ToastView::kToastViewId),
+      EnsurePresent(toasts::ToastView::kToastMenuButton),
+      // Activate the toast before pressing the button rather than relying on a
+      // raw mouse click to do both, since activating the widget while opening
+      // a menu cancels the menu on Mac.
+      ActivateSurface(toasts::ToastView::kToastViewId),
+      PressButton(toasts::ToastView::kToastMenuButton, InputType::kMouse),
+      WaitForShow(kSampleMenuItem),
+      CheckView(toasts::ToastView::kToastMenuButton,
+                [](views::View* button) {
+                  auto* ring = views::FocusRing::Get(button);
+                  return !button->HasFocus() && ring && !ring->GetVisible();
+                }),
+      // Dismissing the menu keeps the toast open without focusing the button.
+      SendKeyPress(toasts::ToastView::kToastViewId, ui::VKEY_ESCAPE),
+      WaitForHide(kSampleMenuItem),
+      EnsurePresent(toasts::ToastView::kToastViewId),
+      CheckView(toasts::ToastView::kToastMenuButton,
+                [](views::View* button) {
+                  auto* ring = views::FocusRing::Get(button);
+                  return !button->HasFocus() && ring && !ring->GetVisible();
+                }),
+      // Keyboard navigation should still focus the button and show its ring.
+      AdvanceKeyboardFocus(false),
+      CheckView(toasts::ToastView::kToastMenuButton,
+                [](views::View* button) {
+                  auto* ring = views::FocusRing::Get(button);
+                  return button->HasFocus() && ring && ring->GetVisible();
+                }),
+      // Dismiss the navigation-persistent toast cleanly before teardown.
+      FireToastCloseTimer(), WaitForHide(toasts::ToastView::kToastViewId));
 }
 
 IN_PROC_BROWSER_TEST_F(ToastControllerInteractiveTest,

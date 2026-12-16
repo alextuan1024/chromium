@@ -388,7 +388,7 @@ class DCompPresenterTestBase
     // All bots run on non-blocklisted hardware that supports DComp (>Win7)
     Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device =
         QueryD3D11DeviceObjectFromANGLE();
-    InitializeDirectComposition(
+    TryInitializeDirectComposition(
         d3d11_device,
         /*d3d12_command_queue=*/nullptr,
         CreateDCSurfaceSolidColorPoolFactory(d3d11_device));
@@ -2429,7 +2429,6 @@ class DCompPresenterFullScreenOptimizationPixelTest
  public:
   void SetUp() override {
     static_cast<ui::PlatformWindow*>(&window_)->Show();
-    EnableFeature(features::kDirectCompositionLetterboxVideoOptimization);
     DCompPresenterPixelTestBase::SetUp();
   }
 
@@ -3691,17 +3690,13 @@ class DCompPresenterLetterboxingTest
   }
 
   virtual void SetupScopedFeatureList() {
-    // TODO(crbug.com/428158600): For now set up
-    // kDesktopPlaneRemovalForMFFullScreenLetterbox flag by
-    // following kDirectCompositionLetterboxVideoOptimization flag.
+    // TODO(crbug.com/428158600): Set up
+    // kDesktopPlaneRemovalForMFFullScreenLetterbox flag based on
+    // `use_letterbox_video_optimization`.
     if (GetTestParam().use_letterbox_video_optimization) {
-      DCompPresenterTestBase::EnableFeature(
-          features::kDirectCompositionLetterboxVideoOptimization);
       DCompPresenterTestBase::EnableFeature(
           features::kDesktopPlaneRemovalForMFFullScreenLetterbox);
     } else {
-      DCompPresenterTestBase::DisableFeature(
-          features::kDirectCompositionLetterboxVideoOptimization);
       DCompPresenterTestBase::DisableFeature(
           features::kDesktopPlaneRemovalForMFFullScreenLetterbox);
     }

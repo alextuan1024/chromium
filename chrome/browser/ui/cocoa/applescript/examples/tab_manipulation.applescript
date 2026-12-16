@@ -24,6 +24,25 @@ tell application "Chromium"
   -- Check if a tab is loading.
   get loading of tab 1 of window 1
 
+  -- Check if a tab is playing audio.
+  get playing audio of tab 1 of window 1
+
+  -- Check if a tab is muted, and mute/unmute it.
+  get muted of tab 1 of window 1
+  set muted of tab 1 of window 1 to true
+  set muted of tab 1 of window 1 to false
+
+  -- Check if a tab is pinned, and pin/unpin it.
+  get pinned of tab 1 of window 1
+  set pinned of tab 1 of window 1 to true
+  set pinned of tab 1 of window 1 to false
+
+  -- Check if a tab is sharing audio (microphone), video (camera), or a screen,
+  -- window, or tab.
+  get sharing audio of tab 1 of window 1
+  get sharing video of tab 1 of window 1
+  get sharing screen of tab 1 of window 1
+
   -- Common edit/manipulation commands.
   tell tab 1 of window 1
     undo
@@ -49,6 +68,8 @@ tell application "Chromium"
     go forward
 
     reload
+
+    reload with ignoring cache
 
     stop
   end tell

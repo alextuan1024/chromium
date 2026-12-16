@@ -6,6 +6,7 @@
 
 #include "base/i18n/message_formatter.h"
 #include "base/strings/utf_string_conversions.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -15,7 +16,6 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
-#include "chrome/browser/ui/toasts/toast_service.h"
 #include "components/send_tab_to_self/metrics_util.h"
 #include "components/send_tab_to_self/send_tab_to_self_entry.h"
 #include "components/send_tab_to_self/send_tab_to_self_model.h"
@@ -24,12 +24,27 @@
 #include "components/tabs/public/tab_interface.h"
 #include "ui/base/l10n/l10n_util.h"
 
+#if BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/platform_util.h"
+#endif
+
 namespace send_tab_to_self {
 
 namespace {
 
+// Returns whether `bwi` is eligible to open received tabs or switch to tabs
+// opened in the background.
 bool CanShowOnBrowser(BrowserWindowInterface* bwi) {
-  return bwi->GetType() == BrowserWindowInterface::TYPE_NORMAL;
+  CHECK(bwi);
+  if (bwi->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return false;
+  }
+#if BUILDFLAG(IS_CHROMEOS)
+  if (platform_util::IsBrowserLockedFullscreen(bwi)) {
+    return false;
+  }
+#endif
+  return true;
 }
 
 }  // namespace
@@ -60,32 +75,29 @@ void SendTabToSelfReceivingUiHandler::DisplayNewEntries(
   BrowserWindowInterface* const browser = GetActiveBrowser();
   RecordAutoOpenedImmediately(browser != nullptr, new_entries.size());
 
-  // If there is an active browser for this profile, open the tabs immediately.
-  if (browser) {
-    // Open the first tab in the foreground and all the others in the
-    // background.
-    OpenEntryInNewForegroundTab(profile_, *new_entries[0],
-                                ShareActivatedEntryPoint::kAutoOpened);
-    RecordAutoOpenOutcome(AutoOpenOutcome::kTabOpenedInForeground);
-    for (size_t ii = 1; ii < new_entries.size(); ++ii) {
-      OpenEntryInNewBackgroundTab(profile_, *new_entries[ii]);
-      RecordAutoOpenOutcome(
-          AutoOpenOutcome::kTabsOpenedImmediatelyInBackground);
-    }
-
-    // Show a toast.
-    ToastParams params(ToastId::kSendTabToSelfTabOpened);
-    params.body_string_override =
-        base::i18n::MessageFormatter::FormatWithNumberedArgs(
-            l10n_util::GetStringUTF16(IDS_SEND_TAB_RECEIVE_TOAST_FOREGROUND),
-            static_cast<int>(new_entries.size()),
-            base::UTF8ToUTF16(new_entries[0]->GetDeviceName()));
-    ToastService::From(browser)->toast_controller()->MaybeShowToast(
-        std::move(params));
-  } else {
-    // If no browser is active, wait for a browser window to be activated.
+  if (!browser) {
+    // If no eligible browser is active, wait for one to be activated.
     StartObservingBrowserCollection();
+    return;
   }
+
+  // Open the first tab in the foreground and all the others in the background.
+  OpenEntryInNewForegroundTab(browser, *new_entries[0],
+                              ShareActivatedEntryPoint::kAutoOpened);
+  RecordAutoOpenOutcome(AutoOpenOutcome::kTabOpenedInForeground);
+  for (size_t ii = 1; ii < new_entries.size(); ++ii) {
+    OpenEntryInNewBackgroundTab(browser, *new_entries[ii]);
+    RecordAutoOpenOutcome(AutoOpenOutcome::kTabsOpenedImmediatelyInBackground);
+  }
+
+  // Show a toast.
+  ToastParams params(ToastId::kSendTabToSelfTabOpened);
+  params.body_string_override =
+      base::i18n::MessageFormatter::FormatWithNumberedArgs(
+          l10n_util::GetStringUTF16(IDS_SEND_TAB_RECEIVE_TOAST_FOREGROUND),
+          static_cast<int>(new_entries.size()),
+          base::UTF8ToUTF16(new_entries[0]->GetDeviceName()));
+  ToastController::From(browser)->MaybeShowToast(std::move(params));
 }
 
 void SendTabToSelfReceivingUiHandler::DismissEntries(
@@ -94,7 +106,7 @@ void SendTabToSelfReceivingUiHandler::DismissEntries(
 void SendTabToSelfReceivingUiHandler::OnBrowserActivated(
     BrowserWindowInterface* browser) {
   if (!CanShowOnBrowser(browser)) {
-    // Skip if not on a normal browser window.
+    // Skip if the browser is not eligible to display received tabs.
     return;
   }
 
@@ -108,7 +120,7 @@ void SendTabToSelfReceivingUiHandler::OnBrowserActivated(
   }
   for (const SendTabToSelfEntry* entry : unopened_entries) {
     base::WeakPtr<content::WebContents> opened_contents =
-        OpenEntryInNewBackgroundTab(profile_, *entry);
+        OpenEntryInNewBackgroundTab(browser, *entry);
     if (opened_contents) {
       latest_tabs_opened_in_background_.push_back(
           tabs::TabInterface::GetFromContents(opened_contents.get())
@@ -132,8 +144,7 @@ void SendTabToSelfReceivingUiHandler::OnBrowserActivated(
     params.toast_close_callback = base::ScopedClosureRunner(
         base::BindOnce(&SendTabToSelfReceivingUiHandler::OnToastClosed,
                        weak_ptr_factory_.GetWeakPtr()));
-    ToastService::From(browser)->toast_controller()->MaybeShowToast(
-        std::move(params));
+    ToastController::From(browser)->MaybeShowToast(std::move(params));
   }
 }
 
@@ -151,6 +162,9 @@ void SendTabToSelfReceivingUiHandler::OnModelReady() {
 void SendTabToSelfReceivingUiHandler::SwitchToLatestTabsOpenedInBackground(
     BrowserWindowInterface* browser) {
   CHECK(browser);
+  if (!CanShowOnBrowser(browser)) {
+    return;
+  }
 
   for (const base::WeakPtr<tabs::TabInterface>& tab :
        latest_tabs_opened_in_background_) {

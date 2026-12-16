@@ -15,6 +15,8 @@ export type {ProfileInfo, ProfileInfoBrowserProxy} from '/shared/settings/people
 export {ChromeSigninAccessPoint, ChromeSigninUserChoice, PageStatus, SignedInState, StatusAction, SyncBrowserProxyImpl, syncPrefsIndividualDataTypes, TrustedVaultBannerState, UserSelectableType} from '/shared/settings/people_page/sync_browser_proxy.js';
 export type {ChromeSigninUserChoiceInfo, StoredAccount, SyncBrowserProxy, SyncPrefs, SyncStatus} from '/shared/settings/people_page/sync_browser_proxy.js';
 export {prefToString, stringToPrefValue} from '/shared/settings/prefs/pref_util.js';
+export {PrefKeyObserverMixinLit} from '/shared/settings/prefs2/pref_key_observer_mixin_lit.js';
+export type {PrefKeyObserverMixinLitInterface} from '/shared/settings/prefs2/pref_key_observer_mixin_lit.js';
 export {PrefService} from '/shared/settings/prefs2/pref_service.js';
 export {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
 export type {PrefServiceObserverMixinLitInterface} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
@@ -59,10 +61,11 @@ export {SettingsAiLoggingInfoBulletElement} from './ai_page/ai_logging_info_bull
 export {SettingsAiPageElement} from './ai_page/ai_page.js';
 export {SettingsAiPageIndexElement} from './ai_page/ai_page_index.js';
 export {ChromeSuggestionsSettingsValue, GlicAssistantSelection, ModelExecutionEnterprisePolicyValue} from './ai_page/constants.js';
-export {AppearanceBrowserProxyImpl} from './appearance_page/appearance_browser_proxy.js';
+export {AppearanceBrowserProxyImpl, SystemTheme} from './appearance_page/appearance_browser_proxy.js';
 export type {AppearanceBrowserProxy} from './appearance_page/appearance_browser_proxy.js';
-export {SettingsAppearancePageElement, SystemTheme} from './appearance_page/appearance_page.js';
+export {SettingsAppearancePageElement} from './appearance_page/appearance_page.js';
 export {SettingsAppearancePageIndexElement} from './appearance_page/appearance_page_index.js';
+export {SettingsAppearancePageV2Element} from './appearance_page/appearance_page_v2.js';
 export {HomeUrlInputElement} from './appearance_page/home_url_input.js';
 export {SettingsAutofillAiEntriesListElement} from './autofill_page/autofill_ai_entries_list.js';
 export {SettingsAutofillPageElement} from './autofill_page/autofill_page.js';
@@ -79,13 +82,18 @@ export type {DefaultBrowserBrowserProxy, DefaultBrowserInfo} from './default_bro
 export {SettingsDefaultBrowserPageElement} from './default_browser_page/default_browser_page.js';
 // </if>
 export {SettingsFocusListContainerElement} from './focus_list_container.js';
+export {SettingsGeicAssistantSwitcherElement} from './geic_page/geic_assistant_switcher.js';
 export {SettingsGeicSubpageElement} from './geic_page/geic_subpage.js';
 export {GlicBrowserProxyImpl} from './glic_page/glic_browser_proxy.js';
 export type {GlicBrowserProxy, LoginPermission} from './glic_page/glic_browser_proxy.js';
 export {SettingsGlicPageElement} from './glic_page/glic_page.js';
 export {SettingsGlicPageFeaturePrefName, SettingsGlicSubpageElement} from './glic_page/glic_subpage.js';
+export {SettingsGlicWebActuationSectionElement} from './glic_page/glic_web_actuation_section.js';
 export {resetGlobalScrollTargetForTesting, setGlobalScrollTarget} from './global_scroll_target_mixin.js';
+export {SettingsHomePageElement} from './home_page/home_page.js';
 export {SettingsHomePageIndexElement} from './home_page/home_page_index.js';
+export {ProfileHeaderElement} from './home_page/profile_header.js';
+export {QuickActionChipElement} from './home_page/quick_action_chip.js';
 export {loadTimeData} from './i18n_setup.js';
 // <if expr="not is_chromeos">
 export {convertLanguageCodeForChrome, convertLanguageCodeForTranslate, getBaseLanguage, isTranslateBaseLanguage} from './languages_page/languages_util.js';
@@ -101,7 +109,7 @@ export {SettingsStartupUrlsPageElement} from './on_startup_page/startup_urls_pag
 export {StartupUrlsPageBrowserProxyImpl} from './on_startup_page/startup_urls_page_browser_proxy.js';
 export type {StartupPageInfo, StartupUrlsPageBrowserProxy} from './on_startup_page/startup_urls_page_browser_proxy.js';
 export {pageVisibility, resetPageVisibilityForTesting} from './page_visibility.js';
-export type {PrivacyPageVisibility} from './page_visibility.js';
+export type {PageVisibility} from './page_visibility.js';
 // <if expr="is_chromeos">
 export {AccountManagerBrowserProxyImpl} from './people_page/account_manager_browser_proxy.js';
 export type {Account, AccountManagerBrowserProxy} from './people_page/account_manager_browser_proxy.js';
@@ -124,7 +132,6 @@ export {ExceptionListElement, TAB_DISCARD_EXCEPTIONS_OVERFLOW_SIZE} from './perf
 export {ExceptionAddDialogTabs, ExceptionTabbedAddDialogElement} from './performance_page/tab_discard/exception_tabbed_add_dialog.js';
 export {MAX_TAB_DISCARD_EXCEPTION_RULE_LENGTH, TAB_DISCARD_EXCEPTIONS_MANAGED_PREF, TAB_DISCARD_EXCEPTIONS_PREF} from './performance_page/tab_discard/exception_validation_mixin.js';
 export {HOVER_CARD_IMAGES_PREF, HOVER_CARD_MEMORY_USAGE_PREF, SettingsTabHoverPreviewPageElement} from './performance_page/tab_hover_preview_page.js';
-export {PrefServiceObserverMixin} from './pref_service_observer_mixin.js';
 export {HatsBrowserProxyImpl, SecurityPageInteraction, TrustSafetyInteraction} from './privacy_page/hats_browser_proxy.js';
 export type {HatsBrowserProxy} from './privacy_page/hats_browser_proxy.js';
 export {PrivacyGuideBrowserProxyImpl} from './privacy_page/privacy_guide/privacy_guide_browser_proxy.js';
@@ -141,6 +148,7 @@ export {SettingsResetProfileBannerElement} from './reset_page/reset_profile_bann
 export {AiSettingsSection, buildRouter, getTopLevelRoute, resetRouterForTesting, routes} from './route.js';
 export {Route, Router} from './router.js';
 export type {SettingsRoutes} from './router.js';
+export {getDeepLinkSettingId, showDeepLinkedSetting} from './search/deep_link.js';
 export {SettingsSearchDropdownElement} from './search/settings_search_dropdown.js';
 export {MAX_SEARCH_RESULTS, SettingsSearchManagerImpl} from './search/settings_search_manager.js';
 export type {SettingsSearchManager, SettingsSearchRequest} from './search/settings_search_manager.js';
@@ -163,16 +171,15 @@ export type {SearchManager} from './search_settings.js';
 export {SettingId} from './setting_id.mojom-webui.js';
 export {SettingsMainElement} from './settings_main/settings_main.js';
 export {SettingsMenuElement} from './settings_menu/settings_menu.js';
-export {SearchableViewContainerMixin} from './settings_page/searchable_view_container_mixin.js';
+export {RelatedSettingsButtonElement} from './settings_page/related_settings_button.js';
+export {RelatedSettingsSectionElement} from './settings_page/related_settings_section.js';
 export {SearchableViewContainerMixinLit} from './settings_page/searchable_view_container_mixin_lit.js';
 export {SettingsSectionElement} from './settings_page/settings_section.js';
-export {SettingsViewMixin} from './settings_page/settings_view_mixin.js';
 export {SettingsViewMixinLit} from './settings_page/settings_view_mixin_lit.js';
 export {browserProxyFactory as settingsSearchBrowserProxyFactory} from './settings_search.mojom-webui.js';
 export type {SearchResult, SettingsSearchHandlerInterface} from './settings_search.mojom-webui.js';
 export {MAX_QUERY_LENGTH, SettingsUiElement} from './settings_ui/settings_ui.js';
 export {SiteFaviconElement} from './site_favicon.js';
 export {convertDateToWindowsEpoch} from './time.js';
-export {WebUiListenerMixin} from './web_ui_listener_mixin.js';
 export {WindowProxyImpl} from './window_proxy.js';
 export type {WindowProxy} from './window_proxy.js';

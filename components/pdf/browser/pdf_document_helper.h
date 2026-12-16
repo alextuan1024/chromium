@@ -5,17 +5,21 @@
 #ifndef COMPONENTS_PDF_BROWSER_PDF_DOCUMENT_HELPER_H_
 #define COMPONENTS_PDF_BROWSER_PDF_DOCUMENT_HELPER_H_
 
+#include <stdint.h>
+
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
+#include "components/pdf/common/pdf_accessibility.mojom.h"
 #include "content/public/browser/document_user_data.h"
 #include "content/public/browser/render_frame_host_receiver_set.h"
-#include "content/public/browser/render_widget_host_observer.h"
 #include "content/public/browser/touch_selection_controller_client_manager.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
@@ -28,7 +32,6 @@
 #include "ui/touch_selection/touch_selection_menu_runner.h"
 
 namespace content {
-class RenderWidgetHost;
 class WebContents;
 }  // namespace content
 
@@ -39,7 +42,6 @@ class PDFDocumentHelperClient;
 // Per-Document class to handle PDF messages.
 class PDFDocumentHelper
     : public content::DocumentUserData<PDFDocumentHelper>,
-      public content::RenderWidgetHostObserver,
       public mojom::PdfHost,
       public ui::TouchSelectionControllerClient,
       public ui::TouchSelectionMenuClient,
@@ -77,10 +79,6 @@ class PDFDocumentHelper
   static PDFDocumentHelper* MaybeGetForFullPagePdf(
       content::WebContents& contents);
 
-  // content::RenderWidgetHostObserver:
-  void RenderWidgetHostDestroyed(
-      content::RenderWidgetHost* widget_host) override;
-
   // ui::TouchSelectionControllerClient:
   bool SupportsAnimation() const override;
   void SetNeedsAnimate() override;
@@ -93,6 +91,7 @@ class PDFDocumentHelper
                     const gfx::PointF& position) override;
   std::unique_ptr<ui::TouchHandleDrawable> CreateDrawable() override;
   void DidScroll() override;
+  bool IsClientFocused() override;
 
   // ui::TouchSelectionMenuClient:
   bool IsCommandIdEnabled(int command_id, bool can_paste) const override;
@@ -141,6 +140,13 @@ class PDFDocumentHelper
   void GetPageText(int32_t page_index,
                    pdf::mojom::PdfListener::GetPageTextCallback callback);
 
+  // Requests the decoded bitmap for an accessibility image node. Runs
+  // `callback` with an empty bitmap if the document isn't loaded yet, the
+  // image can't be found, or the renderer goes away.
+  void GetImageForNode(
+      int32_t ax_node_id,
+      pdf::mojom::PdfAccessibility::GetImageForNodeCallback callback);
+
   void GetMostVisiblePageIndex(
       pdf::mojom::PdfListener::GetMostVisiblePageIndexCallback callback);
 
@@ -171,6 +177,19 @@ class PDFDocumentHelper
   // the document is loaded, the callback will be invoked with `false`.
   void IsPasswordProtected(PdfListener::IsPasswordProtectedCallback callback);
 
+  // Highlights the text between the given accessibility text node positions
+  // in the selection color, without changing the selection. See
+  // `pdf::mojom::PdfAccessibility::SetBlockHighlight()`. Does nothing if
+  // called before the document is loaded.
+  void SetBlockHighlight(int32_t anchor_node_id,
+                         uint32_t anchor_offset,
+                         int32_t focus_node_id,
+                         uint32_t focus_offset);
+
+  // Removes the highlight set by `SetBlockHighlight()`, if any. Does nothing if
+  // called before the document is loaded.
+  void ClearBlockHighlight();
+
  private:
   friend class content::DocumentUserData<PDFDocumentHelper>;
 
@@ -178,20 +197,19 @@ class PDFDocumentHelper
                     std::unique_ptr<PDFDocumentHelperClient> client);
 
   content::WebContents& GetWebContents();
+  bool IsFocused() const;
+  void ClearUnfocusedSelection();
   void InitTouchSelectionClientManager();
-  gfx::PointF ConvertFromRoot(const gfx::PointF& point);
-  gfx::PointF ConvertToRoot(const gfx::PointF& point);
-  gfx::PointF ConvertHelper(const gfx::PointF& point, float scale);
+  // Transforms `point` from root-view coordinates into the PDF view's local
+  // coordinate space, clamping it to the PDF view bounds. Returns
+  // `std::nullopt` if the view is unavailable, empty, or the transform fails.
+  std::optional<gfx::PointF> ConvertFromRoot(const gfx::PointF& point) const;
+  mojom::PdfAccessibility& GetRemotePdfAccessibility();
 
   content::RenderFrameHostReceiverSet<mojom::PdfHost> pdf_host_receivers_;
   std::unique_ptr<PDFDocumentHelperClient> const client_;
   raw_ptr<content::TouchSelectionControllerClientManager>
       touch_selection_controller_client_manager_ = nullptr;
-
-  // The `RenderWidgetHost` associated to the frame containing the PDF plugin.
-  // This should be null until the plugin is known to have been created; the
-  // signal comes from `SetListener()`.
-  raw_ptr<content::RenderWidgetHost> pdf_rwh_ = nullptr;
 
   // Latest selection bounds received from PDFium.
   gfx::PointF selection_left_;
@@ -214,6 +232,7 @@ class PDFDocumentHelper
 #endif
 
   mojo::Remote<mojom::PdfListener> remote_pdf_client_;
+  mojo::AssociatedRemote<mojom::PdfAccessibility> remote_pdf_accessibility_;
 
   DOCUMENT_USER_DATA_KEY_DECL();
 };

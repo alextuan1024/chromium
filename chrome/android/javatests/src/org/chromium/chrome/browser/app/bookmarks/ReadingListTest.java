@@ -65,17 +65,15 @@ import org.chromium.chrome.browser.bookmarks.BookmarkPage;
 import org.chromium.chrome.browser.bookmarks.BookmarkToolbar;
 import org.chromium.chrome.browser.bookmarks.BookmarkUiPrefs.BookmarkRowDisplayPref;
 import org.chromium.chrome.browser.bookmarks.BookmarkUiState.BookmarkUiMode;
+import org.chromium.chrome.browser.bookmarks.BookmarkUtils;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.ui.signin.signin_promo.SigninPromoCoordinator;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
-import org.chromium.chrome.test.util.ActivityTestUtils;
 import org.chromium.chrome.test.util.BookmarkTestUtil;
-import org.chromium.chrome.test.util.MenuUtils;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.bookmarks.BookmarkType;
 import org.chromium.components.browser_ui.widget.RecyclerViewTestUtils;
@@ -128,7 +126,7 @@ public class ReadingListTest {
                 .getEmbeddedTestServerRule()
                 .setServerPort(TEST_PORT);
         mTestUrlA = new GURL("http://a.com");
-        mProfile = ThreadUtils.runOnUiThreadBlocking(ProfileManager::getLastUsedRegularProfile);
+        mProfile = mActivityTestRule.getProfile(false);
     }
 
     @After
@@ -143,8 +141,10 @@ public class ReadingListTest {
                         mBookmarkModel.removeAllUserBookmarks();
                     }
                     AccessibilityStateTestHelper.uninitializeForTesting();
+                    if (mProfile != null) {
+                        BookmarkUtils.clearLastUsedPrefs(mProfile);
+                    }
                 });
-        BookmarkModel.clearLastUsedParent();
     }
 
     private void openBookmarkManager() throws InterruptedException {
@@ -169,13 +169,8 @@ public class ReadingListTest {
         } else {
             // phone
             mBookmarkActivity =
-                    ActivityTestUtils.waitForActivity(
-                            InstrumentationRegistry.getInstrumentation(),
-                            BookmarkActivity.class,
-                            new MenuUtils.MenuActivityTrigger(
-                                    InstrumentationRegistry.getInstrumentation(),
-                                    mActivityTestRule.getActivity(),
-                                    R.id.all_bookmarks_menu_id));
+                    BookmarkTestUtil.openBookmarkManagerFromMenuHandler(
+                            mActivityTestRule.getActivity());
             ThreadUtils.runOnUiThreadBlocking(
                     () -> {
                         mItemsContainer =
@@ -244,7 +239,8 @@ public class ReadingListTest {
         Assert.assertEquals(BookmarkUiMode.FOLDER, delegate.getCurrentUiMode());
         Assert.assertEquals(
                 "chrome-native://bookmarks/folder/0",
-                mBookmarkManagerOpener.getLastUsedUrl(mProfile));
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> mBookmarkManagerOpener.getLastUsedUrl(mProfile)));
         Assert.assertEquals("Bookmarks", toolbar.getTitle());
 
         // When opening "Mobile bookmarks", we should come back to it when within the same session.
@@ -265,7 +261,8 @@ public class ReadingListTest {
         Assert.assertEquals(BookmarkUiMode.FOLDER, delegate.getCurrentUiMode());
         Assert.assertEquals(
                 "chrome-native://bookmarks/folder/3",
-                mBookmarkManagerOpener.getLastUsedUrl(mProfile));
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> mBookmarkManagerOpener.getLastUsedUrl(mProfile)));
     }
 
     @Test
@@ -296,7 +293,6 @@ public class ReadingListTest {
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511287565
     public void testReadingListItemMenuItems_ReadItem() throws Exception {
         SigninPromoCoordinator.disablePromoForTesting();
         BookmarkId id = addReadingListBookmark(TEST_PAGE_TITLE_GOOGLE, mTestUrlA);
@@ -370,7 +366,6 @@ public class ReadingListTest {
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511287565
     public void testReadingListEmptyStateView() throws Exception {
         SigninPromoCoordinator.disablePromoForTesting();
         openBookmarkManager();
@@ -395,10 +390,14 @@ public class ReadingListTest {
     @Test
     @SmallTest
     @Restriction({DeviceFormFactor.PHONE})
-    @DisabledTest(message = "Flaky, crbug.com/409606217")
     public void testReadingListOpenInRegularTab() throws Exception {
         SigninPromoCoordinator.disablePromoForTesting();
-        addReadingListBookmark(TEST_PAGE_TITLE_GOOGLE, mTestUrlA);
+        GURL testUrl =
+                new GURL(
+                        mActivityTestRule
+                                .getTestServer()
+                                .getURL("/chrome/test/data/android/google.html"));
+        addReadingListBookmark(TEST_PAGE_TITLE_GOOGLE, testUrl);
 
         openBookmarkManager();
         openRootFolder();
@@ -417,7 +416,7 @@ public class ReadingListTest {
                     Tab activityTab = activity.getActivityTab();
                     Criteria.checkThat(activityTab, Matchers.notNullValue());
                     Criteria.checkThat(activityTab.getUrl(), Matchers.notNullValue());
-                    Criteria.checkThat(activityTab.getUrl(), Matchers.is(mTestUrlA));
+                    Criteria.checkThat(activityTab.getUrl(), Matchers.is(testUrl));
                     Criteria.checkThat(activityTab.isIncognito(), Matchers.is(false));
                 });
         pressBack();

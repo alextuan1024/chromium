@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from contextlib import ExitStack
-from typing import List
+from typing import List, Tuple
 
 import monitors
 
@@ -43,7 +43,7 @@ from run_telemetry_test import TelemetryTestRunner
 from run_webpage_test import WebpageTestRunner
 from serve_repo import register_serve_args, serve_repository
 from start_emulator import create_emulator_from_args, register_emulator_args
-from orchestrate_runner import run_tests_with_orchestrate, support_orchestrate
+from orchestrate_runner import run_tests_with_orchestrate
 from test_connection import test_connection, test_device_connection
 from test_runner import TestRunner
 
@@ -84,17 +84,10 @@ def _get_test_runner(
     return create_executable_test_runner(runner_args, test_args)
 
 
-def main():
-    """E2E method for installing packages and running a test."""
-    # Always add time stamps to the logs.
-    logging.basicConfig(format='%(levelname)s %(asctime)s %(message)s')
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        'test_type',
-        help='The type of test to run. Options include \'blink\', \'gpu\', '
-        'or in the case of executable tests, the test name.',
-    )
+def parse_args(
+    parser: argparse.ArgumentParser,
+) -> Tuple[argparse.Namespace, List[str]]:
+    """Registers and parses common run_test.py command-line arguments."""
     parser.add_argument(
         '--device',
         '-d',
@@ -108,8 +101,16 @@ def main():
         default=False,
         help='Use orchestrate to run tests.',
     )
+    # TODO(crbug.com/346624801): Temporary flag for Eureka to achieve a
+    # two-step migration in favor of using run_executable_test.py directly.
+    parser.add_argument(
+        '--no-publish-package',
+        action='store_true',
+        default=False,
+        help='Skip repository serving, package publishing, and package '
+        'resolution.',
+    )
 
-    # Register arguments
     register_common_args(parser)
     register_device_args(parser)
     register_emulator_args(parser)
@@ -120,19 +121,45 @@ def main():
     register_serve_args(parser)
 
     # Treat unrecognized arguments as test specific arguments.
-    runner_args, test_args = parser.parse_known_args()
-    # Strip the '--' separator if it was captured in test_args, so we don't
+    runner_args, extra_args = parser.parse_known_args()
+    # Strip the '--' separator if it was captured in extra_args, so we don't
     # pass it as a literal argument to the target test binary.
-    if ['--'] == test_args[:1]:
-        test_args.pop(0)
-
+    if ['--'] == extra_args[:1]:
+        extra_args.pop(0)
     runner_args.device = runner_args.device or bool(runner_args.target_id)
+    return runner_args, extra_args
+
+
+def main():
+    """E2E method for installing packages and running a test."""
+    # Always add time stamps to the logs.
+    logging.basicConfig(format='%(levelname)s %(asctime)s %(message)s')
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        'test_type',
+        help='The type of test to run. Options include \'blink\', \'gpu\', '
+        'or in the case of executable tests, the test name.',
+    )
+    runner_args, test_args = parse_args(parser)
 
     use_orchestrate = (
         runner_args.orchestrate
         and not runner_args.device
+        and not runner_args.everlasting
+        and not runner_args.product
+        and not runner_args.product_bundle
+        and not runner_args.wait_for_log_pattern
+        and not runner_args.no_publish_package
         and get_host_arch() in {'x64', 'arm64'}
-        and support_orchestrate(runner_args.test_type)
+        and runner_args.test_type
+        not in {
+            'blink',
+            'gpu',
+            'perf',
+            'perf_gtest',
+            'webpage',
+        }
     )
 
     monitors.tag('fuchsia')
@@ -160,6 +187,8 @@ def main():
                     str(os.getpid()),
                 ]
                 packages = runner_args.packages or []
+                for package in packages:
+                    target_cmd.extend(['--packages', package])
             else:
                 target_cmd = [
                     os.path.join(
@@ -174,6 +203,12 @@ def main():
             target_cmd.extend(['--out-dir', runner_args.out_dir])
             if runner_args.logs_dir:
                 target_cmd.extend(['--logs-dir', runner_args.logs_dir])
+            if runner_args.code_coverage_dir:
+                target_cmd.extend(
+                    ['--code-coverage-dir', runner_args.code_coverage_dir]
+                )
+            if runner_args.test_realm:
+                target_cmd.extend(['--test-realm', runner_args.test_realm])
             if test_args:
                 target_cmd.extend(test_args)
             logging.info(
@@ -241,23 +276,24 @@ def main():
             runner_args.target_id,
         )
 
-        if package_deps:
-            if not runner_args.repo:
-                # Create a directory that serves as a temporary repository.
-                runner_args.repo = stack.enter_context(
-                    tempfile.TemporaryDirectory()
-                )
-                assert ensure_repository(runner_args), (
-                    'Must initialize a repository with a temporary folder.'
-                )
-                stack.enter_context(serve_repository(runner_args))
-            publish_packages(package_deps.values(), runner_args)
-            resolve_packages(package_deps.keys(), runner_args.target_id)
-        elif runner_args.repo:
-            # If there is a repo defined without packages, start the repo, so
-            # that the following runs can use it.
-            if ensure_repository(runner_args):
-                stack.enter_context(serve_repository(runner_args))
+        if not runner_args.no_publish_package:
+            if package_deps:
+                if not runner_args.repo:
+                    # Create a directory that serves as a temporary repository.
+                    runner_args.repo = stack.enter_context(
+                        tempfile.TemporaryDirectory()
+                    )
+                    assert ensure_repository(runner_args), (
+                        'Must initialize a repository with a temporary folder.'
+                    )
+                    stack.enter_context(serve_repository(runner_args))
+                publish_packages(package_deps.values(), runner_args)
+                resolve_packages(package_deps.keys(), runner_args.target_id)
+            elif runner_args.repo:
+                # If there is a repo defined without packages, start the repo,
+                # so that the following runs can use it.
+                if ensure_repository(runner_args):
+                    stack.enter_context(serve_repository(runner_args))
 
         return test_runner.run_test().returncode
 

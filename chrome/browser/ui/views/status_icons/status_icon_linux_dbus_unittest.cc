@@ -8,8 +8,12 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/task/single_thread_task_runner.h"
@@ -27,7 +31,9 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/gfx/image/image_skia.h"
+#include "ui/gfx/vector_icon_types.h"
 #include "ui/linux/status_icon_linux.h"
+#include "ui/menus/simple_menu_model.h"
 
 using testing::_;
 
@@ -36,11 +42,11 @@ namespace {
 class TestDelegate : public ui::StatusIconLinux::Delegate {
  public:
   void OnClick() override {}
-  bool HasClickAction() override { return false; }
+  bool HasClickAction() override { return has_click_action_; }
   const gfx::ImageSkia& GetImage() const override { return image_; }
-  const gfx::VectorIcon* GetIcon() const override { return nullptr; }
+  const gfx::VectorIcon* GetIcon() const override { return icon_; }
   const std::u16string& GetToolTip() const override { return tool_tip_; }
-  ui::MenuModel* GetMenuModel() const override { return nullptr; }
+  ui::MenuModel* GetMenuModel() const override { return menu_model_; }
   void OnImplInitializationFailed() override { failed_count_++; }
   void OnImplInitializationDelayed() override { delayed_count_++; }
   void OnImplInitialized() override { initialized_count_++; }
@@ -49,12 +55,21 @@ class TestDelegate : public ui::StatusIconLinux::Delegate {
   int delayed_count() const { return delayed_count_; }
   int initialized_count() const { return initialized_count_; }
 
+  void set_menu_model(ui::MenuModel* menu_model) { menu_model_ = menu_model; }
+  void set_has_click_action(bool has_click_action) {
+    has_click_action_ = has_click_action;
+  }
+  void set_icon(const gfx::VectorIcon* icon) { icon_ = icon; }
+
  private:
+  bool has_click_action_ = false;
   int failed_count_ = 0;
   int delayed_count_ = 0;
   int initialized_count_ = 0;
   gfx::ImageSkia image_;
   std::u16string tool_tip_;
+  raw_ptr<ui::MenuModel> menu_model_ = nullptr;
+  raw_ptr<const gfx::VectorIcon> icon_ = nullptr;
 };
 
 void OnBusProxyCall(bool watcher_has_owner,
@@ -542,4 +557,192 @@ TEST_F(StatusIconLinuxDbusTest, RegisterWhenHostRegistersLater) {
   EXPECT_EQ(registered_service, ":1.100");
   EXPECT_EQ(delegate.initialized_count(), 1);
   EXPECT_EQ(delegate.failed_count(), 0);
+}
+
+TEST_F(StatusIconLinuxDbusTest, RefreshSendsPropertiesNotLayout) {
+  EXPECT_CALL(*exported_item_object_, ExportMethod(_, _, _, _))
+      .WillRepeatedly(
+          [](const std::string& interface_name, const std::string& method_name,
+             dbus::ExportedObject::MethodCallCallback callback,
+             dbus::ExportedObject::OnExportedCallback on_exported_callback) {
+            std::move(on_exported_callback)
+                .Run(interface_name, method_name, true);
+          });
+
+  ui::SimpleMenuModel submenu(nullptr);
+  submenu.AddItem(5, u"Sub item");
+  ui::SimpleMenuModel menu_model(nullptr);
+  menu_model.AddItem(1, u"Item 1");
+  menu_model.AddItem(2, u"Item 2");
+
+  TestDelegate delegate;
+  delegate.set_menu_model(&menu_model);
+  auto status_icon = base::MakeRefCounted<StatusIconLinuxDbus>(bus_);
+  status_icon->SetDelegate(&delegate);
+  task_environment_.RunUntilIdle();
+
+  std::vector<std::string> menu_signals;
+  std::string last_signal;
+  EXPECT_CALL(*exported_menu_object_, SendSignal(_))
+      .WillRepeatedly([&](dbus::Signal* signal) {
+        menu_signals.push_back(signal->GetMember());
+        last_signal = signal->ToString();
+      });
+
+  // A property change is sent as an ItemsPropertiesUpdated signal.
+  menu_model.SetEnabledAt(1, false);
+  status_icon->RefreshPlatformContextMenu();
+  EXPECT_EQ(menu_signals, std::vector<std::string>{"ItemsPropertiesUpdated"});
+  EXPECT_NE(last_signal.find("enabled"), std::string::npos);
+
+  // A new model is sent as a LayoutUpdated signal.
+  menu_signals.clear();
+  menu_model.AddItem(3, u"Item 3");
+  status_icon->UpdatePlatformContextMenu(&menu_model);
+  EXPECT_EQ(menu_signals, std::vector<std::string>{"LayoutUpdated"});
+
+  // Properties of the new item can be updated too.
+  menu_signals.clear();
+  menu_model.SetLabel(2, u"New item 3");
+  status_icon->RefreshPlatformContextMenu();
+  EXPECT_EQ(menu_signals, std::vector<std::string>{"ItemsPropertiesUpdated"});
+  EXPECT_NE(last_signal.find("New item 3"), std::string::npos);
+
+  // A refresh without property changes sends nothing.
+  menu_signals.clear();
+  status_icon->RefreshPlatformContextMenu();
+  EXPECT_TRUE(menu_signals.empty());
+
+  // Properties of submenu items are updated too.
+  menu_model.AddSubMenu(4, u"Submenu", &submenu);
+  status_icon->UpdatePlatformContextMenu(&menu_model);
+  menu_signals.clear();
+  submenu.SetLabel(0, u"New sub item");
+  status_icon->RefreshPlatformContextMenu();
+  EXPECT_EQ(menu_signals, std::vector<std::string>{"ItemsPropertiesUpdated"});
+  EXPECT_NE(last_signal.find("New sub item"), std::string::npos);
+}
+
+// ItemIsMenu must be true when there is no click action, so that hosts show
+// the menu on a primary click instead of calling Activate().
+TEST_F(StatusIconLinuxDbusTest, ItemIsMenuWithoutClickAction) {
+  std::map<std::pair<std::string, std::string>,
+           dbus::ExportedObject::MethodCallCallback>
+      callbacks;
+  EXPECT_CALL(*exported_item_object_, ExportMethod(_, _, _, _))
+      .WillRepeatedly(
+          [&](const std::string& interface_name, const std::string& method_name,
+              dbus::ExportedObject::MethodCallCallback callback,
+              dbus::ExportedObject::OnExportedCallback on_exported_callback) {
+            callbacks[{interface_name, method_name}] = callback;
+            std::move(on_exported_callback)
+                .Run(interface_name, method_name, true);
+          });
+
+  TestDelegate delegate;
+  auto status_icon = base::MakeRefCounted<StatusIconLinuxDbus>(bus_);
+  status_icon->SetDelegate(&delegate);
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return delegate.initialized_count(); }));
+
+  auto get_callback = callbacks[{"org.freedesktop.DBus.Properties", "Get"}];
+  ASSERT_TRUE(get_callback);
+  auto get_item_is_menu = [&] {
+    dbus::MethodCall method_call("org.freedesktop.DBus.Properties", "Get");
+    method_call.SetSerial(1);
+    dbus::MessageWriter writer(&method_call);
+    writer.AppendString("org.kde.StatusNotifierItem");
+    writer.AppendString("ItemIsMenu");
+    base::test::TestFuture<std::unique_ptr<dbus::Response>> future;
+    get_callback.Run(&method_call, future.GetCallback());
+    std::unique_ptr<dbus::Response> response = future.Take();
+    EXPECT_TRUE(response);
+    bool value = false;
+    if (response) {
+      dbus::MessageReader reader(response.get());
+      EXPECT_TRUE(reader.PopVariantOfBool(&value));
+    }
+    return value;
+  };
+  EXPECT_TRUE(get_item_is_menu());
+
+  std::vector<std::string> property_signals;
+  EXPECT_CALL(*exported_item_object_, SendSignal(_))
+      .WillRepeatedly([&](dbus::Signal* signal) {
+        if (signal->GetMember() == "PropertiesChanged") {
+          property_signals.push_back(signal->ToString());
+        }
+      });
+
+  // Gaining a click action clears ItemIsMenu and notifies the host.
+  delegate.set_has_click_action(true);
+  status_icon->UpdatePlatformContextMenu(nullptr);
+  EXPECT_FALSE(get_item_is_menu());
+  ASSERT_FALSE(property_signals.empty());
+  EXPECT_NE(property_signals.back().find("ItemIsMenu"), std::string::npos);
+}
+
+// Vector icons are written as symbolic SVGs that fill with currentColor in the
+// "ColorScheme-Text" class, since KDE recolors only such elements.
+TEST_F(StatusIconLinuxDbusTest, VectorIconIsSymbolicSvg) {
+  std::map<std::pair<std::string, std::string>,
+           dbus::ExportedObject::MethodCallCallback>
+      callbacks;
+  EXPECT_CALL(*exported_item_object_, ExportMethod(_, _, _, _))
+      .WillRepeatedly(
+          [&](const std::string& interface_name, const std::string& method_name,
+              dbus::ExportedObject::MethodCallCallback callback,
+              dbus::ExportedObject::OnExportedCallback on_exported_callback) {
+            callbacks[{interface_name, method_name}] = callback;
+            std::move(on_exported_callback)
+                .Run(interface_name, method_name, true);
+          });
+
+  const gfx::PathElement path[] = {
+      gfx::CANVAS_DIMENSIONS, 16, gfx::MOVE_TO,   2,  2,
+      gfx::H_LINE_TO,         14, gfx::V_LINE_TO, 14, gfx::CLOSE};
+  const gfx::VectorIconRep reps[] = {{path}};
+  const gfx::VectorIcon icon(reps, std::size(reps), "test");
+
+  TestDelegate delegate;
+  delegate.set_icon(&icon);
+  auto status_icon = base::MakeRefCounted<StatusIconLinuxDbus>(bus_);
+  status_icon->SetDelegate(&delegate);
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return delegate.initialized_count(); }));
+
+  auto get_callback = callbacks[{"org.freedesktop.DBus.Properties", "Get"}];
+  ASSERT_TRUE(get_callback);
+  auto get_string_property = [&](const std::string& property) {
+    dbus::MethodCall method_call("org.freedesktop.DBus.Properties", "Get");
+    method_call.SetSerial(1);
+    dbus::MessageWriter writer(&method_call);
+    writer.AppendString("org.kde.StatusNotifierItem");
+    writer.AppendString(property);
+    base::test::TestFuture<std::unique_ptr<dbus::Response>> future;
+    get_callback.Run(&method_call, future.GetCallback());
+    std::unique_ptr<dbus::Response> response = future.Take();
+    std::string value;
+    if (response) {
+      dbus::MessageReader reader(response.get());
+      EXPECT_TRUE(reader.PopVariantOfString(&value));
+    }
+    return value;
+  };
+  // The icon file is written asynchronously.
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return !get_string_property("IconName").empty(); }));
+  const std::string icon_name = get_string_property("IconName");
+  ASSERT_TRUE(icon_name.ends_with("-symbolic"));
+
+  std::string svg;
+  ASSERT_TRUE(base::ReadFileToString(
+      base::FilePath(get_string_property("IconThemePath"))
+          .Append(icon_name + ".svg"),
+      &svg));
+  EXPECT_NE(svg.find("<style id=\"current-color-scheme\""), std::string::npos);
+  EXPECT_NE(svg.find("<g class=\"ColorScheme-Text\" fill=\"currentColor\">"),
+            std::string::npos);
+  EXPECT_NE(svg.find("<path"), std::string::npos);
+  EXPECT_NE(svg.find("</g></svg>"), std::string::npos);
 }

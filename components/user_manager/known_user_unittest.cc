@@ -32,11 +32,8 @@ constexpr AccountId::Literal kDefaultAccountId =
 std::optional<std::string> GetStringPrefValue(KnownUser* known_user,
                                               const AccountId& account_id,
                                               const char* pref_name) {
-  if (const std::string* value =
-          known_user->FindStringPath(account_id, pref_name)) {
-    return *value;
-  }
-  return std::nullopt;
+  return std::optional<std::string>(
+      known_user->FindStringPath(account_id, pref_name));
 }
 }  // namespace
 
@@ -262,9 +259,7 @@ TEST_F(KnownUserTest, FindGaiaIdForGaiaAccount) {
       AccountId::FromUserEmailGaiaId("account1@gmail.com", GaiaId("gaia_id"));
   known_user.SaveKnownUser(kAccountIdGaia);
 
-  const std::string* gaia_id = known_user.FindGaiaID(kAccountIdGaia);
-  ASSERT_TRUE(gaia_id);
-  EXPECT_EQ(*gaia_id, "gaia_id");
+  EXPECT_EQ(known_user.FindGaiaID(kAccountIdGaia), "gaia_id");
 }
 
 // TODO(crbug.com/40731309): Add tests for GetAccountId.
@@ -422,20 +417,6 @@ TEST_F(KnownUserTest, UserPinLength) {
   known_user.SetUserPinLength(kDefaultAccountId, 8);
 
   EXPECT_EQ(known_user.GetUserPinLength(kDefaultAccountId), 8);
-}
-
-TEST_F(KnownUserTest, PinAutosubmitBackfillNeeded) {
-  KnownUser known_user(local_state());
-  // If the pref is not set, returns true.
-  EXPECT_TRUE(known_user.PinAutosubmitIsBackfillNeeded(kDefaultAccountId));
-
-  known_user.PinAutosubmitSetBackfillNotNeeded(kDefaultAccountId);
-
-  EXPECT_FALSE(known_user.PinAutosubmitIsBackfillNeeded(kDefaultAccountId));
-
-  known_user.PinAutosubmitSetBackfillNeededForTests(kDefaultAccountId);
-
-  EXPECT_TRUE(known_user.PinAutosubmitIsBackfillNeeded(kDefaultAccountId));
 }
 
 TEST_F(KnownUserTest, PasswordSyncToken) {

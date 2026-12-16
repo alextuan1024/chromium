@@ -108,12 +108,6 @@ void ExtensionFrameHost::Request(mojom::RequestParamsPtr params,
       ->Dispatch(std::move(params), render_frame_host, std::move(callback));
 }
 
-void ExtensionFrameHost::ResponseAck(const base::Uuid& request_uuid) {
-  ExtensionWebContentsObserver::GetForWebContents(web_contents_)
-      ->dispatcher()
-      ->ProcessResponseAck(request_uuid);
-}
-
 void ExtensionFrameHost::WatchedPageChange(
     const std::vector<std::string>& css_selectors) {}
 
@@ -301,6 +295,21 @@ void ExtensionFrameHost::OpenChannelToTab(
       render_frame_host.GetBrowserContext(), &render_frame_host, port_id,
       tab_id, frame_id, document_id ? *document_id : std::string(),
       channel_type, channel_name, std::move(port), std::move(port_host));
+}
+
+void ExtensionFrameHost::OpenChannelToDriver(
+    const PortId& port_id,
+    mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
+    mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>
+        port_host) {
+  content::RenderFrameHost& render_frame_host = receivers_.CurrentTargetFrame();
+  auto* process = render_frame_host.GetProcess();
+  TRACE_EVENT("extensions", "ExtensionFrameHost::OpenChannelToDriver",
+              ChromeTrackEvent::kRenderProcessHost, *process);
+
+  MessageServiceApi::GetMessageService()->OpenChannelToDriver(
+      render_frame_host.GetBrowserContext(), &render_frame_host, port_id,
+      std::move(port), std::move(port_host));
 }
 
 }  // namespace extensions

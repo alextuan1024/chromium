@@ -7,16 +7,21 @@
 #include <string_view>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
+#include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "components/crx_file/id_util.h"
+#include "content/public/common/content_switches.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/extension_api.h"
 #include "extensions/common/extension_builder.h"
 #include "extensions/common/extension_features.h"
+#include "extensions/common/features/feature.h"
+#include "extensions/common/features/feature_provider.h"
 #include "extensions/common/manifest.h"
 #include "extensions/common/mojom/context_type.mojom.h"
 #include "extensions/common/mojom/event_dispatcher.mojom.h"
@@ -32,6 +37,7 @@
 #include "extensions/renderer/native_extension_bindings_system_test_base.h"
 #include "extensions/renderer/script_context.h"
 #include "extensions/renderer/script_context_set.h"
+#include "mojo/public/cpp/base/big_buffer.h"
 
 static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
 
@@ -156,6 +162,41 @@ TEST_F(NativeExtensionBindingsSystemUnittest, Basic) {
   EXPECT_EQ("20", GetStringPropertyFromObject(
                       web_request.As<v8::Object>(), context,
                       "MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES"));
+}
+
+TEST_F(NativeExtensionBindingsSystemUnittest, HandleJsonResponse) {
+  scoped_refptr<const Extension> extension =
+      ExtensionBuilder("foo").AddAPIPermission("idle").Build();
+  RegisterExtension(extension);
+
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Context> context = MainContext();
+
+  ScriptContext* script_context = CreateScriptContext(
+      context, extension.get(), mojom::ContextType::kPrivilegedExtension);
+  script_context->set_url(extension->url());
+
+  bindings_system()->UpdateBindingsForContext(script_context);
+
+  constexpr char kCallIdleQueryState[] =
+      "(function() {\n"
+      "  chrome.idle.queryState(30, function(state) {\n"
+      "    this.responseState = state;\n"
+      "  });\n"
+      "});";
+  v8::Local<v8::Function> call_idle_query_state =
+      FunctionFromString(context, kCallIdleQueryState);
+  RunFunctionOnGlobal(call_idle_query_state, context, 0, nullptr);
+  ASSERT_TRUE(has_last_params());
+
+  bindings_system()->HandleResponse(
+      last_params().request_id, true,
+      mojom::ResponseWrapper::NewJson(mojo_base::BigBuffer(
+          base::as_byte_span(std::string_view(R"("active")")))),
+      std::string());
+
+  EXPECT_EQ(R"("active")", GetStringPropertyFromObject(
+                               context->Global(), context, "responseState"));
 }
 
 TEST_F(NativeExtensionBindingsSystemUnittest, Events) {
@@ -1529,6 +1570,164 @@ TEST_F(NativeExtensionBindingsSystemBrowserUnittest,
                                                  .AddAPIPermission("debugger")
                                                  .Build();
   Verify(extension);
+}
+
+// Regression test for crbug.com/593541690: verifies that
+// ScriptContext::IsAnyFeatureAvailableToContext gates the "test" API behind
+// --test-type or (--extension-test-api-on-web-pages on kWebPage contexts).
+TEST_F(NativeExtensionBindingsSystemUnittest,
+       IsAnyFeatureAvailableForTestAPIGatedByCommandLine) {
+  const Feature* test_feature = FeatureProvider::GetAPIFeature("test");
+  ASSERT_TRUE(test_feature);
+
+  scoped_refptr<const Extension> extension = ExtensionBuilder("foo").Build();
+  RegisterExtension(extension);
+
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Context> webpage_context = MainContext();
+  v8::Local<v8::Context> extension_context = AddContext();
+
+  ScriptContext* webpage_script_context = CreateScriptContext(
+      webpage_context, nullptr, mojom::ContextType::kWebPage);
+  webpage_script_context->set_url(GURL("https://example.com/"));
+
+  ScriptContext* extension_script_context =
+      CreateScriptContext(extension_context, extension.get(),
+                          mojom::ContextType::kPrivilegedExtension);
+  extension_script_context->set_url(extension->url());
+
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      ::switches::kTestType);
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      switches::kExtensionTestApiOnWebPages);
+
+  EXPECT_FALSE(webpage_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+  EXPECT_FALSE(extension_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+
+  scoped_command_line.GetProcessCommandLine()->AppendSwitch(
+      switches::kExtensionTestApiOnWebPages);
+  EXPECT_TRUE(webpage_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+  EXPECT_FALSE(extension_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      switches::kExtensionTestApiOnWebPages);
+  scoped_command_line.GetProcessCommandLine()->AppendSwitch(
+      ::switches::kTestType);
+  EXPECT_TRUE(webpage_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+  EXPECT_TRUE(extension_script_context->IsAnyFeatureAvailableToContext(
+      *test_feature, CheckAliasStatus::NOT_ALLOWED));
+}
+
+// Regression test for crbug.com/593541690: verifies that GetAPIHelper /
+// CreateFullBinding will not instantiate the "test" API on a web page without
+// the required command-line switch, nor run its custom-binding script.
+TEST_F(NativeExtensionBindingsSystemUnittest,
+       TestAPINotInstantiatedWithoutSwitchOnWebPage) {
+  source_map()->RegisterModule("test",
+                               "globalThis.testBindingExecuted = true;");
+
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Context> context = MainContext();
+
+  ScriptContext* script_context =
+      CreateScriptContext(context, nullptr, mojom::ContextType::kWebPage);
+  script_context->set_url(GURL("https://example.com/"));
+
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      ::switches::kTestType);
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      switches::kExtensionTestApiOnWebPages);
+
+  bindings_system()->UpdateBindingsForContext(script_context);
+
+  v8::Local<v8::Object> test_api =
+      bindings_system()->GetAPIObjectForTesting(script_context, "test");
+  EXPECT_TRUE(test_api.IsEmpty());
+  EXPECT_FALSE(PropertyExists(context, "globalThis.testBindingExecuted"));
+
+  scoped_command_line.GetProcessCommandLine()->AppendSwitch(
+      switches::kExtensionTestApiOnWebPages);
+  test_api = bindings_system()->GetAPIObjectForTesting(script_context, "test");
+  EXPECT_FALSE(test_api.IsEmpty());
+  EXPECT_TRUE(PropertyExists(context, "globalThis.testBindingExecuted"));
+}
+
+// Regression test for crbug.com/593541690: verifies that CreateFullBinding /
+// GetAPIHelper refuses to instantiate internal APIs even when available in the
+// context.
+TEST_F(NativeExtensionBindingsSystemUnittest,
+       InternalAPINotInstantiatedViaGetAPIHelper) {
+  const Feature* internal_feature =
+      FeatureProvider::GetAPIFeature("webRequestInternal");
+  ASSERT_TRUE(internal_feature);
+  ASSERT_TRUE(internal_feature->IsInternal());
+
+  source_map()->RegisterModule("webRequestInternal",
+                               "globalThis.internalBindingExecuted = true;");
+
+  scoped_refptr<const Extension> extension = ExtensionBuilder("foo").Build();
+  RegisterExtension(extension);
+
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Context> context = MainContext();
+
+  ScriptContext* script_context = CreateScriptContext(
+      context, extension.get(), mojom::ContextType::kPrivilegedExtension);
+  script_context->set_url(extension->url());
+
+  ASSERT_TRUE(script_context->IsAnyFeatureAvailableToContext(
+      *internal_feature, CheckAliasStatus::NOT_ALLOWED));
+
+  bindings_system()->UpdateBindingsForContext(script_context);
+
+  v8::Local<v8::Object> internal_api =
+      bindings_system()->GetAPIObjectForTesting(script_context,
+                                                "webRequestInternal");
+  EXPECT_TRUE(internal_api.IsEmpty());
+  EXPECT_FALSE(PropertyExists(context, "globalThis.internalBindingExecuted"));
+}
+
+// Regression test for crbug.com/593541690: verifies that `CreateFullBinding()`
+// / `GetAPIHelper()` refuses to instantiate child features (such as functions
+// or events with a parent feature).
+TEST_F(NativeExtensionBindingsSystemUnittest,
+       ChildFeatureNotInstantiatedViaGetAPIHelper) {
+  const FeatureProvider* api_features = FeatureProvider::GetAPIFeatures();
+  const Feature* child_feature =
+      api_features->GetFeature("runtime.sendMessage");
+  ASSERT_TRUE(child_feature);
+  ASSERT_FALSE(child_feature->IsInternal());
+  ASSERT_NE(nullptr, api_features->GetParent(*child_feature));
+
+  source_map()->RegisterModule("runtime.sendMessage",
+                               "globalThis.childBindingExecuted = true;");
+
+  scoped_refptr<const Extension> extension = ExtensionBuilder("foo").Build();
+  RegisterExtension(extension);
+
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Context> context = MainContext();
+
+  ScriptContext* script_context = CreateScriptContext(
+      context, extension.get(), mojom::ContextType::kPrivilegedExtension);
+  script_context->set_url(extension->url());
+
+  ASSERT_TRUE(script_context->IsAnyFeatureAvailableToContext(
+      *child_feature, CheckAliasStatus::NOT_ALLOWED));
+
+  bindings_system()->UpdateBindingsForContext(script_context);
+
+  v8::Local<v8::Object> child_api = bindings_system()->GetAPIObjectForTesting(
+      script_context, "runtime.sendMessage");
+  EXPECT_TRUE(child_api.IsEmpty());
+  EXPECT_FALSE(PropertyExists(context, "globalThis.childBindingExecuted"));
 }
 
 }  // namespace extensions

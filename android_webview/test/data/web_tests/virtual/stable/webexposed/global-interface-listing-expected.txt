@@ -831,6 +831,7 @@ interface CSSPseudoElement
     attribute @@toStringTag
     getter element
     getter parent
+    getter selectorText
     getter type
     method constructor
     method pseudo
@@ -1911,6 +1912,9 @@ interface Document : Node
     method clear
     method close
     method constructor
+    method convertPointFromNode
+    method convertQuadFromNode
+    method convertRectFromNode
     method createAttribute
     method createAttributeNS
     method createCDATASection
@@ -1934,6 +1938,7 @@ interface Document : Node
     method exitPictureInPicture
     method exitPointerLock
     method getAnimations
+    method getBoxQuads
     method getElementById
     method getElementsByClassName
     method getElementsByName
@@ -2278,6 +2283,9 @@ interface Element : Node
     method closest
     method computedStyleMap
     method constructor
+    method convertPointFromNode
+    method convertQuadFromNode
+    method convertRectFromNode
     method getAnimations
     method getAttribute
     method getAttributeNS
@@ -2285,6 +2293,7 @@ interface Element : Node
     method getAttributeNode
     method getAttributeNodeNS
     method getBoundingClientRect
+    method getBoxQuads
     method getClientRects
     method getElementsByClassName
     method getElementsByTagName
@@ -7151,7 +7160,6 @@ interface RTCPeerConnection : EventTarget
     method close
     method constructor
     method createAnswer
-    method createDTMFSender
     method createDataChannel
     method createOffer
     method getConfiguration
@@ -9123,6 +9131,10 @@ interface Text : CharacterData
     getter assignedSlot
     getter wholeText
     method constructor
+    method convertPointFromNode
+    method convertQuadFromNode
+    method convertRectFromNode
+    method getBoxQuads
     method splitText
 interface TextDecoder
     attribute @@toStringTag
@@ -11334,7 +11346,6 @@ interface webkitRTCPeerConnection : EventTarget
     method close
     method constructor
     method createAnswer
-    method createDTMFSender
     method createDataChannel
     method createOffer
     method getConfiguration

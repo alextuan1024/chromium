@@ -32,6 +32,9 @@
 #include "content/browser/accessibility/browser_accessibility_state_impl_android.h"
 #include "content/browser/accessibility/text_formatting_metrics_android.h"
 #include "content/browser/android/render_widget_host_connector.h"
+#include "content/browser/renderer_host/frame_tree.h"
+#include "content/browser/renderer_host/frame_tree_node.h"
+#include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_view_android.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/public/browser/scoped_accessibility_mode.h"
@@ -43,14 +46,19 @@
 #include "ui/accessibility/ax_assistant_structure.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_node.h"
+#include "ui/accessibility/ax_node_data.h"
 #include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/ax_range.h"
 #include "ui/accessibility/ax_role_properties.h"
 #include "ui/accessibility/ax_selection.h"
+#include "ui/accessibility/ax_tree_data.h"
+#include "ui/accessibility/ax_tree_manager.h"
 #include "ui/accessibility/platform/ax_android_constants.h"
 #include "ui/accessibility/platform/browser_accessibility.h"
+#include "ui/accessibility/platform/browser_accessibility_manager.h"
 #include "ui/accessibility/platform/one_shot_accessibility_tree_search.h"
 #include "ui/events/android/motion_event_android.h"
+#include "url/gurl.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "content/public/android/content_jni_headers/AccessibilityNodeInfoBuilder_jni.h"
@@ -89,6 +97,70 @@ BrowserAccessibilityManagerAndroid* GetRootManagerIfMainFrameRoot(
 // correct predicate.
 using SearchKeyToPredicateMap =
     absl::flat_hash_map<std::u16string, ui::AccessibilityMatchPredicate>;
+
+// Test-only helper for AreAllChildTreesLoadedForTesting(), mirroring the
+// child-tree expectation predicate in dump_accessibility_browsertest_base.cc.
+bool ShouldHaveChildTree(const ui::AXNode& node) {
+  const ui::AXNodeData& data = node.data();
+  if (data.GetRestriction() == ax::mojom::Restriction::kDisabled) {
+    return false;
+  }
+
+  if (node.IsInvisibleOrIgnored()) {
+    return false;
+  }
+
+  // Check kChildTreeId alongside ui::IsIframe() because an iframe with an ARIA
+  // role (e.g. <iframe role="region">) won't have an iframe accessibility role.
+  if (data.HasStringAttribute(ax::mojom::StringAttribute::kChildTreeId)) {
+    return true;
+  }
+
+  return ui::IsIframe(node.GetRole());
+}
+
+// Test-only helper for AreAllChildTreesLoadedForTesting() that recursively
+// verifies all expected iframe/child trees are attached and loaded.
+bool AreAllChildTreesLoaded(
+    const ui::AXNode& node,
+    const absl::flat_hash_map<const ui::AXTreeManager*, const FrameTreeNode*>&
+        current_frame_nodes) {
+  size_t num_children = node.GetChildCountCrossingTreeBoundary();
+  if (!num_children && ShouldHaveChildTree(node)) {
+    return false;
+  }
+
+  const ui::AXTreeManager* node_manager = node.GetManager();
+  for (size_t i = 0; i < num_children; ++i) {
+    const ui::AXNode* child = node.GetChildAtIndexCrossingTreeBoundary(i);
+    if (!child) {
+      return false;
+    }
+    const ui::AXTreeManager* child_manager = child->GetManager();
+    if (!child_manager) {
+      return false;
+    }
+    if (child_manager != node_manager) {
+      const auto it = current_frame_nodes.find(child_manager);
+      if (it == current_frame_nodes.end() ||
+          !child_manager->GetTreeData().loaded) {
+        return false;
+      }
+      const FrameTreeNode* frame_node = it->second;
+      const GURL& expected_url = frame_node->current_url();
+      if (!expected_url.is_empty() && !expected_url.IsAboutBlank() &&
+          !expected_url.IsAboutSrcdoc() &&
+          !frame_node->current_frame_host()->IsErrorDocument() &&
+          child_manager->GetTreeData().url != expected_url.spec()) {
+        return false;
+      }
+    }
+    if (!AreAllChildTreesLoaded(*child, current_frame_nodes)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 int GetMaxContentChangedEventsToFire() {
   if (base::FeatureList::IsEnabled(
@@ -488,10 +560,10 @@ ScopedJavaLocalRef<jobject> ToJavaRangesMap(
     const std::optional<absl::flat_hash_map<CppKeyType, RangePairs>>&
         text_style_map,
     void (*SetJavaMapValue)(JNIEnv*,
-                            const jni_zero::JavaRef<jobject>&,
+                            jni_zero::JavaRef<jobject>,
                             JniWrapperType,
-                            const jni_zero::JavaRef<jintArray>&,
-                            const jni_zero::JavaRef<jintArray>&),
+                            jni_zero::JavaRef<jintArray>,
+                            jni_zero::JavaRef<jintArray>),
     base::RepeatingCallback<JavaType(CppConstructableType)> to_java_map_key,
     int* ranges_count) {
   if (!text_style_map) {
@@ -873,7 +945,7 @@ void WebContentsAccessibilityBase::DisableRendererAccessibility(JNIEnv* env) {
 
 void WebContentsAccessibilityBase::ReEnableRendererAccessibility(
     JNIEnv* env,
-    const JavaRef<jobject>& jweb_contents) {
+    JavaRef<jobject> jweb_contents) {
   // This method should only be called when |snapshot_root_manager_| is null,
   // which means this instance was constructed via a web contents and not an
   // AXTreeUpdate (e.g. for snapshots, frozen tabs, paint preview, etc).
@@ -1138,6 +1210,23 @@ void WebContentsAccessibilityBase::HandleScrolledToAnchor(int32_t unique_id) {
   Java_WebContentsAccessibilityImpl_handleScrolledToAnchor(env, obj, unique_id);
 }
 
+void WebContentsAccessibilityBase::HandleDialogPaneOpened(int32_t unique_id) {
+  // Skip firing `HandlePaneOpened()` when this dialog is already active or was
+  // already announced as the most recently opened dialog.
+  if (unique_id == active_dialog_unique_id_ ||
+      unique_id == last_opened_dialog_unique_id_) {
+    return;
+  }
+  last_opened_dialog_unique_id_ = unique_id;
+  HandlePaneOpened(unique_id);
+}
+
+void WebContentsAccessibilityBase::ClearLastOpenedDialog(int32_t unique_id) {
+  if (last_opened_dialog_unique_id_ == unique_id) {
+    last_opened_dialog_unique_id_ = ui::kAXAndroidInvalidViewId;
+  }
+}
+
 void WebContentsAccessibilityBase::HandlePaneOpened(int32_t unique_id) {
   JNIEnv* env = AttachCurrentThread();
   ScopedJavaLocalRef<jobject> obj = GetJavaObject(env);
@@ -1317,6 +1406,40 @@ bool WebContentsAccessibilityBase::HasScopedAXModeForTesting(JNIEnv* env) {
   return scoped_accessibility_mode_ != nullptr;
 }
 
+bool WebContentsAccessibilityBase::AreAllChildTreesLoadedForTesting(
+    JNIEnv* env) {
+  if (!web_contents_ || web_contents_->IsLoading()) {
+    return false;
+  }
+  BrowserAccessibilityManagerAndroid* manager =
+      GetRootBrowserAccessibilityManager();
+  if (!manager || !manager->GetTreeData().loaded) {
+    return false;
+  }
+  ui::BrowserAccessibility* root = manager->GetBrowserAccessibilityRoot();
+  if (!root || !root->node()) {
+    return false;
+  }
+  // Map each active frame's `ui::BrowserAccessibilityManager` to its
+  // `FrameTreeNode` so `AreAllChildTreesLoaded()` rejects stale trees from
+  // pending-delete `RenderFrameHost`s and verifies attached child trees against
+  // their committed URLs (mirroring
+  // `DumpAccessibilityTestBase::WaitForAllFramesLoaded()`). That prevents
+  // same-process frames reusing a `RenderFrameHost` from matching an initial
+  // `about:blank` tree with `loaded == true`, without requiring unattached or
+  // render-throttled frames to have loaded accessibility managers.
+  absl::flat_hash_map<const ui::AXTreeManager*, const FrameTreeNode*>
+      current_frame_nodes;
+  for (FrameTreeNode* frame_node :
+       web_contents_->GetPrimaryFrameTree().Nodes()) {
+    if (ui::BrowserAccessibilityManager* frame_manager =
+            frame_node->current_frame_host()->browser_accessibility_manager()) {
+      current_frame_nodes.emplace(frame_manager, frame_node);
+    }
+  }
+  return AreAllChildTreesLoaded(*root->node(), current_frame_nodes);
+}
+
 void WebContentsAccessibilityBase::HandleEndOfTestSignal() {
   JNIEnv* env = AttachCurrentThread();
   ScopedJavaLocalRef<jobject> obj = GetJavaObject(env);
@@ -1402,6 +1525,8 @@ bool WebContentsAccessibilityBase::OnHoverEventNoRenderer(JNIEnv* env,
 }
 
 void WebContentsAccessibilityBase::HandleNavigate(int32_t root_id) {
+  active_dialog_unique_id_ = ui::kAXAndroidInvalidViewId;
+  last_opened_dialog_unique_id_ = ui::kAXAndroidInvalidViewId;
   JNIEnv* env = AttachCurrentThread();
   ScopedJavaLocalRef<jobject> obj = GetJavaObject(env);
   if (obj.is_null()) {
@@ -1580,7 +1705,7 @@ static size_t ActualUnignoredChildCount(const ui::AXNode* node) {
 void WebContentsAccessibilityBase::UpdateAccessibilityNodeInfoBoundsRect(
     JNIEnv* env,
     const ScopedJavaLocalRef<jobject>& obj,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     int32_t unique_id,
     BrowserAccessibilityAndroid* node) {
   if (!GetRootBrowserAccessibilityManager()) {
@@ -1605,7 +1730,7 @@ void WebContentsAccessibilityBase::UpdateAccessibilityNodeInfoBoundsRect(
 
 bool WebContentsAccessibilityBase::UpdateCachedAccessibilityNodeInfo(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     int32_t unique_id) {
   BrowserAccessibilityManagerAndroid* root_manager =
       GetRootBrowserAccessibilityManager();
@@ -1637,7 +1762,7 @@ bool WebContentsAccessibilityBase::UpdateCachedAccessibilityNodeInfo(
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoChildIds(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1658,7 +1783,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoChildIds(
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoBooleanAttributes(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1678,7 +1803,7 @@ void WebContentsAccessibilityBase::
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoActionAttributes(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1698,7 +1823,7 @@ void WebContentsAccessibilityBase::
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoBaseAttributes(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node,
     int parent_id) {
@@ -1727,7 +1852,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoBaseAttributes(
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoTextWithFormatting(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1810,7 +1935,7 @@ void WebContentsAccessibilityBase::
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoTextWithoutFormatting(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1875,7 +2000,7 @@ void WebContentsAccessibilityBase::
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoText(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   if (::features::IsAccessibilityTextFormattingEnabled()) {
@@ -1888,7 +2013,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoText(
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoViewIdResourceName(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1903,7 +2028,7 @@ void WebContentsAccessibilityBase::
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoCollectionInfo(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1921,7 +2046,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoCollectionInfo(
 void WebContentsAccessibilityBase::
     PopulateAccessibilityNodeInfoCollectionItemInfo(
         JNIEnv* env,
-        const JavaRef<jobject>& info,
+        JavaRef<jobject> info,
         const ScopedJavaLocalRef<jobject>& obj,
         BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1939,7 +2064,7 @@ void WebContentsAccessibilityBase::
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoRangeInfo(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1960,7 +2085,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoRangeInfo(
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoPaneTitle(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -1975,7 +2100,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoPaneTitle(
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoSelection(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -2019,7 +2144,7 @@ void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoSelection(
 
 void WebContentsAccessibilityBase::PopulateAccessibilityNodeInfoMathAttributes(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     const ScopedJavaLocalRef<jobject>& obj,
     BrowserAccessibilityAndroid* node) {
   CHECK(!obj.is_null());
@@ -2143,7 +2268,7 @@ WebContentsAccessibilityBase::GetSelectionAsTextOffsetsForNode(
 
 bool WebContentsAccessibilityBase::PopulateAccessibilityNodeInfo(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     int32_t unique_id) {
   if (!GetRootBrowserAccessibilityManager()) {
     return false;
@@ -2193,7 +2318,7 @@ bool WebContentsAccessibilityBase::PopulateAccessibilityNodeInfo(
 
 bool WebContentsAccessibilityBase::PopulateAccessibilityEvent(
     JNIEnv* env,
-    const JavaRef<jobject>& event,
+    JavaRef<jobject> event,
     int32_t unique_id,
     int32_t event_type) {
   BrowserAccessibilityAndroid* node = GetAXFromUniqueID(unique_id);
@@ -2343,7 +2468,10 @@ int32_t WebContentsAccessibilityBase::GetFocus(JNIEnv* env) {
   }
 
   ui::BrowserAccessibility* current_focus = root_manager->GetFocus();
-  if (!current_focus) {
+  // Return `ui::kInvalidAXNodeID` for ignored nodes because
+  // `PopulateAccessibilityNodeInfo()` rejects them and an ancestor does not
+  // hold input focus.
+  if (!current_focus || current_focus->IsIgnored()) {
     return ui::kInvalidAXNodeID;
   }
   return static_cast<BrowserAccessibilityAndroid*>(current_focus)
@@ -2362,10 +2490,9 @@ bool WebContentsAccessibilityBase::ScrollToMakeNodeVisible(JNIEnv* env,
   return true;
 }
 
-bool WebContentsAccessibilityBase::SetTextFieldValue(
-    JNIEnv* env,
-    int32_t unique_id,
-    const JavaRef<jstring>& value) {
+bool WebContentsAccessibilityBase::SetTextFieldValue(JNIEnv* env,
+                                                     int32_t unique_id,
+                                                     JavaRef<jstring> value) {
   BrowserAccessibilityAndroid* node = GetAXFromUniqueID(unique_id);
   if (!node) {
     return false;
@@ -2580,7 +2707,7 @@ void WebContentsAccessibilityBase::OnTooltipCleared() {
 int32_t WebContentsAccessibilityBase::FindElementType(
     JNIEnv* env,
     int32_t start_id,
-    const JavaRef<jstring>& element_type_str,
+    JavaRef<jstring> element_type_str,
     bool forwards,
     bool can_wrap_to_last_element,
     bool use_default_predicate,
@@ -2852,11 +2979,16 @@ void WebContentsAccessibilityBase::MoveAccessibilityFocus(
     if (active_dialog_unique_id_ != ui::kAXAndroidInvalidViewId) {
       HandlePaneClosed(active_dialog_unique_id_);
     }
-    if (new_dialog_id != ui::kAXAndroidInvalidViewId) {
+    if (new_dialog_id != ui::kAXAndroidInvalidViewId &&
+        new_dialog_id != last_opened_dialog_unique_id_) {
       HandlePaneOpened(new_dialog_id);
     }
     active_dialog_unique_id_ = new_dialog_id;
   }
+  // Sync `last_opened_dialog_unique_id_` to the focus target's dialog. If a
+  // non-modal dialog appeared and focus then moves elsewhere, this resets
+  // deduplication so entering that dialog later still announces it.
+  last_opened_dialog_unique_id_ = new_dialog_id;
 
   node->manager()->SetAccessibilityFocus(*node);
 
@@ -3060,7 +3192,7 @@ WebContentsAccessibilityBase::GetCharacterBoundingBoxes(JNIEnv* env,
 
 bool WebContentsAccessibilityBase::GetImageData(
     JNIEnv* env,
-    const JavaRef<jobject>& info,
+    JavaRef<jobject> info,
     int32_t unique_id,
     bool has_sent_previous_request) {
   BrowserAccessibilityManagerAndroid* root_manager =
@@ -3133,7 +3265,7 @@ int32_t WebContentsAccessibilityBase::GetPaintOrder(JNIEnv* env,
 void WebContentsAccessibilityBase::RequestLayoutBasedActions(
     JNIEnv* env,
     int32_t unique_id,
-    const JavaRef<jobject>& info) {
+    JavaRef<jobject> info) {
   ui::BrowserAccessibility* node = GetAXFromUniqueID(unique_id);
   if (!node) {
     return;
@@ -3300,7 +3432,7 @@ static int64_t JNI_WebContentsAccessibilityImpl_InitWithAXTree(
 
 static int64_t JNI_WebContentsAccessibilityImpl_Init(
     JNIEnv* env,
-    const JavaRef<jobject>& jweb_contents) {
+    JavaRef<jobject> jweb_contents) {
   WebContents* web_contents = WebContents::FromJavaWebContents(jweb_contents);
   // TODO(crbug.com/584572674): CHECK-exclusion:  Convert to a CHECK once we are
   // confident it won't be triggered.

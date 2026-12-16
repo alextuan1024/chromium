@@ -6,6 +6,7 @@
 
 #include "base/check.h"
 #include "base/notreached.h"
+#include "chrome/browser/ash/login/oobe_metrics_helper.h"
 #include "chrome/browser/ash/login/wizard_controller.h"
 #include "chrome/browser/global_features.h"
 #include "chrome/browser/ui/webui/ash/login/user_creation_screen_handler.h"
@@ -106,6 +107,9 @@ void FakeLoginDisplayHost::StartWizard(OobeScreenId first_screen) {
             ->device_restriction_schedule_controller(),
         multi_user_sign_in_policy_controller_.get(),
         TestingBrowserProcess::GetGlobal()->platform_part()->GetSystemClock(),
+        TestingBrowserProcess::GetGlobal()
+            ->platform_part()
+            ->GetTimezoneResolverManager(),
         wizard_context_.get());
 
     fake_screen_ = std::make_unique<FakeBaseScreen>(first_screen);

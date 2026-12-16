@@ -430,6 +430,9 @@ class CORE_EXPORT StyleCascade {
       FunctionContext* function_context,
       CascadeResolver& resolver);
 
+  CSSVariableData* LookupAndApplyMixinParameter(const AtomicString&,
+                                                CascadeResolver&);
+
   const CSSValue* ResolveSubstitutions(const CSSProperty&,
                                        const CSSValue&,
                                        const TreeScope*,
@@ -545,9 +548,17 @@ class CORE_EXPORT StyleCascade {
     // Parent stack frame (for dynamic scoping).
     FunctionContext* parent = nullptr;
 
+    // Mixin frames read inherited parameter properties on demand.
+    const MixinParameterBindings* mixin_parameters = nullptr;
+    const String* initializing_parameter = nullptr;
+
     // CSS random() might differ between custom functions invocations, we
     // use this counter to keep track of different invocations.
     wtf_size_t invocation_count = 0;
+
+    // Set if any typed evaluation in this frame resolved attr()-tainted data,
+    // even if the type then rejected it.
+    bool is_attr_tainted = false;
   };
 
   // The Resolve*Into functions either resolve dependencies, append to the
@@ -605,6 +616,12 @@ class CORE_EXPORT StyleCascade {
                         const CSSParserContext&,
                         FunctionContext*,
                         TokenSequence&);
+  bool ResolveRandomItemInto(CSSParserTokenStream&,
+                             const TreeScope*,
+                             CascadeResolver&,
+                             const CSSParserContext&,
+                             FunctionContext*,
+                             TokenSequence&);
 
   // Returns whatever var(`property_name`) would return (and triggers the same
   // side-effects). Useful for evaluating the left hand side of e.g.
@@ -667,6 +684,8 @@ class CORE_EXPORT StyleCascade {
   // entry. Normally inserts the result into function_arguments, but if
   // default_value was used (because substitution failed), will insert into
   // unresolved_defaults instead (see ResolveUnresolvedFunctionDefaults()).
+  // Sets `is_attr_tainted` if the argument involved attr()-tainted data,
+  // even if the argument was then rejected by `type`.
   void ResolveFunctionParameter(
       const String& name,
       CSSVariableData* argument_data,
@@ -677,7 +696,8 @@ class CORE_EXPORT StyleCascade {
       const CSSParserContext& context,
       FunctionContext* function_context,
       HeapHashMap<String, Member<CSSVariableData>>& function_arguments,
-      HeapHashMap<String, Member<CSSVariableData>>& unresolved_defaults);
+      HeapHashMap<String, Member<CSSVariableData>>& unresolved_defaults,
+      bool& is_attr_tainted);
 
   // Resolve default values after all other parameters have been resolved
   // (as they can refer to other parameters). Returns false if a cycle
@@ -690,7 +710,8 @@ class CORE_EXPORT StyleCascade {
       FunctionContext* function_context,
       CascadeResolver& resolver,
       const CSSParserContext* context,
-      HeapHashMap<String, Member<CSSVariableData>>& function_arguments);
+      HeapHashMap<String, Member<CSSVariableData>>& function_arguments,
+      bool& is_attr_tainted);
 
   // If `data` is non-nullptr, append that to `out`. Otherwise, consume
   // a fallback from the stream (starting with a kCommaToken),
@@ -706,13 +727,16 @@ class CORE_EXPORT StyleCascade {
                               FunctionContext*,
                               TokenSequence& out);
 
+  // Sets `is_attr_tainted` if the resolved value is attr()-tainted and checked
+  // against a non-universal `type`, even if `type` then rejects it.
   CSSVariableData* ResolveTypedExpression(CSSVariableData& unresolved,
                                           const TreeScope*,
                                           const CSSSyntaxDefinition* type,
                                           CascadeResolver&,
                                           const CSSParserContext&,
                                           FunctionContext*,
-                                          CSSParserLocalContext&);
+                                          CSSParserLocalContext&,
+                                          bool& is_attr_tainted);
 
   // Find the type associated with a given local variable (or custom property).
   // The return value may be a pointer directly into a PropertyRegistration;
@@ -783,7 +807,8 @@ class CORE_EXPORT StyleCascade {
 
   CSSVariableData* GetVariableData(const CustomProperty&) const;
   CSSVariableData* GetEnvironmentVariable(const AtomicString&,
-                                          Vector<unsigned>) const;
+                                          Vector<unsigned>,
+                                          const CSSParserContext&) const;
   const CSSParserContext* GetParserContext(const CSSUnparsedDeclarationValue&);
   static CSSParserLocalContext GetCSSParserLocalContext(
       FunctionContext* function_context,

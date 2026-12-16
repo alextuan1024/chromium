@@ -106,7 +106,7 @@ typedef NS_ENUM(NSInteger, GeminiCancelType) {
 - (void)didSwitchToViewState:(ios::provider::GeminiViewState)viewState
                    sessionID:(NSString*)sessionID
               conversationID:(NSString*)conversationID;
-@optional
+
 // Called when the processing status changes with a dormant reason and optional
 // error details.
 - (void)didUpdateProcessingStatus:(ios::provider::GeminiClientMode)processStatus
@@ -128,14 +128,6 @@ typedef NS_ENUM(NSInteger, GeminiCancelType) {
 - (void)didUpdateProcessingStatus:(ios::provider::GeminiClientMode)processStatus
                         sessionID:(NSString*)sessionID
                    conversationID:(NSString*)conversationID;
-
-// TODO(crbug.com/504596190): Remove this method when internal code doesn't use
-// anymore.
-// Called when the Live processing status changes.
-- (void)didChangeLiveProcessStatus:
-            (ios::provider::GeminiClientMode)processStatus
-                         sessionID:(NSString*)sessionID
-                    conversationID:(NSString*)conversationID;
 
 // Called when gemini response is cancelled.
 - (void)responseCancelledWithReason:(GeminiCancelType)reason
@@ -218,8 +210,22 @@ typedef NS_ENUM(NSInteger, GeminiCancelType) {
 // Called when the Nano Banana attachment selection in the input plate changes.
 - (void)inputPlateDidChangeNanoBananaAttachment:(BOOL)isSelected;
 
+// Called when a discovery banner of `bannerType` (e.g. the personalization
+// notice) is shown above the input plate for `conversationID`.
+- (void)didPresentDiscoveryBannerWithType:
+            (ios::provider::GeminiDiscoveryBannerType)bannerType
+                           conversationID:(NSString*)conversationID;
+
+// Called when a previously presented discovery banner of `bannerType` is fully
+// dismissed for `conversationID`, either because the user acknowledged it or
+// because the zero state was torn down (e.g. on query submission).
+- (void)didDismissDiscoveryBannerWithType:
+            (ios::provider::GeminiDiscoveryBannerType)bannerType
+                           conversationID:(NSString*)conversationID;
+
 #pragma mark - Chat Message Interception
 
+@optional
 // Called on the main thread when the user submits a chat message, before it is
 // sent to Gemini. `completion` must be called exactly once, on the main thread,
 // and currently synchronously as the Gemini SDK does not yet support
@@ -227,13 +233,14 @@ typedef NS_ENUM(NSInteger, GeminiCancelType) {
 // set to NO, sends the message normally.
 // Intentionally optional so that the ios_internal bridge and implementations
 // can land independently.
-// TODO(crbug.com/567036317): Make required once the API is finalized.
+// TODO(crbug.com/501043031): Make required once the API is finalized.
 - (void)handleChatMessageRequest:(GeminiChatMessageRequest*)request
                       completion:(void (^)(GeminiChatMessageResponse* response))
                                      completion;
 
 #pragma mark - Snackbars
 
+@required
 // Called when the Gemini SDK requests presenting a snackbar.
 - (void)showSnackbar:(GeminiSnackbar*)snackbar;
 

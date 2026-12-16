@@ -48,6 +48,9 @@ class PasswordGenerationManager {
   // Returns true iff the generated password was presaved.
   bool HasGeneratedPassword() const { return presaved_.has_value(); }
 
+  // Returns true iff password generation was accepted and sent to the renderer.
+  bool IsGenerationAccepted() const { return generation_accepted_; }
+
   const PasswordString& generated_password() const {
     return presaved_->password_value;
   }
@@ -66,18 +69,15 @@ class PasswordGenerationManager {
   // - The actual form submission doesn't succeed for some reason.
   void GeneratedPasswordAccepted(
       PasswordForm generated,
-      const std::vector<raw_ptr<const PasswordForm, VectorExperimental>>&
-          non_federated_matches,
-      const std::vector<raw_ptr<const PasswordForm, VectorExperimental>>&
-          federated_matches,
+      const std::vector<raw_ptr<const PasswordForm>>& non_federated_matches,
+      const std::vector<raw_ptr<const PasswordForm>>& federated_matches,
       PasswordForm::Store store_for_saving,
       base::WeakPtr<PasswordManagerDriver> driver);
 
   // Called when generated password is accepted or changed by user.
   void PresaveGeneratedPassword(
       PasswordForm generated,
-      const std::vector<raw_ptr<const PasswordForm, VectorExperimental>>&
-          matches,
+      const std::vector<raw_ptr<const PasswordForm>>& matches,
       FormSaver* form_saver);
 
   // Signals that the user cancels password generation.
@@ -103,6 +103,8 @@ class PasswordGenerationManager {
   std::optional<PasswordForm> presaved_;
   // Stores the initially generated password, i.e. before any user edits.
   PasswordString initial_generated_password_;
+  // True once generation acceptance (including any conflict prompt) completed.
+  bool generation_accepted_ = false;
   // Used to produce callbacks.
   base::WeakPtrFactory<PasswordGenerationManager> weak_factory_{this};
 };

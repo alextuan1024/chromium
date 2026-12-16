@@ -187,7 +187,9 @@ void CredentialManagerPendingRequestTask::OnFetchCompleted() {
 void CredentialManagerPendingRequestTask::ProcessForms(
     std::vector<std::unique_ptr<PasswordForm>> results) {
   using metrics_util::LogCredentialManagerGetResult;
-  if (delegate_->GetOrigin() != origin_) {
+  if (delegate_->GetOrigin() != origin_ ||
+      !delegate_->client()->IsFillingEnabled(origin_) ||
+      delegate_->client()->HasActorTaskOnTab()) {
     LogCredentialManagerGetResult(
         metrics_util::CredentialManagerGetResult::kNone, mediation_);
     delegate_->SendCredential(std::move(send_callback_), CredentialInfo());
@@ -233,11 +235,22 @@ void CredentialManagerPendingRequestTask::ProcessForms(
       !password_bubble_experiment::ShouldShowAutoSignInPromptFirstRunExperience(
           delegate_->client()->GetPrefs())) {
     auto info = PasswordFormToCredentialInfo(*results[0]);
-    delegate_->client()->NotifyUserAutoSignin(std::move(results), origin_);
     base::RecordAction(base::UserMetricsAction("CredentialManager_Autosignin"));
     LogCredentialManagerGetResult(
         metrics_util::CredentialManagerGetResult::kAutoSignIn, mediation_);
+    if (info.type == CredentialType::CREDENTIAL_TYPE_FEDERATED) {
+      metrics_util::LogCredentialManagerFederatedCredentialGet(
+          metrics_util::CredentialManagerFederatedCredentialGet::
+              kReturnedViaAutoSignIn);
+    }
+    // `SendCredential()` deletes `this`, and showing the auto sign-in
+    // notification may synchronously destroy the client's owner (e.g. the tab).
+    // Notify last, using only local state, and do not touch anything
+    // afterwards.
+    PasswordManagerClient* client = delegate_->client();
+    const url::Origin origin = origin_;
     delegate_->SendCredential(std::move(send_callback_), info);
+    client->NotifyUserAutoSignin(std::move(results), origin);
     return;
   }
 
@@ -287,16 +300,26 @@ void CredentialManagerPendingRequestTask::ProcessForms(
     return;
   }
 
-  if (!delegate_->client()->PromptUserToChooseCredentials(
+  const bool has_federated_credential = std::ranges::any_of(
+      results, [](const std::unique_ptr<PasswordForm>& form) {
+        return form->IsFederatedCredential();
+      });
+  if (delegate_->client()->PromptUserToChooseCredentials(
           std::move(results), origin_,
           base::BindOnce(&CredentialManagerPendingRequestTask::SendPasswordForm,
                          weak_ptr_factory_.GetWeakPtr()))) {
-    // Since PromptUserToChooseCredentials() does not invoke the callback when
-    // returning false, `send_callback_` has not been run in this branch yet.
-    LogCredentialManagerGetResult(
-        metrics_util::CredentialManagerGetResult::kNone, mediation_);
-    delegate_->SendCredential(std::move(send_callback_), CredentialInfo());
+    if (has_federated_credential) {
+      metrics_util::LogCredentialManagerFederatedCredentialGet(
+          metrics_util::CredentialManagerFederatedCredentialGet::
+              kAccountChooserShown);
+    }
+    return;
   }
+  // Since `PromptUserToChooseCredentials()` does not invoke the callback when
+  // returning false, `send_callback_` has not been run in this branch yet.
+  LogCredentialManagerGetResult(metrics_util::CredentialManagerGetResult::kNone,
+                                mediation_);
+  delegate_->SendCredential(std::move(send_callback_), CredentialInfo());
 }
 
 void CredentialManagerPendingRequestTask::SendPasswordForm(

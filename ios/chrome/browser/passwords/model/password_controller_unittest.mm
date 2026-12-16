@@ -52,7 +52,6 @@
 #import "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #import "components/sync_preferences/testing_pref_service_syncable.h"
 #import "ios/chrome/browser/autofill/form_input_accessory/coordinator/form_input_accessory_mediator.h"
-#import "ios/chrome/browser/autofill/model/features.h"
 #import "ios/chrome/browser/autofill/model/form_suggestion_controller.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_manager_ios.h"
@@ -268,11 +267,6 @@ struct TestPasswordFormData {
            accessoryViewUpdateBlock:wrappedBlock];
 }
 
-// This method is kept for the stateful path.
-- (void)updateKeyboardWithSuggestions:(NSArray*)suggestions {
-  self.suggestions = suggestions;
-}
-
 @end
 
 class PasswordControllerTest : public PlatformTest {
@@ -452,7 +446,8 @@ class PasswordControllerTest : public PlatformTest {
     autofill::PasswordFormGenerationData generation_data = {form_id, field_id,
                                                             FieldRendererId()};
     [passwordController_.sharedPasswordController
-        formEligibleForGenerationFound:generation_data];
+        formEligibleForGenerationFound:generation_data
+                            forFrameId:GetMainWebFrameId()];
     __block BOOL block_was_called = NO;
     [passwordController_.sharedPasswordController
         injectGeneratedPasswordForFormId:FormRendererId(1)
@@ -650,18 +645,16 @@ void PasswordControllerTest::FillFormAndValidate(TestPasswordFormData test_data,
                   payload:autofill::Suggestion::Payload()
            requiresReauth:NO];
 
-  if (base::FeatureList::IsEnabled(kStatelessFormSuggestionController)) {
-    autofill::FormActivityParams params;
-    params.form_name = test_data.form_name;
-    params.form_renderer_id = FormRendererId(test_data.form_renderer_id);
-    params.field_identifier = test_data.username_element;
-    params.field_renderer_id = FieldRendererId(test_data.username_renderer_id);
-    params.frame_id = frame->GetFrameId();
-    suggestion =
-        [FormSuggestion copy:suggestion
-                andSetParams:params
-                    provider:passwordController_.sharedPasswordController];
-  }
+  autofill::FormActivityParams params;
+  params.form_name = test_data.form_name;
+  params.form_renderer_id = FormRendererId(test_data.form_renderer_id);
+  params.field_identifier = test_data.username_element;
+  params.field_renderer_id = FieldRendererId(test_data.username_renderer_id);
+  params.frame_id = frame->GetFrameId();
+  suggestion =
+      [FormSuggestion copy:suggestion
+              andSetParams:params
+                  provider:passwordController_.sharedPasswordController];
 
   SuggestionHandledCompletion completion = ^{
     block_was_called = YES;
@@ -2322,6 +2315,29 @@ TEST_F(PasswordControllerTest, PasswordManagerManualFillingAssistanceMetric) {
 
   histogram_tester.ExpectUniqueSample("PasswordManager.FillingAssistance",
                                       FillingAssistance::kManual, 1);
+}
+
+// Verifies that `-webStateDestroyed:` disconnects the shared controller before
+// resetting the password manager.
+TEST_F(PasswordControllerTest,
+       WebStateDestroyedDisconnectsSharedControllerBeforeResettingManager) {
+  ASSERT_NE(passwordController_.passwordManager, nullptr);
+  ASSERT_EQ(passwordController_.sharedPasswordController.formHelper.delegate,
+            passwordController_.sharedPasswordController);
+
+  weak_client_ = nullptr;
+  [passwordController_ webStateDestroyed:web_state()];
+
+  EXPECT_EQ(passwordController_.passwordManager, nullptr);
+  EXPECT_EQ(passwordController_.sharedPasswordController.formHelper.delegate,
+            nil);
+
+  // Calling `-webStateDestroyed:` on the already-disconnected shared controller
+  // must be a safe no-op.
+  [passwordController_.sharedPasswordController webStateDestroyed:web_state()];
+
+  // Complete WebState destruction cleanly.
+  web_state_.reset();
 }
 
 // Test case data for form submission detection testing after form removals.

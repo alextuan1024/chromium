@@ -7,6 +7,7 @@
 #import <memory>
 #import <optional>
 #import <string>
+#import <vector>
 
 #import "base/feature_list.h"
 #import "base/functional/bind.h"
@@ -256,7 +257,6 @@ web::WebUIIOSDataSource* CreatePolicyUIHtmlSource(ProfileIOS* profile) {
 PolicyUI::PolicyUI(web::WebUIIOS* web_ui, const std::string& host)
     : web::WebUIIOSController(web_ui, host) {
   ProfileIOS* profile = ProfileIOS::FromWebUIIOS(web_ui);
-  web_ui->AddMessageHandler(std::make_unique<PolicyUIHandler>(profile));
   web::WebUIIOSDataSource::Add(profile, CreatePolicyUIHtmlSource(profile));
 
   if (base::FeatureList::IsEnabled(
@@ -264,6 +264,8 @@ PolicyUI::PolicyUI(web::WebUIIOS* web_ui, const std::string& host)
     web_ui->GetWebState()->GetInterfaceBinderForMainFrame()->AddInterface(
         base::BindRepeating(&PolicyUI::BindInterface,
                             weak_ptr_factory_.GetWeakPtr()));
+  } else {
+    web_ui->AddMessageHandler(std::make_unique<PolicyUIHandler>(profile));
   }
 }
 
@@ -304,6 +306,25 @@ base::Value PolicyUI::GetSchema(ProfileIOS* profile) {
                                                                chrome_schema));
 
   return base::Value(std::move(dict));
+}
+
+// static
+policy::utils::PolicySchemaMap PolicyUI::GetSchemaMojo(ProfileIOS* profile) {
+  policy::utils::PolicySchemaMap schema_map;
+
+  policy::Schema chrome_schema =
+      policy::Schema::Wrap(policy::GetChromeSchemaData());
+  base::ListValue policy_names_list = GetChromePolicyNames(profile);
+  std::vector<std::string> policy_names;
+  policy_names.reserve(policy_names_list.size());
+  for (const auto& name : policy_names_list) {
+    policy_names.emplace_back(name.GetString());
+  }
+
+  // "chrome" is the only namespace on iOS.
+  schema_map.emplace("chrome", policy::utils::GetPolicyNameToTypeMappingMojo(
+                                   policy_names, chrome_schema));
+  return schema_map;
 }
 
 void PolicyUI::BindInterface(

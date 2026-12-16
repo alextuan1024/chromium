@@ -17,6 +17,7 @@
 #include "chrome/browser/ui/webui/theme_colors_source_manager.h"
 #include "chrome/browser/ui/webui/theme_colors_source_manager_factory.h"
 #include "chrome/browser/ui/webui/theme_source.h"
+#include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
 #include "chrome/common/buildflags.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
@@ -29,7 +30,9 @@
 #include "content/public/browser/web_ui.h"
 #include "content/public/browser/web_ui_data_source.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/webui/webui_util.h"
+#include "url/origin.h"
 
 #if !BUILDFLAG(OPTIMIZE_WEBUI)
 #include "chrome/grit/tab_strip_api_resources_map.h"
@@ -110,6 +113,10 @@ bool TabStripNtbUIConfig::IsWebUIEnabled(
       chrome::android::kAndroidNewTabButtonTabstripWebUI);
 }
 
+bool TabStripNtbUIConfig::IsInitialWebUI() const {
+  return true;
+}
+
 TabStripNtbUI::TabStripNtbUI(content::WebUI* web_ui)
     : TopChromeWebUIController(web_ui,
                                /*enable_chrome_send=*/false,
@@ -129,6 +136,10 @@ TabStripNtbUI::TabStripNtbUI(content::WebUI* web_ui)
 #endif  // !BUILDFLAG(OPTIMIZE_WEBUI)
 
   source->AddLocalizedString("newTabButtonAccName", IDS_ACCNAME_NEWTAB);
+  // Default empty fallback when versioned `colors.css` is disabled or outside
+  // InitialWebUI; overwritten in `PopulateLocalResourceLoaderConfig()` when
+  // enabled.
+  source->AddString(ThemeColorsSourceManager::kColorsCssVersionParamKey, "");
 
   TabStripServiceUserData::GetOrCreateForWebContents(web_ui->GetWebContents())
       ->Connect(tab_strip_client_end_.InitWithNewPipeAndPassReceiver());
@@ -178,13 +189,17 @@ void TabStripNtbUI::PopulateLocalResourceLoaderConfig(
     const url::Origin& requesting_origin) {
   TRACE_EVENT("ui", "TabStripNtbUI::PopulateLocalResourceLoaderConfig");
   auto* theme_colors_manager = ThemeColorsSourceManagerFactory::GetForProfile(
-      Profile::FromWebUI(web_ui()));
+      webui::GetUserProfile(web_ui()->GetWebContents()));
   // Without a manager the stylesheet is still fetched over the network.
   if (!theme_colors_manager) {
     return;
   }
+  content::WebContents* web_contents = web_ui()->GetWebContents();
+  const bool use_versioned_url =
+      base::FeatureList::IsEnabled(features::kWebUIVersionedColorsCss) &&
+      web_contents->IsForInitialWebUI();
   theme_colors_manager->PopulateLocalResourceLoaderConfig(
-      config, requesting_origin, web_ui()->GetWebContents());
+      config, requesting_origin, web_contents, use_versioned_url);
 }
 
 WEB_UI_CONTROLLER_TYPE_IMPL(TabStripNtbUI)

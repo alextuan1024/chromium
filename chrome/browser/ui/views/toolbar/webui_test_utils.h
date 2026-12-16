@@ -58,6 +58,16 @@ void WaitUntilInitialWebUIPaintAndFlushMetricsForTesting(
 // Waits until the InitialWebUIManager says the toolbar is ready.
 void WaitForInitialWebUIToolbar(BrowserWindowInterface* browser);
 
+// Focuses the inline toolbar Omnibox and selects all of its current text
+// without modifying it (e.g. to copy the current tab's URL). `browser`'s
+// widget must already be active, and the Omnibox must not already be focused
+// with a user-modified or partial selection (`ui_version != 0` on the WebUI
+// side). When the Omnibox is hosted in the WebUI toolbar (without full-popup
+// mode), also waits until the WebUI reflects the focused input, selection, and
+// adjusted copy text.
+[[nodiscard]] ::testing::AssertionResult FocusOmniboxAndSelectAll(
+    BrowserWindowInterface* browser);
+
 // Focuses the inline toolbar Omnibox, sets its text to `text` (must be
 // non-empty), and selects all of it. `browser`'s widget must already be active
 // (e.g. via `BringBrowserWindowToFront()` or
@@ -155,11 +165,6 @@ std::string AddMockPointerCaptureFunctions(const char* target);
 // Tests typically finish within 1-2 frames; this constant serves as an upper
 // bound to fail quickly rather than hanging until the browser test timeout.
 inline constexpr int kMaxWebUIWaitFrames = 50;
-
-// JavaScript snippet defining `findDeep(root, selectorOrPredicate)` to search
-// through open Shadow DOM trees to find an element matching either a CSS
-// selector string or a predicate function.
-extern const char kFindDeepJS[];
 
 // Fast-forwards and completes all active animations and CSS transitions across
 // all open ShadowRoot subtrees in `web_contents`.

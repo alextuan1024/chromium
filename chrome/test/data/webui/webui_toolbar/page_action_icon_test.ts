@@ -2,17 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import type {HelpBubbleOptions} from '//resources/cr_components/help_bubble/help_bubble_controller.js';
 import {hexColorToSkColor} from '//resources/js/color_utils.js';
 import type {CrIconElement} from 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
-import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {assertEquals, assertFalse, assertGT, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {eventToPromise, microtasksFinished} from 'chrome://webui-test/test_util.js';
-import type {PageActionIconElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {BrowserProxyImpl, IconTable, IconType, PageActionAnimationStyle, PageActionId, PageActionTrigger, TrackedElementManager} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
-import type {PageActionState} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {AnimationTracker, BrowserProxyImpl, IconTable, IconType, PageActionAnimationStyle, PageActionId, PageActionTrigger, TrackedElementManager} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {PageActionIconElement, PageActionState} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {TestToolbarBrowserProxy} from './test_toolbar_browser_proxy.js';
 import type {TestToolbarUiHandler} from './test_toolbar_browser_proxy.js';
@@ -54,6 +53,7 @@ suite('PageActionIconTest', function() {
       animationStyle: PageActionAnimationStyle.kStandard,
       trailingIcon: null,
       showTrailingIcon: false,
+      isAnchoredMessageVisible: false,
     };
   }
 
@@ -120,6 +120,7 @@ suite('PageActionIconTest', function() {
   });
 
   teardown(function() {
+    AnimationTracker.resetForTesting();
     document.documentElement.dir = 'ltr';
     document.documentElement.style.removeProperty(
         '--color-omnibox-action-icon-hover');
@@ -137,12 +138,12 @@ suite('PageActionIconTest', function() {
 
   test('Background color', async function() {
     const button = icon.$.button;
-    const actualButton = button.$.button;
+    const paintLayer = button.$.background;
     icon.style.setProperty(
         '--color-omnibox-icon-background-tonal', 'rgb(255, 0, 0)');
 
     // Default: transparent.
-    const style = actualButton.computedStyleMap();
+    const style = paintLayer.computedStyleMap();
     assertEquals('rgba(0, 0, 0, 0)', style.get('background-color')?.toString());
 
     // Show a text chip, should now use --color-omnibox-icon-background-tonal
@@ -228,7 +229,11 @@ suite('PageActionIconTest', function() {
     await microtasksFinished();
 
     assertEquals('rgb(0, 0, 255)', style.get('color')?.toString());
-    assertEquals('rgb(255, 0, 255)', style.get('background-color')?.toString());
+    assertEquals(
+        'rgb(255, 0, 255)',
+        button.$.background.computedStyleMap()
+            .get('background-color')
+            ?.toString());
 
     // And back to no custom color again.
     icon.state = {
@@ -253,16 +258,16 @@ suite('PageActionIconTest', function() {
     document.documentElement.style.setProperty(
         '--color-omnibox-icon-hover', kIconHoverColor);
 
-    const actualButton = icon.$.button.$.button;
+    const paintLayer = icon.$.button.$.background;
 
     // Default icon-only chip uses kColorOmniboxActionIconHover and
     // kColorOmniboxIconPressed.
     assertEquals(
         kActionHoverColor,
-        window.getComputedStyle(actualButton, '::before').backgroundColor);
+        window.getComputedStyle(paintLayer, '::before').backgroundColor);
     assertEquals(
         kIconPressedColor,
-        window.getComputedStyle(actualButton, '::after').backgroundColor);
+        window.getComputedStyle(paintLayer, '::after').backgroundColor);
 
     // When label is shown, hover switches to kColorOmniboxIconHover while
     // ripple remains kColorOmniboxIconPressed.
@@ -275,10 +280,10 @@ suite('PageActionIconTest', function() {
 
     assertEquals(
         kIconHoverColor,
-        window.getComputedStyle(actualButton, '::before').backgroundColor);
+        window.getComputedStyle(paintLayer, '::before').backgroundColor);
     assertEquals(
         kIconPressedColor,
-        window.getComputedStyle(actualButton, '::after').backgroundColor);
+        window.getComputedStyle(paintLayer, '::after').backgroundColor);
 
     // Verify inside a page-action-icons container (capsule vs. non-capsule):
     // native doesn't tie inkdrop colors to the capsule, so they always use
@@ -292,26 +297,140 @@ suite('PageActionIconTest', function() {
     const nonCapsuleIcon =
         container.shadowRoot.querySelector('page-action-icon');
     assertTrue(!!nonCapsuleIcon);
-    const nonCapsuleButton = nonCapsuleIcon.$.button.$.button;
+    const nonCapsulePaintLayer = nonCapsuleIcon.$.button.$.background;
     assertEquals(
         kActionHoverColor,
-        window.getComputedStyle(nonCapsuleButton, '::before').backgroundColor);
+        window.getComputedStyle(nonCapsulePaintLayer, '::before')
+            .backgroundColor);
     assertEquals(
         kIconPressedColor,
-        window.getComputedStyle(nonCapsuleButton, '::after').backgroundColor);
+        window.getComputedStyle(nonCapsulePaintLayer, '::after')
+            .backgroundColor);
 
     // Capsule
     container.toggleAttribute('is-capsule', true);
     await microtasksFinished();
     assertEquals(
         kActionHoverColor,
-        window.getComputedStyle(nonCapsuleButton, '::before').backgroundColor);
+        window.getComputedStyle(nonCapsulePaintLayer, '::before')
+            .backgroundColor);
     assertEquals(
         kIconPressedColor,
-        window.getComputedStyle(nonCapsuleButton, '::after').backgroundColor);
+        window.getComputedStyle(nonCapsulePaintLayer, '::after')
+            .backgroundColor);
 
     container.remove();
   });
+
+  function setUpAnchoredMessageColors() {
+    icon.style.setProperty('--toolbar-chip-height', '28px');
+    icon.style.setProperty(
+        '--color-omnibox-icon-background-tonal', 'rgb(255, 0, 0)');
+    icon.style.setProperty(
+        '--color-omnibox-icon-foreground-tonal', 'rgb(0, 128, 255)');
+    icon.style.setProperty('--color-toolbar-button-icon', 'rgb(1, 2, 3)');
+  }
+
+  test('Tonal styling while anchored message is visible', async function() {
+    const button = icon.$.button;
+    const actualButton = button.$.button;
+    const paintLayer = button.$.background;
+    const textEl = icon.shadowRoot.querySelector<HTMLElement>('#text')!;
+    const kActionHoverColor = 'rgb(11, 22, 33)';
+    const kIconHoverColor = 'rgb(77, 88, 99)';
+    setUpAnchoredMessageColors();
+    document.documentElement.style.setProperty(
+        '--color-omnibox-action-icon-hover', kActionHoverColor);
+    document.documentElement.style.setProperty(
+        '--color-omnibox-icon-hover', kIconHoverColor);
+    toolbarUiHandler.resetResolver('onPageActionChipShowingChanged');
+
+    const style = paintLayer.computedStyleMap();
+    assertEquals('rgba(0, 0, 0, 0)', style.get('background-color')?.toString());
+    assertEquals('rgb(1, 2, 3)', style.get('color')?.toString());
+    assertEquals(
+        kActionHoverColor,
+        window.getComputedStyle(paintLayer, '::before').backgroundColor);
+
+    // Showing an anchored message applies tonal pill and solid-background hover
+    // colors while keeping the button collapsed to icon-only size (no expanded
+    // chip label).
+    icon.state = {
+      ...createBaseState(),
+      text: 'Translate',
+      shouldShowChip: false,
+      isAnchoredMessageVisible: true,
+    };
+    await microtasksFinished();
+
+    assertTrue(icon.hasAttribute('anchored-message-visible'));
+    assertEquals('rgb(255, 0, 0)', style.get('background-color')?.toString());
+    assertEquals('rgb(0, 128, 255)', style.get('color')?.toString());
+    assertEquals(
+        kIconHoverColor,
+        window.getComputedStyle(paintLayer, '::before').backgroundColor);
+    assertFalse(button.hasAttribute('has-label'));
+    assertFalse(textEl.hasAttribute('visible'));
+    assertEquals(28, actualButton.offsetHeight);
+    assertEquals(actualButton.offsetHeight, actualButton.offsetWidth);
+    assertEquals(
+        0, toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+
+    // Hiding the anchored message reverts to transparent background, default
+    // toolbar button icon foreground color, and default action hover color
+    // without calling onPageActionChipShowingChanged.
+    icon.state = {
+      ...createBaseState(),
+      text: 'Translate',
+      shouldShowChip: false,
+      isAnchoredMessageVisible: false,
+    };
+    await microtasksFinished();
+
+    assertFalse(icon.hasAttribute('anchored-message-visible'));
+    assertEquals('rgba(0, 0, 0, 0)', style.get('background-color')?.toString());
+    assertEquals('rgb(1, 2, 3)', style.get('color')?.toString());
+    assertEquals(
+        kActionHoverColor,
+        window.getComputedStyle(paintLayer, '::before').backgroundColor);
+    assertEquals(
+        0, toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+  });
+
+  test(
+      'Color overrides take precedence over anchored message tonal colors',
+      async function() {
+        setUpAnchoredMessageColors();
+        const style = icon.$.button.$.background.computedStyleMap();
+
+        icon.state = {
+          ...createBaseState(),
+          text: 'Translate',
+          shouldShowChip: false,
+          isAnchoredMessageVisible: true,
+          backgroundColorOverride: hexColorToSkColor('#00ff00'),
+          foregroundColorOverride: hexColorToSkColor('#ff00ff'),
+        };
+        await microtasksFinished();
+
+        assertEquals(
+            'rgb(0, 255, 0)', style.get('background-color')?.toString());
+        assertEquals('rgb(255, 0, 255)', style.get('color')?.toString());
+
+        // Clearing overrides while the anchored message remains visible
+        // restores tonal colors.
+        icon.state = {
+          ...createBaseState(),
+          text: 'Translate',
+          shouldShowChip: false,
+          isAnchoredMessageVisible: true,
+        };
+        await microtasksFinished();
+
+        assertEquals(
+            'rgb(255, 0, 0)', style.get('background-color')?.toString());
+        assertEquals('rgb(0, 128, 255)', style.get('color')?.toString());
+      });
 
   test('Render without accessible name', async function() {
     icon.state = {
@@ -438,7 +557,9 @@ suite('PageActionIconTest', function() {
       shouldAnimateChipIn: true,
     };
     await microtasksFinished();
-    assertTrue(icon.$.button.hasAttribute('animates-label'));
+    assertEquals(
+        AnimationTracker.showAnimations,
+        icon.$.button.hasAttribute('animates-label'));
     assertTrue(icon.$.button.hasAttribute('has-label'));
   });
 
@@ -450,7 +571,9 @@ suite('PageActionIconTest', function() {
       shouldAnimateChipIn: true,
     };
     await microtasksFinished();
-    assertTrue(icon.$.button.hasAttribute('animates-label'));
+    assertEquals(
+        AnimationTracker.showAnimations,
+        icon.$.button.hasAttribute('animates-label'));
     assertTrue(icon.$.button.hasAttribute('has-label'));
 
     // Collapse chip
@@ -460,7 +583,9 @@ suite('PageActionIconTest', function() {
       shouldAnimateChipOut: true,
     };
     await microtasksFinished();
-    assertTrue(icon.$.button.hasAttribute('animates-label'));
+    assertEquals(
+        AnimationTracker.showAnimations,
+        icon.$.button.hasAttribute('animates-label'));
     assertFalse(icon.$.button.hasAttribute('has-label'));
   });
 
@@ -475,7 +600,9 @@ suite('PageActionIconTest', function() {
           shouldAnimateChipIn: true,
         };
         await microtasksFinished();
-        assertTrue(icon.$.button.hasAttribute('animates-label'));
+        assertEquals(
+            AnimationTracker.showAnimations,
+            icon.$.button.hasAttribute('animates-label'));
         assertTrue(icon.$.button.hasAttribute('has-label'));
 
         // Update state to a different action ID that is collapsed (e.g.
@@ -700,6 +827,9 @@ suite('PageActionIconTest', function() {
   });
 
   test('Glow up icon animation on bookmark star', async function() {
+    if (!AnimationTracker.showAnimations) {
+      this.skip();
+    }
     icon.glowUpEnabled = true;
 
     const iconTable = IconTable.getInstance();
@@ -753,6 +883,9 @@ suite('PageActionIconTest', function() {
   });
 
   test('Glow up icon animation on bookmark unstar', async function() {
+    if (!AnimationTracker.showAnimations) {
+      this.skip();
+    }
     icon.glowUpEnabled = true;
 
     const iconTable = IconTable.getInstance();
@@ -860,6 +993,9 @@ suite('PageActionIconTest', function() {
   test(
       'Cancels pending glow up icon animation on tab switch before next frame',
       async function() {
+        if (!AnimationTracker.showAnimations) {
+          this.skip();
+        }
         icon.glowUpEnabled = true;
 
         const iconTable = IconTable.getInstance();
@@ -939,6 +1075,9 @@ suite('PageActionIconTest', function() {
   test(
       'Cancels pending glow up icon animation on disconnect before next frame',
       async function() {
+        if (!AnimationTracker.showAnimations) {
+          this.skip();
+        }
         icon.glowUpEnabled = true;
 
         const iconTable = IconTable.getInstance();
@@ -1002,6 +1141,8 @@ suite('PageActionIconTest', function() {
   test(
       'SlideAndCrossfade animation attributes and trailing icon',
       async function() {
+        const prefersReducedMotion =
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         icon.state = {
           ...createBaseState(),
           pageActionId: PageActionId.kActionAiMode,
@@ -1027,7 +1168,7 @@ suite('PageActionIconTest', function() {
         const textStartLeft = textEl.getBoundingClientRect().left;
 
         // Test expand animation (false -> true).
-        const whenExpanded = Promise.all([
+        const whenExpanded = prefersReducedMotion ? null : Promise.all([
           eventToPromise('transitionend', textEl),
           eventToPromise('transitionend', trailingIcon),
         ]);
@@ -1035,7 +1176,16 @@ suite('PageActionIconTest', function() {
           ...icon.state,
           showTrailingIcon: true,
         };
-        await whenExpanded;
+        if (whenExpanded) {
+          await whenExpanded;
+        } else {
+          await icon.updateComplete;
+          await icon.$.button.updateComplete;
+          textEl.getBoundingClientRect();
+          assertEquals(0, textEl.getAnimations().length);
+          assertEquals(0, trailingIcon.getAnimations().length);
+          assertEquals(0, iconElInitial.getAnimations().length);
+        }
 
         assertTrue(icon.hasAttribute('slide-and-crossfade'));
         assertTrue(icon.hasAttribute('show-trailing-icon'));
@@ -1045,7 +1195,7 @@ suite('PageActionIconTest', function() {
 
         // Test collapse animation (true -> false).
         const textExpandedLeft = textEl.getBoundingClientRect().left;
-        const whenCollapsed = Promise.all([
+        const whenCollapsed = prefersReducedMotion ? null : Promise.all([
           eventToPromise('transitionend', textEl),
           eventToPromise('transitionend', iconElInitial),
         ]);
@@ -1053,7 +1203,16 @@ suite('PageActionIconTest', function() {
           ...icon.state,
           showTrailingIcon: false,
         };
-        await whenCollapsed;
+        if (whenCollapsed) {
+          await whenCollapsed;
+        } else {
+          await icon.updateComplete;
+          await icon.$.button.updateComplete;
+          textEl.getBoundingClientRect();
+          assertEquals(0, textEl.getAnimations().length);
+          assertEquals(0, trailingIcon.getAnimations().length);
+          assertEquals(0, iconElInitial.getAnimations().length);
+        }
 
         assertTrue(icon.hasAttribute('slide-and-crossfade'));
         assertFalse(icon.hasAttribute('show-trailing-icon'));
@@ -1061,6 +1220,78 @@ suite('PageActionIconTest', function() {
         assertEquals('1', window.getComputedStyle(iconElInitial).opacity);
         assertTrue(textEl.getBoundingClientRect().left > textExpandedLeft);
         assertEquals(textStartLeft, textEl.getBoundingClientRect().left);
+      });
+
+  test(
+      'SlideAndCrossfade does not animate on initial render when tracked',
+      async function() {
+        for (const showTrailingIcon of [false, true]) {
+          const prevTrackingCalls = startTrackingCalls.length;
+          const newIcon = document.createElement('page-action-icon');
+          let layoutNowCalls = 0;
+          let allSawAttributes = true;
+          newIcon.addEventListener('layout-now', () => {
+            ++layoutNowCalls;
+            // Mirror ToolbarAppElement's layout-now handler, which forces a
+            // synchronous layout read inside super.updated().
+            newIcon.getBoundingClientRect();
+            allSawAttributes = allSawAttributes &&
+                newIcon.hasAttribute('is-aim') &&
+                newIcon.hasAttribute('slide-and-crossfade') &&
+                newIcon.hasAttribute('show-trailing-icon') === showTrailingIcon;
+          });
+          newIcon.state = {
+            ...createBaseState(),
+            pageActionId: PageActionId.kActionAiMode,
+            text: 'AI Mode',
+            shouldShowChip: true,
+            identifier: {
+              nativeIdentifier: 'kAiModePageActionElementId',
+              secondaryIdentifier: '',
+            },
+            animationStyle: PageActionAnimationStyle.kSlideAndCrossfade,
+            trailingIcon: {handleId: 123n},
+            showTrailingIcon,
+          };
+          document.body.appendChild(newIcon);
+          await newIcon.updateComplete;
+
+          assertEquals(1, layoutNowCalls);
+          assertTrue(allSawAttributes);
+          assertEquals(prevTrackingCalls + 1, startTrackingCalls.length);
+          const trackingCall =
+              startTrackingCalls[startTrackingCalls.length - 1]!;
+          assertEquals(newIcon, trackingCall.element);
+          assertEquals('kAiModePageActionElementId', trackingCall.nativeId);
+
+          const leadingIcon =
+              newIcon.shadowRoot.querySelector<HTMLElement>('#icon')!;
+          const trailingIcon =
+              newIcon.shadowRoot.querySelector<HTMLElement>('#trailing-icon');
+          const textEl =
+              newIcon.shadowRoot.querySelector<HTMLElement>('#text')!;
+          assertTrue(!!trailingIcon);
+
+          // Force style recalc before yielding a frame so any spurious
+          // initial-render CSS transition (such as a 50ms fade-out) is caught
+          // deterministically.
+          assertEquals(
+              showTrailingIcon ? '0' : '1',
+              window.getComputedStyle(leadingIcon).opacity);
+          assertEquals(
+              showTrailingIcon ? '1' : '0',
+              window.getComputedStyle(trailingIcon).opacity);
+          if (showTrailingIcon) {
+            assertNotEquals('none', window.getComputedStyle(textEl).transform);
+          } else {
+            assertEquals('none', window.getComputedStyle(textEl).transform);
+          }
+          assertEquals(0, trailingIcon.getAnimations().length);
+          assertEquals(0, leadingIcon.getAnimations().length);
+          assertEquals(0, textEl.getAnimations().length);
+
+          newIcon.remove();
+        }
       });
 
   test(
@@ -1144,6 +1375,9 @@ suite('PageActionIconTest', function() {
     test(
         `Flips icon in RTL when glowUpEnabled is ${glowUpEnabled}`,
         async function() {
+          if (glowUpEnabled && !AnimationTracker.showAnimations) {
+            this.skip();
+          }
           icon.glowUpEnabled = glowUpEnabled;
           const iconTable = IconTable.getInstance();
           iconTable.applyUpdates([
@@ -1264,6 +1498,229 @@ suite('PageActionIconTest', function() {
     assertEquals(
         FLIPPED_X_MATRIX, window.getComputedStyle(trailingIcon).transform);
   });
+
+  test('BookmarkGlowUpRespectsReducedMotion', async function() {
+    const prefersReducedMotion =
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    assertEquals(!prefersReducedMotion, AnimationTracker.showAnimations);
+
+    icon.glowUpEnabled = true;
+    const iconTable = IconTable.getInstance();
+    iconTable.applyUpdates([
+      {
+        handleId: 1n,
+        iconUrlOrName: 'webui-toolbar:star',
+        iconType: IconType.kIconSet,
+        color: null,
+      },
+      {
+        handleId: 2n,
+        iconUrlOrName: 'webui-toolbar:star_filled',
+        iconType: IconType.kIconSet,
+        color: null,
+      },
+    ]);
+
+    icon.state = {
+      ...createBaseState(),
+      pageActionId: PageActionId.kActionBookmarkThisTab,
+      icon: {handleId: 1n},
+      tabSwitchToken: 1,
+    };
+    await microtasksFinished();
+    icon.state = {
+      ...icon.state,
+      icon: {handleId: 2n},
+    };
+    await icon.updateComplete;
+    if (prefersReducedMotion) {
+      assertEquals(null, icon.shadowRoot.querySelector('#animatedIcon'));
+      assertTrue(!!icon.shadowRoot.querySelector('icon-from-table'));
+    } else {
+      const animatedIcon =
+          icon.shadowRoot.querySelector<CrIconElement>('#animatedIcon');
+      assertTrue(!!animatedIcon);
+      await animatedIcon.updateComplete;
+      await nextFrame();
+      await triggerAnimationEndAndVerify(animatedIcon);
+    }
+  });
+
+  test('CancelsBookmarkGlowUpWhenAnimationsDisabled', async function() {
+    if (!AnimationTracker.showAnimations) {
+      this.skip();
+    }
+
+    icon.glowUpEnabled = true;
+    const iconTable = IconTable.getInstance();
+    iconTable.applyUpdates([
+      {
+        handleId: 1n,
+        iconUrlOrName: 'webui-toolbar:star',
+        iconType: IconType.kIconSet,
+        color: null,
+      },
+      {
+        handleId: 2n,
+        iconUrlOrName: 'webui-toolbar:star_filled',
+        iconType: IconType.kIconSet,
+        color: null,
+      },
+    ]);
+
+    icon.state = {
+      ...createBaseState(),
+      pageActionId: PageActionId.kActionBookmarkThisTab,
+      icon: {handleId: 2n},
+      tabSwitchToken: 1,
+    };
+    await microtasksFinished();
+
+    // Disabling animations while a glow-up is pending (mid-rAF) cancels and
+    // unmounts #animatedIcon on same-tab icon change.
+    icon.state = {
+      ...icon.state,
+      icon: {handleId: 1n},
+    };
+    await icon.updateComplete;
+    const pendingAnimatedIcon =
+        icon.shadowRoot.querySelector<CrIconElement>('#animatedIcon');
+    assertTrue(!!pendingAnimatedIcon);
+    await pendingAnimatedIcon.updateComplete;
+    await Promise.resolve();
+
+    AnimationTracker.showAnimations = false;
+    icon.state = {
+      ...icon.state,
+      icon: {handleId: 2n},
+    };
+    await icon.updateComplete;
+    assertEquals(null, icon.shadowRoot.querySelector('#animatedIcon'));
+    assertTrue(!!icon.shadowRoot.querySelector('icon-from-table'));
+    await nextFrame();
+    assertEquals(null, icon.shadowRoot.querySelector('#animatedIcon'));
+
+    // Disabling animations while a glow-up is actively playing cancels and
+    // unmounts #animatedIcon on same-tab icon change.
+    AnimationTracker.showAnimations = true;
+    icon.state = {
+      ...icon.state,
+      icon: {handleId: 1n},
+    };
+    await icon.updateComplete;
+    const playingAnimatedIcon =
+        icon.shadowRoot.querySelector<CrIconElement>('#animatedIcon');
+    assertTrue(!!playingAnimatedIcon);
+    await playingAnimatedIcon.updateComplete;
+    await nextFrame();
+
+    AnimationTracker.showAnimations = false;
+    icon.state = {
+      ...icon.state,
+      icon: {handleId: 2n},
+    };
+    await icon.updateComplete;
+    assertEquals(null, icon.shadowRoot.querySelector('#animatedIcon'));
+    assertTrue(!!icon.shadowRoot.querySelector('icon-from-table'));
+  });
+
+  test(
+      'StandardChipExpandCollapseAndShowingIpcRespectReducedMotion',
+      async function() {
+        const prefersReducedMotion =
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        icon.style.setProperty(
+            '--color-omnibox-icon-background-tonal', 'rgb(255, 0, 0)');
+        const textEl = icon.shadowRoot.querySelector<HTMLElement>('#text')!;
+        const innerButton = icon.$.button.$.button;
+        const paintLayer = icon.$.button.$.background;
+
+        icon.state = {
+          ...createBaseState(),
+          text: 'Translate',
+          shouldShowChip: false,
+          tabSwitchToken: 1,
+        };
+        await icon.updateComplete;
+        await icon.$.button.updateComplete;
+        textEl.getBoundingClientRect();
+        toolbarUiHandler.resetResolver('onPageActionChipShowingChanged');
+
+        // Expand on the same tab.
+        icon.state = {
+          ...icon.state,
+          shouldShowChip: true,
+          shouldAnimateChipIn: true,
+        };
+        await icon.updateComplete;
+        await icon.$.button.updateComplete;
+        textEl.getBoundingClientRect();
+
+        if (prefersReducedMotion) {
+          assertFalse(icon.$.button.hasAttribute('animates-label'));
+          assertEquals(0, textEl.getAnimations().length);
+          assertEquals(0, innerButton.getAnimations().length);
+          assertEquals(0, paintLayer.getAnimations().length);
+          assertEquals(
+              1,
+              toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+        } else {
+          assertTrue(icon.$.button.hasAttribute('animates-label'));
+          assertGT(textEl.getAnimations().length, 0);
+          assertGT(paintLayer.getAnimations().length, 0);
+          assertEquals(
+              0,
+              toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+          const [actionId, isShowing] = await toolbarUiHandler.whenCalled(
+              'onPageActionChipShowingChanged');
+          assertEquals(PageActionId.kActionShowTranslate, actionId);
+          assertTrue(isShowing);
+          for (const anim
+                   of [...textEl.getAnimations(),
+                       ...innerButton.getAnimations(),
+                       ...paintLayer.getAnimations()]) {
+            anim.finish();
+          }
+        }
+
+        // Collapse on the same tab.
+        toolbarUiHandler.resetResolver('onPageActionChipShowingChanged');
+        icon.state = {
+          ...icon.state,
+          shouldShowChip: false,
+          shouldAnimateChipOut: true,
+        };
+        await icon.updateComplete;
+        await icon.$.button.updateComplete;
+        textEl.getBoundingClientRect();
+
+        if (prefersReducedMotion) {
+          assertFalse(icon.$.button.hasAttribute('animates-label'));
+          assertEquals(0, textEl.getAnimations().length);
+          assertEquals(0, innerButton.getAnimations().length);
+          assertEquals(0, paintLayer.getAnimations().length);
+          assertEquals(
+              1,
+              toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+        } else {
+          assertTrue(icon.$.button.hasAttribute('animates-label'));
+          assertGT(textEl.getAnimations().length, 0);
+          assertGT(paintLayer.getAnimations().length, 0);
+          assertEquals(
+              0,
+              toolbarUiHandler.getCallCount('onPageActionChipShowingChanged'));
+          const [actionId, isShowing] = await toolbarUiHandler.whenCalled(
+              'onPageActionChipShowingChanged');
+          assertEquals(PageActionId.kActionShowTranslate, actionId);
+          assertFalse(isShowing);
+          for (const anim
+                   of [...textEl.getAnimations(),
+                       ...innerButton.getAnimations(),
+                       ...paintLayer.getAnimations()]) {
+            anim.finish();
+          }
+        }
+      });
 });
 
 suite('PageActionIconsTest', function() {
@@ -1288,6 +1745,7 @@ suite('PageActionIconsTest', function() {
       animationStyle: PageActionAnimationStyle.kStandard,
       trailingIcon: null,
       showTrailingIcon: false,
+      isAnchoredMessageVisible: false,
     };
   }
 

@@ -24,8 +24,10 @@
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/services/printing/public/mojom/print_backend_service.mojom.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/crash/core/common/crash_keys.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/service_process_host.h"
@@ -163,8 +165,8 @@ void PrintBackendServiceManager::SetCrashKeys(const std::string& printer_name) {
   // any residual accesses left into the printer drivers from the browser
   // process.
   base::ScopedAllowBlocking allow_blocking;
-  scoped_refptr<PrintBackend> print_backend =
-      PrintBackend::CreateInstance(g_browser_process->GetApplicationLocale());
+  scoped_refptr<PrintBackend> print_backend = PrintBackend::CreateInstance(
+      g_browser_process->GetFeatures()->application_locale_storage()->GetTag());
   crash_keys_ = std::make_unique<crash_keys::ScopedPrinterInfo>(
       printer_name, print_backend->GetPrinterDriverInfo(printer_name));
 }
@@ -827,7 +829,9 @@ PrintBackendServiceManager::GetService(const RemoteId& remote_id,
                                        bool sandboxed) {
   // Performance is improved if a service is launched ahead of the time it will
   // be needed by client callers.
-  CHECK_GT(GetClientsRegisteredCount(), 0u, base::NotFatalUntil::M162);
+  // TODO(crbug.com/590420529): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_GT(GetClientsRegisteredCount(), 0u);
 
   if (sandboxed_service_remote_for_test_) {
     // The presence of a sandboxed remote for testing signals a testing

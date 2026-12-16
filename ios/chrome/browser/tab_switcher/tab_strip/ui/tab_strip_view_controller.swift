@@ -53,6 +53,48 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     didSet { self.ensureSelectedItemIsSelected() }
   }
 
+  /// Minimum horizontal delta (in points) required to treat a scroll offset or
+  /// viewport width change as meaningful.
+  private static let minScrollOffsetDelta: CGFloat = 0.5
+
+  /// Non-nil when a scroll to `selectedItem` is pending; the value indicates
+  /// whether that scroll should animate.
+  private var pendingScrollAnimated: Bool?
+
+  /// Last `collectionView.bounds.width` observed when the strip was visible,
+  /// non-empty, and settled (no active transition coordinator).
+  private var lastLaidOutWidth: CGFloat = 0
+
+  /// `true` while a diffable data source snapshot update is being applied.
+  private var isApplyingSnapshot: Bool = false
+
+  /// `true` if a pending scroll was suppressed during a snapshot update and
+  /// needs a follow-up layout pass once the outermost update completes.
+  private var needsLayoutAfterSnapshot: Bool = false
+
+  /// The active transition coordinator (from `transitionCoordinator` or
+  /// `viewWillTransition(to:with:)`) currently being observed for a
+  /// post-transition layout pass, preventing duplicate completion handlers and
+  /// auto-clearing if a transition ends or is superseded.
+  private weak var observedTransitionCoordinator: UIViewControllerTransitionCoordinator?
+
+  /// `true` while a programmatic animated `setContentOffset(_:animated:)` is in
+  /// flight.
+  private var isProgrammaticallyScrolling: Bool = false
+
+  /// The currently active transition coordinator, preferring UIKit's
+  /// `transitionCoordinator` and falling back to one passed to
+  /// `viewWillTransition(to:with:)`.
+  private var activeTransitionCoordinator: UIViewControllerTransitionCoordinator? {
+    transitionCoordinator ?? observedTransitionCoordinator
+  }
+
+  /// `true` when the strip view is loaded, visible in a window, and laid out
+  /// with non-empty collection view bounds.
+  private var isStripVisibleAndSized: Bool {
+    isViewLoaded && !view.isHidden && view.window != nil && !collectionView.bounds.isEmpty
+  }
+
   /// `true` if the dragged tab moved to a new index.
   private var dragEndAtNewIndex: Bool = false
 
@@ -92,6 +134,11 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
   // Leading constraint for the collectionView,
   public var collectionViewLeadingConstraint: NSLayoutConstraint?
 
+  /// Trailing constraints of the collection view and the new tab button, which
+  /// keep them out of the trailing safe area.
+  private var collectionViewTrailingConstraint: NSLayoutConstraint?
+  private var newTabButtonTrailingConstraint: NSLayoutConstraint?
+
   init() {
     layout = TabStripLayout()
     collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
@@ -118,10 +165,14 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     view.backgroundColor = TabStripHelper.backgroundColor
 
     // Don't clip to bound the collection view to allow the shadow of the long press to be displayed fully.
-    // The trailing placeholder will ensure that the cells aren't displayed out of the bounds.
+    // The placeholders will ensure that the cells aren't displayed out of the bounds.
     collectionView.clipsToBounds = false
     collectionView.translatesAutoresizingMaskIntoConstraints = false
     collectionView.backgroundColor = .clear
+    // The strip keeps its content clear of the horizontal safe area itself,
+    // and a horizontal strip never wants UIKit's automatic insets, e.g. from
+    // the top safe area when it sits in the status band on iPhone Duo.
+    collectionView.contentInsetAdjustmentBehavior = .never
     view.addSubview(collectionView)
 
     // TODO(crbug.com/507248945): This is a temporary fix for an iPadOS 26 bug where
@@ -138,6 +189,15 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     // Add the placeholder above the collection view but below the other elements.
     view.insertSubview(trailingPlaceholder, aboveSubview: collectionView)
 
+    // Covers the collection view's leading inset, i.e. the leading safe area
+    // (e.g. under the status bar in RTL or a 180-degree rotation on iPhone Duo
+    // unfolded) and corner adaptation, where cells scrolled past the leading
+    // edge would otherwise show. Empty without a leading inset.
+    let leadingPlaceholder = UIView()
+    leadingPlaceholder.translatesAutoresizingMaskIntoConstraints = false
+    leadingPlaceholder.backgroundColor = view.backgroundColor
+    view.insertSubview(leadingPlaceholder, aboveSubview: collectionView)
+
     // Mirror the layer.
     trailingStaticSeparator.transform = CGAffineTransformMakeScale(-1, 1)
     view.addSubview(leadingStaticSeparator)
@@ -151,6 +211,13 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
       equalTo: view.leadingAnchor)
     collectionViewLeadingConstraint?.isActive = true
 
+    let collectionViewTrailingConstraint = collectionView.trailingAnchor.constraint(
+      equalTo: view.trailingAnchor, constant: -TabStripConstants.NewTabButton.width)
+    self.collectionViewTrailingConstraint = collectionViewTrailingConstraint
+    let newTabButtonTrailingConstraint = newTabButton.trailingAnchor.constraint(
+      lessThanOrEqualTo: view.trailingAnchor)
+    self.newTabButtonTrailingConstraint = newTabButtonTrailingConstraint
+
     NSLayoutConstraint.activate(
       [
         /// `trailingPlaceholder` constraints.
@@ -159,17 +226,22 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
         trailingPlaceholder.topAnchor.constraint(equalTo: view.topAnchor),
         trailingPlaceholder.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
+        /// `leadingPlaceholder` constraints.
+        leadingPlaceholder.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+        leadingPlaceholder.trailingAnchor.constraint(equalTo: collectionView.leadingAnchor),
+        leadingPlaceholder.topAnchor.constraint(equalTo: view.topAnchor),
+        leadingPlaceholder.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
         /// `collectionView` constraints.
-        collectionView.trailingAnchor.constraint(
-          equalTo: view.trailingAnchor, constant: -TabStripConstants.NewTabButton.width),
+        collectionViewTrailingConstraint,
         collectionView.topAnchor.constraint(
           equalTo: view.topAnchor),
         collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
         /// `newTabButton` constraints.
         newTabButton.leadingAnchor.constraint(
-          greaterThanOrEqualTo: view.leadingAnchor),
-        newTabButton.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor),
+          greaterThanOrEqualTo: collectionView.leadingAnchor),
+        newTabButtonTrailingConstraint,
         newTabButton.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         newTabButton.topAnchor.constraint(equalTo: view.topAnchor),
         newTabButton.widthAnchor.constraint(equalToConstant: TabStripConstants.NewTabButton.width),
@@ -183,6 +255,9 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
         trailingStaticSeparator.centerYAnchor.constraint(
           equalTo: collectionView.centerYAnchor),
       ])
+
+    let sizeTraits: [UITrait] = [UITraitVerticalSizeClass.self, UITraitHorizontalSizeClass.self]
+    registerForTraitChanges(sizeTraits, action: #selector(handleSizeClassChange))
   }
 
   override func viewWillTransition(
@@ -194,53 +269,104 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
 
     super.viewWillTransition(to: size, with: coordinator)
 
-    #if swift(>=6.2.3)
-      weak let weakSelf = self
-    #else
-      weak var weakSelf = self
-    #endif
-
-    coordinator.animate(alongsideTransition: nil) { _ in
-      // The tab cell size must be updated after the transition completes.
-      // Otherwise the collection view width won't be updated.
-      weakSelf?.layout.calculateTabCellSize()
-      weakSelf?.layout.invalidateLayout()
-    }
+    observeTransitionCoordinator(coordinator)
   }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
-    self.ensureSelectedItemIsSelected()
-    // In case the device orientation was updated while the tab strip was not
-    // visible, recalculate the item size.
+    // In case the device orientation or container width was updated while the
+    // tab strip was not visible, recalculate the item size before selecting.
     layout.needsSizeUpdate = true
+    self.ensureSelectedItemIsSelected()
+    if pendingScrollAnimated != nil || hasViewportWidthChanged(collectionView.bounds.width) {
+      view.setNeedsLayout()
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(voiceOverChanged),
       name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
   }
 
-  override func viewDidAppear(_ animated: Bool) {
-    super.viewDidAppear(animated)
-    layout.needsSizeUpdate = false
-  }
-
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
+    // Disappearing aborts any in-flight programmatic animated scroll before it
+    // reaches its target, so re-arm (or downgrade a pending animated scroll to)
+    // a non-animated snap for the next appearance.
+    if (isProgrammaticallyScrolling && selectedItem != nil) || pendingScrollAnimated == true {
+      pendingScrollAnimated = false
+    }
+    isProgrammaticallyScrolling = false
     NotificationCenter.default.removeObserver(
       self, name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
   }
 
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    // E.g. on iPhone Duo unfolded, where the status bar covers part of the tab
+    // strip.
+    guard updateHorizontalInsets() else { return }
+    // The tab cell size depends on the collection view width, which the next
+    // layout pass updates.
+    layout.needsSizeUpdate = true
+    layout.invalidateLayout()
+  }
+
   override func viewWillLayoutSubviews() {
     super.viewWillLayoutSubviews()
+    updateHorizontalInsets()
+  }
+
+  /// Keeps the collection view and the new tab button out of the horizontal
+  /// safe area, and of the horizontal corner adaptation at the leading edge.
+  /// Returns whether the collection view's insets changed.
+  @discardableResult
+  private func updateHorizontalInsets() -> Bool {
+    let safeAreaInsets = view.safeAreaInsets
+    let rightToLeft = view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+    let safeAreaLeading = rightToLeft ? safeAreaInsets.right : safeAreaInsets.left
+    let safeAreaTrailing = rightToLeft ? safeAreaInsets.left : safeAreaInsets.right
+    var leadingInset = safeAreaLeading
     if #available(iOS 26, *) {
       #if swift(>=6.2)
         // On iOS 26, the safe area layout guide doesn't automatically adjust
-        // for the control setting island's dimensions.
+        // for the control setting island's dimensions. The region includes the
+        // safe area.
         let safeAreaRegion = UIView.LayoutRegion.safeArea(cornerAdaptation: .horizontal)
-        let calculatedInsets = view.directionalEdgeInsets(for: safeAreaRegion)
-        collectionViewLeadingConstraint?.constant = calculatedInsets.leading
+        leadingInset = view.directionalEdgeInsets(for: safeAreaRegion).leading
       #endif
     }
+    let trailingInset = TabStripConstants.NewTabButton.width + safeAreaTrailing
+    let changed =
+      collectionViewLeadingConstraint?.constant != leadingInset
+      || collectionViewTrailingConstraint?.constant != -trailingInset
+    collectionViewLeadingConstraint?.constant = leadingInset
+    collectionViewTrailingConstraint?.constant = -trailingInset
+    newTabButtonTrailingConstraint?.constant = -safeAreaTrailing
+    return changed
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    if isStripVisibleAndSized {
+      let currentWidth = collectionView.bounds.width
+      let widthChanged = hasViewportWidthChanged(currentWidth)
+      if let coordinator = activeTransitionCoordinator {
+        if lastLaidOutWidth == 0 || widthChanged {
+          observeTransitionCoordinator(coordinator)
+        }
+      } else {
+        // Stamp `lastLaidOutWidth` before scrolling so synchronous re-entry
+        // from `collectionViewContentSize` does not re-trigger a width change.
+        lastLaidOutWidth = currentWidth
+        if widthChanged {
+          layout.needsSizeUpdate = true
+          layout.invalidateLayout()
+          if selectedItem != nil {
+            pendingScrollAnimated = false
+          }
+        }
+      }
+    }
+    scrollToSelectedItemIfNeeded()
   }
 
   // MARK: - TabStripConsumer
@@ -267,27 +393,48 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     }
     self.itemData.setDictionary(itemData)
 
-    // To make the animation smoother, try to select the item if it's already
-    // present in the collection view.
-    selectItem(selectedItem)
-    reconfigureItems(itemIdentifiers)
-    applySnapshot(
-      dataSource: dataSource, snapshot: snapshot,
-      animatingDifferences: !UIAccessibility.isReduceMotionEnabled,
-      numberOfVisibleItemsChanged: true)
-    selectItem(selectedItem)
+    let wasEmpty = dataSource.snapshot(for: .tabs).items.isEmpty
+    let previousItemIdentifier = TabStripItemIdentifier(self.selectedItem)
+    let selectedItemIdentifier = TabStripItemIdentifier(selectedItem)
+    let previousSelectedIndexPath =
+      previousItemIdentifier.flatMap { dataSource.indexPath(for: $0) }
+
+    performSnapshotUpdate {
+      // To make the animation smoother, try to select the item if it's already
+      // present in the collection view.
+      self.selectedItem = selectedItem
+      reconfigureItems(itemIdentifiers)
+      applySnapshot(
+        dataSource: dataSource, snapshot: snapshot,
+        animatingDifferences: !UIAccessibility.isReduceMotionEnabled,
+        numberOfVisibleItemsChanged: true)
+    }
+
+    let currentSelectedIndexPath = selectedItemIdentifier.flatMap { dataSource.indexPath(for: $0) }
+    if wasEmpty || previousItemIdentifier != selectedItemIdentifier
+      || previousSelectedIndexPath != currentSelectedIndexPath || pendingScrollAnimated != nil
+    {
+      scrollToSelectedItemIfNeeded(animated: false)
+    }
   }
 
   func selectItem(_ item: TabSwitcherItem?) {
     self.selectedItem = item
+    if item != nil {
+      scrollToSelectedItemIfNeeded(animated: true)
+    } else {
+      pendingScrollAnimated = nil
+    }
   }
 
   func reconfigureItems(_ items: [TabStripItemIdentifier]) {
-    var snapshot = dataSource.snapshot()
-    let itemsInSnapshot = Set(snapshot.itemIdentifiers)
-    let itemsToReconfigure = Set(items).intersection(itemsInSnapshot)
-    snapshot.reconfigureItems(Array(itemsToReconfigure))
-    dataSource.apply(snapshot)
+    performSnapshotUpdate {
+      var snapshot = dataSource.snapshot()
+      let itemsInSnapshot = Set(snapshot.itemIdentifiers)
+      let itemsToReconfigure = Set(items).intersection(itemsInSnapshot)
+      snapshot.reconfigureItems(Array(itemsToReconfigure))
+      dataSource.apply(snapshot)
+    }
   }
 
   func moveItem(
@@ -312,6 +459,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     applySnapshot(
       dataSource: dataSource, snapshot: snapshot, animatingDifferences: true)
     layout.invalidateLayout()
+    scrollToSelectedItemIfMoved(itemToMoveIdentifier, childItems: childItems)
   }
 
   func moveItem(
@@ -338,6 +486,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     applySnapshot(
       dataSource: dataSource, snapshot: snapshot, animatingDifferences: true)
     layout.invalidateLayout()
+    scrollToSelectedItemIfMoved(itemToMoveIdentifier, childItems: childItems)
   }
 
   func moveItem(
@@ -349,6 +498,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     applySnapshot(
       dataSource: dataSource, snapshot: snapshot, animatingDifferences: true)
     layout.invalidateLayout()
+    scrollToSelectedItemIfMoved(itemToMoveIdentifier)
   }
 
   func insertItems(
@@ -362,8 +512,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
       snapshot.append(itemIdentifiers)
     }
     snapshot.expand(itemIdentifiers.lazy.filter { $0.itemType == .group })
-    let insertedLast = snapshot.items.last == itemIdentifiers.last
-    insertItemsUsingSnapshot(snapshot, insertedLast: insertedLast)
+    insertItemsUsingSnapshot(snapshot)
   }
 
   func insertItems(
@@ -379,8 +528,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
       snapshot.append(itemIdentifiers)
     }
     snapshot.expand(itemIdentifiers.lazy.filter { $0.itemType == .group })
-    let insertedLast = snapshot.items.last == itemIdentifiers.last
-    insertItemsUsingSnapshot(snapshot, insertedLast: insertedLast)
+    insertItemsUsingSnapshot(snapshot)
   }
 
   func insertItems(
@@ -389,8 +537,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
   ) {
     var snapshot = dataSource.snapshot(for: .tabs)
     snapshot.append(itemIdentifiers, to: TabStripItemIdentifier(parentItem))
-    let insertedLast = snapshot.items.last == itemIdentifiers.last
-    insertItemsUsingSnapshot(snapshot, insertedLast: insertedLast)
+    insertItemsUsingSnapshot(snapshot)
   }
 
   func removeItems(_ items: [TabStripItemIdentifier]?) {
@@ -466,6 +613,7 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
       dataSource: dataSource, snapshot: snapshot, animatingDifferences: true,
       numberOfVisibleItemsChanged: true)
     layout.finalizeItemsExpanding()
+    scrollToSelectedItemIfNeeded()
   }
 
   // MARK: - Public
@@ -500,6 +648,15 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
 
   // MARK: - UIScrollViewDelegate
 
+  func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    pendingScrollAnimated = nil
+    isProgrammaticallyScrolling = false
+  }
+
+  func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+    isProgrammaticallyScrolling = false
+  }
+
   func scrollViewDidEndDragging(
     _ scrollView: UIScrollView,
     willDecelerate decelerate: Bool
@@ -528,6 +685,76 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     }
   }
 
+  /// Returns whether `width` represents a meaningful viewport width change from
+  /// `lastLaidOutWidth`.
+  private func hasViewportWidthChanged(_ width: CGFloat) -> Bool {
+    return lastLaidOutWidth > 0 && width > 0
+      && abs(width - lastLaidOutWidth) >= Self.minScrollOffsetDelta
+  }
+
+  /// Requests a layout pass if a scroll is pending and the view is loaded.
+  private func setNeedsLayoutForPendingScrollIfNeeded() {
+    if pendingScrollAnimated != nil && isViewLoaded {
+      view.setNeedsLayout()
+    }
+  }
+
+  /// Runs `updates` with snapshot re-entry suppression enabled, deferring any
+  /// suppressed scroll layout pass until the outermost snapshot update exits.
+  private func performSnapshotUpdate(_ updates: () -> Void) {
+    let wasApplyingSnapshot = isApplyingSnapshot
+    isApplyingSnapshot = true
+    if !wasApplyingSnapshot {
+      needsLayoutAfterSnapshot = false
+    }
+    defer {
+      if !wasApplyingSnapshot {
+        isApplyingSnapshot = false
+        if needsLayoutAfterSnapshot {
+          needsLayoutAfterSnapshot = false
+          setNeedsLayoutForPendingScrollIfNeeded()
+        }
+      }
+    }
+    updates()
+  }
+
+  /// Observes `coordinator` so a post-transition layout pass recalculates item
+  /// sizes and flushes any deferred scroll once the transition completes.
+  private func observeTransitionCoordinator(
+    _ coordinator: UIViewControllerTransitionCoordinator
+  ) {
+    guard observedTransitionCoordinator !== coordinator else { return }
+    observedTransitionCoordinator = coordinator
+    coordinator.animate(alongsideTransition: nil) { [weak self, weak coordinator] _ in
+      guard let self else { return }
+      if self.observedTransitionCoordinator === coordinator {
+        self.observedTransitionCoordinator = nil
+      }
+      // Recalculate tab cell sizes after the transition completes, when the
+      // collection view has its final width.
+      self.layout.needsSizeUpdate = true
+      self.layout.invalidateLayout()
+      if self.isViewLoaded {
+        self.view.setNeedsLayout()
+      }
+    }
+  }
+
+  /// Scrolls to `selectedItem` if it matches `movedItem` or any item in
+  /// `movedChildItems`.
+  private func scrollToSelectedItemIfMoved(
+    _ movedItem: TabStripItemIdentifier,
+    childItems movedChildItems: [TabStripItemIdentifier] = []
+  ) {
+    guard let selectedIdentifier = TabStripItemIdentifier(selectedItem) else {
+      return
+    }
+    if selectedIdentifier == movedItem || movedChildItems.contains(selectedIdentifier) {
+      scrollToSelectedItemIfNeeded(animated: true)
+    }
+  }
+
   /// Applies `snapshot` to `dataSource` and updates the collection view layout.
   private func applySnapshot(
     dataSource: UICollectionViewDiffableDataSource<Section, TabStripItemIdentifier>,
@@ -535,17 +762,157 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     animatingDifferences: Bool = false,
     numberOfVisibleItemsChanged: Bool = false
   ) {
-    if numberOfVisibleItemsChanged {
-      layout.needsSizeUpdate = true
-    }
-    dataSource.apply(snapshot, to: .tabs, animatingDifferences: animatingDifferences)
-    layout.needsSizeUpdate = false
+    performSnapshotUpdate {
+      if numberOfVisibleItemsChanged {
+        layout.needsSizeUpdate = true
+      }
+      dataSource.apply(snapshot, to: .tabs, animatingDifferences: animatingDifferences)
+      if numberOfVisibleItemsChanged {
+        // `prepare()` can run during `dataSource.apply` before `dataSource` and
+        // the collection view reflect the updated snapshot and clear
+        // `needsSizeUpdate` via `calculateTabCellSize()`. Re-arm it so the
+        // post-apply layout pass recomputes cell widths for the new snapshot.
+        layout.needsSizeUpdate = true
+      }
 
-    ensureSelectedItemIsSelected()
-    updateVisibleCellIdentifiers()
-    if UIAccessibility.isVoiceOverRunning {
-      updateTabIndices()
-      updateVisibleCellTabIndices()
+      ensureSelectedItemIsSelected()
+      updateVisibleCellIdentifiers()
+      if UIAccessibility.isVoiceOverRunning {
+        updateTabIndices()
+        updateVisibleCellTabIndices()
+      }
+    }
+  }
+
+  /// Recomputes cell sizes on any size-class change, and schedules a scroll to
+  /// `selectedItem` when entering Regular x Regular (matching
+  /// `CanShowTabStrip()`), e.g. when an iPhone Duo is unfolded.
+  @objc private func handleSizeClassChange() {
+    layout.needsSizeUpdate = true
+    layout.invalidateLayout()
+    let traits = traitCollection
+    if selectedItem != nil && traits.horizontalSizeClass == .regular
+      && traits.verticalSizeClass == .regular
+    {
+      pendingScrollAnimated = false
+      view.setNeedsLayout()
+    }
+  }
+
+  /// Scrolls to reveal `selectedItem`, deferring until layout, visibility, and
+  /// group expansion are ready.
+  /// - Parameter animated: Pass `true` or `false` to schedule (or update) a
+  ///   pending scroll with that animation preference; pass `nil` to only flush
+  ///   an already-pending scroll without scheduling a new one.
+  private func scrollToSelectedItemIfNeeded(animated: Bool? = nil) {
+    if let animated { pendingScrollAnimated = animated }
+
+    // Phase 0: Defer while a snapshot update is mid-apply.
+    if isApplyingSnapshot {
+      if pendingScrollAnimated != nil {
+        needsLayoutAfterSnapshot = true
+      }
+      return
+    }
+    guard let requestedAnimated = pendingScrollAnimated else { return }
+
+    // Phase 1: Drop when there is no active item or the user is actively
+    // touching or dragging the strip, while letting programmatic scrolls (such
+    // as tapping +, keyboard shortcuts, or rotation) override deceleration. On
+    // iOS 26+, UIKit can keep `isDragging` true alongside `isDecelerating`
+    // after the finger lifts (`isTracking == false`).
+    let isDecelerating = collectionView.isDecelerating
+    let isUserActivelyDragging =
+      collectionView.isTracking || (collectionView.isDragging && !isDecelerating)
+    if isUserActivelyDragging {
+      isProgrammaticallyScrolling = false
+    }
+    guard let selectedItem, !isUserActivelyDragging else {
+      pendingScrollAnimated = nil
+      return
+    }
+
+    // Phase 2: Defer and downgrade to a non-animated snap while hidden,
+    // detached, or zero-sized.
+    guard isStripVisibleAndSized else {
+      pendingScrollAnimated = false
+      return
+    }
+
+    // Phase 3: Defer while preserving animation preference when the active item
+    // is inside a collapsed group, a drag/drop session is active, or a view
+    // controller transition is in flight.
+    guard let indexPath = dataSource.indexPath(for: TabStripItemIdentifier(selectedItem)),
+      !collectionView.hasActiveDrag, !collectionView.hasActiveDrop
+    else {
+      return
+    }
+    if let coordinator = activeTransitionCoordinator {
+      observeTransitionCoordinator(coordinator)
+      return
+    }
+
+    // Phase 4: Execute. Clear before layout to avoid re-entry via
+    // `collectionViewContentSize`.
+    pendingScrollAnimated = nil
+    if layout.needsSizeUpdate {
+      layout.invalidateLayout()
+    }
+    collectionView.layoutIfNeeded()
+    let contentWidth = collectionView.contentSize.width
+    guard contentWidth > 0,
+      let itemFrame = layout.unclampedFrame(forItemAt: indexPath)
+    else {
+      pendingScrollAnimated = false
+      return
+    }
+
+    let viewportWidth = collectionView.bounds.width
+    if lastLaidOutWidth == 0 {
+      lastLaidOutWidth = viewportWidth
+    }
+    let maxOffsetX = max(0, contentWidth - viewportWidth)
+    let currentOffsetX = collectionView.contentOffset.x
+    let clampedOffsetX = min(max(0, currentOffsetX), maxOffsetX)
+    let inset = TabStripConstants.TabItem.horizontalSelectedInset
+    let sectionInset = layout.sectionInset
+    let visibleMinX = clampedOffsetX + sectionInset.left + inset
+    let visibleMaxX = clampedOffsetX + viewportWidth - sectionInset.right - inset
+
+    let rawTargetX: CGFloat
+    if maxOffsetX == 0 {
+      rawTargetX = 0
+    } else if itemFrame.minX >= visibleMinX && itemFrame.maxX <= visibleMaxX {
+      rawTargetX = clampedOffsetX
+    } else if itemFrame.maxX <= visibleMinX || itemFrame.minX >= visibleMaxX {
+      rawTargetX = itemFrame.midX - viewportWidth / 2
+    } else if itemFrame.minX < visibleMinX {
+      rawTargetX = clampedOffsetX + itemFrame.minX - visibleMinX
+    } else {
+      rawTargetX = clampedOffsetX + itemFrame.maxX - visibleMaxX
+    }
+    let targetX = min(max(0, rawTargetX), maxOffsetX)
+    let targetOffset = CGPoint(x: targetX, y: 0)
+    guard abs(targetX - currentOffsetX) >= Self.minScrollOffsetDelta else {
+      if isDecelerating || isProgrammaticallyScrolling {
+        isProgrammaticallyScrolling = false
+        UIView.performWithoutAnimation {
+          collectionView.setContentOffset(targetOffset, animated: false)
+        }
+      }
+      return
+    }
+    let shouldAnimate =
+      requestedAnimated && maxOffsetX > 0
+      && UIView.areAnimationsEnabled && !UIAccessibility.isReduceMotionEnabled
+    if shouldAnimate {
+      collectionView.setContentOffset(targetOffset, animated: true)
+      isProgrammaticallyScrolling = true
+    } else {
+      isProgrammaticallyScrolling = false
+      UIView.performWithoutAnimation {
+        collectionView.setContentOffset(targetOffset, animated: false)
+      }
     }
   }
 
@@ -774,24 +1141,16 @@ class TabStripViewController: UIViewController, TabStripConsumer, TabStripNewTab
     layout.invalidateLayout()
   }
 
-  /// Inserts items by applying `snapshot`, updates `numberOfTabs` and optionally scrolls to the end of the collection view if `insertedLast` is true.
-  /// To use this method, create a snapshot from `dataSource`, insert items in the snapshot and pass it as the first argument `snapshot`.
-  func insertItemsUsingSnapshot(
-    _ snapshot: NSDiffableDataSourceSectionSnapshot<TabStripItemIdentifier>, insertedLast: Bool
+  /// Inserts items by applying `snapshot`.
+  /// To use this method, create a snapshot from `dataSource`, insert items in the snapshot and pass
+  /// it as `snapshot`.
+  private func insertItemsUsingSnapshot(
+    _ snapshot: NSDiffableDataSourceSectionSnapshot<TabStripItemIdentifier>
   ) {
     applySnapshot(
       dataSource: dataSource, snapshot: snapshot,
       animatingDifferences: !UIAccessibility.isReduceMotionEnabled,
       numberOfVisibleItemsChanged: true)
-
-    if insertedLast {
-      let offset = collectionView.contentSize.width - collectionView.frame.width
-      if offset > 0 {
-        collectionView.setContentOffset(
-          CGPoint(x: offset, y: 0),
-          animated: !UIAccessibility.isReduceMotionEnabled)
-      }
-    }
   }
 
   // Called when voice over is activated.
@@ -913,6 +1272,7 @@ extension TabStripViewController: UICollectionViewDelegateFlowLayout {
     willDisplay cell: UICollectionViewCell,
     forItemAt indexPath: IndexPath
   ) {
+    layout.updateCellAppearance(cell, at: indexPath)
     guard let tabStripGroupCell = cell as? TabStripGroupCell else {
       return
     }
@@ -942,6 +1302,8 @@ extension TabStripViewController: UICollectionViewDragDelegate, UICollectionView
     _ collectionView: UICollectionView,
     dragSessionWillBegin session: UIDragSession
   ) {
+    pendingScrollAnimated = nil
+    isProgrammaticallyScrolling = false
     guard let draggedItemIdentifier = draggedItemIdentifier else { return }
     dragEndAtNewIndex = false
     switch draggedItemIdentifier.item {
@@ -998,6 +1360,7 @@ extension TabStripViewController: UICollectionViewDragDelegate, UICollectionView
 
     // Reset the current dragged item.
     draggedItemIdentifier = nil
+    setNeedsLayoutForPendingScrollIfNeeded()
   }
 
   func collectionView(
@@ -1043,6 +1406,13 @@ extension TabStripViewController: UICollectionViewDragDelegate, UICollectionView
   }
 
   // MARK: - UICollectionViewDropDelegate
+
+  func collectionView(
+    _ collectionView: UICollectionView,
+    dropSessionDidEnd session: UIDropSession
+  ) {
+    setNeedsLayoutForPendingScrollIfNeeded()
+  }
 
   func collectionView(
     _ collectionView: UICollectionView,

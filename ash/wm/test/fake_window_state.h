@@ -8,6 +8,7 @@
 #include "ash/wm/window_state.h"
 #include "ash/wm/window_state_delegate.h"
 #include "chromeos/ui/base/window_state_type.h"
+#include "ui/gfx/geometry/point_f.h"
 
 namespace ash {
 
@@ -47,6 +48,11 @@ class FakeWindowStateDelegate : public WindowStateDelegate {
   FakeWindowStateDelegate& operator=(const FakeWindowStateDelegate&) = delete;
   ~FakeWindowStateDelegate() override;
 
+  int toggle_fullscreen_count() const { return toggle_fullscreen_count_; }
+  void set_toggle_fullscreen_return_value(bool value) {
+    toggle_fullscreen_return_value_ = value;
+  }
+
   int toggle_trusted_pinned_count() const {
     return toggle_trusted_pinned_count_;
   }
@@ -62,6 +68,8 @@ class FakeWindowStateDelegate : public WindowStateDelegate {
   void OnDragFinished(bool cancel, const gfx::PointF& location) override;
 
  private:
+  int toggle_fullscreen_count_ = 0;
+  bool toggle_fullscreen_return_value_ = false;
   int toggle_trusted_pinned_count_ = 0;
   bool drag_in_progress_ = false;
   int drag_start_component_ = -1;

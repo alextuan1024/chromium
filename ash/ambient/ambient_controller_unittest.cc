@@ -62,6 +62,7 @@
 #include "chromeos/dbus/power_manager/suspend.pb.h"
 #include "net/base/url_util.h"
 #include "ui/base/user_activity/user_activity_detector.h"
+#include "ui/display/screen.h"
 #include "ui/events/event.h"
 #include "ui/events/keycodes/keyboard_codes_posix.h"
 #include "ui/events/platform/platform_event_source.h"
@@ -69,6 +70,7 @@
 #include "ui/events/test/event_generator.h"
 #include "ui/events/test/test_event_handler.h"
 #include "ui/events/types/event_type.h"
+#include "ui/wm/core/cursor_manager.h"
 
 namespace ash {
 namespace {
@@ -189,6 +191,13 @@ class AmbientControllerTest : public AmbientAshTestBase {
   ~AmbientControllerTest() override = default;
 
   // AmbientAshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AmbientAshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Some
+    // tests use ClearLogin(), which is not supported with LogIn().
+    init_params.use_legacy_login = true;
+  }
+
   void SetUp() override {
     std::vector<base::test::FeatureRef> features_to_enable =
         personalization_app::GetTimeOfDayFeatures();
@@ -1932,7 +1941,6 @@ class AmbientControllerForManagedScreensaverLoginScreenTest
   }
 
   void TriggerScreensaverOnLoginScreen() {
-    GetSessionControllerClient()->RequestSignOut();
     // The login screen can't be shown without a wallpaper.
     Shell::Get()->wallpaper_controller()->ShowDefaultWallpaperForTesting();
     Shell::Get()->login_screen_controller()->ShowLoginScreen();
@@ -2303,6 +2311,14 @@ class AmbientControllerDurationTest : public AmbientAshTestBase {
  public:
   AmbientControllerDurationTest() = default;
   ~AmbientControllerDurationTest() override = default;
+
+  // AmbientAshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AmbientAshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Some
+    // tests use ClearLogin(), which is not supported with LogIn().
+    init_params.use_legacy_login = true;
+  }
 
   void SetUp() override {
     AmbientAshTestBase::SetUp();

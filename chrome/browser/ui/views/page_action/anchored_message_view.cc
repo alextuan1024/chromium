@@ -31,7 +31,6 @@
 #include "ui/base/mojom/menu_source_type.mojom.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/color/color_id.h"
-#include "ui/color/color_provider.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/layer_animator.h"
 #include "ui/gfx/animation/animation.h"
@@ -222,6 +221,7 @@ AnchoredMessageBubbleView::AnchoredMessageBubbleView(
   label_->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
   label_->SetMultiLine(false);
   label_->SetTextStyle(views::style::STYLE_BODY_2_MEDIUM);
+  label_->SetEnabledColor(ui::kColorSysOnSurface);
   label_->SetProperty(views::kElementIdentifierKey, kAnchoredMessageLabelId);
 
   expand_button_ = top_row_->AddChildView(std::make_unique<MultiIconButton>(
@@ -249,7 +249,7 @@ AnchoredMessageBubbleView::AnchoredMessageBubbleView(
           features::IsRoundedIconsEnabled()
               ? vector_icons::kCloseIcon
               : vector_icons::kCloseChromeRefreshOldIcon,
-          ui::kColorIcon, kAnchoredMessageIconSize));
+          ui::kColorSysOnSurfaceSubtle, kAnchoredMessageIconSize));
   close_button_->SetTooltipText(l10n_util::GetStringUTF16(IDS_CLOSE));
   close_button_->SetProperty(views::kMarginsKey,
                              kAnchoreMessageActionIconMarginsInset);
@@ -265,10 +265,10 @@ AnchoredMessageBubbleView::AnchoredMessageBubbleView(
       l10n_util::GetStringUTF16(IDS_ANCHORED_MESSAGE_MENU_TOOLTIP));
   menu_button_->SetImageModel(
       views::Button::STATE_NORMAL,
-      ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
-                                         ? kMoreVertIcon
-                                         : kBrowserToolsChromeRefreshOldIcon,
-                                     ui::kColorIcon, kAnchoredMessageIconSize));
+      ui::ImageModel::FromVectorIcon(
+          features::IsRoundedIconsEnabled() ? kMoreVertIcon
+                                            : kBrowserToolsChromeRefreshOldIcon,
+          ui::kColorSysOnSurfaceSubtle, kAnchoredMessageIconSize));
   menu_button_->SetProperty(views::kMarginsKey,
                             kAnchoreMessageActionIconMarginsInset);
   menu_button_->SetProperty(views::kElementIdentifierKey,
@@ -309,8 +309,6 @@ void AnchoredMessageBubbleView::UpdateContent(
       gfx::Insets::TLBR(
           0, add_padding_before_chip ? kAnchoredMessageSpaceLeftOfChip : 0, 0,
           0));
-
-  OnThemeChanged();
 }
 
 void AnchoredMessageBubbleView::AddedToWidget() {
@@ -355,6 +353,11 @@ void AnchoredMessageBubbleView::AnimateIn() {
     has_animated_in_ = true;
     if (fade_animator_) {
       fade_animator_->CancelFadeOut();
+    }
+    if (expanded_) {
+      // Reset expanded UI without notifying `AnchoredMessageCollapsed()`, since
+      // hiding the anchored message already resets the timeout pause count.
+      SetExpanded(false, /*animate=*/false);
     }
     if (!widget->IsVisible()) {
       widget->SetOpacity(1.0f);
@@ -413,38 +416,6 @@ void AnchoredMessageBubbleView::CloseWidget() {
   }
 }
 
-void AnchoredMessageBubbleView::OnThemeChanged() {
-  views::View::OnThemeChanged();
-  const ui::ColorProvider* color_provider = GetColorProvider();
-
-  if (!color_provider) {
-    return;
-  }
-
-  label_->SetEnabledColor(color_provider->GetColor(ui::kColorSysOnSurface));
-
-  if (close_button_) {
-    close_button_->SetImageModel(
-        views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(
-            features::IsRoundedIconsEnabled()
-                ? vector_icons::kCloseIcon
-                : vector_icons::kCloseChromeRefreshOldIcon,
-            color_provider->GetColor(ui::kColorSysOnSurfaceSubtle),
-            kAnchoredMessageIconSize));
-  }
-  if (menu_button_) {
-    menu_button_->SetImageModel(
-        views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(
-            ::features::IsRoundedIconsEnabled()
-                ? kMoreVertIcon
-                : kBrowserToolsChromeRefreshOldIcon,
-            color_provider->GetColor(ui::kColorSysOnSurfaceSubtle),
-            kAnchoredMessageIconSize));
-  }
-}
-
 bool AnchoredMessageBubbleView::CanActivate() const {
   return true;  // Needed for the widget buttons to work on Windows
 }
@@ -496,14 +467,30 @@ AnchoredMessageBubbleView::~AnchoredMessageBubbleView() {
 }
 
 void AnchoredMessageBubbleView::OnExpandButtonPressed() {
+  if (is_closing_) {
+    return;
+  }
   if (fade_animator_ && fade_animator_->IsFadingIn()) {
     fade_animator_->CancelSlide(/*snap_to_target=*/false);
   }
-  expanded_ = !expanded_;
+  SetExpanded(!expanded_, /*animate=*/true);
+  SizeToContents();
+  if (expanded_) {
+    delegate_->AnchoredMessageExpanded();
+  } else {
+    delegate_->AnchoredMessageCollapsed();
+  }
+}
+
+void AnchoredMessageBubbleView::SetExpanded(bool expanded, bool animate) {
+  expanded_ = expanded;
   bottom_container_->SetVisible(expanded_);
+  if (!animate) {
+    animating_layout_->ResetLayout();
+  }
   if (items_container_) {
     const float opacity = expanded_ ? 1.0f : 0.0f;
-    if (gfx::Animation::ShouldRenderRichAnimation()) {
+    if (animate && gfx::Animation::ShouldRenderRichAnimation()) {
       views::AnimationBuilder()
           .SetPreemptionStrategy(
               ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
@@ -520,16 +507,10 @@ void AnchoredMessageBubbleView::OnExpandButtonPressed() {
       expandable_content_->expand_button_style == ExpandButtonStyle::kChevron) {
     UpdateExpandButtonIcon();
   }
-  SizeToContents();
-  if (expanded_) {
-    delegate_->AnchoredMessageExpanded();
-  } else {
-    delegate_->AnchoredMessageCollapsed();
-  }
 }
 
 void AnchoredMessageBubbleView::MenuButtonPressed() {
-  if (!menu_model_) {
+  if (is_closing_ || !menu_model_) {
     return;
   }
 

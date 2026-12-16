@@ -59,7 +59,7 @@ class BringAndroidTabsToIOSService : public KeyedService {
   //
   //  Note that the recency of the session the tab is in takes precedence over
   //  the recency of the tab.
-  void LoadTabs();
+  virtual void LoadTabs();
 
   // Returns the number of recent tabs / the tab at the given index.
   // `GetNumberOfAndroidTabs() > 0` could be used to determine whether the
@@ -91,13 +91,11 @@ class BringAndroidTabsToIOSService : public KeyedService {
   LoadSyncedSessionsAndComputeTabPositions();
 
   // Service dependencies.
-  const raw_ptr<segmentation_platform::DeviceSwitcherResultDispatcher,
-                DanglingUntriaged>
+  const raw_ptr<segmentation_platform::DeviceSwitcherResultDispatcher>
       device_switcher_result_dispatcher_;
-  const raw_ptr<syncer::SyncService, DanglingUntriaged> sync_service_;
-  raw_ptr<sync_sessions::SessionSyncService, DanglingUntriaged>
-      session_sync_service_;
-  const raw_ptr<PrefService, DanglingUntriaged> profile_prefs_;
+  const raw_ptr<syncer::SyncService> sync_service_;
+  raw_ptr<sync_sessions::SessionSyncService> session_sync_service_;
+  const raw_ptr<PrefService> profile_prefs_;
   // Flag that marks whether `LoadTabs` has been invoked.
   bool load_tabs_invoked_ = false;
 

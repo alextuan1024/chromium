@@ -5,9 +5,11 @@
 #ifndef CONTENT_BROWSER_STORAGE_PARTITION_IMPL_H_
 #define CONTENT_BROWSER_STORAGE_PARTITION_IMPL_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <variant>
@@ -45,6 +47,7 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/unique_receiver_set.h"
 #include "net/cookies/cookie_setting_override.h"
+#include "net/net_buildflags.h"
 #include "services/network/public/cpp/connection_allowlist.h"
 #include "services/network/public/cpp/network_service_buildflags.h"
 #include "services/network/public/cpp/originating_process_id.h"
@@ -65,6 +68,7 @@ class ProtoDatabaseProvider;
 }  // namespace leveldb_proto
 
 namespace net {
+class CookiePartitionKey;
 class IsolationInfo;
 }  // namespace net
 
@@ -239,6 +243,9 @@ class CONTENT_EXPORT StoragePartitionImpl
   void Flush() override;
   void ResetURLLoaderFactories() override;
   void ClearBluetoothAllowedDevicesMap() override;
+  void ClearBluetoothAllowedDevicesMapForOrigin(
+      const url::Origin& origin) override;
+  bool IsGuest() const override;
   void AddObserver(DataRemovalObserver* observer) override;
   void RemoveObserver(DataRemovalObserver* observer) override;
   void FlushNetworkInterfaceForTesting() override;
@@ -377,6 +384,14 @@ class CONTENT_EXPORT StoragePartitionImpl
 
   std::optional<base::FilePath> GetStoragePartitionPath() const;
 
+  // Returns the directory of the GPU shader disk caches of the renderers of
+  // this partition, or `std::nullopt` if they must not store shaders on disk.
+  // In-memory partitions have none, although their `GetPath()` is the path of
+  // an on-disk partition. Disabling
+  // `kGpuShaderDiskCacheOnlyForOnDiskPartitions` makes the ones that aren't
+  // off-the-record use the caches at `GetPath()` again.
+  std::optional<base::FilePath> GetGpuShaderDiskCachePath() const;
+
   // Returns the shared top-level connection to the Storage Service.
   static mojo::Remote<storage::mojom::StorageService>& GetStorageService();
 
@@ -439,7 +454,6 @@ class CONTENT_EXPORT StoragePartitionImpl
   // guest-specific helpers that ensure that the worker stays in the same
   // StoragePartition.
   void set_is_guest() { is_guest_ = true; }
-  bool is_guest() const { return is_guest_; }
 
   // We have to plumb `is_service_worker`, `process_id` and `routing_id` because
   // they are plumbed to WebView via WillCreateRestrictedCookieManager, which
@@ -466,6 +480,15 @@ class CONTENT_EXPORT StoragePartitionImpl
 
   mojo::PendingRemote<network::mojom::SharedDictionaryAccessObserver>
   CreateSharedDictionaryAccessObserverForServiceWorker();
+
+  // Creates a `URLLoaderNetworkServiceObserver` bound to `frame_id` with an
+  // explicit `storage_key` (used by pre-commit callers before
+  // `DidCommitNewDocument` updates `RenderFrameHostImpl::GetStorageKey()`, and
+  // by dedicated workers whose `StorageKey` differs from their ancestor frame).
+  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
+  CreateURLLoaderNetworkObserverForFrame(
+      const content::GlobalRenderFrameHostId& frame_id,
+      const blink::StorageKey& storage_key);
 
   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
   CreateURLLoaderNetworkObserverForServiceOrSharedWorker(
@@ -523,9 +546,17 @@ class CONTENT_EXPORT StoragePartitionImpl
   void ClearNetworkRestrictionsAfterDelay(
       const std::vector<base::UnguessableToken>& network_restrictions_ids);
 
+  // Returns true if restrictions are currently tracked for
+  // `network_restrictions_id` (including while a delayed clear is pending).
+  bool HasNetworkRestrictions(
+      const base::UnguessableToken& network_restrictions_id) const;
+
   void SetClearNetworkRestrictionsParamsForTesting(
       const base::TimeDelta& delay,
       base::RepeatingClosure callback);
+  size_t GetNetworkRestrictionsCountForTesting() const {
+    return network_restrictions_ids_.size();
+  }
 
   base::UnguessableToken GetPartitionUUIDPerStorageKey(
       const blink::StorageKey& storage_key);
@@ -555,9 +586,20 @@ class CONTENT_EXPORT StoragePartitionImpl
    public:
     struct NavigationRequestContext {
       scoped_refptr<NavigationOrDocumentHandle> navigation_or_document;
+      // Snapshots the parent frame's storage key for subframe navigations at
+      // observer creation time. `CalculateStorageKeyForClearSiteData()` scopes
+      // subframe navigations with it rather than looking up the live frame,
+      // which may have changed or been torn down by the time
+      // `OnClearSiteData()` runs. `std::nullopt` for main-frame navigations.
+      std::optional<blink::StorageKey> parent_storage_key;
     };
     struct RenderFrameHostContext {
       scoped_refptr<NavigationOrDocumentHandle> navigation_or_document;
+      // Snapshots the storage key of the initiating frame or dedicated worker
+      // at observer creation time so `CalculateStorageKeyForClearSiteData()`
+      // remains scoped to the initiating partition even after the document
+      // unloads or enters BackForwardCache.
+      std::optional<blink::StorageKey> storage_key;
     };
     struct SharedOrServiceWorkerContext {
       network::OriginatingProcessId process_id;
@@ -583,10 +625,13 @@ class CONTENT_EXPORT StoragePartitionImpl
     URLLoaderNetworkContext(const URLLoaderNetworkContext& other);
     URLLoaderNetworkContext& operator=(const URLLoaderNetworkContext& other);
 
-    // Creates a URLLoaderNetworkContext for the RenderFrameHost.
+    // Creates a URLLoaderNetworkContext for the RenderFrameHost. When
+    // `storage_key` is omitted, snapshots `GetStorageKey()` from the live
+    // `RenderFrameHostImpl` if available.
     static StoragePartitionImpl::URLLoaderNetworkContext
     CreateForRenderFrameHost(
-        GlobalRenderFrameHostId global_render_frame_host_id);
+        GlobalRenderFrameHostId global_render_frame_host_id,
+        const std::optional<blink::StorageKey>& storage_key = std::nullopt);
 
     // Creates a URLLoaderNetworkContext for the navigation request.
     static StoragePartitionImpl::URLLoaderNetworkContext CreateForNavigation(
@@ -626,8 +671,9 @@ class CONTENT_EXPORT StoragePartitionImpl
 
    private:
     // Used when `context_` holds `RenderFrameHostContext`.
-    explicit URLLoaderNetworkContext(
-        GlobalRenderFrameHostId global_render_frame_host_id);
+    URLLoaderNetworkContext(
+        GlobalRenderFrameHostId global_render_frame_host_id,
+        const std::optional<blink::StorageKey>& storage_key);
 
     // Used when `context_` holds `SharedOrServiceWorkerContext`.
     URLLoaderNetworkContext(
@@ -760,10 +806,24 @@ class CONTENT_EXPORT StoragePartitionImpl
   void CreateURLLoaderFactoryForBrowserProcessInternal(
       mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory);
 
+  // Calculates the `blink::StorageKey` to scope `Clear-Site-Data` deletions for
+  // `origin`. Must only be called when third-party storage partitioning is
+  // enabled and `origin` is not opaque. Returns `std::nullopt` if neither the
+  // observer context nor the network request provides enough partition info to
+  // tell whether the request is first- or third-party.
+  // - `nonce`: If present, always takes precedence to create a nonced key.
+  // - `top_level_site`: Trusted top-level site from the network service, used
+  //   as a fallback when the initiating frame is gone (e.g. keepalive requests)
+  //   and to scope cross-site requests to a third-party key.
+  // - `cookie_partition_key`: Optional (`nullptr` when unavailable; not
+  //   retained) partition key from the network service, used to detect
+  //   third-party requests when `origin` is same-site with `top_level_site`
+  //   (e.g. a cross-site subframe requesting a top-level-site resource).
   std::optional<blink::StorageKey> CalculateStorageKeyForClearSiteData(
       const url::Origin& origin,
       const std::optional<net::SchemefulSite>& top_level_site,
-      const std::optional<base::UnguessableToken>& nonce);
+      const std::optional<base::UnguessableToken>& nonce,
+      const net::CookiePartitionKey* cookie_partition_key);
 
   GlobalRenderFrameHostId GetRenderFrameHostIdFromNetworkContext();
 
@@ -836,7 +896,12 @@ class CONTENT_EXPORT StoragePartitionImpl
 #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
   mojo::Remote<network::mojom::DeviceBoundSessionManager>
       device_bound_session_manager_;
-
+#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+  // Mirrors `NetworkContextParams::device_bound_sessions_enabled` from the last
+  // `InitNetworkContext()` call (triggered via `GetNetworkContext()`). Not
+  // updated by `SetNetworkContextForTesting()`.
+  bool device_bound_sessions_enabled_ = false;
+#endif  // BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
 
   // ReceiverSet for DomStorage, using the
   // ChildProcessSecurityPolicyImpl::Handle as the binding context type. The
@@ -881,7 +946,7 @@ class CONTENT_EXPORT StoragePartitionImpl
   // Lazily initialized in InitNetworkContext().
   std::optional<bool> supports_renderer_accessible_http_cache_;
 
-  // See comments for is_guest().
+  // See comments for `set_is_guest()`.
   bool is_guest_ = false;
 
   // Track number of running deletion. For test use only.

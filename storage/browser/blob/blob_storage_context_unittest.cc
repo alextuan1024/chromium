@@ -16,14 +16,18 @@
 #include "base/compiler_specific.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/run_until.h"
 #include "base/test/task_environment.h"
+#include "base/test/test_future.h"
 #include "base/test/test_simple_task_runner.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
@@ -98,7 +102,7 @@ class BlobStorageContextTest : public testing::Test {
 
   std::unique_ptr<BlobDataHandle> SetupBasicBlob(const std::string& id) {
     auto builder = std::make_unique<BlobDataBuilder>(id);
-    builder->AppendData(std::string("1"));
+    builder->AppendDataForTesting(std::string("1"));
     builder->set_content_type("text/plain");
     return context_->AddFinishedBlob(std::move(builder));
   }
@@ -222,6 +226,52 @@ TEST_F(BlobStorageContextTest, BuildBlobAndCancel) {
   EXPECT_EQ(BlobStatus::ERR_SOURCE_DIED_IN_TRANSIT, handle->GetBlobStatus());
   base::RunLoop().RunUntilIdle();
   EXPECT_EQ(BlobStatus::ERR_SOURCE_DIED_IN_TRANSIT, construction_done);
+}
+
+TEST_F(BlobStorageContextTest, TempFileOwnershipSurvivesSlices) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+  base::FilePath path;
+  ASSERT_TRUE(base::CreateTemporaryFileInDir(temp_dir_.GetPath(), &path));
+  ScopedFile backing_file(path,
+                          base::SingleThreadTaskRunner::GetCurrentDefault());
+  base::test::TestFuture<void> released;
+  backing_file.AddScopeOutCallback(
+      base::BindOnce([](base::OnceClosure callback,
+                        const base::FilePath&) { std::move(callback).Run(); },
+                     released.GetCallback()));
+
+  std::unique_ptr<BlobDataBuilder> builder =
+      std::make_unique<BlobDataBuilder>("original");
+  builder->AppendFile(path, 0, 10, base::Time::Max(), base::NullCallback(),
+                      std::move(backing_file));
+  std::unique_ptr<BlobDataHandle> original =
+      context_->AddFinishedBlob(std::move(builder));
+
+  std::unique_ptr<BlobDataBuilder> slice_builder =
+      std::make_unique<BlobDataBuilder>("slice");
+  slice_builder->AppendBlob("original", 2, 4, context_->registry());
+  std::unique_ptr<BlobDataHandle> slice =
+      context_->AddFinishedBlob(std::move(slice_builder));
+  std::unique_ptr<BlobDataBuilder> second_slice_builder =
+      std::make_unique<BlobDataBuilder>("second_slice");
+  second_slice_builder->AppendBlob("original", 6, 3, context_->registry());
+  std::unique_ptr<BlobDataHandle> second_slice =
+      context_->AddFinishedBlob(std::move(second_slice_builder));
+  EXPECT_EQ(BlobStatus::DONE, slice->GetBlobStatus());
+  EXPECT_EQ(BlobStatus::DONE, second_slice->GetBlobStatus());
+
+  original.reset();
+  slice.reset();
+  EXPECT_TRUE(base::test::RunUntil([&] {
+    return !context_->registry().HasEntry("original") &&
+           !context_->registry().HasEntry("slice");
+  }));
+  EXPECT_FALSE(released.IsReady());
+  EXPECT_TRUE(base::PathExists(path));
+
+  second_slice.reset();
+  EXPECT_TRUE(released.Wait());
+  EXPECT_TRUE(base::test::RunUntil([&] { return !base::PathExists(path); }));
 }
 
 TEST_F(BlobStorageContextTest, CancelledReference) {
@@ -348,7 +398,7 @@ TEST_F(BlobStorageContextTest, MemoryUsage) {
   const std::string kId2("id2");
 
   auto builder1 = std::make_unique<BlobDataBuilder>(kId1);
-  builder1->AppendData("Data1Data2");
+  builder1->AppendDataForTesting("Data1Data2");
   EXPECT_EQ(0lu, context_->memory_controller().memory_usage());
 
   std::unique_ptr<BlobDataHandle> blob_data_handle =
@@ -387,17 +437,17 @@ TEST_F(BlobStorageContextTest, AddFinishedBlob) {
   const std::string kId3("id3");
 
   auto builder1 = std::make_unique<BlobDataBuilder>(kId1);
-  builder1->AppendData("Data1Data2");
+  builder1->AppendDataForTesting("Data1Data2");
   std::unique_ptr<BlobDataSnapshot> builder1_data = builder1->CreateSnapshot();
   std::unique_ptr<BlobDataHandle> blob_data_handle =
       context_->AddFinishedBlob(std::move(builder1));
 
   auto builder2 = std::make_unique<BlobDataBuilder>(kId2);
   builder2->AppendBlob(kId1, 5, 5, context_->registry());
-  builder2->AppendData(" is the best");
+  builder2->AppendDataForTesting(" is the best");
   BlobDataBuilder canonicalized_blob_data2(kId2);
-  canonicalized_blob_data2.AppendData("Data2");
-  canonicalized_blob_data2.AppendData(" is the best");
+  canonicalized_blob_data2.AppendDataForTesting("Data2");
+  canonicalized_blob_data2.AppendDataForTesting(" is the best");
   std::unique_ptr<BlobDataHandle> blob_data_handle2 =
       context_->AddFinishedBlob(std::move(builder2));
 
@@ -440,10 +490,10 @@ TEST_F(BlobStorageContextTest, AddFinishedBlob) {
   std::unique_ptr<BlobDataSnapshot> data3 = blob_data_handle3->CreateSnapshot();
 
   BlobDataBuilder canonicalized_blob_data3(kId3);
-  canonicalized_blob_data3.AppendData("Data2");
-  canonicalized_blob_data3.AppendData(" is the best");
-  canonicalized_blob_data3.AppendData("Data2");
-  canonicalized_blob_data3.AppendData(" is the best");
+  canonicalized_blob_data3.AppendDataForTesting("Data2");
+  canonicalized_blob_data3.AppendDataForTesting(" is the best");
+  canonicalized_blob_data3.AppendDataForTesting("Data2");
+  canonicalized_blob_data3.AppendDataForTesting(" is the best");
   EXPECT_EQ(*data3, canonicalized_blob_data3);
 
   blob_data_handle.reset();
@@ -487,6 +537,40 @@ TEST_F(BlobStorageContextTest, AddFinishedBlob_LargeOffset) {
   base::RunLoop().RunUntilIdle();
 }
 
+// ARC documents can have an unknown size.
+TEST_F(BlobStorageContextTest, SliceUnknownSizeFileSystemBlob) {
+  std::unique_ptr<BlobDataBuilder> builder =
+      std::make_unique<BlobDataBuilder>("unknown-filesystem");
+  builder->AppendFileSystemFile(FileSystemURL(), 0, std::nullopt, base::Time(),
+                                file_system_context_);
+  std::unique_ptr<BlobDataHandle> handle =
+      context_->AddFinishedBlob(std::move(builder));
+  ASSERT_FALSE(handle->IsBroken());
+
+  std::unique_ptr<BlobDataBuilder> slice_builder =
+      std::make_unique<BlobDataBuilder>("slice");
+  slice_builder->AppendBlob(handle->uuid(), 2, 4, context_->registry());
+  std::unique_ptr<BlobDataHandle> slice =
+      context_->AddFinishedBlob(std::move(slice_builder));
+  ASSERT_FALSE(slice->IsBroken());
+  std::unique_ptr<BlobDataSnapshot> snapshot = slice->CreateSnapshot();
+  ASSERT_EQ(1u, snapshot->items().size());
+  const BlobDataItem& item = *snapshot->items()[0];
+  EXPECT_EQ(BlobDataItem::Type::kFileFilesystem, item.type());
+  EXPECT_EQ(2u, item.offset());
+  EXPECT_EQ(4u, item.length());
+  EXPECT_EQ(file_system_context_.get(), item.file_system_context());
+
+  constexpr uint64_t kMaxFileSize = std::numeric_limits<int64_t>::max();
+  slice_builder = std::make_unique<BlobDataBuilder>("oversized-slice");
+  slice_builder->AppendBlob(handle->uuid(), 0, kMaxFileSize + 1,
+                            context_->registry());
+  slice = context_->AddFinishedBlob(std::move(slice_builder));
+  EXPECT_TRUE(slice->IsBroken());
+  EXPECT_EQ(BlobStatus::ERR_INVALID_CONSTRUCTION_ARGUMENTS,
+            slice->GetBlobStatus());
+}
+
 TEST_F(BlobStorageContextTest, BuildFutureFileOnlyBlob) {
   const std::string kId1("id1");
   context_ = std::make_unique<BlobStorageContext>(
@@ -522,7 +606,7 @@ TEST_F(BlobStorageContextTest, BuildFutureFileOnlyBlob) {
 
   ASSERT_EQ(1u, files_.size());
 
-  future_file.Populate(files_[0].file_reference, base::Time::Max());
+  future_file.Populate(files_[0].backing_file, base::Time::Max());
   context_->NotifyTransportComplete(kId1);
 
   EXPECT_EQ(BlobStatus::DONE, handle->GetBlobStatus());
@@ -552,8 +636,8 @@ TEST_F(BlobStorageContextTest, CompoundBlobs) {
   ASSERT_TRUE(base::Time::FromString("Mon, 14 Nov 1994, 11:30:49 GMT", &time2));
 
   auto blob_data1_builder = std::make_unique<BlobDataBuilder>(kId1);
-  blob_data1_builder->AppendData("Data1");
-  blob_data1_builder->AppendData("Data2");
+  blob_data1_builder->AppendDataForTesting("Data1");
+  blob_data1_builder->AppendDataForTesting("Data2");
   blob_data1_builder->AppendFile(base::FilePath(FILE_PATH_LITERAL("File1.txt")),
                                  10, 1024, time1);
   std::unique_ptr<BlobDataSnapshot> blob_data1 =
@@ -569,20 +653,20 @@ TEST_F(BlobStorageContextTest, CompoundBlobs) {
   EXPECT_EQ(*data, *blob_data1);
 
   auto blob_data2 = std::make_unique<BlobDataBuilder>(kId2);
-  blob_data2->AppendData("Data3");
+  blob_data2->AppendDataForTesting("Data3");
   blob_data2->AppendBlob(kId1, 8, 100, context_->registry());
   blob_data2->AppendFile(base::FilePath(FILE_PATH_LITERAL("File2.txt")), 0, 20,
                          time2);
 
   auto blob_data3_builder = std::make_unique<BlobDataBuilder>(kId3);
-  blob_data3_builder->AppendData("Data4");
+  blob_data3_builder->AppendDataForTesting("Data4");
   blob_data3_builder->AppendMojoDataItem(CreateBlobDataItemFromString("Data5"));
   std::unique_ptr<BlobDataSnapshot> blob_data3 =
       blob_data3_builder->CreateSnapshot();
 
   BlobDataBuilder canonicalized_blob_data2(kId2);
-  canonicalized_blob_data2.AppendData("Data3");
-  canonicalized_blob_data2.AppendData("a2");
+  canonicalized_blob_data2.AppendDataForTesting("Data3");
+  canonicalized_blob_data2.AppendDataForTesting("a2");
   canonicalized_blob_data2.AppendFile(
       base::FilePath(FILE_PATH_LITERAL("File1.txt")), 10, 98, time1);
   canonicalized_blob_data2.AppendFile(
@@ -619,7 +703,7 @@ TEST_F(BlobStorageContextTest, TestUnknownBrokenAndBuildingBlobReference) {
 
   // Try to create a blob with a reference to an unknown blob.
   auto builder = std::make_unique<BlobDataBuilder>(kReferencingId);
-  builder->AppendData("data");
+  builder->AppendDataForTesting("data");
   builder->AppendBlob(kUnknownId, context_->registry());
   std::unique_ptr<BlobDataHandle> handle =
       context_->AddFinishedBlob(std::move(builder));
@@ -631,7 +715,7 @@ TEST_F(BlobStorageContextTest, TestUnknownBrokenAndBuildingBlobReference) {
 
   // Try to create a blob with a reference to the broken blob.
   auto builder2 = std::make_unique<BlobDataBuilder>(kReferencingId);
-  builder2->AppendData("data");
+  builder2->AppendDataForTesting("data");
   builder2->AppendBlob(kBrokenId, context_->registry());
   handle = context_->AddFinishedBlob(std::move(builder2));
   EXPECT_TRUE(handle->IsBroken());
@@ -642,7 +726,7 @@ TEST_F(BlobStorageContextTest, TestUnknownBrokenAndBuildingBlobReference) {
 
   // Try to create a blob with a reference to the building blob.
   auto builder3 = std::make_unique<BlobDataBuilder>(kReferencingId);
-  builder3->AppendData("data");
+  builder3->AppendDataForTesting("data");
   builder3->AppendBlob(kBuildingId, context_->registry());
   handle = context_->AddFinishedBlob(std::move(builder3));
   EXPECT_TRUE(handle->IsBroken());
@@ -671,7 +755,7 @@ size_t AppendDataInBuilder(
     future_datas->emplace_back(builder->AppendFutureData(5u));
     size += 5u;
     if (index % 3 == 1) {
-      builder->AppendData("abcd");
+      builder->AppendDataForTesting("abcd");
       size += 4u;
     }
     if (index % 3 == 0) {
@@ -704,6 +788,7 @@ void PopulateDataInBuilder(
     std::vector<BlobDataBuilder::FutureData>* future_datas,
     std::vector<BlobDataBuilder::FutureFile>* future_files,
     size_t index,
+    const base::FilePath& temp_dir,
     base::TaskRunner* file_runner) {
   if (index % 2 != 0) {
     (*future_datas)[0].Populate(
@@ -713,12 +798,13 @@ void PopulateDataInBuilder(
                                   0);
     }
   } else if (index % 3 == 0) {
-    scoped_refptr<ShareableFileReference> file_ref =
-        ShareableFileReference::GetOrCreate(
-            base::FilePath::FromUTF8Unsafe(
-                base::NumberToString(index + kTotalRawBlobs)),
-            ShareableFileReference::DONT_DELETE_ON_FINAL_RELEASE, file_runner);
-    (*future_files)[0].Populate(file_ref, base::Time::Max());
+    base::ScopedAllowBlockingForTesting allow_blocking;
+    base::FilePath path;
+    ASSERT_TRUE(base::CreateTemporaryFileInDir(temp_dir, &path));
+    ASSERT_TRUE(base::WriteFile(path, "abc"));
+    scoped_refptr<ScopedBackingFile> backing_file =
+        base::MakeRefCounted<ScopedBackingFile>(ScopedFile(path, file_runner));
+    (*future_files)[0].Populate(backing_file, base::Time::Max());
   }
 }
 }  // namespace
@@ -796,7 +882,7 @@ TEST_F(BlobStorageContextTest, BuildBlobCombinations) {
       if (DoesBuilderHaveFutureData(i) && !populated[i] &&
           statuses[i] == BlobStatus::PENDING_TRANSPORT) {
         PopulateDataInBuilder(&future_datas[i], &future_files[i], i,
-                              file_runner_.get());
+                              temp_dir_.GetPath(), file_runner_.get());
         context_->NotifyTransportComplete(base::NumberToString(i));
         populated[i] = true;
       }
@@ -853,7 +939,7 @@ TEST_F(BlobStorageContextTest, MemoryUsageByCreatorIdentity) {
       base::MakeRefCounted<base::RefCountedString>("https://example.com/");
   auto builder1 = std::make_unique<BlobDataBuilder>("blob1");
   builder1->set_creator_identity(creator1);
-  builder1->AppendData("0123456789");  // 10 bytes
+  builder1->AppendDataForTesting("0123456789");  // 10 bytes
   std::unique_ptr<BlobDataHandle> handle1 =
       context_->AddFinishedBlob(std::move(builder1));
 
@@ -862,7 +948,7 @@ TEST_F(BlobStorageContextTest, MemoryUsageByCreatorIdentity) {
       base::MakeRefCounted<base::RefCountedString>("https://example.com/");
   auto builder1_dup = std::make_unique<BlobDataBuilder>("blob1_dup");
   builder1_dup->set_creator_identity(creator1_dup);
-  builder1_dup->AppendData("abcde");  // 5 bytes
+  builder1_dup->AppendDataForTesting("abcde");  // 5 bytes
   std::unique_ptr<BlobDataHandle> handle1_dup =
       context_->AddFinishedBlob(std::move(builder1_dup));
 
@@ -870,13 +956,13 @@ TEST_F(BlobStorageContextTest, MemoryUsageByCreatorIdentity) {
       base::MakeRefCounted<base::RefCountedString>("https://google.com/");
   auto builder2 = std::make_unique<BlobDataBuilder>("blob2");
   builder2->set_creator_identity(creator2);
-  builder2->AppendData("0123456789abcdef");  // 16 bytes
+  builder2->AppendDataForTesting("0123456789abcdef");  // 16 bytes
   std::unique_ptr<BlobDataHandle> handle2 =
       context_->AddFinishedBlob(std::move(builder2));
 
   auto builder3 = std::make_unique<BlobDataBuilder>("blob3");
   // Null creator identity (Unknown Creator)
-  builder3->AppendData("0123");  // 4 bytes
+  builder3->AppendDataForTesting("0123");  // 4 bytes
   std::unique_ptr<BlobDataHandle> handle3 =
       context_->AddFinishedBlob(std::move(builder3));
 

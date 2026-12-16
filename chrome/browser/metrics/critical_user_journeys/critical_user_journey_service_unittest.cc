@@ -5,28 +5,29 @@
 #include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_service.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 
 #include "base/functional/bind.h"
 #include "base/run_loop.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/metrics/critical_user_journeys/critical_user_journey.h"
 #include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_registry.h"
-#include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_service_factory.h"
 #include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_session.h"
 #include "chrome/browser/metrics/critical_user_journeys/features.h"
-#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/hats/hats_service_factory.h"
 #include "chrome/browser/ui/hats/mock_hats_service.h"
-#include "chrome/browser/ui/webui/settings/settings_element_ids.h"
+#include "chrome/browser/ui/hats/survey_config.h"
 #include "chrome/test/base/testing_profile.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/interaction/element_test_util.h"
-#include "ui/base/interaction/element_tracker.h"
+#include "ui/base/interaction/interaction_sequence.h"
 
 namespace metrics {
 
@@ -317,110 +318,39 @@ TEST_F(CriticalUserJourneyServiceTest,
                                1);
 }
 
-// Tests the production journeys registered by `CriticalUserJourneyRegistry`.
-// Unlike `CriticalUserJourneyServiceTest`, this fixture does not install
-// `TestCriticalUserJourneyService`, so production journeys are only driven
-// through the `CriticalUserJourneyService` that `TestingProfile` creates via
-// `CriticalUserJourneyServiceFactory`.
-class CriticalUserJourneyProductionJourneysTest : public testing::Test {
- public:
-  CriticalUserJourneyProductionJourneysTest() {
-    feature_list_.InitAndEnableFeature(kCriticalUserJourneyService);
-  }
-  ~CriticalUserJourneyProductionJourneysTest() override = default;
-
-  void SetUp() override {
-    testing::Test::SetUp();
-    HatsServiceFactory::GetInstance()->SetTestingFactory(
-        &profile_, base::BindRepeating(&BuildMockHatsService));
-  }
-
- protected:
-  base::test::ScopedFeatureList feature_list_;
-  content::BrowserTaskEnvironment task_environment_;
-  TestingProfile profile_;
-};
-
-TEST_F(CriticalUserJourneyProductionJourneysTest,
-       SettingsGlowupJourneysHaveDistinctNamesAndOneBasedSteps) {
-  CriticalUserJourneyRegistry registry;
-  registry.AddJourneys();
-
-  std::vector<std::string> settings_journey_names;
-  for (const auto& journey : registry.journeys()) {
-    const std::string name(journey->name());
-    if (name.starts_with("Settings")) {
-      settings_journey_names.push_back(name);
-      ASSERT_FALSE(journey->steps().empty());
-      int expected_metric_id = 1;
-      for (const auto& step : journey->steps()) {
-        if (step->type == ui::InteractionSequence::StepType::kSubsequence) {
-          EXPECT_FALSE(step->branches.empty());
-          for (const auto& branch : step->branches) {
-            ASSERT_FALSE(branch->steps().empty());
-            for (const auto& branch_step : branch->steps()) {
-              EXPECT_EQ(branch_step->type,
-                        ui::InteractionSequence::StepType::kCustomEvent);
-              EXPECT_EQ(branch_step->metric_id, expected_metric_id++)
-                  << "Journey " << name
-                  << " branch step must have sequential 1-based metric_id";
-            }
-          }
-        } else {
-          EXPECT_EQ(step->type,
-                    ui::InteractionSequence::StepType::kCustomEvent);
-          EXPECT_EQ(step->metric_id, expected_metric_id++)
-              << "Journey " << name
-              << " step must have sequential 1-based metric_id";
-        }
-      }
-    }
-  }
-
-  EXPECT_THAT(settings_journey_names,
-              testing::UnorderedElementsAre("SettingsNavIAJourney",
-                                            "SettingsSuperchargedSearchJourney",
-                                            "SettingsSearchEngineJourney",
-                                            "SettingsSitesDashboardJourney",
-                                            "SettingsClearBrowsingDataJourney",
-                                            "SettingsAppearanceThemesJourney"));
-}
-
-TEST_F(CriticalUserJourneyProductionJourneysTest,
-       SettingsSearchEngineJourneyCompletesOnEitherBranch) {
-  // `TestingProfile` already creates and initializes a
-  // `CriticalUserJourneyService` via `CriticalUserJourneyServiceFactory`.
-  ASSERT_TRUE(CriticalUserJourneyServiceFactory::GetForProfile(&profile_));
-
+TEST_F(CriticalUserJourneyServiceTest,
+       ShownTriggerWithExitBranchIgnoresToggleButtonCloseActivation) {
   base::HistogramTester histograms;
-  ui::test::TestElement test_element(kBrowserViewElementId, kTestContext);
-  test_element.Show();
 
-  // Branch 1: Navigate to search engine settings, then change default engine.
-  ui::ElementTracker::GetFrameworkDelegate()->NotifyCustomEvent(
-      &test_element, settings::kSearchEngineNavClickedEventId);
-  base::RunLoop().RunUntilIdle();
-  ui::ElementTracker::GetFrameworkDelegate()->NotifyCustomEvent(
-      &test_element, settings::kDefaultSearchEngineChangedEventId);
-  base::RunLoop().RunUntilIdle();
+  // Show the surface (starts the journey) and the exit element.
+  ui::test::TestElement surface(kTestElementId1, kTestContext);
+  surface.Show();
+  ui::test::TestElement exit_el(kTestElementId3, kTestContext);
+  exit_el.Show();
 
-  // Branch 2: Navigate to search engine settings, then toggle search shortcuts.
-  ui::ElementTracker::GetFrameworkDelegate()->NotifyCustomEvent(
-      &test_element, settings::kSearchEngineNavClickedEventId);
-  base::RunLoop().RunUntilIdle();
-  ui::ElementTracker::GetFrameworkDelegate()->NotifyCustomEvent(
-      &test_element, settings::kSearchShortcutsToggledEventId);
-  base::RunLoop().RunUntilIdle();
+  // Simulating a toggle button firing `kActivated` to close the surface before
+  // the exit event fires must not preempt the active session or start a
+  // phantom one.
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kToggleButtonId);
+  ui::test::TestElement toggle_button(kToggleButtonId, kTestContext);
+  toggle_button.Show();
+  toggle_button.Activate();
+
+  // Closing the surface fires the exit branch cleanly.
+  exit_el.Hide();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return histograms.GetBucketCount(
+               "CriticalUserJourney.TestJourney.Result",
+               CriticalUserJourneySession::JourneyResult::kAbandoned) == 1;
+  }));
 
   histograms.ExpectUniqueSample(
-      "CriticalUserJourney.SettingsSearchEngineJourney.Result",
-      CriticalUserJourneySession::JourneyResult::kCompleted, 2);
-  histograms.ExpectBucketCount(
-      "CriticalUserJourney.SettingsSearchEngineJourney.StepReached", 1, 2);
-  histograms.ExpectBucketCount(
-      "CriticalUserJourney.SettingsSearchEngineJourney.StepReached", 2, 1);
-  histograms.ExpectBucketCount(
-      "CriticalUserJourney.SettingsSearchEngineJourney.StepReached", 3, 1);
+      "CriticalUserJourney.TestJourney.Result",
+      CriticalUserJourneySession::JourneyResult::kAbandoned, 1);
+  histograms.ExpectBucketCount("CriticalUserJourney.TestJourney.StepReached", 1,
+                               1);
+  histograms.ExpectBucketCount("CriticalUserJourney.TestJourney.StepReached", 3,
+                               1);
 }
 
 }  // namespace metrics

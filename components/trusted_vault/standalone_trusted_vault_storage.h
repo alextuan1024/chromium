@@ -97,9 +97,8 @@ class KeyStorage {
                                 SecurityDomainId domain) const = 0;
 
   // Replaces all vault keys and updates last vault key version for `gaia_id` in
-  // `domain`.
-  // Resets keys_marked_as_stale_by_consumer to false, creates the user vault if
-  // it does not exist, and commits changes to disk.
+  // `domain`. Creates the user vault if it does not exist, and commits changes
+  // to disk.
   virtual void SetVaultKeys(const GaiaId& gaia_id,
                             SecurityDomainId domain,
                             const std::vector<std::vector<uint8_t>>& keys,
@@ -181,8 +180,17 @@ class StandaloneTrustedVaultStorage : public RecoveryFactorRegistrationStorage,
   // Reads persisted state from disk.
   virtual void ReadDataFromDisk() = 0;
 
-  // Clears all state associated with `gaia_id`.
-  virtual void ClearDataForUser(const GaiaId& gaia_id) = 0;
+  // Executes `mutator` while deferring disk writes until the outermost batch
+  // completes, coalescing all mutations inside `mutator` into at most one disk
+  // write. Nested calls are supported. `ReadDataFromDisk()` must not be called
+  // inside `mutator`.
+  virtual void BatchMutateStorage(base::FunctionRef<void()> mutator) = 0;
+
+  // Clears state scoped to `domain` for `gaia_id`, preserving state for other
+  // security domains and shared user-level state (such as physical device key
+  // material).
+  virtual void ClearDomainDataForUser(const GaiaId& gaia_id,
+                                      SecurityDomainId domain) = 0;
 
   // Clears state for users not in `known_gaia_ids` (except
   // `primary_account_gaia_id`).

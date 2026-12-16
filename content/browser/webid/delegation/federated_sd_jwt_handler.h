@@ -6,6 +6,7 @@
 #define CONTENT_BROWSER_WEBID_DELEGATION_FEDERATED_SD_JWT_HANDLER_H_
 
 #include <string>
+#include <utility>
 
 #include "base/functional/callback_forward.h"
 #include "base/memory/weak_ptr.h"
@@ -13,6 +14,10 @@
 #include "crypto/keypair.h"
 #include "third_party/blink/public/mojom/webid/federated_request.mojom-forward.h"
 #include "url/gurl.h"
+
+namespace net {
+class HttpRequestHeaders;
+}  // namespace net
 
 namespace content {
 
@@ -24,19 +29,26 @@ class RequestHandler;
 
 class FederatedSdJwtHandler {
  public:
-  explicit FederatedSdJwtHandler(
+  // `format` is the format of the delegated credential to request from the
+  // IdP's VC issuance endpoint, e.g. "vc+sd-jwt" or "hvt+jwt".
+  FederatedSdJwtHandler(
       const blink::mojom::IdentityProviderRequestOptionsPtr& provider,
+      std::string format,
       RenderFrameHost& render_frame_host,
       webid::RequestHandler* request_handler);
   ~FederatedSdJwtHandler();
 
-  std::string ComputeUrlEncodedTokenPostDataForIssuers(
-      const std::string& account_id);
+  // Returns the issuance request to `issuance_url` for `account_id`: its JSON
+  // body, with the `format` and the `account_id`, and the headers that sign it
+  // with HTTP Message Signatures, using the holder key, which they carry in
+  // `Signature-Key`.
+  std::pair<std::string, net::HttpRequestHeaders> CreateIssuanceRequest(
+      const GURL& issuance_url,
+      const std::string& account_id) const;
 
   void ProcessSdJwt(const std::string& token);
 
  private:
-  sdjwt::Jwk GetPublicKey() const;
   void OnSdJwtParsed(const sdjwt::Jwt& jwt);
 
   // A list of disclosures that were parsed in the token response, when
@@ -47,6 +59,7 @@ class FederatedSdJwtHandler {
   std::optional<crypto::keypair::PrivateKey> private_key_;
 
   std::optional<std::vector<std::string>> fields_;
+  std::string format_;
   std::string nonce_;
   GURL config_url_;
 

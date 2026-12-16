@@ -38,12 +38,17 @@ inline constexpr char kPlatformRuntimeLastInstalledVersion[] =
 
 // These values are persisted to UMA logs. Entries should not be renumbered and
 // numeric values should never be reused.
+// LINT.IfChange(PlatformRuntimeInstallTrigger)
 enum class PlatformRuntimeInstallTrigger {
   kMissing = 0,
   kStale = 1,
   kBackground = 2,
-  kMaxValue = kBackground,
+  // On startup because the only available copy is the one bundled with the
+  // Chrome installer.
+  kPreinstalled = 3,
+  kMaxValue = kPreinstalled,
 };
+// LINT.ThenChange(//tools/metrics/histograms/enums.xml:PlatformRuntimeInstallTrigger)
 
 BASE_DECLARE_FEATURE(kEnablePlatformRuntimeComponent);
 
@@ -97,6 +102,20 @@ class PlatformRuntimeComponentInstallerPolicy
     install_trigger_ = trigger;
   }
 
+  // Returns the path of the library to load for the component `version`
+  // registered at `install_dir`, or an empty path if there is none. Performs
+  // blocking I/O.
+  static base::FilePath GetLibraryPathForTesting(
+      const base::Version& version,
+      const base::FilePath& install_dir);
+
+#if BUILDFLAG(IS_WIN)
+  // Returns the path of the latest component-updater-installed library in the
+  // executable directory, or an empty path if none is present. Performs
+  // blocking I/O.
+  static base::FilePath FindInstalledLibraryPathForTesting();
+#endif  // BUILDFLAG(IS_WIN)
+
   // ComponentInstallerPolicy overrides:
   void GetHash(std::vector<uint8_t>* hash) const override;
 
@@ -120,10 +139,19 @@ class PlatformRuntimeComponentInstallerPolicy
   PlatformRuntimeInstallTrigger install_trigger_ =
       PlatformRuntimeInstallTrigger::kBackground;
 
+  // True if the component registered last was the copy bundled with the Chrome
+  // installer rather than a copy installed by the component updater.
+  bool is_preinstalled_ = false;
+
 #if BUILDFLAG(IS_WIN)
   std::unique_ptr<PlatformRuntimeInstallerDelegate> installer_delegate_;
 #endif
 };
+
+// Asynchronously searches for an already-installed Platform Runtime library and
+// notifies PlatformRuntimeHost if found. No-op when the feature is disabled or
+// on unsupported builds.
+void MaybeLoadInstalledPlatformRuntimeComponent();
 
 void MaybeRegisterPlatformRuntimeComponent(ComponentUpdateService* cus);
 

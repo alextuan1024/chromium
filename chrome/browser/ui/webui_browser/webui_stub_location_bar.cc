@@ -78,7 +78,7 @@ OmniboxPopupView* WebUIStubLocationBar::GetOmniboxPopupView() {
 }
 
 OmniboxController* WebUIStubLocationBar::GetOmniboxController() {
-  NOTIMPLEMENTED();
+  NOTIMPLEMENTED_LOG_ONCE();
   return nullptr;
 }
 
@@ -89,6 +89,11 @@ bool WebUIStubLocationBar::ShouldCloseOmniboxPopup(ui::MouseEvent* event) {
 
 ChipController* WebUIStubLocationBar::GetChipController() {
   return permission_dashboard_controller_->request_chip_controller();
+}
+
+bool WebUIStubLocationBar::IsPermissionPromptChipVisible() const {
+  return permission_dashboard_controller_ &&
+         permission_dashboard_controller_->IsPermissionPromptChipVisible();
 }
 
 PermissionDashboardController*

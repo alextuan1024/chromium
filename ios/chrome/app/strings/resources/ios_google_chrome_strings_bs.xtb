@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="bs">
+<translation id="1074351264807130949">Gemini u Chromeu upotrebljava automatsko pregledavanje za rad na vašim karticama i pomaže vam da obavite zadatke, kao što su rezervacija termina, izrada košarica i drugo. Prikazuje svoje korake i pokušava potvrditi prije poduzimanja osjetljivih koraka. Uvijek možete zaustaviti ili preuzeti zadatak.</translation>
 <translation id="1076643793026027628">Chrome automatski otvara anonimne linkove YouTubea u anonimnom načinu rada.</translation>
 <translation id="1081114897601629648">Sljedeće lozinke nisu uvezene na Google upravitelj lozinki jer se ne podudaraju sa zahtjevima.</translation>
 <translation id="1086486568852410168">Pretraži putem Google Objektiva</translation>
@@ -138,9 +139,11 @@ Nove oznake se ne mogu sačuvati na računu dok ne izbrišete neke. Ako se sada 
 <translation id="384394811301901750">Google Chrome trenutno ne može koristiti vašu kameru</translation>
 <translation id="3863841106411295595">Dodaje unesene URL-ove na listu za čitanje u Chromeu.</translation>
 <translation id="3878515067127964393">Izbjegnite kopiranje. Postavite Chrome kao zadani preglednik za iOS.</translation>
+<translation id="3894841891831283994">Isprobajte Gemini u Chromeu</translation>
 <translation id="3901001113120561395">Iskoristite sve prednosti Chromea.</translation>
 <translation id="3913386780052199712">Prijavljeni ste na Chrome</translation>
 <translation id="3913747277937572860">Postavite Chrome kao zadani preglednik i automatski otvarajte web sadržaj.</translation>
+<translation id="3921132130819999051">Dozvolite Chromeu da pregleda za vas</translation>
 <translation id="3984746313391923992">Vaša organizacija zahtijeva da ostanete odjavljeni s Chromea.</translation>
 <translation id="3988789688219830639">Google Chrome nema pristup vašim fotografijama ili videozapisima. Omogućite pristup u meniju iOS postavke &gt; Privatnost &gt; Fotografije.</translation>
 <translation id="4064699917955374540">Da koristite i sačuvate podatke Chromea na Google računu, potvrdite identitet.</translation>
@@ -243,6 +246,7 @@ Pričekajte nekoliko minuta prije nego što promijenite račun. Ako promijenite 
 <translation id="6373751563207403289">Sigurnosna provjera vas štiti od narušavanja podataka, nesigurnih web lokacija i drugih prijetnji. Primajte upozorenja o problemima s privatnošću ili sigurnošću koje Chrome otkrije za vas.</translation>
 <translation id="6389317667633680932">Istražite nove funkcije koje će vam pomoći da iskoristite sve prednosti Chromea.</translation>
 <translation id="6427126399757991875">Vaša organizacija postavlja Chrome...</translation>
+<translation id="6453685805545451386">Obavite zadatke uz automatsko pregledavanje u Chromeu</translation>
 <translation id="6481963882741794338">Povežite Chrome i druge Googleove usluge radi personalizacije i u druge svrhe</translation>
 <translation id="6484712497741564393">Prijavljeni ste kao <ph name="EMAIL" />.
 
@@ -372,7 +376,6 @@ Vaši podaci su šifrirani vašim pristupnim izrazom <ph name="TIME" />. Unesite
 <translation id="8610372330814566250">U Chromeu koristite lozinke, historiju, oznake i kreditne kartice iz Safarija</translation>
 <translation id="8630122478628016441">Uključite "Zaključaj anonimne kartice prilikom zatvaranja Chromea".</translation>
 <translation id="8673726683583791503">Kupujte putem Google Objektiva</translation>
-<translation id="869525545193934083">Videozapis preko cijelog ekrana koji prikazuje postavljanje Chromea kao zadanog preglednika: otvaranje postavki Chromea u iOS-u, dodir na "Zadana aplikacija preglednika" i odabir Chromea.</translation>
 <translation id="8765470054473112089">Kad pišete u traci za adresu ili u okviru za pretraživanje, Chrome šalje ono što upišete zadanom pretraživaču radi dobijanja boljih prijedloga. Ovo je isključeno u anonimnom načinu rada.</translation>
 <translation id="8772179140489533211">Prikazuje upite za prijavu pomoću Chromea.</translation>
 <translation id="8788269841521769222">Nećete morati zapamtiti ovu lozinku. Sačuvat će se u Googleovom Upravitelju lozinki za račun <ph name="EMAIL" /></translation>

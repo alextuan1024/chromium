@@ -10,9 +10,7 @@
 
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
-#include "components/optimization_guide/core/model_execution/on_device_features.h"
 #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
-#include "components/optimization_guide/public/mojom/model_broker.mojom-shared.h"
 #include "components/prefs/testing_pref_service.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -27,6 +25,10 @@ class MockUsageTrackerObserver : public UsageTracker::Observer {
   MOCK_METHOD(void,
               OnPriorityIncrease,
               (const std::string& use_case_name, Priority previous_priority),
+              (override));
+  MOCK_METHOD(void,
+              OnUserBlockingUsageRequested,
+              (const std::string& use_case_name),
               (override));
 };
 
@@ -130,16 +132,25 @@ TEST_F(UsageTrackerTest, ObserverNotified) {
   EXPECT_CALL(observer,
               OnPriorityIncrease("test_use_case", Priority::kEvictable))
       .Times(1);
+  EXPECT_CALL(observer, OnUserBlockingUsageRequested).Times(0);
   usage_tracker().RaisePriority("test_use_case", Priority::kBestEffort);
 
   EXPECT_CALL(observer,
               OnPriorityIncrease("test_use_case", Priority::kBestEffort))
       .Times(1);
+  EXPECT_CALL(observer, OnUserBlockingUsageRequested("test_use_case")).Times(1);
   usage_tracker().RaisePriority("test_use_case", Priority::kUserBlocking);
 
-  // Calling RaisePriority again with same or lower priority does not fire observer.
+  // Calling `RaisePriority()` again with `Priority::kUserBlocking` does not
+  // fire `OnPriorityIncrease()`, but still fires
+  // `OnUserBlockingUsageRequested()`.
   EXPECT_CALL(observer, OnPriorityIncrease).Times(0);
+  EXPECT_CALL(observer, OnUserBlockingUsageRequested("test_use_case")).Times(1);
   usage_tracker().RaisePriority("test_use_case", Priority::kUserBlocking);
+
+  // Calling `RaisePriority()` with a lower priority fires neither callback.
+  EXPECT_CALL(observer, OnPriorityIncrease).Times(0);
+  EXPECT_CALL(observer, OnUserBlockingUsageRequested).Times(0);
   usage_tracker().RaisePriority("test_use_case", Priority::kBestEffort);
 
   usage_tracker().RemoveObserver(&observer);
@@ -194,41 +205,6 @@ TEST_F(UsageTrackerTest, RequestUninstallAndReUse) {
   EXPECT_FALSE(usage_tracker().IsUninstallRequested("test_use_case"));
 }
 
-// TODO(crbug.com/548711885): Remove this test when scam detection code is
-// updated to pass the right priority.
-TEST_F(UsageTrackerTest, ScamDetectionNeverUserBlocking) {
-  const std::string scam_detection_use_case =
-      ToUseCaseName(mojom::OnDeviceFeature::kScamDetection);
-
-  usage_tracker().RaisePriority(scam_detection_use_case,
-                                Priority::kUserBlocking);
-  EXPECT_EQ(usage_tracker().GetPriority(scam_detection_use_case),
-            Priority::kBestEffort);
-}
-
-// TODO(crbug.com/548711885): Remove this test when scam detection code is
-// updated to pass the right priority.
-TEST_F(UsageTrackerTest, ScamDetectionObserverNotifiedWithBestEffort) {
-  const std::string scam_detection_use_case =
-      ToUseCaseName(mojom::OnDeviceFeature::kScamDetection);
-  MockUsageTrackerObserver observer;
-  usage_tracker().AddObserver(&observer);
-
-  EXPECT_CALL(observer,
-              OnPriorityIncrease(scam_detection_use_case, Priority::kEvictable))
-      .Times(1);
-  usage_tracker().RaisePriority(scam_detection_use_case,
-                                Priority::kUserBlocking);
-
-  // Calling RaisePriority again with kUserBlocking does not fire observer again
-  // because priority was clamped to kBestEffort.
-  EXPECT_CALL(observer, OnPriorityIncrease).Times(0);
-  usage_tracker().RaisePriority(scam_detection_use_case,
-                                Priority::kUserBlocking);
-
-  usage_tracker().RemoveObserver(&observer);
-}
-
 TEST_F(UsageTrackerTest, RetentionPeriodPriorityRetain) {
   usage_tracker().RaisePriority("use_case_1", Priority::kUserBlocking);
   usage_tracker().RaisePriority("use_case_2", Priority::kBestEffort);
@@ -237,7 +213,7 @@ TEST_F(UsageTrackerTest, RetentionPeriodPriorityRetain) {
   EXPECT_EQ(usage_tracker().GetPriority("use_case_1"), Priority::kUserBlocking);
   EXPECT_EQ(usage_tracker().GetPriority("use_case_2"), Priority::kBestEffort);
 
-  // After 25 hours (>1 day recent use window, <30 days retention period),
+  // After 25 hours (>1 day recent use window, <45 days retention period),
   // priorities transition to Priority::kRetain.
   task_environment().FastForwardBy(base::Hours(2));
   EXPECT_EQ(usage_tracker().GetPriority("use_case_1"), Priority::kRetain);
@@ -264,13 +240,13 @@ TEST_F(UsageTrackerTest, PrefPruningAfterTrackingPeriod) {
   task_environment().FastForwardBy(base::Days(15));
   usage_tracker().RaisePriority("use_case_2", Priority::kBestEffort);
 
-  // Advance another 16 days: use_case_1 is 31 days old (>30 days retention,
-  // <=180 days tracking), use_case_2 is 16 days old (>1d, <30d retention).
-  task_environment().FastForwardBy(base::Days(16));
+  // Advance another 31 days: use_case_1 is 46 days old (>45 days retention,
+  // <=180 days tracking), use_case_2 is 31 days old (>1d, <45d retention).
+  task_environment().FastForwardBy(base::Days(31));
   EXPECT_EQ(usage_tracker().GetPriority("use_case_1"), Priority::kEvictable);
   EXPECT_EQ(usage_tracker().GetPriority("use_case_2"), Priority::kRetain);
 
-  // On restart at 31 days, prefs within the 180-day tracking period are not
+  // On restart at 46 days, prefs within the 180-day tracking period are not
   // pruned yet.
   ResetUsageTracker();
   {
@@ -282,9 +258,9 @@ TEST_F(UsageTrackerTest, PrefPruningAfterTrackingPeriod) {
   EXPECT_EQ(usage_tracker().GetPriority("use_case_1"), Priority::kEvictable);
   EXPECT_EQ(usage_tracker().GetPriority("use_case_2"), Priority::kRetain);
 
-  // Advance another 150 days: use_case_1 is 181 days old (>180 days tracking),
-  // use_case_2 is 166 days old (30 < age <= 180 days).
-  task_environment().FastForwardBy(base::Days(150));
+  // Advance another 135 days: use_case_1 is 181 days old (>180 days tracking),
+  // use_case_2 is 166 days old (45 < age <= 180 days).
+  task_environment().FastForwardBy(base::Days(135));
   ResetUsageTracker();
   {
     const auto& dict = local_state().GetDict(

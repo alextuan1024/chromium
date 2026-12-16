@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/startup/default_browser_prompt/default_browser_surface_manager.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/infobars/core/confirm_infobar_delegate.h"
+#include "components/infobars/core/infobar_manager.h"
 
 namespace content {
 class WebContents;
@@ -113,7 +114,8 @@ class DefaultBrowserInfoBarManager : public BrowserTabStripTrackerDelegate,
   void OnDismiss() override;
 
   std::unique_ptr<BrowserTabStripTracker> browser_tab_strip_tracker_;
-  std::map<content::WebContents*, raw_ptr<infobars::InfoBar, DanglingUntriaged>>
+  std::map<raw_ptr<content::WebContents>,
+           raw_ptr<infobars::InfoBar, DanglingUntriaged>>
       infobars_;
 
   std::optional<DefaultBrowserPromptManager::CloseReason>

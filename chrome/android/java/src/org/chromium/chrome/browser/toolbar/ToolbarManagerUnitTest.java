@@ -27,12 +27,16 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup.MarginLayoutParams;
 import android.view.ViewStub;
+import android.widget.ListAdapter;
+import android.widget.ListView;
 
 import androidx.appcompat.app.AppCompatActivity;
 
+import org.jni_zero.JniRawPtr;
 import org.jni_zero.JniUniquePtr;
 import org.junit.After;
 import org.junit.Before;
@@ -51,6 +55,8 @@ import org.robolectric.annotation.Config;
 
 import org.chromium.base.Callback;
 import org.chromium.base.DeviceInfo;
+import org.chromium.base.JavaExceptionReporter;
+import org.chromium.base.JavaExceptionReporterJni;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.UnownedUserDataHost;
 import org.chromium.base.UserDataHost;
@@ -66,6 +72,7 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.UserActionTester;
 import org.chromium.cc.input.BrowserControlsState;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ActivityTabProvider;
@@ -87,9 +94,12 @@ import org.chromium.chrome.browser.compositor.CompositorViewHolder;
 import org.chromium.chrome.browser.compositor.layouts.LayoutManagerImpl;
 import org.chromium.chrome.browser.compositor.overlay_panel.OverlayPanelManager;
 import org.chromium.chrome.browser.data_sharing.DataSharingTabManager;
+import org.chromium.chrome.browser.download.DownloadStateModel;
+import org.chromium.chrome.browser.download.items.OfflineContentAggregatorFactory;
 import org.chromium.chrome.browser.ephemeraltab.EphemeralTabCoordinator;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.findinpage.FindToolbarManager;
+import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
 import org.chromium.chrome.browser.glic.GlicEnabling;
@@ -97,6 +107,7 @@ import org.chromium.chrome.browser.glic.GlicKeyedService;
 import org.chromium.chrome.browser.glic.GlicKeyedServiceFactory;
 import org.chromium.chrome.browser.hub.HubExitNavigationHelper;
 import org.chromium.chrome.browser.hub.HubManager;
+import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.keyboard_accessory.ManualFillingComponent;
 import org.chromium.chrome.browser.keyboard_accessory.ManualFillingComponentSupplier;
 import org.chromium.chrome.browser.layouts.CompositorModelChangeProcessor;
@@ -108,6 +119,7 @@ import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.media.PictureInPictureWindowManagerBridge;
 import org.chromium.chrome.browser.media.PictureInPictureWindowManagerBridgeJni;
 import org.chromium.chrome.browser.merchant_viewer.MerchantTrustSignalsCoordinator;
+import org.chromium.chrome.browser.metrics.UmaActivityObserver;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceOrchestrator;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceOrchestratorFactory;
 import org.chromium.chrome.browser.multiwindow.MultiWindowModeStateDispatcher;
@@ -145,6 +157,7 @@ import org.chromium.chrome.browser.tab_bottom_sheet.TabBottomSheetManager;
 import org.chromium.chrome.browser.tab_bottom_sheet.TabBottomSheetUtils;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tab_ui.TabModelDotInfo;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.tabmodel.IncognitoStateProvider;
 import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
@@ -169,6 +182,7 @@ import org.chromium.chrome.browser.toolbar.top.TopToolbarCoordinator;
 import org.chromium.chrome.browser.toolbar.top.TopToolbarSceneLayer;
 import org.chromium.chrome.browser.toolbar.top.TopToolbarSceneLayerJni;
 import org.chromium.chrome.browser.ui.actions.ActionId;
+import org.chromium.chrome.browser.ui.actions.ActionProperties;
 import org.chromium.chrome.browser.ui.actions.ActionRegistry;
 import org.chromium.chrome.browser.ui.appmenu.AppMenuCoordinator;
 import org.chromium.chrome.browser.ui.appmenu.AppMenuDelegate;
@@ -180,6 +194,7 @@ import org.chromium.chrome.browser.ui.favicon.FaviconHelper;
 import org.chromium.chrome.browser.ui.favicon.FaviconHelperJni;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.system.StatusBarColorController;
+import org.chromium.chrome.browser.webapps.WebappRegistryAppInstalledDelegate;
 import org.chromium.chrome.test.util.browser.signin.AccountManagerTestRule;
 import org.chromium.components.browser_ui.accessibility.PageZoomManager;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
@@ -188,23 +203,26 @@ import org.chromium.components.browser_ui.desktop_windowing.DesktopWindowStateMa
 import org.chromium.components.browser_ui.device_lock.DeviceLockActivityLauncher;
 import org.chromium.components.browser_ui.styles.IncognitoColors;
 import org.chromium.components.browser_ui.util.BrowserControlsVisibilityDelegate;
+import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
+import org.chromium.components.browser_ui.widget.gesture.BackPressHandler.BackPressResult;
 import org.chromium.components.browser_ui.widget.scrim.ScrimManager;
 import org.chromium.components.favicon.LargeIconBridge;
 import org.chromium.components.favicon.LargeIconBridgeJni;
 import org.chromium.components.feature_engagement.EventConstants;
 import org.chromium.components.feature_engagement.FeatureConstants;
 import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.components.offline_items_collection.OfflineContentProvider;
 import org.chromium.components.omnibox.AutocompleteInput;
 import org.chromium.components.omnibox.OmniboxFeatureList;
 import org.chromium.components.omnibox.OmniboxFocusReason;
 import org.chromium.components.prefs.PrefChangeRegistrar;
-import org.chromium.components.prefs.PrefChangeRegistrarJni;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.sync.SyncService;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.content_public.browser.NavigationHandle;
+import org.chromium.content_public.browser.WebContents;
 import org.chromium.net.NetError;
 import org.chromium.ui.KeyboardVisibilityDelegate;
 import org.chromium.ui.base.ActivityResultTracker;
@@ -213,10 +231,12 @@ import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.display.DisplayAndroid;
 import org.chromium.ui.insets.InsetObserver;
+import org.chromium.ui.listmenu.ListMenuHost;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.ui.test.util.MockitoHelper;
 import org.chromium.ui.util.TokenHolder;
+import org.chromium.ui.widget.AnchoredPopupWindow;
 import org.chromium.url.GURL;
 import org.chromium.url.JUnitTestGURLs;
 
@@ -232,7 +252,10 @@ import java.util.function.Supplier;
     ChromeFeatureList.GLIC,
     SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING
 })
-@DisableFeatures({SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS})
+@DisableFeatures({
+    SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS,
+    SigninFeatures.ENABLE_ACCOUNT_MENU
+})
 public class ToolbarManagerUnitTest {
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
@@ -255,7 +278,7 @@ public class ToolbarManagerUnitTest {
     @Mock private ComposeboxQueryControllerBridge.Natives mComposeboxBridgeJni;
     @Mock private PaintPreviewTabServiceFactory.Natives mPaintPreviewTabServiceFactoryNatives;
     @Mock private PictureInPictureWindowManagerBridge.Natives mPictureInPictureBridgeNatives;
-    @Mock private Runnable mOpenGridTabSwitcherHandler;
+    @Mock private Callback<@HubShowReason Integer> mOpenGridTabSwitcherHandler;
     @Mock private Tracker mTracker;
     @Mock private TopToolbarSceneLayer.Natives mTopToolbarSceneLayerNatives;
     @Mock private ResourceFactory.Natives mResourceFactoryJni;
@@ -311,16 +334,21 @@ public class ToolbarManagerUnitTest {
     @Mock private ActorKeyedService mActorKeyedService;
     @Mock private GlicKeyedService mGlicKeyedService;
     @Mock private TabBottomSheetManager mTabBottomSheetManager;
-    @Mock private PrefChangeRegistrar.Natives mPrefChangeRegistrarJni;
     @Mock private PrefService mPrefService;
+    @Mock private PrefChangeRegistrar mPrefChangeRegistrar;
     @Mock private TabModel mIncognitoTabModel;
     @Mock private Profile mIncognitoProfile;
     @Mock private SubscriptionEligibilityService mSubscriptionEligibilityService;
     @Mock private ButtonDataProvider mAdaptiveButtonProvider;
     @Mock private HubManager mHubManager;
     @Mock private TabCreator mTabCreator;
+    @Mock private TabBrowserControlsConstraintsHelper mConstraintsHelper;
+    @Mock private WebContents mWebContents;
+    @Mock private JavaExceptionReporter.Natives mJavaExceptionReporterJni;
 
     @Captor private ArgumentCaptor<ButtonDataObserver> mAdaptiveButtonObserverCaptor;
+    @Captor private ArgumentCaptor<BackPressHandler> mBackPressHandlerCaptor;
+    @Captor private ArgumentCaptor<Throwable> mThrowableCaptor;
 
     private List<ButtonDataProvider> mButtonDataProviders;
     private ActivityController<TestActivity> mActivityController;
@@ -332,6 +360,7 @@ public class ToolbarManagerUnitTest {
     private SettableMonotonicObservableSupplier<TabModel> mCurrentTabModelSupplier;
     private OneshotSupplierImpl<LayoutStateProvider> mLayoutStateProviderSupplier;
     private OneshotSupplierImpl<HubManager> mHubManagerSupplier;
+    private UserActionTester mUserActionTester;
 
     @Before
     @SuppressWarnings("unchecked") // Raw CompositorModelChangeProcessor mock.
@@ -358,8 +387,9 @@ public class ToolbarManagerUnitTest {
                 .thenReturn(null);
         LocationBarModelJni.setInstanceForTesting(mLocationBarModelNatives);
         when(mLocationBarModelNatives.init(any())).thenReturn(mNativeLocationBarModelAndroid);
-        PrefChangeRegistrarJni.setInstanceForTesting(mPrefChangeRegistrarJni);
-        UserPrefs.setPrefServiceForTesting(mPrefService);
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
+        when(mPrefService.createPrefChangeRegistrar()).thenReturn(mPrefChangeRegistrar);
+        UserPrefs.setPrefServiceForTesting(mIncognitoProfile, mPrefService);
         when(mProfile.getOriginalProfile()).thenReturn(mProfile);
         SceneLayerJni.setInstanceForTesting(mSceneLayerNatives);
         when(mLocationBarModelNatives.getUrlOfVisibleNavigationEntry(any()))
@@ -380,7 +410,7 @@ public class ToolbarManagerUnitTest {
                         invocation -> {
                             mTopToolbarSceneLayerInstance = invocation.getArgument(0);
                             mTopToolbarSceneLayerInstance.setNativePtr(1L);
-                            return 1L;
+                            return JniRawPtr.createForTesting(1L);
                         });
         doAnswer(
                         invocation -> {
@@ -453,12 +483,23 @@ public class ToolbarManagerUnitTest {
 
     @After
     public void tearDown() {
+        if (mUserActionTester != null) {
+            mUserActionTester.tearDown();
+        }
         DeviceInfo.resetIsDesktopForTesting();
         mToolbarManager.destroy();
         mActivityController.close();
     }
 
     private ToolbarManager createToolbarManager(
+            LazyOneshotSupplier<FindToolbarManager> findToolbarManagerSupplier) {
+        ToolbarManager toolbarManager =
+                createToolbarManagerWithoutNative(findToolbarManagerSupplier);
+        initializeToolbarManagerWithNative(toolbarManager);
+        return toolbarManager;
+    }
+
+    private ToolbarManager createToolbarManagerWithoutNative(
             LazyOneshotSupplier<FindToolbarManager> findToolbarManagerSupplier) {
         if (mActivityController != null) {
             mActivityController.close();
@@ -585,6 +626,10 @@ public class ToolbarManagerUnitTest {
                         /* suppressTabStripAtStart= */ false,
                         mHubManagerSupplier);
 
+        return toolbarManager;
+    }
+
+    private void initializeToolbarManagerWithNative(ToolbarManager toolbarManager) {
         NonNullObservableSupplier<TabModelDotInfo> dotSupplier =
                 ObservableSuppliers.createNonNull(mTabModelDotInfo);
         toolbarManager.initializeWithNative(
@@ -598,8 +643,6 @@ public class ToolbarManagerUnitTest {
                 /* undoBarThrottle= */ null,
                 /* contextMenuPopulatorFactory= */ null,
                 /* selectionDropdownMenuDelegate= */ null);
-
-        return toolbarManager;
     }
 
     private Tab mockTab(boolean isNtp) {
@@ -870,6 +913,31 @@ public class ToolbarManagerUnitTest {
         // Exiting XR space mode should finally restore hairline to VISIBLE.
         mToolbarManager.onXrSpaceModeChanged(false);
         assertEquals(View.VISIBLE, hairline.getVisibility());
+    }
+
+    private void focusOmniboxAndEnterFullscreen() {
+        ArgumentCaptor<FullscreenManager.Observer> captor =
+                ArgumentCaptor.forClass(FullscreenManager.Observer.class);
+        verify(mFullscreenManager).addObserver(captor.capture());
+
+        mToolbarManager.beginFuseboxInput(new AutocompleteInput(OmniboxFocusReason.OMNIBOX_TAP));
+        assertTrue(mToolbarManager.isUrlBarFocused());
+
+        captor.getValue().onEnterFullscreen(/* tab= */ null, /* options= */ null);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_ZOOM_IMMERSIVE)
+    public void testEnterFullscreen_endsOmniboxInput() {
+        focusOmniboxAndEnterFullscreen();
+        assertFalse(mToolbarManager.isUrlBarFocused());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_ZOOM_IMMERSIVE)
+    public void testEnterFullscreen_featureDisabled_keepsOmniboxFocused() {
+        focusOmniboxAndEnterFullscreen();
+        assertTrue(mToolbarManager.isUrlBarFocused());
     }
 
     @Test
@@ -1267,6 +1335,46 @@ public class ToolbarManagerUnitTest {
 
         View desktopButton = mActivityController.get().findViewById(R.id.tab_switcher_button);
         assertNull(Shadows.shadowOf(desktopButton).getOnLongClickListener());
+    }
+
+    @Test
+    public void testTabSwitcherLongTapMenu_passesLongTapMenuExtra() {
+        when(mTabModelSelector.getModel(true)).thenReturn(mTabModel);
+        IncognitoUtils.setEnabledForTesting(true);
+        IncognitoUtils.setShouldOpenIncognitoAsWindowForTesting(false);
+
+        AnchoredPopupWindow[] popupHolder = new AnchoredPopupWindow[1];
+        ListMenuHost.setMenuChangedListenerForTesting(
+                popup -> {
+                    popupHolder[0] = popup;
+                    return popup;
+                });
+
+        View tabSwitcherButton = mActivityController.get().findViewById(R.id.tab_switcher_button);
+        assertTrue(tabSwitcherButton.performLongClick());
+
+        AnchoredPopupWindow popup = popupHolder[0];
+        assertNotNull(popup);
+        ListView listView = popup.getContentView().findViewById(R.id.menu_list);
+        ListAdapter adapter = listView.getAdapter();
+        int newTabIndex = -1;
+        for (int i = 0; i < adapter.getCount(); i++) {
+            if (adapter.getItemId(i) == R.id.new_tab_menu_id) {
+                newTabIndex = i;
+                break;
+            }
+        }
+        assertTrue("Expected new_tab_menu_id item in long-tap menu", newTabIndex >= 0);
+        assertTrue(adapter.getView(newTabIndex, null, listView).performClick());
+        popup.dismiss();
+
+        ArgumentCaptor<Bundle> menuItemDataCaptor = ArgumentCaptor.forClass(Bundle.class);
+        verify(mAppMenuDelegate)
+                .onOptionsItemSelected(eq(R.id.new_tab_menu_id), menuItemDataCaptor.capture());
+        Bundle menuItemData = menuItemDataCaptor.getValue();
+        assertNotNull(menuItemData);
+        assertTrue(
+                menuItemData.getBoolean(ToolbarManager.FROM_TAB_SWITCHER_LONG_TAP_MENU_BUNDLE_KEY));
     }
 
     @Test
@@ -1736,6 +1844,41 @@ public class ToolbarManagerUnitTest {
         verifyControlContainerTopMarginOnlyUpdatesOnOffsetChanged();
     }
 
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @EnableFeatures({
+        ChromeFeatureList.DOWNLOAD_TOOLBAR_BUTTON_FOR_DESKTOP,
+        ChromeFeatureList.ANDROID_TOOLBAR_CAPTURE_ON_DESKTOP
+    })
+    public void testDownloadToolbarButtonSetup_tabletToolbar() {
+        OfflineContentProvider provider = mock(OfflineContentProvider.class);
+        OfflineContentAggregatorFactory.setOfflineContentProviderForTests(provider);
+        DownloadStateModel.setInstanceForTesting(null);
+
+        mToolbarManager.destroy();
+        DeviceInfo.setIsDesktopForTesting(true);
+        mToolbarManager = createToolbarManager(LazyOneshotSupplier.fromValue(mFindToolbarManager));
+
+        verify(provider).addObserver(any());
+    }
+
+    @Test
+    @EnableFeatures({
+        ChromeFeatureList.DOWNLOAD_TOOLBAR_BUTTON_FOR_DESKTOP,
+        ChromeFeatureList.ANDROID_TOOLBAR_CAPTURE_ON_DESKTOP
+    })
+    public void testDownloadToolbarButtonSetup_nonTabletToolbarSkipped() {
+        OfflineContentProvider provider = mock(OfflineContentProvider.class);
+        OfflineContentAggregatorFactory.setOfflineContentProviderForTests(provider);
+        DownloadStateModel.setInstanceForTesting(null);
+
+        mToolbarManager.destroy();
+        DeviceInfo.setIsDesktopForTesting(true);
+        mToolbarManager = createToolbarManager(LazyOneshotSupplier.fromValue(mFindToolbarManager));
+
+        verify(provider, never()).addObserver(any());
+    }
+
     private void verifyControlContainerTopMarginOnlyUpdatesOnOffsetChanged() {
         int statusBarHeight = 60;
         int toolbarHeight = 56;
@@ -1766,5 +1909,265 @@ public class ToolbarManagerUnitTest {
                 /* requestNewFrame= */ false,
                 /* isVisibilityForced= */ false);
         assertEquals(statusBarHeight, layoutParams.topMargin);
+    }
+
+    @Test
+    public void testHandleBackPress_showsBrowserControls() {
+        TabBrowserControlsConstraintsHelper.setForTesting(mTab, mConstraintsHelper);
+        when(mTab.canGoBack()).thenReturn(true);
+        when(mTab.getWebContents()).thenReturn(mWebContents);
+
+        assertEquals(BackPressResult.SUCCESS, mToolbarManager.handleBackPress());
+        when(mTab.getWebContents()).thenReturn(null);
+
+        verify(mConstraintsHelper).update(BrowserControlsState.SHOWN, /* animate= */ true);
+        verify(mTab).goBack();
+    }
+
+    @Test
+    public void testHandleBackPress_doesNotShowBrowserControlsWhenNotHandled() {
+        TabBrowserControlsConstraintsHelper.setForTesting(mTab, mConstraintsHelper);
+        when(mTab.canGoBack()).thenReturn(false);
+        when(mTab.getWebContents()).thenReturn(mWebContents);
+
+        assertEquals(BackPressResult.FAILURE, mToolbarManager.handleBackPress());
+        when(mTab.getWebContents()).thenReturn(null);
+
+        verify(mConstraintsHelper, never()).update(anyInt(), anyBoolean());
+    }
+
+    @Test
+    public void testHandleBackPress_doesNotShowBrowserControlsWithoutWebContents() {
+        TabBrowserControlsConstraintsHelper.setForTesting(mTab, mConstraintsHelper);
+        when(mTab.canGoBack()).thenReturn(true);
+
+        assertEquals(BackPressResult.SUCCESS, mToolbarManager.handleBackPress());
+
+        verify(mConstraintsHelper, never()).update(anyInt(), anyBoolean());
+        verify(mTab).goBack();
+    }
+
+    @Test
+    public void testTabHistoryBackPressHandler_showsBrowserControls() {
+        verify(mBackPressManager)
+                .addHandler(
+                        mBackPressHandlerCaptor.capture(), eq(BackPressHandler.Type.TAB_HISTORY));
+
+        TabBrowserControlsConstraintsHelper.setForTesting(mTab, mConstraintsHelper);
+        when(mTab.canGoBack()).thenReturn(true);
+        when(mTab.getWebContents()).thenReturn(mWebContents);
+
+        assertEquals(BackPressResult.SUCCESS, mBackPressHandlerCaptor.getValue().handleBackPress());
+        when(mTab.getWebContents()).thenReturn(null);
+
+        verify(mConstraintsHelper).update(BrowserControlsState.SHOWN, /* animate= */ true);
+        verify(mTab).goBack();
+    }
+
+    @Test
+    public void testOnUrlFocusChange_cctActivityType_gatedOnNativeInit() {
+        mToolbarManager.destroy();
+
+        JavaExceptionReporterJni.setInstanceForTesting(mJavaExceptionReporterJni);
+        UmaActivityObserver.setCurrentActivityTypeForTesting(ActivityType.CUSTOM_TAB);
+
+        mToolbarManager =
+                createToolbarManagerWithoutNative(
+                        LazyOneshotSupplier.fromValue(mFindToolbarManager));
+
+        // Before `initializeWithNative()`, focus churn must not report a stale CUSTOM_TAB
+        // ActivityType.
+        mToolbarManager.onUrlFocusChange(false);
+        mToolbarManager.onUrlFocusChange(true);
+        verify(mJavaExceptionReporterJni, never()).reportJavaException(anyBoolean(), any());
+
+        // Once initialized with native, a lingering CUSTOM_TAB ActivityType is reported.
+        initializeToolbarManagerWithNative(mToolbarManager);
+        RobolectricUtil.runAllBackgroundAndUi();
+        // Clear any first-draw UrlBar focus report triggered when draining UI tasks above.
+        clearInvocations(mJavaExceptionReporterJni);
+        mToolbarManager.onUrlFocusChange(false);
+
+        verify(mJavaExceptionReporterJni)
+                .reportJavaException(eq(false), mThrowableCaptor.capture());
+        assertEquals(
+                "NOT A CRASH: Unexpected ActivityType reported by UmaActivityObserver",
+                mThrowableCaptor.getValue().getMessage());
+    }
+
+    @Test
+    public void testSetToolbarSceneLayerSuppressed_acquireAndRelease() {
+        NonNullObservableSupplier<Boolean> suppressSupplier =
+                mToolbarManager.getSuppressToolbarSceneLayerSupplierForTesting();
+        assertFalse(suppressSupplier.get());
+
+        int token = mToolbarManager.setToolbarSceneLayerSuppressed(true, TokenHolder.INVALID_TOKEN);
+        assertTrue(token != TokenHolder.INVALID_TOKEN);
+        assertTrue(suppressSupplier.get());
+
+        // Calling with true while already holding a valid token returns the same token without
+        // acquiring a second token.
+        int sameToken = mToolbarManager.setToolbarSceneLayerSuppressed(true, token);
+        assertEquals(token, sameToken);
+        assertTrue(suppressSupplier.get());
+
+        // Releasing with false returns INVALID_TOKEN and restores the scene layer.
+        int releasedToken = mToolbarManager.setToolbarSceneLayerSuppressed(false, token);
+        assertEquals(TokenHolder.INVALID_TOKEN, releasedToken);
+        assertFalse(suppressSupplier.get());
+
+        // Calling with false when not holding a token is a safe no-op.
+        assertEquals(
+                TokenHolder.INVALID_TOKEN,
+                mToolbarManager.setToolbarSceneLayerSuppressed(false, TokenHolder.INVALID_TOKEN));
+        assertFalse(suppressSupplier.get());
+    }
+
+    @Test
+    public void testSetToolbarSceneLayerSuppressed_multipleIndependentCallers() {
+        NonNullObservableSupplier<Boolean> suppressSupplier =
+                mToolbarManager.getSuppressToolbarSceneLayerSupplierForTesting();
+        assertFalse(suppressSupplier.get());
+
+        int token1 =
+                mToolbarManager.setToolbarSceneLayerSuppressed(true, TokenHolder.INVALID_TOKEN);
+        int token2 =
+                mToolbarManager.setToolbarSceneLayerSuppressed(true, TokenHolder.INVALID_TOKEN);
+        assertTrue(token1 != TokenHolder.INVALID_TOKEN);
+        assertTrue(token2 != TokenHolder.INVALID_TOKEN);
+        assertTrue(token1 != token2);
+        assertTrue(suppressSupplier.get());
+
+        // Releasing one caller's token keeps suppression active while another caller holds one.
+        assertEquals(
+                TokenHolder.INVALID_TOKEN,
+                mToolbarManager.setToolbarSceneLayerSuppressed(false, token1));
+        assertTrue(suppressSupplier.get());
+
+        // Releasing the final token restores the scene layer.
+        assertEquals(
+                TokenHolder.INVALID_TOKEN,
+                mToolbarManager.setToolbarSceneLayerSuppressed(false, token2));
+        assertFalse(suppressSupplier.get());
+    }
+
+    @Test
+    public void testSuppressToolbarSceneLayer_independentSignalsDoNotClobber() {
+        NonNullObservableSupplier<Boolean> suppressSupplier =
+                mToolbarManager.getSuppressToolbarSceneLayerSupplierForTesting();
+        SettableNonNullObservableSupplier<Boolean> miniOriginSupplier =
+                mToolbarManager.getMiniOriginBarSuppressToolbarSceneLayerSupplierForTesting();
+        assertTrue(miniOriginSupplier.hasObservers());
+
+        setUpTabletLayoutForAutoHiddenVerticalTab(/* initialRightMargin= */ 20);
+        SettableNonNullObservableSupplier<Boolean> isAutoHiddenSupplier =
+                ObservableSuppliers.createNonNull(false);
+        mToolbarManager.setVerticalTabsAutoHiddenSupplier(isAutoHiddenSupplier);
+
+        assertFalse(suppressSupplier.get());
+
+        // Activate all four independent suppressors.
+        int token = mToolbarManager.setToolbarSceneLayerSuppressed(true, TokenHolder.INVALID_TOKEN);
+        assertTrue(suppressSupplier.get());
+
+        mToolbarManager.onXrSpaceModeChanged(true);
+        assertTrue(suppressSupplier.get());
+
+        miniOriginSupplier.set(true);
+        assertTrue(suppressSupplier.get());
+
+        isAutoHiddenSupplier.set(true);
+        assertTrue(suppressSupplier.get());
+
+        // Clearing MiniOriginBar (e.g. IME dismiss) must not clobber token/XR/vertical-tabs.
+        miniOriginSupplier.set(false);
+        assertTrue(suppressSupplier.get());
+
+        // Releasing the token must not clobber XR or vertical tabs.
+        token = mToolbarManager.setToolbarSceneLayerSuppressed(false, token);
+        assertEquals(TokenHolder.INVALID_TOKEN, token);
+        assertTrue(suppressSupplier.get());
+
+        // Exiting XR must not clobber vertical tabs.
+        mToolbarManager.onXrSpaceModeChanged(false);
+        assertTrue(suppressSupplier.get());
+
+        // Exiting vertical tabs auto-hide finally restores suppression to false.
+        isAutoHiddenSupplier.set(false);
+        assertFalse(suppressSupplier.get());
+
+        // Verify MiniOriginBar suppression works on its own and does not leak observer on destroy.
+        miniOriginSupplier.set(true);
+        assertTrue(suppressSupplier.get());
+        token = mToolbarManager.setToolbarSceneLayerSuppressed(true, TokenHolder.INVALID_TOKEN);
+        miniOriginSupplier.set(false);
+        assertTrue(suppressSupplier.get());
+        mToolbarManager.setToolbarSceneLayerSuppressed(false, token);
+        assertFalse(suppressSupplier.get());
+
+        mToolbarManager.destroy();
+        assertFalse(miniOriginSupplier.hasObservers());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_ANIMATED_PROGRESS_BAR_IN_BROWSER)
+    public void testInitialProgressBarVisibility_controlsInvisible() {
+        mToolbarManager.destroy();
+        when(mControlsSizer.getAndroidControlsVisibility()).thenReturn(View.INVISIBLE);
+        mToolbarManager = createToolbarManager(LazyOneshotSupplier.fromValue(mFindToolbarManager));
+
+        ToolbarProgressBar progressBar =
+                mActivityController.get().findViewById(R.id.toolbar_progress_bar);
+        assertNotNull(progressBar);
+        assertEquals(View.INVISIBLE, progressBar.getDesiredAndroidVisibility());
+        progressBar.setAlpha(1.0f);
+        assertEquals(View.INVISIBLE, progressBar.getVisibility());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_ANIMATED_PROGRESS_BAR_IN_BROWSER)
+    public void testInitialProgressBarVisibility_controlsVisible() {
+        mToolbarManager.destroy();
+        when(mControlsSizer.getAndroidControlsVisibility()).thenReturn(View.VISIBLE);
+        mToolbarManager = createToolbarManager(LazyOneshotSupplier.fromValue(mFindToolbarManager));
+
+        ToolbarProgressBar progressBar =
+                mActivityController.get().findViewById(R.id.toolbar_progress_bar);
+        assertNotNull(progressBar);
+        assertEquals(View.VISIBLE, progressBar.getDesiredAndroidVisibility());
+        progressBar.setAlpha(1.0f);
+        assertEquals(View.VISIBLE, progressBar.getVisibility());
+    }
+
+    @Test
+    public void testBottomBarTabSwitcherAction_recordsUserAction() {
+        mUserActionTester = new UserActionTester();
+        ArgumentCaptor<PropertyModel> modelCaptor = ArgumentCaptor.forClass(PropertyModel.class);
+        verify(mActionRegistry).register(eq(ActionId.TAB_SWITCHER), modelCaptor.capture());
+
+        modelCaptor
+                .getValue()
+                .get(ActionProperties.ON_PRESS_CALLBACK)
+                .onResult(new View(mActivityController.get()));
+
+        assertEquals(1, mUserActionTester.getActionCount("Android.BottomBar.TabSwitcher"));
+        verify(mOpenGridTabSwitcherHandler).onResult(HubShowReason.BOTTOM_BAR_BUTTON);
+
+        View tabSwitcherButton = mActivityController.get().findViewById(R.id.tab_switcher_button);
+        assertNotNull(tabSwitcherButton);
+        tabSwitcherButton.performClick();
+
+        verify(mOpenGridTabSwitcherHandler).onResult(HubShowReason.TOOLBAR_BUTTON);
+        assertEquals(1, mUserActionTester.getActionCount("Android.BottomBar.TabSwitcher"));
+    }
+
+    @Test
+    public void testAppInstalledDelegateObservesTopResumedActivity() {
+        // ToolbarManager gives the delegate its dispatcher, and destroys the delegate.
+        ArgumentCaptor<WebappRegistryAppInstalledDelegate> delegateCaptor =
+                ArgumentCaptor.forClass(WebappRegistryAppInstalledDelegate.class);
+        verify(mActivityLifecycleDispatcher).register(delegateCaptor.capture());
+        mToolbarManager.destroy();
+        verify(mActivityLifecycleDispatcher).unregister(delegateCaptor.getValue());
     }
 }

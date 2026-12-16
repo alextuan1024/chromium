@@ -15,7 +15,6 @@
 #include "chrome/browser/safe_browsing/client_side_detection/intelligent_scan_delegate/client_side_detection_intelligent_scan_delegate_factory.h"
 #include "chrome/browser/safe_browsing/gemini_antiscam_protection/gemini_antiscam_protection_service.h"
 #include "chrome/browser/safe_browsing/gemini_antiscam_protection/gemini_antiscam_protection_service_factory.h"
-#include "chrome/browser/safe_browsing/interstitials/user_interaction_observer.h"
 #include "chrome/browser/safe_browsing/navigation_observer/safe_browsing_navigation_observer_manager_factory.h"
 #include "chrome/browser/safe_browsing/safe_browsing_service.h"
 #include "chrome/browser/safe_browsing/verdict_cache_manager_factory.h"
@@ -23,6 +22,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/safe_browsing/content/browser/client_side_detection/client_side_detection_host.h"
 #include "components/safe_browsing/content/browser/client_side_detection/client_side_detection_service.h"
+#include "components/safe_browsing/content/browser/interstitials/ui_manager.h"
 #include "components/safe_browsing/content/browser/navigation_observer/safe_browsing_navigation_observer_manager.h"
 #include "components/safe_browsing/core/browser/db/database_manager.h"
 #include "components/safe_browsing/core/browser/sync/safe_browsing_primary_account_token_fetcher.h"
@@ -64,6 +64,7 @@ void OnAllFramesInnerTextDone(
     scoped_refptr<base::RefCountedData<HostInnerTextCallback>> callback_holder,
     base::TimeTicks start_time,
     bool has_loading_subframe,
+    bool record_histograms,
     bool timed_out) {
   if (!callback_holder->data) {
     return;
@@ -74,20 +75,22 @@ void OnAllFramesInnerTextDone(
     return;
   }
 
-  base::UmaHistogramTimes(
-      "SBClientPhishing.IntelligentScanGetInnerTextDuration",
-      base::TimeTicks::Now() - start_time);
-
   const std::vector<std::string>& texts = frame_texts->data;
-  base::UmaHistogramCounts100("SBClientPhishing.IntelligentScanIframeCount",
-                              texts.size() - 1);
+  if (record_histograms) {
+    base::UmaHistogramTimes(
+        "SBClientPhishing.IntelligentScanGetInnerTextDuration",
+        base::TimeTicks::Now() - start_time);
 
-  if (has_loading_subframe || timed_out) {
-    const bool is_main_frame_empty =
-        base::TrimWhitespaceASCII(texts[0], base::TRIM_ALL).empty();
-    base::UmaHistogramBoolean(
-        "SBClientPhishing.IntelligentScanEmptyMainFrameWithLoadingIframes",
-        is_main_frame_empty);
+    base::UmaHistogramCounts100("SBClientPhishing.IntelligentScanIframeCount",
+                                texts.size() - 1);
+
+    if (has_loading_subframe || timed_out) {
+      const bool is_main_frame_empty =
+          base::TrimWhitespaceASCII(texts[0], base::TRIM_ALL).empty();
+      base::UmaHistogramBoolean(
+          "SBClientPhishing.IntelligentScanEmptyMainFrameWithLoadingIframes",
+          is_main_frame_empty);
+    }
   }
 
   size_t iframe_inner_text_bytes = 0;
@@ -102,7 +105,7 @@ void OnAllFramesInnerTextDone(
     }
   }
 
-  if (texts.size() > 1) {
+  if (record_histograms && texts.size() > 1) {
     base::UmaHistogramCounts100000(
         "SBClientPhishing.IntelligentScanIframeInnerTextSize",
         iframe_inner_text_bytes);
@@ -139,11 +142,6 @@ ChromeClientSideDetectionHostDelegate::ChromeClientSideDetectionHostDelegate(
     : web_contents_(web_contents) {}
 ChromeClientSideDetectionHostDelegate::
     ~ChromeClientSideDetectionHostDelegate() = default;
-
-bool ChromeClientSideDetectionHostDelegate::
-    HasSafeBrowsingUserInteractionObserver() {
-  return SafeBrowsingUserInteractionObserver::FromWebContents(web_contents_);
-}
 
 scoped_refptr<SafeBrowsingDatabaseManager>
 ChromeClientSideDetectionHostDelegate::GetSafeBrowsingDBManager() {
@@ -216,7 +214,8 @@ ChromeClientSideDetectionHostDelegate::GetUserPopulation() {
 }
 
 void ChromeClientSideDetectionHostDelegate::GetInnerText(
-    HostInnerTextCallback callback) {
+    HostInnerTextCallback callback,
+    InnerTextPurpose purpose) {
   content::RenderFrameHost* primary_main_frame =
       web_contents_->GetPrimaryMainFrame();
   if (!base::FeatureList::IsEnabled(kClientSideDetectionIframeInnerText)) {
@@ -281,7 +280,8 @@ void ChromeClientSideDetectionHostDelegate::GetInnerText(
   auto complete_once = base::BindRepeating(
       &OnAllFramesInnerTextDone, primary_main_frame->GetWeakDocumentPtr(),
       frame_texts, callback_holder, base::TimeTicks::Now(),
-      has_loading_subframe);
+      has_loading_subframe,
+      /*record_histograms=*/purpose == InnerTextPurpose::kIntelligentScan);
 
   base::RepeatingClosure barrier =
       base::BarrierClosure(frames_to_query.size(),
@@ -324,13 +324,16 @@ void ChromeClientSideDetectionHostDelegate::MaybeStartGeminiAntiscamProtection(
     // GeminiAntiscamProtectionService::MaybeStartAntiscamProtection.
     // The `did_match_high_confidence_allowlist` value is true if not set so
     // that it will not trigger Gemini Antiscam Protection.
-    GetInnerText(base::BindOnce(
-        &GeminiAntiscamProtectionService::MaybeStartAntiscamProtection,
-        service->GetWeakPtr(),
-        GeminiAntiscamProtectionService::BuildGeminiAntiscamProtectionMetadata(
-            web_contents_),
-        url, request_type, did_match_high_confidence_allowlist.value_or(true),
-        web_contents_->GetPrimaryMainFrame()->GetLastCommittedURL()));
+    GetInnerText(
+        base::BindOnce(
+            &GeminiAntiscamProtectionService::MaybeStartAntiscamProtection,
+            service->GetWeakPtr(),
+            GeminiAntiscamProtectionService::
+                BuildGeminiAntiscamProtectionMetadata(web_contents_),
+            url, request_type,
+            did_match_high_confidence_allowlist.value_or(true),
+            web_contents_->GetPrimaryMainFrame()->GetLastCommittedURL()),
+        InnerTextPurpose::kIntelligentScan);
   }
 }
 

@@ -77,16 +77,16 @@ void IndigoCueTarget::CheckEligibility(
     EligibilityCallback callback) {
   if (!web_contents || !IsEligible()) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(std::move(callback), false, ContentGenerator()));
+        FROM_HERE, base::BindOnce(std::move(callback),
+                                  EligibilityCheckResult{.eligible = false}));
     return;
   }
 
   auto* controller = IndigoPageActionController::From(&tab_.get());
   if (!controller) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(std::move(callback), false, ContentGenerator()));
+        FROM_HERE, base::BindOnce(std::move(callback),
+                                  EligibilityCheckResult{.eligible = false}));
     return;
   }
 
@@ -97,9 +97,10 @@ void IndigoCueTarget::CheckEligibility(
 
 void IndigoCueTarget::OnEligibilityChecked(EligibilityCallback callback,
                                            bool eligible) {
-  std::move(callback).Run(eligible,
-                          base::BindOnce(&IndigoCueTarget::GenerateContent,
-                                         weak_ptr_factory_.GetWeakPtr()));
+  std::move(callback).Run(EligibilityCheckResult{
+      .eligible = eligible,
+      .generator = base::BindOnce(&IndigoCueTarget::GenerateContent,
+                                  weak_ptr_factory_.GetWeakPtr())});
 }
 
 void IndigoCueTarget::GenerateContent(
@@ -118,12 +119,6 @@ void IndigoCueTarget::GenerateContent(
   anchored_cue->set_anchored_message_text(base::UTF16ToUTF8(
       l10n_util::GetStringUTF16(IDS_INDIGO_ENTRYPOINT_ANCHORED_MESSAGE_TEXT)));
   std::move(callback).Run(std::move(cue));
-}
-
-bool IndigoCueTarget::IsPageEligible(
-    const page_content_annotations::PageContentAnnotationsResult& result,
-    content::WebContents* active_web_contents) const {
-  return false;
 }
 
 void IndigoCueTarget::OnChipShown() {

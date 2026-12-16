@@ -90,9 +90,6 @@
 [submodule "third_party/tink/src"]
 	path = third_party/tink/src
 	url = https://chromium.googlesource.com/external/github.com/tink-crypto/tink-cc
-[submodule "third_party/readability/src"]
-	path = third_party/readability/src
-	url = https://chromium.googlesource.com/external/github.com/mozilla/readability
 [submodule "third_party/content_analysis_sdk/src"]
 	path = third_party/content_analysis_sdk/src
 	url = https://chromium.googlesource.com/external/github.com/chromium/content_analysis_sdk
@@ -111,10 +108,6 @@
 [submodule "third_party/highway/src"]
 	path = third_party/highway/src
 	url = https://chromium.googlesource.com/external/github.com/google/highway
-[submodule "third_party/apache-portable-runtime/src"]
-	path = third_party/apache-portable-runtime/src
-	url = https://chromium.googlesource.com/external/github.com/apache/apr
-	gclient-condition = checkout_android
 [submodule "third_party/google_benchmark/src"]
 	path = third_party/google_benchmark/src
 	url = https://chromium.googlesource.com/external/github.com/google/benchmark
@@ -133,9 +126,6 @@
 [submodule "third_party/catapult"]
 	path = third_party/catapult
 	url = https://chromium.googlesource.com/catapult
-[submodule "third_party/ced/src"]
-	path = third_party/ced/src
-	url = https://chromium.googlesource.com/external/github.com/google/compact_enc_det
 [submodule "third_party/chromevox/third_party/sre/src"]
 	path = third_party/chromevox/third_party/sre/src
 	url = https://chromium.googlesource.com/external/github.com/zorkow/speech-rule-engine
@@ -247,9 +237,6 @@
 	path = third_party/instrumented_libs
 	url = https://chromium.googlesource.com/chromium/third_party/instrumented_libraries
 	gclient-condition = checkout_instrumented_libraries
-[submodule "third_party/emoji-segmenter/src"]
-	path = third_party/emoji-segmenter/src
-	url = https://chromium.googlesource.com/external/github.com/google/emoji-segmenter
 [submodule "third_party/oak/src"]
 	path = third_party/oak/src
 	url = https://chromium.googlesource.com/external/github.com/project-oak/oak
@@ -457,14 +444,6 @@
 [submodule "third_party/neon_2_sse/src"]
 	path = third_party/neon_2_sse/src
 	url = https://chromium.googlesource.com/external/github.com/intel/ARM_NEON_2_x86_SSE
-[submodule "third_party/netty-tcnative/src"]
-	path = third_party/netty-tcnative/src
-	url = https://chromium.googlesource.com/external/netty-tcnative
-	gclient-condition = checkout_android
-[submodule "third_party/netty4/src"]
-	path = third_party/netty4/src
-	url = https://chromium.googlesource.com/external/netty4
-	gclient-condition = checkout_android
 [submodule "third_party/openh264/src"]
 	path = third_party/openh264/src
 	url = https://chromium.googlesource.com/external/github.com/cisco/openh264
@@ -765,10 +744,6 @@
 	path = chrome/test/data/firefox3_searchplugins
 	url = https://chrome-internal.googlesource.com/chrome/data/osdd/firefox3_searchplugins
 	gclient-condition = checkout_src_internal
-[submodule "chrome/test/data/gpu/vt"]
-	path = chrome/test/data/gpu/vt
-	url = https://chrome-internal.googlesource.com/chrome/data/vectortown_endurance/vectortownstatic-20121022
-	gclient-condition = checkout_src_internal
 [submodule "chrome/test/data/perf/frame_rate/private"]
 	path = chrome/test/data/perf/frame_rate/private
 	url = https://chrome-internal.googlesource.com/chrome/data/frame_rate_tests
@@ -956,8 +931,4 @@
 [submodule "webkit/data/ico_decoder"]
 	path = webkit/data/ico_decoder
 	url = https://chrome-internal.googlesource.com/chrome/data/ico_decoder
-	gclient-condition = checkout_src_internal
-[submodule "webkit/data/test_shell/plugins"]
-	path = webkit/data/test_shell/plugins
-	url = https://chrome-internal.googlesource.com/chrome/data/webkit_plugin_tests
 	gclient-condition = checkout_src_internal

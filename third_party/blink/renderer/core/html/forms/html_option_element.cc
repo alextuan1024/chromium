@@ -136,7 +136,16 @@ void HTMLOptionElement::Trace(Visitor* visitor) const {
   visitor->Trace(nearest_ancestor_optgroup_);
   visitor->Trace(nearest_ancestor_datalist_);
   visitor->Trace(label_container_);
+  visitor->Trace(selectedcontent_source_);
   HTMLElement::Trace(visitor);
+}
+
+HTMLOptionElement* HTMLOptionElement::CloneForSelectedcontent() {
+  CHECK(RuntimeEnabledFeatures::SelectedcontentMultipleEnabled());
+  auto* clone = To<HTMLOptionElement>(cloneNode(/*deep=*/false));
+  clone->selectedcontent_source_ = this;
+  clone->SetSelectedState(Selected());
+  return clone;
 }
 
 FocusableState HTMLOptionElement::SupportsFocus(
@@ -564,7 +573,7 @@ String HTMLOptionElement::CollectOptionInnerText() const {
     else
       node = NodeTraversal::Next(*node, this);
   }
-  return text.ToString();
+  return text.ReleaseString();
 }
 
 HTMLElement* HTMLOptionElement::formForBinding() const {
@@ -628,22 +637,21 @@ Node::InsertionNotificationRequest HTMLOptionElement::InsertedInto(
     // DidNotifySubtreeInsertionsToDocument() rather than here because it may
     // be set after this point but before the post-insertion steps run, e.g. by
     // a script element earlier in the same inserted subtree.
-    if (nearest_ancestor_select_ &&
-        !GetDocument().StatePreservingAtomicMoveInProgress()) {
+    if (nearest_ancestor_select_ && !IsInAtomicMoveSubtree()) {
       return InsertionNotificationRequest::
           kInsertionShouldCallDidNotifySubtreeInsertions;
     }
   } else if (Selected() && nearest_ancestor_select_) {
-    if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+    if (!IsInAtomicMoveSubtree()) {
       return InsertionNotificationRequest::
           kInsertionShouldCallDidNotifySubtreeInsertions;
     } else if ((!RuntimeEnabledFeatures::SelectedcontentSpec2Enabled() ||
                 nearest_ancestor_select_ != old_ancestor_select) &&
                nearest_ancestor_select_
                    ->HasDescendantSelectedcontentElements()) {
-      GetDocument().GetAgent().event_loop()->EnqueueMicrotask(
-          BindOnce(&HTMLSelectElement::UpdateAllSelectedcontents,
-                   WrapWeakPersistent(nearest_ancestor_select_.Get())));
+      GetDocument().GetAgent().event_loop()->EnqueueMicrotask(BindOnce(
+          &HTMLSelectElement::UpdateSelectedcontentsAfterSelectionChange,
+          WrapWeakPersistent(nearest_ancestor_select_.Get())));
     }
   }
   return return_value;
@@ -651,16 +659,22 @@ Node::InsertionNotificationRequest HTMLOptionElement::InsertedInto(
 
 void HTMLOptionElement::DidNotifySubtreeInsertionsToDocument() {
   if (RuntimeEnabledFeatures::SelectedcontentSpec3Enabled()) {
-    if (nearest_ancestor_select_) {
-      nearest_ancestor_select_->UpdateAllSelectedcontentsIfPending();
+    // The options of a multi-select are not cloned here, so that inserting
+    // several options one after another doesn't clone all of them each time.
+    // They are cloned by the queued microtask or by the post-insertion steps of
+    // selectedcontent elements instead.
+    if (nearest_ancestor_select_ &&
+        !(nearest_ancestor_select_->IsMultiple() &&
+          RuntimeEnabledFeatures::SelectedcontentMultipleEnabled())) {
+      nearest_ancestor_select_->PerformPendingSelectedcontentUpdate();
     }
     return;
   }
   if (Selected() && nearest_ancestor_select_) {
     if (nearest_ancestor_select_->IsMultiple()) {
-      nearest_ancestor_select_->UpdateAllSelectedcontentsMultiple();
+      nearest_ancestor_select_->UpdateSelectednessOfClonedOptions();
     } else {
-      nearest_ancestor_select_->UpdateAllSelectedcontentsSingle(this);
+      nearest_ancestor_select_->CloneSelectedOptionIntoSelectedcontents(this);
     }
   }
 }
@@ -676,8 +690,12 @@ void HTMLOptionElement::RemovedFrom(ContainerNode& insertion_point) {
     // We should only get here if we are being removed from a <select>
     CHECK(!nearest_ancestor_select_);
     CHECK(old_ancestor_select);
+    // During an atomic move (MoveNode), old_parent->ChildrenChanged() runs
+    // after the node is re-inserted into its new parent, so we must notify
+    // OptionRemoved() here before OptionInserted() runs on the new parent.
     const bool should_skip_option_removed =
-        !parentNode() && insertion_point == old_ancestor_select;
+        !parentNode() && insertion_point == old_ancestor_select &&
+        !GetDocument().IsNodeBeingAtomicallyMoved(*this);
     if (!should_skip_option_removed) {
       // If this option was removed from a select element as a direct child,
       // then let HTMLSelectElement::ChildrenChanged make the call to
@@ -944,7 +962,7 @@ void HTMLOptionElement::FinishParsingChildren() {
   if (Selected()) {
     if (auto* select = OwnerSelectElement()) {
       if (!select->IsMultiple()) {
-        select->UpdateAllSelectedcontentsSingle(this);
+        select->CloneSelectedOptionIntoSelectedcontents(this);
       }
     }
   }

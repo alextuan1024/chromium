@@ -10,6 +10,9 @@ import org.chromium.build.annotations.NullMarked;
 @NullMarked
 public final class EventConstants {
     // EVENT_CONSTANTS_JAVA_CLASS_START
+    /** The user tapped the avatar of the Account settings to change it. */
+    public static final String ACCOUNT_SETTINGS_AVATAR_CUSTOMIZATION_USED =
+            "account_settings_avatar_customization_used";
 
     /** AdaptiveButtonInTopToolbarCustomization add to bookmarks events. */
     public static final String ADAPTIVE_TOOLBAR_CUSTOMIZATION_ADD_TO_BOOKMARKS_OPENED =
@@ -50,6 +53,10 @@ public final class EventConstants {
 
     public static final String ADAPTIVE_TOOLBAR_PAGE_SUMMARY_WEB_USED =
             "adaptive_toolbar_page_summary_web_used";
+
+    /** The bottom bar education flow showed the Gemini onboarding bubble or Gemini tooltip. */
+    public static final String ANDROID_BOTTOM_BAR_EDUCATION_GLIC_SHOWN =
+            "android_bottom_bar_education_glic_shown";
 
     /** The user accepted the bottom bar opt-in dialog. */
     public static final String ANDROID_BOTTOM_BAR_EDUCATION_OPT_IN_ACCEPTED =
@@ -154,9 +161,6 @@ public final class EventConstants {
     /** The pinned homepage tile in MV tiles was clicked. */
     public static final String HOMEPAGE_TILE_CLICKED = "homepage_tile_clicked";
 
-    /** User has tapped on Identity Disc. */
-    public static final String IDENTITY_DISC_USED = "identity_disc_used";
-
     /** The user tapped the Incognito indicator. */
     public static final String INCOGNITO_INDICATOR_CLOSE_ALL_WINDOWS_USED =
             "incognito_indicator_close_all_windows_used";
@@ -174,9 +178,6 @@ public final class EventConstants {
     /** The keyboard accessory was used to fill account name and email data into a form. */
     public static final String KEYBOARD_ACCESSORY_ACCOUNT_NAME_EMAIL_AUTOFILLED =
             "account_name_email_create_suggestion_feature_used";
-
-    /** The keyboard accessory At Memory feature was used. */
-    public static final String KEYBOARD_ACCESSORY_AT_MEMORY_USED = "autofill_at_memory_iph_used";
 
     /** The keyboard accessory Autofill AI SPII disclaimer was used. */
     public static final String KEYBOARD_ACCESSORY_AUTOFILL_AI_SPII_DISCLAIMER_USED =
@@ -263,6 +264,10 @@ public final class EventConstants {
     public static final String SHOPPING_LIST_PRICE_TRACK_FROM_MENU =
             "shopping_list_track_price_from_menu";
 
+    /** The option to track the price of a product was selected from the toolbar button. */
+    public static final String SHOPPING_LIST_PRICE_TRACK_FROM_TOOLBAR =
+            "shopping_list_track_price_from_toolbar";
+
     /** The user clicked the site controls item in the app menu. */
     public static final String SITE_CONTROLS_MENU_ITEM_CLICKED = "site_controls_menu_item_clicked";
 
@@ -278,6 +283,9 @@ public final class EventConstants {
 
     /** Description text for tab group sync functionality in the tab group creation dialog. */
     public static final String TAB_GROUP_CREATION_DIALOG_SHOWN = "tab_group_creation_dialog_shown";
+
+    /** The user opened the 'Tab groups' submenu in the app menu. */
+    public static final String TAB_GROUP_SYNC_APP_MENU_OPENED = "tab_group_sync_app_menu_opened";
 
     public static final String TAB_SWITCHER_BUTTON_CLICKED = "tab_switcher_button_clicked";
 

@@ -125,8 +125,8 @@ public class StartupEnterpriseSignalsDisclaimerController
             final AccountInfo primaryAccountInfo =
                     mSigninManager.getIdentityManager().getPrimaryAccountInfo();
             if (primaryAccountInfo != null) {
-                EnterpriseSignalsDisclaimerBridge.clearAccountAcknowledgedSignalsDisclaimer(
-                        mProfile, primaryAccountInfo.getGaiaId());
+                ManagedBrowserUtils.setUserAcceptedAccountManagement(
+                        mProfile, primaryAccountInfo.getGaiaId(), false);
             }
         }
 
@@ -155,19 +155,18 @@ public class StartupEnterpriseSignalsDisclaimerController
         }
 
         final GaiaId gaiaId = primaryAccountInfo.getGaiaId();
-        if (EnterpriseSignalsDisclaimerBridge.hasAccountAcknowledgedSignalsDisclaimer(
-                mProfile, gaiaId)) {
+        if (ManagedBrowserUtils.hasUserAcceptedAccountManagement(mProfile, gaiaId)) {
             return false;
         }
 
         return show(
                 identityManager,
-                primaryAccountInfo,
+                primaryAccountInfo.getId(),
                 shownOn,
                 new Listener() {
                     @Override
                     public void onAccepted() {
-                        onDisclaimerAccepted(primaryAccountInfo);
+                        onDisclaimerAccepted(gaiaId);
                     }
 
                     @Override
@@ -196,9 +195,8 @@ public class StartupEnterpriseSignalsDisclaimerController
         destroyDisclaimer();
     }
 
-    private void onDisclaimerAccepted(AccountInfo account) {
-        EnterpriseSignalsDisclaimerBridge.setAccountAcknowledgedSignalsDisclaimer(
-                mProfile, account.getGaiaId());
+    private void onDisclaimerAccepted(GaiaId gaiaId) {
+        ManagedBrowserUtils.setUserAcceptedAccountManagement(mProfile, gaiaId, true);
     }
 
     private void onDisclaimerDeclined() {

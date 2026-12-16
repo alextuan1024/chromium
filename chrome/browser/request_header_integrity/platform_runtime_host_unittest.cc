@@ -348,27 +348,44 @@ TEST_F(PlatformRuntimeHostTest, CrashedServiceIsRelaunched) {
             MakeHeadersB().GetHeaderVector());
 }
 
-TEST_F(PlatformRuntimeHostTest, BackoffNeverExceedsUsefulLifetime) {
-  // Every service drops its connection immediately, standing in for a library
-  // that always fails to load in the child.
+// A library that never gets as far as a reply, e.g. because the utility
+// process crashes preloading it, is retried a few times and then left alone
+// until the component changes, rather than crashing a new utility process
+// every few minutes for the rest of the session.
+TEST_F(PlatformRuntimeHostTest, RepeatedFailuresStopRelaunchesUntilUpdate) {
   configure_new_service_ =
       base::BindLambdaForTesting([](FakeService* s) { s->CloseConnection(); });
 
   host_->OnComponentReady(library_path_);
-  FlushTasks();
-  ASSERT_EQ(1u, service_count());
+  task_environment_.FastForwardBy(base::Hours(1));
+  EXPECT_EQ(3u, service_count());
 
-  size_t attempts_at_last_check = service_count();
-  // Far past the point where a doubling backoff starting at 30s would have
-  // escaped a five minute cap.
-  for (int window = 0; window < 60; ++window) {
-    task_environment_.FastForwardBy(base::Minutes(6));
-    ASSERT_GT(service_count(), attempts_at_last_check)
-        << "no relaunch attempt during the six minute window ending at "
-        << (window + 1) * 6
-        << " minutes; the backoff has grown past the point where the "
-           "published headers are still useful";
-    attempts_at_last_check = service_count();
+  task_environment_.FastForwardBy(base::Hours(5));
+  EXPECT_EQ(3u, service_count());
+
+  configure_new_service_ = base::DoNothing();
+  const base::FilePath updated_path =
+      temp_dir_.GetPath().AppendASCII("library_v2.dll");
+  ASSERT_TRUE(base::WriteFile(updated_path, "updated"));
+  host_->OnComponentReady(updated_path);
+  FlushTasks();
+
+  ASSERT_EQ(4u, service_count());
+  EXPECT_EQ(updated_path, service(3)->last_library_path());
+  EXPECT_EQ(host_->headers().GetHeaderVector(),
+            MakeHeadersA().GetHeaderVector());
+}
+
+// Only failures in a row count towards giving up. A service that replies in
+// between is relaunched however many times it crashes.
+TEST_F(PlatformRuntimeHostTest, FailuresBetweenRepliesNeverStopRelaunches) {
+  ASSERT_NO_FATAL_FAILURE(PrimeWithInitialHeaders());
+
+  for (size_t i = 0; i < 5; ++i) {
+    service(i)->CloseConnection();
+    task_environment_.FastForwardBy(base::Minutes(1));
+    ASSERT_EQ(i + 2, service_count());
+    EXPECT_EQ(1, service(i + 1)->call_count());
   }
 }
 
@@ -397,6 +414,98 @@ TEST_F(PlatformRuntimeHostTest, ComponentUpdateSupersedesInFlightCall) {
   EXPECT_EQ(host_->headers().GetHeaderVector(),
             MakeHeadersA().GetHeaderVector());
   EXPECT_EQ(updated_path, service(1)->last_library_path());
+}
+
+TEST_F(PlatformRuntimeHostTest, OnInitialComponentFoundLoadsLibraryWhenUnset) {
+  host_->OnInitialComponentFound(library_path_);
+  FlushTasks();
+
+  ASSERT_EQ(1u, service_count());
+  EXPECT_EQ(library_path_, service(0)->last_library_path());
+  EXPECT_EQ(host_->headers().GetHeaderVector(),
+            MakeHeadersA().GetHeaderVector());
+}
+
+TEST_F(PlatformRuntimeHostTest,
+       OnInitialComponentFoundIgnoredAfterComponentReady) {
+  ASSERT_NO_FATAL_FAILURE(PrimeWithInitialHeaders());
+
+  const base::FilePath other_path =
+      temp_dir_.GetPath().AppendASCII("library_other.dll");
+  ASSERT_TRUE(base::WriteFile(other_path, "other"));
+
+  host_->OnInitialComponentFound(other_path);
+  FlushTasks();
+
+  EXPECT_EQ(1u, service_count());
+  EXPECT_EQ(1, service(0)->call_count());
+  EXPECT_EQ(library_path_, service(0)->last_library_path());
+}
+
+// Early startup discovery and component registration can both notify the host
+// with the same path. Keep the running service instead of relaunching it.
+TEST_F(PlatformRuntimeHostTest, SameComponentPathReusesRunningService) {
+  ASSERT_NO_FATAL_FAILURE(PrimeWithInitialHeaders());
+
+  host_->OnComponentReady(library_path_);
+  FlushTasks();
+
+  EXPECT_EQ(1u, service_count());
+  EXPECT_EQ(1, service(0)->call_count());
+}
+
+TEST_F(PlatformRuntimeHostTest, SameComponentPathDoesNotSupersedeInFlightCall) {
+  configure_new_service_ =
+      base::BindLambdaForTesting([](FakeService* s) { s->set_hang(true); });
+
+  host_->OnInitialComponentFound(library_path_);
+  FlushTasks();
+  ASSERT_EQ(1u, service_count());
+  ASSERT_EQ(1, service(0)->call_count());
+
+  host_->OnComponentReady(library_path_);
+  FlushTasks();
+
+  EXPECT_EQ(1u, service_count());
+  EXPECT_EQ(1, service(0)->call_count());
+}
+
+// A duplicate notification for a failing path while backoff retry is pending
+// must not reset the failure count or trigger extra relaunches.
+TEST_F(PlatformRuntimeHostTest,
+       SameComponentPathIgnoredWhileRetryingAfterCrash) {
+  configure_new_service_ =
+      base::BindLambdaForTesting([](FakeService* s) { s->CloseConnection(); });
+
+  host_->OnInitialComponentFound(library_path_);
+  FlushTasks();
+  ASSERT_EQ(1u, service_count());
+
+  host_->OnComponentReady(library_path_);
+  FlushTasks();
+  EXPECT_EQ(1u, service_count());
+
+  task_environment_.FastForwardBy(base::Hours(5));
+  EXPECT_EQ(3u, service_count());
+}
+
+// Once the host has given up on a path, a later notification for the same path
+// (e.g. after an in-place repair) relaunches the service.
+TEST_F(PlatformRuntimeHostTest, SameComponentPathRelaunchesAfterGivingUp) {
+  configure_new_service_ =
+      base::BindLambdaForTesting([](FakeService* s) { s->CloseConnection(); });
+
+  host_->OnComponentReady(library_path_);
+  task_environment_.FastForwardBy(base::Hours(5));
+  ASSERT_EQ(3u, service_count());
+
+  configure_new_service_ = base::DoNothing();
+  host_->OnComponentReady(library_path_);
+  FlushTasks();
+
+  ASSERT_EQ(4u, service_count());
+  EXPECT_EQ(host_->headers().GetHeaderVector(),
+            MakeHeadersA().GetHeaderVector());
 }
 
 }  // namespace

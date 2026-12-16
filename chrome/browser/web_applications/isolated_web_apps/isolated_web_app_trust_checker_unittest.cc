@@ -36,8 +36,8 @@
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_features.h"
 #include "base/values.h"
-#include "chrome/common/chromeos/extensions/chromeos_system_extension_info.h"  // nogncheck
 #include "chromeos/ash/components/browser_context_helper/browser_context_types.h"
+#include "chromeos/ash/experiences/extensions/common/telemetry/chromeos_system_extension_info.h"  // nogncheck
 #include "components/webapps/isolated_web_apps/types/isolated_web_app_policy_constants.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -127,6 +127,46 @@ TEST_F(IsolatedWebAppTrustCheckerTest, UntrustedByDefault) {
   EXPECT_THAT(
       IsolatedWebAppTrustChecker::IsOperationAllowed(
           *profile(), kWebBundleId2, /*dev_mode=*/false,
+          IwaInstallOperation{
+              .source = webapps::WebappInstallSource::IWA_GRAPHICAL_INSTALLER}),
+      base::test::ErrorIs(_));
+}
+
+TEST_F(IsolatedWebAppTrustCheckerTest, UserInstallAllowlist) {
+  data_provider().Update([&](auto& update) {
+    update.AddToUserInstallAllowlist(
+        kWebBundleId1, IwaRuntimeDataProvider::UserInstallAllowlistItemData(
+                           /*enterprise_name=*/"Google LLC"));
+  });
+
+  EXPECT_THAT(
+      IsolatedWebAppTrustChecker::IsOperationAllowed(
+          *profile(), kWebBundleId1,
+          /*dev_mode=*/false,
+          IwaInstallOperation{
+              .source = webapps::WebappInstallSource::IWA_GRAPHICAL_INSTALLER}),
+      base::test::HasValue());
+  EXPECT_THAT(
+      IsolatedWebAppTrustChecker::IsOperationAllowed(
+          *profile(), kWebBundleId2,
+          /*dev_mode=*/false,
+          IwaInstallOperation{
+              .source = webapps::WebappInstallSource::IWA_GRAPHICAL_INSTALLER}),
+      base::test::ErrorIs(_));
+}
+
+TEST_F(IsolatedWebAppTrustCheckerTest, Blocklist) {
+  data_provider().Update([&](auto& update) {
+    update.AddToUserInstallAllowlist(
+        kWebBundleId1, IwaRuntimeDataProvider::UserInstallAllowlistItemData(
+                           /*enterprise_name=*/"Google LLC"));
+    update.AddToBlocklist(kWebBundleId1);
+  });
+
+  EXPECT_THAT(
+      IsolatedWebAppTrustChecker::IsOperationAllowed(
+          *profile(), kWebBundleId1,
+          /*dev_mode=*/false,
           IwaInstallOperation{
               .source = webapps::WebappInstallSource::IWA_GRAPHICAL_INSTALLER}),
       base::test::ErrorIs(_));

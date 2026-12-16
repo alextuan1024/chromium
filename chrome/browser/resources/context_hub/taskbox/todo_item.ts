@@ -4,19 +4,22 @@
 
 import '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import '//resources/cr_elements/cr_button/cr_button.js';
+import '//resources/cr_elements/cr_collapse/cr_collapse.js';
 import '//resources/cr_elements/cr_icon/cr_icon.js';
 import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import '//resources/cr_elements/icons.html.js';
 import '../icons.html.js';
 
 import type {CrActionMenuElement} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
+import {assertNotReachedCase} from '//resources/js/assert.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import {OpenWindowProxyImpl} from '//resources/js/open_window_proxy.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 
-import {AutoTodoStatus, browserProxyFactory} from '../context_hub.mojom-webui.js';
-import type {AutoTodoItem, SourceReference} from '../context_hub.mojom-webui.js';
+import {browserProxyFactory as launchpadBrowserProxyFactory, MAX_URLS_TO_OPEN_IN_TAB_GROUP} from '../launchpad.mojom-webui.js';
+import {TaskStatus} from '../launchpad_types.mojom-webui.js';
+import type {LaunchpadTask, SourceReference} from '../launchpad_types.mojom-webui.js';
 
 import {getCss} from './todo_item.css.js';
 import {getHtml} from './todo_item.html.js';
@@ -25,7 +28,6 @@ const FIRST_PARTY_FORM_URL =
     'https://docs.google.com/forms/d/e/1FAIpQLSdKC1R7AWz6L0rRlCsCkF9cT7Q4KqGCU8mfT2qNFyWscUVo8g/viewform';
 const ENTRY_LIKED = 'entry.1262687224';
 const ENTRY_DETAILS = 'entry.809272442';
-const MAX_URLS_TO_OPEN = 10;
 
 // Only web pages are openable, matching the browser-side filter in
 // `PageHandler::OpenUrlsInTabGroup()`.
@@ -44,6 +46,44 @@ function isWebUrl(url: string): boolean {
 interface SourceReferenceItem {
   label: string;
   url: string;
+}
+
+function areReferencesEqual(
+    a: SourceReferenceItem[], b: SourceReferenceItem[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.url !== b[i]!.url || a[i]!.label !== b[i]!.label) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type OpenTabAction =|{kind: 'url', label: string, url: string}|
+    {kind: 'view-references', label: string, urls: string[]};
+
+interface BrowserTaskActionItem {
+  label: string;
+  url: string;
+  prompt: string;
+}
+
+function extractReferenceUrls(references: SourceReference[]): string[] {
+  const urls: string[] = [];
+  for (const ref of references) {
+    let url = '';
+    if (ref.gmail) {
+      url = ref.gmail.messageUrl;
+    } else if (ref.chromeHistoryEntry) {
+      url = ref.chromeHistoryEntry.url;
+    }
+    if (isWebUrl(url)) {
+      urls.push(url);
+    }
+  }
+  return urls;
 }
 
 export interface TodoItemElement {
@@ -67,58 +107,88 @@ export class TodoItemElement extends CrLitElement {
 
   static override get properties() {
     return {
-      id: {type: String},
-      heading: {type: String},
-      description: {type: String},
-      status: {type: Number},
-      actionableUrl: {type: String},
-      sourceReferences: {type: Array},
-      score: {type: Number},
+      model: {type: Object},
       liked: {type: Boolean},
       feedbackMode: {type: Boolean},
       disable_state_mgmt: {type: Boolean},
+      disableRunTask: {type: Boolean},
       disable_feedback: {type: Boolean},
-      canActOnWeb_: {type: Boolean},
       isRunningTask_: {type: Boolean},
+      isUpdatingStatus_: {type: Boolean},
+      isUpdatingFeedback_: {type: Boolean},
+      isReferencesExpanded_: {type: Boolean},
       references_: {type: Array},
+      openTabAction_: {type: Object},
+      browserTaskAction_: {type: Object},
     };
   }
 
-  override accessor id: string = '';
-  accessor heading: string = '';
-  accessor description: string = '';
-  accessor status: AutoTodoStatus = AutoTodoStatus.kActive;
-  accessor actionableUrl: string = '';
-  accessor sourceReferences: SourceReference[] = [];
-  accessor score: number|null|undefined = null;
+  accessor model: LaunchpadTask = {
+    id: '',
+    title: '',
+    description: '',
+    status: TaskStatus.kActive,
+    score: 0,
+    sourceReferences: [],
+    actions: [],
+    deadlineLabel: '',
+  };
   accessor liked: boolean|null = null;
   accessor feedbackMode: boolean = false;
   accessor disable_state_mgmt: boolean = false;
-  // TODO(b/586300169): Support thumbs up/down feedback for Launchpad tasks.
+  accessor disableRunTask: boolean = false;
   accessor disable_feedback: boolean = false;
-  // TODO(b/586300169): Allow `canActOnWeb_` with `kLaunchpad` once
-  // `RunTodoTask` mojom `RuntimeFeature` gating is updated.
-  protected accessor canActOnWeb_: boolean =
-      loadTimeData.valueExists('kAutoTodos') &&
-      loadTimeData.getBoolean('kAutoTodos') &&
+  protected accessor isRunningTask_: boolean = false;
+  protected accessor isUpdatingStatus_: boolean = false;
+  private accessor isUpdatingFeedback_: boolean = false;
+  protected accessor isReferencesExpanded_: boolean = false;
+  protected accessor references_: SourceReferenceItem[] = [];
+  protected accessor openTabAction_: OpenTabAction|null = null;
+  protected accessor browserTaskAction_: BrowserTaskActionItem|null = null;
+
+  private readonly launchpadEnabled_: boolean =
+      loadTimeData.valueExists('kLaunchpad') &&
+      loadTimeData.getBoolean('kLaunchpad');
+  private readonly canActOnWeb_: boolean = this.launchpadEnabled_ &&
       loadTimeData.valueExists('can_act_on_web') &&
       loadTimeData.getBoolean('can_act_on_web');
-  protected accessor isRunningTask_: boolean = false;
-  protected accessor references_: SourceReferenceItem[] = [];
+  // Guards against stale feedback IPC settlement clearing locks or mutating
+  // state after the item's task `id` changes or the element disconnects.
+  private feedbackRequestEpoch_: number = 0;
 
-  private openableReferenceUrls_: string[] = [];
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    this.feedbackRequestEpoch_++;
+    this.isUpdatingFeedback_ = false;
+  }
 
   override willUpdate(changedProperties: PropertyValues<this>) {
     super.willUpdate(changedProperties);
 
-    if (changedProperties.has('sourceReferences')) {
-      this.references_ = this.computeReferences_();
-      this.openableReferenceUrls_ = this.references_.map(item => item.url);
+    const modelChanged = changedProperties.has('model');
+    let referencesChanged = false;
+    if (modelChanged) {
+      const nextReferences = this.computeReferences_();
+      referencesChanged =
+          !areReferencesEqual(this.references_, nextReferences);
+      if (referencesChanged) {
+        this.references_ = nextReferences;
+      }
+      this.updateActions_();
+    }
+    const previousModel = changedProperties.get('model');
+    const idChanged = modelChanged && previousModel?.id !== this.model.id;
+    if (idChanged) {
+      this.feedbackRequestEpoch_++;
+      this.isUpdatingFeedback_ = false;
+    }
+    if (idChanged || referencesChanged) {
+      this.isReferencesExpanded_ = false;
     }
   }
 
   protected getCheckCircleIcon_(): string {
-    return this.status === AutoTodoStatus.kCompleted ?
+    return this.model.status === TaskStatus.kCompleted ?
         'cr:check-circle' :
         'context-hub:radio-button-unchecked';
   }
@@ -131,6 +201,14 @@ export class TodoItemElement extends CrLitElement {
     return this.liked === false ? 'cr:thumb-down-filled' : 'cr:thumb-down';
   }
 
+  isUpdatingFeedback(): boolean {
+    return this.isUpdatingFeedback_;
+  }
+
+  protected isFeedbackDisabled_(): boolean {
+    return this.disable_feedback || this.isUpdatingFeedback_;
+  }
+
   protected async onThumbsUpClick_(e: Event) {
     await this.onThumbClick_(e, true);
   }
@@ -141,122 +219,173 @@ export class TodoItemElement extends CrLitElement {
 
   private async onThumbClick_(e: Event, like: boolean) {
     e.stopPropagation();
-    if (this.disable_feedback) {
-      return;
-    }
-    // If the thumb is already clicked, unselect it.
-    if (this.liked === like) {
-      this.liked = null;
-      try {
-        await browserProxyFactory.getInstance().handler.deleteTodoFeedback(
-            this.id);
-      } catch (e) {
-        console.error('Failed to delete todo feedback:', e);
-      }
-      this.fire('feedback-changed', {todoId: this.id, liked: null});
+    const taskId = this.model.id;
+    if (!this.launchpadEnabled_ || !taskId || this.isFeedbackDisabled_()) {
       return;
     }
 
-    this.liked = like;
+    const requestEpoch = ++this.feedbackRequestEpoch_;
+    const prevLiked = this.liked;
+    const nextLiked: boolean|null = prevLiked === like ? null : like;
+    this.liked = nextLiked;
+    // Notify parent synchronously before awaiting IPC so its feedback epoch
+    // immediately supersedes any in-flight `getTaskFeedbacks()` request.
+    this.fire('feedback-changed', {todoId: taskId, liked: nextLiked});
+    this.isUpdatingFeedback_ = true;
+    let succeeded = false;
     try {
-      await browserProxyFactory.getInstance().handler.setTodoFeedback({
-        todoId: this.id,
-        liked: like,
-      });
-    } catch (e) {
-      console.error('Failed to set todo feedback:', e);
+      const {success} = nextLiked === null ?
+          await launchpadBrowserProxyFactory.getInstance()
+              .handler.deleteTaskFeedback(taskId) :
+          await launchpadBrowserProxyFactory.getInstance()
+              .handler.setTaskFeedback({
+                taskId,
+                liked: nextLiked,
+              });
+      if (!success && requestEpoch === this.feedbackRequestEpoch_) {
+        console.error(
+            nextLiked === null ? 'Failed to delete task feedback.' :
+                                 'Failed to set task feedback.');
+      }
+      succeeded = success;
+    } catch (err) {
+      if (requestEpoch === this.feedbackRequestEpoch_) {
+        console.error(
+            nextLiked === null ? 'Failed to delete task feedback:' :
+                                 'Failed to set task feedback:',
+            err);
+      }
+    } finally {
+      if (requestEpoch === this.feedbackRequestEpoch_) {
+        this.isUpdatingFeedback_ = false;
+      }
     }
-    this.fire('feedback-changed', {todoId: this.id, liked: like});
 
-    const scoreStr = this.score !== null && this.score !== undefined ?
-        this.score.toFixed(2) :
+    if (requestEpoch !== this.feedbackRequestEpoch_ || !this.isConnected ||
+        this.model.id !== taskId || this.liked !== nextLiked) {
+      return;
+    }
+
+    if (!succeeded) {
+      this.liked = prevLiked;
+      this.fire('feedback-changed', {todoId: taskId, liked: prevLiked});
+      return;
+    }
+
+    if (nextLiked === null) {
+      return;
+    }
+
+    const scoreStr =
+        this.model.score !== null && this.model.score !== undefined ?
+        this.model.score.toFixed(2) :
         '';
+    const actionUrl =
+        this.openTabAction_?.kind === 'url' ? this.openTabAction_.url : '';
     const details = [
-      this.heading,
-      this.description,
-      this.actionableUrl,
+      this.model.title,
+      this.model.description,
+      actionUrl,
       scoreStr,
     ].join(' / ');
 
     const params = new URLSearchParams({
       'usp': 'pp_url',
-      [ENTRY_LIKED]: like ? 'Liked' : 'Disliked',
+      [ENTRY_LIKED]: nextLiked ? 'Liked' : 'Disliked',
       [ENTRY_DETAILS]: details,
     });
     window.open(`${FIRST_PARTY_FORM_URL}?${params.toString()}`, '_blank');
   }
 
-  private async updateStatus_(status: AutoTodoStatus) {
-    if (this.disable_state_mgmt) {
-      return;
-    }
-
-    const todo: AutoTodoItem = {
-      id: this.id,
-      title: this.heading,
-      description: this.description,
-      status,
-      score: this.score ?? 0,
-      data: {
-        firstParty: {
-          actionableUrl: this.actionableUrl || null,
-          sourceReferences: this.sourceReferences,
-        },
-      },
-    };
-    try {
-      await browserProxyFactory.getInstance().handler.updateAutoTodo(todo);
-    } catch (e) {
-      console.error('Failed to update auto todo status:', e);
-    }
-  }
-
   protected async onCheckCircleClick_(e: Event) {
     e.stopPropagation();
-    const nextStatus = this.status === AutoTodoStatus.kCompleted ?
-        AutoTodoStatus.kActive :
-        AutoTodoStatus.kCompleted;
-    await this.updateStatus_(nextStatus);
+    const nextStatus = this.model.status === TaskStatus.kCompleted ?
+        TaskStatus.kActive :
+        TaskStatus.kCompleted;
+    await this.updateTaskStatus_(nextStatus);
   }
 
   protected async onDismissButtonClick_(e: Event) {
     e.stopPropagation();
     this.$.menu.close();
-    await this.updateStatus_(AutoTodoStatus.kDismissed);
+    await this.updateTaskStatus_(TaskStatus.kDismissed);
   }
 
   protected async onMenuMarkActiveButtonClick_(e: Event) {
     e.stopPropagation();
     this.$.menu.close();
-    await this.updateStatus_(AutoTodoStatus.kActive);
+    await this.updateTaskStatus_(TaskStatus.kActive);
   }
 
   protected onMoreButtonClick_(e: Event) {
     e.stopPropagation();
+    if (this.disable_state_mgmt || this.isUpdatingStatus_) {
+      return;
+    }
     this.$.menu.showAt(e.currentTarget as HTMLElement);
+  }
+
+  protected onReferencesToggleClick_(e: Event) {
+    e.stopPropagation();
+    this.isReferencesExpanded_ = !this.isReferencesExpanded_;
+  }
+
+  private async updateTaskStatus_(status: TaskStatus) {
+    if (!this.launchpadEnabled_ || !this.model.id || this.disable_state_mgmt ||
+        this.isUpdatingStatus_) {
+      return;
+    }
+    this.isUpdatingStatus_ = true;
+    try {
+      const {success} = await launchpadBrowserProxyFactory.getInstance()
+                            .handler.updateTaskStatus(this.model.id, status);
+      if (!success) {
+        console.error('Failed to update task status.');
+      }
+    } catch (err) {
+      console.error('Failed to update task status:', err);
+    } finally {
+      this.isUpdatingStatus_ = false;
+    }
   }
 
   protected async onOpenTabClick_(e: Event) {
     e.stopPropagation();
-    if (this.actionableUrl) {
-      window.open(this.actionableUrl, '_blank');
+    if (!this.openTabAction_) {
       return;
     }
-    await this.openReferencesInTabGroup_();
+    switch (this.openTabAction_.kind) {
+      case 'url':
+        OpenWindowProxyImpl.getInstance().openUrl(this.openTabAction_.url);
+        return;
+      case 'view-references':
+        await this.openUrlsInTabGroup_(this.openTabAction_.urls);
+        return;
+      default:
+        assertNotReachedCase(this.openTabAction_);
+    }
   }
 
   protected async onRunTaskButtonClick_(e: Event) {
     e.stopPropagation();
-    const taskSummary = this.getTaskSummary_();
-    if (this.disable_state_mgmt || this.isRunningTask_ || !taskSummary) {
+    if (!this.canActOnWeb_ || !this.browserTaskAction_ || this.disableRunTask ||
+        this.isRunningTask_) {
       return;
     }
-    const prompt = `${taskSummary} If you need more information ` +
-        `to complete your task or if you have any questions, ask.`;
+    const {prompt, url} = this.browserTaskAction_;
+    const fullPrompt = prompt.includes(url) ? prompt : `${prompt} ${url}`;
+    await this.runBrowserTaskPrompt_(fullPrompt);
+  }
 
+  private async runBrowserTaskPrompt_(prompt: string) {
     this.isRunningTask_ = true;
     try {
-      await browserProxyFactory.getInstance().handler.runTodoTask(prompt);
+      const {success} =
+          await launchpadBrowserProxyFactory.getInstance().handler.runTask(
+              prompt);
+      if (!success) {
+        console.error('Failed to run todo task.');
+      }
     } catch (err) {
       console.error('Failed to run todo task:', err);
     } finally {
@@ -264,36 +393,88 @@ export class TodoItemElement extends CrLitElement {
     }
   }
 
-  private async openReferencesInTabGroup_() {
-    const urls = this.openableReferenceUrls_;
+  private async openUrlsInTabGroup_(urls: string[]) {
     if (urls.length === 0) {
       return;
     }
 
-    const groupLabel = this.heading || 'Related Tabs';
-    try {
-      const {success} =
-          await browserProxyFactory.getInstance().handler.openUrlsInTabGroup(
-              groupLabel, urls);
-      if (success) {
-        return;
+    if (this.launchpadEnabled_) {
+      const groupLabel = this.model.title || 'Related Tabs';
+      try {
+        const {success} = await launchpadBrowserProxyFactory.getInstance()
+                              .handler.openUrlsInTabGroup(groupLabel, urls);
+        if (success) {
+          return;
+        }
+      } catch (err) {
+        console.error('Failed to open tabs in group:', err);
       }
-    } catch (err) {
-      console.error('Failed to open tabs in group:', err);
     }
 
     // Fallback to opening individual tabs.
-    for (const url of urls.slice(0, MAX_URLS_TO_OPEN)) {
+    for (const url of urls.slice(0, MAX_URLS_TO_OPEN_IN_TAB_GROUP)) {
       OpenWindowProxyImpl.getInstance().openUrl(url);
     }
   }
 
+  private updateActions_() {
+    let openTabAction: OpenTabAction|null = null;
+    let browserTaskAction: BrowserTaskActionItem|null = null;
+
+    // The server emits at most one action per task, so only inspect the first
+    // entry.
+    const action = this.model.actions?.[0];
+    if (action) {
+      const label = action.label.trim();
+      if (action.payload.humanAction) {
+        const url = action.payload.humanAction.targetUrl;
+        if (isWebUrl(url)) {
+          openTabAction = {
+            kind: 'url',
+            label: label || 'Open tab',
+            url,
+          };
+        }
+      } else if (action.payload.viewReferencesAction) {
+        const urls = extractReferenceUrls(
+            action.payload.viewReferencesAction.references);
+        if (urls.length > 0) {
+          openTabAction = {
+            kind: 'view-references',
+            label: label || (urls.length === 1 ? 'Open tab' : 'Open tabs'),
+            urls,
+          };
+        }
+      } else if (action.payload.browserTaskAction) {
+        const url = action.payload.browserTaskAction.targetUrl;
+        const prompt = action.payload.browserTaskAction.actionPrompt.trim();
+        if (isWebUrl(url) && prompt) {
+          openTabAction = {
+            kind: 'url',
+            label: label || 'Open tab',
+            url,
+          };
+          if (this.canActOnWeb_) {
+            browserTaskAction = {
+              label: label ? `Run task: ${label}` : 'Run task',
+              url,
+              prompt,
+            };
+          }
+        }
+      }
+    }
+
+    this.openTabAction_ = openTabAction;
+    this.browserTaskAction_ = browserTaskAction;
+  }
+
   private computeReferences_(): SourceReferenceItem[] {
-    if (!this.sourceReferences) {
+    if (!this.model.sourceReferences) {
       return [];
     }
     const references: SourceReferenceItem[] = [];
-    for (const item of this.sourceReferences) {
+    for (const item of this.model.sourceReferences) {
       let label = '';
       let url = '';
       if (item.gmail) {
@@ -308,21 +489,6 @@ export class TodoItemElement extends CrLitElement {
       }
     }
     return references;
-  }
-
-  private getTaskSummary_(): string {
-    const targetUrl =
-        this.actionableUrl || this.openableReferenceUrls_[0] || '';
-    return [this.heading.trim(), targetUrl].filter(Boolean).join(' ');
-  }
-
-  protected canRunTask_(): boolean {
-    return Boolean(this.getTaskSummary_());
-  }
-
-  protected canOpenTab_(): boolean {
-    return Boolean(this.actionableUrl) ||
-        this.openableReferenceUrls_.length > 0;
   }
 }
 

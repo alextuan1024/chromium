@@ -12,8 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/command_line.h"
 #include "base/containers/flat_set.h"
+#include "base/feature_list.h"
+#include "base/functional/bind.h"
+#include "base/metrics/field_trial.h"
 #include "base/run_loop.h"
 #include "base/strings/string_split.h"
 #include "base/strings/stringprintf.h"
@@ -33,23 +37,28 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/glic/actor/glic_actor_policy_checker.h"
+#include "chrome/browser/glic/common/glic_relaunch.h"
 #include "chrome/browser/glic/experimental_triggering/glic_experimental_triggering_types.h"
 #include "chrome/browser/glic/gemini_enterprise/geic_fre.h"
+#include "chrome/browser/glic/gemini_enterprise/geic_guest_url.h"
 #include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
 #include "chrome/browser/glic/glic_enums.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/glic_pref_names_internal.h"
 #include "chrome/browser/glic/host/glic.mojom.h"
+#include "chrome/browser/glic/host/glic_assistant_switcher.h"
+#include "chrome/browser/glic/host/glic_client_data_storage.h"
 #include "chrome/browser/glic/host/glic_features.mojom-features.h"
 #include "chrome/browser/glic/host/glic_features.mojom.h"
-#include "chrome/browser/glic/host/glic_provider_change_relaunch.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_feature.h"
 #include "chrome/browser/glic/public/glic_fre_store.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
+#include "chrome/browser/glic/public/glic_provider.h"
 #include "chrome/browser/glic/public/glic_provider_change.h"
 #include "chrome/browser/glic/public/glic_provider_latch.h"
+#include "chrome/browser/glic/public/glic_provider_latch_factory.h"
 #include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/glic/suggestions/contextual_cueing_features.h"
@@ -58,6 +67,7 @@
 #include "chrome/browser/prefs/browser_prefs.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
@@ -69,6 +79,7 @@
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/test/base/testing_profile_manager.h"
 #include "components/actor/core/aggregated_journal.h"
+#include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/metrics/metrics_state_manager.h"
 #include "components/metrics/startup_visibility.h"
 #include "components/metrics/test/test_enabled_state_provider.h"
@@ -86,6 +97,7 @@
 #include "components/variations/service/test_variations_service.h"
 #include "components/variations/service/variations_service.h"
 #include "components/variations/variations_switches.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/test/browser_task_environment.h"
 #include "pdf/buildflags.h"
@@ -101,6 +113,7 @@
 #include "base/android/android_info.h"
 #include "base/android/application_status_listener.h"
 #include "chrome/browser/glic/android/background_actuation_capability.h"
+#include "ui/base/device_form_factor.h"
 #else
 #include "chrome/browser/sync/device_info_sync_service_factory.h"
 #include "chrome/test/base/scoped_metrics_service_for_synthetic_trials.h"  // nogncheck
@@ -237,6 +250,13 @@ TEST_F(GlicEnablingTest, GlicFeatureNotEnabledTest) {
   EXPECT_FALSE(CreateGlobalEnabling().IsEnabledByGlobalCriteria());
 }
 
+TEST_F(GlicEnablingTest, IsReadyForProfile_NullProfile) {
+  EXPECT_FALSE(GlicEnabling::IsReadyForProfile(nullptr));
+
+  GlicEnabling::ScopedBypassEnablementChecksForTesting bypass;
+  EXPECT_FALSE(GlicEnabling::IsReadyForProfile(nullptr));
+}
+
 TEST_F(GlicEnablingTest, IneligibleProfileDoesNotLogIsConsentedMetrics) {
   GlicEnabling::ProfileEnablement enablement;
   enablement.is_regular_profile = false;
@@ -253,6 +273,15 @@ TEST_F(GlicEnablingTest, IneligibleProfileDoesNotLogIsConsentedMetrics) {
       "Glic.ProfileEnablement.IsConsented.Startup", 0);
   histogram_tester_->ExpectTotalCount(
       "Glic.ProfileEnablement.IsConsented.SteadyState", 0);
+}
+
+TEST_F(GlicEnablingTest, ShouldShowGlicButtonFalseForNonRegularProfile) {
+  GlicEnabling::ProfileEnablement enablement;
+  enablement.feature_flag_enabled = true;
+  enablement.is_regular_profile = false;
+  enablement.anchor_entrypoint_override_active = true;
+
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
 }
 
 TEST_F(GlicEnablingTest, CountryFilteringNotEnabled) {
@@ -369,32 +398,6 @@ TEST_F(GlicEnablingTest,
   histogram_tester_->ExpectBucketCount(
       "Glic.CountryFilteringResult2.Adult",
       GlicFilteringResult::kBlockedNotInInclusionList, 1);
-  histogram_tester_->ExpectTotalCount("Glic.CountryFilteringResult2.Adult", 5);
-}
-
-TEST_F(GlicEnablingTest,
-       CountryFilteringEnabledWithLists_SessionCountryIgnored) {
-  base::test::ScopedFeatureList features;
-  features.InitWithFeaturesAndParameters(
-      {{features::kGlicCountryFiltering,
-        {{"disabled_countries", "zz"}, {"enabled_countries", "us,uk,zz"}}}},
-      {features::kGlicUseSessionCountryForFiltering});
-
-  EXPECT_FALSE(TestDelegate::GetCountryEnablement("zz", "us"));
-  EXPECT_TRUE(TestDelegate::GetCountryEnablement("us", "zz"));
-  EXPECT_FALSE(TestDelegate::GetCountryEnablement("qq", "us"));
-  EXPECT_TRUE(TestDelegate::GetCountryEnablement("us", "qq"));
-  EXPECT_FALSE(TestDelegate::GetCountryEnablement("qq", "qq"));
-
-  histogram_tester_->ExpectBucketCount(
-      "Glic.CountryFilteringResult2.Adult",
-      GlicFilteringResult::kBlockedInExclusionList, 1);
-  histogram_tester_->ExpectBucketCount(
-      "Glic.CountryFilteringResult2.Adult",
-      GlicFilteringResult::kAllowedInInclusionList, 2);
-  histogram_tester_->ExpectBucketCount(
-      "Glic.CountryFilteringResult2.Adult",
-      GlicFilteringResult::kBlockedNotInInclusionList, 2);
   histogram_tester_->ExpectTotalCount("Glic.CountryFilteringResult2.Adult", 5);
 }
 
@@ -530,42 +533,23 @@ TEST_F(GlicEnablingTest, WebActuationDisclosureCountryVariant) {
 }
 
 TEST_F(GlicEnablingTest, WebActuationDisclosureCountryVariant_SessionCountry) {
-  {
-    base::test::ScopedFeatureList features;
-    features.InitWithFeatures(
-        {features::kGlicWebActuationDisclosureCountryVariant,
-         features::kGlicUseSessionCountryForFiltering},
-        {});
-    // Session country takes precedence over the permanent country.
-    delegate_.SetPermanentCountryCode("us");
-    delegate_.SetSessionCountryCode("gb");
-    EXPECT_TRUE(
-        CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
-    delegate_.SetPermanentCountryCode("gb");
-    delegate_.SetSessionCountryCode("us");
-    EXPECT_FALSE(
-        CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
-    // Falls back to the permanent country when the session country is unknown.
-    delegate_.SetPermanentCountryCode("gb");
-    delegate_.SetSessionCountryCode("");
-    EXPECT_TRUE(
-        CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
-  }
-  {
-    // Only the permanent country is used when session filtering is disabled.
-    base::test::ScopedFeatureList features;
-    features.InitWithFeatures(
-        {features::kGlicWebActuationDisclosureCountryVariant},
-        {features::kGlicUseSessionCountryForFiltering});
-    delegate_.SetPermanentCountryCode("us");
-    delegate_.SetSessionCountryCode("gb");
-    EXPECT_FALSE(
-        CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
-    delegate_.SetPermanentCountryCode("gb");
-    delegate_.SetSessionCountryCode("us");
-    EXPECT_TRUE(
-        CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
-  }
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      features::kGlicWebActuationDisclosureCountryVariant);
+  // Session country takes precedence over the permanent country.
+  delegate_.SetPermanentCountryCode("us");
+  delegate_.SetSessionCountryCode("gb");
+  EXPECT_TRUE(
+      CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
+  delegate_.SetPermanentCountryCode("gb");
+  delegate_.SetSessionCountryCode("us");
+  EXPECT_FALSE(
+      CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
+  // Falls back to the permanent country when the session country is unknown.
+  delegate_.SetPermanentCountryCode("gb");
+  delegate_.SetSessionCountryCode("");
+  EXPECT_TRUE(
+      CreateGlobalEnabling().ShouldUseWebActuationDisclosureCountryVariant());
 }
 
 base::flat_set<std::string> SplitCountryList(std::string_view country_list) {
@@ -782,7 +766,7 @@ class GlicEnablingProfileEligibilityTest : public testing::Test {
     testing_profile_manager->profile_manager()
         ->GetProfileAttributesStorage()
         .GetProfileAttributesWithPath(profile_->GetPath())
-        ->SetAvatarIconIndex(1);
+        ->SetAvatarIconIndex(profiles::GetModernAvatarIconStartIndex());
 
     identity_test_env_adaptor_ =
         std::make_unique<IdentityTestEnvironmentProfileAdaptor>(profile_);
@@ -899,6 +883,48 @@ TEST_F(GlicEnablingProfileEligibilityTest, WasPreviouslyNotAllowedTest) {
   EXPECT_FALSE(GlicEnabling::WasPreviouslyNotAllowed(profile()));
 #endif
 }
+
+#if !BUILDFLAG(IS_CHROMEOS)
+TEST_F(GlicEnablingProfileEligibilityTest, ClearsClientDataStorageOnSignOut) {
+  auto* identity_test_env = identity_test_env_adaptor_->identity_test_env();
+  AccountInfo account_info = identity_test_env->MakePrimaryAccountAvailable(
+      "user1@example.com", signin::ConsentLevel::kSignin);
+  SetGlicCapability(profile(), true);
+
+  auto* glic_service = GlicKeyedServiceFactory::GetGlicKeyedService(profile());
+  ASSERT_TRUE(glic_service);
+
+  // Store an item and flush it to prefs (simulating persisted data while the
+  // panel is closed), plus another entry under a different guest URL key.
+  glic_service->client_data_storage().SetItem("key1", "val1");
+  glic_service->client_data_storage().Flush();
+  {
+    ScopedDictPrefUpdate update(profile()->GetPrefs(),
+                                prefs::kGlicClientDataStorage);
+    update->Set("other.example.com", base::DictValue().Set("k", "v"));
+  }
+  ASSERT_FALSE(glic_service->client_data_storage().GetAll().empty());
+  ASSERT_TRUE(
+      profile()->GetPrefs()->GetUserPrefValue(prefs::kGlicClientDataStorage));
+
+  // Signing out clears both in-memory client data storage and the pref on disk.
+  signin::ClearPrimaryAccount(identity_test_env->identity_manager());
+  EXPECT_TRUE(glic_service->client_data_storage().GetAll().empty());
+  EXPECT_FALSE(
+      profile()->GetPrefs()->GetUserPrefValue(prefs::kGlicClientDataStorage));
+
+  // Signing in from signed-out does not clear data.
+  glic_service->client_data_storage().SetItem("key2", "val2");
+  glic_service->client_data_storage().Flush();
+  ASSERT_FALSE(glic_service->client_data_storage().GetAll().empty());
+
+  identity_test_env->MakePrimaryAccountAvailable("user1@example.com",
+                                                 signin::ConsentLevel::kSignin);
+  EXPECT_TRUE(glic_service->client_data_storage().Contains("key2"));
+  EXPECT_TRUE(
+      profile()->GetPrefs()->GetUserPrefValue(prefs::kGlicClientDataStorage));
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
 
 TEST_F(GlicEnablingProfileEligibilityTest,
        IsEnabledForFirstRunProfile_Eligible) {
@@ -1278,9 +1304,9 @@ TEST_F(GlicEnablingAnchorEntryPointTestBase,
                   base::Bucket(Reason::kPrimaryAccountNotCapable, 1)))));
 }
 
-// GEiC profiles don't anchor the entry point, since the anchored error state is
-// specific to consumer Gemini in Chrome (b/576834093). Without
-// `features::kGeicFre`, GEiC profiles are always consented.
+// Like consumer profiles, GEiC profiles anchor the entry point once they've
+// consented through their own FRE (`geic.completed_fre`), with
+// `features::kGeicAnchorEntryPointForOnboardedUsers`.
 class GlicEnablingGeicAnchorEntryPointTest
     : public GlicEnablingAnchorEntryPointTestBase {
  public:
@@ -1289,10 +1315,9 @@ class GlicEnablingGeicAnchorEntryPointTest
     // Glic provider.
     geic_feature_list_.InitWithFeaturesAndParameters(
         {{features::kGeic,
-          {{"enabled", "true"},
-           {"geic-guest-url",
-            "https://business.gemini.google/side-panel?configId=abc"}}}},
-        {features::kGeicFre});
+          {{"enabled", "true"}, {"geic-guest-url", kGuestUrl}}},
+         {features::kGeicFre, {}}},
+        {});
   }
 
   void SetUp() override {
@@ -1300,9 +1325,41 @@ class GlicEnablingGeicAnchorEntryPointTest
     if (IsSkipped()) {
       return;
     }
-    // Only GEiC profiles are consented without completing an FRE, so this also
-    // checks that the profile is in GEiC mode.
-    ASSERT_TRUE(GlicEnabling::HasConsentedForProfile(profile()));
+    // Checks that the profile is in GEiC mode, with the GEiC FRE.
+    ASSERT_EQ(GetGlicProviderSpec(profile()).GetFreStore().GetStatusPrefName(),
+              geic::prefs::kGeicCompletedFre);
+    ASSERT_FALSE(GlicEnabling::HasConsentedForProfile(profile()));
+  }
+
+ protected:
+  static constexpr char kGuestUrl[] =
+      "https://business.gemini.google/side-panel?configId=abc";
+
+  // Makes the country filter fail, so that only anchoring can show the entry
+  // point.
+  void DisableCountry() {
+    auto delegate = std::make_unique<TestDelegate>();
+    delegate->SetBothCountryCodes("zz");
+    g_browser_process->GetFeatures()
+        ->glic_global_enabling()
+        .UpdateStateForTesting(std::move(delegate));
+  }
+
+  // Makes the UI locale filter fail, which fails the global criteria. Call it
+  // after enabling `features::kGlicLocaleFiltering`, since the locale is only
+  // evaluated when the delegate is set.
+  void DisableLocale() {
+    auto delegate = std::make_unique<TestDelegate>();
+    delegate->SetLocale("xx-yy");
+    g_browser_process->GetFeatures()
+        ->glic_global_enabling()
+        .UpdateStateForTesting(std::move(delegate));
+  }
+
+  void CompleteOnboarding() {
+    GetGlicProviderSpec(profile()).GetFreStore().CompleteOnboarding(profile());
+    EXPECT_EQ(geic::GetFreStatus(profile()),
+              geic::prefs::GeicFreStatus::kCompleted);
   }
 
  private:
@@ -1311,9 +1368,11 @@ class GlicEnablingGeicAnchorEntryPointTest
 
 TEST_F(GlicEnablingGeicAnchorEntryPointTest,
        NotAnchoredWhenGlobalCriteriaFail) {
+  CompleteOnboarding();
   base::test::ScopedFeatureList features;
-  features.InitAndEnableFeature(
-      features::kGlicAnchorEntryPointForOnboardedUsers);
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers},
+                            {});
 
   // kGlic is disabled, so global criteria fail.
   EXPECT_FALSE(GlicEnabling::IsProfileEligible(profile()));
@@ -1323,15 +1382,31 @@ TEST_F(GlicEnablingGeicAnchorEntryPointTest,
   EXPECT_FALSE(enablement.ShouldShowGlicButton());
 }
 
-TEST_F(GlicEnablingGeicAnchorEntryPointTest, NotAnchoredForCountryDisabled) {
-  auto delegate = std::make_unique<TestDelegate>();
-  delegate->SetBothCountryCodes("zz");
-  g_browser_process->GetFeatures()
-      ->glic_global_enabling()
-      .UpdateStateForTesting(std::move(delegate));
-
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       AnchoredForCountryDisabledWhenOnboarded) {
   base::test::ScopedFeatureList features;
   features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {});
+  CompleteOnboarding();
+  DisableCountry();
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_country_filter);
+  EXPECT_TRUE(enablement.anchor_entrypoint_override_active);
+  EXPECT_TRUE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
+            mojom::ProfileReadyState::kLocationMismatch);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWithoutOnboarding) {
+  DisableCountry();
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
                              features::kGlic, features::kGlicCountryFiltering},
                             {});
 
@@ -1342,6 +1417,287 @@ TEST_F(GlicEnablingGeicAnchorEntryPointTest, NotAnchoredForCountryDisabled) {
   EXPECT_FALSE(enablement.ShouldShowGlicButton());
   EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
             mojom::ProfileReadyState::kIneligible);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWithoutGeicAnchorFeature) {
+  DisableCountry();
+  CompleteOnboarding();
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {features::kGeicAnchorEntryPointForOnboardedUsers});
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_country_filter);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
+            mojom::ProfileReadyState::kIneligible);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWithoutGlicAnchorFeature) {
+  DisableCountry();
+  CompleteOnboarding();
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {features::kGlicAnchorEntryPointForOnboardedUsers});
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_country_filter);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
+            mojom::ProfileReadyState::kIneligible);
+}
+
+// `IsEnabledForProvider(kGemini)` applies consumer Gemini's account checks to a
+// GEiC profile, which `EnablementForProfile()` skips for GEiC.
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       EnabledForConsumerGeminiWithCapableAccount) {
+  base::test::ScopedFeatureList features(features::kGlic);
+
+  EXPECT_TRUE(GlicEnabling::EnablementForProfile(profile()).IsEnabled());
+  EXPECT_TRUE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotEnabledForConsumerGeminiWithIncapableAccount) {
+  base::test::ScopedFeatureList features(features::kGlic);
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile());
+  AccountInfo account_info =
+      identity_manager->FindExtendedAccountInfoByAccountId(
+          identity_manager->GetPrimaryAccountId(signin::ConsentLevel::kSignin));
+  AccountCapabilitiesTestMutator mutator(&account_info);
+  SetGlicCapability(mutator, false);
+  signin::UpdateAccountInfoForAccount(identity_manager, account_info);
+
+  // GEiC itself is still enabled.
+  EXPECT_TRUE(GlicEnabling::EnablementForProfile(profile()).IsEnabled());
+  EXPECT_TRUE(GlicEnabling::IsEnabledForProvider(
+      profile(), GlicProvider::kGeminiEnterprise));
+  EXPECT_FALSE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+}
+
+// ClearPrimaryAccount() isn't supported on ChromeOS.
+#if !BUILDFLAG(IS_CHROMEOS)
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotEnabledForConsumerGeminiWhenSignedOut) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlic},
+                            {features::kGlicShowForSignedOut});
+  identity_test_env_adaptor_->identity_test_env()->ClearPrimaryAccount();
+
+  EXPECT_TRUE(GlicEnabling::EnablementForProfile(profile()).IsEnabled());
+  EXPECT_FALSE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotEnabledForConsumerGeminiWhenDisabledByGeminiSettingsPolicy) {
+  base::test::ScopedFeatureList features(features::kGlic);
+  profile()->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kGeminiSettings,
+      std::to_underlying(
+          optimization_guide::prefs::GeminiSettingsPolicyState::kDisabled));
+
+  EXPECT_TRUE(GlicEnabling::EnablementForProfile(profile()).IsEnabled());
+  EXPECT_FALSE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+}
+
+// Without `features::kGeicFre`, every GEiC profile reads as consented, so GEiC
+// doesn't anchor at all rather than anchoring profiles that never onboarded.
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWithoutGeicFre) {
+  DisableCountry();
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {features::kGeicFre});
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_TRUE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.allowed_by_country_filter);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
+            mojom::ProfileReadyState::kIneligible);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWithOnlyConsumerFre) {
+  DisableCountry();
+  // The consumer FRE pref doesn't consent GEiC profiles.
+  profile()->GetPrefs()->SetInteger(
+      prefs::kGlicCompletedFre,
+      std::to_underlying(prefs::FreStatus::kCompleted));
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {});
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+}
+
+// GEiC consent is kept per GE instance, so onboarding to another GE instance
+// doesn't anchor this one.
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForCountryDisabledWhenOnboardedToOtherGuestUrl) {
+  DisableCountry();
+  {
+    ScopedDictPrefUpdate update(profile()->GetPrefs(),
+                                geic::prefs::kGeicCompletedFre);
+    update->Set("https://business.gemini.google/side-panel?configId=other",
+                base::DictValue().Set(
+                    "status", std::to_underlying(
+                                  geic::prefs::GeicFreStatus::kCompleted)));
+  }
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicCountryFiltering},
+                            {});
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+}
+
+// A UI locale failure fails the global criteria, which anchors onboarded GEiC
+// profiles through the same path as consumer ones. It's reported as an
+// ineligible account, since there's no more specific reason.
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       AnchoredForLocaleDisabledWhenOnboarded) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicLocaleFiltering},
+                            {});
+  CompleteOnboarding();
+  DisableLocale();
+
+  EXPECT_TRUE(GlicEnabling::IsProfileEligible(profile()));
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_locale_filter);
+  EXPECT_TRUE(enablement.anchor_entrypoint_override_active);
+  EXPECT_TRUE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(profile()),
+            mojom::ProfileReadyState::kIneligibleAccount);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForLocaleDisabledWithoutOnboarding) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicLocaleFiltering},
+                            {});
+  DisableLocale();
+
+  EXPECT_FALSE(GlicEnabling::IsProfileEligible(profile()));
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_locale_filter);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NotAnchoredForLocaleDisabledWithoutGeicAnchorFeature) {
+  CompleteOnboarding();
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicLocaleFiltering},
+                            {features::kGeicAnchorEntryPointForOnboardedUsers});
+  DisableLocale();
+
+  EXPECT_FALSE(GlicEnabling::IsProfileEligible(profile()));
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(profile());
+  EXPECT_FALSE(enablement.allowed_by_locale_filter);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       OffTheRecordProfileNotAnchoredWhenLocaleDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicLocaleFiltering},
+                            {});
+  CompleteOnboarding();
+  DisableLocale();
+
+  Profile* otr_profile =
+      profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(otr_profile);
+  EXPECT_FALSE(enablement.is_regular_profile);
+  EXPECT_FALSE(enablement.feature_enabled);
+  EXPECT_FALSE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.IsEnabled());
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(otr_profile),
+            mojom::ProfileReadyState::kIneligible);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       NullProfileMarksNotRegularWhenLocaleDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({features::kGlicAnchorEntryPointForOnboardedUsers,
+                             features::kGeicAnchorEntryPointForOnboardedUsers,
+                             features::kGlic, features::kGlicLocaleFiltering},
+                            {});
+  DisableLocale();
+
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(nullptr);
+  EXPECT_FALSE(enablement.is_regular_profile);
+  EXPECT_FALSE(enablement.feature_enabled);
+  EXPECT_FALSE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.IsEnabled());
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
+  EXPECT_EQ(GlicEnabling::GetProfileReadyState(nullptr),
+            mojom::ProfileReadyState::kIneligible);
+}
+
+TEST_F(GlicEnablingGeicAnchorEntryPointTest,
+       OffTheRecordProfileSkipsConsentCheckWhenGlobalCriteriaMet) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(features::kGlic);
+  CompleteOnboarding();
+
+  Profile* otr_profile =
+      profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  GlicEnabling::ProfileEnablement enablement =
+      GlicEnabling::EnablementForProfile(otr_profile);
+  EXPECT_FALSE(enablement.is_regular_profile);
+  EXPECT_FALSE(enablement.fre_is_consented);
+  EXPECT_FALSE(enablement.anchor_entrypoint_override_active);
+  EXPECT_FALSE(enablement.IsEnabled());
+  EXPECT_FALSE(enablement.ShouldShowGlicButton());
 }
 
 TEST_F(GlicEnablingAnchorEntryPointTestBase,
@@ -1481,102 +1837,21 @@ TEST_F(GlicEnablingTrustFirstOnboardingTest, ResetFreOnSignOut) {
 }
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
-struct GatedFeatureParams {
-  std::string name;
-  bool is_feature_enabled = false;
-  bool is_onboarding_param_enabled = false;
-  bool has_user_consented = false;
+#if BUILDFLAG(IS_ANDROID)
+// A new account signing in after sign-out doesn't inherit the previous user's
+// camera choices.
+TEST_F(GlicEnablingTrustFirstOnboardingTest, ResetCameraPrefsOnSignOut) {
+  PrefService* pref_service = profile()->GetPrefs();
+  pref_service->SetBoolean(prefs::kGlicCameraEnabled, true);
+  pref_service->SetBoolean(prefs::kGlicCameraPermissionDialogDeclined, true);
 
-  bool expected_result = false;
-};
+  signin::ClearPrimaryAccount(IdentityManagerFactory::GetForProfile(profile()));
 
-// Base class for testing features that follow the "gated" enablement pattern
-// (Multi-instance -> Feature Flag -> Consent OR Onboarding Gate).
-class GlicEnablingGatedFeatureTest
-    : public GlicEnablingProfileReadyStateTestBase,
-      public testing::WithParamInterface<GatedFeatureParams> {
- public:
-  void SetUpFeature(const base::Feature& feature,
-                    std::string_view onboarding_param_name) {
-    GlicEnablingProfileReadyStateTestBase::SetUp();
-    if (IsSkipped()) {
-      return;
-    }
-
-    std::vector<base::test::FeatureRefAndParams> enabled_features;
-    std::vector<base::test::FeatureRef> disabled_features;
-
-    // Always enable multi-instance features as a prerequisite.
-    enabled_features.push_back({features::kGlicMultiInstance, {}});
-    enabled_features.push_back({mojom::features::kGlicMultiTab, {}});
-    enabled_features.push_back({features::kGlicMultitabUnderlines, {}});
-
-    if (GetParam().is_feature_enabled) {
-      enabled_features.push_back(
-          {feature,
-           {{std::string(onboarding_param_name),
-             GetParam().is_onboarding_param_enabled ? "true" : "false"}}});
-    } else {
-      disabled_features.push_back(feature);
-    }
-
-    scoped_feature_list_.InitWithFeaturesAndParameters(enabled_features,
-                                                       disabled_features);
-  }
-
- protected:
-  void SetConsent(bool has_consent) {
-    const auto fre_status = has_consent ? prefs::FreStatus::kCompleted
-                                        : prefs::FreStatus::kIncomplete;
-    glic::GlicKeyedService::Get(profile())->enabling().SetCompletedFre(
-        fre_status);
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-// --- PDF Auto-Open Tests ---
-
-class GlicEnablingAutoOpenForPdfTest : public GlicEnablingGatedFeatureTest {
- public:
-  void SetUp() override {
-    base::CommandLine::ForCurrentProcess()->AppendSwitch(switches::kTestType);
-    SetUpFeature(features::kAutoOpenGlicForPdf,
-                 features::kAutoOpenGlicForPdfWithOnboardingParam);
-  }
-};
-
-TEST_P(GlicEnablingAutoOpenForPdfTest, ExpectedBehavior) {
-  SetConsent(GetParam().has_user_consented);
-  EXPECT_EQ(GetParam().expected_result,
-            GlicEnabling::IsAutoOpenForPdfEnabled(profile()))
-      << "Failed for case: " << GetParam().name;
+  EXPECT_FALSE(pref_service->GetBoolean(prefs::kGlicCameraEnabled));
+  EXPECT_FALSE(
+      pref_service->GetBoolean(prefs::kGlicCameraPermissionDialogDeclined));
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    GlicEnablingAutoOpenForPdfTest,
-    testing::Values(
-        GatedFeatureParams{.name = "Default (All Off)",
-                           .expected_result = false},
-        GatedFeatureParams{.name = "TrustFirstOnly (Not Enough)",
-                           .expected_result = false},
-        GatedFeatureParams{.name = "Consented (Pure)",
-                           .is_feature_enabled = true,
-                           .has_user_consented = true,
-                           .expected_result = true},
-        GatedFeatureParams{.name = "ConsentedWithTrustFirst",
-                           .is_feature_enabled = true,
-                           .has_user_consented = true,
-                           .expected_result = true},
-        GatedFeatureParams{.name = "FeatureEnabledWithTrustFirst (No Gate)",
-                           .is_feature_enabled = true,
-                           .expected_result = false},
-        GatedFeatureParams{.name = "OnboardingGatedWithTrustFirst (Success)",
-                           .is_feature_enabled = true,
-                           .is_onboarding_param_enabled = true,
-                           .expected_result = true}));
+#endif  // BUILDFLAG(IS_ANDROID)
 
 struct ContextMenuFeatureParams {
   std::string name;
@@ -2399,6 +2674,30 @@ TEST_F(GlicEnablingProfileReadyStateTestBase,
 }
 
 TEST_F(GlicEnablingProfileReadyStateTestBase,
+       GetExperimentalTriggeringState_Managed_PolicyControlExemption) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures(
+      {features::kGlicExperimentalTriggering,
+       features::kExperimentalTriggeringPolicyControlExemption},
+      {});
+
+  policy::ScopedManagementServiceOverrideForTesting
+      scoped_management_service_override(
+          policy::ManagementServiceFactory::GetForProfile(profile()),
+          policy::EnterpriseManagementAuthority::CLOUD);
+
+  auto& enabling = glic::GlicKeyedService::Get(profile())->enabling();
+  enabling.SetCompletedFre(prefs::FreStatus::kCompleted);
+  profile()->GetPrefs()->SetBoolean(prefs::kGlicUserEnabledActuationOnWeb,
+                                    true);
+  profile()->GetPrefs()->SetBoolean(prefs::kGlicExperimentalTriggeringEnabled,
+                                    true);
+
+  EXPECT_EQ(enabling.GetExperimentalTriggeringState(),
+            syncer::DeviceInfo::GlicExperimentalTriggeringState::kReady);
+}
+
+TEST_F(GlicEnablingProfileReadyStateTestBase,
        GetExperimentalTriggeringState_Managed_PolicyEnabled) {
   base::test::ScopedFeatureList features;
   features.InitAndEnableFeature(features::kGlicExperimentalTriggering);
@@ -2760,6 +3059,10 @@ class GlicEnablingExperimentalTriggeringCapabilitiesTest
     if (IsScreenshotEnabled()) {
       enabled.push_back(features::kGlicExperimentalTriggeringScreenshot);
     }
+#if BUILDFLAG(IS_ANDROID)
+    enabled.push_back(
+        features::kGlicExperimentalTriggeringBackgroundOptInNotification);
+#endif  // BUILDFLAG(IS_ANDROID)
     return enabled;
   }
 
@@ -2809,6 +3112,7 @@ TEST_P(GlicEnablingExperimentalTriggeringCapabilitiesTest,
 #if BUILDFLAG(IS_ANDROID)
     if (CanActuateInBackground()) {
       expected.insert(kGlicCapabilityBackgroundActuation);
+      expected.insert(kGlicCapabilityBackgroundOptIn);
       // The value is read by a deferred task posted at construction.
       ASSERT_TRUE(base::test::RunUntil([&]() {
         return enabling.GetExperimentalTriggeringCapabilities().contains(
@@ -3202,8 +3506,14 @@ TEST_F(GlicEnablingWebActuationToggleGeicTest,
 
   auto* glic_service = GlicKeyedService::Get(profile());
   EXPECT_FALSE(glic_service->provider_spec().IsActuationSupported());
+  EXPECT_FALSE(
+      glic_service->provider_spec().GetNetworkWarmupFeatureParams().enabled);
   EXPECT_FALSE(glic_service->actor_policy_checker().CanActOnWeb());
   EXPECT_FALSE(glic_service->actor_policy_checker().GlicApiCanActOnWeb());
+  EXPECT_EQ(glic_service->actor_policy_checker().CannotActOnWebReason(),
+            GlicActorPolicyChecker::CannotActReason::kProviderUnsupported);
+  EXPECT_EQ(glic_service->actor_policy_checker().GlicApiCannotActOnWebReason(),
+            GlicActorPolicyChecker::CannotActReason::kProviderUnsupported);
   EXPECT_FALSE(glic_service->enabling().ShouldShowWebActuationToggle());
 }
 
@@ -3235,6 +3545,32 @@ TEST_F(GlicEnablingWebActuationToggleGeicTest,
   EXPECT_TRUE(glic_service->actor_policy_checker().CanActOnWeb());
   EXPECT_TRUE(glic_service->actor_policy_checker().GlicApiCanActOnWeb());
   EXPECT_TRUE(glic_service->enabling().ShouldShowWebActuationToggle());
+}
+
+TEST_F(GlicEnablingWebActuationToggleGeicTest,
+       UnmanagedProfile_Geic_HiddenWhenFeatureDisabledEvenWithPref) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{features::kGlicSubscriptionBenefitsEligibility,
+        {{features::kGlicActorEligibleBenefits.name, "chrome_autobrowse"}}}},
+      {features::kGeicActuation});
+
+  auto* identity_test_env = identity_test_env_adaptor_->identity_test_env();
+  AccountInfo account_info = identity_test_env->MakePrimaryAccountAvailable(
+      "test@example.com", signin::ConsentLevel::kSignin);
+  AccountCapabilitiesTestMutator mutator(&account_info);
+  SetGlicCapability(mutator, true);
+  signin::UpdateAccountInfoForAccount(identity_test_env->identity_manager(),
+                                      account_info);
+
+  profile()->GetPrefs()->SetList(
+      subscription_eligibility::prefs::kSubscriptionBenefits,
+      base::ListValue().Append("chrome_autobrowse"));
+
+  auto* glic_service = GlicKeyedService::Get(profile());
+  glic_service->enabling().SetUserEnabledActuationOnWeb(true);
+  EXPECT_FALSE(glic_service->provider_spec().IsActuationSupported());
+  EXPECT_FALSE(glic_service->enabling().ShouldShowWebActuationToggle());
 }
 
 // Tests for the subscription benefits priority pref
@@ -3385,7 +3721,7 @@ class GlicEnablingWebActuationStickyToggleTest
     settings_toggle_feature_list_.InitWithFeaturesAndParameters(
         /*enabled_features=*/
         {{features::kGlicActor,
-          {{features::kGlicActorEligibleTiers.name, "1,2"}}},
+          {{features::kGlicActorEligibleTiers.name, "1,2,3"}}},
          {features::kGlicWebActuationSettingsToggle, {}}},
         /*disabled_features=*/{});
   }
@@ -4471,7 +4807,8 @@ TEST_F(GlicEnablingGeicPolicyTest,
 // profile, even with their features enabled.
 TEST_F(GlicEnablingGeicPolicyTest, ConsumerOnlyEntryPointsDisabledForGeic) {
   std::vector<base::test::FeatureRef> enabled_features = {
-      features::kAutoOpenGlicForPdf,
+      features::kGlicLiveMode,
+      features::kGlicShareImage,
       features::kGlicSelectionPrompt,
       features::kGlicCaptureRegion,
       features::kGlicExperimentalTriggering,
@@ -4483,12 +4820,15 @@ TEST_F(GlicEnablingGeicPolicyTest, ConsumerOnlyEntryPointsDisabledForGeic) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(enabled_features, /*disabled_features=*/{});
   ASSERT_TRUE(GlicEnabling::IsEnabledForProfile(profile()));
-  // Complete the GEiC FRE so only the provider keeps PDF auto-open off.
+  // Complete the GEiC FRE so only the provider keeps consumer-only entry points
+  // off.
   geic::CompleteFre(profile());
   ASSERT_TRUE(GlicEnabling::HasConsentedForProfile(profile()));
 
+  EXPECT_FALSE(GlicEnabling::EnablementForProfile(profile()).EligibleForLive());
+  EXPECT_FALSE(GlicEnabling::IsLiveAndFloatyEnabledForProfile(profile()));
+  EXPECT_FALSE(GlicEnabling::IsShareImageEnabledForProfile(profile()));
   EXPECT_FALSE(GlicEnabling::IsPdfSummarizeEnabled(profile()));
-  EXPECT_FALSE(GlicEnabling::IsAutoOpenForPdfEnabled(profile()));
   EXPECT_FALSE(GlicEnabling::IsInlineCueEnabledForProfile(profile()));
   EXPECT_FALSE(GlicEnabling::IsTextSelectionContextMenuEnabled(profile()));
   EXPECT_FALSE(GetGlicProviderSpec(profile()).SupportsFeature(
@@ -4864,6 +5204,101 @@ TEST_F(GlicEnablingGeicPolicyFeatureDisabledTest,
   EXPECT_TRUE(service->enabling().HasUserStatusFetcherForTesting());
 }
 
+// Latches the test profile to Gemini Enterprise, able to switch providers.
+class GlicEnablingGeicSwitchableTest
+    : public GlicEnablingProfileEligibilityTest {
+ public:
+  void SetUp() override {
+    create_services_subscription_ =
+        BrowserContextDependencyManager::GetInstance()
+            ->RegisterCreateServicesCallbackForTesting(
+                base::BindRepeating([](content::BrowserContext* context) {
+                  GlicProviderLatchFactory::SetProviderForTesting(
+                      context, GlicProvider::kGeminiEnterprise,
+                      {.guest_url = geic::GeicGuestUrl::FromPolicy(
+                                        "https://business.gemini.google/home/"
+                                        "cid/abc123")
+                                        .value(),
+                       .can_switch_between_gemini_providers = true});
+                }));
+    GlicEnablingProfileEligibilityTest::SetUp();
+  }
+
+ private:
+  base::CallbackListSubscription create_services_subscription_;
+};
+
+// A Gemini Enterprise profile that can switch to consumer Gemini creates the
+// user status fetcher, which `IsEnabledForProvider()` relies on.
+TEST_F(GlicEnablingGeicSwitchableTest, CreatesUserStatusFetcher) {
+  ASSERT_TRUE(base::FeatureList::IsEnabled(features::kGlicUserStatusCheck));
+  ASSERT_EQ(GlicProviderLatch::GetProviderForTesting(*profile()),
+            GlicProvider::kGeminiEnterprise);
+  ASSERT_TRUE(GetGlicProviderSpec(profile()).CanSwitchBetweenGeminiProviders());
+  GlicKeyedService* service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile(), /*create=*/true);
+  ASSERT_TRUE(service);
+  EXPECT_TRUE(service->enabling().HasUserStatusFetcherForTesting());
+}
+
+// A Gemini Enterprise profile that can switch notifies enablement listeners
+// when the primary account changes.
+TEST_F(GlicEnablingGeicSwitchableTest, NotifiesListenersOnAccountChanges) {
+  // Otherwise signed-out counts as enabled, the default on Android.
+  base::test::ScopedFeatureList features;
+  features.InitAndDisableFeature(features::kGlicShowForSignedOut);
+  GlicKeyedService* service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile(), /*create=*/true);
+  ASSERT_TRUE(service);
+  EXPECT_FALSE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+  int allowed_changed_count = 0;
+  base::CallbackListSubscription subscription =
+      service->enabling().RegisterAllowedChanged(base::BindLambdaForTesting(
+          [&allowed_changed_count] { ++allowed_changed_count; }));
+
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile());
+  AccountInfo account_info = signin::MakePrimaryAccountAvailable(
+      identity_manager, "test@example.com", signin::ConsentLevel::kSignin);
+  AccountCapabilitiesTestMutator mutator(&account_info);
+  SetGlicCapability(mutator, true);
+  signin::UpdateAccountInfoForAccount(identity_manager, account_info);
+
+  EXPECT_GT(allowed_changed_count, 0);
+  EXPECT_TRUE(
+      GlicEnabling::IsEnabledForProvider(profile(), GlicProvider::kGemini));
+}
+
+#if !BUILDFLAG(IS_CHROMEOS)
+// Clearing the Chrome primary account on a switchable Gemini Enterprise profile
+// clears client data storage for every provider, so that consumer Gemini's
+// data doesn't carry over to another account.
+TEST_F(GlicEnablingGeicSwitchableTest,
+       PrimaryAccountClearClearsClientDataStorage) {
+  GlicKeyedService* service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile(), /*create=*/true);
+  ASSERT_TRUE(service);
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile());
+  signin::MakePrimaryAccountAvailable(identity_manager, "test@example.com",
+                                      signin::ConsentLevel::kSignin);
+  service->client_data_storage().SetItem("key", "value");
+  service->client_data_storage().Flush();
+  {
+    ScopedDictPrefUpdate update(profile()->GetPrefs(),
+                                prefs::kGlicClientDataStorage);
+    update->Set(kGeminiGuestUrlKey, base::DictValue().Set("k", "v"));
+  }
+
+  signin::ClearPrimaryAccount(identity_manager);
+
+  EXPECT_TRUE(service->client_data_storage().GetAll().empty());
+  EXPECT_FALSE(
+      profile()->GetPrefs()->GetUserPrefValue(prefs::kGlicClientDataStorage));
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
+
 // Consumer Gemini observes the GeminiSettings policy and fires enablement
 // callbacks when it changes.
 TEST_F(GlicEnablingGeicPolicyFeatureDisabledTest,
@@ -4949,6 +5384,108 @@ TEST(GlicAndroidFormFactorTest, UnsupportedFormFactorsNotAllowed) {
   EXPECT_FALSE(GlicGlobalEnabling::IsAndroidFormFactorAllowed(
       ui::DEVICE_FORM_FACTOR_XR, /*is_foldable=*/false));
 }
+
+TEST(GlicAndroidSidePanelFormFactorTest, DesktopUsesSidePanel) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(features::kGlicAndroidTablet);
+
+  EXPECT_TRUE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+      ui::DEVICE_FORM_FACTOR_DESKTOP, /*is_foldable=*/false));
+}
+
+TEST(GlicAndroidSidePanelFormFactorTest, TabletUsesSidePanelWithTabletFlag) {
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(features::kGlicAndroidTablet);
+    EXPECT_FALSE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+        ui::DEVICE_FORM_FACTOR_TABLET, /*is_foldable=*/false));
+  }
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeature(features::kGlicAndroidTablet);
+    EXPECT_TRUE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+        ui::DEVICE_FORM_FACTOR_TABLET, /*is_foldable=*/false));
+  }
+}
+
+TEST(GlicAndroidSidePanelFormFactorTest, PhoneUsesBottomSheet) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(features::kGlicAndroidTablet);
+
+  EXPECT_FALSE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+      ui::DEVICE_FORM_FACTOR_PHONE, /*is_foldable=*/false));
+}
+
+// An unfolded foldable reports DEVICE_FORM_FACTOR_TABLET, but stays on the
+// bottom sheet in both postures.
+TEST(GlicAndroidSidePanelFormFactorTest, FoldableUsesBottomSheet) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(features::kGlicAndroidTablet);
+
+  EXPECT_FALSE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+      ui::DEVICE_FORM_FACTOR_TABLET, /*is_foldable=*/true));
+  EXPECT_FALSE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+      ui::DEVICE_FORM_FACTOR_PHONE, /*is_foldable=*/true));
+  EXPECT_FALSE(GlicGlobalEnabling::IsAndroidSidePanelFormFactor(
+      ui::DEVICE_FORM_FACTOR_FOLDABLE, /*is_foldable=*/false));
+}
+
+constexpr ui::DeviceFormFactor kGlicVoiceAllowedFormFactors[] = {
+    ui::DEVICE_FORM_FACTOR_PHONE, ui::DEVICE_FORM_FACTOR_FOLDABLE,
+    ui::DEVICE_FORM_FACTOR_TABLET};
+constexpr ui::DeviceFormFactor kGlicVoiceBlockedFormFactors[] = {
+    ui::DEVICE_FORM_FACTOR_DESKTOP, ui::DEVICE_FORM_FACTOR_TV,
+    ui::DEVICE_FORM_FACTOR_AUTOMOTIVE, ui::DEVICE_FORM_FACTOR_XR};
+
+// Phones and tablets, including foldables in either posture, are allowed.
+TEST(GlicVoiceFormFactorTest, EnabledOnPhoneOrTablet) {
+  base::test::ScopedFeatureList feature_list{features::kGlicVoice};
+  for (auto form_factor : kGlicVoiceAllowedFormFactors) {
+    SCOPED_TRACE(form_factor);
+    EXPECT_TRUE(
+        GlicGlobalEnabling::IsGlicVoiceEnabledForFormFactor(form_factor));
+  }
+}
+
+TEST(GlicVoiceFormFactorTest, DisabledWithoutFeature) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(features::kGlicVoice);
+  for (auto form_factor : kGlicVoiceAllowedFormFactors) {
+    SCOPED_TRACE(form_factor);
+    EXPECT_FALSE(
+        GlicGlobalEnabling::IsGlicVoiceEnabledForFormFactor(form_factor));
+  }
+}
+
+TEST(GlicVoiceFormFactorTest, DisabledOnOtherFormFactors) {
+  base::test::ScopedFeatureList feature_list{features::kGlicVoice};
+  for (auto form_factor : kGlicVoiceBlockedFormFactors) {
+    SCOPED_TRACE(form_factor);
+    EXPECT_FALSE(
+        GlicGlobalEnabling::IsGlicVoiceEnabledForFormFactor(form_factor));
+  }
+}
+
+// Other form factors never activate a GlicVoice study.
+TEST(GlicVoiceFormFactorTest, StudyActivatesOnlyOnPhoneOrTablet) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters({{features::kGlicVoice, {}}}, {});
+  base::FieldTrial* trial =
+      base::FeatureList::GetFieldTrial(features::kGlicVoice);
+  ASSERT_TRUE(trial);
+  ASSERT_FALSE(base::FieldTrialList::IsTrialActive(trial->trial_name()));
+
+  for (auto form_factor : kGlicVoiceBlockedFormFactors) {
+    SCOPED_TRACE(form_factor);
+    EXPECT_FALSE(
+        GlicGlobalEnabling::IsGlicVoiceEnabledForFormFactor(form_factor));
+    EXPECT_FALSE(base::FieldTrialList::IsTrialActive(trial->trial_name()));
+  }
+
+  EXPECT_TRUE(GlicGlobalEnabling::IsGlicVoiceEnabledForFormFactor(
+      ui::DEVICE_FORM_FACTOR_PHONE));
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(trial->trial_name()));
+}
 #endif  // BUILDFLAG(IS_ANDROID)
 
 TEST_F(GlicEnablingProfileEligibilityTest, StartupMetricsProviderSplit) {
@@ -5021,6 +5558,45 @@ TEST_F(GlicEnablingGeicFreTest, StartupMetricsProviderSplit) {
   histogram_tester.ExpectTotalCount("Glic.WebContentContextMenu.Enabled", 1);
   histogram_tester.ExpectTotalCount(
       "Glic.Enterprise.WebContentContextMenu.Enabled", 1);
+}
+
+TEST_F(GlicEnablingProfileReadyStateTestBase,
+       EligibleForShareImageFollowsFeatureFlag) {
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeature(features::kGlicShareImage);
+    EXPECT_TRUE(
+        GlicEnabling::EnablementForProfile(profile()).EligibleForShareImage());
+  }
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(features::kGlicShareImage);
+    EXPECT_FALSE(
+        GlicEnabling::EnablementForProfile(profile()).EligibleForShareImage());
+  }
+}
+
+TEST_F(GlicEnablingProfileEligibilityTest,
+       BypassRespectsProviderSpecForShareImage) {
+  GlicEnabling::ScopedBypassEnablementChecksForTesting bypass;
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeature(features::kGlicShareImage);
+    EXPECT_TRUE(GlicEnabling::IsShareImageEnabledForProfile(profile()));
+  }
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(features::kGlicShareImage);
+    EXPECT_FALSE(GlicEnabling::IsShareImageEnabledForProfile(profile()));
+  }
+}
+
+TEST_F(GlicEnablingGeicFreTest, BypassRespectsGeicProviderSpecForShareImage) {
+  GlicEnabling::ScopedBypassEnablementChecksForTesting bypass;
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(features::kGlicShareImage);
+
+  EXPECT_FALSE(GlicEnabling::IsShareImageEnabledForProfile(profile()));
 }
 
 }  // namespace

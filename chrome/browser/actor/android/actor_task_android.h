@@ -30,6 +30,9 @@ class ActorTaskAndroid : public base::SupportsUserData::Data {
 
   base::android::ScopedJavaLocalRef<jobject> GetJavaObject();
 
+  // Returns the ID of the Gemini conversation that started the task, if any.
+  // TODO(crbug.com/587917726): Expose the task's conversation to Java instead,
+  // so that callers decide how to handle tasks that Glic did not create.
   std::optional<std::string> GetGlicConversationId();
   std::string GetCurrentActionName();
   int32_t GetState();
@@ -38,6 +41,7 @@ class ActorTaskAndroid : public base::SupportsUserData::Data {
   void Pause();
   void Resume();
   std::vector<int32_t> GetTabs();
+  std::vector<int32_t> GetGlicPinnedTabs();
   std::vector<int32_t> GetLastActedTabs();
   int32_t GetLastActuatedTabId();
   bool IsActingOnTab(int32_t tab_id);

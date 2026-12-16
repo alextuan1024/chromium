@@ -29,6 +29,7 @@
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "ui/views/focus/focus_manager.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/views_delegate.h"
 #include "ui/views/views_features.h"
 #include "ui/views/widget/widget.h"
@@ -137,8 +138,9 @@ void WebView::SetWebContents(content::WebContents* replacement) {
   // Note that if the widget is not ready yet, we don't set the color provider
   // source to avoid clearing the existing one.
   if (replacement) {
-    if (GetWidget()) {
-      replacement->SetColorProviderSource(GetWidget());
+    if (ui::ColorProviderSource* color_provider_source =
+            GetColorProviderSourceForWebContents()) {
+      replacement->SetColorProviderSource(color_provider_source);
     }
     replacement->SetUserData(kIsWebViewContentsKey,
                              std::make_unique<base::SupportsUserData::Data>());
@@ -429,7 +431,10 @@ void WebView::AddedToWidget() {
     return;
   }
 
-  web_contents()->SetColorProviderSource(GetWidget());
+  if (ui::ColorProviderSource* color_provider_source =
+          GetColorProviderSourceForWebContents()) {
+    web_contents()->SetColorProviderSource(color_provider_source);
+  }
 
   // If added to a widget hierarchy and |holder_| already has a NativeView
   // attached, update the accessible parent here to support reparenting the
@@ -437,6 +442,10 @@ void WebView::AddedToWidget() {
   if (holder_->native_view()) {
     SetNativeViewHostAccessibleParent(parent());
   }
+}
+
+ui::ColorProviderSource* WebView::GetColorProviderSourceForWebContents() {
+  return GetWidget();
 }
 
 void WebView::RemovedFromWidget() {

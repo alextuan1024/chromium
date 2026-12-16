@@ -125,7 +125,15 @@ public class PdfPage extends BasicNativePage {
         }
 
         boolean localPdf = PdfUtils.isDownloadedPdf(url);
+        if (!PdfUtils.isPdfUrlMatch(mUrl, url)) {
+            mIsDownloadSafe = true;
+        }
         mUrl = url;
+        if (mIsIncognito && !sameUrl) {
+            // Re-bind stream lifetime to the new URL because PdfTabHelper cleans itself up on
+            // cross-PDF navigation.
+            PdfTabHelper.from(mTab).setPdfUrl(url);
+        }
         mPdfCoordinator.onUrlChanged(url);
 
         Runnable doUpdate =
@@ -355,6 +363,17 @@ public class PdfPage extends BasicNativePage {
      */
     public boolean findInPage() {
         return mPdfCoordinator.findInPage();
+    }
+
+    /**
+     * Advances or reverses the active find-in-page match, activating the PDF find-in-page UI first
+     * if it is not yet active.
+     *
+     * @param forward {@code true} to find the next match, {@code false} to find the previous match.
+     * @return Whether the PDF find-in-page action was handled.
+     */
+    public boolean findNext(boolean forward) {
+        return mPdfCoordinator.findNext(forward);
     }
 
     /**

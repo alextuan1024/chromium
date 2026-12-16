@@ -19,15 +19,13 @@
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
-#include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profile_shortcut_manager.h"
 #include "chrome/browser/profiles/profile_window.h"
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/profiles/profile_colors_util.h"
+#include "chrome/browser/ui/webui/settings/settings_utils.h"
 #include "chrome/browser/ui/webui/theme_source.h"
-#include "chrome/common/pref_names.h"
 #include "chrome/common/url_constants.h"
-#include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/url_data_source.h"
@@ -143,19 +141,7 @@ void ManageProfileHandler::HandleGetAvailableIcons(
 void ManageProfileHandler::HandleSetProfileIconToGaiaAvatar(
     const base::ListValue& args) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-
-  PrefService* pref_service = profile_->GetPrefs();
-  bool previously_using_gaia_icon =
-      pref_service->GetBoolean(prefs::kProfileUsingGAIAAvatar);
-
-  pref_service->SetBoolean(prefs::kProfileUsingDefaultAvatar, false);
-  pref_service->SetBoolean(prefs::kProfileUsingGAIAAvatar, true);
-  if (!previously_using_gaia_icon) {
-    // Only log if they changed to the GAIA photo.
-    // Selection of GAIA photo as avatar is logged as part of the function
-    // below.
-    ProfileMetrics::LogProfileAvatarSelection(SIZE_MAX);
-  }
+  profiles::SetGaiaPictureAsAvatar(profile_->GetPrefs());
 }
 
 void ManageProfileHandler::HandleSetProfileIconToDefaultAvatar(
@@ -188,19 +174,10 @@ void ManageProfileHandler::HandleRequestProfileShortcutStatus(
   CHECK_EQ(1U, args.size());
   const std::string& callback_id = args[0].GetString();
 
-  // Don't show the add/remove desktop shortcut button in the single user case.
-  ProfileAttributesStorage& storage =
-      g_browser_process->profile_manager()->GetProfileAttributesStorage();
-  if (storage.GetNumberOfProfiles() <= 1u) {
-    ResolveJavascriptCallback(base::Value(callback_id),
-                              base::Value(kProfileShortcutSettingHidden));
-    return;
-  }
-
   ProfileShortcutManager* shortcut_manager =
       g_browser_process->profile_manager()->profile_shortcut_manager();
   CHECK(shortcut_manager, base::NotFatalUntil::M162);
-  if (!shortcut_manager->CanCreateProfileShortcut(profile_->GetPath())) {
+  if (!settings_utils::IsProfileShortcutSettingVisible(profile_)) {
     ResolveJavascriptCallback(base::Value(callback_id),
                               base::Value(kProfileShortcutSettingHidden));
     return;

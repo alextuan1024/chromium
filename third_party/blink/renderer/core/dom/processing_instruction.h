@@ -82,19 +82,20 @@ class CORE_EXPORT ProcessingInstruction final : public CharacterData,
   void setAttribute(const AtomicString& name,
                     const AtomicString& value,
                     ExceptionState& exception_state) {
-    if (ValidateAttributeName(name, exception_state)) {
+    if (ValidateAttributeName(name, exception_state) &&
+        ValidateAttributeValue(value, exception_state)) {
       SetAttribute(name, value);
     }
   }
   void removeAttribute(const AtomicString& name);
-  void toggleAttribute(const AtomicString& name,
+  bool toggleAttribute(const AtomicString& name,
                        ExceptionState& exception_state) {
-    ToggleAttribute(name, std::nullopt, exception_state);
+    return ToggleAttribute(name, std::nullopt, exception_state);
   }
-  void toggleAttribute(const AtomicString& name,
+  bool toggleAttribute(const AtomicString& name,
                        bool force,
                        ExceptionState& exception_state) {
-    ToggleAttribute(name, force, exception_state);
+    return ToggleAttribute(name, force, exception_state);
   }
   bool hasAttributes();
   Vector<AtomicString> getAttributeNames();
@@ -102,23 +103,26 @@ class CORE_EXPORT ProcessingInstruction final : public CharacterData,
   const AtomicString& GetAttributeValue(
       const AtomicString& name,
       const AtomicString& default_value = g_null_atom);
+  const AtomicString& PatchMarkerName();
 
  private:
   String nodeName() const override;
   CharacterData* CloneWithData(Document&, const String&) const override;
 
   bool ValidateAttributeName(const AtomicString&, ExceptionState&) const;
+  bool ValidateAttributeValue(const AtomicString&, ExceptionState&) const;
   void SetAttribute(const AtomicString&, const AtomicString&);
-  void ToggleAttribute(const AtomicString&,
+  bool ToggleAttribute(const AtomicString&,
                        std::optional<bool> force,
                        ExceptionState&);
 
   InsertionNotificationRequest InsertedInto(ContainerNode&) override;
   void DidNotifySubtreeInsertionsToDocument() override;
   void RemovedFrom(ContainerNode&) override;
-  void DetachLayoutTree(bool performing_reattach) final {}
+  void DetachLayoutTree(DetachReason reason) final {}
 
   void ProcessAttributesIfNeeded();
+  void MaybeRegisterPatchMarker();
   bool CheckStyleSheet(String& href, String& charset);
   void ProcessStylesheet(const String& href, const String& charset);
   void UpdateDataFromAttributes();

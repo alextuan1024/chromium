@@ -225,8 +225,10 @@ class SyncServiceImpl : public SyncService,
 
   // SyncUserSettingsImpl::Delegate implementation.
   bool IsCustomPassphraseAllowed() const override;
+  bool IsTrustedVaultPassphraseAllowed() const override;
   void IsTrustedVaultEnrollmentPossible(
-      base::OnceCallback<void(bool)> callback) const override;
+      base::OnceCallback<void(bool)> callback) override;
+  void EnrollInTrustedVault(base::OnceCallback<void(bool)> callback) override;
   SyncPrefs::SyncAccountState GetSyncAccountStateForPrefs() const override;
   CoreAccountInfo GetSyncAccountInfoForPrefs() const override;
   void OnSyncClientDisabledByPolicyChanged() override;
@@ -336,6 +338,25 @@ class SyncServiceImpl : public SyncService,
   };
   // LINT.ThenChange(/tools/metrics/histograms/metadata/sync/enums.xml:SyncResetEngineReason)
 
+  // Reasons why local Sync prerequisites for Trusted Vault enrollment were not
+  // satisfied prior to delegating to `SyncServiceCrypto`.
+  enum class TrustedVaultEnrollmentIneligibilityReason {
+    kLocalSyncEnabled,
+    kNotSignedIn,
+    kTransportPaused,
+    kTransportDisabled,
+    kTransportInitializing,
+    kAlreadyTrustedVaultPassphrase,
+    kNonKeystorePassphrase,
+    kAccountCapabilityFalse,
+    kAccountCapabilityUnknown,
+  };
+
+  static SyncTrustedVaultCanEnrollOutcome ToCanEnrollOutcome(
+      TrustedVaultEnrollmentIneligibilityReason reason);
+  static SyncTrustedVaultEnrollOutcome ToEnrollOutcome(
+      TrustedVaultEnrollmentIneligibilityReason reason);
+
   static ShutdownReason ShutdownReasonForResetEngineReason(
       ResetEngineReason reset_reason);
 
@@ -356,7 +377,12 @@ class SyncServiceImpl : public SyncService,
 
   bool UseTransportOnlyMode() const;
 
-  void UpdateDataTypesForInvalidations();
+  // Computes the set of interested data types and passes it to
+  // `SyncInvalidationsService`. These data types are published in `DeviceInfo`
+  // and used both for sync invalidations and by some features (such as
+  // `CrossDeviceTabsServiceImpl` checking `SESSIONS`) as a signal for enabled
+  // data types on remote devices.
+  void UpdateInterestedDataTypes();
 
   // Shuts down and destroys the engine. `reset_reason` specifies the reason for
   // the shutdown, and dictates if sync metadata should be kept or not.
@@ -398,8 +424,7 @@ class SyncServiceImpl : public SyncService,
 
   // Records histograms about the history opt-in state.
   void RecordHistoryOptInStateOnSigninHistograms(
-      signin_metrics::AccessPoint access_point,
-      signin::ConsentLevel consent_level);
+      signin_metrics::AccessPoint access_point);
 
   // Called when a SetupInProgressHandle issued by this instance is destroyed.
   void OnSetupInProgressHandleDestroyed();
@@ -432,9 +457,13 @@ class SyncServiceImpl : public SyncService,
       base::OnceCallback<void(std::map<DataType, LocalDataDescription>)>
           callback);
 
-  // Returns whether local Sync transport, passphrase, and account capability
-  // prerequisites for Trusted Vault enrollment are met.
-  bool SatisfiesLocalTrustedVaultEnrollmentPrerequisites() const;
+  // Returns the reason why local Sync passphrase or account capability
+  // prerequisites for Trusted Vault enrollment are not met, or `std::nullopt`
+  // if all local prerequisites are satisfied. When `require_active_transport`
+  // is true, also requires `GetTransportState() == TransportState::ACTIVE`.
+  std::optional<TrustedVaultEnrollmentIneligibilityReason>
+  GetLocalTrustedVaultEnrollmentIneligibilityReason(
+      bool require_active_transport) const;
 
   // This profile's SyncClient.
   const std::unique_ptr<SyncClient> sync_client_;

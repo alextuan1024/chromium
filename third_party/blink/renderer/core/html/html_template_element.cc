@@ -50,6 +50,8 @@
 #include "third_party/blink/renderer/core/html/html_collection.h"
 #include "third_party/blink/renderer/core/html/parser/patch.h"
 #include "third_party/blink/renderer/core/html_names.h"
+#include "third_party/blink/renderer/core/mathml_names.h"
+#include "third_party/blink/renderer/core/svg_names.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
@@ -63,7 +65,8 @@
 namespace blink {
 
 HTMLTemplateElement::HTMLTemplateElement(Document& document)
-    : HTMLElement(html_names::kTemplateTag, document) {
+    : HTMLElement(html_names::kTemplateTag, document),
+      template_content_namespace_(html_names::xhtmlNamespaceURI) {
   UseCounter::Count(document, WebFeature::kHTMLTemplateElement);
 }
 
@@ -84,6 +87,7 @@ DocumentFragment* HTMLTemplateElement::content() const {
 void HTMLTemplateElement::CloneNonAttributePropertiesFrom(
     const Element& source,
     NodeCloningData& data) {
+  HTMLElement::CloneNonAttributePropertiesFrom(source, data);
   if (!data.Has(CloneOption::kIncludeDescendants) || !GetExecutionContext()) {
     return;
   }
@@ -128,6 +132,12 @@ void HTMLTemplateElement::FinishParsingChildren() {
 
 void HTMLTemplateElement::SetPatch(Patch* patch) {
   patch_ = patch;
+}
+
+void HTMLTemplateElement::SetTemplateContentNamespace(const AtomicString& ns) {
+  DCHECK(ns == html_names::xhtmlNamespaceURI ||
+         ns == svg_names::kNamespaceURI || ns == mathml_names::kNamespaceURI);
+  template_content_namespace_ = ns;
 }
 
 void HTMLTemplateElement::RemovedFrom(ContainerNode& insertion_point) {

@@ -11,8 +11,8 @@ BCP-47-T IDs in `//third_party/rust/icu4x_data/src/data/`, avoiding shipping
 `icu_experimental::transliterate::RuleCollectionProvider` or Unicode
 property-name parsing tables in Chromium binaries.
 
-While the legacy `!BUILDFLAG(BUILD_RUST_TRANSLIT)` ICU4C fallback remains in
-`//base/i18n/transliterator.cc`, keep these rules synchronized with
+While the legacy ICU4C fallback remains in `//base/i18n/transliterator.cc`
+(controlled by `kUseIcu4xTransliterator`), keep these rules synchronized with
 `CustomRulesForBcp47Id`:
 
 - `de_normalize_for_address.txt` (`und-t-und-x0-afillde`):
@@ -22,3 +22,5 @@ While the legacy `!BUILDFLAG(BUILD_RUST_TRANSLIT)` ICU4C fallback remains in
   `//components/url_formatter/spoof_checks/skeleton_generator.cc`.
 - `diacritic_stripper.txt` (`und-t-und-x0-diacstr`): `DiacriticStripper` in
   `//chrome/browser/ash/input_method/diacritics_insensitive_string_comparator.cc`.
+- `width_folding.txt` (`und-t-und-x0-wfold`): `base::i18n::FoldToOrdinaryWidth()`
+  in `//base/i18n/unicode_string_util.cc`.

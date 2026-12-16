@@ -144,7 +144,7 @@ class PopoverElementForAppearanceBase : public HTMLDivElement {
 
   void ShowPopoverInternal(Element* invoker,
                            ExceptionState* exception_state) override {
-    HTMLElement::ShowPopoverInternal(invoker, exception_state);
+    HTMLDivElement::ShowPopoverInternal(invoker, exception_state);
     if (exception_state && exception_state->HadException()) {
       return;
     }
@@ -1614,8 +1614,12 @@ void ListBoxSelectType::DidBlur() {
 }
 
 void ListBoxSelectType::DidSetSuggestedOption(HTMLOptionElement* option) {
-  if (!select_->GetLayoutObject())
+  // TODO(crbug.com/574306198): Remove this override when the
+  // SelectAutofillPreviewAlwaysHide kill switch is removed.
+  if (!RuntimeEnabledFeatures::SelectAutofillPreviewAlwaysHideEnabled() &&
+      !select_->GetLayoutObject()) {
     return;
+  }
   SelectType::DidSetSuggestedOption(option);
 }
 
@@ -1852,6 +1856,7 @@ void ListBoxSelectType::UpdateListBoxSelection(bool deselect_other_options,
   if (scroll)
     ScrollToSelection();
   select_->NotifyFormStateChanged();
+  select_->UpdateSelectedcontentsAfterSelectionChange();
 }
 
 void ListBoxSelectType::SaveListboxActiveSelection() {

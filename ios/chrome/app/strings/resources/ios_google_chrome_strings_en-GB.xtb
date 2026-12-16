@@ -138,9 +138,11 @@ New bookmarks can't be saved in your account until you delete some. If you sign 
 <translation id="384394811301901750">Google Chrome can't use your camera at the moment.</translation>
 <translation id="3863841106411295595">Adds the inputted URLs to your reading list in Chrome.</translation>
 <translation id="3878515067127964393">Avoid copying. Set Chrome as your default iOS browser.</translation>
+<translation id="3894841891831283994">Try Gemini in Chrome</translation>
 <translation id="3901001113120561395">Get the most out of Chrome.</translation>
 <translation id="3913386780052199712">Signed in to Chrome</translation>
 <translation id="3913747277937572860">Make Chrome your default and open web content automatically.</translation>
+<translation id="3921132130819999051">Let Chrome browse for you</translation>
 <translation id="3984746313391923992">Your organisation requires you to stay signed out of Chrome.</translation>
 <translation id="3988789688219830639">Google Chrome does not have access to your photos or videos. Enable access in iOS Settings &gt; Privacy &gt; Photos.</translation>
 <translation id="4064699917955374540">To use and save Chrome data in your Google Account, verify that it's you.</translation>
@@ -372,7 +374,6 @@ Your data was encrypted with your passphrase on <ph name="TIME" />. Enter it to 
 <translation id="8610372330814566250">Use your Safari passwords, history, bookmarks and credit cards in Chrome</translation>
 <translation id="8630122478628016441">Turn on 'Lock Incognito tabs when you close Chrome'.</translation>
 <translation id="8673726683583791503">Shop with Google Lens</translation>
-<translation id="869525545193934083">Full-screen video of how to set Chrome as default: Open Chrome settings in iOS, tap on 'Default Browser App' and select Chrome.</translation>
 <translation id="8765470054473112089">When you type in the address bar or search box, Chrome sends what you type to your default search engine to get better suggestions. This is off in Incognito.</translation>
 <translation id="8772179140489533211">Shows prompts to sign in to Chrome.</translation>
 <translation id="8788269841521769222">You won't need to remember this password. It will be saved to Google Password Manager for <ph name="EMAIL" /></translation>

@@ -72,11 +72,11 @@ class VIEWS_EXPORT DialogClientView : public ClientView,
   gfx::Size GetMaximumSize() const override;
   void VisibilityChanged(View* starting_from, bool is_visible) override;
 
-#if BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
   // ClientView implementation:
   void UpdateWindowRoundedCorners(
       const gfx::RoundedCornersF& window_radii) override;
-#endif  // BUILDFLAG(IS_CHROMEOS)
+#endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
 
   // Input protection is triggered upon prompt creation and updated on
   // visibility changes. Other situations such as top window changes in certain
@@ -93,7 +93,6 @@ class VIEWS_EXPORT DialogClientView : public ClientView,
   bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
   void ViewHierarchyChanged(
       const ViewHierarchyChangedDetails& details) override;
-  void OnThemeChanged() override;
 
   // Update the `view_shown_time_stamp_` of input protector. A short time
   // from this point onward, input event will be ignored.

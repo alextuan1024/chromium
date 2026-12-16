@@ -32,6 +32,8 @@
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-shared.h"
 #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_scroll_restoration.h"
+#include "third_party/blink/renderer/core/ad_tracker/monkey_patchable_api.h"
+#include "third_party/blink/renderer/core/ad_tracker/script_initiation_monitor.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/frame/history_util.h"
@@ -343,17 +345,30 @@ void History::StateObjectAdded(scoped_refptr<SerializedScriptValue> data,
   auto* params = MakeGarbageCollected<NavigateEventDispatchParams>(
       full_url, NavigateEventType::kHistoryApi, type);
   params->state_object = data.get();
+  params->has_transient_user_activation =
+      LocalFrame::HasTransientUserActivation(window->GetFrame());
   if (window->navigation()->DispatchNavigateEvent(params) !=
       NavigationApi::DispatchResult::kContinue) {
     return;
   }
 
+  LocalFrame* frame = window->GetFrame();
+  if (!frame) {
+    return;
+  }
+
   // Adding a history entry might require a screenshot.
   constexpr bool should_skip_screenshot = false;
+  ScriptInitiationMonitor::ScopedNativeApiExecutionMonitor native_api_scope(
+      frame->GetScriptInitiationMonitor(),
+      type == WebFrameLoadType::kStandard
+          ? MonkeyPatchableApi::kHistoryPushState
+          : MonkeyPatchableApi::kHistoryReplaceState);
   window->document()->Loader()->RunURLAndHistoryUpdateSteps(
       full_url, nullptr, mojom::blink::SameDocumentNavigationType::kHistoryApi,
       std::move(data), type, FirePopstate::kNo, should_skip_screenshot,
-      params->involvement, params->interaction_id);
+      params->involvement, params->has_transient_user_activation,
+      params->interaction_id);
 }
 
 }  // namespace blink

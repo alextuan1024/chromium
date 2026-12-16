@@ -6,12 +6,17 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "base/auto_reset.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/functional/callback_helpers.h"
+#include "base/no_destructor.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -24,9 +29,10 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
+#include "base/types/optional_ref.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
+#include "chrome/browser/actor/actor_metrics.h"
 #include "chrome/browser/actor/actor_proto_conversion.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/autofill_selection_dialog_event_handler.h"
@@ -34,17 +40,22 @@
 #include "chrome/browser/actor/javascript_dialog_interceptor.h"
 #include "chrome/browser/actor/site_policy.h"
 #include "chrome/browser/actor/tools/click_tool_request.h"
+#include "chrome/browser/actor/tools/dry_run_tool_request_adapter.h"
 #include "chrome/browser/actor/tools/execute_js_tool_request.h"
 #include "chrome/browser/actor/tools/fake_tool_request.h"
 #include "chrome/browser/actor/tools/history_tool_request.h"
+#include "chrome/browser/actor/tools/one_time_token/attempt_otp_filling_tool_request.h"
 #include "chrome/browser/actor/tools/script_tool_request.h"
 #include "chrome/browser/actor/tools/select_tool_request.h"
 #include "chrome/browser/actor/tools/tool_controller.h"
 #include "chrome/browser/actor/tools/tool_request.h"
 #include "chrome/browser/actor/tools/tool_result.h"
+#include "chrome/browser/actor/tools/tools_test_util.h"
+#include "chrome/browser/actor/tools/type_tool_request.h"
 #include "chrome/browser/actor/tools/wait_tool.h"
 #include "chrome/browser/actor/ui/event_dispatcher.h"
 #include "chrome/browser/actor/ui/test_support/mock_event_dispatcher.h"
+#include "chrome/browser/critical_actions/critical_action_factory.h"
 #include "chrome/browser/optimization_guide/mock_optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
 #include "chrome/browser/preloading/preloading_prefs.h"
@@ -57,23 +68,38 @@
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/actor_switches.h"
 #include "components/actor/core/shared_types.h"
+#include "components/actor/core/task_source_info.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/autofill/core/browser/integrators/actor/actor_form_filling_types.h"
+#include "components/critical_actions/core/browser/critical_action_service.h"
+#include "components/critical_actions/core/browser/critical_action_types.h"
+#include "components/critical_actions/core/browser/features.h"
+#include "components/enterprise/connectors/core/features.h"
+#include "components/history/core/browser/history_types.h"
 #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
 #include "components/optimization_guide/core/filters/optimization_hints_component_update_listener.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/proto/features/actions_data.pb.h"
+#include "components/optimization_guide/proto/features/common_quality_data.pb.h"
 #include "components/optimization_guide/proto/hints.pb.h"
+#include "components/origin_gating/core/client_tool.h"
+#include "components/origin_gating/core/task_policy_config.h"
 #include "components/page_content_annotations/content/mojom/page_stability.mojom.h"
 #include "components/tabs/public/mock_tab_interface.h"
 #include "content/public/browser/javascript_dialog_manager.h"
+#include "content/public/common/content_features.h"
+#include "content/public/common/content_switches.h"
 #include "content/public/test/mock_navigation_handle.h"
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
 #include "mojo/public/cpp/bindings/associated_receiver_set.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
+#include "mojo/public/cpp/test_support/test_utils.h"
+#include "net/base/net_errors.h"
+#include "net/base/schemeful_site.h"
 #include "net/http/http_response_headers.h"
 #include "pdf/buildflags.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -83,6 +109,7 @@
 #include "third_party/blink/public/mojom/content_extraction/script_tools.mojom.h"
 #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace actor {
 
@@ -177,6 +204,12 @@ class FakePageStabilityMonitor
     on_next_wait_held_ = std::move(on_held);
   }
 
+  // Reports the page as stable for a wait held by HoldNextWait().
+  void ReleaseHeldWait() {
+    CHECK(held_callback_);
+    std::move(held_callback_).Run();
+  }
+
   const std::vector<base::TimeDelta>& observation_delays() const {
     return observation_delays_;
   }
@@ -224,11 +257,25 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
 
   void InitializeTool(actor::mojom::ToolInvocationPtr request,
                       InitializeToolCallback callback) override {
+    ++initialize_tool_calls_;
+    if (hold_initialize_tool_) {
+      hold_initialize_tool_ = false;
+      held_initialize_callback_ = std::move(callback);
+      if (on_initialize_tool_held_) {
+        std::move(on_initialize_tool_held_).Run();
+      }
+      return;
+    }
+    if (next_initialize_tool_result_) {
+      std::move(callback).Run(std::move(next_initialize_tool_result_));
+      return;
+    }
     std::move(callback).Run(
         mojom::InitializeToolResult::NewSuccessPoint(gfx::Point(100, 100)));
   }
   void ExecuteTool(const actor::TaskId& task_id,
                    ExecuteToolCallback callback) override {
+    ++executed_tool_count_;
     RunNextToolHook();
     std::move(callback).Run(TakeToolResult());
   }
@@ -240,6 +287,7 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
 
   void InvokeTool(actor::mojom::ToolInvocationPtr request,
                   InvokeToolCallback callback) override {
+    ++executed_tool_count_;
     if (on_invoke_tool_) {
       on_invoke_tool_.Run(std::move(request), std::move(callback));
       return;
@@ -262,7 +310,7 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
                                             std::move(monitor));
     }
   }
-  void CancelTool(const TaskId& task_id) override {}
+  void CancelTool(const TaskId& task_id) override { ++cancel_tool_calls_; }
   void GetCrossDocumentScriptToolResult(
       const blink::ToolInvocationToken& execution_id,
       GetCrossDocumentScriptToolResultCallback callback) override {
@@ -276,6 +324,18 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
                        const std::string& pdf_lang,
                        const GURL& page_url) override {}
 #endif
+
+  void HoldNextInitializeTool(base::OnceClosure on_held) {
+    hold_initialize_tool_ = true;
+    on_initialize_tool_held_ = std::move(on_held);
+  }
+
+  void SetNextInitializeToolResult(mojom::InitializeToolResultPtr result) {
+    next_initialize_tool_result_ = std::move(result);
+  }
+
+  int initialize_tool_calls() const { return initialize_tool_calls_; }
+  int cancel_tool_calls() const { return cancel_tool_calls_; }
 
   // Makes the next tool executed in the renderer fail with `code`.
   void FailNextTool(mojom::ActionResultCode code) {
@@ -295,6 +355,8 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
   int page_stability_monitor_count() const {
     return page_stability_monitor_count_;
   }
+
+  int executed_tool_count() const { return executed_tool_count_; }
 
   const std::vector<bool>& monitor_paint_stability_flags() const {
     return monitor_paint_stability_flags_;
@@ -334,12 +396,21 @@ class FakeChromeRenderFrame : public chrome::mojom::ChromeRenderFrame {
     return MakeOkResult();
   }
 
+  // Declare `held_initialize_callback_` before `receivers_` so the mojo
+  // receiver set closes before the un-invoked callback is destroyed.
+  InitializeToolCallback held_initialize_callback_;
+  bool hold_initialize_tool_ = false;
+  base::OnceClosure on_initialize_tool_held_;
+  mojom::InitializeToolResultPtr next_initialize_tool_result_;
+  int initialize_tool_calls_ = 0;
+  int cancel_tool_calls_ = 0;
   mojo::AssociatedReceiverSet<chrome::mojom::ChromeRenderFrame> receivers_;
   base::RepeatingCallback<void(actor::mojom::ToolInvocationPtr,
                                InvokeToolCallback)>
       on_invoke_tool_;
   mojom::ActionResultPtr next_tool_result_;
   base::OnceClosure next_tool_hook_;
+  int executed_tool_count_ = 0;
   int page_stability_monitor_count_ = 0;
   std::vector<bool> monitor_paint_stability_flags_;
   bool bind_page_stability_monitors_ = false;
@@ -359,6 +430,13 @@ class ExecutionEngineTest : public ChromeRenderViewHostTestHarness {
 
   void SetUp() override {
     ChromeRenderViewHostTestHarness::SetUp();
+    // TODO(crbug.com/596326650): Android unexpectedly does navigation
+    // preconnect in tests which crashes because unit tests, by default, don't
+    // include an IO thread and run the network service on the main thread. A
+    // preconnect to localhost passes DNS resolution and so tries to open a
+    // socket on the main thread which DCHECKs.
+    prefetch::SetPreloadPagesState(profile()->GetPrefs(),
+                                   prefetch::PreloadPagesState::kNoPreloading);
     AssociateTabInterface();
 
     std::unique_ptr<ui::UiEventDispatcher> ui_event_dispatcher =
@@ -370,7 +448,7 @@ class ExecutionEngineTest : public ChromeRenderViewHostTestHarness {
     options.delegate = mock_actor_task_delegate_.GetWeakPtr();
     task_ = ActorTask::CreateForTesting(
         *ActorKeyedService::Get(profile()), TaskId(1),
-        std::move(ui_event_dispatcher), TestTaskSourceInfo(),
+        std::move(ui_event_dispatcher), GetTaskSourceInfo(),
         &no_enterprise_checker_, options);
 
     ON_CALL(*mock_ui_event_dispatcher_, OnPreTool)
@@ -428,6 +506,10 @@ class ExecutionEngineTest : public ChromeRenderViewHostTestHarness {
   }
 
  protected:
+  virtual const TaskSourceInfo& GetTaskSourceInfo() const {
+    return TestTaskSourceInfo();
+  }
+
   // Note: action must be generated from a callback because this method
   // navigates the render frame and the generated action must include a
   // document identifier token which is only available after the navigation.
@@ -447,6 +529,33 @@ class ExecutionEngineTest : public ChromeRenderViewHostTestHarness {
       }
     }
     return true;
+  }
+
+  std::unique_ptr<ActorTask> CreateTaskWithPolicyChecker(
+      TaskId task_id,
+      const EnterprisePolicyChecker* checker) {
+    std::unique_ptr<ui::UiEventDispatcher> ui_event_dispatcher =
+        ui::NewMockUiEventDispatcher();
+    auto* dispatcher =
+        static_cast<ui::MockUiEventDispatcher*>(ui_event_dispatcher.get());
+    ON_CALL(*dispatcher, OnPreTool)
+        .WillByDefault(
+            UiEventDispatcherCallback<ToolRequest>(base::BindRepeating(
+                MakeOkResult, /*requires_page_stabilization=*/true)));
+    ON_CALL(*dispatcher, OnPostTool)
+        .WillByDefault(
+            UiEventDispatcherCallback<ToolRequest>(base::BindRepeating(
+                MakeOkResult, /*requires_page_stabilization=*/true)));
+    ON_CALL(*dispatcher, OnActorTaskAsyncChange)
+        .WillByDefault(UiEventDispatcherCallback<
+                       ui::UiEventDispatcher::ActorTaskAsyncChange>(
+            base::BindRepeating(MakeOkResult,
+                                /*requires_page_stabilization=*/true)));
+    ActorTaskOptions options;
+    options.delegate = mock_actor_task_delegate_.GetWeakPtr();
+    return ActorTask::CreateForTesting(*ActorKeyedService::Get(profile()),
+                                       task_id, std::move(ui_event_dispatcher),
+                                       TestTaskSourceInfo(), checker, options);
   }
 
   tabs::MockTabInterface* GetTab() {
@@ -483,13 +592,7 @@ class ExecutionEngineTest : public ChromeRenderViewHostTestHarness {
       EnterprisePolicyChecker::UrlBlockReason::kNotBlocked};
 };
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActSucceedsOnSupportedUrl DISABLED_ActSucceedsOnSupportedUrl
-#else
-#define MAYBE_ActSucceedsOnSupportedUrl ActSucceedsOnSupportedUrl
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ActSucceedsOnSupportedUrl) {
+TEST_F(ExecutionEngineTest, ActSucceedsOnSupportedUrl) {
   EXPECT_CALL(*mock_ui_event_dispatcher_,
               OnPreTool(Property(&ToolRequest::JournalEvent, Eq("Click")), _))
       .Times(1);
@@ -524,13 +627,7 @@ TEST_F(ExecutionEngineTest, ActFailsOnUnsupportedUrl) {
                    MakeClickCallback(kFakeContentNodeId)));
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_UiOnPreToolFails DISABLED_UiOnPreToolFails
-#else
-#define MAYBE_UiOnPreToolFails UiOnPreToolFails
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_UiOnPreToolFails) {
+TEST_F(ExecutionEngineTest, UiOnPreToolFails) {
   EXPECT_CALL(*mock_ui_event_dispatcher_, OnPreTool)
       .WillOnce(UiEventDispatcherCallback<ToolRequest>(
           base::BindRepeating(MakeNotImplementedResult)));
@@ -541,13 +638,7 @@ TEST_F(ExecutionEngineTest, MAYBE_UiOnPreToolFails) {
                                  mojom::ActionResultCode::kNotImplemented, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_UiOnPostToolFails DISABLED_UiOnPostToolFails
-#else
-#define MAYBE_UiOnPostToolFails UiOnPostToolFails
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_UiOnPostToolFails) {
+TEST_F(ExecutionEngineTest, UiOnPostToolFails) {
   EXPECT_CALL(*mock_ui_event_dispatcher_, OnPreTool).Times(1);
   EXPECT_CALL(*mock_ui_event_dispatcher_, OnPostTool)
       .WillOnce(UiEventDispatcherCallback<ToolRequest>(
@@ -558,13 +649,7 @@ TEST_F(ExecutionEngineTest, MAYBE_UiOnPostToolFails) {
                                  mojom::ActionResultCode::kNotImplemented, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActFailsWhenAddTabFails DISABLED_ActFailsWhenAddTabFails
-#else
-#define MAYBE_ActFailsWhenAddTabFails ActFailsWhenAddTabFails
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ActFailsWhenAddTabFails) {
+TEST_F(ExecutionEngineTest, ActFailsWhenAddTabFails) {
   EXPECT_CALL(*mock_ui_event_dispatcher_,
               OnActorTaskAsyncChange(VariantWith<AddTab>(_), _))
       .WillOnce(UiEventDispatcherCallback<
@@ -578,13 +663,7 @@ TEST_F(ExecutionEngineTest, MAYBE_ActFailsWhenAddTabFails) {
   histograms_.ExpectTotalCount(kActionResultHistogram, 0);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActFailsWhenTabDestroyed DISABLED_ActFailsWhenTabDestroyed
-#else
-#define MAYBE_ActFailsWhenTabDestroyed ActFailsWhenTabDestroyed
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ActFailsWhenTabDestroyed) {
+TEST_F(ExecutionEngineTest, ActFailsWhenTabDestroyed) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -605,20 +684,8 @@ TEST_F(ExecutionEngineTest, MAYBE_ActFailsWhenTabDestroyed) {
                                  mojom::ActionResultCode::kTabWentAway, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActFailsWithRendererCrashedWhenToolActsOnWebContents \
-  DISABLED_ActFailsWithRendererCrashedWhenToolActsOnWebContents
-#define MAYBE_ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents \
-  DISABLED_ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents
-#else
-#define MAYBE_ActFailsWithRendererCrashedWhenToolActsOnWebContents \
-  ActFailsWithRendererCrashedWhenToolActsOnWebContents
-#define MAYBE_ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents \
-  ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents
-#endif
 TEST_F(ExecutionEngineTest,
-       MAYBE_ActFailsWithRendererCrashedWhenToolActsOnWebContents) {
+       ActFailsWithRendererCrashedWhenToolActsOnWebContents) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   process()->SimulateCrash();
@@ -632,7 +699,7 @@ TEST_F(ExecutionEngineTest,
 }
 
 TEST_F(ExecutionEngineTest,
-       MAYBE_ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents) {
+       ActDoesNotFailWithRendererCrashedWhenToolDoesNotActOnWebContents) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   process()->SimulateCrash();
@@ -650,15 +717,7 @@ TEST_F(ExecutionEngineTest,
   }
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_CrossOriginNavigationBeforeAction \
-  DISABLED_CrossOriginNavigationBeforeAction
-#else
-#define MAYBE_CrossOriginNavigationBeforeAction \
-  CrossOriginNavigationBeforeAction
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_CrossOriginNavigationBeforeAction) {
+TEST_F(ExecutionEngineTest, CrossOriginNavigationBeforeAction) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -688,13 +747,7 @@ TEST_F(ExecutionEngineTest, MAYBE_CrossOriginNavigationBeforeAction) {
       1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_CancelOngoingAction DISABLED_CancelOngoingAction
-#else
-#define MAYBE_CancelOngoingAction CancelOngoingAction
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_CancelOngoingAction) {
+TEST_F(ExecutionEngineTest, CancelOngoingAction) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -709,7 +762,7 @@ TEST_F(ExecutionEngineTest, MAYBE_CancelOngoingAction) {
   // Wait for the tool to be invoked, but don't complete it.
   EXPECT_TRUE(on_invoke_future.Wait());
 
-  task_->GetExecutionEngine().CancelOngoingActions(
+  task_->GetExecutionEngine().CancelOngoingAct(
       mojom::ActionResultCode::kTaskWentAway);
 
   // The cancellation should destroy the tool.
@@ -718,16 +771,7 @@ TEST_F(ExecutionEngineTest, MAYBE_CancelOngoingAction) {
   ExpectErrorResult(result, mojom::ActionResultCode::kTaskWentAway);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionPreservesParentMessageWhenEmpty \
-  DISABLED_FollowupActionPreservesParentMessageWhenEmpty
-#else
-#define MAYBE_FollowupActionPreservesParentMessageWhenEmpty \
-  FollowupActionPreservesParentMessageWhenEmpty
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_FollowupActionPreservesParentMessageWhenEmpty) {
+TEST_F(ExecutionEngineTest, FollowupActionPreservesParentMessageWhenEmpty) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -753,15 +797,7 @@ TEST_F(ExecutionEngineTest,
             "Parent message.");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionSetsMessageWhenParentEmpty \
-  DISABLED_FollowupActionSetsMessageWhenParentEmpty
-#else
-#define MAYBE_FollowupActionSetsMessageWhenParentEmpty \
-  FollowupActionSetsMessageWhenParentEmpty
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_FollowupActionSetsMessageWhenParentEmpty) {
+TEST_F(ExecutionEngineTest, FollowupActionSetsMessageWhenParentEmpty) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -789,16 +825,7 @@ TEST_F(ExecutionEngineTest, MAYBE_FollowupActionSetsMessageWhenParentEmpty) {
             "Followup message.");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionOverwritesParentMessageWhenNonEmpty \
-  DISABLED_FollowupActionOverwritesParentMessageWhenNonEmpty
-#else
-#define MAYBE_FollowupActionOverwritesParentMessageWhenNonEmpty \
-  FollowupActionOverwritesParentMessageWhenNonEmpty
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_FollowupActionOverwritesParentMessageWhenNonEmpty) {
+TEST_F(ExecutionEngineTest, FollowupActionOverwritesParentMessageWhenNonEmpty) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -826,16 +853,7 @@ TEST_F(ExecutionEngineTest,
             "Followup message.");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionFailureUsesFollowupErrorMessage \
-  DISABLED_FollowupActionFailureUsesFollowupErrorMessage
-#else
-#define MAYBE_FollowupActionFailureUsesFollowupErrorMessage \
-  FollowupActionFailureUsesFollowupErrorMessage
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_FollowupActionFailureUsesFollowupErrorMessage) {
+TEST_F(ExecutionEngineTest, FollowupActionFailureUsesFollowupErrorMessage) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -863,16 +881,8 @@ TEST_F(ExecutionEngineTest,
             "Followup failed.");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty \
-  DISABLED_FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty
-#else
-#define MAYBE_FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty \
-  FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty
-#endif
 TEST_F(ExecutionEngineTest,
-       MAYBE_FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty) {
+       FollowupActionFailureClearsParentMessageWhenErrorMessageEmpty) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -899,15 +909,7 @@ TEST_F(ExecutionEngineTest,
             "");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionPreservesParentMetadata \
-  DISABLED_FollowupActionPreservesParentMetadata
-#else
-#define MAYBE_FollowupActionPreservesParentMetadata \
-  FollowupActionPreservesParentMetadata
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_FollowupActionPreservesParentMetadata) {
+TEST_F(ExecutionEngineTest, FollowupActionPreservesParentMetadata) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -945,16 +947,7 @@ TEST_F(ExecutionEngineTest, MAYBE_FollowupActionPreservesParentMetadata) {
             mojom::PageContentExtractionPolicy::kRequired);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FollowupActionMergesAndCapsJavaScriptDialogs \
-  DISABLED_FollowupActionMergesAndCapsJavaScriptDialogs
-#else
-#define MAYBE_FollowupActionMergesAndCapsJavaScriptDialogs \
-  FollowupActionMergesAndCapsJavaScriptDialogs
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_FollowupActionMergesAndCapsJavaScriptDialogs) {
+TEST_F(ExecutionEngineTest, FollowupActionMergesAndCapsJavaScriptDialogs) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   const ActorSurfaceHandle surface =
@@ -1014,15 +1007,8 @@ TEST_F(ExecutionEngineTest,
   }
 }
 
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser \
-  DISABLED_DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser
-#else
-#define MAYBE_DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser \
-  DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser
-#endif
 TEST_F(ExecutionEngineTest,
-       MAYBE_DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser) {
+       DeferredToolInvokeDrainsDialogsBeforeWaitingOnUser) {
   base::test::ScopedFeatureList features(kGlicDeferActUntilUninterrupted);
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
@@ -1081,16 +1067,7 @@ TEST_F(ExecutionEngineTest,
   EXPECT_EQ(remaining_dialogs[0].dialog_message, "while-waiting");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_FailingFollowupActionMergesInterceptedDialogs \
-  DISABLED_FailingFollowupActionMergesInterceptedDialogs
-#else
-#define MAYBE_FailingFollowupActionMergesInterceptedDialogs \
-  FailingFollowupActionMergesInterceptedDialogs
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_FailingFollowupActionMergesInterceptedDialogs) {
+TEST_F(ExecutionEngineTest, FailingFollowupActionMergesInterceptedDialogs) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   const ActorSurfaceHandle surface =
@@ -1123,16 +1100,7 @@ TEST_F(ExecutionEngineTest,
   EXPECT_EQ(dialogs[1].dialog_message, "followup-failure");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ExternalToolFailurePreservesInterceptedDialogs \
-  DISABLED_ExternalToolFailurePreservesInterceptedDialogs
-#else
-#define MAYBE_ExternalToolFailurePreservesInterceptedDialogs \
-  ExternalToolFailurePreservesInterceptedDialogs
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_ExternalToolFailurePreservesInterceptedDialogs) {
+TEST_F(ExecutionEngineTest, ExternalToolFailurePreservesInterceptedDialogs) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   const ActorSurfaceHandle surface =
@@ -1157,16 +1125,8 @@ TEST_F(ExecutionEngineTest,
   EXPECT_EQ(dialogs[0].dialog_message, "before-external-failure");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs \
-  DISABLED_NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs
-#else
-#define MAYBE_NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs \
-  NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs
-#endif
 TEST_F(ExecutionEngineTest,
-       MAYBE_NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs) {
+       NullValidationSurfaceFallsBackToLastActuatedSurfaceForDialogs) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
   const ActorSurfaceHandle surface =
@@ -1196,15 +1156,7 @@ TEST_F(ExecutionEngineTest,
   EXPECT_EQ(dialogs[0].dialog_message, "fallback-surface");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ExecuteJsTimeoutPreservesInterceptedDialogs \
-  DISABLED_ExecuteJsTimeoutPreservesInterceptedDialogs
-#else
-#define MAYBE_ExecuteJsTimeoutPreservesInterceptedDialogs \
-  ExecuteJsTimeoutPreservesInterceptedDialogs
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ExecuteJsTimeoutPreservesInterceptedDialogs) {
+TEST_F(ExecutionEngineTest, ExecuteJsTimeoutPreservesInterceptedDialogs) {
   using ProtoDialog =
       optimization_guide::proto::ExecuteJsResult::JavaScriptDialog;
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
@@ -1268,13 +1220,7 @@ TEST_F(ExecutionEngineTest, MAYBE_ExecuteJsTimeoutPreservesInterceptedDialogs) {
             "before timeout");
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActorTaskCompletedHistogram DISABLED_ActorTaskCompletedHistogram
-#else
-#define MAYBE_ActorTaskCompletedHistogram ActorTaskCompletedHistogram
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ActorTaskCompletedHistogram) {
+TEST_F(ExecutionEngineTest, ActorTaskCompletedHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -1321,15 +1267,7 @@ TEST_F(ExecutionEngineTest, MAYBE_ActorTaskCompletedHistogram) {
       kActorTaskDurationWallClockCompletedHistogram, task_duration, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActorTaskCompletedWithPauseHistogram \
-  DISABLED_ActorTaskCompletedWithPauseHistogram
-#else
-#define MAYBE_ActorTaskCompletedWithPauseHistogram \
-  ActorTaskCompletedWithPauseHistogram
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_ActorTaskCompletedWithPauseHistogram) {
+TEST_F(ExecutionEngineTest, ActorTaskCompletedWithPauseHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -1374,13 +1312,7 @@ class ExecutionEngineStopReasonParamTest
   ExecutionEngineStopReasonParamTest() = default;
 };
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_ActorTaskStoppedHistogram DISABLED_ActorTaskStoppedHistogram
-#else
-#define MAYBE_ActorTaskStoppedHistogram ActorTaskStoppedHistogram
-#endif
-TEST_P(ExecutionEngineStopReasonParamTest, MAYBE_ActorTaskStoppedHistogram) {
+TEST_P(ExecutionEngineStopReasonParamTest, ActorTaskStoppedHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -1485,15 +1417,7 @@ TEST_F(ExecutionEngineTest, ActorTaskCountAndDurationHistograms) {
   histograms_.ExpectBucketCount(kActorTaskInterruptionCompletedHistogram, 2, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_LatencyInfoAndActionDurationHistogram \
-  DISABLED_LatencyInfoAndActionDurationHistogram
-#else
-#define MAYBE_LatencyInfoAndActionDurationHistogram \
-  LatencyInfoAndActionDurationHistogram
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_LatencyInfoAndActionDurationHistogram) {
+TEST_F(ExecutionEngineTest, LatencyInfoAndActionDurationHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -1537,14 +1461,203 @@ TEST_F(ExecutionEngineTest, MAYBE_LatencyInfoAndActionDurationHistogram) {
                                     simulated_duration, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_CompletedWithInterruptHistogram \
-  DISABLED_CompletedWithInterruptHistogram
-#else
-#define MAYBE_CompletedWithInterruptHistogram CompletedWithInterruptHistogram
-#endif
-TEST_F(ExecutionEngineTest, MAYBE_CompletedWithInterruptHistogram) {
+// A FakeToolRequest that can opt out of side effects and report a custom name.
+class SkipsSideEffectsFakeToolRequest : public FakeToolRequest {
+ public:
+  explicit SkipsSideEffectsFakeToolRequest(
+      bool skips_side_effects,
+      std::string name = "FakeTool",
+      ActorSurfaceHandle actor_surface_handle = ActorSurfaceHandle::Null())
+      : FakeToolRequest(ToolResult::FromDeprecatedActionResult(MakeOkResult()),
+                        base::OnceClosure(),
+                        actor_surface_handle),
+        skips_side_effects_(skips_side_effects),
+        name_(std::move(name)) {}
+
+  std::string_view Name() const override { return name_; }
+  bool SkipsSideEffects() const override { return skips_side_effects_; }
+
+ private:
+  const bool skips_side_effects_;
+  const std::string name_;
+};
+
+TEST_F(ExecutionEngineTest, SkipsSideEffectsSkipsMetricsAndUiEvents) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+
+  EXPECT_CALL(*mock_ui_event_dispatcher_, OnPreTool).Times(0);
+  EXPECT_CALL(*mock_ui_event_dispatcher_, OnPostTool).Times(0);
+
+  std::unique_ptr<ToolRequest> action =
+      std::make_unique<SkipsSideEffectsFakeToolRequest>(
+          /*skips_side_effects=*/true);
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(action), result.GetCallback());
+  ExpectOkResult(result);
+
+  histograms_.ExpectTotalCount(kActorFakeToolDurationHistogram, 0);
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.FakeTool", 0);
+}
+
+TEST_F(ExecutionEngineTest, SkipsSideEffectsSkipsTargetFrameResolvedHandling) {
+  base::test::ScopedFeatureList subframe_gating_dry_run(
+      kGlicActorSubframeGatingDryRun);
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  fake_chrome_render_frame_.OverrideBinder(main_rfh());
+
+  {
+    std::unique_ptr<ToolRequest> dry_run =
+        std::make_unique<DryRunToolRequestAdapter>(
+            MakeClickCallback(kFakeContentNodeId).Run(), "DryRunClick");
+    ActResultFuture result;
+    task_->Act(ToRequestList(std::move(dry_run)), result.GetCallback());
+    ExpectOkResult(result);
+  }
+  histograms_.ExpectTotalCount("Actor.OriginGating.TargetFrameType", 0);
+
+  {
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+               result.GetCallback());
+    ExpectOkResult(result);
+  }
+  histograms_.ExpectUniqueSample("Actor.OriginGating.TargetFrameType",
+                                 PageActionTargetFrameType::kMainFrame, 1);
+}
+
+class ExecutionEngineCriticalActionTest : public ExecutionEngineTest {
+ public:
+  ExecutionEngineCriticalActionTest() {
+    critical_action_feature_list_.InitAndEnableFeature(
+        critical_actions::features::kCriticalActionHistory);
+  }
+
+ protected:
+  const TaskSourceInfo& GetTaskSourceInfo() const override {
+    // Critical actions are only logged for tasks created by Glic.
+    static base::NoDestructor<TaskSourceInfo> glic_source_info(
+        TaskSourceInfo::Client::kGlic,
+        TaskSourceInfo::Conversation{
+            TaskSourceInfo::Conversation::Provider::kGemini, "conversation"});
+    return *glic_source_info;
+  }
+
+  // Resolves actions logged against `navigation_id` to a history visit.
+  void FlushPendingActions(int64_t navigation_id) {
+    critical_actions::CriticalActionService* critical_service =
+        critical_actions::CriticalActionFactory::GetForProfile(profile());
+    ASSERT_TRUE(critical_service);
+    history::URLRow url_row;
+    history::VisitRow visit_row;
+    visit_row.visit_id = 42;
+    history::VisitedURLInfo visited_info(
+        url_row, visit_row, history::VisitResponseCodeCategory::kNot404,
+        navigation_id);
+    critical_service->OnURLVisitedWithNavigationId(nullptr, visited_info);
+  }
+
+  std::vector<critical_actions::CriticalActionEntry> GetLoggedActions() {
+    critical_actions::CriticalActionService* critical_service =
+        critical_actions::CriticalActionFactory::GetForProfile(profile());
+    if (!critical_service) {
+      return {};
+    }
+    base::test::TestFuture<std::vector<critical_actions::CriticalActionEntry>>
+        future;
+    critical_service->GetCriticalActions(
+        critical_actions::CriticalActionQueryOptions(), future.GetCallback());
+    return future.Get();
+  }
+
+ private:
+  base::test::ScopedFeatureList critical_action_feature_list_;
+};
+
+TEST_F(ExecutionEngineCriticalActionTest,
+       SkipsSideEffectsSkipsCriticalActionLogging) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  const ActorSurfaceHandle surface =
+      ActorSurfaceHandle::From(GetTab()->GetHandle());
+  const int64_t navigation_id = main_rfh()->GetNavigationId();
+
+  {
+    // CriticalActionLogging is determined by tool name, use one that opts-in
+    // to CriticalActionLogging.
+    std::unique_ptr<ToolRequest> action =
+        std::make_unique<SkipsSideEffectsFakeToolRequest>(
+            /*skips_side_effects=*/true, AttemptOtpFillingToolRequest::kName,
+            surface);
+    ActResultFuture result;
+    task_->Act(ToRequestList(std::move(action)), result.GetCallback());
+    ExpectOkResult(result);
+  }
+  FlushPendingActions(navigation_id);
+  EXPECT_TRUE(GetLoggedActions().empty());
+
+  {
+    std::unique_ptr<ToolRequest> action =
+        std::make_unique<SkipsSideEffectsFakeToolRequest>(
+            /*skips_side_effects=*/false, AttemptOtpFillingToolRequest::kName,
+            surface);
+    ActResultFuture result;
+    task_->Act(ToRequestList(std::move(action)), result.GetCallback());
+    ExpectOkResult(result);
+  }
+  std::vector<critical_actions::CriticalActionEntry> logged_actions =
+      GetLoggedActions();
+  ASSERT_EQ(logged_actions.size(), 1u);
+  EXPECT_EQ(logged_actions[0].action_type,
+            critical_actions::ActionType::kCredentialsOtp);
+}
+
+TEST_F(ExecutionEngineTest, ActionResultCodeIsRecordedPerActionAndPerTurn) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  FakeChromeRenderFrame fake_chrome_render_frame;
+  fake_chrome_render_frame.OverrideBinder(main_rfh());
+
+  // Two actions that succeed, then one that fails: three per-action samples,
+  // one per-turn sample with the failing code. The action after the failure
+  // never runs, so it isn't recorded.
+  auto ok_action = []() -> std::unique_ptr<ToolRequest> {
+    return std::make_unique<FakeToolRequest>(
+        base::BindOnce([](DeprecatedToolCallback callback) {
+          std::move(callback).Run(MakeOkResult());
+        }),
+        base::OnceClosure());
+  };
+  std::unique_ptr<ToolRequest> failing_action =
+      std::make_unique<FakeToolRequest>(
+          base::BindOnce([](DeprecatedToolCallback callback) {
+            std::move(callback).Run(
+                MakeResult(mojom::ActionResultCode::kElementDisabled));
+          }),
+          base::OnceClosure());
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(ok_action(), ok_action(), std::move(failing_action),
+                           ok_action()),
+             result.GetCallback());
+  ExpectErrorResult(result, mojom::ActionResultCode::kElementDisabled);
+
+  histograms_.ExpectBucketCount(
+      "Actor.ExecutionEngine.Action.ResultCode.PerAction",
+      std::to_underlying(mojom::ActionResultCode::kOk), 2);
+  histograms_.ExpectBucketCount(
+      "Actor.ExecutionEngine.Action.ResultCode.PerAction",
+      std::to_underlying(mojom::ActionResultCode::kElementDisabled), 1);
+  histograms_.ExpectTotalCount(
+      "Actor.ExecutionEngine.Action.ResultCode.PerAction", 3);
+  histograms_.ExpectUniqueSample(
+      kActionResultHistogram,
+      std::to_underlying(mojom::ActionResultCode::kElementDisabled), 1);
+}
+
+TEST_F(ExecutionEngineTest, CompletedWithInterruptHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
 
@@ -1582,20 +1695,11 @@ TEST_F(ExecutionEngineTest, MAYBE_CompletedWithInterruptHistogram) {
       1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_VisibleNotVisibleActuationCompletedHistogram \
-  DISABLED_VisibleNotVisibleActuationCompletedHistogram
-#else
-#define MAYBE_VisibleNotVisibleActuationCompletedHistogram \
-  VisibleNotVisibleActuationCompletedHistogram
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_VisibleNotVisibleActuationCompletedHistogram) {
+TEST_F(ExecutionEngineTest, VisibleNotVisibleActuationCompletedHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
-  task_->AddTab(GetTab()->GetHandle(), /*stop_task_on_detach=*/true,
-                base::DoNothing());
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
   web_contents()->WasShown();
 
   // Simulate visible actuation.
@@ -1618,20 +1722,12 @@ TEST_F(ExecutionEngineTest,
       kActorTaskDurationNotVisibleCompletedHistogram, not_visible_duration, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_VisibleNotVisibleActuationStoppedHistogram \
-  DISABLED_VisibleNotVisibleActuationStoppedHistogram
-#else
-#define MAYBE_VisibleNotVisibleActuationStoppedHistogram \
-  VisibleNotVisibleActuationStoppedHistogram
-#endif
 TEST_P(ExecutionEngineStopReasonParamTest,
-       MAYBE_VisibleNotVisibleActuationStoppedHistogram) {
+       VisibleNotVisibleActuationStoppedHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
-  task_->AddTab(GetTab()->GetHandle(), /*stop_task_on_detach=*/true,
-                base::DoNothing());
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
   web_contents()->WasShown();
 
   // Simulate visible actuation.
@@ -1656,20 +1752,11 @@ TEST_P(ExecutionEngineStopReasonParamTest,
       not_visible_duration, 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_VisibleNotVisibleActuationWithPauseHistogram \
-  DISABLED_VisibleNotVisibleActuationWithPauseHistogram
-#else
-#define MAYBE_VisibleNotVisibleActuationWithPauseHistogram \
-  VisibleNotVisibleActuationWithPauseHistogram
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_VisibleNotVisibleActuationWithPauseHistogram) {
+TEST_F(ExecutionEngineTest, VisibleNotVisibleActuationWithPauseHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
-  task_->AddTab(GetTab()->GetHandle(), /*stop_task_on_detach=*/true,
-                base::DoNothing());
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
   web_contents()->WasShown();
 
   // Simulate visible actuation.
@@ -1697,20 +1784,11 @@ TEST_F(ExecutionEngineTest,
       kActorTaskDurationNotVisibleCompletedHistogram, base::Milliseconds(0), 1);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_VisibleNotVisibleActuationWithWaitingHistogram \
-  DISABLED_VisibleNotVisibleActuationWithWaitingHistogram
-#else
-#define MAYBE_VisibleNotVisibleActuationWithWaitingHistogram \
-  VisibleNotVisibleActuationWithWaitingHistogram
-#endif
-TEST_F(ExecutionEngineTest,
-       MAYBE_VisibleNotVisibleActuationWithWaitingHistogram) {
+TEST_F(ExecutionEngineTest, VisibleNotVisibleActuationWithWaitingHistogram) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("http://localhost/"));
-  task_->AddTab(GetTab()->GetHandle(), /*stop_task_on_detach=*/true,
-                base::DoNothing());
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
   web_contents()->WasShown();
   task_->SetState(ActorTask::State::kReflecting);
 
@@ -1793,7 +1871,7 @@ struct TestToolData : public ToolResultData {
 
 TEST_F(ExecutionEngineTest, ToolResultSuccessWithData) {
   std::unique_ptr<ToolRequest> action =
-      std::make_unique<FakeToolRequest>(ToolResult::Success(TestToolData(42)));
+      std::make_unique<FakeToolRequest>(ToolResult(TestToolData(42)));
 
   ActResultFuture result;
   task_->Act(ToRequestList(action), result.GetCallback());
@@ -1813,7 +1891,7 @@ TEST_F(ExecutionEngineTest, ToolResultSuccessWithData) {
 
 TEST_F(ExecutionEngineTest, ToolResultError) {
   std::unique_ptr<ToolRequest> action =
-      std::make_unique<FakeToolRequest>(ToolResult::Error(
+      std::make_unique<FakeToolRequest>(ToolResult(
           ToolError(mojom::ActionResultCode::kTabWentAway, "No matching tab")));
 
   ActResultFuture result;
@@ -1834,6 +1912,165 @@ TEST_F(ExecutionEngineTest, ToolResultError) {
   EXPECT_EQ(action_results[0].tool_result.error()->message, "No matching tab");
 }
 
+// `DidToolValidation` runs after browser-side validation and posts its
+// continuation before pre-tool UI and invocation run.
+TEST_F(ExecutionEngineTest, DidToolValidationRunsBeforeTool) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  fake_chrome_render_frame_.OverrideBinder(main_rfh());
+  std::unique_ptr<ToolRequest> action =
+      MakeClickCallback(kFakeContentNodeId).Run();
+
+  int pre_tool_count = 0;
+  ON_CALL(*mock_ui_event_dispatcher_, OnPreTool)
+      .WillByDefault([&](const ToolRequest&,
+                         ui::UiEventDispatcher::UiCompleteCallback callback) {
+        ++pre_tool_count;
+        std::move(callback).Run(MakeOkResult());
+      });
+
+  int invoke_count = 0;
+  fake_chrome_render_frame_.SetNextToolHook(
+      base::BindLambdaForTesting([&] { ++invoke_count; }));
+  EXPECT_CALL(
+      mock_actor_task_delegate_,
+      DidToolValidation(task_->id(),
+                        Property(&ToolRequest::JournalEvent, Eq("Click")), _))
+      .WillOnce([&](TaskId, const ToolRequest&,
+                    ActorTaskDelegate::ToolValidationCallback callback) {
+        EXPECT_EQ(pre_tool_count, 0);
+        EXPECT_EQ(invoke_count, 0);
+        std::move(callback).Run(MakeOkResult());
+        // The continuation is posted rather than run synchronously.
+        EXPECT_EQ(pre_tool_count, 0);
+        EXPECT_EQ(invoke_count, 0);
+      });
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(std::move(action)), result.GetCallback());
+  ASSERT_TRUE(result.Wait());
+  ASSERT_EQ(result.Get().size(), 1u);
+  EXPECT_TRUE(result.Get()[0].tool_result.Ok());
+  EXPECT_EQ(pre_tool_count, 1);
+  EXPECT_EQ(invoke_count, 1);
+}
+
+// A non-OK result from `DidToolValidation` cancels the validated tool and fails
+// the action without running pre-tool UI or invocation.
+TEST_F(ExecutionEngineTest, RejectedToolValidationSkipsTool) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  fake_chrome_render_frame_.OverrideBinder(main_rfh());
+  std::unique_ptr<ToolRequest> action =
+      MakeClickCallback(kFakeContentNodeId).Run();
+
+  int invoke_count = 0;
+  fake_chrome_render_frame_.SetNextToolHook(
+      base::BindLambdaForTesting([&] { ++invoke_count; }));
+  EXPECT_CALL(*mock_ui_event_dispatcher_, OnPreTool).Times(0);
+  EXPECT_CALL(mock_actor_task_delegate_, DidToolValidation)
+      .WillOnce(base::test::RunOnceCallback<2>(
+          MakeResult(mojom::ActionResultCode::kActionsCancelled)))
+      .WillOnce(base::test::RunOnceCallback<2>(MakeOkResult()));
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(std::move(action)), result.GetCallback());
+  ASSERT_TRUE(result.Wait());
+  ASSERT_EQ(result.Get().size(), 1u);
+  EXPECT_EQ(result.Get()[0].tool_result.deprecated_action_result()->code,
+            mojom::ActionResultCode::kActionsCancelled);
+  EXPECT_EQ(invoke_count, 0);
+
+  // `Cancel()` released the active tool, so the next action on the task runs.
+  testing::Mock::VerifyAndClearExpectations(mock_ui_event_dispatcher_);
+  fake_chrome_render_frame_.SetNextToolHook(
+      base::BindLambdaForTesting([&] { ++invoke_count; }));
+  ActResultFuture next_result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             next_result.GetCallback());
+  ASSERT_TRUE(next_result.Wait());
+  ASSERT_EQ(next_result.Get().size(), 1u);
+  EXPECT_TRUE(next_result.Get()[0].tool_result.Ok());
+  EXPECT_EQ(invoke_count, 1);
+}
+
+// Stopping the task while `DidToolValidation` is pending fails the action, and
+// a late answer does not invoke the tool.
+TEST_F(ExecutionEngineTest, StopWhileToolValidationPendingDropsAnswer) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  fake_chrome_render_frame_.OverrideBinder(main_rfh());
+
+  int invoke_count = 0;
+  fake_chrome_render_frame_.SetNextToolHook(
+      base::BindLambdaForTesting([&] { ++invoke_count; }));
+  ActorTaskDelegate::ToolValidationCallback held_callback;
+  EXPECT_CALL(mock_actor_task_delegate_, DidToolValidation)
+      .WillOnce([&](TaskId, const ToolRequest&,
+                    ActorTaskDelegate::ToolValidationCallback callback) {
+        held_callback = std::move(callback);
+      });
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             result.GetCallback());
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(held_callback);
+  EXPECT_FALSE(result.IsReady());
+
+  task_->Stop(kStoppedByUser);
+  ASSERT_TRUE(result.Wait());
+  ASSERT_EQ(result.Get().size(), 1u);
+  EXPECT_FALSE(result.Get()[0].tool_result.Ok());
+
+  std::move(held_callback).Run(MakeOkResult());
+  task_environment()->RunUntilIdle();
+  EXPECT_EQ(invoke_count, 0);
+}
+
+// A task without an `ActorTaskDelegate` posts its validation continuation and
+// invokes the tool.
+TEST_F(ExecutionEngineTest, NoDelegateToolValidationRunsTool) {
+  MockPolicyChecker no_enterprise_checker(
+      EnterprisePolicyChecker::UrlBlockReason::kNotBlocked);
+  std::unique_ptr<ui::UiEventDispatcher> ui_event_dispatcher =
+      ui::NewMockUiEventDispatcher();
+  auto* dispatcher =
+      static_cast<ui::MockUiEventDispatcher*>(ui_event_dispatcher.get());
+  int pre_tool_count = 0;
+  ON_CALL(*dispatcher, OnPreTool)
+      .WillByDefault([&](const ToolRequest&,
+                         ui::UiEventDispatcher::UiCompleteCallback callback) {
+        ++pre_tool_count;
+        std::move(callback).Run(MakeOkResult());
+      });
+  ON_CALL(*dispatcher, OnPostTool)
+      .WillByDefault(UiEventDispatcherCallback<ToolRequest>(base::BindRepeating(
+          MakeOkResult, /*requires_page_stabilization=*/true)));
+  ON_CALL(*dispatcher, OnActorTaskAsyncChange)
+      .WillByDefault(UiEventDispatcherCallback<
+                     ui::UiEventDispatcher::ActorTaskAsyncChange>(
+          base::BindRepeating(MakeOkResult,
+                              /*requires_page_stabilization=*/true)));
+
+  std::unique_ptr<ActorTask> task_without_delegate =
+      ActorTask::CreateForTesting(*ActorKeyedService::Get(profile()), TaskId(2),
+                                  std::move(ui_event_dispatcher),
+                                  TestTaskSourceInfo(), &no_enterprise_checker,
+                                  ActorTaskOptions());
+
+  std::unique_ptr<ToolRequest> action =
+      std::make_unique<FakeToolRequest>(ToolResult(TestToolData(42)));
+  ActResultFuture result;
+  task_without_delegate->Act(ToRequestList(action), result.GetCallback());
+  ASSERT_TRUE(result.Wait());
+  ASSERT_EQ(result.Get().size(), 1u);
+  EXPECT_TRUE(result.Get()[0].tool_result.Ok());
+  EXPECT_EQ(pre_tool_count, 1);
+
+  task_without_delegate->Stop(kTaskComplete);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     All,
     ExecutionEngineStopReasonParamTest,
@@ -1848,28 +2085,24 @@ INSTANTIATE_TEST_SUITE_P(
 
 class ToolControllerDeferredObservationTest : public ExecutionEngineTest {
  public:
-  ToolControllerDeferredObservationTest() {
-    // This suite drives ToolController directly without going through
-    // ExecutionEngine::Act(), so disable the subframe-gating dry run that
-    // queries ExecutionEngine::GetInProgressAction().
-    subframe_gating_feature_list_.InitAndDisableFeature(
-        kGlicActorSubframeGatingDryRun);
-  }
-
   void SetUp() override {
     ExecutionEngineTest::SetUp();
-    // Browser-initiated navigations preconnect a socket when preloading is
-    // enabled. This suite waits long enough for that connect to run, which
-    // crashes on Android where the in-process network service runs on the UI
-    // thread.
-    prefetch::SetPreloadPagesState(profile()->GetPrefs(),
-                                   prefetch::PreloadPagesState::kNoPreloading);
     content::NavigationSimulator::NavigateAndCommitFromBrowser(
         web_contents(), GURL("http://localhost/"));
     fake_chrome_render_frame_.OverrideBinder(main_rfh());
     fake_chrome_render_frame_.set_bind_page_stability_monitors(true);
-    tool_controller_ =
-        std::make_unique<ToolController>(*task_, task_->GetExecutionEngine());
+
+    // This suite drives ToolController directly without going through
+    // ExecutionEngine::Act(), so its delegate forwards what tools need to the
+    // task's engine.
+    ExecutionEngine& engine = task_->GetExecutionEngine();
+    ON_CALL(tool_delegate_, GetProfile())
+        .WillByDefault(testing::ReturnRef(*profile()));
+    ON_CALL(tool_delegate_, GetJournal())
+        .WillByDefault(testing::ReturnRef(engine.GetJournal()));
+    ON_CALL(tool_delegate_, GetEnterprisePolicyChecker())
+        .WillByDefault(testing::ReturnRef(engine.GetEnterprisePolicyChecker()));
+    tool_controller_ = std::make_unique<ToolController>(*task_, tool_delegate_);
   }
 
   void TearDown() override {
@@ -1893,18 +2126,34 @@ class ToolControllerDeferredObservationTest : public ExecutionEngineTest {
                                                             start_delay});
   }
 
+  // Invokes `request`. If `should_defer` is set, `request` is invoked as part
+  // of a bundle that the next request continues if `*should_defer` is true, or
+  // otherwise ends with kNonPageTool.
   mojom::ActionResultPtr CreateAndInvoke(
       const ToolRequest& request,
-      std::optional<ObservationDelayController::PageStabilityConfig>
-          deferred_observation_config = std::nullopt) {
+      std::optional<bool> should_defer = std::nullopt) {
     base::test::TestFuture<mojom::ActionResultPtr> created;
     tool_controller_->CreateToolAndValidate(request, created.GetCallback());
     if (mojom::ActionResultPtr res = created.Take(); !IsOk(*res)) {
       return res;
     }
     base::test::TestFuture<ToolResult> invoked;
+    std::optional<ToolController::DeferredObservation> deferred_observation;
+    if (should_defer.has_value()) {
+      deferred_observation.emplace(
+          request.GetObservationPageStabilityConfig(),
+          base::BindOnce(
+              [](bool should_defer)
+                  -> std::optional<ActorBundleBoundaryReason> {
+                if (should_defer) {
+                  return std::nullopt;
+                }
+                return ActorBundleBoundaryReason::kNonPageTool;
+              },
+              *should_defer));
+    }
     tool_controller_->Invoke(invoked.GetCallback(),
-                             std::move(deferred_observation_config));
+                             std::move(deferred_observation));
     return std::move(invoked.Take().deprecated_action_result());
   }
 
@@ -1913,32 +2162,29 @@ class ToolControllerDeferredObservationTest : public ExecutionEngineTest {
         .observation_delays();
   }
 
-  base::test::ScopedFeatureList subframe_gating_feature_list_;
+  testing::NiceMock<MockToolDelegate> tool_delegate_;
   std::unique_ptr<ToolController> tool_controller_;
 };
 
 TEST_F(ToolControllerDeferredObservationTest, NextToolReusesDeferredDelayer) {
-  auto click1 = MakeClickRequest(base::Seconds(1));
-  auto click2 = MakeClickRequest(base::Seconds(2));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click1, click1->GetObservationPageStabilityConfig())));
+  auto click1 = MakeClickRequest(base::Seconds(3));
+  auto click2 = MakeClickRequest(base::Seconds(1));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
   EXPECT_TRUE(tool_controller_->HasPendingObservation());
   EXPECT_THAT(observation_delays(), testing::IsEmpty());
 
-  EXPECT_FALSE(tool_controller_->ShouldSettlePendingObservationBefore(*click2));
   ASSERT_TRUE(IsOk(*CreateAndInvoke(*click2)));
   EXPECT_FALSE(tool_controller_->HasPendingObservation());
   EXPECT_EQ(fake_chrome_render_frame_.page_stability_monitor_count(), 1);
-  EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(2)));
+  // Uses the max start_delay across the bundle rather than the final tool's.
+  EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(3)));
 }
 
 TEST_F(ToolControllerDeferredObservationTest, SettlePendingObservation) {
   auto click1 = MakeClickRequest(base::Seconds(1));
   auto click2 = MakeClickRequest(base::Seconds(2));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click1, click1->GetObservationPageStabilityConfig())));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click2, click2->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click2, /*should_defer=*/true)));
   ASSERT_TRUE(tool_controller_->HasPendingObservation());
 
   base::test::TestFuture<void> settled;
@@ -1951,15 +2197,13 @@ TEST_F(ToolControllerDeferredObservationTest, SettlePendingObservation) {
 
 TEST_F(ToolControllerDeferredObservationTest, CancelDropsPendingObservation) {
   auto click = MakeClickRequest(base::Seconds(1));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click, click->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click, /*should_defer=*/true)));
   tool_controller_->Cancel();
   EXPECT_FALSE(tool_controller_->HasPendingObservation());
   task_environment()->RunUntilIdle();
   EXPECT_THAT(observation_delays(), testing::IsEmpty());
 
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click, click->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click, /*should_defer=*/true)));
   bool settled = false;
   tool_controller_->SettlePendingObservation(
       base::BindLambdaForTesting([&]() { settled = true; }));
@@ -1969,51 +2213,61 @@ TEST_F(ToolControllerDeferredObservationTest, CancelDropsPendingObservation) {
   EXPECT_FALSE(tool_controller_->HasPendingObservation());
 }
 
-TEST_F(ToolControllerDeferredObservationTest, ShouldSettleBefore) {
-  auto click = MakeClickRequest(base::Seconds(1));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click, click->GetObservationPageStabilityConfig())));
-  EXPECT_FALSE(tool_controller_->ShouldSettlePendingObservationBefore(
-      *MakeClickRequest(base::Seconds(1))));
-  FakeToolRequest non_page_request(
-      base::DoNothing(), base::DoNothing(),
-      ActorSurfaceHandle::From(GetTab()->GetHandle()));
-  EXPECT_TRUE(
-      tool_controller_->ShouldSettlePendingObservationBefore(non_page_request));
+TEST_F(ToolControllerDeferredObservationTest, WaitsInsteadOfDeferring) {
+  base::HistogramTester histograms;
+  // A navigation while the tool runs ends the bundle, so the tool waits right
+  // away instead of leaving its observation pending.
+  fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+    content::NavigationSimulator::CreateRendererInitiated(
+        GURL("http://localhost/#foo"), main_rfh())
+        ->CommitSameDocument();
+  }));
+  auto click1 = MakeClickRequest(base::Seconds(1));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
+  EXPECT_FALSE(tool_controller_->HasPendingObservation());
+  EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(1)));
 
-  content::NavigationSimulator::CreateRendererInitiated(
-      GURL("http://localhost/#foo"), main_rfh())
-      ->CommitSameDocument();
-  EXPECT_TRUE(tool_controller_->ShouldSettlePendingObservationBefore(
-      *MakeClickRequest(base::Seconds(1))));
+  histograms.ExpectUniqueSample(
+      "Actor.ExecutionEngine.Bundle.BoundaryReason",
+      ActorBundleBoundaryReason::kSameDocumentNavigation, 1);
+
+  // So does the next request not continuing the bundle (e.g. a non-page tool,
+  // a follow-up or a different document).
+  auto click2 = MakeClickRequest(base::Seconds(2));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click2, /*should_defer=*/false)));
+  EXPECT_FALSE(tool_controller_->HasPendingObservation());
+  EXPECT_THAT(observation_delays(),
+              testing::ElementsAre(base::Seconds(1), base::Seconds(2)));
+  histograms.ExpectBucketCount("Actor.ExecutionEngine.Bundle.BoundaryReason",
+                               ActorBundleBoundaryReason::kNonPageTool, 1);
 }
 
 TEST_F(ToolControllerDeferredObservationTest, FailedToolHandling) {
+  base::HistogramTester histograms;
   auto click1 = MakeClickRequest(base::Seconds(1));
+  auto click2 = MakeClickRequest(base::Seconds(2));
   fake_chrome_render_frame_.FailNextTool(
       mojom::ActionResultCode::kNotImplemented);
-  EXPECT_EQ(
-      CreateAndInvoke(*click1, click1->GetObservationPageStabilityConfig())
-          ->code,
-      mojom::ActionResultCode::kNotImplemented);
+  EXPECT_EQ(CreateAndInvoke(*click1, /*should_defer=*/true)->code,
+            mojom::ActionResultCode::kNotImplemented);
   EXPECT_FALSE(tool_controller_->HasPendingObservation());
   EXPECT_THAT(observation_delays(), testing::IsEmpty());
 
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click1, click1->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
   fake_chrome_render_frame_.FailNextTool(
       mojom::ActionResultCode::kNotImplemented);
-  EXPECT_EQ(CreateAndInvoke(*MakeClickRequest(base::Seconds(2)))->code,
+  EXPECT_EQ(CreateAndInvoke(*click2)->code,
             mojom::ActionResultCode::kNotImplemented);
   EXPECT_FALSE(tool_controller_->HasPendingObservation());
   EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(2)));
+  // ExecutionEngine records failures as kEarlyTermination.
+  histograms.ExpectTotalCount("Actor.ExecutionEngine.Bundle.BoundaryReason", 0);
 }
 
 TEST_F(ToolControllerDeferredObservationTest,
        CreateToolFailurePreservesPendingObservation) {
   auto click1 = MakeClickRequest(base::Seconds(1));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click1, click1->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
   ASSERT_TRUE(tool_controller_->HasPendingObservation());
 
   // A request targeting a closed surface fails synchronously in CreateTool()
@@ -2045,8 +2299,7 @@ TEST_F(ToolControllerDeferredObservationTest,
 TEST_F(ToolControllerDeferredObservationTest,
        SettlePendingObservationRestartsOnNavigation) {
   auto click = MakeClickRequest(base::Seconds(1));
-  ASSERT_TRUE(IsOk(
-      *CreateAndInvoke(*click, click->GetObservationPageStabilityConfig())));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click, /*should_defer=*/true)));
   ASSERT_TRUE(tool_controller_->HasPendingObservation());
 
   // Quit from the task that holds the wait. Waiting for the thread to go idle
@@ -2072,6 +2325,40 @@ TEST_F(ToolControllerDeferredObservationTest,
   EXPECT_EQ(observation_delays().size(), 2u);
 }
 
+TEST_F(ToolControllerDeferredObservationTest,
+       TargetTabClosedDuringToolInvokeClearsPendingObservation) {
+  auto click1 = MakeClickRequest(base::Seconds(1));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
+  ASSERT_TRUE(tool_controller_->HasPendingObservation());
+
+  auto click2 = MakeClickRequest(base::Seconds(2));
+  fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+    ClearTabInterface();
+    DeleteContents();
+  }));
+  EXPECT_FALSE(IsOk(*CreateAndInvoke(*click2)));
+  EXPECT_FALSE(tool_controller_->HasPendingObservation());
+}
+
+TEST_F(ToolControllerDeferredObservationTest,
+       ResetsStalePendingObservationOnInvokeAfterNavigation) {
+  auto click1 = MakeClickRequest(base::Seconds(1));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click1, /*should_defer=*/true)));
+  ASSERT_TRUE(tool_controller_->HasPendingObservation());
+
+  // A cross-document navigation commits between Tool 1 finishing and Tool 2
+  // starting `Invoke()`.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/next"));
+  fake_chrome_render_frame_.OverrideBinder(main_rfh());
+
+  auto click2 = MakeClickRequest(base::Seconds(2));
+  ASSERT_TRUE(IsOk(*CreateAndInvoke(*click2)));
+  EXPECT_FALSE(tool_controller_->HasPendingObservation());
+  EXPECT_EQ(fake_chrome_render_frame_.page_stability_monitor_count(), 2);
+  EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(2)));
+}
+
 class ExecutionEngineStabilizeOncePerBundleTest : public ExecutionEngineTest {
  public:
   ExecutionEngineStabilizeOncePerBundleTest() {
@@ -2080,11 +2367,6 @@ class ExecutionEngineStabilizeOncePerBundleTest : public ExecutionEngineTest {
 
   void SetUp() override {
     ExecutionEngineTest::SetUp();
-    // Browser-initiated navigations preconnect a socket when preloading is
-    // enabled, which crashes on Android where the in-process network service
-    // runs on the UI thread.
-    prefetch::SetPreloadPagesState(profile()->GetPrefs(),
-                                   prefetch::PreloadPagesState::kNoPreloading);
     content::NavigationSimulator::NavigateAndCommitFromBrowser(
         web_contents(), GURL("http://localhost/"));
     fake_chrome_render_frame_.OverrideBinder(main_rfh());
@@ -2130,6 +2412,42 @@ class ExecutionEngineStabilizeOncePerBundleTest : public ExecutionEngineTest {
 };
 
 TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       TotalStabilizationWaitIsRecordedPerTurn) {
+  constexpr char kTotalWaitHistogram[] =
+      "Actor.ExecutionEngine.Act.TotalStabilizationWait";
+
+  // A turn whose actions don't wait for page stabilization records 0.
+  {
+    std::unique_ptr<ToolRequest> non_page = std::make_unique<FakeToolRequest>(
+        base::BindOnce([](DeprecatedToolCallback callback) {
+          std::move(callback).Run(MakeOkResult());
+        }),
+        base::OnceClosure());
+    ActResultFuture result;
+    task_->Act(ToRequestList(std::move(non_page)), result.GetCallback());
+    ExpectOkResult(result);
+    histograms_.ExpectUniqueTimeSample(kTotalWaitHistogram, base::TimeDelta(),
+                                       1);
+  }
+
+  // A bundle's single combined wait is counted for the whole time it is held.
+  base::RunLoop held_loop;
+  fake_chrome_render_frame_.page_stability_monitor().HoldNextWait(
+      held_loop.QuitClosure());
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                           MakeBundleClickRequest(base::Seconds(2))),
+             result.GetCallback());
+  held_loop.Run();
+  task_environment()->FastForwardBy(base::Seconds(3));
+  fake_chrome_render_frame_.page_stability_monitor().ReleaseHeldWait();
+  ExpectOkResult(result);
+  histograms_.ExpectTotalCount(kTotalWaitHistogram, 2);
+  EXPECT_GE(histograms_.GetTotalSum(kTotalWaitHistogram),
+            base::Seconds(3).InMilliseconds());
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
        WaitsOnceAtEndOfPageActionBundle) {
   {
     base::test::ScopedFeatureList disabled;
@@ -2142,6 +2460,9 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
     EXPECT_EQ(fake_chrome_render_frame_.page_stability_monitor_count(), 2);
     EXPECT_THAT(observation_delays(),
                 testing::ElementsAre(base::Seconds(1), base::Seconds(2)));
+    histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 2);
+    histograms_.ExpectTotalCount(
+        "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait", 0);
   }
 
   ActResultFuture result;
@@ -2156,6 +2477,12 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
   EXPECT_THAT(observation_delays(),
               testing::ElementsAre(base::Seconds(1), base::Seconds(2),
                                    base::Seconds(3)));
+  // Click1 and Click2 defer and aren't recorded; Click3 runs the shared wait
+  // and is recorded (on top of the 2 samples from the disabled run).
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 3);
+  histograms_.ExpectUniqueSample(
+      "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait",
+      std::to_underlying(mojom::ActionResultCode::kOk), 2);
 }
 
 TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
@@ -2176,7 +2503,7 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
   EXPECT_THAT(fake_chrome_render_frame_.monitor_paint_stability_flags(),
               testing::ElementsAre(false, false));
   EXPECT_THAT(observation_delays(),
-              testing::ElementsAre(base::TimeDelta(), base::Seconds(2)));
+              testing::ElementsAre(base::Seconds(1), base::Seconds(2)));
 }
 
 TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
@@ -2199,7 +2526,14 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
   EXPECT_THAT(delays_at_non_page, testing::ElementsAre(base::Seconds(2)));
   EXPECT_THAT(observation_delays(),
               testing::ElementsAre(base::Seconds(2), base::Seconds(4)));
+  // Click1 and Click3 defer and aren't recorded; Click2 and Click4 run the
+  // shared waits and are recorded.
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.FakeTool", 1);
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 2);
 
+  // A bundled PageToolRequest that enqueues a follow-up waits right away, and
+  // the follow-up also never defers its wait even if the next request is a
+  // page action on the same document.
   fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
     task_->GetExecutionEngine().EnqueueFollowupAction(
         MakeBundleClickRequest(base::Seconds(5)));
@@ -2213,6 +2547,8 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
       observation_delays(),
       testing::ElementsAre(base::Seconds(2), base::Seconds(4), base::Seconds(1),
                            base::Seconds(5), base::Seconds(2)));
+  // Click1, the follow-up, and Click2 all run standalone and are recorded.
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 5);
 
   // Switching tabs mid-sequence settles the first tab's bundle before acting on
   // the second tab.
@@ -2247,6 +2583,13 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
       testing::ElementsAre(base::Seconds(2), base::Seconds(4), base::Seconds(1),
                            base::Seconds(5), base::Seconds(2), base::Seconds(2),
                            base::Seconds(6)));
+  // In res3, Click1 defers and isn't recorded; Click2 runs the shared wait and
+  // second_tab_click runs standalone on the other tab, so both are recorded.
+  histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 7);
+  // Click2 ends the bundle because second_tab_click acts on another tab.
+  histograms_.ExpectBucketCount("Actor.ExecutionEngine.Bundle.BoundaryReason",
+                                ActorBundleBoundaryReason::kTabOrFrameChange,
+                                1);
   task_->Stop(kTaskComplete);
 }
 
@@ -2318,6 +2661,11 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
   EXPECT_FALSE(toctou_res.Get()[1].tool_result.Ok());
   EXPECT_EQ(fake_chrome_render_frame_.page_stability_monitor_count(), 1);
   EXPECT_THAT(observation_delays(), testing::ElementsAre(base::Seconds(1)));
+  histograms_.ExpectUniqueSample(
+      "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait",
+      std::to_underlying(
+          toctou_res.Get()[1].tool_result.deprecated_action_result()->code),
+      1);
 
   fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
     task_->GetExecutionEngine().FailCurrentTool(
@@ -2346,6 +2694,410 @@ TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
   EXPECT_FALSE(task_->GetExecutionEngine().TabsCanOpenNewWebContents());
   task_->Pause(/*from_actor=*/false);
   ExpectErrorResult(pause_res, mojom::ActionResultCode::kTaskPaused);
+  // The second action's own failure is recorded when it is reported, not the
+  // pause that happens later while the bundle's wait is settling.
+  histograms_.ExpectUniqueSample(
+      "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait",
+      std::to_underlying(
+          toctou_res.Get()[1].tool_result.deprecated_action_result()->code),
+      2);
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       StandaloneSkipDelayAndEarlySettlePageStabilizationMetrics) {
+  // A standalone page action records PageStabilization.
+  {
+    ActResultFuture res;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1))),
+               res.GetCallback());
+    ExpectOkResult(res);
+    histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 1);
+    histograms_.ExpectTotalCount(
+        "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait", 0);
+  }
+
+  // Page actions with skip-observation-delay do not form a coalesced run and
+  // record PageStabilization.
+  {
+    auto skip1 = MakeBundleClickRequest(base::Seconds(1));
+    skip1->SetSkipObservationDelay(true);
+    auto skip2 = MakeBundleClickRequest(base::Seconds(2));
+    skip2->SetSkipObservationDelay(true);
+    ActResultFuture res;
+    task_->Act(ToRequestList(std::move(skip1), std::move(skip2)),
+               res.GetCallback());
+    ExpectOkResult(res);
+    histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 3);
+    histograms_.ExpectTotalCount(
+        "Actor.ExecutionEngine.Action.ResultCode.AfterSkippedWait", 0);
+  }
+
+  // Navigation during Click1 makes it wait for its own observation instead of
+  // deferring it, and Click2 starts a new coalesced run with Click3. Click2
+  // defers and isn't recorded; Click1 and Click3 run waits and are recorded.
+  {
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      content::NavigationSimulator::CreateRendererInitiated(
+          GURL("http://localhost/#section"), main_rfh())
+          ->CommitSameDocument();
+    }));
+    ActResultFuture res;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2)),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               res.GetCallback());
+    ExpectOkResult(res);
+    histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 5);
+  }
+
+  // A bundled action followed by a skip-observation-delay action does not defer
+  // its wait.
+  {
+    auto skip = MakeBundleClickRequest(base::Seconds(2));
+    skip->SetSkipObservationDelay(true);
+    ActResultFuture res;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(4)),
+                             std::move(skip)),
+               res.GetCallback());
+    ExpectOkResult(res);
+    EXPECT_EQ(observation_delays().back(), base::Seconds(4));
+    histograms_.ExpectTotalCount("Actor.Tools.PageStabilization.Click", 7);
+  }
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       ActionCountAndSkippedWaitsMetrics) {
+  // With the flag disabled, ActionCount is still recorded as a baseline but
+  // SkippedWaits isn't.
+  {
+    base::test::ScopedFeatureList disabled;
+    disabled.InitAndDisableFeature(kActorStabilizeOncePerBundle);
+    base::HistogramTester histograms;
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Act.ActionCount", 2,
+                                  1);
+    histograms.ExpectTotalCount("Actor.ExecutionEngine.Bundle.SkippedWaits", 0);
+  }
+
+  // A bundle of 3 page actions skips the waits of the first 2.
+  {
+    base::HistogramTester histograms;
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2)),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Act.ActionCount", 3,
+                                  1);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Bundle.SkippedWaits",
+                                  2, 1);
+  }
+
+  // ActionCount includes enqueued follow-ups. The action enqueuing a follow-up
+  // and the follow-up itself don't defer their waits, so none are skipped.
+  {
+    base::HistogramTester histograms;
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      task_->GetExecutionEngine().EnqueueFollowupAction(
+          MakeBundleClickRequest(base::Seconds(3)));
+    }));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Act.ActionCount", 3,
+                                  1);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Bundle.SkippedWaits",
+                                  0, 1);
+  }
+
+  // When action 2 fails, ActionCount still records the planned length, and the
+  // failed action doesn't count as a skipped wait.
+  {
+    base::HistogramTester histograms;
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(
+                                 base::Seconds(2),
+                                 /*supports_paint_stability=*/true,
+                                 mojom::ClickType::kLeftOnOccludedTarget),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               result.GetCallback());
+    ASSERT_EQ(result.Get().size(), 2u);
+    EXPECT_FALSE(result.Get()[1].tool_result.Ok());
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Act.ActionCount", 3,
+                                  1);
+    histograms.ExpectUniqueSample("Actor.ExecutionEngine.Bundle.SkippedWaits",
+                                  0, 1);
+  }
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest, BundleBoundaryReasonMetric) {
+  constexpr char kBoundaryReason[] =
+      "Actor.ExecutionEngine.Bundle.BoundaryReason";
+  // A bundle running through the end of the Act() call has no boundary.
+  {
+    base::HistogramTester histograms;
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2)),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectTotalCount(kBoundaryReason, 0);
+  }
+
+  // The next request is a non-page tool.
+  {
+    base::HistogramTester histograms;
+    std::unique_ptr<ToolRequest> non_page = std::make_unique<FakeToolRequest>(
+        base::BindOnce([](DeprecatedToolCallback cb) {
+          std::move(cb).Run(MakeOkResult());
+        }),
+        base::DoNothing(), ActorSurfaceHandle::From(GetTab()->GetHandle()));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2)),
+                             std::move(non_page),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample(kBoundaryReason,
+                                  ActorBundleBoundaryReason::kNonPageTool, 1);
+  }
+
+  // The next request is a follow-up.
+  {
+    base::HistogramTester histograms;
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      task_->GetExecutionEngine().EnqueueFollowupAction(
+          MakeBundleClickRequest(base::Seconds(3)));
+    }));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kFollowupAction, 1);
+  }
+
+  // The next request skips the observation delay.
+  {
+    base::HistogramTester histograms;
+    std::unique_ptr<ToolRequest> skip =
+        MakeBundleClickRequest(base::Seconds(2));
+    skip->SetSkipObservationDelay(true);
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             std::move(skip)),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kSkipObservationDelay, 1);
+  }
+
+  // The page navigated within the document.
+  {
+    base::HistogramTester histograms;
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      content::NavigationSimulator::CreateRendererInitiated(
+          GURL("http://localhost/#section"), main_rfh())
+          ->CommitSameDocument();
+    }));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ExpectOkResult(result);
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kSameDocumentNavigation, 1);
+  }
+
+  // An action that started with a deferred wait pending fails.
+  {
+    base::HistogramTester histograms;
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(
+                                 base::Seconds(2),
+                                 /*supports_paint_stability=*/true,
+                                 mojom::ClickType::kLeftOnOccludedTarget),
+                             MakeBundleClickRequest(base::Seconds(3))),
+               result.GetCallback());
+    ASSERT_EQ(result.Get().size(), 2u);
+    EXPECT_FALSE(result.Get()[1].tool_result.Ok());
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kEarlyTermination, 1);
+  }
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       BundleBoundaryReasonMetricOnCancel) {
+  constexpr char kBoundaryReason[] =
+      "Actor.ExecutionEngine.Bundle.BoundaryReason";
+  // An action that started with a deferred wait pending is cancelled.
+  {
+    base::HistogramTester histograms;
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting(
+          [&]() { task_->Pause(/*from_actor=*/false); }));
+    }));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ExpectErrorResult(result, mojom::ActionResultCode::kTaskPaused);
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kEarlyTermination, 1);
+  }
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       BundleBoundaryReasonMetricRecordsOnceOnCancelDuringWait) {
+  constexpr char kBoundaryReason[] =
+      "Actor.ExecutionEngine.Bundle.BoundaryReason";
+  // An action that already ended the bundle doesn't also record
+  // EarlyTermination if the task is cancelled during the bundle's wait.
+  {
+    base::HistogramTester histograms;
+    std::unique_ptr<ToolRequest> non_page = std::make_unique<FakeToolRequest>(
+        base::BindOnce([](DeprecatedToolCallback cb) {
+          std::move(cb).Run(MakeOkResult());
+        }),
+        base::DoNothing(), ActorSurfaceHandle::From(GetTab()->GetHandle()));
+    base::RunLoop wait_held;
+    fake_chrome_render_frame_.page_stability_monitor().HoldNextWait(
+        wait_held.QuitClosure());
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2)),
+                             std::move(non_page)),
+               result.GetCallback());
+    wait_held.Run();
+    task_->Pause(/*from_actor=*/false);
+    ExpectErrorResult(result, mojom::ActionResultCode::kTaskPaused);
+    histograms.ExpectUniqueSample(kBoundaryReason,
+                                  ActorBundleBoundaryReason::kNonPageTool, 1);
+  }
+}
+
+TEST_F(ExecutionEngineStabilizeOncePerBundleTest,
+       BundleBoundaryReasonMetricOnCrossDocumentNavigation) {
+  constexpr char kBoundaryReason[] =
+      "Actor.ExecutionEngine.Bundle.BoundaryReason";
+  // The page navigated to another document. This also invalidates the document
+  // the next request is checked against, so navigation must be checked first.
+  {
+    base::HistogramTester histograms;
+    fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+      std::unique_ptr<content::NavigationSimulator> navigation =
+          content::NavigationSimulator::CreateRendererInitiated(
+              GURL("http://localhost/next"), main_rfh());
+      navigation->ReadyToCommit();
+      fake_chrome_render_frame_.OverrideBinder(
+          navigation->GetFinalRenderFrameHost());
+      navigation->Commit();
+    }));
+    ActResultFuture result;
+    task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                             MakeBundleClickRequest(base::Seconds(2))),
+               result.GetCallback());
+    ASSERT_TRUE(result.Wait());
+    histograms.ExpectUniqueSample(
+        kBoundaryReason, ActorBundleBoundaryReason::kCrossDocumentNavigation,
+        1);
+  }
+}
+
+class ExecutionEngineInterActionDelayTest
+    : public ExecutionEngineStabilizeOncePerBundleTest {
+ public:
+  ExecutionEngineInterActionDelayTest() {
+    delay_feature_list_.InitAndEnableFeatureWithParameters(
+        kActorStabilizeOncePerBundle,
+        {{kActorBundleInterActionDelay.name, "50ms"}});
+  }
+
+ private:
+  base::test::ScopedFeatureList delay_feature_list_;
+};
+
+TEST_F(ExecutionEngineInterActionDelayTest, DelaysBetweenBundledActions) {
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                           MakeBundleClickRequest(base::Seconds(2)),
+                           MakeBundleClickRequest(base::Seconds(3))),
+             result.GetCallback());
+  task_environment()->FastForwardBy(base::Milliseconds(49));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 1);
+
+  task_environment()->FastForwardBy(base::Milliseconds(1));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 2);
+  task_environment()->FastForwardBy(base::Milliseconds(49));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 2);
+  EXPECT_FALSE(result.IsReady());
+
+  // No delay follows the final action.
+  task_environment()->FastForwardBy(base::Milliseconds(1));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 3);
+  EXPECT_TRUE(result.IsReady());
+  ExpectOkResult(result);
+}
+
+TEST_F(ExecutionEngineInterActionDelayTest, SkipsDelayAtNavigationBoundary) {
+  fake_chrome_render_frame_.SetNextToolHook(base::BindLambdaForTesting([&]() {
+    content::NavigationSimulator::CreateRendererInitiated(
+        GURL("http://localhost/#nav"), main_rfh())
+        ->CommitSameDocument();
+  }));
+  const base::TimeTicks start = task_environment()->NowTicks();
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                           MakeBundleClickRequest(base::Seconds(2))),
+             result.GetCallback());
+  ExpectOkResult(result);
+  EXPECT_EQ(task_environment()->NowTicks(), start);
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 2);
+}
+
+TEST_F(ExecutionEngineInterActionDelayTest, PauseCancelsPendingDelay) {
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                           MakeBundleClickRequest(base::Seconds(2))),
+             result.GetCallback());
+  task_environment()->FastForwardBy(base::Milliseconds(10));
+  ASSERT_EQ(fake_chrome_render_frame_.executed_tool_count(), 1);
+
+  task_->Pause(/*from_actor=*/false);
+  ExpectErrorResult(result, mojom::ActionResultCode::kTaskPaused);
+  task_environment()->FastForwardBy(base::Milliseconds(50));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 1);
+}
+
+TEST_F(ExecutionEngineInterActionDelayTest,
+       InterruptHoldsNextActionUntilUninterrupted) {
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeBundleClickRequest(base::Seconds(1)),
+                           MakeBundleClickRequest(base::Seconds(2))),
+             result.GetCallback());
+  task_environment()->FastForwardBy(base::Milliseconds(10));
+  ASSERT_EQ(fake_chrome_render_frame_.executed_tool_count(), 1);
+
+  task_->Interrupt();
+  task_environment()->FastForwardBy(base::Milliseconds(50));
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 1);
+  EXPECT_FALSE(result.IsReady());
+
+  task_->Uninterrupt(ActorTask::State::kActing);
+  ExpectOkResult(result);
+  EXPECT_EQ(fake_chrome_render_frame_.executed_tool_count(), 2);
 }
 
 class ExecutionEngineNavigationGatingTest : public ExecutionEngineTest {
@@ -2418,6 +3170,220 @@ TEST_F(ExecutionEngineNavigationGatingTest,
                                  /*sample=*/true, /*expected_bucket_count=*/1);
 }
 
+TEST_F(ExecutionEngineNavigationGatingTest,
+       ShouldDeferNavigation_ErrorDocumentPreservesPriorNonErrorOrigin) {
+  const GURL kInitialUrl("https://a.test/");
+  const GURL kErrorDestinationUrl("https://b.test/");
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
+                                                             kInitialUrl);
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
+  ASSERT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kInitialUrl));
+
+  // Commit an error document at a different origin; the tracked non-error
+  // origin must stay `kInitialUrl`, including across task pause and resume.
+  task_->Pause(/*from_actor=*/false);
+  content::NavigationSimulator::NavigateAndFailFromBrowser(
+      web_contents(), kErrorDestinationUrl, net::ERR_TOO_MANY_REDIRECTS);
+  ASSERT_TRUE(main_rfh()->IsErrorDocument());
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kInitialUrl));
+  task_->Resume();
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kInitialUrl));
+
+  // Navigating back to the prior non-error origin is still allowed as same
+  // origin without re-prompting.
+  {
+    content::MockNavigationHandle same_origin_handle(kInitialUrl, main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(same_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kAllowed);
+    histograms_.ExpectBucketCount(
+        "Actor.NavigationGating.GatingDecision2",
+        ExecutionEngine::GatingDecision::kAllowSameOrigin, 1);
+  }
+
+  // Reloading the failed destination must not be treated as same-origin.
+  {
+    EXPECT_CALL(mock_actor_task_delegate_,
+                RequestToConfirmNavigation(
+                    _, url::Origin::Create(kErrorDestinationUrl), _))
+        .WillOnce(base::test::RunOnceCallback<2>(
+            webui::mojom::NavigationConfirmationResponse::New(
+                webui::mojom::ConfirmationRequestResult::NewPermissionGranted(
+                    false))));
+    content::MockNavigationHandle cross_origin_handle(kErrorDestinationUrl,
+                                                      main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(cross_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kOptimizationGuideBlock);
+    histograms_.ExpectBucketCount(
+        "Actor.NavigationGating.GatingDecision2",
+        ExecutionEngine::GatingDecision::kNeedsAsyncCheck, 1);
+    histograms_.ExpectBucketCount("Actor.NavigationGating.SameOriginSource",
+                                  false, 1);
+  }
+}
+
+TEST_F(ExecutionEngineNavigationGatingTest,
+       ShouldDeferNavigation_ErrorDocumentPreservesOriginAcrossPausedDiscard) {
+  const GURL kInitialUrl("https://a.test/");
+  const GURL kPausedNavUrl("https://c.test/");
+  const GURL kErrorDestinationUrl("https://b.test/");
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
+                                                             kInitialUrl);
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
+  ASSERT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kInitialUrl));
+
+  // Pause the task, then simulate a discard that replaces the tab's
+  // WebContents. Observation must follow the replacement WebContents.
+  task_->Pause(/*from_actor=*/false);
+  std::unique_ptr<content::WebContents> replacement_contents =
+      CreateTestWebContents();
+  content::WebContents* raw_replacement = replacement_contents.get();
+  web_contents()->AboutToBeDiscarded(raw_replacement);
+  ON_CALL(*GetTab(), GetContents)
+      .WillByDefault(testing::Return(raw_replacement));
+  SetContents(std::move(replacement_contents));
+
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kInitialUrl));
+
+  // Immediately after a legacy desktop discard, the replacement WebContents is
+  // an uncommitted empty document. `ShouldNavigationCommit()` must still use
+  // the preserved pre-discard non-error origin (`kInitialUrl`).
+  ASSERT_FALSE(main_rfh()->IsErrorDocument());
+  ASSERT_TRUE(main_rfh()->GetLastCommittedURL().is_empty());
+  ASSERT_TRUE(main_rfh()->GetLastCommittedOrigin().opaque());
+  {
+    content::MockNavigationHandle same_origin_handle(kInitialUrl, main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(same_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kAllowed);
+    histograms_.ExpectBucketCount(
+        "Actor.NavigationGating.GatingDecision2",
+        ExecutionEngine::GatingDecision::kAllowSameOrigin, 1);
+    histograms_.ExpectBucketCount("Actor.NavigationGating.SameOriginSource",
+                                  true, 1);
+  }
+  {
+    EXPECT_CALL(mock_actor_task_delegate_,
+                RequestToConfirmNavigation(
+                    _, url::Origin::Create(kErrorDestinationUrl), _))
+        .WillOnce(base::test::RunOnceCallback<2>(
+            webui::mojom::NavigationConfirmationResponse::New(
+                webui::mojom::ConfirmationRequestResult::NewPermissionGranted(
+                    false))));
+    content::MockNavigationHandle cross_origin_handle(kErrorDestinationUrl,
+                                                      main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(cross_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kOptimizationGuideBlock);
+    histograms_.ExpectBucketCount(
+        "Actor.NavigationGating.GatingDecision2",
+        ExecutionEngine::GatingDecision::kNeedsAsyncCheck, 1);
+    histograms_.ExpectBucketCount("Actor.NavigationGating.SameOriginSource",
+                                  false, 1);
+  }
+
+  // A non-error navigation on the replacement WebContents while paused updates
+  // the tracked origin, and a subsequent error document does not overwrite it.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
+                                                             kPausedNavUrl);
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kPausedNavUrl));
+
+  content::NavigationSimulator::NavigateAndFailFromBrowser(
+      web_contents(), kErrorDestinationUrl, net::ERR_TOO_MANY_REDIRECTS);
+  ASSERT_TRUE(main_rfh()->IsErrorDocument());
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kPausedNavUrl));
+
+  // Resuming while sitting on the error document keeps the tracked non-error
+  // origin intact.
+  task_->Resume();
+  EXPECT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents()),
+            url::Origin::Create(kPausedNavUrl));
+}
+
+TEST_F(ExecutionEngineNavigationGatingTest,
+       ShouldDeferNavigation_OpaquePrecursorPreservedAcrossErrorDocument) {
+  const GURL kPrecursorUrl("https://a.test/");
+  const GURL kErrorDestinationUrl("https://b.test/");
+
+  // Commit a non-error CSP-sandboxed document on `kPrecursorUrl` so the frame
+  // has an opaque origin carrying `kPrecursorUrl` as its precursor, then fail a
+  // cross-origin navigation to commit an error document.
+  {
+    auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
+        kPrecursorUrl, web_contents());
+    auto response_headers =
+        base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 200 OK");
+    response_headers->SetHeader("Content-Security-Policy", "sandbox");
+    navigation->SetResponseHeaders(response_headers);
+    navigation->Commit();
+  }
+  ASSERT_FALSE(main_rfh()->IsErrorDocument());
+  ASSERT_TRUE(main_rfh()->GetLastCommittedOrigin().opaque());
+  ASSERT_EQ(main_rfh()
+                ->GetLastCommittedOrigin()
+                .GetTupleOrPrecursorTupleIfOpaque()
+                .GetURL(),
+            kPrecursorUrl);
+
+  task_->AddActorSurface(ActorSurfaceHandle::From(GetTab()->GetHandle()),
+                         /*stop_task_on_detach=*/true, base::DoNothing());
+  ASSERT_TRUE(task_->GetLastCommittedNonErrorOrigin(web_contents()).opaque());
+  ASSERT_EQ(task_->GetLastCommittedNonErrorOrigin(web_contents())
+                .GetTupleOrPrecursorTupleIfOpaque()
+                .GetURL(),
+            kPrecursorUrl);
+
+  content::NavigationSimulator::NavigateAndFailFromBrowser(
+      web_contents(), kErrorDestinationUrl, net::ERR_CONNECTION_RESET);
+  ASSERT_TRUE(main_rfh()->IsErrorDocument());
+
+  // Navigating back to the precursor origin is still allowed as same-origin.
+  {
+    content::MockNavigationHandle same_origin_handle(kPrecursorUrl, main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(same_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kAllowed);
+    histograms_.ExpectBucketCount("Actor.NavigationGating.SameOriginSource",
+                                  true, 1);
+  }
+
+  // Reloading the failed destination must remain gated.
+  {
+    EXPECT_CALL(mock_actor_task_delegate_,
+                RequestToConfirmNavigation(
+                    _, url::Origin::Create(kErrorDestinationUrl), _))
+        .WillOnce(base::test::RunOnceCallback<2>(
+            webui::mojom::NavigationConfirmationResponse::New(
+                webui::mojom::ConfirmationRequestResult::NewPermissionGranted(
+                    false))));
+    content::MockNavigationHandle cross_origin_handle(kErrorDestinationUrl,
+                                                      main_rfh());
+    base::test::TestFuture<MayActOnUrlBlockReason> future;
+    task_->GetExecutionEngine().ShouldNavigationCommit(cross_origin_handle,
+                                                       future.GetCallback());
+    EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kOptimizationGuideBlock);
+    histograms_.ExpectBucketCount("Actor.NavigationGating.SameOriginSource",
+                                  false, 1);
+  }
+}
+
 class ExecutionEngineUrlGatingTest : public ChromeRenderViewHostTestHarness {
  public:
   ExecutionEngineUrlGatingTest() = default;
@@ -2430,6 +3396,10 @@ class ExecutionEngineUrlGatingTest : public ChromeRenderViewHostTestHarness {
         {});
 
     ChromeRenderViewHostTestHarness::SetUp();
+    // See ExecutionEngineTest::SetUp(). CheckUrl() navigates to localhost and
+    // IP literals, which also connect synchronously.
+    prefetch::SetPreloadPagesState(profile()->GetPrefs(),
+                                   prefetch::PreloadPagesState::kNoPreloading);
 
     mock_optimization_guide_keyed_service_ = static_cast<
         MockOptimizationGuideKeyedService*>(
@@ -2499,7 +3469,7 @@ class ExecutionEngineUrlGatingTest : public ChromeRenderViewHostTestHarness {
 
     task_policy_checker_.set_reason(enterprise_reason);
 
-    WaitTool::SetNoDelayForTesting();
+    base::AutoReset<bool> no_delay = WaitTool::SetNoDelayForTesting();
     std::unique_ptr<ToolRequest> tool_request = MakeWaitRequest(&tab_state.tab);
     ASSERT_TRUE(tool_request->RequiresUrlCheckInCurrentTab());
     ActResultFuture result;
@@ -2575,16 +3545,7 @@ class ExecutionEngineUrlGatingTest : public ChromeRenderViewHostTestHarness {
   base::ScopedTempDir temp_dir_;
 };
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_LocalhostPromptsForUserConfirmation \
-  DISABLED_LocalhostPromptsForUserConfirmation
-#else
-#define MAYBE_LocalhostPromptsForUserConfirmation \
-  LocalhostPromptsForUserConfirmation
-#endif
-TEST_F(ExecutionEngineUrlGatingTest,
-       MAYBE_LocalhostPromptsForUserConfirmation) {
+TEST_F(ExecutionEngineUrlGatingTest, LocalhostPromptsForUserConfirmation) {
   const GURL localhost_url("http://localhost/");
   EXPECT_CALL(mock_actor_task_delegate(),
               RequestToShowUserConfirmationDialog(
@@ -2620,13 +3581,7 @@ TEST_F(ExecutionEngineUrlGatingTest, AllowAboutBlank) {
   CheckUrl(GURL(url::kAboutBlankURL), true);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
-#define MAYBE_BlockIpAddress DISABLED_BlockIpAddress
-#else
-#define MAYBE_BlockIpAddress BlockIpAddress
-#endif
-TEST_F(ExecutionEngineUrlGatingTest, MAYBE_BlockIpAddress) {
+TEST_F(ExecutionEngineUrlGatingTest, BlockIpAddress) {
   CheckUrl(GURL("https://8.8.8.8/"), false);
   CheckUrl(GURL("https://[2001:4860:4860::8888]/"), false);
 }
@@ -2635,6 +3590,37 @@ TEST_F(ExecutionEngineUrlGatingTest, BlockNonHTTPScheme) {
   CheckUrl(GURL("file:///my_file"), false);
   CheckUrl(GURL("file://localhost/tmp"), false);
   CheckUrl(GURL(chrome::kChromeUIVersionURL), false);
+}
+
+TEST_F(ExecutionEngineUrlGatingTest, BlockBlobAndFilesystemWithHttpsOrigin) {
+  const GURL allowed_url("https://c.test/");
+  GetExecutionEngine().GetOriginGatingChecker().AllowNavigationTo(
+      url::Origin::Create(allowed_url), /*is_user_confirmed=*/true);
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
+                                                             allowed_url);
+  base::AutoReset<bool> no_delay = WaitTool::SetNoDelayForTesting();
+
+  for (const GURL& scheme_url :
+       {GURL("blob:https://c.test/1234-5678"),
+        GURL("filesystem:https://c.test/temporary/file.html")}) {
+    content::NavigationSimulator::NavigateAndCommitFromDocument(scheme_url,
+                                                                main_rfh());
+    TestTabState tab_state(web_contents());
+    std::unique_ptr<ToolRequest> tool_request = MakeWaitRequest(&tab_state.tab);
+    ActResultFuture result;
+    GetTask().Act(ToRequestList(tool_request), result.GetCallback());
+    ASSERT_EQ(result.Get().size(), 1u);
+    EXPECT_EQ(result.Get()[0].tool_result.deprecated_action_result()->code,
+              mojom::ActionResultCode::kActionsBlockedForScheme)
+        << scheme_url;
+
+    base::test::TestFuture<MayActOnUrlBlockReason> nav_decision;
+    GetExecutionEngine().IsAcceptableNavigationDestination(
+        scheme_url, nav_decision.GetCallback());
+    EXPECT_EQ(nav_decision.Get(), MayActOnUrlBlockReason::kWrongScheme)
+        << scheme_url;
+  }
 }
 
 TEST_F(ExecutionEngineUrlGatingTest, BlockInsecureHTTP) {
@@ -2814,7 +3800,8 @@ TEST_F(ExecutionEngineUrlGatingTest,
   EXPECT_EQ(allowed_settings.Get(), MayActOnUrlBlockReason::kWrongScheme);
 }
 
-TEST_F(ExecutionEngineUrlGatingTest, SafetyChecksForNextAction_AllowedByCache) {
+TEST_F(ExecutionEngineUrlGatingTest,
+       SafetyChecksForExecutingTool_AllowedByCache) {
   const GURL url("https://c.test/");
 
   base::test::ScopedFeatureList scoped_feature_list;
@@ -2832,8 +3819,25 @@ TEST_F(ExecutionEngineUrlGatingTest, SafetyChecksForNextAction_AllowedByCache) {
   CheckUrl(url, /*expected_allowed=*/true);
 }
 
+TEST_F(ExecutionEngineUrlGatingTest, GetTaskPolicyConfig_EmptyByDefault) {
+  EXPECT_FALSE(GetExecutionEngine().GetTaskPolicyConfig().has_value());
+}
+
 TEST_F(ExecutionEngineUrlGatingTest,
-       SafetyChecksForNextAction_PromptsForSensitiveSite) {
+       GetTaskPolicyConfig_ReturnsAssignedConfig) {
+  ExecutionEngine& engine = GetExecutionEngine();
+  origin_gating::TaskPolicyConfigSlot& slot =
+      engine.GetOriginGatingChecker().task_policy_config_slot();
+  slot.Assign(origin_gating::TaskPolicyConfig());
+
+  base::optional_ref<const origin_gating::TaskPolicyConfig> config =
+      engine.GetTaskPolicyConfig();
+  ASSERT_TRUE(config.has_value());
+  EXPECT_EQ(config.as_ptr(), &slot.value());
+}
+
+TEST_F(ExecutionEngineUrlGatingTest,
+       SafetyChecksForExecutingTool_PromptsForSensitiveSite) {
   const GURL url("https://c.test/");
 
   base::test::ScopedFeatureList scoped_feature_list;
@@ -2867,7 +3871,7 @@ TEST_F(ExecutionEngineUrlGatingTest,
 }
 
 TEST_F(ExecutionEngineUrlGatingTest,
-       SafetyChecksForNextAction_PromptsForSensitiveSiteFromCommandLine) {
+       SafetyChecksForExecutingTool_PromptsForSensitiveSiteFromCommandLine) {
   const GURL url("https://c.test/");
   const GURL sub_url("https://sub.c.test/");
   const GURL other_sub_url("https://sub.d.test/");
@@ -2985,6 +3989,77 @@ TEST_F(ExecutionEngineUrlGatingTest,
   EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kOptimizationGuideBlock);
 }
 
+TEST_F(ExecutionEngineUrlGatingTest,
+       ShouldDeferNavigation_ErrorDocumentSourceDoesNotAllowSameOrigin) {
+  const GURL destination_url("https://b.test/");
+
+  base::HistogramTester histogram_tester;
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(kGlicCrossOriginNavigationGating);
+
+  SetExpectedOptimizationGuideCall(
+      destination_url, optimization_guide::OptimizationGuideDecision::kFalse);
+
+  content::NavigationSimulator::NavigateAndFailFromBrowser(
+      web_contents(), destination_url, net::ERR_TOO_MANY_REDIRECTS);
+  ASSERT_TRUE(main_rfh()->IsErrorDocument());
+  ASSERT_EQ(main_rfh()
+                ->GetLastCommittedOrigin()
+                .GetTupleOrPrecursorTupleIfOpaque()
+                .GetURL(),
+            destination_url);
+
+  content::MockNavigationHandle navigation_handle(destination_url, main_rfh());
+
+  base::test::TestFuture<MayActOnUrlBlockReason> future;
+  GetExecutionEngine().ShouldNavigationCommit(navigation_handle,
+                                              future.GetCallback());
+
+  EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kOptimizationGuideBlock);
+  histogram_tester.ExpectUniqueSample(
+      "Actor.NavigationGating.GatingDecision2",
+      ExecutionEngine::GatingDecision::kNeedsAsyncCheck, 1);
+  histogram_tester.ExpectBucketCount(
+      "Actor.NavigationGating.GatingDecision2",
+      ExecutionEngine::GatingDecision::kAllowSameOrigin, 0);
+  histogram_tester.ExpectUniqueSample("Actor.NavigationGating.SameOriginSource",
+                                      false, 1);
+  histogram_tester.ExpectUniqueSample("Actor.NavigationGating.SameSiteSource",
+                                      false, 1);
+}
+
+TEST_F(ExecutionEngineUrlGatingTest,
+       ShouldDeferNavigation_ErrorDocumentReloadAllowedForCachedOrigin) {
+  const GURL destination_url("https://a.test/");
+
+  base::HistogramTester histogram_tester;
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(kGlicCrossOriginNavigationGating);
+
+  GetExecutionEngine().GetOriginGatingChecker().AllowNavigationTo(
+      url::Origin::Create(destination_url), /*is_user_confirmed=*/false);
+  SetExpectedOptimizationGuideCall(
+      destination_url, optimization_guide::OptimizationGuideDecision::kTrue);
+
+  content::NavigationSimulator::NavigateAndFailFromBrowser(
+      web_contents(), destination_url, net::ERR_CONNECTION_RESET);
+  ASSERT_TRUE(main_rfh()->IsErrorDocument());
+
+  content::MockNavigationHandle navigation_handle(destination_url, main_rfh());
+
+  base::test::TestFuture<MayActOnUrlBlockReason> future;
+  GetExecutionEngine().ShouldNavigationCommit(navigation_handle,
+                                              future.GetCallback());
+
+  EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kAllowed);
+  histogram_tester.ExpectUniqueSample(
+      "Actor.NavigationGating.GatingDecision2",
+      ExecutionEngine::GatingDecision::kNeedsAsyncCheck, 1);
+  histogram_tester.ExpectBucketCount(
+      "Actor.NavigationGating.GatingDecision2",
+      ExecutionEngine::GatingDecision::kAllowSameOrigin, 0);
+}
+
 struct MimeTestCase {
   std::optional<std::string_view> content_type_header;
   bool expected_allowed;
@@ -3084,8 +4159,6 @@ TEST_F(ExecutionEngineUrlGatingTest,
   EXPECT_EQ(future.Get(), MayActOnUrlBlockReason::kAllowed);
 }
 
-// TODO(crbug.com/480230075): Crashing on Android.
-#if !BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
 mojom::ExecuteJsResponsePtr MakeForgedExecuteJsResponse() {
   return mojom::ExecuteJsResponse::New(
       /*result=*/"bad\xFF\xFEutf8" + std::string(kExecuteJsMaxResultBytes, 'r'),
@@ -3294,7 +4367,267 @@ TEST_F(ExecutionEngineTest, ScriptToolHostStripsForgedExecuteJsResponse) {
   CopyExecuteJsResults(actions_result, action_results);
   EXPECT_EQ(actions_result.execute_js_results_size(), 0);
 }
-#endif  // !BUILDFLAG(SKIP_ANDROID_UNMIGRATED_ACTOR_FILES)
+
+class HoldingPolicyChecker : public NullEnterprisePolicyChecker {
+ public:
+  void ValidateContentSentToRenderer(
+      content::RenderFrameHost* frame,
+      const std::string& content,
+      ContentValidationCallback callback) const override {
+    held_callback_ = std::move(callback);
+    if (on_held_) {
+      std::move(on_held_).Run();
+    }
+  }
+
+  void WaitForValidationCall(base::OnceClosure on_held) {
+    on_held_ = std::move(on_held);
+  }
+
+  void CompleteValidation(ContentValidationReason reason) {
+    ASSERT_TRUE(held_callback_);
+    std::move(held_callback_).Run(reason);
+  }
+
+ private:
+  mutable ContentValidationCallback held_callback_;
+  mutable base::OnceClosure on_held_;
+};
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateFrameSwapped) {
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeaturesAndParameters(
+      /*enabled_features=*/
+      {{features::kGlicActorSplitValidateAndExecute, {}},
+       {features::kGlicActorUiMagicCursor, {}},
+       {::features::kRenderDocument, {{"level", "all-frames"}}}},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  content::RenderFrameHost* old_rfh = main_rfh();
+
+  FakeChromeRenderFrame fake_render_frame;
+  base::RunLoop init_loop;
+  fake_render_frame.HoldNextInitializeTool(init_loop.QuitClosure());
+  fake_render_frame.OverrideBinder(old_rfh);
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             result.GetCallback());
+  init_loop.Run();
+  EXPECT_FALSE(result.IsReady());
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/page2"));
+  ASSERT_NE(main_rfh(), old_rfh);
+
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kFrameWentAway);
+  EXPECT_EQ(fake_render_frame.cancel_tool_calls(), 1);
+
+  fake_render_frame.OverrideBinder(main_rfh());
+  ActResultFuture followup_result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             followup_result.GetCallback());
+  ExpectOkResult(followup_result);
+}
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateTimeout) {
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeatures(
+      /*enabled_features=*/{features::kGlicActorSplitValidateAndExecute,
+                            features::kGlicActorUiMagicCursor},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+
+  FakeChromeRenderFrame fake_render_frame;
+  base::RunLoop init_loop;
+  fake_render_frame.HoldNextInitializeTool(init_loop.QuitClosure());
+  fake_render_frame.OverrideBinder(main_rfh());
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             result.GetCallback());
+  init_loop.Run();
+  EXPECT_FALSE(result.IsReady());
+
+  task_environment()->FastForwardBy(kActorPageToolTimeoutParam.Get());
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kToolTimeout);
+  EXPECT_EQ(fake_render_frame.cancel_tool_calls(), 1);
+}
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateFrameCrashed) {
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeatures(
+      /*enabled_features=*/{features::kGlicActorSplitValidateAndExecute,
+                            features::kGlicActorUiMagicCursor},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+
+  FakeChromeRenderFrame fake_render_frame;
+  base::RunLoop init_loop;
+  fake_render_frame.HoldNextInitializeTool(init_loop.QuitClosure());
+  fake_render_frame.OverrideBinder(main_rfh());
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             result.GetCallback());
+  init_loop.Run();
+  EXPECT_FALSE(result.IsReady());
+
+  process()->SimulateCrash();
+  ASSERT_TRUE(web_contents()->IsCrashed());
+
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kRendererCrashed);
+}
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateSubframeStateChanged) {
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->AppendSwitch(
+      ::switches::kSitePerProcess);
+
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeaturesAndParameters(
+      /*enabled_features=*/
+      {{features::kGlicActorSplitValidateAndExecute, {}},
+       {features::kGlicActorUiMagicCursor, {}},
+       {::features::kRenderDocument, {{"level", "all-frames"}}}},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      GURL("http://127.0.0.1/"), subframe);
+  ASSERT_TRUE(subframe);
+  ASSERT_NE(subframe->GetRenderWidgetHost(), main_rfh()->GetRenderWidgetHost());
+
+  content::WeakDocumentPtr subframe_doc = subframe->GetWeakDocumentPtr();
+  FakeChromeRenderFrame fake_render_frame;
+  base::RunLoop init_loop;
+  fake_render_frame.HoldNextInitializeTool(init_loop.QuitClosure());
+  fake_render_frame.OverrideBinder(subframe);
+
+  std::string document_identifier =
+      *optimization_guide::DocumentIdentifierUserData::GetDocumentIdentifier(
+          subframe->GetGlobalFrameToken());
+  std::unique_ptr<ToolRequest> action = std::make_unique<ClickToolRequest>(
+      ActorSurfaceHandle::From(GetTab()->GetHandle()),
+      actor::DomNode{.node_id = kFakeContentNodeId,
+                     .document_identifier = document_identifier},
+      mojom::ClickType::kLeft, mojom::ClickCount::kSingle);
+
+  ActResultFuture result;
+  task_->Act(ToRequestList(std::move(action)), result.GetCallback());
+  init_loop.Run();
+  EXPECT_FALSE(result.IsReady());
+
+  // Navigating the main frame swaps the main RFH while keeping the old tree
+  // alive in an inactive state, so only RenderFrameHostStateChanged notifies
+  // the subframe observer.
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/page2"));
+  ASSERT_TRUE(subframe_doc.AsRenderFrameHostIfValid());
+  ASSERT_FALSE(subframe_doc.AsRenderFrameHostIfValid()->IsActive());
+
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kFrameWentAway);
+  EXPECT_EQ(fake_render_frame.cancel_tool_calls(), 1);
+}
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateContentScanFrameInactive) {
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeaturesAndParameters(
+      /*enabled_features=*/
+      {{enterprise_connectors::kGlicBulkDataEntrySupport, {}},
+       {features::kGlicActorSplitValidateAndExecute, {}},
+       {features::kGlicActorUiMagicCursor, {}},
+       {::features::kRenderDocument, {{"level", "all-frames"}}}},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+  content::RenderFrameHost* old_rfh = main_rfh();
+  content::WeakDocumentPtr old_doc = old_rfh->GetWeakDocumentPtr();
+
+  FakeChromeRenderFrame fake_render_frame;
+  fake_render_frame.OverrideBinder(old_rfh);
+
+  HoldingPolicyChecker holding_checker;
+  base::RunLoop scan_loop;
+  holding_checker.WaitForValidationCall(scan_loop.QuitClosure());
+  std::unique_ptr<ActorTask> scan_task =
+      CreateTaskWithPolicyChecker(TaskId(2), &holding_checker);
+  base::ScopedClosureRunner stop_scan_task(
+      base::BindLambdaForTesting([&] { scan_task->Stop(kTabDetached); }));
+
+  std::string document_identifier =
+      *optimization_guide::DocumentIdentifierUserData::GetDocumentIdentifier(
+          old_rfh->GetGlobalFrameToken());
+  std::unique_ptr<ToolRequest> action = std::make_unique<TypeToolRequest>(
+      ActorSurfaceHandle::From(GetTab()->GetHandle()),
+      actor::DomNode{.node_id = kFakeContentNodeId,
+                     .document_identifier = document_identifier},
+      "hello", /*follow_by_enter=*/false, TypeToolRequest::Mode::kReplace);
+
+  ActResultFuture result;
+  scan_task->Act(ToRequestList(std::move(action)), result.GetCallback());
+  scan_loop.Run();
+  EXPECT_FALSE(result.IsReady());
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/page2"));
+  ASSERT_NE(main_rfh(), old_rfh);
+  ASSERT_TRUE(old_doc.AsRenderFrameHostIfValid());
+  ASSERT_FALSE(old_doc.AsRenderFrameHostIfValid()->IsActive() &&
+               old_doc.AsRenderFrameHostIfValid()->IsRenderFrameLive());
+
+  holding_checker.CompleteValidation(
+      EnterprisePolicyChecker::ContentValidationReason::kAllowed);
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kFrameWentAway);
+  EXPECT_EQ(fake_render_frame.initialize_tool_calls(), 0);
+}
+
+TEST_F(ExecutionEngineTest, PageToolSplitModeValidateOkErrorResult) {
+  base::test::ScopedFeatureList split_features;
+  split_features.InitWithFeatures(
+      /*enabled_features=*/{features::kGlicActorSplitValidateAndExecute,
+                            features::kGlicActorUiMagicCursor},
+      /*disabled_features=*/{});
+
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("http://localhost/"));
+
+  FakeChromeRenderFrame fake_render_frame;
+  fake_render_frame.SetNextInitializeToolResult(
+      mojom::InitializeToolResult::NewErrorResult(MakeOkResult()));
+  fake_render_frame.OverrideBinder(main_rfh());
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  ActResultFuture result;
+  task_->Act(ToRequestList(MakeClickCallback(kFakeContentNodeId).Run()),
+             result.GetCallback());
+
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(result.IsReady());
+  ExpectErrorResult(result, mojom::ActionResultCode::kFrameWentAway);
+  EXPECT_TRUE(bad_message_observer.got_bad_message());
+  EXPECT_EQ(fake_render_frame.executed_tool_count(), 0);
+}
 
 }  // namespace
 

@@ -5,12 +5,16 @@
 #include "chrome/browser/glic/host/glic_guest_observer.h"
 
 #include <memory>
+#include <utility>
+#include <vector>
 
+#include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/run_loop.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/glic/host/glic_pwc_policy_delegate.h"
 #include "chrome/browser/glic/host/guest_util.h"
-#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/test_support/fake_web_contents_manager.h"
 #include "chrome/browser/pwc/privileged_web_contents.h"
 #include "chrome/browser/pwc/pwc_component_policy.h"
@@ -23,13 +27,64 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/navigation_simulator.h"
+#include "mojo/public/cpp/bindings/associated_receiver_set.h"
+#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
+#include "mojo/public/cpp/bindings/scoped_interface_endpoint_handle.h"
 #include "net/base/net_errors.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+#include "third_party/blink/public/mojom/autoplay/autoplay.mojom.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
 namespace glic {
 namespace {
+
+class FakeAutoplayConfigurationClient
+    : public blink::mojom::AutoplayConfigurationClient {
+ public:
+  void OverrideOnFrame(content::RenderFrameHost* frame) {
+    frame->GetRemoteAssociatedInterfaces()->OverrideBinderForTesting(
+        blink::mojom::AutoplayConfigurationClient::Name_,
+        base::BindRepeating(&FakeAutoplayConfigurationClient::Bind,
+                            base::Unretained(this)));
+  }
+
+  // blink::mojom::AutoplayConfigurationClient:
+  void AddAutoplayFlags(const url::Origin& origin, int32_t flags) override {
+    granted_calls_.emplace_back(origin, flags);
+    if (quit_closure_) {
+      std::move(quit_closure_).Run();
+    }
+  }
+
+  std::pair<url::Origin, int32_t> WaitForNextCall() {
+    if (consumed_calls_ >= granted_calls_.size()) {
+      base::RunLoop run_loop;
+      quit_closure_ = run_loop.QuitClosure();
+      run_loop.Run();
+    }
+    return granted_calls_[consumed_calls_++];
+  }
+
+  const std::vector<std::pair<url::Origin, int32_t>>& granted_calls() const {
+    return granted_calls_;
+  }
+
+ private:
+  void Bind(mojo::ScopedInterfaceEndpointHandle handle) {
+    receivers_.Add(this,
+                   mojo::PendingAssociatedReceiver<
+                       blink::mojom::AutoplayConfigurationClient>(
+                       std::move(handle)));
+  }
+
+  mojo::AssociatedReceiverSet<blink::mojom::AutoplayConfigurationClient>
+      receivers_;
+  std::vector<std::pair<url::Origin, int32_t>> granted_calls_;
+  size_t consumed_calls_ = 0;
+  base::OnceClosure quit_closure_;
+};
 
 class GlicGuestObserverTest : public ChromeRenderViewHostTestHarness {
  public:
@@ -46,62 +101,74 @@ class GlicGuestObserverTest : public ChromeRenderViewHostTestHarness {
 
  protected:
   base::test::ScopedFeatureList scoped_feature_list_;
+  FakeAutoplayConfigurationClient autoplay_client_;
 };
 
 TEST_F(GlicGuestObserverTest, GrantsAutoplayForGuestOrigin) {
-  base::HistogramTester histogram_tester;
   auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
       GURL("https://gemini.google.com/app"), web_contents());
   navigation->ReadyToCommit();
+  autoplay_client_.OverrideOnFrame(
+      navigation->GetNavigationHandle()->GetRenderFrameHost());
   GrantAutoplayPermissions(navigation->GetNavigationHandle());
   navigation->Commit();
 
-  // Expect WebViewAutoPlayProgress::kAutoPlayGrantedForPrimaryRFH (1).
-  histogram_tester.ExpectUniqueSample("Glic.Host.WebView.AutoPlay", 1, 1);
+  EXPECT_EQ(autoplay_client_.WaitForNextCall(),
+            std::make_pair(
+                url::Origin::Create(GURL("https://gemini.google.com")),
+                blink::mojom::kAutoplayFlagForceAllow));
+  EXPECT_EQ(autoplay_client_.granted_calls().size(), 1u);
 }
 
 TEST_F(GlicGuestObserverTest, GrantsAutoplayForCorpOrigin) {
-  base::HistogramTester histogram_tester;
   auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
       GURL("https://gemini.corp.google.com/app"), web_contents());
   navigation->ReadyToCommit();
+  autoplay_client_.OverrideOnFrame(
+      navigation->GetNavigationHandle()->GetRenderFrameHost());
   GrantAutoplayPermissions(navigation->GetNavigationHandle());
   navigation->Commit();
 
-  // Expect WebViewAutoPlayProgress::kAutoPlayGrantedForPrimaryRFH (1).
-  histogram_tester.ExpectUniqueSample("Glic.Host.WebView.AutoPlay", 1, 1);
+  EXPECT_EQ(autoplay_client_.WaitForNextCall(),
+            std::make_pair(
+                url::Origin::Create(GURL("https://gemini.corp.google.com")),
+                blink::mojom::kAutoplayFlagForceAllow));
+  EXPECT_EQ(autoplay_client_.granted_calls().size(), 1u);
 }
 
 TEST_F(GlicGuestObserverTest, DoesNotGrantAutoplayForDisallowedOrigin) {
-  base::HistogramTester histogram_tester;
   auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
       GURL("https://evil.com"), web_contents());
   navigation->ReadyToCommit();
+  autoplay_client_.OverrideOnFrame(
+      navigation->GetNavigationHandle()->GetRenderFrameHost());
   GrantAutoplayPermissions(navigation->GetNavigationHandle());
   navigation->Commit();
+  base::RunLoop().RunUntilIdle();
 
-  histogram_tester.ExpectTotalCount("Glic.Host.WebView.AutoPlay", 0);
+  EXPECT_TRUE(autoplay_client_.granted_calls().empty());
 }
 
 TEST_F(GlicGuestObserverTest, DoesNotGrantAutoplayForSubframe) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("https://gemini.google.com/app"));
 
-  base::HistogramTester histogram_tester;
   content::RenderFrameHost* subframe =
       content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
   auto subframe_simulator =
       content::NavigationSimulator::CreateRendererInitiated(
           GURL("https://gemini.google.com/subframe"), subframe);
   subframe_simulator->ReadyToCommit();
+  autoplay_client_.OverrideOnFrame(
+      subframe_simulator->GetNavigationHandle()->GetRenderFrameHost());
   GrantAutoplayPermissions(subframe_simulator->GetNavigationHandle());
   subframe_simulator->Commit();
+  base::RunLoop().RunUntilIdle();
 
-  histogram_tester.ExpectTotalCount("Glic.Host.WebView.AutoPlay", 0);
+  EXPECT_TRUE(autoplay_client_.granted_calls().empty());
 }
 
-TEST_F(GlicGuestObserverTest, RecordsMetricsWhenNoWebviewEnabled) {
-  base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
+TEST_F(GlicGuestObserverTest, RecordsMetrics) {
   FakeWebContentsManager contents_manager;
   GlicGuestObserver::CreateForWebContents(*web_contents(), contents_manager);
 
@@ -118,22 +185,7 @@ TEST_F(GlicGuestObserverTest, RecordsMetricsWhenNoWebviewEnabled) {
   histogram_tester.ExpectTotalCount("Glic.Contents.LoadCompleteTime", 1);
 }
 
-TEST_F(GlicGuestObserverTest, DoesNotRecordMetricsWhenNoWebviewDisabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(features::kGlicNoWebview);
-  FakeWebContentsManager contents_manager;
-  GlicGuestObserver::CreateForWebContents(*web_contents(), contents_manager);
-
-  base::HistogramTester histogram_tester;
-  content::NavigationSimulator::NavigateAndCommitFromBrowser(
-      web_contents(), GURL("https://gemini.google.com/app"));
-
-  histogram_tester.ExpectTotalCount("Glic.Contents.NavigationCommitTime", 0);
-  histogram_tester.ExpectTotalCount("Glic.Contents.LoadCompleteTime", 0);
-}
-
 TEST_F(GlicGuestObserverTest, DoesNotRecordMetricsForSubframeNavigation) {
-  base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("https://gemini.google.com/app"));
 
@@ -153,7 +205,6 @@ TEST_F(GlicGuestObserverTest, DoesNotRecordMetricsForSubframeNavigation) {
 }
 
 TEST_F(GlicGuestObserverTest, DoesNotRecordMetricsForSameDocument) {
-  base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
   FakeWebContentsManager contents_manager;
   GlicGuestObserver::CreateForWebContents(*web_contents(), contents_manager);
 
@@ -176,7 +227,6 @@ TEST_F(GlicGuestObserverTest, DoesNotRecordMetricsForSameDocument) {
 
 TEST_F(GlicGuestObserverTest,
        DoesNotRecordMetricsForErrorPageAndRecoversOnSuccessfulReload) {
-  base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
   FakeWebContentsManager contents_manager;
   GlicGuestObserver::CreateForWebContents(*web_contents(), contents_manager);
 
@@ -229,7 +279,6 @@ TEST_F(GlicGuestObserverTest,
 
 TEST_F(GlicGuestObserverTest,
        DoesNotTagUnnavigatedPrivilegedPlaceholderAndTagsSpeculativeMainFrame) {
-  base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
   auto pwc = pwc::PrivilegedWebContents::Create(
       pwc::PrivilegedComponent::kGlic, profile(),
       std::make_unique<GlicPwcPolicyDelegate>(profile()));
@@ -295,48 +344,39 @@ TEST_F(GlicGuestObserverTest,
 }
 
 TEST_F(GlicGuestObserverTest,
-       PrepareGlicGuestWebContentsTagsPrivilegedOrGuestProcessByMode) {
+       PrepareGlicGuestWebContentsTagsPrivilegedProcess) {
   FakeWebContentsManager contents_manager;
 
-  // In NoWebview mode, an already-navigated privileged guest process is tagged
-  // immediately by PrepareGlicGuestWebContents().
-  {
-    base::test::ScopedFeatureList feature_list(features::kGlicNoWebview);
-    auto pwc = pwc::PrivilegedWebContents::Create(
-        pwc::PrivilegedComponent::kGlic, profile(),
-        std::make_unique<GlicPwcPolicyDelegate>(profile()));
-    content::NavigationSimulator::NavigateAndCommitFromBrowser(
-        pwc->web_contents(), GURL("https://gemini.google.com/app"));
-    ASSERT_TRUE(pwc->web_contents()
-                    ->GetPrimaryMainFrame()
-                    ->GetProcess()
-                    ->IsPrivileged());
+  // A non-privileged WebContents process is not tagged.
+  PrepareGlicGuestWebContents(*web_contents(), contents_manager);
+  EXPECT_FALSE(IsProcessHostForGlic(main_rfh()->GetProcess()));
 
-    PrepareGlicGuestWebContents(*pwc->web_contents(), contents_manager);
-    EXPECT_TRUE(IsProcessHostForGlic(
-        pwc->web_contents()->GetPrimaryMainFrame()->GetProcess()));
-  }
-
-  // In <webview> mode, only IsForGuestsOnly() processes are tagged by
+  // An already-navigated privileged guest process is tagged immediately by
   // PrepareGlicGuestWebContents().
+  auto pwc = pwc::PrivilegedWebContents::Create(
+      pwc::PrivilegedComponent::kGlic, profile(),
+      std::make_unique<GlicPwcPolicyDelegate>(profile()));
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      pwc->web_contents(), GURL("https://gemini.google.com/app"));
+  ASSERT_TRUE(
+      pwc->web_contents()->GetPrimaryMainFrame()->GetProcess()->IsPrivileged());
+
+  PrepareGlicGuestWebContents(*pwc->web_contents(), contents_manager);
+  EXPECT_TRUE(IsProcessHostForGlic(
+      pwc->web_contents()->GetPrimaryMainFrame()->GetProcess()));
+}
+
+TEST_F(GlicGuestObserverTest, DetachesWhenContentsManagerIsDestroyed) {
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndDisableFeature(features::kGlicNoWebview);
-
-    PrepareGlicGuestWebContents(*web_contents(), contents_manager);
-    EXPECT_FALSE(IsProcessHostForGlic(main_rfh()->GetProcess()));
-
-    auto guest_site_instance = content::SiteInstance::CreateForGuest(
-        profile(), GetGlicStoragePartitionConfig(profile()));
-    auto guest_wc = content::WebContents::Create(
-        content::WebContents::CreateParams(profile(), guest_site_instance));
-    ASSERT_TRUE(
-        guest_wc->GetPrimaryMainFrame()->GetProcess()->IsForGuestsOnly());
-
-    PrepareGlicGuestWebContents(*guest_wc, contents_manager);
-    EXPECT_TRUE(
-        IsProcessHostForGlic(guest_wc->GetPrimaryMainFrame()->GetProcess()));
+    FakeWebContentsManager contents_manager;
+    GlicGuestObserver::CreateForWebContents(*web_contents(), contents_manager);
+    EXPECT_TRUE(IsGlicGuest(web_contents()));
+    EXPECT_EQ(GetContentsManagerForWebContents(web_contents()),
+              &contents_manager);
   }
+
+  EXPECT_FALSE(IsGlicGuest(web_contents()));
+  EXPECT_EQ(GetContentsManagerForWebContents(web_contents()), nullptr);
 }
 
 }  // namespace

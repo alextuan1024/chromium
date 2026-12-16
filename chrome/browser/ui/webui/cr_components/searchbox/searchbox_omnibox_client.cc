@@ -4,6 +4,10 @@
 
 #include "chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_client.h"
 
+#include <memory>
+#include <optional>
+
+#include "base/functional/callback.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
 #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
@@ -12,17 +16,21 @@
 #include "chrome/browser/predictors/autocomplete_action_predictor.h"
 #include "chrome/browser/predictors/autocomplete_action_predictor_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
 #include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/browser/ui/bookmarks/bookmark_stats.h"
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
+#include "chrome/browser/ui/webui/cr_components/searchbox/searchbox_utils.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "components/prefs/pref_service.h"
 #include "components/safe_browsing/buildflags.h"
 #include "components/search_engines/template_url_service.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/page_navigator.h"
 #include "extensions/buildflags/buildflags.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
@@ -133,8 +141,11 @@ gfx::Image SearchboxOmniboxClient::GetFaviconForPageUrl(
 }
 
 void SearchboxOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
-  predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_)
-      ->OnOmniboxOpenedUrl(*log);
+  if (auto* action_predictor =
+          predictors::AutocompleteActionPredictorFactory::GetForProfile(
+              profile_)) {
+    action_predictor->OnOmniboxOpenedUrl(*log);
+  }
 }
 
 void SearchboxOmniboxClient::OnAutocompleteAccept(
@@ -158,19 +169,54 @@ void SearchboxOmniboxClient::OnAutocompleteAccept(
   }
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
-  web_contents_->OpenURL(content::OpenURLParams::CreateBrowserInitiated(
-                             destination_url, disposition, transition),
-                         /*navigation_handle_callback=*/{});
+  content::OpenURLParams open_url_params =
+      content::OpenURLParams::CreateBrowserInitiated(destination_url,
+                                                     disposition, transition);
+  if (std::optional<page_load_metrics::NavigationInitiator> initiator =
+          GetNavigationInitiator()) {
+    open_url_params.navigation_ui_data =
+        std::make_unique<ChromeNavigationUIData>(*initiator);
+  }
+
+  // `web_contents_` hosts the WebUI that owns `this`, so the navigation must
+  // not run on this stack; see `OpenUrlAsync()`.
+  OpenUrlAsync(
+      web_contents_, open_url_params,
+      GetAutocompleteAcceptNavigationCallback(disposition, match_type));
 }
 
 void SearchboxOmniboxClient::OpenUrl(
     GURL gurl,
     ui::mojom::WindowOpenDisposition disposition) {
-  web_contents_->OpenURL(content::OpenURLParams::CreateBrowserInitiated(
-                             gurl, disposition, ui::PAGE_TRANSITION_GENERATED),
-                         /*navigation_handle_callback=*/{});
+  content::OpenURLParams open_url_params =
+      content::OpenURLParams::CreateBrowserInitiated(
+          gurl, disposition, ui::PAGE_TRANSITION_GENERATED);
+  if (std::optional<page_load_metrics::NavigationInitiator> initiator =
+          GetNavigationInitiator()) {
+    open_url_params.navigation_ui_data =
+        std::make_unique<ChromeNavigationUIData>(*initiator);
+  }
+
+  // `web_contents_` hosts the WebUI that owns `this`, so the navigation must
+  // not run on this stack; see `OpenUrlAsync()`.
+  OpenUrlAsync(web_contents_, open_url_params,
+               /*navigation_handle_callback=*/{});
 }
 
 base::WeakPtr<OmniboxClient> SearchboxOmniboxClient::AsWeakPtr() {
   return weak_factory_.GetWeakPtr();
+}
+
+std::optional<page_load_metrics::NavigationInitiator>
+SearchboxOmniboxClient::GetNavigationInitiator() const {
+  // TODO(crbug.com/589816516): Make this pure virtual once all subclasses
+  // specify their `NavigationInitiator` (or explicitly opt out).
+  return std::nullopt;
+}
+
+base::OnceCallback<void(content::NavigationHandle&)>
+SearchboxOmniboxClient::GetAutocompleteAcceptNavigationCallback(
+    ui::mojom::WindowOpenDisposition disposition,
+    omnibox::AutocompleteMatchType match_type) const {
+  return {};
 }

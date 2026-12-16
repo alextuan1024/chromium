@@ -57,7 +57,8 @@ class CONTENT_EXPORT ClearSiteDataHandler {
                             blink::mojom::ConsoleMessageLevel level);
 
     // Outputs stored messages to the console of the target navigation or
-    // document.
+    // document, restricting delivery to documents of the same origin as each
+    // message's URL (or isolated error pages for navigations).
     virtual void OutputMessages(
         NavigationOrDocumentHandle* navigation_or_document);
 
@@ -89,6 +90,7 @@ class CONTENT_EXPORT ClearSiteDataHandler {
       int load_flags,
       const std::optional<net::CookiePartitionKey> cookie_partition_key,
       const std::optional<blink::StorageKey> storage_key,
+      bool storage_partition_unknown,
       bool partitioned_state_allowed_only,
       base::OnceClosure callback);
 
@@ -110,6 +112,7 @@ class CONTENT_EXPORT ClearSiteDataHandler {
       int load_flags,
       const std::optional<net::CookiePartitionKey> cookie_partition_key,
       const std::optional<blink::StorageKey> storage_key,
+      bool storage_partition_unknown,
       bool partitioned_state_allowed_only,
       base::OnceClosure callback,
       std::unique_ptr<ConsoleMessagesDelegate> delegate);
@@ -198,6 +201,12 @@ class CONTENT_EXPORT ClearSiteDataHandler {
   // The storage key for which we need to clear partitioned storage when we
   // receive the Clear-Site-Data header.
   const std::optional<blink::StorageKey> storage_key_;
+
+  // True if it's unknown whether the response was received in a first- or
+  // third-party context. Partitioned data (e.g. storage) is then not cleared,
+  // as the partition to clear can't be determined. `storage_key_` must be
+  // `std::nullopt` in this case.
+  const bool storage_partition_unknown_;
 
   // If third-party cookie blocking is enabled and applies to the response that
   // sent Clear-Site-Data.

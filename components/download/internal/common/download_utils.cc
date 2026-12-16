@@ -4,6 +4,8 @@
 
 #include "components/download/public/common/download_utils.h"
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +20,7 @@
 #include "base/numerics/safe_conversions.h"
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
@@ -36,6 +39,7 @@
 #include "net/http/http_request_headers.h"
 #include "net/http/http_status_code.h"
 #include "services/network/public/cpp/features.h"
+#include "services/network/public/cpp/header_util.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/origin.h"
@@ -45,6 +49,12 @@
 #include "base/android/android_info.h"
 #include "components/download/internal/common/android/download_collection_bridge.h"
 #include "components/download/internal/common/android/download_document_uri_bridge.h"
+#elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include "base/location.h"
+#include "base/threading/scoped_blocking_call.h"
+#include "base/win/scoped_handle.h"
 #endif  // BUILDFLAG(IS_ANDROID)
 
 namespace download {
@@ -90,6 +100,78 @@ DownloadItem::DownloadRenameResult RenameDownloadedFileForContentUri(
   return DownloadCollectionBridge::RenameDownloadUri(from_path, display_name)
              ? DownloadItem::DownloadRenameResult::SUCCESS
              : DownloadItem::DownloadRenameResult::FAILURE_NAME_INVALID;
+}
+#elif BUILDFLAG(IS_WIN)
+// Deletes `path` on Windows without following symlinks or junctions, clearing
+// `FILE_ATTRIBUTE_READONLY` on the opened handle if needed. Returns true if
+// `path` does not exist or is a directory.
+bool DeleteDownloadedFileWin(const base::FilePath& path) {
+  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                base::BlockingType::MAY_BLOCK);
+  base::win::ScopedHandle handle(::CreateFileW(
+      path.value().c_str(),
+      DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+      nullptr));
+  if (!handle.is_valid()) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return true;
+    }
+    handle.Set(::CreateFileW(
+        path.value().c_str(), DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!handle.is_valid()) {
+      const DWORD fallback_err = ::GetLastError();
+      if (fallback_err == ERROR_FILE_NOT_FOUND ||
+          fallback_err == ERROR_PATH_NOT_FOUND) {
+        return true;
+      }
+      if (fallback_err == ERROR_ACCESS_DENIED ||
+          fallback_err == ERROR_SHARING_VIOLATION) {
+        base::win::ScopedHandle attr_handle(::CreateFileW(
+            path.value().c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr));
+        FILE_BASIC_INFO attr_info = {};
+        if (attr_handle.is_valid() &&
+            ::GetFileInformationByHandleEx(attr_handle.get(), FileBasicInfo,
+                                           &attr_info, sizeof(attr_info)) &&
+            (attr_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  FILE_BASIC_INFO basic_info = {};
+  if (!::GetFileInformationByHandleEx(handle.get(), FileBasicInfo, &basic_info,
+                                      sizeof(basic_info))) {
+    return false;
+  }
+  // Make sure we only delete files.
+  if ((basic_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return true;
+  }
+  if ((basic_info.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+    FILE_BASIC_INFO update_info = {};
+    update_info.FileAttributes =
+        basic_info.FileAttributes & ~FILE_ATTRIBUTE_READONLY;
+    if (update_info.FileAttributes == 0) {
+      update_info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    ::SetFileInformationByHandle(handle.get(), FileBasicInfo, &update_info,
+                                 sizeof(update_info));
+  }
+  FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+  return ::SetFileInformationByHandle(handle.get(), FileDispositionInfo,
+                                      &disposition, sizeof(disposition)) != 0;
 }
 #endif  // BUILDFLAG(IS_ANDROID)
 
@@ -772,6 +854,7 @@ ResumeMode GetDownloadResumeMode(const GURL& url,
     case DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT:
     case DOWNLOAD_INTERRUPT_REASON_FILE_SAME_AS_SOURCE:
     case DOWNLOAD_INTERRUPT_REASON_LOCAL_DOWNLOAD_BLOCKED:
+    default:
       return ResumeMode::INVALID;
   }
   if (user_action_required && restart_required)
@@ -807,10 +890,18 @@ bool IsDownloadDone(const GURL& url,
 
 bool DeleteDownloadedFile(const base::FilePath& path) {
   DCHECK(GetDownloadTaskRunner()->RunsTasksInCurrentSequence());
+  if (path.ReferencesParent()) {
+    return false;
+  }
+#if BUILDFLAG(IS_WIN)
+  return DeleteDownloadedFileWin(path);
+#else
   // Make sure we only delete files.
-  if (base::DirectoryExists(path))
+  if (base::DirectoryExists(path)) {
     return true;
+  }
   return base::DeleteFile(path);
+#endif  // BUILDFLAG(IS_WIN)
 }
 
 DownloadItem::DownloadRenameResult RenameDownloadedFile(
@@ -972,6 +1063,158 @@ bool IsContentDispositionAttachmentInHead(
   return net::HttpContentDisposition(*response_head.headers,
                                      /*referrer_charset=*/std::string())
       .is_attachment();
+}
+
+DownloadDangerType SanitizePersistedDownloadDangerType(
+    DownloadDangerType danger_type,
+    DownloadItem::DownloadState state) {
+  switch (danger_type) {
+    case DOWNLOAD_DANGER_TYPE_USER_VALIDATED:
+    case DOWNLOAD_DANGER_TYPE_ALLOWLISTED_BY_POLICY:
+    case DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_SAFE:
+      return state == DownloadItem::COMPLETE
+                 ? danger_type
+                 : DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+    case DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS:
+    case DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE:
+    case DOWNLOAD_DANGER_TYPE_DANGEROUS_URL:
+    case DOWNLOAD_DANGER_TYPE_DANGEROUS_CONTENT:
+    case DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT:
+    case DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT:
+    case DOWNLOAD_DANGER_TYPE_DANGEROUS_HOST:
+    case DOWNLOAD_DANGER_TYPE_POTENTIALLY_UNWANTED:
+    case DOWNLOAD_DANGER_TYPE_ASYNC_SCANNING:
+    case DOWNLOAD_DANGER_TYPE_BLOCKED_PASSWORD_PROTECTED:
+    case DOWNLOAD_DANGER_TYPE_BLOCKED_TOO_LARGE:
+    case DOWNLOAD_DANGER_TYPE_SENSITIVE_CONTENT_WARNING:
+    case DOWNLOAD_DANGER_TYPE_SENSITIVE_CONTENT_BLOCK:
+    case DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_OPENED_DANGEROUS:
+    case DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING:
+    case DOWNLOAD_DANGER_TYPE_DANGEROUS_ACCOUNT_COMPROMISE:
+    case DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED:
+    case DOWNLOAD_DANGER_TYPE_PROMPT_FOR_LOCAL_PASSWORD_SCANNING:
+    case DOWNLOAD_DANGER_TYPE_ASYNC_LOCAL_PASSWORD_SCANNING:
+    case DOWNLOAD_DANGER_TYPE_BLOCKED_SCAN_FAILED:
+    case DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_GDRIVE:
+    case DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_ONEDRIVE:
+      return danger_type;
+    case DOWNLOAD_DANGER_TYPE_MAX:
+      return DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+  }
+  // Unknown, out-of-range, or deprecated numeric enum values (such as removed
+  // gap 18) fall through here.
+  return DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+}
+
+bool AreReceivedSlicesValid(
+    const std::vector<DownloadItem::ReceivedSlice>& slices,
+    int64_t received_bytes) {
+  if (slices.empty()) {
+    return true;
+  }
+  if (received_bytes <= 0) {
+    return false;
+  }
+  int64_t prev_end = 0;
+  int64_t total_slice_bytes = 0;
+  for (const auto& slice : slices) {
+    if (slice.offset < 0 || slice.received_bytes <= 0 ||
+        slice.offset < prev_end ||
+        slice.offset >
+            std::numeric_limits<int64_t>::max() - slice.received_bytes ||
+        total_slice_bytes >
+            std::numeric_limits<int64_t>::max() - slice.received_bytes) {
+      return false;
+    }
+    prev_end = slice.offset + slice.received_bytes;
+    total_slice_bytes += slice.received_bytes;
+  }
+  return total_slice_bytes == received_bytes;
+}
+
+bool IsValidPersistedDownloadPath(
+    const base::FilePath& path,
+    const std::optional<base::FilePath>& allowed_dir,
+    bool require_crdownload_extension) {
+  if (path.empty()) {
+    return true;
+  }
+#if BUILDFLAG(IS_ANDROID)
+  if (path.IsContentUri()) {
+    return true;
+  }
+#endif
+  if (!path.IsAbsolute() || path.ReferencesParent() ||
+      path.EndsWithSeparator() ||
+      path.value().contains(FILE_PATH_LITERAL('\0'))) {
+    return false;
+  }
+  if (require_crdownload_extension &&
+      !path.MatchesExtension(FILE_PATH_LITERAL(".crdownload"))) {
+    return false;
+  }
+  if (allowed_dir.has_value()) {
+    if (allowed_dir->empty()) {
+      return false;
+    }
+    if (!allowed_dir->StripTrailingSeparators().IsParent(path)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsCompatiblePartialResumeContinuation(
+    const net::HttpResponseHeaders& initial_headers,
+    const net::HttpResponseHeaders& candidate_headers) {
+  if (!network::IsSuccessfulStatus(initial_headers.response_code())) {
+    return false;
+  }
+  if (candidate_headers.response_code() != net::HTTP_PARTIAL_CONTENT) {
+    return false;
+  }
+  int64_t first_byte = -1;
+  int64_t last_byte = -1;
+  int64_t length = -1;
+  if (!candidate_headers.GetContentRangeFor206(&first_byte, &last_byte,
+                                               &length) ||
+      first_byte <= 0) {
+    return false;
+  }
+
+  if (auto initial_acao =
+          initial_headers.GetNormalizedHeader("Access-Control-Allow-Origin")) {
+    auto candidate_acao =
+        candidate_headers.GetNormalizedHeader("Access-Control-Allow-Origin");
+    if (!candidate_acao || *candidate_acao != *initial_acao) {
+      return false;
+    }
+  }
+  if (auto initial_acac = initial_headers.GetNormalizedHeader(
+          "Access-Control-Allow-Credentials")) {
+    auto candidate_acac = candidate_headers.GetNormalizedHeader(
+        "Access-Control-Allow-Credentials");
+    if (!candidate_acac ||
+        !base::EqualsCaseInsensitiveASCII(*candidate_acac, *initial_acac)) {
+      return false;
+    }
+  }
+
+  auto initial_etag = initial_headers.GetNormalizedHeader("ETag");
+  auto candidate_etag = candidate_headers.GetNormalizedHeader("ETag");
+  if (initial_etag && candidate_etag && *initial_etag != *candidate_etag) {
+    return false;
+  }
+  std::optional<std::string_view> initial_last_modified =
+      initial_headers.EnumerateHeader(nullptr, "Last-Modified");
+  std::optional<std::string_view> candidate_last_modified =
+      candidate_headers.EnumerateHeader(nullptr, "Last-Modified");
+  if (initial_last_modified && candidate_last_modified &&
+      *initial_last_modified != *candidate_last_modified) {
+    return false;
+  }
+
+  return true;
 }
 
 }  // namespace download

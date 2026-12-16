@@ -5,12 +5,15 @@
 #include "third_party/blink/renderer/core/annotation/annotation_agent_container_impl.h"
 
 #include <algorithm>
+#include <optional>
 
 #include "base/functional/callback.h"
 #include "base/trace_event/typed_macros.h"
 #include "base/types/pass_key.h"
 #include "components/shared_highlighting/core/common/disabled_sites.h"
 #include "components/shared_highlighting/core/common/shared_highlighting_features.h"
+#include "third_party/blink/public/common/dom/dom_node_id.h"
+#include "third_party/blink/public/mojom/dom/dom_node_id.mojom-blink.h"
 #include "third_party/blink/public/web/web_plugin.h"
 #include "third_party/blink/renderer/core/annotation/annotation_agent_generator.h"
 #include "third_party/blink/renderer/core/annotation/annotation_agent_impl.h"
@@ -49,7 +52,7 @@ String ToString(const mojom::blink::Selector& selector) {
     case mojom::blink::Selector::Tag::kSerializedSelector:
       return selector.get_serialized_selector();
     case mojom::blink::Selector::Tag::kNodeId:
-      return String::Number(selector.get_node_id());
+      return String::Number(selector.get_node_id()->value);
   }
 }
 }  // namespace
@@ -155,29 +158,59 @@ void AnnotationAgentContainerImpl::PerformInitialAttachments() {
     page_has_been_visible_ = true;
   }
 
-  for (Observer* observer : observers_) {
+  // Iterate over a snapshot so observers added or removed while notifying
+  // cannot invalidate the iteration.
+  HeapVector<Member<Observer>> observers(observers_);
+  for (Observer* observer : observers) {
     observer->WillPerformAttach();
   }
 
-  for (auto& agent : agents_) {
-    if (agent->NeedsAttachment()) {
-      // SharedHighlights must wait until the page has been made visible at
-      // least once before searching. See:
-      // https://wicg.github.io/scroll-to-text-fragment/#search-timing:~:text=If%20a%20UA,in%20background%20documents.
-      if (agent->GetType() == mojom::blink::AnnotationType::kSharedHighlight &&
-          !page_has_been_visible_) {
-        continue;
-      }
-
-      agent->Attach(PassKey());
+  // Attach() performs a synchronous search which may update style and layout
+  // and, in turn, run script. Script can add agents to (e.g. via a new text
+  // fragment navigation) or remove agents from `agents_`, so iterate over a
+  // copy rather than `agents_` itself. Agents added during the loop will be
+  // attached in a subsequent frame (CreateUnboundAgent schedules one).
+  HeapVector<Member<AnnotationAgentImpl>> agents(agents_);
+  for (AnnotationAgentImpl* agent : agents) {
+    // Script run from an earlier Attach() may have removed this agent, which
+    // clears its owning container.
+    if (agent->OwningContainer() != this) {
+      continue;
     }
+
+    if (!agent->NeedsAttachment()) {
+      continue;
+    }
+
+    // SharedHighlights must wait until the page has been made visible at
+    // least once before searching.
+    //
+    // See:
+    // https://wicg.github.io/scroll-to-text-fragment/#search-timing:~:text=If%20a%20UA,in%20background%20documents.
+    if (agent->GetType() == mojom::blink::AnnotationType::kSharedHighlight &&
+        !page_has_been_visible_) {
+      continue;
+    }
+
+    // Script run from an earlier Attach() may have detached the document or
+    // dirtied the lifecycle. In the latter case, remaining agents still need
+    // attachment and will be retried in the next frame.
+    if (!GetDocument().IsActive()) {
+      return;
+    }
+    if (!IsLifecycleCleanForAttachment()) {
+      ScheduleBeginMainFrame();
+      return;
+    }
+
+    agent->Attach(PassKey());
   }
 }
 
 AnnotationAgentImpl* AnnotationAgentContainerImpl::CreateUnboundAgent(
     mojom::blink::AnnotationType type,
     AnnotationSelector& selector,
-    std::optional<DOMNodeId> search_range_start_node_id) {
+    std::optional<DOMNodeIdType> search_range_start_node_id) {
   auto* agent_impl = MakeGarbageCollected<AnnotationAgentImpl>(
       *this, type, selector, search_range_start_node_id, PassKey());
   agents_.push_back(agent_impl);
@@ -213,7 +246,7 @@ void AnnotationAgentContainerImpl::CreateAgent(
     mojo::PendingReceiver<mojom::blink::AnnotationAgent> agent_receiver,
     mojom::blink::AnnotationType type,
     mojom::blink::SelectorPtr selector,
-    std::optional<DOMNodeId> search_range_start_node_id) {
+    mojom::blink::DOMNodeIdPtr search_range_start_node_id) {
   TRACE_EVENT("blink", "AnnotationAgentContainerImpl::CreateAgent", "type",
               ToString(type), "selector", ToString(*selector));
   DCHECK(GetSupplementable());
@@ -233,13 +266,17 @@ void AnnotationAgentContainerImpl::CreateAgent(
       }
       break;
     case mojom::blink::Selector::Tag::kNodeId:
-      annotation_selector =
-          MakeGarbageCollected<NodeAnnotationSelector>(selector->get_node_id());
+      annotation_selector = MakeGarbageCollected<NodeAnnotationSelector>(
+          DOMNodeIdType(selector->get_node_id()->value));
       break;
   }
 
-  auto* agent_impl = CreateUnboundAgent(type, *annotation_selector,
-                                        search_range_start_node_id);
+  std::optional<DOMNodeIdType> start_node_id;
+  if (search_range_start_node_id) {
+    start_node_id.emplace(search_range_start_node_id->value);
+  }
+  auto* agent_impl =
+      CreateUnboundAgent(type, *annotation_selector, start_node_id);
   agent_impl->Bind(std::move(host_remote), std::move(agent_receiver));
 }
 

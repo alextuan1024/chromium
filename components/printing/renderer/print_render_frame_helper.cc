@@ -18,6 +18,7 @@
 
 #include "base/check_is_test.h"
 #include "base/debug/alias.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/i18n/rtl.h"
 #include "base/json/json_writer.h"
@@ -50,6 +51,7 @@
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/pending_associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "printing/buildflags/buildflags.h"
 #include "printing/metafile_skia.h"
 #include "printing/mojom/print.mojom.h"
@@ -97,12 +99,42 @@
 #include "ui/gfx/geometry/rect_conversions.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/gfx/geometry/size_f.h"
+#include "url/gurl.h"
 
 using blink::web_pref::WebPreferences;
 
 namespace printing {
 
 namespace {
+
+// TODO(crbug.com/339982324): Remove this kill switch once the elision
+// behavior has shipped and no regressions are reported.
+BASE_FEATURE(kMiddleElidePrintedUrl, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// `formatted_url` is the `url_formatter::FormatUrl()` output print preview
+// hands to the renderer. FormatUrl drops the http:// scheme by default, so
+// retry the GURL parse with http:// prepended only for inputs that look
+// like scheme-less hierarchical URLs; otherwise non-hierarchical URLs with
+// an empty host (e.g. `data:`) would be reparsed into a different authority
+// and the footer could be rewritten to the wrong registrable domain.
+std::string ComputeFooterUrlRegistrableDomain(
+    const std::u16string& formatted_url) {
+  GURL url_for_psl(formatted_url);
+  if (!url_for_psl.is_valid() || url_for_psl.host().empty()) {
+    GURL retried(u"http://" + formatted_url);
+    // The scheme-less input must not parse into a URL that carries a
+    // userinfo component, which is what happens for `data:`, `mailto:`,
+    // etc. once `http://` is prepended.
+    if (!retried.is_valid() || retried.host().empty() ||
+        retried.has_username() || retried.has_password()) {
+      return std::string();
+    }
+    url_for_psl = std::move(retried);
+  }
+  return net::registry_controlled_domains::GetDomainAndRegistry(
+      url_for_psl,
+      net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+}
 
 #ifndef STATIC_ASSERT_ENUM
 #define STATIC_ASSERT_ENUM(a, b)                            \
@@ -606,6 +638,17 @@ void PrintHeaderAndFooter(cc::PaintCanvas* canvas,
   options.Set("pageNumber", base::checked_cast<int>(page_index + 1));
   options.Set("totalPages", base::checked_cast<int>(total_pages));
   options.Set("url", params.url);
+  if (base::FeatureList::IsEnabled(kMiddleElidePrintedUrl)) {
+    // The footer URL is rendered with CSS end-elision, which can hide the
+    // registrable domain behind a long attacker-controlled subdomain. Hand
+    // the PSL-derived registrable domain to the template so it can keep the
+    // meaningful end of the host visible when the URL does not fit.
+    std::string registrable_domain =
+        ComputeFooterUrlRegistrableDomain(params.url);
+    if (!registrable_domain.empty()) {
+      options.Set("registrableDomain", registrable_domain);
+    }
+  }
   std::u16string title = source_frame.GetDocument().Title().Utf16();
   options.Set("title", title.empty() ? params.title : title);
   options.Set("headerTemplate", params.header_template);
@@ -695,7 +738,8 @@ class HeaderAndFooterContext {
     return blink::WebLocalFrame::CreateMainFrame(
         web_view_, &frame_client_, nullptr, mojo::NullRemote(),
         blink::LocalFrameToken(), blink::DocumentToken(),
-        blink::InitiatorStateToken(), nullptr);
+        base::UnguessableToken::Create(), blink::InitiatorStateToken(),
+        nullptr);
   }
 
   void InitWebView() {
@@ -852,7 +896,8 @@ class PrepareFrameAndViewForPrint : public blink::WebViewClient,
   blink::WebLocalFrame* CreateChildFrame(
       blink::mojom::TreeScopeType scope,
       const blink::WebString& name,
-      const blink::WebString& fallback_name,
+      const blink::WebString& unique_name,
+      bool is_created_by_script,
       const blink::FramePolicy& frame_policy,
       const blink::WebFrameOwnerProperties& frame_owner_properties,
       blink::FrameOwnerElementType owner_type,
@@ -984,7 +1029,8 @@ void PrepareFrameAndViewForPrint::CopySelection(
   blink::WebView::ApplyWebPreferences(prefs, web_view);
   blink::WebLocalFrame* main_frame = blink::WebLocalFrame::CreateMainFrame(
       web_view, this, nullptr, mojo::NullRemote(), blink::LocalFrameToken(),
-      blink::DocumentToken(), blink::InitiatorStateToken(), nullptr);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), nullptr);
   frame_.Reset(main_frame);
   mojo::AssociatedRemote<blink::mojom::FrameWidget> frame_widget;
   mojo::PendingAssociatedReceiver<blink::mojom::FrameWidget>
@@ -1051,7 +1097,8 @@ void PrepareFrameAndViewForPrint::BindToFrame(
 blink::WebLocalFrame* PrepareFrameAndViewForPrint::CreateChildFrame(
     blink::mojom::TreeScopeType scope,
     const blink::WebString& name,
-    const blink::WebString& fallback_name,
+    const blink::WebString& unique_name,
+    bool is_created_by_script,
     const blink::FramePolicy& frame_policy,
     const blink::WebFrameOwnerProperties& frame_owner_properties,
     blink::FrameOwnerElementType frame_owner_type,
@@ -1146,6 +1193,7 @@ PrintRenderFrameHelper::PrintRenderFrameHelper(
     std::unique_ptr<Delegate> delegate)
     : content::RenderFrameObserver(render_frame),
       content::RenderFrameObserverTracker<PrintRenderFrameHelper>(render_frame),
+      blink::WebLocalFrameObserver(render_frame->GetWebFrame()),
       delegate_(std::move(delegate)),
       closures_for_mojo_responses_(
           base::MakeRefCounted<ClosuresForMojoResponse>()) {
@@ -1184,6 +1232,13 @@ void PrintRenderFrameHelper::SetWebDocumentCollectionCallbackForTest(
   preview_document_test_callback_ = std::move(callback);
 }
 
+// static
+std::string PrintRenderFrameHelper::GetFooterUrlRegistrableDomainForTesting(
+    const std::u16string& formatted_url) {
+  CHECK_IS_TEST();
+  return ComputeFooterUrlRegistrableDomain(formatted_url);
+}
+
 bool PrintRenderFrameHelper::IsScriptInitiatedPrintAllowed(
     blink::WebLocalFrame* frame,
     bool user_initiated) {
@@ -1218,6 +1273,8 @@ void PrintRenderFrameHelper::DidFinishLoad() {
   if (!on_stop_loading_closure_.is_null())
     std::move(on_stop_loading_closure_).Run();
 }
+
+void PrintRenderFrameHelper::OnFrameDetached() {}
 
 void PrintRenderFrameHelper::DidFinishLoadForPrinting() {
   DidFinishLoad();

@@ -15,12 +15,12 @@ import {CrLitElement, nothing} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import {PressHandler} from '/shared/toolbar_button.js';
 import type {OverflowMenuItem} from '/shared/toolbar_ui_api.mojom-webui.js';
-import {PageActionId} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
+import {FocusRequestTarget, LhsChipIdentifier, PageActionId} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 import type {LocationBarState} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 
 import type {ToolbarAppElement} from './app.js';
-import {BrowserProxyImpl, createDefaultLocationBarState} from './browser_proxy.js';
-import type {BrowserProxy} from './browser_proxy.js';
+import {BrowserProxyImpl, createDefaultLocationBarState, INVALID_FOCUS_REQUEST_HANDLE} from './browser_proxy.js';
+import type {BrowserProxy, FocusRequestHandle} from './browser_proxy.js';
 import {getCss} from './location_bar.css.js';
 import {getHtml} from './location_bar.html.js';
 import type {PageActionIconsElement} from './page_action_icons.js';
@@ -111,6 +111,9 @@ export class LocationBarElement extends CrLitElement implements
   private browserProxy_: BrowserProxy = BrowserProxyImpl.getInstance();
   private focusState_: boolean = false;
   private contentRendered_: boolean = false;
+  private onWindowFocus_ = () => this.updateFocusWithin_(/*forceNotify=*/ true);
+  private focusRequestHandle_: FocusRequestHandle =
+      INVALID_FOCUS_REQUEST_HANDLE;
 
   override connectedCallback() {
     super.connectedCallback();
@@ -118,8 +121,36 @@ export class LocationBarElement extends CrLitElement implements
     // specifically want the events from child elements.
     this.addEventListener('focusin', this.onFocusin_.bind(this));
     this.addEventListener('focusout', this.onFocusout_.bind(this));
-    // We also need blur for document losing focus.
-    this.addEventListener('blur', this.onBlur_.bind(this));
+    // Blink suppresses focusin/focusout while the document is unfocused and
+    // dispatches window focus on regain. Re-check DOM focus then so a focus
+    // move while unfocused is still reported.
+    window.addEventListener('focus', this.onWindowFocus_);
+    this.focusRequestHandle_ = this.browserProxy_.addFocusRequestListener(
+        this.onFocusRequest_.bind(this));
+  }
+
+  override disconnectedCallback() {
+    window.removeEventListener('focus', this.onWindowFocus_);
+    this.browserProxy_.removeFocusRequestListener(this.focusRequestHandle_);
+    this.focusRequestHandle_ = INVALID_FOCUS_REQUEST_HANDLE;
+    super.disconnectedCallback();
+  }
+
+  // Handles focus requests for the permission chips, e.g. from pane traversal.
+  private onFocusRequest_(target: FocusRequestTarget) {
+    let identifier: LhsChipIdentifier;
+    if (target === FocusRequestTarget.kPermissionRequestChip) {
+      identifier = LhsChipIdentifier.kPermissionRequest;
+    } else if (target === FocusRequestTarget.kPermissionIndicatorChip) {
+      identifier = LhsChipIdentifier.kPermissionIndicator;
+    } else {
+      return;
+    }
+    if (!this.shadowRoot.querySelector('permission-dashboard')
+             ?.focusChip(identifier)) {
+      // The browser assumes that the chip takes focus, so tell it otherwise.
+      this.browserProxy_.onChipFocusChanged(identifier, false);
+    }
   }
 
   override willUpdate(changedProperties: PropertyValues<this>): void {
@@ -177,10 +208,6 @@ export class LocationBarElement extends CrLitElement implements
   }
 
   private onFocusout_() {
-    this.updateFocusWithin_();
-  }
-
-  private onBlur_() {
     this.updateFocusWithin_();
   }
 
@@ -253,10 +280,16 @@ export class LocationBarElement extends CrLitElement implements
     this.style.width = `${this.getMaxAvailableWidth()}px`;
   }
 
-  private updateFocusWithin_() {
-    const hasFocus =
-        document.hasFocus() && (this.shadowRoot.activeElement !== null);
-    if (hasFocus !== this.focusState_) {
+  private updateFocusWithin_(forceNotify: boolean = false) {
+    // Track only DOM focus within this shadow root; the browser side combines
+    // this with Views focus on the toolbar WebView, avoiding stale async Mojo
+    // blurs when the document loses focus. Force-notify `true` on `window`
+    // focus because C++ does not immediately restore `focus_within_` on all
+    // toolbar WebView focus gains (such as mouse clicks or keyboard traversal
+    // that may target another control), so we must re-send `true` if DOM focus
+    // was already inside `<location-bar>`.
+    const hasFocus = this.shadowRoot.activeElement !== null;
+    if (hasFocus !== this.focusState_ || (forceNotify && hasFocus)) {
       this.focusState_ = hasFocus;
       this.browserProxy_.toolbarUIHandler.onLocationBarFocusWithinChanged(
           hasFocus);
@@ -282,7 +315,7 @@ export class LocationBarElement extends CrLitElement implements
   protected clearPressHandler_: PressHandler = new PressHandler(
       /*onLongPress=*/ () => {},
       /*onShortPress=*/ () => this.clearInput_(),
-      /*enableContextMenu=*/ false,
+      /*canLongPress=*/ () => false,
   );
 
   private clearInput_() {

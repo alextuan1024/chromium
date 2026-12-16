@@ -220,6 +220,23 @@ public class UrlBarMediatorUnitTest {
     }
 
     @Test
+    public void setUrlData_ScrollStateForFilesystemUrl() {
+        String displayText = "filesystem:https://accounts.google.com.attacker.com";
+        UrlBarData data =
+                UrlBarData.create(
+                        /* url= */ new GURL(displayText + "/temporary/index.html"),
+                        /* displayText= */ spannable(displayText),
+                        /* originStartIndex= */ 0,
+                        /* originEndIndex= */ displayText.length(),
+                        /* editingText= */ null);
+        assertTrue(
+                mMediator.setUrlBarData(data, ScrollType.SCROLL_TO_TLD, TextSelection.SELECT_ALL));
+
+        // Filesystem URLs embed a host origin and must keep SCROLL_TO_TLD to reveal the eTLD+1.
+        assertEquals(ScrollType.SCROLL_TO_TLD, mModel.get(UrlBarProperties.TEXT_STATE).scrollType);
+    }
+
+    @Test
     public void urlDataComparison_equals() {
         assertTrue(UrlBarMediator.isNewTextEquivalentToExistingText(null, null));
 
@@ -534,6 +551,16 @@ public class UrlBarMediatorUnitTest {
         assertEquals("Hint 1", mModel.get(UrlBarProperties.HINT_TEXT));
         mMediator.setUrlBarHintText("Incognito Hint");
         assertEquals("Incognito Hint", mModel.get(UrlBarProperties.HINT_TEXT));
+    }
+
+    @Test
+    public void setAccessibilityHintText() {
+        mMediator.setAccessibilityHintText("Search DuckDuckGo or type URL");
+        assertEquals(
+                "Search DuckDuckGo or type URL",
+                mModel.get(UrlBarProperties.ACCESSIBILITY_HINT_TEXT));
+        mMediator.setAccessibilityHintText(null);
+        assertNull(mModel.get(UrlBarProperties.ACCESSIBILITY_HINT_TEXT));
     }
 
     @Test

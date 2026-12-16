@@ -18,6 +18,7 @@
 #include "content/browser/renderer_host/page_factory.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/storage_partition_impl.h"
+#include "content/public/browser/browser_thread.h"
 #include "content/public/browser/document_service.h"
 #include "content/public/browser/document_service_internal.h"
 #include "content/public/browser/render_frame_host.h"
@@ -45,12 +46,20 @@ RenderFrameHostImpl* DocumentAssociatedData::GetDocumentFromToken(
 
 DocumentAssociatedData::DocumentAssociatedData(
     RenderFrameHostImpl& document,
-    const blink::DocumentToken& token)
+    const blink::DocumentToken& token,
+    const base::UnguessableToken& devtools_navigation_token)
     : token_(token),
+      // Independent of `token_` so initial empty documents (and post-crash
+      // reuse) have a browser-allocated loaderId without exposing
+      // `DocumentToken` across processes. Updated via
+      // `set_devtools_navigation_token()` only when a cross-document navigation
+      // commits into a reused speculative or early-swapped RenderFrameHost.
+      devtools_navigation_token_(devtools_navigation_token),
       network_restrictions_id_(
           base::MakeRefCounted<base::RefCountedData<base::UnguessableToken>>(
               network::GetNoOpNetworkRestrictionsId())),
       weak_factory_(&document) {
+  CHECK(!devtools_navigation_token_.is_empty());
   auto [_, inserted] = GetDocumentTokenMap().insert({token_, &document});
   CHECK(inserted);
 
@@ -95,9 +104,12 @@ DocumentAssociatedData::~DocumentAssociatedData() {
   if (network_restrictions_id_->HasOneRef()) {
     StoragePartitionImpl* storage_partition =
         GetWeakPtr()->GetStoragePartition();
-    storage_partition->ClearNetworkRestrictionsAfterDelay({
-        network_restrictions_id_->data,
-    });
+    if (storage_partition->HasNetworkRestrictions(
+            network_restrictions_id_->data)) {
+      storage_partition->ClearNetworkRestrictionsAfterDelay({
+          network_restrictions_id_->data,
+      });
+    }
   }
 
   // Last in case any DocumentService / DocumentUserData service destructors try
@@ -113,6 +125,8 @@ void DocumentAssociatedData::set_navigation_or_document_handle(
 void DocumentAssociatedData::SetNetworkRestrictionsId(
     base::UnguessableToken network_restrictions_id) {
   CHECK(!network_restrictions_id.is_empty(), base::NotFatalUntil::M165);
+  CHECK_EQ(network_restrictions_id_->data,
+           network::GetNoOpNetworkRestrictionsId(), base::NotFatalUntil::M165);
   network_restrictions_id_ =
       base::MakeRefCounted<base::RefCountedData<base::UnguessableToken>>(
           network_restrictions_id);
@@ -122,6 +136,8 @@ void DocumentAssociatedData::ShareNetworkRestrictionsId(
     scoped_refptr<base::RefCountedData<base::UnguessableToken>>
         network_restrictions_id) {
   CHECK(network_restrictions_id, base::NotFatalUntil::M165);
+  CHECK_EQ(network_restrictions_id_->data,
+           network::GetNoOpNetworkRestrictionsId(), base::NotFatalUntil::M165);
   network_restrictions_id_ = std::move(network_restrictions_id);
 }
 
@@ -176,6 +192,49 @@ void DocumentAssociatedData::SetCrashReportContextRegion(
 void DocumentAssociatedData::RemoveCookieSettingOverride(
     net::CookieSettingOverride cookie_setting_override) {
   cookie_setting_overrides_.Remove(cookie_setting_override);
+}
+
+uint64_t DocumentAssociatedData::BindContextMenuClient(
+    mojo::PendingAssociatedRemote<blink::mojom::ContextMenuClient> client) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (++next_context_menu_request_id_ == 0) {
+    ++next_context_menu_request_id_;
+  }
+  active_context_menu_request_id_ = next_context_menu_request_id_;
+  context_menu_client_.reset();
+  context_menu_client_.Bind(std::move(client));
+  context_menu_client_.reset_on_disconnect();
+  return active_context_menu_request_id_;
+}
+
+void DocumentAssociatedData::ResetContextMenuClient() {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  active_context_menu_request_id_ = 0;
+  context_menu_client_.reset();
+}
+
+void DocumentAssociatedData::ExecuteCustomContextMenuCommand(
+    uint64_t request_id,
+    uint32_t action) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (request_id != 0 && active_context_menu_request_id_ == request_id &&
+      context_menu_client_) {
+    context_menu_client_->CustomContextMenuAction(action);
+  }
+}
+
+void DocumentAssociatedData::NotifyContextMenuClosed(
+    uint64_t request_id,
+    const GURL& link_followed) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (request_id == 0 || active_context_menu_request_id_ != request_id) {
+    return;
+  }
+  auto client = std::move(context_menu_client_);
+  active_context_menu_request_id_ = 0;
+  if (client) {
+    client->ContextMenuClosed(link_followed);
+  }
 }
 
 }  // namespace content

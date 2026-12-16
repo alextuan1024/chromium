@@ -10,14 +10,6 @@
 // Enables a new blur method for the autofill bottom sheet.
 BASE_DECLARE_FEATURE(kAutofillBottomSheetNewBlur);
 
-// Enables the stateless form suggestion controller.
-BASE_DECLARE_FEATURE(kStatelessFormSuggestionController);
-
-// Enables deduping concurrent requests even when using the stateless
-// FormSuggestionController. This feature is only effective if
-// `kStatelessFormSuggestionController` is enabled.
-BASE_DECLARE_FEATURE(kStatelessFormSuggestionControllerWithRequestDeduping);
-
 // Enables the throttling of form suggestion refresh in the form input keyboard
 // accessory.
 BASE_DECLARE_FEATURE(kThrottleFormInputAccessorySuggestionRefresh);
@@ -43,4 +35,10 @@ BASE_DECLARE_FEATURE(kIOSUnifiedManualFallbackSheet);
 // links or via the tab grid.
 BASE_DECLARE_FEATURE(kAutofillReshowSavePromptOnTabReturn);
 
+// Enables keeping Scan and Save card details across the prompt reshow on tab
+// return. Requires `kAutofillReshowSavePromptOnTabReturn`.
+BASE_DECLARE_FEATURE(kAutofillReshowScanCardPromptOnTabReturn);
+
+// Requires confirmation before filling a grouped password from manual fill.
+BASE_DECLARE_FEATURE(kIOSManualFillGroupedPasswordConfirmation);
 #endif  // IOS_CHROME_BROWSER_AUTOFILL_MODEL_FEATURES_H_

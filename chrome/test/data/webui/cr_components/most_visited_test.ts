@@ -12,7 +12,9 @@ import {browserProxyFactory, MostVisitedPageHandlerRemote} from 'chrome://resour
 import {MostVisitedWindowProxy} from 'chrome://resources/cr_components/most_visited/window_proxy.js';
 import type {CrButtonElement} from 'chrome://resources/cr_elements/cr_button/cr_button.js';
 import type {CrDialogElement} from 'chrome://resources/cr_elements/cr_dialog/cr_dialog.js';
+import type {CrIconElement} from 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import type {CrInputElement} from 'chrome://resources/cr_elements/cr_input/cr_input.js';
+import type {CrTooltipElement} from 'chrome://resources/cr_elements/cr_tooltip/cr_tooltip.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {isMac} from 'chrome://resources/js/platform.js';
 import {TextDirection} from 'chrome://resources/mojo/mojo/public/mojom/base/text_direction.mojom-webui.js';
@@ -20,7 +22,7 @@ import {assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertTrue
 import type {MetricsTracker} from 'chrome://webui-test/metrics_test_support.js';
 import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
 import {TestMock} from 'chrome://webui-test/test_mock.js';
-import {isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
+import {eventToPromise, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
 import {$$, assertStyle, keydown} from './most_visited_test_support.js';
 
@@ -1523,8 +1525,11 @@ suite('Modification', () => {
               mostVisited.$.dialog.querySelector<CrButtonElement>(
                   '.action-button')!;
           assertFalse(actionButton.disabled);
+          // The dialog's 'close' event is dispatched asynchronously and resets
+          // the dialog URL, so wait for it before reopening the dialog.
+          const dialogClosed = eventToPromise('close', mostVisited.$.dialog);
           actionButton.click();
-          await microtasksFinished();
+          await dialogClosed;
           assertFalse(mostVisited.$.dialog.open);
 
           // Open edit dialog for the custom link (index 1).
@@ -2234,8 +2239,15 @@ suite('EnterpriseShortcuts', () => {
         /*customLinksEnabled=*/ false, /*visible=*/ true,
         /*enterpriseShortcutsEnabled=*/ true);
     const tile = queryTiles()[0]!;
-    const managedIcon = tile.querySelector('.managed-tile-icon');
+    const managedIcon = tile.querySelector<HTMLElement>('.managed-tile-icon');
+    assertTrue(!!managedIcon);
     assertTrue(isVisible(managedIcon));
+    assertEquals('true', managedIcon.getAttribute('aria-hidden'));
+    const icon = managedIcon.querySelector<CrIconElement>('cr-icon');
+    assertTrue(!!icon);
+    assertEquals('cr20:domain', icon.icon);
+    assertEquals(-1, icon.tabIndex);
+    assertEquals(null, icon.shadowRoot.querySelector('[tabindex="0"]'));
   });
 
   test('edit dialog has readonly url', async () => {
@@ -2443,6 +2455,30 @@ suite('EnterpriseShortcuts', () => {
 });
 
 suite('ShortcutsReorder', () => {
+  function assertTooltipShown(tooltip: CrTooltipElement) {
+    assertFalse(tooltip.$.tooltip.hidden);
+    assertTrue(tooltip.$.tooltip.classList.contains('fade-in-animation'));
+  }
+
+  function assertTooltipHidden(tooltip: CrTooltipElement) {
+    assertTrue(
+        tooltip.$.tooltip.hidden ||
+        tooltip.$.tooltip.classList.contains('fade-out-animation'));
+  }
+
+  function assertTooltipAnchoredToTile(
+      tooltip: CrTooltipElement, tile: HTMLElement) {
+    assertEquals(tile, tooltip.target);
+    const tooltipRect = tooltip.$.tooltip.getBoundingClientRect();
+    const tileRect = tile.getBoundingClientRect();
+    // Allow 1px tolerance for subpixel/DPI layout rounding across platforms.
+    assertTrue(
+        Math.abs(
+            (tileRect.left + tileRect.width / 2) -
+            (tooltipRect.left + tooltipRect.width / 2)) <= 1);
+    assertTrue(Math.abs(tileRect.top - tooltipRect.bottom) <= 1);
+  }
+
   [false, true].forEach(shortcutsReorderEnabled => {
     test(
         `reorder menu option rendered when shortcutsReorderEnabled=${
@@ -2681,19 +2717,18 @@ suite('ShortcutsReorder', () => {
   });
 
   test(
-      'shows drag icon and hides action menu button in reorder mode',
+      'shows reorder tooltip and hides action menu button in reorder mode',
       async () => {
         document.body.innerHTML = window.trustedTypes!.emptyHTML;
         await setUpTest({shortcutsReorderEnabled: true});
         await addTiles(2);
         const tile = queryTiles()[0]!;
-        const dragPanIcon = tile.querySelector<HTMLElement>('.drag-pan-icon')!;
+        const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
         const actionMenuButton =
             tile.querySelector<HTMLElement>('#actionMenuButton')!;
 
-        // In default mode the drag icon is hidden.
-        assertFalse(isVisible(dragPanIcon));
-        assertEquals('0', getComputedStyle(dragPanIcon).opacity);
+        // In default mode the tooltip is hidden.
+        assertTrue(tooltip.$.tooltip.hidden);
 
         // Enter reorder mode.
         actionMenuButton.click();
@@ -2702,27 +2737,10 @@ suite('ShortcutsReorder', () => {
         await new Promise(requestAnimationFrame);
         await microtasksFinished();
 
-        tile.dispatchEvent(new MouseEvent('mouseenter'));
-        await microtasksFinished();
-
-        // Verify the drag icon is visible and the action menu button is hidden.
-        assertTrue(isVisible(dragPanIcon));
-        assertEquals('1', getComputedStyle(dragPanIcon).opacity);
+        // Verify the tooltip is visible and the action menu button is hidden.
+        assertEquals(tile, tooltip.target);
+        assertTooltipShown(tooltip);
         assertFalse(isVisible(actionMenuButton));
-      });
-
-  test(
-      'does not show drag icon for non-custom most visited tiles', async () => {
-        document.body.innerHTML = window.trustedTypes!.emptyHTML;
-        await setUpTest({shortcutsReorderEnabled: true});
-        await addTiles(2);
-        const tile = queryTiles()[0]!;
-        const dragPanIcon = tile.querySelector<HTMLElement>('.drag-pan-icon')!;
-
-        tile.dispatchEvent(new MouseEvent('mouseenter'));
-        await microtasksFinished();
-
-        assertFalse(isVisible(dragPanIcon));
       });
 
   test('announces tile move', async () => {
@@ -2765,6 +2783,141 @@ suite('ShortcutsReorder', () => {
     await microtasksFinished();
 
     assertEquals('', announcer.textContent.trim());
+  });
+
+  test('reorder tooltip hides on drag start', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    await setUpTest({shortcutsReorderEnabled: true});
+    await addTiles(2);
+    const tile = queryTiles()[0]!;
+    const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+    assertTrue(tooltip.$.tooltip.hidden);
+
+    // Enter reorder mode.
+    tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+    await microtasksFinished();
+    $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+    await new Promise(requestAnimationFrame);
+    await microtasksFinished();
+
+    assertTooltipShown(tooltip);
+
+    // Starting a drag hides the tooltip.
+    tile.dispatchEvent(new DragEvent('dragstart', {bubbles: true}));
+    await microtasksFinished();
+    assertTooltipHidden(tooltip);
+  });
+
+  test('hides reorder tooltip when moving with arrow keys', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    await setUpTest({shortcutsReorderEnabled: true});
+    await addTiles(2);
+    const tile = queryTiles()[0]!;
+    const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+
+    // Enter reorder mode.
+    tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+    await microtasksFinished();
+    $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+    await new Promise(requestAnimationFrame);
+    await microtasksFinished();
+    assertTooltipShown(tooltip);
+
+    // Moving with arrow keys hides the tooltip.
+    tile.dispatchEvent(new KeyboardEvent(
+        'keydown', {key: 'ArrowRight', bubbles: true, composed: true}));
+    await microtasksFinished();
+    assertTooltipHidden(tooltip);
+  });
+
+  test('hides reorder tooltip when exiting reorder mode', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    await setUpTest({shortcutsReorderEnabled: true});
+    await addTiles(2);
+    const tile = queryTiles()[0]!;
+    const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+
+    // Enter reorder mode.
+    tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+    await microtasksFinished();
+    $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+    await new Promise(requestAnimationFrame);
+    await microtasksFinished();
+    assertTooltipShown(tooltip);
+
+    // Exiting reorder mode hides the tooltip.
+    tile.dispatchEvent(new KeyboardEvent(
+        'keydown', {key: 'Escape', bubbles: true, composed: true}));
+    await microtasksFinished();
+    assertTooltipHidden(tooltip);
+  });
+
+  test('hides reorder tooltip on click', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    await setUpTest({shortcutsReorderEnabled: true});
+    await addTiles(2);
+    const tile = queryTiles()[0]!;
+    const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+
+    // Enter reorder mode and verify clicking a tile hides the tooltip.
+    tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+    await microtasksFinished();
+    $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+    await new Promise(requestAnimationFrame);
+    await microtasksFinished();
+    assertTooltipShown(tooltip);
+
+    tile.click();
+    await microtasksFinished();
+    assertTooltipHidden(tooltip);
+  });
+
+  test(
+      'clicking reorder tooltip hides it without exiting reorder mode',
+      async () => {
+        document.body.innerHTML = window.trustedTypes!.emptyHTML;
+        await setUpTest({shortcutsReorderEnabled: true});
+        await addTiles(2);
+        const container = $$<HTMLElement>(mostVisited, '#container');
+        const tile = queryTiles()[0]!;
+        const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+
+        // Enter reorder mode.
+        tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+        await microtasksFinished();
+        $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+        await new Promise(requestAnimationFrame);
+        await microtasksFinished();
+        assertTooltipShown(tooltip);
+
+        // Clicking the tooltip hides it while keeping reorder mode active.
+        tooltip.click();
+        await microtasksFinished();
+        assertTooltipHidden(tooltip);
+        assertEquals('application', container.getAttribute('role'));
+      });
+
+  test('repositions reorder tooltip on layout changes', async () => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    await setUpTest({shortcutsReorderEnabled: true});
+    await addTiles(8);
+    await wide();
+    const tile = queryTiles()[4]!;
+    const tooltip = $$<CrTooltipElement>(mostVisited, '#reorderTooltip');
+
+    // Enter reorder mode.
+    tile.querySelector<HTMLElement>('#actionMenuButton')!.click();
+    await microtasksFinished();
+    $$<HTMLElement>(mostVisited, '#actionMenuReorder').click();
+    await new Promise(requestAnimationFrame);
+    await microtasksFinished();
+    assertTooltipShown(tooltip);
+    assertTooltipAnchoredToTile(tooltip, tile);
+
+    // Switching to narrow layout moves the tile to a new position.
+    await narrow();
+    await microtasksFinished();
+    assertTooltipAnchoredToTile(tooltip, tile);
   });
 });
 

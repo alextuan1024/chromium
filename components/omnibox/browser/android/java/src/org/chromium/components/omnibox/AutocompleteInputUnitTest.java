@@ -56,16 +56,6 @@ public class AutocompleteInputUnitTest {
     }
 
     @Test
-    public void testReset_clearsFuseboxPopupUsed() {
-        mInput.setFuseboxPopupUsed();
-        assertTrue(mInput.isFuseboxPopupUsed());
-
-        mInput.reset();
-
-        assertFalse(mInput.isFuseboxPopupUsed());
-    }
-
-    @Test
     public void setUserText() {
         mInput.setUserText("test");
         assertEquals("test", mInput.getUserText());
@@ -203,6 +193,35 @@ public class AutocompleteInputUnitTest {
     }
 
     @Test
+    public void userInputDiffersFromInitial() {
+        // Default empty initial and empty user text match.
+        assertFalse(mInput.userInputDiffersFromInitial());
+
+        // Matching non-empty initial and user text.
+        mInput.setInitialUserText("en.wikipedia.org/wiki/Main_Page");
+        mInput.setUserText("en.wikipedia.org/wiki/Main_Page");
+        assertFalse(mInput.userInputDiffersFromInitial());
+
+        // Modified user text differs from initial.
+        mInput.setUserText("catseye");
+        assertTrue(mInput.userInputDiffersFromInitial());
+
+        // Clearing non-empty initial text also differs from initial.
+        mInput.setUserText("");
+        assertTrue(mInput.userInputDiffersFromInitial());
+
+        // Restoring initial text no longer differs.
+        mInput.restoreInitialInput();
+        assertFalse(mInput.userInputDiffersFromInitial());
+
+        // Active site search differs even when user text matches initial text.
+        mInput.setInitialUserText("");
+        mInput.setUserText("");
+        mInput.setSiteSearchData(new SiteSearchData("example.com", "Example"));
+        assertTrue(mInput.userInputDiffersFromInitial());
+    }
+
+    @Test
     public void getPageClassification() {
         // Test initial value
         assertEquals(PageClassification.BLANK, mInput.getPageClassification());
@@ -238,6 +257,9 @@ public class AutocompleteInputUnitTest {
                                 PageClassification.OTHER,
                                 PageClassification.OTHER_OMNIBOX_COMPOSEBOX),
                         // SearchActivity
+                        Map.entry(
+                                PageClassification.ANDROID_SEARCH_WIDGET,
+                                PageClassification.OTHER_OMNIBOX_COMPOSEBOX),
                         Map.entry(
                                 PageClassification.ANDROID_SHORTCUTS_WIDGET,
                                 PageClassification.OTHER_OMNIBOX_COMPOSEBOX));
@@ -526,7 +548,6 @@ public class AutocompleteInputUnitTest {
         input1.setSelection(new TextSelection(selectionStart, selectionEnd));
         input1.setRefineActionUsage(refineActionUsage);
         input1.setSuggestionsListScrolled();
-        input1.setFuseboxPopupUsed();
         input1.setFocusReason(focusReason);
         input1.setModelMode(modelMode);
         input1.setRequestType(requestType);
@@ -549,7 +570,6 @@ public class AutocompleteInputUnitTest {
         assertEquals(selectionEnd, input2.getSelection().to);
         assertEquals(refineActionUsage, input2.getRefineActionUsage());
         assertTrue(input2.isSuggestionsListScrolled());
-        assertTrue(input2.isFuseboxPopupUsed());
         assertEquals(focusReason, input2.getFocusReason());
         assertEquals(modelMode, input2.getModelMode());
         assertEquals(requestType, input2.getRequestType());

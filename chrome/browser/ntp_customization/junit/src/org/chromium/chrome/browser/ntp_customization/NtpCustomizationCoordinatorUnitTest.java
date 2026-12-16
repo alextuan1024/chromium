@@ -57,18 +57,19 @@ import org.chromium.chrome.browser.feed.FeedServiceBridge;
 import org.chromium.chrome.browser.feed.FeedServiceBridgeJni;
 import org.chromium.chrome.browser.magic_stack.ModuleRegistry;
 import org.chromium.chrome.browser.ntp_customization.ntp_cards.NtpCardsCoordinator;
+import org.chromium.chrome.browser.ntp_customization.policy.NtpCustomizationPolicyManager;
 import org.chromium.chrome.browser.ntp_customization.theme.NtpThemeCoordinator;
 import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.NtpThemeCollectionBridge;
 import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.NtpThemeCollectionBridge.NativeNtpThemeCollectionBridge;
 import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.NtpThemeCollectionBridgeJni;
 import org.chromium.chrome.browser.ntp_customization.theme.tip.NtpThemeTipCoordinator;
-import org.chromium.chrome.browser.ntp_customization.theme_sync.CrossDeviceThemeTracker;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.NtpThemeSyncHistoryCoordinator;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetContent;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
+import org.chromium.components.prefs.PrefChangeRegistrar;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.user_prefs.UserPrefs;
@@ -81,7 +82,7 @@ import org.chromium.ui.edge_to_edge.EdgeToEdgeStateProvider;
 public class NtpCustomizationCoordinatorUnitTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
     @Mock private NtpThemeCollectionBridge.Natives mNtpThemeCollectionBridgeJni;
-    @Mock private CrossDeviceThemeTracker.Natives mCrossDeviceThemeTrackerJni;
+    @Mock private PrefChangeRegistrar mPrefChangeRegistrar;
 
     @Mock private BottomSheetController mBottomSheetController;
     @Mock private NtpCustomizationMediator mMediator;
@@ -106,6 +107,7 @@ public class NtpCustomizationCoordinatorUnitTest {
 
     @Before
     public void setUp() {
+        NtpCustomizationMediator.setPrefChangeRegistrarForTesting(mPrefChangeRegistrar);
         mContext =
                 new ContextThemeWrapper(
                         ApplicationProvider.getApplicationContext(),
@@ -123,15 +125,14 @@ public class NtpCustomizationCoordinatorUnitTest {
         mProfileSupplier.set(mMockProfile);
         when(mMockProfile.getOriginalProfile()).thenReturn(mMockProfile);
         TemplateUrlServiceFactory.setInstanceForTesting(mMockTemplateUrlService);
-        UserPrefs.setPrefServiceForTesting(mMockPrefService);
+        UserPrefs.setPrefServiceForTesting(mMockProfile, mMockPrefService);
         FeedFeatures.setFakePrefsForTest(mMockPrefService);
         FeedServiceBridgeJni.setInstanceForTesting(mMockFeedServiceBridgeJni);
-        when(mMockFeedServiceBridgeJni.isEnabled()).thenReturn(true);
+        when(mMockFeedServiceBridgeJni.isEnabled(mMockProfile)).thenReturn(true);
         NtpThemeCollectionBridgeJni.setInstanceForTesting(mNtpThemeCollectionBridgeJni);
         mNativeNtpThemeCollectionBridge = JniUniquePtr.createForTesting(1L);
         when(mNtpThemeCollectionBridgeJni.init(any(), any()))
                 .thenReturn(mNativeNtpThemeCollectionBridge);
-        CrossDeviceThemeTracker.setInstanceForTesting(mCrossDeviceThemeTrackerJni);
         mEdgeToEdgeStateProvider = NtpCustomizationTestHelper.setupEdgeToEdge(mWindowAndroid);
 
         mNtpCustomizationCoordinator =
@@ -387,13 +388,35 @@ public class NtpCustomizationCoordinatorUnitTest {
         testShowBottomSheetDoesNotCreateThemeSyncHistoryImpl(/* isDesktop= */ true);
     }
 
+    @Test
+    @EnableFeatures({NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC})
+    public void testShowBottomSheet_policyThemeColorSet_doesNotCreateThemeSyncHistory() {
+        NtpCustomizationPolicyManager policyManager = mock(NtpCustomizationPolicyManager.class);
+        when(policyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(policyManager.getPolicyThemeColor()).thenReturn(0xFF1A73E8);
+        NtpCustomizationPolicyManager.setInstanceForTesting(policyManager);
+
+        testShowBottomSheetDoesNotCreateThemeSyncHistoryImpl(/* isDesktop= */ false);
+    }
+
     /**
      * Verifies that {@link NtpThemeSyncHistoryCoordinator} is not created when showing the main
      * bottom sheet.
      */
     private void testShowBottomSheetDoesNotCreateThemeSyncHistoryImpl(boolean isDesktop) {
         DeviceInfo.setIsDesktopForTesting(isDesktop);
-        mNtpCustomizationCoordinator.showBottomSheet();
-        assertNull(mNtpCustomizationCoordinator.getNtpThemeSyncHistoryCoordinatorForTesting());
+        NtpCustomizationCoordinator coordinator =
+                new NtpCustomizationCoordinator(
+                        mContext,
+                        mBottomSheetController,
+                        mProfileSupplier,
+                        MAIN,
+                        mWindowAndroid,
+                        mModuleRegistry,
+                        mSnackbarManager);
+        coordinator.setViewFlipperForTesting(mViewFlipper);
+        coordinator.setMediatorForTesting(mMediator);
+        coordinator.showBottomSheet();
+        assertNull(coordinator.getNtpThemeSyncHistoryCoordinatorForTesting());
     }
 }

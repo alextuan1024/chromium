@@ -4,6 +4,8 @@
 
 #include "components/component_updater/component_updater_service.h"
 
+#include <stdint.h>
+
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -13,18 +15,24 @@
 
 #include "base/containers/to_vector.h"
 #include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/run_loop.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "base/version.h"
 #include "build/branding_buildflags.h"
 #include "components/component_updater/component_updater_service_internal.h"
 #include "components/component_updater/pref_names.h"
@@ -37,6 +45,7 @@
 #include "components/update_client/test_installer.h"
 #include "components/update_client/update_client.h"
 #include "components/update_client/update_client_errors.h"
+#include "components/update_client/utils.h"
 #include "net/base/mock_network_change_notifier.h"
 #include "net/base/network_change_notifier.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -800,14 +809,16 @@ class ComponentUpdaterMeteredTest : public ComponentUpdaterTest {
       bool allow_updates_on_metered_connection) {
     auto installer = base::MakeRefCounted<MockInstaller>();
     ON_CALL(*installer, Uninstall()).WillByDefault(Return(true));
-    return ComponentRegistration(
-        id, /*name=*/{}, base::ToVector(update_client::jebg_hash),
-        base::Version("0.9"), /*fingerprint=*/{}, /*installer_attributes=*/{},
-        /*action_handler=*/nullptr, std::move(installer),
-        /*requires_network_encryption=*/false,
-        /*supports_group_policy_enable_component_updates=*/true,
-        /*allow_cached_copies=*/true, allow_updates_on_metered_connection,
-        /*allow_updates=*/true);
+    return {
+        .app_id = id,
+        .public_key_hash = base::ToVector(update_client::jebg_hash),
+        .version = base::Version("0.9"),
+        .installer = std::move(installer),
+        .requires_network_encryption = false,
+        .supports_group_policy_enable_component_updates = true,
+        .allow_updates_on_metered_connection =
+            allow_updates_on_metered_connection,
+    };
   }
 
   // Makes the update client report that the update of `id` is in `state`.
@@ -842,20 +853,21 @@ class ComponentUpdaterMeteredTest : public ComponentUpdaterTest {
   CrxUpdateItem MakeUpdateDisabledItem(
       const std::string& id,
       bool allow_updates_on_metered_connection = false) {
-    CrxUpdateItem item;
-    item.id = id;
-    item.state = ComponentState::kUpdateError;
-    item.error_category = update_client::ErrorCategory::kService;
-    item.error_code =
-        std::to_underlying(update_client::ServiceError::UPDATE_DISABLED);
-    item.component.emplace();
-    item.component->app_id = id;
-    item.component->allow_updates_on_metered_connection =
-        allow_updates_on_metered_connection;
-    item.component->updates_enabled =
-        configurator()->GetPrefService()->GetBoolean(
-            prefs::kComponentUpdatesEnabled);
-    return item;
+    return {
+        .state = ComponentState::kUpdateError,
+        .id = id,
+        .component =
+            CrxComponent{
+                .app_id = id,
+                .updates_enabled = configurator()->GetPrefService()->GetBoolean(
+                    prefs::kComponentUpdatesEnabled),
+                .allow_updates_on_metered_connection =
+                    allow_updates_on_metered_connection,
+            },
+        .error_category = update_client::ErrorCategory::kService,
+        .error_code =
+            std::to_underlying(update_client::ServiceError::UPDATE_DISABLED),
+    };
   }
 
  private:
@@ -1207,6 +1219,876 @@ TEST_F(ComponentUpdaterMeteredTest,
   resume_loop.Run();
 }
 
+// Deferred background updates wait for pending per-app purges and skip any
+// components unregistered while waiting.
+TEST_F(ComponentUpdaterMeteredTest,
+       ResumeDeferredBackgroundUpdateWaitsForPurgeAndFiltersUnregistered) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const ComponentRegistration reg2 = MakeRegistration(
+      kComponent2, /*allow_updates_on_metered_connection=*/false);
+  ASSERT_TRUE(component_updater().RegisterComponent(MakeRegistration(
+      kComponent1, /*allow_updates_on_metered_connection=*/false)));
+  ASSERT_TRUE(component_updater().RegisterComponent(reg2));
+  ASSERT_TRUE(component_updater().RegisterComponent(MakeRegistration(
+      kComponent3, /*allow_updates_on_metered_connection=*/false)));
+
+  SetUpdateState(kComponent1, ComponentState::kDownloading);
+  EXPECT_CALL(update_client(), GetCrxUpdateState(kComponent2, _))
+      .WillRepeatedly(Return(false));
+  EXPECT_CALL(update_client(), GetCrxUpdateState(kComponent3, _))
+      .WillRepeatedly(Return(false));
+
+  update_client::Callback foreground_callback;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(kComponent1), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&foreground_callback](const std::vector<std::string>&,
+                                       UpdateClient::CrxDataCallback,
+                                       UpdateClient::CrxStateChangeCallback,
+                                       bool, update_client::Callback callback) {
+        foreground_callback = std::move(callback);
+      });
+  EXPECT_CALL(update_client(),
+              Cancel(kComponent1, CancelMode::kKeepPartialDownload))
+      .WillOnce([&foreground_callback](const std::string&, CancelMode) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(std::move(foreground_callback),
+                                      update_client::Error::NONE));
+        return true;
+      });
+
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), kComponent1,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  SetConnectionCost(net::NetworkChangeNotifier::CONNECTION_COST_METERED);
+  tester.Wait();
+
+  crx_update_service().OnEvent(MakeUpdateDisabledItem(kComponent2));
+  crx_update_service().OnEvent(MakeUpdateDisabledItem(kComponent3));
+
+  const base::FilePath app_dir_2 =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), kComponent2);
+  bool background_waited = false;
+  base::RunLoop resume_loop;
+  EXPECT_CALL(update_client(), IsUpdating(kComponent2)).WillOnce(Return(false));
+  EXPECT_CALL(update_client(), IsUpdating(kComponent3)).WillOnce(Return(false));
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(kComponent1), _, _, /*is_foreground=*/true, _))
+      .WillOnce([this, &app_dir_2, &reg2, &background_waited](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        // Trigger a purge for `kComponent2` just before `ResumeDeferredUpdates`
+        // queues the background batch, and unregister `kComponent3`
+        // asynchronously while the batch waits on the purge barrier.
+        const base::FilePath part_file_2 = app_dir_2.AppendASCII("hash").Append(
+            update_client::kPartialPayloadFileName);
+        ASSERT_TRUE(base::CreateDirectory(part_file_2.DirName()));
+        ASSERT_TRUE(base::WriteFile(part_file_2, "partial"));
+        EXPECT_TRUE(component_updater().UnregisterComponent(kComponent2));
+        ASSERT_TRUE(component_updater().RegisterComponent(reg2));
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](ComponentUpdateService* service, bool* waited_flag) {
+                  *waited_flag = true;
+                  EXPECT_TRUE(service->UnregisterComponent(kComponent3));
+                },
+                &component_updater(), &background_waited));
+        std::move(callback).Run(update_client::Error::NONE);
+      });
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponent2), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&app_dir_2, &background_waited, &resume_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_TRUE(background_waited);
+        EXPECT_FALSE(base::PathExists(app_dir_2));
+        std::move(callback).Run(update_client::Error::NONE);
+        resume_loop.Quit();
+      });
+
+  SetConnectionCost(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED);
+  resume_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, UnregisterComponentPurgesPartialDownloads) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const std::string other_id = "jebgalgnebhfojomionfpkfelancnnkf";
+  const base::FilePath part_file =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)
+          .AppendASCII("hash")
+          .Append(update_client::kPartialPayloadFileName);
+  const base::FilePath other_part_file =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), other_id)
+          .AppendASCII("hash")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(part_file.DirName()));
+  ASSERT_TRUE(base::CreateDirectory(other_part_file.DirName()));
+  ASSERT_TRUE(base::WriteFile(part_file, "partial"));
+  ASSERT_TRUE(base::WriteFile(other_part_file, "other"));
+
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(scheduler(), Schedule(_, _, _));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = installer}));
+
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  EXPECT_FALSE(base::PathExists(
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)));
+  EXPECT_TRUE(base::PathExists(other_part_file));
+}
+
+TEST_F(ComponentUpdaterTest,
+       UnregisterComponentUninstallFalseStillPurgesPartials) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath part_file =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)
+          .AppendASCII("hash")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(part_file.DirName()));
+  ASSERT_TRUE(base::WriteFile(part_file, "partial"));
+
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(scheduler(), Schedule(_, _, _));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(false));
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = installer}));
+
+  EXPECT_FALSE(component_updater().UnregisterComponent(id));
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  EXPECT_FALSE(base::PathExists(
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)));
+}
+
+TEST_F(ComponentUpdaterTest, UnregisterComponentWithoutCacheDoesNotCrash) {
+  configurator()->SetDownloadCacheRoot(std::nullopt);
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+
+  // Re-registering without a download cache root posts no purge, so an
+  // immediate on-demand update reaches `Update()` synchronously.
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+  bool updated_sync = false;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&updated_sync](const std::vector<std::string>&,
+                                UpdateClient::CrxDataCallback,
+                                UpdateClient::CrxStateChangeCallback, bool,
+                                update_client::Callback callback) {
+        updated_sync = true;
+        std::move(callback).Run(update_client::Error::NONE);
+      });
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  EXPECT_TRUE(updated_sync);
+  tester.Wait();
+}
+
+TEST_F(ComponentUpdaterTest,
+       UnregisterComponentDeferredWhileUpdatingPurgesOnComplete) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath part_file =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)
+          .AppendASCII("hash")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(part_file.DirName()));
+  ASSERT_TRUE(base::WriteFile(part_file, "partial"));
+
+  EXPECT_CALL(scheduler(), Schedule(_, _, _));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = installer}));
+
+  // While `id` is updating, `UnregisterComponent()` defers the uninstall and
+  // keeps the partial downloads.
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(true));
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  EXPECT_TRUE(base::PathExists(part_file));
+
+  // Once the update finishes, the deferred unregistration uninstalls and
+  // purges the partial downloads.
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  TriggerUpdateComplete(id);
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  EXPECT_FALSE(base::PathExists(
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)));
+}
+
+TEST_F(ComponentUpdaterTest,
+       UnregisterAndReregisterSequencesPurgeBeforeUpdate) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath app_dir =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id);
+  const base::FilePath part_file = app_dir.AppendASCII("hash").Append(
+      update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(part_file.DirName()));
+  ASSERT_TRUE(base::WriteFile(part_file, "partial"));
+
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  // Register again right after unregistering, while the purge posted by
+  // `UnregisterComponent()` may still be pending.
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  bool on_demand_returned = false;
+  base::RunLoop update_loop;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&app_dir, &on_demand_returned, &update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_TRUE(on_demand_returned);
+        EXPECT_FALSE(base::PathExists(app_dir));
+        std::move(callback).Run(update_client::Error::NONE);
+        update_loop.Quit();
+      });
+
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  on_demand_returned = true;
+  update_loop.Run();
+  tester.Wait();
+
+  // The purge reply ran on this sequence before the barrier reply entered
+  // `Update()`, so the pending purge count is already 0 and the next
+  // on-demand update reaches `Update()` synchronously.
+  bool second_updated_sync = false;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&second_updated_sync](const std::vector<std::string>&,
+                                       UpdateClient::CrxDataCallback,
+                                       UpdateClient::CrxStateChangeCallback,
+                                       bool, update_client::Callback callback) {
+        second_updated_sync = true;
+        std::move(callback).Run(update_client::Error::NONE);
+      });
+  OnDemandTester second_tester;
+  second_tester.OnDemand(&component_updater(), id,
+                         OnDemandUpdater::Priority::FOREGROUND);
+  EXPECT_TRUE(second_updated_sync);
+  second_tester.Wait();
+}
+
+TEST_F(ComponentUpdaterTest, OnDemandUpdateForOtherComponentNotBlockedByPurge) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const std::string other_id = "jebgalgnebhfojomionfpkfelancnnkf";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = installer}));
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = other_id,
+       .public_key_hash = base::ToVector(update_client::jebg_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+
+  bool updated_sync = false;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(other_id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&updated_sync](const std::vector<std::string>&,
+                                UpdateClient::CrxDataCallback,
+                                UpdateClient::CrxStateChangeCallback, bool,
+                                update_client::Callback callback) {
+        updated_sync = true;
+        std::move(callback).Run(update_client::Error::NONE);
+      });
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), other_id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  EXPECT_TRUE(updated_sync);
+  tester.Wait();
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+}
+
+TEST_F(ComponentUpdaterTest,
+       OnDemandUpdateUnregisteredWhileWaitingForPurgeReturnsInvalidArgument) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).Times(2).WillRepeatedly(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), IsUpdating(id))
+      .Times(2)
+      .WillRepeatedly(Return(false));
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), Update).Times(0);
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  tester.Wait();
+  EXPECT_EQ(tester.error(), update_client::Error::INVALID_ARGUMENT);
+}
+
+TEST_F(ComponentUpdaterTest, OnDemandUpdateAfterStopReturnsCanceled) {
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop()).Times(2);
+  EXPECT_CALL(scheduler(), Stop()).Times(2);
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+
+  component_updater().Stop();
+  EXPECT_CALL(update_client(), Update).Times(0);
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  tester.Wait();
+  EXPECT_EQ(tester.error(), update_client::Error::UPDATE_CANCELED);
+}
+
+TEST_F(ComponentUpdaterTest, OnDemandUpdateStoppedWhileWaitingReturnsCanceled) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(update_client(), Stop()).Times(2);
+  EXPECT_CALL(scheduler(), Stop()).Times(2);
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), Update).Times(0);
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+  component_updater().Stop();
+  tester.Wait();
+  EXPECT_EQ(tester.error(), update_client::Error::UPDATE_CANCELED);
+}
+
+TEST_F(ComponentUpdaterTest, MaybeThrottleAfterStopUnblocksImmediately) {
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop()).Times(2);
+  EXPECT_CALL(scheduler(), Stop()).Times(2);
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+
+  component_updater().Stop();
+  EXPECT_CALL(update_client(), Update).Times(0);
+  bool unblocked = false;
+  component_updater().MaybeThrottle(
+      id, base::BindOnce([](bool* flag) { *flag = true; }, &unblocked));
+  EXPECT_TRUE(unblocked);
+}
+
+TEST_F(ComponentUpdaterTest,
+       MaybeThrottleUnregisteredWhileWaitingForPurgeUnblocks) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).Times(2).WillRepeatedly(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), IsUpdating(id))
+      .Times(2)
+      .WillRepeatedly(Return(false));
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), Update).Times(0);
+  base::RunLoop unblocked_loop;
+  component_updater().MaybeThrottle(id, unblocked_loop.QuitClosure());
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  unblocked_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, MaybeThrottleStoppedWhileWaitingForPurgeUnblocks) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(2)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  EXPECT_CALL(update_client(), Stop()).Times(2);
+  EXPECT_CALL(scheduler(), Stop()).Times(2);
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).WillOnce(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), Update).Times(0);
+  base::RunLoop unblocked_loop;
+  component_updater().MaybeThrottle(id, unblocked_loop.QuitClosure());
+  component_updater().Stop();
+  unblocked_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, OnDemandUpdateWaitsForPurgeQueuedWhileWaiting) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath app_dir =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id);
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .Times(3)
+      .WillRepeatedly(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  auto installer = base::MakeRefCounted<MockInstaller>();
+  EXPECT_CALL(*installer, Uninstall()).Times(2).WillRepeatedly(Return(true));
+  const ComponentRegistration registration = {
+      .app_id = id,
+      .public_key_hash = base::ToVector(update_client::abag_hash),
+      .version = base::Version("1.0"),
+      .installer = installer};
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  EXPECT_CALL(update_client(), IsUpdating(id))
+      .Times(2)
+      .WillRepeatedly(Return(false));
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+
+  bool past_first_barrier = false;
+  base::RunLoop update_loop;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&app_dir, &past_first_barrier, &update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_TRUE(past_first_barrier);
+        EXPECT_FALSE(base::PathExists(app_dir));
+        std::move(callback).Run(update_client::Error::NONE);
+        update_loop.Quit();
+      });
+
+  OnDemandTester tester;
+  tester.OnDemand(&component_updater(), id,
+                  OnDemandUpdater::Priority::FOREGROUND);
+
+  // Finish Purge #1 and Barrier #1 on the worker sequence while their replies
+  // are still pending on the main sequence, then queue Purge #2 before the
+  // first barrier reply runs.
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  const base::FilePath part_file = app_dir.AppendASCII("hash").Append(
+      update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(part_file.DirName()));
+  ASSERT_TRUE(base::WriteFile(part_file, "partial"));
+  EXPECT_TRUE(component_updater().UnregisterComponent(id));
+  ASSERT_TRUE(component_updater().RegisterComponent(registration));
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce([](bool* flag) { *flag = true; }, &past_first_barrier));
+
+  update_loop.Run();
+  tester.Wait();
+}
+
+TEST_F(ComponentUpdaterTest, CheckForUpdatesCleansExpiredPartialDownloads) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath expired_part =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), "expired")
+          .AppendASCII("h1")
+          .Append(update_client::kPartialPayloadFileName);
+  const base::FilePath fresh_part =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), id)
+          .AppendASCII("h2")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(expired_part.DirName()));
+  ASSERT_TRUE(base::CreateDirectory(fresh_part.DirName()));
+  ASSERT_TRUE(base::WriteFile(expired_part, "expired"));
+  ASSERT_TRUE(base::WriteFile(fresh_part, "fresh"));
+
+  // `TaskEnvironment(MOCK_TIME)` starts `base::Time::Now()` at Unix epoch plus
+  // host uptime, which can be less than `kPartialDownloadTtl` on freshly booted
+  // bots. Advance mock time past `kPartialDownloadTtl` so `expired_time` is
+  // always after the Unix epoch, and explicitly touch both files against mock
+  // time.
+  task_environment().AdvanceClock(update_client::kPartialDownloadTtl +
+                                  base::Days(1));
+  const base::Time now = base::Time::Now();
+  const base::Time expired_time =
+      now - update_client::kPartialDownloadTtl - base::Hours(1);
+  ASSERT_TRUE(base::TouchFile(expired_part, expired_time, expired_time));
+  ASSERT_TRUE(base::TouchFile(fresh_part, now, now));
+
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+  ASSERT_TRUE(user_task);
+
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(false));
+  base::RunLoop update_loop;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/false, _))
+      .WillOnce([&expired_part, &fresh_part, &update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_FALSE(base::PathExists(expired_part));
+        EXPECT_TRUE(base::PathExists(fresh_part));
+        std::move(callback).Run(update_client::Error::NONE);
+        update_loop.Quit();
+      });
+
+  user_task.Run();
+  update_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, CheckForUpdatesSkipsStaleCleanupWhileUpdating) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath expired_part =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), "expired")
+          .AppendASCII("h1")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(expired_part.DirName()));
+  ASSERT_TRUE(base::WriteFile(expired_part, "expired"));
+
+  task_environment().AdvanceClock(update_client::kPartialDownloadTtl +
+                                  base::Days(1));
+  const base::Time expired_time =
+      base::Time::Now() - update_client::kPartialDownloadTtl - base::Hours(1);
+  ASSERT_TRUE(base::TouchFile(expired_part, expired_time, expired_time));
+
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+  ASSERT_TRUE(user_task);
+
+  EXPECT_CALL(update_client(), IsUpdating(id)).WillOnce(Return(true));
+  base::RunLoop update_loop;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/false, _))
+      .WillOnce([&expired_part, &update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_TRUE(base::PathExists(expired_part));
+        std::move(callback).Run(update_client::Error::NONE);
+        update_loop.Quit();
+      });
+
+  user_task.Run();
+  update_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, CheckForUpdatesAfterStopSkipsStaleCleanup) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath expired_part =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), "expired")
+          .AppendASCII("h1")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(expired_part.DirName()));
+  ASSERT_TRUE(base::WriteFile(expired_part, "expired"));
+
+  task_environment().AdvanceClock(update_client::kPartialDownloadTtl +
+                                  base::Days(1));
+  const base::Time expired_time =
+      base::Time::Now() - update_client::kPartialDownloadTtl - base::Hours(1);
+  ASSERT_TRUE(base::TouchFile(expired_part, expired_time, expired_time));
+
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop()).Times(2);
+  EXPECT_CALL(scheduler(), Stop()).Times(2);
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+  ASSERT_TRUE(user_task);
+
+  component_updater().Stop();
+  base::RunLoop update_loop;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/false, _))
+      .WillOnce([&expired_part, &update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_TRUE(base::PathExists(expired_part));
+        std::move(callback).Run(update_client::Error::NONE);
+        update_loop.Quit();
+      });
+
+  user_task.Run();
+  update_loop.Run();
+}
+
+TEST_F(ComponentUpdaterTest, OnDemandUpdateWaitsForStaleCleanup) {
+  base::ScopedTempDir cache_dir;
+  ASSERT_TRUE(cache_dir.CreateUniqueTempDir());
+  configurator()->SetDownloadCacheRoot(cache_dir.GetPath());
+
+  const std::string id = "abagagagagagagagagagagagagagagag";
+  const base::FilePath expired_part =
+      update_client::GetPartialDownloadAppDir(cache_dir.GetPath(), "expired")
+          .AppendASCII("h1")
+          .Append(update_client::kPartialPayloadFileName);
+  ASSERT_TRUE(base::CreateDirectory(expired_part.DirName()));
+  ASSERT_TRUE(base::WriteFile(expired_part, "expired"));
+
+  task_environment().AdvanceClock(update_client::kPartialDownloadTtl +
+                                  base::Days(1));
+  const base::Time expired_time =
+      base::Time::Now() - update_client::kPartialDownloadTtl - base::Hours(1);
+  ASSERT_TRUE(base::TouchFile(expired_part, expired_time, expired_time));
+
+  UpdateScheduler::UserTask user_task;
+  EXPECT_CALL(scheduler(), Schedule(_, _, _))
+      .WillOnce(::testing::SaveArg<2>(&user_task));
+  EXPECT_CALL(update_client(), Stop());
+  EXPECT_CALL(scheduler(), Stop());
+  ASSERT_TRUE(component_updater().RegisterComponent(
+      {.app_id = id,
+       .public_key_hash = base::ToVector(update_client::abag_hash),
+       .version = base::Version("1.0"),
+       .installer = base::MakeRefCounted<MockInstaller>()}));
+  ASSERT_TRUE(user_task);
+
+  OnDemandTester tester;
+  bool on_demand_returned = false;
+  EXPECT_CALL(update_client(), IsUpdating(id))
+      .WillOnce([this, &tester, &id, &on_demand_returned]() {
+        // Post the on-demand request so it executes right after stale cleanup
+        // is posted and `partial_cleanup_in_progress_` becomes true.
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](ComponentUpdateService* service, OnDemandTester* out_tester,
+                   const std::string& app_id, bool* returned_flag) {
+                  out_tester->OnDemand(service, app_id,
+                                       OnDemandUpdater::Priority::FOREGROUND);
+                  *returned_flag = true;
+                },
+                &component_updater(), &tester, id, &on_demand_returned));
+        return false;
+      });
+
+  base::RunLoop run_loop;
+  int completed_updates = 0;
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/false, _))
+      .WillOnce([&expired_part, &completed_updates, &run_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback callback) {
+        EXPECT_FALSE(base::PathExists(expired_part));
+        std::move(callback).Run(update_client::Error::NONE);
+        if (++completed_updates == 2) {
+          run_loop.Quit();
+        }
+      });
+  EXPECT_CALL(update_client(),
+              Update(ElementsAre(id), _, _, /*is_foreground=*/true, _))
+      .WillOnce([&expired_part, &on_demand_returned, &completed_updates,
+                 &run_loop](const std::vector<std::string>&,
+                            UpdateClient::CrxDataCallback,
+                            UpdateClient::CrxStateChangeCallback, bool,
+                            update_client::Callback callback) {
+        EXPECT_TRUE(on_demand_returned);
+        EXPECT_FALSE(base::PathExists(expired_part));
+        std::move(callback).Run(update_client::Error::NONE);
+        if (++completed_updates == 2) {
+          run_loop.Quit();
+        }
+      });
+
+  user_task.Run();
+  run_loop.Run();
+  tester.Wait();
+  EXPECT_EQ(tester.error(), update_client::Error::NONE);
+}
+
 // A component that finishes updating before the resumption timer fires is
 // removed from the deferred set.
 TEST_F(ComponentUpdaterMeteredTest, CompletedUpdateClearsPendingDeferral) {
@@ -1217,11 +2099,9 @@ TEST_F(ComponentUpdaterMeteredTest, CompletedUpdateClearsPendingDeferral) {
   configurator()->SetIsNetworkConnectionMetered(true);
   crx_update_service().OnEvent(MakeUpdateDisabledItem(kComponent1));
 
-  CrxUpdateItem updated_item;
-  updated_item.id = kComponent1;
-  updated_item.state = ComponentState::kUpdated;
-  updated_item.next_version = base::Version("1.0");
-  crx_update_service().OnEvent(updated_item);
+  crx_update_service().OnEvent({.state = ComponentState::kUpdated,
+                                .id = kComponent1,
+                                .next_version = base::Version("1.0")});
 
   SetConnectionCost(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED);
   task_environment().FastForwardBy(base::Minutes(1));
@@ -1462,5 +2342,388 @@ TEST_F(ComponentUpdaterMeteredTest,
 
   task_environment().FastForwardBy(base::Seconds(5));
 }
+
+namespace {
+
+class ComponentUpdaterPageLoadDeferralTest : public ComponentUpdaterTest {
+ protected:
+  static constexpr char kComponentId[] = "jebgalgnebhfojomionfpkfelancnnkf";
+  static constexpr char kSecondComponentId[] =
+      "abagagagagagagagagagagagagagagag";
+
+  // testing::Test:
+  void SetUp() override {
+    EXPECT_CALL(scheduler(), Schedule(_, _, _))
+        .WillOnce([this](base::TimeDelta, base::TimeDelta,
+                         const UpdateScheduler::UserTask& user_task) {
+          scheduled_task_ = user_task;
+        });
+    EXPECT_CALL(update_client(), Stop()).Times(AnyNumber());
+    EXPECT_CALL(scheduler(), Stop()).Times(AnyNumber());
+  }
+
+  void RegisterTestComponent() {
+    RegisterTestComponent(kComponentId,
+                          base::ToVector(update_client::jebg_hash));
+  }
+
+  void RegisterTestComponent(const std::string& id,
+                             std::vector<uint8_t> public_key_hash) {
+    auto installer = base::MakeRefCounted<MockInstaller>();
+    ON_CALL(*installer, Uninstall()).WillByDefault(Return(true));
+    ASSERT_TRUE(component_updater().RegisterComponent(
+        {.app_id = id,
+         .public_key_hash = std::move(public_key_hash),
+         .version = base::Version("0.9"),
+         .installer = std::move(installer),
+         .requires_network_encryption = false,
+         .supports_group_policy_enable_component_updates = true}));
+  }
+
+  UpdateScheduler::UserTask scheduled_task_;
+};
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest, DoesNothingWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&run_loop](const std::vector<std::string>&,
+                            UpdateClient::CrxDataCallback,
+                            UpdateClient::CrxStateChangeCallback, bool,
+                            update_client::Callback) { run_loop.Quit(); });
+
+  task_environment().FastForwardBy(base::Seconds(10));
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  run_loop.Run();
+
+  EXPECT_EQ(base::TimeTicks::Now(), start);
+  ht.ExpectUniqueSample("ComponentUpdater.Calls", 1, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 10000, 1);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Outcome", 0);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Duration", 0);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest, ResumesWhenPageLoadFinishes) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop first_update_loop;
+  base::RunLoop second_update_loop;
+  int update_calls = 0;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&update_calls, &first_update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback) {
+        ++update_calls;
+        first_update_loop.Quit();
+      })
+      .WillOnce([&update_calls, &second_update_loop](
+                    const std::vector<std::string>&,
+                    UpdateClient::CrxDataCallback,
+                    UpdateClient::CrxStateChangeCallback, bool,
+                    update_client::Callback) {
+        ++update_calls;
+        second_update_loop.Quit();
+      });
+
+  task_environment().FastForwardBy(base::Seconds(10));
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  task_environment().FastForwardBy(base::Seconds(2));
+  // An overlapping scheduled tick must not reset the retry timer.
+  scheduled_task_.Run();
+  configurator()->SetIsVisiblePageLoading(false);
+  task_environment().FastForwardBy(base::Seconds(2));
+  EXPECT_EQ(update_calls, 0);
+  task_environment().FastForwardBy(base::Seconds(1));
+  first_update_loop.Run();
+  const base::TimeTicks first_update_time = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  second_update_loop.Run();
+
+  EXPECT_EQ(first_update_time - start, base::Seconds(5));
+  EXPECT_EQ(base::TimeTicks::Now(), first_update_time);
+  EXPECT_EQ(update_calls, 2);
+  ht.ExpectUniqueSample("ComponentUpdater.Calls", 1, 2);
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 15000, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kResumed, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 5000, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest, EnforcesMaxDurationCap) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  bool update_called = false;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce(
+          [&update_called, &run_loop](const std::vector<std::string>&,
+                                      UpdateClient::CrxDataCallback,
+                                      UpdateClient::CrxStateChangeCallback,
+                                      bool, update_client::Callback) {
+            update_called = true;
+            run_loop.Quit();
+          });
+
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  task_environment().FastForwardBy(base::Seconds(59));
+  EXPECT_FALSE(update_called);
+  task_environment().FastForwardBy(base::Seconds(1));
+  run_loop.Run();
+
+  EXPECT_TRUE(update_called);
+  EXPECT_EQ(base::TimeTicks::Now() - start, base::Seconds(60));
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 60000, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kCapReached, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 60000, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest, ZeroMaxDurationDisablesDeferral) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kDeferComponentUpdatesDuringPageLoad,
+      {{kDeferComponentUpdatesMaxDuration.name, "0s"}});
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&run_loop](const std::vector<std::string>&,
+                            UpdateClient::CrxDataCallback,
+                            UpdateClient::CrxStateChangeCallback, bool,
+                            update_client::Callback) { run_loop.Quit(); });
+
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  run_loop.Run();
+
+  EXPECT_EQ(base::TimeTicks::Now(), start);
+  ht.ExpectTotalCount("ComponentUpdater.TimeToFirstCheck", 1);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Outcome", 0);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Duration", 0);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest,
+       StopCancelsPendingAndAllowsForegroundOnDemand) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  EXPECT_CALL(update_client(), Update(_, _, _, /*is_foreground=*/false, _))
+      .Times(0);
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/true, _))
+      .WillOnce([](const std::vector<std::string>&,
+                   UpdateClient::CrxDataCallback,
+                   UpdateClient::CrxStateChangeCallback, bool,
+                   update_client::Callback callback) {
+        std::move(callback).Run(update_client::Error::NONE);
+      });
+
+  scheduled_task_.Run();
+  OnDemandTester foreground_tester;
+  foreground_tester.OnDemand(&component_updater(), kComponentId,
+                             OnDemandUpdater::Priority::FOREGROUND);
+  foreground_tester.Wait();
+  task_environment().FastForwardBy(base::Seconds(2));
+  component_updater().Stop();
+  configurator()->SetIsVisiblePageLoading(false);
+  task_environment().FastForwardBy(base::Seconds(10));
+
+  EXPECT_EQ(foreground_tester.error(), update_client::Error::NONE);
+  ht.ExpectTotalCount("ComponentUpdater.TimeToFirstCheck", 0);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kCancelled, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 2000, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest,
+       CheckAfterStopDoesNotDeferOrRecordTimeToFirstCheck) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&run_loop](const std::vector<std::string>&,
+                            UpdateClient::CrxDataCallback,
+                            UpdateClient::CrxStateChangeCallback, bool,
+                            update_client::Callback) { run_loop.Quit(); });
+
+  component_updater().Stop();
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  run_loop.Run();
+
+  EXPECT_EQ(base::TimeTicks::Now(), start);
+  ht.ExpectTotalCount("ComponentUpdater.TimeToFirstCheck", 0);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Outcome", 0);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Duration", 0);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest,
+       UnregisterLastComponentCancelsPending) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  EXPECT_CALL(update_client(), Update(_, _, _, /*is_foreground=*/false, _))
+      .Times(0);
+  EXPECT_CALL(update_client(), IsUpdating(kComponentId))
+      .WillOnce(Return(false));
+
+  scheduled_task_.Run();
+  task_environment().FastForwardBy(base::Seconds(3));
+  const bool unregistered =
+      component_updater().UnregisterComponent(kComponentId);
+  configurator()->SetIsVisiblePageLoading(false);
+  task_environment().FastForwardBy(base::Seconds(10));
+
+  EXPECT_TRUE(unregistered);
+  ht.ExpectTotalCount("ComponentUpdater.TimeToFirstCheck", 0);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kCancelled, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 3000, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest, ClampsRetryIntervalBelowMinimum) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kDeferComponentUpdatesDuringPageLoad,
+      {{kDeferComponentUpdatesRetryInterval.name, "10ms"}});
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  bool update_called = false;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce(
+          [&update_called, &run_loop](const std::vector<std::string>&,
+                                      UpdateClient::CrxDataCallback,
+                                      UpdateClient::CrxStateChangeCallback,
+                                      bool, update_client::Callback) {
+            update_called = true;
+            run_loop.Quit();
+          });
+
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  configurator()->SetIsVisiblePageLoading(false);
+  task_environment().FastForwardBy(base::Milliseconds(99));
+  EXPECT_FALSE(update_called);
+  task_environment().FastForwardBy(base::Milliseconds(1));
+  run_loop.Run();
+
+  EXPECT_TRUE(update_called);
+  EXPECT_EQ(base::TimeTicks::Now() - start, base::Milliseconds(100));
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 100, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kResumed, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 100, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest,
+       CapFiresAtExactRemainingWhenNotMultipleOfRetryInterval) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kDeferComponentUpdatesDuringPageLoad,
+      {{kDeferComponentUpdatesRetryInterval.name, "5s"},
+       {kDeferComponentUpdatesMaxDuration.name, "7s"}});
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent();
+  base::RunLoop run_loop;
+  bool update_called = false;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce(
+          [&update_called, &run_loop](const std::vector<std::string>&,
+                                      UpdateClient::CrxDataCallback,
+                                      UpdateClient::CrxStateChangeCallback,
+                                      bool, update_client::Callback) {
+            update_called = true;
+            run_loop.Quit();
+          });
+
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  task_environment().FastForwardBy(base::Seconds(5));
+  EXPECT_FALSE(update_called);
+  task_environment().FastForwardBy(base::Seconds(1));
+  EXPECT_FALSE(update_called);
+  task_environment().FastForwardBy(base::Seconds(1));
+  run_loop.Run();
+
+  EXPECT_TRUE(update_called);
+  EXPECT_EQ(base::TimeTicks::Now() - start, base::Seconds(7));
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 7000, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kCapReached, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 7000, 1);
+}
+
+TEST_F(ComponentUpdaterPageLoadDeferralTest,
+       UnregisterNonLastComponentKeepsDeferralAlive) {
+  base::test::ScopedFeatureList feature_list(
+      kDeferComponentUpdatesDuringPageLoad);
+  base::HistogramTester ht;
+  configurator()->SetIsVisiblePageLoading(true);
+  RegisterTestComponent(kComponentId, base::ToVector(update_client::jebg_hash));
+  RegisterTestComponent(kSecondComponentId,
+                        base::ToVector(update_client::abag_hash));
+  EXPECT_CALL(update_client(), IsUpdating(kComponentId))
+      .WillOnce(Return(false));
+  base::RunLoop run_loop;
+  EXPECT_CALL(update_client(), Update(ElementsAre(kSecondComponentId), _, _,
+                                      /*is_foreground=*/false, _))
+      .WillOnce([&run_loop](const std::vector<std::string>&,
+                            UpdateClient::CrxDataCallback,
+                            UpdateClient::CrxStateChangeCallback, bool,
+                            update_client::Callback) { run_loop.Quit(); });
+
+  const base::TimeTicks start = base::TimeTicks::Now();
+  scheduled_task_.Run();
+  task_environment().FastForwardBy(base::Seconds(2));
+  const bool unregistered =
+      component_updater().UnregisterComponent(kComponentId);
+  EXPECT_TRUE(unregistered);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Outcome", 0);
+  ht.ExpectTotalCount("ComponentUpdater.PageLoadDeferral.Duration", 0);
+  configurator()->SetIsVisiblePageLoading(false);
+  task_environment().FastForwardBy(base::Seconds(3));
+  run_loop.Run();
+
+  EXPECT_EQ(base::TimeTicks::Now() - start, base::Seconds(5));
+  ht.ExpectUniqueSample("ComponentUpdater.TimeToFirstCheck", 5000, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Outcome",
+                        PageLoadDeferralOutcome::kResumed, 1);
+  ht.ExpectUniqueSample("ComponentUpdater.PageLoadDeferral.Duration", 5000, 1);
+}
+
+}  // namespace
 
 }  // namespace component_updater

@@ -25,13 +25,13 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.DisableFeatures;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
@@ -43,11 +43,12 @@ import org.chromium.chrome.browser.layouts.animation.CompositorAnimationHandler;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
-import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.transit.page.CtaPageStation;
+import org.chromium.chrome.test.transit.tab_strip.TabStripFacility;
+import org.chromium.chrome.test.transit.tabmodel.TabsPinnedStatusCondition;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
-import org.chromium.chrome.test.util.TabStripUtils;
 import org.chromium.components.collaboration.CollaborationService;
 import org.chromium.components.collaboration.ServiceStatus;
 import org.chromium.components.data_sharing.DataSharingService;
@@ -56,11 +57,16 @@ import org.chromium.components.data_sharing.GroupMember;
 import org.chromium.components.data_sharing.SharedGroupTestHelper;
 import org.chromium.components.data_sharing.configs.DataSharingAvatarBitmapConfig;
 import org.chromium.components.data_sharing.member_role.MemberRole;
-import org.chromium.components.tab_groups.TabGroupId;
+import org.chromium.components.split_tabs.SplitTabId;
+import org.chromium.components.split_tabs.SplitTabLayout;
+import org.chromium.components.split_tabs.SplitTabVisualData;
 import org.chromium.google_apis.gaia.GaiaId;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.base.LocalizationUtils;
 import org.chromium.ui.test.util.RenderTestRule.Component;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /** Render tests for the Tab Strip. */
 @RunWith(ChromeJUnit4ClassRunner.class)
@@ -83,11 +89,20 @@ public class TabStripRenderTest {
             "shared_tab_group_avatar_notification_bubble";
     private static final String RENDER_TEST_ID_RTL = "shared_tab_group_avatar_rtl";
     private static final String RENDER_TEST_ID_FILLED_STRIP_PINNED_AND_UNPINNED =
-            "tab_strip_filled_pinned_and_unpinned";
+            "tab_strip_filled_pinned_and_unpinned_scrolled_halfway";
     private static final String RENDER_TEST_ID_COLLAPSED_GROUP = "tab_strip_collapsed_group";
     private static final String RENDER_TEST_ID_REORDER = "tab_strip_reorder";
     private static final String RENDER_TEST_ID_HOVER_HIGHLIGHT = "tab_strip_hover_highlight";
     private static final String RENDER_TEST_ID_KEYBOARD_FOCUS = "tab_strip_keyboard_focus";
+    private static final String RENDER_TEST_ID_SPLIT_VIEW_MAX_WIDTH =
+            "tab_strip_split_view_max_width";
+    private static final String RENDER_TEST_ID_SPLIT_VIEW_INTERMEDIATE_WIDTH =
+            "tab_strip_split_view_intermediate_width";
+    private static final String RENDER_TEST_ID_SPLIT_VIEW_MIN_WIDTH =
+            "tab_strip_split_view_min_width";
+    private static final String RENDER_TEST_ID_SPLIT_VIEW_RTL = "tab_strip_split_view_rtl";
+    private static final String RENDER_TEST_ID_SPLIT_VIEW_HOVER_HIGHLIGHT =
+            "tab_strip_split_view_hover_highlight";
 
     private static final int AVATAR_BITMAP_SIZE_PX = 50;
     // Extra tabs opened after the strip first becomes scrollable (2 to offset the width reduction
@@ -103,9 +118,11 @@ public class TabStripRenderTest {
     private static final GroupMember GROUP_MEMBER5 =
             createGroupMember("gaiaId5", "Member5", "five@gmail.com");
 
+    // TODO(crbug.com/595749864): Switch back to autoResetCtaActivityRule() once it supports
+    // setRtlEnabled() without leaving cached compositor button coordinates in LTR.
     @Rule
-    public AutoResetCtaTransitTestRule mCtaTestRule =
-            ChromeTransitTestRules.autoResetCtaActivityRule();
+    public FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
     @Rule
     public ChromeRenderTestRule mRenderTestRule =
@@ -159,6 +176,12 @@ public class TabStripRenderTest {
                 () -> {
                     ChromeTabbedActivity activity = mCtaTestRule.getActivity();
                     if (activity == null) return;
+                    TabModel tabModel = activity.getCurrentTabModel();
+                    if (tabModel != null) {
+                        for (SplitTabId splitId : new ArrayList<>(tabModel.listSplits())) {
+                            tabModel.unsplit(splitId);
+                        }
+                    }
                     StripLayoutHelper stripLayoutHelper =
                             TabStripTestUtils.getActiveStripLayoutHelper(activity);
                     if (stripLayoutHelper == null) return;
@@ -271,25 +294,8 @@ public class TabStripRenderTest {
     @LargeTest
     @Feature({"RenderTest"})
     public void testSharedGroupAvatar_rtl() throws Exception {
-        ResettersForTesting.register(
-                () ->
-                        ThreadUtils.runOnUiThreadBlocking(
-                                () -> {
-                                    ChromeTabbedActivity activity = mCtaTestRule.getActivity();
-                                    if (activity != null) {
-                                        TabStripUtils.getStripLayoutHelperManager(activity)
-                                                .updateHelperEndMargins();
-                                    }
-                                }));
         ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    LocalizationUtils.setRtlForTesting(true);
-                    ChromeTabbedActivity activity = mCtaTestRule.getActivity();
-                    if (activity != null) {
-                        TabStripUtils.getStripLayoutHelperManager(activity)
-                                .updateHelperEndMargins();
-                    }
-                });
+                () -> LocalizationUtils.setRtlForTesting(/* shouldBeRtl= */ true));
         StripLayoutHelper stripLayoutHelper = setupSharedGroup(GROUP_MEMBER1, GROUP_MEMBER2);
 
         // Show notification bubble to verify full mirroring: [ Bubble | Title | Avatars ].
@@ -321,16 +327,29 @@ public class TabStripRenderTest {
         }
         settleLayout(stripLayoutHelper);
 
-        // Pin the first two tabs, select a middle unpinned tab, and scroll halfway so both
-        // left/right fades and pinned-over-unpinned layer z-ordering are exercised.
+        // Pin the first two tabs and select a middle unpinned tab. Selecting a tab out of view
+        // starts a strip scroll, which CompositorAnimationHandler's testing mode doesn't finish.
+        TabModel tabModel = page.getTabModel();
+        List<Integer> tabIdsToPin =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> List.of(tabModel.getTabAt(0).getId(), tabModel.getTabAt(1).getId()));
+        TabStripFacility<CtaPageStation> tabStrip = page.expectTabStrip();
+        page.runOnUiThreadTo(
+                        () -> {
+                            for (int tabId : tabIdsToPin) {
+                                tabModel.pinTab(tabId, /* showUngroupDialog= */ false);
+                            }
+                            TabModelUtils.setIndex(tabModel, 5);
+                        })
+                .waitForAnd(
+                        new TabsPinnedStatusCondition(
+                                tabModel, tabIdsToPin, /* shouldBePinned= */ true))
+                .reach(tabStrip.settled());
+
+        // Scroll halfway so both left/right fades and pinned-over-unpinned layer z-ordering are
+        // exercised.
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    TabModel tabModel = activity.getCurrentTabModel();
-                    tabModel.pinTab(tabModel.getTabAt(0).getId(), /* showUngroupDialog= */ false);
-                    tabModel.pinTab(tabModel.getTabAt(1).getId(), /* showUngroupDialog= */ false);
-                    TabModelUtils.setIndex(tabModel, 5);
-                    stripLayoutHelper.updateLayout(0);
-                    stripLayoutHelper.finishAnimations();
                     float midScrollOffset = stripLayoutHelper.getScrollOffsetLimitForTesting() / 2f;
                     stripLayoutHelper.setScrollOffsetForTesting(midScrollOffset);
                 });
@@ -364,7 +383,7 @@ public class TabStripRenderTest {
                     TabModelUtils.setIndex(tabModel, 2);
                     StripLayoutGroupTitle firstGroupTitle = getFirstGroupTitle(stripLayoutHelper);
                     tabModel.setTabGroupCollapsed(
-                            TabGroupId.fromRawToken(firstGroupTitle.getTabGroupId()),
+                            firstGroupTitle.getTabGroupId(),
                             /* isCollapsed= */ true,
                             /* animate= */ false);
                 });
@@ -453,6 +472,169 @@ public class TabStripRenderTest {
         mRenderTestRule.compareForResult(captureBitmap(), RENDER_TEST_ID_KEYBOARD_FOCUS);
     }
 
+    @Test
+    @LargeTest
+    @Feature({"RenderTest"})
+    @EnableFeatures({ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW})
+    public void testSplitView_maxWidth() throws Exception {
+        CtaPageStation page = setupStripWithTwoSplitViews();
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        selectFirstSplitAtStart(activity, stripLayoutHelper);
+        mRenderTestRule.compareForResult(captureBitmap(), RENDER_TEST_ID_SPLIT_VIEW_MAX_WIDTH);
+    }
+
+    @Test
+    @LargeTest
+    @Feature({"RenderTest"})
+    @EnableFeatures({ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW})
+    public void testSplitView_intermediateWidth() throws Exception {
+        CtaPageStation page = setupStripWithTwoSplitViews();
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        while (ThreadUtils.runOnUiThreadBlocking(
+                () ->
+                        stripLayoutHelper.getStripLayoutTabsForTesting()[1].getWidth()
+                                        >= StripLayoutTabDelegate.SPLIT_HALF_TAB_WIDTH_MEDIUM
+                                && stripLayoutHelper.getScrollOffsetLimitForTesting() == 0)) {
+            page = page.openNewTabFast();
+            CriteriaHelper.pollUiThread(() -> !stripLayoutHelper.isAnimatingForTesting());
+        }
+        selectFirstSplitAtStart(activity, stripLayoutHelper);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    StripLayoutTab[] tabs = stripLayoutHelper.getStripLayoutTabsForTesting();
+                    Assert.assertEquals(
+                            "Expected strip to remain unscrollable at intermediate width.",
+                            0f,
+                            stripLayoutHelper.getScrollOffsetLimitForTesting(),
+                            0f);
+                    Assert.assertTrue(
+                            "Expected split halves narrower than medium close-button threshold.",
+                            tabs[1].getWidth()
+                                    < StripLayoutTabDelegate.SPLIT_HALF_TAB_WIDTH_MEDIUM);
+                    Assert.assertTrue(tabs[1].canShowCloseButton());
+                    Assert.assertTrue(tabs[2].canShowCloseButton());
+                    Assert.assertFalse(tabs[3].canShowCloseButton());
+                    Assert.assertFalse(tabs[4].canShowCloseButton());
+                });
+        mRenderTestRule.compareForResult(
+                captureBitmap(), RENDER_TEST_ID_SPLIT_VIEW_INTERMEDIATE_WIDTH);
+    }
+
+    @Test
+    @LargeTest
+    @Feature({"RenderTest"})
+    @EnableFeatures({ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW})
+    public void testSplitView_minWidth() throws Exception {
+        CtaPageStation page = setupStripWithTwoSplitViews();
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        while (ThreadUtils.runOnUiThreadBlocking(
+                        () -> stripLayoutHelper.getScrollOffsetLimitForTesting())
+                == 0) {
+            page = page.openNewTabFast();
+        }
+        // Open two extra tabs past the scroll limit for visible overflow past the right fade.
+        for (int i = 0; i < 2; i++) {
+            page = page.openNewTabFast();
+        }
+        selectFirstSplitAtStart(activity, stripLayoutHelper);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    StripLayoutTab[] tabs = stripLayoutHelper.getStripLayoutTabsForTesting();
+                    Assert.assertTrue(
+                            "Expected strip to be scrollable at minimum width.",
+                            stripLayoutHelper.getScrollOffsetLimitForTesting() < 0f);
+                    Assert.assertEquals(
+                            StripLayoutUtils.getMinTabWidthDp(), tabs[1].getWidth(), 0.01f);
+                });
+        mRenderTestRule.compareForResult(captureBitmap(), RENDER_TEST_ID_SPLIT_VIEW_MIN_WIDTH);
+    }
+
+    @Test
+    @LargeTest
+    @Feature({"RenderTest"})
+    @EnableFeatures({ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW})
+    public void testSplitView_rtl() throws Exception {
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> LocalizationUtils.setRtlForTesting(/* shouldBeRtl= */ true));
+        CtaPageStation page = setupStripWithTwoSplitViews();
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        selectFirstSplitAtStart(activity, stripLayoutHelper);
+        mRenderTestRule.compareForResult(captureBitmap(), RENDER_TEST_ID_SPLIT_VIEW_RTL);
+    }
+
+    @Test
+    @LargeTest
+    @Feature({"RenderTest"})
+    @EnableFeatures({ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW})
+    public void testSplitView_hoverHighlight() throws Exception {
+        CtaPageStation page = setupStripWithTwoSplitViews();
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        selectFirstSplitAtStart(activity, stripLayoutHelper);
+        // Hover over the inactive Split View to verify bonded detached container clipping without
+        // double-alpha overlap at the inner seam.
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    StripLayoutTab[] tabs = stripLayoutHelper.getStripLayoutTabsForTesting();
+                    stripLayoutHelper.setLastHoveredTabForTesting(tabs[3]);
+                });
+        settleLayout(stripLayoutHelper);
+        mRenderTestRule.compareForResult(
+                captureBitmap(), RENDER_TEST_ID_SPLIT_VIEW_HOVER_HIGHLIGHT);
+    }
+
+    private void selectFirstSplitAtStart(
+            ChromeTabbedActivity activity, StripLayoutHelper stripLayoutHelper) {
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    TabModelUtils.setIndex(activity.getCurrentTabModel(), 1);
+                    stripLayoutHelper.finishScrollForTesting();
+                    stripLayoutHelper.setScrollOffsetForTesting(0f);
+                });
+        settleLayout(stripLayoutHelper);
+    }
+
+    private CtaPageStation setupStripWithTwoSplitViews() {
+        // Create 5 tabs: [normal0, Split(1, 2), Split(3, 4)].
+        CtaPageStation page = mCtaTestRule.startOnBlankPage();
+        for (int i = 0; i < 4; i++) {
+            page = page.openNewTabFast();
+        }
+        ChromeTabbedActivity activity = page.getActivity();
+        StripLayoutHelper stripLayoutHelper =
+                TabStripTestUtils.getActiveStripLayoutHelper(activity);
+        settleLayout(stripLayoutHelper);
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    TabModel tabModel = activity.getCurrentTabModel();
+                    SplitTabVisualData visualData =
+                            new SplitTabVisualData(
+                                    SplitTabLayout.SIDE_BY_SIDE, /* splitRatio= */ 0.5);
+                    SplitTabId firstSplit =
+                            tabModel.createSplit(
+                                    List.of(tabModel.getTabAt(1), tabModel.getTabAt(2)),
+                                    visualData);
+                    SplitTabId secondSplit =
+                            tabModel.createSplit(
+                                    List.of(tabModel.getTabAt(3), tabModel.getTabAt(4)),
+                                    visualData);
+                    Assert.assertNotNull("Expected first Split View to be created.", firstSplit);
+                    Assert.assertNotNull("Expected second Split View to be created.", secondSplit);
+                });
+        settleLayout(stripLayoutHelper);
+        return page;
+    }
+
     private StripLayoutHelper setupSharedGroup(GroupMember... members) throws Exception {
         // Start on blank page and add two more tabs.
         CtaPageStation page = mCtaTestRule.startOnBlankPage();
@@ -508,7 +690,7 @@ public class TabStripRenderTest {
     }
 
     private void settleLayout(StripLayoutHelper stripLayoutHelper) {
-        TabStripUtils.settleDownCompositor(stripLayoutHelper);
+        CriteriaHelper.pollUiThread(() -> !stripLayoutHelper.isAnimatingForTesting());
         ThreadUtils.runOnUiThreadBlocking(() -> stripLayoutHelper.updateLayout(0));
         waitForFrameSwapped(stripLayoutHelper);
     }

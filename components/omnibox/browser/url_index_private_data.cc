@@ -393,7 +393,7 @@ scoped_refptr<URLIndexPrivateData> URLIndexPrivateData::RebuildFromHistory(
   // path uses.
   history::HistoryDatabase::RecentVisitsMap batch_visits =
       history_db->GetBatchRecentVisitsForSignificantURLs(
-          kMaxVisitsToStoreInCache);
+          kMaxVisitsToStoreInCache, max_urls_indexed);
 
   // Pre-allocate the history info map to avoid repeated rehashing as entries
   // are inserted one-by-one. Because `absl::flat_hash_map` stores
@@ -402,10 +402,8 @@ scoped_refptr<URLIndexPrivateData> URLIndexPrivateData::RebuildFromHistory(
   // (Windows median ~196, mean ~448; Android p99 ~340) without over-allocating
   // for small profiles.
   static constexpr int kMaxReserve = 448;
-  if (max_urls_indexed > 0) {
-    rebuilt_data->history_info_map_.reserve(
-        std::min(max_urls_indexed, kMaxReserve));
-  }
+  rebuilt_data->history_info_map_.reserve(
+      std::min(max_urls_indexed, kMaxReserve));
 
   int num_urls_indexed = 0;
   for (history::URLRow row; history_enum.GetNextURL(&row);) {
@@ -413,7 +411,7 @@ scoped_refptr<URLIndexPrivateData> URLIndexPrivateData::RebuildFromHistory(
     bool indexed = rebuilt_data->IndexRowWithPreFetchedVisits(
         row, scheme_allowlist, batch_visits);
     // Do not use >= to account for case of -1 for unlimited urls.
-    if (indexed && num_urls_indexed++ == max_urls_indexed) {
+    if (indexed && ++num_urls_indexed == max_urls_indexed) {
       break;
     }
   }
@@ -619,7 +617,12 @@ HistoryIDSet URLIndexPrivateData::HistoryIDsForTerm(
                     word_history_id_set.end());
     }
   }
-  HistoryIDSet history_id_set(buffer.begin(), buffer.end());
+  // `buffer` is often large and mostly duplicates. Sorting it with
+  // `std::ranges::sort()` and then removing duplicates is much faster than
+  // `HistoryIDSet`'s own sort (https://crbug.com/582918598).
+  std::ranges::sort(buffer);
+  buffer.erase(std::ranges::unique(buffer).begin(), buffer.end());
+  HistoryIDSet history_id_set(base::sorted_unique, std::move(buffer));
 
   // Record a new cache entry for this word if the term is longer than
   // a single character.

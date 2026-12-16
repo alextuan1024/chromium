@@ -22,7 +22,6 @@ import android.os.Build;
 import androidx.annotation.IdRes;
 import androidx.test.espresso.ViewInteraction;
 import androidx.test.filters.MediumTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.After;
 import org.junit.Before;
@@ -45,12 +44,13 @@ import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.signin.services.SigninPreferencesManager;
 import org.chromium.chrome.browser.sync.SyncTestRule;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
+import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.tabmodel.TabClosingCondition;
+import org.chromium.chrome.test.transit.tabmodel.TabSelectedCondition;
 import org.chromium.chrome.test.util.BookmarkTestRule;
 import org.chromium.chrome.test.util.BookmarkTestUtil;
-import org.chromium.chrome.test.util.ChromeTabUtils;
-import org.chromium.content_public.common.ContentUrlConstants;
 import org.chromium.ui.base.DeviceFormFactor;
 
 /** Tests different scenarios when the bookmark personalized signin promo is not shown. */
@@ -67,16 +67,21 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
 
     private final SyncTestRule mSyncTestRule = new SyncTestRule();
 
+    private final AutoResetCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.fastAutoResetCtaActivityRule();
+
     private final BookmarkTestRule mBookmarkTestRule = new BookmarkTestRule();
 
     // As bookmarks need the fake AccountManagerFacade in SyncTestRule,
     // BookmarkTestRule should be initialized after and destroyed before the
     // SyncTestRule.
     @Rule
-    public final RuleChain chain = RuleChain.outerRule(mSyncTestRule).around(mBookmarkTestRule);
+    public final RuleChain chain =
+            RuleChain.outerRule(mSyncTestRule).around(mCtaTestRule).around(mBookmarkTestRule);
 
     @Before
     public void setUp() throws Exception {
+        mCtaTestRule.startOnBlankPage();
         setPrefSigninPromoDeclinedBookmarksForTests(false);
 
         ThreadUtils.runOnUiThreadBlocking(
@@ -84,7 +89,7 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
                     BookmarkModel bookmarkModel =
                             BookmarkModel.getForProfile(
                                     Profile.fromWebContents(
-                                            mSyncTestRule
+                                            mCtaTestRule
                                                     .getActivity()
                                                     .getActivityTab()
                                                     .getWebContents()));
@@ -103,33 +108,20 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
 
     @Test
     @MediumTest
-    public void testPromoNotShownAfterBeingDismissed() {
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
-        onActiveViewId(R.id.signin_promo_view_container).check(matches(isDisplayed()));
-        onActiveViewId(R.id.signin_promo_dismiss_button).perform(click());
-        onActiveViewId(R.id.signin_promo_view_container).check(doesNotExist());
-
-        closeBookmarkManager();
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
-        onActiveViewId(R.id.signin_promo_view_container).check(doesNotExist());
-    }
-
-    @Test
-    @MediumTest
-    public void testPromoDismissedHistogramRecordedAfterBeingDismissed() {
+    public void testPromoNotShownAndHistogramRecordedAfterBeingDismissed() {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
                         .expectAnyRecord("Signin.SyncPromo.Dismissed.Count.Bookmarks")
                         .allowExtraRecordsForHistogramsAbove()
                         .build();
 
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
+        mBookmarkTestRule.showBookmarkManager(mCtaTestRule.getActivity());
         onActiveViewId(R.id.signin_promo_view_container).check(matches(isDisplayed()));
         onActiveViewId(R.id.signin_promo_dismiss_button).perform(click());
         onActiveViewId(R.id.signin_promo_view_container).check(doesNotExist());
 
         closeBookmarkManager();
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
+        mBookmarkTestRule.showBookmarkManager(mCtaTestRule.getActivity());
         onActiveViewId(R.id.signin_promo_view_container).check(doesNotExist());
         histogramWatcher.assertExpected();
     }
@@ -139,7 +131,7 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
     public void testPromoNotExistWhenImpressionLimitReached() {
         ChromeSharedPreferences.getInstance()
                 .writeInt(mBookmarkPromoShowCountPreferenceName, MAX_IMPRESSIONS_BOOKMARKS);
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
+        mBookmarkTestRule.showBookmarkManager(mCtaTestRule.getActivity());
         onActiveViewId(R.id.signin_promo_view_container).check(doesNotExist());
     }
 
@@ -154,7 +146,7 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
         var histogramWatcher =
                 HistogramWatcher.newSingleRecordWatcher("Signin.SyncPromo.Shown.Count.Bookmarks");
 
-        mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
+        mBookmarkTestRule.showBookmarkManager(mCtaTestRule.getActivity());
         onActiveViewId(R.id.signin_promo_view_container).check(matches(isDisplayed()));
 
         // If a profile update happens while the promo in bookmarks is being shown, these will be
@@ -169,17 +161,14 @@ public class BookmarkPersonalizedSigninPromoDismissTest {
     }
 
     private void closeBookmarkManager() {
-        if (mSyncTestRule.getActivity().isTablet()) {
-            ChromeTabbedActivity chromeTabbedActivity =
-                    (ChromeTabbedActivity) mSyncTestRule.getActivity();
-            ChromeTriggers.closeCurrentTabTo(chromeTabbedActivity)
-                    .waitFor(new TabClosingCondition(chromeTabbedActivity::getCurrentTabModel));
-            // Open a new tab so chrome://bookmarks can be re-loaded within the same test.
-            ChromeTabUtils.fullyLoadUrlInNewTab(
-                    InstrumentationRegistry.getInstrumentation(),
-                    chromeTabbedActivity,
-                    ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL,
-                    false);
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
+        if (activity.isTablet()) {
+            // Bookmarks open in a new tab on tablet; closing it returns to the initial blank tab.
+            ChromeTriggers.closeCurrentTabTo(activity)
+                    .waitFor(
+                            new TabClosingCondition(activity::getCurrentTabModel),
+                            new TabSelectedCondition(
+                                    /* numTabsBeingSelected= */ 1, activity::getCurrentTabModel));
         } else {
             // This is not within the RecyclerView, don't need to verify active.
             onView(withId(R.id.close_menu_id)).perform(click());

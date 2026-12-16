@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
 #include "chrome/browser/ui/webui/searchbox/webui_omnibox_handler.h"
 #include "chrome/browser/ui/webui/top_chrome/webui_contents_preload_manager.h"
+#include "components/omnibox/browser/autocomplete_result.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "ui/accessibility/ax_node_data.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
@@ -54,25 +55,20 @@ OmniboxPopupHost* OmniboxPopupViewWebUI::popup_host() const {
 void OmniboxPopupViewWebUI::InvalidateLine(size_t line) {}
 
 void OmniboxPopupViewWebUI::UpdatePopupAppearance() {
-  const bool has_results =
-      !controller()->autocomplete_controller()->result().empty();
-  // TODO(crbug.com/498556249): Consolidate/correct chip visibility logic.
-  // As written the code below is a bit misleading as the actual decision of
-  // whether or not to show chips is made in WebUI Typescript. This manifests as
-  // a bug where the popup will be visible if the user types something and
-  // backspaces when chips are enabled but no chips are actually shown due to
-  // the Typescript logic.
-  const bool has_contextual_chips =
-      controller()->autocomplete_controller()->result().has_contextual_chips();
-  const bool contextual_chips_feature_enabled =
-      omnibox::IsAimPopupEnabled(location_bar_->GetProfile()) &&
-      omnibox::kAskGShowChip.Get();
-  const bool has_results_or_chips =
-      has_results || (contextual_chips_feature_enabled && has_contextual_chips);
+  const AutocompleteResult& result =
+      controller()->autocomplete_controller()->result();
+  // Without matches, the popup can still show AskG chips or the "+" button,
+  // e.g. in Incognito, where there are no zero-prefix suggestions.
+  // TODO(crbug.com/498556249): WebUI decides whether chips and the "+" button
+  // actually show, so the popup can be empty if none show (e.g. if the "+"
+  // button has no allowed inputs).
+  // TODO(crbug.com/555355466): Refactor the chip handling here after the
+  // omnibox simplification code paths are removed.
   const bool should_be_visible =
       controller()->popup_state_manager()->popup_state() !=
           OmniboxPopupState::kAim &&
-      has_results_or_chips && !omnibox_view_->IsImeShowingPopup();
+      (!result.empty() || result.show_popup_without_matches()) &&
+      !omnibox_view_->IsImeShowingPopup();
 
   if (!should_be_visible) {
     popup_host_->Hide();

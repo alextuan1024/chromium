@@ -8,16 +8,18 @@
 #include <optional>
 
 #include "base/functional/callback_forward.h"
-#include "base/types/strong_alias.h"
+#include "base/memory/raw_ptr.h"
+#include "chrome/browser/webauthn/gpm/gpm_pin.h"
 #include "chrome/browser/webauthn/gpm_pin_availability.h"
 #include "components/keyed_service/core/keyed_service.h"
-#include "crypto/process_bound_string.h"
 
 struct CoreAccountInfo;
 
-namespace webauthn {
+namespace signin {
+class IdentityManager;
+}  // namespace signin
 
-using GpmPin = base::StrongAlias<class GpmPinTag, crypto::ProcessBoundString>;
+namespace webauthn {
 
 // Verifies and sets the Google Password Manager (GPM) PIN for the in-browser
 // GPM passkey authenticator.
@@ -49,11 +51,21 @@ class GpmPinService : public KeyedService {
   using VerifyPinCallback =
       base::OnceCallback<void(VerifyPinResult, int remaining_attempts)>;
   using SetPinCallback = base::OnceCallback<void(bool success)>;
+  // Runs with `std::nullopt` if an error occurred while determining the value.
+  using DoesPinExistCallback =
+      base::OnceCallback<void(std::optional<bool> pin_exists)>;
 
-  GpmPinService();
+  // `identity_manager` may be null; every operation then asynchronously
+  // reports failure or an unknown state. When non-null, `identity_manager`
+  // must outlive `GpmPinService` (or remain valid until `Shutdown()` is
+  // called).
+  explicit GpmPinService(signin::IdentityManager* identity_manager);
   GpmPinService(const GpmPinService&) = delete;
   GpmPinService& operator=(const GpmPinService&) = delete;
   ~GpmPinService() override;
+
+  // KeyedService:
+  void Shutdown() override;
 
   // Fetches the PIN from the security domain service, falling back to the
   // locally cached state if that fails. Call before prompting for the PIN so
@@ -70,6 +82,15 @@ class GpmPinService : public KeyedService {
   virtual void SetPin(const CoreAccountInfo& account,
                       GpmPin new_pin,
                       SetPinCallback callback);
+
+  // Checks whether a GPM PIN exists for `account`.
+  virtual void DoesPinExist(const CoreAccountInfo& account,
+                            DoesPinExistCallback callback);
+
+ private:
+  bool IsCurrentPrimaryAccount(const CoreAccountInfo& account) const;
+
+  raw_ptr<signin::IdentityManager> identity_manager_ = nullptr;
 };
 
 }  // namespace webauthn

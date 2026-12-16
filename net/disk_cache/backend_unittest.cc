@@ -8,16 +8,23 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/byte_size.h"
 #include "base/containers/queue.h"
 #include "base/files/file.h"
+#include "base/files/file_enumerator.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory_coordinator/memory_coordinator_features.h"
 #include "base/memory_coordinator/test_memory_consumer_registry.h"
 #include "base/metrics/field_trial.h"
@@ -33,11 +40,13 @@
 #include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/bind.h"
 #include "base/test/gtest_util.h"
+#include "base/test/insecure_random_generator.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_clock.h"
 #include "base/threading/platform_thread.h"
+#include "base/threading/thread.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
 #include "base/trace_event/memory_allocator_dump.h"
@@ -59,6 +68,7 @@
 #include "net/disk_cache/blockfile/mapped_file.h"
 #include "net/disk_cache/buildflags.h"
 #include "net/disk_cache/cache_util.h"
+#include "net/disk_cache/disk_cache.h"
 #include "net/disk_cache/disk_cache_test_base.h"
 #include "net/disk_cache/disk_cache_test_util.h"
 #include "net/disk_cache/memory/mem_backend_impl.h"
@@ -85,8 +95,11 @@ using net::test::IsError;
 using net::test::IsOk;
 using testing::ByRef;
 using testing::Contains;
+using testing::ElementsAre;
 using testing::Eq;
 using testing::Field;
+using testing::Not;
+using testing::UnorderedElementsAre;
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
@@ -209,6 +222,7 @@ class DiskCacheBackendTest : public DiskCacheTestWithCache {
   void BackendEviction();
   void BackendOpenOrCreateEntry();
   void BackendDeadOpenNextEntry();
+  void BackendDeadLiveIterator();
   void BackendIteratorConcurrentDoom();
   void BackendValidateMigrated();
 
@@ -1335,9 +1349,6 @@ void DiskCacheBackendTest::BackendLoad() {
   SetMask(0xf);
   SetMaxSize(0x100000);
   InitCache();
-  int seed = static_cast<int>(Time::Now().ToInternalValue());
-  srand(seed);
-
   std::array<disk_cache::Entry*, kLargeNumEntries> entries;
   for (auto*& entry : entries) {
     std::string key = GenerateKey(true);
@@ -1345,9 +1356,10 @@ void DiskCacheBackendTest::BackendLoad() {
   }
   EXPECT_EQ(kLargeNumEntries, GetEntryCount());
 
+  base::test::InsecureRandomGenerator rng;
   for (int i = 0; i < kLargeNumEntries; i++) {
-    int source1 = rand() % kLargeNumEntries;
-    int source2 = rand() % kLargeNumEntries;
+    int source1 = rng.RandUint32() % kLargeNumEntries;
+    int source2 = rng.RandUint32() % kLargeNumEntries;
     disk_cache::Entry* temp = entries[source1];
     entries[source1] = entries[source2];
     entries[source2] = temp;
@@ -1596,9 +1608,6 @@ void DiskCacheBackendTest::BackendInvalidEntryWithLoad() {
   SetMaxSize(0x100000);
   InitCache();
 
-  int seed = static_cast<int>(Time::Now().ToInternalValue());
-  srand(seed);
-
   const int kNumEntries = 100;
   std::array<disk_cache::Entry*, kNumEntries> entries;
   for (auto*& entry : entries) {
@@ -1607,9 +1616,10 @@ void DiskCacheBackendTest::BackendInvalidEntryWithLoad() {
   }
   EXPECT_EQ(kNumEntries, GetEntryCount());
 
+  base::test::InsecureRandomGenerator rng;
   for (int i = 0; i < kNumEntries; i++) {
-    int source1 = rand() % kNumEntries;
-    int source2 = rand() % kNumEntries;
+    int source1 = rng.RandUint32() % kNumEntries;
+    int source2 = rng.RandUint32() % kNumEntries;
     disk_cache::Entry* temp = entries[source1];
     entries[source1] = entries[source2];
     entries[source2] = temp;
@@ -2053,9 +2063,6 @@ TEST_F(DiskCacheBackendTest, NewEvictionInvalidEntryEnumeration) {
 // iterators, we don't generate fatal errors or reset the cache.
 void DiskCacheBackendTest::BackendFixEnumerators() {
   InitCache();
-
-  int seed = static_cast<int>(Time::Now().ToInternalValue());
-  srand(seed);
 
   const int kNumEntries = 10;
   for (int i = 0; i < kNumEntries; i++) {
@@ -4243,6 +4250,103 @@ TEST_F(DiskCacheBackendTest, SimpleCacheEnumerationCorruption) {
   EXPECT_TRUE(keys_to_match.empty());
 }
 
+TEST_F(DiskCacheBackendTest,
+       SimpleCacheEnumerationManyMissingFilesThenValidEntry) {
+  SetBackendToTest(BackendToTest::kSimple);
+
+  // Before the fix, a Linux Debug reproduction with 20,000 consecutive failed
+  // opens exhausted its default 8 MiB stack, causing SIGSEGV when the
+  // accumulated callback chain ran. Stack defaults and the failure threshold
+  // depend on the platform and build configuration.
+  //
+  // Opening that many missing entries incurs substantial filesystem work and
+  // warning output. Reduce both the real thread's stack size and the number of
+  // failed opens to keep this regression fast. The 128 KiB stack and 600 failed
+  // opens still reproduce the overflow before the fix and pass with it.
+  base::Thread thread("EnumerationStackTest");
+  base::Thread::Options options;
+  options.stack_size = 128 * 1024;  // 128 KiB
+  ASSERT_TRUE(thread.StartWithOptions(std::move(options)));
+
+  base::RunLoop run_loop;
+  ASSERT_TRUE(thread.task_runner()->PostTaskAndReply(
+      FROM_HERE, base::BindLambdaForTesting([&] {
+        base::RunLoop cleanup_loop(base::RunLoop::Type::kNestableTasksAllowed);
+        auto cleanup_tracker = disk_cache::BackendCleanupTracker::TryCreate(
+            cache_path_, base::DoNothing());
+        ASSERT_TRUE(cleanup_tracker);
+        cleanup_tracker->AddPostCleanupCallback(cleanup_loop.QuitClosure());
+        // Wait after all backend and entry references leave scope, including
+        // when a fatal assertion returns early from this task.
+        base::ScopedClosureRunner wait_for_cleanup(
+            base::BindLambdaForTesting([&] {
+              cleanup_tracker.reset();
+              cleanup_loop.Run();
+            }));
+        auto backend = std::make_unique<disk_cache::SimpleBackendImpl>(
+            /*file_operations_factory=*/nullptr, cache_path_, cleanup_tracker,
+            /*file_tracker=*/nullptr, /*max_bytes=*/0, net::DISK_CACHE,
+            /*entry_hasher=*/nullptr, /*net_log=*/nullptr);
+        net::TestCompletionCallback init_callback;
+        backend->Init(init_callback.callback());
+        ASSERT_THAT(init_callback.WaitForResult(), IsOk());
+        net::TestCompletionCallback index_callback;
+        backend->index()->ExecuteWhenReady(index_callback.callback());
+        ASSERT_THAT(index_callback.WaitForResult(), IsOk());
+
+        // Keep entry I/O on this thread as well so the nested idle drain below
+        // completes the valid entry's asynchronous creation and close.
+        backend->SetTaskRunnerForTesting(thread.task_runner());
+
+        constexpr int kMissingEntryCount = 600;
+        constexpr int kEntryCount = kMissingEntryCount + 1;
+        std::map<uint64_t, std::string> indexed_keys;
+        for (int i = 0; i < kEntryCount; ++i) {
+          std::string key = "entry-" + base::NumberToString(i);
+          const uint64_t entry_hash =
+              disk_cache::simple_util::GetEntryHashKey(key);
+          indexed_keys.emplace(entry_hash, key);
+          backend->index()->Insert(entry_hash);
+        }
+        ASSERT_EQ(kEntryCount, backend->index()->GetEntryCount());
+
+        // The iterator consumes hashes from the back, so this entry is last.
+        const uint64_t valid_entry_hash =
+            backend->index()->GetAllHashes()->front();
+        const std::string valid_key = indexed_keys.at(valid_entry_hash);
+        {
+          TestEntryResultCompletionCallback create_callback;
+          EntryResult result = create_callback.GetResult(backend->CreateEntry(
+              valid_key, net::HIGHEST, create_callback.callback()));
+          ASSERT_THAT(result.net_error(), IsOk());
+        }
+        base::RunLoop(base::RunLoop::Type::kNestableTasksAllowed)
+            .RunUntilIdle();
+        ASSERT_EQ(0u, backend->GetNumActiveEntriesForTesting());
+        ASSERT_EQ(valid_entry_hash, backend->index()->GetAllHashes()->front());
+
+        auto iterator = backend->CreateIterator();
+        TestEntryResultCompletionCallback callback;
+        EntryResult result = iterator->OpenNextEntry(callback.callback());
+        ASSERT_THAT(result.net_error(), IsError(net::ERR_IO_PENDING));
+        result = callback.GetResult(std::move(result));
+        ASSERT_THAT(result.net_error(), IsOk());
+        disk_cache::ScopedEntryPtr opened_entry(result.ReleaseEntry());
+        ASSERT_TRUE(opened_entry);
+        EXPECT_EQ(valid_key, opened_entry->GetKey());
+        EXPECT_EQ(1, backend->index()->GetEntryCount());
+
+        TestEntryResultCompletionCallback end_callback;
+        result = iterator->OpenNextEntry(end_callback.callback());
+        result = end_callback.GetResult(std::move(result));
+        ASSERT_THAT(result.net_error(), IsError(net::ERR_FAILED));
+        EXPECT_EQ(nullptr, result.ReleaseEntry());
+      }),
+      run_loop.QuitClosure()));
+  run_loop.Run();
+  thread.Stop();
+}
+
 // Tests that enumerations don't leak memory when the backend is destructed
 // mid-enumeration.
 TEST_F(DiskCacheBackendTest, SimpleCacheEnumerationDestruction) {
@@ -4811,8 +4915,37 @@ void DiskCacheBackendTest::BackendDeadOpenNextEntry() {
   ASSERT_EQ(net::ERR_FAILED, result.net_error());
 }
 
+void DiskCacheBackendTest::BackendDeadLiveIterator() {
+  const char kKey[] = "key";
+  InitCache();
+  {
+    disk_cache::Entry* entry = nullptr;
+    ASSERT_EQ(net::OK, CreateEntry(kKey, &entry));
+    ASSERT_TRUE(entry != nullptr);
+
+    const int kSize = 10;
+    auto buffer = CacheTestCreateAndFillBuffer(kSize, /*no_nulls=*/false);
+    EXPECT_EQ(kSize,
+              WriteData(entry, /*index=*/1, /*offset=*/0,
+                        /*buf=*/buffer.get(), kSize, /*truncate=*/false));
+    entry->Close();
+  }
+
+  std::unique_ptr<TestIterator> iter = CreateIterator();
+  disk_cache::Entry* it_entry = nullptr;
+  ASSERT_EQ(net::OK, iter->OpenNextEntry(&it_entry));
+  EXPECT_EQ(kKey, it_entry->GetKey());
+  it_entry->Close();
+  ResetCaches();
+  EXPECT_EQ(net::ERR_FAILED, iter->OpenNextEntry(&it_entry));
+}
+
 TEST_P(DiskCacheGenericBackendTest, BackendDeadOpenNextEntry) {
   BackendDeadOpenNextEntry();
+}
+
+TEST_P(DiskCacheGenericBackendTest, BackendDeadLiveIterator) {
+  BackendDeadLiveIterator();
 }
 
 void DiskCacheBackendTest::BackendIteratorConcurrentDoom() {
@@ -5647,7 +5780,7 @@ TEST_F(DiskCacheBackendTest, BlockFileInsertAliasing) {
   entryA->Close();
 
   disk_cache::Entry* itEntry3 = nullptr;
-  EXPECT_EQ(net::OK, iter->OpenNextEntry(&itEntry3));
+  EXPECT_EQ(net::ERR_FAILED, iter->OpenNextEntry(&itEntry3));
 
   EXPECT_EQ(net::OK, DoomEntry(kKeyA));
   itEntry1->Close();
@@ -5773,7 +5906,7 @@ TEST_F(DiskCacheBackendTest, SimpleDoomAfterBackendDestruction) {
   const int kBufSize = 256;
   auto buffer = CacheTestCreateAndFillBuffer(kBufSize, /*no_nulls=*/false);
 
-  SetCacheType(net::SHADER_CACHE);
+  SetCacheType(net::APP_CACHE);
   SetBackendToTest(BackendToTest::kSimple);
 
   InitCache();
@@ -6644,6 +6777,52 @@ TEST_P(DiskCacheGenericBackendTest, SharedCacheNotSupported) {
 }
 #endif  // BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
 
+// A bug in blockfile involving concurrent deletion of entries and iterators.
+// See https://crbug.com/589865716
+TEST_F(DiskCacheBackendTest, BlockfileConcurrentEvictIterate) {
+  SetNewEviction();  // normal for HTTP.
+  SetBackendToTest(BackendToTest::kBlockfile);
+  InitCache();
+  SetTestMode();  // Don't auto-restart on fatal error.
+
+  // Add a couple of entries with some data. Nothing special.
+  for (int i = 0; i < 2; ++i) {
+    disk_cache::Entry* entry = nullptr;
+    ASSERT_THAT(CreateEntry(base::NumberToString(i), &entry), IsOk());
+    ASSERT_TRUE(entry != nullptr);
+
+    const int kSize = 10;
+    auto buffer = CacheTestCreateAndFillBuffer(kSize, /*no_nulls=*/false);
+    EXPECT_EQ(kSize,
+              WriteData(entry, /*index=*/1, /*offset=*/0,
+                        /*buf=*/buffer.get(), kSize, /*truncate=*/false));
+    entry->Close();
+  }
+
+  // Open entry "1" to move it to LOW_USE list from NO_USE. The iterator
+  // will save its ranking node as pointing to the entry to open next on
+  // the list.
+  {
+    disk_cache::Entry* entry = nullptr;
+    ASSERT_THAT(OpenEntry("1", &entry), IsOk());
+    ASSERT_TRUE(entry != nullptr);
+    entry->Close();
+  }
+
+  // Delete everything with iterator active.
+  std::unique_ptr<TestIterator> iter = CreateIterator();
+  disk_cache::Entry* it_entry = nullptr;
+  EXPECT_EQ(net::OK, iter->OpenNextEntry(&it_entry));
+  it_entry->Close();
+  it_entry = nullptr;
+  TrimForTest(/*empty=*/true);
+
+  EXPECT_EQ(net::ERR_FAILED, iter->OpenNextEntry(&it_entry));
+
+  // Should not have fatal data corruption.
+  EXPECT_FALSE(cache_impl_->IsDisabledForTesting());
+}
+
 INSTANTIATE_TEST_SUITE_P(
     /* no name */,
     DiskCacheGenericBackendTest,
@@ -6672,3 +6851,434 @@ TEST_F(DiskCacheTest, TimeToInitDiskCache) {
   histogram_tester.ExpectTotalCount("HttpCache.TimeToInitDiskCache", 1);
 }
 #endif  // !BUILDFLAG(IS_FUCHSIA)
+
+#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
+TEST_F(DiskCacheBackendTest, RestartCacheStaysDisabledOnCleanupFailure) {
+  DisableIntegrityCheck();
+  ASSERT_TRUE(CopyTestCache("bad_rankings"));
+  DisableFirstCleanup();
+  InitCache();
+
+  disk_cache::Entry* entry1 = nullptr;
+  disk_cache::Entry* entry2 = nullptr;
+  std::unique_ptr<TestIterator> iter = CreateIterator();
+  ASSERT_THAT(iter->OpenNextEntry(&entry1), IsOk());
+
+  base::ScopedTempDir external_dir;
+  ASSERT_TRUE(external_dir.CreateUniqueTempDir());
+  const base::FilePath sample_file =
+      external_dir.GetPath().AppendASCII("sample_data.txt");
+  ASSERT_TRUE(base::WriteFile(sample_file, "sample_data"));
+
+  const base::FilePath parent_dir = cache_path_.DirName();
+  const base::FilePath moved_cache = parent_dir.AppendASCII("moved_cache");
+  ASSERT_TRUE(base::ReplaceFile(cache_path_, moved_cache, /*error=*/nullptr));
+  ASSERT_TRUE(base::CreateSymbolicLink(external_dir.GetPath(), cache_path_));
+
+  // Trigger a restart after closing the last open entry.
+  EXPECT_NE(net::OK, iter->OpenNextEntry(&entry2));
+  entry1->Close();
+  FlushQueueForTest();
+  FlushQueueForTest();
+  RunUntilIdle();
+
+  EXPECT_FALSE(base::PathExists(parent_dir.AppendASCII("old_cache_000")));
+  int external_entry_count = 0;
+  base::FileEnumerator ext_enum(external_dir.GetPath(), /*recursive=*/false,
+                                base::FileEnumerator::FILES |
+                                    base::FileEnumerator::DIRECTORIES |
+                                    base::FileEnumerator::SHOW_SYM_LINKS);
+  for (base::FilePath p = ext_enum.Next(); !p.empty(); p = ext_enum.Next()) {
+    EXPECT_EQ(p, sample_file);
+    ++external_entry_count;
+  }
+  EXPECT_EQ(1, external_entry_count);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(sample_file, &contents));
+  EXPECT_EQ("sample_data", contents);
+
+  // Subsequent operations should fail cleanly without crashing.
+  disk_cache::Entry* third_entry = nullptr;
+  EXPECT_NE(net::OK, CreateEntry("third_entry", &third_entry));
+  if (third_entry) {
+    third_entry->Close();
+  }
+  EXPECT_NE(net::OK, DoomAllEntries());
+  FlushQueueForTest();
+  RunUntilIdle();
+
+  ResetCaches();
+  RunUntilIdle();
+  ASSERT_TRUE(base::DeletePathRecursively(cache_path_));
+  ASSERT_TRUE(base::CreateDirectory(cache_path_));
+}
+
+TEST_F(DiskCacheBackendTest, DoomAllEntriesStaysDisabledOnCleanupFailure) {
+  DisableIntegrityCheck();
+  InitCache();
+
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("first_entry", &entry), IsOk());
+  entry->Close();
+  FlushQueueForTest();
+
+  base::ScopedTempDir external_dir;
+  ASSERT_TRUE(external_dir.CreateUniqueTempDir());
+  const base::FilePath sample_file =
+      external_dir.GetPath().AppendASCII("sample_data.txt");
+  ASSERT_TRUE(base::WriteFile(sample_file, "sample_data"));
+
+  const base::FilePath moved_cache =
+      cache_path_.DirName().AppendASCII("moved_cache");
+  ASSERT_TRUE(base::ReplaceFile(cache_path_, moved_cache, /*error=*/nullptr));
+  ASSERT_TRUE(base::CreateSymbolicLink(external_dir.GetPath(), cache_path_));
+
+  EXPECT_NE(net::OK, DoomAllEntries());
+  FlushQueueForTest();
+  RunUntilIdle();
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(sample_file, &contents));
+  EXPECT_EQ("sample_data", contents);
+  EXPECT_FALSE(base::PathExists(external_dir.GetPath().AppendASCII("index")));
+  EXPECT_FALSE(base::PathExists(external_dir.GetPath().AppendASCII("data_0")));
+
+  EXPECT_NE(net::OK, CreateEntry("after_doom", &entry));
+  if (entry) {
+    entry->Close();
+  }
+
+  ResetCaches();
+  RunUntilIdle();
+  ASSERT_TRUE(base::DeletePathRecursively(cache_path_));
+  ASSERT_TRUE(base::CreateDirectory(cache_path_));
+}
+#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_FUCHSIA)
+
+class DiskCacheSimpleCodeDoomSkipTest : public DiskCacheBackendTest {
+ protected:
+  void InitSimpleCache(net::CacheType cache_type) {
+    if (cache_) {
+      ASSERT_TRUE(base::test::RunUntil([&]() {
+        return simple_cache_impl_->GetNumActiveEntriesForTesting() == 0;
+      }));
+      ResetCaches();
+      // Wait for the previous backend's background tasks to finish before
+      // `InitCache()` clears `cache_path_`, avoiding leftover-entry flakes.
+      base::ThreadPoolInstance::Get()->FlushForTesting();
+    }
+    recorder_ =
+        base::MakeRefCounted<disk_cache::simple_util::RecordingFileOpsState>();
+    simple_file_operations_factory_ = base::MakeRefCounted<
+        disk_cache::simple_util::RecordingFileOperationsFactory>(recorder_);
+    SetCacheType(cache_type);
+    SetBackendToTest(BackendToTest::kSimple);
+    InitCache();
+  }
+
+  void CloseAndWaitForNoActiveEntries(disk_cache::Entry* entry) {
+    entry->Close();
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return simple_cache_impl_->GetNumActiveEntriesForTesting() == 0;
+    }));
+  }
+
+  void CreateAndCloseEntry(const std::string& key) {
+    disk_cache::Entry* entry = nullptr;
+    ASSERT_THAT(CreateEntry(key, &entry), IsOk());
+    auto buffer = CacheTestCreateAndFillBuffer(32, /*no_nulls=*/false);
+    EXPECT_EQ(32, WriteData(entry, 0, 0, buffer.get(), 32, /*truncate=*/false));
+    CloseAndWaitForNoActiveEntries(entry);
+  }
+
+  static std::string FileName(const std::string& key, std::string_view suffix) {
+    return disk_cache::simple_util::GetEntryHashKeyAsHexString(key) +
+           std::string(suffix);
+  }
+
+  std::vector<std::string> TakeOpenedEntryNames(const std::string& key) {
+    const std::string prefix =
+        disk_cache::simple_util::GetEntryHashKeyAsHexString(key) + "_";
+    std::vector<std::string> matching;
+    for (const std::string& name : recorder_->TakeOpenedNames()) {
+      if (name.starts_with(prefix)) {
+        matching.push_back(name);
+      }
+    }
+    return matching;
+  }
+
+  scoped_refptr<disk_cache::simple_util::RecordingFileOpsState> recorder_;
+};
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       SkipsStream2AndSparseOnGeneratedCodeCacheDoomAndMassDoom) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  for (net::CacheType cache_type :
+       {net::GENERATED_BYTE_CODE_CACHE, net::GENERATED_NATIVE_CODE_CACHE,
+        net::GENERATED_WEBUI_BYTE_CODE_CACHE}) {
+    SCOPED_TRACE(cache_type);
+    InitSimpleCache(cache_type);
+    CreateAndCloseEntry("single_key");
+    CreateAndCloseEntry("mass_key");
+    recorder_->ClearOps();
+
+    EXPECT_THAT(DoomEntry("single_key"), IsOk());
+    std::vector<std::string> single_deletes = recorder_->TakeDeletedNames();
+    EXPECT_THAT(single_deletes, ElementsAre(FileName("single_key", "_0")));
+    EXPECT_FALSE(base::PathExists(
+        cache_path_.AppendASCII(FileName("single_key", "_0"))));
+
+    EXPECT_THAT(DoomAllEntries(), IsOk());
+    std::vector<std::string> mass_deletes = recorder_->TakeDeletedNames();
+    EXPECT_THAT(mass_deletes, ElementsAre(FileName("mass_key", "_0")));
+    EXPECT_FALSE(
+        base::PathExists(cache_path_.AppendASCII(FileName("mass_key", "_0"))));
+  }
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest, KeepsAllDeletesForHttpDiskCache) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  InitSimpleCache(net::DISK_CACHE);
+  CreateAndCloseEntry("http_key");
+  recorder_->ClearOps();
+
+  EXPECT_THAT(DoomEntry("http_key"), IsOk());
+
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              UnorderedElementsAre(FileName("http_key", "_0"),
+                                   FileName("http_key", "_1"),
+                                   FileName("http_key", "_s")));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest, KeepsAllDeletesWhenFeatureDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitAndDisableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  InitSimpleCache(net::GENERATED_BYTE_CODE_CACHE);
+  CreateAndCloseEntry("code_key");
+  recorder_->ClearOps();
+
+  EXPECT_THAT(DoomEntry("code_key"), IsOk());
+
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              UnorderedElementsAre(FileName("code_key", "_0"),
+                                   FileName("code_key", "_1"),
+                                   FileName("code_key", "_s")));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       RejectsStream2AndSparseOpsForGeneratedCodeCache) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  InitSimpleCache(net::GENERATED_BYTE_CODE_CACHE);
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("code_ops_key", &entry), IsOk());
+  auto buffer = CacheTestCreateAndFillBuffer(32, /*no_nulls=*/false);
+  ASSERT_EQ(32, WriteData(entry, 0, 0, buffer.get(), 32, /*truncate=*/false));
+
+  EXPECT_EQ(entry->GetDataSize(2), 0);
+  EXPECT_THAT(ReadData(entry, 2, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(WriteData(entry, 2, 0, buffer.get(), 32, /*truncate=*/false),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(ReadSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(WriteSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  int64_t range_start = -1;
+  EXPECT_THAT(GetAvailableRange(entry, 0, 32, &range_start),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_FALSE(entry->CouldBeSparse());
+
+  entry->Close();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return simple_cache_impl_->GetNumActiveEntriesForTesting() == 0;
+  }));
+  EXPECT_TRUE(base::PathExists(
+      cache_path_.AppendASCII(FileName("code_ops_key", "_0"))));
+  EXPECT_FALSE(base::PathExists(
+      cache_path_.AppendASCII(FileName("code_ops_key", "_1"))));
+  EXPECT_FALSE(base::PathExists(
+      cache_path_.AppendASCII(FileName("code_ops_key", "_s"))));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       SkipsSparseDeleteOnOpenFailureDoomForGeneratedCodeCache) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  InitSimpleCache(net::GENERATED_BYTE_CODE_CACHE);
+  CreateAndCloseEntry("corrupt_key");
+  ASSERT_TRUE(base::WriteFile(
+      cache_path_.AppendASCII(FileName("corrupt_key", "_0")), "bad"));
+  recorder_->ClearOps();
+
+  disk_cache::Entry* entry = nullptr;
+  EXPECT_THAT(OpenEntry("corrupt_key", &entry), Not(IsOk()));
+
+  std::vector<std::string> deletes = recorder_->TakeDeletedNames();
+  EXPECT_FALSE(deletes.empty());
+  EXPECT_THAT(deletes, Not(Contains(FileName("corrupt_key", "_s"))));
+  EXPECT_FALSE(
+      base::PathExists(cache_path_.AppendASCII(FileName("corrupt_key", "_0"))));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       SkipsSparseOnlyForAppCacheOnOpenAndDoom) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheAppShaderSkipUnusedStreams);
+  InitSimpleCache(net::APP_CACHE);
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("app_key", &entry), IsOk());
+  scoped_refptr<net::IOBufferWithSize> buffer =
+      CacheTestCreateAndFillBuffer(32, /*no_nulls=*/false);
+  ASSERT_EQ(32, WriteData(entry, 0, 0, buffer.get(), 32, /*truncate=*/false));
+  ASSERT_EQ(32, WriteData(entry, 2, 0, buffer.get(), 32, /*truncate=*/false));
+  auto read_buffer = base::MakeRefCounted<net::IOBufferWithSize>(32);
+
+  EXPECT_EQ(entry->GetDataSize(2), 32);
+  EXPECT_EQ(32, ReadData(entry, 2, 0, read_buffer.get(), 32));
+  EXPECT_THAT(ReadSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(WriteSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  int64_t range_start = -1;
+  EXPECT_THAT(GetAvailableRange(entry, 0, 32, &range_start),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_FALSE(entry->CouldBeSparse());
+
+  CloseAndWaitForNoActiveEntries(entry);
+  CreateAndCloseEntry("app_mass_key");
+  recorder_->ClearOps();
+
+  disk_cache::Entry* reopened = nullptr;
+  ASSERT_THAT(OpenEntry("app_key", &reopened), IsOk());
+  EXPECT_THAT(TakeOpenedEntryNames("app_key"),
+              UnorderedElementsAre(FileName("app_key", "_0"),
+                                   FileName("app_key", "_1")));
+  CloseAndWaitForNoActiveEntries(reopened);
+  recorder_->ClearOps();
+
+  EXPECT_THAT(DoomEntry("app_key"), IsOk());
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              UnorderedElementsAre(FileName("app_key", "_0"),
+                                   FileName("app_key", "_1")));
+  EXPECT_FALSE(
+      base::PathExists(cache_path_.AppendASCII(FileName("app_key", "_0"))));
+  EXPECT_FALSE(
+      base::PathExists(cache_path_.AppendASCII(FileName("app_key", "_1"))));
+
+  EXPECT_THAT(DoomAllEntries(), IsOk());
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              UnorderedElementsAre(FileName("app_mass_key", "_0"),
+                                   FileName("app_mass_key", "_1")));
+  EXPECT_FALSE(base::PathExists(
+      cache_path_.AppendASCII(FileName("app_mass_key", "_0"))));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       SkipsStream2AndSparseForShaderCacheOnOpenAndDoom) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheAppShaderSkipUnusedStreams);
+  InitSimpleCache(net::SHADER_CACHE);
+  disk_cache::Entry* entry = nullptr;
+  ASSERT_THAT(CreateEntry("shader_key", &entry), IsOk());
+  scoped_refptr<net::IOBufferWithSize> buffer =
+      CacheTestCreateAndFillBuffer(32, /*no_nulls=*/false);
+  ASSERT_EQ(32, WriteData(entry, 1, 0, buffer.get(), 32, /*truncate=*/false));
+
+  EXPECT_EQ(entry->GetDataSize(2), 0);
+  EXPECT_THAT(ReadData(entry, 2, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(WriteData(entry, 2, 0, buffer.get(), 32, /*truncate=*/false),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(ReadSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_THAT(WriteSparseData(entry, 0, buffer.get(), 32),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  int64_t range_start = -1;
+  EXPECT_THAT(GetAvailableRange(entry, 0, 32, &range_start),
+              IsError(net::ERR_INVALID_ARGUMENT));
+  EXPECT_FALSE(entry->CouldBeSparse());
+
+  CloseAndWaitForNoActiveEntries(entry);
+  CreateAndCloseEntry("shader_mass_key");
+  recorder_->ClearOps();
+
+  disk_cache::Entry* reopened = nullptr;
+  ASSERT_THAT(OpenEntry("shader_key", &reopened), IsOk());
+  EXPECT_THAT(TakeOpenedEntryNames("shader_key"),
+              ElementsAre(FileName("shader_key", "_0")));
+  CloseAndWaitForNoActiveEntries(reopened);
+  recorder_->ClearOps();
+
+  EXPECT_THAT(DoomEntry("shader_key"), IsOk());
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              ElementsAre(FileName("shader_key", "_0")));
+  EXPECT_FALSE(
+      base::PathExists(cache_path_.AppendASCII(FileName("shader_key", "_0"))));
+
+  EXPECT_THAT(DoomAllEntries(), IsOk());
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              ElementsAre(FileName("shader_mass_key", "_0")));
+  EXPECT_FALSE(base::PathExists(
+      cache_path_.AppendASCII(FileName("shader_mass_key", "_0"))));
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       SkipsStream2AndSparseOnGeneratedCodeCacheOpen) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(
+      disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse);
+  for (net::CacheType cache_type :
+       {net::GENERATED_BYTE_CODE_CACHE, net::GENERATED_NATIVE_CODE_CACHE,
+        net::GENERATED_WEBUI_BYTE_CODE_CACHE}) {
+    SCOPED_TRACE(cache_type);
+    InitSimpleCache(cache_type);
+    CreateAndCloseEntry("code_open_key");
+    recorder_->ClearOps();
+
+    disk_cache::Entry* reopened = nullptr;
+    ASSERT_THAT(OpenEntry("code_open_key", &reopened), IsOk());
+    EXPECT_THAT(TakeOpenedEntryNames("code_open_key"),
+                ElementsAre(FileName("code_open_key", "_0")));
+    CloseAndWaitForNoActiveEntries(reopened);
+  }
+}
+
+TEST_F(DiskCacheSimpleCodeDoomSkipTest,
+       KeepsOpensAndDeletesUnchangedForHttpDiskCache) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures(
+      {disk_cache::kSimpleCacheCodeCacheSkipStream2AndSparse,
+       disk_cache::kSimpleCacheAppShaderSkipUnusedStreams},
+      {});
+  InitSimpleCache(net::DISK_CACHE);
+  CreateAndCloseEntry("http_open_key");
+  recorder_->ClearOps();
+
+  disk_cache::Entry* reopened = nullptr;
+  ASSERT_THAT(OpenEntry("http_open_key", &reopened), IsOk());
+  EXPECT_THAT(TakeOpenedEntryNames("http_open_key"),
+              UnorderedElementsAre(FileName("http_open_key", "_0"),
+                                   FileName("http_open_key", "_1"),
+                                   FileName("http_open_key", "_s")));
+  CloseAndWaitForNoActiveEntries(reopened);
+  recorder_->ClearOps();
+
+  EXPECT_THAT(DoomEntry("http_open_key"), IsOk());
+  EXPECT_THAT(recorder_->TakeDeletedNames(),
+              UnorderedElementsAre(FileName("http_open_key", "_0"),
+                                   FileName("http_open_key", "_1"),
+                                   FileName("http_open_key", "_s")));
+}

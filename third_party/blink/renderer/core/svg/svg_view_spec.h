@@ -32,15 +32,19 @@ class SVGPreserveAspectRatio;
 class SVGRect;
 class SVGTransformList;
 class SVGViewElement;
+class StringView;
 
 class SVGViewSpec final : public GarbageCollected<SVGViewSpec> {
  public:
   static const SVGViewSpec* CreateFromFragment(const String&);
   static const SVGViewSpec* CreateForViewElement(const SVGViewElement&);
+  // Creates a view spec with the given preserveAspectRatio. Other values are
+  // copied from `base`, if any.
   static const SVGViewSpec* CreateFromAspectRatio(
-      const SVGPreserveAspectRatio*);
+      const SVGPreserveAspectRatio*,
+      const SVGViewSpec* base = nullptr);
   static const SVGViewSpec* CreateFromSpatialFragment(
-      const String& fragment,
+      const StringView& fragment,
       const NaturalSizingInfo& sizing_info);
 
   const SVGRect* ViewBox() const { return view_box_.Get(); }

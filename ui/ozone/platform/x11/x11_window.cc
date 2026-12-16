@@ -5,6 +5,7 @@
 #include "ui/ozone/platform/x11/x11_window.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 #include "base/compiler_specific.h"
@@ -13,6 +14,7 @@
 #include "base/no_destructor.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/trace_event/trace_event.h"
@@ -42,6 +44,7 @@
 #include "ui/events/x/x11_event_translation.h"
 #include "ui/gfx/geometry/skia_conversions.h"
 #include "ui/gfx/geometry/transform.h"
+#include "ui/gfx/geometry/vector2d.h"
 #include "ui/gfx/image/image_skia_rep.h"
 #include "ui/gfx/x/connection.h"
 #include "ui/gfx/x/geometry_cache.h"
@@ -111,13 +114,23 @@ enum CrossingFlags : uint8_t {
   CROSSING_FLAG_SAME_SCREEN = 1 << 1,
 };
 
+// X11 window coordinates are 16-bit. Saturate the origin so that the X server
+// doesn't place the window at a wrapped-around position.
+gfx::Point SanitizeOrigin(const gfx::Point& origin) {
+  return gfx::Point(base::saturated_cast<int16_t>(origin.x()),
+                    base::saturated_cast<int16_t>(origin.y()));
+}
+
 // In some situations, views tries to make a zero sized window, and that
-// makes us crash. Make sure we have valid sizes.
+// makes us crash. Make sure we have valid sizes. Also clip each edge to the
+// 16-bit coordinate range (rather than only the origin), so that the size fits
+// in 16 bits and a window that is entirely off screen stays off screen.
 gfx::Rect SanitizeBounds(const gfx::Rect& bounds) {
-  gfx::Size sanitized_size(std::max(bounds.width(), 1),
-                           std::max(bounds.height(), 1));
-  gfx::Rect sanitized_bounds(bounds.origin(), sanitized_size);
-  return sanitized_bounds;
+  const gfx::Point origin = SanitizeOrigin(bounds.origin());
+  const gfx::Point bottom_right = SanitizeOrigin(bounds.bottom_right());
+  return gfx::Rect(origin.x(), origin.y(),
+                   std::max(bottom_right.x() - origin.x(), 1),
+                   std::max(bottom_right.y() - origin.y(), 1));
 }
 
 void SerializeImageRepresentation(const gfx::ImageSkiaRep& rep,
@@ -207,6 +220,9 @@ x11::Window GetWindowForEvent(const x11::Event& xev) {
   }
   if (auto* xievent = xev.As<x11::Input::DeviceEvent>()) {
     return xievent->event;
+  }
+  if (auto* pinch = xev.As<x11::Input::GesturePinchEvent>()) {
+    return pinch->event;
   }
   if (auto* crossing = xev.As<x11::CrossingEvent>()) {
     return crossing->event;
@@ -374,6 +390,10 @@ void X11Window::Initialize(PlatformWindowInitProperties properties) {
       window_type = connection_->GetAtom("_NET_WM_WINDOW_TYPE_TOOLTIP");
       break;
     case PlatformWindowType::kBubble:
+      window_type = connection_->GetAtom(
+          override_redirect_ ? "_NET_WM_WINDOW_TYPE_NOTIFICATION"
+                             : "_NET_WM_WINDOW_TYPE_UTILITY");
+      break;
     case PlatformWindowType::kPopup:
       window_type = connection_->GetAtom("_NET_WM_WINDOW_TYPE_NOTIFICATION");
       break;
@@ -396,6 +416,17 @@ void X11Window::Initialize(PlatformWindowInitProperties properties) {
        properties.type == PlatformWindowType::kBubble)) {
     window_properties_.insert(
         connection_->GetAtom("_NET_WM_STATE_SKIP_TASKBAR"));
+    if (!override_redirect_) {
+      window_properties_.insert(
+          connection_->GetAtom("_NET_WM_STATE_SKIP_PAGER"));
+    }
+  }
+
+  if (!override_redirect_ && properties.type == PlatformWindowType::kBubble &&
+      properties.parent_widget != gfx::kNullAcceleratedWidget) {
+    connection_->SetProperty(
+        xwindow_, x11::Atom::WM_TRANSIENT_FOR, x11::Atom::WINDOW,
+        static_cast<x11::Window>(properties.parent_widget));
   }
 
   // If the window should stay on top of other windows, add the
@@ -425,6 +456,7 @@ void X11Window::Initialize(PlatformWindowInitProperties properties) {
   } else if (!properties.workspace.empty()) {
     int32_t workspace;
     if (base::StringToInt(properties.workspace, &workspace)) {
+      initial_workspace_ = workspace;
       connection_->SetProperty(xwindow_,
                                connection_->GetAtom("_NET_WM_DESKTOP"),
                                x11::Atom::CARDINAL, workspace);
@@ -585,8 +617,8 @@ void X11Window::PrepareForShutdown() {
 }
 
 void X11Window::SetBoundsInPixels(const gfx::Rect& bounds) {
-  gfx::Rect new_bounds_in_pixels(bounds.origin(),
-                                 AdjustSizeForDisplay(bounds.size()));
+  gfx::Rect new_bounds_in_pixels = SanitizeBounds(
+      gfx::Rect(bounds.origin(), AdjustSizeForDisplay(bounds.size())));
 
   const gfx::Rect current_bounds = GetBoundsInPixels();
   const bool size_changed =
@@ -620,7 +652,8 @@ void X11Window::SetBoundsInPixels(const gfx::Rect& bounds) {
         size_in_pixels.SetToMin(max_size_in_pixels_);
       }
       size_in_pixels.SetToMax(min_size_in_pixels_);
-      new_bounds_in_pixels.set_size(size_in_pixels);
+      new_bounds_in_pixels = SanitizeBounds(
+          gfx::Rect(new_bounds_in_pixels.origin(), size_in_pixels));
     }
 
     req.width = new_bounds_in_pixels.width();
@@ -628,8 +661,17 @@ void X11Window::SetBoundsInPixels(const gfx::Rect& bounds) {
   }
 
   if (origin_changed) {
-    req.x = new_bounds_in_pixels.x();
-    req.y = new_bounds_in_pixels.y();
+    // With NorthWestGravity, the window manager places the frame at the
+    // requested position, so offset by the frame extents. Without a native
+    // frame, _NET_FRAME_EXTENTS may be stale (Mutter keeps the old value).
+    gfx::Point origin = new_bounds_in_pixels.origin();
+    if (window_mapped_in_server_ && use_native_frame_ && !static_gravity_) {
+      origin -= gfx::Vector2d(native_window_frame_borders_in_pixels_.left(),
+                              native_window_frame_borders_in_pixels_.top());
+      origin = SanitizeOrigin(origin);
+    }
+    req.x = origin.x();
+    req.y = origin.y();
   }
 
   if (origin_changed || size_changed) {
@@ -758,11 +800,14 @@ void X11Window::SetFullscreen(bool fullscreen, int64_t target_display_id) {
   auto new_state = PlatformWindowState::kNormal;
   if (fullscreen) {
     new_state = PlatformWindowState::kFullScreen;
+  } else if (IsMinimized()) {
+    new_state = PlatformWindowState::kMinimized;
   } else if (IsMaximized()) {
     new_state = PlatformWindowState::kMaximized;
   }
 
   bool was_fullscreen = IsFullscreen();
+  is_browser_fullscreen_ = fullscreen;
   state_ = new_state;
   SetWMStateFullscreen(fullscreen);
 
@@ -883,7 +928,7 @@ PlatformWindowState X11Window::GetPlatformWindowState() const {
 }
 
 void X11Window::Activate() {
-  if (!IsVisible() || !activatable_) {
+  if (!IsVisible() || !activatable_ || (map_pending_ && initial_workspace_)) {
     return;
   }
 
@@ -895,9 +940,15 @@ void X11Window::Activate() {
 
   auto weak_this = weak_ptr_factory_.GetWeakPtr();
 
+  // Capture the currently active window before clearing
+  // `ignore_keyboard_input_`, which could otherwise make `this` appear active
+  // after a prior `Deactivate()`.
+  X11Window* active_window =
+      X11WindowManager::GetInstance()->GetCurrentActiveWindow();
+
   // wmii says that it supports _NET_ACTIVE_WINDOW but does not.
   // https://code.google.com/p/wmii/issues/detail?id=266
-  static bool wm_supports_active_window =
+  bool wm_supports_active_window =
       GuessWindowManager() != WM_WMII &&
       connection_->WmSupportsHint(connection_->GetAtom("_NET_ACTIVE_WINDOW"));
 
@@ -910,13 +961,10 @@ void X11Window::Activate() {
     ignore_keyboard_input_ = false;
 
     std::array<uint32_t, 5> data = {
-        // We're an app.
+        // Source indication: 1 = normal application.
         1,
         static_cast<uint32_t>(timestamp),
-        // TODO(thomasanderson): if another chrome window is active, specify
-        // that here.  The EWMH spec claims this may make the WM more likely to
-        // service our _NET_ACTIVE_WINDOW request.
-        0,
+        active_window ? static_cast<uint32_t>(active_window->window()) : 0,
         0,
         0,
     };
@@ -965,7 +1013,10 @@ void X11Window::Deactivate() {
 
 void X11Window::SetUseNativeFrame(bool use_native_frame) {
   use_native_frame_ = use_native_frame;
-  SetUseOSWindowFrame(xwindow_, use_native_frame);
+  UpdateMotifWmHints();
+  SetHideTitlebarWhenMaximizedProperty(
+      xwindow_, use_native_frame ? SHOW_TITLEBAR_WHEN_MAXIMIZED
+                                 : HIDE_TITLEBAR_WHEN_MAXIMIZED);
   ResetWindowRegion();
 }
 
@@ -1191,6 +1242,9 @@ void X11Window::SetWindowIcons(const gfx::ImageSkia& window_icon,
 
 void X11Window::SizeConstraintsChanged() {
   X11Window::UpdateMinAndMaxSize();
+  if (can_maximize_ != platform_window_delegate_->CanMaximize()) {
+    UpdateMotifWmHints();
+  }
 }
 
 void X11Window::SetOpacity(float opacity) {
@@ -1223,17 +1277,10 @@ bool X11Window::CanSetDecorationInsets() const {
   // c26c9394), while all older releases do, so use that to detect a buggy
   // Xfwm4. The block below should be removed once Xfwm4 4.16 and older are no
   // longer supported. See https://crbug.com/40804717.
-  {
-    static WindowManagerName wm_name = WM_OTHER;
-    static bool checked_for_wm = false;
-    if (!checked_for_wm) {
-      wm_name = GuessWindowManager();
-      checked_for_wm = true;
-    }
-    if (wm_name == WM_XFWM4 && connection_->WmSupportsHint(connection_->GetAtom(
-                                   "_NET_SYSTEM_TRAY_OPCODE"))) {
-      return false;
-    }
+  if (GuessWindowManager() == WM_XFWM4 &&
+      connection_->WmSupportsHint(
+          connection_->GetAtom("_NET_SYSTEM_TRAY_OPCODE"))) {
+    return false;
   }
   return connection_->WmSupportsHint(
       connection_->GetAtom("_GTK_FRAME_EXTENTS"));
@@ -1258,6 +1305,9 @@ void X11Window::SetOpaqueRegion(
 
 void X11Window::SetInputRegion(
     std::optional<std::vector<gfx::Rect>> region_px) {
+  if (!accept_events_) {
+    return;
+  }
   if (!region_px.has_value() || region_px->empty()) {
     connection_->shape().Mask({
         .operation = x11::Shape::So::Set,
@@ -1321,6 +1371,25 @@ void X11Window::NotifyStartupComplete(const std::string& startup_id) {
   }
 
   connection_->DestroyWindow(window);
+  connection_->Flush();
+}
+
+void X11Window::SetGtkApplicationDBusProperties(
+    const std::string& unique_bus_name,
+    const std::string& application_object_path) {
+  const x11::Atom bus_name_atom = connection_->GetAtom("_GTK_UNIQUE_BUS_NAME");
+  const x11::Atom object_path_atom =
+      connection_->GetAtom("_GTK_APPLICATION_OBJECT_PATH");
+  if (unique_bus_name.empty() || application_object_path.empty()) {
+    connection_->DeleteProperty(xwindow_, bus_name_atom);
+    connection_->DeleteProperty(xwindow_, object_path_atom);
+  } else {
+    const x11::Atom utf8_string = connection_->GetAtom("UTF8_STRING");
+    connection_->SetStringProperty(xwindow_, bus_name_atom, utf8_string,
+                                   unique_bus_name);
+    connection_->SetStringProperty(xwindow_, object_path_atom, utf8_string,
+                                   application_object_path);
+  }
   connection_->Flush();
 }
 
@@ -1428,24 +1497,39 @@ bool X11Window::IsWmSyncActiveForTest() {
 }
 
 void X11Window::OnFrameTypeChanged() {
-  const std::optional<gfx::Insets> old_insets_px = decoration_insets_in_pixels_;
+  OnDecorationInsetsChanged();
+}
+
+void X11Window::OnDecorationInsetsChanged() {
+  // Before the window is mapped, the initial bounds already account for the
+  // current frame, so there is nothing to adjust.
+  if (!window_mapped_in_client_) {
+    UpdateDecorationInsets();
+    return;
+  }
+  const gfx::Insets old_insets_px =
+      decoration_insets_in_pixels_.value_or(gfx::Insets());
   UpdateDecorationInsets();
-  // Before the insets are first set, the initial bounds already account for
-  // the current frame, so there is nothing to adjust.
-  if (!old_insets_px || *decoration_insets_in_pixels_ == *old_insets_px) {
+  const gfx::Insets new_insets_px =
+      decoration_insets_in_pixels_.value_or(gfx::Insets());
+  if (new_insets_px == old_insets_px) {
     return;
   }
 
   // The insets are only non-empty in the normal state, so the window is not
   // maximized, fullscreen or minimized here. Keep the area inside the
   // client-side decorations at the same place and size, so that switching
-  // between the system title bar and the custom frame does not move or grow
-  // the visible window. Window managers that honor _GTK_FRAME_EXTENTS (e.g.
-  // Mutter) would otherwise keep the old frame rectangle and add the new
-  // shadow insets around it. See https://crbug.com/394152435.
+  // between the system title bar and the custom frame, or between framed and
+  // unframed modes, does not move or grow the visible window. Window managers
+  // that honor _GTK_FRAME_EXTENTS (e.g. Mutter) would otherwise keep the old
+  // frame rectangle and add the new shadow insets around it. See
+  // https://crbug.com/394152435.
+  // _NET_FRAME_EXTENTS is stale until the window manager handles the frame
+  // change, so use StaticGravity until OnWmSynced().
+  SetWinGravity(x11::WIN_GRAVITY_HINT_STATIC_GRAVITY);
   gfx::Rect bounds = GetBoundsInPixels();
-  bounds.Inset(*old_insets_px);
-  bounds.Inset(-*decoration_insets_in_pixels_);
+  bounds.Inset(old_insets_px);
+  bounds.Inset(-new_insets_px);
   SetBoundsInPixels(bounds);
 }
 
@@ -1587,6 +1671,16 @@ void X11Window::UpdateDecorationInsets() {
     return;
   }
 
+  // While minimized, the compositor is hidden and keeps the last rendered
+  // frame, so leave _GTK_FRAME_EXTENTS unchanged. Deleting it makes Mutter
+  // shift and shrink the X11 window by the extents while hidden, causing a
+  // visible jump when unminimizing (https://crbug.com/40848605), while windows
+  // minimized from maximized or fullscreen keep empty extents
+  // (https://crbug.com/40811985).
+  if (GetPlatformWindowState() == PlatformWindowState::kMinimized) {
+    return;
+  }
+
   auto atom = connection_->GetAtom("_GTK_FRAME_EXTENTS");
   auto insets_dip =
       platform_window_delegate_->CalculateInsetsInDIP(GetPlatformWindowState());
@@ -1611,7 +1705,7 @@ void X11Window::UpdateDecorationInsets() {
                             static_cast<uint32_t>(insets_px.bottom())});
 }
 
-void X11Window::OnXWindowStateChanged() {
+void X11Window::OnXWindowStateChanged(bool was_fullscreen) {
   // Determine the new window state information to be propagated to the client.
   // Note that the order of checks is important here, because window can have
   // several properties at the same time.
@@ -1624,31 +1718,39 @@ void X11Window::OnXWindowStateChanged() {
     new_state = PlatformWindowState::kMaximized;
   }
 
-  // fullscreen state is set syschronously at ToggleFullscreen() and must be
+  // Fullscreen state is set synchronously at SetFullscreen() and must be
   // kept and propagated to the client only when explicitly requested by upper
-  // layers, as it means we are in "browser fullscreen mode" (where
-  // decorations, omnibar, buttons, etc are hidden), which is different from
+  // layers, as it means Chrome is in "browser fullscreen mode" (where
+  // decorations, omnibar, buttons, etc. are hidden), which is different from
   // the case where the request comes from the window manager (or any other
-  // process), handled by this method. In this case, we follow EWMH guidelines:
-  // Optimize the whole application for fullscreen usage. Window decorations
-  // (e.g. borders) should be hidden, but the functionalily of the application
-  // should not change. Further details:
+  // process), handled by this method. In this case, Chrome follows EWMH
+  // guidelines: optimize the whole application for fullscreen usage. Window
+  // decorations (e.g. borders) should be hidden, but the functionality of the
+  // application should not change. Further details:
   // https://specifications.freedesktop.org/wm-spec/wm-spec-1.3.html
-  bool browser_fullconnection_mode = state_ == PlatformWindowState::kFullScreen;
-  bool window_fullconnection_mode =
-      new_state == PlatformWindowState::kFullScreen;
-  // So, we ignore fullscreen state transitions in 2 cases:
-  // 1. If |new_state| is kFullScreen but |state_| is not, which means the
-  // fullscreen request is coming from an external process. So the browser
-  // window must occupies the entire screen but not transitioning to browser
-  // fullscreen mode.
-  // 2. if |state_| is kFullScreen but |new_state| is not, we have been
-  // requested to exit fullscreen by other process (e.g: via WM keybinding),
-  // in this case we must keep on "browser fullscreen mode" bug the platform
-  // window gets back to its previous state (e.g: unmaximized, tiled in TWMs,
-  // etc).
-  if (window_fullconnection_mode != browser_fullconnection_mode) {
-    return;
+  if (new_state == PlatformWindowState::kFullScreen &&
+      !is_browser_fullscreen_) {
+    // External fullscreen request on a non-fullscreen window: keep the window
+    // out of browser fullscreen mode so it occupies the entire screen without
+    // hiding browser UI. If unminimizing from kMinimized while externally
+    // fullscreen, still leave kMinimized so the window is shown.
+    if (state_ != PlatformWindowState::kMinimized) {
+      return;
+    }
+    new_state = IsMaximized() ? PlatformWindowState::kMaximized
+                              : PlatformWindowState::kNormal;
+  } else if (is_browser_fullscreen_ && !IsFullscreen()) {
+    if (was_fullscreen) {
+      // The window manager cleared _NET_WM_STATE_FULLSCREEN (e.g. via an OS
+      // shortcut): propagate the exit so the browser leaves fullscreen mode.
+      is_browser_fullscreen_ = false;
+    } else {
+      // A browser-initiated SetFullscreen(true) is still awaiting
+      // _NET_WM_STATE_FULLSCREEN from the window manager: ignore non-fullscreen
+      // state updates (including _NET_WM_STATE_HIDDEN, which could otherwise
+      // leave `state_` stuck at kMinimized if fullscreen is never applied).
+      return;
+    }
   }
 
   if (!restored_bounds_in_pixels_.IsEmpty() && !IsMaximized() &&
@@ -1737,18 +1839,38 @@ void X11Window::DispatchHostWindowDragMovement(
     return;
   }
 
+  // The window manager follows the core pointer, which a touch only drives
+  // through pointer emulation, and the server emulates pointer events for a
+  // touch only once every client that selected touch events has rejected it.
+  // Reject the touch, then report the emulated button 1 as held, so the
+  // window manager follows the touch and ends the move when it is lifted.
+  uint32_t button = 0;
+  if (const auto* touch = GetDispatchingTouchEvent()) {
+    connection_->xinput().XIAllowEvents({
+        .time = x11::Time::CurrentTime,
+        .deviceid = touch->deviceid,
+        .event_mode = x11::Input::EventMode::RejectTouch,
+        .touchid = touch->detail,
+        .grab_window = touch->event,
+    });
+    button = 1;
+  }
+
   DoWMMoveResize(&connection_.get(), x_root_window_, xwindow_,
-                 pointer_location_in_px, direction);
+                 pointer_location_in_px, direction, button);
 }
 
-bool X11Window::IsDispatchingTouchEvent() const {
+const x11::Input::DeviceEvent* X11Window::GetDispatchingTouchEvent() const {
   const auto* event = connection_->dispatching_event();
   const auto* device_event =
       event ? event->As<x11::Input::DeviceEvent>() : nullptr;
-  return device_event &&
-         (device_event->opcode == x11::Input::DeviceEvent::TouchBegin ||
-          device_event->opcode == x11::Input::DeviceEvent::TouchUpdate ||
-          device_event->opcode == x11::Input::DeviceEvent::TouchEnd);
+  if (device_event &&
+      (device_event->opcode == x11::Input::DeviceEvent::TouchBegin ||
+       device_event->opcode == x11::Input::DeviceEvent::TouchUpdate ||
+       device_event->opcode == x11::Input::DeviceEvent::TouchEnd)) {
+    return device_event;
+  }
+  return nullptr;
 }
 
 bool X11Window::RunMoveLoop(const gfx::Vector2d& drag_offset) {
@@ -1761,7 +1883,7 @@ bool X11Window::RunMoveLoop(const gfx::Vector2d& drag_offset) {
   // state, so a tab drag session may mix them. Touch drags also keep using the
   // client-driven loop, since the window manager's move follows the pointer.
   if (!override_redirect_ && window_mapped_in_client_ &&
-      !IsDispatchingTouchEvent() && X11WmMoveLoop::IsSupported(*connection_)) {
+      !GetDispatchingTouchEvent() && X11WmMoveLoop::IsSupported(*connection_)) {
     wm_move_loop_ =
         std::make_unique<X11WmMoveLoop>(*connection_, x_root_window_, xwindow_);
     const bool moved = wm_move_loop_->Run(
@@ -2066,6 +2188,7 @@ void X11Window::CreateXWindow(const PlatformWindowInitProperties& properties) {
   x11_extension_delegate_ = properties.x11_extension_delegate;
 
   activatable_ = properties.activatable;
+  accept_events_ = properties.accept_events;
 
   x11::CreateWindowRequest req;
   req.bit_gravity = x11::Gravity::NorthWest;
@@ -2073,8 +2196,23 @@ void X11Window::CreateXWindow(const PlatformWindowInitProperties& properties) {
                              ? properties.background_color.value()
                              : connection_->default_screen().white_pixel;
 
+  // Managed bubbles with a managed parent use WM_TRANSIENT_FOR instead of
+  // override_redirect so the window manager stacks them above their parent
+  // without floating above unrelated windows.
+  auto* parent_window =
+      properties.parent_widget != gfx::kNullAcceleratedWidget
+          ? X11WindowManager::GetInstance()->GetWindow(properties.parent_widget)
+          : nullptr;
+  const bool is_managed_bubble =
+      properties.type == PlatformWindowType::kBubble && parent_window &&
+      !parent_window->override_redirect_;
+
   switch (properties.type) {
     case PlatformWindowType::kBubble:
+      if (!is_managed_bubble) {
+        req.override_redirect = x11::Bool32(true);
+      }
+      break;
     case PlatformWindowType::kDrag:
     case PlatformWindowType::kMenu:
     case PlatformWindowType::kPopup:
@@ -2154,6 +2292,15 @@ void X11Window::CreateXWindow(const PlatformWindowInitProperties& properties) {
   xwindow_ = connection_->GenerateId<x11::Window>();
   req.wid = xwindow_;
   connection_->CreateWindow(req);
+  if (!accept_events_) {
+    // An empty input shape makes the window transparent to pointer input.
+    connection_->shape().Rectangles(x11::Shape::RectanglesRequest{
+        .operation = x11::Shape::So::Set,
+        .destination_kind = x11::Shape::Sk::Input,
+        .ordering = x11::ClipOrdering::YXBanded,
+        .destination_window = xwindow_,
+    });
+  }
   // Unretained is safe since we own `geometry_cache_`.
   geometry_cache_ = std::make_unique<x11::GeometryCache>(
       &*connection_, xwindow_,
@@ -2194,12 +2341,24 @@ void X11Window::Map(bool inactive) {
   const gfx::Rect bounds = GetBoundsInPixels();
   size_hints.x = bounds.x();
   size_hints.y = bounds.y();
-  // Set STATIC_GRAVITY so that the window position is not affected by the
-  // frame width when running with window manager.
+  // Set STATIC_GRAVITY so that the initial window position is not affected by
+  // the frame width when running with window manager. It is reset to
+  // NorthWestGravity in OnWindowMapped().
   size_hints.flags |= x11::SIZE_HINT_P_WIN_GRAVITY;
   size_hints.win_gravity = x11::WIN_GRAVITY_HINT_STATIC_GRAVITY;
   connection_->SetWmNormalHints(xwindow_, size_hints);
+  static_gravity_ = true;
 
+  // A window on another workspace (e.g. from session restore) is mapped
+  // inactive; see `initial_workspace_`.
+  int32_t current_workspace;
+  if (initial_workspace_ && *initial_workspace_ != kAllWorkspaces &&
+      GetCurrentDesktop(&current_workspace) &&
+      current_workspace != *initial_workspace_) {
+    inactive = true;
+  } else {
+    initial_workspace_.reset();
+  }
   ignore_keyboard_input_ = inactive;
   auto wm_user_time_ms = ignore_keyboard_input_
                              ? x11::Time::CurrentTime
@@ -2228,7 +2387,10 @@ void X11Window::Map(bool inactive) {
   window_mapped_in_client_ = true;
   OnMapPending();
 
-  // TODO(thomasanderson): Find out why this flush is necessary.
+  // Non-GLib builds (e.g. CastOS and Linux-ChromeOS, see crbug.com/988915) use
+  // X11EventWatcherFdWatch, which only flushes after reading from the X11
+  // socket and has no pre-poll hook before MessagePumpEpoll sleeps. Flush here
+  // so MapWindow is not left buffered when going idle.
   connection_->Flush();
 }
 
@@ -2358,6 +2520,11 @@ void X11Window::UpdateMinAndMaxSize() {
   }
 
   connection_->SetWmNormalHints(xwindow_, hints);
+}
+
+void X11Window::UpdateMotifWmHints() {
+  can_maximize_ = platform_window_delegate_->CanMaximize();
+  SetMotifWmHints(xwindow_, use_native_frame_, can_maximize_);
 }
 
 void X11Window::BeforeActivationStateChanged() {
@@ -2688,6 +2855,11 @@ void X11Window::OnMapPending() {
 void X11Window::OnWindowMapped() {
   window_mapped_in_server_ = true;
   map_pending_ = false;
+  initial_workspace_.reset();
+  // Use NorthWestGravity, like most X11 clients, so that moves requested by
+  // other clients (e.g. xdotool) position the frame rather than the client
+  // window. See https://crbug.com/338741570.
+  SetWinGravity(x11::WIN_GRAVITY_HINT_NORTHWEST_GRAVITY);
   // Some WMs only respect maximize hints after the window has been mapped.
   // Check whether we need to re-do a maximization.
   if (should_maximize_after_map_) {
@@ -2769,6 +2941,7 @@ void X11Window::UpdateWindowProperties(
   }
 
   const bool was_minimized = IsMinimized();
+  const bool was_fullscreen = IsFullscreen();
   window_properties_ = new_window_properties;
 
   // A window manager restoring a minimized window clears _NET_WM_STATE_HIDDEN
@@ -2779,14 +2952,9 @@ void X11Window::UpdateWindowProperties(
     OnMapPending();
   }
 
-  // Ignore requests by the window manager to enter or exit fullscreen (e.g. as
-  // a result of pressing a window manager accelerator key). Chrome does not
-  // handle window manager initiated fullscreen. In particular, Chrome needs to
-  // do preprocessing before the x window's fullscreen state is toggled.
-
   is_always_on_top_ = HasWMSpecProperty(
       window_properties_, connection_->GetAtom("_NET_WM_STATE_ABOVE"));
-  OnXWindowStateChanged();
+  OnXWindowStateChanged(was_fullscreen);
   MaybeUpdateOcclusionState();
   ResetWindowRegion();
 }
@@ -2936,7 +3104,19 @@ void X11Window::SetBoundsWithWmSync(const gfx::Rect& bounds_px) {
 
 void X11Window::OnWmSynced() {
   bounds_wm_sync_.reset();
+  if (static_gravity_ && window_mapped_in_server_) {
+    SetWinGravity(x11::WIN_GRAVITY_HINT_NORTHWEST_GRAVITY);
+  }
   OnBoundsChanged(last_set_bounds_px_, GetBoundsInPixels());
+}
+
+void X11Window::SetWinGravity(uint32_t gravity) {
+  x11::SizeHints size_hints = {};
+  connection_->GetWmNormalHints(xwindow_, &size_hints);
+  size_hints.flags |= x11::SIZE_HINT_P_WIN_GRAVITY;
+  size_hints.win_gravity = gravity;
+  connection_->SetWmNormalHints(xwindow_, size_hints);
+  static_gravity_ = gravity == x11::WIN_GRAVITY_HINT_STATIC_GRAVITY;
 }
 
 void X11Window::OnBoundsChanged(const std::optional<gfx::Rect>& old_bounds_px,

@@ -4,45 +4,33 @@
 
 #include "base/memory/discardable_shared_memory.h"
 
-#include <fcntl.h>
 #include <stdint.h>
 
 #include <algorithm>
 
+#include "base/byte_size.h"
 #include "base/containers/span.h"
-#include "base/files/scoped_file.h"
 #include "base/memory/page_size.h"
+#include "base/memory/shared_memory_mapping.h"
 #include "base/memory/shared_memory_tracker.h"
+#include "base/memory/unsafe_shared_memory_region.h"
 #include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "base/trace_event/memory_allocator_dump.h"
 #include "base/trace_event/process_memory_dump.h"
-#include "base/tracing_buildflags.h"
 #include "build/build_config.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
+#if BUILDFLAG(IS_ANDROID)
+#include <fcntl.h>
+
+#include "base/files/scoped_file.h"
+#endif
+
 namespace base {
 
-namespace {
-
-// On 32-bit architectures, DiscardableSharedMemory truncates timestamps to
-// whole-second precision to fit the shared state into a 32-bit atomic.
-// This helper snaps the mock clock to a whole-second boundary to ensure
-// that Time::Now() has no sub-second components, preventing mismatches
-// when comparing captured timestamps with values from shared memory.
-void MaybeSnapMockClockToNextWholeSecond(
-    test::TaskEnvironment& task_environment) {
-#if defined(ARCH_CPU_32_BITS)
-  Time now = Time::Now();
-  Time rounded =
-      Time::UnixEpoch() + Seconds((now - Time::UnixEpoch()).InSeconds() + 1);
-  task_environment.AdvanceClock(rounded - now);
-#endif
-}
-
-}  // namespace
-
 TEST(DiscardableSharedMemoryTest, CreateAndMap) {
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory;
   bool rv = memory.CreateAndMap(kDataSize);
@@ -52,7 +40,7 @@ TEST(DiscardableSharedMemoryTest, CreateAndMap) {
 }
 
 TEST(DiscardableSharedMemoryTest, CreateFromHandle) {
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -70,7 +58,7 @@ TEST(DiscardableSharedMemoryTest, CreateFromHandle) {
 TEST(DiscardableSharedMemoryTest, LockAndUnlock) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -124,7 +112,7 @@ TEST(DiscardableSharedMemoryTest, LockAndUnlock) {
 TEST(DiscardableSharedMemoryTest, Purge) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -163,10 +151,44 @@ TEST(DiscardableSharedMemoryTest, Purge) {
   ASSERT_FALSE(memory2.IsMemoryResident());
 }
 
+// Processes of different bitness can share the same memory (e.g. on Android, a
+// 32-bit WebView browser process with a 64-bit renderer), so the shared state
+// must have the same layout and encoding regardless of bitness: a 64-bit word
+// holding the lock bit and the full-precision usage timestamp.
+TEST(DiscardableSharedMemoryTest, SharedStateLayoutIsIndependentOfBitness) {
+  test::TaskEnvironment task_environment{
+      test::TaskEnvironment::TimeSource::MOCK_TIME};
+  constexpr ByteSize kDataSize = KiB(1);
+
+  DiscardableSharedMemory memory;
+  ASSERT_TRUE(memory.CreateAndMap(kDataSize));
+
+  // The shared state is stored at the start of the region.
+  UnsafeSharedMemoryRegion region = memory.DuplicateRegion();
+  ASSERT_TRUE(region.IsValid());
+  WritableSharedMemoryMapping mapping = region.MapAt(0, sizeof(uint64_t));
+  ASSERT_TRUE(mapping.IsValid());
+  const uint64_t* state = mapping.GetMemoryAs<uint64_t>();
+  ASSERT_TRUE(state);
+
+  // Locked, with a null timestamp.
+  EXPECT_EQ(*state, 1u);
+
+  // Unlocked, with the full-precision unlock time.
+  task_environment.FastForwardBy(Milliseconds(1500));
+  const Time unlock_time = Time::Now();
+  memory.Unlock(0, 0);
+  EXPECT_EQ(*state, static_cast<uint64_t>(unlock_time.ToInternalValue()) << 1);
+
+  // Purged: unlocked, with a null timestamp, so the whole word is zero.
+  ASSERT_TRUE(memory.Purge(Time::Now()));
+  EXPECT_EQ(*state, 0u);
+}
+
 TEST(DiscardableSharedMemoryTest, PurgeAfterClose) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory;
   bool rv = memory.CreateAndMap(kDataSize);
@@ -185,8 +207,7 @@ TEST(DiscardableSharedMemoryTest, PurgeAfterClose) {
 TEST(DiscardableSharedMemoryTest, LastUsed) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  MaybeSnapMockClockToNextWholeSecond(task_environment);
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -266,7 +287,7 @@ TEST(DiscardableSharedMemoryTest, LastUsed) {
 TEST(DiscardableSharedMemoryTest, LockShouldAlwaysFailAfterSuccessfulPurge) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -292,7 +313,7 @@ TEST(DiscardableSharedMemoryTest, LockShouldAlwaysFailAfterSuccessfulPurge) {
 
 #if BUILDFLAG(IS_ANDROID)
 TEST(DiscardableSharedMemoryTest, LockShouldFailIfPlatformLockPagesFails) {
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   // This test cannot succeed on devices without a proper ashmem device
   // because Lock() will always succeed.
@@ -332,20 +353,19 @@ TEST(DiscardableSharedMemoryTest, LockShouldFailIfPlatformLockPagesFails) {
 TEST(DiscardableSharedMemoryTest, LockAndUnlockRange) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  MaybeSnapMockClockToNextWholeSecond(task_environment);
   const size_t kDataSize = 32;
 
   size_t data_size_in_bytes = kDataSize * base::GetPageSize();
 
   DiscardableSharedMemory memory1;
-  bool rv = memory1.CreateAndMap(data_size_in_bytes);
+  bool rv = memory1.CreateAndMap(ByteSize(data_size_in_bytes));
   ASSERT_TRUE(rv);
 
   UnsafeSharedMemoryRegion shared_region = memory1.DuplicateRegion();
   ASSERT_TRUE(shared_region.IsValid());
 
   DiscardableSharedMemory memory2(std::move(shared_region));
-  rv = memory2.Map(data_size_in_bytes);
+  rv = memory2.Map(ByteSize(data_size_in_bytes));
   ASSERT_TRUE(rv);
 
   // Unlock first page.
@@ -397,7 +417,7 @@ TEST(DiscardableSharedMemoryTest, LockAndUnlockRange) {
 }
 
 TEST(DiscardableSharedMemoryTest, MappedSize) {
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory;
   bool rv = memory.CreateAndMap(kDataSize);
@@ -408,13 +428,13 @@ TEST(DiscardableSharedMemoryTest, MappedSize) {
   // Mapped size should be 0 after memory segment has been unmapped.
   rv = memory.Unmap();
   EXPECT_TRUE(rv);
-  EXPECT_EQ(0u, memory.mapped_size());
+  EXPECT_EQ(ByteSize(), memory.mapped_size());
 }
 
 TEST(DiscardableSharedMemoryTest, Close) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory;
   bool rv = memory.CreateAndMap(kDataSize);
@@ -439,10 +459,10 @@ TEST(DiscardableSharedMemoryTest, ZeroSize) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
   DiscardableSharedMemory memory;
-  bool rv = memory.CreateAndMap(0);
+  bool rv = memory.CreateAndMap(ByteSize());
   ASSERT_TRUE(rv);
 
-  EXPECT_LE(0u, memory.mapped_size());
+  EXPECT_LE(ByteSize(), memory.mapped_size());
 
   // Memory is initially locked. Unlock it.
   task_environment.FastForwardBy(Seconds(1));
@@ -462,7 +482,7 @@ TEST(DiscardableSharedMemoryTest, ZeroSize) {
 TEST(DiscardableSharedMemoryTest, ZeroFilledPagesAfterPurge) {
   test::TaskEnvironment task_environment{
       test::TaskEnvironment::TimeSource::MOCK_TIME};
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
 
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
@@ -491,13 +511,13 @@ TEST(DiscardableSharedMemoryTest, ZeroFilledPagesAfterPurge) {
 
   // Check that reading memory after it has been purged is returning
   // zero-filled pages.
-  uint8_t expected_data[kDataSize] = {};
+  uint8_t expected_data[kDataSize.InBytes()] = {};
   EXPECT_EQ(base::span(expected_data), memory2.memory());
 }
 #endif
 
 TEST(DiscardableSharedMemoryTest, TracingOwnershipEdges) {
-  const uint32_t kDataSize = 1024;
+  constexpr ByteSize kDataSize = KiB(1);
   DiscardableSharedMemory memory1;
   bool rv = memory1.CreateAndMap(kDataSize);
   ASSERT_TRUE(rv);

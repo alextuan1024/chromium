@@ -11,7 +11,9 @@ source_set("features") {
   public_deps = [ "//base" ]
 
   deps = [
+    "//base/i18n:language_tag",
     "//components/application_locale_storage",
+    "//components/browser_actuator/public:feature_list",
     "//components/feature_engagement/public:feature_constants",
     "//components/page_content_annotations/core",
     "//components/prefs",
@@ -21,6 +23,7 @@ source_set("features") {
     "//ios/chrome/browser/shared/model/application_context",
     "//ios/chrome/browser/shared/public/features",
     "//ios/chrome/browser/tabs/model/inactive_tabs:features",
+    "//ui/base",
   ]
 }
 
@@ -32,9 +35,12 @@ source_set("unit_tests") {
     "//base/i18n:language_tag",
     "//base/test:test_support",
     "//components/application_locale_storage",
+    "//ios/chrome/app:background_mode_buildflags",
     "//ios/chrome/app/background_task:features",
     "//ios/chrome/browser/intelligence/actor/tools/utils:actor_tool_utils",
+    "//ios/chrome/browser/shared/public/features",
     "//ios/chrome/test:test_support",
     "//testing/gtest",
+    "//ui/base",
   ]
 }

@@ -5,6 +5,7 @@
 #import "ios/chrome/browser/omnibox/coordinator/omnibox_mediator.h"
 
 #import "base/apple/foundation_util.h"
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "components/feature_engagement/public/tracker.h"
@@ -66,7 +67,7 @@ using base::UserMetricsAction;
 @property(nonatomic, assign) GURL latestFaviconURL;
 
 // The types the clipboard currently stores.
-@property(nonatomic, assign) std::set<ClipboardContentType> clipboardTypes;
+@property(nonatomic, assign) ClipboardContentTypeSet clipboardTypes;
 
 @end
 
@@ -76,6 +77,12 @@ using base::UserMetricsAction;
 
   // The context in which the omnibox is presented.
   OmniboxPresentationContext _presentationContext;
+
+  raw_ptr<TemplateURLService> _templateURLService;
+  raw_ptr<PlaceholderService> _placeholderService;
+  raw_ptr<UrlLoadingBrowserAgent> _URLLoadingBrowserAgent;
+  raw_ptr<FaviconLoader> _faviconLoader;
+  raw_ptr<feature_engagement::Tracker> _tracker;
 }
 
 - (instancetype)initWithIncognito:(BOOL)isIncognito
@@ -91,7 +98,7 @@ using base::UserMetricsAction;
     _presentationContext = presentationContext;
 
     __weak __typeof(self) weakSelf = self;
-    [self checkClipboardContent:^(std::set<ClipboardContentType> types) {
+    [self checkClipboardContent:^(ClipboardContentTypeSet types) {
       weakSelf.clipboardTypes = types;
       [weakSelf beginMonitoringClipboard];
     }];
@@ -102,6 +109,28 @@ using base::UserMetricsAction;
 - (void)setThumbnailImage:(UIImage*)image {
   [self.consumer setThumbnailImage:image];
   [self.omniboxTextController onThumbnailSet:image != nil];
+}
+
+#pragma mark - Getters
+
+- (TemplateURLService*)templateURLService {
+  return _templateURLService.get();
+}
+
+- (PlaceholderService*)placeholderService {
+  return _placeholderService.get();
+}
+
+- (UrlLoadingBrowserAgent*)URLLoadingBrowserAgent {
+  return _URLLoadingBrowserAgent.get();
+}
+
+- (FaviconLoader*)faviconLoader {
+  return _faviconLoader.get();
+}
+
+- (feature_engagement::Tracker*)tracker {
+  return _tracker.get();
 }
 
 #pragma mark - Setters
@@ -142,6 +171,19 @@ using base::UserMetricsAction;
   _placeholderServiceObserver =
       std::make_unique<PlaceholderServiceObserverBridge>(self,
                                                          placeholderService);
+}
+
+- (void)setURLLoadingBrowserAgent:
+    (UrlLoadingBrowserAgent*)URLLoadingBrowserAgent {
+  _URLLoadingBrowserAgent = URLLoadingBrowserAgent;
+}
+
+- (void)setFaviconLoader:(FaviconLoader*)faviconLoader {
+  _faviconLoader = faviconLoader;
+}
+
+- (void)setTracker:(feature_engagement::Tracker*)tracker {
+  _tracker = tracker;
 }
 
 - (void)setSearchEngineSupportsSearchByImage:
@@ -238,7 +280,7 @@ using base::UserMetricsAction;
   [self.omniboxTextController onTextInputModeChange];
 }
 
-#pragma mark Textfield delegate forwaring
+#pragma mark Textfield delegate forwarding
 
 - (void)onDidBeginEditing {
   [self.omniboxTextController onDidBeginEditing];
@@ -335,7 +377,8 @@ using base::UserMetricsAction;
     } else if ([itemProvider canLoadObjectOfClass:[NSString class]]) {
       RecordAction(
           UserMetricsAction("Mobile.OmniboxPasteButton.SearchCopiedText"));
-      default_browser::NotifyOmniboxTextCopyPasteAndNavigate(self.tracker);
+      default_browser::NotifyOmniboxTextCopyPasteAndNavigate(self.isIncognito,
+                                                             self.tracker);
       [itemProvider loadObjectOfClass:[NSString class]
                     completionHandler:textCompletion];
       break;
@@ -360,7 +403,8 @@ using base::UserMetricsAction;
 }
 
 - (void)searchCopiedText {
-  default_browser::NotifyOmniboxTextCopyPasteAndNavigate(self.tracker);
+  default_browser::NotifyOmniboxTextCopyPasteAndNavigate(self.isIncognito,
+                                                         self.tracker);
   __weak __typeof(self) weakSelf = self;
   ClipboardRecentContent::GetInstance()->GetRecentTextFromClipboard(
       base::BindOnce(^(std::optional<std::u16string> optionalText) {
@@ -516,6 +560,13 @@ using base::UserMetricsAction;
 
 - (void)disconnect {
   [self endMonitoringClipboard];
+  _searchEngineObserver.reset();
+  _placeholderServiceObserver.reset();
+  _templateURLService = nullptr;
+  _placeholderService = nullptr;
+  _URLLoadingBrowserAgent = nullptr;
+  _faviconLoader = nullptr;
+  _tracker = nullptr;
 }
 
 #pragma mark - Private methods
@@ -553,7 +604,7 @@ using base::UserMetricsAction;
     return;
   }
 
-  [self checkClipboardContent:^(std::set<ClipboardContentType> types) {
+  [self checkClipboardContent:^(ClipboardContentTypeSet types) {
     if (types == weakSelf.clipboardTypes) {
       return;
     }
@@ -563,8 +614,7 @@ using base::UserMetricsAction;
   }];
 }
 
-- (void)checkClipboardContent:
-    (void (^)(std::set<ClipboardContentType>))completion {
+- (void)checkClipboardContent:(void (^)(ClipboardContentTypeSet))completion {
   ClipboardRecentContent* clipboardRecentContent =
       ClipboardRecentContent::GetInstance();
   if (!clipboardRecentContent) {
@@ -572,9 +622,7 @@ using base::UserMetricsAction;
     return;
   }
 
-  std::set<ClipboardContentType> desired_types = {ClipboardContentType::URL,
-                                                  ClipboardContentType::Text,
-                                                  ClipboardContentType::Image};
+  ClipboardContentTypeSet desired_types = ClipboardContentTypeSet::All();
   clipboardRecentContent->HasRecentContentFromClipboard(
       desired_types, base::BindOnce(completion));
 }

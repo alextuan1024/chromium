@@ -5,6 +5,7 @@
 #include "components/bookmarks/browser/bookmark_node_data.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/files/scoped_temp_dir.h"
@@ -213,6 +214,10 @@ TEST_F(BookmarkNodeDataTest, URL) {
   ASSERT_FALSE(url_infos.empty());
   EXPECT_EQ(url, url_infos[0].url);
   EXPECT_EQ(title, url_infos[0].title);
+#if !BUILDFLAG(IS_APPLE)
+  // A single URL is written as the text too.
+  EXPECT_EQ(base::UTF8ToUTF16(url.spec()), data2.GetString());
+#endif
 }
 
 // Tests writing a folder to the clipboard.
@@ -342,6 +347,72 @@ TEST_F(BookmarkNodeDataTest, MultipleNodes) {
   // present.
   EXPECT_TRUE(read_data.GetFirstNode(model(), GetProfilePath()) == nullptr);
 }
+
+// Mac writes drag data in bookmark_node_data_mac.mm instead.
+#if !BUILDFLAG(IS_APPLE)
+// Dragging several URLs writes all of them as text, one per line, like
+// WriteToClipboard(). https://crbug.com/570832600
+TEST_F(BookmarkNodeDataTest, WriteMultipleNodesAsText) {
+#if BUILDFLAG(IS_WIN)
+  const std::u16string new_line = u"\r\n";
+#else
+  const std::u16string new_line = u"\n";
+#endif
+  const BookmarkNode* root = model()->bookmark_bar_node();
+  const GURL url("http://foo.com");
+  const GURL url2("http://bar.com");
+  const GURL javascript_url("javascript:alert(1)");
+  const BookmarkNode* url_node = model()->AddURL(root, 0, u"foo", url);
+  const BookmarkNode* url_node2 = model()->AddURL(root, 1, u"bar", url2);
+  const BookmarkNode* folder = model()->AddFolder(root, 2, u"g1");
+  model()->AddURL(folder, 0, u"baz", GURL("http://baz.com"));
+  const BookmarkNode* javascript_node =
+      model()->AddURL(root, 3, u"js", javascript_url);
+  const std::u16string spec = base::UTF8ToUTF16(url.spec());
+  const std::u16string spec2 = base::UTF8ToUTF16(url2.spec());
+
+  const struct {
+    std::vector<raw_ptr<const BookmarkNode, DanglingUntriaged>> nodes;
+    // The text other apps get, if any.
+    std::optional<std::u16string> text;
+    // The first URL other apps get. Not checked if empty.
+    GURL first_url;
+  } test_cases[] = {
+      {{url_node, url_node2}, spec + new_line + spec2, url},
+      // With a folder, only the first URL is written, as for a single URL.
+      {{url_node, folder}, spec, url},
+      // Nothing is written as text if the first node is a folder, as for a
+      // single folder.
+      {{folder, url_node}, std::nullopt, GURL()},
+      // A javascript: URL first is only written as text, as for a single one.
+      {{javascript_node, url_node},
+       base::UTF8ToUTF16(javascript_url.spec()),
+       GURL()},
+  };
+
+  size_t i = 0;
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(i++);
+    BookmarkNodeData drag_data(test_case.nodes);
+    ui::OSExchangeData data;
+    drag_data.Write(GetProfilePath(), &data);
+
+    ui::OSExchangeData data2(CloneProvider(data));
+    EXPECT_EQ(test_case.text, data2.GetString());
+    if (!test_case.first_url.is_empty()) {
+      std::vector<ui::ClipboardUrlInfo> url_infos =
+          data2.GetURLs(ui::FilenameToURLPolicy::CONVERT_FILENAMES);
+      ASSERT_FALSE(url_infos.empty());
+      EXPECT_EQ(test_case.first_url, url_infos[0].url);
+    }
+
+    // The nodes can still be read back.
+    BookmarkNodeData read_data;
+    EXPECT_TRUE(read_data.Read(data2));
+    EXPECT_EQ(test_case.nodes.size(), read_data.size());
+  }
+}
+#endif  // !BUILDFLAG(IS_APPLE)
 
 TEST_F(BookmarkNodeDataTest, WriteToClipboardURL) {
   BookmarkNodeData data;
@@ -773,6 +844,44 @@ TEST_F(BookmarkNodeDataTest, ReadFromClipboard_MultipleURLs) {
   EXPECT_EQ(urls[3].title, read_data->elements[1].title);
 }
 #endif
+
+TEST_F(BookmarkNodeDataTest, FromText) {
+  EXPECT_EQ(nullptr, BookmarkNodeData::FromText(u""));
+  EXPECT_EQ(nullptr, BookmarkNodeData::FromText(u"   \r\n  "));
+  EXPECT_EQ(nullptr, BookmarkNodeData::FromText(u"https://a.com/\nnot a url"));
+
+  std::unique_ptr<BookmarkNodeData> data = BookmarkNodeData::FromText(
+      u"  https://a.example.com/  \r\n\nhttp://b.example.com/path ");
+  ASSERT_TRUE(data);
+  ASSERT_EQ(2u, data->size());
+  EXPECT_TRUE(data->elements[0].is_url);
+  EXPECT_EQ(GURL("https://a.example.com/"), data->elements[0].url);
+  EXPECT_EQ(u"https://a.example.com/", data->elements[0].title);
+  EXPECT_EQ(GURL("http://b.example.com/path"), data->elements[1].url);
+  EXPECT_EQ(u"http://b.example.com/path", data->elements[1].title);
+}
+
+TEST_F(BookmarkNodeDataTest, ReadFromTextClipboard) {
+#if BUILDFLAG(IS_APPLE)
+  // `SetUp()` skips `TestClipboard` on Apple for `NSPasteboard` tests, but
+  // `ReadFromTextClipboard()` uses `ui::Clipboard` on all platforms.
+  ui::TestClipboard::CreateForCurrentThread();
+#endif
+  {
+    ui::ScopedClipboardWriter scw(ui::ClipboardBuffer::kCopyPaste);
+    scw.WriteText(u"https://a.example.com/\nhttps://b.example.com/");
+  }
+
+  base::test::TestFuture<std::unique_ptr<BookmarkNodeData>> future;
+  BookmarkNodeData::ReadFromTextClipboard(ui::ClipboardBuffer::kCopyPaste,
+                                          /*notify_if_restricted=*/false,
+                                          future.GetCallback());
+  std::unique_ptr<BookmarkNodeData> data = future.Take();
+  ASSERT_TRUE(data);
+  ASSERT_EQ(2u, data->size());
+  EXPECT_EQ(GURL("https://a.example.com/"), data->elements[0].url);
+  EXPECT_EQ(GURL("https://b.example.com/"), data->elements[1].url);
+}
 
 #if !BUILDFLAG(IS_APPLE)
 TEST_F(BookmarkNodeDataTest, ReadFromPickle_Legacy_DeeplyNested_Rejected) {

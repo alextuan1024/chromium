@@ -112,6 +112,7 @@ ts_library("protocol") {
   runs_in = "node"
   sources = [
     "protocol/ErrorResponse.ts",
+    "protocol/bluetooth.ts",
     "protocol/cdp.ts",
     "protocol/chromium-bidi.ts",
     "protocol/generated/goog.ts",
@@ -302,6 +303,7 @@ ts_library("bidi_mapper") {
     "bidiMapper/modules/speculation/SpeculationProcessor.ts",
     "bidiMapper/modules/storage/StorageProcessor.ts",
     "bidiMapper/modules/webExtension/WebExtensionProcessor.ts",
+    "bidiMapper/modules/webmcp/WebMcpProcessor.ts",
   ]
   additional_type_definitions = devtools_protocol_types_files
   deps = devtools_protocol_types_deps + [
@@ -351,6 +353,7 @@ ts_library("unit_tests") {
     "bidiMapper/modules/autofill/AutofillProcessor.test.ts",
     "bidiMapper/modules/browser/BrowserProcessot.test.ts",
     "bidiMapper/modules/browser/ContextConfigStorage.test.ts",
+    "bidiMapper/modules/cdp/CdpTarget.test.ts",
     "bidiMapper/modules/cdp/CdpTargetManager.test.ts",
     "bidiMapper/modules/context/BrowsingContextStorage.test.ts",
     "bidiMapper/modules/context/NavigationTracker.test.ts",
@@ -363,7 +366,9 @@ ts_library("unit_tests") {
     "bidiMapper/modules/network/NetworkRequest.test.ts",
     "bidiMapper/modules/network/NetworkStorage.test.ts",
     "bidiMapper/modules/network/NetworkUtils.test.ts",
+    "bidiMapper/modules/script/PreloadScript.test.ts",
     "bidiMapper/modules/script/PreloadScriptStorage.test.ts",
+    "bidiMapper/modules/script/ScriptProcessor.test.ts",
     "bidiMapper/modules/script/SharedId.test.ts",
     "bidiMapper/modules/session/AclManager.test.ts",
     "bidiMapper/modules/session/EventManager.test.ts",
@@ -372,6 +377,7 @@ ts_library("unit_tests") {
     "bidiMapper/modules/session/events.test.ts",
     "bidiMapper/modules/storage/StorageProcessor.test.ts",
     "bidiMapper/modules/webExtension/WebExtensionProcessor.test.ts",
+    "bidiMapper/modules/webmcp/WebMcpProcessor.test.ts",
     "bidiTab/logger.test.ts",
     "cdp/CdpClient.test.ts",
     "cdp/CdpConnection.test.ts",

@@ -29,6 +29,7 @@
 #include "components/viz/service/viz_service_export.h"
 #include "gpu/command_buffer/common/shared_image_usage.h"
 #include "gpu/command_buffer/common/sync_token.h"
+#include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
 #include "gpu/command_buffer/service/task_graph.h"
 #include "gpu/config/gpu_preferences.h"
 #include "gpu/vulkan/vulkan_ycbcr_info.h"
@@ -126,7 +127,6 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
                                  const gfx::Size& surface_size,
                                  SharedImageFormat format,
                                  RenderPassAlphaType alpha_type,
-                                 skgpu::Mipmapped mipmap,
                                  bool scanout_dcomp_surface,
                                  const gfx::ColorSpace& color_space,
                                  bool is_overlay,
@@ -143,7 +143,6 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
       const AggregatedRenderPassId& id,
       const gfx::Size& size,
       SharedImageFormat format,
-      bool mipmap,
       const gfx::ColorSpace& color_space,
       const gpu::Mailbox& mailbox) override;
 
@@ -167,9 +166,6 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
                                  gpu::SharedImageUsageSet usage,
                                  std::string_view debug_label,
                                  gpu::SurfaceHandle surface_handle) override;
-  gpu::Mailbox CreateSolidColorSharedImage(
-      const SkColor4f& color,
-      const gfx::ColorSpace& color_space) override;
   void DestroySharedImage(const gpu::Mailbox& mailbox) override;
   void SetSharedImagePurgeable(const gpu::Mailbox& mailbox,
                                bool purgeable) override;
@@ -227,7 +223,6 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
       const gfx::Size& surface_size,
       SkColorType color_type,
       SkAlphaType alpha_type,
-      skgpu::Mipmapped mipmap,
       sk_sp<SkColorSpace> color_space,
       bool is_overlay,
       bool scanout_dcomp_surface) const;
@@ -235,7 +230,6 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
       const gfx::Size& surface_size,
       SkColorType color_type,
       SkAlphaType alpha_type,
-      skgpu::Mipmapped mipmap,
       sk_sp<SkColorSpace> color_space) const;
   void DidSwapBuffersComplete(gpu::SwapBuffersCompleteParams params,
                               const gfx::Size& pixel_size,
@@ -269,11 +263,9 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
                                                int plane_index);
   skgpu::graphite::TextureInfo GetGraphitePromiseTextureInfo(
       ImageContextImpl* image_context,
-      int plane_index,
-      bool mipmap);
+      int plane_index);
 
   void MakePromiseSkImageSinglePlane(ImageContextImpl* image_context,
-                                     bool mipmapped,
                                      bool force_rgbx);
   void MakePromiseSkImageMultiPlane(ImageContextImpl* image_context);
 
@@ -289,8 +281,7 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
   bool needs_swap_size_notifications_ = false;
 
   // Images for current frame or render pass.
-  std::vector<raw_ptr<ImageContextImpl, VectorExperimental>>
-      images_in_current_paint_;
+  std::vector<raw_ptr<ImageContextImpl>> images_in_current_paint_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 
@@ -410,6 +401,7 @@ class VIZ_SERVICE_EXPORT SkiaOutputSurfaceImpl : public SkiaOutputSurface {
   // it's safe to use base::Unretained for posting tasks during life time of
   // SkiaOutputSurfaceImpl.
   std::unique_ptr<SkiaOutputSurfaceImplOnGpu> impl_on_gpu_;
+  gpu::GLFormatCaps gl_format_caps_;
 
   gpu::ScopedSyncPointClientState sync_point_client_state_;
 

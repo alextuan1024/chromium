@@ -5,12 +5,14 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/location.h"
+#include "base/memory/weak_ptr.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/prefs/incognito_mode_prefs.h"
 #include "chrome/browser/profiles/nuke_profile_directory_utils.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 
@@ -140,8 +142,10 @@ bool IsOnKioskSplashScreen() {
 
 BrowserWindowInterface* CreateBrowserWindow(
     BrowserWindowCreateParams create_params) {
-  CHECK_EQ(BrowserWindowInterface::CreationStatus::kOk,
-           GetBrowserWindowCreationStatusForProfile(*create_params.profile));
+  if (GetBrowserWindowCreationStatusForProfile(*create_params.profile) !=
+      BrowserWindowInterface::CreationStatus::kOk) {
+    return nullptr;
+  }
   CHECK(!create_params.is_pip() ||
         create_params.type == BrowserWindowInterface::TYPE_FLOATING);
 
@@ -166,7 +170,15 @@ void CreateBrowserWindow(
   // we still invoke the callback asynchronously, but on the same thread as the
   // caller, to maintain the asynchronous behavior across all platforms.
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(std::move(callback), browser_window));
+      FROM_HERE,
+      base::BindOnce(
+          [](base::OnceCallback<void(BrowserWindowInterface*)> callback,
+             base::WeakPtr<BrowserWindowInterface> browser_window) {
+            std::move(callback).Run(browser_window.get());
+          },
+          std::move(callback),
+          browser_window ? browser_window->GetWeakPtr()
+                         : base::WeakPtr<BrowserWindowInterface>()));
 }
 
 BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
@@ -177,7 +189,8 @@ BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
 
   if (!IncognitoModePrefs::CanOpenBrowser(&profile) ||
       !profile.AllowsBrowserWindows() ||
-      IsProfileDirectoryMarkedForDeletion(profile.GetPath())) {
+      IsProfileDirectoryMarkedForDeletion(profile.GetPath()) ||
+      profiles::IsProfileLocked(profile.GetPath())) {
     return BrowserWindowInterface::CreationStatus::kErrorProfileUnsuitable;
   }
 

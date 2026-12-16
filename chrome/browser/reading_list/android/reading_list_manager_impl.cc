@@ -34,7 +34,7 @@ namespace {
 bool SyncToBookmark(const ReadingListEntry& entry, BookmarkNode* bookmark) {
   CHECK(bookmark, base::NotFatalUntil::M162);
   std::u16string title;
-  if (!base::UTF8ToUTF16(entry.Title().c_str(), entry.Title().size(), &title)) {
+  if (!base::UTF8ToUTF16(entry.Title(), &title)) {
     LOG(ERROR) << "Failed to convert the following title to string16:"
                << entry.Title();
     return false;
@@ -169,9 +169,9 @@ const BookmarkNode* ReadingListManagerImpl::GetNodeByID(int64_t id) const {
   if (root_->id() == id)
     return root_.get();
 
-  for (const auto& child : root_->children()) {
+  for (const BookmarkNode* child : root_->children()) {
     if (child->id() == id)
-      return child.get();
+      return child;
   }
 
   return nullptr;
@@ -188,10 +188,10 @@ void ReadingListManagerImpl::GetMatchingNodes(
   if (query_words.empty())
     return;
 
-  for (const auto& node : root_->children()) {
+  for (const BookmarkNode* node : root_->children()) {
     if (bookmarks::DoesBookmarkContainWords(node->GetTitle(), node->url(),
                                             query_words)) {
-      results->push_back(node.get());
+      results->push_back(node);
       if (results->size() == max_count)
         break;
     }
@@ -243,7 +243,7 @@ void ReadingListManagerImpl::SetTitle(const GURL& url,
     return;
 
   std::string str_title;
-  if (!base::UTF16ToUTF8(title.c_str(), title.size(), &str_title)) {
+  if (!base::UTF16ToUTF8(title, &str_title)) {
     LOG(ERROR) << "Failed to convert the following title to string16:" << title;
     return;
   }
@@ -285,15 +285,20 @@ bool ReadingListManagerImpl::IsLoaded() const {
   return loaded_;
 }
 
-BookmarkNode* ReadingListManagerImpl::FindBookmarkByURL(const GURL& url) const {
+const BookmarkNode* ReadingListManagerImpl::FindBookmarkByURL(
+    const GURL& url) const {
   if (!url.is_valid())
     return nullptr;
 
-  for (const auto& child : root_->children()) {
+  for (const BookmarkNode* child : root_->children()) {
     if (url == child->url())
-      return child.get();
+      return child;
   }
   return nullptr;
+}
+
+BookmarkNode* ReadingListManagerImpl::FindBookmarkByURL(const GURL& url) {
+  return const_cast<BookmarkNode*>(std::as_const(*this).FindBookmarkByURL(url));
 }
 
 // Removes a reading list bookmark node by |url|.

@@ -63,7 +63,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.AdaptiveToolbarButton.ChosenRanking" units="rank"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>jinsukkiim@google.com</owner>
   <owner>clank-app-team@google.com</owner>
   <summary>
@@ -96,7 +96,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.AdaptiveToolbarButton.HiddenReason"
-    enum="CustomTabsMtbHiddenReason" expires_after="2027-01-24">
+    enum="CustomTabsMtbHiddenReason" expires_after="2027-05-30">
   <owner>jinsukkiim@google.com</owner>
   <owner>clank-app-team@google.com</owner>
   <summary>
@@ -107,7 +107,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.AdaptiveToolbarButton.Shown"
-    enum="AdaptiveToolbarButtonVariant" expires_after="2027-04-11">
+    enum="AdaptiveToolbarButtonVariant" expires_after="2027-06-13">
   <owner>jinsukkiim@google.com</owner>
   <owner>clank-app-team@google.com</owner>
   <summary>
@@ -166,7 +166,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.ClientAppId" enum="ClientAppId"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>yusufo@chromium.org</owner>
   <summary>
     Android: AppId declared by the launching application in EXTRA_APPLICATION_ID
@@ -246,7 +246,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.FeatureUsage" enum="CustomTabsFeatureUsed"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>donnd@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -256,18 +256,6 @@ chromium-metrics-reviews@google.com.
     single large list of features and their percentage usage (one or more times
     per session) right in the UMA timeline. Recorded during a CCT Session.
     Android only.
-  </summary>
-</histogram>
-
-<histogram name="CustomTabs.GoogleBottomBar.Button.Updated"
-    enum="GoogleBottomBarButtonEvent" expires_after="2025-05-16">
-  <owner>tivi@google.com</owner>
-  <owner>chrome-connective-tissue@google.com</owner>
-  <summary>
-    Recorded only on Android. Records GoogleBottomBar(GBB) buttons that are
-    updated. Logged when embedder send request to update a button that is
-    displayed in the GoogleBottomBar (when the GoogleBottomBar feature is
-    enabled and visible at the bottom of the CCT).
   </summary>
 </histogram>
 
@@ -375,7 +363,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.Minimized.MinimizeSuccess" enum="Boolean"
-    expires_after="2027-03-21">
+    expires_after="2027-05-30">
   <owner>sinansahin@google.com</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -512,7 +500,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="CustomTabs.PostMessage.RequestPostMessageChannelWithTargetOrigin"
-    enum="Boolean" expires_after="2026-07-19">
+    enum="Boolean" expires_after="2027-05-30">
   <owner>elabadysayed@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -520,6 +508,9 @@ chromium-metrics-reviews@google.com.
     to establish a two way postMessage channel. Emits true if the request is
     with targetOrigin specified and false otherwise. That should determine if we
     can to delete the old API (Without targetOrigin) or not.
+
+    Warning: this histogram was expired from 2026-07-19 to 2026-11-30; data may
+    be missing.
   </summary>
 </histogram>
 
@@ -640,7 +631,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.Startup.StartedNavigationEarly" enum="Boolean"
-    expires_after="2027-03-21">
+    expires_after="2027-11-25">
   <owner>mthiesse@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -650,7 +641,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.Startup.TimeToFirstCommitNavigation2.{suffix}"
-    units="ms" expires_after="2027-01-03">
+    units="ms" expires_after="2027-11-25">
   <owner>mthiesse@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -671,7 +662,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.Startup.TimeToFirstContentfulPaint.{suffix}"
-    units="ms" expires_after="2027-05-09">
+    units="ms" expires_after="2027-11-25">
   <owner>mthiesse@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -692,7 +683,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.Startup.TimeToLargestContentfulPaint2.{suffix}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-11-25">
   <owner>mthiesse@chromium.org</owner>
   <owner>chrome-connective-tissue@google.com</owner>
   <summary>
@@ -743,7 +734,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="CustomTabs.WarmupStateOnLaunch" enum="WarmupStateOnLaunch"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>lizeb@chromium.org</owner>
   <summary>
     Recorded only on Android. Reports whether warmup() has been called when a
@@ -870,7 +861,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="TrustedWebActivity.QueryFirstTwaPackageTime" units="ms"
+<histogram name="TrustedWebActivity.QueryFirstTwaPackageTime2" units="ms"
     expires_after="2027-06-13">
   <owner>dibyapal@chromium.org</owner>
   <owner>peconn@chromium.org</owner>
@@ -881,9 +872,19 @@ chromium-metrics-reviews@google.com.
     Records the time taken to query the PackageManager for the first installed
     TWA package that can handle a given URL.
 
-    Recorded on page navigations when checking if an installed web app exists
-    for the current URL to display the 'Open in app' button in the toolbar /
-    omnibar, as well as when determining app installation state in the app menu.
+    Recorded when the omnibox checks if a web app is installed for the current
+    page, to show or hide the install button. This check runs on a background
+    sequence, and its result is cached. The omnibox checks again when it reads a
+    cached result for another URL, such as after a same-document navigation.
+    Also recorded on the UI thread when the app menu checks for an installed
+    app, and when an external navigation checks for an installed TWA. Not
+    recorded when an in-scope WebAPK is already installed, for non-HTTP/HTTPS
+    URLs, or when the omnibox reads a cached result for the same URL. Emitted
+    once per omnibox check, app menu check, or external navigation check.
+
+    Replaces TrustedWebActivity.QueryFirstTwaPackageTime, which recorded the
+    omnibox check synchronously on the UI thread on each install button update,
+    without a cache.
   </summary>
 </histogram>
 

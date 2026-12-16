@@ -18,6 +18,7 @@
 #include "ash/constants/ash_switches.h"
 #include "ash/controls/contextual_tooltip.h"
 #include "ash/display/screen_orientation_controller.h"
+#include "ash/display/window_tree_host_manager.h"
 #include "ash/public/cpp/app_list/app_list_features.h"
 #include "ash/public/cpp/app_list/app_list_types.h"
 #include "ash/public/cpp/shelf_config.h"
@@ -42,8 +43,11 @@
 #include "ash/shelf/swipe_home_to_overview_controller.h"
 #include "ash/shell.h"
 #include "ash/system/locale/locale_update_controller_impl.h"
+#include "ash/system/privacy/screen_security_controller.h"
 #include "ash/system/status_area_widget.h"
+#include "ash/system/system_notification_controller.h"
 #include "ash/wallpaper/wallpaper_controller_impl.h"
+#include "ash/wm/drag_details.h"
 #include "ash/wm/float/float_controller.h"
 #include "ash/wm/fullscreen_window_finder.h"
 #include "ash/wm/lock_state_controller.h"
@@ -2515,6 +2519,16 @@ bool ShelfLayoutManager::IsShelfHiddenForFullscreen() const {
   // The shelf should be shown when any bubble in the status area is shown.
   if (shelf_widget_->status_area_widget() &&
       shelf_widget_->status_area_widget()->ShouldShowShelf()) {
+    return false;
+  }
+
+  // Keep the shelf reachable via auto-hide while screen sharing is active so
+  // sharing indicators and stop controls remain accessible in fullscreen.
+  if (auto* system_notification_controller =
+          Shell::Get()->system_notification_controller();
+      system_notification_controller &&
+      system_notification_controller->screen_security_controller()
+          ->IsScreenSharingActive()) {
     return false;
   }
 

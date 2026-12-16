@@ -20,7 +20,7 @@
             {
                 "domain": "Browser",
                 "include": ["getVersion", "getHistograms", "getHistogram", "getBrowserCommandLine", "grantPermissions", "setDownloadBehavior", "cancelDownload", "resetPermissions", "crash", "crashGpuProcess", "setPermission", "getGlobalPrivacyControl", "setGlobalPrivacyControl", "addMockCamera"],
-                "async": ["grantPermissions", "resetPermissions", "setPermission"]
+                "async": ["grantPermissions", "resetPermissions", "setPermission", "addMockCamera"]
             },
             {
                 "domain": "DOM",
@@ -137,7 +137,7 @@
                   "setCookieControls",
                   "configureDurableMessages"
                 ],
-                "include_events": ["requestWillBeSent", "responseReceived", "loadingFinished", "loadingFailed", "requestIntercepted", "signedExchangeReceived", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo", "responseReceivedEarlyHints", "trustTokenOperationDone", "policyUpdated", "reportingApiReportAdded", "reportingApiReportUpdated", "reportingApiEndpointsChangedForOrigin", "deviceBoundSessionsAdded", "deviceBoundSessionEventOccurred"],
+                "include_events": ["requestWillBeSent", "responseReceived", "dataReceived", "resourceChangedPriority", "requestServedFromCache", "loadingFinished", "loadingFailed", "requestIntercepted", "signedExchangeReceived", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo", "responseReceivedEarlyHints", "trustTokenOperationDone", "policyUpdated", "reportingApiReportAdded", "reportingApiReportUpdated", "reportingApiEndpointsChangedForOrigin", "deviceBoundSessionsAdded", "deviceBoundSessionEventOccurred"],
                 "async": [
                   "configureDurableMessages",
                   "clearBrowserCookies",
@@ -162,11 +162,11 @@
             {
                 "domain": "Page",
                 "include": ["enable", "disable", "reload", "navigate", "stopLoading", "getNavigationHistory", "navigateToHistoryEntry", "resetNavigationHistory", "captureScreenshot",
-                    "startScreencast", "stopScreencast", "startScreenRecording", "stopScreenRecording", "screencastFrameAck", "handleJavaScriptDialog", "setColorPickerEnabled",
+                    "startScreencast", "stopScreencast", "startScreenRecording", "stopScreenRecording", "screencastFrameAck", "handleJavaScriptDialog", "setInterceptFileChooserDialog", "handleFileChooser", "setColorPickerEnabled",
                     "bringToFront", "setDownloadBehavior", "getAppManifest", "crash", "close", "setWebLifecycleState", "captureSnapshot", "getInstallabilityErrors", "getManifestIcons", "setBypassCSP", "getAppId", "getSubApps", "getSiblingSubApps", "addCompilationCache", "setPrerenderingAllowed",
                     "addScriptToEvaluateOnNewDocument", "removeScriptToEvaluateOnNewDocument", "addScriptToEvaluateOnLoad", "removeScriptToEvaluateOnLoad"],
                 "include_events": ["frameDetached", "colorPicked", "interstitialShown", "interstitialHidden", "javascriptDialogOpening",
-                     "javascriptDialogClosed", "downloadWillBegin", "downloadProgress", "screencastVisibilityChanged", "screencastFrame",
+                     "javascriptDialogClosed", "fileChooserOpened", "downloadWillBegin", "downloadProgress", "screencastVisibilityChanged", "screencastFrame",
                      "backForwardCacheNotUsed", "frameStartedLoading", "frameStoppedLoading", "frameStartedNavigating"],
                 "async": ["captureScreenshot", "navigate", "getAppManifest", "reload", "captureSnapshot", "getInstallabilityErrors", "getManifestIcons", "getAppId", "getSubApps", "getSiblingSubApps", "startScreenRecording", "stopScreenRecording"]
             },
@@ -197,7 +197,7 @@
             },
             {
                 "domain": "SystemInfo",
-                "include": ["getInfo", "getProcessInfo", "getFeatureState"],
+                "include": ["getInfo", "getProcessInfo", "getFeatureState", "getSupportedScrollbarTypes"],
                 "async": ["getInfo", "getProcessInfo"]
             },
             {
@@ -210,7 +210,7 @@
             },
             {
                 "domain": "Tracing",
-                "async": ["start", "getCategories", "requestMemoryDump", "getTrackEventDescriptor"]
+                "async": ["start", "getCategories", "requestMemoryDump", "getTrackEventDescriptor", "clone", "flush"]
             },
             {
                 "domain": "VisualDebugger",

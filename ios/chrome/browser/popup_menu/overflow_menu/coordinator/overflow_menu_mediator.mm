@@ -4,7 +4,13 @@
 
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_mediator.h"
 
+#import <optional>
+
 #import "base/apple/foundation_util.h"
+#import "base/callback_list.h"
+#import "base/check_op.h"
+#import "base/containers/flat_map.h"
+#import "base/functional/bind.h"
 #import "base/ios/block_types.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
@@ -18,14 +24,12 @@
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/feature_constants.h"
 #import "components/feature_engagement/public/tracker.h"
-#import "components/image_fetcher/core/image_fetcher.h"
 #import "components/language/ios/browser/ios_language_detection_tab_helper.h"
 #import "components/language/ios/browser/ios_language_detection_tab_helper_observer_bridge.h"
 #import "components/password_manager/core/browser/manage_passwords_referrer.h"
 #import "components/prefs/ios/pref_observer_bridge.h"
 #import "components/prefs/pref_change_registrar.h"
 #import "components/prefs/pref_service.h"
-#import "components/profile_metrics/browser_profile_type.h"
 #import "components/reading_list/core/reading_list_model.h"
 #import "components/reading_list/ios/reading_list_model_bridge_observer.h"
 #import "components/search_engines/template_url_service.h"
@@ -50,8 +54,7 @@
 #import "ios/chrome/browser/default_browser/model/features.h"
 #import "ios/chrome/browser/default_browser/model/utils.h"
 #import "ios/chrome/browser/find_in_page/model/find_tab_helper.h"
-#import "ios/chrome/browser/home_customization/model/home_background_customization_service.h"
-#import "ios/chrome/browser/home_customization/model/user_uploaded_image_manager.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
@@ -64,9 +67,6 @@
 #import "ios/chrome/browser/lens_overlay/public/lens_overlay_availability_utils.h"
 #import "ios/chrome/browser/lens_overlay/public/lens_overlay_entrypoint.h"
 #import "ios/chrome/browser/ntp/shared/metrics/feed_metrics_recorder.h"
-#import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_color_palette.h"
-#import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_color_palette_util.h"
-#import "ios/chrome/browser/ntp/ui_bundled/theme_utils.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_presenter.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_presenter_observer_bridge.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_request.h"
@@ -75,7 +75,6 @@
 #import "ios/chrome/browser/policy/ui_bundled/user_policy_util.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_orderer.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/model/destination_usage_history.h"
-#import "ios/chrome/browser/popup_menu/overflow_menu/public/features.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/public/overflow_menu_constants.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/ui/overflow_menu_metrics.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/ui/ui_swift.h"
@@ -91,19 +90,20 @@
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state_observer.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
+#import "ios/chrome/browser/shared/model/url/url_util.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list_observer_bridge.h"
 #import "ios/chrome/browser/shared/public/commands/activity_service_commands.h"
 #import "ios/chrome/browser/shared/public/commands/bookmarks_commands.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/cobalt_commands.h"
+#import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
 #import "ios/chrome/browser/shared/public/commands/find_in_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/lens_overlay_commands.h"
 #import "ios/chrome/browser/shared/public/commands/level_up_commands.h"
-#import "ios/chrome/browser/shared/public/commands/new_tab_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
 #import "ios/chrome/browser/shared/public/commands/overflow_menu_customization_commands.h"
 #import "ios/chrome/browser/shared/public/commands/page_action_menu_commands.h"
@@ -139,7 +139,6 @@
 #import "ios/chrome/browser/web/model/web_navigation_browser_agent.h"
 #import "ios/chrome/browser/whats_new/coordinator/whats_new_util.h"
 #import "ios/chrome/browser/window_activities/model/window_activity_helpers.h"
-#import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/grit/ios_branded_strings.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/public/provider/chrome/browser/cobalt/cobalt_api.h"
@@ -152,10 +151,8 @@
 #import "ios/web/public/web_client.h"
 #import "ios/web/public/web_state.h"
 #import "ios/web/public/web_state_observer_bridge.h"
-#import "skia/ext/skia_utils_ios.h"
 #import "ui/base/l10n/l10n_util.h"
 #import "ui/base/l10n/l10n_util_mac.h"
-#import "ui/gfx/image/image.h"
 
 using base::RecordAction;
 using base::UmaHistogramEnumeration;
@@ -187,7 +184,6 @@ NSString* const kAddBookmarkActionSymbol = @"star";
 NSString* const kBellBadgeSymbol = @"bell.badge";
 NSString* const kBookmarksSymbol = @"star";
 NSString* const kCheckmarkSealSymbol = @"checkmark.seal";
-NSString* const kChevronForwardSymbol = @"chevron.forward";
 NSString* const kDesktopSymbol = @"desktopcomputer";
 NSString* const kDownloadSymbol = @"arrow.down.circle";
 NSString* const kEditActionSymbol = @"pencil";
@@ -212,9 +208,6 @@ NSString* const kZoomTextActionSymbol = @"plus.magnifyingglass";
 
 // Approximate number of visible page actions by default.
 const unsigned int kDefaultVisiblePageActionCount = 3u;
-
-// The size of the color palette preview image.
-constexpr CGFloat kPreviewImageSize = 24.0;
 
 // Struct used to count and store the number of active WhatsNew badges,
 // as the FET does not support showing multiple badges for the same FET feature
@@ -244,60 +237,6 @@ OverflowMenuFooter* CreateOverflowMenuManagedFooter(
                                           handler:handler];
 }
 
-// Retrieves a user-uploaded NTP background image using the
-// `user_uploaded_image_manager`.
-void GetUserUploadedNTPBackgroundPreview(
-    const HomeUserUploadedBackground* user_uploaded_background,
-    UserUploadedImageManager* user_uploaded_image_manager,
-    base::OnceCallback<void(UIImage*)> custom_background_fetcher_callback) {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  CHECK(user_uploaded_background);
-  CHECK(user_uploaded_image_manager);
-
-  base::FilePath image_path(user_uploaded_background->image_path);
-  CGSize target_size = CGSizeMake(kPreviewImageSize, kPreviewImageSize);
-
-  user_uploaded_image_manager->LoadUserUploadedImage(
-      image_path, target_size,
-      base::BindOnce(
-          [](base::OnceCallback<void(UIImage*)> callback,
-             UIImage* fetched_image, CGSize, UserUploadedImageError) {
-            std::move(callback).Run(fetched_image);
-          },
-          std::move(custom_background_fetcher_callback)));
-}
-
-// Retrieves a preset NTP background image using the `image_fetcher`.
-void GetPresetNTPBackgroundPreview(
-    const sync_pb::NtpCustomBackground* preset_image_background,
-    image_fetcher::ImageFetcher* image_fetcher,
-    base::OnceCallback<void(UIImage*)> custom_background_fetcher_callback) {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  CHECK(preset_image_background);
-  CHECK(custom_background_fetcher_callback);
-
-  const GURL image_url = GURL(preset_image_background->url());
-  GURL thumbnail_url =
-      AddOptionsToImageURL(RemoveOptionsFromImageURL(image_url.spec()).spec(),
-                           GetThumbnailImageOptions());
-  const char kImageFetcherUmaClient[] = "OverflowMenuNtpCustomization";
-
-  image_fetcher::ImageFetcherParams params(NO_TRAFFIC_ANNOTATION_YET,
-                                           kImageFetcherUmaClient);
-  params.set_transcode_format(
-      image_fetcher::ImageFetcherParams::TranscodeFormat::kJpeg);
-
-  image_fetcher->FetchImage(
-      thumbnail_url,
-      base::BindOnce(
-          [](base::OnceCallback<void(UIImage*)> callback,
-             const gfx::Image& image, const image_fetcher::RequestMetadata&) {
-            std::move(callback).Run(image.IsEmpty() ? nil : image.ToUIImage());
-          },
-          std::move(custom_background_fetcher_callback)),
-      params);
-}
-
 }  // namespace
 
 @interface OverflowMenuMediator () <AuthenticationServiceObserving,
@@ -316,6 +255,7 @@ void GetPresetNTPBackgroundPreview(
                                     WebStateListObserving> {
   std::unique_ptr<web::WebStateObserverBridge> _webStateObserver;
   std::unique_ptr<WebStateListObserverBridge> _webStateListObserver;
+  base::CallbackListSubscription _webStateControlSubscription;
 
   // Observer for the content area overlay events
   std::unique_ptr<OverlayPresenterObserver> _overlayPresenterObserver;
@@ -359,8 +299,10 @@ void GetPresetNTPBackgroundPreview(
   // Whether an action (tap) was taken on the default browser promo shortcut.
   BOOL _defaultBrowserShortcutActionTaken;
 
-  // Whether the default browser promo is shown in this menu.
-  BOOL _defaultBrowserPromoShown;
+  // Latched eligibility results per default browser promo placement
+  // (`kDestination`, `kShortcuts`) for this menu.
+  base::flat_map<DefaultBrowserPromoOverflowMenuType, BOOL>
+      _defaultBrowserPromoVisibility;
 
   // Whether an action (tap or hide) was taken on the default browser promo
   // destination.
@@ -399,7 +341,6 @@ void GetPresetNTPBackgroundPreview(
 @property(nonatomic, strong) OverflowMenuDestination* defaultBrowserDestination;
 
 @property(nonatomic, strong) OverflowMenuActionGroup* identityActionsGroup;
-@property(nonatomic, strong) OverflowMenuActionGroup* customizationActionsGroup;
 @property(nonatomic, strong) OverflowMenuActionGroup* appActionsGroup;
 @property(nonatomic, strong) OverflowMenuActionGroup* pageActionsGroup;
 @property(nonatomic, strong) OverflowMenuActionGroup* helpActionsGroup;
@@ -438,8 +379,6 @@ void GetPresetNTPBackgroundPreview(
 
 @property(nonatomic, strong) OverflowMenuAction* askBWGAction;
 
-@property(nonatomic, strong) OverflowMenuAction* customizeHomepageAction;
-
 @end
 
 @implementation OverflowMenuMediator
@@ -458,6 +397,8 @@ void GetPresetNTPBackgroundPreview(
 }
 
 - (void)disconnect {
+  self.menuHasBeenDismissed = YES;
+
   if (!_defaultBrowserShortcutActionTaken &&
       [self.helpActionsGroup.actions
           containsObject:self.defaultBrowserAction] &&
@@ -506,10 +447,12 @@ void GetPresetNTPBackgroundPreview(
       }
     }
 
-    if (_defaultBrowserPromoShown) {
-      DismissDefaultBrowserPromoOverflowMenu(self.engagementTracker);
-      _defaultBrowserPromoShown = NO;
+    for (const auto& [type, shown] : _defaultBrowserPromoVisibility) {
+      if (shown) {
+        DismissDefaultBrowserPromoOverflowMenu(type, self.engagementTracker);
+      }
     }
+    _defaultBrowserPromoVisibility.clear();
 
     self.engagementTracker = nullptr;
   }
@@ -541,61 +484,13 @@ void GetPresetNTPBackgroundPreview(
   self.readingListBrowserAgent = nullptr;
   self.tabBasedIPHBrowserAgent = nullptr;
   self.templateURLService = nullptr;
+  self.identityAvatarProvider = nullptr;
 }
 
 #pragma mark - Property getters/setters
 
-- (void)setBaseViewController:(UIViewController*)baseViewController {
-  if (_baseViewController == baseViewController) {
-    return;
-  }
-  _baseViewController = baseViewController;
-
-  if (IsOverflowMenuHomeCustomizationEntrypointEnabled() && !self.incognito) {
-    // Ensures the colors in the background preview are updated when
-    // transitioning to light/dark mode.
-    [_baseViewController
-        registerForTraitChanges:@[ UITraitUserInterfaceStyle.class ]
-                     withTarget:self
-                         action:
-                             @selector(
-                                 configureThemePreviewForCustomizeHomepageAction)];
-  }
-}
-
-- (OverflowMenuAction*)customizeHomepageAction {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  if (self.incognito || ![self isCurrentWebPageNTP]) {
-    // Only the non-incognito NTP supports the home customization action.
-    return nil;
-  }
-
-  __weak __typeof(self) weakSelf = self;
-  if (!_customizeHomepageAction) {
-    _customizeHomepageAction =
-        [self createOverflowMenuActionWithNameID:
-                  IDS_IOS_TOOLS_MENU_CUSTOMIZE_HOME_PAGE
-                                      actionType:overflow_menu::ActionType::
-                                                     CustomizeHomePage
-                                      symbolName:kChevronForwardSymbol
-                                    systemSymbol:YES
-                                monochromeSymbol:YES
-                                 accessibilityID:kToolsMenuCustomizeHomePageId
-                                    hideItemText:nil
-                                         handler:^{
-                                           [weakSelf openHomeCustomization];
-                                         }];
-    _customizeHomepageAction.symbolTintColor =
-        [UIColor colorNamed:kTextQuaternaryColor];
-    _customizeHomepageAction.fallbackPreviewImage =
-        SymbolWithConfiguration(SymbolPencil, nil);
-  }
-  [self configureThemePreviewForCustomizeHomepageAction];
-  return _customizeHomepageAction;
-}
-
 - (OverflowMenuAction*)editActionsAction {
-  if (IsOverflowMenuNTPRefactorEnabled() && [self isCurrentWebPageNTP]) {
+  if (IsChromeNextIaEnabled() && [self isCurrentWebPageNTP]) {
     // NTP does not support the edit actions button.
     return nil;
   }
@@ -657,8 +552,10 @@ void GetPresetNTPBackgroundPreview(
   if (_webState) {
     _webState->RemoveObserver(_webStateObserver.get());
   }
+  _iOSLanguageDetectionTabHelperObserverBridge.reset();
 
   _webState = webState;
+  [self updateWebStateControlObservation];
 
   if (_webState) {
     [self updateModel];
@@ -675,8 +572,6 @@ void GetPresetNTPBackgroundPreview(
 - (void)setWebStateList:(WebStateList*)webStateList {
   if (_webStateList) {
     _webStateList->RemoveObserver(_webStateListObserver.get());
-
-    _iOSLanguageDetectionTabHelperObserverBridge.reset();
   }
 
   _webStateList = webStateList;
@@ -1101,15 +996,6 @@ void GetPresetNTPBackgroundPreview(
                                                     footer:nil];
   }
 
-  if (IsOverflowMenuHomeCustomizationEntrypointEnabled()) {
-    self.customizationActionsGroup = [[OverflowMenuActionGroup alloc]
-        initWithGroupName:@"customization_actions"
-                  actions:self.customizeHomepageAction
-                              ? @[ self.customizeHomepageAction ]
-                              : @[]
-                   footer:nil];
-  }
-
   self.model.actionGroups = @[
     self.appActionsGroup, self.pageActionsGroup, self.editActionsGroup,
     self.helpActionsGroup
@@ -1144,10 +1030,9 @@ void GetPresetNTPBackgroundPreview(
 
   // Show "New" label icon if Reader mode is eligible for triggering and
   // currently available for the page.
-  if (self.engagementTracker &&
+  if (self.isReaderModeEnabled && self.engagementTracker &&
       self.engagementTracker->ShouldTriggerHelpUI(
-          feature_engagement::kIPHBadgedReaderModeFeature) &&
-      self.isReaderModeEnabled) {
+          feature_engagement::kIPHBadgedReaderModeFeature)) {
     action.displayNewLabelIcon = YES;
 
     self.engagementTracker->Dismissed(
@@ -1639,7 +1524,7 @@ void GetPresetNTPBackgroundPreview(
   NSString* name = l10n_util::GetNSString(nameID);
 
   auto handlerWithMetrics = ^{
-    if (weakSelf.menuHasBeenDismissed) {
+    if (!weakSelf || weakSelf.menuHasBeenDismissed) {
       return;
     }
     overflow_menu::RecordUmaActionForDestination(
@@ -1663,7 +1548,7 @@ void GetPresetNTPBackgroundPreview(
                                             handler:handlerWithMetrics];
 
   result.destination = static_cast<NSInteger>(destination);
-  if (!IsOverflowMenuNTPRefactorEnabled() || ![self isCurrentWebPageNTP]) {
+  if (!IsChromeNextIaEnabled() || ![self isCurrentWebPageNTP]) {
     NSMutableArray<OverflowMenuLongPressItem*>* longPressItems =
         [[NSMutableArray alloc] init];
 
@@ -1721,7 +1606,7 @@ void GetPresetNTPBackgroundPreview(
                                        handler:newHandler];
   action.actionType = static_cast<NSInteger>(actionType);
 
-  if (!IsOverflowMenuNTPRefactorEnabled() || ![self isCurrentWebPageNTP]) {
+  if (!IsChromeNextIaEnabled() || ![self isCurrentWebPageNTP]) {
     ActionRanking reorderableActions = [self basePageActions];
     // If this action is not reorderable, then don't add any longpress items.
     bool actionIsReorderable =
@@ -1765,7 +1650,7 @@ void GetPresetNTPBackgroundPreview(
                                               handler:(Handler)handler {
   __weak __typeof(self) weakSelf = self;
   return ^{
-    if (weakSelf.menuHasBeenDismissed) {
+    if (!weakSelf || weakSelf.menuHasBeenDismissed) {
       return;
     }
     // Ensures that the floaty doesn't show when another view controller is
@@ -1809,6 +1694,27 @@ void GetPresetNTPBackgroundPreview(
 
 #pragma mark - Private
 
+// Returns whether the default browser promo placement `type` should be shown
+// in this menu. Once `engagementTracker` is available, each placement's result
+// from `ShouldShowDefaultBrowserPromoOverflowMenu()` is latched for the menu's
+// lifetime so the menu stays stable across model updates, ineligible placements
+// do not re-query the FET, and active cross-window refcounts are incremented
+// only once per menu.
+- (BOOL)shouldShowDefaultBrowserPromoOfType:
+    (DefaultBrowserPromoOverflowMenuType)type {
+  if (!self.engagementTracker) {
+    return NO;
+  }
+  if (auto it = _defaultBrowserPromoVisibility.find(type);
+      it != _defaultBrowserPromoVisibility.end()) {
+    return it->second;
+  }
+  BOOL shouldShow =
+      ShouldShowDefaultBrowserPromoOverflowMenu(type, self.engagementTracker);
+  _defaultBrowserPromoVisibility[type] = shouldShow;
+  return shouldShow;
+}
+
 // Creates an OverflowMenuDestination for the Spotlight debugger.
 - (OverflowMenuDestination*)destinationForSpotlightDebugger:(Handler)handler {
   OverflowMenuDestination* result =
@@ -1843,11 +1749,8 @@ void GetPresetNTPBackgroundPreview(
     destinations.push_back(overflow_menu::Destination::LevelUp);
   }
 
-  if (_defaultBrowserPromoShown ||
-      ShouldShowDefaultBrowserPromoOverflowMenu(
-          DefaultBrowserPromoOverflowMenuType::kDestination,
-          self.engagementTracker)) {
-    _defaultBrowserPromoShown = YES;
+  if ([self shouldShowDefaultBrowserPromoOfType:
+                DefaultBrowserPromoOverflowMenuType::kDestination]) {
     destinations.push_back(overflow_menu::Destination::DefaultBrowser);
   }
 
@@ -1916,8 +1819,9 @@ void GetPresetNTPBackgroundPreview(
     case overflow_menu::ActionType::Identity:
       return self.identityAction;
     case overflow_menu::ActionType::CustomizeHomePage:
-      CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-      return self.customizeHomepageAction;
+      // The overflow menu doesn't offer Home customization. The action type is
+      // kept because it is persisted and recorded in metrics.
+      return nil;
   }
 }
 
@@ -1973,6 +1877,7 @@ void GetPresetNTPBackgroundPreview(
   web::BrowserState* browserState =
       self.webState ? self.webState->GetBrowserState() : nullptr;
   ProfileIOS* profile = ProfileIOS::FromBrowserState(browserState);
+  __weak __typeof(self) weakSelf = self;
   if (hasMachineLevelPolicies || canFetchUserPolicies) {
     // Set the Enterprise footer if there are machine level or user level
     // (aka ProfileIOS level) policies.
@@ -1980,13 +1885,13 @@ void GetPresetNTPBackgroundPreview(
         IDS_IOS_TOOLS_MENU_ENTERPRISE_MANAGED,
         IDS_IOS_TOOLS_MENU_ENTERPRISE_LEARN_MORE, kTextMenuEnterpriseInfo,
         @"overflow_menu_footer_managed", ^{
-          [self enterpriseLearnMore];
+          [weakSelf enterpriseLearnMore];
         });
   } else if (profile && supervised_user::IsSubjectToParentalControls(profile)) {
     self.helpActionsGroup.footer = CreateOverflowMenuManagedFooter(
         IDS_IOS_TOOLS_MENU_PARENT_MANAGED, IDS_IOS_TOOLS_MENU_PARENT_LEARN_MORE,
         kTextMenuFamilyLinkInfo, @"overflow_menu_footer_family_link", ^{
-          [self parentLearnMore];
+          [weakSelf parentLearnMore];
         });
   } else {
     self.helpActionsGroup.footer = nil;
@@ -2004,6 +1909,14 @@ void GetPresetNTPBackgroundPreview(
   self.translateAction.enabled = [self isTranslateEnabled];
   self.findInPageAction.enabled = [self isFindInPageEnabled];
   self.textZoomAction.enabled = [self isTextZoomEnabled];
+  // Default to enabled when `navigationAgent` is unset (e.g., in tests that
+  // do not configure a `WebNavigationBrowserAgent`).
+  WebNavigationBrowserAgent* navigationAgent = self.navigationAgent;
+  web::WebState* webState = self.webState;
+  self.reloadAction.enabled =
+      !navigationAgent || navigationAgent->CanReload(webState);
+  self.stopLoadAction.enabled =
+      !navigationAgent || navigationAgent->CanStopLoading(webState);
   self.requestDesktopAction.enabled =
       [self userAgentType] == web::UserAgentType::MOBILE;
   self.requestMobileAction.enabled =
@@ -2073,11 +1986,8 @@ void GetPresetNTPBackgroundPreview(
   [helpActions addObject:self.helpAction];
   [helpActions addObject:self.shareChromeAction];
 
-  if (_defaultBrowserPromoShown ||
-      ShouldShowDefaultBrowserPromoOverflowMenu(
-          DefaultBrowserPromoOverflowMenuType::kShortcuts,
-          self.engagementTracker)) {
-    _defaultBrowserPromoShown = YES;
+  if ([self shouldShowDefaultBrowserPromoOfType:
+                DefaultBrowserPromoOverflowMenuType::kShortcuts]) {
     [helpActions addObject:self.defaultBrowserAction];
   }
 
@@ -2101,83 +2011,12 @@ void GetPresetNTPBackgroundPreview(
     }
   }
 
-  if (IsOverflowMenuHomeCustomizationEntrypointEnabled()) {
-    [actionGroups addObject:self.customizationActionsGroup];
-  }
-
   [actionGroups addObjectsFromArray:@[
     self.appActionsGroup, self.pageActionsGroup, self.editActionsGroup,
     self.helpActionsGroup
   ]];
 
   self.model.actionGroups = actionGroups;
-}
-
-// Sets the colors or thumbnail image for a preview of the current NTP
-// background to be shown in the action to show the home customization menu.
-- (void)configureThemePreviewForCustomizeHomepageAction {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  CHECK(!self.incognito);
-  if (!self.backgroundCustomizationService) {
-    // Do not show a preview for the current background.
-    _customizeHomepageAction.previewImage = nil;
-    return;
-  }
-
-  std::optional<HomeCustomBackground> customBackground =
-      self.backgroundCustomizationService->GetCurrentCustomBackground();
-
-  if (customBackground.has_value()) {
-    // Custom background image.
-    const HomeUserUploadedBackground* userUploadedBackground =
-        std::get_if<HomeUserUploadedBackground>(&customBackground.value());
-    const sync_pb::NtpCustomBackground* presetImageBackground =
-        std::get_if<sync_pb::NtpCustomBackground>(&customBackground.value());
-
-    __weak OverflowMenuAction* customizeHomepageAction =
-        _customizeHomepageAction;
-
-    if (userUploadedBackground && self.userUploadedImageManager) {
-      // User-uploaded background active.
-      GetUserUploadedNTPBackgroundPreview(
-          userUploadedBackground, self.userUploadedImageManager,
-          base::BindOnce(^(UIImage* image) {
-            customizeHomepageAction.previewImage = image;
-          }));
-    } else if (presetImageBackground && self.imageFetcher) {
-      // Preset background active.
-      GetPresetNTPBackgroundPreview(presetImageBackground, self.imageFetcher,
-                                    base::BindOnce(^(UIImage* image) {
-                                      customizeHomepageAction.previewImage =
-                                          image;
-                                    }));
-    } else {
-      _customizeHomepageAction.previewImage = nil;
-    }
-    return;
-  }
-
-  // Preview image for a color palette.
-  std::optional<sync_pb::UserColorTheme> colorTheme =
-      self.backgroundCustomizationService->GetCurrentColorTheme();
-  UITraitCollection* traitCollection = self.baseViewController.traitCollection;
-
-  /// TODO(crbug.com/534705391): Investigate getting color palette previews from
-  /// home customization instead of drawing them in this mediator.
-  if (colorTheme.has_value()) {
-    // Custom color theme.
-    UIColor* seedColor = skia::UIColorFromSkColor(colorTheme->color());
-    ui::ColorProviderKey::SchemeVariant schemeVariant =
-        ProtoEnumToSchemeVariant(colorTheme->browser_color_variant());
-    NewTabPageColorPalette* customColorPalette =
-        CreateColorPaletteFromSeedColor(seedColor, schemeVariant);
-    _customizeHomepageAction.previewImage = CreatePreviewImageForColorPalette(
-        customColorPalette, kPreviewImageSize, traitCollection);
-  } else {
-    // Default (un-themed).
-    _customizeHomepageAction.previewImage = CreatePreviewImageForColorPalette(
-        DefaultNTPColorPalette(), kPreviewImageSize, traitCollection);
-  }
 }
 
 #pragma mark - AuthenticationServiceObserving
@@ -2325,7 +2164,7 @@ void GetPresetNTPBackgroundPreview(
     return NO;
   }
 
-  if (IsOverflowMenuNTPRefactorEnabled() && [self isCurrentWebPageNTP]) {
+  if (IsChromeNextIaEnabled() && [self isCurrentWebPageNTP]) {
     return NO;
   }
 
@@ -2372,18 +2211,20 @@ void GetPresetNTPBackgroundPreview(
          URL.spec() == kChromeUINewTabURL;
 }
 
-// Whether the current web page has available site info.
+// Whether the current web page has available site info. Page Info describes
+// the committed page, so it is not offered before the first commit.
 - (BOOL)currentWebPageSupportsSiteInfo {
   if (!self.webState) {
     return NO;
   }
   web::NavigationItem* navItem =
-      self.webState->GetNavigationManager()->GetVisibleItem();
+      self.webState->GetNavigationManager()->GetLastCommittedItem();
   if (!navItem) {
     return NO;
   }
-  // Do not show site info for NTP.
-  if ([self isCurrentWebPageNTP]) {
+  // Do not show site info for NTP. Check the committed item, as the visible
+  // item may be a pending navigation away from the NTP.
+  if (IsUrlNtp(navItem->GetURL())) {
     return NO;
   }
 
@@ -2455,7 +2296,7 @@ void GetPresetNTPBackgroundPreview(
     return NO;
   }
 
-  if (IsOverflowMenuNTPRefactorEnabled() && [self isCurrentWebPageNTP]) {
+  if (IsChromeNextIaEnabled() && [self isCurrentWebPageNTP]) {
     return NO;
   }
 
@@ -2464,6 +2305,16 @@ void GetPresetNTPBackgroundPreview(
   return gemini::IsGeminiAvailable(gemini::EntryPoint::OverflowMenu, profile,
                                    _webState)
       .enabled;
+}
+
+// Subscribes to actor control state changes on `self.webState` so the reload
+// and stop menu actions stay in sync while the menu is open.
+- (void)updateWebStateControlObservation {
+  __weak __typeof(self) weakSelf = self;
+  _webStateControlSubscription =
+      ActorTabHelper::ObserveControlState(self.webState, base::BindRepeating(^{
+                                            [weakSelf updateModel];
+                                          }));
 }
 
 #pragma mark - CRWWebStateObserver
@@ -2502,6 +2353,12 @@ void GetPresetNTPBackgroundPreview(
 
 - (void)webStateDidChangeVisibleSecurityState:(web::WebState*)webState {
   DCHECK_EQ(_webState, webState);
+  [self updateModel];
+}
+
+- (void)webStateRealized:(web::WebState*)webState {
+  CHECK_EQ(self.webState, webState);
+  [self updateWebStateControlObservation];
   [self updateModel];
 }
 
@@ -2710,11 +2567,8 @@ void GetPresetNTPBackgroundPreview(
     case overflow_menu::Destination::LevelUp:
       return self.levelUpDestination;
     case overflow_menu::Destination::DefaultBrowser:
-      if (_defaultBrowserPromoShown ||
-          ShouldShowDefaultBrowserPromoOverflowMenu(
-              DefaultBrowserPromoOverflowMenuType::kDestination,
-              self.engagementTracker)) {
-        _defaultBrowserPromoShown = YES;
+      if ([self shouldShowDefaultBrowserPromoOfType:
+                    DefaultBrowserPromoOverflowMenuType::kDestination]) {
         return self.defaultBrowserDestination;
       }
       return nil;
@@ -2800,7 +2654,7 @@ void GetPresetNTPBackgroundPreview(
 - (OverflowMenuAction*)actionForActionType:
     (overflow_menu::ActionType)actionType {
   OverflowMenuAction* action = [self baseActionForActionType:actionType];
-  if (IsOverflowMenuNTPRefactorEnabled()) {
+  if (IsChromeNextIaEnabled()) {
     if (action && !action.enabled && [self isCurrentWebPageNTP]) {
       // NTP does not support disabled actions.
       return nil;
@@ -2861,7 +2715,9 @@ void GetPresetNTPBackgroundPreview(
 // Dismisses the menu and reloads the current page.
 - (void)reload {
   RecordAction(UserMetricsAction("MobileMenuReload"));
-  self.tabBasedIPHBrowserAgent->NotifyMultiGestureRefreshEvent();
+  if (self.tabBasedIPHBrowserAgent) {
+    self.tabBasedIPHBrowserAgent->NotifyMultiGestureRefreshEvent();
+  }
   // Dismissing the menu disconnects the mediator, so save anything cleaned up
   // there.
   WebNavigationBrowserAgent* navigationAgent = self.navigationAgent;
@@ -3058,6 +2914,9 @@ void GetPresetNTPBackgroundPreview(
 
 // Begins the action edit flow.
 - (void)beginCustomization {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   // Clear the new badge if it's active.
   self.editActionsAction.displayNewLabelIcon = NO;
   self.editActionsAction.highlighted = NO;
@@ -3065,11 +2924,17 @@ void GetPresetNTPBackgroundPreview(
 }
 
 - (void)beginCustomizationFromActionType:(overflow_menu::ActionType)actionType {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   [self.overflowMenuCustomizationHandler
       showMenuCustomizationFromActionType:actionType];
 }
 
 - (void)hideDestination:(overflow_menu::Destination)destination {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   if (destination == overflow_menu::Destination::DefaultBrowser) {
     _defaultBrowserDestinationActionTaken = YES;
     base::UmaHistogramEnumeration(
@@ -3093,6 +2958,9 @@ void GetPresetNTPBackgroundPreview(
 }
 
 - (void)hideActionType:(overflow_menu::ActionType)actionType {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   ActionCustomizationModel* actionCustomizationModel =
       self.menuOrderer.actionCustomizationModel;
   for (OverflowMenuAction* action in actionCustomizationModel.shownActions) {
@@ -3252,7 +3120,7 @@ void GetPresetNTPBackgroundPreview(
 // Dismisses the menu and opens downloads.
 - (void)openDownloads {
   [self dismissMenu];
-  [self.browserCoordinatorHandler showDownloadsFolder];
+  [self.downloadListHandler showDownloadList];
 }
 
 // Dismisses the menu and opens recent tabs.
@@ -3281,10 +3149,6 @@ void GetPresetNTPBackgroundPreview(
   }
 
   [self dismissMenu];
-  profile_metrics::BrowserProfileType type =
-      self.incognito ? profile_metrics::BrowserProfileType::kIncognito
-                     : profile_metrics::BrowserProfileType::kRegular;
-  UmaHistogramEnumeration("Settings.OpenSettingsFromMenu.PerProfileType", type);
   [self.sceneHandler
        showSettingsFromViewController:self.baseViewController
              hasDefaultBrowserBlueDot:(self.settingsDestination.badge ==
@@ -3313,14 +3177,10 @@ void GetPresetNTPBackgroundPreview(
   }];
 }
 
-// Presents the home customization menu.
-- (void)openHomeCustomization {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  [self dismissMenu];
-  [self.NTPCommandHandler customizationMenuWasTapped];
-}
-
 - (void)enterpriseLearnMore {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   [self dismissMenu];
   OpenNewTabCommand* command =
       [OpenNewTabCommand commandWithURLFromChrome:GURL(kChromeUIManagementURL)];
@@ -3329,6 +3189,9 @@ void GetPresetNTPBackgroundPreview(
 }
 
 - (void)parentLearnMore {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   [self dismissMenu];
   GURL familyLinkURL = GURL(supervised_user::kManagedByParentUiMoreInfoUrl);
   OpenNewTabCommand* command =
@@ -3338,6 +3201,9 @@ void GetPresetNTPBackgroundPreview(
 }
 
 - (void)openSpotlightDebugger {
+  if (self.menuHasBeenDismissed) {
+    return;
+  }
   DCHECK(IsSpotlightDebuggingEnabled());
   [self dismissMenu];
   [self.browserCoordinatorHandler showSpotlightDebugger];

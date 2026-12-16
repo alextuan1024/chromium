@@ -25,6 +25,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/ttc/debug/ttc_debug.mojom-shared.h"
 #include "chrome/browser/ttc/debug/ttc_session_audio_recorder.h"
 #include "components/ttc/app/public/debug_sink.h"
 
@@ -54,9 +55,12 @@ class SessionJournal;
 // Input is ignored once the session has ended. Observers (the debug page)
 // receive batched updates at most every kFlushInterval.
 //
-// Memory is bounded: text is truncated (kMaxTextLength, kMaxTranscriptLength),
-// and tool calls, issues and turns beyond their caps are dropped and counted in
-// Snapshot::dropped_items.
+// Memory is bounded. Text is truncated (kMaxTextLength, kMaxTranscriptLength),
+// and the text of all tool calls, of all issues and of all transcripts has a
+// byte budget each (kMaxToolCallTextBytes, kMaxIssueTextBytes,
+// kMaxTranscriptBytes): once it is spent, items are kept without that text.
+// Tool calls, issues and turns beyond their caps are dropped. Both are counted
+// in Snapshot::dropped_items.
 class TtcDebugSession final : public DebugSink {
  public:
   enum class Stage {
@@ -83,6 +87,8 @@ class TtcDebugSession final : public DebugSink {
     Snapshot& operator=(const Snapshot&);
     ~Snapshot();
 
+    // Milliseconds since the session started. Once it has ended, the time it
+    // ended.
     double now_ms = 0;
     bool ended = false;
     bool transport_connected = false;
@@ -102,8 +108,13 @@ class TtcDebugSession final : public DebugSink {
     bool audio_cap_reached = false;
     int open_errors = 0;
     int open_warnings = 0;
-    // Tool calls, issues and turns dropped because their cap was reached.
+    // Tool calls, issues and turns dropped because their cap was reached, or
+    // kept without all their text because its budget was spent.
     int64_t dropped_items = 0;
+    // Whether events were left out because their cap was reached: frequent
+    // ones (IsFrequentEvent()) and the others separately.
+    bool frequent_events_truncated = false;
+    bool events_truncated = false;
     std::array<StageStatus, kStageCount> stages;
   };
 
@@ -124,6 +135,7 @@ class TtcDebugSession final : public DebugSink {
     kTransport,
     kCaptureMuted,
     kError,
+    kSessionWarning,
     kSessionStarted,
     kAudioCapReached,
     kItemsTruncated,
@@ -158,11 +170,16 @@ class TtcDebugSession final : public DebugSink {
     std::optional<double> audio_out_end_ms;
     std::string input_transcript;
     std::string output_transcript;
+    // Whether transcript text was left out at some point because
+    // kMaxTranscriptBytes was reached. The turn then keeps what it has, and
+    // its transcripts stop growing.
+    bool text_dropped = false;
   };
 
   // State of a tab a tool acted on.
   struct TabSnapshot {
-    int tab_id = -1;
+    // Not set if the contents are not in a tab.
+    std::optional<int> tab_id;
     std::string url;
     std::string title;
     bool visible = false;
@@ -170,16 +187,8 @@ class TtcDebugSession final : public DebugSink {
     bool active_in_window = false;
   };
 
-  enum class ToolStatus {
-    kPending,
-    kRunning,
-    kOk,
-    kError,
-    kRejected,
-    // The session ended before the tool call finished.
-    kInterrupted,
-  };
-  enum class ToolEffect { kNotChecked, kChecking, kVerified, kNoEffect };
+  using ToolStatus = ttc_debug::mojom::ToolStatus;
+  using ToolEffect = ttc_debug::mojom::ToolEffect;
 
   // One tool call, traced from the server's request to the model's follow-up.
   struct ToolCall {
@@ -193,10 +202,11 @@ class TtcDebugSession final : public DebugSink {
     std::string name;
     std::string arguments_json;
     int turn_index = 0;
-    double received_ms = 0;
-    std::optional<double> dispatched_ms;
-    std::optional<double> finished_ms;
-    std::optional<double> response_sent_ms;
+    // When each step happened: the time since the session started.
+    base::TimeDelta received_time;
+    std::optional<base::TimeDelta> dispatched_time;
+    std::optional<base::TimeDelta> finished_time;
+    std::optional<base::TimeDelta> response_sent_time;
     ToolStatus status = ToolStatus::kPending;
     ToolEffect effect = ToolEffect::kNotChecked;
     std::string effect_detail;
@@ -208,6 +218,9 @@ class TtcDebugSession final : public DebugSink {
     bool response_dropped = false;
     std::vector<std::string> actor_steps;
     bool model_followed_up = false;
+    // Whether some of this call's text was left out at some point because
+    // kMaxToolCallTextBytes was reached.
+    bool text_dropped = false;
   };
 
   enum class IssueSeverity { kInfo, kWarning, kError };
@@ -244,6 +257,9 @@ class TtcDebugSession final : public DebugSink {
     // Condition-based issues resolve once the condition clears.
     bool resolved = false;
     std::optional<double> resolved_ms;
+    // Whether the detail and evidence were left out at some point because
+    // kMaxIssueTextBytes was reached.
+    bool text_dropped = false;
   };
 
   // What changed since the previous update.
@@ -274,16 +290,21 @@ class TtcDebugSession final : public DebugSink {
   static constexpr float kSpeechOffLevel = 0.01f;
   static constexpr float kDigitalSilenceLevel = 1e-4f;
   // Duration of one mic level / audio input chunk.
-  static constexpr base::TimeDelta kChunkDuration = base::Milliseconds(100);
-  static constexpr int kSpeechOnChunks = 3;   // 300 ms at 100 ms chunks.
-  static constexpr int kSpeechOffChunks = 8;  // 800 ms.
+  static constexpr base::TimeDelta kChunkDuration = base::Milliseconds(40);
+  static constexpr base::TimeDelta kSpeechOnDuration = base::Milliseconds(320);
+  static constexpr base::TimeDelta kSpeechOffDuration = base::Milliseconds(800);
+  static constexpr int kSpeechOnChunks =
+      static_cast<int>(kSpeechOnDuration.IntDiv(kChunkDuration));
+  static constexpr int kSpeechOffChunks =
+      static_cast<int>(kSpeechOffDuration.IntDiv(kChunkDuration));
   static constexpr base::TimeDelta kNoResponseTimeout = base::Seconds(6);
   static constexpr base::TimeDelta kFlushInterval = base::Milliseconds(100);
 
   // Memory bounds. The frequent events (IsFrequentEvent()), several a second
   // while audio flows, have a cap of their own, so that they can't crowd out
   // the others in a long session.
-  static constexpr size_t kMaxFrequentEvents = 200000;
+  // ~2.8 hours at 40 ms audio chunks (~50 frequent events/s).
+  static constexpr size_t kMaxFrequentEvents = 500000;
   static constexpr size_t kMaxOtherEvents = 50000;
   // Total bytes of event labels; further events are dropped like past their
   // cap.
@@ -293,9 +314,20 @@ class TtcDebugSession final : public DebugSink {
   static constexpr size_t kMaxTurns = 1000;
   // Labels, tool arguments and responses, issue details and evidence.
   static constexpr size_t kMaxTextLength = 4096;
+  // Tool call ids, tool names, result codes and issue titles.
+  static constexpr size_t kMaxNameLength = 256;
   // Each transcript of a turn.
   static constexpr size_t kMaxTranscriptLength = 16 * 1024;
   static constexpr size_t kMaxIssueKeyLength = 256;
+  // Each actor step of a tool call.
+  static constexpr size_t kMaxActorStepLength = 512;
+  // Total bytes of text kept by all tool calls (arguments, responses, result
+  // messages, effect details, tab URLs and titles, actor steps), by all issues
+  // (details and evidence) and by all turns (transcripts). Once a budget is
+  // spent, further text of that kind is left out.
+  static constexpr size_t kMaxToolCallTextBytes = 8 * 1024 * 1024;
+  static constexpr size_t kMaxIssueTextBytes = 4 * 1024 * 1024;
+  static constexpr size_t kMaxTranscriptBytes = 8 * 1024 * 1024;
 
   // Stage health: how recent a signal must be to count.
   static constexpr base::TimeDelta kActivityWindow = base::Seconds(1);
@@ -306,7 +338,9 @@ class TtcDebugSession final : public DebugSink {
   // Detector thresholds.
   static constexpr base::TimeDelta kToolTimeout = base::Seconds(15);
   static constexpr base::TimeDelta kModelFollowUpTimeout = base::Seconds(10);
-  static constexpr int kMicSilenceIssueChunks = 30;  // 3 s.
+  static constexpr base::TimeDelta kMicSilenceIssueDuration = base::Seconds(3);
+  static constexpr int kMicSilenceIssueChunks =
+      static_cast<int>(kMicSilenceIssueDuration.IntDiv(kChunkDuration));
   static constexpr base::TimeDelta kPlaybackStallTimeout = base::Seconds(2);
   static constexpr base::TimeDelta kDetectorInterval = base::Milliseconds(250);
   static constexpr size_t kMaxActorStepsPerTool = 60;
@@ -362,15 +396,20 @@ class TtcDebugSession final : public DebugSink {
   void OnCaptureFormat(const CaptureFormat& format) override;
   void OnCaptureMuted(bool muted) override;
   void OnMicLevel(float rms) override;
+  void OnOutputVolume(bool muted, std::optional<float> level) override;
   void OnClientFrame(const ClientFrame& frame) override;
   void OnFrameDropped() override;
   void OnTransportStateChanged(bool connected) override;
   void OnServerFrame(const ServerFrame& frame) override;
   void OnRenderError() override;
 
-  // The session reported an error, fatal or not. `error` is the name of its
+  // The session reported an error. `error` is the name of its
   // ErrorCode, e.g. "SetupTimeout".
   void OnError(std::string_view error);
+
+  // The session warned the user. `warning` is the name of its WarningCode,
+  // e.g. "SpeakerMuted".
+  void OnWarning(std::string_view warning);
 
   // The response to a tool call. A call that never ran (e.g. it was rejected
   // as busy, cancelled after an earlier call failed, or had malformed
@@ -418,6 +457,24 @@ class TtcDebugSession final : public DebugSink {
       page_content_annotations::FetchPageContextError error);
 
  private:
+  // A byte budget for the text kept by one kind of item.
+  class TextBudget {
+   public:
+    explicit TextBudget(size_t capacity) : capacity_(capacity) {}
+
+    // Takes `bytes` from the budget. Returns false, taking nothing, if fewer
+    // are left.
+    bool Take(size_t bytes);
+    // Gives back `bytes` that Take() took earlier. Giving back more than was
+    // taken is a bug: the budget would grow past its capacity.
+    void Release(size_t bytes);
+
+   private:
+    const size_t capacity_;
+    // Bytes taken and not given back. Never more than `capacity_`.
+    size_t used_ = 0;
+  };
+
   // Returns `text` cut to at most `max_length` bytes, ending in an ellipsis
   // (U+2026) if it was cut.
   static std::string Truncate(std::string_view text,
@@ -425,8 +482,6 @@ class TtcDebugSession final : public DebugSink {
   // Like Truncate(), in place.
   static void TruncateInPlace(std::string& text,
                               size_t max_length = kMaxTextLength);
-  // `tab` with its URL and title truncated.
-  static TabSnapshot TruncateTab(const TabSnapshot& tab);
 
   // Time since the session started.
   base::TimeDelta Elapsed() const;
@@ -455,8 +510,15 @@ class TtcDebugSession final : public DebugSink {
   // The last turn, if it is still open.
   Turn* OpenTurn();
   void CloseOpenTurn(TurnStatus status);
+  // Appends `text` to `transcript`, a transcript of `turn`, up to
+  // kMaxTranscriptLength. Once the transcript budget is spent, the turn keeps
+  // what it has and is counted in dropped_items.
+  void AppendTranscript(Turn& turn,
+                        std::string& transcript,
+                        std::string_view text);
   void MarkTurnChanged(const Turn& turn);
-  // Counts an item dropped because of a cap, and reports the first one.
+  // Counts an item dropped because of a cap, or kept without its text because
+  // of a budget, and reports the first such item.
   void DropItem(std::string_view what);
   void OnServerActivity();
   void ArmWatchdog();
@@ -477,6 +539,10 @@ class TtcDebugSession final : public DebugSink {
   };
   // Raises the issue `key`, or bumps its count if it is already open.
   void RaiseIssue(std::string key, IssueSpec spec);
+  // Replaces the detail and evidence of `issue`. If the issue text budget
+  // doesn't cover them, both are left empty and the issue is counted in
+  // dropped_items.
+  void SetIssueText(Issue& issue, std::string detail, Evidence evidence);
   // Raises "<kind>:<tool call id>" with the tool call's evidence attached.
   void RaiseToolIssue(std::string_view kind,
                       const ToolCall& tool_call,
@@ -495,6 +561,18 @@ class TtcDebugSession final : public DebugSink {
   // Null if the call is new and kMaxToolCalls is reached.
   ToolCall* FindOrCreateToolCall(std::string_view call_id,
                                  std::string_view name);
+  // Replaces `field`, a text field of `tool_call`, with `text` cut to
+  // `max_length` bytes. If the tool call text budget doesn't cover it, the
+  // field is left empty and the call is counted in dropped_items.
+  void SetToolCallText(ToolCall& tool_call,
+                       std::string& field,
+                       std::string_view text,
+                       size_t max_length = kMaxTextLength);
+  // Replaces `field`, a tab of `tool_call`, with `tab`. The URL and title are
+  // stored like SetToolCallText() does.
+  void SetToolCallTab(ToolCall& tool_call,
+                      std::optional<TabSnapshot>& field,
+                      const TabSnapshot& tab);
   void MarkToolCallChanged(const ToolCall& tool_call);
   // Records that `call_id` finished with `status`. Null if it can't be
   // recorded.
@@ -520,6 +598,8 @@ class TtcDebugSession final : public DebugSink {
   const raw_ptr<const base::TickClock> clock_;
   const base::TimeTicks start_time_;
   bool ended_ = false;
+  // When End() was called, in milliseconds since the session started.
+  std::optional<double> ended_ms_;
 
   // Capture.
   std::optional<CaptureFormat> capture_format_;
@@ -547,6 +627,8 @@ class TtcDebugSession final : public DebugSink {
   std::optional<double> last_speech_end_ms_;
 
   // Output.
+  bool output_muted_ = false;
+  std::optional<float> output_level_;
   int64_t audio_chunks_received_ = 0;
   int64_t audio_chunks_played_ = 0;
   std::optional<double> last_audio_received_ms_;
@@ -577,7 +659,8 @@ class TtcDebugSession final : public DebugSink {
   bool events_truncated_ = false;
   std::vector<Turn> turns_;
 
-  // Items dropped because of the caps.
+  // Items dropped because of the caps, or kept without their text because of
+  // a budget (see Snapshot::dropped_items).
   int64_t dropped_items_ = 0;
   bool items_truncated_reported_ = false;
   // Whether a turn is being dropped, so that it is only counted once.
@@ -586,6 +669,10 @@ class TtcDebugSession final : public DebugSink {
   std::string last_dropped_call_id_;
   // Keys of dropped issues, so that each is only counted once.
   std::set<std::string, std::less<>> dropped_issue_keys_;
+  // Budgets for the text of tool calls, issues and transcripts.
+  TextBudget tool_call_text_{kMaxToolCallTextBytes};
+  TextBudget issue_text_{kMaxIssueTextBytes};
+  TextBudget transcript_text_{kMaxTranscriptBytes};
 
   TtcSessionAudioRecorder recorder_;
   bool cap_reported_ = false;

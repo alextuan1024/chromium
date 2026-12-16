@@ -16,6 +16,8 @@
 #include "base/test/scoped_feature_list.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkPixmap.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/cursor/platform_cursor.h"
 #include "ui/events/devices/device_data_manager.h"
@@ -35,7 +37,9 @@
 
 using ::testing::_;
 using ::testing::AllOf;
+using ::testing::DoAll;
 using ::testing::Ge;
+using ::testing::InSequence;
 using ::testing::Le;
 using ::testing::Mock;
 using ::testing::Ne;
@@ -495,6 +499,7 @@ TEST_F(WaylandPointerTest, AxisLegacyFlagDisabled) {
 
 TEST_F(WaylandPointerTest, SetBitmap) {
   SendEnter();
+  wl_resource* surface_resource = nullptr;
 
   PostToServerAndWait([](wl::TestWaylandServerThread* server) {
     auto* const pointer = server->seat()->pointer();
@@ -510,10 +515,11 @@ TEST_F(WaylandPointerTest, SetBitmap) {
     Mock::VerifyAndClearExpectations(pointer);
   });
 
-  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+  PostToServerAndWait([&surface_resource](wl::TestWaylandServerThread* server) {
     auto* const pointer = server->seat()->pointer();
 
-    EXPECT_CALL(*pointer, SetCursor(Ne(nullptr), 5, 8));
+    EXPECT_CALL(*pointer, SetCursor(Ne(nullptr), 5, 8))
+        .WillOnce(SaveArg<0>(&surface_resource));
   });
 
   SkBitmap dummy_cursor;
@@ -525,6 +531,30 @@ TEST_F(WaylandPointerTest, SetBitmap) {
     auto* const pointer = server->seat()->pointer();
 
     Mock::VerifyAndClearExpectations(pointer);
+  });
+  ASSERT_TRUE(surface_resource);
+
+  // A hotspot change must be applied atomically with the new buffer: the
+  // hotspot passed to set_cursor stays the same and the buffer offset moves it.
+  // The new hotspot is then also set directly for compositors that ignore the
+  // offset.
+  PostToServerAndWait([surface_resource](wl::TestWaylandServerThread* server) {
+    auto* const pointer = server->seat()->pointer();
+    auto* const surface = wl::MockSurface::FromResource(surface_resource);
+
+    InSequence s;
+    EXPECT_CALL(*surface, Attach(Ne(nullptr), 3, 5));
+    EXPECT_CALL(*pointer, SetCursor(surface_resource, 5, 8));
+    EXPECT_CALL(*surface, Commit());
+    EXPECT_CALL(*pointer, SetCursor(surface_resource, 2, 3));
+  });
+
+  connection_->SetCursorBitmap({dummy_cursor}, gfx::Point(2, 3), 1.0);
+
+  PostToServerAndWait([surface_resource](wl::TestWaylandServerThread* server) {
+    Mock::VerifyAndClearExpectations(server->seat()->pointer());
+    Mock::VerifyAndClearExpectations(
+        wl::MockSurface::FromResource(surface_resource));
   });
 
   SendLeave();
@@ -554,18 +584,16 @@ TEST_F(WaylandPointerTest, SetBitmapAndScaleOnPointerFocus) {
 
     // Set a cursor.
     wl_resource* surface_resource = nullptr;
+    int32_t hotspot_x = 0;
+    int32_t hotspot_y = 0;
 
-    PostToServerAndWait([&surface_resource,
-                         hotspot_dip](wl::TestWaylandServerThread* server) {
+    PostToServerAndWait([&](wl::TestWaylandServerThread* server) {
       auto* const pointer = server->seat()->pointer();
 
-      // Allow up to 1 DIP of precision loss.
-      EXPECT_CALL(
-          *pointer,
-          SetCursor(Ne(nullptr),
-                    AllOf(Ge(hotspot_dip.x() - 1), Le(hotspot_dip.x() + 1)),
-                    AllOf(Ge(hotspot_dip.y() - 1), Le(hotspot_dip.y() + 1))))
-          .WillOnce(SaveArg<0>(&surface_resource));
+      EXPECT_CALL(*pointer, SetCursor(Ne(nullptr), _, _))
+          .WillRepeatedly(DoAll(SaveArg<0>(&surface_resource),
+                                SaveArg<1>(&hotspot_x),
+                                SaveArg<2>(&hotspot_y)));
     });
 
     window_->SetCursor(cursor);
@@ -581,13 +609,25 @@ TEST_F(WaylandPointerTest, SetBitmapAndScaleOnPointerFocus) {
 
     ASSERT_TRUE(surface_resource);
 
-    PostToServerAndWait([surface_resource, scale,
-                         hotspot_dip](wl::TestWaylandServerThread* server) {
+    PostToServerAndWait([&](wl::TestWaylandServerThread* server) {
       auto* const pointer = server->seat()->pointer();
 
       auto* mock_pointer_surface =
           wl::MockSurface::FromResource(surface_resource);
-      EXPECT_EQ(mock_pointer_surface->buffer_scale(), std::ceil(scale - 0.2f));
+      const int32_t expected_scale = std::ceil(scale - 0.2f);
+      EXPECT_EQ(mock_pointer_surface->buffer_scale(), expected_scale);
+
+      ASSERT_TRUE(mock_pointer_surface->attached_buffer());
+      wl_shm_buffer* shm_buffer =
+          wl_shm_buffer_get(mock_pointer_surface->attached_buffer());
+      ASSERT_TRUE(shm_buffer);
+      EXPECT_EQ(wl_shm_buffer_get_width(shm_buffer) % expected_scale, 0);
+      EXPECT_EQ(wl_shm_buffer_get_height(shm_buffer) % expected_scale, 0);
+
+      // The last set_cursor has the new hotspot.  Allow up to 1 DIP of
+      // precision loss.
+      EXPECT_NEAR(hotspot_x, hotspot_dip.x(), 1);
+      EXPECT_NEAR(hotspot_y, hotspot_dip.y(), 1);
 
       // Update the focus.
       EXPECT_CALL(
@@ -608,6 +648,76 @@ TEST_F(WaylandPointerTest, SetBitmapAndScaleOnPointerFocus) {
     // Reset the focus for the next iteration.
     SendLeave();
   }
+}
+
+// Regression test for crbug.com/594492442: attached cursor buffers must have
+// pixel dimensions divisible by the surface's buffer scale, padded with
+// transparent pixels on the right and bottom when needed.
+TEST_F(WaylandPointerTest, SetBitmapPadsBufferSizeToBufferScale) {
+  SendEnter();
+  wl_resource* surface_resource = nullptr;
+
+  PostToServerAndWait([&surface_resource](wl::TestWaylandServerThread* server) {
+    EXPECT_CALL(*server->seat()->pointer(), SetCursor(Ne(nullptr), 2, 3))
+        .WillOnce(SaveArg<0>(&surface_resource));
+  });
+
+  SkBitmap odd_cursor;
+  odd_cursor.allocN32Pixels(35, 35);
+  odd_cursor.eraseColor(SK_ColorRED);
+  connection_->SetCursorBitmap({odd_cursor}, gfx::Point(2, 3), 2);
+
+  PostToServerAndWait([&surface_resource](wl::TestWaylandServerThread* server) {
+    Mock::VerifyAndClearExpectations(server->seat()->pointer());
+    ASSERT_TRUE(surface_resource);
+    auto* mock_pointer_surface =
+        wl::MockSurface::FromResource(surface_resource);
+    EXPECT_EQ(mock_pointer_surface->buffer_scale(), 2);
+
+    ASSERT_TRUE(mock_pointer_surface->attached_buffer());
+    wl_shm_buffer* shm_buffer =
+        wl_shm_buffer_get(mock_pointer_surface->attached_buffer());
+    ASSERT_TRUE(shm_buffer);
+    const int width = wl_shm_buffer_get_width(shm_buffer);
+    const int height = wl_shm_buffer_get_height(shm_buffer);
+    ASSERT_EQ(width, 36);
+    ASSERT_EQ(height, 36);
+
+    wl_shm_buffer_begin_access(shm_buffer);
+    SkPixmap pixmap(SkImageInfo::Make(width, height, kBGRA_8888_SkColorType,
+                                      kPremul_SkAlphaType),
+                    wl_shm_buffer_get_data(shm_buffer),
+                    wl_shm_buffer_get_stride(shm_buffer));
+    EXPECT_EQ(pixmap.getColor(0, 0), SK_ColorRED);
+    EXPECT_EQ(pixmap.getColor(34, 34), SK_ColorRED);
+    EXPECT_EQ(pixmap.getColor(35, 0), SK_ColorTRANSPARENT);
+    EXPECT_EQ(pixmap.getColor(0, 35), SK_ColorTRANSPARENT);
+    EXPECT_EQ(pixmap.getColor(35, 35), SK_ColorTRANSPARENT);
+    wl_shm_buffer_end_access(shm_buffer);
+
+    EXPECT_CALL(*server->seat()->pointer(), SetCursor(surface_resource, 2, 3));
+  });
+
+  SkBitmap non_multiple_of_three;
+  non_multiple_of_three.allocN32Pixels(17, 19);
+  non_multiple_of_three.eraseColor(SK_ColorBLUE);
+  connection_->SetCursorBitmap({non_multiple_of_three}, gfx::Point(2, 3), 3);
+
+  PostToServerAndWait([surface_resource](wl::TestWaylandServerThread* server) {
+    Mock::VerifyAndClearExpectations(server->seat()->pointer());
+    auto* mock_pointer_surface =
+        wl::MockSurface::FromResource(surface_resource);
+    EXPECT_EQ(mock_pointer_surface->buffer_scale(), 3);
+
+    ASSERT_TRUE(mock_pointer_surface->attached_buffer());
+    wl_shm_buffer* shm_buffer =
+        wl_shm_buffer_get(mock_pointer_surface->attached_buffer());
+    ASSERT_TRUE(shm_buffer);
+    EXPECT_EQ(wl_shm_buffer_get_width(shm_buffer), 18);
+    EXPECT_EQ(wl_shm_buffer_get_height(shm_buffer), 21);
+  });
+
+  SendLeave();
 }
 
 TEST_F(WaylandPointerTest, FlingVertical) {
@@ -946,6 +1056,82 @@ TEST_F(WaylandPointerTest, FlingVelocityWithSingleLeadingAxis) {
   EXPECT_GT(0.0f, scroll_event2->y_offset());
   EXPECT_LT(0.0f, scroll_event2->x_offset_ordinal());
   EXPECT_GT(0.0f, scroll_event2->y_offset_ordinal());
+}
+
+// Resting the fingers before lifting them must not start a fling, even if the
+// fingers move slightly while being lifted.
+TEST_F(WaylandPointerTest, NoFlingAfterPauseBeforeLift) {
+  SendEnter(50, 75);
+  SendRightButtonPress();
+
+  std::vector<std::unique_ptr<Event>> events;
+  EXPECT_CALL(delegate_, DispatchEvent(_)).WillRepeatedly([&](Event* event) {
+    events.push_back(event->Clone());
+  });
+
+  auto send_axis = [this](int offset) {
+    PostToServerAndWait([offset](wl::TestWaylandServerThread* server) {
+      SendAxisEvents(server->seat()->pointer()->resource(),
+                     server->GetNextTime(), WL_POINTER_AXIS_SOURCE_FINGER,
+                     WL_POINTER_AXIS_VERTICAL_SCROLL, offset);
+    });
+  };
+
+  // Fast scroll.
+  for (int n = 0; n < 2; ++n) {
+    task_environment_.FastForwardBy(base::Milliseconds(1));
+    send_axis(10);
+  }
+  // Rest the fingers, then move slightly while lifting them.
+  task_environment_.FastForwardBy(base::Milliseconds(400));
+  send_axis(1);
+  task_environment_.FastForwardBy(base::Milliseconds(1));
+  SendAxisStopEvents();
+
+  ASSERT_EQ(4u, events.size());
+  ASSERT_TRUE(events[3]->IsScrollEvent());
+  auto* fling_start = events[3]->AsScrollEvent();
+  EXPECT_EQ(EventType::kScrollFlingStart, fling_start->type());
+  // Only the slight movement after the pause counts; the fast scroll before it
+  // would give a velocity of about 100000.
+  EXPECT_GT(100.0f, std::abs(fling_start->y_offset()));
+}
+
+// KWin 5.27 sends the axis_stop events of the two axes in separate frames. This
+// must start a single fling.
+TEST_F(WaylandPointerTest, FlingWithAxisStopInSeparateFrames) {
+  SendEnter(50, 75);
+  SendRightButtonPress();
+
+  std::vector<std::unique_ptr<Event>> events;
+  EXPECT_CALL(delegate_, DispatchEvent(_)).WillRepeatedly([&](Event* event) {
+    events.push_back(event->Clone());
+  });
+
+  for (int n = 0; n < 2; ++n) {
+    task_environment_.FastForwardBy(base::Milliseconds(1));
+    PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+      SendAxisEvents(server->seat()->pointer()->resource(),
+                     server->GetNextTime(), WL_POINTER_AXIS_SOURCE_FINGER,
+                     WL_POINTER_AXIS_VERTICAL_SCROLL, 10);
+    });
+  }
+  task_environment_.FastForwardBy(base::Milliseconds(1));
+  for (uint32_t axis :
+       {WL_POINTER_AXIS_HORIZONTAL_SCROLL, WL_POINTER_AXIS_VERTICAL_SCROLL}) {
+    PostToServerAndWait([axis](wl::TestWaylandServerThread* server) {
+      auto* const pointer = server->seat()->pointer()->resource();
+      wl_pointer_send_axis_source(pointer, WL_POINTER_AXIS_SOURCE_FINGER);
+      wl_pointer_send_axis_stop(pointer, server->GetNextTime(), axis);
+      wl_pointer_send_frame(pointer);
+    });
+  }
+
+  ASSERT_EQ(3u, events.size());
+  ASSERT_TRUE(events[2]->IsScrollEvent());
+  auto* fling_start = events[2]->AsScrollEvent();
+  EXPECT_EQ(EventType::kScrollFlingStart, fling_start->type());
+  EXPECT_GT(0.0f, fling_start->y_offset());
 }
 
 }  // namespace ui

@@ -14,6 +14,7 @@
 
 #include "apps/switches.h"
 #include "base/auto_reset.h"
+#include "base/check_deref.h"
 #include "base/command_line.h"
 #include "base/debug/dump_without_crashing.h"
 #include "base/feature_list.h"
@@ -65,6 +66,7 @@
 #include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/extensions/application_launch.h"
@@ -197,7 +199,9 @@ bool CanOpenProfileOnStartup(StartupProfileInfo profile_info) {
   Profile* profile = profile_info.profile;
 
   // System profiles are not available.
-  CHECK(!profile->IsSystemProfile(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/588594401): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!profile->IsSystemProfile());
 
   // Profiles that require signin are not available.
   ProfileAttributesEntry* entry =
@@ -797,11 +801,16 @@ void StartupBrowserCreator::LaunchBrowser(
     const base::FilePath& cur_dir,
     chrome::startup::IsProcessStartup process_startup,
     chrome::startup::IsFirstRun is_first_run,
-    bool restore_tabbed_browser) {
+    bool restore_tabbed_browser,
+    base::TimeTicks trigger_time) {
   TRACE_EVENT0("ui", "StartupBrowserCreator::LaunchBrowser");
   SCOPED_UMA_HISTOGRAM_TIMER("Startup.StartupBrowserCreator.LaunchBrowser");
 
   CHECK(profile, base::NotFatalUntil::M162);
+  if (GetBrowserWindowCreationStatusForProfile(*profile) ==
+      BrowserWindowInterface::CreationStatus::kErrorShuttingDown) {
+    return;
+  }
 #if BUILDFLAG(IS_WIN)
   CHECK(!command_line.HasSwitch(credential_provider::kGcpwSigninSwitch),
         base::NotFatalUntil::M162);
@@ -840,7 +849,7 @@ void StartupBrowserCreator::LaunchBrowser(
                in_synchronous_profile_launch_
                    ? chrome::startup::IsProcessStartup::kYes
                    : chrome::startup::IsProcessStartup::kNo,
-               restore_tabbed_browser);
+               restore_tabbed_browser, trigger_time);
   }
   in_synchronous_profile_launch_ = false;
 #if BUILDFLAG(IS_LINUX)
@@ -929,7 +938,8 @@ void StartupBrowserCreator::LaunchBrowserForLastProfiles(
                                      : profile;
 #if BUILDFLAG(IS_CHROMEOS)
       if (process_startup == chrome::startup::IsProcessStartup::kYes) {
-        if (ash::floating_workspace_util::IsFloatingWorkspaceV2Enabled() ||
+        const PrefService& prefs = CHECK_DEREF(profile->GetPrefs());
+        if (ash::floating_workspace_util::IsFloatingWorkspaceEnabled(prefs) ||
             ash::floating_workspace_util::IsFloatingSsoEnabled(
                 profile_to_open)) {
           // Calling `GetForProfile` here ensures that
@@ -942,7 +952,7 @@ void StartupBrowserCreator::LaunchBrowserForLastProfiles(
         }
         // If floating workspace is responsible for restore, stop here before
         // entering the FullRestoreService code path.
-        if (ash::floating_workspace_util::ShouldHandleRestartRestore()) {
+        if (ash::floating_workspace_util::ShouldHandleRestartRestore(prefs)) {
           return;
         }
         // If FullRestoreService is available for the profile (i.e. the full

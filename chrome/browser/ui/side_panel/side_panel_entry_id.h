@@ -21,11 +21,14 @@
   V(kReadingList, kActionSidePanelShowReadingList, "ReadingList")             \
   V(kBookmarks, kActionSidePanelShowBookmarks, "Bookmarks")                   \
   V(kHistoryClusters, kActionSidePanelShowHistoryCluster, "HistoryClusters")  \
-  V(kHistory, kActionSidePanelShowHistory, "History")                         \
   V(kReadAnything, kActionSidePanelShowReadAnything, "ReadAnything")          \
   V(kFeed, kActionSidePanelShowFeed, "Feed")                                  \
   V(kWebView, std::nullopt, "WebView")                                        \
   V(kContextualTasks, kActionSidePanelShowContextualTasks, "ContextualTasks") \
+  /* TODO(crbug.com/582753237): Remove once Record & Replay integrates */     \
+  /* with Glic. */                                                            \
+  V(kRecordReplay, kActionSidePanelShowRecordReplay, "RecordReplay")          \
+  V(kActorTask, kActionSidePanelShowActorTask, "ActorTask")                   \
   /* Contextual Entries */                                                    \
   V(kSideSearch, kActionSidePanelShowSideSearch, "SideSearch")                \
   V(kLens, kActionSidePanelShowLens, "Lens")                                  \
@@ -38,7 +41,6 @@
   V(kLensOverlayResults, kActionSidePanelShowLensOverlayResults,              \
     "LensOverlayResults")                                                     \
   V(kMerchantTrust, kActionSidePanelShowMerchantTrust, "MerchantTrust")       \
-  V(kComments, kActionSidePanelShowComments, "Comments")                      \
   V(kGeic, kActionSidePanelShowGeic, "Geic")                                  \
   V(kGlic, kActionSidePanelShowGlic, "Glic")                                  \
   V(kTabsFromOtherDevices, kActionSidePanelShowTabsFromOtherDevices,          \

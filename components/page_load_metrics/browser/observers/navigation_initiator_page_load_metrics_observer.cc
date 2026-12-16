@@ -20,8 +20,8 @@ void RecordInitiatorMetrics(content::NavigationHandle& navigation_handle) {
   const ui::PageTransition transition = navigation_handle.GetPageTransition();
   // Note: This must be consistent with the SRP judgement of
   // `PreloadServingMetricsPageLoadMetricsObserver` so that
-  // `Navigation.InitiatorType.SRP` and `PreloadServingMetrics.*.SRP` are
-  // comparable.
+  // `Navigation.InitiatorType.SRP` and
+  // `PreloadServingMetrics.UsedInstantLoad.*.ToSRP` are comparable.
   bool is_srp = google_util::IsGoogleSearchUrl(navigation_handle.GetURL());
 
   const page_load_metrics::NavigationInitiator initiator =
@@ -67,13 +67,6 @@ void NavigationInitiatorPageLoadMetricsObserver::OnRestoreFromBackForwardCache(
     const page_load_metrics::mojom::PageLoadTiming& timing,
     content::NavigationHandle* navigation_handle) {
   RecordInitiatorMetrics(*navigation_handle);
-}
-
-page_load_metrics::PageLoadMetricsObserver::ObservePolicy
-NavigationInitiatorPageLoadMetricsObserver::OnFencedFramesStart(
-    content::NavigationHandle* navigation_handle,
-    const GURL& currently_committed_url) {
-  return STOP_OBSERVING;
 }
 
 page_load_metrics::PageLoadMetricsObserver::ObservePolicy

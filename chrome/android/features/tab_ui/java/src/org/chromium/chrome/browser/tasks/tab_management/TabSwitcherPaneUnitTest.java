@@ -26,8 +26,6 @@ import static org.mockito.Mockito.when;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
-import android.content.SharedPreferences;
-import android.content.SharedPreferences.OnSharedPreferenceChangeListener;
 import android.view.ContextThemeWrapper;
 import android.view.View;
 
@@ -79,7 +77,6 @@ import org.chromium.chrome.browser.hub.PaneId;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.price_tracking.PriceTrackingFeatures;
-import org.chromium.chrome.browser.price_tracking.PriceTrackingUtilities;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
 import org.chromium.chrome.browser.tab.Tab;
@@ -114,7 +111,6 @@ import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.components.user_prefs.UserPrefs;
-import org.chromium.components.user_prefs.UserPrefsJni;
 import org.chromium.ui.base.WindowAndroid;
 
 import java.util.ArrayList;
@@ -164,9 +160,8 @@ public class TabSwitcherPaneUnitTest {
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
-    @Mock private SharedPreferences mSharedPreferences;
-    @Mock private PrefService mPrefService;
-    @Mock private UserPrefs.Natives mUserPrefsJniMock;
+    private final PrefService mPrefService = PrefService.createForTesting();
+
     @Mock private Profile mProfile;
     @Mock private ProfileProvider mProfileProvider;
     @Mock private TabSwitcherPaneCoordinatorFactory mTabSwitcherPaneCoordinatorFactory;
@@ -187,15 +182,13 @@ public class TabSwitcherPaneUnitTest {
 
     @Captor private ArgumentCaptor<NonNullObservableSupplier<Boolean>> mIsAnimatingSupplierCaptor;
 
-    @Captor
-    private ArgumentCaptor<OnSharedPreferenceChangeListener> mPriceAnnotationsPrefListenerCaptor;
-
     @Captor private ArgumentCaptor<Callback<Integer>> mOnTabClickedCallbackCaptor;
     @Captor private ArgumentCaptor<TabGroupObserver> mTabGroupObserverCaptor;
 
     private final OneshotSupplierImpl<ProfileProvider> mProfileProviderSupplier =
             new OneshotSupplierImpl<>();
     private final Token mToken = new Token(1L, 2L);
+    private final TabGroupId mTabGroupId = TabGroupId.fromRawToken(mToken);
 
     private Context mContext;
     private HubContainerView mHubContainerView;
@@ -242,6 +235,8 @@ public class TabSwitcherPaneUnitTest {
 
         when(mProfileProvider.getOriginalProfile()).thenReturn(mProfile);
         mProfileProviderSupplier.set(mProfileProvider);
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
 
         mTabModel = spy(new MockTabModel(mProfile, null));
         when(mTabModel.isTabStateInitialized()).thenReturn(true);
@@ -299,7 +294,6 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane =
                 new TabSwitcherPane(
                         mContext,
-                        mSharedPreferences,
                         mProfileProviderSupplier,
                         mTabSwitcherPaneCoordinatorFactory,
                         () -> mTabModel,
@@ -313,23 +307,16 @@ public class TabSwitcherPaneUnitTest {
                         mMockArchivedTabsAutoDeletePromoManager,
                         /* xrSpaceModeObservableSupplier= */ ObservableSuppliers.alwaysFalse());
         RobolectricUtil.runAllBackgroundAndUi();
-        verify(mSharedPreferences)
-                .registerOnSharedPreferenceChangeListener(
-                        mPriceAnnotationsPrefListenerCaptor.capture());
 
-        when(mUserPrefsJniMock.get(mProfile)).thenReturn(mPrefService);
-        when(mPrefService.getBoolean(Pref.AUTO_OPEN_SYNCED_TAB_GROUPS)).thenReturn(true);
+        mPrefService.setBoolean(Pref.AUTO_OPEN_SYNCED_TAB_GROUPS, true);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, true);
         when(mTabGroupSyncService.getVersioningMessageController()).thenReturn(mock());
-        UserPrefsJni.setInstanceForTesting(mUserPrefsJniMock);
     }
 
     @After
     public void tearDown() {
         mTabSwitcherPane.destroy();
         verify(mTabSwitcherPaneCoordinator, times(mTimesCreated)).destroy();
-        verify(mSharedPreferences)
-                .unregisterOnSharedPreferenceChangeListener(
-                        mPriceAnnotationsPrefListenerCaptor.getValue());
     }
 
     @Test
@@ -767,37 +754,28 @@ public class TabSwitcherPaneUnitTest {
         mTabModel.setActive(true);
         when(mTabModel.isTabStateInitialized()).thenReturn(true);
 
-        OnSharedPreferenceChangeListener listener = mPriceAnnotationsPrefListenerCaptor.getValue();
         // Check this doesn't crash if there is no coordinator.
-        listener.onSharedPreferenceChanged(
-                mSharedPreferences, PriceTrackingUtilities.TRACK_PRICES_ON_TABS);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, false);
 
         mTabSwitcherPane.initWithNative();
         mTabSwitcherPane.createTabSwitcherPaneCoordinator();
         TabSwitcherPaneCoordinator coordinator = mTabSwitcherPane.getTabSwitcherPaneCoordinator();
 
-        listener.onSharedPreferenceChanged(
-                mSharedPreferences, PriceTrackingUtilities.TRACK_PRICES_ON_TABS);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, true);
         verify(coordinator).resetWithListOfTabs(mTabList);
 
         when(mTabModel.isTabStateInitialized()).thenReturn(false);
-        listener.onSharedPreferenceChanged(
-                mSharedPreferences, PriceTrackingUtilities.TRACK_PRICES_ON_TABS);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, false);
         verify(coordinator).resetWithListOfTabs(mTabList);
         when(mTabModel.isTabStateInitialized()).thenReturn(true);
 
         mTabModel.setActive(false);
-        listener.onSharedPreferenceChanged(
-                mSharedPreferences, PriceTrackingUtilities.TRACK_PRICES_ON_TABS);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, true);
         verify(coordinator).resetWithListOfTabs(mTabList);
         when(mTabModel.isTabStateInitialized()).thenReturn(true);
 
-        listener.onSharedPreferenceChanged(mSharedPreferences, "foo");
-        verify(coordinator).resetWithListOfTabs(mTabList);
-
         mTabSwitcherPane.notifyLoadHint(LoadHint.WARM);
-        listener.onSharedPreferenceChanged(
-                mSharedPreferences, PriceTrackingUtilities.TRACK_PRICES_ON_TABS);
+        mPrefService.setBoolean(Pref.PRICE_TRACKING_TRACK_PRICES_ON_TABS, false);
         verify(coordinator).resetWithListOfTabs(mTabList);
     }
 
@@ -976,8 +954,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.notifyLoadHint(LoadHint.HOT);
         verify(mTabModel).addTabGroupObserver(mTabGroupObserverCaptor.capture());
 
-        Token groupId = Token.createRandom();
-        when(mTabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId))).thenReturn(true);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.isTabGroupHiding(groupId)).thenReturn(true);
         mTabSwitcherPane.setPaneHubController(mPaneHubController);
         when(mPaneHubController.getPaneButton(anyInt())).thenReturn(mAnchorView);
 
@@ -992,8 +970,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.notifyLoadHint(LoadHint.HOT);
         verify(mTabModel).addTabGroupObserver(mTabGroupObserverCaptor.capture());
 
-        Token groupId = Token.createRandom();
-        when(mTabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId))).thenReturn(true);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.isTabGroupHiding(groupId)).thenReturn(true);
         mTabSwitcherPane.setPaneHubController(mPaneHubController);
         when(mPaneHubController.getPaneButton(anyInt())).thenReturn(null);
 
@@ -1008,8 +986,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.notifyLoadHint(LoadHint.HOT);
         verify(mTabModel).addTabGroupObserver(mTabGroupObserverCaptor.capture());
 
-        Token groupId = Token.createRandom();
-        when(mTabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId))).thenReturn(true);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.isTabGroupHiding(groupId)).thenReturn(true);
         mTabSwitcherPane.setPaneHubController(null);
         when(mPaneHubController.getPaneButton(anyInt())).thenReturn(mAnchorView);
 
@@ -1024,8 +1002,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.notifyLoadHint(LoadHint.HOT);
         verify(mTabModel).addTabGroupObserver(mTabGroupObserverCaptor.capture());
 
-        Token groupId = Token.createRandom();
-        when(mTabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId))).thenReturn(false);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.isTabGroupHiding(groupId)).thenReturn(false);
         mTabSwitcherPane.setPaneHubController(mPaneHubController);
         when(mPaneHubController.getPaneButton(anyInt())).thenReturn(mAnchorView);
 
@@ -1040,8 +1018,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.notifyLoadHint(LoadHint.HOT);
         verify(mTabModel).addTabGroupObserver(mTabGroupObserverCaptor.capture());
 
-        Token groupId = Token.createRandom();
-        when(mTabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId))).thenReturn(true);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.isTabGroupHiding(groupId)).thenReturn(true);
         mTabSwitcherPane.setPaneHubController(mPaneHubController);
         when(mPaneHubController.getPaneButton(anyInt())).thenReturn(null);
 
@@ -1182,7 +1160,7 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         reset(mUserEducationHelper);
 
-        mTabGroupObserverCaptor.getValue().onTabGroupCreated(mToken);
+        mTabGroupObserverCaptor.getValue().onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mUserEducationHelper).requestShowIph(argThat(remoteGroupIph()));
@@ -1243,7 +1221,8 @@ public class TabSwitcherPaneUnitTest {
         mTabSwitcherPane.setPaneHubController(mPaneHubController);
         when(mTabSwitcherPaneCoordinator.getVisibleRange()).thenReturn(new Pair<>(0, 1));
         when(mTabSwitcherPaneCoordinator.getTabGroupIdForIndex(0)).thenReturn(mToken);
-        when(mTabGroupSyncService.getGroup(new LocalTabGroupId(mToken))).thenReturn(mSavedTabGroup);
+        when(mTabGroupSyncService.getGroup(new LocalTabGroupId(mTabGroupId)))
+                .thenReturn(mSavedTabGroup);
         mSavedTabGroup.creatorCacheGuid = "creatorCacheGuid";
         when(mTabGroupSyncService.isRemoteDevice("creatorCacheGuid")).thenReturn(true);
         when(mTabSwitcherPaneCoordinator.getViewByIndex(0)).thenReturn(mAnchorView);
@@ -1255,16 +1234,16 @@ public class TabSwitcherPaneUnitTest {
 
         // Case 1: no token (not a group card or out of bounds).
         when(mTabSwitcherPaneCoordinator.getTabGroupIdForIndex(1)).thenReturn(null);
-        observer.onTabGroupCreated(mToken);
+        observer.onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         verify(mUserEducationHelper).requestShowIph(argThat(remoteGroupIph()));
 
         // Case 2: token not in saved tab group.
         Token tabGroupId = new Token(3789L, 3478L);
-        LocalTabGroupId localTabGroupId = new LocalTabGroupId(tabGroupId);
+        LocalTabGroupId localTabGroupId = new LocalTabGroupId(TabGroupId.fromRawToken(tabGroupId));
         when(mTabSwitcherPaneCoordinator.getTabGroupIdForIndex(1)).thenReturn(tabGroupId);
         when(mTabGroupSyncService.getGroup(localTabGroupId)).thenReturn(null);
-        observer.onTabGroupCreated(mToken);
+        observer.onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         verify(mUserEducationHelper, times(2)).requestShowIph(argThat(remoteGroupIph()));
 
@@ -1272,7 +1251,7 @@ public class TabSwitcherPaneUnitTest {
         SavedTabGroup savedTabGroup = new SavedTabGroup();
         savedTabGroup.collaborationId = "My collab";
         when(mTabGroupSyncService.getGroup(localTabGroupId)).thenReturn(savedTabGroup);
-        observer.onTabGroupCreated(mToken);
+        observer.onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         verify(mUserEducationHelper, times(3)).requestShowIph(argThat(remoteGroupIph()));
 
@@ -1280,13 +1259,13 @@ public class TabSwitcherPaneUnitTest {
         savedTabGroup.collaborationId = null;
         savedTabGroup.creatorCacheGuid = "test guid";
         when(mTabGroupSyncService.isRemoteDevice("test guid")).thenReturn(false);
-        observer.onTabGroupCreated(mToken);
+        observer.onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         verify(mUserEducationHelper, times(4)).requestShowIph(argThat(remoteGroupIph()));
 
         // Case 5: no anchor view.
         savedTabGroup.creatorCacheGuid = null;
-        observer.onTabGroupCreated(mToken);
+        observer.onTabGroupCreated(mTabGroupId);
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
         verify(mUserEducationHelper, times(5)).requestShowIph(argThat(remoteGroupIph()));
     }
@@ -1399,7 +1378,8 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mMockBottomSheetController)
-                .requestShowContent(any(ArchivedTabsAutoDeletePromoSheetContent.class), eq(true));
+                .requestShowContentWithResult(
+                        any(ArchivedTabsAutoDeletePromoSheetContent.class), eq(true));
     }
 
     /** Tests that the promo is NOT shown if the user has already made a choice. */
@@ -1415,7 +1395,7 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mMockBottomSheetController, never())
-                .requestShowContent(
+                .requestShowContentWithResult(
                         any(ArchivedTabsAutoDeletePromoSheetContent.class), anyBoolean());
     }
 
@@ -1432,7 +1412,7 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mMockBottomSheetController, never())
-                .requestShowContent(
+                .requestShowContentWithResult(
                         any(ArchivedTabsAutoDeletePromoSheetContent.class), anyBoolean());
     }
 
@@ -1449,7 +1429,7 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mMockBottomSheetController, never())
-                .requestShowContent(
+                .requestShowContentWithResult(
                         any(ArchivedTabsAutoDeletePromoSheetContent.class), anyBoolean());
     }
 
@@ -1466,7 +1446,7 @@ public class TabSwitcherPaneUnitTest {
         RobolectricUtil.runAllBackgroundAndUiIncludingDelayed();
 
         verify(mMockBottomSheetController, never())
-                .requestShowContent(
+                .requestShowContentWithResult(
                         any(ArchivedTabsAutoDeletePromoSheetContent.class), anyBoolean());
     }
 

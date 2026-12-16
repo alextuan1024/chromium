@@ -30,6 +30,8 @@ namespace features {
 // alongside the definition of their values in the .cc file.
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kAggressiveShaderCacheLimits);
 
+GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kAlwaysExitOnContextLost);
+
 #if BUILDFLAG(IS_ANDROID)
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kAndroidSurfaceControl);
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kEnableAndroidSandboxedGpuProcess);
@@ -70,6 +72,7 @@ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kForceEnableWebGpuInterop);
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphite);
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphiteWinIntel);
+GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphiteWinQualcomm);
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphitePrecompilation);
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphiteUsePersistentCache);
 GPU_CONFIG_EXPORT bool SkiaGraphiteUsesPersistentCache();
@@ -127,15 +130,18 @@ struct GPU_CONFIG_EXPORT SkiaGraphiteFeatureParams {
 
   // Whether to use triple buffering for DirectComposition root surface.
   bool triple_buffered_dcomp_root_surface = false;
+
+  // Whether to use draw instead of ClearDepthStencilView to work around buggy
+  // D3D11 depth clears.
+  bool use_draw_for_buggy_depth_clear = false;
 #endif
 };
 
 static_assert(std::is_trivially_destructible_v<SkiaGraphiteFeatureParams>);
 
 // Gets the initialized Skia Graphite feature parameters.
-// Either IsSkiaGraphiteEnabled() or IsSkiaGraphiteWinIntelEnabled() must be
-// called to populate the parameters before calling this function (or
-// InitSkiaGraphiteDefaultParamsForTesting() in tests).
+// The corresponding IsSkiaGraphite*Enabled() function must have returned true,
+// or tests must have called InitSkiaGraphiteDefaultParamsForTesting().
 GPU_CONFIG_EXPORT const SkiaGraphiteFeatureParams&
 GetSkiaGraphiteFeatureParams();
 
@@ -189,6 +195,9 @@ inline bool SkiaGraphiteFlushD3D11TileRasterCommandsToDriver() {
 }
 inline bool SkiaGraphiteTripleBufferedDCompRootSurface() {
   return GetSkiaGraphiteFeatureParams().triple_buffered_dcomp_root_surface;
+}
+inline bool SkiaGraphiteUseDrawForBuggyDepthClear() {
+  return GetSkiaGraphiteFeatureParams().use_draw_for_buggy_depth_clear;
 }
 #endif
 
@@ -256,6 +265,7 @@ GPU_CONFIG_EXPORT bool NeedThreadSafeAndroidMedia();
 GPU_CONFIG_EXPORT bool IsSkiaGraphiteEnabled(
     const base::CommandLine* command_line);
 GPU_CONFIG_EXPORT bool IsSkiaGraphiteWinIntelEnabled();
+GPU_CONFIG_EXPORT bool IsSkiaGraphiteWinQualcommEnabled();
 GPU_CONFIG_EXPORT bool IsSkiaGraphitePrecompilationEnabled(
     const base::CommandLine* command_line);
 GPU_CONFIG_EXPORT bool EnablePruneOldTransferCacheEntries();
@@ -287,6 +297,8 @@ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kWebGPUCompatibilityMode);
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kWebGLDeleteBuffersInBackground);
 
+GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kAsyncWebGLCommandBufferTeardown);
+
 GPU_CONFIG_EXPORT bool IsGraphiteContextThreadSafe();
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSendGPUChannelEarly);
@@ -294,10 +306,13 @@ GPU_CONFIG_EXPORT extern const base::FeatureParam<bool>
     kSendGPUChannelEarlyTopChromeOnly;
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kVulkanImaginationMSAA);
+GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kVulkanImaginationDiscardableMSAA);
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kWrappedSkiaBackingExclusiveAccess);
 
 GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kEnforceProduceDawnBufferUsage);
+
+GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kBlockWebGL);
 
 }  // namespace features
 

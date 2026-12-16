@@ -86,6 +86,7 @@
 #include "third_party/blink/renderer/core/layout/layout_replaced.h"
 #include "third_party/blink/renderer/core/layout/layout_theme.h"
 #include "third_party/blink/renderer/core/layout/map_coordinates_flags.h"
+#include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
 #include "third_party/blink/renderer/core/scroll/scroll_alignment.h"
 #include "third_party/blink/renderer/core/scroll/scroll_into_view_util.h"
@@ -104,7 +105,6 @@
 #include "third_party/blink/renderer/platform/geometry/physical_offset.h"
 #include "third_party/blink/renderer/platform/geometry/stroke_data.h"
 #include "third_party/blink/renderer/platform/graphics/canvas_hibernation_handler.h"
-#include "third_party/blink/renderer/platform/graphics/canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/canvas_utils.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_context_rate_limiter.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"
@@ -141,9 +141,6 @@
 namespace base {
 struct PendingTask;
 }  // namespace base
-namespace cc {
-class PaintFlags;
-}  // namespace cc
 
 namespace blink {
 class ExecutionContext;
@@ -152,20 +149,6 @@ class ImageData;
 class ImageDataSettings;
 class MemoryManagedPaintCanvas;
 class SVGResource;
-
-static mojom::blink::ColorScheme GetColorSchemeFromCanvas(
-    HTMLCanvasElement* canvas) {
-  if (canvas && canvas->isConnected()) {
-    if (auto* style = canvas->GetComputedStyle()) {
-      return style->UsedColorScheme();
-    }
-  }
-  return mojom::blink::ColorScheme::kLight;
-}
-
-namespace {
-
-}  // namespace
 
 CanvasRenderingContext* CanvasRenderingContext2D::Factory::Create(
     ExecutionContext* execution_context,
@@ -209,7 +192,7 @@ CanvasRenderingContext2D::CanvasRenderingContext2D(
   if (canvas->GetDocument().GetSettings() &&
       canvas->GetDocument().GetSettings()->GetAntialiasedClips2dCanvasEnabled())
     clip_antialiasing_ = kAntiAliased;
-  SetShouldAntialias(true);
+  ColorSchemeMayHaveChanged();
 }
 
 V8RenderingContext* CanvasRenderingContext2D::AsV8RenderingContext() {
@@ -231,8 +214,8 @@ bool CanvasRenderingContext2D::IsComposited() const {
   // The following case is necessary for handling the special case of canvases
   // in the dev tools overlay.
   const HTMLCanvasElement* const element = canvas();
-  auto* settings = element->GetDocument().GetSettings();
-  if (settings && !settings->GetAcceleratedCompositingEnabled()) {
+  if (auto* page = element->GetDocument().GetPage();
+      page && !page->DoesComposite()) {
     return false;
   }
   if (IsHibernating()) {
@@ -248,13 +231,6 @@ bool CanvasRenderingContext2D::IsComposited() const {
   }
 
   return true;
-}
-
-bool CanvasRenderingContext2D::Is2DCanvasAccelerated() const {
-  if (IsHibernating() || !canvas()) {
-    return false;
-  }
-  return BaseRenderingContext2D::Is2DCanvasAccelerated();
 }
 
 void CanvasRenderingContext2D::Stop() {
@@ -282,23 +258,12 @@ void CanvasRenderingContext2D::SendContextLostEventIfNeeded() {
   dispatch_context_lost_event_timer_.StartOneShot(base::TimeDelta(), FROM_HERE);
 }
 
-void CanvasRenderingContext2D::LoseContext(LostContextMode lost_mode) {
-  if (context_lost_mode_ != kNotLostContext)
+void CanvasRenderingContext2D::ScheduleContextLostEvent() {
+  if (HTMLCanvasElement* element = canvas();
+      element && element->IsPageVisible()) {
+    dispatch_context_lost_event_timer_.StartOneShot(base::TimeDelta(),
+                                                    FROM_HERE);
     return;
-  context_lost_mode_ = lost_mode;
-  ResetInternal();
-  ResetRecorder();
-  HTMLCanvasElement* const element = canvas();
-  if (element != nullptr) [[likely]] {
-    ResetBacking();
-    element->DiscardResources();
-    element->DiscardResourceDispatcher();
-
-    if (element->IsPageVisible()) {
-      dispatch_context_lost_event_timer_.StartOneShot(base::TimeDelta(),
-                                                      FROM_HERE);
-      return;
-    }
   }
   needs_context_lost_event_ = true;
 }
@@ -378,14 +343,6 @@ bool CanvasRenderingContext2D::WritePixels(const SkImageInfo& orig_info,
   return result;
 }
 
-bool CanvasRenderingContext2D::ShouldAntialias() const {
-  return GetState().ShouldAntialias();
-}
-
-void CanvasRenderingContext2D::SetShouldAntialias(bool do_aa) {
-  GetState().SetShouldAntialias(do_aa);
-}
-
 void CanvasRenderingContext2D::ScrollPathIntoViewInternal(const Path& path) {
   if (!IsTransformInvertible() || path.IsEmpty()) [[unlikely]] {
     return;
@@ -454,11 +411,15 @@ void CanvasRenderingContext2D::ScrollPathIntoViewInternal(const Path& path) {
           mojom::blink::ScrollBehavior::kAuto));
 }
 
-sk_sp<PaintFilter> CanvasRenderingContext2D::StateGetFilter() {
+void CanvasRenderingContext2D::UpdateStyleForFilterIfNeeded() {
   HTMLCanvasElement* const element = canvas();
   if (GetState().HasCSSFilterWithUrl() && element->GetDocument().GetFrame()) {
     element->GetDocument().UpdateStyleAndLayout(DocumentUpdateReason::kCanvas);
   }
+}
+
+sk_sp<PaintFilter> CanvasRenderingContext2D::StateGetFilter() {
+  HTMLCanvasElement* const element = canvas();
   return GetState().GetFilter(element, element->Size(), this);
 }
 
@@ -483,37 +444,6 @@ MemoryManagedPaintCanvas* CanvasRenderingContext2D::GetOrCreatePaintCanvas() {
   }
 
   return &Recorder()->getRecordingCanvas();
-}
-
-void CanvasRenderingContext2D::WillDraw(
-    const gfx::Rect& dirty_rect,
-    CanvasPerformanceMonitor::DrawType draw_type) {
-  CHECK(HasBacking());
-  if (ShouldAntialias()) {
-    gfx::Rect inflated_dirty_rect = dirty_rect;
-    inflated_dirty_rect.Outset(1);
-    CanvasRenderingContext::DidDraw(inflated_dirty_rect, draw_type);
-  } else {
-    CanvasRenderingContext::DidDraw(dirty_rect, draw_type);
-  }
-
-  if (!canvas()) {
-    return;
-  }
-
-  // Always draw everything during printing.
-  if (layer_count_ == 0) [[likely]] {
-    // TODO(crbug.com/1246486): Make auto-flushing layer friendly.
-    FlushIfRecordingLimitExceeded();
-  }
-}
-
-std::optional<cc::PaintRecord> CanvasRenderingContext2D::FlushCanvas(
-    FlushReason reason) {
-  if (!canvas()) {
-    return std::nullopt;
-  }
-  return FlushCanvasInternal(reason);
 }
 
 void CanvasRenderingContext2D::DidFlushRecording(
@@ -783,10 +713,6 @@ void CanvasRenderingContext2D::FinalizeFrame(FlushReason reason) {
   }
 }
 
-bool CanvasRenderingContext2D::IsPaintable() const {
-  return canvas() && BaseRenderingContext2D::IsPaintable();
-}
-
 bool CanvasRenderingContext2D::IsHibernating() const {
   auto* hibernation_handler = GetHibernationHandler();
   return hibernation_handler && hibernation_handler->IsHibernating();
@@ -857,6 +783,17 @@ void CanvasRenderingContext2D::PageVisibilityChanged() {
 
   if (!element->IsPageVisible()) {
     PruneLocalFontCache(0);
+    ShrinkRecordingIfFlushed();
+  }
+}
+
+void CanvasRenderingContext2D::ShrinkRecordingIfFlushed() {
+  if (!RuntimeEnabledFeatures::Canvas2dShrinkRecordingWhenHiddenEnabled()) {
+    return;
+  }
+  MemoryManagedPaintRecorder* recorder = Recorder();
+  if (recorder && !recorder->HasReleasableDrawOps()) {
+    recorder->ReleaseExcessCapacity();
   }
 }
 
@@ -937,30 +874,21 @@ void CanvasRenderingContext2D::DrawFocusRing(const Path& path,
 void CanvasRenderingContext2D::UpdateElementAccessibility(const Path& path,
                                                           Element* element) {
   HTMLCanvasElement* const canvas_element = canvas();
-  LayoutBoxModelObject* lbmo = canvas_element->GetLayoutBoxModelObject();
-  LayoutObject* renderer = canvas_element->GetLayoutObject();
-  if (!lbmo || !renderer) {
-    return;
-  }
-
   AXObjectCache* ax_object_cache =
       element->GetDocument().ExistingAXObjectCache();
   if (!ax_object_cache) {
     return;
   }
-  ax_object_cache->UpdateAXForAllDocuments();
 
-  // Get the transformed path.
+  // Get the transformed path. Border/padding offsets, post-layout deferral,
+  // and AX serialization dirtying are handled inside SetCanvasObjectBounds().
   const AffineTransform& transform = GetState().GetTransform();
   const Path transformed_path =
       transform.IsIdentity()
           ? path
           : PathBuilder(path).Transform(transform).Finalize();
-
-  // Add border and padding to the bounding rect.
   PhysicalRect element_rect =
       PhysicalRect::EnclosingRect(transformed_path.BoundingRect());
-  element_rect.Move((lbmo->BorderOutsets() + lbmo->PaddingOutsets()).Offset());
 
   // Update the accessible object.
   ax_object_cache->SetCanvasObjectBounds(canvas_element, element, element_rect);
@@ -986,7 +914,9 @@ bool CanvasRenderingContext2D::ShouldDisableAccelerationBecauseOfReadback()
 }
 
 void CanvasRenderingContext2D::ColorSchemeMayHaveChanged() {
-  SetColorScheme(GetColorSchemeFromCanvas(canvas()));
+  const ComputedStyle* style =
+      canvas()->isConnected() ? canvas()->GetComputedStyle() : nullptr;
+  SetColorThemeInfo(style);
 }
 
 RespectImageOrientationEnum CanvasRenderingContext2D::RespectImageOrientation()
@@ -1002,7 +932,12 @@ HTMLCanvasElement* CanvasRenderingContext2D::HostAsHTMLCanvasElement() const {
 }
 
 void CanvasRenderingContext2D::Reshape(gfx::Size old_size, gfx::Size new_size) {
-  if (old_size == new_size) {
+  // Only reuse the backing when the canvas is already origin-clean. When
+  // resetting a tainted canvas (which restores `origin_clean_ = true` in
+  // HTMLCanvasElement::OnWidthOrHeightAssigned()), fall through to
+  // ResetBacking() so cross-origin pixel data cannot survive in a reused
+  // SharedImage backing.
+  if (old_size == new_size && OriginClean()) {
     ResetInternal();
     return;
   }
@@ -1101,10 +1036,6 @@ base::ByteSize CanvasRenderingContext2D::AllocatedBufferSize() const {
   return BaseRenderingContext2D::AllocatedBufferSize();
 }
 
-bool CanvasRenderingContext2D::IsBackingValid() const {
-  return canvas() && BaseRenderingContext2D::IsBackingValid();
-}
-
 bool CanvasRenderingContext2D::InitializeBacking() {
   HTMLCanvasElement* const element = canvas();
   if (!element) [[unlikely]] {
@@ -1162,10 +1093,14 @@ bool CanvasRenderingContext2D::InitializeBacking() {
 void CanvasRenderingContext2D::ResetBacking() {
   BaseRenderingContext2D::ResetBacking();
   last_recording_ = std::nullopt;
+  // Hibernation has just flushed the recording.
+  if (IsHibernating()) {
+    ShrinkRecordingIfFlushed();
+  }
 }
 
 void CanvasRenderingContext2D::DropAndRecreateExistingBacking() {
-  if (!canvas() || !HasBacking()) {
+  if (!HasBacking()) {
     return;
   }
 
@@ -1214,8 +1149,6 @@ void CanvasRenderingContext2D::RecreateBacking() {
     ResetRecorder();
     return;
   }
-
-  RecordBackingHistograms();
 
   if (GetHibernationHandler()->IsHibernating()) {
     WakeUpFromHibernation();

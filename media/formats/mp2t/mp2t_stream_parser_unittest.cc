@@ -10,9 +10,11 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/containers/heap_array.h"
 #include "base/containers/span.h"
@@ -36,6 +38,7 @@
 #include "media/base/stream_parser_buffer.h"
 #include "media/base/test_data_util.h"
 #include "media/base/video_decoder_config.h"
+#include "media/formats/mp2t/ts_packet.h"
 #include "media/media_buildflags.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -148,6 +151,43 @@ std::string DecryptBuffer(const StreamParserBuffer& buffer,
   return result;
 }
 
+std::array<uint8_t, TsPacket::kPacketSize> MakeTsPacket(
+    uint16_t pid,
+    bool payload_unit_start_indicator,
+    uint8_t continuity_counter,
+    base::span<const uint8_t> payload) {
+  CHECK_LE(payload.size(), TsPacket::kPacketSize - 4);
+  std::array<uint8_t, TsPacket::kPacketSize> packet;
+  packet.fill(0xff);
+  packet[0] = 0x47;
+  packet[1] = (payload_unit_start_indicator ? 0x40 : 0x00) |
+              static_cast<uint8_t>((pid >> 8) & 0x1f);
+  packet[2] = static_cast<uint8_t>(pid & 0xff);
+
+  if (payload.empty()) {
+    packet[3] = 0x20 | (continuity_counter & 0x0f);
+    packet[4] = 183;
+    packet[5] = 0x00;
+    return packet;
+  }
+
+  if (payload.size() == TsPacket::kPacketSize - 4) {
+    packet[3] = 0x10 | (continuity_counter & 0x0f);
+    base::span(packet).subspan<4>().copy_from(payload);
+    return packet;
+  }
+
+  packet[3] = 0x30 | (continuity_counter & 0x0f);
+  const size_t adaptation_field_length =
+      TsPacket::kPacketSize - 5 - payload.size();
+  packet[4] = static_cast<uint8_t>(adaptation_field_length);
+  if (adaptation_field_length > 0) {
+    packet[5] = 0x00;
+  }
+  base::span(packet).last(payload.size()).copy_from(payload);
+  return packet;
+}
+
 }  // namespace
 
 class Mp2tStreamParserTest : public testing::Test {
@@ -192,6 +232,8 @@ class Mp2tStreamParserTest : public testing::Test {
   std::vector<scoped_refptr<StreamParserBuffer>> audio_buffer_capture_;
   std::vector<scoped_refptr<StreamParserBuffer>> video_buffer_capture_;
   bool capture_buffers;
+  bool fail_new_buffers_ = false;
+  int failed_new_buffers_calls_ = 0;
 
   void CreateNonStrictParser() {
     bool has_sbr = false;
@@ -298,6 +340,10 @@ class Mp2tStreamParserTest : public testing::Test {
   }
 
   bool OnNewBuffers(const StreamParser::BufferQueueMap& buffer_queue_map) {
+    if (fail_new_buffers_) {
+      ++failed_new_buffers_calls_;
+      return false;
+    }
     EXPECT_GT(config_count_, 0);
     // Ensure that track ids are properly assigned on all emitted buffers.
     for (const auto& [track_id, buffer] : buffer_queue_map) {
@@ -593,6 +639,183 @@ TEST_F(Mp2tStreamParserTest, MultipleSPSPPSBeforeSlice) {
   InitializeParser();
   ParseMpeg2TsFile("extra-nalu.ts", 2048);
   parser_->Flush();
+}
+
+TEST_F(Mp2tStreamParserTest, HasUnparsedData) {
+  InitializeParser();
+  scoped_refptr<DecoderBuffer> buffer = ReadTestDataFile("bear-1280x720.ts");
+  base::span<const uint8_t> ts_bytes(*buffer);
+
+  // Complete stream with explicit PES packet lengths.
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(ts_bytes, 2048));
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // Complete HLS stream ending with an unbounded (`pes_packet_length == 0`)
+  // video PES packet.
+  parser_->Flush();
+  scoped_refptr<DecoderBuffer> hls_buffer =
+      ReadTestDataFile("bear-1280x720-hls.ts");
+  base::span<const uint8_t> hls_bytes(*hls_buffer);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(hls_bytes, 2048));
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // Sub-packet (< 188 bytes) append leaves partial TS packet bytes queued.
+  parser_->Flush();
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(ts_bytes.first(100u), 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // 188-byte-aligned PAT packet declaring a section_length (255) that spans
+  // into a continuation packet.
+  const uint8_t kSplitPatHeader[] = {0x00, 0x00, 0xb0, 0xff, 0x00, 0x01};
+  auto split_pat_pkt =
+      MakeTsPacket(/*pid=*/0x0000, /*pusi=*/true, /*cc=*/0, kSplitPatHeader);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(split_pat_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // 188-byte-aligned PAT packet carrying only a 1-byte pointer_field (`0x00`)
+  // after adaptation stuffing, leaving `psi_byte_queue_` empty while waiting
+  // for the section header in the next packet.
+  const uint8_t kPointerOnlyPayload[] = {0x00};
+  auto pointer_only_pat_pkt = MakeTsPacket(/*pid=*/0x0000, /*pusi=*/true,
+                                           /*cc=*/0, kPointerOnlyPayload);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pointer_only_pat_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // In `bear-1280x720-hls.ts`, the first two TS packets are a complete PAT and
+  // PMT registering video PID 0x0101.
+  constexpr uint16_t kHlsVideoPid = 0x0101;
+  const base::span<const uint8_t> pat_and_pmt =
+      hls_bytes.first(2 * TsPacket::kPacketSize);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pat_and_pmt, 2048));
+  EXPECT_FALSE(parser_->HasUnparsedData());
+
+  // 188-byte-aligned PUSI=1 packet on video PID with an empty payload
+  // (adaptation-only) leaves the PES parser awaiting its header.
+  auto empty_pusi_pes_pkt = MakeTsPacket(kHlsVideoPid, /*pusi=*/true, /*cc=*/0,
+                                         base::span<const uint8_t>());
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(empty_pusi_pes_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+
+  // 188-byte-aligned truncated PES header (< 9 bytes) on video PID.
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pat_and_pmt, 2048));
+  const uint8_t kTruncatedPesHeader[] = {0x00, 0x00, 0x01, 0xe0,
+                                         0x00, 0x00, 0x80, 0x80};
+  auto truncated_pes_pkt =
+      MakeTsPacket(kHlsVideoPid, /*pusi=*/true, /*cc=*/0, kTruncatedPesHeader);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(truncated_pes_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+
+  // 188-byte-aligned unbounded PES header with `pes_header_data_length` (5)
+  // truncated mid-PTS.
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pat_and_pmt, 2048));
+  const uint8_t kTruncatedPtsPesHeader[] = {0x00, 0x00, 0x01, 0xe0, 0x00,
+                                            0x00, 0x80, 0x80, 0x05, 0x21};
+  auto truncated_pts_pkt = MakeTsPacket(kHlsVideoPid, /*pusi=*/true, /*cc=*/0,
+                                        kTruncatedPtsPesHeader);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(truncated_pts_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+
+  // 188-byte-aligned unbounded video PES header with 0 ES payload bytes.
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pat_and_pmt, 2048));
+  const uint8_t kHeaderOnlyVideoPes[] = {0x00, 0x00, 0x01, 0xe0, 0x00,
+                                         0x00, 0x80, 0x00, 0x00};
+  auto header_only_pes_pkt =
+      MakeTsPacket(kHlsVideoPid, /*pusi=*/true, /*cc=*/0, kHeaderOnlyVideoPes);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(header_only_pes_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+
+  // 188-byte-aligned unbounded PES packet with a non-video stream_id (0xbe).
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(pat_and_pmt, 2048));
+  const uint8_t kNonVideoUnboundedPes[] = {0x00, 0x00, 0x01, 0xbe, 0x00,
+                                           0x00, 0x80, 0x00, 0x00, 0xff};
+  auto non_video_pes_pkt = MakeTsPacket(kHlsVideoPid, /*pusi=*/true, /*cc=*/0,
+                                        kNonVideoUnboundedPes);
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(non_video_pes_pkt, 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+
+  // 188-byte-aligned bounded PES packet truncated before `pes_packet_length`
+  // bytes arrive (first 4 TS packets of `bear-1280x720.ts`).
+  EXPECT_TRUE(AppendAllDataThenParseInPieces(
+      ts_bytes.first(4 * TsPacket::kPacketSize), 2048));
+  EXPECT_TRUE(parser_->HasUnparsedData());
+  parser_->Flush();
+  EXPECT_FALSE(parser_->HasUnparsedData());
+}
+
+TEST_F(Mp2tStreamParserTest, MarkEndOfStreamFailureDropsRemainingBuffers) {
+  CreateNonStrictParser();
+  InitializeParser();
+
+  scoped_refptr<DecoderBuffer> data =
+      ReadTestDataFile("hls/hls_last_segment.ts");
+  ASSERT_TRUE(AppendAllDataThenParseInPieces(base::span(*data), 2048));
+
+  // Force NewBuffersCB to fail when MarkEndOfStream() flushes trapped frames.
+  fail_new_buffers_ = true;
+  EXPECT_FALSE(parser_->MarkEndOfStream());
+  EXPECT_EQ(failed_new_buffers_calls_, 1);
+
+  // Subsequent MarkEndOfStream() or Flush() calls must not re-emit the buffers
+  // that were already passed to NewBuffersCB.
+  int post_failure_frames = video_frame_count_ + audio_frame_count_;
+  fail_new_buffers_ = false;
+  EXPECT_TRUE(parser_->MarkEndOfStream());
+  parser_->Flush();
+  EXPECT_EQ(video_frame_count_ + audio_frame_count_, post_failure_frames);
+}
+
+TEST_F(Mp2tStreamParserTest, EmitFailurePreservesUnsentMidStreamConfig) {
+  CreateNonStrictParser();
+  InitializeParser();
+
+  scoped_refptr<DecoderBuffer> first = ReadTestDataFile("bear-1280x720.ts");
+  scoped_refptr<DecoderBuffer> second = ReadTestDataFile("hls/bear0.ts");
+
+  // Parse the beginning of bear-1280x720.ts (1280x720 H264 + AAC on PIDs
+  // 0x100/0x101) so the parser is initialized with its first config sent.
+  const size_t split =
+      (first->size() / 2 / TsPacket::kPacketSize) * TsPacket::kPacketSize;
+  ASSERT_TRUE(
+      AppendAllDataThenParseInPieces(base::span(*first).first(split), 2048));
+  ASSERT_EQ(config_count_, 1);
+
+  // Concatenate the remainder of bear-1280x720.ts and hls/bear0.ts (320x180
+  // H264 + AAC on the same PIDs 0x100/0x101) into one Parse() call so
+  // buffer_queue_chain_ holds both buffers for the already-sent config and a
+  // trailing unsent mid-stream config change.
+  std::vector<uint8_t> combined;
+  auto first_tail = base::span(*first).subspan(split);
+  auto second_span = base::span(*second);
+  combined.reserve(first_tail.size() + second_span.size());
+  combined.insert(combined.end(), first_tail.begin(), first_tail.end());
+  combined.insert(combined.end(), second_span.begin(), second_span.end());
+
+  fail_new_buffers_ = true;
+  ASSERT_TRUE(parser_->AppendToParseBuffer(combined));
+  EXPECT_EQ(parser_->Parse(static_cast<int>(combined.size())),
+            StreamParser::ParseStatus::kFailed);
+  EXPECT_EQ(failed_new_buffers_calls_, 1);
+  EXPECT_EQ(config_count_, 1);
+
+  // Flush() flushes trapped frames for the newer (unsent) config into the
+  // trailing entry of buffer_queue_chain_ and must drop them rather than
+  // emitting them without having sent their config.
+  int post_failure_frames = video_frame_count_ + audio_frame_count_;
+  fail_new_buffers_ = false;
+  parser_->Flush();
+  EXPECT_EQ(config_count_, 1);
+  EXPECT_EQ(video_frame_count_ + audio_frame_count_, post_failure_frames);
 }
 
 }  // namespace mp2t

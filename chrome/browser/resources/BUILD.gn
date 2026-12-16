@@ -4,9 +4,11 @@
 
 import("//build/config/chrome_build.gni")
 import("//chrome/browser/buildflags.gni")
+import("//chrome/browser/ttc/core/buildflags.gni")
 import("//chrome/common/features.gni")
 import("//components/compose/features.gni")
 import("//components/enterprise/buildflags/buildflags.gni")
+import("//components/on_device_translation/buildflags/features.gni")
 import("//components/safe_browsing/buildflags.gni")
 import("//content/browser/devtools/features.gni")
 import("//pdf/features.gni")
@@ -51,6 +53,7 @@ group("resources") {
     public_deps += [
       ":component_extension_resources",
       "contextual_tasks/extension:resources",
+      "glic/tab_picker:resources",
       "omnibox_internals/aim_eligibility_extension:resources",
     ]
     if (enable_webui_ntp) {
@@ -65,6 +68,9 @@ group("resources") {
       "about_sys:resources",
       "access_code_cast:resources",
       "actor_overlay:resources",
+      "actor_task/side_panel:resources",
+      "agent_permission_prompt:resources",
+      "agents_flyout:resources",
       "app_service_internals:resources",
       "autofill_ml_internals:resources",
       "certificate_manager:resources",
@@ -72,7 +78,6 @@ group("resources") {
       "contextual_cueing/internals:resources",
       "craft:resources",
       "data_sharing:resources",
-      "downloads:resources",
       "drive_picker_host:resources",
       "drive_picker_host/untrusted:resources",
       "feedback:resources",
@@ -94,16 +99,13 @@ group("resources") {
       "settings:resources",
       "settings_shared:resources",
       "side_panel/bookmarks:resources",
-      "side_panel/comments:resources",
       "side_panel/commerce:resources",
-      "side_panel/history:resources",
       "side_panel/history_clusters:resources",
       "side_panel/read_anything:resources",
       "side_panel/reading_list:resources",
       "side_panel/tabs_from_other_devices:resources",
       "signin:resources",
       "support_tool:resources",
-      "tab_group_home:resources",
       "tab_group_shared:resources",
       "tab_search:resources",
       "web_app_internals:resources",
@@ -126,7 +128,6 @@ group("resources") {
 
   if (is_chromeos) {
     public_deps += [
-      "ash/extended_updates:resources",
       "ash/inline_login:resources",
       "ash/settings:resources",
       "chromeos:resources",
@@ -165,7 +166,6 @@ group("resources") {
       "app_home:resources",
       "app_settings:resources",
       "browser_switch:resources",
-      "on_device_translation_internals:resources",
       "signin/history_sync_optin:resources",
       "updater:resources",
     ]
@@ -222,6 +222,10 @@ group("resources") {
     public_deps += [ "bookmarks:resources" ]
   }
 
+  if (enable_webui_downloads) {
+    public_deps += [ "downloads:resources" ]
+  }
+
   if (enable_webui_history) {
     public_deps += [ "history:resources" ]
   }
@@ -234,21 +238,36 @@ group("resources") {
     public_deps += [ "watermark:resources" ]
   }
 
-  if (safe_browsing_mode == 1) {
+  if (safe_browsing_mode != 0) {
     public_deps += [ "reset_password:resources" ]
   }
 }
 
 if (enable_webui_generate_code_cache) {
-  group("code_cache_resources") {
-    public_deps = [
-      "side_panel/bookmarks:code_cache_resources",
-      "side_panel/customize_chrome:code_cache_resources",
-      "side_panel/reading_list:code_cache_resources",
-      "side_panel/shared:code_cache_resources",
-      "side_panel/tabs_from_other_devices:code_cache_resources",
-      "webui_toolbar:code_cache_resources",
+  _code_cache_targets = [
+    "side_panel/bookmarks:code_cache_resources",
+    "side_panel/customize_chrome:code_cache_resources",
+    "side_panel/reading_list:code_cache_resources",
+    "side_panel/shared:code_cache_resources",
+    "side_panel/tabs_from_other_devices:code_cache_resources",
+    "webui_toolbar:code_cache_resources",
+  ]
+  if (enable_webui_ntp) {
+    _code_cache_targets += [
+      "new_tab_page:code_cache_resources",
+      "new_tab_page:eager_code_cache_resources",
     ]
+  }
+
+  group("code_cache_resources") {
+    public_deps = _code_cache_targets
+  }
+
+  group("code_cache_resources_pak") {
+    public_deps = []
+    foreach(_target, _code_cache_targets) {
+      public_deps += [ "${_target}_pak" ]
+    }
   }
 }
 
@@ -258,6 +277,7 @@ if (enable_extensions_core) {
 
     inputs = [
       "glic/extension/manifest.json",
+      "glic/extension/tab_picker.html",
       "network_speech_synthesis/mv3/audio.html",
       "network_speech_synthesis/mv3/audio.js",
       "network_speech_synthesis/mv3/service_worker.js",
@@ -265,28 +285,25 @@ if (enable_extensions_core) {
       "network_speech_synthesis/tts_extension.js",
       "reading_mode_gdocs_helper/content.js",
       "reading_mode_gdocs_helper/gdocs_script.js",
+      "$root_gen_dir/chrome/browser/resources/glic/extension/tab_picker_bundled/tab_picker.rollup.js",
       "$root_gen_dir/chrome/browser/resources/glic/extension/tsc/background.js",
+      "$root_gen_dir/chrome/browser/resources/glic/extension/tsc/color_scheme.js",
+      "$root_gen_dir/chrome/browser/resources/glic/extension/tsc/gemini_origins.js",
+      "$root_gen_dir/chrome/browser/resources/glic/extension/tsc/glic_context_uploader.js",
     ]
-
-    if (is_chrome_branded || enable_hangout_services_extension) {
-      inputs += [
-        "hangout_services/background.html",
-        "hangout_services/thunk.js",
-      ]
-    }
 
     if (is_mac) {
       inputs += [ "screen_sharing/toggle_animation.json" ]
     }
 
     defines = chrome_grit_defines
-    if (enable_hangout_services_extension) {
-      defines += [ "enable_hangout_services_extension" ]
-    }
 
     # Some resources within component_extension_resources.grd are generated at
     # build time so we include them as explicit dependencies here
-    deps = [ "//chrome/browser/resources/glic/extension:build_ts" ]
+    deps = [
+      "//chrome/browser/resources/glic/extension:build_ts",
+      "//chrome/browser/resources/glic/extension:bundle_tab_picker",
+    ]
 
     if (is_chromeos) {
       inputs += [
@@ -374,24 +391,6 @@ if (!is_android) {
     output_dir = "$root_gen_dir/chrome"
   }
 
-  if (is_chromeos) {
-    grit("office_web_app_resources") {
-      source = "office_web_app/resources.grd"
-      inputs = [ "office_web_app/icons/office_192.png" ]
-      defines = chrome_grit_defines
-      outputs = [
-        "grit/office_web_app_resources.h",
-        "grit/office_web_app_resources_map.cc",
-        "grit/office_web_app_resources_map.h",
-        "office_web_app_resources.pak",
-      ]
-      output_dir = "$root_gen_dir/chrome"
-
-      # TODO(crbug.com/584115494): Remove once grit() adds this dependency.
-      public_deps = [ "//ui/base:webui_resource_path" ]
-    }
-  }
-
   if (is_chrome_branded) {
     grit("preinstalled_web_apps_resources") {
       source = "preinstalled_web_apps/resources.grd"
@@ -427,6 +426,7 @@ if (!is_android) {
 group("dev_ui_resources") {
   public_deps = [
     "accessibility:resources",
+    "actor_internals/tasks_viewer:resources",
     "bluetooth_internals:resources",
     "browser_actuator_internals:resources",
     "components:resources",
@@ -451,7 +451,6 @@ group("dev_ui_resources") {
     "//components/download/resources/download_internals:resources",
     "//components/enterprise/connectors/resources",
     "//components/gcm_driver/resources",
-    "//components/history_clusters/history_clusters_internals/resources",
     "//components/metrics/debug:resources",
     "//components/net_log/resources",
     "//components/notebooks/internals/webui/resources",
@@ -506,6 +505,10 @@ group("dev_ui_resources") {
     public_deps += [ "//chrome/browser/resources/sandbox_internals:resources" ]
   }
 
+  if (enable_on_device_translation && !is_chromeos) {
+    public_deps += [ "on_device_translation_internals:resources" ]
+  }
+
   if (enable_session_service) {
     public_deps += [ "tab_strip_internals:resources" ]
   }
@@ -516,6 +519,7 @@ repack("dev_ui_paks") {
 
   sources = [
     "$root_gen_dir/chrome/accessibility_resources.pak",
+    "$root_gen_dir/chrome/actor_internals_tasks_viewer_resources.pak",
     "$root_gen_dir/chrome/bluetooth_internals_resources.pak",
     "$root_gen_dir/chrome/browser_actuator_internals_resources.pak",
     "$root_gen_dir/chrome/components_resources.pak",
@@ -541,7 +545,6 @@ repack("dev_ui_paks") {
     "$root_gen_dir/components/dev_ui_components_resources.pak",
     "$root_gen_dir/components/download_internals_resources.pak",
     "$root_gen_dir/components/gcm_internals_resources.pak",
-    "$root_gen_dir/components/history_clusters_internals_resources.pak",
     "$root_gen_dir/components/metrics_internals_resources.pak",
     "$root_gen_dir/components/net_export_resources.pak",
     "$root_gen_dir/components/notebooks_internals_resources.pak",
@@ -594,6 +597,11 @@ repack("dev_ui_paks") {
     sources += [ "$root_gen_dir/chrome/sandbox_internals_resources.pak" ]
   }
 
+  if (enable_on_device_translation && !is_chromeos) {
+    sources +=
+        [ "$root_gen_dir/chrome/on_device_translation_internals_resources.pak" ]
+  }
+
   if (enable_session_service) {
     sources += [ "$root_gen_dir/chrome/tab_strip_internals_resources.pak" ]
   }
@@ -607,5 +615,10 @@ repack("dev_ui_paks") {
     # Put this here instead of in :dev_ui_resources so that //chrome/browser
     # C++ compiles don't unnecessarily wait on building devtools_resources.
     deps += [ "//content/browser/devtools:devtools_resources" ]
+  }
+
+  if (enable_ttc_debug_tools) {
+    sources += [ "$root_gen_dir/chrome/ttc_debug_resources.pak" ]
+    deps += [ "//chrome/browser/ttc/debug/resources" ]
   }
 }

@@ -10,7 +10,8 @@
 #import "ios/chrome/browser/contextual_panel/ui/trait_collection_change_delegate.h"
 #import "ios/chrome/browser/contextual_panel/utils/contextual_panel_metrics.h"
 #import "ios/chrome/browser/shared/public/commands/contextual_sheet_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
+#import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
+#import "ios/chrome/browser/shared/ui/util/named_guide.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
@@ -28,6 +29,9 @@ const CGFloat kHeightAnimationDuration = 0.3;
 
 // Radius of the 2 top corners on the sheet.
 const CGFloat kTopCornerRadius = 10;
+
+// Portion of the content area's width that the sheet takes in compact height.
+constexpr CGFloat kCompactHeightWidthMultiplier = 0.66;
 
 }  // namespace
 
@@ -90,29 +94,36 @@ const CGFloat kTopCornerRadius = 10;
     return;
   }
 
-  // Position the view inside its parent.
+  // Position the view inside its parent. Horizontally, follow the content area
+  // guide when there is one: it keeps the sheet out of the vertical bar column
+  // (iPhone Duo folded), where the vertical sidebar would cover the sheet's
+  // trailing edge, and matches the parent's width otherwise.
+  UIView* superview = self.view.superview;
+  NamedGuide* contentAreaGuide = [NamedGuide guideWithName:kContentAreaGuide
+                                                      view:superview];
+  id<LayoutGuideProvider> horizontalGuide =
+      contentAreaGuide ? contentAreaGuide : superview;
   [NSLayoutConstraint activateConstraints:@[
-    [self.view.bottomAnchor
-        constraintEqualToAnchor:self.view.superview.bottomAnchor],
+    [self.view.bottomAnchor constraintEqualToAnchor:superview.bottomAnchor],
     [self.view.centerXAnchor
-        constraintEqualToAnchor:self.view.superview.centerXAnchor],
+        constraintEqualToAnchor:horizontalGuide.centerXAnchor],
   ]];
 
   _widthConstraint = [self.view.widthAnchor
-      constraintEqualToAnchor:self.view.superview.widthAnchor];
+      constraintEqualToAnchor:horizontalGuide.widthAnchor];
   _widthConstraint.active =
       self.traitCollection.verticalSizeClass != UIUserInterfaceSizeClassCompact;
 
   _compactHeightWidthConstraint = [self.view.widthAnchor
-      constraintEqualToAnchor:self.view.superview.widthAnchor
-                   multiplier:0.66];
+      constraintEqualToAnchor:horizontalGuide.widthAnchor
+                   multiplier:kCompactHeightWidthMultiplier];
   _compactHeightWidthConstraint.active =
       self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
 
   CGFloat initialHeight =
       (self.traitCollection.verticalSizeClass ==
        UIUserInterfaceSizeClassCompact)
-          ? self.view.superview.frame.size.height - kLargeDetentTopMargin
+          ? superview.frame.size.height - kLargeDetentTopMargin
           : [self mediumDetentHeight];
   _heightConstraint =
       [self.view.heightAnchor constraintEqualToConstant:initialHeight];
@@ -123,10 +134,6 @@ const CGFloat kTopCornerRadius = 10;
        withTransitionCoordinator:
            (id<UIViewControllerTransitionCoordinator>)coordinator {
   [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-
-  if (!IsUseSceneViewControllerEnabled()) {
-    return;
-  }
 
   __weak __typeof(self) weakSelf = self;
   [coordinator
@@ -330,28 +337,9 @@ const CGFloat kTopCornerRadius = 10;
 - (void)updateUIOnTraitChange {
   [self.traitCollectionDelegate traitCollectionDidChangeForViewController:self];
 
-  // Return early if kUseSceneViewController is enabled. SceneViewController
-  // uses constraints rather than auto layout and the superview's frame will not
-  // be updated until a layout pass, which will happen after the trait change.
-  // When enabled, size changes will be handled in `viewWillTransitionToSize`.
-  if (IsUseSceneViewControllerEnabled()) {
-    return;
-  }
-
-  // It's possible that changing the trait collection removes this view from
-  // the view hierarchy, so only do the remaining updates if it's still here.
-  if (!self.view.superview) {
-    return;
-  }
-
-  [self
-      animateHeightConstraintToConstant:[self
-                                            restingHeightWithSheetVelocity:0]];
-
-  _widthConstraint.active =
-      self.traitCollection.verticalSizeClass != UIUserInterfaceSizeClassCompact;
-  _compactHeightWidthConstraint.active =
-      self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+  // Size changes are handled in `viewWillTransitionToSize:`, since the
+  // superview's frame is only updated by the layout pass that follows the
+  // trait change.
 }
 
 @end

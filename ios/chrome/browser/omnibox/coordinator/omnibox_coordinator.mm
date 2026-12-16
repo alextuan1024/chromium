@@ -45,6 +45,7 @@
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
+#import "ios/chrome/browser/shared/model/pasteboard/pasteboard_service_factory.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
@@ -56,6 +57,7 @@
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/toolbar_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/features/system_flags.h"
 #import "ios/chrome/browser/url_loading/model/image_search_param_generator.h"
@@ -208,16 +210,16 @@
   _keyboardMediator.layoutGuideCenter = LayoutGuideCenterForBrowser(browser);
   // TODO(crbug.com/40670043): Use HandlerForProtocol after commands protocol
   // clean up.
-  _keyboardMediator.browserCoordinatorCommandsHandler =
-      static_cast<id<BrowserCoordinatorCommands>>(
-          browser->GetCommandDispatcher());
+  _keyboardMediator.voiceSearchHandler =
+      static_cast<id<VoiceSearchCommands>>(browser->GetCommandDispatcher());
   _keyboardMediator.omniboxTextInput = textInput;
   _keyboardMediator.delegate = self;
 
   _omniboxTextController = [[OmniboxTextController alloc]
       initWithOmniboxClient:_client.get()
            omniboxTextModel:_omniboxTextModel.get()
-        presentationContext:_presentationContext];
+        presentationContext:_presentationContext
+          pasteboardService:PasteboardServiceFactory::GetForProfile(profile)];
   _omniboxTextController.delegate = mediator;
   _omniboxTextController.focusDelegate = self.focusDelegate;
   _omniboxTextController.omniboxAutocompleteController =
@@ -226,7 +228,7 @@
   _omniboxAutocompleteController.omniboxTextController = _omniboxTextController;
   _omniboxAutocompleteController.omniboxMetricsRecorder =
       _omniboxMetricsRecorder;
-  _omniboxAutocompleteController.lensHander = self.mediator;
+  _omniboxAutocompleteController.lensHandler = self.mediator;
 
   _omniboxMetricsRecorder.omniboxAutocompleteController =
       _omniboxAutocompleteController;
@@ -241,6 +243,7 @@
       HandlerForProtocol(dispatcher, BrowserCoordinatorCommands);
   annotator.quickDeleteHandler =
       HandlerForProtocol(dispatcher, QuickDeleteCommands);
+  annotator.incognito = incognito;
 
   AutocompleteResultWrapper* autocompleteResultWrapper =
       [[AutocompleteResultWrapper alloc]

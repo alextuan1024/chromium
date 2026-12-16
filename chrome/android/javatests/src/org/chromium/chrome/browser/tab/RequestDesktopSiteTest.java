@@ -26,17 +26,14 @@ import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.base.test.util.Restriction;
-import org.chromium.chrome.R;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataBridge;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataType;
 import org.chromium.chrome.browser.browsing_data.TimePeriod;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
-import org.chromium.chrome.browser.profiles.ProfileManager;
-import org.chromium.chrome.browser.ui.appmenu.AppMenuObserver;
-import org.chromium.chrome.browser.ui.appmenu.AppMenuTestSupport;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.content_settings.ContentSettingsType;
 import org.chromium.components.feature_engagement.Tracker;
@@ -51,7 +48,7 @@ import java.util.concurrent.TimeoutException;
 public class RequestDesktopSiteTest {
     private static final String URL_1 = "https://www.chromium.org/";
     private static final String URL_2 = "https://www.example.com/";
-    private CallbackHelper mMenuObserver;
+    private WebPageStation mPage;
 
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
 
@@ -68,21 +65,7 @@ public class RequestDesktopSiteTest {
         Mockito.doReturn(false)
                 .when(mMockTracker)
                 .shouldTriggerHelpUi(ArgumentMatchers.anyString());
-        mActivityTestRule.startOnBlankPage();
-        mMenuObserver = new CallbackHelper();
-        mActivityTestRule
-                .getAppMenuCoordinator()
-                .getAppMenuHandler()
-                .addObserver(
-                        new AppMenuObserver() {
-                            @Override
-                            public void onMenuVisibilityChanged(boolean isVisible) {
-                                mMenuObserver.notifyCalled();
-                            }
-
-                            @Override
-                            public void onMenuHighlightChanged(boolean highlighting) {}
-                        });
+        mPage = mActivityTestRule.startOnBlankPage();
     }
 
     @After
@@ -91,7 +74,7 @@ public class RequestDesktopSiteTest {
         CallbackHelper helper = new CallbackHelper();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    BrowsingDataBridge.getForProfile(ProfileManager.getLastUsedRegularProfile())
+                    BrowsingDataBridge.getForProfile(mActivityTestRule.getProfile(false))
                             .clearBrowsingData(
                                     helper::notifyCalled,
                                     new int[] {BrowsingDataType.SITE_SETTINGS},
@@ -103,22 +86,17 @@ public class RequestDesktopSiteTest {
     @Test
     @SmallTest
     public void testGlobalSiteSettingsAndException() throws TimeoutException {
-        Tab tab = mActivityTestRule.loadUrlInNewTab(URL_1);
+        WebPageStation page = mPage.openNewTabFast().loadWebPageProgrammatically(URL_1);
+        Tab tab = page.getTab();
         // Explicitly set the global setting to mobile to avoid flakiness.
         updateGlobalSetting(tab, false);
         assertUsingDesktopUserAgent(
                 tab, false, "User agent should be mobile according to global site settings.");
 
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AppMenuTestSupport.showAppMenu(
-                            mActivityTestRule.getAppMenuCoordinator(), null, false);
-                });
-        mMenuObserver.waitForCallback(0);
         HistogramWatcher histogramExpectation =
                 HistogramWatcher.newSingleRecordWatcher(
                         "Android.RequestDesktopSite.UserSwitchToDesktop", true);
-        toggleFromAppMenu(tab);
+        page.openRegularTabAppMenu().toggleDesktopSite();
         assertUsingDesktopUserAgent(
                 tab, true, "User agent should be desktop according to site settings.");
         histogramExpectation.assertExpected();
@@ -136,7 +114,8 @@ public class RequestDesktopSiteTest {
     @Test
     @SmallTest
     public void testUnsetPerTabSettings() throws TimeoutException {
-        Tab tab = mActivityTestRule.loadUrlInNewTab(URL_1);
+        WebPageStation page = mPage.openNewTabFast().loadWebPageProgrammatically(URL_1);
+        Tab tab = page.getTab();
         // Explicitly set the global setting to mobile to avoid flakiness.
         updateGlobalSetting(tab, false);
         assertUsingDesktopUserAgent(
@@ -145,13 +124,7 @@ public class RequestDesktopSiteTest {
                 "Tab layout should be <Mobile>, while global settings is <Mobile> and tab level"
                         + " settings is <Default>.");
 
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AppMenuTestSupport.showAppMenu(
-                            mActivityTestRule.getAppMenuCoordinator(), null, false);
-                });
-        mMenuObserver.waitForCallback(0);
-        toggleFromAppMenu(tab);
+        page.openRegularTabAppMenu().toggleDesktopSite();
         assertUsingDesktopUserAgent(
                 tab,
                 true,
@@ -172,7 +145,7 @@ public class RequestDesktopSiteTest {
                 "Tab layout should be <Desktop>, while global settings is <Mobile> and tab level"
                         + " settings is <Desktop>.");
 
-        toggleFromAppMenu(tab);
+        page.openRegularTabAppMenu().toggleDesktopSite();
         assertUsingDesktopUserAgent(
                 tab,
                 false,
@@ -190,7 +163,8 @@ public class RequestDesktopSiteTest {
     @Test
     @SmallTest
     public void testGlobalAndPerTabSettings() throws TimeoutException {
-        Tab tab = mActivityTestRule.loadUrlInNewTab(URL_1);
+        WebPageStation page = mPage.openNewTabFast().loadWebPageProgrammatically(URL_1);
+        Tab tab = page.getTab();
         updateGlobalSetting(tab, true);
         assertUsingDesktopUserAgent(
                 tab,
@@ -198,13 +172,7 @@ public class RequestDesktopSiteTest {
                 "Tab layout should be <Desktop>, while global settings is <Desktop> and tab level"
                         + " settings is <Default>.");
 
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AppMenuTestSupport.showAppMenu(
-                            mActivityTestRule.getAppMenuCoordinator(), null, false);
-                });
-        mMenuObserver.waitForCallback(0);
-        toggleFromAppMenu(tab);
+        page.openRegularTabAppMenu().toggleDesktopSite();
         assertUsingDesktopUserAgent(
                 tab,
                 false,
@@ -218,7 +186,7 @@ public class RequestDesktopSiteTest {
                 "Tab layout should be <Mobile>, while global settings is <Mobile> and tab level"
                         + " settings is <Mobile>.");
 
-        toggleFromAppMenu(tab);
+        page.openRegularTabAppMenu().toggleDesktopSite();
         assertUsingDesktopUserAgent(
                 tab,
                 true,
@@ -241,16 +209,6 @@ public class RequestDesktopSiteTest {
                     WebsitePreferenceBridge.setContentSettingEnabled(
                             tab.getProfile(), ContentSettingsType.REQUEST_DESKTOP_SITE, setting);
                     tab.reload();
-                });
-        CriteriaHelper.pollUiThread(() -> Criteria.checkThat(tab.isLoading(), Matchers.is(false)));
-    }
-
-    private void toggleFromAppMenu(Tab tab) {
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AppMenuTestSupport.callOnItemClick(
-                            mActivityTestRule.getAppMenuCoordinator(),
-                            R.id.request_desktop_site_id);
                 });
         CriteriaHelper.pollUiThread(() -> Criteria.checkThat(tab.isLoading(), Matchers.is(false)));
     }

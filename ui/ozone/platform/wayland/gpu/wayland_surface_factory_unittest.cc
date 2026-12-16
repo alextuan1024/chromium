@@ -16,6 +16,7 @@
 
 #include "base/containers/flat_map.h"
 #include "base/containers/queue.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -27,6 +28,8 @@
 #include "components/viz/common/resources/shared_image_format.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkSurface.h"
 #include "ui/gfx/buffer_types.h"
 #include "ui/gfx/geometry/rect_conversions.h"
@@ -999,6 +1002,54 @@ TEST_P(WaylandSurfaceFactoryTest, Canvas) {
   // SkSurface above.
 }
 
+// Checks that a scale change that keeps the size in pixels (e.g. a display
+// scale change while the window keeps its pixel size) applies to the next
+// frame.
+TEST_P(WaylandSurfaceFactoryTest, CanvasScaleChangeWithoutResize) {
+  auto canvas = CreateCanvas(widget_);
+  ASSERT_TRUE(canvas);
+
+  const gfx::Size size_px(200, 100);
+  const gfx::Rect damage(5, 10, 20, 15);
+  const uint32_t surface_id = window_->root_surface()->get_surface_id();
+  for (float scale_factor : {1.f, 2.f}) {
+    canvas->ResizeCanvas(size_px, scale_factor);
+    ASSERT_TRUE(canvas->GetCanvas());
+
+    const gfx::Rect expected_damage =
+        gfx::ScaleToEnclosingRect(damage, 1.f / scale_factor);
+    PostToServerAndWait([surface_id, expected_damage,
+                         scale_factor](wl::TestWaylandServerThread* server) {
+      auto* mock_surface = server->GetObject<wl::MockSurface>(surface_id);
+      if (mock_surface->fractional_scale()) {
+        mock_surface->fractional_scale()->SendPreferredScale(scale_factor);
+      }
+      Expectation damage =
+          EXPECT_CALL(*mock_surface,
+                      Damage(expected_damage.x(), expected_damage.y(),
+                             expected_damage.width(), expected_damage.height()))
+              .Times(1);
+      Expectation attach = EXPECT_CALL(*mock_surface, Attach(_, 0, 0)).Times(1);
+      EXPECT_CALL(*mock_surface, Commit()).After(damage, attach);
+    });
+
+    canvas->PresentCanvas(damage);
+    base::RunLoop run_loop;
+    canvas->OnSwapBuffers(
+        base::IgnoreArgs<const gfx::Size&>(run_loop.QuitClosure()),
+        gfx::FrameData());
+    run_loop.Run();
+
+    PostToServerAndWait([surface_id](wl::TestWaylandServerThread* server) {
+      auto* mock_surface = server->GetObject<wl::MockSurface>(surface_id);
+      auto* buffer_resource = mock_surface->attached_buffer();
+      ASSERT_TRUE(buffer_resource);
+      mock_surface->ReleaseBuffer(buffer_resource);
+      mock_surface->SendFrameCallback();
+    });
+  }
+}
+
 TEST_P(WaylandSurfaceFactoryTest, CanvasResize) {
   auto canvas = CreateCanvas(widget_);
   ASSERT_TRUE(canvas);
@@ -1035,6 +1086,61 @@ TEST_P(WaylandSurfaceFactoryTest, CanvasResize) {
     EXPECT_EQ(wl_shm_buffer_get_width(buffer), 100);
     EXPECT_EQ(wl_shm_buffer_get_height(buffer), 50);
   });
+}
+
+// Checks that a recycled canvas buffer holds the latest frame's content before
+// it is painted, also outside of the region that is going to be repainted.
+TEST_P(WaylandSurfaceFactoryTest, CanvasRecycledBufferUpToDateBeforePaint) {
+  auto canvas = CreateCanvas(widget_);
+  ASSERT_TRUE(canvas);
+  canvas->ResizeCanvas(gfx::Size(100, 100), 1);
+  const uint32_t surface_id = window_->root_surface()->get_surface_id();
+
+  auto read_pixel = [](SkCanvas* sk_canvas, int x, int y) {
+    SkBitmap bitmap;
+    bitmap.allocN32Pixels(1, 1);
+    EXPECT_TRUE(sk_canvas->readPixels(bitmap, x, y));
+    return bitmap.getColor(0, 0);
+  };
+  auto present = [&](const gfx::Rect& damage) {
+    canvas->PresentCanvas(damage);
+    base::RunLoop run_loop;
+    canvas->OnSwapBuffers(
+        base::IgnoreArgs<const gfx::Size&>(run_loop.QuitClosure()),
+        gfx::FrameData());
+    run_loop.Run();
+    PostToServerAndWait([surface_id](wl::TestWaylandServerThread* server) {
+      auto* mock_surface = server->GetObject<wl::MockSurface>(surface_id);
+      mock_surface->ReleaseBuffer(mock_surface->attached_buffer());
+      mock_surface->SendFrameCallback();
+    });
+  };
+
+  // Frame 1 paints the first buffer red, frame 2 the second buffer green.
+  SkCanvas* sk_canvas1 = canvas->GetCanvas();
+  ASSERT_TRUE(sk_canvas1);
+  sk_canvas1->clear(SK_ColorRED);
+  present(gfx::Rect(0, 0, 100, 100));
+
+  SkCanvas* sk_canvas2 = canvas->GetCanvas();
+  ASSERT_TRUE(sk_canvas2);
+  ASSERT_NE(sk_canvas1, sk_canvas2);
+  sk_canvas2->clear(SK_ColorGREEN);
+  present(gfx::Rect(0, 0, 100, 100));
+
+  // Frame 3 reuses the first buffer, which must already show frame 2.
+  ASSERT_EQ(sk_canvas1, canvas->GetCanvas());
+  EXPECT_EQ(SK_ColorGREEN, read_pixel(sk_canvas1, 75, 50));
+  sk_canvas1->save();
+  sk_canvas1->clipIRect(SkIRect::MakeWH(50, 100));
+  sk_canvas1->clear(SK_ColorBLUE);
+  sk_canvas1->restore();
+  present(gfx::Rect(0, 0, 50, 100));
+
+  // Frame 4 reuses the second buffer, which must show frame 3.
+  ASSERT_EQ(sk_canvas2, canvas->GetCanvas());
+  EXPECT_EQ(SK_ColorBLUE, read_pixel(sk_canvas2, 25, 50));
+  EXPECT_EQ(SK_ColorGREEN, read_pixel(sk_canvas2, 75, 50));
 }
 
 // Checks that buffer swap ack is called only after Wayland calls OnSubmission.
@@ -1561,10 +1667,11 @@ TEST_P(WaylandSurfaceFactoryTest, ConcurrentBufferIDAllocation) {
 
 // When the compositor advertises `DRM_FORMAT_MOD_INVALID` and allocation with
 // the advertised explicit modifiers fails, the buffer is allocated without
-// modifiers. If the driver then reports a modifier the compositor did not
-// advertise (e.g. `DRM_FORMAT_MOD_LINEAR` on virgl), the buffer must be
-// submitted with `DRM_FORMAT_MOD_INVALID` instead. Otherwise, the compositor
-// may reject the buffer.
+// modifiers. The modifier the driver then reports can't be trusted (e.g.
+// `DRM_FORMAT_MOD_LINEAR` on virgl, or for a tiled buffer on drivers without
+// modifier support), so the buffer must be submitted with
+// `DRM_FORMAT_MOD_INVALID` instead. Otherwise, the compositor may reject the
+// buffer or import it with the wrong layout.
 TEST_P(WaylandSurfaceFactoryTest, ImplicitModifierFallbackWlBufferModifier) {
   gl::SetGLImplementation(gl::kGLImplementationEGLGLES2);
 
@@ -1589,8 +1696,9 @@ TEST_P(WaylandSurfaceFactoryTest, ImplicitModifierFallbackWlBufferModifier) {
       // Only implicit modifiers are advertised (e.g. Mir on virgl): the
       // driver-reported `DRM_FORMAT_MOD_LINEAR` is not advertised.
       {{DRM_FORMAT_MOD_INVALID}, DRM_FORMAT_MOD_INVALID},
-      // The driver-reported modifier is advertised, so it is sent as is.
-      {{DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}, DRM_FORMAT_MOD_LINEAR},
+      // The driver-reported modifier is advertised, but allocation with it
+      // failed (e.g. wlroots on drivers without modifier support).
+      {{DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}, DRM_FORMAT_MOD_INVALID},
   };
 
   for (const auto& test_case : kTestCases) {

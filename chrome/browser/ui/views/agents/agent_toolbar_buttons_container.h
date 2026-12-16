@@ -1,0 +1,153 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef CHROME_BROWSER_UI_VIEWS_AGENTS_AGENT_TOOLBAR_BUTTONS_CONTAINER_H_
+#define CHROME_BROWSER_UI_VIEWS_AGENTS_AGENT_TOOLBAR_BUTTONS_CONTAINER_H_
+
+#include <optional>
+#include <vector>
+
+#include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
+#include "base/scoped_observation.h"
+#include "chrome/browser/agents/agent_service.h"
+#include "chrome/browser/ui/views/agents/agent_flyout_bubble_controller.h"
+#include "extensions/common/extension_id.h"
+#include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/gfx/geometry/insets.h"
+#include "ui/views/bubble/bubble_border.h"
+#include "ui/views/view.h"
+
+class BrowserWindowInterface;
+
+namespace views {
+class BoxLayout;
+}  // namespace views
+
+namespace agents {
+
+class AgentButtonBase;
+
+// Holds one agent button per agent, and the window's agent flyout so that at
+// most one flyout is open or loading at a time. Self-contained so that it can
+// be placed in either the toolbar or the horizontal tab strip.
+class AgentToolbarButtonsContainer : public views::View,
+                                     public AgentService::Observer {
+  METADATA_HEADER(AgentToolbarButtonsContainer, views::View)
+
+ public:
+  enum class Style {
+    kToolbar,
+    kTabStrip,
+  };
+
+  AgentToolbarButtonsContainer(BrowserWindowInterface* browser,
+                               AgentService& agent_service,
+                               Style style = Style::kToolbar);
+  AgentToolbarButtonsContainer(const AgentToolbarButtonsContainer&) = delete;
+  AgentToolbarButtonsContainer& operator=(const AgentToolbarButtonsContainer&) =
+      delete;
+  ~AgentToolbarButtonsContainer() override;
+
+  // Controls whether this container is allowed to be shown when agents exist.
+  // Used to keep the toolbar and tab strip containers mutually exclusive.
+  void SetCanShow(bool can_show);
+  bool can_show() const { return can_show_; }
+
+  // Applies vertical border insets (and matching between-button spacing) for
+  // tab strip buttons so they align with TabStripGlicButton.
+  void UpdateButtonBorders(const gfx::Insets& border_insets);
+
+  // Sets the bubble arrow alignment used by the flyout bubble.
+  void SetFlyoutArrow(views::BubbleBorder::Arrow arrow);
+
+  // Shows the flyout for `button`'s agent, anchored to `button`, replacing any
+  // other agent's flyout, and marks that agent's completed conversations seen.
+  // When `persistent` is false, the flyout doesn't take focus and closes when
+  // the pointer leaves both `button` and the flyout. When `persistent` is true,
+  // it stays open until explicitly dismissed.
+  void ShowFlyout(AgentButtonBase* button, bool persistent = false);
+
+  // Toggles the persistent flyout for `button`'s agent. If a hover flyout is
+  // currently showing for this agent, promotes it to persistent instead of
+  // closing it.
+  void ToggleFlyout(AgentButtonBase* button);
+
+  // Returns whether a persistent flyout is currently showing for
+  // `extension_id`, or was just dismissed by losing focus (e.g. on mouse press
+  // over the anchor button).
+  bool IsPersistentFlyoutShowingOrRecentlyDismissed(
+      const extensions::ExtensionId& extension_id) const;
+
+  // Forwards a flyout action (such as starting a new conversation or chatting
+  // about the active tab) to the agent's extension.
+  void NotifyFlyoutAction(const extensions::ExtensionId& extension_id,
+                          const AgentService::FlyoutAction& action);
+
+  // Marks all unseen completed conversations for `extension_id` as seen.
+  void MarkConversationsSeen(const extensions::ExtensionId& extension_id);
+
+  // Closes the flyout if it is showing.
+  void CloseFlyout();
+
+  // Returns whether this container currently hosts a button for `extension_id`.
+  bool HasButtonFor(const extensions::ExtensionId& extension_id) const;
+
+  const std::optional<extensions::ExtensionId>& active_side_panel_extension_id()
+      const {
+    return active_side_panel_extension_id_;
+  }
+
+  // Marks `extension_id`'s button as having an active side panel, clearing any
+  // previously active button. Pass std::nullopt to clear all buttons.
+  void SetActiveSidePanelExtensionId(
+      std::optional<extensions::ExtensionId> extension_id);
+
+  // Clears the active side panel state if it currently matches `extension_id`.
+  void ClearActiveSidePanelExtensionId(
+      const extensions::ExtensionId& extension_id);
+
+  AgentFlyoutBubbleController& flyout_for_testing() { return flyout_; }
+
+  // views::View:
+  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
+  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+
+ private:
+  // Updates container visibility from `can_show_` and whether any agents exist.
+  void UpdateVisibility();
+
+  // Closes the flyout and cancels pending hovers if the buttons aren't drawn,
+  // e.g. when switching between the toolbar and tab strip or running out of
+  // space, so that the flyout never anchors to an invisible button.
+  void MaybeCloseFlyoutWhenHidden();
+
+  // AgentService::Observer:
+  void OnAgentsChanged() override;
+
+  // Recreates the buttons if the set of agents changed, and otherwise updates
+  // them in place so that an open flyout isn't disturbed.
+  void UpdateButtons();
+
+  // Applies `active_side_panel_extension_id_` to all current buttons.
+  void UpdateActiveSidePanelButton();
+
+  const raw_ptr<BrowserWindowInterface> browser_;
+  const raw_ref<AgentService> agent_service_;
+  const Style style_;
+  raw_ptr<views::BoxLayout> layout_manager_ = nullptr;
+  bool can_show_ = true;
+  gfx::Insets button_border_insets_;
+  // Non-owning pointers to the child views owned by this View. Cleared before
+  // RemoveAllChildViews().
+  std::vector<raw_ptr<AgentButtonBase>> buttons_;
+  AgentFlyoutBubbleController flyout_;
+  std::optional<extensions::ExtensionId> active_side_panel_extension_id_;
+  base::ScopedObservation<AgentService, AgentService::Observer>
+      agent_service_observation_{this};
+};
+
+}  // namespace agents
+
+#endif  // CHROME_BROWSER_UI_VIEWS_AGENTS_AGENT_TOOLBAR_BUTTONS_CONTAINER_H_

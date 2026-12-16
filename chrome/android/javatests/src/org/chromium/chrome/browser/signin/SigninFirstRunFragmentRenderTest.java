@@ -17,7 +17,6 @@ import static org.chromium.base.test.transit.ViewFinder.waitForView;
 
 import android.content.res.Configuration;
 
-import androidx.appcompat.app.AppCompatDelegate;
 import androidx.test.filters.MediumTest;
 import androidx.test.runner.lifecycle.Stage;
 
@@ -33,7 +32,6 @@ import org.mockito.junit.MockitoRule;
 import org.chromium.base.Promise;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.supplier.OneshotSupplierImpl;
-import org.chromium.base.test.BaseActivityTestRule;
 import org.chromium.base.test.params.ParameterAnnotations;
 import org.chromium.base.test.params.ParameterProvider;
 import org.chromium.base.test.params.ParameterSet;
@@ -70,7 +68,7 @@ import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.components.user_prefs.UserPrefsJni;
 import org.chromium.content_public.browser.test.NativeLibraryTestUtils;
 import org.chromium.ui.base.DeviceFormFactor;
-import org.chromium.ui.test.util.BlankUiTestActivity;
+import org.chromium.ui.test.util.AutoResetBlankUiTestActivityRule;
 import org.chromium.ui.test.util.DeviceRestriction;
 import org.chromium.ui.test.util.RenderTestRule;
 
@@ -116,13 +114,13 @@ public class SigninFirstRunFragmentRenderTest {
     public final SigninTestRule mSigninTestRule = SigninTestRule.createWithCleanups();
 
     @Rule(order = 1)
-    public BaseActivityTestRule<BlankUiTestActivity> mActivityTestRule =
-            new BaseActivityTestRule<>(BlankUiTestActivity.class);
+    public final AutoResetBlankUiTestActivityRule mActivityTestRule =
+            new AutoResetBlankUiTestActivityRule();
 
     @Rule
     public final RenderTestRule mRenderTestRule =
             RenderTestRule.Builder.withPublicCorpus()
-                    .setRevision(6)
+                    .setRevision(7)
                     .setBugComponent(RenderTestRule.Component.UI_BROWSER_FIRST_RUN)
                     .build();
 
@@ -139,13 +137,7 @@ public class SigninFirstRunFragmentRenderTest {
 
     @ParameterAnnotations.UseMethodParameterBefore(NightModeAndOrientationParameterProvider.class)
     public void setupNightModeAndDeviceOrientation(boolean nightModeEnabled, int orientation) {
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AppCompatDelegate.setDefaultNightMode(
-                            nightModeEnabled
-                                    ? AppCompatDelegate.MODE_NIGHT_YES
-                                    : AppCompatDelegate.MODE_NIGHT_NO);
-                });
+        mActivityTestRule.setNightModeEnabled(nightModeEnabled);
         mRenderTestRule.setNightModeEnabled(nightModeEnabled);
         mRenderTestRule.setVariantPrefix(
                 orientation == Configuration.ORIENTATION_PORTRAIT ? "Portrait" : "Landscape");
@@ -199,7 +191,6 @@ public class SigninFirstRunFragmentRenderTest {
                 () -> {
                     LocalStatePrefs.get().clearPref(Pref.FORCE_BROWSER_SIGNIN);
                 });
-        ActivityTestUtils.clearActivityOrientation(mActivityTestRule.getActivity());
     }
 
     @Test

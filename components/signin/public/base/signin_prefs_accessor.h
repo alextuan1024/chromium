@@ -21,6 +21,10 @@ class PrefChangeRegistrar;
 class PrefRegistrySimple;
 class PrefService;
 class SigninPrefs;
+// Backs the Sign-in prefs tab of chrome://signin-internals. Forward declared
+// because //components cannot depend on //chrome; `base::PassKey` only needs
+// the declaration.
+class SigninPrefsInternalsHandler;
 
 // Privileged generic accessor for the single-account metadata dictionary
 // (`"signin.accounts_metadata_dict"`) and multi-account metadata list
@@ -37,11 +41,13 @@ class SigninPrefs;
 // intermediate entries return the default value without mutating prefs.
 //
 // Access is restricted via `PassKey` and GN `visibility` to `SigninPrefs`
-// (which exposes typed methods to standard consumers) and unit tests (via
-// `CreatePassKeyForTesting()`).
+// (which exposes typed methods to standard consumers),
+// `SigninPrefsInternalsHandler` (which backs the Sign-in prefs tab of
+// chrome://signin-internals), and unit tests (via `CreatePassKeyForTesting()`).
 class SigninPrefsAccessor {
  public:
-  using PassKey = base::PassKey<SigninPrefs, SigninPrefsAccessor>;
+  using PassKey = base::
+      PassKey<SigninPrefs, SigninPrefsInternalsHandler, SigninPrefsAccessor>;
 
   static PassKey CreatePassKeyForTesting() {
     return base::PassKey<SigninPrefsAccessor>();
@@ -130,6 +136,13 @@ class SigninPrefsAccessor {
                       std::string_view key,
                       base::span<const std::string_view> parents = {}) const;
 
+  // Sets the string preference at `(parents, key)` for `gaia_id`, creating
+  // intermediate dictionaries if missing.
+  void SetStringPref(const GaiaId& gaia_id,
+                     std::string_view key,
+                     std::string_view value,
+                     base::span<const std::string_view> parents = {});
+
   // Sets the timestamp preference at `(parents, key)` for `gaia_id`, creating
   // intermediate dictionaries if missing.
   void SetTimePref(const GaiaId& gaia_id,
@@ -184,6 +197,17 @@ class SigninPrefsAccessor {
                                       bool value);
   bool GetMultipleAccountsBooleanPref(const base::flat_set<GaiaId>& gaia_ids,
                                       std::string_view key) const;
+  void SetMultipleAccountsTimePref(const base::flat_set<GaiaId>& gaia_ids,
+                                   std::string_view key,
+                                   base::Time value);
+  std::optional<base::Time> GetMultipleAccountsTimePref(
+      const base::flat_set<GaiaId>& gaia_ids,
+      std::string_view key) const;
+  // Removes `key` from all entries in `signin.multiple_accounts_metadata_list`
+  // in a single pref update without dirtying prefs if absent. Entries whose
+  // `prefs` dictionary becomes empty are also removed from the list. Returns
+  // the number of entries from which `key` was removed.
+  size_t ClearMultipleAccountsPrefForAllEntries(std::string_view key);
 
   void SetDeprecatedPrefForTesting(const GaiaId& gaia_id);
   std::optional<int> GetDeprecatedPrefForTesting(const GaiaId& gaia_id) const;

@@ -10,6 +10,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -48,6 +50,7 @@ import org.chromium.chrome.browser.multiwindow.MultiInstanceManager;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.CloseWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
 import org.chromium.chrome.browser.tabmodel.NextTabPolicy.NextTabPolicySupplier;
@@ -62,7 +65,10 @@ import org.chromium.chrome.browser.tabpersistence.TabStateDirectory;
 import org.chromium.chrome.browser.tabwindow.TabModelSelectorFactory;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.browser.tabwindow.WindowId;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.modaldialog.ModalDialogManager;
+import org.chromium.ui.mojom.WindowOpenDisposition;
 import org.chromium.url.JUnitTestGURLs;
 
 import java.io.File;
@@ -86,12 +92,14 @@ public class RecentlyClosedEntriesManagerUnitTest {
     @Mock TabWindowManager mTabWindowManager;
     @Mock TabModel mTabModel;
     @Mock Profile mProfile;
+    @Mock PrefService mPrefService;
 
     private RecentlyClosedEntriesManager mRecentlyClosedEntriesManager;
     private final CallbackHelper mEntriesUpdatedCallbackHelper = new CallbackHelper();
 
     @Before
     public void setup() {
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
         RecentlyClosedEntriesManager.setRecentlyClosedTabManagerForTests(mRecentlyClosedTabManager);
         when(mTabModelSelector.getModel(/* incognito= */ false)).thenReturn(mTabModel);
         when(mTabModel.getProfile()).thenReturn(mProfile);
@@ -104,9 +112,11 @@ public class RecentlyClosedEntriesManagerUnitTest {
 
     @After
     public void teardown() {
-        ((RecentlyClosedEntriesManagerTrackerImpl)
-                        RecentlyClosedEntriesManagerTrackerFactory.getInstance())
-                .setOpenMostRecentTabEntryNext(false);
+        RecentlyClosedEntriesManagerTrackerImpl tracker =
+                (RecentlyClosedEntriesManagerTrackerImpl)
+                        RecentlyClosedEntriesManagerTrackerFactory.getInstance();
+        tracker.setOpenMostRecentTabEntryNext(false);
+        tracker.destroy(mRecentlyClosedEntriesManager);
     }
 
     @Test
@@ -474,6 +484,7 @@ public class RecentlyClosedEntriesManagerUnitTest {
                 NewWindowAppSource.KEYBOARD_SHORTCUT);
         verify(mTabModel).openMostRecentlyClosedEntry();
         verify(mMultiInstanceManager, never()).openWindow(anyInt(), anyInt());
+        verify(mPrefService, never()).setLong(anyString(), anyLong());
     }
 
     @Test
@@ -500,6 +511,7 @@ public class RecentlyClosedEntriesManagerUnitTest {
 
         verify(mTabModel, never()).openMostRecentlyClosedEntry();
         verify(mMultiInstanceManager).openWindow(2, NewWindowAppSource.KEYBOARD_SHORTCUT);
+        verify(mPrefService, never()).setLong(anyString(), anyLong());
     }
 
     @Test
@@ -526,6 +538,7 @@ public class RecentlyClosedEntriesManagerUnitTest {
                 NewWindowAppSource.KEYBOARD_SHORTCUT);
         verify(mTabModel).openMostRecentlyClosedEntry();
         verify(mMultiInstanceManager, never()).openWindow(anyInt(), anyInt());
+        verify(mPrefService, never()).setLong(anyString(), anyLong());
     }
 
     @Test
@@ -556,6 +569,7 @@ public class RecentlyClosedEntriesManagerUnitTest {
         verify(mMultiInstanceManager)
                 .openWindow(2, MultiInstanceManager.NewWindowAppSource.KEYBOARD_SHORTCUT);
         verify(mTabModel, never()).openMostRecentlyClosedEntry();
+        verify(mPrefService, never()).setLong(anyString(), anyLong());
     }
 
     @Test
@@ -585,6 +599,7 @@ public class RecentlyClosedEntriesManagerUnitTest {
                 NewWindowAppSource.KEYBOARD_SHORTCUT);
         verify(mTabModel).openMostRecentlyClosedEntry();
         verify(mMultiInstanceManager, never()).openWindow(anyInt(), anyInt());
+        verify(mPrefService, never()).setLong(anyString(), anyLong());
     }
 
     @Test
@@ -637,6 +652,55 @@ public class RecentlyClosedEntriesManagerUnitTest {
         // Verify window is not opened and the instance creation limit message is shown
         verify(mMultiInstanceManager, never()).openWindow(anyInt(), anyInt());
         verify(mMultiInstanceManager).showInstanceCreationLimitMessage();
+        verifyReopenRecorded();
+    }
+
+    @Test
+    public void testOpenRecentlyClosedTab_RecordsReopen() {
+        RecentlyClosedTab tab =
+                new RecentlyClosedTab(
+                        /* sessionId= */ 1,
+                        /* timestamp= */ 0,
+                        "Title",
+                        JUnitTestGURLs.URL_1,
+                        /* tabGroupId= */ null);
+
+        mRecentlyClosedEntriesManager.openRecentlyClosedTab(
+                tab, WindowOpenDisposition.NEW_FOREGROUND_TAB);
+
+        verify(mRecentlyClosedTabManager)
+                .openRecentlyClosedTab(mTabModel, tab, WindowOpenDisposition.NEW_FOREGROUND_TAB);
+        verifyReopenRecorded();
+    }
+
+    @Test
+    public void testOpenRecentlyClosedEntry_SessionEntry_RecordsReopen() {
+        RecentlyClosedEntry entry =
+                new SessionRecentlyClosedEntry(/* sessionId= */ 1, /* timestamp= */ 0);
+
+        mRecentlyClosedEntriesManager.openRecentlyClosedEntry(entry);
+
+        verify(mRecentlyClosedTabManager).openRecentlyClosedEntry(mTabModel, entry);
+        verifyReopenRecorded();
+    }
+
+    @Test
+    public void testOpenRecentlyClosedEntry_Window_RecordsReopen() {
+        MultiWindowUtils.setInstanceCountForTesting(2);
+        MultiWindowUtils.setMaxInstancesForTesting(3);
+        RecentlyClosedWindow window =
+                new RecentlyClosedWindow(
+                        /* timestamp= */ 10,
+                        /* instanceId= */ 4,
+                        /* url= */ "url",
+                        /* title= */ "title",
+                        /* activeTabTitle= */ "tab title",
+                        /* tabCount= */ 1);
+
+        mRecentlyClosedEntriesManager.openRecentlyClosedEntry(window);
+
+        verify(mMultiInstanceManager).openWindow(4, NewWindowAppSource.RECENT_TABS);
+        verifyReopenRecorded();
     }
 
     @Test
@@ -831,6 +895,64 @@ public class RecentlyClosedEntriesManagerUnitTest {
     }
 
     @Test
+    public void testOnInstancesClosed_PermanentDeletion_PurgesZeroTimestampEntry() {
+        // Populate two closed windows via the tracker in descending closureTime order.
+        RecentlyClosedEntriesManagerTracker tracker =
+                RecentlyClosedEntriesManagerTrackerFactory.getInstance();
+        tracker.onInstancesClosed(
+                List.of(
+                        new InstanceInfo(
+                                /* instanceId= */ 2,
+                                /* taskId= */ MultiInstanceManager.INVALID_TASK_ID,
+                                InstanceInfo.Type.OTHER,
+                                /* url= */ "",
+                                /* title= */ "",
+                                /* customTitle= */ null,
+                                /* tabCount= */ 1,
+                                /* incognitoTabCount= */ 0,
+                                /* isIncognitoSelected= */ false,
+                                /* lastAccessedTime= */ 300,
+                                /* closureTime= */ 500),
+                        new InstanceInfo(
+                                /* instanceId= */ 1,
+                                /* taskId= */ MultiInstanceManager.INVALID_TASK_ID,
+                                InstanceInfo.Type.OTHER,
+                                /* url= */ "",
+                                /* title= */ "",
+                                /* customTitle= */ null,
+                                /* tabCount= */ 1,
+                                /* incognitoTabCount= */ 0,
+                                /* isIncognitoSelected= */ false,
+                                /* lastAccessedTime= */ 100,
+                                /* closureTime= */ 400)),
+                /* isPermanentDeletion= */ false);
+        assertEquals(2, mRecentlyClosedEntriesManager.getRecentlyClosedEntries().size());
+
+        // Permanently delete instance 2 when its InstanceInfo carries zero timestamps.
+        tracker.onInstancesClosed(
+                List.of(
+                        new InstanceInfo(
+                                /* instanceId= */ 2,
+                                /* taskId= */ MultiInstanceManager.INVALID_TASK_ID,
+                                InstanceInfo.Type.OTHER,
+                                /* url= */ "",
+                                /* title= */ "",
+                                /* customTitle= */ null,
+                                /* tabCount= */ 1,
+                                /* incognitoTabCount= */ 0,
+                                /* isIncognitoSelected= */ false,
+                                /* lastAccessedTime= */ 0,
+                                /* closureTime= */ 0)),
+                /* isPermanentDeletion= */ true);
+
+        // Verify instance 2 is still purged from mRecentlyClosedEntries while instance 1 remains.
+        List<RecentlyClosedEntry> entries =
+                mRecentlyClosedEntriesManager.getRecentlyClosedEntries();
+        assertEquals(1, entries.size());
+        assertEquals(1, ((RecentlyClosedWindow) entries.get(0)).getInstanceId());
+    }
+
+    @Test
     public void testMergeRecentlyClosedEntriesWithWindow_TabTimestampZero_WindowNewerThanNextTab() {
         // Test merging when a tab has a timestamp of 0 and the window is newer than the next tab
         // with a valid timestamp. The window should be prioritized.
@@ -956,105 +1078,6 @@ public class RecentlyClosedEntriesManagerUnitTest {
     }
 
     @Test
-    public void testUpdateRecentlyClosedEntries_InstanceInfoListIsNotSorted() {
-        when(mRecentlyClosedTabManager.getRecentlyClosedEntries(anyInt())).thenReturn(null);
-        List<InstanceInfo> instanceInfoList = new ArrayList<>();
-        instanceInfoList.add(
-                new InstanceInfo(
-                        /* instanceId= */ 2,
-                        /* taskId= */ -1,
-                        InstanceInfo.Type.OTHER,
-                        /* url= */ "",
-                        /* title= */ "",
-                        /* customTitle= */ null,
-                        /* tabCount= */ 0,
-                        /* incognitoTabCount= */ 0,
-                        /* isIncognitoSelected= */ false,
-                        /* lastAccessedTime= */ 1,
-                        /* closureTime= */ 2));
-        instanceInfoList.add(
-                new InstanceInfo(
-                        /* instanceId= */ 1,
-                        /* taskId= */ -1,
-                        InstanceInfo.Type.OTHER,
-                        /* url= */ "",
-                        /* title= */ "",
-                        /* customTitle= */ null,
-                        /* tabCount= */ 0,
-                        /* incognitoTabCount= */ 0,
-                        /* isIncognitoSelected= */ false,
-                        /* lastAccessedTime= */ 1,
-                        /* closureTime= */ 3));
-        when(mMultiInstanceManager.getRecentlyClosedInstances()).thenReturn(instanceInfoList);
-
-        mRecentlyClosedEntriesManager.updateRecentlyClosedEntries();
-
-        List<RecentlyClosedEntry> entries =
-                mRecentlyClosedEntriesManager.getRecentlyClosedEntries();
-
-        assertEquals(2, entries.size());
-        assertTrue(
-                "Window entries are not sorted by most recent closure time.",
-                entries.get(0).getTimestamp() > entries.get(1).getTimestamp());
-    }
-
-    @Test
-    public void testUpdateRecentlyClosedEntries_InstanceClosureTimeUnavailable() {
-        when(mRecentlyClosedTabManager.getRecentlyClosedEntries(anyInt())).thenReturn(null);
-        List<InstanceInfo> instanceInfoList = new ArrayList<>();
-        instanceInfoList.add(
-                new InstanceInfo(
-                        /* instanceId= */ 2,
-                        /* taskId= */ -1,
-                        InstanceInfo.Type.OTHER,
-                        /* url= */ "",
-                        /* title= */ "",
-                        /* customTitle= */ null,
-                        /* tabCount= */ 0,
-                        /* incognitoTabCount= */ 0,
-                        /* isIncognitoSelected= */ false,
-                        /* lastAccessedTime= */ 2,
-                        /* closureTime= */ 0));
-        instanceInfoList.add(
-                new InstanceInfo(
-                        /* instanceId= */ 1,
-                        /* taskId= */ -1,
-                        InstanceInfo.Type.OTHER,
-                        /* url= */ "",
-                        /* title= */ "",
-                        /* customTitle= */ null,
-                        /* tabCount= */ 0,
-                        /* incognitoTabCount= */ 0,
-                        /* isIncognitoSelected= */ false,
-                        /* lastAccessedTime= */ 1,
-                        /* closureTime= */ 3));
-        instanceInfoList.add(
-                new InstanceInfo(
-                        /* instanceId= */ 2,
-                        /* taskId= */ -1,
-                        InstanceInfo.Type.OTHER,
-                        /* url= */ "",
-                        /* title= */ "",
-                        /* customTitle= */ null,
-                        /* tabCount= */ 0,
-                        /* incognitoTabCount= */ 0,
-                        /* isIncognitoSelected= */ false,
-                        /* lastAccessedTime= */ 1,
-                        /* closureTime= */ 1));
-        when(mMultiInstanceManager.getRecentlyClosedInstances()).thenReturn(instanceInfoList);
-
-        mRecentlyClosedEntriesManager.updateRecentlyClosedEntries();
-
-        List<RecentlyClosedEntry> entries =
-                mRecentlyClosedEntriesManager.getRecentlyClosedEntries();
-
-        assertEquals(3, entries.size());
-        assertEquals(3, entries.get(0).getTimestamp());
-        assertEquals(2, entries.get(1).getTimestamp());
-        assertEquals(1, entries.get(2).getTimestamp());
-    }
-
-    @Test
     public void testGetRecentlyClosedWindowInternal() {
         // Set up test with a single closed window.
         createRecentlyClosedWindows(/* numOfWindows= */ 1);
@@ -1162,67 +1185,6 @@ public class RecentlyClosedEntriesManagerUnitTest {
                 });
     }
 
-    /**
-     * Creates a list of synthetic {@code SessionRecentlyClosedEntry} objects for testing purposes.
-     *
-     * <p>The entries are assigned mock session IDs and timestamps, which are incremented by 2 for
-     * each subsequent entry. The entries are added to the list in descending chronological order,
-     * with odd-numbered timestamps (1, 3, 5, etc.) to allow for easy interleaving with window
-     * entries. To easily test interleaving using the odd/even timestamp pattern, the number of
-     * session entries and window entries should be equal.
-     *
-     * @param numOfEntries The number of session entries to create.
-     */
-    private void createSessionRecentlyClosedEntries(int numOfEntries) {
-        List<RecentlyClosedEntry> sessionEntries = new ArrayList<>();
-        long timestamp = getDaysAgoMillis(/* numDaysAgo= */ 1) + 1;
-        int sessionId = 1;
-        for (int i = 0; i < numOfEntries; i++) {
-            sessionEntries.add(0, new SessionRecentlyClosedEntry(sessionId, timestamp));
-            sessionId += 2;
-            timestamp += 2;
-        }
-        when(mRecentlyClosedTabManager.getRecentlyClosedEntries(anyInt()))
-                .thenReturn(sessionEntries);
-    }
-
-    /**
-     * Creates a list of synthetic {@link InstanceInfo} objects that will be used to created as
-     * {@code RecentlyClosedWindow} for testing purpose.
-     *
-     * <p>The instances are assigned mock instance IDs and timestamps, which are incremented by 2
-     * for each subsequent entry. The entries are added to the list in descending chronological
-     * order, with even-numbered timestamp (2, 4, 6, etc.) to allow for easy interleaving with
-     * session entries. For easy testing of the interleaving using the odd/even timestamp pattern,
-     * the number of session entries and window entries should be equal.
-     *
-     * @param numOfWindows The number of window entries to create.
-     */
-    private void createRecentlyClosedWindows(int numOfWindows) {
-        List<InstanceInfo> instanceInfoList = new ArrayList<>();
-        long closureTime = getDaysAgoMillis(/* numDaysAgo= */ 1) + 2;
-        int instanceId = 2;
-        for (int i = 0; i < numOfWindows; i++) {
-            InstanceInfo instanceInfo =
-                    new InstanceInfo(
-                            instanceId,
-                            /* taskId= */ 0,
-                            InstanceInfo.Type.OTHER,
-                            /* url= */ "",
-                            /* title= */ "",
-                            /* customTitle= */ null,
-                            /* tabCount= */ 0,
-                            /* incognitoTabCount= */ 0,
-                            /* isIncognitoSelected= */ false,
-                            /* lastAccessedTime= */ closureTime - 1,
-                            closureTime);
-            instanceInfoList.add(0, instanceInfo);
-            instanceId += 2;
-            closureTime += 2;
-        }
-        when(mMultiInstanceManager.getRecentlyClosedInstances()).thenReturn(instanceInfoList);
-    }
-
     @Test
     public void testFindRecentlyClosedEntry_BySessionId() {
         int sessionId = 42;
@@ -1294,8 +1256,18 @@ public class RecentlyClosedEntriesManagerUnitTest {
         assertEquals(window.getUrl(), resultWindow.getUrl());
     }
 
-    private static long getDaysAgoMillis(int numDaysAgo) {
-        return TimeUtils.currentTimeMillis() - TimeUnit.DAYS.toMillis(numDaysAgo);
+    @Test
+    public void testRecordReopen_WritesCurrentTime() {
+        RecentlyClosedEntriesManager.recordReopen(mProfile);
+
+        verifyReopenRecorded();
+    }
+
+    private void verifyReopenRecorded() {
+        verify(mPrefService)
+                .setLong(
+                        Pref.RECENTLY_CLOSED_LAST_REOPEN_TIME_UNIX_EPOCH_MILLIS,
+                        TimeUtils.currentTimeMillis());
     }
 
     @Test
@@ -1407,5 +1379,51 @@ public class RecentlyClosedEntriesManagerUnitTest {
         assertEquals(20, tabs.get(1).getSessionId());
         assertEquals("https://normal2.com/", tabs.get(1).getUrl().getSpec());
         assertEquals("Active Tab Title", tabs.get(1).getTitle());
+    }
+
+    // Populates session entries in descending order at offsets +1, +3, +5, ... from 1 day ago to
+    // interleave with createRecentlyClosedWindows().
+    private void createSessionRecentlyClosedEntries(int numOfEntries) {
+        List<RecentlyClosedEntry> sessionEntries = new ArrayList<>();
+        long timestamp = getDaysAgoMillis(1) + 1;
+        int sessionId = 1;
+        for (int i = 0; i < numOfEntries; i++) {
+            sessionEntries.add(0, new SessionRecentlyClosedEntry(sessionId, timestamp));
+            sessionId += 2;
+            timestamp += 2;
+        }
+        when(mRecentlyClosedTabManager.getRecentlyClosedEntries(anyInt()))
+                .thenReturn(sessionEntries);
+    }
+
+    // Populates closed window entries in descending order at offsets +2, +4, +6, ... from 1 day ago
+    // to interleave with createSessionRecentlyClosedEntries().
+    private void createRecentlyClosedWindows(int numOfWindows) {
+        List<InstanceInfo> instanceInfoList = new ArrayList<>();
+        long closureTime = getDaysAgoMillis(1) + 2;
+        int instanceId = 2;
+        for (int i = 0; i < numOfWindows; i++) {
+            InstanceInfo instanceInfo =
+                    new InstanceInfo(
+                            instanceId,
+                            /* taskId= */ 0,
+                            InstanceInfo.Type.OTHER,
+                            /* url= */ "",
+                            /* title= */ "",
+                            /* customTitle= */ null,
+                            /* tabCount= */ 0,
+                            /* incognitoTabCount= */ 0,
+                            /* isIncognitoSelected= */ false,
+                            /* lastAccessedTime= */ closureTime - 1,
+                            closureTime);
+            instanceInfoList.add(0, instanceInfo);
+            instanceId += 2;
+            closureTime += 2;
+        }
+        when(mMultiInstanceManager.getRecentlyClosedInstances()).thenReturn(instanceInfoList);
+    }
+
+    private static long getDaysAgoMillis(int numDaysAgo) {
+        return TimeUtils.currentTimeMillis() - TimeUnit.DAYS.toMillis(numDaysAgo);
     }
 }

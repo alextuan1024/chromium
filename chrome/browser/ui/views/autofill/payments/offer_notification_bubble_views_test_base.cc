@@ -6,6 +6,7 @@
 
 #include <string_view>
 
+#include "base/time/time.h"
 #include "chrome/browser/autofill/autofill_uitest_util.h"
 #include "chrome/browser/autofill/personal_data_manager_factory.h"
 #include "chrome/browser/profiles/profile.h"
@@ -22,7 +23,6 @@
 #include "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
 #include "components/autofill/core/browser/data_manager/payments/payments_data_manager_test_api.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
-#include "components/autofill/core/common/autofill_clock.h"
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "content/public/test/content_mock_cert_verifier.h"
 #include "net/dns/mock_host_resolver.h"
@@ -48,13 +48,6 @@ OfferNotificationBubbleViewsTestBase::~OfferNotificationBubbleViewsTestBase() =
     default;
 
 void OfferNotificationBubbleViewsTestBase::SetUpOnMainThread() {
-  // Set up this class as the ObserverForTest implementation.
-  OfferNotificationBubbleControllerImpl* controller =
-      static_cast<OfferNotificationBubbleControllerImpl*>(
-          OfferNotificationBubbleController::GetOrCreate(
-              GetActiveWebContents()));
-  AddEventObserverToController(controller);
-
   personal_data_ =
       PersonalDataManagerFactory::GetForBrowserContext(browser()->GetProfile());
 
@@ -95,17 +88,11 @@ void OfferNotificationBubbleViewsTestBase::SetUpCommandLine(
   cert_verifier_.SetUpCommandLine(command_line);
 }
 
-void OfferNotificationBubbleViewsTestBase::OnBubbleShown() {
-  if (event_waiter_) {
-    event_waiter_->OnEvent(DialogEvent::BUBBLE_SHOWN);
-  }
-}
-
 std::unique_ptr<AutofillOfferData>
 OfferNotificationBubbleViewsTestBase::CreateWalletDirectOfferDataWithDomains(
     const std::vector<GURL>& domains) {
   std::string offer_id = "6666";
-  base::Time expiry = AutofillClock::Now() + base::Days(2);
+  base::Time expiry = base::Time::Now() + base::Days(2);
   std::vector<GURL> merchant_origins;
   for (auto url : domains) {
     merchant_origins.emplace_back(url.DeprecatedGetOriginAsURL());
@@ -173,18 +160,6 @@ bool OfferNotificationBubbleViewsTestBase::IsIconVisible() {
 content::WebContents*
 OfferNotificationBubbleViewsTestBase::GetActiveWebContents() {
   return browser()->GetTabStripModel()->GetActiveWebContents();
-}
-
-void OfferNotificationBubbleViewsTestBase::AddEventObserverToController(
-    OfferNotificationBubbleControllerImpl* controller) {
-  DCHECK(controller);
-  controller->SetEventObserverForTesting(this);
-}
-
-void OfferNotificationBubbleViewsTestBase::ResetEventWaiterForSequence(
-    std::list<DialogEvent> event_sequence) {
-  event_waiter_ =
-      std::make_unique<EventWaiter<DialogEvent>>(std::move(event_sequence));
 }
 
 std::string OfferNotificationBubbleViewsTestBase::GetDefaultTestPromoCode()

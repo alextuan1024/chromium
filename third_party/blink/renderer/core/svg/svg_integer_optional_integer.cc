@@ -74,7 +74,7 @@ SVGParsingError SVGIntegerOptionalInteger::SetValueAsString(
   return parse_status;
 }
 
-void SVGIntegerOptionalInteger::SetInitial(unsigned value) {
+void SVGIntegerOptionalInteger::SetInitial(uint32_t value) {
   // Propagate the value to the split representation.
   first_integer_->SetInitial(value);
   second_integer_->SetInitial(value);
@@ -93,7 +93,7 @@ bool SVGIntegerOptionalInteger::Add(const SVGPropertyBase* other,
 void SVGIntegerOptionalInteger::CalculateAnimatedValue(
     const SMILAnimationEffectParameters& parameters,
     float percentage,
-    unsigned repeat_count,
+    wtf_size_t repeat_count,
     const SVGPropertyBase* from,
     const SVGPropertyBase* to,
     const SVGPropertyBase* to_at_end_of_duration,

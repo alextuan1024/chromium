@@ -3245,6 +3245,14 @@ inline constexpr char kCertificateProvisioningStateForUser[] =
 inline constexpr char kCertificateProvisioningStateForDevice[] =
     "cert_provisioning_device_state";
 
+// A list of `{pattern, filter}` dictionaries specifying URL patterns and
+// certificate filters for which ChromeOS automatically selects a device-wide
+// client certificate during system network requests. Mapped from the
+// `DeviceSystemNetworkRequestsAutoSelectCertificateForUrls` device policy.
+inline constexpr char
+    kDeviceSystemNetworkRequestsAutoSelectCertificateForUrls[] =
+        "ash.device_system_network_requests_auto_select_certificate_for_urls";
+
 // A boolean preference that will be registered in local_state prefs to track
 // migration of permissions on device-wide key pairs and will be registered in
 // Profile prefs to track migration of permissions on user-owned key pairs.
@@ -3759,11 +3767,6 @@ inline constexpr char kPrintingDuplexDefault[] = "printing.duplex_default";
 inline constexpr char kPrintingMaxSheetsAllowed[] =
     "printing.max_sheets_allowed";
 
-// A dictionary that keeps client_ids assigned by Authorization Servers indexed
-// by URLs of these servers. It does not contain empty strings.
-inline constexpr char kPrintingOAuth2AuthorizationServers[] =
-    "printing.oauth2_authorization_servers";
-
 // A pref holding the default PIN mode.
 inline constexpr char kPrintingPinDefault[] = "printing.pin_default";
 
@@ -4077,13 +4080,6 @@ inline constexpr char kSkyVaultMigrationStartTime[] =
 // since wallpaper was cached.
 inline constexpr char kCustomizationDefaultWallpaperURL[] =
     "customization.default_wallpaper_url";
-
-//-----------------------------------------------------------------------------
-// Slow UI related Prefs
-//-----------------------------------------------------------------------------
-
-inline constexpr char kPerformanceTracingEnabled[] =
-    "feedback.performance_tracing_enabled";
 
 //-----------------------------------------------------------------------------
 // Apps related Prefs

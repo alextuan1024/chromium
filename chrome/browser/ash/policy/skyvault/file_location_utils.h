@@ -6,8 +6,13 @@
 #define CHROME_BROWSER_ASH_POLICY_SKYVAULT_FILE_LOCATION_UTILS_H_
 
 #include <string>
+#include <string_view>
 
 #include "base/files/file_path.h"
+
+namespace content {
+class BrowserContext;
+}  // namespace content
 
 namespace user_manager {
 class User;
@@ -20,10 +25,11 @@ namespace policy::local_user_files {
 base::FilePath GetODFSVirtualPath();
 
 // Returns true if `str` is a valid location string with optional placeholders.
-bool IsValidLocationString(const std::string& str);
+bool IsValidLocationString(std::string_view str);
 
-// Returns the root of Google Drive or empty path if the drive isn't mounted.
-base::FilePath GetGoogleDriveRoot();
+// Returns the root of Google Drive for `context`, or an empty path if `context`
+// is null or DriveFS is not enabled.
+base::FilePath GetGoogleDriveRoot(content::BrowserContext* context);
 
 // Resolves possible path placeholders for external storages in `path_str` that
 // can be set by policies, for `user`. Returns empty path if can't resolve.

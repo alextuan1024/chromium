@@ -233,6 +233,8 @@ component("gpu") {
       "windows/d3d12_video_encode_accelerator.h",
       "windows/d3d12_video_encode_av1_delegate.cc",
       "windows/d3d12_video_encode_av1_delegate.h",
+      "windows/d3d12_video_encode_av1_tile_layout.cc",
+      "windows/d3d12_video_encode_av1_tile_layout.h",
       "windows/d3d12_video_encode_delegate.cc",
       "windows/d3d12_video_encode_delegate.h",
       "windows/d3d12_video_encode_h264_delegate.cc",
@@ -575,6 +577,8 @@ source_set("android_video_decode_accelerator_unittests") {
       "android/mock_shared_image_video_provider.h",
       "android/ndk_media_codec_wrapper_unittest.cc",
       "android/ndk_video_encode_accelerator_tests.cc",
+      "android/output_frame_test_utils.cc",
+      "android/output_frame_test_utils.h",
       "android/pooled_shared_image_video_provider_unittest.cc",
       "android/promotion_hint_aggregator_impl_unittest.cc",
       "android/surface_chooser_helper_unittest.cc",
@@ -681,10 +685,12 @@ source_set("unit_tests") {
       "windows/d3d11_video_device_format_support_unittest.cc",
       "windows/d3d11_video_processor_proxy_unittest.cc",
       "windows/d3d12_command_allocator_provider_unittest.cc",
+      "windows/d3d12_copy_command_list_wrapper_unittest.cc",
       "windows/d3d12_helpers_unittest.cc",
       "windows/d3d12_software_rate_controller_unittest.cc",
       "windows/d3d12_video_encode_accelerator_unittest.cc",
       "windows/d3d12_video_encode_av1_delegate_unittest.cc",
+      "windows/d3d12_video_encode_av1_tile_layout_unittest.cc",
       "windows/d3d12_video_encode_delegate_unittest.cc",
       "windows/d3d12_video_encode_delegate_unittest.h",
       "windows/d3d12_video_encode_h264_delegate_unittest.cc",
@@ -699,7 +705,11 @@ source_set("unit_tests") {
       "windows/scoped_d3d_buffers_unittest.cc",
       "windows/supported_profile_helpers_unittest.cc",
     ]
-    deps += [ "//gpu:test_support" ]
+    deps += [
+      "//gpu:test_support",
+      "//third_party/dawn/src/dawn:proc",
+      "//third_party/dawn/src/dawn/native",
+    ]
     libs = [
       "dxguid.lib",
       "d3d12.lib",

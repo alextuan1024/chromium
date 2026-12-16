@@ -4,8 +4,6 @@
 
 package org.chromium.components.webapps.bottomsheet;
 
-import static org.chromium.build.NullUtil.assumeNonNull;
-
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.util.Pair;
@@ -13,6 +11,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
 
+import androidx.annotation.VisibleForTesting;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.jni_zero.CalledByNative;
@@ -23,7 +22,6 @@ import org.jni_zero.JniTypeToken;
 import org.jni_zero.JniUniquePtr;
 import org.jni_zero.NativeMethods;
 
-import org.chromium.build.annotations.EnsuresNonNullIf;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetContent.ContentPriority;
@@ -50,7 +48,7 @@ import java.util.ArrayList;
 /** This class controls the Bottom Sheet PWA install functionality. */
 @JNINamespace("webapps")
 @NullMarked
-public class PwaBottomSheetController implements View.OnClickListener {
+public class PwaBottomSheetController {
     @JniType("::webapps::PwaBottomSheetController")
     interface NativePwaBottomSheetController extends JniTypeToken {}
 
@@ -63,40 +61,50 @@ public class PwaBottomSheetController implements View.OnClickListener {
     private @Nullable BottomSheetController mBottomSheetController;
 
     /**
+     * The reason for the most recent {@link SheetState#HIDDEN} transition of the active sheet
+     * content, used when {@link PwaInstallBottomSheetContent#destroy()} confirms dismissal.
+     */
+    private @StateChangeReason int mLastHiddenReason = StateChangeReason.NONE;
+
+    /**
      * The observer used to set the bottom sheet content priority, communicate sheet state changes
-     * to the native version of this class, and track when the sheet is dismissed.
+     * to the native version of this class, and record hide reasons until dismissal.
      */
     private final BottomSheetObserver mBottomSheetObserver =
             new BottomSheetObserver() {
                 @Override
                 public void onSheetStateChanged(
                         @SheetState int state, @StateChangeReason int reason) {
-                    if (state == SheetState.HIDDEN) {
-                        if (reason == StateChangeReason.SWIPE) {
-                            if (mNativePwaBottomSheetController != null) {
-                                PwaBottomSheetControllerJni.get()
-                                        .onSheetClosedWithSwipe(mNativePwaBottomSheetController);
-                            }
-                        }
-                        assumeNonNull(mBottomSheetController);
-                        mBottomSheetController.removeObserver(mBottomSheetObserver);
-                        mWebContentsObserver = null;
-                        mPwaBottomSheetContent = null;
-                        destroy();
+                    BottomSheetController controller = mBottomSheetController;
+                    PwaInstallBottomSheetContent content = mPwaBottomSheetContent;
+                    if (controller == null
+                            || content == null
+                            || controller.getCurrentSheetContent() != content) {
                         return;
+                    }
+
+                    if (state == SheetState.HIDDEN) {
+                        // Do not destroy here: HIDDEN may be temporary (e.g. sheet suppression or
+                        // re-queuing behind higher-priority content). Final teardown happens when
+                        // BottomSheetContent#destroy() runs on permanent dismissal.
+                        mLastHiddenReason = reason;
+                        return;
+                    }
+
+                    if (state != SheetState.SCROLLING) {
+                        mLastHiddenReason = StateChangeReason.NONE;
                     }
 
                     // When our sheet is not fully expanded, lower its priority to make sure
                     // other (high-priority) sheets in the queue can be shown.
-                    assumeNonNull(mPwaBottomSheetContent);
-                    if (isBottomSheetVisible() && state == SheetState.FULL) {
-                        mPwaBottomSheetContent.setPriority(ContentPriority.HIGH);
+                    if (state == SheetState.FULL) {
+                        content.setPriority(ContentPriority.HIGH);
                         if (mNativePwaBottomSheetController != null) {
                             PwaBottomSheetControllerJni.get()
                                     .onSheetExpanded(mNativePwaBottomSheetController);
                         }
                     } else {
-                        mPwaBottomSheetContent.setPriority(ContentPriority.LOW);
+                        content.setPriority(ContentPriority.LOW);
                     }
                 }
             };
@@ -184,17 +192,26 @@ public class PwaBottomSheetController implements View.OnClickListener {
         mContext = context;
     }
 
-    private void createWebContentsObserver(WebContents webContents) {
+    private void createWebContentsObserver(WebContents webContents, WindowAndroid windowAndroid) {
         assert mWebContentsObserver == null;
         mWebContentsObserver =
                 new WebContentsObserver(webContents) {
                     @Override
                     public void didFinishNavigationInPrimaryMainFrame(NavigationHandle navigation) {
                         if (navigation.hasCommitted()) {
-                            assumeNonNull(mPwaBottomSheetContent);
-                            assumeNonNull(mBottomSheetController);
-                            mBottomSheetController.hideContent(
-                                    mPwaBottomSheetContent, /* animate= */ true);
+                            hideAndDestroy(/* animate= */ false);
+                        }
+                    }
+
+                    @Override
+                    public void webContentsDestroyed() {
+                        hideAndDestroy(/* animate= */ false);
+                    }
+
+                    @Override
+                    public void onTopLevelNativeWindowChanged(@Nullable WindowAndroid newWindow) {
+                        if (newWindow != windowAndroid) {
+                            hideAndDestroy(/* animate= */ false);
                         }
                     }
                 };
@@ -221,17 +238,19 @@ public class PwaBottomSheetController implements View.OnClickListener {
             String title,
             String origin,
             String description) {
-        assert mNativePwaBottomSheetController == null;
-        mNativePwaBottomSheetController = nativePwaBottomSheetController;
-        mWebContents = webContents;
-
         BottomSheetController bottomSheetController =
                 BottomSheetControllerProvider.from(windowAndroid);
         if (bottomSheetController == null || !canShowFor(webContents)) {
             // TODO(finnur): Investigate whether retrying is feasible (and how).
-            destroy();
+            nativePwaBottomSheetController.destroy();
             return;
         }
+
+        if (mPwaBottomSheetContent != null || mNativePwaBottomSheetController != null) {
+            hideAndDestroy(/* animate= */ false);
+        }
+        mNativePwaBottomSheetController = nativePwaBottomSheetController;
+        mWebContents = webContents;
         mBottomSheetController = bottomSheetController;
 
         boolean shouldPadForDialogContent =
@@ -239,7 +258,9 @@ public class PwaBottomSheetController implements View.OnClickListener {
         mScreenshotAdapter = new ScreenshotsAdapter(mContext, shouldPadForDialogContent);
         PwaInstallBottomSheetView view =
                 new PwaInstallBottomSheetView(mContext, mScreenshotAdapter);
-        mPwaBottomSheetContent = new PwaInstallBottomSheetContent(view);
+        PwaInstallBottomSheetContent content =
+                new PwaInstallBottomSheetContent(view, this::onContentDestroyed);
+        mPwaBottomSheetContent = content;
         mModel =
                 new PropertyModel.Builder(AddToHomescreenProperties.ALL_KEYS)
                         .with(AddToHomescreenProperties.ICON, new Pair<>(icon, isAdaptiveIcon))
@@ -247,23 +268,26 @@ public class PwaBottomSheetController implements View.OnClickListener {
                         .with(AddToHomescreenProperties.URL, origin)
                         .with(AddToHomescreenProperties.DESCRIPTION, description)
                         .with(AddToHomescreenProperties.CAN_SUBMIT, true)
-                        .with(AddToHomescreenProperties.CLICK_LISTENER, this)
+                        .with(
+                                AddToHomescreenProperties.CLICK_LISTENER,
+                                v -> onInstallButtonClicked(content))
                         .build();
         PropertyModelChangeProcessor.create(
                 mModel, view, AddToHomescreenBottomSheetViewBinder::bind);
 
         bottomSheetController.addObserver(mBottomSheetObserver);
-        if (!bottomSheetController.requestShowContent(mPwaBottomSheetContent, true)) {
+        if (!bottomSheetController.requestShowContent(content, true)) {
             // TODO(finnur): Investigate whether retrying is feasible (and how).
-            bottomSheetController.hideContent(mPwaBottomSheetContent, false);
-            bottomSheetController.removeObserver(mBottomSheetObserver);
-            mPwaBottomSheetContent = null;
-            mBottomSheetController = null;
-            destroy();
+            if (mPwaBottomSheetContent == content) {
+                hideAndDestroy(/* animate= */ false);
+            } else {
+                bottomSheetController.hideContent(content, false);
+            }
             return;
         }
 
-        createWebContentsObserver(webContents);
+        if (mPwaBottomSheetContent != content) return;
+        createWebContentsObserver(webContents, windowAndroid);
     }
 
     /**
@@ -275,31 +299,68 @@ public class PwaBottomSheetController implements View.OnClickListener {
     }
 
     /**
-     * @return Whether the Bottom Sheet Installer UI sheet is visible.
+     * @return Whether this controller owns the current Bottom Sheet Installer UI sheet (showing or
+     *     temporarily suppressed) for {@code webContents}, and it is not hiding.
      */
-    @EnsuresNonNullIf({"mPwaBottomSheetContent", "mBottomSheetController"})
-    public boolean isBottomSheetVisible() {
-        return (mPwaBottomSheetContent != null
-                && assumeNonNull(mBottomSheetController).getCurrentSheetContent()
-                        == mPwaBottomSheetContent);
+    boolean hasCurrentBottomSheetFor(WebContents webContents) {
+        return mBottomSheetController != null
+                && mPwaBottomSheetContent != null
+                && mWebContents == webContents
+                && mBottomSheetController.getCurrentSheetContent() == mPwaBottomSheetContent
+                && !mBottomSheetController.isSheetHiding();
     }
 
-    // onClickListener:
+    /**
+     * Returns the {@link BottomSheetController} if {@code content} is the active, currently shown,
+     * and non-hiding bottom sheet owned by this controller; otherwise returns {@code null}.
+     */
+    private @Nullable BottomSheetController getInteractiveBottomSheetController(
+            @Nullable PwaInstallBottomSheetContent content) {
+        BottomSheetController controller = mBottomSheetController;
+        if (controller == null
+                || content == null
+                || mPwaBottomSheetContent != content
+                || controller.getCurrentSheetContent() != content
+                || controller.getSheetState() == SheetState.HIDDEN
+                || controller.isSheetHiding()) {
+            return null;
+        }
+        return controller;
+    }
 
-    @Override
-    public void onClick(View view) {
-        int id = view.getId();
-        assumeNonNull(mBottomSheetController);
-        if (id == R.id.button_install) {
-            assumeNonNull(mPwaBottomSheetContent);
-            onAddToHomescreen();
-            mBottomSheetController.hideContent(mPwaBottomSheetContent, false);
-        } else if (id == R.id.drag_handlebar) {
-            if (mBottomSheetController.isSheetOpen()) {
-                mBottomSheetController.collapseSheet(true);
-            } else {
-                mBottomSheetController.expandSheet();
-            }
+    private void onInstallButtonClicked(PwaInstallBottomSheetContent content) {
+        BottomSheetController controller = getInteractiveBottomSheetController(content);
+        if (controller == null || mNativePwaBottomSheetController == null) {
+            return;
+        }
+        onAddToHomescreen();
+        destroy();
+        controller.hideContent(content, false);
+    }
+
+    private void onContentDestroyed(PwaInstallBottomSheetContent content) {
+        if (mPwaBottomSheetContent != content) return;
+        if (mLastHiddenReason == StateChangeReason.SWIPE
+                && mNativePwaBottomSheetController != null) {
+            PwaBottomSheetControllerJni.get()
+                    .onSheetClosedWithSwipe(mNativePwaBottomSheetController);
+        }
+        destroy();
+    }
+
+    /** Called when this controller is detached from its {@link WindowAndroid}. */
+    void onDetached() {
+        hideAndDestroy(/* animate= */ false);
+    }
+
+    private void hideAndDestroy(boolean animate) {
+        BottomSheetController controller = mBottomSheetController;
+        PwaInstallBottomSheetContent content = mPwaBottomSheetContent;
+        // Destroy before hiding to disarm callbacks and avoid re-entrancy while the sheet animates
+        // out or is retracted from the queue or suppression state.
+        destroy();
+        if (controller != null && content != null) {
+            controller.hideContent(content, animate);
         }
     }
 
@@ -314,12 +375,13 @@ public class PwaBottomSheetController implements View.OnClickListener {
         WindowAndroid window = webContents.getTopLevelNativeWindow();
         if (window == null) return;
         PwaBottomSheetController controller = PwaBottomSheetControllerProvider.from(window);
-        if (controller == null) return;
+        if (controller == null || controller.mWebContents != webContents) return;
         controller.addWebAppScreenshot(screenshot);
     }
 
-    private void addWebAppScreenshot(Bitmap screenshot) {
-        assumeNonNull(mScreenshotAdapter);
+    @VisibleForTesting
+    void addWebAppScreenshot(Bitmap screenshot) {
+        if (mScreenshotAdapter == null) return;
         mScreenshotAdapter.addScreenshot(screenshot);
     }
 
@@ -344,8 +406,12 @@ public class PwaBottomSheetController implements View.OnClickListener {
      * side to track UI events.
      */
     public void expandBottomSheetInstaller() {
-        if (!isBottomSheetVisible()) return;
-        mBottomSheetController.expandSheet();
+        BottomSheetController controller =
+                getInteractiveBottomSheetController(mPwaBottomSheetContent);
+        if (controller == null) {
+            return;
+        }
+        controller.expandSheet();
         if (mNativePwaBottomSheetController != null) {
             PwaBottomSheetControllerJni.get().onSheetExpanded(mNativePwaBottomSheetController);
         }
@@ -371,11 +437,35 @@ public class PwaBottomSheetController implements View.OnClickListener {
         }
     }
 
-    /** Called when the install UI is dismissed to clean up the C++ side. */
-    public void destroy() {
-        if (mNativePwaBottomSheetController != null) {
-            mNativePwaBottomSheetController.destroy();
-            mNativePwaBottomSheetController = null;
+    /** Returns the active {@link WebContents} for verifying cleanup in tests. */
+    @Nullable WebContents getWebContentsForTesting() {
+        return mWebContents;
+    }
+
+    /** Called when the install UI is dismissed to clean up Java and C++ state. */
+    private void destroy() {
+        BottomSheetController controller = mBottomSheetController;
+        WebContentsObserver webContentsObserver = mWebContentsObserver;
+        JniUniquePtr<NativePwaBottomSheetController> nativeController =
+                mNativePwaBottomSheetController;
+
+        mBottomSheetController = null;
+        mWebContentsObserver = null;
+        mPwaBottomSheetContent = null;
+        mModel = null;
+        mScreenshotAdapter = null;
+        mWebContents = null;
+        mLastHiddenReason = StateChangeReason.NONE;
+        mNativePwaBottomSheetController = null;
+
+        if (controller != null) {
+            controller.removeObserver(mBottomSheetObserver);
+        }
+        if (webContentsObserver != null) {
+            webContentsObserver.observe(null);
+        }
+        if (nativeController != null) {
+            nativeController.destroy();
         }
     }
 

@@ -4,6 +4,7 @@
 
 #include "components/history/core/browser/features.h"
 
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/history/core/browser/top_sites_constants.h"
 
@@ -121,7 +122,13 @@ BASE_FEATURE(kBrowsingHistorySimilarVisitsGrouping,
 
 // Enables browser history filtering by device. Do not check this feature
 // directly; use `IsBrowsingHistoryFilterByDeviceEnabled()` instead.
-BASE_FEATURE(kBrowsingHistoryFilterByDevice, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kBrowsingHistoryFilterByDevice,
+#if BUILDFLAG(IS_IOS)
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 // Enables browser history filtering by domain on desktop.
 BASE_FEATURE(kBrowsingHistoryFilterByDomain, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -136,7 +143,7 @@ BASE_FEATURE(kBrowsingHistoryFilterByTime, base::FEATURE_DISABLED_BY_DEFAULT);
 #if !BUILDFLAG(IS_IOS)
 // Enables browser history filtering by actor on Android. On desktop this
 // changes the existing actor filter UI to dropdown menu.
-BASE_FEATURE(kBrowsingHistoryFilterByActor, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kBrowsingHistoryFilterByActor, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // !BUILDFLAG(IS_IOS)
 
 bool IsBrowsingHistoryFilterByDeviceEnabled() {
@@ -159,5 +166,20 @@ BASE_FEATURE(kHistoryReportClusterDatabaseMetrics,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kHistoryQueryBatchedLookups, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kBrowsingHistoryRetryWebHistory, base::FEATURE_ENABLED_BY_DEFAULT);
+
+const base::FeatureParam<base::TimeDelta>
+    kBrowsingHistoryRetryWebHistoryInitialDelay{
+        &kBrowsingHistoryRetryWebHistory, "initial_delay", base::Seconds(2)};
+
+const base::FeatureParam<base::TimeDelta>
+    kBrowsingHistoryRetryWebHistoryMaxDelay{&kBrowsingHistoryRetryWebHistory,
+                                            "max_delay", base::Hours(4)};
+
+const base::FeatureParam<bool> kBrowsingHistoryRetryWebHistoryEmptyFirstPage{
+    &kBrowsingHistoryRetryWebHistory, "retry_empty_first_page", true};
+
+BASE_FEATURE(kTopSitesUserBlockingInit, base::FEATURE_DISABLED_BY_DEFAULT);
 
 }  // namespace history

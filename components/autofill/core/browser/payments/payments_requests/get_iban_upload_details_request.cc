@@ -7,11 +7,14 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
@@ -28,7 +31,7 @@ const char kGetIbanUploadDetailsRequestPath[] =
 
 GetIbanUploadDetailsRequest::GetIbanUploadDetailsRequest(
     const bool full_sync_enabled,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     const std::vector<ClientBehaviorConstants>& client_behavior_signals,
     int64_t billing_customer_number,
     const std::string& country_code,
@@ -56,7 +59,7 @@ std::string GetIbanUploadDetailsRequest::GetRequestContentType() {
 std::string GetIbanUploadDetailsRequest::GetRequestContent() {
   base::DictValue request_dict;
   base::DictValue context;
-  context.Set("language_code", app_locale_);
+  context.Set("language_code", app_locale_.tag_string());
   context.Set("billable_service", kUploadPaymentMethodBillableServiceNumber);
   if (billing_customer_number_ != 0) {
     context.Set("customer_context",
@@ -77,13 +80,14 @@ std::string GetIbanUploadDetailsRequest::GetRequestContent() {
 void GetIbanUploadDetailsRequest::ParseResponse(
     const base::DictValue& response) {
   if (const base::DictValue* iban_details = response.FindDict("iban_details")) {
-    if (const std::string* validation_regex =
-            iban_details->FindString("validation_regex")) {
+    if (std::optional<std::string_view> validation_regex =
+            iban_details->FindStr("validation_regex")) {
       validation_regex_ = base::UTF8ToUTF16(*validation_regex);
     }
   }
 
-  if (const std::string* context_token = response.FindString("context_token")) {
+  if (std::optional<std::string_view> context_token =
+          response.FindStr("context_token")) {
     context_token_ = base::UTF8ToUTF16(*context_token);
   }
 

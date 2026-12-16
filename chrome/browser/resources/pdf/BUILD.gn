@@ -90,6 +90,7 @@ build_webui("build") {
 
   if (enable_pdf_ink2) {
     ts_files += [
+      "edit_pdf_cuj_tracker.ts",
       "elements/ink_annotation_brush_mixin.ts",
       "elements/ink_annotation_signature_mixin.ts",
       "elements/ink_annotation_text_mixin.ts",
@@ -216,7 +217,6 @@ build_webui("build") {
     "//tools/typescript/definitions/content_settings.d.ts",
     "//tools/typescript/definitions/file_system.d.ts",
     "//tools/typescript/definitions/metrics_private.d.ts",
-    "//tools/typescript/definitions/mime_handler_private.d.ts",
     "//tools/typescript/definitions/pdf_viewer_private.d.ts",
     "//tools/typescript/definitions/pending.d.ts",
     "//tools/typescript/definitions/resources_private.d.ts",

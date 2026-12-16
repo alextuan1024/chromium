@@ -12,12 +12,21 @@
 #include "build/build_config.h"
 #include "components/ukm/test_ukm_recorder.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
+#include "third_party/blink/public/mojom/frame/viewport_intersection_state.mojom-blink.h"
+#include "third_party/blink/public/web/web_frame_widget.h"
+#include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/dom_high_res_time_stamp.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+#include "third_party/blink/renderer/core/exported/web_view_impl.h"
+#include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/visual_viewport.h"
+#include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/html/html_image_element.h"
 #include "third_party/blink/renderer/core/html/media/html_video_element.h"
 #include "third_party/blink/renderer/core/loader/resource/image_resource.h"
+#include "third_party/blink/renderer/core/loader/resource/image_resource_content.h"
 #include "third_party/blink/renderer/core/loader/resource/video_timing.h"
+#include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/timing/largest_contentful_paint_manager.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_detector.h"
@@ -25,12 +34,19 @@
 #include "third_party/blink/renderer/core/scroll/scroll_types.h"
 #include "third_party/blink/renderer/core/svg/svg_image_element.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
+#include "third_party/blink/renderer/core/testing/sim/sim_request.h"
+#include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/core/timing/dom_window_performance.h"
+#include "third_party/blink/renderer/core/timing/window_performance.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/testing/paint_test_configurations.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/url_test_helpers.h"
+#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 
 namespace blink {
@@ -500,8 +516,10 @@ TEST_P(ImagePaintTimingDetectorTest,
 
   SimulatePresentationTime();
 
-  EXPECT_EQ(LcpCandidateCount(), 0u);
-  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
+  ASSERT_EQ(LcpCandidateCount(), 1u);
+  EXPECT_EQ(CurrentLcpCandidate()->element(), nullptr);
+  EXPECT_EQ(CurrentLcpCandidate()->id(), "target");
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 25u);
 }
 
 TEST_P(ImagePaintTimingDetectorTest,
@@ -917,14 +935,17 @@ TEST_P(ImagePaintTimingDetectorTest,
   EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 1u);
 }
 
-TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreBody) {
+TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_NotLcpEligibleBody) {
   SetMainFrameBodyContent("<style>body { background-image: url(" SIMPLE_IMAGE
                           ")}</style>");
   SimulateRenderingAndPresentationTime();
-  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 0u);
+  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 1u);
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
 }
 
-TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreBodyPseudoElement) {
+TEST_P(ImagePaintTimingDetectorTest,
+       BackgroundImage_NotLcpEligibleBodyPseudoElement) {
   SetMainFrameBodyContent(R"HTML(
     <style>
       body::before {
@@ -937,17 +958,22 @@ TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreBodyPseudoElement) {
     </style>
   )HTML");
   SimulateRenderingAndPresentationTime();
-  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 0u);
+  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 1u);
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
 }
 
-TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreHtml) {
+TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_NotLcpEligibleHtml) {
   SetMainFrameBodyContent("<style>html { background-image: url(" SIMPLE_IMAGE
                           ")}</style>");
   SimulateRenderingAndPresentationTime();
-  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 0u);
+  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 1u);
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
 }
 
-TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreHtmlPseudoElement) {
+TEST_P(ImagePaintTimingDetectorTest,
+       BackgroundImage_NotLcpEligibleHtmlPseudoElement) {
   SetMainFrameBodyContent(R"HTML(
     <style>
       html::before {
@@ -960,7 +986,9 @@ TEST_P(ImagePaintTimingDetectorTest, BackgroundImage_IgnoreHtmlPseudoElement) {
     </style>
   )HTML");
   SimulateRenderingAndPresentationTime();
-  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 0u);
+  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 1u);
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
 }
 
 TEST_P(ImagePaintTimingDetectorTest,
@@ -1193,6 +1221,70 @@ TEST_P(ImagePaintTimingDetectorTest, NotUseIntrinsicSizeIfLarger_Image) {
   EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 1u);
 }
 
+TEST_P(ImagePaintTimingDetectorTest, UseIntrinsicSizeIfSmaller_ImageTransform) {
+  // The image is displayed at 50x50 and scaled 2x, so it is upscaled. The
+  // effective visual size should account for the transform and report the
+  // natural size.
+  SetMainFrameBodyContent(R"HTML(
+    <img height="50" width="50" id="target"
+         style="position: absolute; left: 100px; top: 100px;
+                transform: scale(2)">
+    </img>
+  )HTML");
+  SetImageContent("target", 10, 10);
+  SimulateRenderingAndPresentationTime();
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 100u);
+}
+
+TEST_P(ImagePaintTimingDetectorTest,
+       UseIntrinsicSizeIfSmaller_ImageTransformClipped) {
+  // The 50x50 image scaled 2x has a 100x100 client content rect, but the
+  // 100x50 overflow:hidden container clips it in half. The effective visual
+  // size should be half the natural size.
+  SetMainFrameBodyContent(R"HTML(
+    <div style="position: absolute; left: 100px; top: 100px;
+                width: 100px; height: 50px; overflow: hidden">
+      <img height="50" width="50" id="target"
+           style="display: block; margin-left: 25px; transform: scale(2)">
+    </div>
+  )HTML");
+  SetImageContent("target", 10, 10);
+  SimulateRenderingAndPresentationTime();
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 50u);
+}
+
+TEST_P(ImagePaintTimingDetectorTest,
+       UseIntrinsicSizeIfSmaller_ImageTransform_FeatureDisabled) {
+  ScopedLcpImageUpscalingForTest enable_upscaling(false);
+  // With the feature disabled the client content rect ignores transforms, so
+  // the upscaling adjustment reports the displayed size: 100x100 displayed,
+  // 50x50 client rect => 10000 * 100 / 2500 = 400. Use enough image bytes to
+  // pass the LCP entropy check for the larger reported size.
+  SetMainFrameBodyContent(R"HTML(
+    <img height="50" width="50" id="target"
+         style="position: absolute; left: 100px; top: 100px;
+                transform: scale(2)">
+    </img>
+  )HTML");
+  SetImageContent("target", 10, 10, /*bytes=*/10);
+  SimulateRenderingAndPresentationTime();
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 400u);
+}
+
+TEST_P(ImagePaintTimingDetectorTest, EffectiveVisualSizeRoundsUp) {
+  // Scaling 133x106 by 0.5 produces a 66.5x53 visual rect. The effective
+  // visual size rounds each dimension up to the nearest integer: 67 * 53.
+  SetMainFrameBodyContent(R"HTML(
+    <img height="106" width="133" id="target"
+         style="position: absolute; left: 100px; top: 100px;
+                transform: scale(0.5)">
+    </img>
+  )HTML");
+  SetImageContent("target", 133, 106);
+  SimulateRenderingAndPresentationTime();
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 3551u);
+}
+
 TEST_P(ImagePaintTimingDetectorTest,
        UseIntrinsicSizeIfSmaller_BackgroundImage) {
   SetMainFrameBodyContent(R"HTML(
@@ -1380,6 +1472,23 @@ TEST_P(ImagePaintTimingDetectorTest, LargestImagePaint_FullViewportImage) {
   auto* entry = entries[0].get();
   test_ukm_recorder.ExpectEntryMetric(
       entry, UkmPaintTiming::kLCPDebugging_HasViewportImageName, true);
+}
+
+TEST_P(ImagePaintTimingDetectorTest,
+       LargestImagePaint_DocumentBackgroundIsNotViewportImage) {
+  ukm::TestAutoSetUkmRecorder test_ukm_recorder;
+  SetMainFrameBodyContent("<style>html { background-image: url(" SIMPLE_IMAGE
+                          ")}</style>");
+  SimulateRenderingAndPresentationTime();
+  EXPECT_EQ(main_frame_client_->PaintedImageRecordCount(), 1u);
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  // Simulate input to force recording the debugging ukm entry.
+  SimulateKeyDown();
+  auto entries = test_ukm_recorder.GetEntriesByName(UkmPaintTiming::kEntryName);
+  ASSERT_EQ(entries.size(), 1u);
+  test_ukm_recorder.ExpectEntryMetric(
+      entries[0].get(), UkmPaintTiming::kLCPDebugging_HasViewportImageName,
+      false);
 }
 
 #if BUILDFLAG(IS_ANDROID)
@@ -1936,6 +2045,147 @@ TEST_P(ImagePaintTimingDetectorAnimatedImageTest,
             IsReportFirstFrameTimeAsRenderTimeEnabled()
                 ? String("http://test.com/animated.gif")
                 : String("http://test.com/video"));
+}
+
+// Setup for LCP image paint timing SimTests that simulate presentation
+// feedback.
+class ImagePaintTimingDetectorSimTest : public SimTest, public LcpTestSupport {
+ public:
+  void TearDown() override {
+    if (mock_callback_manager_) {
+      mock_callback_manager_->Shutdown();
+    }
+    SimTest::TearDown();
+  }
+
+ protected:
+  // Sets up mock presentation callbacks and LCP reporting for `document`.
+  void InitializeDocument(Document& document) {
+    mock_callback_manager_ =
+        MakeGarbageCollected<MockPaintTimingCallbackManager>();
+    PaintTiming::From(document).SetCallbackManagerForTest(
+        mock_callback_manager_);
+    DOMWindowPerformance::performance(*document.domWindow())
+        ->SetCrossOriginIsolatedCapabilityForTesting(true);
+    AttachTo(document);
+  }
+
+  // Simulates the compositor finishing and presenting the current frame.
+  void SimulatePresentation() {
+    mock_callback_manager_->OnAnimationFrameComplete();
+    mock_callback_manager_->OnAnimationFramePresented(base::TimeTicks::Now() +
+                                                      base::Milliseconds(10));
+    mock_callback_manager_->InvokeCallbacksForNextAnimationFrame();
+  }
+
+ private:
+  Persistent<MockPaintTimingCallbackManager> mock_callback_manager_;
+};
+
+// Tests that LCP image sizes are consistent at fractional device scale
+// factors, where converting between Blink space and DIPs produces fractional
+// viewport and image rects. See https://crbug.com/1484431.
+class ImagePaintTimingDetectorFractionalDsfTest
+    : public ImagePaintTimingDetectorSimTest {
+ protected:
+  void RunViewportImageTest(bool enable_upscaling, const char* img_width) {
+    ScopedLcpImageUpscalingForTest upscaling_feature(enable_upscaling);
+
+    // 803x603 DIPs at DSF 1.25 -> 1004x754 physical pixels (803.2x603.2 DIPs).
+    ResizeView(gfx::Size(803, 603));
+    WebView().MainFrameWidget()->SetDeviceScaleFactorForTesting(1.25f);
+
+    SimRequest main_resource("https://example.com/test.html", "text/html");
+    LoadURL("https://example.com/test.html");
+    main_resource.Complete(
+        StrCat({"<!DOCTYPE html><style>body { margin: 0; }</style>"
+                "<img id=\"target\" width=\"",
+                img_width, "\" height=\"603\" style=\"display: block\">"}));
+
+    InitializeDocument(GetDocument());
+
+    To<HTMLImageElement>(GetElementById("target"))
+        ->SetImageForTest(PaintTimingTestBase::CreateImageForTest(1004, 754));
+
+    Compositor().BeginFrame();
+    EXPECT_EQ(GetDocument().GetPage()->GetVisualViewport().VisibleContentRect(
+                  kExcludeScrollbars),
+              gfx::Rect(0, 0, 1004, 754));
+    SimulatePresentation();
+  }
+};
+
+TEST_F(ImagePaintTimingDetectorFractionalDsfTest,
+       SubViewportImage_FlagDisabled) {
+  RunViewportImageTest(/*enable_upscaling=*/false, /*img_width=*/"802");
+  EXPECT_EQ(LcpCandidateCount(), 1u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 484007u);
+}
+
+TEST_F(ImagePaintTimingDetectorFractionalDsfTest,
+       SubViewportImage_FlagEnabled) {
+  RunViewportImageTest(/*enable_upscaling=*/true, /*img_width=*/"802");
+  // Without ceil-rounding the viewport size, the ceiled image size (485012)
+  // exceeds the unrounded viewport area (803.2 * 603.2) and is incorrectly
+  // treated as covering the viewport. With a rounded viewport (804 * 604 =
+  // 485616), the image is correctly considered a candidate.
+  EXPECT_EQ(LcpCandidateCount(), 1u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 485012u);
+}
+
+TEST_F(ImagePaintTimingDetectorFractionalDsfTest,
+       FullViewportImage_FlagEnabled) {
+  RunViewportImageTest(/*enable_upscaling=*/true, /*img_width=*/"803");
+  EXPECT_EQ(LcpCandidateCount(), 0u);
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 0u);
+}
+
+// Tests that the LCP intersection rect of an image in a local frame embedded
+// in a remote frame is clipped by the remote viewport, while the client
+// content rect used for the upscaling adjustment is not clipped. See
+// PaintTimingDetector::CalculateVisualRect() / CalculateTransformedRect().
+TEST_F(ImagePaintTimingDetectorSimTest, ImageClippedByRemoteViewport) {
+  InitializeRemote();
+  // `ResizeView()` requires a local main frame; resize the WebView directly,
+  // which handles a remote main frame.
+  WebView().Resize(gfx::Size(800, 600));
+
+  SimRequest main_resource("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  main_resource.Complete(
+      "<!DOCTYPE html><style>body { margin: 0; }</style>"
+      "<img id='target' width=200 height=200>");
+
+  LocalFrame* local_root = LocalFrameRoot().GetFrame();
+  ASSERT_TRUE(local_root);
+  Document* document = local_root->GetDocument();
+  ASSERT_TRUE(document);
+
+  // The local frame is 500x500, but only its top-left 100x100 is visible in
+  // the remote main frame's viewport.
+  LocalFrameRoot().FrameWidget()->Resize(gfx::Size(500, 500));
+  mojom::blink::ViewportIntersectionState intersection_state;
+  intersection_state.viewport_intersection = gfx::Rect(0, 0, 100, 100);
+  intersection_state.main_frame_intersection = gfx::Rect(0, 0, 100, 100);
+  intersection_state.outermost_main_frame_size = gfx::Size(800, 600);
+  local_root->SetViewportIntersectionFromParent(intersection_state);
+
+  InitializeDocument(*document);
+
+  auto* image = document->getElementById(AtomicString("target"));
+  ASSERT_TRUE(image);
+  // The 100x100 image is displayed at 200x200, so it is upscaled.
+  To<HTMLImageElement>(image)->SetImageForTest(
+      PaintTimingTestBase::CreateImageForTest(100, 100));
+
+  Compositor().BeginFrame();
+  SimulatePresentation();
+
+  EXPECT_EQ(LcpCandidateCount(), 1u);
+  // The visible intersection is 100x100, and the client content rect is the
+  // unclipped 200x200. The effective visual size is
+  // 100*100 * (100*100) / (200*200) = 2500.
+  EXPECT_EQ(LcpDetailsForReporting().image_paint_size, 2500u);
 }
 
 }  // namespace blink

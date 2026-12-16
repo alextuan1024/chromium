@@ -60,8 +60,10 @@ include_rules = [
     "+services/network/public/cpp/cors/preflight_result.h",
     "+services/network/public/cpp/integrity_metadata.h",
     "+services/network/public/cpp/integrity_policy.h",
+    "+services/network/public/cpp/permissions_policy/permissions_policy_declaration.h",
     "+services/network/public/cpp/resource_request_body.h",
     "+services/network/public/cpp/shared_url_loader_factory.h",
+    "+services/webnn/public/cpp/webgpu_context_properties.h",
 
     # Enforce to use mojom-shared.h in blink/public so that it can compile
     # inside and outside Blink.

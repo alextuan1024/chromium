@@ -14,19 +14,27 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
+#include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "components/favicon/core/history_ui_favicon_request_handler.h"
 #include "components/favicon_base/favicon_types.h"
 #include "components/history/core/common/pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/core/session_types.h"
+#include "components/signin/public/base/consent_level.h"
+#include "components/signin/public/base/signin_buildflags.h"
+#include "components/signin/public/base/signin_metrics.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/identity_utils.h"
 #include "components/sync/base/features.h"
 #include "components/sync/base/user_selectable_type.h"
 #include "components/sync/service/sync_service.h"
+#include "components/sync/service/sync_service_utils.h"
+#include "components/sync/service/sync_user_settings.h"
 #include "components/sync_sessions/open_tabs_ui_delegate.h"
 #include "ui/base/models/image_model.h"
 #include "ui/base/models/menu_model.h"
@@ -70,7 +78,7 @@ bool ShouldShowTabsFromOtherDevices(Profile* profile) {
     return false;
   }
 
-  if (!signin_util::IsSyncingUserSelectableTypesAllowedByPolicy(
+  if (!syncer::IsSyncingUserSelectableTypesAllowedByPolicy(
           sync_service, {syncer::UserSelectableType::kTabs})) {
     // Tabs from other devices should not be offered if syncing tabs is
     // disabled by policy.
@@ -79,9 +87,9 @@ bool ShouldShowTabsFromOtherDevices(Profile* profile) {
 
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(profile);
-  switch (signin_util::GetSignedInState(identity_manager)) {
-    case signin_util::SignedInState::kSignedIn:
-    case signin_util::SignedInState::kSignInPending:
+  switch (signin::GetSignedInState(identity_manager)) {
+    case signin::SignedInState::kSignedIn:
+    case signin::SignedInState::kSignInPending:
       if (signin_util::HasExplicitlyDisabledHistorySync(sync_service,
                                                         identity_manager)) {
         // Tabs from other devices should not be offered if syncing tabs is
@@ -89,51 +97,77 @@ bool ShouldShowTabsFromOtherDevices(Profile* profile) {
         return false;
       }
       break;
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn:
-    case signin_util::SignedInState::kSyncing:
-    case signin_util::SignedInState::kSyncPaused:
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn:
+    case signin::SignedInState::kSyncing:
+    case signin::SignedInState::kSyncPaused:
       break;
   }
 #endif  // !BUILDFLAG(IS_CHROMEOS)
   return true;
 }
 
-bool ShouldShowOtherDeviceTabsMenuItem(Profile* profile) {
+OtherDeviceTabsMenuState GetOtherDeviceTabsMenuState(Profile* profile) {
   // Off-the-record profiles do not sync tabs.
   if (!profile || profile->IsOffTheRecord() ||
       !base::FeatureList::IsEnabled(syncer::kCrossDeviceTabsInAppMenu)) {
-    return false;
+    return OtherDeviceTabsMenuState::kHidden;
   }
 
   // Cross-device tabs are part of browsing history.
   if (profile->GetPrefs()->GetBoolean(prefs::kSavingBrowserHistoryDisabled)) {
-    return false;
+    return OtherDeviceTabsMenuState::kHidden;
   }
 
-  switch (signin_util::GetSignedInState(
-      IdentityManagerFactory::GetForProfile(profile))) {
-    case signin_util::SignedInState::kSignedOut:
-    case signin_util::SignedInState::kWebOnlySignedIn:
-    case signin_util::SignedInState::kSignInPending:
-    case signin_util::SignedInState::kSyncPaused:
+  const signin::SignedInState signed_in_state =
+      signin::GetSignedInState(IdentityManagerFactory::GetForProfile(profile));
+  switch (signed_in_state) {
+    case signin::SignedInState::kSignedOut:
+    case signin::SignedInState::kWebOnlySignedIn:
+    case signin::SignedInState::kSignInPending:
+    case signin::SignedInState::kSyncPaused:
       // Hide when no primary account is signed in to Chrome, sign-in is
       // pending, or sync is paused.
-      return false;
-    case signin_util::SignedInState::kSignedIn:
-    case signin_util::SignedInState::kSyncing:
+      return OtherDeviceTabsMenuState::kHidden;
+    case signin::SignedInState::kSignedIn:
+    case signin::SignedInState::kSyncing:
       break;
   }
 
+  syncer::SyncService* sync_service =
+      SyncServiceFactory::GetForProfile(profile);
   // Respect enterprise policies disabling sync or tabs/history sync.
-  if (!signin_util::IsSyncingUserSelectableTypesAllowedByPolicy(
-          SyncServiceFactory::GetForProfile(profile),
-          {syncer::UserSelectableType::kTabs,
-           syncer::UserSelectableType::kHistory})) {
-    return false;
+  if (!syncer::IsSyncingUserSelectableTypesAllowedByPolicy(
+          sync_service, {syncer::UserSelectableType::kTabs,
+                         syncer::UserSelectableType::kHistory})) {
+    return OtherDeviceTabsMenuState::kHidden;
   }
 
-  return true;
+  if (!sync_service->GetUserSettings()->GetSelectedTypes().HasAll(
+          {syncer::UserSelectableType::kHistory,
+           syncer::UserSelectableType::kTabs})) {
+    if (signed_in_state == signin::SignedInState::kSyncing) {
+      return OtherDeviceTabsMenuState::kHidden;
+    }
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    return OtherDeviceTabsMenuState::kHistorySyncOff;
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+  }
+
+  return OtherDeviceTabsMenuState::kShowingTabs;
+}
+
+bool ShouldShowOtherDeviceTabsMenuItem(Profile* profile) {
+  return GetOtherDeviceTabsMenuState(profile) !=
+         OtherDeviceTabsMenuState::kHidden;
+}
+
+void EnableHistorySyncFromOtherDeviceTabsMenu(Profile* profile) {
+  signin_ui_util::EnableHistorySyncFromSingleAccountPromo(
+      profile,
+      IdentityManagerFactory::GetForProfile(profile)->GetPrimaryAccountInfo(
+          signin::ConsentLevel::kSignin),
+      signin_metrics::AccessPoint::kOtherDeviceTabsMenu);
 }
 
 ui::ImageModel GetDeviceFormFactorIcon(
@@ -190,17 +224,21 @@ bool OpenForeignSessionTab(BrowserWindowInterface* browser,
   if (!open_tabs) {
     return false;
   }
-  const sessions::SessionTab* session_tab = nullptr;
-  if (!open_tabs->GetForeignTab(session_tag, tab_id, &session_tab)) {
+  const sessions::SessionTab* session_tab =
+      open_tabs->GetForeignTab(session_tag, tab_id);
+  if (!session_tab) {
     return false;
   }
   if (session_tab->navigations.empty()) {
     return false;
   }
   base::RecordAction(user_action);
-  SessionRestore::RestoreForeignSessionTab(
-      browser->GetTabStripModel()->GetActiveWebContents(), *session_tab,
-      disposition);
+  content::WebContents* const web_contents =
+      SessionRestore::RestoreForeignSessionTab(
+          browser->GetTabStripModel()->GetActiveWebContents(), *session_tab,
+          disposition);
+  PickUpCujController::NotifyRevisit(
+      PickUpCujController::EntryPoint::kRecentTabs, web_contents);
   return true;
 }
 

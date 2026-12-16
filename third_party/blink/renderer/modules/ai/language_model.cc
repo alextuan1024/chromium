@@ -45,6 +45,7 @@
 #include "third_party/blink/renderer/modules/ai/ai_context_observer.h"
 #include "third_party/blink/renderer/modules/ai/ai_interface_proxy.h"
 #include "third_party/blink/renderer/modules/ai/ai_metrics.h"
+#include "third_party/blink/renderer/modules/ai/ai_session_metrics.h"
 #include "third_party/blink/renderer/modules/ai/ai_utils.h"
 #include "third_party/blink/renderer/modules/ai/exception_helpers.h"
 #include "third_party/blink/renderer/modules/ai/feedback_helpers.h"
@@ -265,8 +266,7 @@ class CloneLanguageModelClient
     LanguageModel* cloned_language_model = MakeGarbageCollected<LanguageModel>(
         language_model_->GetExecutionContext(),
         std::move(language_model_remote), language_model_->GetTaskRunner(),
-        std::move(info), language_model_->has_context(),
-        language_model_->has_warned_non_balanced_thinking());
+        std::move(info), language_model_->has_context());
     GetResolver()->Resolve(cloned_language_model);
     Cleanup();
   }
@@ -309,12 +309,14 @@ class AppendClient : public GarbageCollected<AppendClient>,
       AbortSignal* signal,
       base::OnceCallback<void(mojom::blink::ModelExecutionContextInfoPtr)>
           complete_callback,
-      base::RepeatingClosure overflow_callback)
+      base::RepeatingClosure overflow_callback,
+      bool is_ad_script_in_stack)
       : AIContextObserver(script_state, language_model, resolver, signal),
         language_model_(language_model),
         complete_callback_(std::move(complete_callback)),
         overflow_callback_(overflow_callback),
-        receiver_(this, language_model->GetExecutionContext()) {
+        receiver_(this, language_model->GetExecutionContext()),
+        is_ad_script_in_stack_(is_ad_script_in_stack) {
     mojo::PendingRemote<mojom::blink::ModelStreamingResponder> client_remote;
     receiver_.Bind(client_remote.InitWithNewPipeAndPassReceiver(),
                    language_model->GetTaskRunner());
@@ -337,12 +339,17 @@ class AppendClient : public GarbageCollected<AppendClient>,
       base::OnceCallback<void(mojom::blink::ModelExecutionContextInfoPtr)>
           complete_callback,
       base::RepeatingClosure overflow_callback,
+      bool is_ad_script_in_stack,
       Vector<mojom::blink::AILanguageModelPromptPtr> input) {
+    if (!language_model->GetAILanguageModelRemote()) {
+      resolver->Reject(CreateSessionDestroyedException());
+      return;
+    }
     LogPromptMessageMetrics(ExecutionContext::From(script_state), input);
     MakeGarbageCollected<AppendClient>(
         std::move(script_state), std::move(language_model), std::move(resolver),
         std::move(input), std::move(signal), std::move(complete_callback),
-        std::move(overflow_callback));
+        std::move(overflow_callback), is_ad_script_in_stack);
   }
 
   void Trace(Visitor* visitor) const override {
@@ -398,6 +405,11 @@ class AppendClient : public GarbageCollected<AppendClient>,
     }
   }
 
+  void OnExecutionDuration(base::TimeDelta execution_duration) override {
+    ReportAiCpuTiming(language_model_->GetExecutionContext(),
+                      is_ad_script_in_stack_, execution_duration);
+  }
+
   void ResetReceiver() override { receiver_.reset(); }
 
  private:
@@ -407,6 +419,7 @@ class AppendClient : public GarbageCollected<AppendClient>,
   base::RepeatingClosure overflow_callback_;
   HeapMojoReceiver<mojom::blink::ModelStreamingResponder, AppendClient>
       receiver_;
+  const bool is_ad_script_in_stack_;
 };
 
 // Parses `constraint` from `options` if available. On success or if no
@@ -466,6 +479,28 @@ String GetSchemaForInput(
 
 }  // namespace
 
+// Tool calls accumulated for a single prompt() call and owned by its responder
+// callbacks so failed, aborted, or overlapping requests cannot leak tool calls
+// across turns.
+class LanguageModelPromptToolCalls final
+    : public GarbageCollected<LanguageModelPromptToolCalls> {
+ public:
+  void OnToolCalls(Vector<mojom::blink::ToolCallPtr> tool_calls) {
+    for (auto& tool_call : tool_calls) {
+      tool_calls_.push_back(std::move(tool_call));
+    }
+  }
+
+  const Vector<mojom::blink::ToolCallPtr>& tool_calls() const {
+    return tool_calls_;
+  }
+
+  void Trace(Visitor*) const {}
+
+ private:
+  Vector<mojom::blink::ToolCallPtr> tool_calls_;
+};
+
 // static
 mojom::blink::AILanguageModelPromptRole LanguageModel::ConvertRoleToMojo(
     V8LanguageModelMessageRole role) {
@@ -485,37 +520,22 @@ LanguageModel::LanguageModel(
     mojo::PendingRemote<mojom::blink::AILanguageModel> pending_remote,
     scoped_refptr<base::SequencedTaskRunner> task_runner,
     blink::mojom::blink::AILanguageModelInstanceInfoPtr info,
-    bool has_context,
-    bool has_warned_non_balanced_thinking)
+    bool has_context)
     : ExecutionContextClient(execution_context),
       task_runner_(task_runner),
       language_model_remote_(execution_context),
       info_(std::move(info)),
-      has_context_(has_context),
-      has_warned_non_balanced_thinking_(has_warned_non_balanced_thinking) {
+      has_context_(has_context) {
   CHECK(info_);
   language_model_remote_.Bind(std::move(pending_remote), task_runner);
 }
 
-void LanguageModel::MaybeWarnNonBalancedSamplingForThinking(
-    std::optional<mojom::blink::AILanguageModelThinkingEffort>
-        prompt_thinking_effort) {
-  if (has_warned_non_balanced_thinking_) {
+void LanguageModel::MaybeWarnNonBalancedSamplingForThinking() const {
+  if (thinkingEffort().AsEnum() == V8LanguageModelThinkingEffort::Enum::kNone ||
+      info_->sampling_mode ==
+          mojom::blink::AILanguageModelSamplingMode::kBalanced) {
     return;
   }
-  const mojom::blink::AILanguageModelThinkingEffort effective_effort =
-      prompt_thinking_effort.value_or(
-          info_ ? info_->thinking_effort.value_or(
-                      mojom::blink::AILanguageModelThinkingEffort::kNone)
-                : mojom::blink::AILanguageModelThinkingEffort::kNone);
-  if (effective_effort == mojom::blink::AILanguageModelThinkingEffort::kNone) {
-    return;
-  }
-  if (info_ && info_->sampling_mode ==
-                   mojom::blink::AILanguageModelSamplingMode::kBalanced) {
-    return;
-  }
-  has_warned_non_balanced_thinking_ = true;
   if (ExecutionContext* execution_context = GetExecutionContext()) {
     execution_context->AddConsoleMessage(
         mojom::blink::ConsoleMessageSource::kJavaScript,
@@ -553,6 +573,9 @@ ScriptPromise<LanguageModel> LanguageModel::create(
 
   if (!ValidateAndCanonicalizeExpectedInputLanguages(script_state->GetIsolate(),
                                                      options)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kLanguageModel,
+        AISessionCreateResult::kInvalidOptions);
     return EmptyPromise();
   }
 
@@ -564,6 +587,9 @@ ScriptPromise<LanguageModel> LanguageModel::create(
   ExecutionContext* execution_context = ExecutionContext::From(script_state);
   if (!execution_context->IsFeatureEnabled(
           network::mojom::PermissionsPolicyFeature::kLanguageModel)) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kLanguageModel,
+        AISessionCreateResult::kPermissionsPolicyBlocked);
     resolver->Reject(MakeGarbageCollected<DOMException>(
         DOMExceptionCode::kNotAllowedError, kExceptionMessagePermissionPolicy));
     return promise;
@@ -585,6 +611,9 @@ ScriptPromise<LanguageModel> LanguageModel::create(
   HeapMojoRemote<mojom::blink::AIManager>& ai_manager_remote =
       AIInterfaceProxy::GetAIManagerRemote(execution_context);
   if (!ai_manager_remote.is_connected()) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kLanguageModel,
+        AISessionCreateResult::kUnavailableServiceCrashedOrNotRunning);
     RejectPromiseWithInternalError(resolver);
     return promise;
   }
@@ -593,6 +622,9 @@ ScriptPromise<LanguageModel> LanguageModel::create(
 
   AbortSignal* signal = options->getSignalOr(nullptr);
   if (signal && signal->aborted()) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kLanguageModel,
+        AISessionCreateResult::kAbortedOrContextDestroyed);
     resolver->Reject(signal->reason(script_state));
     return promise;
   }
@@ -605,6 +637,9 @@ ScriptPromise<LanguageModel> LanguageModel::create(
   auto sampling_params_or_exception =
       ResolveSamplingParamsOption(options, execution_context);
   if (!sampling_params_or_exception.has_value()) {
+    AISessionCreateRecorder::RecordImmediateFailure(
+        AIMetrics::AISessionType::kLanguageModel,
+        AISessionCreateResult::kInvalidOptions);
     switch (sampling_params_or_exception.error()) {
       case SamplingParamsOptionError::kOnlyOneOfTopKAndTemperatureIsProvided:
         resolver->Reject(DOMException::Create(
@@ -779,21 +814,34 @@ ScriptPromise<V8LanguageModelPromptResult> LanguageModel::prompt(
     thinking_effort = ConvertThinkingEffortToMojo(options->thinkingEffort());
   }
 
-  // Use WrapPersistent() to make sure LanguageModel is not garbage collected
-  // during the response.
+  LanguageModelPromptToolCalls* prompt_tool_calls = nullptr;
+  base::RepeatingCallback<void(Vector<mojom::blink::ToolCallPtr>)>
+      tool_call_callback;
+  if (info_ && info_->output_types &&
+      info_->output_types->Contains(
+          mojom::blink::AILanguageModelPromptType::kToolCall)) {
+    prompt_tool_calls = MakeGarbageCollected<LanguageModelPromptToolCalls>();
+    tool_call_callback =
+        BindRepeating(&LanguageModelPromptToolCalls::OnToolCalls,
+                      WrapPersistent(prompt_tool_calls));
+  }
+
+  // Use WrapPersistent() to make sure LanguageModel and per-request state are
+  // not garbage collected during the response.
   auto pending_remote = CreateModelExecutionResponder(
       script_state, options->getSignalOr(nullptr), task_runner_,
       AIMetrics::AISessionType::kLanguageModel,
       BindOnce(&LanguageModel::ResolvePromiseOnComplete, WrapPersistent(this),
-               WrapPersistent(resolver)),
-      BindRepeating(&LanguageModel::HandleToolCalls, WrapPersistent(this)),
+               WrapPersistent(resolver), WrapPersistent(prompt_tool_calls)),
+      std::move(tool_call_callback),
       BindRepeating(&LanguageModel::OnContextOverflow, WrapPersistent(this)),
       BindOnce(&RejectPromiseOnError<V8LanguageModelPromptResult>,
                WrapPersistent(resolver)),
       BindOnce(&RejectPromiseOnAbort<V8LanguageModelPromptResult>,
                WrapPersistent(resolver),
                WrapPersistent(options->getSignalOr(nullptr)),
-               WrapPersistent(script_state)));
+               WrapPersistent(script_state)),
+      IsAdScriptInStack(GetExecutionContext()));
 
   String json_schema = GetSchemaForInput(*processed_constraint, options);
   ConvertPromptInputsToMojo(
@@ -829,7 +877,8 @@ ReadableStream* LanguageModel::promptStreaming(
       script_state, options->getSignalOr(nullptr), task_runner_,
       AIMetrics::AISessionType::kLanguageModel,
       BindOnce(&LanguageModel::OnResponseComplete, WrapPersistent(this)),
-      BindRepeating(&LanguageModel::OnContextOverflow, WrapPersistent(this)));
+      BindRepeating(&LanguageModel::OnContextOverflow, WrapPersistent(this)),
+      IsAdScriptInStack(GetExecutionContext()));
 
   String json_schema = GetSchemaForInput(*processed_constraint, options);
   ConvertPromptInputsToMojo(
@@ -893,7 +942,6 @@ void LanguageModel::ExecutePrompt(
         ->Error(CreateSessionDestroyedException()->Wrap(script_state));
     return;
   }
-  MaybeWarnNonBalancedSamplingForThinking(thinking_effort);
   language_model_remote_->Prompt(std::move(prompts), std::move(constraint),
                                  thinking_effort, std::move(pending_responder));
 }
@@ -923,10 +971,10 @@ void LanguageModel::ExecuteMeasureInputUsage(
           .Then(RejectOnDestruction(resolver)));
 }
 
-bool LanguageModel::ValidateInput(ScriptState* script_state,
-                                  const V8LanguageModelPrompt* input,
-                                  AbortSignal* signal,
-                                  ExceptionState& exception_state) {
+bool LanguageModel::ValidateSessionState(
+    ScriptState* script_state,
+    AbortSignal* signal,
+    ExceptionState& exception_state) const {
   if (!script_state->ContextIsValid()) {
     ThrowInvalidContextException(exception_state);
     return false;
@@ -941,6 +989,11 @@ bool LanguageModel::ValidateInput(ScriptState* script_state,
     return false;
   }
 
+  return true;
+}
+
+bool LanguageModel::ValidateInput(const V8LanguageModelPrompt* input,
+                                  ExceptionState& exception_state) {
   CHECK(input);
   if (input->IsLanguageModelMessageSequence()) {
     const auto& messages = input->GetAsLanguageModelMessageSequence();
@@ -971,14 +1024,39 @@ LanguageModel::ValidateAndProcessPromptInput(
     const V8LanguageModelPrompt* input,
     const LanguageModelPromptOptions* options,
     ExceptionState& exception_state) {
-  if (!ValidateInput(script_state, input, options->getSignalOr(nullptr),
-                     exception_state)) {
+  AbortSignal* signal = options->getSignalOr(nullptr);
+  if (!ValidateSessionState(script_state, signal, exception_state)) {
+    return std::nullopt;
+  }
+  if (options->hasThinkingEffort()) {
+    const bool is_session_thinking_enabled =
+        thinkingEffort().AsEnum() != V8LanguageModelThinkingEffort::Enum::kNone;
+    const bool is_prompt_thinking_enabled =
+        options->thinkingEffort().AsEnum() !=
+        V8LanguageModelThinkingEffort::Enum::kNone;
+    if (is_prompt_thinking_enabled != is_session_thinking_enabled) {
+      exception_state.ThrowDOMException(
+          DOMExceptionCode::kNotSupportedError,
+          is_session_thinking_enabled
+              ? "Cannot disable \"thinkingEffort\" on a session created with "
+                "thinking enabled."
+              : "Cannot enable \"thinkingEffort\" on a session created with "
+                "thinking disabled.");
+      return std::nullopt;
+    }
+  }
+  if (!ValidateInput(input, exception_state)) {
     return std::nullopt;
   }
 
   on_device_model::mojom::blink::ResponseConstraintPtr constraint;
   if (!ParseConstraint(script_state, options, exception_state, constraint)) {
     // ParseConstraint will throw an exception when false is returned.
+    return std::nullopt;
+  }
+
+  // ParseConstraint() can invoke page JS getters via JSON.stringify().
+  if (!ValidateSessionState(script_state, signal, exception_state)) {
     return std::nullopt;
   }
 
@@ -991,7 +1069,8 @@ ScriptPromise<IDLUndefined> LanguageModel::append(
     const LanguageModelAppendOptions* options,
     ExceptionState& exception_state) {
   AbortSignal* signal = options->getSignalOr(nullptr);
-  if (!ValidateInput(script_state, input, signal, exception_state)) {
+  if (!ValidateSessionState(script_state, signal, exception_state) ||
+      !ValidateInput(input, exception_state)) {
     return EmptyPromise();
   }
 
@@ -999,6 +1078,7 @@ ScriptPromise<IDLUndefined> LanguageModel::append(
       MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state);
   auto promise = resolver->Promise();
 
+  const bool is_ad_script_in_stack = IsAdScriptInStack(GetExecutionContext());
   ConvertPromptInputsToMojo(
       script_state, signal, input, info_, /*json_schema=*/"",
       blink::BindOnce(&AppendClient::Create, WrapPersistent(script_state),
@@ -1007,7 +1087,8 @@ ScriptPromise<IDLUndefined> LanguageModel::append(
                       BindOnce(&LanguageModel::OnResponseComplete,
                                WrapWeakPersistent(this)),
                       BindRepeating(&LanguageModel::OnContextOverflow,
-                                    WrapWeakPersistent(this))),
+                                    WrapWeakPersistent(this)),
+                      is_ad_script_in_stack),
       BindOnce(&RejectResolver, WrapPersistent(resolver)));
   return promise;
 }
@@ -1055,23 +1136,18 @@ ScriptPromise<IDLDouble> LanguageModel::measureContextUsage(
     const V8LanguageModelPrompt* input,
     const LanguageModelPromptOptions* options,
     ExceptionState& exception_state) {
-  if (!script_state->ContextIsValid()) {
-    ThrowInvalidContextException(exception_state);
-    return EmptyPromise();
-  }
-
-  if (!language_model_remote_) {
-    ThrowSessionDestroyedException(exception_state);
-    return EmptyPromise();
-  }
-
   AbortSignal* signal = options->getSignalOr(nullptr);
-  if (HandleAbortSignal(signal, script_state, exception_state)) {
+  if (!ValidateSessionState(script_state, signal, exception_state)) {
     return EmptyPromise();
   }
 
   on_device_model::mojom::blink::ResponseConstraintPtr constraint;
   if (!ParseConstraint(script_state, options, exception_state, constraint)) {
+    return EmptyPromise();
+  }
+
+  // ParseConstraint() can invoke page JS getters via JSON.stringify().
+  if (!ValidateSessionState(script_state, signal, exception_state)) {
     return EmptyPromise();
   }
 
@@ -1106,6 +1182,7 @@ void LanguageModel::destroy(ScriptState* script_state,
 
 void LanguageModel::ResolvePromiseOnComplete(
     ScriptPromiseResolver<V8LanguageModelPromptResult>* resolver,
+    LanguageModelPromptToolCalls* prompt_tool_calls,
     const String& response,
     mojom::blink::ModelExecutionContextInfoPtr context_info) {
   bool has_non_text_output =
@@ -1128,11 +1205,10 @@ void LanguageModel::ResolvePromiseOnComplete(
           MakeGarbageCollected<V8LanguageModelMessageValue>(response));
       messages.push_back(text_content);
     }
-    if (!pending_tool_calls_.empty()) {
+    if (prompt_tool_calls && !prompt_tool_calls->tool_calls().empty()) {
       ExceptionState exception_state(script_state->GetIsolate());
       messages.append_range(ConvertMojoToolCallsToMessages(
-          script_state, pending_tool_calls_, exception_state));
-      pending_tool_calls_.clear();
+          script_state, prompt_tool_calls->tool_calls(), exception_state));
       if (exception_state.HadException()) {
         resolver->Reject();
         return;
@@ -1144,13 +1220,6 @@ void LanguageModel::ResolvePromiseOnComplete(
     resolver->Resolve(response);
   }
   OnResponseComplete(std::move(context_info));
-}
-
-void LanguageModel::HandleToolCalls(
-    Vector<mojom::blink::ToolCallPtr> tool_calls) {
-  for (auto& tool_call : tool_calls) {
-    pending_tool_calls_.push_back(std::move(tool_call));
-  }
 }
 
 void LanguageModel::OnResponseComplete(

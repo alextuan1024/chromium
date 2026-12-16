@@ -4,8 +4,11 @@
 
 #include "third_party/blink/renderer/platform/wtf/text/string_view.h"
 
+#include <optional>
+
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
@@ -15,6 +18,9 @@
 namespace blink {
 
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 
 const LChar* Address8(const StringImpl& impl, size_t offset = 0) {
   return offset ? impl.Span8().subspan(offset).data() : impl.Span8().data();
@@ -636,6 +642,86 @@ TEST(StringViewTest, DeprecatedEqualIgnoringCase) {
   EXPECT_TRUE(
       DeprecatedEqualIgnoringCase(base::span_from_cstring(kLigatureFFIAndSSSS),
                                   base::span_from_cstring(kFFIAndSharpSs)));
+
+  // Valid supplementary case-folding pairs (Deseret U+10401 <-> U+10429).
+  constexpr UChar kDeseretUpper[] = {0xD801, 0xDC01, 0};
+  constexpr UChar kDeseretLower[] = {0xD801, 0xDC29, 0};
+  EXPECT_TRUE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kDeseretUpper),
+                                  base::span_from_cstring(kDeseretLower)));
+  EXPECT_TRUE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kDeseretLower),
+                                  base::span_from_cstring(kDeseretUpper)));
+
+  // Unpaired lead surrogate followed by case-folding units vs. valid
+  // case-folding supplementary pair sharing the same lead surrogate
+  // (crbug.com/590586874 / ICU-23485).
+  constexpr UChar kLeadAndAsciiA[] = {0xD801, 'A', 0};
+  constexpr UChar kLeadAndAsciiACopy[] = {0xD801, 'A', 0};
+  constexpr UChar kLeadAndFullwidthA[] = {0xD801, 0xFF21, 0};
+  constexpr UChar kLeadAndSharpS[] = {0xD801, 0x00DF, 0};
+  EXPECT_TRUE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kLeadAndAsciiA),
+                                  base::span_from_cstring(kLeadAndAsciiACopy)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kLeadAndAsciiA),
+                                  base::span_from_cstring(kDeseretUpper)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kDeseretUpper),
+                                  base::span_from_cstring(kLeadAndAsciiA)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kLeadAndFullwidthA),
+                                  base::span_from_cstring(kDeseretUpper)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kDeseretUpper),
+                                  base::span_from_cstring(kLeadAndFullwidthA)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kLeadAndSharpS),
+                                  base::span_from_cstring(kDeseretUpper)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kDeseretUpper),
+                                  base::span_from_cstring(kLeadAndSharpS)));
+
+  // Non-zero offset with a shared prefix.
+  constexpr UChar kPrefixedLeadAndA[] = {'x', 0xD801, 'A', 0};
+  constexpr UChar kPrefixedDeseretUpper[] = {'x', 0xD801, 0xDC01, 0};
+  EXPECT_FALSE(DeprecatedEqualIgnoringCase(
+      base::span_from_cstring(kPrefixedLeadAndA),
+      base::span_from_cstring(kPrefixedDeseretUpper)));
+  EXPECT_FALSE(DeprecatedEqualIgnoringCase(
+      base::span_from_cstring(kPrefixedDeseretUpper),
+      base::span_from_cstring(kPrefixedLeadAndA)));
+
+  // Both strings contain unpaired surrogates while still aligning a lone lead
+  // surrogate against a folding supplementary pair.
+  constexpr UChar kBothUnpairedA[] = {0xD801, 'A', 0xD800, 0};
+  constexpr UChar kBothUnpairedB[] = {0xD801, 0xDC01, 0xD800, 0};
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kBothUnpairedA),
+                                  base::span_from_cstring(kBothUnpairedB)));
+  EXPECT_FALSE(
+      DeprecatedEqualIgnoringCase(base::span_from_cstring(kBothUnpairedB),
+                                  base::span_from_cstring(kBothUnpairedA)));
+
+  // Leading unpaired trail surrogates at index 0.
+  constexpr UChar kTrail1[] = {0xDC01, 0};
+  constexpr UChar kTrail1Copy[] = {0xDC01, 0};
+  constexpr UChar kTrail2[] = {0xDC02, 0};
+  EXPECT_TRUE(DeprecatedEqualIgnoringCase(
+      base::span_from_cstring(kTrail1), base::span_from_cstring(kTrail1Copy)));
+  EXPECT_FALSE(DeprecatedEqualIgnoringCase(base::span_from_cstring(kTrail1),
+                                           base::span_from_cstring(kTrail2)));
+
+  constexpr UChar kSurrogateSequenceA[] = {
+      0xD801, 0xD801, 0xDC01, 0xD801, 0xDC01, 0xDC02, 0xEFE1, 0xE001, 0};
+  constexpr UChar kSurrogateSequenceB[] = {
+      0xD801, 0xDC01, 0xD801, 0xDC01, 0xD801, 0xDC02, 0xE223, 0xE001, 0};
+  EXPECT_FALSE(DeprecatedEqualIgnoringCase(
+      base::span_from_cstring(kSurrogateSequenceA),
+      base::span_from_cstring(kSurrogateSequenceB)));
+  EXPECT_FALSE(DeprecatedEqualIgnoringCase(
+      base::span_from_cstring(kSurrogateSequenceB),
+      base::span_from_cstring(kSurrogateSequenceA)));
 }
 
 TEST(StringViewTest, NextCodePointOffset) {
@@ -1057,6 +1143,72 @@ TEST(StringViewTest, SplitByChar) {
   EXPECT_EQ("foo", result[0]);
   EXPECT_EQ("", result[1]);
   EXPECT_EQ("bar", result[2]);
+}
+
+TEST(StringViewTest, SplitByFinder) {
+  auto char_finder = [](UChar sep) {
+    return [sep](const StringView& str,
+                 wtf_size_t pos) -> std::optional<wtf_size_t> {
+      return str.CodePointAt(pos) == sep ? std::make_optional(1u)
+                                         : std::nullopt;
+    };
+  };
+
+  // Null and empty views.
+  EXPECT_THAT(StringView().Split(char_finder(',')), ElementsAre(StringView()));
+  EXPECT_THAT(StringView("").Split(char_finder(',')),
+              ElementsAre(StringView("")));
+  EXPECT_THAT(StringView().SplitSkippingEmpty(char_finder(',')), IsEmpty());
+  EXPECT_THAT(StringView("").SplitSkippingEmpty(char_finder(',')), IsEmpty());
+
+  // Zero-length separator (split into individual characters).
+  auto always_zero_finder = [](const StringView&,
+                               wtf_size_t) -> std::optional<wtf_size_t> {
+    return 0u;
+  };
+  EXPECT_THAT(StringView("ab").Split(always_zero_finder),
+              ElementsAre("", "a", "b"));
+  EXPECT_THAT(StringView("ab").SplitSkippingEmpty(always_zero_finder),
+              ElementsAre("a", "b"));
+
+  // Variable-length separators (\n and \r\n).
+  auto eol_finder = [](const StringView& str,
+                       wtf_size_t pos) -> std::optional<wtf_size_t> {
+    auto sub = str.subview(pos);
+    return sub.starts_with('\n')     ? std::make_optional(1u)
+           : sub.starts_with("\r\n") ? std::make_optional(2u)
+                                     : std::nullopt;
+  };
+  EXPECT_THAT(StringView("\nfoo\n\r\nbaz\r\n").Split(eol_finder),
+              ElementsAre("", "foo", "", "baz", ""));
+  EXPECT_THAT(StringView("\nfoo\n\r\nbaz\r\n").SplitSkippingEmpty(eol_finder),
+              ElementsAre("foo", "baz"));
+
+  // Non-zero offset 8-bit view preserves backing buffer pointers, ignores
+  // separators outside the subview bounds, and handles inputs with no
+  // separator.
+  String base8(",foo,bar,,baz,");
+  StringView sub8(base8, 1, 12);
+  auto result8 = sub8.Split(char_finder(','));
+  ASSERT_THAT(result8, ElementsAre("foo", "bar", "", "baz"));
+  EXPECT_EQ(Address8(base8, 1), Address8(result8[0]));
+  EXPECT_EQ(Address8(base8, 10), Address8(result8[3]));
+  EXPECT_THAT(sub8.SplitSkippingEmpty(char_finder(',')),
+              ElementsAre("foo", "bar", "baz"));
+  auto no_match = sub8.Split(char_finder(';'));
+  ASSERT_THAT(no_match, ElementsAre("foo,bar,,baz"));
+  EXPECT_EQ(Address8(base8, 1), Address8(no_match[0]));
+
+  // Non-zero offset 16-bit view with non-ASCII separator.
+  String base16(u"\u3000foo\u3000\u3000bar\u3000");
+  StringView sub16(base16, 1, 8);
+  auto result16 = sub16.Split(char_finder(uchar::kIdeographicSpace));
+  ASSERT_THAT(result16, ElementsAre("foo", "", "bar"));
+  EXPECT_FALSE(result16[0].Is8Bit());
+  EXPECT_EQ(Address16(base16, 1), Address16(result16[0]));
+  EXPECT_EQ(Address16(base16, 6), Address16(result16[2]));
+  EXPECT_THAT(sub16.SplitSkippingEmpty(char_finder(uchar::kIdeographicSpace)),
+              ElementsAre("foo", "bar"));
 }
 
 TEST(StringViewTest, ContainsNoAsciiUpper) {

@@ -4,10 +4,13 @@
 
 #include "components/autofill/core/browser/payments/payments_requests/opt_change_request.h"
 
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/notreached.h"
@@ -44,7 +47,7 @@ std::string OptChangeRequest::GetRequestContentType() {
 std::string OptChangeRequest::GetRequestContent() {
   base::DictValue request_dict;
   base::DictValue context;
-  context.Set("language_code", request_details_.app_locale);
+  context.Set("language_code", request_details_.app_locale.tag_string());
   context.Set("billable_service", kUnmaskPaymentMethodBillableServiceNumber);
   request_dict.Set("context", std::move(context));
 
@@ -62,6 +65,9 @@ std::string OptChangeRequest::GetRequestContent() {
       break;
     case OptChangeRequestDetails::Reason::kAddCardForFidoAuth:
       reason = "ADD_CARD_FOR_FIDO_AUTH";
+      break;
+    case OptChangeRequestDetails::Reason::kForceDisableMandatoryReauth:
+      reason = "FORCE_DISABLE_MANDATORY_REAUTH";
       break;
     default:
       NOTREACHED();
@@ -95,7 +101,8 @@ void OptChangeRequest::ParseResponse(const base::DictValue& response) {
   if (!fido_authentication_info)
     return;
 
-  const auto* user_status = fido_authentication_info->FindString("user_status");
+  std::optional<std::string_view> user_status =
+      fido_authentication_info->FindStr("user_status");
   if (user_status && *user_status != "UNKNOWN_USER_STATUS")
     response_details_.user_is_opted_in = (*user_status == "FIDO_AUTH_ENABLED");
 

@@ -34,11 +34,11 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_view_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
@@ -46,13 +46,15 @@
 #include "build/build_config.h"
 #include "components/device_event_log/device_event_log.h"
 #include "components/webauthn/core/browser/remote_validation.h"
+#include "components/webauthn/core/browser/webauthn_metrics_util.h"
+#include "components/webauthn/core/browser/webauthn_request_outcome_enums.h"
 #include "components/webauthn/core/browser/webauthn_security_utils.h"
 #include "components/webauthn/json/value_conversions.h"
 #include "content/browser/back_forward_cache/back_forward_cache_disable.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/webauth/authenticator_environment.h"
 #include "content/browser/webauth/authenticator_impl.h"
-#include "content/browser/webauth/authenticator_request_outcome_enums.h"
+#include "content/browser/webauth/client_capabilities.h"
 #include "content/browser/webauth/client_data_json.h"
 #include "content/browser/webauth/is_uvpaa.h"
 #include "content/browser/webauth/virtual_authenticator.h"
@@ -250,7 +252,7 @@ device::CtapGetAssertionRequest CreateCtapGetAssertionRequest(
 // |out_transports|. Returns true if any transports were added.
 bool AddTransportsFromCertificate(
     base::span<const uint8_t> der_cert,
-    base::flat_set<device::FidoTransportProtocol>* out_transports) {
+    device::FidoTransportProtocolSet* out_transports) {
   // See
   // https://fidoalliance.org/specs/fido-u2f-v1.2-ps-20170411/fido-u2f-authenticator-transports-extension-v1.2-ps-20170411.html#fido-u2f-certificate-transports-extension
   static constexpr std::array<uint8_t, 11> kTransportTypesOID = {
@@ -291,7 +293,7 @@ bool AddTransportsFromCertificate(
   bool ret = false;
   for (const auto& mapping : kTransportMapping) {
     if (transport_bits->AssertsBit(mapping.bit_index)) {
-      out_transports->insert(mapping.transport);
+      out_transports->Put(mapping.transport);
       ret |= true;
     }
   }
@@ -595,48 +597,100 @@ bool IsPlatformAuthenticatorForInvalidStateError(
   }
 }
 
-CredentialRequestResult CredentialRequestResultFromCode(
+webauthn::CredentialRequestResult CredentialRequestResultFromCode(
     bool success,
     device::AuthenticatorType type) {
   switch (type) {
     case device::AuthenticatorType::kChromeOS:
-      return success ? CredentialRequestResult::kChromeOSSuccess
-                     : CredentialRequestResult::kChromeOSError;
+      return success ? webauthn::CredentialRequestResult::kChromeOSSuccess
+                     : webauthn::CredentialRequestResult::kChromeOSError;
     case device::AuthenticatorType::kEnclave:
-      return success ? CredentialRequestResult::kEnclaveSuccess
-                     : CredentialRequestResult::kEnclaveError;
+      return success ? webauthn::CredentialRequestResult::kEnclaveSuccess
+                     : webauthn::CredentialRequestResult::kEnclaveError;
     case device::AuthenticatorType::kICloudKeychain:
-      return success ? CredentialRequestResult::kICloudKeychainSuccess
-                     : CredentialRequestResult::kICloudKeychainError;
+      return success ? webauthn::CredentialRequestResult::kICloudKeychainSuccess
+                     : webauthn::CredentialRequestResult::kICloudKeychainError;
     case device::AuthenticatorType::kOther:
-      return success ? CredentialRequestResult::kOtherSuccess
-                     : CredentialRequestResult::kOtherError;
+      return success ? webauthn::CredentialRequestResult::kOtherSuccess
+                     : webauthn::CredentialRequestResult::kOtherError;
     case device::AuthenticatorType::kPhone:
-      return success ? CredentialRequestResult::kPhoneSuccess
-                     : CredentialRequestResult::kPhoneError;
+      return success ? webauthn::CredentialRequestResult::kPhoneSuccess
+                     : webauthn::CredentialRequestResult::kPhoneError;
     case device::AuthenticatorType::kTouchID:
-      return success ? CredentialRequestResult::kTouchIDSuccess
-                     : CredentialRequestResult::kTouchIDError;
+      return success ? webauthn::CredentialRequestResult::kTouchIDSuccess
+                     : webauthn::CredentialRequestResult::kTouchIDError;
     case device::AuthenticatorType::kWinNative:
-      return success ? CredentialRequestResult::kWinNativeSuccess
-                     : CredentialRequestResult::kWinNativeError;
+      return success ? webauthn::CredentialRequestResult::kWinNativeSuccess
+                     : webauthn::CredentialRequestResult::kWinNativeError;
   }
 }
 
-void RecordRegisterOutcomeMetric(std::optional<AuthenticationRequestMode> mode,
-                                 ukm::SourceId source_id,
-                                 MakeCredentialOutcome outcome) {
+std::optional<std::string_view> AuthenticatorNameForAlgorithmMetric(
+    device::AuthenticatorType type,
+    std::optional<device::FidoTransportProtocol> transport_used) {
+  switch (type) {
+    case device::AuthenticatorType::kOther:
+      return "SecurityKey";
+    case device::AuthenticatorType::kICloudKeychain:
+      return "ICloudKeychain";
+    case device::AuthenticatorType::kEnclave:
+      return "GPM";
+    case device::AuthenticatorType::kPhone:
+      return "Phone";
+    case device::AuthenticatorType::kWinNative:
+      if (!transport_used) {
+        return std::nullopt;
+      }
+      switch (*transport_used) {
+        case device::FidoTransportProtocol::kInternal:
+          return "WindowsHello";
+        case device::FidoTransportProtocol::kUsbHumanInterfaceDevice:
+        case device::FidoTransportProtocol::kNearFieldCommunication:
+        case device::FidoTransportProtocol::kBluetoothLowEnergy:
+        case device::FidoTransportProtocol::kSmartCard:
+          return "SecurityKey";
+        case device::FidoTransportProtocol::kHybrid:
+          return "Phone";
+        case device::FidoTransportProtocol::kDeprecatedAoa:
+          return std::nullopt;
+      }
+    case device::AuthenticatorType::kChromeOS:
+    case device::AuthenticatorType::kTouchID:
+      return std::nullopt;
+  }
+}
+
+void RecordMakeCredentialAlgorithm(
+    device::AuthenticatorType type,
+    std::optional<device::FidoTransportProtocol> transport_used,
+    int32_t public_key_algo) {
+  base::UmaHistogramSparse(
+      "WebAuthentication.MakeCredential.CredentialAlgorithm", public_key_algo);
+  if (std::optional<std::string_view> authenticator =
+          AuthenticatorNameForAlgorithmMetric(type, transport_used)) {
+    base::UmaHistogramSparse(
+        base::StrCat({"WebAuthentication.MakeCredential.", *authenticator,
+                      ".CredentialAlgorithm"}),
+        public_key_algo);
+  }
+}
+
+void RecordRegisterOutcomeMetric(
+    std::optional<webauthn::AuthenticationRequestMode> mode,
+    ukm::SourceId source_id,
+    webauthn::MakeCredentialOutcome outcome) {
   CHECK(mode.has_value());
-  CHECK(*mode != AuthenticationRequestMode::kConditional);
+  CHECK(*mode != webauthn::AuthenticationRequestMode::kConditional);
   ukm::builders::WebAuthn_RegisterCompletion(source_id)
       .SetRegisterCompletionResult(static_cast<int>(outcome))
       .SetRequestMode(static_cast<int>(*mode))
       .Record(ukm::UkmRecorder::Get());
 }
 
-void RecordSignOutcomeMetric(std::optional<AuthenticationRequestMode> mode,
-                             ukm::SourceId source_id,
-                             GetAssertionOutcome outcome) {
+void RecordSignOutcomeMetric(
+    std::optional<webauthn::AuthenticationRequestMode> mode,
+    ukm::SourceId source_id,
+    webauthn::GetAssertionOutcome outcome) {
   CHECK(mode.has_value());
   ukm::builders::WebAuthn_SignCompletion(source_id)
       .SetSignCompletionResult(static_cast<int>(outcome))
@@ -694,13 +748,17 @@ void DeleteUnacceptedVirtualAuthenticatorCreds(
   for (VirtualAuthenticator* authenticator :
        virtual_authenticator_manager->GetAuthenticators()) {
     std::vector<std::vector<uint8_t>> credential_ids_to_remove;
-    for (const auto& registration : authenticator->registrations()) {
-      if (registration.second.user && registration.second.rp &&
-          registration.second.rp->id == relying_party_id &&
-          registration.second.user->id == user_id &&
-          !std::ranges::contains(all_accepted_credentials_ids,
-                                 registration.first)) {
-        credential_ids_to_remove.push_back(registration.first);
+    for (const auto& [cred_id, registration] :
+         authenticator->GetRegistrations()) {
+      if (registration->user && registration->rp &&
+          registration->rp->id == relying_party_id &&
+          registration->user->id == user_id &&
+          !std::ranges::any_of(
+              all_accepted_credentials_ids,
+              [&cred_id](const std::vector<uint8_t>& accepted_id) {
+                return std::ranges::equal(accepted_id, cred_id);
+              })) {
+        credential_ids_to_remove.push_back(base::ToVector(cred_id));
       }
     }
     for (const std::vector<uint8_t>& credential_id : credential_ids_to_remove) {
@@ -743,13 +801,12 @@ void DeleteVirtualAuthenticatorCreds(
   }
   for (VirtualAuthenticator* authenticator :
        virtual_authenticator_manager->GetAuthenticators()) {
-    for (const auto& registration : authenticator->registrations()) {
-      if (registration.second.rp &&
-          registration.second.rp->id == relying_party_id &&
-          registration.first == passkey_credential_id) {
-        authenticator->RemoveRegistration(passkey_credential_id);
-        return;
-      }
+    if (const device::VirtualFidoDevice::RegistrationData* registration =
+            authenticator->FindRegistration(passkey_credential_id);
+        registration && registration->rp &&
+        registration->rp->id == relying_party_id) {
+      authenticator->RemoveRegistration(passkey_credential_id);
+      return;
     }
   }
 }
@@ -775,59 +832,63 @@ device::FidoTransportProtocolSet GetTransportsAllowedByRP(
     if (credential.transports.empty()) {
       return kAllTransports;
     }
-    for (device::FidoTransportProtocol transport : credential.transports) {
-      transports.Put(transport);
-    }
+    transports.PutAll(credential.transports);
   }
 
   return transports;
 }
 
-void MaybeRecordBrowserAssistedLogin(CredentialRequestResult request_result) {
+void MaybeRecordBrowserAssistedLogin(
+    webauthn::CredentialRequestResult request_result) {
   using AssistedLoginType = ContentBrowserClient::AssistedLoginType;
   std::optional<AssistedLoginType> login_type;
 
   switch (request_result) {
-    case CredentialRequestResult::kWinNativeSuccess:
+    case webauthn::CredentialRequestResult::kWinNativeSuccess:
       login_type = AssistedLoginType::kPasskeyStoredInWindowsHello;
       break;
-    case CredentialRequestResult::kChromeOSSuccess:
-    case CredentialRequestResult::kTouchIDSuccess:
+    case webauthn::CredentialRequestResult::kChromeOSSuccess:
+    case webauthn::CredentialRequestResult::kTouchIDSuccess:
       login_type = AssistedLoginType::kPasskeyStoredInChromeProfile;
       break;
-    case CredentialRequestResult::kPhoneSuccess:
+    case webauthn::CredentialRequestResult::kPhoneSuccess:
       login_type = AssistedLoginType::kPasskeyHybrid;
       break;
-    case CredentialRequestResult::kICloudKeychainSuccess:
+    case webauthn::CredentialRequestResult::kICloudKeychainSuccess:
       login_type = AssistedLoginType::kPasskeyStoredInICloudKeychain;
       break;
-    case CredentialRequestResult::kEnclaveSuccess:
+    case webauthn::CredentialRequestResult::kEnclaveSuccess:
       login_type = AssistedLoginType::kPasskeyStoredInGPM;
       break;
-    case CredentialRequestResult::kOtherSuccess:
+    case webauthn::CredentialRequestResult::kOtherSuccess:
       login_type = AssistedLoginType::kPasskeySecurityKey;
       break;
-    case CredentialRequestResult::kTimeout:
-    case CredentialRequestResult::kUserCancelled:
-    case CredentialRequestResult::kWinNativeError:
-    case CredentialRequestResult::kTouchIDError:
-    case CredentialRequestResult::kChromeOSError:
-    case CredentialRequestResult::kPhoneError:
-    case CredentialRequestResult::kICloudKeychainError:
-    case CredentialRequestResult::kEnclaveError:
-    case CredentialRequestResult::kOtherError:
-          // Ignore error cases.
+    case webauthn::CredentialRequestResult::kTimeout:
+    case webauthn::CredentialRequestResult::kUserCancelled:
+    case webauthn::CredentialRequestResult::kWinNativeError:
+    case webauthn::CredentialRequestResult::kTouchIDError:
+    case webauthn::CredentialRequestResult::kChromeOSError:
+    case webauthn::CredentialRequestResult::kPhoneError:
+    case webauthn::CredentialRequestResult::kICloudKeychainError:
+    case webauthn::CredentialRequestResult::kEnclaveError:
+    case webauthn::CredentialRequestResult::kOtherError:
+      // Ignore error cases.
       break;
-    case CredentialRequestResult::kAndroidFido2HybridSuccess:
-    case CredentialRequestResult::kAndroidFido2Success:
-    case CredentialRequestResult::kAndroidCredManSuccess:
-    case CredentialRequestResult::kAndroidFido2LegacySuccess:
-    case CredentialRequestResult::kAndroidFido2Error:
-    case CredentialRequestResult::kAndroidCredManError:
-    case CredentialRequestResult::kAndroidFido2HybridError:
-    case CredentialRequestResult::kAndroidFido2LegacyError:
-    case CredentialRequestResult::kAndroidIdentityCredentialsSuccess:
-    case CredentialRequestResult::kAndroidIdentityCredentialsError:
+    case webauthn::CredentialRequestResult::kAndroidFido2HybridSuccess:
+    case webauthn::CredentialRequestResult::kAndroidFido2Success:
+    case webauthn::CredentialRequestResult::kAndroidCredManSuccess:
+    case webauthn::CredentialRequestResult::kAndroidFido2LegacySuccess:
+    case webauthn::CredentialRequestResult::kAndroidFido2Error:
+    case webauthn::CredentialRequestResult::kAndroidCredManError:
+    case webauthn::CredentialRequestResult::kAndroidFido2HybridError:
+    case webauthn::CredentialRequestResult::kAndroidFido2LegacyError:
+    case webauthn::CredentialRequestResult::kAndroidIdentityCredentialsSuccess:
+    case webauthn::CredentialRequestResult::kAndroidIdentityCredentialsError:
+    case webauthn::CredentialRequestResult::kIOSGpmSuccess:
+    case webauthn::CredentialRequestResult::kIOSGpmError:
+    case webauthn::CredentialRequestResult::kIOSPassthroughGpmSuccess:
+    case webauthn::CredentialRequestResult::kIOSPassthroughNonGpmSuccess:
+    case webauthn::CredentialRequestResult::kIOSPassthroughError:
       NOTREACHED();
   }
   if (login_type.has_value()) {
@@ -874,11 +935,13 @@ struct AuthenticatorCommonImpl::RequestState {
   bool discoverable_credential_request = false;
   // Indicates whether the current request is a modal WebAuthn call, a
   // conditional UI WebAuthn call, or a payment-related request.
-  std::optional<AuthenticationRequestMode> mode;
+  std::optional<webauthn::AuthenticationRequestMode> mode;
   // The hints set by the request, if any.
   std::vector<blink::mojom::Hint> hints;
-  std::optional<CredentialRequestResult> request_result;
-  std::variant<std::monostate, MakeCredentialOutcome, GetAssertionOutcome>
+  std::optional<webauthn::CredentialRequestResult> request_result;
+  std::variant<std::monostate,
+               webauthn::MakeCredentialOutcome,
+               webauthn::GetAssertionOutcome>
       request_outcome;
 
   base::flat_set<RequestExtension> requested_extensions;
@@ -1128,18 +1191,19 @@ void AuthenticatorCommonImpl::MakeCredential(
   req_state_->hints = options->hints;
 
   if (options->is_payment_credential_creation) {
-    req_state_->mode = AuthenticationRequestMode::kPayment;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kPayment;
   } else if (options->is_conditional) {
-    req_state_->mode = AuthenticationRequestMode::kPasskeyUpgrade;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kPasskeyUpgrade;
   } else {
-    req_state_->mode = AuthenticationRequestMode::kModalWebAuthn;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kModalWebAuthn;
   }
 
   if (options->remote_client_data_json &&
       (!base::FeatureList::IsEnabled(device::kWebAuthnRemoteClientDataJson) ||
        options->is_conditional)) {
     mojo::ReportBadMessage("invalid remoteClientDataJSON request");
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1158,7 +1222,8 @@ void AuthenticatorCommonImpl::MakeCredential(
           options->remote_client_data_json.has_value(),
           &is_cross_origin_iframe);
   if (status != blink::mojom::AuthenticatorStatus::SUCCESS) {
-    req_state_->request_outcome = MakeCredentialOutcome::kSecurityError;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kSecurityError;
     CompleteMakeCredentialRequest(status);
     return;
   }
@@ -1166,7 +1231,8 @@ void AuthenticatorCommonImpl::MakeCredential(
   if (!security_checker_->DeduplicateCredentialDescriptorListAndValidateLength(
           &options->exclude_credentials)) {
     mojo::ReportBadMessage("invalid exclude_credentials length");
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1175,7 +1241,8 @@ void AuthenticatorCommonImpl::MakeCredential(
   // Blink rejects requests with an empty list of public key parameters.
   if (options->public_key_parameters.empty()) {
     mojo::ReportBadMessage("empty public_key_parameters");
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1184,7 +1251,8 @@ void AuthenticatorCommonImpl::MakeCredential(
   if (base::FeatureList::IsEnabled(device::kWebAuthnActorCheck) &&
       GetContentClient()->browser()->ShouldDisallowCredentialRequest(
           WebContents::FromRenderFrameHost(GetRenderFrameHost()))) {
-    req_state_->request_outcome = MakeCredentialOutcome::kBlockedByEmbedder;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kBlockedByEmbedder;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1202,7 +1270,8 @@ void AuthenticatorCommonImpl::MakeCredential(
     // otherwise be silently treated as empty and only fail at later RP ID
     // validation.
     if (relying_party_id.empty()) {
-      req_state_->request_outcome = MakeCredentialOutcome::kSecurityError;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kSecurityError;
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
@@ -1214,7 +1283,8 @@ void AuthenticatorCommonImpl::MakeCredential(
     std::optional<url::Origin> extracted = ExtractOriginFromClientDataJSON(
         *options->remote_client_data_json, "webauthn.create");
     if (!extracted.has_value()) {
-      req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kOtherFailure;
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::REMOTE_CLIENT_DATA_JSON_INVALID);
       return;
@@ -1261,21 +1331,24 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
   req_state_->remote_rp_id_validation.reset();
 
   if (rp_id_validation_result != blink::mojom::AuthenticatorStatus::SUCCESS) {
-    req_state_->request_outcome = MakeCredentialOutcome::kSecurityError;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kSecurityError;
     CompleteMakeCredentialRequest(rp_id_validation_result);
     return;
   }
 
   req_state_->request_delegate = MaybeCreateRequestDelegate();
   if (!req_state_->request_delegate) {
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::PENDING_REQUEST);
     return;
   }
 
   if (!IsSecurityLevelAcceptable(caller_origin)) {
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::CERTIFICATE_ERROR);
     return;
@@ -1304,7 +1377,8 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
         *options->appid_exclude, caller_origin, remote_desktop_override,
         &appid_exclude.value());
     if (add_id_status != blink::mojom::AuthenticatorStatus::SUCCESS) {
-      req_state_->request_outcome = MakeCredentialOutcome::kSecurityError;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kSecurityError;
       CompleteMakeCredentialRequest(add_id_status);
       return;
     }
@@ -1321,7 +1395,8 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
     if (options->remote_desktop_client_override ||
         options->remote_client_data_json) {
       // Don't allow proxying of an already proxied request.
-      req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kOtherFailure;
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
@@ -1362,14 +1437,16 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
       // This will be handled by the request handler.
       break;
     case device::fido_filter::Action::BLOCK:
-      req_state_->request_outcome = MakeCredentialOutcome::kFilterBlock;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kFilterBlock;
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
   }
 
   if (!IsFocused()) {
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::NOT_FOCUSED);
     return;
@@ -1396,7 +1473,8 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
           GetRenderFrameHost())) {
     if (make_credential_options->resident_key ==
         device::ResidentKeyRequirement::kRequired) {
-      req_state_->request_outcome = MakeCredentialOutcome::kRkNotSupported;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kRkNotSupported;
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::RESIDENT_CREDENTIALS_UNSUPPORTED);
       return;
@@ -1423,7 +1501,8 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
            blink::mojom::ProtectionPolicy::UV_REQUIRED &&
        authenticator_selection_criteria.user_verification_requirement !=
            device::UserVerificationRequirement::kRequired)) {
-    req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kOtherFailure;
     CompleteMakeCredentialRequest(
         blink::mojom::AuthenticatorStatus::PROTECTION_POLICY_INCONSISTENT);
     return;
@@ -1484,7 +1563,8 @@ void AuthenticatorCommonImpl::ContinueMakeCredentialAfterRpIdCheck(
           ParsePRFInputForMakeCredential(options->prf_input);
       if (!prf_input) {
         mojo::ReportBadMessage("invalid PRF inputs");
-        req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+        req_state_->request_outcome =
+            webauthn::MakeCredentialOutcome::kOtherFailure;
         CompleteMakeCredentialRequest(
             blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
         return;
@@ -1642,14 +1722,14 @@ void AuthenticatorCommonImpl::GetCredential(
   req_state_->response_callback = std::move(callback);
   // TODO(crbug.com/358119268): Add Ambient request mode for logging.
   if (!payment_options.is_null()) {
-    req_state_->mode = AuthenticationRequestMode::kPayment;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kPayment;
   } else if (options->mediation == Mediation::CONDITIONAL) {
-    req_state_->mode = AuthenticationRequestMode::kConditional;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kConditional;
   } else if (options->mediation == Mediation::IMMEDIATE) {
-    req_state_->mode = AuthenticationRequestMode::kImmediate;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kImmediate;
     BeginImmediateRequestTimeout();
   } else {
-    req_state_->mode = AuthenticationRequestMode::kModalWebAuthn;
+    req_state_->mode = webauthn::AuthenticationRequestMode::kModalWebAuthn;
   }
   req_state_->hints = public_key_options->hints;
 
@@ -1658,7 +1738,7 @@ void AuthenticatorCommonImpl::GetCredential(
     mojo::ReportBadMessage(
         "remoteClientDataJSON sent without the "
         "WebAuthenticationRemoteClientDataJson feature enabled");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1673,7 +1753,7 @@ void AuthenticatorCommonImpl::GetCredential(
       !public_key_options->allow_credentials.empty()) {
     mojo::ReportBadMessage(
         "Immediate mediation cannot be used with an allow credential list");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1685,7 +1765,7 @@ void AuthenticatorCommonImpl::GetCredential(
     mojo::ReportBadMessage(
         "Immediate mediation cannot be used with a remote desktop override "
         "request");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1701,7 +1781,7 @@ void AuthenticatorCommonImpl::GetCredential(
     mojo::ReportBadMessage(
         "Conditional mediation cannot be used with a remoteClientDataJSON "
         "request");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1718,7 +1798,7 @@ void AuthenticatorCommonImpl::GetCredential(
       public_key_options->allow_credentials.empty()) {
     mojo::ReportBadMessage(
         "PaymentOptions with empty allow_credentials is invalid");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1730,7 +1810,7 @@ void AuthenticatorCommonImpl::GetCredential(
           public_key_options->extensions->remote_client_data_json.has_value(),
           &is_cross_origin_iframe);
   if (status != blink::mojom::AuthenticatorStatus::SUCCESS) {
-    req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kSecurityError;
     CompleteGetAssertionRequest(status);
     return;
   }
@@ -1738,7 +1818,17 @@ void AuthenticatorCommonImpl::GetCredential(
   if (!security_checker_->DeduplicateCredentialDescriptorListAndValidateLength(
           &public_key_options->allow_credentials)) {
     mojo::ReportBadMessage("invalid allow_credentials length");
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
+    CompleteGetAssertionRequest(
+        blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
+    return;
+  }
+
+  if (public_key_options->extensions->large_blob_write &&
+      public_key_options->extensions->large_blob_write->size() >
+          blink::mojom::kMaxLargeBlobWriteSize) {
+    mojo::ReportBadMessage("large_blob_write exceeds maximum size");
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1747,7 +1837,8 @@ void AuthenticatorCommonImpl::GetCredential(
   if (base::FeatureList::IsEnabled(device::kWebAuthnActorCheck) &&
       GetContentClient()->browser()->ShouldDisallowCredentialRequest(
           WebContents::FromRenderFrameHost(GetRenderFrameHost()))) {
-    req_state_->request_outcome = GetAssertionOutcome::kBlockedByEmbedder;
+    req_state_->request_outcome =
+        webauthn::GetAssertionOutcome::kBlockedByEmbedder;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1766,7 +1857,8 @@ void AuthenticatorCommonImpl::GetCredential(
     // a missing one would otherwise be silently treated as empty. The spec
     // requires `rp.id` to be present for both registration and authentication.
     if (relying_party_id.empty()) {
-      req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kSecurityError;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
@@ -1779,7 +1871,8 @@ void AuthenticatorCommonImpl::GetCredential(
         *public_key_options->extensions->remote_client_data_json,
         "webauthn.get");
     if (!extracted.has_value()) {
-      req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kOtherFailure;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::REMOTE_CLIENT_DATA_JSON_INVALID);
       return;
@@ -1821,7 +1914,7 @@ void AuthenticatorCommonImpl::GetPasswordOnlyCredential(
   req_state_ = std::make_unique<RequestState>();
   req_state_->request_key = RequestKey(next_request_key_);
   req_state_->response_callback = std::move(callback);
-  req_state_->mode = AuthenticationRequestMode::kImmediate;
+  req_state_->mode = webauthn::AuthenticationRequestMode::kImmediate;
 
   BeginImmediateRequestTimeout();
 
@@ -1832,7 +1925,7 @@ void AuthenticatorCommonImpl::GetPasswordOnlyCredential(
           WebAuthRequestSecurityChecker::RequestType::kGetAssertion,
           /*uses_remote_client_data_json=*/false, &is_cross_origin_iframe);
   if (status != blink::mojom::AuthenticatorStatus::SUCCESS) {
-    req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kSecurityError;
     CompleteGetAssertionRequest(status);
     return;
   }
@@ -1840,16 +1933,24 @@ void AuthenticatorCommonImpl::GetPasswordOnlyCredential(
     mojo::ReportBadMessage(
         "Password-only credentials cannot be requested from a cross-origin "
         "iframe.");
-    req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kSecurityError;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
+    return;
+  }
+
+  status = security_checker_->ValidateOrigin(caller_origin);
+  if (status != blink::mojom::AuthenticatorStatus::SUCCESS) {
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kSecurityError;
+    CompleteGetAssertionRequest(status);
     return;
   }
 
   if (base::FeatureList::IsEnabled(device::kWebAuthnActorCheck) &&
       GetContentClient()->browser()->ShouldDisallowCredentialRequest(
           WebContents::FromRenderFrameHost(GetRenderFrameHost()))) {
-    req_state_->request_outcome = GetAssertionOutcome::kBlockedByEmbedder;
+    req_state_->request_outcome =
+        webauthn::GetAssertionOutcome::kBlockedByEmbedder;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -1857,7 +1958,7 @@ void AuthenticatorCommonImpl::GetPasswordOnlyCredential(
 
   req_state_->request_delegate = MaybeCreateRequestDelegate();
   if (!req_state_->request_delegate) {
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::PENDING_REQUEST);
     return;
@@ -1867,7 +1968,7 @@ void AuthenticatorCommonImpl::GetPasswordOnlyCredential(
   req_state_->request_delegate->SetVirtualEnvironment(false);
 
   if (!IsSecurityLevelAcceptable(caller_origin)) {
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::CERTIFICATE_ERROR);
     return;
@@ -1934,20 +2035,20 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
   req_state_->remote_rp_id_validation.reset();
 
   if (rp_id_validation_result != blink::mojom::AuthenticatorStatus::SUCCESS) {
-    req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kSecurityError;
     CompleteGetAssertionRequest(rp_id_validation_result);
     return;
   }
 
   req_state_->request_delegate = MaybeCreateRequestDelegate();
   if (!req_state_->request_delegate) {
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::PENDING_REQUEST);
     return;
   }
   if (!IsSecurityLevelAcceptable(caller_origin)) {
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::CERTIFICATE_ERROR);
     return;
@@ -1997,7 +2098,8 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
         *public_key_options->extensions->appid, caller_origin,
         remote_desktop_override, &app_id);
     if (add_id_status != blink::mojom::AuthenticatorStatus::SUCCESS) {
-      req_state_->request_outcome = GetAssertionOutcome::kSecurityError;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kSecurityError;
       CompleteGetAssertionRequest(add_id_status);
       return;
     }
@@ -2014,7 +2116,8 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
         public_key_options->extensions->remote_desktop_client_override ||
         public_key_options->extensions->remote_client_data_json) {
       // Don't allow proxying of an already proxied or conditional request.
-      req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kOtherFailure;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
@@ -2047,7 +2150,7 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
           req_state_->relying_party_id,
           /*device=*/std::nullopt,
           /*id=*/std::nullopt) == device::fido_filter::Action::BLOCK) {
-    req_state_->request_outcome = GetAssertionOutcome::kFilterBlock;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kFilterBlock;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
     return;
@@ -2126,7 +2229,8 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
   if (public_key_options->allow_credentials.empty()) {
     if (!GetWebAuthenticationDelegate()->SupportsResidentKeys(
             GetRenderFrameHost())) {
-      req_state_->request_outcome = GetAssertionOutcome::kRkNotSupported;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kRkNotSupported;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::RESIDENT_CREDENTIALS_UNSUPPORTED);
       return;
@@ -2136,7 +2240,7 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
 
   if (public_key_options->extensions->large_blob_read &&
       public_key_options->extensions->large_blob_write) {
-    req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kOtherFailure;
     CompleteGetAssertionRequest(
         blink::mojom::AuthenticatorStatus::CANNOT_READ_AND_WRITE_LARGE_BLOB);
     return;
@@ -2146,7 +2250,8 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
     req_state_->requested_extensions.insert(RequestExtension::kLargeBlobRead);
   } else if (public_key_options->extensions->large_blob_write) {
     if (public_key_options->allow_credentials.size() != 1) {
-      req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kOtherFailure;
       CompleteGetAssertionRequest(blink::mojom::AuthenticatorStatus::
                                       INVALID_ALLOW_CREDENTIALS_FOR_LARGE_BLOB);
       return;
@@ -2178,7 +2283,8 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterRpIdCheck(
     // the values itself.
     if (!prf_inputs) {
       mojo::ReportBadMessage("invalid PRF inputs");
-      req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kOtherFailure;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
@@ -2238,18 +2344,37 @@ void AuthenticatorCommonImpl::ContinueGetAssertionAfterIsUvpaaOverrideCheck(
 void AuthenticatorCommonImpl::GetClientCapabilities(
     url::Origin caller_origin,
     blink::mojom::Authenticator::GetClientCapabilitiesCallback callback) {
+  if (!GetWebAuthenticationDelegate()->IsWebAuthnAllowedForDocument(
+          *GetRenderFrameHost())) {
+    // Report each browser capability explicitly as false rather than omitting
+    // them (in WebAuthn L3, missing keys mean "unknown", and Blink still
+    // appends static "extension:*" capabilities in the renderer).
+    std::vector<blink::mojom::WebAuthnClientCapabilityPtr> capabilities;
+    capabilities.reserve(client_capabilities::kAll.size());
+    for (std::string_view name : client_capabilities::kAll) {
+      capabilities.push_back(MakeCapability(std::string(name), false));
+    }
+    if (base::FeatureList::IsEnabled(device::kWebAuthnAmbientSignin)) {
+      capabilities.push_back(
+          MakeCapability(client_capabilities::kConditionalPassiveGet, false));
+    }
+    std::move(callback).Run(std::move(capabilities));
+    return;
+  }
+
   // IsPPAA is computed based on the results of IsUVPAA and HybridTransport.
   auto completion_callback =
       base::BindOnce(&InsertIsPPAACapability).Then(std::move(callback));
 
-  bool ambient_get_enabled =
-      base::FeatureList::IsEnabled(device::kWebAuthnAmbientSignin);
   // IMPORTANT: If you add or remove a capability check below (and expect to
-  // collect the results of the check with the `BarrierCallback`), update this
-  // constant to match the number of `barrier_callback.Run()` calls. Otherwise,
-  // the `GetClientCapabilities()` call will crash or timeout.
+  // collect the results of the check with the `BarrierCallback`), update
+  // `client_capabilities::kAll` (or the feature-gated count) to match the
+  // number of `barrier_callback.Run()` calls. Subtract 1 because
+  // `kPasskeyPlatformAuthenticator` is appended by `InsertIsPPAACapability`.
+  const bool ambient_get_enabled =
+      base::FeatureList::IsEnabled(device::kWebAuthnAmbientSignin);
   const size_t kNumberOfComputedCapabilities =
-      9 + (ambient_get_enabled ? 1 : 0);
+      client_capabilities::kAll.size() - 1 + (ambient_get_enabled ? 1 : 0);
   auto barrier_callback =
       base::BarrierCallback<blink::mojom::WebAuthnClientCapabilityPtr>(
           kNumberOfComputedCapabilities, std::move(completion_callback));
@@ -2306,6 +2431,12 @@ void AuthenticatorCommonImpl::IsUvpaaAvailableInternal(
     blink::mojom::Authenticator::
         IsUserVerifyingPlatformAuthenticatorAvailableCallback callback,
     bool is_get_client_capabilities_call) {
+  if (!GetWebAuthenticationDelegate()->IsWebAuthnAllowedForDocument(
+          *GetRenderFrameHost())) {
+    std::move(callback).Run(false);
+    return;
+  }
+
   WebAuthenticationRequestProxy* proxy =
       GetWebAuthnRequestProxyIfActive(caller_origin);
   if (proxy) {
@@ -2365,6 +2496,12 @@ void AuthenticatorCommonImpl::IsConditionalMediationAvailable(
     url::Origin caller_origin,
     blink::mojom::Authenticator::IsConditionalMediationAvailableCallback
         callback) {
+  if (!GetWebAuthenticationDelegate()->IsWebAuthnAllowedForDocument(
+          *GetRenderFrameHost())) {
+    std::move(callback).Run(false);
+    return;
+  }
+
   // Conditional mediation is always supported if the virtual environment is
   // providing a platform authenticator.
   GetWebAuthenticationDelegate()
@@ -2509,12 +2646,13 @@ void AuthenticatorCommonImpl::GetMetricsWrappedMakeCredentialCallback(
     blink::mojom::AuthenticatorStatus status,
     blink::mojom::MakeCredentialAuthenticatorResponsePtr authenticator_response,
     blink::mojom::WebAuthnDOMExceptionDetailsPtr dom_exception_details) {
-  if (req_state_ &&
-      req_state_->request_result == CredentialRequestResult::kTimeout) {
+  if (req_state_ && req_state_->request_result ==
+                        webauthn::CredentialRequestResult::kTimeout) {
     base::RecordAction(
         base::UserMetricsAction("WebAuthn.MakeCredential.Timeout"));
-  } else if (req_state_ && req_state_->request_result ==
-                               CredentialRequestResult::kUserCancelled) {
+  } else if (req_state_ &&
+             req_state_->request_result ==
+                 webauthn::CredentialRequestResult::kUserCancelled) {
     base::RecordAction(
         base::UserMetricsAction("WebAuthn.MakeCredential.Cancelled"));
   } else if (status == blink::mojom::AuthenticatorStatus::SUCCESS) {
@@ -2546,12 +2684,13 @@ void AuthenticatorCommonImpl::GetMetricsWrappedGetCredentialCallback(
     return;
   }
   const auto status = response->get_get_assertion_response()->status;
-  if (req_state_ &&
-      req_state_->request_result == CredentialRequestResult::kTimeout) {
+  if (req_state_ && req_state_->request_result ==
+                        webauthn::CredentialRequestResult::kTimeout) {
     base::RecordAction(
         base::UserMetricsAction("WebAuthn.GetAssertion.Timeout"));
-  } else if (req_state_ && req_state_->request_result ==
-                               CredentialRequestResult::kUserCancelled) {
+  } else if (req_state_ &&
+             req_state_->request_result ==
+                 webauthn::CredentialRequestResult::kUserCancelled) {
     base::RecordAction(
         base::UserMetricsAction("WebAuthn.GetAssertion.Cancelled"));
   } else if (status == blink::mojom::AuthenticatorStatus::SUCCESS) {
@@ -2601,7 +2740,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       //
       // Windows already behaves like this and so its representation of
       // InvalidStateError is handled this way too.
-      req_state_->request_outcome = MakeCredentialOutcome::kCredentialExcluded;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kCredentialExcluded;
       if ((authenticator &&
            IsPlatformAuthenticatorForInvalidStateError(authenticator)) ||
           status_code == device::MakeCredentialStatus::kWinInvalidStateError) {
@@ -2618,7 +2758,7 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       return;
     case device::MakeCredentialStatus::kAuthenticatorResponseInvalid:
       req_state_->request_outcome =
-          MakeCredentialOutcome::kUnknownResponseFromAuthenticator;
+          webauthn::MakeCredentialOutcome::kUnknownResponseFromAuthenticator;
       // The response from the authenticator was corrupted.
       CompleteMakeCredentialRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR, nullptr,
@@ -2626,7 +2766,7 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       return;
     case device::MakeCredentialStatus::kHybridTransportError:
       req_state_->request_outcome =
-          MakeCredentialOutcome::kHybridTransportError;
+          webauthn::MakeCredentialOutcome::kHybridTransportError;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2634,7 +2774,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kEnclaveError:
-      req_state_->request_outcome = MakeCredentialOutcome::kEnclaveError;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kEnclaveError;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2642,7 +2783,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kUserConsentDenied:
-      req_state_->request_outcome = MakeCredentialOutcome::kUserCancellation;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kUserCancellation;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2650,7 +2792,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kSoftPINBlock:
-      req_state_->request_outcome = MakeCredentialOutcome::kSoftPinBlock;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kSoftPinBlock;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2658,7 +2801,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kHardPINBlock:
-      req_state_->request_outcome = MakeCredentialOutcome::kHardPinBlock;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kHardPinBlock;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2666,7 +2810,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kAuthenticatorRemovedDuringPINEntry:
-      req_state_->request_outcome = MakeCredentialOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kOtherFailure;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2674,7 +2819,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kAuthenticatorMissingResidentKeys:
-      req_state_->request_outcome = MakeCredentialOutcome::kRkNotSupported;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kRkNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2682,7 +2828,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kAuthenticatorMissingUserVerification:
-      req_state_->request_outcome = MakeCredentialOutcome::kUvNotSupported;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kUvNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2691,7 +2838,7 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       return;
     case device::MakeCredentialStatus::kAuthenticatorMissingLargeBlob:
       req_state_->request_outcome =
-          MakeCredentialOutcome::kLargeBlobNotSupported;
+          webauthn::MakeCredentialOutcome::kLargeBlobNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2700,7 +2847,7 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       return;
     case device::MakeCredentialStatus::kNoCommonAlgorithms:
       req_state_->request_outcome =
-          MakeCredentialOutcome::kAlgorithmNotSupported;
+          webauthn::MakeCredentialOutcome::kAlgorithmNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2708,7 +2855,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kStorageFull:
-      req_state_->request_outcome = MakeCredentialOutcome::kStorageFull;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kStorageFull;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2716,7 +2864,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kWinNotAllowedError:
-      req_state_->request_outcome = MakeCredentialOutcome::kPlatformNotAllowed;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kPlatformNotAllowed;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2724,7 +2873,8 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::MakeCredentialStatus::kEnclaveCancel:
-      req_state_->request_outcome = MakeCredentialOutcome::kUserCancellation;
+      req_state_->request_outcome =
+          webauthn::MakeCredentialOutcome::kUserCancellation;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2742,20 +2892,20 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
       RequestSource(), device::FidoRequestType::kMakeCredential,
       authenticator->GetType());
 
-  base::flat_set<device::FidoTransportProtocol> transports;
+  device::FidoTransportProtocolSet transports;
   std::optional<device::FidoTransportProtocol> authenticator_transport =
       authenticator->AuthenticatorTransport();
   if (authenticator_transport) {
-    transports.emplace(*authenticator_transport);
+    transports.Put(*authenticator_transport);
   } else if (response_data->transports) {
     // On platforms where we delegate handling different transports to the OS,
     // use the list of transports reported by the credential instead.
     transports = *response_data->transports;
   }
   bool is_transport_used_internal =
-      transports.contains(device::FidoTransportProtocol::kInternal);
+      transports.Has(device::FidoTransportProtocol::kInternal);
   bool is_transport_used_cable =
-      transports.contains(device::FidoTransportProtocol::kHybrid);
+      transports.Has(device::FidoTransportProtocol::kHybrid);
 
   const auto attestation =
       std::get<device::CtapMakeCredentialRequest>(req_state_->ctap_request)
@@ -2804,11 +2954,20 @@ void AuthenticatorCommonImpl::OnRegisterResponse(
     attestation_erasure = AttestationErasureOption::kIncludeAttestation;
   }
 
-  CompleteMakeCredentialRequest(
-      blink::mojom::AuthenticatorStatus::SUCCESS,
+  const std::optional<device::FidoTransportProtocol> transport_used =
+      response_data->transport_used;
+  blink::mojom::MakeCredentialAuthenticatorResponsePtr response =
       CreateMakeCredentialResponse(std::move(*response_data),
-                                   *attestation_erasure),
-      nullptr, Focus::kDoCheck);
+                                   *attestation_erasure);
+  if (!AuthenticatorEnvironment::GetInstance()
+           ->MaybeGetVirtualAuthenticatorManager(
+               static_cast<RenderFrameHostImpl*>(GetRenderFrameHost())
+                   ->frame_tree_node())) {
+    RecordMakeCredentialAlgorithm(authenticator->GetType(), transport_used,
+                                  response->public_key_algo);
+  }
+  CompleteMakeCredentialRequest(blink::mojom::AuthenticatorStatus::SUCCESS,
+                                std::move(response), nullptr, Focus::kDoCheck);
 }
 
 void AuthenticatorCommonImpl::OnSignResponse(
@@ -2834,7 +2993,7 @@ void AuthenticatorCommonImpl::OnSignResponse(
   switch (status_code) {
     case device::GetAssertionStatus::kUserConsentButCredentialNotRecognized:
       req_state_->request_outcome =
-          GetAssertionOutcome::kCredentialNotRecognized;
+          webauthn::GetAssertionOutcome::kCredentialNotRecognized;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2843,13 +3002,14 @@ void AuthenticatorCommonImpl::OnSignResponse(
       return;
     case device::GetAssertionStatus::kAuthenticatorResponseInvalid:
       req_state_->request_outcome =
-          GetAssertionOutcome::kUnknownResponseFromAuthenticator;
+          webauthn::GetAssertionOutcome::kUnknownResponseFromAuthenticator;
       // The response from the authenticator was corrupted.
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kUserConsentDenied:
-      req_state_->request_outcome = GetAssertionOutcome::kUserCancellation;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kUserCancellation;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2857,7 +3017,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kSoftPINBlock:
-      req_state_->request_outcome = GetAssertionOutcome::kSoftPinBlock;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kSoftPinBlock;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2865,7 +3026,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kHardPINBlock:
-      req_state_->request_outcome = GetAssertionOutcome::kHardPinBlock;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kHardPinBlock;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2873,7 +3035,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kAuthenticatorRemovedDuringPINEntry:
-      req_state_->request_outcome = GetAssertionOutcome::kOtherFailure;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kOtherFailure;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2881,7 +3044,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kAuthenticatorMissingResidentKeys:
-      req_state_->request_outcome = GetAssertionOutcome::kRkNotSupported;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kRkNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2889,7 +3053,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kAuthenticatorMissingUserVerification:
-      req_state_->request_outcome = GetAssertionOutcome::kUvNotSupported;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kUvNotSupported;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2897,7 +3062,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kWinNotAllowedError:
-      req_state_->request_outcome = GetAssertionOutcome::kPlatformNotAllowed;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kPlatformNotAllowed;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2905,7 +3071,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kHybridTransportError:
-      req_state_->request_outcome = GetAssertionOutcome::kHybridTransportError;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kHybridTransportError;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2914,7 +3081,7 @@ void AuthenticatorCommonImpl::OnSignResponse(
       return;
     case device::GetAssertionStatus::kICloudKeychainNoCredentials:
       req_state_->request_outcome =
-          GetAssertionOutcome::kCredentialNotRecognized;
+          webauthn::GetAssertionOutcome::kCredentialNotRecognized;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2922,7 +3089,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kEnclaveError:
-      req_state_->request_outcome = GetAssertionOutcome::kEnclaveError;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kEnclaveError;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2930,7 +3098,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kEnclaveCancel:
-      req_state_->request_outcome = GetAssertionOutcome::kUserCancellation;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kUserCancellation;
       SignalFailureToRequestDelegate(
           authenticator->GetType(),
           AuthenticatorRequestClientDelegate::InterestingFailureReason::
@@ -2938,7 +3107,8 @@ void AuthenticatorCommonImpl::OnSignResponse(
           blink::mojom::AuthenticatorStatus::NOT_ALLOWED_ERROR);
       return;
     case device::GetAssertionStatus::kCrossDeviceFallback:
-      req_state_->request_outcome = GetAssertionOutcome::kCrossDeviceFallback;
+      req_state_->request_outcome =
+          webauthn::GetAssertionOutcome::kCrossDeviceFallback;
       CompleteGetAssertionRequest(
           blink::mojom::AuthenticatorStatus::CROSS_DEVICE_FALLBACK);
       return;
@@ -3036,12 +3206,12 @@ void AuthenticatorCommonImpl::OnTimeout() {
     return;
   }
 
-  req_state_->request_result = CredentialRequestResult::kTimeout;
+  req_state_->request_result = webauthn::CredentialRequestResult::kTimeout;
   if (std::holds_alternative<GetCredentialCallback>(
           req_state_->response_callback)) {
-    req_state_->request_outcome = GetAssertionOutcome::kUiTimeout;
+    req_state_->request_outcome = webauthn::GetAssertionOutcome::kUiTimeout;
   } else {
-    req_state_->request_outcome = MakeCredentialOutcome::kUiTimeout;
+    req_state_->request_outcome = webauthn::MakeCredentialOutcome::kUiTimeout;
   }
   SignalFailureToRequestDelegate(
       std::nullopt,
@@ -3130,14 +3300,18 @@ void AuthenticatorCommonImpl::OnCancelFromUI() {
           req_state_->response_callback) &&
       std::get<GetCredentialCallback>(req_state_->response_callback)) {
     // The user cancelled before the request finished.
-    req_state_->request_result = CredentialRequestResult::kUserCancelled;
-    req_state_->request_outcome = GetAssertionOutcome::kUserCancellation;
+    req_state_->request_result =
+        webauthn::CredentialRequestResult::kUserCancelled;
+    req_state_->request_outcome =
+        webauthn::GetAssertionOutcome::kUserCancellation;
   } else if (!req_state_->request_result &&
              std::holds_alternative<MakeCredentialCallback>(
                  req_state_->response_callback) &&
              std::get<MakeCredentialCallback>(req_state_->response_callback)) {
-    req_state_->request_result = CredentialRequestResult::kUserCancelled;
-    req_state_->request_outcome = MakeCredentialOutcome::kUserCancellation;
+    req_state_->request_result =
+        webauthn::CredentialRequestResult::kUserCancelled;
+    req_state_->request_outcome =
+        webauthn::MakeCredentialOutcome::kUserCancellation;
   }
   CancelWithStatus(req_state_->error_awaiting_user_acknowledgement);
 }
@@ -3160,17 +3334,16 @@ AuthenticatorCommonImpl::CreateMakeCredentialResponse(
                 *response_data.transport_used)
           : device::AuthenticatorAttachment::kAny;
 
-  base::flat_set<device::FidoTransportProtocol> transports;
+  device::FidoTransportProtocolSet transports;
   // transports_authoritative tracks whether the contents of `transports` are
   // considered to be sufficient complete to report back to the website.
   bool transports_authoritative = false;
 
   if (response_data.transport_used) {
-    transports.insert(*response_data.transport_used);
+    transports.Put(*response_data.transport_used);
   }
   if (response_data.transports) {
-    transports.insert(response_data.transports->begin(),
-                      response_data.transports->end());
+    transports.PutAll(*response_data.transports);
     transports_authoritative = true;
   }
   // Also include any transports from the attestation certificate.
@@ -3187,15 +3360,15 @@ AuthenticatorCommonImpl::CreateMakeCredentialResponse(
     // Windows doesn't provide transport data, but can provide the transport
     // used. If the transport was hybrid then we assume that ['hybrid',
     // 'internal'] is a reasonable set of transports.
-    transports.insert(device::FidoTransportProtocol::kHybrid);
-    transports.insert(device::FidoTransportProtocol::kInternal);
+    transports.Put(device::FidoTransportProtocol::kHybrid);
+    transports.Put(device::FidoTransportProtocol::kInternal);
     transports_authoritative = true;
   }
 
   // The order of transports doesn't matter because Blink will sort the
   // resulting strings before returning them.
   if (transports_authoritative) {
-    response->transports.assign(transports.begin(), transports.end());
+    response->transports = base::ToVector(transports);
   }
 
   switch (attestation_erasure) {
@@ -3248,11 +3421,12 @@ AuthenticatorCommonImpl::CreateMakeCredentialResponse(
         }
         break;
       case RequestExtension::kCmtgKey:
-        if (response_data.cmtg_key) {
-          response->cmtg_key = blink::mojom::CmtgKeyResponse::New();
-          response->cmtg_key->cmtg_key = std::move(response_data.cmtg_key->key);
-          response->cmtg_key->signature =
-              std::move(response_data.cmtg_key->signature);
+        if (response_data.cmtg_keys) {
+          response->cmtg_keys.emplace();
+          for (device::CmtgKeyResponse& cmtg_key : *response_data.cmtg_keys) {
+            response->cmtg_keys->push_back(blink::mojom::CmtgKeyResponse::New(
+                std::move(cmtg_key.key), std::move(cmtg_key.signature)));
+          }
         }
         break;
       case RequestExtension::kHMACSecret:
@@ -3328,19 +3502,18 @@ void AuthenticatorCommonImpl::CompleteMakeCredentialRequest(
       std::get<MakeCredentialCallback>(req_state_->response_callback));
 
   if (req_state_->request_result) {
-    UMA_HISTOGRAM_ENUMERATION("WebAuthentication.MakeCredential.Result",
-                              *req_state_->request_result);
+    webauthn::metrics::RecordMakeCredentialResult(*req_state_->request_result);
   }
 
-  if (std::holds_alternative<MakeCredentialOutcome>(
+  if (std::holds_alternative<webauthn::MakeCredentialOutcome>(
           req_state_->request_outcome)) {
     RecordRegisterOutcomeMetric(
         req_state_->mode, GetRenderFrameHost()->GetPageUkmSourceId(),
-        std::get<MakeCredentialOutcome>(req_state_->request_outcome));
+        std::get<webauthn::MakeCredentialOutcome>(req_state_->request_outcome));
   } else if (status == blink::mojom::AuthenticatorStatus::SUCCESS) {
     RecordRegisterOutcomeMetric(req_state_->mode,
                                 GetRenderFrameHost()->GetPageUkmSourceId(),
-                                MakeCredentialOutcome::kSuccess);
+                                webauthn::MakeCredentialOutcome::kSuccess);
   }
 
   if (check_focus != Focus::kDontCheck &&
@@ -3391,12 +3564,13 @@ AuthenticatorCommonImpl::CreateGetAssertionResponse(
         }
         break;
       case RequestExtension::kCmtgKey:
-        if (response_data.cmtg_key) {
-          response_extensions->cmtg_key = blink::mojom::CmtgKeyResponse::New();
-          response_extensions->cmtg_key->cmtg_key =
-              std::move(response_data.cmtg_key->key);
-          response_extensions->cmtg_key->signature =
-              std::move(response_data.cmtg_key->signature);
+        if (response_data.cmtg_keys) {
+          response_extensions->cmtg_keys.emplace();
+          for (device::CmtgKeyResponse& cmtg_key : *response_data.cmtg_keys) {
+            response_extensions->cmtg_keys->push_back(
+                blink::mojom::CmtgKeyResponse::New(
+                    std::move(cmtg_key.key), std::move(cmtg_key.signature)));
+          }
         }
         break;
       case RequestExtension::kPRF: {
@@ -3469,20 +3643,19 @@ void AuthenticatorCommonImpl::CompleteGetAssertionRequest(
       std::move(std::get<GetCredentialCallback>(req_state_->response_callback));
 
   if (req_state_->request_result) {
-    UMA_HISTOGRAM_ENUMERATION("WebAuthentication.GetAssertion.Result",
-                              *req_state_->request_result);
+    webauthn::metrics::RecordGetAssertionResult(*req_state_->request_result);
     MaybeRecordBrowserAssistedLogin(*req_state_->request_result);
   }
 
-  if (std::holds_alternative<GetAssertionOutcome>(
+  if (std::holds_alternative<webauthn::GetAssertionOutcome>(
           req_state_->request_outcome)) {
     RecordSignOutcomeMetric(
         req_state_->mode, GetRenderFrameHost()->GetPageUkmSourceId(),
-        std::get<GetAssertionOutcome>(req_state_->request_outcome));
+        std::get<webauthn::GetAssertionOutcome>(req_state_->request_outcome));
   } else if (status == blink::mojom::AuthenticatorStatus::SUCCESS) {
     RecordSignOutcomeMetric(req_state_->mode,
                             GetRenderFrameHost()->GetPageUkmSourceId(),
-                            GetAssertionOutcome::kSuccess);
+                            webauthn::GetAssertionOutcome::kSuccess);
   }
 
   if (status == blink::mojom::AuthenticatorStatus::SUCCESS) {
@@ -3561,7 +3734,7 @@ AuthenticatorCommonImpl::RequestSource() const {
   if (serving_requests_for_ == ServingRequestsFor::kInternalUses) {
     return AuthenticatorRequestClientDelegate::RequestSource::kInternal;
   }
-  if (req_state_->mode == AuthenticationRequestMode::kPayment) {
+  if (req_state_->mode == webauthn::AuthenticationRequestMode::kPayment) {
     return AuthenticatorRequestClientDelegate::RequestSource::
         kSecurePaymentConfirmation;
   }
@@ -3664,6 +3837,10 @@ bool AuthenticatorCommonImpl::CheckRequestKey(RequestKey request_key) {
 }
 
 bool AuthenticatorCommonImpl::IsGetMatchingCredentialIdsSupported() {
+  if (!GetWebAuthenticationDelegate()->IsWebAuthnAllowedForDocument(
+          *GetRenderFrameHost())) {
+    return false;
+  }
 #if BUILDFLAG(IS_WIN)
   return device::WinWebAuthnApi::GetDefault() &&
          device::WinWebAuthnApi::GetDefault()->IsAvailable() &&

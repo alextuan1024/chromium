@@ -42,6 +42,7 @@
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/display/manager/display_manager.h"
+#include "ui/display/screen.h"
 #include "ui/display/test/display_manager_test_api.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/events/test/event_generator.h"
@@ -97,6 +98,14 @@ aura::LayoutManager* GetLayoutManager(RootWindowController* controller,
 
 class RootWindowControllerTest : public AshTestBase {
  public:
+  // AshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Some
+    // tests use ClearLogin(), which is not supported with LogIn().
+    init_params.use_legacy_login = true;
+  }
+
   views::Widget* CreateTestWidget(const gfx::Rect& bounds) {
     views::Widget* widget =
         views::Widget::CreateWindowWithContext(nullptr, GetContext());
@@ -427,13 +436,23 @@ TEST_F(RootWindowControllerTest, ModalContainer) {
   GetSessionControllerClient()->UnlockScreen();
 }
 
-TEST_F(RootWindowControllerTest, ModalContainerNotLoggedInLoggedIn) {
+// Same as RootWindowControllerTest, but starts at the login screen, i.e. no
+// user is logged in.
+class RootWindowControllerNoSessionTest : public RootWindowControllerTest {
+ protected:
+  // RootWindowControllerTest:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    RootWindowControllerTest::SetUpInitParams(init_params);
+    init_params.users.clear();
+  }
+};
+
+TEST_F(RootWindowControllerNoSessionTest, ModalContainerNotLoggedInLoggedIn) {
   UpdateDisplay("600x500");
 
-  // Configure login screen environment.
+  // Login screen environment.
   SessionControllerImpl* session_controller =
       Shell::Get()->session_controller();
-  ClearLogin();
   EXPECT_EQ(0, session_controller->NumberOfLoggedInUsers());
   EXPECT_FALSE(session_controller->IsActiveUserSessionStarted());
 
@@ -829,6 +848,54 @@ TEST_F(RootWindowControllerTest, ContextMenuDisappearsInTabletMode) {
   // Verify menu closes on exiting tablet mode.
   ash::TabletModeControllerTestApi().LeaveTabletMode();
   EXPECT_FALSE(controller->root_window_menu_model_adapter_);
+}
+
+TEST_F(RootWindowControllerTest, ContextMenuClosedAndBlockedInPinnedMode) {
+  UpdateDisplay("800x600,800x600");
+  const auto controllers = Shell::GetAllRootWindowControllers();
+  ASSERT_EQ(2u, controllers.size());
+  RootWindowController* primary_controller =
+      Shell::GetPrimaryRootWindowController();
+  RootWindowController* secondary_controller =
+      controllers[0] == primary_controller ? controllers[1] : controllers[0];
+
+  ui::test::EventGenerator primary_generator(
+      primary_controller->GetRootWindow());
+  ui::test::EventGenerator secondary_generator(
+      secondary_controller->GetRootWindow());
+
+  for (bool trusted : {false, true}) {
+    SCOPED_TRACE(trusted);
+    for (RootWindowController* menu_controller :
+         {primary_controller, secondary_controller}) {
+      // Open a context menu on `menu_controller` before entering pinned mode.
+      ui::test::EventGenerator& menu_generator =
+          menu_controller == primary_controller ? primary_generator
+                                                : secondary_generator;
+      menu_generator.PressRightButton();
+      menu_generator.ReleaseRightButton();
+      ASSERT_TRUE(menu_controller->IsContextMenuShownForTest());
+
+      // Entering pinned mode closes the existing menu on every display.
+      const std::unique_ptr<aura::Window> window = CreateTestWindowInShell({});
+      window_util::PinWindow(window.get(), trusted);
+      EXPECT_FALSE(primary_controller->IsContextMenuShownForTest());
+      EXPECT_FALSE(secondary_controller->IsContextMenuShownForTest());
+
+      // Right-clicking on the dimmed secondary display does not open a menu.
+      secondary_generator.PressRightButton();
+      secondary_generator.ReleaseRightButton();
+      EXPECT_FALSE(secondary_controller->IsContextMenuShownForTest());
+      EXPECT_FALSE(primary_controller->IsContextMenuShownForTest());
+
+      // Unpinning restores context menu availability.
+      WindowState::Get(window.get())->Restore();
+      primary_generator.PressRightButton();
+      primary_generator.ReleaseRightButton();
+      EXPECT_TRUE(primary_controller->IsContextMenuShownForTest());
+      primary_controller->CloseContextMenu();
+    }
+  }
 }
 
 class VirtualKeyboardRootWindowControllerTest

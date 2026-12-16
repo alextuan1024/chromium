@@ -4,7 +4,7 @@
 
 import 'chrome://settings/settings.js';
 
-import type {Route, SettingsMainElement} from 'chrome://settings/settings.js';
+import type {PageVisibility, Route, SettingsMainElement} from 'chrome://settings/settings.js';
 import {loadTimeData, pageVisibility, PrefService, PrefValues, resetPageVisibilityForTesting, resetRouterForTesting, Router, routes, setSearchManagerForTesting} from 'chrome://settings/settings.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
@@ -17,7 +17,8 @@ suite('SettingsMain', function() {
   let searchManager: TestSearchManager;
   let settingsMain: SettingsMainElement;
 
-  function createSettingsMain(overrides?: Record<string, unknown>) {
+  function createSettingsMain(
+      overrides?: Record<string, unknown>, getInitialRoute?: () => Route) {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
     loadTimeData.overrideValues(Object.assign(
@@ -33,7 +34,8 @@ suite('SettingsMain', function() {
 
     searchManager = new TestSearchManager();
     setSearchManagerForTesting(searchManager);
-    Router.getInstance().navigateTo(routes.BASIC);
+    Router.getInstance().navigateTo(
+        getInitialRoute ? getInitialRoute() : routes.BASIC);
     settingsMain = document.createElement('settings-main');
     settingsMain.toolbarSpinnerActive = false;
     document.body.appendChild(settingsMain);
@@ -42,6 +44,14 @@ suite('SettingsMain', function() {
   setup(function() {
     createSettingsMain();
     return settingsMain.whenViewSwitchingDone();
+  });
+
+  teardown(function() {
+    settingsMain.remove();
+    loadTimeData.overrideValues(
+        {settingsRefresh2026: initialSettingsRefresh2026});
+    resetPageVisibilityForTesting();
+    resetRouterForTesting();
   });
 
   test('UpdatesActiveViewWhenRouteChanges', async function() {
@@ -130,12 +140,21 @@ suite('SettingsMain', function() {
 
   test('RespectsVisibility', function() {
     function assertVisibilityRespected() {
-      const viewIds: string[] = [
-        'a11y', 'about', 'appearance', 'downloads', 'languages', 'onStartup',
-        'people', 'performance', 'reset', 'search',
+      const viewIds: Array<'about'|'search'|keyof PageVisibility> = [
+        'a11y',
+        'about',
+        'appearance',
+        'downloads',
+        'languages',
+        'onStartup',
+        'people',
+        'performance',
+        'reset',
+        'search',
 
         // <if expr='not is_chromeos'>
-        'defaultBrowser', 'system',
+        'defaultBrowser',
+        'system',
         // </if>
       ];
 
@@ -145,10 +164,8 @@ suite('SettingsMain', function() {
           continue;
         }
 
-        const visibiilty: Record<string, unknown> =
-            (pageVisibility as Record<string, unknown>) || {};
         assertEquals(
-            visibiilty[id] !== false, !!queryView(id),
+            pageVisibility[id], !!queryView(id),
             `Visibility check failed for view with id: '${id}'`);
       }
 
@@ -157,7 +174,7 @@ suite('SettingsMain', function() {
 
     // Case1: Default (non-guest mode)
     createSettingsMain({isGuest: false, settingsRefresh2026: ''});
-    assertEquals(undefined, pageVisibility);
+    assertTrue(Object.values(pageVisibility).every(v => v === true));
     assertVisibilityRespected();
 
     // Case2: Guest mode
@@ -167,7 +184,7 @@ suite('SettingsMain', function() {
 
   test('RespectsVisibilityRefresh2026', function() {
     function assertVisibilityRespected() {
-      const viewIds: string[] = [
+      const viewIds: Array<'about'|'search'|keyof PageVisibility> = [
         'a11y',
         'about',
         'appearance',
@@ -184,10 +201,8 @@ suite('SettingsMain', function() {
           continue;
         }
 
-        const visibiilty: Record<string, unknown> =
-            (pageVisibility as Record<string, unknown>) || {};
         assertEquals(
-            visibiilty[id] !== false, !!queryView(id),
+            pageVisibility[id], !!queryView(id),
             `Visibility check failed for view with id: '${id}'`);
       }
 
@@ -206,7 +221,7 @@ suite('SettingsMain', function() {
       isGuest: false,
       settingsRefresh2026: 'settings-refresh-2026',
     });
-    assertEquals(undefined, pageVisibility);
+    assertTrue(Object.values(pageVisibility).every(v => v === true));
     assertVisibilityRespected();
 
     // Case2: Guest mode
@@ -271,6 +286,14 @@ suite('SettingsMain', function() {
     assertEquals('general', active.id);
     assertTrue(!!active.querySelector('settings-general-page-index'));
 
+    Router.getInstance().navigateTo(routes.FONTS);
+    await settingsMain.whenViewSwitchingDone();
+    active = settingsMain.$.switcher.querySelector<HTMLElement>(
+        '.active[slot=view]');
+    assertTrue(!!active);
+    assertEquals('a11y', active.id);
+    assertTrue(!!active.querySelector('settings-a11y-page-index'));
+
     Router.getInstance().navigateTo(routes.BASIC);
     await settingsMain.whenViewSwitchingDone();
     active = settingsMain.$.switcher.querySelector<HTMLElement>(
@@ -289,6 +312,18 @@ suite('SettingsMain', function() {
     assertFalse(!!queryView('home'));
     assertFalse(!!queryView('people'));
     assertFalse(!!queryView('general'));
+  });
+
+  test('DoesNotRenderHomeAcrossSections_SettingsRefresh2026', async function() {
+    createSettingsMain(
+        {isGuest: false, settingsRefresh2026: 'settings-refresh-2026'},
+        () => routes.PRIVACY);
+    await settingsMain.whenViewSwitchingDone();
+
+    assertTrue(
+        !!settingsMain.shadowRoot.querySelector('settings-privacy-page-index'));
+    assertFalse(
+        !!settingsMain.shadowRoot.querySelector('settings-home-page-index'));
   });
 
   test('ResetProfileBannerShown', function() {

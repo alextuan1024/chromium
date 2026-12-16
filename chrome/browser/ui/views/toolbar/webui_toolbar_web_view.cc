@@ -4,6 +4,7 @@
 
 #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view.h"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -17,6 +18,8 @@
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/metrics/user_metrics.h"
+#include "base/metrics/user_metrics_action.h"
 #include "base/no_destructor.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
@@ -33,6 +36,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_command_controller.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
@@ -68,6 +72,7 @@
 #include "chrome/browser/ui/waap/initial_web_ui_manager.h"
 #include "chrome/browser/ui/waap/initial_webui_metrics_dispatcher.h"
 #include "chrome/browser/ui/waap/initial_webui_window_metrics_manager.h"
+#include "chrome/browser/ui/waap/waap_utils.h"
 #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_profile.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
 #include "chrome/browser/ui/webui/webui_toolbar/adapters/browser_controls_adapter_impl.h"
@@ -102,6 +107,8 @@
 #include "mojo/public/mojom/base/error.mojom.h"
 #include "net/base/filename_util.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
 #include "ui/accessibility/ax_enums.mojom-shared.h"
@@ -133,8 +140,15 @@
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/renderer_host/chrome_render_widget_host_view_mac_delegate_options.h"
 #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view_util_mac.h"
 #endif  // BUILDFLAG(IS_MAC)
+
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include "ui/views/widget/widget_delegate.h"
+#endif  // BUILDFLAG(IS_WIN)
 
 namespace {
 
@@ -313,6 +327,44 @@ class WebUIToolbarInternalWebView : public views::WebView {
     webui_toolbar_web_view_->OnBlur();
   }
 
+  // Matches Views toolbar behavior for the back/forward mouse buttons. Views
+  // toolbar buttons only respond to left and middle clicks, so these events are
+  // kept from the toolbar page entirely (otherwise its buttons would act on
+  // them, e.g. reloading, or navigating in the button's direction rather than
+  // the mouse button's).
+  //
+  // On Windows, the unhandled WM_XBUTTONUP over a Views toolbar reaches
+  // DefWindowProc, which generates WM_APPCOMMAND, which the browser window
+  // turns into IDC_BACK/IDC_FORWARD via WidgetDelegate::ExecuteWindowsCommand.
+  // Content always marks WM_XBUTTON* events as handled (so DefWindowProc never
+  // sees them), and its own fallback navigates this WebContents rather than the
+  // active tab, so do the equivalent here. Other platforms do nothing for these
+  // buttons over a Views toolbar.
+  bool PreHandleMouseEvent(content::WebContents* source,
+                           const blink::WebMouseEvent& event) override {
+    using Button = blink::WebPointerProperties::Button;
+    using Type = blink::WebInputEvent::Type;
+    const bool is_back_forward_button =
+        event.button == Button::kBack || event.button == Button::kForward;
+    // Mouse moves while a button is held also carry `button`, so only consider
+    // press/release.
+    if (!is_back_forward_button || (event.GetType() != Type::kMouseDown &&
+                                    event.GetType() != Type::kMouseUp)) {
+      return views::WebView::PreHandleMouseEvent(source, event);
+    }
+#if BUILDFLAG(IS_WIN)
+    if (event.GetType() == Type::kMouseUp) {
+      if (views::Widget* widget = GetWidget();
+          widget && widget->widget_delegate()) {
+        widget->widget_delegate()->ExecuteWindowsCommand(
+            event.button == Button::kBack ? APPCOMMAND_BROWSER_BACKWARD
+                                          : APPCOMMAND_BROWSER_FORWARD);
+      }
+    }
+#endif  // BUILDFLAG(IS_WIN)
+    return true;
+  }
+
 #if BUILDFLAG(IS_MAC)
   void AddedToWidget() override {
     views::WebView::AddedToWidget();
@@ -359,6 +411,32 @@ class WebUIToolbarInternalWebView : public views::WebView {
 
 BEGIN_METADATA(WebUIToolbarInternalWebView)
 END_METADATA
+
+namespace {
+
+bool ShouldRestoreLocationBarFocusForTarget(
+    toolbar_ui_api::mojom::FocusRequestTarget target) {
+  switch (target) {
+    case toolbar_ui_api::mojom::FocusRequestTarget::kLocationBar:
+    case toolbar_ui_api::mojom::FocusRequestTarget::kLocationBarUserInitiated:
+    case toolbar_ui_api::mojom::FocusRequestTarget::kSearch:
+      return true;
+    case toolbar_ui_api::mojom::FocusRequestTarget::kUnspecified:
+    // `kFirstFocusable` can land inside `<location-bar>` (e.g. when no
+    // preceding toolbar buttons are focusable), so wait for the renderer to
+    // report DOM focus after `focusFirst_()` runs.
+    case toolbar_ui_api::mojom::FocusRequestTarget::kFirstFocusable:
+    case toolbar_ui_api::mojom::FocusRequestTarget::kAppMenu:
+    // The chips are in `<location-bar>`, but aren't the omnibox, so wait for
+    // the renderer to report DOM focus once a chip has it.
+    case toolbar_ui_api::mojom::FocusRequestTarget::kPermissionRequestChip:
+    case toolbar_ui_api::mojom::FocusRequestTarget::kPermissionIndicatorChip:
+      return false;
+  }
+  NOTREACHED();
+}
+
+}  // namespace
 
 WebUIToolbarWebView::WebUIToolbarWebView(
     BrowserWindowInterface* browser,
@@ -445,17 +523,18 @@ WebUIToolbarWebView::WebUIToolbarWebView(
 
   SetLayoutManager(std::make_unique<views::FillLayout>());
 
-  auto web_view = std::make_unique<WebUIToolbarInternalWebView>(
-      &webui::GetProfileForTopChromeWebUIContents(
-          browser->GetProfile(), GURL(chrome::kChromeUIWebUIToolbarURL)),
-      this);
-  std::unique_ptr<content::WebContents> pre_created_contents;
+  const GURL url(chrome::kChromeUIWebUIToolbarURL);
+  Profile& contents_profile =
+      webui::GetProfileForTopChromeWebUIContents(browser->GetProfile(), url);
+  auto web_view =
+      std::make_unique<WebUIToolbarInternalWebView>(&contents_profile, this);
+  std::unique_ptr<content::WebContents> toolbar_contents;
 
-  if (auto* manager = InitialWebUIManager::From(browser)) {
-    pre_created_contents = manager->TakeToolbarContents();
+  auto* manager = InitialWebUIManager::From(browser);
+  if (manager) {
+    toolbar_contents = manager->TakeToolbarContents();
   }
-  if (pre_created_contents) {
-    is_preloaded_ = true;
+  if (toolbar_contents) {
     const bool pre_navigate =
         features::kWebUIReloadButtonPrewarmWebUIPreNavigate.Get();
     if (pre_navigate) {
@@ -472,26 +551,42 @@ WebUIToolbarWebView::WebUIToolbarWebView(
       // as soon as `LoadURL()` starts when the initial RenderFrameHost shares
       // the WebUI SiteInstance, see the comments of `GetLastCommittedEntry()`,
       // so also check `!entry->IsInitialEntry()`.
-      auto* entry =
-          pre_created_contents->GetController().GetLastCommittedEntry();
+      auto* entry = toolbar_contents->GetController().GetLastCommittedEntry();
       if (entry && !entry->IsInitialEntry() &&
-          GetWebUIToolbarUIFromWebContents(pre_created_contents.get())) {
+          GetWebUIToolbarUIFromWebContents(toolbar_contents.get())) {
         is_webui_navigation_finished_ = true;
       }
     }
-    Observe(pre_created_contents.get());
-    web_view->SetOwnedWebContents(std::move(pre_created_contents));
   } else {
-    content::WebContents* web_contents =
-        web_view->GetWebContents(GURL(chrome::kChromeUIWebUIToolbarURL));
-    Observe(web_contents);
-    InitialWebUIManager::ConfigureToolbarWebContents(web_contents, browser);
+    // The WebContents is created here rather than by `web_view`, so that it is
+    // created for the initial WebUI.
+    toolbar_contents =
+        waap::PrewarmHelper::CreateWebUIContents(contents_profile, url);
+    InitialWebUIManager::ConfigureToolbarWebContents(toolbar_contents.get(),
+                                                     browser);
+    if (manager) {
+      manager->ObserveToolbarForRefill(toolbar_contents.get());
+    }
   }
+  Observe(toolbar_contents.get());
+  // A preloaded WebContents may have completed its one-shot first paint before
+  // this view began observing it; seed the flag so AddedToWidget() does not
+  // install a SurfaceSync deadline or visibility lock that would never clear.
+  has_finished_first_non_empty_paint_ =
+      toolbar_contents->CompletedFirstVisuallyNonEmptyPaint();
+  web_view->SetOwnedWebContents(std::move(toolbar_contents));
 
   content::WebContents* web_contents = web_view->GetWebContents();
   if (web_contents) {
     views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
         web_contents, SK_ColorTRANSPARENT);
+#if BUILDFLAG(IS_MAC)
+    ChromeRenderWidgetHostViewMacDelegateOptions mac_delegate_options =
+        ChromeRenderWidgetHostViewMacDelegateOptions::BrowserUIDefaults();
+    mac_delegate_options.refuse_becoming_key_view = true;
+    ChromeRenderWidgetHostViewMacDelegateOptions::Set(web_contents,
+                                                      mac_delegate_options);
+#endif  // BUILDFLAG(IS_MAC)
     WebUIToolbarUIDependencyProviderUserData::CreateForWebContents(web_contents,
                                                                    this);
     scoped_accessibility_mode_ =
@@ -501,8 +596,6 @@ WebUIToolbarWebView::WebUIToolbarWebView(
     // The BrowserWindowInterface is already attached to `web_contents` here
     // (either by `InitialWebUIManager` or `ConfigureToolbarWebContents()`), so
     // the dispatcher can resolve this window's metrics manager.
-    // TODO(crbug.com/548363252): Align `IsWebUIToolbarEnabled()` and
-    // `IsWebUIReloadButtonEnabled()` metrics gating with `ToolbarView`.
     InitialWebUIMetricsDispatcher::GetOrCreateForWebContents(web_contents)
         ->OnCreated();
   }
@@ -568,16 +661,19 @@ void WebUIToolbarWebView::AddedToWidget() {
   }
 
   if (initialization_state_ == InitializationState::kUninitialized) {
-    // If the WebUI is in uninitialized state, it must be from the non-preloaded
-    // path, we move to the pending state and then load the initial URL.
+    // Move to pending and load the initial URL for non-preloaded or
+    // renderer-only preloaded toolbars.
     SetInitializationState(InitializationState::kPending);
     web_view_->LoadInitialURL(GURL(chrome::kChromeUIWebUIToolbarURL));
-    ApplyInitialSurfaceSyncDeadline();
-  } else if (is_preloaded_ &&
-             initialization_state_ == InitializationState::kPending) {
-    // For preloaded path, apply sync deadline when added to the widget.
-    ApplyInitialSurfaceSyncDeadline();
   }
+
+  // Apply the SurfaceSync deadline and keep-visible lock after attaching to a
+  // widget (so unbound prewarmed spares stay unaffected) and before
+  // BrowserView::Show() can deliver pre-commit native occlusion. Both helpers
+  // skip installation once first visually non-empty paint has completed, since
+  // DidFirstVisuallyNonEmptyPaint() is one-shot and would never clear them.
+  ApplyInitialSurfaceSyncDeadline();
+  MaybeKeepPageVisibleUntilFirstPaint();
 
   // Initialize sub-controls exactly once when the view is first added to a
   // widget. Note that this may or may not be called after `OnPageInitialized()`
@@ -597,7 +693,10 @@ void WebUIToolbarWebView::AddedToWidget() {
     if (features::IsWebUIHomeButtonEnabled()) {
       home_control_.Init();
     }
-    if (features::IsWebUIBatterySaverButtonEnabled()) {
+    // Only show the Battery Saver button when it is not controlled by the OS.
+    // On ChromeOS the battery icon in the shelf shows the same information.
+    if (features::IsWebUIBatterySaverButtonEnabled() &&
+        !performance_manager::user_tuning::IsBatterySaverModeManagedByOS()) {
       battery_saver_control_.Init();
     }
     if (features::IsWebUIPerformanceInterventionButtonEnabled()) {
@@ -820,14 +919,10 @@ void WebUIToolbarWebView::HandleContextMenu(
     case toolbar_ui_api::mojom::ContextMenuType::
         kPinnedActionSendSharedTabGroupFeedback:
     case toolbar_ui_api::mojom::ContextMenuType::
-        kPinnedActionSidePanelShowComments:
-    case toolbar_ui_api::mojom::ContextMenuType::
         kPinnedActionShowAiOverlayDialog:
     case toolbar_ui_api::mojom::ContextMenuType::kPinnedActionTtcToolbar:
     case toolbar_ui_api::mojom::ContextMenuType::
         kPinnedActionGlicSmartSelection:
-    case toolbar_ui_api::mojom::ContextMenuType::
-        kPinnedActionSidePanelShowHistory:
     case toolbar_ui_api::mojom::ContextMenuType::kPinnedActionShowChromeLabs:
     case toolbar_ui_api::mojom::ContextMenuType::kPinnedActionSidePanelShowGlic:
       pinned_toolbar_actions_.HandleContextMenu(menu_type, screen_rect, source);
@@ -850,6 +945,8 @@ void WebUIToolbarWebView::ShowOverflowMenu(
     toolbar_ui_api::mojom::ToolbarUIService::ShowOverflowMenuCallback
         callback) {
   EnsureWidgetActive();
+  base::RecordAction(
+      base::UserMetricsAction("ResponsiveToolbar.OverflowButtonActivated"));
   overflow_button_.ShowOverflowMenu(
       controls, ConvertBoundsFromCssPixelsToScreenCoords(bounds_in_css_pixels),
       source, std::move(callback));
@@ -1033,6 +1130,12 @@ void WebUIToolbarWebView::ShowExtensionContextMenu(
   extensions_container_.ShowContextMenu(source, std::move(id));
 }
 
+void WebUIToolbarWebView::UpdateExtensionHoverCard(
+    const std::optional<std::string>& extension_id,
+    toolbar_ui_api::mojom::ExtensionHoverCardUpdateType update_type) {
+  extensions_container_.UpdateHoverCard(extension_id, update_type);
+}
+
 base::expected<toolbar_ui_api::mojom::AdjustOmniboxTextForCopyResultPtr,
                mojo_base::mojom::ErrorPtr>
 WebUIToolbarWebView::AdjustOmniboxTextForCopy(const std::u16string& text,
@@ -1193,6 +1296,9 @@ void WebUIToolbarWebView::DidStartNavigation(
   if (!navigation_handle->IsInPrimaryMainFrame()) {
     return;
   }
+  if (!navigation_handle->IsSameDocument() && location_bar_) {
+    location_bar_->SetDomFocusWithin(false);
+  }
   if (page_init_hold_for_testing_ == PageInitHoldState::kPageInitHeld) {
     page_init_hold_for_testing_ = PageInitHoldState::kAwaitingPageInit;
   }
@@ -1280,13 +1386,20 @@ void WebUIToolbarWebView::DidFirstVisuallyNonEmptyPaint() {
   if (base::FeatureList::IsEnabled(blink::features::kInitialWebUISurfaceSync)) {
     SetSurfaceSyncDeadline(std::nullopt);
   }
+  // Blink fires this callback after the first non-empty frame is presented, so
+  // releasing `keep_page_visible_` here lets an occluded window hide the
+  // toolbar renderer immediately without racing presentation.
+  keep_page_visible_.RunAndReset();
 }
 
 void WebUIToolbarWebView::PrimaryMainFrameRenderProcessGone(
     base::TerminationStatus status) {
-  // The reported draggable area is stale once the renderer is gone; it is
-  // reported again once the WebUI is reloaded.
+  // The reported draggable area and DOM focus state are stale once the renderer
+  // is gone; they are reported again once the WebUI is reloaded.
   draggable_region_.reset();
+  if (location_bar_) {
+    location_bar_->SetDomFocusWithin(false);
+  }
   if (page_init_hold_for_testing_ == PageInitHoldState::kPageInitHeld) {
     page_init_hold_for_testing_ = PageInitHoldState::kAwaitingPageInit;
   }
@@ -1464,7 +1577,6 @@ views::FlexSpecification WebUIToolbarWebView::GetFlexSpecification(
   // higher priority controls to be displayed.
   const auto base_flex_rule = base::BindRepeating(
       &WebUIToolbarWebView::FlexLayoutRule, base::Unretained(this),
-      /*force_navigation_buttons=*/false,
       /*force_location_bar=*/false);
 
   // If not handling the location bar, use the base FlexLayoutRule with the
@@ -1475,63 +1587,30 @@ views::FlexSpecification WebUIToolbarWebView::GetFlexSpecification(
   }
 
   std::vector<views::RuleAndPredicate> rules_and_predicates;
-  location_bar_takes_priority_ =
-      (location_bar_flex_order < navigation_button_flex_order);
-  if (location_bar_takes_priority_) {
-    // If RuleEnabledPredicate() determines there's not enough room to display
-    // the entire location bar, give the WebUI toolbar the location bar's higher
-    // priority, and use the default FlexLayoutRule, to provide the location bar
-    // what space we can.
-    rules_and_predicates.emplace_back(
-        location_bar_flex_order, base_flex_rule,
-        base::BindRepeating(&WebUIToolbarWebView::RuleEnabledPredicate,
-                            base::Unretained(this), location_bar_flex_order));
-    // If there is enough room for the location bar, use a flex layout rule that
-    // always displays the location bar, and use the navigation buttons' lower
-    // priority for the WebUI toolbar. The buttons will be displayed, if there's
-    // enough space at that lower priority.
-    rules_and_predicates.emplace_back(
-        navigation_button_flex_order,
-        base::BindRepeating(&WebUIToolbarWebView::FlexLayoutRule,
-                            base::Unretained(this),
-                            /*force_navigation_buttons=*/false,
-                            /*force_location_bar=*/true),
-        views::RuleEnabledPredicate());
-  } else {
-    // If RuleEnabledPredicate() determines there's not enough room to display
-    // the navigation buttons, give the WebUI toolbar the navigation buttons'
-    // higher priority, and use the default FlexLayoutRule, to try and display
-    // what navigation buttons we can.
-    rules_and_predicates.emplace_back(
-        navigation_button_flex_order, base_flex_rule,
-        base::BindRepeating(&WebUIToolbarWebView::RuleEnabledPredicate,
-                            base::Unretained(this),
-                            navigation_button_flex_order));
-    // If there is enough room for the navigation buttons, use a flex layout
-    // rule that always displays them, and use the location bar's lower priority
-    // for the WebUI toolbar. The location bar will be expanded, if possible,
-    // using the lower priority.
-    rules_and_predicates.emplace_back(
-        location_bar_flex_order,
-        base::BindRepeating(&WebUIToolbarWebView::FlexLayoutRule,
-                            base::Unretained(this),
-                            /*force_navigation_buttons=*/true,
-                            /*force_location_bar=*/false),
-        views::RuleEnabledPredicate());
-  }
+  // If RuleEnabledPredicate() determines there's not enough room to display
+  // the entire location bar, give the WebUI toolbar the location bar's higher
+  // priority, and use the default FlexLayoutRule, to provide the location bar
+  // what space we can.
+  rules_and_predicates.emplace_back(
+      location_bar_flex_order, base_flex_rule,
+      base::BindRepeating(&WebUIToolbarWebView::RuleEnabledPredicate,
+                          base::Unretained(this), location_bar_flex_order));
+  // If there is enough room for the location bar, use a flex layout rule that
+  // always displays the location bar, and use the navigation buttons' lower
+  // priority for the WebUI toolbar. The buttons will be displayed, if there's
+  // enough space at that lower priority.
+  rules_and_predicates.emplace_back(
+      navigation_button_flex_order,
+      base::BindRepeating(&WebUIToolbarWebView::FlexLayoutRule,
+                          base::Unretained(this),
+                          /*force_location_bar=*/true),
+      views::RuleEnabledPredicate());
   return views::FlexSpecification(std::move(rules_and_predicates));
 }
 
-void WebUIToolbarWebView::AdjustForToolbarFocus() {
-  if (GetFocusManager()->GetFocusedView() == web_view_) {
-    // Since ToolbarView called SetPaneFocus, if we're the first focusable thing
-    // we should have focus now without any attempts to adjust DOM focus.
-    // Set it via our own interface so we get a chance to adjust
-    // keyboard_navigable; asking Blink to do it would race since it would use
-    // a different mojo pipe.
-    OnFocusRequested(
-        toolbar_ui_api::mojom::FocusRequestTarget::kFirstFocusable);
-  }
+void WebUIToolbarWebView::FocusFirstFocusable() {
+  RequestFocusForTarget(
+      pane_, toolbar_ui_api::mojom::FocusRequestTarget::kFirstFocusable);
 }
 
 void WebUIToolbarWebView::AdjustForPaneFocus() {
@@ -1587,13 +1666,22 @@ void WebUIToolbarWebView::SetSurfaceSyncDeadline(
 }
 
 void WebUIToolbarWebView::ApplyInitialSurfaceSyncDeadline() {
-  if (base::FeatureList::IsEnabled(blink::features::kInitialWebUISurfaceSync)) {
+  if (base::FeatureList::IsEnabled(blink::features::kInitialWebUISurfaceSync) &&
+      !has_finished_first_non_empty_paint_) {
     size_t frames_param =
         blink::features::kInitialWebUISurfaceSyncDeadlineInFrames.Get();
     uint32_t frames = frames_param == std::numeric_limits<size_t>::max()
                           ? std::numeric_limits<uint32_t>::max()
                           : base::checked_cast<uint32_t>(frames_param);
     SetSurfaceSyncDeadline(frames);
+  }
+}
+
+void WebUIToolbarWebView::MaybeKeepPageVisibleUntilFirstPaint() {
+  if (features::kWebUIReloadButtonKeepVisibleUntilPaint.Get() &&
+      !has_finished_first_non_empty_paint_ && !keep_page_visible_ &&
+      web_view_ && web_view_->web_contents()) {
+    keep_page_visible_ = web_view_->web_contents()->KeepPageVisible();
   }
 }
 
@@ -1807,11 +1895,8 @@ void WebUIToolbarWebView::OnLhsChipsStateChanged(
 }
 
 void WebUIToolbarWebView::OnLocationBarFocusWithinChanged(bool focused) {
-  if (focused && (!web_view_ || !web_view_->HasFocus())) {
-    return;
-  }
   if (location_bar_) {
-    location_bar_->SetFocusWithin(focused);
+    location_bar_->SetDomFocusWithin(focused);
   }
 }
 
@@ -1844,6 +1929,14 @@ void WebUIToolbarWebView::OnLhsChipPointerExited(
     toolbar_ui_api::mojom::LhsChipIdentifier identifier) {
   if (location_bar_) {
     location_bar_->OnLhsChipPointerExited(identifier);
+  }
+}
+
+void WebUIToolbarWebView::OnLhsChipFocusChanged(
+    toolbar_ui_api::mojom::LhsChipIdentifier identifier,
+    bool focused) {
+  if (location_bar_) {
+    location_bar_->OnLhsChipFocusChanged(identifier, focused);
   }
 }
 
@@ -1952,9 +2045,11 @@ void WebUIToolbarWebView::RequestFocusForTarget(
     views::AccessiblePaneView* pane,
     toolbar_ui_api::mojom::FocusRequestTarget target) {
   // Record the request before focusing the WebView: if focus is granted
-  // synchronously it re-enters `OnInternalWebViewFocused()`, which delivers
-  // the request right away (if the page is ready) and does not notify
-  // `location_bar_`, which could otherwise re-focus an open omnibox popup.
+  // synchronously it re-enters `OnInternalWebViewFocused()`, which observes
+  // `pending_focus_request_` (skipping `OnToolbarFocused()` and
+  // non-location-bar focus restoration), while `in_focus_request_` defers
+  // flushing until after `pane->SetPaneFocus()` finishes updating
+  // `keyboard_navigable`.
   pending_focus_request_ = target;
   {
     base::AutoReset<bool> in_focus_request(&in_focus_request_, true);
@@ -1965,10 +2060,10 @@ void WebUIToolbarWebView::RequestFocusForTarget(
       web_view_->RequestFocus();
     }
   }
-  // Covers the case where the WebView already had focus, so that
-  // focusing it was a no-op and `OnInternalWebViewFocused()` did not run.
-  // Otherwise this is a no-op too and the request stays pending until the
-  // page initializes and/or the WebView gains focus.
+  // Flushes synchronously once `SetPaneFocus()` / `RequestFocus()` has updated
+  // both `web_view_` focus and `pane_has_focus_` / `keyboard_navigable` (also
+  // covering the case where `web_view_` already held focus). Otherwise the
+  // request stays pending until the page initializes and `web_view_` focuses.
   MaybeFlushPendingFocusRequest();
 }
 
@@ -2002,14 +2097,29 @@ void WebUIToolbarWebView::OnPaneHasFocusChanged(bool) {
 }
 
 void WebUIToolbarWebView::OnInternalWebViewFocused() {
-  const bool had_pending_focus_request = pending_focus_request_.has_value();
-  MaybeFlushPendingFocusRequest();
+  const std::optional<toolbar_ui_api::mojom::FocusRequestTarget>
+      pending_target = pending_focus_request_;
+  const bool had_pending_focus_request = pending_target.has_value();
+  // Defer flushing while inside `RequestFocusForTarget()` so `SetPaneFocus()`
+  // can update `pane_has_focus_` / `keyboard_navigable` before
+  // `FlushPendingToolbarState()` runs ahead of `OnFocusRequested()`.
+  if (!in_focus_request_) {
+    MaybeFlushPendingFocusRequest();
+  }
   // Only notify `location_bar_` when `web_view_` gains focus outside of an
   // explicit `OnFocusRequested()` flow or pre-menu widget activation (e.g. when
   // `FocusManager` restores focus to `web_view_` on browser widget activation).
   if (!had_pending_focus_request && !in_focus_request_ &&
       !activating_for_menu_ && location_bar_) {
     location_bar_->OnToolbarFocused();
+  }
+  // Restore effective focus-within now that `web_view_` holds Views focus,
+  // unless activating for a menu or explicitly directing focus to a
+  // non-location-bar toolbar target.
+  if (location_bar_ && !activating_for_menu_ &&
+      (!pending_target ||
+       ShouldRestoreLocationBarFocusForTarget(*pending_target))) {
+    location_bar_->RestoreFocusWithinIfDomFocused();
   }
 }
 
@@ -2200,7 +2310,6 @@ WebUIToolbarWebView::GetBackForwardState() const {
 gfx::Size WebUIToolbarWebView::ComputeLayout(
     views::SizeBound available_width,
     ButtonOverflowInfo* button_overflow_info,
-    bool force_navigation_buttons,
     bool force_location_bar) const {
   // When the WebUI toolbar is fully enabled, overflow is handled entirely in
   // Javascript, so when computing a layout for a bounded width, exclude all
@@ -2212,19 +2321,30 @@ gfx::Size WebUIToolbarWebView::ComputeLayout(
   // than the overflow button, so the preferred size has room for all elements.
   const bool exclude_overflowable_elements =
       is_webui_toolbar_fully_enabled_ && available_width.is_bounded();
+  const bool allow_overflow = !ToolbarControllerUtil::PreventOverflow();
 
   // Add everything that cannot overflow.
 
+  const int button_size =
+      GetLayoutConstant(LayoutConstant::kToolbarButtonHeight);
   int button_count = 0;
+  int avatar_extra_width = 0;
   // Back button
   button_count += features::IsWebUIBackForwardButtonEnabled();
   button_count += features::IsWebUIReloadButtonEnabled();
   if (!exclude_overflowable_elements) {
+    if (!allow_overflow) {
+      button_count += features::IsWebUIBackForwardButtonEnabled() &&
+                      forward_control_.IsPinned();
+      button_count +=
+          features::IsWebUIHomeButtonEnabled() && home_control_.IsPinned();
+    }
     button_count += features::IsWebUISplitTabsButtonEnabled() &&
                     split_tabs_control_.IsVisible();
-    button_count +=
-        features::IsWebUIAvatarButtonEnabled() &&
-        AvatarToolbarButtonInterface::CanShowForProfile(browser_->GetProfile());
+    if (const int avatar_width = avatar_control_.GetWidth(); avatar_width > 0) {
+      ++button_count;
+      avatar_extra_width = std::max(0, avatar_width - button_size);
+    }
     button_count += features::IsWebUIBatterySaverButtonEnabled() &&
                     battery_saver_control_.IsVisible();
     button_count += features::IsWebUIPerformanceInterventionButtonEnabled() &&
@@ -2241,7 +2361,6 @@ gfx::Size WebUIToolbarWebView::ComputeLayout(
   }
   button_count += features::IsWebUIAppMenuButtonEnabled();
 
-  const int size = GetLayoutConstant(LayoutConstant::kToolbarButtonHeight);
   const int gap = GetLayoutConstant(LayoutConstant::kToolbarIconDefaultMargin);
   const gfx::Insets default_insets =
       ::GetLayoutInsets(LayoutInset::TOOLBAR_INTERIOR_MARGIN);
@@ -2251,18 +2370,19 @@ gfx::Size WebUIToolbarWebView::ComputeLayout(
   // leaves room for things drawn just outside a control, like outset focus
   // rings, which the viewport would clip if the WebUI toolbar were only as tall
   // as the controls.
-  const int height = size + default_insets.height();
-  int width = button_count * size;
+  const int height = button_size + default_insets.height();
+  int width = button_count * button_size;
   if (button_count > 0) {
     width += (button_count - 1) * gap;
   }
+  width += avatar_extra_width;
   if (features::IsWebUIGlicButtonEnabled() && glic_control_.IsVisible()) {
     // The split Glic half spans Views' collapsed GlicButton width, including
     // its 2px unpainted kSpaceBetweenButtons padding (toolbar_glic_button.cc),
     // and the actor task icon follows it with no gap. Kept in sync with
     // glic_button.css.
     if (glic_control_.GetIsSplit()) {
-      width += glic::kCollapsedWidth - (size + gap);
+      width += glic::kCollapsedWidth - (button_size + gap);
     }
     // The actor task icon is never narrower than the button height plus the
     // nudge label margin, matching ToolbarGlicActorTaskIcon::GetMinimumSize().
@@ -2310,19 +2430,14 @@ gfx::Size WebUIToolbarWebView::ComputeLayout(
       // If getting preferred size, or forcing the location bar to use at least
       // its preferred size, use its preferred size.
       location_bar_width = location_bar_->PreferredSize().width();
-    } else if (!location_bar_takes_priority_) {
-      // If location bar has low priority, use minimum width. We'll add in any
-      // extra width after dealing with overflowable buttons.
-      location_bar_width = location_bar_->MinimumSize().width();
     } else {
-      // If location bar has high priority, use preferred width if there's
-      // enough space available for that.
+      // Use preferred width if there's enough space available for that.
       int preferred_width = location_bar_->PreferredSize().width();
       if (preferred_width + width < available_width.value()) {
         location_bar_width = preferred_width;
       } else {
         // Otherwise, use max of min location bar width and available width,
-        // excluding width already take up by elements that can't be hidden.
+        // excluding width already taken up by elements that can't be hidden.
         location_bar_width = std::max(location_bar_->MinimumSize().width(),
                                       available_width.value() - width);
       }
@@ -2334,41 +2449,39 @@ gfx::Size WebUIToolbarWebView::ComputeLayout(
   }
 
   if (!exclude_overflowable_elements) {
-    // Figure out if the forward button should be overflowed, and update width
-    // if it's visible.
-    bool allow_overflow = !ToolbarControllerUtil::PreventOverflow();
-    if (features::IsWebUIBackForwardButtonEnabled() &&
-        forward_control_.IsPinned()) {
-      int next_button_width = NextButtonWidth(size, gap, button_count);
-      bool is_forward_button_overflowed =
-          !force_navigation_buttons && allow_overflow &&
-          available_width.is_bounded() &&
-          next_button_width + width > available_width.value();
-      if (!is_forward_button_overflowed) {
-        ++button_count;
-        width += next_button_width;
+    // Figure out if the forward and home buttons should be overflowed, and
+    // update width if they're visible. When `!allow_overflow`, they were
+    // already counted above before sizing the location bar.
+    if (allow_overflow) {
+      if (features::IsWebUIBackForwardButtonEnabled() &&
+          forward_control_.IsPinned()) {
+        int next_button_width = NextButtonWidth(button_size, gap, button_count);
+        bool is_forward_button_overflowed =
+            available_width.is_bounded() &&
+            next_button_width + width > available_width.value();
+        if (!is_forward_button_overflowed) {
+          ++button_count;
+          width += next_button_width;
+        }
+        if (button_overflow_info) {
+          button_overflow_info->is_forward_button_overflowed =
+              is_forward_button_overflowed;
+        }
       }
-      if (button_overflow_info) {
-        button_overflow_info->is_forward_button_overflowed =
-            is_forward_button_overflowed;
-      }
-    }
 
-    // Figure out if the home button should be overflowed, and update width if
-    // it's visible.
-    if (features::IsWebUIHomeButtonEnabled() && home_control_.IsPinned()) {
-      int next_button_width = NextButtonWidth(size, gap, button_count);
-      bool is_home_button_overflowed =
-          !force_navigation_buttons && allow_overflow &&
-          available_width.is_bounded() &&
-          next_button_width + width > available_width.value();
-      if (!is_home_button_overflowed) {
-        ++button_count;
-        width += next_button_width;
-      }
-      if (button_overflow_info) {
-        button_overflow_info->is_home_button_overflowed =
-            is_home_button_overflowed;
+      if (features::IsWebUIHomeButtonEnabled() && home_control_.IsPinned()) {
+        int next_button_width = NextButtonWidth(button_size, gap, button_count);
+        bool is_home_button_overflowed =
+            available_width.is_bounded() &&
+            next_button_width + width > available_width.value();
+        if (!is_home_button_overflowed) {
+          ++button_count;
+          width += next_button_width;
+        }
+        if (button_overflow_info) {
+          button_overflow_info->is_home_button_overflowed =
+              is_home_button_overflowed;
+        }
       }
     }
 
@@ -2438,12 +2551,11 @@ void WebUIToolbarWebView::UpdateButtonOverflowState() {
   home_control_.SetIsOverflowed(button_overflow_info.is_home_button_overflowed);
 }
 
-gfx::Size WebUIToolbarWebView::FlexLayoutRule(bool force_navigation_buttons,
-                                              bool force_location_bar,
+gfx::Size WebUIToolbarWebView::FlexLayoutRule(bool force_location_bar,
                                               const views::View*,
                                               const views::SizeBounds& bounds) {
   return ComputeLayout(bounds.width(), /*button_overflow_info=*/nullptr,
-                       force_navigation_buttons, force_location_bar);
+                       force_location_bar);
 }
 
 bool WebUIToolbarWebView::RuleEnabledPredicate(
@@ -2468,30 +2580,13 @@ bool WebUIToolbarWebView::RuleEnabledPredicate(
   ButtonOverflowInfo button_overflow_info;
   ComputeLayout(views::SizeBound(test_width), &button_overflow_info);
 
-  if (location_bar_takes_priority_) {
-    // If the location bar takes priority, we want to return true to use its
-    // higher priority for the entire WebUI toolbar if the location bar can't
-    // get its preferred size at the higher priority. Otherwise, we return false
-    // use the navigation buttons' lower priority for the WebUI toolbar and set
-    // the min size to include the location bar occupying its preferred size.
-    return button_overflow_info.location_bar_width <
-           location_bar_->PreferredSize().width();
-  } else {
-    // If the forward/home buttons take priority, we want to return true to use
-    // their higher priority for the entire WebUI toolbar, if either of those
-    // buttons is overflowed at the higher priority. With the higher priority,
-    // we'll try and display whatever navigation buttons we can manage, but
-    // won't force their display. Otherwise, we use the location bar's lower
-    // priority for the WebUI toolbar and use the FlexLayoutRule that forces
-    // both navigation buttons to always be displayed, if they're pinned, since
-    // we know we have space for them, and don't want to effectively give the
-    // location bar their higher priority.
-    //
-    // Note that if they're hidden due to not being pinned, they're not marked
-    // as overflowed by ComputeLayout().
-    return button_overflow_info.is_forward_button_overflowed ||
-           button_overflow_info.is_home_button_overflowed;
-  }
+  // Return true to use the location bar's higher priority for the entire WebUI
+  // toolbar if the location bar can't get its preferred size at the higher
+  // priority. Otherwise, return false to use the navigation buttons' lower
+  // priority for the WebUI toolbar and set the min size to include the
+  // location bar occupying its preferred size.
+  return button_overflow_info.location_bar_width <
+         location_bar_->PreferredSize().width();
 }
 
 gfx::Rect WebUIToolbarWebView::ConvertBoundsFromCssPixelsToScreenCoords(

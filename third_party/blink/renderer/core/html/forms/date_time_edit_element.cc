@@ -577,9 +577,11 @@ const ComputedStyle* DateTimeEditElement::CustomStyleForLayoutObject(
   return builder.TakeStyle();
 }
 
-void DateTimeEditElement::DidBlurFromField(mojom::blink::FocusType focus_type) {
+void DateTimeEditElement::DidBlurFromField(
+    mojom::blink::FocusType focus_type,
+    BlurEventBehavior blur_event_behavior) {
   if (edit_control_owner_)
-    edit_control_owner_->DidBlurFromControl(focus_type);
+    edit_control_owner_->DidBlurFromControl(focus_type, blur_event_behavior);
 }
 
 void DateTimeEditElement::DidFocusOnField(mojom::blink::FocusType focus_type) {
@@ -718,10 +720,9 @@ bool DateTimeEditElement::IsReadOnly() const {
 
 void DateTimeEditElement::GetLayout(const LayoutParameters& layout_parameters,
                                     const DateComponents& date_value) {
-  // Don't rebuild the layout if the parameters are unchanged.  This is not
+  // Don't rebuild the layout if the parameters are unchanged. This is not
   // just an optimization since it prevents us from trying to do things to
-  // nodes at times when that is inappropriate, such as within
-  // SetIsInCanvasSubtree().
+  // nodes at times when that is inappropriate.
   if (layout_parameters == current_layout_parameters_) {
     CHECK(HasChildren());
     return;

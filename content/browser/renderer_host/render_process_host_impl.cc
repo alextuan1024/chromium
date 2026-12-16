@@ -13,6 +13,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -21,15 +22,19 @@
 #include "base/atomicops.h"
 #include "base/base_switches.h"
 #include "base/byte_size.h"
+#include "base/check.h"
 #include "base/clang_profiling_buildflags.h"
 #include "base/command_line.h"
 #include "base/containers/flat_map.h"
+#include "base/containers/id_map.h"
 #include "base/containers/map_util.h"
 #include "base/debug/alias.h"
 #include "base/debug/crash_logging.h"
 #include "base/debug/dump_without_crashing.h"
+#include "base/feature.h"
 #include "base/feature_list.h"
 #include "base/files/file.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
@@ -41,6 +46,7 @@
 #include "base/memory/read_only_shared_memory_region.h"
 #include "base/memory/structured_shared_memory.h"
 #include "base/memory/unsafe_shared_memory_region.h"
+#include "base/memory/weak_ptr.h"
 #include "base/memory_coordinator/memory_pressure_source.h"
 #include "base/message_loop/message_pump_type.h"
 #include "base/metrics/histogram_base.h"
@@ -87,6 +93,7 @@
 #include "components/services/storage/public/cpp/quota_error_or.h"
 #include "components/services/storage/public/mojom/cache_storage_control.mojom.h"
 #include "components/tracing/common/tracing_switches.h"
+#include "components/viz/common/features.h"
 #include "components/viz/common/switches.h"
 #include "components/viz/host/gpu_client.h"
 #include "components/viz/host/host_frame_sink_manager.h"
@@ -102,6 +109,7 @@
 #include "content/browser/code_cache/generated_code_cache_context.h"
 #include "content/browser/compositor/surface_utils.h"
 #include "content/browser/cpu_performance/cpu_performance.h"
+#include "content/browser/devtools/render_frame_devtools_agent_host.h"
 #include "content/browser/field_trial_recorder.h"
 #include "content/browser/field_trial_synchronizer.h"
 #include "content/browser/file_system/file_system_manager_impl.h"
@@ -137,6 +145,8 @@
 #include "content/browser/service_worker/service_worker_context_wrapper.h"
 #include "content/browser/site_info.h"
 #include "content/browser/site_instance_impl.h"
+#include "content/browser/site_shard.h"
+#include "content/browser/storage_partition_impl.h"
 #include "content/browser/theme_helper.h"
 #include "content/browser/tracing/background_tracing_manager_impl.h"
 #include "content/browser/websockets/websocket_connector_impl.h"
@@ -149,7 +159,7 @@
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/child_process_host.h"
-#include "content/public/browser/devtools_agent_host.h"
+#include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/gpu_client.h"
 #include "content/public/browser/isolated_context_util.h"
@@ -240,11 +250,10 @@
 #include <sys/resource.h>
 
 #include "components/services/font/public/mojom/font_service.mojom.h"  // nogncheck
-#include "content/browser/font_service.h"  // nogncheck
-#include "third_party/blink/public/mojom/memory_usage_monitor_linux.mojom.h"  // nogncheck
-
 #include "content/browser/child_thread_type_switcher_linux.h"
+#include "content/browser/font_service.h"
 #include "content/common/thread_type_switcher.mojom.h"
+#include "third_party/blink/public/mojom/memory_usage_monitor_linux.mojom.h"  // nogncheck
 #endif
 
 #if BUILDFLAG(ENABLE_OOP_VIDEO_DECODER)
@@ -298,7 +307,7 @@
 #endif  // BUILDFLAG(IS_P2P_ENABLED)
 
 #if BUILDFLAG(ENABLE_VRP_FLAGS)
-#include "components/vrp_flags/vrp_flags.h"  // nogncheck
+#include "components/vrp_flags/vrp_flags.h"
 #endif
 
 // VLOG additional statements in Fuchsia release builds.
@@ -308,8 +317,13 @@
 #define MAYBEVLOG DVLOG
 #endif
 
-
 namespace content {
+
+// Killswitch for posting `FastShutdown()` from `Cleanup()` when only non-live
+// `RenderFrameHost`s remain.
+// TODO(crbug.com/595728446): Remove once this has baked sufficiently.
+BASE_FEATURE(kPostFastShutdownForNonLiveRenderFrameHosts,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 namespace {
 
@@ -338,13 +352,6 @@ const void* const kSubframeProcessReuseOverLimitUmaLoggedKey =
 // about how this was picked, see https://crbug.com/40259123 and
 // https://crbug.com/4348963. Can be overridden in tests.
 uint64_t g_subframe_process_reuse_memory_threshold = 512 * 1024 * 1024u;
-
-#if BUILDFLAG(IS_WIN)
-// This is from extensions/common/switches.cc
-// Marks a renderer as extension process.
-// TODO(joel@microsoft.com): Replace this with a layer-respecting alternative.
-const char kExtensionProcess[] = "extension-process";
-#endif
 
 // the global list of all renderer processes
 base::IDMap<RenderProcessHost*, ChildProcessId>& GetAllHosts() {
@@ -391,8 +398,7 @@ std::ostream& operator<<(std::ostream& o,
 // site in process-per-site mode.  Each map is specific to a BrowserContext.
 class SiteProcessMap : public base::SupportsUserData::Data {
  public:
-  typedef std::map<SiteInfo, raw_ptr<RenderProcessHost, CtnExperimental>>
-      SiteToProcessMap;
+  typedef std::map<SiteInfo, raw_ptr<RenderProcessHost>> SiteToProcessMap;
   SiteProcessMap() = default;
 
   void RegisterProcess(const SiteInfo& site_info, RenderProcessHost* process) {
@@ -479,10 +485,16 @@ class RenderProcessHostIsReadyObserver : public RenderProcessHostObserver {
 
   void CallTask() {
     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
-    if (render_process_host_->IsReady())
-      std::move(task_).Run();
-
+    // Destroy `this` before running `task_` so that if `task_` synchronously
+    // triggers `RenderProcessHostDestroyed()`, this observer is already
+    // unregistered and won't be deleted a second time.
+    const bool is_ready = render_process_host_->IsReady();
+    base::OnceClosure task = std::move(task_);
     delete this;
+
+    if (is_ready) {
+      std::move(task).Run();
+    }
   }
 
   raw_ptr<RenderProcessHost> render_process_host_;
@@ -590,13 +602,13 @@ bool IsBelowReuseResourceThresholds(RenderProcessHost* host,
       [&main_frame_count, &total_frame_count,
        &devtools_attached](RenderFrameHost* render_frame_host) {
         ++total_frame_count;
-        if (static_cast<RenderFrameHostImpl*>(render_frame_host)
-                ->IsOutermostMainFrame()) {
+        auto* rfh_impl = static_cast<RenderFrameHostImpl*>(render_frame_host);
+        if (rfh_impl->IsOutermostMainFrame()) {
           ++main_frame_count;
         }
 
-        if (DevToolsAgentHost::GetForId(
-                render_frame_host->GetDevToolsFrameToken().ToString())) {
+        if (auto* agent_host = RenderFrameDevToolsAgentHost::GetFor(rfh_impl);
+            agent_host && agent_host->IsAttached()) {
           devtools_attached = true;
         }
       });
@@ -802,33 +814,36 @@ class SiteProcessCountTracker : public base::SupportsUserData::Data,
     // is a map.
   }
 
-  // Checks if there is a reusable process for a certain site in the tracker.
-  // The returned process will be locked to site_info and suitable for the given
-  // isolation_context and process reuse policy.
-  bool ContainsSuitableWarmLockedProcess(
-      const IsolationContext& isolation_context,
-      const SiteInfo& site_info,
-      ProcessReusePolicy process_reuse_policy) {
+  // Returns true if this tracker maps `site_info` to at least one process
+  // locked to `site_info` and eligible for reuse.
+  bool HasReusableLockedProcess(const IsolationContext& isolation_context,
+                                const SiteInfo& site_info,
+                                ProcessReusePolicy process_reuse_policy) const {
     auto result = map_.find(site_info);
     if (result == map_.end()) {
       return false;
     }
 
-    for (auto iter : result->second) {
-      auto* host = RenderProcessHostImpl::FromID(iter.first);
-      if (!host) {
-        continue;
-      }
-
-      if (host->GetProcessLock().IsLockedToSite() &&
-          host->GetProcessLock() == ProcessLock::FromSiteInfo(site_info) &&
-          IsEligibleForProcessReuse(host, isolation_context, site_info,
-                                    process_reuse_policy,
-                                    ProcessReuseContext::kWarmProcessQuery)) {
+    for (const auto& [process_id, count] : result->second) {
+      RenderProcessHost* host = RenderProcessHost::FromID(process_id);
+      if (IsLockedProcessEligibleForReuse(host, isolation_context, site_info,
+                                          process_reuse_policy)) {
         return true;
       }
     }
     return false;
+  }
+
+  static bool IsLockedProcessEligibleForReuse(
+      RenderProcessHost* host,
+      const IsolationContext& isolation_context,
+      const SiteInfo& site_info,
+      ProcessReusePolicy process_reuse_policy) {
+    return host && host->GetProcessLock().IsLockedToSite() &&
+           host->GetProcessLock() == ProcessLock::FromSiteInfo(site_info) &&
+           IsEligibleForProcessReuse(host, isolation_context, site_info,
+                                     process_reuse_policy,
+                                     ProcessReuseContext::kWarmProcessQuery);
   }
 
   // Check whether |host| is associated with at least one URL for which
@@ -898,7 +913,7 @@ class SiteProcessCountTracker : public base::SupportsUserData::Data,
   // Returns true if |site_info| is present in |map_| and has
   // |render_process_host_id| in its map of processes that it is hosted by.
   bool Contains(const SiteInfo& site_info,
-                ChildProcessId render_process_host_id) {
+                ChildProcessId render_process_host_id) const {
     auto site_info_found = map_.find(site_info);
     if (site_info_found == map_.end())
       return false;
@@ -1022,6 +1037,45 @@ class SiteProcessCountTracker : public base::SupportsUserData::Data,
   using CountPerProcessPerSiteMap = std::map<SiteInfo, ChildProcessIdCountMap>;
   CountPerProcessPerSiteMap map_;
 };
+
+// `kPendingSiteProcessCountTrackerKey` tracks uncommitted `NavigationRequest`s
+// before `DidCommitNavigation` (cleared in `~NavigationRequest() ->
+// ResetExpectedProcess()`). When
+// `kPreferWarmRendererProcessAvoidPrewarmContention` is enabled for
+// `kReusePrerenderingProcessForMainFrame`, skip pending navigations because
+// they have not finished loading; `IsEligibleForProcessReuse()` additionally
+// checks `HasLoadingFrames()` for committed processes that have not yet reached
+// `DidStopLoading()`.
+bool ShouldIncludePendingProcessTracker(
+    ProcessReusePolicy process_reuse_policy) {
+  return process_reuse_policy !=
+             ProcessReusePolicy::kReusePrerenderingProcessForMainFrame ||
+         !base::FeatureList::IsEnabled(
+             features::kPreferWarmRendererProcessAvoidPrewarmContention);
+}
+
+// Returns the trackers holding existing ("warm") processes that can be queried
+// for site-based process reuse under `process_reuse_policy`.
+std::vector<SiteProcessCountTracker*> GetWarmProcessTrackers(
+    BrowserContext* browser_context,
+    ProcessReusePolicy process_reuse_policy) {
+  std::vector<SiteProcessCountTracker*> trackers;
+  trackers.reserve(3);
+  auto add_tracker = [&](const void* key) {
+    if (auto* tracker = static_cast<SiteProcessCountTracker*>(
+            browser_context->GetUserData(key))) {
+      trackers.push_back(tracker);
+    }
+  };
+  add_tracker(kCommittedSiteProcessCountTrackerKey);
+  if (ShouldIncludePendingProcessTracker(process_reuse_policy)) {
+    add_tracker(kPendingSiteProcessCountTrackerKey);
+  }
+  if (RenderProcessHostImpl::ShouldDelayProcessShutdown()) {
+    add_tracker(kDelayedShutdownSiteProcessCountTrackerKey);
+  }
+  return trackers;
+}
 
 bool ShouldTrackProcessForSite(const SiteInfo& site_info) {
   return !site_info.site_url().is_empty();
@@ -1620,6 +1674,19 @@ void RenderProcessHost::SetMaxRendererProcessCount(size_t count) {
 }
 
 // static
+size_t RenderProcessHostImpl::GetMaxRendererProcessCountPerShard(
+    BrowserContext* browser_context) {
+  if (g_max_renderer_count_override) {
+    // As in GetMaxRendererProcessCount(), an explicit override takes
+    // precedence over the embedder's limit.
+    return 0u;
+  }
+  return GetContentClient()
+      ->browser()
+      ->GetMaxRendererProcessCountPerShardOverride(browser_context);
+}
+
+// static
 int RenderProcessHost::GetCurrentRenderProcessCountForTesting(
     RenderProcessCountMode mode) {
   int count = 0;
@@ -1660,15 +1727,6 @@ RenderProcessHost* RenderProcessHostImpl::CreateRenderProcessHost(
 
   if (site_instance && site_instance->GetSecurityPrincipal().IsGuest()) {
     flags |= RenderProcessFlags::kForGuestsOnly;
-
-    // If we've made a StoragePartition for guests (e.g., for the <webview>
-    // tag), make the StoragePartition aware of that.  This will be consulted
-    // when we start a service worker inside this StoragePartition, so that we
-    // can create the appropriate SiteInstance (e.g., we will try to start a
-    // worker from "https://example.com/sw.js" but need to use the guest's
-    // StoragePartitionConfig to get a process in the guest's
-    // StoragePartition.)
-    storage_partition_impl->set_is_guest();
   }
 
   if (site_instance) {
@@ -1677,9 +1735,6 @@ RenderProcessHost* RenderProcessHostImpl::CreateRenderProcessHost(
     }
     if (site_instance->IsPdf()) {
       flags |= RenderProcessFlags::kPdf;
-    }
-    if (site_instance->IsPrivileged()) {
-      flags |= RenderProcessFlags::kPrivileged;
     }
     if (site_instance->AreV8OptimizationsDisabled()) {
       flags |= RenderProcessFlags::kV8OptimizationsDisabled;
@@ -1692,8 +1747,9 @@ RenderProcessHost* RenderProcessHostImpl::CreateRenderProcessHost(
     flags |= RenderProcessFlags::kDisallowV8FeatureFlagOverrides;
   }
 
-  if (site_instance && GetContentClient()->browser()->IsTopChromeWebUIURL(
-                           site_instance->GetSiteInfo().site_url())) {
+  if (site_instance &&
+      GetContentClient()->browser()->ShouldUseTopChromeWebUIProcess(
+          site_instance->GetSiteInfo().site_url())) {
     flags |= RenderProcessFlags::kForTopChromeWebUI;
   }
 
@@ -1753,9 +1809,7 @@ RenderProcessHostImpl::RenderProcessHostImpl(
       storage_partition_impl_(storage_partition_impl),
       flags_(flags),
 #if BUILDFLAG(IS_ANDROID)
-      spare_renderer_priority_status_(
-          is_spare_renderer ? SpareRendererPriorityStatus::kSpare
-                            : SpareRendererPriorityStatus::kNormal),
+      has_spare_renderer_priority_(is_spare_renderer),
       next_launch_for_initial_outermost_main_frame_(
           is_for_outermost_main_frame),
 #endif
@@ -1933,22 +1987,10 @@ bool RenderProcessHostImpl::Init() {
       std::move(*renderer_process_security_state);
 
 #if !BUILDFLAG(IS_ANDROID)
-  bool is_initial_web_ui = false;
-  // If `use_separate_process` is true, the initial WebUI has its own process
-  // lock URL (e.g. chrome://webui-toolbar.top-chrome/), which can be uniquely
-  // identified using `IsInitialWebUIURL`.
-  // If `use_separate_process` is false, it shares the generic process lock
-  // `chrome://top-chrome/` with other Top Chrome WebUIs. In this case, we
-  // cannot distinguish it by lock URL and must fallback to checking if it is a
-  // Top Chrome WebUI process in general.
-  if (features::kInitialWebUIUseSeparateProcess.Get()) {
-    is_initial_web_ui = GetContentClient()->browser()->IsInitialWebUIURL(
-        GetProcessLock().GetProcessLockURL());
-  } else {
-    is_initial_web_ui = IsForTopChromeWebUI();
-  }
-
-  if (is_initial_web_ui) {
+  // The initial WebUI shares the process lock (e.g. `chrome://top-chrome/`)
+  // with other Top Chrome WebUIs, so its process cannot be distinguished by
+  // lock URL. Check if this is a Top Chrome WebUI process in general instead.
+  if (IsForTopChromeWebUI()) {
     bool existing_found = false;
     auto* browser_context = GetBrowserContext();
     for (auto it = RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
@@ -1974,15 +2016,6 @@ bool RenderProcessHostImpl::Init() {
       *base::CommandLine::ForCurrentProcess();
   renderer_prefix =
       browser_command_line.GetSwitchValueNative(switches::kRendererCmdPrefix);
-
-#if BUILDFLAG(IS_ANDROID)
-  // If the spare renderer gets killed when graduating the priority to normal,
-  // we will set the priority to normal during re-initialization.
-  if (spare_renderer_priority_status_ ==
-      SpareRendererPriorityStatus::kGraduating) {
-    spare_renderer_priority_status_ = SpareRendererPriorityStatus::kNormal;
-  }
-#endif
 
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
   int flags = renderer_prefix.empty() ? (ChildProcessHost::CHILD_ALLOW_SELF |
@@ -2013,6 +2046,12 @@ bool RenderProcessHostImpl::Init() {
     InitializeChannelProxy();
   }
 
+  // Create and send the shared memory regions here rather than when the host
+  // is constructed: hosts that are never launched (e.g. for tabs restored in
+  // the background) would otherwise each hold several file descriptors, which
+  // can exhaust RLIMIT_NOFILE when restoring large sessions.
+  InitializeSharedMemoryRegionsOnceChannelIsUp();
+
   base::TimeTicks gpu_channel_request_start_time;
   if (ShouldSendGpuChannelEarly()) {
     gpu_channel_request_start_time = base::TimeTicks::Now();
@@ -2028,14 +2067,14 @@ bool RenderProcessHostImpl::Init() {
   // Set cache information after establishing a channel since the handles are
   // stored on the channels. Note that we also check if the factory is
   // initialized because in tests the factory may never have been initialized.
-  if (!GetBrowserContext()->IsOffTheRecord() &&
-      features::IsShaderDiskCacheEnabled(
-          base::CommandLine::ForCurrentProcess())) {
+  if (std::optional<base::FilePath> cache_path =
+          storage_partition_impl_->GetGpuShaderDiskCachePath();
+      cache_path && features::IsShaderDiskCacheEnabled(
+                        base::CommandLine::ForCurrentProcess())) {
     if (auto* cache_factory = GetGpuDiskCacheFactorySingleton()) {
       for (const gpu::GpuDiskCacheType type : gpu::kGpuDiskCacheTypes) {
         auto handle = cache_factory->GetCacheHandle(
-            type, storage_partition_impl_->GetPath().Append(
-                      gpu::GetGpuDiskCacheSubdir(type)));
+            type, cache_path->Append(gpu::GetGpuDiskCacheSubdir(type)));
         gpu_client_->SetDiskCacheHandle(handle);
       }
     }
@@ -2325,7 +2364,6 @@ void RenderProcessHostImpl::InitializeChannelProxy() {
     pause_channel_on_init_time_ = base::TimeTicks::Now();
     channel_->Pause();
   }
-  InitializeSharedMemoryRegionsOnceChannelIsUp();
 
   // Must register after binding `child_process_`.
   if (!run_renderer_in_process()) {
@@ -2339,25 +2377,35 @@ void RenderProcessHostImpl::InitializeChannelProxy() {
 }
 
 void RenderProcessHostImpl::InitializeSharedMemoryRegionsOnceChannelIsUp() {
-  // It's possible for InitializeChannelProxy() to be called multiple times for
-  // the same host (e.g. from AgentSchedulingGroupHost::RenderProcessExited()).
-  // In that case, we only need to resend the read-only memory region.
+  // Init() can be called multiple times for the same host (e.g. to relaunch
+  // the renderer after a crash). In that case, only the read-only memory region
+  // needs to be resent.
   if (!last_foreground_time_region_.has_value()) {
     last_foreground_time_region_ =
         base::AtomicSharedMemory<base::TimeTicks>::Create(
             applied_priority_.is_background() ? base::TimeTicks()
                                               : base::TimeTicks::Now());
-    // TODO(https://crbug.com/526542975): CHECK-exclusion: Convert to CHECK once
-    // we are sure this isn't hit.
-    DCHECK(last_foreground_time_region_.has_value());
+    if (!last_foreground_time_region_.has_value()) {
+      // Creation can fail when the browser runs out of file descriptors (e.g.
+      // while restoring a very large session). The region is only used to
+      // label renderer metrics as best-effort, and the renderer treats a
+      // missing region as "never backgrounded", so continue without it. The
+      // next Init() tries again.
+      return;
+    }
   }
 
   // The RenderProcessHostImpl can be reused to host a new renderer process
   // (such as when recovering from a renderer crash). Need to transfer
   // duplicates of all handles in case this happens, so that the original
   // handles can be shared again with the new process.
-  renderer_interface_->TransferSharedLastForegroundTime(
-      last_foreground_time_region_->DuplicateReadOnlyRegion());
+  base::ReadOnlySharedMemoryRegion read_only_region =
+      last_foreground_time_region_->DuplicateReadOnlyRegion();
+  // Duplicating the handle can fail for the same reason as above.
+  if (read_only_region.IsValid()) {
+    renderer_interface_->TransferSharedLastForegroundTime(
+        std::move(read_only_region));
+  }
 }
 
 void RenderProcessHostImpl::ResetChannelProxy() {
@@ -2900,28 +2948,12 @@ void RenderProcessHostImpl::BindAecDumpManager(
   aec_dump_manager_.AddReceiver(std::move(receiver));
 }
 
-void RenderProcessHostImpl::CreateOneShotSyncService(
-    const blink::StorageKey& storage_key,
-    mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
-        receiver) {
-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
-  storage_partition_impl_->GetBackgroundSyncContext()->CreateOneShotSyncService(
-      storage_key, this, std::move(receiver));
-}
-
-void RenderProcessHostImpl::CreatePeriodicSyncService(
-    const blink::StorageKey& storage_key,
-    mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
-        receiver) {
-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
-  storage_partition_impl_->GetBackgroundSyncContext()
-      ->CreatePeriodicSyncService(storage_key, this, std::move(receiver));
-}
-
 void RenderProcessHostImpl::BindPushMessaging(
+    const blink::StorageKey& storage_key,
     mojo::PendingReceiver<blink::mojom::PushMessaging> receiver) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
-  push_messaging_manager_->AddPushMessagingReceiver(std::move(receiver));
+  push_messaging_manager_->AddPushMessagingReceiver(std::move(receiver),
+                                                    storage_key);
 }
 
 #if BUILDFLAG(IS_P2P_ENABLED)
@@ -2943,6 +2975,9 @@ void RenderProcessHostImpl::CreateMediaLogRecordHost(
 #if BUILDFLAG(ENABLE_PLUGINS)
 void RenderProcessHostImpl::BindPluginRegistry(
     mojo::PendingReceiver<blink::mojom::PluginRegistry> receiver) {
+  if (!plugin_registry_) {
+    plugin_registry_ = std::make_unique<PluginRegistryImpl>(GetID());
+  }
   plugin_registry_->Bind(std::move(receiver));
 }
 #endif
@@ -3185,6 +3220,9 @@ void RenderProcessHostImpl::RegisterRenderFrameHost(
   rfh->SetPrerenderStateChangedCallback(base::BindRepeating(
       &RenderProcessHostImpl::OnRenderFrameHostPrerenderStateChanged,
       instance_weak_factory_.GetWeakPtr()));
+  rfh->SetPrewarmedSpeculativeStateChangedCallback(base::BindRepeating(
+      &RenderProcessHostImpl::OnRenderFrameHostPrewarmedSpeculativeStateChanged,
+      instance_weak_factory_.GetWeakPtr()));
 }
 
 void RenderProcessHostImpl::UnregisterRenderFrameHost(
@@ -3195,6 +3233,7 @@ void RenderProcessHostImpl::UnregisterRenderFrameHost(
   DCHECK(render_frame_host_id_set_.contains(render_frame_host_id));
   render_frame_host_id_set_.erase(render_frame_host_id);
   prerendering_frame_host_id_set_.erase(render_frame_host_id);
+  prewarmed_speculative_frame_host_id_set_.erase(render_frame_host_id);
   if (is_outermost_main_frame) {
     CHECK_NE(outermost_main_frame_count_, 0u);
     --outermost_main_frame_count_;
@@ -3217,9 +3256,23 @@ void RenderProcessHostImpl::OnRenderFrameHostPrerenderStateChanged(
     bool is_prerendering) {
   CHECK(render_frame_host_id_set_.contains(render_frame_host_id));
   if (is_prerendering) {
+    CHECK(!prewarmed_speculative_frame_host_id_set_.contains(
+        render_frame_host_id));
     prerendering_frame_host_id_set_.insert(render_frame_host_id);
   } else {
     prerendering_frame_host_id_set_.erase(render_frame_host_id);
+  }
+}
+
+void RenderProcessHostImpl::OnRenderFrameHostPrewarmedSpeculativeStateChanged(
+    const GlobalRenderFrameHostId& render_frame_host_id,
+    bool is_prewarmed_speculative) {
+  CHECK(render_frame_host_id_set_.contains(render_frame_host_id));
+  if (is_prewarmed_speculative) {
+    CHECK(!prerendering_frame_host_id_set_.contains(render_frame_host_id));
+    prewarmed_speculative_frame_host_id_set_.insert(render_frame_host_id);
+  } else {
+    prewarmed_speculative_frame_host_id_set_.erase(render_frame_host_id);
   }
 }
 
@@ -3341,10 +3394,16 @@ bool RenderProcessHostImpl::TakeStoredDataForFrameToken(
     int32_t& new_routing_id,
     base::UnguessableToken& devtools_frame_token,
     blink::DocumentToken& document_token,
+    base::UnguessableToken& devtools_navigation_token,
     std::unique_ptr<base::UnguessableToken>& sandbox_origin_token) {
   return widget_helper_->TakeStoredDataForFrameToken(
       frame_token, new_routing_id, devtools_frame_token, document_token,
-      sandbox_origin_token);
+      devtools_navigation_token, sandbox_origin_token);
+}
+
+bool RenderProcessHostImpl::HasStoredDevToolsFrameToken(
+    const base::UnguessableToken& devtools_frame_token) const {
+  return widget_helper_->HasStoredDevToolsFrameToken(devtools_frame_token);
 }
 
 void RenderProcessHostImpl::AddObserver(RenderProcessHostObserver* observer) {
@@ -3432,16 +3491,10 @@ bool RenderProcessHostImpl::GetIntersectsViewport() {
 
 #if BUILDFLAG(IS_ANDROID)
 void RenderProcessHostImpl::GraduateSpareToNormalRendererPriority() {
-  if (spare_renderer_priority_status_ == SpareRendererPriorityStatus::kSpare) {
-    spare_renderer_priority_status_ = SpareRendererPriorityStatus::kGraduating;
+  if (has_spare_renderer_priority_) {
+    has_spare_renderer_priority_ = false;
     UpdateProcessPriority();
   }
-}
-
-bool RenderProcessHostImpl::
-    ShouldThrottleNavigationForSpareRendererGraduation() {
-  return !is_dead_ && spare_renderer_priority_status_ !=
-                          SpareRendererPriorityStatus::kNormal;
 }
 
 ChildProcessImportance RenderProcessHostImpl::GetEffectiveImportance() {
@@ -3664,22 +3717,16 @@ bool RenderProcessHostImpl::IsSpareProcessKeptAtAllTimes() {
   // The comparison below is using 1077 rather than 1024 because this helps
   // ensure that devices with exactly 1GB of RAM won't get included because of
   // inaccuracies or off-by-one errors.
-  if (base::SysInfo::AmountOfTotalPhysicalMemory() <=
-      base::MiB(base::saturated_cast<uint64_t>(
-          features::kAndroidSpareRendererMemoryThreshold.Get()))) {
+  if (base::SysInfo::AmountOfTotalPhysicalMemory() <= base::MiB(1077)) {
     return false;
   }
 
-  bool android_spare_process_override = base::FeatureList::IsEnabled(
-      features::kAndroidWarmUpSpareRendererWithTimeout);
-  if (!SiteIsolationPolicy::UseDedicatedProcessesForAllSites() &&
-      !android_spare_process_override) {
+  if (!SiteIsolationPolicy::UseDedicatedProcessesForAllSites()) {
     return false;
   }
 
   if (!base::FeatureList::IsEnabled(
-          features::kSpareRendererForSitePerProcess) &&
-      !android_spare_process_override) {
+          features::kSpareRendererForSitePerProcess)) {
     return false;
   }
 
@@ -3740,16 +3787,6 @@ void RenderProcessHostImpl::NotifyRendererOfLockedStateUpdate() {
       base::CommandLine::ForCurrentProcess()->HasSwitch(
           switches::kDisableWebSecurity));
 
-  if (GetContentClient()->browser()->IsWebUIBundledCodeCachingEnabled(
-          process_lock.site_url())) {
-    auto url_to_code_cache_map =
-        GetContentClient()->browser()->GetWebUIResourceUrlToCodeCacheMap();
-    if (!url_to_code_cache_map.empty()) {
-      GetRendererInterface()->SetWebUIResourceUrlToCodeCacheMap(
-          std::move(url_to_code_cache_map));
-    }
-  }
-
   if (process_lock.IsASiteOrOrigin()) {
     CHECK(process_lock.IsLockedToSite());
     GetRendererInterface()->SetIsLockedToSite();
@@ -3771,12 +3808,7 @@ bool RenderProcessHostImpl::IsForGuestsOnly() {
 }
 
 bool RenderProcessHostImpl::IsPrivileged() {
-  // The flag is set at process creation (before the process lock is applied),
-  // so that this returns true even before LockProcessIfNeeded() runs. The lock
-  // is also checked as a fallback for processes that become privileged without
-  // going through CreateRenderProcessHost() (e.g. in tests).
-  return !!(flags_ & RenderProcessFlags::kPrivileged) ||
-         GetProcessLock().is_privileged();
+  return GetProcessLock().is_privileged();
 }
 
 bool RenderProcessHostImpl::IsForTopChromeWebUI() const {
@@ -3851,9 +3883,10 @@ static void AppendCompositorCommandLineFlags(base::CommandLine* command_line) {
   if (!IsPartialRasterEnabled())
     command_line->AppendSwitch(blink::switches::kDisablePartialRaster);
 
-  if (IsGpuMemoryBufferCompositorResourcesEnabled()) {
+  if (features::ShouldEnableGpuMemoryBufferCompositorResources(
+          /*is_for_ui=*/false)) {
     command_line->AppendSwitch(
-        blink::switches::kEnableGpuMemoryBufferCompositorResources);
+        switches::kEnableGpuMemoryBufferCompositorResources);
   }
 
   if (IsMainFrameBeforeActivationEnabled())
@@ -3885,13 +3918,8 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
   }
 
 #if BUILDFLAG(IS_WIN)
-  if (command_line->HasSwitch(kExtensionProcess)) {
-    command_line->AppendArgNative(app_launch_prefetch::GetPrefetchSwitch(
-        app_launch_prefetch::SubprocessType::kExtension));
-  } else {
-    command_line->AppendArgNative(app_launch_prefetch::GetPrefetchSwitch(
-        app_launch_prefetch::SubprocessType::kRenderer));
-  }
+  command_line->AppendArgNative(app_launch_prefetch::GetPrefetchSwitch(
+      GetContentClient()->browser()->GetRendererSubprocessType(*command_line)));
 #endif  // BUILDFLAG(IS_WIN)
 
   // Now send any options from our own command line we want to propagate.
@@ -4019,7 +4047,6 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
       switches::kEnableSkiaBenchmarking,
       switches::kEnableUnsafeWebGPU,
       switches::kEnableViewport,
-      switches::kEnableVtune,
       switches::kEnableWebGLDeveloperExtensions,
       switches::kEnableWebGLDraftExtensions,
       switches::kEnableWebGPUDeveloperFeatures,
@@ -4069,7 +4096,6 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
       switches::kWebSettingsForTesting,
       // Please keep these in alphabetical order.
       blink::switches::kAllowPreCommitInput,
-      blink::switches::kAsyncTouchMoveThrottleTimeMs,
       blink::switches::kDisableBackForwardCacheForWebSockets,
       blink::switches::kBlinkSettings,
       blink::switches::kDarkModeSettings,
@@ -4096,6 +4122,9 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
       blink::switches::kShowContentfulPaintRects,
       blink::switches::kShowLayoutShiftRegions,
       blink::switches::kShowPaintRects,
+#if BUILDFLAG(IS_WIN)
+      blink::switches::kSuppressDebugUrlStackTraces,
+#endif
       blink::switches::kTouchTextSelectionStrategy,
       blink::switches::kJavaScriptFlags,
       // Please keep these in alphabetical order. Compositor switches here
@@ -4691,10 +4720,48 @@ void RenderProcessHostImpl::Cleanup() {
   // be deleted.
   if (has_only_non_live_rfhs) {
     CHECK(!listeners_.IsEmpty(), base::NotFatalUntil::M152);
+    // Keep `Cleanup()`'s refcount and process-exit preconditions in sync with
+    // `MaybeFastShutdownForNonLiveRenderFrameHosts()`.
+    CHECK(AreAllRefCountsZero());
 
     // No need to terminate the renderer if it is already gone.
-    if (!IsInitializedAndNotDead())
+    if (!IsInitializedAndNotDead()) {
       return;
+    }
+
+    // Post `FastShutdown()` so `RenderProcessExited()` observers do not run
+    // re-entrantly from destructors or ref drops.
+    //
+    // Keep `BrowserContext` teardown (`are_ref_counts_disabled_`) synchronous.
+    // `BrowserContextImpl::NotifyWillBeDestroyed()` shuts down per-context
+    // state right after `DisableRefCounts()`, so `ResetIPC()` needs to have run
+    // by then. A posted task would be too late.
+    //
+    // Unlike full cleanup, this does not set `deleting_soon_`, since the
+    // `RenderProcessHost` itself is not deleted here: it stays alive for its
+    // non-live `RenderFrameHost`s and may be respawned via `Init()` after the
+    // process exits (and `deleting_soon_` signals `DeleteSoon(this)` was
+    // posted, which would trip `CHECK(!deleting_soon_)` in `ProcessDied()` and
+    // refcount methods).
+    if (!are_ref_counts_disabled_ &&
+        base::FeatureList::IsEnabled(
+            kPostFastShutdownForNonLiveRenderFrameHosts)) {
+      TRACE_EVENT(
+          "shutdown",
+          "RenderProcessHostImpl::Cleanup : Defer FastShutdown without full "
+          "cleanup.",
+          ChromeTrackEvent::kRenderProcessHost, *this);
+      // `Cleanup()` can run again (e.g., `RemoveRoute()`) before the task runs.
+      if (!pending_fast_shutdown_for_non_live_rfhs_) {
+        pending_fast_shutdown_for_non_live_rfhs_ = true;
+        GetUIThreadTaskRunner({})->PostNonNestableTask(
+            FROM_HERE,
+            base::BindOnce(&RenderProcessHostImpl::
+                               MaybeFastShutdownForNonLiveRenderFrameHosts,
+                           instance_weak_factory_.GetWeakPtr()));
+      }
+      return;
+    }
 
     TRACE_EVENT("shutdown",
                 "RenderProcessHostImpl::Cleanup : Exit without full cleanup.",
@@ -4996,7 +5063,7 @@ RenderProcessHost::FilterURLResult RenderProcessHostImpl::FilterURL(
 
   ChildProcessSecurityPolicyImpl* policy =
       ChildProcessSecurityPolicyImpl::GetInstance();
-  if (!policy->CanRequestURL(rph->GetDeprecatedID(), *url)) {
+  if (!policy->CanRequestURL(rph->GetID(), *url)) {
     // If this renderer is not permitted to request this URL, we invalidate
     // the URL.  This prevents us from storing the blocked URL and becoming
     // confused later.
@@ -5058,15 +5125,6 @@ bool RenderProcessHostImpl::IsSuitableHost(
   // PDF and non-PDF content cannot share processes.
   if (host->IsPdf() != site_info.is_pdf())
     return false;
-
-  // Privileged and non-privileged content cannot share processes. This also
-  // ensures a privileged SiteInstance always gets a freshly created process
-  // (which carries the kPrivileged flag) rather than reusing a spare or
-  // existing process.
-  if (host->IsPrivileged() !=
-      site_info.embedder_isolation_info().is_privileged()) {
-    return false;
-  }
 
   ProcessLock process_lock = host->GetProcessLock();
 
@@ -5140,11 +5198,12 @@ bool RenderProcessHostImpl::IsSuitableHost(
     }
 
     // Hosts and destinations with different embedder-imposed isolation (e.g.
-    // PDF vs non-PDF, or differing unique-instance ids) cannot share a
-    // process. Note that the explicit `IsPdf()` check above is still needed
-    // to disallow spare processes from being used for PDF, because PDF
-    // processes (but not unique-instance processes) require a custom
-    // command-line flag that spare processes don't have.
+    // PDF vs non-PDF, privileged vs non-privileged or differing feature ids, or
+    // differing unique-instance ids) cannot share a process. Note that the
+    // explicit `IsPdf()` check above is still needed to disallow spare
+    // processes from being used for PDF, because PDF processes (but not
+    // unique-instance or privileged processes) require a custom command-line
+    // flag that spare processes don't have.
     if (process_lock.embedder_isolation_info() !=
         site_info.embedder_isolation_info()) {
       return false;
@@ -5257,36 +5316,33 @@ bool RenderProcessHostImpl::HasWarmLockedProcess(
     return false;
   }
 
-  // Identify all process trackers to query for a reusable locked process.
-  // Note: `kPendingSiteProcessCountTrackerKey` only tracks uncommitted
-  // `NavigationRequest`s before `DidCommitNavigation` (cleared in
-  // `~NavigationRequest() -> ResetExpectedProcess()`). When
-  // `kPreferWarmRendererProcessAvoidPrewarmContention` is enabled for
-  // `kReusePrerenderingProcessForMainFrame`, we skip
-  // `kPendingSiteProcessCountTrackerKey` because uncommitted navigations have
-  // not finished loading, and additionally check `HasLoadingFrames()` in
-  // `IsEligibleForProcessReuse()` for processes in
-  // `kCommittedSiteProcessCountTrackerKey` whose main frame has committed
-  // (`DidCommitNavigation`) but has not yet reached `DidStopLoading()`.
-  std::vector<const void*> tracker_keys = {
-      kCommittedSiteProcessCountTrackerKey,
-  };
-  if (process_reuse_policy !=
-          ProcessReusePolicy::kReusePrerenderingProcessForMainFrame ||
-      !base::FeatureList::IsEnabled(
-          features::kPreferWarmRendererProcessAvoidPrewarmContention)) {
-    tracker_keys.push_back(kPendingSiteProcessCountTrackerKey);
+  for (SiteProcessCountTracker* tracker :
+       GetWarmProcessTrackers(browser_context, process_reuse_policy)) {
+    if (tracker->HasReusableLockedProcess(isolation_context, site_info,
+                                          process_reuse_policy)) {
+      return true;
+    }
   }
 
-  if (RenderProcessHostImpl::ShouldDelayProcessShutdown()) {
-    tracker_keys.push_back(kDelayedShutdownSiteProcessCountTrackerKey);
+  return false;
+}
+
+// static
+bool RenderProcessHostImpl::IsReusableWarmLockedProcess(
+    RenderProcessHost* host,
+    const IsolationContext& isolation_context,
+    const SiteInfo& site_info,
+    ProcessReusePolicy process_reuse_policy) {
+  CHECK(host);
+  if (!ShouldTrackProcessForSite(site_info) ||
+      !SiteProcessCountTracker::IsLockedProcessEligibleForReuse(
+          host, isolation_context, site_info, process_reuse_policy)) {
+    return false;
   }
 
-  for (const void* key : tracker_keys) {
-    auto* tracker = static_cast<SiteProcessCountTracker*>(
-        browser_context->GetUserData(key));
-    if (tracker && tracker->ContainsSuitableWarmLockedProcess(
-                       isolation_context, site_info, process_reuse_policy)) {
+  for (SiteProcessCountTracker* tracker : GetWarmProcessTrackers(
+           host->GetBrowserContext(), process_reuse_policy)) {
+    if (tracker->Contains(site_info, host->GetID())) {
       return true;
     }
   }
@@ -5421,6 +5477,52 @@ bool RenderProcessHost::IsProcessLimitReached() {
   }
 
   return false;
+}
+
+// static
+bool RenderProcessHostImpl::IsPerShardProcessLimitReached(
+    BrowserContext* browser_context,
+    SiteShard shard) {
+  const size_t limit = GetMaxRendererProcessCountPerShard(browser_context);
+  if (limit == 0) {
+    return false;
+  }
+
+  size_t count = 0;
+  for (iterator iter(AllHostsIterator()); !iter.IsAtEnd(); iter.Advance()) {
+    RenderProcessHost* host = iter.GetCurrentValue();
+    if (host->GetBrowserContext() != browser_context || host->IsSpare()) {
+      continue;
+    }
+    const ProcessLock process_lock = host->GetProcessLock();
+    if (!process_lock.IsLockedToSite() &&
+        (host->IsUnused() || process_lock.shard() == shard)) {
+      if (++count >= limit) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// static
+bool RenderProcessHostImpl::AreAllShardsAtProcessLimit(
+    BrowserContext* browser_context) {
+  // The shards of `browser_context` are the first GetShardCount() values of
+  // SiteShard. For a BrowserContext without an embedder shard, that has to be
+  // the default shard, which is why it must be the first value.
+  static_assert(static_cast<size_t>(SiteShard::kDefault) == 0u);
+  const size_t shard_count =
+      BrowserContextImpl::From(browser_context)->GetShardCount();
+  // TODO(crbug.com/590120856): Only check the shard that the spare is meant
+  // for once spares can be warmed up for a specific shard.
+  for (size_t i = 0; i < shard_count; ++i) {
+    if (!IsPerShardProcessLimitReached(browser_context,
+                                       static_cast<SiteShard>(i))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // static
@@ -5576,6 +5678,20 @@ RenderProcessHost* RenderProcessHostImpl::GetProcessHostForSiteInstance(
     render_process_host = GetExistingProcessHost(site_instance);
   }
 
+  // If this SiteInstance's shard has reached its per-shard process limit,
+  // reuse a suitable existing process in that shard. This is done before
+  // considering the spare, since the spare isn't tied to a shard and may be
+  // meant for another shard.
+  // TODO(crbug.com/590120856): Merge this into the IsProcessLimitReached()
+  // check below once spares can be warmed up for a specific shard.
+  // TODO(crbug.com/589639909): A SiteInstance without a site counts as the
+  // default shard here, so the initial SiteInstance of a new WebContents can
+  // take the spare, or get a new process, and then be used for a shard that
+  // has already reached its limit. Fix this before WebView enables the limit.
+  if (!render_process_host &&
+      IsPerShardProcessLimitReached(browser_context, site_info.shard())) {
+    render_process_host = GetExistingProcessHost(site_instance);
+  }
   if (render_process_host) {
     site_instance->set_process_assignment(
         SiteInstanceProcessAssignment::REUSED_EXISTING_PROCESS);
@@ -5820,6 +5936,8 @@ void RenderProcessHostImpl::ProcessDied(
 
   child_process_launcher_.reset();
   renderer_process_security_state_.reset();
+  metrics_memory_region_.reset();
+  metrics_allocator_.reset();
   is_dead_ = true;
   // Make sure no IPCs or mojo calls from the old process get dispatched after
   // it has died.
@@ -5886,6 +6004,42 @@ void RenderProcessHostImpl::FastShutdown() {
   ProcessDied(termination_info);
 }
 
+void RenderProcessHostImpl::MaybeFastShutdownForNonLiveRenderFrameHosts() {
+  CHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK(pending_fast_shutdown_for_non_live_rfhs_);
+  pending_fast_shutdown_for_non_live_rfhs_ = false;
+
+  // `ProcessDied()` invalidates `instance_weak_factory_` before setting
+  // `within_process_died_observer_`.
+  CHECK(!within_process_died_observer_);
+
+  // Re-check all preconditions from `Cleanup()`; keep these checks in sync
+  // with the `has_only_non_live_rfhs` path in `Cleanup()`.
+  if (run_renderer_in_process() || deleting_soon_ ||
+      !IsInitializedAndNotDead()) {
+    return;
+  }
+
+  if (!AreAllRefCountsZero()) {
+    return;
+  }
+
+  if (!GetContentClient()->browser()->ShouldAllowNoLongerUsedProcessToExit() ||
+      !HasOnlyNonLiveRenderFrameHosts()) {
+    return;
+  }
+
+  CHECK(!listeners_.IsEmpty());
+
+  TRACE_EVENT("shutdown",
+              "RenderProcessHostImpl::"
+              "MaybeFastShutdownForNonLiveRenderFrameHosts : Exit without "
+              "full cleanup.",
+              ChromeTrackEvent::kRenderProcessHost, *this);
+
+  FastShutdown();
+}
+
 void RenderProcessHostImpl::ResetIPC() {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
   media_interface_proxy_.reset();
@@ -5907,6 +6061,7 @@ void RenderProcessHostImpl::ResetIPC() {
     storage_partition_impl_->UnbindDomStorage(receiver_id);
 
   instance_weak_factory_.InvalidateWeakPtrs();
+  pending_fast_shutdown_for_non_live_rfhs_ = false;
 
   // It's important not to wait for the DeleteTask to delete the channel
   // proxy. Kill it off now. That way, in case the profile is going away, the
@@ -6122,8 +6277,7 @@ void RenderProcessHostImpl::UpdateProcessPriority() {
       boost_for_loading_count_ > 0, is_discarding_,
       boost_for_background_execution_count_ > 0,
 #if BUILDFLAG(IS_ANDROID)
-      spare_renderer_priority_status_ == SpareRendererPriorityStatus::kSpare,
-      GetEffectiveImportance()
+      has_spare_renderer_priority_, GetEffectiveImportance()
 #else
       priority_override_
 #endif
@@ -6207,13 +6361,17 @@ void RenderProcessHostImpl::UpdateControllerServiceWorkerProcessPriority() {
 }
 
 void RenderProcessHostImpl::SendProcessStateToRenderer() {
-  // `std::memory_order_relaxed` is sufficient as the recipient only reads the
-  // latest TimeTicks value it sees and doesn't depend on it reflecting anything
-  // about the state of other memory.
-  last_foreground_time_region_->WritableRef().store(
-      applied_priority_.is_background() ? base::TimeTicks()
-                                        : base::TimeTicks::Now(),
-      std::memory_order_relaxed);
+  // The region is created in Init(), so it may not exist yet when the renderer
+  // runs in-process, or at all if creating it failed.
+  if (last_foreground_time_region_.has_value()) {
+    // `std::memory_order_relaxed` is sufficient as the recipient only reads the
+    // latest TimeTicks value it sees and doesn't depend on it reflecting
+    // anything about the state of other memory.
+    last_foreground_time_region_->WritableRef().store(
+        applied_priority_.is_background() ? base::TimeTicks()
+                                          : base::TimeTicks::Now(),
+        std::memory_order_relaxed);
+  }
 
   base::Process::Priority priority = applied_priority_.GetProcessPriority();
   mojom::RenderProcessVisibleState visible_state =
@@ -6402,15 +6560,7 @@ void RenderProcessHostImpl::OnProcessLaunchFailed(int error_code) {
 
 #if BUILDFLAG(IS_ANDROID)
 bool RenderProcessHostImpl::HasSpareRendererPriority() {
-  return spare_renderer_priority_status_ !=
-         SpareRendererPriorityStatus::kNormal;
-}
-
-void RenderProcessHostImpl::OnSpareRendererPriorityGraduated(bool is_alive) {
-  spare_renderer_priority_status_ = SpareRendererPriorityStatus::kNormal;
-  for (auto& observer : observers_) {
-    observer.SpareRendererPriorityGraduated(this, is_alive);
-  }
+  return has_spare_renderer_priority_;
 }
 
 bool RenderProcessHostImpl::IsForOutermostMainFrame() {
@@ -6448,10 +6598,7 @@ RenderProcessHostImpl::FindReusableProcessHostForSiteInstance(
   // the list of eligible RenderProcessHosts. Skip pending (uncommitted)
   // navigations for `kReusePrerenderingProcessForMainFrame` when avoiding
   // prewarm contention, matching `HasWarmLockedProcess()`.
-  if (process_reuse_policy !=
-          ProcessReusePolicy::kReusePrerenderingProcessForMainFrame ||
-      !base::FeatureList::IsEnabled(
-          features::kPreferWarmRendererProcessAvoidPrewarmContention)) {
+  if (ShouldIncludePendingProcessTracker(process_reuse_policy)) {
     SiteProcessCountTracker* pending_tracker =
         static_cast<SiteProcessCountTracker*>(
             browser_context->GetUserData(kPendingSiteProcessCountTrackerKey));
@@ -6655,12 +6802,16 @@ void RenderProcessHostImpl::GetBoundInterfacesForTesting(
 }
 
 bool RenderProcessHostImpl::IsOnlyHostingPrerenderedFramesOrEmpty() {
-  return prerendering_frame_host_id_set_.size() ==
+  return prerendering_frame_host_id_set_.size() +
+             prewarmed_speculative_frame_host_id_set_.size() ==
          render_frame_host_id_set_.size();
 }
 
 bool RenderProcessHostImpl::HasLoadingFrames() const {
   for (const auto& rfh_id : render_frame_host_id_set_) {
+    if (prewarmed_speculative_frame_host_id_set_.contains(rfh_id)) {
+      continue;
+    }
     RenderFrameHostImpl* rfh = RenderFrameHostImpl::FromID(rfh_id);
     if (rfh && ((rfh->IsOutermostMainFrame() &&
                  !rfh->has_committed_any_navigation()) ||

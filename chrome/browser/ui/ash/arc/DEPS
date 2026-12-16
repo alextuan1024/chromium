@@ -9,7 +9,6 @@ include_rules = [
   "+chrome/browser/ash/arc/fileapi",
   "+chrome/browser/ash/file_manager",
   "+chrome/browser/ash/fileapi",
-  "+chrome/browser/ash/profiles",
   "+chrome/browser/ash/system_web_apps",
   "+chrome/browser/chromeos/arc",
   "+chrome/browser/profiles",
@@ -23,7 +22,6 @@ include_rules = [
 specific_include_rules = {
   # Allow access for tests.
   "arc_open_url_delegate_impl_browsertest\\.cc": [
-    "+chrome/browser/apps/link_capturing",
     "+chrome/browser/ui/browser_window/public/browser_window_interface.h",
     "+chrome/browser/ui/browser_window/public/global_browser_collection.h",
     "+chrome/browser/ui/tabs/tab_strip_model.h",

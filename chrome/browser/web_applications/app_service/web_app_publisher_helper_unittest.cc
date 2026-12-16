@@ -14,7 +14,6 @@
 #include "ash/constants/web_app_id_constants.h"
 #include "base/check.h"
 #include "base/memory/raw_ptr.h"
-#include "base/metrics/field_trial_params.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
@@ -24,13 +23,15 @@
 #include "base/values.h"
 #include "base/version.h"
 #include "build/buildflag.h"
+#include "chrome/browser/apps/app_service/app_registry_cache_waiter.h"
 #include "chrome/browser/apps/app_service/app_service_proxy.h"
 #include "chrome/browser/apps/app_service/app_service_proxy_factory.h"
 #include "chrome/browser/apps/app_service/app_service_test.h"
-#include "chrome/browser/apps/link_capturing/link_capturing_feature_test_support.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/web_applications/link_capturing_features.h"
 #include "chrome/browser/web_applications/model/isolation_data.h"
+#include "chrome/browser/web_applications/model/migration_behavior.h"
+#include "chrome/browser/web_applications/proto/web_app_install_state.pb.h"
 #include "chrome/browser/web_applications/scope_extension_info.h"
 #include "chrome/browser/web_applications/test/fake_web_app_provider.h"
 #include "chrome/browser/web_applications/test/fake_web_app_ui_manager.h"
@@ -38,9 +39,11 @@
 #include "chrome/browser/web_applications/test/web_app_test.h"
 #include "chrome/browser/web_applications/test/web_app_test_utils.h"
 #include "chrome/browser/web_applications/web_app.h"
+#include "chrome/browser/web_applications/web_app_command_scheduler.h"
 #include "chrome/browser/web_applications/web_app_constants.h"
 #include "chrome/browser/web_applications/web_app_helpers.h"
 #include "chrome/browser/web_applications/web_app_install_info.h"
+#include "chrome/browser/web_applications/web_app_install_params.h"
 #include "chrome/browser/web_applications/web_app_management_type.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
@@ -460,35 +463,12 @@ class WebAppPublisherHelperNavigationCapturingTest
  public:
   WebAppPublisherHelperNavigationCapturingTest() = default;
 
-  void SetUpFeature(apps::test::LinkCapturingFeatureVersion version) {
-    scoped_feature_list_.InitWithFeaturesAndParameters(
-        apps::test::GetFeaturesToEnableLinkCapturingUX(version), {});
-  }
-
-  // Enables default-on navigation capturing, and enables or disables the
-  // `kRespectUserLinkCapturingChoiceOnChromeOS` kill switch. If
-  // `forced_off_app_id` is not empty, it is put in the server-side
-  // `user_settings_forced_off_apps` list.
-  void SetUpDefaultOnFeatures(bool respect_user_choice,
-                              const webapps::AppId& forced_off_app_id = {}) {
-    base::FieldTrialParams params = {
-        {::features::kNavigationCapturingDefaultState.name,
-         "reimpl_default_on"}};
-    if (!forced_off_app_id.empty()) {
-      params[::features::kForcedOffCapturingAppsUserSetting.name] =
-          forced_off_app_id;
-    }
-    std::vector<base::test::FeatureRefAndParams> enabled = {
-        {::features::kPwaNavigationCapturing, params}};
-    std::vector<base::test::FeatureRef> disabled;
-    if (respect_user_choice) {
-      enabled.push_back(
-          {apps::features::kRespectUserLinkCapturingChoiceOnChromeOS, {}});
-    } else {
-      disabled.push_back(
-          apps::features::kRespectUserLinkCapturingChoiceOnChromeOS);
-    }
-    scoped_feature_list_.InitWithFeaturesAndParameters(enabled, disabled);
+  // Enables or disables the `kRespectUserLinkCapturingChoiceOnChromeOS` kill
+  // switch.
+  void SetRespectUserChoiceFeature(bool respect_user_choice) {
+    scoped_feature_list_.InitWithFeatureState(
+        apps::features::kRespectUserLinkCapturingChoiceOnChromeOS,
+        respect_user_choice);
   }
 
   static std::unique_ptr<WebAppInstallInfo> CreateInstallInfo(
@@ -497,6 +477,34 @@ class WebAppPublisherHelperNavigationCapturingTest
     info->title = u"PWA Test App";
     info->scope = start_url.GetWithoutFilename();
     return info;
+  }
+
+  webapps::AppId InstallSuggestedFromMigrationApp(const GURL& start_url) {
+    std::unique_ptr<WebAppInstallInfo> info = CreateInstallInfo(start_url);
+    info->migration_sources.emplace_back(
+        webapps::ManifestId(start_url.GetWithoutFilename()),
+        MigrationBehavior::kSuggest);
+
+    WebAppInstallParams params;
+    params.install_state = proto::InstallState::SUGGESTED_FROM_MIGRATION;
+    params.add_to_applications_menu = false;
+    params.add_to_desktop = false;
+    params.add_to_quick_launch_bar = false;
+
+    base::test::TestFuture<const webapps::AppId&, webapps::InstallResultCode>
+        install_future;
+    provider().scheduler().InstallFromInfoWithParams(
+        std::move(info), /*overwrite_existing_manifest_fields=*/false,
+        webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
+        install_future.GetCallback(), params);
+    EXPECT_TRUE(install_future.Wait());
+    EXPECT_EQ(install_future.Get<webapps::InstallResultCode>(),
+              webapps::InstallResultCode::kSuccessNewInstall);
+    const webapps::AppId app_id = install_future.Get<webapps::AppId>();
+    apps::AppReadinessWaiter(profile(), app_id,
+                             apps::Readiness::kDisabledByUser)
+        .Await();
+    return app_id;
   }
 
   bool IsPreferred(const webapps::AppId& app_id) {
@@ -511,7 +519,6 @@ class WebAppPublisherHelperNavigationCapturingTest
 
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
        LinkCapturingDefaultOn_WebAppIsPreferred) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOn);
 
   const GURL start_url("https://example.com/start");
   auto info = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url);
@@ -523,57 +530,10 @@ TEST_F(WebAppPublisherHelperNavigationCapturingTest,
   auto* proxy = apps::AppServiceProxyFactory::GetForProfile(profile());
   EXPECT_TRUE(
       proxy->PreferredAppsList().IsPreferredAppForSupportedLinks(app_id));
-}
-
-TEST_F(WebAppPublisherHelperNavigationCapturingTest,
-       LinkCapturingDefaultOff_WebAppIsNotPreferred) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOff);
-
-  const GURL start_url("https://example.com/start");
-  auto info = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url);
-  info->title = u"PWA Test App";
-  info->scope = start_url.GetWithoutFilename();
-
-  webapps::AppId app_id = test::InstallWebApp(profile(), std::move(info));
-
-  auto* proxy = apps::AppServiceProxyFactory::GetForProfile(profile());
-  EXPECT_FALSE(
-      proxy->PreferredAppsList().IsPreferredAppForSupportedLinks(app_id));
-}
-
-TEST_F(WebAppPublisherHelperNavigationCapturingTest, LinkCapturingClientMode) {
-  SetUpFeature(
-      apps::test::LinkCapturingFeatureVersion::kV2DefaultOnViaClientMode);
-
-  // App 1: Client mode NOT specified in launch handler.
-  const GURL start_url1("https://example1.com/start");
-  auto info1 = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url1);
-  info1->title = u"PWA Test App 1";
-  info1->scope = start_url1.GetWithoutFilename();
-
-  webapps::AppId app_id1 = test::InstallWebApp(profile(), std::move(info1));
-
-  auto* proxy = apps::AppServiceProxyFactory::GetForProfile(profile());
-  EXPECT_FALSE(
-      proxy->PreferredAppsList().IsPreferredAppForSupportedLinks(app_id1));
-
-  // App 2: Client mode specified in launch handler.
-  const GURL start_url2("https://example2.com/start");
-  auto info2 = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url2);
-  info2->title = u"PWA Test App 2";
-  info2->scope = start_url2.GetWithoutFilename();
-  info2->launch_handler = LaunchHandler{LaunchHandler::ClientMode::kAuto};
-
-  webapps::AppId app_id2 = test::InstallWebApp(profile(), std::move(info2));
-
-  EXPECT_TRUE(
-      proxy->PreferredAppsList().IsPreferredAppForSupportedLinks(app_id2));
 }
 
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
        LinkCapturingDefaultOn_ArcPrecedence) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOn);
-
   const GURL start_url("https://example.com/start");
 
   // Set non-web ARC/Android app as preferred first.
@@ -612,8 +572,6 @@ TEST_F(WebAppPublisherHelperNavigationCapturingTest,
 
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
        EffectiveScopeChanged_UpdateScopeExtensions) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOn);
-
   const GURL start_url_a("https://example.com/start");
   auto info_a = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url_a);
   info_a->title = u"App A";
@@ -654,8 +612,6 @@ TEST_F(WebAppPublisherHelperNavigationCapturingTest,
 TEST_F(
     WebAppPublisherHelperNavigationCapturingTest,
     EffectiveScopeChanged_UpdateScopeExtensionsPreservesExistingPreferredApp) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOn);
-
   const GURL start_url_a("https://example.org/start");
   auto info_a = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url_a);
   info_a->title = u"App A";
@@ -713,8 +669,6 @@ TEST_F(
 
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
        AppReinstallShowsLinkCapturingPreference) {
-  SetUpFeature(apps::test::LinkCapturingFeatureVersion::kV2DefaultOn);
-
   const GURL start_url("https://example.com/start");
   auto info = WebAppInstallInfo::CreateWithStartUrlForTesting(start_url);
   info->title = u"Reinstall Test App";
@@ -748,39 +702,35 @@ TEST_F(WebAppPublisherHelperNavigationCapturingTest,
 }
 
 // b/578641259: Install does not apply the default to an app that cannot
-// capture links (here, an app in the server-side
-// `user_settings_forced_off_apps` list). Other apps still get the default.
+// capture links (here, a `SUGGESTED_FROM_MIGRATION` app not installed in
+// Chrome). Other apps still get the default.
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
-       LinkCapturingDefaultOn_ForcedOffAppIsNotPreferred) {
-  auto forced_off_info =
-      CreateInstallInfo(GURL("https://forced-off.example/start"));
-  const webapps::AppId forced_off_app_id =
-      GenerateAppIdFromManifestId(forced_off_info->manifest_id());
-  SetUpDefaultOnFeatures(/*respect_user_choice=*/true, forced_off_app_id);
+       LinkCapturingDefaultOn_SuggestedAppIsNotPreferred) {
+  SetRespectUserChoiceFeature(/*respect_user_choice=*/true);
 
-  ASSERT_EQ(test::InstallWebApp(profile(), std::move(forced_off_info)),
-            forced_off_app_id);
+  const webapps::AppId suggested_app_id =
+      InstallSuggestedFromMigrationApp(GURL("https://suggested.example/start"));
   webapps::AppId app_id = test::InstallWebApp(
       profile(), CreateInstallInfo(GURL("https://example.com/start")));
 
   EXPECT_FALSE(
-      provider().registrar_unsafe().CanCaptureLinksInScope(forced_off_app_id));
-  EXPECT_FALSE(IsPreferred(forced_off_app_id));
+      provider().registrar_unsafe().CanCaptureLinksInScope(suggested_app_id));
+  EXPECT_FALSE(IsPreferred(suggested_app_id));
   EXPECT_TRUE(IsPreferred(app_id));
 }
 
-// b/578641259: If the kill switch is off, install applies the default to an app
-// in `user_settings_forced_off_apps`, as before.
+// b/578641259: If the kill switch is off, install applies the default to a
+// `SUGGESTED_FROM_MIGRATION` app, as before.
 TEST_F(WebAppPublisherHelperNavigationCapturingTest,
-       LinkCapturingDefaultOn_ForcedOffAppIsPreferredWithKillSwitchOff) {
-  auto info = CreateInstallInfo(GURL("https://forced-off.example/start"));
-  const webapps::AppId forced_off_app_id =
-      GenerateAppIdFromManifestId(info->manifest_id());
-  SetUpDefaultOnFeatures(/*respect_user_choice=*/false, forced_off_app_id);
+       LinkCapturingDefaultOn_SuggestedAppIsPreferredWithKillSwitchOff) {
+  SetRespectUserChoiceFeature(/*respect_user_choice=*/false);
 
-  ASSERT_EQ(test::InstallWebApp(profile(), std::move(info)), forced_off_app_id);
+  const webapps::AppId suggested_app_id =
+      InstallSuggestedFromMigrationApp(GURL("https://suggested.example/start"));
 
-  EXPECT_TRUE(IsPreferred(forced_off_app_id));
+  EXPECT_FALSE(
+      provider().registrar_unsafe().CanCaptureLinksInScope(suggested_app_id));
+  EXPECT_TRUE(IsPreferred(suggested_app_id));
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 

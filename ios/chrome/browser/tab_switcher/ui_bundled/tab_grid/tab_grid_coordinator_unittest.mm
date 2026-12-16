@@ -20,36 +20,53 @@
 #import "ios/chrome/browser/bring_android_tabs/model/bring_android_tabs_to_ios_service_factory.h"
 #import "ios/chrome/browser/browser_view/ui_bundled/fake_browser_view_controller.h"
 #import "ios/chrome/browser/browser_view/ui_bundled/safe_area_provider.h"
+#import "ios/chrome/browser/history/ui_bundled/history_coordinator.h"
+#import "ios/chrome/browser/history/ui_bundled/history_coordinator_delegate.h"
 #import "ios/chrome/browser/incognito_reauth/ui_bundled/incognito_reauth_scene_agent.h"
 #import "ios/chrome/browser/main/ui/browser_layout_view_controller.h"
+#import "ios/chrome/browser/menu/ui_bundled/tab_context_menu_delegate.h"
 #import "ios/chrome/browser/metrics/model/activity_reporter.h"
 #import "ios/chrome/browser/saved_tab_groups/model/tab_group_sync_service_factory.h"
 #import "ios/chrome/browser/sessions/model/ios_chrome_tab_restore_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_scene_agent.h"
+#import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/model/browser/test/test_browser.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/testing_factories.h"
 #import "ios/chrome/browser/shared/model/web_state_list/tab_group.h"
+#import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/find_in_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
+#import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/quick_delete_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
+#import "ios/chrome/browser/shared/public/commands/send_tab_to_self_commands.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_groups_commands.h"
+#import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
+#import "ios/chrome/browser/shared/ui/util/url_with_title.h"
+#import "ios/chrome/browser/shared/ui/util/util_swift.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_scenario.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_browser_agent.h"
 #import "ios/chrome/browser/sync/model/sync_service_factory.h"
 #import "ios/chrome/browser/sync/model/test_sync_service_utils.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/grid/grid_mediator_delegate.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_coordinator_delegate.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_view_controller.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_top_toolbar.h"
 #import "ios/chrome/test/block_cleanup_test.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "ios/chrome/test/scoped_key_window.h"
 #import "ios/web/public/test/web_task_environment.h"
 #import "testing/gtest_mac.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
+#import "third_party/ocmock/gtest_support.h"
+#import "url/gurl.h"
 
 @interface TestTabGridCoordinatorDelegate
     : NSObject <TabGridCoordinatorDelegate>
@@ -72,14 +89,22 @@
 @end
 
 // Category to allow access for testing.
-@interface TabGridCoordinator (Testing)
+@interface TabGridCoordinator (Testing) <GridMediatorDelegate,
+                                         HistoryCoordinatorDelegate,
+                                         TabContextMenuDelegate>
 @property(nonatomic, readonly) UIViewController* viewController;
+@property(nonatomic, strong, readonly) SharingCoordinator* sharingCoordinator;
+@property(nonatomic, weak, readonly) BaseGridMediator* regularTabsMediator;
+@property(nonatomic, weak, readonly) BaseGridMediator* incognitoTabsMediator;
+@property(nonatomic, strong) HistoryCoordinator* historyCoordinator;
 @end
 
 namespace {
 
 // Name of the directory where snapshots are saved.
 const char kIdentifier[] = "Identifier";
+const char kTestShareURL[] = "https://example.com/";
+NSString* const kTestShareTitle = @"Example";
 
 void AddAgentsToBrowser(Browser* browser) {
   SnapshotBrowserAgent::CreateForBrowser(browser);
@@ -162,6 +187,24 @@ class TabGridCoordinatorTest : public BlockCleanupTest {
 
     [coordinator_ start];
 
+    root_view_controller_ = [[UIViewController alloc] init];
+    scene_state_.window.rootViewController = root_view_controller_;
+    UIViewController* tab_grid_vc = coordinator_.viewController;
+    [root_view_controller_ addChildViewController:tab_grid_vc];
+    tab_grid_vc.view.frame = root_view_controller_.view.bounds;
+    tab_grid_vc.view.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [root_view_controller_.view addSubview:tab_grid_vc.view];
+    [tab_grid_vc didMoveToParentViewController:root_view_controller_];
+
+    UIView* app_content_view =
+        [[UIView alloc] initWithFrame:root_view_controller_.view.bounds];
+    app_content_view.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [root_view_controller_.view addSubview:app_content_view];
+    [LayoutGuideCenterForScene(scene_state_) referenceView:app_content_view
+                                                 underName:kAppContentGuide];
+
     normal_tab_view_controller_ = [[FakeBrowserViewController alloc] init];
     incognito_tab_view_controller_ = [[FakeBrowserViewController alloc] init];
     incognito_tab_view_controller_.view.frame = CGRectMake(40, 40, 10, 10);
@@ -178,11 +221,81 @@ class TabGridCoordinatorTest : public BlockCleanupTest {
     incognito_layout_view_controller_.incognito = YES;
     incognito_layout_view_controller_.safeAreaProvider =
         incognito_safe_area_provider_;
+    sharing_command_handlers_ = [[NSMutableArray alloc] init];
   }
 
-  void TearDown() override { [coordinator_ stop]; }
+  void TearDown() override {
+    [coordinator_ stop];
+    [view_controller_mock_ stopMocking];
+    view_controller_mock_ = nil;
+    scene_state_.window.rootViewController = nil;
+    root_view_controller_ = nil;
+  }
 
   UIViewController* GetViewController() { return coordinator_.viewController; }
+
+  // Registers mock command handlers required to start `SharingCoordinator` on
+  // `browser`, suppresses modal UI presentation on `GetViewController()`, and
+  // marks the scene foreground-active.
+  void PrepareForSharing(Browser* browser) {
+    scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+    if (!view_controller_mock_) {
+      view_controller_mock_ = OCMPartialMock(GetViewController());
+      OCMStub([view_controller_mock_ presentViewController:[OCMArg any]
+                                                  animated:YES
+                                                completion:[OCMArg any]]);
+    }
+    CommandDispatcher* dispatcher = browser->GetCommandDispatcher();
+    for (Protocol* protocol in @[
+           @protocol(BrowserCoordinatorCommands),
+           @protocol(FindInPageCommands),
+           @protocol(SendTabToSelfCommands),
+           @protocol(HelpCommands),
+         ]) {
+      id mock = OCMProtocolMock(protocol);
+      [sharing_command_handlers_ addObject:mock];
+      [dispatcher startDispatchingToTarget:mock forProtocol:protocol];
+    }
+  }
+
+  // Rebuilds `incognito_browser_` and assigns it on `coordinator_`.
+  void RebuildIncognitoBrowser() {
+    incognito_browser_ = std::make_unique<TestBrowser>(
+        profile_->GetOffTheRecordProfile(), scene_state_);
+    AddAgentsToBrowser(incognito_browser_.get());
+    coordinator_.incognitoBrowser = incognito_browser_.get();
+  }
+
+  // Shows the regular Tab Grid page and waits for it to become active.
+  void ShowRegularTabGrid() {
+    layout_view_controller_.browserViewController = normal_tab_view_controller_;
+    [coordinator_ showBrowserLayoutViewController:layout_view_controller_
+                                        incognito:NO
+                                       completion:nil];
+    [coordinator_ showTabGridPage:TabGridPageRegularTabs];
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForUIElementTimeout, ^bool() {
+          return coordinator_.tabGridActive;
+        }));
+  }
+
+  // Installs a mock `HistoryCoordinator` returning `search_terms` that invokes
+  // its dismissal completion synchronously and expects `-stop`.
+  id SetUpMockHistoryCoordinator(NSString* search_terms) {
+    id mock_history = OCMClassMock([HistoryCoordinator class]);
+    OCMStub([mock_history searchTerms]).andReturn(search_terms);
+    OCMStub([mock_history
+        dismissWithCompletion:[OCMArg checkWithBlock:^BOOL(
+                                          ProceduralBlock completion) {
+          if (completion) {
+            completion();
+          }
+          return YES;
+        }]]);
+    OCMExpect([mock_history stop]);
+    coordinator_.historyCoordinator = mock_history;
+    return mock_history;
+  }
 
  protected:
   web::WebTaskEnvironment task_environment_;
@@ -199,6 +312,11 @@ class TabGridCoordinatorTest : public BlockCleanupTest {
   id mock_quick_delete_handler_;
   // `SceneCommands` endpoint registered on the coordinator's own dispatcher.
   id mock_scene_handler_;
+  // Mock command handlers registered for sharing tests; kept alive because
+  // `CommandDispatcher` holds targets weakly.
+  NSMutableArray* sharing_command_handlers_;
+  // Partial mock suppressing UI presentation on `GetViewController()`.
+  id view_controller_mock_;
 
   // Incognito browser for the coordinator.
   std::unique_ptr<Browser> incognito_browser_;
@@ -206,11 +324,15 @@ class TabGridCoordinatorTest : public BlockCleanupTest {
   // The scoped Window that will be used for the test.
   ScopedKeyWindow scoped_window_;
 
+  // Parent view controller hosting `coordinator_.viewController`, standing in
+  // for `SceneViewController`.
+  UIViewController* root_view_controller_ = nil;
+
   // SceneState used in the test.
   SceneState* scene_state_;
 
-  // The TabGridCoordinator that is under test.  The test fixture sets
-  // this VC as the root VC for the window.
+  // The TabGridCoordinator that is under test. The test fixture hosts its
+  // view controller in `root_view_controller_`.
   TabGridCoordinator* coordinator_;
 
   // Delegate for the coordinator's TabSwitcher interface.
@@ -422,14 +544,14 @@ TEST_F(TabGridCoordinatorTest, ActivityReporting) {
   // When showing tab grid page:
   OCMExpect([mockInstance reportActiveWithIncognito:YES]);
   [coordinator_ showTabGridPage:TabGridPageIncognitoTabs];
-  [mockInstance verify];
+  EXPECT_OCMOCK_VERIFY(mockInstance);
 
   // When changing visible page to regular tabs page:
   OCMExpect([mockInstance reportActiveWithIncognito:NO]);
   [(id<TabGridViewControllerDelegate>)coordinator_
       tabGridViewController:nil
        didChangeCurrentPage:TabGridPageRegularTabs];
-  [mockInstance verify];
+  EXPECT_OCMOCK_VERIFY(mockInstance);
 
   // When dismissing tab grid:
   OCMExpect([mockInstance reportInactive]);
@@ -437,7 +559,7 @@ TEST_F(TabGridCoordinatorTest, ActivityReporting) {
   [coordinator_ showBrowserLayoutViewController:layout_view_controller_
                                       incognito:NO
                                      completion:nil];
-  [mockInstance verify];
+  EXPECT_OCMOCK_VERIFY(mockInstance);
 
   [coordinator_ setValue:nil forKey:@"activityReporter"];
   [mockInstance stopMocking];
@@ -479,6 +601,163 @@ TEST_F(TabGridCoordinatorTest, ShowRecentActivityForDestroyedGroup) {
   [tab_groups_handler showRecentActivityForGroup:weak_tab_group];
 
   EXPECT_FALSE(GetViewController().presentedViewController);
+}
+
+// Tests that `-shareURL:title:scenario:fromView:incognito:` uses the
+// incognito browser when `incognito` is YES.
+TEST_F(TabGridCoordinatorTest, ShareURLFromContextMenuUsesIncognitoBrowser) {
+  PrepareForSharing(incognito_browser_.get());
+  UIView* anchor = GetViewController().view;
+
+  [coordinator_ shareURL:GURL(kTestShareURL)
+                   title:kTestShareTitle
+                scenario:SharingScenario::TabGridItem
+                fromView:anchor
+               incognito:YES];
+  SharingCoordinator* sharing_coordinator = coordinator_.sharingCoordinator;
+  ASSERT_TRUE(sharing_coordinator);
+  EXPECT_EQ(incognito_browser_.get(), sharing_coordinator.browser);
+}
+
+// Tests that `-shareURL:title:scenario:fromView:incognito:` uses the regular
+// browser when `incognito` is NO.
+TEST_F(TabGridCoordinatorTest, ShareURLFromContextMenuUsesRegularBrowser) {
+  PrepareForSharing(browser_.get());
+  UIView* anchor = GetViewController().view;
+
+  [coordinator_ shareURL:GURL(kTestShareURL)
+                   title:kTestShareTitle
+                scenario:SharingScenario::TabGridItem
+                fromView:anchor
+               incognito:NO];
+  SharingCoordinator* sharing_coordinator = coordinator_.sharingCoordinator;
+  ASSERT_TRUE(sharing_coordinator);
+  EXPECT_EQ(browser_.get(), sharing_coordinator.browser);
+}
+
+// Tests that `-baseGridMediator:shareURLs:anchor:` uses the incognito
+// browser when called by `incognitoTabsMediator`.
+TEST_F(TabGridCoordinatorTest, BaseGridMediatorShareURLsUsesIncognitoBrowser) {
+  PrepareForSharing(incognito_browser_.get());
+  UIView* anchor = GetViewController().view;
+  URLWithTitle* item = [[URLWithTitle alloc] initWithURL:GURL(kTestShareURL)
+                                                   title:kTestShareTitle];
+
+  [coordinator_ baseGridMediator:coordinator_.incognitoTabsMediator
+                       shareURLs:@[ item ]
+                          anchor:anchor];
+  SharingCoordinator* sharing_coordinator = coordinator_.sharingCoordinator;
+  ASSERT_TRUE(sharing_coordinator);
+  EXPECT_EQ(incognito_browser_.get(), sharing_coordinator.browser);
+}
+
+// Tests that `-baseGridMediator:shareURLs:anchor:` uses the regular browser
+// when called by `regularTabsMediator`.
+TEST_F(TabGridCoordinatorTest, BaseGridMediatorShareURLsUsesRegularBrowser) {
+  PrepareForSharing(browser_.get());
+  UIView* anchor = GetViewController().view;
+  URLWithTitle* item = [[URLWithTitle alloc] initWithURL:GURL(kTestShareURL)
+                                                   title:kTestShareTitle];
+
+  [coordinator_ baseGridMediator:coordinator_.regularTabsMediator
+                       shareURLs:@[ item ]
+                          anchor:anchor];
+  SharingCoordinator* sharing_coordinator = coordinator_.sharingCoordinator;
+  ASSERT_TRUE(sharing_coordinator);
+  EXPECT_EQ(browser_.get(), sharing_coordinator.browser);
+}
+
+// Tests that `-setIncognitoBrowser:` stops an active incognito
+// `SharingCoordinator`.
+TEST_F(TabGridCoordinatorTest,
+       SetIncognitoBrowserStopsOffTheRecordSharingCoordinator) {
+  PrepareForSharing(incognito_browser_.get());
+  UIView* anchor = GetViewController().view;
+
+  [coordinator_ shareURL:GURL(kTestShareURL)
+                   title:kTestShareTitle
+                scenario:SharingScenario::TabGridItem
+                fromView:anchor
+               incognito:YES];
+  ASSERT_EQ(incognito_browser_.get(), coordinator_.sharingCoordinator.browser);
+
+  coordinator_.incognitoBrowser = nullptr;
+  EXPECT_EQ(nil, coordinator_.sharingCoordinator);
+
+  // Restore an incognito browser before `TearDown()` stops the coordinator.
+  RebuildIncognitoBrowser();
+}
+
+// Tests that `-setIncognitoBrowser:` preserves an active regular
+// `SharingCoordinator`.
+TEST_F(TabGridCoordinatorTest,
+       SetIncognitoBrowserKeepsRegularSharingCoordinator) {
+  PrepareForSharing(browser_.get());
+  UIView* anchor = GetViewController().view;
+
+  [coordinator_ shareURL:GURL(kTestShareURL)
+                   title:kTestShareTitle
+                scenario:SharingScenario::TabGridItem
+                fromView:anchor
+               incognito:NO];
+  SharingCoordinator* regular_sharing_coordinator =
+      coordinator_.sharingCoordinator;
+  ASSERT_EQ(browser_.get(), regular_sharing_coordinator.browser);
+
+  coordinator_.incognitoBrowser = nullptr;
+  EXPECT_EQ(regular_sharing_coordinator, coordinator_.sharingCoordinator);
+
+  RebuildIncognitoBrowser();
+  EXPECT_EQ(regular_sharing_coordinator, coordinator_.sharingCoordinator);
+}
+
+// Tests that closing History when `completion` dismisses the Tab Grid (e.g.
+// opening a link from History in a tab) does not restore TabGridMode::kSearch.
+TEST_F(TabGridCoordinatorTest, CloseHistoryDoesNotRestoreSearchWhenDismissed) {
+  ShowRegularTabGrid();
+  id mock_history = SetUpMockHistoryCoordinator(@"example");
+
+  id coordinator_mock = OCMPartialMock(coordinator_);
+  OCMReject([coordinator_mock setActiveMode:TabGridMode::kSearch]);
+
+  [coordinator_ closeHistoryWithCompletion:^{
+    [coordinator_ showBrowserLayoutViewController:layout_view_controller_
+                                        incognito:NO
+                                       completion:nil];
+  }];
+
+  EXPECT_EQ(coordinator_.historyCoordinator, nil);
+  EXPECT_FALSE(coordinator_.tabGridActive);
+  [mock_history verify];
+  [coordinator_mock verify];
+  [coordinator_mock stopMocking];
+  [mock_history stopMocking];
+}
+
+// Tests that closing History while staying in the Tab Grid restores
+// TabGridMode::kSearch and preserves the search text.
+TEST_F(TabGridCoordinatorTest, CloseHistoryRestoresSearchWhenTabGridVisible) {
+  ShowRegularTabGrid();
+  id mock_history = SetUpMockHistoryCoordinator(@"example");
+
+  id coordinator_mock = OCMPartialMock(coordinator_);
+  OCMExpect([coordinator_mock setActiveMode:TabGridMode::kSearch]);
+  TabGridViewController* view_controller =
+      base::apple::ObjCCastStrict<TabGridViewController>(
+          coordinator_.viewController);
+  id top_toolbar_mock = OCMPartialMock(view_controller.topToolbar);
+  OCMExpect([top_toolbar_mock setSearchBarText:@"example"]);
+
+  [coordinator_ closeHistoryWithCompletion:nil];
+
+  EXPECT_EQ(coordinator_.historyCoordinator, nil);
+  EXPECT_TRUE(coordinator_.tabGridActive);
+  [mock_history verify];
+  [coordinator_mock verify];
+  [top_toolbar_mock verify];
+  [top_toolbar_mock stopMocking];
+  [coordinator_mock stopMocking];
+  [mock_history stopMocking];
 }
 
 }  // namespace

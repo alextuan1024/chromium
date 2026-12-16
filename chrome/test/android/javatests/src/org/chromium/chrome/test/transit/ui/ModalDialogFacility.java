@@ -4,11 +4,13 @@
 
 package org.chromium.chrome.test.transit.ui;
 
+import static androidx.test.espresso.matcher.ViewMatchers.hasChildCount;
 import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
 import android.view.View;
 import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.chromium.base.test.transit.Facility;
@@ -16,19 +18,30 @@ import org.chromium.base.test.transit.Station;
 import org.chromium.base.test.transit.ViewElement;
 import org.chromium.base.test.transit.ViewElementMatchesCondition;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.ChromeTabbedActivity;
+import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.components.browser_ui.modaldialog.ModalDialogView;
 
-/** Facility for {@link ModalDialogView}. */
-public class ModalDialogFacility extends Facility<Station<ChromeTabbedActivity>> {
+/**
+ * Facility for {@link ModalDialogView} hosted in a {@link ChromeActivity}.
+ *
+ * <p>Use {@link TabModalDialogFacility} for tab modal dialogs.
+ */
+public class ModalDialogFacility extends Facility<Station<? extends ChromeActivity>> {
     public ViewElement<ModalDialogView> dialogElement;
     public ViewElement<TextView> titleElement;
+    public ViewElement<LinearLayout> messageParagraphsElement;
     public ViewElement<View> customViewElement;
     public ViewElement<Button> positiveButtonElement;
     public ViewElement<Button> negativeButtonElement;
 
     public ModalDialogFacility() {
         dialogElement = declareView(ModalDialogView.class, withId(R.id.modal_dialog_view));
+    }
+
+    /** Declares the dialog view with {@code dialogOptions}, e.g. an initial settle time. */
+    public ModalDialogFacility(ViewElement.Options dialogOptions) {
+        dialogElement =
+                declareView(ModalDialogView.class, withId(R.id.modal_dialog_view), dialogOptions);
     }
 
     /** Declare a ViewElement for the title of the dialog, expecting it to show |text|. */
@@ -40,6 +53,28 @@ public class ModalDialogFacility extends Facility<Station<ChromeTabbedActivity>>
     /** Declare a ViewElement for the title of the dialog, expecting no particular title. */
     public void declareTitle() {
         titleElement = declareView(dialogElement.descendant(TextView.class, withId(R.id.title)));
+    }
+
+    /**
+     * Declare a ViewElement for the message paragraphs container, expecting it to have
+     * |expectedCount| paragraphs.
+     *
+     * <p>|expectedCount| must be greater than 0, since the container is GONE when empty.
+     */
+    public void declareMessageParagraphCount(int expectedCount) {
+        assert expectedCount > 0 : "Message paragraphs container is GONE when empty";
+        declareMessageParagraphs();
+        declareEnterCondition(
+                new ViewElementMatchesCondition(
+                        messageParagraphsElement, hasChildCount(expectedCount)));
+    }
+
+    /** Declare a ViewElement for the message paragraphs container. */
+    public void declareMessageParagraphs() {
+        messageParagraphsElement =
+                declareView(
+                        dialogElement.descendant(
+                                LinearLayout.class, withId(R.id.message_paragraphs_container)));
     }
 
     /** Declare a ViewElement for the custom view outside the scrollable area of the dialog. */

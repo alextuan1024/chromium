@@ -10,19 +10,20 @@
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/thread_pool.h"
+#include "chrome/browser/tab/storage_database_connection.h"
 #include "chrome/browser/tab/storage_package.h"
 #include "chrome/browser/tab/tab_state_storage_database.h"
 #include "chrome/browser/tab/tab_state_storage_updater.h"
+#include "sql/database.h"
 
 namespace tabs {
-
-using OpenTransaction = TabStateStorageDatabase::OpenTransaction;
-using TransactionCallback = base::OnceCallback<bool(OpenTransaction*)>;
 
 namespace {
 
@@ -55,9 +56,17 @@ TabStateStorageBackend::~TabStateStorageBackend() {
   }
 }
 
-void TabStateStorageBackend::Initialize() {
+void TabStateStorageBackend::Initialize(
+    StorageDatabaseConnection::OnRecoveryCallback on_recovery) {
+  CHECK(!profile_path_.empty());
+  auto connection = std::make_unique<StorageDatabaseConnection>(
+      profile_path_.Append(FILE_PATH_LITERAL("Tabs"))
+          .Append(FILE_PATH_LITERAL("TabDB")),
+      sql::DatabaseOptions(), sql::Database::Tag("TabStateStorage"),
+      on_recovery ? base::BindPostTaskToCurrentDefault(std::move(on_recovery))
+                  : base::NullCallback());
   database_ = std::make_unique<TabStateStorageDatabase>(
-      profile_path_, support_off_the_record_data_);
+      std::move(connection), support_off_the_record_data_);
   db_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE,
       base::BindOnce(&TabStateStorageDatabase::Initialize,
@@ -137,16 +146,6 @@ void TabStateStorageBackend::ClearWindow(std::string_view window_tag) {
                                 std::string(window_tag)));
 }
 
-void TabStateStorageBackend::ClearDivergentNodesForWindow(
-    std::string_view window_tag,
-    bool is_off_the_record) {
-  db_task_runner_->PostTask(
-      FROM_HERE,
-      base::BindOnce(&TabStateStorageDatabase::ClearDivergentNodesForWindow,
-                     base::Unretained(database_.get()), std::string(window_tag),
-                     is_off_the_record));
-}
-
 void TabStateStorageBackend::ClearDivergenceWindow(
     std::string_view window_tag) {
   db_task_runner_->PostTask(
@@ -162,18 +161,6 @@ void TabStateStorageBackend::ClearAllWindowsExcept(
       base::BindOnce(
           base::IgnoreResult(&TabStateStorageDatabase::ClearAllWindowsExcept),
           base::Unretained(database_.get()), std::move(window_tags)));
-}
-
-void TabStateStorageBackend::ClearNodesForWindowExcept(
-    std::string_view window_tag,
-    bool is_off_the_record,
-    std::vector<StorageId> ids) {
-  db_task_runner_->PostTask(
-      FROM_HERE,
-      base::BindOnce(base::IgnoreResult(
-                         &TabStateStorageDatabase::ClearNodesForWindowExcept),
-                     base::Unretained(database_.get()), std::string(window_tag),
-                     is_off_the_record, std::move(ids)));
 }
 
 void TabStateStorageBackend::SetKey(std::string_view window_tag,

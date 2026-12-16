@@ -5,8 +5,11 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 
 #include <algorithm>
+#include <optional>
+#include <string_view>
 #include <utility>
 
+#include "base/cancelable_callback.h"
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/files/file_path.h"
@@ -19,6 +22,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/not_fatal_until.h"
 #include "base/observer_list.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -33,6 +37,7 @@
 #include "chrome/browser/profiles/profile_avatar_downloader.h"
 #include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_metrics.h"
+#include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/branded_strings.h"
 #include "chrome/grit/generated_resources.h"
@@ -260,6 +265,19 @@ void Rotate(base::ListValue& list, size_t from_index, size_t to_index) {
               list.rbegin() + inv_to_index + 1);
 }
 
+// Returns whether `key` from Local State (`prefs::kProfileAttributes`) is a
+// valid single profile directory name that `ProfileAttributesEntry` can write
+// back to without aliasing another profile or mutating
+// `prefs::kProfileAttributes` while the constructor iterates over it.
+bool IsValidStorageKey(std::string_view key) {
+  // Reject NUL bytes before `base::FilePath`'s constructor truncates them.
+  if (key.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  return profiles::IsValidProfileDirectoryName(
+      base::FilePath::FromUTF8Unsafe(key));
+}
+
 }  // namespace
 
 ProfileAttributesStorage::ProfileAttributesStorage(
@@ -269,11 +287,17 @@ ProfileAttributesStorage::ProfileAttributesStorage(
       file_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
            base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})),
-      user_data_dir_(user_data_dir) {
+      user_data_dir_(user_data_dir.StripTrailingSeparators()) {
   // Populate the attributes storage.
   ScopedDictPrefUpdate update(prefs_, prefs::kProfileAttributes);
   base::DictValue& attributes = update.Get();
   for (auto kv : attributes) {
+    // Externally modified Local State may contain invalid keys. Skip them
+    // without removing them here so external data is preserved and `attributes`
+    // is not mutated during iteration.
+    if (!IsValidStorageKey(kv.first)) {
+      continue;
+    }
     CHECK(kv.second.is_dict(), base::NotFatalUntil::M162);
     base::DictValue& info = kv.second.GetDict();
     std::string* name = info.FindString(ProfileAttributesEntry::kNameKey);
@@ -299,6 +323,26 @@ ProfileAttributesStorage::ProfileAttributesStorage(
                using_default_name.value());
     }
 
+    // Added 11/2026.
+    // Profiles still using one of the removed legacy avatar icons are migrated
+    // to the placeholder avatar. They are also marked as using a default
+    // avatar, so that the GAIA picture is preferred when available. Other
+    // unknown avatars (e.g. written by a newer version) are left untouched and
+    // only resolved to the placeholder when read. Per-profile prefs are
+    // migrated separately in `MigrateObsoleteProfilePrefs()`.
+    const std::string* avatar_icon_url =
+        info.FindString(ProfileAttributesEntry::kAvatarIconKey);
+    if (avatar_icon_url && profiles::IsLegacyAvatarIconUrl(*avatar_icon_url)) {
+      info.Set(ProfileAttributesEntry::kAvatarIconKey,
+               profiles::GetDefaultAvatarIconUrl(
+                   profiles::GetPlaceholderAvatarIndex()));
+      const bool using_gaia_picture =
+          info.FindBool(ProfileAttributesEntry::kUseGAIAPictureKey)
+              .value_or(false);
+      info.Set(ProfileAttributesEntry::kIsUsingDefaultAvatarKey,
+               !using_gaia_picture);
+    }
+
     // `info` may become invalid after this call.
     // Profiles loaded from disk can never be omitted.
     InitEntryWithKey(kv.first, /*is_omitted=*/false);
@@ -315,7 +359,11 @@ ProfileAttributesStorage::ProfileAttributesStorage(
   if (!disable_avatar_download_for_testing_)
     DownloadAvatars();
 
-#if !BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID)
+  if (profiles::IsMultipleProfilesEnabled()) {
+    LoadGAIAPictureIfNeeded();
+  }
+#else
   LoadGAIAPictureIfNeeded();
 #endif
 
@@ -464,6 +512,9 @@ void ProfileAttributesStorage::RemoveProfile(
   std::string key = StorageKeyFromProfilePath(profile_path);
   attributes.Remove(key);
   profile_attributes_entries_.erase(profile_path.value());
+  cached_avatar_images_.erase(key);
+  cached_avatar_images_loading_.erase(key);
+  pending_avatar_picture_saves_.erase(key);
 
   ScopedListPrefUpdate ordered_list_update(prefs_, prefs::kProfilesOrder);
   base::ListValue& ordered_list = ordered_list_update.Get();
@@ -772,16 +823,20 @@ const gfx::Image* ProfileAttributesStorage::LoadAvatarPictureFromPath(
     return nullptr;
 
   // If the picture is already being loaded then don't try loading it again.
-  bool& loading = cached_avatar_images_loading_[key];
-  if (loading) {
+  if (cached_avatar_images_loading_.contains(key)) {
     return nullptr;
   }
-  loading = true;
+  // `base::Unretained` is safe because `cached_avatar_images_loading_` is owned
+  // by `this`.
+  auto callback =
+      std::make_unique<base::CancelableOnceCallback<void(gfx::Image)>>(
+          base::BindOnce(&ProfileAttributesStorage::OnAvatarPictureLoaded,
+                         base::Unretained(this), profile_path, key));
+  base::OnceCallback<void(gfx::Image)> reply = callback->callback();
+  cached_avatar_images_loading_.emplace(key, std::move(callback));
 
   file_task_runner_->PostTaskAndReplyWithResult(
-      FROM_HERE, base::BindOnce(&ReadBitmap, image_path),
-      base::BindOnce(&ProfileAttributesStorage::OnAvatarPictureLoaded,
-                     weak_ptr_factory_.GetWeakPtr(), profile_path, key));
+      FROM_HERE, base::BindOnce(&ReadBitmap, image_path), std::move(reply));
   return nullptr;
 }
 bool ProfileAttributesStorage::IsGAIAPictureLoaded(
@@ -796,10 +851,13 @@ void ProfileAttributesStorage::SaveGAIAImageAtPath(
     const base::FilePath& image_path,
     const std::string& image_url_with_size) {
   cached_avatar_images_.erase(key);
+  cached_avatar_images_loading_.erase(key);
+  // `base::Unretained` is safe because the callback is stored in
+  // `pending_avatar_picture_saves_`, which is owned by `this`.
   SaveAvatarImageAtPath(
       profile_path, image, key, image_path,
       base::BindOnce(&ProfileAttributesStorage::OnGAIAPictureSaved,
-                     weak_ptr_factory_.GetWeakPtr(), image_url_with_size,
+                     base::Unretained(this), image_url_with_size,
                      profile_path));
 }
 
@@ -808,6 +866,8 @@ void ProfileAttributesStorage::DeleteGAIAImageAtPath(
     const std::string& key,
     const base::FilePath& image_path) {
   cached_avatar_images_.erase(key);
+  cached_avatar_images_loading_.erase(key);
+  pending_avatar_picture_saves_.erase(key);
   file_task_runner_->PostTask(FROM_HERE,
                               base::BindOnce(&DeleteBitmap, image_path));
   ProfileAttributesEntry* entry = GetProfileAttributesWithPath(profile_path);
@@ -992,7 +1052,7 @@ void ProfileAttributesStorage::NotifyProfileAiSubscriptionTierUpdated(
 
 std::string ProfileAttributesStorage::StorageKeyFromProfilePath(
     const base::FilePath& profile_path) const {
-  CHECK_EQ(user_data_dir_, profile_path.DirName(), base::NotFatalUntil::M162);
+  CHECK_EQ(user_data_dir_, profile_path.DirName(), base::NotFatalUntil::M165);
   return profile_path.BaseName().AsUTF8Unsafe();
 }
 
@@ -1076,13 +1136,21 @@ void ProfileAttributesStorage::SaveAvatarImageAtPath(
   }
 
   if (data->empty()) {
+    pending_avatar_picture_saves_.erase(key);
     LOG(ERROR) << "Failed to PNG encode the image.";
   } else {
+    // `base::Unretained` is safe because `pending_avatar_picture_saves_` is
+    // owned by `this`.
+    auto save_callback =
+        std::make_unique<base::CancelableOnceCallback<void(bool)>>(
+            base::BindOnce(&ProfileAttributesStorage::OnAvatarPictureSaved,
+                           base::Unretained(this), key, profile_path,
+                           std::move(callback)));
+    base::OnceCallback<void(bool)> reply = save_callback->callback();
+    pending_avatar_picture_saves_[key] = std::move(save_callback);
     file_task_runner_->PostTaskAndReplyWithResult(
         FROM_HERE, base::BindOnce(&SaveBitmap, std::move(data), image_path),
-        base::BindOnce(&ProfileAttributesStorage::OnAvatarPictureSaved,
-                       weak_ptr_factory_.GetWeakPtr(), key, profile_path,
-                       std::move(callback)));
+        std::move(reply));
   }
 }
 
@@ -1092,8 +1160,9 @@ ProfileAttributesEntry* ProfileAttributesStorage::InitEntryWithKey(
   base::FilePath path =
       user_data_dir_.Append(base::FilePath::FromUTF8Unsafe(key));
 
-  CHECK(!profile_attributes_entries_.contains(path.value()),
-        base::NotFatalUntil::M162);
+  // TODO(crbug.com/591452154): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!profile_attributes_entries_.contains(path.value()));
   ProfileAttributesEntry* new_entry =
       profile_attributes_entries_
           .emplace(path.value(), std::make_unique<ProfileAttributesEntry>())
@@ -1113,7 +1182,6 @@ void ProfileAttributesStorage::DownloadAvatars() {
 #endif
 }
 
-#if !BUILDFLAG(IS_ANDROID)
 void ProfileAttributesStorage::LoadGAIAPictureIfNeeded() {
   std::vector<ProfileAttributesEntry*> entries = GetAllProfilesAttributes();
   for (ProfileAttributesEntry* entry : entries) {
@@ -1128,7 +1196,6 @@ void ProfileAttributesStorage::LoadGAIAPictureIfNeeded() {
       entry->GetGAIAPicture();
   }
 }
-#endif
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
 void ProfileAttributesStorage::MigrateLegacyProfileNamesAndRecomputeIfNeeded() {
@@ -1170,7 +1237,7 @@ void ProfileAttributesStorage::OnAvatarPictureLoaded(
     const std::string& key,
     gfx::Image image) const {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-  cached_avatar_images_loading_[key] = false;
+  cached_avatar_images_loading_.erase(key);
   if (auto it = cached_avatar_images_.find(key);
       it != cached_avatar_images_.end()) {
     if (!it->second.IsEmpty() || image.IsEmpty()) {
@@ -1196,6 +1263,7 @@ void ProfileAttributesStorage::OnAvatarPictureSaved(
     base::OnceClosure callback,
     bool success) const {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+  pending_avatar_picture_saves_.erase(file_name);
   if (!success)
     return;
 

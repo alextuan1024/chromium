@@ -6,6 +6,7 @@
 #define COMPONENTS_PRINTING_RENDERER_PRINT_RENDER_FRAME_HELPER_H_
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "base/functional/callback.h"
@@ -29,6 +30,7 @@
 #include "printing/buildflags/buildflags.h"
 #include "printing/common/metafile_utils.h"
 #include "printing/mojom/print.mojom-forward.h"
+#include "third_party/blink/public/web/web_local_frame_observer.h"
 #include "third_party/blink/public/web/web_node.h"
 #include "third_party/blink/public/web/web_print_client.h"
 #include "third_party/blink/public/web/web_print_params.h"
@@ -105,6 +107,7 @@ class PrintRenderFrameHelper
     : public blink::WebPrintClient,
       public content::RenderFrameObserver,
       public content::RenderFrameObserverTracker<PrintRenderFrameHelper>,
+      public blink::WebLocalFrameObserver,
       public mojom::PrintRenderFrame {
  public:
   class Delegate {
@@ -150,6 +153,13 @@ class PrintRenderFrameHelper
 
   void SetWebDocumentCollectionCallbackForTest(
       PreviewDocumentTestCallback callback);
+
+  // Returns the PSL-derived registrable domain the print footer template
+  // receives for a `url_formatter::FormatUrl()`-shaped input, or an empty
+  // string when the host has no registrable domain (IP literal, bare host,
+  // chrome:// URLs, etc.).
+  static std::string GetFooterUrlRegistrableDomainForTesting(
+      const std::u16string& formatted_url);
 
  private:
   friend class PrintRenderFrameHelperPreviewTest;
@@ -250,6 +260,9 @@ class PrintRenderFrameHelper
       std::optional<blink::WebNavigationType> navigation_type) override;
   void DidFailProvisionalLoad() override;
   void DidFinishLoad() override;
+
+  // blink::WebLocalFrameObserver:
+  void OnFrameDetached() override;
   void DidFinishLoadForPrinting() override;
   void ScriptedPrint(bool user_initiated) override;
 

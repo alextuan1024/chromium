@@ -325,6 +325,14 @@ class AutocompleteController : public AutocompleteProviderListener,
     return provider_client_.get();
   }
 
+  // Returns whether the current autocomplete request is eligible to display
+  // mobile contextual suggestions.
+  bool CanShowMobileContextualSuggestions() const;
+
+  // Returns whether Lens action shown/CTR metrics should be suppressed because
+  // the Ask shortcut is fulfilled in Fusebox AI Mode rather than Lens.
+  virtual bool ShouldSuppressOpenLensActionMetrics() const;
+
   // This is a deprecated method of injecting an externally sourced
   // match into the result set, currently still needed only by iOS.
   size_t InjectAdHocMatch(AutocompleteMatch match);
@@ -357,6 +365,8 @@ class AutocompleteController : public AutocompleteProviderListener,
   FRIEND_TEST_ALL_PREFIXES(
       AutocompleteControllerTest,
       UpdateKeywordDescriptions_ContextualSearchSidePanelDescription);
+  FRIEND_TEST_ALL_PREFIXES(AutocompleteControllerTest,
+                           UpdateKeywordDescriptions_ExtensionAskType);
   FRIEND_TEST_ALL_PREFIXES(AutocompleteControllerTest,
                            FilterMatchesForInstantKeywordWithBareAt);
   FRIEND_TEST_ALL_PREFIXES(AutocompleteControllerTest,
@@ -462,8 +472,9 @@ class AutocompleteController : public AutocompleteProviderListener,
   void AttachActions();
 
   // Updates `result` to populate each match's `associated_keyword` if that
-  // match can show a keyword hint. `result` should be sorted by relevance
-  // before this is called.
+  // match can show a keyword hint, and prunes stale featured matches whose
+  // underlying engine or extension is no longer eligible. `result` should be
+  // sorted by relevance before this is called.
   void UpdateAssociatedKeywords(AutocompleteResult* result);
 
   // For each group of contiguous matches from the same TemplateURL, show the

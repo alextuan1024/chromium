@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,11 +56,13 @@
 #include "chrome/browser/ui/views/page_action/page_action_view_interface.h"
 #include "chrome/browser/ui/views/page_action/test_support/page_action_test_accessor.h"
 #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view.h"
+#include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/content_settings/browser/page_specific_content_settings.h"
+#include "components/contextual_search/input_state_model.h"
 #include "components/lens/lens_features.h"
 #include "components/omnibox/browser/aim_eligibility_service_features.h"
 #include "components/omnibox/browser/omnibox_prefs.h"
@@ -76,10 +79,13 @@
 #include "content/public/test/test_navigation_observer.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "services/device/public/cpp/geolocation/buildflags.h"
 #include "services/device/public/cpp/test/scoped_geolocation_overrider.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
+#include "third_party/omnibox_proto/input_type.pb.h"
+#include "third_party/omnibox_proto/searchbox_config.pb.h"
 #include "ui/actions/actions.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
@@ -94,6 +100,10 @@
 #include "ui/views/controls/focus_ring.h"
 #include "ui/views/test/views_test_utils.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
+#include "chrome/browser/permissions/system/system_permission_settings.h"
+#endif
 
 #if BUILDFLAG(IS_OZONE)
 #include "ui/ozone/public/ozone_platform.h"
@@ -849,19 +859,36 @@ class LocationBarViewAddContextButtonBrowserTest
   LocationBarViewAddContextButtonBrowserTest() {
     feature_list_.InitWithFeaturesAndParameters(
         /*enabled_features=*/
-        {{omnibox::internal::kWebUIOmniboxAimPopup,
-          {{omnibox::kShowToolsAndModels.name, "true"}}},
+        {{omnibox::internal::kWebUIOmniboxAimPopup, {}},
          {omnibox::internal::kWebUIOmniboxSimplification,
           {{omnibox::kWebUIOmniboxAimPopupAddContextButtonVariantParam.name,
             "inline"}}},
          {omnibox::internal::kWebUIOmniboxPopup, {}},
          {omnibox::kAimEnabled, {}}},
         /*disabled_features=*/{omnibox::kAimServerEligibilityEnabled,
-                               omnibox::kAimFuseboxEligibilityCheckEnabled,
-                               omnibox::kAimUsePecApi});
+                               omnibox::kAimFuseboxEligibilityCheckEnabled});
   }
 
   ~LocationBarViewAddContextButtonBrowserTest() override = default;
+
+ protected:
+  // Waits for the composebox `InputStateModel` and allows browser tabs, since
+  // the button needs an allowed input and these tests get no server config.
+  void AllowBrowserTabInput() {
+    LocationBarView* location_bar_view = GetLocationBarView();
+    contextual_search::InputStateModel* input_state_model = nullptr;
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      OmniboxPopupUI* popup_ui = location_bar_view->GetOmniboxPopupUI();
+      if (popup_ui && popup_ui->composebox_handler()) {
+        input_state_model = popup_ui->GetComposeboxInputStateModel();
+      }
+      return input_state_model != nullptr;
+    }));
+    omnibox::SearchboxConfig config;
+    config.add_input_type_configs()->set_input_type(
+        omnibox::InputType::INPUT_TYPE_BROWSER_TAB);
+    input_state_model->UpdateConfig(config);
+  }
 
  private:
   base::test::ScopedFeatureList feature_list_;
@@ -905,6 +932,8 @@ IN_PROC_BROWSER_TEST_F(LocationBarViewAddContextButtonBrowserTest,
   ASSERT_TRUE(aim_presenter);
   ASSERT_TRUE(base::test::RunUntil(
       [&]() { return aim_presenter->GetWebUIContent() != nullptr; }));
+
+  ASSERT_NO_FATAL_FAILURE(AllowBrowserTabInput());
 
   // The "Add Context" button does show up when the Omnibox popup is open.
   location_bar_view->FocusLocation(/*is_user_initiated=*/true,
@@ -950,6 +979,8 @@ IN_PROC_BROWSER_TEST_F(LocationBarViewAddContextButtonBrowserTest,
 
   // pref is initially true to show the button.
   prefs->SetBoolean(omnibox::kShowAiModeOmniboxButton, true);
+
+  ASSERT_NO_FATAL_FAILURE(AllowBrowserTabInput());
 
   // Force "Add content" button to show by focusing and typing.
   location_bar_view->FocusLocation(/*is_user_initiated=*/true,
@@ -1152,3 +1183,63 @@ IN_PROC_BROWSER_TEST_F(LocationBarViewBrowserTest,
               ui::ColorVariant(kColorOmniboxActionIcon));
   }
 }
+
+#if BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
+
+// Verifies that the E2E production call chain from OS-level permission changes
+// (e.g. system geolocation permission going from blocked to allowed) correctly
+// propagates to ContentSettingImageModel::Update() and updates the UI state.
+IN_PROC_BROWSER_TEST_F(LocationBarViewBrowserTest,
+                       GeolocationSystemPermissionTransitionsUpdateUI) {
+  device::ScopedGeolocationOverrider geo_override(0.0, 0.0);
+  std::optional<system_permission_settings::ScopedSettingsForTesting>
+      system_permission_override;
+  system_permission_override.emplace(ContentSettingsType::GEOLOCATION,
+                                     /*blocked=*/true);
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+  GURL url(embedded_test_server()->GetURL("/title1.html"));
+
+  auto* web_contents = browser()->GetTabStripModel()->GetActiveWebContents();
+
+  permissions::PermissionRequestManager::FromWebContents(web_contents)
+      ->set_auto_response_for_test(
+          permissions::PermissionRequestManager::AutoResponseType::ACCEPT_ALL);
+
+  EXPECT_TRUE(content::NavigateToURL(web_contents, url));
+  EXPECT_TRUE(content::WaitForLoadStop(web_contents));
+
+  content::RenderFrameHost* rfh = web_contents->GetPrimaryMainFrame();
+  EXPECT_EQ("received", EvalJs(rfh, R"(
+      new Promise(resolve => {
+        navigator.geolocation.getCurrentPosition(
+            () => resolve('received'), () => resolve('received'));
+      });
+  )"));
+
+  EXPECT_TRUE(IsContentSettingImageVisible(
+      ContentSettingImageModel::ImageType::kGeolocation));
+
+  ContentSettingImageView& icon_view = GetContentSettingImageView(
+      ContentSettingImageModel::ImageType::kGeolocation);
+
+  // When OS permission is blocked, it shows the blocked icon message.
+  EXPECT_EQ(icon_view.GetTooltipText(),
+            l10n_util::GetStringUTF16(IDS_BLOCKED_GEOLOCATION_MESSAGE));
+
+  // Transition to allowed.
+  system_permission_override.emplace(ContentSettingsType::GEOLOCATION,
+                                     /*blocked=*/false);
+
+  // In production, when the OS-level permission changes,
+  // `device::GeolocationSystemPermissionManager` notifies its observers.
+  // `LocationBarView::OnSystemPermissionUpdated` receives this notification and
+  // calls `UpdateContentSettingsIcons()`. We simulate that UI refresh here.
+  static_cast<LocationBar*>(GetLocationBarView())->UpdateContentSettingsIcons();
+
+  // The tooltip should update.
+  EXPECT_EQ(icon_view.GetTooltipText(),
+            l10n_util::GetStringUTF16(IDS_ALLOWED_GEOLOCATION_MESSAGE));
+}
+
+#endif  // BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)

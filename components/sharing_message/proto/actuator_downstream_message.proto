@@ -13,6 +13,15 @@ import "google/protobuf/any.proto";
 option java_multiple_files = true;
 option java_package = "org.chromium.components.sharing_message.proto";
 
+// These mirror the internal downstream transport message protos. Do not modify
+// without updating the corresponding protos.
+//
+// Wire compatibility:
+// Changes must be additive-only so older Chrome milestones remain compatible
+// with the server. Never renumber, reuse, or change the wire type of existing
+// field numbers or enum values. If removing a field or enum value, reserve its
+// number (and name).
+
 // Identifies the routing destination in the Chrome client of an
 // ActuatorDownstreamMessage.
 enum ActuatorDownstreamPayloadType {
@@ -42,6 +51,7 @@ message ActuatorDownstreamTypedPayload {
 
 // Information sent from OnePlatform or the server down to the Chrome client
 // over the active session stream or FCM.
+// Next ID: 5
 message ActuatorDownstreamMessage {
   // Unique identifier for the active agent session or task.
   string session_id = 1;
@@ -52,4 +62,9 @@ message ActuatorDownstreamMessage {
 
   // Typed payloads with the intended target feature handler in Chrome.
   repeated ActuatorDownstreamTypedPayload typed_payloads = 3;
+
+  // Every upstream `client_sequence_number` <= this value has been consumed by
+  // libchrome_transport: decrypted and delivered to the agent, or skipped
+  // (tombstone or resend timeout). Unset when nothing has been consumed yet.
+  optional int64 last_consumed_upstream_sequence_number = 4;
 }

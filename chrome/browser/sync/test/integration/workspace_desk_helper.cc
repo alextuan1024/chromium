@@ -4,6 +4,7 @@
 
 #include "chrome/browser/sync/test/integration/workspace_desk_helper.h"
 
+#include <ostream>
 #include <sstream>
 
 #include "base/check_op.h"
@@ -12,6 +13,9 @@
 #include "components/desks_storage/core/desk_model.h"
 #include "components/desks_storage/core/desk_model_observer.h"
 #include "components/desks_storage/core/desk_sync_service.h"
+#include "components/sync/base/data_type.h"
+#include "components/sync/service/sync_service.h"
+#include "components/sync/service/sync_service_impl.h"
 
 namespace workspace_desk_helper {
 
@@ -125,6 +129,18 @@ void DeskModelReadyChecker::EntriesAddedOrUpdatedRemotely(
 void DeskModelReadyChecker::EntriesRemovedRemotely(
     const std::vector<base::Uuid>& uuids) {
   CheckExitCondition();
+}
+
+DownloadStatusChecker::DownloadStatusChecker(
+    syncer::SyncServiceImpl* sync_service)
+    : SingleClientStatusChangeChecker(sync_service) {}
+
+DownloadStatusChecker::~DownloadStatusChecker() = default;
+
+bool DownloadStatusChecker::IsExitConditionSatisfied(std::ostream* os) {
+  *os << "Waiting for download status kUpToDate for WORKSPACE_DESK.";
+  return service()->GetDownloadStatusFor(syncer::WORKSPACE_DESK) ==
+         syncer::SyncService::DataTypeDownloadStatus::kUpToDate;
 }
 
 }  // namespace workspace_desk_helper

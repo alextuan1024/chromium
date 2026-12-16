@@ -37,6 +37,7 @@
 #include "chrome/browser/signin/chrome_signin_client_factory.h"
 #include "chrome/browser/signin/chrome_signin_client_test_util.h"
 #include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
+#include "chrome/browser/tab_list/mock_tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
@@ -46,8 +47,8 @@
 #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"  // nogncheck
 #include "chrome/test/user_education/mock_browser_user_education_interface.h"
 #include "components/feature_engagement/public/feature_constants.h"
-#include "third_party/lens_server_proto/search_communication.pb.h"
 #include "ui/actions/actions.h"  // nogncheck
+#include "ui/base/pointer/touch_ui_controller.h"
 #endif
 #include "chrome/browser/ui/webui/cr_components/searchbox/searchbox_handler.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
@@ -73,6 +74,7 @@
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/strings/grit/components_strings.h"
+#include "components/tabs/public/mock_tab_interface.h"
 #include "components/variations/scoped_variations_ids_provider.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents_delegate.h"
@@ -81,6 +83,7 @@
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/test_web_ui.h"
 #include "content/public/test/web_contents_tester.h"
+#include "extensions/buildflags/buildflags.h"
 #include "google_apis/gaia/gaia_auth_test_util.h"
 #include "google_apis/gaia/gaia_constants.h"
 #include "google_apis/gaia/gaia_urls.h"
@@ -97,12 +100,17 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
 #include "ui/gfx/image/image.h"
 #include "ui/webui/buildflags.h"
 #include "ui/webui/tracked_element/tracked_element_handler.h"
 #include "ui/webui/tracked_element/tracked_element_handler_document_singleton.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "third_party/lens_server_proto/search_communication.pb.h"
+#endif
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/device_info.h"
@@ -281,9 +289,13 @@ class FakeContextualTasksPermissionController
       toolbar_ui_api::mojom::LhsChipIdentifier identifier) override {}
   void OnChipCollapseAnimationEnded(
       toolbar_ui_api::mojom::LhsChipIdentifier identifier) override {}
+  void CompletePendingCollapseAnimations() override {
+    ++complete_pending_collapse_animations_count;
+  }
 
   // Arguments of the last `OnChipClicked()` call.
   int chip_clicked_count = 0;
+  int complete_pending_collapse_animations_count = 0;
   toolbar_ui_api::mojom::LhsChipIdentifier last_clicked_identifier =
       toolbar_ui_api::mojom::LhsChipIdentifier::kLocationIcon;
   bool last_clicked_is_mouse_interaction = false;
@@ -333,6 +345,10 @@ class MockToolbarPage : public contextual_tasks_toolbar::mojom::Page {
               (const std::string& full_name, const std::string& email),
               (override));
   MOCK_METHOD(void, SetSignedInAccountCount, (uint32_t count), (override));
+  MOCK_METHOD(void,
+              OnLayoutConstantsVersionChanged,
+              (uint32_t version),
+              (override));
 
   mojo::PendingRemote<contextual_tasks_toolbar::mojom::Page>
   BindAndGetRemote() {
@@ -423,7 +439,22 @@ class TestContextualTasksUI : public ContextualTasksUI {
     return ContextualTasksUI::GetInnerFrameUrl();
   }
 
+  void set_session_handle(
+      contextual_search::ContextualSearchSessionHandle* session_handle) {
+    session_handle_ = session_handle;
+  }
+
+  contextual_search::ContextualSearchSessionHandle*
+  GetOrCreateContextualSessionHandle() override {
+    if (session_handle_) {
+      return session_handle_;
+    }
+    return ContextualTasksUI::GetOrCreateContextualSessionHandle();
+  }
+
  private:
+  raw_ptr<contextual_search::ContextualSearchSessionHandle> session_handle_ =
+      nullptr;
   raw_ptr<contextual_tasks::ContextualTasksPanelController> panel_controller_ =
       nullptr;
   raw_ptr<BrowserWindowInterface> browser_window_ = nullptr;
@@ -560,6 +591,21 @@ class ContextualTasksUiTest : public ChromeRenderViewHostTestHarness {
   void TriggerOnInnerWebContentsCreated(ContextualTasksUI* controller,
                                         content::WebContents* inner) {
     controller->OnInnerWebContentsCreated(inner);
+  }
+
+  void SetTabInputsSupportedOnInit(ContextualTasksUI* controller,
+                                   bool supported) {
+    controller->are_tab_inputs_supported_on_init_ = supported;
+  }
+
+  void CallOnContextRetrievedForActiveTab(
+      ContextualTasksUI* controller,
+      base::WeakPtr<BrowserWindowInterface> browser,
+      int32_t tab_id,
+      const GURL& last_committed_url,
+      std::unique_ptr<contextual_tasks::ContextualTaskContext> context) {
+    controller->OnContextRetrievedForActiveTab(
+        browser, tab_id, last_committed_url, std::move(context));
   }
 
   std::unique_ptr<content::WebContents> embedded_web_contents_;
@@ -2161,7 +2207,36 @@ TEST_F(ContextualTasksUiTest, ContextualTasksToolbarUIServiceBindTest) {
     auto result = future.Take();
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result.value()->state);
-    EXPECT_TRUE(result.value()->update_stream.is_valid());
+    ASSERT_TRUE(result.value()->update_stream.is_valid());
+    EXPECT_EQ(fake_controller.complete_pending_collapse_animations_count, 1);
+
+    // Keep the first observer pipe alive while a second client queries initial
+    // state: pending collapse animations must not be force-completed while an
+    // active observer is still connected.
+    mojo::ScopedMessagePipeHandle live_observer_pipe =
+        result.value()->update_stream.PassPipe();
+    base::test::TestFuture<
+        base::expected<contextual_tasks_toolbar::mojom::InitialStatePtr,
+                       mojo_base::mojom::ErrorPtr>>
+        second_future;
+    remote->GetInitialState(second_future.GetCallback());
+    auto second_result = second_future.Take();
+    ASSERT_TRUE(second_result.has_value());
+    EXPECT_EQ(fake_controller.complete_pending_collapse_animations_count, 1);
+  }
+
+  // Once all previous observers disconnect (e.g. across a WebUI rebind), the
+  // next `GetInitialState()` settles any stranded mid-collapse animations.
+  task_environment()->RunUntilIdle();
+  {
+    base::test::TestFuture<
+        base::expected<contextual_tasks_toolbar::mojom::InitialStatePtr,
+                       mojo_base::mojom::ErrorPtr>>
+        rebind_future;
+    remote->GetInitialState(rebind_future.GetCallback());
+    auto rebind_result = rebind_future.Take();
+    ASSERT_TRUE(rebind_result.has_value());
+    EXPECT_EQ(fake_controller.complete_pending_collapse_animations_count, 2);
   }
 
   remote->OnChipClicked(
@@ -2190,6 +2265,40 @@ TEST_F(ContextualTasksUiTest, ContextualTasksToolbarUIServiceBindTest) {
   EXPECT_EQ(fake_controller.last_pointer_exited(),
             toolbar_ui_api::mojom::LhsChipIdentifier::kPermissionIndicator);
 }
+
+#if !BUILDFLAG(IS_ANDROID)
+TEST_F(ContextualTasksUiTest,
+       TouchUiChangeUpdatesToolbarLayoutConstantsVersion) {
+  ui::TouchUiController::TouchUiScoperForTesting touch_scoper(
+      /*touch_ui_enabled=*/false);
+
+  content::TestWebUI web_ui;
+  web_ui.set_web_contents(embedded_web_contents_.get());
+  ContextualTasksUI controller(&web_ui);
+
+  testing::NiceMock<MockContextualTasksToolbarPage> toolbar_page;
+  mojo::PendingRemote<contextual_tasks_toolbar::mojom::PageHandler>
+      handler_remote;
+  controller.CreatePageHandler(toolbar_page.BindAndGetRemote(),
+                               handler_remote.InitWithNewPipeAndPassReceiver());
+  toolbar_page.FlushForTesting();
+
+  EXPECT_CALL(toolbar_page, OnLayoutConstantsVersionChanged(1u)).Times(1);
+  touch_scoper.UpdateState(/*enabled=*/true);
+  toolbar_page.FlushForTesting();
+
+  // Rebinding a new toolbar `Page` remote pushes the current non-zero version.
+  testing::NiceMock<MockContextualTasksToolbarPage> rebound_toolbar_page;
+  mojo::PendingRemote<contextual_tasks_toolbar::mojom::PageHandler>
+      rebound_handler_remote;
+  EXPECT_CALL(rebound_toolbar_page, OnLayoutConstantsVersionChanged(1u))
+      .Times(1);
+  controller.CreatePageHandler(
+      rebound_toolbar_page.BindAndGetRemote(),
+      rebound_handler_remote.InitWithNewPipeAndPassReceiver());
+  rebound_toolbar_page.FlushForTesting();
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(ContextualTasksUiTest, SetThreadTitle_DispatchesToToolbarPage) {
   content::TestWebUI web_ui;
@@ -3815,9 +3924,6 @@ TEST_F(ContextualTasksUiTest, MoveTaskUiToNewTab_CallsUiService) {
   contextual_tasks_ui->MoveTaskUiToNewTab();
 }
 
-// MockToolbarPage and the toolbar page remote are desktop-only, so these tests
-// cannot be compiled on Android.
-#if !BUILDFLAG(IS_ANDROID)
 TEST_F(ContextualTasksUiTest, OnAiPageStatusChanged) {
   content::TestWebUI web_ui;
   web_ui.set_web_contents(embedded_web_contents_.get());
@@ -3844,7 +3950,6 @@ TEST_F(ContextualTasksUiTest, NotifyAiPageStatusChanged_Unbound_SafeNoOp) {
   auto contextual_tasks_ui = std::make_unique<ContextualTasksUI>(&web_ui);
   contextual_tasks_ui->NotifyAiPageStatusChanged(true);
 }
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(ContextualTasksUiTest, ShowThreadHistory_SafeNoOp) {
   content::TestWebUI web_ui;
@@ -4088,9 +4193,6 @@ TEST_F(ContextualTasksUiTest, OnLogoPointerDown_Legacy) {
   legacy_ui->OnLogoPointerDown();
 }
 
-// ContextualTasksUI::UpdateExpandButtonEnabled() only forwards to the toolbar
-// page on desktop, so this test would hang waiting on the mock on Android.
-#if !BUILDFLAG(IS_ANDROID)
 TEST_F(ContextualTasksUiTest, UpdateExpandButtonEnabled) {
   content::TestWebUI web_ui;
   web_ui.set_web_contents(embedded_web_contents_.get());
@@ -4121,7 +4223,6 @@ TEST_F(ContextualTasksUiTest, UpdateExpandButtonEnabled) {
   ui_interface->UpdateExpandButtonEnabled(false);
   run_loop_false.Run();
 }
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(ContextualTasksUiTest, CreateNewThread_NoPanelController_SafeNoOp) {
   content::TestWebUI web_ui;
@@ -4160,6 +4261,8 @@ TEST_F(ContextualTasksUiTest, CreateNewThread_Success_WithTaskId) {
       content::WebContentsTester::CreateTestWebContents(profile_, nullptr);
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
 
   base::Uuid task_id = base::Uuid::GenerateRandomV4();
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
@@ -4206,6 +4309,8 @@ TEST_F(ContextualTasksUiTest, CreateNewThread_Success_NoTaskId) {
       content::WebContentsTester::CreateTestWebContents(profile_, nullptr);
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
 
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
       .WillRepeatedly(Return(std::nullopt));
@@ -4249,6 +4354,8 @@ TEST_F(ContextualTasksUiTest,
           "&aep=48"));
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
       .WillRepeatedly(Return(std::nullopt));
 
@@ -4282,6 +4389,8 @@ TEST_F(ContextualTasksUiTest,
       ->NavigateAndCommit(GURL("https://www.google.com/search?udm=50&q=test"));
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
       .WillRepeatedly(Return(std::nullopt));
 
@@ -4312,6 +4421,8 @@ TEST_F(ContextualTasksUiTest, CreateNewThread_SecondClick_KeepsSourceAndAep) {
           "&aep=48"));
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
       .WillRepeatedly(Return(std::nullopt));
   EXPECT_CALL(*service_for_nav_, GetDefaultAiPageUrl())
@@ -4337,6 +4448,8 @@ TEST_F(ContextualTasksUiTest, CreateNewThread_LegacyUI_ClearsThreadTitle) {
       content::WebContentsTester::CreateTestWebContents(profile_, nullptr);
   EXPECT_CALL(mock_panel_controller, GetActiveWebContents())
       .WillRepeatedly(Return(active_web_contents.get()));
+  EXPECT_CALL(mock_panel_controller, GetToolbarWebContents())
+      .WillRepeatedly(Return(embedded_web_contents_.get()));
   EXPECT_CALL(mock_panel_controller, GetCurrentTask())
       .WillRepeatedly(Return(std::nullopt));
   EXPECT_CALL(*service_for_nav_, GetDefaultAiPageUrl())
@@ -6021,7 +6134,36 @@ TEST_F(ContextualTasksUiTest,
       nullptr);
 }
 
-#if !BUILDFLAG(IS_ANDROID)
+TEST_F(ContextualTasksUiTest,
+       GetContextualTasksLoadTimeData_IncludesDebugUiBordersEnabled) {
+  EXPECT_EQ(
+      ContextualTasksUIBase::GetContextualTasksLoadTimeData(profile_).FindBool(
+          "debugUiBordersEnabled"),
+      false);
+  EXPECT_EQ(
+      ContextualTasksUI::GetContextualTasksLoadTimeData(profile_).FindBool(
+          "debugUiBordersEnabled"),
+      false);
+
+  contextual_tasks::ContextualTasksUiService::
+      SetDebugUiBordersEnabledForProfile(profile_, true);
+  EXPECT_EQ(
+      ContextualTasksUIBase::GetContextualTasksLoadTimeData(profile_).FindBool(
+          "debugUiBordersEnabled"),
+      true);
+  EXPECT_EQ(
+      ContextualTasksUI::GetContextualTasksLoadTimeData(profile_).FindBool(
+          "debugUiBordersEnabled"),
+      true);
+
+  contextual_tasks::ContextualTasksUiService::
+      SetDebugUiBordersEnabledForProfile(profile_, false);
+  EXPECT_EQ(
+      ContextualTasksUIBase::GetContextualTasksLoadTimeData(profile_).FindBool(
+          "debugUiBordersEnabled"),
+      false);
+}
+
 TEST_F(ContextualTasksUiTest, ShowThreadHistory_NoPanelController_SafeNoOp) {
   content::TestWebUI web_ui;
   web_ui.set_web_contents(embedded_web_contents_.get());
@@ -6032,6 +6174,7 @@ TEST_F(ContextualTasksUiTest, ShowThreadHistory_NoPanelController_SafeNoOp) {
   controller.ShowThreadHistory();
 }
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 TEST_F(ContextualTasksUiTest, ShowThreadHistory_PostsOpenThreadsViewMessage) {
   content::TestWebUI web_ui;
   web_ui.set_web_contents(embedded_web_contents_.get());
@@ -6107,6 +6250,7 @@ TEST_F(
   ASSERT_TRUE(dispatched_message.has_value());
   EXPECT_TRUE(dispatched_message->has_open_threads_view());
 }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 TEST_F(ContextualTasksUiTest,
        GetContextualTasksLoadTimeData_BaseIncludesOverflowAndToolbarKeys) {
@@ -6255,7 +6399,6 @@ TEST_F(ContextualTasksUiTest, TrackedElementsRegistered_PostRearchitecture) {
   ASSERT_TRUE(handler);
   EXPECT_NE(handler->context(), ui::ElementContext());
 }
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 namespace {
 
@@ -6331,6 +6474,159 @@ TEST_F(ContextualTasksUiTest,
   auto state = future.Take();
   ASSERT_TRUE(state);
   EXPECT_TRUE(state->is_contextual_tasks_enabled);
+}
+
+TEST_F(ContextualTasksUiTest, IsWebUIEnabled_OffTheRecord) {
+  ContextualTasksUIConfig config;
+  Profile* otr_profile =
+      profile_->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  ASSERT_TRUE(otr_profile);
+
+#if BUILDFLAG(IS_ANDROID)
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitWithFeatures({kContextualTasksSidePanel},
+                                         {kAllowSignedOutUserInDesktopAndroid});
+    EXPECT_TRUE(config.IsWebUIEnabled(profile_));
+    EXPECT_FALSE(config.IsWebUIEnabled(otr_profile));
+  }
+  {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitWithFeatures(
+        {kContextualTasksSidePanel, kAllowSignedOutUserInDesktopAndroid}, {});
+    EXPECT_TRUE(config.IsWebUIEnabled(profile_));
+    EXPECT_TRUE(config.IsWebUIEnabled(otr_profile));
+  }
+#else
+  EXPECT_TRUE(config.IsWebUIEnabled(profile_));
+  EXPECT_TRUE(config.IsWebUIEnabled(otr_profile));
+#endif
+}
+
+TEST_F(ContextualTasksUiTest,
+       OnContextRetrievedForActiveTab_IgnoresCrossProfileSuggestion) {
+  ON_CALL(*service_for_nav_, IsAiUrl(_)).WillByDefault(Return(false));
+  const GURL kActiveUrl("https://active.example.com/");
+  const GURL kSuggestedUrl("https://suggested.example.com/");
+  const base::Uuid task_id = base::Uuid::GenerateRandomV4();
+
+  content::TestWebUI web_ui;
+  web_ui.set_web_contents(embedded_web_contents_.get());
+  TestContextualTasksUI controller(&web_ui);
+
+  testing::NiceMock<MockBrowserWindowInterface> mock_browser_window;
+  base::WeakPtrFactory<BrowserWindowInterface> browser_weak_factory(
+      &mock_browser_window);
+  ui::UnownedUserDataHost window_data_host;
+  ON_CALL(mock_browser_window, GetUnownedUserDataHost())
+      .WillByDefault(testing::ReturnRef(window_data_host));
+  ON_CALL(mock_browser_window, GetProfile())
+      .WillByDefault(testing::Return(profile_));
+  ON_CALL(mock_browser_window, GetWeakPtr())
+      .WillByDefault(testing::Return(browser_weak_factory.GetWeakPtr()));
+
+  testing::NiceMock<MockTabListInterface> mock_tab_list;
+  ui::ScopedUnownedUserData<TabListInterface> tab_list_registration(
+      window_data_host, mock_tab_list);
+
+  std::unique_ptr<content::WebContents> active_contents =
+      content::WebContentsTester::CreateTestWebContents(profile_, nullptr);
+  content::WebContentsTester::For(active_contents.get())
+      ->NavigateAndCommit(kActiveUrl);
+  tabs::MockTabInterface active_tab;
+  ON_CALL(active_tab, GetProfile()).WillByDefault(testing::Return(profile_));
+  ON_CALL(active_tab, GetContents())
+      .WillByDefault(testing::Return(active_contents.get()));
+  ON_CALL(mock_tab_list, GetActiveTab())
+      .WillByDefault(testing::Return(&active_tab));
+
+  testing::NiceMock<MockContextualTasksPanelController> mock_panel_controller;
+  ON_CALL(mock_panel_controller, IsPanelOpenForContextualTask())
+      .WillByDefault(testing::Return(true));
+  ON_CALL(mock_panel_controller, GetCurrentTask())
+      .WillByDefault(testing::Return(ContextualTask(task_id)));
+
+  testing::NiceMock<contextual_search::MockContextualSearchSessionHandle>
+      mock_session_handle;
+  controller.set_browser_window(&mock_browser_window);
+  controller.set_panel_controller(&mock_panel_controller);
+  controller.set_session_handle(&mock_session_handle);
+  controller.SetTaskId(task_id);
+  SetTabInputsSupportedOnInit(&controller, true);
+
+  auto mock_handler = std::make_unique<
+      testing::NiceMock<MockContextualTasksComposeboxHandler>>();
+  auto* mock_handler_ptr = mock_handler.get();
+  controller.SetComposeboxHandler(mock_handler_ptr);
+
+  TestingProfile other_profile;
+  std::unique_ptr<content::WebContents> foreign_contents =
+      content::WebContentsTester::CreateTestWebContents(&other_profile,
+                                                        nullptr);
+  content::WebContentsTester::For(foreign_contents.get())
+      ->NavigateAndCommit(kSuggestedUrl);
+  tabs::MockTabInterface foreign_tab;
+  ON_CALL(foreign_tab, GetProfile())
+      .WillByDefault(testing::Return(&other_profile));
+  ON_CALL(foreign_tab, GetContents())
+      .WillByDefault(testing::Return(foreign_contents.get()));
+
+  std::unique_ptr<content::WebContents> same_contents =
+      content::WebContentsTester::CreateTestWebContents(profile_, nullptr);
+  content::WebContentsTester::For(same_contents.get())
+      ->NavigateAndCommit(kSuggestedUrl);
+  tabs::MockTabInterface same_tab;
+  ON_CALL(same_tab, GetProfile()).WillByDefault(testing::Return(profile_));
+  ON_CALL(same_tab, GetContents())
+      .WillByDefault(testing::Return(same_contents.get()));
+
+  auto make_suggestion = [&](const tabs::TabInterface& tab) {
+    auto info = std::make_unique<SuggestedTabInfo>();
+    info->tab_id = tab.GetHandle().raw_value();
+    info->url = kSuggestedUrl;
+    return info;
+  };
+
+  // Foreign-profile suggestion is rejected by `GetTabForProfile()`, so the
+  // early-return preservation branch is skipped and the suggestion is cleared.
+  ON_CALL(*mock_handler_ptr, GetSelectedTabIds())
+      .WillByDefault(testing::Return(
+          std::vector<int32_t>{active_tab.GetHandle().raw_value(),
+                               foreign_tab.GetHandle().raw_value()}));
+  controller.GetAutoSuggestionManager()->SetCurrentSuggestion(
+      make_suggestion(foreign_tab));
+  EXPECT_CALL(*mock_handler_ptr, UpdateSuggestedTabContext(nullptr)).Times(1);
+  CallOnContextRetrievedForActiveTab(
+      &controller, mock_browser_window.GetWeakPtr(),
+      active_tab.GetHandle().raw_value(), kActiveUrl, /*context=*/nullptr);
+  EXPECT_EQ(controller.GetAutoSuggestionManager()->GetCurrentSuggestion(),
+            nullptr);
+  testing::Mock::VerifyAndClearExpectations(mock_handler_ptr);
+
+  // Positive control: a matching same-profile suggestion is preserved without
+  // clearing.
+  ON_CALL(*mock_handler_ptr, GetSelectedTabIds())
+      .WillByDefault(testing::Return(
+          std::vector<int32_t>{active_tab.GetHandle().raw_value(),
+                               same_tab.GetHandle().raw_value()}));
+  controller.GetAutoSuggestionManager()->SetCurrentSuggestion(
+      make_suggestion(same_tab));
+  EXPECT_CALL(*mock_handler_ptr, UpdateSuggestedTabContext(testing::_))
+      .Times(0);
+  CallOnContextRetrievedForActiveTab(
+      &controller, mock_browser_window.GetWeakPtr(),
+      active_tab.GetHandle().raw_value(), kActiveUrl, /*context=*/nullptr);
+  EXPECT_NE(controller.GetAutoSuggestionManager()->GetCurrentSuggestion(),
+            nullptr);
+  if (const auto* preserved =
+          controller.GetAutoSuggestionManager()->GetCurrentSuggestion()) {
+    EXPECT_EQ(preserved->tab_id, same_tab.GetHandle().raw_value());
+  }
+
+  controller.SetComposeboxHandler(nullptr);
+  controller.set_session_handle(nullptr);
+  controller.set_panel_controller(nullptr);
+  controller.set_browser_window(nullptr);
 }
 
 }  // namespace contextual_tasks

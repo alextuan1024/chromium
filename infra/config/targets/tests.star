@@ -495,6 +495,10 @@ targets.tests.gtest_test(
     name = "cast_shell_unittests",
 )
 
+targets.tests.gtest_test(
+    name = "cast_streaming_unittests",
+)
+
 targets.tests.junit_test(
     name = "cast_shell_junit_tests",
     label = "//chromecast/browser/android:cast_shell_junit_tests",
@@ -702,6 +706,36 @@ targets.tests.isolated_script_test(
         "--inverted-test-launcher-filter-file=../../third_party/blink/web_tests/TestLists/content_shell.filter",
     ],
     binary = "chrome_wpt_tests",
+)
+
+targets.tests.isolated_script_test(
+    name = "websocket_h3_content_shell_wpt_tests",
+    mixins = [
+        "has_native_resultdb_integration",
+        "blink_tests_write_run_histories",
+    ],
+    args = [
+        "--enable-websocket-h3",
+        "--flag-specific=websocket-h3",
+        "--num-retries=3",
+        "external/wpt/websockets",
+    ],
+    binary = "blink_wpt_tests",
+)
+
+targets.tests.isolated_script_test(
+    name = "websocket_h3_headless_shell_wpt_tests",
+    mixins = [
+        "has_native_resultdb_integration",
+    ],
+    args = [
+        "--enable-websocket-h3",
+        "--flag-specific=websocket-h3",
+        "--no-virtual-tests",
+        "--inverted-test-launcher-filter-file=../../third_party/blink/web_tests/TestLists/content_shell.filter",
+        "external/wpt/websockets",
+    ],
+    binary = "headless_shell_wpt",
 )
 
 targets.tests.isolated_script_test(
@@ -1056,6 +1090,13 @@ targets.tests.isolated_script_test(
 
 targets.tests.isolated_script_test(
     name = "devtools_node_unit_tests",
+    mixins = [
+        "has_native_resultdb_integration",
+    ],
+)
+
+targets.tests.isolated_script_test(
+    name = "devtools_script_tests",
     mixins = [
         "has_native_resultdb_integration",
     ],
@@ -1725,6 +1766,10 @@ targets.tests.gtest_test(
 )
 
 targets.tests.gtest_test(
+    name = "media_remoting_unittests",
+)
+
+targets.tests.gtest_test(
     name = "media_unittests_skia_graphite_dawn",
     args = [
         "--test-launcher-bot-mode",
@@ -1767,6 +1812,10 @@ targets.tests.isolated_script_test(
 
 targets.tests.gtest_test(
     name = "minidump_uploader_test",
+)
+
+targets.tests.gtest_test(
+    name = "mirroring_unittests",
 )
 
 targets.tests.isolated_script_test(
@@ -1924,6 +1973,30 @@ targets.tests.isolated_script_test(
         "--backends=cpu",
     ],
     binary = "litert_e2e_tests",
+)
+
+targets.tests.isolated_script_test(
+    name = "litert_conversation_e2e_tests_gpu",
+    mixins = [
+        "has_native_resultdb_integration",
+    ],
+    args = [
+        "--benchmark_binary_dir=./",
+        "--backends=gpu",
+    ],
+    binary = "litert_conversation_e2e_tests",
+)
+
+targets.tests.isolated_script_test(
+    name = "litert_conversation_e2e_tests_cpu",
+    mixins = [
+        "has_native_resultdb_integration",
+    ],
+    args = [
+        "--benchmark_binary_dir=./",
+        "--backends=cpu",
+    ],
+    binary = "litert_conversation_e2e_tests",
 )
 
 targets.tests.isolated_script_test(
@@ -2934,6 +3007,26 @@ targets.tests.isolated_script_test(
 )
 
 targets.tests.gpu_telemetry_test(
+    name = "webgl2_conformance_d3d11_passthrough_ganesh_tests",
+    telemetry_test_name = "webgl2_conformance",
+    mixins = [
+        "has_native_resultdb_integration",
+        "gpu_force_command_decoder_passthrough",
+        "gpu_force_angle_d3d11",
+        "gpu_force_skia_ganesh",
+        "gpu_force_high_performance_gpu",
+        "gpu_integration_test_webgl2_args",
+        "gpu_integration_test_common_args",
+        targets.mixin(
+            swarming = targets.swarming(
+                shards = 20,
+            ),
+        ),
+    ],
+    module_scheme = "flat",
+)
+
+targets.tests.gpu_telemetry_test(
     name = "webgl2_conformance_d3d11_passthrough_tests",
     telemetry_test_name = "webgl2_conformance",
     mixins = [
@@ -2943,6 +3036,13 @@ targets.tests.gpu_telemetry_test(
         "gpu_force_high_performance_gpu",
         "gpu_integration_test_webgl2_args",
         "gpu_integration_test_common_args",
+        targets.mixin(
+            swarming = targets.swarming(
+                # These tests currently take about an hour and fifteen minutes
+                # to run. Split them into roughly 5-minute shards.
+                shards = 20,
+            ),
+        ),
     ],
     module_scheme = "flat",
 )
@@ -3047,6 +3147,26 @@ targets.tests.gpu_telemetry_test(
 )
 
 targets.tests.gpu_telemetry_test(
+    name = "webgl_conformance_d3d11_passthrough_ganesh_tests",
+    telemetry_test_name = "webgl1_conformance",
+    mixins = [
+        "has_native_resultdb_integration",
+        "gpu_force_command_decoder_passthrough",
+        "gpu_force_angle_d3d11",
+        "gpu_force_skia_ganesh",
+        "gpu_force_high_performance_gpu",
+        "gpu_integration_test_webgl1_args",
+        "gpu_integration_test_common_args",
+        targets.mixin(
+            swarming = targets.swarming(
+                shards = 2,
+            ),
+        ),
+    ],
+    module_scheme = "flat",
+)
+
+targets.tests.gpu_telemetry_test(
     name = "webgl_conformance_d3d11_passthrough_tests",
     telemetry_test_name = "webgl1_conformance",
     mixins = [
@@ -3056,6 +3176,7 @@ targets.tests.gpu_telemetry_test(
         "gpu_force_high_performance_gpu",
         "gpu_integration_test_webgl1_args",
         "gpu_integration_test_common_args",
+        "legacy_gpu_webgl_conformance_shards",
     ],
     module_scheme = "flat",
 )
@@ -3592,6 +3713,13 @@ targets.tests.isolated_script_test(
 
 targets.tests.gtest_test(
     name = "zlib_unittests",
+)
+
+targets.tests.isolated_script_test(
+    name = "zucchini_dex_integration_test",
+    mixins = [
+        "has_native_resultdb_integration",
+    ],
 )
 
 targets.tests.gtest_test(

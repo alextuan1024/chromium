@@ -309,7 +309,8 @@ class HidServiceBaseTest : public testing::Test, public HidServiceTestHelper {
             /*creator_coep_reporter=*/nullptr,
             network::GetTestNetworkRestrictionsId(),
             mojo::PendingReceiver<blink::mojom::DedicatedWorkerHost>(),
-            net::StorageAccessApiStatus::kNone);
+            net::StorageAccessApiStatus::kNone, rfh->GetPermissionsPolicy(),
+            /*allow_parameter=*/network::ParsedPermissionsPolicy());
         dedicated_worker_host_->BindHidService(
             service_.BindNewPipeAndPassReceiver());
         break;
@@ -585,6 +586,94 @@ TEST_P(HidServiceTest, RequestDeviceWhenInactive) {
                          std::vector<blink::mojom::HidDeviceFilterPtr>(),
                          future.GetCallback());
   EXPECT_EQ(0u, future.Get().size());
+}
+
+// Verifies that an inactive document cannot open a connection to a device it
+// already has permission for.
+TEST_P(HidServiceTest, ConnectWhenInactive) {
+  if (GetParam() != kCreateUsingRenderFrameHost) {
+    return;
+  }
+  const auto& service = GetService(GetParam());
+
+  auto device_info = CreateDeviceWithOneReport();
+  ConnectDevice(*device_info);
+
+  auto* rfh =
+      static_cast<TestWebContents*>(web_contents_)->GetPrimaryMainFrame();
+  static_cast<RenderFrameHostImpl*>(rfh)->SetLifecycleState(
+      RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(rfh->IsActive());
+
+  ON_CALL(hid_delegate(), GetDeviceInfo)
+      .WillByDefault(Return(device_info.get()));
+  ON_CALL(hid_delegate(), HasDevicePermission).WillByDefault(Return(true));
+  EXPECT_CALL(hid_delegate(), IncrementConnectionCount).Times(0);
+
+  mojo::PendingRemote<device::mojom::HidConnectionClient> hid_connection_client;
+  connection_client()->Bind(
+      hid_connection_client.InitWithNewPipeAndPassReceiver());
+  TestFuture<mojo::PendingRemote<device::mojom::HidConnection>> future;
+  service->Connect(kTestGuid, std::move(hid_connection_client),
+                   future.GetCallback());
+  EXPECT_FALSE(future.Take());
+  CheckHidServiceConnectedState(GetParam(), false);
+}
+
+// Verifies that if a document becomes inactive while Connect() is in flight,
+// FinishConnect() drops the connection and decrements the active frame count.
+TEST_P(HidServiceTest, ConnectBecomesInactiveBeforeCompletion) {
+  if (GetParam() != kCreateUsingRenderFrameHost) {
+    return;
+  }
+  const auto& service = GetService(GetParam());
+
+  auto device_info = CreateDeviceWithOneReport();
+  ConnectDevice(*device_info);
+
+  auto* rfh = static_cast<RenderFrameHostImpl*>(
+      static_cast<TestWebContents*>(web_contents_)->GetPrimaryMainFrame());
+  ON_CALL(hid_delegate(), GetDeviceInfo)
+      .WillByDefault(Return(device_info.get()));
+  ON_CALL(hid_delegate(), HasDevicePermission).WillByDefault(Return(true));
+  EXPECT_CALL(hid_delegate(), IncrementConnectionCount).WillOnce([&]() {
+    rfh->SetLifecycleState(
+        RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  });
+  TestFuture<void> decrement_future;
+  EXPECT_CALL(hid_delegate(), DecrementConnectionCount).WillOnce([&]() {
+    decrement_future.SetValue();
+  });
+
+  mojo::PendingRemote<device::mojom::HidConnectionClient> hid_connection_client;
+  connection_client()->Bind(
+      hid_connection_client.InitWithNewPipeAndPassReceiver());
+  TestFuture<mojo::PendingRemote<device::mojom::HidConnection>> future;
+  service->Connect(kTestGuid, std::move(hid_connection_client),
+                   future.GetCallback());
+  EXPECT_FALSE(future.Take());
+  EXPECT_TRUE(decrement_future.Wait());
+  CheckHidServiceConnectedState(GetParam(), false);
+}
+
+// Verifies that an inactive document cannot revoke the origin's permission.
+TEST_P(HidServiceTest, ForgetWhenInactive) {
+  if (GetParam() != kCreateUsingRenderFrameHost) {
+    return;
+  }
+  const auto& service = GetService(GetParam());
+
+  auto* rfh =
+      static_cast<TestWebContents*>(web_contents_)->GetPrimaryMainFrame();
+  static_cast<RenderFrameHostImpl*>(rfh)->SetLifecycleState(
+      RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(rfh->IsActive());
+
+  EXPECT_CALL(hid_delegate(), RevokeDevicePermission).Times(0);
+
+  TestFuture<bool> future;
+  service->Forget(CreateDeviceWithOneReport(), future.GetCallback());
+  EXPECT_FALSE(future.Get());
 }
 
 TEST_P(HidServiceTest, OpenAndCloseHidConnection) {
@@ -1075,7 +1164,7 @@ TEST_P(HidServiceTest, Forget) {
         hid_delegate().OnPermissionRevoked(origin);
       });
   base::MockCallback<blink::mojom::HidService::ForgetCallback> forget_callback;
-  EXPECT_CALL(forget_callback, Run);
+  EXPECT_CALL(forget_callback, Run(true));
   EXPECT_CALL(hid_delegate(),
               DecrementConnectionCount(GetBrowserContext(service_creation_type),
                                        url::Origin::Create(GURL(kTestUrl))));
@@ -1903,9 +1992,9 @@ TEST_F(HidServiceServiceWorkerBrowserContextDestroyedTest, Forget) {
 
   DestroyBrowserContext();
   EXPECT_CALL(hid_delegate(), RevokeDevicePermission).Times(0);
-  base::RunLoop run_loop;
-  service_->Forget(std::move(device_info), run_loop.QuitClosure());
-  run_loop.Run();
+  TestFuture<bool> future;
+  service_->Forget(std::move(device_info), future.GetCallback());
+  EXPECT_FALSE(future.Get());
 }
 
 TEST_F(HidServiceServiceWorkerBrowserContextDestroyedTest, RejectOpaqueOrigin) {
@@ -1945,6 +2034,110 @@ TEST_F(HidServiceBaseTest, CreateBlockedWhenHidNotAllowedForFrame) {
   service.set_disconnect_handler(disconnect_future.GetCallback());
   ASSERT_TRUE(disconnect_future.Wait());
   EXPECT_FALSE(service.is_connected());
+}
+
+TEST_F(HidServiceBaseTest,
+       RemoveProtectedReportsSiblingCollectionsWithoutReportIds) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(features::kWebHidRecursiveFiltering);
+
+  // A device without report IDs where a vendor collection precedes a keyboard
+  // collection sharing report ID 0. Both collections should be pruned so the
+  // protected report is not exposed.
+  auto device_info = device::mojom::HidDeviceInfo::New();
+  auto vendor_collection = device::mojom::HidCollectionInfo::New();
+  vendor_collection->usage =
+      device::mojom::HidUsageAndPage::New(1, device::mojom::kPageVendor);
+  vendor_collection->collection_type =
+      device::mojom::kHIDCollectionTypeApplication;
+  vendor_collection->input_reports.push_back(
+      device::mojom::HidReportDescription::New());
+
+  auto keyboard_collection = device::mojom::HidCollectionInfo::New();
+  keyboard_collection->usage = device::mojom::HidUsageAndPage::New(
+      device::mojom::kGenericDesktopKeyboard,
+      device::mojom::kPageGenericDesktop);
+  keyboard_collection->collection_type =
+      device::mojom::kHIDCollectionTypeApplication;
+  keyboard_collection->input_reports.push_back(
+      device::mojom::HidReportDescription::New());
+
+  device_info->collections.push_back(std::move(vendor_collection));
+  device_info->collections.push_back(std::move(keyboard_collection));
+
+  HidService::RemoveProtectedReports(*device_info,
+                                     /*is_known_security_key=*/false,
+                                     /*is_fido_allowed=*/false);
+  EXPECT_TRUE(device_info->collections.empty());
+
+  // Unprotected sibling collections without report IDs should both remain.
+  auto unprotected_device = device::mojom::HidDeviceInfo::New();
+  auto vendor1 = device::mojom::HidCollectionInfo::New();
+  vendor1->usage =
+      device::mojom::HidUsageAndPage::New(1, device::mojom::kPageVendor);
+  vendor1->collection_type = device::mojom::kHIDCollectionTypeApplication;
+  vendor1->input_reports.push_back(device::mojom::HidReportDescription::New());
+
+  auto vendor2 = device::mojom::HidCollectionInfo::New();
+  vendor2->usage =
+      device::mojom::HidUsageAndPage::New(2, device::mojom::kPageVendor);
+  vendor2->collection_type = device::mojom::kHIDCollectionTypeApplication;
+  vendor2->input_reports.push_back(device::mojom::HidReportDescription::New());
+
+  unprotected_device->collections.push_back(std::move(vendor1));
+  unprotected_device->collections.push_back(std::move(vendor2));
+
+  HidService::RemoveProtectedReports(*unprotected_device,
+                                     /*is_known_security_key=*/false,
+                                     /*is_fido_allowed=*/false);
+  EXPECT_EQ(unprotected_device->collections.size(), 2u);
+}
+
+TEST_F(HidServiceBaseTest,
+       RemoveProtectedReportsSiblingCollectionsWithSharedReportId) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(features::kWebHidRecursiveFiltering);
+
+  // A device with numbered reports where a vendor collection declares report
+  // IDs 1 and 2, and a sibling keyboard collection also declares report ID 1.
+  // Report ID 1 should be removed from both collections while report ID 2
+  // remains exposed on the vendor collection.
+  auto device_info = device::mojom::HidDeviceInfo::New();
+  device_info->has_report_id = true;
+
+  auto vendor_collection = device::mojom::HidCollectionInfo::New();
+  vendor_collection->usage =
+      device::mojom::HidUsageAndPage::New(1, device::mojom::kPageVendor);
+  vendor_collection->collection_type =
+      device::mojom::kHIDCollectionTypeApplication;
+  auto vendor_report_1 = device::mojom::HidReportDescription::New();
+  vendor_report_1->report_id = 1;
+  auto vendor_report_2 = device::mojom::HidReportDescription::New();
+  vendor_report_2->report_id = 2;
+  vendor_collection->input_reports.push_back(std::move(vendor_report_1));
+  vendor_collection->input_reports.push_back(std::move(vendor_report_2));
+
+  auto keyboard_collection = device::mojom::HidCollectionInfo::New();
+  keyboard_collection->usage = device::mojom::HidUsageAndPage::New(
+      device::mojom::kGenericDesktopKeyboard,
+      device::mojom::kPageGenericDesktop);
+  keyboard_collection->collection_type =
+      device::mojom::kHIDCollectionTypeApplication;
+  auto keyboard_report_1 = device::mojom::HidReportDescription::New();
+  keyboard_report_1->report_id = 1;
+  keyboard_collection->input_reports.push_back(std::move(keyboard_report_1));
+
+  device_info->collections.push_back(std::move(vendor_collection));
+  device_info->collections.push_back(std::move(keyboard_collection));
+
+  HidService::RemoveProtectedReports(*device_info,
+                                     /*is_known_security_key=*/false,
+                                     /*is_fido_allowed=*/false);
+  ASSERT_EQ(device_info->collections.size(), 1u);
+  EXPECT_EQ(device_info->collections[0]->usage->usage_page,
+            device::mojom::kPageVendor);
+  ASSERT_EQ(device_info->collections[0]->input_reports.size(), 1u);
+  EXPECT_EQ(device_info->collections[0]->input_reports[0]->report_id, 2u);
 }
 
 TEST_P(HidServiceTest, ConnectionFailedWithoutPermission) {

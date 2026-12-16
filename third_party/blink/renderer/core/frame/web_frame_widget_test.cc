@@ -109,6 +109,28 @@ class CountingEventListener final : public NativeEventListener {
   int count_ = 0;
 };
 
+// Records, when the event is dispatched, whether the window's document is
+// active and its frame has transient user activation.
+class ActivationStateListener final : public NativeEventListener {
+ public:
+  void Invoke(ExecutionContext* context, Event*) override {
+    auto* window = To<LocalDOMWindow>(context);
+    fired_ = true;
+    document_active_ = window->document()->IsActive();
+    has_transient_activation_ =
+        LocalFrame::HasTransientUserActivation(window->GetFrame());
+  }
+
+  bool fired() const { return fired_; }
+  bool document_active() const { return document_active_; }
+  bool has_transient_activation() const { return has_transient_activation_; }
+
+ private:
+  bool fired_ = false;
+  bool document_active_ = false;
+  bool has_transient_activation_ = false;
+};
+
 // A LocalFrameHost that holds on to the EnterFullscreen() callback, so that
 // tests can decide when, and whether, the browser grants the request.
 class DeferredFullscreenLocalFrameHost : public FakeLocalFrameHost {
@@ -403,9 +425,10 @@ TEST_F(WebFrameWidgetSimTest,
   EXPECT_EQ(nullptr, Fullscreen::FullscreenElementFrom(document));
 }
 
-// Tests for requesting fullscreen on a new element while the exit from a
-// previous fullscreen element is still in flight to the browser. See
-// crbug.com/556640930.
+// Tests that control when, and whether, the browser replies to
+// EnterFullscreen(). Originally added for requesting fullscreen on a new
+// element while the exit from a previous fullscreen element is still in flight
+// to the browser. See crbug.com/556640930.
 class WebFrameWidgetFullscreenReenterTest : public WebFrameWidgetSimTest {
  protected:
   void SetUp() override {
@@ -605,6 +628,63 @@ TEST_F(WebFrameWidgetFullscreenReenterTest,
   EXPECT_TRUE(IsFullscreenGranted());
   EXPECT_EQ(3, fullscreen_change_listener_->count());
   EXPECT_EQ(1, fullscreen_error_listener_->count());
+}
+
+// The browser can reply to EnterFullscreen() after the WebView, and its
+// FullscreenController, are gone. The reply must be ignored.
+// See crbug.com/590054354.
+TEST_F(WebFrameWidgetFullscreenReenterTest, ReplyAfterWebViewClosed) {
+  // Keep the frame, which owns the remote that receives the reply, alive.
+  Persistent<LocalFrame> frame = GetDocument().GetFrame();
+  RequestFullscreen(*first_);
+
+  WebViewHelper().Reset();
+
+  // Deny: only the denial path touches FullscreenController. Use `frame_host_`
+  // directly, since ResolveEnterFullscreen() uses the closed WebView.
+  frame_host_.ResolveEnterFullscreen(/*granted=*/false);
+  test::RunPendingTasks();
+}
+
+// Script that runs while the WebView is closing (here a pagehide handler, run
+// when the main frame is detached) must not send an EnterFullscreen() request
+// to the browser.
+TEST_F(WebFrameWidgetFullscreenReenterTest, RequestWhileWebViewClosing) {
+  // Native listeners registered around the script handler, so that the test
+  // can tell that the handler really ran and could request fullscreen.
+  Persistent<ActivationStateListener> before =
+      MakeGarbageCollected<ActivationStateListener>();
+  Window().addEventListener(event_type_names::kPagehide, before, false);
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.onpagehide = () => "
+                      "document.getElementById('first').requestFullscreen();"));
+  Persistent<ActivationStateListener> after =
+      MakeGarbageCollected<ActivationStateListener>();
+  Window().addEventListener(event_type_names::kPagehide, after, false);
+  LocalFrame::NotifyUserActivation(
+      GetDocument().GetFrame(),
+      mojom::blink::UserActivationNotificationType::kTest);
+
+  WebViewHelper().Reset();
+  test::RunPendingTasks();
+
+  // The handler ran with an active document and transient user activation...
+  ASSERT_TRUE(before->fired());
+  EXPECT_TRUE(before->document_active());
+  EXPECT_TRUE(before->has_transient_activation());
+  // ...and requestFullscreen() passed its checks, since it consumes the
+  // activation only after asking the WebView to enter fullscreen.
+  ASSERT_TRUE(after->fired());
+  EXPECT_FALSE(after->has_transient_activation());
+
+  EXPECT_FALSE(frame_host_.HasPendingEnterFullscreen());
+  // If a request was sent anyway, resolve it so the test fails on the
+  // expectation above rather than on the mojo DCHECK for a dropped reply
+  // callback at teardown.
+  if (frame_host_.HasPendingEnterFullscreen()) {
+    frame_host_.ResolveEnterFullscreen(/*granted=*/false);
+    test::RunPendingTasks();
+  }
 }
 
 TEST_F(WebFrameWidgetSimTest, FrameSinkIdHitTestAPI) {
@@ -3698,14 +3778,14 @@ TEST_F(WebFrameWidgetAdditionalWindowingControlsTest, SetResizableTimeout) {
       base::Seconds(5);
   WebView().MainFrameViewWidget()->SetResizableRequested(/*resizable=*/false,
                                                          base::DoNothing());
-  WebView().MainFrameViewWidget()->OnResizableChanged(/*new_resizable=*/false);
+  WebView().MainFrameViewWidget()->SetResizable(/*resizable=*/false);
 
   base::MockOnceCallback<void(bool)> set_resizable_callback;
   EXPECT_CALL(set_resizable_callback, Run(false));
   WebView().MainFrameViewWidget()->SetResizableRequested(
       /*resizable=*/true, set_resizable_callback.Get());
   FastForwardBy(kWindowShowStateChangeTimeout + base::Seconds(1));
-  WebView().MainFrameViewWidget()->OnResizableChanged(/*new_resizable=*/true);
+  WebView().MainFrameViewWidget()->SetResizable(/*resizable=*/true);
 }
 
 class WebFrameWidgetUnboundedSimTest : public SimTest {
@@ -3804,17 +3884,50 @@ TEST_F(WebFrameWidgetUnboundedSimTest,
   EXPECT_FALSE(menu->IsUnboundedElementActive());
   EXPECT_EQ(menu->implicitAnchor(), nullptr);
 
-  // Non-anchored `position: fixed` unbounded elements also use the monitor
-  // work area (`(-550, -680, 1000, 800)` in widget DIPs) as their containing
-  // block rect.
+  // Non-anchored `position: fixed` unbounded elements resolve viewport-relative
+  // insets against the local viewport (`(0, 0, 400, 300)`), including with
+  // `position-try-fallbacks`, `align-self/justify-self: anchor-center` alone,
+  // `source` with default `position-anchor: normal`, or `anchor(..., fallback)`
+  // when no default anchor resolves.
   menu->setAttribute(
       html_names::kStyleAttr,
       AtomicString("position: fixed; left: 0px; top: 0px; width: 200px; "
                    "height: 100px; position-anchor: none; "
+                   "position-try-fallbacks: flip-block;"));
+  menu->showUnboundedElement(script_state,
+                             ShowUnboundedElementOptions::Create());
+  EXPECT_EQ(menu->LastSentUnboundedBounds(), gfx::Rect(0, 0, 200, 100));
+  menu->hideUnboundedElement(script_state);
+
+  menu->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString(
+          "position: fixed; inset: 0px; width: 200px; height: 100px; "
+          "position-anchor: normal; align-self: anchor-center; "
+          "justify-self: anchor-center; position-try-fallbacks: none;"));
+  menu->showUnboundedElement(script_state,
+                             ShowUnboundedElementOptions::Create());
+  EXPECT_EQ(menu->LastSentUnboundedBounds(), gfx::Rect(100, 100, 200, 100));
+  menu->hideUnboundedElement(script_state);
+
+  menu->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString("position: fixed; left: 10px; top: 20px; width: 200px; "
+                   "height: 100px; position-anchor: normal; "
+                   "position-try-fallbacks: none;"));
+  menu->showUnboundedElement(script_state, options);
+  EXPECT_EQ(menu->LastSentUnboundedBounds(), gfx::Rect(10, 20, 200, 100));
+  menu->hideUnboundedElement(script_state);
+
+  menu->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString("position: fixed; position-anchor: auto; "
+                   "left: anchor(left, 15px); top: anchor(bottom, 25px); "
+                   "width: 200px; height: 100px; "
                    "position-try-fallbacks: none;"));
   menu->showUnboundedElement(script_state,
                              ShowUnboundedElementOptions::Create());
-  EXPECT_EQ(menu->LastSentUnboundedBounds(), gfx::Rect(-550, -680, 200, 100));
+  EXPECT_EQ(menu->LastSentUnboundedBounds(), gfx::Rect(15, 25, 200, 100));
   menu->hideUnboundedElement(script_state);
 }
 

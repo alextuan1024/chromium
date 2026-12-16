@@ -42,6 +42,7 @@ source_set("ai") {
     sources += [
       "ai_embedding_gemma_v1_decision_model.h",
       "ai_language_model_decision_model.h",
+      "ai_laya_decision_model.h",
       "decision_model_prompt_builder.h",
       "decision_model_schema_compiler.h",
     ]
@@ -93,6 +94,7 @@ source_set("impl") {
     sources += [
       "ai_embedding_gemma_v1_decision_model.cc",
       "ai_language_model_decision_model.cc",
+      "ai_laya_decision_model.cc",
       "decision_model_prompt_builder.cc",
       "decision_model_schema_compiler.cc",
     ]
@@ -117,8 +119,10 @@ source_set("impl") {
     "//components/passage_embeddings/core",
     "//components/site_engagement/content",
     "//pdf:buildflags",
+    "//services/on_device_model/public/cpp",
     "//services/on_device_model/public/cpp:buildflags",
     "//skia",
+    "//third_party/abseil-cpp:absl",
     "//third_party/protobuf:protobuf_lite",
   ]
   if (!is_android) {
@@ -153,10 +157,7 @@ source_set("impl") {
     ]
   }
   if (enable_pdf) {
-    deps += [
-      "//components/pdf/browser",
-      "//components/pdf/common:constants",
-    ]
+    deps += [ "//components/pdf/browser" ]
   }
 }
 
@@ -190,11 +191,13 @@ source_set("unit_tests") {
     "ai_utils_unittest.cc",
     "semantic_embedder_spaces_unittest.cc",
   ]
+  deps = []
   if (!is_android) {
     sources += [
       "ai_embedding_gemma_v1_decision_model_unittest.cc",
       "ai_language_model_decision_model_unittest.cc",
       "ai_language_model_unittest.cc",
+      "ai_laya_decision_model_unittest.cc",
       "ai_proofreader_unittest.cc",
       "ai_rewriter_unittest.cc",
       "ai_semantic_embedder_service_launcher_unittest.cc",
@@ -203,8 +206,12 @@ source_set("unit_tests") {
       "decision_model_prompt_builder_unittest.cc",
       "decision_model_schema_compiler_unittest.cc",
     ]
+    deps += [
+      "//services/on_device_model/public/cpp",
+      "//services/on_device_model/public/cpp/test_support",
+    ]
   }
-  deps = [
+  deps += [
     ":ai",
     ":test_support",
     "//chrome/browser/component_updater",
@@ -260,6 +267,20 @@ if (!is_android) {
         "//ui/views",
         "//ui/views:test_support",
         "//url",
+      ]
+    }
+    if (use_on_device_model_service) {
+      sources += [ "ai_summarizer_ad_metrics_browsertest.cc" ]
+      deps += [
+        "//chrome/browser/optimization_guide",
+        "//chrome/browser/subresource_filter:test_support",
+        "//components/optimization_guide/core:manifest_broker_test_support",
+        "//components/optimization_guide/core:test_support",
+        "//components/page_load_metrics/browser:test_support",
+        "//components/subresource_filter/core/common:test_support",
+        "//components/ukm:test_support",
+        "//services/metrics/public/cpp:metrics_cpp",
+        "//services/on_device_model/public/cpp",
       ]
     }
   }

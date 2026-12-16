@@ -5,6 +5,7 @@
 #ifndef COMPONENTS_PASSWORD_MANAGER_CORE_BROWSER_PASSWORD_SUGGESTION_GENERATOR_H_
 #define COMPONENTS_PASSWORD_MANAGER_CORE_BROWSER_PASSWORD_SUGGESTION_GENERATOR_H_
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,9 +36,12 @@ using IsTriggeredOnPasswordForm =
 using IsCrossDomain = base::StrongAlias<class IsCrossDomainTag, bool>;
 
 extern const char kReauthPromoHistogramName[];
+inline constexpr char kTrustedVaultPromoHistogramName[] =
+    "PasswordManager.PasswordFilling.TrustedVaultPromo";
 
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
+// LINT.IfChange(PasswordFillingReauthPromoShown)
 enum class FillingReauthPromoShown {
   kNotShown,
   kShownWithOtherSuggestions,
@@ -45,6 +49,7 @@ enum class FillingReauthPromoShown {
 
   kMaxValue = kShownAlone
 };
+// LINT.ThenChange(/tools/metrics/histograms/metadata/password/enums.xml:PasswordFillingReauthPromoShown)
 
 // Helper class to generate password suggestions. Calls to the generation do not
 // modify the state of this class.
@@ -114,9 +119,13 @@ class PasswordSuggestionGenerator {
   // Returns a `kWebauthnPasskeyQrCode` suggestion if it should be shown on the
   // official Chrome Sign-in page guarded by a feature flag.
   std::optional<autofill::Suggestion> GetWebauthnInlineQrCodeSuggestion() const;
+  // Returns a `kPendingStateTrustedVaultError` suggestion if trusted vault
+  // error resolution is needed.
+  std::optional<autofill::Suggestion> GetTrustedVaultUnlockSuggestion() const;
 
  private:
   bool IsLastCommittedUrlCryptographic() const;
+  bool ShouldShowTrustedVaultUnlock() const;
 
   // If there are any fillable suggestions already in the list, append a "Manage
   // passwords" entry (and a preceding separator) to `suggestions`. If Passkeys

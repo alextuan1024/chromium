@@ -12,12 +12,12 @@ import {CrLitElement, nothing} from '//resources/lit/v3_0/lit.rollup.js';
 
 import {getCss} from './organizer_list_section.css.js';
 import {getHtml} from './organizer_list_section.html.js';
-import type {OrganizerAction, OrganizerListSectionClient, OrganizerListSectionDelegate} from './organizer_list_section_delegate.js';
+import type {OrganizerListSectionClient, OrganizerListSectionDelegate} from './organizer_list_section_delegate.js';
 import type {OrganizerListSectionHeaderElement} from './organizer_list_section_header.js';
 import {OrganizerSectionMenuOption} from './organizer_list_section_header.js';
 import type {HighlightableOrganizerListSectionItem, OrganizerListSectionItem, OrganizerListSectionItemElement} from './organizer_list_section_item.js';
 import type {BrowserProxy, SectionState} from './organizer_panel.mojom-webui.js';
-import {browserProxyFactory, SectionId} from './organizer_panel.mojom-webui.js';
+import {Action, browserProxyFactory, SectionId} from './organizer_panel.mojom-webui.js';
 import type {SearchOptions} from './search_utils.js';
 import {search} from './search_utils.js';
 
@@ -39,6 +39,25 @@ function getHistogramSectionName(sectionId: SectionId): string {
   }
 }
 // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:OrganizerSection)
+
+// LINT.IfChange(OrganizerAction)
+function getActionName(action: Action): string {
+  switch (action) {
+    case Action.kCloseTab:
+      return 'CloseTab';
+    case Action.kOpenCrossDeviceTab:
+      return 'OpenCrossDeviceTab';
+    case Action.kOpenRecentlyClosedEntry:
+      return 'OpenRecentlyClosedEntry';
+    case Action.kOpenTabGroup:
+      return 'OpenTabGroup';
+    case Action.kSwitchTab:
+      return 'SwitchTab';
+    default:
+      assertNotReachedCase(action);
+  }
+}
+// LINT.ThenChange(//chrome/browser/ui/webui/organizer_panel/organizer_panel.mojom:OrganizerAction)
 
 // LINT.IfChange(OrganizerSectionToggleAction)
 /**
@@ -81,7 +100,6 @@ export class OrganizerListSectionElement extends CrLitElement implements
         notify: true,
       },
       noAnimation_: {type: Boolean},
-      prefersReducedMotion_: {type: Boolean},
       showAll_: {type: Boolean},
       searchQuery: {type: String},
       filteredItems_: {type: Array},
@@ -98,7 +116,6 @@ export class OrganizerListSectionElement extends CrLitElement implements
   accessor items: Array<OrganizerListSectionItem<unknown>> = [];
   accessor expanded: boolean = true;
   protected accessor noAnimation_: boolean = false;
-  protected accessor prefersReducedMotion_: boolean = false;
   protected accessor showAll_: boolean = false;
   accessor searchQuery: string = '';
   private accessor filteredItems_:
@@ -112,12 +129,13 @@ export class OrganizerListSectionElement extends CrLitElement implements
   private activeDelegate_: OrganizerListSectionDelegate<unknown>|null = null;
   private browserProxy_: BrowserProxy = browserProxyFactory.getInstance();
   private sectionStateChangedListenerId_: number|null = null;
-  private reducedMotionQuery_: MediaQueryList|null = null;
-  private windowShownTimestamp_: number = performance.now();
   private loadPromise_: Promise<unknown> = Promise.resolve();
   // Generation identifier used to associate async reload results with the
   // current show/hide cycle.
   private loadGeneration_: number = 0;
+  // Generation identifier used to drop the results of outdated searches.
+  private filterGeneration_: number = 0;
+  private isClickPending_: boolean = false;
 
   private searchOptions_:
       SearchOptions<HighlightableOrganizerListSectionItem<unknown>> = {
@@ -134,8 +152,11 @@ export class OrganizerListSectionElement extends CrLitElement implements
                 // Map non-matchable parts to empty strings instead of filtering
                 // them out so highlight range indices stay aligned with
                 // `item.description`.
-                getter: item => item.description?.map(
-                    d => (d.matchable ?? true) ? d.text : ''),
+                getter:
+                    item => {
+                      return item.description?.map(
+                          d => (d.matchable ?? true) ? d.text : '');
+                    },
                 weight: 1,
               },
               {
@@ -146,18 +167,8 @@ export class OrganizerListSectionElement extends CrLitElement implements
             ],
       };
 
-  private onReducedMotionChange_: () => void = () => {
-    assert(this.reducedMotionQuery_ !== null);
-    this.prefersReducedMotion_ = this.reducedMotionQuery_.matches;
-  };
-
   override connectedCallback() {
     super.connectedCallback();
-    this.reducedMotionQuery_ =
-        window.matchMedia('(prefers-reduced-motion: reduce)');
-    this.prefersReducedMotion_ = this.reducedMotionQuery_.matches;
-    this.reducedMotionQuery_.addEventListener(
-        'change', this.onReducedMotionChange_);
     this.sectionStateChangedListenerId_ =
         this.browserProxy_.callbackRouter.onSectionsStateChanged.addListener(
             (sectionsState: Partial<Record<SectionId, SectionState>>) => {
@@ -169,10 +180,6 @@ export class OrganizerListSectionElement extends CrLitElement implements
   override disconnectedCallback() {
     super.disconnectedCallback();
     ++this.loadGeneration_;
-    assert(this.reducedMotionQuery_ !== null);
-    this.reducedMotionQuery_.removeEventListener(
-        'change', this.onReducedMotionChange_);
-    this.reducedMotionQuery_ = null;
     assert(this.sectionStateChangedListenerId_ !== null);
     this.browserProxy_.callbackRouter.removeListener(
         this.sectionStateChangedListenerId_);
@@ -193,7 +200,7 @@ export class OrganizerListSectionElement extends CrLitElement implements
     if (changedProperties.has('searchQuery') ||
         (changedProperties.has('items') &&
          (!this.isSearching_() ||
-          changedProperties.get('items')?.length !== this.items.length))) {
+          this.hasAddedOrRemovedItems_(changedProperties.get('items'))))) {
       this.updateFilteredItems_();
     }
 
@@ -228,10 +235,9 @@ export class OrganizerListSectionElement extends CrLitElement implements
     await this.updateComplete;
   }
 
-  // Called by the parent list when the panel becomes visible to reset the
-  // action-timing baseline and reload stale section data.
+  // Called by the parent list when the panel is reshown to reload stale section
+  // data.
   reload(): Promise<void> {
-    this.windowShownTimestamp_ = performance.now();
     this.loadSection_();
     return this.waitForLoadComplete();
   }
@@ -272,6 +278,8 @@ export class OrganizerListSectionElement extends CrLitElement implements
     this.expanded = state.expanded;
     this.showAll_ = state.showAll;
     await this.updateComplete;
+    await this.$.header.updateComplete;
+    await this.$.header.$.expandButton.updateComplete;
     this.noAnimation_ = false;
   }
 
@@ -284,7 +292,22 @@ export class OrganizerListSectionElement extends CrLitElement implements
     this.showAll_ = state.showAll;
   }
 
+  // Items updated in place keep their ID, so only a change in the count or the
+  // set of IDs means that items were added or removed. Items without an ID
+  // are treated as added.
+  // TODO(crbug.com/590490417): Make the ID required.
+  private hasAddedOrRemovedItems_(
+      previousItems?: Array<OrganizerListSectionItem<unknown>>): boolean {
+    if (previousItems?.length !== this.items.length) {
+      return true;
+    }
+    const previousIds = new Set(previousItems.map(item => item.id));
+    return this.items.some(
+        item => item.id === undefined || !previousIds.has(item.id));
+  }
+
   private async updateFilteredItems_() {
+    const generation = ++this.filterGeneration_;
     const query = this.searchQuery;
     if (query.length === 0) {
       this.filteredSearchQuery_ = '';
@@ -292,9 +315,8 @@ export class OrganizerListSectionElement extends CrLitElement implements
       return;
     }
     const filteredItems = await search(query, this.items, this.searchOptions_);
-    // Confirm that the search query hasn't changed before updating the filtered
-    // items.
-    if (this.searchQuery === query) {
+    // Drop the results if a newer search has started.
+    if (generation === this.filterGeneration_) {
       this.filteredSearchQuery_ = query;
       this.filteredItems_ = filteredItems;
     }
@@ -361,23 +383,42 @@ export class OrganizerListSectionElement extends CrLitElement implements
     return this.delegate?.getZeroState?.() ?? nothing;
   }
 
-  private recordActionMetrics_(action: OrganizerAction, index: number) {
-    const state = this.isSearching_() ? 'Filtered' : 'Unfiltered';
+  private recordActionMetrics_(action: Action, index: number) {
+    const isFiltered = this.isSearching_();
+    const state = isFiltered ? 'Filtered' : 'Unfiltered';
     chrome.metricsPrivate.recordSmallCount(
-        `Tabs.Organizer.WebUI.IndexOf${action}In${state}List`, index);
-    chrome.metricsPrivate.recordMediumTime(
-        `Tabs.Organizer.WebUI.TimeTo${action}In${state}List`,
-        Math.round(performance.now() - this.windowShownTimestamp_));
+        `Tabs.Organizer.WebUI.IndexOf${getActionName(action)}In${state}List`,
+        index);
+    this.browserProxy_.handler.recordTimeToAction(action, isFiltered);
   }
 
-  protected onItemClick_(e: Event) {
+  protected async onItemClick_(e: Event) {
+    if (this.isClickPending_) {
+      return;
+    }
     const target = e.currentTarget as OrganizerListSectionItemElement;
     assert(target.item);
     assert(this.delegate);
-    this.recordActionMetrics_(
-        this.delegate.getItemClickAction(), Number(target.dataset['index']));
-    this.delegate.onItemClick(target.item);
-    this.browserProxy_.handler.closePanel();
+    const generation = this.loadGeneration_;
+    this.isClickPending_ = true;
+    try {
+      this.recordActionMetrics_(
+          this.delegate.getItemClickAction(), Number(target.dataset['index']));
+      const clickPromise = this.delegate.onItemClick(target.item);
+      if (clickPromise) {
+        try {
+          await clickPromise;
+        } catch {
+          // Do not close the panel if the action RPC fails or disconnects.
+          return;
+        }
+      }
+      if (this.isConnected && generation === this.loadGeneration_) {
+        this.browserProxy_.handler.closePanel();
+      }
+    } finally {
+      this.isClickPending_ = false;
+    }
   }
 
   protected async onItemActionButtonClick_(e: CustomEvent<{
@@ -389,7 +430,7 @@ export class OrganizerListSectionElement extends CrLitElement implements
     assert(this.delegate);
     const itemElement = e.currentTarget as OrganizerListSectionItemElement;
     const action = this.delegate.getActionButtonClickAction?.();
-    if (action) {
+    if (action !== undefined) {
       this.recordActionMetrics_(action, Number(itemElement.dataset['index']));
     }
     await this.delegate.onItemActionButtonClicked?.(

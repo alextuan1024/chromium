@@ -11,11 +11,11 @@
 #include "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
 #include "components/autofill/core/browser/form_structure.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
+#include "components/autofill/core/browser/foundations/autofill_driver.h"
 #include "components/autofill/core/browser/foundations/autofill_manager.h"
 #include "components/autofill/core/browser/foundations/scoped_autofill_managers_observation.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/payments/payments_churned_users_metrics.h"
-#include "components/autofill/core/browser/ui/payments/payments_churned_users_ui_delegate.h"
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/autofill/core/common/autofill_prefs.h"
 #include "components/prefs/pref_service.h"
@@ -24,6 +24,17 @@
 #include "components/strike_database/strike_database.h"
 
 namespace autofill::payments {
+
+namespace {
+
+// Returns true if `driver` belongs to an outermost main frame (not a fenced
+// frame or other embedded frame tree) of the active page (not prerendered or
+// in the back/forward cache).
+bool IsPrimaryMainFrame(const AutofillDriver& driver) {
+  return driver.IsMain() && !driver.IsEmbedded() && driver.IsActive();
+}
+
+}  // namespace
 
 PaymentsChurnedUsersManager::PaymentsChurnedUsersManager(
     AutofillClient* autofill_client)
@@ -42,8 +53,11 @@ PaymentsChurnedUsersManager::~PaymentsChurnedUsersManager() = default;
 void PaymentsChurnedUsersManager::OnFieldTypesDetermined(
     AutofillManager& manager,
     FormGlobalId form,
-    AutofillManager::Observer::FieldTypeSource source,
-    bool small_forms_were_parsed) {
+    AutofillManager::Observer::FieldTypeSource source) {
+  if (!IsPrimaryMainFrame(manager.driver())) {
+    return;
+  }
+
   if (client_->IsOffTheRecord()) {
     autofill_metrics::LogPaymentsChurnedUsersUiShowResult(
         autofill_metrics::PaymentsChurnedUsersUiShowResult::kOffTheRecord);
@@ -118,13 +132,10 @@ void PaymentsChurnedUsersManager::OnFieldTypesDetermined(
 
       if (payments::PaymentsAutofillClient* payments_client =
               client_->GetPaymentsAutofillClient()) {
-        if (PaymentsChurnedUsersUiDelegate* ui_delegate =
-                payments_client->GetPaymentsChurnedUsersUiDelegate()) {
-          ui_delegate->ShowPaymentsChurnedUsersUI(
-              std::move(account_info),
-              base::BindOnce(&PaymentsChurnedUsersManager::OnUiClosed,
-                             weak_factory_.GetWeakPtr()));
-        }
+        payments_client->ShowPaymentsChurnedUsersUI(
+            std::move(account_info),
+            base::BindOnce(&PaymentsChurnedUsersManager::OnUiClosed,
+                           weak_factory_.GetWeakPtr()));
       }
     }
   }

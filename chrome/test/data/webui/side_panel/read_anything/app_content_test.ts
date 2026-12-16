@@ -3,13 +3,14 @@
 // found in the LICENSE file.
 import 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 
-import type {AppElement, BlockSelectionHighlighter, ContentController, NodeStore, SpeechController, SpEmptyStateElement} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
-import {AppStyleUpdater, BLOCK_HIGHLIGHT_SHOWN_CLASS, BLOCK_SELECTION_HIGHLIGHT_NAME, ContentType, ReadabilityImageClassifier, ReadAloudNode, ToolbarEvent, TranslationState} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import type {AppElement, BlockSelectionHighlighter, ContentController, LineFocusController, NodeStore, SpeechController, SpEmptyStateElement} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import {AppStyleUpdater, BLOCK_HIGHLIGHT_SHOWN_CLASS, BLOCK_SELECTION_HIGHLIGHT_NAME, ContentType, LineSpacing, ReadabilityImageClassifier, ReadAloudNode, ReadAnythingWebUiOwner, ToolbarEvent, TranslationState} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import {assertEquals, assertFalse, assertGT, assertStringContains, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 import {microtasksFinished, whenCheck} from 'chrome-untrusted://webui-test/test_util.js';
 
 import {emitEvent, setContent, setupAppTestEnvironment, setupBasicSpeech} from './common.js';
 import type {TestContentBrowserProxy} from './test_content_browser_proxy.js';
+import type {TestMetricsBrowserProxy} from './test_metrics_browser_proxy.js';
 import type {TestReadAloudModel} from './test_read_aloud_model.js';
 import type {TestVisualBrowserProxy} from './test_visual_browser_proxy.js';
 
@@ -18,6 +19,8 @@ suite('AppContent', () => {
   let blockSelectionHighlighter: BlockSelectionHighlighter;
   let contentBrowserProxy: TestContentBrowserProxy;
   let contentController: ContentController;
+  let lineFocusController: LineFocusController;
+  let metrics: TestMetricsBrowserProxy;
   let emptyState: SpEmptyStateElement;
   let speechController: SpeechController;
   let nodeStore: NodeStore;
@@ -30,6 +33,8 @@ suite('AppContent', () => {
     blockSelectionHighlighter = result.blockSelectionHighlighter;
     contentBrowserProxy = result.contentBrowserProxy;
     contentController = result.contentController;
+    lineFocusController = result.lineFocusController;
+    metrics = result.metrics;
     speechController = result.speechController;
     nodeStore = result.nodeStore;
     readAloudModel = result.readAloudModel;
@@ -423,6 +428,89 @@ suite('AppContent', () => {
 
       assertEquals(0, callCount, 'Should not be called after showLoading');
     });
+
+    test(
+        'coalesces content changes into one text location update', async () => {
+          let callCount = 0;
+          lineFocusController.onTextLocationsChange = () => {
+            callCount++;
+          };
+
+          app.onContentChange();
+          app.onContentChange();
+          app.onContentChange();
+          assertEquals(0, callCount, 'Should wait for requestAnimationFrame');
+
+          await new Promise(resolve => requestAnimationFrame(resolve));
+
+          assertEquals(1, callCount, 'Should only be called once');
+        });
+
+    test('cancels text location update on showLoading', async () => {
+      let callCount = 0;
+      lineFocusController.onTextLocationsChange = () => {
+        callCount++;
+      };
+
+      app.onContentChange();
+      app.showLoading();
+
+      await new Promise(resolve => requestAnimationFrame(resolve));
+
+      assertEquals(0, callCount, 'Should not be called after showLoading');
+    });
+
+    test('cancels text location update on empty content', async () => {
+      contentController.setState(ContentType.HAS_CONTENT);
+      let callCount = 0;
+      lineFocusController.onTextLocationsChange = () => {
+        callCount++;
+      };
+
+      app.onContentChange();
+      contentController.setEmpty();
+
+      await new Promise(resolve => requestAnimationFrame(resolve));
+
+      assertEquals(0, callCount, 'Should not be called after empty content');
+    });
+
+    test('cancels text location update on disconnect', async () => {
+      let callCount = 0;
+      lineFocusController.onTextLocationsChange = () => {
+        callCount++;
+      };
+
+      app.onContentChange();
+      app.disconnectedCallback();
+
+      await new Promise(resolve => requestAnimationFrame(resolve));
+
+      assertEquals(0, callCount, 'Should not be called after disconnect');
+    });
+
+    test(
+        'cancels pending text location update on synchronous update',
+        async () => {
+          let callCount = 0;
+          lineFocusController.onTextLocationsChange = () => {
+            callCount++;
+          };
+
+          app.onContentChange();
+          assertEquals(0, callCount, 'Should wait for requestAnimationFrame');
+
+          emitEvent(
+              app, ToolbarEvent.LINE_SPACING,
+              {detail: {data: LineSpacing.kStandard}});
+          assertEquals(1, callCount, 'Should update synchronously');
+
+          await new Promise(resolve => requestAnimationFrame(resolve));
+
+          assertEquals(
+              1, callCount,
+              'Should not run queued frame after synchronous update');
+        });
   });
 
   suite('on links toggle', () => {
@@ -627,10 +715,10 @@ suite('AppContent', () => {
       await microtasksFinished();
 
       const img = app.$.container.querySelector('img')!;
-      await whenCheck(
-          app.$.container,
-          () => img.classList.contains(
-              ReadabilityImageClassifier.FULL_WIDTH_CLASS));
+      await whenCheck(app.$.container, () => {
+        return img.classList.contains(
+            ReadabilityImageClassifier.FULL_WIDTH_CLASS);
+      });
       return img;
     }
 
@@ -655,6 +743,99 @@ suite('AppContent', () => {
       assertEquals(
           figure.clientWidth, Math.round(img.getBoundingClientRect().width));
     });
+  });
+
+  suite('pdf canvas image layout', () => {
+    setup(() => {
+      contentBrowserProxy.activeDistillationMethod =
+          contentBrowserProxy.distillationTypeScreen2x;
+      visualBrowserProxy.imagesEnabled = true;
+      visualBrowserProxy.pdf = true;
+      app.style.width = '600px';
+      app.style.height = '800px';
+    });
+
+    async function distillParagraphWithCanvas(
+        width: number, height: number,
+        scale: number): Promise<HTMLCanvasElement> {
+      contentBrowserProxy.rootId = 1;
+      contentBrowserProxy.htmlTagMap = {1: 'p', 3: 'img'};
+      contentBrowserProxy.childrenMap = {1: [2, 3]};
+      contentBrowserProxy.textContentMap = {2: 'grass:'};
+      contentBrowserProxy.imageBitmap = {
+        data: new Uint8ClampedArray(width * height * 4),
+        width,
+        height,
+        scale,
+      };
+
+      app.updateContent();
+      await microtasksFinished();
+      await contentController.onImageDownloaded(3);
+      await microtasksFinished();
+
+      const canvas = app.$.container.querySelector('canvas');
+      assertTrue(!!canvas);
+      return canvas;
+    }
+
+    test(
+        'renders narrow zoomed PDF canvas on its own line without upscaling',
+        async () => {
+          const width = 351;
+          const height = 467;
+          const scale = 0.376;
+          const canvas = await distillParagraphWithCanvas(width, height, scale);
+
+          assertEquals('block', getComputedStyle(canvas).display);
+          const p = app.$.container.querySelector('p')!;
+          const textRange = document.createRange();
+          textRange.selectNodeContents(p.firstChild!);
+          const textRect = textRange.getBoundingClientRect();
+          const canvasRect = canvas.getBoundingClientRect();
+
+          assertTrue(
+              canvasRect.top >= textRect.bottom - 1,
+              `Expected canvas top (${canvasRect.top}) >= text bottom (${
+                  textRect.bottom})`);
+          assertEquals(Math.round(width * scale), Math.round(canvasRect.width));
+          assertEquals(
+              Math.round(height * scale), Math.round(canvasRect.height));
+        });
+
+    test('clamps wide zoomed PDF canvas preserving aspect ratio', async () => {
+      const canvas = await distillParagraphWithCanvas(2000, 1000, 0.8);
+      const p = app.$.container.querySelector('p')!;
+      const canvasRect = canvas.getBoundingClientRect();
+
+      assertGT(2000 * 0.8, p.clientWidth);
+      assertEquals(p.clientWidth, Math.round(canvasRect.width));
+      assertEquals(
+          Math.round(canvasRect.width / 2), Math.round(canvasRect.height));
+    });
+
+    test('keeps small PDF icon canvas inline with text', async () => {
+      const canvas = await distillParagraphWithCanvas(48, 48, 1);
+
+      assertEquals('inline', getComputedStyle(canvas).display);
+    });
+
+    test(
+        'hides and restores block PDF canvas when toggling images',
+        async () => {
+          const canvas = await distillParagraphWithCanvas(351, 467, 0.376);
+          assertEquals('block', getComputedStyle(canvas).display);
+
+          // on -> off.
+          emitEvent(app, ToolbarEvent.IMAGES);
+          await microtasksFinished();
+          assertEquals('none', getComputedStyle(canvas).display);
+
+          // off -> on.
+          emitEvent(app, ToolbarEvent.IMAGES);
+          await microtasksFinished();
+          assertEquals('block', getComputedStyle(canvas).display);
+        });
   });
 
   suite('on speech active change', () => {
@@ -861,8 +1042,8 @@ suite('AppContent', () => {
       let scroller: HTMLElement;
       setup(() => {
         scroller = app.$.containerScroller;
-        visualBrowserProxy.onPresentationStateReceived.callListeners(
-            visualBrowserProxy.inImmersiveOverlayPresentationState);
+        visualBrowserProxy.onWebUiOwnerReceived.callListeners(
+            ReadAnythingWebUiOwner.kImmersiveOverlay);
       });
 
       test('mousemove toggles hover class', () => {
@@ -903,8 +1084,8 @@ suite('AppContent', () => {
       });
 
       test('mousemove does nothing if not in full page immersive mode', () => {
-        visualBrowserProxy.onPresentationStateReceived.callListeners(
-            visualBrowserProxy.inSidePanelPresentationState);
+        visualBrowserProxy.onWebUiOwnerReceived.callListeners(
+            ReadAnythingWebUiOwner.kSidePanel);
         scroller.getBoundingClientRect = () => {
           return {
             left: 0,
@@ -964,5 +1145,34 @@ suite('AppContent', () => {
       assertTrue(!!scrollOptions);
       assertEquals('smooth', scrollOptions.behavior);
     });
+  });
+
+  suite('visibility and logging', () => {
+    test(
+        'setIsShown controls logger hidden state independently of webUiOwner',
+        () => {
+          metrics.reset();
+
+          // Changing webUiOwner to kController alone does not hide the logger.
+          visualBrowserProxy.onWebUiOwnerReceived.callListeners(
+              ReadAnythingWebUiOwner.kController);
+          contentBrowserProxy.textContentMap = {2: 'Hello world'};
+          app.updateContent();
+          assertGT(metrics.getCallCount('recordCount'), 0);
+
+          // Hiding Reading Mode defers page structure logging even while
+          // kSidePanel still owns the WebUI.
+          metrics.reset();
+          visualBrowserProxy.onWebUiOwnerReceived.callListeners(
+              ReadAnythingWebUiOwner.kSidePanel);
+          visualBrowserProxy.setIsShown.callListeners(false);
+          contentBrowserProxy.textContentMap = {2: 'Updated while hidden'};
+          app.updateContent();
+          assertEquals(0, metrics.getCallCount('recordCount'));
+
+          // Showing Reading Mode flushes the deferred page structure logging.
+          visualBrowserProxy.setIsShown.callListeners(true);
+          assertGT(metrics.getCallCount('recordCount'), 0);
+        });
   });
 });

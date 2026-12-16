@@ -66,6 +66,9 @@ class ExtensionTestNotificationObserver {
     class ForwardingWebContentsObserver;
 
     // extensions::ProcessManagerObserver:
+    void OnExtensionFrameRegistered(
+        const ExtensionId& extension_id,
+        content::RenderFrameHost* render_frame_host) override;
     void OnExtensionFrameUnregistered(
         const ExtensionId& extension_id,
         content::RenderFrameHost* render_frame_host) override;
@@ -87,7 +90,7 @@ class ExtensionTestNotificationObserver {
             base::BindRepeating(&NotificationSet::OnWebContentsCreated,
                                 base::Unretained(this)));
 
-    std::map<content::WebContents*,
+    std::map<raw_ptr<content::WebContents>,
              std::unique_ptr<ForwardingWebContentsObserver>>
         web_contents_observers_;
   };

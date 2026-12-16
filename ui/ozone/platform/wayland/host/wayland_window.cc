@@ -61,6 +61,7 @@
 #include "ui/ozone/platform/wayland/host/wayland_subsurface.h"
 #include "ui/ozone/platform/wayland/host/wayland_surface.h"
 #include "ui/ozone/platform/wayland/host/wayland_tablet_seat.h"
+#include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
 #include "ui/ozone/platform/wayland/mojom/wayland_overlay_config.mojom.h"
 #include "ui/platform_window/common/platform_window_defaults.h"
 #include "ui/platform_window/wm/wm_drag_handler.h"
@@ -149,6 +150,12 @@ WaylandWindow::~WaylandWindow() {
     parent_window_->set_child_popup(nullptr);
   }
 
+  WaylandToplevelWindow* root =
+      GetRootParentWindow()->AsWaylandToplevelWindow();
+  base::WeakPtr<WaylandWindow> weak_root =
+      root && root != this ? root->AsWeakPtr() : nullptr;
+  const bool was_bubble_ancestor = weak_root && root->IsInBubbleAncestry(this);
+
   // `child_popup_` only tracks the most recently shown popup. Other windows
   // (e.g. hidden popups or popups that were replaced as `child_popup_`) may
   // still refer to this window as their parent.
@@ -179,6 +186,13 @@ WaylandWindow::~WaylandWindow() {
     if (connection_->SupportsTextInputFocus()) {
       focus_client_->OnTextInputFocusChanged(false);
     }
+  }
+
+  // `this` is no longer in the window manager, so `root`'s destructor can't
+  // reset `parent_window_` if `SetActiveBubble()` destroys `root`.
+  parent_window_ = nullptr;
+  if (was_bubble_ancestor && weak_root) {
+    root->SetActiveBubble(nullptr);
   }
 }
 
@@ -244,60 +258,7 @@ void WaylandWindow::AddBubble(WaylandBubble* window) {
 }
 
 void WaylandWindow::RemoveBubble(WaylandBubble* window) {
-  if (active_bubble_ == window) {
-    active_bubble_ = nullptr;
-    if (IsActive()) {
-      auto weak_this = AsWeakPtr();
-      delegate()->OnActivationChanged(true);
-      if (!weak_this) {
-        return;
-      }
-    }
-  }
-  auto it = std::find(child_bubbles_.begin(), child_bubbles_.end(), window);
-  if (it != child_bubbles_.end()) {
-    child_bubbles_.erase(it);
-  }
-}
-
-void WaylandWindow::ActivateBubble(WaylandBubble* window) {
-  CHECK(!window || std::ranges::contains(child_bubbles_, window));
-  CHECK(!window || (window->AsWaylandBubble() &&
-                    window->AsWaylandBubble()->activatable()));
-  if (active_bubble_ == window) {
-    return;
-  }
-
-  base::WeakPtr<WaylandWindow> weak_window =
-      window ? window->AsWeakPtr() : nullptr;
-
-  if (active_bubble_) {
-    auto weak_this = AsWeakPtr();
-    active_bubble_->delegate()->OnActivationChanged(false);
-    if (!weak_this) {
-      return;
-    }
-  }
-
-  if (window && !weak_window) {
-    return;
-  }
-
-  active_bubble_ = window;
-
-  if (active_bubble_) {
-    auto weak_this = AsWeakPtr();
-    delegate()->OnActivationChanged(false);
-    if (!weak_this) {
-      return;
-    }
-    if (active_bubble_) {
-      active_bubble_->delegate()->OnActivationChanged(true);
-    }
-  } else {
-    auto weak_this = AsWeakPtr();
-    delegate()->OnActivationChanged(IsActive());
-  }
+  std::erase(child_bubbles_, window);
 }
 
 wl::Object<wl_subsurface> WaylandWindow::RemoveChildSubsurface(
@@ -590,6 +551,9 @@ void WaylandWindow::ClearInFlightRequestsSerial() {
   for (auto& request : in_flight_requests_) {
     request.serial = -1;
   }
+  for (auto& [state, serial, force] : reentrant_requests_) {
+    serial = -1;
+  }
 }
 
 void WaylandWindow::OnFrameCommitted(int64_t seq) {
@@ -787,13 +751,9 @@ PlatformWindowState WaylandWindow::GetPlatformWindowState() const {
   return applied_state().window_state;
 }
 
-void WaylandWindow::Activate() {
-  ActivateBubble(nullptr);
-}
+void WaylandWindow::Activate() {}
 
-void WaylandWindow::Deactivate() {
-  ActivateBubble(nullptr);
-}
+void WaylandWindow::Deactivate() {}
 
 void WaylandWindow::SetUseNativeFrame(bool use_native_frame) {
   // Do nothing here since only shell surfaces can handle server-side
@@ -971,20 +931,14 @@ uint32_t WaylandWindow::DispatchEvent(const PlatformEvent& native_event) {
   }
 
   if (event->IsKeyEvent()) {
-    if (active_bubble()) {
+    auto* root = GetRootParentWindow();
+    if (auto* toplevel = root->AsWaylandToplevelWindow();
+        toplevel && toplevel->active_bubble()) {
       // Typically wl_keyboard.enter and leave are not called for
-      // wl_subsurfaces. So automatically dispatch to active_bubble() as they
-      // need it to traverse menu options, or type in text boxes.
-      auto* bubble = active_bubble();
-      while (bubble->active_bubble()) {
-        bubble = bubble->active_bubble();
-      }
-      return bubble->DispatchEventToDelegate(event);
-    } else {
-      // When no active_bubble present, dispatch all keyboard events to the root
-      // window.
-      return GetRootParentWindow()->DispatchEventToDelegate(event);
+      // wl_subsurfaces, so route key events to the active subsurface bubble.
+      return toplevel->active_bubble()->DispatchEventToDelegate(event);
     }
+    return root->DispatchEventToDelegate(event);
   }
 
   return DispatchEventToDelegate(event);
@@ -1262,24 +1216,8 @@ WaylandWindow* WaylandWindow::GetRootParentWindow() {
   return parent_window_ ? parent_window_->GetRootParentWindow() : this;
 }
 
-void WaylandWindow::OnEnteredOutput() {
-  // Wayland does weird things for menus so instead of tracking outputs that
-  // we entered or left, we take that from the parent window and ignore this
-  // event.
-  if (AsWaylandPopup()) {
-    return;
-  }
-  OnEnteredOutputScaleChanged();
-}
-
-void WaylandWindow::OnLeftOutput() {
-  // Wayland does weird things for menus so instead of tracking outputs that
-  // we entered or left, we take that from the parent window and ignore this
-  // event.
-  if (AsWaylandPopup()) {
-    return;
-  }
-  OnEnteredOutputScaleChanged();
+const WaylandWindow* WaylandWindow::GetRootParentWindow() const {
+  return parent_window_ ? parent_window_->GetRootParentWindow() : this;
 }
 
 WaylandWindow* WaylandWindow::GetTopMostChildWindow() {
@@ -1330,6 +1268,8 @@ bool WaylandWindow::IsSuspended() const {
   return false;
 }
 
+void WaylandWindow::OnFrameCallbackOcclusionChanged() {}
+
 WaylandBubble* WaylandWindow::AsWaylandBubble() {
   return nullptr;
 }
@@ -1339,6 +1279,10 @@ WaylandPopup* WaylandWindow::AsWaylandPopup() {
 }
 
 WaylandToplevelWindow* WaylandWindow::AsWaylandToplevelWindow() {
+  return nullptr;
+}
+
+const WaylandToplevelWindow* WaylandWindow::AsWaylandToplevelWindow() const {
   return nullptr;
 }
 
@@ -1592,6 +1536,9 @@ void WaylandWindow::ProcessPendingConfigureState(uint32_t serial) {
   if (pending_configure_state_.tiled_edges.has_value()) {
     state.tiled_edges = pending_configure_state_.tiled_edges.value();
   }
+  if (pending_configure_state_.wm_capabilities.has_value()) {
+    state.wm_capabilities = pending_configure_state_.wm_capabilities.value();
+  }
 
   if (state.bounds_dip.IsEmpty() &&
       GetPlatformWindowState() == PlatformWindowState::kMinimized &&
@@ -1729,22 +1676,22 @@ void WaylandWindow::RequestState(PlatformWindowDelegate::State state,
       .state = state, .serial = serial, .from_client = serial == -1};
   if (in_flight_requests_.empty()) {
     in_flight_requests_.push_back(req);
-  } else {
-    // Propagate largest serial number so far, if we have one, since we
-    // can have configure requests with no serial number (value -1).
-    req.serial = std::max(req.serial, in_flight_requests_.back().serial);
-
-    if (!in_flight_requests_.back().applied) {
-      // If the last request has not been applied yet, overwrite it since
-      // there's no point in requesting an old state.
-      in_flight_requests_.back() = req;
-    } else if (in_flight_requests_.back().state == req.state) {
-      // If we already asked for this configure state, we can send back a higher
-      // wayland serial for ack while needing a lower viz_seq.
-      in_flight_requests_.back().serial = req.serial;
-    } else {
-      in_flight_requests_.push_back(req);
+  } else if (!in_flight_requests_.back().applied) {
+    // Overwriting an unapplied request: preserve its configure serial if the
+    // replacement is client-initiated (serial == -1). Otherwise the newer
+    // server configure supersedes it regardless of numeric serial ordering.
+    if (req.serial == -1) {
+      req.serial = in_flight_requests_.back().serial;
     }
+    in_flight_requests_.back() = req;
+  } else if (in_flight_requests_.back().state == req.state) {
+    // The state is already applied; adopt the newer configure serial so it is
+    // acked when that frame latches.
+    if (req.serial != -1) {
+      in_flight_requests_.back().serial = req.serial;
+    }
+  } else {
+    in_flight_requests_.push_back(req);
   }
 
   MaybeApplyLatestStateRequest(force);
@@ -1780,24 +1727,32 @@ void WaylandWindow::ProcessSequencePoint(int64_t viz_seq) {
     return;
   }
 
-  if (UseTestConfigForPlatformWindows()) {
-    const auto end = std::next(iter);
-    for (auto i = in_flight_requests_.begin(); i != end; ++i) {
-      // We need to set `latest_latched_viz_seq_for_testing_` to the highest viz
-      // seq for all requests at or before the last request we latch.
+  // Find the latest configure serial among all requests latched by this
+  // sequence point, as later client-initiated requests have serial == -1.
+  int64_t serial_to_ack = -1;
+  const auto end = std::next(iter);
+  for (auto i = in_flight_requests_.begin(); i != end; ++i) {
+    if (i->serial != -1) {
+      serial_to_ack = i->serial;
+    }
+    if (UseTestConfigForPlatformWindows()) {
+      // Set `latest_latched_viz_seq_for_testing_` to the highest viz seq for
+      // all requests at or before the last request latched.
       latest_latched_viz_seq_for_testing_ =
           std::max(i->viz_seq, latest_latched_viz_seq_for_testing_);
     }
   }
 
   // Latch the latest state which was actually applied.
+  StateRequest latched_req = *iter;
+  latched_req.serial = serial_to_ack;
   auto weak_this = AsWeakPtr();
-  LatchStateRequest(*iter);
+  LatchStateRequest(latched_req);
   if (!weak_this) {
     return;
   }
 
-  in_flight_requests_.erase(in_flight_requests_.begin(), ++iter);
+  in_flight_requests_.erase(in_flight_requests_.begin(), end);
 
   // Now a new state is latched we may want to apply previously throttled
   // requests.
@@ -1970,7 +1925,12 @@ void WaylandWindow::MaybeApplyLatestStateRequest(bool force) {
   auto reentrant_requests = std::move(reentrant_requests_);
   reentrant_requests_.clear();
   for (const auto& [req_state, req_serial, req_force] : reentrant_requests) {
+    // Each replayed request may call `OnStateUpdate()`, which may destroy
+    // `this`.
     RequestState(req_state, req_serial, req_force);
+    if (!weak_this) {
+      return;
+    }
   }
 
   // If we have state requests which don't require synchronization to latch, or
@@ -1980,6 +1940,9 @@ void WaylandWindow::MaybeApplyLatestStateRequest(bool force) {
   // to re-map -1 to a large number to handle GPU process crashes.
   constexpr int64_t kLatchAllWithoutVizSeq = -2;
   ProcessSequencePoint(kLatchAllWithoutVizSeq);
+  if (!weak_this) {
+    return;
+  }
 
   // Latch in tests immediately if the test config is set.
   // Otherwise, such tests as interactive_ui_tests fail.
@@ -2017,6 +1980,20 @@ int64_t WaylandWindow::GetVizSequenceIdForLatchedState() const {
 
 void WaylandWindow::SetLatchImmediately(bool latch_immediately) {
   latch_immediately_for_testing_ = latch_immediately;
+}
+
+void WaylandWindow::ActivateWithinToplevel() {
+  auto* root = GetRootParentWindow()->AsWaylandToplevelWindow();
+  if (!root || (!root->IsActive() && !root->active_bubble())) {
+    return;
+  }
+  if (auto* bubble = AsWaylandBubble()) {
+    if (bubble->IsVisible() && bubble->activatable()) {
+      root->SetActiveBubble(bubble);
+    }
+  } else if (this == root || root->IsInBubbleAncestry(this)) {
+    root->SetActiveBubble(nullptr);
+  }
 }
 
 void WaylandWindow::ForceApplyWindowStateDoNotUse(

@@ -35,6 +35,7 @@ static_library("phonehub") {
     "//ash/constants",
     "//ash/public/cpp",
     "//base",
+    "//chrome/browser:browser_process",
     "//chrome/browser/ash/device_sync",
     "//chrome/browser/ash/login/session",
     "//chrome/browser/ash/multidevice_setup",
@@ -57,6 +58,7 @@ static_library("phonehub") {
     "//components/sync_sessions",
     "//components/ukm:ukm_recorder",
     "//components/user_manager",
+    "//services/network/public/cpp",
     "//ui/gfx",
   ]
 
@@ -85,8 +87,8 @@ source_set("unit_tests") {
     "//chrome/browser/ui/ash/holding_space",
     "//chrome/browser/ui/ash/holding_space:test_support",
     "//chrome/common",
-    "//chrome/test:test_support",
     "//chrome/test/base:testing_browser_process",
+    "//chrome/test/base:testing_profile",
     "//chromeos/ash/components/browser_context_helper",
     "//chromeos/ash/components/multidevice:test_support",
     "//chromeos/ash/components/phonehub",
@@ -106,6 +108,7 @@ source_set("unit_tests") {
     "//components/sync:test_support",
     "//components/sync/base:features",
     "//components/sync_sessions",
+    "//components/sync_sessions:test_support",
     "//components/user_manager",
     "//content/test:test_support",
     "//skia",

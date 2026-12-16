@@ -335,6 +335,9 @@ class JniObject:
     self.module_name = module_name
     self.proxy_interface = parsed_file.proxy_interface
     self.proxy_visibility = parsed_file.proxy_visibility
+    self.java_type = java_types.JavaType(
+        java_class=self.java_class,
+        generics=self.type_resolver.type_params.get_types())
 
     # These are different only for legacy reasons.
     if from_javap:
@@ -417,10 +420,13 @@ class JniObject:
     type_by_class = {}
 
     def collect(t):
+      if t.is_safe_pointer():
+        return
+      if t.java_class and t.java_class.is_generic_type():
+        collect(t.java_class.upper_bound_type)
+        return
       # Arrays have enable_mirror=True, but can have no/non-mirror java_class.
-      if (not t.converted_type and t.java_class
-          and t.java_class.enable_mirror()
-          and not t.java_class.is_generic_type()):
+      if t.java_class and t.java_class.enable_mirror():
         prev = type_by_class.setdefault(t.java_class, t)
         if prev and prev.num_generics != t.num_generics:
           raise Exception(
@@ -436,20 +442,15 @@ class JniObject:
       for t in sig.param_types:
         collect(t)
 
-    def collect_type_params(type_params):
-      for p in type_params:
-        collect(p.upper_bound_type)
-
+    collect(self.java_type)
     for jni_class in self.jni_classes:
       collect(jni_class.java_type)
-      collect_type_params(jni_class.type_params)
       for f in jni_class.fields:
         collect(f.java_type)
       for cbn in jni_class.called_by_natives:
-        collect_type_params(cbn.type_params)
         collect_sig(cbn.signature)
 
-    for n in self.natives + self.proxy_natives:
+    for n in self.natives:
       collect_sig(n.signature)
 
     return sorted(type_by_class.values())
@@ -458,17 +459,16 @@ class JniObject:
     ret = set()
 
     def add_array_element_class(java_type):
-      if java_type.java_class:
-        if upper_bound_type := java_type.java_class.upper_bound_type:
-          ret.add(upper_bound_type.java_class)
-        else:
-          ret.add(java_type.java_class)
+      if java_type.is_object_array() and java_type.java_class:
+        cls = (java_type.java_class.upper_bound_type.java_class if
+               java_type.java_class.upper_bound_type else java_type.java_class)
+        if cls:
+          ret.add(cls)
 
     for c in self.jni_classes:
       ret.add(c.java_class)
       for f in c.fields:
-        if (not f.final and f.java_type.is_object_array()
-            and f.java_type.converted_type):
+        if not f.final and f.java_type.converted_type:
           add_array_element_class(f.java_type)
       # jclasses required for @JniType conversions.
       for cbn in c.called_by_natives:
@@ -479,9 +479,10 @@ class JniObject:
             add_array_element_class(param.java_type)
 
     # jclasses required for @JniType conversions.
-    for native in self.proxy_natives:
+    for native in self.natives:
       return_type = native.return_type
-      if return_type.is_object_array() and return_type.converted_type:
+      if (return_type.is_object_array() and return_type.converted_type
+          and not native.needs_implicit_array_element_class_param):
         add_array_element_class(return_type)
     # Filter out those ones that have a global variable for.
     ret = [c for c in ret if c not in java_types.JCLASS_GLOBALS_CLASSES]
@@ -503,16 +504,13 @@ def _generate_headers(jni_mode,
   if os.path.isabs(unshared_header_file):
     unshared_header_file = os.path.basename(unshared_header_file)
 
-  user_includes = [f'{include_path_prefix}jni_zero_internal.h']
-  if extra_includes:
-    user_includes += extra_includes
   system_includes = ['jni.h']
 
   preamble, epilogue = header_common.header_preamble(
       GetScriptName(),
       java_class=jni_obj.java_class,
       system_includes=system_includes,
-      user_includes=user_includes,
+      user_includes=[f'{include_path_prefix}java_refs.h'],
       is_shared_header=True)
   sb = common.StringBuilder()
   sb(preamble)
@@ -523,6 +521,9 @@ def _generate_headers(jni_mode,
   sb(epilogue)
   shared_header_content = sb.to_string()
 
+  user_includes = [f'{include_path_prefix}jni_zero_internal.h']
+  if extra_includes:
+    user_includes += extra_includes
   if any(f.const_value in ('Infinity', '-Infinity', 'NaN')
          for f in jni_obj.IterFields()):
     system_includes.append('limits')
@@ -619,17 +620,6 @@ def _RemoveStaleHeaders(path, shared_header_names, unshared_header_names):
         file_path = os.path.join(root, f)
         if os.path.isfile(file_path) and file_path.endswith('.h'):
           os.remove(file_path)
-
-
-def _CheckNotEmpty(parsed_files):
-  has_empty = False
-  for pf in parsed_files:
-    if not (pf.proxy_methods or pf.classes_with_jni
-            or pf.outer_class.non_proxy_methods or pf.type_tokens):
-      has_empty = True
-      sys.stderr.write(f'No native methods found in {pf.filename}.\n')
-  if has_empty:
-    sys.exit(1)
 
 
 def _RunJavap(javap_path, class_file):
@@ -791,22 +781,57 @@ def _WriteResolvedTypes(resolved_types_path, jni_objs):
     f.write('\n'.join(sorted(resolved_classes)) + '\n')
 
 
-def GenerateFromSource(parser, args, jni_mode):
-  if args.depfile and not (args.srcjar_path or args.output_type_catalog):
-    parser.error('--depfile requires --srcjar-path or --output-type-catalog')
+def _MergeTypeCatalogs(target_catalog, new_tokens, source_desc):
+  """Merges new_tokens into target_catalog, checking for conflicts."""
+  for key, value in new_tokens.items():
+    prev = target_catalog.get(key)
+    if prev is not None and prev != value:
+      raise Exception(
+          f'Conflicting @JniType for {key}: {prev!r} (already loaded) vs '
+          f'{value!r} (from {source_desc})')
+    target_catalog[key] = value
 
-  # Remove existing headers so that moving .java source files but not updating
-  # the corresponding C++ include will be a compile failure (otherwise
-  # incremental builds will usually not catch this).
-  _RemoveStaleHeaders(args.output_dir, args.shared_header_names,
-                      args.unshared_header_names)
+
+def _LoadTypeCatalogs(dep_jni_pickles_file, dep_jni_pickles):
+  """Returns the merged type catalog dict from dependency .jni.pickle files."""
+  paths = []
+  if dep_jni_pickles_file:
+    contents = pathlib.Path(dep_jni_pickles_file).read_text().strip()
+    if contents:
+      paths.extend(json.loads(contents))
+  if dep_jni_pickles:
+    paths.extend(dep_jni_pickles)
+
+  type_catalog = {}
+  for path in dict.fromkeys(paths):
+    with open(path, 'rb') as f:
+      _, _, parsed_files = pickle.load(f)
+    for pf in parsed_files:
+      _MergeTypeCatalogs(type_catalog, pf.type_tokens, pf.filename)
+  return type_catalog
+
+
+def GenerateFromSource(parser, args, jni_mode):
+  header_args = (args.output_dir, args.shared_header_names,
+                 args.unshared_header_names)
+  if any(header_args) and not all(header_args):
+    parser.error(
+        '--output-dir, --shared-header-name, and --unshared-header-name must '
+        'either all be passed or all be omitted.')
+
+  if args.output_dir:
+    # Remove existing headers so that moving .java source files but not updating
+    # the corresponding C++ include will be a compile failure (otherwise
+    # incremental builds will usually not catch this).
+    _RemoveStaleHeaders(args.output_dir, args.shared_header_names,
+                        args.unshared_header_names)
 
   try:
     errors = []
     parsed_files = []
-    type_catalog, loaded_type_catalogs = common.load_type_catalogs(
-        type_catalogs_file=args.type_catalogs_file,
-        type_catalogs=args.type_catalogs)
+    type_catalog = _LoadTypeCatalogs(
+        dep_jni_pickles_file=args.dep_jni_pickles_file,
+        dep_jni_pickles=args.dep_jni_pickles)
 
     for f in args.input_files:
       parse_func = (kotlin_parse.parse_kotlin_file
@@ -830,21 +855,11 @@ def GenerateFromSource(parser, args, jni_mode):
         sys.stderr.write(f'\n--- JNI Parsing Error ---\n{e}\n')
       sys.exit(1)
 
-    _CheckNotEmpty(parsed_files)
-
     for pf in parsed_files:
-      common.merge_type_catalogs(type_catalog, pf.type_tokens, pf.filename)
+      _MergeTypeCatalogs(type_catalog, pf.type_tokens, pf.filename)
 
     if args.enable_safe_pointers:
       java_parse.resolve_safe_pointers(parsed_files, type_catalog)
-
-    if args.output_type_catalog:
-      local_type_catalog = {}
-      for parsed_file in parsed_files:
-        common.merge_type_catalogs(local_type_catalog, parsed_file.type_tokens,
-                                   parsed_file.filename)
-      with common.atomic_output(args.output_type_catalog, 'w') as f:
-        json.dump(local_type_catalog, f, indent=2, sort_keys=True)
 
     jni_objs = [
         JniObject(x,
@@ -854,29 +869,27 @@ def GenerateFromSource(parser, args, jni_mode):
                   use_weak_called_by_natives=args.weak_called_by_natives)
         for x in parsed_files
     ]
-    if args.depfile:
-      first_out = args.srcjar_path or args.output_type_catalog
-      common.write_depfile(args.depfile, first_out, loaded_type_catalogs)
     if args.resolved_types_path:
       _WriteResolvedTypes(args.resolved_types_path, jni_objs)
   except parse_common.ParseError as e:
     sys.stderr.write(f'{e}\n')
     sys.exit(1)
 
-  gen_jni_class = proxy.get_gen_jni_class(
-      short=jni_mode.is_hashing or jni_mode.is_muxing,
-      name_prefix=args.module_name,
-      package_prefix=args.package_prefix,
-      package_prefix_filter=args.package_prefix_filter)
+  if args.output_dir:
+    gen_jni_class = proxy.get_gen_jni_class(
+        short=jni_mode.is_hashing or jni_mode.is_muxing,
+        name_prefix=args.module_name,
+        package_prefix=args.package_prefix,
+        package_prefix_filter=args.package_prefix_filter)
 
-  _WriteHeaders(jni_mode,
-                jni_objs,
-                args.shared_header_names,
-                args.unshared_header_names,
-                args.output_dir,
-                include_path_prefix=args.include_path_prefix,
-                gen_jni_class=gen_jni_class,
-                extra_includes=args.extra_includes)
+    _WriteHeaders(jni_mode,
+                  jni_objs,
+                  args.shared_header_names,
+                  args.unshared_header_names,
+                  args.output_dir,
+                  include_path_prefix=args.include_path_prefix,
+                  gen_jni_class=gen_jni_class,
+                  extra_includes=args.extra_includes)
 
   jni_objs_with_proxy_natives = [x for x in jni_objs if x.proxy_natives]
   # Write .srcjar
@@ -897,9 +910,9 @@ def GenerateFromSource(parser, args, jni_mode):
       zipfile.ZipFile(args.srcjar_path, 'w').close()
   if args.jni_pickle:
     with common.atomic_output(args.jni_pickle, 'wb') as f:
-      pickle.dump(
-          (args.module_name, getattr(args, 'weak_called_by_natives',
-                                     False), parsed_files), f)
+      pickle.dump((args.module_name, args.weak_called_by_natives, parsed_files),
+                  f,
+                  protocol=pickle.HIGHEST_PROTOCOL)
 
   if args.placeholder_srcjar_path:
     if jni_objs_with_proxy_natives:

@@ -11,6 +11,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -39,7 +40,10 @@ import org.robolectric.shadows.ShadowApplication;
 
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
+import org.chromium.base.Callback;
+import org.chromium.base.ContextUtils;
 import org.chromium.base.FeatureOverrides;
+import org.chromium.base.IntentUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.chrome.browser.IntentHandler;
@@ -49,14 +53,18 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.glic.GlicIntentConstants;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
 import org.chromium.chrome.browser.notifications.NotificationConstants;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.settings.SettingsActivity;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tab.TabBuilder;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelSelectorSupplier;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.components.browser_ui.notifications.NotificationProxyUtils;
 import org.chromium.components.embedder_support.util.UrlConstants;
+import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.url.GURL;
 
 import java.util.Collections;
@@ -70,10 +78,8 @@ public class ActorForegroundServiceControllerImplTest {
     @Mock private ActorForegroundServiceImpl mServiceImpl;
     @Mock private ActorForegroundServiceImpl.LocalBinder mBinder;
     @Mock private Notification mNotification;
-    @Mock private ActorTask mActorTask;
     @Mock private TabModelSelector mTabModelSelector;
     @Mock private Tab mTab;
-    @Mock private ActorTask.Natives mActorTaskJni;
     @Mock private Profile mProfile;
 
     private ActorForegroundServiceControllerImpl mController;
@@ -232,12 +238,13 @@ public class ActorForegroundServiceControllerImplTest {
         int taskId = 456;
         int taskState = ActorTaskState.ACTING;
         String glicConversationId = "conv_test_123";
-        when(mActorTask.getId()).thenReturn(taskId);
-        when(mActorTask.getState()).thenReturn(taskState);
-        when(mActorTask.getTargetTabId()).thenReturn(tabId);
-        when(mActorTask.getGlicConversationId()).thenReturn(glicConversationId);
-
-        Intent intent = mController.createTrustedBringTabToFrontIntent(mActorTask);
+        Intent intent =
+                mController.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        tabId,
+                        glicConversationId,
+                        taskState,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.NOTIFICATION);
         assertNotNull("Intent should not be null.", intent);
         assertEquals(
                 "Intent extra should contain the correct tabId.",
@@ -258,6 +265,41 @@ public class ActorForegroundServiceControllerImplTest {
                 "Intent should have the correct task state.",
                 taskState,
                 intent.getIntExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, -1));
+        assertEquals(
+                "Intent should have NOTIFICATION routing source.",
+                ActorForegroundServiceControllerImpl.ActorRoutingSource.NOTIFICATION,
+                intent.getIntExtra(
+                        NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.INVALID));
+        assertEquals(
+                "Notification intent should stamp BringToFrontSource.NOTIFICATION.",
+                IntentHandler.BringToFrontSource.NOTIFICATION,
+                intent.getIntExtra(
+                        IntentHandler.BRING_TAB_TO_FRONT_SOURCE_EXTRA,
+                        IntentHandler.BringToFrontSource.INVALID));
+    }
+
+    @Test
+    public void testCreateTrustedBringTabToFrontIntent_ExternalTrigger() {
+        int tabId = 123;
+        int taskId = 456;
+        int taskState = ActorTaskState.ACTING;
+        Intent intent =
+                mController.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        tabId,
+                        "conv_test_123",
+                        taskState,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.EXTERNAL_TRIGGER);
+        assertNotNull("Intent should not be null.", intent);
+        assertEquals(
+                ActorForegroundServiceControllerImpl.ActorRoutingSource.EXTERNAL_TRIGGER,
+                intent.getIntExtra(
+                        NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.INVALID));
+        assertFalse(
+                "External trigger intent should not stamp BringToFrontSource.NOTIFICATION.",
+                intent.hasExtra(IntentHandler.BRING_TAB_TO_FRONT_SOURCE_EXTRA));
     }
 
     @Test
@@ -267,12 +309,13 @@ public class ActorForegroundServiceControllerImplTest {
         int taskId = 456;
         int taskState = ActorTaskState.ACTING;
         String glicConversationId = "conv_test_123";
-        when(mActorTask.getId()).thenReturn(taskId);
-        when(mActorTask.getState()).thenReturn(taskState);
-        when(mActorTask.getTargetTabId()).thenReturn(tabId);
-        when(mActorTask.getGlicConversationId()).thenReturn(glicConversationId);
-
-        Intent intent = mController.createTrustedBringTabToFrontIntent(mActorTask);
+        Intent intent =
+                mController.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        tabId,
+                        glicConversationId,
+                        taskState,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.NOTIFICATION);
         assertNotNull("Intent should not be null.", intent);
         assertEquals(
                 "Intent extra should contain the correct tabId.",
@@ -299,11 +342,13 @@ public class ActorForegroundServiceControllerImplTest {
         int tabId = 123;
         int taskId = 456;
         int taskState = ActorTaskState.FINISHED;
-        when(mActorTask.getId()).thenReturn(taskId);
-        when(mActorTask.getState()).thenReturn(taskState);
-        when(mActorTask.getTargetTabId()).thenReturn(tabId);
-
-        Intent intent = mController.createTrustedBringTabToFrontIntent(mActorTask);
+        Intent intent =
+                mController.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        tabId,
+                        /* glicConversationId= */ null,
+                        taskState,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.NOTIFICATION);
         assertNotNull("Intent should not be null.", intent);
         assertEquals(
                 "Intent extra should contain the preserved tabId after task completion.",
@@ -326,11 +371,13 @@ public class ActorForegroundServiceControllerImplTest {
     public void testCreateTrustedBringTabToFrontIntent_InvalidTabId() {
         int taskId = 456;
         int taskState = ActorTaskState.FINISHED;
-        when(mActorTask.getId()).thenReturn(taskId);
-        when(mActorTask.getState()).thenReturn(taskState);
-        when(mActorTask.getTargetTabId()).thenReturn(Tab.INVALID_TAB_ID);
-
-        Intent intent = mController.createTrustedBringTabToFrontIntent(mActorTask);
+        Intent intent =
+                mController.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        Tab.INVALID_TAB_ID,
+                        /* glicConversationId= */ null,
+                        taskState,
+                        ActorForegroundServiceControllerImpl.ActorRoutingSource.NOTIFICATION);
         assertNotNull("Intent should not be null.", intent);
         assertEquals(
                 "Intent extra should contain INVALID_TAB_ID for invalid tab ID.",
@@ -456,6 +503,50 @@ public class ActorForegroundServiceControllerImplTest {
     }
 
     @Test
+    public void testIsActivityVisibleForTabsIncludingNtp_OnNtp() {
+        int tabId = 123;
+        ApplicationStatus.onStateChangeForTesting(mChromeActivity, ActivityState.CREATED);
+        ApplicationStatus.onStateChangeForTesting(mChromeActivity, ActivityState.RESUMED);
+
+        GURL ntpUrl = new GURL("chrome-native://newtab/");
+        when(mTab.getId()).thenReturn(tabId);
+        when(mTab.getUrl()).thenReturn(ntpUrl);
+        when(mTabModelSelector.getCurrentTab()).thenReturn(mTab);
+        when(mTabModelSelector.getTabById(tabId)).thenReturn(mTab);
+
+        assertFalse(mController.isActivityVisibleForTabs(Collections.emptySet()));
+        assertFalse(mController.isActivityVisibleForTabs(Collections.singleton(tabId)));
+        assertTrue(mController.isActivityVisibleForTabsIncludingNtp(Collections.emptySet()));
+        assertTrue(mController.isActivityVisibleForTabsIncludingNtp(Collections.singleton(tabId)));
+        assertFalse(mController.isActivityVisibleForTabsIncludingNtp(Collections.singleton(999)));
+
+        when(mTabModelSelector.isIncognitoBrandedModelSelected()).thenReturn(true);
+        assertFalse(mController.isActivityVisibleForTabsIncludingNtp(Collections.singleton(tabId)));
+        when(mTabModelSelector.isIncognitoBrandedModelSelected()).thenReturn(false);
+
+        mChromeActivity.enterPictureInPictureMode(new PictureInPictureParams.Builder().build());
+        assertFalse(mController.isActivityVisibleForTabsIncludingNtp(Collections.singleton(tabId)));
+    }
+
+    @Test
+    public void testIsActivityVisibleForTabsIncludingNtp_BackgroundTabWhileOnUnrelatedNtp() {
+        int ntpTabId = 123;
+        int backgroundTabId = 456;
+        Tab backgroundTab = mock(Tab.class);
+        ApplicationStatus.onStateChangeForTesting(mChromeActivity, ActivityState.CREATED);
+        ApplicationStatus.onStateChangeForTesting(mChromeActivity, ActivityState.RESUMED);
+
+        when(mTab.getId()).thenReturn(ntpTabId);
+        when(mTab.getUrl()).thenReturn(new GURL("chrome-native://newtab/"));
+        when(mTabModelSelector.getCurrentTab()).thenReturn(mTab);
+        when(mTabModelSelector.getTabById(backgroundTabId)).thenReturn(backgroundTab);
+
+        assertFalse(
+                mController.isActivityVisibleForTabsIncludingNtp(
+                        Collections.singleton(backgroundTabId)));
+    }
+
+    @Test
     public void testResolveActorIntentTabId() {
         assertEquals(
                 "Null intent should return INVALID_TAB_ID.",
@@ -519,37 +610,107 @@ public class ActorForegroundServiceControllerImplTest {
         ActorKeyedServiceFactory.setForTesting(null);
     }
 
-    // TODO(crbug.com/585092074): Move this test to a dedicated ActorTaskTest.
     @Test
-    public void testActorTask_getTargetTabId() {
-        long nativeTaskPtr = 123L;
-        ActorTaskJni.setInstanceForTesting(mActorTaskJni);
-        ActorTask task =
-                new ActorTask(
-                        nativeTaskPtr,
-                        1,
-                        "Task",
-                        mProfile,
-                        /* glicConversationId= */ null,
-                        /* isExperimentalTriggering= */ false);
+    public void testResolveActorIntentTask_PrefersConversationIdAndFallsBackToTaskId() {
+        assertNull(ActorForegroundServiceController.resolveActorIntentTask(null));
 
-        when(mActorTaskJni.getLastActuatedTabId(nativeTaskPtr)).thenReturn(789);
-        when(mActorTaskJni.getTabs(nativeTaskPtr)).thenReturn(new int[] {456});
-        assertEquals(789, task.getTargetTabId());
+        Profile profile = mock(Profile.class);
+        ProfileManager.setLastUsedProfileForTesting(profile);
+        ActorKeyedService actorKeyedService = mock(ActorKeyedService.class);
+        ActorKeyedServiceFactory.setForTesting(actorKeyedService);
 
-        // Fall back to any associated tab when last actuated tab ID is invalid.
-        when(mActorTaskJni.getLastActuatedTabId(nativeTaskPtr)).thenReturn(Tab.INVALID_TAB_ID);
-        assertEquals(456, task.getTargetTabId());
+        ActorTask conversationTask = mock(ActorTask.class);
+        ActorTask taskIdTask = mock(ActorTask.class);
 
-        when(mActorTaskJni.getTabs(nativeTaskPtr)).thenReturn(new int[0]);
-        assertEquals(Tab.INVALID_TAB_ID, task.getTargetTabId());
+        Intent bothExtrasIntent = new Intent(Intent.ACTION_VIEW);
+        bothExtrasIntent.putExtra(GlicIntentConstants.EXTRA_CONVERSATION_ID, "conv_active");
+        bothExtrasIntent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, 123);
 
-        // Fallback tab ID is preserved after native destruction while getLastActuatedTabId()
-        // still returns Tab.INVALID_TAB_ID.
-        when(mActorTaskJni.getTabs(nativeTaskPtr)).thenReturn(new int[] {456});
-        task.clearNativePtr();
-        assertEquals(Tab.INVALID_TAB_ID, task.getLastActuatedTabId());
-        assertEquals(456, task.getTargetTabId());
+        when(actorKeyedService.getTaskByConversationId("conv_active")).thenReturn(conversationTask);
+        assertSame(
+                "Conversation ID should take precedence over task ID.",
+                conversationTask,
+                ActorForegroundServiceController.resolveActorIntentTask(bothExtrasIntent));
+        verify(actorKeyedService, never()).getTask(123);
+
+        when(actorKeyedService.getTaskByConversationId("conv_active")).thenReturn(null);
+        when(actorKeyedService.getTask(123)).thenReturn(taskIdTask);
+        assertSame(
+                "Should fall back to task ID when conversation lookup returns null.",
+                taskIdTask,
+                ActorForegroundServiceController.resolveActorIntentTask(bothExtrasIntent));
+
+        Intent taskIdOnlyIntent = new Intent(Intent.ACTION_VIEW);
+        taskIdOnlyIntent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, 123);
+        assertSame(
+                taskIdTask,
+                ActorForegroundServiceController.resolveActorIntentTask(taskIdOnlyIntent));
+        verify(actorKeyedService, never()).getTaskByConversationId(null);
+
+        ActorKeyedServiceFactory.setForTesting(null);
+    }
+
+    @Test
+    public void testProvisionBackgroundTabForTask_DelegatesToManager() {
+        NotificationProxyUtils.setNotificationEnabledForTest(true);
+        mController.setBackgroundManagerForTesting(mMockBackgroundManager);
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+
+        mController.provisionBackgroundTabForTask(mProfile, 123, callback);
+
+        verify(mMockBackgroundManager).provisionBackgroundTabForTask(mProfile, 123, callback);
+    }
+
+    @Test
+    public void testDiscardBackgroundTabForTask_DelegatesToManager() {
+        mController.setBackgroundManagerForTesting(mMockBackgroundManager);
+
+        mController.discardBackgroundTabForTask(mProfile, 123, mTab);
+
+        verify(mMockBackgroundManager).discardBackgroundTabForTask(mProfile, 123, mTab);
+    }
+
+    @Test
+    public void testProvisionBackgroundTabForTask_BackgroundActuationDisabled_ReturnsNull() {
+        NotificationProxyUtils.setNotificationEnabledForTest(false);
+        mController.setBackgroundManagerForTesting(null);
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+
+        mController.provisionBackgroundTabForTask(mProfile, 123, callback);
+
+        assertNull(
+                "Should not create manager when background actuation is disabled.",
+                mController.getBackgroundActuationManager());
+        verify(callback).onResult(null);
+    }
+
+    @Test
+    public void testProvisionBackgroundTabForTask_NullBackgroundManager_CreatesManager() {
+        NotificationProxyUtils.setNotificationEnabledForTest(true);
+        mController.setBackgroundManagerForTesting(null);
+        assertNull(mController.getBackgroundActuationManager());
+
+        OffscreenRenderingManager mockOffscreenManager = mock(OffscreenRenderingManager.class);
+        ActivityWindowAndroid mockWindowAndroid = mock(ActivityWindowAndroid.class);
+        when(mockOffscreenManager.getOffscreenWindow()).thenReturn(mockWindowAndroid);
+        OffscreenRenderingManager.setInstanceForTesting(mockOffscreenManager);
+        TabBuilder.setTabForTesting(mTab);
+
+        try {
+            @SuppressWarnings("unchecked")
+            Callback<Tab> callback = mock(Callback.class);
+            mController.provisionBackgroundTabForTask(mProfile, 123, callback);
+
+            assertNotNull(
+                    "provisionBackgroundTabForTask should lazily initialize the manager.",
+                    mController.getBackgroundActuationManager());
+            verify(mockOffscreenManager).startOffscreenRendering(eq(mTab), anyInt(), anyInt());
+        } finally {
+            TabBuilder.setTabForTesting(null);
+            OffscreenRenderingManager.setInstanceForTesting(null);
+        }
     }
 
     @Test
@@ -621,6 +782,68 @@ public class ActorForegroundServiceControllerImplTest {
         assertTrue(
                 intent.getBooleanExtra(GlicIntentConstants.EXTRA_GLIC_PENDING_ACTOR_TASK, false));
         assertTrue(IntentHandler.wasIntentSenderChrome(intent));
+    }
+
+    @Test
+    public void testOnTaskCompleted_DelegatesToBackgroundManager() {
+        ActorKeyedService service = mock(ActorKeyedService.class);
+        mController.setBackgroundManagerForTesting(mMockBackgroundManager);
+
+        mController.onTaskCompleted(service, 123);
+
+        verify(mMockBackgroundManager).onTaskCompleted(service, 123);
+    }
+
+    @Test
+    public void testGetActorRoutingSource() {
+        String packageName = ContextUtils.getApplicationContext().getPackageName();
+
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.INVALID,
+                ActorForegroundServiceController.getActorRoutingSource(null));
+
+        Intent untrustedIntent = new Intent(Intent.ACTION_VIEW);
+        untrustedIntent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.INVALID,
+                ActorForegroundServiceController.getActorRoutingSource(untrustedIntent));
+
+        Intent missingSourceIntent = new Intent(Intent.ACTION_VIEW);
+        missingSourceIntent.setPackage(packageName);
+        IntentUtils.addTrustedIntentExtras(missingSourceIntent);
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.INVALID,
+                ActorForegroundServiceController.getActorRoutingSource(missingSourceIntent));
+
+        Intent notificationIntent = new Intent(Intent.ACTION_VIEW);
+        notificationIntent.setPackage(packageName);
+        notificationIntent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
+        IntentUtils.addTrustedIntentExtras(notificationIntent);
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION,
+                ActorForegroundServiceController.getActorRoutingSource(notificationIntent));
+
+        Intent externalTriggerIntent = new Intent(Intent.ACTION_VIEW);
+        externalTriggerIntent.setPackage(packageName);
+        externalTriggerIntent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.EXTERNAL_TRIGGER);
+        IntentUtils.addTrustedIntentExtras(externalTriggerIntent);
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.EXTERNAL_TRIGGER,
+                ActorForegroundServiceController.getActorRoutingSource(externalTriggerIntent));
+
+        Intent outOfRangeIntent = new Intent(Intent.ACTION_VIEW);
+        outOfRangeIntent.setPackage(packageName);
+        outOfRangeIntent.putExtra(NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE, 99);
+        IntentUtils.addTrustedIntentExtras(outOfRangeIntent);
+        assertEquals(
+                ActorForegroundServiceController.ActorRoutingSource.INVALID,
+                ActorForegroundServiceController.getActorRoutingSource(outOfRangeIntent));
     }
 
     public ServiceConnection getServiceConnectionForTesting() {

@@ -7,14 +7,21 @@ package org.chromium.chrome.browser.media.ui;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Looper;
+import android.graphics.Bitmap;
 
 import org.junit.After;
 import org.junit.Before;
@@ -32,17 +39,27 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.chrome.R;
 import org.chromium.components.browser_ui.media.MediaNotificationController;
+import org.chromium.components.browser_ui.media.MediaNotificationInfo;
 import org.chromium.components.browser_ui.media.MediaSessionHelper;
+import org.chromium.components.favicon.LargeIconBridge;
+import org.chromium.content_public.browser.MediaSession;
+import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.content_public.browser.Visibility;
+import org.chromium.content_public.browser.test.mock.MockWebContents;
 import org.chromium.services.media_session.MediaMetadata;
+import org.chromium.url.GURL;
+import org.chromium.url.JUnitTestGURLs;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Test of media notifications to see whether the text updates when the tab title changes or the
  * MediaMetadata gets updated.
  */
 @RunWith(BaseRobolectricTestRunner.class)
-@Config(
-        shadows = {MediaNotificationTestShadowResources.class})
+@Config(shadows = {MediaNotificationTestShadowResources.class})
 public class MediaNotificationTitleUpdatedTest extends MediaNotificationTestBase {
     private static final int TAB_ID_1 = 1;
     private static final int TAB_ID_2 = 2;
@@ -134,8 +151,48 @@ public class MediaNotificationTitleUpdatedTest extends MediaNotificationTestBase
         mTabHolder.simulateMediaSessionStateChanged(
                 /* isControllable= */ false, /* isSuspended= */ false);
 
-        // Should be hidden immediately
+        // Keep the notification alive through the hide grace period even when locked.
+        assertNotNull(getController().mMediaNotificationInfo);
+        advanceTimeByMillis(HIDE_NOTIFICATION_DELAY_MILLIS - 1);
+        assertNotNull(getController().mMediaNotificationInfo);
+
+        advanceTimeByMillis(1);
         assertNull(getController());
+    }
+
+    @Test
+    public void testSessionStateUncontrollableAndLocked_RecoversBeforeDelay() {
+        mTabHolder.simulateVisibilityChange(Visibility.VISIBLE);
+        mTabHolder.simulateMediaSessionStateChanged(
+                /* isControllable= */ true, /* isSuspended= */ false);
+        assertEquals("title1", getDisplayedTitle());
+
+        MediaNotificationController initialController = getController();
+        mMockContext.startService(initialController.mDelegate.createServiceIntent());
+        assertNotNull(initialController.mService);
+        assertTrue(initialController.isForeground());
+        clearInvocations(mMockForegroundServiceUtils);
+
+        mTabHolder.simulateVisibilityChange(Visibility.HIDDEN);
+        simulateScreenLock();
+        mTabHolder.simulateMediaSessionStateChanged(
+                /* isControllable= */ false, /* isSuspended= */ false);
+
+        advanceTimeByMillis(HIDE_NOTIFICATION_DELAY_MILLIS - 1);
+        assertSame(initialController, getController());
+        assertNotNull(getController().mMediaNotificationInfo);
+
+        // Next track becomes controllable before the grace period expires.
+        mTabHolder.simulateMediaSessionStateChanged(
+                /* isControllable= */ true, /* isSuspended= */ false);
+        advanceTimeByMillis(HIDE_NOTIFICATION_DELAY_MILLIS);
+
+        assertSame(initialController, getController());
+        assertSame(mService, getController().mService);
+        assertTrue(getController().isForeground());
+        assertNotNull(getController().mMediaNotificationInfo);
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+        verify(mMockForegroundServiceUtils, never()).startForegroundService(any());
     }
 
     @Test
@@ -145,17 +202,30 @@ public class MediaNotificationTitleUpdatedTest extends MediaNotificationTestBase
                 /* isControllable= */ true, /* isSuspended= */ false);
         assertEquals("title1", getDisplayedTitle());
 
+        MediaNotificationController initialController = getController();
+        mMockContext.startService(initialController.mDelegate.createServiceIntent());
+        assertNotNull(initialController.mService);
+        assertTrue(initialController.isForeground());
+        clearInvocations(mMockForegroundServiceUtils);
+
         mTabHolder.simulateVisibilityChange(Visibility.HIDDEN);
         mTabHolder.simulateMediaSessionStateChanged(
                 /* isControllable= */ false, /* isSuspended= */ false);
 
-        // Should NOT be hidden immediately (delayed)
+        // Should NOT be hidden immediately (delayed).
         assertNotNull(getController().mMediaNotificationInfo);
 
-        // Lock the screen
+        // Locking the screen while the delayed hide is pending must keep the grace period intact.
         simulateScreenLock();
+        assertSame(initialController, getController());
+        assertNotNull(getController().mMediaNotificationInfo);
 
-        // Should be hidden immediately
+        advanceTimeByMillis(HIDE_NOTIFICATION_DELAY_MILLIS - 1);
+        assertSame(initialController, getController());
+        assertTrue(getController().isForeground());
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+
+        advanceTimeByMillis(1);
         assertNull(getController());
     }
 
@@ -175,10 +245,9 @@ public class MediaNotificationTitleUpdatedTest extends MediaNotificationTestBase
     }
 
     private void simulateScreenLock() {
-        // Simulate the system state for screen off/locked
+        // Simulate the system state for screen off/locked without advancing delayed tasks.
         mShadowKeyguardManager.setKeyguardLocked(true);
         ContextUtils.getApplicationContext().sendBroadcast(new Intent(Intent.ACTION_SCREEN_OFF));
-        Shadows.shadowOf(Looper.getMainLooper()).runToEndOfTasks();
         RobolectricUtil.runAllBackgroundAndUi();
     }
 
@@ -399,6 +468,233 @@ public class MediaNotificationTitleUpdatedTest extends MediaNotificationTestBase
 
         assertEquals("second.example.com", getController().mMediaNotificationInfo.origin);
         assertEquals("second.example.com", getDisplayedTitle());
+    }
+
+    @Test
+    public void testSameDocumentNavigationDoesNotHijackActiveNotificationInSingleMode() {
+        mTabHolder.simulateNavigation("https://tab1.example.com/", false);
+        mTabHolder.simulateMediaSessionStateChanged(true, false);
+        mTabHolder.simulateMediaSessionActionsChanged(DEFAULT_ACTIONS);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+        assertEquals(TAB_ID_1, getController().mMediaNotificationInfo.instanceId);
+
+        MediaNotificationTestTabHolder tab2Holder =
+                createMediaNotificationTestTabHolder(
+                        TAB_ID_2, "https://tab2.example.com/", "title2");
+        tab2Holder.simulateMediaSessionStateChanged(true, false);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+        assertEquals(TAB_ID_2, getController().mMediaNotificationInfo.instanceId);
+        assertEquals("title2", getDisplayedTitle());
+
+        // Same-document navigation on the non-active playing tab must not hijack the shared
+        // notification when attribution did not change.
+        mTabHolder.simulateNavigation("https://tab1.example.com/#section2", true);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+        assertEquals(TAB_ID_2, getController().mMediaNotificationInfo.instanceId);
+        assertEquals("title2", getDisplayedTitle());
+    }
+
+    @Test
+    public void testPausedTabSameDocumentNavigationDoesNotDemoteActiveFgsInSingleMode() {
+        mTabHolder.simulateNavigation("https://tab1.example.com/", false);
+        mTabHolder.simulateMediaSessionStateChanged(true, false);
+        mTabHolder.simulateMediaSessionActionsChanged(DEFAULT_ACTIONS);
+        mTabHolder.simulateMediaSessionStateChanged(true, true);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        MediaNotificationTestTabHolder tab2Holder =
+                createMediaNotificationTestTabHolder(
+                        TAB_ID_2, "https://tab2.example.com/", "title2");
+        tab2Holder.simulateMediaSessionStateChanged(true, false);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        MediaNotificationController controller = getController();
+        mMockContext.startService(controller.mDelegate.createServiceIntent());
+        assertNotNull(controller.mService);
+        assertTrue(controller.isForeground());
+        assertEquals(TAB_ID_2, controller.mMediaNotificationInfo.instanceId);
+        clearInvocations(mMockForegroundServiceUtils);
+
+        // Same-document navigation on the paused background tab must skip showNotification() so it
+        // does not demote Tab 2's active foreground service in single-notification mode.
+        mTabHolder.simulateNavigation("https://tab1.example.com/#section2", true);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        assertTrue(controller.isForeground());
+        assertEquals(TAB_ID_2, controller.mMediaNotificationInfo.instanceId);
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+    }
+
+    @Test
+    public void testPausedTabAttributionChangeDoesNotDemoteActiveFgsInSingleMode() {
+        MockWebContents tab1WebContents = mock(MockWebContents.class);
+        MediaSession tab1MediaSession = mock(MediaSession.class);
+        MediaSessionHelper.setOverriddenMediaSessionForTesting(tab1MediaSession);
+
+        AtomicReference<Bitmap> tab1SmallIcon = new AtomicReference<>();
+        MediaSessionHelper.Delegate tab1Delegate =
+                new MediaSessionHelper.Delegate() {
+                    @Override
+                    public Intent createBringTabToFrontIntent() {
+                        return new Intent();
+                    }
+
+                    @Override
+                    public LargeIconBridge getLargeIconBridge() {
+                        return null;
+                    }
+
+                    @Override
+                    public MediaNotificationInfo.Builder createMediaNotificationInfoBuilder() {
+                        return new MediaNotificationInfo.Builder()
+                                .setInstanceId(TAB_ID_1)
+                                .setId(R.id.media_playback_notification)
+                                .setNotificationSmallIcon(1);
+                    }
+
+                    @Override
+                    public boolean updateMediaNotificationInfoBuilder(
+                            MediaNotificationInfo.Builder builder) {
+                        Bitmap desired = tab1SmallIcon.get();
+                        if (builder.getNotificationSmallIconBitmap() == desired) {
+                            return false;
+                        }
+                        builder.setNotificationSmallIconBitmap(desired);
+                        return true;
+                    }
+
+                    @Override
+                    public void showMediaNotification(MediaNotificationInfo notificationInfo) {
+                        ChromeMediaNotificationManager.show(notificationInfo);
+                    }
+
+                    @Override
+                    public void hideMediaNotification() {}
+
+                    @Override
+                    public void activateAndroidMediaSession() {}
+                };
+
+        MediaSessionHelper tab1Helper = new MediaSessionHelper(tab1WebContents, tab1Delegate);
+        tab1Helper.mMediaSessionObserver.mediaSessionActionsChanged(DEFAULT_ACTIONS);
+        tab1Helper.mMediaSessionObserver.mediaSessionStateChanged(true, false);
+        tab1Helper.mMediaSessionObserver.mediaSessionStateChanged(true, true);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        MediaNotificationTestTabHolder tab2Holder =
+                createMediaNotificationTestTabHolder(
+                        TAB_ID_2, "https://tab2.example.com/", "title2");
+        tab2Holder.simulateMediaSessionStateChanged(true, false);
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        MediaNotificationController controller = getController();
+        mMockContext.startService(controller.mDelegate.createServiceIntent());
+        assertNotNull(controller.mService);
+        assertTrue(controller.isForeground());
+        assertEquals(TAB_ID_2, controller.mMediaNotificationInfo.instanceId);
+        clearInvocations(mMockForegroundServiceUtils);
+
+        // Even when paused Tab 1's attribution genuinely changes
+        // (updateMediaNotificationInfoBuilder
+        // returns true), MediaNotificationManager must ignore the paused non-owner update instead
+        // of demoting Tab 2's active foreground service.
+        tab1SmallIcon.set(Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888));
+        tab1Helper.updateNotificationAttribution();
+        advanceTimeByMillis(THROTTLE_MILLIS);
+
+        assertTrue(controller.isForeground());
+        assertEquals(TAB_ID_2, controller.mMediaNotificationInfo.instanceId);
+        assertNull(controller.mMediaNotificationInfo.notificationSmallIconBitmap);
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+
+        tab1Helper.destroy();
+    }
+
+    @Test
+    public void testUpdateNotificationAttribution_OnlyPublishesWhenBuilderModified() {
+        MockWebContents webContents = mock(MockWebContents.class);
+        MediaSession mediaSession = mock(MediaSession.class);
+        MediaSessionHelper.setOverriddenMediaSessionForTesting(mediaSession);
+
+        List<MediaNotificationInfo> shownInfos = new ArrayList<>();
+        AtomicReference<Bitmap> nextSmallIcon = new AtomicReference<>();
+        MediaSessionHelper.Delegate delegate =
+                new MediaSessionHelper.Delegate() {
+                    @Override
+                    public Intent createBringTabToFrontIntent() {
+                        return new Intent();
+                    }
+
+                    @Override
+                    public LargeIconBridge getLargeIconBridge() {
+                        return null;
+                    }
+
+                    @Override
+                    public MediaNotificationInfo.Builder createMediaNotificationInfoBuilder() {
+                        return new MediaNotificationInfo.Builder()
+                                .setInstanceId(TAB_ID_1)
+                                .setId(R.id.media_playback_notification)
+                                .setNotificationSmallIcon(1);
+                    }
+
+                    @Override
+                    public boolean updateMediaNotificationInfoBuilder(
+                            MediaNotificationInfo.Builder builder) {
+                        Bitmap desired = nextSmallIcon.get();
+                        if (builder.getNotificationSmallIconBitmap() == desired) {
+                            return false;
+                        }
+                        builder.setNotificationSmallIconBitmap(desired);
+                        return true;
+                    }
+
+                    @Override
+                    public void showMediaNotification(MediaNotificationInfo notificationInfo) {
+                        shownInfos.add(notificationInfo);
+                    }
+
+                    @Override
+                    public void hideMediaNotification() {}
+
+                    @Override
+                    public void activateAndroidMediaSession() {}
+                };
+
+        MediaSessionHelper helper = new MediaSessionHelper(webContents, delegate);
+        helper.mMediaSessionObserver.mediaSessionStateChanged(true, false);
+        assertEquals(1, shownInfos.size());
+        assertNull(shownInfos.get(0).notificationSmallIconBitmap);
+
+        // Unchanged attribution skips showMediaNotification() on direct refresh and same-document
+        // navigation.
+        helper.updateNotificationAttribution();
+        GURL gurl = JUnitTestGURLs.EXAMPLE_URL;
+        NavigationHandle sameDocNav =
+                NavigationHandle.createForTesting(
+                        gurl,
+                        /* isInPrimaryMainFrame= */ true,
+                        /* isSameDocument= */ true,
+                        /* isRendererInitiated= */ false,
+                        /* transition= */ 0,
+                        /* hasUserGesture= */ false,
+                        /* isReload= */ false);
+        sameDocNav.callDidFinishForTesting(gurl);
+        helper.mWebContentsObserver.didFinishNavigationInPrimaryMainFrame(sameDocNav);
+        assertEquals(1, shownInfos.size());
+
+        // Modified attribution publishes the updated notification.
+        Bitmap clientIcon = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888);
+        nextSmallIcon.set(clientIcon);
+        helper.updateNotificationAttribution();
+        assertEquals(2, shownInfos.size());
+        assertSame(clientIcon, shownInfos.get(1).notificationSmallIconBitmap);
+
+        // Re-running with the same icon is again a no-op.
+        helper.updateNotificationAttribution();
+        assertEquals(2, shownInfos.size());
+
+        helper.destroy();
     }
 
     private CharSequence getDisplayedTitle() {

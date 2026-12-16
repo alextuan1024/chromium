@@ -5,6 +5,7 @@
 package org.chromium.chrome.browser.tasks.tab_management;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.spy;
@@ -28,6 +29,7 @@ import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.browser.collaboration.CollaborationServiceFactory;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceOrchestrator;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceOrchestratorFactory;
@@ -42,6 +44,7 @@ import org.chromium.components.data_sharing.member_role.MemberRole;
 import org.chromium.components.tab_group_sync.LocalTabGroupId;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
@@ -82,7 +85,7 @@ public class TabGridDialogMenuCoordinatorUnitTest {
         mActivityScenarioRule.getScenario().onActivity(this::onActivity);
 
         when(mTab.getId()).thenReturn(TAB_ID);
-        when(mTab.getTabGroupId()).thenReturn(TAB_GROUP_TOKEN);
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_TOKEN));
         when(mTabModel.getProfile()).thenReturn(mProfile);
         when(mTabModel.isIncognitoBranded()).thenReturn(false);
         MultiInstanceOrchestratorFactory.setInstanceForTesting(mMultiInstanceOrchestrator);
@@ -92,7 +95,7 @@ public class TabGridDialogMenuCoordinatorUnitTest {
         when(mServiceStatus.isAllowedToJoin()).thenReturn(true);
 
         when(mTabModel.getTabById(TAB_ID)).thenReturn(mTab);
-        when(mTab.getTabGroupId()).thenReturn(TAB_GROUP_TOKEN);
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_TOKEN));
         SavedTabGroup savedTabGroup = new SavedTabGroup();
         savedTabGroup.collaborationId = COLLABORATION_ID1;
         when(mTabGroupSyncService.getGroup(any(LocalTabGroupId.class))).thenReturn(savedTabGroup);
@@ -232,6 +235,19 @@ public class TabGridDialogMenuCoordinatorUnitTest {
         assertListMenuItemsAre(mModelListCaptor.getValue(), menuIds);
 
         mMenuCoordinator.dismiss();
+    }
+
+    @Test
+    public void testGetOnClickListener_RecordsShownUserAction() {
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            mMenuCoordinator.getOnClickListener().onClick(mView);
+            assertTrue(mMenuCoordinator.isMenuShowing());
+            assertEquals(1, userActionTester.getActionCount("TabGridDialogMenu.Shown"));
+        } finally {
+            mMenuCoordinator.dismiss();
+            userActionTester.tearDown();
+        }
     }
 
     private void assertListMenuItemsAre(ModelList modelList, List<Integer> menuIds) {

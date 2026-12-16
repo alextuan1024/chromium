@@ -4,51 +4,47 @@
 
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_sub_menu_model.h"
 
+#include <cstddef>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/check.h"
+#include "base/check_op.h"
 #include "base/containers/span.h"
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
 #include "base/notreached.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/utf_string_conversions.h"
-#include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
-#include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/send_tab_to_self/send_tab_to_self_page_handler.h"
-#include "chrome/browser/send_tab_to_self/send_tab_to_self_util.h"
 #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_bubble.h"
+#include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_sub_menu_controller.h"
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_util.h"
 #include "chrome/browser/user_education/user_education_service.h"
-#include "chrome/grit/branded_strings.h"
-#include "chrome/grit/generated_resources.h"
+#include "components/send_tab_to_self/entry_point_display_reason.h"
 #include "components/send_tab_to_self/features.h"
 #include "components/send_tab_to_self/metrics_util.h"
 #include "components/send_tab_to_self/send_tab_to_self_model.h"
 #include "components/send_tab_to_self/send_tab_to_self_sync_service.h"
-#include "components/sync_device_info/device_info.h"
-#include "components/vector_icons/vector_icons.h"
+#include "components/sync_device_info/remote_device_info.h"
 #include "content/public/browser/web_contents.h"
-#include "ui/base/l10n/l10n_util.h"
-#include "ui/base/models/image_model.h"
+#include "ui/base/models/menu_separator_types.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
-#include "ui/base/ui_base_features.h"
 #include "ui/base/window_open_disposition_utils.h"
-#include "ui/color/color_id.h"
-
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-#include "components/signin/public/base/signin_switches.h"
-#endif
+#include "ui/menus/simple_menu_model.h"
 
 namespace send_tab_to_self {
 
 namespace {
+
+using Item = SendTabToSelfSubMenuController::Item;
 
 static_assert(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE_LAST -
                       IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1 + 1 ==
@@ -89,78 +85,38 @@ std::vector<base::WeakPtr<content::WebContents>> GetWeakWebContentsList(
   return list;
 }
 
-// Returns the list of target devices to show in the context menu.
-// The returned list is capped at `kMaxDevices`.
-std::vector<syncer::RemoteDeviceInfo> GetDevicesForDisplay(
-    content::WebContents* web_contents) {
-  CHECK(web_contents);
-
-  Profile* profile =
-      Profile::FromBrowserContext(web_contents->GetBrowserContext());
-  SendTabToSelfSyncService* service =
-      SendTabToSelfSyncServiceFactory::GetForProfile(profile);
-  if (!service) {
-    return {};
-  }
-
-  std::vector<syncer::RemoteDeviceInfo> devices =
-      service->GetSendTabToSelfModel()->GetTargetDeviceInfoSortedList();
-  // To keep the context menu from growing too large, the list of target
-  // devices is capped. The exact limit is defined by `kMaxDevices` and matches
-  // the number of statically allocated command IDs in chrome_command_ids.h.
-  if (devices.size() > kMaxDevices) {
-    devices.erase(devices.begin() + kMaxDevices, devices.end());
-  }
-
-  return devices;
-}
-
-bool IsSubmenuEnabledForEntryPoint(ShareEntryPoint entry_point) {
-  switch (entry_point) {
-    case ShareEntryPoint::kTabMenu:
-    case ShareEntryPoint::kContentMenu:
-      return true;
-    case ShareEntryPoint::kLinkMenu:
-    case ShareEntryPoint::kShareMenu:
-      return base::FeatureList::IsEnabled(kSendTabToSelfEnhancedDesktopUIv2);
-    case ShareEntryPoint::kToolbarIcon:
-    case ShareEntryPoint::kOmniboxMenu:
-    case ShareEntryPoint::kShareSheet:
-    case ShareEntryPoint::kShareSheetDirectShare:
-      return false;
+// Adds the menu entry for `item`, which is the controller item at `index`.
+// Each item maps to exactly one menu entry. Context menus and the classic app
+// menu only show icons on promo rows.
+void AddMenuItem(ui::SimpleMenuModel& menu, const Item& item, size_t index) {
+  switch (item.type) {
+    case Item::Type::kHeader:
+      menu.AddTitle(item.label);
+      return;
+    case Item::Type::kSignIn:
+      menu.AddItemWithIcon(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_SIGN_IN,
+                           item.label, item.icon);
+      return;
+    case Item::Type::kDevice:
+      // Device items come first, so `index` is also the device index.
+      menu.AddItem(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1 +
+                       base::checked_cast<int>(index),
+                   item.label);
+      // User-defined device names may contain '&', which should not be
+      // interpreted as a menu mnemonic accelerator or stripped when computing
+      // the accessible name in Views menus.
+      menu.SetMayHaveMnemonicsAt(index, false);
+      menu.SetAccessibleNameAt(index, item.label);
+      return;
+    case Item::Type::kSeparator:
+      menu.AddSeparator(ui::NORMAL_SEPARATOR);
+      return;
+    case Item::Type::kManageDevices:
+      menu.AddItem(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_MANAGE_DEVICES,
+                   item.label);
+      return;
   }
   NOTREACHED();
-}
-
-bool ShouldShowSubmenu(ShareEntryPoint entry_point,
-                       EntryPointDisplayReason reason) {
-  if (!IsSubmenuEnabledForEntryPoint(entry_point)) {
-    return false;
-  }
-
-  switch (reason) {
-    case EntryPointDisplayReason::kOfferFeature:
-      return true;
-    case EntryPointDisplayReason::kOfferSignIn:
-    case EntryPointDisplayReason::kOfferReauth:
-      return base::FeatureList::IsEnabled(kSendTabToSelfSubmenuSigninPromos);
-    case EntryPointDisplayReason::kInformNoTargetDevice:
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-      return base::FeatureList::IsEnabled(kSendTabToSelfSubmenuSigninPromos) &&
-             base::FeatureList::IsEnabled(
-                 switches::kCrossDeviceSigninFromDesktopFollowup);
-#else
-      return false;
-#endif
-  }
-  NOTREACHED();
-}
-
-// Returns the label to show for a device in the context menu.
-std::u16string GetDeviceItemLabel(const syncer::RemoteDeviceInfo& device) {
-  return l10n_util::GetStringFUTF16(IDS_SEND_TAB_TO_SELF_DEVICE_LABEL,
-                                    base::UTF8ToUTF16(device.device_name),
-                                    device.GetLastActiveTimeForDisplay());
 }
 
 }  // namespace
@@ -172,27 +128,16 @@ SendTabToSelfSubMenuModel::MaybeCreateForTab(
     ShareEntryPoint entry_point,
     const GURL& target_url,
     const std::string& target_title) {
-  if (!primary_web_contents) {
+  std::unique_ptr<SendTabToSelfSubMenuController> controller =
+      SendTabToSelfSubMenuController::MaybeCreateForTab(
+          primary_web_contents, entry_point, target_url);
+  if (!controller) {
     return nullptr;
   }
 
-  std::optional<EntryPointDisplayReason> reason = GetEntryPointDisplayReason(
-      primary_web_contents, ResolveTargetUrl(target_url, primary_web_contents));
-  if (!reason.has_value() || !ShouldShowSubmenu(entry_point, *reason)) {
-    return nullptr;
-  }
-
-  std::vector<syncer::RemoteDeviceInfo> devices;
-  if (*reason == EntryPointDisplayReason::kOfferFeature) {
-    devices = GetDevicesForDisplay(primary_web_contents);
-    if (devices.empty()) {
-      return nullptr;
-    }
-  }
-
-  return base::WrapUnique(new SendTabToSelfSubMenuModel(
-      primary_web_contents, *reason, std::move(devices), entry_point,
-      target_url, target_title));
+  return base::WrapUnique(
+      new SendTabToSelfSubMenuModel(primary_web_contents, std::move(controller),
+                                    entry_point, target_url, target_title));
 }
 
 // static
@@ -211,8 +156,7 @@ SendTabToSelfSubMenuModel::MaybeCreateForMultipleTabs(
 
 SendTabToSelfSubMenuModel::SendTabToSelfSubMenuModel(
     content::WebContents* primary_web_contents,
-    EntryPointDisplayReason display_reason,
-    std::vector<syncer::RemoteDeviceInfo> devices,
+    std::unique_ptr<SendTabToSelfSubMenuController> controller,
     ShareEntryPoint entry_point,
     const GURL& target_url,
     const std::string& target_title)
@@ -220,8 +164,7 @@ SendTabToSelfSubMenuModel::SendTabToSelfSubMenuModel(
       primary_web_contents_(primary_web_contents->GetWeakPtr()),
       web_contents_list_(
           GetWeakWebContentsList(base::span_from_ref(primary_web_contents))),
-      display_reason_(display_reason),
-      devices_(std::move(devices)),
+      controller_(std::move(controller)),
       entry_point_(entry_point),
       target_url_(target_url),
       target_title_(target_title) {
@@ -231,59 +174,13 @@ SendTabToSelfSubMenuModel::SendTabToSelfSubMenuModel(
 SendTabToSelfSubMenuModel::~SendTabToSelfSubMenuModel() = default;
 
 void SendTabToSelfSubMenuModel::BuildMenu() {
-  switch (display_reason_) {
-    case EntryPointDisplayReason::kOfferSignIn:
-    case EntryPointDisplayReason::kOfferReauth: {
-      AddTitleWithStringId(IDS_PROFILES_LOCAL_PROFILE_STATE);
-      // The three-dot share menu (`kShareMenu`) uses sentence case on all
-      // platforms, whereas context menus use Title Case on macOS for
-      // consistency with macOS system menus. The existing sentence-case string
-      // `IDS_SEND_TAB_TO_SELF_SIGN_IN_PROMO_BUTTON_LABEL` is reused to avoid
-      // duplicate GRD strings.
-      const int sign_in_string_id =
-          entry_point_ == ShareEntryPoint::kShareMenu
-              ? IDS_SEND_TAB_TO_SELF_SIGN_IN_PROMO_BUTTON_LABEL
-              : IDS_CONTEXT_MENU_SEND_TAB_TO_SELF_SIGN_IN;
-      AddItemWithStringIdAndIcon(
-          IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_SIGN_IN, sign_in_string_id,
-          ui::ImageModel::FromVectorIcon(
-              features::IsRoundedIconsEnabled()
-                  ? kAccountCircleFilledIcon
-                  : vector_icons::kAccountCircleOldIcon,
-              ui::kColorMenuIcon, ui::SimpleMenuModel::kDefaultIconSize));
-      return;
-    }
-    case EntryPointDisplayReason::kInformNoTargetDevice: {
-      AddTitleWithStringId(IDS_SEND_TAB_TO_SELF_NO_OTHER_DEVICE_FOUND_TITLE);
-      const int sign_in_on_phone_string_id =
-          entry_point_ == ShareEntryPoint::kShareMenu
-              ? IDS_SEND_TAB_TO_SELF_SIGN_IN_ON_PHONE
-              : IDS_PROFILE_MENU_SIGNIN_ON_PHONE_BUTTON_LABEL;
-      AddItemWithStringIdAndIcon(
-          IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_SIGN_IN,
-          sign_in_on_phone_string_id,
-          ui::ImageModel::FromVectorIcon(
-              features::IsRoundedIconsEnabled() ? kMobileIcon
-                                                : kHardwareSmartphoneOldIcon,
-              ui::kColorMenuIcon, ui::SimpleMenuModel::kDefaultIconSize));
-      return;
-    }
-    case EntryPointDisplayReason::kOfferFeature:
-      break;
+  const std::vector<SendTabToSelfSubMenuController::Item>& items =
+      controller_->items();
+  for (size_t i = 0; i < items.size(); ++i) {
+    AddMenuItem(*this, items[i], i);
   }
-
-  for (size_t i = 0; i < devices_.size(); ++i) {
-    AddItem(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1 + i,
-            GetDeviceItemLabel(devices_[i]));
-  }
-
-  AddSeparator(ui::NORMAL_SEPARATOR);
-  const int manage_devices_string_id =
-      entry_point_ == ShareEntryPoint::kShareMenu
-          ? IDS_SEND_TAB_TO_SELF_MANAGE_DEVICES
-          : IDS_CONTEXT_MENU_SEND_TAB_TO_SELF_MANAGE_DEVICES;
-  AddItemWithStringId(IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_MANAGE_DEVICES,
-                      manage_devices_string_id);
+  // Each item adds exactly one menu entry, so menu indices match item indices.
+  CHECK_EQ(GetItemCount(), items.size());
 }
 
 bool SendTabToSelfSubMenuModel::IsCommandIdEnabled(int command_id) const {
@@ -312,51 +209,60 @@ void SendTabToSelfSubMenuModel::ExecuteCommand(int command_id,
     return;
   }
 
-  if (command_id >= IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1 &&
-      command_id <= IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE_LAST) {
-    // The command IDs are allocated sequentially. Calculate the array
-    // index of the selected device by offsetting the command ID by the base ID.
-    size_t device_index =
-        command_id - IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1;
+  if (command_id < IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1 ||
+      command_id > IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE_LAST) {
+    return;
+  }
 
-    if (device_index >= devices_.size()) {
-      return;
+  // The command IDs are allocated sequentially. Calculate the array
+  // index of the selected device by offsetting the command ID by the base ID.
+  size_t device_index =
+      command_id - IDC_CONTENT_CONTEXT_SEND_TAB_TO_SELF_DEVICE1;
+
+  const std::vector<syncer::RemoteDeviceInfo>& devices = controller_->devices();
+  if (device_index >= devices.size()) {
+    return;
+  }
+  const syncer::RemoteDeviceInfo& device = devices[device_index];
+
+  UserEducationService::MaybeNotifyNewBadgeFeatureUsed(
+      primary_web_contents_->GetBrowserContext(),
+      send_tab_to_self::kSendTabToSelfEnhancedDesktopUIv2);
+
+  RecordEntryPointInvoked(entry_point_);
+
+  bool sent_any = false;
+  for (const base::WeakPtr<content::WebContents>& web_contents :
+       web_contents_list_) {
+    if (!web_contents) {
+      continue;
     }
+    SendTabToSelfPageHandler* handler =
+        SendTabToSelfPageHandler::GetOrCreateForWebContents(web_contents.get());
 
-    UserEducationService::MaybeNotifyNewBadgeFeatureUsed(
-        primary_web_contents_->GetBrowserContext(),
-        send_tab_to_self::kSendTabToSelfEnhancedDesktopUIv2);
+    auto callback =
+        (web_contents.get() == primary_web_contents_.get())
+            ? base::BindOnce(&OnSendTabToDeviceComplete, primary_web_contents_,
+                             device.device_name, device.form_factor)
+            : base::DoNothing();
 
-    RecordEntryPointInvoked(entry_point_);
+    handler->SendTabToDevice(
+        device.cache_guid, ResolveTargetUrl(target_url_, web_contents.get()),
+        ResolveTargetTitle(target_title_, web_contents.get()),
+        std::move(callback), entry_point_);
+    sent_any = true;
+  }
 
-    for (const base::WeakPtr<content::WebContents>& web_contents :
-         web_contents_list_) {
-      if (!web_contents) {
-        continue;
-      }
-      SendTabToSelfPageHandler* handler =
-          SendTabToSelfPageHandler::GetOrCreateForWebContents(
-              web_contents.get());
-
-      auto callback = (web_contents.get() == primary_web_contents_.get())
-                          ? base::BindOnce(&OnSendTabToDeviceComplete,
-                                           primary_web_contents_,
-                                           devices_[device_index].device_name,
-                                           devices_[device_index].form_factor)
-                          : base::DoNothing();
-
-      handler->SendTabToDevice(
-          devices_[device_index].cache_guid,
-          ResolveTargetUrl(target_url_, web_contents.get()),
-          ResolveTargetTitle(target_title_, web_contents.get()),
-          std::move(callback), entry_point_);
-    }
+  // Hyperlink context menus share an arbitrary target URL rather than the
+  // current tab's URL.
+  if (sent_any && entry_point_ != ShareEntryPoint::kLinkMenu) {
+    NotifySendTabToSelfSent(primary_web_contents_.get());
   }
 }
 
 void SendTabToSelfSubMenuModel::OnMenuWillShow(ui::SimpleMenuModel* source) {
   if (!primary_web_contents_ ||
-      display_reason_ != EntryPointDisplayReason::kOfferFeature) {
+      controller_->display_reason() != EntryPointDisplayReason::kOfferFeature) {
     return;
   }
   Profile* profile =

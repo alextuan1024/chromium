@@ -31,6 +31,8 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_WEB_LOCAL_FRAME_IMPL_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_WEB_LOCAL_FRAME_IMPL_H_
 
+#include <stddef.h>
+
 #include <memory>
 #include <optional>
 #include <set>
@@ -43,6 +45,7 @@
 #include "base/observer_list.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/types/pass_key.h"
+#include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_associated_remote.h"
@@ -79,7 +82,9 @@
 #include "third_party/blink/renderer/core/frame/web_remote_frame_impl.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/range/range.h"
 
 namespace blink {
 
@@ -87,6 +92,8 @@ class ChromePrintContext;
 class FindInPage;
 class LocalFrameClientImpl;
 class ResourceError;
+class ResourceRequest;
+class ResourceResponse;
 class ScrollableArea;
 class StorageKey;
 class TextFinder;
@@ -104,6 +111,7 @@ class WebSpellCheckPanelHostClient;
 class WebView;
 class WebViewImpl;
 class WindowAgentFactory;
+enum class SyncCondition;
 enum class WebFrameLoadType;
 struct ContextMenuData;
 struct WebAssociatedURLLoaderOptions;
@@ -129,8 +137,6 @@ class CORE_EXPORT WebLocalFrameImpl final
   WebLocalFrameClient* Client() const override { return client_; }
   void SetAutofillClient(WebAutofillClient*) override;
   WebAutofillClient* AutofillClient() override;
-  void SetRecordReplayClient(WebRecordReplayClient*) override;
-  WebRecordReplayClient* RecordReplayClient() override;
   void SetContentCaptureClient(WebContentCaptureClient*) override;
   WebContentCaptureClient* ContentCaptureClient() const override;
   BrowserInterfaceBrokerProxy& GetBrowserInterfaceBroker() override;
@@ -282,6 +288,8 @@ class CORE_EXPORT WebLocalFrameImpl final
   void RemoveSpellingMarkers() override;
   void RemoveSpellingMarkersUnderWords(
       const std::vector<WebString>& words) override;
+  void RemoveSpellingMarkersIf(
+      base::FunctionRef<bool(const WebString& marker_text)> matches) override;
   WebContentSettingsClient* GetContentSettingsClient() const override;
   void SetContentSettingsClient(WebContentSettingsClient*) override;
   const mojom::RendererContentSettingsPtr& GetContentSettings() const override;
@@ -376,7 +384,6 @@ class CORE_EXPORT WebLocalFrameImpl final
 #if BUILDFLAG(IS_WIN)
   WebFontFamilyNames GetWebFontFamilyNames() const override;
 #endif
-  void SetTargetToCurrentHistoryItem(const WebString& target) override;
   void UpdateCurrentHistoryItem() override;
   PageState CurrentHistoryItemToPageState() override;
   WebHistoryItem GetCurrentHistoryItem() const override;
@@ -448,6 +455,7 @@ class CORE_EXPORT WebLocalFrameImpl final
       WebFrame* previous_sibling,
       FrameInsertType,
       const AtomicString& name,
+      const String& unique_name,
       WindowAgentFactory*,
       WebFrame* opener,
       const DocumentToken& document_token,
@@ -457,9 +465,9 @@ class CORE_EXPORT WebLocalFrameImpl final
       std::unique_ptr<blink::WebPolicyContainer> policy_container,
       const StorageKey& storage_key,
       const KURL& creator_base_url,
-      network::mojom::blink::WebSandboxFlags sandbox_flags =
-          network::mojom::blink::WebSandboxFlags::kNone,
-      std::unique_ptr<base::UnguessableToken> sandbox_origin_token = nullptr);
+      network::mojom::blink::WebSandboxFlags sandbox_flags,
+      std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+      const base::UnguessableToken& devtools_navigation_token);
   LocalFrame* GetFrame() const { return frame_.Get(); }
 
   void WillBeDetached();
@@ -479,7 +487,8 @@ class CORE_EXPORT WebLocalFrameImpl final
       const InitiatorStateToken& initiator_state_token,
       std::unique_ptr<WebPolicyContainer>,
       const WebURL& creator_base_url,
-      std::unique_ptr<base::UnguessableToken> sandbox_origin_token);
+      std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+      const base::UnguessableToken& devtools_navigation_token);
   static WebLocalFrameImpl* CreateProvisional(
       WebLocalFrameClient*,
       InterfaceRegistry*,
@@ -488,7 +497,8 @@ class CORE_EXPORT WebLocalFrameImpl final
       WebFrame* previous_frame,
       const FramePolicy&,
       const WebString& name,
-      WebView* web_view);
+      WebView* web_view,
+      const base::UnguessableToken& devtools_navigation_token);
 
   WebLocalFrameImpl(base::PassKey<WebLocalFrameImpl>,
                     mojom::blink::TreeScopeType,
@@ -548,7 +558,6 @@ class CORE_EXPORT WebLocalFrameImpl final
   void DidCommitLoad();
   void DidFailLoad(const ResourceError&, WebHistoryCommitType);
   void DidFinish();
-  void DidFinishLoadForPrinting();
 
   void SetClient(WebLocalFrameClient* client) { client_ = client; }
 
@@ -559,6 +568,10 @@ class CORE_EXPORT WebLocalFrameImpl final
   }
 
   FindInPage* GetFindInPage() const { return find_in_page_.Get(); }
+
+  bool HasCurrentHistoryItem() const {
+    return current_history_item_ != nullptr;
+  }
 
   TextFinder* GetTextFinder() const;
   // Returns the text finder object if it already exists.
@@ -582,6 +595,13 @@ class CORE_EXPORT WebLocalFrameImpl final
   // Center the selection in the viewport.
   void CenterSelection() override;
 
+  void DidChangeSelection(bool is_selection_empty, SyncCondition force_sync);
+  // Dispatches the current state of selection on the webpage to the browser if
+  // it has changed or if the forced flag is passed. The forced flag is used
+  // when the browser selection may be out of sync with the renderer due to
+  // incorrect prediction.
+  void SyncSelectionIfRequired(SyncCondition force_sync);
+
   // Shows a context menu with commands relevant to a specific element on
   // the given frame. Additional context data and location are supplied.
   void ShowContextMenu(
@@ -601,7 +621,11 @@ class CORE_EXPORT WebLocalFrameImpl final
   void WasHidden();
   void WasShown();
   void DidSetPageLifecycleState(BFCacheStateChange bfcache_change);
+  void OnMainFrameRectangleChanged(const gfx::Rect& main_frame_rect);
+  void OnMainFrameViewportRectangleChanged(
+      const gfx::Rect& main_frame_viewport_rect);
   void OnMainFrameAdRectangleChanged(int element_id, const gfx::Rect& ad_rect);
+  void ResetMainFrameRects();
   void DidChangePerformanceTiming();
   void DidObserveUserInteraction(base::TimeTicks max_event_start,
                                  base::TimeTicks max_event_queued_main_thread,
@@ -617,6 +641,8 @@ class CORE_EXPORT WebLocalFrameImpl final
   void DidObserveSubresourceLoad(
       const SubresourceLoadMetrics& subresource_load_metrics);
   void DidObserveNewFeatureUsage(const UseCounterFeature& feature);
+  void DidLoadResourceFromMemoryCache(const ResourceRequest& request,
+                                      const ResourceResponse& response);
   void DidObserveSoftNavigation(SoftNavigationMetricsForReporting metrics);
   void DidObserveSoftNavigationFirstContentfulPaint(
       uint64_t performance_timeline_navigation_id,
@@ -630,6 +656,11 @@ class CORE_EXPORT WebLocalFrameImpl final
                               const WebString& source_name,
                               unsigned source_line,
                               const WebString& stack_trace);
+  void OnStop();
+  void ScriptedPrint();
+  void DidFinishLoadForPrinting();
+  void DidMatchCSS(const Vector<String>& added_selectors,
+                   const Vector<String>& removed_selectors);
 
  protected:
   // WebLocalFrame protected overrides:
@@ -637,9 +668,6 @@ class CORE_EXPORT WebLocalFrameImpl final
                                bool discard_duplicates) override;
 
   void AddInspectorIssueImpl(mojom::blink::InspectorIssueCode code) override;
-  void AddUserReidentificationIssueImpl(
-      std::optional<std::string> devtools_request_id,
-      const WebURL& affected_request_url) override;
   void AddGenericIssueImpl(mojom::blink::GenericIssueErrorType error_type,
                            int violating_node_id) override;
   void AddGenericIssueImpl(mojom::blink::GenericIssueErrorType error_type,
@@ -696,6 +724,8 @@ class CORE_EXPORT WebLocalFrameImpl final
       WebFrame* previous_sibling,
       FrameInsertType,
       const AtomicString& name,
+      const String& unique_name,
+      bool freeze_unique_name,
       WindowAgentFactory*,
       WebFrame* opener,
       const DocumentToken& document_token,
@@ -706,9 +736,9 @@ class CORE_EXPORT WebLocalFrameImpl final
       const StorageKey& storage_key,
       ukm::SourceId document_ukm_source_id,
       const KURL& creator_base_url,
-      network::mojom::blink::WebSandboxFlags sandbox_flags =
-          network::mojom::blink::WebSandboxFlags::kNone,
-      std::unique_ptr<base::UnguessableToken> sandbox_origin_token = nullptr);
+      network::mojom::blink::WebSandboxFlags sandbox_flags,
+      std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+      const base::UnguessableToken& devtools_navigation_token);
 
   // This function converts mojom::BackForwardCacheNotRestoredReasonsPtr to
   // mojom::blink::BackForwardCacheNotRestoredReasonsPtr.
@@ -717,6 +747,9 @@ class CORE_EXPORT WebLocalFrameImpl final
 
   // Returns whether we should perform compositor warm-up.
   bool ShouldWarmUpCompositor();
+
+  // Whether the current selection was made by script rather than by the user.
+  bool IsSelectionSetByScript();
 
   raw_ptr<WebLocalFrameClient, UnprotectedInRelease | DanglingUntriaged>
       client_;
@@ -737,9 +770,6 @@ class CORE_EXPORT WebLocalFrameImpl final
 
   raw_ptr<WebAutofillClient, UnprotectedInRelease | DanglingUntriaged>
       autofill_client_ = nullptr;
-
-  raw_ptr<WebRecordReplayClient, UnprotectedInRelease | DanglingUntriaged>
-      record_replay_client_ = nullptr;
 
   raw_ptr<WebContentCaptureClient, UnprotectedInRelease | DanglingUntriaged>
       content_capture_client_ = nullptr;
@@ -784,8 +814,29 @@ class CORE_EXPORT WebLocalFrameImpl final
 
   Member<HistoryItem> current_history_item_;
 
-  // All the registered observers.
-  base::ObserverList<WebLocalFrameObserver, true> observers_;
+  // Used for tracking a frame's main frame document rectangle and viewport
+  // rectangle and notifying metrics observers when they change.
+  std::optional<gfx::Rect> main_frame_rect_;
+  std::optional<gfx::Rect> main_frame_viewport_rect_;
+
+  // The text selection the last time DidChangeSelection got called. May contain
+  // additional characters before and after the selected text, for IMEs. The
+  // portion of this string that is the actual selected text starts at index
+  // `selection_range_.GetMin() - selection_text_offset_` and has length
+  // `selection_range_.length()`.
+  String selection_text_ = g_empty_string;
+  // The offset corresponding to the start of `selection_text_` in the document.
+  size_t selection_text_offset_ = 0;
+  // Range over the document corresponding to the actual selected text (which
+  // could correspond to a substring of `selection_text_`; see above).
+  gfx::Range selection_range_ = gfx::Range::InvalidRange();
+  bool has_selection_ = false;
+  bool selection_set_by_script_ = false;
+
+  // All the registered observers. Reentrancy is allowed because an observer
+  // callback (e.g. WillSendSubmitEvent) can trigger Blink operations that log
+  // console messages or otherwise notify observers again.
+  base::ReentrantObserverList<WebLocalFrameObserver, true> observers_;
   base::ObserverList<WebLocalFrameMetricsObserver, true> metrics_observers_;
 };
 

@@ -4,10 +4,12 @@
 
 #include "components/sync/service/sync_service_impl.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/feature_list.h"
@@ -47,6 +49,7 @@
 #include "components/sync/model/crypto/key_derivation_params.h"
 #include "components/sync/nigori/required_passphrase_verifier_impl.h"
 #include "components/sync/service/bookmark_sync_error_state.h"
+#include "components/sync/service/sync_service_crypto.h"
 #include "components/sync/service/sync_service_observer.h"
 #include "components/sync/service/sync_token_status.h"
 #include "components/sync/service/trusted_vault_synthetic_field_trial.h"
@@ -68,13 +71,11 @@ using testing::AnyNumber;
 using testing::AtLeast;
 using testing::ByMove;
 using testing::ContainerEq;
-using testing::Contains;
 using testing::Eq;
 using testing::IsEmpty;
 using testing::IsNull;
 using testing::Not;
 using testing::NotNull;
-using testing::Pair;
 using testing::Return;
 using testing::UnorderedElementsAre;
 
@@ -221,7 +222,8 @@ class SyncServiceImplTest : public ::testing::Test {
   void InitializeServiceWithLocalSyncBackend(
       std::vector<FakeControllerInitParams>
           registered_types_controller_params) {
-    DCHECK(!service_);
+    ASSERT_FALSE(service_);
+    ASSERT_FALSE(base::FeatureList::IsEnabled(kSyncDisableLocalSyncBackend));
 
     std::unique_ptr<SyncClientMock> sync_client =
         sync_service_impl_bundle_.CreateSyncClientMock();
@@ -272,7 +274,8 @@ class SyncServiceImplTest : public ::testing::Test {
   void TriggerPassphraseRequired() {
     service_->GetEncryptionObserverForTest()->OnPassphraseRequired(
         std::make_unique<RequiredPassphraseVerifierImpl>(
-            KeyDerivationParams::CreateForPbkdf2(), sync_pb::EncryptedData()));
+            KeyDerivationParams::CreateForPbkdf2(), sync_pb::EncryptedData(),
+            /*allow_bootstrap_token=*/true));
   }
 
   void RunUntilSyncTransportState(SyncService::TransportState expected_state) {
@@ -370,6 +373,8 @@ TEST_F(SyncServiceImplTest, SuccessfulInitialization) {
 }
 
 TEST_F(SyncServiceImplTest, SuccessfulLocalBackendInitialization) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   InitializeServiceWithLocalSyncBackend();
   base::RunLoop().RunUntilIdle();
 
@@ -378,6 +383,21 @@ TEST_F(SyncServiceImplTest, SuccessfulLocalBackendInitialization) {
             service()->GetTransportState());
   EXPECT_FALSE(service()->HasSyncConsent());
   EXPECT_FALSE(service()->IsSyncFeatureEnabled());
+}
+
+TEST_F(SyncServiceImplTest, ShouldIgnoreLocalSyncBackendPrefByDefault) {
+  ASSERT_TRUE(base::FeatureList::IsEnabled(kSyncDisableLocalSyncBackend));
+  prefs()->SetManagedPref(prefs::kEnableLocalSyncBackend, base::Value(true));
+
+  InitializeService();
+
+  EXPECT_FALSE(service()->IsLocalSyncEnabled());
+  EXPECT_EQ(nullptr, engine());
+  EXPECT_EQ(SyncService::DisableReasonSet(
+                {SyncService::DISABLE_REASON_NOT_SIGNED_IN}),
+            service()->GetDisableReasons());
+  EXPECT_EQ(SyncService::TransportState::DISABLED,
+            service()->GetTransportState());
 }
 
 // ChromeOS Ash sets FirstSetupComplete automatically.
@@ -1768,6 +1788,8 @@ TEST_F(SyncServiceImplTest, EncryptionObsoleteClearsPassphrasePrefForAccount) {
 
 // Verify a that local sync mode isn't impacted by sync being disabled.
 TEST_F(SyncServiceImplTest, LocalBackendUnimpactedByPolicy) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   prefs()->SetManagedPref(prefs::internal::kSyncManaged, base::Value(false));
   InitializeServiceWithLocalSyncBackend();
   base::RunLoop().RunUntilIdle();
@@ -2127,6 +2149,8 @@ TEST_F(SyncServiceImplTest,
 
 TEST_F(SyncServiceImplTest,
        ShouldNotStartListeningInvalidationsWhenLocalSyncEnabled) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   InitializeServiceWithLocalSyncBackend();
   EXPECT_CALL(*sync_invalidations_service(), StartListening()).Times(0);
   base::RunLoop().RunUntilIdle();
@@ -2307,6 +2331,27 @@ TEST_F(SyncServiceImplTest, ShouldWaitForInitializedInvalidations) {
             SyncService::DataTypeDownloadStatus::kWaitingForUpdates);
 
   SetInvalidationsEnabled();
+  EXPECT_EQ(service()->GetDownloadStatusFor(syncer::BOOKMARKS),
+            SyncService::DataTypeDownloadStatus::kUpToDate);
+}
+
+TEST_F(SyncServiceImplTest, ShouldWaitForInitialInvalidationConnection) {
+  PopulatePrefsForInitialSyncFeatureSetupComplete();
+  SignInWithSyncConsent();
+  InitializeService();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return service()->GetActiveDataTypes().Has(syncer::BOOKMARKS);
+  }));
+
+  engine()->SetInitialInvalidationConnectionReady(false);
+  SetInvalidationsEnabled();
+
+  EXPECT_EQ(service()->GetDownloadStatusFor(syncer::BOOKMARKS),
+            SyncService::DataTypeDownloadStatus::kWaitingForUpdates);
+
+  engine()->SetInitialInvalidationConnectionReady(true);
+  service()->OnInvalidationStatusChanged();
+
   EXPECT_EQ(service()->GetDownloadStatusFor(syncer::BOOKMARKS),
             SyncService::DataTypeDownloadStatus::kUpToDate);
 }
@@ -2494,6 +2539,8 @@ TEST_F(SyncServiceImplTest, EarlyCallToGetTypesWithUnsyncedDataShouldNotCrash) {
 
 TEST_F(SyncServiceImplTest,
        GetTypesWithUnsyncedDataWithLocalSyncShouldReturnEmpty) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   InitializeServiceWithLocalSyncBackend();
   base::RunLoop().RunUntilIdle();
   base::MockCallback<
@@ -2561,6 +2608,8 @@ TEST_F(SyncServiceImplTest,
 
 TEST_F(SyncServiceImplTest,
        ShouldReturnEmptyUponGetLocalDataDescriptionsForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   // DEVICE_INFO will be passed to GetLocalDataDescription(), but local sync is
   // enabled. So the uploader should not be queried.
   auto device_info_uploader =
@@ -2634,6 +2683,8 @@ TEST_F(SyncServiceImplTest,
 
 TEST_F(SyncServiceImplTest,
        ShouldDoNothingUponTriggerLocalDataMigrationForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   // DEVICE_INFO will be passed to TriggerLocalDataMigration(), but local sync
   // is enabled. So data should not be uploaded.
   auto device_info_uploader =
@@ -2711,6 +2762,8 @@ TEST_F(SyncServiceImplTest,
 
 TEST_F(SyncServiceImplTest,
        ShouldDoNothingUponTriggerLocalDataMigrationForItemsForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   // DEVICE_INFO will be passed to TriggerLocalDataMigrationForItems(), but the
   // user is syncing. So data should not be uploaded.
   auto device_info_uploader =
@@ -2873,6 +2926,8 @@ TEST_F(
 
 TEST_F(SyncServiceImplTest,
        ShouldNotForwardUponSelectTypeAndMigrateLocalDataItemsForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
   std::vector<LocalDataItemModel::DataId> items{{"d1"}};
 
   // BOOKMARKS will be passed to
@@ -3051,9 +3106,6 @@ TEST_F(SyncServiceImplTest, ShouldRecordHistoryOptInStateOnSignin) {
     EXPECT_THAT(
         histogram_tester.GetAllSamples("Signin.HistoryOptInState.OnSignin"),
         base::BucketsAre(base::Bucket(false, 1)));
-    EXPECT_THAT(
-        histogram_tester.GetAllSamples("Signin.HistoryOptInState.OnSync"),
-        IsEmpty());
     EXPECT_THAT(histogram_tester.GetTotalCountsForPrefix(
                     "Signin.HistoryAlreadyOptedInAccessPoint."),
                 IsEmpty());
@@ -3092,56 +3144,11 @@ TEST_F(SyncServiceImplTest, ShouldRecordHistoryOptInStateOnSignin) {
     EXPECT_THAT(
         histogram_tester.GetAllSamples("Signin.HistoryOptInState.OnSignin"),
         base::BucketsAre(base::Bucket(true, 1)));
-    EXPECT_THAT(
-        histogram_tester.GetAllSamples("Signin.HistoryOptInState.OnSync"),
-        IsEmpty());
     EXPECT_THAT(histogram_tester.GetTotalCountsForPrefix(
                     "Signin.HistoryAlreadyOptedInAccessPoint."),
                 ContainerEq(base::HistogramTester::CountsMap{
                     {"Signin.HistoryAlreadyOptedInAccessPoint.OnSignin", 1}}));
   }
-}
-
-TEST_F(SyncServiceImplTest, ShouldRecordHistoryOptInStateOnSync) {
-  base::HistogramTester histogram_tester;
-
-  SignInWithSyncConsent();
-
-  std::vector<FakeControllerInitParams> params;
-  params.emplace_back(HISTORY, /*enable_transport_mode=*/true);
-  InitializeService(std::move(params));
-  base::RunLoop().RunUntilIdle();
-
-  // Sync was enabled before the SyncService was initialized (this mimics the
-  // case where the user previously enabled sync, and just restarted Chrome), so
-  // nothing should be recorded.
-  EXPECT_THAT(
-      histogram_tester.GetTotalCountsForPrefix("Signin.HistoryOptInState."),
-      IsEmpty());
-  EXPECT_THAT(histogram_tester.GetTotalCountsForPrefix(
-                  "Signin.HistoryAlreadyOptedInAccessPoint."),
-              IsEmpty());
-
-  // Sign out, then back in.
-  identity_test_env()->ClearPrimaryAccount();
-  SignInWithSyncConsent();
-  // The histograms are recorded in a posted task.
-  base::RunLoop().RunUntilIdle();
-
-  // Note: In production, enabling sync is a two-step process: First signin
-  // with `ConsentLevel::kSignin` (and history sync disabled), then switching
-  // to `ConsentLevel::kSync` (with history sync enabled). However,
-  // `IdentityTestEnvironment` doesn't faithfully reproduce this process but
-  // rather does both steps at once, and so `.OnSignin` gets recorded as "true"
-  // here. Rather than adding an inaccurate expectation, let's just verify the
-  // total count.
-  histogram_tester.ExpectTotalCount("Signin.HistoryOptInState.OnSignin", 1);
-  EXPECT_THAT(histogram_tester.GetAllSamples("Signin.HistoryOptInState.OnSync"),
-              base::BucketsAre(base::Bucket(true, 1)));
-  EXPECT_THAT(
-      histogram_tester.GetTotalCountsForPrefix(
-          "Signin.HistoryAlreadyOptedInAccessPoint."),
-      Contains(Pair("Signin.HistoryAlreadyOptedInAccessPoint.OnSync", 1)));
 }
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
@@ -3281,6 +3288,7 @@ class SyncServiceImplTrustedVaultEnrollmentTest : public SyncServiceImplTest {
         PassphraseType::kKeystorePassphrase, base::Time());
     SetTrustedVaultPassphraseEligibilityCapability(true);
     trusted_vault_client()->SetCanEnroll(true);
+    trusted_vault_client()->SetEnrollSuccess(true);
   }
 
   void SetTrustedVaultPassphraseEligibilityCapability(bool eligible) {
@@ -3294,7 +3302,69 @@ class SyncServiceImplTrustedVaultEnrollmentTest : public SyncServiceImplTest {
 };
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedTrueWhenCapabilityTrue) {
+  SignInWithoutSyncConsent();
+  InitializeService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+  SetTrustedVaultPassphraseEligibilityCapability(true);
+
+  EXPECT_TRUE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedFalseWhenCapabilityUnknown) {
+  SignInWithoutSyncConsent();
+  InitializeService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedFalseWhenCapabilityFalse) {
+  SignInWithoutSyncConsent();
+  InitializeService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+  SetTrustedVaultPassphraseEligibilityCapability(false);
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedFalseWhenPassphraseTypeUnknown) {
+  SignInWithoutSyncConsent();
+  InitializeService();
+  SetTrustedVaultPassphraseEligibilityCapability(true);
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedFalseWhenSignedOut) {
+  InitializeService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultPassphraseAllowedFalseForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
+  InitializeServiceWithLocalSyncBackend();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleWhenEligible) {
+  base::HistogramTester histogram_tester;
   InitializeEligibleService();
   // Eligibility is scoped to passphrase and account state rather than whether
   // encrypted user data types are currently selected.
@@ -3304,22 +3374,34 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
   base::test::TestFuture<bool> future;
   service()->GetUserSettings()->IsTrustedVaultEnrollmentPossible(
       future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(trusted_vault_client()->CompleteAllPendingRequests());
   EXPECT_TRUE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kEligible, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenClientCannotEnroll) {
+  base::HistogramTester histogram_tester;
   InitializeEligibleService();
   trusted_vault_client()->SetCanEnroll(false);
 
   base::test::TestFuture<bool> future;
   service()->GetUserSettings()->IsTrustedVaultEnrollmentPossible(
       future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(trusted_vault_client()->CompleteAllPendingRequests());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kNotEligibleInClient, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenCapabilityUnknown) {
+  base::HistogramTester histogram_tester;
   SignInWithoutSyncConsent();
   InitializeService();
   RunUntilSyncTransportState(SyncService::TransportState::ACTIVE);
@@ -3332,10 +3414,14 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kAccountCapabilityUnknown, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenCapabilityFalse) {
+  base::HistogramTester histogram_tester;
   InitializeEligibleService();
   SetTrustedVaultPassphraseEligibilityCapability(false);
 
@@ -3344,10 +3430,14 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kAccountCapabilityFalse, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenCryptoErrorPresent) {
+  base::HistogramTester histogram_tester;
   InitializeEligibleService();
   service()->GetEncryptionObserverForTest()->OnKeystoreKeysRequired();
 
@@ -3356,10 +3446,14 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kCryptoUserActionRequired, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenSignedOut) {
+  base::HistogramTester histogram_tester;
   InitializeService();
 
   base::test::TestFuture<bool> future;
@@ -3367,10 +3461,14 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kNotSignedIn, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseWhenTransportNotActive) {
+  base::HistogramTester histogram_tester;
   SignInWithoutSyncConsent();
   InitializeService();
   std::unique_ptr<SyncSetupInProgressHandle> setup_in_progress_handle =
@@ -3388,10 +3486,53 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kTransportInitializing, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultEnrollmentPossibleFalseWhenTransportPaused) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  identity_test_env()->SetInvalidRefreshTokenForPrimaryAccount();
+  ASSERT_EQ(service()->GetTransportState(),
+            SyncService::TransportState::PAUSED);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->IsTrustedVaultEnrollmentPossible(
+      future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kTransportPaused, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       IsTrustedVaultEnrollmentPossibleFalseWhenTransportDisabledByPolicy) {
+  base::HistogramTester histogram_tester;
+  prefs()->SetManagedPref(prefs::internal::kSyncManaged, base::Value(true));
+  SignInWithoutSyncConsent();
+  InitializeService();
+  ASSERT_EQ(service()->GetTransportState(),
+            SyncService::TransportState::DISABLED);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->IsTrustedVaultEnrollmentPossible(
+      future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kTransportDisabled, 1);
 }
 
 TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
        IsTrustedVaultEnrollmentPossibleFalseForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
+  base::HistogramTester histogram_tester;
   InitializeServiceWithLocalSyncBackend();
   RunUntilSyncTransportState(SyncService::TransportState::ACTIVE);
   service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
@@ -3403,6 +3544,196 @@ TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      SyncTrustedVaultCanEnrollOutcome::kLocalSyncEnabled, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultSucceedsWhenEligible) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(trusted_vault_client()->CompleteAllPendingRequests());
+  EXPECT_TRUE(future.Get());
+  histogram_tester.ExpectUniqueSample("Sync.TrustedVaultEnrollOutcome",
+                                      SyncTrustedVaultEnrollOutcome::kSuccess,
+                                      1);
+
+  const std::vector<std::vector<uint8_t>> stored_keys =
+      trusted_vault_client()->GetStoredKeys(service()->GetAccountInfo().gaia);
+  ASSERT_FALSE(stored_keys.empty());
+  EXPECT_EQ(engine()->last_trusted_vault_passphrase_key(), stored_keys.back());
+  EXPECT_EQ(engine()->last_trusted_vault_passphrase_key_version(), 1);
+  EXPECT_EQ(service()->GetUserSettings()->GetPassphraseType(),
+            PassphraseType::kTrustedVaultPassphrase);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenClientEnrollmentFails) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  trusted_vault_client()->SetEnrollSuccess(false);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(trusted_vault_client()->CompleteAllPendingRequests());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kClientEnrollmentFailed, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenCapabilityUnknown) {
+  base::HistogramTester histogram_tester;
+  SignInWithoutSyncConsent();
+  InitializeService();
+  RunUntilSyncTransportState(SyncService::TransportState::ACTIVE);
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+  trusted_vault_client()->SetEnrollSuccess(true);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kAccountCapabilityUnknown, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenCapabilityFalse) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  SetTrustedVaultPassphraseEligibilityCapability(false);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kAccountCapabilityFalse, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenCryptoErrorPresent) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  service()->GetEncryptionObserverForTest()->OnKeystoreKeysRequired();
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kCryptoUserActionRequired, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenSignedOut) {
+  base::HistogramTester histogram_tester;
+  InitializeService();
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kNotSignedIn, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenTransportNotActive) {
+  base::HistogramTester histogram_tester;
+  SignInWithoutSyncConsent();
+  InitializeService();
+  std::unique_ptr<SyncSetupInProgressHandle> setup_in_progress_handle =
+      service()->GetSetupInProgressHandle();
+  RunUntilSyncTransportState(
+      SyncService::TransportState::PENDING_DESIRED_CONFIGURATION);
+  ASSERT_TRUE(engine()->IsInitialized());
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+  SetTrustedVaultPassphraseEligibilityCapability(true);
+  trusted_vault_client()->SetEnrollSuccess(true);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kTransportInitializing, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenTransportPaused) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  identity_test_env()->SetInvalidRefreshTokenForPrimaryAccount();
+  ASSERT_EQ(service()->GetTransportState(),
+            SyncService::TransportState::PAUSED);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kTransportPaused, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsWhenTransportDisabledByPolicy) {
+  base::HistogramTester histogram_tester;
+  prefs()->SetManagedPref(prefs::internal::kSyncManaged, base::Value(true));
+  SignInWithoutSyncConsent();
+  InitializeService();
+  ASSERT_EQ(service()->GetTransportState(),
+            SyncService::TransportState::DISABLED);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kTransportDisabled, 1);
+}
+
+TEST_F(SyncServiceImplTrustedVaultEnrollmentTest,
+       EnrollInTrustedVaultFailsForLocalSync) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kSyncDisableLocalSyncBackend);
+  base::HistogramTester histogram_tester;
+  InitializeServiceWithLocalSyncBackend();
+  RunUntilSyncTransportState(SyncService::TransportState::ACTIVE);
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      PassphraseType::kKeystorePassphrase, base::Time());
+  trusted_vault_client()->SetEnrollSuccess(true);
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      SyncTrustedVaultEnrollOutcome::kLocalSyncEnabled, 1);
 }
 
 class SyncServiceImplTrustedVaultIneligiblePassphraseTest
@@ -3410,7 +3741,17 @@ class SyncServiceImplTrustedVaultIneligiblePassphraseTest
       public testing::WithParamInterface<PassphraseType> {};
 
 TEST_P(SyncServiceImplTrustedVaultIneligiblePassphraseTest,
+       IsTrustedVaultPassphraseAllowedFalseForNonKeystorePassphrase) {
+  InitializeEligibleService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      GetParam(), base::Time());
+
+  EXPECT_FALSE(service()->GetUserSettings()->IsTrustedVaultPassphraseAllowed());
+}
+
+TEST_P(SyncServiceImplTrustedVaultIneligiblePassphraseTest,
        IsTrustedVaultEnrollmentPossibleFalseForNonKeystorePassphrase) {
+  base::HistogramTester histogram_tester;
   InitializeEligibleService();
   service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
       GetParam(), base::Time());
@@ -3420,6 +3761,32 @@ TEST_P(SyncServiceImplTrustedVaultIneligiblePassphraseTest,
       future.GetCallback());
   EXPECT_FALSE(future.IsReady());
   EXPECT_FALSE(future.Get());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultCanEnrollOutcome",
+      GetParam() == PassphraseType::kTrustedVaultPassphrase
+          ? SyncTrustedVaultCanEnrollOutcome::kAlreadyTrustedVaultPassphrase
+          : SyncTrustedVaultCanEnrollOutcome::kNonKeystorePassphrase,
+      1);
+}
+
+TEST_P(SyncServiceImplTrustedVaultIneligiblePassphraseTest,
+       EnrollInTrustedVaultFailsForNonKeystorePassphrase) {
+  base::HistogramTester histogram_tester;
+  InitializeEligibleService();
+  service()->GetEncryptionObserverForTest()->OnPassphraseTypeChanged(
+      GetParam(), base::Time());
+
+  base::test::TestFuture<bool> future;
+  service()->GetUserSettings()->EnrollInTrustedVault(future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(future.Get());
+  EXPECT_TRUE(engine()->last_trusted_vault_passphrase_key().empty());
+  histogram_tester.ExpectUniqueSample(
+      "Sync.TrustedVaultEnrollOutcome",
+      GetParam() == PassphraseType::kTrustedVaultPassphrase
+          ? SyncTrustedVaultEnrollOutcome::kAlreadyTrustedVaultPassphrase
+          : SyncTrustedVaultEnrollOutcome::kNonKeystorePassphrase,
+      1);
 }
 
 INSTANTIATE_TEST_SUITE_P(

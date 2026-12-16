@@ -12,6 +12,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/gtest_prod_util.h"
+#include "base/i18n/language_tag.h"
 #include "base/immediate_crash.h"
 #include "base/memory/raw_ptr.h"
 #include "base/notreached.h"
@@ -445,9 +446,7 @@ WRAPPED_INSTANTIATE_TEST_SUITE_P(
                       TestCase("keyboardDeleteFolderDrive"),
                       TestCase("keyboardCopyDownloads").InGuestMode(),
                       TestCase("keyboardCopyDownloads"),
-                      TestCase("keyboardCopyDownloads").EnableConflictDialog(),
                       TestCase("keyboardCopyDrive"),
-                      TestCase("keyboardCopyDrive").EnableConflictDialog(),
 // TODO(crbug.com/40783093): Remove flakiness and enable this test.
 #if !defined(ADDRESS_SANITIZER) && defined(NDEBUG)
                       TestCase("keyboardFocusOutlineVisible"),
@@ -676,12 +675,11 @@ WRAPPED_INSTANTIATE_TEST_SUITE_P(
         TestCase("directoryTreeExpandFolderOnDelayExpansionVolume"),
         TestCase("directoryTreeExpandAndSelectedOnDragMove"),
         TestCase("directoryTreeClickDriveRootWhenMyDriveIsActive"),
-#if !defined(ADDRESS_SANITIZER) && !defined(MEMORY_SANITIZER) && defined(NDEBUG)
         // TODO(crbug.com/339374326): Flaking on
-        // "Linux Chromium OS ASan LSan Tests (1)" and on several dbg bots.
+        // "Linux Chromium OS ASan LSan Tests (1)", on several dbg bots, and on
+        // linux-chromeos-rel (TIMEOUT / EXCESSIVE_OUTPUT in waitUntilSelected).
         // TODO(crbug.com/577912018): Failing on "Linux ChromiumOS MSan Tests".
-        TestCase("directoryTreeHideExpandIconWhenLastSubFolderIsRemoved"),
-#endif
+        // TestCase("directoryTreeHideExpandIconWhenLastSubFolderIsRemoved"),
         TestCase("directoryTreeKeepDriveOrderAfterReconnected")));
 
 WRAPPED_INSTANTIATE_TEST_SUITE_P(
@@ -776,7 +774,6 @@ WRAPPED_INSTANTIATE_TEST_SUITE_P(
         TestCase("driveAvailableOfflineActionBar"),
         TestCase("driveAvailableOfflineActionBar").EnableCrosComponents(),
         TestCase("driveLinkToDirectory"),
-        TestCase("driveLinkToDirectory").EnableDriveShortcuts(),
         TestCase("driveLinkOpenFileThroughLinkedDirectory"),
         TestCase("driveLinkOpenFileThroughTransitiveLink"),
         TestCase("driveWelcomeBanner"),
@@ -915,65 +912,65 @@ WRAPPED_INSTANTIATE_TEST_SUITE_P(
         TestCase("driveGoogleOneOfferBannerEnabled")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us"),
         // Disabled by the enable flag case. Used by Gamgee nudge.
         TestCase("driveGoogleOneOfferBannerDisabled")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .DisableGoogleOneOfferFilesBanner(),
         // Disabled by the disable flag case. Used by G1+ nudge.
         TestCase("driveGoogleOneOfferBannerDisabled")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .DisableGoogleOneOfferFilesBannerWithG1Nudge(),
         // A country is not in supported countries set case.
         TestCase("driveGoogleOneOfferBannerDisabled")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("jp"),
         // A locale is not in a supported locales set case.
         TestCase("driveGoogleOneOfferBannerDisabled")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("ja")
+            .SetLocale(base::i18n::GetKnownLanguageTag("ja"))
             .SetCountry("us"),
         TestCase("driveGoogleOneOfferBannerDismiss")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us"),
         TestCase("driveGoogleOneOfferBannerDismiss")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kNonManaged)
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .EnableCrosComponents(),
         TestCase("driveGoogleOneOfferBannerDisabled")
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kEnterprise),
         TestCase("driveGoogleOneOfferBannerDisabled")
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .SetDeviceMode(DeviceMode::kConsumerOwned)
             .SetTestAccountType(TestAccountType::kChild),
         // Google One offer is for a device. The banner will not
         // be shown for an enrolled device.
         TestCase("driveGoogleOneOfferBannerDisabled")
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .SetDeviceMode(DeviceMode::kEnrolled)
             .SetTestAccountType(TestAccountType::kNonManaged),
         // We do not show a banner if a profile is not an owner profile.
         TestCase("driveGoogleOneOfferBannerDisabled")
-            .SetLocale("en-US")
+            .SetLocale(base::i18n::GetKnownLanguageTag("en-US"))
             .SetCountry("us")
             .SetDeviceMode(kConsumerOwned)
             .SetTestAccountType(kNonManagedNonOwner),

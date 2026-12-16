@@ -27,6 +27,7 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.VectorDrawable;
 import android.util.Pair;
+import android.view.Window;
 
 import androidx.activity.ComponentDialog;
 import androidx.core.content.ContextCompat;
@@ -71,6 +72,7 @@ import org.chromium.components.embedder_support.contextmenu.ContextMenuParams;
 import org.chromium.components.embedder_support.contextmenu.ContextMenuSwitches;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.common.ContentFeatures;
+import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.listmenu.MenuModelBridge;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
@@ -115,14 +117,31 @@ public class ContextMenuTest extends AwParameterizedTest {
         // fake onReceivedIcon overridden so that the favicon is
         // sent when page is loaded
         mContext = mAwContents.getWebContents().getTopLevelNativeWindow().getContext().get();
-        mHelper = new TestAwContextMenuHelper(mAwContents.getWebContents(), HYPERLINK_MENU_ITEMS);
+        mHelper =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () ->
+                                new TestAwContextMenuHelper(
+                                        mAwContents.getWebContents(), HYPERLINK_MENU_ITEMS));
         AwActivityTestRule.enableJavaScriptOnUiThread(mAwContents);
     }
 
     @After
     public void tearDown() {
-        mHelper = null;
-        mCoordinator = null;
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    if (mCoordinator != null) {
+                        mCoordinator.dismiss();
+                        mCoordinator = null;
+                    }
+                    if (mHelper != null) {
+                        AwContextMenuCoordinator helperCoordinator =
+                                mHelper.getCoordinatorForTesting();
+                        if (helperCoordinator != null) {
+                            helperCoordinator.dismiss();
+                        }
+                        mHelper = null;
+                    }
+                });
         AwContextMenuHeaderCoordinator.setCachedFaviconForTesting(null);
     }
 
@@ -249,6 +268,14 @@ public class ContextMenuTest extends AwParameterizedTest {
     }
 
     public void doTestDismissContextMenuOnBack(boolean isPopup) throws Exception {
+        // Wait for the activity to gain window focus before showing the menu so window-focus
+        // checks and Back key injection do not race with activity launch.
+        CriteriaHelper.pollUiThread(
+                () -> mRule.getActivity().hasWindowFocus(),
+                "Activity should have window focus before showing context menu.",
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+
         ContextMenuParams params =
                 createContextMenuParams(
                         ContextMenuDataMediaType.NONE,
@@ -273,23 +300,31 @@ public class ContextMenuTest extends AwParameterizedTest {
             Assert.assertTrue(dialog.isShowing());
             CriteriaHelper.pollUiThread(
                     () -> {
-                        return !mRule.getActivity().hasWindowFocus();
+                        Window window = dialog.getWindow();
+                        return window != null && window.getDecorView().hasWindowFocus();
                     },
-                    "Context menu should have window focus");
+                    "Context menu dialog should have window focus.",
+                    CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                    CriteriaHelper.DEFAULT_POLLING_INTERVAL);
         }
 
         UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
         device.pressBack();
 
-        // For the dialog menu, we can rely on window regaining focus since dialogs take over the
-        // whole screen but for not for the dropdown menu since it is a popup.
         CriteriaHelper.pollUiThread(
-                () -> {
-                    return isPopup
-                            ? mCoordinator.getPopupWindowForTesting() == null
-                            : mRule.getActivity().hasWindowFocus();
-                },
-                "Activity should have regained focus.");
+                () ->
+                        isPopup
+                                ? mCoordinator.getPopupWindowForTesting() == null
+                                        && !popupWindow.isShowing()
+                                : mCoordinator.getDialogForTesting() == null && !dialog.isShowing(),
+                "Context menu should be dismissed on back press.",
+                CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL_LONG,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+        if (!isPopup) {
+            Assert.assertFalse(
+                    "Back press should dismiss dialog without finishing activity.",
+                    ThreadUtils.runOnUiThreadBlocking(() -> mRule.getActivity().isFinishing()));
+        }
     }
 
     @Test
@@ -332,23 +367,18 @@ public class ContextMenuTest extends AwParameterizedTest {
         } else {
             Assert.assertNotNull("Dialog menu should be created for links", dialog);
             Assert.assertTrue(dialog.isShowing());
-            CriteriaHelper.pollUiThread(
-                    () -> {
-                        return !mRule.getActivity().hasWindowFocus();
-                    },
-                    "Context menu should have window focus");
         }
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> mCoordinator.clickListItemForTesting(R.id.contextmenu_copy_link_text));
 
         CriteriaHelper.pollUiThread(
-                () -> {
-                    return isPopup
-                            ? mCoordinator.getPopupWindowForTesting() == null
-                            : mRule.getActivity().hasWindowFocus();
-                },
-                "Activity should have regained focus.");
+                () ->
+                        isPopup
+                                ? mCoordinator.getPopupWindowForTesting() == null
+                                        && !popupWindow.isShowing()
+                                : mCoordinator.getDialogForTesting() == null && !dialog.isShowing(),
+                "Context menu should be dismissed on click.");
     }
 
     @Test
@@ -461,7 +491,9 @@ public class ContextMenuTest extends AwParameterizedTest {
     private void doTestCorrectMenuItemsShown(
             @HyperlinkContextMenuItems Integer menuItems, List<Integer> expectedItems)
             throws Exception {
-        mHelper = new TestAwContextMenuHelper(mAwContents.getWebContents(), menuItems);
+        mHelper =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> new TestAwContextMenuHelper(mAwContents.getWebContents(), menuItems));
 
         ContextMenuParams params =
                 createContextMenuParams(
@@ -883,6 +915,65 @@ public class ContextMenuTest extends AwParameterizedTest {
                 "Drawable should update for same host but different icon",
                 firstDrawable.getBitmap(),
                 secondDrawable.getBitmap());
+    }
+
+    @Test
+    @MediumTest
+    @Feature({"AndroidWebView"})
+    @DisableFeatures({ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU})
+    public void testDismissContextMenuOnWindowChange() throws Throwable {
+        ComponentDialog dialog = showLinkContextMenuDialog();
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    moveToAnotherWindow();
+                    Assert.assertFalse(dialog.isShowing());
+                    Assert.assertNull(mHelper.getCoordinatorForTesting());
+                });
+    }
+
+    @Test
+    @MediumTest
+    @Feature({"AndroidWebView"})
+    @DisableFeatures({ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU})
+    public void testDismissContextMenuOnWindowChangeAfterItsWindowIsRemoved() throws Throwable {
+        ComponentDialog dialog = showLinkContextMenuDialog();
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    // Destroying the Activity that showed the menu removes the dialog's window
+                    // without dismissing the dialog.
+                    Window window = dialog.getWindow();
+                    window.getWindowManager().removeViewImmediate(window.getDecorView());
+
+                    moveToAnotherWindow();
+                    Assert.assertNull(mHelper.getCoordinatorForTesting());
+                });
+    }
+
+    private ComponentDialog showLinkContextMenuDialog() {
+        ContextMenuParams params =
+                createContextMenuParams(
+                        ContextMenuDataMediaType.NONE,
+                        /* linkUrl= */ true,
+                        /* linkText= */ "",
+                        /* unfilteredLinkUrl= */ "http://www.test_link.html/",
+                        /* srcUrl= */ "");
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> mHelper.showContextMenu(params, mTestContainerView));
+        mCoordinator = mHelper.getCoordinatorForTesting();
+        Assert.assertNotNull("Context menu should be created for links", mCoordinator);
+        ComponentDialog dialog = mCoordinator.getDialogForTesting();
+        Assert.assertNotNull("Dialog menu should be created for links", dialog);
+        return dialog;
+    }
+
+    /** Points the WebContents at no window and back, like moving to a new Activity does. */
+    private void moveToAnotherWindow() {
+        WebContents webContents = mAwContents.getWebContents();
+        WindowAndroid window = webContents.getTopLevelNativeWindow();
+        webContents.setTopLevelNativeWindow(null);
+        webContents.setTopLevelNativeWindow(window);
     }
 
     private ContextMenuParams createContextMenuParams(

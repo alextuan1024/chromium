@@ -17,7 +17,7 @@ import {assert} from '//resources/js/assert.js';
 import {EventTracker} from '//resources/js/event_tracker.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import type {AutocompleteMatch, AutocompleteResult, PageCallbackRouter as SearchboxPageCallbackRouter, PageHandlerRemote as SearchboxPageHandlerRemote} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
-import type {InputState, ModelMode} from '//resources/mojo/components/omnibox/composebox/composebox_query.mojom-webui.js';
+import type {InputState} from '//resources/mojo/components/omnibox/composebox/composebox_query.mojom-webui.js';
 import {InputType, ToolMode} from '//resources/mojo/components/omnibox/composebox/composebox_query.mojom-webui.js';
 import type {UnguessableToken} from '//resources/mojo/mojo/public/mojom/base/unguessable_token.mojom-webui.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
@@ -28,6 +28,8 @@ import {getHtml} from './composebox.html.js';
 import {IconType} from './contextual_tasks.mojom-webui.js';
 import type {InjectedInput} from './contextual_tasks.mojom-webui.js';
 import type {ContextualTasksInnerComposeboxElement} from './contextual_tasks_inner_composebox.js';
+
+const CAROUSEL_HEIGHT_PADDING = 18;
 
 const ICON_TYPE_TO_NAME: {[id: number]: string} = {
   [IconType.kUnspecified]: 'unspecified',
@@ -142,13 +144,7 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
         reflect: true,
       },
       selectedMatchIndex_: {type: Number},
-      enableFileHint_: {type: Boolean},
       lensButtonDisabled_: {type: Boolean},
-      caretAnimationsEnabled_: {type: Boolean},
-      usePecApi_: {type: Boolean},
-      smartTabSharingVisible_: {type: Boolean},
-      contextManagementInComposeboxEnabled_: {type: Boolean},
-      clearAllInputsWhenSubmittingQuery_: {type: Boolean},
       energyEffectEnabled_: {type: Boolean, reflect: true},
       energyEffectAnimationEnabled_: {type: Boolean, reflect: true},
       glifAnimationState_: {type: String},
@@ -172,6 +168,7 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
     matches: Array(5).fill(null).map(() => createGhostMatch()),
     smartComposeInlineHint: null,
     showAimActivityLink: false,
+    showPopupWithoutMatches: false,
     sequenceId: 0,
   };
   /* If suggestions are loading. Set this any time that should hide suggestions
@@ -188,7 +185,7 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
   protected accessor showSuggestionsActivityLink_: boolean = false;
   protected accessor inVoiceSearchMode_: boolean = false;
   protected accessor selectedMatchIndex_: number = -1;
-  protected accessor enableFileHint_: boolean =
+  protected readonly enableFileHint_: boolean =
       loadTimeData.getBoolean('enableFileHint');
   protected accessor lensButtonDisabled_: boolean = false;
   private searchboxHandler_: SearchboxPageHandlerRemote;
@@ -207,15 +204,13 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
   //   non-zero state
   // - User clicks on a suggestion
   private forceSkipSubmitGlifAnimation_: boolean = false;
-  protected accessor caretAnimationsEnabled_: boolean =
+  protected readonly caretAnimationsEnabled_: boolean =
       loadTimeData.getBoolean('caretAnimationEnabled');
-  protected accessor usePecApi_: boolean =
-      loadTimeData.getBoolean('contextualMenuUsePecApi');
-  protected accessor smartTabSharingVisible_: boolean =
+  protected readonly smartTabSharingVisible_: boolean =
       loadTimeData.getBoolean('composeboxSmartTabSharingVisible');
-  protected accessor contextManagementInComposeboxEnabled_: boolean =
+  protected readonly contextManagementInComposeboxEnabled_: boolean =
       loadTimeData.getBoolean('contextManagementInComposeboxEnabled');
-  protected accessor clearAllInputsWhenSubmittingQuery_: boolean =
+  protected readonly clearAllInputsWhenSubmittingQuery_: boolean =
       loadTimeData.getBoolean('clearAllInputsWhenSubmittingQuery');
   protected accessor energyEffectEnabled_: boolean =
       loadTimeData.getBoolean('energyEffectEnabled');
@@ -294,8 +289,10 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
       this.eventTracker_.add(
           composebox, 'carousel-resize', (e: CustomEvent<{height: number}>) => {
             if (e.detail.height !== undefined) {
-              composebox.style.setProperty(
-                  '--carousel-height', `${e.detail.height}px`);
+              const height = e.detail.height ?
+                  e.detail.height + CAROUSEL_HEIGHT_PADDING :
+                  0;
+              composebox.style.setProperty('--carousel-height', `${height}px`);
               this.fire('update-tooltip-visibility');
             }
           });
@@ -605,33 +602,34 @@ export class ContextualTasksComposeboxElement extends I18nMixinLit
   }
 
   onInputStateUpdate(
-      toolMode?: ToolMode|number, modelMode?: ModelMode|number,
-      _data?: Record<string, unknown>) {
-    // If tool or model are defined, update them and update related states.
-    if (toolMode !== undefined && toolMode !== null) {
+      toolKey?: number, modelKey?: number, _data?: Record<string, unknown>) {
+    // Reject non-integers, negatives, and >= 2^31 because Mojo's JS int32
+    // encoder wraps values >= 2^31 to negative.
+    if (toolKey !== undefined && toolKey !== null &&
+        Number.isInteger(toolKey) && toolKey >= 0 && toolKey <= 0x7fffffff) {
       if (this.inputState_) {
         this.inputState_ = {
           ...this.inputState_,
-          activeTool: toolMode as ToolMode,
+          activeTool: toolKey,
         };
       }
 
       this.inToolMode_ =
-          (this.inputState_?.activeTool ?? toolMode) !== ToolMode.kUnspecified;
+          (this.inputState_?.activeTool ?? toolKey) !== ToolMode.kUnspecified;
 
-      this.searchboxHandler_.setActiveToolMode(
-          toolMode as ToolMode, /*isSetByAim=*/ true);
+      this.searchboxHandler_.setActiveToolMode(toolKey, /*isSetByAim=*/ true);
     }
 
-    if (modelMode !== undefined && modelMode !== null) {
+    if (modelKey !== undefined && modelKey !== null &&
+        Number.isInteger(modelKey) && modelKey >= 0 && modelKey <= 0x7fffffff) {
       if (this.inputState_) {
         this.inputState_ = {
           ...this.inputState_,
-          activeModel: modelMode as ModelMode,
+          activeModel: modelKey,
         };
       }
       this.searchboxHandler_.setActiveModelMode(
-          modelMode as ModelMode,
+          modelKey,
           /*isSetByAim=*/ true);
     }
   }

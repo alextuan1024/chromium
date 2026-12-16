@@ -5,10 +5,13 @@
 #include "components/optimization_guide/core/model_execution/manifest_broker/asset_priorities.h"
 
 #include "base/files/file_path.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
 #include "components/optimization_guide/core/model_execution/configs/manifest_builder.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest.h"
 #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
+#include "components/optimization_guide/proto/manifest.pb.h"
 #include "components/prefs/testing_pref_service.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -27,7 +30,6 @@ TEST(AssetPrioritiesTest, RaiseAndIsAtLeast) {
   priorities.Raise(AssetPriority::kUninstall, {"uninstall_asset"});
   priorities.Raise(AssetPriority::kEvictable, {"evictable_asset"});
   priorities.Raise(AssetPriority::kRetain, {"retain_asset"});
-  priorities.Raise(AssetPriority::kSpeculative, {"speculative_asset"});
   priorities.Raise(AssetPriority::kBestEffort, {"best_effort_asset"});
   priorities.Raise(AssetPriority::kUserBlocking, {"user_blocking_asset"});
 
@@ -43,29 +45,14 @@ TEST(AssetPrioritiesTest, RaiseAndIsAtLeast) {
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kEvictable, "retain_asset"));
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kRetain, "retain_asset"));
   EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "retain_asset"));
-  EXPECT_FALSE(
       priorities.IsAtLeast(AssetPriority::kBestEffort, "retain_asset"));
   EXPECT_FALSE(
       priorities.IsAtLeast(AssetPriority::kUserBlocking, "retain_asset"));
 
   EXPECT_TRUE(
-      priorities.IsAtLeast(AssetPriority::kEvictable, "speculative_asset"));
-  EXPECT_TRUE(
-      priorities.IsAtLeast(AssetPriority::kRetain, "speculative_asset"));
-  EXPECT_TRUE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "speculative_asset"));
-  EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kBestEffort, "speculative_asset"));
-  EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kUserBlocking, "speculative_asset"));
-
-  EXPECT_TRUE(
       priorities.IsAtLeast(AssetPriority::kEvictable, "best_effort_asset"));
   EXPECT_TRUE(
       priorities.IsAtLeast(AssetPriority::kRetain, "best_effort_asset"));
-  EXPECT_TRUE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "best_effort_asset"));
   EXPECT_TRUE(
       priorities.IsAtLeast(AssetPriority::kBestEffort, "best_effort_asset"));
   EXPECT_FALSE(
@@ -76,8 +63,6 @@ TEST(AssetPrioritiesTest, RaiseAndIsAtLeast) {
   EXPECT_TRUE(
       priorities.IsAtLeast(AssetPriority::kRetain, "user_blocking_asset"));
   EXPECT_TRUE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "user_blocking_asset"));
-  EXPECT_TRUE(
       priorities.IsAtLeast(AssetPriority::kBestEffort, "user_blocking_asset"));
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kUserBlocking,
                                    "user_blocking_asset"));
@@ -86,10 +71,10 @@ TEST(AssetPrioritiesTest, RaiseAndIsAtLeast) {
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kEvictable, "unknown_asset"));
   EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kRetain, "unknown_asset"));
   EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "unknown_asset"));
+      priorities.IsAtLeast(AssetPriority::kBestEffort, "unknown_asset"));
 
   // Raising to a lower priority does not decrease existing priority.
-  priorities.Raise(AssetPriority::kSpeculative, {"user_blocking_asset"});
+  priorities.Raise(AssetPriority::kBestEffort, {"user_blocking_asset"});
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kUserBlocking,
                                    "user_blocking_asset"));
 
@@ -107,11 +92,9 @@ TEST(AssetPrioritiesTest, RaiseAndIsAtLeast) {
   EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kEvictable, "retain_asset"));
   EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kRetain, "retain_asset"));
   EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "speculative_asset"));
+      priorities.IsAtLeast(AssetPriority::kBestEffort, "best_effort_asset"));
   EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "best_effort_asset"));
-  EXPECT_FALSE(
-      priorities.IsAtLeast(AssetPriority::kSpeculative, "user_blocking_asset"));
+      priorities.IsAtLeast(AssetPriority::kBestEffort, "user_blocking_asset"));
 }
 
 TEST(AssetPrioritiesTest, ComputeFromManifestAndUsageTracker) {
@@ -167,6 +150,97 @@ TEST(AssetPrioritiesTest, ComputeFromManifestAndUsageTracker) {
         priorities.IsAtLeast(AssetPriority::kUninstall, "shared_asset"));
     EXPECT_FALSE(
         priorities.IsAtLeast(AssetPriority::kEvictable, "shared_asset"));
+  }
+}
+
+TEST(AssetPrioritiesTest, QuarantinedSolutionCapsPriorityToRetain) {
+  base::test::TaskEnvironment task_environment(
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME);
+  TestingPrefServiceSimple local_state;
+  model_execution::prefs::RegisterLocalStatePrefs(local_state.registry());
+  UsageTracker usage_tracker(&local_state);
+
+  auto create_manifest = []() {
+    return Manifest::Create(
+        base::FilePath(),
+        ManifestBuilder()
+            .Add("asset_q", OnDemandComponent("key_q", "1.0"))
+            .Add("asset_ok", OnDemandComponent("key_ok", "1.0"))
+            .Add("shared_asset", OnDemandComponent("key_shared", "1.0"))
+            .Add("base_q", BaseModelRecipe(FileReference("asset_q", "q.bin"),
+                                           GenericRecipeArgs()))
+            .Add("base_ok", BaseModelRecipe(FileReference("asset_ok", "ok.bin"),
+                                            GenericRecipeArgs()))
+            .Add({DeviceCategory::kCpu, "manifest_quarantined"},
+                 SolutionRecipe(
+                     "base_q", FileReference("shared_asset", "config_q.pb"),
+                     proto::SolutionRecipe::SERVING_POLICY_QUARANTINED))
+            .Add({DeviceCategory::kCpu, "healthy_feature"},
+                 SolutionRecipe("base_ok",
+                                FileReference("shared_asset", "config_ok.pb")))
+            .Build(),
+        DeviceCategory::kCpu);
+  };
+  auto manifest = create_manifest();
+  ASSERT_TRUE(manifest.has_value());
+
+  // Usage is user-blocking for manifest-quarantined feature, but priority is
+  // capped at kRetain so installed weights stay on disk without downloading.
+  usage_tracker.RaisePriority("manifest_quarantined",
+                              UsageTracker::Priority::kUserBlocking);
+  {
+    AssetPriorities priorities(*manifest, usage_tracker);
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kRetain, "asset_q"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kBestEffort, "asset_q"));
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kRetain, "shared_asset"));
+    EXPECT_FALSE(
+        priorities.IsAtLeast(AssetPriority::kBestEffort, "shared_asset"));
+  }
+
+  // Healthy feature using the shared asset raises shared_asset to
+  // kUserBlocking, while asset_q remains capped at kRetain.
+  usage_tracker.RaisePriority("healthy_feature",
+                              UsageTracker::Priority::kUserBlocking);
+  {
+    AssetPriorities priorities(*manifest, usage_tracker);
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kRetain, "asset_q"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kBestEffort, "asset_q"));
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kUserBlocking, "asset_ok"));
+    EXPECT_TRUE(
+        priorities.IsAtLeast(AssetPriority::kUserBlocking, "shared_asset"));
+  }
+
+  // Quarantining the remaining feature via FeatureParams also caps asset_ok
+  // at kRetain.
+  base::test::ScopedFeatureList quarantine_feature;
+  quarantine_feature.InitAndEnableFeatureWithParameters(
+      kOnDeviceModelQuarantine,
+      {{"solution_recipe_ids", "cpu_healthy_feature_solution"}});
+  auto finch_manifest = create_manifest();
+  ASSERT_TRUE(finch_manifest.has_value());
+  {
+    AssetPriorities priorities(*finch_manifest, usage_tracker);
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kRetain, "asset_ok"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kBestEffort, "asset_ok"));
+  }
+
+  // Expired usage on a quarantined feature stays kEvictable rather than being
+  // promoted to kRetain.
+  task_environment.FastForwardBy(kRetentionPeriod.Get() + base::Days(1));
+  {
+    AssetPriorities priorities(*finch_manifest, usage_tracker);
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kEvictable, "asset_q"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kRetain, "asset_q"));
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kEvictable, "asset_ok"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kRetain, "asset_ok"));
+  }
+
+  // Explicit uninstall still lowers priority to kUninstall.
+  usage_tracker.RequestUninstall("manifest_quarantined");
+  {
+    AssetPriorities priorities(*finch_manifest, usage_tracker);
+    EXPECT_TRUE(priorities.IsAtLeast(AssetPriority::kUninstall, "asset_q"));
+    EXPECT_FALSE(priorities.IsAtLeast(AssetPriority::kEvictable, "asset_q"));
   }
 }
 

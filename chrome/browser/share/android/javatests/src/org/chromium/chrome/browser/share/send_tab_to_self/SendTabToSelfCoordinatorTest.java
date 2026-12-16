@@ -60,6 +60,8 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.transit.ViewElement;
+import org.chromium.base.test.transit.ViewPresence;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
@@ -74,12 +76,13 @@ import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.signin.SigninAndHistorySyncActivityLauncherImpl;
 import org.chromium.chrome.browser.sync.SyncTestRule;
 import org.chromium.chrome.browser.ui.messages.snackbar.Snackbar;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.SheetState;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetControllerProvider;
@@ -104,7 +107,13 @@ import java.util.stream.IntStream;
 @CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 public class SendTabToSelfCoordinatorTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
-    @Rule public SyncTestRule mSyncTestRule = new SyncTestRule();
+
+    @Rule(order = 0)
+    public final SyncTestRule mSyncTestRule = new SyncTestRule();
+
+    @Rule(order = 1)
+    public final FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
     @Mock private DeviceLockActivityLauncher mDeviceLockActivityLauncher;
     @Mock private Tracker mTracker;
@@ -113,6 +122,7 @@ public class SendTabToSelfCoordinatorTest {
 
     @Before
     public void setUp() {
+        mCtaTestRule.startOnBlankPage();
         TrackerFactory.setTrackerForTests(mTracker);
 
         // Skip device lock UI on automotive.
@@ -142,10 +152,10 @@ public class SendTabToSelfCoordinatorTest {
         // Dismiss any active IPH text bubbles shown during the test.
         ThreadUtils.runOnUiThreadBlocking(TextBubble::dismissBubbles);
         // Reset screen orientation to avoid leaking state across tests.
-        if (mSyncTestRule.getActivity() != null) {
+        if (mCtaTestRule.getActivity() != null) {
             ThreadUtils.runOnUiThreadBlocking(
                     () -> {
-                        mSyncTestRule
+                        mCtaTestRule
                                 .getActivity()
                                 .setRequestedOrientation(
                                         ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -158,8 +168,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
         buildAndShowCoordinator();
     }
@@ -169,7 +178,7 @@ public class SendTabToSelfCoordinatorTest {
                 ThreadUtils.runOnUiThreadBlocking(
                         () ->
                                 BottomSheetControllerProvider.from(
-                                        mSyncTestRule.getActivity().getWindowAndroid()));
+                                        mCtaTestRule.getActivity().getWindowAndroid()));
         ThreadUtils.runOnUiThreadBlocking(
                 () -> new BottomSheetTestSupport(controller).setSheetState(SheetState.FULL, false));
         BottomSheetTestSupport.waitForState(controller, SheetState.FULL);
@@ -203,8 +212,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         buildAndShowCoordinator();
@@ -221,8 +229,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         var histogramWatcher =
@@ -266,7 +273,6 @@ public class SendTabToSelfCoordinatorTest {
     @Test
     @LargeTest
     @EnableFeatures({SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT})
-    @DisabledTest(message = "crbug.com/555079457")
     public void testShowSigninPromoIfSignedOut_activitylessSignin() {
         // An account must be added to the device so the promo is offered.
         mSyncTestRule.addAccount(TestAccounts.ACCOUNT1);
@@ -285,13 +291,13 @@ public class SendTabToSelfCoordinatorTest {
         buildAndShowCoordinator();
 
         // Check the promo is displayed, in particular the sign-in button.
-        onView(
+        waitForDisplayedView(
                         allOf(
                                 withId(R.id.account_picker_continue_as_button),
                                 withParent(withId(R.id.account_picker_state_collapsed))))
-                .perform(click());
+                .click();
 
-        onView(withId(R.id.sheet_item_list)).check(matches(isDisplayed()));
+        waitForDisplayedView(withId(R.id.sheet_item_list));
         histogramWatcher.assertExpected();
     }
 
@@ -305,8 +311,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         buildAndShowCoordinator();
@@ -342,8 +347,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         var histogramWatcher =
@@ -480,8 +484,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         buildAndShowCoordinator();
@@ -540,8 +543,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         buildAndShowCoordinator();
@@ -550,7 +552,7 @@ public class SendTabToSelfCoordinatorTest {
                 ThreadUtils.runOnUiThreadBlocking(
                         () -> {
                             return BottomSheetControllerProvider.from(
-                                    mSyncTestRule.getActivity().getWindowAndroid());
+                                    mCtaTestRule.getActivity().getWindowAndroid());
                         });
         ThreadUtils.runOnUiThreadBlocking(
                 () -> new BottomSheetTestSupport(controller).setSheetState(SheetState.FULL, false));
@@ -576,7 +578,7 @@ public class SendTabToSelfCoordinatorTest {
     }
 
     private void buildAndShowCoordinator() {
-        ChromeTabbedActivity activity = mSyncTestRule.getActivity();
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
         WindowAndroid windowAndroid = activity.getWindowAndroid();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -587,7 +589,7 @@ public class SendTabToSelfCoordinatorTest {
                                     HTTP_URL.getSpec(),
                                     "Page",
                                     BottomSheetControllerProvider.from(windowAndroid),
-                                    ProfileManager.getLastUsedRegularProfile(),
+                                    mCtaTestRule.getProfile(false),
                                     mDeviceLockActivityLauncher,
                                     activity::getActivityTab,
                                     activity,
@@ -603,7 +605,7 @@ public class SendTabToSelfCoordinatorTest {
     // TODO(crbug.com/448227402): Remove this method once the migration to the activity-less sign-in
     // flow is complete.
     private @Nullable View getBottomSheetView() {
-        WindowAndroid windowAndroid = mSyncTestRule.getActivity().getWindowAndroid();
+        WindowAndroid windowAndroid = mCtaTestRule.getActivity().getWindowAndroid();
         return ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     var content =
@@ -635,6 +637,10 @@ public class SendTabToSelfCoordinatorTest {
                 });
     }
 
+    private ViewPresence<View> waitForDisplayedView(Matcher<View> viewMatcher) {
+        return waitForView(viewMatcher, ViewElement.displayingAtLeastOption(90));
+    }
+
     private static Matcher<View> deviceRowMatcher(String deviceName) {
         return allOf(
                 withParent(withId(R.id.sheet_item_list)),
@@ -653,8 +659,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         buildAndShowCoordinator();
@@ -673,7 +678,7 @@ public class SendTabToSelfCoordinatorTest {
         waitForViewHidden(R.id.sheet_item_list);
 
         // Verify that the snackbar is shown.
-        ChromeTabbedActivity activity = mSyncTestRule.getActivity();
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
         CriteriaHelper.pollUiThread(
                 () -> {
                     SnackbarManager snackbarManager = activity.getSnackbarManager();
@@ -704,8 +709,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         // Trigger sendTabToDevice directly with null WebContents. This simulates the case where the
@@ -713,7 +717,7 @@ public class SendTabToSelfCoordinatorTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     SendTabToSelfAndroidBridge.sendTabToDevice(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mCtaTestRule.getProfile(false),
                             null,
                             "CacheGuid",
                             "Device",
@@ -723,7 +727,7 @@ public class SendTabToSelfCoordinatorTest {
                 });
 
         // Verify that the snackbar is shown on the activity.
-        ChromeTabbedActivity activity = mSyncTestRule.getActivity();
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
         CriteriaHelper.pollUiThread(
                 () -> {
                     SnackbarManager snackbarManager = activity.getSnackbarManager();
@@ -753,8 +757,7 @@ public class SendTabToSelfCoordinatorTest {
         CriteriaHelper.pollUiThread(
                 () ->
                         SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                        ProfileManager.getLastUsedRegularProfile(),
-                                        HTTP_URL.getSpec())
+                                        mCtaTestRule.getProfile(false), HTTP_URL.getSpec())
                                 .equals(EntryPointDisplayReason.OFFER_FEATURE));
 
         // Start BlankUiTestActivity to take focus. It does not implement SnackbarManageable. This
@@ -793,7 +796,7 @@ public class SendTabToSelfCoordinatorTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     SendTabToSelfAndroidBridge.sendTabToDevice(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mCtaTestRule.getProfile(false),
                             null,
                             "CacheGuid",
                             "Device",
@@ -820,13 +823,13 @@ public class SendTabToSelfCoordinatorTest {
     @Test
     @LargeTest
     public void testShow_nullDisplayReasonDoesNotCrash() {
-        ChromeTabbedActivity activity = mSyncTestRule.getActivity();
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
         WindowAndroid windowAndroid = activity.getWindowAndroid();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     assertNull(
                             SendTabToSelfAndroidBridge.getEntryPointDisplayReason(
-                                    ProfileManager.getLastUsedRegularProfile(), "chrome://flags"));
+                                    mCtaTestRule.getProfile(false), "chrome://flags"));
                     SendTabToSelfCoordinator coordinator =
                             new SendTabToSelfCoordinator(
                                     activity,
@@ -834,7 +837,7 @@ public class SendTabToSelfCoordinatorTest {
                                     "chrome://flags",
                                     "Flags",
                                     BottomSheetControllerProvider.from(windowAndroid),
-                                    ProfileManager.getLastUsedRegularProfile(),
+                                    mCtaTestRule.getProfile(false),
                                     mDeviceLockActivityLauncher,
                                     activity::getActivityTab,
                                     activity,
@@ -853,7 +856,6 @@ public class SendTabToSelfCoordinatorTest {
      */
     @Test
     @LargeTest
-    @DisableIf.Device(DeviceFormFactor.DESKTOP) // https://crbug.com/543459081
     @EnableFeatures({SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT})
     public void testEnhancedDevicePicker_fullStateOverflowWithManyDevices() {
         for (int i = 1; i <= 20; i++) {
@@ -874,6 +876,7 @@ public class SendTabToSelfCoordinatorTest {
         onView(withId(R.id.sheet_item_list)).perform(RecyclerViewActions.scrollToPosition(20));
         onView(withText("Device 20")).check(matches(isDisplayed()));
         onView(withId(R.id.sheet_item_list)).check(matches(isDisplayed()));
+        onView(withId(R.id.manage_devices_link)).check(matches(isDisplayed()));
         onView(withId(R.id.send_button)).check(matches(isDisplayed()));
         onView(withId(R.id.send_button)).check(matches(isEnabled()));
     }
@@ -900,7 +903,7 @@ public class SendTabToSelfCoordinatorTest {
                 .getFakeServerHelper()
                 .injectDeviceInfoEntity("Guid2", "My Laptop", mSetUpTimeMs, mSetUpTimeMs);
 
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -930,7 +933,7 @@ public class SendTabToSelfCoordinatorTest {
     public void testEnhancedDevicePicker_landscapeModeOverflowWithManyDevices() {
         injectFakeDevices(20);
 
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -970,7 +973,7 @@ public class SendTabToSelfCoordinatorTest {
         signInAndShowDevicePicker();
 
         // Rotate to landscape while the sheet is currently displayed in portrait.
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -1004,7 +1007,7 @@ public class SendTabToSelfCoordinatorTest {
                 .getFakeServerHelper()
                 .injectDeviceInfoEntity("Guid2", "My Laptop", mSetUpTimeMs, mSetUpTimeMs);
 
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -1035,7 +1038,7 @@ public class SendTabToSelfCoordinatorTest {
     public void testEnhancedDevicePicker_tabletLandscapeModeOverflowWithManyDevices() {
         injectFakeDevices(20);
 
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -1077,7 +1080,7 @@ public class SendTabToSelfCoordinatorTest {
         signInAndShowDevicePicker();
 
         // Rotate to landscape while the sheet is currently displayed in portrait.
-        Activity activity = mSyncTestRule.getActivity();
+        Activity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -1106,7 +1109,7 @@ public class SendTabToSelfCoordinatorTest {
                 .when(bridgeMock)
                 .getEntryPointDisplayReason(any(), any());
 
-        ChromeTabbedActivity activity = mSyncTestRule.getActivity();
+        ChromeTabbedActivity activity = mCtaTestRule.getActivity();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> activity.findViewById(R.id.url_bar).performLongClick());
         waitForView(withText(R.string.menu_send_to_devices)).click();

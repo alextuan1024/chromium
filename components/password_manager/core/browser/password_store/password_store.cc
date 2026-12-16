@@ -10,13 +10,18 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/barrier_callback.h"
+#include "base/debug/dump_without_crashing.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/observer_list.h"
 #include "base/task/bind_post_task.h"
@@ -27,6 +32,7 @@
 #include "build/build_config.h"
 #include "components/affiliations/core/browser/affiliation_service.h"
 #include "components/autofill/core/common/form_data.h"
+#include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
@@ -68,6 +74,31 @@ void ConsumerReplyConverter(base::WeakPtr<PasswordStoreConsumer> consumer,
   consumer->OnGetPasswordStoreResultsOrErrorFrom(store, std::move(result));
 }
 
+// Reports a call made to the store after `OnContextDestroyed()`. Such calls
+// come from components that outlive the profile and would become use-after-free
+// once the store is destroyed together with the profile.
+// TODO(crbug.com/595110688): Remove once PasswordStore is a KeyedService.
+// Callers check `PasswordStore::is_context_destroyed_` first, so that the
+// common path doesn't evaluate `base::Location::Current()`.
+void ReportUsedAfterContextDestroyed(
+    const base::Location& location = base::Location::Current()) {
+  base::UmaHistogramBoolean(
+      "PasswordManager.PasswordStore.UsedAfterContextDestroyed", true);
+  base::debug::DumpWithoutCrashing(location);
+}
+
+// Holds shut-down `PasswordStore` shells when
+// `kDestroyPasswordStoreOnProfileShutdown` is disabled so outliving `raw_ptr`
+// holders hit `ReportUsedAfterContextDestroyed()` instead of UAFing, and
+// remaining observers don't trigger `~ObserverList()` CHECK crashes.
+// Must only be called on the UI thread (all `OnContextDestroyed()` callers run
+// on the UI thread).
+// TODO(crbug.com/595110688): Remove once PasswordStore is a KeyedService.
+void RetainStoreAfterContextDestroyed(scoped_refptr<PasswordStore> store) {
+  static base::NoDestructor<std::vector<scoped_refptr<PasswordStore>>> stores;
+  stores->push_back(std::move(store));
+}
+
 }  // namespace
 
 PasswordStore::PasswordStore(std::unique_ptr<PasswordStoreBackend> backend)
@@ -81,14 +112,14 @@ void PasswordStore::Init() {
   TRACE_EVENT_INSTANT("passwords", "PasswordStore::InitOnBackgroundSequence",
                       perfetto::Flow::FromPointer(this));
   backend_->InitBackend(
-      base::BindRepeating(&PasswordStore::NotifyLoginsChangedOnMainSequence,
-                          this, LoginsChangedTrigger::ExternalUpdate),
+      BindRepeatingToThis(&PasswordStore::NotifyLoginsChangedOnMainSequence,
+                          LoginsChangedTrigger::ExternalUpdate),
       base::BindPostTask(
           main_task_runner_,
-          base::BindRepeating(
-              &PasswordStore::NotifySyncEnabledOrDisabledOnMainSequence, this)),
+          BindRepeatingToThis(
+              &PasswordStore::NotifySyncEnabledOrDisabledOnMainSequence)),
       metrics_util::TimeCallback(
-          base::BindOnce(&PasswordStore::OnInitCompleted, this),
+          BindOnceToThis(&PasswordStore::OnInitCompleted),
           "PasswordManager.PasswordStore.InitTime"));
 }
 
@@ -102,6 +133,9 @@ void PasswordStore::AddLogin(StoredCredential form,
 void PasswordStore::AddLogins(std::vector<StoredCredential> forms,
                               base::OnceClosure completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
 
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
@@ -110,17 +144,17 @@ void PasswordStore::AddLogins(std::vector<StoredCredential> forms,
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::AddLogins, this,
-                                 std::move(forms), std::move(completion)));
+            .Then(BindOnceToThis(&PasswordStore::AddLogins, std::move(forms),
+                                 std::move(completion)));
     return;
   }
 
   auto barrier_callback = base::BarrierCallback<base::expected<
       std::optional<PasswordStoreChangeList>, PasswordStoreBackendError>>(
       forms.size(), base::BindOnce(&JoinPasswordStoreChanges)
-                        .Then(base::BindOnce(
+                        .Then(BindOnceToThis(
                             &PasswordStore::NotifyLoginsChangedOnMainSequence,
-                            this, LoginsChangedTrigger::Addition))
+                            LoginsChangedTrigger::Addition))
                         .Then(std::move(completion)));
 
   for (auto& form : forms) {
@@ -140,6 +174,9 @@ void PasswordStore::UpdateLogin(StoredCredential form,
 void PasswordStore::UpdateLogins(std::vector<StoredCredential> forms,
                                  base::OnceClosure completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
 
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
@@ -148,17 +185,17 @@ void PasswordStore::UpdateLogins(std::vector<StoredCredential> forms,
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::UpdateLogins, this,
-                                 std::move(forms), std::move(completion)));
+            .Then(BindOnceToThis(&PasswordStore::UpdateLogins, std::move(forms),
+                                 std::move(completion)));
     return;
   }
 
   auto barrier_callback = base::BarrierCallback<base::expected<
       std::optional<PasswordStoreChangeList>, PasswordStoreBackendError>>(
       forms.size(), base::BindOnce(&JoinPasswordStoreChanges)
-                        .Then(base::BindOnce(
+                        .Then(BindOnceToThis(
                             &PasswordStore::NotifyLoginsChangedOnMainSequence,
-                            this, LoginsChangedTrigger::Update))
+                            LoginsChangedTrigger::Update))
                         .Then(std::move(completion)));
 
   for (auto& form : forms) {
@@ -173,6 +210,9 @@ void PasswordStore::UpdateLoginWithPrimaryKey(
     const StoredCredential& old_primary_key,
     base::OnceClosure completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -180,10 +220,9 @@ void PasswordStore::UpdateLoginWithPrimaryKey(
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::UpdateLoginWithPrimaryKey,
-                                 this, std::move(new_form),
-                                 CloneStoredCredential(old_primary_key),
-                                 std::move(completion)));
+            .Then(BindOnceToThis(
+                &PasswordStore::UpdateLoginWithPrimaryKey, std::move(new_form),
+                CloneStoredCredential(old_primary_key), std::move(completion)));
     return;
   }
   StoredCredential new_form_with_correct_password_issues = std::move(new_form);
@@ -208,8 +247,8 @@ void PasswordStore::UpdateLoginWithPrimaryKey(
   auto barrier_callback = base::BarrierCallback<base::expected<
       std::optional<PasswordStoreChangeList>, PasswordStoreBackendError>>(
       2, base::BindOnce(&JoinPasswordStoreChanges)
-             .Then(base::BindOnce(
-                 &PasswordStore::NotifyLoginsChangedOnMainSequence, this,
+             .Then(BindOnceToThis(
+                 &PasswordStore::NotifyLoginsChangedOnMainSequence,
                  LoginsChangedTrigger::Update))
              .Then(std::move(completion)));
 
@@ -222,6 +261,9 @@ void PasswordStore::UpdateLoginWithPrimaryKey(
 void PasswordStore::RemoveLogin(const base::Location& location,
                                 const StoredCredential& form) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -229,14 +271,14 @@ void PasswordStore::RemoveLogin(const base::Location& location,
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::RemoveLogin, this, location,
+            .Then(BindOnceToThis(&PasswordStore::RemoveLogin, location,
                                  CloneStoredCredential(form)));
     return;
   }
 
   backend_->RemoveLoginAsync(
       location, CloneStoredCredential(form),
-      base::BindOnce(&PasswordStore::NotifyLoginsChangedOnMainSequence, this,
+      BindOnceToThis(&PasswordStore::NotifyLoginsChangedOnMainSequence,
                      LoginsChangedTrigger::Deletion));
 }
 
@@ -246,22 +288,27 @@ void PasswordStore::RemoveLoginsCreatedBetween(
     base::Time delete_end,
     base::OnceCallback<void(bool)> completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
-    std::move(completion).Run(false);
+    if (completion) {
+      std::move(completion).Run(false);
+    }
     return;  // Once the shutdown started, ignore new requests.
   }
 
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::RemoveLoginsCreatedBetween,
-                                 this, location, delete_begin, delete_end,
+            .Then(BindOnceToThis(&PasswordStore::RemoveLoginsCreatedBetween,
+                                 location, delete_begin, delete_end,
                                  std::move(completion)));
     return;
   }
 
   auto callback =
-      base::BindOnce(&PasswordStore::NotifyLoginsChangedOnMainSequence, this,
+      BindOnceToThis(&PasswordStore::NotifyLoginsChangedOnMainSequence,
                      LoginsChangedTrigger::BatchDeletion);
   backend_->RemoveLoginsCreatedBetweenAsync(
       location, delete_begin, delete_end,
@@ -273,6 +320,9 @@ void PasswordStore::DisableAutoSignInForOrigins(
     const base::RepeatingCallback<bool(const GURL&)>& origin_filter,
     base::OnceClosure completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -280,8 +330,8 @@ void PasswordStore::DisableAutoSignInForOrigins(
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::DisableAutoSignInForOrigins,
-                                 this, origin_filter, std::move(completion)));
+            .Then(BindOnceToThis(&PasswordStore::DisableAutoSignInForOrigins,
+                                 origin_filter, std::move(completion)));
     return;
   }
 
@@ -292,6 +342,9 @@ void PasswordStore::DisableAutoSignInForOrigins(
 void PasswordStore::Unblocklist(const PasswordFormDigest& form_digest,
                                 base::OnceClosure completion) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -299,14 +352,14 @@ void PasswordStore::Unblocklist(const PasswordFormDigest& form_digest,
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::Unblocklist, this, form_digest,
+            .Then(BindOnceToThis(&PasswordStore::Unblocklist, form_digest,
                                  std::move(completion)));
     return;
   }
 
   auto adapter = base::BindOnce(&GetLoginsOrEmptyListOnFailure)
-                     .Then(base::BindOnce(&PasswordStore::UnblocklistInternal,
-                                          this, std::move(completion)));
+                     .Then(BindOnceToThis(&PasswordStore::UnblocklistInternal,
+                                          std::move(completion)));
 
   backend_->FillMatchingLoginsAsync(std::move(adapter), /*include_psl=*/false,
                                     {form_digest});
@@ -315,25 +368,9 @@ void PasswordStore::Unblocklist(const PasswordFormDigest& form_digest,
 void PasswordStore::GetLogins(const PasswordFormDigest& form,
                               base::WeakPtr<PasswordStoreConsumer> consumer) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
-  if (!backend_) {
-    return;  // Once the shutdown started, ignore new requests.
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
   }
-
-  if (post_init_callback_) {
-    post_init_callback_ = std::move(post_init_callback_)
-                              .Then(base::BindOnce(&PasswordStore::GetLogins,
-                                                   this, form, consumer));
-    return;
-  }
-
-  backend_->GetGroupedMatchingLoginsAsync(
-      form, base::BindOnce(&PasswordStore::ForwardLoginsResultOrError, this,
-                           consumer));
-}
-
-void PasswordStore::GetAutofillableLogins(
-    base::WeakPtr<PasswordStoreConsumer> consumer) {
-  DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -341,13 +378,35 @@ void PasswordStore::GetAutofillableLogins(
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::GetAutofillableLogins, this,
+            .Then(BindOnceToThis(&PasswordStore::GetLogins, form, consumer));
+    return;
+  }
+
+  backend_->GetGroupedMatchingLoginsAsync(
+      form,
+      BindOnceToThis(&PasswordStore::ForwardLoginsResultOrError, consumer));
+}
+
+void PasswordStore::GetAutofillableLogins(
+    base::WeakPtr<PasswordStoreConsumer> consumer) {
+  DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
+  if (!backend_) {
+    return;  // Once the shutdown started, ignore new requests.
+  }
+
+  if (post_init_callback_) {
+    post_init_callback_ =
+        std::move(post_init_callback_)
+            .Then(BindOnceToThis(&PasswordStore::GetAutofillableLogins,
                                  consumer));
     return;
   }
 
-  backend_->GetAutofillableLoginsAsync(base::BindOnce(
-      &PasswordStore::ForwardLoginsResultOrError, this, consumer));
+  backend_->GetAutofillableLoginsAsync(
+      BindOnceToThis(&PasswordStore::ForwardLoginsResultOrError, consumer));
   UmaHistogramMediumTimes("PasswordManager.GetAutofillableLogins.TimeSinceInit",
                           base::Time::Now() - construction_time_);
 }
@@ -355,6 +414,9 @@ void PasswordStore::GetAutofillableLogins(
 void PasswordStore::GetAllLogins(
     base::WeakPtr<PasswordStoreConsumer> consumer) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -362,12 +424,12 @@ void PasswordStore::GetAllLogins(
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(&PasswordStore::GetAllLogins, this, consumer));
+            .Then(BindOnceToThis(&PasswordStore::GetAllLogins, consumer));
     return;
   }
 
-  backend_->GetAllLoginsAsync(base::BindOnce(
-      &PasswordStore::ForwardLoginsResultOrError, this, consumer));
+  backend_->GetAllLoginsAsync(
+      BindOnceToThis(&PasswordStore::ForwardLoginsResultOrError, consumer));
   UmaHistogramMediumTimes("PasswordManager.GetAllLogins.TimeSinceInit",
                           base::Time::Now() - construction_time_);
 }
@@ -375,6 +437,9 @@ void PasswordStore::GetAllLogins(
 void PasswordStore::GetAllLoginsWithAffiliationAndBrandingInformation(
     base::WeakPtr<PasswordStoreConsumer> consumer) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (!backend_) {
     return;  // Once the shutdown started, ignore new requests.
   }
@@ -382,15 +447,15 @@ void PasswordStore::GetAllLoginsWithAffiliationAndBrandingInformation(
   if (post_init_callback_) {
     post_init_callback_ =
         std::move(post_init_callback_)
-            .Then(base::BindOnce(
+            .Then(BindOnceToThis(
                 &PasswordStore::
                     GetAllLoginsWithAffiliationAndBrandingInformation,
-                this, consumer));
+                consumer));
     return;
   }
 
-  backend_->GetAllLoginsWithAffiliationAndBrandingAsync(base::BindOnce(
-      &PasswordStore::ForwardLoginsResultOrError, this, consumer));
+  backend_->GetAllLoginsWithAffiliationAndBrandingAsync(
+      BindOnceToThis(&PasswordStore::ForwardLoginsResultOrError, consumer));
   UmaHistogramMediumTimes(
       "PasswordManager.GetAllLoginsWithAffiliationAndBrandingInformation."
       "TimeSinceInit",
@@ -398,25 +463,38 @@ void PasswordStore::GetAllLoginsWithAffiliationAndBrandingInformation(
 }
 
 SmartBubbleStatsStore* PasswordStore::GetSmartBubbleStatsStore() {
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   return backend_ ? backend_->GetSmartBubbleStatsStore() : nullptr;
 }
 
 void PasswordStore::AddObserver(Observer* observer) {
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   observers_.AddObserver(observer);
 }
 
 void PasswordStore::RemoveObserver(Observer* observer) {
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   observers_.RemoveObserver(observer);
 }
 
 ActionableError PasswordStore::GetError() const {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   return backend_ ? backend_->GetError() : ActionableError::kInactionable;
 }
 
 void PasswordStore::ShutdownOnUIThread() {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
 
+  weak_ptr_factory_.InvalidateWeakPtrs();
   post_init_callback_.Reset();
 
   // Prevent in-flight tasks posted from the backend to invoke the callback
@@ -427,17 +505,26 @@ void PasswordStore::ShutdownOnUIThread() {
     backend_->Shutdown(base::BindOnce(
         [](std::unique_ptr<PasswordStoreBackend> backend) { backend.reset(); },
         std::move(backend_)));
-    // Now, backend_ == nullptr (guaranteed by move).
+    // Now `backend_` is null, so this runs once. Keep the store alive while
+    // observers drop their references to it.
+    scoped_refptr<PasswordStore> self(this);
+    observers_.Notify(&Observer::OnPasswordStoreShutdown, this);
   }
 }
 
 std::unique_ptr<syncer::DataTypeControllerDelegate>
 PasswordStore::CreateSyncControllerDelegate() {
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   return backend_ ? backend_->CreateSyncControllerDelegate() : nullptr;
 }
 
 void PasswordStore::OnSyncServiceInitialized(
     syncer::SyncService* sync_service) {
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
   if (backend_) {
     backend_->OnSyncServiceInitialized(sync_service);
   }
@@ -445,7 +532,12 @@ void PasswordStore::OnSyncServiceInitialized(
 
 base::CallbackListSubscription PasswordStore::AddSyncEnabledOrDisabledCallback(
     base::RepeatingClosure sync_enabled_or_disabled_cb) {
-  DCHECK(sync_enabled_or_disabled_cbs_);
+  if (is_context_destroyed_) {
+    ReportUsedAfterContextDestroyed();
+  }
+  if (!sync_enabled_or_disabled_cbs_) {
+    return {};
+  }
   return sync_enabled_or_disabled_cbs_->Add(
       std::move(sync_enabled_or_disabled_cb));
 }
@@ -454,8 +546,27 @@ PasswordStoreBackend* PasswordStore::GetBackendForTesting() {
   return backend_.get();
 }
 
+void PasswordStore::OnContextDestroyed() {
+  DCHECK(!main_task_runner_ || main_task_runner_->RunsTasksInCurrentSequence());
+  if (std::exchange(is_context_destroyed_, true)) {
+    return;
+  }
+  base::UmaHistogramBoolean(
+      "PasswordManager.PasswordStore.HasObserversOnContextDestroyed",
+      !observers_.empty());
+  if (!backend_ && ShouldRetainAfterContextDestroyed() &&
+      !base::FeatureList::IsEnabled(
+          features::kDestroyPasswordStoreOnProfileShutdown)) {
+    RetainStoreAfterContextDestroyed(base::WrapRefCounted(this));
+  }
+}
+
 PasswordStore::~PasswordStore() {
   DCHECK(!backend_) << "Shutdown() needs to be called before destruction!";
+}
+
+bool PasswordStore::ShouldRetainAfterContextDestroyed() const {
+  return true;
 }
 
 void PasswordStore::OnInitCompleted(bool success) {
@@ -521,8 +632,8 @@ void PasswordStore::NotifyLoginsChangedOnMainSequence(
     TRACE_EVENT_INSTANT("passwords", "LoginsRetrievedForOnLoginsRetained",
                         perfetto::Flow::FromPointer(this));
     // If the changes aren't provided, the store propagates the latest logins.
-    backend_->GetAllLoginsAsync(base::BindOnce(
-        &PasswordStore::NotifyLoginsRetainedOnMainSequence, this));
+    backend_->GetAllLoginsAsync(
+        BindOnceToThis(&PasswordStore::NotifyLoginsRetainedOnMainSequence));
     return;
   }
 #else
@@ -604,7 +715,11 @@ void PasswordStore::ForwardLoginsResultOrError(
     base::expected<std::vector<StoredCredential>, PasswordStoreBackendError>
         result) {
   DCHECK(main_task_runner_->RunsTasksInCurrentSequence());
-  if (!result) {
+  // Don't notify observers after shutdown, since they already received
+  // `OnPasswordStoreShutdown()`. Still deliver in-flight read replies to the
+  // consumer while `kDestroyPasswordStoreOnProfileShutdown` is disabled (when
+  // enabled, `BindOnceToThis()` cancels this callback via WeakPtr).
+  if (!result && backend_) {
     const PasswordStoreBackendError& backend_error = result.error();
     NotifyObserversIfErrorStateChanged(
         BackendErrorToActionableError(backend_error.type));
@@ -635,7 +750,7 @@ void PasswordStore::UnblocklistInternal(base::OnceClosure completion,
   }
 
   auto notify_callback =
-      base::BindOnce(&PasswordStore::NotifyLoginsChangedOnMainSequence, this,
+      BindOnceToThis(&PasswordStore::NotifyLoginsChangedOnMainSequence,
                      LoginsChangedTrigger::Unblocklisting);
   if (completion) {
     notify_callback = std::move(notify_callback).Then(std::move(completion));

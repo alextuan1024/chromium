@@ -17,6 +17,10 @@
 #import "ios/web/public/web_state_observer.h"
 #import "ios/web/public/web_state_user_data.h"
 
+namespace web {
+class ScriptMessageValue;
+}  // namespace web
+
 namespace autofill {
 
 // Observer of ChildFrameRegistrar events.
@@ -59,7 +63,7 @@ class ChildFrameRegistrar : public web::WebStateUserData<ChildFrameRegistrar>,
   // appropriate tokens, and calls `RegisterMapping` using them. No-op if
   // `message` is not a dict, if the needed keys are not present, or if the
   // values are malformed.
-  void ProcessRegistrationMessage(base::Value* message);
+  void ProcessRegistrationMessage(const web::ScriptMessageValue& message);
 
   // Notifies the registrar that a remote token `remote` has been dispatched to
   // a child frame. If the registrar already knows about this token, `callback`
@@ -85,7 +89,8 @@ class ChildFrameRegistrar : public web::WebStateUserData<ChildFrameRegistrar>,
 
   // web::WebFramesManager::Observer:
   void WebFrameBecameUnavailable(web::WebFramesManager* web_frames_manager,
-                                 const std::string& frame_id) override;
+                                 const std::string& frame_id,
+                                 bool removing_all_frames) override;
 
   // web::WebStateObserver
   void WebStateDestroyed(web::WebState* web_state) override;

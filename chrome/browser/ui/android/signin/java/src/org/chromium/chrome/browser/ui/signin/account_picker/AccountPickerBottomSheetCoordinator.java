@@ -16,12 +16,12 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.signin.services.AccountPreviewDataService;
 import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.signin.services.SigninMetricsUtils;
+import org.chromium.chrome.browser.signin.services.SigninPreferencesManager;
 import org.chromium.chrome.browser.ui.enterprise_signals_disclaimer.EnterpriseSignalsDisclaimerCoordinator;
 import org.chromium.chrome.browser.ui.signin.R;
 import org.chromium.chrome.browser.ui.signin.SigninUtils;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.device_lock.DeviceLockActivityLauncher;
-import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.signin.metrics.AccountConsistencyPromoAction;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
@@ -53,6 +53,7 @@ public class AccountPickerBottomSheetCoordinator
             WindowAndroid windowAndroid,
             IdentityManager identityManager,
             SigninManager signinManager,
+            SigninPreferencesManager signinPreferencesManager,
             @Nullable AccountPreviewDataService accountPreviewDataService,
             ModalDialogManager modalDialogManager,
             BottomSheetController bottomSheetController,
@@ -66,7 +67,6 @@ public class AccountPickerBottomSheetCoordinator
         Activity activity = assumeNonNull(windowAndroid.getActivity().get());
         mActivity = activity;
         mIdentityManager = identityManager;
-        var dismissalLogger = new AccountPickerDismissalLogger(signinAccessPoint, isWebSignin);
         SigninMetricsUtils.logAccountConsistencyPromoAction(
                 AccountConsistencyPromoAction.SHOWN, signinAccessPoint);
 
@@ -75,6 +75,7 @@ public class AccountPickerBottomSheetCoordinator
                         windowAndroid,
                         identityManager,
                         signinManager,
+                        signinPreferencesManager,
                         accountPreviewDataService,
                         accountPickerDelegate,
                         this::dismiss,
@@ -85,6 +86,13 @@ public class AccountPickerBottomSheetCoordinator
                         signinAccessPoint,
                         selectedAccountId,
                         /* delegate= */ this);
+
+        var dismissalLogger =
+                new AccountPickerDismissalLogger(
+                        signinAccessPoint,
+                        isWebSignin,
+                        signinPreferencesManager,
+                        mAccountPickerBottomSheetMediator::isAccountPickerShown);
 
         boolean showAsDialog = SigninUtils.shouldShowAccountPickerDialog(activity);
         mManagementNoticePresentationMode =
@@ -118,6 +126,7 @@ public class AccountPickerBottomSheetCoordinator
                         mView.getAccountListView(),
                         mAccountPickerBottomSheetMediator,
                         identityManager,
+                        signinManager,
                         R.layout.account_picker_bottom_sheet_row,
                         R.layout.account_picker_bottom_sheet_new_account_row);
 
@@ -140,13 +149,13 @@ public class AccountPickerBottomSheetCoordinator
 
     /** Implements {@link AccountPickerBottomSheetMediator.Delegate}. */
     @Override
-    public void setUpManagementNoticeForAccount(CoreAccountInfo account) {
+    public void setUpManagementNoticeForAccount(CoreAccountId accountId) {
         destroyManagementNoticeCoordinator();
         mManagementNoticeCoordinator =
                 new EnterpriseSignalsDisclaimerCoordinator(
                         mActivity,
                         mIdentityManager,
-                        account,
+                        accountId,
                         mManagementNoticePresentationMode,
                         mAccountPickerBottomSheetMediator);
         mView.setManagementNoticeView(

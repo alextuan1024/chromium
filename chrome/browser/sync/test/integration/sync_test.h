@@ -27,7 +27,7 @@
 #include "components/sync/base/user_selectable_type.h"
 #include "components/sync/test/embedded_fake_server_adapter.h"
 #include "components/sync/test/fake_server.h"
-#include "components/sync/test/fake_server_sync_invalidation_sender.h"
+#include "components/sync/test/fake_sync_invalidation_sender.h"
 #include "content/public/test/network_connection_change_simulator.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_status_code.h"
@@ -39,9 +39,7 @@
 #include "chrome/browser/ash/app_list/app_list_syncable_service.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
-#if BUILDFLAG(IS_ANDROID)
-#include "components/gcm_driver/instance_id/scoped_use_fake_instance_id_android.h"
-#else
+#if !BUILDFLAG(IS_ANDROID)
 #include "extensions/browser/install_verifier.h"
 #endif
 
@@ -312,6 +310,8 @@ class SyncTest : public PlatformBrowserTest,
   // Note that this replaces the list of excluded types (if set earlier).
   void ExcludeDataTypesFromCheckForDataTypeFailures(syncer::DataTypeSet types);
 
+  ServerType server_type() const { return server_type_; }
+
   // The FakeServer used in tests with server type IN_PROCESS_FAKE_SERVER, along
   // with the adapter to integrate it with EmbeddedTestServer.
   std::unique_ptr<fake_server::FakeServer> fake_server_;
@@ -446,13 +446,8 @@ class SyncTest : public PlatformBrowserTest,
   bool use_primary_user_profile_ = false;
 #endif
 
-#if BUILDFLAG(IS_ANDROID)
-  instance_id::ScopedUseFakeInstanceIDAndroid
-      scoped_use_fake_instance_id_android_;
-#endif
-
-  std::unique_ptr<fake_server::FakeServerSyncInvalidationSender>
-      fake_server_sync_invalidation_sender_;
+  std::unique_ptr<fake_server::FakeSyncInvalidationSender>
+      fake_sync_invalidation_sender_;
 
   std::unique_ptr<content::URLLoaderInterceptor> url_loader_interceptor_;
   content::NetworkConnectionChangeSimulator connection_change_simulator_;

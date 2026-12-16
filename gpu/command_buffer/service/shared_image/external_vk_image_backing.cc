@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "base/containers/span.h"
+#include "base/debug/dump_without_crashing.h"
 #include "base/memory/raw_ptr.h"
 #include "base/notimplemented.h"
 #include "build/build_config.h"
@@ -18,7 +19,6 @@
 #include "gpu/command_buffer/service/shared_context_state.h"
 #include "gpu/command_buffer/service/shared_image/compound_image_backing.h"
 #include "gpu/command_buffer/service/shared_image/external_vk_image_gl_representation.h"
-#include "gpu/command_buffer/service/shared_image/external_vk_image_overlay_representation.h"
 #include "gpu/command_buffer/service/shared_image/external_vk_image_skia_representation.h"
 #include "gpu/command_buffer/service/shared_image/gl_texture_holder.h"
 #include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
@@ -61,6 +61,7 @@
 #endif
 
 #if BUILDFLAG(IS_FUCHSIA)
+#include "gpu/command_buffer/service/shared_image/external_vk_image_overlay_representation.h"
 #include "gpu/vulkan/fuchsia/vulkan_fuchsia_ext.h"
 #endif
 
@@ -228,7 +229,14 @@ std::unique_ptr<ExternalVkImageBacking> ExternalVkImageBacking::Create(
     auto vk_tiling_usage = it->second;
 
     // Requested usage flags must be supported.
-    DCHECK_EQ(vk_usage & vk_tiling_usage, vk_usage);
+    if ((vk_usage & vk_tiling_usage) != vk_usage) {
+      DLOG(ERROR) << "Vulkan image usage flags " << vk_usage
+                  << " are not supported for format " << format.ToString()
+                  << " (supported: " << vk_tiling_usage << ").";
+      // TODO(crbug.com/586662561): Use DwC to see if any real world usecases
+      // trigger this violation before permanently restricting it.
+      base::debug::DumpWithoutCrashing();
+    }
 
     VkImageUsageFlags vk_plane_usage = vk_usage;
     if (request_all_flags) {
@@ -327,6 +335,18 @@ std::unique_ptr<ExternalVkImageBacking> ExternalVkImageBacking::CreateFromGMB(
   if (!image) {
     DLOG(ERROR) << "Failed to create VkImage from GpuMemoryHandle.";
     return nullptr;
+  }
+
+  constexpr SharedImageUsageSet kUsagesNeedingColorAttachment =
+      SHARED_IMAGE_USAGE_GLES2_WRITE | SHARED_IMAGE_USAGE_RASTER_WRITE |
+      SHARED_IMAGE_USAGE_DISPLAY_WRITE | SHARED_IMAGE_USAGE_WEBGPU_WRITE;
+  if (si_info.usage.HasAny(kUsagesNeedingColorAttachment) &&
+      !(image->usage() & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+    DLOG(ERROR) << "VkImage from GpuMemoryHandle does not support color "
+                   "attachment usage.";
+    // TODO(crbug.com/586662561): Use DwC to see if any real world usecases
+    // trigger this violation before permanently restricting it.
+    base::debug::DumpWithoutCrashing();
   }
 
   size_t estimated_size = image->device_size();
@@ -750,7 +770,15 @@ std::unique_ptr<DawnImageRepresentation> ExternalVkImageBacking::ProduceDawn(
 
 #if BUILDFLAG(DAWN_ENABLE_BACKEND_OPENGLES)
   if (backend_type == wgpu::BackendType::OpenGLES) {
+    if (!IsFormatSupportedForDawnGL(format())) {
+      DLOG(ERROR) << "Format not supported for Dawn OpenGLES: "
+                  << format().ToString();
+      return nullptr;
+    }
     auto image = ProduceGLTexturePassthrough(manager, tracker);
+    if (!image) {
+      return nullptr;
+    }
     return std::make_unique<DawnGLTextureRepresentation>(
         std::move(image), manager, this, tracker, wgpuDevice,
         std::move(view_formats));
@@ -972,8 +1000,12 @@ ExternalVkImageBacking::ProduceSkiaGanesh(
 std::unique_ptr<OverlayImageRepresentation>
 ExternalVkImageBacking::ProduceOverlay(SharedImageManager* manager,
                                        MemoryTypeTracker* tracker) {
+#if BUILDFLAG(IS_FUCHSIA)
   return std::make_unique<ExternalVkImageOverlayImageRepresentation>(
       manager, this, tracker);
+#else
+  return nullptr;
+#endif
 }
 
 bool ExternalVkImageBacking::UploadToVkImage(

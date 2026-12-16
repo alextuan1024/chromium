@@ -6,6 +6,8 @@
 
 #import <Foundation/Foundation.h>
 
+#import <vector>
+
 #import "base/apple/foundation_util.h"
 #import "base/check.h"
 #import "base/command_line.h"
@@ -13,6 +15,7 @@
 #import "base/not_fatal_until.h"
 #import "base/notreached.h"
 #import "components/password_manager/core/common/browser_assisted_login_type.h"
+#import "components/trusted_vault/trusted_vault_key_and_version.h"
 #import "components/webauthn/core/browser/passkey_model_utils.h"
 #import "components/webauthn/ios/passkey_types.h"
 #import "ios/chrome/common/app_group/app_group_metrics.h"
@@ -79,6 +82,8 @@ enum class PasskeyCreationEligibility {
   kExcludedPasskey,
 };
 
+using PresentationAction = void (^)(UIViewController* presentingViewController);
+
 }  // namespace
 
 @interface CredentialProviderViewController () <
@@ -140,6 +145,9 @@ enum class PasskeyCreationEligibility {
 @implementation CredentialProviderViewController {
   // Information about a passkey credential request.
   PasskeyRequestDetails* _passkeyRequestDetails;
+
+  // Whether a passkey welcome screen presentation is currently in flight.
+  BOOL _pushingWelcomeScreen;
 }
 
 + (void)initialize {
@@ -177,29 +185,8 @@ enum class PasskeyCreationEligibility {
     NSArray<ASCredentialServiceIdentifier*>* serviceIdentifiers =
         self.serviceIdentifiers;
     self.serviceIdentifiers = nil;
-    BOOL isAccessingPasskeys = _passkeyRequestDetails != nil;
-
-    __weak __typeof__(self) weakSelf = self;
-    [self validateUserWithCompletion:^(BOOL userIsValid) {
-      if (!userIsValid) {
-        [weakSelf showStaleCredentials];
-        return;
-      }
-      [weakSelf
-          reauthenticateIfNeededToAccessPasskeys:isAccessingPasskeys
-                           withCompletionHandler:^(
-                               ReauthenticationResult result) {
-                             if (result != ReauthenticationResult::kFailure) {
-                               [weakSelf
-                                   showCredentialListForServiceIdentifiers:
-                                       serviceIdentifiers];
-                             } else {
-                               [weakSelf exitWithErrorCode:
-                                             ASExtensionErrorCodeFailed];
-                             }
-                           }];
-    }];
-
+    [self
+        validateAndShowCredentialListForServiceIdentifiers:serviceIdentifiers];
     return;
   }
 }
@@ -303,10 +290,11 @@ enum class PasskeyCreationEligibility {
 - (void)prepareInterfaceForExtensionConfiguration {
   if (HasSavedPasskeys(self.credentialStore.credentials)) {
     __weak __typeof__(self) weakSelf = self;
-    auto completion =
-        ^(webauthn::SharedKeyList trustedVaultKeys, NSError* error) {
-          [weakSelf completeTrustedVaultKeyFetchForExtensionConfiguration];
-        };
+    auto completion = ^(
+        std::vector<trusted_vault::TrustedVaultKeyAndVersion> trustedVaultKeys,
+        NSError* error) {
+      [weakSelf completeTrustedVaultKeyFetchForExtensionConfiguration];
+    };
 
     // Trigger trusted vault keys fetch to know whether the user needs to
     // bootstrap (create/enter their GPM pin) to use passkeys on their device.
@@ -582,7 +570,8 @@ enum class PasskeyCreationEligibility {
       passkeyRequestDetails:(PasskeyRequestDetails*)passkeyRequestDetails {
   __weak __typeof(self) weakSelf = self;
   auto completion =
-      ^(webauthn::SharedKeyList trustedVaultKeys, NSError* error) {
+      ^(std::vector<trusted_vault::TrustedVaultKeyAndVersion> trustedVaultKeys,
+        NSError* error) {
         [weakSelf passkeyAssertionWithCredential:credential
                            passkeyRequestDetails:passkeyRequestDetails
                                 trustedVaultKeys:std::move(trustedVaultKeys)];
@@ -822,9 +811,13 @@ enum class PasskeyCreationEligibility {
     completionHandler(result);
   };
 
-  [self.reauthenticationHandler verifyUserToAccessPasskeys:(BOOL)forPasskeys
-                                     withCompletionHandler:handlerWrapper
-                           presentReminderOnViewController:self];
+  [self performWithTopPresentingViewController:^(
+            UIViewController* presentingViewController) {
+    [weakSelf.reauthenticationHandler
+             verifyUserToAccessPasskeys:forPasskeys
+                  withCompletionHandler:handlerWrapper
+        presentReminderOnViewController:presentingViewController];
+  }];
 }
 
 // Returns whether biometric authentication is enabled for the device.
@@ -976,6 +969,54 @@ enum class PasskeyCreationEligibility {
   [self presentViewController:navigationController animated:NO completion:nil];
 }
 
+// Validates the managed user, reauthenticates, and presents the credential list
+// for `serviceIdentifiers`.
+- (void)validateAndShowCredentialListForServiceIdentifiers:
+    (NSArray<ASCredentialServiceIdentifier*>*)serviceIdentifiers {
+  __weak __typeof__(self) weakSelf = self;
+  [self validateUserWithCompletion:^(BOOL userIsValid) {
+    [weakSelf handleUserValidationResult:userIsValid
+                      serviceIdentifiers:serviceIdentifiers];
+  }];
+}
+
+// Handles the managed-user validation result before reauthenticating to show
+// the credential list.
+- (void)handleUserValidationResult:(BOOL)userIsValid
+                serviceIdentifiers:(NSArray<ASCredentialServiceIdentifier*>*)
+                                       serviceIdentifiers {
+  if (!userIsValid) {
+    [self showStaleCredentials];
+    return;
+  }
+  __weak __typeof__(self) weakSelf = self;
+  [self
+      reauthenticateIfNeededToAccessPasskeys:(_passkeyRequestDetails != nil)
+                       withCompletionHandler:^(ReauthenticationResult result) {
+                         [weakSelf
+                             handleCredentialListReauthenticationResult:result
+                                                     serviceIdentifiers:
+                                                         serviceIdentifiers];
+                       }];
+}
+
+// Handles the reauthentication result before presenting the credential list.
+- (void)handleCredentialListReauthenticationResult:
+            (ReauthenticationResult)result
+                                serviceIdentifiers:
+                                    (NSArray<ASCredentialServiceIdentifier*>*)
+                                        serviceIdentifiers {
+  switch (result) {
+    case ReauthenticationResult::kSuccess:
+    case ReauthenticationResult::kSkipped:
+      [self showCredentialListForServiceIdentifiers:serviceIdentifiers];
+      break;
+    case ReauthenticationResult::kFailure:
+      [self exitWithErrorCode:ASExtensionErrorCodeFailed];
+      break;
+  }
+}
+
 // Starts the credential list feature.
 - (void)showCredentialListForServiceIdentifiers:
     (NSArray<ASCredentialServiceIdentifier*>*)serviceIdentifiers {
@@ -1053,13 +1094,16 @@ enum class PasskeyCreationEligibility {
   self.consentCoordinator = nil;
   [self.listCoordinator stop];
   self.listCoordinator = nil;
+  _pushingWelcomeScreen = NO;
   if (!_passkeyNavigationController) {
     return;
   }
+  // Clear the navigation stack before starting dismissal; UIKit ignores
+  // `setViewControllers:` once a dismissal transition is in flight.
+  _passkeyNavigationController.viewControllers = @[];
   [_passkeyNavigationController.presentingViewController
       dismissViewControllerAnimated:NO
                          completion:nil];
-  _passkeyNavigationController.viewControllers = @[];
   _passkeyNavigationController = nil;
 }
 
@@ -1127,7 +1171,12 @@ enum class PasskeyCreationEligibility {
                                action:@selector(dismissExtension)];
 
   navigationController.presentationController.delegate = self;
-  [self presentViewController:navigationController animated:YES completion:nil];
+  [self performWithTopPresentingViewController:^(
+            UIViewController* presentingViewController) {
+    [presentingViewController presentViewController:navigationController
+                                           animated:YES
+                                         completion:nil];
+  }];
 }
 
 // Returns the favicon associated with the rpId if it exists.
@@ -1164,15 +1213,19 @@ enum class PasskeyCreationEligibility {
   [self.passkeyNavigationController
       pushViewController:multiProfilePasskeyCreationViewController
                 animated:NO];
-  [self.presentingView presentViewController:self.passkeyNavigationController
-                                    animated:NO
-                                  completion:nil];
+  __weak __typeof(self) weakSelf = self;
+  [self performWithTopPresentingViewController:^(
+            UIViewController* presentingViewController) {
+    [weakSelf presentPasskeyNavigationControllerOn:presentingViewController];
+  }];
 }
 
 // Attempts to create a passkey.
 - (void)createPasskeyWithDetails:(PasskeyRequestDetails*)passkeyRequestDetails
                             gaia:(NSString*)gaia
-                trustedVaultKeys:(webauthn::SharedKeyList)trustedVaultKeys {
+                trustedVaultKeys:
+                    (std::vector<trusted_vault::TrustedVaultKeyAndVersion>)
+                        trustedVaultKeys {
   if (trustedVaultKeys.empty()) {
     [self exitWithErrorCode:ASExtensionErrorCodeFailed];
     return;
@@ -1203,7 +1256,8 @@ enum class PasskeyCreationEligibility {
                             gaia:(NSString*)gaia {
   __weak __typeof(self) weakSelf = self;
   auto completion =
-      ^(webauthn::SharedKeyList trustedVaultKeys, NSError* error) {
+      ^(std::vector<trusted_vault::TrustedVaultKeyAndVersion> trustedVaultKeys,
+        NSError* error) {
         [weakSelf createPasskeyWithDetails:passkeyRequestDetails
                                       gaia:gaia
                           trustedVaultKeys:std::move(trustedVaultKeys)];
@@ -1221,7 +1275,9 @@ enum class PasskeyCreationEligibility {
 - (void)
     passkeyAssertionWithCredential:(id<Credential>)credential
              passkeyRequestDetails:(PasskeyRequestDetails*)passkeyRequestDetails
-                  trustedVaultKeys:(webauthn::SharedKeyList)trustedVaultKeys {
+                  trustedVaultKeys:
+                      (std::vector<trusted_vault::TrustedVaultKeyAndVersion>)
+                          trustedVaultKeys {
   if (trustedVaultKeys.empty()) {
     [self exitWithErrorCode:ASExtensionErrorCodeFailed];
     return;
@@ -1263,6 +1319,7 @@ enum class PasskeyCreationEligibility {
   [self.passkeyKeychainProviderBridge fetchTrustedVaultKeysForGaia:gaia
                                                         credential:credential
                                                            purpose:purpose
+                                                           allowUI:YES
                                                         completion:completion];
 }
 
@@ -1288,10 +1345,64 @@ enum class PasskeyCreationEligibility {
   return navigationBar;
 }
 
-// Returns the view currently being presented, which should therefore be the new
-// view to present the next one.
-- (UIViewController*)presentingView {
-  return self.presentedViewController ? self.presentedViewController : self;
+// Returns the topmost non-dismissing view controller currently being presented,
+// which should therefore be used to present the next modal view controller.
+- (UIViewController*)topPresentingViewController {
+  UIViewController* presentingViewController = self;
+  UIViewController* presentedViewController =
+      presentingViewController.presentedViewController;
+  while (presentedViewController && !presentedViewController.beingDismissed) {
+    presentingViewController = presentedViewController;
+    presentedViewController = presentingViewController.presentedViewController;
+  }
+  return presentingViewController;
+}
+
+// Invokes `action` with the current `[self topPresentingViewController]`.
+- (void)invokePresentationAction:(PresentationAction)action {
+  CHECK(action);
+  action([self topPresentingViewController]);
+}
+
+// Presents `_passkeyNavigationController` on `presentingViewController` if it
+// is still owned and not yet presented.
+- (void)presentPasskeyNavigationControllerOn:
+    (UIViewController*)presentingViewController {
+  if (!_passkeyNavigationController ||
+      _passkeyNavigationController.presentingViewController) {
+    _pushingWelcomeScreen = NO;
+    return;
+  }
+  __weak __typeof(self) weakSelf = self;
+  [presentingViewController
+      presentViewController:_passkeyNavigationController
+                   animated:NO
+                 completion:^{
+                   [weakSelf didFinishPushingWelcomeScreen];
+                 }];
+}
+
+// Runs `action` with `[self topPresentingViewController]`, deferring until any
+// active transition coordinator completes so UIKit does not drop modal
+// presentations.
+- (void)performWithTopPresentingViewController:(PresentationAction)action {
+  CHECK(action);
+  UIViewController* presentingViewController =
+      [self topPresentingViewController];
+  id<UIViewControllerTransitionCoordinator> transitionCoordinator =
+      presentingViewController.transitionCoordinator;
+  if (transitionCoordinator) {
+    __weak __typeof(self) weakSelf = self;
+    [transitionCoordinator
+        animateAlongsideTransition:nil
+                        completion:^(
+                            id<UIViewControllerTransitionCoordinatorContext>
+                                context) {
+                          [weakSelf invokePresentationAction:action];
+                        }];
+    return;
+  }
+  action(presentingViewController);
 }
 
 // Creates and configures a PasskeyErrorAlertViewController for the given
@@ -1319,16 +1430,35 @@ enum class PasskeyCreationEligibility {
                                    primaryButtonAction:
                                        (webauthn::PasskeyWelcomeScreenAction)
                                            primaryButtonAction {
-  // Early return if the `passkeyNavigationController` is already visible. This
-  // means that a passkey welcome screen is already presented and a new one
-  // shouldn't be shown. Hitting this early return is most likely a result of
-  // the user tapping a button multiple times, triggering the creation of
-  // multiple simultaneous passkey requests. See crbug.com/377712051.
-  if (self.passkeyNavigationController.visibleViewController) {
+  // Early return if a welcome screen presentation is already in flight or if
+  // `passkeyNavigationController` is already showing passkey bootstrapping UI
+  // (anything other than the multi-profile passkey creation prompt, which
+  // precedes key fetching). Hitting this early return is most likely a result
+  // of the user tapping a button multiple times, triggering multiple
+  // simultaneous passkey requests. See crbug.com/377712051.
+  if (_pushingWelcomeScreen) {
     return;
   }
 
-  if (!self.presentingView.view.window) {
+  UINavigationController* passkeyNavigationController =
+      self.passkeyNavigationController;
+  UIViewController* topViewController =
+      passkeyNavigationController.topViewController;
+  UIViewController* visibleViewController =
+      passkeyNavigationController.visibleViewController;
+  const BOOL hasOtherTopViewController =
+      topViewController &&
+      ![topViewController
+          isKindOfClass:[MultiProfilePasskeyCreationViewController class]];
+  const BOOL hasOtherVisibleViewController =
+      visibleViewController &&
+      ![visibleViewController
+          isKindOfClass:[MultiProfilePasskeyCreationViewController class]];
+  if (hasOtherTopViewController || hasOtherVisibleViewController) {
+    return;
+  }
+
+  if (![self topPresentingViewController].view.window) {
     // If the view of the presenting view controller doesn't have any window, it
     // means that it is currently not visible and that the CPE hasn't been
     // prepared to show some UI.
@@ -1377,11 +1507,28 @@ enum class PasskeyCreationEligibility {
               primaryButtonAction:action
                           strings:GetPasskeyWelcomeScreenStrings(purpose,
                                                                  userEmail)];
-  [self.passkeyNavigationController pushViewController:welcomeScreen
-                                              animated:NO];
-  [self.presentingView presentViewController:self.passkeyNavigationController
-                                    animated:NO
-                                  completion:nil];
+  // Replace the navigation stack so any prior multi-profile confirmation screen
+  // is removed without leaving a back button.
+  if (passkeyNavigationController.presentedViewController) {
+    [passkeyNavigationController dismissViewControllerAnimated:NO
+                                                    completion:nil];
+  }
+  [passkeyNavigationController setViewControllers:@[ welcomeScreen ]
+                                         animated:NO];
+  if (!passkeyNavigationController.presentingViewController) {
+    _pushingWelcomeScreen = YES;
+    __weak __typeof(self) weakSelf = self;
+    [self performWithTopPresentingViewController:^(
+              UIViewController* presentingViewController) {
+      [weakSelf presentPasskeyNavigationControllerOn:presentingViewController];
+    }];
+  }
+}
+
+// Clears `_pushingWelcomeScreen` once the welcome screen presentation
+// completes.
+- (void)didFinishPushingWelcomeScreen {
+  _pushingWelcomeScreen = NO;
 }
 
 // Starts the `consentCoordinator` to present the ConsentViewController.

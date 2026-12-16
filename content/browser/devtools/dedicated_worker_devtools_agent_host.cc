@@ -4,6 +4,8 @@
 
 #include "content/browser/devtools/dedicated_worker_devtools_agent_host.h"
 
+#include "base/check.h"
+#include "content/browser/devtools/devtools_session.h"
 #include "content/browser/devtools/protocol/io_handler.h"
 #include "content/browser/devtools/protocol/network_handler.h"
 #include "content/browser/devtools/protocol/storage_handler.h"
@@ -12,6 +14,7 @@
 #include "content/browser/devtools/worker_devtools_manager.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/browser/worker_host/dedicated_worker_host.h"
+#include "content/public/browser/devtools_agent_host_client.h"
 
 namespace content {
 
@@ -28,6 +31,7 @@ void DedicatedWorkerDevToolsAgentHost::AddAllAgentHosts(
 }
 
 DedicatedWorkerDevToolsAgentHost::DedicatedWorkerDevToolsAgentHost(
+    const DedicatedWorkerHost* worker_host,
     int process_id,
     const GURL& url,
     const std::string& name,
@@ -43,7 +47,9 @@ DedicatedWorkerDevToolsAgentHost::DedicatedWorkerDevToolsAgentHost(
                                        std::move(destroyed_callback)),
       auto_attacher_(std::make_unique<protocol::RendererAutoAttacherBase>(
           GetRendererChannel())),
-      parent_frame_id_(parent_frame_id) {
+      parent_frame_id_(parent_frame_id),
+      worker_host_(worker_host) {
+  CHECK(worker_host_);
   NotifyCreated();
 }
 
@@ -51,7 +57,7 @@ DedicatedWorkerDevToolsAgentHost::~DedicatedWorkerDevToolsAgentHost() = default;
 
 std::optional<blink::StorageKey>
 DedicatedWorkerDevToolsAgentHost::GetStorageKey() {
-  DedicatedWorkerHost* const host = GetDedicatedWorkerHost();
+  const DedicatedWorkerHost* const host = GetDedicatedWorkerHost();
   return host ? std::make_optional(host->GetWorkerStorageKey()) : std::nullopt;
 }
 
@@ -63,17 +69,14 @@ std::string DedicatedWorkerDevToolsAgentHost::GetParentFrameId() {
   return parent_frame_id_;
 }
 
-DedicatedWorkerHost*
-DedicatedWorkerDevToolsAgentHost::GetDedicatedWorkerHost() {
-  RenderProcessHost* const process = GetProcessHost();
-  auto* storage_partition_impl =
-      static_cast<StoragePartitionImpl*>(process->GetStoragePartition());
-  auto* service = storage_partition_impl->GetDedicatedWorkerService();
-  return service->GetDedicatedWorkerHostFromToken(
-      blink::DedicatedWorkerToken(devtools_worker_token()));
-}
-
 bool DedicatedWorkerDevToolsAgentHost::AttachSession(DevToolsSession* session) {
+  if (!session->GetClient()->MayAttachToWorker(this)) {
+    return false;
+  }
+  // A new session of the same client replaces its preserved network conditions
+  // (e.g. after the page of the worker is restored from the back/forward
+  // cache), without clearing conditions preserved for other clients.
+  ClearPreservedNetworkConditionsForRootSession(session->GetRootSession());
   session->CreateAndAddHandler<protocol::IOHandler>(GetIOContext());
   session->CreateAndAddHandler<protocol::StorageHandler>(this,
                                                          session->GetClient());
@@ -94,7 +97,7 @@ DedicatedWorkerDevToolsAgentHost::auto_attacher() {
 std::optional<network::CrossOriginEmbedderPolicy>
 DedicatedWorkerDevToolsAgentHost::cross_origin_embedder_policy(
     const std::string&) {
-  DedicatedWorkerHost* const host = GetDedicatedWorkerHost();
+  const DedicatedWorkerHost* const host = GetDedicatedWorkerHost();
   return host ? std::make_optional(host->cross_origin_embedder_policy())
               : std::nullopt;
 }

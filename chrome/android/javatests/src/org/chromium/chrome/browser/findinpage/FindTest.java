@@ -46,16 +46,18 @@ import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.KeyUtils;
 import org.chromium.base.test.util.RequiresRestart;
+import org.chromium.base.test.util.UrlUtils;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tabmodel.TabClosureParams;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
+import org.chromium.chrome.test.transit.page.FindToolbarFacility;
+import org.chromium.chrome.test.transit.page.PageAppMenuFacility;
 import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.util.BottomBarTestUtils;
 import org.chromium.chrome.test.util.FullscreenTestUtils;
-import org.chromium.chrome.test.util.MenuUtils;
 import org.chromium.content_public.browser.test.util.TouchCommon;
 import org.chromium.content_public.browser.test.util.UiUtils;
 import org.chromium.ui.base.DeviceFormFactor;
@@ -70,7 +72,8 @@ public class FindTest {
     public final AutoResetCtaTransitTestRule mActivityTestRule =
             ChromeTransitTestRules.fastAutoResetCtaActivityRule();
 
-    private WebPageStation mPage;
+    private CtaPageStation mPage;
+    private FindToolbarFacility mFindToolbar;
 
     @Before
     public void setUp() throws Exception {
@@ -110,26 +113,12 @@ public class FindTest {
         return findResults.getText().toString();
     }
 
-    /** Find in page by invoking the 'find in page' menu item. */
+    /** Find in page by clicking the 'find in page' menu item. */
     private void findInPageFromMenu() {
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    View menuButtonWrapper =
-                            BottomBarTestUtils.findViewById(
-                                    mActivityTestRule.getActivity(), R.id.menu_button_wrapper);
-                    View menuButton =
-                            BottomBarTestUtils.findViewById(
-                                    mActivityTestRule.getActivity(), R.id.menu_button);
-                    return (menuButtonWrapper != null && menuButtonWrapper.isShown())
-                            || (menuButton != null && menuButton.isShown());
-                });
-
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                mActivityTestRule.getActivity(),
-                R.id.find_in_page_id);
-
-        waitForFindInPageVisibility(true);
+        WebPageStation page = (WebPageStation) mPage;
+        PageAppMenuFacility<WebPageStation> appMenu =
+                page.isIncognito() ? page.openIncognitoTabAppMenu() : page.openRegularTabAppMenu();
+        mFindToolbar = appMenu.openFindInPage();
     }
 
     private void waitForFindInPageVisibility(final boolean visible) {
@@ -170,8 +159,14 @@ public class FindTest {
         return waitForFindResults(expectedResult);
     }
 
+    private void loadTestPage() {
+        mPage =
+                mPage.loadWebPageProgrammatically(
+                        mActivityTestRule.getTestServer().getURL(FILEPATH));
+    }
+
     private void loadTestAndVerifyFindInPage(String query, String expectedResult) {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         String findResults = findStringInPage(query, expectedResult);
         Assert.assertTrue(
                 "Expected: "
@@ -287,7 +282,7 @@ public class FindTest {
     @MediumTest
     @Feature({"FindInPage"})
     public void testResultsBarInitiallyVisible() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
         final FindToolbar findToolbar = getFindToolbar();
         final View resultBar = findToolbar.getFindResultBar();
@@ -300,7 +295,7 @@ public class FindTest {
     @Feature({"FindInPage"})
     @RequiresRestart("crbug.com/539532908")
     public void testResultsBarVisibleAfterTypingText() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
         final FindToolbar findToolbar = getFindToolbar();
         final View resultBar = findToolbar.getFindResultBar();
@@ -320,7 +315,7 @@ public class FindTest {
     @Feature({"FindInPage"})
     @EnableFeatures({"BlockMouseEventsOnView"})
     public void testResultsBarGenericMotionEventConsumed() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
         final FindToolbar findToolbar = getFindToolbar();
         final View resultBar = findToolbar.getFindResultBar();
@@ -364,7 +359,7 @@ public class FindTest {
     @Feature({"FindInPage"})
     @EnableFeatures({"BlockMouseEventsOnView"})
     public void testFindToolbarGenericMotionEventConsumed() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
         final FindToolbar findToolbar = getFindToolbar();
         Assert.assertNotNull(findToolbar);
@@ -409,7 +404,7 @@ public class FindTest {
     @MediumTest
     @Feature({"FindInPage"})
     public void testFindDismissOnEmptyString() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
 
         final FindToolbar findToolbar = getFindToolbar();
@@ -435,7 +430,7 @@ public class FindTest {
     @SmallTest
     @Feature({"FindInPage"})
     public void testFindDismissOnEscape() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
 
         final FindToolbar findToolbar = getFindToolbar();
@@ -456,7 +451,7 @@ public class FindTest {
     @MediumTest
     @Feature({"FindInPage"})
     public void testFindQueryRetainsFocusOnEnter() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
 
         final EditText findQueryText = getFindQueryText();
@@ -478,7 +473,7 @@ public class FindTest {
     @SmallTest
     @Feature({"FindInPage"})
     public void testFindDismissOnEscapeWithModifiers() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
 
         final FindToolbar findToolbar = getFindToolbar();
@@ -496,14 +491,43 @@ public class FindTest {
         Assert.assertTrue(findQueryText.hasFocus());
     }
 
+    /** Verify Ctrl+Enter dismisses Find in page and activates a highlighted link. */
+    @Test
+    @MediumTest
+    @Feature({"FindInPage"})
+    public void testFindCtrlEnterActivatesLink() {
+        String targetUrl = mActivityTestRule.getTestServer().getURL(FILEPATH);
+        mPage =
+                mPage.loadWebPageProgrammatically(
+                        UrlUtils.encodeHtmlDataUri(
+                                "<html><body>Some text with a <a href=\""
+                                        + targetUrl
+                                        + "\">link</a>.</body></html>"));
+        findStringInPage("link", "1/1");
+
+        KeyUtils.singleKeyEventView(
+                InstrumentationRegistry.getInstrumentation(),
+                mActivityTestRule.getActivity().getWindow().getDecorView(),
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.META_CTRL_ON);
+
+        waitForFindInPageVisibility(false);
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    Criteria.checkThat(
+                            mActivityTestRule.getActivityTab().getUrl().getSpec(),
+                            Matchers.is(targetUrl));
+                });
+    }
+
     /** Verify FIP in IncognitoTabs. */
     @Test
     @MediumTest
     @Feature({"FindInPage"})
     public void testFindNextPreviousIncognitoTab() {
         String query = "pitts";
-        var incognitoPage = mPage.openNewIncognitoTabOrWindowFast();
-        var incognitoActivity = incognitoPage.getActivity();
+        mPage = mPage.openNewIncognitoTabOrWindowFast();
+        var incognitoActivity = mPage.getActivity();
         var prevActivity = mActivityTestRule.getActivity();
         // TODO(crbug.com/439491767): Remove this workaround in favor of accessing the activity
         // through the page.
@@ -528,17 +552,14 @@ public class FindTest {
     @MediumTest
     @Feature({"FindInPage"})
     public void testFipTextNotRestoredIncognitoTab() throws InterruptedException {
-        var incognitoPage = mPage.openNewIncognitoTabOrWindowFast();
-        var incognitoActivity = incognitoPage.getActivity();
+        mPage = mPage.openNewIncognitoTabOrWindowFast();
+        var incognitoActivity = mPage.getActivity();
         var prevActivity = mActivityTestRule.getActivity();
         // TODO(crbug.com/439491767): Remove this workaround in favor of accessing the activity
         // through the page.
         mActivityTestRule.getActivityTestRule().setActivity(incognitoActivity);
         loadTestAndVerifyFindInPage("pitts", "1/7");
-        // close the fip
-        final View v = mActivityTestRule.getActivity().findViewById(R.id.close_find_button);
-        TouchCommon.singleClickView(v);
-        waitForFindInPageVisibility(false);
+        mFindToolbar.close();
 
         // Reopen and check the text.
         findInPageFromMenu();
@@ -559,7 +580,7 @@ public class FindTest {
     @SmallTest
     @Feature({"FindInPage"})
     public void testPastedTextStylingRemoved() throws Throwable {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
 
         final FindToolbar findToolbar = getFindToolbar();
@@ -602,7 +623,7 @@ public class FindTest {
     @DisableIf.Device(DeviceFormFactor.DESKTOP)
     @Feature({"FindInPage"})
     public void testBackKeyDoesNotDismissFindWhenImeIsPresent() {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(FILEPATH));
+        loadTestPage();
         findInPageFromMenu();
         final TextView findQueryText = getFindQueryText();
         KeyUtils.singleKeyEventView(

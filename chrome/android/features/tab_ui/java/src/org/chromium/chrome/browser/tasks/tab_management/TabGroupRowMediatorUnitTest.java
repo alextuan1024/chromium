@@ -53,7 +53,6 @@ import org.robolectric.Shadows;
 
 import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -65,13 +64,15 @@ import org.chromium.chrome.browser.data_sharing.DataSharingTabManager;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.hub.PaneId;
 import org.chromium.chrome.browser.hub.PaneManager;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.multiwindow.MultiWindowTestUtils;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab_ui.ActionConfirmationManager;
 import org.chromium.chrome.browser.tabmodel.TabList;
 import org.chromium.chrome.browser.tabmodel.TabModel;
-import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabRemover;
+import org.chromium.chrome.browser.tabwindow.ProfileTabWindowLookup;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.browser.tasks.tab_management.TabGroupFaviconCluster.ClusterData;
 import org.chromium.components.browser_ui.widget.ActionConfirmationResult;
@@ -86,6 +87,7 @@ import org.chromium.components.data_sharing.member_role.MemberRole;
 import org.chromium.components.tab_group_sync.ClosingSource;
 import org.chromium.components.tab_group_sync.EitherId.EitherGroupId;
 import org.chromium.components.tab_group_sync.LocalTabGroupId;
+import org.chromium.components.tab_group_sync.OpeningSource;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.SavedTabGroupTab;
 import org.chromium.components.tab_group_sync.SyncedGroupTestHelper;
@@ -103,11 +105,14 @@ import java.util.List;
 @RunWith(BaseRobolectricTestRunner.class)
 @EnableFeatures({ChromeFeatureList.DATA_SHARING})
 public class TabGroupRowMediatorUnitTest {
-    private static final Token GROUP_ID1 = new Token(1, 1);
+    private static final TabGroupId GROUP_ID1 = TabGroupId.generateNew();
     private static final String TITLE = "Title";
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
+    @Mock private Profile mProfile;
+    @Mock private TabWindowManager mTabWindowManager;
+    @Mock private ProfileTabWindowLookup mProfileTabWindowLookup;
     @Mock private TabModel mTabModel;
     @Mock private TabRemover mTabRemover;
     @Mock private TabGroupSyncService mTabGroupSyncService;
@@ -151,6 +156,9 @@ public class TabGroupRowMediatorUnitTest {
                 new ContextThemeWrapper(
                         ContextUtils.getApplicationContext(), R.style.Theme_BrowserUI_DayNight);
 
+        TabWindowManagerSingleton.setTabWindowManagerForTesting(mTabWindowManager);
+        when(mTabWindowManager.forProfile(mProfile)).thenReturn(mProfileTabWindowLookup);
+        when(mTabModel.getProfile()).thenReturn(mProfile);
         when(mTabModel.getTabRemover()).thenReturn(mTabRemover);
         when(mCollaborationService.getServiceStatus()).thenReturn(mServiceStatus);
         when(mServiceStatus.isAllowedToJoin()).thenReturn(true);
@@ -185,9 +193,9 @@ public class TabGroupRowMediatorUnitTest {
             when(tab.getTabGroupId()).thenReturn(GROUP_ID1);
             tabList.add(tab);
         }
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(tabList);
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(tabList);
 
-        Token localId = GROUP_ID1;
+        TabGroupId localId = GROUP_ID1;
         List<GURL> urlList = TabGroupFaviconCluster.buildUrlListFromSyncGroup(mSyncGroup);
         GroupWindowInfo groupInfo =
                 new GroupWindowInfo(
@@ -314,7 +322,7 @@ public class TabGroupRowMediatorUnitTest {
 
         propertyModel.get(OPEN_RUNNABLE).run();
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
     }
 
     @Test
@@ -325,7 +333,7 @@ public class TabGroupRowMediatorUnitTest {
 
         propertyModel.get(OPEN_RUNNABLE).run();
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
     }
 
     @Test
@@ -336,48 +344,49 @@ public class TabGroupRowMediatorUnitTest {
         propertyModel.get(OPEN_RUNNABLE).run();
         verify(mTabModel).cancelTabClosure(mFirstTabId);
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
     }
 
     @Test
     public void testOpen_InAnother() {
-        doAnswer(invocationOnMock -> mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1))
+        doAnswer(
+                        invocationOnMock -> {
+                            mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1);
+                            return true;
+                        })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
         mSyncGroup.localId = null;
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
     }
 
     @Test
     @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
     public void testOpen_InAnother_FlagEnabled() {
         MultiWindowTestUtils.enableMultiInstance();
-        TabWindowManager tabWindowManager = mock(TabWindowManager.class);
-        TabWindowManagerSingleton.setTabWindowManagerForTesting(tabWindowManager);
-        when(tabWindowManager.findWindowIdForTabGroup(eq(GROUP_ID1))).thenReturn(2);
-        when(tabWindowManager.findWindowIdForTabGroup(eq(GROUP_ID1), anyBoolean())).thenReturn(2);
-        TabModelSelector otherSelector = mock(TabModelSelector.class);
+        when(mProfileTabWindowLookup.findWindowIdForTabGroup(eq(GROUP_ID1))).thenReturn(2);
+        when(mProfileTabWindowLookup.findWindowIdForTabGroup(eq(GROUP_ID1), anyBoolean()))
+                .thenReturn(2);
         TabModel otherModel = mock(TabModel.class);
-        when(tabWindowManager.getTabModelSelectorById(2)).thenReturn(otherSelector);
-        when(otherSelector.getModel(anyBoolean())).thenReturn(otherModel);
-        when(otherModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(true);
+        when(mProfileTabWindowLookup.getTabModelByWindowId(2)).thenReturn(otherModel);
+        when(otherModel.containsTabGroup(GROUP_ID1)).thenReturn(true);
 
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1)))
-                .thenReturn(List.of());
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(false);
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(List.of());
+        when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(false);
 
         propertyModel.get(OPEN_RUNNABLE).run();
         verifyNoInteractions(mPaneManager);
         verifyNoInteractions(mTabSwitcherPaneBase);
-        verify(mTabGroupUiActionHandler, never()).openTabGroup(any());
+        verify(mTabGroupUiActionHandler, never()).openTabGroup(any(), anyInt());
 
         Intent intent =
                 Shadows.shadowOf((Application) ApplicationProvider.getApplicationContext())
@@ -386,18 +395,16 @@ public class TabGroupRowMediatorUnitTest {
         assertEquals(
                 2,
                 intent.getIntExtra(
-                        IntentHandler.EXTRA_WINDOW_ID, TabWindowManager.INVALID_WINDOW_ID));
+                        BrowserIntentUtils.EXTRA_WINDOW_ID, TabWindowManager.INVALID_WINDOW_ID));
         assertEquals(SYNC_GROUP_ID1, IntentHandler.getBringTabGroupToFrontId(intent));
     }
 
     private void setupOtherWindowGroupNotFound() {
-        TabWindowManager tabWindowManager = mock(TabWindowManager.class);
-        TabWindowManagerSingleton.setTabWindowManagerForTesting(tabWindowManager);
-        when(tabWindowManager.findWindowIdForTabGroup(eq(GROUP_ID1)))
+        when(mProfileTabWindowLookup.findWindowIdForTabGroup(eq(GROUP_ID1)))
                 .thenReturn(TabWindowManager.INVALID_WINDOW_ID);
-        when(tabWindowManager.findWindowIdForTabGroup(eq(GROUP_ID1), anyBoolean()))
+        when(mProfileTabWindowLookup.findWindowIdForTabGroup(eq(GROUP_ID1), anyBoolean()))
                 .thenReturn(TabWindowManager.INVALID_WINDOW_ID);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(false);
+        when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(false);
 
         doAnswer(inv -> mSyncGroup.localId = null)
                 .when(mTabGroupSyncService)
@@ -412,23 +419,21 @@ public class TabGroupRowMediatorUnitTest {
         doAnswer(
                         inv -> {
                             mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1);
-                            when(mTabModel.containsTabGroup(
-                                            TabGroupId.fromOptionalToken(GROUP_ID1)))
-                                    .thenReturn(true);
-                            return null;
+                            when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(true);
+                            return true;
                         })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
 
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1)))
-                .thenReturn(List.of());
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(List.of());
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
     }
 
     @Test
@@ -438,8 +443,7 @@ public class TabGroupRowMediatorUnitTest {
 
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1)))
-                .thenReturn(List.of());
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(List.of());
 
         HistogramWatcher histograms =
                 HistogramWatcher.newBuilder()
@@ -449,7 +453,8 @@ public class TabGroupRowMediatorUnitTest {
                         .build();
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verifyNoInteractions(mPaneManager);
         verifyNoInteractions(mTabSwitcherPaneBase);
         histograms.assertExpected();
@@ -460,15 +465,18 @@ public class TabGroupRowMediatorUnitTest {
     public void testOpen_InAnother_FallbackNotInTabModel_RecordsHistogram() {
         setupOtherWindowGroupNotFound();
 
-        doAnswer(inv -> mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1))
+        doAnswer(
+                        inv -> {
+                            mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1);
+                            return true;
+                        })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
 
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1)))
-                .thenReturn(List.of());
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(false);
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(List.of());
+        when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(false);
 
         HistogramWatcher histograms =
                 HistogramWatcher.newBuilder()
@@ -478,7 +486,8 @@ public class TabGroupRowMediatorUnitTest {
                         .build();
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verifyNoInteractions(mPaneManager);
         verifyNoInteractions(mTabSwitcherPaneBase);
         histograms.assertExpected();
@@ -486,9 +495,13 @@ public class TabGroupRowMediatorUnitTest {
 
     @Test
     public void testOpen_Hidden() {
-        doAnswer(invocationOnMock -> mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1))
+        doAnswer(
+                        invocationOnMock -> {
+                            mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1);
+                            return true;
+                        })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.HIDDEN);
         mIsArchived = true;
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
@@ -504,9 +517,10 @@ public class TabGroupRowMediatorUnitTest {
         mSyncGroup.archivalTimeMs = 1L;
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verify(mPaneManager).focusPane(PaneId.TAB_SWITCHER);
-        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1);
+        verify(mTabSwitcherPaneBase).requestOpenTabGroupDialog(GROUP_ID1.getToken());
         assertEquals(1, userActionTester.getActionCount("TabGroups.RestoreFromTabGroupPane"));
         histograms.assertExpected();
         userActionTester.tearDown();
@@ -526,7 +540,8 @@ public class TabGroupRowMediatorUnitTest {
         mSyncGroup.localId = null;
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verifyNoInteractions(mPaneManager);
         verifyNoInteractions(mTabSwitcherPaneBase);
         assertEquals(0, userActionTester.getActionCount("TabGroups.RestoreFromTabGroupPane"));
@@ -536,13 +551,17 @@ public class TabGroupRowMediatorUnitTest {
 
     @Test
     public void testOpen_Hidden_NotInTabModel_RecordsHistogram() {
-        doAnswer(inv -> mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1))
+        doAnswer(
+                        inv -> {
+                            mSyncGroup.localId = new LocalTabGroupId(GROUP_ID1);
+                            return true;
+                        })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
 
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.HIDDEN);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(false);
+        when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(false);
 
         HistogramWatcher histograms =
                 HistogramWatcher.newBuilder()
@@ -552,7 +571,8 @@ public class TabGroupRowMediatorUnitTest {
                         .build();
 
         propertyModel.get(OPEN_RUNNABLE).run();
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
         verifyNoInteractions(mPaneManager);
         verifyNoInteractions(mTabSwitcherPaneBase);
         histograms.assertExpected();
@@ -561,7 +581,7 @@ public class TabGroupRowMediatorUnitTest {
     @Test
     public void testOpen_Hidden_RemovesStaleLocalMapping() {
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.HIDDEN);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(GROUP_ID1))).thenReturn(false);
+        when(mTabModel.containsTabGroup(GROUP_ID1)).thenReturn(false);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ true, mUrl1);
         LocalTabGroupId localId = new LocalTabGroupId(GROUP_ID1);
         mSyncGroup.localId = localId;
@@ -569,7 +589,8 @@ public class TabGroupRowMediatorUnitTest {
         propertyModel.get(OPEN_RUNNABLE).run();
         verify(mTabGroupSyncService)
                 .removeLocalTabGroupMapping(eq(localId), eq(ClosingSource.CLOSED_BY_USER));
-        verify(mTabGroupUiActionHandler).openTabGroup(SYNC_GROUP_ID1);
+        verify(mTabGroupUiActionHandler)
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
     }
 
     @Test
@@ -587,8 +608,7 @@ public class TabGroupRowMediatorUnitTest {
     public void testDelete_NotShared_InAnother() {
         when(mFetchGroupState.get()).thenReturn(GroupWindowState.IN_ANOTHER);
         PropertyModel propertyModel = buildTestModel(/* isShared= */ false, mUrl1);
-        when(mTabModel.getTabsInGroup(TabGroupId.fromOptionalToken(GROUP_ID1)))
-                .thenReturn(List.of());
+        when(mTabModel.getTabsInGroup(GROUP_ID1)).thenReturn(List.of());
 
         assertNotNull(propertyModel.get(DELETE_RUNNABLE));
         assertNull(propertyModel.get(LEAVE_RUNNABLE));

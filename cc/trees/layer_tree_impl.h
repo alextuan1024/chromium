@@ -16,7 +16,6 @@
 #include "base/check_op.h"
 #include "base/containers/flat_set.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory/raw_ptr_exclusion.h"
 #include "base/time/time.h"
 #include "cc/base/synced_property.h"
 #include "cc/input/event_listener_properties.h"
@@ -25,6 +24,7 @@
 #include "cc/layers/layer_impl.h"
 #include "cc/layers/layer_list_iterator.h"
 #include "cc/metrics/event_metrics.h"
+#include "cc/paint/deferred_property_key.h"
 #include "cc/paint/deferred_value_map.h"
 #include "cc/resources/ui_resource_client.h"
 #include "cc/trees/browser_controls_params.h"
@@ -158,8 +158,10 @@ class CC_EXPORT LayerTreeImpl {
   base::TimeDelta CurrentBeginFrameInterval() const;
   const gfx::Rect ViewportRectForTilePriority() const;
   std::unique_ptr<ScrollbarAnimationController>
-  CreateScrollbarAnimationController(ElementId scroll_element_id,
-                                     float initial_opacity);
+  CreateScrollbarAnimationController(
+      ElementId scroll_element_id,
+      float initial_opacity,
+      LayerTreeSettings::ScrollbarAnimator animator);
   void DidAnimateScrollOffset();
   const RasterCapabilities& raster_caps() const;
   bool RequiresHighResToDraw() const;
@@ -798,6 +800,9 @@ class CC_EXPORT LayerTreeImpl {
   void InvalidateRasterInducingScrolls(
       const base::flat_set<ElementId>& scrolls_to_invalidate);
 
+  void InvalidateDeferredValues(
+      const base::flat_set<DeferredPropertyKey>& keys_to_invalidate);
+
   void UpdateViewportContainerSizes();
 
   LayerTreeLifecycle& lifecycle() { return lifecycle_; }
@@ -923,7 +928,7 @@ class CC_EXPORT LayerTreeImpl {
   bool SetPageScaleFactorLimits(float min_page_scale_factor,
                                 float max_page_scale_factor,
                                 bool limits_set);
-  void DidUpdatePageScale();
+  void DidUpdatePageScale(bool page_scale_changed);
   void PushBrowserControls(const float* top_controls_shown_ratio,
                            const float* bottom_controls_shown_ratio);
   bool ClampTopControlsShownRatio();

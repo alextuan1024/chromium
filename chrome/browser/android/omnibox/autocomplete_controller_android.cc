@@ -46,6 +46,9 @@
 #include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/common/webui_url_constants.h"
 #include "components/browser_ui/util/android/url_constants.h"
+#include "components/contextual_search/input_state_model.h"
+#include "components/omnibox/browser/actions/omnibox_action.h"
+#include "components/omnibox/browser/actions/omnibox_action_concepts.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_controller_config.h"
 #include "components/omnibox/browser/autocomplete_controller_emitter.h"
@@ -65,6 +68,7 @@
 #include "components/omnibox/browser/omnibox_popup_selection.h"
 #include "components/omnibox/browser/page_classification_functions.h"
 #include "components/omnibox/browser/voice_suggest_provider.h"
+#include "components/omnibox/common/input_state.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/open_from_clipboard/clipboard_recent_content.h"
 #include "components/page_load_metrics/browser/navigation_initiator.h"
@@ -82,6 +86,7 @@
 #include "net/cookies/cookie_util.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/metrics_proto/omnibox_focus_type.pb.h"
+#include "third_party/omnibox_proto/tool_mode.pb.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/android/gurl_android.h"
@@ -129,6 +134,26 @@ content::WebContents* GetContextualTaskSpecificWebContents(
   return nullptr;
 }
 
+// Copying `InputState` directly leaks `sam=`/`shaq=1` on flag-off or
+// non-composebox sessions and diverges from `tool_mode` during image uploads.
+// TODO(crbug.com/594876173): Pass `InputState` directly and drop `tool_mode`.
+omnibox::InputState BuildSuggestInputState(
+    const ComposeboxQueryControllerBridge& bridge,
+    OmniboxEventProto::PageClassification page_classification,
+    omnibox::ToolKey tool_mode) {
+  omnibox::InputState input_state;
+  input_state.active_tool = tool_mode;
+  if (const contextual_search::InputStateModel* model =
+          bridge.input_state_model();
+      model && model->dynamic_aim_fulfillment_enabled() &&
+      omnibox::IsComposebox(page_classification)) {
+    const omnibox::InputState& model_state = model->GetInputState();
+    input_state.active_model = model_state.active_model;
+    input_state.will_fulfill_in_aim = model_state.will_fulfill_in_aim;
+  }
+  return input_state;
+}
+
 }  // namespace
 
 AutocompleteControllerAndroid::AutocompleteControllerAndroid(
@@ -165,7 +190,7 @@ void AutocompleteControllerAndroid::Start(
     const std::string& desired_tld,
     const GURL& current_url,
     ::metrics::OmniboxEventProto::PageClassification page_classification,
-    ::omnibox::ToolMode tool_mode,
+    ::omnibox::ToolKey tool_mode,
     bool prevent_inline_autocomplete,
     bool in_keyword_mode,
     bool allow_exact_keyword_match,
@@ -197,9 +222,8 @@ void AutocompleteControllerAndroid::Start(
     if (AreLensSuggestInputsReady(*inputs)) {
       input_.set_lens_overlay_suggest_inputs(std::move(inputs));
     }
-    omnibox::InputState input_state;
-    input_state.active_tool = tool_mode;
-    input_.set_input_state(input_state);
+    input_.set_input_state(
+        BuildSuggestInputState(*bridge, page_classification, tool_mode));
   }
   autocomplete_controller_->Start(input_);
 }
@@ -247,7 +271,7 @@ void AutocompleteControllerAndroid::OnOmniboxFocused(
     const std::u16string& omnibox_text_in,
     const GURL& current_url,
     ::metrics::OmniboxEventProto::PageClassification page_classification,
-    ::omnibox::ToolMode tool_mode,
+    ::omnibox::ToolKey tool_mode,
     const std::u16string& current_title) {
   using OFT = metrics::OmniboxFocusType;
 
@@ -277,20 +301,19 @@ void AutocompleteControllerAndroid::OnOmniboxFocused(
 
   // Proactively start up a renderer, to reduce the time to display search
   // results, especially if a Service Worker is used. This is done in a PostTask
-  // with a experiment-configured delay so that the CPU usage associated with
-  // starting a new renderer process does not impact the Omnibox initialization.
+  // with a delay so that the CPU usage associated with starting a new renderer
+  // process does not impact the Omnibox initialization.
   // Note that there's a small chance the renderer will be started after the
   // next navigation if the delay is too long, but the spare renderer will
   // probably get used anyways by a later navigation.
   if (!profile_->IsOffTheRecord() &&
       page_classification != OmniboxEventProto::ANDROID_SEARCH_WIDGET &&
       !omnibox::IsNTPPage(page_classification)) {
-    int spare_renderer_delay_ms = omnibox::kOmniboxSpareRendererDelayMs.Get();
     content::GetUIThreadTaskRunner({})->PostDelayedTask(
         FROM_HERE,
         base::BindOnce(&AutocompleteControllerAndroid::WarmUpRenderProcess,
                        weak_ptr_factory_.GetWeakPtr()),
-        base::Milliseconds(spare_renderer_delay_ms));
+        base::Seconds(1));
   }
 
   input_ = AutocompleteInput(omnibox_text, page_classification,
@@ -313,9 +336,8 @@ void AutocompleteControllerAndroid::OnOmniboxFocused(
         tool_mode != omnibox::TOOL_MODE_IMAGE_GEN_UPLOAD) {
       input_.set_lens_overlay_suggest_inputs(std::move(inputs));
     }
-    omnibox::InputState input_state;
-    input_state.active_tool = tool_mode;
-    input_.set_input_state(input_state);
+    input_.set_input_state(
+        BuildSuggestInputState(*bridge, page_classification, tool_mode));
   }
 
   autocomplete_controller_->Start(input_);
@@ -363,10 +385,20 @@ void AutocompleteControllerAndroid::OnSuggestionSelected(
   const auto& result = autocomplete_controller_->result();
   {
     TRACE_EVENT("omnibox", "OnSuggestionSelected.RecordActionShown");
+    const bool skip_open_lens_action_ctr =
+        autocomplete_controller_->ShouldSuppressOpenLensActionMetrics();
     size_t index = 0;
     for (const auto& match : result) {
       for (const auto& action : match.actions) {
         action->RecordActionShown(index, action.get() == executed_action);
+      }
+      if (match.takeover_action) {
+        const bool executed = match.takeover_action.get() == executed_action;
+        if (!skip_open_lens_action_ctr ||
+            match.takeover_action->ActionId() !=
+                OmniboxActionId::CONTEXTUAL_SEARCH_OPEN_LENS) {
+          match.takeover_action->RecordActionShown(index, executed);
+        }
       }
       index++;
     }
@@ -433,37 +465,46 @@ void AutocompleteControllerAndroid::OnSuggestionSelected(
           PrerenderPredictionStatus::kNotStarted);
     }
   }
-  {
+  if (auto* action_predictor =
+          predictors::AutocompleteActionPredictorFactory::GetForProfile(
+              profile_)) {
     TRACE_EVENT(
         "omnibox",
         "OnSuggestionSelected.AutocompleteActionPredictor.OnOmniboxOpenedUrl");
-    predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_)
-        ->OnOmniboxOpenedUrl(log);
+    action_predictor->OnOmniboxOpenedUrl(log);
   }
   autocomplete_controller_->MaybeProcessInlineLocationSuggestionMatch(match);
 }
 
-bool AutocompleteControllerAndroid::OnSuggestionTouchDown(
+bool AutocompleteControllerAndroid::OnNavigationLikely(
     content::WebContents* web_contents,
     uintptr_t match_ptr,
-    int match_index) {
+    int match_index,
+    omnibox::mojom::NavigationPredictor navigation_predictor) {
+  CHECK(navigation_predictor ==
+            omnibox::mojom::NavigationPredictor::kTouchDown ||
+        navigation_predictor ==
+            omnibox::mojom::NavigationPredictor::kEnterKeyDown);
   const auto& match = *reinterpret_cast<AutocompleteMatch*>(match_ptr);
 
   bool started = false;
   if (SearchPrefetchService* search_prefetch_service =
           SearchPrefetchServiceFactory::GetForProfile(profile_)) {
     started = search_prefetch_service->OnNavigationLikely(
-        match_index, match, omnibox::mojom::NavigationPredictor::kTouchDown,
-        web_contents);
+        match_index, match, navigation_predictor,
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/web_contents);
   } else if (SearchPreloadService* search_preload_service =
                  SearchPreloadServiceFactory::GetForProfile(profile_)) {
     started = search_preload_service->OnNavigationLikely(
-        match_index, match, omnibox::mojom::NavigationPredictor::kTouchDown,
-        web_contents);
+        match_index, match, navigation_predictor,
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/web_contents);
   }
 
   TRACE_EVENT("omnibox", "AutocompleteControllerAndroid::OnNavigationLikely",
-              "url", match.destination_url, "started", started);
+              "url", match.destination_url, "navigation_predictor",
+              navigation_predictor, "started", started);
   return started;
 }
 
@@ -556,10 +597,8 @@ void AutocompleteControllerAndroid::OnSuggestionDropdownHeightChanged(
 }
 
 void AutocompleteControllerAndroid::CreateNavigationObserver(
-    uintptr_t navigation_handle_ptr,
+    content::NavigationHandle* navigation_handle,
     uintptr_t match_ptr) {
-  auto* navigation_handle =
-      reinterpret_cast<content::NavigationHandle*>(navigation_handle_ptr);
   if (!navigation_handle) {
     return;
   }

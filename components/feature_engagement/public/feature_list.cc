@@ -28,6 +28,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPH_InterruptiveIphCooldownGroup,
     &kIPH_NotificationPermissionPromo,
     &kIPH_SearchEngineChoicePromo,
+    &kIPHAccountSettingsAvatarCustomization,
     &kIPHAccountSettingsHistorySync,
     &kIPHAdaptiveButtonInTopToolbarCustomizationAddToBookmarksFeature,
     &kIPHAdaptiveButtonInTopToolbarCustomizationNewTabFeature,
@@ -43,6 +44,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHAndroidBottomBarAddressBar,
     &kIPHAndroidBottomBarEducation,
     &kIPHAndroidBottomBarEducationTooltips,
+    &kIPHAndroidBottomBarGlicStandalone,
     &kIPHAndroidTabDeclutter,
     &kIPHAndroidVerticalTabsNewLabel,
     &kIPHAndroidVerticalTabsPromoFeature,
@@ -85,7 +87,6 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHGenericAlwaysTriggerHelpUiFeature,
     &kIPHGestureUserEducation,
     &kIPHGlicPromoAndroidFeature,
-    &kIPHIdentityDiscFeature,
     &kIPHIncognitoIndicatorCloseAllWindows,
     &kIPHInstanceSwitcherFeature,
     &kIPHKeyboardAccessoryPaymentOfferFeature,
@@ -131,6 +132,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHTabGroupsRemoteGroupFeature,
     &kIPHTabGroupsSurfaceFeature,
     &kIPHTabGroupsSurfaceOnHideFeature,
+    &kIPHTabGroupSyncAppMenuFeature,
     &kIPHTabGroupSyncOnStripFeature,
     &kIPHTabPickerSelectTabsFeature,
     &kIPHTabSwitcherAddToGroup,
@@ -141,7 +143,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHThreeDotMenuBackButton,
     &kIPHTouchToSearchCalloutFeature,
     &kIPHTranslateMenuButtonFeature,
-    // keep-sorted end
+// keep-sorted end
 // ALL_FEATURES_ANDROID_END
 #else
     // keep-sorted start case=no
@@ -181,6 +183,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHiOSDefaultBrowserBannerPromoFeature,
     &kIPHiOSDefaultBrowserOffCyclePromoFeature,
     &kIPHiOSDefaultBrowserOverflowMenuBadgeFeature,
+    &kIPHiOSDeferredFirstRunFeature,
     &kIPHiOSDockingPromoEligibilityFeature,
     &kIPHiOSDockingPromoFeature,
     &kIPHiOSDownloadAutoDeletionFeature,
@@ -200,7 +203,6 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHiOSLensKeyboardFeature,
     &kIPHiOSLensOverlayEntrypointTipFeature,
     &kIPHiOSLensOverlayEscapeHatchTipFeature,
-    &kIPHiOSNewIAPromoFeature,
     &kIPHiOSOverflowMenuCustomizationFeature,
     &kIPHIOSPageActionMenu,
     &kIPHiOSPageInfoRevampFeature,
@@ -264,6 +266,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHExtensionsZeroStatePromoFeature,
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
     // keep-sorted start case=no
+    &kIPH_VerticalTabsPostUndoFeature,
     &kIPH_VerticalTabsTabGroupsInOrganizerFeature,
     &kIPHBackNavigationMenuFeature,
     &kIPHBatterySaverModeFeature,
@@ -276,6 +279,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHContextualTasksPinnedIconChangedFeature,
     &kIPHCriticalActionAppMenuFeature,
     &kIPHCriticalActionFilterChipFeature,
+    &kIPHDelightDinoBookmarkFeature,
     &kIPHDesktopCustomizeChromeAutoOpenFeature,
     &kIPHDesktopCustomizeChromeExperimentFeature,
     &kIPHDesktopPwaInstallFeature,
@@ -289,6 +293,7 @@ const base::Feature* const kAllFeatures[] = {
     &kIPHFocusHelpBubbleScreenReaderPromoFeature,
     &kIPHGlassFrameOptInFeature,
     &kIPHGlassFrameOptOutFeature,
+    &kIPHGlicAskGeminiWayfindingFeature,
     &kIPHGlicPromoFeature,
     &kIPHGlicTrustFirstOnboardingShortcutSnoozePromoFeature,
     &kIPHGlicTryItFeature,
@@ -367,7 +372,6 @@ const base::Feature* const kAllFeatures[] = {
     &kIPH_AutofillAmbientAutofillSpiiDisclaimer,
     &kIPHAutofillAccountNameEmailSuggestionFeature,
     &kIPHAutofillAiValuablesFeature,
-    &kIPHAutofillAtMemoryFeature,
     &kIPHAutofillBnplAffirmOrZipSuggestionFeature,
     &kIPHAutofillBnplAffirmZipOrKlarnaSuggestionFeature,
     &kIPHAutofillCardInfoRetrievalSuggestionFeature,
@@ -404,6 +408,7 @@ const base::Feature* const kAllFeatures[] = {
         // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    &kIPHExtensionsManageSiteAccessTutorial,
     &kIPHExtensionsPinnedByDefaultFeature,
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 

@@ -47,10 +47,8 @@ import org.chromium.base.DeviceInfo;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
-import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Feature;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.base.test.util.Restriction;
@@ -59,8 +57,6 @@ import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.educational_tip.EducationalTipModuleUtils;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
-import org.chromium.chrome.browser.layouts.LayoutTestUtils;
-import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.logo.LogoBridge.Logo;
 import org.chromium.chrome.browser.logo.LogoContainerView;
 import org.chromium.chrome.browser.logo.LogoUtils;
@@ -71,12 +67,12 @@ import org.chromium.chrome.browser.tabmodel.TabClosureParams;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.hub.RegularTabSwitcherStation;
+import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.util.ActivityTestUtils;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
-import org.chromium.chrome.test.util.NewTabPageTestUtils;
 import org.chromium.components.browser_ui.widget.displaystyle.UiConfig;
 import org.chromium.components.embedder_support.util.UrlUtilities;
-import org.chromium.components.signin.SigninFeatures;
 import org.chromium.ui.base.DeviceFormFactor;
 
 import java.io.IOException;
@@ -445,11 +441,10 @@ public class ShowNtpAtStartupTest {
     @LargeTest
     @Feature({"StartSurface"})
     @EnableFeatures(START_SURFACE_RETURN_TIME_IMMEDIATE)
-    @DisabledTest(message = "b/353758883")
     public void testThumbnailRecaptureForSingleTabCardAfterMostRecentTabClosed()
             throws IOException {
         HomeSurfaceTestUtils.prepareTabStateMetadataFile(new int[] {0}, new String[] {TAB_URL}, 0);
-        mActivityTestRule.startFromLauncherAtNtp();
+        RegularNewTabPageStation ntpStation = mActivityTestRule.startFromLauncherAtNtp();
         ChromeTabbedActivity cta = mActivityTestRule.getActivity();
         HomeSurfaceTestUtils.waitForTabModel(cta);
 
@@ -458,7 +453,8 @@ public class ShowNtpAtStartupTest {
                 cta, 2, getOriginalNativeNtpUrl(), /* expectHomeSurfaceUiShown= */ true);
         waitForNtpLoaded(mActivityTestRule.getActivityTab());
 
-        Tab lastActiveTab = cta.getCurrentTabModel().getTabAt(0);
+        Tab lastActiveTab =
+                ThreadUtils.runOnUiThreadBlocking(() -> cta.getCurrentTabModel().getTabAt(0));
         Tab ntpTab = mActivityTestRule.getActivityTab();
         NewTabPage ntp = (NewTabPage) ntpTab.getNativePage();
         Assert.assertTrue(
@@ -469,9 +465,7 @@ public class ShowNtpAtStartupTest {
                         + "snapshot for the NTP.",
                 ntp.getSnapshotSingleTabCardChangedForTesting());
 
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> cta.findViewById(R.id.tab_switcher_button).performClick());
-        LayoutTestUtils.waitForHubLayout(cta);
+        RegularTabSwitcherStation tabSwitcher = ntpStation.openRegularTabSwitcher();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     cta.getTabModelSelector()
@@ -488,13 +482,11 @@ public class ShowNtpAtStartupTest {
                         + "snapshot for the NTP.",
                 ntp.getSnapshotSingleTabCardChangedForTesting());
 
-        ThreadUtils.runOnUiThreadBlocking(() -> cta.onBackPressed());
-        NewTabPageTestUtils.waitForNtpLoaded(ntpTab);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> cta.getLayoutManager().showLayout(LayoutType.HUB, false));
-        LayoutTestUtils.waitForHubLayout(cta);
-        ThreadUtils.runOnUiThreadBlocking(() -> cta.onBackPressed());
-        NewTabPageTestUtils.waitForNtpLoaded(ntpTab);
+        ntpStation =
+                tabSwitcher.leaveHubToPreviousTabViaBack(RegularNewTabPageStation.newBuilder());
+        tabSwitcher = ntpStation.openRegularTabSwitcher();
+        ntpStation =
+                tabSwitcher.leaveHubToPreviousTabViaBack(RegularNewTabPageStation.newBuilder());
         assertFalse(
                 "There is no extra snapshot for the NTP to cache the change "
                         + "of the single tab card.",
@@ -574,8 +566,6 @@ public class ShowNtpAtStartupTest {
     @Feature({"StartSurface", "RenderTest"})
     @Restriction(DeviceFormFactor.PHONE)
     @EnableFeatures({START_SURFACE_RETURN_TIME_IMMEDIATE})
-    // TODO(crbug.com/475816843): Remove this and update goldens once migration is complete.
-    @DisableFeatures(SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING)
     public void testToolbar_defaultBackground() throws IOException {
         mActivityTestRule.startFromLauncherAtNtp();
         ChromeTabbedActivity cta = mActivityTestRule.getActivity();

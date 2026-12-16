@@ -5,8 +5,12 @@
 #ifndef CHROME_BROWSER_UI_WEBUI_SEARCHBOX_SEARCHBOX_OMNIBOX_CLIENT_H_
 #define CHROME_BROWSER_UI_WEBUI_SEARCHBOX_SEARCHBOX_OMNIBOX_CLIENT_H_
 
+#include <optional>
+
+#include "base/functional/callback_forward.h"
 #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
 #include "components/omnibox/browser/omnibox_client.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 #include "ui/gfx/vector_icon_types.h"
 
@@ -14,6 +18,7 @@ class AutocompleteSchemeClassifier;
 class Profile;
 
 namespace content {
+class NavigationHandle;
 class WebContents;
 }
 
@@ -76,6 +81,23 @@ class SearchboxOmniboxClient : public OmniboxClient {
   base::WeakPtr<OmniboxClient> AsWeakPtr() override;
 
  protected:
+  // Returns the `NavigationInitiator` to attach to navigations initiated via
+  // `OnAutocompleteAccept()` or `OpenUrl()`, if any.
+  //
+  // TODO(crbug.com/589816516): Make this pure virtual once all subclasses
+  // specify their `NavigationInitiator` (or explicitly opt out).
+  virtual std::optional<page_load_metrics::NavigationInitiator>
+  GetNavigationInitiator() const;
+
+  // Returns an optional stateless callback to pass to `OpenUrlAsync()` for a
+  // navigation initiated via `OnAutocompleteAccept()`. Callbacks MUST NOT
+  // capture `this`, `profile_`, or `web_contents_` because the hosting WebUI
+  // may be destroyed before the navigation runs.
+  virtual base::OnceCallback<void(content::NavigationHandle&)>
+  GetAutocompleteAcceptNavigationCallback(
+      ui::mojom::WindowOpenDisposition disposition,
+      omnibox::AutocompleteMatchType match_type) const;
+
   raw_ptr<Profile> profile_;
   raw_ptr<content::WebContents> web_contents_;
 

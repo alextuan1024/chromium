@@ -62,7 +62,6 @@
 #include "chrome/browser/ui/bookmarks/bookmark_stats.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_window.h"
-#include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/hats/hats_service.h"
 #include "chrome/browser/ui/hats/hats_service_factory.h"
@@ -75,6 +74,8 @@
 #include "chrome/browser/ui/omnibox/chrome_omnibox_navigation_observer.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/omnibox/omnibox_tab_helper.h"
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
+#include "chrome/browser/ui/tabs/search_cuj_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_closer.h"
 #include "chrome/browser/ui/views/search_engines/dse_reset_dialog.h"
@@ -135,7 +136,9 @@
 #include "chrome/browser/ui/extensions/settings_api_bubble_helpers.h"
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-#include "chrome/browser/ui/search_engines/default_search_extension_controlled_controller.h"
+#include "chrome/browser/ui/extensions/extension_settings_overridden_dialog.h"
+#include "chrome/browser/ui/extensions/settings_overridden_dialog.h"
+#include "chrome/browser/ui/extensions/settings_overridden_dialog_controller.h"
 #include "extensions/common/extension_features.h"
 #endif
 #endif
@@ -157,21 +160,24 @@ LensSearchController* GetLensSearchController(
                       : nullptr;
 }
 
+bool IsHistoryOrBookmarkMatchType(omnibox::AutocompleteMatchType type) {
+  switch (type) {
+    case omnibox::AutocompleteMatchType::kHistoryUrl:
+    case omnibox::AutocompleteMatchType::kHistoryTitle:
+    case omnibox::AutocompleteMatchType::kHistoryBody:
+    case omnibox::AutocompleteMatchType::kHistoryKeyword:
+    case omnibox::AutocompleteMatchType::kBookmarkTitle:
+    case omnibox::AutocompleteMatchType::kHistoryEmbeddings:
+      return true;
+    default:
+      return false;
+  }
+}
+
 #if BUILDFLAG(ENABLE_EXTENSIONS) && (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC))
-// Guards a withheld navigation against a continuation that is never invoked.
-//
-// OpenMatch() abandons a pending navigation while the extension-DSE
-// confirmation is resolved, and relies on a callback to resume it. That
-// callback crosses an asynchronous boundary that includes a network image
-// fetch gated by a BarrierClosure with no timeout, so "the callback is simply
-// never run" is a reachable state, not a hypothetical one. If it happens, the
-// user clicks a suggestion and nothing occurs, forever, with no feedback.
-//
-// Holding the continuation here makes the safe outcome the default: if this
-// object is destroyed without Run() having been called, the navigation is
-// resumed as if no dialog had been shown (unless the initiating tab was
-// closed or deactivated). Only an explicit user decision can suppress it. See
-// https://crbug.com/540532980.
+// Tracks the initiating tab while a confirmation dialog is open so the
+// withheld search is cancelled if the tab closes, loses focus, or the dialog
+// is torn down without invoking a result callback.
 class PendingNavigationGuard : public content::WebContentsObserver {
  public:
   using Callback =
@@ -190,9 +196,7 @@ class PendingNavigationGuard : public content::WebContentsObserver {
   ~PendingNavigationGuard() override {
     if (callback_) {
       std::move(callback_).Run(
-          OriginalTabStillActive()
-              ? OmniboxClient::ExtensionControlledDialogResult::kNoDialogShown
-              : OmniboxClient::ExtensionControlledDialogResult::kCancel);
+          OmniboxClient::ExtensionControlledDialogResult::kCancel);
     }
   }
 
@@ -215,16 +219,9 @@ class PendingNavigationGuard : public content::WebContentsObserver {
 };
 
 ExtensionControlledDialogResult SettingDialogResultToExtensionDialogResult(
-    std::optional<SettingsOverriddenDialogController::DialogResult> result) {
+    SettingsOverriddenDialogController::DialogResult result) {
   using DialogResult = SettingsOverriddenDialogController::DialogResult;
-  // No dialog was shown, so the user was never asked. Resume the navigation.
-  if (!result.has_value()) {
-    return ExtensionControlledDialogResult::kNoDialogShown;
-  }
-  // Enumerate every case explicitly: a `default:` here is what allowed
-  // "no dialog was shown" to masquerade as "the user cancelled", silently
-  // dropping the navigation (http://crbug.com/540532980).
-  switch (*result) {
+  switch (result) {
     case DialogResult::kKeepNewSettings:
       return ExtensionControlledDialogResult::kAccept;
     case DialogResult::kChangeSettingsBack:
@@ -327,7 +324,7 @@ bool ChromeOmniboxClient::IsChromeOmniboxClient() const {
 
 bool ChromeOmniboxClient::
     ShowConfirmationDialogIfDefaultSearchExtensionControlled(
-        const GURL& url,
+        const AutocompleteMatch& match,
         base::OnceCallback<void(ExtensionControlledDialogResult)> callback) {
 #if BUILDFLAG(ENABLE_EXTENSIONS) && (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC))
   CHECK(base::FeatureList::IsEnabled(
@@ -336,17 +333,15 @@ bool ChromeOmniboxClient::
     return false;
   }
 
-  auto* controller = DefaultSearchExtensionControlledController::From(browser_);
-  if (!controller) {
-    return false;
-  }
-
-  if (!controller->ShouldRequestConfirmationForExtensionDse(url)) {
-    return false;
-  }
-
   content::WebContents* web_contents = location_bar_->GetWebContents();
   if (!web_contents) {
+    return false;
+  }
+
+  std::unique_ptr<ExtensionSettingsOverriddenDialog> dialog =
+      extensions::CreateExtensionControlledSearchDialogIfNeeded(*profile_,
+                                                                match);
+  if (!dialog) {
     return false;
   }
 
@@ -355,18 +350,17 @@ bool ChromeOmniboxClient::
                      std::make_unique<PendingNavigationGuard>(
                          std::move(callback), *location_bar_, web_contents));
 
-  controller->ShowConfirmationDialog(
-      *web_contents,
-      base::BindOnce(
-          [](base::OnceCallback<void(ExtensionControlledDialogResult)>
-                 client_callback,
-             std::optional<SettingsOverriddenDialogController::DialogResult>
-                 result) {
-            std::move(client_callback)
-                .Run(SettingDialogResultToExtensionDialogResult(result));
-          },
-          std::move(guarded_callback)));
+  dialog->SetDialogResultCallback(base::BindOnce(
+      [](base::OnceCallback<void(ExtensionControlledDialogResult)>
+             client_callback,
+         SettingsOverriddenDialogController::DialogResult result) {
+        std::move(client_callback)
+            .Run(SettingDialogResultToExtensionDialogResult(result));
+      },
+      std::move(guarded_callback)));
 
+  extensions::ShowSettingsOverriddenDialog(
+      std::move(dialog), web_contents->GetTopLevelNativeWindow());
   return true;
 #else
   return false;
@@ -695,13 +689,15 @@ void ChromeOmniboxClient::OnResultChanged(
     }
     if (SearchPrefetchService* search_prefetch_service =
             SearchPrefetchServiceFactory::GetForProfile(profile_)) {
-      search_prefetch_service->OnResultChanged(location_bar_->GetWebContents(),
-                                               result);
+      search_prefetch_service->OnResultChanged(
+          /*initiator_web_contents=*/nullptr,
+          /*target_web_contents=*/location_bar_->GetWebContents(), result);
     }
     if (auto* search_preload_service =
             SearchPreloadService::GetForProfile(profile_)) {
       search_preload_service->OnAutocompleteResultChanged(
-          location_bar_->GetWebContents(), result);
+          /*initiator_web_contents=*/nullptr,
+          /*target_web_contents=*/location_bar_->GetWebContents(), result);
     }
   }
 
@@ -832,17 +828,19 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
       AutocompleteActionPredictor::ACTION_NONE;
   if (user_input_in_progress) {
     content::WebContents* web_contents = location_bar_->GetWebContents();
-    AutocompleteActionPredictor* action_predictor =
-        predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_);
-    action_predictor->RegisterTransitionalMatches(user_text, result);
-    // Confer with the AutocompleteActionPredictor to determine what action,
-    // if any, we should take. Get the recommended action here even if we
-    // don't need it so we can get stats for anyone who is opted in to UMA,
-    // but only get it if the user has actually typed something to avoid
-    // constructing it before it's needed. Note: This event is triggered as
-    // part of startup when the initial tab transitions to the start page.
-    recommended_action = action_predictor->RecommendAction(
-        user_text, current_match, web_contents);
+    if (AutocompleteActionPredictor* action_predictor =
+            predictors::AutocompleteActionPredictorFactory::GetForProfile(
+                profile_)) {
+      action_predictor->RegisterTransitionalMatches(user_text, result);
+      // Confer with the AutocompleteActionPredictor to determine what action,
+      // if any, we should take. Get the recommended action here even if we
+      // don't need it so we can get stats for anyone who is opted in to UMA,
+      // but only get it if the user has actually typed something to avoid
+      // constructing it before it's needed. Note: This event is triggered as
+      // part of startup when the initial tab transitions to the start page.
+      recommended_action = action_predictor->RecommendAction(
+          user_text, current_match, web_contents);
+    }
   }
 
   switch (recommended_action) {
@@ -870,9 +868,11 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
 }
 
 void ChromeOmniboxClient::OnRevert() {
-  AutocompleteActionPredictor* action_predictor =
-      predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_);
-  action_predictor->UpdateDatabaseFromTransitionalMatches(GURL());
+  if (AutocompleteActionPredictor* action_predictor =
+          predictors::AutocompleteActionPredictorFactory::GetForProfile(
+              profile_)) {
+    action_predictor->UpdateDatabaseFromTransitionalMatches(GURL());
+  }
 }
 
 void ChromeOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
@@ -890,8 +890,11 @@ void ChromeOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
     }
   }
 
-  predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_)
-      ->OnOmniboxOpenedUrl(*log);
+  if (auto* action_predictor =
+          predictors::AutocompleteActionPredictorFactory::GetForProfile(
+              profile_)) {
+    action_predictor->OnOmniboxOpenedUrl(*log);
+  }
 }
 
 void ChromeOmniboxClient::OnBookmarkLaunched() {
@@ -916,12 +919,16 @@ void ChromeOmniboxClient::OnNavigationLikely(
   if (SearchPrefetchService* search_prefetch_service =
           SearchPrefetchServiceFactory::GetForProfile(profile_)) {
     search_prefetch_service->OnNavigationLikely(
-        index, match, navigation_predictor, location_bar_->GetWebContents());
+        index, match, navigation_predictor,
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/location_bar_->GetWebContents());
   }
   if (auto* search_preload_service =
           SearchPreloadService::GetForProfile(profile_)) {
     search_preload_service->OnNavigationLikely(
-        index, match, navigation_predictor, location_bar_->GetWebContents());
+        index, match, navigation_predictor,
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/location_bar_->GetWebContents());
   }
 }
 
@@ -997,6 +1004,15 @@ void ChromeOmniboxClient::OnAutocompleteAccept(
             *navigation,
             chrome_navigation_initiator::kOmniboxDefaultSearchEngine);
       }
+      if (IsHistoryOrBookmarkMatchType(match_type)) {
+        PickUpCujController::NotifyRevisit(
+            PickUpCujController::EntryPoint::kOmniboxHistory,
+            navigation->GetWebContents());
+      } else if (AutocompleteMatch::IsSearchType(match_type) &&
+                 SearchCujController::IsForegroundDisposition(disposition)) {
+        SearchCujController::MaybeStartSearch(
+            SearchCujController::EntryPoint::kOmnibox, navigation.get());
+      }
     }
     ChromeOmniboxNavigationObserver::Create(
         navigation.get(), profile_, text,
@@ -1009,12 +1025,12 @@ void ChromeOmniboxClient::OnAutocompleteAccept(
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   if (!base::FeatureList::IsEnabled(
           extensions_features::kSearchEngineExplicitChoiceDialog)) {
-    extensions::MaybeShowExtensionControlledSearchNotification(
-        location_bar_->GetWebContents(), match_type);
+    extensions::MaybeShowExtensionControlledSearchDialog(
+        location_bar_->GetWebContents(), match);
   }
 #else
-  extensions::MaybeShowExtensionControlledSearchNotification(
-      location_bar_->GetWebContents(), match_type);
+  extensions::MaybeShowExtensionControlledSearchDialog(
+      location_bar_->GetWebContents(), match);
 #endif
 
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
@@ -1138,8 +1154,11 @@ void ChromeOmniboxClient::DoPrerender(const AutocompleteMatch& match) {
   CHECK(!AutocompleteMatch::IsSearchType(match.type),
         base::NotFatalUntil::M162);
 
-  predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_)
-      ->StartPrerendering(match.destination_url, *web_contents);
+  if (auto* action_predictor =
+          predictors::AutocompleteActionPredictorFactory::GetForProfile(
+              profile_)) {
+    action_predictor->StartPrerendering(match.destination_url, *web_contents);
+  }
 }
 
 void ChromeOmniboxClient::DoPreconnect(const AutocompleteMatch& match) {

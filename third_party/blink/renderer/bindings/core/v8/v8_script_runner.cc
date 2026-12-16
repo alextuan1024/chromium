@@ -25,8 +25,11 @@
 
 #include "third_party/blink/renderer/bindings/core/v8/v8_script_runner.h"
 
+#include <cstdint>
+
 #include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/page/v8_compile_hints_histograms.h"
@@ -46,11 +49,15 @@
 #include "third_party/blink/renderer/bindings/core/v8/v8_initializer.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_local_compile_hints_consumer.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_local_compile_hints_producer.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_microtasks_scope.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
 #include "third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.h"
+#include "third_party/blink/renderer/core/ad_tracker/script_initiation_monitor.h"
+#include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment_recalc_in_progress_scope.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/inspector/inspector_trace_events.h"
@@ -65,12 +72,18 @@
 #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
 #include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/bindings/script_state.h"
+#include "third_party/blink/renderer/platform/bindings/trace_wrapper_v8_reference.h"
 #include "third_party/blink/renderer/platform/bindings/v8_throw_exception.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_deque.h"
+#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/heap/member.h"
+#include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/blink/renderer/platform/instrumentation/histogram.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/loader/fetch/cached_metadata.h"
 #include "third_party/blink/renderer/platform/loader/fetch/url_loader/cached_metadata_handler.h"
-#include "third_party/blink/renderer/platform/scheduler/public/event_loop.h"
+#include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
+#include "third_party/blink/renderer/platform/supplementable.h"
 #include "third_party/blink/renderer/platform/wtf/text/text_encoding.h"
 
 namespace blink {
@@ -93,8 +106,10 @@ void ThrowStackOverflowException(
 
 void ThrowScriptForbiddenException(v8::Isolate* isolate) {
   // Script must not run during slot assignment recalc (rule R1 in
-  // slot_assignment.h). Attempting it is a violation even where script is
-  // forbidden, since the caller expected the script to run.
+  // slot_assignment.h). SlotAssignmentRecalcInProgressScope forbids script, so
+  // every attempt to run script during recalc ends up here. Attempting it is a
+  // violation even though it is blocked, since the caller expected the script
+  // to run.
   SlotAssignmentRecalcInProgressScope::CheckNotActiveIfMainThread(
       SlotAssignmentInvariant::kNoScriptOrEventDispatch);
   V8ThrowException::ThrowError(isolate, "Script execution is forbidden.");
@@ -111,7 +126,7 @@ v8::MaybeLocal<v8::Value> ThrowStackOverflowExceptionIfNeeded(
   V8DoNotRunMicrotasksScope microtasks_scope(execution_context);
   V8PerIsolateData::From(isolate)->SetIsHandlingRecursionLevelError(true);
 
-  ScriptForbiddenScope::AllowUserAgentScript allow_script;
+  CHECK(!ScriptForbiddenScope::IsScriptForbidden());
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   v8::MaybeLocal<v8::Value> result =
       v8::Function::New(context, ThrowStackOverflowException,
@@ -338,12 +353,245 @@ void AddFunctionWorldAnnotations(perfetto::EventContext& ctx,
   AddWorldAnnotations(ctx, script_state->World());
 }
 
-int GetMicrotasksScopeDepth(v8::Isolate* isolate,
-                            v8::MicrotaskQueue* microtask_queue) {
-  if (microtask_queue)
-    return microtask_queue->GetMicrotasksScopeDepth();
-  return v8::MicrotasksScope::GetCurrentDepth(isolate);
+void DelayedProduceCodeCacheTask(ScriptState* script_state,
+                                 v8::Global<v8::Script> script,
+                                 CachedMetadataHandler* cache_handler,
+                                 size_t source_text_length,
+                                 KURL source_url,
+                                 TextPosition source_start_position) {
+  if (!script_state->ContextIsValid()) {
+    return;
+  }
+  ScriptState::Scope scope(script_state);
+  v8::Isolate* isolate = script_state->GetIsolate();
+  ExecutionContext* execution_context = ExecutionContext::From(script_state);
+  V8CodeCache::ProduceCache(
+      isolate, ExecutionContext::GetCodeCacheHostFromContext(execution_context),
+      script.Get(isolate), cache_handler, source_text_length, source_url,
+      source_start_position,
+      V8CodeCache::ProduceCacheOptions::kProduceCodeCache);
 }
+
+// Defers Visit-2 V8 bytecode serialization in Window contexts to post-parse
+// main-thread idle tasks via IdleCodeCacheState::TryEnqueue(...), clearing
+// queued scripts on context destruction or BFCache entry.
+class IdleCodeCacheState final : public GarbageCollected<IdleCodeCacheState>,
+                                 public Supplement<LocalDOMWindow>,
+                                 public ExecutionContextLifecycleObserver {
+ public:
+  static const char kSupplementName[];
+
+  class PendingScript final : public GarbageCollected<PendingScript> {
+   public:
+    PendingScript(ScriptState* script_state,
+                  v8::Local<v8::Script> script,
+                  CachedMetadataHandler* cache_handler,
+                  size_t source_text_length,
+                  const KURL& source_url,
+                  TextPosition source_start_position)
+        : script_state_(script_state),
+          script_(script_state->GetIsolate(), script),
+          cache_handler_(cache_handler),
+          source_text_length_(source_text_length),
+          source_url_(source_url),
+          source_start_position_(source_start_position) {
+      CHECK(cache_handler_);
+    }
+
+    void Trace(Visitor* visitor) const {
+      visitor->Trace(script_state_);
+      visitor->Trace(script_);
+      visitor->Trace(cache_handler_);
+    }
+
+    Member<ScriptState> script_state_;
+    TraceWrapperV8Reference<v8::Script> script_;
+    Member<CachedMetadataHandler> cache_handler_;
+    size_t source_text_length_;
+    KURL source_url_;
+    TextPosition source_start_position_;
+  };
+
+  explicit IdleCodeCacheState(LocalDOMWindow& window)
+      : Supplement<LocalDOMWindow>(window),
+        ExecutionContextLifecycleObserver(&window) {
+    CHECK(base::FeatureList::IsEnabled(features::kV8IdleCodeCacheProduction));
+  }
+
+  static bool TryEnqueue(LocalDOMWindow* window,
+                         V8CodeCache::ProduceCacheOptions produce_cache_options,
+                         ScriptState* script_state,
+                         v8::Local<v8::Script> script,
+                         CachedMetadataHandler* cache_handler,
+                         size_t source_text_length,
+                         const KURL& source_url,
+                         TextPosition source_start_position) {
+    // Check cheap scalar/context preconditions before querying the feature flag
+    // so Visit-1, inline, worker, and detached scripts avoid Finch enrollment.
+    if (produce_cache_options !=
+            V8CodeCache::ProduceCacheOptions::kProduceCodeCache ||
+        !cache_handler || !CanRunForContext(window) ||
+        !ThreadScheduler::Current() ||
+        !base::FeatureList::IsEnabled(features::kV8IdleCodeCacheProduction)) {
+      return false;
+    }
+    return From(*window).Enqueue(script_state, script, cache_handler,
+                                 source_text_length, source_url,
+                                 source_start_position);
+  }
+
+  void Trace(Visitor* visitor) const override {
+    visitor->Trace(pending_scripts_);
+    Supplement<LocalDOMWindow>::Trace(visitor);
+    ExecutionContextLifecycleObserver::Trace(visitor);
+  }
+
+ private:
+  static IdleCodeCacheState& From(LocalDOMWindow& window) {
+    auto* state = Supplement<LocalDOMWindow>::From<IdleCodeCacheState>(window);
+    if (!state) {
+      state = MakeGarbageCollected<IdleCodeCacheState>(window);
+      Supplement<LocalDOMWindow>::ProvideTo(window, state);
+    }
+    return *state;
+  }
+
+  bool Enqueue(ScriptState* script_state,
+               v8::Local<v8::Script> script,
+               CachedMetadataHandler* cache_handler,
+               size_t source_text_length,
+               const KURL& source_url,
+               TextPosition source_start_position) {
+    if (pending_scripts_.size() >= kMaxPendingScripts) {
+      return false;
+    }
+    if (pending_scripts_.empty()) {
+      parse_retries_remaining_ = kMaxParseDeferRetries;
+      deadline_retries_remaining_ = kMaxTightDeadlineRetries;
+    }
+    pending_scripts_.push_back(MakeGarbageCollected<PendingScript>(
+        script_state, script, cache_handler, source_text_length, source_url,
+        source_start_position));
+    if (!is_task_scheduled_) {
+      ScheduleIdleTask();
+    }
+    return true;
+  }
+  // Allow up to 10s (50 x 200ms) for slow 4G HTML parses to complete before
+  // dropping pending scripts, tracked separately from post-parse tight-slice
+  // retries. Cap queued scripts to bound pinned v8::Script handles during
+  // parse.
+  static constexpr int kMaxParseDeferRetries = 50;
+  static constexpr int kMaxTightDeadlineRetries = 10;
+  static constexpr wtf_size_t kMaxPendingScripts = 128;
+  static constexpr base::TimeDelta kParseDeferDelay = base::Milliseconds(200);
+  static constexpr base::TimeDelta kMinIdleSlice = base::Milliseconds(2);
+
+  static bool CanRunForContext(const LocalDOMWindow* window) {
+    return window && window->GetFrame() && !window->IsContextDestroyed() &&
+           !window->IsContextFrozenOrPaused() &&
+           !window->is_in_back_forward_cache();
+  }
+
+  void ContextDestroyed() override { ClearPendingTasks(); }
+
+  void ContextEnteredBackForwardCache() override { ClearPendingTasks(); }
+
+  void ClearPendingTasks() { pending_scripts_.clear(); }
+
+  void ScheduleIdleTask() {
+    ThreadScheduler* scheduler = ThreadScheduler::Current();
+    if (!scheduler || pending_scripts_.empty()) {
+      return;
+    }
+    is_task_scheduled_ = true;
+    scheduler->PostIdleTask(FROM_HERE,
+                            blink::BindOnce(&IdleCodeCacheState::RunIdleTask,
+                                            WrapWeakPersistent(this)));
+  }
+
+  void OnParseDeferTimerFired() {
+    is_task_scheduled_ = false;
+    if (pending_scripts_.empty() || !CanRunForContext(DomWindow())) {
+      ClearPendingTasks();
+      return;
+    }
+    ScheduleIdleTask();
+  }
+
+  void RunIdleTask(base::TimeTicks deadline) {
+    is_task_scheduled_ = false;
+    LocalDOMWindow* window = DomWindow();
+    if (pending_scripts_.empty() || !CanRunForContext(window)) {
+      ClearPendingTasks();
+      return;
+    }
+
+    const bool is_still_parsing = !window->document()->HasFinishedParsing();
+    // Defer serialization until initial HTML parsing finishes so Visit-2 page
+    // load is unaffected.
+    if (is_still_parsing) {
+      if (parse_retries_remaining_ <= 0) {
+        ClearPendingTasks();
+        return;
+      }
+      --parse_retries_remaining_;
+      is_task_scheduled_ = true;
+      window->GetTaskRunner(TaskType::kInternalDefault)
+          ->PostDelayedTask(
+              FROM_HERE,
+              blink::BindOnce(&IdleCodeCacheState::OnParseDeferTimerFired,
+                              WrapWeakPersistent(this)),
+              kParseDeferDelay);
+      return;
+    }
+
+    if (!deadline.is_null() &&
+        (deadline - base::TimeTicks::Now()) < kMinIdleSlice) {
+      if (deadline_retries_remaining_ <= 0) {
+        ClearPendingTasks();
+        return;
+      }
+      --deadline_retries_remaining_;
+      ScheduleIdleTask();
+      return;
+    }
+
+    while (!pending_scripts_.empty()) {
+      PendingScript* item = pending_scripts_.front();
+      pending_scripts_.pop_front();
+      if (item->script_state_->ContextIsValid() && !item->script_.IsEmpty() &&
+          !V8CodeCache::HasCodeCache(item->cache_handler_,
+                                     CachedMetadataHandler::kAllowUnchecked)) {
+        ScriptState::Scope scope(item->script_state_);
+        V8DoNotRunMicrotasksScope microtasks_scope(item->script_state_);
+        v8::Isolate* isolate = item->script_state_->GetIsolate();
+        V8CodeCache::ProduceCache(
+            isolate, ExecutionContext::GetCodeCacheHostFromContext(window),
+            item->script_.Get(isolate), item->cache_handler_,
+            item->source_text_length_, item->source_url_,
+            item->source_start_position_,
+            V8CodeCache::ProduceCacheOptions::kProduceCodeCache);
+      }
+      if (!pending_scripts_.empty() && !deadline.is_null() &&
+          (deadline - base::TimeTicks::Now()) < kMinIdleSlice) {
+        // Reset retry budgets after making forward progress so large pages are
+        // not starved across tight idle slices.
+        parse_retries_remaining_ = kMaxParseDeferRetries;
+        deadline_retries_remaining_ = kMaxTightDeadlineRetries;
+        ScheduleIdleTask();
+        return;
+      }
+    }
+  }
+
+  HeapDeque<Member<PendingScript>> pending_scripts_;
+  int parse_retries_remaining_ = kMaxParseDeferRetries;
+  int deadline_retries_remaining_ = kMaxTightDeadlineRetries;
+  bool is_task_scheduled_ = false;
+};
+
+const char IdleCodeCacheState::kSupplementName[] = "IdleCodeCacheState";
 
 }  // namespace
 
@@ -517,20 +765,20 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::RunCompiledScript(
   RuntimeCallStatsScopedTracer rcs_scoped_tracer(isolate);
   RUNTIME_CALL_TIMER_SCOPE(isolate, RuntimeCallStats::CounterId::kV8);
 
-  v8::MicrotaskQueue* microtask_queue = ToMicrotaskQueue(context);
-  if (GetMicrotasksScopeDepth(isolate, microtask_queue) > kMaxRecursionDepth)
+  if (ScriptForbiddenScope::IsScriptForbidden()) [[unlikely]] {
+    ThrowScriptForbiddenException(isolate);
+    return v8::MaybeLocal<v8::Value>();
+  }
+
+  if (V8RunMicrotasksScope::GetCurrentDepth(context) > kMaxRecursionDepth) {
     return ThrowStackOverflowExceptionIfNeeded(context);
+  }
 
   CHECK(!context->ContextLifecycleObserverSet().IsIteratingOverObservers());
 
   // Run the script and keep track of the current recursion depth.
   v8::MaybeLocal<v8::Value> result;
   {
-    if (ScriptForbiddenScope::IsScriptForbidden()) {
-      ThrowScriptForbiddenException(isolate);
-      return v8::MaybeLocal<v8::Value>();
-    }
-
     V8RunMicrotasksScope microtasks_scope(context);
     v8::Local<v8::String> script_url;
     if (!script_name->ToString(isolate->GetCurrentContext())
@@ -547,26 +795,6 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::RunCompiledScript(
   CHECK(!isolate->IsDead());
   return result;
 }
-
-namespace {
-void DelayedProduceCodeCacheTask(ScriptState* script_state,
-                                 v8::Global<v8::Script> script,
-                                 CachedMetadataHandler* cache_handler,
-                                 size_t source_text_length,
-                                 KURL source_url,
-                                 TextPosition source_start_position) {
-  if (!script_state->ContextIsValid())
-    return;
-  ScriptState::Scope scope(script_state);
-  v8::Isolate* isolate = script_state->GetIsolate();
-  ExecutionContext* execution_context = ExecutionContext::From(script_state);
-  V8CodeCache::ProduceCache(
-      isolate, ExecutionContext::GetCodeCacheHostFromContext(execution_context),
-      script.Get(isolate), cache_handler, source_text_length, source_url,
-      source_start_position,
-      V8CodeCache::ProduceCacheOptions::kProduceCodeCache);
-}
-}  // namespace
 
 ScriptEvaluationResult V8ScriptRunner::CompileAndRunScript(
     ScriptState* script_state,
@@ -681,32 +909,41 @@ ScriptEvaluationResult V8ScriptRunner::CompileAndRunScript(
           cache_handler) {
         cache_handler->WillProduceCodeCache();
       }
-      if (produce_cache_options ==
-              V8CodeCache::ProduceCacheOptions::kProduceCodeCache &&
-          execution_context->IsServiceWorkerGlobalScope()) {
-        static constexpr base::TimeDelta kCacheCodeOnIdleDelay =
-            base::Milliseconds(1);
-        // TODO(crbug.com/40202028): Consider scheduling idle tasks via
-        // ThreadScheduler::PostDelayedIdleTask().
-        execution_context->GetTaskRunner(TaskType::kInternalDefault)
-            ->PostDelayedTask(FROM_HERE,
-                              BindOnce(&DelayedProduceCodeCacheTask,
-                                       // TODO(leszeks): Consider passing the
-                                       // script state as a weak persistent.
-                                       WrapPersistent(script_state),
-                                       v8::Global<v8::Script>(isolate, script),
-                                       WrapPersistent(cache_handler),
-                                       classic_script->SourceText().length(),
-                                       classic_script->SourceUrl(),
-                                       classic_script->StartPosition()),
-                              kCacheCodeOnIdleDelay);
-      } else {
-        V8CodeCache::ProduceCache(
-            isolate,
-            ExecutionContext::GetCodeCacheHostFromContext(execution_context),
-            script, cache_handler, classic_script->SourceText().length(),
-            classic_script->SourceUrl(), classic_script->StartPosition(),
-            produce_cache_options);
+      // Restrict to Window contexts: worker threads tear down their V8 isolate
+      // and Oilpan ThreadState before draining WorkerThreadScheduler idle
+      // queues.
+      if (!IdleCodeCacheState::TryEnqueue(
+              window, produce_cache_options, script_state, script,
+              cache_handler, classic_script->SourceText().length(),
+              classic_script->SourceUrl(), classic_script->StartPosition())) {
+        if (produce_cache_options ==
+                V8CodeCache::ProduceCacheOptions::kProduceCodeCache &&
+            execution_context->IsServiceWorkerGlobalScope()) {
+          static constexpr base::TimeDelta kCacheCodeOnIdleDelay =
+              base::Milliseconds(1);
+          // TODO(crbug.com/40202028): Consider scheduling idle tasks via
+          // ThreadScheduler::PostDelayedIdleTask().
+          execution_context->GetTaskRunner(TaskType::kInternalDefault)
+              ->PostDelayedTask(
+                  FROM_HERE,
+                  BindOnce(&DelayedProduceCodeCacheTask,
+                           // TODO(leszeks): Consider passing the
+                           // script state as a weak persistent.
+                           WrapPersistent(script_state),
+                           v8::Global<v8::Script>(isolate, script),
+                           WrapPersistent(cache_handler),
+                           classic_script->SourceText().length(),
+                           classic_script->SourceUrl(),
+                           classic_script->StartPosition()),
+                  kCacheCodeOnIdleDelay);
+        } else {
+          V8CodeCache::ProduceCache(
+              isolate,
+              ExecutionContext::GetCodeCacheHostFromContext(execution_context),
+              script, cache_handler, classic_script->SourceText().length(),
+              classic_script->SourceUrl(), classic_script->StartPosition(),
+              produce_cache_options);
+        }
       }
 
       if ((compile_options & v8::ScriptCompiler::kProduceCompileHints) != 0) {
@@ -795,23 +1032,24 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::CallAsConstructor(
     v8::Local<v8::Object> constructor,
     ExecutionContext* context,
     int argc,
-    v8::Local<v8::Value> argv[]) {
+    v8::Local<v8::Value> argv[],
+    const ScriptAncestryData* script_ancestry) {
   TRACE_EVENT("v8", "v8.callAsConstructor", [&](perfetto::EventContext ctx) {
     AddFunctionWorldAnnotations(ctx, isolate, constructor);
   });
   RUNTIME_CALL_TIMER_SCOPE(isolate, RuntimeCallStats::CounterId::kV8);
 
-  v8::MicrotaskQueue* microtask_queue = ToMicrotaskQueue(context);
-  int depth = GetMicrotasksScopeDepth(isolate, microtask_queue);
-  if (depth >= kMaxRecursionDepth)
-    return ThrowStackOverflowExceptionIfNeeded(context);
-
-  CHECK(!context->ContextLifecycleObserverSet().IsIteratingOverObservers());
-
-  if (ScriptForbiddenScope::IsScriptForbidden()) {
+  if (ScriptForbiddenScope::IsScriptForbidden()) [[unlikely]] {
     ThrowScriptForbiddenException(isolate);
     return v8::MaybeLocal<v8::Value>();
   }
+
+  int depth = V8RunMicrotasksScope::GetCurrentDepth(context);
+  if (depth >= kMaxRecursionDepth) {
+    return ThrowStackOverflowExceptionIfNeeded(context);
+  }
+
+  CHECK(!context->ContextLifecycleObserverSet().IsIteratingOverObservers());
 
   // TODO(dominicc): When inspector supports tracing object
   // invocation, change this to use v8::Object instead of
@@ -823,6 +1061,8 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::CallAsConstructor(
   V8RunMicrotasksScope microtasks_scope(context);
   probe::CallFunction probe(context, isolate->GetCurrentContext(), function,
                             depth);
+  ScriptInitiationMonitor::ScopedCallbackScriptAncestry ancestry_scope(
+      context, script_ancestry);
 
   if (!depth) {
     TRACE_EVENT_BEGIN("devtools.timeline", "FunctionCall", "data",
@@ -848,7 +1088,8 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::CallFunction(
     v8::Local<v8::Value> receiver,
     int argc,
     v8::Local<v8::Value> argv[],
-    v8::Isolate* isolate) {
+    v8::Isolate* isolate,
+    const ScriptAncestryData* script_ancestry) {
   LocalDOMWindow* window = DynamicTo<LocalDOMWindow>(context);
   TRACE_EVENT("v8", "v8.callFunction", [&](perfetto::EventContext ctx) {
     ctx.AddDebugAnnotation("scriptId", function->ScriptId());
@@ -862,17 +1103,17 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::CallFunction(
   RuntimeCallStatsScopedTracer rcs_scoped_tracer(isolate);
   RUNTIME_CALL_TIMER_SCOPE(isolate, RuntimeCallStats::CounterId::kV8);
 
-  v8::MicrotaskQueue* microtask_queue = ToMicrotaskQueue(context);
-  int depth = GetMicrotasksScopeDepth(isolate, microtask_queue);
-  if (depth >= kMaxRecursionDepth)
-    return ThrowStackOverflowExceptionIfNeeded(context);
-
-  CHECK(!context->ContextLifecycleObserverSet().IsIteratingOverObservers());
-
-  if (ScriptForbiddenScope::IsScriptForbidden()) {
+  if (ScriptForbiddenScope::IsScriptForbidden()) [[unlikely]] {
     ThrowScriptForbiddenException(isolate);
     return v8::MaybeLocal<v8::Value>();
   }
+
+  int depth = V8RunMicrotasksScope::GetCurrentDepth(context);
+  if (depth >= kMaxRecursionDepth) {
+    return ThrowStackOverflowExceptionIfNeeded(context);
+  }
+
+  CHECK(!context->ContextLifecycleObserverSet().IsIteratingOverObservers());
 
   DCHECK(!window || !window->GetFrame() ||
          BindingSecurity::ShouldAllowAccessTo(
@@ -888,6 +1129,8 @@ v8::MaybeLocal<v8::Value> V8ScriptRunner::CallFunction(
 
   probe::CallFunction probe(context, isolate->GetCurrentContext(), function,
                             depth);
+  ScriptInitiationMonitor::ScopedCallbackScriptAncestry ancestry_scope(
+      context, script_ancestry);
   v8::MaybeLocal<v8::Value> result = function->Call(
       isolate, isolate->GetCurrentContext(), receiver, argc, argv);
   CHECK(!isolate->IsDead());
@@ -1052,8 +1295,23 @@ void V8ScriptRunner::ReportException(v8::Isolate* isolate,
   CHECK(!exception.IsEmpty());
 
   // https://html.spec.whatwg.org/C/#report-the-error
-  v8::Local<v8::Message> message =
-      v8::Exception::CreateMessage(isolate, exception);
+  ReportException(isolate, exception,
+                  v8::Exception::CreateMessage(isolate, exception));
+}
+
+void V8ScriptRunner::ReportException(v8::Isolate* isolate,
+                                     v8::Local<v8::Value> exception,
+                                     v8::Local<v8::Message> message) {
+  CHECK(!exception.IsEmpty());
+
+  // https://html.spec.whatwg.org/C/#report-the-error
+  //
+  // `v8::TryCatch::Message()` can be empty, e.g. if message capture was
+  // disabled on an inner `TryCatch` that rethrew. Fall back to computing one
+  // here rather than reporting nothing.
+  if (message.IsEmpty()) {
+    message = v8::Exception::CreateMessage(isolate, exception);
+  }
   if (IsMainThread())
     V8Initializer::MessageHandlerInMainThread(message, exception);
   else

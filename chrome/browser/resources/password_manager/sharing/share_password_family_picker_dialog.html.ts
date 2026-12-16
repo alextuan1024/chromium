@@ -8,7 +8,7 @@ import type {SharePasswordFamilyPickerDialogElement} from './share_password_fami
 
 export function getHtml(this: SharePasswordFamilyPickerDialogElement) {
   return html`<!--_html_template_start_-->
-<cr-dialog id="dialog" close-text="$i18n{close}" show-on-attach>
+<cr-dialog id="dialog" show-on-attach>
   <div slot="title">
     <share-password-dialog-header id="header">
       ${this.dialogTitle}
@@ -46,7 +46,7 @@ export function getHtml(this: SharePasswordFamilyPickerDialogElement) {
       <!-- lit-template-format-off -->
       <a href="$i18n{familyGroupViewURL}" target="_blank" id="viewFamily"
           @click="${this.onViewFamilyClick_}">
-        $i18n{sharePasswordViewFamily}</a><span> • </span><span>${this.accountEmail}</span>
+        $i18n{sharePasswordViewFamily}</a><span> &#x2022; </span><span>${this.accountEmail}</span>
       <!-- lit-template-format-on -->
     </div>
   </div>

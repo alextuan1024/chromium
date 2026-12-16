@@ -20,6 +20,7 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/notreached.h"
 #include "base/observer_list.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/sequenced_task_runner.h"
@@ -213,6 +214,20 @@ void MaybeClearAccountKeyedPreferences(
     user_settings.KeepAccountSettingsPrefsOnlyForUsers(gaia_ids);
   }
 #endif  // !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_ANDROID)
+}
+
+void RecordCanEnrollOutcomeAndRunCallback(
+    base::OnceCallback<void(bool)> callback,
+    SyncTrustedVaultCanEnrollOutcome outcome) {
+  base::UmaHistogramEnumeration("Sync.TrustedVaultCanEnrollOutcome", outcome);
+  std::move(callback).Run(outcome ==
+                          SyncTrustedVaultCanEnrollOutcome::kEligible);
+}
+
+void RecordEnrollOutcomeAndRunCallback(base::OnceCallback<void(bool)> callback,
+                                       SyncTrustedVaultEnrollOutcome outcome) {
+  base::UmaHistogramEnumeration("Sync.TrustedVaultEnrollOutcome", outcome);
+  std::move(callback).Run(outcome == SyncTrustedVaultEnrollOutcome::kSuccess);
 }
 
 }  // namespace
@@ -786,7 +801,14 @@ std::unique_ptr<SyncEngine> SyncServiceImpl::ResetEngine(
 #if BUILDFLAG(IS_ANDROID)
 base::android::ScopedJavaLocalRef<jobject> SyncServiceImpl::GetJavaObject() {
   if (!sync_service_android_) {
-    sync_service_android_ = std::make_unique<SyncServiceAndroidBridge>(this);
+    // Not `identity_manager_`, which is null if local sync is enabled: the Java
+    // counterpart needs the accounts regardless of that.
+    // TODO(crbug.com/493130564): Move the Android account-settings prefs
+    // cleanup into native `SyncServiceImpl` once
+    // `kMakeIdentityManagerSourceOfAccountsPart2` launches and
+    // `RefreshTokensLoadingState` is moved to native (crbug.com/572579970).
+    sync_service_android_ = std::make_unique<SyncServiceAndroidBridge>(
+        this, sync_client_->GetIdentityManager());
   }
   return sync_service_android_->GetJavaObject();
 }
@@ -1304,7 +1326,7 @@ void SyncServiceImpl::OnConfigureDone(
   // Update configured data types and start handling incoming invalidations. The
   // order is important to guarantee that data types are configured to prevent
   // filtering out invalidations.
-  UpdateDataTypesForInvalidations();
+  UpdateInterestedDataTypes();
   engine_->StartHandlingInvalidations();
 
   if (migrator_.get() && migrator_->state() != BackendMigrator::IDLE) {
@@ -1508,15 +1530,45 @@ bool SyncServiceImpl::IsCustomPassphraseAllowed() const {
   return sync_client_->IsCustomPassphraseAllowed();
 }
 
-void SyncServiceImpl::IsTrustedVaultEnrollmentPossible(
-    base::OnceCallback<void(bool)> callback) const {
+bool SyncServiceImpl::IsTrustedVaultPassphraseAllowed() const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!SatisfiesLocalTrustedVaultEnrollmentPrerequisites()) {
+  return !GetLocalTrustedVaultEnrollmentIneligibilityReason(
+              /*require_active_transport=*/false)
+              .has_value();
+}
+
+void SyncServiceImpl::IsTrustedVaultEnrollmentPossible(
+    base::OnceCallback<void(bool)> callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  std::optional<TrustedVaultEnrollmentIneligibilityReason>
+      ineligibility_reason = GetLocalTrustedVaultEnrollmentIneligibilityReason(
+          /*require_active_transport=*/true);
+  if (ineligibility_reason.has_value()) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(std::move(callback), false));
+        FROM_HERE, base::BindOnce(&RecordCanEnrollOutcomeAndRunCallback,
+                                  std::move(callback),
+                                  ToCanEnrollOutcome(*ineligibility_reason)));
     return;
   }
-  crypto_.IsTrustedVaultEnrollmentPossible(std::move(callback));
+  crypto_.IsTrustedVaultEnrollmentPossible(base::BindOnce(
+      &RecordCanEnrollOutcomeAndRunCallback, std::move(callback)));
+}
+
+void SyncServiceImpl::EnrollInTrustedVault(
+    base::OnceCallback<void(bool)> callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  std::optional<TrustedVaultEnrollmentIneligibilityReason>
+      ineligibility_reason = GetLocalTrustedVaultEnrollmentIneligibilityReason(
+          /*require_active_transport=*/true);
+  if (ineligibility_reason.has_value()) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&RecordEnrollOutcomeAndRunCallback, std::move(callback),
+                       ToEnrollOutcome(*ineligibility_reason)));
+    return;
+  }
+  crypto_.EnrollInTrustedVault(
+      base::BindOnce(&RecordEnrollOutcomeAndRunCallback, std::move(callback)));
 }
 
 SyncPrefs::SyncAccountState SyncServiceImpl::GetSyncAccountStateForPrefs()
@@ -1871,7 +1923,7 @@ bool SyncServiceImpl::UseTransportOnlyMode() const {
   return !IsSyncFeatureEnabled() && !IsLocalSyncEnabled();
 }
 
-void SyncServiceImpl::UpdateDataTypesForInvalidations() {
+void SyncServiceImpl::UpdateInterestedDataTypes() {
   // Wait for configuring data types. This is needed to consider proxy types
   // which become known during configuration.
   if (!data_type_manager_ ||
@@ -1995,35 +2047,30 @@ void SyncServiceImpl::OnAccountsInCookieUpdated(
 
 void SyncServiceImpl::OnPrimaryAccountChanged(
     const signin::PrimaryAccountChangeEvent& event_details) {
-  // When setting the primary account (at either ConsentLevel), record metrics.
-  for (signin::ConsentLevel consent_level :
-       {signin::ConsentLevel::kSignin, signin::ConsentLevel::kSync}) {
-    switch (event_details.GetEventTypeFor(consent_level)) {
-      case signin::PrimaryAccountChangeEvent::Type::kNone:
-      case signin::PrimaryAccountChangeEvent::Type::kCleared:
-        break;
-      case signin::PrimaryAccountChangeEvent::Type::kSet:
-        CHECK(event_details.GetSetPrimaryAccountAccessPoint().has_value());
-        signin_metrics::AccessPoint access_point =
-            event_details.GetSetPrimaryAccountAccessPoint().value();
+  switch (event_details.GetEventTypeFor(signin::ConsentLevel::kSignin)) {
+    case signin::PrimaryAccountChangeEvent::Type::kNone:
+      break;
+    case signin::PrimaryAccountChangeEvent::Type::kSet: {
+      CHECK(event_details.GetSetPrimaryAccountAccessPoint().has_value());
+      signin_metrics::AccessPoint access_point =
+          event_details.GetSetPrimaryAccountAccessPoint().value();
 
-        // The history opt-in state can only be queried after sync's internal
-        // account state has been updated. That may or may not have happened
-        // yet; depends on the order of IdentityManager observers
-        // (SyncServiceImpl vs SyncAuthManager).
-        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE,
-            base::BindOnce(
-                &SyncServiceImpl::RecordHistoryOptInStateOnSigninHistograms,
-                weak_factory_.GetWeakPtr(), access_point, consent_level));
+      // The history opt-in state can only be queried after sync's internal
+      // account state has been updated. That may or may not have happened
+      // yet; depends on the order of IdentityManager observers
+      // (SyncServiceImpl vs SyncAuthManager).
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              &SyncServiceImpl::RecordHistoryOptInStateOnSigninHistograms,
+              weak_factory_.GetWeakPtr(), access_point));
+      break;
     }
-  }
-
-  if (event_details.GetEventTypeFor(signin::ConsentLevel::kSignin) ==
-      signin::PrimaryAccountChangeEvent::Type::kCleared) {
-    MaybeClearAccountKeyedPreferences(
-        identity_manager_, identity_manager_->GetAccountsInCookieJar(),
-        *user_settings_);
+    case signin::PrimaryAccountChangeEvent::Type::kCleared:
+      MaybeClearAccountKeyedPreferences(
+          identity_manager_, identity_manager_->GetAccountsInCookieJar(),
+          *user_settings_);
+      break;
   }
 }
 
@@ -2161,7 +2208,8 @@ SyncService::DataTypeDownloadStatus SyncServiceImpl::GetDownloadStatusFor(
     return DataTypeDownloadStatus::kWaitingForUpdates;
   }
 
-  if (!engine_->GetDetailedStatus().notifications_enabled) {
+  if (!engine_->GetDetailedStatus().notifications_enabled ||
+      !engine_->IsInitialInvalidationConnectionReady()) {
     DVLOG(1) << "Waiting for invalidations to be initialized";
     return DataTypeDownloadStatus::kWaitingForUpdates;
   }
@@ -2231,7 +2279,7 @@ void SyncServiceImpl::SetInvalidationsForSessionsEnabled(bool enabled) {
           kAlwaysRegisterSessionsInvalidationsAndroid)) {
     return;
   }
-  UpdateDataTypesForInvalidations();
+  UpdateInterestedDataTypes();
 }
 #endif  // BUILDFLAG(IS_ANDROID)
 
@@ -2408,10 +2456,9 @@ void SyncServiceImpl::RemoveClientFromServer() const {
 }
 
 void SyncServiceImpl::RecordHistoryOptInStateOnSigninHistograms(
-    signin_metrics::AccessPoint access_point,
-    signin::ConsentLevel consent_level) {
+    signin_metrics::AccessPoint access_point) {
   signin_metrics::RecordHistoryOptInStateOnSignin(
-      access_point, consent_level,
+      access_point,
       user_settings_->GetSelectedTypes().Has(UserSelectableType::kHistory));
 }
 
@@ -2505,25 +2552,112 @@ void SyncServiceImpl::GetLocalDataDescriptionsImpl(
   data_type_manager_->GetLocalDataDescriptions(types, std::move(callback));
 }
 
-bool SyncServiceImpl::SatisfiesLocalTrustedVaultEnrollmentPrerequisites()
-    const {
+// static
+SyncTrustedVaultCanEnrollOutcome SyncServiceImpl::ToCanEnrollOutcome(
+    TrustedVaultEnrollmentIneligibilityReason reason) {
+  switch (reason) {
+    case TrustedVaultEnrollmentIneligibilityReason::kLocalSyncEnabled:
+      return SyncTrustedVaultCanEnrollOutcome::kLocalSyncEnabled;
+    case TrustedVaultEnrollmentIneligibilityReason::kNotSignedIn:
+      return SyncTrustedVaultCanEnrollOutcome::kNotSignedIn;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportPaused:
+      return SyncTrustedVaultCanEnrollOutcome::kTransportPaused;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportDisabled:
+      return SyncTrustedVaultCanEnrollOutcome::kTransportDisabled;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportInitializing:
+      return SyncTrustedVaultCanEnrollOutcome::kTransportInitializing;
+    case TrustedVaultEnrollmentIneligibilityReason::
+        kAlreadyTrustedVaultPassphrase:
+      return SyncTrustedVaultCanEnrollOutcome::kAlreadyTrustedVaultPassphrase;
+    case TrustedVaultEnrollmentIneligibilityReason::kNonKeystorePassphrase:
+      return SyncTrustedVaultCanEnrollOutcome::kNonKeystorePassphrase;
+    case TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityFalse:
+      return SyncTrustedVaultCanEnrollOutcome::kAccountCapabilityFalse;
+    case TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityUnknown:
+      return SyncTrustedVaultCanEnrollOutcome::kAccountCapabilityUnknown;
+  }
+  NOTREACHED();
+}
+
+// static
+SyncTrustedVaultEnrollOutcome SyncServiceImpl::ToEnrollOutcome(
+    TrustedVaultEnrollmentIneligibilityReason reason) {
+  switch (reason) {
+    case TrustedVaultEnrollmentIneligibilityReason::kLocalSyncEnabled:
+      return SyncTrustedVaultEnrollOutcome::kLocalSyncEnabled;
+    case TrustedVaultEnrollmentIneligibilityReason::kNotSignedIn:
+      return SyncTrustedVaultEnrollOutcome::kNotSignedIn;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportPaused:
+      return SyncTrustedVaultEnrollOutcome::kTransportPaused;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportDisabled:
+      return SyncTrustedVaultEnrollOutcome::kTransportDisabled;
+    case TrustedVaultEnrollmentIneligibilityReason::kTransportInitializing:
+      return SyncTrustedVaultEnrollOutcome::kTransportInitializing;
+    case TrustedVaultEnrollmentIneligibilityReason::
+        kAlreadyTrustedVaultPassphrase:
+      return SyncTrustedVaultEnrollOutcome::kAlreadyTrustedVaultPassphrase;
+    case TrustedVaultEnrollmentIneligibilityReason::kNonKeystorePassphrase:
+      return SyncTrustedVaultEnrollOutcome::kNonKeystorePassphrase;
+    case TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityFalse:
+      return SyncTrustedVaultEnrollOutcome::kAccountCapabilityFalse;
+    case TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityUnknown:
+      return SyncTrustedVaultEnrollOutcome::kAccountCapabilityUnknown;
+  }
+  NOTREACHED();
+}
+
+std::optional<SyncServiceImpl::TrustedVaultEnrollmentIneligibilityReason>
+SyncServiceImpl::GetLocalTrustedVaultEnrollmentIneligibilityReason(
+    bool require_active_transport) const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (IsLocalSyncEnabled() || GetTransportState() != TransportState::ACTIVE ||
-      crypto_.GetPassphraseType() != PassphraseType::kKeystorePassphrase) {
-    return false;
+  if (IsLocalSyncEnabled()) {
+    return TrustedVaultEnrollmentIneligibilityReason::kLocalSyncEnabled;
   }
   CHECK(identity_manager_);
   CoreAccountInfo primary_account = GetAccountInfo();
   if (primary_account.IsEmpty()) {
-    return false;
+    return TrustedVaultEnrollmentIneligibilityReason::kNotSignedIn;
+  }
+  if (require_active_transport) {
+    switch (GetTransportState()) {
+      case TransportState::ACTIVE:
+        break;
+      case TransportState::PAUSED:
+        return TrustedVaultEnrollmentIneligibilityReason::kTransportPaused;
+      case TransportState::DISABLED:
+        return TrustedVaultEnrollmentIneligibilityReason::kTransportDisabled;
+      case TransportState::START_DEFERRED:
+      case TransportState::INITIALIZING:
+      case TransportState::PENDING_DESIRED_CONFIGURATION:
+      case TransportState::CONFIGURING:
+        return TrustedVaultEnrollmentIneligibilityReason::
+            kTransportInitializing;
+    }
+  }
+  std::optional<PassphraseType> passphrase_type = crypto_.GetPassphraseType();
+  if (passphrase_type == PassphraseType::kTrustedVaultPassphrase) {
+    return TrustedVaultEnrollmentIneligibilityReason::
+        kAlreadyTrustedVaultPassphrase;
+  }
+  if (passphrase_type != PassphraseType::kKeystorePassphrase) {
+    return TrustedVaultEnrollmentIneligibilityReason::kNonKeystorePassphrase;
   }
   AccountInfo account_info =
       identity_manager_->FindExtendedAccountInfo(primary_account);
   if (account_info.IsEmpty()) {
-    return false;
+    return TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityUnknown;
   }
-  return account_info.GetAccountCapabilities()
-             .is_trusted_vault_passphrase_eligible() == signin::Tribool::kTrue;
+  switch (account_info.GetAccountCapabilities()
+              .is_trusted_vault_passphrase_eligible()) {
+    case signin::Tribool::kTrue:
+      return std::nullopt;
+    case signin::Tribool::kFalse:
+      return TrustedVaultEnrollmentIneligibilityReason::kAccountCapabilityFalse;
+    case signin::Tribool::kUnknown:
+      return TrustedVaultEnrollmentIneligibilityReason::
+          kAccountCapabilityUnknown;
+  }
+  NOTREACHED();
 }
 
 void SyncServiceImpl::TriggerLocalDataMigration(DataTypeSet types) {

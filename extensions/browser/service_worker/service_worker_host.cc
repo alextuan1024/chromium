@@ -27,6 +27,7 @@
 #include "extensions/common/api/messaging/port_context.h"
 #include "extensions/common/api/messaging/signing_certificate.h"
 #include "extensions/common/constants.h"
+#include "extensions/common/mojom/extra_response_data.mojom.h"
 #include "extensions/common/mojom/frame.mojom.h"
 #include "extensions/common/mojom/response_wrapper.mojom.h"
 #include "extensions/common/permissions/permissions_data.h"
@@ -294,15 +295,6 @@ void ServiceWorkerHost::RequestWorker(mojom::RequestParamsPtr params,
       std::move(callback));
 }
 
-void ServiceWorkerHost::WorkerResponseAck(const base::Uuid& request_uuid) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!GetBrowserContext()) {
-    return;
-  }
-
-  dispatcher_->ProcessResponseAck(request_uuid);
-}
-
 content::BrowserContext* ServiceWorkerHost::GetBrowserContext() {
   return render_process_host_->GetBrowserContext();
 }
@@ -417,6 +409,23 @@ void ServiceWorkerHost::OpenChannelToTab(
       browser_context, worker_id_, port_id, tab_id, frame_id,
       document_id ? *document_id : std::string(), channel_type, channel_name,
       std::move(port), std::move(port_host));
+}
+
+void ServiceWorkerHost::OpenChannelToDriver(
+    const PortId& port_id,
+    mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
+    mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>
+        port_host) {
+  TRACE_EVENT("extensions", "ServiceWorkerHost::OpenChannelToDriver",
+              ChromeTrackEvent::kRenderProcessHost, *render_process_host_);
+  content::BrowserContext* browser_context = GetBrowserContext();
+  if (!browser_context) {
+    return;
+  }
+
+  MessageServiceApi::GetMessageService()->OpenChannelToDriver(
+      browser_context, worker_id_, port_id, std::move(port),
+      std::move(port_host));
 }
 
 void ServiceWorkerHost::Destroy() {

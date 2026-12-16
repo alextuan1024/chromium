@@ -26,7 +26,6 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.annotation.Config;
 
-import org.chromium.base.Token;
 import org.chromium.base.supplier.LazyOneshotSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.browser.tab.Tab;
@@ -53,10 +52,11 @@ import java.util.Set;
 public class UndoClosureSnapshotFactoryUnitTest {
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
 
-    private static final Token GROUP_1 = new Token(1, 1);
-    private static final Token GROUP_2 = new Token(2, 2);
+    private static final TabGroupId GROUP_1 = TabGroupId.generateNew();
+    private static final TabGroupId GROUP_2 = TabGroupId.generateNew();
 
     @Mock private LazyOneshotSupplier<Set<TabGroupId>> mLazySupplier;
+    @Mock private UndoClosureCallback mUndoCallback;
 
     @Test
     public void testNullLazyGroupIdSet() {
@@ -69,8 +69,8 @@ public class UndoClosureSnapshotFactoryUnitTest {
 
         when(mLazySupplier.get()).thenReturn(null);
         when(tabModel.getLazyAllTabGroupIds(any(), eq(true))).thenReturn(mLazySupplier);
-        when(tabModel.getTabGroupColorWithFallback(TabGroupId.fromRawToken(GROUP_1))).thenReturn(3);
-        when(tabModel.getTabGroupCollapsed(TabGroupId.fromRawToken(GROUP_1))).thenReturn(false);
+        when(tabModel.getTabGroupColorWithFallback(GROUP_1)).thenReturn(3);
+        when(tabModel.getTabGroupCollapsed(GROUP_1)).thenReturn(false);
 
         UndoClosureSnapshot snapshot =
                 UndoClosureSnapshotFactory.captureFromTabModel(
@@ -81,7 +81,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         /* tabGroupSyncService= */ null,
                         TabClosingSource.TABLET_TAB_STRIP,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         assertEquals(ClosureKind.TAB_MODEL, snapshot.kind);
         GroupData groupData = snapshot.groups.get(GROUP_1);
@@ -92,7 +92,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
         assertNull(groupData.savedTabGroupSyncId);
         assertTrue(snapshot.tabs.get(0).pinned);
         assertEquals(TabClosingSource.TABLET_TAB_STRIP, snapshot.closingSource);
-        assertNull(snapshot.undoRunnable);
+        assertNull(snapshot.undoCallback);
     }
 
     @Test
@@ -161,7 +161,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         /* tabGroupSyncService= */ null,
                         /* closingSource= */ TabClosingSource.UNKNOWN,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         verify(mLazySupplier, never()).get();
         assertTrue(snapshot.groups.isEmpty());
@@ -180,9 +180,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
         when(tab2.getTitle()).thenReturn("Tab 2");
         when(tab2.getTabGroupId()).thenReturn(GROUP_2);
 
-        when(mLazySupplier.get())
-                .thenReturn(
-                        Set.of(TabGroupId.fromRawToken(GROUP_1), TabGroupId.fromRawToken(GROUP_2)));
+        when(mLazySupplier.get()).thenReturn(Set.of(GROUP_1, GROUP_2));
         when(tabModel.getLazyAllTabGroupIds(any(), eq(true))).thenReturn(mLazySupplier);
 
         UndoClosureSnapshot snapshot =
@@ -194,7 +192,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         /* tabGroupSyncService= */ null,
                         /* closingSource= */ TabClosingSource.UNKNOWN,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         assertEquals(2, snapshot.groups.size());
         GroupData group1 = snapshot.groups.get(GROUP_1);
@@ -218,10 +216,10 @@ public class UndoClosureSnapshotFactoryUnitTest {
         when(tab2.getTitle()).thenReturn("Tab 2");
         when(tab2.getTabGroupId()).thenReturn(GROUP_2);
 
-        when(tabModel.getTabGroupTitle(TabGroupId.fromRawToken(GROUP_1))).thenReturn("Group 1");
-        when(tabModel.getTabGroupTitle(TabGroupId.fromRawToken(GROUP_2))).thenReturn(null);
-        when(tabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(GROUP_1))).thenReturn(true);
-        when(tabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(GROUP_2))).thenReturn(false);
+        when(tabModel.getTabGroupTitle(GROUP_1)).thenReturn("Group 1");
+        when(tabModel.getTabGroupTitle(GROUP_2)).thenReturn(null);
+        when(tabModel.isTabGroupHiding(GROUP_1)).thenReturn(true);
+        when(tabModel.isTabGroupHiding(GROUP_2)).thenReturn(false);
         when(mLazySupplier.get()).thenReturn(Collections.emptySet());
         when(tabModel.getLazyAllTabGroupIds(any(), eq(true))).thenReturn(mLazySupplier);
 
@@ -240,7 +238,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         syncService,
                         /* closingSource= */ TabClosingSource.UNKNOWN,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         assertEquals(2, snapshot.groups.size());
         GroupData group1 = snapshot.groups.get(GROUP_1);
@@ -294,14 +292,13 @@ public class UndoClosureSnapshotFactoryUnitTest {
         when(tabModel.indexOf(tab1)).thenReturn(4);
         when(tabModel.indexOf(tab2)).thenReturn(7);
         when(tabModel.getIndexOfTabInGroup(tab1)).thenReturn(2);
-        when(tabModel.getTabGroupTitle(TabGroupId.fromRawToken(GROUP_1))).thenReturn("Group 1");
-        when(tabModel.getTabGroupColorWithFallback(TabGroupId.fromRawToken(GROUP_1))).thenReturn(5);
-        when(tabModel.getTabGroupCollapsed(TabGroupId.fromRawToken(GROUP_1))).thenReturn(true);
-        when(tabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(GROUP_1))).thenReturn(false);
-        when(mLazySupplier.get()).thenReturn(Set.of(TabGroupId.fromRawToken(GROUP_1)));
+        when(tabModel.getTabGroupTitle(GROUP_1)).thenReturn("Group 1");
+        when(tabModel.getTabGroupColorWithFallback(GROUP_1)).thenReturn(5);
+        when(tabModel.getTabGroupCollapsed(GROUP_1)).thenReturn(true);
+        when(tabModel.isTabGroupHiding(GROUP_1)).thenReturn(false);
+        when(mLazySupplier.get()).thenReturn(Set.of(GROUP_1));
         when(tabModel.getLazyAllTabGroupIds(any(), eq(true))).thenReturn(mLazySupplier);
 
-        Runnable undoRunnable = mock(Runnable.class);
         UndoClosureSnapshot snapshot =
                 UndoClosureSnapshotFactory.captureFromTabModel(
                         tabModel,
@@ -311,7 +308,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         /* tabGroupSyncService= */ null,
                         TabClosingSource.TABLET_TAB_STRIP,
                         /* entryId= */ 42,
-                        undoRunnable);
+                        mUndoCallback);
 
         verify(tabModel, never()).getIndexOfTabInGroup(tab2);
         assertEquals(ClosureKind.TAB_MODEL, snapshot.kind);
@@ -319,7 +316,7 @@ public class UndoClosureSnapshotFactoryUnitTest {
         assertTrue(snapshot.isTabGroupSyncEnabled);
         assertEquals(42, snapshot.entryId);
         assertEquals(TabClosingSource.TABLET_TAB_STRIP, snapshot.closingSource);
-        assertSame(undoRunnable, snapshot.undoRunnable);
+        assertSame(mUndoCallback, snapshot.undoCallback);
         assertEquals(2, snapshot.tabs.size());
 
         ClosedTab closed1 = snapshot.tabs.get(0);
@@ -371,12 +368,69 @@ public class UndoClosureSnapshotFactoryUnitTest {
                         /* tabGroupSyncService= */ null,
                         TabClosingSource.UNKNOWN,
                         /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
-                        /* undoRunnable= */ null);
+                        /* undoCallback= */ null);
 
         verify(tabModel, never()).getIndexOfTabInGroup(any());
         ClosedTab closed = snapshot.tabs.get(0);
         assertEquals(TabList.INVALID_TAB_INDEX, closed.modelIndex);
         assertEquals(TabList.INVALID_TAB_INDEX, closed.indexInGroup);
         assertFalse(closed.wasSelected);
+    }
+
+    @Test
+    public void testCaptureArchivedSavedGroups() {
+        ClosedTab closedTab =
+                new ClosedTab(
+                        /* id= */ 1,
+                        "Tab 1",
+                        /* groupId= */ null,
+                        /* indexInGroup= */ TabList.INVALID_TAB_INDEX,
+                        /* modelIndex= */ 3,
+                        /* pinned= */ true,
+                        /* wasSelected= */ false);
+        UndoClosureSnapshot tabSnapshot =
+                UndoClosureSnapshot.forTabModel(
+                        List.of(closedTab),
+                        Collections.emptyMap(),
+                        /* isTabGroupSyncEnabled= */ false,
+                        /* isAllTabs= */ false,
+                        /* entryId= */ 42,
+                        TabClosingSource.UNKNOWN,
+                        /* undoCallback= */ null);
+        Runnable cleanup = mock(Runnable.class);
+        tabSnapshot.setCleanupRunnable(cleanup);
+
+        SavedTabGroup group = new SavedTabGroup();
+        group.title = "Archived Group";
+        group.savedTabs.add(new SavedTabGroupTab());
+        TabGroupSyncService service = mock(TabGroupSyncService.class);
+        when(service.getGroup("sync-id-1")).thenReturn(group);
+
+        UndoClosureSnapshot withTabs =
+                UndoClosureSnapshotFactory.captureArchivedSavedGroups(
+                        tabSnapshot, List.of("sync-id-1"), service);
+        assertEquals(ClosureKind.ARCHIVED, withTabs.kind);
+        assertEquals(List.of(closedTab), withTabs.tabs);
+        assertEquals(3, withTabs.tabs.get(0).modelIndex);
+        assertEquals(42, withTabs.entryId);
+        assertEquals(List.of("sync-id-1"), withTabs.savedTabGroupSyncIds);
+        assertEquals("Archived Group", withTabs.savedGroupTitle);
+        assertEquals(1, withTabs.savedGroupTabCount);
+        // Cleanup ownership transfers to the archived snapshot, disarming tabSnapshot.
+        tabSnapshot.cleanup();
+        verify(cleanup, never()).run();
+        withTabs.cleanup();
+        verify(cleanup).run();
+
+        UndoClosureSnapshot withoutTabs =
+                UndoClosureSnapshotFactory.captureArchivedSavedGroups(
+                        /* tabSnapshot= */ null, List.of("sync-id-1"), service);
+        assertEquals(ClosureKind.ARCHIVED, withoutTabs.kind);
+        assertTrue(withoutTabs.tabs.isEmpty());
+        assertEquals(TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID, withoutTabs.entryId);
+        assertEquals(List.of("sync-id-1"), withoutTabs.savedTabGroupSyncIds);
+        assertEquals("Archived Group", withoutTabs.savedGroupTitle);
+        assertEquals(1, withoutTabs.savedGroupTabCount);
+        withoutTabs.cleanup();
     }
 }

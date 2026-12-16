@@ -34,7 +34,6 @@
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/payments/payments_churned_users_metrics.h"
-#include "components/autofill/core/browser/ui/payments/payments_churned_users_ui_delegate.h"
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/identity_manager/account_info.h"
@@ -45,6 +44,7 @@
 #include "ui/base/page_transition_types.h"
 #include "ui/events/event.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/interaction/interaction_test_util_views.h"
 #include "ui/views/test/widget_test.h"
 
@@ -79,10 +79,8 @@ class PaymentsChurnedUsersBubbleViewsBrowserTest
         autofill::ContentAutofillClient::FromWebContents(
             browser()->GetTabStripModel()->GetActiveWebContents());
     ASSERT_TRUE(autofill_client);
-    autofill_client->GetPaymentsAutofillClient()
-        ->GetPaymentsChurnedUsersUiDelegate()
-        ->ShowPaymentsChurnedUsersUI(std::move(account_info),
-                                     std::move(closed_callback));
+    autofill_client->GetPaymentsAutofillClient()->ShowPaymentsChurnedUsersUI(
+        std::move(account_info), std::move(closed_callback));
   }
 
   bool IsIconVisible() {
@@ -547,6 +545,25 @@ IN_PROC_BROWSER_TEST_P(PaymentsChurnedUsersBubbleViewsBrowserTest,
   // A delayed `ShowConfirmationBubbleView()` call must be a no-op.
   controller->ShowConfirmationBubbleView();
   EXPECT_FALSE(controller->IsShowingBubble());
+  EXPECT_FALSE(IsIconVisible());
+}
+
+// Tests that `OnBubbleDiscarded()` hides the page action icon and runs the
+// closed callback with `kNotInteracted`.
+IN_PROC_BROWSER_TEST_P(PaymentsChurnedUsersBubbleViewsBrowserTest,
+                       OnBubbleDiscarded_HidesPageActionAndRunsCallback) {
+  base::test::TestFuture<PaymentsUiClosedReason> closed_future;
+  ShowBubble(closed_future.GetCallback());
+  ASSERT_TRUE(IsIconVisible());
+  ASSERT_FALSE(closed_future.IsReady());
+
+  PaymentsChurnedUsersBubbleController* const controller =
+      PaymentsChurnedUsersBubbleController::From(
+          *browser()->GetTabStripModel()->GetActiveTab());
+  ASSERT_TRUE(controller);
+
+  controller->OnBubbleDiscarded();
+  EXPECT_EQ(closed_future.Get(), PaymentsUiClosedReason::kNotInteracted);
   EXPECT_FALSE(IsIconVisible());
 }
 

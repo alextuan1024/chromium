@@ -157,7 +157,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.Android.WarningBypassDialog.Events"
-    enum="AndroidDownloadWarningBypassDialogEvent" expires_after="2027-04-11">
+    enum="AndroidDownloadWarningBypassDialogEvent" expires_after="2027-06-13">
   <owner>yawfrempong@google.com</owner>
   <owner>chrome-counter-abuse-alerts@google.com</owner>
   <summary>
@@ -194,7 +194,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.BandwidthOverallBytesPerSecond2" units="bytes/second"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>qinmin@chromium.org</owner>
   <summary>
     Overall bandwidth seen for a completed download. This includes all file
@@ -292,7 +292,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.Counts.{ParallelizableDownload}"
-    enum="DownloadCountType" expires_after="2027-03-14">
+    enum="DownloadCountType" expires_after="2027-05-23">
   <owner>shaktisahu@chromium.org</owner>
   <owner>yawfrempong@google.com</owner>
   <owner>clank-downloads@google.com</owner>
@@ -473,7 +473,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.History.LoadedInSession" enum="BooleanLoaded"
-    expires_after="2027-03-18">
+    expires_after="2027-05-23">
   <owner>qinmin@chromium.org</owner>
   <owner>chrome-downloads@google.com</owner>
   <summary>
@@ -483,7 +483,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.History.LoadLatency" units="ms"
-    expires_after="2027-03-18">
+    expires_after="2027-05-23">
   <owner>qinmin@chromium.org</owner>
   <owner>chrome-downloads@google.com</owner>
   <summary>
@@ -494,7 +494,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.History.LoadTrigger"
-    enum="DownloadHistoryLoadTrigger" expires_after="2027-03-18">
+    enum="DownloadHistoryLoadTrigger" expires_after="2027-05-23">
   <owner>qinmin@chromium.org</owner>
   <owner>chrome-downloads@google.com</owner>
   <summary>
@@ -504,7 +504,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.History.TimeToFirstLoad" units="ms"
-    expires_after="2027-03-18">
+    expires_after="2027-05-23">
   <owner>qinmin@chromium.org</owner>
   <owner>chrome-downloads@google.com</owner>
   <summary>
@@ -546,16 +546,6 @@ chromium-metrics-reviews@google.com.
   <owner>clank-downloads@google.com</owner>
   <summary>
     The reason that a download was interrupted. {DownloadSource}
-  </summary>
-</histogram>
-
-<histogram name="Download.Interstitial.UIAction"
-    enum="DownloadInterstitialUIAction" expires_after="2026-12-08">
-  <owner>alexmitra@chromium.org</owner>
-  <owner>clank-downloads@google.com</owner>
-  <summary>
-    Records any user action taken within a download interstitial. Download
-    interstitials are shown only on Android inside CCTs.
   </summary>
 </histogram>
 
@@ -788,16 +778,8 @@ chromium-metrics-reviews@google.com.
   <token key="Location" variants="DownloadUrlChainLengthLocation"/>
 </histogram>
 
-<histogram name="Download.NetworkConnectionType.StartNew{DownloadSource}"
-    enum="NetworkConnectionType" expires_after="2023-06-04">
-  <owner>dtrainor@chromium.org</owner>
-  <summary>
-    Network connection type when starting a new download. {DownloadSource}
-  </summary>
-</histogram>
-
 <histogram name="Download.NonDangerousDialog.Events"
-    enum="DangerousDownloadDialogEvent" expires_after="2027-04-11">
+    enum="DangerousDownloadDialogEvent" expires_after="2027-06-13">
   <owner>yawfrempong@google.com</owner>
   <owner>chrome-counter-abuse-alerts@google.com</owner>
   <summary>
@@ -808,7 +790,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.OpenDownloads.OpenWithExternalAppsSource"
-    enum="OpenDownloadWithExternalAppsSource" expires_after="2027-04-04">
+    enum="OpenDownloadWithExternalAppsSource" expires_after="2027-06-06">
   <owner>shuyng@google.com</owner>
   <owner>clank-downloads@google.com</owner>
   <summary>
@@ -882,7 +864,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Download.Progress.InfoBar.Shown"
-    enum="DownloadInfoBar.ShownState" expires_after="2027-04-11">
+    enum="DownloadInfoBar.ShownState" expires_after="2027-06-13">
   <owner>yawfrempong@google.com</owner>
   <owner>clank-downloads@google.com</owner>
   <summary>

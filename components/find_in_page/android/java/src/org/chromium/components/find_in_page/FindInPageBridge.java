@@ -19,7 +19,7 @@ import org.chromium.content_public.browser.WebContents;
 @NullMarked
 public class FindInPageBridge {
     @JniType("::find_in_page::FindInPageBridge")
-    interface NativeFindInPageBridge extends JniTypeToken {}
+    public interface NativeFindInPageBridge extends JniTypeToken {}
 
     private final JniUniquePtr<NativeFindInPageBridge> mNativeFindInPageBridge;
 
@@ -55,10 +55,10 @@ public class FindInPageBridge {
     /**
      * Stops the current find operation.
      *
-     * @param clearSelection Whether the selection on the page should be cleared.
+     * @param selectionAction The {@link SelectionAction} to take on the find selection.
      */
-    public void stopFinding(boolean clearSelection) {
-        FindInPageBridgeJni.get().stopFinding(mNativeFindInPageBridge, clearSelection);
+    public void stopFinding(@SelectionAction int selectionAction) {
+        FindInPageBridgeJni.get().stopFinding(mNativeFindInPageBridge, selectionAction);
     }
 
     /** Returns the most recent find text before the current one. */
@@ -80,7 +80,7 @@ public class FindInPageBridge {
     }
 
     @NativeMethods
-    interface Natives {
+    public interface Natives {
         JniUniquePtr<NativeFindInPageBridge> init(FindInPageBridge self, WebContents webContents);
 
         void startFinding(
@@ -89,7 +89,9 @@ public class FindInPageBridge {
                 boolean forwardDirection,
                 boolean caseSensitive);
 
-        void stopFinding(JniPtr<NativeFindInPageBridge> self, boolean clearSelection);
+        void stopFinding(
+                JniPtr<NativeFindInPageBridge> self,
+                @JniType("find_in_page::SelectionAction") @SelectionAction int selectionAction);
 
         String getPreviousFindText(JniPtr<NativeFindInPageBridge> self);
 

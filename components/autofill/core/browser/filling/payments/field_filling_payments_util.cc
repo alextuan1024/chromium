@@ -20,6 +20,7 @@
 #include "base/containers/flat_map.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
+#include "base/i18n/language_tag.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -53,7 +54,7 @@ namespace {
 // heuristics are run to cover all observed cases.
 std::optional<SelectOption> GetExpirationMonthSelectControlValue(
     const std::u16string& value,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::span<const SelectOption> field_options,
     std::string* failure_to_fill) {
   // |value| is defined to be between 1 and 12, inclusively.
@@ -234,7 +235,7 @@ std::u16string GetCreditCardNumberForInput(
     const CreditCard& credit_card,
     size_t card_number_offset,
     uint64_t field_max_length,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     mojom::ActionPersistence action_persistence) {
   std::u16string value;
   if (action_persistence == mojom::ActionPersistence::kPreview) {
@@ -389,7 +390,7 @@ std::u16string GetExpirationDateForInput(const CreditCard& credit_card,
 // into the input `field`.
 std::u16string GetFillingValueForCreditCardForInput(
     const CreditCard& credit_card,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     mojom::ActionPersistence action_persistence,
     const AutofillField& field,
     bool is_cvc_filling_supported,
@@ -442,7 +443,7 @@ std::u16string ReplaceDigitsWithCenterDots(std::u16string value) {
 // preview into `field`.
 std::u16string GetValueForVirtualCardInputPreview(
     const CreditCard& virtual_card,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     const AutofillField& field,
     std::string* failure_to_fill) {
   CHECK_EQ(virtual_card.record_type(), CreditCard::RecordType::kVirtualCard);
@@ -474,7 +475,7 @@ std::u16string GetValueForVirtualCardInputPreview(
 
 std::optional<SelectOption> GetFillingOptionForCreditCardSelectControl(
     const std::u16string& value,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     const AutofillField& field,
     std::string* failure_to_fill) {
   switch (field.Type().GetCreditCardType()) {
@@ -504,12 +505,25 @@ bool HasSwappableCreditCardType(const AutofillField& field) {
 
 FillingValueAndType GetFillingValueAndTypeForCreditCard(
     const CreditCard& credit_card,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     mojom::ActionPersistence action_persistence,
     const AutofillField& field,
     bool is_cvc_filling_supported,
     std::string* failure_to_fill) {
-  if (field.Type().GetCreditCardType() == UNKNOWN_TYPE) {
+  const FieldType field_type = field.Type().GetCreditCardType();
+  if (field_type == UNKNOWN_TYPE) {
+    return {};
+  }
+  // `<input type="date">` requires a full YYYY-MM-DD date, which credit cards
+  // do not have. `<input type="month">` only accepts YYYY-MM expiration dates
+  // and must not be filled with or attributed to non-expiration types.
+  if (field.form_control_type() == FormControlType::kInputDate ||
+      (field.form_control_type() == FormControlType::kInputMonth &&
+       !data_util::IsCreditCardExpirationType(field_type))) {
+    if (failure_to_fill) {
+      *failure_to_fill +=
+          "Form control type is incompatible with credit card field type. ";
+    }
     return {};
   }
 
@@ -521,7 +535,7 @@ FillingValueAndType GetFillingValueAndTypeForCreditCard(
           : GetFillingValueForCreditCardForInput(
                 credit_card, app_locale, action_persistence, field,
                 is_cvc_filling_supported, failure_to_fill),
-      field.Type().GetCreditCardType());
+      field_type);
 
   if (field.IsSelectElement() && !filling_value_and_type.value.empty()) {
     std::optional<SelectOption> select_control_option =
@@ -543,8 +557,7 @@ bool WillFillCreditCardNumberOrCvc(
     base::span<const std::unique_ptr<AutofillField>> fields,
     const AutofillField& trigger_field,
     AutofillTriggerSource trigger_source,
-    bool card_has_cvc,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+    bool card_has_cvc) {
   FieldTypeSet fillable_field_types({CREDIT_CARD_NUMBER});
   // Add CVC field types to `fillable_field_types` if CVC storage is enabled and
   // the card to be filled has a CVC saved.
@@ -571,7 +584,7 @@ bool WillFillCreditCardNumberOrCvc(
                    *field, trigger_field,
                    FormFiller::RefillOptions::NotRefill(), type_count,
                    /*blocked_fields=*/{}, FillingProduct::kCreditCard,
-                   trigger_source, ac_unrecognized_behavior)
+                   trigger_source)
                    .empty();
       };
 

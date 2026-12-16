@@ -14,7 +14,6 @@ import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.junit.Assert.assertEquals;
-import static org.mockito.ArgumentMatchers.matches;
 
 import static org.chromium.base.ThreadUtils.runOnUiThreadBlocking;
 
@@ -25,6 +24,7 @@ import androidx.test.filters.SmallTest;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.RuleChain;
 import org.junit.runner.RunWith;
 
 import org.chromium.base.DeviceInfo;
@@ -37,9 +37,10 @@ import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.sync.SyncTestRule;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.util.BookmarkTestRule;
 import org.chromium.chrome.test.util.BookmarkTestUtil;
 import org.chromium.components.browser_ui.widget.RecyclerViewTestUtils;
@@ -56,22 +57,37 @@ import org.chromium.url.GURL;
     ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_DIALOG
 })
 public class AccountBookmarkTest {
-    @Rule public SyncTestRule mSyncTestRule = new SyncTestRule();
-    @Rule public BookmarkTestRule mBookmarkTestRule = new BookmarkTestRule();
+    public final SyncTestRule mSyncTestRule = new SyncTestRule();
+
+    public final FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
+
+    public final BookmarkTestRule mBookmarkTestRule = new BookmarkTestRule();
+
+    @Rule
+    public final RuleChain mRuleChain =
+            RuleChain.outerRule(mSyncTestRule).around(mCtaTestRule).around(mBookmarkTestRule);
 
     private BookmarkManagerCoordinator mBookmarkManagerCoordinator;
     private BookmarkModel mBookmarkModel;
 
     @Before
     public void setUp() throws Exception {
+        mCtaTestRule.startOnBlankPage();
         mBookmarkModel =
                 runOnUiThreadBlocking(
-                        () ->
-                                BookmarkModel.getForProfile(
-                                        ProfileManager.getLastUsedRegularProfile()));
+                        () -> BookmarkModel.getForProfile(mCtaTestRule.getProfile(false)));
         mSyncTestRule.setUpAccountAndSignInForTesting();
         mBookmarkManagerCoordinator =
-                mBookmarkTestRule.showBookmarkManager(mSyncTestRule.getActivity());
+                mBookmarkTestRule.showBookmarkManager(mCtaTestRule.getActivity());
+        // Disable animations so change animations don't keep a stale ViewHolder next to the
+        // rebound "Mobile bookmarks" row during root refreshes after sign-in, which makes row
+        // matchers ambiguous.
+        runOnUiThreadBlocking(
+                () ->
+                        mBookmarkManagerCoordinator
+                                .getRecyclerViewForTesting()
+                                .setItemAnimator(null));
     }
 
     @Test

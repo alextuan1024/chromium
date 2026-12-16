@@ -26,8 +26,7 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.glic.GlicEnabling;
 import org.chromium.chrome.browser.glic.R;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
@@ -40,6 +39,8 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetType;
 import org.chromium.components.feature_engagement.EventConstants;
 import org.chromium.components.feature_engagement.FeatureConstants;
 import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.widget.ButtonCompat;
 
 import java.lang.annotation.Retention;
@@ -152,13 +153,13 @@ public class GlicPromoCoordinator {
             return null;
         }
 
-        boolean hasEvaluatedGlicPromo =
-                ChromeSharedPreferences.getInstance()
-                        .contains(ChromePreferenceKeys.GLIC_PROMO_ACCEPTED);
+        // The promo state is shared with incognito, so use the original profile's prefs.
+        Profile originalProfile = profile.getOriginalProfile();
+        PrefService prefService = UserPrefs.get(originalProfile);
+        boolean hasEvaluatedGlicPromo = prefService.hasPrefPath(Pref.GLIC_PROMO_ACCEPTED);
 
         if (!GlicEnabling.isEnabledByFlags() && hasEvaluatedGlicPromo) {
-            ChromeSharedPreferences.getInstance()
-                    .removeKey(ChromePreferenceKeys.GLIC_PROMO_ACCEPTED);
+            prefService.clearPref(Pref.GLIC_PROMO_ACCEPTED);
             return null;
         }
 
@@ -179,9 +180,11 @@ public class GlicPromoCoordinator {
             return null;
         }
         boolean isGlicPinned =
-                AdaptiveToolbarPrefs.getCustomizationSetting() == AdaptiveToolbarButtonVariant.GLIC;
+                AdaptiveToolbarPrefs.getCustomizationSetting(originalProfile)
+                        == AdaptiveToolbarButtonVariant.GLIC;
         boolean isToolbarPinned =
-                AdaptiveToolbarPrefs.getCustomizationSetting() != AdaptiveToolbarButtonVariant.AUTO;
+                AdaptiveToolbarPrefs.getCustomizationSetting(originalProfile)
+                        != AdaptiveToolbarButtonVariant.AUTO;
         // We use wouldTriggerHelpUi and notifyEvent manually instead of shouldTriggerHelpUi
         // to avoid locking the IPH session and blocking other IPHs from showing.
         Tracker tracker = TrackerFactory.getTrackerForProfile(profile);
@@ -196,7 +199,7 @@ public class GlicPromoCoordinator {
         //    manually customized the toolbar with a different button (to avoid overriding
         //    the user's explicit preference).
         if (isGlicPinned || (shouldPinGlic && !isToolbarPinned)) {
-            enableGlicButton();
+            enableGlicButton(originalProfile);
             return null;
         }
 
@@ -205,15 +208,14 @@ public class GlicPromoCoordinator {
             return null;
         }
 
-        return showPromo(activity, bottomSheetController);
+        return showPromo(activity, originalProfile, bottomSheetController);
     }
 
     private static GlicPromoCoordinator showPromo(
-            Activity activity, BottomSheetController bottomSheetController) {
-        ChromeSharedPreferences.getInstance()
-                .writeBoolean(ChromePreferenceKeys.GLIC_PROMO_ACCEPTED, false);
+            Activity activity, Profile profile, BottomSheetController bottomSheetController) {
+        UserPrefs.get(profile).setBoolean(Pref.GLIC_PROMO_ACCEPTED, false);
 
-        Runnable onAccepted = GlicPromoCoordinator::enableGlicButton;
+        Runnable onAccepted = () -> enableGlicButton(profile);
         Runnable onDismissed = CallbackUtils.emptyRunnable();
 
         GlicPromoCoordinator coordinator =
@@ -222,10 +224,10 @@ public class GlicPromoCoordinator {
         return coordinator;
     }
 
-    private static void enableGlicButton() {
-        ChromeSharedPreferences.getInstance()
-                .writeBoolean(ChromePreferenceKeys.GLIC_PROMO_ACCEPTED, true);
-        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(AdaptiveToolbarButtonVariant.GLIC);
+    private static void enableGlicButton(Profile profile) {
+        UserPrefs.get(profile).setBoolean(Pref.GLIC_PROMO_ACCEPTED, true);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                profile, AdaptiveToolbarButtonVariant.GLIC);
     }
 
     @NullMarked

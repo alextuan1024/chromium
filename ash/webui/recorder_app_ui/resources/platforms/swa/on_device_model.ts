@@ -6,11 +6,7 @@ import type {LoadModelResult, Model, ModelResponse, ModelState} from '../../core
 import {ModelExecutionError, ModelLoader as ModelLoaderBase, ModelLoadError} from '../../core/on_device_model/types.js';
 import {signal} from '../../core/reactive/signal.js';
 import type {LanguageCode} from '../../core/soda/language_info.js';
-import {
-  assertExhaustive,
-  assertExists,
-  assertNotReached,
-} from '../../core/utils/assert.js';
+import {assertExists, assertNotReached, assertNotReachedCase} from '../../core/utils/assert.js';
 import {
   chunkContentByWord,
 } from '../../core/utils/utils.js';
@@ -432,7 +428,7 @@ export function mojoModelStateToModelState(state: MojoModelState): ModelState {
         `Got MIN_VALUE or MAX_VALUE from mojo ModelStateType: ${state.type}`,
       );
     default:
-      assertExhaustive(state.type);
+      assertNotReachedCase(state.type);
   }
 }
 
@@ -445,14 +441,14 @@ function mojoLoadModelResultToModelLoadError(result: MojoLoadModelResult):
     case MojoLoadModelResult.kCrosNeedReboot:
       return ModelLoadError.NEEDS_REBOOT;
     case MojoLoadModelResult.kSuccess:
-      return assertNotReached(`Try transforming success load result to error`);
+      return assertNotReached('Try transforming success load result to error');
     case MojoLoadModelResult.MIN_VALUE:
     case MojoLoadModelResult.MAX_VALUE:
       return assertNotReached(
         `Got MIN_VALUE or MAX_VALUE from mojo LoadModelResult: ${result}`,
       );
     default:
-      assertExhaustive(result);
+      assertNotReachedCase(result);
   }
 }
 

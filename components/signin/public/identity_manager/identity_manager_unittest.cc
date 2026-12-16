@@ -5,6 +5,7 @@
 #include "components/signin/public/identity_manager/identity_manager.h"
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -43,6 +44,7 @@
 #include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/base/test_signin_client.h"
 #include "components/signin/public/identity_manager/access_token_info.h"
+#include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/accounts_cookie_mutator.h"
 #include "components/signin/public/identity_manager/device_accounts_synchronizer.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
@@ -427,7 +429,7 @@ class IdentityManagerTest : public testing::Test {
     init_params.primary_account_mutator =
         std::make_unique<PrimaryAccountMutatorImpl>(
             account_tracker_service.get(), primary_account_manager.get(),
-            &pref_service_, &signin_client_);
+            &pref_service_);
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
     init_params.device_accounts_synchronizer =
@@ -2344,9 +2346,9 @@ TEST_F(IdentityManagerTest, FindExtendedAccountInfo) {
   ASSERT_EQ(account_info.account_id, account_id);
 
   // FindExtendedAccountInfo() returns extended account information if the
-  // account is known.
-  SetRefreshTokenForAccount(identity_manager(), account_info.account_id,
-                            "token");
+  // account is known, even if the account has no refresh token.
+  ASSERT_FALSE(
+      identity_manager()->HasAccountWithRefreshToken(account_info.account_id));
   const AccountInfo extended_account_info =
       identity_manager()->FindExtendedAccountInfo(account_info);
   EXPECT_TRUE(!extended_account_info.IsEmpty());
@@ -2370,9 +2372,10 @@ TEST_F(IdentityManagerTest, FindExtendedAccountInfoByAccountId) {
           account_info.account_id);
   EXPECT_TRUE(maybe_account_info.IsEmpty());
 
-  // Account is known.
+  // Account is known. It has no refresh token.
   const CoreAccountId account_id =
       account_tracker()->SeedAccountInfo(account_info.gaia, account_info.email);
+  ASSERT_FALSE(identity_manager()->HasAccountWithRefreshToken(account_id));
   maybe_account_info = identity_manager()->FindExtendedAccountInfoByAccountId(
       account_info.account_id);
   EXPECT_FALSE(maybe_account_info.IsEmpty());
@@ -2396,9 +2399,10 @@ TEST_F(IdentityManagerTest, FindExtendedAccountInfoByEmailAddress) {
           account_info.email);
   EXPECT_TRUE(maybe_account_info.IsEmpty());
 
-  // Account is known.
+  // Account is known. It has no refresh token.
   const CoreAccountId account_id =
       account_tracker()->SeedAccountInfo(account_info.gaia, account_info.email);
+  ASSERT_FALSE(identity_manager()->HasAccountWithRefreshToken(account_id));
   maybe_account_info =
       identity_manager()->FindExtendedAccountInfoByEmailAddress(
           account_info.email);
@@ -2422,9 +2426,10 @@ TEST_F(IdentityManagerTest, FindExtendedAccountInfoByGaiaId) {
       identity_manager()->FindExtendedAccountInfoByGaiaId(account_info.gaia);
   EXPECT_TRUE(maybe_account_info.IsEmpty());
 
-  // Account is known.
+  // Account is known. It has no refresh token.
   const CoreAccountId account_id =
       account_tracker()->SeedAccountInfo(account_info.gaia, account_info.email);
+  ASSERT_FALSE(identity_manager()->HasAccountWithRefreshToken(account_id));
   maybe_account_info =
       identity_manager()->FindExtendedAccountInfoByGaiaId(account_info.gaia);
   EXPECT_FALSE(maybe_account_info.IsEmpty());
@@ -2603,6 +2608,30 @@ TEST_F(IdentityManagerTest, BatchOfPrimaryAccountChanges) {
   EXPECT_EQ(identity_manager_observer()
                 ->GetOnEndBatchOfPrimaryAccountChangesCalledCount(),
             2ul);
+}
+
+// Checks that `FindAccountInfoOnDeviceByGaiaId()` returns information about the
+// account when the account is on the device.
+TEST_F(IdentityManagerTest, FindAccountInfoOnDeviceByGaiaIdFound) {
+  SetRefreshTokenForPrimaryAccount(identity_manager());
+
+  const CoreAccountInfo primary_info =
+      identity_manager()->GetPrimaryAccountInfo(ConsentLevel::kSignin);
+  const GaiaId& primary_gaia_id = primary_info.gaia;
+  const std::optional<AccountInfo> found =
+      identity_manager()->FindAccountInfoOnDeviceByGaiaId(primary_gaia_id);
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(primary_gaia_id, found->GetGaiaId());
+}
+
+// Checks that `FindAccountInfoOnDeviceByGaiaId()` returns `std::nullopt` when
+// the Gaia ID is not on the device.
+TEST_F(IdentityManagerTest, FindAccountInfoOnDeviceByGaiaIdMissing) {
+  SetRefreshTokenForPrimaryAccount(identity_manager());
+  const GaiaId unknown_gaia_id("unknown_gaia_id");
+  EXPECT_FALSE(identity_manager()
+                   ->FindAccountInfoOnDeviceByGaiaId(unknown_gaia_id)
+                   .has_value());
 }
 #endif  // BUILDFLAG(IS_IOS)
 

@@ -1,0 +1,110 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//components/enterprise/buildflags/buildflags.gni")
+
+assert(!is_android)
+
+source_set("browser") {
+  public = [
+    "selection_action_provider.h",
+    "text_selection_service.h",
+    "text_selection_service_factory.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/text_selection:classifier",
+    "//components/keyed_service/core",
+  ]
+}
+
+source_set("impl") {
+  visibility = [
+    ":*",
+    "//chrome/browser",
+  ]
+  friend = [ ":unit_tests" ]
+  public = []
+
+  sources = [
+    "convert_for_me_action_provider.cc",
+    "convert_for_me_action_provider.h",
+    "selection_action_provider.cc",
+    "text_selection_service.cc",
+    "text_selection_service_factory.cc",
+  ]
+
+  deps = [
+    ":browser",
+    "//base",
+    "//base:i18n",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/text_selection:classifier",
+    "//chrome/browser/text_selection:features",
+    "//components/enterprise/buildflags",
+    "//components/tabs:public",
+    "//content/public/browser",
+    "//ui/base",
+    "//ui/base/clipboard",
+    "//ui/base/data_transfer_policy",
+    "//ui/gfx",
+    "//ui/strings:ui_strings",
+  ]
+
+  if (enterprise_data_controls) {
+    deps += [ "//chrome/browser/enterprise" ]
+  }
+}
+
+source_set("unit_tests") {
+  testonly = true
+
+  sources = [
+    "convert_for_me_action_provider_unittest.cc",
+    "text_selection_service_unittest.cc",
+  ]
+
+  deps = [
+    ":browser",
+    ":impl",
+    "//base",
+    "//base/test:test_support",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/text_selection:classifier",
+    "//chrome/browser/text_selection:features",
+    "//chrome/test/base:chrome_render_view_host_test_harness",
+    "//components/enterprise/buildflags",
+    "//components/tabs:test_support",
+    "//content/public/browser",
+    "//content/test:test_support",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//ui/base/clipboard",
+    "//ui/base/clipboard:clipboard_test_support",
+    "//ui/base/data_transfer_policy",
+    "//ui/gfx/range",
+    "//url",
+  ]
+
+  if (enterprise_data_controls) {
+    deps += [
+      "//components/enterprise/data_controls/content/browser",
+      "//components/enterprise/data_controls/core/browser:test_support",
+      "//ui/views",
+    ]
+  }
+
+  if (enterprise_data_controls && enterprise_cloud_content_analysis) {
+    deps += [
+      "//chrome/browser/enterprise",
+      "//chrome/browser/enterprise/connectors/test:test_support",
+      "//chrome/browser/policy",
+      "//components/enterprise/connectors/core",
+      "//components/enterprise/connectors/core:cloud_content_scanning",
+      "//components/policy/core/common",
+    ]
+  }
+}

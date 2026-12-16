@@ -93,6 +93,7 @@ No se pueden guardar nuevos favoritos en tu cuenta hasta que borres algunos. Si 
 <translation id="2640367368802736659">Sugerencia para Chromium: Busca lo que ves con Google Lens</translation>
 <translation id="2650312721222849884">Para ver tus pestañas donde sea que uses Chromium, activa la sincronización</translation>
 <translation id="2684230048001240293">Establece Chromium como navegador predeterminado para sincronizar tus pestañas, información de pago y contraseñas en todos tus dispositivos</translation>
+<translation id="2718579559592158649">Realiza tareas con la navegación automática de Chromium</translation>
 <translation id="2730884209570016437">Chromium no puede utilizar tu cámara porque la está usando otra aplicación</translation>
 <translation id="2798503587425057129">Abre la Lista de lectura de Chromium.</translation>
 <translation id="28276745681323897">Puedes <ph name="BEGIN_LINK" />administrar qué datos de Chromium se guardan<ph name="END_LINK" /> en tu Cuenta de Google.
@@ -286,11 +287,11 @@ Aspectos que debes tener en cuenta:
 <translation id="6680609900732453726">Mantén la privacidad de tu navegación con la autenticación del dispositivo cuando cierres Chromium</translation>
 <translation id="6696512128741076907">Establece Chromium como el navegador predeterminado para abrir vínculos de forma instantánea desde otras apps.</translation>
 <translation id="6752854822223394465">Tu organización está configurando Chromium…</translation>
-<translation id="6777348401413221846">Video en pantalla completa sobre cómo establecer Chromium como navegador predeterminado: Abre la configuración de Chromium en iOS, presiona "App del navegador predeterminado" y selecciona Chromium.</translation>
 <translation id="6794054469102824109">Abre el juego del dinosaurio de Chromium.</translation>
 <translation id="6820823224820483452">Chromium no pudo revisar todas las contraseñas. Vuelve a intentarlo mañana.</translation>
 <translation id="6830782797004194206">Accede más rápido con Autocompletar de Chromium</translation>
 <translation id="6831043979455480757">Traducir</translation>
+<translation id="6832746847700888936">Prueba Gemini en Chromium</translation>
 <translation id="6852419005633611413">Accede a Chromium más rápido desde el Dock de la pantalla de inicio</translation>
 <translation id="6852799557929001644">Accede a tus contraseñas de Chromium y más en otras apps de este dispositivo.</translation>
 <translation id="6911341667534646387">Sigue usando los datos de Chromium en tu Cuenta de Google</translation>
@@ -321,6 +322,7 @@ Solo alguien con tu frase de contraseña puede leer los datos encriptados. Googl
 <translation id="7531461704633548377">De Chromium</translation>
 <translation id="7554983317097061001">Sugerencia para Chromium: Mueve Chromium al Dock</translation>
 <translation id="7576863740961052505">Administrar la configuración de Chromium</translation>
+<translation id="7656340475565475526">Deja que Chromium navegue por ti</translation>
 <translation id="7674213385180944843">Abre Configuración &gt; Privacidad &gt; Cámara &gt; Chromium y activa la cámara.</translation>
 <translation id="7733418656985455268">Sugerencia de Chromium: Busca con Lens</translation>
 <translation id="7747820849741499258">Buscar en Chromium</translation>
@@ -364,6 +366,7 @@ Solo alguien con tu frase de contraseña puede leer los datos encriptados. Googl
 <translation id="8663480472502753423">Mantén Chromium actualizado</translation>
 <translation id="8671588626059602995">Asegúrate de que todos los vínculos se abran siempre en Chromium.</translation>
 <translation id="8685813584220679697">Accede a este sitio y a Chromium.</translation>
+<translation id="86879825373524322">Gemini en Chromium usa la navegación automática para trabajar en tus pestañas y ayudarte a realizar tareas, como reservar citas, crear carritos de compras y más. Muestra sus pasos y trata de confirmar antes de realizar acciones sensibles. Puedes detenerlo o tomar el control en cualquier momento.</translation>
 <translation id="8697693743327341604">Si seleccionas o ignoras una sugerencia, Chromium se adaptará para mostrarte sugerencias más pertinentes en el futuro.</translation>
 <translation id="869832267508702259">Establece Chromium como navegador predeterminado para obtener información de Gemini dondequiera que navegues</translation>
 <translation id="8698780336333802489">Importar a Chromium</translation>

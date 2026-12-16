@@ -15,9 +15,10 @@
   margin-inline-end: var(--toolbar-interior-margin-end, 6px);
 }
 
-/* In maximized/fullscreen windows, we want to stretch the #buttonWrapper
- * click target to the screen edge (Fitts' law) while keeping the inner button
- * at its exact visual position. The 6px fallback in
+/* In maximized/fullscreen windows, we want to stretch the button's click
+ * target to the screen edge (Fitts' law) while keeping the visible button at
+ * its exact position, so the margin becomes the chip's trailing margin (host
+ * padding, which is clickable but not painted). The 6px fallback in
  * var(--toolbar-interior-margin-end, 6px) corresponds to the default
  * non-touch GetLayoutInsets(LayoutInset::TOOLBAR_INTERIOR_MARGIN).right() in
  * layout_constants.cc. */
@@ -44,8 +45,8 @@
 toolbar-chip-button {
   --toolbar-chip-icon-size: var(--toolbar-button-icon-size);
   --toolbar-chip-icon-label-gap: var(--app-menu-button-image-label-padding);
-  --toolbar-chip-padding-start: var(--app-menu-chip-padding-left);
-  --toolbar-chip-padding-end: var(--app-menu-chip-padding-right);
+  --toolbar-chip-padding-start: var(--app-menu-chip-padding-start);
+  --toolbar-chip-padding-end: var(--app-menu-chip-padding-end);
   --toolbar-chip-font-family: var(--toolbar-button-font-family);
   --toolbar-chip-font-size: var(--toolbar-button-font-size);
   --toolbar-chip-font-weight: var(--toolbar-button-font-weight);

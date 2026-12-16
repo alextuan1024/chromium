@@ -19,12 +19,6 @@ inline constexpr char kPersonalContextAmbientAutofillNoticeImpressionCount[] =
 inline constexpr char kAmbientAutofillNoticeAcknowledgedTimestamp[] =
     "autofill.ambient_autofill_notice_acknowledged_timestamp";
 
-inline constexpr char kPersonalContextAtMemoryNoticeShouldBeShown[] =
-    "autofill.personal_context.at_memory_notice_should_be_shown";
-
-inline constexpr char kPersonalContextAtMemoryNoticeImpressionCount[] =
-    "autofill.personal_context.at_memory_notice_impression_count";
-
 // Represents the user-visible toggle in Autofill settings. Note that this only
 // represents the settings toggle, which is only one of multiple conditions for
 // PersonalContext to be enabled. Features that want to consume Context must
@@ -35,6 +29,14 @@ inline constexpr char kPersonalContextInAutofillSettingsToggleStatus[] =
 // Base64-encoded ML-KEM-768 private key used for HPKE encryption of Personal Context.
 inline constexpr char kPersonalContextPrivateKey[] =
     "autofill.personal_context.private_key";
+
+// Integer pref controlled by the `AutofillGenAiSettings` enterprise policy
+// (and `GeminiSettings` / `GenAiDefaultSettings`) gating Ambient Autofill /
+// Personal Context. Values correspond to
+// `optimization_guide::EnterprisePolicyValue` (0 = Allow,
+// 1 = AllowWithoutLogging, 2 = Disable).
+inline constexpr char kFindAndFillWithGeminiSettings[] =
+    "autofill.personal_context.find_and_fill_with_gemini_settings";
 
 void RegisterProfilePrefs(PrefRegistrySimple* registry);
 

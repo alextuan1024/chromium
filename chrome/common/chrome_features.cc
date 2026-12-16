@@ -87,12 +87,6 @@ BASE_FEATURE(kAutofillPasswordSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidKeepProfilePartitionDirsInCacheDir,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-// When enabled, Android profile startup supports more than one profile: only
-// the profile that StartupData was built for takes over its pre-created
-// objects, and other profiles load their own prefs.
-BASE_FEATURE(kAndroidMultiprofileStartupData,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // When enabled, renderers for Top Chrome WebUIs (e.g. the tab strip new tab
 // button) do not create URL loader throttles for their resource requests.
 // Android counterpart of kWebUIReloadButtonBypassLoaderThrottles.
@@ -128,6 +122,15 @@ bool IsUseUnifiedLockedStateControllerEnabled() {
   return base::FeatureList::IsEnabled(kUseUnifiedLockedStateController);
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+// Enables agents in Chrome.
+BASE_FEATURE(kAgents, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Restricts agent navigations to origins approved for the active task.
+BASE_FEATURE(kAgentsOriginGating, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables the <chrome-agent-permission> custom element for agent extensions.
+BASE_FEATURE(kAgentsPermissionElement, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables stricter cryptography settings for CNSA2 compliance. This is not
 // needed for security, but may be required by some organizations.
@@ -254,13 +257,6 @@ BASE_FEATURE(kEnableFullscreenToAnyScreenAndroid,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif
 
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-// Controls whether Chrome Apps are supported. See https://crbug.com/40186761.
-// If the feature is disabled, Chrome Apps continue to work. If enabled, Chrome
-// Apps will not launch and will be marked in the UI as deprecated.
-BASE_FEATURE(kChromeAppsDeprecation, base::FEATURE_ENABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-
 #if BUILDFLAG(IS_CHROMEOS)
 
 BASE_FEATURE(kForcedAppRelaunchOnPlaceholderUpdate,
@@ -279,8 +275,6 @@ BASE_FEATURE(kGlicIgnoreDogfoodClient, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kGlicExperimentalTriggeringOptInTabFocus,
              base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kGlicExperimentalTriggeringScreenshot,
-             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicExperimentalTriggeringSuppressDoneNotification,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicExperimentalTriggeringOptInBypass,
@@ -321,6 +315,10 @@ const base::FeatureParam<std::string>
 BASE_FEATURE(kGlicActorUi, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicConfirmTabClose, base::FEATURE_ENABLED_BY_DEFAULT);
 
+// Enables the actor task UI: chrome://actor-task-side-panel.top-chrome, its
+// side panel entry, and the task model and caller registry behind them.
+BASE_FEATURE(kActorTaskUi, base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Controls theming updates for Actor UI, including the tab indicator spinner
 // and other elements.
 BASE_FEATURE(kActorUiThemed, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -350,10 +348,6 @@ BASE_FEATURE(kGlicHandoffButtonResetFocusAndHoverStatus,
 
 // If enabled, hide handoff button when omnibox popup is opened.
 BASE_FEATURE(kGlicHandoffButtonHideWhenOmniboxPopupOpened,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
-// If enabled, hide handoff button when tab modal UI is shown.
-BASE_FEATURE(kGlicHandoffButtonHideWhenModalUIShown,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 // If enabled, the magic cursor is shown during actuation for mouse movements
@@ -422,7 +416,7 @@ BASE_FEATURE(kGlicActorObservationDelayExcludeAdFrameLoading,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Controls whether typing happens incrementally.
-BASE_FEATURE(kGlicActorIncrementalTyping, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kGlicActorIncrementalTyping, base::FEATURE_DISABLED_BY_DEFAULT);
 
 const base::FeatureParam<base::TimeDelta> kGlicActorKeyDownDuration{
     &kGlicActorIncrementalTyping,
@@ -463,7 +457,7 @@ const base::FeatureParam<bool> kGlicActorIncrementalTypingClearAutoSelection{
     "glic-actor-incremental-typing-clear-auto-selection", false};
 
 constexpr base::FeatureParam<std::string> kGlicActorEligibleTiers{
-    &kGlicActor, "glic-actor-eligible-tiers", "1,2"};
+    &kGlicActor, "glic-actor-eligible-tiers", "1,2,3"};
 
 constexpr base::FeatureParam<GlicActorEnterprisePrefDefault>::Option
     kGlicActorEnterprisePrefDefaultOptions[] = {
@@ -528,8 +522,6 @@ const base::FeatureParam<base::TimeDelta> kGlicActorMoveBeforeClickDelay{
 // Controls country and locale filtering for Glic.
 // See chrome/browser/glic/public/glic_enabling.cc for more details.
 BASE_FEATURE(kGlicCountryFiltering, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kGlicUseSessionCountryForFiltering,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicLocaleFiltering, base::FEATURE_ENABLED_BY_DEFAULT);
 // Controls country filtering for Glic for users who cannot use adult features
 // (e.g. minors). When disabled, such users are blocked in all countries.
@@ -756,6 +748,12 @@ BASE_FEATURE_PARAM(
     &kGlicLearnMoreURLConfig,
     "geic-default-tab-access-toggle-learn-more-url",
     "https://docs.cloud.google.com/gemini/enterprise/docs/get-started");
+BASE_FEATURE_PARAM(
+    std::string,
+    kGeicWebActuationToggleLearnMoreURL,
+    &kGlicLearnMoreURLConfig,
+    "geic-web-actuation-toggle-learn-more-url",
+    "https://docs.cloud.google.com/gemini/enterprise/docs/get-started");
 BASE_FEATURE_PARAM(std::string,
                    kGlicSettingsPageLearnMoreURL,
                    &kGlicLearnMoreURLConfig,
@@ -777,10 +775,6 @@ BASE_FEATURE_PARAM(std::string,
                    "glic-experimental-triggering-toggle-safety-url",
                    "https://support.google.com/chrome?p=gemini_spark_safety");
 // These URLs are passed to settings UI templates.
-// Note: Settings WebUI (glic_subpage.ts) matches these links by substring
-// ("use-policy" and "unexpected_results") to apply accessibility labels.
-// Finch configurations overriding these URLs should retain these substrings
-// or update the WebUI logic accordingly.
 BASE_FEATURE_PARAM(
     std::string,
     kGlicWebActuationToggleConsiderSafelyURL,
@@ -857,8 +851,6 @@ BASE_FEATURE(kGlicKeyboardShortcutNewBadge, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kGlicAppMenuNewBadge, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kGlicDebugWebview, base::FEATURE_DISABLED_BY_DEFAULT);
-
 BASE_FEATURE(kGlicScrollTo, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Controls whether we enforce that documentId (an optional parameter) is set
@@ -875,7 +867,7 @@ const base::FeatureParam<bool> kGlicScrollToEnforceURLForPDF{
     &kGlicScrollTo, "glic-scroll-to-enforce-url-for-pdf", true};
 
 BASE_FEATURE(kGlicWarming,
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
              base::FEATURE_ENABLED_BY_DEFAULT
 #else
              base::FEATURE_DISABLED_BY_DEFAULT
@@ -888,9 +880,17 @@ const base::FeatureParam<int> kGlicWarmingDelayMs{
     &kGlicWarming, "glic-warming-delay-ms", 300000};
 
 // Blocks prewarming if the device has less than this amount of physical memory.
-// If 0, memory is not checked.
+// If 0, memory is not checked. On Windows and ChromeOS, 7168 MiB (7 GiB) is
+// used as the threshold for 8 GB devices since reported physical memory is
+// slightly less than 8192 MiB due to hardware/iGPU reservations.
 const base::FeatureParam<size_t> kGlicWarmingMinRequiredRamMb{
-    &kGlicWarming, "glic-warming-min-required-ram-mb", 0};
+    &kGlicWarming, "glic-warming-min-required-ram-mb",
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+    7168
+#else
+    0
+#endif
+};
 
 BASE_FEATURE(kGlicTieredRollout, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -933,6 +933,16 @@ BASE_FEATURE(kGlicRecordMemoryFootprintMetrics,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kGlicRegionSelectionLine, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables non-rectangular (polyline) region selection for touch and pen
+// gestures in the Glic selection overlay.
+BASE_FEATURE(kGlicRegionSelectionLineForTouch,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsGlicRegionSelectionLineAllowed() {
+  return base::FeatureList::IsEnabled(kGlicRegionSelectionLine) ||
+         base::FeatureList::IsEnabled(kGlicRegionSelectionLineForTouch);
+}
 
 BASE_FEATURE(kGlicWebClientUnresponsiveMetrics,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1000,22 +1010,7 @@ BASE_FEATURE(kGlicDaisyChainNewTabs, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kGlicDaisyChainNewTabs, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif
 
-BASE_FEATURE(kGlicGeminiContinueURLRedirect, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kGlicWebContinuity, base::FEATURE_DISABLED_BY_DEFAULT);
-const base::FeatureParam<std::string> kGlicWebContinuityUrl{
-    &kGlicWebContinuity, "glic-web-continuity-url", ""};
-const base::FeatureParam<std::string> kGlicWebContinuityOriginatingHost{
-    &kGlicWebContinuity, "glic-web-continuity-originating-host", ""};
-const base::FeatureParam<int> kGlicWebContinuityMaxCIDLength{
-    &kGlicWebContinuity, "glic-web-continuity-max-cid-length", 18};
-const base::FeatureParam<int> kGlicWebContinuityMaxTargetUrlLength{
-    &kGlicWebContinuity, "glic-web-continuity-max-target-url-length", 1024};
-const base::FeatureParam<int> kGlicWebContinuityMaxTurnIdLength{
-    &kGlicWebContinuity, "glic-web-continuity-max-turn-id-length", 32};
-
 BASE_FEATURE(kGlicUseToolbarHeightSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kGlicShareImage, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kGlicWebActuationSetting, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -1026,8 +1021,6 @@ const base::FeatureParam<std::string> kGlicWebActuationAllowedTiers{
 // kGlicWebActuationAllowedTiers is populated.
 BASE_FEATURE(kGlicWebActuationSettingsToggle,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kGlicSettingsA11yContextFix, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kGlicMetricsSession, base::FEATURE_ENABLED_BY_DEFAULT);
 // The duration of inactivity after which a session is considered ended.
@@ -1185,10 +1178,6 @@ BASE_FEATURE(kHappinessTrackingSurveysForDesktopNtpModules,
 BASE_FEATURE(kHappinessTrackingSurveysForDesktopNextPanel,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kHappinessTrackingSurveysForNtpPhotosOptOut,
-             "HappinessTrackingSurveysForrNtpPhotosOptOut",
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Enables or disables the Happiness Tracking System for Wallpaper Search.
 BASE_FEATURE(kHappinessTrackingSurveysForWallpaperSearch,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1238,11 +1227,6 @@ BASE_FEATURE(kHttpsFirstBalancedMode, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kHttpsFirstBalancedModeAutoEnable,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Kill switch for crbug.com/40892208.
-BASE_FEATURE(kHttpsFirstModeForAdvancedProtectionUsers,
-             "HttpsOnlyModeForAdvancedProtectionUsers",
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kHttpsFirstModeDefaultSettingPairsWithEsb,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -1258,6 +1242,14 @@ BASE_FEATURE(kHttpsFirstModeV2ForTypicallySecureUsers,
 
 // Enables automatically upgrading main frame navigations to HTTPS.
 BASE_FEATURE(kHttpsUpgrades, base::FEATURE_ENABLED_BY_DEFAULT);
+
+#if BUILDFLAG(IS_ANDROID)
+// When enabled, explicit http:// URLs typed in the Android omnibox opt out of
+// HTTPS-Upgrades (outside Strict mode), matching Desktop behavior.
+BASE_FEATURE(kHttpsUpgradesExplicitHttpOptOut,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // When enabled, typed schemeless navigations (e.g., typed "example.com" in the
 // Omnibox) that are upgraded to HTTPS will not fallback to HTTP if the HTTPS
 // navigation fails due to a timeout.
@@ -1290,7 +1282,7 @@ BASE_FEATURE(kIncomingCallNotifications,
 // Experimental image replacement feature. b/482792874
 BASE_FEATURE(kIndigo, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIndigoContextMenu, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kIndigoContextualCueingV2, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kIndigoContextualCueingV2, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIndigoWatermark, base::FEATURE_ENABLED_BY_DEFAULT);
 
 const base::FeatureParam<bool> kIndigoRequireGlicEnabling{
@@ -1312,6 +1304,9 @@ const base::FeatureParam<std::string> kIndigoOnboardingUrl{
     &kIndigo, "indigo_onboarding_url", ""};
 const base::FeatureParam<std::string> kIndigoSavedUrl{
     &kIndigo, "indigo_saved_url", "about:blank"};
+const base::FeatureParam<std::string> kIndigoWebAndAppActivityUrl{
+    &kIndigo, "indigo_web_and_app_activity_url",
+    "https://myactivity.google.com/personalization/settings/waa"};
 const base::FeatureParam<std::string> kIndigoScopes{
     &kIndigo, "indigo_scopes",
     "https://www.googleapis.com/auth/userinfo.email"};
@@ -1395,17 +1390,6 @@ BASE_FEATURE(kIsolatedWebAppUnmanagedInstall,
 // session.
 BASE_FEATURE(kIsolatedWebAppBundleCache, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_CHROMEOS)
-
-#if BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
-BASE_FEATURE(kLinuxLowMemoryMonitor, base::FEATURE_DISABLED_BY_DEFAULT);
-// Values taken from the low-memory-monitor documentation and also apply to the
-// portal API:
-// https://hadess.pages.freedesktop.org/low-memory-monitor/gdbus-org.freedesktop.LowMemoryMonitor.html
-constexpr base::FeatureParam<int> kLinuxLowMemoryMonitorModerateLevel{
-    &kLinuxLowMemoryMonitor, "moderate_level", 50};
-constexpr base::FeatureParam<int> kLinuxLowMemoryMonitorCriticalLevel{
-    &kLinuxLowMemoryMonitor, "critical_level", 255};
-#endif  // BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 BASE_FEATURE(kListWebAppsSwitch, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1556,6 +1540,18 @@ BASE_FEATURE_PARAM(bool,
                    &kInitialWebUIChromeOptimizations,
                    true);
 
+#if BUILDFLAG(IS_MAC)
+// Skips the legacy 2010 `SecKeychainAddCallback()` priming call in
+// `PreCreateThreadsImpl()` while verifying via Finch that live Keychain
+// notifications (`Net.Certificate.ChangeNotification`) remain intact on macOS.
+// TODO(crbug.com/40233280): Remove this param, `KeychainCallback()`, the
+// guarded call, and `#include <Security/Security.h>` once launched.
+BASE_FEATURE_PARAM(bool,
+                   kSkipEagerMacKeychainCallback,
+                   &kInitialWebUIChromeOptimizations,
+                   true);
+#endif  // BUILDFLAG(IS_MAC)
+
 // If enabled, the initial WebUI skips spell check initialization on startup for
 // NTP.
 BASE_FEATURE(kInitialWebUIWithoutSpellCheckForNtp,
@@ -1565,8 +1561,6 @@ BASE_FEATURE(kInitialWebUIWithoutSpellCheckForNtp,
 // startup for NTP.
 BASE_FEATURE(kInitialWebUIWithoutTranslateForNtp,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kSystemNotifications, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // When kNoReferrers is enabled, most HTTP requests will provide empty
 // referrers instead of their ordinary behavior.
@@ -1738,6 +1732,26 @@ const base::FeatureParam<base::TimeDelta> kSCTLogMaxIngestionRandomDelay{
     base::Hours(1),
 };
 
+#if BUILDFLAG(ENABLE_SEPARATE_RENDERER_BINARY) && \
+    (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX))
+// Controls whether renderer processes load `chrome_renderer.dll` on Windows or
+// launch the separate `chrome_renderer` executable on Linux (which currently
+// requires `--no-zygote`; see crbug.com/552312254) instead of the main browser
+// binary.
+//
+// On Windows, default enrollment is controlled by `PrereadExperimentGroup`
+// (assigned in `chrome.exe` before `FeatureList` initialization) rather than
+// this feature: clients in the baseline arms (`kParallel`, `kSynchronous`,
+// `kUnknown`) do not use `chrome_renderer.dll` unless this feature is
+// force-enabled on the command line, while clients in the separate-renderer
+// arms (`kSeparateParallel`, `kSeparateSyncBrowser`) use `chrome_renderer.dll`
+// unless this feature is disabled via the variations framework (kill-switch) or
+// the command line. Do not query this feature directly; use
+// `ShouldUseSeparateRendererBinary()` in `chrome_content_browser_client.cc`
+// instead.
+BASE_FEATURE(kSeparateRendererBinary, base::FEATURE_ENABLED_BY_DEFAULT);
+#endif
+
 // When enabled, an extension service worker's render process is given
 // foreground priority while the worker is STARTING. Extension service workers
 // are often started headlessly (e.g. to register webRequest listeners) with no
@@ -1800,16 +1814,12 @@ BASE_FEATURE(kProcessPerSiteForDSE,
 );
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-// Uses native resolution for system proxy baselines on Windows and macOS.
-// Linux builds with D-Bus support use the XDG portal resolver directly.
-// TODO(crbug.com/40111093): Restrict Linux native resolution to system proxy
-// configurations as well.
+// Uses native resolution for system proxy baselines on Windows, macOS, and
+// Linux (on Linux builds with D-Bus support, via the XDG ProxyResolver portal;
+// Flatpak sandboxes enable the portal resolver by default via
+// kPortalProxyResolverWhenSandboxed).
 BASE_FEATURE(kSystemProxyResolver, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-
-// Disable downloads of unsafe file types over insecure transports if initiated
-// from a secure page. As of M89, mixed downloads are blocked on all platforms.
-BASE_FEATURE(kTreatUnsafeDownloadsAsActive, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // TrustSafetySentimentSurvey
 #if !BUILDFLAG(IS_ANDROID)
@@ -2001,7 +2011,6 @@ BASE_FEATURE(kWebAppPeriodicPreinstallUpdate, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kWebAppMigratePreinstalledChat, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kWebAppInstallDialog, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kWebAppInstallDialogWinPin, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -2009,13 +2018,22 @@ BASE_FEATURE(kWebAppInstallDialogWinPin, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kWebUIToolbarFrameEvictionOptOut,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kTopChromeWebUISharedRenderer, base::FEATURE_DISABLED_BY_DEFAULT);
+
 #if !BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kWebium, base::FEATURE_DISABLED_BY_DEFAULT);
 // When enable, the reload button will be replaced with the a WebView, and
 // chrome://webui-toolbar.top-chrome will be loaded as the content.
 // crbug.com/444358999
 BASE_FEATURE(kWebUIReloadButton, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kTopChromeWebUISharedRenderer, base::FEATURE_DISABLED_BY_DEFAULT);
+// Keeps at most one active shared Top Chrome WebUI renderer process in
+// `TopChromeWebUIProfile` alive across zero-window states (such as the macOS
+// Dock, Windows/Linux background mode and system-tray/Glic keep-alive, and
+// ChromeOS zero-window states) so the next window can reuse a warm renderer
+// process. Only takes effect when `kTopChromeWebUISharedRenderer` is also
+// enabled.
+BASE_FEATURE(kTopChromeWebUIKeepProcessAlive,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 // Keeps one prewarmed WebUI toolbar ready for each profile's next window, and
 // builds a new one shortly after each window takes it, so later windows can
 // also adopt one, not only the first. It only takes effect when the WebUI
@@ -2029,8 +2047,8 @@ const base::FeatureParam<base::TimeDelta> kTopChromeWebUIPrerenderingDelay{
     &kTopChromeWebUIPrerendering, "TopChromeWebUIPrerenderingDelay",
     base::Seconds(2)};
 // How long the refill waits for the new window's toolbar to paint before it
-// starts the delay above anyway. A window that built its own toolbar, rather
-// than taking a prewarmed one, always waits this long.
+// starts the delay above anyway. Caps how long a refill waits when a toolbar
+// paints slowly, never paints, or no toolbar `WebContents` is created.
 const base::FeatureParam<base::TimeDelta>
     kTopChromeWebUIPrerenderingPaintDeadline{
         &kTopChromeWebUIPrerendering, "TopChromeWebUIPrerenderingPaintDeadline",
@@ -2089,6 +2107,11 @@ BASE_FEATURE(kWebUILocationBar, base::FEATURE_DISABLED_BY_DEFAULT);
 // controls in chrome/browser/ui/ui_features.h will return true.
 BASE_FEATURE(kWebUIToolbar, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Enables build-time bundled V8 code caching for the WebUI New Tab Page.
+// Requires `kWebUIBundledCodeCache`.
+BASE_FEATURE(kWebUIBundledCodeCacheForNewTabPage,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // The following feature params control the crash recovery behavior of the Web
 // UI reload button. If the renderer crashes, we will try to recover it by
 // reloading the contents until the number of crashes reaches
@@ -2132,8 +2155,8 @@ const base::FeatureParam<base::TimeDelta>
         "WebUIReloadButtonRestartUnresponsiveRenderersTimeout",
         base::Seconds(15)};
 
-// When this is enabled, the `BrowserView` will not show until the reload button
-// has finished loading.
+// TODO(crbug.com/448794588): Unused. Kept temporarily until existing Finch
+// configs stop referencing `WebUIReloadButtonDeferBrowserViewShow`.
 const base::FeatureParam<bool> kWebUIReloadButtonDeferBrowserViewShow{
     &kWebUIReloadButton, "WebUIReloadButtonDeferBrowserViewShow", false};
 // When this is enabled, the WebUI toolbar will be pre-warmed during browser

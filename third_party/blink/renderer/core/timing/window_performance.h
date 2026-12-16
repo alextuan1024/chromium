@@ -35,7 +35,6 @@
 
 #include "base/feature_list.h"
 #include "base/time/time.h"
-#include "components/viz/common/frame_sinks/begin_frame_args.h"
 #include "third_party/blink/public/mojom/timing/resource_timing.mojom-blink-forward.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_navigation_type.h"
 #include "third_party/blink/renderer/core/core_export.h"
@@ -44,6 +43,8 @@
 #include "third_party/blink/renderer/core/frame/performance_monitor.h"
 #include "third_party/blink/renderer/core/page/page_visibility_observer.h"
 #include "third_party/blink/renderer/core/timing/event_counts.h"
+#include "third_party/blink/renderer/core/timing/event_timing/interaction_id_tracker.h"
+#include "third_party/blink/renderer/core/timing/event_timing/responsiveness_metrics.h"
 #include "third_party/blink/renderer/core/timing/memory_info.h"
 #include "third_party/blink/renderer/core/timing/performance.h"
 #include "third_party/blink/renderer/core/timing/performance_entry.h"
@@ -51,7 +52,6 @@
 #include "third_party/blink/renderer/core/timing/performance_navigation.h"
 #include "third_party/blink/renderer/core/timing/performance_timeline_entry_id_generator.h"
 #include "third_party/blink/renderer/core/timing/performance_timing.h"
-#include "third_party/blink/renderer/core/timing/responsiveness_metrics.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/wtf/wtf_size_t.h"
@@ -79,7 +79,7 @@ class CORE_EXPORT WindowPerformance final : public Performance,
                                             public ExecutionContextClient,
                                             public PageVisibilityObserver {
   friend class WindowPerformanceTest;
-  friend class ResponsivenessMetrics;
+  friend class WindowPerformanceEventTimingSimTest;
 
  public:
   explicit WindowPerformance(LocalDOMWindow*);
@@ -122,8 +122,6 @@ class CORE_EXPORT WindowPerformance final : public Performance,
   // ContainerTiming support is enabled
   bool IsContainerTimingEnabled();
 
-  bool FirstInputDetected() const { return !!first_input_timing_; }
-
   void WillShowModalDialog();
 
   // EventTimingProcessingStart and EventTimingProcessingEnd are together used
@@ -143,24 +141,21 @@ class CORE_EXPORT WindowPerformance final : public Performance,
   void EventTimingProcessingEnd(PerformanceEventTiming* entry,
                                 const Event& event);
 
-  // Set commit finish time for all pending events that have finished processing
-  // and are watiting for presentation promise to resolve.
-  void SetCommitFinishTimeStampForPendingEvents(
-      base::TimeTicks commit_finish_time);
-
   void ReportEventTimingsWithoutNextPaint(base::TimeTicks fallback_time);
 
-  // Set render start time for all pending events that have finished processing.
-  void SetRenderStartTimeForPendingEvents(base::TimeTicks render_start_time);
-
-  void OnPaintFinished();
-  void OnBeginMainFrame(viz::BeginFrameId frame_id);
+  void OnPaintFinished(base::TimeTicks render_start_time,
+                       base::TimeTicks paint_time);
 
   void AddElementTiming(PerformanceElementTiming*);
 
   void AddContainerTiming(PerformanceContainerTiming*);
 
+  // Records a completed scroll timing entry. `start_time` is the input
+  // timestamp, while `first_frame_time` and `end_time` are the first and last
+  // movement-frame presentation timestamps; all three must be non-null with
+  // `start_time < first_frame_time <= end_time`. `target` may be null.
   void AddScrollTiming(base::TimeTicks start_time,
+                       base::TimeTicks first_frame_time,
                        base::TimeTicks end_time,
                        ui::ScrollInputType input_type,
                        Node* target);
@@ -215,6 +210,10 @@ class CORE_EXPORT WindowPerformance final : public Performance,
   void OnInteractionContentfulPaintUpdated(InteractionContentfulPaint*);
 
   void Trace(Visitor*) const override;
+
+  InteractionIdTracker& GetInteractionIdTracker() {
+    return *interaction_id_tracker_;
+  }
 
   ResponsivenessMetrics& GetResponsivenessMetrics() {
     return *responsiveness_metrics_;
@@ -277,14 +276,12 @@ class CORE_EXPORT WindowPerformance final : public Performance,
   // The last time the page visibility was changed.
   base::TimeTicks last_hidden_timestamp_;
 
-  // A list of timestamps that javascript modal dialogs was showing. These are
-  // timestamps right before start showing each dialog.
-  Deque<base::TimeTicks> show_modal_dialog_timestamps_;
+  // The timestamp recorded right before the most recent modal dialog (e.g.
+  // alert() or window.print()) was shown. Used to stamp events that were
+  // already queued before the dialog opened when they begin processing
+  // afterward.
+  base::TimeTicks last_modal_dialog_timestamp_;
 
-  // Frame source id from BeginMainFrame args. Event Timing compares it with
-  // frame source id from presentation feedback to identify GPU crashes.
-  // crbug.com/324877581
-  uint64_t begin_main_frame_source_id_ = 0;
   // Event Timing entries are grouped together by animation frame (or by task
   // for cases where there is no next paint).
   uint64_t current_frame_index_ = 1;
@@ -303,7 +300,6 @@ class CORE_EXPORT WindowPerformance final : public Performance,
 
   HeapVector<Member<PerformanceEventTiming>> active_event_timing_entries_;
 
-  Member<PerformanceEventTiming> first_pointer_down_event_timing_;
   Member<EventCounts> event_counts_;
   mutable Member<PerformanceNavigation> navigation_;
   mutable Member<PerformanceTiming> timing_;
@@ -329,6 +325,9 @@ class CORE_EXPORT WindowPerformance final : public Performance,
   bool autoscroll_active_ = false;
 
   std::optional<bool> container_timing_enabled_;
+
+  // Tracks logical user interactions and assigns interactionIds.
+  Member<InteractionIdTracker> interaction_id_tracker_;
 
   // Calculate responsiveness metrics and record UKM for them.
   Member<ResponsivenessMetrics> responsiveness_metrics_;

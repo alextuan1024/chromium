@@ -172,6 +172,14 @@ abstract class GamepadMappings {
     public abstract void mapToStandardGamepad(
             float[] mappedAxes, float[] mappedButtons, float[] rawAxes, float[] rawButtons);
 
+    /**
+     * Resets any sticky mapping state and seeds raw axes with neutral values. Called by {@link
+     * GamepadDevice} when raw inputs are reset so the next mapping output matches a released
+     * gamepad. The default implementation is a no-op; mappings whose output depends on prior raw
+     * values (e.g. triggers that idle at -1 after first activation) override this.
+     */
+    public void resetState(float[] rawAxes, float[] rawButtons) {}
+
     private static void mapCommonXYABButtons(float[] mappedButtons, float[] rawButtons) {
         float a = rawButtons[KeyEvent.KEYCODE_BUTTON_A];
         float b = rawButtons[KeyEvent.KEYCODE_BUTTON_B];
@@ -391,9 +399,18 @@ abstract class GamepadMappings {
         private boolean mLeftTriggerActivated;
         private boolean mRightTriggerActivated;
 
+        @Override
+        public void resetState(float[] rawAxes, float[] rawButtons) {
+            // The next mapToStandardGamepad() call must not treat the zeroed
+            // trigger axes as the post-activation idle value (which would map
+            // to 0.5).
+            mLeftTriggerActivated = false;
+            mRightTriggerActivated = false;
+        }
+
         /**
-         * Method for mapping Xbox One S controller (in Bluetooth mode) to
-         * standard gamepad button and axes values.
+         * Method for mapping Xbox One S controller (in Bluetooth mode) to standard gamepad button
+         * and axes values.
          */
         @Override
         public void mapToStandardGamepad(
@@ -537,6 +554,14 @@ abstract class GamepadMappings {
             return 1.f - ((1.f - input) / 2.f);
         }
 
+        @Override
+        public void resetState(float[] rawAxes, float[] rawButtons) {
+            // Trigger axes idle at -1; zero maps to 0.5. Seed the released
+            // value so the next mapping output is 0 until real input arrives.
+            rawAxes[MotionEvent.AXIS_RX] = -1.f;
+            rawAxes[MotionEvent.AXIS_RY] = -1.f;
+        }
+
         /**
          * Method for mapping DualShock 4 and DualSense gamepad inputs to standard gamepad button
          * and axis values. This mapping function should only be used for DualShock 4 on Android 9
@@ -634,6 +659,14 @@ abstract class GamepadMappings {
     }
 
     private static class UnknownGamepadMappings extends GamepadMappings {
+        // Keycodes that {@link UnknownGamepadMappings#mapToStandardGamepad} never writes to a
+        // canonical button index. When the AndroidUnknownGamepadExtraButtons feature is enabled,
+        // any of these keycodes present on the device is appended as an extra button beyond the
+        // canonical Standard Gamepad buttons.
+        private static final int[] EXTRA_BUTTON_KEYCODES = {
+            KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_Z
+        };
+
         private int mLeftTriggerAxis = -1;
         private int mRightTriggerAxis = -1;
         private int mRightStickXAxis = -1;
@@ -647,8 +680,39 @@ abstract class GamepadMappings {
         private final int[] mExtraAxisIndices;
         private final int mAxesLength;
 
+        // Button keycodes collected but not consumed by any canonical mapping. Extra button i
+        // is exposed at index CanonicalButtonIndex.COUNT + i.
+        private final int[] mExtraButtons;
+        private final int mButtonsLength;
+
         UnknownGamepadMappings(int[] axes, BitSet buttons) {
             mHasMetaButton = buttons.get(KeyEvent.KEYCODE_BUTTON_MODE);
+
+            // Collect present-but-unmapped buttons as extras. When extras are present,
+            // index CanonicalButtonIndex.META is reserved whether or not the device has
+            // a mode button so extras always occupy contiguous indices starting at
+            // CanonicalButtonIndex.COUNT.
+            List<Integer> extraButtons = new ArrayList<>();
+            if (DeviceFeatureMap.isEnabled(
+                    DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_BUTTONS)) {
+                for (int keycode : EXTRA_BUTTON_KEYCODES) {
+                    if (buttons.get(keycode)) {
+                        extraButtons.add(keycode);
+                    }
+                }
+            }
+            mExtraButtons = new int[extraButtons.size()];
+            for (int i = 0; i < mExtraButtons.length; i++) {
+                mExtraButtons[i] = extraButtons.get(i);
+            }
+            if (mExtraButtons.length == 0) {
+                mButtonsLength =
+                        mHasMetaButton
+                                ? CanonicalButtonIndex.COUNT
+                                : CanonicalButtonIndex.COUNT - 1;
+            } else {
+                mButtonsLength = CanonicalButtonIndex.COUNT + mExtraButtons.length;
+            }
 
             if (!DeviceFeatureMap.isEnabled(DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_AXES)) {
                 // Legacy mapping logic: only the canonical axes are exposed, the last input
@@ -815,7 +879,7 @@ abstract class GamepadMappings {
 
         @Override
         public int getButtonsLength() {
-            return mHasMetaButton ? CanonicalButtonIndex.COUNT : CanonicalButtonIndex.COUNT - 1;
+            return mButtonsLength;
         }
 
         @Override
@@ -859,6 +923,10 @@ abstract class GamepadMappings {
 
             for (int i = 0; i < mExtraAxes.length; i++) {
                 mappedAxes[mExtraAxisIndices[i]] = rawAxes[mExtraAxes[i]];
+            }
+
+            for (int i = 0; i < mExtraButtons.length; i++) {
+                mappedButtons[CanonicalButtonIndex.COUNT + i] = rawButtons[mExtraButtons[i]];
             }
         }
     }

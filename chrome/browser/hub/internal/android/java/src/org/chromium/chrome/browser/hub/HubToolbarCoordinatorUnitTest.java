@@ -16,7 +16,6 @@ import android.app.Activity;
 import android.graphics.Rect;
 import android.view.LayoutInflater;
 import android.view.View;
-import android.view.View.MeasureSpec;
 
 import com.google.android.material.tabs.TabLayout;
 import com.google.common.collect.ImmutableSet;
@@ -42,6 +41,7 @@ import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRule;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.chrome.R;
+import org.chromium.chrome.browser.profiles.ProfileProvider;
 import org.chromium.chrome.browser.toolbar.menu_button.MenuButtonCoordinator;
 import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityClient;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
@@ -85,6 +85,7 @@ public class HubToolbarCoordinatorUnitTest {
     @Mock private MenuButtonCoordinator mMenuButtonCoordinator;
     @Mock private Tracker mTracker;
     @Mock private SearchActivityClient mSearchActivityClient;
+    @Mock private ProfileProvider mProfileProvider;
     @Mock private HubColorMixer mHubColorMixer;
     @Mock private UserEducationHelper mUserEducationHelper;
     @Mock private Runnable mExitHubRunnable;
@@ -119,6 +120,7 @@ public class HubToolbarCoordinatorUnitTest {
                         mMenuButtonCoordinator,
                         mTracker,
                         mSearchActivityClient,
+                        mProfileProvider,
                         mHubColorMixer,
                         mUserEducationHelper,
                         mIsAnimatingSupplier,
@@ -156,10 +158,7 @@ public class HubToolbarCoordinatorUnitTest {
         paneSwitcher.addTab(paneSwitcher.newTab().setText("A"));
         paneSwitcher.addTab(paneSwitcher.newTab().setText("B"));
         paneSwitcher.setVisibility(View.VISIBLE);
-        paneSwitcher.measure(
-                MeasureSpec.makeMeasureSpec(400, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(100, MeasureSpec.EXACTLY));
-        paneSwitcher.layout(0, 0, 400, 100);
+        RobolectricUtil.measureAndLayout(paneSwitcher, 400, 100);
         int firstTabLeft = paneSwitcher.getTabAt(0).view.getLeft();
         int secondTabLeft = paneSwitcher.getTabAt(1).view.getLeft();
 

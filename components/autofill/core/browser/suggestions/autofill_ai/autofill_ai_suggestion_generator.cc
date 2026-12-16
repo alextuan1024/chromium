@@ -30,6 +30,7 @@
 #include "base/feature_list.h"
 #include "base/functional/callback.h"
 #include "base/i18n/case_conversion.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ref.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
@@ -54,7 +55,7 @@
 #include "components/autofill/core/browser/form_processing/autofill_ai/determine_attribute_types.h"
 #include "components/autofill/core/browser/form_structure.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_labels.h"
-#include "components/autofill/core/browser/network/autofill_ai/autofill_ai_personal_context_access_manager.h"
+#include "components/autofill/core/browser/integrators/personal_context/personal_context_autofill_util.h"
 #include "components/autofill/core/browser/permissions/autofill_ai/autofill_ai_permission_util.h"
 #include "components/autofill/core/browser/suggestions/suggestion.h"
 #include "components/autofill/core/browser/suggestions/suggestion_type.h"
@@ -68,7 +69,6 @@
 #include "components/feature_engagement/public/feature_constants.h"
 #include "components/personal_context/core/personal_context_features.h"
 #include "components/personal_context/core/personal_context_prefs.h"
-#include "components/personal_context/first_run/personal_context_first_run_service.h"
 #include "components/prefs/pref_service.h"
 #include "components/strings/grit/components_strings.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
@@ -142,11 +142,6 @@ class AttributeTypeAssignment {
       return *fields;
     }
     return {};
-  }
-
-  const base::flat_map<EntityType, std::vector<AutofillFieldWithAttributeType>>&
-  map() const LIFETIME_BOUND {
-    return map_;
   }
 
  private:
@@ -278,7 +273,7 @@ std::vector<std::u16string> GetLabelsForSuggestions(
     base::span<const EntityInstance> entities_to_suggest,
     base::span<const EntityInstance*> other_entities_that_can_fill_section,
     DenseSet<AttributeType> trigger_field_attributes,
-    std::string_view app_locale) {
+    const base::i18n::LanguageTag& app_locale) {
   std::vector<const EntityInstance*> entities =
       base::ToVector(entities_to_suggest,
                      [](const EntityInstance& entity) { return &entity; });
@@ -339,7 +334,7 @@ absl::flat_hash_map<AttributeType, size_t> GetAttributeMaskLengths(
 std::vector<const EntityInstance*> DedupedEntitiesForSuggestions(
     const std::vector<const EntityInstance*>& entities,
     const AttributeTypeAssignment& type_assignment,
-    const std::string& app_locale) {
+    const base::i18n::LanguageTag& app_locale) {
   // If any of the attributes are masked, only compare the suffixes or the
   // minimum length of the attributes.
   const absl::flat_hash_map<AttributeType, size_t> mask_lengths =
@@ -478,7 +473,7 @@ AutofillAiUiSection GetAutofillAiUiSection(EntityType trigger_entity_type) {
 bool EntityShouldProduceSuggestion(
     const EntityInstance& entity,
     const AutofillFieldWithAttributeType& trigger_field,
-    const std::string& app_locale) {
+    const base::i18n::LanguageTag& app_locale) {
   DCHECK_EQ(entity.type(), trigger_field.type.entity_type());
   base::optional_ref<const AttributeInstance> trigger_attribute =
       entity.attribute(trigger_field.type);
@@ -513,7 +508,7 @@ bool EntityShouldProduceSuggestion(
 // The AttributeTypes of `fields` must all belong to `entity`.
 bool CanFillSomeField(const EntityInstance& entity,
                       base::span<const AutofillFieldWithAttributeType> fields,
-                      const std::string& app_locale) {
+                      const base::i18n::LanguageTag& app_locale) {
   return std::ranges::any_of(
       fields, [&](const AutofillFieldWithAttributeType& f) {
         DCHECK_EQ(entity.type(), f.type.entity_type());
@@ -655,7 +650,7 @@ std::optional<AttributionData> BuildAttributionData(
           IDS_AUTOFILL_AI_SOURCE_ATTRIBUTION_LINK_A11Y_LABEL, app_name,
           base::NumberToString16(i + 1));
       base::StrAppend(&a11y_sources_text, {u", ", accessible_name});
-      citations.emplace_back(urls[i],
+      citations.emplace_back(app_type, urls[i],
                              gfx::Range(base_offset + badge_range.start(),
                                         base_offset + badge_range.end()),
                              std::move(accessible_name));
@@ -752,7 +747,7 @@ Suggestion GetSuggestionForEntity(
     base::span<const AutofillFieldWithAttributeType> fields,
     const AutofillFieldWithAttributeType& trigger_field,
     std::u16string label,
-    std::string_view app_locale) {
+    const base::i18n::LanguageTag& app_locale) {
   // The dereference is guaranteed by EntityShouldProduceSuggestion().
   const AttributeInstance& trigger_attribute =
       *entity.attribute(trigger_field.type);
@@ -919,19 +914,19 @@ std::vector<const EntityInstance*> OrderedEntitiesForSuggestion(
 // suggestion for `trigger_field_origin` on `client`.
 // For domain-constrained entity types (such as `kOrder` or `kShipment`), this
 // requires `trigger_field_origin` to match the primary main frame's origin and
-// the entity's associated domain to match the primary main frame's URL (via PSL
-// matching). For other entity types, returns true.
-bool IsAllowedForPageUrl(const EntityInstance& entity,
-                         const AutofillClient& client,
-                         const url::Origin& trigger_field_origin) {
+// the entity's associated domain to match that origin (via PSL matching). For
+// other entity types, returns true.
+bool IsAllowedForPageOrigin(const EntityInstance& entity,
+                            const AutofillClient& client,
+                            const url::Origin& trigger_field_origin) {
   if (!DoesEntityTypeSupportAffiliations(entity.type())) {
     return true;
   }
   if (client.GetLastCommittedPrimaryMainFrameOrigin() != trigger_field_origin) {
     return false;
   }
-  return entity.IsAffiliatedWithUrl(
-      client.GetLastCommittedPrimaryMainFrameURL());
+  return entity.IsAffiliatedWithOrigin(
+      client.GetLastCommittedPrimaryMainFrameOrigin());
 }
 
 std::vector<const EntityInstance*> GetEntitiesForSuggestion(
@@ -944,21 +939,13 @@ std::vector<const EntityInstance*> GetEntitiesForSuggestion(
         trigger_field_with_type = FindField(assignment.Find(entity->type()),
                                             trigger_field.global_id());
     return !trigger_field_with_type ||
-           !EntityShouldProduceSuggestion(
-               *entity, *trigger_field_with_type,
-               std::string(client.GetAppLocale().tag_string())) ||
-           !IsAllowedForPageUrl(*entity, client, trigger_field.origin());
+           !EntityShouldProduceSuggestion(*entity, *trigger_field_with_type,
+                                          client.GetAppLocale()) ||
+           !IsAllowedForPageOrigin(*entity, client, trigger_field.origin());
   });
   return DedupedEntitiesForSuggestions(
       OrderedEntitiesForSuggestion(std::move(entities)), assignment,
-      std::string(client.GetAppLocale().tag_string()));
-}
-
-std::vector<Suggestion> CreateFetchingAmbientSuggestions() {
-  Suggestion suggestion(
-      l10n_util::GetStringUTF16(IDS_AUTOFILL_AI_FETCHING_AMBIENT_DATA),
-      SuggestionType::kFetchingAmbientData);
-  return PrepareLoadingStateSuggestions({suggestion}, suggestion);
+      client.GetAppLocale());
 }
 
 // The Personal Context Notice suggestion is only supported on Desktop.
@@ -1009,7 +996,7 @@ std::vector<Suggestion> CreateSuggestionsForEntities(
   for (const EntityInstance& entity : all_entities) {
     if (!entities_to_suggest_ids.contains(entity.guid()) &&
         CanFillSomeField(entity, assignment.Find(entity.type()),
-                         std::string(client.GetAppLocale().tag_string()))) {
+                         client.GetAppLocale())) {
       other_entities_that_can_fill_section.push_back(&entity);
     }
   }
@@ -1017,7 +1004,7 @@ std::vector<Suggestion> CreateSuggestionsForEntities(
   std::vector<std::u16string> labels = GetLabelsForSuggestions(
       entities_to_suggest, other_entities_that_can_fill_section,
       FindAttributesForField(assignment, trigger_field.global_id()),
-      std::string(client.GetAppLocale().tag_string()));
+      client.GetAppLocale());
 
   std::vector<Suggestion> suggestions;
 
@@ -1034,7 +1021,7 @@ std::vector<Suggestion> CreateSuggestionsForEntities(
             FindField(fields_with_types, trigger_field.global_id());
     suggestions.push_back(GetSuggestionForEntity(
         form, entity, fields_with_types, *trigger_field_with_type,
-        std::move(label), client.GetAppLocale().tag_string()));
+        std::move(label), client.GetAppLocale()));
   }
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
@@ -1151,7 +1138,7 @@ std::optional<Suggestion> CreateDomainFallbackSuggestion(
   std::vector<const EntityInstance*> fallback_entities;
   for (const EntityInstance& entity : all_entities) {
     if (entity.type() != entity_type ||
-        IsAllowedForPageUrl(entity, client, trigger_field.origin())) {
+        IsAllowedForPageOrigin(entity, client, trigger_field.origin())) {
       continue;
     }
 
@@ -1172,8 +1159,7 @@ std::optional<Suggestion> CreateDomainFallbackSuggestion(
 
     std::u16string trigger_value = trigger_attribute->GetInfo(
         trigger_field_with_type->field->Type().GetAutofillAiType(entity.type()),
-        client.GetAppLocale().tag_string(),
-        trigger_field_with_type->field->format_string());
+        client.GetAppLocale(), trigger_field_with_type->field->format_string());
     if (!trigger_value.empty()) {
       fallback_entities.push_back(&entity);
     }
@@ -1181,7 +1167,7 @@ std::optional<Suggestion> CreateDomainFallbackSuggestion(
 
   fallback_entities = DedupedEntitiesForSuggestions(
       OrderedEntitiesForSuggestion(std::move(fallback_entities)), assignment,
-      std::string(client.GetAppLocale().tag_string()));
+      client.GetAppLocale());
 
   if (fallback_entities.empty()) {
     return std::nullopt;
@@ -1312,11 +1298,6 @@ std::vector<Suggestion> CreateAutofillAiFillingSuggestions(
     base::span<const EntityInstance> all_entities,
     const AttributeTypeAssignment& assignment,
     AutofillClient& client) {
-  const DenseSet<EntityType> entity_types_being_fetched =
-      GetEntityTypesBeingFetched(assignment.map(), trigger_field, client);
-  const bool should_show_fetching_suggestions =
-      !entity_types_being_fetched.empty();
-
   const bool should_show_private_inference_notice =
       ShouldShowPrivateInferenceNotice(trigger_field, assignment,
                                        client.GetPrefs());
@@ -1338,25 +1319,15 @@ std::vector<Suggestion> CreateAutofillAiFillingSuggestions(
                                   entities_to_suggest, all_entities, assignment,
                                   client, ui_sections);
 
-  if (suggestions.empty() && !should_show_fetching_suggestions &&
-      !should_show_private_inference_notice) {
+  if (suggestions.empty() && !should_show_private_inference_notice) {
     return {};
   }
 
   bool should_show_personal_context_notice = false;
   if (IsPersonalContextNoticeSuggestionSupported() &&
       HasPersonalContextSuggestion(suggestions, all_entities)) {
-    personal_context::PersonalContextFirstRunService* service =
-        client.GetPersonalContextFirstRunService();
     should_show_personal_context_notice =
-        service && service->ShouldShowPersonalContextAmbientAutofillNotice();
-  }
-
-  if (should_show_fetching_suggestions) {
-    base::Extend(suggestions, CreateFetchingAmbientSuggestions());
-    for (EntityType entity_type : entity_types_being_fetched) {
-      ui_sections.insert(GetAutofillAiUiSection(entity_type));
-    }
+        ShouldShowPersonalContextAmbientAutofillNotice(client);
   }
 
   if (should_show_private_inference_notice &&
@@ -1399,7 +1370,8 @@ void AutofillAiSuggestionGenerator::GenerateSuggestions(
     AutofillClient& client,
     base::FunctionRef<void(ReturnedSuggestions)> callback) {
   const EntityDataManager* entity_manager = client.GetEntityDataManager();
-  if (!entity_manager || !form_structure || !trigger_autofill_field) {
+  if (!entity_manager || !form_structure || !trigger_autofill_field ||
+      !client.IsContextSecure()) {
     callback({SuggestionDataSource::kAutofillAi, {}});
     return;
   }
@@ -1416,7 +1388,7 @@ void AutofillAiSuggestionGenerator::GenerateSuggestions(
 
   if ((!is_fillable && !should_show_private_inference_notice) ||
       SuppressSuggestionsForAutocompleteUnrecognizedField(
-          *trigger_autofill_field, GetAcUnrecognizedBehavior(client))) {
+          *trigger_autofill_field)) {
     callback({SuggestionDataSource::kAutofillAi, {}});
     return;
   }

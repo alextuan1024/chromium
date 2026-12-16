@@ -190,6 +190,7 @@ class MockZwpTextInputV3 : public ZwpTextInputV3 {
               (override));
   MOCK_METHOD(void, Disable, (), (override));
   MOCK_METHOD(void, Reset, (), (override));
+  MOCK_METHOD(void, ShowInputPanel, (), (override));
   MOCK_METHOD(void, ClearCachedState, (), (override));
 
   MOCK_METHOD(void, SetCursorRect, (const gfx::Rect& rect), (override));
@@ -862,6 +863,62 @@ TEST_F(WaylandInputMethodContextV3Test, ActivateDeactivateInBubble) {
   attributes.input_type = TEXT_INPUT_TYPE_NONE;
   bubble_context->UpdateFocus(true, TEXT_INPUT_TYPE_TEXT, attributes,
                               ui::TextInputClient::FOCUS_REASON_NONE);
+  connection_->Flush();
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    Mock::VerifyAndClearExpectations(
+        server->text_input_manager_v3()->text_input());
+  });
+}
+
+// text-input-v3 version 1 has no show_input_panel request, so the input panel
+// is requested by enabling the already enabled text input again.
+TEST_F(WaylandInputMethodContextV3Test, DisplayVirtualKeyboard) {
+  // Not activated yet: nothing to show the input panel for.
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    EXPECT_CALL(*server->text_input_manager_v3()->text_input(), Enable())
+        .Times(0);
+  });
+  EXPECT_FALSE(input_method_context_->DisplayVirtualKeyboard());
+  connection_->Flush();
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    auto* zwp_text_input = server->text_input_manager_v3()->text_input();
+    Mock::VerifyAndClearExpectations(zwp_text_input);
+    // Activating enables text input only once, without requesting the panel.
+    EXPECT_CALL(*zwp_text_input, Enable()).Times(1);
+  });
+
+  connection_->window_manager()->SetTextInputFocusedWindow(window_.get());
+  LinuxInputMethodContext::TextInputClientAttributes attributes;
+  attributes.input_type = TEXT_INPUT_TYPE_TEXT;
+  input_method_context_->UpdateFocus(true, TEXT_INPUT_TYPE_NONE, attributes,
+                                     ui::TextInputClient::FOCUS_REASON_MOUSE);
+  connection_->Flush();
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    auto* zwp_text_input = server->text_input_manager_v3()->text_input();
+    Mock::VerifyAndClearExpectations(zwp_text_input);
+    EXPECT_CALL(*zwp_text_input, Enable()).Times(1);
+    EXPECT_CALL(*zwp_text_input, Disable()).Times(0);
+  });
+
+  EXPECT_TRUE(input_method_context_->DisplayVirtualKeyboard());
+  connection_->Flush();
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    auto* zwp_text_input = server->text_input_manager_v3()->text_input();
+    Mock::VerifyAndClearExpectations(zwp_text_input);
+    EXPECT_CALL(*zwp_text_input, Enable()).Times(0);
+  });
+
+  // A request while focused but before zwp_text_input_v3.enter is replayed
+  // once text input is enabled.
+  connection_->window_manager()->SetTextInputFocusedWindow(nullptr);
+  EXPECT_TRUE(input_method_context_->DisplayVirtualKeyboard());
+  connection_->Flush();
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    auto* zwp_text_input = server->text_input_manager_v3()->text_input();
+    Mock::VerifyAndClearExpectations(zwp_text_input);
+    EXPECT_CALL(*zwp_text_input, Enable()).Times(2);
+  });
+  connection_->window_manager()->SetTextInputFocusedWindow(window_.get());
   connection_->Flush();
   PostToServerAndWait([](wl::TestWaylandServerThread* server) {
     Mock::VerifyAndClearExpectations(
@@ -2405,6 +2462,62 @@ TEST_F(WaylandInputMethodContextWithMockV3Test,
             kSelectionRange);
 }
 
+TEST_F(WaylandInputMethodContextWithMockV3Test, SetSurroundingTextForPassword) {
+  const std::u16string kText = u"sample_text";
+  constexpr gfx::Range kTextRange(0, 11);
+  constexpr gfx::Range kSelectionRange(0, 11);
+
+  LinuxInputMethodContext::TextInputClientAttributes attributes;
+  attributes.input_type = TEXT_INPUT_TYPE_PASSWORD;
+  input_method_context_->UpdateFocus(true, TEXT_INPUT_TYPE_NONE, attributes,
+                                     ui::TextInputClient::FOCUS_REASON_OTHER);
+
+  EXPECT_CALL(*mock_wrapper_, SetSurroundingText(_, _, _)).Times(0);
+  input_method_context_->SetSurroundingText(
+      kText, kTextRange, gfx::Range::InvalidRange(), kSelectionRange);
+  EXPECT_TRUE(input_method_context_->predicted_state_for_testing()
+                  .surrounding_text.empty());
+  input_method_context_->SendPredictedSurroundingText();
+
+  attributes.input_type = TEXT_INPUT_TYPE_TEXT;
+  attributes.flags = TEXT_INPUT_FLAG_HAS_BEEN_PASSWORD;
+  input_method_context_->UpdateFocus(true, TEXT_INPUT_TYPE_PASSWORD, attributes,
+                                     ui::TextInputClient::FOCUS_REASON_OTHER);
+
+  EXPECT_CALL(*mock_wrapper_, SetSurroundingText(_, _, _)).Times(0);
+  input_method_context_->SetSurroundingText(
+      kText, kTextRange, gfx::Range::InvalidRange(), kSelectionRange);
+  EXPECT_TRUE(input_method_context_->predicted_state_for_testing()
+                  .surrounding_text.empty());
+  input_method_context_->SendPredictedSurroundingText();
+
+  attributes.input_type = TEXT_INPUT_TYPE_TEXT;
+  attributes.flags = TEXT_INPUT_FLAG_HAS_BEEN_CUSTOM_PASSWORD;
+  input_method_context_->UpdateFocus(true, TEXT_INPUT_TYPE_PASSWORD, attributes,
+                                     ui::TextInputClient::FOCUS_REASON_OTHER);
+
+  EXPECT_CALL(*mock_wrapper_, SetSurroundingText(_, _, _)).Times(0);
+  input_method_context_->SetSurroundingText(
+      kText, kTextRange, gfx::Range::InvalidRange(), kSelectionRange);
+  EXPECT_TRUE(input_method_context_->predicted_state_for_testing()
+                  .surrounding_text.empty());
+  input_method_context_->SendPredictedSurroundingText();
+
+  attributes.input_type = TEXT_INPUT_TYPE_TEXT;
+  attributes.flags = TEXT_INPUT_FLAG_NONE;
+  input_method_context_->UpdateFocus(true, TEXT_INPUT_TYPE_PASSWORD, attributes,
+                                     ui::TextInputClient::FOCUS_REASON_OTHER);
+
+  EXPECT_CALL(*mock_wrapper_,
+              SetSurroundingText(base::UTF16ToUTF8(kText),
+                                 gfx::Range::InvalidRange(), kSelectionRange));
+  input_method_context_->SetSurroundingText(
+      kText, kTextRange, gfx::Range::InvalidRange(), kSelectionRange);
+  EXPECT_EQ(
+      input_method_context_->predicted_state_for_testing().surrounding_text,
+      kText);
+}
+
 TEST_F(WaylandInputMethodContextWithMockV3Test, OnPreeditChanged) {
   const std::u16string text(50, u'あ');
   const std::string text_utf8 = base::UTF16ToUTF8(text);
@@ -2541,6 +2654,56 @@ TEST(WaylandInputMethodContextCedillaTest, KillSwitch) {
   feature_list.InitAndDisableFeature(kWaylandCedillaCompose);
   EXPECT_FALSE(ShouldComposeCedilla({{"GTK_IM_MODULE", "cedilla"}}));
   EXPECT_FALSE(ShouldComposeCedilla({{"LANG", "pt_BR.UTF-8"}}));
+}
+
+TEST_F(WaylandInputMethodContextV3Test, SynthesizeKeylessCommitPress) {
+  KeyEvent event(EventType::kKeyPressed, VKEY_UNKNOWN, EF_NONE);
+  ASSERT_TRUE(input_method_context_->SynthesizeKeylessCommitPress(std::nullopt,
+                                                                  &event));
+  EXPECT_EQ(VKEY_PROCESSKEY, event.key_code());
+  EXPECT_EQ(DomCode::NONE, event.code());
+  EXPECT_EQ(DomKey::PROCESS, event.GetDomKey());
+  EXPECT_FALSE(event.time_stamp().is_null());
+
+  // Fallback US layout when no XKB keymap is loaded yet.
+  ASSERT_TRUE(
+      input_method_context_->SynthesizeKeylessCommitPress(u'?', &event));
+  EXPECT_EQ(DomCode::SLASH, event.code());
+  EXPECT_EQ(VKEY_OEM_2, event.key_code());
+  EXPECT_EQ(EF_SHIFT_DOWN, event.flags());
+
+#if BUILDFLAG(USE_XKBCOMMON)
+  std::unique_ptr<xkb_context, XkbContextDeleter> xkb_context(
+      xkb_context_new(XKB_CONTEXT_NO_FLAGS));
+  xkb_rule_names names = {.layout = "fr"};
+  std::unique_ptr<xkb_keymap, XkbKeymapDeleter> xkb_keymap(
+      xkb_keymap_new_from_names(xkb_context.get(), &names,
+                                XKB_KEYMAP_COMPILE_NO_FLAGS));
+  ASSERT_TRUE(xkb_keymap);
+  std::unique_ptr<char, base::FreeDeleter> keymap_str(
+      xkb_keymap_get_as_string(xkb_keymap.get(), XKB_KEYMAP_FORMAT_TEXT_V1));
+  ASSERT_TRUE(keymap_str);
+  ASSERT_TRUE(KeyboardLayoutEngineManager::GetKeyboardLayoutEngine()
+                  ->SetCurrentLayoutFromBuffer(keymap_str.get()));
+
+  ASSERT_TRUE(
+      input_method_context_->SynthesizeKeylessCommitPress(u'a', &event));
+  EXPECT_EQ(DomCode::US_Q, event.code());
+  EXPECT_EQ(VKEY_A, event.key_code());
+  EXPECT_EQ(EF_NONE, event.flags());
+
+  ASSERT_TRUE(
+      input_method_context_->SynthesizeKeylessCommitPress(u'\u00e9', &event));
+  EXPECT_EQ(DomCode::DIGIT2, event.code());
+  EXPECT_EQ(VKEY_2, event.key_code());
+  EXPECT_EQ(EF_NONE, event.flags());
+
+  ASSERT_TRUE(
+      input_method_context_->SynthesizeKeylessCommitPress(u'?', &event));
+  EXPECT_EQ(DomCode::US_M, event.code());
+  EXPECT_EQ(VKEY_OEM_COMMA, event.key_code());
+  EXPECT_EQ(EF_SHIFT_DOWN, event.flags());
+#endif
 }
 
 }  // namespace ui

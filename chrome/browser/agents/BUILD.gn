@@ -1,0 +1,243 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//extensions/buildflags/buildflags.gni")
+
+assert(enable_extensions_core)
+
+source_set("prefs") {
+  sources = [
+    "agent_prefs.cc",
+    "agent_prefs.h",
+  ]
+
+  public_deps = [ "//base" ]
+  deps = [
+    "//components/pref_registry",
+    "//components/prefs",
+  ]
+}
+
+source_set("agents") {
+  public = [
+    "agent.h",
+    "agent_navigation_throttle.h",
+    "agent_permissions_manager.h",
+    "agent_service.h",
+    "agent_service_factory.h",
+    "agent_task_permission_request.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//components/keyed_service/core",
+    "//components/origin_gating/core",
+    "//components/tabs:public",
+    "//content/public/browser",
+    "//extensions/browser",
+    "//extensions/common",
+    "//ui/base",
+    "//url",
+  ]
+}
+
+source_set("impl") {
+  sources = [
+    "agent.cc",
+    "agent_navigation_throttle.cc",
+    "agent_permissions_manager.cc",
+    "agent_service.cc",
+    "agent_service_factory.cc",
+    "agent_task_permission_request.cc",
+  ]
+
+  deps = [
+    ":agents",
+    ":prefs",
+    "//base",
+    "//chrome/browser/origin_gating",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/side_panel",
+    "//chrome/browser/ui/side_panel:side_panel_views_dependent",
+    "//chrome/common:chrome_features",
+    "//chrome/common/extensions",
+    "//components/keyed_service/core",
+    "//components/origin_gating/core",
+    "//components/prefs",
+    "//components/tabs:public",
+    "//components/vector_icons",
+    "//content/public/browser",
+    "//extensions/browser",
+    "//extensions/common",
+    "//ui/base",
+    "//ui/color:color_headers",
+    "//ui/gfx",
+    "//ui/gfx/geometry",
+    "//url",
+  ]
+
+  if (!is_android) {
+    deps += [
+      ":pane_manager",
+      ":tab_group_coordinator",
+    ]
+  }
+}
+
+source_set("tab_controller") {
+  sources = [
+    "agent_tab_controller.cc",
+    "agent_tab_controller.h",
+  ]
+
+  public_deps = [
+    ":agents",
+    "//base",
+    "//components/tabs:public",
+    "//ui/base/unowned_user_data",
+  ]
+}
+
+if (!is_android) {
+  source_set("pane_manager") {
+    sources = [
+      "agent_pane_host.cc",
+      "agent_pane_host.h",
+      "agent_pane_manager.cc",
+      "agent_pane_manager.h",
+    ]
+
+    public_deps = [
+      ":agents",
+      "//base",
+      "//chrome/browser/profiles:profile",
+      "//components/sessions:session_id",
+      "//components/tabs:public",
+      "//extensions/common",
+      "//ui/base/unowned_user_data",
+      "//url",
+    ]
+
+    deps = [
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//content/public/browser",
+      "//extensions/browser",
+      "//extensions/common:mojom",
+      "//ui/base",
+    ]
+  }
+
+  source_set("tab_group_coordinator") {
+    sources = [
+      "agent_tab_group_coordinator.cc",
+      "agent_tab_group_coordinator.h",
+    ]
+
+    public_deps = [
+      "//base",
+      "//components/tabs:public",
+      "//extensions/common",
+    ]
+
+    deps = [
+      "//chrome/browser/profiles:profile",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//components/tab_groups",
+    ]
+  }
+}
+
+source_set("unit_tests") {
+  testonly = true
+
+  sources = [
+    "agent_permissions_manager_unittest.cc",
+    "agent_prefs_unittest.cc",
+    "agent_service_unittest.cc",
+    "agent_tab_controller_unittest.cc",
+  ]
+
+  deps = [
+    ":agents",
+    ":impl",
+    ":prefs",
+    ":tab_controller",
+    "//base",
+    "//base/test:test_support",
+    "//chrome/common:chrome_features",
+    "//chrome/test:test_support",
+    "//components/prefs",
+    "//components/sync_preferences:test_support",
+    "//components/tabs:public",
+    "//components/tabs:test_support",
+    "//content/test:test_support",
+    "//extensions/browser",
+    "//extensions/common",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//ui/base",
+    "//ui/gfx:test_support",
+    "//ui/gfx/geometry",
+    "//url",
+  ]
+
+  if (!is_android) {
+    sources += [
+      "agent_pane_manager_unittest.cc",
+      "agent_tab_group_coordinator_unittest.cc",
+    ]
+    deps += [
+      ":pane_manager",
+      ":tab_group_coordinator",
+      "//chrome/browser/ui:ui_features",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/browser_window/test:test_support",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//chrome/browser/ui/tabs:test_support",
+      "//components/sessions:session_id",
+      "//components/split_tabs",
+      "//components/tab_groups",
+      "//content/public/browser",
+      "//extensions/common:mojom",
+    ]
+  }
+}
+
+if (!is_android) {
+  source_set("browser_tests") {
+    testonly = true
+    defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+
+    sources = [ "agent_navigation_throttle_browsertest.cc" ]
+
+    deps = [
+      ":agents",
+      "//base",
+      "//base/test:test_support",
+      "//chrome/browser/extensions",
+      "//chrome/browser/extensions/api/side_panel",
+      "//chrome/browser/profiles:profile",
+      "//chrome/browser/ui/side_panel",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//chrome/common:chrome_features",
+      "//chrome/test:test_support",
+      "//components/tabs:public",
+      "//content/public/browser",
+      "//content/test:test_support",
+      "//extensions:test_support",
+      "//extensions/browser",
+      "//extensions/common",
+      "//net",
+      "//net:test_support",
+      "//testing/gtest",
+      "//ui/base",
+      "//ui/base/mojom",
+      "//url",
+    ]
+  }
+}

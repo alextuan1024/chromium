@@ -65,6 +65,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -132,6 +133,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -181,82 +183,6 @@ ci.builder(
 )
 
 ci.builder(
-    name = "android-11-x86-fyi-rel",
-    description_html = "Run Chromium tests on Android 11 x86 emulators.",
-    builder_spec = builder_config.builder_spec(
-        gclient_config = builder_config.gclient_config(
-            config = "chromium",
-            apply_configs = ["android"],
-        ),
-        chromium_config = builder_config.chromium_config(
-            config = "main_builder",
-            apply_configs = ["mb"],
-            build_config = builder_config.build_config.RELEASE,
-            target_arch = builder_config.target_arch.INTEL,
-            target_bits = 32,
-            target_platform = builder_config.target_platform.ANDROID,
-        ),
-        android_config = builder_config.android_config(config = "base_config"),
-    ),
-    gn_args = gn_args.config(
-        configs = [
-            "android_builder",
-            "release_builder",
-            "remoteexec",
-            "minimal_symbols",
-            "x86",
-            "strip_debug_info",
-            "android_fastbuild",
-            "webview_debug_package_name",
-            "webview_shell",
-        ],
-    ),
-    targets = targets.bundle(
-        targets = [
-            "android_11_emulator_fyi_gtests",
-        ],
-        mixins = [
-            "11-x86-emulator",
-            "emulator-4-cores",
-            "has_native_resultdb_integration",
-            "linux-jammy",
-        ],
-        per_test_modifications = {
-            "chrome_public_test_apk": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_11.chrome_public_test_apk.filter",
-                    "--timeout-scale=2.0",
-                ],
-                # TODO(crbug.com/40210655) Move to CI builder once stable
-                swarming = targets.swarming(
-                    dimensions = {
-                        "cores": "8",
-                    },
-                ),
-            ),
-            "content_browsertests": targets.mixin(
-                # TODO(crbug.com/40210655) Move to CI builder once stable
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 30,
-                ),
-            ),
-        },
-    ),
-    targets_settings = targets.settings(
-        os_type = targets.os_type.ANDROID,
-    ),
-    ssd = None,
-    console_view_entry = consoles.console_view_entry(
-        category = "emulator|x86|rel",
-        short_name = "11",
-    ),
-)
-
-ci.builder(
     name = "android-15-tablet-x64-fyi-rel",
     # TODO(crbug.com/376748979 ): Enable on branches once tests are stable
     # branch_selector = branches.selector.ANDROID_BRANCHES,
@@ -281,6 +207,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -309,6 +236,10 @@ ci.builder(
                     # https://crbug.com/375086487
                     "--gtest_filter=-InstallableManagerBrowserTest.CheckManifestWithIconThatIsTooSmall",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 6,
+                ),
             ),
         },
     ),
@@ -345,6 +276,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -408,6 +340,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -459,6 +392,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -487,18 +421,26 @@ ci.builder(
         per_test_modifications = {
             "android_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 10,
+                    hard_timeout_sec = 7200,
+                    shards = 4,
                 ),
             ),
             "android_browsertests_no_fieldtrial": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 10,
+                    hard_timeout_sec = 7200,
+                    shards = 5,
                 ),
             ),
             "base_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.base_unittests.filter;../../testing/buildbot/filters/android.emulator_17.base_unittests.filter",
                 ],
+            ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
             ),
             "chrome_public_test_apk": targets.mixin(
                 args = [
@@ -515,9 +457,15 @@ ci.builder(
                     "--skia-gold-consider-unsupported",
                 ],
             ),
+            "components_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
             "content_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 30,
+                    hard_timeout_sec = 7200,
+                    shards = 11,
                 ),
             ),
             "content_shell_crash_test": targets.remove(
@@ -561,6 +509,10 @@ ci.builder(
                     # Don't enable render tests on non-CQ builders
                     "--skia-gold-consider-unsupported",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
             ),
         },
     ),
@@ -617,6 +569,20 @@ ci.thin_tester(
             "has_native_resultdb_integration",
             "linux-jammy",
         ],
+        per_test_modifications = {
+            "webview_instrumentation_test_apk_mutations": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 4,
+                ),
+            ),
+            "webview_instrumentation_test_apk_no_field_trial": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
+            ),
+        },
     ),
     targets_settings = targets.settings(
         os_type = targets.os_type.ANDROID,
@@ -663,6 +629,23 @@ ci.thin_tester(
             "has_native_resultdb_integration",
             "linux-jammy",
         ],
+        per_test_modifications = {
+            "webview_64_32_cts_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
+            "webview_64_cts_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
+            "webview_64_cts_tests_no_field_trial": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
+        },
     ),
     targets_settings = targets.settings(
         os_type = targets.os_type.ANDROID,

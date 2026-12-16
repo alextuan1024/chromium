@@ -60,9 +60,6 @@ class SaveUpdateBubbleController
   // PasswordBubbleControllerBase methods:
   std::u16string GetTitle() const override;
 
-  // Returns the domain to be used as a subhead if the title requires it.
-  std::optional<std::u16string> GetDomainForSubhead() const;
-
   // Returns the recoverable password store error that currently blocks saving
   // credentials, or `std::nullopt` if saving is not blocked by a recoverable
   // error.
@@ -95,6 +92,13 @@ class SaveUpdateBubbleController
   std::vector<password_manager::PasswordForm> existing_credentials_;
 
   std::u16string original_username_;
+
+  // Recoverable error blocking password saving when the bubble was created,
+  // snapshotted like `state_`, `origin_`, and `pending_password_` so dismissal
+  // metrics remain accurate after delegate state resets or background error
+  // changes before close.
+  const std::optional<password_manager::ActionableError>
+      initial_recoverable_error_blocking_saving_;
 
   base::WeakPtrFactory<SaveUpdateBubbleController> weak_ptr_factory_{this};
 };

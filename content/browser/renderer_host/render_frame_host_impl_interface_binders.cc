@@ -31,7 +31,7 @@
 #include "content/browser/renderer_host/render_frame_host_delegate.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_view_host_impl.h"
-#include "content/browser/renderer_host/script_tools/script_tool_user_data.h"
+#include "content/browser/renderer_host/script_tools/script_tool_document_user_data.h"
 #include "content/browser/webid/request_service.h"
 #include "content/common/dom_automation_controller.mojom.h"
 #include "content/common/frame.mojom.h"
@@ -347,9 +347,13 @@ void RenderFrameHostImpl::SetUpMojoConnection() {
 }
 
 void RenderFrameHostImpl::TearDownMojoConnection() {
-  // While not directly a Mojo endpoint, |geolocation_service_| may attempt to
-  // cancel permission requests.
-  geolocation_service_.reset();
+  // `GeolocationServiceImpl` owns Mojo receivers/proxies, pending permission
+  // callbacks, and active geolocation counts. Delete it explicitly because
+  // `DocumentUserData` outlives a crashed RenderFrame (see
+  // https://crbug.com/1099237).
+  if (GeolocationServiceImpl::GetForCurrentDocument(this)) {
+    GeolocationServiceImpl::DeleteForCurrentDocument(this);
+  }
 
   associated_registry_.reset();
 
@@ -494,7 +498,7 @@ void RenderFrameHostImpl::BindFileBackedBlobFactory(
 
 void RenderFrameHostImpl::BindModelContextHost(
     mojo::PendingAssociatedReceiver<blink::mojom::ModelContextHost> receiver) {
-  ScriptToolUserData::Bind(this, std::move(receiver));
+  ScriptToolDocumentUserData::Bind(this, std::move(receiver));
 }
 
 }  // namespace content

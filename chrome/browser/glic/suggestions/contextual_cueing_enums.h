@@ -69,13 +69,42 @@ enum class GlicAutoOpenResult {
   kPreventedFromVerticalTabs = 2,
   kPreventedFromExistingSidePanelOpen = 3,
   kFailedUnknown = 4,
-  kPreventedFromWindowTooNarrow = 5,
+  kObsoletePreventedFromWindowTooNarrow = 5,
   kPreventedFromButtonNotVisible = 6,
-  kPreventedFromPdfPageCountBelowThreshold = 7,
+  kObsoletePreventedFromPdfPageCountBelowThreshold = 7,
   kPreventedFromCooldown = 8,
   kMaxValue = kPreventedFromCooldown,
 };
 // LINT.ThenChange(/tools/metrics/histograms/metadata/contextual_cueing/enums.xml:GlicAutoOpenResult)
+
+// The outcome of a zero state suggestions request based on recent pages.
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(RecentPagesSuggestionsResult)
+enum class RecentPagesSuggestionsResult {
+  kNoRecentPages = 0,
+  kModelError = 1,
+  kNoSuggestion = 2,
+  kSuggestionReturned = 3,
+  kCancelled = 4,
+  kFiltered = 5,
+  kMaxValue = kFiltered,
+};
+// LINT.ThenChange(/tools/metrics/histograms/metadata/contextual_cueing/enums.xml:RecentPagesSuggestionsResult)
+
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(ZeroStateSuggestionsInteraction)
+enum class ZeroStateSuggestionsInteraction {
+  kShown = 0,
+  kSuggestionClicked = 1,
+  kTypedPrompt = 2,
+  kOtherPrompt = 3,
+  kClosedWithoutInteraction = 4,
+  kClosedBeforeSuggestionsLoaded = 5,
+  kMaxValue = kClosedBeforeSuggestionsLoaded,
+};
+// LINT.ThenChange(/tools/metrics/histograms/metadata/contextual_cueing/enums.xml:ZeroStateSuggestionsInteraction)
 
 // LINT.IfChange(NudgeInteraction)
 enum class NudgeInteraction {

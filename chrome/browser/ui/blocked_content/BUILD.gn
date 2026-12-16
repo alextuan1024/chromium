@@ -25,6 +25,7 @@ source_set("blocked_content") {
     "//content/public/common",
     "//third_party/blink/public/common",
     "//ui/base:types",
+    "//ui/base/mojom",
     "//ui/base/unowned_user_data",
     "//url",
   ]
@@ -100,7 +101,6 @@ if (!is_android) {
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui/browser_window",
       "//chrome/test:test_support",
-      "//components/back_forward_cache",
       "//components/content_settings/browser",
     ]
     if (use_ozone) {

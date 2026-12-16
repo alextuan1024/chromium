@@ -6,14 +6,23 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
+#include "base/location.h"
 #include "base/run_loop.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/task_environment.h"
+#include "build/build_config.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/network_change_notifier.h"
 #include "services/network/public/mojom/network_change_manager.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
+
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
+#include "net/base/network_change_notifier_passive.h"
+#include "net/test/test_connection_cost_observer.h"
+#endif
 
 namespace network {
 
@@ -188,5 +197,186 @@ TEST_F(NetworkChangeManagerTest, NewClientReceivesCurrentType) {
   EXPECT_EQ(net::NetworkChangeNotifier::ConnectionType::CONNECTION_BLUETOOTH,
             network_change_manager_client2.connection_type());
 }
+
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
+TEST(NetworkChangeManagerConnectionCostTest, ForwardsConnectionCostOverMojo) {
+  base::test::TaskEnvironment task_environment;
+  net::NetworkChangeNotifier::DisableForTest disable_for_test;
+  NetworkChangeManager network_change_manager(
+      std::make_unique<net::NetworkChangeNotifierPassive>(
+          net::NetworkChangeNotifier::CONNECTION_WIFI,
+          net::NetworkChangeNotifier::SUBTYPE_UNKNOWN));
+
+  net::TestConnectionCostObserver cost_observer;
+  net::NetworkChangeNotifier::AddConnectionCostObserver(&cost_observer);
+
+  mojo::Remote<mojom::NetworkChangeManager> manager_remote;
+  network_change_manager.AddReceiver(
+      manager_remote.BindNewPipeAndPassReceiver());
+
+  auto send_cost = [&](net::NetworkChangeNotifier::ConnectionCost cost) {
+    manager_remote->OnNetworkChanged(
+        /*dns_changed=*/false,
+        mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+        /*connection_type_changed=*/false,
+        net::NetworkChangeNotifier::CONNECTION_UNKNOWN,
+        /*connection_subtype_changed=*/false,
+        mojom::ConnectionSubtype::SUBTYPE_UNKNOWN, cost);
+  };
+
+  send_cost(net::NetworkChangeNotifier::CONNECTION_COST_METERED);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            cost_observer.last_cost_changed_input());
+
+  // CONNECTION_COST_UNKNOWN clears the explicit override and falls back to
+  // the CONNECTION_WIFI heuristic (UNMETERED).
+  send_cost(net::NetworkChangeNotifier::CONNECTION_COST_UNKNOWN);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            cost_observer.last_cost_changed_input());
+  EXPECT_EQ(2u, cost_observer.cost_changed_calls());
+
+  send_cost(net::NetworkChangeNotifier::CONNECTION_COST_METERED);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(3u, cost_observer.cost_changed_calls());
+
+  send_cost(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(4u, cost_observer.cost_changed_calls());
+
+  net::NetworkChangeNotifier::RemoveConnectionCostObserver(&cost_observer);
+}
+
+TEST(NetworkChangeManagerConnectionCostTest,
+     AtomicConnectionTypeAndCostOverMojo) {
+  base::test::TaskEnvironment task_environment;
+  net::NetworkChangeNotifier::DisableForTest disable_for_test;
+  NetworkChangeManager network_change_manager(
+      std::make_unique<net::NetworkChangeNotifierPassive>(
+          net::NetworkChangeNotifier::CONNECTION_NONE,
+          net::NetworkChangeNotifier::SUBTYPE_NONE));
+
+  net::TestConnectionCostObserver cost_observer;
+  net::NetworkChangeNotifier::AddConnectionCostObserver(&cost_observer);
+
+  mojo::Remote<mojom::NetworkChangeManager> manager_remote;
+  network_change_manager.AddReceiver(
+      manager_remote.BindNewPipeAndPassReceiver());
+
+  auto flush_main_thread = []() {
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  };
+
+  // Transitioning offline -> unmetered cellular atomically avoids an
+  // intermediate cellular fallback METERED notification.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_4G,
+      /*connection_subtype_changed=*/true,
+      mojom::ConnectionSubtype::SUBTYPE_LTE,
+      net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED);
+  manager_remote.FlushForTesting();
+  flush_main_thread();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(0u, cost_observer.cost_changed_calls());
+
+  // Transitioning unmetered cellular -> offline with UNKNOWN clears the
+  // override atomically without exposing cellular fallback METERED.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_NONE,
+      /*connection_subtype_changed=*/true,
+      mojom::ConnectionSubtype::SUBTYPE_NONE,
+      net::NetworkChangeNotifier::CONNECTION_COST_UNKNOWN);
+  manager_remote.FlushForTesting();
+  flush_main_thread();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(0u, cost_observer.cost_changed_calls());
+
+  // Transitioning offline -> metered Wi-Fi notifies METERED once.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_WIFI,
+      /*connection_subtype_changed=*/false,
+      mojom::ConnectionSubtype::SUBTYPE_UNKNOWN,
+      net::NetworkChangeNotifier::CONNECTION_COST_METERED);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(1u, cost_observer.cost_changed_calls());
+
+  // Switching connection type with std::nullopt leaves the stored explicit
+  // cost (METERED) unchanged.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_ETHERNET,
+      /*connection_subtype_changed=*/false,
+      mojom::ConnectionSubtype::SUBTYPE_UNKNOWN, std::nullopt);
+  manager_remote.FlushForTesting();
+  flush_main_thread();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(1u, cost_observer.cost_changed_calls());
+
+  // Passing CONNECTION_COST_UNKNOWN clears the explicit override and falls
+  // back to UNMETERED for Ethernet.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_ETHERNET,
+      /*connection_subtype_changed=*/false,
+      mojom::ConnectionSubtype::SUBTYPE_UNKNOWN,
+      net::NetworkChangeNotifier::CONNECTION_COST_UNKNOWN);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(2u, cost_observer.cost_changed_calls());
+
+  // With stored cost at UNKNOWN, std::nullopt leaves it UNKNOWN so switching
+  // to cellular falls back to METERED and switching back to Wi-Fi restores
+  // UNMETERED.
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_4G,
+      /*connection_subtype_changed=*/false,
+      mojom::ConnectionSubtype::SUBTYPE_UNKNOWN, std::nullopt);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_METERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(3u, cost_observer.cost_changed_calls());
+
+  manager_remote->OnNetworkChanged(
+      /*dns_changed=*/false, mojom::IPAddressChangeType::IP_ADDRESS_CHANGE_NONE,
+      /*connection_type_changed=*/true,
+      net::NetworkChangeNotifier::CONNECTION_WIFI,
+      /*connection_subtype_changed=*/false,
+      mojom::ConnectionSubtype::SUBTYPE_UNKNOWN, std::nullopt);
+  cost_observer.WaitForConnectionCostChanged();
+  EXPECT_EQ(net::NetworkChangeNotifier::CONNECTION_COST_UNMETERED,
+            net::NetworkChangeNotifier::GetConnectionCost());
+  EXPECT_EQ(4u, cost_observer.cost_changed_calls());
+
+  net::NetworkChangeNotifier::RemoveConnectionCostObserver(&cost_observer);
+}
+#endif
 
 }  // namespace network

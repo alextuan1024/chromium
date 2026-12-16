@@ -36,11 +36,19 @@ class MockSidePanelUI : public SidePanelUI {
               (SidePanelEntryHideReason hide_reason, bool suppress_animations),
               (override));
   MOCK_METHOD(void,
+              ResetLoadingEntry,
+              (const SidePanelEntryKey& key),
+              (override));
+  MOCK_METHOD(void,
               Toggle,
               (SidePanelEntryKey key, SidePanelOpenTrigger open_trigger),
               (override));
   MOCK_METHOD(std::optional<SidePanelEntryId>,
               GetCurrentEntryId,
+              (),
+              (const, override));
+  MOCK_METHOD(std::optional<SidePanelEntryKey>,
+              GetCurrentEntryKey,
               (),
               (const, override));
   MOCK_METHOD(int, GetCurrentEntryDefaultContentWidth, (), (const, override));

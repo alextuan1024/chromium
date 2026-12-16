@@ -158,14 +158,18 @@ void HorizontalTabClosingHelper::ExitTabClosingMode() {
     return;
   }
 
+  ResetTabClosingMode();
+  auto allow_animation = root_node_->GetController()->ScopedAnimateLayout();
+  InvalidateLayout();
+}
+
+void HorizontalTabClosingHelper::ResetTabClosingMode() {
   in_tab_close_ = false;
   override_available_width_for_tabs_.reset();
   closing_split_handle_.reset();
   closing_split_tab_handle_.reset();
   StopMouseWatcher();
   touch_resize_timer_.Stop();
-  auto allow_animation = root_node_->GetController()->ScopedAnimateLayout();
-  InvalidateLayout();
 }
 
 void HorizontalTabClosingHelper::SetOverrideAvailableWidth(int override_width) {
@@ -275,7 +279,7 @@ void HorizontalTabClosingHelper::OnChildWillBeRemoved(
     }
     tab_node = child_node->children()[0].get();
     if (child_node->type() == TabCollectionNode::Type::GROUP) {
-      const int header_overlap = TabGroupStyle::GetTabGroupOverlapAdjustment();
+      const int header_overlap = TabGroupStyle::GetOverlapAdjustment();
       extra_removed_width =
           std::max(0, child_node->view()->width() - tab_node->view()->width() +
                           (tab_overlap - header_overlap));

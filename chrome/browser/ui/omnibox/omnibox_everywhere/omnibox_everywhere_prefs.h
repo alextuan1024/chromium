@@ -89,6 +89,22 @@ inline constexpr char kOmniboxEverywhereShowAiMode[] =
 inline constexpr char kLastTargetProfileDir[] =
     "omnibox_everywhere.last_target_profile_dir";
 
+// Local State preferences for the Windows taskbar pinning nudge.
+//
+// Integer preference counting the queries completed toward the next offer of
+// the nudge. It stops at the offer threshold and restarts from zero when an
+// offer is ignored, so it is not a lifetime query count.
+inline constexpr char kTaskbarPinNudgeQueryCount[] =
+    "omnibox_everywhere.taskbar_pin_nudge_query_count";
+// Boolean preference specifying whether the nudge was permanently dismissed
+// and must never be offered again.
+inline constexpr char kTaskbarPinNudgeDismissed[] =
+    "omnibox_everywhere.taskbar_pin_nudge_dismissed";
+// Integer preference counting the offers of the nudge that the user saw and
+// ignored.
+inline constexpr char kTaskbarPinNudgeIgnoreCount[] =
+    "omnibox_everywhere.taskbar_pin_nudge_ignore_count";
+
 // Boolean preference specifying whether the overall First Run Experience (FRE)
 // modal for Omnibox Everywhere has been dismissed or completed.
 inline constexpr char kFreDismissed[] = "omnibox_everywhere.fre_dismissed";
@@ -103,6 +119,12 @@ inline constexpr char kFreIntroDismissed[] =
     "omnibox_everywhere.fre_intro_dismissed";
 inline constexpr char kFreIntroImpressionCount[] =
     "omnibox_everywhere.fre_intro_impression_count";
+// Boolean preference specifying whether Stage 1 of the FRE was seen or
+// dismissed while a non-Google default search engine was active. Used to
+// re-show the regular (Google Lens) Stage 1 intro if the user later switches
+// their default search engine to Google.
+inline constexpr char kFreSeenWithNonGoogleDse[] =
+    "omnibox_everywhere.fre_seen_with_non_google_dse";
 
 // Preferences for Stage 2: Shortcut Setup Chin.
 inline constexpr char kFreShortcutSetupDismissed[] =

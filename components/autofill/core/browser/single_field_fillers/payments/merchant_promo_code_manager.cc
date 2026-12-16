@@ -52,8 +52,7 @@ MerchantPromoCodeManager::~MerchantPromoCodeManager() = default;
 void MerchantPromoCodeManager::OnFieldTypesDetermined(
     AutofillManager& manager,
     FormGlobalId form,
-    AutofillManager::Observer::FieldTypeSource source,
-    bool small_forms_were_parsed) {
+    AutofillManager::Observer::FieldTypeSource source) {
   const FormStructure* form_structure = manager.FindCachedFormById(form);
   if (!form_structure) {
     return;
@@ -80,9 +79,7 @@ void MerchantPromoCodeManager::OnFieldTypesDetermined(
           .GetPaymentsAutofillClient()
           ->GetPaymentsDataManager()
           .GetActiveAutofillPromoCodeOffersForOrigin(
-              manager.client()
-                  .GetLastCommittedPrimaryMainFrameOrigin()
-                  .GetURL());
+              manager.client().GetLastCommittedPrimaryMainFrameOrigin());
 
   // Log the page load funnel event on the first detection of a visible promo
   // code field on the current page.
@@ -118,8 +115,7 @@ void MerchantPromoCodeManager::OnBeforeFormSubmitted(AutofillManager& manager,
   const FormStructure* form_structure =
       manager.FindCachedFormById(form.global_id());
   if (!form_structure ||
-      !form_structure->GetFormTypes(GetAcUnrecognizedBehavior(client))
-           .contains(FormType::kCreditCardForm)) {
+      !form_structure->GetFormTypes().contains(FormType::kCreditCardForm)) {
     return;
   }
 
@@ -143,7 +139,7 @@ void MerchantPromoCodeManager::OnBeforeFormSubmitted(AutofillManager& manager,
       payments_client &&
       !payments_client->GetPaymentsDataManager()
            .GetActiveAutofillPromoCodeOffersForOrigin(
-               client.GetLastCommittedPrimaryMainFrameOrigin().GetURL())
+               client.GetLastCommittedPrimaryMainFrameOrigin())
            .empty();
 
   if (has_promo_code_for_page) {

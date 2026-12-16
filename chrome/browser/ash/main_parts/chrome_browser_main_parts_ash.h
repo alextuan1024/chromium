@@ -49,6 +49,11 @@ class CrostiniUnsupportedActionNotifier;
 namespace policy {
 class LockToSingleUserManager;
 class QuirksPolicyController;
+
+namespace restriction_schedule {
+class PostLogoutNotificationController;
+class UpcomingLogoutNotificationController;
+}  // namespace restriction_schedule
 }  // namespace policy
 
 namespace ash {
@@ -105,6 +110,7 @@ class ShortcutMappingPrefService;
 class ShutdownPolicyForwarder;
 class SigninProfileHandler;
 class SuspendPerfReporter;
+class SystemClientCertNetworkObserver;
 class SystemTokenCertDBInitializer;
 class TokenHandleStoreFactory;
 class UserAddingScreen;
@@ -192,6 +198,7 @@ class ChromeBrowserMainPartsAsh : public ChromeBrowserMainPartsLinux {
   std::unique_ptr<NetworkPrefStateObserver> network_pref_state_observer_;
   std::unique_ptr<BluetoothPrefStateObserver> bluetooth_pref_state_observer_;
   std::unique_ptr<BluetoothLogController> bluetooth_log_controller_;
+  std::unique_ptr<SystemClientCertNetworkObserver> system_client_cert_observer_;
   std::unique_ptr<IdleActionWarningObserver> idle_action_warning_observer_;
   std::unique_ptr<RendererFreezer> renderer_freezer_;
   std::unique_ptr<PowerMetricsReporter> power_metrics_reporter_;
@@ -304,6 +311,12 @@ class ChromeBrowserMainPartsAsh : public ChromeBrowserMainPartsLinux {
   // early, this will be false during PostMainMessageLoopRun(), etc.
   // Used to prevent shutting down classes that were not initialized.
   bool pre_profile_init_called_ = false;
+
+  // Cached before `MetricsService::Stop()` (called later in
+  // `ChromeBrowserMainParts::PostMainMessageLoopRun()`) so
+  // `PostDestroyThreads()` can respect `kExitAtShutdownDone` without activating
+  // trials after UMA stops.
+  bool exit_at_shutdown_done_ = false;
   std::unique_ptr<SigninProfileHandler> signin_profile_handler_;
 
   std::unique_ptr<policy::LockToSingleUserManager> lock_to_single_user_manager_;
@@ -359,6 +372,13 @@ class ChromeBrowserMainPartsAsh : public ChromeBrowserMainPartsLinux {
       services_customization_document_;
 
   std::unique_ptr<AshWebUIConfigManager> ash_web_ui_config_manager_;
+
+  std::unique_ptr<
+      policy::restriction_schedule::UpcomingLogoutNotificationController>
+      restriction_schedule_upcoming_logout_notification_controller_;
+  std::unique_ptr<
+      policy::restriction_schedule::PostLogoutNotificationController>
+      restriction_schedule_post_logout_notification_controller_;
 
   base::WeakPtrFactory<ChromeBrowserMainPartsAsh> weak_ptr_factory_{this};
 };

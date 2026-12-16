@@ -23,10 +23,11 @@
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_context_menu_controller.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_icon.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_window_drag_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere_service.h"
-#include "chrome/browser/ui/views/permissions/permission_prompt_observer.h"
 #include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
+#include "components/permissions/permission_prompt_observer.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/blink/public/mojom/page/draggable_region.mojom-forward.h"
@@ -48,6 +49,7 @@ class OmniboxEverywhereUI;
 class Profile;
 class ScopedKeepAlive;
 class SkBitmap;
+class TemplateURLService;
 
 namespace blink {
 class WebMouseEvent;
@@ -59,9 +61,6 @@ class UnhandledKeyboardEventHandler;
 
 namespace omnibox_everywhere {
 
-#if defined(USE_AURA)
-class OmniboxEverywhereEventHandlerAura;
-#endif
 class OmniboxEverywhereRegionSelectOverlay;
 class OmniboxEverywhereWidgetDelegate;
 
@@ -73,7 +72,7 @@ class OmniboxEverywhereUIManager
       public BrowserCollectionObserver,
       public OmniboxEverywhereContextMenuController::Delegate,
       public OmniboxEverywhereWindowDragController::Delegate,
-      public PermissionPromptObserver::Observer {
+      public permissions::PermissionPromptObserver::Observer {
  public:
   // Modal surfaces owned by the widget that keep it from being dismissed on
   // deactivation.
@@ -227,6 +226,9 @@ class OmniboxEverywhereUIManager
   void OnDragEntered();
   void OnDragExited();
 
+  // TODO(crbug.com/591837497): Extract screenshare, disclosure dialog, and
+  // region-select overlay handling out of `OmniboxEverywhereUIManager` into its
+  // own controller.
   using RegionCaptureSource = OmniboxEverywhereService::RegionCaptureSource;
 
   void OnScreensharePickerOpened();
@@ -241,8 +243,20 @@ class OmniboxEverywhereUIManager
   void ShowRegionSelectOverlay(const SkBitmap& screenshot,
                                const RegionCaptureSource& source,
                                RegionSelectedCallback callback);
-  void OnRegionSelectOverlayClosed(RegionSelectedCallback callback,
-                                   const SkBitmap& result_bitmap);
+  using RegionSelectDisplaysParams =
+      OmniboxEverywhereService::RegionSelectDisplaysParams;
+  using RegionSelectDisplaysResult =
+      OmniboxEverywhereService::RegionSelectDisplaysResult;
+  using RegionSelectDisplaysCallback =
+      OmniboxEverywhereService::RegionSelectDisplaysCallback;
+  // Like `ShowRegionSelectOverlay()`, but takes one screenshot per display
+  // rather than one screenshot that spans the displays, and shows a
+  // share-screen bubble on connected displays without a screenshot (when at
+  // least one display has a screenshot). `callback` must be non-null and is
+  // always invoked once (synchronously or asynchronously).
+  void ShowRegionSelectOverlayForDisplays(
+      const RegionSelectDisplaysParams& params,
+      RegionSelectDisplaysCallback callback);
 
   // BrowserCollectionObserver:
   void OnBrowserCreated(BrowserWindowInterface* browser) override {}
@@ -264,6 +278,16 @@ class OmniboxEverywhereUIManager
   // Called from the WebContents delegate before mouse events reach the
   // renderer. Returns true if `event` should not reach the renderer.
   bool PreHandleMouseEvent(const blink::WebMouseEvent& event);
+
+  // Updates the open widget icon and, on Windows, the taskbar and Start Menu
+  // icons to match `template_url_service`. `template_url_service` is not
+  // retained and may be null (indicating the default search engine is unknown).
+  void OnDefaultSearchEngineChanged(
+      const TemplateURLService* template_url_service);
+
+  SearchEngineIcon search_engine_icon_for_testing() const {
+    return search_engine_icon_;
+  }
 
 #if BUILDFLAG(IS_WIN)
   // Creates the Start Menu shortcut the Shell requires for taskbar pinning,
@@ -316,12 +340,11 @@ class OmniboxEverywhereUIManager
     return context_menu_controller_.get();
   }
   bool is_dragging_for_testing() const { return is_dragging_; }
-#if defined(USE_AURA)
-  OmniboxEverywhereEventHandlerAura* event_handler_for_testing() {
-    return event_handler_.get();
-  }
-#endif
   bool is_demoted() const { return is_demoted_; }
+  void set_contents_wrapper_factory_for_testing(
+      ContentsWrapperFactory factory) {
+    contents_wrapper_factory_ = std::move(factory);
+  }
 
  private:
   using ModalSet = base::EnumSet<Modal, Modal::kMinValue, Modal::kMaxValue>;
@@ -332,10 +355,15 @@ class OmniboxEverywhereUIManager
                            std::optional<gfx::Rect> bounds);
   void ActivateAndFocus();
   void OnEphemeralModelPrefChanged();
+  void RebuildWidgetForEphemeralModelPrefChange();
 
 #if BUILDFLAG(IS_WIN)
   // Disables taskbar pinning if no Start Menu shortcut is available.
   void OnStartMenuShortcutChecked(bool shortcut_exists);
+
+  // Rewrites existing Start Menu and pinned taskbar shortcuts to match
+  // `search_engine_icon_`.
+  void UpdateShortcutIcons();
 #endif
   void OnMostVisitedPrefChanged();
   OmniboxEverywhereService* GetOmniboxEverywhereService();
@@ -398,6 +426,10 @@ class OmniboxEverywhereUIManager
   void OnScreenshotDisclosureClosed(base::OnceClosure on_accepted,
                                     base::OnceClosure on_cancelled,
                                     views::Widget::ClosedReason reason);
+  template <typename Result>
+  void OnRegionSelectOverlayClosed(
+      base::OnceCallback<void(const Result&)> callback,
+      const Result& result);
   void SetModalOpen(Modal modal, bool open);
   void UpdateModalInteractionState();
 
@@ -408,10 +440,6 @@ class OmniboxEverywhereUIManager
   void OnWindowDragStarted() override;
   void OnWindowDragEnded() override;
   void ForwardMouseEventToRenderer(const blink::WebMouseEvent& event) override;
-
-#if defined(USE_AURA)
-  std::unique_ptr<OmniboxEverywhereEventHandlerAura> event_handler_;
-#endif
 
   // The native window hosting the Omnibox Everywhere UI.
   raw_ptr<Profile> profile_ = nullptr;
@@ -458,6 +486,7 @@ class OmniboxEverywhereUIManager
   // reactivate the widget after the grace period.
   base::CancelableOnceClosure deactivation_task_;
   base::CancelableOnceClosure hotkey_dropdown_deactivation_task_;
+  base::CancelableOnceClosure ephemeral_model_rebuild_task_;
   // Running while a deactivation-triggered dismissal is deferred because a
   // mouse button was held at deactivation time (potential drag onto the
   // widget). See `HandleWidgetDeactivated()`.
@@ -469,9 +498,11 @@ class OmniboxEverywhereUIManager
       widget_observation_{this};
   base::ScopedObservation<ProfileBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
-  base::ScopedObservation<PermissionPromptObserver,
-                          PermissionPromptObserver::Observer>
+  base::ScopedObservation<permissions::PermissionPromptObserver,
+                          permissions::PermissionPromptObserver::Observer>
       permission_prompt_observation_{this};
+
+  SearchEngineIcon search_engine_icon_ = SearchEngineIcon::kUnknown;
 
 #if BUILDFLAG(IS_WIN)
   base::SequenceBound<OmniboxEverywhereShortcutHelperWin> shortcut_helper_;

@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import type {TabSearchSplitItemElement} from 'chrome://tab-search.top-chrome/tab_search.js';
 import {SplitTabLayout, SplitViewData, TabGroupColor} from 'chrome://tab-search.top-chrome/tab_search.js';
 import {assertEquals, assertFalse, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
@@ -98,6 +97,32 @@ suite('TabSearchSplitItemTest', () => {
     assertEquals('local or shared file', domains[1]!.textContent);
   });
 
+  test('HandlesInvalidUrls', async () => {
+    const token = sampleToken(1n, 1n);
+    const data = new SplitViewData({
+      splitView: {
+        sessionId: -1,
+        id: token,
+        tabCount: 2,
+        lastActiveTime: {internalValue: 0n},
+        lastActiveElapsedText: '2 mins ago',
+        tabUrls: ['', 'http://[invalid'],
+        tabTitles: ['Empty', 'Malformed'],
+        layout: SplitTabLayout.kSideBySide,
+        groupId: null,
+      },
+    });
+
+    setupTest(data);
+    await tabSearchSplitItem.updateComplete;
+
+    const domains =
+        tabSearchSplitItem.shadowRoot.querySelectorAll('.domain-text bdi');
+    assertEquals(2, domains.length);
+    assertEquals('about:blank', domains[0]!.textContent);
+    assertEquals('about:blank', domains[1]!.textContent);
+  });
+
   test('GroupDetailsPresence', async () => {
     const token = sampleToken(1n, 1n);
     const data = new SplitViewData({
@@ -127,13 +152,8 @@ suite('TabSearchSplitItemTest', () => {
         tabSearchSplitItem.shadowRoot.querySelector<HTMLElement>('#groupDot')!;
     assertNotEquals(null, groupDotElement);
 
-    const useColorRefresh = loadTimeData.getBoolean('useTabGroupColorRefresh');
-    const expectedColorVar = useColorRefresh ?
-        'var(--tab-group-refresh-color-blue)' :
-        'var(--tab-group-color-blue)';
-
     assertEquals(
-        expectedColorVar,
+        'var(--tab-group-color-blue)',
         groupDotElement.style.getPropertyValue('--group-dot-color'));
   });
 });

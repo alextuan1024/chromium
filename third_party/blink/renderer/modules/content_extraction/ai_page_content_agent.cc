@@ -5,6 +5,7 @@
 #include "third_party/blink/renderer/modules/content_extraction/ai_page_content_agent.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <ranges>
@@ -12,6 +13,7 @@
 
 #include "base/check.h"
 #include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
@@ -45,6 +47,7 @@
 #include "third_party/blink/renderer/core/editing/ime/input_method_controller.h"
 #include "third_party/blink/renderer/core/editing/selection_template.h"
 #include "third_party/blink/renderer/core/editing/serializers/markup_formatter.h"
+#include "third_party/blink/renderer/core/execution_context/security_context.h"
 #include "third_party/blink/renderer/core/exported/web_view_impl.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
@@ -59,6 +62,7 @@
 #include "third_party/blink/renderer/core/html/forms/html_option_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_select_element.h"
 #include "third_party/blink/renderer/core/html/forms/option_list.h"
+#include "third_party/blink/renderer/core/html/forms/step_range.h"
 #include "third_party/blink/renderer/core/html/forms/text_control_element.h"
 #include "third_party/blink/renderer/core/html/html_anchor_element.h"
 #include "third_party/blink/renderer/core/html/html_details_element.h"
@@ -68,6 +72,7 @@
 #include "third_party/blink/renderer/core/html/html_meta_element.h"
 #include "third_party/blink/renderer/core/html/html_summary_element.h"
 #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/input/event_handler.h"
 #include "third_party/blink/renderer/core/keywords.h"
 #include "third_party/blink/renderer/core/layout/adjust_for_absolute_zoom.h"
@@ -113,6 +118,8 @@
 #include "third_party/blink/renderer/platform/geometry/infinite_int_rect.h"
 #include "third_party/blink/renderer/platform/geometry/layout_unit.h"
 #include "third_party/blink/renderer/platform/graphics/image.h"
+#include "third_party/blink/renderer/platform/graphics/visual_rect_flags.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/image-decoders/image_decoder.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
@@ -122,10 +129,12 @@
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/widget/frame_widget.h"
+#include "third_party/blink/renderer/platform/wtf/decimal.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_to_number.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_view.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 #include "ui/accessibility/ax_role_properties.h"
@@ -232,6 +241,9 @@ class AutoBuildHelper final : public NativeEventListener {
 
 namespace {
 
+// If a corresponding iOS APC change needs to be done as a follow-up, please
+// add a TODO and/or file a bug to track the work.
+// LINT.IfChange(AIPageContentExtractionHelpers)
 String ReplaceUnpairedSurrogates(const StringView& node_text) {
   if (!RuntimeEnabledFeatures::AIPageContentConvertNodeTextToUtf8Enabled()) {
     return node_text.ToString();
@@ -272,10 +284,6 @@ String ConvertNodeTextToUtf8(const AtomicString& node_text) {
 constexpr MapCoordinatesFlags kMapToViewportFlags = {
     MapCoordinatesMode::kTraverseDocumentBoundaries,
     MapCoordinatesMode::kApplyRemoteViewportTransform};
-constexpr VisualRectFlags kVisualRectFlags = {
-    VisualRectFlag::kUseGeometryMapper,
-    VisualRectFlag::kApplyRemoteViewportTransform,
-    VisualRectFlag::kIgnoreFilters};
 
 constexpr float kHeading1FontSizeMultiplier = 2;
 constexpr float kHeading3FontSizeMultiplier = 1.17;
@@ -300,6 +308,7 @@ constexpr float kHeading6FontSizeMultiplier = 0.67;
 // clip-path/LocalBoundingBoxRectForAccessibility selection logic.
 gfx::Rect ComputeVisibleBoundingBox(
     const LayoutObject& object,
+    VisualRectFlags visual_rect_flags,
     gfx::RectF* local_bounding_box_out = nullptr) {
   // Layout must be complete before computing bounding boxes.
   DCHECK(object.GetDocument().Lifecycle().GetState() >=
@@ -322,13 +331,14 @@ gfx::Rect ComputeVisibleBoundingBox(
   // 4. Viewport clipping (anything outside the viewport is clipped)
   //
   // The nullptr ancestor means "map to the root of the document". When used
-  // with kVisualRectFlags, this gives us visual viewport-relative coordinates,
-  // but clips to the layout viewport -- a potential source of confusion.
+  // with `visual_rect_flags` from GetVisualRectFlags(), this gives us visual
+  // viewport-relative coordinates, but clips to the layout viewport -- a
+  // potential source of confusion.
   // TODO(khushalsagar): It might be more optimal to derive this from output of
   // paint.
   gfx::RectF visual_viewport_relative_rect = local_object_rect;
   object.MapToVisualRectInAncestorSpace(nullptr, visual_viewport_relative_rect,
-                                        kVisualRectFlags);
+                                        visual_rect_flags);
 
   // Why do we clamp/intersect after MapToVisualRectInAncestorSpace()?
   //
@@ -458,16 +468,17 @@ bool IsUnboundedOrSaturatedViewportRect(const gfx::Rect& rect) {
 }
 
 // Maps a local bounding box to an unclipped outer bounding box in viewport
-// coordinates using the GeometryMapper pipeline.
+// coordinates using MapToVisualRectInAncestorSpace() with `visual_rect_flags`.
 gfx::Rect LocalToOuterBoundingBox(const LayoutObject& object,
-                                  const gfx::RectF& local_bounding_box) {
+                                  const gfx::RectF& local_bounding_box,
+                                  VisualRectFlags visual_rect_flags) {
   // This mapping intentionally skips ancestor and viewport clips while still
   // applying transforms, scroll offsets, and filters. It keeps the math aligned
   // with ComputeVisibleBoundingBox() without re-deriving local geometry.
   gfx::RectF unclipped_box = local_bounding_box;
   const bool mapped_outer = object.MapToVisualRectInAncestorSpace(
       nullptr, unclipped_box,
-      base::Union(kVisualRectFlags,
+      base::Union(visual_rect_flags,
                   {VisualRectFlag::kSkipAncestorAndViewportClips}));
   if (!mapped_outer || unclipped_box.IsEmpty()) {
     return gfx::Rect();
@@ -493,17 +504,19 @@ mojom::blink::AIPageContentCssPosition ConvertCssPosition(
 // Builds the geometry APC emits. Reachability checks use the same boxes so
 // they make decisions from the geometry consumers will see.
 mojom::blink::AIPageContentGeometryPtr ComputeNodeGeometry(
-    const LayoutObject& object) {
+    const LayoutObject& object,
+    VisualRectFlags visual_rect_flags) {
   auto geometry = mojom::blink::AIPageContentGeometry::New();
   geometry->css_position = ConvertCssPosition(object.Style().GetPosition());
 
   gfx::RectF local_bounding_box;
   geometry->visible_bounding_box =
-      ComputeVisibleBoundingBox(object, &local_bounding_box);
+      ComputeVisibleBoundingBox(object, visual_rect_flags, &local_bounding_box);
   const bool map_to_outer =
       RuntimeEnabledFeatures::AIPageContentOuterBoxMapToAncestorSpaceEnabled();
   geometry->outer_bounding_box =
-      map_to_outer ? LocalToOuterBoundingBox(object, local_bounding_box)
+      map_to_outer ? LocalToOuterBoundingBox(object, local_bounding_box,
+                                             visual_rect_flags)
                    : ComputeOuterBoundingBox(object);
 
   // A visible rect is the best safe fallback when the unclipped outer mapping
@@ -519,6 +532,7 @@ mojom::blink::AIPageContentGeometryPtr ComputeNodeGeometry(
 const mojom::blink::AIPageContentGeometry& GetOrComputeNodeGeometry(
     const LayoutObject& object,
     const mojom::blink::AIPageContentNode* content_node,
+    VisualRectFlags visual_rect_flags,
     mojom::blink::AIPageContentGeometryPtr& computed_geometry) {
   // Use the geometry already stored on the APC node when there is one.
   if (content_node && content_node->content_attributes &&
@@ -526,7 +540,7 @@ const mojom::blink::AIPageContentGeometry& GetOrComputeNodeGeometry(
     return *content_node->content_attributes->geometry;
   }
 
-  computed_geometry = ComputeNodeGeometry(object);
+  computed_geometry = ComputeNodeGeometry(object, visual_rect_flags);
   return *computed_geometry;
 }
 
@@ -579,7 +593,8 @@ bool IsAnchoredOffscreen(const LayoutObject& object,
                          const mojom::blink::AIPageContentGeometry& geometry,
                          bool is_in_fixed_pos_subtree,
                          const LayoutBox* nearest_overflow_container,
-                         bool is_inside_unreachable_overflow_container) {
+                         bool is_inside_unreachable_overflow_container,
+                         VisualRectFlags visual_rect_flags) {
   // Any visible pixels mean the node is reachable right now.
   if (!geometry.visible_bounding_box.IsEmpty()) {
     return false;
@@ -626,8 +641,9 @@ bool IsAnchoredOffscreen(const LayoutObject& object,
   // intersect the root document's scrollable bounds, because normal document
   // scrolling can still bring them onscreen later.
   const gfx::Rect reachable_bounds =
-      is_in_fixed_pos_subtree ? ComputeVisibleBoundingBox(*layout_view)
-                              : ComputeDocumentBoundsInViewport(*layout_view);
+      is_in_fixed_pos_subtree
+          ? ComputeVisibleBoundingBox(*layout_view, visual_rect_flags)
+          : ComputeDocumentBoundsInViewport(*layout_view);
   return !geometry.outer_bounding_box.Intersects(reachable_bounds);
 }
 
@@ -1591,7 +1607,7 @@ void ProcessVideoNode(const HTMLVideoElement& video_element,
   }
 
   auto video_data = mojom::blink::AIPageContentVideoData::New();
-  KURL video_url = video_element.SourceURL();
+  const KURL& video_url = video_element.currentSrc();
   // TODO(b/382558422): Consider filtering out data URLs.
   video_data->url = video_url;
   video_data->source_origin = GetOriginForUrl(video_url, &video_element);
@@ -1912,6 +1928,160 @@ bool RoleSupportsAriaPlaceholder(ax::mojom::blink::Role role) {
   return ui::IsTextField(role) || ui::IsComboBox(role);
 }
 
+// aria-autocomplete is defined on text fields (non-native role="combobox" maps
+// to kComboBoxGrouping and is emitted as a container rather than a form
+// control in Blink).
+bool RoleSupportsAriaAutocomplete(ax::mojom::blink::Role role) {
+  return ui::IsTextField(role);
+}
+
+std::optional<mojom::blink::AIPageContentAriaAutocomplete> GetAriaAutocomplete(
+    const Element& element) {
+  const AtomicString& value =
+      AXObject::AriaAttribute(element, html_names::kAriaAutocompleteAttr);
+  if (value.empty()) {
+    return std::nullopt;
+  }
+  const StringView stripped = StringView(value).StripWhiteSpace();
+  if (EqualIgnoringAsciiCase(stripped, "none")) {
+    return mojom::blink::AIPageContentAriaAutocomplete::kNone;
+  }
+  if (EqualIgnoringAsciiCase(stripped, "inline")) {
+    return mojom::blink::AIPageContentAriaAutocomplete::kInline;
+  }
+  if (EqualIgnoringAsciiCase(stripped, "list")) {
+    return mojom::blink::AIPageContentAriaAutocomplete::kList;
+  }
+  if (EqualIgnoringAsciiCase(stripped, "both")) {
+    return mojom::blink::AIPageContentAriaAutocomplete::kBoth;
+  }
+  return std::nullopt;
+}
+
+bool IsAriaRangeRole(ax::mojom::blink::Role role) {
+  using ax::mojom::blink::Role;
+  switch (role) {
+    case Role::kMeter:
+    case Role::kProgressIndicator:
+    case Role::kScrollBar:
+    case Role::kSlider:
+    case Role::kSpinButton:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsNativeRangeControlType(mojom::blink::FormControlType form_control_type) {
+  return form_control_type == mojom::blink::FormControlType::kInputRange ||
+         form_control_type == mojom::blink::FormControlType::kInputNumber;
+}
+
+std::optional<double> ParseFiniteDouble(const StringView& value) {
+  const StringView stripped = value.StripWhiteSpace();
+  if (stripped.empty()) {
+    return std::nullopt;
+  }
+  const std::optional<double> parsed = StringToDouble(stripped);
+  if (!parsed.has_value() || !std::isfinite(*parsed)) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+std::optional<double> ParseAriaNumberAttribute(const Element& element,
+                                               const QualifiedName& attribute) {
+  return ParseFiniteDouble(AXObject::AriaAttribute(element, attribute));
+}
+
+bool HasAnyRangeData(const mojom::blink::AIPageContentRangeData& data) {
+  return data.min_value.has_value() || data.max_value.has_value() ||
+         data.current_value.has_value() || data.step.has_value();
+}
+
+void PopulateNativeInputRangeData(
+    const HTMLInputElement& input_element,
+    mojom::blink::AIPageContentAttributes& attributes) {
+  if (!IsNativeRangeControlType(input_element.FormControlType())) {
+    return;
+  }
+
+  auto range_data = mojom::blink::AIPageContentRangeData::New();
+  const StepRange step_range = input_element.CreateStepRange(kRejectAny);
+  if (step_range.HasMin()) {
+    const double min_val = step_range.Minimum().ToDouble();
+    if (std::isfinite(min_val)) {
+      range_data->min_value = min_val;
+    }
+  }
+  if (step_range.HasMax()) {
+    const double max_val = step_range.Maximum().ToDouble();
+    if (std::isfinite(max_val)) {
+      range_data->max_value = max_val;
+    }
+  }
+  if (range_data->min_value.has_value() && range_data->max_value.has_value() &&
+      *range_data->max_value < *range_data->min_value) {
+    range_data->max_value = range_data->min_value;
+  }
+  if (step_range.HasStep()) {
+    const double step_val = step_range.Step().ToDouble();
+    // `blink::Decimal` has a wider exponent range than `double`, so extreme
+    // values (e.g. `step="1e-400"`) can underflow to `0.0` or overflow to
+    // `Inf`. Fall back to the HTML default step of `1.0` rather than omitting
+    // `step` (which signals `step="any"`).
+    range_data->step =
+        (std::isfinite(step_val) && step_val > 0.0) ? step_val : 1.0;
+  }
+  if (!ShouldRedactSubtree(attributes.redaction_decision)) {
+    const double current_val = input_element.valueAsNumber();
+    if (std::isfinite(current_val)) {
+      range_data->current_value = current_val;
+    }
+  }
+  if (HasAnyRangeData(*range_data)) {
+    attributes.range_data = std::move(range_data);
+  }
+}
+
+void PopulateAriaRangeData(const Element* element,
+                           ax::mojom::blink::Role aria_role,
+                           mojom::blink::AIPageContentAttributes& attributes) {
+  if (!element || !IsAriaRangeRole(aria_role) || attributes.range_data ||
+      attributes.redaction_decision !=
+          mojom::blink::AIPageContentRedactionDecision::kNoRedactionNecessary) {
+    return;
+  }
+  // Native `<input type="range">` / `<input type="number">` inputs already used
+  // authoritative HTML bounds in `PopulateNativeInputRangeData()`.
+  if (const auto* input_element = DynamicTo<HTMLInputElement>(element);
+      input_element &&
+      IsNativeRangeControlType(input_element->FormControlType())) {
+    return;
+  }
+
+  const std::optional<double> min_value =
+      ParseAriaNumberAttribute(*element, html_names::kAriaValueminAttr);
+  std::optional<double> max_value =
+      ParseAriaNumberAttribute(*element, html_names::kAriaValuemaxAttr);
+  if (min_value.has_value() && max_value.has_value() &&
+      *max_value < *min_value) {
+    max_value = min_value;
+  }
+  const std::optional<double> current_value =
+      ParseAriaNumberAttribute(*element, html_names::kAriaValuenowAttr);
+  if (!min_value.has_value() && !max_value.has_value() &&
+      !current_value.has_value()) {
+    return;
+  }
+
+  auto range_data = mojom::blink::AIPageContentRangeData::New();
+  range_data->min_value = min_value;
+  range_data->max_value = max_value;
+  range_data->current_value = current_value;
+  attributes.range_data = std::move(range_data);
+}
+
 // Maps ARIA roles to a FormControlType where the semantics are clear enough to
 // surface APC form control data.
 bool FormControlTypeForAriaRole(ax::mojom::blink::Role role,
@@ -1938,12 +2108,24 @@ bool FormControlTypeForAriaRole(ax::mojom::blink::Role role,
   }
 }
 
+LayoutUnit ResolveDefaultLineHeight(const ComputedStyle& style) {
+  if (!RuntimeEnabledFeatures::
+          AIPageContentAvoidColdFontLoadForLineHeightEnabled()) {
+    return style.ComputedLineHeightAsFixed();
+  }
+  // W3C CSS 2.1 section 10.8.1 recommended normal line-height multiplier.
+  constexpr float kNormalLineHeightFactor = 1.2f;
+  return style.ComputedLineHeightAsFixedIfFontCached().value_or(
+      LayoutUnit::FromFloatRound(style.ComputedFontSize() *
+                                 kNormalLineHeightFactor));
+}
+
 uint32_t ComputeDefaultLineHeightPx(const ComputedStyle& style) {
-  const LayoutUnit line_height_px = AdjustForAbsoluteZoom::AdjustLayoutUnit(
-      style.ComputedLineHeightAsFixed(), style);
+  const LayoutUnit adjusted_line_height =
+      absolute_zoom::AdjustLayoutUnit(ResolveDefaultLineHeight(style), style);
   // Consumers use this as a minimum row size, so keep fractional and zero-ish
   // values conservative instead of rounding down to 0.
-  return static_cast<uint32_t>(std::max(1, line_height_px.Ceil()));
+  return static_cast<uint32_t>(std::max(1, adjusted_line_height.Ceil()));
 }
 
 // Used only when there is no styled <html> LayoutObject, e.g. display:none or
@@ -2027,6 +2209,9 @@ bool ProcessAriaFormControlNode(
 
   if (has_aria_checked) {
     form_control_data.is_checked = aria_checked;
+  }
+  if (RoleSupportsAriaAutocomplete(aria_role)) {
+    form_control_data.aria_autocomplete = GetAriaAutocomplete(element);
   }
   return true;
 }
@@ -2140,8 +2325,27 @@ void ProcessFormControlNode(const HTMLFormControlElement& form_control_element,
     const bool is_checkable_input =
         input_element && input_element->IsCheckable();
     if (!is_checkable_input && !should_redact_value) {
-      form_control_data->field_value =
-          ReplaceUnpairedSurrogates(text_control_element->Value());
+      String field_value = text_control_element->Value();
+      // Surface human-readable `aria-valuetext` in `field_value` for native
+      // range/number inputs while `range_data->current_value` holds the numeric
+      // value. Require `kNoRedactionNecessary` so empty password-like inputs
+      // (`kUnredacted_EmptyPassword` / `kUnredacted_EmptyCustomPassword`) do
+      // not leak `aria-valuetext`.
+      if (input_element &&
+          attributes.redaction_decision ==
+              mojom::blink::AIPageContentRedactionDecision::
+                  kNoRedactionNecessary &&
+          IsNativeRangeControlType(form_control_data->form_control_type)) {
+        const AtomicString& aria_valuetext = AXObject::AriaAttribute(
+            *input_element, html_names::kAriaValuetextAttr);
+        if (!aria_valuetext.empty()) {
+          field_value = aria_valuetext;
+        }
+      }
+      form_control_data->field_value = ReplaceUnpairedSurrogates(field_value);
+    }
+    if (input_element) {
+      PopulateNativeInputRangeData(*input_element, attributes);
     }
     String placeholder_value = text_control_element->GetPlaceholderValue();
     if (placeholder_value.empty()) {
@@ -2159,10 +2363,16 @@ void ProcessFormControlNode(const HTMLFormControlElement& form_control_element,
                                       html_names::kAriaReadonlyAttr)) {
       form_control_data->is_readonly = true;
     }
+
+    if (text_control_element->IsTextControl()) {
+      form_control_data->aria_autocomplete =
+          GetAriaAutocomplete(form_control_element);
+    }
   }
   if (const auto* html_input_element =
           DynamicTo<HTMLInputElement>(form_control_element)) {
     form_control_data->is_checked = html_input_element->Checked();
+    form_control_data->has_datalist = html_input_element->DataList() != nullptr;
   }
   if (const auto* select_element =
           DynamicTo<HTMLSelectElement>(form_control_element);
@@ -2327,6 +2537,7 @@ void OffsetNodeGeometry(mojom::blink::AIPageContentNode& node,
     OffsetNodeGeometry(*child, offset);
   }
 }
+// LINT.ThenChange(//ios/chrome/browser/intelligence/proto_wrappers/resources/annotated_page_content_extraction.ts:ExtractAnnotatedPageContent)
 
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
@@ -2654,6 +2865,9 @@ mojom::blink::AIPageContentPtr AIPageContentAgent::GetAIPageContentInternal(
   return builder.Build(*frame);
 }
 
+// If a corresponding iOS APC change needs to be done as a follow-up, please
+// add a TODO and/or file a bug to track the work.
+// LINT.IfChange(AIPageContentBuilder)
 AIPageContentAgent::ContentBuilder::ContentBuilder(
     const mojom::blink::AIPageContentOptions& options)
     : options_(options) {
@@ -2704,8 +2918,55 @@ mojom::blink::AIPageContentPtr AIPageContentAgent::ContentBuilder::Build(
       forced_activatable_locks;
 
   // If we're doing this extraction as a part of the document lifecycle, we
-  // can't invalidate style/layout.
+  // can't invalidate style/layout or dispatch script events.
   if (!document.InvalidationDisallowed()) {
+    if (RuntimeEnabledFeatures::EditContextOnDemandEnabled()) {
+      // Snapshot extracted local frames before calling
+      // `CleanContextIfNeeded()`, since `contextrequest` listeners run
+      // synchronously and may mutate the frame tree (e.g. removing an iframe)
+      // or navigate `frame`. Walk `FirstChild()` / `NextSibling()` rather than
+      // `TraverseNext()` so we do not cross `RemoteFrame` boundaries or descend
+      // into redacted cross-site local subtrees.
+      HeapVector<Member<LocalFrame>> frames = {&frame};
+      for (wtf_size_t i = 0; i < frames.size(); ++i) {
+        for (Frame* child = frames[i]->Tree().FirstChild(); child;
+             child = child->Tree().NextSibling()) {
+          auto* local_frame = DynamicTo<LocalFrame>(child);
+          if (!local_frame) {
+            continue;
+          }
+          if (options_->include_same_site_only &&
+              !local_frame->IsOutermostMainFrame()) {
+            const SecurityOrigin* frame_origin =
+                local_frame->GetSecurityContext()->GetSecurityOrigin();
+            const SecurityOrigin* main_frame_origin =
+                local_frame->Top()->GetSecurityContext()->GetSecurityOrigin();
+            CHECK(frame_origin);
+            CHECK(main_frame_origin);
+            if (!frame_origin->IsSameSiteWith(main_frame_origin)) {
+              continue;
+            }
+          }
+          frames.push_back(local_frame);
+        }
+      }
+      for (const Member<LocalFrame>& target_frame : frames) {
+        if (Document* target_document = target_frame->GetDocument();
+            !target_document || !target_document->IsActive() ||
+            target_document->InvalidationDisallowed()) {
+          continue;
+        }
+        if (EditContext* edit_context = target_frame->GetInputMethodController()
+                                            .GetActiveEditContext()) {
+          edit_context->CleanContextIfNeeded();
+        }
+      }
+      if (frame.GetDocument() != &document || !document.IsActive() ||
+          !document.View()) {
+        return nullptr;
+      }
+    }
+
     // Force activatable locks so content which is accessible via find-in-page
     // is styled/laid out and included when walking the tree below.
     //
@@ -2749,10 +3010,11 @@ mojom::blink::AIPageContentPtr AIPageContentAgent::ContentBuilder::Build(
   // node supports any interaction.
   AddPageInteractionInfo(document, *page_content);
   auto frame_data = mojom::blink::AIPageContentFrameData::New();
-  AddFrameData(frame, *frame_data);
+  AddFrameData(frame, is_local_root_pre_paint_clean_, *frame_data);
   page_content->frame_data = std::move(frame_data);
 
-  RecursionData recursion_data(document_style);
+  RecursionData recursion_data(
+      document_style, GetVisualRectFlags(is_local_root_pre_paint_clean_));
   recursion_data.accessibility_focused_node_id =
       GetAccessibilityFocusedDOMNodeId(frame);
 
@@ -2783,19 +3045,38 @@ void AIPageContentAgent::ContentBuilder::MaybeRemoveRedundantLabels(
   RemoveRedundantLabels(root_node, frame_texts);
 }
 
-void AIPageContentAgent::ContentBuilder::UpdateLifecycle(Document& document) {
-  // Running lifecycle beyond layout is expensive and the information is only
-  // needed to compute geometry. Limit the update to layout if we don't need
-  // the geometry.
+VisualRectFlags AIPageContentAgent::ContentBuilder::GetVisualRectFlags(
+    bool is_pre_paint_clean) const {
+  VisualRectFlags flags = {VisualRectFlag::kApplyRemoteViewportTransform,
+                           VisualRectFlag::kIgnoreFilters};
+  if (!RuntimeEnabledFeatures::
+          AIPageContentRequirePrePaintCleanForGeometryMapperEnabled() ||
+      is_pre_paint_clean) {
+    flags.Put(VisualRectFlag::kUseGeometryMapper);
+  }
+  return flags;
+}
+
+bool AIPageContentAgent::ContentBuilder::UpdateViewLifecycle(
+    LocalFrameView& view) const {
+  // Running lifecycle beyond layout is expensive and pre-paint data is only
+  // needed for fast-path geometry when emitting geometry for the full tree in
+  // actionable mode.
   if (actionable_mode()) {
-    document.View()->UpdateAllLifecyclePhasesExceptPaint(
-        DocumentUpdateReason::kUnknown);
-  } else {
-    document.View()->UpdateLifecycleToLayoutClean(
+    return view.UpdateAllLifecyclePhasesExceptPaint(
         DocumentUpdateReason::kUnknown);
   }
+  view.UpdateLifecycleToLayoutClean(DocumentUpdateReason::kUnknown);
+  return false;
+}
 
-  // If there's any popup opened, update the popup as well.
+void AIPageContentAgent::ContentBuilder::UpdateLifecycle(Document& document) {
+  is_local_root_pre_paint_clean_ = UpdateViewLifecycle(*document.View());
+  is_popup_pre_paint_clean_ = false;
+
+  // If there's any popup opened, update the popup as well. A WebPagePopupImpl
+  // owns a separate Page/LocalFrameView, so track its PrePaint-clean state
+  // separately.
   WebViewImpl* web_view = document.GetPage()->GetChromeClient().GetWebView();
   WebPagePopupImpl* web_popup = web_view->GetPagePopup();
   if (!web_popup) {
@@ -2816,13 +3097,12 @@ void AIPageContentAgent::ContentBuilder::UpdateLifecycle(Document& document) {
     return;
   }
 
-  if (actionable_mode()) {
-    popup_document->View()->UpdateAllLifecyclePhasesExceptPaint(
-        DocumentUpdateReason::kUnknown);
-  } else {
-    popup_document->View()->UpdateLifecycleToLayoutClean(
-        DocumentUpdateReason::kUnknown);
+  LocalFrameView* popup_view = popup_document->View();
+  if (!popup_view) {
+    return;
   }
+
+  is_popup_pre_paint_clean_ = UpdateViewLifecycle(*popup_view);
 }
 
 void AIPageContentAgent::ContentBuilder::AddMetaData(
@@ -2998,15 +3278,21 @@ bool AIPageContentAgent::ContentBuilder::WalkChildren(
                                       html_names::kAriaHiddenAttr)) {
       child_recursion_data.is_aria_hidden = true;
     }
-    const auto* child_box = DynamicTo<LayoutBox>(child);
-    const bool child_is_fixed_to_view = child_box && child_box->IsFixedToView();
-    child_recursion_data.is_in_fixed_pos_subtree =
-        recursion_data.is_in_fixed_pos_subtree || child_is_fixed_to_view;
-    if (child_is_fixed_to_view) {
-      // Viewport-fixed content escapes ancestor overflow clips and scroll
-      // offsets, so a DOM scroller ancestor should not constrain it.
-      child_recursion_data.nearest_overflow_container = nullptr;
-      child_recursion_data.is_inside_unreachable_overflow_container = false;
+    // Fixed-position tracking is only used for offscreen reachability in
+    // actionable mode.
+    const LayoutBox* child_box = nullptr;
+    if (actionable_mode()) {
+      child_box = DynamicTo<LayoutBox>(child);
+      const bool child_is_fixed_to_view =
+          child_box && child_box->IsFixedToView();
+      child_recursion_data.is_in_fixed_pos_subtree =
+          recursion_data.is_in_fixed_pos_subtree || child_is_fixed_to_view;
+      if (child_is_fixed_to_view) {
+        // Viewport-fixed content escapes ancestor overflow clips and scroll
+        // offsets, so a DOM scroller ancestor should not constrain it.
+        child_recursion_data.nearest_overflow_container = nullptr;
+        child_recursion_data.is_inside_unreachable_overflow_container = false;
+      }
     }
 
     has_visible_content |= IsVisible(*child);
@@ -3015,10 +3301,15 @@ bool AIPageContentAgent::ContentBuilder::WalkChildren(
     auto child_content_node =
         MaybeGenerateContentNode(*child, child_recursion_data);
 
-    if (child_box && child_box->IsScrollContainer()) {
+    // Overflow-container reachability is only evaluated in actionable mode
+    // (matching iOS `annotated_page_content_extraction.ts`). Skip it in default
+    // mode to avoid unnecessary geometry mapping for every scroll container
+    // (including `overflow: hidden`).
+    if (actionable_mode() && child_box && child_box->IsScrollContainer()) {
       mojom::blink::AIPageContentGeometryPtr computed_child_geometry;
       const auto& child_geometry = GetOrComputeNodeGeometry(
-          *child_box, child_content_node.get(), computed_child_geometry);
+          *child_box, child_content_node.get(),
+          child_recursion_data.visual_rect_flags, computed_child_geometry);
       // The child is checked against its parent chain. Descendants then check
       // against the child container's own reachable area.
       child_recursion_data.is_inside_unreachable_overflow_container |=
@@ -3026,7 +3317,8 @@ bool AIPageContentAgent::ContentBuilder::WalkChildren(
               *child_box, child_geometry,
               child_recursion_data.is_in_fixed_pos_subtree,
               child_recursion_data.nearest_overflow_container,
-              child_recursion_data.is_inside_unreachable_overflow_container);
+              child_recursion_data.is_inside_unreachable_overflow_container,
+              child_recursion_data.visual_rect_flags);
       child_recursion_data.nearest_overflow_container = child_box;
     }
 
@@ -3130,11 +3422,15 @@ void AIPageContentAgent::ContentBuilder::ProcessIframe(
     return;
   }
 
+  // Embedded local frames always take the embedder slow path in
+  // MapToVisualRectInAncestorSpaceInternalFastPath() and may remain throttled
+  // during post-lifecycle updates under AllowThrottlingScope.
+  //
   // Add interaction metadata before walking the tree to ensure we promote
   // interactive DOM nodes to ContentNodes.
   if (local_frame->GetDocument()) {
     auto frame_data = mojom::blink::AIPageContentFrameData::New();
-    AddFrameData(*local_frame, *frame_data);
+    AddFrameData(*local_frame, /*is_pre_paint_clean=*/false, *frame_data);
     content_node.content_attributes->iframe_data->content =
         mojom::blink::AIPageContentIframeContent::NewLocalFrameData(
             std::move(frame_data));
@@ -3142,7 +3438,9 @@ void AIPageContentAgent::ContentBuilder::ProcessIframe(
 
   auto* child_layout_view = local_frame->ContentLayoutObject();
   if (child_layout_view) {
-    RecursionData child_recursion_data(child_layout_view->Style());
+    RecursionData child_recursion_data(
+        child_layout_view->Style(),
+        GetVisualRectFlags(/*is_pre_paint_clean=*/false));
     // The aria attribute values don't pierce frame boundaries.
     child_recursion_data.is_aria_disabled = false;
     child_recursion_data.stack_depth = recursion_data.stack_depth + 1;
@@ -3179,7 +3477,8 @@ AIPageContentAgent::ContentBuilder::MaybeGenerateContentNode(
     // it is a structural wrapper without extraction data ), its geometry must
     // still be tracked if it requires redaction so that it can be obscured in
     // screenshots.
-    CollectGeometryForRedactedNodes(object, GetRedactionDecision(object));
+    CollectGeometryForRedactedNodes(object, GetRedactionDecision(object),
+                                    recursion_data.visual_rect_flags);
   }
   return content_node;
 }
@@ -3297,6 +3596,14 @@ AIPageContentAgent::ContentBuilder::MaybeGenerateContentNodeImpl(
   } else if (element &&
              ProcessAriaFormControlNode(*element, aria_role, attributes)) {
     // ProcessAriaFormControlNode sets the attribute type and data.
+  } else if (element &&
+             RuntimeEnabledFeatures::AIPageContentIncludeLabelEnabled() &&
+             (element->HasTagName(html_names::kLabelTag) ||
+              element->HasTagName(html_names::kLegendTag) ||
+              element->HasTagName(html_names::kCaptionTag) ||
+              element->HasTagName(html_names::kFigcaptionTag))) {
+    attributes.attribute_type =
+        mojom::blink::AIPageContentAttributeType::kLabel;
   } else if (element && IsHeadingTag(*element)) {
     attributes.attribute_type =
         mojom::blink::AIPageContentAttributeType::kHeading;
@@ -3327,6 +3634,11 @@ AIPageContentAgent::ContentBuilder::MaybeGenerateContentNodeImpl(
     return nullptr;
   }
 
+  // Extract explicit ARIA range values after `ProcessFormControlNode()` so
+  // `<input type="text" role="spinbutton">` gets ARIA `range_data` while
+  // `<input type="password" role="slider">` still respects redaction.
+  PopulateAriaRangeData(element, aria_role, attributes);
+
   // Resolve and allocate DOM ids only when output policy needs them.
   if (ShouldEmitNodeIdForOutput(object, attributes)) {
     if (const DOMNodeId dom_node_id = DOMNodeIds::IdForNode(object.GetNode())) {
@@ -3334,8 +3646,7 @@ AIPageContentAgent::ContentBuilder::MaybeGenerateContentNodeImpl(
     }
   }
 
-  AddNodeGeometry(object, attributes,
-                  recursion_data.accessibility_focused_node_id);
+  AddNodeGeometry(object, attributes, recursion_data);
   AddInteractionDisabledReasons(object, aria_role, recursion_data, attributes);
 
   // Explicit ARIA labels are populated up front when
@@ -3484,6 +3795,7 @@ void AIPageContentAgent::ContentBuilder::AddAnnotatedRoles(
 void AIPageContentAgent::ContentBuilder::CollectGeometryForRedactedNodes(
     const LayoutObject& object,
     mojom::blink::AIPageContentRedactionDecision redaction_decision,
+    VisualRectFlags visual_rect_flags,
     std::optional<gfx::Rect> visible_bounding_box) {
   if (!options_->include_passwords_for_redaction) {
     return;
@@ -3494,7 +3806,9 @@ void AIPageContentAgent::ContentBuilder::CollectGeometryForRedactedNodes(
   }
 
   visible_bounding_boxes_for_redaction_.push_back(
-      visible_bounding_box.value_or(ComputeVisibleBoundingBox(object)));
+      visible_bounding_box.has_value()
+          ? *visible_bounding_box
+          : ComputeVisibleBoundingBox(object, visual_rect_flags));
 }
 
 bool AIPageContentAgent::ContentBuilder::ShouldAddNodeGeometry(
@@ -3530,10 +3844,11 @@ bool AIPageContentAgent::ContentBuilder::ShouldAddNodeGeometry(
 void AIPageContentAgent::ContentBuilder::AddNodeGeometry(
     const LayoutObject& object,
     mojom::blink::AIPageContentAttributes& attributes,
-    DOMNodeId accessibility_focused_node_id) {
+    const RecursionData& recursion_data) {
   if (!ShouldAddNodeGeometry(object, attributes,
-                             accessibility_focused_node_id)) {
-    CollectGeometryForRedactedNodes(object, attributes.redaction_decision);
+                             recursion_data.accessibility_focused_node_id)) {
+    CollectGeometryForRedactedNodes(object, attributes.redaction_decision,
+                                    recursion_data.visual_rect_flags);
     return;
   }
 
@@ -3543,10 +3858,12 @@ void AIPageContentAgent::ContentBuilder::AddNodeGeometry(
       << "AddNodeGeometry only works when layout is complete for object: "
       << object;
 
-  attributes.geometry = ComputeNodeGeometry(object);
+  attributes.geometry =
+      ComputeNodeGeometry(object, recursion_data.visual_rect_flags);
   mojom::blink::AIPageContentGeometry& geometry = *attributes.geometry;
 
   CollectGeometryForRedactedNodes(object, attributes.redaction_decision,
+                                  recursion_data.visual_rect_flags,
                                   geometry.visible_bounding_box);
 
   // Validate the relationship between outer and visible bounding boxes
@@ -3568,7 +3885,8 @@ void AIPageContentAgent::ContentBuilder::AddNodeGeometry(
 }
 
 void AIPageContentAgent::ContentBuilder::ComputeHitTestableNodesInViewport(
-    const LocalFrame& frame) {
+    const LocalFrame& frame,
+    bool is_pre_paint_clean) {
   if (!actionable_mode()) {
     return;
   }
@@ -3578,8 +3896,8 @@ void AIPageContentAgent::ContentBuilder::ComputeHitTestableNodesInViewport(
     return;
   }
 
-  const auto viewport_rect =
-      ComputeVisibleBoundingBox(*document.GetLayoutView());
+  const auto viewport_rect = ComputeVisibleBoundingBox(
+      *document.GetLayoutView(), GetVisualRectFlags(is_pre_paint_clean));
   if (viewport_rect.IsEmpty()) {
     return;
   }
@@ -3657,6 +3975,7 @@ void AIPageContentAgent::ContentBuilder::AddPageInteractionInfo(
 
 void AIPageContentAgent::ContentBuilder::AddFrameData(
     LocalFrame& frame,
+    bool is_pre_paint_clean,
     mojom::blink::AIPageContentFrameData& frame_data) {
   frame_data.frame_interaction_info =
       mojom::blink::AIPageContentFrameInteractionInfo::New();
@@ -3671,7 +3990,7 @@ void AIPageContentAgent::ContentBuilder::AddFrameData(
     }
   }
 
-  ComputeHitTestableNodesInViewport(frame);
+  ComputeHitTestableNodesInViewport(frame, is_pre_paint_clean);
 
   if (auto* model_context =
           ModelContextSupplement::GetIfExists(*frame.GetDocument())) {
@@ -3679,7 +3998,11 @@ void AIPageContentAgent::ContentBuilder::AddFrameData(
       // Tools annotated with `debugging: true` are intended for developer
       // tooling only, and must not be exposed to AI consumers such as the
       // actor. Developer tooling introspects them via the WebMCP CDP domain.
-      if (tool.annotations && tool.annotations->debugging) {
+      const mojom::blink::NaturalLanguageProperties*
+          natural_language_properties = tool.natural_language_properties.get();
+      if (natural_language_properties &&
+          natural_language_properties->annotations &&
+          natural_language_properties->annotations->debugging) {
         return;
       }
       frame_data.script_tools.push_back(tool.Clone());
@@ -3806,17 +4129,20 @@ void AIPageContentAgent::ContentBuilder::MaybeAddPopupData(
     return;
   }
 
-  ComputeHitTestableNodesInViewport(*popup_frame);
+  ComputeHitTestableNodesInViewport(*popup_frame, is_popup_pre_paint_clean_);
 
   auto mojom_popup = mojom::blink::AIPageContentPopup::New();
   // Build the ContentNode tree. We don't set accessibility_focused_node_id for
   // popups because focus within transient popup windows is not tracked for
   // frame-level interactions.
-  auto web_popup_root_node = MaybeGenerateContentNode(
-      *web_popup_layout_view, web_popup_layout_view->Style());
+  RecursionData popup_recursion_data(
+      web_popup_layout_view->Style(),
+      GetVisualRectFlags(is_popup_pre_paint_clean_));
+  auto web_popup_root_node =
+      MaybeGenerateContentNode(*web_popup_layout_view, popup_recursion_data);
   CHECK(web_popup_root_node);
   WalkChildren(*web_popup_layout_view, *web_popup_root_node,
-               web_popup_layout_view->Style());
+               popup_recursion_data);
   MaybeRemoveRedundantLabels(*web_popup_root_node);
 
   // Currently the geometry for popup nodes is relative to the popup, offset to
@@ -3969,6 +4295,14 @@ void AIPageContentAgent::ContentBuilder::AddInteractionDisabledReasons(
     ax::mojom::blink::Role aria_role,
     const RecursionData& recursion_data,
     mojom::blink::AIPageContentAttributes& attributes) const {
+  // Interaction disabled reasons and offscreen reachability are only evaluated
+  // in actionable mode (matching iOS `annotated_page_content_extraction.ts` and
+  // WalkChildren(), which skips offscreen-reachability tracking in default
+  // mode).
+  if (!actionable_mode()) {
+    return;
+  }
+
   using Reason = mojom::blink::AIPageContentInteractionDisabledReason;
   Vector<Reason> reasons;
 
@@ -3976,19 +4310,19 @@ void AIPageContentAgent::ContentBuilder::AddInteractionDisabledReasons(
   // reachable by scrolling until another control opens them. Such nodes can't
   // receive input, so drop their positive interaction signals. Unlike
   // `kDisabled` and `kPointerEventsNone`, which `AddNodeInteractionInfo()`
-  // skips up front, this check needs geometry, so it runs here. It runs before
-  // the `actionable_mode()` check because both modes emit scroller info.
+  // skips up front, this check needs geometry, so it runs here.
   if (attributes.node_interaction_info && attributes.geometry &&
       IsAnchoredOffscreen(
           object, *attributes.geometry, recursion_data.is_in_fixed_pos_subtree,
           recursion_data.nearest_overflow_container,
-          recursion_data.is_inside_unreachable_overflow_container)) {
+          recursion_data.is_inside_unreachable_overflow_container,
+          recursion_data.visual_rect_flags)) {
     attributes.node_interaction_info.reset();
     reasons.push_back(Reason::kVisuallyUnreachable);
   }
 
   const auto* element = DynamicTo<Element>(object.GetNode());
-  if (!actionable_mode() || !element) {
+  if (!element) {
     return;
   }
 
@@ -4043,8 +4377,13 @@ void AIPageContentAgent::ContentBuilder::AddInteractionDisabledReasons(
       std::move(reasons);
 }
 
+// `visual_rect_flags` is computed once per document after UpdateLifecycle()
+// since PrePaint-clean state is established upfront and does not become dirty
+// during the tree walk.
 AIPageContentAgent::ContentBuilder::RecursionData::RecursionData(
-    const ComputedStyle& document_style)
-    : document_style(document_style) {}
+    const ComputedStyle& document_style,
+    VisualRectFlags visual_rect_flags)
+    : document_style(document_style), visual_rect_flags(visual_rect_flags) {}
+// LINT.ThenChange(//ios/chrome/browser/intelligence/proto_wrappers/resources/annotated_page_content_extraction.ts:ExtractAnnotatedPageContent)
 
 }  // namespace blink

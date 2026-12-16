@@ -26,6 +26,7 @@ ci.defaults.set(
     pool = ci_constants.DEFAULT_POOL,
     cores = 8,
     os = os.LINUX_DEFAULT,
+    ssd = None,
     gardener_rotations = gardener_rotations.CHROMIUM,
     tree_closing = True,
     tree_closing_notifiers = ci_constants.DEFAULT_TREE_CLOSING_NOTIFIERS,
@@ -92,7 +93,6 @@ ci.builder(
             "chromium_linux_cast_receiver",
         ],
     ),
-    ssd = None,
     tree_closing = True,
     console_view_entry = consoles.console_view_entry(
         category = "cast",
@@ -137,7 +137,6 @@ ci.builder(
             "chromium_linux_cast_receiver",
         ],
     ),
-    ssd = None,
     tree_closing = True,
     console_view_entry = consoles.console_view_entry(
         category = "cast",
@@ -181,7 +180,6 @@ ci.builder(
             "chromium_linux_cast_receiver_gtests",
         ],
     ),
-    ssd = None,
     tree_closing = True,
     console_view_entry = consoles.console_view_entry(
         category = "cast",
@@ -225,7 +223,6 @@ ci.builder(
             "chromium_linux_cast_receiver_gtests",
         ],
     ),
-    ssd = None,
     tree_closing = True,
     console_view_entry = consoles.console_view_entry(
         category = "cast",
@@ -279,7 +276,6 @@ ci.builder(
         ),
     },
     cores = 32,
-    ssd = None,
     # This builder uses almost as much disk space as is available on a standard
     # VM, which causes issues if there are any caches from other builders. So,
     # target higher disk space instances.
@@ -325,7 +321,6 @@ ci.builder(
             "linux-jammy",
         ],
     ),
-    ssd = None,
     gardener_rotations = args.ignore_default(None),
     tree_closing = False,
     console_view_entry = consoles.console_view_entry(
@@ -365,6 +360,9 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        # Also enables the check on linux-rel, which mirrors this builder.
+        # "ci/GPU Linux Builder" sets the same value for mirroring.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -386,7 +384,6 @@ ci.builder(
             "isolate_profile_data",
         ],
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "bld",
@@ -415,6 +412,9 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.LINUX,
         ),
+        # Also enables the check on try/linux_chromium_compile_dbg_ng,
+        # try/linux_chromium_dbg_ng, which mirror this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -430,7 +430,6 @@ ci.builder(
             "all",
         ],
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "debug|builder",
         short_name = "64",
@@ -438,6 +437,85 @@ ci.builder(
     cq_mirrors_console_view = "mirrors",
     contact_team_email = "chrome-linux-engprod@google.com",
     siso_remote_jobs = siso.remote_jobs.HIGH_JOBS_FOR_CI,
+)
+
+ci.builder(
+    name = "linux-arm64-rel",
+    branch_selector = branches.selector.LINUX_BRANCHES,
+    description_html = "Linux ARM64 Release builder.",
+    builder_spec = builder_config.builder_spec(
+        gclient_config = builder_config.gclient_config(
+            config = "chromium",
+            apply_configs = [
+                "arm64",
+            ],
+        ),
+        chromium_config = builder_config.chromium_config(
+            config = "chromium",
+            apply_configs = ["mb"],
+            build_config = builder_config.build_config.RELEASE,
+            target_arch = builder_config.target_arch.ARM,
+            target_bits = 64,
+            target_platform = builder_config.target_platform.LINUX,
+        ),
+    ),
+    gn_args = gn_args.config(
+        configs = [
+            "release_builder",
+            "remoteexec",
+            "minimal_symbols",
+            "linux",
+            "arm64",
+        ],
+    ),
+    targets = targets.bundle(
+        targets = [
+            "chromium_linux_gtests",
+        ],
+        mixins = [
+            "linux-jammy",
+            "arm64",
+            "gce",  # So as not to take up baremetal arm bots for VM testing.
+        ],
+        per_test_modifications = {
+            "browser_tests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel.browser_tests.filter",
+                ],
+            ),
+            "content_browsertests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel.content_browsertests.filter",
+                ],
+            ),
+            "interactive_ui_tests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel.interactive_ui_tests.filter",
+                ],
+                swarming = targets.swarming(
+                    shards = 5,
+                ),
+            ),
+            "sync_integration_tests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-rel.sync_integration_tests.filter",
+                ],
+            ),
+        },
+    ),
+    targets_settings = targets.settings(
+        browser_config = targets.browser_config.RELEASE,
+        os_type = targets.os_type.LINUX,
+    ),
+    os = os.LINUX_DEFAULT,
+    # TODO(crbug.com/536928103): Enable gardening after verifying stability on CI.
+    gardener_rotations = args.ignore_default(None),
+    console_view_entry = consoles.console_view_entry(
+        category = "arm64",
+        short_name = "rel",
+    ),
+    contact_team_email = "chrome-linux-engprod@google.com",
+    execution_timeout = 4 * time.hour,
 )
 
 ci.builder(
@@ -540,13 +618,103 @@ ci.thin_tester(
         browser_config = targets.browser_config.DEBUG,
         os_type = targets.os_type.LINUX,
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "arm64",
         short_name = "dbg",
     ),
     contact_team_email = "chrome-linux-engprod@google.com",
     execution_timeout = 6 * time.hour,
+)
+
+ci.builder(
+    name = "linux-arm64-wayland-rel",
+    description_html = "Linux ARM64 Wayland Release builder.",
+    builder_spec = builder_config.builder_spec(
+        gclient_config = builder_config.gclient_config(
+            config = "chromium",
+            apply_configs = [
+                "arm64",
+                "checkout_mutter",
+            ],
+        ),
+        chromium_config = builder_config.chromium_config(
+            config = "chromium",
+            apply_configs = ["mb"],
+            build_config = builder_config.build_config.RELEASE,
+            target_arch = builder_config.target_arch.ARM,
+            target_bits = 64,
+            target_platform = builder_config.target_platform.LINUX,
+        ),
+    ),
+    gn_args = gn_args.config(
+        configs = [
+            "gpu_tests",
+            "release_builder",
+            "remoteexec",
+            "minimal_symbols",
+            "linux_wayland",
+            "ozone_headless",
+            "arm64",
+        ],
+    ),
+    targets = targets.bundle(
+        targets = [
+            "chromium_gtests_for_linux_wayland_mutter",
+        ],
+        mixins = [
+            targets.mixin(
+                args = [
+                    "--no-xvfb",
+                    "--use-mutter",
+                    "--ozone-platform=wayland",
+                ],
+            ),
+            "linux-jammy",
+            "arm64",
+            "gce",
+        ],
+        per_test_modifications = {
+            "browser_tests": targets.mixin(
+                args = [
+                    "--mutter-display=1280x800",
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/ozone-linux.browser_tests_mutter.filter;../../testing/buildbot/filters/linux-arm64-wayland-rel.browser_tests.filter",
+                ],
+                swarming = targets.swarming(
+                    shards = 20,
+                ),
+            ),
+            "content_browsertests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/linux-arm64-wayland-rel.content_browsertests.filter",
+                ],
+            ),
+            "interactive_ui_tests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/ozone-linux.interactive_ui_tests_mutter.filter;../../testing/buildbot/filters/linux-arm64-wayland-rel.interactive_ui_tests.filter",
+                ],
+                swarming = targets.swarming(
+                    shards = 24,
+                ),
+            ),
+        },
+    ),
+    targets_settings = targets.settings(
+        browser_config = targets.browser_config.RELEASE,
+        os_type = targets.os_type.LINUX,
+    ),
+    os = os.LINUX_DEFAULT,
+    ssd = None,
+    # TODO(crbug.com/536934845): Enable gardening, tree closing, notifications,
+    # and release branches after verifying stability on CI.
+    gardener_rotations = args.ignore_default(None),
+    tree_closing = False,
+    console_view_entry = consoles.console_view_entry(
+        category = "arm64",
+        short_name = "wl",
+    ),
+    contact_team_email = "chrome-linux-engprod@google.com",
+    execution_timeout = 10 * time.hour,
+    notifies = args.ignore_default([]),
 )
 
 ci.builder(
@@ -584,7 +752,6 @@ ci.builder(
     targets = targets.bundle(
         additional_compile_targets = "chrome",
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "bld-wl",
@@ -647,7 +814,6 @@ ci.thin_tester(
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "linux",
         short_name = "no-webui",
@@ -695,14 +861,6 @@ ci.thin_tester(
                     "--additional-env-var=LLVM_PROFILE_FILE=${ISOLATED_OUTDIR}/profraw/default-%2m.profraw",
                 ],
                 swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
                     shards = 8,
                 ),
             ),
@@ -715,14 +873,6 @@ ci.thin_tester(
             "browser_tests": targets.mixin(
                 enable_rts_filtering = True,
                 swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
                     shards = 20,
                 ),
             ),
@@ -753,30 +903,6 @@ ci.thin_tester(
                     shards = 4,
                 ),
             ),
-            "headless_shell_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
-                ),
-            ),
-            "interactive_ui_tests": targets.mixin(
-                swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
-                ),
-            ),
             "sync_integration_tests": targets.mixin(
                 enable_rts_filtering = True,
             ),
@@ -787,18 +913,6 @@ ci.thin_tester(
             ),
             "not_site_per_process_blink_wpt_tests": targets.mixin(
                 ci_only = True,
-            ),
-            "not_site_per_process_headless_shell_wpt_tests": targets.mixin(
-                swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
-                ),
             ),
             "telemetry_perf_unittests": targets.mixin(
                 args = [
@@ -811,7 +925,7 @@ ci.thin_tester(
             ),
             "webdriver_bidi_e2e_tests": [
                 targets.mixin(
-                    experiment_percentage = 10,
+                    location_filters = ci_constants.BIDI_TEST_LOCATION_FILTERS,
                     swarming = targets.swarming(
                         shards = 8,
                     ),
@@ -820,11 +934,10 @@ ci.thin_tester(
                 "e2-standard-8",
             ],
             "webdriver_bidi_unittests": targets.mixin(
-                experiment_percentage = 10,
+                location_filters = ci_constants.BIDI_UNITTEST_LOCATION_FILTERS,
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "tst",
@@ -964,7 +1077,6 @@ ci.thin_tester(
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "debug|tester",
         short_name = "64",
@@ -1073,7 +1185,6 @@ ci.thin_tester(
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "tst-wl",
@@ -1161,7 +1272,6 @@ ci.thin_tester(
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "tst-mt",
@@ -1206,7 +1316,6 @@ ci.builder(
             "linux-jammy",
         ],
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "nsl",
@@ -1254,7 +1363,7 @@ ci.builder(
         per_test_modifications = {
             "browser_tests": targets.mixin(
                 args = [
-                    "--enable-features=OriginKeyedProcessesByDefault",
+                    "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 swarming = targets.swarming(
                     shards = 33,
@@ -1262,13 +1371,13 @@ ci.builder(
             ),
             "unit_tests": targets.mixin(
                 args = [
-                    "--enable-features=OriginKeyedProcessesByDefault",
+                    "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 # Default shards = 1 should be ok here.
             ),
             "content_browsertests": targets.mixin(
                 args = [
-                    "--enable-features=OriginKeyedProcessesByDefault",
+                    "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 swarming = targets.swarming(
                     shards = 8,
@@ -1276,13 +1385,13 @@ ci.builder(
             ),
             "content_unittests": targets.mixin(
                 args = [
-                    "--enable-features=OriginKeyedProcessesByDefault",
+                    "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 # Default shards = 1 should be ok here.
             ),
             "blink_web_tests": targets.mixin(
                 args = [
-                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault",
+                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 swarming = targets.swarming(
                     shards = 9,
@@ -1290,7 +1399,7 @@ ci.builder(
             ),
             "blink_wpt_tests": targets.mixin(
                 args = [
-                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault",
+                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 swarming = targets.swarming(
                     shards = 2,
@@ -1298,13 +1407,12 @@ ci.builder(
             ),
             "chrome_wpt_tests": targets.mixin(
                 args = [
-                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault",
+                    "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation",
                 ],
                 # Default shards = 1 should be ok here.
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "OriginIsolation",
         short_name = "oi",
@@ -1357,7 +1465,6 @@ ci.builder(
             ),
         },
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "bfcache",
         short_name = "bfc",
@@ -1399,7 +1506,6 @@ ci.builder(
             "all",
         ],
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "trc",
@@ -1441,7 +1547,6 @@ ci.builder(
             "empty_main",
         ],
     ),
-    ssd = None,
     console_view_entry = consoles.console_view_entry(
         category = "release",
         short_name = "gcc",
@@ -1474,7 +1579,6 @@ ci.builder(
             "all",
         ],
     ),
-    ssd = None,
     gardener_rotations = args.ignore_default(None),
     tree_closing = False,
     console_view_entry = consoles.console_view_entry(
@@ -1530,43 +1634,9 @@ ci.builder(
             "v4l2_unittest",
         ],
     ),
-    ssd = None,
     tree_closing = False,
     console_view_entry = consoles.console_view_entry(
         category = "linux",
     ),
     cq_mirrors_console_view = "mirrors",
-)
-
-ci.builder(
-    name = "linux-webdriver-bidi-rel",
-    description_html = "Builder for WebDriver BiDi implementation",
-    builder_spec = builder_config.copy_from("ci/Linux Builder"),
-    gn_args = "ci/Linux Builder",
-    targets = targets.bundle(
-        targets = [
-            "webdriver_bidi_e2e_tests",
-            "webdriver_bidi_unittests",
-        ],
-        mixins = [
-            "linux-jammy",
-        ],
-        per_test_modifications = {
-            "webdriver_bidi_e2e_tests": [
-                targets.mixin(
-                    swarming = targets.swarming(
-                        shards = 8,
-                    ),
-                ),
-                # TODO(crbug.com/579036421): Remove once e4 failures are fixed.
-                "e2-standard-8",
-            ],
-        },
-    ),
-    console_view_entry = consoles.console_view_entry(
-        category = "webdriver",
-        short_name = "bidi",
-    ),
-    cq_mirrors_console_view = "mirrors",
-    contact_team_email = "chrome-devtools@google.com",
 )

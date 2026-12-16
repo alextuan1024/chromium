@@ -10,6 +10,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -116,37 +117,46 @@ gfx::Rect GetModalDialogBounds(views::Widget* widget,
 
   gfx::Rect dialog_bounds(position, size);
 
-  if (widget->is_top_level() && SupportsGlobalScreenCoordinates()) {
+  if (widget->is_top_level()) {
     views::Widget* const host_widget =
         BrowserElementsViews::From(host_browser_window)
             ->GetPrimaryWindowWidget();
+    // DesktopScreenPositionClient::SetBounds() subtracts the host root window
+    // origin for top-level embedded widgets, and Wayland child surface
+    // positioning translates bounds relative to the parent window origin.
+    // Always offset by the host's screen origin even when global screen
+    // coordinates are not supported.
     gfx::Rect dialog_screen_bounds =
         dialog_bounds +
         host_widget->GetClientAreaBoundsInScreen().OffsetFromOrigin();
-    const gfx::Rect host_screen_bounds = host_widget->GetWindowBoundsInScreen();
+    if (SupportsGlobalScreenCoordinates()) {
+      const gfx::Rect host_screen_bounds =
+          host_widget->GetWindowBoundsInScreen();
 
-    // The requested dialog bounds should never fall outside the bounds of the
-    // transient parent.
-    CHECK(dialog_screen_bounds.Intersects(host_screen_bounds),
-          base::NotFatalUntil::M162);
+      // The requested dialog bounds should never fall outside the bounds of the
+      // transient parent.
+      // TODO(crbug.com/591571692): CHECK-exclusion: Convert to a CHECK once
+      // confident it won't be triggered.
+      DCHECK(dialog_screen_bounds.Intersects(host_screen_bounds));
 
-    // Adjust the dialog bound to ensure it remains visible on the display.
-    const gfx::Rect display_work_area =
-        host_widget->GetNearestDisplay().value().work_area();
-    if (!display_work_area.Contains(dialog_screen_bounds)) {
-      dialog_screen_bounds.AdjustToFit(display_work_area);
-    }
+      // Adjust the dialog bound to ensure it remains visible on the display.
+      const gfx::Rect display_work_area =
+          host_widget->GetNearestDisplay().value().work_area();
+      if (!display_work_area.Contains(dialog_screen_bounds)) {
+        dialog_screen_bounds.AdjustToFit(display_work_area);
+      }
 
-    // For platforms that clip transient children to the viewport we must
-    // maximize its bounds on the display whilst keeping it within the host
-    // bounds to avoid viewport clipping.
-    // In the case that the host window bounds do not have sufficient overlap
-    // with the display, and the dialog cannot be shown in its entirety, this is
-    // a recoverable state as users are still able to reposition the host window
-    // back onto the display.
-    if (PlatformClipsChildrenToViewport() &&
-        !host_screen_bounds.Contains(dialog_screen_bounds)) {
-      dialog_screen_bounds.AdjustToFit(host_screen_bounds);
+      // For platforms that clip transient children to the viewport, maximize
+      // the bounds on the display whilst keeping them within the host bounds
+      // to avoid viewport clipping.
+      // In the case that the host window bounds do not have sufficient overlap
+      // with the display, and the dialog cannot be shown in its entirety, this
+      // is a recoverable state as users are still able to reposition the host
+      // window back onto the display.
+      if (PlatformClipsChildrenToViewport() &&
+          !host_screen_bounds.Contains(dialog_screen_bounds)) {
+        dialog_screen_bounds.AdjustToFit(host_screen_bounds);
+      }
     }
 
     // Readjust the position of the dialog.
@@ -334,7 +344,14 @@ void TabDialogManager::ShowDialog(views::Widget* widget,
       << "Animated widgets are not compatible with autosized.";
 
   if (params_ && !params_->block_new_modal && widget_) {
+    base::WeakPtr<TabDialogManager> weak_this = weak_ptr_factory_.GetWeakPtr();
+    base::WeakPtr<views::Widget> weak_widget = widget->GetWeakPtr();
     CloseDialog();
+    // Observers notified during CloseDialog() may synchronously destroy `this`,
+    // close or destroy the incoming widget, or show another dialog.
+    if (!weak_this || !weak_widget || weak_widget->IsClosed() || widget_) {
+      return;
+    }
   }
   widget_ = widget;
   params_ = std::move(params);
@@ -388,15 +405,17 @@ std::unique_ptr<views::Widget> TabDialogManager::CreateAndShowDialog(
 
 void TabDialogManager::CloseDialog() {
   if (widget_) {
-    views::Widget* widget = widget_;
+    base::WeakPtr<views::Widget> widget = widget_->GetWeakPtr();
 
     // First reset all state tracked by this class.
-    WidgetDestroyed(widget_);
+    WidgetDestroyed(widget_.get());
 
-    // Now destroy the Widget. We don't know whether destruction will be
-    // synchronous or asynchronous, but we no longer hold any state at this
-    // point so it doesn't matter.
-    widget->Close();
+    // Now destroy the Widget if it was not already destroyed while resetting
+    // state. Re-entrant observers inside WidgetDestroyed() may also have
+    // destroyed `this`, so do not access member state after this point.
+    if (widget) {
+      widget->Close();
+    }
   }
 }
 
@@ -404,6 +423,12 @@ bool TabDialogManager::MaybeActivateDialog() {
   // Also test whether the widget is in the closed state and in the middle of
   // being torn down (Widget::CloseNow() or Widget::Close() called)
   if (!widget_ || widget_->IsClosed()) {
+    return false;
+  }
+
+  // A dialog that is configured to show inactive doesn't take focus when focus
+  // moves into the tab, e.g. when the user clicks in the page.
+  if (params_->should_show_inactive) {
     return false;
   }
 
@@ -420,7 +445,12 @@ void TabDialogManager::WidgetDestroyed(views::Widget* widget) {
   // Check if we had blocked the web contents in this iteration.
   const bool did_block_web_contents = params_ && params_->disable_input;
   widget_ = nullptr;
-  params_.reset();
+  // Move state whose destruction may run callbacks into locals so re-entrant
+  // callbacks cannot observe stale state on `this`, and later resets cannot
+  // clobber a newly shown dialog or touch `this` after destruction.
+  std::unique_ptr<Params> params = std::move(params_);
+  std::unique_ptr<ScopedTabModalUI> showing_modal_ui =
+      std::move(showing_modal_ui_);
   tab_dialog_widget_observer_.reset();
   scoped_ignore_input_events_.reset();
   web_contents_modal_dialog_host_observer_.reset();
@@ -436,10 +466,15 @@ void TabDialogManager::WidgetDestroyed(views::Widget* widget) {
           /*blocked=*/false);
     }
   }
+  // Destroy `params` after unblocking WebContents so callback destructors that
+  // open a new dialog do not get unblocked by SetWebContentsBlocked(...,
+  // false), and before releasing modal UI so callback-owned state is torn down
+  // before modal-UI observers run.
+  params.reset();
   // Resetting ScopedTabModalUI may cause the showing of a new dialog.
   // Leaving it at the end of the function to prevent its side effects
   // from being overridden.
-  showing_modal_ui_.reset();
+  showing_modal_ui.reset();
 }
 
 views::Widget* TabDialogManager::GetHostWidget() const {
@@ -513,8 +548,16 @@ void TabDialogManager::UpdateModalDialogHost() {
 bool TabDialogManager::UpdateDialogVisibility(
     std::optional<bool> requested_visibility) {
   if (widget_) {
-    widget_->SetVisible(GetDialogWidgetVisibility() &&
-                        requested_visibility.value_or(true));
+    const bool visible =
+        GetDialogWidgetVisibility() && requested_visibility.value_or(true);
+    // `Widget::SetVisible()` activates the widget when it shows it, e.g. after
+    // another tab-modal UI goes away, so show a dialog that is configured to
+    // show inactive with `ShowInactive()` instead.
+    if (visible && params_->should_show_inactive && !widget_->IsVisible()) {
+      widget_->ShowInactive();
+    } else {
+      widget_->SetVisible(visible);
+    }
     return widget_->IsVisible();
   }
   return false;

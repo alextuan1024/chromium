@@ -5,14 +5,15 @@ import type {VisualBrowserProxy} from '../app/visual_browser_proxy.js';
 import {VisualBrowserProxyImpl} from '../app/visual_browser_proxy.js';
 import type {Segment} from '../read_aloud/read_aloud_types.js';
 import {SpeechController} from '../read_aloud/speech_controller.js';
-import {isForwardArrow, isLineFocusShortcut, isVerticalArrow} from '../shared/keyboard_util.js';
+import {LineFocus} from '../read_anything_webui_enums.mojom-webui.js';
+import {hasNoModifiers, isForwardArrow, isLineFocusShortcut, isVerticalArrow} from '../shared/keyboard_util.js';
 import {ReadAnythingLogger} from '../shared/read_anything_logger.js';
 
 import {LineFocusModel} from './line_focus_model.js';
 import {LineFocusCursorMoveMode, LineFocusNoneMoveMode, LineFocusStaticMoveMode} from './line_focus_move_mode.js';
 import type {MoveModeDelegate} from './line_focus_move_mode.js';
 import {LineFocusLineStyleMode, LineFocusNoneStyleMode, LineFocusWindowStyleMode} from './line_focus_style_mode.js';
-import {getLineFocusValues, LineFocusMovement, LineFocusStyle, LineFocusType} from './read_anything_types.js';
+import {LINE_FOCUS_VALUES, LineFocusMovement, LineFocusStyle, LineFocusType} from './read_anything_types.js';
 
 export interface LineFocusListener {
   // Called when the line focus position has been changed due to a direct,
@@ -79,7 +80,8 @@ export class LineFocusController implements MoveModeDelegate {
       return true;
     }
 
-    if (isVerticalArrow(e.key) && !this.speechController_.isSpeechActive()) {
+    if (isVerticalArrow(e.key) && hasNoModifiers(e) &&
+        !this.speechController_.isSpeechActive()) {
       return this.model_.getCurrentMoveMode().snapToNextLine(
           isForwardArrow(e.key));
     }
@@ -125,11 +127,12 @@ export class LineFocusController implements MoveModeDelegate {
   }
 
   restoreFromPrefs(
-      lastEnabledValue: number, isOn: boolean, container: HTMLElement,
+      lastEnabledValue: LineFocus, isOn: boolean, container: HTMLElement,
       height: number) {
-    const lineFocusValues = getLineFocusValues();
-    const lastEnabled = lineFocusValues[lastEnabledValue];
+    const lastEnabled = LINE_FOCUS_VALUES[lastEnabledValue];
     if (lastEnabled) {
+      // Skip propagating back to C++ since these values were just restored from
+      // prefs.
       this.setStyleAndMovement_(
           lastEnabled.style, lastEnabled.movement, container, height, isOn);
       this.listeners_.forEach(l => l.onLineFocusModesChanged());
@@ -140,6 +143,7 @@ export class LineFocusController implements MoveModeDelegate {
     this.setStyleAndMovement_(
         style, this.getCurrentLineFocusMovement(), container, height,
         this.model_.isSessionActive());
+    this.propagateLineFocus_();
   }
 
   onMovementChange(
@@ -147,6 +151,7 @@ export class LineFocusController implements MoveModeDelegate {
     this.setStyleAndMovement_(
         this.getCurrentLineFocusStyle(), movement, container, height,
         this.model_.isSessionActive());
+    this.propagateLineFocus_();
   }
 
   private setStyleAndMovement_(
@@ -154,9 +159,6 @@ export class LineFocusController implements MoveModeDelegate {
       container: HTMLElement, height: number, isOn: boolean) {
     this.updateStrategies_(style, movement, isOn);
     this.model_.getCurrentMoveMode().onActivated(container, height);
-    // Propagating line focus should be last so it captures the newly activated
-    // move mode above.
-    this.propagateLineFocus_(style, movement, isOn);
   }
 
   private updateStrategies_(
@@ -180,10 +182,12 @@ export class LineFocusController implements MoveModeDelegate {
     this.model_.setCurrentMoveMode(moveMode);
   }
 
-  private propagateLineFocus_(
-      style: LineFocusStyle, movement: LineFocusMovement, isOn: boolean) {
-    const lineFocusValue = isOn ? this.lineFocusToEnumValue_(style, movement) :
-                                  this.visualBrowserProxy_.getLineFocusOff();
+  private propagateLineFocus_() {
+    const style = this.getCurrentLineFocusStyle();
+    const movement = this.getCurrentLineFocusMovement();
+    const lineFocusValue = this.isEnabled() ?
+        this.lineFocusToEnumValue_(style, movement) :
+        LineFocus.kOff;
     const lastNonDisabledLineFocus =
         this.lineFocusToEnumValue_(style, movement);
     if (lineFocusValue !== null && lastNonDisabledLineFocus !== null) {
@@ -193,13 +197,10 @@ export class LineFocusController implements MoveModeDelegate {
   }
 
   private lineFocusToEnumValue_(
-      style: LineFocusStyle, movement: LineFocusMovement): number|null {
-    const lineFocusValues = getLineFocusValues();
-    const key = Object.keys(lineFocusValues).find(key => {
-      const lineFocus = lineFocusValues[Number(key)];
-      return lineFocus?.style === style && lineFocus?.movement === movement;
-    });
-    return key ? Number(key) : null;
+      style: LineFocusStyle, movement: LineFocusMovement): LineFocus|null {
+    const match = Object.values(LINE_FOCUS_VALUES)
+                      .find(v => v.style === style && v.movement === movement);
+    return match ? match.value : null;
   }
 
   toggle(isOn: boolean, container: HTMLElement, height: number) {
@@ -208,14 +209,15 @@ export class LineFocusController implements MoveModeDelegate {
     }
 
     const wasActive = this.model_.isSessionActive();
-    // Setting the style and movement must come *before* ending the session
-    // because setStyleAndMovement_ propagates the new value to the C++ which
-    // also handles logging the session. It checks the current line focus value
+    // Setting the style and movement and propagating the new value must come
+    // *before* ending the session because propagating notifies C++, which also
+    // handles logging the session. It checks the current line focus value
     // there first, so if `onSessionEnd()` came first, it would not actually log
     // the session.
     this.setStyleAndMovement_(
         this.getCurrentLineFocusStyle(), this.getCurrentLineFocusMovement(),
         container, height, isOn);
+    this.propagateLineFocus_();
     if (!isOn && wasActive) {
       this.onSessionEnd();
     }
@@ -224,17 +226,19 @@ export class LineFocusController implements MoveModeDelegate {
 
   // MoveModeDelegate methods.
   notifyMoveWithContentPositionChange(): void {
-    this.listeners_.forEach(
-        l => l.onLineFocusContentPositionChange(
-            this.model_.getTop(), this.model_.getWindowHeight(),
-            this.model_.getFocalPoint()));
+    this.listeners_.forEach(l => {
+      l.onLineFocusContentPositionChange(
+          this.model_.getTop(), this.model_.getWindowHeight(),
+          this.model_.getFocalPoint());
+    });
   }
 
   notifyMoveWithVisualPositionChange(): void {
-    this.listeners_.forEach(
-        l => l.onLineFocusVisualPositionChange(
-            this.model_.getTop(), this.model_.getWindowHeight(),
-            this.model_.getFocalPoint()));
+    this.listeners_.forEach(l => {
+      l.onLineFocusVisualPositionChange(
+          this.model_.getTop(), this.model_.getWindowHeight(),
+          this.model_.getFocalPoint());
+    });
   }
 
   notifyScroll(scrollDiff: number, instant?: boolean): void {

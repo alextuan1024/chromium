@@ -209,6 +209,12 @@ public class StripLayoutHelperManager
     private final RectF mStripFilterArea = new RectF();
     private final boolean mIsHeaderCustomizationSupported;
 
+    // Resolved once in the constructor since ChromeActivity recreates on night-mode changes.
+    private final @ColorInt int mBackgroundColorNormal;
+    private final @ColorInt int mBackgroundColorIncognito;
+    private final @ColorInt int mBackgroundColorUnfocusedNormal;
+    private final @ColorInt int mBackgroundColorUnfocusedIncognito;
+
     // External influences
     private @MonotonicNonNull TabModelSelector mTabModelSelector; // Set on native initialization.
     private final LayoutManagerHost mManagerHost;
@@ -217,7 +223,6 @@ public class StripLayoutHelperManager
     private final TabObscuringHandler mTabObscuringHandler;
     private final MenuOrKeyboardActionController mMenuOrKeyboardActionController;
     private final long mActivityCreationUptimeMs;
-    private @Nullable ResourceManager mResourceManager;
 
     // Event Filters
     private @Nullable AreaMotionEventFilter mEventFilter;
@@ -315,11 +320,11 @@ public class StripLayoutHelperManager
         }
 
         @Override
-        public void onUpOrCancel() {
+        public void onUpOrCancel(long eventTimeMs) {
             if (mTrailingButtonsCoordinator.onUpOrCancel()) {
                 return;
             }
-            getActiveStripLayoutHelper().onUpOrCancel();
+            getActiveStripLayoutHelper().onUpOrCancel(eventTimeMs);
         }
 
         @Override
@@ -332,16 +337,15 @@ public class StripLayoutHelperManager
         }
 
         @Override
-        public void click(float x, float y, int buttons, int modifiers) {
+        public void click(float x, float y, int buttons, int modifiers, long eventTimeMs) {
             // Keep getClickedViewForTesting() in sync.
             if (DragDropGlobalState.hasValue()) {
                 return;
             }
-            long time = time();
-            if (mTrailingButtonsCoordinator.click(time, x, y, buttons, modifiers)) {
+            if (mTrailingButtonsCoordinator.click(eventTimeMs, x, y, buttons, modifiers)) {
                 return;
             }
-            getActiveStripLayoutHelper().click(time(), x, y, buttons, modifiers);
+            getActiveStripLayoutHelper().click(eventTimeMs, x, y, buttons, modifiers);
         }
 
         @Override
@@ -554,6 +558,30 @@ public class StripLayoutHelperManager
             long activityCreationUptimeMs,
             Supplier<TabWindowManager> tabWindowManagerSupplier) {
         mContext = context;
+        mBackgroundColorNormal =
+                TabUiThemeUtil.getTabStripBackgroundColor(
+                        mContext,
+                        /* isIncognito= */ false,
+                        /* isInDesktopWindow= */ false,
+                        /* isActivityFocused= */ true);
+        mBackgroundColorIncognito =
+                TabUiThemeUtil.getTabStripBackgroundColor(
+                        mContext,
+                        /* isIncognito= */ true,
+                        /* isInDesktopWindow= */ false,
+                        /* isActivityFocused= */ true);
+        mBackgroundColorUnfocusedNormal =
+                TabUiThemeUtil.getTabStripBackgroundColor(
+                        mContext,
+                        /* isIncognito= */ false,
+                        /* isInDesktopWindow= */ true,
+                        /* isActivityFocused= */ false);
+        mBackgroundColorUnfocusedIncognito =
+                TabUiThemeUtil.getTabStripBackgroundColor(
+                        mContext,
+                        /* isIncognito= */ true,
+                        /* isInDesktopWindow= */ true,
+                        /* isActivityFocused= */ false);
         mWindowAndroid = windowAndroid;
         Resources res = context.getResources();
         mManagerHost = managerHost;
@@ -563,7 +591,7 @@ public class StripLayoutHelperManager
         mLayerTitleCacheSupplier = layerTitleCacheSupplier;
         mDensity = res.getDisplayMetrics().density;
         mActivityCreationUptimeMs = activityCreationUptimeMs;
-        mTabStripTreeProvider = new TabStripSceneLayer(mDensity, mActivityCreationUptimeMs);
+        mTabStripTreeProvider = new TabStripSceneLayer(mContext, mActivityCreationUptimeMs);
         if (UiAndroidFeatureList.sConnectedDisplayDensityDebugLogs.isEnabled()) {
             Log.i(
                     TAG,
@@ -973,7 +1001,7 @@ public class StripLayoutHelperManager
 
     @VisibleForTesting
     public void simulateClick(float x, float y, int buttons, int modifiers) {
-        mTabStripEventHandler.click(x, y, buttons, modifiers);
+        mTabStripEventHandler.click(x, y, buttons, modifiers, /* eventTimeMs= */ 0L);
     }
 
     @VisibleForTesting
@@ -987,50 +1015,34 @@ public class StripLayoutHelperManager
         try (TraceEvent e =
                 TraceEvent.scoped("StripLayoutHelperManager.getUpdatedSceneOverlayTree")) {
             assert mTabStripTreeProvider != null;
-            mResourceManager = resourceManager;
 
-            pushAndUpdateStrip(mSceneLayerYOffset, mSceneLayerVisibleHeight);
+            // When tab strip is hiding, animation will trigger the toolbar moving up and tab strip
+            // fade-out in place. We use the visible height to decide the transition progress then
+            // update the scrim opacity.
+            if (duringTabStripHeightTransition()) {
+                // The fade-out is implemented by adding a scrim layer on top of the tab strip, with
+                // the same bg as the toolbar background color.
+                calculateScrimOpacityDuringHeightTransition(mSceneLayerVisibleHeight);
+                mStatusBarColorController.setTabStripColorOverlay(
+                        getStripTransitionScrimColor(), mStripTransitionScrimOpacity);
+            }
+
+            mTabStripTreeProvider.pushAndUpdateStrip(
+                    this,
+                    mTrailingButtonsCoordinator,
+                    assertNonNull(mLayerTitleCacheSupplier.get()),
+                    resourceManager,
+                    getActiveStripLayoutHelper().getStripLayoutTabsToRender(),
+                    getActiveStripLayoutHelper().getStripLayoutGroupTitlesToRender(),
+                    mSceneLayerYOffset,
+                    getStripTransitionScrimColor(),
+                    mStripTransitionScrimOpacity,
+                    getActiveStripLayoutHelper().getLeftPaddingToDraw(),
+                    getActiveStripLayoutHelper().getRightPaddingToDraw(),
+                    mTopPadding);
+            maybeUpdateNtbWebUiBounds();
             return mTabStripTreeProvider;
         }
-    }
-
-    private void pushAndUpdateStrip(float yOffsetDp, float visibleHeightDp) {
-        if (mResourceManager == null) return;
-
-        Tab activeTab =
-                mTabModelSelector == null
-                        ? null
-                        : mTabModelSelector
-                                .getCurrentModel()
-                                .getTabAt(mTabModelSelector.getCurrentModel().index());
-        int activeTabId = activeTab == null ? TabModel.INVALID_TAB_INDEX : activeTab.getId();
-
-        // When tab strip is hiding, animation will trigger the toolbar moving up and tab strip
-        // fade-out in place. We use the visible height to decide the transition progress then
-        // update the scrim opacity.
-        if (duringTabStripHeightTransition()) {
-            // The fade-out is implemented by adding a scrim layer on top of the tab strip, with the
-            // same bg as the toolbar background color.
-            calculateScrimOpacityDuringHeightTransition(visibleHeightDp);
-            mStatusBarColorController.setTabStripColorOverlay(
-                    getStripTransitionScrimColor(), mStripTransitionScrimOpacity);
-        }
-
-        mTabStripTreeProvider.pushAndUpdateStrip(
-                this,
-                mTrailingButtonsCoordinator,
-                assertNonNull(mLayerTitleCacheSupplier.get()),
-                mResourceManager,
-                getActiveStripLayoutHelper().getStripLayoutTabsToRender(),
-                getActiveStripLayoutHelper().getStripLayoutGroupTitlesToRender(),
-                yOffsetDp,
-                activeTabId,
-                getStripTransitionScrimColor(),
-                mStripTransitionScrimOpacity,
-                getActiveStripLayoutHelper().getLeftPaddingToDraw(),
-                getActiveStripLayoutHelper().getRightPaddingToDraw(),
-                mTopPadding);
-        maybeUpdateNtbWebUiBounds();
     }
 
     private void maybeCreateNtbWebUiCoordinator() {
@@ -1101,10 +1113,6 @@ public class StripLayoutHelperManager
     @Override
     public @Nullable EventFilter getEventFilter() {
         return mEventFilter;
-    }
-
-    public Context getContext() {
-        return mContext;
     }
 
     @Override
@@ -1183,11 +1191,15 @@ public class StripLayoutHelperManager
         float yOffsetDp = yOffsetPx / mDensity;
         float visibleHeightDp = visibleHeightPx / mDensity;
 
-        // If yOffset does not change (e.g. other layers are moving), no need to push for update.
+        // If yOffset does not change (e.g. other layers are moving), no need to update.
         if (mSceneLayerYOffset != yOffsetDp || mSceneLayerVisibleHeight != visibleHeightDp) {
             mSceneLayerYOffset = yOffsetDp;
             mSceneLayerVisibleHeight = visibleHeightDp;
-            pushAndUpdateStrip(mSceneLayerYOffset, mSceneLayerVisibleHeight);
+            // Defer pushing to getUpdatedSceneOverlayTree() before the next compositor frame;
+            // pushing directly here mutates cc layers, triggering a BeginFrame that pushes again.
+            if (isSceneOverlayTreeShowing()) {
+                mRenderHost.requestRender();
+            }
         }
     }
 
@@ -1606,7 +1618,7 @@ public class StripLayoutHelperManager
                             @TabLaunchType int launchType,
                             @TabCreationState int creationState,
                             boolean markedForSelection) {
-                        updateTitleForTab(tab);
+                        updateTitleForTab(tab, /* titleOnly= */ false);
                         if (launchType == TabLaunchType.FROM_CHROME_UI) {
                             Long interactionStartTimeMs =
                                     mNtbWebUiCoordinator != null
@@ -1742,6 +1754,15 @@ public class StripLayoutHelperManager
                         if (tab.getId() == lastId) return;
                         getStripLayoutHelper(tab.isIncognitoBranded())
                                 .tabSelected(time(), tab.getId(), lastId);
+                        // Under kUndoableTabClosureRework, didAddTab fires before
+                        // applyUndoSelection sets a current tab, so updateTrailingButtons() in
+                        // didAddTab sees getCurrentTab() == null. Refresh trailing buttons once
+                        // selection transitions from no tab to a tab after tab state init.
+                        if (ChromeFeatureList.sUndoableTabClosureRework.isEnabled()
+                                && lastId == Tab.INVALID_TAB_ID
+                                && mTabModelSelector.isTabStateInitialized()) {
+                            mTrailingButtonsCoordinator.updateTrailingButtons();
+                        }
                     }
 
                     @Override
@@ -1751,9 +1772,14 @@ public class StripLayoutHelperManager
                             @TabCreationState int creationState,
                             boolean markedForSelection) {
                         boolean onStartup = type == TabLaunchType.FROM_RESTORE;
+                        boolean closureCancelled = type == TabLaunchType.FROM_UNDO_CLOSURE;
                         getStripLayoutHelper(tab.isIncognitoBranded())
                                 .tabCreated(
-                                        time(), tab.getId(), markedForSelection, false, onStartup);
+                                        time(),
+                                        tab.getId(),
+                                        markedForSelection,
+                                        closureCancelled,
+                                        onStartup);
                         // When all tabs are closed, trailing buttons like Glic are hidden because
                         // side UI cannot be shown without a current tab. When the first tab is
                         // added back, update trailing buttons to restore them. On startup, trailing
@@ -1843,13 +1869,13 @@ public class StripLayoutHelperManager
 
                     @Override
                     public void onTitleUpdated(Tab tab) {
-                        updateTitleForTab(tab);
+                        updateTitleForTab(tab, /* titleOnly= */ true);
                     }
 
                     @Override
                     public void onFaviconUpdated(
                             Tab tab, @Nullable Bitmap icon, @Nullable GURL iconUrl) {
-                        updateTitleForTab(tab);
+                        updateFaviconForTab(tab);
                     }
 
                     @Override
@@ -1901,12 +1927,23 @@ public class StripLayoutHelperManager
         onSizeChanged(mWidth, mHeight, mLastVisibleViewportOffsetY, mOrientation);
     }
 
-    private void updateTitleForTab(Tab tab) {
+    private void updateTitleForTab(Tab tab, boolean titleOnly) {
         LayerTitleCache layerCache = mLayerTitleCacheSupplier.get();
         if (layerCache == null) return;
 
-        String title = layerCache.getUpdatedTitle(tab, mDefaultTitle);
+        String title =
+                titleOnly
+                        ? layerCache.getUpdatedTitleOnly(tab, mDefaultTitle)
+                        : layerCache.getUpdatedTitle(tab, mDefaultTitle);
         getStripLayoutHelper(tab.isIncognito()).tabTitleChanged(tab.getId(), title);
+        mUpdateHost.requestUpdate();
+    }
+
+    private void updateFaviconForTab(Tab tab) {
+        LayerTitleCache layerCache = mLayerTitleCacheSupplier.get();
+        if (layerCache == null) return;
+
+        layerCache.updateFavicon(tab, mDefaultTitle);
         mUpdateHost.requestUpdate();
     }
 
@@ -1919,8 +1956,12 @@ public class StripLayoutHelperManager
     }
 
     public @ColorInt int getBackgroundColor() {
-        return TabUiThemeUtil.getTabStripBackgroundColor(
-                mContext, mIsIncognito, isAppInDesktopWindow(), mIsTopResumedActivity);
+        if (isAppInDesktopWindow() && !mIsTopResumedActivity) {
+            return mIsIncognito
+                    ? mBackgroundColorUnfocusedIncognito
+                    : mBackgroundColorUnfocusedNormal;
+        }
+        return mIsIncognito ? mBackgroundColorIncognito : mBackgroundColorNormal;
     }
 
     @Override

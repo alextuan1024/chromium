@@ -8,6 +8,7 @@
 
 #import "base/ios/crb_protocol_observers.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
+#import "ios/chrome/browser/shared/ui/util/vertical_bar_util.h"
 #import "ios/chrome/common/ui/util/ui_util.h"
 
 namespace {
@@ -140,24 +141,6 @@ UIInterfaceOrientation GetTargetInterfaceOrientation(
   [_observers layoutState:self didChangeAssistantContainerCutoutRadius:radius];
 }
 
-- (void)setAssistantContainerInvoked:(BOOL)invoked
-                             passKey:(LayoutStateAssistantPassKey)passKey {
-  if (_assistantContainerInvoked == invoked) {
-    return;
-  }
-  _assistantContainerInvoked = invoked;
-  [_observers layoutState:self didChangeAssistantContainerInvoked:invoked];
-}
-
-- (void)setGeminiFloatyInvoked:(BOOL)invoked
-                       passKey:(LayoutStateAssistantPassKey)passKey {
-  if (_geminiFloatyInvoked == invoked) {
-    return;
-  }
-  _geminiFloatyInvoked = invoked;
-  [_observers layoutState:self didChangeGeminiFloatyInvoked:invoked];
-}
-
 - (void)setAppBarPosition:(AppBarPosition)position
                   passKey:(LayoutStateScenePassKey)passKey {
   if (_appBarPosition == position) {
@@ -230,7 +213,11 @@ UIInterfaceOrientation GetTargetInterfaceOrientation(
     return AppBarPosition::kNone;
   }
 
-  if (IsRegularXRegularSizeClass(view)) {
+  // iPhone Duo never shows the App Bar: while folded, in portrait or landscape,
+  // the vertical sidebar hosts its buttons, and unfolded is Regular-Regular.
+  // This doesn't depend on the size classes, which UIKit briefly reports as
+  // Regular-Compact while unfolding from landscape.
+  if (IsDuoVerticalBarSupported() || IsRegularXRegularSizeClass(view)) {
     return AppBarPosition::kNone;
   }
 

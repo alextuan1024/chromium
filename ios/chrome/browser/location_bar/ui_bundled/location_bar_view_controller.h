@@ -34,6 +34,7 @@ class PrefService;
 @protocol ReaderModeChipVisibilityDelegate;
 @protocol SceneCommands;
 @protocol TextFieldViewContaining;
+@protocol VoiceSearchCommands;
 namespace feature_engagement {
 class Tracker;
 }
@@ -42,9 +43,6 @@ class Tracker;
 
 // Notifies the delegate about a tap on the steady-state location bar.
 - (void)locationBarSteadyViewTapped;
-
-// Notifies the delegate about a tap on the Copy entry in the editing menu.
-- (void)locationBarCopyTapped;
 
 // Returns the target that location bar scribble events should be forwarded to.
 - (UIResponder<UITextInput>*)omniboxScribbleForwardingTarget;
@@ -120,7 +118,8 @@ enum class CustomLeadingViewType;
                               LensCommands,
                               LensOverlayCommands,
                               OmniboxCommands,
-                              SceneCommands>
+                              SceneCommands,
+                              VoiceSearchCommands>
     dispatcher;
 
 // Delegate for this location bar view controller.
@@ -236,6 +235,11 @@ enum class CustomLeadingViewType;
 - (void)updateForNTP:(BOOL)isNTP;
 // Sets `enabled` of the share button.
 - (void)setShareButtonEnabled:(BOOL)enabled;
+
+// Updates `kShareButtonGuide` to reference the share button when this location
+// bar shows an enabled one, e.g. after a hidden toolbar share button released
+// the guide.
+- (void)updateShareButtonGuide;
 
 // Whether the location bar is currently in a state where the large Contextual
 // Panel entrypoint can be shown (i.e. it is not hidden).

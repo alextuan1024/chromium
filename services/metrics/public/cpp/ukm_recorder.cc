@@ -16,8 +16,6 @@ namespace ukm {
 
 BASE_FEATURE(kUkmFeature, "Ukm", base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kUkmReduceAddEntryIPC, base::FEATURE_DISABLED_BY_DEFAULT);
-
 UkmRecorder::UkmRecorder() = default;
 
 UkmRecorder::~UkmRecorder() = default;
@@ -61,7 +59,7 @@ ukm::SourceId UkmRecorder::GetSourceIdForWebIdentityFromScope(
 
 // static
 ukm::SourceId UkmRecorder::GetSourceIdForRedirectUrl(
-    base::PassKey<content::BtmNavigationHandle>,
+    base::PassKey<content::BtmServiceImpl>,
     const GURL& redirect_url) {
   return UkmRecorder::GetSourceIdFromScopeImpl(redirect_url,
                                                SourceIdType::REDIRECT_ID);

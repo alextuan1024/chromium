@@ -56,7 +56,6 @@
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/browser_interface_broker.mojom-shared.h"
 #include "third_party/blink/public/mojom/frame/blocked_navigation_types.mojom-shared.h"
-#include "third_party/blink/public/mojom/frame/lifecycle.mojom-shared.h"
 #include "third_party/blink/public/mojom/frame/triggering_event_info.mojom-shared.h"
 #include "third_party/blink/public/mojom/frame/user_activation_update_types.mojom-shared.h"
 #include "third_party/blink/public/mojom/loader/same_document_navigation_type.mojom-shared.h"
@@ -137,25 +136,18 @@ class WebMediaStreamDeviceObserver;
 class WebNavigationControl;
 class WebPlugin;
 class WebPrescientNetworking;
-class WebRelatedAppsFetcher;
 class WebServiceWorkerProvider;
 class WebSocketHandshakeThrottle;
 class WebString;
 class WebURL;
 class URLLoader;
 class WebURLRequest;
-class WebURLResponse;
 class WebView;
 struct FramePolicy;
 struct ContextMenuData;
 struct WebPictureInPictureWindowOptions;
 struct WebPluginParams;
 struct WebWindowFeatures;
-
-enum class SyncCondition {
-  kNotForced,  // Sync only if the value has changed since the last call.
-  kForced,     // Force a sync even if the value is unchanged.
-};
 
 // The reason a WebLocalFrame is being detached. See
 // `WebLocalFrameClient::WillDetach()` for more details.
@@ -256,8 +248,13 @@ class BLINK_EXPORT WebLocalFrameClient {
   // `complete_creation()`, and return the created frame.
   //
   // `complete_creation` takes the newly-created `WebLocalFrame` as well as the
-  // `DocumentToken`, `BrowserInterfaceBroker` and `sandbox_origin_token` to use
-  // for the initial empty document.
+  // `DocumentToken`, `BrowserInterfaceBroker`, `sandbox_origin_token`, and
+  // `devtools_navigation_token` to use for the initial empty document.
+  //
+  // `name` is the browsing context name and `unique_name` is the pre-computed
+  // quasi-stable frame unique name. `is_created_by_script` indicates whether
+  // the new child frame was created via script (in which case `unique_name`
+  // includes a random token and is immediately frozen).
   //
   // `document_ukm_source_id` is the UKM source id to be used for the new
   // document in the frame. If `ukm::kInvalidSourceId` is passed, a new UKM
@@ -267,11 +264,13 @@ class BLINK_EXPORT WebLocalFrameClient {
       const DocumentToken&,
       const InitiatorStateToken& initiator_state_token,
       CrossVariantMojoRemote<mojom::BrowserInterfaceBrokerInterfaceBase>,
-      std::unique_ptr<base::UnguessableToken> sandbox_origin_token)>;
+      std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+      const base::UnguessableToken& devtools_navigation_token)>;
   virtual WebLocalFrame* CreateChildFrame(
       mojom::TreeScopeType,
       const WebString& name,
-      const WebString& fallback_name,
+      const WebString& unique_name,
+      bool is_created_by_script,
       const FramePolicy&,
       const WebFrameOwnerProperties&,
       FrameOwnerElementType,
@@ -300,14 +299,6 @@ class BLINK_EXPORT WebLocalFrameClient {
   // This frame has been detached. Embedders should release any resources
   // associated with this frame.
   virtual void FrameDetached(DetachReason detach_reason) {}
-
-  // This frame's name has changed.
-  virtual void DidChangeName(const WebString& name) {}
-
-  // Called when a watched CSS selector matches or stops matching.
-  virtual void DidMatchCSS(
-      const std::vector<WebString>& newly_matching_selectors,
-      const std::vector<WebString>& stopped_matching_selectors) {}
 
   // Navigational queries ------------------------------------------------
 
@@ -418,10 +409,6 @@ class BLINK_EXPORT WebLocalFrameClient {
   // The frame's document and all of its subresources succeeded to load.
   virtual void DidFinishLoad() {}
 
-  // The frame's document and all of its subresources succeeded to load for
-  // printing.
-  virtual void DidFinishLoadForPrinting() {}
-
   // The navigation resulted in no change to the documents within the page.
   // For example, the navigation may have just resulted in scrolling to a named
   // anchor or a PopState event may have been dispatched.
@@ -483,22 +470,13 @@ class BLINK_EXPORT WebLocalFrameClient {
   // at a time.
   virtual void AbortClientNavigation(bool for_new_navigation) {}
 
-  // InstalledApp API ----------------------------------------------------
-
-  // Used to access the embedder for the InstalledApp API.
-  virtual WebRelatedAppsFetcher* GetRelatedAppsFetcher() { return nullptr; }
-
   // Editing -------------------------------------------------------------
 
   // These methods allow the client to intercept editing operations.
 
   // Called when the selection may have changed (Note, that due to
-  // http://crbug.com/632920 the selection may not have changed). Additionally,
-  // in some circumstances the browser selection may be known to not match the
-  // last synced value, in which case SyncCondition::kForced is passed to force
-  // an update even if the selection appears unchanged since the last call.
-  virtual void DidChangeSelection(bool is_selection_empty,
-                                  SyncCondition force_sync) {}
+  // http://crbug.com/632920 the selection may not have changed).
+  virtual void DidChangeSelection(bool is_selection_empty) {}
   virtual void DidChangeContents() {}
 
   // UI ------------------------------------------------------------------
@@ -511,19 +489,6 @@ class BLINK_EXPORT WebLocalFrameClient {
   // Called when a new element gets focused. |from_element| is the previously
   // focused element, |to_element| is the newly focused one. Either can be null.
   virtual void FocusedElementChanged(const WebElement& element) {}
-
-  // Called when the main frame's document rectangle changed, e.g. resizing a
-  // tab causes the document width to change, or loading additional content
-  // causes the document height to increase. Only invoked on the outermost main
-  // frame.
-  virtual void OnMainFrameRectangleChanged(const gfx::Rect& main_frame_rect) {}
-
-  // Called when the main frame's viewport rectangle (the viewport dimensions
-  // and the scroll position) changed, e.g. the user scrolled the main frame or
-  // the viewport dimensions themselves changed. Only invoked on the outermost
-  // main frame.
-  virtual void OnMainFrameViewportRectangleChanged(
-      const gfx::Rect& main_frame_viewport_rect) {}
 
   // Called when an overlay interstitial pop up ad is detected.
   virtual void OnOverlayPopupAdDetected() {}
@@ -551,20 +516,8 @@ class BLINK_EXPORT WebLocalFrameClient {
   // OverrideRequestUrl(). Other changes are allowed to the request.
   virtual void FinalizeRequest(WebURLRequest&) {}
 
-  // The specified request was satified from WebCore's memory cache.
-  virtual void DidLoadResourceFromMemoryCache(const WebURLRequest&,
-                                              const WebURLResponse&) {}
-
   // A PingLoader was created, and a request dispatched to a URL.
   virtual void DidDispatchPingLoader(const WebURL&) {}
-
-  // The first scroll delay, which measures the time between the user's first
-  // scrolling and the resultant display update, has been observed.
-  // The first scroll timestamp is when the first scroll event was created which
-  // is the hardware timestamp provided by the host OS.
-  virtual void DidObserveFirstScrollDelay(
-      base::TimeDelta first_scroll_delay,
-      base::TimeTicks first_scroll_timestamp) {}
 
   // Script notifications ------------------------------------------------
 
@@ -665,8 +618,6 @@ class BLINK_EXPORT WebLocalFrameClient {
 
   virtual std::unique_ptr<URLLoader> CreateURLLoaderForTesting();
 
-  virtual void OnStopLoading() {}
-
   // WebSocket -----------------------------------------------------------
   virtual std::unique_ptr<WebSocketHandshakeThrottle>
   CreateWebSocketHandshakeThrottle() {
@@ -699,13 +650,6 @@ class BLINK_EXPORT WebLocalFrameClient {
     return v8::Local<v8::Object>();
   }
 
-  // Update the current frame selection to the browser if it has changed since
-  // the last call. Note that this only synchronizes the selection, if the
-  // TextInputState may have changed call DidChangeSelection instead.
-  // If the browser selection may not match the last synced
-  // value, SyncCondition::kForced can be passed to force a sync.
-  virtual void SyncSelectionIfRequired(SyncCondition force_sync) {}
-
   // TODO(https://crbug.com/787252): Remove the methods below and use the
   // Supplement mechanism.
   virtual void CreateAudioInputStream(
@@ -728,16 +672,10 @@ class BLINK_EXPORT WebLocalFrameClient {
   // WebMeaningfulLayout for details.)
   virtual void DidMeaningfulLayout(WebMeaningfulLayout) {}
 
-  virtual void OnFrameVisibilityChanged(mojom::FrameVisibility render_status) {}
-
   // Returns the last commited URL used for UKM. This is slightly different
   // than the document's URL because it will contain a data URL if a base URL
   // was used for its load or if an unreachable URL was used.
   virtual WebURL LastCommittedUrlForUKM() { return WebURL(); }
-
-  // Called when script in the frame (and it subframes) wishes to be printed via
-  // a window.print() call.
-  virtual void ScriptedPrint() {}
 
   // This method is ONLY for web tests and is not supposed to be overridden in
   // classes other than web_frame_test_proxy. It's called from accessibility and

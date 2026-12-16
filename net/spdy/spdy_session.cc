@@ -16,6 +16,7 @@
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/containers/span_writer.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -34,6 +35,7 @@
 #include "base/trace_event/memory_usage_estimator.h"
 #include "base/trace_event/trace_event.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "net/base/features.h"
 #include "net/base/privacy_mode.h"
 #include "net/base/proxy_chain.h"
@@ -54,6 +56,7 @@
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source_type.h"
 #include "net/log/net_log_with_source.h"
+#include "net/net_buildflags.h"
 #include "net/nqe/network_quality_estimator.h"
 #include "net/quic/quic_http_utils.h"
 #include "net/socket/socket.h"
@@ -72,9 +75,25 @@
 #include "url/scheme_host_port.h"
 #include "url/url_constants.h"
 
+#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA)
+#include "net/cert/strong_key_requirements.h"
+#endif
+
 namespace net {
 
+namespace features {
+
+BASE_FEATURE(kSpdyRetryPreStreamRequestsOnGoAway,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+}  // namespace features
+
 namespace {
+
+bool IsPeerDisconnectError(int error) {
+  return error == ERR_CONNECTION_CLOSED || error == ERR_CONNECTION_RESET ||
+         error == ERR_SOCKET_NOT_CONNECTED || error == ERR_CONNECTION_ABORTED;
+}
 
 constexpr net::NetworkTrafficAnnotationTag
     kSpdySessionCommandsTrafficAnnotation =
@@ -747,6 +766,21 @@ bool SpdySession::CanPool(TransportSecurityState* transport_security_state,
     return false;
   }
 
+#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA)
+  // TODO(crbug.com/596012881): Move this check out of the networking layer
+  // alongside the CT / key pinning / CanPool refactoring (which will also avoid
+  // checking timeliness against a different time source than verification).
+  // `new_hostname` may be preloaded as requiring strong public keys even if
+  // `old_hostname` is not. Local trust anchors are exempted, matching
+  // CertVerifyProcBuiltin and static key pinning.
+  if (ssl_info.is_issued_by_known_root &&
+      base::FeatureList::IsEnabled(features::kEnforceStrongKeysPreloadList) &&
+      !CheckStrongKeyRequirement(new_hostname, ssl_info.cert.get(),
+                                 base::Time::Now())) {
+    return false;
+  }
+#endif
+
   // TODO(crbug.com/41392053): CT enforcement is handled in the cert verifier
   // service, but SpdySession needs this to tell whether pooling between two
   // hostnames would conflict with CT policies (if the cert fails CT
@@ -779,6 +813,43 @@ bool SpdySession::CanPool(TransportSecurityState* transport_security_state,
   }
 
   return true;
+}
+
+SpdySession::Handle::Handle(base::WeakPtr<SpdySession> session)
+    : MultiplexedSessionHandle(session) {
+  if (session) {
+    session->handles_.Append(this);
+  }
+}
+
+SpdySession::Handle::~Handle() {
+  if (next()) {
+    RemoveFromList();
+  }
+}
+
+int SpdySession::Handle::GetRemoteEndpoint(IPEndPoint* endpoint) {
+  int rv = MultiplexedSessionHandle::GetRemoteEndpoint(endpoint);
+  if (rv == ERR_SOCKET_NOT_CONNECTED && ShouldRetryClosedSession()) {
+    return ERR_HTTP2_SERVER_REFUSED_STREAM;
+  }
+  return rv;
+}
+
+Error SpdySession::Handle::GetErrorForClosedSession() const {
+  return ShouldRetryClosedSession() ? ERR_HTTP2_SERVER_REFUSED_STREAM
+                                    : ERR_CONNECTION_CLOSED;
+}
+
+void SpdySession::Handle::OnSessionDestroyed(
+    bool closed_due_to_graceful_goaway) {
+  closed_due_to_graceful_goaway_ = closed_due_to_graceful_goaway;
+}
+
+bool SpdySession::Handle::ShouldRetryClosedSession() const {
+  return closed_due_to_graceful_goaway_ &&
+         base::FeatureList::IsEnabled(
+             features::kSpdyRetryPreStreamRequestsOnGoAway);
 }
 
 SpdySession::PendingStreamRequest::PendingStreamRequest(
@@ -882,6 +953,12 @@ SpdySession::SpdySession(
 SpdySession::~SpdySession() {
   CHECK(!in_io_loop_);
   DcheckDraining();
+
+  while (!handles_.empty()) {
+    base::SafeLinkNode<Handle>* node = handles_.head();
+    node->RemoveFromList();
+    node->value()->OnSessionDestroyed(received_graceful_goaway_);
+  }
 
   DCHECK(waiting_for_confirmation_callbacks_.empty());
 
@@ -1056,12 +1133,9 @@ bool SpdySession::ShouldSendPriorityUpdate() const {
 }
 
 int SpdySession::ConfirmHandshake(CompletionOnceCallback callback) {
-  if (availability_state_ == STATE_DRAINING || drain_session_pending_) {
-    return ERR_CONNECTION_CLOSED;
+  if (availability_state_ != STATE_AVAILABLE || drain_session_pending_) {
+    return GetErrorForUnavailableSession();
   }
-
-  if (availability_state_ == STATE_GOING_AWAY)
-    return ERR_FAILED;
 
   int rv = ERR_IO_PENDING;
   if (!in_confirm_handshake_) {
@@ -1302,13 +1376,23 @@ LoadState SpdySession::GetLoadState() const {
 int SpdySession::GetRemoteEndpoint(IPEndPoint* endpoint) {
   int rv = GetPeerAddress(endpoint);
   base::UmaHistogramSparse("Net.SpdySession.GetRemoteEndpointResult", -rv);
-  if (rv == ERR_SOCKET_NOT_CONNECTED &&
-      base::FeatureList::IsEnabled(
-          features::kDrainSpdySessionSynchronouslyOnRemoteEndpointDisconnect)) {
-    // If the underlying socket is disconnected, proactively drain the session.
-    // This ensures the session is immediately removed from the SpdySessionPool
-    // before a caller (like HttpNetworkTransaction) can attempt to reuse it.
-    DoDrainSessionAsync(ERR_CONNECTION_CLOSED, "Remote endpoint disconnected");
+  if (rv == ERR_SOCKET_NOT_CONNECTED) {
+    if (availability_state_ != STATE_DRAINING && !drain_session_pending_ &&
+        base::FeatureList::IsEnabled(
+            features::
+                kDrainSpdySessionSynchronouslyOnRemoteEndpointDisconnect)) {
+      // If the underlying socket is disconnected, proactively drain the
+      // session. This ensures the session is immediately removed from the
+      // SpdySessionPool before a caller (like HttpNetworkTransaction) can
+      // attempt to reuse it. Preserve any graceful GOAWAY state since this
+      // reflects a peer transport disconnect.
+      DoDrainSessionAsync(ERR_CONNECTION_CLOSED, "Remote endpoint disconnected",
+                          /*force_send_go_away=*/false,
+                          GracefulGoAwayHandling::kPreserve);
+    }
+    if (ShouldRetryPreStreamRequest()) {
+      return ERR_HTTP2_SERVER_REFUSED_STREAM;
+    }
   }
   return rv;
 }
@@ -1363,8 +1447,21 @@ void SpdySession::MakeUnavailable(Error error) {
   }
 }
 
+bool SpdySession::ShouldRetryPreStreamRequest() const {
+  return (availability_state_ != STATE_AVAILABLE || drain_session_pending_) &&
+         GetErrorForUnavailableSession() == ERR_HTTP2_SERVER_REFUSED_STREAM;
+}
+
 void SpdySession::StartGoingAway(spdy::SpdyStreamId last_good_stream_id,
                                  Error status) {
+  if (status != ERR_HTTP2_SERVER_REFUSED_STREAM) {
+    received_graceful_goaway_ = false;
+  }
+  StartGoingAwayInternal(last_good_stream_id, status);
+}
+
+void SpdySession::StartGoingAwayInternal(spdy::SpdyStreamId last_good_stream_id,
+                                         Error status) {
   DCHECK_GE(availability_state_, STATE_GOING_AWAY);
   DCHECK_NE(OK, status);
   DCHECK_NE(ERR_IO_PENDING, status);
@@ -1417,7 +1514,8 @@ void SpdySession::StartGoingAway(spdy::SpdyStreamId last_good_stream_id,
 void SpdySession::MaybeFinishGoingAway() {
   if (active_streams_.empty() && created_streams_.empty() &&
       availability_state_ == STATE_GOING_AWAY && !drain_session_pending_) {
-    DoDrainSession(OK, "Finished going away");
+    DoDrainSession(OK, "Finished going away", /*force_send_go_away=*/false,
+                   GracefulGoAwayHandling::kPreserve);
   }
 }
 
@@ -1580,7 +1678,8 @@ base::WeakPtr<SpdySession> SpdySession::GetWeakPtr() {
 bool SpdySession::CloseOneIdleConnection() {
   CHECK(!in_io_loop_);
   DCHECK(pool_);
-  if (active_streams_.empty()) {
+  if (active_streams_.empty() && !drain_session_pending_ &&
+      availability_state_ != STATE_DRAINING) {
     DoDrainSession(ERR_CONNECTION_CLOSED, "Closing idle connection.");
   }
   // Return false as the socket wasn't immediately closed.
@@ -1674,6 +1773,23 @@ void SpdySession::InitializeInternal(SpdySessionPool* pool) {
                      READ_STATE_DO_READ, OK));
 }
 
+Error SpdySession::GetErrorForUnavailableSession() const {
+  CHECK(availability_state_ != STATE_AVAILABLE || drain_session_pending_);
+
+  if (received_graceful_goaway_ &&
+      base::FeatureList::IsEnabled(
+          features::kSpdyRetryPreStreamRequestsOnGoAway)) {
+    return ERR_HTTP2_SERVER_REFUSED_STREAM;
+  }
+
+  if (availability_state_ == STATE_DRAINING || drain_session_pending_) {
+    return ERR_CONNECTION_CLOSED;
+  }
+
+  CHECK_EQ(availability_state_, STATE_GOING_AWAY);
+  return ERR_FAILED;
+}
+
 // {,Try}CreateStream() can be called with |in_io_loop_| set if a stream is
 // being created in response to another being closed due to received data.
 
@@ -1682,12 +1798,9 @@ int SpdySession::TryCreateStream(
     base::WeakPtr<SpdyStream>* stream) {
   DCHECK(request);
 
-  if (availability_state_ == STATE_DRAINING || drain_session_pending_) {
-    return ERR_CONNECTION_CLOSED;
+  if (availability_state_ != STATE_AVAILABLE || drain_session_pending_) {
+    return GetErrorForUnavailableSession();
   }
-
-  if (availability_state_ == STATE_GOING_AWAY)
-    return ERR_FAILED;
 
   // Fail if ChangeSocketTag() has been called.
   if (request->socket_tag_ != spdy_session_key_.socket_tag())
@@ -2033,14 +2146,19 @@ int SpdySession::DoReadComplete(int result) {
   // TODO(mbelshe): support arbitrarily large frames!
 
   if (result == 0) {
-    DoDrainSession(ERR_CONNECTION_CLOSED, "Connection closed");
+    DoDrainSession(ERR_CONNECTION_CLOSED, "Connection closed",
+                   /*force_send_go_away=*/false,
+                   GracefulGoAwayHandling::kPreserve);
     return ERR_CONNECTION_CLOSED;
   }
 
   if (result < 0) {
-    DoDrainSession(
-        static_cast<Error>(result),
-        base::StringPrintf("Error %d reading from socket.", -result));
+    const GracefulGoAwayHandling go_away_handling =
+        IsPeerDisconnectError(result) ? GracefulGoAwayHandling::kPreserve
+                                      : GracefulGoAwayHandling::kRevoke;
+    DoDrainSession(static_cast<Error>(result),
+                   base::StringPrintf("Error %d reading from socket.", -result),
+                   /*force_send_go_away=*/false, go_away_handling);
     return result;
   }
   CHECK_LE(result, kReadBufferSize);
@@ -2199,8 +2317,23 @@ int SpdySession::DoWriteComplete(int result) {
     in_flight_write_frame_size_ = 0;
     in_flight_write_stream_.reset();
     in_flight_write_traffic_annotation_.reset();
+    const bool was_draining = (availability_state_ == STATE_DRAINING);
+    if (was_draining) {
+      write_queue_.Clear();
+      write_state_ = WRITE_STATE_IDLE;
+      return ERR_IO_PENDING;
+    }
     write_state_ = WRITE_STATE_DO_WRITE;
-    DoDrainSession(static_cast<Error>(result), "Write error");
+    const GracefulGoAwayHandling go_away_handling =
+        IsPeerDisconnectError(result) ? GracefulGoAwayHandling::kPreserve
+                                      : GracefulGoAwayHandling::kRevoke;
+    DoDrainSession(static_cast<Error>(result), "Write error",
+                   /*force_send_go_away=*/false, go_away_handling);
+    if (go_away_handling == GracefulGoAwayHandling::kPreserve) {
+      write_queue_.Clear();
+      write_state_ = WRITE_STATE_IDLE;
+      return ERR_IO_PENDING;
+    }
     return OK;
   }
 
@@ -2501,8 +2634,11 @@ void SpdySession::CheckPingStatus(base::TimeTicks last_check_time) {
   CHECK(!in_io_loop_);
   DCHECK(check_ping_status_pending_);
 
-  if (!ping_in_flight_) {
-    // A response has been received for the ping we had sent.
+  if (!ping_in_flight_ || availability_state_ == STATE_DRAINING ||
+      drain_session_pending_) {
+    // Either a response has been received for the ping we had sent, or the
+    // session is already draining (so the read loop has stopped and will never
+    // read a PING ACK).
     check_ping_status_pending_ = false;
     return;
   }
@@ -2642,11 +2778,12 @@ void SpdySession::DeleteStream(std::unique_ptr<SpdyStream> stream, int status) {
   stream->OnClose(status);
 
   if (active_streams_.empty() && created_streams_.empty() &&
-      !drain_session_pending_) {
-    // If the socket belongs to a socket pool, and there are no active streams,
-    // and the socket pool is stalled, then close the session to free up a
-    // socket slot.
-    if (stream_socket_handle_ && stream_socket_handle_->IsPoolStalled()) {
+      !drain_session_pending_ && availability_state_ != STATE_DRAINING) {
+    if (stream_socket_handle_ && stream_socket_handle_->IsPoolStalled() &&
+        !ShouldRetryPreStreamRequest()) {
+      // If the socket belongs to a socket pool, and there are no active
+      // streams, and the socket pool is stalled, then close the session to free
+      // up a socket slot.
       DoDrainSessionAsync(ERR_CONNECTION_CLOSED, "Closing idle connection.");
     } else {
       MaybeFinishGoingAway();
@@ -2705,8 +2842,12 @@ void SpdySession::DcheckDraining() const {
 
 void SpdySession::DoDrainSession(Error err,
                                  const std::string& description,
-                                 bool force_send_go_away) {
+                                 bool force_send_go_away,
+                                 GracefulGoAwayHandling go_away_handling) {
   drain_session_pending_ = false;
+  if (go_away_handling == GracefulGoAwayHandling::kRevoke) {
+    received_graceful_goaway_ = false;
+  }
   if (availability_state_ == STATE_DRAINING) {
     return;
   }
@@ -2756,7 +2897,7 @@ void SpdySession::DoDrainSession(Error err,
     // We ought to be going away already, as this is a graceful close.
     DcheckGoingAway();
   } else {
-    StartGoingAway(0, err);
+    StartGoingAwayInternal(0, err);
   }
   DcheckDraining();
   MaybePostWriteLoop();
@@ -2764,7 +2905,11 @@ void SpdySession::DoDrainSession(Error err,
 
 void SpdySession::DoDrainSessionAsync(Error err,
                                       std::string description,
-                                      bool force_send_go_away) {
+                                      bool force_send_go_away,
+                                      GracefulGoAwayHandling go_away_handling) {
+  if (go_away_handling == GracefulGoAwayHandling::kRevoke) {
+    received_graceful_goaway_ = false;
+  }
   if (availability_state_ == STATE_DRAINING || drain_session_pending_) {
     return;
   }
@@ -2780,7 +2925,8 @@ void SpdySession::DoDrainSessionAsync(Error err,
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&SpdySession::DoDrainSession, weak_factory_.GetWeakPtr(),
-                     err, std::move(description), force_send_go_away));
+                     err, std::move(description), force_send_go_away,
+                     go_away_handling));
 }
 
 void SpdySession::LogAbandonedStream(SpdyStream* stream, Error status) {
@@ -2965,10 +3111,15 @@ void SpdySession::OnGoAway(spdy::SpdyStreamId last_accepted_stream_id,
   Error net_error;
   if (error_code == spdy::ERROR_CODE_HTTP_1_1_REQUIRED) {
     net_error = ERR_HTTP_1_1_REQUIRED;
+    received_graceful_goaway_ = false;
   } else if (error_code == spdy::ERROR_CODE_NO_ERROR) {
     net_error = ERR_HTTP2_SERVER_REFUSED_STREAM;
+    if (availability_state_ == STATE_AVAILABLE) {
+      received_graceful_goaway_ = true;
+    }
   } else {
     net_error = ERR_HTTP2_PROTOCOL_ERROR;
+    received_graceful_goaway_ = false;
   }
   MakeUnavailable(net_error);
 

@@ -6,12 +6,14 @@
 
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "base/command_line.h"
 #include "base/containers/lru_cache.h"
 #include "base/feature_list.h"
 #include "base/no_destructor.h"
 #include "base/not_fatal_until.h"
+#include "base/types/optional_util.h"
 #include "content/browser/devtools/network_service_devtools_observer.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
 #include "content/browser/renderer_host/navigation_request.h"
@@ -35,6 +37,7 @@
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/shared_dictionary_access_observer.mojom.h"
 #include "services/network/public/mojom/url_loader.mojom-shared.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 
@@ -135,6 +138,15 @@ network::mojom::URLLoaderFactoryParamsPtr CreateParams(
       process->GetBrowserContext(), origin, is_for_isolated_world,
       is_for_service_worker, params.get());
 
+  // PDF renderer processes must never perform Private State Token operations,
+  // regardless of how the factory was created (e.g., frames or workers).
+  if (process->IsPdf()) {
+    params->trust_token_issuance_policy =
+        network::mojom::TrustTokenOperationPolicyVerdict::kForbid;
+    params->trust_token_redemption_policy =
+        network::mojom::TrustTokenOperationPolicyVerdict::kForbid;
+  }
+
   if (is_for_isolated_world && !params->ignore_isolated_world_origin) {
     params->isolated_world_origin_lock = origin;
   }
@@ -192,10 +204,16 @@ URLLoaderFactoryParamsHelper::CreateForFrame(
     net::CookieSettingOverrides cookie_setting_overrides,
     const base::UnguessableToken& network_restrictions_id,
     bool renderer_accessible_http_cache_write_enabled,
-    std::string_view debug_tag) {
+    std::string_view debug_tag,
+    std::optional<blink::StorageKey> storage_key_override) {
   const bool has_effective_top_frame_for_storage_partitioning =
       GetContentClient()->browser()->GetEffectiveTopFrameForPartitioning(
           frame) != nullptr;
+  const blink::StorageKey storage_key =
+      storage_key_override.has_value()
+          ? *std::move(storage_key_override)
+          : frame->CalculateStorageKey(
+                frame_origin, base::OptionalToPtr(isolation_info.nonce()));
   return CreateParams(
       process,
       frame_origin,  // origin
@@ -210,7 +228,8 @@ URLLoaderFactoryParamsHelper::CreateForFrame(
           CookieAccessDetails::Source::kNonNavigation),
       frame->CreateTrustTokenAccessObserver(),
       frame->CreateSharedDictionaryAccessObserver(),
-      frame->CreateURLLoaderNetworkObserver(),
+      frame->GetStoragePartition()->CreateURLLoaderNetworkObserverForFrame(
+          frame->GetGlobalId(), storage_key),
       NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
       frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
       trust_token_redemption_policy, cookie_setting_overrides, debug_tag,
@@ -237,6 +256,8 @@ URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
   const bool has_effective_top_frame_for_storage_partitioning =
       GetContentClient()->browser()->GetEffectiveTopFrameForPartitioning(
           frame) != nullptr;
+  const blink::StorageKey storage_key = frame->CalculateStorageKey(
+      main_world_origin, base::OptionalToPtr(isolation_info.nonce()));
   return CreateParams(
       frame->GetProcess(),
       isolated_world_origin,  // origin
@@ -252,7 +273,8 @@ URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
           CookieAccessDetails::Source::kNonNavigation),
       frame->CreateTrustTokenAccessObserver(),
       frame->CreateSharedDictionaryAccessObserver(),
-      frame->CreateURLLoaderNetworkObserver(),
+      frame->GetStoragePartition()->CreateURLLoaderNetworkObserverForFrame(
+          frame->GetGlobalId(), storage_key),
       NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
       frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
       trust_token_redemption_policy, cookie_setting_overrides,
@@ -276,6 +298,11 @@ URLLoaderFactoryParamsHelper::CreateForPrefetch(
   // The factory client |is_trusted| to control the |network_isolation_key| in
   // each separate request (rather than forcing the client to use the key
   // specified in URLLoaderFactoryParams).
+  // Cross-origin restricted and recursive prefetches use a destination-origin
+  // `IsolationInfo` for HTTP cache partitioning, so they must not send or store
+  // partitioned cookies.
+  cookie_setting_overrides.Put(
+      net::CookieSettingOverride::kForceDisablePartitionedCookies);
   const url::Origin& frame_origin = frame->GetLastCommittedOrigin();
   return CreateParams(
       frame->GetProcess(),
@@ -385,6 +412,7 @@ URLLoaderFactoryParamsHelper::CreateForEarlyHintsPreload(
     mojo::PendingRemote<network::mojom::DeviceBoundSessionAccessObserver>
         device_bound_session_observer) {
   CHECK(navigation_request.GetURL().SchemeIsHTTPOrHTTPS());
+  CHECK(navigation_request.IsInMainFrame());
 
   // TODO(crbug.com/40188470): Consider not using the speculative
   // RenderFrameHostImpl to create URLLoaderNetworkServiceObserver.
@@ -393,10 +421,14 @@ URLLoaderFactoryParamsHelper::CreateForEarlyHintsPreload(
   // only after the RenderFrameHostImpl is committed.
   // See also the design doc linked from the bug entry. It describes options
   // to create the observer without RenderFrameHostImpl.
+  RenderFrameHostImpl* current_frame_host =
+      navigation_request.frame_tree_node()->current_frame_host();
   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-      url_loader_network_observer = navigation_request.frame_tree_node()
-                                        ->current_frame_host()
-                                        ->CreateURLLoaderNetworkObserver();
+      url_loader_network_observer =
+          current_frame_host->GetStoragePartition()
+              ->CreateURLLoaderNetworkObserverForFrame(
+                  current_frame_host->GetGlobalId(),
+                  blink::StorageKey::CreateFirstParty(tentative_origin));
 
   auto isolation_info = net::IsolationInfo::Create(
       net::IsolationInfo::RequestType::kOther,

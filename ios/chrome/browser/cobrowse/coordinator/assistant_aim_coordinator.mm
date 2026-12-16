@@ -7,7 +7,6 @@
 #import <memory>
 #import <vector>
 
-#import "base/apple/foundation_util.h"
 #import "base/ios/block_types.h"
 #import "components/contextual_search/contextual_search_session_handle.h"
 #import "components/prefs/pref_service.h"
@@ -45,7 +44,6 @@
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
-#import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
@@ -181,8 +179,6 @@ class AssistantAIMUIStateProvider
 
   _mediator.delegate = self;
   _mediator.metricsRecorder = _metricsRecorder;
-  _mediator.sceneHandler =
-      HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
   _mediator.consumer = _viewController;
   _viewController.mutator = _mediator;
 
@@ -256,16 +252,23 @@ class AssistantAIMUIStateProvider
 }
 
 - (void)stop {
+  [self stopWithDismissalReason:AssistantAimDismissalReason::kUnknown];
+}
+
+- (void)stopWithDismissalReason:(AssistantAimDismissalReason)reason {
   if (_isStopping) {
     return;
   }
   _isStopping = YES;
-  [_metricsRecorder recordSessionEnded];
+  [_metricsRecorder recordSessionEndedWithDismissalReason:reason
+                                                   detent:_currentDetent];
   _metricsRecorder = nil;
 
   [self stopTabSharingConsentAlert];
 
-  CobrowseBrowserAgent* agent = CobrowseBrowserAgent::FromBrowser(self.browser);
+  Browser* browser = self.browser;
+  CobrowseBrowserAgent* agent =
+      browser ? CobrowseBrowserAgent::FromBrowser(browser) : nullptr;
   if (agent) {
     agent->SetUIStateProvider(nullptr);
     if (!agent->IsSessionActive()) {
@@ -317,7 +320,11 @@ class AssistantAIMUIStateProvider
                              kAssistantAIMMediumDetentPercentage];
       [_containerHandler showAssistantContainerWithContent:_viewController
                                                   delegate:self];
-      if (targetDetent == AssistantContainerDetent::kMedium) {
+      // `kMedium` is not available in iPhone landscape, so fall back to the
+      // default expanded detent to avoid `animateAssistantContainerToDetent:`
+      // no-oping on an invalid detent.
+      if (targetDetent == AssistantContainerDetent::kMedium &&
+          IsIPhoneLandscapeLayout(_viewController.traitCollection)) {
         targetDetent = [self defaultExpandedDetent];
       }
       // Restore `_currentDetent` in case `showAssistantContainerWithContent:`
@@ -372,7 +379,7 @@ class AssistantAIMUIStateProvider
                              curve:(UIViewAnimationCurve)curve {
   // Only expand the assistant sheet if the focused field (main responder) is
   // inside the main view.
-  UIView* responder = base::apple::ObjCCast<UIView>(GetFirstResponder());
+  UIView* responder = GetFirstResponderView();
   if (!responder.window) {
     return;
   }
@@ -450,9 +457,13 @@ class AssistantAIMUIStateProvider
 // collection. `AssistantContainerDetent::kMedium` is not available in iPhone
 // landscape.
 - (AssistantContainerDetent)defaultExpandedDetent {
-  return IsIPhoneLandscapeLayout(_viewController.traitCollection)
-             ? AssistantContainerDetent::kLarge
-             : AssistantContainerDetent::kMedium;
+  if (IsAssistantAimLargeStateEnabled()) {
+    return AssistantContainerDetent::kLarge;
+  }
+  if (IsIPhoneLandscapeLayout(_viewController.traitCollection)) {
+    return AssistantContainerDetent::kLarge;
+  }
+  return AssistantContainerDetent::kMedium;
 }
 
 // Returns whether the tab sharing consent alert should be presented.
@@ -520,21 +531,16 @@ class AssistantAIMUIStateProvider
 }
 
 // Handles the "Learn more" action from the tab sharing consent alert by
-// collapsing the container and opening the help page in a new tab.
+// opening the help page in a new tab and collapsing (or closing in ephemeral
+// mode) the container.
 - (void)didTapTabSharingConsentLearnMore {
   [_metricsRecorder
       recordFRENoticeAction:AssistantAimFRENoticeAction::kLearnMoreTapped];
   [self stopTabSharingConsentAlert];
-  if (!self.browser) {
-    return;
-  }
-  [_containerHandler
-      animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
-                               duration:kSheetDetentAnimationDuration
-                                  curve:UIViewAnimationCurveEaseInOut];
-  UrlLoadParams params =
-      UrlLoadParams::InNewTab(GURL(kAssistantAIMHelpCenterURL));
-  UrlLoadingBrowserAgent::FromBrowser(self.browser)->Load(params);
+  [self minimizeOrCloseAndOpenURL:GURL(kAssistantAIMHelpCenterURL)
+                         inNewTab:YES
+                  dismissalReason:AssistantAimDismissalReason::
+                                      kSheetMenuLinkClick];
 }
 
 // Creates the WebState displayed in the sheet, with its tab helpers attached.
@@ -552,14 +558,38 @@ class AssistantAIMUIStateProvider
   return webState;
 }
 
-// Minimizes the cobrowse container and opens the specified URL.
-- (void)minimizeAndOpenURL:(const GURL&)URL {
-  [_containerHandler
-      animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
-                               duration:kSheetDetentAnimationDuration
-                                  curve:UIViewAnimationCurveEaseInOut];
-  UrlLoadParams params = UrlLoadParams::InCurrentTab(URL);
-  UrlLoadingBrowserAgent::FromBrowser(self.browser)->Load(params);
+// Opens `URL` (in a new tab when `inNewTab` is YES, or in the current tab
+// otherwise) and minimizes the cobrowse container (or closes it with `reason`
+// in ephemeral mode).
+- (void)minimizeOrCloseAndOpenURL:(const GURL&)URL
+                         inNewTab:(BOOL)inNewTab
+                  dismissalReason:(AssistantAimDismissalReason)reason {
+  Browser* browser = self.browser;
+  if (!browser) {
+    return;
+  }
+  // Capture `URLLoader` and build `params` locally before terminating or
+  // minimizing so ephemeral dismissal is attributed to `reason` rather than a
+  // tab change or webpage navigation, without reading `URL` or `self` after
+  // synchronous coordinator teardown.
+  UrlLoadingBrowserAgent* URLLoader =
+      UrlLoadingBrowserAgent::FromBrowser(browser);
+  UrlLoadParams params = inNewTab ? UrlLoadParams::InNewTab(URL)
+                                  : UrlLoadParams::InCurrentTab(URL);
+  if (IsEphemeralBottomSheetEnabled()) {
+    if (CobrowseBrowserAgent* agent =
+            CobrowseBrowserAgent::FromBrowser(browser)) {
+      agent->TerminateSession(reason);
+    }
+  } else {
+    [_containerHandler
+        animateAssistantContainerToDetent:AssistantContainerDetent::kMinimized
+                                 duration:kSheetDetentAnimationDuration
+                                    curve:UIViewAnimationCurveEaseInOut];
+  }
+  if (URLLoader) {
+    URLLoader->Load(params);
+  }
 }
 
 // Returns whether dark mode is currently active.
@@ -596,14 +626,15 @@ class AssistantAIMUIStateProvider
   }
 }
 
-// Closes the assistant.
-- (void)closeAssistant {
-  if (!self.browser || _isStopping) {
+// Closes the assistant with `reason`.
+- (void)closeAssistantWithReason:(AssistantAimDismissalReason)reason {
+  Browser* browser = self.browser;
+  if (!browser || _isStopping) {
     return;
   }
   id<SceneCommands> sceneHandler =
-      HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
-  [sceneHandler closeAssistant];
+      HandlerForProtocol(browser->GetCommandDispatcher(), SceneCommands);
+  [sceneHandler closeAssistantWithReason:reason];
 }
 
 // Reveals the assistant.
@@ -629,8 +660,7 @@ class AssistantAIMUIStateProvider
 // Handles the close snackbar dismissing without an Undo action.
 - (void)didConfirmCloseAssistant {
   [_metricsRecorder recordClosedSnackbarResolvedWithUndo:NO];
-  [_metricsRecorder recordSessionEnded];
-  [self closeAssistant];
+  [self closeAssistantWithReason:AssistantAimDismissalReason::kCloseButton];
 }
 
 // Shows the undo snackbar with a confirmation message.
@@ -695,9 +725,8 @@ class AssistantAIMUIStateProvider
     return;
   }
   [_mediator endSession];
-  id<SceneCommands> sceneCommands =
-      HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
-  [sceneCommands closeAssistant];
+  [self closeAssistantWithReason:AssistantAimDismissalReason::
+                                     kContainerDismissalRequest];
 }
 
 - (void)assistantContainer:(AssistantContainerViewController*)container
@@ -793,12 +822,18 @@ class AssistantAIMUIStateProvider
 
 - (void)assistantAIMViewControllerDidTapMyActivity:
     (AssistantAIMViewController*)viewController {
-  [self minimizeAndOpenURL:GURL(kMyActivityURL)];
+  [self minimizeOrCloseAndOpenURL:GURL(kMyActivityURL)
+                         inNewTab:NO
+                  dismissalReason:AssistantAimDismissalReason::
+                                      kSheetMenuLinkClick];
 }
 
 - (void)assistantAIMViewControllerDidTapHelp:
     (AssistantAIMViewController*)viewController {
-  [self minimizeAndOpenURL:GURL(kAssistantAIMHelpCenterURL)];
+  [self minimizeOrCloseAndOpenURL:GURL(kAssistantAIMHelpCenterURL)
+                         inNewTab:NO
+                  dismissalReason:AssistantAimDismissalReason::
+                                      kSheetMenuLinkClick];
 }
 
 #pragma mark - AIMSRPDebuggerURLViewControllerDelegate

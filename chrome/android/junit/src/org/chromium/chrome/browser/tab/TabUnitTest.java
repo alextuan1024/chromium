@@ -103,11 +103,11 @@ import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridgeJni;
 import org.chromium.components.external_intents.RedirectHandler;
 import org.chromium.components.prefs.PrefChangeRegistrar;
-import org.chromium.components.prefs.PrefChangeRegistrarJni;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.security_state.ConnectionSecurityLevel;
 import org.chromium.components.security_state.SecurityStateModel;
 import org.chromium.components.security_state.SecurityStateModelJni;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.components.tabs.DetachReason;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.components.user_prefs.UserPrefsJni;
@@ -155,7 +155,7 @@ public class TabUnitTest {
     @Mock private SecurityStateModel.Natives mSecurityStateModelNatives;
     @Mock private SelectionPopupControllerImpl mSelectionPopupController;
     @Mock private WebsitePreferenceBridge.Natives mWebsitePreferenceBridgeJniMock;
-    @Mock private PrefChangeRegistrar.Natives mPrefChangeRegistrarJniMock;
+    @Mock private PrefChangeRegistrar mPrefChangeRegistrar;
     @Mock private BeforeUnloadCallback mBeforeUnloadCallback;
 
     private final SettableLookAheadObservableSupplier<Tab> mTabSupplier =
@@ -177,9 +177,9 @@ public class TabUnitTest {
         SecurityStateModelJni.setInstanceForTesting(mSecurityStateModelNatives);
         AutofillProviderJni.setInstanceForTesting(mAutofillProviderNatives);
         WebsitePreferenceBridgeJni.setInstanceForTesting(mWebsitePreferenceBridgeJniMock);
-        PrefChangeRegistrarJni.setInstanceForTesting(mPrefChangeRegistrarJniMock);
         TabImplJni.setInstanceForTesting(mNativeMock);
         when(mUserPrefsNatives.get(mProfile)).thenReturn(mPrefs);
+        when(mPrefs.createPrefChangeRegistrar()).thenReturn(mPrefChangeRegistrar);
         when(mWebContents.getOrSetUserData(eq(SelectionPopupControllerImpl.class), any()))
                 .thenReturn(mSelectionPopupController);
         when(mNavigationController.loadUrl(any())).thenReturn(NavigationResult.createSuccess(null));
@@ -283,25 +283,25 @@ public class TabUnitTest {
 
         long tokenHigh = 0x1234567890L;
         long tokenLow = 0xABCDEF;
-        Token token = new Token(tokenHigh, tokenLow);
-        checkTabGroupIdChange(token);
+        TabGroupId tabGroupId = TabGroupId.fromRawToken(new Token(tokenHigh, tokenLow));
+        checkTabGroupIdChange(tabGroupId);
 
         // Reverse field order so the token is unequal.
-        token = new Token(tokenLow, tokenHigh);
-        checkTabGroupIdChange(token);
+        tabGroupId = TabGroupId.fromRawToken(new Token(tokenLow, tokenHigh));
+        checkTabGroupIdChange(tabGroupId);
 
         checkTabGroupIdChange(null);
     }
 
-    private void checkTabGroupIdChange(@Nullable Token token) {
-        mTab.setTabGroupId(token);
+    private void checkTabGroupIdChange(@Nullable TabGroupId tabGroupId) {
+        mTab.setTabGroupId(tabGroupId);
 
-        verify(mObserver).onTabGroupIdChanged(mTab, token);
+        verify(mObserver).onTabGroupIdChanged(mTab, tabGroupId);
 
         TabStateAttributes attributes =
                 TabStateAttributesRegistry.getAttributesFor(
                         mTab, TabStateAttributes.StoreKey.class);
-        assertThat(mTab.getTabGroupId(), equalTo(token));
+        assertThat(mTab.getTabGroupId(), equalTo(tabGroupId));
         assertThat(
                 attributes.getDirtinessState(), equalTo(TabStateAttributes.DirtinessState.DIRTY));
 
@@ -1178,15 +1178,14 @@ public class TabUnitTest {
 
         tab.updateWindowAndroid(mWindowAndroid);
         assertNull(tab.getPrefChangeRegistrarForTesting());
-        verify(mPrefChangeRegistrarJniMock, never()).init(any(), any());
-        verify(mPrefChangeRegistrarJniMock, never()).add(anyLong(), any());
+        verify(mPrefs, never()).createPrefChangeRegistrar();
 
         tab.setWebContentsForTesting(mWebContents);
         tab.initAutofillPrefObserver();
         assertNotNull(tab.getPrefChangeRegistrarForTesting());
-        verify(mPrefChangeRegistrarJniMock).init(any(), eq(mPrefs));
-        verify(mPrefChangeRegistrarJniMock)
-                .add(anyLong(), eq(TabImpl.AUTOFILL_PREF_USES_VIRTUAL_STRUCTURE));
+        verify(mPrefs).createPrefChangeRegistrar();
+        verify(mPrefChangeRegistrar)
+                .addObserver(eq(TabImpl.AUTOFILL_PREF_USES_VIRTUAL_STRUCTURE), any());
     }
 
     private AutofillManager setUpAutofillManagerMock(boolean isSupported) {
@@ -1370,6 +1369,38 @@ public class TabUnitTest {
     }
 
     @Test
+    public void testDidFirstVisuallyNonEmptyPaint_resyncsThemeColor() {
+        when(mSecurityStateModelNatives.getSecurityLevelForWebContents(mWebContents))
+                .thenReturn(ConnectionSecurityLevel.NONE);
+        when(mWebContents.getThemeColor()).thenReturn(Color.RED);
+        TabImpl tab = createThemeColorTestTab(/* isNativePage= */ false);
+        TabWebContentsObserver tabWebContentsObserver = TabWebContentsObserver.from(tab);
+        tabWebContentsObserver.initWebContents(mWebContents);
+
+        // Simulate a native page clearing the tab's theme color while WebContents still holds RED.
+        tab.updateThemeColor(Color.RED);
+        tab.updateThemeColor(TabState.UNSPECIFIED_THEME_COLOR);
+        clearInvocations(mObserver);
+
+        tabWebContentsObserver.getWebContentsObserverForTesting().didFirstVisuallyNonEmptyPaint();
+        verify(mObserver).onDidChangeThemeColor(tab, Color.RED);
+    }
+
+    @Test
+    public void testDidFirstVisuallyNonEmptyPaint_skipsThemeColorOnNativePage() {
+        when(mSecurityStateModelNatives.getSecurityLevelForWebContents(mWebContents))
+                .thenReturn(ConnectionSecurityLevel.NONE);
+        when(mWebContents.getThemeColor()).thenReturn(Color.RED);
+        TabImpl tab = createThemeColorTestTab(/* isNativePage= */ true);
+        TabWebContentsObserver tabWebContentsObserver = TabWebContentsObserver.from(tab);
+        tabWebContentsObserver.initWebContents(mWebContents);
+
+        tabWebContentsObserver.getWebContentsObserverForTesting().didFirstVisuallyNonEmptyPaint();
+        verify(mWebContents, never()).getThemeColor();
+        verify(mObserver, never()).onDidChangeThemeColor(any(), anyInt());
+    }
+
+    @Test
     public void testDestroy_SendsWillDetachUpdate() {
         TabImplJni.setInstanceForTesting(mNativeMock);
         mTab.setNativePtrForTesting(1);
@@ -1408,10 +1439,11 @@ public class TabUnitTest {
 
         when(mWindowAndroid.isDestroyed()).thenReturn(true);
 
-        clearInvocations(mWebContents);
+        clearInvocations(mWebContents, mNativeMock);
         tab.stopOffscreenRendering();
         assertFalse(tab.isOffscreenRendering());
         verify(mWebContents).setTopLevelNativeWindow(null);
+        verify(mNativeMock).updateColorProviderSource(1);
     }
 
     @Test
@@ -1434,10 +1466,11 @@ public class TabUnitTest {
 
         when(mWindowAndroid.isDestroyed()).thenReturn(false);
 
-        clearInvocations(mWebContents);
+        clearInvocations(mWebContents, mNativeMock);
         tab.stopOffscreenRendering();
         assertFalse(tab.isOffscreenRendering());
         verify(mWebContents).setTopLevelNativeWindow(mWindowAndroid);
+        verify(mNativeMock).updateColorProviderSource(1);
     }
 
     @Test
@@ -1729,6 +1762,69 @@ public class TabUnitTest {
         verify(mObserver).onUrlUpdated(mTab);
     }
 
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_SETTINGS_URL)
+    public void testDidFinishNavigationInPrimaryMainFrame_NotifiesSSLStateWhenThemingChanges() {
+        mTab.setNativePtrForTesting(1);
+        mTab.updateAttachment(mWindowAndroid, mDelegateFactory);
+        when(mWebContents.getNavigationController()).thenReturn(mNavigationController);
+        mTab.setWebContentsForTesting(mWebContents);
+        TabWebContentsObserver tabWebContentsObserver = TabWebContentsObserver.from(mTab);
+        tabWebContentsObserver.initWebContents(mWebContents);
+
+        // No notification when leaving an error page does not change isThemingAllowed().
+        mTab.setIsShowingErrorPage(true);
+        when(mSecurityStateModelNatives.getSecurityLevelForWebContents(mWebContents))
+                .thenReturn(ConnectionSecurityLevel.NONE);
+        NavigationHandle normalNavigation = mock(NavigationHandle.class);
+        when(normalNavigation.hasCommitted()).thenReturn(true);
+        when(normalNavigation.getUrl()).thenReturn(new GURL("https://example.com"));
+        when(normalNavigation.isErrorPage()).thenReturn(false);
+
+        tabWebContentsObserver
+                .getWebContentsObserverForTesting()
+                .didFinishNavigationInPrimaryMainFrame(normalNavigation);
+        verify(mObserver, never()).onSSLStateUpdated(mTab);
+
+        // Leaving an error page notifies observers after updating the flag when theming changes.
+        mTab.setIsShowingErrorPage(true);
+        when(mSecurityStateModelNatives.getSecurityLevelForWebContents(mWebContents))
+                .thenReturn(ConnectionSecurityLevel.DANGEROUS);
+        doAnswer(
+                        invocation -> {
+                            assertFalse(mTab.isShowingErrorPage());
+                            assertFalse(mTab.isThemingAllowed());
+                            return null;
+                        })
+                .when(mObserver)
+                .onSSLStateUpdated(mTab);
+
+        tabWebContentsObserver
+                .getWebContentsObserverForTesting()
+                .didFinishNavigationInPrimaryMainFrame(normalNavigation);
+        verify(mObserver, times(1)).onSSLStateUpdated(mTab);
+
+        // Entering an error page notifies observers once theming becomes allowed again.
+        clearInvocations(mObserver);
+        doAnswer(
+                        invocation -> {
+                            assertTrue(mTab.isShowingErrorPage());
+                            assertTrue(mTab.isThemingAllowed());
+                            return null;
+                        })
+                .when(mObserver)
+                .onSSLStateUpdated(mTab);
+        NavigationHandle errorNavigation = mock(NavigationHandle.class);
+        when(errorNavigation.hasCommitted()).thenReturn(true);
+        when(errorNavigation.getUrl()).thenReturn(new GURL("https://example.com"));
+        when(errorNavigation.isErrorPage()).thenReturn(true);
+
+        tabWebContentsObserver
+                .getWebContentsObserverForTesting()
+                .didFinishNavigationInPrimaryMainFrame(errorNavigation);
+        verify(mObserver, times(1)).onSSLStateUpdated(mTab);
+    }
+
     private void handleDidFinishNavigation(TabImpl tab, GURL url) {
         handleDidFinishNavigation(
                 tab, url, /* isRendererInitiated= */ false, /* initiatorOrigin= */ null);
@@ -1835,7 +1931,7 @@ public class TabUnitTest {
     public void testLoadUrl_MaybeInterceptLoadUrl_BlocksBeforeBeforeUnloadAndNavigation() {
         mTab.setNativePtrForTesting(1);
         DeviceInfo.setIsDesktopForTesting(true);
-        when(mProfile.isIncognitoBranded()).thenReturn(true);
+        when(mProfile.isOffTheRecord()).thenReturn(true);
         when(mWindowAndroid.getUnownedUserDataHost()).thenReturn(new UnownedUserDataHost());
         when(mDelegateFactory.isTabInBrowser()).thenReturn(true);
         when(mWebContents.getNavigationController()).thenReturn(mNavigationController);
@@ -2064,6 +2160,86 @@ public class TabUnitTest {
                                                 && params.getInitiatorOrigin() == null));
     }
 
+    private void showMockNativePage(String url, String title, boolean isPdf, boolean isFrozen) {
+        doReturn(isPdf).when(mNativePage).isPdf();
+        doReturn(isFrozen).when(mNativePage).isFrozen();
+        doReturn(url).when(mNativePage).getUrl();
+        doReturn(title).when(mNativePage).getTitle();
+        if (!isFrozen) {
+            doReturn(new View(mActivity)).when(mNativePage).getView();
+        }
+        mTab.getNativePageControllerForTesting().showNativePage(mNativePage);
+    }
+
+    @Test
+    public void testHandleDidFinishNavigation_PdfRedownload_DismissesMismatchedPdfNativePage() {
+        setUpTabWithWebContents();
+
+        String previousPdfUrl = "https://other.example/first.pdf";
+        String previousEncodedUrl = PdfUtils.encodePdfPageUrl(previousPdfUrl);
+        showMockNativePage(
+                previousEncodedUrl, "first.pdf", /* isPdf= */ true, /* isFrozen= */ false);
+        clearInvocations(mObserver);
+
+        String targetPdfUrl = "https://target.example/second.pdf";
+        String targetEncodedUrl = PdfUtils.encodePdfPageUrl(targetPdfUrl);
+        handleDidFinishNavigation(mTab, new GURL(targetEncodedUrl));
+
+        assertNull(mTab.getNativePage());
+        InOrder inOrder = inOrder(mObserver, mNativePage, mNavigationController);
+        inOrder.verify(mObserver).onContentChanged(mTab);
+        inOrder.verify(mNativePage).destroy();
+        inOrder.verify(mNavigationController)
+                .loadUrl(argThat(params -> targetPdfUrl.equals(params.getUrl())));
+    }
+
+    @Test
+    public void testHandleDidFinishNavigation_PdfRedownload_DismissesNonPdfNativePage() {
+        setUpTabWithWebContents();
+
+        showMockNativePage(
+                "chrome-native://newtab/", "New tab", /* isPdf= */ false, /* isFrozen= */ false);
+
+        String targetPdfUrl = "https://target.example/second.pdf";
+        String targetEncodedUrl = PdfUtils.encodePdfPageUrl(targetPdfUrl);
+        handleDidFinishNavigation(mTab, new GURL(targetEncodedUrl));
+
+        assertNull(mTab.getNativePage());
+        verify(mNativePage).destroy();
+        verify(mNavigationController)
+                .loadUrl(argThat(params -> targetPdfUrl.equals(params.getUrl())));
+    }
+
+    @Test
+    public void testHandleDidFinishNavigation_PdfRedownload_DismissesMatchingLivePdfNativePage() {
+        setUpTabWithWebContents();
+
+        String pdfUrl = "https://example.com/test.pdf";
+        String encodedUrl = PdfUtils.encodePdfPageUrl(pdfUrl);
+        showMockNativePage(encodedUrl, "test.pdf", /* isPdf= */ true, /* isFrozen= */ false);
+
+        handleDidFinishNavigation(mTab, new GURL(encodedUrl));
+
+        assertNull(mTab.getNativePage());
+        verify(mNativePage).destroy();
+        verify(mNavigationController).loadUrl(argThat(params -> pdfUrl.equals(params.getUrl())));
+    }
+
+    @Test
+    public void testHandleDidFinishNavigation_PdfRedownload_DismissesFrozenMatchingPdfNativePage() {
+        setUpTabWithWebContents();
+
+        String pdfUrl = "https://example.com/test.pdf";
+        String encodedUrl = PdfUtils.encodePdfPageUrl(pdfUrl);
+        showMockNativePage(encodedUrl, "test.pdf", /* isPdf= */ true, /* isFrozen= */ true);
+
+        handleDidFinishNavigation(mTab, new GURL(encodedUrl));
+
+        assertNull(mTab.getNativePage());
+        verify(mNativePage).destroy();
+        verify(mNavigationController).loadUrl(argThat(params -> pdfUrl.equals(params.getUrl())));
+    }
+
     @Test
     @Config(sdk = Build.VERSION_CODES.VANILLA_ICE_CREAM)
     public void testLoadUrl_SetsIsPdfWhenNativePageCommitPending() {
@@ -2164,6 +2340,19 @@ public class TabUnitTest {
         assertTrue(params.getIsRendererInitiated());
         assertNotNull(params.getInitiatorOrigin());
         assertTrue(params.getInitiatorOrigin().isOpaque());
+    }
+
+    @Test
+    public void testRestoreFieldsFromState_NullDisplayTitleDefaultsToEmpty() {
+        WebContentsState mockState = mock(WebContentsState.class);
+        when(mockState.getDisplayTitleFromState()).thenReturn(null);
+        TabState tabState = new TabState();
+        tabState.contentsState = mockState;
+
+        mTab.restoreFieldsFromState(tabState);
+
+        assertTrue(mTab.isFrozen());
+        assertEquals("", mTab.getTitle());
     }
 
     @Test
@@ -2346,17 +2535,21 @@ public class TabUnitTest {
         clearInvocations(mObserver);
 
         // Detach (as ReparentingTask#detach() does).
+        clearInvocations(mNativeMock);
         when(mWebContents.getTopLevelNativeWindow()).thenReturn(null);
         mTab.updateAttachment(/* window= */ null, /* tabDelegateFactory= */ null);
         assertTrue(mTab.isDetachedFromActivity());
         verify(mObserver).onActivityAttachmentChanged(mTab, /* window= */ null);
+        verify(mNativeMock).updateColorProviderSource(1);
 
         // Re-attach to the same window with a null TabDelegateFactory (as
         // ReparentingTask#finishAsNoOp() does when starting the new activity fails).
+        clearInvocations(mNativeMock);
         when(mWebContents.getTopLevelNativeWindow()).thenReturn(mWindowAndroid);
         mTab.updateAttachment(mWindowAndroid, /* tabDelegateFactory= */ null);
         assertFalse(mTab.isDetachedFromActivity());
         verify(mObserver).onActivityAttachmentChanged(mTab, mWindowAndroid);
+        verify(mNativeMock).updateColorProviderSource(1);
     }
 
     @Test
@@ -2381,5 +2574,54 @@ public class TabUnitTest {
         assertTrue(mTab.isDetachedFromActivity());
 
         verify(mObserver, never()).onActivityAttachmentChanged(eq(mTab), notNull());
+    }
+
+    @Test
+    public void testGetContextFallbackWhenWindowDestroyedOrContextCleared() {
+        Context themedAppContext = TabImpl.getThemedApplicationContext();
+        assertEquals(themedAppContext, mTab.getContext());
+
+        doReturn(new WeakReference<>(mActivity)).when(mWindowAndroid).getContext();
+        setUpTabWithWebContents();
+        assertFalse(mTab.isDetachedFromActivity());
+        assertEquals(mActivity, mTab.getContext());
+
+        // Simulate the Activity WeakReference being cleared while attached.
+        doReturn(new WeakReference<>(null)).when(mWindowAndroid).getContext();
+        assertEquals(themedAppContext, mTab.getContext());
+
+        // Detached tabs retain their WindowAndroid and live Activity context (e.g. for popups).
+        doReturn(new WeakReference<>(mActivity)).when(mWindowAndroid).getContext();
+        when(mWebContents.getTopLevelNativeWindow()).thenReturn(null);
+        mTab.updateAttachment(/* window= */ null, /* tabDelegateFactory= */ null);
+        assertTrue(mTab.isDetachedFromActivity());
+        assertEquals(mActivity, mTab.getContext());
+
+        // Once the retained WindowAndroid is destroyed, fall back to the themed application
+        // context.
+        doReturn(true).when(mWindowAndroid).isDestroyed();
+        assertEquals(themedAppContext, mTab.getContext());
+    }
+
+    private TabImpl createThemeColorTestTab(boolean isNativePage) {
+        TabImpl tab =
+                new TabImpl(TAB1_ID, mProfile, TabLaunchType.FROM_CHROME_UI) {
+                    @Override
+                    public boolean isInitialized() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isNativePage() {
+                        return isNativePage;
+                    }
+
+                    @Override
+                    public WebContents getWebContents() {
+                        return mWebContents;
+                    }
+                };
+        tab.addObserver(mObserver);
+        return tab;
     }
 }

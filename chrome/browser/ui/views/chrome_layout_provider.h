@@ -204,9 +204,6 @@ enum ChromeDistanceMetric {
   DISTANCE_INFOBAR_BUTTON_HORIZONTAL_PADDING,
   // Size of vector icons in the Action App Menu.
   DISTANCE_ACTION_APP_MENU_DEFAULT_ICON_SIZE,
-  // Size of vector icons in notification items in the Action App
-  // Menu.
-  DISTANCE_ACTION_APP_MENU_NOTIFICATION_ICON_SIZE,
   // Full height of a Action App Menu item row.
   DISTANCE_ACTION_APP_MENU_FULL_ITEM_HEIGHT,
   // Height of a medium Action App Menu item row (e.g.
@@ -214,8 +211,9 @@ enum ChromeDistanceMetric {
   DISTANCE_ACTION_APP_MENU_MEDIUM_ITEM_HEIGHT,
   // Height of a large Action App Menu item row (e.g. App Info).
   DISTANCE_ACTION_APP_MENU_LARGE_ITEM_HEIGHT,
-  // Height of an expanded Action App Menu item row (e.g. Zoom,
-  // Profile).
+  // Height of an extra-large Action App Menu item row (e.g. Zoom).
+  DISTANCE_ACTION_APP_MENU_EXTRA_LARGE_ITEM_HEIGHT,
+  // Height of an expanded Action App Menu item row (e.g. Profile).
   DISTANCE_ACTION_APP_MENU_EXPANDED_ITEM_HEIGHT,
   // Width of a entry in the Action App Menu.
   DISTANCE_ACTION_APP_MENU_BLOCK_ENTRY_WIDTH,
@@ -244,6 +242,8 @@ enum ChromeDistanceMetric {
   DISTANCE_ACTION_APP_MENU_SEARCH_BLOCK_MARGIN,
   // Vertical margin for section headers in the Action App Menu.
   DISTANCE_ACTION_APP_MENU_HEADER_VERTICAL_MARGIN,
+  // Bottom margin for root card section headers in the Action App Menu.
+  DISTANCE_ACTION_APP_MENU_HEADER_BOTTOM_MARGIN,
   // Spacing between buttons in a block action row.
   DISTANCE_ACTION_APP_MENU_BLOCK_ROW_SPACING,
   // Vertical spacing between icon and label inside a block entry button.
@@ -285,8 +285,6 @@ enum ChromeShapeContextTokens : views::ShapeContextToken {
   kRecentActivityFaviconContainerRadius,
   // Corner radius for Action App Menu section container cards.
   kActionAppMenuContainerCornerRadius,
-  // Corner radius for a Action App Menu footer button.
-  kActionAppMenuFooterButtonCornerRadius,
   // Rounded corner radius for a block entry button.
   kActionAppMenuBlockEntryCornerRadius,
   // Corner radius for Action App Menu items adjacent to a divider.

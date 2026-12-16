@@ -15,6 +15,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time_override.h"
 #include "build/build_config.h"
@@ -104,6 +105,7 @@
 #include "ui/views/accessibility/atomic_view_ax_tree_manager.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/controls/textfield/textfield_test_api.h"
+#include "ui/views/test/views_test_utils.h"
 #include "ui/views/views_features.h"
 
 #if BUILDFLAG(IS_OZONE)
@@ -354,8 +356,13 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, DISABLED_SelectAllOnClick) {
   EXPECT_FALSE(omnibox_view->IsSelectAll());
 }
 
-// TODO(crbug.com/339098004): Flaky across multiple builders.
-IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, DISABLED_SelectionClipboard) {
+#if BUILDFLAG(IS_LINUX)
+IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, SelectionClipboard) {
+  // Middle-click paste follows the desktop setting (e.g. GNOME's
+  // gtk-enable-primary-paste, which defaults to false since GNOME 50).
+  if (!ui::Clipboard::IsMiddleClickPasteEnabled()) {
+    GTEST_SKIP() << "Middle-click paste is disabled by the desktop settings.";
+  }
   OmniboxView* omnibox_view = nullptr;
   ASSERT_NO_FATAL_FAILURE(GetOmniboxViewForBrowser(browser(), &omnibox_view));
   omnibox_view->SetUserText(u"http://www.google.com/");
@@ -369,6 +376,9 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, DISABLED_SelectionClipboard) {
       ui_test_utils::ClickOnView(browser(), VIEW_ID_TAB_CONTAINER));
   EXPECT_FALSE(ui_test_utils::IsViewFocused(browser(), VIEW_ID_OMNIBOX));
   EXPECT_FALSE(omnibox_view->IsSelectAll());
+  // Blurring the omnibox can change the location bar layout; let it settle
+  // before computing the click location.
+  views::test::RunScheduledLayout(omnibox_view_views);
 
   size_t cursor_position = 14;
   int cursor_x =
@@ -390,7 +400,9 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, DISABLED_SelectionClipboard) {
   EXPECT_EQ(u"http://www.goo123gle.com/", omnibox_view->GetText());
   EXPECT_EQ(17U, omnibox_view_views->GetCursorPosition());
 
-  // The omnibox can move when it gains focus, so refresh the click location.
+  // The omnibox can move when it gains focus, so let the layout settle and
+  // refresh the click location.
+  views::test::RunScheduledLayout(omnibox_view_views);
   click_location.set_x(omnibox_view_views->GetBoundsInScreen().origin().x() +
                        cursor_x + render_text->display_rect().x());
 
@@ -403,6 +415,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, DISABLED_SelectionClipboard) {
   EXPECT_EQ(u"http://www.goo4567123gle.com/", omnibox_view->GetText());
   EXPECT_EQ(18U, omnibox_view_views->GetCursorPosition());
 }
+#endif  // BUILDFLAG(IS_LINUX)
 
 // No touch on desktop Mac. Tracked in http://crbug.com/41150204.
 #if !BUILDFLAG(IS_MAC) || defined(USE_AURA)
@@ -960,6 +973,67 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest, AlwaysShowFullURLs) {
   EXPECT_EQ(url_text, u"http://" + omnibox_view_views->GetText());
 }
 
+// The Always Show Full URLs setting applies to every tab and window of the
+// profile, including incognito windows, whether they were open before it was
+// toggled or opened afterwards.
+IN_PROC_BROWSER_TEST_F(OmniboxViewViewsTest,
+                       AlwaysShowFullURLsAppliesToProfile) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  // Use the test server's IP address, which incognito windows don't upgrade
+  // to HTTPS.
+  const GURL url = embedded_test_server()->GetURL("/title1.html");
+  const std::u16string full_text = base::ASCIIToUTF16(url.spec());
+  constexpr std::u16string_view kScheme = u"http://";
+  ASSERT_TRUE(full_text.starts_with(kScheme));
+  const std::u16string elided_text = full_text.substr(kScheme.size());
+  auto omnibox_text = [](BrowserWindowInterface* window) {
+    OmniboxView* omnibox_view = nullptr;
+    GetOmniboxViewForBrowser(window, &omnibox_view);
+    return omnibox_view ? omnibox_view->GetText() : std::u16string();
+  };
+
+  // A background tab, another window and an incognito window show the page.
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+  ASSERT_TRUE(AddTabAtIndex(1, url, ui::PAGE_TRANSITION_TYPED));
+  BrowserWindowInterface* const other_window =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(other_window, url));
+  BrowserWindowInterface* const incognito_window =
+      CreateIncognitoBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(incognito_window, url));
+  EXPECT_EQ(elided_text, omnibox_text(browser()));
+  EXPECT_EQ(elided_text, omnibox_text(other_window));
+  EXPECT_EQ(elided_text, omnibox_text(incognito_window));
+
+  // Turning the setting on shows the full URL in all of them.
+  chrome::ToggleShowFullURLs(browser());
+  EXPECT_EQ(full_text, omnibox_text(browser()));
+  EXPECT_EQ(full_text, omnibox_text(other_window));
+  EXPECT_EQ(full_text, omnibox_text(incognito_window));
+  browser()->GetTabStripModel()->ActivateTabAt(0);
+  EXPECT_EQ(full_text, omnibox_text(browser()));
+
+  // And in a new tab, a new window and a new incognito window.
+  ASSERT_TRUE(AddTabAtIndex(2, url, ui::PAGE_TRANSITION_TYPED));
+  EXPECT_EQ(full_text, omnibox_text(browser()));
+  BrowserWindowInterface* const new_window =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(new_window, url));
+  EXPECT_EQ(full_text, omnibox_text(new_window));
+  BrowserWindowInterface* const new_incognito_window =
+      CreateIncognitoBrowser(browser()->GetProfile());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(new_incognito_window, url));
+  EXPECT_EQ(full_text, omnibox_text(new_incognito_window));
+
+  // Turning the setting off elides the URL again in all of them.
+  chrome::ToggleShowFullURLs(browser());
+  EXPECT_EQ(elided_text, omnibox_text(browser()));
+  EXPECT_EQ(elided_text, omnibox_text(other_window));
+  EXPECT_EQ(elided_text, omnibox_text(incognito_window));
+  EXPECT_EQ(elided_text, omnibox_text(new_window));
+  EXPECT_EQ(elided_text, omnibox_text(new_incognito_window));
+}
+
 // The following set of tests require UIA accessibility support, which only
 // exists on Windows.
 #if BUILDFLAG(IS_WIN)
@@ -1196,12 +1270,16 @@ class OmniboxViewViewsIMETest : public OmniboxViewViewsTest {
     InProcessBrowserTest::SetUp();
   }
 
+  void TearDownOnMainThread() override {
+    input_method_ = nullptr;
+    OmniboxViewViewsTest::TearDownOnMainThread();
+  }
+
  protected:
   OmniboxMockInputMethod* GetInputMethod() const { return input_method_; }
 
  private:
-  raw_ptr<OmniboxMockInputMethod, AcrossTasksDanglingUntriaged> input_method_ =
-      nullptr;
+  raw_ptr<OmniboxMockInputMethod> input_method_ = nullptr;
 };
 
 IN_PROC_BROWSER_TEST_F(OmniboxViewViewsIMETest, TextInputTypeChangedTest) {
@@ -1560,6 +1638,15 @@ class OmniboxViewViewsHintTextLimitingBrowserTest
     OmniboxViewViews* view = static_cast<OmniboxViewViews*>(omnibox());
     view->RequestFocus();
     ui_test_utils::WaitForViewFocus(browser(), VIEW_ID_OMNIBOX, true);
+    // Focusing the omnibox can open the popup, e.g. for the "+" button without
+    // suggestions. The placeholder text stays hidden until the popup state
+    // transition ends.
+    LocationBarView* location_bar =
+        BrowserView::GetBrowserViewForBrowser(browser())
+            ->toolbar()
+            ->location_bar_view();
+    ASSERT_TRUE(base::test::RunUntil(
+        [&] { return !location_bar->in_popup_state_transition(); }));
     gfx::Canvas canvas(gfx::Size(200, 200), 1.0f, true);
     view->OnPaint(&canvas);
   }

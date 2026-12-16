@@ -19,7 +19,6 @@
 #import "base/time/time.h"
 #import "base/values.h"
 #import "components/affiliations/core/browser/fake_affiliation_service.h"
-#import "components/autofill/core/browser/data_manager/autofill_ai/personal_context_entity_metadata_manager.h"
 #import "components/autofill/core/browser/foundations/autofill_manager_test_api.h"
 #import "components/autofill/core/browser/foundations/browser_autofill_manager.h"
 #import "components/autofill/core/browser/foundations/test_autofill_manager_waiter.h"
@@ -47,6 +46,7 @@
 #import "components/infobars/core/infobar_manager.h"
 #import "components/optimization_guide/proto/features/common_quality_data.pb.h"
 #import "components/personal_context/core/mock_personal_context_eligibility_service.h"
+#import "components/security_state/core/security_state.h"
 #import "components/signin/public/identity_manager/account_capabilities_test_mutator.h"
 #import "components/signin/public/identity_manager/identity_manager.h"
 #import "components/signin/public/identity_manager/identity_test_utils.h"
@@ -57,10 +57,7 @@
 #import "ios/chrome/browser/autofill/model/autofill_policy_service_factory.h"
 #import "ios/chrome/browser/infobars/model/infobar_manager_impl.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
-#import "ios/chrome/browser/intelligence/bwg/model/fake_gemini_service.h"
-#import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
-#import "ios/chrome/browser/intelligence/bwg/utils/gemini_prefs.h"
-#import "ios/chrome/browser/intelligence/features/features.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_control_state.h"
 #import "ios/chrome/browser/intelligence/proto_wrappers/page_context_extractor_java_script_feature.h"
 #import "ios/chrome/browser/personal_context/model/ios_personal_context_eligibility_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
@@ -84,6 +81,10 @@
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "ios/web/public/js_messaging/content_world.h"
 #import "ios/web/public/js_messaging/web_frames_manager.h"
+#import "ios/web/public/navigation/navigation_item.h"
+#import "ios/web/public/security/security_style.h"
+#import "ios/web/public/security/ssl_status.h"
+#import "ios/web/public/test/fakes/fake_navigation_manager.h"
 #import "ios/web/public/test/fakes/fake_web_frame.h"
 #import "ios/web/public/test/fakes/fake_web_frames_manager.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
@@ -120,7 +121,18 @@ class TestAutofillManager : public BrowserAutofillManager {
                                          base::Seconds(2));
   }
 
+  void OnFormsSeen(std::vector<FormData> updated_forms,
+                   std::vector<FormGlobalId> removed_form_ids,
+                   RendererEventPassKey pass_key) override {
+    ++forms_seen_count_;
+    BrowserAutofillManager::OnFormsSeen(std::move(updated_forms),
+                                        std::move(removed_form_ids), pass_key);
+  }
+
+  int forms_seen_count() const { return forms_seen_count_; }
+
  private:
+  int forms_seen_count_ = 0;
   TestAutofillManagerWaiter waiter_{*this, {AutofillManagerEvent::kFormsSeen}};
 };
 
@@ -144,16 +156,13 @@ class ChromeAutofillClientIOSTest : public PlatformTest {
         base::BindOnce(
             &std::make_unique<affiliations::FakeAffiliationService>));
     builder.AddTestingFactory(
-        GeminiServiceFactory::GetInstance(),
-        base::BindOnce(&std::make_unique<FakeGeminiService>));
-    builder.AddTestingFactory(
         IOSPersonalContextEligibilityServiceFactory::GetInstance(),
         base::BindOnce([](ProfileIOS&) {
           auto service = std::make_unique<
               testing::NiceMock<MockPersonalContextEligibilityService>>();
           ON_CALL(*service, GetEligibilityState())
-              .WillByDefault(
-                  testing::Return(PersonalContextEligibilityState::kEligible));
+              .WillByDefault(testing::Return(
+                  PersonalContextEligibilityState::kDisabledNotEligible));
           return service;
         }));
     profile_ = profile_manager_.AddProfileWithBuilder(std::move(builder));
@@ -646,28 +655,32 @@ TEST_F(ChromeAutofillClientIOSTest, IsTabInActorMode_ForceActorMode) {
   EXPECT_TRUE(client().IsTabInActorMode());
 }
 
-// Test that `IsTabInActorMode` gets the actuation state from `ActorTabHelper`.
+// Tests that `IsTabInActorMode` gets the control state from `ActorTabHelper`.
 TEST_F(ChromeAutofillClientIOSTest, IsTabInActorMode_ActorTabHelper) {
   ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state());
   ASSERT_TRUE(actor_tab_helper);
 
   EXPECT_FALSE(client().IsTabInActorMode());
 
-  actor_tab_helper->SetActuating(true);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
   EXPECT_TRUE(client().IsTabInActorMode());
 
-  actor_tab_helper->SetActuating(false);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kUserControlled);
+  EXPECT_TRUE(client().IsTabInActorMode());
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kInactive);
   EXPECT_FALSE(client().IsTabInActorMode());
 }
 
-// Test that `IsTabInActorMode` returns false when `ActorTabHelper` is not
+// Tests that `IsTabInActorMode` returns false when `ActorTabHelper` is not
 // attached.
 TEST_F(ChromeAutofillClientIOSTest, IsTabInActorMode_NoActorTabHelper) {
   web_state()->RemoveUserData(ActorTabHelper::UserDataKey());
   EXPECT_FALSE(client().IsTabInActorMode());
 }
 
-// Test that `OnActorTaskStateChange` reparses known forms when actuating.
+// Tests that `OnActorTaskStateChange` reparses known forms when entering actor
+// mode.
 TEST_F(ChromeAutofillClientIOSTest, OnActorTaskStateChange_ReparsesForms) {
   ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state());
   ASSERT_TRUE(actor_tab_helper);
@@ -675,20 +688,56 @@ TEST_F(ChromeAutofillClientIOSTest, OnActorTaskStateChange_ReparsesForms) {
   NSString* html = @"<form><input name='name'><input name='address'></form>";
   ASSERT_TRUE(LoadHtmlAndWaitForFormsSeen(html, 1));
 
-  actor_tab_helper->SetActuating(true);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
   ASSERT_TRUE(main_frame_manager()->waiter().Wait(1));
   EXPECT_TRUE(client().IsTabInActorMode());
 }
 
-// Test that `GetPersonalContextEntityMetadataManager` returns the manager for
-// the profile.
-TEST_F(ChromeAutofillClientIOSTest, GetPersonalContextEntityMetadataManager) {
-  base::test::ScopedFeatureList feature_list(
-      features::kAutofillAmbientAutofillSuppression);
-  PersonalContextEntityMetadataManager* manager =
-      client().GetPersonalContextEntityMetadataManager();
-  ASSERT_NE(manager, nullptr);
-  EXPECT_NE(manager->GetSyncControllerDelegate(), nullptr);
+// Tests that `OnActorTaskStateChange` reparses known forms when entering
+// `kUserControlled` from `kInactive`.
+TEST_F(ChromeAutofillClientIOSTest,
+       OnActorTaskStateChange_ReparsesFormsOnUserControlled) {
+  ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state());
+  ASSERT_TRUE(actor_tab_helper);
+
+  NSString* html = @"<form><input name='name'><input name='address'></form>";
+  ASSERT_TRUE(LoadHtmlAndWaitForFormsSeen(html, 1));
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kUserControlled);
+  ASSERT_TRUE(main_frame_manager()->waiter().Wait(1));
+  EXPECT_TRUE(client().IsTabInActorMode());
+}
+
+// Tests that `OnActorTaskStateChange` does not reparse forms within actor mode
+// or when exiting it, and reparses when re-entering.
+TEST_F(ChromeAutofillClientIOSTest,
+       OnActorTaskStateChange_DoesNotReparseWithinActorMode) {
+  ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state());
+  ASSERT_TRUE(actor_tab_helper);
+
+  NSString* html = @"<form><input name='name'><input name='address'></form>";
+  ASSERT_TRUE(LoadHtmlAndWaitForFormsSeen(html, 1));
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  ASSERT_TRUE(main_frame_manager()->waiter().Wait(1));
+  const int forms_seen_before = main_frame_manager()->forms_seen_count();
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kUserControlled);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kInactive);
+
+  // Flush the extraction pipeline with one sentinel scan; any scan triggered by
+  // the transitions above would increment `forms_seen_count()` beyond 1.
+  base::test::TestFuture<bool> sentinel_done;
+  main_frame_manager()->TriggerFormExtractionInAllFrames(
+      /*force=*/true, sentinel_done.GetCallback());
+  ASSERT_TRUE(sentinel_done.Wait());
+  ASSERT_TRUE(main_frame_manager()->waiter().Wait(1));
+  EXPECT_EQ(main_frame_manager()->forms_seen_count(), forms_seen_before + 1);
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  ASSERT_TRUE(main_frame_manager()->waiter().Wait(1));
+  EXPECT_EQ(main_frame_manager()->forms_seen_count(), forms_seen_before + 2);
 }
 
 // Test that suggestion updates are attributed to the form and field the popup
@@ -718,20 +767,6 @@ TEST_F(ChromeAutofillClientIOSTest, UpdateSuggestionsKeepsFormAndFieldId) {
   EXPECT_EQ(SuggestionType::kAddressEntry, suggestions[0].type);
   EXPECT_EQ(form_id, suggestions[0].metadata.form_id);
   EXPECT_EQ(field_id, suggestions[0].metadata.field_id);
-}
-
-// Test that `IsGlicEnabled` reflects Gemini eligibility for the profile.
-TEST_F(ChromeAutofillClientIOSTest, IsGlicEnabled) {
-  base::test::ScopedFeatureList feature_list(kPageActionMenu);
-  FakeGeminiService* fake_gemini_service = static_cast<FakeGeminiService*>(
-      GeminiServiceFactory::GetForProfile(profile()));
-  ASSERT_TRUE(fake_gemini_service);
-
-  fake_gemini_service->SetIsEligible(false);
-  EXPECT_FALSE(client().IsGlicEnabled());
-
-  fake_gemini_service->SetIsEligible(true);
-  EXPECT_TRUE(client().IsGlicEnabled());
 }
 
 // Tests that `GetAiPageContent` extracts page content in default mode when
@@ -963,19 +998,23 @@ TEST_F(ChromeAutofillClientIOSTest,
   EXPECT_OCMOCK_VERIFY(mock_form_input_accessory_handler);
 }
 
-// Test that `GetPersonalContextEligibilityState` requires Gemini consent.
-TEST_F(ChromeAutofillClientIOSTest,
-       GetPersonalContextEligibilityStateRequiresConsent) {
+// Test that `GetPersonalContextEligibilityState` delegates to
+// `PersonalContextEligibilityService`.
+TEST_F(ChromeAutofillClientIOSTest, GetPersonalContextEligibilityState) {
+  auto* mock_eligibility_service =
+      static_cast<MockPersonalContextEligibilityService*>(
+          IOSPersonalContextEligibilityServiceFactory::GetForProfile(
+              profile()));
+  ASSERT_TRUE(mock_eligibility_service);
+
   EXPECT_EQ(client().GetPersonalContextEligibilityState(),
             PersonalContextEligibilityState::kDisabledNotEligible);
 
-  gemini::UpdateUserConsentPrefs(true, profile()->GetPrefs());
+  ON_CALL(*mock_eligibility_service, GetEligibilityState())
+      .WillByDefault(
+          testing::Return(PersonalContextEligibilityState::kEligible));
   EXPECT_EQ(client().GetPersonalContextEligibilityState(),
             PersonalContextEligibilityState::kEligible);
-
-  gemini::UpdateUserConsentPrefs(false, profile()->GetPrefs());
-  EXPECT_EQ(client().GetPersonalContextEligibilityState(),
-            PersonalContextEligibilityState::kDisabledNotEligible);
 }
 
 // Tests that `ShowAutofillSuggestions`, `UpdateAutofillSuggestions`, and
@@ -1176,6 +1215,43 @@ TEST_F(ChromeAutofillClientIOSTest,
   client().HideSuggestions(SuggestionHidingReason::kUserAborted,
                            FillingProduct::kAddress);
   EXPECT_FALSE(client().suggestion_controller().is_showing());
+}
+
+// Tests that `GetSecurityLevelForUmaHistograms()` uses the committed item
+// rather than the visible item.
+TEST_F(ChromeAutofillClientIOSTest,
+       GetSecurityLevelForUmaHistogramsUsesCommittedItem) {
+  // Declared before `fake_web_state` so items outlive `FakeNavigationManager`.
+  auto http_item = web::NavigationItem::Create();
+  http_item->SetURL(GURL("http://example.test"));
+  http_item->GetSSL().security_style = web::SECURITY_STYLE_UNAUTHENTICATED;
+  auto blank_item = web::NavigationItem::Create();
+
+  web::FakeWebState fake_web_state;
+  fake_web_state.SetBrowserState(profile());
+  for (auto content_world : {web::ContentWorld::kIsolatedWorld,
+                             web::ContentWorld::kPageContentWorld}) {
+    fake_web_state.SetWebFramesManager(
+        content_world, std::make_unique<web::FakeWebFramesManager>());
+  }
+  auto navigation_manager = std::make_unique<web::FakeNavigationManager>();
+  web::FakeNavigationManager* navigation_manager_ptr = navigation_manager.get();
+  fake_web_state.SetNavigationManager(std::move(navigation_manager));
+  InfoBarManagerImpl::CreateForWebState(&fake_web_state);
+
+  WithFakedFromWebState<ChromeAutofillClientIOS> fake_client(
+      profile(), &fake_web_state,
+      InfoBarManagerImpl::FromWebState(&fake_web_state), /*bridge=*/nil);
+
+  navigation_manager_ptr->SetLastCommittedItem(http_item.get());
+  navigation_manager_ptr->SetVisibleItem(blank_item.get());
+  EXPECT_EQ(fake_client.GetSecurityLevelForUmaHistograms(),
+            security_state::WARNING);
+
+  navigation_manager_ptr->SetLastCommittedItem(blank_item.get());
+  navigation_manager_ptr->SetVisibleItem(http_item.get());
+  EXPECT_EQ(fake_client.GetSecurityLevelForUmaHistograms(),
+            security_state::NONE);
 }
 
 class ChromeAutofillClientIOSPrivatePassRecordTypeTest

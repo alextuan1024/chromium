@@ -428,14 +428,6 @@ public class ChildProcessConnection {
     }
 
     /**
-     * @return whether the connection to the child process is established and the connected process
-     *     is still alive.
-     */
-    public boolean isConnectedProcessAlive() {
-        return mService != null && mService.asBinder().pingBinder();
-    }
-
-    /**
      * @return the connection pid, or 0 if not yet connected
      */
     public int getPid() {
@@ -1072,6 +1064,15 @@ public class ChildProcessConnection {
     public @ChildBindingState int bindingStateCurrentOrWhenDied() {
         // This method can be called from a thread other than the launcher thread.
         return mConnectionController.getBindingStateCurrentOrWhenDied();
+    }
+
+    /**
+     * @return true if the service disconnected, i.e. the process crashed or was killed by the OS,
+     *     rather than being stopped or killed by the browser.
+     */
+    public boolean isServiceDisconnected() {
+        assert isRunningOnLauncherThread();
+        return mServiceDisconnected;
     }
 
     /**

@@ -4,6 +4,7 @@
 
 #include "components/optimization_guide/content/browser/page_content_proto_util.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -83,6 +84,10 @@ void RecordPopupValidationStatus(PageContentPopupValidationStatus status) {
   base::UmaHistogramEnumeration(
       "OptimizationGuide.PageContentExtraction.PopupValidationStatus", status);
 }
+
+// If a corresponding iOS APC change needs to be done as a follow-up, please
+// add a TODO and/or file a bug to track the work.
+// LINT.IfChange(ConvertAIPageContent)
 
 // This is the same as `kInvalidDOMNodeId` defined in blink.
 constexpr int kInvalidDOMNodeId = 0;
@@ -337,6 +342,8 @@ optimization_guide::proto::ContentAttributeType ConvertAttributeType(
       return optimization_guide::proto::CONTENT_ATTRIBUTE_DIALOG_MODELESS;
     case blink::mojom::AIPageContentAttributeType::kMath:
       return optimization_guide::proto::CONTENT_ATTRIBUTE_MATH;
+    case blink::mojom::AIPageContentAttributeType::kLabel:
+      return optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL;
   }
   NOTREACHED();
 }
@@ -744,6 +751,21 @@ optimization_guide::proto::RedactionDecision ConvertRedactionDecision(
   NOTREACHED();
 }
 
+optimization_guide::proto::AriaAutocomplete ConvertAriaAutocomplete(
+    blink::mojom::AIPageContentAriaAutocomplete aria_autocomplete) {
+  switch (aria_autocomplete) {
+    case blink::mojom::AIPageContentAriaAutocomplete::kNone:
+      return optimization_guide::proto::ARIA_AUTOCOMPLETE_NONE;
+    case blink::mojom::AIPageContentAriaAutocomplete::kInline:
+      return optimization_guide::proto::ARIA_AUTOCOMPLETE_INLINE;
+    case blink::mojom::AIPageContentAriaAutocomplete::kList:
+      return optimization_guide::proto::ARIA_AUTOCOMPLETE_LIST;
+    case blink::mojom::AIPageContentAriaAutocomplete::kBoth:
+      return optimization_guide::proto::ARIA_AUTOCOMPLETE_BOTH;
+  }
+  NOTREACHED();
+}
+
 void ConvertFormControlData(
     const blink::mojom::AIPageContentFormControlData& mojom_form_control_data,
     const std::optional<AutofillFieldMetadata>& autofill_metadata,
@@ -755,6 +777,12 @@ void ConvertFormControlData(
   proto_form_control_data->set_is_checked(mojom_form_control_data.is_checked);
   proto_form_control_data->set_is_required(mojom_form_control_data.is_required);
   proto_form_control_data->set_is_readonly(mojom_form_control_data.is_readonly);
+  proto_form_control_data->set_has_datalist(
+      mojom_form_control_data.has_datalist);
+  if (mojom_form_control_data.aria_autocomplete) {
+    proto_form_control_data->set_aria_autocomplete(
+        ConvertAriaAutocomplete(*mojom_form_control_data.aria_autocomplete));
+  }
   if (mojom_form_control_data.field_name) {
     proto_form_control_data->set_field_name(
         *mojom_form_control_data.field_name);
@@ -812,6 +840,36 @@ void ConvertFormControlData(
   // TODO(crbug.com/480135178): Remove when consumers are migrated.
   proto_form_control_data->set_redaction_decision(
       proto_attributes->redaction_decision());
+}
+
+void ConvertRangeData(
+    const blink::mojom::AIPageContentRangeData& mojom_range_data,
+    optimization_guide::proto::ContentAttributes* proto_attributes) {
+  if (!IsValidRangeData(mojom_range_data)) {
+    return;
+  }
+  auto* proto_range_data = proto_attributes->mutable_range_data();
+  if (mojom_range_data.min_value.has_value()) {
+    proto_range_data->set_min_value(*mojom_range_data.min_value);
+  }
+  if (mojom_range_data.max_value.has_value()) {
+    proto_range_data->set_max_value(*mojom_range_data.max_value);
+  }
+  if (proto_attributes->redaction_decision() ==
+          optimization_guide::proto::
+              REDACTION_DECISION_NO_REDACTION_NECESSARY &&
+      mojom_range_data.current_value.has_value()) {
+    proto_range_data->set_current_value(*mojom_range_data.current_value);
+  }
+  if (mojom_range_data.step.has_value()) {
+    proto_range_data->set_step(*mojom_range_data.step);
+  }
+  // Clear empty `range_data` if redaction stripped the only populated field.
+  if (!proto_range_data->has_min_value() &&
+      !proto_range_data->has_max_value() &&
+      !proto_range_data->has_current_value() && !proto_range_data->has_step()) {
+    proto_attributes->clear_range_data();
+  }
 }
 
 void ConvertTableData(
@@ -1012,6 +1070,10 @@ base::expected<void, AIPageContentError> ConvertAttributes(
 
   proto_attributes->set_is_ad_related(mojom_attributes.is_ad_related);
 
+  if (mojom_attributes.range_data) {
+    ConvertRangeData(*mojom_attributes.range_data, proto_attributes);
+  }
+
   return base::ok();
 }
 
@@ -1035,19 +1097,27 @@ void ConvertScriptTool(
     const blink::mojom::ScriptTool& tool,
     optimization_guide::proto::ScriptTool* proto_script_tool) {
   proto_script_tool->set_name(tool.name);
-  proto_script_tool->set_description(tool.description);
-
-  if (tool.input_schema) {
-    proto_script_tool->set_input_schema(*tool.input_schema);
+  const blink::mojom::NaturalLanguageProperties* natural_language_properties =
+      tool.natural_language_properties.get();
+  if (!natural_language_properties) {
+    return;
   }
 
-  if (tool.output_schema) {
-    proto_script_tool->set_output_schema(*tool.output_schema);
+  proto_script_tool->set_description(natural_language_properties->description);
+
+  if (natural_language_properties->input_schema) {
+    proto_script_tool->set_input_schema(
+        *natural_language_properties->input_schema);
   }
 
-  if (tool.annotations) {
+  if (natural_language_properties->output_schema) {
+    proto_script_tool->set_output_schema(
+        *natural_language_properties->output_schema);
+  }
+
+  if (natural_language_properties->annotations) {
     proto_script_tool->mutable_annotations()->set_read_only(
-        tool.annotations->read_only);
+        natural_language_properties->annotations->read_only);
   }
 }
 
@@ -1651,6 +1721,7 @@ class Converter {
   raw_ref<AIPageContentResult> page_content_result_;
   ConvertAIPageContentToProtoSession session_;
 };
+// LINT.ThenChange(//ios/chrome/browser/intelligence/proto_wrappers/annotated_page_content_extraction_utils.mm:ConvertAIPageContent)
 
 // Private helper template to handle both mutable and const traversals for
 // VisitContentNodes().
@@ -1691,6 +1762,36 @@ ConvertAIPageContentToProtoSession::ConvertAIPageContentToProtoSession() =
     default;
 ConvertAIPageContentToProtoSession::~ConvertAIPageContentToProtoSession() =
     default;
+
+// If a corresponding iOS APC change needs to be done as a follow-up, please
+// add a TODO and/or file a bug to track the work.
+// LINT.IfChange(ConvertAIPageContentToProto)
+bool IsValidRangeData(const blink::mojom::AIPageContentRangeData& range_data) {
+  if (range_data.min_value.has_value() &&
+      !std::isfinite(*range_data.min_value)) {
+    return false;
+  }
+  if (range_data.max_value.has_value() &&
+      !std::isfinite(*range_data.max_value)) {
+    return false;
+  }
+  if (range_data.current_value.has_value() &&
+      !std::isfinite(*range_data.current_value)) {
+    return false;
+  }
+  if (range_data.step.has_value() &&
+      (!std::isfinite(*range_data.step) || *range_data.step <= 0.0)) {
+    return false;
+  }
+  // `min_value == max_value` is valid per the HTML range spec when `max < min`
+  // clamps `max` to `min`.
+  if (range_data.min_value.has_value() && range_data.max_value.has_value() &&
+      *range_data.max_value < *range_data.min_value) {
+    return false;
+  }
+  return range_data.min_value.has_value() || range_data.max_value.has_value() ||
+         range_data.current_value.has_value() || range_data.step.has_value();
+}
 
 base::expected<void, AIPageContentError> ConvertAIPageContentToProto(
     blink::mojom::AIPageContentOptionsPtr main_frame_options,
@@ -1804,6 +1905,7 @@ base::expected<void, AIPageContentError> ConvertAIPageContentToProto(
 
   return base::ok();
 }
+// LINT.ThenChange(//ios/chrome/browser/intelligence/proto_wrappers/page_context_wrapper.mm:ConvertAIPageContentToProto)
 
 bool IsCoordinateInNode(
     const gfx::Point& coordinate,

@@ -5,11 +5,14 @@
 #include "net/device_bound_sessions/session_store_impl.h"
 
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/containers/map_util.h"
 #include "base/containers/to_vector.h"
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/strings/string_util.h"
@@ -21,10 +24,13 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
 #include "base/types/expected.h"
 #include "components/unexportable_keys/background_task_origin.h"
 #include "components/unexportable_keys/features.h"
 #include "components/unexportable_keys/mock_unexportable_key_service.h"
+#include "components/unexportable_keys/service_error.h"
+#include "components/unexportable_keys/unexportable_key_id.h"
 #include "components/unexportable_keys/unexportable_key_service.h"
 #include "components/unexportable_keys/unexportable_key_service_impl.h"
 #include "components/unexportable_keys/unexportable_key_task_manager.h"
@@ -42,6 +48,10 @@
 #include "net/device_bound_sessions/session_store.h"
 #include "net/dns/public/secure_dns_mode.h"
 #include "net/test/test_with_task_environment.h"
+#include "sql/sqlite_result_code_values.h"
+#include "sql/test/scoped_error_expecter.h"
+#include "sql/test/test_helpers.h"
+#include "sql/test/test_vfs.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
@@ -61,6 +71,8 @@ using ::testing::NotNull;
 using ::testing::Pair;
 using ::testing::Property;
 using ::testing::Return;
+using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
 
 using AttestationKeySaveOutcome = SessionStoreImpl::AttestationKeySaveOutcome;
 
@@ -214,6 +226,9 @@ class SessionStoreImplTest : public net::TestWithTaskEnvironment {
     if (store_) {
       DeleteStore();
     }
+    // Wait for in-flight `UnexportableKeyTaskManager` background tasks and
+    // replies before `scoped_key_provider_` is destroyed.
+    RunUntilIdle();
   }
 
   SessionStoreImpl& store() { return *store_; }
@@ -319,6 +334,199 @@ TEST_F(SessionStoreImplTest, FailDBLoadFromInvalidPath) {
   EXPECT_FALSE(store().db_status() == SessionStoreImpl::DBStatus::kSuccess);
 }
 
+class SessionStoreImplCorruptionTest : public SessionStoreImplTest {
+ protected:
+  void SaveSession(const std::string& url, const std::string& session_id) {
+    CreateAndSaveSessions({{url, session_id, url}}, unexportable_key_service(),
+                          store());
+  }
+
+  // Leaves a closed database holding one session for https://old.test at
+  // `GetDBPath()`.
+  void CreateDatabaseWithOldSession() {
+    CreateStoreAndLoadSessions();
+    SaveSession("https://old.test", "old");
+    DeleteStore();
+  }
+
+  std::vector<std::string> LoadSessionIds() {
+    return base::ToVector(LoadSessions(), [](const auto& entry) {
+      return entry.first.id.value();
+    });
+  }
+};
+
+// Corruption found while opening the database is recovered before the load, so
+// the stored sessions survive.
+TEST_F(SessionStoreImplCorruptionTest, RecoversFromCorruptHeader) {
+  CreateDatabaseWithOldSession();
+  ASSERT_TRUE(sql::test::CorruptSizeInHeader(GetDBPath()));
+
+  CreateStore(GetDBPath());
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kCorrupt);
+    EXPECT_THAT(LoadSessionIds(), ElementsAre("old"));
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_EQ(store().db_status(), SessionStoreImpl::DBStatus::kSuccess);
+
+  SaveSession("https://new.test", "new");
+  MimicRestart();
+  EXPECT_THAT(LoadSessionIds(), UnorderedElementsAre("old", "new"));
+}
+
+// Corruption found by the initial load, after `Open()` succeeded, is recovered
+// and the load is retried, so the stored sessions survive.
+TEST_F(SessionStoreImplCorruptionTest, RecoversFromCorruptionFoundByLoad) {
+  CreateDatabaseWithOldSession();
+  ASSERT_TRUE(
+      sql::test::CorruptIndexRootPage(GetDBPath(), "sqlite_autoindex_meta_1"));
+
+  CreateStore(GetDBPath());
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kCorrupt);
+    EXPECT_THAT(LoadSessionIds(), ElementsAre("old"));
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_EQ(store().db_status(), SessionStoreImpl::DBStatus::kSuccess);
+
+  SaveSession("https://new.test", "new");
+  MimicRestart();
+  EXPECT_THAT(LoadSessionIds(), UnorderedElementsAre("old", "new"));
+}
+
+// Loading does not read the index of the session table, so the corruption is
+// only found by the first write. That write is lost to the recovery, and later
+// writes persist again.
+TEST_F(SessionStoreImplCorruptionTest, RecoversFromCorruptIndex) {
+  CreateDatabaseWithOldSession();
+  ASSERT_TRUE(sql::test::CorruptIndexRootPage(
+      GetDBPath(), "sqlite_autoindex_dbsc_session_tbl_1"));
+
+  CreateStore(GetDBPath());
+  EXPECT_THAT(LoadSessionIds(), ElementsAre("old"));
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kCorrupt);
+    SaveSession("https://lost.test", "lost");
+    MimicRestart();
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_THAT(LoadSessionIds(), ElementsAre("old"));
+
+  SaveSession("https://new.test", "new");
+  MimicRestart();
+  EXPECT_THAT(LoadSessionIds(), UnorderedElementsAre("old", "new"));
+}
+
+// A database that cannot be recovered is razed so that new sessions persist.
+TEST_F(SessionStoreImplCorruptionTest, RazesUnrecoverableDatabase) {
+  CreateDatabaseWithOldSession();
+  // Overwrite the SQLite header.
+  {
+    base::File file(GetDBPath(),
+                    base::File::FLAG_OPEN | base::File::FLAG_WRITE);
+    ASSERT_TRUE(file.IsValid());
+    ASSERT_TRUE(file.WriteAndCheck(0, std::vector<uint8_t>(100, 0)));
+  }
+
+  CreateStore(GetDBPath());
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kNotADatabase);
+    EXPECT_THAT(LoadSessionIds(), IsEmpty());
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_EQ(store().db_status(), SessionStoreImpl::DBStatus::kSuccess);
+
+  SaveSession("https://new.test", "new");
+  MimicRestart();
+  EXPECT_THAT(LoadSessionIds(), ElementsAre("new"));
+}
+
+// Fails the first `error_count` reads of the page that holds the session table.
+class SessionTableReadErrorVfs : public sql::test::TestVfs {
+ public:
+  explicit SessionTableReadErrorVfs(int error_count)
+      : errors_left_(error_count) {}
+
+  int Read(sqlite3_file* file,
+           void* buffer,
+           int size,
+           sqlite3_int64 offset) override {
+    if (offset == kSessionTableOffset && errors_left_ > 0) {
+      errors_left_--;
+      return static_cast<int>(sql::SqliteResultCode::kIoRead);
+    }
+    return TestVfs::Read(file, buffer, size, offset);
+  }
+
+  // Declines memory-mapped access so that pages go through `Read()`.
+  int Fetch(sqlite3_file* file,
+            sqlite3_int64 offset,
+            int size,
+            void** result) override {
+    *result = nullptr;
+    return static_cast<int>(sql::SqliteResultCode::kOk);
+  }
+
+  int errors_left() const { return errors_left_; }
+
+ private:
+  // With the default 4096-byte pages, page 1 holds the schema, pages 2 and 3
+  // the meta table and its index, and page 4 the session table. Page N starts
+  // at offset (N - 1) * 4096.
+  static constexpr int64_t kSessionTableOffset = 3 * 4096;
+  int errors_left_;
+};
+
+// A read error during the load is not corruption, so nothing is recovered.
+// The load fails instead of reporting a partial cache, and the stored
+// sessions load at the next start.
+TEST_F(SessionStoreImplCorruptionTest, ReadErrorFailsLoad) {
+  CreateDatabaseWithOldSession();
+
+  SessionTableReadErrorVfs vfs(/*error_count=*/1);
+  CreateStore(GetDBPath());
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kIoRead);
+    EXPECT_THAT(LoadSessionIds(), IsEmpty());
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_EQ(store().db_status(), SessionStoreImpl::DBStatus::kFailure);
+  EXPECT_EQ(vfs.errors_left(), 0);
+
+  MimicRestart();
+  EXPECT_THAT(LoadSessionIds(), ElementsAre("old"));
+  // Close the database before `vfs` goes away.
+  DeleteStore();
+}
+
+// A failed load must not schedule key garbage collection, which would delete
+// the keys of the sessions that were not read.
+TEST_F(SessionStoreImplCorruptionTest, ReadErrorKeepsKeys) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      unexportable_keys::kUnexportableKeyDeletion);
+  CreateDatabaseWithOldSession();
+
+  SessionTableReadErrorVfs vfs(/*error_count=*/1);
+  EXPECT_CALL(SwitchToMockKeyProvider().mock(), GetAllKeysSlowly).Times(0);
+  CreateStore(GetDBPath());
+  {
+    sql::test::ScopedErrorExpecter expecter;
+    expecter.ExpectError(sql::SqliteResultCode::kIoRead);
+    EXPECT_THAT(LoadSessionIds(), IsEmpty());
+    EXPECT_TRUE(expecter.SawExpectedErrors());
+  }
+  EXPECT_EQ(vfs.errors_left(), 0);
+  FastForwardBy(kGarbageCollectionDelay);
+  // Close the database before `vfs` goes away.
+  DeleteStore();
+}
+
 TEST_F(SessionStoreImplTest, InitializeStore) {
   CreateStoreAndLoadSessions();
 }
@@ -355,6 +563,59 @@ TEST_F(SessionStoreImplTest, RequireValidBindingKeyForSave) {
   store().SaveSession(net::SchemefulSite(GURL("https://foo.test")), *session,
                       SessionStore::SaveSessionMode::kNewSession);
   EXPECT_EQ(store().GetAllSessions().size(), 0u);
+}
+
+// A refresh can finish before the binding key has been restored. Saving the
+// refreshed session then keeps the wrapped key that is already in the store.
+TEST_F(SessionStoreImplTest, SaveRefreshedSessionWithUnrestoredKey) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kDeviceBoundSessionsConcurrentKeyRestore);
+  CreateStoreAndLoadSessions();
+  const unexportable_keys::UnexportableSigningKeyId key_id =
+      GenerateNewSigningKey(unexportable_key_service());
+  std::unique_ptr<Session> session = CreateSessionHelper(key_id, kSite);
+  const auto site = SchemefulSite(GURL(kSite));
+  store().SaveSession(site, *session,
+                      SessionStore::SaveSessionMode::kNewSession);
+
+  MimicRestart();
+  SessionStore::SessionsMap loaded_sessions = LoadSessions();
+  ASSERT_THAT(loaded_sessions, SizeIs(1));
+  Session* loaded_session = loaded_sessions.begin()->second.get();
+  ASSERT_THAT(loaded_session->unexportable_key_id(),
+              ErrorIs(unexportable_keys::ServiceError::kKeyNotReady));
+
+  const base::Time new_expiry = base::Time::Now() + base::Days(1);
+  loaded_session->set_expiry_date(new_expiry);
+  store().SaveSession(site, *loaded_session,
+                      SessionStore::SaveSessionMode::kRefresh);
+
+  // The stored session has the new expiry date and the same wrapped key.
+  SessionStore::SessionsMap store_sessions = store().GetAllSessions();
+  ASSERT_THAT(store_sessions, SizeIs(1));
+  Session* store_session = store_sessions.begin()->second.get();
+  EXPECT_EQ(store_session->expiry_date(), new_expiry);
+  RestoreSessionBindingKey(site, store_session);
+  ASSERT_OK_AND_ASSIGN(
+      const unexportable_keys::UnexportableSigningKeyId restored_key_id,
+      store_session->unexportable_key_id());
+  EXPECT_EQ(GetWrappedKey(unexportable_key_service(), restored_key_id),
+            GetWrappedKey(unexportable_key_service(), key_id));
+}
+
+// Without an entry to take the wrapped key from, a session whose key has not
+// been restored is not saved.
+TEST_F(SessionStoreImplTest, SaveRefreshedSessionWithUnrestoredKeyNotInStore) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kDeviceBoundSessionsConcurrentKeyRestore);
+  CreateStoreAndLoadSessions();
+  std::unique_ptr<Session> session =
+      CreateSessionHelper(unexportable_key_service(), kSite, kSessionId);
+  session->set_unexportable_key_id(
+      base::unexpected(unexportable_keys::ServiceError::kKeyNotReady));
+  store().SaveSession(SchemefulSite(GURL(kSite)), *session,
+                      SessionStore::SaveSessionMode::kRefresh);
+  EXPECT_THAT(store().GetAllSessions(), IsEmpty());
 }
 
 TEST_F(SessionStoreImplTest, SaveNewSessions) {

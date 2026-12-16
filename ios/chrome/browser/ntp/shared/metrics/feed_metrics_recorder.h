@@ -94,9 +94,9 @@ class PrefService;
 // the Snackbar)
 - (void)recordUndoDismissCard;
 
-// Records metrics for when a user committs to a dismissed card (e.g. Undo
+// Records metrics for when a user commits to a dismissed card (e.g. Undo
 // snackbar was dismissed, so Undo can no longer happen.)
-- (void)recordCommittDismissCard;
+- (void)recordCommitDismissCard;
 
 // Records metrics for when a Snackbar has been shown.
 - (void)recordShowSnackbar;

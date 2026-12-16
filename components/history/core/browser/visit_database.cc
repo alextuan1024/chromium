@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -34,20 +33,6 @@
 namespace history {
 
 namespace {
-
-// Escapes SQL `LIKE` wildcards (`%` and `_`) and the escape character (`\`) in
-// `str` so user-supplied hostname suffixes are matched literally by `LIKE`.
-std::string EscapeForLike(std::string_view str) {
-  std::string escaped;
-  escaped.reserve(str.size());
-  for (char c : str) {
-    if (c == '%' || c == '_' || c == '\\') {
-      escaped.push_back('\\');
-    }
-    escaped.push_back(c);
-  }
-  return escaped;
-}
 
 // Returns [lower, upper) bounds for matching a URL against `origin`.
 std::pair<std::string, std::string> GetOriginSearchBounds(const GURL& origin) {
@@ -330,7 +315,7 @@ bool VisitDatabase::FillVisitVectorWithOptions(sql::Statement& statement,
                                                const QueryOptions& options,
                                                VisitVector* visits) {
   using DedupeKey = std::pair<URLID, bool>;
-  std::map<DedupeKey, VisitRow> found_urls;
+  std::set<DedupeKey> found_urls;
 
   // Keeps track of the day that `found_urls` is holding the URLs for, in order
   // to handle removing per-day duplicates.
@@ -367,27 +352,9 @@ bool VisitDatabase::FillVisitVectorWithOptions(sql::Statement& statement,
       bool is_actor_visit = visit.source == SOURCE_ACTOR;
 
       // Make sure the (URLID, is_actor_visit) is unique.
-      DedupeKey key = std::make_pair(visit.url_id, is_actor_visit);
-      auto it = found_urls.find(key);
-
-      if (it != found_urls.end()) {
-#if defined(ANDROID)
-        // The visit with app ID is preferred. Replace the already added visit
-        // with a new one if it doesn't have an app ID but the new one does.
-        VisitRow& ov = it->second;
-        if (!ov.app_id && visit.app_id) {
-          auto is_matched = [ov](VisitRow v) {
-            return ov.url_id == v.url_id && ov.source == v.source;
-          };
-          auto pos = std::find_if(visits->begin(), visits->end(), is_matched);
-          CHECK(pos != visits->end());
-          *pos = visit;
-          found_urls[key] = visit;
-        }
-#endif
+      if (!found_urls.emplace(visit.url_id, is_actor_visit).second) {
         continue;
       }
-      found_urls[key] = visit;
     }
 
     if (static_cast<int>(visits->size()) >= options.EffectiveMaxCount()) {
@@ -744,7 +711,8 @@ bool VisitDatabase::PrepareVisibleVisitsQuery(
     // hostname), which will be filtered out during C++ post-processing in
     // FillVisitVectorWithOptions().
     out_statement.BindString(
-        bind_index++, "%://%" + EscapeForLike(options.hostname_suffix) + "%");
+        bind_index++,
+        "%://%" + sql::EscapeForLike(options.hostname_suffix) + "%");
   }
 
   CHECK_EQ(static_cast<size_t>(bind_index),

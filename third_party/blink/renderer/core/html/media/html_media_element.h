@@ -45,6 +45,7 @@
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_state_observer.h"
 #include "third_party/blink/renderer/core/frame/frame_visibility_observer.h"
+#include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
 #include "third_party/blink/renderer/core/html/media/media_controls.h"
 #include "third_party/blink/renderer/core/html/track/track_base.h"
@@ -117,6 +118,7 @@ class CORE_EXPORT HTMLMediaElement
       public ActiveScriptWrappable<HTMLMediaElement>,
       public ExecutionContextLifecycleStateObserver,
       public FrameVisibilityObserver,
+      public LocalFrameView::LifecycleNotificationObserver,
       public media::mojom::blink::MediaPlayer,
       public media::RemotePlaybackClientWrapper,
       private MediaPlayerClient {
@@ -337,6 +339,7 @@ class CORE_EXPORT HTMLMediaElement
   void TextTrackReadyStateChanged(TextTrack*);
 
   void TextTrackModeChanged(TextTrack*);
+  void TextTrackKindChanged(TextTrack*);
   void DisableAutomaticTextTrackSelection();
 
   // EventTarget function.
@@ -390,6 +393,10 @@ class CORE_EXPORT HTMLMediaElement
 
   // Returns the "effective media volume" value as specified in the HTML5 spec.
   double EffectiveMediaVolume() const;
+
+  // Multiplier applied to the volume by the player, combining media session
+  // ducking with content-visibility muting.
+  double ComputeVolumeMultiplier() const;
 
   // Predicates also used when dispatching wrapper creation (cf.
   // [SpecialWrapFor] IDL attribute usage.)
@@ -457,6 +464,10 @@ class CORE_EXPORT HTMLMediaElement
   // media::RemotePlaybackClientWrapper overrides:
   std::string GetActivePresentationId() override;
 
+  // LocalFrameView::LifecycleNotificationObserver implementation.
+  void DidFinishPostLifecycleSteps(const LocalFrameView&) override;
+  void DisplayLockedStateChanged(const LocalFrameView&) override;
+
   // Returns the execution context for player creation. This will be the
   // execution context of the opener document if available, otherwise the
   // execution context of the current document.
@@ -503,6 +514,10 @@ class CORE_EXPORT HTMLMediaElement
   // as little information as possible about it.
   bool MediaShouldBeOpaque() const;
 
+  // Return true if MediaError.message must be omitted to avoid leaking details
+  // of a cross-origin, non-CORS media resource (including after HAVE_METADATA).
+  bool ErrorMessageShouldBeOpaque() const;
+
   void DidMoveToNewDocument(Document& old_document) override;
   virtual KURL PosterImageURL() const { return KURL(); }
 
@@ -511,6 +526,7 @@ class CORE_EXPORT HTMLMediaElement
   virtual void OnWebMediaPlayerCleared() {}
 
   void UpdateLayoutObject();
+  void UpdateContentVisibilityState();
 
   virtual void RecordVideoOcclusionState(
       std::string_view occlusion_state) const {}
@@ -530,6 +546,7 @@ class CORE_EXPORT HTMLMediaElement
   LazyMediaLoadState GetLazyMediaLoadState() const {
     return lazy_media_load_state_;
   }
+  bool LoadIsDeferred() const;
 
  private:
   // Friend class for testing.
@@ -653,7 +670,7 @@ class CORE_EXPORT HTMLMediaElement
   void DidUseAudioServiceChange(bool uses_audio_service) override;
   void DidPlayerSizeChange(const gfx::Size& size) override;
   void OnRemotePlaybackDisabled(bool disabled) override;
-  void OnCdmAttached(const media::CdmConfig& cdm_config) override {}
+  void OnCdmAttached(const media::CdmConfig& cdm_config) override;
 
   // FrameVisibilityObserver implementation.
   void OnFrameHidden() override;
@@ -690,6 +707,7 @@ class CORE_EXPORT HTMLMediaElement
   void ProgressEventTimerFired();
   void PlaybackProgressTimerFired();
   void ScheduleTimeupdateEvent(bool periodic_event);
+  void UpdateVolumeMultiplier();
   void StartPlaybackProgressTimer();
   void StartProgressEventTimer();
   void StopPeriodicTimers();
@@ -714,6 +732,7 @@ class CORE_EXPORT HTMLMediaElement
   void LoadNextSourceChild();
   void ClearMediaPlayer();
   void ClearMediaPlayerAndAudioSourceProviderClientWithoutLocking();
+  void ResetActiveLoadIfNeeded();
   bool HavePotentialSourceChild();
   void NoneSupported(const String&);
   void MediaEngineError(MediaError*);
@@ -726,7 +745,6 @@ class CORE_EXPORT HTMLMediaElement
   void MediaLoadingFailed(WebMediaPlayer::NetworkState, const String&);
 
   // deferred loading (preload=none)
-  bool LoadIsDeferred() const;
   void DeferLoad();
   void CancelDeferredLoad();
   void StartDeferredLoad();
@@ -738,9 +756,11 @@ class CORE_EXPORT HTMLMediaElement
   // This does not check user gesture restrictions.
   void PlayInternal();
 
-  // Processes any play requests that were deferred because the frame's
-  // visibility state was unknown (is_frame_hidden_ was nullopt).
+  // Processes queued play requests using the current playback policy.
   void ProcessDeferredPlay();
+
+  void RegisterPrerenderActivationForPlay();
+  void OnPrerenderActivationForPlay(const Document*);
 
   // Returns the error message for a rejected promise `play()` promise.
   String GetPlayErrorMessage(DOMExceptionCode code) const;
@@ -774,8 +794,12 @@ class CORE_EXPORT HTMLMediaElement
 
   void UpdateControlsVisibility();
   virtual void UpdateVideoFrameAvailability() {}
+  virtual void UpdateHardwareSecureVideoState() {}
 
   TextTrackContainer& EnsureTextTrackContainer();
+  void UpdateTextTrackStyleRegistration(TextTrack&);
+  void AddRenderedTextTracksToStyleEngine();
+  void RemoveAllTextTracksFromStyleEngine(Document&);
 
   void ChangeNetworkStateFromLoadingToIdle();
 
@@ -802,6 +826,7 @@ class CORE_EXPORT HTMLMediaElement
   void ResolveScheduledPlayPromises();
   void RejectScheduledPlayPromises();
   void RejectPlayPromises(DOMExceptionCode, const String&);
+  void RejectDeferredPlayPromises(DOMExceptionCode, const String&);
   void RejectPlayPromisesInternal(DOMExceptionCode, const String&);
 
   void OnRemovedFromDocumentTimerFired(TimerBase*);
@@ -809,6 +834,7 @@ class CORE_EXPORT HTMLMediaElement
   // Checks whether the muted content attribute is present but muted_ is false,
   // and triggers a use counter if that is the case.
   void CheckMutedAttributeWouldMute();
+  void MaybeReportAudioSourceNodeWithCdm();
 
   void SetError(MediaError* error);
   void ReportCurrentTimeToMediaSource();
@@ -867,6 +893,7 @@ class CORE_EXPORT HTMLMediaElement
   Member<MediaError> error_;
 
   double volume_ = 1.0;
+  double volume_multiplier_ = 1.0;
   double last_seek_time_ = 0;
 
   std::optional<base::ElapsedTimer> previous_progress_time_;
@@ -941,6 +968,7 @@ class CORE_EXPORT HTMLMediaElement
   bool can_autoplay_ : 1 = true;
   bool muted_is_default_ : 1 = true;
   bool muted_ : 1 = false;
+  bool muted_by_content_visibility_ : 1 = false;
   bool paused_ : 1 = true;
   bool seeking_ : 1 = false;
   bool show_poster_flag_ : 1 = true;
@@ -957,6 +985,9 @@ class CORE_EXPORT HTMLMediaElement
   bool processing_preference_change_ : 1 = false;
 
   bool was_always_muted_ : 1 = true;
+
+  // Whether a CDM has been set on the current player.
+  bool has_cdm_attached_ : 1 = false;
 
   // Set if the user has used the context menu to set the visibility of the
   // controls.
@@ -978,11 +1009,18 @@ class CORE_EXPORT HTMLMediaElement
   // initialization.
   std::optional<bool> is_frame_hidden_;
 
-  // When the media-playback-while-not-visible policy is active and the frame's
-  // visibility is not yet known, play requests are deferred here until the
-  // visibility state is resolved.
+  // Play requests waiting for frame visibility (when
+  // media-playback-while-not-visible is active and visibility is unknown) or
+  // prerender activation (when the initial autoplay restriction is active).
+  // Non-null |prerender_play_document_| means queued requests are waiting for
+  // that document's prerender activation before visibility or policy checks.
+  // |registered_prerender_activation_document_| tracks the document that
+  // already has a pending OnPrerenderActivationForPlay callback, avoiding
+  // duplicate callbacks across play/pause/load cycles.
   HeapVector<Member<ScriptPromiseResolverBase>>
       deferred_play_promise_resolvers_;
+  WeakMember<Document> prerender_play_document_;
+  WeakMember<Document> registered_prerender_activation_document_;
 
   WebString remote_device_friendly_name_;
   std::optional<media::AudioCodec> audio_codec_;

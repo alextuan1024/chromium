@@ -15,6 +15,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "base/check.h"
+#include "base/clang_profiling_buildflags.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/containers/flat_map.h"
@@ -944,14 +946,20 @@ auto AnyDimSize() {
   return fuzztest::OneOf(
       // This range is used for supporting seeds.
       fuzztest::InRange<uint32_t>(1, 224),
-      SmallBiasedInRange(1, std::numeric_limits<uint16_t>::max()));
+      SmallBiasedInRange(1, std::numeric_limits<uint16_t>::max()),
+      // Bias toward small dimensions to exercise 1-element, odd/unaligned, and
+      // small multi-dimensional tensor shapes across all operators.
+      fuzztest::InRange<uint32_t>(1, 8));
 }
 
 auto AnyDimSizeOrZero() {
   return fuzztest::OneOf(
       // This range is used for supporting seeds.
       fuzztest::InRange<uint32_t>(0, 224),
-      SmallBiasedInRange(0, std::numeric_limits<uint16_t>::max()));
+      SmallBiasedInRange(0, std::numeric_limits<uint16_t>::max()),
+      // Bias toward small values (including 0) to align padding and slice
+      // starts with smaller tensor dimensions.
+      fuzztest::InRange<uint32_t>(0, 8));
 }
 
 auto AnySize2d() {
@@ -3063,42 +3071,35 @@ void BuildAndCompute(
     mojo::Remote<mojom::WebNNGraphBuilder> graph_builder_remote,
     mojom::GraphInfoPtr graph_info,
     base::flat_map<std::string, base::span<const uint8_t>> named_inputs) {
-  // Create input tensors.
-  std::vector<std::pair<std::string, TensorRemoteAndHandle>>
-      named_input_remotes_and_handles;
-  named_input_remotes_and_handles.reserve(graph_info->input_operands.size());
-
+  // Collect tensor metadata before moving `graph_info` into CreateGraph().
+  std::vector<std::pair<std::string, mojom::TensorInfoPtr>> input_tensor_infos;
+  input_tensor_infos.reserve(graph_info->input_operands.size());
   for (OperandId operand_id : graph_info->input_operands) {
     const mojom::Operand& operand =
         *graph_info->operands.at(operand_id.value());
     ASSERT_TRUE(operand.name.has_value());
-
-    auto it = named_inputs.find(*operand.name);
-    ASSERT_TRUE(it != named_inputs.end());
-
-    auto tensor_info = mojom::TensorInfo::New(
-        operand.descriptor, MLTensorUsage{MLTensorUsageFlags::kWrite});
-    named_input_remotes_and_handles.emplace_back(
-        *operand.name, CreateTensorWithValues(
-                           context_remote, std::move(tensor_info), it->second));
+    ASSERT_TRUE(named_inputs.contains(*operand.name));
+    input_tensor_infos.emplace_back(
+        *operand.name,
+        mojom::TensorInfo::New(operand.descriptor,
+                               MLTensorUsage{MLTensorUsageFlags::kWrite}));
   }
 
-  // Create output tensors.
-  std::vector<std::pair<std::string, TensorRemoteAndHandle>>
-      named_output_remotes_and_handles;
-  named_output_remotes_and_handles.reserve(graph_info->output_operands.size());
-
+  std::vector<std::pair<std::string, mojom::TensorInfoPtr>> output_tensor_infos;
+  output_tensor_infos.reserve(graph_info->output_operands.size());
   for (OperandId operand_id : graph_info->output_operands) {
     const mojom::Operand& operand =
         *graph_info->operands.at(operand_id.value());
     ASSERT_TRUE(operand.name.has_value());
-
-    auto tensor_info = mojom::TensorInfo::New(
-        operand.descriptor, MLTensorUsage{MLTensorUsageFlags::kRead});
-    named_output_remotes_and_handles.emplace_back(
-        *operand.name, CreateTensor(context_remote, std::move(tensor_info)));
+    output_tensor_infos.emplace_back(
+        *operand.name,
+        mojom::TensorInfo::New(operand.descriptor,
+                               MLTensorUsage{MLTensorUsageFlags::kRead}));
   }
 
+  // Compile the graph before creating tensors so input/output tensor buffers do
+  // not overlap with temporary model compilation memory, and skip tensor
+  // allocation entirely when graph creation fails.
   base::test::TestFuture<
       base::expected<mojom::CreateGraphSuccessPtr, mojom::ErrorPtr>>
       create_graph_future;
@@ -3112,6 +3113,28 @@ void BuildAndCompute(
   graph_builder_remote.reset();
 
   blink::WebNNGraphToken graph_token = create_graph_result.value()->graph_token;
+
+  // Create input tensors.
+  std::vector<std::pair<std::string, TensorRemoteAndHandle>>
+      named_input_remotes_and_handles;
+  named_input_remotes_and_handles.reserve(input_tensor_infos.size());
+  for (auto& [name, tensor_info] : input_tensor_infos) {
+    auto it = named_inputs.find(name);
+    CHECK(it != named_inputs.end());
+    base::span<const uint8_t> data = it->second;
+    named_input_remotes_and_handles.emplace_back(
+        std::move(name),
+        CreateTensorWithValues(context_remote, std::move(tensor_info), data));
+  }
+
+  // Create output tensors.
+  std::vector<std::pair<std::string, TensorRemoteAndHandle>>
+      named_output_remotes_and_handles;
+  named_output_remotes_and_handles.reserve(output_tensor_infos.size());
+  for (auto& [name, tensor_info] : output_tensor_infos) {
+    named_output_remotes_and_handles.emplace_back(
+        std::move(name), CreateTensor(context_remote, std::move(tensor_info)));
+  }
 
   std::vector<std::pair<std::string, blink::WebNNTensorToken>>
       named_input_handles;
@@ -3148,10 +3171,19 @@ void BuildAndCompute(
 
 class WebNNGraphImplFuzzerBase : public testing::Test {
  public:
-  WebNNGraphImplFuzzerBase()
-      : scoped_feature_list_(
-            webnn::mojom::features::kWebMachineLearningNeuralNetwork),
-        context_properties_(GetContextPropertiesForTesting()) {}
+  explicit WebNNGraphImplFuzzerBase(bool use_ir_model = false)
+      : context_properties_(GetContextPropertiesForTesting()) {
+    if (use_ir_model) {
+      scoped_feature_list_.InitWithFeatures(
+          {webnn::mojom::features::kWebMachineLearningNeuralNetwork,
+           kWebNNLiteRTUseIrModel},
+          {});
+    } else {
+      scoped_feature_list_.InitWithFeatures(
+          {webnn::mojom::features::kWebMachineLearningNeuralNetwork},
+          {kWebNNLiteRTUseIrModel});
+    }
+  }
 
   void SetUp() override;
   void TearDown() override;
@@ -3207,16 +3239,19 @@ void WebNNGraphImplFuzzerBase::SetUp() {
     }
     context_properties_ =
         create_context_result->get_success()->context_properties;
-#if defined(ARCH_CPU_32_BITS)
+#if defined(ARCH_CPU_32_BITS) || \
+    (BUILDFLAG(USE_CLANG_COVERAGE) && BUILDFLAG(IS_MAC))
     // On 32-bit builds, limit each tensor to 4 MiB so fuzz runs don't run out
     // of virtual address space. ML Drift WebGPU on SwiftShader promotes float16
     // to float32 (2x) and pads channels to multiples of 4 in BHWC4 layout (up
     // to 4x for C=1), and quantized or coordinate-expansion ops can expand by
     // up to 16x across multiple simultaneously live CPU/GPU/staging buffers.
+    // Also limit on macOS clang coverage to prevent OOMs (crbug.com/587046831).
     constexpr uint64_t kMaxTensorBytes = 4 * 1024 * 1024;
     context_properties_.tensor_byte_length_limit =
         std::min(context_properties_.tensor_byte_length_limit, kMaxTensorBytes);
-#endif  // defined(ARCH_CPU_32_BITS)
+#endif  // defined(ARCH_CPU_32_BITS) ||
+        // (BUILDFLAG(USE_CLANG_COVERAGE) && BUILDFLAG(IS_MAC))
     static bool logged_backend = false;
     if (!logged_backend) {
       logged_backend = true;
@@ -3234,9 +3269,14 @@ void WebNNGraphImplFuzzerBase::SetUp() {
 }
 
 void WebNNGraphImplFuzzerBase::TearDown() {
-  // Give WebNNContext a chance to run disconnect.
+  // Give WebNNContext a chance to run disconnect and finish teardown on its
+  // owning worker sequence before `scoped_feature_list_` resets.
   compiler_context_.reset();
   context_.reset();
+  provider_remote_.reset();
+  GetGlobalFuzzEnvironment()
+      .GetWebNNTestEnvironment()
+      .WaitForAllContextsToBeDestroyed();
   GetGlobalFuzzEnvironment().GetWebNNTestEnvironment().RunUntilIdle();
 }
 
@@ -3404,8 +3444,11 @@ class WebNNGraphImplFuzzerImpl
                     uint8_t seed_for_zero_point);
 };
 
-template <mojom::Device device_type>
+template <mojom::Device device_type, bool use_ir_model = false>
 class WebNNGraphImplFuzzerDevice : public WebNNGraphImplFuzzerBase {
+ public:
+  WebNNGraphImplFuzzerDevice() : WebNNGraphImplFuzzerBase(use_ir_model) {}
+
  protected:
   mojom::Device GetDeviceType() const override { return device_type; }
 };
@@ -3416,10 +3459,14 @@ class CPU : public WebNNGraphImplFuzzerImpl<
 class GPU : public WebNNGraphImplFuzzerImpl<
                 WebNNGraphImplFuzzerDevice<mojom::Device::kGpu>> {};
 
-#if !BUILDFLAG(IS_LINUX)
+#if BUILDFLAG(IS_LINUX)
+class GPUIrModel : public WebNNGraphImplFuzzerImpl<
+                       WebNNGraphImplFuzzerDevice<mojom::Device::kGpu,
+                                                  /*use_ir_model=*/true>> {};
+#else
 class NPU : public WebNNGraphImplFuzzerImpl<
                 WebNNGraphImplFuzzerDevice<mojom::Device::kNpu>> {};
-#endif  // !BUILDFLAG(IS_LINUX)
+#endif  // BUILDFLAG(IS_LINUX)
 
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Activation(ActivationParams params,
@@ -3593,7 +3640,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::BatchNormalization(
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Clamp(ClampParams params,
                                                   uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto clamp_descs,
       SetUpClampDescriptors(this->context_properties(), params));
 
@@ -3627,7 +3674,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Clamp(ClampParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Concat(ConcatParams params,
                                                    uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto concat_descs,
       SetUpConcatDescriptors(this->context_properties(), params));
 
@@ -3668,7 +3715,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Concat(ConcatParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Conv2d(Conv2dParams params,
                                                    uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto conv2d_descs,
       SetUpConv2dDescriptors(this->context_properties(), params));
 
@@ -3863,8 +3910,9 @@ template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::ElementWiseBinary(
     ElementWiseBinaryParams params,
     uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(auto descs, SetUpElementWiseBinaryDescriptors(
-                                        this->context_properties(), params));
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
+      auto descs,
+      SetUpElementWiseBinaryDescriptors(this->context_properties(), params));
 
   mojo::Remote<mojom::WebNNGraphBuilder> remote =
       this->BindNewGraphBuilderRemote();
@@ -3896,7 +3944,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::ElementWiseBinary(
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Elu(EluParams params,
                                                 uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto elu_descs, SetUpEluDescriptors(this->context_properties(), params));
 
   mojo::Remote<mojom::WebNNGraphBuilder> remote =
@@ -3981,7 +4029,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Expand(ExpandParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Gather(GatherParams params,
                                                    uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto gather_descs,
       SetUpGatherDescriptors(this->context_properties(), params));
 
@@ -4128,7 +4176,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::GatherND(GatherNDParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Gemm(GemmParams params,
                                                  uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto gemm_descs,
       SetUpGemmDescriptors(this->context_properties(), params));
 
@@ -4662,7 +4710,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::LayerNormalization(
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::LeakyRelu(LeakyReluParams params,
                                                       uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto leaky_relu_descs,
       SetUpLeakyReluDescriptors(this->context_properties(), params));
 
@@ -5127,7 +5175,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Matmul(MatmulParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Pad(PadParams params,
                                                 uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto pad_descs, SetUpPadDescriptors(this->context_properties(), params));
 
   mojo::Remote<mojom::WebNNGraphBuilder> remote =
@@ -5159,7 +5207,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Pad(PadParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Pool2d(Pool2dParams params,
                                                    uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto pool2d_descs,
       SetUpPool2dDescriptors(this->context_properties(), params));
 
@@ -5333,7 +5381,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::QuantizeLinear(
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Reduce(ReduceParams params,
                                                    uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto reduce_descs,
       SetUpReduceDescriptors(this->context_properties(), params));
 
@@ -5366,7 +5414,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Reduce(ReduceParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Reshape(ReshapeParams params,
                                                     uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto reshape_descs,
       SetUpReshapeDescriptors(this->context_properties(), params));
 
@@ -5398,7 +5446,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Reshape(ReshapeParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Resample2d(Resample2dParams params,
                                                        uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto resample2d_descs,
       SetUpResample2dDescriptors(this->context_properties(), params));
 
@@ -5616,7 +5664,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::ScatterND(ScatterNDParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Slice(SliceParams params,
                                                   uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto slice_descs,
       SetUpSliceDescriptors(this->context_properties(), params));
 
@@ -5649,7 +5697,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Slice(SliceParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Softmax(SoftmaxParams params,
                                                     uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto softmax_descs,
       SetUpSoftmaxDescriptors(this->context_properties(), params));
 
@@ -5682,7 +5730,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Softmax(SoftmaxParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Split(SplitParams params,
                                                   uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto split_descs,
       SetUpSplitDescriptors(this->context_properties(), params));
 
@@ -5759,7 +5807,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::Tile(TileParams params,
 template <typename BaseFixture>
 void WebNNGraphImplFuzzerImpl<BaseFixture>::Transpose(TransposeParams params,
                                                       uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto transpose_descs,
       SetUpTransposeDescriptors(this->context_properties(), params));
 
@@ -6056,7 +6104,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQClampQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto clamp_descs,
       SetUpClampDescriptors(this->context_properties(), clamp_params));
 
@@ -6116,7 +6164,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQConcatQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto concat_descs,
       SetUpConcatDescriptors(this->context_properties(), concat_params));
 
@@ -6181,7 +6229,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQConv2dQ(
     Conv2dParams conv2d_params,
     QuantizationParams quantization_params,
     uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto conv2d_descs,
       SetUpConv2dDescriptors(this->context_properties(), conv2d_params));
 
@@ -6312,8 +6360,9 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQElementWiseBinaryQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(auto descs, SetUpElementWiseBinaryDescriptors(
-                                        this->context_properties(), params));
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
+      auto descs,
+      SetUpElementWiseBinaryDescriptors(this->context_properties(), params));
 
   // kPerTensor quantization and the same scale/zero_point for both inputs
   // and output is used to exercise the fusible path for TFLite backend:
@@ -6376,7 +6425,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQEluQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto elu_descs,
       SetUpEluDescriptors(this->context_properties(), elu_params));
   const OperandDescriptor& elu_desc = elu_descs.input_desc;
@@ -6437,7 +6486,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQGatherQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto gather_descs,
       SetUpGatherDescriptors(this->context_properties(), gather_params));
 
@@ -6530,7 +6579,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQGemmQ(
   per_tensor_quantization_params.quantization_kind =
       QuantizationKind::kPerTensor;
 
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto gemm_descs,
       SetUpGemmDescriptors(this->context_properties(), gemm_params));
 
@@ -6623,7 +6672,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQLeakyReluQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto leaky_relu_descs,
       SetUpLeakyReluDescriptors(this->context_properties(), leaky_relu_params));
   const OperandDescriptor& leaky_relu_desc = leaky_relu_descs.input_desc;
@@ -6692,7 +6741,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQPadQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto pad_descs,
       SetUpPadDescriptors(this->context_properties(), pad_params));
 
@@ -6749,7 +6798,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQPool2dQ(
     Pool2dParams pool2d_params,
     QuantizationParams quantization_params,
     uint8_t seed_for_data) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto pool2d_descs,
       SetUpPool2dDescriptors(this->context_properties(), pool2d_params));
 
@@ -6823,7 +6872,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQReduceQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto reduce_descs,
       SetUpReduceDescriptors(this->context_properties(), reduce_params));
 
@@ -6897,7 +6946,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQReshapeQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto reshape_descs,
       SetUpReshapeDescriptors(this->context_properties(), reshape_params));
 
@@ -6955,9 +7004,10 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQResample2dQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(auto resample2d_descs,
-                        SetUpResample2dDescriptors(this->context_properties(),
-                                                   resample2d_params));
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
+      auto resample2d_descs,
+      SetUpResample2dDescriptors(this->context_properties(),
+                                 resample2d_params));
 
   // kPerTensor quantization is used to exercise the fusible path for TFLite
   // backend:
@@ -7021,7 +7071,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQSliceQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto slice_descs,
       SetUpSliceDescriptors(this->context_properties(), slice_params));
 
@@ -7081,7 +7131,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQSoftmaxQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto softmax_descs,
       SetUpSoftmaxDescriptors(this->context_properties(), softmax_params));
   const OperandDescriptor& softmax_desc = softmax_descs.input_desc;
@@ -7145,7 +7195,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQSplitQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto split_descs,
       SetUpSplitDescriptors(this->context_properties(), split_params));
 
@@ -7217,7 +7267,7 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQTransposeQ(
     uint8_t seed_for_input,
     float seed_for_scale,
     uint8_t seed_for_zero_point) {
-  ASSIGN_OR_RETURN_VOID(
+  ASSIGN_OPTIONAL_OR_RETURN_VOID(
       auto transpose_descs,
       SetUpTransposeDescriptors(this->context_properties(), transpose_params));
 
@@ -7284,16 +7334,19 @@ void WebNNGraphImplFuzzerImpl<BaseFixture>::DQTransposeQ(
   GetGlobalFuzzEnvironment().GetWebNNTestEnvironment().RunUntilIdle();
 }
 
-// Fuzz tests. WEBNN_FUZZ_TEST_F(Name, ...) registers CPU.Name, GPU.Name and
-// NPU.Name, all with the same .WithDomains() and .WithSeeds() settings. NPU is
-// skipped on Linux because WebNN has no NPU accelerator implemented there and
-// ClusterFuzz has no Linux machines with NPUs.
+// Fuzz tests. On Linux, WEBNN_FUZZ_TEST_F(Name, ...) registers CPU.Name,
+// GPU.Name (legacy GraphFloat32), and GPUIrModel.Name (ML Drift IrModel), all
+// with the same .WithDomains() and .WithSeeds() settings; NPU is skipped on
+// Linux because WebNN has no NPU accelerator implemented there and ClusterFuzz
+// has no Linux machines with NPUs. On other platforms, it registers CPU.Name,
+// GPU.Name, and NPU.Name.
 // When you add or remove a test below, update `fuzztests` in BUILD.gn to match.
-// LINT.IfChange(npu_fuzztests)
+// LINT.IfChange(platform_fuzztests)
 #if BUILDFLAG(IS_LINUX)
 #define WEBNN_FUZZ_TEST_F(func, ...)  \
   FUZZ_TEST_F(CPU, func) __VA_ARGS__; \
-  FUZZ_TEST_F(GPU, func) __VA_ARGS__
+  FUZZ_TEST_F(GPU, func) __VA_ARGS__; \
+  FUZZ_TEST_F(GPUIrModel, func) __VA_ARGS__
 #else
 #define WEBNN_FUZZ_TEST_F(func, ...)  \
   FUZZ_TEST_F(CPU, func) __VA_ARGS__; \
@@ -8448,6 +8501,6 @@ WEBNN_FUZZ_TEST_F(
                      /*seed_for_input=*/2,
                      /*seed_for_scale=*/0.25f,
                      /*seed_for_zero_point=*/0}}));
-// LINT.ThenChange(//services/webnn/BUILD.gn:npu_fuzztests)
+// LINT.ThenChange(//services/webnn/BUILD.gn:platform_fuzztests)
 
 }  // namespace webnn::test

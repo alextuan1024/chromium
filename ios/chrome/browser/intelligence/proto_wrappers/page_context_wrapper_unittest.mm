@@ -6,10 +6,12 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <UIKit/UIKit.h>
+#import <stddef.h>
 
 #import <array>
 #import <cmath>
 #import <limits>
+#import <string>
 #import <string_view>
 #import <vector>
 
@@ -17,6 +19,7 @@
 #import "base/containers/extend.h"
 #import "base/containers/span.h"
 #import "base/files/scoped_temp_dir.h"
+#import "base/functional/callback_helpers.h"
 #import "base/no_destructor.h"
 #import "base/run_loop.h"
 #import "base/strings/strcat.h"
@@ -71,6 +74,7 @@
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/snapshots/model/model_swift.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_tab_helper.h"
+#import "ios/chrome/test/providers/intelligence/proto_wrappers/test_page_context_wrapper_api.h"
 #import "ios/chrome/test/scoped_key_window.h"
 #import "ios/testing/embedded_test_server_handlers.h"
 #import "ios/web/common/features.h"
@@ -79,7 +83,10 @@
 #import "ios/web/public/js_messaging/content_world.h"
 #import "ios/web/public/js_messaging/java_script_feature.h"
 #import "ios/web/public/js_messaging/web_frames_manager.h"
+#import "ios/web/public/navigation/navigation_item.h"
 #import "ios/web/public/navigation/navigation_manager.h"
+#import "ios/web/public/test/fakes/fake_navigation_context.h"
+#import "ios/web/public/test/fakes/fake_navigation_manager.h"
 #import "ios/web/public/test/fakes/fake_web_client.h"
 #import "ios/web/public/test/fakes/fake_web_frame.h"
 #import "ios/web/public/test/fakes/fake_web_frames_manager.h"
@@ -125,17 +132,32 @@
                                (std::optional<autofill::LocalFrameToken>)
                                    localFrameToken;
 - (CGRect)visibleWebViewportRectForTesting;
+- (void)updateSnapshotWithCallback:(void (^)(UIImage*))callback;
 @end
 
 // Lightweight test doubles for CRWWebViewScrollViewProxy and CRWWebViewProxy to
 // verify viewport insetting logic without full WebState realization.
 @interface FakeCRWWebViewScrollViewProxy : CRWWebViewScrollViewProxy
 @property(nonatomic, assign) UIEdgeInsets testContentInset;
+@property(nonatomic, assign) CGFloat testZoomScale;
 @end
 
 @implementation FakeCRWWebViewScrollViewProxy
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _testZoomScale = 1.0;
+  }
+
+  return self;
+}
+
 - (UIEdgeInsets)adjustedContentInset {
   return _testContentInset;
+}
+
+- (CGFloat)zoomScale {
+  return self.testZoomScale;
 }
 @end
 
@@ -157,6 +179,40 @@ std::string EncodeScreenshot(UIImage* image) {
   return base::SysNSStringToUTF8(
       [UIImagePNGRepresentation(image) base64EncodedStringWithOptions:0]);
 }
+
+// Secret text shown on the victim page in cross-navigation tests.
+constexpr char kVictimSecret[] = "VICTIM-SECRET-4242";
+
+// Text shown on the attacker page in cross-navigation tests.
+constexpr char kAttackerText[] = "Attacker page text";
+
+// `PageContext` test IDs of the victim and attacker pages in cross-navigation
+// tests.
+constexpr char kVictimPageId[] = "victim";
+constexpr char kAttackerPageId[] = "attacker";
+
+// Extraction timeout far longer than any test wait, so that a request with a
+// held snapshot only completes when the test releases it.
+constexpr base::TimeDelta kNeverTimeOut = base::Minutes(10);
+
+// Attacker page script from the bug report: uses the extraction nonce attribute
+// written into the shared DOM as a "content captured, completion pending"
+// signal and reacts by navigating back to the previous (victim) page. It
+// matches the extraction nonce attribute
+// (`data-__gCrWeb-annotatedPageContent-processed`) in lowercase because HTML
+// documents lowercase attribute names set through `setAttribute`.
+constexpr char kNonceTriggeredBackNavigationScript[] = R"(
+<script>
+  new MutationObserver((mutations, observer) => {
+    if (mutations.some(
+            m => m.attributeName &&
+                 m.attributeName.startsWith('data-__gcrweb-') &&
+                 m.attributeName.endsWith('-processed'))) {
+      observer.disconnect();
+      history.back();
+    }
+  }).observe(document.documentElement, {attributes: true, subtree: true});
+</script>)";
 
 // Corresponds to MASKED_TEXT_LENGTH in
 // resources/annotated_page_content_extraction.ts.
@@ -279,6 +335,36 @@ const optimization_guide::proto::ContentNode* FindFirstFormControlNode(
 
 }  // namespace
 
+// A `PageContextWrapper` that holds its snapshot capture without invoking the
+// callback, letting tests keep an async extraction task pending
+// deterministically.
+@interface SnapshotHoldingPageContextWrapper : PageContextWrapper
+// Whether a snapshot capture is currently being held.
+@property(nonatomic, readonly, getter=isSnapshotHeld) BOOL snapshotHeld;
+// Completes the held snapshot capture with a 1x1 image.
+- (void)releaseHeldSnapshot;
+@end
+
+@implementation SnapshotHoldingPageContextWrapper {
+  void (^_heldSnapshotCallback)(UIImage*);
+}
+
+- (BOOL)isSnapshotHeld {
+  return _heldSnapshotCallback != nil;
+}
+
+- (void)updateSnapshotWithCallback:(void (^)(UIImage*))callback {
+  _heldSnapshotCallback = callback;
+}
+
+- (void)releaseHeldSnapshot {
+  CHECK(_heldSnapshotCallback);
+  void (^callback)(UIImage*) = _heldSnapshotCallback;
+  _heldSnapshotCallback = nil;
+  callback(UIImageWithSizeAndSolidColor({1, 1}, UIColor.blackColor));
+}
+@end
+
 // Version of AutofillManager that caches the FormData it receives so we can
 // examine them. The public API deals with FormStructure, the post-parsing
 // data structure, but we want to intercept the FormData and ensure we're
@@ -314,15 +400,8 @@ class TestAutofillManager : public autofill::TestBrowserAutofillManager {
       {autofill::AutofillManagerEvent::kFormsSeen}};
 };
 
-struct PrintToStringParamName {
-  std::string operator()(const testing::TestParamInfo<bool>& info) const {
-    return info.param ? "NewRefactoredVersion" : "OldVersion";
-  }
-};
-
 // Test fixture to test the PageContextWrapper.
-class PageContextWrapperTest : public PlatformTest,
-                               public testing::WithParamInterface<bool> {
+class PageContextWrapperTest : public PlatformTest {
  protected:
   PageContextWrapperTest()
       : PageContextWrapperTest(
@@ -337,15 +416,7 @@ class PageContextWrapperTest : public PlatformTest,
 
     // Set up standard Chrome Autofill preferences.
     prefs_ = autofill::test::PrefServiceForTesting();
-    std::vector<base::test::FeatureRef> disabled_features;
-    std::vector<base::test::FeatureRef> enabled_features;
-    enabled_features.push_back(kPageActionMenu);
-    if (IsRefactored()) {
-      enabled_features.push_back(kPageContextExtractorRefactored);
-    } else {
-      disabled_features.push_back(kPageContextExtractorRefactored);
-    }
-    feature_list_.InitWithFeatures(enabled_features, disabled_features);
+    feature_list_.InitAndEnableFeature(kPageActionMenu);
 
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
     TestProfileIOS::Builder builder;
@@ -388,9 +459,9 @@ class PageContextWrapperTest : public PlatformTest,
     SnapshotTabHelper::CreateForWebState(fake_web_state_.get());
     SetCachedSnapshot(nil);
 
-    // Set fake web frames managers for scenarios to simulate a state where
-    // no frames are available from the manager which can be used for testing
-    // scenarios where APC/InnerText cannot be retrieved.
+    // Set fake web frames managers for both content worlds because
+    // `ChildFrameRegistrar` unconditionally observes both worlds, while keeping
+    // them empty to simulate missing frames for APC/InnerText failure tests.
     for (web::ContentWorld world : {web::ContentWorld::kIsolatedWorld,
                                     web::ContentWorld::kPageContentWorld}) {
       auto fake_frames_manager = std::make_unique<web::FakeWebFramesManager>();
@@ -439,15 +510,89 @@ class PageContextWrapperTest : public PlatformTest,
                                            });
   }
 
-  // Calls a script on the webview of the web_state() in the right ContentWorld.
+  // Calls a script on the webview of the web_state().
   id CallJavascript(const std::string_view script) {
-    if (IsRefactored()) {
-      return web::test::ExecuteJavaScriptForFeatureAndReturnResult(
-          web_state(), base::SysUTF8ToNSString(script), extractor_feature());
-    } else {
-      return web::test::ExecuteJavaScript(base::SysUTF8ToNSString(script),
-                                          web_state());
-    }
+    return web::test::ExecuteJavaScriptForFeatureAndReturnResult(
+        web_state(), base::SysUTF8ToNSString(script), extractor_feature());
+  }
+
+  // Configures the main frame's JS detach signal in `web_state()`.
+  void EnableJsDetachSignal() {
+    CallJavascript(R"(
+        if (!window.__gCrWeb) { window.__gCrWeb = {}; }
+        window.__gCrWeb.pageContext = {shouldDetach: true};
+        true;
+    )");
+  }
+
+  // Waits until `url` is committed and has finished loading.
+  // Uses `TestTimeouts::action_max_timeout()` because real `WKWebView`
+  // navigations on freshly booted iOS simulators can stall in WebKit's
+  // out-of-process `WebContent`/`Networking` XPC daemons for >10s.
+  [[nodiscard]] bool WaitForCommittedUrl(const GURL& url) {
+    GURL expected_url = url;
+    web::WebState* state = web_state();
+    return base::test::ios::WaitUntilConditionOrTimeout(
+        TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^{
+          return state->GetLastCommittedURL() == expected_url &&
+                 !state->IsLoading();
+        });
+  }
+
+  // URL of the victim page registered by `LoadVictimThenAttackerPage()`.
+  GURL VictimUrl() { return page_helper_->GetUrlForId(kVictimPageId); }
+
+  // URL of the attacker page registered by `LoadVictimThenAttackerPage()`.
+  GURL AttackerUrl() { return page_helper_->GetUrlForId(kAttackerPageId); }
+
+  // Configures `fake_web_state()` as a visible HTML page with a
+  // `FakeNavigationManager` committed to `committed_item`. Returns the raw
+  // `FakeNavigationManager*` owned by `fake_web_state()`.
+  web::FakeNavigationManager* ConfigureFakeWebStateForNavigation(
+      web::NavigationItem* committed_item) {
+    auto navigation_manager = std::make_unique<web::FakeNavigationManager>();
+    navigation_manager->SetLastCommittedItem(committed_item);
+    web::FakeNavigationManager* navigation_manager_ptr =
+        navigation_manager.get();
+    fake_web_state()->SetNavigationManager(std::move(navigation_manager));
+    fake_web_state()->SetCurrentURL(committed_item->GetURL());
+    fake_web_state()->SetVisibleURL(committed_item->GetURL());
+    fake_web_state()->SetContentsMimeType("text/html");
+    fake_web_state()->WasShown();
+    return navigation_manager_ptr;
+  }
+
+  // Simulates a main-frame navigation committing `committed_item` on
+  // `fake_web_state()`.
+  void CommitFakeNavigation(web::FakeNavigationManager* navigation_manager,
+                            web::NavigationItem* committed_item) {
+    web::FakeNavigationContext context;
+    context.SetWebState(fake_web_state());
+    context.SetUrl(committed_item->GetURL());
+    fake_web_state()->OnNavigationStarted(&context);
+    navigation_manager->SetLastCommittedItem(committed_item);
+    fake_web_state()->SetCurrentURL(committed_item->GetURL());
+    fake_web_state()->SetVisibleURL(committed_item->GetURL());
+    context.SetHasCommitted(true);
+    fake_web_state()->OnNavigationFinished(&context);
+  }
+
+  // Loads a victim page containing `kVictimSecret`, then the cross-origin
+  // `attacker_page`, so that the victim page is the previous history entry
+  // the attacker can return to (e.g. with `history.back()`).
+  void LoadVictimThenAttackerPage(
+      std::unique_ptr<HtmlComponent> attacker_page) {
+    cross_navigation_pages_ = HtmlPage(
+        "Setup",
+        Iframe(TestOrigin::kMain,
+               HtmlPage("Victim", Paragraph(std::string(kVictimSecret))),
+               kVictimPageId),
+        Iframe(TestOrigin::kCrossA, std::move(attacker_page), kAttackerPageId));
+    page_helper_->Build(cross_navigation_pages_);
+    web::test::LoadUrl(web_state(), VictimUrl());
+    ASSERT_TRUE(WaitForCommittedUrl(VictimUrl()));
+    web::test::LoadUrl(web_state(), AttackerUrl());
+    ASSERT_TRUE(WaitForCommittedUrl(AttackerUrl()));
   }
 
   // Runs the PageContextWrapper with a default configuration. Use this when the
@@ -497,10 +642,187 @@ class PageContextWrapperTest : public PlatformTest,
     return captured_response;
   }
 
+  // Loads `main_html`, which holds `iframe_count` iframes, then runs a
+  // throwaway extraction with `config` so the extractor assigns each iframe its
+  // remote token. Waits until the parent frame has processed
+  // `registerAsChildFrameAck` (`FRAME_REGISTERED == 10`) for every iframe. Each
+  // iframe keeps its token across extractions, so later extractions do not race
+  // the wrapper's short registration timeout, and no in-flight watchdog retry
+  // can re-register an iframe's token to a document that commits later.
+  void LoadPageAndWaitForIframeRegistration(
+      const std::string& main_html,
+      size_t iframe_count,
+      const PageContextWrapperConfig& config) {
+    // Commit `about:blank` under a generous timeout so WebKit's processes are
+    // running before `LoadHtml`, whose fixed `kWaitForPageLoadTimeout` waits
+    // can expire on this cold start under coverage instrumentation. `LoadHtml`
+    // skips its own `about:blank` load once the navigation manager has an item.
+    web_state()->GetNavigationManager()->LoadURLWithParams(
+        web::NavigationManager::WebLoadParams(GURL(url::kAboutBlankURL)));
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^bool {
+          return web_state()->GetNavigationManager()->GetLastCommittedItem() &&
+                 !web_state()->IsLoading();
+        }));
+
+    web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                        test_server_.GetURL(kMainPagePath), web_state());
+
+    auto* frames_manager =
+        web_state()->GetWebFramesManager(web::ContentWorld::kIsolatedWorld);
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
+        ^bool {
+          return frames_manager->GetAllWebFrames().size() == iframe_count + 1;
+        }));
+
+    ASSERT_TRUE(RunPageContextWrapperWithConfig(
+                    web_state(), config,
+                    ^(PageContextWrapper* wrapper) {
+                      wrapper.shouldGetAnnotatedPageContent = YES;
+                    })
+                    .has_value());
+    const std::string all_registered_script = base::StrCat(
+        {"(() => {"
+         "  if (!window.__gCrWeb?.hasRegisteredApi("
+         "          'remoteFrameRegistration')) {"
+         "    return false;"
+         "  }"
+         "  const api = "
+         "window.__gCrWeb.getRegisteredApi('remoteFrameRegistration');"
+         "  if (!api.hasProperty('registrationLogbook')) {"
+         "    return false;"
+         "  }"
+         "  const logbook = api.getProperty('registrationLogbook');"
+         "  const iframes = [...document.querySelectorAll('iframe')];"
+         "  return iframes.length === ",
+         base::NumberToString(iframe_count),
+         " && iframes.every(iframe => {"
+         "    const token = "
+         "iframe.getAttribute('__gCrChildFrameRemoteToken');"
+         "    return token && logbook.get(token) === 10;"
+         "  });"
+         "})()"});
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^bool {
+          return [CallJavascript(all_registered_script) isEqual:@YES];
+        }));
+  }
+
+  // Navigates the first iframe to `cross_site_url` via
+  // `contentWindow.location.replace`, which leaves its DOM `src` attribute on
+  // the initial URL and pushes no subframe `WKBackForwardListItem` over
+  // `LoadHtml`'s item. Waits until the navigation commits, so that two iframes
+  // show `cross_site_url`, and `WebFrameBecameUnavailable` evicts
+  // `navigated_remote_token` from `ChildFrameRegistrar`.
+  void NavigateFirstIframeAndWaitForEviction(
+      const GURL& cross_site_url,
+      const autofill::RemoteFrameToken& navigated_remote_token) {
+    CallJavascript(base::StrCat({"window.frames[0].location.replace('",
+                                 cross_site_url.spec(), "'); true;"}));
+
+    autofill::ChildFrameRegistrar* registrar =
+        autofill::ChildFrameRegistrar::FromWebState(web_state());
+    ASSERT_TRUE(registrar);
+    auto* frames_manager =
+        web_state()->GetWebFramesManager(web::ContentWorld::kIsolatedWorld);
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
+        ^bool {
+          if (registrar->LookupChildFrame(navigated_remote_token).has_value()) {
+            return false;
+          }
+          size_t cross_site_frame_count = 0;
+          for (web::WebFrame* frame : frames_manager->GetAllWebFrames()) {
+            if (!frame->IsMainFrame() && frame->GetUrl() == cross_site_url) {
+              ++cross_site_frame_count;
+            }
+          }
+          return cross_site_frame_count == 2;
+        }));
+  }
+
+  // Loads a same-origin iframe at `iframe_top` that holds a password field at
+  // `input_top`, then runs a rich extraction with a screenshot. Expects the
+  // field's translated visible box in the tree and its screenshot redaction box
+  // to both be (25, `expected_y`, 40, 20): the iframe's outer box origin
+  // (20, `iframe_top`) offsets the field at local (5, `input_top`) once.
+  void ExpectIframePasswordRedactionBoxAt(int iframe_top,
+                                          int input_top,
+                                          int expected_y) {
+    base::test::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitAndEnableFeature(
+        kPageContextScreenshotPasswordRedaction);
+
+    auto child_page = HtmlPage(
+        "Password Child",
+        RawHtml(base::StringPrintf(
+            "<style>html, body { margin: 0; padding: 0; }</style>"
+            "<input type='password' value='secret' style='position: "
+            "absolute; left: 5px; top: %dpx; width: 40px; height: 20px; "
+            "margin: 0; padding: 0; border: none;'>",
+            input_top)));
+    auto page_structure = HtmlPage(
+        "Main Frame",
+        RawHtml(base::StringPrintf(
+            "<style>"
+            "html, body { margin: 0; padding: 0; }"
+            "iframe { position: absolute; left: 20px; top: %dpx; width: "
+            "70px; height: 60px; border: none; margin: 0; padding: 0; }"
+            "</style>",
+            iframe_top)),
+        Iframe(TestOrigin::kMain, std::move(child_page), "iframe_same"));
+
+    std::string main_html = page_helper_->Build(page_structure);
+    web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                        test_server_.GetURL(kMainPagePath), web_state());
+
+    auto* frames_manager = web_state()->GetWebFramesManager(
+        extractor_feature()->GetSupportedContentWorld());
+    ASSERT_TRUE(
+        base::test::ios::WaitUntilConditionOrTimeout(base::Seconds(5), ^{
+          return frames_manager->GetAllWebFrames().size() == 2;
+        }));
+
+    PageContextWrapperConfig config =
+        PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+
+    __block PageContextWrapper* captured_wrapper = nil;
+    PageContextWrapperCallbackResponse response =
+        RunPageContextWrapperWithConfig(
+            web_state(), config, ^(PageContextWrapper* wrapper) {
+              captured_wrapper = wrapper;
+              wrapper.shouldGetAnnotatedPageContent = YES;
+              wrapper.shouldGetSnapshot = YES;
+            });
+
+    ASSERT_TRUE(response.has_value());
+    const optimization_guide::proto::ContentNode* password_node =
+        FindFirstFormControlNode(
+            response.value()->annotated_page_content().root_node());
+    ASSERT_TRUE(password_node);
+
+    const optimization_guide::proto::BoundingRect& visible =
+        password_node->content_attributes().geometry().visible_bounding_box();
+    EXPECT_EQ(visible.x(), 25);
+    EXPECT_EQ(visible.y(), expected_y);
+    EXPECT_EQ(visible.width(), 40);
+    EXPECT_EQ(visible.height(), 20);
+
+    const std::vector<RedactionBoxEntry>& redaction_boxes =
+        [captured_wrapper grafterForTesting]
+            .universal_bounding_boxes_for_redaction();
+    ASSERT_EQ(redaction_boxes.size(), 1u);
+    const CGRect& redaction_box = redaction_boxes[0].visible_box;
+    EXPECT_EQ(redaction_box.origin.x, 25);
+    EXPECT_EQ(redaction_box.origin.y, expected_y);
+    EXPECT_EQ(redaction_box.size.width, 40);
+    EXPECT_EQ(redaction_box.size.height, 20);
+  }
+
   web::FakeWebClient* GetWebClient() {
     return static_cast<web::FakeWebClient*>(web_client_.Get());
   }
-  bool IsRefactored() { return GetParam(); }
   web::WebState* web_state() { return web_state_.get(); }
   PageContextExtractorJavaScriptFeature* extractor_feature() {
     return PageContextExtractorJavaScriptFeature::GetInstance();
@@ -508,6 +830,7 @@ class PageContextWrapperTest : public PlatformTest,
   FakeWebStateForFailureTest* fake_web_state() { return fake_web_state_.get(); }
 
   void TearDown() override {
+    ios::provider::test::SetProtectedUrlForTesting(false);
     autofill_manager_injector_.reset();
     PlatformTest::TearDown();
   }
@@ -519,12 +842,16 @@ class PageContextWrapperTest : public PlatformTest,
   base::ScopedTempDir temp_dir_;
   std::unique_ptr<TestProfileIOS> profile_;
   std::unique_ptr<web::WebState> web_state_;
+  // Pages registered by `LoadVictimThenAttackerPage()`. The test servers'
+  // request handlers are keyed by these components, so they must outlive the
+  // servers (hence declared before them).
+  std::unique_ptr<HtmlComponent> cross_navigation_pages_;
+  std::unique_ptr<PageContext> page_helper_;
   net::EmbeddedTestServer test_server_;
   net::EmbeddedTestServer xorigin_test_server_;
   net::EmbeddedTestServer xorigin_test_server_b_;
   net::EmbeddedTestServer xorigin_test_server_c_;
   std::unique_ptr<FakeWebStateForFailureTest> fake_web_state_;
-  std::unique_ptr<PageContext> page_helper_;
   std::unique_ptr<PrefService> prefs_;
   std::unique_ptr<autofill::TestAutofillClientIOS> autofill_client_;
   AutofillAgent* autofill_agent_;
@@ -552,7 +879,7 @@ class PageContextWrapperTest : public PlatformTest,
 //      |   | Iframe 2 (Origin M)      |   |
 //      |   +--------------------------+   |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest, PopulatePageContext) {
+TEST_F(PageContextWrapperTest, PopulatePageContext) {
   // Define the page structure using building blocks.
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
@@ -690,7 +1017,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext) {
 // reflected by light-DOM APIs (Element.innerText / TreeWalker), so extraction
 // must explicitly traverse the shadow boundary; closed shadow roots are
 // inaccessible from script and must be excluded.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithShadowDom) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithShadowDom) {
   auto page_structure =
       HtmlPage("Shadow", RawHtml("<p>light-dom text</p>"
                                  "<div id=\"open-host\" role=\"region\">"
@@ -751,7 +1078,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithShadowDom) {
 
 // Tests that the completion callback is called even when no async fields are
 // requested.
-TEST_P(PageContextWrapperTest, PopulatePageContext_NoFieldsRequested) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_NoFieldsRequested) {
   auto page_structure = HtmlPage("No Fields", Paragraph("Hello"));
 
   std::string main_html = page_helper_->Build(page_structure);
@@ -776,7 +1103,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_NoFieldsRequested) {
 
 // Tests that the page context is correctly populated with the page content as a
 // PDF.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithPDFVerification) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithPDFVerification) {
   auto page_structure = HtmlPage("", Paragraph("Hello PDF"));
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -806,7 +1133,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithPDFVerification) {
 
 // Tests that the page context is correctly populated with a snapshot of the
 // page.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithSnapshotVerification) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithSnapshotVerification) {
   auto page_structure = HtmlPage("", Paragraph("Hello Snapshot"));
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -846,7 +1173,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithSnapshotVerification) {
 // Tests that the visible web viewport rect properly insets by
 // adjustedContentInset, falls back to view bounds when insets are excessive,
 // and handles nil or empty views gracefully.
-TEST_P(PageContextWrapperTest, VisibleWebViewportRect) {
+TEST_F(PageContextWrapperTest, VisibleWebViewportRect) {
   PageContextWrapper* wrapper =
       [[PageContextWrapper alloc] initWithWebState:fake_web_state()
                                 completionCallback:base::DoNothing()];
@@ -892,7 +1219,7 @@ TEST_P(PageContextWrapperTest, VisibleWebViewportRect) {
 // Tests that the page context can take a snapshot of the page with specified
 // text highlighted. Verifies that highlighting was applied in both the
 // DOM and in the snapshot.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithTextHighlighting) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithTextHighlighting) {
   auto page_structure = HtmlPage("", Paragraph("Hello Highlight"));
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -940,7 +1267,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithTextHighlighting) {
 }
 
 // Tests that anchor tags are correctly extracted when the feature is enabled.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithAnchors) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithAnchors) {
   auto page_structure =
       HtmlPage("", RawHtml("<a href=\"http://foo.com\">foo</a>"));
   std::string main_html = page_helper_->Build(page_structure);
@@ -984,12 +1311,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAnchors) {
 }
 
 // Tests that ARIA-based custom form controls are correctly extracted.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Rich Extraction not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
   auto page_structure = HtmlPage(
       "",
       RawHtml(
@@ -1054,7 +1376,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     }
   }
 
-  ASSERT_EQ(form_controls.size(), 11u);
+  ASSERT_EQ(form_controls.size(), 10u);
 
   // 1. checkbox
   // <div id="ctrl1" role="checkbox" aria-checked="true" aria-required="true"
@@ -1082,6 +1404,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_FALSE(data.is_required());
     EXPECT_TRUE(data.is_readonly());
     EXPECT_EQ(data.placeholder(), "Enter text");
+    EXPECT_FALSE(ctrl.content_attributes().has_interaction_info());
   }
 
   // 3. switch
@@ -1123,24 +1446,14 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_EQ(data.placeholder(), "Search...");
   }
 
-  // 6. combobox
-  // <div id="ctrl6" role="combobox" aria-placeholder="Select..." ...>
-  {
-    const auto& ctrl = form_controls[5];
-    const auto& data = ctrl.content_attributes().form_control_data();
-    EXPECT_EQ(data.form_control_type(),
-              optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT);
-    EXPECT_FALSE(data.is_checked());
-    EXPECT_FALSE(data.is_required());
-    EXPECT_FALSE(data.is_readonly());
-    EXPECT_EQ(data.placeholder(), "Select...");
-  }
+  // Note: ctrl6 (<div role="combobox">) is intentionally not emitted as a form
+  // control, matching Blink's behavior for non-native role="combobox".
 
-  // 7. menuitemcheckbox (aria-required not supported)
+  // 6. menuitemcheckbox (aria-required not supported)
   // <div id="ctrl7" role="menuitemcheckbox" aria-required="true"
   // aria-checked="true" ...>
   {
-    const auto& ctrl = form_controls[6];
+    const auto& ctrl = form_controls[5];
     const auto& data = ctrl.content_attributes().form_control_data();
     EXPECT_EQ(data.form_control_type(),
               optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_CHECKBOX);
@@ -1149,11 +1462,11 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_FALSE(data.is_readonly());
   }
 
-  // 8. menuitemradio (aria-required not supported)
+  // 7. menuitemradio (aria-required not supported)
   // <div id="ctrl8" role="menuitemradio" aria-required="true"
   // aria-checked="true" ...>
   {
-    const auto& ctrl = form_controls[7];
+    const auto& ctrl = form_controls[6];
     const auto& data = ctrl.content_attributes().form_control_data();
     EXPECT_EQ(data.form_control_type(),
               optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_RADIO);
@@ -1162,10 +1475,10 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_FALSE(data.is_readonly());
   }
 
-  // 9. checkbox (aria-checked="undefined" evaluates to false)
+  // 8. checkbox (aria-checked="undefined" evaluates to false)
   // <div id="ctrl9" role="checkbox" aria-checked="undefined" ...>
   {
-    const auto& ctrl = form_controls[8];
+    const auto& ctrl = form_controls[7];
     const auto& data = ctrl.content_attributes().form_control_data();
     EXPECT_EQ(data.form_control_type(),
               optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_CHECKBOX);
@@ -1174,11 +1487,11 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_FALSE(data.is_readonly());
   }
 
-  // 10. checkbox (case normalization: aria-required="TRUE",
+  // 9. checkbox (case normalization: aria-required="TRUE",
   // aria-checked="TRUE") <div id="ctrl10" role="checkbox" aria-required="TRUE"
   // aria-checked="TRUE" ...>
   {
-    const auto& ctrl = form_controls[9];
+    const auto& ctrl = form_controls[8];
     const auto& data = ctrl.content_attributes().form_control_data();
     EXPECT_EQ(data.form_control_type(),
               optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_CHECKBOX);
@@ -1187,21 +1500,179 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithAriaCustomFormControls) {
     EXPECT_FALSE(data.is_readonly());
   }
 
-  // 11. textbox (case normalization: aria-readonly="TRUE")
+  // 10. textbox (case normalization: aria-readonly="TRUE")
   // <span id="ctrl11" role="textbox" aria-readonly="TRUE" ...>
   {
-    const auto& ctrl = form_controls[10];
+    const auto& ctrl = form_controls[9];
     const auto& data = ctrl.content_attributes().form_control_data();
     EXPECT_EQ(data.form_control_type(),
               optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT);
     EXPECT_FALSE(data.is_checked());
     EXPECT_FALSE(data.is_required());
     EXPECT_TRUE(data.is_readonly());
+    EXPECT_FALSE(ctrl.content_attributes().has_interaction_info());
+  }
+}
+
+// Tests that explicit datalist association and aria-autocomplete tokens are
+// extracted into FormControlData, including negative/filtering cases and
+// same-origin iframes.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_ExplicitAutocompleteSignals) {
+  auto page_structure = HtmlPage(
+      "",
+      RawHtml(
+          "<datalist id=\"fruits\"><option value=\"Apple\"></option>"
+          "</datalist>"
+          "<div id=\"not-a-datalist\"></div>"
+          "<input name=\"datalist\" type=\"text\" list=\"fruits\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"missing_datalist\" type=\"text\" "
+          "list=\"does-not-exist\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"non_datalist\" type=\"text\" list=\"not-a-datalist\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"password_datalist\" type=\"password\" list=\"fruits\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"range_datalist\" type=\"range\" list=\"fruits\" "
+          "aria-autocomplete=\"list\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"number_autocomplete\" type=\"number\" "
+          "aria-autocomplete=\"list\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"inline\" type=\"text\" aria-autocomplete=\"inline\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"none\" type=\"text\" aria-autocomplete=\"none\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"invalid\" type=\"text\" "
+          "aria-autocomplete=\"invalid\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"whitespace\" type=\"text\" "
+          "aria-autocomplete=\"   \" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<input name=\"button\" type=\"button\" value=\"Click\" "
+          "aria-autocomplete=\"list\" "
+          "style=\"display:block;width:10px;height:10px;\">"
+          "<textarea name=\"textarea\" aria-autocomplete=\" BOTH \" "
+          "style=\"display:block;width:10px;height:10px;\"></textarea>"
+          "<span id=\"aria_textbox\" role=\"textbox\" "
+          "aria-autocomplete=\"list\" "
+          "style=\"display:block;width:10px;height:10px;\">Textbox</span>"
+          "<div id=\"aria_searchbox\" role=\"searchbox\" "
+          "aria-autocomplete=\"inline\" "
+          "style=\"display:block;width:10px;height:10px;\">Search</div>"
+          "<div id=\"aria_combobox\" role=\"combobox\" "
+          "aria-autocomplete=\"both\" "
+          "style=\"display:block;width:10px;height:10px;\">Combo</div>"
+          "<div id=\"aria_checkbox\" role=\"checkbox\" "
+          "aria-autocomplete=\"list\" "
+          "style=\"display:block;width:10px;height:10px;\">Check</div>"),
+      Iframe(
+          TestOrigin::kMain,
+          HtmlPage(
+              "Child",
+              RawHtml("<datalist id=\"iframe_fruits\"><option value=\"Apple\">"
+                      "</option></datalist>"
+                      "<input name=\"iframe_datalist\" type=\"text\" "
+                      "list=\"iframe_fruits\" "
+                      "style=\"display:block;width:10px;height:10px;\">")),
+          "datalist_iframe"));
+  std::string main_html = page_helper_->Build(page_structure);
+
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response.value()->has_annotated_page_content());
+
+  std::vector<optimization_guide::proto::ContentNode> form_controls;
+  auto collect =
+      [&](auto&& self,
+          const optimization_guide::proto::ContentNode& node) -> void {
+    if (node.content_attributes().attribute_type() ==
+        optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL) {
+      form_controls.push_back(node);
+    }
+    for (const auto& child : node.children_nodes()) {
+      self(self, child);
+    }
+  };
+  collect(collect, response.value()->annotated_page_content().root_node());
+
+  struct ExpectedControl {
+    std::string_view name;
+    optimization_guide::proto::FormControlType type;
+    bool has_datalist;
+    bool has_aria_autocomplete;
+    optimization_guide::proto::AriaAutocomplete aria_autocomplete;
+  };
+  static constexpr auto kExpected = std::to_array<ExpectedControl>({
+      {"datalist", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT,
+       true, false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"missing_datalist",
+       optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT, false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"non_datalist", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT,
+       false, false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"password_datalist",
+       optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_PASSWORD, false,
+       false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"range_datalist",
+       optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_RANGE, true, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"number_autocomplete",
+       optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_NUMBER, false, true,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_LIST},
+      {"inline", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT, false,
+       true, optimization_guide::proto::ARIA_AUTOCOMPLETE_INLINE},
+      {"none", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT, false,
+       true, optimization_guide::proto::ARIA_AUTOCOMPLETE_NONE},
+      {"invalid", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT,
+       false, false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"whitespace", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT,
+       false, false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"button", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_BUTTON,
+       false, false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"textarea", optimization_guide::proto::FORM_CONTROL_TYPE_TEXT_AREA,
+       false, true, optimization_guide::proto::ARIA_AUTOCOMPLETE_BOTH},
+      {"", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT, false, true,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_LIST},
+      {"", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_SEARCH, false,
+       true, optimization_guide::proto::ARIA_AUTOCOMPLETE_INLINE},
+      {"", optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_CHECKBOX, false,
+       false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"iframe_datalist",
+       optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT, true, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+  });
+
+  ASSERT_EQ(form_controls.size(), kExpected.size());
+  for (size_t i = 0; i < kExpected.size(); ++i) {
+    const auto& expected = kExpected[i];
+    SCOPED_TRACE(testing::Message()
+                 << "index=" << i << " name=" << expected.name);
+    ASSERT_TRUE(form_controls[i].content_attributes().has_form_control_data());
+    const auto& data =
+        form_controls[i].content_attributes().form_control_data();
+    EXPECT_EQ(data.form_control_type(), expected.type);
+    EXPECT_EQ(data.field_name(), expected.name);
+    EXPECT_TRUE(data.has_has_datalist());
+    EXPECT_EQ(data.has_datalist(), expected.has_datalist);
+    EXPECT_EQ(data.has_aria_autocomplete(), expected.has_aria_autocomplete);
+    EXPECT_EQ(data.aria_autocomplete(), expected.aria_autocomplete);
   }
 }
 
 // Tests that the wrapper records a screenshot failure as blocking.
-TEST_P(PageContextWrapperTest, PopulatePageContext_SnapshotFailure) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_SnapshotFailure) {
   base::HistogramTester histogram_tester;
 
   fake_web_state()->WasShown();
@@ -1227,7 +1698,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_SnapshotFailure) {
 // Tests that `SnapshotCachePolicy` (`kUseCacheWhenHidden`,
 // `kCaptureWhenVisibleOrUncached`, and `kBypassCache`) controls snapshot
 // retrieval and capture for a hidden WebState.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_SnapshotCachePolicy_HiddenWebState) {
   using Policy = PageContextWrapperConfig::SnapshotCachePolicy;
   UIImage* live_image = UIImageWithSizeAndSolidColor(
@@ -1282,7 +1753,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the wrapper correctly handles a failure in inner text generation.
-TEST_P(PageContextWrapperTest, PopulatePageContext_InnerTextFailure) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_InnerTextFailure) {
   PageContextWrapperCallbackResponse captured_response =
       RunPageContextWrapper(fake_web_state(), ^(PageContextWrapper* wrapper) {
         wrapper.shouldGetInnerText = YES;
@@ -1296,7 +1767,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_InnerTextFailure) {
 
 // Tests that the wrapper correctly handles a force detach signal from the
 // JavaScript feature.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ForceDetach) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_ForceDetach) {
   auto page_structure = HtmlPage("", Paragraph("Hello"));
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -1324,7 +1795,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ForceDetach) {
 // Tests that the wrapper correctly times out if the async operations take too
 // long. Keep the extraction busy by using an infinite while loop as the should
 // detach script.
-TEST_P(PageContextWrapperTest, TimeoutVerification) {
+TEST_F(PageContextWrapperTest, TimeoutVerification) {
   auto page_structure = HtmlPage("", Paragraph("Hello"));
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -1351,7 +1822,7 @@ TEST_P(PageContextWrapperTest, TimeoutVerification) {
 }
 
 // Tests that the wrapper correctly handles a failure in PDF generation.
-TEST_P(PageContextWrapperTest, PopulatePageContext_PDFGenerationFailure) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_PDFGenerationFailure) {
   PageContextWrapperCallbackResponse captured_response =
       RunPageContextWrapper(fake_web_state(), ^(PageContextWrapper* wrapper) {
         wrapper.shouldGetFullPagePDF = YES;
@@ -1363,7 +1834,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_PDFGenerationFailure) {
 }
 
 // Tests that the wrapper correctly handles a failure in APC generation.
-TEST_P(PageContextWrapperTest, PopulatePageContext_APCGenerationFailure) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_APCGenerationFailure) {
   PageContextWrapperCallbackResponse captured_response =
       RunPageContextWrapper(fake_web_state(), ^(PageContextWrapper* wrapper) {
         wrapper.shouldGetAnnotatedPageContent = YES;
@@ -1375,7 +1846,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_APCGenerationFailure) {
 }
 
 // Tests that the wrapper correctly handles an unextractable page.
-TEST_P(PageContextWrapperTest, PopulatePageContext_NotExtractable) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_NotExtractable) {
   fake_web_state()->SetVisibleURL(GURL("chrome://version"));
 
   PageContextWrapperCallbackResponse captured_response =
@@ -1391,7 +1862,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_NotExtractable) {
 
 // Tests that the wrapper correctly blocks extraction on unsafe pages when
 // `block_unsafe_pages` is enabled in config.
-TEST_P(PageContextWrapperTest, PopulatePageContext_UnsafePageBlocked) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_UnsafePageBlocked) {
   page_helper_->StartAllServers();
   GURL dangerous_url = test_server_.GetURL("/dangerous.html");
   web::test::LoadHtml(@"<html><body>Safe content</body></html>", dangerous_url,
@@ -1405,7 +1876,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_UnsafePageBlocked) {
 
   PageContextWrapperConfig config =
       PageContextWrapperConfigBuilder()
-          .SetUseRefactoredExtractor(IsRefactored())
           .Build();
 
   base::test::TestFuture<PageContextWrapperCallbackResponse> future;
@@ -1424,9 +1894,43 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_UnsafePageBlocked) {
             PageContextWrapperError::kPageUnsafeError);
 }
 
+// Tests that the wrapper blocks a page that becomes unsafe after extraction has
+// started.
+TEST_F(PageContextWrapperTest, PopulatePageContext_PageBecomesUnsafe) {
+  page_helper_->StartAllServers();
+  GURL dangerous_url = test_server_.GetURL("/dangerous.html");
+  web::test::LoadHtml(@"<html><body>Safe content</body></html>", dangerous_url,
+                      web_state());
+  SafeBrowsingUrlAllowList::CreateForWebState(web_state());
+
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder()
+          .Build();
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  PageContextWrapper* wrapper =
+      [[PageContextWrapper alloc] initWithWebState:web_state()
+                                            config:config
+                                completionCallback:future.GetCallback()];
+  [wrapper setShouldGetAnnotatedPageContent:YES];
+  [wrapper populatePageContextFieldsAsync];
+
+  // The pre-extraction check has passed; mark the page unsafe mid-extraction.
+  SafeBrowsingUrlAllowList::FromWebState(web_state())
+      ->AddPendingUnsafeNavigationDecision(
+          dangerous_url,
+          safe_browsing::SBThreatType::SB_THREAT_TYPE_URL_MALWARE);
+
+  PageContextWrapperCallbackResponse captured_response = future.Take();
+
+  ASSERT_FALSE(captured_response.has_value());
+  EXPECT_EQ(captured_response.error(),
+            PageContextWrapperError::kPageUnsafeError);
+}
+
 // Tests that the wrapper correctly handles an unextractable page due to MIME
 // type (zip).
-TEST_P(PageContextWrapperTest, PopulatePageContext_NotExtractable_Zip) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_NotExtractable_Zip) {
   fake_web_state()->SetVisibleURL(GURL("https://example.com/file.zip"));
   fake_web_state()->SetContentsMimeType("application/zip");
 
@@ -1451,7 +1955,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_NotExtractable_Zip) {
 //      |   +--------------------------+   |
 //      |                                  |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest, PopulatePageContextWithCrossOriginFrame) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithCrossOriginFrame) {
   auto page_structure =
       HtmlPage("Main Cross Origin", Paragraph("Main frame cross-origin text"),
                Iframe(TestOrigin::kCrossA,
@@ -1541,7 +2045,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithCrossOriginFrame) {
 //      |   +--------------------------+   |
 //      |                                  |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContextWithNestedSameCrossOriginFrame) {
   auto page_structure = HtmlPage(
       "Main Cross Origin", Paragraph("Main frame cross-origin text"),
@@ -1625,7 +2129,7 @@ TEST_P(PageContextWrapperTest,
 //      |   +--------------------------+   |
 //      |                                  |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContextWithNestedDifferentCrossOriginFrame) {
   auto page_structure = HtmlPage(
       "Main Cross Origin", Paragraph("Main frame cross-origin text"),
@@ -1724,7 +2228,7 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the wrapper correctly handles a destroyed WebState during a forced
 // snapshot update.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_WebStateDestroyedDuringForcedSnapshot) {
   fake_web_state()->WasHidden();
 
@@ -1747,7 +2251,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the wrapper correctly handles a destroyed WebState.
-TEST_P(PageContextWrapperTest, PopulatePageContext_WebStateDestroyed) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_WebStateDestroyed) {
   PageContextWrapperCallbackResponse captured_response =
       RunPageContextWrapper(fake_web_state(), ^(PageContextWrapper* wrapper) {
         wrapper.shouldGetSnapshot = YES;
@@ -1767,7 +2271,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_WebStateDestroyed) {
 
 // Tests that the page context correctly handles data URL iframes by truncating
 // them.
-TEST_P(PageContextWrapperTest, PopulatePageContext_DataURL) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_DataURL) {
   const std::string data_url = "data:text/html,<p>Hello Data</p>";
   auto page_structure =
       HtmlPage("Main", Paragraph("Hello Main"), Iframe(data_url));
@@ -1807,7 +2311,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_DataURL) {
 
 // Tests that an iframe with a data URL is treated as cross-origin (opaque
 // origin).
-TEST_P(PageContextWrapperTest, PopulatePageContext_DataURLIframe) {
+TEST_F(PageContextWrapperTest, PopulatePageContext_DataURLIframe) {
   const std::string data_iframe_content =
       "<html><body><p>Data Iframe</p></body></html>";
   const std::string data_iframe_url = "data:text/html," + data_iframe_content;
@@ -1875,7 +2379,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_DataURLIframe) {
 // Tests that SVG anchor tags are correctly extracted which are special anchors
 // that have a .href that isn't a string which require special
 // handling. This is to validate that http://crbug.com/475208453 is fixed.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithSVGAnchors) {
+TEST_F(PageContextWrapperTest, PopulatePageContextWithSVGAnchors) {
   auto page_structure = HtmlPage(
       "", RawHtml("<svg width=\"200\" height=\"40\">"
                   "  <a href=\"http://example.com\">"
@@ -1931,13 +2435,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithSVGAnchors) {
 //      |   +--------------------------+   |
 //      |                                  |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContextWithNestedDifferentCrossOriginFrame_GraftingEnabled) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Main Cross Origin", Paragraph("Main frame cross-origin text"),
       Iframe(TestOrigin::kCrossA,
@@ -2044,13 +2543,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the grafter correctly handles unregistered frame content.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContextWithOrphanFrame_GraftingEnabled) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Main Title", Paragraph("Main frame text"),
       Iframe(TestOrigin::kCrossA,
@@ -2182,13 +2676,8 @@ TEST_P(PageContextWrapperTest,
 //      |   | Iframe C (Origin B)      |   |
 //      |   +--------------------------+   |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContextWithComplexFrameTree_GraftingEnabled) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
       Iframe(
@@ -2357,12 +2846,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests extraction when the registration of a cross-origin frame fails.
-TEST_P(PageContextWrapperTest, PopulatePageContextWithRegistrationFailure) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContextWithRegistrationFailure) {
   auto page_structure =
       HtmlPage("Main", Paragraph("Main frame text"),
                Iframe(TestOrigin::kCrossA,
@@ -2474,12 +2958,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContextWithRegistrationFailure) {
 //      |   |   - P ("Child frame 3")  |   |
 //      |   +--------------------------+   |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Rich Extraction not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction) {
   auto page_structure = HtmlPage(
       "Test Title",
       RawHtml(
@@ -2820,12 +3299,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction) {
 //      |   |   +------------------+   |   |
 //      |   +--------------------------+   |
 //      +----------------------------------+
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_NestedSameCrossOriginFrame) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Main Frame", Paragraph("Main frame text"),
       Iframe(
@@ -2997,12 +3472,8 @@ TEST_P(PageContextWrapperTest,
 // Tests that when populating for rich extraction, a valid child frame is
 // grafted into the main frame, while a child frame without a LocalFrameToken
 // (std::nullopt) is dropped and not appended to the root node.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulateForRichExtraction_ChildFrameWithoutTokenDropped) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   PageContextWrapperConfig config =
       PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
 
@@ -3162,12 +3633,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the ancestor mapping is correct.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_AncestorMapping) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("Pruning Test",
                RawHtml("<ul><li>Child 1</li><li>Child 2</li></ul>"
@@ -3225,11 +3692,7 @@ TEST_P(PageContextWrapperTest,
 // - Visible containers with invisible content are KEPT.
 // - Invisible containers with no visible content are PRUNED.
 // - Invisible leaf nodes (Img, Input) are SKIPPED.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Visibility) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "Visibility logic is improved in the refactored version";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Visibility) {
   auto page_structure = HtmlPage(
       "RichExtraction_Visibility",
       // 1. Invisible Container with Visible Content -> KEPT
@@ -3317,13 +3780,52 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Visibility) {
   ASSERT_EQ(child4.children_nodes_size(), 0);
 }
 
-// Tests that styles in a same-origin iframe are computed correctly.
-TEST_P(PageContextWrapperTest,
-       PopulatePageContext_RichExtraction_Visibility_OnSameOriginIframe) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "Refactored version only";
-  }
+// Tests that `visibility:collapse` hides content like `visibility:hidden`, so
+// text the user can't see isn't sent as page content (matching Blink, which
+// only extracts `visibility:visible` content).
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_RichExtraction_VisibilityCollapse) {
+  auto page_structure = HtmlPage(
+      "RichExtraction_VisibilityCollapse",
+      RawHtml("<div style='visibility:collapse'>Collapsed div text</div>"),
+      RawHtml("<table>"
+              "<tr style='visibility:collapse'><td>Collapsed row text</td></tr>"
+              "<tr><td>Visible row text</td></tr>"
+              "</table>"),
+      RawHtml("<input type='text' value='collapsed input' "
+              "style='visibility:collapse'>"),
+      RawHtml("<div style='visibility:collapse'><p "
+              "style='visibility:visible'>Visible paragraph in collapsed "
+              "div</p></div>"));
 
+  std::string main_html = page_helper_->Build(page_structure);
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_TRUE(response.has_value());
+  const auto& root_node =
+      response.value()->annotated_page_content().root_node();
+
+  std::vector<std::string> annotated_texts;
+  AppendAnnotatedText(root_node, annotated_texts);
+  EXPECT_THAT(annotated_texts,
+              testing::UnorderedElementsAre("Visible row text",
+                                            "Visible paragraph in collapsed "
+                                            "div"));
+  EXPECT_EQ(FindFirstFormControlNode(root_node), nullptr);
+}
+
+// Tests that styles in a same-origin iframe are computed correctly.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_RichExtraction_Visibility_OnSameOriginIframe) {
   // Use srcdoc to define same-origin content inline.
   // 1. Hidden Div (display: none) -> Should be strictly skipped/rejected.
   // 2. Visible Div (visibility: visible) -> Content should be extracted.
@@ -3380,12 +3882,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the extraction logic respects the maximum recursion depth limit.
 // Nested frames beyond the limit should not be extracted.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_DepthLimit_Saturation) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "Depth tracking is improved in the refactored version";
-  }
-
   // Create a deeply nested structure of DIVs to test the depth limit.
   // We want to exceed the limit slightly.
   //
@@ -3460,12 +3958,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that no truncation takes place below the depth limit.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_DepthLimit_BelowSaturation) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "Depth tracking is improved in the refactored version";
-  }
-
   // Create a deeply nested structure of DIVs to test the depth limit.
   // We want to be slighly below the limit so no truncation occurs.
   //
@@ -3546,12 +4040,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that text transforms and masking are applied correctly.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_Text_PasswordMaskingAndTransforms) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "RichExtraction_Text_PasswordMaskingAndTransforms",
       RawHtml("<div style='text-transform: uppercase'>uppercase</div>"),
@@ -3611,12 +4101,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests text extraction with collapsible whitespaces where whitespaces are
 // collapsed in normal whitespace but preserved in pre and pre-line.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_Text_CollapsibleWhitespaces) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("RichExtraction_Text_CollapsibleWhitespaces",
                // Should be pruned (normal whitespace collapsing)
@@ -3664,12 +4150,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests text extraction with collapsible newlines where newlines are collapsed
 // with normal whitespace styles but preserved in pre and pre-line.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_Text_CollapsibleNewlines) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("RichExtraction_Text_CollapsibleNewlines",
                // Should be pruned (normal whitespace collapsing)
@@ -3718,12 +4200,8 @@ TEST_P(PageContextWrapperTest,
 // tree. Layout: Main (M) -> Frame 1 (A) -> Frame 2 (A) -> Frame 3 (B) -> Frame
 // 4 (C) -> Frame 5 (M). This verifies that each frame has its own map of dom
 // node ids, even when they are on the same origin.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_DomeNodeId_ComplexFrameNesting) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   // Layout: Main (M) -> Frame 1 (A) -> Frame 2 (A) -> Frame 3 (B) -> Frame 4
   // (C) -> Frame 5 (M)
   auto page_structure = HtmlPage(
@@ -3902,11 +4380,7 @@ TEST_P(PageContextWrapperTest,
 //      |   |   "Cross origin text"    |          |
 //      |   +--------------------------+          |
 //      +-----------------------------------------+
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_FrameInteractionInfo) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_FrameInteractionInfo) {
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
       Iframe(TestOrigin::kMain,
@@ -4037,12 +4511,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_FrameInteractionInfo) {
 }
 
 // Tests focus extraction across frame boundaries.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_FrameData_FocusedNodeIdsMultipleFrames) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // Create a page where focusing an element in an iframe should also make
   // that iframe the focused element in the main frame.
   auto page_structure = HtmlPage(
@@ -4141,12 +4611,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the page interaction info is correctly populated for the main
 // frame.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PageInteractionInfo) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure =
       HtmlPage("Main", RawHtml("<input id='myInput' type='text'>"));
   std::string main_html = page_helper_->Build(page_structure);
@@ -4179,13 +4645,9 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that interactive nodes (focused) are forced into the APC tree even if
 // they are generic containers that would normally be flattened.
-TEST_P(
+TEST_F(
     PageContextWrapperTest,
     PopulatePageContext_RichExtraction_GenericContainer_IncludeInteractiveNodes) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // A generic div is usually skipped (flattened) by the extraction logic.
   // Giving it tabindex='-1' makes it focusable.
   // We focus it, so it SHOULD be included in the tree as a CONTAINER with the
@@ -4240,12 +4702,8 @@ TEST_P(
 
 // Tests that tags with annotated roles (e.g. <main>, <header>, <article>)
 // are correctly identified as generic containers.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_GenericContainer_AnnotatedRoles) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // A generic div is usually flattened. But <main> has an annotated role
   // (kMain) so it should be preserved as a container.
   auto page_structure =
@@ -4287,11 +4745,7 @@ TEST_P(PageContextWrapperTest,
             "Target");
 }
 
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Size) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Size) {
   auto page_structure =
       HtmlPage("RichExtraction_Text_Size",
                RawHtml("<div style=\"font-size: 16px\">"
@@ -4351,11 +4805,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Size) {
 }
 
 // Tests that the wrapper correctly extracts Viewport Geometry.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ViewportGeometry) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ViewportGeometry) {
   // Set a page that will have a viewport with a surface bigger than 0.
   auto page_structure = HtmlPage("Viewport", Paragraph("Testing Viewport"));
   std::string main_html = page_helper_->Build(page_structure);
@@ -4618,8 +5068,7 @@ CGSize ScreenshotSizeInPoints(const std::string& encoded_png,
 
 }  // namespace
 
-// Test fixture for the viewport-aligned annotated page content geometry, which
-// only the refactored extractor produces.
+// Test fixture for the viewport-aligned annotated page content geometry.
 class PageContextWrapperViewportGeometryTest : public PageContextWrapperTest {
  protected:
   // Modes in which a test page renders.
@@ -4836,7 +5285,7 @@ class PageContextWrapperViewportGeometryTest : public PageContextWrapperTest {
 // Tests that the root node of a short standards-mode page covers the viewport
 // rather than the `body` box inset by its margins, and that the viewport
 // geometry is the layout viewport shown in the screenshot.
-TEST_P(PageContextWrapperViewportGeometryTest, ShortPageRootCoversViewport) {
+TEST_F(PageContextWrapperViewportGeometryTest, ShortPageRootCoversViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(kShortPageBody, DocumentMode::kStandards));
   // `body` is inset by its default margins, so its box is not the viewport.
@@ -4877,7 +5326,7 @@ TEST_P(PageContextWrapperViewportGeometryTest, ShortPageRootCoversViewport) {
 
 // Tests that the root node of a single-page app whose content is all
 // `position: fixed` covers the viewport even though `body` has no height.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        FixedOnlyPageRootCoversViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(FixedOnlyPageBody(), DocumentMode::kStandards));
@@ -4909,7 +5358,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 
 // Tests that the root node of a single-page app whose content is all
 // `position: absolute` covers the viewport even though `body` has no height.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        AbsoluteOnlyPageRootCoversViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(AbsoluteOnlyPageBody(), DocumentMode::kStandards));
@@ -4942,7 +5391,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // Tests that the viewport geometry of a long quirks-mode page is the layout
 // viewport rather than the `<html>` box, that the root node covers it, and that
 // content below the fold has no visible box.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        LongQuirksPageViewportIsLayoutViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(LongPageBody(), DocumentMode::kQuirks));
@@ -5006,7 +5455,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // is still the layout viewport, i.e. the client size of `body`, rather than the
 // `<html>` box, that the root node covers it, and that content below the fold
 // has no visible box.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        ScrollLockedQuirksPageViewportIsLayoutViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(ScrollLockedLongPageBody(), DocumentMode::kQuirks));
@@ -5060,7 +5509,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // Tests that the root node of a same-origin iframe covers the iframe's own
 // viewport rather than its `body` inset by margins, and lies within the
 // iframe's box in the main frame once moved there.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        SameOriginIframeRootCoversIframeViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(SrcdocIframePageBody(), DocumentMode::kStandards));
@@ -5129,7 +5578,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 
 // Tests that non-actionable rich extraction does not attach node geometry to
 // the root node.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        NonActionableExtractionOmitsRootGeometry) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(kShortPageBody, DocumentMode::kStandards));
@@ -5152,7 +5601,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 
 // Tests that when `body` is a short `overflow: hidden` container, the root node
 // still covers the full viewport while `body`'s own box clips its descendants.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        OverflowHiddenBodyClipsDescendantsWhileRootCoversViewport) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(OverflowHiddenBodyPageBody(), DocumentMode::kStandards));
@@ -5196,7 +5645,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // node's geometry match the visible (zoomed) visual viewport and the captured
 // screenshot rather than the unzoomed layout viewport, and elements zoomed
 // off-screen are clipped out.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        ZoomedPageViewportMatchesVisibleAreaAndScreenshot) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(ZoomablePageBody(), DocumentMode::kStandards));
@@ -5297,7 +5746,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // are clipped out, while elements panned into the visual viewport (including
 // `position: fixed` elements) receive a `visible_bounding_box` inside the
 // `(0, 0)` viewport rectangle.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        ZoomedAndScrolledPageClipsToVisualViewportAtOriginZero) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(ZoomablePageBody(), DocumentMode::kStandards));
@@ -5386,7 +5835,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // rounding `visualViewport` dimensions to whole pixels) rather than being
 // divided by `visualViewport.scale`, and zooming in from rest scales
 // `viewport_geometry` down to the zoomed `visualViewport` dimensions.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        DesktopLayoutPageAtRestAndZoomedMatchesVisualViewport) {
   ASSERT_NO_FATAL_FAILURE(LoadDesktopLayoutPage(ZoomablePageBody()));
   const CGFloat resting_zoom_scale = ZoomScale();
@@ -5436,7 +5885,7 @@ TEST_P(PageContextWrapperViewportGeometryTest,
 // `CONTENT_ATTRIBUTE_IFRAME` node, the iframe's `CONTENT_ATTRIBUTE_ROOT`
 // `visible_bounding_box`, and iframe children below the zoomed main-frame
 // viewport are clipped to the zoomed main-frame viewport.
-TEST_P(PageContextWrapperViewportGeometryTest,
+TEST_F(PageContextWrapperViewportGeometryTest,
        SameOriginIframeClippedToZoomedViewportWhenZoomedIn) {
   ASSERT_NO_FATAL_FAILURE(
       LoadMobilePage(TallSameOriginIframePageBody(), DocumentMode::kStandards));
@@ -5545,18 +5994,9 @@ TEST_P(PageContextWrapperViewportGeometryTest,
                    .has_visible_bounding_box());
 }
 
-INSTANTIATE_TEST_SUITE_P(,
-                         PageContextWrapperViewportGeometryTest,
-                         testing::Values(true),
-                         PrintToStringParamName());
-
 // Tests that top layer elements (popovers, dialog modals, fullscreen) are
 // included in the APC tree as generic containers.
-TEST_P(PageContextWrapperTest, PopulatePageContext_GenericContainer_TopLayer) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_GenericContainer_TopLayer) {
   // <dialog> elements shown via showModal() are rendered in the top layer,
   // making them generic containers that would normally be flattened (no
   // scrolling, no fixed pos).
@@ -5606,11 +6046,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_GenericContainer_TopLayer) {
 }
 
 // Tests that Table Row data is extracted correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_TableRow) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_TableRow) {
   auto page_structure =
       HtmlPage("RichExtraction_TableRow", RawHtml("<table>"
                                                   "  <thead>"
@@ -5681,11 +6117,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_TableRow) {
 }
 
 // Tests that table rows are correctly classified as header, body, or footer.
-TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_Sections) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_TableRow_Sections) {
   // Load the page with standard HTML structure.
   web::test::LoadHtml(@"<html><body>"
                        "<table>"
@@ -5697,7 +6129,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_Sections) {
                       web_state());
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(IsRefactored());
   builder.SetUseRichExtraction(true);
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
       web_state(), builder.Build(), ^(PageContextWrapper* wrapper) {
@@ -5746,11 +6177,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_Sections) {
 // Tests that table rows are correctly classified even if nested within generic
 // containers inside sections. This simulates the case where TR is not a direct
 // child of THEAD/TFOOT/TBODY.
-TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_NestedSections) {
-  if (!IsRefactored()) {
-    return;  // Only relevant for the TS implementation.
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_TableRow_NestedSections) {
   // Use JavaScript to construct the nested structure.
   // Use HtmlPage to set up a valid page state (URL, title, etc).
 
@@ -5807,7 +6234,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_NestedSections) {
                                web_state());
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(IsRefactored());
   builder.SetUseRichExtraction(true);
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
       web_state(), builder.Build(), ^(PageContextWrapper* wrapper) {
@@ -5853,12 +6279,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_TableRow_NestedSections) {
 }
 
 // Tests that table captions are extracted correctly.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_Table_Caption) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "TableMetadata", RawHtml("<table>"
                                "  <caption style=\"text-transform: "
@@ -5896,11 +6318,7 @@ TEST_P(PageContextWrapperTest,
 // Tests that elements with CSS table display properties (display: table,
 // display: table-row, display: table-cell, display: table-header-group) are
 // extracted as TABLE, TABLE_ROW, and TABLE_CELL nodes.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssTable) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssTable) {
   auto page_structure = HtmlPage(
       "CssTable",
       RawHtml("<div style=\"display: table;\">"
@@ -5920,7 +6338,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssTable) {
                       test_server_.GetURL(kMainPagePath), web_state());
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(IsRefactored());
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -5975,11 +6392,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssTable) {
 
 // Tests that elements with ARIA table roles (role="table", role="row",
 // role="cell") are extracted as TABLE structures.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaTable) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaTable) {
   auto page_structure =
       HtmlPage("AriaTable", RawHtml("<div role=\"table\">"
                                     "  <div role=\"row\">"
@@ -5992,7 +6405,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaTable) {
                       test_server_.GetURL(kMainPagePath), web_state());
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(IsRefactored());
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -6022,12 +6434,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaTable) {
 
 // Tests the extraction of form control attributes (input, textarea, select,
 // button).
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_FormControlData) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Forms", RawHtml("<html><body><form name=\"f1\" action='/submit'>"
                        "  <input type=\"text\" name=\"t1\" value=\"v1\" "
@@ -6087,8 +6495,8 @@ TEST_P(PageContextWrapperTest,
   EXPECT_EQ(fc_text.field_name(), "t1");
   EXPECT_EQ(fc_text.field_value(), "v1");
   EXPECT_TRUE(fc_text.is_required());
-  EXPECT_FALSE(
-      input_text_node->content_attributes().interaction_info().is_disabled());
+  EXPECT_FALSE(fc_text.is_readonly());
+  EXPECT_FALSE(input_text_node->content_attributes().has_interaction_info());
   EXPECT_EQ(fc_text.placeholder(), "p1");
 
   ASSERT_TRUE(input_readonly_node);
@@ -6097,10 +6505,9 @@ TEST_P(PageContextWrapperTest,
   EXPECT_EQ(fc_readonly.field_name(), "t2");
   EXPECT_EQ(fc_readonly.field_value(), "v2");
   EXPECT_FALSE(fc_readonly.is_required());
-  EXPECT_TRUE(input_readonly_node->content_attributes().has_interaction_info());
-  EXPECT_TRUE(input_readonly_node->content_attributes()
-                  .interaction_info()
-                  .is_disabled());
+  EXPECT_TRUE(fc_readonly.is_readonly());
+  EXPECT_FALSE(
+      input_readonly_node->content_attributes().has_interaction_info());
 
   ASSERT_TRUE(input_checkbox_node);
   const auto& fc_checkbox =
@@ -6131,12 +6538,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests the extraction of password fields and checks that their value is
 // redacted.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_Rich_Extraction_PasswordRedaction) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure =
       HtmlPage("Password Form",
                RawHtml("<html><body><form name=\"f2\" action='/login'>"
@@ -6225,12 +6628,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that input fields using CSS text security (custom passwords) are
 // correctly identified and redacted.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_CustomPassword) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // A simple page with a custom password field (using -webkit-text-security).
 
   auto page_structure = HtmlPage(
@@ -6285,12 +6684,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that input fields using JS masking (e.g. appearing as a sequence of
 // dots) are correctly identified as potential passwords and redacted.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_JSCustomPassword) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // A page with a JS-masked password field (e.g., "••••a").
   auto page_structure =
       HtmlPage("JSCustomPassword",
@@ -6341,12 +6736,8 @@ TEST_P(PageContextWrapperTest,
 // Tests that a password field with OTP attributes (e.g., name="otp",
 // autocomplete="one-time-code") is prioritized and redacted as a password
 // rather than an OTP field.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PasswordOverOtpPriority) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{kPageContextScreenshotPasswordRedaction,
@@ -6407,12 +6798,8 @@ TEST_P(PageContextWrapperTest,
 // Tests that Autofill metadata is correctly identified and populated in the
 // FormControlData when an APC extraction occurs on a page with a recognized
 // Autofill form.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_FormControlData_Autofill) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Forms",
       RawHtml(
@@ -6517,13 +6904,9 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that Autofill section mapping is shared across frames, resulting in
 // consistent and sequential section IDs.
-TEST_P(
+TEST_F(
     PageContextWrapperTest,
     PopulatePageContext_RichExtraction_FormControlData_Autofill_SharedSectionMap) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Forms",
       RawHtml("<html><body>"
@@ -6631,11 +7014,7 @@ TEST_P(
 }
 
 // Tests that Canvas Metadata is extracted correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Canvas) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Canvas) {
   auto page_structure =
       HtmlPage("RichExtraction_Canvas",
                RawHtml("<canvas width=\"200\" height=\"100\"></canvas>"));
@@ -6667,10 +7046,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Canvas) {
 }
 
 // Tests that SVG inner text is extracted correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Svg) {
-  if (!IsRefactored()) {
-    return;
-  }
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Svg) {
   auto page_structure = HtmlPage(
       "RichExtraction_Svg",
       RawHtml("<svg width=\"100\" height=\"100\"><title>Title</title><text>SVG "
@@ -6709,11 +7085,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Svg) {
 }
 
 // Tests that Video Metadata is extracted correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Video) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Video) {
   auto page_structure = HtmlPage(
       "RichExtraction_Video",
       RawHtml("<video src=\"https://example.com/video.mp4\"></video>"));
@@ -6744,11 +7116,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Video) {
 }
 
 // Tests that media data for video is correctly extracted from the page.
-TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Video) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_MediaData_Video) {
   // Define the page structure with a video element.
   // Note: We use a script to set properties because the fake environment
   // might not load actual media resources or update duration/currentTime.
@@ -6784,7 +7152,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Video) {
   )");
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -6812,12 +7179,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Video) {
 }
 
 // Tests that media data for video is omitted if duration is Infinity.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_MediaData_Video_InfinityDuration) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("Media Page", RawHtml("<video id='test-video' controls>"
                                      "<source src='movie.mp4' type='video/mp4'>"
@@ -6843,7 +7206,6 @@ TEST_P(PageContextWrapperTest,
   )");
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -6865,12 +7227,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that media data for video is omitted if currentTime is Infinity.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_MediaData_Video_InfinityCurrentTime) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("Media Page", RawHtml("<video id='test-video' controls>"
                                      "<source src='movie.mp4' type='video/mp4'>"
@@ -6896,7 +7254,6 @@ TEST_P(PageContextWrapperTest,
   )");
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -6918,11 +7275,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that media data for audio is correctly extracted from the page.
-TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Audio) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_MediaData_Audio) {
   // Define the page structure with an audio element.
   auto page_structure = HtmlPage(
       "Media Page", RawHtml("<audio id='test-audio' controls>"
@@ -6949,7 +7302,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Audio) {
   )");
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(true);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -6978,12 +7330,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_MediaData_Audio) {
 
 // Tests that Autofill profile and payment data presence maps to the root node's
 // AutofillInformation proto correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation) {
-  // Only applicable in V2 where Autofill info is extracted unconditionally.
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_AutofillInformation) {
   // Define a simple page structure.
   auto page_structure = HtmlPage("Autofill Page", RawHtml("<p>Hello</p>"));
   std::string main_html = page_helper_->Build(page_structure);
@@ -7003,7 +7350,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation) {
   pdm.payments_data_manager().AddCreditCard(card);
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(false);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -7038,12 +7384,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation) {
 
 // Tests that when Autofill profile and payment data are unavailable, the
 // autofill information is empty.
-TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation_Empty) {
-  // Only applicable in V2 where Autofill info is extracted unconditionally.
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_AutofillInformation_Empty) {
   // Define a simple page structure.
   auto page_structure = HtmlPage("Autofill Page", RawHtml("<p>Hello</p>"));
   std::string main_html = page_helper_->Build(page_structure);
@@ -7054,7 +7395,6 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation_Empty) {
   // PersonalDataManager.
 
   PageContextWrapperConfigBuilder builder;
-  builder.SetUseRefactoredExtractor(true);
   builder.SetUseRichExtraction(false);
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -7083,7 +7423,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AutofillInformation_Empty) {
 }
 
 // Tests that attempting to trigger two extractions on one wrapper fails.
-TEST_P(PageContextWrapperTest, EnforcesOneTimeUse_Populate) {
+TEST_F(PageContextWrapperTest, EnforcesOneTimeUse_Populate) {
   PageContextWrapper* wrapper =
       [[PageContextWrapper alloc] initWithWebState:web_state()
                                 completionCallback:base::DoNothing()];
@@ -7096,12 +7436,8 @@ TEST_P(PageContextWrapperTest, EnforcesOneTimeUse_Populate) {
 // Tests extraction of various clickability reasons (e.g., standard controls,
 // ARIA roles, event handlers, tabindex, and pseudo-classes) as well as
 // focusability attributes.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_NodeInteraction_Clickable) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Clickable Test",
       RawHtml("<button id='btn'>Button</button>"
@@ -7294,12 +7630,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that anchor tags are correctly evaluated for focusability
 // based on the presence of the href attribute.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_NodeInteraction_AnchorFocus) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Anchor Focus Test",
       RawHtml("<a href='http://foo.com' id='link_a'>Anchor With Href</a>"
@@ -7341,12 +7673,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests extraction and mapping of elements that are functionally or visually
 // disabled, ensuring appropriate disabled reasons are captured.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_NodeInteraction_Disabled) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Disabled Test",
       RawHtml("<button disabled id='disabled_btn'>Disabled</button>"
@@ -7355,7 +7683,8 @@ TEST_P(PageContextWrapperTest,
               "Disabled</div>"
               "<button style='pointer-events: none;' id='pe_none_btn'>Pointer "
               "Events None</button>"
-              "<button inert id='inert_btn'>Inert</button>"));
+              "<button inert id='inert_btn'>Inert</button>"
+              "<input type='text' readonly id='readonly_input'>"));
 
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -7377,6 +7706,7 @@ TEST_P(PageContextWrapperTest,
       std::move(response.value());
   ASSERT_TRUE(page_context);
   const auto& root = page_context->annotated_page_content().root_node();
+  ASSERT_EQ(root.children_nodes_size(), 6);
 
   // 1. Button (Disabled attribute) -> is_disabled = true, reason = DISABLED.
   const auto& btn = root.children_nodes(0);
@@ -7434,17 +7764,22 @@ TEST_P(PageContextWrapperTest,
           .interaction_disabled_reasons(),
       testing::Contains(optimization_guide::proto::
                             INTERACTION_DISABLED_REASON_POINTER_EVENTS_NONE));
+
+  // 6. Readonly input (readonly) -> is_readonly = true, is_disabled = false.
+  const auto& readonly_attrs = root.children_nodes(5).content_attributes();
+  ASSERT_TRUE(readonly_attrs.has_form_control_data());
+  EXPECT_TRUE(readonly_attrs.form_control_data().is_readonly());
+  ASSERT_TRUE(readonly_attrs.has_interaction_info());
+  EXPECT_FALSE(readonly_attrs.interaction_info().is_disabled());
+  EXPECT_THAT(readonly_attrs.interaction_info().interaction_disabled_reasons(),
+              testing::IsEmpty());
 }
 
 // Tests that an interactive element clipped offscreen inside an overflow
 // container receives INTERACTION_DISABLED_REASON_VISUALLY_UNREACHABLE and has
 // its positive interaction signals stripped.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_NodeInteraction_VisuallyUnreachable) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Visually Unreachable Test",
       RawHtml("<div style='width: 100px; height: 100px; overflow: hidden;'>"
@@ -7493,12 +7828,8 @@ TEST_P(PageContextWrapperTest,
 // Tests extraction of scroller bounds and visibility mapping, including
 // explicit checks for independent horizontal/vertical scrolling capabilities
 // and ensuring non-scrolling overflow elements are cleanly ignored.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_NodeInteraction_Scroller) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Scroller Test",
       RawHtml("<div style='width: 50px; height: 50px; overflow: auto;' "
@@ -7576,11 +7907,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the page context extracts text color with APCv2.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Color) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Color) {
   auto page_structure =
       HtmlPage("RichExtraction_Text_Color",
                RawHtml("<p style=\"color: rgb(0, 255, 0)\">Green Text</p>"));
@@ -7624,12 +7951,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_Text_Color) {
 }
 
 // Tests the extraction of paid content metadata based on ld+json.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PaidContent_Json) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("RichExtraction_PaidContent",
                                  RawHtml("<p id=\"target\">Some paid "
                                          "content here.</p>"));
@@ -7687,12 +8010,8 @@ TEST_P(PageContextWrapperTest,
 // Tests the extraction of paid content metadata based on malformed ld+json
 // (e.g. trailing comma, unescaped newlines) using the fallback slow-path
 // parser.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PaidContent_MalformedJson) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("RichExtraction_PaidContent_MalformedJson",
                                  RawHtml("<p id=\"target\">Some paid "
                                          "content here.</p>"));
@@ -7750,13 +8069,9 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the extraction of paid content metadata based on malformed ld+json
 // fails when the fallback fixing parser is explicitly disabled.
-TEST_P(
+TEST_F(
     PageContextWrapperTest,
     PopulatePageContext_RichExtraction_PaidContent_MalformedJson_FixingDisabled) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("RichExtraction_PaidContent_MalformedJson_FixingDisabled",
                RawHtml("<p id=\"target\">Some paid "
@@ -7804,12 +8119,8 @@ TEST_P(
 }
 
 // Tests the extraction of paid content metadata based on page metadata.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PaidContent_PageMetadata) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "RichExtraction_PaidContent_PageMetadata",
       RawHtml("<p><meta itemprop=\"isAccessibleForFree\" content=\"false\">"
@@ -7853,12 +8164,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that `extract_paid_content(false)` correctly gates the entire feature
 // even if `attempt_paid_content_json_fixing` is true.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PaidContent_IndependentGating) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("RichExtraction_PaidContent_IndependentGating",
                                  RawHtml("<p id=\"target\">Some paid "
                                          "content here.</p>"));
@@ -7898,11 +8205,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that ARIA labels are extracted correctly.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaLabel) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaLabel) {
   auto page_structure = HtmlPage(
       "AriaLabel",
       RawHtml("  <div id=\"label1\">Label 1</div>"
@@ -7934,10 +8237,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_AriaLabel) {
 }
 
 // Tests that label nodes are correctly associated with their `for` elements.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_LabelForDomNodeId) {
-  if (!IsRefactored()) {
-    return;
-  }
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_LabelForDomNodeId) {
   auto page_structure =
       HtmlPage("Label Test", RawHtml("<label for='myInput'><span>My "
                                      "<strong>Label</strong></span></"
@@ -7969,7 +8269,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_LabelForDomNodeId) {
   const auto& input_node = root.children_nodes(1);
 
   ASSERT_EQ(label_node.content_attributes().attribute_type(),
-            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+            optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL);
   ASSERT_EQ(input_node.content_attributes().attribute_type(),
             optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
 
@@ -7991,13 +8291,81 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_LabelForDomNodeId) {
             "My Label");
 }
 
+// Tests that <legend>, <caption>, <figcaption>, and <label> emit
+// CONTENT_ATTRIBUTE_LABEL, while explicit ARIA form-control roles take
+// precedence.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_ApcV2_LabelLegendCaptionFigcaptionAndAriaRoles) {
+  auto page_structure = HtmlPage(
+      "LabelsAndRoles",
+      RawHtml("<fieldset><legend>Legend text</legend></fieldset>"
+              "<table><caption>Table caption</caption>"
+              "<tr><td>Cell</td></tr></table>"
+              "<figure><figcaption>Figure caption</figcaption></figure>"
+              "<label role='checkbox'>Check</label>"
+              "<label role='region'>Region label</label>"));
+  std::string main_html = page_helper_->Build(page_structure);
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_TRUE(response.has_value());
+  const auto& root = response.value()->annotated_page_content().root_node();
+  ASSERT_EQ(root.children_nodes_size(), 5);
+
+  const auto& fieldset_node = root.children_nodes(0);
+  ASSERT_EQ(fieldset_node.children_nodes_size(), 1);
+  EXPECT_EQ(
+      fieldset_node.children_nodes(0).content_attributes().attribute_type(),
+      optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL);
+  EXPECT_TRUE(fieldset_node.children_nodes(0)
+                  .content_attributes()
+                  .annotated_roles()
+                  .empty());
+
+  const auto& table_node = root.children_nodes(1);
+  ASSERT_EQ(table_node.children_nodes_size(), 2);
+  EXPECT_EQ(table_node.content_attributes().table_data().table_name(),
+            "Table caption");
+  EXPECT_EQ(table_node.children_nodes(0).content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL);
+  EXPECT_TRUE(table_node.children_nodes(0)
+                  .content_attributes()
+                  .annotated_roles()
+                  .empty());
+
+  const auto& figure_node = root.children_nodes(2);
+  ASSERT_EQ(figure_node.children_nodes_size(), 1);
+  EXPECT_EQ(figure_node.children_nodes(0).content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL);
+  EXPECT_TRUE(figure_node.children_nodes(0)
+                  .content_attributes()
+                  .annotated_roles()
+                  .empty());
+
+  EXPECT_EQ(root.children_nodes(3).content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
+  EXPECT_TRUE(
+      root.children_nodes(3).content_attributes().annotated_roles().empty());
+
+  const auto& region_label = root.children_nodes(4);
+  EXPECT_EQ(region_label.content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_LABEL);
+  EXPECT_THAT(
+      region_label.content_attributes().annotated_roles(),
+      testing::Contains(optimization_guide::proto::ANNOTATED_ROLE_SECTION));
+}
+
 // Tests that ARIA roles and content-visibility are correctly populated in the
 // PageContext proto.
-TEST_P(PageContextWrapperTest, PopulatePageContext_AnnotatedRoles) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_AnnotatedRoles) {
   auto page_structure = HtmlPage(
       "AnnotatedRoles",
       RawHtml("  <header role=\"banner\">Header</header>"
@@ -8062,16 +8430,19 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AnnotatedRoles) {
 
 // Tests that the raw ARIA role is correctly mapped to the AXRole enum in the
 // PageContext proto when actionable mode is enabled.
-TEST_P(PageContextWrapperTest, PopulatePageContext_AriaRole_ActionableMode) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_AriaRole_ActionableMode) {
   auto page_structure = HtmlPage(
       "AriaRoles",
       RawHtml("  <div role=\"button\">Button</div>"
               "  <div role=\"unknown_role\" tabindex=\"0\">Unknown</div>"
-              "  <div tabindex=\"0\">No Role</div>"));
+              "  <div tabindex=\"0\">No Role</div>"
+              "  <div role=\"heading\" tabindex=\"0\">Heading</div>"
+              "  <div role=\"toolbar\" tabindex=\"0\">Toolbar</div>"
+              "  <div role=\"listbox\" tabindex=\"0\">ListBox</div>"
+              "  <div role=\"generic\" tabindex=\"0\">Generic</div>"
+              "  <div role=\"presentation\" tabindex=\"0\">Presentation</div>"
+              "  <div role=\"unknown_role toolbar\" "
+              "tabindex=\"0\">Fallback</div>"));
 
   std::string main_html = page_helper_->Build(page_structure);
   web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
@@ -8092,11 +8463,12 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AriaRole_ActionableMode) {
   const auto& page_context = *response.value();
   const auto& root_node = page_context.annotated_page_content().root_node();
 
-  ASSERT_EQ(root_node.children_nodes_size(), 3);
+  ASSERT_EQ(root_node.children_nodes_size(), 9);
 
   // Button -> AX_ROLE_BUTTON.
-  EXPECT_TRUE(root_node.children_nodes(0).content_attributes().has_aria_role());
-  EXPECT_EQ(root_node.children_nodes(0).content_attributes().aria_role(),
+  const auto& button_attrs = root_node.children_nodes(0).content_attributes();
+  EXPECT_TRUE(button_attrs.has_aria_role());
+  EXPECT_EQ(button_attrs.aria_role(),
             optimization_guide::proto::AX_ROLE_BUTTON);
 
   // Unknown and missing roles leave the field unset. Check presence because
@@ -8106,15 +8478,135 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_AriaRole_ActionableMode) {
       root_node.children_nodes(1).content_attributes().has_aria_role());
   EXPECT_FALSE(
       root_node.children_nodes(2).content_attributes().has_aria_role());
+
+  // Newly mapped semantic, widget, generic, presentational, and fallback roles.
+  const std::array<optimization_guide::proto::AXRole, 6> expected_roles = {
+      optimization_guide::proto::AX_ROLE_HEADING,
+      optimization_guide::proto::AX_ROLE_TOOLBAR,
+      optimization_guide::proto::AX_ROLE_LISTBOX,
+      optimization_guide::proto::AX_ROLE_GENERICCONTAINER,
+      optimization_guide::proto::AX_ROLE_NONE,
+      optimization_guide::proto::AX_ROLE_TOOLBAR,
+  };
+  for (size_t i = 0; i < expected_roles.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& attrs = root_node.children_nodes(i + 3).content_attributes();
+    EXPECT_TRUE(attrs.has_aria_role());
+    EXPECT_EQ(attrs.aria_role(), expected_roles[i]);
+  }
+}
+
+// Tests that actionable mode preserves generic containers with explicit
+// semantic ARIA roles or explicit ARIA labels (including `aria-labeledby` and
+// `ariaLabelledByElements`), skips presentational/generic wrappers, and leaves
+// default mode unchanged in the serialized APC proto.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_ApcV2_InterestingAriaContainers) {
+  auto page_structure =
+      HtmlPage("InterestingAria",
+               RawHtml("<span id='ext-label' hidden>Specifications</span>"
+                       "<div role='heading'>Heading</div>"
+                       "<div role='toolbar'><p>Tools</p></div>"
+                       "<div aria-label='Filters'><p>Price</p></div>"
+                       "<div aria-labeledby='ext-label'><p>Legacy</p></div>"
+                       "<div id='idl-target'><p>IDL</p></div>"
+                       "<div role='none'><p>None</p></div>"
+                       "<div role='presentation'><p>Presentation</p></div>"
+                       "<div role='generic'><p>Generic</p></div>"));
+  std::string main_html = page_helper_->Build(page_structure);
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+  web::test::ExecuteJavaScript(
+      @"document.getElementById('idl-target').ariaLabelledByElements = "
+      @"[document.getElementById('ext-label')];",
+      web_state());
+
+  // Actionable mode emits CONTAINER nodes for semantic ARIA roles and explicit
+  // ARIA labels, while unwrapping presentational and generic wrappers.
+  PageContextWrapperConfig actionable_config =
+      PageContextWrapperConfigBuilder()
+          .SetUseRichExtraction(true)
+          .SetUseRichExtractionWithActionable(true)
+          .Build();
+  PageContextWrapperCallbackResponse actionable_response =
+      RunPageContextWrapperWithConfig(
+          web_state(), actionable_config, ^(PageContextWrapper* wrapper) {
+            wrapper.shouldGetAnnotatedPageContent = YES;
+          });
+  ASSERT_TRUE(actionable_response.has_value());
+  const auto& actionable_root =
+      actionable_response.value()->annotated_page_content().root_node();
+  ASSERT_EQ(actionable_root.children_nodes_size(), 8);
+
+  // 0: role="heading"
+  const auto& heading_attrs =
+      actionable_root.children_nodes(0).content_attributes();
+  EXPECT_EQ(heading_attrs.attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  EXPECT_EQ(heading_attrs.aria_role(),
+            optimization_guide::proto::AX_ROLE_HEADING);
+
+  // 1: role="toolbar"
+  const auto& toolbar_attrs =
+      actionable_root.children_nodes(1).content_attributes();
+  EXPECT_EQ(toolbar_attrs.attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  EXPECT_EQ(toolbar_attrs.aria_role(),
+            optimization_guide::proto::AX_ROLE_TOOLBAR);
+
+  // 2: aria-label="Filters"
+  const auto& label_attrs =
+      actionable_root.children_nodes(2).content_attributes();
+  EXPECT_EQ(label_attrs.attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  EXPECT_EQ(label_attrs.label(), "Filters");
+
+  // 3: aria-labeledby="ext-label"
+  const auto& labeledby_attrs =
+      actionable_root.children_nodes(3).content_attributes();
+  EXPECT_EQ(labeledby_attrs.attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  EXPECT_EQ(labeledby_attrs.label(), "Specifications");
+
+  // 4: IDL ariaLabelledByElements
+  const auto& idl_attrs =
+      actionable_root.children_nodes(4).content_attributes();
+  EXPECT_EQ(idl_attrs.attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  EXPECT_EQ(idl_attrs.label(), "Specifications");
+
+  // 5-7: role="none", role="presentation", role="generic" are skipped, leaving
+  // their child <p> elements directly under root.
+  for (int i : {5, 6, 7}) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(
+        actionable_root.children_nodes(i).content_attributes().attribute_type(),
+        optimization_guide::proto::CONTENT_ATTRIBUTE_PARAGRAPH);
+  }
+
+  // Default (non-actionable) mode skips all of these ARIA-only containers.
+  PageContextWrapperConfig default_config =
+      PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+  PageContextWrapperCallbackResponse default_response =
+      RunPageContextWrapperWithConfig(
+          web_state(), default_config, ^(PageContextWrapper* wrapper) {
+            wrapper.shouldGetAnnotatedPageContent = YES;
+          });
+  ASSERT_TRUE(default_response.has_value());
+  const auto& default_root =
+      default_response.value()->annotated_page_content().root_node();
+  ASSERT_EQ(default_root.children_nodes_size(), 8);
+  for (int i = 0; i < default_root.children_nodes_size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NE(
+        default_root.children_nodes(i).content_attributes().attribute_type(),
+        optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER);
+  }
 }
 
 // Tests extraction of geometry for fragmented elements (e.g. multi-line text).
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_Geometry_Fragmentation) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // Create HTML with a wrapping inline element to trigger fragmentation.
   // We use a small container (50px) and large font (40px) to force wrapping.
   auto page_structure =
@@ -8167,12 +8659,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the getClientRects heuristic correctly skips calls for single-line
 // elements and includes them for multi-line elements.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_Geometry_Fragmentation_LineHeuristic) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // Div is 50px to force the width of the inner elements so that we can
   // reliably determine if they are single or multiple lines.
   // Heuristic is multiple line if height >= font_size * 1.5.
@@ -8239,12 +8727,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests extraction of geometry for inline-block, inline-grid and inline-flex
 // elements that have no fragment.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_Geometry_Fragmentation_InlineTypes) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Single Fragment Test",
       RawHtml("<div role='button' style='display: inline-block; width: 50px; "
@@ -8302,12 +8786,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Checks that zero-width or zero-height fragments are filtered out.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_Geometry_Fragmentation_ZeroSizeFilter) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure =
       HtmlPage("Zero Size Filter Test",
                RawHtml("<span role='button' id='target'>Target Text</span>"));
@@ -8377,12 +8857,8 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that only fragments that are visible in the clip rect are added.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_Geometry_Fragmentation_ClipFilter) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   // Create a container with overflow: hidden and target span inside.
   auto page_structure = HtmlPage(
       "Clip Filter Test",
@@ -8457,11 +8933,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests extraction of geometry with complex clipping (scrollable containers).
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_Clipping) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_Clipping) {
   // Layout:
   // Div (100x100, overflow:hidden)
   //   -> Div (Content, 200x200)
@@ -8610,11 +9082,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_Clipping) {
 
 // Tests extraction of geometry for an average case with both visible and outer
 // bounding boxes.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_AverageCase) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_AverageCase) {
   // Layout:
   // Div (200x200, overflow:hidden)
   //   -> Target Element (positioned at -50,-50, size 100x100)
@@ -8722,12 +9190,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_Geometry_AverageCase) {
 
 // Tests that the extraction pipeline prunes the entire subtree of rejected
 // nodes, leaving no descendants.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PruningNodes) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "Pruning Check", Paragraph("Accept 1"),
       // Rejected branch 1: <script> tag containing string elements.
@@ -8745,7 +9209,6 @@ TEST_P(PageContextWrapperTest,
   PageContextWrapperConfig config =
       PageContextWrapperConfigBuilder()
           .SetUseRichExtraction(true)
-          .SetUseRefactoredExtractor(IsRefactored())
           .Build();
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -8783,12 +9246,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the extraction pipeline prunes SVG metadata and layout tags
 // completely.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_PruningSvgMetadataNodes) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("SVG Pruning Check", Paragraph("Accept 1"),
                RawHtml("<svg>"
@@ -8808,7 +9267,6 @@ TEST_P(PageContextWrapperTest,
   PageContextWrapperConfig config =
       PageContextWrapperConfigBuilder()
           .SetUseRichExtraction(true)
-          .SetUseRefactoredExtractor(IsRefactored())
           .Build();
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
@@ -8844,12 +9302,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the focused frame on cross origin is correctly identified and its
 // token is populated in the PageInteractionInfo.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_FocusedFrame_CrossOrigin) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure =
       HtmlPage("Main", Paragraph("Main frame text"),
                Iframe(TestOrigin::kCrossA,
@@ -8939,12 +9393,8 @@ TEST_P(PageContextWrapperTest,
 // Tests that the focused frame on the same origin as the main frame is
 // correctly identified and its token is populated in the PageInteractionInfo
 // when focus is in a same-origin iframe.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_ApcV2_FocusedFrame_SameOrigin) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure =
       HtmlPage("Main", Paragraph("Main frame text"),
                Iframe(TestOrigin::kMain,
@@ -9032,11 +9482,7 @@ TEST_P(PageContextWrapperTest,
 }
 
 // Tests that the main frame is correctly identified as the focused frame.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_FocusedFrame_Main) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_FocusedFrame_Main) {
   auto page_structure =
       HtmlPage("Main", RawHtml("<input id='i1' type='text'>"),
                Iframe(TestOrigin::kCrossA,
@@ -9098,11 +9544,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_FocusedFrame_Main) {
 }
 
 // Tests extraction of document scoped z-order for actionable elements.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_ZOrder) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcV2_ZOrder) {
   // Layout and Expected Z-Order (Painting Order):
   //
   // +-----------------------------------+ (0. Background)     Y-axis
@@ -9210,11 +9652,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcV2_ZOrder) {
 
 // Tests that common attributes (ARIA label, role, and interaction info) are
 // correctly extracted for the root node (body element).
-TEST_P(PageContextWrapperTest, PopulatePageContext_RootNodeAttributes) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RootNodeAttributes) {
   web::test::LoadHtml(@"<html><body aria-label=\"RootLabel\" role=\"button\" "
                       @"onclick=\"void(0)\"></body></html>",
                       web_state());
@@ -9249,12 +9687,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RootNodeAttributes) {
 
 // Tests extraction of geometry for sensitive payment fields when the
 // configuration is enabled, even if actionable mode is off.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_SensitivePaymentRedactionGeometry) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("Sensitive Payment Geometry Test",
                RawHtml("<form>"
@@ -9326,12 +9760,8 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that geometry is NOT extracted for sensitive payment fields when the
 // configuration is disabled and actionable mode is off.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_SensitivePaymentRedactionGeometry_Disabled) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeatures(
       /*enabled_features=*/{},
@@ -9389,12 +9819,8 @@ TEST_P(PageContextWrapperTest,
 // Configures a test page with a checkbox and a credit card number field with
 // actionable mode off and include_sensitive_payments_for_redaction false,
 // and verifies that enabling the feature flag forces geometry extraction.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_SensitivePaymentRedactionGeometry_FeatureFlag) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeature(
       kPageContextScreenshotSensitivePaymentRedaction);
@@ -9447,12 +9873,8 @@ TEST_P(PageContextWrapperTest,
 // actionable mode off, and verifies that enabling the feature flag forces
 // geometry extraction for the text field while omitting geometry for the
 // checkbox.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_OtpRedactionGeometry_FeatureFlag) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeature(kPageContextAutofillOtpRedactions);
 
@@ -9511,12 +9933,8 @@ TEST_P(PageContextWrapperTest,
 // page with a checkbox and password inputs with actionable mode off, and
 // verifies that enabling the feature flag forces geometry extraction for the
 // password fields while omitting geometry for the checkbox.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_PasswordRedactionGeometry_FeatureFlag) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeature(
       kPageContextScreenshotPasswordRedaction);
@@ -9594,12 +10012,8 @@ TEST_P(PageContextWrapperTest,
 // Test that when kPageContextScreenshotPasswordRedaction is disabled and
 // actionable mode is off, geometry is omitted for all password fields
 // (standard, CSS masked, and JS masked).
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_PasswordRedactionGeometry_DisabledFeatureFlag) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndDisableFeature(
       kPageContextScreenshotPasswordRedaction);
@@ -9654,11 +10068,7 @@ TEST_P(PageContextWrapperTest,
 
 // Tests that the version and mode fields are correctly populated in the
 // AnnotatedPageContent proto based on the configured extraction mode.
-TEST_P(PageContextWrapperTest, PopulatePageContext_ApcVersionAndMode) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_ApcVersionAndMode) {
   auto page_structure = HtmlPage("Title", RawHtml("<div><p>Text</p></div>"));
 
   std::string main_html = page_helper_->Build(page_structure);
@@ -9718,12 +10128,7 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_ApcVersionAndMode) {
 // 1. Same-site cross-origin subdomain iframes are extracted and grafted.
 // 2. Cross-site iframes are not extracted.
 // 3. Unresolved cross-site iframe placeholders are redacted in APCv2.
-TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnly) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, ExtractPageContext_SameSiteOnly) {
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
       Iframe(TestOrigin::kCrossA,
@@ -9758,20 +10163,13 @@ TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnly) {
   config_builder.SetGraftCrossOriginFrameContent(true);
   config_builder.SetIncludeSameSiteOnly(true);
 
-  if (IsRefactored()) {
-    config_builder.SetUseRichExtraction(true);
-  }
+  config_builder.SetUseRichExtraction(true);
 
   PageContextWrapperConfig config = config_builder.Build();
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
       web_state(), config, ^(PageContextWrapper* wrapper) {
-        if (IsRefactored()) {
-          wrapper.shouldGetAnnotatedPageContent = YES;
-        } else {
-          wrapper.shouldGetInnerText = YES;
-          wrapper.shouldGetAnnotatedPageContent = YES;
-        }
+        wrapper.shouldGetAnnotatedPageContent = YES;
       });
 
   ASSERT_TRUE(response.has_value());
@@ -9781,85 +10179,67 @@ TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnly) {
   ASSERT_TRUE(page_context);
   EXPECT_EQ(page_context->url(), main_url.spec());
 
-  if (IsRefactored()) {
-    const auto& annotated_page_content = page_context->annotated_page_content();
-    const auto& root_node = annotated_page_content.root_node();
+  const auto& annotated_page_content = page_context->annotated_page_content();
+  const auto& root_node = annotated_page_content.root_node();
 
-    // Root node should have:
-    // 1. Text node for main frame
-    // 2. Subdomain iframe node
-    // 3. Redacted iframe node for cross-site
-    ASSERT_EQ(root_node.children_nodes_size(), 3);
+  // Root node should have:
+  // 1. Text node for main frame
+  // 2. Subdomain iframe node
+  // 3. Redacted iframe node for cross-site
+  ASSERT_EQ(root_node.children_nodes_size(), 3);
 
-    const optimization_guide::proto::ContentNode* subdomain_node =
-        &root_node.children_nodes(1);
-    const optimization_guide::proto::ContentNode* cross_site_node =
-        &root_node.children_nodes(2);
+  const optimization_guide::proto::ContentNode* subdomain_node =
+      &root_node.children_nodes(1);
+  const optimization_guide::proto::ContentNode* cross_site_node =
+      &root_node.children_nodes(2);
 
-    // Verify Subdomain (same-site) iframe.
-    // - It should have iframe_data with frame_data containing its URL.
-    // - It should NOT have redacted_frame_metadata.
-    // - It should have a child root node containing its extracted text.
-    EXPECT_EQ(subdomain_node->content_attributes().attribute_type(),
-              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
-    EXPECT_TRUE(
-        subdomain_node->content_attributes().iframe_data().has_frame_data());
-    EXPECT_EQ(
-        subdomain_node->content_attributes().iframe_data().frame_data().url(),
-        resolved_subdomain_url.spec());
-    EXPECT_FALSE(subdomain_node->content_attributes()
-                     .iframe_data()
-                     .has_redacted_frame_metadata());
+  // Verify Subdomain (same-site) iframe.
+  // - It should have iframe_data with frame_data containing its URL.
+  // - It should NOT have redacted_frame_metadata.
+  // - It should have a child root node containing its extracted text.
+  EXPECT_EQ(subdomain_node->content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
+  EXPECT_TRUE(
+      subdomain_node->content_attributes().iframe_data().has_frame_data());
+  EXPECT_EQ(
+      subdomain_node->content_attributes().iframe_data().frame_data().url(),
+      resolved_subdomain_url.spec());
+  EXPECT_FALSE(subdomain_node->content_attributes()
+                   .iframe_data()
+                   .has_redacted_frame_metadata());
 
-    // Verify nested text content at the correct nesting level (no loss in dom
-    // structure).
-    ASSERT_EQ(subdomain_node->children_nodes_size(),
-              1);  // root PAGE node of subframe
-    const auto& subframe_page = subdomain_node->children_nodes(0);
-    ASSERT_EQ(subframe_page.children_nodes_size(), 1);  // PARAGRAPH node
-    const auto& subframe_paragraph = subframe_page.children_nodes(0);
-    ASSERT_EQ(subframe_paragraph.children_nodes_size(), 1);  // TEXT node
-    EXPECT_EQ(subframe_paragraph.children_nodes(0)
-                  .content_attributes()
-                  .text_data()
-                  .text_content(),
-              "Subdomain iframe text");
+  // Verify nested text content at the correct nesting level (no loss in dom
+  // structure).
+  ASSERT_EQ(subdomain_node->children_nodes_size(),
+            1);  // root PAGE node of subframe
+  const auto& subframe_page = subdomain_node->children_nodes(0);
+  ASSERT_EQ(subframe_page.children_nodes_size(), 1);  // PARAGRAPH node
+  const auto& subframe_paragraph = subframe_page.children_nodes(0);
+  ASSERT_EQ(subframe_paragraph.children_nodes_size(), 1);  // TEXT node
+  EXPECT_EQ(subframe_paragraph.children_nodes(0)
+                .content_attributes()
+                .text_data()
+                .text_content(),
+            "Subdomain iframe text");
 
-    // Verify Cross-site iframe.
-    // - It should NOT have frame_data (it's cleared by redaction).
-    // - It should have redacted_frame_metadata with reason REASON_CROSS_SITE.
-    // - It should NOT have any children nodes.
-    EXPECT_EQ(cross_site_node->content_attributes().attribute_type(),
-              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
-    EXPECT_FALSE(
-        cross_site_node->content_attributes().iframe_data().has_frame_data());
-    EXPECT_TRUE(cross_site_node->content_attributes()
-                    .iframe_data()
-                    .has_redacted_frame_metadata());
-    EXPECT_EQ(cross_site_node->content_attributes()
+  // Verify Cross-site iframe.
+  // - It should NOT have frame_data (it's cleared by redaction).
+  // - It should have redacted_frame_metadata with reason REASON_CROSS_SITE.
+  // - It should NOT have any children nodes.
+  EXPECT_EQ(cross_site_node->content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
+  EXPECT_FALSE(
+      cross_site_node->content_attributes().iframe_data().has_frame_data());
+  EXPECT_TRUE(cross_site_node->content_attributes()
                   .iframe_data()
-                  .redacted_frame_metadata()
-                  .reason(),
-              optimization_guide::proto::
-                  IframeData_RedactedFrameMetadata_Reason_REASON_CROSS_SITE);
-    EXPECT_EQ(cross_site_node->children_nodes_size(), 0);
-
-  } else {
-    const auto& inner_text = page_context->inner_text();
-    EXPECT_THAT(inner_text, testing::HasSubstr("Main frame text"));
-    // Subdomain (same-site) text SHOULD be extracted.
-    EXPECT_THAT(inner_text, testing::HasSubstr("Subdomain iframe text"));
-    // Cross-site text SHOULD NOT be extracted.
-    EXPECT_THAT(inner_text,
-                testing::Not(testing::HasSubstr("Cross-site iframe text")));
-
-    // Legacy APC tree should only have.
-    // 1. Text node for main frame
-    // 2. Text node for subdomain
-    const auto& annotated_page_content = page_context->annotated_page_content();
-    const auto& root_node = annotated_page_content.root_node();
-    ASSERT_EQ(root_node.children_nodes_size(), 2);
-  }
+                  .has_redacted_frame_metadata());
+  EXPECT_EQ(cross_site_node->content_attributes()
+                .iframe_data()
+                .redacted_frame_metadata()
+                .reason(),
+            optimization_guide::proto::
+                IframeData_RedactedFrameMetadata_Reason_REASON_CROSS_SITE);
+  EXPECT_EQ(cross_site_node->children_nodes_size(), 0);
 }
 
 // Tests that when a same-site iframe is initially extracted/registered and then
@@ -9867,13 +10247,8 @@ TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnly) {
 // with `include_same_site_only` enabled redacts the navigated iframe, scrubs
 // its unverified `screenshot_info` URL and `security_origin`, and keeps an
 // un-navigated same-site sibling grafted.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        ExtractPageContext_SameSiteIframeNavigatedCrossSiteViaLocationRedacted) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
       Iframe(TestOrigin::kCrossA,
@@ -9894,72 +10269,14 @@ TEST_P(PageContextWrapperTest,
   base::ReplaceSubstringsAfterOffset(&main_html, 0, cross_site_url.spec(),
                                      resolved_cross_site_url.spec());
 
-  // Commit `about:blank` under a generous timeout so WebKit's processes are
-  // running before `LoadHtml`, whose fixed `kWaitForPageLoadTimeout` waits can
-  // expire on this cold start under coverage instrumentation. `LoadHtml` skips
-  // its own `about:blank` load once the navigation manager has an item.
-  web_state()->GetNavigationManager()->LoadURLWithParams(
-      web::NavigationManager::WebLoadParams(GURL(url::kAboutBlankURL)));
-  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
-      TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^bool {
-        return web_state()->GetNavigationManager()->GetLastCommittedItem() &&
-               !web_state()->IsLoading();
-      }));
-
-  GURL main_url = test_server_.GetURL(kMainPagePath);
-  web::test::LoadHtml(base::SysUTF8ToNSString(main_html), main_url,
-                      web_state());
-
-  auto* frames_manager =
-      web_state()->GetWebFramesManager(web::ContentWorld::kIsolatedWorld);
-  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
-      base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
-      ^bool {
-        return frames_manager->GetAllWebFrames().size() == 4;
-      }));
-
   PageContextWrapperConfigBuilder config_builder;
   config_builder.SetGraftCrossOriginFrameContent(true);
   config_builder.SetIncludeSameSiteOnly(true);
   config_builder.SetUseRichExtraction(true);
   PageContextWrapperConfig config = config_builder.Build();
 
-  // Run a throwaway extraction so the extractor assigns each iframe its remote
-  // token and starts registration, then wait until the parent frame has
-  // processed `registerAsChildFrameAck` (`FRAME_REGISTERED == 10`) for every
-  // iframe. Each iframe keeps its token across extractions, so the checked
-  // extraction below does not race the wrapper's short registration timeout,
-  // and no in-flight watchdog retry can re-register the navigated iframe's
-  // token to the cross-site document later.
-  ASSERT_TRUE(RunPageContextWrapperWithConfig(
-                  web_state(), config,
-                  ^(PageContextWrapper* wrapper) {
-                    wrapper.shouldGetAnnotatedPageContent = YES;
-                  })
-                  .has_value());
-  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
-      TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^bool {
-        id all_registered = CallJavascript(
-            "(() => {"
-            "  if (!window.__gCrWeb?.hasRegisteredApi("
-            "          'remoteFrameRegistration')) {"
-            "    return false;"
-            "  }"
-            "  const api = "
-            "window.__gCrWeb.getRegisteredApi('remoteFrameRegistration');"
-            "  if (!api.hasProperty('registrationLogbook')) {"
-            "    return false;"
-            "  }"
-            "  const logbook = api.getProperty('registrationLogbook');"
-            "  const iframes = [...document.querySelectorAll('iframe')];"
-            "  return iframes.length === 3 && iframes.every(iframe => {"
-            "    const token = "
-            "iframe.getAttribute('__gCrChildFrameRemoteToken');"
-            "    return token && logbook.get(token) === 10;"
-            "  });"
-            "})()");
-        return [all_registered isEqual:@YES];
-      }));
+  ASSERT_NO_FATAL_FAILURE(LoadPageAndWaitForIframeRegistration(
+      main_html, /*iframe_count=*/3, config));
 
   PageContextWrapperCallbackResponse initial_response =
       RunPageContextWrapperWithConfig(
@@ -9991,30 +10308,8 @@ TEST_P(PageContextWrapperTest,
   ASSERT_TRUE(registrar);
   EXPECT_TRUE(registrar->LookupChildFrame(*navigated_remote_token).has_value());
 
-  // Navigate the first iframe cross-site via `contentWindow.location.replace`,
-  // leaving its DOM `src` attribute pointing to the initial same-site URL
-  // without pushing a subframe `WKBackForwardListItem` over `LoadHtml`'s item.
-  CallJavascript(base::StrCat({"window.frames[0].location.replace('",
-                               resolved_cross_site_url.spec(), "'); true;"}));
-
-  // Wait until the cross-site navigation commits and
-  // `WebFrameBecameUnavailable` evicts the initial frame mapping from
-  // `ChildFrameRegistrar`.
-  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
-      base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
-      ^bool {
-        if (registrar->LookupChildFrame(*navigated_remote_token).has_value()) {
-          return false;
-        }
-        size_t cross_site_frame_count = 0;
-        for (web::WebFrame* frame : frames_manager->GetAllWebFrames()) {
-          if (!frame->IsMainFrame() &&
-              frame->GetUrl() == resolved_cross_site_url) {
-            ++cross_site_frame_count;
-          }
-        }
-        return cross_site_frame_count == 2;
-      }));
+  ASSERT_NO_FATAL_FAILURE(NavigateFirstIframeAndWaitForEviction(
+      resolved_cross_site_url, *navigated_remote_token));
 
   PageContextWrapperCallbackResponse second_response =
       RunPageContextWrapperWithConfig(
@@ -10086,15 +10381,111 @@ TEST_P(PageContextWrapperTest,
             url::Origin::Create(resolved_cross_site_url).Serialize());
 }
 
+// Tests that when a same-site iframe is initially extracted/registered and then
+// navigated cross-site via `contentWindow.location`, a subsequent extraction
+// with `include_same_site_only` disabled leaves the unresolved navigated
+// iframe unredacted but without the `url` and `security_origin` of its stale
+// DOM `src` attribute.
+TEST_F(PageContextWrapperTest,
+       ExtractPageContext_SameSiteOnlyDisabled_NavigatedIframeScrubsDomOrigin) {
+  auto page_structure = HtmlPage(
+      "Main", Paragraph("Main frame text"),
+      Iframe(TestOrigin::kCrossA,
+             HtmlPage("Subdomain", Paragraph("Initial same-site text")),
+             "navigated_frame"),
+      Iframe(TestOrigin::kCrossB,
+             HtmlPage("CrossSite", Paragraph("Cross-site target text")),
+             "cross_site_target"));
+
+  std::string main_html = page_helper_->Build(page_structure);
+  GURL subdomain_url = page_helper_->GetUrlForId("navigated_frame");
+  GURL cross_site_url = page_helper_->GetUrlForId("cross_site_target");
+  GURL resolved_cross_site_url =
+      xorigin_test_server_b_.GetURL("localhost", cross_site_url.path());
+  base::ReplaceSubstringsAfterOffset(&main_html, 0, cross_site_url.spec(),
+                                     resolved_cross_site_url.spec());
+
+  PageContextWrapperConfigBuilder config_builder;
+  config_builder.SetGraftCrossOriginFrameContent(true);
+  config_builder.SetIncludeSameSiteOnly(false);
+  config_builder.SetUseRichExtraction(true);
+  PageContextWrapperConfig config = config_builder.Build();
+
+  ASSERT_NO_FATAL_FAILURE(LoadPageAndWaitForIframeRegistration(
+      main_html, /*iframe_count=*/2, config));
+
+  PageContextWrapperCallbackResponse initial_response =
+      RunPageContextWrapperWithConfig(
+          web_state(), config, ^(PageContextWrapper* wrapper) {
+            wrapper.shouldGetAnnotatedPageContent = YES;
+          });
+  ASSERT_TRUE(initial_response.has_value());
+  const auto& initial_root =
+      initial_response.value()->annotated_page_content().root_node();
+  ASSERT_EQ(initial_root.children_nodes_size(), 3);
+  const auto& initial_iframe_node = initial_root.children_nodes(1);
+  ASSERT_TRUE(
+      initial_iframe_node.content_attributes().iframe_data().has_frame_data());
+  ASSERT_EQ(
+      initial_iframe_node.content_attributes().iframe_data().frame_data().url(),
+      subdomain_url.spec());
+  ASSERT_EQ(initial_iframe_node.children_nodes_size(), 1);
+
+  std::optional<autofill::RemoteFrameToken> navigated_remote_token =
+      DeserializeFrameIdAsRemoteFrameToken(
+          initial_iframe_node.content_attributes()
+              .iframe_data()
+              .frame_data()
+              .document_identifier()
+              .serialized_token());
+  ASSERT_TRUE(navigated_remote_token.has_value());
+  autofill::ChildFrameRegistrar* registrar =
+      autofill::ChildFrameRegistrar::FromWebState(web_state());
+  ASSERT_TRUE(registrar);
+  ASSERT_TRUE(registrar->LookupChildFrame(*navigated_remote_token).has_value());
+
+  ASSERT_NO_FATAL_FAILURE(NavigateFirstIframeAndWaitForEviction(
+      resolved_cross_site_url, *navigated_remote_token));
+
+  PageContextWrapperCallbackResponse second_response =
+      RunPageContextWrapperWithConfig(
+          web_state(), config, ^(PageContextWrapper* wrapper) {
+            wrapper.shouldGetAnnotatedPageContent = YES;
+          });
+  ASSERT_TRUE(second_response.has_value())
+      << "error=" << static_cast<int>(second_response.error());
+  const auto& root_node =
+      second_response.value()->annotated_page_content().root_node();
+  ASSERT_EQ(root_node.children_nodes_size(), 3);
+
+  // The unresolved navigated iframe stays unredacted with same-site gating
+  // off, but must not report its stale same-site DOM `src` as its `url` or
+  // `security_origin`.
+  const auto& navigated_node = root_node.children_nodes(1);
+  EXPECT_EQ(navigated_node.content_attributes().attribute_type(),
+            optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
+  const auto& navigated_iframe_data =
+      navigated_node.content_attributes().iframe_data();
+  ASSERT_TRUE(navigated_iframe_data.has_frame_data());
+  EXPECT_FALSE(navigated_iframe_data.frame_data().has_url());
+  EXPECT_FALSE(navigated_iframe_data.frame_data().has_security_origin());
+  EXPECT_FALSE(navigated_iframe_data.has_redacted_frame_metadata());
+  EXPECT_EQ(navigated_node.children_nodes_size(), 0);
+
+  // The mapped cross-site iframe stays grafted with its committed metadata.
+  const auto& cross_site_iframe_data =
+      root_node.children_nodes(2).content_attributes().iframe_data();
+  ASSERT_TRUE(cross_site_iframe_data.has_frame_data());
+  EXPECT_EQ(cross_site_iframe_data.frame_data().url(),
+            resolved_cross_site_url.spec());
+  EXPECT_EQ(cross_site_iframe_data.frame_data().security_origin().value(),
+            url::Origin::Create(resolved_cross_site_url).Serialize());
+}
+
 // Tests that when `include_same_site_only` is disabled.
 // 1. Same-site cross-origin subdomain iframes are extracted and grafted.
 // 2. Cross-site iframes are ALSO extracted and grafted (not skipped/redacted).
-TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnlyDisabled) {
-  if (!IsRefactored()) {
-    GTEST_SKIP()
-        << "Frame grafter not supported for the non-refactored APC wrapper";
-  }
-
+TEST_F(PageContextWrapperTest, ExtractPageContext_SameSiteOnlyDisabled) {
   auto page_structure = HtmlPage(
       "Main", Paragraph("Main frame text"),
       Iframe(TestOrigin::kCrossA,
@@ -10124,20 +10515,13 @@ TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnlyDisabled) {
   config_builder.SetGraftCrossOriginFrameContent(true);
   config_builder.SetIncludeSameSiteOnly(false);
 
-  if (IsRefactored()) {
-    config_builder.SetUseRichExtraction(true);
-  }
+  config_builder.SetUseRichExtraction(true);
 
   PageContextWrapperConfig config = config_builder.Build();
 
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
       web_state(), config, ^(PageContextWrapper* wrapper) {
-        if (IsRefactored()) {
-          wrapper.shouldGetAnnotatedPageContent = YES;
-        } else {
-          wrapper.shouldGetInnerText = YES;
-          wrapper.shouldGetAnnotatedPageContent = YES;
-        }
+        wrapper.shouldGetAnnotatedPageContent = YES;
       });
 
   ASSERT_TRUE(response.has_value());
@@ -10146,60 +10530,45 @@ TEST_P(PageContextWrapperTest, ExtractPageContext_SameSiteOnlyDisabled) {
 
   ASSERT_TRUE(page_context);
 
-  if (IsRefactored()) {
-    const auto& annotated_page_content = page_context->annotated_page_content();
-    const auto& root_node = annotated_page_content.root_node();
+  const auto& annotated_page_content = page_context->annotated_page_content();
+  const auto& root_node = annotated_page_content.root_node();
 
-    // Both subframes should be successfully extracted/grafted.
-    ASSERT_EQ(root_node.children_nodes_size(), 3);
+  // Both subframes should be successfully extracted/grafted.
+  ASSERT_EQ(root_node.children_nodes_size(), 3);
 
-    const optimization_guide::proto::ContentNode* subdomain_node =
-        &root_node.children_nodes(1);
-    const optimization_guide::proto::ContentNode* cross_site_node =
-        &root_node.children_nodes(2);
+  const optimization_guide::proto::ContentNode* subdomain_node =
+      &root_node.children_nodes(1);
+  const optimization_guide::proto::ContentNode* cross_site_node =
+      &root_node.children_nodes(2);
 
-    // Verify Subdomain is grafted.
-    EXPECT_TRUE(
-        subdomain_node->content_attributes().iframe_data().has_frame_data());
-    EXPECT_FALSE(subdomain_node->content_attributes()
-                     .iframe_data()
-                     .has_redacted_frame_metadata());
+  // Verify Subdomain is grafted.
+  EXPECT_TRUE(
+      subdomain_node->content_attributes().iframe_data().has_frame_data());
+  EXPECT_FALSE(subdomain_node->content_attributes()
+                   .iframe_data()
+                   .has_redacted_frame_metadata());
 
-    // Verify Cross-site is ALSO grafted.
-    EXPECT_TRUE(
-        cross_site_node->content_attributes().iframe_data().has_frame_data());
-    EXPECT_FALSE(cross_site_node->content_attributes()
-                     .iframe_data()
-                     .has_redacted_frame_metadata());
-    EXPECT_EQ(
-        cross_site_node->content_attributes().iframe_data().frame_data().url(),
-        resolved_cross_site_url.spec());
+  // Verify Cross-site is ALSO grafted.
+  EXPECT_TRUE(
+      cross_site_node->content_attributes().iframe_data().has_frame_data());
+  EXPECT_FALSE(cross_site_node->content_attributes()
+                   .iframe_data()
+                   .has_redacted_frame_metadata());
+  EXPECT_EQ(
+      cross_site_node->content_attributes().iframe_data().frame_data().url(),
+      resolved_cross_site_url.spec());
 
-    // Verify cross-site nested text is extracted.
-    ASSERT_EQ(cross_site_node->children_nodes_size(), 1);
-    const auto& cross_site_page = cross_site_node->children_nodes(0);
-    ASSERT_EQ(cross_site_page.children_nodes_size(), 1);
-    const auto& cross_site_paragraph = cross_site_page.children_nodes(0);
-    ASSERT_EQ(cross_site_paragraph.children_nodes_size(), 1);
-    EXPECT_EQ(cross_site_paragraph.children_nodes(0)
-                  .content_attributes()
-                  .text_data()
-                  .text_content(),
-              "Cross-site iframe text");
-
-  } else {
-    const auto& inner_text = page_context->inner_text();
-    EXPECT_THAT(inner_text, testing::HasSubstr("Main frame text"));
-    EXPECT_THAT(inner_text, testing::HasSubstr("Subdomain iframe text"));
-    // Cross-site text SHOULD also be extracted when same-site gating is
-    // disabled.
-    EXPECT_THAT(inner_text, testing::HasSubstr("Cross-site iframe text"));
-
-    const auto& annotated_page_content = page_context->annotated_page_content();
-    const auto& root_node = annotated_page_content.root_node();
-
-    ASSERT_EQ(root_node.children_nodes_size(), 3);
-  }
+  // Verify cross-site nested text is extracted.
+  ASSERT_EQ(cross_site_node->children_nodes_size(), 1);
+  const auto& cross_site_page = cross_site_node->children_nodes(0);
+  ASSERT_EQ(cross_site_page.children_nodes_size(), 1);
+  const auto& cross_site_paragraph = cross_site_page.children_nodes(0);
+  ASSERT_EQ(cross_site_paragraph.children_nodes_size(), 1);
+  EXPECT_EQ(cross_site_paragraph.children_nodes(0)
+                .content_attributes()
+                .text_data()
+                .text_content(),
+            "Cross-site iframe text");
 }
 
 UIImage* CreateTestImage(CGSize size, CGFloat scale) {
@@ -10218,7 +10587,7 @@ UIImage* CreateTestImage(CGSize size, CGFloat scale) {
 // without error. Configures a wrapper with no redaction boxes, encodes a
 // synthetic test image, and verifies that a valid base64-encoded PNG screenshot
 // is produced.
-TEST_P(PageContextWrapperTest, ImageRedaction_EmptyArray) {
+TEST_F(PageContextWrapperTest, ImageRedaction_EmptyArray) {
   PageContextWrapper* wrapper = [[PageContextWrapper alloc]
         initWithWebState:web_state()
                   config:PageContextWrapperConfigBuilder().Build()
@@ -10242,10 +10611,65 @@ TEST_P(PageContextWrapperTest, ImageRedaction_EmptyArray) {
   EXPECT_GT(screenshot_data.length(), 0u);
 }
 
+// Tests that screenshot encoding ignores non-finite or non-positive `zoomScale`
+// values and saturates overflowing `screenshot_size` and zoomed `iframe_info`
+// bounding boxes to `int32` bounds.
+TEST_F(PageContextWrapperTest,
+       ScreenshotIframeInfoZoomScalingSaturatesAndIgnoresNonFiniteScale) {
+  FakeCRWWebViewProxy* fake_proxy = [[FakeCRWWebViewProxy alloc] init];
+  FakeCRWWebViewScrollViewProxy* fake_scroll_proxy =
+      [[FakeCRWWebViewScrollViewProxy alloc] init];
+  fake_proxy.scrollViewProxy = fake_scroll_proxy;
+  fake_web_state()->SetWebViewProxy((id<CRWWebViewProxy>)fake_proxy);
+
+  PageContextWrapper* wrapper =
+      [[PageContextWrapper alloc] initWithWebState:fake_web_state()
+                                completionCallback:base::DoNothing()];
+  optimization_guide::proto::ScreenshotInfo* screenshot_info =
+      [wrapper pageContextForTesting]
+          ->mutable_annotated_page_content()
+          ->mutable_gemini_in_chrome_page_metadata()
+          ->mutable_screenshot_info();
+  optimization_guide::proto::BoundingRect* box =
+      screenshot_info->add_iframe_info()->mutable_bounding_box();
+  box->set_x(1500000000);
+  box->set_y(-1500000000);
+  box->set_width(1200000000);
+  box->set_height(100);
+
+  UIImage* test_image = CreateTestImage(CGSizeMake(100, 80), 2.0);
+  UIImage* oversized_point_image =
+      [UIImage imageWithCGImage:test_image.CGImage
+                          scale:1.0e-10
+                    orientation:UIImageOrientationUp];
+
+  for (CGFloat invalid_scale : {std::numeric_limits<CGFloat>::infinity(),
+                                std::numeric_limits<CGFloat>::quiet_NaN(),
+                                CGFloat{0.0}, CGFloat{-2.0}}) {
+    fake_scroll_proxy.testZoomScale = invalid_scale;
+    [wrapper encodeImageAndSetTabScreenshotForTesting:oversized_point_image];
+    EXPECT_EQ(screenshot_info->screenshot_size().width(), 2147483647);
+    EXPECT_EQ(screenshot_info->screenshot_size().height(), 2147483647);
+    EXPECT_EQ(box->x(), 1500000000);
+    EXPECT_EQ(box->y(), -1500000000);
+    EXPECT_EQ(box->width(), 1200000000);
+    EXPECT_EQ(box->height(), 100);
+  }
+
+  fake_scroll_proxy.testZoomScale = 2.0;
+  [wrapper encodeImageAndSetTabScreenshotForTesting:test_image];
+  EXPECT_EQ(screenshot_info->screenshot_size().width(), 100);
+  EXPECT_EQ(screenshot_info->screenshot_size().height(), 80);
+  EXPECT_EQ(box->x(), 2147483647);
+  EXPECT_EQ(box->y(), -2147483648);
+  EXPECT_EQ(box->width(), 2147483647);
+  EXPECT_EQ(box->height(), 200);
+}
+
 // Test that redaction bounding boxes extending outside image boundaries do not
 // crash. Configures negative coordinates and boxes larger than the test image,
 // and verifies that the renderer safely clips drawing operations without error.
-TEST_P(PageContextWrapperTest, ImageRedaction_OutOfBoundsClippingSafety) {
+TEST_F(PageContextWrapperTest, ImageRedaction_OutOfBoundsClippingSafety) {
   PageContextWrapper* wrapper = [[PageContextWrapper alloc]
         initWithWebState:web_state()
                   config:PageContextWrapperConfigBuilder().Build()
@@ -10265,7 +10689,7 @@ TEST_P(PageContextWrapperTest, ImageRedaction_OutOfBoundsClippingSafety) {
 
 // Test that `shouldRedactDecisionForScreenshot:` returns YES for OTP fields and
 // NO for password fields when OTP screenshot redaction is enabled.
-TEST_P(PageContextWrapperTest, ImageRedaction_AutofillOTP) {
+TEST_F(PageContextWrapperTest, ImageRedaction_AutofillOTP) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{kPageContextAutofillOtpRedactions},
@@ -10290,7 +10714,7 @@ TEST_P(PageContextWrapperTest, ImageRedaction_AutofillOTP) {
 // fields (including standard passwords and custom CSS/JS password heuristics)
 // and NO for OTP and sensitive payment fields when only password screenshot
 // redaction is enabled.
-TEST_P(PageContextWrapperTest, ImageRedaction_PasswordFields) {
+TEST_F(PageContextWrapperTest, ImageRedaction_PasswordFields) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{kPageContextScreenshotPasswordRedaction},
@@ -10325,11 +10749,7 @@ TEST_P(PageContextWrapperTest, ImageRedaction_PasswordFields) {
 
 // Tests that CSS position properties (fixed, absolute, relative, sticky)
 // are extracted into the node geometry.
-TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssPosition) {
-  if (!IsRefactored()) {
-    return;
-  }
-
+TEST_F(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssPosition) {
   auto page_structure = HtmlPage(
       "CssPosition",
       RawHtml("<div id='fixed' style='position: fixed; top: 0; left: 0; "
@@ -10396,12 +10816,8 @@ TEST_P(PageContextWrapperTest, PopulatePageContext_RichExtraction_CssPosition) {
 
 // Tests that <dialog> elements are extracted as DIALOG_MODAL or
 // DIALOG_MODELESS.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_DialogElements) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage(
       "DialogElements",
       RawHtml(
@@ -10449,12 +10865,8 @@ TEST_P(PageContextWrapperTest,
 
 // Test that fixed-position elements inside an open ShadowRoot are extracted
 // with CSS_POSITION_FIXED and valid geometry.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ShadowDomFixed) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("ShadowDomFixed", RawHtml(R"HTML(
         <div id="host"></div>
         <script>
@@ -10503,12 +10915,8 @@ TEST_P(PageContextWrapperTest,
 
 // Test that fixed position elements retain their viewport-relative geometry
 // and CSS_POSITION_FIXED after the page is scrolled.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ScrollFixedBoundingBox) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("ScrollFixed", RawHtml(R"HTML(
         <style>
           body { margin: 0; height: 3000px; }
@@ -10568,12 +10976,8 @@ TEST_P(PageContextWrapperTest,
 
 // Test that an ancestor with a CSS transform acts as a containing block for
 // absolute-position descendants.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockTransformAbsolute) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure =
       HtmlPage("TransformAbsoluteContainingBlock", RawHtml(R"HTML(
         <style>body { margin: 0; }</style>
@@ -10625,12 +11029,8 @@ TEST_P(PageContextWrapperTest,
 
 // Test that out-of-flow containing blocks without overflow clipping properly
 // escape ancestor overflow clips so their descendants are not re-clamped.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockEscapesAncestorClip) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("EscapedAncestorClip", RawHtml(R"HTML(
         <style>body { margin: 0; }</style>
         <div id="ancestor-clip"
@@ -10686,12 +11086,8 @@ TEST_P(PageContextWrapperTest,
 // descendants (transform, translate, rotate, scale, perspective, contain and
 // backdrop-filter) clips those descendants, and that a clipping container
 // without any of them doesn't.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockProperties) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   struct ContainerCase {
     const char* description;
     bool forms_containing_block;
@@ -10795,12 +11191,8 @@ TEST_P(PageContextWrapperTest,
 // container are clipped according to the actual layout. Pre-iOS 26 don't make
 // `filter` establish a containing block, so these descendants are laid out
 // outside of the container and must not be clipped by it.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockFilter) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   // On iOS 26+, WebKit makes `filter` form a containing block, so the children
   // are clipped to the 100x50 container. Otherwise they escape the container.
   int expected_visible_width = 150;
@@ -10865,12 +11257,8 @@ TEST_P(PageContextWrapperTest,
 // Test that a clipping containing block clips fixed and absolute descendants
 // that are nested under static wrappers, which don't form containing blocks and
 // must pass the containing block clip through to their descendants.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockNestedDescendants) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   // The wrappers are <section> elements so that they are extracted as content
   // nodes (plain <div> wrappers are skipped and don't get a clipping context of
   // their own). The absolute child is a <p> for the same reason.
@@ -10937,13 +11325,9 @@ TEST_P(PageContextWrapperTest,
 // its nested fixed and absolute descendants to the clip applied to the
 // containing block itself, so they don't escape an ancestor overflow clip that
 // they would otherwise escape.
-TEST_P(
+TEST_F(
     PageContextWrapperTest,
     PopulatePageContext_RichExtraction_ContainingBlockNestedDescendantsWithoutOverflowClip) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   // The containing block and wrappers are <section> elements so that they are
   // extracted as content nodes (plain <div> elements without overflow clipping
   // are skipped and don't get a clipping context of their own). The absolute
@@ -11014,12 +11398,8 @@ TEST_P(
 // when matching containing-block properties (e.g. transform or vendor-prefixed
 // -webkit-transform) and not unrelated properties with overlapping substrings
 // (e.g. text-transform).
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_ContainingBlockWillChange) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("WillChangeContainingBlock", RawHtml(R"HTML(
         <style>body { margin: 0; }</style>
         <div id="will-change-transform"
@@ -11131,12 +11511,8 @@ TEST_P(PageContextWrapperTest,
 
 // Test that dynamically mutating an element's CSS position to fixed right
 // before extraction updates its geometry and CSS_POSITION_FIXED.
-TEST_P(PageContextWrapperTest,
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_RichExtraction_DynamicPositionMutation) {
-  if (!IsRefactored()) {
-    return;
-  }
-
   auto page_structure = HtmlPage("DynamicPositionMutation", RawHtml(R"HTML(
         <div id="banner"
              style="position: static; width: 100px; height: 50px;">Banner</div>
@@ -11179,13 +11555,9 @@ TEST_P(PageContextWrapperTest,
 // Test that in actionable Rich APC extraction, node geometries inside both
 // same-origin and cross-origin iframes are translated to top-level absolute
 // coordinates rather than remaining relative to their local iframe.
-TEST_P(
+TEST_F(
     PageContextWrapperTest,
     PopulatePageContext_RichExtractionActionable_IframeNodeGeometriesAreAbsolute) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
-
   auto same_origin_child = HtmlPage(
       "Same Origin Child",
       RawHtml("<style>html, body { margin: 0; padding: 0; }</style>"
@@ -11320,29 +11692,45 @@ TEST_P(
 // Test that a password field inside a same-origin iframe gets a screenshot
 // redaction box at its main frame position, with the iframe offset applied
 // exactly once, and that the field's translated geometry in the tree matches
-// that box. This guards against translating the tree before the redaction
-// boxes are collected from it.
-TEST_P(PageContextWrapperTest,
+// that box. Redaction boxes are collected from the translated tree, so this
+// guards against applying the iframe offset twice.
+TEST_F(PageContextWrapperTest,
        PopulatePageContext_IframePasswordRedactionBoxMatchesTreeGeometry) {
-  if (!IsRefactored()) {
-    GTEST_SKIP() << "ApcV2 not supported for the non-refactored APC wrapper";
-  }
+  ExpectIframePasswordRedactionBoxAt(/*iframe_top=*/30, /*input_top=*/10,
+                                     /*expected_y=*/40);
+}
 
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeature(
-      kPageContextScreenshotPasswordRedaction);
+// Tests that a password field inside a same-origin iframe partially scrolled
+// above the viewport gets a screenshot redaction box positioned by the iframe's
+// outer box origin, not by its viewport-clipped visible box, matching the
+// field's translated geometry in the tree.
+TEST_F(
+    PageContextWrapperTest,
+    PopulatePageContext_PartiallyScrolledIframePasswordRedactionBoxUsesOuterOrigin) {
+  ExpectIframePasswordRedactionBoxAt(/*iframe_top=*/-20, /*input_top=*/30,
+                                     /*expected_y=*/10);
+}
 
+// Tests that the `iframe_info` of a cross-site iframe nested in a same-origin
+// iframe partially scrolled above the viewport is in main frame coordinates.
+// This fails if the wrapper builds `screenshot_info` before it calls
+// `TranslateIframeNodeGeometries`.
+TEST_F(
+    PageContextWrapperTest,
+    PopulatePageContext_PartiallyScrolledIframeNestedCrossSiteIframeInfoUsesOuterOrigin) {
+  // The sandboxed frame has an opaque origin, so it is never same-site and its
+  // placeholder is recorded for `screenshot_info`.
   auto child_page = HtmlPage(
-      "Password Child",
+      "Sandboxed Child",
       RawHtml("<style>html, body { margin: 0; padding: 0; }</style>"
-              "<input type='password' value='secret' style='position: "
-              "absolute; left: 5px; top: 10px; width: 40px; height: 20px; "
-              "margin: 0; padding: 0; border: none;'>"));
+              "<iframe sandbox srcdoc='Cross-site text' style='position: "
+              "absolute; left: 5px; top: 30px; width: 40px; height: 20px; "
+              "margin: 0; padding: 0; border: none;'></iframe>"));
   auto page_structure = HtmlPage(
       "Main Frame",
       RawHtml("<style>"
               "html, body { margin: 0; padding: 0; }"
-              "iframe { position: absolute; left: 20px; top: 30px; width: "
+              "iframe { position: absolute; left: 20px; top: -20px; width: "
               "70px; height: 60px; border: none; margin: 0; padding: 0; }"
               "</style>"),
       Iframe(TestOrigin::kMain, std::move(child_page), "iframe_same"));
@@ -11354,46 +11742,889 @@ TEST_P(PageContextWrapperTest,
   auto* frames_manager = web_state()->GetWebFramesManager(
       extractor_feature()->GetSupportedContentWorld());
   ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(base::Seconds(5), ^{
-    return frames_manager->GetAllWebFrames().size() == 2;
+    return frames_manager->GetAllWebFrames().size() >= 2;
   }));
+
+  PageContextWrapperConfigBuilder config_builder;
+  config_builder.SetGraftCrossOriginFrameContent(true);
+  config_builder.SetIncludeSameSiteOnly(true);
+  // Actionable mode implies rich extraction and extracts IFRAME geometry
+  // regardless of the screenshot redaction flags, so the nested placeholder is
+  // always recorded.
+  config_builder.SetUseRichExtractionWithActionable(true);
+  PageContextWrapperConfig config = config_builder.Build();
+
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_TRUE(response.has_value());
+  const optimization_guide::proto::ScreenshotInfo& screenshot_info =
+      response.value()
+          ->annotated_page_content()
+          .gemini_in_chrome_page_metadata()
+          .screenshot_info();
+  ASSERT_EQ(screenshot_info.iframe_info_size(), 1);
+
+  // The same-origin iframe's outer box origin (20, -20) offsets the nested
+  // frame at local (5, 30).
+  const optimization_guide::proto::BoundingRect& box =
+      screenshot_info.iframe_info(0).bounding_box();
+  EXPECT_EQ(box.x(), 25);
+  EXPECT_EQ(box.y(), 10);
+  EXPECT_EQ(box.width(), 40);
+  EXPECT_EQ(box.height(), 20);
+}
+// Tests that the main frame `DocumentIdentifier` stays the same across
+// extractions of the same document, like on desktop, and changes when a new
+// document loads. Consumers key element IDs on this token across turns.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_ApcV2_MainFrameDocumentIdentifierIsStable) {
+  test_server_.RegisterRequestHandler(base::BindRepeating(
+      &net::test_server::HandlePrefixedRequest, "/first.html",
+      base::BindRepeating(&testing::HandlePageWithHtml,
+                          "<html><body><button>First</button></body></html>")));
+  test_server_.RegisterRequestHandler(base::BindRepeating(
+      &net::test_server::HandlePrefixedRequest, "/second.html",
+      base::BindRepeating(
+          &testing::HandlePageWithHtml,
+          "<html><body><button>Second</button></body></html>")));
+  ASSERT_TRUE(test_server_.Start());
+
+  web::WebFramesManager* frames_manager = web_state()->GetWebFramesManager(
+      extractor_feature()->GetSupportedContentWorld());
+  autofill::ChildFrameRegistrar* registrar =
+      autofill::ChildFrameRegistrar::GetOrCreateForWebState(web_state());
+
+  // Waits until a page loads in a main frame other than `old_frame_id`.
+  auto wait_for_new_main_frame = [&](const std::string& old_frame_id) {
+    return base::test::ios::WaitUntilConditionOrTimeout(
+        TestTimeouts::action_max_timeout(), /*run_message_loop=*/true, ^bool {
+          web::WebFrame* main_frame = frames_manager->GetMainWebFrame();
+          return !web_state()->IsLoading() && main_frame &&
+                 main_frame->GetFrameId() != old_frame_id;
+        });
+  };
+
+  // Extracts the APC and returns its main frame `DocumentIdentifier` token
+  // and the DOM node ID of the first node under the root.
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
+  auto extract = [&]() -> std::pair<std::string, int32_t> {
+    PageContextWrapperCallbackResponse response =
+        RunPageContextWrapperWithConfig(
+            web_state(), config, ^(PageContextWrapper* wrapper) {
+              wrapper.shouldGetAnnotatedPageContent = YES;
+            });
+    if (!response.has_value()) {
+      ADD_FAILURE() << "Extraction failed with error "
+                    << static_cast<int>(response.error());
+      return {};
+    }
+    const auto& apc = response.value()->annotated_page_content();
+    if (apc.root_node().children_nodes_size() == 0) {
+      ADD_FAILURE() << "Root node has no children";
+      return {};
+    }
+    return {apc.main_frame_data().document_identifier().serialized_token(),
+            apc.root_node()
+                .children_nodes(0)
+                .content_attributes()
+                .common_ancestor_dom_node_id()};
+  };
+
+  // Returns the main frame that `token` resolves to through the registrar.
+  auto lookup_local_token = [&](const std::string& token) {
+    std::optional<autofill::RemoteFrameToken> remote_token =
+        DeserializeFrameIdAsRemoteFrameToken(token);
+    return remote_token ? registrar->LookupChildFrame(*remote_token)
+                        : std::nullopt;
+  };
+
+  web_state()->GetNavigationManager()->LoadURLWithParams(
+      web::NavigationManager::WebLoadParams(
+          test_server_.GetURL("/first.html")));
+  ASSERT_TRUE(wait_for_new_main_frame(""));
+  const std::string first_frame_id =
+      frames_manager->GetMainWebFrame()->GetFrameId();
+
+  // Two extractions of the same document report the same token and DOM node
+  // IDs, and the token resolves to the main frame.
+  auto [token1, node_id1] = extract();
+  auto [token2, node_id2] = extract();
+  ASSERT_FALSE(token1.empty());
+  EXPECT_EQ(token1, token2);
+  EXPECT_NE(node_id1, 0);
+  EXPECT_EQ(node_id1, node_id2);
+  EXPECT_EQ(lookup_local_token(token1),
+            DeserializeFrameIdAsLocalFrameToken(first_frame_id));
+
+  // A same-document navigation keeps the document and its token. Only the
+  // fragment changes, so the reload below still requests "/first.html".
+  ASSERT_TRUE([web::test::ExecuteJavaScript(
+      @"history.pushState({}, '', '#same-doc'); location.hash === '#same-doc';",
+      web_state()) isEqual:@YES]);
+  auto [same_doc_token, same_doc_node_id] = extract();
+  EXPECT_EQ(same_doc_token, token1);
+  EXPECT_EQ(same_doc_node_id, node_id1);
+
+  // A reload loads a new document with a new token, and the old token no
+  // longer resolves.
+  web_state()->GetNavigationManager()->Reload(web::ReloadType::NORMAL,
+                                              /*check_for_reposts=*/false);
+  ASSERT_TRUE(wait_for_new_main_frame(first_frame_id));
+  const std::string reloaded_frame_id =
+      frames_manager->GetMainWebFrame()->GetFrameId();
+  const std::string reload_token = extract().first;
+  ASSERT_FALSE(reload_token.empty());
+  EXPECT_NE(reload_token, token1);
+  EXPECT_FALSE(lookup_local_token(token1).has_value());
+  EXPECT_EQ(lookup_local_token(reload_token),
+            DeserializeFrameIdAsLocalFrameToken(reloaded_frame_id));
+
+  // A cross-document navigation also loads a new document with a new token.
+  web_state()->GetNavigationManager()->LoadURLWithParams(
+      web::NavigationManager::WebLoadParams(
+          test_server_.GetURL("/second.html")));
+  ASSERT_TRUE(wait_for_new_main_frame(reloaded_frame_id));
+  const std::string second_frame_id =
+      frames_manager->GetMainWebFrame()->GetFrameId();
+  const std::string second_token = extract().first;
+  ASSERT_FALSE(second_token.empty());
+  EXPECT_NE(second_token, reload_token);
+  EXPECT_FALSE(lookup_local_token(reload_token).has_value());
+  EXPECT_EQ(lookup_local_token(second_token),
+            DeserializeFrameIdAsLocalFrameToken(second_frame_id));
+
+  // A stale result arriving after navigation gets a one-off token distinct
+  // from the current and previous documents' tokens, and is not registered.
+  PageContextWrapper* stale_wrapper =
+      [[PageContextWrapper alloc] initWithWebState:web_state()
+                                            config:config
+                                completionCallback:base::DoNothing()];
+  base::DictValue stale_dict;
+  stale_dict.Set("rootNode", base::DictValue());
+  [stale_wrapper
+      populateForRichExtractionWithValue:stale_dict
+                          securityOrigin:url::Origin::Create(
+                                             test_server_.GetURL("/first.html"))
+                             isMainFrame:YES
+                         localFrameToken:DeserializeFrameIdAsLocalFrameToken(
+                                             reloaded_frame_id)];
+  const std::string stale_token = [stale_wrapper rootAPCNodeForTesting]
+                                      ->main_frame_data()
+                                      .document_identifier()
+                                      .serialized_token();
+  ASSERT_FALSE(stale_token.empty());
+  EXPECT_NE(stale_token, second_token);
+  EXPECT_NE(stale_token, reload_token);
+  EXPECT_FALSE(lookup_local_token(stale_token).has_value());
+}
+
+// Tests that `PageContextWrapper` rejects extraction with `kGenericError` when
+// the page navigates to another entry after the wrapper is constructed on the
+// attacker page (latching its url and title), rather than pairing the
+// attacker's identity with the new page's content and screenshot.
+TEST_F(PageContextWrapperTest, RejectsCrossNavigationBeforeExtraction) {
+  auto attacker_item = web::NavigationItem::Create();
+  attacker_item->SetURL(GURL("https://attacker.test/"));
+  auto victim_item = web::NavigationItem::Create();
+  victim_item->SetURL(GURL("https://victim.test/"));
+  web::FakeNavigationManager* navigation_manager =
+      ConfigureFakeWebStateForNavigation(attacker_item.get());
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  PageContextWrapper* wrapper =
+      [[PageContextWrapper alloc] initWithWebState:fake_web_state()
+                                completionCallback:future.GetCallback()];
+  wrapper.shouldGetAnnotatedPageContent = YES;
+  wrapper.shouldGetInnerText = YES;
+  wrapper.shouldGetSnapshot = YES;
+
+  CommitFakeNavigation(navigation_manager, victim_item.get());
+
+  [wrapper populatePageContextFieldsAsync];
+  // The request fails synchronously at the start of extraction.
+  EXPECT_TRUE(future.IsReady());
+
+  PageContextWrapperCallbackResponse response = future.Take();
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kGenericError);
+}
+
+// Tests that `PageContextWrapper` rejects extraction with `kGenericError` when
+// another history entry commits while an async extraction task (here a held
+// snapshot) is still pending.
+TEST_F(PageContextWrapperTest, RejectsNavigationCommittedDuringExtraction) {
+  auto attacker_item = web::NavigationItem::Create();
+  attacker_item->SetURL(GURL("https://attacker.test/"));
+  auto victim_item = web::NavigationItem::Create();
+  victim_item->SetURL(GURL("https://victim.test/"));
+  web::FakeNavigationManager* navigation_manager =
+      ConfigureFakeWebStateForNavigation(attacker_item.get());
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  SnapshotHoldingPageContextWrapper* wrapper =
+      [[SnapshotHoldingPageContextWrapper alloc]
+            initWithWebState:fake_web_state()
+          completionCallback:future.GetCallback()];
+  wrapper.shouldGetSnapshot = YES;
+
+  [wrapper populatePageContextFieldsAsyncWithTimeout:kNeverTimeOut];
+  ASSERT_TRUE(wrapper.snapshotHeld);
+
+  CommitFakeNavigation(navigation_manager, victim_item.get());
+  [wrapper releaseHeldSnapshot];
+
+  PageContextWrapperCallbackResponse response = future.Take();
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kGenericError);
+}
+
+// Tests that a navigation that never commits (e.g. one that becomes a
+// download) during extraction does not reject the request, since the
+// committed history entry is unchanged.
+TEST_F(PageContextWrapperTest, IgnoresUncommittedNavigationDuringExtraction) {
+  auto attacker_item = web::NavigationItem::Create();
+  attacker_item->SetURL(GURL("https://attacker.test/"));
+  ConfigureFakeWebStateForNavigation(attacker_item.get());
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  SnapshotHoldingPageContextWrapper* wrapper =
+      [[SnapshotHoldingPageContextWrapper alloc]
+            initWithWebState:fake_web_state()
+          completionCallback:future.GetCallback()];
+  wrapper.shouldGetSnapshot = YES;
+
+  [wrapper populatePageContextFieldsAsyncWithTimeout:kNeverTimeOut];
+  ASSERT_TRUE(wrapper.snapshotHeld);
+
+  web::FakeNavigationContext download_context;
+  download_context.SetWebState(fake_web_state());
+  download_context.SetUrl(GURL("https://attacker.test/file.zip"));
+  download_context.SetIsDownload(true);
+  fake_web_state()->OnNavigationStarted(&download_context);
+  fake_web_state()->OnNavigationFinished(&download_context);
+  [wrapper releaseHeldSnapshot];
+
+  PageContextWrapperCallbackResponse response = future.Take();
+  EXPECT_TRUE(response.has_value());
+}
+
+// Tests that `PageContextWrapper` rejects extraction with `kGenericError` when
+// the page itself navigates mid-flight using only attacker-controlled levers:
+// it observes the extraction nonce attribute in the shared DOM and calls
+// `history.back()` to the victim page. The snapshot is held until the victim
+// page has committed, so the request can only complete after the navigation,
+// which keeps the test free of timing races.
+TEST_F(PageContextWrapperTest, RejectsAttackerTriggeredBackNavigation) {
+  ASSERT_NO_FATAL_FAILURE(LoadVictimThenAttackerPage(
+      HtmlPage("Attacker", Paragraph(std::string(kAttackerText)),
+               RawHtml(std::string(kNonceTriggeredBackNavigationScript)))));
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  SnapshotHoldingPageContextWrapper* wrapper =
+      [[SnapshotHoldingPageContextWrapper alloc]
+            initWithWebState:web_state()
+          completionCallback:future.GetCallback()];
+  wrapper.shouldGetAnnotatedPageContent = YES;
+  wrapper.shouldGetSnapshot = YES;
+
+  [wrapper populatePageContextFieldsAsyncWithTimeout:kNeverTimeOut];
+  ASSERT_TRUE(WaitForCommittedUrl(VictimUrl()));
+  ASSERT_TRUE(wrapper.snapshotHeld);
+  [wrapper releaseHeldSnapshot];
+
+  PageContextWrapperCallbackResponse response = future.Take();
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kGenericError);
+}
+
+// Tests that native range/number inputs and ARIA range widgets populate
+// `ContentAttributes.range_data`.
+TEST_F(PageContextWrapperTest, PopulatePageContext_RangeData) {
+  auto page_structure = HtmlPage("", RawHtml(R"HTML(
+        <input id="range-default" type="range"
+               style="display:block;width:40px;height:10px;">
+        <input id="range" type="range" min="0" max="10" step="2" value="6"
+               aria-valuetext="6 of 10"
+               style="display:block;width:40px;height:10px;">
+        <input id="range-padded-min" type="range" min=" 80 " max="100"
+               style="display:block;width:40px;height:10px;">
+        <input id="range-step-any" type="range" min="0" max="1" step="any"
+               value="0.25" style="display:block;width:40px;height:10px;">
+        <input id="number" type="number" min="1" max="5" step="0.5" value="2.5"
+               style="display:block;width:40px;height:10px;">
+        <input id="number-unbounded" type="number"
+               style="display:block;width:40px;height:10px;">
+        <input id="number-masked" type="number" min="0" max="9999" step="1"
+               value="1234" aria-valuetext="secret"
+               style="display:block;width:40px;height:10px;
+                      -webkit-text-security:disc;">
+        <input id="number-masked-step-any" type="number" step="any" value="1234"
+               style="display:block;width:40px;height:10px;
+                      -webkit-text-security:disc;">
+        <div id="slider" role="slider" aria-valuemin="0" aria-valuemax="100"
+             aria-valuenow="75" aria-valuetext="75%"
+             style="display:block;width:40px;height:10px;"></div>
+        <div id="spinbutton" role="spinbutton" aria-valuemin="-5"
+             aria-valuemax="5" aria-valuenow="-2"
+             style="display:block;width:40px;height:10px;"></div>
+        <input id="text-spinbutton" type="text" role="spinbutton"
+               aria-valuemin="1" aria-valuemax="12" aria-valuenow="6"
+               value="6" style="display:block;width:40px;height:10px;">
+        <input id="password-slider" type="password" role="slider"
+               aria-valuemin="0" aria-valuemax="10" aria-valuenow="5"
+               value="secret" style="display:block;width:40px;height:10px;">
+        <input id="empty-password-slider" type="password" role="slider"
+               aria-valuemin="0" aria-valuemax="10" aria-valuenow="5"
+               style="display:block;width:40px;height:10px;">
+        <div id="progress" role="progressbar" aria-valuemin="0"
+             aria-valuemax="50" aria-valuenow="25"
+             style="display:block;width:40px;height:10px;"></div>
+        <div id="meter" role="meter" aria-valuemin="0" aria-valuemax="1"
+             aria-valuenow="0.8"
+             style="display:block;width:40px;height:10px;"></div>
+        <div id="scrollbar" role="scrollbar" aria-valuemin="0"
+             aria-valuemax="200" aria-valuenow="40"
+             style="display:block;width:40px;height:10px;"></div>
+        <div id="masked-slider" role="slider" aria-valuemin="0"
+             aria-valuemax="10" aria-valuenow="7"
+             style="display:block;width:40px;height:10px;
+                    -webkit-text-security:disc;"></div>
+        <div id="invalid-aria" role="slider" aria-valuenow="abc"
+             style="display:block;width:40px;height:10px;"></div>
+        <input id="number-inverted" type="number" min="10" max="5" value="7"
+               style="display:block;width:40px;height:10px;">
+        <div id="inverted-slider" role="slider" aria-valuemin="10"
+             aria-valuemax="5" aria-valuenow="7"
+             style="display:block;width:40px;height:10px;"></div>
+      )HTML"));
+  std::string main_html = page_helper_->Build(page_structure);
+
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  PageContextWrapperConfig config =
+      PageContextWrapperConfigBuilder()
+          .SetUseRichExtraction(true)
+          .SetUseRichExtractionWithActionable(true)
+          .Build();
+
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response.value()->has_annotated_page_content());
+
+  std::vector<optimization_guide::proto::ContentNode> range_nodes;
+  auto collect =
+      [&](auto&& self,
+          const optimization_guide::proto::ContentNode& node) -> void {
+    if (node.content_attributes().has_range_data()) {
+      range_nodes.push_back(node);
+    }
+    for (const auto& child : node.children_nodes()) {
+      self(self, child);
+    }
+  };
+  collect(collect, response.value()->annotated_page_content().root_node());
+
+  // `#number-masked-step-any` (all fields redacted), `#password-slider`,
+  // `#empty-password-slider`, `#masked-slider` (masked ARIA range widget), and
+  // `#invalid-aria` (non-numeric `aria-valuenow`) omit `range_data`, leaving 15
+  // nodes.
+  ASSERT_EQ(range_nodes.size(), 15u);
+
+  // Default <input type="range"> bounds (0..100, step 1, value 50).
+  const auto& range_default = range_nodes[0].content_attributes().range_data();
+  EXPECT_TRUE(range_default.has_min_value());
+  EXPECT_EQ(range_default.min_value(), 0.0);
+  EXPECT_EQ(range_default.max_value(), 100.0);
+  EXPECT_EQ(range_default.step(), 1.0);
+  EXPECT_EQ(range_default.current_value(), 50.0);
+
+  const auto& range = range_nodes[1].content_attributes().range_data();
+  EXPECT_TRUE(range.has_min_value());
+  EXPECT_EQ(range.min_value(), 0.0);
+  EXPECT_EQ(range.max_value(), 10.0);
+  EXPECT_EQ(range.step(), 2.0);
+  EXPECT_EQ(range.current_value(), 6.0);
+  EXPECT_EQ(
+      range_nodes[1].content_attributes().form_control_data().field_value(),
+      "6 of 10");
+
+  // Whitespace-padded HTML `min=" 80 "` is rejected by strict HTML float
+  // parsing (matching WebKit), so bounds default to 0..100 and value to 50.
+  const auto& range_padded = range_nodes[2].content_attributes().range_data();
+  EXPECT_TRUE(range_padded.has_min_value());
+  EXPECT_EQ(range_padded.min_value(), 0.0);
+  EXPECT_EQ(range_padded.max_value(), 100.0);
+  EXPECT_EQ(range_padded.current_value(), 50.0);
+
+  // `step="any"` omits `step`.
+  const auto& range_step_any = range_nodes[3].content_attributes().range_data();
+  EXPECT_TRUE(range_step_any.has_min_value());
+  EXPECT_EQ(range_step_any.min_value(), 0.0);
+  EXPECT_EQ(range_step_any.max_value(), 1.0);
+  EXPECT_FALSE(range_step_any.has_step());
+  EXPECT_EQ(range_step_any.current_value(), 0.25);
+
+  const auto& number = range_nodes[4].content_attributes().range_data();
+  EXPECT_EQ(number.min_value(), 1.0);
+  EXPECT_EQ(number.max_value(), 5.0);
+  EXPECT_EQ(number.step(), 0.5);
+  EXPECT_EQ(number.current_value(), 2.5);
+
+  // Unbounded empty <input type="number"> emits only default step 1.
+  const auto& number_unbounded =
+      range_nodes[5].content_attributes().range_data();
+  EXPECT_FALSE(number_unbounded.has_min_value());
+  EXPECT_FALSE(number_unbounded.has_max_value());
+  EXPECT_FALSE(number_unbounded.has_current_value());
+  EXPECT_EQ(number_unbounded.step(), 1.0);
+
+  // CSS-masked <input type="number"> keeps bounds/step but redacts
+  // `current_value` and `field_value` (suppressing `aria-valuetext`).
+  const auto& number_masked = range_nodes[6].content_attributes().range_data();
+  EXPECT_TRUE(number_masked.has_min_value());
+  EXPECT_EQ(number_masked.min_value(), 0.0);
+  EXPECT_EQ(number_masked.max_value(), 9999.0);
+  EXPECT_EQ(number_masked.step(), 1.0);
+  EXPECT_FALSE(number_masked.has_current_value());
+  EXPECT_FALSE(range_nodes[6]
+                   .content_attributes()
+                   .form_control_data()
+                   .has_field_value());
+
+  EXPECT_EQ(range_nodes[7].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_SLIDER);
+  const auto& slider = range_nodes[7].content_attributes().range_data();
+  EXPECT_TRUE(slider.has_min_value());
+  EXPECT_EQ(slider.min_value(), 0.0);
+  EXPECT_EQ(slider.max_value(), 100.0);
+  EXPECT_EQ(slider.current_value(), 75.0);
+
+  EXPECT_EQ(range_nodes[8].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_SPINBUTTON);
+  const auto& spinbutton = range_nodes[8].content_attributes().range_data();
+  EXPECT_EQ(spinbutton.min_value(), -5.0);
+  EXPECT_EQ(spinbutton.max_value(), 5.0);
+  EXPECT_EQ(spinbutton.current_value(), -2.0);
+
+  // `<input type="text" role="spinbutton">` gets ARIA `range_data`, while
+  // `<input type="password" role="slider">` (both non-empty and empty) omits
+  // `range_data`.
+  EXPECT_EQ(range_nodes[9].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_SPINBUTTON);
+  const auto& text_spinbutton =
+      range_nodes[9].content_attributes().range_data();
+  EXPECT_EQ(text_spinbutton.min_value(), 1.0);
+  EXPECT_EQ(text_spinbutton.max_value(), 12.0);
+  EXPECT_EQ(text_spinbutton.current_value(), 6.0);
+
+  EXPECT_EQ(range_nodes[10].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_PROGRESSINDICATOR);
+  const auto& progress = range_nodes[10].content_attributes().range_data();
+  EXPECT_TRUE(progress.has_min_value());
+  EXPECT_EQ(progress.min_value(), 0.0);
+  EXPECT_EQ(progress.max_value(), 50.0);
+  EXPECT_EQ(progress.current_value(), 25.0);
+
+  EXPECT_EQ(range_nodes[11].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_METER);
+  const auto& meter = range_nodes[11].content_attributes().range_data();
+  EXPECT_TRUE(meter.has_min_value());
+  EXPECT_EQ(meter.min_value(), 0.0);
+  EXPECT_EQ(meter.max_value(), 1.0);
+  EXPECT_EQ(meter.current_value(), 0.8);
+
+  EXPECT_EQ(range_nodes[12].content_attributes().aria_role(),
+            optimization_guide::proto::AX_ROLE_SCROLLBAR);
+  const auto& scrollbar = range_nodes[12].content_attributes().range_data();
+  EXPECT_TRUE(scrollbar.has_min_value());
+  EXPECT_EQ(scrollbar.min_value(), 0.0);
+  EXPECT_EQ(scrollbar.max_value(), 200.0);
+  EXPECT_EQ(scrollbar.current_value(), 40.0);
+
+  // Inverted bounds (`max < min`) clamp `max_value` to `min_value` for both
+  // native `<input type="number">` and ARIA range widgets.
+  const auto& number_inverted =
+      range_nodes[13].content_attributes().range_data();
+  EXPECT_EQ(number_inverted.min_value(), 10.0);
+  EXPECT_EQ(number_inverted.max_value(), 10.0);
+  EXPECT_EQ(number_inverted.current_value(), 7.0);
+
+  const auto& inverted_slider =
+      range_nodes[14].content_attributes().range_data();
+  EXPECT_EQ(inverted_slider.min_value(), 10.0);
+  EXPECT_EQ(inverted_slider.max_value(), 10.0);
+  EXPECT_EQ(inverted_slider.current_value(), 7.0);
+}
+
+// Tests that default (non-actionable) mode still resolves explicit ARIA roles
+// on emitted nodes such as `<input type="text" role="spinbutton">` to populate
+// `range_data`.
+TEST_F(PageContextWrapperTest, PopulatePageContext_RangeDataDefaultMode) {
+  auto page_structure = HtmlPage("", RawHtml(R"HTML(
+        <input id="text-spinbutton" type="text" role="spinbutton"
+               aria-valuemin="1" aria-valuemax="12" aria-valuenow="6"
+               value="6" style="display:block;width:40px;height:10px;">
+      )HTML"));
+  std::string main_html = page_helper_->Build(page_structure);
+
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
 
   PageContextWrapperConfig config =
       PageContextWrapperConfigBuilder().SetUseRichExtraction(true).Build();
 
-  __block PageContextWrapper* captured_wrapper = nil;
   PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
       web_state(), config, ^(PageContextWrapper* wrapper) {
-        captured_wrapper = wrapper;
         wrapper.shouldGetAnnotatedPageContent = YES;
-        wrapper.shouldGetSnapshot = YES;
       });
 
   ASSERT_TRUE(response.has_value());
-  const optimization_guide::proto::ContentNode* password_node =
-      FindFirstFormControlNode(
-          response.value()->annotated_page_content().root_node());
-  ASSERT_TRUE(password_node);
+  ASSERT_TRUE(response.value()->has_annotated_page_content());
 
-  // The iframe at (20, 30) offsets the field at local (5, 10) exactly once.
-  const optimization_guide::proto::BoundingRect& visible =
-      password_node->content_attributes().geometry().visible_bounding_box();
-  EXPECT_EQ(visible.x(), 25);
-  EXPECT_EQ(visible.y(), 40);
-  EXPECT_EQ(visible.width(), 40);
-  EXPECT_EQ(visible.height(), 20);
+  std::vector<optimization_guide::proto::ContentNode> range_nodes;
+  auto collect =
+      [&](auto&& self,
+          const optimization_guide::proto::ContentNode& node) -> void {
+    if (node.content_attributes().has_range_data()) {
+      range_nodes.push_back(node);
+    }
+    for (const auto& child : node.children_nodes()) {
+      self(self, child);
+    }
+  };
+  collect(collect, response.value()->annotated_page_content().root_node());
 
-  const std::vector<RedactionBoxEntry>& redaction_boxes =
-      [captured_wrapper grafterForTesting]
-          .universal_bounding_boxes_for_redaction();
-  ASSERT_EQ(redaction_boxes.size(), 1u);
-  const CGRect& redaction_box = redaction_boxes[0].visible_box;
-  EXPECT_EQ(redaction_box.origin.x, 25);
-  EXPECT_EQ(redaction_box.origin.y, 40);
-  EXPECT_EQ(redaction_box.size.width, 40);
-  EXPECT_EQ(redaction_box.size.height, 20);
+  ASSERT_EQ(range_nodes.size(), 1u);
+  const auto& text_spinbutton =
+      range_nodes[0].content_attributes().range_data();
+  EXPECT_EQ(text_spinbutton.min_value(), 1.0);
+  EXPECT_EQ(text_spinbutton.max_value(), 12.0);
+  EXPECT_EQ(text_spinbutton.current_value(), 6.0);
 }
 
-INSTANTIATE_TEST_SUITE_P(,
-                         PageContextWrapperTest,
-                         testing::Bool(),
-                         PrintToStringParamName());
+// Tests that snapshot-only extraction detaches on a protected main frame URL
+// without crashing on unstarted APC/InnerText timers.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_SnapshotOnly_DetachesOnProtectedMainUrl) {
+  auto page_structure = HtmlPage("", Paragraph("Hello"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  ios::provider::test::SetProtectedUrlForTesting(true);
+  base::HistogramTester histogram_tester;
+
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetSnapshot = YES;
+      });
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+  histogram_tester.ExpectTotalCount(
+      "IOS.PageContext.Overall.PageProtected.Latency", 1);
+  histogram_tester.ExpectTotalCount("IOS.PageContext.Overall.Success.Latency",
+                                    0);
+}
+
+// Tests that snapshot-only extraction detaches when any subframe's URL is
+// protected.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_SnapshotOnly_DetachesOnProtectedSubframeUrl) {
+  auto page_structure =
+      HtmlPage("Main", Paragraph("Main"),
+               Iframe(TestOrigin::kCrossB,
+                      HtmlPage("Child", Paragraph("Child")), "child_frame"));
+  std::string main_html = page_helper_->Build(page_structure);
+  GURL child_url = page_helper_->GetUrlForId("child_frame");
+  GURL cross_site_child_url =
+      xorigin_test_server_b_.GetURL("localhost", child_url.path());
+  base::ReplaceSubstringsAfterOffset(&main_html, 0, child_url.spec(),
+                                     cross_site_child_url.spec());
+
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  auto* frames_manager = extractor_feature()->GetWebFramesManager(web_state());
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
+      ^bool {
+        for (web::WebFrame* frame : frames_manager->GetAllWebFrames()) {
+          if (frame && !frame->IsMainFrame() &&
+              frame->GetUrl() == cross_site_child_url) {
+            return true;
+          }
+        }
+        return false;
+      }));
+
+  ios::provider::test::SetProtectedUrlCallbackForTesting(base::BindRepeating(
+      [](const GURL& target_url, const GURL& url) { return url == target_url; },
+      cross_site_child_url));
+
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetSnapshot = YES;
+      });
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that snapshot-only extraction detaches when the JS detach signal fires.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_SnapshotOnly_DetachesOnJsSignal) {
+  auto page_structure = HtmlPage("", Paragraph("Hello"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  EnableJsDetachSignal();
+
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetSnapshot = YES;
+      });
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that PDF-only extraction detaches on both protected URLs and the JS
+// detach signal.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_PDFOnly_DetachesOnProtectedUrlAndJsSignal) {
+  auto page_structure = HtmlPage("", Paragraph("Hello PDF"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  ios::provider::test::SetProtectedUrlForTesting(true);
+  PageContextWrapperCallbackResponse protected_url_response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetFullPagePDF = YES;
+      });
+  ASSERT_FALSE(protected_url_response.has_value());
+  EXPECT_EQ(protected_url_response.error(),
+            PageContextWrapperError::kForceDetachError);
+
+  ios::provider::test::SetProtectedUrlForTesting(false);
+  EnableJsDetachSignal();
+  PageContextWrapperCallbackResponse js_detach_response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetFullPagePDF = YES;
+      });
+  ASSERT_FALSE(js_detach_response.has_value());
+  EXPECT_EQ(js_detach_response.error(),
+            PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that 0-field extraction detaches when the JS detach signal fires so
+// metadata is not returned for protected pages.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_NoFields_DetachesOnJsSignal) {
+  auto page_structure = HtmlPage("Secret", Paragraph("Hello"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  EnableJsDetachSignal();
+
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(web_state(), nil);
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that extraction detaches in both light and rich APC modes when a hidden
+// `about:blank` iframe inside an open shadow root sets the JS detach signal.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_DetachesOnHiddenAboutBlankIframeInOpenShadowDom) {
+  auto page_structure = HtmlPage("Main", Paragraph("Hello"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  CallJavascript(R"(
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const shadow = host.attachShadow({mode: 'open'});
+      const iframe = document.createElement('iframe');
+      iframe.src = 'about:blank';
+      iframe.style.display = 'none';
+      shadow.appendChild(iframe);
+      iframe.contentWindow.__gCrWeb = {pageContext: {shouldDetach: true}};
+      true;
+  )");
+
+  for (bool use_rich_extraction : {false, true}) {
+    SCOPED_TRACE(use_rich_extraction);
+    PageContextWrapperConfig config =
+        PageContextWrapperConfigBuilder()
+            .SetUseRichExtraction(use_rich_extraction)
+            .Build();
+    PageContextWrapperCallbackResponse response =
+        RunPageContextWrapperWithConfig(
+            web_state(), config, ^(PageContextWrapper* wrapper) {
+              wrapper.shouldGetAnnotatedPageContent = YES;
+            });
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+  }
+}
+
+// Tests that `include_same_site_only` still runs detach checks on excluded
+// cross-site iframes.
+TEST_F(
+    PageContextWrapperTest,
+    PopulatePageContext_IncludeSameSiteOnly_DetachesOnCrossSiteIframeJsSignal) {
+  auto page_structure = HtmlPage(
+      "Main", Paragraph("Main"),
+      Iframe(TestOrigin::kCrossB, HtmlPage("CrossSite", Paragraph("CrossSite")),
+             "cross_site"));
+  std::string main_html = page_helper_->Build(page_structure);
+  GURL cross_site_url = page_helper_->GetUrlForId("cross_site");
+  GURL resolved_cross_site_url =
+      xorigin_test_server_b_.GetURL("localhost", cross_site_url.path());
+  base::ReplaceSubstringsAfterOffset(&main_html, 0, cross_site_url.spec(),
+                                     resolved_cross_site_url.spec());
+
+  web::test::LoadHtml(base::SysUTF8ToNSString(main_html),
+                      test_server_.GetURL(kMainPagePath), web_state());
+
+  auto* frames_manager = extractor_feature()->GetWebFramesManager(web_state());
+  web::WebFrame* cross_site_frame = nullptr;
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, /*run_message_loop=*/true,
+      ^bool {
+        for (web::WebFrame* frame : frames_manager->GetAllWebFrames()) {
+          if (frame && !frame->IsMainFrame() &&
+              frame->GetSecurityOrigin().host() == "localhost") {
+            return true;
+          }
+        }
+        return false;
+      }));
+  for (web::WebFrame* frame : frames_manager->GetAllWebFrames()) {
+    if (frame && !frame->IsMainFrame() &&
+        frame->GetSecurityOrigin().host() == "localhost") {
+      cross_site_frame = frame;
+      break;
+    }
+  }
+  ASSERT_TRUE(cross_site_frame);
+
+  base::test::TestFuture<const base::Value*> js_future;
+  ASSERT_TRUE(cross_site_frame->ExecuteJavaScript(
+      u"window.__gCrWeb = window.__gCrWeb || {}; "
+      u"window.__gCrWeb.pageContext = {shouldDetach: true}; true;",
+      js_future.GetCallback()));
+  ASSERT_TRUE(js_future.Wait());
+
+  PageContextWrapperConfig config = PageContextWrapperConfigBuilder()
+                                        .SetGraftCrossOriginFrameContent(true)
+                                        .SetIncludeSameSiteOnly(true)
+                                        .SetUseRichExtraction(true)
+                                        .Build();
+  PageContextWrapperCallbackResponse response = RunPageContextWrapperWithConfig(
+      web_state(), config, ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+      });
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that force-detach metrics are recorded as protected and never
+// overwritten by success histograms.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_ForceDetachMetricsNotOverwrittenBySuccess) {
+  auto page_structure = HtmlPage("Main", Paragraph("Hello"));
+  web::test::LoadHtml(
+      base::SysUTF8ToNSString(page_helper_->Build(page_structure)),
+      test_server_.GetURL(kMainPagePath), web_state());
+
+  EnableJsDetachSignal();
+
+  base::HistogramTester histogram_tester;
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(web_state(), ^(PageContextWrapper* wrapper) {
+        wrapper.shouldGetAnnotatedPageContent = YES;
+        wrapper.shouldGetInnerText = YES;
+      });
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+  histogram_tester.ExpectTotalCount(
+      "IOS.PageContext.Overall.PageProtected.Latency", 1);
+  histogram_tester.ExpectTotalCount("IOS.PageContext.Overall.Success.Latency",
+                                    0);
+  histogram_tester.ExpectTotalCount(
+      "IOS.PageContext.InnerText.PageProtected.Latency", 1);
+  histogram_tester.ExpectTotalCount("IOS.PageContext.InnerText.Success.Latency",
+                                    0);
+  histogram_tester.ExpectTotalCount(
+      "IOS.PageContext.AnnotatedPageContent.PageProtected.InnerTextOnly."
+      "Latency",
+      1);
+  histogram_tester.ExpectTotalCount(
+      "IOS.PageContext.AnnotatedPageContent.Success.InnerTextOnly.Latency", 0);
+}
+
+// Tests that a page whose URL becomes protected while extraction is in flight
+// is detached before completion.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_DetachesWhenUrlBecomesProtectedMidExtraction) {
+  auto item = web::NavigationItem::Create();
+  item->SetURL(GURL("https://example.com/"));
+  ConfigureFakeWebStateForNavigation(item.get());
+
+  base::test::TestFuture<PageContextWrapperCallbackResponse> future;
+  SnapshotHoldingPageContextWrapper* wrapper =
+      [[SnapshotHoldingPageContextWrapper alloc]
+            initWithWebState:fake_web_state()
+          completionCallback:future.GetCallback()];
+  wrapper.shouldGetSnapshot = YES;
+
+  [wrapper populatePageContextFieldsAsyncWithTimeout:kNeverTimeOut];
+  ASSERT_TRUE(wrapper.snapshotHeld);
+
+  ios::provider::test::SetProtectedUrlForTesting(true);
+  [wrapper releaseHeldSnapshot];
+
+  PageContextWrapperCallbackResponse response = future.Take();
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}
+
+// Tests that extraction detaches when `GetVisibleURL()` is protected even if
+// `GetLastCommittedURL()` is not.
+TEST_F(PageContextWrapperTest,
+       PopulatePageContext_DetachesOnProtectedVisibleUrl) {
+  const GURL safe_committed_url("https://example.com/");
+  const GURL protected_visible_url("https://protected.example.com/");
+  fake_web_state()->SetVisibleURL(protected_visible_url);
+  fake_web_state()->SetLastCommittedURL(safe_committed_url);
+  ASSERT_EQ(fake_web_state()->GetLastCommittedURL(), safe_committed_url);
+  ASSERT_EQ(fake_web_state()->GetVisibleURL(), protected_visible_url);
+
+  ios::provider::test::SetProtectedUrlCallbackForTesting(base::BindRepeating(
+      [](const GURL& target_url, const GURL& url) { return url == target_url; },
+      protected_visible_url));
+
+  PageContextWrapperCallbackResponse response =
+      RunPageContextWrapper(fake_web_state(), nil);
+
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error(), PageContextWrapperError::kForceDetachError);
+}

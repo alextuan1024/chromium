@@ -30,12 +30,15 @@
 #define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_LOCAL_FRAME_H_
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/callback_list.h"
+#include "base/functional/function_ref.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
+#include "base/types/pass_key.h"
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "cc/metrics/begin_main_frame_metrics.h"
@@ -170,6 +173,7 @@ class WebAutofillClient;
 class ExtensionScriptTracker;
 class WebContentSettingsClient;
 class WebInputEventAttribution;
+class WebLocalFrameImpl;
 class WebPluginContainerImpl;
 class WebPrescientNetworking;
 class WindowControlsOverlayChangedDelegate;
@@ -218,6 +222,11 @@ class CORE_EXPORT LocalFrame final
 
   // Initialize the LocalFrame, creating and initializing its LocalDOMWindow. It
   // starts from the initial empty document.
+  // - `devtools_navigation_token` must be non-empty and identifies the initial
+  //   empty document for DevTools (`loaderId`), separate from `document_token`.
+  //   Browser-backed frames pass the browser-generated token; internal
+  //   renderer-only frames and tests without a RenderFrameHost may pass a
+  //   freshly generated token.
   // - |policy_container| is used to set the PolicyContainer of the new
   //   LocalDOMWindow. If you pass a null |policy_container|, it will be
   //   initialized to an empty, default one, which has no PolicyContainerHost
@@ -242,6 +251,7 @@ class CORE_EXPORT LocalFrame final
   void Init(
       Frame* opener,
       const DocumentToken& document_token,
+      const base::UnguessableToken& devtools_navigation_token,
       const InitiatorStateToken& initiator_state_token,
       std::unique_ptr<PolicyContainer> policy_container,
       const StorageKey& storage_key,
@@ -274,12 +284,11 @@ class CORE_EXPORT LocalFrame final
   void SetInheritedEffectiveTouchAction(TouchAction) override;
   void DidFocus() override;
   bool IsAdFrame() const override;
+  String UniqueName() const override;
 
   // BackForwardCacheLoaderHelperImpl::Delegate:
   void EvictFromBackForwardCache(mojom::blink::RendererEvictionReason reason,
                                  SourceLocation* source_location) override;
-  void DidBufferLoadWhileInBackForwardCache(bool update_process_wide_count,
-                                            size_t num_bytes) override;
 
   void DidChangeThemeColor(bool update_theme_color_cache);
   void DidChangeBackgroundColor(SkColor4f background_color, bool color_adjust);
@@ -463,6 +472,9 @@ class CORE_EXPORT LocalFrame final
                       float text_zoom_factor,
                       float css_zoom_factor);
 
+  void SetIsInCanvasSubtree(bool);
+  bool IsInCanvasSubtree() const { return is_in_canvas_subtree_; }
+
   double DevicePixelRatio() const;
 
   // Informs the local root's document and its local descendant subtree that a
@@ -484,13 +496,17 @@ class CORE_EXPORT LocalFrame final
   void TextSelectionChanged(const String& selection_text,
                             uint32_t offset,
                             const gfx::Range& range,
-                            bool has_selection) const;
+                            bool has_selection,
+                            bool set_by_script) const;
 
   PositionWithAffinityTemplate<EditingAlgorithm<NodeTraversal>>
   PositionForPoint(const PhysicalOffset& frame_point);
   Document* DocumentAtPoint(const PhysicalOffset&);
 
   void RemoveSpellingMarkersUnderWords(const Vector<String>& words);
+  // Removes the spelling and grammar markers whose text `matches` returns true
+  // for.
+  void RemoveSpellingMarkersIf(base::FunctionRef<bool(const String&)> matches);
 
   bool ShouldThrottleRendering() const;
 
@@ -1033,12 +1049,33 @@ class CORE_EXPORT LocalFrame final
     return want_error_message_stack_trace_;
   }
 
+  // Initializes the unique name propagated during frame creation and optionally
+  // freezes it so subsequent name changes do not recalculate it. Bypasses
+  // `UniqueNameHelper::Freeze()` and does not notify the embedder.
+  void InitializeUniqueName(base::PassKey<WebLocalFrameImpl>,
+                            const String& unique_name,
+                            bool freeze);
+  // Copies the unique name from `other` during swap. Bypasses
+  // `UniqueNameHelper::Freeze()` and does not notify the embedder.
+  void CopyUniqueNameFrom(base::PassKey<Frame>, const Frame& other);
+  // Generates a unique name for a new child of this frame using
+  // `requested_name` (either the browsing context name or a container fallback
+  // attribute value).
+  String GenerateNewChildFrameUniqueName(base::PassKey<WebLocalFrameImpl>,
+                                         const String& requested_name,
+                                         bool is_created_by_script) const;
+  // Updates the unique name if no navigation has committed yet, then notifies
+  // the embedder of the browsing context name change.
+  void DidChangeName(base::PassKey<FrameTree>, const AtomicString& name);
+
  private:
+  class UniqueNameFrameAdapter;
   friend class FrameNavigationDisabler;
   // LocalFrameMojoHandler is a part of LocalFrame.
   friend class LocalFrameMojoHandler;
 
   FRIEND_TEST_ALL_PREFIXES(LocalFrameTest, CharacterIndexAtPointWithPinchZoom);
+  FRIEND_TEST_ALL_PREFIXES(WebFrameTest, OnStop);
   FRIEND_TEST_ALL_PREFIXES(WebFrameTest, SmartClipData);
   FRIEND_TEST_ALL_PREFIXES(WebFrameTest, SmartClipDataWithPinchZoom);
   FRIEND_TEST_ALL_PREFIXES(WebFrameTest,
@@ -1161,6 +1198,9 @@ class CORE_EXPORT LocalFrame final
   float layout_zoom_factor_;
   float text_zoom_factor_;
   float css_zoom_factor_;
+  // Updated by the parent frame's `LayoutEmbeddedContent` when its style
+  // changes or the embedded content view changes.
+  bool is_in_canvas_subtree_ = false;
 
   Member<CoreProbeSink> probe_sink_;
   scoped_refptr<InspectorTaskRunner> inspector_task_runner_;
@@ -1203,9 +1243,6 @@ class CORE_EXPORT LocalFrame final
   // Variable to control burst of download requests.
   int num_burst_download_requests_ = 0;
   base::TimeTicks burst_download_start_time_;
-
-  // Access to the global sanitized system clipboard.
-  Member<SystemClipboard> system_clipboard_;
 
   // Access to background-color paint image generator. Initialized per local
   // root and reused among sub frames.
@@ -1302,6 +1339,8 @@ class CORE_EXPORT LocalFrame final
   // True if the frame host wants stack traces on JavaScript console messages of
   // kError severity.
   bool want_error_message_stack_trace_ = false;
+
+  Member<UniqueNameFrameAdapter> unique_name_frame_adapter_;
 };
 
 inline FrameLoader& LocalFrame::Loader() const {

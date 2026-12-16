@@ -6,9 +6,11 @@
 
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/observer_list.h"
 #include "base/task/single_thread_task_runner.h"
@@ -21,7 +23,9 @@
 #include "content/browser/bluetooth/bluetooth_allowed_devices.h"
 #include "content/browser/bluetooth/bluetooth_blocklist.h"
 #include "content/browser/bluetooth/web_bluetooth_pairing_manager.h"
+#include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/public/browser/bluetooth_delegate.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/navigation_simulator.h"
@@ -160,6 +164,7 @@ class MockWebBluetoothPairingManager : public WebBluetoothPairingManager {
                blink::mojom::WebBluetoothCharacteristicClient> client,
            blink::mojom::WebBluetoothService::
                RemoteCharacteristicStartNotificationsCallback callback));
+  MOCK_METHOD(void, CancelPendingPairings, (), (override));
 };
 
 class FakeBluetoothScanningPrompt : public BluetoothScanningPrompt {
@@ -258,6 +263,10 @@ class FakeWebBluetoothServerClient
     disconnected_callback_ = std::move(callback);
   }
 
+  void SetPipeDisconnectCallback(base::OnceClosure callback) {
+    receiver_.set_disconnect_handler(std::move(callback));
+  }
+
   std::optional<uint16_t> max_write_without_response_size() const {
     return max_write_without_response_size_;
   }
@@ -306,10 +315,13 @@ class FakeBluetoothAdapter : public device::MockBluetoothAdapter {
       DiscoverySessionResultCallback callback) override {
     // PostTask here to simulate fake adapter return start discovery result
     // asynchronously.
+    base::OnceClosure task = base::BindOnce(
+        std::move(callback), is_start_scan_result_error_, start_scan_result_);
+    if (on_start_scan_complete_) {
+      task = std::move(task).Then(std::move(on_start_scan_complete_));
+    }
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(std::move(callback), is_start_scan_result_error_,
-                       start_scan_result_));
+        FROM_HERE, std::move(task));
   }
 
   void AddObserver(BluetoothAdapter::Observer* observer) override {
@@ -347,6 +359,10 @@ class FakeBluetoothAdapter : public device::MockBluetoothAdapter {
                                                                        : true;
   }
 
+  void SetOnStartScanCompleteCallback(base::OnceClosure callback) {
+    on_start_scan_complete_ = std::move(callback);
+  }
+
  private:
   ~FakeBluetoothAdapter() override = default;
 
@@ -355,6 +371,7 @@ class FakeBluetoothAdapter : public device::MockBluetoothAdapter {
   // Inputs for `DiscoverySessionResultCallback`.
   bool is_start_scan_result_error_;
   device::UMABluetoothDiscoverySessionOutcome start_scan_result_;
+  base::OnceClosure on_start_scan_complete_;
 };
 
 class FakeBluetoothGattService : public NiceMock<MockBluetoothGattService> {
@@ -1087,6 +1104,10 @@ class WebBluetoothServiceImplTest : public RenderViewHostImplTestHarness,
     EXPECT_TRUE(flush_future.Wait());
   }
 
+  bool HasDeviceChooserController() {
+    return !!service_ptr_->device_chooser_controller_;
+  }
+
   bool HasScanningDiscoverySession() {
     return !!service_ptr_->ble_scan_discovery_session_;
   }
@@ -1134,6 +1155,41 @@ class WebBluetoothServiceImplTest : public RenderViewHostImplTestHarness,
     options->filters->push_back(std::move(filter));
     service_ptr_->RequestScanningStart(std::move(client_remote),
                                        std::move(options), std::move(callback));
+  }
+
+  void WatchAdvertisementsForDevice(
+      const blink::WebBluetoothDeviceId& device_id,
+      mojo::PendingAssociatedRemote<
+          blink::mojom::WebBluetoothAdvertisementClient> client_remote,
+      WebBluetoothService::WatchAdvertisementsForDeviceCallback callback) {
+    service_ptr_->WatchAdvertisementsForDevice(
+        device_id, std::move(client_remote), std::move(callback));
+  }
+
+  void SetChooserOnDestroyCallback(base::RepeatingClosure on_destroy) {
+    browser_client_.bluetooth_delegate()->set_run_bluetooth_chooser_callback(
+        base::BindRepeating(
+            [](base::RepeatingClosure on_destroy, RenderFrameHost* frame,
+               const BluetoothChooser::EventHandler& event_handler)
+                -> std::unique_ptr<BluetoothChooser> {
+              return std::make_unique<WebContentsDestroyingChooser>(
+                  std::move(on_destroy));
+            },
+            std::move(on_destroy)));
+  }
+
+  void SetScanningPromptOnDestroyCallback(base::RepeatingClosure on_destroy) {
+    browser_client_.bluetooth_delegate()
+        ->set_show_bluetooth_scanning_prompt_callback(base::BindRepeating(
+            [](TestFuture<void>* prompt_shown,
+               base::RepeatingClosure on_destroy, RenderFrameHost* frame,
+               const BluetoothScanningPrompt::EventHandler& event_handler)
+                -> std::unique_ptr<BluetoothScanningPrompt> {
+              prompt_shown->SetValue();
+              return std::make_unique<WebContentsDestroyingScanningPrompt>(
+                  std::move(on_destroy));
+            },
+            &scanning_prompt_shown_, std::move(on_destroy)));
   }
 
   scoped_refptr<FakeBluetoothAdapter> adapter_;
@@ -1202,6 +1258,283 @@ TEST_F(WebBluetoothServiceImplTest, DestroyedDuringRequestDeviceReset) {
   EXPECT_FALSE(future2.IsReady());
 }
 
+TEST_F(WebBluetoothServiceImplTest, StaleOnGetDeviceDoesNotResetActiveChooser) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+
+  bool destroy_on_close = true;
+  bool chooser_destroyed = false;
+  BluetoothChooser::EventHandler chooser_event_handler;
+  // Ensure the chooser is torn down before stack locals unwind if any ASSERT
+  // fails early.
+  base::ScopedClosureRunner cleanup_chooser(base::BindLambdaForTesting([&]() {
+    destroy_on_close = false;
+    if (service_ptr_) {
+      DeleteService();
+    }
+  }));
+  browser_client_.bluetooth_delegate()->set_run_bluetooth_chooser_callback(
+      base::BindLambdaForTesting(
+          [this, &destroy_on_close, &chooser_destroyed, &chooser_event_handler](
+              RenderFrameHost* frame,
+              const BluetoothChooser::EventHandler& event_handler)
+              -> std::unique_ptr<BluetoothChooser> {
+            chooser_event_handler = event_handler;
+            return std::make_unique<WebContentsDestroyingChooser>(
+                base::BindLambdaForTesting(
+                    [this, &destroy_on_close, &chooser_destroyed]() {
+                      chooser_destroyed = true;
+                      if (destroy_on_close) {
+                        DestroyContentsFromPrompt();
+                      }
+                    }));
+          }));
+
+  // First request fails validation against the blocklist and posts an
+  // asynchronous error callback to OnGetDevice().
+  auto blocked_filter = blink::mojom::WebBluetoothLeScanFilter::New();
+  blocked_filter->services.emplace();
+  blocked_filter->services->emplace_back("1812");
+  auto options1 = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options1->filters.emplace();
+  options1->filters->push_back(std::move(blocked_filter));
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr> future1;
+  RequestDevice(std::move(options1), future1.GetCallback());
+
+  // Second request replaces the first controller and opens a live chooser
+  // before the first request's posted OnGetDevice() runs.
+  auto options2 = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options2->accept_all_devices = true;
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr> future2;
+  RequestDevice(std::move(options2), future2.GetCallback());
+  ASSERT_TRUE(chooser_event_handler);
+  ASSERT_TRUE(HasDeviceChooserController());
+
+  // Running the stale posted callback from the first request must report its
+  // error without resetting the second request's active chooser.
+  ASSERT_TRUE(future1.Wait());
+  EXPECT_EQ(future1.Get<0>(),
+            WebBluetoothResult::
+                REQUEST_DEVICE_WITH_BLOCKLISTED_UUID_OR_MANUFACTURER_DATA);
+  EXPECT_FALSE(future1.Get<1>());
+  EXPECT_FALSE(chooser_destroyed);
+  EXPECT_FALSE(contents_destroyed_.IsReady());
+  ASSERT_TRUE(service_ptr_);
+  EXPECT_TRUE(HasDeviceChooserController());
+  EXPECT_FALSE(future2.IsReady());
+
+  // Completing the second request normally still succeeds and closes the
+  // chooser cleanly.
+  destroy_on_close = false;
+  chooser_event_handler.Run(BluetoothChooserEvent::SELECTED,
+                            battery_device_bundle().device().GetAddress());
+  ASSERT_TRUE(future2.Wait());
+  EXPECT_EQ(future2.Get<0>(), WebBluetoothResult::SUCCESS);
+  ASSERT_TRUE(future2.Get<1>());
+  EXPECT_EQ(future2.Get<1>()->name, battery_device_bundle().device().GetName());
+  EXPECT_TRUE(chooser_destroyed);
+  EXPECT_FALSE(HasDeviceChooserController());
+}
+
+TEST_F(WebBluetoothServiceImplTest, DestroyedDuringOnGetDeviceReset) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  EXPECT_CALL(*adapter_, IsPowered()).WillRepeatedly(Return(true));
+  TestFuture<void> start_scan_complete;
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  adapter_->SetOnStartScanCompleteCallback(start_scan_complete.GetCallback());
+
+  BluetoothChooser::EventHandler chooser_event_handler;
+  browser_client_.bluetooth_delegate()->set_run_bluetooth_chooser_callback(
+      base::BindLambdaForTesting(
+          [&chooser_event_handler](
+              RenderFrameHost* frame,
+              const BluetoothChooser::EventHandler& event_handler)
+              -> std::unique_ptr<BluetoothChooser> {
+            chooser_event_handler = event_handler;
+            return std::make_unique<BluetoothChooser>();
+          }));
+
+  auto options = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options->accept_all_devices = true;
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr> future;
+  RequestDevice(std::move(options), future.GetCallback());
+  ASSERT_TRUE(chooser_event_handler);
+
+  // Wait until FakeBluetoothAdapter delivers the active discovery session to
+  // the chooser controller.
+  ASSERT_TRUE(start_scan_complete.Wait());
+
+  // Stopping discovery during device_chooser_controller_.reset() inside
+  // OnGetDevice() synchronously destroys the hosting WebContents and `this`.
+  EXPECT_CALL(*adapter_, StopScan)
+      .WillOnce([this](device::BluetoothAdapter::DiscoverySessionResultCallback
+                           callback) {
+        ASSERT_TRUE(service_ptr_);
+        EXPECT_FALSE(HasDeviceChooserController());
+        DestroyContentsFromPrompt();
+      });
+
+  chooser_event_handler.Run(BluetoothChooserEvent::CANCELLED, std::string());
+  ASSERT_TRUE(contents_destroyed_.Wait());
+  EXPECT_FALSE(future.IsReady());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ChooserCloseHidesContentsDuringDestruction) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  bool chooser_destroyed = false;
+  SetChooserOnDestroyCallback(base::BindLambdaForTesting([&]() {
+    chooser_destroyed = true;
+    contents()->SetVisibilityAndNotifyObservers(Visibility::HIDDEN);
+  }));
+
+  // Open the device chooser so `device_chooser_controller_` owns a live UI.
+  auto options = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options->accept_all_devices = true;
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr>
+      device_future;
+  RequestDevice(std::move(options), device_future.GetCallback());
+
+  // Queue a pending watchAdvertisements request so
+  // `watch_advertisements_pending_clients_` is non-empty when the service is
+  // destroyed.
+  const auto battery_device_id = AddTestDevice(battery_device_bundle());
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+      client_remote;
+  battery_device_bundle().advertisement_client().BindReceiver(
+      client_remote.InitWithNewEndpointAndPassReceiver());
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  TestFuture<WebBluetoothResult> watch_future;
+  WatchAdvertisementsForDevice(battery_device_id, std::move(client_remote),
+                               watch_future.GetCallback());
+
+  // Destroying the service closes the chooser, which hides the WebContents.
+  // Because the service stops observing WebContents before destroying its
+  // members, OnVisibilityChanged() must not re-enter
+  // ClearAdvertisementClients() on already-destroyed members.
+  DeleteService();
+
+  EXPECT_TRUE(chooser_destroyed);
+  EXPECT_FALSE(device_future.IsReady());
+  EXPECT_EQ(watch_future.Get(),
+            WebBluetoothResult::WATCH_ADVERTISEMENTS_ABORTED);
+}
+
+TEST_F(WebBluetoothServiceImplTest, ChooserCloseLosesFocusDuringDestruction) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  bool chooser_destroyed = false;
+  SetChooserOnDestroyCallback(base::BindLambdaForTesting([&]() {
+    chooser_destroyed = true;
+    main_test_rfh()->GetRenderWidgetHost()->LostFocus();
+  }));
+
+  auto options = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options->accept_all_devices = true;
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr>
+      device_future;
+  RequestDevice(std::move(options), device_future.GetCallback());
+
+  const auto battery_device_id = AddTestDevice(battery_device_bundle());
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+      client_remote;
+  battery_device_bundle().advertisement_client().BindReceiver(
+      client_remote.InitWithNewEndpointAndPassReceiver());
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  TestFuture<WebBluetoothResult> watch_future;
+  WatchAdvertisementsForDevice(battery_device_id, std::move(client_remote),
+                               watch_future.GetCallback());
+
+  DeleteService();
+
+  EXPECT_TRUE(chooser_destroyed);
+  EXPECT_FALSE(device_future.IsReady());
+  EXPECT_EQ(watch_future.Get(),
+            WebBluetoothResult::WATCH_ADVERTISEMENTS_ABORTED);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ScanningPromptCloseRevokesPermissionDuringDestruction) {
+  const auto battery_device_id = AddTestDevice(battery_device_bundle());
+  auto [connect_result, max_write_size] = ConnectToDevice(battery_device_id);
+  EXPECT_EQ(connect_result, WebBluetoothResult::SUCCESS);
+
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  bool prompt_destroyed = false;
+  SetScanningPromptOnDestroyCallback(base::BindLambdaForTesting([&]() {
+    prompt_destroyed = true;
+    browser_client_.bluetooth_delegate()->set_has_device_permission(false);
+    browser_client_.bluetooth_delegate()->RevokePermission(
+        contents()->GetPrimaryMainFrame()->GetLastCommittedOrigin());
+  }));
+  // Destroying the service stops the active scanning discovery session.
+  EXPECT_CALL(*adapter_, StopScan).Times(1);
+
+  FakeWebBluetoothAdvertisementClient scan_client;
+  TestFuture<WebBluetoothResult> scan_future;
+  RequestScanningStart(scan_client, CreateScanFilter("a", "b"),
+                       scan_future.GetCallback());
+  EXPECT_TRUE(scanning_prompt_shown_.Wait());
+
+  // Destroying the service closes the scanning prompt, which triggers
+  // RevokePermission(). Because `observer_` is reset before controller
+  // teardown, OnPermissionRevoked() must not re-enter and send
+  // GATTServerDisconnected(). Waiting for the Mojo pipe to close guarantees any
+  // queued GATTServerDisconnected() message would have been delivered first.
+  TestFuture<void> pipe_closed;
+  server_client_.SetPipeDisconnectCallback(pipe_closed.GetCallback());
+  DeleteService();
+  EXPECT_TRUE(pipe_closed.Wait());
+
+  EXPECT_TRUE(prompt_destroyed);
+  EXPECT_EQ(scan_future.Get(), WebBluetoothResult::PROMPT_CANCELED);
+  EXPECT_FALSE(server_client_.disconnected());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ScanningPromptCloseHidesContentsDuringDestruction) {
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  testing::InSequence seq;
+  testing::MockFunction<void()> prompt_hidden_done;
+  // OnVisibilityChanged() must not re-enter ClearAdvertisementClients() while
+  // the scanning prompt is closing; discovery should only stop afterward during
+  // member destruction.
+  EXPECT_CALL(prompt_hidden_done, Call());
+  EXPECT_CALL(*adapter_, StopScan).Times(1);
+
+  bool prompt_destroyed = false;
+  SetScanningPromptOnDestroyCallback(base::BindLambdaForTesting([&]() {
+    prompt_destroyed = true;
+    contents()->SetVisibilityAndNotifyObservers(Visibility::HIDDEN);
+    prompt_hidden_done.Call();
+  }));
+
+  FakeWebBluetoothAdvertisementClient scan_client;
+  TestFuture<WebBluetoothResult> scan_future;
+  RequestScanningStart(scan_client, CreateScanFilter("a", "b"),
+                       scan_future.GetCallback());
+  EXPECT_TRUE(scanning_prompt_shown_.Wait());
+
+  const auto battery_device_id = AddTestDevice(battery_device_bundle());
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+      watch_client_remote;
+  battery_device_bundle().advertisement_client().BindReceiver(
+      watch_client_remote.InitWithNewEndpointAndPassReceiver());
+  TestFuture<WebBluetoothResult> watch_future;
+  WatchAdvertisementsForDevice(battery_device_id,
+                               std::move(watch_client_remote),
+                               watch_future.GetCallback());
+  EXPECT_EQ(watch_future.Get(), WebBluetoothResult::SUCCESS);
+
+  DeleteService();
+
+  EXPECT_TRUE(prompt_destroyed);
+  EXPECT_EQ(scan_future.Get(), WebBluetoothResult::PROMPT_CANCELED);
+}
+
 TEST_F(WebBluetoothServiceImplTest, DestroyedDuringRunBluetoothChooserBailOut) {
   contents()->GetPrimaryMainFrame()->SimulateUserActivation();
   browser_client_.bluetooth_delegate()->set_run_bluetooth_chooser_callback(
@@ -1242,6 +1575,37 @@ TEST_F(WebBluetoothServiceImplTest,
 
   EXPECT_EQ(future.Get<0>(), WebBluetoothResult::CHOOSER_CANCELLED);
   EXPECT_FALSE(future.Get<1>());
+}
+
+TEST_F(WebBluetoothServiceImplTest, DuplicateTerminalChooserEventIgnored) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  BluetoothChooser::EventHandler chooser_event_handler;
+  browser_client_.bluetooth_delegate()->set_run_bluetooth_chooser_callback(
+      base::BindLambdaForTesting(
+          [&chooser_event_handler](
+              RenderFrameHost* frame,
+              const BluetoothChooser::EventHandler& event_handler) {
+            chooser_event_handler = event_handler;
+            return std::make_unique<BluetoothChooser>();
+          }));
+
+  auto options = blink::mojom::WebBluetoothRequestDeviceOptions::New();
+  options->accept_all_devices = true;
+  TestFuture<WebBluetoothResult, blink::mojom::WebBluetoothDevicePtr> future;
+  RequestDevice(std::move(options), future.GetCallback());
+  ASSERT_TRUE(chooser_event_handler);
+
+  // Sending a RESCAN event while the chooser is open keeps it alive, and a
+  // second terminal event after SELECTED must be a safe no-op rather than
+  // crashing on a consumed callback.
+  chooser_event_handler.Run(BluetoothChooserEvent::RESCAN, std::string());
+  chooser_event_handler.Run(BluetoothChooserEvent::SELECTED,
+                            battery_device_bundle().device().GetAddress());
+  chooser_event_handler.Run(BluetoothChooserEvent::CANCELLED, std::string());
+
+  EXPECT_EQ(future.Get<0>(), WebBluetoothResult::SUCCESS);
+  ASSERT_TRUE(future.Get<1>());
+  EXPECT_EQ(future.Get<1>()->name, battery_device_bundle().device().GetName());
 }
 
 TEST_F(WebBluetoothServiceImplTest, RequestDeviceWithoutUserActivation) {
@@ -1296,6 +1660,539 @@ TEST_F(WebBluetoothServiceImplTest, RequestDeviceWhenDocumentNotActive) {
   EXPECT_EQ(future.Get<0>(),
             blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
   EXPECT_TRUE(future.Get<1>().is_null());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       RemoteCharacteristicWriteValueWhenDocumentNotActive) {
+  RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+  EXPECT_CALL(test_characteristic, WriteRemoteCharacteristic_(_, _, _, _))
+      .Times(0);
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  std::vector<uint8_t> value = {1, 2, 3};
+  TestFuture<blink::mojom::WebBluetoothResult> future;
+  service_->RemoteCharacteristicWriteValue(
+      test_characteristic.GetIdentifier(), value,
+      blink::mojom::WebBluetoothWriteType::kWriteWithoutResponse,
+      future.GetCallback());
+  EXPECT_EQ(future.Get(),
+            blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       GattAndDeviceOperationsRejectedWhenDocumentNotActive) {
+  const auto device_id = RegisterTestCharacteristic();
+  const std::string service_id =
+      battery_device_bundle().service().GetIdentifier();
+  const std::string characteristic_id =
+      battery_device_bundle().characteristic().GetIdentifier();
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  {
+    TestFuture<std::vector<blink::mojom::WebBluetoothDevicePtr>> future;
+    service_->GetDevices(future.GetCallback());
+    EXPECT_TRUE(future.Get().empty());
+  }
+
+  {
+    mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothServerClient>
+        server_client;
+    std::ignore = server_client.InitWithNewEndpointAndPassReceiver();
+    TestFuture<WebBluetoothResult, uint16_t> future;
+    service_->RemoteServerConnect(device_id, std::move(server_client),
+                                  future.GetCallback());
+    EXPECT_EQ(future.Get<0>(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  {
+    TestFuture<WebBluetoothResult,
+               std::optional<
+                   std::vector<blink::mojom::WebBluetoothRemoteGATTServicePtr>>>
+        future;
+    service_->RemoteServerGetPrimaryServices(
+        device_id, blink::mojom::WebBluetoothGATTQueryQuantity::MULTIPLE,
+        std::nullopt, future.GetCallback());
+    EXPECT_EQ(future.Get<0>(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    EXPECT_FALSE(future.Get<1>().has_value());
+  }
+
+  {
+    TestFuture<WebBluetoothResult,
+               std::optional<std::vector<
+                   blink::mojom::WebBluetoothRemoteGATTCharacteristicPtr>>>
+        future;
+    service_->RemoteServiceGetCharacteristics(
+        service_id, blink::mojom::WebBluetoothGATTQueryQuantity::MULTIPLE,
+        std::nullopt, future.GetCallback());
+    EXPECT_EQ(future.Get<0>(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    EXPECT_FALSE(future.Get<1>().has_value());
+  }
+
+  {
+    TestFuture<WebBluetoothResult,
+               std::optional<std::vector<
+                   blink::mojom::WebBluetoothRemoteGATTDescriptorPtr>>>
+        future;
+    service_->RemoteCharacteristicGetDescriptors(
+        characteristic_id,
+        blink::mojom::WebBluetoothGATTQueryQuantity::MULTIPLE, std::nullopt,
+        future.GetCallback());
+    EXPECT_EQ(future.Get<0>(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    EXPECT_FALSE(future.Get<1>().has_value());
+  }
+
+  {
+    TestFuture<WebBluetoothResult> future;
+    service_->RemoteCharacteristicReadValue(
+        characteristic_id,
+        base::BindLambdaForTesting(
+            [&future](WebBluetoothResult result, base::span<const uint8_t>) {
+              future.SetValue(result);
+            }));
+    EXPECT_EQ(future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  {
+    mojo::PendingAssociatedRemote<
+        blink::mojom::WebBluetoothCharacteristicClient>
+        characteristic_client;
+    std::ignore = characteristic_client.InitWithNewEndpointAndPassReceiver();
+    TestFuture<WebBluetoothResult> future;
+    service_->RemoteCharacteristicStartNotifications(
+        characteristic_id, std::move(characteristic_client),
+        future.GetCallback());
+    EXPECT_EQ(future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  {
+    TestFuture<WebBluetoothResult> future;
+    service_->RemoteDescriptorReadValue(
+        "descriptor_id",
+        base::BindLambdaForTesting(
+            [&future](WebBluetoothResult result, base::span<const uint8_t>) {
+              future.SetValue(result);
+            }));
+    EXPECT_EQ(future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  {
+    TestFuture<WebBluetoothResult> future;
+    service_->RemoteDescriptorWriteValue("descriptor_id", {1, 2, 3},
+                                         future.GetCallback());
+    EXPECT_EQ(future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  {
+    mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+        client_remote;
+    battery_device_bundle().advertisement_client().BindReceiver(
+        client_remote.InitWithNewEndpointAndPassReceiver());
+    TestFuture<WebBluetoothResult> future;
+    service_->WatchAdvertisementsForDevice(device_id, std::move(client_remote),
+                                           future.GetCallback());
+    EXPECT_EQ(future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+}
+
+TEST_F(WebBluetoothServiceImplTest, PendingDeletionTearsDownActiveSessions) {
+  const auto device_id = AddTestDevice(battery_device_bundle());
+  auto [connect_result, max_write_size] = ConnectToDevice(device_id);
+  ASSERT_EQ(connect_result, WebBluetoothResult::SUCCESS);
+  EXPECT_TRUE(contents()->IsCapabilityActive(
+      WebContentsCapabilityType::kBluetoothConnected));
+
+  RegisterTestCharacteristic();
+  const std::string characteristic_id =
+      battery_device_bundle().characteristic().GetIdentifier();
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothCharacteristicClient>
+      characteristic_client;
+  std::ignore = characteristic_client.InitWithNewEndpointAndPassReceiver();
+  TestFuture<WebBluetoothResult> notify_future;
+  service_->RemoteCharacteristicStartNotifications(
+      characteristic_id, std::move(characteristic_client),
+      notify_future.GetCallback());
+  ASSERT_EQ(notify_future.Get(), WebBluetoothResult::SUCCESS);
+  EXPECT_TRUE(HasNotifySession(characteristic_id));
+
+  TestFuture<void> disconnected_future;
+  server_client_.SetDisconnectedCallback(disconnected_future.GetCallback());
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  EXPECT_TRUE(disconnected_future.Wait());
+  EXPECT_FALSE(contents()->IsCapabilityActive(
+      WebContentsCapabilityType::kBluetoothConnected));
+  EXPECT_FALSE(HasNotifySession(characteristic_id));
+
+  // Verify the Mojo receiver remains bound and late IPCs receive
+  // DOCUMENT_NOT_ACTIVE.
+  TestFuture<WebBluetoothResult> write_future;
+  service_->RemoteCharacteristicWriteValue(
+      characteristic_id, {1, 2, 3},
+      blink::mojom::WebBluetoothWriteType::kWriteWithoutResponse,
+      write_future.GetCallback());
+  EXPECT_EQ(write_future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       InFlightGattConnectionDroppedWhenDocumentBecomesInactive) {
+  const auto device_id = AddTestDevice(battery_device_bundle());
+  device::BluetoothDevice::GattConnectionCallback captured_callback;
+  EXPECT_CALL(battery_device_bundle().device(), CreateGattConnection)
+      .WillOnce([&](device::BluetoothDevice::GattConnectionCallback callback,
+                    std::optional<device::BluetoothUUID> uuid) {
+        captured_callback = std::move(callback);
+      });
+
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothServerClient>
+      server_client;
+  std::ignore = server_client.InitWithNewEndpointAndPassReceiver();
+  TestFuture<WebBluetoothResult, uint16_t> connect_future;
+  service_->RemoteServerConnect(device_id, std::move(server_client),
+                                connect_future.GetCallback());
+  service_.FlushForTesting();
+  ASSERT_TRUE(captured_callback);
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  auto connection =
+      std::make_unique<NiceMock<device::MockBluetoothGattConnection>>(
+          adapter_, battery_device_bundle().device().GetAddress());
+  std::move(captured_callback)
+      .Run(std::move(connection), /*error_code=*/std::nullopt);
+
+  EXPECT_EQ(connect_future.Get<0>(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  EXPECT_FALSE(contents()->IsCapabilityActive(
+      WebContentsCapabilityType::kBluetoothConnected));
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       InFlightStartNotificationsStoppedWhenDocumentBecomesInactive) {
+  RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+  test_characteristic.DeferNextStartNotification(/*error_code=*/std::nullopt);
+
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothCharacteristicClient>
+      characteristic_client;
+  std::ignore = characteristic_client.InitWithNewEndpointAndPassReceiver();
+  TestFuture<WebBluetoothResult> start_future;
+  service_->RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(), std::move(characteristic_client),
+      start_future.GetCallback());
+  service_.FlushForTesting();
+  EXPECT_FALSE(start_future.IsReady());
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  EXPECT_EQ(start_future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  // Completing the in-flight platform start after pending deletion must not
+  // retain a notify session.
+  test_characteristic.ResumeDeferredStartNotification();
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       InFlightScanningDiscoverySuccessAfterPendingDeletionDoesNotCrash) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  TestFuture<void> start_scan_complete;
+  adapter_->SetOnStartScanCompleteCallback(start_scan_complete.GetCallback());
+
+  FakeWebBluetoothAdvertisementClient client;
+  TestFuture<WebBluetoothResult> scan_future;
+  RequestScanningStart(client, CreateScanFilter("a", "b"),
+                       scan_future.GetCallback());
+  EXPECT_FALSE(scan_future.IsReady());
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+  EXPECT_EQ(scan_future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+
+  // Let the posted StartDiscoverySession completion callback run after
+  // `request_scanning_start_callback_` was already drained on pending deletion.
+  EXPECT_CALL(*adapter_, StopScan).Times(1);
+  EXPECT_TRUE(start_scan_complete.Wait());
+  EXPECT_FALSE(HasScanningDiscoverySession());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       InFlightScanningDiscoveryErrorAfterPendingDeletionDoesNotCrash) {
+  contents()->GetPrimaryMainFrame()->SimulateUserActivation();
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::FAILED);
+  TestFuture<void> start_scan_complete;
+  adapter_->SetOnStartScanCompleteCallback(start_scan_complete.GetCallback());
+
+  FakeWebBluetoothAdvertisementClient client;
+  TestFuture<WebBluetoothResult> scan_future;
+  RequestScanningStart(client, CreateScanFilter("a", "b"),
+                       scan_future.GetCallback());
+  EXPECT_FALSE(scan_future.IsReady());
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+  EXPECT_EQ(scan_future.Get(), WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+
+  // Let the posted StartDiscoverySession error callback run after
+  // `request_scanning_start_callback_` was already drained on pending deletion.
+  EXPECT_TRUE(start_scan_complete.Wait());
+  EXPECT_FALSE(HasScanningDiscoverySession());
+}
+
+#if PAIR_BLUETOOTH_ON_DEMAND()
+TEST_F(WebBluetoothServiceImplTest,
+       InFlightWriteFailureDoesNotPairWhenDocumentNotActive) {
+  RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+
+  auto pairing_manager =
+      std::make_unique<NiceMock<MockWebBluetoothPairingManager>>();
+  EXPECT_CALL(*pairing_manager, PairForCharacteristicWriteValue).Times(0);
+  service_ptr_->SetPairingManagerForTesting(std::move(pairing_manager));
+
+  device::BluetoothGattCharacteristic::ErrorCallback captured_error_callback;
+  EXPECT_CALL(test_characteristic, WriteRemoteCharacteristic_(_, _, _, _))
+      .WillOnce(
+          [&](base::span<const uint8_t> value,
+              device::BluetoothRemoteGattCharacteristic::WriteType write_type,
+              base::OnceClosure& callback,
+              device::BluetoothGattCharacteristic::ErrorCallback&
+                  error_callback) {
+            captured_error_callback = std::move(error_callback);
+          });
+
+  TestFuture<WebBluetoothResult> write_future;
+  service_->RemoteCharacteristicWriteValue(
+      test_characteristic.GetIdentifier(), {1, 2, 3},
+      blink::mojom::WebBluetoothWriteType::kWriteWithResponse,
+      write_future.GetCallback());
+  service_.FlushForTesting();
+  ASSERT_TRUE(captured_error_callback);
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  std::move(captured_error_callback)
+      .Run(device::BluetoothGattService::GattErrorCode::kNotAuthorized);
+  EXPECT_EQ(write_future.Get(), WebBluetoothResult::GATT_NOT_AUTHORIZED);
+}
+
+TEST_F(WebBluetoothServiceImplTest, PendingDeletionCancelsPendingPairings) {
+  auto pairing_manager =
+      std::make_unique<NiceMock<MockWebBluetoothPairingManager>>();
+  EXPECT_CALL(*pairing_manager, CancelPendingPairings()).Times(1);
+  service_ptr_->SetPairingManagerForTesting(std::move(pairing_manager));
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       CancelPairingAfterForgetDeviceDoesNotReportBadMessage) {
+  const auto device_id = RegisterTestCharacteristic();
+  TestFuture<void> forget_future;
+  service_->ForgetDevice(device_id, forget_future.GetCallback());
+  EXPECT_TRUE(forget_future.Wait());
+  EXPECT_TRUE(GetAllowedDeviceAddress(device_id).empty());
+
+  // Canceling, confirming, or retrying pairing on a forgotten/revoked device
+  // must not call ReceivedBadMessage() or disconnect the Mojo pipe.
+  auto* pairing_delegate =
+      static_cast<WebBluetoothPairingManagerDelegate*>(service_ptr_);
+  pairing_delegate->CancelPairing(device_id);
+  pairing_delegate->SetPinCode(device_id, "123456");
+  pairing_delegate->PairConfirmed(device_id);
+  TestFuture<std::optional<BluetoothDevice::ConnectErrorCode>> pair_future;
+  pairing_delegate->PairDevice(device_id, /*pairing_delegate=*/nullptr,
+                               pair_future.GetCallback());
+  EXPECT_EQ(pair_future.Get(),
+            BluetoothDevice::ConnectErrorCode::ERROR_UNKNOWN);
+  service_.FlushForTesting();
+  EXPECT_TRUE(service_.is_connected());
+}
+
+TEST_F(WebBluetoothServiceImplTest, ForgetDeviceCancelsInFlightOsPairing) {
+  const auto device_id = RegisterTestCharacteristic();
+  FakeBluetoothDevice& test_device = battery_device_bundle().device();
+
+  BluetoothDevice::ConnectCallback captured_pair_callback;
+  EXPECT_CALL(test_device, Pair)
+      .WillOnce([&](BluetoothDevice::PairingDelegate*,
+                    BluetoothDevice::ConnectCallback callback) {
+        captured_pair_callback = std::move(callback);
+      });
+
+  TestFuture<std::optional<BluetoothDevice::ConnectErrorCode>> pair_future;
+  static_cast<WebBluetoothPairingManagerDelegate*>(service_ptr_)
+      ->PairDevice(device_id, /*pairing_delegate=*/nullptr,
+                   pair_future.GetCallback());
+  ASSERT_TRUE(captured_pair_callback);
+
+  EXPECT_CALL(test_device, CancelPairing).Times(1);
+  TestFuture<void> forget_future;
+  service_->ForgetDevice(device_id, forget_future.GetCallback());
+  EXPECT_TRUE(forget_future.Wait());
+  EXPECT_TRUE(service_.is_connected());
+
+  std::move(captured_pair_callback)
+      .Run(BluetoothDevice::ConnectErrorCode::ERROR_AUTH_CANCELED);
+  EXPECT_EQ(pair_future.Get(),
+            BluetoothDevice::ConnectErrorCode::ERROR_AUTH_CANCELED);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       PairingDelegateMethodsRejectOrCancelWhenDocumentNotActive) {
+  const auto device_id = RegisterTestCharacteristic();
+  FakeBluetoothDevice& test_device = battery_device_bundle().device();
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  auto* pairing_delegate =
+      static_cast<WebBluetoothPairingManagerDelegate*>(service_ptr_);
+
+  {
+    EXPECT_CALL(test_device, Pair).Times(0);
+    TestFuture<std::optional<BluetoothDevice::ConnectErrorCode>> pair_future;
+    pairing_delegate->PairDevice(device_id, /*pairing_delegate=*/nullptr,
+                                 pair_future.GetCallback());
+    EXPECT_EQ(pair_future.Get(),
+              BluetoothDevice::ConnectErrorCode::ERROR_UNKNOWN);
+  }
+
+  {
+    TestFuture<const BluetoothDelegate::PairPromptResult&> prompt_future;
+    pairing_delegate->PromptForBluetoothPairing(
+        u"Test Device", prompt_future.GetCallback(),
+        BluetoothDelegate::PairingKind::kConfirmOnly, std::nullopt);
+    EXPECT_EQ(prompt_future.Get().result_code,
+              BluetoothDelegate::PairPromptStatus::kCancelled);
+  }
+
+  {
+    EXPECT_CALL(test_device, SetPinCode).Times(0);
+    EXPECT_CALL(test_device, CancelPairing).Times(1);
+    pairing_delegate->SetPinCode(device_id, "123456");
+  }
+
+  {
+    EXPECT_CALL(test_device, ConfirmPairing).Times(0);
+    EXPECT_CALL(test_device, CancelPairing).Times(1);
+    pairing_delegate->PairConfirmed(device_id);
+  }
+}
+#endif  // PAIR_BLUETOOTH_ON_DEMAND()
+
+TEST_F(WebBluetoothServiceImplTest,
+       GetAvailabilityReturnsFalseWhenDocumentNotActive) {
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  TestFuture<bool> availability_future;
+  service_->GetAvailability(availability_future.GetCallback());
+  EXPECT_FALSE(availability_future.Get());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ForgetDeviceWhenDocumentNotActiveDoesNotRevokePermission) {
+  const auto device_id = RegisterTestCharacteristic();
+  ASSERT_FALSE(GetAllowedDeviceAddress(device_id).empty());
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  TestFuture<void> forget_future;
+  service_->ForgetDevice(device_id, forget_future.GetCallback());
+  EXPECT_TRUE(forget_future.Wait());
+  EXPECT_FALSE(GetAllowedDeviceAddress(device_id).empty());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       OversizedWriteBadMessagePrecedesDocumentNotActive) {
+  RegisterTestCharacteristic();
+  const std::string characteristic_id =
+      battery_device_bundle().characteristic().GetIdentifier();
+
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  TestFuture<void> disconnect_future;
+  service_.set_disconnect_handler(disconnect_future.GetCallback());
+
+  std::vector<uint8_t> oversized_value(513, 0x01);
+  base::MockCallback<
+      WebBluetoothService::RemoteCharacteristicWriteValueCallback>
+      callback;
+  EXPECT_CALL(callback, Run).Times(0);
+  service_->RemoteCharacteristicWriteValue(
+      characteristic_id, oversized_value,
+      blink::mojom::WebBluetoothWriteType::kWriteWithoutResponse,
+      callback.Get());
+  EXPECT_TRUE(disconnect_future.Wait());
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       InvalidDeviceIdBadMessagePrecedesDocumentNotActive) {
+  static_cast<RenderFrameHostImpl*>(contents()->GetPrimaryMainFrame())
+      ->SetLifecycleState(
+          RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+  EXPECT_FALSE(contents()->GetPrimaryMainFrame()->IsActive());
+
+  TestFuture<void> disconnect_future;
+  service_.set_disconnect_handler(disconnect_future.GetCallback());
+
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+      client_remote;
+  battery_device_bundle().advertisement_client().BindReceiver(
+      client_remote.InitWithNewEndpointAndPassReceiver());
+  base::MockCallback<WebBluetoothService::WatchAdvertisementsForDeviceCallback>
+      callback;
+  EXPECT_CALL(callback, Run).Times(0);
+  // Call directly on the service because Mojo StructTraits CHECK-fails when
+  // serializing an invalid WebBluetoothDeviceId on the client side.
+  WatchAdvertisementsForDevice(blink::WebBluetoothDeviceId(),
+                               std::move(client_remote), callback.Get());
+  EXPECT_TRUE(disconnect_future.Wait());
 }
 
 TEST_F(WebBluetoothServiceImplTest, PermissionAllowed) {
@@ -2756,6 +3653,207 @@ TEST_F(WebBluetoothServiceImplTest, RequestScanningStart_NotAllowed) {
                        CreateScanFilter(/*name=*/"battery", /*name_prefix=*/""),
                        future.GetCallback());
   EXPECT_EQ(future.Get(), WebBluetoothResult::WEB_BLUETOOTH_NOT_SUPPORTED);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ClearBluetoothAllowedDevicesMapForOrigin_ClosesConnectionAndCleansUp) {
+  ASSERT_FALSE(base::FeatureList::IsEnabled(
+      features::kWebBluetoothNewPermissionsBackend));
+
+  const blink::WebBluetoothDeviceId device_id = RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+
+  auto [connect_result, max_write_size] = ConnectToDevice(device_id);
+  EXPECT_EQ(connect_result, WebBluetoothResult::SUCCESS);
+
+  RecordingWebBluetoothCharacteristicClient notify_client;
+  TestFuture<WebBluetoothResult> start_future;
+  RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(),
+      notify_client.BindNewEndpointClientAndPassRemote(),
+      start_future.GetCallback());
+  EXPECT_EQ(start_future.Get(), WebBluetoothResult::SUCCESS);
+
+  TestFuture<void> value_future;
+  notify_client.SetValueChangeCallback(value_future.GetRepeatingCallback());
+  const std::vector<uint8_t> initial_value = {1, 2, 3};
+  GattCharacteristicValueChanged(adapter_.get(), &test_characteristic,
+                                 initial_value);
+  EXPECT_TRUE(value_future.Wait());
+  EXPECT_EQ(notify_client.received_values().size(), 1u);
+
+  adapter_->SetStartScanWithFilterResult(
+      device::UMABluetoothDiscoverySessionOutcome::SUCCESS);
+  mojo::PendingAssociatedRemote<blink::mojom::WebBluetoothAdvertisementClient>
+      watch_client_remote;
+  battery_device_bundle().advertisement_client().BindReceiver(
+      watch_client_remote.InitWithNewEndpointAndPassReceiver());
+  TestFuture<WebBluetoothResult> watch_future;
+  WatchAdvertisementsForDevice(device_id, std::move(watch_client_remote),
+                               watch_future.GetCallback());
+  EXPECT_EQ(watch_future.Get(), WebBluetoothResult::SUCCESS);
+
+  TestFuture<void> disconnected_future;
+  server_client_.SetDisconnectedCallback(disconnected_future.GetCallback());
+  EXPECT_CALL(*adapter_, StopScan).Times(1);
+
+  const url::Origin origin =
+      contents()->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  contents()
+      ->GetPrimaryMainFrame()
+      ->GetStoragePartition()
+      ->ClearBluetoothAllowedDevicesMapForOrigin(origin);
+
+  EXPECT_TRUE(disconnected_future.Wait());
+  EXPECT_TRUE(GetAllowedDeviceAddress(device_id).empty());
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  const std::vector<uint8_t> post_clear_value = {4, 5, 6};
+  GattCharacteristicValueChanged(adapter_.get(), &test_characteristic,
+                                 post_clear_value);
+  FlushNotificationDelivery();
+  EXPECT_EQ(notify_client.received_values().size(), 1u);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ClearBluetoothAllowedDevicesMapForOrigin_CancelsPendingWork) {
+  ASSERT_FALSE(base::FeatureList::IsEnabled(
+      features::kWebBluetoothNewPermissionsBackend));
+
+  const blink::WebBluetoothDeviceId device_id = RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+  test_characteristic.DeferNextStartNotification(/*error_code=*/std::nullopt);
+
+  TestFuture<BluetoothDevice::GattConnectionCallback,
+             std::optional<BluetoothUUID>>
+      connection_future;
+  EXPECT_CALL(battery_device_bundle().device(), CreateGattConnection)
+      .WillOnce(base::test::InvokeFuture(connection_future));
+
+  FakeWebBluetoothServerClient pending_server_client;
+  TestFuture<WebBluetoothResult, uint16_t> connect_future;
+  RemoteServerConnect(device_id,
+                      pending_server_client.BindNewEndpointAndPassRemote(),
+                      connect_future.GetCallback());
+
+  RecordingWebBluetoothCharacteristicClient client1;
+  TestFuture<WebBluetoothResult> start_future1;
+  RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(),
+      client1.BindNewEndpointClientAndPassRemote(),
+      start_future1.GetCallback());
+
+  RecordingWebBluetoothCharacteristicClient client2;
+  TestFuture<WebBluetoothResult> start_future2;
+  RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(),
+      client2.BindNewEndpointClientAndPassRemote(),
+      start_future2.GetCallback());
+
+  const url::Origin origin =
+      contents()->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  contents()
+      ->GetPrimaryMainFrame()
+      ->GetStoragePartition()
+      ->ClearBluetoothAllowedDevicesMapForOrigin(origin);
+
+  EXPECT_EQ(start_future1.Get(), WebBluetoothResult::GATT_NOT_AUTHORIZED);
+  EXPECT_EQ(start_future2.Get(), WebBluetoothResult::GATT_NOT_AUTHORIZED);
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  // Completing the deferred notification and pending GATT connection after
+  // revocation must not resurrect the session or hand a connection back.
+  test_characteristic.ResumeDeferredStartNotification();
+  FlushNotificationDelivery();
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  auto [connection_callback, service_uuid] = connection_future.Take();
+  std::move(connection_callback)
+      .Run(std::make_unique<NiceMock<device::MockBluetoothGattConnection>>(
+               adapter_, battery_device_bundle().device().GetAddress()),
+           /*error_code=*/std::nullopt);
+  EXPECT_EQ(connect_future.Get<0>(), WebBluetoothResult::CONNECT_CONN_FAILED);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ClearBluetoothAllowedDevicesMapForOrigin_IgnoresOtherOrigin) {
+  ASSERT_FALSE(base::FeatureList::IsEnabled(
+      features::kWebBluetoothNewPermissionsBackend));
+
+  const blink::WebBluetoothDeviceId device_id = RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+
+  auto [connect_result, max_write_size] = ConnectToDevice(device_id);
+  EXPECT_EQ(connect_result, WebBluetoothResult::SUCCESS);
+
+  RecordingWebBluetoothCharacteristicClient notify_client;
+  TestFuture<WebBluetoothResult> start_future;
+  RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(),
+      notify_client.BindNewEndpointClientAndPassRemote(),
+      start_future.GetCallback());
+  EXPECT_EQ(start_future.Get(), WebBluetoothResult::SUCCESS);
+
+  const url::Origin other_origin =
+      url::Origin::Create(GURL("https://other-origin.com"));
+  contents()
+      ->GetPrimaryMainFrame()
+      ->GetStoragePartition()
+      ->ClearBluetoothAllowedDevicesMapForOrigin(other_origin);
+  FlushNotificationDelivery();
+
+  EXPECT_FALSE(server_client_.disconnected());
+  EXPECT_FALSE(GetAllowedDeviceAddress(device_id).empty());
+  EXPECT_TRUE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  TestFuture<void> value_future;
+  notify_client.SetValueChangeCallback(value_future.GetRepeatingCallback());
+  const std::vector<uint8_t> value = {7, 8, 9};
+  GattCharacteristicValueChanged(adapter_.get(), &test_characteristic, value);
+  EXPECT_TRUE(value_future.Wait());
+  EXPECT_EQ(notify_client.received_values().size(), 1u);
+}
+
+TEST_F(WebBluetoothServiceImplTest,
+       ClearBluetoothAllowedDevicesMap_ClosesConnectionAndCleansUp) {
+  ASSERT_FALSE(base::FeatureList::IsEnabled(
+      features::kWebBluetoothNewPermissionsBackend));
+
+  const blink::WebBluetoothDeviceId device_id = RegisterTestCharacteristic();
+  FakeBluetoothCharacteristic& test_characteristic =
+      battery_device_bundle().characteristic();
+
+  auto [connect_result, max_write_size] = ConnectToDevice(device_id);
+  EXPECT_EQ(connect_result, WebBluetoothResult::SUCCESS);
+
+  RecordingWebBluetoothCharacteristicClient notify_client;
+  TestFuture<WebBluetoothResult> start_future;
+  RemoteCharacteristicStartNotifications(
+      test_characteristic.GetIdentifier(),
+      notify_client.BindNewEndpointClientAndPassRemote(),
+      start_future.GetCallback());
+  EXPECT_EQ(start_future.Get(), WebBluetoothResult::SUCCESS);
+
+  TestFuture<void> disconnected_future;
+  server_client_.SetDisconnectedCallback(disconnected_future.GetCallback());
+
+  contents()
+      ->GetPrimaryMainFrame()
+      ->GetStoragePartition()
+      ->ClearBluetoothAllowedDevicesMap();
+
+  EXPECT_TRUE(disconnected_future.Wait());
+  EXPECT_TRUE(GetAllowedDeviceAddress(device_id).empty());
+  EXPECT_FALSE(HasNotifySession(test_characteristic.GetIdentifier()));
+
+  const std::vector<uint8_t> post_clear_value = {4, 5, 6};
+  GattCharacteristicValueChanged(adapter_.get(), &test_characteristic,
+                                 post_clear_value);
+  FlushNotificationDelivery();
+  EXPECT_TRUE(notify_client.received_values().empty());
 }
 
 }  // namespace content

@@ -4,7 +4,6 @@ include_rules = [
   # Existing dependencies within //chrome. There is an active effort to
   # refactor ash codes in //chrome to break these dependencies; see b/332804822.
   # Whenever possible, avoid adding new //chrome dependencies to this list.
-  "+chrome/app/chrome_command_ids.h",
   "+chrome/browser/apps/app_preload_service/app_preload_service.h",
   "+chrome/browser/apps/app_service",
   "+chrome/browser/apps/browser_instance",
@@ -35,7 +34,6 @@ include_rules = [
   "+chrome/browser/ui/ash/multi_user",
   "+chrome/browser/ui/ash/session",
   "+chrome/browser/ui/ash/system_web_apps",
-  "+chrome/browser/ui/browser_window/public",
   "+chrome/browser/ui/extensions",
   "+chrome/browser/web_applications",
   "+chrome/common",
@@ -43,6 +41,9 @@ include_rules = [
 ]
 
 specific_include_rules = {
+  "chrome_shelf_controller\\.cc": [
+    "+chrome/browser/ui/browser_window/public/browser_window_interface.h",
+  ],
   # ChromeShelfPrefs reads the SyncService to decide when app sync has
   # settled; the //chrome factory is how it is resolved.
   "chrome_shelf_prefs\\.cc": [
@@ -58,6 +59,7 @@ specific_include_rules = {
     "+chrome/browser/prefs/pref_service_syncable_util.h",
   ],
   ".*_(browser|unit)test\\.cc": [
+    "+chrome/app/chrome_command_ids.h",
     "+chrome/browser/apps/platform_apps",
     "+chrome/browser/ash/login/test/guest_session_mixin.h",
     "+chrome/browser/ash/system_web_apps/test_support",
@@ -73,7 +75,7 @@ specific_include_rules = {
     "+chrome/browser/ui/browser_commands.h",
     "+chrome/browser/ui/browser_tabstrip.h",
     "+chrome/browser/ui/browser_window.h",
-    "+chrome/browser/ui/browser_window/public/browser_window_interface.h",
+    "+chrome/browser/ui/browser_window/public",
     "+chrome/browser/ui/dialogs/browser_dialogs.h",
     "+chrome/browser/ui/settings_window_manager_chromeos.h",
     "+chrome/browser/ui/tabs/tab_enums.h",
@@ -86,6 +88,7 @@ specific_include_rules = {
     "+chrome/test",
   ],
   "arc_app_shelf_browsertest\\.cc": [
+    "+chrome/browser/browser_process.h",
     "+chrome/browser/consent_auditor/consent_auditor_factory.h",
   ],
   "chrome_shelf_controller_browsertest\\.cc": [

@@ -21,6 +21,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
 #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
 #include "chrome/browser/ui/views/tabs/common/root_tab_collection_node.h"
 #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
@@ -29,8 +30,9 @@
 #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
 #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
 #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+#include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
-#include "chrome/browser/ui/views/test/vertical_tabs_browser_test_mixin.h"
+#include "chrome/browser/ui/views/test/tab_strip_browser_test_mixin.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/tab_groups/tab_group_id.h"
@@ -53,22 +55,8 @@
 #include "url/gurl.h"
 #include "url/url_constants.h"
 
-namespace {
-
-std::string OrientationTestName(
-    const testing::TestParamInfo<TabStripOrientation>& info) {
-  switch (info.param) {
-    case TabStripOrientation::kVertical:
-      return "Vertical";
-    case TabStripOrientation::kHorizontal:
-      return "Horizontal";
-  }
-}
-
-}  // namespace
-
 class BaseTabStripRegionViewBrowserTest
-    : public VerticalTabsBrowserTestMixin<InProcessBrowserTest>,
+    : public TabStripBrowserTestMixin<InProcessBrowserTest>,
       public testing::WithParamInterface<TabStripOrientation> {
  public:
   void SetUp() override {
@@ -76,14 +64,11 @@ class BaseTabStripRegionViewBrowserTest
     activation_controller_ =
         std::make_unique<views::test::MockActivationController>();
 #endif
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUp();
+    TabStripBrowserTestMixin<InProcessBrowserTest>::SetUp();
   }
 
   void SetUpOnMainThread() override {
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
-    if (is_horizontal()) {
-      ExitVerticalTabsMode();
-    }
+    TabStripBrowserTestMixin<InProcessBrowserTest>::SetUpOnMainThread();
 #if BUILDFLAG(IS_MAC)
     // MockActivationController bypasses NativeWidgetMacNSWindowHost, preventing
     // InProcessBrowserTest's ScopedFakeFullKeyboardAccess from propagating to
@@ -98,15 +83,11 @@ class BaseTabStripRegionViewBrowserTest
 #if defined(USE_MOCK_ACTIVATION_CONTROLLER)
     activation_controller_.reset();
 #endif
-    VerticalTabsBrowserTestMixin<InProcessBrowserTest>::TearDownOnMainThread();
+    TabStripBrowserTestMixin<InProcessBrowserTest>::TearDownOnMainThread();
   }
 
-  const std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
-      override {
-    auto enabled = VerticalTabsBrowserTestMixin<
-        InProcessBrowserTest>::GetEnabledFeatures();
-    enabled.emplace_back(tabs::kTabStripUnification, base::FieldTrialParams());
-    return enabled;
+  TabStripOrientation GetInitialOrientation() const override {
+    return GetParam();
   }
 
   TabStripOrientation orientation() const { return GetParam(); }
@@ -520,11 +501,46 @@ IN_PROC_BROWSER_TEST_P(BaseTabStripRegionViewBrowserTest, SwitchModes) {
   }));
 }
 
+IN_PROC_BROWSER_TEST_P(BaseTabStripRegionViewBrowserTest,
+                       GetTabDragTargetVerticalMagnetism) {
+  AppendTab();
+  views::test::RunScheduledLayout(
+      BrowserView::GetBrowserViewForBrowser(browser()));
+
+  const gfx::Rect bounds = region_view()->GetTabStripDraggableBounds();
+  ASSERT_FALSE(bounds.IsEmpty());
+  const int x = bounds.CenterPoint().x();
+
+  if (is_horizontal()) {
+    // Horizontal orientation allows dragging up to kVerticalDetachMagnetism
+    // above or below the draggable bounds.
+    const int kMagnetism = TabDragController::kVerticalDetachMagnetism;
+    EXPECT_NE(nullptr, region_view()->GetTabDragTarget(
+                           gfx::Point(x, bounds.y() - kMagnetism)));
+    EXPECT_EQ(nullptr, region_view()->GetTabDragTarget(
+                           gfx::Point(x, bounds.y() - kMagnetism - 1)));
+    EXPECT_NE(nullptr, region_view()->GetTabDragTarget(
+                           gfx::Point(x, bounds.bottom() + kMagnetism - 1)));
+    EXPECT_EQ(nullptr, region_view()->GetTabDragTarget(
+                           gfx::Point(x, bounds.bottom() + kMagnetism)));
+  } else {
+    // Vertical orientation requires the point to be strictly within bounds.
+    EXPECT_NE(nullptr,
+              region_view()->GetTabDragTarget(gfx::Point(x, bounds.y())));
+    EXPECT_EQ(nullptr,
+              region_view()->GetTabDragTarget(gfx::Point(x, bounds.y() - 1)));
+    EXPECT_NE(nullptr, region_view()->GetTabDragTarget(
+                           gfx::Point(x, bounds.bottom() - 1)));
+    EXPECT_EQ(nullptr,
+              region_view()->GetTabDragTarget(gfx::Point(x, bounds.bottom())));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All,
                          BaseTabStripRegionViewBrowserTest,
                          testing::Values(TabStripOrientation::kVertical,
                                          TabStripOrientation::kHorizontal),
-                         &OrientationTestName);
+                         &TabStripOrientationToString);
 
 class BaseTabStripFocusModeTest : public BaseTabStripRegionViewBrowserTest {
  public:
@@ -626,9 +642,8 @@ IN_PROC_BROWSER_TEST_P(BaseTabStripFocusModeTest,
   EXPECT_EQ(new_browser->GetTabStripModel()->GetFocusedGroup(), group_id);
 }
 
-// TODO(crbug.com/581858584): Re-enable this test.
 IN_PROC_BROWSER_TEST_P(BaseTabStripFocusModeTest,
-                       DISABLED_MoveFocusedGroupToExistingWindowDoesNotFocus) {
+                       MoveFocusedGroupToExistingWindowDoesNotFocus) {
   AppendTab();
   AppendTab();
   ASSERT_EQ(3, tab_strip_model()->count());
@@ -698,4 +713,4 @@ INSTANTIATE_TEST_SUITE_P(All,
                          BaseTabStripFocusModeTest,
                          testing::Values(TabStripOrientation::kVertical,
                                          TabStripOrientation::kHorizontal),
-                         &OrientationTestName);
+                         &TabStripOrientationToString);

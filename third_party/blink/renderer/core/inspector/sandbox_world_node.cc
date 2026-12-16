@@ -1,0 +1,519 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "third_party/blink/renderer/core/inspector/sandbox_world_node.h"
+
+#include "base/check.h"
+#include "base/containers/span.h"
+#include "third_party/blink/public/mojom/forms/form_control_type.mojom-blink.h"
+#include "third_party/blink/renderer/core/dom/attribute.h"
+#include "third_party/blink/renderer/core/dom/container_node.h"
+#include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/element_traversal.h"
+#include "third_party/blink/renderer/core/dom/node.h"
+#include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/dom/static_node_list.h"
+#include "third_party/blink/renderer/core/html/forms/html_input_element.h"
+#include "third_party/blink/renderer/core/html/forms/html_select_element.h"
+#include "third_party/blink/renderer/core/html/forms/html_text_area_element.h"
+#include "third_party/blink/renderer/core/html/html_element.h"
+#include "third_party/blink/renderer/core/inspector/sandbox_world_context.h"
+#include "third_party/blink/renderer/core/inspector/sandbox_world_object_mirror.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_state.h"
+#include "third_party/blink/renderer/platform/bindings/v8_binding.h"
+#include "third_party/blink/renderer/platform/wtf/text/ascii_ctype.h"
+#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+#include "third_party/blink/renderer/platform/wtf/text/character_visitor.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+#include "ui/gfx/geometry/rect_f.h"
+#include "v8/include/v8-object.h"
+#include "v8/include/v8-primitive.h"
+
+namespace blink {
+
+namespace {
+
+bool IsDatasetAttribute(const Attribute& attr) {
+  if (!attr.NamespaceURI().IsNull()) {
+    return false;
+  }
+  const AtomicString& local_name = attr.LocalName();
+  // "data-" contains no ASCII uppercase characters, so checking the full name
+  // matches the HTML dataset rule for the suffix after the prefix.
+  return local_name.starts_with("data-") && local_name.ContainsNoAsciiUpper();
+}
+
+template <typename CharType>
+String ConvertDataAttributeToDatasetKey(base::span<const CharType> chars) {
+  static constexpr size_t kDataAttributePrefixLength = 5;
+  StringBuilder builder;
+  for (size_t i = kDataAttributePrefixLength; i < chars.size(); ++i) {
+    CharType character = chars[i];
+    if (character == '-' && i + 1 < chars.size() &&
+        IsAsciiLower(chars[i + 1])) {
+      builder.Append(ToAsciiUpper(chars[i + 1]));
+      ++i;
+    } else {
+      builder.Append(character);
+    }
+  }
+  return builder.ReleaseString();
+}
+
+String ConvertDataAttributeToDatasetKey(const StringView& attr_name) {
+  return VisitCharacters(attr_name, [](auto chars) {
+    return ConvertDataAttributeToDatasetKey(chars);
+  });
+}
+
+}  // namespace
+
+SandboxWorldNode::SandboxWorldNode(SandboxWorldContext* context, Node* node)
+    : context_(context), node_(node) {
+  DCHECK(context_);
+  DCHECK(node_);
+}
+
+bool SandboxWorldNode::CheckWorldIsAlive(
+    ExceptionState& exception_state) const {
+  if (context_->IsAlive()) [[likely]] {
+    return true;
+  }
+  exception_state.ThrowTypeError(SandboxWorldContext::kDestroyedWorldMessage);
+  return false;
+}
+
+uint16_t SandboxWorldNode::nodeType(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return 0;
+  }
+  return node_->getNodeType();
+}
+
+String SandboxWorldNode::nodeName(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  return node_->nodeName();
+}
+
+String SandboxWorldNode::nodeValue(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  return node_->nodeValue();
+}
+
+String SandboxWorldNode::textContent(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  return node_->textContent();
+}
+
+String SandboxWorldNode::tagName(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  return element ? element->tagName() : String();
+}
+
+String SandboxWorldNode::id(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return g_empty_string;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return g_empty_string;
+  }
+  const AtomicString& value = element->GetIdAttribute();
+  return value.IsNull() ? g_empty_string : String(value);
+}
+
+String SandboxWorldNode::className(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return g_empty_string;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return g_empty_string;
+  }
+  const AtomicString& value = element->GetClassAttribute();
+  return value.IsNull() ? g_empty_string : String(value);
+}
+
+SandboxWorldNode* SandboxWorldNode::body(ExceptionState& exception_state) {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  auto* doc = DynamicTo<Document>(node_.Get());
+  return doc ? context_->Wrap(doc->body()) : nullptr;
+}
+
+SandboxWorldNode* SandboxWorldNode::parentNode(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  return context_->Wrap(node_->parentNode());
+}
+
+SandboxWorldNode* SandboxWorldNode::firstChild(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  return context_->Wrap(node_->firstChild());
+}
+
+SandboxWorldNode* SandboxWorldNode::lastChild(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  return context_->Wrap(node_->lastChild());
+}
+
+SandboxWorldNode* SandboxWorldNode::previousSibling(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  return context_->Wrap(node_->previousSibling());
+}
+
+SandboxWorldNode* SandboxWorldNode::nextSibling(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  return context_->Wrap(node_->nextSibling());
+}
+
+SandboxWorldNode* SandboxWorldNode::shadowRoot(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  return element ? context_->Wrap(element->AuthorShadowRoot()) : nullptr;
+}
+
+HeapVector<Member<SandboxWorldNode>> SandboxWorldNode::children(
+    ExceptionState& exception_state) const {
+  HeapVector<Member<SandboxWorldNode>> result;
+  if (!CheckWorldIsAlive(exception_state)) {
+    return result;
+  }
+  auto* container = DynamicTo<ContainerNode>(node_.Get());
+  if (!container) {
+    return result;
+  }
+  for (Element& child : ElementTraversal::ChildrenOf(*container)) {
+    result.push_back(context_->Wrap(&child));
+  }
+  return result;
+}
+
+HeapVector<Member<SandboxWorldNode>> SandboxWorldNode::getChildNodes(
+    ExceptionState& exception_state) const {
+  HeapVector<Member<SandboxWorldNode>> result;
+  if (!CheckWorldIsAlive(exception_state)) {
+    return result;
+  }
+  for (Node* child = node_->firstChild(); child; child = child->nextSibling()) {
+    result.push_back(context_->Wrap(child));
+  }
+  return result;
+}
+
+String SandboxWorldNode::value(ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  if (auto* input = DynamicTo<HTMLInputElement>(node_.Get())) {
+    if (input->FormControlType() ==
+        mojom::blink::FormControlType::kInputPassword) {
+      return String();
+    }
+    return input->Value();
+  }
+  if (auto* textarea = DynamicTo<HTMLTextAreaElement>(node_.Get())) {
+    return textarea->Value();
+  }
+  if (auto* select = DynamicTo<HTMLSelectElement>(node_.Get())) {
+    return select->Value();
+  }
+  return String();
+}
+
+std::optional<bool> SandboxWorldNode::checked(
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return std::nullopt;
+  }
+  auto* input = DynamicTo<HTMLInputElement>(node_.Get());
+  if (!input) {
+    return std::nullopt;
+  }
+  mojom::blink::FormControlType type = input->FormControlType();
+  if (type != mojom::blink::FormControlType::kInputCheckbox &&
+      type != mojom::blink::FormControlType::kInputRadio) {
+    return std::nullopt;
+  }
+  return input->Checked();
+}
+
+bool SandboxWorldNode::hasAttribute(const String& name,
+                                    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return false;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  return element && element->hasAttribute(AtomicString(name));
+}
+
+String SandboxWorldNode::getAttribute(const String& name,
+                                      ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return String();
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return String();
+  }
+  if (auto* input = DynamicTo<HTMLInputElement>(element)) {
+    if (input->FormControlType() ==
+            mojom::blink::FormControlType::kInputPassword &&
+        EqualIgnoringAsciiCase(name, "value")) {
+      return String();
+    }
+  }
+  return element->getAttribute(AtomicString(name));
+}
+
+Vector<String> SandboxWorldNode::getAttributeNames(
+    ExceptionState& exception_state) const {
+  Vector<String> result;
+  if (!CheckWorldIsAlive(exception_state)) {
+    return result;
+  }
+  if (auto* element = DynamicTo<Element>(node_.Get())) {
+    for (const AtomicString& name : element->getAttributeNames()) {
+      result.push_back(name);
+    }
+  }
+  return result;
+}
+
+ScriptValue SandboxWorldNode::dataset(ScriptState* script_state,
+                                      ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return ScriptValue();
+  }
+  v8::Isolate* isolate = script_state->GetIsolate();
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return ScriptValue::CreateNull(isolate);
+  }
+  v8::Local<v8::Context> v8_context = script_state->GetContext();
+  v8::Local<v8::Object> dataset_object = v8::Object::New(isolate);
+  TryRethrowScope rethrow_scope(isolate, exception_state);
+  // Read Element::Attributes() directly instead of element->dataset() so we
+  // never allocate NodeRareData in the main world or create a DOMStringMap
+  // wrapper (SetSoleWrapperTypeForSandboxWorld allows only SandboxWorldNode).
+  for (const Attribute& attr : element->Attributes()) {
+    if (!IsDatasetAttribute(attr)) {
+      continue;
+    }
+    String key = ConvertDataAttributeToDatasetKey(attr.LocalName());
+    if (!dataset_object
+             ->CreateDataProperty(v8_context, V8String(isolate, key),
+                                  V8String(isolate, attr.Value()))
+             .FromMaybe(false)) {
+      CHECK(rethrow_scope.HasCaught());
+      return ScriptValue();
+    }
+  }
+  if (!dataset_object
+           ->SetIntegrityLevel(v8_context, v8::IntegrityLevel::kFrozen)
+           .FromMaybe(false)) {
+    CHECK(rethrow_scope.HasCaught());
+    return ScriptValue();
+  }
+  return ScriptValue(isolate, dataset_object);
+}
+
+SandboxWorldNode* SandboxWorldNode::querySelector(
+    const String& selectors,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  auto* container = DynamicTo<ContainerNode>(node_.Get());
+  if (!container) {
+    return nullptr;
+  }
+  // A DOMException is a real binding. Record the failure in a dummy exception
+  // state, then throw a plain TypeError.
+  DummyExceptionStateForTesting selector_exception_state;
+  Element* element = container->QuerySelector(AtomicString(selectors),
+                                              selector_exception_state);
+  if (selector_exception_state.HadException()) {
+    exception_state.ThrowTypeError(selector_exception_state.Message());
+    return nullptr;
+  }
+  return context_->Wrap(element);
+}
+
+HeapVector<Member<SandboxWorldNode>> SandboxWorldNode::querySelectorAll(
+    const String& selectors,
+    ExceptionState& exception_state) const {
+  HeapVector<Member<SandboxWorldNode>> result;
+  if (!CheckWorldIsAlive(exception_state)) {
+    return result;
+  }
+  auto* container = DynamicTo<ContainerNode>(node_.Get());
+  if (!container) {
+    return result;
+  }
+  DummyExceptionStateForTesting selector_exception_state;
+  StaticElementList* elements = container->QuerySelectorAll(
+      AtomicString(selectors), selector_exception_state);
+  if (selector_exception_state.HadException()) {
+    exception_state.ThrowTypeError(selector_exception_state.Message());
+    return result;
+  }
+  if (!elements) {
+    return result;
+  }
+  for (unsigned i = 0; i < elements->length(); ++i) {
+    result.push_back(context_->Wrap(elements->item(i)));
+  }
+  return result;
+}
+
+void SandboxWorldNode::Detach() {
+  node_ = nullptr;
+}
+
+SandboxWorldNode* SandboxWorldNode::closest(
+    const String& selectors,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return nullptr;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return nullptr;
+  }
+  DummyExceptionStateForTesting selector_exception_state;
+  Element* match =
+      element->closest(AtomicString(selectors), selector_exception_state);
+  if (selector_exception_state.HadException()) {
+    exception_state.ThrowTypeError(selector_exception_state.Message());
+    return nullptr;
+  }
+  return context_->Wrap(match);
+}
+
+bool SandboxWorldNode::matches(const String& selectors,
+                               ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return false;
+  }
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return false;
+  }
+  DummyExceptionStateForTesting selector_exception_state;
+  bool result =
+      element->matches(AtomicString(selectors), selector_exception_state);
+  if (selector_exception_state.HadException()) {
+    exception_state.ThrowTypeError(selector_exception_state.Message());
+    return false;
+  }
+  return result;
+}
+
+ScriptValue SandboxWorldNode::getBoundingClientRect(
+    ScriptState* script_state,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return ScriptValue();
+  }
+  v8::Isolate* isolate = script_state->GetIsolate();
+  auto* element = DynamicTo<Element>(node_.Get());
+  if (!element) {
+    return ScriptValue::CreateNull(isolate);
+  }
+  element->GetDocument().UpdateStyleAndLayoutForNode(
+      element, DocumentUpdateReason::kInspector);
+  gfx::RectF rect = element->GetBoundingClientRectNoLifecycleUpdate();
+
+  v8::Local<v8::Context> ctx = script_state->GetContext();
+  v8::Local<v8::Object> obj = v8::Object::New(isolate);
+  auto set_num = [&](const char* name, double val) -> bool {
+    return obj
+        ->CreateDataProperty(ctx, V8AtomicString(isolate, name),
+                             v8::Number::New(isolate, val))
+        .FromMaybe(false);
+  };
+  if (!set_num("x", rect.x()) || !set_num("y", rect.y()) ||
+      !set_num("width", rect.width()) || !set_num("height", rect.height()) ||
+      !set_num("top", rect.y()) || !set_num("right", rect.right()) ||
+      !set_num("bottom", rect.bottom()) || !set_num("left", rect.x())) {
+    return ScriptValue();
+  }
+  if (!obj->SetIntegrityLevel(ctx, v8::IntegrityLevel::kFrozen)
+           .FromMaybe(false)) {
+    return ScriptValue();
+  }
+  return ScriptValue(isolate, obj);
+}
+
+ScriptValue SandboxWorldNode::AnonymousNamedGetter(
+    ScriptState* script_state,
+    const AtomicString& name,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return ScriptValue();
+  }
+  TryRethrowScope rethrow_scope(script_state->GetIsolate(), exception_state);
+  return context_->ObjectMirror()->GetNodeExpandoProperty(node_, name);
+}
+
+bool SandboxWorldNode::NamedPropertyQuery(
+    const AtomicString& name,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return false;
+  }
+  TryRethrowScope rethrow_scope(context_->GetScriptState()->GetIsolate(),
+                                exception_state);
+  return context_->ObjectMirror()->HasNodeExpandoProperty(node_, name);
+}
+
+void SandboxWorldNode::NamedPropertyEnumerator(
+    Vector<String>& names,
+    ExceptionState& exception_state) const {
+  if (!CheckWorldIsAlive(exception_state)) {
+    return;
+  }
+  TryRethrowScope rethrow_scope(context_->GetScriptState()->GetIsolate(),
+                                exception_state);
+  context_->ObjectMirror()->EnumerateNodeExpandoNames(node_, names);
+}
+
+void SandboxWorldNode::Trace(Visitor* visitor) const {
+  visitor->Trace(context_);
+  visitor->Trace(node_);
+  ScriptWrappable::Trace(visitor);
+}
+
+}  // namespace blink

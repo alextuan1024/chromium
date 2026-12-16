@@ -2,17 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/run_loop.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
@@ -167,6 +171,26 @@ class EchoExperimentalTriggeringFactory : public TransportHandlerFactory {
       TransportSession* session) override {
     return std::make_unique<EchoExperimentalTriggeringHandler>(
         session, received_messages_, send_upstream_reply_);
+  }
+
+  std::optional<base::DictValue> DecodePayloadForDiagnostics(
+      PayloadType payload_type,
+      MessageDirection direction,
+      std::string_view type_url,
+      std::string_view serialized_payload) const override {
+    if (payload_type != PayloadType::kExperimentalTriggering) {
+      return std::nullopt;
+    }
+    components_sharing_message::GlicExperimentalTriggering parsed;
+    if (!parsed.ParseFromString(serialized_payload)) {
+      return std::nullopt;
+    }
+    base::DictValue dict;
+    dict.Set("direction", direction == MessageDirection::kDownstream
+                              ? "downstream"
+                              : "upstream");
+    dict.Set("context_id", parsed.context_id());
+    return dict;
   }
 
  private:
@@ -372,6 +396,49 @@ TEST_F(
   ASSERT_TRUE(upstream_reply.ParseFromString(
       upstream_msg.typed_payloads(0).proto_payload().value()));
   EXPECT_EQ(upstream_reply.context_id(), "ack:navigate:https://example.com");
+
+  // Verify `TransportServiceImpl` wired the handler factory registry into
+  // `SessionStreamRecorderFactory` so feature payloads decode for both
+  // directions.
+  SessionStreamRecorderFactory* recorder_factory =
+      service_->GetStreamRecorderFactory();
+  ASSERT_NE(recorder_factory, nullptr);
+  base::DictValue dump = recorder_factory->ExportAllSessionsAsValue();
+  const base::ListValue* sessions = dump.FindList("sessions");
+  ASSERT_NE(sessions, nullptr);
+  ASSERT_EQ(sessions->size(), 1u);
+  const base::DictValue* session_dict = (*sessions)[0].GetIfDict();
+  ASSERT_NE(session_dict, nullptr);
+  const base::ListValue* events = session_dict->FindList("events");
+  ASSERT_NE(events, nullptr);
+  ASSERT_EQ(events->size(), 2u);
+
+  auto find_decoded_value = [events](size_t index) -> const base::DictValue* {
+    const base::DictValue* event = (*events)[index].GetIfDict();
+    const base::ListValue* payloads =
+        event ? event->FindListByDottedPath("message.typed_payloads") : nullptr;
+    if (!payloads || payloads->size() != 1u) {
+      return nullptr;
+    }
+    const base::DictValue* payload = (*payloads)[0].GetIfDict();
+    return payload ? payload->FindDictByDottedPath("proto_payload.value")
+                   : nullptr;
+  };
+
+  const base::DictValue* down_value = find_decoded_value(0);
+  ASSERT_NE(down_value, nullptr);
+  EXPECT_THAT(down_value->FindString("direction"),
+              testing::Pointee(testing::Eq("downstream")));
+  EXPECT_THAT(down_value->FindString("context_id"),
+              testing::Pointee(testing::Eq("navigate:https://example.com")));
+
+  const base::DictValue* up_value = find_decoded_value(1);
+  ASSERT_NE(up_value, nullptr);
+  EXPECT_THAT(up_value->FindString("direction"),
+              testing::Pointee(testing::Eq("upstream")));
+  EXPECT_THAT(
+      up_value->FindString("context_id"),
+      testing::Pointee(testing::Eq("ack:navigate:https://example.com")));
 }
 
 TEST_F(TransportServiceIntegrationTest, DownstreamCloseSessionDestroysSession) {
@@ -459,7 +526,7 @@ TEST_F(TransportServiceIntegrationTest,
   ASSERT_NE(e0, nullptr);
   EXPECT_EQ(*e0->FindString("direction"), "Upstream");
 
-  // The recorded event is that same `CloseSession` command, byte for byte.
+  // The recorded event carries the decoded `CloseSession` command.
   const base::ListValue* recorded_payloads =
       e0->FindListByDottedPath("message.typed_payloads");
   ASSERT_NE(recorded_payloads, nullptr);
@@ -471,15 +538,10 @@ TEST_F(TransportServiceIntegrationTest,
   ASSERT_NE(recorded_proto_payload, nullptr);
   EXPECT_EQ(*recorded_proto_payload->FindString("type_url"),
             ExpectedTypeUrl(PayloadType::kControl));
-  const std::string* recorded_value =
-      recorded_proto_payload->FindString("value");
+  const base::DictValue* recorded_value =
+      recorded_proto_payload->FindDict("value");
   ASSERT_NE(recorded_value, nullptr);
-  EXPECT_EQ(*recorded_value, base::Base64Encode(sent_payload));
-  std::string decoded;
-  ASSERT_TRUE(base::Base64Decode(*recorded_value, &decoded));
-  browser_actuator::ControlCommand recorded_cmd;
-  ASSERT_TRUE(recorded_cmd.ParseFromString(decoded));
-  EXPECT_TRUE(recorded_cmd.has_close_session());
+  EXPECT_NE(recorded_value->FindDict("close_session"), nullptr);
 }
 
 TEST_F(TransportServiceIntegrationTest,
@@ -818,6 +880,184 @@ TEST_F(TransportServiceIntegrationTest,
   task_environment_.FastForwardBy(base::Seconds(1));
   stream_server.WaitForConnection();
   EXPECT_EQ(stream_server.connection_count(), 2);
+}
+
+TEST_F(TransportServiceIntegrationTest,
+       ResendUpstreamSendsTombstoneForEvictedAndResendsForBuffered) {
+  service_.reset();
+  scoped_feature_list_.Reset();
+  scoped_feature_list_.InitWithFeaturesAndParameters(
+      {{kBrowserActuatorChannelEnabled, {}},
+       {kBrowserActuatorUpstreamReplay,
+        {{kUpstreamReplayBufferMaxEntries.name, "4"}}}},
+      {});
+
+  TransportServiceConfig config;
+  config.watch_sessions_endpoint = GURL(kTestWatchSessionsEndpoint);
+  config.send_session_message_endpoint = GURL(kTestSendSessionMessageEndpoint);
+  config.record_sessions = true;
+  service_ = std::make_unique<TransportServiceImpl>(
+      base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
+          &test_url_loader_factory_),
+      identity_test_env_.identity_manager(), std::move(config));
+
+  FakeProtoStreamServer stream_server(&test_url_loader_factory_,
+                                      GURL(kTestWatchSessionsEndpoint));
+
+  TransportSession* session = service_->CreateSession(
+      "session-resend-e2e", InitIngressSource::kWatchSessionsStream);
+  ASSERT_NE(session, nullptr);
+  stream_server.WaitForConnection();
+
+  // Send 45 upstream messages; cap of 4 keeps only 42..45 and evicts 1..41.
+  for (int seq = 1; seq <= 45; ++seq) {
+    browser_actuator::TransportProbe probe;
+    probe.mutable_response()->set_probe_id("p-" + base::NumberToString(seq));
+    ASSERT_TRUE(
+        session->SendUpstreamMessage(PayloadType::kProbe, probe).has_value());
+    browser_actuator::SendSessionMessageRequest sent = WaitForUpstreamRequest();
+    ASSERT_EQ(sent.actuator_upstream_message().client_sequence_number(), seq);
+  }
+
+  // Inject downstream `ResendUpstream` with `from_sequence_number = 41`.
+  browser_actuator::ControlCommand resend_cmd;
+  resend_cmd.mutable_resend_upstream()->set_from_sequence_number(41);
+  stream_server.PushMessage(
+      BuildDownstreamControlMessage("session-resend-e2e", 1, resend_cmd));
+
+  // Expect tombstone for 41 and resends for 42..45, each with
+  // `resend_attempt = 1`.
+  std::vector<browser_actuator::ActuatorUpstreamMessage> resends;
+  for (int i = 0; i < 5; ++i) {
+    browser_actuator::SendSessionMessageRequest req = WaitForUpstreamRequest();
+    resends.push_back(req.actuator_upstream_message());
+  }
+
+  ASSERT_EQ(resends.size(), 5u);
+  EXPECT_EQ(resends[0].client_sequence_number(), 41);
+  EXPECT_EQ(resends[0].resend_attempt(), 1);
+  ASSERT_EQ(resends[0].typed_payloads_size(), 1);
+  EXPECT_EQ(resends[0].typed_payloads(0).payload_type(),
+            browser_actuator::ACTUATOR_UPSTREAM_PAYLOAD_TYPE_CONTROL_COMMAND);
+  EXPECT_EQ(resends[0].typed_payloads(0).proto_payload().type_url(),
+            ExpectedTypeUrl(PayloadType::kControl));
+  {
+    browser_actuator::ControlCommand parsed_cmd;
+    ASSERT_TRUE(parsed_cmd.ParseFromString(
+        resends[0].typed_payloads(0).proto_payload().value()));
+    ASSERT_TRUE(parsed_cmd.has_upstream_unavailable());
+    EXPECT_EQ(
+        parsed_cmd.upstream_unavailable().reason(),
+        browser_actuator::ControlCommand::UpstreamUnavailable::REASON_EVICTED);
+  }
+
+  for (size_t i = 1; i < resends.size(); ++i) {
+    const int64_t expected_seq = 41 + base::checked_cast<int64_t>(i);
+    EXPECT_EQ(resends[i].client_sequence_number(), expected_seq);
+    EXPECT_EQ(resends[i].resend_attempt(), 1);
+    ASSERT_EQ(resends[i].typed_payloads_size(), 1);
+    EXPECT_EQ(resends[i].typed_payloads(0).payload_type(),
+              browser_actuator::ACTUATOR_UPSTREAM_PAYLOAD_TYPE_PROBE);
+    browser_actuator::TransportProbe parsed;
+    ASSERT_TRUE(parsed.ParseFromString(
+        resends[i].typed_payloads(0).proto_payload().value()));
+    EXPECT_EQ(parsed.response().probe_id(),
+              "p-" + base::NumberToString(expected_seq));
+  }
+
+  // Verify `SessionStreamRecorderFactory` logged resends and tombstones as new
+  // upstream entries.
+  SessionStreamRecorderFactory* recorder_factory =
+      service_->GetStreamRecorderFactory();
+  ASSERT_NE(recorder_factory, nullptr);
+  std::vector<SessionSnapshot> snapshots = recorder_factory->GetAllSessions(
+      /*max_events=*/60, /*max_message_bytes=*/8192);
+  ASSERT_EQ(snapshots.size(), 1u);
+  EXPECT_EQ(snapshots[0].total_upstream_messages, 50u);
+}
+
+TEST_F(TransportServiceIntegrationTest,
+       NewSessionWhileWatchSessionsIsConnectingReplacesInFlightRequest) {
+  FakeProtoStreamServer stream_server(&test_url_loader_factory_,
+                                      GURL(kTestWatchSessionsEndpoint));
+
+  ASSERT_NE(
+      service_->CreateSession("session-1", InitIngressSource::kUnspecified),
+      nullptr);
+
+  // Wait until the first WatchSessions HTTP request is in flight without
+  // sending response headers yet (`IsConnected()` is still false).
+  ASSERT_TRUE(WaitFor([&]() {
+    return test_url_loader_factory_.pending_requests()->size() == 1u;
+  }));
+
+  // Registering a second session while the first stream attempt is still
+  // connecting must tear down the stale attempt and issue a new WatchSessions
+  // request watching both sessions.
+  ASSERT_NE(
+      service_->CreateSession("session-2", InitIngressSource::kUnspecified),
+      nullptr);
+
+  std::vector<network::TestURLLoaderFactory::PendingRequest>* pending_requests =
+      test_url_loader_factory_.pending_requests();
+  ASSERT_TRUE(WaitFor([&]() {
+    return pending_requests->size() == 2u &&
+           !pending_requests->front().client.is_connected();
+  }));
+
+  // Drop the cancelled first pending request so `FakeProtoStreamServer`
+  // accepts the replacement request.
+  pending_requests->erase(pending_requests->begin());
+
+  stream_server.WaitForConnection();
+  EXPECT_THAT(
+      stream_server.last_watch_request().sessions(),
+      testing::UnorderedElementsAre(
+          testing::Property(
+              &browser_actuator::WatchSessionsRequest::Session::session_id,
+              "session-1"),
+          testing::Property(
+              &browser_actuator::WatchSessionsRequest::Session::session_id,
+              "session-2")));
+}
+
+TEST_F(TransportServiceIntegrationTest,
+       NewSessionDuringReconnectBackoffReconnectsImmediately) {
+  FakeProtoStreamServer stream_server(&test_url_loader_factory_,
+                                      GURL(kTestWatchSessionsEndpoint));
+
+  ASSERT_NE(
+      service_->CreateSession("session-1", InitIngressSource::kUnspecified),
+      nullptr);
+  stream_server.WaitForConnection();
+  EXPECT_EQ(stream_server.connection_count(), 1);
+
+  // Abort the stream so `ProtoStreamClient` enters reconnect backoff
+  // (`IsConnected()` is false while the 3s reconnect timer is pending).
+  stream_server.AbortWithNetworkError(net::ERR_CONNECTION_RESET);
+  ASSERT_TRUE(WaitFor([&]() {
+    return channel_impl()->downstream_connection_state() ==
+           DownstreamConnectionState::kDisconnected;
+  }));
+
+  // Registering a new session must cancel the backoff timer and reconnect
+  // immediately without waiting for the 3s delay.
+  const base::TimeTicks reconnect_start = base::TimeTicks::Now();
+  ASSERT_NE(
+      service_->CreateSession("session-2", InitIngressSource::kUnspecified),
+      nullptr);
+  stream_server.WaitForConnection();
+  EXPECT_EQ(base::TimeTicks::Now(), reconnect_start);
+  EXPECT_EQ(stream_server.connection_count(), 2);
+  EXPECT_THAT(
+      stream_server.last_watch_request().sessions(),
+      testing::UnorderedElementsAre(
+          testing::Property(
+              &browser_actuator::WatchSessionsRequest::Session::session_id,
+              "session-1"),
+          testing::Property(
+              &browser_actuator::WatchSessionsRequest::Session::session_id,
+              "session-2")));
 }
 
 }  // namespace

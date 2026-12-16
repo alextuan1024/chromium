@@ -26,20 +26,29 @@ public class HostBrowserLauncher {
      */
     public static void launch(Activity activity, HostBrowserLauncherParams params) {
         launchBrowserInWebApkModeIfSupported(
-                activity, params, null, Intent.FLAG_ACTIVITY_NEW_TASK, /* expectResult= */ false);
+                activity,
+                params,
+                null,
+                Intent.FLAG_ACTIVITY_NEW_TASK,
+                /* expectResult= */ false,
+                /* activityOptions= */ null);
     }
 
     /**
      * Launches host browser in WebAPK mode if the WebAPK is bound to a host browser via its
      * AndroidManifest. Otherwise, launches a VIEW intent to the default browser, which will launch
      * in WebAPK mode if it supports WebAPKs.
+     *
+     * @param activityOptions Options from {@link android.app.ActivityOptions#toBundle()} used to
+     *     start the host browser activity, or null for the default options.
      */
     public static void launchBrowserInWebApkModeIfSupported(
             Activity activity,
             HostBrowserLauncherParams params,
             @Nullable Bundle extraExtras,
             int flags,
-            boolean expectResult) {
+            boolean expectResult,
+            @Nullable Bundle activityOptions) {
         ManageDataLauncherActivity.updateSiteSettingsShortcut(
                 activity.getApplicationContext(), params);
 
@@ -66,10 +75,15 @@ public class HostBrowserLauncher {
         intent.putExtra(WebApkConstants.EXTRA_URL, params.getStartUrl())
                 .putExtra(WebApkConstants.EXTRA_SOURCE, params.getSource())
                 .putExtra(WebApkConstants.EXTRA_WEBAPK_PACKAGE_NAME, activity.getPackageName())
-                .putExtra(
-                        WebApkConstants.EXTRA_WEBAPK_SELECTED_SHARE_TARGET_ACTIVITY_CLASS_NAME,
-                        params.getSelectedShareTargetActivityClassName())
                 .putExtra(WebApkConstants.EXTRA_FORCE_NAVIGATION, params.getForceNavigation());
+        if (params.getSelectedShareTargetActivityClassName() != null) {
+            intent.putExtra(
+                    WebApkConstants.EXTRA_WEBAPK_SELECTED_SHARE_TARGET_ACTIVITY_CLASS_NAME,
+                    params.getSelectedShareTargetActivityClassName());
+        } else {
+            intent.removeExtra(
+                    WebApkConstants.EXTRA_WEBAPK_SELECTED_SHARE_TARGET_ACTIVITY_CLASS_NAME);
+        }
 
         if (extraExtras != null) {
             intent.putExtras(extraExtras);
@@ -92,9 +106,9 @@ public class HostBrowserLauncher {
         try {
             if (expectResult) {
                 // requestCode is arbitrary.
-                activity.startActivityForResult(intent, 0);
+                activity.startActivityForResult(intent, 0, activityOptions);
             } else {
-                activity.startActivity(intent);
+                activity.startActivity(intent, activityOptions);
             }
         } catch (ActivityNotFoundException e) {
             Log.w(TAG, "Unable to launch browser in WebAPK mode.");

@@ -34,7 +34,6 @@ import org.chromium.chrome.R;
 import org.chromium.chrome.browser.app.download.home.DownloadPage;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.bookmarks.BookmarkManagerOpenerImpl;
-import org.chromium.chrome.browser.bookmarks.BookmarkModel;
 import org.chromium.chrome.browser.bookmarks.BookmarkOpenerImpl;
 import org.chromium.chrome.browser.bookmarks.BookmarkPage;
 import org.chromium.chrome.browser.bricks.BricksPage;
@@ -43,8 +42,10 @@ import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider
 import org.chromium.chrome.browser.device_lock.DeviceLockActivityLauncherImpl;
 import org.chromium.chrome.browser.download.DownloadController;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
+import org.chromium.chrome.browser.history.CriticalActionLinkoutLauncherImpl;
 import org.chromium.chrome.browser.history.HistoryManagerUtils;
 import org.chromium.chrome.browser.history.HistoryPage;
+import org.chromium.chrome.browser.history.HistoryUrlOpenerImpl;
 import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.magic_stack.ModuleRegistry;
 import org.chromium.chrome.browser.management.ManagementPage;
@@ -70,6 +71,7 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
+import org.chromium.chrome.browser.tabmodel.document.ChromeAsyncTabLauncher;
 import org.chromium.chrome.browser.tasks.HomeSurfaceTracker;
 import org.chromium.chrome.browser.toolbar.top.Toolbar;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeController;
@@ -329,6 +331,8 @@ public class NativePageFactory {
 
         protected NativePage buildBookmarksPage(Tab tab) {
             Profile profile = tab.getProfile();
+            // Eagerly resolve the original profile in case an OTR profile is destroyed before open.
+            Profile originalProfile = profile.getOriginalProfile();
             return new BookmarkPage(
                     mWindowAndroid,
                     mActivity,
@@ -342,7 +346,7 @@ public class NativePageFactory {
                             mTabModelSelector,
                             mEdgeToEdgeControllerSupplier),
                     new BookmarkOpenerImpl(
-                            () -> BookmarkModel.getForProfile(profile),
+                            () -> originalProfile,
                             mActivity,
                             mActivity.getComponentName(),
                             /* multiInstanceManager= */ null,
@@ -385,7 +389,13 @@ public class NativePageFactory {
                     mActivityResultTracker,
                     mCurrentTabSupplier,
                     url,
-                    mBackPressManager);
+                    mBackPressManager,
+                    new ChromeAsyncTabLauncher(/* incognito= */ false, mActivity),
+                    new ChromeAsyncTabLauncher(/* incognito= */ true, mActivity),
+                    new HistoryUrlOpenerImpl(mActivity, /* launchedForApp= */ false),
+                    CriticalActionLinkoutLauncherImpl::new,
+                    SigninAndHistorySyncActivityLauncherImpl.get(),
+                    DeviceLockActivityLauncherImpl.get());
         }
 
         protected NativePage buildRecentTabsPage(Tab tab, String url) {

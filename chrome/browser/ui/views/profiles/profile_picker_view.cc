@@ -16,6 +16,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/not_fatal_until.h"
 #include "base/notreached.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
@@ -27,14 +28,10 @@
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
-#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_window.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/signin_promo.h"
-#include "chrome/browser/signin/signin_util.h"
-#include "chrome/browser/themes/theme_service.h"
-#include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/accelerator_table.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/color/chrome_color_id.h"
@@ -62,7 +59,9 @@
 #include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/startup_metric_utils/browser/startup_metric_utils.h"
+#include "components/web_modal/modal_dialog_host.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
+#include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/navigation_controller.h"
@@ -75,6 +74,9 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/view.h"
@@ -157,6 +159,23 @@ void ClearLockedProfilesFirstBrowserKeepAlive() {
   }
 }
 
+void DetachModalDialogDelegateIfHostedBy(content::WebContents* web_contents,
+                                         const ProfilePickerView* host) {
+  if (!web_contents) {
+    return;
+  }
+  auto* manager =
+      web_modal::WebContentsModalDialogManager::FromWebContents(web_contents);
+  if (!manager || !manager->delegate()) {
+    return;
+  }
+  if (manager->delegate() == host ||
+      manager->delegate()->GetWebContentsModalDialogHost(web_contents) ==
+          host) {
+    manager->SetDelegate(nullptr);
+  }
+}
+
 }  // namespace
 
 // static
@@ -177,56 +196,6 @@ void ProfilePicker::Show(Params&& params) {
     g_profile_picker_view = new ProfilePickerView(std::move(params));
   }
   g_profile_picker_view->Display();
-}
-
-// static
-void ProfilePicker::SwitchToSignIn(
-    ProfilePicker::ProfileInfo profile_info,
-    base::OnceCallback<void(bool)> switch_finished_callback) {
-  if (g_profile_picker_view) {
-    g_profile_picker_view->SwitchToSignIn(
-        std::move(profile_info),
-        StepSwitchFinishedCallback(std::move(switch_finished_callback)));
-  }
-}
-
-// static
-void ProfilePicker::SwitchToReauth(
-    Profile* profile,
-    base::OnceCallback<void(bool)> switch_finished_callback,
-    base::OnceCallback<void(const ForceSigninUIError&)> on_error_callback) {
-  if (g_profile_picker_view) {
-    g_profile_picker_view->SwitchToReauth(
-        profile,
-        StepSwitchFinishedCallback(std::move(switch_finished_callback)),
-        std::move(on_error_callback));
-  }
-}
-
-// static
-void ProfilePicker::SwitchToSignedOutPostIdentityFlow(
-    std::optional<SkColor> profile_color) {
-  if (g_profile_picker_view) {
-    g_profile_picker_view->SwitchToSignedOutPostIdentityFlow(profile_color);
-  }
-}
-
-// static
-void ProfilePicker::PickProfile(
-    const base::FilePath& profile_path,
-    ProfilePickingArgs args,
-    base::OnceCallback<void(bool)> pick_profile_complete_callback) {
-  if (g_profile_picker_view) {
-    g_profile_picker_view->flow_controller_->PickProfile(
-        profile_path, args, std::move(pick_profile_complete_callback));
-  }
-}
-
-// static
-void ProfilePicker::CancelSignInFlow() {
-  if (g_profile_picker_view) {
-    g_profile_picker_view->flow_controller_.get()->CancelSigninFlow();
-  }
 }
 
 // static
@@ -437,49 +406,16 @@ content::WebContentsDelegate* ProfilePickerView::GetWebContentsDelegate() {
 web_modal::WebContentsModalDialogHost*
 ProfilePickerView::GetWebContentsModalDialogHost(
     content::WebContents* web_contents) {
-  return this;
+  return GetWebContentsModalDialogHost();
 }
 
 web_modal::WebContentsModalDialogHost*
 ProfilePickerView::GetWebContentsModalDialogHost() {
-  return this;
+  return GetHostView() ? this : nullptr;
 }
 
 void ProfilePickerView::Reset(StepSwitchFinishedCallback callback) {
   flow_controller_->Reset(std::move(callback));
-}
-
-void ProfilePickerView::SwitchToSignedOutPostIdentityFlow(
-    std::optional<SkColor> profile_color) {
-  ProfileManager::CreateMultiProfileAsync(
-      g_browser_process->profile_manager()
-          ->GetProfileAttributesStorage()
-          .ChooseNameForNewProfile(),
-      profiles::GetPlaceholderAvatarIndex(), /*is_hidden=*/true,
-      base::BindOnce(&ProfilePickerView::OnLocalProfileInitialized,
-                     weak_ptr_factory_.GetWeakPtr(), profile_color));
-}
-
-void ProfilePickerView::OnLocalProfileInitialized(
-    std::optional<SkColor> profile_color,
-    Profile* profile) {
-  if (!profile) {
-    NOTREACHED() << "Local fail in creating new profile";
-  }
-  CHECK(!signin_util::IsForceSigninEnabled());
-
-  // Apply a new color to the profile or use the default theme.
-  // TODO(b/328587059): Share the theme color logic with the same code in
-  // `profile_picker_flow_controller.cc`.
-  auto* theme_service = ThemeServiceFactory::GetForProfile(profile);
-  if (profile_color.has_value()) {
-    theme_service->SetUserColorAndBrowserColorVariant(
-        *profile_color, ui::mojom::BrowserColorVariant::kTonalSpot);
-  } else {
-    theme_service->UseDefaultTheme();
-  }
-
-  GetProfilePickerFlowController()->SwitchToSignedOutPostIdentityFlow(profile);
 }
 
 void ProfilePickerView::SetNativeToolbarSigninButtonsVisible(bool visible) {
@@ -535,24 +471,35 @@ content::WebContents* ProfilePickerView::AddNewContents(
 }
 
 gfx::NativeView ProfilePickerView::GetHostView() const {
-  return GetWidget()->GetNativeView();
+  return GetWidget() ? GetWidget()->GetNativeView() : gfx::NativeView();
 }
 
 gfx::Point ProfilePickerView::GetDialogPosition(const gfx::Size& size) {
   gfx::Point position(std::max(0, (width() - size.width()) / 2), 0);
-  views::View::ConvertPointToWidget(this, &position);
+  if (GetWidget()) {
+    views::View::ConvertPointToWidget(this, &position);
+  }
   return position;
 }
 
 gfx::Size ProfilePickerView::GetMaximumDialogSize() {
-  return size();
+  return GetWidget() ? size() : gfx::Size();
 }
 
 void ProfilePickerView::AddObserver(
-    web_modal::ModalDialogHostObserver* observer) {}
+    web_modal::ModalDialogHostObserver* observer) {
+  modal_dialog_host_observers_.AddObserver(observer);
+}
 
 void ProfilePickerView::RemoveObserver(
-    web_modal::ModalDialogHostObserver* observer) {}
+    web_modal::ModalDialogHostObserver* observer) {
+  modal_dialog_host_observers_.RemoveObserver(observer);
+}
+
+void ProfilePickerView::NotifyPositionRequiresUpdate() {
+  modal_dialog_host_observers_.Notify(
+      &web_modal::ModalDialogHostObserver::OnPositionRequiresUpdate);
+}
 
 ProfilePickerView::ProfilePickerView(ProfilePicker::Params&& params)
     : keep_alive_(KeepAliveOrigin::USER_MANAGER_VIEW,
@@ -576,6 +523,7 @@ ProfilePickerView::ProfilePickerView(ProfilePicker::Params&& params)
 }
 
 ProfilePickerView::~ProfilePickerView() {
+  ResetModalDialogHost();
   if (contents_) {
     contents_->SetDelegate(nullptr);
   }
@@ -743,23 +691,14 @@ ProfilePickerView::CreateFlowController(Profile* picker_profile,
       params_.on_select_profile_target_url(), params_.initial_email());
 }
 
-void ProfilePickerView::SwitchToSignIn(
-    ProfilePicker::ProfileInfo profile_info,
-    StepSwitchFinishedCallback switch_finished_callback) {
-  GetProfilePickerFlowController()->SwitchToSignIn(
-      std::move(profile_info), std::move(switch_finished_callback));
-}
-
-void ProfilePickerView::SwitchToReauth(
-    Profile* profile,
-    StepSwitchFinishedCallback switch_finished_callback,
-    base::OnceCallback<void(const ForceSigninUIError&)> on_error_callback) {
-  GetProfilePickerFlowController()->SwitchToReauth(
-      profile, std::move(switch_finished_callback),
-      std::move(on_error_callback));
+void ProfilePickerView::OnWidgetMove() {
+  views::WidgetDelegateView::OnWidgetMove();
+  NotifyPositionRequiresUpdate();
 }
 
 void ProfilePickerView::WindowClosing() {
+  ResetModalDialogHost();
+
   // If a profile is locked, it might have been loaded and it's first browser
   // will never be created, we need to remove it's equivalent
   // `ProfileKeepAliveOrigin::kWaitingForFirstBrowserWindow` to be able to
@@ -893,6 +832,11 @@ void ProfilePickerView::Layout(PassKey) {
   toolbar_->SetBounds(0, 0, width(), toolbar_->GetPreferredSize().height());
 }
 
+void ProfilePickerView::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+  views::WidgetDelegateView::OnBoundsChanged(previous_bounds);
+  NotifyPositionRequiresUpdate();
+}
+
 void ProfilePickerView::BuildLayout() {
   SetLayoutManager(std::make_unique<views::FillLayout>());
 
@@ -960,12 +904,16 @@ void ProfilePickerView::InitializeFeaturePromo(Profile* system_profile) {
   feature_promo_->Init();
 }
 
-ProfilePickerFlowController* ProfilePickerView::GetProfilePickerFlowController()
-    const {
-  // TODO(crbug.com/582877335): CHECK-exclusion: Convert to a CHECK once we are
-  // confident it won't be triggered.
-  DCHECK(IsClassicProfilePickerFlow(params_));
-  return static_cast<ProfilePickerFlowController*>(flow_controller_.get());
+void ProfilePickerView::ResetModalDialogHost() {
+  // Detach active modal dialog delegates before notifying `OnHostDestroying()`
+  // so closing the topmost dialog does not trigger `ShowNextDialog()` on any
+  // queued dialog while `ProfilePickerWidget` is tearing down.
+  DetachModalDialogDelegateIfHostedBy(contents_.get(), this);
+  if (web_view_) {
+    DetachModalDialogDelegateIfHostedBy(web_view_->GetWebContents(), this);
+  }
+  modal_dialog_host_observers_.Notify(
+      &web_modal::ModalDialogHostObserver::OnHostDestroying);
 }
 
 ClearHostClosure ProfilePickerView::GetClearClosure() {

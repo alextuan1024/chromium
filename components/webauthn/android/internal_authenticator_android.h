@@ -75,13 +75,13 @@ class InternalAuthenticatorAndroid : public webauthn::InternalAuthenticator {
       bool is_uvpaa);
   void InvokeGetMatchingCredentialIdsResponse(
       JNIEnv* env,
-      const base::android::JavaRef<jobjectArray>& credential_ids_array);
+      std::vector<std::vector<uint8_t>>&& credential_ids);
 
  private:
   // Returns the associated AuthenticatorImpl Java object. Initializes new
   // instance if not done so already in order to avoid possibility of any null
   // pointer issues.
-  base::android::JavaRef<jobject>& GetJavaObject();
+  const base::android::JavaRef<jobject>& GetJavaObject();
 
   const content::GlobalRenderFrameHostId render_frame_host_id_;
   base::android::ScopedJavaGlobalRef<jobject> java_internal_authenticator_ref_;

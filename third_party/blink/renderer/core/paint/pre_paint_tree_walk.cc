@@ -41,6 +41,7 @@
 #include "third_party/blink/renderer/core/paint/pre_paint_disable_side_effects_scope.h"
 #include "third_party/blink/renderer/core/paint/timing/container_timing.h"
 #include "third_party/blink/renderer/core/paint/timing/container_timing_paint_attribution_tracker.h"
+#include "third_party/blink/renderer/core/paint/timing/paint_timing.h"
 #include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
 #include "third_party/blink/renderer/core/timing/soft_navigation_paint_attribution_tracker.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
@@ -75,7 +76,11 @@ GetContainerTimingPaintAttributionTrackerIfEnabled(LocalFrameView& frame_view) {
   if (!window || !RuntimeEnabledFeatures::ContainerTimingEnabled(window)) {
     return nullptr;
   }
-  return ContainerTiming::From(*window).PaintAttributionTracker();
+  // Created by the first connected container root; until then nothing to track.
+  auto* container_timing =
+      PaintTiming::From(*window->document()).GetContainerTiming();
+  return container_timing ? container_timing->PaintAttributionTracker()
+                          : nullptr;
 }
 
 }  // anonymous namespace
@@ -434,7 +439,8 @@ bool PrePaintTreeWalk::ObjectRequiresTreeBuilderContext(
          object.ShouldCheckLayoutForPaintInvalidation() ||
          (!object.ChildPrePaintBlockedByDisplayLock() &&
           (object.DescendantNeedsPaintPropertyUpdate() ||
-           object.DescendantShouldCheckLayoutForPaintInvalidation()));
+           object.DescendantShouldCheckLayoutForPaintInvalidation() ||
+           object.SubtreePaintPropertyUpdateReasons()));
 }
 
 bool PrePaintTreeWalk::ContextRequiresChildTreeBuilderContext(
@@ -464,6 +470,7 @@ void PrePaintTreeWalk::CheckTreeBuilderContextState(
   DCHECK(!object.DescendantNeedsPaintPropertyUpdate());
   DCHECK(!object.DescendantShouldCheckLayoutForPaintInvalidation());
   DCHECK(!object.ShouldCheckLayoutForPaintInvalidation());
+  DCHECK(!object.SubtreePaintPropertyUpdateReasons());
   NOTREACHED() << "Unknown reason.";
 }
 #endif
@@ -1283,6 +1290,10 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
         // We end up here for collapsed text nodes, and also SVG subtrees that
         // have forcefully been fragment-traversed due to repeated content. Just
         // clear the paint flags.
+        //
+        // TODO(crbug.com/584008898): SVG subtrees only end up here if the
+        // `PrePaintRepeatedSvgRootChildren` flag is disabled. Update this
+        // comment when removing the flag.
         for (const LayoutObject* fragmentless = child; fragmentless;
              fragmentless = fragmentless->NextInPreOrder(child)) {
           DCHECK(!fragmentless->HasInlineFragments());
@@ -1375,17 +1386,37 @@ void PrePaintTreeWalk::WalkChildren(
       // custom stuff on the LayoutObject side of things, there may be
       // correctness issues, such as e.g. event handling in repeated text input
       // fields (but how's that supposed to work anyway...).
-      if (!box->CanTraversePhysicalFragments() &&
-          box->PhysicalFragmentCount() <= 1) {
-        // Leave PhysicalBoxFragment-accompanied child LayoutObject traversal,
-        // since this object doesn't support that. We need to switch back to
-        // plain LayoutObject traversal for its children. We're then also
-        // assuming that we're either not block-fragmenting, or that this is
-        // monolithic content. We may re-enter PhysicalBoxFragment-accompanied
-        // traversal if we get to a descendant that supports that.
-        DCHECK(!box->ContainingFragmentationContextRoot() ||
-               box->IsMonolithic());
-        traversable_fragment = nullptr;
+      if (!box->CanTraversePhysicalFragments()) {
+        if (box->PhysicalFragmentCount() <= 1) {
+          // Leave PhysicalBoxFragment-accompanied child LayoutObject traversal,
+          // since this object doesn't support that. We need to switch back to
+          // plain LayoutObject traversal for its children. We're then also
+          // assuming that we're either not block-fragmenting, or that this is
+          // monolithic content. We may re-enter
+          // PhysicalBoxFragment-accompanied traversal if we get to a descendant
+          // that supports that.
+          DCHECK(!box->ContainingFragmentationContextRoot() ||
+                 box->IsMonolithic());
+          traversable_fragment = nullptr;
+        } else if (box->IsSVGRoot() &&
+                   RuntimeEnabledFeatures::
+                       PrePaintRepeatedSvgRootChildrenEnabled()) {
+          // The fragments of an SVG root don't link to the fragments of its
+          // descendants, so its children cannot be found by fragment
+          // traversal. Some SVG descendants (`<foreignObject>` and `<text>`)
+          // have physical fragments of their own, but those aren't repeated
+          // along with the SVG root, and every SVG descendant only has one
+          // `FragmentData`, no matter how many fragments the root has. Walk
+          // the children in plain LayoutObject tree order, once, along with
+          // the first fragment of the root, so that their paint properties and
+          // paint invalidation get updated. `<foreignObject>` layers are only
+          // painted for the first fragment of the root, to match (see
+          // `SVGModelObjectPainter::IsPaintingNonFirstFragmentOfSVGRoot()`).
+          if (!traversable_fragment->IsFirstForNode()) {
+            return;
+          }
+          traversable_fragment = nullptr;
+        }
       }
     } else if (box->PhysicalFragmentCount()) {
       // Enter LayoutNGBoxFragment-accompanied child LayoutObject traversal if

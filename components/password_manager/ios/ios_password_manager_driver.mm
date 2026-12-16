@@ -94,7 +94,7 @@ void IOSPasswordManagerDriver::FormEligibleForGenerationFound(
   if (GetPasswordGenerationHelper() &&
       GetPasswordGenerationHelper()->IsGenerationEnabled(
           /*log_debug_data*/ true)) {
-    [bridge_ formEligibleForGenerationFound:form];
+    [bridge_ formEligibleForGenerationFound:form forFrameId:frame_id_];
     if (can_use_proactive_generation_) {
       [bridge_ attachListenersForPasswordGenerationFields:form
                                                forFrameId:frame_id_];
@@ -127,7 +127,7 @@ void IOSPasswordManagerDriver::FillField(
 
 void IOSPasswordManagerDriver::FillSuggestion(
     const std::u16string& username,
-    const std::u16string& password,
+    const password_manager::PasswordString& password,
     base::OnceCallback<void(bool)> success_callback) {
   NOTIMPLEMENTED();
 }
@@ -136,7 +136,7 @@ void IOSPasswordManagerDriver::FillSuggestionById(
     autofill::FieldRendererId username_element_id,
     autofill::FieldRendererId password_element_id,
     const std::u16string& username,
-    const std::u16string& password,
+    const password_manager::PasswordString& password,
     autofill::AutofillSuggestionTriggerSource suggestion_source) {
   NOTIMPLEMENTED() << "This function is used for non-iOS manual fallback";
 }

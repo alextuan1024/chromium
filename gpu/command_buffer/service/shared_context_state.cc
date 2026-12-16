@@ -4,9 +4,13 @@
 
 #include "gpu/command_buffer/service/shared_context_state.h"
 
+#include <string_view>
+
 #include "base/atomic_sequence_num.h"
 #include "base/compiler_specific.h"
 #include "base/debug/dump_without_crashing.h"
+#include "base/feature.h"
+#include "base/feature_list.h"
 #include "base/immediate_crash.h"
 #include "base/memory_coordinator/memory_coordinator_features.h"
 #include "base/memory_coordinator/utils.h"
@@ -24,6 +28,7 @@
 #include "build/build_config.h"
 #include "components/crash/core/common/crash_key.h"
 #include "gpu/command_buffer/common/shm_count.h"
+#include "gpu/command_buffer/service/context_lost_exit_handler.h"
 #include "gpu/command_buffer/service/context_state.h"
 #include "gpu/command_buffer/service/dawn_context_provider.h"
 #include "gpu/command_buffer/service/gl_context_virtual.h"
@@ -93,6 +98,9 @@ constinit thread_local SharedContextState* g_current_shared_context_state =
     nullptr;
 
 static constexpr size_t kInitialScratchDeserializationBufferSize = 1024;
+
+BASE_FEATURE(kSharedContextStateTerminateImmediately,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 size_t MaxNumSkSurface() {
   static constexpr size_t kNormalMaxNumSkSurface = 16;
@@ -226,6 +234,31 @@ void UnbindGLContextFromShaderCache(
   glBlobCacheCallbacksANGLE(nullptr, nullptr, nullptr);
 }
 
+void OnGrContextWillAbandon(GrDirectContextWillAbandonContext context,
+                            GrContextAbandonReason reason) {
+  if (!base::FeatureList::IsEnabled(kSharedContextStateTerminateImmediately)) {
+    return;
+  }
+
+  std::string_view reason_str;
+  switch (reason) {
+    case GrContextAbandonReason::kClientRequested:
+      // If abandon is client requested then Chrome already knows about the
+      // problem and could have terminated earlier.
+      return;
+    case GrContextAbandonReason::kFlushFailure:
+      reason_str = "GrDirectContext abandoned due to flush failure.";
+      break;
+    case GrContextAbandonReason::kDeviceLost:
+      reason_str = "GrDirectContext abandoned due to device lost.";
+      break;
+    case GrContextAbandonReason::kOutOfMemory:
+      reason_str = "GrDirectContext abandoned due to out of memory.";
+      break;
+  }
+  ContextLostExitHandler::GetInstance().MaybeExit(reason_str);
+}
+
 base::AtomicSequenceNumber g_next_command_buffer_id;
 
 }  // anonymous namespace
@@ -262,8 +295,6 @@ void SharedContextState::compileError(const char* shader,
 }
 
 SharedContextState::SharedContextState(
-    scoped_refptr<gl::GLShareGroup> share_group,
-    scoped_refptr<gl::GLSurface> surface,
     scoped_refptr<gl::GLContext> context,
     bool use_virtualized_gl_contexts,
     ContextLostCallback context_lost_callback,
@@ -297,7 +328,6 @@ SharedContextState::SharedContextState(
       gr_context_options_provider_(gr_context_options_provider),
       created_on_compositor_gpu_thread_(created_on_compositor_gpu_thread),
       is_drdc_enabled_(direct_rendering_display_compositor_enabled),
-      share_group_(std::move(share_group)),
       context_(context),
       real_context_(std::move(context)),
       sk_surface_cache_(MaxNumSkSurface()) {
@@ -318,10 +348,7 @@ SharedContextState::SharedContextState(
   }
 
   if (context_) {
-    DCHECK(surface && context_->default_surface());
-    // |this| no longer stores the |surface| as that one must be stored by the
-    // context. Do a sanity check that it is true.
-    DCHECK(context_->default_surface() == surface);
+    DCHECK(context_->default_surface());
   }
 
   if (base::SingleThreadTaskRunner::HasCurrentDefault()) {
@@ -481,6 +508,7 @@ bool SharedContextState::InitializeSkia(
     scoped_refptr<GpuPersistentCache> persistent_cache,
     GpuProcessShmCount* use_shader_cache_shm_count,
     gl::ProgressReporter* progress_reporter) {
+  workarounds_ = workarounds;
   if (gr_context_type_ == GrContextType::kNone) {
     // SharedContextState only exists to hold a GL context for WebGL fallback
     // if context type is set to none. We don't need to initialization Skia
@@ -529,12 +557,15 @@ bool SharedContextState::InitializeGanesh(
   options.fReduceOpsTaskSplitting = GrContextOptions::Enable::kNo;
   options.fAllowMSAAOnImagination =
       base::FeatureList::IsEnabled(features::kVulkanImaginationMSAA);
+  options.fAllowDiscardableMSAAOnImagination =
+      base::FeatureList::IsEnabled(features::kVulkanImaginationDiscardableMSAA);
   if (persistent_cache_) {
     options.fPersistentCache = persistent_cache_.get();
   } else {
     options.fPersistentCache = gr_cache;
   }
   options.fShaderErrorHandler = this;
+  options.fContextWillAbandonProc = &OnGrContextWillAbandon;
   if (gpu_preferences.force_max_texture_size)
     options.fMaxTextureSizeOverride = gpu_preferences.force_max_texture_size;
 
@@ -721,6 +752,7 @@ bool SharedContextState::InitializeGL(
     const GpuPreferences& gpu_preferences,
     const GpuDriverBugWorkarounds& gpu_driver_bug_workarounds,
     const GpuFeatureInfo& gpu_feature_info) {
+  workarounds_ = gpu_driver_bug_workarounds;
   auto feature_info = base::MakeRefCounted<gpu::gles2::FeatureInfo>(
       gpu_driver_bug_workarounds, gpu_feature_info);
 
@@ -799,7 +831,7 @@ bool SharedContextState::InitializeGLWithFeatureInfo(
 
   if (use_virtualized_gl_contexts_) {
     auto virtual_context = base::MakeRefCounted<GLContextVirtual>(
-        share_group_.get(), real_context_.get(),
+        real_context_->share_group(), real_context_.get(),
         weak_ptr_factory_.GetWeakPtr());
     if (!virtual_context->Initialize(surface(), gl::GLContextAttribs())) {
       LOG(ERROR) << "SharedContextState::InitializeGL failure Initialize "
@@ -1293,6 +1325,10 @@ void SharedContextState::UseShaderCache(
   if (gr_shader_cache_) {
     cache_use.emplace(gr_shader_cache_, client_id);
   }
+}
+
+gl::GLShareGroup* SharedContextState::share_group() const {
+  return context_ ? context_->share_group() : nullptr;
 }
 
 gl::GLSurface* SharedContextState::surface() const {

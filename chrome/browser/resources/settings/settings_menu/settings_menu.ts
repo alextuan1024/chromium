@@ -63,29 +63,22 @@ export class SettingsMenuElement extends SettingsMenuElementBase {
 
       settingsRefresh2026Enabled_: {type: Boolean},
 
-      isManaged_: {type: Boolean},
       managedByIcon_: {type: String},
       managementPageUrl_: {type: String},
-
-      /**
-       * Dictionary defining page visibility.
-       */
-      pageVisibility_: {type: Object},
-
-      showAiPage_: {type: Boolean},
     };
   }
 
   accessor collapsed: boolean = false;
   protected accessor settingsRefresh2026Enabled_: boolean =
       loadTimeData.getString('settingsRefresh2026') !== '';
-  protected accessor isManaged_: boolean = loadTimeData.getBoolean('isManaged');
+  protected readonly isManaged_: boolean = loadTimeData.getBoolean('isManaged');
   protected accessor managedByIcon_: string =
       loadTimeData.getString('managedByIcon');
   protected accessor managementPageUrl_: string =
       loadTimeData.getString('managementPageUrl');
-  protected accessor pageVisibility_: PageVisibility|undefined = pageVisibility;
-  private accessor showAiPage_: boolean = loadTimeData.getBoolean('showAiPage');
+  protected readonly pageVisibility_: PageVisibility = pageVisibility;
+  protected readonly showAiPageMenuItem_: boolean =
+      loadTimeData.getBoolean('showAiPage') && pageVisibility.ai;
   private pathToActionMap_: Map<string, string>;
 
   private metricsBrowserProxy_: MetricsBrowserProxy =
@@ -117,27 +110,18 @@ export class SettingsMenuElement extends SettingsMenuElementBase {
     }
   }
 
-  protected shouldHideMenuItem_(visibility: boolean|object|undefined): boolean {
-    return visibility === false;
-  }
-
   // `route` is undefined when its page is hidden, in which case so is its
   // menu item.
   protected getRouteIcon_(route: Route|undefined): string {
     return route?.getIcon() ?? '';
   }
 
-  protected showAiPageMenuItem_(): boolean {
-    return this.showAiPage_ &&
-        (!this.pageVisibility_ || this.pageVisibility_.ai !== false);
-  }
-
   override currentRouteChanged(newRoute: Route) {
     // Focus the initially selected path.
     const anchors = this.shadowRoot.querySelectorAll('a');
-    for (let i = 0; i < anchors.length; ++i) {
+    for (const anchor of anchors) {
       // Purposefully grabbing the 'href' attribute and not the property.
-      const pathname = anchors[i].getAttribute('href')!;
+      const pathname = anchor.getAttribute('href')!;
       const anchorRoute = Router.getInstance().getRouteForPath(pathname);
       if (anchorRoute && anchorRoute.contains(newRoute)) {
         this.setSelectedPath_(pathname);
@@ -204,10 +188,6 @@ export class SettingsMenuElement extends SettingsMenuElementBase {
   }
 
   protected hideBottomMenuSeparator_(): boolean {
-    if (!this.pageVisibility_) {
-      return false;
-    }
-
     const visibilities = [
       this.pageVisibility_.languages,
       this.pageVisibility_.downloads,
@@ -217,7 +197,7 @@ export class SettingsMenuElement extends SettingsMenuElementBase {
       // </if>
       this.pageVisibility_.reset,
     ];
-    return visibilities.every(visibility => visibility === false);
+    return visibilities.every(visibility => !visibility);
   }
 
   protected getManagementString_(): TrustedHTML {

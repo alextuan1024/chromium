@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "media/base/cross_origin_data_source.h"
 #include "media/filters/hls_data_source_provider.h"
 #include "media/filters/hls_data_source_provider_impl.h"
@@ -25,6 +26,7 @@ class MockDataSource : public CrossOriginDataSource {
   MockDataSource();
   // Mocked methods from CrossOriginDataSource
   MOCK_METHOD(const std::string&, GetMimeType, (), (const, override));
+  MOCK_METHOD(bool, HasNoSniff, (), (const, override));
   MOCK_METHOD(void,
               Initialize,
               (base::OnceCallback<void(bool)> init_cb),
@@ -50,6 +52,7 @@ class MockDataSource : public CrossOriginDataSource {
   MOCK_METHOD(bool, DidRedirect, (), (const, override));
   MOCK_METHOD(GURL, GetUrlAfterRedirects, (), (const, override));
   MOCK_METHOD(GURL, GetUrlDataOrigin, (), (const, override));
+  MOCK_METHOD(bool, HasOpaqueServiceWorkerSubstitution, (), (const, override));
   MOCK_METHOD(void, StopPreloading, (), (override));
   MOCK_METHOD(void,
               OnMediaPlaybackRateChanged,
@@ -121,6 +124,7 @@ class MockManifestDemuxerEngineHost : public ManifestDemuxerEngineHost {
               ResetParserState,
               (std::string_view, base::TimeDelta, base::TimeDelta*),
               (override));
+  MOCK_METHOD(void, ForceConfigChange, (std::string_view), (override));
   MOCK_METHOD(void, OnError, (PipelineStatus), (override));
   MOCK_METHOD(void, RequestSeek, (base::TimeDelta), (override));
   MOCK_METHOD(void,
@@ -234,8 +238,12 @@ class MockDataSourceFactory : public CrossOriginDataSource::Factory {
   void Create(const GURL& uri,
               DataSource::CacheMode cache_mode,
               DataSource::EncodingMode encoding_mode,
+              DataSource::CorsMode cors_mode,
               base::OnceCallback<void(std::unique_ptr<CrossOriginDataSource>)>
                   cb) override;
+
+  std::optional<DataSource::CorsMode> GetRequestedCorsMode(
+      const GURL& uri) const;
 
   // The Setup mock method allows tests to intercept data source creation and
   // configure the mock reactively.
@@ -303,6 +311,7 @@ class MockDataSourceFactory : public CrossOriginDataSource::Factory {
   std::vector<std::tuple<size_t, size_t, int>> global_read_expectations_;
   std::vector<std::pair<GURL, std::tuple<size_t, size_t, int>>>
       url_read_expectations_;
+  base::flat_map<GURL, DataSource::CorsMode> requested_cors_modes_;
 };
 
 class MockHlsNetworkAccess : public HlsNetworkAccess {

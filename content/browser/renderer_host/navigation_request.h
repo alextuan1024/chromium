@@ -72,6 +72,7 @@
 #include "mojo/public/cpp/system/data_pipe.h"
 #include "mojo/public/cpp/system/simple_watcher.h"
 #include "net/base/isolation_info.h"
+#include "net/cookies/cookie_util.h"
 #include "net/dns/public/resolve_error_info.h"
 #include "net/http/http_connection_info.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
@@ -89,6 +90,7 @@
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/confidence_level.mojom.h"
 #include "third_party/blink/public/mojom/frame/frame.mojom-forward.h"
+#include "third_party/blink/public/mojom/frame/frame_replication_state.mojom-forward.h"
 #include "third_party/blink/public/mojom/lcp_critical_path_predictor/lcp_critical_path_predictor.mojom.h"
 #include "third_party/blink/public/mojom/loader/mixed_content.mojom-forward.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom-forward.h"
@@ -112,6 +114,7 @@ struct NavigationDownloadPolicy;
 
 namespace network {
 struct IntegrityPolicy;
+class PermissionsPolicy;
 class ResourceRequestBody;
 struct URLLoaderCompletionStatus;
 }  // namespace network
@@ -135,6 +138,7 @@ class PrerenderHostRegistry;
 class RenderFrameHostCSPContext;
 class ServiceWorkerClient;
 class ServiceWorkerMainResourceHandle;
+class StoragePartitionImpl;
 class SubframeHistoryNavigationThrottle;
 
 enum class ErrorPageProcess;
@@ -686,6 +690,10 @@ class CONTENT_EXPORT NavigationRequest
     return response_head_.get();
   }
 
+  const net::cookie_util::ParsedRequestCookies& request_cookies() const {
+    return request_cookies_;
+  }
+
   const mojo::DataPipeConsumerHandle& response_body() {
     CHECK_EQ(state_, WILL_PROCESS_RESPONSE);
     return response_body_.get();
@@ -1034,8 +1042,11 @@ class CONTENT_EXPORT NavigationRequest
 
   // The DocumentToken that should be used for the document created as a result
   // of committing this navigation.
-  // - must only be called for cross-document navigations
-  // - must not be called before the navigation is ready to commit
+  // - must only be called for cross-document navigations.
+  // - must not be called for page activations.
+  // - must not be called for synchronous renderer commits.
+  // - must not be called before the navigation is ready to commit, but may be
+  //   called from WebContentsObserver::ReadyToCommitNavigation.
   const blink::DocumentToken& GetDocumentToken() const;
 
   const std::optional<blink::DocumentToken>& GetInitiatorDocumentToken() const;
@@ -1121,7 +1132,16 @@ class CONTENT_EXPORT NavigationRequest
   TakeDeviceBoundSessionAccessObservers();
 
   // Returns the coop status information relevant to the current navigation.
-  CrossOriginOpenerPolicyStatus& coop_status() { return coop_status_; }
+  CrossOriginOpenerPolicyStatus& coop_status() { return *coop_status_; }
+
+  // Returns whether this is a new renderer-initiated navigation whose initial
+  // URL was supplied by a live document same-origin with `origin` (excluding
+  // history, restore, reload, and browser-initiated navigations, which obtain
+  // their URL from session history or the browser). Best-effort: may return
+  // false for some same-origin navigations (e.g. if the initiator document is
+  // gone), which is safe for reporting. Used by COEP and COOP reporting to
+  // avoid disclosing cross-origin URLs a document did not supply.
+  bool IsNewRendererInitiatedNavigationFromOrigin(const url::Origin& origin);
 
   // Returns true if this is a NavigationRequest represents a WebView
   // loadDataWithBaseUrl navigation.
@@ -1202,10 +1222,11 @@ class CONTENT_EXPORT NavigationRequest
 
   std::unique_ptr<NavigationEntryImpl> TakePrerenderNavigationEntry();
 
-  // Returns value that is only valid for prerender activation navigations.
+  // Returns the snapshot used to synthesize page activation commit parameters.
   const blink::mojom::FrameReplicationState&
-  prerender_main_frame_replication_state() {
-    return prerender_navigation_state_->prerender_main_frame_replication_state;
+  activation_main_frame_replication_state() const {
+    CHECK(activation_main_frame_replication_state_);
+    return *activation_main_frame_replication_state_;
   }
 
   // Origin-keyed Agent Cluster (OAC) state needs to be tracked for origins that
@@ -1658,6 +1679,9 @@ class CONTENT_EXPORT NavigationRequest
   void set_beforeunload_phase2_dialog_closed_time(
       const base::TimeTicks& dialog_closed_time);
 
+  std::unique_ptr<network::PermissionsPolicy> ComputePermissionsPolicyForCommit(
+      const url::Origin& origin_to_commit);
+
   // This struct holds timestamps of various stages of one navigation. This is
   // useful for recording a trace of a navigation, as well as metrics for
   // durations of all intervals within a navigation once a navigation finishes
@@ -1891,6 +1915,12 @@ class CONTENT_EXPORT NavigationRequest
     network_restrictions_id_ = network_restrictions_id;
   }
 
+  // Registers `allowlists` for `network_restrictions_id_` in the target
+  // RenderFrameHost's StoragePartitionImpl and records the partition so the
+  // restrictions are cleared if this navigation fails or never commits.
+  void RegisterNetworkRestrictions(network::ConnectionAllowlists allowlists,
+                                   base::OnceClosure on_complete);
+
   bool HasResumeAfterDeferredCommitListener() const {
     return resume_after_deferred_commit_listener_.is_valid();
   }
@@ -1987,10 +2017,11 @@ class CONTENT_EXPORT NavigationRequest
     return initiator_state_token_to_commit_;
   }
 
-  // Returns true if this navigation is for a subframe inside an ancestor ad
-  // frame tree that has site-keyed OAC status by default, and this navigation's
-  // origin is same-site to that ancestor ad frame.
-  bool HasSameSiteAdAncestor();
+  // Returns the frozen decision from FreezeExcludeAdFromOriginKeyedProcess().
+  // True when the navigation decided to bypass origin-keyed process isolation
+  // while SiteIsolationPolicy::AreAdsExcludedFromOriginKeyedProcesses() was
+  // true. Returns false before the browser receives the final response.
+  bool ShouldExcludeAdFromOriginKeyedProcess() const;
 
   // Allows tests to regenerate the download policy, which normally is computed
   // in the constructor.
@@ -2015,6 +2046,10 @@ class CONTENT_EXPORT NavigationRequest
  private:
   friend class NavigationRequestTest;
   FRIEND_TEST_ALL_PREFIXES(NavigationRequestTest, SanitizeRedirectsForCommit);
+  FRIEND_TEST_ALL_PREFIXES(NavigationRequestTest,
+                           SanitizeRedirectsForCommitUsesAllowlist);
+  FRIEND_TEST_ALL_PREFIXES(NavigationRequestTest,
+                           SanitizeRedirectsForCommitKillSwitchDisabled);
   FRIEND_TEST_ALL_PREFIXES(NavigationRequestTest,
                            SanitizeRedirectsForCommitRelativeLocation);
   FRIEND_TEST_ALL_PREFIXES(NavigationRequestTest,
@@ -2074,6 +2109,9 @@ class CONTENT_EXPORT NavigationRequest
   // Checks if this navigation may activate a prerendered page. If it's
   // possible, schedules to start running CommitDeferringConditions for
   // prerendered page activation and returns true.
+  // Cancelling prerender hosts during the check may synchronously destroy
+  // `this` (returning false in that case), so callers must verify `this` is
+  // still alive upon return.
   bool MaybeStartPrerenderingActivationChecks();
 
   // Called from OnCommitDeferringConditionChecksComplete() if this request is
@@ -2111,11 +2149,6 @@ class CONTENT_EXPORT NavigationRequest
   // existing BrowsingInstances.
   void MaybeRegisterExistingOriginAsHavingDefaultIsolation(const GURL& url);
 
-  // Returns whether the ad exclusion from origin-keyed processes can apply. If
-  // not, no navigation is an excluded ad.
-  bool IsAdExclusionFromOriginKeyedProcessesEnabled(
-      BrowserContext* browser_context);
-
   // Uses the current inputs to calculate if this navigation is an ad that must
   // get a site-keyed process when origin-keyed processes are turned on by
   // default. The ad inputs can change asynchronously. Thus, only
@@ -2124,6 +2157,10 @@ class CONTENT_EXPORT NavigationRequest
   // `exclude_ad_from_origin_keyed_process_`.
   bool CalculateExcludeAdFromOriginKeyedProcess(
       BrowserContext* browser_context);
+
+  // Returns true when an ancestor document skipped origin-keyed process
+  // isolation as an ad, and this navigation targets a same-site origin.
+  bool HasSameSiteAdAncestor();
 
   // Records Navigation.OriginAgentCluster.AdExclusionResult. This function
   // compares `exclude_ad_from_origin_keyed_process_` with the committed
@@ -2181,6 +2218,7 @@ class CONTENT_EXPORT NavigationRequest
   CreateNavigationEarlyHintsManagerParams(
       const network::mojom::EarlyHints& early_hints) override;
   bool ShouldClearParsedHeadersOnTestReceiveRedirect() override;
+  bool ShouldClearParsedHeadersOnTestReceiveResponse() override;
 
   // Selecting a `RenderFrameHost` to commit a navigation may occasionally fail.
   // When this happens, the navigation will bind a closure to continue the
@@ -2407,12 +2445,14 @@ class CONTENT_EXPORT NavigationRequest
   // renderer process.
   void UpdateHistoryParamsInCommitNavigationParams();
 
-  // Helper method to sanitize URLs for redirects before the commit IPC is sent
-  // to the renderer process. Must be called right before sending the IPC.
-  // `common_params` is needed for determining if it's an error page that
-  // requires sanitizing the final URL.
-  // TODO(crbug.com/40134629): Remove `common_params` once Subframe Error
-  // Pages are isolated.
+  // Reduces `commit_params->redirects` to origins and rebuilds
+  // `commit_params->redirect_params` from an allowlist (falling back to URL and
+  // cross-origin Location sanitization when
+  // `kSanitizeRedirectParamsDuringNavigation` is disabled). Must be called
+  // right before sending the commit IPC. Also syncs `common_params->referrer`
+  // to the sanitized final redirect referrer and reduces `common_params->url`
+  // and the final referrer when committing a cross-origin error page in the
+  // current process.
   void SanitizeRedirectsForCommit(
       blink::mojom::CommonNavigationParamsPtr& common_params,
       blink::mojom::CommitNavigationParamsPtr& commit_params);
@@ -2605,7 +2645,7 @@ class CONTENT_EXPORT NavigationRequest
   //
   // Return whether the response's COEP is compatible with its parent's COEP. It
   // also sends COEP reports if needed.
-  bool CheckResponseAdherenceToCoep(const GURL& url);
+  bool CheckResponseAdherenceToCoep();
 
   std::optional<network::mojom::BlockedByResponseReason> EnforceCOEP();
 
@@ -3088,10 +3128,10 @@ class CONTENT_EXPORT NavigationRequest
   SubresourceLoaderParams subresource_loader_params_;
 
   // DocumentToken to use for the newly-committed document in a cross-document
-  // navigation. Currently set immediately before sending CommitNavigation to
-  // the renderer. In the future, this may be populated earlier to allow lookup
-  // of a navigation request by the document that it may create, similar to how
-  // `NavigationOrDocumentHandle` behaves.
+  // navigation. Populated during ReadyToCommitNavigation() before notifying
+  // WebContentsObservers. In the future, this may be populated earlier to allow
+  // lookup of a navigation request by the document that it may create, similar
+  // to how `NavigationOrDocumentHandle` behaves.
   std::optional<blink::DocumentToken> document_token_;
 
   // See comment on accessor.
@@ -3239,9 +3279,6 @@ class CONTENT_EXPORT NavigationRequest
 
   // The time OnResponseStarted() was called.
   base::TimeTicks receive_response_time_;
-
-  // The time this navigation was ready to commit.
-  base::TimeTicks ready_to_commit_time_;
 
   // The first `fetchStart` time. This is different from the
   // `first_request_start_time` in `NavigationHandleTiming` since the
@@ -3449,8 +3486,10 @@ class CONTENT_EXPORT NavigationRequest
   std::unique_ptr<viz::PeakGpuMemoryTracker> loading_mem_tracker_;
 
   // Structure tracking the effects of the CrossOriginOpenerPolicy on this
-  // navigation.
-  CrossOriginOpenerPolicyStatus coop_status_{this};
+  // navigation. Constructed in the NavigationRequest constructor body once
+  // `initiator_document_token_` and `commit_params_->is_browser_initiated`
+  // have been finalized.
+  std::optional<CrossOriginOpenerPolicyStatus> coop_status_;
 
 #if !BUILDFLAG(IS_ANDROID)
   bool is_safe_to_delete_ = true;
@@ -3529,6 +3568,12 @@ class CONTENT_EXPORT NavigationRequest
   // `reserved_prerender_host_info_` is complete.
   std::optional<PrerenderHostId> activating_prerender_host_id_;
 
+  // Snapshot from StoredPage used to refresh activation commit parameters.
+  // For prerender, includes the user-gesture adjustment and is also used to
+  // validate that activation preserves the replication state.
+  blink::mojom::FrameReplicationStatePtr
+      activation_main_frame_replication_state_;
+
   // Contains state pertaining to a prerender activation. This is only used if
   // this navigation is a prerender activation.
   struct PrerenderActivationNavigationState {
@@ -3540,12 +3585,6 @@ class CONTENT_EXPORT NavigationRequest
     // when the prerendered page is transferred to the target FrameTree and is
     // consumed when NavigationController needs a new entry to commit.
     std::unique_ptr<NavigationEntryImpl> prerender_navigation_entry;
-
-    // Used to store the FrameReplicationState for the prerendered page prior to
-    // activation. Value is to be used to populate
-    // DidCommitProvisionalLoadParams values and to verify the replication state
-    // after activation.
-    blink::mojom::FrameReplicationState prerender_main_frame_replication_state;
   };
 
   std::optional<PrerenderActivationNavigationState> prerender_navigation_state_;
@@ -3887,6 +3926,15 @@ class CONTENT_EXPORT NavigationRequest
   // `commit_params`.
   GURL original_url_;
 
+  // The URL to use in COEP violation reports sent to the parent.
+  //
+  // Goal: the parent must not learn anything new from these reports, such as
+  // a cross-origin redirect target restored by a history navigation, or the
+  // URL picked by a cross-origin child. This is the full requested URL only
+  // if a document same-origin with the parent requested it, and its origin
+  // otherwise.
+  GURL coep_report_url_;
+
   // Set to true if `this` started as a same-document navigation but couldn't
   // commit, and was restarted as a cross-document navigation. See
   // `blink::mojom::CommitResult::RestartCrossDocument`.
@@ -3923,6 +3971,15 @@ class CONTENT_EXPORT NavigationRequest
   // cross-document navigations.
   base::UnguessableToken network_restrictions_id_ =
       network::GetNoOpNetworkRestrictionsId();
+
+  // Tracks the StoragePartitionImpl where `network_restrictions_id_` was
+  // registered prior to commit so restrictions are cleared if the navigation
+  // fails or never commits.
+  // TODO(crbug.com/580435305): Wrap `network_restrictions_id_` and
+  // `WeakPtr<StoragePartitionImpl>` in a ref-counted RAII handle that clears
+  // registered restrictions on destruction, shared across NavigationRequest,
+  // DocumentAssociatedData, and worker hosts.
+  base::WeakPtr<StoragePartitionImpl> network_restrictions_storage_partition_;
 
   // Connection-Allowlist feature: set to true when this navigation is blocked
   // because the initiator's Connection-Allowlist disallows the destination URL
@@ -3987,13 +4044,20 @@ class CONTENT_EXPORT NavigationRequest
   // be alive during the callback to work.
   bool is_destructing_ = false;
 
-  // Set to true if this navigation is trying to navigate away from an initial
-  // WebUI page (and is not itself a valid initial WebUI navigation). Such
-  // navigations are invalid and should be cancelled in BeginNavigation().
-  bool should_cancel_on_leaving_initial_webui_ = false;
+  // Set to true if this navigation is disallowed in an initial WebUI
+  // `WebContents` (trying to navigate away from an initial WebUI page, or
+  // navigating a subframe since subframes are not supported yet). Such
+  // navigations are cancelled in `BeginNavigation()`.
+  bool should_cancel_disallowed_initial_webui_navigation_ = false;
 
   // The resolved and validated full URL for the activation beacon.
   GURL activation_beacon_url_;
+
+  // Browser-only snapshot of cookies sent on the final navigation request when
+  // `TrustedParams::include_request_cookies_with_response` was enabled by a
+  // preloading loader, extracted and cleared from `response_head_` in
+  // `OnResponseStarted()` before `response_head_` can be cloned or forwarded.
+  net::cookie_util::ParsedRequestCookies request_cookies_;
 
   // A record of the state of the document that initiated the navigation. Null
   // for browser intiiated navigations.

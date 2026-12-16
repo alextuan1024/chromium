@@ -57,7 +57,7 @@ void WebRtcMediaStreamTrackAdapterMap::DisposeAdapterRef(
     base::AutoLock scoped_lock(map->lock_);
     // The adapter is stored in the track adapter map and we have |adapter|,
     // so there must be at least two references to the adapter.
-    DCHECK(!adapter->HasOneRef());
+    CHECK(!adapter->HasOneRef());
     // Using a raw pointer instead of |adapter| allows the reference count to
     // go down to one if this is the last |AdapterRef|.
     blink::WebRtcMediaStreamTrackAdapter* adapter_ptr = adapter.get();
@@ -69,11 +69,11 @@ void WebRtcMediaStreamTrackAdapterMap::DisposeAdapterRef(
       // the primary or secondary key for removal.
       DCHECK(adapter_ptr->is_initialized());
       if (type == AdapterRef::Type::kLocal) {
-        map->local_track_adapters_.EraseByPrimary(
-            adapter_ptr->track()->UniqueId());
+        CHECK(map->local_track_adapters_.EraseByPrimary(
+            adapter_ptr->track()->UniqueId()));
       } else {
-        map->remote_track_adapters_.EraseByPrimary(
-            adapter_ptr->webrtc_track().get());
+        CHECK(map->remote_track_adapters_.EraseByPrimary(
+            adapter_ptr->webrtc_track().get()));
       }
     }
   }
@@ -111,8 +111,14 @@ WebRtcMediaStreamTrackAdapterMap::WebRtcMediaStreamTrackAdapterMap(
 }
 
 WebRtcMediaStreamTrackAdapterMap::~WebRtcMediaStreamTrackAdapterMap() {
-  DCHECK(local_track_adapters_.empty());
-  DCHECK(remote_track_adapters_.empty());
+  local_track_adapters_.ForEachValue(
+      [](const scoped_refptr<WebRtcMediaStreamTrackAdapter>& adapter) {
+        adapter->Dispose();
+      });
+  remote_track_adapters_.ForEachValue(
+      [](const scoped_refptr<WebRtcMediaStreamTrackAdapter>& adapter) {
+        adapter->Dispose();
+      });
 }
 
 std::unique_ptr<WebRtcMediaStreamTrackAdapterMap::AdapterRef>
@@ -200,8 +206,10 @@ WebRtcMediaStreamTrackAdapterMap::GetRemoteTrackAdapter(
 
 std::unique_ptr<WebRtcMediaStreamTrackAdapterMap::AdapterRef>
 WebRtcMediaStreamTrackAdapterMap::GetOrCreateRemoteTrackAdapter(
-    scoped_refptr<webrtc::MediaStreamTrackInterface> webrtc_track) {
+    scoped_refptr<webrtc::MediaStreamTrackInterface> webrtc_track,
+    scoped_refptr<base::SingleThreadTaskRunner> signaling_task_runner) {
   DCHECK(webrtc_track);
+  CHECK(signaling_task_runner);
   DCHECK(!main_thread_->BelongsToCurrentThread());
   base::AutoLock scoped_lock(lock_);
   scoped_refptr<blink::WebRtcMediaStreamTrackAdapter>* adapter_ptr =
@@ -218,7 +226,8 @@ WebRtcMediaStreamTrackAdapterMap::GetOrCreateRemoteTrackAdapter(
     base::AutoUnlock scoped_unlock(lock_);
     new_adapter =
         blink::WebRtcMediaStreamTrackAdapter::CreateRemoteTrackAdapter(
-            factory_.Lock(), main_thread_, webrtc_track);
+            factory_.Lock(), main_thread_, std::move(signaling_task_runner),
+            webrtc_track);
   }
   remote_track_adapters_.Insert(webrtc_track.get(), new_adapter);
   // The new adapter is initialized in a post to the main thread. As soon as it

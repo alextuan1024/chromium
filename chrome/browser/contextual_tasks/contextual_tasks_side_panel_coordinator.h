@@ -9,12 +9,14 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/scoped_observation.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_panel_host.h"
@@ -62,6 +64,10 @@ class ContextualSearchSessionHandle;
 namespace content {
 class NavigationHandle;
 }  // namespace content
+
+namespace gfx {
+class Size;
+}  // namespace gfx
 
 namespace contextual_tasks {
 
@@ -149,6 +155,10 @@ class ContextualTasksSidePanelCoordinator
     // session.
     size_t link_click_count = 0;
 
+    // The time when the most recent link was clicked in this task's panel
+    // during the current open session. Null if no link has been clicked.
+    base::TimeTicks last_link_click_time_ticks;
+
     // Number of queries submitted from this task's panel during the current
     // open session.
     size_t query_submit_count = 0;
@@ -210,6 +220,7 @@ class ContextualTasksSidePanelCoordinator
   bool HasUnsubmittedInput() const override;
   ContextualTasksPanelController::EntrySource GetActiveEntrySource()
       const override;
+  bool IsShowingLensResults() const override;
   bool IsOnboardingTooltipVisible() const override;
   void SetErrorPageVisible(bool visible) override;
   bool IsErrorPageVisible() const override;
@@ -238,11 +249,13 @@ class ContextualTasksSidePanelCoordinator
   size_t GetNumberOfActiveTasks() const override;
   void MoveTaskUiToNewTab() override;
   void NotifyExpandToFullTabStateChanged() override;
+  void NotifyResultsPageChanged() override;
   bool CanExpandToFullTab() const override;
   void ShowPageInfoBubble(bool is_pointer_interaction) override;
   void OnLogoPointerDown() override;
   ContextualTasksPermissionController* permission_controller() override;
   void AnnounceAlert(const std::u16string& text) override;
+  gfx::Size GetContentViewportSize() const override;
 #if !BUILDFLAG(IS_ANDROID)
   ContextualTasksOnboardingTooltipController*
   onboarding_controller_for_testing() {
@@ -433,10 +446,6 @@ class ContextualTasksSidePanelCoordinator
   // loaded.
   GURL GetActiveResultsUrl() const;
 
-  // Returns true if the active tab's side panel has Lens results loaded (e.g.
-  // a Lens Overlay entry or a non-AIM Search Results Page / Lens SRP).
-  bool IsShowingLensResults() const;
-
   // Returns true if the active tab's side panel has AIM results loaded (i.e.
   // an AIM page that is not in zero state).
   bool IsShowingAimResults() const;
@@ -524,14 +533,40 @@ class ContextualTasksSidePanelCoordinator
   // in-panel webview navigation.
   bool suppress_hide_on_contextual_tasks_url_for_testing_ = false;
 
-  // Used to save the entry source that triggered a task's panel when the panel
-  // is being closed so that it can be logged.
-  std::optional<ContextualTasksPanelController::EntrySource>
-      closing_entry_source_;
+  // Snapshot of session metrics captured when `Close()` starts so they can be
+  // logged once `OnSurfaceStateChanged(kClosed, ...)` fires.
+  struct ClosingMetrics {
+    ContextualTasksPanelController::EntrySource entry_source =
+        ContextualTasksPanelController::EntrySource::kOther;
+    bool had_link_click = false;
+    std::optional<base::TimeDelta> time_since_last_link_click;
+  };
+  std::optional<ClosingMetrics> closing_metrics_;
 
-  // Used to save whether a link was clicked in the task's panel during the open
-  // session when the panel is being closed so that it can be logged.
-  std::optional<bool> closing_had_link_click_;
+  // Returns the `{EntryPoint}` variant of the active task, or nullopt if the
+  // panel has no active task.
+  std::optional<std::string_view> GetActiveTaskEntryPointMetricVariant();
+
+  // Starts timing a visible segment of the panel, attributed to the entry point
+  // of the active task. Does nothing if a segment is already being timed or if
+  // the panel has no active task.
+  void StartShownDurationSegment();
+
+  // Records the duration of the visible segment being timed, if any, to
+  // `ContextualTasks.SidePanel.ShownDuration.{EntryPoint}`.
+  void RecordShownDurationSegment();
+
+  // If a visible segment is being timed and the active task's entry point no
+  // longer matches the one it's attributed to, records it and starts a new one.
+  void RestartShownDurationSegmentIfEntryPointChanged();
+
+  // When the visible segment being timed started. Null if the panel isn't
+  // being timed, e.g. because it's not visible.
+  base::TimeTicks shown_duration_segment_start_ticks_;
+
+  // The `{EntryPoint}` variant that the visible segment being timed is
+  // attributed to.
+  std::string_view shown_duration_segment_variant_;
 
   // Tabs on which the panel was closed while the tab stays associated with its
   // task, so that the panel stays open on other tabs of the same task. Only
@@ -602,6 +637,14 @@ class ContextualTasksSidePanelCoordinator
   base::WeakPtrFactory<ContextualTasksSidePanelCoordinator> weak_ptr_factory_{
       this};
 };
+
+// Returns the name of the grouped entry point bucket used to slice side panel
+// metrics by how the panel was opened. `entry_point` takes precedence, and
+// `entry_source` is the fallback for opens that don't carry a specific
+// `entry_point`.
+std::string_view GetEntryPointMetricVariant(
+    omnibox::ChromeAimEntryPoint entry_point,
+    ContextualTasksPanelController::EntrySource entry_source);
 
 }  // namespace contextual_tasks
 

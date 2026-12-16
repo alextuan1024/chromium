@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
+#include "base/containers/map_util.h"
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
 #include "base/memory/raw_ptr.h"
@@ -25,7 +26,6 @@
 #include "components/autofill/core/browser/form_types.h"
 #include "components/autofill/core/browser/heuristic_source.h"
 #include "components/autofill/core/browser/proto/api_v1.pb.h"
-#include "components/autofill/core/browser/suggestions/suggestion_util.h"
 #include "components/autofill/core/common/dense_set.h"
 #include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/form_field_data.h"
@@ -55,6 +55,15 @@ class FormData;
 struct FormDataPredictions;
 class LogBuffer;
 class LogManager;
+
+// Source of field type predictions applied to a `FormStructure`.
+// At the moment, we cannot distinguish whether autocomplete attributes or
+// local heuristics changed.
+enum class FieldTypeSource {
+  kHeuristicsOrAutocomplete,
+  kAutofillServer,
+  kAutofillAiModel
+};
 
 // FormStructure stores a single HTML form together with the values entered
 // in the fields along with additional information needed by Autofill.
@@ -123,7 +132,7 @@ class FormStructure {
   // Returns the FieldGlobalIds of the |fields_| that are eligible for manual
   // filling on form interaction.
   static std::vector<FieldGlobalId> FindFieldsEligibleForManualFilling(
-      const std::vector<raw_ptr<FormStructure, VectorExperimental>>& forms);
+      const std::vector<raw_ptr<FormStructure>>& forms);
 
   // See FormFieldData::fields.
   const std::vector<std::unique_ptr<AutofillField>>& fields() const {
@@ -213,11 +222,8 @@ class FormStructure {
   // Returns a FormData containing the data this form structure knows about.
   FormData ToFormData() const;
 
-  // Returns the possible form types. Detailed documentation for
-  // `ac_unrecognized_behavior` can be found at
-  // `AutocompleteUnrecognizedBehavior`.
-  DenseSet<FormType> GetFormTypes(
-      AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) const;
+  // Returns the possible form types.
+  DenseSet<FormType> GetFormTypes() const;
 
   mojom::SubmissionSource submission_source() const {
     return submission_source_;
@@ -230,12 +236,14 @@ class FormStructure {
 
   FormVersion version() const { return version_; }
 
-  FormVersion last_successfully_queried_version() const {
-    return last_successfully_queried_version_;
+  FormVersion last_predicted_version(FieldTypeSource source) const {
+    const FormVersion* version =
+        base::FindOrNull(last_predicted_versions_, source);
+    return version ? *version : FormVersion();
   }
 
-  void set_last_successfully_queried_version(FormVersion version) {
-    last_successfully_queried_version_ = version;
+  void set_last_predicted_version(FieldTypeSource source, FormVersion version) {
+    last_predicted_versions_[source] = version;
   }
 
   // The signatures of forms recently submitted on the same origin within a
@@ -358,9 +366,9 @@ class FormStructure {
   // form.
   FormVersion version_;
 
-  // The last FormVersion for which ServerPredictions::ApplyTo() ran
-  // successfully.
-  FormVersion last_successfully_queried_version_;
+  // The latest `FormVersion` for which predictions from each `FieldTypeSource`
+  // were applied.
+  base::flat_map<FieldTypeSource, FormVersion> last_predicted_versions_;
 
   // An identifier of the form that is unique among the forms from the same
   // frame.

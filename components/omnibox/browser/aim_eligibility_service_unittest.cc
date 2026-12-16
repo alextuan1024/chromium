@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "base/base64.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
@@ -26,7 +27,10 @@
 #include "components/signin/public/identity_manager/identity_test_environment.h"
 #include "components/variations/pref_names.h"
 #include "components/variations/scoped_variations_ids_provider.h"
+#include "google_apis/gaia/google_service_auth_error.h"
+#include "net/base/load_flags.h"
 #include "net/base/url_util.h"
+#include "net/cookies/site_for_cookies.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/test/test_url_loader_factory.h"
@@ -52,10 +56,6 @@ class AimEligibilityServiceFriend {
         response, AimEligibilityService::EligibilityResponseSource::kUser,
         AimEligibilityService::AuthenticationMethod::kNone);
   }
-
-  static bool IsIetfBcp47(const std::string& locale) {
-    return AimEligibilityService::IsIetfBcp47(locale);
-  }
 };
 
 namespace {
@@ -73,11 +73,15 @@ class MockAimEligibilityServiceForInterception : public AimEligibilityService {
                               template_url_service,
                               std::move(url_loader_factory),
                               identity_manager,
-                              "en-US",
-                              std::move(configuration)) {}
+                              base::i18n::GetKnownLanguageTag("en-US"),
+                              std::move(configuration)) {
+    ON_CALL(*this, GetLocaleImpl())
+        .WillByDefault(
+            testing::Return(base::i18n::GetKnownLanguageTag("en-US")));
+  }
   ~MockAimEligibilityServiceForInterception() override = default;
 
-  MOCK_METHOD(std::string, GetLocaleImpl, (), (const, override));
+  MOCK_METHOD(base::i18n::LanguageTag, GetLocaleImpl, (), (const, override));
 
   variations::VariationsService* GetVariationsService() const override {
     return nullptr;
@@ -415,7 +419,8 @@ TEST_F(AimEligibilityServiceTest, ClientLocaleParam) {
 
   // Set the locale.
   EXPECT_CALL(*aim_eligibility_service_, GetLocaleImpl())
-      .WillRepeatedly(testing::Return("es-419"));
+      .WillRepeatedly(
+          testing::Return(base::i18n::GetKnownLanguageTag("es-419")));
 
   // Trigger the request.
   test_url_loader_factory_.pending_requests()->clear();
@@ -518,7 +523,8 @@ TEST_F(AimEligibilityServiceTest, RequestMode_GetWithLocale) {
       {{"mode", "get_with_locale"}});
 
   EXPECT_CALL(*aim_eligibility_service_, GetLocaleImpl())
-      .WillRepeatedly(testing::Return("es-419"));
+      .WillRepeatedly(
+          testing::Return(base::i18n::GetKnownLanguageTag("es-419")));
 
   EXPECT_EQ(
       AimEligibilityService::GetServerEligibilityRequestMode(),
@@ -544,7 +550,8 @@ TEST_F(AimEligibilityServiceTest, RequestMode_EnabledDefault) {
       omnibox::kAimServerEligibilityIncludeClientLocale);
 
   EXPECT_CALL(*aim_eligibility_service_, GetLocaleImpl())
-      .WillRepeatedly(testing::Return("es-419"));
+      .WillRepeatedly(
+          testing::Return(base::i18n::GetKnownLanguageTag("es-419")));
 
   // Default when enabled without params is now GetWithLocale.
   EXPECT_EQ(
@@ -572,7 +579,8 @@ TEST_F(AimEligibilityServiceTest, RequestMode_PostWithProto) {
       {{"mode", "post_with_proto"}});
 
   EXPECT_CALL(*aim_eligibility_service_, GetLocaleImpl())
-      .WillRepeatedly(testing::Return("es-419"));
+      .WillRepeatedly(
+          testing::Return(base::i18n::GetKnownLanguageTag("es-419")));
 
   EXPECT_EQ(
       AimEligibilityService::GetServerEligibilityRequestMode(),
@@ -978,17 +986,39 @@ TEST_F(AimEligibilityServiceTest, IsCsbEligible) {
   EXPECT_FALSE(aim_eligibility_service_->IsCsbEligible());
 }
 
-TEST_F(AimEligibilityServiceTest, IsIetfBcp47) {
-  // Valid BCP 47 strings (no underscores)
-  EXPECT_TRUE(AimEligibilityServiceFriend::IsIetfBcp47("en"));
-  EXPECT_TRUE(AimEligibilityServiceFriend::IsIetfBcp47("en-US"));
-  EXPECT_TRUE(AimEligibilityServiceFriend::IsIetfBcp47("es-419"));
-  EXPECT_TRUE(AimEligibilityServiceFriend::IsIetfBcp47("sr-Latn-RS"));
+// Tests that tool eligibility reads `tool_key`, which is all the server sends
+// once it clears the deprecated `tool` field.
+TEST_F(AimEligibilityServiceTest, ToolEligibilityReadsToolKey) {
+  omnibox::AimEligibilityResponse response;
+  response.set_is_eligible(true);
+  response.mutable_searchbox_config()->add_tool_configs()->set_tool_key(
+      omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
+  aim_eligibility_service_->SetAimEligibilityResponse(std::move(response));
 
-  // Invalid strings (contains underscores)
-  EXPECT_FALSE(AimEligibilityServiceFriend::IsIetfBcp47("en_US"));
-  EXPECT_FALSE(AimEligibilityServiceFriend::IsIetfBcp47("fr_CA"));
-  EXPECT_FALSE(AimEligibilityServiceFriend::IsIetfBcp47("sr_Latn_RS"));
+  EXPECT_TRUE(aim_eligibility_service_->IsDeepSearchEligible());
+  EXPECT_FALSE(aim_eligibility_service_->IsCanvasEligible());
+}
+
+// Tests that responses without keys get them from the deprecated fields, also
+// when loaded from prefs.
+TEST_F(AimEligibilityServiceTest, FillsMissingKeys) {
+  omnibox::AimEligibilityResponse response;
+  response.set_is_eligible(true);
+  response.mutable_searchbox_config()->add_tool_configs()->set_tool(
+      omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
+  aim_eligibility_service_->SetAimEligibilityResponse(std::move(response));
+  const omnibox::SearchboxConfig* config =
+      aim_eligibility_service_->GetSearchboxConfig();
+  ASSERT_EQ(config->tool_configs_size(), 1);
+  EXPECT_EQ(config->tool_configs(0).tool_key(),
+            omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
+
+  // Re-create the service to load the response from prefs.
+  CreateService();
+  config = aim_eligibility_service_->GetSearchboxConfig();
+  ASSERT_EQ(config->tool_configs_size(), 1);
+  EXPECT_EQ(config->tool_configs(0).tool_key(),
+            omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
 }
 
 TEST_F(AimEligibilityServiceTest, LogsFuseboxEligibilityHistogram) {
@@ -1078,4 +1108,99 @@ TEST_F(AimEligibilityServiceTest, GetLhsRailConfig) {
       omnibox::LhsRailConfig::ClickAction::CLIENT_ACTION_FOCUS_REALBOX_AIM);
   EXPECT_EQ(actual_config->lhs_items(0).click_action().link().relative_url(),
             "/search?udm=50");
+}
+
+TEST_F(AimEligibilityServiceTest, SaveCookies_RegularProfileDefaultEnabled) {
+  test_url_loader_factory_.pending_requests()->clear();
+  aim_eligibility_service_->StartServerEligibilityRequestForDebugging();
+
+  ASSERT_EQ(test_url_loader_factory_.NumPending(), 1);
+  const network::ResourceRequest& request =
+      test_url_loader_factory_.GetPendingRequest(0)->request;
+
+  EXPECT_EQ(request.credentials_mode,
+            network::mojom::CredentialsMode::kInclude);
+  EXPECT_TRUE(request.site_for_cookies.IsEquivalent(
+      net::SiteForCookies::FromUrl(request.url)));
+  EXPECT_EQ(request.load_flags, net::LOAD_NORMAL);
+  EXPECT_TRUE(request.SavesCookies());
+}
+
+TEST_F(AimEligibilityServiceTest, SaveCookies_OffTheRecordDisablesSaving) {
+  AimEligibilityService::Configuration config;
+  config.is_off_the_record = true;
+  CreateService(config);
+
+  test_url_loader_factory_.pending_requests()->clear();
+  aim_eligibility_service_->StartServerEligibilityRequestForDebugging();
+
+  ASSERT_EQ(test_url_loader_factory_.NumPending(), 1);
+  const network::ResourceRequest& request =
+      test_url_loader_factory_.GetPendingRequest(0)->request;
+
+  EXPECT_EQ(request.credentials_mode,
+            network::mojom::CredentialsMode::kInclude);
+  EXPECT_EQ(request.load_flags, net::LOAD_DO_NOT_SAVE_COOKIES);
+  EXPECT_FALSE(request.SavesCookies());
+}
+
+TEST_F(AimEligibilityServiceTest, SaveCookies_FeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      omnibox::kAimServerEligibilitySaveCookiesEnabled);
+
+  CreateService();
+
+  test_url_loader_factory_.pending_requests()->clear();
+  aim_eligibility_service_->StartServerEligibilityRequestForDebugging();
+
+  ASSERT_EQ(test_url_loader_factory_.NumPending(), 1);
+  const network::ResourceRequest& request =
+      test_url_loader_factory_.GetPendingRequest(0)->request;
+
+  EXPECT_EQ(request.credentials_mode,
+            network::mojom::CredentialsMode::kInclude);
+  EXPECT_EQ(request.load_flags, net::LOAD_DO_NOT_SAVE_COOKIES);
+  EXPECT_FALSE(request.SavesCookies());
+}
+
+TEST_F(AimEligibilityServiceTest, SaveCookies_OAuthModeAndFallback) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      omnibox::kAimEligibilityServiceIdentityImprovements,
+      {{"oauth_enabled", "true"}});
+
+  identity_test_env_.MakePrimaryAccountAvailable("test@gmail.com",
+                                                 signin::ConsentLevel::kSignin);
+  identity_test_env_.SetCookieAccounts({});
+  test_url_loader_factory_.pending_requests()->clear();
+
+  CreateService(AimEligibilityService::Configuration{},
+                identity_test_env_.identity_manager());
+  task_environment_.FastForwardBy(
+      omnibox::kAimEligibilityServiceDebounceDelay.Get());
+
+  // 1. OAuth token issued: credentials omitted and cookies not saved.
+  identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithToken(
+      "test_token", base::Time::Max());
+  ASSERT_EQ(test_url_loader_factory_.NumPending(), 1);
+  const network::ResourceRequest& oauth_request =
+      test_url_loader_factory_.GetPendingRequest(0)->request;
+  EXPECT_EQ(oauth_request.credentials_mode,
+            network::mojom::CredentialsMode::kOmit);
+  EXPECT_EQ(oauth_request.load_flags, net::LOAD_DO_NOT_SAVE_COOKIES);
+  EXPECT_FALSE(oauth_request.SavesCookies());
+
+  // 2. OAuth token fetch fails: falls back to cookie mode and allows saving.
+  test_url_loader_factory_.pending_requests()->clear();
+  aim_eligibility_service_->StartServerEligibilityRequestForDebugging();
+  identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithError(
+      GoogleServiceAuthError::FromServiceUnavailable("unavailable"));
+  ASSERT_EQ(test_url_loader_factory_.NumPending(), 1);
+  const network::ResourceRequest& fallback_request =
+      test_url_loader_factory_.GetPendingRequest(0)->request;
+  EXPECT_EQ(fallback_request.credentials_mode,
+            network::mojom::CredentialsMode::kInclude);
+  EXPECT_EQ(fallback_request.load_flags, net::LOAD_NORMAL);
+  EXPECT_TRUE(fallback_request.SavesCookies());
 }

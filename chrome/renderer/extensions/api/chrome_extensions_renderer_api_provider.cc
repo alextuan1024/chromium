@@ -13,8 +13,8 @@
 #include "chrome/renderer/extensions/api/extension_hooks_delegate.h"
 #include "chrome/renderer/extensions/api/identity_hooks_delegate.h"
 #include "chrome/renderer/extensions/api/notifications_native_handler.h"
-#include "chrome/renderer/extensions/api/page_capture_custom_bindings.h"
 #include "chrome/renderer/extensions/api/tabs_hooks_delegate.h"
+#include "components/bidi_mapper/buildflags.h"
 #include "components/guest_view/buildflags/buildflags.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/renderer/bindings/api_bindings_system.h"
@@ -25,6 +25,10 @@
 #include "extensions/renderer/script_context.h"
 #include "pdf/buildflags.h"
 #include "printing/buildflags/buildflags.h"
+
+#if BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(ENABLE_BIDI_MAPPER)
+#include "chrome/renderer/extensions/api/driver_hooks_delegate.h"
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(ENABLE_BIDI_MAPPER)
 
 #if BUILDFLAG(ENABLE_PLATFORM_APPS)
 #include "chrome/renderer/extensions/api/app_hooks_delegate.h"
@@ -59,10 +63,6 @@ void ChromeExtensionsRendererAPIProvider::RegisterNativeHandlers(
   module_system->RegisterNativeHandler(
       "notifications_private",
       std::make_unique<NotificationsNativeHandler>(context));
-  module_system->RegisterNativeHandler(
-      "page_capture", std::make_unique<PageCaptureCustomBindings>(
-                          context, bindings_system->GetIPCMessageSender()));
-
 #if BUILDFLAG(ENABLE_PDF_INK2)
   module_system->RegisterNativeHandler(
       "pdf_viewer_private",
@@ -106,6 +106,11 @@ void ChromeExtensionsRendererAPIProvider::AddBindingsSystemHooks(
     NativeExtensionBindingsSystem* bindings_system) const {
   // Bindings are stored in a map so the order of registration doesn't matter.
   APIBindingsSystem* bindings = bindings_system->api_system();
+#if BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(ENABLE_BIDI_MAPPER)
+  bindings->RegisterHooksDelegate("driver",
+                                  std::make_unique<DriverHooksDelegate>(
+                                      bindings_system->messaging_service()));
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS) && BUILDFLAG(ENABLE_BIDI_MAPPER)
   bindings->RegisterHooksDelegate(
       "experimentalAiData",
       std::make_unique<ExperimentalAiDataHooksDelegate>());
@@ -169,8 +174,6 @@ void ChromeExtensionsRendererAPIProvider::PopulateSourceMap(
       {"omnibox", IDR_RENDERER_RESOURCES_EXTENSIONS_OMNIBOX_CUSTOM_BINDINGS_JS},
       {"pageAction",
        IDR_RENDERER_RESOURCES_EXTENSIONS_PAGE_ACTION_CUSTOM_BINDINGS_JS},
-      {"pageCapture",
-       IDR_RENDERER_RESOURCES_EXTENSIONS_PAGE_CAPTURE_CUSTOM_BINDINGS_JS},
       {"syncFileSystem",
        IDR_RENDERER_RESOURCES_EXTENSIONS_SYNC_FILE_SYSTEM_CUSTOM_BINDINGS_JS},
       {"tabCapture",

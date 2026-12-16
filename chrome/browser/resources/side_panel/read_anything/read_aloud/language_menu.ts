@@ -14,7 +14,7 @@ import type {CrDialogElement} from '//resources/cr_elements/cr_dialog/cr_dialog.
 import type {CrInputElement} from '//resources/cr_elements/cr_input/cr_input.js';
 import {I18nMixinLit} from '//resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from '//resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 
@@ -190,14 +190,16 @@ export class LanguageMenuElement extends LanguageMenuElementBase implements
     return availableLangs
         .filter(
             lang => this.isLanguageSearchMatch(lang, this.languageSearchValue_))
-        .map(lang => ({
-               readableLanguage: this.getDisplayName(lang),
-               checked: this.enabledLangs.includes(lang),
-               languageCode: lang,
-               notification: this.getNotificationFor(lang),
-               disabled: this.enabledLangs.includes(lang) &&
-                   (lang.toLowerCase() === selectedLangLowerCase),
-             }));
+        .map(lang => {
+          return {
+            readableLanguage: this.getDisplayName(lang),
+            checked: this.enabledLangs.includes(lang),
+            languageCode: lang,
+            notification: this.getNotificationFor(lang),
+            disabled: this.enabledLangs.includes(lang) &&
+                (lang.toLowerCase() === selectedLangLowerCase),
+          };
+        });
   }
 
   // Check whether the search term matches the readable lang (e.g.
@@ -248,7 +250,7 @@ export class LanguageMenuElement extends LanguageMenuElementBase implements
         return {isError: false};
       default:
         // This ensures the switch statement is exhaustive
-        return notification satisfies never;
+        assertNotReachedCase(notification);
     }
   }
 

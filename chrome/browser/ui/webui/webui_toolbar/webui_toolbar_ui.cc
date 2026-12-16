@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/no_destructor.h"
@@ -17,6 +18,7 @@
 #include "base/values.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/resources/grit/glic_browser_resources.h"
+#include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -265,11 +267,13 @@ WebUIToolbarUI::WebUIToolbarUI(content::WebUI* web_ui)
 
   static constexpr webui::LocalizedString kStrings[] = {
       // go/keep-sorted start
+      {"backButtonAccDescription", IDS_ACCDESCRIPTION_BACK},
       {"backButtonAccName", IDS_ACCNAME_BACK},
       {"backButtonTooltip", IDS_TOOLTIP_BACK},
       {"batterySaverButtonAccName", IDS_BATTERY_SAVER_BUTTON_ACCNAME},
       {"batterySaverButtonTooltip", IDS_BATTERY_SAVER_BUTTON_TOOLTIP},
       {"clearButtonTooltip", IDS_OMNIBOX_CLEAR_ALL},
+      {"forwardButtonAccDescription", IDS_ACCDESCRIPTION_FORWARD},
       {"forwardButtonAccName", IDS_ACCNAME_FORWARD},
       {"forwardButtonTooltip", IDS_TOOLTIP_FORWARD},
       {"glicButtonAccName", IDS_GLIC_BUTTON_ENTRYPOINT_LABEL},
@@ -304,8 +308,10 @@ WebUIToolbarUI::WebUIToolbarUI(content::WebUI* web_ui)
   source->AddBoolean("enableReloadButton",
                      features::IsWebUIReloadButtonEnabled());
   source->AddBoolean("enableHomeButton", features::IsWebUIHomeButtonEnabled());
-  source->AddBoolean("enableBatterySaverButton",
-                     features::IsWebUIBatterySaverButtonEnabled());
+  source->AddBoolean(
+      "enableBatterySaverButton",
+      features::IsWebUIBatterySaverButtonEnabled() &&
+          !performance_manager::user_tuning::IsBatterySaverModeManagedByOS());
   source->AddBoolean("enableLocationBar",
                      features::IsWebUILocationBarEnabled());
   source->AddBoolean("enableBackForwardButtons",
@@ -354,15 +360,6 @@ WebUIToolbarUI::WebUIToolbarUI(content::WebUI* web_ui)
   source->AddBoolean(
       "initialWebUISurfaceSyncEnabled",
       base::FeatureList::IsEnabled(blink::features::kInitialWebUISurfaceSync));
-  source->AddBoolean(
-      "omniboxResizingPrioritizationEnabled",
-      base::FeatureList::IsEnabled(features::kOmniboxResizingPrioritization));
-  source->AddBoolean(
-      "toolbarAppMenuLabelResizingEnabled",
-      base::FeatureList::IsEnabled(features::kToolbarAppMenuLabelResizing));
-  source->AddBoolean(
-      "toolbarGlicButtonResizingEnabled",
-      base::FeatureList::IsEnabled(features::kToolbarGlicButtonResizing));
   source->AddBoolean("webUIToolbarFullyEnabled",
                      features::IsWebUIToolbarFullyEnabled());
 
@@ -420,8 +417,13 @@ bool WebUIToolbarConfig::IsWebUIEnabled(
   return features::IsWebUIToolbarEnabled();
 }
 
-bool WebUIToolbarConfig::ShouldKeepVisibleUntilFirstVisuallyNonEmptyPaint() {
-  return features::kWebUIReloadButtonKeepVisibleUntilPaint.Get();
+bool WebUIToolbarConfig::ShouldCrashOnJavascriptErrorInDevelopmentBuild()
+    const {
+  return true;
+}
+
+bool WebUIToolbarConfig::IsInitialWebUI() const {
+  return true;
 }
 
 void WebUIToolbarUI::BindInterface(
@@ -461,9 +463,9 @@ void WebUIToolbarUI::OnFocusRequested(
   }
 }
 
-void WebUIToolbarUI::ShowSplitTabsContextMenu() {
+void WebUIToolbarUI::ShowSplitTabsActionMenu() {
   if (toolbar_ui_service_) {
-    toolbar_ui_service_->ShowSplitTabsContextMenu();
+    toolbar_ui_service_->ShowSplitTabsActionMenu();
   }
 }
 
@@ -701,8 +703,17 @@ void WebUIToolbarUI::WebUIRenderFrameCreated(content::RenderFrameHost* rfh) {
   TopChromeWebUIController::WebUIRenderFrameCreated(rfh);
 
   // Set the custom timeout for WebUI toolbar renderer to restart on
-  // unresponsiveness.
-  if (features::kWebUIReloadButtonRestartUnresponsive.Get()) {
+  // unresponsiveness. Sanitizer builds keep the default delay: they are slow
+  // enough that a shorter one kills a toolbar renderer that is still busy
+  // handling input (e.g. key events sent to the WebUI omnibox).
+#if defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) || \
+    defined(THREAD_SANITIZER)
+  constexpr bool kUseCustomHangDelay = false;
+#else
+  constexpr bool kUseCustomHangDelay = true;
+#endif
+  if (kUseCustomHangDelay &&
+      features::kWebUIReloadButtonRestartUnresponsive.Get()) {
     rfh->GetRenderWidgetHost()->SetHungRendererDelay(
         features::kWebUIReloadButtonRestartUnresponsiveRenderersTimeout.Get());
   }
@@ -817,7 +828,6 @@ WebUIToolbarUI::GetKnownElementIdentifiers() {
             kToolbarOverflowButtonElementId,
             kSharedTabGroupFeedbackElementId,
             kToolbarAppMenuButtonElementId,
-            kSharedTabGroupCommentsActionElementId,
             kPinnedToolbarActionShowSidePanelLensOverlayResultsElementId,
             kPinnedToolbarActionShowSidePanelBookmarksElementId,
             kPinnedToolbarActionShowSidePanelContextualTasksElementId,

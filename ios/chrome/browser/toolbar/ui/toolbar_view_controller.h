@@ -12,14 +12,12 @@
 #import "ios/chrome/browser/popup_menu/public/popup_menu_ui_updating.h"
 #import "ios/chrome/browser/toolbar/ui/toolbar_consumer.h"
 
-@protocol ActivityServiceCommands;
 @protocol BannerPromoViewDelegate;
 @protocol BrowserCoordinatorCommands;
 @class LayoutGuideCenter;
-@protocol PopupMenuCommands;
 @class SceneLayoutState;
-@protocol SceneCommands;
 @class TabGroupIndicatorView;
+@class ToolbarButtonActions;
 @class ToolbarButtonFactory;
 @protocol ToolbarHeightDelegate;
 @protocol ToolbarMutator;
@@ -35,20 +33,15 @@
 @property(nonatomic, weak) id<BrowserCoordinatorCommands>
     browserCoordinatorHandler;
 
-// Handler for the popup menu commands.
-@property(nonatomic, weak) id<PopupMenuCommands> popupMenuHandler;
-
-// Handler for the activity service commands.
-@property(nonatomic, weak) id<ActivityServiceCommands> activityServiceHandler;
-
-// Handler for the scene commands.
-@property(nonatomic, weak) id<SceneCommands> sceneHandler;
-
 // Mutator to handle toolbar actions.
 @property(nonatomic, weak) id<ToolbarMutator> mutator;
 
 // Factory used to create the buttons.
 @property(nonatomic, strong) ToolbarButtonFactory* buttonFactory;
+
+// Actions of the buttons, shared with the other surfaces showing them. Must be
+// set before the view loads.
+@property(nonatomic, strong) ToolbarButtonActions* buttonActions;
 
 // The height delegate.
 @property(nonatomic, weak) id<ToolbarHeightDelegate> toolbarHeightDelegate;
@@ -103,6 +96,12 @@
 // animation).
 - (void)setTextOnlyLocationBarViewController:
     (UIViewController*)textOnlyLocationBarViewController;
+
+// Hides the control buttons while the vertical sidebar (iPhone Duo folded)
+// shows them, or lets them follow their usual visibility rules again. Also
+// hides the reload/stop buttons. Hidden buttons release their named layout
+// guides and don't take them back, so that the sidebar's buttons can own them.
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden;
 
 @end
 

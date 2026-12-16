@@ -5,7 +5,6 @@
 package org.chromium.chrome.browser.omnibox.suggestions.clipboard;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -27,6 +26,7 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.mockito.quality.Strictness;
+import org.robolectric.annotation.GraphicsMode;
 
 import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
@@ -62,6 +62,7 @@ import java.util.function.Supplier;
 
 /** Tests for {@link ClipboardSuggestionProcessor}. */
 @RunWith(BaseRobolectricTestRunner.class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class ClipboardSuggestionProcessorUnitTest {
     private static final GURL TEST_URL = JUnitTestGURLs.EXAMPLE_URL;
 
@@ -141,14 +142,44 @@ public class ClipboardSuggestionProcessorUnitTest {
         mProcessor.populateModel(mInput, mSuggestion, mModel, 0);
     }
 
+    private byte[] createPngBytes(int width, int height) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos));
+        return baos.toByteArray();
+    }
+
     @Test
     public void clipboardSuggestion_identifyUrlSuggestion() {
         createClipboardSuggestion(OmniboxSuggestionType.CLIPBOARD_URL, GURL.emptyGURL());
-        assertFalse(mModel.get(SuggestionViewProperties.IS_SEARCH_SUGGESTION));
+        assertEquals(
+                SuggestionViewProperties.TextLine2ContentDisplayType.URL,
+                mModel.get(SuggestionViewProperties.TEXT_LINE_2_CONTENT_DISPLAY_TYPE));
+        assertEquals(0, mModel.get(SuggestionViewProperties.TEXT_LINE_2_URL_DOMAIN_END_INDEX));
+
+        mSuggestion =
+                AutocompleteMatchBuilder.searchWithType(OmniboxSuggestionType.CLIPBOARD_URL)
+                        .setIsSearch(false)
+                        .setUrl(TEST_URL)
+                        .setDisplayText("https://www.example.com/some/path")
+                        .build();
+        mModel = mProcessor.createModel();
+        mProcessor.populateModel(mInput, mSuggestion, mModel, 0);
+        mProcessor.revealButtonClickHandler(mSuggestion, mModel);
+        assertEquals(
+                "https://www.example.com".length(),
+                mModel.get(SuggestionViewProperties.TEXT_LINE_2_URL_DOMAIN_END_INDEX));
+
         createClipboardSuggestion(OmniboxSuggestionType.CLIPBOARD_TEXT, GURL.emptyGURL());
-        assertTrue(mModel.get(SuggestionViewProperties.IS_SEARCH_SUGGESTION));
+        assertEquals(
+                SuggestionViewProperties.TextLine2ContentDisplayType.DESCRIPTION,
+                mModel.get(SuggestionViewProperties.TEXT_LINE_2_CONTENT_DISPLAY_TYPE));
+        assertEquals(0, mModel.get(SuggestionViewProperties.TEXT_LINE_2_URL_DOMAIN_END_INDEX));
         createClipboardSuggestion(OmniboxSuggestionType.CLIPBOARD_IMAGE, GURL.emptyGURL());
-        assertTrue(mModel.get(SuggestionViewProperties.IS_SEARCH_SUGGESTION));
+        assertEquals(
+                SuggestionViewProperties.TextLine2ContentDisplayType.DESCRIPTION,
+                mModel.get(SuggestionViewProperties.TEXT_LINE_2_CONTENT_DISPLAY_TYPE));
+        assertEquals(0, mModel.get(SuggestionViewProperties.TEXT_LINE_2_URL_DOMAIN_END_INDEX));
     }
 
     @Test
@@ -215,6 +246,50 @@ public class ClipboardSuggestionProcessorUnitTest {
 
         assertEquals(size, ((BitmapDrawable) icon.drawable).getBitmap().getWidth());
         assertEquals(size, ((BitmapDrawable) icon.drawable).getBitmap().getHeight());
+    }
+
+    @Test
+    public void clipboardSuggestion_thumbnailShouldResizeNonPowerOfTwo() {
+        int size =
+                mContext.getResources()
+                        .getDimensionPixelSize(R.dimen.omnibox_suggestion_decoration_image_size);
+
+        createClipboardSuggestionAndClickReveal(
+                OmniboxSuggestionType.CLIPBOARD_IMAGE,
+                GURL.emptyGURL(),
+                createPngBytes(size * 3, size * 3));
+        OmniboxDrawableState icon = mModel.get(BaseSuggestionViewProperties.ICON);
+
+        Bitmap resultBitmap = ((BitmapDrawable) icon.drawable).getBitmap();
+        assertEquals(size, resultBitmap.getWidth());
+        assertEquals(size, resultBitmap.getHeight());
+    }
+
+    @Test
+    public void clipboardSuggestion_thumbnailShouldResizeNonSquare() {
+        int size =
+                mContext.getResources()
+                        .getDimensionPixelSize(R.dimen.omnibox_suggestion_decoration_image_size);
+
+        createClipboardSuggestionAndClickReveal(
+                OmniboxSuggestionType.CLIPBOARD_IMAGE,
+                GURL.emptyGURL(),
+                createPngBytes(size * 4, size * 2));
+        OmniboxDrawableState icon = mModel.get(BaseSuggestionViewProperties.ICON);
+
+        Bitmap resultBitmap = ((BitmapDrawable) icon.drawable).getBitmap();
+        assertEquals(size, resultBitmap.getWidth());
+        assertEquals(size / 2, resultBitmap.getHeight());
+    }
+
+    @Test
+    public void clipboardSuggestion_invalidImageDataShowsFallbackIcon() {
+        createClipboardSuggestion(
+                OmniboxSuggestionType.CLIPBOARD_IMAGE, GURL.emptyGURL(), new byte[] {1, 2, 3, 4});
+        OmniboxDrawableState fallbackIcon = mModel.get(BaseSuggestionViewProperties.ICON);
+
+        mProcessor.revealButtonClickHandler(mSuggestion, mModel);
+        assertEquals(fallbackIcon, mModel.get(BaseSuggestionViewProperties.ICON));
     }
 
     @Test

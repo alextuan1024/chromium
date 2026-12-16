@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">Chromium সম্পর্কিত পরামর্শ: Google Lens ব্যবহার করে যা দেখতে পান, তা সার্চ করুন</translation>
 <translation id="2650312721222849884">সিঙ্ক চালু করে রাখুন, যাতে আপনি যেখান থেকেই Chromium ব্যবহার করুন না কেন, সেখানেই আপনি নিজের ট্যাবগুলি দেখতে পারেন</translation>
 <translation id="2684230048001240293">আপনার সব ডিভাইসে ট্যাব, পাসওয়ার্ড এবং পেমেন্টের তথ্য সিঙ্ক করতে Chromium ডিফল্ট হিসেবে সেট করুন</translation>
+<translation id="2718579559592158649">Chromium অটো ব্রাউজ ব্যবহার করে কাজ করুন</translation>
 <translation id="2730884209570016437">Chromium আপনার ক্যামেরা ব্যবহার করতে পারছে না কারণ এটি অন্য একটি অ্যাপ্লিকেশান দ্বারা ব্যবহার করা হচ্ছে</translation>
 <translation id="2798503587425057129">Chromium-এর পড়ার তালিকা খোলে।</translation>
 <translation id="28276745681323897">আপনার Google অ্যাকাউন্টে <ph name="BEGIN_LINK" />Chromium-এর কোন ডেটা সেভ করা হবে তা ম্যানেজ<ph name="END_LINK" /> করতে পারবেন।
@@ -286,11 +287,11 @@
 <translation id="6680609900732453726">Chromium বন্ধ করার পরে ব্রাউজিং ব্যক্তিগত রাখতে ডিভাইস যাচাইকরণ ব্যবহার করুন</translation>
 <translation id="6696512128741076907">অন্যান্য অ্যাপ থেকে ঝটপট লিঙ্ক খুলতে ডিফল্ট ব্রাউজার হিসেবে Chromium সেট করুন।</translation>
 <translation id="6752854822223394465">আপনার সংস্থা Chromium সেট আপ করছে...</translation>
-<translation id="6777348401413221846">Chromium-কে কীভাবে ডিফল্ট ব্রাউজার হিসেবে সেট করবেন সেই সম্পর্কিত ফুল স্ক্রিন ভিডিও: iOS-এ Chromium সেটিংস খুলুন, "ডিফল্ট ব্রাউজার অ্যাপ" বিকল্পে ট্যাপ করুন এবং Chromium বেছে নিন।</translation>
 <translation id="6794054469102824109">Chromium ডাইনো গেম খোলে।</translation>
 <translation id="6820823224820483452">Chromium সব পাসওয়ার্ড চেক করতে পারেনি। আগামীকাল আবার চেষ্টা করে দেখুন।</translation>
 <translation id="6830782797004194206">Chromium অটোফিলের মাধ্যমে দ্রুত সাইন-ইন করুন</translation>
 <translation id="6831043979455480757">অনুবাদ</translation>
+<translation id="6832746847700888936">Chromium-এ Gemini ব্যবহার করে দেখুন</translation>
 <translation id="6852419005633611413">হোম স্ক্রিনের ডক থেকে আরও দ্রুত Chromium অ্যাক্সেস করুন</translation>
 <translation id="6852799557929001644">এই ডিভাইসে অন্যান্য অ্যাপ জুড়ে আপনার Chromium পাসওয়ার্ড এবং আরও অনেক কিছু অ্যাক্সেস করুন।</translation>
 <translation id="6911341667534646387">আপনার Google অ্যাকাউন্টে Chromium ডেটা ব্যবহার করা চালিয়ে যান</translation>
@@ -321,6 +322,7 @@
 <translation id="7531461704633548377">Chromium থেকে</translation>
 <translation id="7554983317097061001">Chromium সম্পর্কিত পরামর্শ: ডকে Chromium সরান</translation>
 <translation id="7576863740961052505">Chromium সেটিংস ম্যানেজ করুন</translation>
+<translation id="7656340475565475526">Chromium-কে আপনার হয়ে ব্রাউজ করতে দিন</translation>
 <translation id="7674213385180944843">সেটিংস &gt; গোপনীয়তা &gt; ক্যামেরা &gt; Chromium খুলুন এবং ক্যামেরা চালু করুন।</translation>
 <translation id="7733418656985455268">Chromium সম্পর্কিত পরামর্শ: Lens-এর মাধ্যমে সার্চ করুন</translation>
 <translation id="7747820849741499258">Chromium-এ সার্চ করুন</translation>
@@ -364,6 +366,7 @@
 <translation id="8663480472502753423">Chromium আপ-টু-ডেট রাখুন</translation>
 <translation id="8671588626059602995">সব লিঙ্ক যাতে সবসময় Chromium-এ খোলে তা নিশ্চিত করুন।</translation>
 <translation id="8685813584220679697">এই সাইট ও Chromium-এ সাইন-ইন করুন।</translation>
+<translation id="86879825373524322">Chromium-এ Gemini আপনার ট্যাবে অটোমেটিক ব্রাউজ ব্যবহার করে কাজ করে এবং অ্যাপয়েন্টমেন্ট বুক করা, শপিং কার্ট তৈরি করা ও আরও অনেক কিছুতে আপনাকে সাহায্য করে। এটি নিজের কর্মপদ্ধতির ধাপগুলি দেখায় এবং সংবেদনশীল অ্যাকশন নেওয়ার আগে কনফার্ম করার চেষ্টা করে। আপনি যেকোনও সময় এটি বন্ধ করতে বা নিজে কন্ট্রোল করতে পারবেন।</translation>
 <translation id="8697693743327341604">আপনি কোনও সাজেশন বেছে নিলে বা এড়িয়ে গেলে, Chromium ভবিষ্যতে আপনাকে আরও প্রাসঙ্গিক সাজেশন দেখানোর জন্য নিজেকে উপযুক্ত করে নেবে।</translation>
 <translation id="869832267508702259">আপনি যেখানেই ব্রাউজ করুন না কেন, Gemini-এর থেকে ইনসাইট পেতে Chromium-কে আপনার ডিফল্ট ব্রাউজার হিসেবে সেট করুন</translation>
 <translation id="8698780336333802489">Chromium-এ ইমপোর্ট করুন</translation>

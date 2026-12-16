@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_mediator.h"
 
+#import <Foundation/Foundation.h>
+
 #import "base/files/scoped_temp_dir.h"
 #import "base/ios/block_types.h"
 #import "base/memory/raw_ptr.h"
@@ -17,10 +19,8 @@
 #import "components/bookmarks/browser/bookmark_utils.h"
 #import "components/bookmarks/common/bookmark_pref_names.h"
 #import "components/bookmarks/test/bookmark_test_helpers.h"
+#import "components/feature_engagement/public/feature_constants.h"
 #import "components/feature_engagement/test/mock_tracker.h"
-#import "components/image_fetcher/core/image_fetcher_service.h"
-#import "components/image_fetcher/core/mock_image_fetcher.h"
-#import "components/image_fetcher/core/request_metadata.h"
 #import "components/language/ios/browser/ios_language_detection_tab_helper.h"
 #import "components/language/ios/browser/language_detection_java_script_feature.h"
 #import "components/language_detection/core/language_detection_model.h"
@@ -30,7 +30,7 @@
 #import "components/policy/core/common/mock_configuration_policy_provider.h"
 #import "components/pref_registry/pref_registry_syncable.h"
 #import "components/prefs/pref_registry_simple.h"
-#import "components/prefs/testing_pref_service.h"
+#import "components/prefs/pref_service.h"
 #import "components/reading_list/core/fake_reading_list_model_storage.h"
 #import "components/reading_list/core/reading_list_model.h"
 #import "components/reading_list/core/reading_list_model_impl.h"
@@ -54,9 +54,10 @@
 #import "components/translate/core/browser/translate_prefs.h"
 #import "components/translate/core/language_detection/language_detection_model.h"
 #import "ios/chrome/browser/bookmarks/model/bookmark_model_factory.h"
-#import "ios/chrome/browser/home_customization/model/home_background_customization_service.h"
-#import "ios/chrome/browser/home_customization/model/home_background_customization_service_factory.h"
-#import "ios/chrome/browser/home_customization/model/user_uploaded_image_manager_factory.h"
+#import "ios/chrome/browser/default_browser/model/features.h"
+#import "ios/chrome/browser/default_browser/model/utils_test_support.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_control_state.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/lens_overlay/public/lens_overlay_availability.h"
@@ -69,7 +70,6 @@
 #import "ios/chrome/browser/policy/model/cloud/user_policy_constants.h"
 #import "ios/chrome/browser/policy/model/enterprise_policy_test_helper.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_orderer.h"
-#import "ios/chrome/browser/popup_menu/overflow_menu/public/features.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/public/overflow_menu_constants.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/ui/ui_swift.h"
 #import "ios/chrome/browser/popup_menu/public/popup_menu_constants.h"
@@ -80,8 +80,8 @@
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
+#import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/browser/test/test_browser.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_manager_ios.h"
@@ -90,6 +90,7 @@
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_opener.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/popup_menu_commands.h"
+#import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
@@ -110,6 +111,7 @@
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/test/toolbar_test_navigation_manager.h"
 #import "ios/chrome/browser/web/model/font_size/font_size_java_script_feature.h"
 #import "ios/chrome/browser/web/model/font_size/font_size_tab_helper.h"
+#import "ios/chrome/browser/web/model/web_navigation_browser_agent.h"
 #import "ios/chrome/browser/web_distiller/model/distiller_service_factory.h"
 #import "ios/chrome/browser/whats_new/coordinator/whats_new_util.h"
 #import "ios/chrome/browser/whats_new/public/constants.h"
@@ -127,13 +129,15 @@
 #import "ios/web/public/test/web_task_environment.h"
 #import "ios/web/public/web_state_observer_bridge.h"
 #import "testing/gmock/include/gmock/gmock.h"
+#import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
 #import "testing/platform_test.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
+#import "third_party/ocmock/gtest_support.h"
 #import "ui/base/device_form_factor.h"
 #import "ui/base/l10n/l10n_util.h"
 #import "ui/base/l10n/l10n_util_mac.h"
-#import "ui/gfx/image/image.h"
+#import "url/gurl.h"
 
 using sync_preferences::PrefServiceMockFactory;
 using sync_preferences::PrefServiceSyncable;
@@ -166,16 +170,6 @@ void CleanupNSUserDefaults() {
       removeObjectForKey:kWhatsNewM116UsageEntryKey];
 }
 
-// Creates a PrefService that can be used by the profile.
-std::unique_ptr<PrefServiceSyncable> CreatePrefServiceForProfile() {
-  PrefServiceMockFactory factory;
-  scoped_refptr<PrefRegistrySyncable> registry(new PrefRegistrySyncable);
-  std::unique_ptr<PrefServiceSyncable> prefs =
-      factory.CreateSyncable(registry.get());
-  RegisterProfilePrefs(registry.get());
-  return prefs;
-}
-
 }  // namespace
 
 class OverflowMenuMediatorTest : public PlatformTest {
@@ -195,10 +189,6 @@ class OverflowMenuMediatorTest : public PlatformTest {
     CleanupNSUserDefaults();
 
     TestProfileIOS::Builder builder;
-    // Set a pref service for the ProfileIOS that is needed by some
-    // factories (e.g. AuthenticationServiceFactory). The browser prefs for
-    // testing the mediator are usually hosted in `profilePrefs_`.
-    builder.SetPrefService(CreatePrefServiceForProfile());
     builder.AddTestingFactory(
         ios::TemplateURLServiceFactory::GetInstance(),
         ios::TemplateURLServiceFactory::GetDefaultFactory());
@@ -233,6 +223,7 @@ class OverflowMenuMediatorTest : public PlatformTest {
     navigation_item_->SetURL(url);
     navigation_item_->SetUserAgentType(web::UserAgentType::MOBILE);
     navigation_manager->SetVisibleItem(navigation_item_.get());
+    navigation_manager->SetLastCommittedItem(navigation_item_.get());
 
     std::unique_ptr<web::FakeWebState> test_web_state =
         std::make_unique<web::FakeWebState>();
@@ -473,6 +464,16 @@ class OverflowMenuMediatorTest : public PlatformTest {
       }
     }
     return NO;
+  }
+
+  OverflowMenuFooter* GetFooter(NSString* accessibility_identifier) {
+    for (OverflowMenuActionGroup* group in mediator_.model.actionGroups) {
+      if ([group.footer.accessibilityIdentifier
+              isEqualToString:accessibility_identifier]) {
+        return group.footer;
+      }
+    }
+    return nil;
   }
 
   OverflowMenuDestination* GetDestination(NSString* accessibility_identifier) {
@@ -773,6 +774,51 @@ TEST_F(OverflowMenuMediatorTest, TestItemsStatusOnWebPage) {
   EXPECT_TRUE(HasItem(kToolsMenuSiteInformation, /*enabled=*/YES));
 }
 
+// Tests that Site Information is not offered while the first navigation of the
+// tab is pending, as Page Info describes the committed page.
+TEST_F(OverflowMenuMediatorTest, TestSiteInformationHiddenBeforeFirstCommit) {
+  static_cast<web::FakeNavigationManager*>(web_state_->GetNavigationManager())
+      ->SetLastCommittedItem(nullptr);
+  CreateMediator(/*incognito=*/NO);
+  SetUpActiveWebState();
+  mediator_.webStateList = browser_->GetWebStateList();
+
+  // Force model update.
+  mediator_.model = model_;
+
+  web::FakeNavigationContext context;
+  web_state_->OnNavigationFinished(&context);
+
+  EXPECT_TRUE(HasItem(kToolsMenuNewTabId, /*enabled=*/YES));
+  EXPECT_FALSE(HasItem(kToolsMenuSiteInformation, /*enabled=*/YES));
+}
+
+// Tests that Site Information is not offered while navigating away from the
+// NTP, as Page Info would describe the committed NTP.
+TEST_F(OverflowMenuMediatorTest, TestSiteInformationHiddenLeavingNTP) {
+  auto* navigation_manager = static_cast<web::FakeNavigationManager*>(
+      web_state_->GetNavigationManager());
+  navigation_item_->SetURL(GURL("chrome://newtab/"));
+  std::unique_ptr<web::NavigationItem> pending_item =
+      web::NavigationItem::Create();
+  pending_item->SetURL(GURL("https://chromium.test"));
+  navigation_manager->SetVisibleItem(pending_item.get());
+  CreateMediator(/*incognito=*/NO);
+  SetUpActiveWebState();
+  mediator_.webStateList = browser_->GetWebStateList();
+
+  // Force model update.
+  mediator_.model = model_;
+
+  web::FakeNavigationContext context;
+  web_state_->OnNavigationFinished(&context);
+
+  EXPECT_FALSE(HasItem(kToolsMenuSiteInformation, /*enabled=*/YES));
+
+  // `pending_item` is destroyed before the navigation manager.
+  navigation_manager->SetVisibleItem(navigation_item_.get());
+}
+
 // Tests that the "Set Reminder" action is visible in regular mode.
 TEST_F(OverflowMenuMediatorTest, SetReminderIsVisibleInRegularMode) {
   base::test::ScopedFeatureList scoped_feature_list;
@@ -900,20 +946,10 @@ TEST_F(OverflowMenuMediatorTest, TestEnterpriseInfoShownForUserLevelPolicies) {
   // Add managed account to sign in with.
   FakeSystemIdentity* fake_system_identity =
       [FakeSystemIdentity fakeManagedIdentity];
-  TestProfileIOS::Builder builder;
-  builder.SetPrefService(CreatePrefServiceForProfile());
-  builder.AddTestingFactory(AuthenticationServiceFactory::GetInstance(),
-                            AuthenticationServiceFactory::GetDefaultFactory());
-  builder.AddTestingFactory(SyncServiceFactory::GetInstance(),
-                            base::BindOnce(&CreateTestSyncService));
-  TestProfileIOS* managed_profile = AddManagedProfileWithBuilder(
-      profile_manager_, fake_system_identity, std::move(builder));
-
-  // Emulate signing in with managed account.
+  TestProfileIOS* managed_profile =
+      AddManagedProfileWithBuilder(profile_manager_, fake_system_identity);
   AuthenticationService* authentication_service =
       AuthenticationServiceFactory::GetForProfile(managed_profile);
-  authentication_service->SignIn(fake_system_identity,
-                                 signin_metrics::AccessPoint::kStartPage);
   EXPECT_TRUE(authentication_service->HasPrimaryIdentityManaged());
 
   CreateMediator(/*incognito=*/NO);
@@ -1442,6 +1478,98 @@ TEST_F(OverflowMenuMediatorTest, TestSettingsBlueDotBadge) {
   EXPECT_EQ(BadgeTypePromo, promotedDestination.badge);
 }
 
+// Tests that tapping the Settings destination forwards
+// `hasDefaultBrowserBlueDot:YES` when the Settings destination has the default
+// browser promo badge.
+TEST_F(OverflowMenuMediatorTest,
+       TestOpenSettingsForwardsDefaultBrowserBlueDot) {
+  CreateMediator(/*incognito=*/NO);
+
+  id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+  mediator_.sceneHandler = mock_scene_handler;
+
+  ON_CALL(sync_service_, GetUserActionableError())
+      .WillByDefault(Return(syncer::SyncService::UserActionableError::kNone));
+  mediator_.syncService = &sync_service_;
+  mediator_.hasSettingsBlueDot = true;
+  mediator_.model = model_;
+
+  OverflowMenuDestination* settings_destination =
+      GetDestination(kToolsMenuSettingsId);
+  ASSERT_NE(nil, settings_destination);
+  ASSERT_EQ(BadgeTypePromo, settings_destination.badge);
+
+  OCMExpect([mock_scene_handler
+       showSettingsFromViewController:baseViewController_
+             hasDefaultBrowserBlueDot:YES
+      shouldShowLevelUpWalkthroughIPH:NO]);
+
+  settings_destination.handler();
+
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that tapping the Settings destination forwards
+// `hasDefaultBrowserBlueDot:NO` when the Settings destination has no badge.
+TEST_F(OverflowMenuMediatorTest, TestOpenSettingsWithoutDefaultBrowserBlueDot) {
+  CreateMediator(/*incognito=*/NO);
+
+  id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+  mediator_.sceneHandler = mock_scene_handler;
+
+  ON_CALL(sync_service_, GetUserActionableError())
+      .WillByDefault(Return(syncer::SyncService::UserActionableError::kNone));
+  mediator_.syncService = &sync_service_;
+  mediator_.hasSettingsBlueDot = false;
+  mediator_.model = model_;
+
+  OverflowMenuDestination* settings_destination =
+      GetDestination(kToolsMenuSettingsId);
+  ASSERT_NE(nil, settings_destination);
+  ASSERT_EQ(BadgeTypeNone, settings_destination.badge);
+
+  OCMExpect([mock_scene_handler
+       showSettingsFromViewController:baseViewController_
+             hasDefaultBrowserBlueDot:NO
+      shouldShowLevelUpWalkthroughIPH:NO]);
+
+  settings_destination.handler();
+
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that tapping the Settings destination forwards
+// `hasDefaultBrowserBlueDot:NO` when an identity error badge overrides the
+// default browser blue dot.
+TEST_F(OverflowMenuMediatorTest,
+       TestOpenSettingsDoesNotForwardBlueDotWhenOverriddenByIdentityError) {
+  CreateMediator(/*incognito=*/NO);
+
+  id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+  mediator_.sceneHandler = mock_scene_handler;
+
+  ON_CALL(sync_service_, GetUserActionableError())
+      .WillByDefault(
+          Return(syncer::SyncService::UserActionableError::kNeedsPassphrase));
+  mediator_.syncService = &sync_service_;
+  mediator_.hasSettingsBlueDot = true;
+  mediator_.model = model_;
+
+  OverflowMenuDestination* settings_destination =
+      GetDestination(kToolsMenuSettingsId);
+  ASSERT_NE(nil, settings_destination);
+  ASSERT_EQ(BadgeTypeError, settings_destination.badge);
+
+  OCMExpect([mock_scene_handler
+       showSettingsFromViewController:baseViewController_
+             hasDefaultBrowserBlueDot:NO
+      shouldShowLevelUpWalkthroughIPH:NO]);
+
+  settings_destination.handler();
+
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
 // Tests that the destinations are still promoted when there is no usage
 // history ranking.
 TEST_F(OverflowMenuMediatorTest,
@@ -1632,162 +1760,6 @@ TEST_F(OverflowMenuMediatorTest, TestReadingModeMenu) {
   ASSERT_TRUE(HasItem(kToolsMenuReadingListId, /*enabled=*/YES));
 }
 
-// Tests that the Customize Home Page item is shown on the NTP when the
-// kOverflowMenuHomeCustomizationEntrypoint feature is enabled.
-TEST_F(OverflowMenuMediatorTest, TestCustomizeHomePageShownOnNTP) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      /*enabled_features=*/{kChromeNextIa, kOverflowMenuNTPRefactor,
-                            kOverflowMenuHomeCustomizationEntrypoint},
-      /*disabled_features=*/{});
-
-  navigation_item_->SetURL(GURL("chrome://newtab"));
-
-  CreateMediator(/*incognito=*/NO);
-  SetUpActiveWebState();
-  mediator_.webStateList = browser_->GetWebStateList();
-
-  // Force model update.
-  mediator_.model = model_;
-
-  EXPECT_TRUE(HasItem(kToolsMenuCustomizeHomePageId, /*enabled=*/YES));
-}
-
-// Tests that the Customize Home Page item has a preview image.
-TEST_F(OverflowMenuMediatorTest, TestCustomizeHomePageHasPreviewImage) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      /*enabled_features=*/{kChromeNextIa, kOverflowMenuNTPRefactor,
-                            kOverflowMenuHomeCustomizationEntrypoint},
-      /*disabled_features=*/{});
-
-  navigation_item_->SetURL(GURL("chrome://newtab"));
-
-  CreateMediator(/*incognito=*/NO);
-  SetUpActiveWebState();
-  mediator_.webStateList = browser_->GetWebStateList();
-  mediator_.backgroundCustomizationService =
-      HomeBackgroundCustomizationServiceFactory::GetForProfile(
-          personal_profile_);
-
-  // Force model update.
-  mediator_.model = model_;
-
-  OverflowMenuAction* customizeAction = nil;
-  for (OverflowMenuActionGroup* group in mediator_.model.actionGroups) {
-    for (OverflowMenuAction* action in group.actions) {
-      if ([action.accessibilityIdentifier
-              isEqualToString:kToolsMenuCustomizeHomePageId]) {
-        customizeAction = action;
-        break;
-      }
-    }
-  }
-
-  ASSERT_NE(nil, customizeAction);
-  EXPECT_NE(nil, customizeAction.previewImage);
-  EXPECT_NE(nil, customizeAction.fallbackPreviewImage);
-}
-
-// Tests that the Customize Home Page item has a fallback preview image when the
-// custom background has a value but cache is empty.
-TEST_F(OverflowMenuMediatorTest,
-       TestCustomizeHomePageHasPreviewImageWithCustomBackgroundFallback) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      /*enabled_features=*/{kChromeNextIa, kOverflowMenuNTPRefactor,
-                            kOverflowMenuHomeCustomizationEntrypoint},
-      /*disabled_features=*/{});
-
-  navigation_item_->SetURL(GURL("chrome://newtab"));
-
-  CreateMediator(/*incognito=*/NO);
-  SetUpActiveWebState();
-  mediator_.webStateList = browser_->GetWebStateList();
-
-  HomeBackgroundCustomizationService* backgroundCustomizationService =
-      HomeBackgroundCustomizationServiceFactory::GetForProfile(
-          personal_profile_);
-  backgroundCustomizationService->SetCurrentBackground(
-      GURL("https://example.com/bg.jpg"), GURL("https://example.com/thumb.jpg"),
-      "attribution1", "attribution2", GURL("https://example.com/action"),
-      "collection");
-
-  mediator_.backgroundCustomizationService = backgroundCustomizationService;
-  mediator_.userUploadedImageManager =
-      UserUploadedImageManagerFactory::GetForProfile(personal_profile_);
-  image_fetcher::MockImageFetcher mockImageFetcher;
-  EXPECT_CALL(mockImageFetcher, FetchImageAndData_(_, _, _, _))
-      .Times(testing::AtLeast(1))
-      .WillRepeatedly(
-          [](const GURL& image_url,
-             image_fetcher::ImageDataFetcherCallback* image_data_callback,
-             image_fetcher::ImageFetcherCallback* image_callback,
-             image_fetcher::ImageFetcherParams params) {
-            std::move(*image_callback)
-                .Run(gfx::Image(), image_fetcher::RequestMetadata());
-          });
-  mediator_.imageFetcher = &mockImageFetcher;
-
-  // Force model update.
-  mediator_.model = model_;
-
-  OverflowMenuAction* customizeAction = nil;
-  for (OverflowMenuActionGroup* group in mediator_.model.actionGroups) {
-    for (OverflowMenuAction* action in group.actions) {
-      if ([action.accessibilityIdentifier
-              isEqualToString:kToolsMenuCustomizeHomePageId]) {
-        customizeAction = action;
-        break;
-      }
-    }
-  }
-
-  ASSERT_NE(nil, customizeAction);
-  EXPECT_EQ(nil, customizeAction.previewImage);
-}
-
-// Tests that the Customize Home Page item is NOT shown on a regular web page
-// even when the kOverflowMenuHomeCustomizationEntrypoint feature is enabled.
-TEST_F(OverflowMenuMediatorTest, TestCustomizeHomePageNotShownOnWebPage) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      /*enabled_features=*/{kChromeNextIa, kOverflowMenuNTPRefactor,
-                            kOverflowMenuHomeCustomizationEntrypoint},
-      /*disabled_features=*/{});
-
-  navigation_item_->SetURL(GURL("https://chromium.org"));
-
-  CreateMediator(/*incognito=*/NO);
-  SetUpActiveWebState();
-  mediator_.webStateList = browser_->GetWebStateList();
-
-  // Force model update.
-  mediator_.model = model_;
-
-  EXPECT_FALSE(HasItem(kToolsMenuCustomizeHomePageId, /*enabled=*/YES));
-}
-
-// Tests that the Customize Home Page item is NOT shown on an incognito NTP.
-TEST_F(OverflowMenuMediatorTest, TestCustomizeHomePageNotShownInIncognito) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      /*enabled_features=*/{kChromeNextIa, kOverflowMenuNTPRefactor,
-                            kOverflowMenuHomeCustomizationEntrypoint},
-      /*disabled_features=*/{});
-
-  navigation_item_->SetURL(GURL("chrome://newtab"));
-
-  CreateMediator(/*incognito=*/YES);
-  SetUpActiveWebState();
-  mediator_.webStateList = browser_->GetWebStateList();
-
-  // Force model update.
-  mediator_.model = model_;
-
-  EXPECT_FALSE(HasItem(kToolsMenuCustomizeHomePageId, /*enabled=*/YES));
-}
-
 // Tests that startAskGemini triggers the generalized Gemini entry flow command.
 TEST_F(OverflowMenuMediatorTest,
        TestStartAskGeminiTriggersGeneralizedEntryFlow) {
@@ -1823,8 +1795,8 @@ TEST_F(OverflowMenuMediatorTest,
 
   [mediator_ startAskGemini];
 
-  [mockPopupMenuHandler verify];
-  [mockGeminiHandler verify];
+  EXPECT_OCMOCK_VERIFY(mockPopupMenuHandler);
+  EXPECT_OCMOCK_VERIFY(mockGeminiHandler);
 }
 
 // Test that the identity action displays the AI tier ring and Google
@@ -1834,7 +1806,7 @@ TEST_F(OverflowMenuMediatorTest,
 TEST_F(OverflowMenuMediatorTest,
        TestIdentityActionShowsAITierRingWhenEligibleAndNoError) {
   base::test::ScopedFeatureList scoped_feature_list(
-      kAiSubscriptionAvatarRingFollowupIOS);
+      {kAiSubscriptionAvatarRingFollowupIOS, kAiSubscriptionAvatarRingIOS});
 
   personal_profile_->GetPrefs()->SetInteger(
       subscription_eligibility::prefs::kAiSubscriptionTier, 1);
@@ -1889,4 +1861,395 @@ TEST_F(OverflowMenuMediatorTest,
   sync_service->FireStateChanged();
   EXPECT_TRUE(identity_action.showsAITierRing);
   EXPECT_NSEQ(expected_label, identity_action.customAccessibilityLabel);
+}
+
+// Tests that `ShouldTriggerHelpUI()` for `kIPHBadgedReaderModeFeature` is not
+// called when Reader mode is disabled for the current page (such as a non-HTML
+// page).
+TEST_F(OverflowMenuMediatorTest,
+       TestBadgedReaderModeNotTriggeredWhenReaderModeDisabled) {
+  // Simulate the current page not being an HTML page.
+  web_state_->SetCurrentURL(GURL("https://chromium.test"));
+  web_state_->SetContentIsHTML(false);
+
+  CreateMediator(/*incognito=*/NO);
+  SetUpActiveWebState();
+  SetUpReadingMode(/*active=*/false);
+  mediator_.webStateList = browser_->GetWebStateList();
+  // Expect the Reader mode IPH to never be queried.
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(testing::Ref(
+                            feature_engagement::kIPHBadgedReaderModeFeature)))
+      .Times(0);
+  mediator_.engagementTracker = &tracker_;
+
+  // Simulate the overflow menu being opened, which populates the model.
+  mediator_.model = model_;
+
+  OverflowMenuAction* reader_mode_action = GetAction(kToolsMenuReaderMode);
+  ASSERT_NE(nil, reader_mode_action);
+  EXPECT_FALSE(reader_mode_action.enabled);
+  EXPECT_FALSE(reader_mode_action.displayNewLabelIcon);
+}
+
+// Tests that the Reader mode action displays the "New" badge and calls
+// `Dismissed()` for `kIPHBadgedReaderModeFeature` when Reader mode is enabled
+// for the current page and `ShouldTriggerHelpUI()` returns `true`.
+TEST_F(OverflowMenuMediatorTest,
+       TestBadgedReaderModeTriggeredAndDismissedWhenReaderModeEnabled) {
+  // Simulate the current page being an HTML page.
+  web_state_->SetCurrentURL(GURL("https://chromium.test"));
+  web_state_->SetContentIsHTML(true);
+
+  CreateMediator(/*incognito=*/NO);
+  SetUpActiveWebState();
+  SetUpReadingMode(/*active=*/false);
+  mediator_.webStateList = browser_->GetWebStateList();
+  // Expect the Reader mode IPH to be triggered once and then dismissed.
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(false));
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(testing::Ref(
+                            feature_engagement::kIPHBadgedReaderModeFeature)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(
+      tracker_,
+      Dismissed(testing::Ref(feature_engagement::kIPHBadgedReaderModeFeature)))
+      .Times(1);
+  mediator_.engagementTracker = &tracker_;
+
+  // Simulate the overflow menu being opened, which populates the model.
+  mediator_.model = model_;
+
+  OverflowMenuAction* reader_mode_action = GetAction(kToolsMenuReaderMode);
+  ASSERT_NE(nil, reader_mode_action);
+  EXPECT_TRUE(reader_mode_action.enabled);
+  EXPECT_TRUE(reader_mode_action.displayNewLabelIcon);
+}
+
+// Tests that reload and stop actions in the overflow menu are disabled while
+// the active tab is `kActorControlled`, and update live across
+// `kUserControlled` and `kInactive` transitions while the menu remains open.
+TEST_F(OverflowMenuMediatorTest, TestReloadAndStopDisabledWhenActorControlled) {
+  SetUpActiveWebState();
+  WebNavigationBrowserAgent::CreateForBrowser(browser_.get());
+  ActorTabHelper::CreateForWebState(web_state_);
+  ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state_);
+  ASSERT_NE(nullptr, actor_tab_helper);
+
+  // Force compact width so the reload/stop action appears in the overflow menu.
+  baseViewController_.traitOverrides.horizontalSizeClass =
+      UIUserInterfaceSizeClassCompact;
+  baseViewController_.traitOverrides.verticalSizeClass =
+      UIUserInterfaceSizeClassRegular;
+
+  web_state_->SetLoading(false);
+  CreateMediator(/*incognito=*/NO);
+  mediator_.webStateList = browser_->GetWebStateList();
+  mediator_.navigationAgent =
+      WebNavigationBrowserAgent::FromBrowser(browser_.get());
+  mediator_.model = model_;
+
+  OverflowMenuAction* reload_action = GetAction(kToolsMenuReload);
+  ASSERT_NE(nil, reload_action);
+  EXPECT_TRUE(reload_action.enabled);
+
+  // Entering `kActorControlled` disables the reload action live.
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  EXPECT_FALSE(reload_action.enabled);
+
+  // Starting a page load while `kActorControlled` shows a disabled stop action.
+  web_state_->SetLoading(true);
+  OverflowMenuAction* stop_action = GetAction(kToolsMenuStop);
+  ASSERT_NE(nil, stop_action);
+  EXPECT_FALSE(stop_action.enabled);
+
+  // Pausing (`kUserControlled`) re-enables the stop action live.
+  actor_tab_helper->SetControlState(actor::ActorControlState::kUserControlled);
+  EXPECT_TRUE(stop_action.enabled);
+
+  // Finishing load while `kUserControlled` shows an enabled reload action.
+  web_state_->SetLoading(false);
+  reload_action = GetAction(kToolsMenuReload);
+  ASSERT_NE(nil, reload_action);
+  EXPECT_TRUE(reload_action.enabled);
+
+  // Resuming actuation disables reload again, and `kInactive` restores it.
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  EXPECT_FALSE(reload_action.enabled);
+
+  actor_tab_helper->SetControlState(actor::ActorControlState::kInactive);
+  EXPECT_TRUE(reload_action.enabled);
+}
+
+// Tests that the Enterprise managed footer does not retain the mediator and
+// its handler is a no-op both after `-disconnect` and after deallocation.
+TEST_F(OverflowMenuMediatorTest, TestEnterpriseFooterDisconnectAndDealloc) {
+  FakeSystemIdentity* fake_system_identity =
+      [FakeSystemIdentity fakeManagedIdentity];
+  TestProfileIOS* managed_profile =
+      AddManagedProfileWithBuilder(profile_manager_, fake_system_identity);
+  AuthenticationService* authentication_service =
+      AuthenticationServiceFactory::GetForProfile(managed_profile);
+  ASSERT_TRUE(authentication_service->HasPrimaryIdentityManaged());
+
+  id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+  id mock_popup_menu_handler =
+      OCMStrictProtocolMock(@protocol(PopupMenuCommands));
+
+  __weak OverflowMenuMediator* weak_mediator = nil;
+  OverflowMenuFooter* footer = nil;
+  @autoreleasepool {
+    CreateMediator(/*incognito=*/NO);
+    weak_mediator = mediator_;
+    mediator_.authenticationService = authentication_service;
+    mediator_.sceneHandler = mock_scene_handler;
+    mediator_.popupMenuHandler = mock_popup_menu_handler;
+    mediator_.model = model_;
+
+    footer = GetFooter(kTextMenuEnterpriseInfo);
+    ASSERT_NE(nil, footer);
+
+    [mediator_ disconnect];
+    footer.handler();
+    mediator_ = nil;
+  }
+  EXPECT_EQ(nil, weak_mediator);
+
+  footer.handler();
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+  EXPECT_OCMOCK_VERIFY(mock_popup_menu_handler);
+}
+
+// Tests that the Family Link managed footer does not retain the mediator and
+// its handler is a no-op both after `-disconnect` and after deallocation.
+TEST_F(OverflowMenuMediatorTest, TestFamilyLinkFooterDisconnectAndDealloc) {
+  SignInPrimaryAccountWithSupervisionStatus(/*is_supervised=*/true);
+  SetUpActiveWebState();
+
+  id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+  id mock_popup_menu_handler =
+      OCMStrictProtocolMock(@protocol(PopupMenuCommands));
+
+  __weak OverflowMenuMediator* weak_mediator = nil;
+  OverflowMenuFooter* footer = nil;
+  @autoreleasepool {
+    CreateMediator(/*incognito=*/NO);
+    weak_mediator = mediator_;
+    mediator_.webStateList = browser_->GetWebStateList();
+    mediator_.sceneHandler = mock_scene_handler;
+    mediator_.popupMenuHandler = mock_popup_menu_handler;
+    mediator_.model = model_;
+
+    footer = GetFooter(kTextMenuFamilyLinkInfo);
+    ASSERT_NE(nil, footer);
+
+    [mediator_ disconnect];
+    footer.handler();
+    mediator_ = nil;
+  }
+  EXPECT_EQ(nil, weak_mediator);
+
+  footer.handler();
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+  EXPECT_OCMOCK_VERIFY(mock_popup_menu_handler);
+}
+
+// Tests that invoking the Reload action handler after `-disconnect` is a no-op
+// and does not crash.
+TEST_F(OverflowMenuMediatorTest, TestReloadHandlerAfterDisconnectDoesNotCrash) {
+  SetUpActiveWebState();
+  WebNavigationBrowserAgent::CreateForBrowser(browser_.get());
+
+  // Force compact width so the reload action appears in the overflow menu.
+  baseViewController_.traitOverrides.horizontalSizeClass =
+      UIUserInterfaceSizeClassCompact;
+  baseViewController_.traitOverrides.verticalSizeClass =
+      UIUserInterfaceSizeClassRegular;
+
+  web_state_->SetLoading(false);
+  CreateMediator(/*incognito=*/NO);
+  id mock_popup_menu_handler =
+      OCMStrictProtocolMock(@protocol(PopupMenuCommands));
+  mediator_.popupMenuHandler = mock_popup_menu_handler;
+  mediator_.webStateList = browser_->GetWebStateList();
+  mediator_.navigationAgent =
+      WebNavigationBrowserAgent::FromBrowser(browser_.get());
+  mediator_.model = model_;
+
+  OverflowMenuAction* reload_action = GetAction(kToolsMenuReload);
+  ASSERT_NE(nil, reload_action);
+
+  [mediator_ disconnect];
+
+  reload_action.handler();
+  EXPECT_OCMOCK_VERIFY(mock_popup_menu_handler);
+}
+
+// Tests that `-disconnect` clears C++ service pointers while preserving
+// `baseViewController` and command handlers read after `-dismissMenu`.
+TEST_F(OverflowMenuMediatorTest, TestDisconnectCleanup) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(kChromeNextIa);
+
+  UIViewController* base_view_controller = [[UIViewController alloc] init];
+  id mock_scene_handler = OCMProtocolMock(@protocol(SceneCommands));
+
+  CreateMediator(/*incognito=*/NO);
+  mediator_.sceneHandler = mock_scene_handler;
+  mediator_.baseViewController = base_view_controller;
+
+  ASSERT_NE(nullptr, mediator_.identityAvatarProvider);
+
+  [mediator_ disconnect];
+  EXPECT_EQ(nullptr, mediator_.identityAvatarProvider);
+  EXPECT_EQ(base_view_controller, mediator_.baseViewController);
+  EXPECT_EQ(mock_scene_handler, mediator_.sceneHandler);
+}
+
+// Tests that only the destination default browser promo is shown when the
+// destination promo type is enabled, and that the promo is dismissed once.
+TEST_F(OverflowMenuMediatorTest, DefaultBrowserPromoShowsOnlyDestination) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeatureWithParameters(
+      kDefaultBrowserPromoOverflowMenu,
+      {{kDefaultBrowserPromoOverflowMenuTypeParam, "0"}});
+  ClearDefaultBrowserPromoData();
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(true));
+  EXPECT_CALL(tracker_, Dismissed(_)).Times(testing::AnyNumber());
+  EXPECT_CALL(
+      tracker_,
+      Dismissed(testing::Ref(
+          feature_engagement::
+              kIPHiOSPromoOverflowMenuDestinationDefaultBrowserFeature)))
+      .Times(1);
+
+  CreateMediator(/*incognito=*/NO);
+  mediator_.engagementTracker = &tracker_;
+  mediator_.model = model_;
+
+  EXPECT_NE(nil, GetDestination(kToolsMenuDefaultBrowserId));
+  EXPECT_EQ(nil, GetAction(kToolsMenuDefaultBrowserId));
+
+  // Disconnects while `kDefaultBrowserPromoOverflowMenu` is still enabled, as
+  // dismissing the promo requires the feature.
+  [mediator_ disconnect];
+}
+
+// Tests that only the shortcut default browser promo is shown when the
+// shortcuts promo type is enabled, and that the promo is dismissed once.
+TEST_F(OverflowMenuMediatorTest, DefaultBrowserPromoShowsOnlyShortcut) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeatureWithParameters(
+      kDefaultBrowserPromoOverflowMenu,
+      {{kDefaultBrowserPromoOverflowMenuTypeParam, "1"}});
+  ClearDefaultBrowserPromoData();
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(true));
+  EXPECT_CALL(tracker_, Dismissed(_)).Times(testing::AnyNumber());
+  EXPECT_CALL(tracker_,
+              Dismissed(testing::Ref(
+                  feature_engagement::
+                      kIPHiOSPromoOverflowMenuShortcutsDefaultBrowserFeature)))
+      .Times(1);
+
+  CreateMediator(/*incognito=*/NO);
+  mediator_.engagementTracker = &tracker_;
+  mediator_.model = model_;
+
+  EXPECT_NE(nil, GetAction(kToolsMenuDefaultBrowserId));
+  EXPECT_EQ(nil, GetDestination(kToolsMenuDefaultBrowserId));
+
+  // Disconnects while `kDefaultBrowserPromoOverflowMenu` is still enabled, as
+  // dismissing the promo requires the feature.
+  [mediator_ disconnect];
+}
+
+// Tests that both the destination and shortcut default browser promos are shown
+// when the `kBoth` promo type is enabled, and that each FET feature is
+// triggered and dismissed once.
+TEST_F(OverflowMenuMediatorTest, DefaultBrowserPromoShowsBoth) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeatureWithParameters(
+      kDefaultBrowserPromoOverflowMenu,
+      {{kDefaultBrowserPromoOverflowMenuTypeParam, "2"}});
+  ClearDefaultBrowserPromoData();
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(true));
+  EXPECT_CALL(
+      tracker_,
+      ShouldTriggerHelpUI(testing::Ref(
+          feature_engagement::
+              kIPHiOSPromoOverflowMenuDestinationDefaultBrowserFeature)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(tracker_,
+              ShouldTriggerHelpUI(testing::Ref(
+                  feature_engagement::
+                      kIPHiOSPromoOverflowMenuShortcutsDefaultBrowserFeature)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(tracker_, Dismissed(_)).Times(testing::AnyNumber());
+  EXPECT_CALL(
+      tracker_,
+      Dismissed(testing::Ref(
+          feature_engagement::
+              kIPHiOSPromoOverflowMenuDestinationDefaultBrowserFeature)))
+      .Times(1);
+  EXPECT_CALL(tracker_,
+              Dismissed(testing::Ref(
+                  feature_engagement::
+                      kIPHiOSPromoOverflowMenuShortcutsDefaultBrowserFeature)))
+      .Times(1);
+
+  CreateMediator(/*incognito=*/NO);
+  mediator_.engagementTracker = &tracker_;
+  mediator_.model = model_;
+
+  EXPECT_NE(nil, GetDestination(kToolsMenuDefaultBrowserId));
+  EXPECT_NE(nil, GetAction(kToolsMenuDefaultBrowserId));
+
+  // Disconnects while `kDefaultBrowserPromoOverflowMenu` is still enabled, as
+  // dismissing the promo requires the feature.
+  [mediator_ disconnect];
+}
+
+// Tests that when the `kBoth` promo type is enabled, each placement's FET
+// eligibility is evaluated and dismissed independently.
+TEST_F(OverflowMenuMediatorTest,
+       DefaultBrowserPromoBothUsesIndependentEligibility) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeatureWithParameters(
+      kDefaultBrowserPromoOverflowMenu,
+      {{kDefaultBrowserPromoOverflowMenuTypeParam, "2"}});
+  ClearDefaultBrowserPromoData();
+  EXPECT_CALL(tracker_, ShouldTriggerHelpUI(_)).WillRepeatedly(Return(true));
+  EXPECT_CALL(
+      tracker_,
+      ShouldTriggerHelpUI(testing::Ref(
+          feature_engagement::
+              kIPHiOSPromoOverflowMenuDestinationDefaultBrowserFeature)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(tracker_,
+              ShouldTriggerHelpUI(testing::Ref(
+                  feature_engagement::
+                      kIPHiOSPromoOverflowMenuShortcutsDefaultBrowserFeature)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(tracker_, Dismissed(_)).Times(testing::AnyNumber());
+  EXPECT_CALL(
+      tracker_,
+      Dismissed(testing::Ref(
+          feature_engagement::
+              kIPHiOSPromoOverflowMenuDestinationDefaultBrowserFeature)))
+      .Times(0);
+  EXPECT_CALL(tracker_,
+              Dismissed(testing::Ref(
+                  feature_engagement::
+                      kIPHiOSPromoOverflowMenuShortcutsDefaultBrowserFeature)))
+      .Times(1);
+
+  CreateMediator(/*incognito=*/NO);
+  mediator_.engagementTracker = &tracker_;
+  mediator_.model = model_;
+
+  EXPECT_EQ(nil, GetDestination(kToolsMenuDefaultBrowserId));
+  EXPECT_NE(nil, GetAction(kToolsMenuDefaultBrowserId));
+
+  // Disconnects while `kDefaultBrowserPromoOverflowMenu` is still enabled, as
+  // dismissing the promo requires the feature.
+  [mediator_ disconnect];
 }

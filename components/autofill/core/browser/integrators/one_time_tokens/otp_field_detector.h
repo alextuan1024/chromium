@@ -20,7 +20,8 @@ class AutofillField;
 class FormFieldData;
 class FormStructure;
 
-// Utility class to observe if a `WebContents` (with all of its frames)
+// Utility class to observe if a `WebContents` (across its active, non-embedded
+// frames)
 // - moves from having 0 OTP fields to >0 OTP fields (only focusable fields are
 //   considered)
 // - moves from having >0 OTP fields to 0 OTP fields
@@ -41,34 +42,35 @@ class OtpFieldDetector : public AutofillManager::Observer {
   ~OtpFieldDetector() override;
 
   // Registers a callback that is called when a `WebContents` transitions from 0
-  // OTP fields to >0 OTP fields, where OTP fields are considered across all
-  // frames.
+  // OTP fields to >0 OTP fields across its active, non-embedded frames.
   [[nodiscard]] base::CallbackListSubscription
   RegisterOtpFieldsDetectedCallback(OtpFieldsDetectedCallback callback);
 
   // Registers a callback that is called when a `WebContents`
-  // - transitions from >0 OTP fields to 0 OTP fields, where OTP fields are
-  //   considered across all frames.
+  // - transitions from >0 OTP fields to 0 OTP fields across its active,
+  //   non-embedded frames.
   // - observes an OTP form submission.
   // May be called twice in case a page has two OTP fields, one is submitted and
   // the other is removed.
   [[nodiscard]] base::CallbackListSubscription
   RegisterOtpFieldsSubmittedCallback(OtpFieldsSubmittedCallback callback);
 
-  // Returns whether at present any frame of the `WebContents` contains at least
-  // one OTP field.
+  // Returns whether at present any active, non-embedded frame of the
+  // `WebContents` contains at least one OTP field.
   bool IsOtpFieldPresent() const;
 
   // Returns true if `field` is a focusable `ONE_TIME_CODE` field in `form` that
-  // is not a password input and is same-site with the main frame's origin.
+  // is not a password input, has a cryptographic origin, and is same-site with
+  // a cryptographic main frame origin.
   [[nodiscard]] static bool IsOtpField(const FormStructure& form,
                                        const AutofillField& field);
   [[nodiscard]] static bool IsOtpField(const FormStructure& form,
                                        const FormFieldData& field);
 
-  // Returns true if the `form` contains at least one focusable `ONE_TIME_CODE`
-  // field that is not a password input, and all `ONE_TIME_CODE` fields in the
-  // `form` are same-site with the main frame's origin.
+  // Returns true if the `form` has a cryptographic main frame origin and
+  // contains at least one focusable `ONE_TIME_CODE` field that is not a
+  // password input, has a cryptographic origin, and is same-site with the main
+  // frame's origin.
   [[nodiscard]] static bool IsOtpForm(const FormStructure& form);
 
   // AutofillManager::Observer:
@@ -80,8 +82,7 @@ class OtpFieldDetector : public AutofillManager::Observer {
   // `UNKNOWN_TYPE`, we temporarily report the presence of an OTP.
   void OnFieldTypesDetermined(AutofillManager& manager,
                               FormGlobalId form,
-                              FieldTypeSource source,
-                              bool small_forms_were_parsed) override;
+                              FieldTypeSource source) override;
   // We use `OnAfterFormsSeen` in addition to `OnAfterFormSubmitted` to identify
   // the removal of forms because it's possible that an OTP form is removed
   // from the DOM (because it became irrelevant) w/o being submitted.

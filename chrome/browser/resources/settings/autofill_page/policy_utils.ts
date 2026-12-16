@@ -12,6 +12,7 @@ export enum AutofillPolicyDataCategory {
   IDENTITY_DOCS = 'identity_docs',
   TRAVEL = 'travel',
   SHOPPING = 'shopping',
+  DEALS_AND_REWARDS = 'deals_and_rewards',
 }
 // LINT.ThenChange(//components/autofill/core/browser/permissions/autofill_policy_service.cc:AutofillPolicyDataCategory)
 
@@ -37,11 +38,12 @@ export function isTypeGloballyBlocked(
       !Array.isArray(typesBlockedPref.value)) {
     return false;
   }
-  return typesBlockedPref.value.some(
-      (entry: TypesBlockedEntry) => entry && entry.url_pattern === '*' &&
-          entry.blocked_types && Array.isArray(entry.blocked_types) &&
-          (entry.blocked_types.includes(category) ||
-           entry.blocked_types.includes('all')));
+  return typesBlockedPref.value.some((entry: TypesBlockedEntry) => {
+    return entry && entry.url_pattern === '*' && entry.blocked_types &&
+        Array.isArray(entry.blocked_types) &&
+        (entry.blocked_types.includes(category) ||
+         entry.blocked_types.includes('all'));
+  });
 }
 
 /**

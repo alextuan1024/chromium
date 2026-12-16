@@ -14,6 +14,7 @@
 #include "android_webview/browser/gfx/task_queue_webview.h"
 #include "android_webview/common/aw_features.h"
 #include "android_webview/common/crash_reporter/crash_keys.h"
+#include "android_webview/common/gfx/aw_gr_context_options_provider.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/functional/callback_helpers.h"
@@ -32,7 +33,9 @@
 #include "ui/gfx/geometry/size.h"
 #include "ui/gl/gl_bindings.h"
 #include "ui/gl/gl_context.h"
+#include "ui/gl/gl_display.h"
 #include "ui/gl/gl_share_group.h"
+#include "ui/gl/gl_surface.h"
 #include "ui/gl/gl_surface_egl.h"
 #include "ui/gl/gl_switches.h"
 #include "ui/gl/gl_utils.h"
@@ -44,6 +47,14 @@ namespace {
 
 using GLSurfaceContextPair =
     std::pair<scoped_refptr<gl::GLSurface>, scoped_refptr<gl::GLContext>>;
+
+const AwGrContextOptionsProvider* GetGrContextOptionsProvider() {
+  // AwGrContextOptionsProvider is stateless, and SharedContextState stores a
+  // raw pointer to it. Keep a process-lifetime instance so the pointer cannot
+  // dangle when a shared SharedContextState outlives the first WebView.
+  static base::NoDestructor<AwGrContextOptionsProvider> provider;
+  return provider.get();
+}
 
 GLSurfaceContextPair GetRealContextForVulkan() {
   static base::NoDestructor<base::WeakPtr<gl::GLSurface>> cached_surface;
@@ -96,18 +107,13 @@ scoped_refptr<gpu::SharedContextState> CreateSharedContextStateHelper(
           ->gpu_feature_info()
           .enabled_gpu_driver_bug_workarounds);
 
-  // The SharedContextState expect to receive a GLSurface that was used to
-  // create the GLContext. In case of Vulkan, a GLContext is passed, but
-  // |gl_surface| is a AWGLSurface, which wraps the real GLSurface that was
-  // used to create a context.
-  scoped_refptr<gl::GLSurface> gl_surface_for_scs;
+  bool context_made_current = true;
   if (!enable_vulkan ||
       !base::FeatureList::IsEnabled(::features::kSkipDisabledGLContextOnDrDC)) {
     // If failed to create real context for vulkan, just fallback to using
     // GLNonOwnedContext instead of crashing.
     if (enable_vulkan && real_context.second) {
       gl_context = std::move(real_context.second);
-      gl_surface_for_scs = std::move(real_context.first);
     } else {
       auto share_group = base::MakeRefCounted<gl::GLShareGroup>();
       gl::GLContextAttribs attribs;
@@ -129,31 +135,43 @@ scoped_refptr<gpu::SharedContextState> CreateSharedContextStateHelper(
 #endif
       gl_context =
           gl::init::CreateGLContext(share_group.get(), gl_surface, attribs);
-      gl_context->MakeCurrent(gl_surface);
-      gl_surface_for_scs = gl_surface;
+      if (gl_context) {
+        context_made_current = gl_context->MakeCurrent(gl_surface);
+      } else {
+        context_made_current = false;
+      }
     }
   }
 
-  auto* share_group = gl_context ? gl_context->share_group() : nullptr;
   // Context loss is checked and handled on RenderThread in
   // HardwareRenderer::CrashOnContextLoss(), so no immediate OnContextLost
   // callback handler is required here.
   auto shared_context_state = base::MakeRefCounted<gpu::SharedContextState>(
-      share_group, std::move(gl_surface_for_scs), std::move(gl_context),
-      /*use_virtualized_gl_contexts=*/false, base::DoNothing(),
+      std::move(gl_context), /*use_virtualized_gl_contexts=*/false,
+      base::DoNothing(),
       GpuServiceWebView::GetInstance()->gpu_preferences().gr_context_type,
       vulkan_context_provider, /*dawn_context_provider=*/nullptr,
       /*peak_memory_monitor=*/nullptr,
       /*direct_rendering_display_compositor_enabled=*/false,
       /*created_on_compositor_gpu_thread=*/false, gr_context_options_provider);
-  if (!enable_vulkan) {
-    shared_context_state->InitializeGL(
+  bool initialized = enable_vulkan || context_made_current;
+  if (initialized && !enable_vulkan) {
+    initialized = shared_context_state->InitializeGL(
         GpuServiceWebView::GetInstance()->gpu_preferences(), workarounds,
         GpuServiceWebView::GetInstance()->gpu_feature_info());
   }
 
-  shared_context_state->InitializeSkia(
-      GpuServiceWebView::GetInstance()->gpu_preferences(), workarounds);
+  if (initialized) {
+    initialized = shared_context_state->InitializeSkia(
+        GpuServiceWebView::GetInstance()->gpu_preferences(), workarounds);
+  }
+
+  if (!initialized && !shared_context_state->context_lost()) {
+    shared_context_state->MarkContextLost(
+        (!enable_vulkan && !context_made_current)
+            ? gpu::error::kMakeCurrentFailed
+            : gpu::error::kUnknown);
+  }
 
   return shared_context_state;
 }
@@ -224,18 +242,53 @@ scoped_refptr<gpu::SharedContextState> GetOrCreateSharedContextState(
           dummy_surface ? dummy_surface.get() : gl_surface,
           std::move(real_context));
 
-  *cached_shared_context_state = shared_context_state->GetWeakPtr();
-  cached_is_angle = is_angle;
+  if (!shared_context_state->context_lost()) {
+    *cached_shared_context_state = shared_context_state->GetWeakPtr();
+    cached_is_angle = is_angle;
+  }
   return shared_context_state;
+}
+
+// Destroys any allocated external-stencil GL resources on `gl_surface`,
+// bracketing ANGLE teardown with external context acquire/release. Returns true
+// if live GL teardown ran (which mutates raw GL bindings outside Skia's state
+// tracker).
+bool DestroyExternalStencilOnTeardown(
+    AwGLSurface* gl_surface,
+    gpu::SharedContextState* shared_context_state,
+    gl::GLSurface* default_surface,
+    bool has_context) {
+  if (!gl_surface->HasExternalStencilFramebuffer()) {
+    return false;
+  }
+  if (!gl_surface->is_angle()) {
+    gl_surface->DestroyExternalStencilFramebuffer(has_context);
+    return has_context;
+  }
+  // On ANGLE, ScopedAppGLStateRestoreImplAngle does not save/restore HWUI's
+  // native GL state; bracket raw GL teardown with ANGLE external context
+  // acquire/release so ANGLE syncs from and restores HWUI.
+  if (has_context && default_surface && default_surface->GetHandle() &&
+      shared_context_state->display()) {
+    eglAcquireExternalContextANGLE(
+        shared_context_state->display()->GetDisplay(),
+        default_surface->GetHandle());
+    gl_surface->DestroyExternalStencilFramebuffer(/*has_context=*/true);
+    eglReleaseExternalContextANGLE(
+        shared_context_state->display()->GetDisplay());
+    return true;
+  }
+  // Abandon GL handles without issuing GL calls when the context or surface is
+  // unavailable/lost.
+  gl_surface->DestroyExternalStencilFramebuffer(/*has_context=*/false);
+  return false;
 }
 
 }  // namespace
 
 OutputSurfaceProviderWebView::OutputSurfaceProviderWebView(
     AwVulkanContextProvider* vulkan_context_provider)
-    : vulkan_context_provider_(vulkan_context_provider),
-      aw_gr_context_options_provider_(
-          std::make_unique<AwGrContextOptionsProvider>()) {
+    : vulkan_context_provider_(vulkan_context_provider) {
   // Should be kept in sync with compositor_impl_android.cc.
   renderer_settings_.allow_antialiasing = false;
   renderer_settings_.highp_threshold_min = 2048;
@@ -254,28 +307,55 @@ OutputSurfaceProviderWebView::OutputSurfaceProviderWebView(
 }
 
 OutputSurfaceProviderWebView::~OutputSurfaceProviderWebView() {
-  if (gl_surface_) {
-    // We must destroy |gl_surface_| before |shared_context_state_|, so we will
-    // still have context. Note that with ANGLE we are not actually guaranteed
-    // to have a current context at this point, so ensure that it is current
-    // here (if not using ANGLE,
-    // RenderThreadManager::DestroyHardwareRendererOnRT() ensures that there is
-    // a current context via its creation of a ScopedAppGLStateRestoreImpl
-    // instance, which creates a placeholder context). NOTE:
-    // |shared_context_state_| holds a ref to surface, but it explicitly drops
-    // it before releasing the context.
-    if (gl_surface_->is_angle()) {
-      shared_context_state_->MakeCurrent(nullptr);
-    }
-    // Given this surface is held by gl::GLContext as a default surface,
-    // releasing it here doesn't result in destruction of the GL objects (namely
-    // the stencil buffer) when it's released. As a result, when the surface is
-    // finally destroyed (happens when the context that also holds that is
-    // destroyed), the stencil buffer is destroyed on a wrong context resulting
-    // in a no context crash. Thus, explicitly ask to destroy the fb here.
-    gl_surface_->DestroyExternalStencilFramebuffer();
-    gl_surface_.reset();
+  if (!gl_surface_) {
+    return;
   }
+  // We must destroy |gl_surface_| before |shared_context_state_|, so we will
+  // still have context. Note that with ANGLE we are not actually guaranteed
+  // to have a current context at this point, so ensure that it is current
+  // here (if not using ANGLE,
+  // RenderThreadManager::DestroyHardwareRendererOnRT() ensures that there is
+  // a current context via its creation of a ScopedAppGLStateRestoreImpl
+  // instance, which creates a placeholder context). NOTE:
+  // |shared_context_state_| holds a ref to surface, but it explicitly drops
+  // it before releasing the context.
+  if (shared_context_state_) {
+    gl::GLSurface* const default_surface =
+        shared_context_state_->context() ? shared_context_state_->surface()
+                                         : nullptr;
+    // Make `default_surface` current (rather than `gl_surface_`) so
+    // `last_current_surface_` cannot dangle once `gl_surface_` is destroyed,
+    // while keeping the context current for `~SharedContextState()` if this
+    // was the last reference.
+    const bool has_context =
+        !shared_context_state_->context_lost() &&
+        shared_context_state_->MakeCurrent(default_surface);
+    // Given this surface is held by gl::GLContext as a default surface,
+    // releasing it here doesn't result in destruction of the GL objects
+    // (namely the stencil buffer) when it's released. As a result, when the
+    // surface is finally destroyed (happens when the context that also holds
+    // that is destroyed), the stencil buffer is destroyed on a wrong context
+    // resulting in a no context crash. Thus, explicitly ask to destroy the fb
+    // here.
+    const bool destroyed_external_stencil = DestroyExternalStencilOnTeardown(
+        gl_surface_.get(), shared_context_state_.get(), default_surface,
+        has_context);
+    if (!shared_context_state_->HasOneRef() && has_context &&
+        destroyed_external_stencil) {
+      // DestroyExternalStencilFramebuffer() issues raw GL calls (e.g.
+      // glBindFramebuffer/glBindTexture) outside Skia's state tracker. When
+      // another WebView keeps `shared_context_state_` alive, reset Skia's GL
+      // state cache so surviving WebViews do not draw with stale bindings.
+      shared_context_state_->PessimisticallyResetGrContext();
+    }
+    if (shared_context_state_->context_lost() ||
+        default_surface != gl_surface_.get()) {
+      shared_context_state_->ReleaseCurrent(gl_surface_.get());
+    }
+  } else {
+    gl_surface_->DestroyExternalStencilFramebuffer(/*has_context=*/false);
+  }
+  gl_surface_.reset();
 }
 
 void OutputSurfaceProviderWebView::InitializeContext() {
@@ -305,17 +385,19 @@ void OutputSurfaceProviderWebView::InitializeContext() {
     DCHECK(result);
   }
 
+  const AwGrContextOptionsProvider* gr_context_options_provider =
+      GetGrContextOptionsProvider();
   if (base::FeatureList::IsEnabled(
           features::kWebViewSingleSharedContextState)) {
     shared_context_state_ = GetOrCreateSharedContextState(
-        vulkan_context_provider_, aw_gr_context_options_provider_.get(),
-        enable_vulkan_, gl_surface_.get(), std::move(real_context));
+        vulkan_context_provider_, gr_context_options_provider, enable_vulkan_,
+        gl_surface_.get(), std::move(real_context));
     return;
   }
 
   shared_context_state_ = CreateSharedContextStateHelper(
-      vulkan_context_provider_, aw_gr_context_options_provider_.get(),
-      enable_vulkan_, gl_surface_.get(), std::move(real_context));
+      vulkan_context_provider_, gr_context_options_provider, enable_vulkan_,
+      gl_surface_.get(), std::move(real_context));
 }
 
 std::unique_ptr<viz::DisplayCompositorMemoryAndTaskController>

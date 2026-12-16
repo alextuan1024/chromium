@@ -13,9 +13,12 @@
 #include "base/check_deref.h"
 #include "base/containers/to_vector.h"
 #include "base/test/gmock_callback_support.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/types/pass_key.h"
 #include "build/build_config.h"
+#include "components/autofill/core/browser/autofill_format_string.h"
 #include "components/autofill/core/browser/crowdsourcing/mock_autofill_crowdsourcing_manager.h"
 #include "components/autofill/core/browser/foundations/autofill_manager_test_api.h"
 #include "components/autofill/core/browser/foundations/mock_autofill_manager.h"
@@ -25,7 +28,9 @@
 #include "components/autofill/core/browser/foundations/test_autofill_manager_waiter.h"
 #include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
 #include "components/autofill/core/browser/integrators/custom_form_controls/custom_form_control_script_index.h"
+#include "components/autofill/core/browser/ml_model/autofill_ai/mock_autofill_ai_model_cache.h"
 #include "components/autofill/core/browser/ml_model/field_classification_model_handler.h"
+#include "components/autofill/core/browser/test_utils/autofill_form_test_util.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
 #include "components/autofill/core/common/autofill_constants.h"
 #include "components/autofill/core/common/autofill_features.h"
@@ -42,6 +47,7 @@ namespace autofill {
 namespace {
 
 using ::base::test::RunClosure;
+using ::base::test::RunOnceCallback;
 using ::testing::_;
 using ::testing::AtLeast;
 using ::testing::ElementsAre;
@@ -54,6 +60,7 @@ using ::testing::Pointee;
 using ::testing::Property;
 using ::testing::Ref;
 using ::testing::Return;
+using ::testing::SizeIs;
 using ::testing::StrictMock;
 using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
@@ -62,8 +69,9 @@ using FieldTypeSource = AutofillManager::Observer::FieldTypeSource;
 
 class MockAutofillDriver : public TestAutofillDriver {
  public:
-  explicit MockAutofillDriver(TestAutofillClient* client)
-      : TestAutofillDriver(client) {
+  MockAutofillDriver(TestAutofillClient* client,
+                     base::PassKey<TestAutofillDriverFactory> pass_key)
+      : TestAutofillDriver(client, pass_key) {
     ON_CALL(*this, TriggerFormExtractionInAllFrames)
         .WillByDefault([this](bool force,
                               base::OnceCallback<void(bool)>
@@ -81,10 +89,12 @@ class MockAutofillDriver : public TestAutofillDriver {
               TriggerFormExtractionInAllFrames,
               (bool, base::OnceCallback<void(bool)>),
               (override));
-  MOCK_METHOD(void,
-              LoadCustomFormControlScript,
-              (const std::string&),
-              (override));
+  MOCK_METHOD(
+      void,
+      LoadCustomFormControlScript,
+      (const std::string&,
+       base::OnceCallback<void(mojom::CustomFormControlOperationResult)>),
+      (override));
 };
 
 class MockFieldClassificationModelHandler
@@ -102,7 +112,6 @@ class MockFieldClassificationModelHandler
               GetModelPredictionsForForms,
               (std::vector<FormData>,
                const GeoIpCountryCode& client_country,
-               bool,
                base::OnceCallback<void(std::vector<ModelPredictions>)>),
               (override));
 };
@@ -136,12 +145,10 @@ auto HaveSameFormIdsAs(const std::vector<FormData>& forms) {
 }
 
 // Expects the calls triggered by OnFormsSeen().
-void OnFormsSeenWithExpectations(
-    MockAutofillManager& autofill_manager,
-    const std::vector<FormData>& updated_forms,
-    const std::vector<FormGlobalId>& removed_forms,
-    const std::vector<FormData>& expectation,
-    std::optional<size_t> expected_form_processed_calls = std::nullopt) {
+void OnFormsSeenWithExpectations(MockAutofillManager& autofill_manager,
+                                 const std::vector<FormData>& updated_forms,
+                                 const std::vector<FormGlobalId>& removed_forms,
+                                 const std::vector<FormData>& expectation) {
   const size_t num =
       std::min(updated_forms.size(),
                kAutofillManagerMaxFormCacheSize -
@@ -149,12 +156,11 @@ void OnFormsSeenWithExpectations(
   EXPECT_CALL(autofill_manager, ShouldParseForms)
       .Times(1)
       .WillOnce(Return(true));
-  EXPECT_CALL(autofill_manager, OnBeforeProcessParsedForms()).Times(num > 0);
-  // By default, `num` assumes each form is processed exactly once via local
-  // parsing. However, tests that simulate server parsing will override this
-  // expectation to expect additional calls.
-  EXPECT_CALL(autofill_manager, OnFormProcessed)
-      .Times(expected_form_processed_calls.value_or(num));
+  EXPECT_CALL(autofill_manager,
+              OnFieldTypesDeterminedImpl(
+                  SizeIs(num), FieldTypeSource::kHeuristicsOrAutocomplete,
+                  /*triggered_by_forms_seen=*/true))
+      .Times(num > 0);
   TestAutofillManagerWaiter waiter(autofill_manager,
                                    {AutofillManagerEvent::kFormsSeen});
   autofill_manager.OnFormsSeen(updated_forms, removed_forms,
@@ -172,7 +178,7 @@ class AutofillManagerTest
  public:
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
   }
 
   void TearDown() override { DestroyAutofillClient(); }
@@ -341,7 +347,7 @@ class AutofillManagerTest_ObserverCalls
  public:
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
     ON_CALL(autofill_manager(), ShouldParseForms).WillByDefault(Return(true));
     observation_.Observe(&autofill_manager());
   }
@@ -374,9 +380,8 @@ class AutofillManagerTest_ObserverCalls
     for (const FormGlobalId& form_id : form_ids) {
       EXPECT_CALL(
           observer(),
-          OnFieldTypesDetermined(m, form_id,
-                                 Eq(FieldTypeSource::kHeuristicsOrAutocomplete),
-                                 Eq(autofill_client().IsTabInActorMode())));
+          OnFieldTypesDetermined(
+              m, form_id, Eq(FieldTypeSource::kHeuristicsOrAutocomplete)));
     }
     autofill_manager().OnFormsSeen(forms, {},
                                    AutofillManagerTestApi::pass_key());
@@ -405,7 +410,10 @@ class AutofillManagerTest_ObserverCalls
 // OnAutofillManagerStateChanged() observer events.
 TEST_F(AutofillManagerTest_ObserverCalls, OnAutofillManagerStateChanged) {
   using enum AutofillManager::LifecycleState;
-  auto m = Ref(autofill_manager());
+  CreateAutofillDriver({.parent = &autofill_driver(0)});
+  observation().Reset();
+  observation().Observe(&autofill_manager(1));
+  auto m = Ref(autofill_manager(1));
 
   // Reset the manager and transition from kInactive to kActive. The observers
   // should stick around.
@@ -413,18 +421,18 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnAutofillManagerStateChanged) {
               OnAutofillManagerStateChanged(m, kInactive, kPendingReset));
   EXPECT_CALL(observer(),
               OnAutofillManagerStateChanged(m, kPendingReset, kInactive));
-  ResetAutofillDriver(autofill_driver());
+  ResetAutofillDriver(autofill_driver(1));
   EXPECT_CALL(observer(), OnAutofillManagerStateChanged(m, kInactive, kActive));
-  ActivateAutofillDriver(autofill_driver());
+  ActivateAutofillDriver(autofill_driver(1));
 
   // Test that not changing the LifecycleState does not fire events.
-  ActivateAutofillDriver(autofill_driver());
+  ActivateAutofillDriver(autofill_driver(1));
 
   // Reset the manager, the observers should stick around.
   EXPECT_CALL(observer(),
               OnAutofillManagerStateChanged(m, kActive, kPendingDeletion))
       .WillOnce([this] { observation().Reset(); });
-  DeleteAutofillDriver(autofill_driver());
+  DeleteAutofillDriver(autofill_driver(1));
 }
 
 // Tests that even if the vector of new forms is too large, events are still
@@ -457,7 +465,6 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnFormsSeen) {
   auto f = Eq(form.global_id());
   auto g = Eq(other_form.global_id());
   auto heuristics = Eq(FieldTypeSource::kHeuristicsOrAutocomplete);
-  auto small_forms_parsing = Eq(autofill_client().IsTabInActorMode());
 
   // Parsing is asynchronous, so the OnAfterFoo() events are asynchronous, too.
   base::RunLoop run_loop;
@@ -471,10 +478,8 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnFormsSeen) {
   EXPECT_CALL(observer(),
               OnAfterFormsSeen(m, ElementsAre(f, g), ElementsAre(id_to_remove)))
       .WillOnce(RunClosure(run_loop.QuitClosure()));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, f, heuristics, small_forms_parsing));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, g, heuristics, small_forms_parsing));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, f, heuristics));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, g, heuristics));
   std::move(run_loop).Run();
 }
 
@@ -488,7 +493,6 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnLanguageDetermined) {
   auto f = Eq(forms[0].global_id());
   auto g = Eq(forms[1].global_id());
   auto heuristics = Eq(FieldTypeSource::kHeuristicsOrAutocomplete);
-  auto small_forms_parsing = Eq(autofill_client().IsTabInActorMode());
 
   base::RunLoop run_loop;
   EXPECT_CALL(observer(),
@@ -497,10 +501,8 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnLanguageDetermined) {
               OnBeforeLoadedServerPredictions(m, UnorderedElementsAre(f, g)));
   EXPECT_CALL(observer(),
               OnAfterLoadedServerPredictions(m, UnorderedElementsAre(f, g)));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, f, heuristics, small_forms_parsing));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, g, heuristics, small_forms_parsing));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, f, heuristics));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, g, heuristics));
   EXPECT_CALL(observer(),
               OnAfterFormsSeen(m, UnorderedElementsAre(f, g), IsEmpty()))
       .WillOnce(RunClosure(run_loop.QuitClosure()));
@@ -526,7 +528,6 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnTextFieldValueChanged) {
   auto f = Eq(form.global_id());
   auto ff = Eq(field.global_id());
   auto heuristics = Eq(FieldTypeSource::kHeuristicsOrAutocomplete);
-  auto small_forms_parsing = Eq(autofill_client().IsTabInActorMode());
 
   // The form was just changed, which causes a reparse. The reparse is
   // asynchronous, so OnAfterTextFieldValueChanged() is asynchronous, too.
@@ -536,28 +537,7 @@ TEST_F(AutofillManagerTest_ObserverCalls, OnTextFieldValueChanged) {
       form, field.global_id(), {}, AutofillManagerTestApi::pass_key());
   EXPECT_CALL(observer(), OnAfterTextFieldValueChanged(m, f, ff))
       .WillOnce(RunClosure(run_loop.QuitClosure()));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, f, heuristics, small_forms_parsing));
-  std::move(run_loop).Run();
-}
-
-// Tests that scrolling a text field fires OnBeforeTextFieldDidScroll() and
-// OnAfterTextFieldDidScroll().
-TEST_F(AutofillManagerTest_ObserverCalls, OnTextFieldDidScroll) {
-  FormData form = test::CreateTestAddressFormData();
-  FormFieldData field = form.fields().front();
-  SeeForm(form);
-
-  auto m = Ref(autofill_manager());
-  auto f = Eq(form.global_id());
-  auto ff = Eq(field.global_id());
-
-  base::RunLoop run_loop;
-  EXPECT_CALL(observer(), OnBeforeTextFieldDidScroll(m, f, ff));
-  EXPECT_CALL(observer(), OnAfterTextFieldDidScroll(m, f, ff))
-      .WillOnce(RunClosure(run_loop.QuitClosure()));
-  autofill_manager().OnTextFieldDidScroll(form, field.global_id(),
-                                          AutofillManagerTestApi::pass_key());
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, f, heuristics));
   std::move(run_loop).Run();
 }
 
@@ -734,7 +714,6 @@ TEST_F(AutofillManagerTest_ObserverCalls, TriggerFormExtractionInAllFrames) {
   auto f = Eq(forms[0].global_id());
   auto g = Eq(forms[1].global_id());
   auto heuristics = Eq(FieldTypeSource::kHeuristicsOrAutocomplete);
-  auto small_forms_parsing = Eq(autofill_client().IsTabInActorMode());
 
   base::RunLoop run_loop;
   EXPECT_CALL(observer(),
@@ -743,10 +722,8 @@ TEST_F(AutofillManagerTest_ObserverCalls, TriggerFormExtractionInAllFrames) {
               OnBeforeLoadedServerPredictions(m, UnorderedElementsAre(f, g)));
   EXPECT_CALL(observer(),
               OnAfterLoadedServerPredictions(m, UnorderedElementsAre(f, g)));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, f, heuristics, small_forms_parsing));
-  EXPECT_CALL(observer(),
-              OnFieldTypesDetermined(m, g, heuristics, small_forms_parsing));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, f, heuristics));
+  EXPECT_CALL(observer(), OnFieldTypesDetermined(m, g, heuristics));
   EXPECT_CALL(observer(),
               OnAfterFormsSeen(m, UnorderedElementsAre(f, g), IsEmpty()))
       .WillOnce(RunClosure(run_loop.QuitClosure()));
@@ -926,7 +903,7 @@ TEST_F(AutofillManagerTest,
       {{.host = "example.com", .script = "const x = 1;"}});
   std::vector<FormData> forms = CreateTestForms(1);
 
-  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript("const x = 1;"))
+  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript("const x = 1;", _))
       .Times(1);
 
   // Empty `updated_forms` does not trigger script loading.
@@ -953,7 +930,7 @@ TEST_F(AutofillManagerTest,
       {{.host = "example.com", .script = "const x = 1;"}});
   std::vector<FormData> forms = CreateTestForms(1);
 
-  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript("const x = 1;"))
+  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript("const x = 1;", _))
       .Times(2);
 
   OnFormsSeenWithExpectations(autofill_manager(), /*updated_forms=*/forms,
@@ -973,13 +950,62 @@ TEST_F(AutofillManagerTest,
       GURL("https://example.com/"));
   autofill_client().GetCustomFormControlScriptIndex()->SetEntries(
       {{.host = "example.com", .script = "const x = 1;"}});
-  CreateAutofillDriver();
-  autofill_driver(1).SetParent(&autofill_driver(0));
+  CreateAndActivateAutofillDriver({.parent = &autofill_driver(0)});
   std::vector<FormData> forms = CreateTestForms(1);
 
   EXPECT_CALL(autofill_driver(1), LoadCustomFormControlScript).Times(0);
   OnFormsSeenWithExpectations(autofill_manager(1), /*updated_forms=*/forms,
                               /*removed_forms=*/{}, /*expectation=*/forms);
+}
+
+// Tests that the custom form control script load result and latency are
+// recorded when the script was loaded successfully.
+TEST_F(AutofillManagerTest, OnFormsSeen_RecordsCustomFormControlScriptLatency) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillCustomFormControlExtraction};
+  base::HistogramTester histogram_tester;
+  autofill_client().set_last_committed_primary_main_frame_url(
+      GURL("https://example.com/"));
+  autofill_client().GetCustomFormControlScriptIndex()->SetEntries(
+      {{.host = "example.com", .script = "const x = 1;"}});
+  std::vector<FormData> forms = CreateTestForms(1);
+
+  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript)
+      .WillOnce(RunOnceCallback<1>(
+          mojom::CustomFormControlOperationResult::kSuccess));
+  OnFormsSeenWithExpectations(autofill_manager(), /*updated_forms=*/forms,
+                              /*removed_forms=*/{}, /*expectation=*/forms);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.CustomFormControls.ScriptLoadLatency", 1);
+  EXPECT_THAT(histogram_tester.GetAllSamples(
+                  "Autofill.CustomFormControls.OperationResult.LoadScript"),
+              base::BucketsAre(base::Bucket(
+                  mojom::CustomFormControlOperationResult::kSuccess, 1)));
+}
+
+// Tests that a failure to load the custom form control script is recorded,
+// without latency.
+TEST_F(AutofillManagerTest, OnFormsSeen_RecordsCustomFormControlScriptFailure) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillCustomFormControlExtraction};
+  base::HistogramTester histogram_tester;
+  autofill_client().set_last_committed_primary_main_frame_url(
+      GURL("https://example.com/"));
+  autofill_client().GetCustomFormControlScriptIndex()->SetEntries(
+      {{.host = "example.com", .script = "const x = 1;"}});
+  std::vector<FormData> forms = CreateTestForms(1);
+
+  EXPECT_CALL(autofill_driver(), LoadCustomFormControlScript)
+      .WillOnce(RunOnceCallback<1>(
+          mojom::CustomFormControlOperationResult::kScriptError));
+  OnFormsSeenWithExpectations(autofill_manager(), /*updated_forms=*/forms,
+                              /*removed_forms=*/{}, /*expectation=*/forms);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.CustomFormControls.ScriptLoadLatency", 0);
+  EXPECT_THAT(histogram_tester.GetAllSamples(
+                  "Autofill.CustomFormControls.OperationResult.LoadScript"),
+              base::BucketsAre(base::Bucket(
+                  mojom::CustomFormControlOperationResult::kScriptError, 1)));
 }
 
 // Ensure that `FieldClassificationModelHandler`s are called when parsing the
@@ -1014,7 +1040,7 @@ class AutofillManagerTestForModelPredictions : public AutofillManagerTest {
     ON_CALL(*handler, GetModelPredictionsForForms)
         .WillByDefault(
             [](std::vector<FormData> forms,
-               const GeoIpCountryCode& client_country, bool ignore_small_forms,
+               const GeoIpCountryCode& client_country,
                base::OnceCallback<void(std::vector<ModelPredictions>)>
                    callback) {
               const ModelPredictions kEmptyPredictions = ModelPredictions(
@@ -1102,9 +1128,7 @@ TEST_F(
   EXPECT_CALL(observer_, OnFieldTypesDetermined).Times(0);
   EXPECT_CALL(observer_, OnFieldTypesDetermined(
                              Ref(autofill_manager()), forms[0].global_id(),
-                             FieldTypeSource::kHeuristicsOrAutocomplete,
-                             /*small_forms_were_parsed=*/
-                             Eq(autofill_client().IsTabInActorMode())));
+                             FieldTypeSource::kHeuristicsOrAutocomplete));
   EXPECT_CALL(crowdsourcing_manager(), StartQueryRequest)
       .WillOnce(
           [](const auto&, const auto&,
@@ -1112,23 +1136,6 @@ TEST_F(
             std::move(callback).Run(std::nullopt);
             return true;
           });
-  EXPECT_CALL(observer_,
-              OnAfterLoadedServerPredictions(Ref(autofill_manager()),
-                                             ElementsAre(forms[0].global_id())))
-      .WillOnce(RunClosure(run_loop.QuitClosure()));
-  OnFormsSeenWithExpectations(autofill_manager(), forms, {}, forms);
-  std::move(run_loop).Run();
-}
-
-TEST_F(AutofillManagerTest_OnLoadedServerPredictionsObserver, TabInActorMode) {
-  std::vector<FormData> forms = CreateTestForms(1);
-  autofill_client().set_is_tab_in_actor_mode(true);
-
-  base::RunLoop run_loop;
-  EXPECT_CALL(observer_, OnFieldTypesDetermined(
-                             Ref(autofill_manager()), forms[0].global_id(),
-                             FieldTypeSource::kHeuristicsOrAutocomplete,
-                             /*small_forms_were_parsed=*/true));
   EXPECT_CALL(observer_,
               OnAfterLoadedServerPredictions(Ref(autofill_manager()),
                                              ElementsAre(forms[0].global_id())))
@@ -1148,14 +1155,10 @@ TEST_F(
   EXPECT_CALL(observer_, OnFieldTypesDetermined).Times(0);
   EXPECT_CALL(observer_, OnFieldTypesDetermined(
                              Ref(autofill_manager()), forms[0].global_id(),
-                             FieldTypeSource::kHeuristicsOrAutocomplete,
-                             /*small_forms_were_parsed=*/
-                             Eq(autofill_client().IsTabInActorMode())));
-  EXPECT_CALL(observer_,
-              OnFieldTypesDetermined(
-                  Ref(autofill_manager()), forms[0].global_id(),
-                  FieldTypeSource::kAutofillServer, /*small_forms_were_parsed=*/
-                  Eq(autofill_client().IsTabInActorMode())));
+                             FieldTypeSource::kHeuristicsOrAutocomplete));
+  EXPECT_CALL(observer_, OnFieldTypesDetermined(
+                             Ref(autofill_manager()), forms[0].global_id(),
+                             FieldTypeSource::kAutofillServer));
   EXPECT_CALL(crowdsourcing_manager(), StartQueryRequest)
       .WillOnce(
           [&](const std::vector<FormData>& forms_passed, const auto&,
@@ -1169,11 +1172,11 @@ TEST_F(
               OnAfterLoadedServerPredictions(Ref(autofill_manager()),
                                              ElementsAre(forms[0].global_id())))
       .WillOnce(RunClosure(run_loop.QuitClosure()));
-  // We expect 2 calls to OnFormProcessed() here: the first is triggered by the
-  // local heuristics parsing during OnFormsSeen(), and the second is triggered
-  // immediately after when the mocked server predictions arrive.
-  OnFormsSeenWithExpectations(autofill_manager(), forms, {}, forms,
-                              /*expected_form_processed_calls=*/2);
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(forms[0].global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
+  OnFormsSeenWithExpectations(autofill_manager(), forms, {}, forms);
   std::move(run_loop).Run();
 }
 
@@ -1225,7 +1228,10 @@ TEST_F(AutofillManagerTest,
             return true;
           });
 
-  EXPECT_CALL(autofill_manager(), OnFormProcessed);
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(forms[0].global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
 
   test_api(autofill_manager()).QueryServerPredictions(forms);
   EXPECT_EQ(test_api(autofill_manager()).form_structures().size(), 1u);
@@ -1379,7 +1385,10 @@ TEST_F(
           });
 
   // Expect server predictions to still be processed for the previous form.
-  EXPECT_CALL(autofill_manager(), OnFormProcessed);
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(previous_form.global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
   test_api(autofill_manager()).QueryServerPredictions({previous_form});
   ASSERT_EQ(test_api(autofill_manager()).form_structures().size(), 1u);
   EXPECT_EQ(test_api(autofill_manager()).form_structures()[0]->form_signature(),
@@ -1408,7 +1417,10 @@ TEST_F(AutofillManagerTest,
             return true;
           });
 
-  EXPECT_CALL(autofill_manager(), OnFormProcessed);
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(forms[0].global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
 
   test_api(autofill_manager()).QueryServerPredictions(forms);
   EXPECT_EQ(test_api(autofill_manager()).form_structures().size(), 1u);
@@ -1439,12 +1451,304 @@ TEST_F(
             return true;
           });
 
-  EXPECT_CALL(autofill_manager(), OnFormProcessed)
-      .Times(kAutofillManagerMaxFormCacheSize);
+  EXPECT_CALL(autofill_manager(), OnFieldTypesDeterminedImpl(
+                                      SizeIs(kAutofillManagerMaxFormCacheSize),
+                                      FieldTypeSource::kAutofillServer,
+                                      /*triggered_by_forms_seen=*/true));
 
   test_api(autofill_manager()).QueryServerPredictions(forms);
   EXPECT_EQ(test_api(autofill_manager()).form_structures().size(),
             kAutofillManagerMaxFormCacheSize);
+}
+
+// Tests that local parsing of an older FormVersion does not downgrade a newer
+// FormStructure already in the cache.
+TEST_F(AutofillManagerTest,
+       OnFormsSeen_DoesNotDowngradeCachedFormWithHigherVersion) {
+  FormData form_v1 = test::CreateTestAddressFormData();
+  form_v1.set_version(FormVersion::FromUnsafeValue(1));
+  FormData form_v2 = form_v1;
+  form_v2.set_action(GURL("https://example.test/"));
+  form_v2.set_version(FormVersion::FromUnsafeValue(2));
+
+  // Populate the cache with `form_v2` via server predictions first.
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(form_v2.global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
+  test_api(autofill_manager())
+      .OnLoadedServerPredictions("", {CalculateFormSignature(form_v2)},
+                                 {form_v2});
+
+  // Now run local parsing on the older `form_v1`. Heuristics should still
+  // apply, without reverting `version()` or `form_signature()`.
+  OnFormsSeenWithExpectations(autofill_manager(), {form_v1}, {}, {form_v1});
+
+  const FormStructure& cached_form =
+      CHECK_DEREF(autofill_manager().FindCachedFormById(form_v2.global_id()));
+  EXPECT_EQ(cached_form.version(), form_v2.version());
+  EXPECT_EQ(cached_form.last_predicted_version(
+                FieldTypeSource::kHeuristicsOrAutocomplete),
+            form_v1.version());
+  EXPECT_EQ(cached_form.form_signature(), CalculateFormSignature(form_v2));
+  EXPECT_EQ(cached_form.fields()[0]->heuristic_type(), NAME_FIRST);
+}
+
+// Tests that a late local parse for an older FormVersion does not overwrite
+// local predictions already computed for a newer FormVersion.
+TEST_F(AutofillManagerTest,
+       OnFormsSeen_SkipsStaleLocalPredictionsForHigherParsedVersion) {
+  FormData form_v2 = test::CreateTestAddressFormData();
+  form_v2.set_version(FormVersion::FromUnsafeValue(2));
+  FormData form_v1 = form_v2;
+  test_api(form_v1).Remove(-1);
+  form_v1.set_version(FormVersion::FromUnsafeValue(1));
+
+  // Populate the cache with local predictions for `form_v2` first.
+  OnFormsSeenWithExpectations(autofill_manager(), {form_v2}, {}, {form_v2});
+  const FormStructure& cached_form =
+      CHECK_DEREF(autofill_manager().FindCachedFormById(form_v2.global_id()));
+  const FieldType expected_last_field_type =
+      cached_form.fields().back()->heuristic_type();
+  ASSERT_NE(expected_last_field_type, UNKNOWN_TYPE);
+
+  // Simulate a late local parse for `form_v1` (which lacks the last field).
+  // Neither `FormData` nor `form_v2`'s heuristic predictions should be
+  // overwritten.
+  OnFormsSeenWithExpectations(autofill_manager(), {form_v1}, {}, {form_v1});
+
+  EXPECT_EQ(cached_form.version(), form_v2.version());
+  EXPECT_EQ(cached_form.last_predicted_version(
+                FieldTypeSource::kHeuristicsOrAutocomplete),
+            form_v2.version());
+  ASSERT_EQ(cached_form.field_count(), form_v2.fields().size());
+  EXPECT_EQ(cached_form.fields().back()->heuristic_type(),
+            expected_last_field_type);
+}
+
+// Tests that an unparseable server response payload does not insert
+// unrationalized forms into the cache.
+TEST_F(AutofillManagerTest,
+       OnLoadedServerPredictions_InvalidResponse_DoesNotPopulateCache) {
+  std::vector<FormData> forms = CreateTestForms(1);
+  std::vector<FormSignature> form_signatures = {
+      CalculateFormSignature(forms[0])};
+
+  EXPECT_CALL(crowdsourcing_manager(), StartQueryRequest)
+      .WillOnce(
+          [form_signatures](
+              const std::vector<FormData>&, std::optional<net::IsolationInfo>,
+              base::OnceCallback<void(
+                  std::optional<AutofillCrowdsourcingManager::QueryResponse>)>
+                  callback) {
+            std::move(callback).Run(AutofillCrowdsourcingManager::QueryResponse(
+                "not valid base64!!!", form_signatures));
+            return true;
+          });
+
+  EXPECT_CALL(autofill_manager(), OnFieldTypesDeterminedImpl).Times(0);
+
+  test_api(autofill_manager()).QueryServerPredictions(forms);
+  EXPECT_THAT(test_api(autofill_manager()).form_structures(), IsEmpty());
+}
+
+// Tests that updating a cached credit card form via OnLoadedServerPredictions()
+// preserves its original FormSignature, consistent with local parsing.
+TEST_F(AutofillManagerTest,
+       OnLoadedServerPredictions_PreservesCreditCardFormSignature) {
+  EXPECT_CALL(autofill_manager(), ShouldParseForms).WillOnce(Return(true));
+  TestAutofillManagerWaiter waiter(autofill_manager());
+  FormData initial_form = test::CreateTestCreditCardFormData(
+      /*is_https=*/true, /*use_month_type=*/false);
+  initial_form.set_version(FormVersion::FromUnsafeValue(1));
+  const FormSignature initial_signature = CalculateFormSignature(initial_form);
+  autofill_manager().OnFormsSeen({initial_form}, /*removed_forms=*/{},
+                                 AutofillManagerTestApi::pass_key());
+  ASSERT_TRUE(waiter.Wait());
+
+  FormData updated_form = initial_form;
+  updated_form.set_action(GURL("https://example.test/"));
+  updated_form.set_version(FormVersion::FromUnsafeValue(2));
+  const FormSignature updated_signature = CalculateFormSignature(updated_form);
+  ASSERT_NE(initial_signature, updated_signature);
+
+  EXPECT_CALL(crowdsourcing_manager(), StartQueryRequest)
+      .WillOnce(
+          [updated_signature](
+              const std::vector<FormData>&, std::optional<net::IsolationInfo>,
+              base::OnceCallback<void(
+                  std::optional<AutofillCrowdsourcingManager::QueryResponse>)>
+                  callback) {
+            std::move(callback).Run(AutofillCrowdsourcingManager::QueryResponse(
+                "", {updated_signature}));
+            return true;
+          });
+
+  EXPECT_CALL(autofill_manager(),
+              OnFieldTypesDeterminedImpl(ElementsAre(updated_form.global_id()),
+                                         FieldTypeSource::kAutofillServer,
+                                         /*triggered_by_forms_seen=*/true));
+  test_api(autofill_manager()).QueryServerPredictions({updated_form});
+
+  const FormStructure& cached_form = CHECK_DEREF(
+      autofill_manager().FindCachedFormById(initial_form.global_id()));
+  EXPECT_EQ(cached_form.version(), updated_form.version());
+  EXPECT_EQ(cached_form.form_signature(), initial_signature);
+}
+
+class TestAutofillManagerWithAutofillAi : public MockAutofillManager {
+ public:
+  using MockAutofillManager::AddCachedAutofillAiPredictions;
+  using MockAutofillManager::MockAutofillManager;
+};
+
+class AutofillManagerTest_AddCachedAutofillAiPredictions
+    : public testing::Test,
+      public WithTestAutofillClientDriverManager<
+          TestAutofillClient,
+          TestAutofillDriver,
+          TestAutofillManagerWithAutofillAi> {
+ public:
+  void SetUp() override {
+    InitAutofillClient();
+    CreateAndActivateAutofillDriver();
+    passport_form_ =
+        test::GetFormData({.fields = {{.name = u"First name"},
+                                      {.name = u"Last name"},
+                                      {.name = u"Passport number"},
+                                      {.name = u"Passport issue date"}}});
+  }
+
+  FormStructure& AddPassportForm(bool add_autofill_ai_prediction) {
+    auto form_structure = std::make_unique<FormStructure>(passport_form_);
+    if (add_autofill_ai_prediction) {
+      form_structure->field(2)->MaybeAddServerPrediction(
+          test::CreateFieldPrediction(PASSPORT_NUMBER,
+                                      FieldPrediction::SOURCE_AUTOFILL_AI));
+    }
+    FormStructure* fs_ptr = form_structure.get();
+    test_api(autofill_manager())
+        .AddSeenFormStructure(std::move(form_structure));
+    return *fs_ptr;
+  }
+
+  const FormData& passport_form() const { return passport_form_; }
+  MockAutofillAiModelCache& cache() { return cache_; }
+
+ private:
+  base::test::TaskEnvironment task_environment_;
+  test::AutofillUnitTestEnvironment autofill_test_environment_;
+  base::test::ScopedFeatureList feature_list_{
+      features::kAutofillAiWithDataSchema};
+  NiceMock<MockAutofillAiModelCache> cache_;
+  FormData passport_form_;
+};
+
+// Tests that cached Autofill AI model predictions populate field types and
+// valid format strings.
+TEST_F(AutofillManagerTest_AddCachedAutofillAiPredictions, CacheResultUsed) {
+  FormStructure& form_structure =
+      AddPassportForm(/*add_autofill_ai_prediction=*/false);
+  const FormData& form = passport_form();
+  const FieldSignature field_signature1 =
+      CalculateFieldSignatureForField(form.fields()[2]);
+  const FieldSignature field_signature2 =
+      CalculateFieldSignatureForField(form.fields()[3]);
+  const FormSignature form_signature = form_structure.form_signature();
+
+  using FieldIdentifier = AutofillAiModelCache::FieldIdentifier;
+  using ModelFieldPrediction = AutofillAiModelCache::FieldPrediction;
+  auto predictions = base::flat_map<FieldIdentifier, ModelFieldPrediction>(
+      {std::pair{
+           FieldIdentifier{.signature = field_signature1},
+           ModelFieldPrediction({PASSPORT_NUMBER, NATIONAL_ID_CARD_NUMBER})},
+       std::pair{
+           FieldIdentifier{.signature = field_signature2},
+           ModelFieldPrediction(
+               {PASSPORT_ISSUE_DATE},
+               AutofillFormatString(u"D.M.YYYY", FormatString_Type_DATE))}});
+
+  NiceMock<MockAutofillManagerObserver> observer;
+  base::ScopedObservation<AutofillManager, MockAutofillManagerObserver>
+      observation{&observer};
+  observation.Observe(&autofill_manager());
+
+  EXPECT_CALL(cache(), GetFieldPredictions(form_signature))
+      .WillOnce(Return(predictions));
+  EXPECT_CALL(observer,
+              OnFieldTypesDetermined(Ref(autofill_manager()), form.global_id(),
+                                     FieldTypeSource::kAutofillAiModel));
+
+  autofill_manager().AddCachedAutofillAiPredictions(cache(), form_structure);
+
+  const FormStructure* const fs =
+      autofill_manager().FindCachedFormById(form.global_id());
+  ASSERT_TRUE(fs);
+  EXPECT_THAT(fs->field(2)->Type().GetAutofillAiTypes(),
+              ElementsAre(PASSPORT_NUMBER, NATIONAL_ID_CARD_NUMBER));
+  EXPECT_THAT(fs->field(3)->Type().GetAutofillAiTypes(),
+              ElementsAre(PASSPORT_ISSUE_DATE));
+  ASSERT_TRUE(fs->field(3)->format_string().has_value());
+  EXPECT_EQ(fs->field(3)->format_string()->value, u"D.M.YYYY");
+  EXPECT_EQ(fs->field(3)->format_string_source(),
+            AutofillFormatStringSource::kModelResult);
+}
+
+// Tests that invalid format strings from cache results are not applied to
+// fields.
+TEST_F(AutofillManagerTest_AddCachedAutofillAiPredictions,
+       CacheResultInvalidFormatStringIgnored) {
+  FormStructure& form_structure =
+      AddPassportForm(/*add_autofill_ai_prediction=*/false);
+  const FormData& form = passport_form();
+  const FieldSignature field_signature =
+      CalculateFieldSignatureForField(form.fields()[3]);
+  const FormSignature form_signature = form_structure.form_signature();
+
+  AutofillFormatString invalid_format_string;
+  invalid_format_string.value = u"invalid_format";
+  invalid_format_string.type = FormatString_Type_DATE;
+
+  using FieldIdentifier = AutofillAiModelCache::FieldIdentifier;
+  using ModelFieldPrediction = AutofillAiModelCache::FieldPrediction;
+  auto predictions =
+      base::flat_map<FieldIdentifier, ModelFieldPrediction>({std::pair{
+          FieldIdentifier{.signature = field_signature},
+          ModelFieldPrediction({PASSPORT_ISSUE_DATE}, invalid_format_string)}});
+
+  NiceMock<MockAutofillManagerObserver> observer;
+  base::ScopedObservation<AutofillManager, MockAutofillManagerObserver>
+      observation{&observer};
+  observation.Observe(&autofill_manager());
+
+  EXPECT_CALL(cache(), GetFieldPredictions(form_signature))
+      .WillOnce(Return(predictions));
+  EXPECT_CALL(observer,
+              OnFieldTypesDetermined(Ref(autofill_manager()), form.global_id(),
+                                     FieldTypeSource::kAutofillAiModel));
+
+  autofill_manager().AddCachedAutofillAiPredictions(cache(), form_structure);
+
+  const FormStructure* const fs =
+      autofill_manager().FindCachedFormById(form.global_id());
+  ASSERT_TRUE(fs);
+  EXPECT_THAT(fs->field(3)->Type().GetAutofillAiTypes(),
+              ElementsAre(PASSPORT_ISSUE_DATE));
+  EXPECT_FALSE(fs->field(3)->format_string().has_value());
+  EXPECT_EQ(fs->field(3)->format_string_source(),
+            AutofillFormatStringSource::kUnset);
+}
+
+// Tests that if the form has at least one existing Autofill AI prediction, then
+// the cache is not used for populating predictions.
+TEST_F(AutofillManagerTest_AddCachedAutofillAiPredictions,
+       CacheResultsDoNotOverrideAiServerPredictions) {
+  FormStructure& form_structure =
+      AddPassportForm(/*add_autofill_ai_prediction=*/true);
+
+  EXPECT_CALL(cache(), GetFieldPredictions).Times(0);
+
+  autofill_manager().AddCachedAutofillAiPredictions(cache(), form_structure);
 }
 
 }  // namespace

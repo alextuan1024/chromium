@@ -69,15 +69,19 @@ extern const char kReliabilityLoggingIdSalt[];
 // Whether the Feed may have data stored, which should be deleted if the Feed
 // is ever turned off.
 extern const char kHasStoredData[];
-// The pref name for storing user actions. Used for personalizing feed for
-// unsigned users. The list is sorted by ascenting time stamp.
-extern const char kFeedOnDeviceUserActionsCollector[];
 // The pref name for the keys of the info cards.
 extern const char kInfoCardStates[];
 // The pref name for storing the server experiments the client is in.
 extern const char kExperimentsV3[];
 // Contains a dictionary of tracking states for all info cards in the feed.
 extern const char kInfoCardTrackingStateDict[];
+
+#if BUILDFLAG(IS_ANDROID)
+// Boolean storing whether the feed was last laid out in wide screen mode, used
+// to detect a change of the wide screen state. Migrated from the Android
+// SharedPreferences key "Chrome.Feed.PreviousWidescreenState".
+extern const char kFeedPreviousWidescreenState[];
+#endif  // BUILDFLAG(IS_ANDROID)
 
 // Deprecated prefs
 

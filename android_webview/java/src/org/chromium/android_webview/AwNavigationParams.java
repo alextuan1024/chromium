@@ -4,6 +4,7 @@
 
 package org.chromium.android_webview;
 
+import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 
 import java.util.Collections;
@@ -15,6 +16,7 @@ import java.util.Map;
  *
  * <p>Note: This object does no validation, so check its values before using.
  */
+@NullMarked
 public class AwNavigationParams {
     public final String url;
     public final boolean shouldReplaceCurrentEntry;
@@ -36,14 +38,5 @@ public class AwNavigationParams {
             this.extraHeaders = new HashMap<>(extraHeaders);
         }
         this.referrer = referrer;
-    }
-
-    /** Constructs the object with default values. */
-    public AwNavigationParams(String url) {
-        this(
-                url,
-                /* shouldReplaceCurrentEntry= */ false,
-                /* extraHeaders= */ null,
-                /* referrer= */ null);
     }
 }

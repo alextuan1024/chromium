@@ -15,7 +15,7 @@ import type {CrActionMenuElement} from 'chrome://resources/cr_elements/cr_action
 import type {CrToastElement} from 'chrome://resources/cr_elements/cr_toast/cr_toast.js';
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from 'chrome://resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReached, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {EventTracker} from 'chrome://resources/js/event_tracker.js';
 import {PluralStringProxyImpl} from 'chrome://resources/js/plural_string_proxy.js';
 import {isUndoKeyboardEvent} from 'chrome://resources/js/util.js';
@@ -223,10 +223,14 @@ export class SettingsSafetyHubUnusedSitePermissionsModuleElement extends
         return this.i18n(
             'safetyHubUnusedSitePermissionsRemovedThreePermissionsLabel',
             ...permissionsI18n);
-      default:
+      default: {
+        const [first, second] = permissionsI18n;
+        assert(first !== undefined);
+        assert(second !== undefined);
         return this.i18n(
             'safetyHubUnusedSitePermissionsRemovedFourOrMorePermissionsLabel',
-            permissionsI18n[0], permissionsI18n[1], permissionsI18n.length - 2);
+            first, second, permissionsI18n.length - 2);
+      }
     }
   }
 
@@ -332,11 +336,13 @@ export class SettingsSafetyHubUnusedSitePermissionsModuleElement extends
   /* Repopulate the list when unused site permission list is updated. */
   private onUnusedSitePermissionListChanged_(sites: UnusedSitePermissions[]) {
     this.sites_ = sites.map(
-        (site: UnusedSitePermissions): UnusedSitePermissionsDisplay => ({
-          ...site,
-          detail: this.getPermissionsText_(
-              site.revocationType, site.permissions.map(p => p.type)),
-        }));
+        (site: UnusedSitePermissions): UnusedSitePermissionsDisplay => {
+          return {
+            ...site,
+            detail: this.getPermissionsText_(
+                site.revocationType, site.permissions.map(p => p.type)),
+          };
+        });
   }
 
   private setHeaderToCompletionState_() {
@@ -431,8 +437,10 @@ export class SettingsSafetyHubUnusedSitePermissionsModuleElement extends
           this.$.gotItButton.focus();
         };
         break;
-      default:
+      case null:
         assertNotReached();
+      default:
+        assertNotReachedCase(this.lastUserAction_);
     }
     this.lastUserAction_ = null;
     this.$.undoToast.hide();
@@ -469,13 +477,14 @@ export class SettingsSafetyHubUnusedSitePermissionsModuleElement extends
       sites: UnusedSitePermissions[]) {
     // Return true if any of the permission includes abusive type.
     return sites.map(site => site.revocationType)
-               .filter(
-                   type => type ===
-                           PermissionsRevocationType
-                               .ABUSIVE_NOTIFICATION_PERMISSIONS ||
-                       type ===
-                           PermissionsRevocationType
-                               .UNUSED_PERMISSIONS_AND_ABUSIVE_NOTIFICATIONS)
+               .filter(type => {
+                 return type ===
+                     PermissionsRevocationType
+                         .ABUSIVE_NOTIFICATION_PERMISSIONS ||
+                     type ===
+                     PermissionsRevocationType
+                         .UNUSED_PERMISSIONS_AND_ABUSIVE_NOTIFICATIONS;
+               })
                .length > 0;
   }
 }

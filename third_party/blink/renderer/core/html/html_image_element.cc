@@ -63,6 +63,7 @@
 #include "third_party/blink/renderer/core/image_replacement/image_replacement.h"
 #include "third_party/blink/renderer/core/imagebitmap/image_bitmap.h"
 #include "third_party/blink/renderer/core/inspector/console_message.h"
+#include "third_party/blink/renderer/core/inspector/devtools_session.h"
 #include "third_party/blink/renderer/core/inspector/inspector_audits_issue.h"
 #include "third_party/blink/renderer/core/layout/adjust_for_absolute_zoom.h"
 #include "third_party/blink/renderer/core/layout/layout_block_flow.h"
@@ -124,7 +125,8 @@ HTMLImageElement::HTMLImageElement(Document& document, bool created_by_parser)
       is_lcp_element_(false),
       is_auto_sized_(false),
       is_predicted_lcp_element_(false),
-      is_lazy_load_issue_reported_(false) {
+      is_lazy_load_issue_reported_(false),
+      needs_select_source_after_insertion_(false) {
   if (blink::LcppScriptObserverEnabled()) {
     if (LocalFrame* frame = document.GetFrame()) {
       if (LCPScriptObserver* script_observer = frame->GetScriptObserver()) {
@@ -684,7 +686,18 @@ Node::InsertionNotificationRequest HTMLImageElement::InsertedInto(
   }
 
   if (was_added_to_picture_parent) {
-    SelectSourceURL(ImageLoader::kUpdateIgnorePreviousError);
+    // Source selection can force a style/layout update or attach fallback
+    // shadow DOM, so it must not run mid-insertion. Defer it during atomic
+    // moves until MovedFrom(), and for connected insertions until
+    // DidNotifySubtreeInsertionsToDocument(), after every descendant of the
+    // inserted subtree has been notified.
+    if (!GetDocument().IsNodeBeingAtomicallyMoved(*this)) {
+      if (insertion_point.isConnected()) {
+        needs_select_source_after_insertion_ = true;
+      } else {
+        SelectSourceURL(ImageLoader::kUpdateIgnorePreviousError);
+      }
+    }
   } else if (insertion_point.isConnected()) {
     // If the <img> was inserted into the tree, and the image is not
     // potentially available, fallback rendering needs to be triggered.
@@ -721,7 +734,21 @@ Node::InsertionNotificationRequest HTMLImageElement::InsertedInto(
     }
   }
 
-  return HTMLElement::InsertedInto(insertion_point);
+  const InsertionNotificationRequest request =
+      HTMLElement::InsertedInto(insertion_point);
+  return needs_select_source_after_insertion_
+             ? kInsertionShouldCallDidNotifySubtreeInsertions
+             : request;
+}
+
+void HTMLImageElement::DidNotifySubtreeInsertionsToDocument() {
+  if (!needs_select_source_after_insertion_) {
+    return;
+  }
+  needs_select_source_after_insertion_ = false;
+  if (IsA<HTMLPictureElement>(parentNode())) {
+    SelectSourceURL(ImageLoader::kUpdateIgnorePreviousError);
+  }
 }
 
 void HTMLImageElement::RemovedFrom(ContainerNode& insertion_point) {
@@ -735,12 +762,12 @@ void HTMLImageElement::RemovedFrom(ContainerNode& insertion_point) {
       was_removed_from_parent ? &insertion_point : parentNode());
   if (picture_parent) {
     picture_parent->RemoveListenerFromSourceChildren();
-    if (was_removed_from_parent) {
+    if (was_removed_from_parent &&
+        !GetDocument().IsNodeBeingAtomicallyMoved(*this)) {
       SelectSourceURL(ImageLoader::kUpdateIgnorePreviousError);
     }
   }
-  if (insertion_point.isConnected() &&
-      !GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (insertion_point.isConnected() && !IsInAtomicMoveSubtree()) {
     ResetImageReplacement();
   }
   if (GetDocument().View()) {
@@ -749,8 +776,16 @@ void HTMLImageElement::RemovedFrom(ContainerNode& insertion_point) {
   HTMLElement::RemovedFrom(insertion_point);
   // https://html.spec.whatwg.org/#last-auto-sizes-size is reset by the
   // removing steps, which a state-preserving atomic move does not run.
-  if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+  if (!IsInAtomicMoveSubtree()) {
     last_auto_sizes_size_.reset();
+  }
+}
+
+void HTMLImageElement::MovedFrom(ContainerNode& old_parent) {
+  HTMLElement::MovedFrom(old_parent);
+  if (IsA<HTMLPictureElement>(old_parent) ||
+      IsA<HTMLPictureElement>(parentNode())) {
+    SelectSourceURL(ImageLoader::kUpdateIgnorePreviousError);
   }
 }
 
@@ -819,7 +854,7 @@ unsigned HTMLImageElement::naturalHeight() const {
 
 unsigned HTMLImageElement::LayoutBoxWidth() const {
   LayoutBox* box = GetLayoutBox();
-  return box ? AdjustForAbsoluteZoom::AdjustLayoutUnit(
+  return box ? absolute_zoom::AdjustLayoutUnit(
                    box->PhysicalContentBoxRect().Width(), *box)
                    .Round()
              : 0;
@@ -827,7 +862,7 @@ unsigned HTMLImageElement::LayoutBoxWidth() const {
 
 unsigned HTMLImageElement::LayoutBoxHeight() const {
   LayoutBox* box = GetLayoutBox();
-  return box ? AdjustForAbsoluteZoom::AdjustLayoutUnit(
+  return box ? absolute_zoom::AdjustLayoutUnit(
                    box->PhysicalContentBoxRect().Height(), *box)
                    .Round()
              : 0;
@@ -1174,6 +1209,12 @@ void HTMLImageElement::SelectSourceURL(
     ImageLoader::UpdateFromElementBehavior behavior) {
   if (!GetDocument().IsActive())
     return;
+
+  // Defer DevTools protocol notification flushes (e.g. triggered by srcset
+  // parse console warnings) until source selection completes so a synchronous
+  // InspectorCSSAgent flush cannot reallocate this element's attribute storage
+  // while FastGetAttribute() references are still in use.
+  DevToolsSession::DeferProtocolNotificationsScope defer_devtools_notifications;
 
   HTMLSourceElement* old_source = source_;
   ImageCandidate candidate = FindBestFitImageFromPictureParent();

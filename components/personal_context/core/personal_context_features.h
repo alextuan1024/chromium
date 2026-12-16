@@ -10,11 +10,6 @@
 
 namespace personal_context::features {
 
-// The main feature flag for the Personal Context service. When disabled,
-// all Personal Context features and services are turned off. Enabled by default
-// and kept around as a kill-switch.
-BASE_DECLARE_FEATURE(kPersonalContext);
-
 // Controls whether the Personal Context non-eligibility UMA metric is logged.
 BASE_DECLARE_FEATURE_WITH_COUNTRY_RESTRICTIONS(
     kPersonalContextLogNonEligibilityUma);
@@ -30,10 +25,16 @@ BASE_DECLARE_FEATURE_WITH_COUNTRY_RESTRICTIONS(
 BASE_DECLARE_FEATURE(kPersonalContextRequireSettingsToggleForEncryption);
 
 // Controls whether Driver's license entities are supported in Ambient Autofill.
-BASE_DECLARE_FEATURE(kAutofillAmbientAutofillDriversLicense);
+BASE_DECLARE_FEATURE_WITH_COUNTRY_RESTRICTIONS(
+    kAutofillAmbientAutofillDriversLicense);
 
 // Controls whether Passport entities are supported in Ambient Autofill.
-BASE_DECLARE_FEATURE(kAutofillAmbientAutofillPassport);
+BASE_DECLARE_FEATURE_WITH_COUNTRY_RESTRICTIONS(
+    kAutofillAmbientAutofillPassport);
+
+// Controls whether OAuth tokens requested for the Context Memory Service
+// include read-only Google Workspace scopes (Calendar and Drive).
+BASE_DECLARE_FEATURE(kPersonalContextWorkspaceScopes);
 
 }  // namespace personal_context::features
 

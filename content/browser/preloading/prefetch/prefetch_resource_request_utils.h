@@ -72,12 +72,6 @@ network::HttpRequestHeadersUpdateParams PrepareRedirectHeadersForPrefetch(
     const PrefetchRequest& prefetch_request,
     bool should_remove_embedder_additional_headers);
 
-// Modifies "X-Client-Data" headers of `resource_request` upon redirect. Must be
-// called after `resource_request.url` is updated.
-void UpdateVariationsHeaderForPrefetch(
-    network::ResourceRequest& resource_request,
-    const PrefetchRequest& prefetch_request);
-
 // ------------------------------------------------------------------------
 // Utilities for constructing `network::ResourceRequest`.
 
@@ -89,14 +83,14 @@ MakeInitialResourceRequestForPrefetch(const PrefetchRequest& prefetch_request,
                                       bool is_decoy);
 
 // Constructs a full `ResourceRequest` for PrePrefetch, using the
-// pre-calculated headers on the UI thread via
+// `PrePrefetchHeadersCache` entry computed on the UI thread via
 // `PrepareInitialHeadersForPrefetch()`, and
 // `MakeInitialResourceRequestWithoutHeadersForPrefetch()`.
 CONTENT_EXPORT std::unique_ptr<network::ResourceRequest>
 MakeInitialResourceRequestForPrePrefetch(
     const PrefetchRequest& prefetch_request,
     const network::HttpRequestHeadersUpdateParams&
-        ui_thread_pre_calculated_headers);
+        pre_prefetch_headers_cache_entry);
 
 }  // namespace content
 

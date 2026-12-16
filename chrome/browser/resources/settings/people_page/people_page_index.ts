@@ -19,7 +19,6 @@ import {SearchableViewContainerMixinLit} from '../settings_page/searchable_view_
 import {getCss} from './people_page_index.css.js';
 import {getHtml} from './people_page_index.html.js';
 
-
 export interface SettingsPeoplePageIndexElement {
   $: {
     viewManager: CrViewManagerElement,
@@ -46,13 +45,16 @@ export class SettingsPeoplePageIndexElement extends
   static override get properties() {
     return {
       routes_: {type: Object},
-      enableDeviceTabVisibilitySettings_: {type: Boolean},
     };
   }
 
   protected accessor routes_: SettingsRoutes = routes;
-  protected accessor enableDeviceTabVisibilitySettings_: boolean =
+  protected readonly enableDeviceTabVisibilitySettings_: boolean =
       loadTimeData.getBoolean('enableDeviceTabVisibilitySettings');
+  // <if expr="not is_chromeos">
+  protected readonly replaceManageProfileWithDialog_: boolean =
+      loadTimeData.getBoolean('replaceManageProfileWithDialog');
+  // </if>
 
   override currentRouteChanged(newRoute: Route, oldRoute?: Route) {
     super.currentRouteChanged(newRoute, oldRoute);
@@ -100,6 +102,7 @@ export class SettingsPeoplePageIndexElement extends
               'parent', 'no-animation', 'no-animation');
           break;
         case routes.MANAGE_PROFILE:
+          assert(!this.replaceManageProfileWithDialog_);
           this.$.viewManager.switchView(
               'manageProfile', 'no-animation', 'no-animation');
           break;

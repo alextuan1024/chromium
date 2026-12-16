@@ -8,16 +8,21 @@
 #include <optional>
 #include <tuple>
 
+#include "base/run_loop.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/with_feature_override.h"
 #include "base/time/time.h"
 #include "cc/slim/layer.h"
+#include "chrome/browser/android/chrome_window_color_provider_delegate.h"
 #include "chrome/browser/flags/android/chrome_feature_list.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_destroyer.h"
 #include "chrome/browser/ui/android/tab_model/tab_model_test_helper.h"
 #include "chrome/browser/ui/webui/tabstrip_ntb/tabstrip_ntb_ui.h"
+#include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_profile.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "chrome/test/base/testing_profile.h"
@@ -27,10 +32,13 @@
 #include "content/public/browser/web_ui_controller.h"
 #include "content/public/test/mock_navigation_handle.h"
 #include "content/public/test/mock_render_process_host.h"
+#include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_utils.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/android/window_android.h"
+#include "ui/color/color_provider_key.h"
 
 namespace android {
 namespace {
@@ -98,6 +106,20 @@ class TabStripNtbWebUiHostTest : public ChromeRenderViewHostTestHarness {
   void SimulateDOMContentLoaded(TabStripNtbWebUiHost& host) {
     host.DOMContentLoaded(host.GetWebContents()->GetPrimaryMainFrame());
   }
+
+  // TODO(alexmos): Move NavigationStartCounter above this fixture, so that
+  // the two helpers below can be defined inline like the other helpers.
+
+  // Commits the navigation that `web_contents` is currently loading, such as
+  // the reload that follows a renderer crash. Navigations don't commit on
+  // their own in this unit test harness.
+  void CommitPendingNavigation(content::WebContents* web_contents);
+
+  // Waits for `web_contents` to start a navigation, such as the reload that
+  // follows a renderer crash, and commits it `commit_delay` later.
+  void WaitForNavigationStartAndCommit(
+      content::WebContents* web_contents,
+      base::TimeDelta commit_delay = base::TimeDelta());
 };
 
 TEST_F(TabStripNtbWebUiHostTest, ResetOnTabModelRemovedUnblocksOtrDestruction) {
@@ -188,15 +210,53 @@ class NavigationStartCounter : public content::WebContentsObserver {
 
   int count() const { return count_; }
 
+  // Waits until at least one navigation has started.
+  void WaitForNavigationStart() {
+    if (count_ > 0) {
+      return;
+    }
+    run_loop_.emplace();
+    run_loop_->Run();
+    run_loop_.reset();
+  }
+
   // content::WebContentsObserver:
   void DidStartNavigation(
       content::NavigationHandle* navigation_handle) override {
     ++count_;
+    if (run_loop_) {
+      run_loop_->Quit();
+    }
   }
 
  private:
   int count_ = 0;
+  std::optional<base::RunLoop> run_loop_;
 };
+
+void TabStripNtbWebUiHostTest::CommitPendingNavigation(
+    content::WebContents* web_contents) {
+  std::unique_ptr<content::NavigationSimulator> simulator =
+      content::NavigationSimulator::CreateFromPending(
+          web_contents->GetController());
+  // By default, NavigationSimulator also simulates the end of loading right
+  // after the commit, which notifies observers of DOMContentLoaded. Skip that,
+  // so that tests can simulate DOMContentLoaded themselves at a later time and
+  // check the startup phase histograms.
+  simulator->SetKeepLoading(true);
+  simulator->Commit();
+  EXPECT_TRUE(web_contents->GetPrimaryMainFrame()->IsRenderFrameLive());
+}
+
+void TabStripNtbWebUiHostTest::WaitForNavigationStartAndCommit(
+    content::WebContents* web_contents,
+    base::TimeDelta commit_delay) {
+  NavigationStartCounter counter(web_contents);
+  counter.WaitForNavigationStart();
+  EXPECT_EQ(1, counter.count());
+  task_environment()->FastForwardBy(commit_delay);
+  CommitPendingNavigation(web_contents);
+}
 
 TEST_F(TabStripNtbWebUiHostTest, DoesNotLoadUntilStartLoad) {
   base::test::ScopedFeatureList feature_list(
@@ -319,11 +379,11 @@ TEST_F(TabStripNtbWebUiHostTest, RecreatesRendererWhenKilled) {
   rph->SimulateCrash();
   EXPECT_FALSE(web_contents->GetPrimaryMainFrame()->IsRenderFrameLive());
 
-  // Running the posted reload task recreates the renderer on the same
-  // WebContents.
-  ASSERT_TRUE(base::test::RunUntil([&]() {
-    return web_contents->GetPrimaryMainFrame()->IsRenderFrameLive();
-  }));
+  // Running the posted reload task reloads the same WebContents, which
+  // recreates the renderer. The renderer exited before the first paint, so the
+  // startup phases measure the reload, which produces the first paint. Commit
+  // the reload 20ms after it started.
+  WaitForNavigationStartAndCommit(web_contents, base::Milliseconds(20));
   EXPECT_EQ(web_contents, host.GetWebContents());
 
   // Button visibility set before the renderer died is preserved on the
@@ -339,11 +399,6 @@ TEST_F(TabStripNtbWebUiHostTest, RecreatesRendererWhenKilled) {
       base::test::RunUntil([&]() { return page.last_visible().has_value(); }));
   EXPECT_EQ(false, page.last_visible());
 
-  // The renderer exited before the first paint, so the startup phases measure
-  // the reload, which produces the first paint.
-  const base::TimeTicks reload_start = base::TimeTicks::Now();
-  task_environment()->FastForwardBy(base::Milliseconds(20));
-  SimulateCommit(host, reload_start);
   task_environment()->FastForwardBy(base::Milliseconds(30));
   SimulateDOMContentLoaded(host);
   host.OnFirstContentfulPaintInPrimaryMainFrame(base::TimeTicks::Now() +
@@ -378,27 +433,84 @@ TEST_F(TabStripNtbWebUiHostTest, RateLimitsRepeatedRendererCrashes) {
   // immediately via PostTask.
   for (int i = 0; i < 3; ++i) {
     crash_renderer();
-    ASSERT_TRUE(base::test::RunUntil([&]() {
-      return web_contents->GetPrimaryMainFrame()->IsRenderFrameLive();
-    }));
+    WaitForNavigationStartAndCommit(web_contents);
   }
 
   // A 4th crash within 10s is rate-limited and delayed by 1 minute.
   crash_renderer();
+  NavigationStartCounter delayed_reload_counter(web_contents);
   task_environment()->FastForwardBy(base::Seconds(59));
+  EXPECT_EQ(0, delayed_reload_counter.count());
   EXPECT_FALSE(web_contents->GetPrimaryMainFrame()->IsRenderFrameLive());
 
   task_environment()->FastForwardBy(base::Seconds(1));
-  EXPECT_TRUE(web_contents->GetPrimaryMainFrame()->IsRenderFrameLive());
+  EXPECT_EQ(1, delayed_reload_counter.count());
+  CommitPendingNavigation(web_contents);
 
   // After 10s without a crash, the counter resets and a crash recovers
   // immediately again.
   task_environment()->FastForwardBy(base::Seconds(10));
   crash_renderer();
-  ASSERT_TRUE(base::test::RunUntil([&]() {
-    return web_contents->GetPrimaryMainFrame()->IsRenderFrameLive();
-  }));
+  WaitForNavigationStartAndCommit(web_contents);
 }
+
+struct EnableNtbWebUiFeature {
+  base::test::ScopedFeatureList feature_list{
+      chrome::android::kAndroidNewTabButtonTabstripWebUI};
+};
+
+class TabStripNtbWebUiHostColorProviderTest
+    : public base::test::WithFeatureOverride,
+      private EnableNtbWebUiFeature,
+      public TabStripNtbWebUiHostTest {
+ public:
+  TabStripNtbWebUiHostColorProviderTest()
+      : base::test::WithFeatureOverride(
+            features::kTopChromeWebUISharedRenderer) {}
+};
+
+TEST_P(TabStripNtbWebUiHostColorProviderTest,
+       StartLoadUpdatesColorProviderSource) {
+  std::optional<webui::ScopedTopChromeWebUIProfileForTesting>
+      scoped_top_chrome_profile;
+  if (IsParamFeatureEnabled()) {
+    scoped_top_chrome_profile.emplace();
+  }
+
+  std::unique_ptr<ui::WindowAndroid::ScopedWindowAndroidForTesting>
+      dark_window = ui::WindowAndroid::CreateForTesting();
+  ChromeWindowColorProviderDelegate::AttachToWindow(
+      dark_window->get(), /*profile=*/nullptr, /*is_incognito_window=*/false,
+      /*is_night_mode=*/true);
+
+  TabStripNtbWebUiHost regular_host(profile(), base::TimeTicks(),
+                                    /*java_coordinator=*/nullptr);
+  content::WebContents* regular_contents = regular_host.GetWebContents();
+  ASSERT_NE(nullptr, regular_contents);
+  dark_window->get()->AddChild(regular_contents->GetNativeView());
+  regular_host.StartLoad();
+  EXPECT_EQ(regular_contents->GetColorMode(),
+            ui::ColorProviderKey::ColorMode::kDark);
+
+  std::unique_ptr<ui::WindowAndroid::ScopedWindowAndroidForTesting>
+      light_window = ui::WindowAndroid::CreateForTesting();
+  ChromeWindowColorProviderDelegate::AttachToWindow(
+      light_window->get(), /*profile=*/nullptr, /*is_incognito_window=*/false,
+      /*is_night_mode=*/false);
+
+  Profile* otr_profile =
+      profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  TabStripNtbWebUiHost otr_host(otr_profile, base::TimeTicks(),
+                                /*java_coordinator=*/nullptr);
+  content::WebContents* otr_contents = otr_host.GetWebContents();
+  ASSERT_NE(nullptr, otr_contents);
+  light_window->get()->AddChild(otr_contents->GetNativeView());
+  otr_host.StartLoad();
+  EXPECT_EQ(otr_contents->GetColorMode(),
+            ui::ColorProviderKey::ColorMode::kDark);
+}
+
+INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(TabStripNtbWebUiHostColorProviderTest);
 
 }  // namespace
 }  // namespace android

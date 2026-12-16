@@ -59,7 +59,6 @@
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/safe_browsing/buildflags.h"
-#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_test_util.h"
 #include "components/safe_search_api/safe_search_util.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "content/public/browser/download_item_utils.h"
@@ -77,6 +76,10 @@
 #include "ui/shell_dialogs/selected_file_info.h"
 #include "url/origin.h"
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_test_util.h"
+#endif
+
 #if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
 #include "chrome/browser/enterprise/connectors/common.h"
 #include "chrome/browser/enterprise/connectors/test/deep_scanning_test_utils.h"
@@ -84,8 +87,6 @@
 #include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
 #include "chrome/browser/safe_browsing/download_protection/download_protection_util.h"
 #include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
-#include "components/enterprise/obfuscation/core/utils.h"
-#include "components/safe_browsing/core/common/features.h"
 #include "components/safe_browsing/core/common/proto/csd.pb.h"
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #endif
@@ -104,6 +105,11 @@
 #include "ash/constants/ash_features.h"
 #include "ash/constants/ash_pref_names.h"
 #include "chrome/browser/ash/policy/skyvault/policy_utils.h"
+#endif
+
+#if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+#include "components/enterprise/obfuscation/core/download_obfuscator.h"
+#include "components/enterprise/obfuscation/core/utils.h"
 #endif
 
 using download::DownloadItem;
@@ -331,7 +337,10 @@ class ChromeDownloadManagerDelegateTest
   PrepareDownloadItemForInsecureBlocking(
       const GURL& download_url,
       const std::optional<url::Origin>& request_initiator,
-      const std::optional<GURL>& redirect_url);
+      const std::optional<GURL>& redirect_url,
+      const std::optional<GURL>& frame_url = std::nullopt,
+      const std::optional<GURL>& tab_url = std::nullopt,
+      ui::PageTransition transition_type = ui::PAGE_TRANSITION_LINK);
 
   const std::vector<uint32_t>& download_ids() const { return download_ids_; }
   void GetNextId(uint32_t next_id) { download_ids_.emplace_back(next_id); }
@@ -495,7 +504,15 @@ std::unique_ptr<download::MockDownloadItem>
 ChromeDownloadManagerDelegateTest::PrepareDownloadItemForInsecureBlocking(
     const GURL& download_url,
     const std::optional<Origin>& request_initiator,
-    const std::optional<GURL>& redirect_url) {
+    const std::optional<GURL>& redirect_url,
+    const std::optional<GURL>& frame_url,
+    const std::optional<GURL>& tab_url,
+    ui::PageTransition transition_type) {
+  if (frame_url.has_value()) {
+    NavigateAndCommit(*frame_url);
+  }
+  content::RenderFrameHostTester::For(main_rfh())->ClearConsoleMessages();
+
   std::vector<GURL> url_chain;
   if (redirect_url.has_value())
     url_chain.push_back(redirect_url.value());
@@ -509,6 +526,12 @@ ChromeDownloadManagerDelegateTest::PrepareDownloadItemForInsecureBlocking(
       .WillByDefault(ReturnRefOfCopy(url_chain));
   ON_CALL(*download_item, GetRequestInitiator())
       .WillByDefault(ReturnRefOfCopy(request_initiator));
+  if (tab_url.has_value()) {
+    ON_CALL(*download_item, GetTabUrl())
+        .WillByDefault(ReturnRefOfCopy(*tab_url));
+  }
+  ON_CALL(*download_item, GetTransitionType())
+      .WillByDefault(Return(transition_type));
   return download_item;
 }
 
@@ -524,7 +547,7 @@ void ChromeDownloadManagerDelegateTest::VerifyMixedContentExtensionOverride(
   base::test::ScopedFeatureList feature_list;
 
   feature_list.InitAndEnableFeatureWithParameters(
-      features::kTreatUnsafeDownloadsAsActive, parameters);
+      download::features::kTreatUnsafeDownloadsAsActive, parameters);
 
   download::DownloadTargetInfo target_info =
       DetermineDownloadTarget(download_item);
@@ -543,6 +566,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, LastSavePath) {
   EXPECT_CALL(*save_as_download, GetURL())
       .Times(AnyNumber())
       .WillRepeatedly(ReturnRef(download_url));
+  ON_CALL(*save_as_download, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{download_url}));
   EXPECT_CALL(*save_as_download, GetTargetDisposition())
       .Times(AnyNumber())
       .WillRepeatedly(Return(DownloadItem::TARGET_DISPOSITION_PROMPT));
@@ -552,6 +577,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, LastSavePath) {
   EXPECT_CALL(*automatic_download, GetURL())
       .Times(AnyNumber())
       .WillRepeatedly(ReturnRef(download_url));
+  ON_CALL(*automatic_download, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{download_url}));
   EXPECT_CALL(*automatic_download, GetTargetDisposition())
       .Times(AnyNumber())
       .WillRepeatedly(Return(DownloadItem::TARGET_DISPOSITION_OVERWRITE));
@@ -616,6 +643,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, ConflictAction) {
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetURL()).WillRepeatedly(ReturnRef(kUrl));
+  ON_CALL(*download_item, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{kUrl}));
   EXPECT_CALL(*download_item, GetContentDisposition())
       .WillRepeatedly(Return(kTargetDisposition));
 
@@ -639,6 +668,7 @@ TEST_F(ChromeDownloadManagerDelegateTest, ConflictAction) {
   VerifyAndClearExpectations();
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST_F(ChromeDownloadManagerDelegateTest, MaybeDangerousContent) {
 #if BUILDFLAG(ENABLE_PLUGINS)
   content::PluginService::GetInstance()->Init();
@@ -649,6 +679,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, MaybeDangerousContent) {
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetURL()).WillRepeatedly(ReturnRef(url));
+  ON_CALL(*download_item, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{url}));
   EXPECT_CALL(*download_item, GetTargetDisposition())
       .WillRepeatedly(Return(DownloadItem::TARGET_DISPOSITION_OVERWRITE));
   EXPECT_CALL(*delegate(), MockCheckDownloadUrl(_, _))
@@ -709,6 +741,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, DragAndDropDangerous) {
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetURL()).WillRepeatedly(ReturnRef(url));
+  ON_CALL(*download_item, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{url}));
   EXPECT_CALL(*download_item, GetDownloadSource())
       .WillRepeatedly(Return(download::DownloadSource::DRAG_AND_DROP));
   EXPECT_CALL(*download_item, GetForcedFilePath())
@@ -723,6 +757,7 @@ TEST_F(ChromeDownloadManagerDelegateTest, DragAndDropDangerous) {
   EXPECT_EQ(DownloadFileType::DANGEROUS,
             DownloadItemModel(download_item.get()).GetDangerLevel());
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 TEST_F(ChromeDownloadManagerDelegateTest, BlockedByPolicy) {
   const GURL kUrl("http://example.com/foo");
@@ -731,6 +766,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, BlockedByPolicy) {
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetURL()).WillRepeatedly(ReturnRef(kUrl));
+  ON_CALL(*download_item, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{kUrl}));
   EXPECT_CALL(*download_item, GetContentDisposition())
       .WillRepeatedly(Return(kTargetDisposition));
   EXPECT_CALL(*download_item, RequireSafetyChecks())
@@ -768,6 +805,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, NoSafetyChecksNotBlockedByPolicy) {
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetURL()).WillRepeatedly(ReturnRef(kUrl));
+  ON_CALL(*download_item, GetUrlChain())
+      .WillByDefault(ReturnRefOfCopy(std::vector<GURL>{kUrl}));
   EXPECT_CALL(*download_item, GetContentDisposition())
       .WillRepeatedly(Return(kTargetDisposition));
   EXPECT_CALL(*download_item, RequireSafetyChecks())
@@ -939,7 +978,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
                                              kSecureOrigin, kRedirectUrl);
   base::test::ScopedFeatureList feature_list;
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
   download::DownloadTargetInfo target_info =
       DetermineDownloadTarget(download_item.get());
   EXPECT_EQ(download::DOWNLOAD_INTERRUPT_REASON_NONE,
@@ -953,7 +993,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, BlockedAsActiveContent_HttpPageOk) {
   const auto kInsecureOrigin = Origin::Create(GURL("http://example.org"));
 
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
   // Blocking shouldn't occur if the target is secure.
   {
@@ -1000,7 +1041,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
   ON_CALL(*download_item, GetDownloadSource())
       .WillByDefault(Return(download::DownloadSource::CONTEXT_MENU));
   base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
   download::DownloadTargetInfo target_info =
       DetermineDownloadTarget(download_item.get());
@@ -1027,7 +1069,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, BlockedAsActiveContent_HttpChain) {
                                              kSecureOrigin, kRedirectUrl);
   base::test::ScopedFeatureList feature_list;
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
   download::DownloadTargetInfo target_info =
       DetermineDownloadTarget(download_item.get());
 
@@ -1100,7 +1143,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
       PrepareDownloadItemForInsecureBlocking(kFinalUrl, kInitiator,
                                              kRedirectUrl);
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
 #if BUILDFLAG(ENABLE_PLUGINS)
   // DownloadTargetDeterminer looks for plugin handlers if there's an
@@ -1128,7 +1172,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, BlockedAsActiveContent_Localhost) {
       PrepareDownloadItemForInsecureBlocking(kFinalUrl, kInitiator,
                                              kRedirectUrl);
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
 #if BUILDFLAG(ENABLE_PLUGINS)
   // DownloadTargetDeterminer looks for plugin handlers if there's an
@@ -1157,7 +1202,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
       PrepareDownloadItemForInsecureBlocking(kFinalUrl, kInitiator,
                                              kRedirectUrl);
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
 #if BUILDFLAG(ENABLE_PLUGINS)
   // DownloadTargetDeterminer looks for plugin handlers if there's an
@@ -1187,7 +1233,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
       PrepareDownloadItemForInsecureBlocking(kFinalUrl, kSecureOrigin,
                                              kRedirectUrl);
 
-  feature_list.InitAndEnableFeature(features::kTreatUnsafeDownloadsAsActive);
+  feature_list.InitAndEnableFeature(
+      download::features::kTreatUnsafeDownloadsAsActive);
 
 #if BUILDFLAG(ENABLE_PLUGINS)
   // DownloadTargetDeterminer looks for plugin handlers if there's an
@@ -1466,6 +1513,7 @@ TEST_F(ChromeDownloadManagerDelegateTest, InsecureDownloadsBlocked) {
   const GURL kMovieFile("http://example.com/foo.mp4");
   const GURL kSecureFile("https://example.com/foo");
   const GURL kInsecureFile("http://example.com/foo");
+  const GURL kSameOriginInsecureFile("http://example.org/foo");
   const GURL kLocalFile("http://localhost/foo");
   const auto kSecureOrigin = Origin::Create(GURL("https://example.org"));
   const auto kInsecureOrigin = Origin::Create(GURL("http://example.org"));
@@ -1482,91 +1530,154 @@ TEST_F(ChromeDownloadManagerDelegateTest, InsecureDownloadsBlocked) {
     download::DownloadInterruptReason expected_interrupt_reason;
     download::DownloadItem::InsecureDownloadStatus
         expected_insecure_download_status;
+    bool expect_console_message;
 
     const std::string test_name;
+
+    // Optional overrides; `frame_url` defaults to `initiator_origin` (or
+    // empty URL if absent/opaque).
+    std::optional<GURL> frame_url = std::nullopt;
+    std::optional<GURL> tab_url = std::nullopt;
+    ui::PageTransition transition_type = ui::PAGE_TRANSITION_LINK;
   } kTestCases[] = {
       // Secure files, with or without redirects, shouldn't be blocked.
       {kSecureFile, kSecureOrigin, kSecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "secure_with_secure_redirect"},
       {kSecureFile, kSecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "secure_no_redirect"},
       // Secure files initiated from insecure origins should be blocked.
       {kSecureFile, kInsecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::BLOCK,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
        "insecure_no_redirect"},
+      // Same-origin redirect keeps the console message; cross-origin redirect
+      // suppresses it unless the final URL is same-origin with the frame.
+      {kSecureFile, kInsecureOrigin, kInsecureOrigin.GetURL(),
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
+       "insecure_same_origin_redirect"},
+      {kSecureFile, kInsecureOrigin, kSecureUrl,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, false,
+       "insecure_cross_origin_redirect"},
+      {kSameOriginInsecureFile, kInsecureOrigin, kSecureUrl,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
+       "cross_origin_redirect_to_same_origin_download"},
       // Insecure files initiated from secure origins should be silently blocked
       // as mixed downloads.
       {kInsecureFile, kSecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED,
-       download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK, "mixdl"},
+       download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK, true,
+       "mixdl"},
+      {kInsecureFile, kSecureOrigin, kSecureOrigin.GetURL(),
+       download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED,
+       download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK, true,
+       "mixdl_same_origin_redirect"},
       // Secure files initiated from secure origins but redirected insecurely
       // should be silently blocked as mixed downloads.
       {kSecureFile, kSecureOrigin, kInsecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED,
-       download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK,
+       download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK, false,
        "insecure_redirect"},
       // Blobs initiated from secure origins shouldn't be blocked.
       {kNullBlobFile, kSecureOrigin, kSecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "null_secure_blob"},
       {kSecureBlobFile, kSecureOrigin, kSecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "secure_secure_blob"},
       // Neither should blobs initiated from unknown origins, out of an
       // abundance of caution.
       {kNullBlobFile, std::nullopt, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "null_unknown_blob"},
       {kSecureBlobFile, std::nullopt, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "secure_unknown_blob"},
       // Empty origins show up as opaque and should be treated like we don't
       // have an initiator.  Note this may introduce a bypass risk but insecure
       // download warnings are not a security boundary.
       {kNullBlobFile, kBlankOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE, "null_blank_blob"},
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
+       "null_blank_blob"},
       {kSecureBlobFile, kBlankOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE,
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
        "secure_blank_blob"},
       // If we affirmatively know that a blob's initiator is insecure, however,
       // it should still be blocked.
       {kNullBlobFile, kInsecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::BLOCK,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
        "null_insecure_blob"},
       {kInsecureBlobFile, kInsecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::BLOCK,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
        "insecure_insecure_blob"},
       {kSecureBlobFile, kInsecureOrigin, std::nullopt,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::BLOCK,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
        "secure_insecure_blob"},
       // Text, images, audio, etc shouldn't be blocked, even when insecure.
       {kTextFile, kInsecureOrigin, kInsecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE, "insecure_txt"},
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
+       "insecure_txt"},
       {kImageFile, kInsecureOrigin, kInsecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE, "insecure_png"},
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
+       "insecure_png"},
       {kMovieFile, kInsecureOrigin, kInsecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE, "insecure_mp4"},
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
+       "insecure_mp4"},
       // Files hosted on localhost are always secure.
       {kLocalFile, kInsecureOrigin, kInsecureUrl,
        download::DOWNLOAD_INTERRUPT_REASON_NONE,
-       download::DownloadItem::InsecureDownloadStatus::SAFE, "local_secure"},
+       download::DownloadItem::InsecureDownloadStatus::SAFE, false,
+       "local_secure"},
+      // Downloads not chosen by the receiving frame (cross-origin initiator,
+      // browser-initiated, history traversal, reload/restore) only log when the
+      // final URL is same-origin with the frame.
+      {kSecureFile, kInsecureOrigin, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, false,
+       "cross_origin_initiator", kInsecureUrl},
+      {kInsecureFile, std::nullopt, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, false,
+       "browser_initiated_cross_origin", kInsecureOrigin.GetURL(),
+       kInsecureOrigin.GetURL()},
+      {kSameOriginInsecureFile, std::nullopt, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
+       "browser_initiated_same_origin", kInsecureOrigin.GetURL()},
+      {kInsecureFile, kInsecureOrigin, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, false,
+       "history_traversal_cross_origin", std::nullopt, std::nullopt,
+       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_LINK |
+                                 ui::PAGE_TRANSITION_FORWARD_BACK)},
+      {kInsecureFile, kInsecureOrigin, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, false,
+       "reload_or_restore_cross_origin", std::nullopt, std::nullopt,
+       ui::PAGE_TRANSITION_RELOAD},
+      {kSameOriginInsecureFile, kInsecureOrigin, std::nullopt,
+       download::DOWNLOAD_INTERRUPT_REASON_NONE,
+       download::DownloadItem::InsecureDownloadStatus::BLOCK, true,
+       "reload_or_restore_same_origin", std::nullopt, std::nullopt,
+       ui::PAGE_TRANSITION_RELOAD},
   };
 
 #if BUILDFLAG(ENABLE_PLUGINS)
@@ -1580,10 +1691,15 @@ TEST_F(ChromeDownloadManagerDelegateTest, InsecureDownloadsBlocked) {
   pref_service()->SetBoolean(prefs::kHttpsOnlyModeEnabled, false);
 
   for (const auto& test_case : kTestCases) {
+    const GURL frame_url = test_case.frame_url.value_or(
+        test_case.initiator_origin && !test_case.initiator_origin->opaque()
+            ? test_case.initiator_origin->GetURL()
+            : GURL());
     std::unique_ptr<download::MockDownloadItem> download_item =
-        PrepareDownloadItemForInsecureBlocking(test_case.download_url,
-                                               test_case.initiator_origin,
-                                               test_case.redirect_url);
+        PrepareDownloadItemForInsecureBlocking(
+            test_case.download_url, test_case.initiator_origin,
+            test_case.redirect_url, frame_url, test_case.tab_url,
+            test_case.transition_type);
 
     download::DownloadTargetInfo target_info =
         DetermineDownloadTarget(download_item.get());
@@ -1592,6 +1708,18 @@ TEST_F(ChromeDownloadManagerDelegateTest, InsecureDownloadsBlocked) {
     EXPECT_EQ(test_case.expected_insecure_download_status,
               target_info.insecure_download_status)
         << "Bad insecure download status for " << test_case.test_name;
+    const auto& messages =
+        content::RenderFrameHostTester::For(main_rfh())->GetConsoleMessages();
+    if (test_case.expect_console_message) {
+      ASSERT_EQ(messages.size(), 1u)
+          << "Expected console message for " << test_case.test_name;
+      EXPECT_THAT(messages[0],
+                  ::testing::HasSubstr(test_case.download_url.spec()))
+          << "Bad console message for " << test_case.test_name;
+    } else {
+      EXPECT_THAT(messages, ::testing::IsEmpty())
+          << "Unexpected console message for " << test_case.test_name;
+    }
   }
 }
 
@@ -1625,6 +1753,64 @@ TEST_F(ChromeDownloadManagerDelegateTest, InsecureDownloadsBlocked_Regression) {
     EXPECT_EQ(download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK,
               target_info.insecure_download_status)
         << "Failed for transition type: " << transition_type;
+  }
+}
+
+// Regression test for https://crbug.com/583622450: PAGE_TRANSITION_RELOAD must
+// not bypass insecure or mixed-content download blocking, while explicit user
+// retries from chrome://downloads or the download bubble remain exempt.
+TEST_F(ChromeDownloadManagerDelegateTest,
+       InsecureDownloadsBlocked_ReloadBlockedButExplicitRetryAllowed) {
+  const GURL kInsecureFile("http://example.com/foo.zip");
+  const auto kInsecureOrigin = Origin::Create(GURL("http://example.org"));
+  const auto kSecureOrigin = Origin::Create(GURL("https://example.org"));
+
+#if BUILDFLAG(ENABLE_PLUGINS)
+  content::PluginService::GetInstance()->Init();
+#endif
+  pref_service()->SetBoolean(prefs::kHttpsOnlyModeEnabled, false);
+
+  {
+    std::unique_ptr<download::MockDownloadItem> download_item =
+        PrepareDownloadItemForInsecureBlocking(kInsecureFile, kInsecureOrigin,
+                                               std::nullopt);
+    ON_CALL(*download_item, GetTransitionType())
+        .WillByDefault(::testing::Return(ui::PAGE_TRANSITION_RELOAD));
+    download::DownloadTargetInfo target_info =
+        DetermineDownloadTarget(download_item.get());
+    EXPECT_EQ(download::DOWNLOAD_INTERRUPT_REASON_NONE,
+              target_info.interrupt_reason);
+    EXPECT_EQ(download::DownloadItem::InsecureDownloadStatus::BLOCK,
+              target_info.insecure_download_status);
+  }
+
+  {
+    std::unique_ptr<download::MockDownloadItem> download_item =
+        PrepareDownloadItemForInsecureBlocking(kInsecureFile, kSecureOrigin,
+                                               std::nullopt);
+    ON_CALL(*download_item, GetTransitionType())
+        .WillByDefault(::testing::Return(ui::PAGE_TRANSITION_RELOAD));
+    download::DownloadTargetInfo target_info =
+        DetermineDownloadTarget(download_item.get());
+    EXPECT_EQ(download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED,
+              target_info.interrupt_reason);
+    EXPECT_EQ(download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK,
+              target_info.insecure_download_status);
+  }
+
+  for (auto retry_source : {download::DownloadSource::RETRY,
+                            download::DownloadSource::RETRY_FROM_BUBBLE}) {
+    std::unique_ptr<download::MockDownloadItem> download_item =
+        PrepareDownloadItemForInsecureBlocking(kInsecureFile, kSecureOrigin,
+                                               std::nullopt);
+    ON_CALL(*download_item, GetDownloadSource())
+        .WillByDefault(::testing::Return(retry_source));
+    download::DownloadTargetInfo target_info =
+        DetermineDownloadTarget(download_item.get());
+    EXPECT_EQ(download::DOWNLOAD_INTERRUPT_REASON_NONE,
+              target_info.interrupt_reason);
+    EXPECT_EQ(download::DownloadItem::InsecureDownloadStatus::SAFE,
+              target_info.insecure_download_status);
   }
 }
 
@@ -1822,13 +2008,6 @@ TEST_F(ChromeDownloadManagerDelegateTest,
 
 #if !BUILDFLAG(IS_CHROMEOS)
 TEST_F(ChromeDownloadManagerDelegateTest, ScheduleCancelForEphemeralWarning) {
-#if BUILDFLAG(IS_ANDROID)
-  // Enable the feature on Android to activate warnings, and thus ephemeral
-  // warning cancellation.
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(safe_browsing::kMaliciousApkDownloadCheck);
-#endif
-
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetDangerType())
@@ -1845,13 +2024,6 @@ TEST_F(ChromeDownloadManagerDelegateTest, ScheduleCancelForEphemeralWarning) {
 
 TEST_F(ChromeDownloadManagerDelegateTest,
        ScheduleCancelForEphemeralWarning_DownloadKept) {
-#if BUILDFLAG(IS_ANDROID)
-  // Enable the feature on Android to activate warnings, and thus ephemeral
-  // warning cancellation.
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(safe_browsing::kMaliciousApkDownloadCheck);
-#endif
-
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, GetDangerType())
@@ -1866,13 +2038,6 @@ TEST_F(ChromeDownloadManagerDelegateTest,
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
 TEST_F(ChromeDownloadManagerDelegateTest, CancelAllEphemeralWarnings) {
-#if BUILDFLAG(IS_ANDROID)
-  // Enable the feature on Android to activate warnings, and thus ephemeral
-  // warning cancellation.
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(safe_browsing::kMaliciousApkDownloadCheck);
-#endif
-
   std::vector<raw_ptr<download::DownloadItem, DanglingUntriaged>> items;
   auto safe_item = CreateActiveDownloadItem(0);
   EXPECT_CALL(*safe_item, GetDangerType())
@@ -2055,25 +2220,18 @@ class ChromeDownloadManagerDelegateTestWithSafeBrowsing
 
   void RunUnknownVerdictTest(base::FilePath::StringViewType file_name,
                              download::DownloadDangerType expected) {
-#if BUILDFLAG(IS_ANDROID)
-    // Enable telemetry-only mode to prevent UNKNOWN verdicts from triggering the
-    // DangerousDownloadDialog, which would block the UI thread and timeout the test.
-    base::test::ScopedFeatureList feature_list;
-    base::FieldTrialParams params = {
-        {std::string(
-             safe_browsing::kMaliciousApkDownloadCheckTelemetryOnly.name),
-         "true"}};
-    feature_list.InitAndEnableFeatureWithParameters(
-        safe_browsing::kMaliciousApkDownloadCheck, params);
-#endif
-
+    download::DownloadDangerType danger_type =
+        download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
     std::unique_ptr<download::MockDownloadItem> download_item =
         CreateActiveDownloadItem(0);
     EXPECT_CALL(*delegate(), GetDownloadProtectionService());
     EXPECT_CALL(*download_protection_service(), MockCheckClientDownload())
         .WillOnce(Return(safe_browsing::DownloadCheckResult::UNKNOWN));
     EXPECT_CALL(*download_item, GetDangerType())
-        .WillRepeatedly(Return(download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS));
+        .WillRepeatedly([&danger_type]() { return danger_type; });
+    ON_CALL(*download_item, IsDangerous()).WillByDefault([&danger_type]() {
+      return danger_type != download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+    });
     EXPECT_CALL(*download_item, RequireSafetyChecks())
         .WillRepeatedly(Return(true));
 
@@ -2082,7 +2240,11 @@ class ChromeDownloadManagerDelegateTestWithSafeBrowsing
 
     EXPECT_CALL(*download_item,
                 OnContentCheckCompleted(
-                    expected, download::DOWNLOAD_INTERRUPT_REASON_NONE));
+                    expected, download::DOWNLOAD_INTERRUPT_REASON_NONE))
+        .WillOnce([&danger_type](download::DownloadDangerType new_danger_type,
+                                 download::DownloadInterruptReason) {
+          danger_type = new_danger_type;
+        });
 
     base::RunLoop run_loop;
     ASSERT_FALSE(delegate()->ShouldCompleteDownload(download_item.get(),
@@ -2456,9 +2618,6 @@ TEST_F(ChromeDownloadManagerDelegateTestWithSafeBrowsing,
 
 TEST_F(ChromeDownloadManagerDelegateTestWithSafeBrowsing,
        AndroidApkCheck_RegisteredAppStore_SuppressesWarning) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(safe_browsing::kMaliciousApkDownloadCheck);
-
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(0);
   EXPECT_CALL(*download_item, RequireSafetyChecks())
@@ -3274,18 +3433,21 @@ TEST_F(ChromeDownloadManagerDelegateTest, DeobfuscationBeforeCompletion) {
   EXPECT_CALL(*download_item, RequireSafetyChecks())
       .WillRepeatedly(Return(true));
 
-  // Set up obfuscation data and safebrowsing state, as user validation should
-  // happen after these are set.
+  // Set up obfuscation data, as user validation should happen after it is set.
   auto obfuscation_data =
       std::make_unique<enterprise_obfuscation::DownloadObfuscationData>(true);
   download_item->SetUserData(
       enterprise_obfuscation::DownloadObfuscationData::kUserDataKey,
       std::move(obfuscation_data));
+#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
+  // Avoid starting a new Safe Browsing check when completion resumes after
+  // deobfuscation.
   auto sb_state =
       std::make_unique<ChromeDownloadManagerDelegate::SafeBrowsingState>();
   download_item->SetUserData(&ChromeDownloadManagerDelegate::SafeBrowsingState::
                                  kSafeBrowsingUserDataKey,
                              std::move(sb_state));
+#endif  // BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
 
   base::RunLoop run_loop;
   EXPECT_FALSE(delegate()->ShouldCompleteDownload(download_item.get(),
@@ -3734,11 +3896,8 @@ TEST_F(ChromeDownloadManagerDelegateTest, ChooseSavePath_AndroidDesktop) {
          download::features::kEnableDownloadSaveAsSystemFileDialog},
         {});
 
-    ui::FakeSelectFileDialog::Factory* factory =
-        ui::FakeSelectFileDialog::RegisterFactory();
-    factory->SetOpenCallback(base::DoNothing());
-    base::ScopedClosureRunner reset_factory(
-        base::BindOnce([]() { ui::SelectFileDialog::SetFactory(nullptr); }));
+    ui::FakeSelectFileDialog::ScopedFactory factory;
+    factory.SetOpenCallback(base::DoNothing());
 
     base::test::TestFuture<content::SavePackagePathPickedParams,
                            content::SavePackageDownloadCreatedCallback>
@@ -3746,7 +3905,7 @@ TEST_F(ChromeDownloadManagerDelegateTest, ChooseSavePath_AndroidDesktop) {
     delegate()->ChooseSavePath(
         web_contents(), suggested_path, FILE_PATH_LITERAL("html"),
         /*can_save_as_complete=*/true, future.GetCallback());
-    ui::FakeSelectFileDialog* dialog = factory->GetLastDialog();
+    ui::FakeSelectFileDialog* dialog = factory.GetLastDialog();
     ASSERT_NE(nullptr, dialog);
     dialog->CallFileSelectionCanceled();
   }
@@ -3773,15 +3932,69 @@ TEST_F(ChromeDownloadManagerDelegateTest, ChooseSavePath_AndroidDesktop) {
               dialog_bridge->GetDialogType());
   }
 }
+
+TEST_F(ChromeDownloadManagerDelegateTest,
+       ChooseSavePath_IncognitoWebContentsDestroyedBeforeConfirmation) {
+  class TestIncognitoDownloadManagerDelegate
+      : public TestChromeDownloadManagerDelegate {
+   public:
+    explicit TestIncognitoDownloadManagerDelegate(Profile* profile)
+        : TestChromeDownloadManagerDelegate(profile) {}
+    ~TestIncognitoDownloadManagerDelegate() override { Shutdown(); }
+
+    void RequestIncognitoWarningConfirmation(
+        content::WebContents* web_contents,
+        IncognitoWarningConfirmationCallback callback) override {
+      incognito_confirmation_callback_ = std::move(callback);
+    }
+
+    IncognitoWarningConfirmationCallback TakeIncognitoConfirmationCallback() {
+      return std::move(incognito_confirmation_callback_);
+    }
+
+   private:
+    IncognitoWarningConfirmationCallback incognito_confirmation_callback_;
+  };
+
+  base::test::ScopedFeatureList scoped_list;
+  scoped_list.InitAndDisableFeature(
+      download::features::kEnableDownloadSaveAsSystemFileDialog);
+
+  Profile* otr_profile =
+      profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
+  TestIncognitoDownloadManagerDelegate otr_delegate(otr_profile);
+  otr_delegate.SetDownloadManager(download_manager());
+
+  std::unique_ptr<content::WebContents> otr_web_contents =
+      content::WebContentsTester::CreateTestWebContents(otr_profile, nullptr);
+  base::FilePath suggested_path =
+      GetPathInDownloadDir(FILE_PATH_LITERAL("test_page.html"));
+
+  base::test::TestFuture<content::SavePackagePathPickedParams,
+                         content::SavePackageDownloadCreatedCallback>
+      future;
+  otr_delegate.ChooseSavePath(
+      otr_web_contents.get(), suggested_path, FILE_PATH_LITERAL("html"),
+      /*can_save_as_complete=*/true, future.GetCallback());
+
+  ChromeDownloadManagerDelegate::IncognitoWarningConfirmationCallback
+      confirm_callback = otr_delegate.TakeIncognitoConfirmationCallback();
+  ASSERT_TRUE(confirm_callback);
+
+  // Destroy the `WebContents` before the user confirms the incognito prompt.
+  otr_web_contents.reset();
+
+  // Running the callback after `WebContents` destruction should safely no-op.
+  std::move(confirm_callback).Run(/*accepted=*/true);
+
+  EXPECT_FALSE(future.IsReady());
+}
 #endif  // BUILDFLAG(IS_ANDROID)
 
 TEST_F(ChromeDownloadManagerDelegateTest,
        DownloadFilePicker_DropsFullscreenForSecurity) {
-  ui::FakeSelectFileDialog::Factory* factory =
-      ui::FakeSelectFileDialog::RegisterFactory();
-  factory->SetOpenCallback(base::DoNothing());
-  base::ScopedClosureRunner reset_factory(
-      base::BindOnce([]() { ui::SelectFileDialog::SetFactory(nullptr); }));
+  ui::FakeSelectFileDialog::ScopedFactory factory;
+  factory.SetOpenCallback(base::DoNothing());
 
   std::unique_ptr<download::MockDownloadItem> download_item =
       CreateActiveDownloadItem(1);
@@ -3802,8 +4015,8 @@ TEST_F(ChromeDownloadManagerDelegateTest,
       future;
   DownloadFilePicker::ShowFilePicker(download_item.get(), suggested_path,
                                      future.GetCallback());
-  ASSERT_NE(nullptr, factory->GetLastDialog());
-  factory->GetLastDialog()->CallFileSelectionCanceled();
+  ASSERT_NE(nullptr, factory.GetLastDialog());
+  factory.GetLastDialog()->CallFileSelectionCanceled();
   EXPECT_EQ(DownloadConfirmationResult::CANCELED, future.Get<0>());
 
   // If exiting fullscreen destroys WebContents, the picker cancels cleanly.

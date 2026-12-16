@@ -28,6 +28,7 @@
 
 namespace blink {
 
+class DOMWrapperWorld;
 class Event;
 class ExecutionContext;
 
@@ -67,6 +68,13 @@ class CORE_EXPORT EventListener : public GarbageCollected<EventListener>,
   virtual bool BelongsToTheCurrentWorld(ExecutionContext*) const {
     return false;
   }
+
+  // Returns true if this event listener belongs to the main world.
+  virtual bool BelongsToTheMainWorld() const { return false; }
+
+  // Returns the script world this listener is bound to, or nullptr for
+  // world-agnostic native C++ listeners.
+  virtual const DOMWrapperWorld* GetWorldIfAny() const { return nullptr; }
 
   // Returns true if this event listener is considered as the same with the
   // other event listener (in context of EventTarget.removeEventListener).

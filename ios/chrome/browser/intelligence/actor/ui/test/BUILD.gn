@@ -7,10 +7,13 @@ source_set("eg2_tests") {
   testonly = true
   sources = [ "actor_overlay_egtest.mm" ]
   deps = [
+    "//base",
+    "//base/test:test_support",
     "//ios/chrome/app/strings",
     "//ios/chrome/browser/app_bar/ui:constants",
     "//ios/chrome/browser/intelligence/actor/public:actor_control_state",
     "//ios/chrome/browser/intelligence/actor/tools/test:eg_test_support+eg2",
+    "//ios/chrome/browser/intelligence/actor/ui:constants",
     "//ios/chrome/browser/intelligence/features",
     "//ios/chrome/browser/shared/public/features",
     "//ios/chrome/browser/shared/public/snackbar:constants",

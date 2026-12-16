@@ -20,6 +20,7 @@
 #include "base/metrics/user_metrics.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/time/time.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
@@ -50,13 +51,13 @@
 #include "chrome/browser/sharing_hub/sharing_hub_features.h"
 #include "chrome/browser/signin/account_preview_data_service_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
-#include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/sync/sync_ui_util.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
+#include "chrome/browser/ui/actions/chrome_action_properties.h"
 #include "chrome/browser/ui/bookmarks/bookmark_utils.h"
 #include "chrome/browser/ui/browser_actions.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -82,7 +83,6 @@
 #include "chrome/browser/ui/side_panel/side_panel_action_callback.h"
 #include "chrome/browser/ui/side_panel/side_panel_enums.h"
 #include "chrome/browser/ui/startup/default_browser_prompt/default_browser_prompt_manager.h"
-#include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/other_device_tabs_sub_menu_model.h"
 #include "chrome/browser/ui/tabs/recent_tabs_sub_menu_model.h"
 #include "chrome/browser/ui/tabs/remote_tabs_menu_util.h"
@@ -110,6 +110,7 @@
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
 #include "chrome/browser/web_applications/web_app_tab_helper.h"
+#include "chrome/browser/webauthn/passkey_unlock_error_strings.h"
 #include "chrome/common/channel_info.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_paths.h"
@@ -132,9 +133,9 @@
 #include "components/password_manager/core/common/password_manager_pref_names.h"
 #include "components/prefs/pref_member.h"
 #include "components/prefs/pref_service.h"
-#include "components/profile_metrics/browser_profile_type.h"
 #include "components/saved_tab_groups/public/features.h"
 #include "components/send_tab_to_self/features.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "components/signin/public/base/signin_pref_names.h"
 #include "components/signin/public/base/signin_switches.h"
@@ -167,6 +168,7 @@
 #include "ui/base/models/image_model.h"
 #include "ui/base/models/menu_separator_types.h"
 #include "ui/base/resource/resource_bundle.h"
+#include "ui/base/scoped_time.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
@@ -232,6 +234,10 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel,
                                       kAskGoogleAboutThisPageItem);
 DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel,
                                       kContextualTasksSubmenuItem);
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kFindAndEditMenuItem);
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kCutMenuItem);
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kCopyMenuItem);
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kPasteMenuItem);
 DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kSaveAndShareMenuItem);
 DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kCastTitleItem);
 DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(AppMenuModel, kInstallAppItem);
@@ -304,6 +310,7 @@ struct SigninSectionInfo {
   std::u16string title;
   int command_id = 0;
   int button_string_id = 0;
+  std::u16string button_text;
   raw_ptr<const gfx::VectorIcon> icon = nullptr;
   bool has_actionable_error = false;
   std::optional<signin_metrics::PromoAction> signin_promo_action;
@@ -400,9 +407,14 @@ SigninSectionInfo ComputeSigninSectionInfo(Profile* profile) {
           // error UI in the menu.
           return info;
         case syncer::SyncService::UserActionableError::kPasskeysLocked:
-          // TODO(crbug.com/470338958): Show passkey unlock error UI in the app
-          // menu.
-          return info;
+          info.command_id = IDC_SHOW_PASSKEY_UNLOCK;
+          info.button_text = webauthn::GetPasskeyErrorProfileMenuButtonLabel();
+          info.has_actionable_error = true;
+          info.icon =
+              &(features::IsRoundedIconsEnabled()
+                    ? vector_icons::kAccountCircleOffIcon
+                    : vector_icons::kAccountCircleOffChromeRefreshOldIcon);
+          break;
       }
       CHECK_NE(info.command_id, 0);
       return info;
@@ -423,9 +435,10 @@ SigninSectionInfo ComputeSigninSectionInfo(Profile* profile) {
                       ? kAccountCircleFilledIcon
                       : vector_icons::kAccountCircleOldIcon);
     info.signin_promo_action =
-        signin_ui_util::GetSingleAccountForPromos(
+        signin::GetSingleAccountForPromos(
             identity_manager,
-            AccountPreviewDataServiceFactory::GetForProfile(profile))
+            AccountPreviewDataServiceFactory::GetForProfile(profile),
+            g_browser_process->local_state())
                 .IsEmpty()
             ? signin_metrics::PromoAction::
                   PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT
@@ -680,8 +693,15 @@ bool ProfileSubMenuModel::BuildSigninSection(const SigninSectionInfo& info) {
 
   if (info.command_id != 0) {
     CHECK(info.icon);
-    AddItemWithStringIdAndVectorIcon(this, info.command_id,
-                                     info.button_string_id, *info.icon);
+    if (!info.button_text.empty()) {
+      AddItemWithIcon(info.command_id, info.button_text,
+                      ui::ImageModel::FromVectorIcon(
+                          *info.icon, ui::kColorMenuIcon,
+                          ui::SimpleMenuModel::kDefaultIconSize));
+    } else {
+      AddItemWithStringIdAndVectorIcon(this, info.command_id,
+                                       info.button_string_id, *info.icon);
+    }
     if (info.signin_promo_action.has_value()) {
       signin_metrics::LogSignInOffered(signin_metrics::AccessPoint::kMenu,
                                        *info.signin_promo_action);
@@ -787,9 +807,9 @@ PasswordsAndAutofillSubMenuModel::PasswordsAndAutofillSubMenuModel(
                          AppMenuModel::kTravelMenuItem);
   if (base::FeatureList::IsEnabled(
           autofill::features::kAutofillEnableOffersAndLoyaltyCardsSettings)) {
-    AddItemWithStringIdAndVectorIcon(
-        this, IDC_SHOW_OFFERS_AND_LOYALTY_CARDS,
-        IDS_OFFERS_AND_LOYALTY_CARDS_SUBMENU_OPTION, vector_icons::kSellIcon);
+    AddItemWithStringIdAndVectorIcon(this, IDC_SHOW_OFFERS_AND_LOYALTY_CARDS,
+                                     IDS_DEALS_AND_REWARDS_SUBMENU_OPTION,
+                                     vector_icons::kSellIcon);
     SetElementIdentifierAt(
         GetIndexOfCommandId(IDC_SHOW_OFFERS_AND_LOYALTY_CARDS).value(),
         AppMenuModel::kOffersAndLoyaltyCardsMenuItem);
@@ -822,6 +842,10 @@ FindAndEditSubMenuModel::FindAndEditSubMenuModel(
                                    features::IsRoundedIconsEnabled()
                                        ? kContentPasteIcon
                                        : kPasteMenuOldIcon);
+  SetElementIdentifierAt(GetIndexOfCommandId(IDC_CUT).value(),
+                         AppMenuModel::kCutMenuItem);
+  SetElementIdentifierAt(GetIndexOfCommandId(IDC_PASTE).value(),
+                         AppMenuModel::kPasteMenuItem);
 }
 
 class SaveAndShareSubMenuModel : public ui::SimpleMenuModel {
@@ -901,29 +925,20 @@ SaveAndShareSubMenuModel::SaveAndShareSubMenuModel(
       features::IsRoundedIconsEnabled() ? kDriveShortcutIcon
                                         : kDriveShortcutChromeRefreshOldIcon);
   SetElementIdentifierAt(GetItemCount() - 1, AppMenuModel::kCreateShortcutItem);
-  if (!sharing_hub::SharingIsDisabledByPolicy(browser->GetProfile()) ||
-      sharing_hub::DesktopScreenshotsFeatureEnabled(browser->GetProfile())) {
+  if (!sharing_hub::SharingIsDisabledByPolicy(browser->GetProfile())) {
     AddSeparator(ui::NORMAL_SEPARATOR);
     AddTitle(l10n_util::GetStringUTF16(IDS_SAVE_AND_SHARE_MENU_SHARE));
-    if (!sharing_hub::SharingIsDisabledByPolicy(browser->GetProfile())) {
-      AddItemWithStringIdAndVectorIcon(
-          this, IDC_COPY_URL, IDS_APP_MENU_COPY_LINK,
-          features::IsRoundedIconsEnabled() ? vector_icons::kLinkIcon
-                                            : kLinkChromeRefreshOldIcon);
+    AddItemWithStringIdAndVectorIcon(this, IDC_COPY_URL, IDS_APP_MENU_COPY_LINK,
+                                     features::IsRoundedIconsEnabled()
+                                         ? vector_icons::kLinkIcon
+                                         : kLinkChromeRefreshOldIcon);
 
-      BuildSendTabToSelfItem(browser);
+    BuildSendTabToSelfItem(browser);
 
-      AddItemWithStringIdAndVectorIcon(
-          this, IDC_QRCODE_GENERATOR, IDS_APP_MENU_CREATE_QR_CODE,
-          features::IsRoundedIconsEnabled() ? kQrCodeIcon
-                                            : kQrCodeChromeRefreshOldIcon);
-    }
-    if (sharing_hub::DesktopScreenshotsFeatureEnabled(browser->GetProfile())) {
-      AddItemWithStringIdAndVectorIcon(
-          this, IDC_SHARING_HUB_SCREENSHOT, IDS_SHARING_HUB_SCREENSHOT_LABEL,
-          features::IsRoundedIconsEnabled() ? kScreenshotRegionIcon
-                                            : kSharingHubScreenshotOldIcon);
-    }
+    AddItemWithStringIdAndVectorIcon(
+        this, IDC_QRCODE_GENERATOR, IDS_APP_MENU_CREATE_QR_CODE,
+        features::IsRoundedIconsEnabled() ? kQrCodeIcon
+                                          : kQrCodeChromeRefreshOldIcon);
   }
 }
 
@@ -1103,11 +1118,6 @@ void ToolsMenuModel::Build(BrowserWindowInterface* browser) {
                                     : kDockToRightOldIcon
           : features::IsRoundedIconsEnabled() ? kDockToRightIcon
                                               : kDockToLeftOldIcon);
-      const user_education::DisplayNewBadge show_badge =
-          UserEducationService::MaybeShowNewBadge(browser->GetProfile(),
-                                                  tabs::kVerticalTabsNewBadge);
-      SetIsNewFeatureAt(GetIndexOfCommandId(IDC_TOGGLE_VERTICAL_TABS).value(),
-                        show_badge, ui::NewBadgeType::kNew);
     }
   }
 
@@ -1311,6 +1321,9 @@ void AppMenuModel::ExecuteCommand(int command_id, int event_flags) {
 
   LogMenuMetrics(command_id);
 
+  const base::TimeTicks event_time =
+      ui::ScopedTime::GetCurrent(ui::kInputEventTime);
+
   switch (command_id) {
     case IDC_SHOW_BOOKMARK_SIDE_PANEL:
     case IDC_SHOW_HISTORY_CLUSTERS_SIDE_PANEL:
@@ -1324,13 +1337,24 @@ void AppMenuModel::ExecuteCommand(int command_id, int event_flags) {
                   static_cast<std::underlying_type_t<SidePanelOpenTrigger>>(
                       SidePanelOpenTrigger::kAppMenu))
               .Build();
+      if (!event_time.is_null()) {
+        context.SetProperty(chrome::kActionInvocationEventTimeKey, event_time);
+      }
       chrome::ExecuteCommandWithContext(browser_, command_id,
                                         std::move(context));
       break;
     }
 
     default:
-      chrome::ExecuteCommand(browser_, command_id);
+      if (!event_time.is_null()) {
+        chrome::ExecuteCommandWithContext(
+            browser_, command_id,
+            actions::ActionInvocationContext::Builder()
+                .SetProperty(chrome::kActionInvocationEventTimeKey, event_time)
+                .Build());
+      } else {
+        chrome::ExecuteCommand(browser_, command_id);
+      }
       break;
   }
 }
@@ -1511,6 +1535,13 @@ void AppMenuModel::LogMenuMetrics(int command_id) {
             "WrenchMenu.TimeToAction.OpenOtherDeviceTab", delta);
       }
       LogMenuAction(MENU_ACTION_OTHER_DEVICE_TAB);
+      break;
+    case IDC_OTHER_DEVICE_TABS_SYNC_HISTORY:
+      if (!uma_action_recorded_) {
+        base::UmaHistogramMediumTimes(
+            "WrenchMenu.TimeToAction.OtherDeviceTabsSyncHistory", delta);
+      }
+      LogMenuAction(MENU_ACTION_OTHER_DEVICE_TABS_SYNC_HISTORY);
       break;
     case IDC_FIND:
       if (!uma_action_recorded_) {
@@ -1752,9 +1783,6 @@ void AppMenuModel::LogMenuMetrics(int command_id) {
                                       delta);
       }
       LogMenuAction(MENU_ACTION_OPTIONS);
-      base::UmaHistogramEnumeration(
-          "Settings.OpenSettingsFromMenu.PerProfileType",
-          profile_metrics::GetBrowserProfileType(browser_->GetProfile()));
       break;
     case IDC_ABOUT:
       if (!uma_action_recorded_) {
@@ -1889,6 +1917,13 @@ void AppMenuModel::LogMenuMetrics(int command_id) {
             "WrenchMenu.TimeToAction.ShowSigninWhenPaused", delta);
       }
       LogMenuAction(MENU_SHOW_SIGNIN_WHEN_PAUSED);
+      break;
+    case IDC_SHOW_PASSKEY_UNLOCK:
+      if (!uma_action_recorded_) {
+        base::UmaHistogramMediumTimes(
+            "WrenchMenu.TimeToAction.ShowPasskeyUnlock", delta);
+      }
+      LogMenuAction(MENU_ACTION_SHOW_PASSKEY_UNLOCK);
       break;
     case IDC_OPEN_GUEST_PROFILE:
       if (!uma_action_recorded_) {
@@ -2570,6 +2605,9 @@ void AppMenuModel::CreateFindAndEditSubMenu() {
       this, kFindAndEditMenuPlaceholder, IDS_FIND_AND_EDIT_MENU,
       sub_menus_.back().get(),
       features::IsRoundedIconsEnabled() ? kFindInPageIcon : kSearchMenuOldIcon);
+  SetElementIdentifierAt(
+      GetIndexOfCommandId(kFindAndEditMenuPlaceholder).value(),
+      kFindAndEditMenuItem);
 }
 
 void AppMenuModel::CreateZoomMenu() {

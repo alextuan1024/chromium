@@ -19,6 +19,7 @@
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/omnibox/browser/autocomplete_match_type.h"
 #include "components/omnibox/browser/fake_autocomplete_controller.h"
+#include "components/omnibox/browser/fake_autocomplete_provider_client.h"
 #include "components/omnibox/browser/mock_autocomplete_provider_client.h"
 #include "components/omnibox/browser/omnibox_popup_selection.h"
 #include "components/omnibox/browser/test_omnibox_client.h"
@@ -233,6 +234,45 @@ TEST_F(SearchboxUtilsTest, FocusChanged) {
       FocusResultedInNavigationType::kNavigationNoAttachments, 1);
 }
 
+TEST_F(SearchboxUtilsTest, DestructorFlushesNavigationMetric) {
+  // Flush on destruction when a navigation occurred without a blur event.
+  {
+    base::HistogramTester histogram_tester;
+    {
+      InteractionMetricsTracker tracker;
+      tracker.FocusChanged(true);
+      tracker.set_focus_resulted_in_navigation(true);
+    }
+    histogram_tester.ExpectUniqueSample(
+        "Omnibox.FocusResultedInNavigation",
+        FocusResultedInNavigationType::kNavigationNoAttachments, 1);
+  }
+
+  // Do not double-log when `FocusChanged(false)` already ran before teardown.
+  {
+    base::HistogramTester histogram_tester;
+    {
+      InteractionMetricsTracker tracker;
+      tracker.FocusChanged(true);
+      tracker.set_focus_resulted_in_navigation(true);
+      tracker.FocusChanged(false);
+    }
+    histogram_tester.ExpectUniqueSample(
+        "Omnibox.FocusResultedInNavigation",
+        FocusResultedInNavigationType::kNavigationNoAttachments, 1);
+  }
+
+  // Do not log on teardown if focus did not result in a navigation.
+  {
+    base::HistogramTester histogram_tester;
+    {
+      InteractionMetricsTracker tracker;
+      tracker.FocusChanged(true);
+    }
+    histogram_tester.ExpectTotalCount("Omnibox.FocusResultedInNavigation", 0);
+  }
+}
+
 TEST_F(SearchboxUtilsTest, GenerateDotComMatch) {
   AutocompleteInput original_input(u"example", 7,
                                    metrics::OmniboxEventProto::NTP,
@@ -381,6 +421,53 @@ TEST_F(SearchboxUtilsTest,
             l10n_util::GetStringFUTF16(
                 IDS_ACC_CONTEXTUAL_SEARCH_OPENS_IN_SIDE_PANEL_SUFFIX,
                 u"foo search suggestion"));
+}
+
+TEST_F(SearchboxUtilsTest,
+       GetAccessibilityLabelForSelection_FeaturedKeywordMode) {
+  FakeAutocompleteProviderClient provider_client;
+  TemplateURLService* turl_service = provider_client.GetTemplateURLService();
+  turl_service->Load();
+  turl_service->RegisterExtensionControlledTURL(
+      "ext_agent", "My Agent", "myagent",
+      "chrome-extension://ext_agent/?q={searchTerms}",
+      base::Time::FromSecondsSinceUnixEpoch(100),
+      /*unscoped_mode_allowed=*/false);
+
+  AutocompleteMatch match(
+      nullptr, 1465, false,
+      omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch);
+  match.keyword = u"myagent";
+  match.associated_keyword = u"myagent";
+  match.fill_into_edit = u"@myagent";
+  AutocompleteResult result;
+  result.AppendMatches({match});
+
+  const std::u16string expected_with_at = l10n_util::GetStringFUTF16(
+      IDS_ACC_KEYWORD_MODE_WITH_SHORTCUT, u"@myagent", u"My Agent");
+  EXPECT_EQ(
+      GetAccessibilityLabelForSelection(
+          result,
+          OmniboxPopupSelection(0,
+                                OmniboxPopupSelection::LineState::kKeywordMode),
+          /*header_text=*/u"", /*match_text=*/u"",
+          /*include_positional_info=*/false, turl_service, &provider_client),
+      expected_with_at);
+
+  // Falls back to `match.keyword` when `fill_into_edit` is empty.
+  match.fill_into_edit.clear();
+  AutocompleteResult fallback_result;
+  fallback_result.AppendMatches({match});
+  const std::u16string expected_fallback = l10n_util::GetStringFUTF16(
+      IDS_ACC_KEYWORD_MODE_WITH_SHORTCUT, u"myagent", u"My Agent");
+  EXPECT_EQ(
+      GetAccessibilityLabelForSelection(
+          fallback_result,
+          OmniboxPopupSelection(0,
+                                OmniboxPopupSelection::LineState::kKeywordMode),
+          /*header_text=*/u"", /*match_text=*/u"",
+          /*include_positional_info=*/false, turl_service, &provider_client),
+      expected_fallback);
 }
 
 }  // namespace searchbox

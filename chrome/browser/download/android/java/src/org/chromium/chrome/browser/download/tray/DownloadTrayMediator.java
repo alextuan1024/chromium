@@ -4,6 +4,7 @@
 
 package org.chromium.chrome.browser.download.tray;
 
+import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.content.Context;
@@ -17,6 +18,7 @@ import androidx.annotation.VisibleForTesting;
 import androidx.core.text.BidiFormatter;
 import androidx.core.text.TextDirectionHeuristicsCompat;
 
+import org.chromium.base.Callback;
 import org.chromium.base.MathUtils;
 import org.chromium.base.TimeUtils;
 import org.chromium.build.annotations.NullMarked;
@@ -25,6 +27,11 @@ import org.chromium.chrome.browser.download.DownloadIconUtils;
 import org.chromium.chrome.browser.download.DownloadStateModel;
 import org.chromium.chrome.browser.download.R;
 import org.chromium.chrome.browser.download.StringUtils;
+import org.chromium.chrome.browser.download.tray.DownloadTrayItemProperties.ActionButton;
+import org.chromium.chrome.browser.download.tray.DownloadTrayMetrics.Action;
+import org.chromium.chrome.browser.download.tray.DownloadTrayMetrics.CompletionPopupCloseReason;
+import org.chromium.chrome.browser.download.tray.DownloadTrayMetrics.CompletionPopupNotShownReason;
+import org.chromium.chrome.browser.download.tray.DownloadTrayMetrics.Surface;
 import org.chromium.components.browser_ui.util.DownloadUtils;
 import org.chromium.components.offline_items_collection.ContentId;
 import org.chromium.components.offline_items_collection.OfflineItem;
@@ -62,8 +69,13 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
          */
         boolean showCompletions(View anchor, ModelList rows);
 
-        /** As {@link #showCompletions}, but shows {@code rows} as the full tray. */
-        boolean showFullTray(View anchor, ModelList rows);
+        /**
+         * As {@link #showCompletions}, but shows {@code rows} as the full tray.
+         *
+         * @param openedByTouch Whether the tray was opened via touchscreen, so row action buttons
+         *     start visible even when a precision pointer is attached.
+         */
+        boolean showFullTray(View anchor, ModelList rows, boolean openedByTouch);
 
         /** Dismisses the popup, if showing. */
         void dismiss();
@@ -83,6 +95,10 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
     private final Runnable mOnActioned;
     private final DownloadTrayDelegate mDelegate;
     private final PopupController mPopupController;
+    private final ActionButton mPauseAction;
+    private final ActionButton mResumeAction;
+    private final ActionButton mRetryAction;
+    private final ActionButton mCancelAction;
 
     /**
      * Downloads this window saw complete that the user hasn't acted on, as desktop's {@code
@@ -100,6 +116,9 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
 
     /** Whether the showing popup is the full tray rather than the completion popup. */
     private boolean mIsFullTrayShowing;
+
+    /** Whether the showing completion popup still needs a close-reason metric recorded. */
+    private boolean mShouldRecordCompletionClose;
 
     /**
      * Completions since the last popup, waiting to be shown once nothing is still downloading. Kept
@@ -141,6 +160,30 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
         mOnActioned = onActioned;
         mDelegate = delegate;
         mPopupController = popupController;
+        mPauseAction =
+                new ActionButton(
+                        R.drawable.ic_pause_white_24dp,
+                        R.string.download_notification_pause_button,
+                        R.string.download_tray_item_pause_accessibility,
+                        withActionMetric(Action.PAUSE, mModel::pauseDownload));
+        mResumeAction =
+                new ActionButton(
+                        R.drawable.ic_play_arrow_white_24dp,
+                        R.string.download_notification_resume_button,
+                        R.string.download_tray_item_resume_accessibility,
+                        withActionMetric(Action.RESUME, mModel::resumeDownload));
+        mRetryAction =
+                new ActionButton(
+                        R.drawable.ic_refresh_24dp,
+                        R.string.download_notification_resume_button,
+                        R.string.download_tray_item_retry_accessibility,
+                        withActionMetric(Action.RETRY, mModel::resumeDownload));
+        mCancelAction =
+                new ActionButton(
+                        R.drawable.material_ic_close_24dp,
+                        R.string.download_notification_cancel_button,
+                        R.string.download_tray_item_cancel_accessibility,
+                        withActionMetric(Action.CANCEL, mModel::cancelDownload));
         mModel.addObserver(this);
     }
 
@@ -152,6 +195,7 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
 
     /** Called by the popup controller whenever the popup is dismissed, for any reason. */
     void onDismissed() {
+        recordCompletionPopupClosed(CompletionPopupCloseReason.OTHER);
         mShownRows.clear();
         mShownList = null;
         mIsFullTrayShowing = false;
@@ -161,8 +205,10 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
      * Opens the full tray of this window's recent downloads, or closes it if it is open. As
      * desktop's main view, listed downloads count as acted on, and with nothing to list the
      * download history opens instead.
+     *
+     * @param openedByTouch Whether the toolbar button click came from a touchscreen.
      */
-    void toggleFullTray() {
+    void toggleFullTray(boolean openedByTouch) {
         if (mIsFullTrayShowing) {
             mPopupController.dismiss();
             return;
@@ -176,20 +222,27 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
         Map<ContentId, ListItem> rowsById = new ArrayMap<>();
         ModelList rows = buildFullTrayRows(rowsById);
         if (rows.isEmpty()) {
+            DownloadTrayMetrics.recordFullTrayRowCount(0);
             openDownloadHistory();
             return;
         }
         // Showing first dismisses any completion popup, which clears the shown rows, so record the
         // new ones only once the tray is showing.
-        if (!mPopupController.showFullTray(anchor, rows)) return;
+        recordCompletionPopupClosed(CompletionPopupCloseReason.REPLACED_BY_FULL_TRAY);
+        if (!mPopupController.showFullTray(anchor, rows, openedByTouch)) {
+            return;
+        }
         mShownList = rows;
         mShownRows.putAll(rowsById);
         mIsFullTrayShowing = true;
         mUnactionedIds.removeAll(rowsById.keySet());
+        DownloadTrayMetrics.recordShown(Surface.FULL_TRAY);
+        DownloadTrayMetrics.recordFullTrayRowCount(rows.size());
     }
 
     /** Called when the user asks for the full download history from the tray. */
     void onFullHistoryClicked() {
+        DownloadTrayMetrics.recordAction(Action.FULL_HISTORY);
         mPopupController.dismiss();
         openDownloadHistory();
     }
@@ -212,7 +265,7 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
         if (shownRow != null) {
             if (shouldKeepShownRow(item)) {
                 // A shown row follows its download, e.g. as it progresses, ends or is renamed.
-                updateRow(shownRow.model, item);
+                updateRow(shownRow.model, item, previous);
             } else {
                 // E.g. cancelled or flagged as dangerous, as if removed.
                 removeShownRow(id);
@@ -285,29 +338,64 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
     }
 
     private void maybeShowPendingCompletions() {
-        if (mPendingIds.isEmpty() || isAnythingDownloading()) return;
+        if (mPendingIds.isEmpty() || isAnythingDownloading()) {
+            return;
+        }
         mPendingIds.clear();
 
         // As on desktop, a completion while the popup is up isn't added to it; it's listed the next
         // time the popup opens.
-        if (mShownList != null || !mIsWindowFocused.getAsBoolean()) return;
+        if (mShownList != null) {
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    CompletionPopupNotShownReason.ALREADY_SHOWING);
+            return;
+        }
+        if (!mIsWindowFocused.getAsBoolean()) {
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    CompletionPopupNotShownReason.WINDOW_UNFOCUSED);
+            return;
+        }
 
         long now = TimeUtils.elapsedRealtimeMillis();
-        if (now - mLastShownTimeMs < MIN_SHOW_INTERVAL_MS) return;
+        if (now - mLastShownTimeMs < MIN_SHOW_INTERVAL_MS) {
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    CompletionPopupNotShownReason.TOO_SOON);
+            return;
+        }
 
         View anchor = mAnchorSupplier.get();
-        if (anchor == null || !anchor.isShown()) return;
+        if (anchor == null || !anchor.isShown()) {
+            boolean windowNotVisible =
+                    anchor != null
+                            && (!anchor.isAttachedToWindow()
+                                    || anchor.getRootView().getVisibility() != View.VISIBLE);
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    windowNotVisible
+                            ? CompletionPopupNotShownReason.WINDOW_NOT_VISIBLE
+                            : CompletionPopupNotShownReason.ANCHOR_HIDDEN);
+            return;
+        }
 
         Map<ContentId, ListItem> rowsById = new ArrayMap<>();
         ModelList rows = buildCompletionPopupRows(rowsById);
-        if (rows.isEmpty()) return;
+        if (rows.isEmpty()) {
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    CompletionPopupNotShownReason.NOTHING_NEW);
+            return;
+        }
 
         // Showing replaces any previous popup, whose dismissal clears the shown rows, so set them
         // after.
-        if (!mPopupController.showCompletions(anchor, rows)) return;
+        if (!mPopupController.showCompletions(anchor, rows)) {
+            DownloadTrayMetrics.recordCompletionPopupNotShownReason(
+                    CompletionPopupNotShownReason.SHOW_FAILED);
+            return;
+        }
         mLastShownTimeMs = now;
         mShownList = rows;
         mShownRows.putAll(rowsById);
+        mShouldRecordCompletionClose = true;
+        DownloadTrayMetrics.recordShown(Surface.COMPLETION_POPUP);
     }
 
     /** Builds the completion popup's rows: the un-actioned completions this window shows. */
@@ -405,11 +493,29 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
         mUnactionedIds.retainAll(listedIds);
     }
 
+    /** Records {@code reason} once if the completion popup is currently showing. */
+    void recordCompletionPopupClosed(@CompletionPopupCloseReason int reason) {
+        if (mShouldRecordCompletionClose) {
+            mShouldRecordCompletionClose = false;
+            DownloadTrayMetrics.recordCompletionPopupCloseReason(reason);
+        }
+    }
+
     private void onOpen(OfflineItem item) {
+        DownloadTrayMetrics.recordAction(Action.OPEN);
+        recordCompletionPopupClosed(CompletionPopupCloseReason.ITEM_OPENED);
         mUnactionedIds.remove(item.id);
         mOnActioned.run();
         mPopupController.dismiss();
         mDelegate.openItem(item);
+    }
+
+    private static Callback<ContentId> withActionMetric(
+            @Action int action, Callback<ContentId> onClick) {
+        return id -> {
+            DownloadTrayMetrics.recordAction(action);
+            onClick.onResult(id);
+        };
     }
 
     /**
@@ -437,26 +543,62 @@ class DownloadTrayMediator implements DownloadStateModel.Observer {
     }
 
     private PropertyModel createItemModel(OfflineItem item) {
-        PropertyModel row = new PropertyModel(DownloadTrayItemProperties.ALL_KEYS);
-        updateRow(row, item);
+        PropertyModel row =
+                new PropertyModel.Builder(DownloadTrayItemProperties.ALL_KEYS)
+                        .with(DownloadTrayItemProperties.ITEM_ID, assertNonNull(item.id))
+                        .build();
+        updateRow(row, item, /* previous= */ null);
         return row;
     }
 
     /** Fills {@code row} from {@code item}, e.g. as it progresses, ends or is renamed. */
-    private void updateRow(PropertyModel row, OfflineItem item) {
+    private void updateRow(PropertyModel row, OfflineItem item, @Nullable OfflineItem previous) {
         boolean isActive = DownloadStateModel.isActive(item);
         row.set(DownloadTrayItemProperties.ICON, getIcon(item));
         row.set(DownloadTrayItemProperties.TITLE, item.title);
         row.set(
                 DownloadTrayItemProperties.DESCRIPTION,
                 isActive ? getInProgressDescription(item) : getEndedDescription(item));
-        row.set(DownloadTrayItemProperties.IS_IN_PROGRESS, isActive);
         row.set(DownloadTrayItemProperties.PROGRESS, getProgress(item));
+        // State-dependent properties don't change on progress ticks; previous is non-null only for
+        // downloads that were active (which have nothing to open), so ended rows always refresh
+        // fully, including ON_OPEN.
+        if (previous != null && item.state == previous.state) return;
+        row.set(DownloadTrayItemProperties.IS_IN_PROGRESS, isActive);
         row.set(DownloadTrayItemProperties.IS_PAUSED, item.state == OfflineItemState.PAUSED);
         // Only a completed download has a file to open; one in progress or interrupted doesn't.
         row.set(
                 DownloadTrayItemProperties.ON_OPEN,
                 item.state == OfflineItemState.COMPLETE ? _ -> onOpen(item) : null);
+        row.set(DownloadTrayItemProperties.PRIMARY_ACTION, getPrimaryAction(item));
+        row.set(DownloadTrayItemProperties.SECONDARY_ACTION, getSecondaryAction(item));
+    }
+
+    /**
+     * Returns the row's primary action, or null for a completed download. As on the Downloads page
+     * ({@code InProgressViewHolder}), a pending download pauses and an interrupted one resumes.
+     */
+    private @Nullable ActionButton getPrimaryAction(OfflineItem item) {
+        if (item.state == OfflineItemState.IN_PROGRESS || item.state == OfflineItemState.PENDING) {
+            return mPauseAction;
+        }
+        if (item.state == OfflineItemState.PAUSED) {
+            return mResumeAction;
+        }
+        if (item.state == OfflineItemState.INTERRUPTED) {
+            return mRetryAction;
+        }
+        // OfflineItemState.COMPLETE (or any other ended state): no actions.
+        return null;
+    }
+
+    /** Returns the row's secondary action (cancel), or null for a completed download. */
+    private @Nullable ActionButton getSecondaryAction(OfflineItem item) {
+        if (DownloadStateModel.isActive(item) || item.state == OfflineItemState.INTERRUPTED) {
+            return mCancelAction;
+        }
+        // OfflineItemState.COMPLETE (or any other ended state): no actions.
+        return null;
     }
 
     /**

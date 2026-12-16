@@ -82,10 +82,6 @@ class PrintViewManagerBase : public PrintManager, public PrintJob::Observer {
   // asynchronous, the actual printing will not be completed on the return of
   // this function. Returns false if printing is impossible at the moment.
   virtual bool PrintNow(content::RenderFrameHost* rfh);
-#if BUILDFLAG(IS_ANDROID)
-  virtual bool PrintNow(content::RenderFrameHost* rfh,
-                        bool print_selection_only);
-#endif
 
   // Like PrintNow(), but for the node under the context menu, instead of the
   // entire frame.
@@ -156,14 +152,14 @@ class PrintViewManagerBase : public PrintManager, public PrintJob::Observer {
   bool IsCrashed();
 
   void SetPrintingRFH(content::RenderFrameHost* rfh);
+  void ClearPrintingRFH() { printing_rfh_ = nullptr; }
   bool IsCurrentTargetFramePrintingRFH() {
     return &CurrentTargetFrame() == printing_rfh_;
   }
 
   // Helper method to do some common operations and checks when starting to
   // printing.
-  bool StartPrintCommon(content::RenderFrameHost* rfh,
-                        bool print_selection_only);
+  bool StartPrintCommon(content::RenderFrameHost* rfh);
 
 #if BUILDFLAG(ENABLE_OOP_PRINTING)
   // Register with the `PrintBackendServiceManager` as a client for queries
@@ -208,7 +204,6 @@ class PrintViewManagerBase : public PrintManager, public PrintJob::Observer {
   PrintQueriesQueue* queue() { return queue_.get(); }
 
   // PrintJob::Observer overrides:
-  void OnDocDone(int job_id, PrintedDocument* document) override;
   void OnJobDone() override;
   void OnCanceling() override;
   void OnFailed() override;
@@ -357,16 +352,16 @@ class PrintViewManagerBase : public PrintManager, public PrintJob::Observer {
   // Helper method called after a verdict has been obtained from scanning
   // to-be-printed content, right before the actual `print_job_` starts.
   // Printing will proceed only if `allowed` is set to true, otherwise the print
-  // job will be cancelled.
+  // job will be cancelled. No-ops if `print_job_` was released or its document
+  // cookie no longer matches `document_cookie`.
   void CompletePrintDocumentAfterContentAnalysis(
       scoped_refptr<base::RefCountedMemory> print_data,
       const gfx::Size& page_size,
       const gfx::Rect& content_area,
       const gfx::Point& offsets,
+      int document_cookie,
       bool allowed);
 #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
-
-  bool PrintNowImpl(content::RenderFrameHost* rfh, bool print_selection_only);
 
   // The current RFH that is printing with a system printing dialog.
   raw_ptr<content::RenderFrameHost> printing_rfh_ = nullptr;
@@ -377,9 +372,9 @@ class PrintViewManagerBase : public PrintManager, public PrintJob::Observer {
   // Indication that the job is getting canceled.
   bool canceling_job_ = false;
 
-#if BUILDFLAG(IS_ANDROID)
-  bool print_selection_only_ = false;
-#endif
+  // Whether `DidPrintDocument()` has already received a document for the
+  // current `print_job_`.
+  bool did_receive_document_ = false;
 
   // Set while running an inner message loop inside RenderAllMissingPagesNow().
   // This means we are _blocking_ until all the necessary pages have been

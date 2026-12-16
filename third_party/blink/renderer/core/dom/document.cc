@@ -100,7 +100,6 @@
 #include "third_party/blink/renderer/bindings/core/v8/v8_import_node_options.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_observable_array_css_style_sheet.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_overscroll_event_init.h"
-#include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_boolean_importnodeoptions.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_elementcreationoptions_string.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_htmlscriptelement_svgscriptelement.h"
@@ -364,6 +363,7 @@
 #include "third_party/blink/renderer/core/scroll/scrollbar_theme.h"
 #include "third_party/blink/renderer/core/scroll/snap_event.h"
 #include "third_party/blink/renderer/core/speculation_rules/document_speculation_rules.h"
+#include "third_party/blink/renderer/core/svg/graphics/svg_image.h"
 #include "third_party/blink/renderer/core/svg/svg_document_extensions.h"
 #include "third_party/blink/renderer/core/svg/svg_foreign_object_element.h"
 #include "third_party/blink/renderer/core/svg/svg_script_element.h"
@@ -425,6 +425,7 @@
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/hash_functions.h"
+#include "third_party/blink/renderer/platform/wtf/text/ascii_ctype.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_visitor.h"
 #include "third_party/blink/renderer/platform/wtf/text/code_point_iterator.h"
@@ -1340,7 +1341,7 @@ void HandleFrameOwnerInterestForFocusEvent(FocusEvent* focus_event,
 void Document::DefaultEventHandler(Event& event) {
   HandleFrameOwnerInterestForFocusEvent(DynamicTo<FocusEvent>(event),
                                         LocalOwner(), *this);
-  Node::DefaultEventHandler(event);
+  ContainerNode::DefaultEventHandler(event);
 }
 
 bool Document::IsInMainFrame() const {
@@ -1710,7 +1711,11 @@ ProcessingInstruction* Document::createProcessingInstruction(
     const String& target,
     const String& data,
     ExceptionState& exception_state) {
-  if (!IsValidName(target)) {
+  const bool valid_target =
+      RuntimeEnabledFeatures::ProcessingInstructionXmlValidationEnabled()
+          ? MatchesXMLName(target)
+          : IsValidName(target);
+  if (!valid_target) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kInvalidCharacterError,
         StrCat({"The target provided ('", target, "') is not a valid name."}));
@@ -1969,6 +1974,36 @@ void Document::SetContentLanguage(const AtomicString& language) {
       StyleChangeReasonForTracing::Create(style_change_reason::kLanguage));
 }
 
+// https://www.w3.org/TR/xml/#NT-EncName
+// [81] EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*
+bool Document::IsValidXMLEncodingName(const StringView& encoding) {
+  if (encoding.empty()) {
+    return false;
+  }
+  return VisitCharacters(encoding, [](auto chars) {
+    if (!IsAsciiAlpha(chars.front())) {
+      return false;
+    }
+    for (auto c : chars.subspan(1u)) {
+      if (!IsAsciiAlphanumeric(c) && c != '.' && c != '_' && c != '-') {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+void Document::SetXMLEncoding(const String& encoding) {
+  if (encoding.empty()) {
+    xml_encoding_ = String();
+    return;
+  }
+  if (!IsValidXMLEncodingName(encoding)) {
+    return;
+  }
+  xml_encoding_ = encoding;
+}
+
 void Document::setXMLVersion(const String& version,
                              ExceptionState& exception_state) {
   if (!XMLDocumentParser::SupportsXMLVersion(version)) {
@@ -2123,13 +2158,24 @@ CaretPosition* Document::caretPositionFromPoint(
     return nullptr;
   }
 
-  Node* anchor_node = position_with_affinity.AnchorNode();
+  Position position = position_with_affinity.GetPosition();
+  Node* anchor_node = position.AnchorNode();
   if (TextControlElement* text_control = EnclosingTextControl(anchor_node)) {
+    HTMLElement* inner_editor = text_control->InnerEditorElement();
+    // Convert to parent-anchored form before checking containment so positions
+    // anchored before/after the inner editor (whose container is the UA
+    // ShadowRoot) or inside other UA shadow subtrees (e.g., autofill
+    // suggestions) are not retained.
+    Position parent_anchored = position.ParentAnchoredEquivalent();
+    Node* container_node = parent_anchored.AnchorNode();
+    if (!inner_editor || !container_node ||
+        !inner_editor->contains(container_node)) {
+      position = inner_editor ? Position::FirstPositionInNode(*inner_editor)
+                              : Position::InParentBeforeNode(*text_control);
+    } else {
+      position = parent_anchored;
+    }
     anchor_node = text_control;
-    CHECK(anchor_node == text_control ||
-          text_control->InnerEditorElement()->contains(anchor_node))
-        << "We should not expose positions in content (e.g., autofill "
-           "suggestions) not in the editor";
   }
   bool adjust_position = false;
   while (anchor_node->IsInShadowTree() &&
@@ -2140,7 +2186,7 @@ CaretPosition* Document::caretPositionFromPoint(
   }
   Position adjusted_position = adjust_position
                                    ? Position::InParentBeforeNode(*anchor_node)
-                                   : position_with_affinity.GetPosition();
+                                   : position;
   CHECK(!adjusted_position.IsNull());
 
   return CreateCaretPosition(adjusted_position.ParentAnchoredEquivalent());
@@ -2662,7 +2708,7 @@ static void AssertLayoutTreeUpdated(
 #if EXPENSIVE_DCHECKS_ARE_ON()
 void Document::AssertLayoutTreeUpdatedAfterLayout() {
   AssertLayoutTreeUpdated(*this, /*allow_dirty_container_subtrees=*/false);
-  DCHECK(!GetStyleEngine().SkippedContainerRecalc());
+  CHECK(!GetStyleEngine().SkippedContainerRecalc());
 }
 #endif
 
@@ -2709,14 +2755,18 @@ void Document::UpdateStyleAndLayoutTree(LayoutUpgrade& upgrade) {
   // layout to clear that flag again.
   //
   // [1] LayoutUpgrade::ShouldUpgrade
-  DCHECK(!GetStyleEngine().SkippedContainerRecalc());
+  CHECK(!GetStyleEngine().SkippedContainerRecalc());
 }
 
 void Document::UpdateStyleAndLayoutTreeForThisDocument() {
   DCHECK(IsMainThread());
   DCHECK(ThreadState::Current()->IsAllocationAllowed());
-  if (!IsActive() || !View() || View()->ShouldThrottleRendering() ||
-      Lifecycle().LifecyclePostponed()) {
+  if (!IsActive() || !View()) {
+    return;
+  }
+  CHECK(!View()->IsComputingIntersections());
+  CHECK(!StatePreservingAtomicMoveInProgress());
+  if (View()->ShouldThrottleRendering() || Lifecycle().LifecyclePostponed()) {
     return;
   }
 
@@ -2751,9 +2801,11 @@ void Document::UpdateStyleAndLayoutTreeForThisDocument() {
   ViewTransitionUtils::WillUpdateStyleAndLayoutTree(*this);
 
   bool needs_slot_assignment = IsSlotAssignmentDirty();
+  bool has_pending_animation_recalcs =
+      GetStyleEngine().HasPendingAnimationStyleRecalcs();
   bool needs_layout_tree_update = false;
 
-  if (!needs_slot_assignment) {
+  if (!needs_slot_assignment && !has_pending_animation_recalcs) {
     needs_layout_tree_update = NeedsLayoutTreeUpdateForThisDocument();
     if (!needs_layout_tree_update) {
       // Early out for no-op calls before the UMA/UKM measurement is set up to
@@ -2776,6 +2828,11 @@ void Document::UpdateStyleAndLayoutTreeForThisDocument() {
     needs_layout_tree_update = NeedsLayoutTreeUpdateForThisDocument();
   }
 
+  if (has_pending_animation_recalcs) {
+    GetStyleEngine().ApplyPendingAnimationStyleRecalcs();
+    needs_layout_tree_update = NeedsLayoutTreeUpdateForThisDocument();
+  }
+
   if (!needs_layout_tree_update) {
     advance_to_style_clean();
     return;
@@ -2786,7 +2843,7 @@ void Document::UpdateStyleAndLayoutTreeForThisDocument() {
   // least after InStyleRecalc() check below in order to avoid superfluous
   // check, which would be the cause of web tests timeout when dcheck is on.
 
-  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(*this);
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
 
   if (InStyleRecalc()) {
     NOTREACHED() << "We should not re-enter style recalc for the same document";
@@ -2991,7 +3048,8 @@ void Document::UpdateStyleAndLayoutTreeForElement(const Element* element,
   }
   DCHECK(!InStyleRecalc())
       << "UpdateStyleAndLayoutTreeForElement called from within style recalc";
-  if (!NeedsLayoutTreeUpdateForNodeIncludingDisplayLocked(*element)) {
+  if (!NeedsLayoutTreeUpdateForNodeIncludingDisplayLocked(*element) &&
+      !GetStyleEngine().HasPendingAnimationStyleRecalc(*element)) {
     return;
   }
 
@@ -3000,6 +3058,10 @@ void Document::UpdateStyleAndLayoutTreeForElement(const Element* element,
       /*include_self=*/false, /*only_cv_auto=*/only_cv_auto);
   ElementLayoutUpgrade upgrade(*element);
   UpdateStyleAndLayoutTree(upgrade);
+  if (element->InActiveDocument() &&
+      GetStyleEngine().HasPendingAnimationStyleRecalc(*element)) {
+    UpdateStyleAndLayoutTree(upgrade);
+  }
 }
 
 void Document::UpdateStyleAndLayoutTreeForSubtree(const Element* element,
@@ -3013,6 +3075,7 @@ void Document::UpdateStyleAndLayoutTreeForSubtree(const Element* element,
       << "UpdateStyleAndLayoutTreeForSubtree called from within style recalc";
 
   if (NeedsLayoutTreeUpdateForNodeIncludingDisplayLocked(*element) ||
+      GetStyleEngine().HasPendingAnimationStyleRecalcs() ||
       element->ChildNeedsStyleRecalc() ||
       element->ChildNeedsStyleInvalidation()) {
     DisplayLockUtilities::ScopedForcedUpdate scoped_update_forced(
@@ -3177,6 +3240,7 @@ void Document::UpdateStyleAndLayout(DocumentUpdateReason reason) {
   if (Lifecycle().LifecyclePostponed()) {
     return;
   }
+  CHECK(!StatePreservingAtomicMoveInProgress());
   TRACE_EVENT("blink", "Document::UpdateStyleAndLayout");
   LocalFrameView* frame_view = View();
 
@@ -3241,9 +3305,10 @@ void Document::LayoutUpdated() {
 }
 
 void Document::AttachCompositorTimeline(cc::AnimationTimeline* timeline) const {
-  if (!Platform::Current()->IsThreadedAnimationEnabled() ||
-      !GetSettings()->GetAcceleratedCompositingEnabled())
+  if (!Platform::Current()->IsThreadedAnimationEnabled() || !GetPage() ||
+      !GetPage()->DoesComposite()) {
     return;
+  }
 
   if (cc::AnimationHost* host =
           GetPage()->GetChromeClient().GetCompositorAnimationHost(
@@ -3313,6 +3378,15 @@ void Document::UnscheduleUseShadowTreeUpdate(SVGUseElement& element) {
 
 void Document::UpdateUseShadowTreesIfNeeded() {
   ScriptForbiddenScope forbid_script;
+  std::optional<EventDispatchForbiddenScope> forbid_event_dispatch;
+  // Prevent synchronous event dispatch (which can still invoke
+  // `NativeEventListener` such as `Observable` under `ScriptForbiddenScope`)
+  // while rebuilding `<use>` shadow trees. Removable once
+  // `ScriptForbiddenScope` blocks all script execution or
+  // `OmitBlurEventOnElementRemoval` ships.
+  if (RuntimeEnabledFeatures::OmitBlurEventWhenScriptForbiddenEnabled()) {
+    forbid_event_dispatch.emplace();
+  }
 
   // Breadth-first search since nested use elements add to the queue.
   while (!use_elements_needing_update_.empty()) {
@@ -3510,7 +3584,10 @@ void Document::Shutdown() {
     }
   }
 
-  DetachLayoutTree();
+  {
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
+    DetachLayoutTree();
+  }
   layout_view_ = nullptr;
   DCHECK(!View()->IsAttached());
 
@@ -4016,6 +4093,13 @@ void Document::open(LocalDOMWindow* entered_window,
   }
 
   open();
+
+  // Distinguish parsers created by the web-exposed document.open() (and
+  // implicitly by document.write()) from parsers created by internal callers
+  // of open(), e.g. Document::SetContent() for XHR or DOMParser.
+  if (ScriptableDocumentParser* parser = GetScriptableDocumentParser()) {
+    parser->SetWasCreatedByDocumentOpen(true);
+  }
 }
 
 // https://html.spec.whatwg.org/C/dynamic-markup-insertion.html#document-open-steps
@@ -4475,7 +4559,7 @@ bool Document::ShouldComplete() {
          !fetcher_->BlockingRequestCount() && !IsDelayingLoadEvent() &&
          !javascript_url_task_handle_.IsActive() &&
          load_event_progress_ != kLoadEventInProgress &&
-         AllDescendantsAreComplete(this) && !Fetcher()->IsInRequestResource();
+         AllDescendantsAreComplete(this) && !Fetcher()->IsInitiatingRequest();
 }
 
 void Document::Abort() {
@@ -4503,6 +4587,17 @@ void Document::FetchDictionaryFromLinkHeader() {
 bool Document::CheckCompletedInternal() {
   if (!ShouldComplete())
     return false;
+
+  // Defer completion when script is forbidden (except for isolated SVG images,
+  // which disable script execution and expect synchronous data: URL loads
+  // during style recalc) or during style recalc / layout.
+  if (RuntimeEnabledFeatures::DeferCheckCompletedWhenScriptForbiddenEnabled() &&
+      ((ScriptForbiddenScope::IsScriptForbidden() &&
+        !SVGImage::IsInSVGImage(this)) ||
+       InStyleRecalc() || (View() && View()->IsInPerformLayout()))) {
+    CheckLoadEventSoon();
+    return false;
+  }
 
   if (GetFrame() && !UnloadStarted()) {
     GetFrame()->Client()->RunScriptsAtDocumentIdle();
@@ -5866,7 +5961,7 @@ void Document::RemoveFocusedElementOfSubtree(Node& node,
   const auto& focused_element = *node.GetTreeScope().AdjustedFocusedElement();
   if (focused_element.IsDescendantOf(&node) ||
       (!among_children_only && node == focused_element)) {
-    if (StatePreservingAtomicMoveInProgress()) {
+    if (!among_children_only && IsNodeBeingAtomicallyMoved(node)) {
       // With state-preserving atomic move (moveBefore), we don't actually
       // unfocus the element, but we have to make sure the selection UI catches
       // up with the new node's position in the DOM.
@@ -5878,10 +5973,21 @@ void Document::RemoveFocusedElementOfSubtree(Node& node,
       // computed before clearing the focused element.
       const bool set_pending_focus_reset =
           RuntimeEnabledFeatures::FocusResetEventEnabled() && hasFocus();
+      // Synchronous blur/change dispatch while script is forbidden (including
+      // collateral removals and `RemoveChildren()` during `moveBefore()`) can
+      // still invoke `NativeEventListener` (e.g. `Observable`) and re-enter
+      // callers that rely on `ScriptForbiddenScope`.
+      const bool should_omit_blur =
+          RuntimeEnabledFeatures::OmitBlurEventOnElementRemovalEnabled() ||
+          StatePreservingAtomicMoveInProgress() ||
+          (RuntimeEnabledFeatures::OmitBlurEventWhenScriptForbiddenEnabled() &&
+           ScriptForbiddenScope::IsScriptForbidden()) ||
+          (RuntimeEnabledFeatures::
+               OmitBlurEventOnUserAgentShadowElementRemovalEnabled() &&
+           node.IsInUserAgentShadowRoot());
       BlurEventBehavior blur_event_behavior =
-          RuntimeEnabledFeatures::OmitBlurEventOnElementRemovalEnabled()
-              ? BlurEventBehavior::kDropWhenRemoving
-              : BlurEventBehavior::kFire;
+          should_omit_blur ? BlurEventBehavior::kDropWhenRemoving
+                           : BlurEventBehavior::kFire;
       ClearFocusedElement(blur_event_behavior);
       // SetFocusedElement() clears the flag, so set it afterwards. If a
       // (legacy) blur handler moved focus elsewhere, the focused area is no
@@ -6970,9 +7076,22 @@ void Document::WillChangeFrameOwnerProperties(
   GetStyleEngine().SetOwnerColorScheme(color_scheme, preferred_color_scheme);
 }
 
-String Document::cookie(ExceptionState& exception_state) const {
+namespace {
+
+constexpr char kCookiesDisabledInWorldMessage[] =
+    "Cookies are disabled in this isolated world.";
+
+}  // namespace
+
+String Document::cookie(ScriptState* script_state,
+                        ExceptionState& exception_state) const {
   if (!dom_window_ || !GetSettings()->GetCookieEnabled())
     return String();
+
+  if (script_state->World().IsRestrictedIsolatedWorld()) {
+    exception_state.ThrowSecurityError(kCookiesDisabledInWorldMessage);
+    return String();
+  }
 
   CountUse(WebFeature::kCookieGet);
 
@@ -7000,9 +7119,16 @@ String Document::cookie(ExceptionState& exception_state) const {
   return cookie_jar_->Cookies();
 }
 
-void Document::setCookie(const String& value, ExceptionState& exception_state) {
+void Document::setCookie(ScriptState* script_state,
+                         const String& value,
+                         ExceptionState& exception_state) {
   if (!dom_window_ || !GetSettings()->GetCookieEnabled())
     return;
+
+  if (script_state->World().IsRestrictedIsolatedWorld()) {
+    exception_state.ThrowSecurityError(kCookiesDisabledInWorldMessage);
+    return;
+  }
 
   UseCounter::Count(*this, WebFeature::kCookieSet);
 
@@ -7057,6 +7183,24 @@ String Document::domain() const {
              ? GetExecutionContext()->GetSecurityOrigin()->Domain()
              : String();
 }
+
+namespace {
+struct FrameOriginState {
+  DISALLOW_NEW();
+
+  void Trace(Visitor* visitor) const { visitor->Trace(frame); }
+
+  Member<LocalFrame> frame;
+  bool was_cross_origin_to_main;
+  bool was_cross_origin_to_parent;
+};
+}  // namespace
+
+}  // namespace blink
+
+WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::FrameOriginState)
+
+namespace blink {
 
 void Document::setDomain(const String& raw_domain,
                          ExceptionState& exception_state) {
@@ -7150,59 +7294,91 @@ void Document::setDomain(const String& raw_domain,
                       dom_window_->GetSecurityOrigin()->Port() == 0
                           ? WebFeature::kDocumentDomainSetWithDefaultPort
                           : WebFeature::kDocumentDomainSetWithNonDefaultPort);
-    bool was_cross_origin_to_nearest_main_frame =
-        GetFrame()->IsCrossOriginToNearestMainFrame();
-    bool was_cross_origin_to_parent_frame =
-        GetFrame()->IsCrossOriginToParentOrOuterDocument();
     SecurityOrigin* security_origin = dom_window_->GetMutableSecurityOrigin();
+
+    // Changing document.domain mutates a SecurityOrigin that may be shared with
+    // other frames (e.g., about:blank or document.open-aliased documents)
+    // within the current page or related pages. Snapshot pre-mutation
+    // cross-origin status for frames whose own, parent's, or nearest main
+    // frame's SecurityOrigin matches `security_origin`, so only frames whose
+    // status changed are invalidated.
+    auto get_security_origin = [](const Frame* frame) -> const SecurityOrigin* {
+      const SecurityContext* security_context =
+          frame ? frame->GetSecurityContext() : nullptr;
+      return security_context ? security_context->GetSecurityOrigin() : nullptr;
+    };
+    HeapVector<FrameOriginState, 16> frames;
+    auto collect_page_frames = [&](Page* page) {
+      if (!page) {
+        return;
+      }
+      const SecurityOrigin* main_origin =
+          get_security_origin(page->MainFrame());
+      if (!main_origin) {
+        return;
+      }
+      for (Frame* frame = page->MainFrame(); frame;
+           frame = frame->Tree().TraverseNext()) {
+        auto* local_frame = DynamicTo<LocalFrame>(frame);
+        if (!local_frame || !local_frame->DomWindow()) {
+          continue;
+        }
+        const SecurityOrigin* own_origin = get_security_origin(local_frame);
+        const Frame* parent = local_frame->Tree().Parent();
+        const SecurityOrigin* parent_origin = get_security_origin(parent);
+        if (!own_origin || (parent && !parent_origin)) {
+          continue;
+        }
+        if (own_origin != security_origin && main_origin != security_origin &&
+            parent_origin != security_origin) {
+          continue;
+        }
+        frames.push_back(FrameOriginState{
+            local_frame,
+            local_frame->IsCrossOriginToNearestMainFrame(),
+            local_frame->IsCrossOriginToParentOrOuterDocument(),
+        });
+      }
+    };
+    if (Page* current_page = GetFrame()->GetPage()) {
+      collect_page_frames(current_page);
+      for (Page* related_page : current_page->RelatedPages()) {
+        collect_page_frames(related_page);
+      }
+    }
+
     security_origin->SetDomainFromDOM(new_domain);
     if (security_origin->aliased_by_document_open()) {
       UseCounter::Count(*this,
                         WebFeature::kDocumentOpenAliasedOriginDocumentDomain);
     }
 
-    bool is_cross_origin_to_nearest_main_frame =
-        GetFrame()->IsCrossOriginToNearestMainFrame();
-    if (FrameScheduler* frame_scheduler = GetFrame()->GetFrameScheduler()) {
-      frame_scheduler->SetCrossOriginToNearestMainFrame(
-          is_cross_origin_to_nearest_main_frame);
-    }
-    if (View() && (was_cross_origin_to_nearest_main_frame !=
-                   is_cross_origin_to_nearest_main_frame)) {
-      View()->CrossOriginToNearestMainFrameChanged();
-    }
-    if (GetFrame()->IsMainFrame()) {
-      // Notify descendants if their cross-origin-to-main-frame status changed.
-      // TODO(pdr): This will notify even if
-      // |Frame::IsCrossOriginToNearestMainFrame| is the same. Track whether
-      // each child was cross-origin to main before and after changing the
-      // domain, and only notify the changed ones.
-      for (Frame* child = GetFrame()->Tree().FirstChild(); child;
-           child = child->Tree().TraverseNext(GetFrame())) {
-        auto* child_local_frame = DynamicTo<LocalFrame>(child);
-        if (child_local_frame && child_local_frame->View())
-          child_local_frame->View()->CrossOriginToNearestMainFrameChanged();
+    // None of the notifications or security origin updates below can run script
+    // or detach frames, and `Member<LocalFrame>` keeps the snapshotted frames
+    // alive across the loop.
+    for (const auto& [frame, was_cross_origin_to_main,
+                      was_cross_origin_to_parent] : frames) {
+      bool is_cross_origin_to_main = frame->IsCrossOriginToNearestMainFrame();
+      if (was_cross_origin_to_main != is_cross_origin_to_main) {
+        if (FrameScheduler* frame_scheduler = frame->GetFrameScheduler()) {
+          frame_scheduler->SetCrossOriginToNearestMainFrame(
+              is_cross_origin_to_main);
+        }
+        if (LocalFrameView* view = frame->View()) {
+          view->CrossOriginToNearestMainFrameChanged();
+        }
+      }
+      if (LocalFrameView* view = frame->View();
+          view && was_cross_origin_to_parent !=
+                      frame->IsCrossOriginToParentOrOuterDocument()) {
+        view->CrossOriginToParentFrameChanged();
+      }
+      if (frame->DomWindow() &&
+          frame->DomWindow()->GetSecurityOrigin() == security_origin) {
+        frame->DomWindow()->GetScriptController().UpdateSecurityOrigin(
+            security_origin);
       }
     }
-
-    if (View() && was_cross_origin_to_parent_frame !=
-                      GetFrame()->IsCrossOriginToParentOrOuterDocument()) {
-      View()->CrossOriginToParentFrameChanged();
-    }
-    // Notify all child frames if their cross-origin-to-parent status changed.
-    // TODO(pdr): This will notify even if
-    // |Frame::IsCrossOriginToParentOrOuterDocument| is the same. Track whether
-    // each child was cross-origin-to-parent before and after changing the
-    // domain, and only notify the changed ones.
-    for (Frame* child = GetFrame()->Tree().FirstChild(); child;
-         child = child->Tree().NextSibling()) {
-      auto* child_local_frame = DynamicTo<LocalFrame>(child);
-      if (child_local_frame && child_local_frame->View())
-        child_local_frame->View()->CrossOriginToParentFrameChanged();
-    }
-
-    dom_window_->GetScriptController().UpdateSecurityOrigin(
-        dom_window_->GetSecurityOrigin());
   }
 }
 
@@ -7369,16 +7545,19 @@ ScriptPromise<IDLBoolean> Document::hasPrivateToken(
 
   data_->trust_token_query_answerer_->HasTrustTokens(
       issuer_origin,
-      BindOnce(
-          [](WeakPersistent<ScriptPromiseResolver<IDLBoolean>> resolver,
-             WeakPersistent<Document> document,
+      resolver->WrapCallbackInScriptScope(BindOnce(
+          [](WeakPersistent<Document> document,
+             ScriptPromiseResolver<IDLBoolean>* resolver,
              network::mojom::blink::HasTrustTokensResultPtr result) {
             // If there was a Mojo connection error, the promise was already
             // resolved and deleted.
-            if (!document->data_->pending_trust_token_query_resolvers_.Contains(
+            if (!document ||
+                !document->data_->pending_trust_token_query_resolvers_.Contains(
                     resolver)) {
               return;
             }
+            document->data_->pending_trust_token_query_resolvers_.erase(
+                resolver);
 
             switch (result->status) {
               case network::mojom::blink::TrustTokenOperationStatus::kOk: {
@@ -7387,37 +7566,28 @@ ScriptPromise<IDLBoolean> Document::hasPrivateToken(
               }
               case network::mojom::blink::TrustTokenOperationStatus::
                   kInvalidArgument: {
-                ScriptState* state = resolver->GetScriptState();
-                ScriptState::Scope scope(state);
-                resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-                    state->GetIsolate(), DOMExceptionCode::kOperationError,
+                resolver->RejectWithDOMException(
+                    DOMExceptionCode::kOperationError,
                     "Failed to retrieve hasPrivateToken response. Issuer "
-                    "configuration is missing or unsuitable."));
+                    "configuration is missing or unsuitable.");
                 break;
               }
               case network::mojom::blink::TrustTokenOperationStatus::
                   kResourceExhausted: {
-                ScriptState* state = resolver->GetScriptState();
-                ScriptState::Scope scope(state);
-                resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-                    state->GetIsolate(), DOMExceptionCode::kOperationError,
+                resolver->RejectWithDOMException(
+                    DOMExceptionCode::kOperationError,
                     "Failed to retrieve hasPrivateToken response. Exceeded the "
-                    "number-of-issuers limit."));
+                    "number-of-issuers limit.");
                 break;
               }
               default: {
-                ScriptState* state = resolver->GetScriptState();
-                ScriptState::Scope scope(state);
-                resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-                    state->GetIsolate(), DOMExceptionCode::kOperationError,
-                    "Failed to retrieve hasPrivateToken response."));
+                resolver->RejectWithDOMException(
+                    DOMExceptionCode::kOperationError,
+                    "Failed to retrieve hasPrivateToken response.");
               }
             }
-
-            document->data_->pending_trust_token_query_resolvers_.erase(
-                resolver);
           },
-          WrapWeakPersistent(resolver), WrapWeakPersistent(this)));
+          WrapWeakPersistent(this))));
 
   return resolver->Promise();
 }
@@ -7479,16 +7649,19 @@ ScriptPromise<IDLBoolean> Document::hasRedemptionRecord(
 
   data_->trust_token_query_answerer_->HasRedemptionRecord(
       issuer_origin,
-      BindOnce(
-          [](WeakPersistent<ScriptPromiseResolver<IDLBoolean>> resolver,
-             WeakPersistent<Document> document,
+      resolver->WrapCallbackInScriptScope(BindOnce(
+          [](WeakPersistent<Document> document,
+             ScriptPromiseResolver<IDLBoolean>* resolver,
              network::mojom::blink::HasRedemptionRecordResultPtr result) {
             // If there was a Mojo connection error, the promise was already
             // resolved and deleted.
-            if (!document->data_->pending_trust_token_query_resolvers_.Contains(
+            if (!document ||
+                !document->data_->pending_trust_token_query_resolvers_.Contains(
                     resolver)) {
               return;
             }
+            document->data_->pending_trust_token_query_resolvers_.erase(
+                resolver);
 
             switch (result->status) {
               case network::mojom::blink::TrustTokenOperationStatus::kOk: {
@@ -7497,41 +7670,37 @@ ScriptPromise<IDLBoolean> Document::hasRedemptionRecord(
               }
               case network::mojom::blink::TrustTokenOperationStatus::
                   kInvalidArgument: {
-                ScriptState* state = resolver->GetScriptState();
-                ScriptState::Scope scope(state);
-                resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-                    state->GetIsolate(), DOMExceptionCode::kOperationError,
+                resolver->RejectWithDOMException(
+                    DOMExceptionCode::kOperationError,
                     "Failed to retrieve hasRedemptionRecord response. Issuer "
-                    "configuration is missing or unsuitable."));
+                    "configuration is missing or unsuitable.");
                 break;
               }
               default: {
-                ScriptState* state = resolver->GetScriptState();
-                ScriptState::Scope scope(state);
-                resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-                    state->GetIsolate(), DOMExceptionCode::kOperationError,
-                    "Failed to retrieve hasRedemptionRecord response."));
+                resolver->RejectWithDOMException(
+                    DOMExceptionCode::kOperationError,
+                    "Failed to retrieve hasRedemptionRecord response.");
               }
             }
-
-            document->data_->pending_trust_token_query_resolvers_.erase(
-                resolver);
           },
-          WrapWeakPersistent(resolver), WrapWeakPersistent(this)));
+          WrapWeakPersistent(this))));
 
   return promise;
 }
 
 void Document::TrustTokenQueryAnswererConnectionError() {
   data_->trust_token_query_answerer_.reset();
-  for (const auto& resolver : data_->pending_trust_token_query_resolvers_) {
-    ScriptState* state = resolver->GetScriptState();
-    ScriptState::Scope scope(state);
-    resolver->Reject(V8ThrowDOMException::CreateOrEmpty(
-        state->GetIsolate(), DOMExceptionCode::kOperationError,
-        "Internal error retrieving trust token response."));
+  HeapHashSet<Member<ScriptPromiseResolverBase>> resolvers;
+  resolvers.swap(data_->pending_trust_token_query_resolvers_);
+  for (const auto& resolver : resolvers) {
+    if (!IsInParallelAlgorithmRunnable(resolver->GetExecutionContext(),
+                                       resolver->GetScriptState())) {
+      continue;
+    }
+    resolver->RejectWithDOMException(
+        DOMExceptionCode::kOperationError,
+        "Internal error retrieving trust token response.");
   }
-  data_->pending_trust_token_query_resolvers_.clear();
 }
 
 void Document::ariaNotify(const String& announcement,
@@ -7797,7 +7966,6 @@ KURL Document::CompleteURLWithOverride(
   if (url.IsNull())
     return KURL();
 
-  SCOPED_BLINK_UMA_HISTOGRAM_TIMER_HIGHRES("Blink.Document.CompleteURLTime");
   KURL result = url_cache_.Get(base_url_override, url);
   if (result.IsEmpty()) {
     result = Encoding().IsValid() ? KURL(base_url_override, url, Encoding())
@@ -7871,8 +8039,10 @@ KURL Document::OpenSearchDescriptionURL() {
         !EqualIgnoringAsciiCase(link_element->Rel(), kOpenSearchRelation)) {
       continue;
     }
-    if (link_element->Href().IsEmpty())
+    if (link_element->Href().IsEmpty() ||
+        link_element->Href().PotentiallyDanglingMarkup()) {
       continue;
+    }
 
     // Count usage; perhaps we can lock this to secure contexts.
     WebFeature osd_disposition;
@@ -8840,6 +9010,15 @@ void Document::RemoveFromTopLayerImmediately(Element* element) {
   if (!element->IsInTopLayer()) {
     return;
   }
+  // Remove any ::backdrop from the top layer before notifying observers so
+  // `top_layer_elements_` does not transiently contain a ::backdrop without its
+  // originating element.
+  if (PseudoElement* backdrop =
+          element->GetPseudoElement(PseudoId::kPseudoIdBackdrop,
+                                    /*pseudo_argument=*/g_null_atom)) {
+    CHECK(backdrop->IsInTopLayer());
+    RemoveFromTopLayerImmediately(backdrop);
+  }
   wtf_size_t position = top_layer_elements_.Find(element);
   DCHECK_NE(position, kNotFound);
   top_layer_elements_.EraseAt(position);
@@ -8858,16 +9037,6 @@ void Document::RemoveFromTopLayerImmediately(Element* element) {
   }
 
   probe::TopLayerElementsChanged(this);
-
-  // In case a top layer element is being synchronously removed and re-added,
-  // we need to do the same to the backdrop in order to keep it next to this
-  // element in the top layer list.
-  if (PseudoElement* backdrop =
-          element->GetPseudoElement(PseudoId::kPseudoIdBackdrop,
-                                    /*pseudo_argument=*/g_null_atom)) {
-    CHECK(backdrop->IsInTopLayer());
-    RemoveFromTopLayerImmediately(backdrop);
-  }
 }
 
 std::optional<Document::TopLayerReason> Document::IsScheduledForTopLayerRemoval(
@@ -9053,7 +9222,7 @@ void Document::AdjustQuadsForScrollAndAbsoluteZoom(
   }
 
   for (auto& quad : quads)
-    AdjustForAbsoluteZoom::AdjustQuadMaybeExcludingCSSZoom(quad, layout_object);
+    absolute_zoom::AdjustQuadMaybeExcludingCssZoom(quad, layout_object);
 }
 
 void Document::AdjustRectForScrollAndAbsoluteZoom(
@@ -9063,7 +9232,7 @@ void Document::AdjustRectForScrollAndAbsoluteZoom(
     return;
   }
 
-  AdjustForAbsoluteZoom::AdjustRectMaybeExcludingCSSZoom(rect, layout_object);
+  absolute_zoom::AdjustRectMaybeExcludingCssZoom(rect, layout_object);
 }
 
 void Document::SetForceSynchronousParsingForTesting(bool enabled) {
@@ -9092,6 +9261,10 @@ void Document::UpdateHoverActiveState(bool is_active,
 
   UpdateActiveState(is_active, update_active_chain, inner_element_in_document);
   UpdateHoverState(inner_element_in_document);
+}
+
+void Document::ClearActiveState() {
+  UpdateActiveState(/*is_active=*/false, /*update_active_chain=*/true, nullptr);
 }
 
 void Document::UpdateActiveState(bool is_active,
@@ -9231,6 +9404,12 @@ bool Document::HaveRenderBlockingStylesheetsLoaded() const {
 bool Document::HaveRenderBlockingResourcesLoaded() const {
   return !render_blocking_resource_manager_ ||
          !render_blocking_resource_manager_->HasRenderBlockingResources();
+}
+
+bool Document::IsRenderBlockedOnlyOnParsing() const {
+  return render_blocking_resource_manager_ &&
+         render_blocking_resource_manager_
+             ->IsRenderBlockedOnlyOnDocumentParsing();
 }
 
 Locale& Document::GetCachedLocale(const AtomicString& locale) {
@@ -9736,6 +9915,7 @@ void Document::Trace(Visitor* visitor) const {
   visitor->Trace(property_registry_);
   visitor->Trace(policy_);
   visitor->Trace(slot_assignment_engine_);
+  visitor->Trace(elements_needing_canvas_sensitive_state_clear_);
   visitor->Trace(viewport_data_);
   visitor->Trace(lazy_load_media_observer_);
   visitor->Trace(mime_handler_view_before_unload_event_listener_);
@@ -9755,6 +9935,7 @@ void Document::Trace(Visitor* visitor) const {
   visitor->Trace(focused_element_change_observers_);
   visitor->Trace(pending_link_header_preloads_);
   visitor->Trace(elements_needing_shadow_tree_);
+  visitor->Trace(state_preserving_atomic_move_node_);
 #if BUILDFLAG(IS_ANDROID)
   visitor->Trace(payment_link_handler_);
 #endif  // BUILDFLAG(IS_ANDROID)
@@ -9768,6 +9949,23 @@ void Document::Trace(Visitor* visitor) const {
   ContainerNode::Trace(visitor);
 }
 
+bool Document::IsInAtomicMoveSubtreeSlow(const Node& node) const {
+  CHECK(state_preserving_atomic_move_node_);
+  // Walk shadow-including DOM ancestors (`ParentOrShadowHostNode`) rather than
+  // flat-tree ancestors: `moveBefore()` moves a shadow-including DOM subtree
+  // (matching `NotifyNodeRemoved()`/`NotifyNodeInsertedInternal()`), whereas
+  // flat-tree traversal would wrongly include light-DOM children slotted into
+  // a moving `<slot>`, omit unslotted children of a moving shadow host, and
+  // could trigger forbidden slot assignment recalc.
+  for (const Node* curr = node.ParentOrShadowHostNode(); curr;
+       curr = curr->ParentOrShadowHostNode()) {
+    if (curr == state_preserving_atomic_move_node_) {
+      return true;
+    }
+  }
+  return false;
+}
+
 SlotAssignmentEngine& Document::GetSlotAssignmentEngine() {
   if (!slot_assignment_engine_)
     slot_assignment_engine_ = MakeGarbageCollected<SlotAssignmentEngine>();
@@ -9777,6 +9975,46 @@ SlotAssignmentEngine& Document::GetSlotAssignmentEngine() {
 bool Document::IsSlotAssignmentDirty() const {
   return slot_assignment_engine_ &&
          slot_assignment_engine_->HasPendingSlotAssignmentRecalc();
+}
+
+void Document::ScheduleClearSensitiveStateForCanvas(Element& element) {
+  elements_needing_canvas_sensitive_state_clear_.insert(&element);
+  if (LocalFrameView* view = View()) {
+    view->ScheduleAnimation();
+  }
+}
+
+bool Document::ClearScheduledSensitiveStateForCanvas() {
+  if (elements_needing_canvas_sensitive_state_clear_.empty()) {
+    return false;
+  }
+  if (ScriptForbiddenScope::IsScriptForbidden() ||
+      ScriptForbiddenScope::WillBeScriptForbidden()) {
+    if (LocalFrameView* view = View()) {
+      view->ScheduleAnimation();
+    }
+    return false;
+  }
+  // Check HasInCanvasSubtreeStyle() before clearing any element, since
+  // clearing can dirty style, mutate the DOM, and run script (which can queue
+  // more elements).
+  HeapVector<Member<Element>> elements;
+  for (Element* element : elements_needing_canvas_sensitive_state_clear_) {
+    if (&element->GetDocument() == this && element->HasInCanvasSubtreeStyle()) {
+      elements.push_back(element);
+    }
+  }
+  elements_needing_canvas_sensitive_state_clear_.clear();
+  bool changed = false;
+  for (Element* element : elements) {
+    if (&element->GetDocument() != this) {
+      continue;
+    }
+    if (element->ClearSensitiveStateForCanvas()) {
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 bool Document::IsFocusAllowed(FocusTrigger trigger,
@@ -9882,7 +10120,7 @@ void Document::ExecuteJavaScriptUrls() {
                                 &url_to_execute->async_task_context);
     dom_window_->GetScriptController().ExecuteJavaScriptURL(
         url_to_execute->url, network::mojom::CSPDisposition::CHECK,
-        url_to_execute->world.Get());
+        url_to_execute->world.Get(), url_to_execute->initiator_context.Get());
     if (!GetFrame())
       break;
   }
@@ -9890,13 +10128,14 @@ void Document::ExecuteJavaScriptUrls() {
 }
 
 void Document::ProcessJavaScriptUrl(const KURL& url,
-                                    const DOMWrapperWorld* world) {
+                                    const DOMWrapperWorld* world,
+                                    ExecutionContext* initiator_context) {
   DCHECK(url.ProtocolIsJavaScript());
   if (is_initial_empty_document_)
     load_event_progress_ = kLoadEventNotRun;
   GetFrame()->Loader().Progress().ProgressStarted();
   pending_javascript_urls_.push_back(MakeGarbageCollected<PendingJavascriptUrl>(
-      GetExecutionContext(), url, world));
+      GetExecutionContext(), url, world, initiator_context));
   if (!javascript_url_task_handle_.IsActive()) {
     javascript_url_task_handle_ = PostCancellableTask(
         *GetTaskRunner(TaskType::kNetworking), FROM_HERE,
@@ -10108,7 +10347,8 @@ const Node* Document::GetFindInPageActiveMatchNode() const {
 }
 
 void Document::ActivateForPrerendering(
-    const mojom::blink::PrerenderPageActivationParams& params) {
+    const mojom::blink::PrerenderPageActivationParams& params,
+    bool should_unblock_scripts) {
   TRACE_EVENT("navigation", "Document::ActivateForPrerendering",
               perfetto::Flow::FromPointer(this));
   DCHECK(is_prerendering_);
@@ -10117,7 +10357,9 @@ void Document::ActivateForPrerendering(
   if (DocumentLoader* loader = Loader()) {
     loader->NotifyPrerenderingDocumentActivated(params);
   }
-  UnblockScriptExecutionForPrerenderActivation();
+  if (should_unblock_scripts) {
+    UnblockScriptExecutionForPrerenderActivation();
+  }
   Vector<base::OnceClosure> callbacks;
   callbacks.swap(will_dispatch_prerenderingchange_callbacks_);
   for (auto& callback : callbacks) {
@@ -10229,8 +10471,9 @@ Document::PaintPreviewScope::~PaintPreviewScope() {
 Document::PendingJavascriptUrl::PendingJavascriptUrl(
     ExecutionContext* context,
     const KURL& input_url,
-    const DOMWrapperWorld* world)
-    : url(input_url), world(world) {
+    const DOMWrapperWorld* world,
+    ExecutionContext* initiator_context)
+    : url(input_url), world(world), initiator_context(initiator_context) {
   async_task_context.Schedule(context, "javascriptURL",
                               probe::AsyncTaskContext::StackOptions::kScan);
 }
@@ -10239,6 +10482,7 @@ Document::PendingJavascriptUrl::~PendingJavascriptUrl() = default;
 
 void Document::PendingJavascriptUrl::Trace(Visitor* visitor) const {
   visitor->Trace(world);
+  visitor->Trace(initiator_context);
 }
 
 void Document::ResetAgent(Agent& agent) {

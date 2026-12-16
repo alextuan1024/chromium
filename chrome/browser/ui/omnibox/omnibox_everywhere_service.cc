@@ -7,6 +7,8 @@
 #include <memory>
 #include <utility>
 
+#include "base/feature_list.h"
+#include "base/files/file_path.h"
 #include "base/functional/callback_helpers.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
@@ -15,6 +17,7 @@
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
@@ -82,7 +85,8 @@ OmniboxEverywhereService::OmniboxEverywhereService(Profile* profile)
     : profile_(profile),
       fre_controller_(
           std::make_unique<omnibox_everywhere::OmniboxEverywhereFreController>(
-              profile_->GetPrefs())) {
+              profile_->GetPrefs(),
+              TemplateURLServiceFactory::GetForProfile(profile_))) {
   feature_engagement::Tracker* const tracker_service =
       feature_engagement::TrackerFactory::GetForBrowserContext(profile_);
   UserEducationService* const user_education_service =
@@ -173,6 +177,11 @@ bool OmniboxEverywhereService::IsPopupVisibleForProfile() const {
          controller()->ui_manager()->profile() == profile_;
 }
 
+omnibox_everywhere::DesktopWindowService*
+OmniboxEverywhereService::GetDesktopWindowService() {
+  return controller() ? controller()->desktop_window_service() : nullptr;
+}
+
 void OmniboxEverywhereService::MaybeShowLensPromo() {
   if (feature_promo_controller_) {
     feature_promo_controller_->MaybeShowPromo(
@@ -202,6 +211,27 @@ void OmniboxEverywhereService::OnLensSearchClicked() {
 void OmniboxEverywhereService::ShowProfilePicker() {
   if (controller()) {
     controller()->ShowProfilePicker();
+  }
+}
+
+bool OmniboxEverywhereService::IsProfileEligible(Profile* profile) const {
+  return controller() && controller()->IsProfileEligible(profile);
+}
+
+void OmniboxEverywhereService::SwitchToProfile(
+    const base::FilePath& profile_path,
+    gfx::NativeWindow context) {
+  // Fall back to the native Profile Picker if the target profile no longer
+  // resolves or became ineligible between menu open and click, avoiding a
+  // silent no-op (including when an unloaded profile finishes loading and is
+  // found ineligible).
+  if (controller() &&
+      !controller()->InvokeForProfilePath(
+          profile_path, omnibox_everywhere::InvocationSource::kProfilePicker,
+          context,
+          base::BindOnce(&OmniboxEverywhereService::ShowProfilePicker,
+                         weak_factory_.GetWeakPtr()))) {
+    ShowProfilePicker();
   }
 }
 
@@ -263,6 +293,16 @@ void OmniboxEverywhereService::ShowRegionSelectOverlay(
     return;
   }
   std::move(callback).Run(SkBitmap());
+}
+
+void OmniboxEverywhereService::ShowRegionSelectOverlayForDisplays(
+    const RegionSelectDisplaysParams& params,
+    RegionSelectDisplaysCallback callback) {
+  if (auto* manager = ui_manager()) {
+    manager->ShowRegionSelectOverlayForDisplays(params, std::move(callback));
+    return;
+  }
+  std::move(callback).Run({});
 }
 
 void OmniboxEverywhereService::OnFileChooserOpened() {
@@ -399,7 +439,7 @@ gfx::Rect OmniboxEverywhereService::GetInPlaceWindowBounds() const {
   return CalculateInPlaceWindowBounds(popup_bounds, work_area);
 }
 
-void OmniboxEverywhereService::OpenUrlWithInPlaceWindow(
+void OmniboxEverywhereService::OpenUrlInNewWindow(
     const GURL& url,
     ui::PageTransition transition,
     base::OnceCallback<void(content::NavigationHandle&)>
@@ -420,4 +460,32 @@ void OmniboxEverywhereService::OpenUrlWithInPlaceWindow(
   NavigateInBrowserWindow(bwi, url,
                           ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                           transition, std::move(navigation_handle_callback));
+}
+
+void OmniboxEverywhereService::OpenQueryUrl(
+    const GURL& url,
+    ui::mojom::WindowOpenDisposition disposition,
+    ui::PageTransition transition,
+    base::OnceCallback<void(content::NavigationHandle&)>
+        navigation_handle_callback) {
+  if (ShouldOpenQueryInNewWindow(disposition)) {
+    OpenUrlInNewWindow(url, transition, std::move(navigation_handle_callback));
+    return;
+  }
+  OpenUrl(url, disposition, transition, std::move(navigation_handle_callback));
+}
+
+// static
+bool OmniboxEverywhereService::CanOpenInNewWindow(
+    ui::mojom::WindowOpenDisposition disposition) {
+  return disposition == ui::mojom::WindowOpenDisposition::kCurrentTab ||
+         disposition == ui::mojom::WindowOpenDisposition::kNewWindow;
+}
+
+// static
+bool OmniboxEverywhereService::ShouldOpenQueryInNewWindow(
+    ui::mojom::WindowOpenDisposition disposition) {
+  return CanOpenInNewWindow(disposition) &&
+         base::FeatureList::IsEnabled(
+             omnibox::kOmniboxEverywhereNewWindowForAllQueries);
 }

@@ -12,8 +12,10 @@
 #include "ash/frame/frame_view_ash.h"
 #include "ash/frame_throttler/frame_throttling_controller.h"
 #include "ash/frame_throttler/mock_frame_throttling_observer.h"
+#include "ash/public/cpp/shell_window_ids.h"
 #include "ash/public/cpp/test/shell_test_api.h"
 #include "ash/public/cpp/window_properties.h"
+#include "ash/session/test_session_controller_client.h"
 #include "ash/shell.h"
 #include "ash/wm/overview/overview_controller.h"
 #include "ash/wm/overview/overview_test_util.h"
@@ -31,6 +33,7 @@
 #include "base/test/mock_callback.h"
 #include "chromeos/ui/base/app_types.h"
 #include "chromeos/ui/base/window_properties.h"
+#include "chromeos/ui/wm/constants.h"
 #include "components/app_restore/window_properties.h"
 #include "components/exo/buffer.h"
 #include "components/exo/client_controlled_shell_surface.h"
@@ -48,6 +51,8 @@
 #include "components/exo/window_properties.h"
 #include "components/exo/wm_helper.h"
 #include "components/viz/common/resources/shared_image_format.h"
+#include "components/viz/service/surfaces/surface.h"
+#include "components/viz/service/surfaces/surface_manager.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_node_data.h"
@@ -102,6 +107,38 @@ const viz::SharedImageFormat kOpaqueFormat = viz::SinglePlaneFormat::kRGBX_8888;
 using ShellSurfaceTest = test::ExoTestBase;
 
 namespace {
+
+class DestructionVisibilityObserver : public aura::WindowObserver {
+ public:
+  explicit DestructionVisibilityObserver(aura::Window* window) {
+    observation_.Observe(window);
+  }
+
+  DestructionVisibilityObserver(const DestructionVisibilityObserver&) = delete;
+  DestructionVisibilityObserver& operator=(
+      const DestructionVisibilityObserver&) = delete;
+
+  ~DestructionVisibilityObserver() override = default;
+
+  void OnWindowVisibilityChanging(aura::Window* window, bool visible) override {
+    if (window->is_destroying()) {
+      visibility_changed_while_destroying_ = true;
+    }
+  }
+
+  void OnWindowDestroying(aura::Window* window) override {
+    observation_.Reset();
+  }
+
+  bool visibility_changed_while_destroying() const {
+    return visibility_changed_while_destroying_;
+  }
+
+ private:
+  base::ScopedObservation<aura::Window, aura::WindowObserver> observation_{
+      this};
+  bool visibility_changed_while_destroying_ = false;
+};
 
 bool HasBackdrop() {
   ash::WorkspaceController* wc = ash::ShellTestApi().workspace_controller();
@@ -1285,6 +1322,24 @@ TEST_F(ShellSurfaceTest, SetFullscreen) {
   EXPECT_FALSE(HasBackdrop());
   EXPECT_NE(GetContext()->bounds().ToString(),
             shell_surface->GetWidget()->GetWindowBoundsInScreen().ToString());
+}
+
+TEST_F(ShellSurfaceTest, NoFloatWhilePinned) {
+  auto shell_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  aura::Window* window = shell_surface->GetWidget()->GetNativeWindow();
+  window->SetProperty(chromeos::kAppTypeKey, chromeos::AppType::CROSTINI_APP);
+
+  auto pinned_shell_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  pinned_shell_surface->Pin(/*trusted=*/true);
+
+  shell_surface->SetFloatToLocation(chromeos::FloatStartLocation::kBottomRight);
+  EXPECT_FALSE(ash::WindowState::Get(window)->IsFloated());
+
+  pinned_shell_surface->Unpin();
+  shell_surface->SetFloatToLocation(chromeos::FloatStartLocation::kBottomRight);
+  EXPECT_TRUE(ash::WindowState::Get(window)->IsFloated());
 }
 
 TEST_F(ShellSurfaceTest, PreWidgetUnfullscreen) {
@@ -4426,6 +4481,134 @@ TEST_F(ShellSurfaceTest, SetSystemModalNotAllowed) {
   EXPECT_FALSE(ash::Shell::IsSystemModalWindowOpen());
 }
 
+// A toplevel surface cannot have a menu as its parent.
+TEST_F(ShellSurfaceTest, ToplevelWithMenuParentDisallowed) {
+  std::unique_ptr<ShellSurface> parent_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  std::unique_ptr<ShellSurface> menu_surface =
+      test::ShellSurfaceBuilder({100, 100})
+          .SetAsMenu()
+          .SetParent(parent_surface.get())
+          .BuildShellSurface();
+  ASSERT_EQ(ash::kShellWindowId_MenuContainer,
+            menu_surface->GetWidget()->GetNativeWindow()->parent()->GetId());
+
+  // The application id keeps a surface with a parent from being treated as an
+  // X11 override-redirect window.
+  std::unique_ptr<ShellSurface> toplevel =
+      test::ShellSurfaceBuilder({256, 256}).SetNoCommit().BuildShellSurface();
+  toplevel->SetApplicationId("toplevel");
+  toplevel->SetParent(menu_surface.get());
+  toplevel->root_surface()->Commit();
+  aura::Window* window = toplevel->GetWidget()->GetNativeWindow();
+  EXPECT_EQ(nullptr, wm::GetTransientParent(window));
+  EXPECT_NE(ash::kShellWindowId_MenuContainer, window->parent()->GetId());
+
+  // A toplevel surface can still have another toplevel as its parent.
+  toplevel->SetParent(parent_surface.get());
+  EXPECT_EQ(parent_surface->GetWidget()->GetNativeWindow(),
+            wm::GetTransientParent(window));
+}
+
+// The menu parent is also dropped if the application id is set after it.
+TEST_F(ShellSurfaceTest, MenuParentDroppedWhenApplicationIdSetLater) {
+  std::unique_ptr<ShellSurface> parent_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  std::unique_ptr<ShellSurface> menu_surface =
+      test::ShellSurfaceBuilder({100, 100})
+          .SetAsMenu()
+          .SetParent(parent_surface.get())
+          .BuildShellSurface();
+
+  std::unique_ptr<ShellSurface> toplevel =
+      test::ShellSurfaceBuilder({256, 256}).SetNoCommit().BuildShellSurface();
+  toplevel->SetParent(menu_surface.get());
+  toplevel->SetApplicationId("toplevel");
+  toplevel->root_surface()->Commit();
+  aura::Window* window = toplevel->GetWidget()->GetNativeWindow();
+  EXPECT_EQ(nullptr, wm::GetTransientParent(window));
+  EXPECT_NE(ash::kShellWindowId_MenuContainer, window->parent()->GetId());
+}
+
+// A surface without an application id, such as an X11 tooltip, can still have
+// a menu as its parent, as it becomes an override-redirect window.
+TEST_F(ShellSurfaceTest, OverrideRedirectWithMenuParentAllowed) {
+  std::unique_ptr<ShellSurface> parent_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  std::unique_ptr<ShellSurface> menu_surface =
+      test::ShellSurfaceBuilder({100, 100})
+          .SetAsMenu()
+          .SetParent(parent_surface.get())
+          .BuildShellSurface();
+
+  auto buffer = test::ExoTestHelper::CreateBuffer(gfx::Size(64, 64));
+  auto tooltip_surface = std::make_unique<Surface>();
+  auto tooltip = std::make_unique<ShellSurface>(tooltip_surface.get());
+  tooltip_surface->SetParent(menu_surface->root_surface(), gfx::Point());
+  tooltip_surface->Attach(buffer.get());
+  tooltip_surface->Commit();
+  aura::Window* window = tooltip->GetWidget()->GetNativeWindow();
+  EXPECT_EQ(ash::kShellWindowId_ShelfBubbleContainer,
+            window->parent()->GetId());
+  EXPECT_EQ(menu_surface->GetWidget()->GetNativeWindow(),
+            wm::GetTransientParent(window));
+}
+
+// A system modal surface cannot be placed above the lock screen by using a
+// menu as its parent.
+TEST_F(ShellSurfaceTest, SystemModalWithMenuParentNotAboveLockScreen) {
+  std::unique_ptr<ShellSurface> parent_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  std::unique_ptr<ShellSurface> menu_surface =
+      test::ShellSurfaceBuilder({100, 100})
+          .SetAsMenu()
+          .SetParent(parent_surface.get())
+          .BuildShellSurface();
+
+  // While the session is blocked, Ash places a system modal window whose
+  // transient parent is in MenuContainer into LockSystemModalContainer.
+  GetSessionControllerClient()->LockScreen();
+  ASSERT_TRUE(menu_surface->GetWidget());
+  ASSERT_EQ(ash::kShellWindowId_MenuContainer,
+            menu_surface->GetWidget()->GetNativeWindow()->parent()->GetId());
+
+  // The application id keeps a surface with a parent from being treated as an
+  // X11 override-redirect window.
+  std::unique_ptr<ShellSurface> modal_surface =
+      test::ShellSurfaceBuilder({256, 256}).SetNoCommit().BuildShellSurface();
+  modal_surface->SetApplicationId("modal");
+  modal_surface->SetSystemModal(true);
+  modal_surface->SetParent(menu_surface.get());
+  modal_surface->root_surface()->Commit();
+  aura::Window* modal_window = modal_surface->GetWidget()->GetNativeWindow();
+  EXPECT_EQ(ui::mojom::ModalType::kSystem, modal_surface->GetModalType());
+  EXPECT_EQ(nullptr, wm::GetTransientParent(modal_window));
+  EXPECT_EQ(ash::kShellWindowId_SystemModalContainer,
+            modal_window->parent()->GetId());
+}
+
+TEST_F(ShellSurfaceTest, SetSystemModalAndSetMenuMutuallyExclusive) {
+  std::unique_ptr<ShellSurface> menu_surface =
+      test::ShellSurfaceBuilder({100, 100}).SetNoCommit().BuildShellSurface();
+  menu_surface->SetPopup();
+  menu_surface->SetMenu();
+  menu_surface->SetSystemModal(true);
+  menu_surface->root_surface()->Commit();
+  EXPECT_NE(ui::mojom::ModalType::kSystem, menu_surface->GetModalType());
+
+  std::unique_ptr<ShellSurface> modal_surface =
+      test::ShellSurfaceBuilder({100, 100})
+          .SetUseSystemModalContainer()
+          .SetNoCommit()
+          .BuildShellSurface();
+  modal_surface->SetSystemModal(true);
+  modal_surface->SetMenu();
+  modal_surface->root_surface()->Commit();
+  EXPECT_EQ(ui::mojom::ModalType::kSystem, modal_surface->GetModalType());
+  EXPECT_NE(aura::client::WINDOW_TYPE_MENU,
+            modal_surface->GetWidget()->GetNativeWindow()->GetType());
+}
+
 TEST_F(ShellSurfaceTest, PipInitialPosition) {
   std::unique_ptr<ShellSurface> shell_surface =
       test::ShellSurfaceBuilder({256, 256})
@@ -5785,6 +5968,24 @@ TEST_F(ShellSurfaceTest, PopupLostCaptureToSelfDestroyingSibling) {
 
   EXPECT_FALSE(tracker.Contains(B_window));
   EXPECT_FALSE(tracker.Contains(C_window));
+}
+
+// A shell surface whose widget is torn down externally, such as by deleting
+// its native window, must disconnect from its root surface without mutating
+// visibility on the destroying window.
+TEST_F(ShellSurfaceTest, WidgetTeardownDisconnectsRootSurface) {
+  std::unique_ptr<ShellSurface> shell_surface =
+      test::ShellSurfaceBuilder({256, 256}).BuildShellSurface();
+  ASSERT_TRUE(shell_surface->GetWidget());
+  EXPECT_TRUE(shell_surface->root_surface());
+
+  aura::Window* native_window = shell_surface->GetWidget()->GetNativeWindow();
+  DestructionVisibilityObserver visibility_observer(native_window);
+
+  delete native_window;
+  EXPECT_FALSE(shell_surface->GetWidget());
+  EXPECT_FALSE(shell_surface->root_surface());
+  EXPECT_FALSE(visibility_observer.visibility_changed_while_destroying());
 }
 
 }  // namespace exo

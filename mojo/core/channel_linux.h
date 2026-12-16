@@ -6,12 +6,17 @@
 #define MOJO_CORE_CHANNEL_LINUX_H_
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <optional>
 
+#include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/thread_annotations.h"
 #include "build/build_config.h"
 #include "mojo/core/channel_posix.h"
+#include "mojo/core/system_impl_export.h"
+#include "mojo/public/cpp/platform/platform_channel_endpoint.h"
 
 namespace mojo::core {
 
@@ -25,8 +30,7 @@ class DataAvailableNotifier;
 class MOJO_SYSTEM_IMPL_EXPORT ChannelLinux : public ChannelPosix {
  public:
   ChannelLinux(Delegate* delegate,
-               ConnectionParams connection_params,
-               HandlePolicy handle_policy,
+               PlatformChannelEndpoint endpoint,
                scoped_refptr<base::SingleThreadTaskRunner> io_task_runner);
 
   ChannelLinux(const ChannelLinux&) = delete;
@@ -45,6 +49,10 @@ class MOJO_SYSTEM_IMPL_EXPORT ChannelLinux : public ChannelPosix {
   // Controls whether shared memory is used for this channel.
   static void SetSharedMemParameters(bool enabled, uint32_t num_pages);
 
+  // Returns true if upgrades are enabled (see UpgradesEnabled()) and should
+  // also be offered on channels between two non-broker nodes.
+  static bool UpgradesBetweenNonBrokersEnabled();
+
   // ChannelPosix impl:
   void Write(MessagePtr message) override;
   void OfferSharedMemUpgrade();
@@ -59,6 +67,14 @@ class MOJO_SYSTEM_IMPL_EXPORT ChannelLinux : public ChannelPosix {
 
   void StartOnIOThread() override;
   void ShutDownOnIOThread() override;
+
+  // Can be called from any thread.
+  bool IsSharedMemWriterForTesting();
+  size_t SharedMemWriteBufferSizeForTesting();
+
+  // Must be called from the IO thread.
+  bool HasSharedMemReaderForTesting() const;
+  size_t SharedMemReadBufferSizeForTesting() const;
 
  private:
   ~ChannelLinux() override;

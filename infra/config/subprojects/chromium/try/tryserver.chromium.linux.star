@@ -102,11 +102,11 @@ try_.builder(
 )
 
 try_.builder(
-    name = "linux-arm64-rel-fyi",
-    mirrors = ["ci/linux-arm64-rel-fyi"],
+    name = "linux-arm64-rel",
+    mirrors = ["ci/linux-arm64-rel"],
     gn_args = gn_args.config(
         configs = [
-            "ci/linux-arm64-rel-fyi",
+            "ci/linux-arm64-rel",
             "release_try_builder",
         ],
     ),
@@ -133,11 +133,11 @@ try_.builder(
 )
 
 try_.builder(
-    name = "linux-arm64-wayland-rel-fyi",
-    mirrors = ["ci/linux-arm64-wayland-rel-fyi"],
+    name = "linux-arm64-wayland-rel",
+    mirrors = ["ci/linux-arm64-wayland-rel"],
     gn_args = gn_args.config(
         configs = [
-            "ci/linux-arm64-wayland-rel-fyi",
+            "ci/linux-arm64-wayland-rel",
             "release_try_builder",
         ],
     ),
@@ -532,23 +532,6 @@ try_.builder(
 )
 
 try_.builder(
-    name = "linux-webdriver-bidi-rel",
-    description_html = "Runs webdriver bidi tests exactly like linux-rel",
-    mirrors = [
-        "ci/linux-webdriver-bidi-rel",
-    ],
-    gn_args = "ci/linux-webdriver-bidi-rel",
-    ssd = True,
-    contact_team_email = "chrome-devtools@google.com",
-    cq_settings = try_.cq_settings(
-        location_filters = [
-            "third_party/chromium-bidi/.+",
-        ],
-    ),
-    main_list_view = "try",
-)
-
-try_.builder(
     name = "linux-full-remote-rel",
     description_html = "Builds with the same configuration as " + linkify_builder("try", "linux-rel", "chromium") + " builder with more kinds of remote actions.",
     mirrors = builder_config.copy_from("linux-rel"),
@@ -564,7 +547,7 @@ try_.builder(
         # safely.
         add_default_filters = False,
         location_filters = [
-            "build/conifg/siso/.+",
+            "build/config/siso/.+",
         ],
     ),
     siso_configs = ["builder", "default-remote"],

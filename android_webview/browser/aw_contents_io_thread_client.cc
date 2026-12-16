@@ -20,12 +20,15 @@
 #include "base/android/jni_array.h"
 #include "base/android/jni_string.h"
 #include "base/android/jni_weak_ref.h"
+#include "base/check_op.h"
 #include "base/containers/flat_set.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/lazy_instance.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/no_destructor.h"
@@ -38,6 +41,7 @@
 #include "components/embedder_support/android/util/input_stream.h"
 #include "components/embedder_support/android/util/web_resource_response.h"
 #include "components/safe_browsing/core/common/features.h"
+#include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/render_frame_host.h"
@@ -75,8 +79,7 @@ using RenderFrameHostToWeakGlobalRefType =
     map<content::GlobalRenderFrameHostToken, JavaObjectWeakGlobalRef>;
 
 using HostsAndWeakGlobalRefPair =
-    pair<base::flat_set<raw_ptr<RenderFrameHost, CtnExperimental>>,
-         JavaObjectWeakGlobalRef>;
+    pair<base::flat_set<raw_ptr<RenderFrameHost>>, JavaObjectWeakGlobalRef>;
 
 // When browser side navigation is enabled, RenderFrameIDs do not have
 // valid render process host and render frame ids for frame navigations.
@@ -181,14 +184,14 @@ void RfhToIoThreadClientMap::Erase(RenderFrameHost* rfh) {
   content::FrameTreeNodeId frame_tree_node_id = rfh->GetFrameTreeNodeId();
   auto rfh_token = rfh->GetGlobalFrameToken();
   base::AutoLock lock(map_lock_);
-  HostsAndWeakGlobalRefPair& current_entry =
-      frame_tree_node_to_weak_global_ref_[frame_tree_node_id];
-  size_t num_erased = current_entry.first.erase(rfh);
-  DCHECK_EQ(num_erased, 1u);
-  // Only remove this entry from the FrameTreeNodeId map if there are no more
-  // live RenderFrameHosts.
-  if (current_entry.first.empty()) {
-    frame_tree_node_to_weak_global_ref_.erase(frame_tree_node_id);
+  if (auto it = frame_tree_node_to_weak_global_ref_.find(frame_tree_node_id);
+      it != frame_tree_node_to_weak_global_ref_.end()) {
+    it->second.first.erase(rfh);
+    // Only remove this entry from the `FrameTreeNodeId` map if there are no
+    // more live `RenderFrameHost`s.
+    if (it->second.first.empty()) {
+      frame_tree_node_to_weak_global_ref_.erase(it);
+    }
   }
 
   // Always safe to remove the entry from the HostIdPair map, since entries are
@@ -311,6 +314,35 @@ class WebContentsToIoThreadClientMap {
   map<WebContentsKey, JavaObjectWeakGlobalRef> web_contents_to_weak_global_ref_;
 };
 
+class PendingPopupUserData
+    : public content::WebContentsUserData<PendingPopupUserData> {
+ public:
+  ~PendingPopupUserData() override {
+    content::GetIOThreadTaskRunner({})->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            &AwContentsIoThreadClient::PendingPopupState::ResolveOnIoThread,
+            state_));
+  }
+
+  const scoped_refptr<AwContentsIoThreadClient::PendingPopupState>& state()
+      const {
+    return state_;
+  }
+
+ private:
+  explicit PendingPopupUserData(WebContents* contents)
+      : content::WebContentsUserData<PendingPopupUserData>(*contents),
+        state_(base::MakeRefCounted<
+               AwContentsIoThreadClient::PendingPopupState>()) {}
+  friend class WebContentsUserData<PendingPopupUserData>;
+
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+  scoped_refptr<AwContentsIoThreadClient::PendingPopupState> state_;
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(PendingPopupUserData);
+
 // ClientMapEntryUpdater ------------------------------------------------------
 
 class ClientMapEntryUpdater : public content::WebContentsObserver {
@@ -337,9 +369,15 @@ ClientMapEntryUpdater::ClientMapEntryUpdater(
   DCHECK(web_contents);
   DCHECK(jdelegate);
 
-  if (web_contents->GetPrimaryMainFrame()) {
-    RenderFrameCreated(web_contents->GetPrimaryMainFrame());
-  }
+  // Register the primary main frame (even if not yet live) and any live
+  // subframes created before `Associate()` (e.g. inside a pending popup).
+  web_contents->ForEachRenderFrameHost(
+      [this, web_contents](RenderFrameHost* rfh) {
+        if (rfh == web_contents->GetPrimaryMainFrame() ||
+            rfh->IsRenderFrameLive()) {
+          RfhToIoThreadClientMap::GetInstance()->Set(rfh, jdelegate_);
+        }
+      });
 
   WebContentsToIoThreadClientMap::GetInstance()->Set(
       GetWebContentsKey(*web_contents), jdelegate_);
@@ -355,6 +393,15 @@ void ClientMapEntryUpdater::RenderFrameDeleted(RenderFrameHost* rfh) {
 
 void ClientMapEntryUpdater::RenderFrameHostChanged(RenderFrameHost* old_rfh,
                                                    RenderFrameHost* new_rfh) {
+  // A speculative `RenderFrameHost` created before `Associate()` is not visited
+  // by `ForEachRenderFrameHost()`, so register it when it commits. Prerendered
+  // hosts are already mapped under their prerender `FrameTreeNodeId` and still
+  // flow through the swap logic below.
+  if (old_rfh && new_rfh->IsRenderFrameLive() &&
+      !RfhToIoThreadClientMap::GetInstance()->Get(
+          new_rfh->GetGlobalFrameToken())) {
+    RfhToIoThreadClientMap::GetInstance()->Set(new_rfh, jdelegate_);
+  }
   RfhToIoThreadClientMap::GetInstance()->RenderFrameHostChanged(old_rfh,
                                                                 new_rfh);
 }
@@ -389,6 +436,44 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(WebContentsKeyHolder);
 WebContentsKey GetWebContentsKey(content::WebContents& web_contents) {
   return WebContentsKeyHolder::GetOrCreateForWebContents(&web_contents)
       ->GetToken();
+}
+
+// AwContentsIoThreadClient::PendingPopupState ---------------------------------
+
+AwContentsIoThreadClient::PendingPopupState::PendingPopupState() = default;
+
+AwContentsIoThreadClient::PendingPopupState::~PendingPopupState() {
+  CHECK_EQ(deferred_request_count_, 0u);
+}
+
+base::CallbackListSubscription
+AwContentsIoThreadClient::PendingPopupState::AddCallback(
+    base::OnceClosure callback) {
+  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  return callbacks_.Add(std::move(callback));
+}
+
+void AwContentsIoThreadClient::PendingPopupState::ResolveOnIoThread() {
+  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  scoped_refptr<PendingPopupState> self(this);
+  callbacks_.Notify();
+}
+
+bool AwContentsIoThreadClient::PendingPopupState::CanDeferRequest() const {
+  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  return deferred_request_count_ < kMaxDeferredRequests;
+}
+
+void AwContentsIoThreadClient::PendingPopupState::ReserveDeferredRequest() {
+  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  CHECK_LT(deferred_request_count_, kMaxDeferredRequests);
+  ++deferred_request_count_;
+}
+
+void AwContentsIoThreadClient::PendingPopupState::ReleaseDeferredRequest() {
+  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  CHECK_GT(deferred_request_count_, 0u);
+  --deferred_request_count_;
 }
 
 // AwContentsIoThreadClient -----------------------------------------------
@@ -459,6 +544,31 @@ void AwContentsIoThreadClient::Associate(WebContents* web_contents,
   JNIEnv* env = AttachCurrentThread();
   // The ClientMapEntryUpdater lifespan is tied to the WebContents.
   new ClientMapEntryUpdater(env, web_contents, jclient);
+  // Remove after `ClientMapEntryUpdater` calls
+  // `WebContentsToIoThreadClientMap::Set()` so the posted `ResolveOnIoThread()`
+  // observes the associated client on the IO thread.
+  web_contents->RemoveUserData(PendingPopupUserData::UserDataKey());
+}
+
+// static
+void AwContentsIoThreadClient::MarkPendingPopup(WebContents& web_contents) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  PendingPopupUserData::CreateForWebContents(&web_contents);
+}
+
+// static
+scoped_refptr<AwContentsIoThreadClient::PendingPopupState>
+AwContentsIoThreadClient::GetPendingPopupState(WebContents* web_contents) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (!web_contents) {
+    return nullptr;
+  }
+  PendingPopupUserData* data =
+      PendingPopupUserData::FromWebContents(web_contents);
+  if (!data) {
+    return nullptr;
+  }
+  return data->state();
 }
 
 AwContentsIoThreadClient::AwContentsIoThreadClient(const JavaRef<jobject>& obj)
@@ -544,9 +654,8 @@ void StartShouldInterceptRequest(
       "shouldInterceptRequest");
   Java_ShouldInterceptRequestMediator_shouldInterceptRequestFromNative(
       env, obj, request,
-      base::android::ToJniCallback(
-          env, base::BindOnce(&OnShouldInterceptCallback, request_started,
-                              std::move(callback))));
+      base::android::ToJniCallback<jobject>(base::BindOnce(
+          &OnShouldInterceptCallback, request_started, std::move(callback))));
 }
 
 using HeaderInterceptorUpdates =

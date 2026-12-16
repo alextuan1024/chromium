@@ -4,9 +4,12 @@
 
 #include "android_webview/browser/aw_contents.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +19,7 @@
 #include "android_webview/browser/aw_browser_permission_request_delegate.h"
 #include "android_webview/browser/aw_contents_client_bridge.h"
 #include "android_webview/browser/aw_contents_io_thread_client.h"
+#include "android_webview/browser/aw_navigation_ui_data.h"
 #include "android_webview/browser/aw_pdf_exporter.h"
 #include "android_webview/browser/aw_render_process.h"
 #include "android_webview/browser/aw_render_process_keep_alive.h"
@@ -34,11 +38,13 @@
 #include "android_webview/browser/js_java_interaction/aw_web_message_host_factory.h"
 #include "android_webview/browser/lifecycle/aw_contents_lifecycle_notifier.h"
 #include "android_webview/browser/metrics/aw_metrics_service_client.h"
+#include "android_webview/browser/page_load_metrics/aw_navigation_initiator.h"
 #include "android_webview/browser/page_load_metrics/page_load_metrics_initialize.h"
 #include "android_webview/browser/permission/aw_permission_request.h"
 #include "android_webview/browser/permission/permission_callback.h"
 #include "android_webview/browser/permission/permission_request_handler.h"
 #include "android_webview/browser/permission/simple_permission_request.h"
+#include "android_webview/browser/popup_touch_handle_drawable.h"
 #include "android_webview/browser/prefetch/aw_preloading_utils.h"
 #include "android_webview/browser/signin/aw_google_accounts_delegate.h"
 #include "android_webview/browser/state_serializer.h"
@@ -70,7 +76,6 @@
 #include "base/notreached.h"
 #include "base/pickle.h"
 #include "base/supports_user_data.h"
-#include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/trace_event/trace_event.h"
@@ -88,6 +93,7 @@
 #include "components/js_injection/browser/js_communication_host.h"
 #include "components/js_injection/common/enum.mojom.h"
 #include "components/navigation_interception/intercept_navigation_delegate.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "components/payments/content/web_payments_observer.h"
 #include "components/payments/core/features.h"
 #include "components/performance_manager/embedder/performance_manager_registry.h"
@@ -101,6 +107,7 @@
 #include "content/public/browser/android/message_payload.h"
 #include "content/public/browser/android/message_port_helper.h"
 #include "content/public/browser/android/synchronous_compositor.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/browsing_data_remover.h"
@@ -108,6 +115,7 @@
 #include "content/public/browser/favicon_status.h"
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/navigation_ui_data.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/preload_pipeline_info.h"
 #include "content/public/browser/preloading.h"
@@ -123,6 +131,7 @@
 #include "content/public/common/child_process_id.h"
 #include "content/public/common/mhtml_generation_params.h"
 #include "net/base/auth.h"
+#include "net/base/net_errors.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
@@ -134,6 +143,7 @@
 #include "third_party/jni_zero/jni_zero.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 #include "third_party/skia/include/core/SkPicture.h"
+#include "ui/android/view_android.h"
 #include "ui/gfx/android/java_bitmap.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/size.h"
@@ -143,11 +153,14 @@
 
 namespace jni_zero {
 template <>
-inline ScopedJavaLocalRef<jobject> ToJniType<base::i18n::LanguageTag>(
-    JNIEnv* env,
-    const base::i18n::LanguageTag& tag) {
-  return ToJniType(env, std::string(tag.tag_string()));
-}
+struct ToJniTrait<jstring, base::i18n::LanguageTag> {
+  static ScopedJavaLocalRef<jstring> Convert(
+      JNIEnv* env,
+      const base::i18n::LanguageTag& tag) {
+    return ToJniTrait<jstring, std::string_view>::Convert(env,
+                                                          tag.tag_string());
+  }
+};
 }  // namespace jni_zero
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
@@ -379,8 +392,11 @@ void AwContents::UpdateAwRenderProcessAssociation() {
   }
 
   if (rph) {
+    // TODO(b/597054870): Drop has_shards() plumbing once the //content fix
+    // lands.
     AwRenderProcessKeepAlive::GetInstanceForRenderProcessHost(rph)
-        ->AddAwContents();
+        ->AddAwContents(AwBrowserContext::FromWebContents(web_contents_.get())
+                            ->has_shards());
   }
 
   associated_rph_id_ = new_id;
@@ -416,6 +432,17 @@ void AwContents::SetJavaPeers(
 
   navigation_client_ =
       std::make_unique<AwNavigationClient>(env, navigation_client);
+}
+
+void AwContents::MoveHeaderInterceptorsToNewAwContents(
+    JNIEnv* env,
+    AwContents* new_aw_contents) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK(new_aw_contents);
+  // Note: `new_aw_contents` has not yet had its Java peers set up via
+  // SetJavaPeers(), so only self-contained native state should be touched here.
+  new_aw_contents->header_interceptor_store_ =
+      std::move(header_interceptor_store_);
 }
 
 void AwContents::InitializeAndroidAutofill(JNIEnv* env) {
@@ -587,6 +614,18 @@ static void JNI_AwContents_SetAwDrawSWFunctionTable(JNIEnv* env,
                                                     int64_t function_table) {
   RasterHelperSetAwDrawSWFunctionTable(
       reinterpret_cast<AwDrawSWFunctionTable*>(function_table));
+}
+
+static int64_t JNI_AwContents_CreateNavigationUIData(
+    JNIEnv* env,
+    int32_t navigation_initiator_id) {
+  std::optional<page_load_metrics::NavigationInitiator> navigation_initiator =
+      aw_navigation_initiator::FromId(navigation_initiator_id);
+  CHECK(navigation_initiator.has_value())
+      << "Unknown AwNavigationInitiator id: " << navigation_initiator_id;
+  std::unique_ptr<content::NavigationUIData> ui_data =
+      std::make_unique<AwNavigationUIData>(navigation_initiator);
+  return reinterpret_cast<intptr_t>(ui_data.release());
 }
 
 // static
@@ -927,15 +966,22 @@ void AwContents::ClearMatches(JNIEnv* env) {
 
 void AwContents::ClearCache(JNIEnv* env, bool include_disk_files) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  AwRenderProcess* aw_render_process =
-      AwRenderProcess::GetInstanceForRenderProcessHost(
-          web_contents_->GetPrimaryMainFrame()->GetProcess());
 
-  aw_render_process->ClearCache();
+  content::BrowserContext* browser_context = web_contents_->GetBrowserContext();
+
+  for (auto rph_iter = content::RenderProcessHost::AllHostsIterator();
+       !rph_iter.IsAtEnd(); rph_iter.Advance()) {
+    content::RenderProcessHost* const rph = rph_iter.GetCurrentValue();
+    if (rph->IsInitializedAndNotDead()) {
+      AwRenderProcess* aw_render_process =
+          AwRenderProcess::GetInstanceForRenderProcessHost(rph);
+      aw_render_process->ClearCache();
+    }
+  }
 
   if (include_disk_files) {
     content::BrowsingDataRemover* remover =
-        web_contents_->GetBrowserContext()->GetBrowsingDataRemover();
+        browser_context->GetBrowsingDataRemover();
     remover->Remove(
         base::Time(), base::Time::Max(),
         content::BrowsingDataRemover::DATA_TYPE_CACHE,
@@ -958,13 +1004,7 @@ FindHelper* AwContents::GetFindHelper() {
 bool AwContents::IsJavaScriptAllowed() {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   AwSettings* aw_settings = AwSettings::FromWebContents(web_contents_.get());
-  return aw_settings->GetJavaScriptEnabled();
-}
-
-bool AwContents::AllowThirdPartyCookies() {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  AwSettings* aw_settings = AwSettings::FromWebContents(web_contents_.get());
-  return aw_settings->GetAllowThirdPartyCookies();
+  return aw_settings && aw_settings->GetJavaScriptEnabled();
 }
 
 void AwContents::OnFindResultReceived(int active_ordinal,
@@ -1121,11 +1161,36 @@ void AwContents::OnSizeChanged(JNIEnv* env, int w, int h, int ow, int oh) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   gfx::Size size(w, h);
   web_contents_->GetNativeView()->OnPhysicalBackingSizeChanged(size);
-  web_contents_->GetNativeView()->OnSizeChanged(w, h);
+  web_contents_->GetNativeView()->OnSizeChanged(w, GetLayoutHeight(h));
   browser_view_renderer_.OnSizeChanged(w, h);
   AwBrowserProcess::GetInstance()
       ->visibility_metrics_logger()
       ->ClientVisibilityChanged(this);
+}
+
+void AwContents::OnTopControlsLayoutChanged(JNIEnv* env) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  ui::ViewAndroid* view = web_contents_->GetNativeView();
+  const gfx::Size size = browser_view_renderer_.size();
+  view->OnSizeChanged(size.width(), GetLayoutHeight(size.height()));
+  view->OnBrowserControlsHeightChanged();
+}
+
+void AwContents::SetTopControlsVisibleHeight(JNIEnv* env, int visible_height) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  browser_view_renderer_.SetTopControlsVisibleHeight(visible_height);
+}
+
+int AwContents::GetLayoutHeight(int view_height) const {
+  // The page gives up the space under the app's top controls for as long as
+  // they are fully shown.
+  if (!web_contents_delegate_ ||
+      !web_contents_delegate_->DoBrowserControlsShrinkRendererSize(
+          web_contents_.get())) {
+    return view_height;
+  }
+  return std::max(0,
+                  view_height - web_contents_delegate_->GetTopControlsHeight());
 }
 
 void AwContents::SetViewVisibility(JNIEnv* env, bool visible) {
@@ -1269,17 +1334,15 @@ bool AwContents::NeedToDrawBackgroundColor(JNIEnv* env) {
   return browser_view_renderer_.NeedToDrawBackgroundColor();
 }
 
+bool AwContents::HasPendingWebContentsForPopup() const {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  return pending_contents_ != nullptr;
+}
+
 void AwContents::SetPendingWebContentsForPopup(
     std::unique_ptr<content::WebContents> pending) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  if (pending_contents_.get()) {
-    // TODO(benm): Support holding multiple pop up window requests.
-    LOG(WARNING) << "Blocking popup window creation as an outstanding "
-                 << "popup window is still pending.";
-    base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(
-        FROM_HERE, pending.release());
-    return;
-  }
+  CHECK(!pending_contents_);
   pending_contents_ = std::make_unique<AwContents>(std::move(pending));
   // Set dip_scale for pending contents, which is necessary for the later
   // SynchronousCompositor and InputHandler setup.
@@ -1373,8 +1436,12 @@ ui::TouchHandleDrawable* AwContents::CreateDrawable() {
   if (!obj) {
     return nullptr;
   }
-  return reinterpret_cast<ui::TouchHandleDrawable*>(
-      Java_AwContents_onCreateTouchHandle(env, obj));
+  ScopedJavaLocalRef<jobject> java_drawable =
+      Java_AwContents_onCreateTouchHandle(env, obj);
+  if (!java_drawable) {
+    return nullptr;
+  }
+  return new PopupTouchHandleDrawable(env, java_drawable);
 }
 
 void AwContents::SetDipScale(JNIEnv* env, float dip_scale) {
@@ -1444,10 +1511,11 @@ void AwContents::OnWebLayoutContentsSizeChanged(
       env, obj, contents_size_css.width(), contents_size_css.height());
 }
 
-int64_t AwContents::CapturePicture(JNIEnv* env, int width, int height) {
+jni_zero::JniUniquePtr<AwPicture> AwContents::CapturePicture(int width,
+                                                             int height) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  return reinterpret_cast<intptr_t>(
-      new AwPicture(browser_view_renderer_.CapturePicture(width, height)));
+  return jni_zero::MakeUnique<AwPicture>(
+      browser_view_renderer_.CapturePicture(width, height));
 }
 
 void AwContents::EnableOnNewPicture(JNIEnv* env, bool enabled) {
@@ -1776,7 +1844,10 @@ void AwContents::OnDownloadRequested(std::unique_ptr<AwWebDownload> download,
                                      const GURL& url,
                                      const std::string& mime_type,
                                      int64_t content_length,
-                                     const std::string& suggested_filename) {
+                                     const std::string& suggested_filename,
+                                     bool is_explicit_download,
+                                     bool is_for_main_frame,
+                                     bool has_gesture) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   JNIEnv* env = AttachCurrentThread();
   ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
@@ -1788,7 +1859,8 @@ void AwContents::OnDownloadRequested(std::unique_ptr<AwWebDownload> download,
   // cancels the download if the handler was cleared in the meantime.
   Java_AwContents_onDownloadRequested(
       env, obj, jni_zero::MakeUnique(std::move(download)), url.spec(),
-      mime_type, content_length, suggested_filename);
+      mime_type, content_length, suggested_filename, is_explicit_download,
+      is_for_main_frame, has_gesture);
 }
 
 void AwContents::TrimMemory(JNIEnv* env, int32_t level, bool visible) {
@@ -1816,10 +1888,15 @@ void AwContents::TrimMemory(JNIEnv* env, int32_t level, bool visible) {
   browser_view_renderer_.TrimMemory();
 }
 
-void AwContents::GrantFileSchemeAccesstoChildProcess(JNIEnv* env) {
-  content::ChildProcessSecurityPolicy::GetInstance()->GrantRequestScheme(
-      web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID(),
-      url::kFileScheme);
+void AwContents::GrantLocalSchemeAccessToChildProcess(JNIEnv* env) {
+  auto* policy = content::ChildProcessSecurityPolicy::GetInstance();
+  const int child_id =
+      web_contents_->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID();
+  policy->GrantRequestScheme(child_id, url::kFileScheme);
+  if (base::FeatureList::IsEnabled(
+          features::kWebViewGrantContentSchemeOnDemand)) {
+    policy->GrantRequestScheme(child_id, url::kContentScheme);
+  }
 }
 
 void AwContents::ResumeLoadingCreatedPopupWebContents(JNIEnv* env) {
@@ -1842,6 +1919,19 @@ void LogSiteVisitOnBackgroundThread(int64_t site_hash) {
 }
 
 }  // namespace
+
+void AwContents::RenderFrameHostChanged(content::RenderFrameHost* old_host,
+                                        content::RenderFrameHost* new_host) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (old_host || !new_host || new_host->GetParent() ||
+      new_host->GetLifecycleState() !=
+          content::RenderFrameHost::LifecycleState::kPrerendering) {
+    return;
+  }
+  AwRenderProcessKeepAlive::MarkUnusedHostAsDefaultShardIfNeeded(
+      new_host->GetProcess(),
+      AwBrowserContext::FromWebContents(web_contents_.get())->has_shards());
+}
 
 void AwContents::PrimaryPageChanged(content::Page& page) {
   UpdateAwRenderProcessAssociation();
@@ -1957,6 +2047,26 @@ void AwContents::ReadyToCommitNavigation(
                                               ->GetOrCreateWebPreferences()
                                               .allow_mixed_content_upgrades;
   navigation_handle->SetContentSettings(std::move(content_settings));
+
+  // //content grants content: when a content:// page commits, but a file://
+  // commit only grants file:. file:// pages can navigate to and embed
+  // content:// URLs, so they need content: too. Error pages don't count as
+  // local content. Use the net error code, because IsErrorPage() isn't set
+  // until the navigation commits.
+  const bool is_file_page_commit =
+      navigation_handle->GetNetErrorCode() == net::OK &&
+      navigation_handle->GetURL().SchemeIsFile();
+  // This only grants permission to request content:// URLs. Commit checks are
+  // separate and don't change.
+  if (base::FeatureList::IsEnabled(
+          features::kWebViewGrantContentSchemeOnDemand) &&
+      is_file_page_commit) {
+    content::ChildProcessSecurityPolicy::GetInstance()->GrantRequestScheme(
+        navigation_handle->GetRenderFrameHost()
+            ->GetProcess()
+            ->GetDeprecatedID(),
+        url::kContentScheme);
+  }
 }
 
 void AwContents::RenderViewReady() {

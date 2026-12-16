@@ -845,10 +845,15 @@ inline const LayoutResult* BlockLayoutAlgorithm::Layout(
 
   LayoutUnit content_edge = BorderScrollbarPadding().block_start;
 
+  LayoutUnit previous_sibling_annotation_space =
+      RuntimeEnabledFeatures::AnnotationSpaceForMultiColEnabled() &&
+              container_builder_.IsFragmentainerBoxType()
+          ? constraint_space.BlockStartAnnotationSpace()
+          : LayoutUnit();
   PreviousInflowPosition previous_inflow_position = {
       LayoutUnit(), constraint_space.GetMarginStrut(),
       ComputeInitialBlockStartAnnotationSpace(),
-      /* previous_sibling_block_end_annotation_space */ LayoutUnit(),
+      previous_sibling_annotation_space,
       /* self_collapsing_child_had_clearance */ false};
 
   if (GetBreakToken()) {
@@ -974,13 +979,6 @@ inline const LayoutResult* BlockLayoutAlgorithm::Layout(
   LayoutInputNode first_child = Node().FirstChild();
 
   BlockChildIterator child_iterator(first_child, GetBreakToken());
-
-  // If this layout is blocked by a display-lock, then we pretend this node has
-  // no children and that there are no break tokens. Due to this, we skip layout
-  // on these children.
-  if (Node().ChildLayoutBlockedByDisplayLock())
-    child_iterator = BlockChildIterator(BlockNode(nullptr), nullptr);
-
   BlockNode placeholder_child(nullptr);
   BlockChildIterator::Entry entry;
   for (entry = child_iterator.NextChild(); !entry.AtEnd();
@@ -2499,6 +2497,24 @@ LayoutResult::EStatus BlockLayoutAlgorithm::FinishInflow(
       // of the child as well.
       child_bfc_block_offset = PositionSelfCollapsingChildWithParentBfc(
           child, child_space, *child_data, *layout_result);
+
+      if (GetConstraintSpace().HasKnownFragmentainerBlockSize() &&
+          !self_collapsing_child_had_clearance) {
+        // A self-collapsing child is positioned after the margins collapsed
+        // through it, e.g. any pending block-end margin of preceding siblings,
+        // and its own block-start margin. Margins adjoining a fragmentainer
+        // break are truncated, and the child itself takes no space, so don't
+        // let collapsed-through margins push it past the fragmentainer end.
+        // Otherwise we'd insert an incorrect break before it, and its zero-size
+        // fragment would be placed outside the fragmentainer.
+        LayoutUnit fragmentainer_block_end =
+            FragmentainerCapacityForChildren() -
+            FragmentainerOffsetAtBfc(container_builder_);
+        child_bfc_block_offset =
+            std::min(*child_bfc_block_offset,
+                     std::max(child_data->bfc_offset_estimate.block_offset,
+                              fragmentainer_block_end));
+      }
 
       if (*child_bfc_block_offset != child_space.ExpectedBfcBlockOffset()) {
         // We need to relayout this child if it had any (adjoining) objects
@@ -4142,11 +4158,16 @@ LogicalOffset BlockLayoutAlgorithm::AdjustSliderThumbInlineOffset(
 
 LayoutUnit BlockLayoutAlgorithm::ComputeInitialBlockStartAnnotationSpace()
     const {
+  const ConstraintSpace& space = GetConstraintSpace();
+  if (RuntimeEnabledFeatures::AnnotationSpaceForMultiColEnabled() &&
+      (container_builder_.IsFragmentainerBoxType() || is_resuming_)) {
+    return space.BlockStartAnnotationSpace();
+  }
   if (is_resuming_) {
+    DCHECK(!RuntimeEnabledFeatures::AnnotationSpaceForMultiColEnabled());
     return LayoutUnit();
   }
   LayoutUnit padding_start = container_builder_.Padding().block_start;
-  const ConstraintSpace& space = GetConstraintSpace();
   // Allow ruby annotations to overflow to the block-start margin if the
   // container has no block-start border.
   if (space.ContainsAnnotations() && !space.IsNewFormattingContext() &&

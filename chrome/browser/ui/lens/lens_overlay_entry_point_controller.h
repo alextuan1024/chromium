@@ -6,8 +6,12 @@
 #define CHROME_BROWSER_UI_LENS_LENS_OVERLAY_ENTRY_POINT_CONTROLLER_H_
 
 #include "base/callback_list.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
+#include "chrome/browser/contextual_tasks/contextual_tasks_panel_host.h"
 #include "chrome/browser/ui/location_bar/location_bar.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/search_engines/template_url_service.h"
@@ -36,8 +40,10 @@ namespace lens {
 // their correct state. This functionality needs to be separate from
 // LensOverlayController, since LensOverlayController exist per tab, while entry
 // points are per browser window.
-class LensOverlayEntryPointController : public TemplateURLServiceObserver,
-                                        public LocationBar::Observer {
+class LensOverlayEntryPointController
+    : public TemplateURLServiceObserver,
+      public LocationBar::Observer,
+      public contextual_tasks::ContextualTasksPanelController::Observer {
  public:
   DECLARE_USER_DATA(LensOverlayEntryPointController);
   static LensOverlayEntryPointController* From(
@@ -78,6 +84,42 @@ class LensOverlayEntryPointController : public TemplateURLServiceObserver,
   // entrypoints.
   bool IsUrlEduEligible(const GURL& url) const;
 
+  // Asynchronously refreshes whether the toolbar entrypoint is shown for the
+  // active tab's Lens overlay and Lens results. Async because callers invoke
+  // this before the overlay and side panel state has settled. No-ops unless
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  void ScheduleToolbarEntrypointSessionStateUpdate();
+
+  // Returns true if the Lens overlay is showing on the active tab, or the
+  // Contextual Tasks side panel is open on the Lens results page. The toolbar
+  // entrypoint is shown ephemerally, and the unpinned Contextual Tasks toolbar
+  // button is hidden, while this is the case. Always false unless
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  bool IsLensOverlayOrResultsShowing() const;
+
+  // Returns true if the Contextual Tasks side panel is open on the Lens
+  // results page for the active tab. The Contextual Tasks toolbar button is
+  // not shown as active while this is the case. Always false unless
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  bool IsLensResultsShowing() const;
+
+  // The values of `IsLensOverlayOrResultsShowing()` and
+  // `IsLensResultsShowing()` the last time the toolbar entrypoint was updated.
+  // The live values can change before the pending asynchronous update has run,
+  // e.g. while a tab switch is still settling, so callers that follow the
+  // toolbar entrypoint should consult these as well.
+  bool WasLensOverlayOrResultsShowing() const {
+    return lens_overlay_or_results_showing_;
+  }
+  bool WasLensResultsShowing() const { return lens_results_showing_; }
+
+  // Registers a callback that is run every time the toolbar entrypoint has
+  // been updated. Its argument is true if the Lens overlay or the Lens results
+  // started or stopped showing since the previous update. Never run unless
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  base::CallbackListSubscription RegisterToolbarEntrypointUpdatedCallback(
+      base::RepeatingCallback<void(bool)> callback);
+
   // Invokes the entrypoint action.
   static void InvokeAction(tabs::TabInterface* active_tab,
                            const actions::ActionInvocationContext& context);
@@ -97,6 +139,29 @@ class LensOverlayEntryPointController : public TemplateURLServiceObserver,
   // LocationBar::Observer:
   void OnLocationBarFocusChanged() override;
 
+  // contextual_tasks::ContextualTasksPanelController::Observer:
+  // The toolbar entrypoint follows the Contextual Tasks side panel opening,
+  // closing, swapping tasks and navigating its results page.
+  void OnSurfaceStateChanged(
+      contextual_tasks::ContextualTasksPanelHost::SurfaceState state,
+      contextual_tasks::ContextualTasksPanelHost::StateChangeReason reason)
+      override;
+  void OnResultsPageChanged() override;
+  void OnControllerDestroyed() override;
+
+  // Called when the active tab of the browser window changes.
+  void OnActiveTabChanged(BrowserWindowInterface* browser_window_interface);
+
+  // Shows the toolbar entrypoint ephemerally while the Lens overlay is showing
+  // on the active tab, or the Contextual Tasks side panel is open on the Lens
+  // results page. Highlights it while the Lens overlay is showing.
+  // No-ops unless `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  void UpdateToolbarEntrypointSessionState();
+
+  // Returns true if the Lens overlay is covering the active tab, or is about
+  // to.
+  bool IsOverlayShowing() const;
+
   // Updates the Lens Overlay page action state.
   void UpdatePageActionState();
   bool ShouldShowPageAction(tabs::TabInterface* active_tab) const;
@@ -114,9 +179,31 @@ class LensOverlayEntryPointController : public TemplateURLServiceObserver,
   // Subscription to be notified when the browser window enters fullscreen.
   base::CallbackListSubscription fullscreen_subscription_;
 
+  // Subscription to be notified when the active tab changes. Only set when
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  base::CallbackListSubscription active_tab_subscription_;
+
+  // The value of `IsLensOverlayOrResultsShowing()` the last time the toolbar
+  // entrypoint was updated.
+  bool lens_overlay_or_results_showing_ = false;
+
+  // The value of `IsLensResultsShowing()` the last time the toolbar entrypoint
+  // was updated.
+  bool lens_results_showing_ = false;
+
+  // Run every time the toolbar entrypoint has been updated.
+  base::RepeatingCallbackList<void(bool)> toolbar_entrypoint_updated_callbacks_;
+
   // Observer to check for changes to the users DSE.
   base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
       template_url_service_observation_{this};
+
+  // Observes the Contextual Tasks side panel. Only set when
+  // `kContextualTasksPinningV2LensToolbarButton` is enabled.
+  base::ScopedObservation<
+      contextual_tasks::ContextualTasksPanelController,
+      contextual_tasks::ContextualTasksPanelController::Observer>
+      panel_controller_observation_{this};
 
   // Used to change whether the lens entrypoint is enabled in the 3 dot menu.
   // The CommandUpdater is owned by the BrowserWindowInterface, which also owns
@@ -135,6 +222,8 @@ class LensOverlayEntryPointController : public TemplateURLServiceObserver,
 
   ui::ScopedUnownedUserData<LensOverlayEntryPointController>
       scoped_unowned_user_data_;
+
+  base::WeakPtrFactory<LensOverlayEntryPointController> weak_ptr_factory_{this};
 };
 
 }  // namespace lens

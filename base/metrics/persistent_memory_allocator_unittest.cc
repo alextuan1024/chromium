@@ -4,11 +4,15 @@
 
 #include "base/metrics/persistent_memory_allocator.h"
 
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "base/compiler_specific.h"
 #include "base/containers/heap_array.h"
+#include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/files/memory_mapped_file.h"
@@ -110,6 +114,24 @@ class PersistentMemoryAllocatorTest : public testing::Test {
 
   static uint32_t GetAllocAlignment() {
     return PersistentMemoryAllocator::kAllocAlignment;
+  }
+
+  HistogramBase* GetUsedHistogram() { return allocator_->used_histogram_; }
+
+  static constexpr size_t kFreePtrOffset = 40;
+  static constexpr size_t kTailPtrOffset = 44;
+  static constexpr size_t kNextOffset = 3 * sizeof(uint32_t);
+
+  uint32_t ReadUint32At(size_t offset) const {
+    uint32_t value = 0;
+    byte_span_from_ref(value).copy_from(
+        as_bytes(mem_segment_.subspan(offset, sizeof(uint32_t))));
+    return value;
+  }
+
+  void WriteUint32At(size_t offset, uint32_t value) {
+    as_writable_bytes(mem_segment_.subspan(offset, sizeof(uint32_t)))
+        .copy_from(byte_span_from_ref(value));
   }
 
  protected:
@@ -700,6 +722,436 @@ TEST_F(PersistentMemoryAllocatorTest, MaliciousTest) {
   *header1 = original_size1;
 }
 
+TEST_F(PersistentMemoryAllocatorTest, MakeIterableSelfCycleDoesNotHang) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Corrupt the tail block's `next` pointer (4th uint32_t of BlockHeader) into
+  // a self-cycle: `tailptr = block2`, `block2->next = block2`.
+  WriteUint32At(block2 + kNextOffset, block2);
+
+  allocator_->MakeIterable(block3);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+}
+
+TEST_F(PersistentMemoryAllocatorTest, MakeIterableMultiNodeCycleDoesNotHang) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Corrupt the tail block's `next` pointer to point back to `block1`, creating
+  // a 2-node cycle (`block1 -> block2 -> block1`) reachable from `tailptr`.
+  WriteUint32At(block2 + kNextOffset, block1);
+
+  allocator_->MakeIterable(block3);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+}
+
+TEST_F(PersistentMemoryAllocatorTest, MakeIterableTailPointsToRefSetsCorrupt) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  allocator_->MakeIterable(block1);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Corrupt `SharedMetadata::tailptr` to point to `block2` before
+  // `MakeIterable(block2)`.
+  ASSERT_EQ(block1, ReadUint32At(kTailPtrOffset));
+  WriteUint32At(kTailPtrOffset, block2);
+
+  allocator_->MakeIterable(block2);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+
+  // `block2->next` must not have been linked to itself.
+  EXPECT_NE(block2, ReadUint32At(block2 + kNextOffset));
+}
+
+TEST_F(PersistentMemoryAllocatorTest,
+       MakeIterableTailNextPointsToRefSetsCorrupt) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  allocator_->MakeIterable(block1);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Corrupt `block1->next` to pre-link `block2` before `MakeIterable(block2)`.
+  WriteUint32At(block1 + kNextOffset, block2);
+
+  allocator_->MakeIterable(block2);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+
+  // `block2->next` must not have been linked to itself.
+  EXPECT_NE(block2, ReadUint32At(block2 + kNextOffset));
+}
+
+TEST_F(PersistentMemoryAllocatorTest,
+       MakeIterableZeroNextSetsCorruptWithoutClobberingTailptr) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Zero `block2->next` (`kReferenceNull`) and verify MakeIterable() detects
+  // corruption without clobbering `SharedMetadata::tailptr` to 0.
+  WriteUint32At(block2 + kNextOffset,
+                PersistentMemoryAllocator::kReferenceNull);
+
+  allocator_->MakeIterable(block3);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+  EXPECT_EQ(block2, ReadUint32At(kTailPtrOffset));
+}
+
+TEST_F(PersistentMemoryAllocatorTest,
+       MakeIterableCycleWithCorruptFreeptrDoesNotHang) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Corrupt `block2->next` into a 2-node cycle and bump `freeptr` to
+  // UINT32_MAX; cycle detection must still terminate immediately.
+  ASSERT_EQ(allocator_->used(), ReadUint32At(kFreePtrOffset));
+  WriteUint32At(kFreePtrOffset, std::numeric_limits<uint32_t>::max());
+  WriteUint32At(block2 + kNextOffset, block1);
+
+  allocator_->MakeIterable(block3);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+}
+
+TEST_F(PersistentMemoryAllocatorTest,
+       MakeIterableLaggingTailptrAdvancesCleanly) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  Reference block4 = allocator_->Allocate(sizeof(TestObject1), 4);
+  Reference block5 = allocator_->Allocate(sizeof(TestObject1), 5);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  ASSERT_NE(0U, block4);
+  ASSERT_NE(0U, block5);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  allocator_->MakeIterable(block3);
+  allocator_->MakeIterable(block4);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Rewind `SharedMetadata::tailptr` to `block1` to simulate a lagging tail
+  // pointer across multiple nodes and `cycle_power` doublings.
+  ASSERT_EQ(block4, ReadUint32At(kTailPtrOffset));
+  WriteUint32At(kTailPtrOffset, block1);
+
+  allocator_->MakeIterable(block5);
+  EXPECT_FALSE(allocator_->IsCorrupt());
+  EXPECT_EQ(block5, ReadUint32At(kTailPtrOffset));
+  EXPECT_EQ(5U, CountIterables());
+}
+
+TEST_F(PersistentMemoryAllocatorTest, MakeIterableIterationCapTriggersCorrupt) {
+  Reference block1 = allocator_->Allocate(sizeof(TestObject1), 1);
+  Reference block2 = allocator_->Allocate(sizeof(TestObject1), 2);
+  Reference block3 = allocator_->Allocate(sizeof(TestObject1), 3);
+  Reference block4 = allocator_->Allocate(sizeof(TestObject1), 4);
+  ASSERT_NE(0U, block1);
+  ASSERT_NE(0U, block2);
+  ASSERT_NE(0U, block3);
+  ASSERT_NE(0U, block4);
+  allocator_->MakeIterable(block1);
+  allocator_->MakeIterable(block2);
+  allocator_->MakeIterable(block3);
+  ASSERT_FALSE(allocator_->IsCorrupt());
+
+  // Rewind `tailptr` on an acyclic chain and zero `freeptr` so `MakeIterable()`
+  // hits the `iterations >= max_records` cap without hitting cycle detection.
+  ASSERT_EQ(allocator_->used(), ReadUint32At(kFreePtrOffset));
+  WriteUint32At(kFreePtrOffset, 0);
+
+  ASSERT_EQ(block3, ReadUint32At(kTailPtrOffset));
+  WriteUint32At(kTailPtrOffset, block1);
+
+  allocator_->MakeIterable(block4);
+  EXPECT_TRUE(allocator_->IsCorrupt());
+}
+
+// Constructing a kReadWrite allocator with 64 <= size < 80 (large enough for
+// SharedMetadata, too small for a following BlockHeader) must not read past
+// the end of the buffer.
+TEST_F(PersistentMemoryAllocatorTest, SmallReadWriteSegment) {
+  // Use exact-size uint64_t heap arrays so both kAllocAlignment (8 bytes) and
+  // ASan redzones immediately after the segment are guaranteed.
+  for (size_t size : {size_t{64}, size_t{72}}) {
+    SCOPED_TRACE(StringPrintf("size=%zu", size));
+    ASSERT_EQ(0U, size % sizeof(uint64_t));
+
+    // Clean (zeroed) segment initializes without reading out of bounds.
+    auto clean_buffer = HeapArray<uint64_t>::WithSize(size / sizeof(uint64_t));
+    ASSERT_TRUE(PersistentMemoryAllocator::IsMemoryAcceptable(
+        clean_buffer.data(), size, /*page_size=*/0, /*readonly=*/false));
+    PersistentMemoryAllocator clean_allocator(
+        clean_buffer.data(), size, /*page_size=*/0, TEST_ID, "",
+        PersistentMemoryAllocator::kReadWrite);
+    EXPECT_FALSE(clean_allocator.IsCorrupt());
+    EXPECT_EQ(TEST_ID, clean_allocator.Id());
+    EXPECT_EQ(PersistentMemoryAllocator::MEMORY_INITIALIZED,
+              clean_allocator.GetMemoryState());
+    EXPECT_EQ(0U, clean_allocator.Allocate(1, 1));
+    EXPECT_TRUE(clean_allocator.IsFull());
+    PersistentMemoryAllocator::MemoryInfo meminfo;
+    clean_allocator.GetMemoryInfo(&meminfo);
+    EXPECT_EQ(size, meminfo.total);
+    EXPECT_EQ(0U, meminfo.free);
+    PersistentMemoryAllocator::Iterator iter(&clean_allocator);
+    uint32_t type = 0;
+    EXPECT_EQ(0U, iter.GetNext(&type));
+
+    // Clean segment with a non-empty name fails to allocate the name cleanly
+    // without corruption or out-of-bounds access.
+    auto named_buffer = HeapArray<uint64_t>::WithSize(size / sizeof(uint64_t));
+    PersistentMemoryAllocator named_allocator(
+        named_buffer.data(), size, /*page_size=*/0, TEST_ID, "Name",
+        PersistentMemoryAllocator::kReadWrite);
+    EXPECT_FALSE(named_allocator.IsCorrupt());
+    EXPECT_TRUE(named_allocator.IsFull());
+    EXPECT_TRUE(named_allocator.Name().empty());
+
+    // Dirty metadata is still detected as corrupt without reading out of
+    // bounds.
+    auto dirty_buffer = HeapArray<uint64_t>::WithSize(size / sizeof(uint64_t));
+    dirty_buffer[0] = 1;
+    PersistentMemoryAllocator dirty_allocator(
+        dirty_buffer.data(), size, /*page_size=*/0, TEST_ID, "",
+        PersistentMemoryAllocator::kReadWrite);
+    EXPECT_TRUE(dirty_allocator.IsCorrupt());
+  }
+
+  // At 80 bytes (sizeof(SharedMetadata) + sizeof(BlockHeader)), non-zero bytes
+  // in the first block header must still mark the allocator as corrupt.
+  constexpr size_t kMinSizeWithFirstBlock = 80;
+  auto dirty_first_block =
+      HeapArray<uint64_t>::WithSize(kMinSizeWithFirstBlock / sizeof(uint64_t));
+  dirty_first_block[8] = 1;  // Byte offset 64 (first BlockHeader).
+  PersistentMemoryAllocator allocator(
+      dirty_first_block.data(), kMinSizeWithFirstBlock, /*page_size=*/0,
+      TEST_ID, "", PersistentMemoryAllocator::kReadWrite);
+  EXPECT_TRUE(allocator.IsCorrupt());
+}
+
+namespace {
+
+struct AtomicLoadTestValues {
+  static constexpr uint32_t kPersistentTypeId = 42;
+  static constexpr size_t kExpectedInstanceSize = 24;
+  uint64_t u64;
+  int32_t i32;
+  uint32_t u32;
+  char ch;
+  char padding[7];
+};
+static_assert(sizeof(AtomicLoadTestValues) ==
+              AtomicLoadTestValues::kExpectedInstanceSize);
+
+}  // namespace
+
+TEST_F(PersistentMemoryAllocatorTest, AtomicLoadHelpers) {
+  AtomicLoadTestValues* values = allocator_->New<AtomicLoadTestValues>();
+  ASSERT_TRUE(values);
+  values->u64 = 0x0123456789ABCDEFull;
+  values->i32 = -123456789;
+  values->u32 = 0xDEADBEEFu;
+  values->ch = 'Z';
+
+  EXPECT_EQ('Z', PersistentMemoryAllocator::AtomicLoadRelaxed(values->ch));
+  EXPECT_EQ(-123456789,
+            PersistentMemoryAllocator::AtomicLoadRelaxed(values->i32));
+  EXPECT_EQ(0xDEADBEEFu,
+            PersistentMemoryAllocator::AtomicLoadRelaxed(values->u32));
+  EXPECT_EQ(
+      0x0123456789ABCDEFull,
+      PersistentMemoryAllocator::AtomicLoadPossiblyTearing64(values->u64));
+
+  const AtomicLoadTestValues& const_values = *values;
+  EXPECT_EQ('Z', PersistentMemoryAllocator::AtomicLoadRelaxed(const_values.ch));
+  EXPECT_EQ(-123456789,
+            PersistentMemoryAllocator::AtomicLoadRelaxed(const_values.i32));
+  EXPECT_EQ(0xDEADBEEFu,
+            PersistentMemoryAllocator::AtomicLoadRelaxed(const_values.u32));
+  EXPECT_EQ(
+      0x0123456789ABCDEFull,
+      PersistentMemoryAllocator::AtomicLoadPossiblyTearing64(const_values.u64));
+}
+
+TEST_F(PersistentMemoryAllocatorTest, GetAsArrayOverflow) {
+  Reference block = allocator_->Allocate(sizeof(uint32_t) * 4, 1);
+  ASSERT_NE(0U, block);
+
+  const PersistentMemoryAllocator* const_allocator = allocator_.get();
+
+  // Valid request succeeds.
+  EXPECT_NE(nullptr, allocator_->GetAsArray<uint32_t>(block, 1, 4));
+  EXPECT_NE(nullptr, const_allocator->GetAsArray<uint32_t>(block, 1, 4));
+
+  // Multiplication overflow in `count * sizeof(T)` must fail rather than wrap
+  // to zero or a small byte count that fits within the block.
+  constexpr size_t kOverflowToZeroUint32Count =
+      std::numeric_limits<size_t>::max() / sizeof(uint32_t) + 1;
+  EXPECT_EQ(nullptr, allocator_->GetAsArray<uint32_t>(
+                         block, 1, kOverflowToZeroUint32Count));
+  EXPECT_EQ(nullptr, const_allocator->GetAsArray<uint32_t>(
+                         block, 1, kOverflowToZeroUint32Count));
+
+  constexpr size_t kOverflowUint32Count =
+      std::numeric_limits<size_t>::max() / sizeof(uint32_t) + 2;
+  EXPECT_EQ(nullptr,
+            allocator_->GetAsArray<uint32_t>(block, 1, kOverflowUint32Count));
+  EXPECT_EQ(nullptr, const_allocator->GetAsArray<uint32_t>(
+                         block, 1, kOverflowUint32Count));
+
+  constexpr size_t kOverflowUint64Count =
+      std::numeric_limits<size_t>::max() / sizeof(uint64_t) + 2;
+  EXPECT_EQ(nullptr,
+            allocator_->GetAsArray<uint64_t>(block, 1, kOverflowUint64Count));
+  EXPECT_EQ(nullptr, const_allocator->GetAsArray<uint64_t>(
+                         block, 1, kOverflowUint64Count));
+
+  // Addition overflow in `size + sizeof(BlockHeader)` inside GetBlock must fail
+  // even when `count * sizeof(T)` itself does not overflow.
+  constexpr size_t kNearMaxBytes = std::numeric_limits<size_t>::max() - 8;
+  EXPECT_EQ(nullptr, allocator_->GetAsArray<char>(block, 1, kNearMaxBytes));
+  EXPECT_EQ(nullptr,
+            const_allocator->GetAsArray<char>(block, 1, kNearMaxBytes));
+  EXPECT_EQ(nullptr, allocator_->GetAsArray<char>(
+                         block, 1, std::numeric_limits<size_t>::max()));
+  EXPECT_EQ(nullptr, const_allocator->GetAsArray<char>(
+                         block, 1, std::numeric_limits<size_t>::max()));
+
+  constexpr size_t kMaxExactUint64Count =
+      std::numeric_limits<size_t>::max() / sizeof(uint64_t);
+  EXPECT_EQ(nullptr,
+            allocator_->GetAsArray<uint64_t>(block, 1, kMaxExactUint64Count));
+  EXPECT_EQ(nullptr, const_allocator->GetAsArray<uint64_t>(
+                         block, 1, kMaxExactUint64Count));
+
+  EXPECT_FALSE(allocator_->IsCorrupt());
+}
+
+TEST_F(PersistentMemoryAllocatorTest, GetMemoryInfoClampsCorruptFreeptr) {
+  Reference block = allocator_->Allocate(sizeof(TestObject1), 1);
+  ASSERT_NE(0U, block);
+
+  // `freeptr` sits at byte offset 40 in SharedMetadata.
+  auto* freeptr = reinterpret_cast<volatile std::atomic<uint32_t>*>(
+      mem_segment_.subspan(40, sizeof(uint32_t)).data());
+  const uint32_t original_freeptr = freeptr->load(std::memory_order_relaxed);
+  ASSERT_EQ(allocator_->used(), original_freeptr);
+
+  for (uint32_t test_freeptr :
+       {TEST_MEMORY_SIZE - 8, TEST_MEMORY_SIZE, TEST_MEMORY_SIZE + 8,
+        TEST_MEMORY_SIZE * 2, std::numeric_limits<uint32_t>::max()}) {
+    SCOPED_TRACE(StringPrintf("freeptr=%u", test_freeptr));
+    freeptr->store(test_freeptr, std::memory_order_relaxed);
+    PersistentMemoryAllocator::MemoryInfo meminfo;
+    allocator_->GetMemoryInfo(&meminfo);
+    EXPECT_EQ(TEST_MEMORY_SIZE, meminfo.total);
+    EXPECT_EQ(0U, meminfo.free);
+  }
+
+  // Verify UpdateTrackingHistograms() does not underflow when freeptr exceeds
+  // mem_size_ on either 32-bit or 64-bit builds. Use a dedicated histogram name
+  // so this test does not affect AllocateAndIterate under --gtest_shuffle.
+  allocator_->CreateTrackingHistograms("CorruptFreeptrTest");
+  ASSERT_TRUE(GetUsedHistogram());
+  const HistogramBase::Count32 count_before =
+      GetUsedHistogram()->SnapshotSamples()->GetCount(100);
+  for (uint32_t corrupt_freeptr :
+       {TEST_MEMORY_SIZE * 2, std::numeric_limits<uint32_t>::max()}) {
+    freeptr->store(corrupt_freeptr, std::memory_order_relaxed);
+    allocator_->UpdateTrackingHistograms();
+  }
+  std::unique_ptr<HistogramSamples> used_samples =
+      GetUsedHistogram()->SnapshotSamples();
+  ASSERT_TRUE(used_samples);
+  EXPECT_EQ(count_before + 2, used_samples->GetCount(100));
+
+  freeptr->store(original_freeptr, std::memory_order_relaxed);
+}
+
+TEST_F(PersistentMemoryAllocatorTest, CorruptMetadataOnAttachAndAllocate) {
+  // Corrupt SharedMetadata::size (byte offset 4) to 0 and verify attaching in
+  // read-write mode marks the allocator corrupt without clobbering `mem_size_`
+  // to 0 or dividing by zero in UpdateTrackingHistograms().
+  auto* meta_size = reinterpret_cast<volatile std::atomic<uint32_t>*>(
+      mem_segment_.subspan(4, sizeof(uint32_t)).data());
+  const uint32_t original_size = meta_size->load(std::memory_order_relaxed);
+  ASSERT_EQ(TEST_MEMORY_SIZE, original_size);
+  meta_size->store(0, std::memory_order_relaxed);
+  {
+    PersistentMemoryAllocator attached(
+        mem_segment_.data(), TEST_MEMORY_SIZE, TEST_MEMORY_PAGE, 0, "",
+        PersistentMemoryAllocator::kReadWriteExisting);
+    EXPECT_TRUE(attached.IsCorrupt());
+    EXPECT_EQ(TEST_MEMORY_SIZE, attached.size());
+    EXPECT_EQ(0U, attached.Allocate(sizeof(TestObject1), 1));
+    attached.CreateTrackingHistograms("CorruptAttachSizeTest");
+    attached.UpdateTrackingHistograms();
+  }
+  meta_size->store(original_size, std::memory_order_relaxed);
+
+  // Corrupt SharedMetadata::page_size (byte offset 8) to 0 and verify attaching
+  // marks the allocator corrupt without clobbering `mem_page_` to 0.
+  auto* meta_page_size = reinterpret_cast<volatile std::atomic<uint32_t>*>(
+      mem_segment_.subspan(8, sizeof(uint32_t)).data());
+  const uint32_t original_page_size =
+      meta_page_size->load(std::memory_order_relaxed);
+  ASSERT_EQ(TEST_MEMORY_PAGE, original_page_size);
+  meta_page_size->store(0, std::memory_order_relaxed);
+  {
+    PersistentMemoryAllocator attached(
+        mem_segment_.data(), TEST_MEMORY_SIZE, TEST_MEMORY_PAGE, 0, "",
+        PersistentMemoryAllocator::kReadWriteExisting);
+    EXPECT_TRUE(attached.IsCorrupt());
+    EXPECT_EQ(TEST_MEMORY_PAGE, attached.page_size());
+    EXPECT_EQ(0U, attached.Allocate(sizeof(TestObject1), 1));
+  }
+  meta_page_size->store(original_page_size, std::memory_order_relaxed);
+
+  // Corrupt SharedMetadata::freeptr (byte offset 40) near UINT32_MAX and verify
+  // Allocate() rejects it as corrupt without wrapping `freeptr + size` on
+  // 32-bit platforms.
+  auto* freeptr = reinterpret_cast<volatile std::atomic<uint32_t>*>(
+      mem_segment_.subspan(40, sizeof(uint32_t)).data());
+  const uint32_t original_freeptr = freeptr->load(std::memory_order_relaxed);
+  freeptr->store(std::numeric_limits<uint32_t>::max() - 16,
+                 std::memory_order_relaxed);
+  EXPECT_EQ(0U, allocator_->Allocate(24, 1));
+  EXPECT_TRUE(allocator_->IsCorrupt());
+  freeptr->store(original_freeptr, std::memory_order_relaxed);
+}
+
 //----- LocalPersistentMemoryAllocator -----------------------------------------
 
 TEST(LocalPersistentMemoryAllocatorTest, CreationTest) {
@@ -1105,6 +1557,130 @@ TEST_F(PersistentMemoryAllocatorTest, TruncateTest) {
     std::optional<int64_t> actual_length = GetFileSize(file_path);
     ASSERT_TRUE(actual_length.has_value());
     EXPECT_EQ(file_length, static_cast<size_t>(actual_length.value()));
+  }
+}
+
+namespace {
+
+class RecordingFlushAllocator : public PersistentMemoryAllocator {
+ public:
+  struct FlushCall {
+    size_t offset;
+    size_t length;
+    bool sync;
+
+    bool operator==(const FlushCall&) const = default;
+  };
+
+  RecordingFlushAllocator(void* base, size_t size)
+      : PersistentMemoryAllocator(base,
+                                  size,
+                                  /*page_size=*/0,
+                                  TEST_ID,
+                                  "",
+                                  kReadWrite) {}
+
+  const std::vector<FlushCall>& calls() const { return calls_; }
+  void clear_calls() { calls_.clear(); }
+
+ protected:
+  // PersistentMemoryAllocator:
+  void FlushPartialRange(size_t offset, size_t length, bool sync) override {
+    calls_.push_back({offset, length, sync});
+  }
+
+ private:
+  std::vector<FlushCall> calls_;
+};
+
+}  // namespace
+
+TEST_F(PersistentMemoryAllocatorTest, FlushBlockValidation) {
+  auto buffer = HeapArray<uint64_t>::WithSize(4096 / sizeof(uint64_t));
+  RecordingFlushAllocator allocator(buffer.data(), 4096);
+
+  // Zero, unallocated, and out-of-bounds references are no-ops.
+  allocator.FlushBlock(0, true);
+  allocator.FlushBlock(64, true);
+  allocator.FlushBlock(allocator.size(), true);
+  allocator.FlushBlock(allocator.size() + 100, false);
+  EXPECT_TRUE(allocator.calls().empty());
+
+  // Valid allocated reference forwards BlockHeader + alloc_size.
+  size_t alloc_size = 0;
+  const Reference ref = allocator.Allocate(128, /*type_id=*/42, &alloc_size);
+  ASSERT_NE(0U, ref);
+  const uint8_t* block_data = allocator.GetAsArray<uint8_t>(ref, 42, 1);
+  ASSERT_NE(nullptr, block_data);
+  const size_t header_size =
+      static_cast<size_t>(block_data - allocator.bytes().data()) - ref;
+  const size_t block_size = header_size + alloc_size;
+
+  // Unaligned reference into an allocated block is a no-op.
+  allocator.FlushBlock(ref + 1, true);
+  EXPECT_TRUE(allocator.calls().empty());
+
+  allocator.FlushBlock(ref, true);
+  allocator.FlushBlock(ref, false);
+  EXPECT_THAT(allocator.calls(),
+              testing::ElementsAre(
+                  RecordingFlushAllocator::FlushCall{ref, block_size, true},
+                  RecordingFlushAllocator::FlushCall{ref, block_size, false}));
+
+  // Flush() forwards [0, used()).
+  allocator.clear_calls();
+  allocator.Flush(true);
+  EXPECT_THAT(allocator.calls(),
+              testing::ElementsAre(RecordingFlushAllocator::FlushCall{
+                  0, allocator.used(), true}));
+}
+
+TEST(FilePersistentMemoryAllocatorTest, FlushBlockTest) {
+  ScopedTempDir temp_dir;
+  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+  FilePath file_path = temp_dir.GetPath().AppendASCII("flush_block_test");
+  constexpr size_t kFileSize = 64 << 10;  // 64 KiB
+  MemoryMappedFile::Region region = {0, kFileSize};
+
+  Reference small_ref = 0;
+  {
+    auto mmfile = std::make_unique<MemoryMappedFile>();
+    ASSERT_TRUE(mmfile->Initialize(
+        File(file_path, File::FLAG_CREATE | File::FLAG_READ | File::FLAG_WRITE),
+        region, MemoryMappedFile::READ_WRITE_EXTEND));
+    FilePersistentMemoryAllocator allocator(
+        std::move(mmfile), kFileSize, TEST_ID, "",
+        FilePersistentMemoryAllocator::kReadWrite);
+
+    // Exercise small, page-straddling (4 KiB and 16 KiB), and invalid refs to
+    // verify page alignment for msync() / FlushViewOfFile() without errors.
+    small_ref = allocator.Allocate(64, /*type_id=*/1);
+    const Reference cross_4k_ref = allocator.Allocate(4096, /*type_id=*/2);
+    const Reference filler_ref = allocator.Allocate(12000, /*type_id=*/3);
+    const Reference cross_16k_ref = allocator.Allocate(4096, /*type_id=*/4);
+    ASSERT_NE(0U, small_ref);
+    ASSERT_NE(0U, cross_4k_ref);
+    ASSERT_NE(0U, filler_ref);
+    ASSERT_NE(0U, cross_16k_ref);
+
+    allocator.FlushBlock(small_ref, false);
+    allocator.FlushBlock(small_ref, true);
+    allocator.FlushBlock(cross_4k_ref, true);
+    allocator.FlushBlock(cross_16k_ref, false);
+    allocator.FlushBlock(cross_16k_ref, true);
+    allocator.FlushBlock(0, true);
+    allocator.FlushBlock(kFileSize, true);
+  }
+
+  // Verify read-only allocator treats FlushBlock as a safe no-op.
+  {
+    auto mmfile = std::make_unique<MemoryMappedFile>();
+    ASSERT_TRUE(
+        mmfile->Initialize(File(file_path, File::FLAG_OPEN | File::FLAG_READ),
+                           MemoryMappedFile::READ_ONLY));
+    FilePersistentMemoryAllocator readonly_allocator(
+        std::move(mmfile), 0, 0, "", FilePersistentMemoryAllocator::kReadOnly);
+    readonly_allocator.FlushBlock(small_ref, true);
   }
 }
 

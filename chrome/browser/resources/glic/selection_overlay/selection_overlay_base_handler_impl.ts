@@ -9,11 +9,15 @@ import type {SelectedRegion} from '/lens/selection_overlay_base_handler.js';
 import {RegionSource, SelectionOverlayBaseHandler} from '/lens/selection_overlay_base_handler.js';
 import {calculateCenterRotatedBox} from '/lens/selection_utils.js';
 
+import type {PromptEndpointId} from './action.mojom-webui.js';
 import {browserProxyFactory} from './selection_overlay.mojom-webui.js';
-import type {                                //
-             InteractionOptions,             //
-             SelectedRegionMojoType,         //
-             SuggestedActionsListenerRemote, //
+import type {                                  //
+             InteractionOptions,               //
+             PromptEndpointInfo,               //
+             SelectedRegionMojoType,           //
+             SuggestedActionsListenerRemote,   //
+             VoiceInputClientRemote,           //
+             VoiceInputSessionPendingReceiver, //
 } from './selection_overlay.mojom-webui.js';
 
 function generateRandomHexId(): string {
@@ -77,6 +81,14 @@ export class SelectionOverlayBaseHandlerImpl extends
         .callbackRouter.setInteractionOptions.addListener(callback);
   }
 
+  addSetPromptEndpointsListener(
+      callback:
+          (endpoints: PromptEndpointInfo[],
+           defaultEndpointId: PromptEndpointId) => void): number {
+    return browserProxyFactory.getInstance()
+        .callbackRouter.setPromptEndpoints.addListener(callback);
+  }
+
   addSetSidePanelOpenListener(callback: (open: boolean) => void): number {
     return browserProxyFactory.getInstance()
         .callbackRouter.setSidePanelOpen.addListener(callback);
@@ -85,6 +97,12 @@ export class SelectionOverlayBaseHandlerImpl extends
   addPageContextReceivedListener(callback: () => void): number {
     return browserProxyFactory.getInstance()
         .callbackRouter.pageContextReceived.addListener(callback);
+  }
+
+  addSetVoiceInputAvailableListener(callback: (available: boolean) => void):
+      number {
+    return browserProxyFactory.getInstance()
+        .callbackRouter.setVoiceInputAvailable.addListener(callback);
   }
 
   addClearRegionSelectionListener(callback: () => void): number {
@@ -105,12 +123,6 @@ export class SelectionOverlayBaseHandlerImpl extends
                 callback();
               }
             });
-  }
-
-  addNotifyResultsPanelOpenedListener(callback: () => void): number {
-    // We are always invoked from the results panel for now.
-    callback();
-    return -1;
   }
 
   addSetPostRegionSelectionListener(callback: (region: RectF) => void): number {
@@ -175,9 +187,20 @@ export class SelectionOverlayBaseHandlerImpl extends
     proxy.handler.deleteRegion(id, source === RegionSource.KEYBOARD);
   }
 
+  setActivePromptEndpoint(endpointId: PromptEndpointId): void {
+    browserProxyFactory.getInstance().handler.setActivePromptEndpoint(
+        endpointId);
+  }
+
   submitPrompt(prompt: string): void {
     const proxy = browserProxyFactory.getInstance();
     proxy.handler.submitPrompt(prompt);
+  }
+
+  startVoiceInput(
+      session: VoiceInputSessionPendingReceiver,
+      client: VoiceInputClientRemote): void {
+    browserProxyFactory.getInstance().handler.startVoiceInput(session, client);
   }
 
   getSuggestedActions(listener: SuggestedActionsListenerRemote): void {

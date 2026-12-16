@@ -9,10 +9,14 @@
 #include "base/android/callback_android.h"
 #include "base/android/jni_android.h"
 #include "base/android/jni_string.h"
+#include "base/check.h"
+#include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/cancelable_task_tracker.h"
 #include "base/time/time.h"
+#include "chrome/browser/android/tab_android.h"
 #include "chrome/browser/critical_actions/critical_action_factory.h"
+#include "chrome/browser/critical_actions/critical_action_ui_utils.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/history/web_history_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
@@ -30,6 +34,7 @@
 #include "components/sync_device_info/device_info_tracker.h"
 #include "components/url_formatter/url_formatter.h"
 #include "third_party/jni_zero/default_conversions.h"
+#include "third_party/jni_zero/jni_zero.h"
 #include "url/android/gurl_android.h"
 
 using history::BrowsingHistoryService;
@@ -54,19 +59,6 @@ int64_t TimeToJavaMs(base::Time time) {
 }  // namespace
 
 namespace jni_zero {
-template <>
-inline std::vector<int64_t> FromJniType<std::vector<int64_t>>(
-    JNIEnv* env,
-    const JavaRef<jobject>& j_object) {
-  return FromJniArray<std::vector<int64_t>>(env, j_object);
-}
-
-template <>
-inline ScopedJavaLocalRef<jobject> ToJniType<std::vector<int64_t>>(
-    JNIEnv* env,
-    const std::vector<int64_t>& vec) {
-  return ScopedJavaLocalRef<jobject>(ToJniArray(env, vec));
-}
 
 // Declared before `BrowsingHistoryBridge_jni.h`, which instantiates them, and
 // defined after it because the implementations call
@@ -121,6 +113,8 @@ const int kMaxQueryCount = 150;
 BrowsingHistoryBridge::BrowsingHistoryBridge(JNIEnv* env,
                                              const JavaRef<jobject>& obj,
                                              Profile* profile) {
+  CHECK(profile);
+  CHECK(!profile->IsOffTheRecord());
   profile_ = profile;
 
   history::HistoryService* local_history = HistoryServiceFactory::GetForProfile(
@@ -142,10 +136,6 @@ BrowsingHistoryBridge::BrowsingHistoryBridge(JNIEnv* env,
 
 BrowsingHistoryBridge::~BrowsingHistoryBridge() = default;
 
-void BrowsingHistoryBridge::Destroy() {
-  delete this;
-}
-
 void BrowsingHistoryBridge::QueryHistory(
     JNIEnv* env,
     const JavaRef<jobject>& j_result_obj,
@@ -163,7 +153,12 @@ void BrowsingHistoryBridge::QueryHistory(
   history::QueryOptions options;
   options.max_count = kMaxQueryCount;
   options.policy_for_404_visits = history::VisitQuery404sPolicy::kExclude404s;
-  options.duplicate_policy = history::QueryOptions::REMOVE_DUPLICATES_PER_DAY;
+  // `BrowsingHistoryService` merges same-day visits and keeps each app's visits
+  // separate. Deduplicating in the database would ignore app_id and drop the
+  // visit IDs of the merged visits.
+  // TODO(crbug.com/594396315): Removing the Chrome entry (no app_id) of a
+  // URL-day also deletes other apps' visits to that URL on that day.
+  options.duplicate_policy = history::QueryOptions::KEEP_ALL_DUPLICATES;
   options.include_user_visits = include_user_visits;
   options.include_actor_visits = include_actor_visits;
   options.app_id = app_id;
@@ -187,6 +182,10 @@ void BrowsingHistoryBridge::QueryHistoryContinuation(
   }
   j_query_result_obj_.Reset(env, j_result_obj);
   std::move(query_history_continuation_).Run();
+}
+
+void BrowsingHistoryBridge::RetryPendingWebHistoryNow() {
+  browsing_history_service_->RetryPendingWebHistoryNow();
 }
 
 void BrowsingHistoryBridge::GetAllAppIds() {
@@ -312,6 +311,25 @@ void BrowsingHistoryBridge::RemoveItems() {
   items_to_remove_.clear();
 }
 
+void BrowsingHistoryBridge::OpenCriticalActionConversation(
+    const std::string& critical_action_id,
+    TabAndroid* tab,
+    const JavaRef<jobject>& j_callback) {
+  // The "Gemini actions" header button is the visit-level linkout, so it opens
+  // the conversation at its default position, like "Go to Gemini chat" in the
+  // Desktop history entry menu.
+  critical_actions::OpenCriticalActionConversationForTab(
+      profile_, tab, critical_action_id,
+      critical_actions::OpenConversationSource::kEntryMenu,
+      base::BindOnce(
+          [](base::android::ScopedJavaGlobalRef<jobject> j_cb,
+             critical_actions::OpenConversationResult result) {
+            base::android::RunIntCallbackAndroid(j_cb,
+                                                 static_cast<int>(result));
+          },
+          base::android::ScopedJavaGlobalRef<jobject>(j_callback)));
+}
+
 void BrowsingHistoryBridge::OnRemoveVisitsComplete() {
   JNIEnv* env = base::android::AttachCurrentThread();
   Java_BrowsingHistoryBridge_onRemoveComplete(env, j_history_service_obj_);
@@ -371,11 +389,11 @@ void BrowsingHistoryBridge::GetPageTitleForUrl(
       tracker_ptr);
 }
 
-static int64_t JNI_BrowsingHistoryBridge_Init(JNIEnv* env,
-                                              const JavaRef<jobject>& obj,
-                                              Profile* profile) {
-  BrowsingHistoryBridge* bridge = new BrowsingHistoryBridge(env, obj, profile);
-  return reinterpret_cast<intptr_t>(bridge);
+static jni_zero::JniUniquePtr<BrowsingHistoryBridge>
+JNI_BrowsingHistoryBridge_Init(JNIEnv* env,
+                               const JavaRef<jobject>& obj,
+                               Profile* profile) {
+  return jni_zero::MakeUnique<BrowsingHistoryBridge>(env, obj, profile);
 }
 
 static void JNI_BrowsingHistoryBridge_GetPageTitleForUrl(

@@ -4,7 +4,9 @@
 
 #include "chrome/browser/ash/policy/server_backed_state/server_backed_device_state.h"
 
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include "ash/constants/ash_policy_pref_names.h"
 #include "base/notreached.h"
@@ -47,9 +49,9 @@ const char kDeviceStateAssignedUpgradeTypeChromeEnterprise[] =
 const char kDeviceStateAssignedUpgradeTypeKiosk[] = "kiosk";
 
 DeviceStateMode GetDeviceStateMode(const PrefService& local_state) {
-  const std::string* device_state_mode =
+  std::optional<std::string_view> device_state_mode =
       local_state.GetDict(ash::prefs::kServerBackedDeviceState)
-          .FindString(kDeviceStateMode);
+          .FindStr(kDeviceStateMode);
   if (!device_state_mode || device_state_mode->empty())
     return RESTORE_MODE_NONE;
   if (*device_state_mode == kDeviceStateRestoreModeReEnrollmentRequested)
@@ -69,6 +71,24 @@ DeviceStateMode GetDeviceStateMode(const PrefService& local_state) {
   }
 
   NOTREACHED();
+}
+
+std::string GetDeviceStateManagementDomain(const PrefService& local_state) {
+  return std::string(local_state.GetDict(ash::prefs::kServerBackedDeviceState)
+                         .FindStr(kDeviceStateManagementDomain)
+                         .value_or(""));
+}
+
+std::string GetDeviceStateDisabledMessage(const PrefService& local_state) {
+  return std::string(local_state.GetDict(ash::prefs::kServerBackedDeviceState)
+                         .FindStr(kDeviceStateDisabledMessage)
+                         .value_or(""));
+}
+
+bool GetDeviceStateLocationTrackingEnabled(const PrefService& local_state) {
+  return local_state.GetDict(ash::prefs::kServerBackedDeviceState)
+      .FindBool(kDeviceStateLocationTrackingEnabled)
+      .value_or(false);
 }
 
 }  // namespace policy

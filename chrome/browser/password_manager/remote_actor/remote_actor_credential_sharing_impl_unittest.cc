@@ -4,21 +4,29 @@
 
 #include "chrome/browser/password_manager/remote_actor/remote_actor_credential_sharing_impl.h"
 
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/metrics/field_trial.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "base/test/with_feature_override.h"
+#include "base/types/expected.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/password_manager/chrome_password_manager_client.h"
@@ -28,35 +36,50 @@
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/autofill/chrome_autofill_client.h"
 #include "chrome/browser/ui/passwords/remote_actor_selection_dialog_controller.h"
+#include "chrome/common/password_manager/remote_actor_credential_sharing.mojom.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/device_reauth/device_auth_availability_checker.h"
+#include "components/device_reauth/device_authenticator.h"
+#include "components/device_reauth/mock_device_auth_availability_checker.h"
+#include "components/device_reauth/mock_device_authenticator.h"
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/omnibox/browser/omnibox_pref_names.h"
+#include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/password_form.h"
+#include "components/password_manager/core/browser/password_store/actionable_error.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
+#include "components/password_manager/core/browser/password_store/password_store_backend_error.h"
 #include "components/password_manager/core/browser/password_store/test_password_store.h"
 #include "components/password_manager/core/browser/password_string.h"
+#include "components/password_manager/core/browser/remote_actor/remote_actor_credential_sharing_result.h"
 #include "components/password_manager/core/browser/remote_actor/remote_actor_credential_sharing_service.h"
+#include "components/password_manager/core/common/password_manager_pref_names.h"
 #include "components/password_manager/core/common/remote_actor/remote_actor_credential_sharing_policy.h"
 #include "components/password_manager/core/common/remote_actor/remote_actor_features.h"
 #include "components/policy/core/common/management/scoped_management_service_override_for_testing.h"
 #include "components/sync/test/mock_sync_service.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/navigation_simulator.h"
+#include "content/public/test/render_frame_host_test_support.h"
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
+#include "google_apis/gaia/google_service_auth_error.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/system/functions.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace password_manager {
 
 namespace {
 
 using testing::_;
+using testing::ByMove;
 using testing::Return;
 
 constexpr int kAIModeAllowed = 0;
@@ -99,6 +122,48 @@ class StubRemoteActorSelectionDialogController
   void Show() override {}
 };
 
+class StubRemoteActorManualEntryDialogController
+    : public RemoteActorManualEntryDialogController {
+ public:
+  StubRemoteActorManualEntryDialogController(
+      content::WebContents* web_contents,
+      const url::Origin& target_origin,
+      std::optional<bool> default_save_to_gpm,
+      OnResultCallback callback)
+      : RemoteActorManualEntryDialogController(web_contents,
+                                               target_origin,
+                                               default_save_to_gpm,
+                                               std::move(callback)) {}
+  ~StubRemoteActorManualEntryDialogController() override = default;
+
+  void Show() override { shown_ = true; }
+
+  void Submit(std::u16string username,
+              std::u16string password,
+              bool save_to_gpm) {
+    RemoteActorManualEntryDialogResult result;
+    result.username = std::move(username);
+    result.password = PasswordString(std::move(password));
+    result.save_to_gpm = save_to_gpm;
+    Complete(std::move(result));
+  }
+
+  void Cancel() {
+    Complete(base::unexpected(
+        RemoteActorManualEntryDialogDismissReason::kCancelled));
+  }
+
+  void FailToShow() {
+    Complete(base::unexpected(
+        RemoteActorManualEntryDialogDismissReason::kFailedToShow));
+  }
+
+  bool shown() const { return shown_; }
+
+ private:
+  bool shown_ = false;
+};
+
 class MockRemoteActorCredentialSharingService
     : public RemoteActorCredentialSharingService {
  public:
@@ -113,6 +178,38 @@ class MockRemoteActorCredentialSharingService
       (override));
 };
 
+class MockPasswordManagerClient : public ChromePasswordManagerClient {
+ public:
+  static MockPasswordManagerClient* Create(content::WebContents* contents) {
+    auto client =
+        std::make_unique<testing::NiceMock<MockPasswordManagerClient>>(
+            contents);
+    MockPasswordManagerClient* raw = client.get();
+    contents->SetUserData(UserDataKey(), std::move(client));
+    return raw;
+  }
+
+  explicit MockPasswordManagerClient(content::WebContents* web_contents)
+      : ChromePasswordManagerClient(web_contents) {}
+
+  MOCK_METHOD(std::unique_ptr<device_reauth::DeviceAuthenticator>,
+              GetDeviceAuthenticator,
+              (),
+              (override));
+  MOCK_METHOD(std::unique_ptr<device_reauth::DeviceAuthAvailabilityChecker>,
+              GetDeviceAuthAvailabilityChecker,
+              (),
+              (override));
+  MOCK_METHOD(bool,
+              IsReauthBeforeFillingRequired,
+              (device_reauth::DeviceAuthAvailabilityChecker*),
+              (override));
+  MOCK_METHOD(bool,
+              IsReauthBeforeFillingRequiredLegacy,
+              (device_reauth::DeviceAuthenticator*),
+              (override));
+};
+
 std::unique_ptr<KeyedService> CreateMockRemoteActorCredentialSharingService(
     content::BrowserContext* context) {
   return std::make_unique<
@@ -124,8 +221,14 @@ class RemoteActorCredentialSharingImplTest
  public:
   RemoteActorCredentialSharingImplTest() {
     feature_list_.InitWithFeatures(
-        /*enabled_features=*/{features::kRemoteActorCredentialSharing},
-        /*disabled_features=*/{features::kRemoteActorCredentialSharingSearch});
+        /*enabled_features=*/
+        {features::kRemoteActorCredentialSharing,
+         features::kRemoteActorCredentialSharingAlreadyConsented,
+         features::kRemoteActorCredentialSharingRequireUserActivation,
+         features::kRemoteActorCredentialSharingSaveNewCredential,
+         features::kRemoteActorCredentialSharingUploadNewCredential},
+        /*disabled_features=*/
+        {features::kRemoteActorCredentialSharingSearch});
   }
   ~RemoteActorCredentialSharingImplTest() override = default;
 
@@ -163,11 +266,16 @@ class RemoteActorCredentialSharingImplTest
     // Default sync config: active.
     SetSyncActive(true);
     autofill::ChromeAutofillClient::CreateForWebContents(web_contents());
+    CreatePasswordManagerClient();
+  }
+
+  virtual void CreatePasswordManagerClient() {
     ChromePasswordManagerClient::CreateForWebContents(web_contents());
   }
 
   void TearDown() override {
     last_dialog_controller_ = nullptr;
+    last_manual_entry_dialog_controller_ = nullptr;
     opener_web_contents_.reset();
     if (profile_store_) {
       profile_store_->ShutdownOnUIThread();
@@ -195,6 +303,10 @@ class RemoteActorCredentialSharingImplTest
   void SetSyncActive(bool active) {
     ON_CALL(*mock_sync_service_, GetDisableReasons())
         .WillByDefault(Return(syncer::SyncService::DisableReasonSet()));
+    ON_CALL(*mock_sync_service_, GetTransportState())
+        .WillByDefault(
+            Return(active ? syncer::SyncService::TransportState::ACTIVE
+                          : syncer::SyncService::TransportState::DISABLED));
     ON_CALL(*mock_sync_service_, HasSyncConsent())
         .WillByDefault(Return(active));
     ON_CALL(*mock_sync_service_->GetMockUserSettings(),
@@ -215,6 +327,7 @@ class RemoteActorCredentialSharingImplTest
       std::vector<std::unique_ptr<PasswordForm>> credentials,
       const std::string& credential_domain,
       base::OnceCallback<void(std::optional<PasswordForm>)> callback) {
+    ++dialog_shown_count_;
     last_dialog_credentials_ = std::move(credentials);
     last_dialog_callback_ = std::move(callback);
 
@@ -249,12 +362,43 @@ class RemoteActorCredentialSharingImplTest
     }
   }
 
+  std::unique_ptr<RemoteActorManualEntryDialogController>
+  CreateTestManualEntryDialog(
+      content::WebContents* web_contents,
+      const url::Origin& target_origin,
+      std::optional<bool> default_save_to_gpm,
+      RemoteActorManualEntryDialogController::OnResultCallback callback) {
+    ++manual_entry_dialog_shown_count_;
+    auto controller =
+        std::make_unique<StubRemoteActorManualEntryDialogController>(
+            web_contents, target_origin, default_save_to_gpm,
+            base::BindOnce(
+                &RemoteActorCredentialSharingImplTest::OnManualEntryDialogDone,
+                base::Unretained(this), std::move(callback)));
+    last_manual_entry_dialog_controller_ = controller.get();
+    if (manual_entry_dialog_shown_quit_closure_) {
+      std::move(manual_entry_dialog_shown_quit_closure_).Run();
+    }
+    return controller;
+  }
+
+  void OnManualEntryDialogDone(
+      RemoteActorManualEntryDialogController::OnResultCallback callback,
+      RemoteActorManualEntryDialogController::DialogOutcome result) {
+    last_manual_entry_dialog_controller_ = nullptr;
+    std::move(callback).Run(std::move(result));
+  }
+
   mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
   BindForFrame(content::RenderFrameHost* rfh) {
     RemoteActorCredentialSharingImpl::CreateForCurrentDocument(
-        rfh, base::BindRepeating(
-                 &RemoteActorCredentialSharingImplTest::CreateTestDialog,
-                 base::Unretained(this)));
+        rfh,
+        base::BindRepeating(
+            &RemoteActorCredentialSharingImplTest::CreateTestDialog,
+            base::Unretained(this)),
+        base::BindRepeating(
+            &RemoteActorCredentialSharingImplTest::CreateTestManualEntryDialog,
+            base::Unretained(this)));
     RemoteActorCredentialSharingImpl* impl =
         RemoteActorCredentialSharingImpl::GetForCurrentDocument(rfh);
     EXPECT_NE(impl, nullptr);
@@ -276,6 +420,28 @@ class RemoteActorCredentialSharingImplTest
     content::RenderFrameHostTester::For(main_rfh())
         ->InitializeRenderFrameIfNeeded();
     return BindForFrame(main_rfh());
+  }
+
+  std::pair<std::unique_ptr<content::WebContents>,
+            mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>>
+  CreateBoundGeminiContents(TestingProfile* target_profile,
+                            bool attach_password_manager_client) {
+    std::unique_ptr<content::WebContents> contents =
+        content::WebContentsTester::CreateTestWebContents(target_profile,
+                                                          nullptr);
+    if (attach_password_manager_client) {
+      autofill::ChromeAutofillClient::CreateForWebContents(contents.get());
+      ChromePasswordManagerClient::CreateForWebContents(contents.get());
+    }
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        contents.get(), GURL(kGeminiOrigin));
+    content::RenderFrameHost* rfh = contents->GetPrimaryMainFrame();
+    rfh->GetProcess()->Init();
+    content::RenderFrameHostTester::For(rfh)->InitializeRenderFrameIfNeeded();
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        BindForFrame(rfh);
+    content::RenderFrameHostTester::For(rfh)->SimulateUserActivation();
+    return {std::move(contents), std::move(remote)};
   }
 
   mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
@@ -304,12 +470,13 @@ class RemoteActorCredentialSharingImplTest
     return BindForFrame(main_rfh());
   }
 
-  void AddProfileLogin() {
+  void AddProfileLogin(std::u16string_view username = u"user",
+                       std::u16string_view password = u"pass") {
     PasswordForm form;
-    form.url = GURL("https://google.com");
+    form.url = GURL("https://example.com");
     form.signon_realm = form.url.spec();
-    form.username_value = u"user";
-    form.password_value = PasswordString(u"pass");
+    form.username_value = std::u16string(username);
+    form.password_value = PasswordString(std::u16string(password));
     form.in_store = PasswordForm::Store::kProfileStore;
     profile_store_->AddLogin(FromPasswordForm(form));
   }
@@ -317,38 +484,174 @@ class RemoteActorCredentialSharingImplTest
   bool RequestAuth(mojo::AssociatedRemote<
                        chrome::mojom::RemoteActorCredentialSharing>& remote,
                    const std::string& gaia_id = "123456789",
-                   const std::string& domain = "google.com",
+                   const std::string& domain = "example.com",
                    const std::string& task_id = "actor_id",
-                   bool simulate_user_activation = true) {
+                   bool simulate_user_activation = true,
+                   bool user_has_already_consented = false) {
     if (simulate_user_activation) {
       content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
     }
     base::test::TestFuture<bool> result;
-    remote->RequestAgentAuthentication(gaia_id, domain, task_id,
-                                       result.GetCallback());
+    auto options = chrome::mojom::RequestAgentAuthenticationOptions::New();
+    options->user_has_already_consented = user_has_already_consented;
+    remote->RequestAgentAuthentication(
+        gaia_id, domain, task_id, std::move(options), result.GetCallback());
     return result.Get();
   }
 
   base::test::TestFuture<bool> StartAuthAndWaitForDialog(
       mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
           remote,
-      const std::string& task_id = "actor_id") {
-    content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+      const std::string& task_id = "actor_id",
+      bool simulate_user_activation = true,
+      bool user_has_already_consented = false) {
+    if (simulate_user_activation) {
+      content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+    }
     base::test::TestFuture<bool> result;
     base::test::TestFuture<void> dialog_shown_future;
     dialog_shown_quit_closure_ = dialog_shown_future.GetCallback();
-    remote->RequestAgentAuthentication(account_info_.GetGaiaId().ToString(),
-                                       "google.com", task_id,
-                                       result.GetCallback());
+    auto options = chrome::mojom::RequestAgentAuthenticationOptions::New();
+    options->user_has_already_consented = user_has_already_consented;
+    remote->RequestAgentAuthentication(
+        account_info_.GetGaiaId().ToString(), "example.com", task_id,
+        std::move(options), result.GetCallback());
     dialog_shown_future.Get();
     return result;
   }
 
+  void SimulateTransientUserActivation(
+      content::RenderFrameHost* rfh = nullptr) {
+    content::RenderFrameHost* target = rfh ? rfh : main_rfh();
+    content::RenderFrameHostTester::For(target)->SimulateUserActivation();
+    ASSERT_TRUE(target->HasTransientUserActivation());
+  }
+
+  chrome::mojom::RequestAgentManualAuthenticationResult RequestManualAuth(
+      mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
+          remote,
+      const std::string& gaia_id,
+      const std::string& domain = "example.com",
+      const std::string& task_id = "task_1",
+      bool default_save_to_gpm = false,
+      bool simulate_user_activation = true,
+      content::RenderFrameHost* rfh = nullptr) {
+    if (simulate_user_activation) {
+      SimulateTransientUserActivation(rfh);
+    }
+    base::test::TestFuture<
+        chrome::mojom::RequestAgentManualAuthenticationResult>
+        result;
+    remote->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia_id, domain, task_id, default_save_to_gpm),
+        result.GetCallback());
+    return result.Get();
+  }
+
+  base::test::TestFuture<chrome::mojom::RequestAgentManualAuthenticationResult>
+  StartManualAuthAndWaitForDialog(
+      mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
+          remote,
+      const std::string& gaia_id,
+      const std::string& domain,
+      const std::string& task_id,
+      bool default_save_to_gpm,
+      bool simulate_user_activation = true) {
+    if (simulate_user_activation) {
+      SimulateTransientUserActivation();
+    }
+    base::test::TestFuture<void> shown_future;
+    manual_entry_dialog_shown_quit_closure_ = shown_future.GetCallback();
+    base::test::TestFuture<
+        chrome::mojom::RequestAgentManualAuthenticationResult>
+        result;
+    remote->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia_id, domain, task_id, default_save_to_gpm),
+        result.GetCallback());
+    EXPECT_TRUE(shown_future.Wait());
+    return result;
+  }
+
+  void SetVaultLocked(bool locked) {
+    ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+            IsTrustedVaultKeyRequiredForPreferredDataTypes())
+        .WillByDefault(Return(locked));
+  }
+
+  void SetPassphraseRequired(bool required) {
+    ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+            IsPassphraseRequiredForPreferredDataTypes())
+        .WillByDefault(Return(required));
+  }
+
+  void SetPasswordManagerBlocklist(std::optional<std::string_view> domain) {
+    if (domain.has_value()) {
+      base::ListValue blocklist;
+      blocklist.Append(*domain);
+      profile()->GetTestingPrefService()->SetManagedPref(
+          prefs::kPasswordManagerBlocklist, base::Value(std::move(blocklist)));
+    } else {
+      profile()->GetTestingPrefService()->RemoveManagedPref(
+          prefs::kPasswordManagerBlocklist);
+    }
+    task_environment()->RunUntilIdle();
+  }
+
+  void ExpectHiddenManualAuthToggleAndPassboxSuccess(
+      mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
+          remote,
+      const std::string& domain,
+      bool default_save_to_gpm,
+      bool submit_save_to_gpm) {
+    SCOPED_TRACE(domain);
+    base::test::TestFuture<
+        chrome::mojom::RequestAgentManualAuthenticationResult>
+        result = StartManualAuthAndWaitForDialog(
+            remote, account_info_.GetGaiaId().ToString(), domain,
+            "task_" + domain, default_save_to_gpm);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              std::nullopt);
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"user", u"pw",
+                                                 submit_save_to_gpm);
+    EXPECT_EQ(result.Get(),
+              chrome::mojom::RequestAgentManualAuthenticationResult::kSuccess);
+  }
+
+  chrome::mojom::SaveAgentPasswordResult SavePassword(
+      mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
+          remote,
+      const std::string& gaia_id,
+      const std::string& domain,
+      const std::u16string& username = u"alice",
+      const std::u16string& password = u"secret123",
+      bool simulate_user_activation = true,
+      bool save_to_passbox = false,
+      bool save_to_gpm = true,
+      std::optional<std::string> task_id = std::nullopt) {
+    if (simulate_user_activation) {
+      content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+    }
+    base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> result;
+    remote->SaveAgentPassword(
+        chrome::mojom::SaveAgentPasswordOptions::New(
+            gaia_id, domain, username, password, save_to_passbox, save_to_gpm,
+            std::move(task_id)),
+        result.GetCallback());
+    return result.Get();
+  }
+
   void AddTestLoginAndVerifyRequestAllowed(
       mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>&
-          remote) {
+          remote,
+      bool simulate_user_activation = true) {
     AddProfileLogin();
-    base::test::TestFuture<bool> result = StartAuthAndWaitForDialog(remote);
+    base::test::TestFuture<bool> result =
+        StartAuthAndWaitForDialog(remote, "actor_id", simulate_user_activation);
     ASSERT_EQ(last_dialog_credentials_.size(), 1u);
     EXPECT_CALL(*mock_sharing_service_, SharePassword)
         .WillOnce(base::test::RunOnceCallback<1>(true));
@@ -367,11 +670,18 @@ class RemoteActorCredentialSharingImplTest
   AccountInfo account_info_;
 
   // Dialog tracking.
+  int dialog_shown_count_ = 0;
   std::vector<std::unique_ptr<PasswordForm>> last_dialog_credentials_;
   base::OnceCallback<void(std::optional<PasswordForm>)> last_dialog_callback_;
   base::OnceClosure dialog_shown_quit_closure_;
   raw_ptr<StubRemoteActorSelectionDialogController> last_dialog_controller_ =
       nullptr;
+
+  // Manual entry dialog tracking.
+  int manual_entry_dialog_shown_count_ = 0;
+  base::OnceClosure manual_entry_dialog_shown_quit_closure_;
+  raw_ptr<StubRemoteActorManualEntryDialogController>
+      last_manual_entry_dialog_controller_ = nullptr;
 
  private:
   policy::ScopedManagementServiceOverrideForTesting
@@ -442,9 +752,9 @@ TEST_F(RemoteActorCredentialSharingImplTest, ArgumentLengthLimitEnforcement) {
   };
   const std::string over_limit_arg(256, 'a');
   const std::vector<OverLimitCase> cases = {
-      {"gaia_id", over_limit_arg, "google.com", "actor_id"},
+      {"gaia_id", over_limit_arg, "example.com", "actor_id"},
       {"domain", "123456789", over_limit_arg, "actor_id"},
-      {"task_id", "123456789", "google.com", over_limit_arg},
+      {"task_id", "123456789", "example.com", over_limit_arg},
   };
 
   for (const OverLimitCase& test_case : cases) {
@@ -460,9 +770,10 @@ TEST_F(RemoteActorCredentialSharingImplTest, ArgumentLengthLimitEnforcement) {
           bad_message_future.SetValue(error);
         });
 
-    case_remote->RequestAgentAuthentication(test_case.gaia_id, test_case.domain,
-                                            test_case.task_id,
-                                            base::DoNothing());
+    case_remote->RequestAgentAuthentication(
+        test_case.gaia_id, test_case.domain, test_case.task_id,
+        chrome::mojom::RequestAgentAuthenticationOptions::New(),
+        base::DoNothing());
     EXPECT_THAT(
         bad_message_future.Get(),
         testing::HasSubstr(
@@ -474,7 +785,7 @@ TEST_F(RemoteActorCredentialSharingImplTest, ArgumentLengthLimitEnforcement) {
 TEST_F(RemoteActorCredentialSharingImplTest, RequestWithSpecialCharacters) {
   mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
       SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
-  EXPECT_FALSE(RequestAuth(remote, std::string("gaia\0id", 7), "google.com",
+  EXPECT_FALSE(RequestAuth(remote, std::string("gaia\0id", 7), "example.com",
                            "actor\nhack"));
 }
 
@@ -523,12 +834,42 @@ TEST_F(RemoteActorCredentialSharingImplTest,
         bad_message_future.SetValue(error);
       });
 
-  remote->RequestAgentAuthentication(/*gaia_id=*/"123456789",
-                                     /*domain=*/"google.com",
-                                     /*task_id=*/"actor_id", base::DoNothing());
+  remote->RequestAgentAuthentication(
+      /*gaia_id=*/"123456789",
+      /*domain=*/"example.com",
+      /*task_id=*/"actor_id",
+      chrome::mojom::RequestAgentAuthenticationOptions::New(),
+      base::DoNothing());
   EXPECT_THAT(bad_message_future.Get(),
               testing::HasSubstr(
                   "RemoteActorCredentialSharing: Request from subframe"));
+}
+
+// Verify that calling `RequestAgentAuthentication()` on a top-level main frame
+// that has entered pending deletion resolves with false without killing the
+// renderer.
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    RequestAgentAuthentication_PendingDeletionMainFrame_ReturnsFalseWithoutBadMessage) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+  content::RenderFrameHost* old_rfh = main_rfh();
+  content::LeaveInPendingDeletionState(old_rfh);
+  NavigateAndCommit(GURL("https://example.com"));
+  ASSERT_FALSE(old_rfh->IsInPrimaryMainFrame());
+  ASSERT_EQ(old_rfh->GetParentOrOuterDocument(), nullptr);
+
+  MockBadMessageHelper bad_message_helper;
+  EXPECT_CALL(bad_message_helper, OnBadMessage).Times(0);
+
+  base::test::TestFuture<bool> result;
+  remote->RequestAgentAuthentication(
+      /*gaia_id=*/"123456789",
+      /*domain=*/"example.com",
+      /*task_id=*/"actor_id",
+      chrome::mojom::RequestAgentAuthenticationOptions::New(),
+      result.GetCallback());
+  EXPECT_FALSE(result.Get());
 }
 
 // Verify that calling `RequestAgentAuthentication()` without user activation
@@ -539,7 +880,7 @@ TEST_F(RemoteActorCredentialSharingImplTest,
   mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
       SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
 
-  EXPECT_FALSE(RequestAuth(remote, "123456789", "google.com", "actor_id",
+  EXPECT_FALSE(RequestAuth(remote, "123456789", "example.com", "actor_id",
                            /*simulate_user_activation=*/false));
   histograms.ExpectTotalCount(kResultHistogram, 0);
 }
@@ -558,7 +899,7 @@ TEST_F(RemoteActorCredentialSharingImplTest,
 
   // First request in the popup without transient activation passes precondition
   // validation (and returns false because not signed in).
-  EXPECT_FALSE(RequestAuth(remote, "123456789", "google.com", "actor_id",
+  EXPECT_FALSE(RequestAuth(remote, "123456789", "example.com", "actor_id",
                            /*simulate_user_activation=*/false));
   histograms.ExpectUniqueSample(
       kResultHistogram,
@@ -566,7 +907,7 @@ TEST_F(RemoteActorCredentialSharingImplTest,
 
   // Second request in the same document without transient activation fails
   // precondition validation because the one-time popup activation was consumed.
-  EXPECT_FALSE(RequestAuth(remote, "123456789", "google.com", "actor_id",
+  EXPECT_FALSE(RequestAuth(remote, "123456789", "example.com", "actor_id",
                            /*simulate_user_activation=*/false));
   histograms.ExpectTotalCount(kResultHistogram, 1);
 }
@@ -590,7 +931,7 @@ TEST_P(RemoteActorCredentialSharingPopupRejectionTest,
       SetUpPopupAndBind(GURL(test_case.opener_url), test_case.disposition,
                         test_case.has_user_gesture);
 
-  EXPECT_FALSE(RequestAuth(remote, "123456789", "google.com", "actor_id",
+  EXPECT_FALSE(RequestAuth(remote, "123456789", "example.com", "actor_id",
                            /*simulate_user_activation=*/false));
   histograms.ExpectTotalCount(kResultHistogram, 0);
 }
@@ -629,7 +970,7 @@ TEST_F(RemoteActorCredentialSharingImplTest,
   // A second request while the first request is active (dialog shown) should be
   // immediately rejected with false and log `kRequestAlreadyInProgress`.
   EXPECT_FALSE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
-                           "google.com", "actor_id_2"));
+                           "example.com", "actor_id_2"));
   histograms.ExpectBucketCount(
       kResultHistogram,
       RemoteActorCredentialSharingResult::kRequestAlreadyInProgress, 1);
@@ -693,24 +1034,14 @@ TEST_F(RemoteActorCredentialSharingImplTest,
   SignIn("user@gmail.com");
   TestingProfile* otr_profile =
       TestingProfile::Builder().BuildIncognito(profile());
-  std::unique_ptr<content::WebContents> otr_contents =
-      content::WebContentsTester::CreateTestWebContents(otr_profile, nullptr);
-  autofill::ChromeAutofillClient::CreateForWebContents(otr_contents.get());
-  ChromePasswordManagerClient::CreateForWebContents(otr_contents.get());
-  content::NavigationSimulator::NavigateAndCommitFromBrowser(
-      otr_contents.get(), GURL(kGeminiOrigin));
-  content::RenderFrameHost* otr_rfh = otr_contents->GetPrimaryMainFrame();
-  otr_rfh->GetProcess()->Init();
-  content::RenderFrameHostTester::For(otr_rfh)->InitializeRenderFrameIfNeeded();
-
-  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
-      BindForFrame(otr_rfh);
-  content::RenderFrameHostTester::For(otr_rfh)->SimulateUserActivation();
+  auto [otr_contents, remote] = CreateBoundGeminiContents(
+      otr_profile, /*attach_password_manager_client=*/true);
 
   base::test::TestFuture<bool> result;
-  remote->RequestAgentAuthentication(account_info_.GetGaiaId().ToString(),
-                                     "google.com", "actor_id",
-                                     result.GetCallback());
+  remote->RequestAgentAuthentication(
+      account_info_.GetGaiaId().ToString(), "example.com", "actor_id",
+      chrome::mojom::RequestAgentAuthenticationOptions::New(),
+      result.GetCallback());
   EXPECT_FALSE(result.Get());
   histograms.ExpectUniqueSample(
       kResultHistogram,
@@ -718,6 +1049,27 @@ TEST_F(RemoteActorCredentialSharingImplTest,
   histograms.ExpectUniqueSample(
       kGeminiResultHistogram,
       RemoteActorCredentialSharingResult::kUserIdentityOrSyncStateInvalid, 1);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       MissingPasswordManagerClient_RequestRejected) {
+  base::HistogramTester histograms;
+  SignIn("user@gmail.com");
+  auto [contents, remote] = CreateBoundGeminiContents(
+      profile(), /*attach_password_manager_client=*/false);
+  ASSERT_FALSE(ChromePasswordManagerClient::FromWebContents(contents.get()));
+
+  base::test::TestFuture<bool> result;
+  remote->RequestAgentAuthentication(
+      account_info_.GetGaiaId().ToString(), "example.com", "actor_id",
+      chrome::mojom::RequestAgentAuthenticationOptions::New(),
+      result.GetCallback());
+  EXPECT_FALSE(result.Get());
+  histograms.ExpectUniqueSample(
+      kResultHistogram, RemoteActorCredentialSharingResult::kOtherError, 1);
+  histograms.ExpectUniqueSample(kGeminiResultHistogram,
+                                RemoteActorCredentialSharingResult::kOtherError,
+                                1);
 }
 
 TEST_F(RemoteActorCredentialSharingImplTest,
@@ -944,7 +1296,8 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "GeminiDefault",
             .origin = kGeminiOrigin,
             .expected_actor_type = RemoteActorType::kGemini,
-            .expected_title = u"Allow Gemini to sign in to google.com for you?",
+            .expected_title =
+                u"Allow Gemini to sign in to example.com for you?",
             .expected_subtitle =
                 u"Gemini can use Google Password Manager to sign in for you. "
                 u"Learn how Gemini handles your data",
@@ -962,7 +1315,7 @@ INSTANTIATE_TEST_SUITE_P(
             .enable_search_feature = true,
             .expected_actor_type = RemoteActorType::kSearch,
             .expected_title =
-                u"Allow Search Agent to sign in to google.com for you?",
+                u"Allow Search Agent to sign in to example.com for you?",
             .expected_subtitle =
                 u"Search Agent can use Google Password Manager to sign in for "
                 u"you. Learn how Search Agent handles your data",
@@ -986,7 +1339,7 @@ INSTANTIATE_TEST_SUITE_P(
             })",
             .expected_actor_type = RemoteActorType::kSearch,
             .expected_title =
-                u"Allow Custom Search to sign in to google.com for you?",
+                u"Allow Custom Search to sign in to example.com for you?",
             .expected_subtitle =
                 u"Custom Search can use Google Password Manager to sign in for "
                 u"you. Learn how Custom Search handles your data",
@@ -1048,6 +1401,2151 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<OriginRejectionTestCase>& info) {
       return info.param.test_name;
     });
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       RelaxUserActivation_AllowsRequestAndSharingWithoutUserGesture) {
+  base::test::ScopedFeatureList disable_user_activation_feature_list;
+  disable_user_activation_feature_list.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingRequireUserActivation);
+  base::HistogramTester histograms;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+  AddTestLoginAndVerifyRequestAllowed(remote,
+                                      /*simulate_user_activation=*/false);
+  histograms.ExpectUniqueSample(
+      kResultHistogram, RemoteActorCredentialSharingResult::kSuccess, 1);
+  histograms.ExpectUniqueSample(
+      kGeminiResultHistogram, RemoteActorCredentialSharingResult::kSuccess, 1);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       RequireUserActivation_ActivatesFieldTrialOnlyOnFallback) {
+  constexpr char kTrialName[] = "RequireUserActivationTestTrial";
+  scoped_refptr<base::FieldTrial> trial =
+      base::FieldTrialList::CreateFieldTrial(kTrialName, "Disabled");
+  ASSERT_TRUE(trial);
+
+  auto feature_list = std::make_unique<base::FeatureList>();
+  feature_list->InitFromCommandLine(
+      features::kRemoteActorCredentialSharing.name,
+      features::kRemoteActorCredentialSharingSearch.name);
+  feature_list->RegisterFieldTrialOverride(
+      features::kRemoteActorCredentialSharingRequireUserActivation.name,
+      base::FeatureList::OVERRIDE_DISABLE_FEATURE, trial.get());
+  base::test::ScopedFeatureList trial_feature_list;
+  trial_feature_list.InitWithFeatureList(std::move(feature_list));
+  ASSERT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  base::HistogramTester histograms;
+  // 1. Transient user activation satisfies preconditions without querying the
+  //    feature or activating the field trial.
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+  EXPECT_FALSE(RequestAuth(remote, "123456789", "example.com", "actor_id",
+                           /*simulate_user_activation=*/true));
+  histograms.ExpectUniqueSample(
+      kResultHistogram,
+      RemoteActorCredentialSharingResult::kUserIdentityOrSyncStateInvalid, 1);
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  // 2. One-time same-site popup activation also satisfies preconditions without
+  //    activating the field trial.
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+      popup_remote =
+          SetUpPopupAndBind(GURL("https://accounts.google.com"),
+                            ::ui::mojom::WindowOpenDisposition::kNewPopup,
+                            /*has_user_gesture=*/true);
+  EXPECT_FALSE(RequestAuth(popup_remote, "123456789", "example.com", "actor_id",
+                           /*simulate_user_activation=*/false));
+  histograms.ExpectUniqueSample(
+      kResultHistogram,
+      RemoteActorCredentialSharingResult::kUserIdentityOrSyncStateInvalid, 2);
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  // 3. A subsequent gestureless call (after popup activation is consumed) falls
+  //    back to querying the feature, activating the field trial and allowing
+  //    the request through precondition validation.
+  ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+  EXPECT_FALSE(RequestAuth(popup_remote, "123456789", "example.com", "actor_id",
+                           /*simulate_user_activation=*/false));
+  histograms.ExpectUniqueSample(
+      kResultHistogram,
+      RemoteActorCredentialSharingResult::kUserIdentityOrSyncStateInvalid, 3);
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(kTrialName));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       RelaxUserActivation_StillEnforcesEnterprisePolicyAndPreconditions) {
+  base::test::ScopedFeatureList disable_user_activation_feature_list;
+  disable_user_activation_feature_list.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingRequireUserActivation);
+
+  base::HistogramTester histograms;
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+  profile()->GetTestingPrefService()->SetManagedPref(
+      glic::prefs::kGlicSparkPolicySettings,
+      base::Value(
+          std::to_underlying(glic::prefs::GlicSparkPolicyState::kDisabled)));
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+
+  // Disabled enterprise policy still blocks requests without user activation.
+  EXPECT_FALSE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                           "example.com", "actor_id",
+                           /*simulate_user_activation=*/false));
+  histograms.ExpectUniqueSample(
+      kResultHistogram, RemoteActorCredentialSharingResult::kBlockedByPolicy,
+      1);
+
+  // Argument length limits still trigger a Mojo bad message without user
+  // activation.
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<std::string> bad_message_future;
+  EXPECT_CALL(bad_message_helper, OnBadMessage)
+      .WillOnce([&bad_message_future](const std::string& error) {
+        bad_message_future.SetValue(error);
+      });
+  remote->RequestAgentAuthentication(
+      std::string(256, 'a'), "example.com", "actor_id",
+      chrome::mojom::RequestAgentAuthenticationOptions::New(),
+      base::DoNothing());
+  EXPECT_THAT(
+      bad_message_future.Get(),
+      testing::HasSubstr(
+          "RemoteActorCredentialSharing: Argument length limit exceeded"));
+}
+
+// Defense in depth: even if a compromised renderer sets
+// `options->user_has_already_consented` to true while
+// `kRemoteActorCredentialSharingAlreadyConsented` is disabled, the browser must
+// ignore it and show the selection dialog.
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    UserHasAlreadyConsented_FeatureDisabled_IgnoresMojoOptionAndShowsDialog) {
+  base::test::ScopedFeatureList disable_already_consented;
+  disable_already_consented.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingAlreadyConsented);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result =
+      StartAuthAndWaitForDialog(remote, "actor_id",
+                                /*simulate_user_activation=*/true,
+                                /*user_has_already_consented=*/true);
+  EXPECT_EQ(dialog_shown_count_, 1);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(result.Get());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_FeatureEnabled_SingleCredentialSkipsDialog) {
+  base::test::ScopedFeatureList search_feature_list(
+      features::kRemoteActorCredentialSharingSearch);
+
+  SignIn("user@gmail.com");
+  AddProfileLogin();
+  for (const auto& [origin, actor_histogram] :
+       std::initializer_list<std::pair<const char*, const char*>>{
+           {kGeminiOrigin, kGeminiResultHistogram},
+           {kSearchOrigin, kSearchResultHistogram}}) {
+    SCOPED_TRACE(origin);
+    base::HistogramTester histograms;
+    dialog_shown_count_ = 0;
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(origin), /*sign_in=*/false);
+
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    EXPECT_TRUE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                            "example.com", "actor_id",
+                            /*simulate_user_activation=*/true,
+                            /*user_has_already_consented=*/true));
+    EXPECT_EQ(dialog_shown_count_, 0);
+    histograms.ExpectUniqueSample(
+        kResultHistogram, RemoteActorCredentialSharingResult::kSuccess, 1);
+    histograms.ExpectUniqueSample(
+        actor_histogram, RemoteActorCredentialSharingResult::kSuccess, 1);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_FeatureEnabled_MultipleCredentialsShowsDialog) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin(u"user_one", u"pass_one");
+  AddProfileLogin(u"user_two", u"pass_two");
+
+  base::test::TestFuture<bool> result =
+      StartAuthAndWaitForDialog(remote, "actor_id",
+                                /*simulate_user_activation=*/true,
+                                /*user_has_already_consented=*/true);
+  EXPECT_EQ(dialog_shown_count_, 1);
+  ASSERT_EQ(last_dialog_credentials_.size(), 2u);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(result.Get());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_FeatureEnabled_StillRequiresUserActivation) {
+  base::HistogramTester histograms;
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+
+  EXPECT_FALSE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                           "example.com", "actor_id",
+                           /*simulate_user_activation=*/false,
+                           /*user_has_already_consented=*/true));
+  EXPECT_EQ(dialog_shown_count_, 0);
+  histograms.ExpectTotalCount(kResultHistogram, 0);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_FeatureEnabled_StillEnforcesEnterprisePolicy) {
+  base::HistogramTester histograms;
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+  profile()->GetTestingPrefService()->SetManagedPref(
+      glic::prefs::kGlicSparkPolicySettings,
+      base::Value(
+          std::to_underlying(glic::prefs::GlicSparkPolicyState::kDisabled)));
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+
+  EXPECT_FALSE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                           "example.com", "actor_id",
+                           /*simulate_user_activation=*/true,
+                           /*user_has_already_consented=*/true));
+  EXPECT_EQ(dialog_shown_count_, 0);
+  histograms.ExpectUniqueSample(
+      kResultHistogram, RemoteActorCredentialSharingResult::kBlockedByPolicy,
+      1);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_FeatureEnabled_FalseOptionShowsDialog) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result =
+      StartAuthAndWaitForDialog(remote, "actor_id",
+                                /*simulate_user_activation=*/true,
+                                /*user_has_already_consented=*/false);
+  EXPECT_TRUE(main_rfh()->HasTransientUserActivation());
+  EXPECT_EQ(dialog_shown_count_, 1);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(result.Get());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       UserHasAlreadyConsented_RequireUserActivationDisabled_SkipsDialog) {
+  base::test::ScopedFeatureList disable_user_activation;
+  disable_user_activation.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingRequireUserActivation);
+
+  base::HistogramTester histograms;
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  // When `RequireUserActivation` is disabled and `AlreadyConsented` is enabled
+  // (and OS re-auth is off), a gestureless `{userHasAlreadyConsented: true}`
+  // call skips the chooser dialog and shares directly.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  EXPECT_TRUE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                          "example.com", "actor_id",
+                          /*simulate_user_activation=*/false,
+                          /*user_has_already_consented=*/true));
+  EXPECT_EQ(dialog_shown_count_, 0);
+  histograms.ExpectUniqueSample(
+      kResultHistogram, RemoteActorCredentialSharingResult::kSuccess, 1);
+}
+
+chrome::mojom::SaveAgentPasswordOptionsPtr MakeSaveOptions(
+    std::string gaia_id = "gaia_id",
+    std::string domain = "example.com",
+    std::u16string username = u"alice",
+    std::u16string password = u"secret123",
+    bool save_to_passbox = false,
+    bool save_to_gpm = true,
+    std::optional<std::string> task_id = std::nullopt) {
+  return chrome::mojom::SaveAgentPasswordOptions::New(
+      std::move(gaia_id), std::move(domain), std::move(username),
+      std::move(password), save_to_passbox, save_to_gpm, std::move(task_id));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_FeatureDisabled_TriggersBadMessage) {
+  base::test::ScopedFeatureList disable_save_feature;
+  disable_save_feature.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingSaveNewCredential);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<std::string> bad_message_future;
+  EXPECT_CALL(bad_message_helper, OnBadMessage)
+      .WillOnce([&bad_message_future](const std::string& error) {
+        bad_message_future.SetValue(error);
+      });
+
+  remote->SaveAgentPassword(MakeSaveOptions(), base::DoNothing());
+  EXPECT_THAT(bad_message_future.Get(),
+              testing::HasSubstr("Save feature disabled"));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_SearchOrigin_TriggersBadMessage) {
+  base::test::ScopedFeatureList search_feature_list(
+      features::kRemoteActorCredentialSharingSearch);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kSearchOrigin), /*sign_in=*/false);
+
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<std::string> bad_message_future;
+  EXPECT_CALL(bad_message_helper, OnBadMessage)
+      .WillOnce([&bad_message_future](const std::string& error) {
+        bad_message_future.SetValue(error);
+      });
+
+  remote->SaveAgentPassword(MakeSaveOptions(), base::DoNothing());
+  EXPECT_THAT(bad_message_future.Get(),
+              testing::HasSubstr("Save request from non-Gemini origin"));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_Subframe_TriggersBadMessage) {
+  NavigateAndCommit(GURL(kGeminiOrigin));
+  content::RenderFrameHostTester::For(main_rfh())
+      ->InitializeRenderFrameIfNeeded();
+
+  content::RenderFrameHost* subframe =
+      content::NavigationSimulator::NavigateAndCommitFromDocument(
+          GURL(kGeminiOrigin), content::RenderFrameHostTester::For(main_rfh())
+                                   ->AppendChild("subframe"));
+  ASSERT_NE(subframe, nullptr);
+  subframe->GetProcess()->Init();
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      BindForFrame(subframe);
+
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<std::string> bad_message_future;
+  EXPECT_CALL(bad_message_helper, OnBadMessage)
+      .WillOnce([&bad_message_future](const std::string& error) {
+        bad_message_future.SetValue(error);
+      });
+
+  remote->SaveAgentPassword(MakeSaveOptions(), base::DoNothing());
+  EXPECT_THAT(bad_message_future.Get(),
+              testing::HasSubstr("Save request from subframe"));
+}
+
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    SaveAgentPassword_PendingDeletionMainFrame_ReturnsFailureWithoutBadMessage) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+  content::RenderFrameHost* old_rfh = main_rfh();
+  content::LeaveInPendingDeletionState(old_rfh);
+  NavigateAndCommit(GURL("https://example.com"));
+  ASSERT_FALSE(old_rfh->IsInPrimaryMainFrame());
+  ASSERT_EQ(old_rfh->GetParentOrOuterDocument(), nullptr);
+
+  MockBadMessageHelper bad_message_helper;
+  EXPECT_CALL(bad_message_helper, OnBadMessage).Times(0);
+
+  base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> result;
+  remote->SaveAgentPassword(MakeSaveOptions(), result.GetCallback());
+  EXPECT_EQ(result.Get(), chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_InvalidArguments_TriggersBadMessage) {
+  struct InvalidSaveCase {
+    const char* name;
+    std::string gaia_id;
+    std::string domain;
+    std::u16string username;
+    std::u16string password;
+    bool save_to_passbox = false;
+    bool save_to_gpm = true;
+    std::optional<std::string> task_id;
+  };
+  const std::vector<InvalidSaveCase> cases = {
+      {"empty_gaia_id", "", "example.com", u"alice", u"secret"},
+      {"empty_domain", "gaia_id", "", u"alice", u"secret"},
+      {"empty_password", "gaia_id", "example.com", u"alice", u""},
+      {"both_targets_false", "gaia_id", "example.com", u"alice", u"secret",
+       false, false, "task_1"},
+      {"passbox_missing_task_id", "gaia_id", "example.com", u"alice", u"secret",
+       true, false, std::nullopt},
+      {"passbox_empty_task_id", "gaia_id", "example.com", u"alice", u"secret",
+       true, true, ""},
+      {"gaia_id_too_long", std::string(256, 'a'), "example.com", u"alice",
+       u"secret"},
+      {"domain_too_long", "gaia_id", std::string(256, 'a'), u"alice",
+       u"secret"},
+      {"username_too_long", "gaia_id", "example.com", std::u16string(1025, 'u'),
+       u"secret"},
+      {"password_too_long", "gaia_id", "example.com", u"alice",
+       std::u16string(1025, 'p')},
+      {"task_id_too_long", "gaia_id", "example.com", u"alice", u"secret", true,
+       false, std::string(256, 't')},
+      {"nul_in_gaia_id", std::string("gaia\0id", 7), "example.com", u"alice",
+       u"secret"},
+      {"nul_in_domain", "gaia_id", std::string("example\0com", 11), u"alice",
+       u"secret"},
+      {"nul_in_username", "gaia_id", "example.com",
+       std::u16string(u"al\0ce", 5), u"secret"},
+      {"nul_in_password", "gaia_id", "example.com", u"alice",
+       std::u16string(u"sec\0ret", 7)},
+      {"nul_in_task_id", "gaia_id", "example.com", u"alice", u"secret", true,
+       false, std::string("ta\0sk", 5)},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+        case_remote = SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+
+    MockBadMessageHelper bad_message_helper;
+    base::test::TestFuture<std::string> bad_message_future;
+    EXPECT_CALL(bad_message_helper, OnBadMessage)
+        .WillOnce([&bad_message_future](const std::string& error) {
+          bad_message_future.SetValue(error);
+        });
+
+    case_remote->SaveAgentPassword(
+        MakeSaveOptions(test_case.gaia_id, test_case.domain, test_case.username,
+                        test_case.password, test_case.save_to_passbox,
+                        test_case.save_to_gpm, test_case.task_id),
+        base::DoNothing());
+    EXPECT_THAT(bad_message_future.Get(),
+                testing::HasSubstr("Invalid save arguments"));
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_ValidBoundaryArguments_NoBadMessage) {
+  MockBadMessageHelper bad_message_helper;
+  EXPECT_CALL(bad_message_helper, OnBadMessage).Times(0);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+
+  // Max allowed boundaries (255, 255, 1024, 1024, 255) and empty username must
+  // pass IPC validation without a bad message, and transient user activation is
+  // consumed by `SaveAgentPassword()`.
+  {
+    content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+    ASSERT_TRUE(main_rfh()->HasTransientUserActivation());
+    base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> result;
+    remote->SaveAgentPassword(
+        MakeSaveOptions(std::string(255, 'g'), std::string(255, 'd'),
+                        std::u16string(1024, 'u'), std::u16string(1024, 'p'),
+                        /*save_to_passbox=*/true, /*save_to_gpm=*/true,
+                        std::string(255, 't')),
+        result.GetCallback());
+    EXPECT_EQ(result.Get(),
+              chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+    EXPECT_FALSE(main_rfh()->HasTransientUserActivation());
+  }
+  {
+    // Calling without user activation also returns `kSaveFailed` without
+    // triggering a bad message.
+    base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> result;
+    remote->SaveAgentPassword(
+        MakeSaveOptions("gaia_id", "example.com", u"", u"secret123", false,
+                        true, std::nullopt),
+        result.GetCallback());
+    EXPECT_EQ(result.Get(),
+              chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_Success_SavesAndConsumesActivation) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+
+  EXPECT_EQ(SavePassword(remote, account_info_.GetGaiaId().ToString(),
+                         "example.com", u"alice", u"secret123",
+                         /*simulate_user_activation=*/true),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  EXPECT_FALSE(main_rfh()->HasTransientUserActivation());
+  task_environment()->RunUntilIdle();
+
+  const TestPasswordStore::PasswordMap stored_map =
+      GetAllLoginsSync(profile_store_.get());
+  ASSERT_TRUE(stored_map.contains("https://example.com/"));
+  const std::vector<PasswordForm>& stored =
+      stored_map.at("https://example.com/");
+  ASSERT_EQ(stored.size(), 1u);
+  EXPECT_EQ(stored[0].username_value, u"alice");
+  EXPECT_EQ(stored[0].password_value, u"secret123");
+  EXPECT_EQ(stored[0].type, PasswordForm::Type::kManuallyAdded);
+
+  // Second call without a fresh user gesture must be rejected.
+  EXPECT_EQ(SavePassword(remote, account_info_.GetGaiaId().ToString(),
+                         "other.com", u"bob", u"secret456",
+                         /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+  EXPECT_FALSE(
+      GetAllLoginsSync(profile_store_.get()).contains("https://other.com/"));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_RelaxUserActivationAllowsGesturelessSave) {
+  base::test::ScopedFeatureList disable_user_activation;
+  disable_user_activation.InitAndDisableFeature(
+      features::kRemoteActorCredentialSharingRequireUserActivation);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+
+  ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+  EXPECT_EQ(SavePassword(remote, account_info_.GetGaiaId().ToString(),
+                         "example.com", u"alice", u"secret123",
+                         /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(
+      GetAllLoginsSync(profile_store_.get()).contains("https://example.com/"));
+}
+
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    SaveAgentPassword_RequireUserActivation_ActivatesFieldTrialOnlyOnFallback) {
+  constexpr char kTrialName[] = "RequireUserActivationSaveBrowserTestTrial";
+  scoped_refptr<base::FieldTrial> trial =
+      base::FieldTrialList::CreateFieldTrial(kTrialName, "Disabled");
+  ASSERT_TRUE(trial);
+
+  auto feature_list = std::make_unique<base::FeatureList>();
+  feature_list->InitFromCommandLine(
+      std::string(features::kRemoteActorCredentialSharing.name) + "," +
+          features::kRemoteActorCredentialSharingSaveNewCredential.name,
+      features::kRemoteActorCredentialSharingSearch.name);
+  feature_list->RegisterFieldTrialOverride(
+      features::kRemoteActorCredentialSharingRequireUserActivation.name,
+      base::FeatureList::OVERRIDE_DISABLE_FEATURE, trial.get());
+  base::test::ScopedFeatureList trial_feature_list;
+  trial_feature_list.InitWithFeatureList(std::move(feature_list));
+  ASSERT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  // 1. Transient user activation satisfies preconditions without activating the
+  //    field trial.
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+  EXPECT_EQ(SavePassword(remote, gaia, "first.example", u"alice", u"secret123",
+                         /*simulate_user_activation=*/true),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  EXPECT_FALSE(main_rfh()->HasTransientUserActivation());
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  // 2. One-time same-site popup activation also satisfies preconditions without
+  //    activating the field trial.
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+      popup_remote =
+          SetUpPopupAndBind(GURL("https://accounts.google.com"),
+                            ::ui::mojom::WindowOpenDisposition::kNewPopup,
+                            /*has_user_gesture=*/true);
+  EXPECT_EQ(SavePassword(popup_remote, gaia, "popup.example", u"bob",
+                         u"secret456", /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(kTrialName));
+
+  // 3. A subsequent gestureless call falls back to querying the feature,
+  //    activating the field trial and allowing the save to succeed.
+  ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+  EXPECT_EQ(SavePassword(popup_remote, gaia, "gestureless.example", u"carol",
+                         u"secret789", /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(kTrialName));
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_PopupWithUserInitiatedNavigationAllowsOneSave) {
+  base::HistogramTester histograms;
+  SignIn("user@gmail.com");
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpPopupAndBind(GURL("https://accounts.google.com"),
+                        ::ui::mojom::WindowOpenDisposition::kNewPopup,
+                        /*has_user_gesture=*/true);
+
+  // First save in the same-site user-navigated popup succeeds without in-popup
+  // transient user activation.
+  EXPECT_EQ(SavePassword(remote, account_info_.GetGaiaId().ToString(),
+                         "example.com", u"alice", u"secret123",
+                         /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(
+      GetAllLoginsSync(profile_store_.get()).contains("https://example.com/"));
+
+  // Second save without transient activation fails because the one-time popup
+  // activation fallback has been consumed, and a gestureless
+  // `RequestAgentAuthentication()` is also rejected.
+  EXPECT_EQ(SavePassword(remote, account_info_.GetGaiaId().ToString(),
+                         "other.com", u"bob", u"secret456",
+                         /*simulate_user_activation=*/false),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_FALSE(RequestAuth(remote, account_info_.GetGaiaId().ToString(),
+                           "example.com", "actor_id",
+                           /*simulate_user_activation=*/false));
+  histograms.ExpectTotalCount(kResultHistogram, 0);
+}
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_PasswordManagerBlocklistPolicyBlocksDomain) {
+  // Unsigned-in profile with `PasswordManagerBlocklist` set for
+  // `blocked-by-policy.example` must return `kSaveFailed` (not `kNotSignedIn`).
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+  base::ListValue blocklist;
+  blocklist.Append("blocked-by-policy.example");
+  profile()->GetTestingPrefService()->SetManagedPref(
+      prefs::kPasswordManagerBlocklist, base::Value(std::move(blocklist)));
+  task_environment()->RunUntilIdle();
+
+  EXPECT_EQ(SavePassword(remote, "wrong_gaia", "blocked-by-policy.example"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_EQ(SavePassword(remote, "wrong_gaia", "sub.blocked-by-policy.example"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+
+  // Unblocked domains still proceed to identity checks.
+  EXPECT_EQ(SavePassword(remote, "wrong_gaia", "allowed.example"),
+            chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+
+  // Signed-in GPM and Passbox-only requests are also blocked for blocklisted
+  // domains without uploading to Passbox or writing to GPM.
+  SignIn("user@gmail.com");
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+  EXPECT_EQ(SavePassword(remote, gaia, "blocked-by-policy.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/false, /*save_to_gpm=*/true),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_EQ(SavePassword(remote, gaia, "blocked-by-policy.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/true, /*save_to_gpm=*/false,
+                         "task_blocked_pb"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+}
+#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_PolicyAndSavingPrefAndOtrFailClosedWithoutOracle) {
+  // 1. Disabled Gemini enterprise policy returns `kSaveFailed` even when
+  // unsigned-in (must not leak identity/vault state via `kNotSignedIn`).
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    profile()->GetTestingPrefService()->SetManagedPref(
+        glic::prefs::kGlicSparkPolicySettings,
+        base::Value(
+            std::to_underlying(glic::prefs::GlicSparkPolicyState::kDisabled)));
+    EXPECT_EQ(SavePassword(remote, "wrong_gaia", "example.com"),
+              chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+    profile()->GetTestingPrefService()->RemoveManagedPref(
+        glic::prefs::kGlicSparkPolicySettings);
+  }
+
+  // 2. Managed `kCredentialsEnableService = false` policy does NOT act as an
+  // oracle before identity checks: unsigned-in requests still return
+  // `kNotSignedIn` regardless of `save_to_gpm` or `save_to_passbox`.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    profile()->GetTestingPrefService()->SetManagedPref(
+        prefs::kCredentialsEnableService, base::Value(false));
+    EXPECT_EQ(SavePassword(remote, "wrong_gaia", "example.com", u"alice",
+                           u"secret123", /*simulate_user_activation=*/true,
+                           /*save_to_passbox=*/false, /*save_to_gpm=*/true),
+              chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+    EXPECT_EQ(
+        SavePassword(remote, "wrong_gaia", "example.com", u"alice",
+                     u"secret123", /*simulate_user_activation=*/true,
+                     /*save_to_passbox=*/true, /*save_to_gpm=*/false, "task_1"),
+        chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+    profile()->GetTestingPrefService()->RemoveManagedPref(
+        prefs::kCredentialsEnableService);
+  }
+
+  // 3. Off-the-record profile returns `kSaveFailed`.
+  {
+    TestingProfile* otr_profile =
+        TestingProfile::Builder().BuildIncognito(profile());
+    std::unique_ptr<content::WebContents> otr_contents =
+        content::WebContentsTester::CreateTestWebContents(otr_profile, nullptr);
+    autofill::ChromeAutofillClient::CreateForWebContents(otr_contents.get());
+    ChromePasswordManagerClient::CreateForWebContents(otr_contents.get());
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        otr_contents.get(), GURL(kGeminiOrigin));
+    content::RenderFrameHost* otr_rfh = otr_contents->GetPrimaryMainFrame();
+    otr_rfh->GetProcess()->Init();
+    content::RenderFrameHostTester::For(otr_rfh)->SimulateUserActivation();
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        BindForFrame(otr_rfh);
+    base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> result;
+    remote->SaveAgentPassword(
+        MakeSaveOptions("wrong_gaia", "example.com", u"alice", u"secret123"),
+        result.GetCallback());
+    EXPECT_EQ(result.Get(),
+              chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_GpmSavingDisabledByPolicy_BlocksGpmAllowsPassboxOnly) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+  profile()->GetTestingPrefService()->SetManagedPref(
+      prefs::kCredentialsEnableService, base::Value(false));
+
+  // 1. GPM-only returns `kSaveFailed`.
+  EXPECT_EQ(SavePassword(remote, gaia, "gpm-only.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/false, /*save_to_gpm=*/true),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  // 2. Combined Passbox + GPM fails closed before Passbox upload when managed
+  // policy disables password saving.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+  EXPECT_EQ(
+      SavePassword(remote, gaia, "both.example", u"alice", u"secret123",
+                   /*simulate_user_activation=*/true,
+                   /*save_to_passbox=*/true, /*save_to_gpm=*/true, "task_both"),
+      chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  // 3. Passbox-only still uploads to Passbox and returns `kSuccess`.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  EXPECT_EQ(
+      SavePassword(remote, gaia, "pb-only.example", u"alice", u"secret123",
+                   /*simulate_user_activation=*/true,
+                   /*save_to_passbox=*/true, /*save_to_gpm=*/false, "task_pb"),
+      chrome::mojom::SaveAgentPasswordResult::kSuccess);
+
+  task_environment()->RunUntilIdle();
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_MapsControllerResultsAndAntiOracleBoundaries) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+
+  // Signed out (tested before signing in because `ClearPrimaryAccount()` is
+  // unsupported on ChromeOS) -> kNotSignedIn.
+  EXPECT_EQ(SavePassword(remote, "any_gaia", "signedout.example"),
+            chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+
+  SignIn("user@gmail.com");
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // First save succeeds; subsequent saves for an existing username (exact match
+  // or conflicting password) collapse to `kSaveFailed` without overwriting.
+  ASSERT_EQ(SavePassword(remote, gaia, "example.com", u"alice", u"secret123"),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  task_environment()->RunUntilIdle();
+  EXPECT_EQ(SavePassword(remote, gaia, "example.com", u"alice", u"secret123"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_EQ(SavePassword(remote, gaia, "example.com", u"alice", u"different"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+  {
+    const TestPasswordStore::PasswordMap stored_map =
+        GetAllLoginsSync(profile_store_.get());
+    ASSERT_TRUE(stored_map.contains("https://example.com/"));
+    const std::vector<PasswordForm>& stored =
+        stored_map.at("https://example.com/");
+    ASSERT_FALSE(stored.empty());
+    EXPECT_EQ(stored[0].password_value, u"secret123");
+  }
+
+  // "Never saved" blocklist (GPM-only) -> collapsed to kSaveFailed.
+  StoredCredential blocked;
+  blocked.url = GURL("https://blocked.example/");
+  blocked.signon_realm = "https://blocked.example/";
+  blocked.blocked_by_user = true;
+  profile_store_->AddLogin(std::move(blocked));
+  task_environment()->RunUntilIdle();
+  EXPECT_EQ(
+      SavePassword(remote, gaia, "blocked.example", u"alice", u"secret123"),
+      chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  // Google/Gaia domain -> collapsed to kSaveFailed.
+  EXPECT_EQ(SavePassword(remote, gaia, "accounts.google.com"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  // Gaia mismatch -> collapsed to kSaveFailed.
+  EXPECT_EQ(SavePassword(remote, "other_gaia", "other.example"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  // Persistent refresh-token error ("Sign-in paused") -> kNotSignedIn, taking
+  // precedence over kVaultLocked.
+  ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+          IsTrustedVaultKeyRequiredForPreferredDataTypes())
+      .WillByDefault(Return(true));
+  identity_test_env_adaptor_->identity_test_env()
+      ->UpdatePersistentErrorOfRefreshTokenForAccount(
+          account_info_.GetAccountId(),
+          GoogleServiceAuthError::FromInvalidGaiaCredentialsReason(
+              GoogleServiceAuthError::InvalidGaiaCredentialsReason::
+                  CREDENTIALS_REJECTED_BY_SERVER));
+  EXPECT_EQ(SavePassword(remote, gaia, "paused.example"),
+            chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+  identity_test_env_adaptor_->identity_test_env()
+      ->UpdatePersistentErrorOfRefreshTokenForAccount(
+          account_info_.GetAccountId(),
+          GoogleServiceAuthError::AuthErrorNone());
+
+  // Persistent Sync auth error -> kNotSignedIn, taking precedence over
+  // kVaultLocked.
+  ON_CALL(*mock_sync_service_, GetAuthError())
+      .WillByDefault(
+          Return(GoogleServiceAuthError::FromInvalidGaiaCredentialsReason(
+              GoogleServiceAuthError::InvalidGaiaCredentialsReason::
+                  CREDENTIALS_REJECTED_BY_SERVER)));
+  EXPECT_EQ(SavePassword(remote, gaia, "sync-auth-error.example"),
+            chrome::mojom::SaveAgentPasswordResult::kNotSignedIn);
+  ON_CALL(*mock_sync_service_, GetAuthError())
+      .WillByDefault(Return(GoogleServiceAuthError::AuthErrorNone()));
+
+  // Vault locked (Trusted Vault & Custom Passphrase) -> kVaultLocked.
+  EXPECT_EQ(SavePassword(remote, gaia, "vault.example"),
+            chrome::mojom::SaveAgentPasswordResult::kVaultLocked);
+  ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+          IsTrustedVaultKeyRequiredForPreferredDataTypes())
+      .WillByDefault(Return(false));
+  ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+          IsPassphraseRequiredForPreferredDataTypes())
+      .WillByDefault(Return(true));
+  EXPECT_EQ(SavePassword(remote, gaia, "vault.example"),
+            chrome::mojom::SaveAgentPasswordResult::kVaultLocked);
+  ON_CALL(*mock_sync_service_->GetMockUserSettings(),
+          IsPassphraseRequiredForPreferredDataTypes())
+      .WillByDefault(Return(false));
+
+  // Sync disabled -> collapsed to kSaveFailed.
+  SetSyncActive(false);
+  EXPECT_EQ(SavePassword(remote, gaia, "nosync.example"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_PassboxOnlyAndCombinedPassboxPlusGpm) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // 1. Passbox-only forwards Gemini config parameters and writes 0 GPM rows.
+  RemoteActorCredentialSharingService::ShareParameters captured_params;
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&captured_params),
+                               base::test::RunOnceCallback<1>(true)));
+  EXPECT_EQ(SavePassword(remote, gaia, "passbox-only.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/true, /*save_to_gpm=*/false,
+                         "task_pb_only"),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  task_environment()->RunUntilIdle();
+  EXPECT_EQ(captured_params.task_id, "task_pb_only");
+  EXPECT_EQ(captured_params.web_origin, "https://passbox-only.example");
+  EXPECT_EQ(captured_params.task_namespace_id, 30);
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+
+  // 2. Combined Passbox + GPM where Passbox fails -> returns kSaveFailed and
+  // writes 0 GPM rows.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(false));
+  EXPECT_EQ(SavePassword(remote, gaia, "pb-fail.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/true, /*save_to_gpm=*/true,
+                         "task_pb_fail"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+
+  // 3. Combined Passbox + GPM where both succeed -> returns kSuccess and saves
+  // to GPM.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  ASSERT_EQ(
+      SavePassword(remote, gaia, "both.example", u"alice", u"secret123",
+                   /*simulate_user_activation=*/true,
+                   /*save_to_passbox=*/true, /*save_to_gpm=*/true, "task_both"),
+      chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  task_environment()->RunUntilIdle();
+  ASSERT_TRUE(
+      GetAllLoginsSync(profile_store_.get()).contains("https://both.example/"));
+
+  // 4. Combined Passbox + GPM where GPM already has a matching credential or
+  // "Never saved" blocklist -> fails before Passbox upload without overwriting.
+  StoredCredential blocked;
+  blocked.url = GURL("https://blocked-both.example/");
+  blocked.signon_realm = "https://blocked-both.example/";
+  blocked.blocked_by_user = true;
+  profile_store_->AddLogin(std::move(blocked));
+  task_environment()->RunUntilIdle();
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+  EXPECT_EQ(SavePassword(remote, gaia, "both.example", u"alice", u"different",
+                         /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/true, /*save_to_gpm=*/true,
+                         "task_conflict"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_EQ(SavePassword(remote, gaia, "blocked-both.example", u"alice",
+                         u"secret123", /*simulate_user_activation=*/true,
+                         /*save_to_passbox=*/true, /*save_to_gpm=*/true,
+                         "task_blocked"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+
+  {
+    const TestPasswordStore::PasswordMap stored_map =
+        GetAllLoginsSync(profile_store_.get());
+    ASSERT_TRUE(stored_map.contains("https://both.example/"));
+    const std::vector<PasswordForm>& stored =
+        stored_map.at("https://both.example/");
+    ASSERT_FALSE(stored.empty());
+    EXPECT_EQ(stored[0].password_value, u"secret123");
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_IsolatedFromActiveSharingFlowAndManualAuthSerialized) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+  AddProfileLogin();
+
+  // 1. While `RequestAgentAuthentication` dialog is open, UI-less
+  //    `SaveAgentPassword` remains isolated and succeeds, whereas
+  //    `RequestAgentManualAuthentication` is rejected so modal dialogs cannot
+  //    stack.
+  base::test::TestFuture<bool> share_result =
+      StartAuthAndWaitForDialog(remote, "actor_id");
+  ASSERT_EQ(dialog_shown_count_, 1);
+
+  EXPECT_EQ(SavePassword(remote, gaia, "newsite.example", u"bob", u"pw456"),
+            chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  EXPECT_EQ(RequestManualAuth(remote, gaia, "example.com", "task_concurrent"),
+            Result::kFailed);
+  EXPECT_EQ(manual_entry_dialog_shown_count_, 0);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(share_result.Get());
+
+  // 2. While `RequestAgentManualAuthentication` dialog is open, both
+  //    `RequestAgentAuthentication` and `SaveAgentPassword` are rejected.
+  base::test::TestFuture<Result> manual_result =
+      StartManualAuthAndWaitForDialog(remote, gaia, "manual.example",
+                                      "task_manual",
+                                      /*default_save_to_gpm=*/false);
+  ASSERT_EQ(manual_entry_dialog_shown_count_, 1);
+
+  EXPECT_FALSE(RequestAuth(remote, gaia, "example.com", "actor_id_2"));
+  EXPECT_EQ(dialog_shown_count_, 1);
+  EXPECT_EQ(SavePassword(remote, gaia, "newsite2.example", u"bob", u"pw456"),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  last_manual_entry_dialog_controller_->Submit(u"alice", u"pw123",
+                                               /*save_to_gpm=*/false);
+  EXPECT_EQ(manual_result.Get(), Result::kSuccess);
+
+  // 3. While `SaveAgentPassword` is in flight (`save_controller_` active),
+  //    `RequestAgentManualAuthentication` is rejected with opaque `kFailed`
+  //    (before `kAccountMismatch`) without showing a dialog.
+  {
+    RemoteActorCredentialSharingService::SharePasswordCallback
+        held_share_callback;
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce([&](const auto&, auto callback) {
+          held_share_callback = std::move(callback);
+        });
+    base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> save_result;
+    SimulateTransientUserActivation();
+    remote->SaveAgentPassword(
+        MakeSaveOptions(gaia, "inflightsave.example", u"carol", u"pw789",
+                        /*save_to_passbox=*/true, /*save_to_gpm=*/false,
+                        "task_save_inflight"),
+        save_result.GetCallback());
+    ASSERT_TRUE(
+        base::test::RunUntil([&]() { return !held_share_callback.is_null(); }));
+
+    EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "example.com",
+                                "task_during_save"),
+              Result::kFailed);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, 1);
+
+    std::move(held_share_callback).Run(true);
+    EXPECT_EQ(save_result.Get(),
+              chrome::mojom::SaveAgentPasswordResult::kSuccess);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       SaveAgentPassword_PipelinedSecondCallWhileFirstCompletesAsync) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // Invoke two calls back-to-back before spinning the message loop: Call 1
+  // queues an async failure (`kOtherError` for invalid origin), while Call 2
+  // arrives with a fresh user gesture before Call 1's posted `OnSaveCompleted`
+  // executes. Call 2 must be rejected cleanly without overwriting Call 1's
+  // controller or dropping its callback.
+  RemoteActorCredentialSharingImpl* impl =
+      RemoteActorCredentialSharingImpl::GetForCurrentDocument(main_rfh());
+  ASSERT_NE(impl, nullptr);
+  base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> first_result;
+  base::test::TestFuture<chrome::mojom::SaveAgentPasswordResult> second_result;
+  content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+  impl->SaveAgentPassword(
+      MakeSaveOptions(gaia, "accounts.google.com", u"alice", u"secret123"),
+      first_result.GetCallback());
+  content::RenderFrameHostTester::For(main_rfh())->SimulateUserActivation();
+  impl->SaveAgentPassword(
+      MakeSaveOptions(gaia, "example.com", u"bob", u"secret456"),
+      second_result.GetCallback());
+
+  EXPECT_EQ(first_result.Get(),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  EXPECT_EQ(second_result.Get(),
+            chrome::mojom::SaveAgentPasswordResult::kSaveFailed);
+  task_environment()->RunUntilIdle();
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_FeatureDisabled_TriggersBadMessage) {
+  base::test::ScopedFeatureList disable_manual_auth;
+  disable_manual_auth.InitAndDisableFeature(
+      features::kRemoteActorManualAuthentication);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<void> bad_message_future;
+  EXPECT_CALL(bad_message_helper,
+              OnBadMessage(
+                  testing::HasSubstr("Manual authentication feature disabled")))
+      .WillOnce([&](const std::string&) { bad_message_future.SetValue(); });
+
+  remote->RequestAgentManualAuthentication(
+      chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+          account_info_.GetGaiaId().ToString(), "example.com", "task_1",
+          /*default_save_to_gpm=*/false),
+      base::DoNothing());
+  ASSERT_TRUE(bad_message_future.Wait());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_Subframe_TriggersBadMessage) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  SetUpAndBindFlow();
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      GURL(kGeminiOrigin), subframe);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+      subframe_remote = BindForFrame(subframe);
+
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<void> bad_message_future;
+  EXPECT_CALL(bad_message_helper,
+              OnBadMessage(testing::HasSubstr(
+                  "Manual authentication request from subframe")))
+      .WillOnce([&](const std::string&) { bad_message_future.SetValue(); });
+  subframe_remote->RequestAgentManualAuthentication(
+      chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+          account_info_.GetGaiaId().ToString(), "example.com", "task_1",
+          /*default_save_to_gpm=*/false),
+      base::DoNothing());
+  ASSERT_TRUE(bad_message_future.Wait());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_DisallowedOrigin_TriggersBadMessage) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL("https://evil.example"), /*sign_in=*/false);
+  MockBadMessageHelper bad_message_helper;
+  base::test::TestFuture<void> bad_message_future;
+  EXPECT_CALL(bad_message_helper,
+              OnBadMessage(testing::HasSubstr(
+                  "Manual authentication request from disallowed origin")))
+      .WillOnce([&](const std::string&) { bad_message_future.SetValue(); });
+  remote->RequestAgentManualAuthentication(
+      chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+          "gaia", "example.com", "task_1", /*default_save_to_gpm=*/false),
+      base::DoNothing());
+  ASSERT_TRUE(bad_message_future.Wait());
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_InvalidArgs_TriggerBadMessage) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  struct InvalidCase {
+    std::string gaia_id;
+    std::string domain;
+    std::string task_id;
+  };
+  const InvalidCase cases[] = {
+      {"", "example.com", "task_1"},
+      {"gaia", "", "task_1"},
+      {"gaia", "example.com", ""},
+      {"   ", "example.com", "task_1"},
+      {"gaia", "   ", "task_1"},
+      {"gaia", "example.com", "   "},
+      {std::string(kMaxRemoteActorIdentifierLength + 1, 'g'), "example.com",
+       "task_1"},
+      {"gaia\n1", "example.com", "task_1"},
+      {"gaia 1", "example.com", "task_1"},
+      {"gaia", " example.com", "task_1"},
+      {"gaia", "http://example.com", "task_1"},
+      {"gaia", "127.0.0.1", "task_1"},
+      {"gaia", "localhost", "task_1"},
+      {"gaia", "user:pw@example.com", "task_1"},
+      {"gaia", "example.com", "task 1"},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.gaia_id + "|" + c.domain + "|" + c.task_id);
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    MockBadMessageHelper bad_message_helper;
+    base::test::TestFuture<void> bad_message_future;
+    EXPECT_CALL(bad_message_helper,
+                OnBadMessage(testing::HasSubstr(
+                    "Invalid manual authentication arguments")))
+        .WillOnce([&](const std::string&) { bad_message_future.SetValue(); });
+    remote->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            c.gaia_id, c.domain, c.task_id, /*default_save_to_gpm=*/false),
+        base::DoNothing());
+    ASSERT_TRUE(bad_message_future.Wait());
+  }
+}
+
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    ManualAuthentication_AllowedSearchOrigin_ReturnsFailedWithoutBadMessage) {
+  base::test::ScopedFeatureList enable_features;
+  enable_features.InitWithFeatures(
+      /*enabled_features=*/{features::kRemoteActorManualAuthentication,
+                            features::kRemoteActorCredentialSharingSearch},
+      /*disabled_features=*/{});
+  MockBadMessageHelper bad_message_helper;
+  EXPECT_CALL(bad_message_helper, OnBadMessage).Times(0);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kSearchOrigin), /*sign_in=*/false);
+  base::test::TestFuture<chrome::mojom::RequestAgentManualAuthenticationResult>
+      result;
+  remote->RequestAgentManualAuthentication(
+      chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+          "gaia", "example.com", "task_1", /*default_save_to_gpm=*/false),
+      result.GetCallback());
+  EXPECT_EQ(result.Get(),
+            chrome::mojom::RequestAgentManualAuthenticationResult::kFailed);
+}
+
+TEST_F(
+    RemoteActorCredentialSharingImplTest,
+    ManualAuthentication_PendingDeletionMainFrame_ReturnsFailedWithoutBadMessage) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+  content::RenderFrameHost* old_rfh = main_rfh();
+  content::LeaveInPendingDeletionState(old_rfh);
+  NavigateAndCommit(GURL("https://example.com"));
+  ASSERT_FALSE(old_rfh->IsInPrimaryMainFrame());
+  ASSERT_EQ(old_rfh->GetParentOrOuterDocument(), nullptr);
+
+  MockBadMessageHelper bad_message_helper;
+  EXPECT_CALL(bad_message_helper, OnBadMessage).Times(0);
+
+  base::test::TestFuture<chrome::mojom::RequestAgentManualAuthenticationResult>
+      result;
+  remote->RequestAgentManualAuthentication(
+      chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+          "gaia", "example.com", "task_1", /*default_save_to_gpm=*/false),
+      result.GetCallback());
+  EXPECT_EQ(result.Get(),
+            chrome::mojom::RequestAgentManualAuthenticationResult::kFailed);
+}
+
+class RemoteActorCredentialSharingImplReauthTest
+    : public base::test::WithFeatureOverride,
+      public RemoteActorCredentialSharingImplTest {
+ public:
+  RemoteActorCredentialSharingImplReauthTest()
+      : base::test::WithFeatureOverride(features::kDeviceReauthRefactor) {}
+
+ protected:
+  void CreatePasswordManagerClient() override {
+    mock_client_ = MockPasswordManagerClient::Create(web_contents());
+  }
+
+  void TearDown() override {
+    mock_client_ = nullptr;
+    RemoteActorCredentialSharingImplTest::TearDown();
+  }
+
+  // Configures `mock_client_` to require device reauthentication and captures
+  // the authentication callback into `auth_callback`.
+  void ExpectReauthPrompt(
+      device_reauth::DeviceAuthenticator::AuthenticateCallback& auth_callback) {
+    auto authenticator =
+        std::make_unique<device_reauth::MockDeviceAuthenticator>();
+    EXPECT_CALL(*authenticator, AuthenticateWithMessage(_, _))
+        .WillOnce([&auth_callback](
+                      const std::u16string&,
+                      device_reauth::DeviceAuthenticator::AuthenticateCallback
+                          callback) { auth_callback = std::move(callback); });
+    if (IsParamFeatureEnabled()) {
+      auto checker = std::make_unique<testing::NiceMock<
+          device_reauth::MockDeviceAuthAvailabilityChecker>>();
+      device_reauth::DeviceAuthAvailabilityChecker* checker_ptr = checker.get();
+      EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker)
+          .WillOnce(Return(ByMove(std::move(checker))));
+      EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequired(checker_ptr))
+          .WillOnce(Return(true));
+      EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequiredLegacy).Times(0);
+      EXPECT_CALL(*mock_client_, GetDeviceAuthenticator)
+          .WillOnce(Return(ByMove(std::move(authenticator))));
+    } else {
+      auto availability_authenticator = std::make_unique<
+          testing::NiceMock<device_reauth::MockDeviceAuthenticator>>();
+      device_reauth::DeviceAuthenticator* availability_authenticator_ptr =
+          availability_authenticator.get();
+      EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker).Times(0);
+      EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequired).Times(0);
+      EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequiredLegacy(
+                                     availability_authenticator_ptr))
+          .WillOnce(Return(true));
+      EXPECT_CALL(*mock_client_, GetDeviceAuthenticator)
+          .WillOnce(Return(ByMove(std::move(availability_authenticator))))
+          .WillOnce(Return(ByMove(std::move(authenticator))));
+    }
+  }
+
+  raw_ptr<MockPasswordManagerClient> mock_client_ = nullptr;
+};
+
+TEST_P(RemoteActorCredentialSharingImplReauthTest,
+       ReauthSucceeds_SharesCredential) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result = StartAuthAndWaitForDialog(remote);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  ExpectReauthPrompt(auth_callback);
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  ASSERT_TRUE(auth_callback);
+  EXPECT_FALSE(result.IsReady());
+  testing::Mock::VerifyAndClearExpectations(mock_sharing_service_);
+
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+  std::move(auth_callback).Run(true);
+  EXPECT_TRUE(result.Get());
+}
+
+TEST_P(RemoteActorCredentialSharingImplReauthTest,
+       ReauthFails_DoesNotShareCredential) {
+  base::HistogramTester histograms;
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result = StartAuthAndWaitForDialog(remote);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  ExpectReauthPrompt(auth_callback);
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  ASSERT_TRUE(auth_callback);
+  std::move(auth_callback).Run(false);
+
+  EXPECT_FALSE(result.Get());
+  histograms.ExpectUniqueSample(
+      kResultHistogram,
+      RemoteActorCredentialSharingResult::kAuthenticatorFailed, 1);
+  histograms.ExpectUniqueSample(
+      kGeminiResultHistogram,
+      RemoteActorCredentialSharingResult::kAuthenticatorFailed, 1);
+}
+
+TEST_P(RemoteActorCredentialSharingImplReauthTest,
+       ReauthNotRequired_SharesWithoutPrompt) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result = StartAuthAndWaitForDialog(remote);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  if (IsParamFeatureEnabled()) {
+    auto checker = std::make_unique<
+        testing::NiceMock<device_reauth::MockDeviceAuthAvailabilityChecker>>();
+    device_reauth::DeviceAuthAvailabilityChecker* checker_ptr = checker.get();
+    EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker)
+        .WillOnce(Return(ByMove(std::move(checker))));
+    EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequired(checker_ptr))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequiredLegacy).Times(0);
+    EXPECT_CALL(*mock_client_, GetDeviceAuthenticator).Times(0);
+  } else {
+    auto availability_authenticator = std::make_unique<
+        testing::NiceMock<device_reauth::MockDeviceAuthenticator>>();
+    device_reauth::DeviceAuthenticator* availability_authenticator_ptr =
+        availability_authenticator.get();
+    EXPECT_CALL(*availability_authenticator, AuthenticateWithMessage).Times(0);
+    EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker).Times(0);
+    EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequired).Times(0);
+    EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequiredLegacy(
+                                   availability_authenticator_ptr))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*mock_client_, GetDeviceAuthenticator)
+        .WillOnce(Return(ByMove(std::move(availability_authenticator))));
+  }
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(result.Get());
+}
+
+TEST_P(RemoteActorCredentialSharingImplReauthTest,
+       NullAvailabilityProvider_SharesWithoutPrompt) {
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  AddProfileLogin();
+
+  base::test::TestFuture<bool> result = StartAuthAndWaitForDialog(remote);
+  ASSERT_EQ(last_dialog_credentials_.size(), 1u);
+
+  if (IsParamFeatureEnabled()) {
+    EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker)
+        .WillOnce(Return(ByMove(nullptr)));
+    EXPECT_CALL(*mock_client_, GetDeviceAuthenticator).Times(0);
+  } else {
+    EXPECT_CALL(*mock_client_, GetDeviceAuthAvailabilityChecker).Times(0);
+    EXPECT_CALL(*mock_client_, GetDeviceAuthenticator)
+        .WillOnce(Return(ByMove(nullptr)));
+  }
+  EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequired).Times(0);
+  EXPECT_CALL(*mock_client_, IsReauthBeforeFillingRequiredLegacy).Times(0);
+  EXPECT_CALL(*mock_sharing_service_, SharePassword)
+      .WillOnce(base::test::RunOnceCallback<1>(true));
+
+  SimulateDialogSelection(*last_dialog_credentials_[0]);
+  EXPECT_TRUE(result.Get());
+}
+
+INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(
+    RemoteActorCredentialSharingImplReauthTest);
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_PreconditionsFailClosedWithoutDialog) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // Pass a mismatched `gaia_id` for guards ordered before identity checks so
+  // bypassing any guard surfaces `kAccountMismatch` instead of passing
+  // vacuously.
+
+  // Missing transient user activation returns opaque kFailed.
+  EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "example.com",
+                              "task_no_activation",
+                              /*default_save_to_gpm=*/false,
+                              /*simulate_user_activation=*/false),
+            Result::kFailed);
+
+  // Background / hidden tab returns opaque kFailed.
+  {
+    web_contents()->WasHidden();
+    EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id"), Result::kFailed);
+    web_contents()->WasShown();
+  }
+
+  // Google/Gaia domain returns opaque kFailed.
+  EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "accounts.google.com",
+                              "task_gaia"),
+            Result::kFailed);
+
+  // Enterprise policy disabled returns opaque kFailed.
+  {
+    profile()->GetTestingPrefService()->SetManagedPref(
+        glic::prefs::kGlicSparkPolicySettings,
+        base::Value(
+            static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled)));
+    EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id"), Result::kFailed);
+    profile()->GetTestingPrefService()->RemoveManagedPref(
+        glic::prefs::kGlicSparkPolicySettings);
+  }
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+  // Per-profile PasswordManagerBlocklist blocks target domain with opaque
+  // kFailed for a matching profile, but runs after identity checks so a
+  // mismatched account returns kAccountMismatch without checking this
+  // profile's blocklist.
+  SetPasswordManagerBlocklist("blocked.example");
+  EXPECT_EQ(RequestManualAuth(remote, gaia, "blocked.example"),
+            Result::kFailed);
+  EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "blocked.example"),
+            Result::kAccountMismatch);
+  SetPasswordManagerBlocklist(std::nullopt);
+#endif
+
+  // Off-the-record (Incognito) profile collapses into `kAccountMismatch`
+  // alongside signed-out and wrong-profile states (while disabled enterprise
+  // policy still returns opaque `kFailed`).
+  {
+    TestingProfile* otr_profile =
+        TestingProfile::Builder().BuildIncognito(profile());
+    std::unique_ptr<content::WebContents> otr_contents =
+        content::WebContentsTester::CreateTestWebContents(otr_profile, nullptr);
+    autofill::ChromeAutofillClient::CreateForWebContents(otr_contents.get());
+    ChromePasswordManagerClient::CreateForWebContents(otr_contents.get());
+    otr_contents->WasShown();
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        otr_contents.get(), GURL(kGeminiOrigin));
+    content::RenderFrameHost* otr_rfh = otr_contents->GetPrimaryMainFrame();
+    content::RenderFrameHostTester::For(otr_rfh)
+        ->InitializeRenderFrameIfNeeded();
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+        otr_remote = BindForFrame(otr_rfh);
+    EXPECT_EQ(RequestManualAuth(otr_remote, gaia, "example.com", "task_otr",
+                                /*default_save_to_gpm=*/false,
+                                /*simulate_user_activation=*/true, otr_rfh),
+              Result::kAccountMismatch);
+
+    // Disabled enterprise policy takes precedence over OTR and returns opaque
+    // kFailed.
+    profile()->GetTestingPrefService()->SetManagedPref(
+        glic::prefs::kGlicSparkPolicySettings,
+        base::Value(
+            static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled)));
+    EXPECT_EQ(RequestManualAuth(otr_remote, gaia, "example.com", "task_otr_pol",
+                                /*default_save_to_gpm=*/false,
+                                /*simulate_user_activation=*/true, otr_rfh),
+              Result::kFailed);
+    profile()->GetTestingPrefService()->RemoveManagedPref(
+        glic::prefs::kGlicSparkPolicySettings);
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+    // Per-profile PasswordManagerBlocklist runs after OTR/identity checks, so
+    // an OTR request still returns kAccountMismatch.
+    SetPasswordManagerBlocklist("blocked.example");
+    EXPECT_EQ(
+        RequestManualAuth(otr_remote, gaia, "blocked.example", "task_otr_blk",
+                          /*default_save_to_gpm=*/false,
+                          /*simulate_user_activation=*/true, otr_rfh),
+        Result::kAccountMismatch);
+    SetPasswordManagerBlocklist(std::nullopt);
+#endif
+  }
+
+  EXPECT_EQ(manual_entry_dialog_shown_count_, 0);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_CancelAndConcurrentGuard) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // Consumes transient user activation and opens the dialog.
+  base::test::TestFuture<Result> first_result =
+      StartManualAuthAndWaitForDialog(remote, gaia, "example.com", "task_1",
+                                      /*default_save_to_gpm=*/true);
+  EXPECT_FALSE(main_rfh()->HasTransientUserActivation());
+  ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+  EXPECT_TRUE(last_manual_entry_dialog_controller_->shown());
+  EXPECT_EQ(last_manual_entry_dialog_controller_->target_origin(),
+            url::Origin::Create(GURL("https://example.com")));
+  EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(), true);
+
+  // Concurrent request while dialog is open returns opaque kFailed.
+  EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "example.com", "task_2"),
+            Result::kFailed);
+  EXPECT_EQ(manual_entry_dialog_shown_count_, 1);
+
+  // Dismissing the dialog resolves with kCancelled without touching Passbox or
+  // GPM.
+  EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+  last_manual_entry_dialog_controller_->Cancel();
+  EXPECT_EQ(first_result.Get(), Result::kCancelled);
+  EXPECT_TRUE(GetAllLoginsSync(profile_store_.get()).empty());
+
+  // Disabling `kRemoteActorCredentialSharingRequireUserActivation` does not
+  // relax manual authentication because it uses its own default-enabled flag.
+  {
+    base::test::ScopedFeatureList disable_sharing_user_activation;
+    disable_sharing_user_activation.InitAndDisableFeature(
+        features::kRemoteActorCredentialSharingRequireUserActivation);
+    ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+    EXPECT_EQ(RequestManualAuth(remote, gaia, "example.com", "task_still_gated",
+                                /*default_save_to_gpm=*/false,
+                                /*simulate_user_activation=*/false),
+              Result::kFailed);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, 1);
+  }
+
+  // When `kRemoteActorManualAuthenticationRequireUserActivation` is disabled, a
+  // gestureless request succeeds and opens the dialog.
+  {
+    base::test::ScopedFeatureList disable_user_activation;
+    disable_user_activation.InitAndDisableFeature(
+        features::kRemoteActorManualAuthenticationRequireUserActivation);
+    ASSERT_FALSE(main_rfh()->HasTransientUserActivation());
+    base::test::TestFuture<Result> gestureless_result =
+        StartManualAuthAndWaitForDialog(remote, gaia, "example.com",
+                                        "task_no_gesture",
+                                        /*default_save_to_gpm=*/false,
+                                        /*simulate_user_activation=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    last_manual_entry_dialog_controller_->Cancel();
+    EXPECT_EQ(gestureless_result.Get(), Result::kCancelled);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_NavigationDuringNeverSavedCheckAndDestroy) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  // 1. Navigating the frame away while `ManualAuthNeverSavedChecker` is
+  //    genuinely in flight must not show the dialog over the new document.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow();
+    SimulateTransientUserActivation();
+    content::RenderFrameHost* old_rfh = main_rfh();
+    RemoteActorCredentialSharingImpl* impl =
+        RemoteActorCredentialSharingImpl::GetForCurrentDocument(old_rfh);
+    ASSERT_NE(impl, nullptr);
+    const std::string gaia = account_info_.GetGaiaId().ToString();
+    base::test::TestFuture<Result> result;
+    impl->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "example.com", "task_nav", /*default_save_to_gpm=*/true),
+        result.GetCallback());
+    // Keep `old_rfh` alive in pending deletion deterministically regardless of
+    // BackForwardCache settings so `OnManualAuthNeverSavedChecked()` executes.
+    content::LeaveInPendingDeletionState(old_rfh);
+    NavigateAndCommit(GURL("https://other.example/"));
+    EXPECT_EQ(result.Get(), Result::kFailed);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, 0);
+  }
+
+  // 2. Destroying the WebContents while `manual_entry_dialog_controller_` is
+  //    open must tear down cleanly without re-entering
+  //    `OnManualAuthenticationDialogResult()` or invoking the callback.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    SimulateTransientUserActivation();
+    RemoteActorCredentialSharingImpl* impl =
+        RemoteActorCredentialSharingImpl::GetForCurrentDocument(main_rfh());
+    ASSERT_NE(impl, nullptr);
+    const std::string gaia = account_info_.GetGaiaId().ToString();
+    base::test::TestFuture<void> shown_future;
+    manual_entry_dialog_shown_quit_closure_ = shown_future.GetCallback();
+    base::test::TestFuture<Result> result;
+    impl->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "example.com", "task_destroy", /*default_save_to_gpm=*/false),
+        result.GetCallback());
+    ASSERT_TRUE(shown_future.Wait());
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    DeleteContents();
+    task_environment()->RunUntilIdle();
+    EXPECT_FALSE(result.IsReady());
+    EXPECT_EQ(last_manual_entry_dialog_controller_, nullptr);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_DirectSaveOverwriteAndUploadFailure) {
+  base::test::ScopedFeatureList enable_manual_auth;
+  enable_manual_auth.InitWithFeatures(
+      /*enabled_features=*/{features::kRemoteActorManualAuthentication},
+      /*disabled_features=*/{
+          features::kRemoteActorCredentialSharingSaveNewCredential,
+          features::kRemoteActorCredentialSharingUploadNewCredential});
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+  using ShareParams = RemoteActorCredentialSharingService::ShareParameters;
+
+  // Verify default-unchecked save_to_gpm on dialog result.
+  RemoteActorManualEntryDialogResult default_dialog_result;
+  EXPECT_FALSE(default_dialog_result.save_to_gpm);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // 1. Even when caller passes `default_save_to_gpm = false`, toggle is shown
+  //    OFF when GPM preconditions are met; user opting in uploads to Passbox
+  //    AND saves to GPM.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "savegpm.example", "task_gpm",
+        /*default_save_to_gpm=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              false);
+
+    EXPECT_CALL(
+        *mock_sharing_service_,
+        SharePassword(
+            testing::AllOf(testing::Field(&ShareParams::task_id, "task_gpm"),
+                           testing::Field(&ShareParams::web_origin,
+                                          "https://savegpm.example")),
+            _))
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"alice", u"secret123",
+                                                 /*save_to_gpm=*/true);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+
+    const TestPasswordStore::PasswordMap stored =
+        GetAllLoginsSync(profile_store_.get());
+    ASSERT_TRUE(stored.contains("https://savegpm.example/"));
+    EXPECT_EQ(stored.at("https://savegpm.example/")[0].username_value,
+              u"alice");
+    EXPECT_EQ(stored.at("https://savegpm.example/")[0].password_value,
+              u"secret123");
+  }
+
+  // 2. Submitting with `save_to_gpm = true` for an existing `(site, username)`
+  //    uploads to Passbox AND directly overwrites the existing GPM entry.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "savegpm.example", "task_upd",
+        /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              true);
+
+    EXPECT_CALL(
+        *mock_sharing_service_,
+        SharePassword(testing::Field(&ShareParams::task_id, "task_upd"), _))
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"alice", u"updated_pw",
+                                                 /*save_to_gpm=*/true);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+
+    const TestPasswordStore::PasswordMap stored =
+        GetAllLoginsSync(profile_store_.get());
+    ASSERT_EQ(stored.at("https://savegpm.example/").size(), 1u);
+    EXPECT_EQ(stored.at("https://savegpm.example/")[0].password_value,
+              u"updated_pw");
+  }
+
+  // 3. Submitting with `save_to_gpm = false` leaves GPM untouched and uploads
+  //    to Passbox only.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "passboxonly.example", "task_pb",
+        /*default_save_to_gpm=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              false);
+
+    EXPECT_CALL(
+        *mock_sharing_service_,
+        SharePassword(testing::Field(&ShareParams::task_id, "task_pb"), _))
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"bob", u"pw456",
+                                                 /*save_to_gpm=*/false);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+
+    const TestPasswordStore::PasswordMap stored =
+        GetAllLoginsSync(profile_store_.get());
+    EXPECT_FALSE(stored.contains("https://passboxonly.example/"));
+  }
+
+  // 4. Passbox upload failure returns kUploadFailed.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "uploadfail.example", "task_fail",
+        /*default_save_to_gpm=*/false);
+
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce(base::test::RunOnceCallback<1>(false));
+    last_manual_entry_dialog_controller_->Submit(u"bob", u"pw456",
+                                                 /*save_to_gpm=*/false);
+    EXPECT_EQ(result.Get(), Result::kUploadFailed);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_HidesSaveToggleWhenGpmPreconditionsUnmet) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+
+  // 1. User `kCredentialsEnableService = false` hides toggle; Passbox succeeds.
+  profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, false);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "prefoff.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/false);
+  profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, true);
+
+  // 2. Managed `kCredentialsEnableService = false` hides toggle & blocks GPM.
+  profile()->GetTestingPrefService()->SetManagedPref(
+      prefs::kCredentialsEnableService, base::Value(false));
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "managedoff.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/true);
+  EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                   .contains("https://managedoff.example/"));
+  profile()->GetTestingPrefService()->RemoveManagedPref(
+      prefs::kCredentialsEnableService);
+
+  // 3. "Never saved" (`blocked_by_user`) hides toggle even with default=false.
+  StoredCredential never_saved;
+  never_saved.url = GURL("https://neversaved.example/");
+  never_saved.signon_realm = "https://neversaved.example/";
+  never_saved.blocked_by_user = true;
+  base::test::TestFuture<void> added;
+  profile_store_->AddLogin(std::move(never_saved), added.GetCallback());
+  ASSERT_TRUE(added.Wait());
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "neversaved.example",
+                                                /*default_save_to_gpm=*/false,
+                                                /*submit_save_to_gpm=*/true);
+  const TestPasswordStore::PasswordMap stored =
+      GetAllLoginsSync(profile_store_.get());
+  ASSERT_EQ(stored.at("https://neversaved.example/").size(), 1u);
+  EXPECT_TRUE(stored.at("https://neversaved.example/")[0].blocked_by_user);
+
+  // 4. Sync/account storage disabled hides toggle; Passbox succeeds.
+  SetSyncActive(false);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "nosync.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/true);
+  EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                   .contains("https://nosync.example/"));
+  SetSyncActive(true);
+
+  // 5. `GetLogins()` backend error hides toggle; Passbox succeeds.
+  profile_store_->ReturnErrorOnRequest(
+      PasswordStoreBackendError(PasswordStoreBackendErrorType::kUncategorized));
+  profile_store_->SetError(ActionableError::kNoError);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "storeerr.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/false);
+  profile_store_->ReturnErrorOnRequest(std::nullopt);
+
+  // 6. Unsaveable store error (`kInactionable`, e.g., shutting-down store)
+  //    hides toggle pre-dialog without hanging `GetLogins()`; Passbox succeeds.
+  profile_store_->SetError(ActionableError::kInactionable);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "unready.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/false);
+  profile_store_->SetError(ActionableError::kNoError);
+
+  // 7. Locked vault (trusted vault key required) hides toggle and uploads to
+  //    Passbox only with 0 GPM writes.
+  SetVaultLocked(true);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "trustedvault.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/false);
+  EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                   .contains("https://trustedvault.example/"));
+  SetVaultLocked(false);
+
+  // 8. Locked vault (custom passphrase required) hides toggle and uploads to
+  //    Passbox only with 0 GPM writes.
+  SetPassphraseRequired(true);
+  ExpectHiddenManualAuthToggleAndPassboxSuccess(remote, "passphrase.example",
+                                                /*default_save_to_gpm=*/true,
+                                                /*submit_save_to_gpm=*/false);
+  EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                   .contains("https://passphrase.example/"));
+  SetPassphraseRequired(false);
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_MapsIdentityReasonsAndSupportsSearch) {
+  base::test::ScopedFeatureList enable_features;
+  enable_features.InitWithFeatures(
+      /*enabled_features=*/{features::kRemoteActorManualAuthentication,
+                            features::kRemoteActorCredentialSharingSearch},
+      /*disabled_features=*/{});
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+  using ShareParams = RemoteActorCredentialSharingService::ShareParameters;
+
+  // 1. Not signed in -> kAccountMismatch (before dialog or per-profile
+  //    blocklist).
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+    SetPasswordManagerBlocklist("example.com");
+#endif
+    EXPECT_EQ(RequestManualAuth(remote, "gaia_unsigned", "example.com",
+                                "task_unsigned"),
+              Result::kAccountMismatch);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, 0);
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+    SetPasswordManagerBlocklist(std::nullopt);
+#endif
+  }
+
+  // 2. Profile mismatch -> kAccountMismatch (before dialog).
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/true);
+    EXPECT_EQ(RequestManualAuth(remote, "wrong_gaia_id", "example.com",
+                                "task_mismatch"),
+              Result::kAccountMismatch);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, 0);
+  }
+
+  // 3. Search origin derives Search RemoteActorConfig.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kSearchOrigin), /*sign_in=*/false);
+    const RemoteActorConfig search_config =
+        GetRemoteActorConfig(RemoteActorType::kSearch);
+
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, account_info_.GetGaiaId().ToString(), "searchsite.example",
+        "task_search", /*default_save_to_gpm=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+
+    EXPECT_CALL(
+        *mock_sharing_service_,
+        SharePassword(testing::AllOf(
+                          testing::Field(&ShareParams::actor_oauth_client_id,
+                                         search_config.oauth_client_id),
+                          testing::Field(&ShareParams::task_namespace_id,
+                                         std::optional<int>(
+                                             search_config.task_namespace_id)),
+                          testing::Field(&ShareParams::task_id, "task_search")),
+                      _))
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"searchuser", u"searchpw",
+                                                 /*save_to_gpm=*/false);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+  }
+
+  // 4. Persistent auth error mid-dialog maps to `kAccountMismatch` with 0
+  //    Passbox writes.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, account_info_.GetGaiaId().ToString(), "authmid.example",
+        "task_authmid", /*default_save_to_gpm=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+
+    ON_CALL(*mock_sync_service_, GetAuthError())
+        .WillByDefault(
+            Return(GoogleServiceAuthError::FromInvalidGaiaCredentialsReason(
+                GoogleServiceAuthError::InvalidGaiaCredentialsReason::
+                    CREDENTIALS_REJECTED_BY_SERVER)));
+    EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+    last_manual_entry_dialog_controller_->Submit(u"user", u"pw",
+                                                 /*save_to_gpm=*/false);
+    EXPECT_EQ(result.Get(), Result::kAccountMismatch);
+    ON_CALL(*mock_sync_service_, GetAuthError())
+        .WillByDefault(Return(GoogleServiceAuthError::AuthErrorNone()));
+  }
+
+  // 5. Vault locking mid-dialog degrades cleanly to Passbox-only (`kSuccess`,
+  //    0 GPM writes).
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+        SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, account_info_.GetGaiaId().ToString(), "vaultmid.example",
+        "task_vaultmid", /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+
+    SetVaultLocked(true);
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"user", u"pw",
+                                                 /*save_to_gpm=*/true);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+    EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                     .contains("https://vaultmid.example/"));
+    SetVaultLocked(false);
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_FailedToShowAndReceiverDisconnect) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // 1. Missing modal host (`kFailedToShow`) maps to `kFailed`, not
+  // `kCancelled`.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "nohost.example", "task_nohost",
+        /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    last_manual_entry_dialog_controller_->FailToShow();
+    EXPECT_EQ(result.Get(), Result::kFailed);
+  }
+
+  // 2. Renderer disconnect (e.g., renderer crash / Sad Tab) closes the open
+  //    manual entry dialog cleanly without crashing or leaving it orphaned.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "crash.example", "task_crash",
+        /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    remote.reset();
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return last_manual_entry_dialog_controller_ == nullptr; }));
+    EXPECT_FALSE(result.IsReady());
+  }
+
+  // 3. Renderer disconnect while the credential selection dialog is open also
+  //    closes the selection dialog cleanly without crashing.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+        share_remote = SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    AddProfileLogin();
+    base::test::TestFuture<bool> share_result =
+        StartAuthAndWaitForDialog(share_remote, "actor_disconnect");
+    ASSERT_NE(last_dialog_controller_, nullptr);
+    share_remote.reset();
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return last_dialog_controller_ == nullptr; }));
+    EXPECT_FALSE(share_result.IsReady());
+  }
+
+  // 4. Renderer disconnect while `ManualAuthNeverSavedChecker` (`GetLogins()`)
+  //    is in flight cancels the pending lookup so no orphaned modal dialog
+  //    opens once `GetLogins()` completes.
+  {
+    mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
+        lookup_remote =
+            SetUpAndBindFlow(GURL(kGeminiOrigin), /*sign_in=*/false);
+    const int shown_before = manual_entry_dialog_shown_count_;
+    base::test::TestFuture<Result> lookup_result;
+    SimulateTransientUserActivation();
+    lookup_remote->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "disconnectlookup.example", "task_disconnect_lookup",
+            /*default_save_to_gpm=*/true),
+        lookup_result.GetCallback());
+    lookup_remote.reset();
+    // Drain Mojo dispatch, `OnReceiverDisconnected()`, and
+    // `TestPasswordStore`'s `GetLogins()` reply so any uncancelled lookup would
+    // have shown the dialog.
+    task_environment()->RunUntilIdle();
+    EXPECT_FALSE(main_rfh()->HasTransientUserActivation());
+    EXPECT_EQ(manual_entry_dialog_shown_count_, shown_before);
+    EXPECT_EQ(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_FALSE(lookup_result.IsReady());
+  }
+}
+
+TEST_F(RemoteActorCredentialSharingImplTest,
+       ManualAuthentication_MidGetLoginsAndMidDialogStateFlips) {
+  base::test::ScopedFeatureList enable_manual_auth(
+      features::kRemoteActorManualAuthentication);
+  using Result = chrome::mojom::RequestAgentManualAuthenticationResult;
+
+  mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing> remote =
+      SetUpAndBindFlow();
+  const std::string gaia = account_info_.GetGaiaId().ToString();
+
+  // 1. Mid-dialog user `kCredentialsEnableService = false` still uploads to
+  //    Passbox (`kSuccess`) but suppresses the GPM write.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "midpref.example", "task_midpref",
+        /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              true);
+
+    profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, false);
+    EXPECT_CALL(*mock_sharing_service_, SharePassword)
+        .WillOnce(base::test::RunOnceCallback<1>(true));
+    last_manual_entry_dialog_controller_->Submit(u"alice", u"pw_midpref",
+                                                 /*save_to_gpm=*/true);
+    EXPECT_EQ(result.Get(), Result::kSuccess);
+    EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                     .contains("https://midpref.example/"));
+    profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, true);
+  }
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+  // 2. Mid-dialog enterprise `PasswordManagerBlocklist` update rejects with
+  //    `kFailed` and performs 0 Passbox or GPM writes.
+  {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "midblock.example", "task_midblock",
+        /*default_save_to_gpm=*/true);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    SetPasswordManagerBlocklist("midblock.example");
+    EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+    last_manual_entry_dialog_controller_->Submit(u"alice", u"pw_midblock",
+                                                 /*save_to_gpm=*/true);
+    EXPECT_EQ(result.Get(), Result::kFailed);
+    EXPECT_FALSE(GetAllLoginsSync(profile_store_.get())
+                     .contains("https://midblock.example/"));
+    SetPasswordManagerBlocklist(std::nullopt);
+  }
+#endif
+
+  // 3. Submitting an empty or oversized password from the dialog fails closed
+  //    with `kFailed` and 0 Passbox writes.
+  for (const std::u16string& bad_password :
+       {std::u16string(),
+        std::u16string(kMaxSaveAgentPasswordCredentialFieldLength + 1, u'p')}) {
+    base::test::TestFuture<Result> result = StartManualAuthAndWaitForDialog(
+        remote, gaia, "badpw.example", "task_badpw",
+        /*default_save_to_gpm=*/false);
+    ASSERT_NE(last_manual_entry_dialog_controller_, nullptr);
+    EXPECT_CALL(*mock_sharing_service_, SharePassword).Times(0);
+    last_manual_entry_dialog_controller_->Submit(u"alice", bad_password,
+                                                 /*save_to_gpm=*/false);
+    EXPECT_EQ(result.Get(), Result::kFailed);
+  }
+
+  RemoteActorCredentialSharingImpl* impl =
+      RemoteActorCredentialSharingImpl::GetForCurrentDocument(main_rfh());
+  ASSERT_NE(impl, nullptr);
+
+  // 4. Mid-`GetLogins()` vault lock hides the Save-to-GPM toggle when the
+  //    dialog opens rather than failing the request.
+  {
+    SimulateTransientUserActivation();
+    base::test::TestFuture<Result> result;
+    impl->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "midvault.example", "task_midvault",
+            /*default_save_to_gpm=*/true),
+        result.GetCallback());
+    SetVaultLocked(true);
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return last_manual_entry_dialog_controller_ != nullptr; }));
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              std::nullopt);
+    last_manual_entry_dialog_controller_->Cancel();
+    EXPECT_EQ(result.Get(), Result::kCancelled);
+    SetVaultLocked(false);
+  }
+
+  // 5. Mid-`GetLogins()` tab hiding aborts with `kFailed` and 0 dialogs.
+  {
+    SimulateTransientUserActivation();
+    const int before_count = manual_entry_dialog_shown_count_;
+    base::test::TestFuture<Result> result;
+    impl->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "midhide.example", "task_midhide",
+            /*default_save_to_gpm=*/true),
+        result.GetCallback());
+    web_contents()->WasHidden();
+    EXPECT_EQ(result.Get(), Result::kFailed);
+    EXPECT_EQ(manual_entry_dialog_shown_count_, before_count);
+    web_contents()->WasShown();
+  }
+
+  // 6. Mid-`GetLogins()` user `kCredentialsEnableService = false` hides the
+  //    toggle when the dialog opens.
+  {
+    SimulateTransientUserActivation();
+    base::test::TestFuture<Result> result;
+    impl->RequestAgentManualAuthentication(
+        chrome::mojom::RequestAgentManualAuthenticationOptions::New(
+            gaia, "midgetlogins-pref.example", "task_midgetlogins",
+            /*default_save_to_gpm=*/true),
+        result.GetCallback());
+    profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, false);
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return last_manual_entry_dialog_controller_ != nullptr; }));
+    EXPECT_EQ(last_manual_entry_dialog_controller_->default_save_to_gpm(),
+              std::nullopt);
+    last_manual_entry_dialog_controller_->Cancel();
+    EXPECT_EQ(result.Get(), Result::kCancelled);
+    profile()->GetPrefs()->SetBoolean(prefs::kCredentialsEnableService, true);
+  }
+}
 
 }  // namespace
 

@@ -121,7 +121,6 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
                             const std::string& child_window_text_to_find,
                             const bool always_launch_cmd,
                             const bool verify_app_logo_loaded,
-                            const bool expect_success,
                             const bool wait_for_the_installer,
                             const int expected_exit_code,
                             const base::ListValue& additional_switches,
@@ -134,7 +133,6 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
          Param("child_window_text_to_find", child_window_text_to_find),
          Param("always_launch_cmd", BoolToString(always_launch_cmd)),
          Param("verify_app_logo_loaded", BoolToString(verify_app_logo_loaded)),
-         Param("expect_success", BoolToString(expect_success)),
          Param("wait_for_the_installer", BoolToString(wait_for_the_installer)),
          Param("expected_exit_code", base::NumberToString(expected_exit_code)),
          Param("additional_switches",
@@ -156,7 +154,6 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
                      const GURL& event_logging_url,
                      base::TimeDelta idle_timeout,
                      base::TimeDelta server_keep_alive_time,
-                     base::TimeDelta ceca_connection_timeout,
                      std::optional<EventLoggingPermissionProvider>
                          event_logging_permission_provider) const override {
     RunCommand(
@@ -177,9 +174,7 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
 #endif
          Param("idle_timeout", base::NumberToString(idle_timeout.InSeconds())),
          Param("server_keep_alive_time",
-               base::NumberToString(server_keep_alive_time.InSeconds())),
-         Param("ceca_connection_timeout",
-               base::NumberToString(ceca_connection_timeout.InSeconds()))});
+               base::NumberToString(server_keep_alive_time.InSeconds()))});
   }
 
   void ExitTestMode() const override { RunCommand("exit_test_mode"); }
@@ -708,8 +703,7 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
                                  const std::string& platform,
                                  const std::string& installer_text,
                                  const bool always_launch_cmd,
-                                 const int expected_exit_code,
-                                 bool expect_success) override {
+                                 const int expected_exit_code) override {
     RunCommand(
         "run_mock_offline_meta_install",
         {
@@ -723,7 +717,6 @@ class IntegrationTestCommandsSystem : public IntegrationTestCommands {
             Param("installer_text", installer_text),
             Param("always_launch_cmd", BoolToString(always_launch_cmd)),
             Param("expected_exit_code", base::ToString(expected_exit_code)),
-            Param("expect_success", BoolToString(expect_success)),
         });
   }
 

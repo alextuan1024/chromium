@@ -21,7 +21,9 @@ import '../settings_page/settings_section.js';
 
 import type {CrActionMenuElement} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import type {CrButtonElement} from 'chrome://resources/cr_elements/cr_button/cr_button.js';
+// <if expr="is_win">
 import type {CrCheckboxElement} from 'chrome://resources/cr_elements/cr_checkbox/cr_checkbox.js';
+// </if>
 import type {CrLazyRenderLitElement} from 'chrome://resources/cr_elements/cr_lazy_render/cr_lazy_render_lit.js';
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {assert} from 'chrome://resources/js/assert.js';
@@ -30,7 +32,10 @@ import {isWindows} from 'chrome://resources/js/platform.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import {loadTimeData} from '../i18n_setup.js';
-import {RelaunchMixinLit, RestartType} from '../relaunch_mixin_lit.js';
+import {RelaunchMixinLit} from '../relaunch_mixin_lit.js';
+// <if expr="is_win">
+import {RestartType} from '../relaunch_mixin_lit.js';
+// </if>
 import {routes} from '../route.js';
 import {RouteObserverMixinLit} from '../router.js';
 import type {Route} from '../router.js';
@@ -93,7 +98,6 @@ export class SettingsLanguagesPageElement extends
       addLanguagesDialogLanguages_: {type: Array},
 
       showManagedLanguageDialog_: {type: Boolean},
-      restartTypeEnum: {type: Object},
       settingsRefresh2026Enabled_: {type: Boolean},
     };
   }
@@ -111,11 +115,10 @@ export class SettingsLanguagesPageElement extends
   protected accessor addLanguagesDialogLanguages_:
       chrome.languageSettingsPrivate.Language[] = [];
   protected accessor showManagedLanguageDialog_: boolean = false;
-  protected accessor restartTypeEnum = RestartType;
   protected accessor settingsRefresh2026Enabled_: boolean =
       loadTimeData.getString('settingsRefresh2026') !== '';
 
-  private languageHelper_: LanguageHelper;
+  private languageHelper_: LanguageHelper|null = null;
   private boundOnLanguagesChanged_: ((e: Event) => void)|null = null;
   private languageSettingsMetricsProxy_: LanguageSettingsMetricsProxy =
       LanguageSettingsMetricsProxyImpl.getInstance();
@@ -142,7 +145,7 @@ export class SettingsLanguagesPageElement extends
     super.disconnectedCallback();
 
     if (this.boundOnLanguagesChanged_) {
-      this.languageHelper_.removeEventListener(
+      this.languageHelper_!.removeEventListener(
           'languages-changed', this.boundOnLanguagesChanged_);
       this.boundOnLanguagesChanged_ = null;
     }
@@ -156,7 +159,7 @@ export class SettingsLanguagesPageElement extends
     this.prospectiveUILanguage_ = languages.prospectiveUILanguage ?? '';
     // </if>
     this.canEnableSomeSupportedLanguage_ = languages.supported.some(
-        language => this.languageHelper_.canEnableLanguage(language));
+        language => this.languageHelper_!.canEnableLanguage(language));
   }
 
   /**
@@ -167,14 +170,14 @@ export class SettingsLanguagesPageElement extends
     this.languageSettingsMetricsProxy_.recordPageImpressionMetric(
         LanguageSettingsPageImpressionType.ADD_LANGUAGE);
     this.addLanguagesDialogLanguages_ = this.supportedLanguages_.filter(
-        language => this.languageHelper_.canEnableLanguage(language));
+        language => this.languageHelper_!.canEnableLanguage(language));
     this.showAddLanguagesDialog_ = true;
   }
 
   protected onLanguagesAdded_(e: CustomEvent<string[]>) {
     const languagesToAdd = e.detail;
     languagesToAdd.forEach(languageCode => {
-      this.languageHelper_.enableLanguage(languageCode);
+      this.languageHelper_!.enableLanguage(languageCode);
       LanguageSettingsMetricsProxyImpl.getInstance().recordSettingsMetric(
           LanguageSettingsActionType.LANGUAGE_ADDED);
     });
@@ -210,7 +213,8 @@ export class SettingsLanguagesPageElement extends
     }
 
     const compareLanguage = this.enabledLanguages_[n];
-    return this.detailLanguage_.language === compareLanguage.language;
+    return !!compareLanguage &&
+        this.detailLanguage_.language === compareLanguage.language;
   }
 
   /**
@@ -326,9 +330,9 @@ export class SettingsLanguagesPageElement extends
     // simpler widget.
     assert((e.target as CrCheckboxElement).checked);
     this.isChangeInProgress_ = true;
-    this.languageHelper_.setProspectiveUiLanguage(
+    this.languageHelper_!.setProspectiveUiLanguage(
         this.detailLanguage_!.language.code);
-    this.languageHelper_.moveLanguageToFront(
+    this.languageHelper_!.moveLanguageToFront(
         this.detailLanguage_!.language.code);
     LanguageSettingsMetricsProxyImpl.getInstance().recordSettingsMetric(
         LanguageSettingsActionType.CHANGE_CHROME_LANGUAGE);
@@ -369,7 +373,7 @@ export class SettingsLanguagesPageElement extends
       this.showManagedLanguageDialog_ = true;
       return;
     }
-    this.languageHelper_.moveLanguageToFront(
+    this.languageHelper_!.moveLanguageToFront(
         this.detailLanguage_!.language.code);
     this.languageSettingsMetricsProxy_.recordSettingsMetric(
         LanguageSettingsActionType.LANGUAGE_LIST_REORDERED);
@@ -385,7 +389,7 @@ export class SettingsLanguagesPageElement extends
       this.showManagedLanguageDialog_ = true;
       return;
     }
-    this.languageHelper_.moveLanguage(
+    this.languageHelper_!.moveLanguage(
         this.detailLanguage_!.language.code, true /* upDirection */);
     this.languageSettingsMetricsProxy_.recordSettingsMetric(
         LanguageSettingsActionType.LANGUAGE_LIST_REORDERED);
@@ -401,7 +405,7 @@ export class SettingsLanguagesPageElement extends
       this.showManagedLanguageDialog_ = true;
       return;
     }
-    this.languageHelper_.moveLanguage(
+    this.languageHelper_!.moveLanguage(
         this.detailLanguage_!.language.code, false /* upDirection */);
     this.languageSettingsMetricsProxy_.recordSettingsMetric(
         LanguageSettingsActionType.LANGUAGE_LIST_REORDERED);
@@ -417,7 +421,7 @@ export class SettingsLanguagesPageElement extends
       this.showManagedLanguageDialog_ = true;
       return;
     }
-    this.languageHelper_.disableLanguage(this.detailLanguage_!.language.code);
+    this.languageHelper_!.disableLanguage(this.detailLanguage_!.language.code);
     this.languageSettingsMetricsProxy_.recordSettingsMetric(
         LanguageSettingsActionType.LANGUAGE_REMOVED);
   }
@@ -457,6 +461,7 @@ export class SettingsLanguagesPageElement extends
         LanguageSettingsPageImpressionType.LANGUAGE_OVERFLOW_MENU_OPENED);
   }
 
+  // <if expr="is_win">
   /**
    * Closes the shared action menu after a short delay, so when a checkbox is
    * clicked it can be seen to change state before disappearing.
@@ -469,6 +474,7 @@ export class SettingsLanguagesPageElement extends
       }
     }, kMenuCloseDelay);
   }
+  // </if>
 
   /**
    * Triggered when the managed language dialog is dismissed.

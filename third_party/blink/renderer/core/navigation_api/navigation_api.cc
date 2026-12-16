@@ -50,11 +50,11 @@
 #include "third_party/blink/renderer/core/route_matching/navigation_state.h"
 #include "third_party/blink/renderer/core/skeleton/skeleton_loader.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
-#include "third_party/blink/renderer/core/timing/event_timing.h"
-#include "third_party/blink/renderer/core/timing/responsiveness_metrics.h"
+#include "third_party/blink/renderer/core/timing/event_timing/event_timing.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_supplement.h"
 #include "third_party/blink/renderer/platform/bindings/exception_context.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/scheduler/public/task_attribution_info.h"
 #include "third_party/blink/renderer/platform/scheduler/public/task_attribution_tracker.h"
@@ -438,8 +438,20 @@ void NavigationApi::DisposeEntriesForSessionHistoryRemoval(
   PopulateKeySet();
   current_entry_index_ = keys_to_indices_.at(current_entry_key);
 
-  for (const auto& disposed_entry : disposed_entries)
+  for (const auto& disposed_entry : disposed_entries) {
     disposed_entry->DispatchEvent(*Event::Create(event_type_names::kDispose));
+  }
+
+  if (ongoing_navigate_event_ &&
+      ongoing_navigate_event_->IsPendingPrecommit() &&
+      ongoing_navigate_event_->destination() &&
+      ongoing_navigate_event_->destination()->GetEntry() &&
+      disposed_entries.Contains(
+          ongoing_navigate_event_->destination()->GetEntry())) {
+    auto* script_state = ToScriptStateForMainWorld(window_->GetFrame());
+    ScriptState::Scope scope(script_state);
+    AbortOngoingNavigation(script_state);
+  }
 }
 
 NavigationHistoryEntry* NavigationApi::currentEntry() const {
@@ -783,7 +795,7 @@ NavigationApi::DispatchResult NavigationApi::DispatchNavigateEvent(
     AbortOngoingNavigation(script_state);
   }
   CHECK(!ongoing_api_method_tracker_);
-  if (!window_) {
+  if (HasEntriesAndEventsDisabled()) {
     return DispatchResult::kAbort;
   }
 
@@ -854,7 +866,7 @@ NavigationApi::DispatchResult NavigationApi::DispatchNavigateEvent(
                 : DynamicTo<HTMLFormElement>(params->source_element.Get());
     if (form && form->Method() == FormSubmission::kPostMethod) {
       init->setFormData(FormData::Create(form, control, ASSERT_NO_EXCEPTION));
-      if (ongoing_navigate_event_ || !window_ || !window_->GetFrame()) {
+      if (ongoing_navigate_event_ || HasEntriesAndEventsDisabled()) {
         // `FormData::Create` can fire a synchronous `formdata` event that
         // starts another navigation or detaches the frame.
         return DispatchResult::kAbort;
@@ -915,6 +927,10 @@ NavigationApi::DispatchResult NavigationApi::DispatchNavigateEvent(
     }
 
     DispatchEvent(*navigate_event);
+  }
+
+  if (HasEntriesAndEventsDisabled()) {
+    return DispatchResult::kAbort;
   }
 
   if (navigate_event->defaultPrevented()) {
@@ -986,8 +1002,18 @@ void NavigationApi::InformAboutCanceledNavigation(
     has_dropped_navigation_ = true;
     return;
   }
-  if (HasEntriesAndEventsDisabled())
+  // Skip script-triggering abort/event steps if entries/events are disabled
+  // or script execution is forbidden (e.g. a subframe being detached during
+  // a DOM removal notification, whose context is about to be destroyed).
+  // Still clear tracked navigation state so subsequent calls (e.g.
+  // DispatchNavigateEvent after memory purge) do not observe stale trackers.
+  if (HasEntriesAndEventsDisabled() ||
+      ScriptForbiddenScope::IsScriptForbidden()) {
+    ongoing_navigate_event_ = nullptr;
+    ongoing_api_method_tracker_ = nullptr;
+    upcoming_traverse_api_method_trackers_.clear();
     return;
+  }
 
   if (ongoing_navigate_event_) {
     auto* script_state = ToScriptStateForMainWorld(window_->GetFrame());
@@ -1013,8 +1039,9 @@ void NavigationApi::InformAboutCanceledNavigation(
 void NavigationApi::TraverseCancelled(
     const String& key,
     mojom::blink::TraverseCancelledReason reason) {
-  auto traversal = upcoming_traverse_api_method_trackers_.find(key);
-  if (traversal == upcoming_traverse_api_method_trackers_.end()) {
+  NavigationApiMethodTracker* tracker =
+      upcoming_traverse_api_method_trackers_.Take(key);
+  if (!tracker) {
     return;
   }
 
@@ -1037,9 +1064,7 @@ void NavigationApi::TraverseCancelled(
         DOMExceptionCode::kAbortError, "Navigation was aborted");
   }
   CHECK(exception);
-  traversal->value->RejectFinishedPromise(
-      ScriptValue::From(script_state, exception));
-  upcoming_traverse_api_method_trackers_.erase(traversal);
+  tracker->RejectFinishedPromise(ScriptValue::From(script_state, exception));
 }
 
 bool NavigationApi::HasNonDroppedOngoingNavigation() const {
@@ -1085,7 +1110,7 @@ void NavigationApi::FlushRestoreCallbacks() {
         RuntimeEnabledFeatures::NavigateEventDeferCrossDocumentCommitEnabled());
 
   for (auto& callback : restore_callback_list) {
-    (void)callback->Invoke(this);
+    callback->InvokeAndReportException(this);
   }
 }
 

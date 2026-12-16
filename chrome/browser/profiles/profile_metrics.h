@@ -22,30 +22,32 @@ enum GAIAServiceType : int;
 
 class ProfileMetrics {
  public:
-  // Enum for counting the ways users were added.
+  // Enum for counting the ways new profiles were added.
   // These values are persisted to logs. Entries should not be renumbered and
   // numeric values should never be reused.
   //
   // LINT.IfChange(ProfileAddNewUser)
-  enum ProfileAdd {
-    // User adds new user from icon menu -- no longer used
-    // ADD_NEW_USER_ICON = 0,
-    // User adds new user from menu bar -- no longer used
-    // ADD_NEW_USER_MENU = 1,
-    // User adds new profile from the (old) create-profile dialog
-    ADD_NEW_USER_DIALOG = 2,
-    // User adds new local profile from Profile Picker
-    ADD_NEW_PROFILE_PICKER_LOCAL = 3,
-    // Auto-created after deleting last user
-    ADD_NEW_USER_LAST_DELETED = 4,
-    // Created by the sign-in interception prompt
-    ADD_NEW_USER_SIGNIN_INTERCEPTION = 5,
+  enum class ProfileAdd {
+    // Profile added from icon menu.
+    // DEPRECATED: kIcon = 0,
+    // Profile added from menu bar.
+    // DEPRECATED: kMenu = 1,
+    // Profile added from the (old) create-profile dialog.
+    // DEPRECATED: kDialog = 2,
+    // User adds new signed-out profile from Profile Picker.
+    kProfilePickerSignedOut = 3,
+    // Auto-created after deleting last profile.
+    kLastDeletedProfile = 4,
+    // Created by the sign-in interception prompt.
+    kSigninInterception = 5,
     // Created during the sync flow (to avoid clash with data in the existing
-    // profile)
-    // DEPRECATED: ADD_NEW_USER_SYNC_FLOW = 6,
-    // User adds new signed-in profile from Profile Picker
-    ADD_NEW_PROFILE_PICKER_SIGNED_IN = 7,
-    kMaxValue = ADD_NEW_PROFILE_PICKER_SIGNED_IN
+    // profile).
+    // DEPRECATED: kSyncFlow = 6,
+    // User adds new signed-in profile from Profile Picker.
+    kProfilePickerSignedIn = 7,
+    // Created by the desktop Smart Account Switching promo.
+    kAccountSwitching = 8,
+    kMaxValue = kAccountSwitching,
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/profile/enums.xml:ProfileAddNewUser)
 
@@ -120,32 +122,32 @@ class ProfileMetrics {
   // This enum is used for histograms. Do not change existing values. Append new
   // values at the end.
   enum ProfileAvatar {
-    AVATAR_GENERIC = 0,  // The names for avatar icons
-    AVATAR_GENERIC_AQUA = 1,
-    AVATAR_GENERIC_BLUE = 2,
-    AVATAR_GENERIC_GREEN = 3,
-    AVATAR_GENERIC_ORANGE = 4,
-    AVATAR_GENERIC_PURPLE = 5,
-    AVATAR_GENERIC_RED = 6,
-    AVATAR_GENERIC_YELLOW = 7,
-    AVATAR_SECRET_AGENT = 8,
-    AVATAR_SUPERHERO = 9,
-    AVATAR_VOLLEYBALL = 10,
-    AVATAR_BUSINESSMAN = 11,
-    AVATAR_NINJA = 12,
-    AVATAR_ALIEN = 13,
-    AVATAR_AWESOME = 14,
-    AVATAR_FLOWER = 15,
-    AVATAR_PIZZA = 16,
-    AVATAR_SOCCER = 17,
-    AVATAR_BURGER = 18,
-    AVATAR_CAT = 19,
-    AVATAR_CUPCAKE = 20,
-    AVATAR_DOG = 21,
-    AVATAR_HORSE = 22,
-    AVATAR_MARGARITA = 23,
-    AVATAR_NOTE = 24,
-    AVATAR_SUN_CLOUD = 25,
+    AVATAR_GENERIC = 0,  // The names for avatar icons (Android only).
+    // DEPRECATED: AVATAR_GENERIC_AQUA = 1,
+    // DEPRECATED: AVATAR_GENERIC_BLUE = 2,
+    // DEPRECATED: AVATAR_GENERIC_GREEN = 3,
+    // DEPRECATED: AVATAR_GENERIC_ORANGE = 4,
+    // DEPRECATED: AVATAR_GENERIC_PURPLE = 5,
+    // DEPRECATED: AVATAR_GENERIC_RED = 6,
+    // DEPRECATED: AVATAR_GENERIC_YELLOW = 7,
+    // DEPRECATED: AVATAR_SECRET_AGENT = 8,
+    // DEPRECATED: AVATAR_SUPERHERO = 9,
+    // DEPRECATED: AVATAR_VOLLEYBALL = 10,
+    // DEPRECATED: AVATAR_BUSINESSMAN = 11,
+    // DEPRECATED: AVATAR_NINJA = 12,
+    // DEPRECATED: AVATAR_ALIEN = 13,
+    // DEPRECATED: AVATAR_AWESOME = 14,
+    // DEPRECATED: AVATAR_FLOWER = 15,
+    // DEPRECATED: AVATAR_PIZZA = 16,
+    // DEPRECATED: AVATAR_SOCCER = 17,
+    // DEPRECATED: AVATAR_BURGER = 18,
+    // DEPRECATED: AVATAR_CAT = 19,
+    // DEPRECATED: AVATAR_CUPCAKE = 20,
+    // DEPRECATED: AVATAR_DOG = 21,
+    // DEPRECATED: AVATAR_HORSE = 22,
+    // DEPRECATED: AVATAR_MARGARITA = 23,
+    // DEPRECATED: AVATAR_NOTE = 24,
+    // DEPRECATED: AVATAR_SUN_CLOUD = 25,
     AVATAR_PLACEHOLDER = 26,
     AVATAR_UNKNOWN = 27,
     AVATAR_GAIA = 28,
@@ -190,7 +192,7 @@ class ProfileMetrics {
           profile_metrics::ProfileActivityThreshold::kDuration28Days);
 
   static void LogNumberOfProfiles(ProfileAttributesStorage* storage);
-  static void LogProfileAddNewUser(ProfileAdd metric);
+  static void LogProfileAddNewProfile(ProfileAdd metric);
   static void LogProfileAddSignInFlowOutcome(
       ProfileSignedInFlowOutcome outcome);
   static void LogProfileAvatarOnLoad(size_t icon_index);

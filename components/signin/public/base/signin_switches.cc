@@ -6,6 +6,7 @@
 
 #include "base/feature.h"
 #include "base/feature_list.h"
+#include "base/notreached.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/prefs/pref_service.h"
@@ -53,11 +54,6 @@ constexpr char kHatsSurveyProbabilityName[] = "probability";
 // clang-format off
 // keep-sorted start allow_yaml_lists=yes case=no group_prefixes=["#if", "#else", "#endif", "const", "};", "}", ");", "//", "bool", "base::", "BASE_FEATURE", "BASE_FEATURE_PARAM"] by_regex=["BASE_FEATURE\\(.*\\);"] skip_lines=2
 // clang-format on
-
-#if BUILDFLAG(IS_IOS)
-BASE_FEATURE(kAccountRetrievalWaitsForRestoration,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-#endif
 
 #if BUILDFLAG(IS_ANDROID)
 // When enabled, an ADDSESSION Mirror header without an email is handled for the
@@ -195,8 +191,10 @@ BASE_FEATURE_PARAM(base::TimeDelta,
 
 #if BUILDFLAG(IS_CHROMEOS)
 BASE_FEATURE(kChromeOsUseConsentLevelSigninForNewUsers,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+BASE_FEATURE(kClearPrefsOnSignout, base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 BASE_FEATURE(kCrossDeviceSignin, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -220,10 +218,19 @@ BASE_FEATURE(kCrossDeviceSigninFromDesktopFollowup,
              base::FEATURE_DISABLED_BY_DEFAULT);
 const base::FeatureParam<bool> kCrossDeviceSigninFromDesktopWhatsNew{
     &kCrossDeviceSigninFromDesktopFollowup, "whats_new", true};
+const base::FeatureParam<bool> kCrossDeviceSigninFromDesktopBookmarkSave{
+    &kCrossDeviceSigninFromDesktopFollowup, "bookmark_save", true};
+const base::FeatureParam<bool> kCrossDeviceSigninFromDesktopPasswordSave{
+    &kCrossDeviceSigninFromDesktopFollowup, "password_save", true};
 
 BASE_FEATURE(kCrossDeviceSigninPromoEligibilityLogging,
              base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+BASE_FEATURE(kDiceEnableSyncResponseHeaderOutermostMainFrameOnly,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 BASE_FEATURE(kDiceHeaderVersion2, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -237,10 +244,24 @@ BASE_FEATURE(kDiceInterceptSanitizeGaiaUrl, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kDiceLinkedAccounts, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+BASE_FEATURE(kDiceSignoutResponseHeaderOutermostMainFrameOnly,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kDisableAddAccountWhenRestricted,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 BASE_FEATURE(kDisableFirstRunAnimationsForTesting,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kEnableAccountMenu, base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 // Enables fetching sync preview data from the server for accounts with refresh
 // tokens.
@@ -290,8 +311,16 @@ BASE_FEATURE(kEnableAccountPreviewEntityPreviews,
 // Controls whether storing and exposing the preferred account when offering
 // signed-out users to sign in is enabled. This flag has no effect if
 // `kEnableAccountPreviewData` is not enabled.
+// ChromeOS does not create `AccountPreviewDataService`, so this flag has no
+// effect there and needs no ChromeOS guard when removed.
 BASE_FEATURE(kEnableAccountPreviewPreferredAccount,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || \
+    BUILDFLAG(IS_LINUX)
+             base::FEATURE_ENABLED_BY_DEFAULT
+#else
+             base::FEATURE_DISABLED_BY_DEFAULT
+#endif
+);
 BASE_FEATURE_PARAM(size_t,
                    kPasswordsQ1Threshold,
                    &kEnableAccountPreviewPreferredAccount,
@@ -419,6 +448,23 @@ BASE_FEATURE_ENUM_PARAM(
     &kEnableAccountPreviewSwitchingAccount,
     AccountPreviewSwitchingAccountDesktopArm::kInProfileSwitch,
     &kAccountPreviewSwitchingAccountDesktopArmOptions);
+bool IsAccountPreviewSwitchingAccountNewProfileArm() {
+  switch (kAccountPreviewSwitchingAccountDesktopArm.Get()) {
+    case AccountPreviewSwitchingAccountDesktopArm::kInProfileSwitch:
+      return false;
+    case AccountPreviewSwitchingAccountDesktopArm::kNewProfile:
+      return true;
+  }
+  NOTREACHED();
+}
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kAccountPreviewSwitchingAccountStartupDelay,
+                   &kEnableAccountPreviewSwitchingAccount,
+                   base::Seconds(4));
+BASE_FEATURE_PARAM(int,
+                   kAccountPreviewSwitchingAccountMaxSwitchBackCount,
+                   &kEnableAccountPreviewSwitchingAccount,
+                   -1);
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 #if BUILDFLAG(IS_ANDROID)
@@ -426,7 +472,7 @@ BASE_FEATURE_ENUM_PARAM(
 // account when triggered in this context, and passes it to the native
 // AccountPreviewService
 BASE_FEATURE(kEnableAccountPreviewUseAppAccount,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE_PARAM(base::TimeDelta,
                    kAccountPreviewAppAccountExpirationDuration,
                    &kEnableAccountPreviewUseAppAccount,
@@ -445,7 +491,12 @@ BASE_FEATURE(kEnableAddSessionRedirect, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables the AI subscription level decorative ring around the user's avatar.
 BASE_FEATURE(kEnableAiSubscriptionAvatarRing,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+             base::FEATURE_ENABLED_BY_DEFAULT
+#else
+             base::FEATURE_DISABLED_BY_DEFAULT
+#endif
+);
 
 #if BUILDFLAG(IS_IOS)
 BASE_FEATURE(kEnableASWebAuthenticationSession,
@@ -611,23 +662,9 @@ const base::FeatureParam<base::TimeDelta> kSearchAIModePromoFrequency{
     base::Days(14)};
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
-#if BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 BASE_FEATURE(kEnableWebSigninLoadingDialog, base::FEATURE_DISABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(ENABLE_DICE_SUPPORT)
-// Enables the management disclaimer for managed signed profiles. All signed in
-// profiles that never saw the management disclaimer will be shown the
-// management disclaimer when they open Chrome. Every time the primary signed in
-// account changes to a managed account, the management disclaimer will be
-// shown. This is only for desktop platforms.
-BASE_FEATURE(kEnforceManagementDisclaimer, base::FEATURE_ENABLED_BY_DEFAULT);
-// The delay between policy registration retry.
-const base::FeatureParam<base::TimeDelta>
-    kPolicyDisclaimerRegistrationRetryDelay{
-        &kEnforceManagementDisclaimer, "PolicyDisclaimerRegistrationRetryDelay",
-        base::Hours(8)};
-#endif
+#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 BASE_FEATURE(kEnterpriseSigninDialogsRefresh,
@@ -706,10 +743,10 @@ BASE_FEATURE(kFirstRunDesktopRevampSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kForceHistoryOptInScreen, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
 
-#if BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 BASE_FEATURE(kForceShowWebSigninLoadingDialog,
              base::FEATURE_DISABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(IS_ANDROID)
+#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 // Features to trigger the startup sign-in promo at boot.
@@ -730,12 +767,20 @@ BASE_FEATURE_PARAM(int,
                    -1);
 #endif
 
-BASE_FEATURE(kGaiaAccountIdEnforcement, base::FEATURE_ENABLED_BY_DEFAULT);
+// TODO(crbug.com/594679878): Re-enable on iOS once the supervised user
+// regression is fixed.
+BASE_FEATURE(kGaiaAccountIdEnforcement,
+#if BUILDFLAG(IS_IOS)
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 BASE_FEATURE(kGaiaAndAvatarCustomization, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kHandleMdmErrorsForDasherAccounts,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kHandleMdmErrorsForDasherAccountsOnAndroid,
@@ -765,6 +810,14 @@ BASE_FEATURE(kMakeIdentityManagerSourceOfAccounts,
 // When enabled, IdentityManager is used as source of accounts instead of
 // AccountManagerFacade. This flag is used for changes merged after M150.
 BASE_FEATURE(kMakeIdentityManagerSourceOfAccountsPart2,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_ANDROID)
+// When enabled, IdentityManager is used as source of accounts instead of
+// AccountManagerFacade for parental controls checks. Should only be enabled
+// together with kMakeIdentityManagerSourceOfAccountsPart2.
+BASE_FEATURE(kMakeIdentityManagerSourceOfAccountsPart3,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
 
@@ -854,16 +907,12 @@ BASE_FEATURE(kSigninButtonProfileMenuErrorCard,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSigninButtonProfileMenuRefinements,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 BASE_FEATURE(kSigninInterceptGraphicUpdate, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
-
-#if BUILDFLAG(IS_ANDROID)
-BASE_FEATURE(kSigninLevelUpButton, base::FEATURE_ENABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 BASE_FEATURE(kSignInPromoMaterialNextUI, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -893,11 +942,12 @@ bool IsSigninWindows10DepreciationState() {
 #endif
 }
 
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kSignOutWhenSigninNotAllowed, base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 BASE_FEATURE(kSkipListAccountsWithoutGaiaCookies,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kSkipRefreshTokenCheckInIdentityManager,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kSmartEmailLineBreaking, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -910,6 +960,11 @@ BASE_FEATURE(kSmartEmailLineBreaking, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kStableDeviceId, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+BASE_FEATURE(kStripDiceResponseHeaderForExtensions,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
 #if BUILDFLAG(IS_IOS)
 BASE_FEATURE(kSupportAddSessionEmailPrefill, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif
@@ -918,6 +973,11 @@ BASE_FEATURE(kSupportAddSessionEmailPrefill, base::FEATURE_ENABLED_BY_DEFAULT);
 // Kill switch for displaying sign-in errors in the profile picker.
 BASE_FEATURE(kSupportErrorsInProfilePicker, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kSupportRestrictSigninToPatternPolicy,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 BASE_FEATURE(kSupportSigninInterceptionInPopups,
@@ -938,18 +998,13 @@ BASE_FEATURE(kUndoChromeOsUseConsentLevelSignin,
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_IOS)
-BASE_FEATURE(kUseAccountInfoFetcherIos, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kUseAccountInfoFetcherIos, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kUserPolicyFetchRequiresAcceptance,
              base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
-
-#if BUILDFLAG(IS_IOS)
-BASE_FEATURE(kVerifyRequestInitiatorForMirrorHeaders,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(IS_IOS)
 
 // keep-sorted end
 

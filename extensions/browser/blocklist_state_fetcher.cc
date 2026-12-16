@@ -10,6 +10,7 @@
 #include "base/functional/bind.h"
 #include "base/strings/escape.h"
 #include "base/task/single_thread_task_runner.h"
+#include "components/safe_browsing/core/browser/db/sb_protocol_config.h"
 #include "components/safe_browsing/core/browser/db/sb_protocol_manager_util.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/safe_browsing/core/common/proto/crx_info.pb.h"
@@ -128,7 +129,7 @@ void BlocklistStateFetcher::SendRequest(const std::string& id) {
                                        traffic_annotation);
   auto* fetcher = fetcher_ptr.get();
   fetcher->AttachStringForUpload(request_str, "application/octet-stream");
-  requests_[fetcher] = {std::move(fetcher_ptr), id};
+  requests_.emplace(std::move(fetcher_ptr), id);
   fetcher->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
       url_loader_factory_.get(),
       base::BindOnce(&BlocklistStateFetcher::OnURLLoaderComplete,
@@ -165,10 +166,9 @@ void BlocklistStateFetcher::OnURLLoaderCompleteInternal(
     NOTREACHED();
   }
 
-  std::unique_ptr<network::SimpleURLLoader> loader =
-      std::move(it->second.first);
-  std::string id = it->second.second;
-  requests_.erase(it);
+  auto node = requests_.extract(it);
+  std::unique_ptr<network::SimpleURLLoader> loader = std::move(node.key());
+  std::string id = std::move(node.mapped());
 
   BlocklistState state;
   if (net_error == net::OK && response_code == 200) {

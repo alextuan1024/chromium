@@ -1,0 +1,2373 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "chrome/browser/agents/agent_service.h"
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "base/containers/flat_map.h"
+#include "base/containers/flat_set.h"
+#include "base/containers/map_util.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/location.h"
+#include "base/memory/ref_counted_memory.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/run_loop.h"
+#include "base/scoped_observation.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool/thread_pool_instance.h"
+#include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "base/values.h"
+#include "base/version_info/channel.h"
+#include "build/build_config.h"
+#include "chrome/browser/agents/agent.h"
+#include "chrome/browser/agents/agent_permissions_manager.h"
+#include "chrome/browser/agents/agent_prefs.h"
+#include "chrome/browser/agents/agent_service_factory.h"
+#include "chrome/common/chrome_features.h"
+#include "chrome/test/base/testing_profile.h"
+#include "components/keyed_service/core/keyed_service.h"
+#include "components/prefs/pref_service.h"
+#include "components/tabs/public/tab_collection.h"
+#include "components/tabs/public/tab_interface.h"
+#include "content/public/test/browser_task_environment.h"
+#include "extensions/browser/extension_registry.h"
+#include "extensions/browser/unloaded_extension_reason.h"
+#include "extensions/common/extension.h"
+#include "extensions/common/extension_builder.h"
+#include "extensions/common/extension_features.h"
+#include "extensions/common/extension_id.h"
+#include "extensions/common/extension_urls.h"
+#include "extensions/common/features/feature_channel.h"
+#include "testing/gmock/include/gmock/gmock.h"
+#include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/models/image_model.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/image/image_unittest_util.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/agents/agent_pane_manager.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
+#include "chrome/browser/ui/tabs/tab_group_model.h"
+#include "chrome/browser/ui/tabs/tab_model.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/test_tab_strip_model_delegate.h"
+#include "components/tab_groups/tab_group_visual_data.h"
+#include "components/tabs/public/tab_group.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/test/test_renderer_host.h"
+#endif
+
+namespace agents {
+namespace {
+
+Agent::Conversation::Task MakeSampleTask() {
+  Agent::Conversation::Task task;
+  task.title = u"Book flights";
+  task.description = u"Compare flight prices";
+  task.permissions.allowed_read_tabs = {tabs::TabHandle(1)};
+  task.permissions.allowed_write_tabs = {tabs::TabHandle(2)};
+  task.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://example.com")),
+  };
+  return task;
+}
+
+bool CheckNavigationAllowed(AgentService* service,
+                            tabs::TabHandle tab,
+                            const GURL& source,
+                            const GURL& destination) {
+  base::test::TestFuture<bool> future;
+  service->IsNavigationAllowed(tab, source, destination, future.GetCallback());
+  EXPECT_FALSE(future.IsReady());
+  return future.Get();
+}
+
+class TestObserver : public AgentService::Observer {
+ public:
+  void OnAgentsChanged() override { ++change_count_; }
+
+  int change_count() const { return change_count_; }
+
+ private:
+  int change_count_ = 0;
+};
+
+class AgentServiceTest : public testing::Test {
+ protected:
+  AgentServiceTest()
+      : AgentServiceTest({features::kAgents, extensions_features::kApiAgent}) {}
+  explicit AgentServiceTest(
+      const std::vector<base::test::FeatureRef>& enabled_features) {
+    feature_list_.InitWithFeatures(enabled_features, {});
+  }
+
+  void LoadExtension(
+      const scoped_refptr<const extensions::Extension>& extension) {
+    auto* registry = extensions::ExtensionRegistry::Get(&profile_);
+    registry->AddEnabled(extension);
+    registry->TriggerOnLoaded(extension.get());
+  }
+
+  void UnloadExtension(
+      const scoped_refptr<const extensions::Extension>& extension) {
+    auto* registry = extensions::ExtensionRegistry::Get(&profile_);
+    registry->RemoveEnabled(extension->id());
+    registry->TriggerOnUnloaded(extension.get(),
+                                extensions::UnloadedExtensionReason::DISABLE);
+  }
+
+  extensions::ExtensionId LoadAgentWithConversations(
+      AgentService* service,
+      std::vector<std::string> conversation_ids,
+      const std::string& name = "Test Agent") {
+    scoped_refptr<const extensions::Extension> extension =
+        extensions::ExtensionBuilder(name)
+            .SetManifestKey("agent", base::DictValue())
+            .Build();
+    LoadExtension(extension);
+    std::vector<Agent::Conversation> conversations;
+    conversations.reserve(conversation_ids.size());
+    for (std::string& id : conversation_ids) {
+      Agent::Conversation conversation;
+      conversation.id = std::move(id);
+      conversations.push_back(std::move(conversation));
+    }
+    EXPECT_TRUE(
+        service->SetConversations(extension->id(), std::move(conversations)));
+    return extension->id();
+  }
+
+  static Agent::Conversation::Task MakeTask(
+      base::flat_set<tabs::TabHandle> write_tabs,
+      base::flat_set<tabs::TabHandle> read_tabs = {}) {
+    Agent::Conversation::Task task;
+    task.title = u"Task";
+    task.permissions.allowed_write_tabs = std::move(write_tabs);
+    task.permissions.allowed_read_tabs = std::move(read_tabs);
+    return task;
+  }
+
+  void WaitForPendingIconLoads() {
+    // Wait for the ThreadPool image load and its UI-thread reply to finish.
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+
+  std::optional<NavigableInfo> ResolveNavigable(
+      std::string_view navigable_id) const {
+    const NavigableInfo* info = base::FindOrNull(navigables_, navigable_id);
+    return info ? std::optional<NavigableInfo>(*info) : std::nullopt;
+  }
+
+  AgentPermissionsManager* RegisterAndAttachSession(
+      AgentService* service,
+      const extensions::ExtensionId& id,
+      std::string_view session_id,
+      std::string_view conversation_id) {
+    AgentPermissionsManager* manager = service->GetPermissionsManager(id);
+    EXPECT_NE(nullptr, manager);
+    if (manager) {
+      EXPECT_TRUE(manager->RegisterSession(
+          session_id, base::BindRepeating(&AgentServiceTest::ResolveNavigable,
+                                          base::Unretained(this))));
+      EXPECT_TRUE(manager->AttachSession(session_id, conversation_id));
+    }
+    return manager;
+  }
+
+  RequestAccessResult RequestAccess(AgentPermissionsManager* manager,
+                                    std::string_view session_id,
+                                    const NavigableAccessLevels& navigables) {
+    base::test::TestFuture<RequestAccessResult> future;
+    manager->RequestAccess(session_id, navigables, future.GetCallback());
+    return future.Take();
+  }
+
+  base::test::ScopedFeatureList feature_list_;
+  // Verify the `agent` manifest key works on the stable channel.
+  extensions::ScopedCurrentChannel current_channel_{
+      version_info::Channel::STABLE};
+  content::BrowserTaskEnvironment task_environment_;
+  // Declared before `profile_` so `navigables_` outlives `AgentService` and its
+  // `AgentPermissionsManager`s, whose resolvers read it.
+  base::flat_map<std::string, NavigableInfo> navigables_;
+  TestingProfile profile_;
+};
+
+TEST(AgentServiceFactoryTest, FactoryReturnsNullWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(features::kAgents);
+  content::BrowserTaskEnvironment task_environment;
+  TestingProfile profile;
+
+  EXPECT_EQ(nullptr, AgentServiceFactory::GetForProfile(&profile));
+}
+
+TEST_F(AgentServiceTest, FactoryReturnsServiceWhenFeatureEnabled) {
+  EXPECT_NE(nullptr, AgentServiceFactory::GetForProfile(&profile_));
+}
+
+TEST_F(AgentServiceTest, AgentDefaultsToPlaceholderIcon) {
+  Agent agent("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  EXPECT_EQ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", agent.extension_id);
+  EXPECT_EQ(Agent::GetPlaceholderIcon(), agent.icon);
+  EXPECT_TRUE(agent.title.empty());
+  EXPECT_FALSE(agent.website_url.is_valid());
+  EXPECT_TRUE(agent.conversations.empty());
+  EXPECT_TRUE(agent.shortcuts.empty());
+}
+
+TEST_F(AgentServiceTest, PopulatesFromEnabledAgentExtensions) {
+  auto* registry = extensions::ExtensionRegistry::Get(&profile_);
+
+  scoped_refptr<const extensions::Extension> detailed_agent =
+      extensions::ExtensionBuilder("Full Agent Name")
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("short_name", "Short Agent")
+          .SetManifestKey("homepage_url", "https://example.com/")
+          .Build();
+  // Set a Web Store update_url to check website_url does not fall back to the
+  // Web Store listing when homepage_url is omitted.
+  scoped_refptr<const extensions::Extension> minimal_agent =
+      extensions::ExtensionBuilder("Minimal Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("update_url",
+                          extension_urls::kChromeWebstoreUpdateURL)
+          .Build();
+  scoped_refptr<const extensions::Extension> disabled_agent =
+      extensions::ExtensionBuilder("Disabled Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  scoped_refptr<const extensions::Extension> non_agent =
+      extensions::ExtensionBuilder("Regular Extension").Build();
+
+  registry->AddEnabled(detailed_agent);
+  registry->AddEnabled(minimal_agent);
+  registry->AddDisabled(disabled_agent);
+  registry->AddEnabled(non_agent);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  EXPECT_THAT(service->agents(),
+              testing::UnorderedElementsAre(
+                  testing::AllOf(testing::Field(&Agent::extension_id,
+                                                detailed_agent->id()),
+                                 testing::Field(&Agent::title, u"Short Agent"),
+                                 testing::Field(&Agent::website_url,
+                                                GURL("https://example.com/"))),
+                  testing::AllOf(
+                      testing::Field(&Agent::extension_id, minimal_agent->id()),
+                      testing::Field(&Agent::title, u"Minimal Agent"),
+                      testing::Field(&Agent::website_url, GURL()))));
+}
+
+TEST_F(AgentServiceTest, WebsiteUrlUsesAgentHomepageUrl) {
+  scoped_refptr<const extensions::Extension> relative_agent_homepage =
+      extensions::ExtensionBuilder("Relative Agent Homepage")
+          .SetManifestKey("agent",
+                          base::DictValue().Set("homepage_url", "newtab.html"))
+          .Build();
+  scoped_refptr<const extensions::Extension> web_agent_homepage =
+      extensions::ExtensionBuilder("Web Agent Homepage")
+          .SetManifestKey(
+              "agent",
+              base::DictValue().Set("homepage_url", "https://agent.example/"))
+          .Build();
+  scoped_refptr<const extensions::Extension> takes_precedence_over_all =
+      extensions::ExtensionBuilder("All Homepage Fields")
+          .SetManifestKey("agent",
+                          base::DictValue().Set("homepage_url", "agent.html"))
+          .SetManifestKey("homepage_url", "https://example.com/")
+          .SetManifestKey("options_page", "options.html")
+          .Build();
+  LoadExtension(relative_agent_homepage);
+  LoadExtension(web_agent_homepage);
+  LoadExtension(takes_precedence_over_all);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  const Agent* agent = service->GetAgent(relative_agent_homepage->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(relative_agent_homepage->GetResourceURL("newtab.html"),
+            agent->website_url);
+
+  agent = service->GetAgent(web_agent_homepage->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(GURL("https://agent.example/"), agent->website_url);
+
+  agent = service->GetAgent(takes_precedence_over_all->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(takes_precedence_over_all->GetResourceURL("agent.html"),
+            agent->website_url);
+}
+
+TEST_F(AgentServiceTest, WebsiteUrlFallsBackToOptionsPage) {
+  scoped_refptr<const extensions::Extension> options_only =
+      extensions::ExtensionBuilder("Options Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("options_page", "options.html")
+          .Build();
+  scoped_refptr<const extensions::Extension> homepage_and_options =
+      extensions::ExtensionBuilder("Homepage Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("homepage_url", "https://example.com/")
+          .SetManifestKey("options_page", "options.html")
+          .Build();
+  LoadExtension(options_only);
+  LoadExtension(homepage_and_options);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const Agent* agent = service->GetAgent(options_only->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(options_only->ResolveExtensionURL("options.html"),
+            agent->website_url);
+  agent = service->GetAgent(homepage_and_options->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(GURL("https://example.com/"), agent->website_url);
+}
+
+TEST_F(AgentServiceTest, UpdatesAndNotifiesOnLoadAndUnload) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  EXPECT_TRUE(service->agents().empty());
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  scoped_refptr<const extensions::Extension> non_agent =
+      extensions::ExtensionBuilder("Regular Extension").Build();
+  LoadExtension(non_agent);
+  EXPECT_TRUE(service->agents().empty());
+  EXPECT_EQ(0, observer.change_count());
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(agent_extension->id(), service->agents()[0].extension_id);
+  EXPECT_EQ(1, observer.change_count());
+
+  UnloadExtension(non_agent);
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(1, observer.change_count());
+
+  UnloadExtension(agent_extension);
+  EXPECT_TRUE(service->agents().empty());
+  EXPECT_EQ(2, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, IgnoresDuplicateOnExtensionLoaded) {
+  auto* registry = extensions::ExtensionRegistry::Get(&profile_);
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  registry->AddEnabled(agent_extension);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  ASSERT_EQ(1u, service->agents().size());
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  registry->TriggerOnLoaded(agent_extension.get());
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(agent_extension->id(), service->agents()[0].extension_id);
+  EXPECT_EQ(0, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, SortsAgentsByExtensionId) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  // Load the agents out of order.
+  for (char c : {'b', 'c', 'a'}) {
+    LoadExtension(extensions::ExtensionBuilder("Test Agent")
+                      .SetID(std::string(32, c))
+                      .SetManifestKey("agent", base::DictValue())
+                      .Build());
+  }
+
+  EXPECT_THAT(service->agents(),
+              testing::ElementsAre(
+                  testing::Field(&Agent::extension_id, std::string(32, 'a')),
+                  testing::Field(&Agent::extension_id, std::string(32, 'b')),
+                  testing::Field(&Agent::extension_id, std::string(32, 'c'))));
+}
+
+TEST_F(AgentServiceTest, GetAgent) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  scoped_refptr<const extensions::Extension> non_agent =
+      extensions::ExtensionBuilder("Regular Extension").Build();
+  LoadExtension(agent_extension);
+  LoadExtension(non_agent);
+
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(&service->agents()[0], service->GetAgent(agent_extension->id()));
+  EXPECT_EQ(nullptr, service->GetAgent(non_agent->id()));
+}
+
+TEST_F(AgentServiceTest, GetPermissionsManager) {
+  scoped_refptr<const extensions::Extension> first_agent =
+      extensions::ExtensionBuilder("First Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  extensions::ExtensionRegistry::Get(&profile_)->AddEnabled(first_agent);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  EXPECT_EQ(nullptr, service->GetPermissionsManager("unknown-extension-id"));
+
+  AgentPermissionsManager* first_manager =
+      service->GetPermissionsManager(first_agent->id());
+  ASSERT_NE(nullptr, first_manager);
+
+  scoped_refptr<const extensions::Extension> second_agent =
+      extensions::ExtensionBuilder("Second Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  ASSERT_NE(first_agent->id(), second_agent->id());
+  LoadExtension(second_agent);
+
+  AgentPermissionsManager* second_manager =
+      service->GetPermissionsManager(second_agent->id());
+  ASSERT_NE(nullptr, second_manager);
+  EXPECT_NE(first_manager, second_manager);
+  EXPECT_EQ(first_manager, service->GetPermissionsManager(first_agent->id()));
+
+  UnloadExtension(first_agent);
+  EXPECT_EQ(nullptr, service->GetPermissionsManager(first_agent->id()));
+  EXPECT_EQ(second_manager, service->GetPermissionsManager(second_agent->id()));
+}
+
+TEST_F(AgentServiceTest, PermissionsManagerResolvesOwnAgentConversationsOnly) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_a =
+      extensions::ExtensionBuilder("Agent A")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  scoped_refptr<const extensions::Extension> agent_b =
+      extensions::ExtensionBuilder("Agent B")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  ASSERT_NE(agent_a->id(), agent_b->id());
+  LoadExtension(agent_a);
+  LoadExtension(agent_b);
+
+  Agent::Conversation conversation;
+  conversation.id = "conv-a";
+  ASSERT_TRUE(service->SetConversations(agent_a->id(), {conversation}));
+
+  AgentPermissionsManager* manager_a =
+      service->GetPermissionsManager(agent_a->id());
+  AgentPermissionsManager* manager_b =
+      service->GetPermissionsManager(agent_b->id());
+  ASSERT_NE(nullptr, manager_a);
+  ASSERT_NE(nullptr, manager_b);
+
+  ASSERT_TRUE(manager_a->RegisterSession("session-a"));
+  ASSERT_TRUE(manager_b->RegisterSession("session-b"));
+
+  EXPECT_FALSE(manager_a->AttachSession("session-a", "unknown-conv"));
+  EXPECT_TRUE(manager_a->AttachSession("session-a", "conv-a"));
+  EXPECT_FALSE(manager_b->AttachSession("session-b", "conv-a"));
+}
+
+TEST_F(AgentServiceTest, SetAgentsForTestingUpdatesPermissionsManagers) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  const extensions::ExtensionId id_a(32, 'a');
+  const extensions::ExtensionId id_b(32, 'b');
+  const extensions::ExtensionId id_c(32, 'c');
+
+  std::vector<Agent> initial;
+  initial.emplace_back(id_a);
+  initial.emplace_back(id_b);
+  service->SetAgentsForTesting(std::move(initial));
+
+  ASSERT_NE(nullptr, service->GetPermissionsManager(id_a));
+  AgentPermissionsManager* manager_b = service->GetPermissionsManager(id_b);
+  ASSERT_NE(nullptr, manager_b);
+  EXPECT_EQ(nullptr, service->GetPermissionsManager(id_c));
+
+  // The manager of an agent that stays in the list keeps its sessions.
+  ASSERT_TRUE(manager_b->RegisterSession("session-b"));
+
+  std::vector<Agent> replacement;
+  replacement.emplace_back(id_b);
+  replacement.emplace_back(id_c);
+  service->SetAgentsForTesting(std::move(replacement));
+
+  EXPECT_EQ(nullptr, service->GetPermissionsManager(id_a));
+  AgentPermissionsManager* kept_manager_b =
+      service->GetPermissionsManager(id_b);
+  ASSERT_NE(nullptr, kept_manager_b);
+  EXPECT_TRUE(
+      kept_manager_b->GetGrantedAccessForTesting("session-b").has_value());
+  EXPECT_NE(nullptr, service->GetPermissionsManager(id_c));
+}
+
+TEST_F(AgentServiceTest, ShutdownClearsManagersAndDropsPendingAccessCallbacks) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+
+  AgentPermissionsManager* manager =
+      service->GetPermissionsManager(agent_extension->id());
+  ASSERT_NE(nullptr, manager);
+  ASSERT_TRUE(manager->RegisterSession("session-1"));
+
+  bool callback_called = false;
+  bool callback_destroyed = false;
+  AgentPermissionsManager::RequestAccessCallback callback = base::BindOnce(
+      [](bool* called, base::ScopedClosureRunner, RequestAccessResult) {
+        *called = true;
+      },
+      &callback_called,
+      base::ScopedClosureRunner(base::BindOnce(
+          [](bool* destroyed) { *destroyed = true; }, &callback_destroyed)));
+  manager->RequestAccess("session-1", {{"nav-1", TabAccessLevel::kRead}},
+                         std::move(callback));
+
+  static_cast<KeyedService*>(service)->Shutdown();
+
+  EXPECT_EQ(nullptr, service->GetPermissionsManager(agent_extension->id()));
+  EXPECT_TRUE(service->agents().empty());
+  ASSERT_TRUE(base::test::RunUntil([&] { return callback_destroyed; }));
+  EXPECT_FALSE(callback_called);
+}
+
+TEST_F(AgentServiceTest, PermissionsManagerEvaluatesActiveTaskPermissions) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"conv-1"});
+  AgentPermissionsManager* manager =
+      RegisterAndAttachSession(service, id, "session-1", "conv-1");
+  ASSERT_NE(nullptr, manager);
+
+  Agent::Conversation::Task task;
+  task.permissions.allowed_write_tabs = {tabs::TabHandle(1)};
+  ASSERT_TRUE(service->StartTask(id, "conv-1", task));
+  navigables_["nav-1"] = {.tab = tabs::TabHandle(1)};
+
+  const NavigableAccessLevels requested = {{"nav-1", TabAccessLevel::kWrite}};
+  EXPECT_TRUE(RequestAccess(manager, "session-1", requested).approved);
+
+  ASSERT_TRUE(service->StopTask(id, "conv-1"));
+  EXPECT_FALSE(RequestAccess(manager, "session-1", requested).approved);
+}
+
+TEST_F(AgentServiceTest, SetAgentsForTesting) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  std::vector<Agent> agents;
+  agents.emplace_back(std::string(32, 'b'));
+  agents.emplace_back(std::string(32, 'a'));
+  service->SetAgentsForTesting(std::move(agents));
+
+  EXPECT_THAT(service->agents(),
+              testing::ElementsAre(
+                  testing::Field(&Agent::extension_id, std::string(32, 'a')),
+                  testing::Field(&Agent::extension_id, std::string(32, 'b'))));
+  EXPECT_EQ(1, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, SetConversations) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  EXPECT_FALSE(service->SetConversations("unknown-extension-id", {}));
+  EXPECT_EQ(0, observer.change_count());
+
+  Agent::Conversation first;
+  first.id = "first";
+  first.title = u"First";
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(), {first}));
+  EXPECT_EQ(1, observer.change_count());
+  const Agent* agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(
+                  testing::Field(&Agent::Conversation::title, u"First")));
+
+  // Setting the same conversations again succeeds without notifying.
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(), {first}));
+  EXPECT_EQ(1, observer.change_count());
+
+  Agent::Conversation second;
+  second.id = "second";
+  second.title = u"Second";
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(), {second}));
+  EXPECT_EQ(2, observer.change_count());
+  agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(
+                  testing::Field(&Agent::Conversation::title, u"Second")));
+}
+
+TEST_F(AgentServiceTest, UpdateConversation) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+
+  Agent::Conversation first;
+  first.id = "first";
+  first.title = u"First";
+  first.subtitle = u"Details";
+  first.status = Agent::Conversation::Status::kNeedsHumanInput;
+  first.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(1000);
+  Agent::Conversation second;
+  second.id = "second";
+  second.title = u"Second";
+  ASSERT_TRUE(
+      service->SetConversations(agent_extension->id(), {first, second}));
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  AgentService::ConversationUpdate title_update;
+  title_update.title = u"Updated";
+  EXPECT_FALSE(service->UpdateConversation("unknown-extension-id", "first",
+                                           title_update));
+  EXPECT_FALSE(service->UpdateConversation(agent_extension->id(), "missing",
+                                           title_update));
+  EXPECT_EQ(0, observer.change_count());
+
+  // Empty update succeeds without notifying.
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          AgentService::ConversationUpdate()));
+  EXPECT_EQ(0, observer.change_count());
+
+  // Updating fields to their existing values succeeds without notifying.
+  AgentService::ConversationUpdate same_values;
+  same_values.title = first.title;
+  same_values.subtitle = first.subtitle;
+  same_values.status = first.status;
+  same_values.last_activity_time = first.last_activity_time;
+  EXPECT_TRUE(
+      service->UpdateConversation(agent_extension->id(), "first", same_values));
+  EXPECT_EQ(0, observer.change_count());
+
+  // Update title only.
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          title_update));
+  EXPECT_EQ(1, observer.change_count());
+  Agent::Conversation expected_first = first;
+  expected_first.title = u"Updated";
+  const Agent* agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  // Update subtitle, then clear it to empty.
+  AgentService::ConversationUpdate subtitle_update;
+  subtitle_update.subtitle = u"New details";
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          subtitle_update));
+  EXPECT_EQ(2, observer.change_count());
+  expected_first.subtitle = u"New details";
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  AgentService::ConversationUpdate clear_subtitle;
+  clear_subtitle.subtitle = u"";
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          clear_subtitle));
+  EXPECT_EQ(3, observer.change_count());
+  expected_first.subtitle = u"";
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  // Clearing an already-empty subtitle does not notify.
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          clear_subtitle));
+  EXPECT_EQ(3, observer.change_count());
+
+  // Update status only.
+  AgentService::ConversationUpdate status_update;
+  status_update.status = Agent::Conversation::Status::kOngoing;
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          status_update));
+  EXPECT_EQ(4, observer.change_count());
+  expected_first.status = Agent::Conversation::Status::kOngoing;
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  // Update last_activity_time only.
+  AgentService::ConversationUpdate time_update;
+  time_update.last_activity_time =
+      base::Time::FromMillisecondsSinceUnixEpoch(5000);
+  EXPECT_TRUE(
+      service->UpdateConversation(agent_extension->id(), "first", time_update));
+  EXPECT_EQ(5, observer.change_count());
+  expected_first.last_activity_time =
+      base::Time::FromMillisecondsSinceUnixEpoch(5000);
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  // Update multiple fields together in a single notification.
+  AgentService::ConversationUpdate multi_update;
+  multi_update.title = u"Final";
+  multi_update.subtitle = u"Summary";
+  multi_update.status = Agent::Conversation::Status::kFinished;
+  multi_update.last_activity_time =
+      base::Time::FromMillisecondsSinceUnixEpoch(9000);
+  EXPECT_TRUE(service->UpdateConversation(agent_extension->id(), "first",
+                                          std::move(multi_update)));
+  EXPECT_EQ(6, observer.change_count());
+  expected_first.title = u"Final";
+  expected_first.subtitle = u"Summary";
+  expected_first.status = Agent::Conversation::Status::kFinished;
+  expected_first.last_activity_time =
+      base::Time::FromMillisecondsSinceUnixEpoch(9000);
+  expected_first.unseen = true;
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+}
+
+TEST_F(AgentServiceTest, SetConversationsPreservesActiveTask) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+
+  Agent::Conversation::Task task;
+  task.title = u"Book flights";
+  task.description = u"Compare flight prices";
+  task.permissions.allowed_read_tabs = {tabs::TabHandle(1), tabs::TabHandle(2)};
+  task.permissions.allowed_write_tabs = {tabs::TabHandle(2)};
+  task.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://example.com")),
+      url::Origin::Create(GURL("https://chromium.org")),
+  };
+
+  Agent::Conversation first;
+  first.id = "first";
+  first.title = u"First";
+  first.active_task = task;
+
+  Agent::Conversation second;
+  second.id = "second";
+  second.title = u"Second";
+
+  ASSERT_TRUE(
+      service->SetConversations(agent_extension->id(), {first, second}));
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  // Replacing with an incoming conversation that leaves `active_task` unset
+  // preserves the existing task and does not notify when nothing else changed.
+  Agent::Conversation first_without_task;
+  first_without_task.id = "first";
+  first_without_task.title = u"First";
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(),
+                                        {first_without_task, second}));
+  EXPECT_EQ(0, observer.change_count());
+  const Agent* agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->conversations, testing::ElementsAre(first, second));
+
+  // Updating other fields while leaving `active_task` unset notifies and
+  // preserves the existing task and its permissions.
+  Agent::Conversation first_updated;
+  first_updated.id = "first";
+  first_updated.title = u"First updated";
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(),
+                                        {first_updated, second}));
+  EXPECT_EQ(1, observer.change_count());
+  Agent::Conversation expected_first = first_updated;
+  expected_first.active_task = task;
+  EXPECT_THAT(agent->conversations,
+              testing::ElementsAre(expected_first, second));
+
+  // Removing a conversation drops its active task; re-adding the same ID
+  // starts with no active task.
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(), {second}));
+  EXPECT_EQ(2, observer.change_count());
+  EXPECT_THAT(agent->conversations, testing::ElementsAre(second));
+
+  EXPECT_TRUE(service->SetConversations(agent_extension->id(),
+                                        {first_without_task, second}));
+  EXPECT_EQ(3, observer.change_count());
+  ASSERT_EQ(2u, agent->conversations.size());
+  EXPECT_EQ(std::nullopt, agent->conversations[0].active_task);
+}
+
+TEST_F(AgentServiceTest, StartTask) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"first", "second"});
+  const Agent* agent = service->GetAgent(id);
+  ASSERT_NE(nullptr, agent);
+  ASSERT_EQ(2u, agent->conversations.size());
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  const Agent::Conversation::Task first_task = MakeSampleTask();
+
+  EXPECT_FALSE(service->StartTask("unknown-extension-id", "first", first_task));
+  EXPECT_FALSE(service->StartTask(id, "missing", first_task));
+  EXPECT_EQ(0, observer.change_count());
+  EXPECT_EQ(std::nullopt, agent->conversations[0].active_task);
+  EXPECT_EQ(std::nullopt, agent->conversations[1].active_task);
+
+  EXPECT_TRUE(service->StartTask(id, "first", first_task));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(first_task, agent->conversations[0].active_task);
+  EXPECT_EQ(std::nullopt, agent->conversations[1].active_task);
+
+  // Starting a task while one is already active fails without replacing it.
+  Agent::Conversation::Task second_task;
+  second_task.title = u"Order groceries";
+  EXPECT_FALSE(service->StartTask(id, "first", second_task));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(first_task, agent->conversations[0].active_task);
+}
+
+TEST_F(AgentServiceTest, UpdateTaskPermissions) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"first"});
+  const Agent* agent = service->GetAgent(id);
+  ASSERT_NE(nullptr, agent);
+  ASSERT_EQ(1u, agent->conversations.size());
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  Agent::Conversation::Permissions updated_permissions;
+  updated_permissions.allowed_read_tabs = {tabs::TabHandle(3)};
+  updated_permissions.allowed_write_tabs = {tabs::TabHandle(4)};
+  updated_permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://chromium.org")),
+  };
+
+  EXPECT_FALSE(service->UpdateTaskPermissions("unknown-extension-id", "first",
+                                              updated_permissions));
+  EXPECT_FALSE(
+      service->UpdateTaskPermissions(id, "missing", updated_permissions));
+  EXPECT_FALSE(
+      service->UpdateTaskPermissions(id, "first", updated_permissions));
+  EXPECT_EQ(0, observer.change_count());
+  EXPECT_EQ(std::nullopt, agent->conversations[0].active_task);
+
+  const Agent::Conversation::Task task = MakeSampleTask();
+  ASSERT_TRUE(service->StartTask(id, "first", task));
+  EXPECT_EQ(1, observer.change_count());
+
+  // Updating with equal permissions succeeds without notifying.
+  EXPECT_TRUE(service->UpdateTaskPermissions(id, "first", task.permissions));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(task, agent->conversations[0].active_task);
+
+  // Updating with different permissions replaces them and preserves metadata.
+  EXPECT_TRUE(service->UpdateTaskPermissions(id, "first", updated_permissions));
+  EXPECT_EQ(2, observer.change_count());
+  ASSERT_TRUE(agent->conversations[0].active_task.has_value());
+  EXPECT_EQ(task.title, agent->conversations[0].active_task->title);
+  EXPECT_EQ(task.description, agent->conversations[0].active_task->description);
+  EXPECT_EQ(updated_permissions,
+            agent->conversations[0].active_task->permissions);
+}
+
+TEST_F(AgentServiceTest, StopTask) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"first"});
+  const Agent* agent = service->GetAgent(id);
+  ASSERT_NE(nullptr, agent);
+  ASSERT_EQ(1u, agent->conversations.size());
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  EXPECT_FALSE(service->StopTask("unknown-extension-id", "first"));
+  EXPECT_FALSE(service->StopTask(id, "missing"));
+  EXPECT_FALSE(service->StopTask(id, "first"));
+  EXPECT_EQ(0, observer.change_count());
+
+  ASSERT_TRUE(service->StartTask(id, "first", MakeSampleTask()));
+  EXPECT_EQ(1, observer.change_count());
+
+  EXPECT_TRUE(service->StopTask(id, "first"));
+  EXPECT_EQ(2, observer.change_count());
+  EXPECT_EQ(std::nullopt, agent->conversations[0].active_task);
+
+  // A new task can start on the same conversation after stopping the old one.
+  Agent::Conversation::Task next_task;
+  next_task.title = u"Plan itinerary";
+  next_task.description = u"Draft a 3-day schedule";
+  EXPECT_TRUE(service->StartTask(id, "first", next_task));
+  EXPECT_EQ(3, observer.change_count());
+  EXPECT_EQ(next_task, agent->conversations[0].active_task);
+}
+
+TEST_F(AgentServiceTest, SetShortcuts) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  EXPECT_FALSE(service->SetShortcuts("unknown-extension-id", {}));
+  EXPECT_EQ(0, observer.change_count());
+
+  Agent::Shortcut first;
+  first.id = "first";
+  first.title = u"First";
+  EXPECT_TRUE(service->SetShortcuts(agent_extension->id(), {first}));
+  EXPECT_EQ(1, observer.change_count());
+  const Agent* agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->shortcuts, testing::ElementsAre(testing::Field(
+                                    &Agent::Shortcut::title, u"First")));
+
+  // Setting the same shortcuts again succeeds without notifying.
+  EXPECT_TRUE(service->SetShortcuts(agent_extension->id(), {first}));
+  EXPECT_EQ(1, observer.change_count());
+
+  Agent::Shortcut second;
+  second.id = "second";
+  second.title = u"Second";
+  EXPECT_TRUE(service->SetShortcuts(agent_extension->id(), {second}));
+  EXPECT_EQ(2, observer.change_count());
+  agent = service->GetAgent(agent_extension->id());
+  ASSERT_NE(nullptr, agent);
+  EXPECT_THAT(agent->shortcuts, testing::ElementsAre(testing::Field(
+                                    &Agent::Shortcut::title, u"Second")));
+}
+
+TEST_F(AgentServiceTest, NotifyFlyoutAction) {
+  using FlyoutAction = AgentService::FlyoutAction;
+  class FlyoutObserver : public AgentService::Observer {
+   public:
+    void OnAgentsChanged() override {}
+    void OnFlyoutAction(const extensions::ExtensionId& extension_id,
+                        const FlyoutAction& action) override {
+      actions.emplace_back(extension_id, action.type, action.id);
+    }
+    std::vector<
+        std::tuple<extensions::ExtensionId, FlyoutAction::Type, std::string>>
+        actions;
+  };
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+  const extensions::ExtensionId& id = agent_extension->id();
+  Agent::Conversation conversation;
+  conversation.id = "c";
+  service->SetConversations(id, {conversation});
+  Agent::Shortcut shortcut;
+  shortcut.id = "s";
+  service->SetShortcuts(id, {shortcut});
+
+  FlyoutObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kNewConversation}));
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kChatAboutTab, .tab_id = 1}));
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kOpenConversation, .id = "c"}));
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kOpenShortcut, .id = "s"}));
+  // Unknown agents and IDs are ignored.
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      {.type = FlyoutAction::Type::kNewConversation}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kOpenConversation, .id = "s"}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kOpenShortcut, .id = "c"}));
+  // Fields that the action's type doesn't use are rejected.
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kNewConversation, .id = "c"}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kChatAboutTab, .id = "c", .tab_id = 1}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kNewConversation, .tab_id = 1}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id,
+      {.type = FlyoutAction::Type::kOpenConversation, .id = "c", .tab_id = 1}));
+  EXPECT_FALSE(service->NotifyFlyoutAction(
+      id, {.type = FlyoutAction::Type::kOpenShortcut, .id = "s", .tab_id = 1}));
+
+  EXPECT_THAT(
+      observer.actions,
+      testing::ElementsAre(
+          std::make_tuple(id, FlyoutAction::Type::kNewConversation, ""),
+          std::make_tuple(id, FlyoutAction::Type::kChatAboutTab, ""),
+          std::make_tuple(id, FlyoutAction::Type::kOpenConversation, "c"),
+          std::make_tuple(id, FlyoutAction::Type::kOpenShortcut, "s")));
+}
+
+TEST_F(AgentServiceTest, LoadsExtensionIcon) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  base::ScopedTempDir extension_dir;
+  ASSERT_TRUE(extension_dir.CreateUniqueTempDir());
+  scoped_refptr<base::RefCountedMemory> png_bytes =
+      gfx::test::CreatePNGBytes(128);
+  ASSERT_TRUE(base::WriteFile(extension_dir.GetPath().AppendASCII("icon.png"),
+                              *png_bytes));
+
+  scoped_refptr<const extensions::Extension> extension =
+      extensions::ExtensionBuilder("Agent With Icon")
+          .SetPath(extension_dir.GetPath())
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("icons", base::DictValue().Set("128", "icon.png"))
+          .Build();
+  LoadExtension(extension);
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(Agent::GetPlaceholderIcon(), service->agents()[0].icon);
+  EXPECT_EQ(1, observer.change_count());
+
+  ASSERT_TRUE(
+      base::test::RunUntil([&]() { return observer.change_count() == 2; }));
+  const ui::ImageModel& icon = service->agents()[0].icon;
+  EXPECT_NE(Agent::GetPlaceholderIcon(), icon);
+  EXPECT_TRUE(icon.IsImage());
+  EXPECT_EQ(gfx::Size(16, 16), icon.Size());
+}
+
+TEST_F(AgentServiceTest, KeepsPlaceholderIconWhenExtensionHasNoIcons) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  scoped_refptr<const extensions::Extension> extension =
+      extensions::ExtensionBuilder("Agent Without Icon")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(extension);
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(1, observer.change_count());
+
+  WaitForPendingIconLoads();
+  EXPECT_EQ(Agent::GetPlaceholderIcon(), service->agents()[0].icon);
+  EXPECT_EQ(1, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, IgnoresStaleIconAfterReload) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  base::ScopedTempDir extension_dir;
+  ASSERT_TRUE(extension_dir.CreateUniqueTempDir());
+  scoped_refptr<base::RefCountedMemory> png_bytes =
+      gfx::test::CreatePNGBytes(128);
+  ASSERT_TRUE(base::WriteFile(extension_dir.GetPath().AppendASCII("icon.png"),
+                              *png_bytes));
+
+  scoped_refptr<const extensions::Extension> initial =
+      extensions::ExtensionBuilder("Agent With Icon")
+          .SetPath(extension_dir.GetPath())
+          .SetManifestKey("agent", base::DictValue())
+          .SetManifestKey("icons", base::DictValue().Set("128", "icon.png"))
+          .Build();
+  scoped_refptr<const extensions::Extension> reloaded =
+      extensions::ExtensionBuilder("Agent Without Icon")
+          .SetID(initial->id())
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+
+  LoadExtension(initial);
+  UnloadExtension(initial);
+  LoadExtension(reloaded);
+  ASSERT_EQ(1u, service->agents().size());
+  EXPECT_EQ(3, observer.change_count());
+
+  WaitForPendingIconLoads();
+  EXPECT_EQ(Agent::GetPlaceholderIcon(), service->agents()[0].icon);
+  EXPECT_EQ(3, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, AgentGetStatusPriority) {
+  Agent agent("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  EXPECT_EQ(Agent::Status::kIdle, agent.GetStatus());
+
+  // Failed and already-seen completed conversations do not show a status.
+  Agent::Conversation failed;
+  failed.id = "failed";
+  failed.status = Agent::Conversation::Status::kFailed;
+  Agent::Conversation seen_finished;
+  seen_finished.id = "seen";
+  seen_finished.status = Agent::Conversation::Status::kFinished;
+  seen_finished.unseen = false;
+  agent.conversations = {failed, seen_finished};
+  EXPECT_EQ(Agent::Status::kIdle, agent.GetStatus());
+
+  // Unseen completed takes priority over idle.
+  Agent::Conversation unseen_finished;
+  unseen_finished.id = "unseen";
+  unseen_finished.status = Agent::Conversation::Status::kFinished;
+  unseen_finished.unseen = true;
+  agent.conversations.push_back(unseen_finished);
+  EXPECT_EQ(Agent::Status::kUnseenCompleted, agent.GetStatus());
+
+  // Ongoing takes priority over unseen completed.
+  Agent::Conversation ongoing;
+  ongoing.id = "ongoing";
+  ongoing.status = Agent::Conversation::Status::kOngoing;
+  agent.conversations.push_back(ongoing);
+  EXPECT_EQ(Agent::Status::kOngoing, agent.GetStatus());
+
+  // Needs human input takes priority over ongoing and unseen completed.
+  Agent::Conversation needs_input;
+  needs_input.id = "needs_input";
+  needs_input.status = Agent::Conversation::Status::kNeedsHumanInput;
+  agent.conversations.push_back(needs_input);
+  EXPECT_EQ(Agent::Status::kNeedsHumanInput, agent.GetStatus());
+}
+
+TEST_F(AgentServiceTest, TracksAndClearsUnseenCompletedConversations) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+  const extensions::ExtensionId& id = agent_extension->id();
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  EXPECT_FALSE(service->MarkConversationsSeen("unknown-extension-id"));
+  EXPECT_EQ(0, observer.change_count());
+
+  // An ongoing conversation is not unseen.
+  Agent::Conversation conv;
+  conv.id = "c1";
+  conv.title = u"Task";
+  conv.status = Agent::Conversation::Status::kOngoing;
+  conv.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(1000);
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_EQ(1, observer.change_count());
+  ASSERT_EQ(1u, service->GetAgent(id)->conversations.size());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kOngoing, service->GetAgent(id)->GetStatus());
+
+  // Transitioning to kFinished marks the conversation unseen.
+  conv.status = Agent::Conversation::Status::kFinished;
+  conv.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(2000);
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_EQ(2, observer.change_count());
+  EXPECT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kUnseenCompleted,
+            service->GetAgent(id)->GetStatus());
+
+  // Re-sending the same finished conversation keeps it unseen without
+  // notifying again.
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_EQ(2, observer.change_count());
+  EXPECT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+
+  // Marking seen clears unseen and notifies once; calling again is a no-op.
+  EXPECT_TRUE(service->MarkConversationsSeen(id));
+  EXPECT_EQ(3, observer.change_count());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kIdle, service->GetAgent(id)->GetStatus());
+
+  EXPECT_TRUE(service->MarkConversationsSeen(id));
+  EXPECT_EQ(3, observer.change_count());
+
+  // Subsequent SetConversations calls preserve seen state when status and
+  // last_activity_time are unchanged (even if another conversation is added).
+  Agent::Conversation other;
+  other.id = "c2";
+  other.title = u"Other";
+  other.status = Agent::Conversation::Status::kOngoing;
+  other.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(2500);
+  ASSERT_TRUE(service->SetConversations(id, {conv, other}));
+  EXPECT_EQ(4, observer.change_count());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kOngoing, service->GetAgent(id)->GetStatus());
+
+  // Removing the other conversation leaves the already-seen finished one idle.
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_EQ(5, observer.change_count());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kIdle, service->GetAgent(id)->GetStatus());
+
+  // Advancing last_activity_time on the finished conversation marks it unseen
+  // again.
+  conv.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(3000);
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_EQ(6, observer.change_count());
+  EXPECT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kUnseenCompleted,
+            service->GetAgent(id)->GetStatus());
+}
+
+TEST_F(AgentServiceTest, NotifyFlyoutActionMarksOpenedConversationSeen) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+  const extensions::ExtensionId& id = agent_extension->id();
+
+  Agent::Conversation c1;
+  c1.id = "c1";
+  c1.status = Agent::Conversation::Status::kFinished;
+  Agent::Conversation c2;
+  c2.id = "c2";
+  c2.status = Agent::Conversation::Status::kFinished;
+  ASSERT_TRUE(service->SetConversations(id, {c1, c2}));
+  ASSERT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+  ASSERT_TRUE(service->GetAgent(id)->conversations[1].unseen);
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  // Opening c1 marks only c1 as seen and notifies OnAgentsChanged.
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = AgentService::FlyoutAction::Type::kOpenConversation,
+           .id = "c1"}));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_TRUE(service->GetAgent(id)->conversations[1].unseen);
+  EXPECT_EQ(Agent::Status::kUnseenCompleted,
+            service->GetAgent(id)->GetStatus());
+
+  // Opening c2 clears the last unseen conversation.
+  EXPECT_TRUE(service->NotifyFlyoutAction(
+      id, {.type = AgentService::FlyoutAction::Type::kOpenConversation,
+           .id = "c2"}));
+  EXPECT_EQ(2, observer.change_count());
+  EXPECT_FALSE(service->GetAgent(id)->conversations[1].unseen);
+  EXPECT_EQ(Agent::Status::kIdle, service->GetAgent(id)->GetStatus());
+}
+
+TEST_F(AgentServiceTest, UpdateConversationTracksUnseenState) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  scoped_refptr<const extensions::Extension> agent_extension =
+      extensions::ExtensionBuilder("Test Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(agent_extension);
+  const extensions::ExtensionId& id = agent_extension->id();
+
+  Agent::Conversation conv;
+  conv.id = "c1";
+  conv.title = u"Task";
+  conv.status = Agent::Conversation::Status::kOngoing;
+  conv.last_activity_time = base::Time::FromMillisecondsSinceUnixEpoch(1000);
+  ASSERT_TRUE(service->SetConversations(id, {conv}));
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+
+  // Transitioning to kFinished marks the conversation unseen.
+  AgentService::ConversationUpdate finish_update;
+  finish_update.status = Agent::Conversation::Status::kFinished;
+  ASSERT_TRUE(service->UpdateConversation(id, "c1", finish_update));
+  EXPECT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+  EXPECT_EQ(Agent::Status::kUnseenCompleted,
+            service->GetAgent(id)->GetStatus());
+
+  // Marking seen clears unseen; updating title alone keeps it seen.
+  ASSERT_TRUE(service->MarkConversationsSeen(id));
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+
+  AgentService::ConversationUpdate title_update;
+  title_update.title = u"Task renamed";
+  ASSERT_TRUE(service->UpdateConversation(id, "c1", title_update));
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+
+  // Updating last_activity_time on a finished conversation marks it unseen.
+  AgentService::ConversationUpdate activity_update;
+  activity_update.last_activity_time =
+      base::Time::FromMillisecondsSinceUnixEpoch(2000);
+  ASSERT_TRUE(service->UpdateConversation(id, "c1", activity_update));
+  EXPECT_TRUE(service->GetAgent(id)->conversations[0].unseen);
+
+  // Transitioning away from kFinished clears unseen.
+  AgentService::ConversationUpdate ongoing_update;
+  ongoing_update.status = Agent::Conversation::Status::kOngoing;
+  ASSERT_TRUE(service->UpdateConversation(id, "c1", ongoing_update));
+  EXPECT_FALSE(service->GetAgent(id)->conversations[0].unseen);
+}
+
+TEST_F(AgentServiceTest, AutoApprovePermissions) {
+  PrefService* pref_service = profile_.GetPrefs();
+  ASSERT_NE(nullptr, pref_service);
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  EXPECT_FALSE(service->GetAutoApprovePermissions());
+  EXPECT_FALSE(pref_service->GetBoolean(prefs::kAgentsAutoApprovePermissions));
+
+  service->SetAutoApprovePermissions(true);
+  EXPECT_TRUE(service->GetAutoApprovePermissions());
+  EXPECT_TRUE(pref_service->GetBoolean(prefs::kAgentsAutoApprovePermissions));
+
+  pref_service->SetBoolean(prefs::kAgentsAutoApprovePermissions, false);
+  EXPECT_FALSE(service->GetAutoApprovePermissions());
+}
+
+TEST_F(AgentServiceTest, IsTabInAnyActiveTaskWriteSet) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"conv-1"});
+
+  EXPECT_FALSE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(1)));
+  EXPECT_FALSE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(2)));
+
+  ASSERT_TRUE(service->StartTask(id, "conv-1", MakeSampleTask()));
+  EXPECT_FALSE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(1)));
+  EXPECT_TRUE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(2)));
+  EXPECT_FALSE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(3)));
+
+  ASSERT_TRUE(service->StopTask(id, "conv-1"));
+  EXPECT_FALSE(service->IsTabInAnyActiveTaskWriteSet(tabs::TabHandle(2)));
+}
+
+class AgentServiceOriginGatingTest : public AgentServiceTest {
+ protected:
+  AgentServiceOriginGatingTest()
+      : AgentServiceTest({features::kAgents, extensions_features::kApiAgent,
+                          features::kAgentsOriginGating}) {}
+};
+
+TEST_F(AgentServiceOriginGatingTest, IsNavigationAllowedPredicateOrdering) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"conv-1"});
+  const tabs::TabHandle kWriteTab(2);
+  ASSERT_TRUE(service->StartTask(id, "conv-1", MakeSampleTask()));
+
+  // about:blank is always allowed.
+  EXPECT_TRUE(CheckNavigationAllowed(
+      service, kWriteTab, GURL("https://other.example/"), GURL("about:blank")));
+
+  // Allowed origin succeeds; other origins and schemes are blocked.
+  EXPECT_TRUE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                     GURL("https://example.com/path")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kWriteTab, GURL(),
+                                     GURL("https://example.com/path")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("https://other.example/path")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL(),
+                                      GURL("https://other.example/path")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("http://example.com/path")));
+
+  // Same-origin http(s) navigations are allowed even when unlisted.
+  EXPECT_TRUE(CheckNavigationAllowed(service, kWriteTab,
+                                     GURL("https://current.example/a"),
+                                     GURL("https://current.example/b")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab,
+                                      GURL("https://current.example/a"),
+                                      GURL("https://other.example/b")));
+
+  // Non-http(s) schemes are blocked before same-origin and allowlist checks.
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab,
+                                      GURL("chrome://settings"),
+                                      GURL("chrome://settings/privacy")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab,
+                                      GURL("https://example.com/"),
+                                      GURL("blob:https://example.com/123")));
+}
+
+TEST_F(AgentServiceOriginGatingTest,
+       IsNavigationAllowedAutoApproveAllowsHttpOnly) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"conv-1"});
+  const tabs::TabHandle kWriteTab(1);
+  Agent::Conversation::Task task;
+  task.permissions.allowed_write_tabs = {kWriteTab};
+  ASSERT_TRUE(service->StartTask(id, "conv-1", task));
+
+  service->SetAutoApprovePermissions(true);
+  EXPECT_TRUE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                     GURL("https://unlisted.example/")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                     GURL("http://unlisted.example/")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("chrome://settings/")));
+  EXPECT_FALSE(
+      CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                             GURL("chrome-extension://abcdef/a.html")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("file:///tmp/test.html")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("data:text/html,hello")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab,
+                                      GURL("https://unlisted.example/"),
+                                      GURL("blob:https://unlisted.example/1")));
+
+  // Decisions are not cached when auto-approve is turned back off.
+  service->SetAutoApprovePermissions(false);
+  EXPECT_FALSE(CheckNavigationAllowed(service, kWriteTab, GURL("about:blank"),
+                                      GURL("https://unlisted.example/")));
+}
+
+TEST_F(AgentServiceOriginGatingTest,
+       IsNavigationAllowedUnionsActiveWriteTasksLive) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id1 =
+      LoadAgentWithConversations(service, {"conv-1", "conv-2", "conv-3"});
+  scoped_refptr<const extensions::Extension> ext2 =
+      extensions::ExtensionBuilder("Second Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(ext2);
+  Agent::Conversation conv_other;
+  conv_other.id = "other-conv";
+  ASSERT_TRUE(service->SetConversations(ext2->id(), {conv_other}));
+
+  const tabs::TabHandle kTab(1);
+  const tabs::TabHandle kOtherTab(2);
+
+  Agent::Conversation::Task task1;
+  task1.permissions.allowed_write_tabs = {kTab};
+  task1.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://a.example"))};
+  ASSERT_TRUE(service->StartTask(id1, "conv-1", task1));
+
+  // Read-only access to `kTab` must not grant its origins.
+  Agent::Conversation::Task read_only_task;
+  read_only_task.permissions.allowed_read_tabs = {kTab};
+  read_only_task.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://read-only.example"))};
+  ASSERT_TRUE(service->StartTask(id1, "conv-2", read_only_task));
+
+  // Write access to a different tab must not grant its origins to `kTab`.
+  Agent::Conversation::Task other_tab_task;
+  other_tab_task.permissions.allowed_write_tabs = {kOtherTab};
+  other_tab_task.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://other-tab.example"))};
+  ASSERT_TRUE(service->StartTask(id1, "conv-3", other_tab_task));
+
+  Agent::Conversation::Task task2;
+  task2.permissions.allowed_write_tabs = {kTab};
+  task2.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://b.example"))};
+  ASSERT_TRUE(service->StartTask(ext2->id(), "other-conv", task2));
+
+  EXPECT_TRUE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                     GURL("https://a.example/")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                     GURL("https://b.example/")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                      GURL("https://read-only.example/")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                      GURL("https://other-tab.example/")));
+
+  // Updating permissions or stopping a task takes effect immediately.
+  Agent::Conversation::Permissions updated;
+  updated.allowed_write_tabs = {kTab};
+  updated.allowed_origins = {url::Origin::Create(GURL("https://c.example"))};
+  ASSERT_TRUE(service->UpdateTaskPermissions(id1, "conv-1", updated));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                      GURL("https://a.example/")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                     GURL("https://c.example/")));
+
+  ASSERT_TRUE(service->StopTask(ext2->id(), "other-conv"));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kTab, GURL("about:blank"),
+                                      GURL("https://b.example/")));
+}
+
+TEST_F(AgentServiceOriginGatingTest,
+       IsNavigationAllowedReturnsFalseAfterShutdown) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  service->SetAutoApprovePermissions(true);
+
+  static_cast<KeyedService*>(service)->Shutdown();
+
+  EXPECT_FALSE(CheckNavigationAllowed(service, tabs::TabHandle(1),
+                                      GURL("about:blank"),
+                                      GURL("https://example.com/")));
+}
+
+TEST_F(AgentServiceOriginGatingTest,
+       IsNavigationAllowedBlocksWhileActuationPaused) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  service->SetAutoApprovePermissions(true);
+
+  const tabs::TabHandle kPausedTab(1);
+  const tabs::TabHandle kOtherTab(2);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"});
+  Agent::Conversation::Task task;
+  task.permissions.allowed_write_tabs = {kPausedTab, kOtherTab};
+  task.permissions.allowed_origins = {
+      url::Origin::Create(GURL("https://allowed.example"))};
+  ASSERT_TRUE(service->StartTask(id, "c1", task));
+
+  EXPECT_TRUE(CheckNavigationAllowed(service, kPausedTab,
+                                     GURL("https://allowed.example/start"),
+                                     GURL("https://allowed.example/next")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kPausedTab, GURL("about:blank"),
+                                     GURL("https://other.example/")));
+
+  // Pausing actuation on `kPausedTab` rejects all API-initiated navigations on
+  // that tab (allowed origin, auto-approve, same-origin, and `about:blank`),
+  // while leaving `kOtherTab` unaffected.
+  ASSERT_TRUE(service->PauseTabActuation(kPausedTab));
+  EXPECT_TRUE(service->IsTabActuationPaused(kPausedTab));
+  EXPECT_FALSE(service->IsTabActuationPaused(kOtherTab));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kPausedTab,
+                                      GURL("https://allowed.example/start"),
+                                      GURL("https://allowed.example/next")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kPausedTab, GURL("about:blank"),
+                                      GURL("https://other.example/")));
+  EXPECT_FALSE(CheckNavigationAllowed(service, kPausedTab,
+                                      GURL("https://allowed.example/start"),
+                                      GURL("about:blank")));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kOtherTab, GURL("about:blank"),
+                                     GURL("https://allowed.example/")));
+
+  // Resuming actuation restores navigation permission.
+  ASSERT_TRUE(service->ResumeTabActuation(kPausedTab));
+  EXPECT_FALSE(service->IsTabActuationPaused(kPausedTab));
+  EXPECT_TRUE(CheckNavigationAllowed(service, kPausedTab,
+                                     GURL("https://allowed.example/start"),
+                                     GURL("https://allowed.example/next")));
+}
+
+TEST_F(AgentServiceTest, SetTabStatesValidationAndAtomicity) {
+  using Activity = Agent::Conversation::Task::TabState;
+  using State = TabActivityState;
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"});
+  auto set_states = [&](base::flat_map<tabs::TabHandle, Activity> states) {
+    return service->SetTabStates(id, "c1", std::move(states));
+  };
+  auto state = [&](tabs::TabHandle tab) {
+    return service->GetTabActivityState(tab);
+  };
+
+  const tabs::TabHandle write_tab(10);
+  const tabs::TabHandle read_tab(20);
+  const tabs::TabHandle unrelated_tab(30);
+
+  EXPECT_EQ(State::kIdle, state(tabs::TabHandle::Null()));
+  EXPECT_EQ(State::kIdle, state(write_tab));
+
+  // Unknown agent, unknown conversation, and missing active task (even with an
+  // empty map) all fail.
+  EXPECT_FALSE(service->SetTabStates("unknown", "c1", {}));
+  EXPECT_FALSE(service->SetTabStates(id, "missing", {}));
+  EXPECT_FALSE(set_states({}));
+  EXPECT_FALSE(set_states({{read_tab, Activity::kReading}}));
+  EXPECT_FALSE(set_states({{write_tab, Activity::kWorking}}));
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  // StartTask clears any pre-populated `tab_states` on the incoming Task;
+  // write tabs default to kWorking and read-only tabs stay kIdle.
+  Agent::Conversation::Task task = MakeTask({write_tab}, {read_tab});
+  task.tab_states = {{tabs::TabHandle::Null(), Activity::kReading},
+                     {write_tab, Activity::kPaused},
+                     {read_tab, Activity::kReading}};
+  ASSERT_TRUE(service->StartTask(id, "c1", std::move(task)));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(State::kWorking, state(write_tab));
+  EXPECT_EQ(State::kIdle, state(read_tab));
+
+  // Null handles, unpermitted reading, read-only working/paused, and mixed
+  // batches fail atomically without mutating state or notifying observers.
+  EXPECT_FALSE(set_states({{tabs::TabHandle::Null(), Activity::kReading}}));
+  EXPECT_FALSE(set_states({{unrelated_tab, Activity::kReading}}));
+  EXPECT_FALSE(set_states(
+      {{write_tab, Activity::kPaused}, {read_tab, Activity::kWorking}}));
+  EXPECT_FALSE(set_states({{read_tab, Activity::kPaused}}));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(State::kWorking, state(write_tab));
+  EXPECT_EQ(State::kIdle, state(read_tab));
+}
+
+TEST_F(AgentServiceTest, SetTabStatesOverridesAndUserPause) {
+  using Activity = Agent::Conversation::Task::TabState;
+  using State = TabActivityState;
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"});
+  auto set_states = [&](base::flat_map<tabs::TabHandle, Activity> states) {
+    return service->SetTabStates(id, "c1", std::move(states));
+  };
+  auto state = [&](tabs::TabHandle tab) {
+    return service->GetTabActivityState(tab);
+  };
+
+  const tabs::TabHandle write1(10);
+  const tabs::TabHandle write2(20);
+  const tabs::TabHandle read_tab(30);
+
+  // Pause and resume fail on idle tabs.
+  EXPECT_FALSE(service->PauseTabActuation(write1));
+  EXPECT_FALSE(service->ResumeTabActuation(write1));
+
+  ASSERT_TRUE(
+      service->StartTask(id, "c1", MakeTask({write1, write2}, {read_tab})));
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  // Explicit overrides apply per tab while omitted write tabs keep defaulting
+  // to kWorking; repeating identical overrides does not re-notify.
+  ASSERT_TRUE(set_states(
+      {{write2, Activity::kPaused}, {read_tab, Activity::kReading}}));
+  EXPECT_EQ(1, observer.change_count());
+  EXPECT_EQ(State::kWorking, state(write1));
+  EXPECT_EQ(State::kPausedByAgent, state(write2));
+  EXPECT_EQ(State::kReading, state(read_tab));
+
+  ASSERT_TRUE(set_states(
+      {{write2, Activity::kPaused}, {read_tab, Activity::kReading}}));
+  EXPECT_EQ(1, observer.change_count());
+
+  // Write-permitted tabs may also report kReading; passing {} resets overrides
+  // to permission defaults (write -> kWorking, read -> kIdle).
+  ASSERT_TRUE(set_states({{write1, Activity::kReading}}));
+  EXPECT_EQ(State::kReading, state(write1));
+  EXPECT_EQ(State::kWorking, state(write2));
+  EXPECT_EQ(State::kIdle, state(read_tab));
+  EXPECT_FALSE(service->PauseTabActuation(write1));
+
+  ASSERT_TRUE(set_states({}));
+  EXPECT_EQ(State::kWorking, state(write1));
+  EXPECT_EQ(State::kWorking, state(write2));
+  EXPECT_EQ(State::kIdle, state(read_tab));
+
+  // User pause rejects kPausedByAgent, accepts kWorking (notifying once;
+  // repeating is a no-op), stays kPausedByUser across SetTabStates updates,
+  // and reveals the current override on resume (notifying once; repeating is a
+  // no-op).
+  ASSERT_TRUE(set_states({{write2, Activity::kPaused}}));
+  const int count_before_pause = observer.change_count();
+  EXPECT_FALSE(service->PauseTabActuation(write2));
+  EXPECT_EQ(count_before_pause, observer.change_count());
+
+  ASSERT_TRUE(service->PauseTabActuation(write1));
+  EXPECT_EQ(count_before_pause + 1, observer.change_count());
+  EXPECT_EQ(State::kPausedByUser, state(write1));
+  EXPECT_FALSE(service->PauseTabActuation(write1));
+  EXPECT_EQ(count_before_pause + 1, observer.change_count());
+
+  ASSERT_TRUE(set_states({{write1, Activity::kReading}}));
+  EXPECT_EQ(State::kPausedByUser, state(write1));
+  ASSERT_TRUE(set_states({{write1, Activity::kPaused}}));
+  EXPECT_EQ(State::kPausedByUser, state(write1));
+
+  const int count_before_resume = observer.change_count();
+  ASSERT_TRUE(service->ResumeTabActuation(write1));
+  EXPECT_EQ(count_before_resume + 1, observer.change_count());
+  EXPECT_EQ(State::kPausedByAgent, state(write1));
+  EXPECT_FALSE(service->ResumeTabActuation(write1));
+  EXPECT_EQ(count_before_resume + 1, observer.change_count());
+}
+
+TEST_F(AgentServiceTest, TabStatesPruningAcrossPermissionsAndTaskLifecycle) {
+  using Activity = Agent::Conversation::Task::TabState;
+  using State = TabActivityState;
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"});
+  auto set_states = [&](base::flat_map<tabs::TabHandle, Activity> states) {
+    return service->SetTabStates(id, "c1", std::move(states));
+  };
+  auto state = [&](tabs::TabHandle tab) {
+    return service->GetTabActivityState(tab);
+  };
+
+  const tabs::TabHandle tab1(10);
+  const tabs::TabHandle tab2(20);
+  const tabs::TabHandle tab3(30);
+  ASSERT_TRUE(service->StartTask(id, "c1", MakeTask({tab1, tab2})));
+  ASSERT_TRUE(service->PauseTabActuation(tab1));
+  ASSERT_TRUE(
+      set_states({{tab1, Activity::kPaused}, {tab2, Activity::kReading}}));
+  EXPECT_EQ(State::kPausedByUser, state(tab1));
+  EXPECT_EQ(State::kReading, state(tab2));
+
+  // Downgrading tab1 and tab2 to read-only prunes tab1's kPaused + user pause
+  // (to kIdle), preserves tab2's kReading, and newly added write tab3 defaults
+  // to kWorking. Re-adding tab1 to allowed_write_tabs starts cleanly in
+  // kWorking rather than stale kPausedByUser.
+  Agent::Conversation::Permissions updated;
+  updated.allowed_read_tabs = {tab1, tab2};
+  updated.allowed_write_tabs = {tab3};
+  ASSERT_TRUE(service->UpdateTaskPermissions(id, "c1", updated));
+  EXPECT_EQ(State::kIdle, state(tab1));
+  EXPECT_EQ(State::kReading, state(tab2));
+  EXPECT_EQ(State::kWorking, state(tab3));
+  const base::flat_map<tabs::TabHandle, Activity> expected_after_update = {
+      {tab2, Activity::kReading}};
+  EXPECT_EQ(expected_after_update,
+            service->GetAgent(id)->conversations[0].active_task->tab_states);
+
+  updated.allowed_write_tabs = {tab1, tab3};
+  ASSERT_TRUE(service->UpdateTaskPermissions(id, "c1", updated));
+  EXPECT_EQ(State::kWorking, state(tab1));
+
+  // SetConversations preserves active_task overrides when incoming active_task
+  // is unset, and prunes unpermitted tab_states when an active_task is passed.
+  Agent::Conversation c1_renamed;
+  c1_renamed.id = "c1";
+  c1_renamed.title = u"Renamed";
+  ASSERT_TRUE(service->SetConversations(id, {c1_renamed}));
+  EXPECT_EQ(State::kReading, state(tab2));
+  EXPECT_EQ(State::kWorking, state(tab3));
+
+  Agent::Conversation c1_with_task;
+  c1_with_task.id = "c1";
+  c1_with_task.active_task = MakeTask({tab3}, {tab2});
+  c1_with_task.active_task->tab_states = {{tab1, Activity::kReading},
+                                          {tab2, Activity::kPaused},
+                                          {tab3, Activity::kPaused}};
+  ASSERT_TRUE(service->SetConversations(id, {c1_with_task}));
+  EXPECT_EQ(State::kIdle, state(tab1));
+  EXPECT_EQ(State::kIdle, state(tab2));
+  EXPECT_EQ(State::kPausedByAgent, state(tab3));
+  const base::flat_map<tabs::TabHandle, Activity> expected_after_set = {
+      {tab3, Activity::kPaused}};
+  EXPECT_EQ(expected_after_set,
+            service->GetAgent(id)->conversations[0].active_task->tab_states);
+
+  // StopTask clears all task states (including kReading) and user pauses.
+  ASSERT_TRUE(
+      set_states({{tab2, Activity::kReading}, {tab3, Activity::kWorking}}));
+  ASSERT_TRUE(service->PauseTabActuation(tab3));
+  ASSERT_TRUE(service->StopTask(id, "c1"));
+  EXPECT_EQ(State::kIdle, state(tab2));
+  EXPECT_EQ(State::kIdle, state(tab3));
+
+  // Removing a conversation via SetConversations prunes user pause so
+  // re-adding it and starting a task begins in kWorking.
+  ASSERT_TRUE(service->StartTask(id, "c1", MakeTask({tab3})));
+  ASSERT_TRUE(service->PauseTabActuation(tab3));
+  EXPECT_EQ(State::kPausedByUser, state(tab3));
+  ASSERT_TRUE(service->SetConversations(id, {}));
+  EXPECT_EQ(State::kIdle, state(tab3));
+
+  Agent::Conversation c1_restored;
+  c1_restored.id = "c1";
+  ASSERT_TRUE(service->SetConversations(id, {c1_restored}));
+  ASSERT_TRUE(service->StartTask(id, "c1", MakeTask({tab3})));
+  EXPECT_EQ(State::kWorking, state(tab3));
+
+  // Unloading the agent extension prunes user pause.
+  ASSERT_TRUE(service->PauseTabActuation(tab3));
+  EXPECT_EQ(State::kPausedByUser, state(tab3));
+  scoped_refptr<const extensions::Extension> extension =
+      extensions::ExtensionRegistry::Get(&profile_)
+          ->enabled_extensions()
+          .GetByID(id);
+  ASSERT_TRUE(extension);
+  UnloadExtension(extension);
+  EXPECT_EQ(State::kIdle, state(tab3));
+}
+
+TEST_F(AgentServiceTest, TabActivityStatePrecedenceAcrossAgents) {
+  using Activity = Agent::Conversation::Task::TabState;
+  using State = TabActivityState;
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id_a =
+      LoadAgentWithConversations(service, {"c1", "c1_second"}, "Agent A");
+  const extensions::ExtensionId id_b =
+      LoadAgentWithConversations(service, {"c2"}, "Agent B");
+  ASSERT_NE(id_a, id_b);
+
+  const tabs::TabHandle tab(42);
+
+  // Precedence ladder: kPausedByAgent < kReading < kWorking < kPausedByUser
+  // across both multiple conversations of one agent and multiple agents.
+  ASSERT_TRUE(service->StartTask(id_b, "c2", MakeTask({tab})));
+  ASSERT_TRUE(service->SetTabStates(id_b, "c2", {{tab, Activity::kPaused}}));
+  EXPECT_EQ(State::kPausedByAgent, service->GetTabActivityState(tab));
+
+  ASSERT_TRUE(service->StartTask(id_a, "c1", MakeTask({}, {tab})));
+  ASSERT_TRUE(service->SetTabStates(id_a, "c1", {{tab, Activity::kReading}}));
+  EXPECT_EQ(State::kReading, service->GetTabActivityState(tab));
+
+  ASSERT_TRUE(service->StartTask(id_a, "c1_second", MakeTask({tab})));
+  EXPECT_EQ(State::kWorking, service->GetTabActivityState(tab));
+
+  ASSERT_TRUE(service->PauseTabActuation(tab));
+  EXPECT_EQ(State::kPausedByUser, service->GetTabActivityState(tab));
+
+  // Tab-scoped user pause persists while Agent B retains write access even
+  // after Agent A stops its write task, revealing the next-highest active
+  // state on resume.
+  ASSERT_TRUE(service->StopTask(id_a, "c1_second"));
+  EXPECT_EQ(State::kPausedByUser, service->GetTabActivityState(tab));
+
+  ASSERT_TRUE(service->ResumeTabActuation(tab));
+  EXPECT_EQ(State::kReading, service->GetTabActivityState(tab));
+
+  ASSERT_TRUE(service->StopTask(id_a, "c1"));
+  EXPECT_EQ(State::kPausedByAgent, service->GetTabActivityState(tab));
+}
+
+TEST_F(AgentServiceTest, GetAgentForTabGroup) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+
+  const tabs::TabCollectionHandle group_a(101);
+  const tabs::TabCollectionHandle group_b(202);
+  const tabs::TabCollectionHandle unknown_group(303);
+
+  EXPECT_EQ(nullptr,
+            service->GetAgentForTabGroup(tabs::TabCollectionHandle::Null()));
+  EXPECT_EQ(nullptr, service->GetAgentForTabGroup(group_a));
+
+  const extensions::ExtensionId id_a =
+      LoadAgentWithConversations(service, {"c1", "c2"}, "Agent A");
+  const extensions::ExtensionId id_b =
+      LoadAgentWithConversations(service, {"c3"}, "Agent B");
+
+  Agent::Conversation c1;
+  c1.id = "c1";
+  c1.tab_group_handle = group_a;
+  Agent::Conversation c2;
+  c2.id = "c2";
+  ASSERT_TRUE(service->SetConversations(id_a, {c1, c2}));
+
+  Agent::Conversation c3;
+  c3.id = "c3";
+  c3.tab_group_handle = group_b;
+  ASSERT_TRUE(service->SetConversations(id_b, {c3}));
+
+  EXPECT_EQ(nullptr,
+            service->GetAgentForTabGroup(tabs::TabCollectionHandle::Null()));
+  EXPECT_EQ(nullptr, service->GetAgentForTabGroup(unknown_group));
+  EXPECT_EQ(service->GetAgent(id_a), service->GetAgentForTabGroup(group_a));
+  EXPECT_EQ(service->GetAgent(id_b), service->GetAgentForTabGroup(group_b));
+
+  // Dropping the conversation disassociates the tab group.
+  ASSERT_TRUE(service->SetConversations(id_a, {c2}));
+  EXPECT_EQ(nullptr, service->GetAgentForTabGroup(group_a));
+  EXPECT_EQ(service->GetAgent(id_b), service->GetAgentForTabGroup(group_b));
+
+  // Unloading the extension disassociates its tab groups.
+  scoped_refptr<const extensions::Extension> extension_b =
+      extensions::ExtensionRegistry::Get(&profile_)
+          ->enabled_extensions()
+          .GetByID(id_b);
+  ASSERT_TRUE(extension_b);
+  UnloadExtension(extension_b);
+  EXPECT_EQ(nullptr, service->GetAgentForTabGroup(group_b));
+}
+
+TEST_F(AgentServiceTest, ConversationTabGroupAndStandaloneTabLifecycle) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"});
+
+  const tabs::TabCollectionHandle group(77);
+  const tabs::TabHandle tab1(10);
+  const tabs::TabHandle tab2(20);
+  const tabs::TabHandle unpermitted_tab(30);
+
+  // Incoming standalone tabs without an active task are cleared while
+  // `tab_group_handle` is preserved across metadata updates.
+  Agent::Conversation without_task;
+  without_task.id = "c1";
+  without_task.title = u"Title";
+  without_task.tab_group_handle = group;
+  without_task.standalone_tabs = {tab1};
+  ASSERT_TRUE(service->SetConversations(id, {without_task}));
+  const Agent* agent = service->GetAgent(id);
+  ASSERT_NE(nullptr, agent);
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+  EXPECT_TRUE(agent->conversations[0].standalone_tabs.empty());
+
+  Agent::Conversation metadata_only;
+  metadata_only.id = "c1";
+  metadata_only.title = u"Title";
+  ASSERT_TRUE(service->SetConversations(id, {metadata_only}));
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+
+  // Incoming standalone tabs are pruned to the active task's write set, and
+  // null handles are always rejected. On desktop, syncing an active task also
+  // clears a synthetic (non-existent) `tab_group_handle`.
+  Agent::Conversation with_task;
+  with_task.id = "c1";
+  with_task.title = u"Title";
+  with_task.tab_group_handle = group;
+  with_task.active_task = MakeTask({tab1, tab2, tabs::TabHandle::Null()});
+  with_task.standalone_tabs = {tab1, tab2, unpermitted_tab,
+                               tabs::TabHandle::Null()};
+  ASSERT_TRUE(service->SetConversations(id, {with_task}));
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+#else
+  EXPECT_EQ(tabs::TabCollectionHandle::Null(),
+            agent->conversations[0].tab_group_handle);
+#endif  // BUILDFLAG(IS_ANDROID)
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(tab1, tab2));
+
+  TestObserver observer;
+  base::ScopedObservation<AgentService, AgentService::Observer> observation(
+      &observer);
+  observation.Observe(service);
+
+  // SetConversations with unset handles preserves standalone_tabs (and
+  // tab_group_handle on Android; desktop live-handle preservation is covered by
+  // StartUpdateAndStopTaskCoordinateDefaultTabGroup) without notifying when
+  // nothing changed.
+  Agent::Conversation unchanged_metadata;
+  unchanged_metadata.id = "c1";
+  unchanged_metadata.title = u"Title";
+  ASSERT_TRUE(service->SetConversations(id, {unchanged_metadata}));
+  EXPECT_EQ(0, observer.change_count());
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+#endif  // BUILDFLAG(IS_ANDROID)
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(tab1, tab2));
+
+  // Replacing active_task in SetConversations does not carry over the previous
+  // task's standalone_tabs.
+  Agent::Conversation replaced_task;
+  replaced_task.id = "c1";
+  replaced_task.title = u"Title";
+  replaced_task.active_task = MakeTask({tab1, tab2});
+  ASSERT_TRUE(service->SetConversations(id, {replaced_task}));
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+#endif  // BUILDFLAG(IS_ANDROID)
+  EXPECT_TRUE(agent->conversations[0].standalone_tabs.empty());
+
+  // Re-attach standalone_tabs for the UpdateTaskPermissions / StopTask checks.
+  ASSERT_TRUE(service->SetConversations(id, {with_task}));
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(tab1, tab2));
+  const int changes_before_update = observer.change_count();
+
+  // UpdateTaskPermissions prunes standalone tabs removed from write access.
+  Agent::Conversation::Permissions updated_permissions;
+  updated_permissions.allowed_read_tabs = {tab1};
+  updated_permissions.allowed_write_tabs = {tab2};
+  ASSERT_TRUE(service->UpdateTaskPermissions(id, "c1", updated_permissions));
+  EXPECT_EQ(changes_before_update + 1, observer.change_count());
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+#endif  // BUILDFLAG(IS_ANDROID)
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(tab2));
+
+  // StopTask clears standalone_tabs while preserving tab_group_handle so the
+  // conversation remains linked to its tab group.
+  ASSERT_TRUE(service->StopTask(id, "c1"));
+  EXPECT_EQ(changes_before_update + 2, observer.change_count());
+#if BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(group, agent->conversations[0].tab_group_handle);
+#endif  // BUILDFLAG(IS_ANDROID)
+  EXPECT_TRUE(agent->conversations[0].standalone_tabs.empty());
+}
+
+#if !BUILDFLAG(IS_ANDROID)
+TEST_F(AgentServiceTest, StartUpdateAndStopTaskCoordinateDefaultTabGroup) {
+  content::RenderViewHostTestEnabler rvh_test_enabler;
+  const tabs::TabModel::PreventFeatureInitializationForTesting prevent;
+
+  testing::NiceMock<MockBrowserWindowInterface> browser;
+  TestTabStripModelDelegate delegate;
+  TabStripModel tab_strip(&delegate, &profile_);
+  ON_CALL(browser, GetProfile()).WillByDefault(testing::Return(&profile_));
+  ON_CALL(std::as_const(browser), GetProfile())
+      .WillByDefault(testing::Return(&profile_));
+  ON_CALL(browser, GetType())
+      .WillByDefault(testing::Return(BrowserWindowInterface::TYPE_NORMAL));
+  ON_CALL(browser, GetTabStripModel())
+      .WillByDefault(testing::Return(&tab_strip));
+  ON_CALL(std::as_const(browser), GetTabStripModel())
+      .WillByDefault(testing::Return(&tab_strip));
+  delegate.SetBrowserWindowInterface(&browser);
+
+  auto append_tab = [&]() -> tabs::TabInterface* {
+    auto tab = std::make_unique<tabs::TabModel>(
+        content::WebContents::Create(
+            content::WebContents::CreateParams(&profile_)),
+        &tab_strip);
+    tabs::TabInterface* raw_tab = tab.get();
+    tab_strip.AppendTab(std::move(tab), /*foreground=*/true);
+    return raw_tab;
+  };
+
+  tabs::TabInterface* tab1 = append_tab();
+  tabs::TabInterface* tab2 = append_tab();
+  tabs::TabInterface* pinned_tab = append_tab();
+  tab_strip.SetTabPinned(tab_strip.GetIndexOfTab(pinned_tab), true);
+
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id =
+      LoadAgentWithConversations(service, {"c1"}, "Travel Agent");
+  Agent::Conversation c1;
+  c1.id = "c1";
+  c1.title = u"Tokyo Trip";
+  ASSERT_TRUE(service->SetConversations(id, {c1}));
+
+  // Starting a task groups eligible write tabs and links the handle on the
+  // conversation.
+  ASSERT_TRUE(service->StartTask(id, "c1", MakeTask({tab1->GetHandle()})));
+  const Agent* agent = service->GetAgent(id);
+  ASSERT_NE(nullptr, agent);
+  const tabs::TabCollectionHandle group_handle =
+      agent->conversations[0].tab_group_handle;
+  EXPECT_NE(tabs::TabCollectionHandle::Null(), group_handle);
+  EXPECT_EQ(agent, service->GetAgentForTabGroup(group_handle));
+  EXPECT_TRUE(agent->conversations[0].standalone_tabs.empty());
+  ASSERT_TRUE(tab1->GetGroup().has_value());
+  TabGroup* group = tab_strip.group_model()->GetTabGroup(*tab1->GetGroup());
+  ASSERT_NE(nullptr, group);
+  EXPECT_EQ(u"Tokyo Trip", group->visual_data()->title());
+
+  // Expanding permissions pulls eligible tabs into the same group and records
+  // ineligible tabs (pinned) in `standalone_tabs`.
+  Agent::Conversation::Permissions expanded;
+  expanded.allowed_write_tabs = {tab1->GetHandle(), tab2->GetHandle(),
+                                 pinned_tab->GetHandle()};
+  ASSERT_TRUE(service->UpdateTaskPermissions(id, "c1", expanded));
+  EXPECT_EQ(group_handle, agent->conversations[0].tab_group_handle);
+  EXPECT_EQ(tab1->GetGroup(), tab2->GetGroup());
+  EXPECT_FALSE(pinned_tab->GetGroup().has_value());
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(pinned_tab->GetHandle()));
+
+  // Replacing conversation metadata via `SetConversations()` preserves the
+  // live `tab_group_handle` and `standalone_tabs`.
+  Agent::Conversation renamed = c1;
+  renamed.title = u"Tokyo Trip Updated";
+  ASSERT_TRUE(service->SetConversations(id, {renamed}));
+  EXPECT_EQ(group_handle, agent->conversations[0].tab_group_handle);
+  EXPECT_THAT(agent->conversations[0].standalone_tabs,
+              testing::UnorderedElementsAre(pinned_tab->GetHandle()));
+
+  // Stopping the task clears `standalone_tabs` and resets coordinator tracking
+  // while keeping the group handle linked for the conversation. Unpinning
+  // `pinned_tab` and starting a follow-up task re-evaluates it and pulls it
+  // into the existing group.
+  ASSERT_TRUE(service->StopTask(id, "c1"));
+  EXPECT_EQ(group_handle, agent->conversations[0].tab_group_handle);
+  EXPECT_EQ(agent, service->GetAgentForTabGroup(group_handle));
+  EXPECT_TRUE(agent->conversations[0].standalone_tabs.empty());
+
+  tab_strip.SetTabPinned(tab_strip.GetIndexOfTab(pinned_tab), false);
+  tabs::TabInterface* tab3 = append_tab();
+  ASSERT_TRUE(service->StartTask(
+      id, "c1", MakeTask({pinned_tab->GetHandle(), tab3->GetHandle()})));
+  EXPECT_EQ(group_handle, agent->conversations[0].tab_group_handle);
+  EXPECT_EQ(tab1->GetGroup(), pinned_tab->GetGroup());
+  EXPECT_EQ(tab1->GetGroup(), tab3->GetGroup());
+
+  // Replacing `active_task` via `SetConversations()` resets coordinator state
+  // so a manually ungrouped tab from the old task joins the group under the
+  // replacement task.
+  tab_strip.RemoveFromGroup({tab_strip.GetIndexOfTab(tab3)});
+  ASSERT_FALSE(tab3->GetGroup().has_value());
+  Agent::Conversation replaced = c1;
+  replaced.active_task = MakeTask({tab3->GetHandle()});
+  replaced.active_task->title = u"Replacement Task";
+  ASSERT_TRUE(service->SetConversations(id, {replaced}));
+  EXPECT_EQ(tab1->GetGroup(), tab3->GetGroup());
+
+  // Default group title falls back to `active_task->title` when
+  // `conversation->title` is empty, and to `agent->title` when both are empty.
+  tabs::TabInterface* tab4 = append_tab();
+  tabs::TabInterface* tab5 = append_tab();
+  Agent::Conversation task_titled;
+  task_titled.id = "c2";
+  task_titled.active_task = MakeTask({tab4->GetHandle()});
+  task_titled.active_task->title = u"Task Fallback Title";
+  Agent::Conversation agent_titled;
+  agent_titled.id = "c3";
+  agent_titled.active_task = MakeTask({tab5->GetHandle()});
+  agent_titled.active_task->title.clear();
+  ASSERT_TRUE(
+      service->SetConversations(id, {replaced, task_titled, agent_titled}));
+  ASSERT_TRUE(tab4->GetGroup().has_value());
+  ASSERT_TRUE(tab5->GetGroup().has_value());
+  EXPECT_EQ(u"Task Fallback Title", tab_strip.group_model()
+                                        ->GetTabGroup(*tab4->GetGroup())
+                                        ->visual_data()
+                                        ->title());
+  EXPECT_EQ(u"Travel Agent", tab_strip.group_model()
+                                 ->GetTabGroup(*tab5->GetGroup())
+                                 ->visual_data()
+                                 ->title());
+
+  tab_strip.CloseAllTabs();
+}
+
+TEST_F(AgentServiceTest, PaneManagerCleansUpOnExtensionUnload) {
+  content::RenderViewHostTestEnabler rvh_test_enabler;
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  AgentPaneManager* pane_manager = service->GetPaneManager();
+  ASSERT_NE(nullptr, pane_manager);
+
+  scoped_refptr<const extensions::Extension> extension =
+      extensions::ExtensionBuilder("Pane Agent")
+          .SetManifestKey("agent", base::DictValue())
+          .Build();
+  LoadExtension(extension);
+
+  CreatePaneOptions options;
+  options.url = GURL("chrome-extension://" + extension->id() + "/panel.html");
+  options.mode = AgentPaneMode::kHidden;
+  auto pane = pane_manager->CreatePane(extension->id(), std::move(options));
+  ASSERT_TRUE(pane.has_value()) << pane.error();
+  EXPECT_EQ(1u, pane_manager->GetPanes(PaneFilter()).size());
+
+  UnloadExtension(extension);
+  EXPECT_TRUE(pane_manager->GetPanes(PaneFilter()).empty());
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
+
+TEST_F(AgentServiceTest, PauseTabActuationEnforcesWriteRevocationAcrossAgents) {
+  AgentService* service = AgentServiceFactory::GetForProfile(&profile_);
+  ASSERT_NE(nullptr, service);
+  const extensions::ExtensionId id_a =
+      LoadAgentWithConversations(service, {"c1"}, "Agent A");
+  const extensions::ExtensionId id_b =
+      LoadAgentWithConversations(service, {"c2"}, "Agent B");
+
+  const tabs::TabHandle kTab(42);
+  ASSERT_TRUE(service->StartTask(id_a, "c1", MakeTask({kTab})));
+  ASSERT_TRUE(service->StartTask(id_b, "c2", MakeTask({kTab}, {kTab})));
+
+  AgentPermissionsManager* manager_a = service->GetPermissionsManager(id_a);
+  AgentPermissionsManager* manager_b = service->GetPermissionsManager(id_b);
+  ASSERT_NE(nullptr, manager_a);
+  ASSERT_NE(nullptr, manager_b);
+
+  auto resolver = base::BindRepeating(
+      [](tabs::TabHandle tab, std::string_view)
+          -> std::optional<NavigableInfo> { return NavigableInfo{.tab = tab}; },
+      kTab);
+  ASSERT_TRUE(manager_a->RegisterSession("sess-a", resolver));
+  ASSERT_TRUE(manager_a->AttachSession("sess-a", "c1"));
+  ASSERT_TRUE(manager_b->RegisterSession("sess-b", resolver));
+  ASSERT_TRUE(manager_b->AttachSession("sess-b", "c2"));
+
+  {
+    base::test::TestFuture<RequestAccessResult> fa;
+    base::test::TestFuture<RequestAccessResult> fb;
+    manager_a->RequestAccess("sess-a", {{"nav-1", TabAccessLevel::kWrite}},
+                             fa.GetCallback());
+    manager_b->RequestAccess("sess-b", {{"nav-1", TabAccessLevel::kWrite}},
+                             fb.GetCallback());
+    EXPECT_TRUE(fa.Take().approved);
+    EXPECT_TRUE(fb.Take().approved);
+  }
+
+  NavigableAccessLevels lowered_a;
+  NavigableAccessLevels lowered_b;
+  manager_a->SetOnAccessChanged(
+      "sess-a",
+      base::BindRepeating(
+          [](NavigableAccessLevels* out, const NavigableAccessLevels& levels,
+             std::optional<std::string>) { *out = levels; },
+          &lowered_a));
+  manager_b->SetOnAccessChanged(
+      "sess-b",
+      base::BindRepeating(
+          [](NavigableAccessLevels* out, const NavigableAccessLevels& levels,
+             std::optional<std::string>) { *out = levels; },
+          &lowered_b));
+
+  // Pausing `kTab` lowers write access to `kRead` across both agents (both
+  // write-only and write+read, since write implies read), keeps `kRead`
+  // allowed, and rejects new `kWrite` requests until resumed.
+  ASSERT_TRUE(service->PauseTabActuation(kTab));
+  EXPECT_EQ(lowered_a,
+            (NavigableAccessLevels{{"nav-1", TabAccessLevel::kRead}}));
+  EXPECT_EQ(lowered_b,
+            (NavigableAccessLevels{{"nav-1", TabAccessLevel::kRead}}));
+  EXPECT_EQ(manager_a->GetGrantedAccessForTesting("sess-a"),
+            (NavigableAccessLevels{{"nav-1", TabAccessLevel::kRead}}));
+  EXPECT_EQ(manager_b->GetGrantedAccessForTesting("sess-b"),
+            (NavigableAccessLevels{{"nav-1", TabAccessLevel::kRead}}));
+
+  {
+    base::test::TestFuture<RequestAccessResult> ra;
+    base::test::TestFuture<RequestAccessResult> rb;
+    manager_a->RequestAccess("sess-a", {{"nav-1", TabAccessLevel::kRead}},
+                             ra.GetCallback());
+    manager_b->RequestAccess("sess-b", {{"nav-1", TabAccessLevel::kRead}},
+                             rb.GetCallback());
+    EXPECT_TRUE(ra.Take().approved);
+    EXPECT_TRUE(rb.Take().approved);
+  }
+
+  {
+    base::test::TestFuture<RequestAccessResult> fa;
+    base::test::TestFuture<RequestAccessResult> fb;
+    manager_a->RequestAccess("sess-a", {{"nav-1", TabAccessLevel::kWrite}},
+                             fa.GetCallback());
+    manager_b->RequestAccess("sess-b", {{"nav-1", TabAccessLevel::kWrite}},
+                             fb.GetCallback());
+    EXPECT_FALSE(fa.Take().approved);
+    EXPECT_FALSE(fb.Take().approved);
+  }
+
+  ASSERT_TRUE(service->ResumeTabActuation(kTab));
+  {
+    base::test::TestFuture<RequestAccessResult> fa;
+    base::test::TestFuture<RequestAccessResult> fb;
+    manager_a->RequestAccess("sess-a", {{"nav-1", TabAccessLevel::kWrite}},
+                             fa.GetCallback());
+    manager_b->RequestAccess("sess-b", {{"nav-1", TabAccessLevel::kWrite}},
+                             fb.GetCallback());
+    EXPECT_TRUE(fa.Take().approved);
+    EXPECT_TRUE(fb.Take().approved);
+  }
+}
+
+}  // namespace
+}  // namespace agents

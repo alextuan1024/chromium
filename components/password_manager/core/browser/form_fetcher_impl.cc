@@ -10,10 +10,15 @@
 #include <utility>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/check_deref.h"
 #include "base/check_op.h"
 #include "base/containers/to_vector.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/location.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
 #include "base/observer_list.h"
@@ -67,7 +72,16 @@ FormFetcherImpl::FormFetcherImpl(PasswordFormDigest form_digest,
                                      form_digest_.scheme ==
                                          PasswordForm::Scheme::kHtml) {}
 
-FormFetcherImpl::~FormFetcherImpl() = default;
+FormFetcherImpl::~FormFetcherImpl() {
+  // Clear queued notifications, cancel in-flight HTTP migrations, and doom weak
+  // pointers before running destruction callbacks so callbacks cannot leave
+  // dangling `raw_ptr` entries when deleting a consumer or re-enter this dying
+  // fetcher via synchronous callbacks or a nested run loop.
+  pending_consumers_to_notify_.clear();
+  http_migrators_.clear();
+  weak_ptr_factory_.InvalidateWeakPtrsAndDoom();
+  destruction_callbacks_.Notify();
+}
 
 void FormFetcherImpl::AddConsumer(FormFetcher::Consumer* consumer) {
   DCHECK(consumer);
@@ -75,15 +89,24 @@ void FormFetcherImpl::AddConsumer(FormFetcher::Consumer* consumer) {
   if (state_ == State::NOT_WAITING) {
     // Notify the consumer immediately, but do it async so that it's in line
     // with the regular form fetcher behavior.
+    pending_consumers_to_notify_.push_back(consumer);
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&FormFetcherImpl::NotifyConsumer,
-                                  weak_ptr_factory_.GetWeakPtr(), consumer));
+        FROM_HERE, base::BindOnce(&FormFetcherImpl::NotifyNextPendingConsumer,
+                                  weak_ptr_factory_.GetWeakPtr()));
   }
 }
 
 void FormFetcherImpl::RemoveConsumer(FormFetcher::Consumer* consumer) {
   DCHECK(consumers_.HasObserver(consumer));
   consumers_.RemoveObserver(consumer);
+  // Null matching slots in place instead of erasing so each posted
+  // `NotifyNextPendingConsumer()` task keeps 1:1 FIFO ordering with its
+  // corresponding `AddConsumer()` call.
+  for (raw_ptr<FormFetcher::Consumer>& pending : pending_consumers_to_notify_) {
+    if (pending == consumer) {
+      pending = nullptr;
+    }
+  }
 }
 
 void FormFetcherImpl::Fetch() {
@@ -295,10 +318,27 @@ FormFetcherImpl::GetAccountStoreBackendError() const {
   return account_store_backend_error_;
 }
 
-void FormFetcherImpl::NotifyConsumer(FormFetcher::Consumer* consumer) {
-  // If a fetch has started in the meantime, the `consumer` will be notified
-  // when it finishes.
-  if (state_ == State::NOT_WAITING && consumers_.HasObserver(consumer)) {
+base::CallbackListSubscription FormFetcherImpl::RegisterDestructionCallback(
+    base::OnceClosure callback) {
+  return destruction_callbacks_.Add(std::move(callback));
+}
+
+void FormFetcherImpl::NotifyNextPendingConsumer() {
+  if (pending_consumers_to_notify_.empty()) {
+    return;
+  }
+  FormFetcher::Consumer* consumer = pending_consumers_to_notify_.front();
+  pending_consumers_to_notify_.pop_front();
+  if (!consumer) {
+    return;
+  }
+  // If a fetch is still in progress, the consumer will be notified when it
+  // finishes. `pending_consumers_to_notify_` is intentionally not cleared in
+  // `Fetch()` because callers that register and synchronously call `Fetch()`
+  // inside a base constructor (such as `CredentialManagerPasswordFormManager`
+  // without a profile store) rely on the queued task reaching the derived
+  // `OnFetchCompleted()`.
+  if (state_ == State::NOT_WAITING) {
     consumer->OnFetchCompleted();
   }
 }

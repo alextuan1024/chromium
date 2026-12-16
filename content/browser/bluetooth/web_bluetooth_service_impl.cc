@@ -442,6 +442,29 @@ WebBluetoothServiceImpl::WebBluetoothServiceImpl(
   if (delegate) {
     observer_.Observe(delegate);
   }
+
+  if (!base::FeatureList::IsEnabled(
+          features::kWebBluetoothNewPermissionsBackend)) {
+    StoragePartitionImpl* partition = static_cast<StoragePartitionImpl*>(
+        render_frame_host->GetStoragePartition());
+    allowed_devices_map_observer_.Observe(
+        partition->GetBluetoothAllowedDevicesMap());
+  }
+}
+
+blink::mojom::WebBluetoothResult
+WebBluetoothServiceImpl::CheckBluetoothAllowedAndActive() {
+  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
+    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
+    // NetworkError) when permission is denied.
+    return blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED;
+  }
+
+  if (!render_frame_host().IsActive()) {
+    return blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE;
+  }
+
+  return blink::mojom::WebBluetoothResult::SUCCESS;
 }
 
 bool WebBluetoothServiceImpl::Bind(
@@ -456,6 +479,15 @@ bool WebBluetoothServiceImpl::Bind(
 WebBluetoothServiceImpl::~WebBluetoothServiceImpl() {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
+  // Stop observing WebContents, BluetoothDelegate, and
+  // BluetoothAllowedDevicesMap before tearing down controllers or members.
+  // Closing UI (such as the chooser or scanning prompt) can synchronously fire
+  // visibility, focus, or permission callbacks that would otherwise re-enter
+  // `this` during destruction.
+  Observe(nullptr);
+  observer_.Reset();
+  allowed_devices_map_observer_.Reset();
+
 #if PAIR_BLUETOOTH_ON_DEMAND()
   // Destroy the pairing manager before releasing the adapter to give it an
   // opportunity to cancel pairing operations that are in progress.
@@ -464,9 +496,10 @@ WebBluetoothServiceImpl::~WebBluetoothServiceImpl() {
 
   BluetoothAdapterFactoryWrapper::Get().ReleaseAdapter(this);
 
-  // Force destructor of device_scanning_prompt_controller_ happening before
-  // members destruction stage to prevent use-after-free accessing
-  // scanning_clients_.empty().
+  // Reset before member destruction since its destructor calls back into `this`
+  // via WeakPtr and accesses `scanning_clients_`. `device_chooser_controller_`
+  // can rely on normal member destruction because WeakPtrs and observers are
+  // already cleared by then.
   device_scanning_prompt_controller_.reset();
 }
 
@@ -538,6 +571,14 @@ void WebBluetoothServiceImpl::OnBluetoothScanningPromptEvent(
   CHECK(client->prompt_controller() == prompt_controller,
         base::NotFatalUntil::M160);
 
+  if (!render_frame_host().IsActive()) {
+    client->RunCallback(blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    client->set_prompt_controller(nullptr);
+    scanning_clients_.pop_back();
+    MaybeStopDiscovery();
+    return;
+  }
+
   auto result = blink::mojom::WebBluetoothResult::SUCCESS;
   if (event == BluetoothScanningPrompt::Event::kAllow) {
     result = blink::mojom::WebBluetoothResult::SUCCESS;
@@ -550,7 +591,7 @@ void WebBluetoothServiceImpl::OnBluetoothScanningPromptEvent(
     BluetoothDelegate* delegate =
         GetContentClient()->browser()->GetBluetoothDelegate();
     if (delegate) {
-      delegate->BlockBluetoothScanning(web_contents()->GetBrowserContext(),
+      delegate->BlockBluetoothScanning(render_frame_host().GetBrowserContext(),
                                        requesting_origin, embedding_origin);
     }
   } else if (event == BluetoothScanningPrompt::Event::kCanceled) {
@@ -599,6 +640,32 @@ void WebBluetoothServiceImpl::OnPermissionRevoked(const url::Origin& origin) {
     permitted_ids.insert(device->id);
   }
 
+  RevokeUnpermittedDevices(permitted_ids);
+}
+
+content::RenderFrameHost* WebBluetoothServiceImpl::GetRenderFrameHost() {
+  return &render_frame_host();
+}
+
+void WebBluetoothServiceImpl::OnAllowedDevicesClearedForOrigin(
+    const url::Origin& origin) {
+  CHECK(!render_frame_host().IsNestedWithinFencedFrame());
+
+  if (render_frame_host().GetMainFrame()->GetLastCommittedOrigin() != origin) {
+    return;
+  }
+
+  RevokeUnpermittedDevices(/*permitted_ids=*/{});
+}
+
+void WebBluetoothServiceImpl::OnAllowedDevicesCleared() {
+  CHECK(!render_frame_host().IsNestedWithinFencedFrame());
+
+  RevokeUnpermittedDevices(/*permitted_ids=*/{});
+}
+
+void WebBluetoothServiceImpl::RevokeUnpermittedDevices(
+    const std::set<blink::WebBluetoothDeviceId>& permitted_ids) {
   connected_devices_->CloseConnectionsToDevicesNotInList(permitted_ids);
 
   std::erase_if(pending_connection_device_ids_, [&](const auto& device_id) {
@@ -640,14 +707,20 @@ void WebBluetoothServiceImpl::OnPermissionRevoked(const url::Origin& origin) {
 
   MaybeStopDiscovery();
 
+  std::vector<blink::WebBluetoothDeviceId> pairings_to_cancel;
+  for (const auto& [device_id, _] : pending_pairing_device_addresses_) {
+    if (!permitted_ids.contains(device_id)) {
+      pairings_to_cancel.push_back(device_id);
+    }
+  }
+  for (const auto& device_id : pairings_to_cancel) {
+    CancelPairing(device_id);
+  }
+
   for (auto& callback : callbacks_to_fail) {
     std::move(callback).Run(
         blink::mojom::WebBluetoothResult::GATT_NOT_AUTHORIZED);
   }
-}
-
-content::RenderFrameHost* WebBluetoothServiceImpl::GetRenderFrameHost() {
-  return &render_frame_host();
 }
 
 void WebBluetoothServiceImpl::OnVisibilityChanged(Visibility visibility) {
@@ -668,6 +741,86 @@ void WebBluetoothServiceImpl::OnWebContentsLostFocus(
   }
 
   ClearAdvertisementClients();
+}
+
+void WebBluetoothServiceImpl::RenderFrameHostStateChanged(
+    RenderFrameHost* render_frame_host,
+    RenderFrameHost::LifecycleState old_state,
+    RenderFrameHost::LifecycleState new_state) {
+  if (render_frame_host != &this->render_frame_host() ||
+      new_state != RenderFrameHost::LifecycleState::kPendingDeletion) {
+    return;
+  }
+
+  connected_devices_->CloseConnectionsToDevicesNotInList({});
+  pending_connection_device_ids_.clear();
+
+  auto pending_primary_services =
+      std::exchange(pending_primary_services_requests_, {});
+  for (auto& [device_address, requests] : pending_primary_services) {
+    for (auto& request : requests) {
+      // RemoteServerGetPrimaryServicesImpl() checks !IsActive() and returns
+      // DOCUMENT_NOT_ACTIVE before dereferencing `device`.
+      std::move(request).Run(/*device=*/nullptr);
+    }
+  }
+
+  std::vector<RemoteCharacteristicStartNotificationsCallback> callbacks_to_fail;
+  for (auto& [characteristic_id, session_data] :
+       characteristic_id_to_notify_session_) {
+    if (session_data->start_notifications_callback) {
+      callbacks_to_fail.push_back(
+          std::move(session_data->start_notifications_callback));
+    }
+  }
+  characteristic_id_to_notify_session_.clear();
+
+  for (auto& [characteristic_id, deferred_queue] :
+       characteristic_id_to_deferred_start_) {
+    while (!deferred_queue.empty()) {
+      callbacks_to_fail.push_back(std::move(deferred_queue.front()->callback));
+      deferred_queue.pop();
+    }
+  }
+  characteristic_id_to_deferred_start_.clear();
+
+  base::WeakPtr<WebBluetoothServiceImpl> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
+
+  if (device_chooser_controller_) {
+    auto chooser_controller = std::move(device_chooser_controller_);
+    chooser_controller.reset();
+    if (!weak_this) {
+      return;
+    }
+  }
+
+  if (device_scanning_prompt_controller_) {
+    auto prompt_controller = std::move(device_scanning_prompt_controller_);
+    prompt_controller.reset();
+    if (!weak_this) {
+      return;
+    }
+  }
+
+  if (request_scanning_start_callback_) {
+    std::move(request_scanning_start_callback_)
+        .Run(blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
+
+  ClearAdvertisementClients(
+      blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+
+#if PAIR_BLUETOOTH_ON_DEMAND()
+  if (pairing_manager_) {
+    pairing_manager_->CancelPendingPairings();
+  }
+#endif
+
+  for (auto& callback : callbacks_to_fail) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+  }
 }
 
 void WebBluetoothServiceImpl::AdapterPoweredChanged(BluetoothAdapter* adapter,
@@ -819,6 +972,9 @@ void WebBluetoothServiceImpl::GattCharacteristicValueChanged(
 void WebBluetoothServiceImpl::NotifyCharacteristicValueChanged(
     const std::string& characteristic_instance_id,
     const std::vector<uint8_t>& value) {
+  if (!render_frame_host().IsActive()) {
+    return;
+  }
   auto iter =
       characteristic_id_to_notify_session_.find(characteristic_instance_id);
   if (iter != characteristic_id_to_notify_session_.end()) {
@@ -842,7 +998,8 @@ void WebBluetoothServiceImpl::DeviceMTUChanged(BluetoothAdapter* adapter,
 
 void WebBluetoothServiceImpl::GetAvailability(
     GetAvailabilityCallback callback) {
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
+  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS ||
+      !render_frame_host().IsActive()) {
     std::move(callback).Run(/*result=*/false);
     return;
   }
@@ -853,11 +1010,16 @@ void WebBluetoothServiceImpl::GetAvailability(
   }
 
   auto get_availability_impl = base::BindOnce(
-      [](GetAvailabilityCallback callback,
+      [](base::WeakPtr<WebBluetoothServiceImpl> service,
+         GetAvailabilityCallback callback,
          scoped_refptr<BluetoothAdapter> adapter) {
+        if (!service || !service->render_frame_host().IsActive()) {
+          std::move(callback).Run(/*result=*/false);
+          return;
+        }
         std::move(callback).Run(adapter->IsPresent());
       },
-      std::move(callback));
+      weak_ptr_factory_.GetWeakPtr(), std::move(callback));
 
   auto* adapter = GetAdapter();
   if (adapter) {
@@ -931,6 +1093,7 @@ void WebBluetoothServiceImpl::RequestDevice(
 
 void WebBluetoothServiceImpl::GetDevices(GetDevicesCallback callback) {
   if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS ||
+      !render_frame_host().IsActive() ||
       !BluetoothAdapterFactoryWrapper::Get().IsLowEnergySupported()) {
     std::move(callback).Run({});
     return;
@@ -956,7 +1119,8 @@ void WebBluetoothServiceImpl::GetDevices(GetDevicesCallback callback) {
 void WebBluetoothServiceImpl::ForgetDevice(
     const blink::WebBluetoothDeviceId& device_id,
     ForgetDeviceCallback callback) {
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
+  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS ||
+      !render_frame_host().IsActive()) {
     std::move(callback).Run();
     return;
   }
@@ -991,12 +1155,9 @@ void WebBluetoothServiceImpl::RemoteServerConnect(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        kDefaultMaxWriteWithoutResponseSize);
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, kDefaultMaxWriteWithoutResponseSize);
     return;
   }
 
@@ -1063,7 +1224,8 @@ void WebBluetoothServiceImpl::RemoteServerDisconnect(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
+  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS ||
+      !render_frame_host().IsActive()) {
     return;
   }
 
@@ -1095,12 +1257,9 @@ void WebBluetoothServiceImpl::RemoteServerGetPrimaryServices(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        /*services=*/std::nullopt);
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, /*services=*/std::nullopt);
     return;
   }
 
@@ -1145,12 +1304,9 @@ void WebBluetoothServiceImpl::RemoteServiceGetCharacteristics(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        /*characteristics=*/std::nullopt);
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, /*characteristics=*/std::nullopt);
     return;
   }
 
@@ -1230,12 +1386,9 @@ void WebBluetoothServiceImpl::RemoteCharacteristicGetDescriptors(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        /*descriptors=*/std::nullopt);
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, /*descriptors=*/std::nullopt);
     return;
   }
 
@@ -1306,12 +1459,9 @@ void WebBluetoothServiceImpl::RemoteCharacteristicReadValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        /*value=*/{});
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, /*value=*/{});
     return;
   }
 
@@ -1351,19 +1501,17 @@ void WebBluetoothServiceImpl::RemoteCharacteristicWriteValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED);
-    return;
-  }
-
   // We perform the length check on the renderer side. So if we
   // get a value with length > 512, we can assume it's a hostile
   // renderer and kill it.
   if (value.size() > 512) {
     ReceivedBadMessage(bad_message::BDH_INVALID_WRITE_VALUE_LENGTH);
+    return;
+  }
+
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result);
     return;
   }
 
@@ -1427,6 +1575,12 @@ void WebBluetoothServiceImpl::RemoteCharacteristicStartNotificationsInternal(
     RemoteCharacteristicStartNotificationsCallback callback) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
+  if (!render_frame_host().IsActive()) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    return;
+  }
+
   blink::WebBluetoothDeviceId device_id =
       GetCharacteristicDeviceID(characteristic_instance_id);
   if (!device_id.IsValid() || !HasDevicePermission(device_id)) {
@@ -1464,11 +1618,9 @@ void WebBluetoothServiceImpl::RemoteCharacteristicStartNotifications(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED);
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result);
     return;
   }
 
@@ -1541,7 +1693,8 @@ void WebBluetoothServiceImpl::RemoteCharacteristicStopNotifications(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
+  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS ||
+      !render_frame_host().IsActive()) {
     std::move(callback).Run();
     return;
   }
@@ -1574,12 +1727,9 @@ void WebBluetoothServiceImpl::RemoteDescriptorReadValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED,
-        /*value=*/{});
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result, /*value=*/{});
     return;
   }
 
@@ -1618,19 +1768,17 @@ void WebBluetoothServiceImpl::RemoteDescriptorWriteValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
-  if (GetBluetoothAllowed() != blink::mojom::WebBluetoothResult::SUCCESS) {
-    // Return BLUETOOTH_NOT_ALLOWED (which maps to a spec-compliant
-    // NetworkError) when permission is denied.
-    std::move(callback).Run(
-        blink::mojom::WebBluetoothResult::BLUETOOTH_NOT_ALLOWED);
-    return;
-  }
-
   // We perform the length check on the renderer side. So if we
   // get a value with length > 512, we can assume it's a hostile
   // renderer and kill it.
   if (value.size() > 512) {
     ReceivedBadMessage(bad_message::BDH_INVALID_WRITE_VALUE_LENGTH);
+    return;
+  }
+
+  if (auto result = CheckBluetoothAllowedAndActive();
+      result != blink::mojom::WebBluetoothResult::SUCCESS) {
+    std::move(callback).Run(result);
     return;
   }
 
@@ -1753,15 +1901,21 @@ void WebBluetoothServiceImpl::WatchAdvertisementsForDevice(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(back_forward_cache_feature_handle_.IsValid());
 
+  // The renderer should never send an invalid |device_id|.
+  if (!device_id.IsValid()) {
+    ReceivedBadMessage(bad_message::BDH_INVALID_OPTIONS);
+    return;
+  }
+
   blink::mojom::WebBluetoothResult allowed_result = GetBluetoothAllowed();
   if (allowed_result != blink::mojom::WebBluetoothResult::SUCCESS) {
     std::move(callback).Run(allowed_result);
     return;
   }
 
-  // The renderer should never send an invalid |device_id|.
-  if (!device_id.IsValid()) {
-    ReceivedBadMessage(bad_message::BDH_INVALID_OPTIONS);
+  if (!render_frame_host().IsActive()) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
     return;
   }
 
@@ -1892,8 +2046,10 @@ void WebBluetoothServiceImpl::OnStartDiscoverySessionForScanning(
   CHECK(!ble_scan_discovery_session_, base::NotFatalUntil::M160);
 
   if (!render_frame_host().IsActive()) {
-    std::move(request_scanning_start_callback_)
-        .Run(blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    if (request_scanning_start_callback_) {
+      std::move(request_scanning_start_callback_)
+          .Run(blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    }
     MaybeStopDiscovery();
     return;
   }
@@ -1941,8 +2097,10 @@ void WebBluetoothServiceImpl::OnDiscoverySessionErrorForScanning() {
     return;
   }
 
-  std::move(request_scanning_start_callback_)
-      .Run(blink::mojom::WebBluetoothResult::NO_BLUETOOTH_ADAPTER);
+  if (request_scanning_start_callback_) {
+    std::move(request_scanning_start_callback_)
+        .Run(blink::mojom::WebBluetoothResult::NO_BLUETOOTH_ADAPTER);
+  }
   ClearAdvertisementClients();
 }
 
@@ -1973,18 +2131,24 @@ void WebBluetoothServiceImpl::RequestDeviceImpl(
     return;
   }
 
+  const uint64_t request_id = ++device_chooser_request_id_;
   device_chooser_controller_ =
       std::make_unique<BluetoothDeviceChooserController>(
           this, render_frame_host(), std::move(adapter));
   device_chooser_controller_->GetDevice(
-      std::move(options),
-      base::BindOnce(&WebBluetoothServiceImpl::OnGetDevice,
-                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
+      std::move(options), base::BindOnce(&WebBluetoothServiceImpl::OnGetDevice,
+                                         weak_ptr_factory_.GetWeakPtr(),
+                                         request_id, std::move(callback)));
 }
 
 void WebBluetoothServiceImpl::GetDevicesImpl(
     GetDevicesCallback callback,
     scoped_refptr<BluetoothAdapter> adapter) {
+  if (!render_frame_host().IsActive()) {
+    std::move(callback).Run({});
+    return;
+  }
+
   if (base::FeatureList::IsEnabled(
           features::kWebBluetoothNewPermissionsBackend)) {
     BluetoothDelegate* delegate =
@@ -2041,6 +2205,12 @@ void WebBluetoothServiceImpl::WatchAdvertisementsForDeviceImpl(
     return;
   }
 
+  if (!render_frame_host().IsActive()) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    return;
+  }
+
   auto pending_client = std::make_unique<WatchAdvertisementsClient>(
       /*service=*/this, std::move(client_remote), std::move(device_id),
       std::move(callback));
@@ -2082,6 +2252,17 @@ void WebBluetoothServiceImpl::OnStartDiscoverySessionForWatchAdvertisements(
     std::unique_ptr<BluetoothDiscoverySession> session) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(!watch_advertisements_discovery_session_, base::NotFatalUntil::M160);
+
+  if (!render_frame_host().IsActive()) {
+    auto pending_clients =
+        std::exchange(watch_advertisements_pending_clients_, {});
+    for (auto& pending_client : pending_clients) {
+      pending_client->RunCallback(
+          blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    }
+    return;
+  }
+
   watch_advertisements_discovery_session_ = std::move(session);
 
   for (auto& pending_client : watch_advertisements_pending_clients_) {
@@ -2127,6 +2308,20 @@ void WebBluetoothServiceImpl::RemoteServerGetPrimaryServicesImpl(
     RemoteServerGetPrimaryServicesCallback callback,
     BluetoothDevice* device) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+
+  if (!render_frame_host().IsActive()) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE,
+        /*services=*/std::nullopt);
+    return;
+  }
+
+  if (!device) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DEVICE_NO_LONGER_IN_RANGE,
+        /*services=*/std::nullopt);
+    return;
+  }
 
   if (!device->IsGattConnected()) {
     // The device disconnected while discovery was pending. The returned error
@@ -2195,11 +2390,26 @@ void WebBluetoothServiceImpl::RemoteServerGetPrimaryServicesImpl(
 }
 
 void WebBluetoothServiceImpl::OnGetDevice(
+    uint64_t request_id,
     RequestDeviceCallback callback,
     blink::mojom::WebBluetoothResult result,
     blink::mojom::WebBluetoothRequestDeviceOptionsPtr options,
     const std::string& device_address) {
-  device_chooser_controller_.reset();
+  // Only reset `device_chooser_controller_` if it still belongs to this
+  // request so a delayed callback from a superseded RequestDevice() call does
+  // not dismiss a newer active chooser. Destroying the chooser controller may
+  // synchronously destroy the hosting WebContents (and therefore `this`), so
+  // guard with a WeakPtr.
+  if (device_chooser_controller_ && request_id == device_chooser_request_id_) {
+    base::WeakPtr<WebBluetoothServiceImpl> weak_this =
+        weak_ptr_factory_.GetWeakPtr();
+    device_chooser_controller_.reset();
+    if (!weak_this) {
+      // `this` and `receiver_` were destroyed during controller teardown.
+      // Return before accessing `render_frame_host()` or other members.
+      return;
+    }
+  }
 
   if (!render_frame_host().IsActive()) {
     std::move(callback).Run(
@@ -2256,6 +2466,17 @@ void WebBluetoothServiceImpl::OnCreateGATTConnection(
     std::optional<BluetoothDevice::ConnectErrorCode> error_code) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
+  if (!render_frame_host().IsActive()) {
+    if (base::FeatureList::IsEnabled(
+            blink::features::kWebBluetoothCancelConnect)) {
+      pending_connection_device_ids_.erase(device_id);
+    }
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE,
+        kDefaultMaxWriteWithoutResponseSize);
+    return;
+  }
+
   if (base::FeatureList::IsEnabled(
           blink::features::kWebBluetoothCancelConnect) &&
       pending_connection_device_ids_.erase(device_id) == 0) {
@@ -2300,16 +2521,20 @@ void WebBluetoothServiceImpl::OnCharacteristicReadValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   if (error_code.has_value()) {
 #if PAIR_BLUETOOTH_ON_DEMAND()
-    if (error_code.value() == GattErrorCode::kNotAuthorized ||
-        error_code.value() == GattErrorCode::kNotPaired) {
-      BluetoothDevice* device = GetCachedDevice(
-          GetCharacteristicDeviceID(characteristic_instance_id));
-      if (device && !device->IsPaired()) {
-        // Initiate pairing. See (Secure Characteristics) in README.md for more
-        // information.
-        pairing_manager_->PairForCharacteristicReadValue(
-            characteristic_instance_id, std::move(callback));
-        return;
+    if (render_frame_host().IsActive() &&
+        (error_code.value() == GattErrorCode::kNotAuthorized ||
+         error_code.value() == GattErrorCode::kNotPaired)) {
+      const blink::WebBluetoothDeviceId device_id =
+          GetCharacteristicDeviceID(characteristic_instance_id);
+      if (device_id.IsValid() && HasDevicePermission(device_id)) {
+        BluetoothDevice* device = GetCachedDevice(device_id);
+        if (device && !device->IsPaired()) {
+          // Initiate pairing. See (Secure Characteristics) in README.md for
+          // more information.
+          pairing_manager_->PairForCharacteristicReadValue(
+              characteristic_instance_id, std::move(callback));
+          return;
+        }
       }
     }
 #endif  // PAIR_BLUETOOTH_ON_DEMAND()
@@ -2317,6 +2542,13 @@ void WebBluetoothServiceImpl::OnCharacteristicReadValue(
         TranslateGATTErrorAndRecord(error_code.value(),
                                     UMAGATTOperation::kCharacteristicRead),
         /*value=*/{});
+    return;
+  }
+  const blink::WebBluetoothDeviceId device_id =
+      GetCharacteristicDeviceID(characteristic_instance_id);
+  if (!device_id.IsValid() || !HasDevicePermission(device_id)) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::GATT_NOT_AUTHORIZED, /*value=*/{});
     return;
   }
   RecordCharacteristicReadValueOutcome(UMAGATTOperationOutcome::kSuccess);
@@ -2339,15 +2571,19 @@ void WebBluetoothServiceImpl::OnCharacteristicWriteValueFailed(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
 #if PAIR_BLUETOOTH_ON_DEMAND()
-  if (error_code == GattErrorCode::kNotAuthorized) {
-    BluetoothDevice* device =
-        GetCachedDevice(GetCharacteristicDeviceID(characteristic_instance_id));
-    if (device && !device->IsPaired()) {
-      // Initiate pairing. See (Secure Characteristics) in README.md for more
-      // information.
-      pairing_manager_->PairForCharacteristicWriteValue(
-          characteristic_instance_id, value, write_type, std::move(callback));
-      return;
+  if (render_frame_host().IsActive() &&
+      error_code == GattErrorCode::kNotAuthorized) {
+    const blink::WebBluetoothDeviceId device_id =
+        GetCharacteristicDeviceID(characteristic_instance_id);
+    if (device_id.IsValid() && HasDevicePermission(device_id)) {
+      BluetoothDevice* device = GetCachedDevice(device_id);
+      if (device && !device->IsPaired()) {
+        // Initiate pairing. See (Secure Characteristics) in README.md for more
+        // information.
+        pairing_manager_->PairForCharacteristicWriteValue(
+            characteristic_instance_id, value, write_type, std::move(callback));
+        return;
+      }
     }
   }
 #endif  // PAIR_BLUETOOTH_ON_DEMAND()
@@ -2360,6 +2596,41 @@ void WebBluetoothServiceImpl::OnStartNotifySessionSuccess(
     const std::string& characteristic_instance_id,
     std::unique_ptr<BluetoothGattNotifySession> notify_session) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+
+  if (!render_frame_host().IsActive()) {
+    if (notify_session) {
+      notify_session->Stop(base::DoNothing());
+    }
+    std::vector<RemoteCharacteristicStartNotificationsCallback>
+        callbacks_to_fail;
+    auto iter =
+        characteristic_id_to_notify_session_.find(characteristic_instance_id);
+    if (iter != characteristic_id_to_notify_session_.end()) {
+      if (iter->second->start_notifications_callback) {
+        callbacks_to_fail.push_back(
+            std::move(iter->second->start_notifications_callback));
+      }
+      characteristic_id_to_notify_session_.erase(iter);
+    }
+    auto deferred_iter =
+        characteristic_id_to_deferred_start_.find(characteristic_instance_id);
+    if (deferred_iter != characteristic_id_to_deferred_start_.end()) {
+      base::queue<std::unique_ptr<DeferredStartNotificationData>>
+          deferral_queue = std::move(deferred_iter->second);
+      characteristic_id_to_deferred_start_.erase(deferred_iter);
+      while (!deferral_queue.empty()) {
+        callbacks_to_fail.push_back(
+            std::move(deferral_queue.front()->callback));
+        deferral_queue.pop();
+      }
+    }
+    for (auto& callback : callbacks_to_fail) {
+      std::move(callback).Run(
+          blink::mojom::WebBluetoothResult::DOCUMENT_NOT_ACTIVE);
+    }
+    return;
+  }
+
   auto iter =
       characteristic_id_to_notify_session_.find(characteristic_instance_id);
 
@@ -2434,15 +2705,19 @@ void WebBluetoothServiceImpl::OnStartNotifySessionFailed(
   }
 
 #if PAIR_BLUETOOTH_ON_DEMAND()
-  if (error_code == GattErrorCode::kNotAuthorized && client) {
-    BluetoothDevice* device =
-        GetCachedDevice(GetCharacteristicDeviceID(characteristic_instance_id));
-    if (device && !device->IsPaired()) {
-      // Initiate pairing. See (Secure Characteristics) in README.md for more
-      // information.
-      pairing_manager_->PairForCharacteristicStartNotifications(
-          characteristic_instance_id, std::move(client), std::move(callback));
-      return;
+  if (render_frame_host().IsActive() &&
+      error_code == GattErrorCode::kNotAuthorized && client) {
+    const blink::WebBluetoothDeviceId device_id =
+        GetCharacteristicDeviceID(characteristic_instance_id);
+    if (device_id.IsValid() && HasDevicePermission(device_id)) {
+      BluetoothDevice* device = GetCachedDevice(device_id);
+      if (device && !device->IsPaired()) {
+        // Initiate pairing. See (Secure Characteristics) in README.md for more
+        // information.
+        pairing_manager_->PairForCharacteristicStartNotifications(
+            characteristic_instance_id, std::move(client), std::move(callback));
+        return;
+      }
     }
   }
 #endif  // PAIR_BLUETOOTH_ON_DEMAND()
@@ -2468,15 +2743,19 @@ void WebBluetoothServiceImpl::OnDescriptorReadValue(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   if (error_code.has_value()) {
 #if PAIR_BLUETOOTH_ON_DEMAND()
-    if (error_code.value() == GattErrorCode::kNotAuthorized) {
-      BluetoothDevice* device =
-          GetCachedDevice(GetDescriptorDeviceId(descriptor_instance_id));
-      if (device && !device->IsPaired()) {
-        // Initiate pairing. See (Secure Characteristics) in README.md for more
-        // information.
-        pairing_manager_->PairForDescriptorReadValue(descriptor_instance_id,
-                                                     std::move(callback));
-        return;
+    if (render_frame_host().IsActive() &&
+        error_code.value() == GattErrorCode::kNotAuthorized) {
+      const blink::WebBluetoothDeviceId device_id =
+          GetDescriptorDeviceId(descriptor_instance_id);
+      if (device_id.IsValid() && HasDevicePermission(device_id)) {
+        BluetoothDevice* device = GetCachedDevice(device_id);
+        if (device && !device->IsPaired()) {
+          // Initiate pairing. See (Secure Characteristics) in README.md for
+          // more information.
+          pairing_manager_->PairForDescriptorReadValue(descriptor_instance_id,
+                                                       std::move(callback));
+          return;
+        }
       }
     }
 #endif  // PAIR_BLUETOOTH_ON_DEMAND()
@@ -2484,6 +2763,13 @@ void WebBluetoothServiceImpl::OnDescriptorReadValue(
         TranslateGATTErrorAndRecord(error_code.value(),
                                     UMAGATTOperation::kDescriptorReadObsolete),
         /*value=*/{});
+    return;
+  }
+  const blink::WebBluetoothDeviceId device_id =
+      GetDescriptorDeviceId(descriptor_instance_id);
+  if (!device_id.IsValid() || !HasDevicePermission(device_id)) {
+    std::move(callback).Run(
+        blink::mojom::WebBluetoothResult::GATT_NOT_AUTHORIZED, /*value=*/{});
     return;
   }
   std::move(callback).Run(blink::mojom::WebBluetoothResult::SUCCESS, value);
@@ -2503,15 +2789,19 @@ void WebBluetoothServiceImpl::OnDescriptorWriteValueFailed(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
 #if PAIR_BLUETOOTH_ON_DEMAND()
-  if (error_code == GattErrorCode::kNotAuthorized) {
-    BluetoothDevice* device =
-        GetCachedDevice(GetDescriptorDeviceId(descriptor_instance_id));
-    if (device && !device->IsPaired()) {
-      // Initiate pairing. See (Secure Characteristics) in README.md for more
-      // information.
-      pairing_manager_->PairForDescriptorWriteValue(descriptor_instance_id,
-                                                    value, std::move(callback));
-      return;
+  if (render_frame_host().IsActive() &&
+      error_code == GattErrorCode::kNotAuthorized) {
+    const blink::WebBluetoothDeviceId device_id =
+        GetDescriptorDeviceId(descriptor_instance_id);
+    if (device_id.IsValid() && HasDevicePermission(device_id)) {
+      BluetoothDevice* device = GetCachedDevice(device_id);
+      if (device && !device->IsPaired()) {
+        // Initiate pairing. See (Secure Characteristics) in README.md for more
+        // information.
+        pairing_manager_->PairForDescriptorWriteValue(
+            descriptor_instance_id, value, std::move(callback));
+        return;
+      }
     }
   }
 #endif  // PAIR_BLUETOOTH_ON_DEMAND()
@@ -2737,14 +3027,15 @@ bool WebBluetoothServiceImpl::AreScanFiltersAllowed(
   return true;
 }
 
-void WebBluetoothServiceImpl::ClearAdvertisementClients() {
+void WebBluetoothServiceImpl::ClearAdvertisementClients(
+    blink::mojom::WebBluetoothResult pending_watch_result) {
   scanning_clients_.clear();
   watch_advertisements_clients_.clear();
 
-  auto pending_clients = std::move(watch_advertisements_pending_clients_);
+  auto pending_clients =
+      std::exchange(watch_advertisements_pending_clients_, {});
   for (auto& pending_client : pending_clients) {
-    pending_client->RunCallback(
-        blink::mojom::WebBluetoothResult::WATCH_ADVERTISEMENTS_ABORTED);
+    pending_client->RunCallback(pending_watch_result);
   }
 
   allowed_scan_filters_.clear();
@@ -2794,6 +3085,10 @@ void WebBluetoothServiceImpl::CleanupDeviceState(
                 [](const auto& pair) { return pair.second.empty(); });
 
   MaybeStopDiscovery();
+
+  if (pending_pairing_device_addresses_.contains(device_id)) {
+    CancelPairing(device_id);
+  }
 
   for (auto& callback : callbacks_to_fail) {
     std::move(callback).Run(
@@ -2921,7 +3216,8 @@ void WebBluetoothServiceImpl::PairDevice(
     const blink::WebBluetoothDeviceId& device_id,
     BluetoothDevice::PairingDelegate* pairing_delegate,
     BluetoothDevice::ConnectCallback callback) {
-  if (!device_id.IsValid()) {
+  if (!render_frame_host().IsActive() || !device_id.IsValid() ||
+      !HasDevicePermission(device_id)) {
     std::move(callback).Run(BluetoothDevice::ConnectErrorCode::ERROR_UNKNOWN);
     return;
   }
@@ -2934,16 +3230,54 @@ void WebBluetoothServiceImpl::PairDevice(
 
   CHECK(!device->IsPaired(), base::NotFatalUntil::M160);
 
-  device->Pair(pairing_delegate, std::move(callback));
+  pending_pairing_device_addresses_[device_id] = device->GetAddress();
+  device->Pair(
+      pairing_delegate,
+      base::BindOnce(
+          [](base::WeakPtr<WebBluetoothServiceImpl> service,
+             blink::WebBluetoothDeviceId device_id,
+             BluetoothDevice::ConnectCallback callback,
+             std::optional<BluetoothDevice::ConnectErrorCode> error_code) {
+            if (service) {
+              service->pending_pairing_device_addresses_.erase(device_id);
+            }
+            std::move(callback).Run(error_code);
+          },
+          weak_ptr_factory_.GetWeakPtr(), device_id, std::move(callback)));
 }
 
 void WebBluetoothServiceImpl::CancelPairing(
     const blink::WebBluetoothDeviceId& device_id) {
   CHECK(device_id.IsValid(), base::NotFatalUntil::M160);
 
-  BluetoothDevice* device = GetCachedDevice(device_id);
-  if (!device)
+  // Resolve the device without calling QueryCacheForDevice() so internal
+  // teardown paths (e.g. after permission revocation or ForgetDevice()) never
+  // terminate an innocent renderer with BDH_DEVICE_NOT_ALLOWED_FOR_ORIGIN and
+  // still cancel OS pairing using the cached address from PairDevice().
+  std::string device_address;
+  if (auto iter = pending_pairing_device_addresses_.find(device_id);
+      iter != pending_pairing_device_addresses_.end()) {
+    device_address = std::move(iter->second);
+    pending_pairing_device_addresses_.erase(iter);
+  } else if (base::FeatureList::IsEnabled(
+                 features::kWebBluetoothNewPermissionsBackend)) {
+    BluetoothDelegate* delegate =
+        GetContentClient()->browser()->GetBluetoothDelegate();
+    if (delegate) {
+      device_address =
+          delegate->GetDeviceAddress(&render_frame_host(), device_id);
+    }
+  } else {
+    device_address = allowed_devices().GetDeviceAddress(device_id);
+  }
+  if (device_address.empty() || !GetAdapter()) {
     return;
+  }
+
+  BluetoothDevice* device = GetAdapter()->GetDevice(device_address);
+  if (!device) {
+    return;
+  }
 
   device->CancelPairing();
 }
@@ -2952,6 +3286,15 @@ void WebBluetoothServiceImpl::SetPinCode(
     const blink::WebBluetoothDeviceId& device_id,
     const std::string& pincode) {
   CHECK(device_id.IsValid(), base::NotFatalUntil::M160);
+
+  if (!render_frame_host().IsActive()) {
+    CancelPairing(device_id);
+    return;
+  }
+
+  if (!HasDevicePermission(device_id)) {
+    return;
+  }
 
   BluetoothDevice* device = GetCachedDevice(device_id);
   if (!device)
@@ -2963,6 +3306,15 @@ void WebBluetoothServiceImpl::SetPinCode(
 void WebBluetoothServiceImpl::PairConfirmed(
     const blink::WebBluetoothDeviceId& device_id) {
   CHECK(device_id.IsValid(), base::NotFatalUntil::M160);
+
+  if (!render_frame_host().IsActive()) {
+    CancelPairing(device_id);
+    return;
+  }
+
+  if (!HasDevicePermission(device_id)) {
+    return;
+  }
 
   BluetoothDevice* device = GetCachedDevice(device_id);
   if (!device)
@@ -2980,7 +3332,7 @@ void WebBluetoothServiceImpl::PromptForBluetoothPairing(
   BluetoothDelegate* delegate =
       GetContentClient()->browser()->GetBluetoothDelegate();
 
-  if (!delegate) {
+  if (!delegate || !render_frame_host().IsActive()) {
     std::move(callback).Run(BluetoothDelegate::PairPromptResult(
         BluetoothDelegate::PairPromptStatus::kCancelled));
     return;

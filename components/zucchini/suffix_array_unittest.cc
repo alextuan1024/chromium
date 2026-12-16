@@ -8,8 +8,10 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "testing/gtest/include/gtest/gtest.h"
@@ -26,7 +28,7 @@ using ustring = std::vector<unsigned char>;
 
 constexpr uint16_t kNumChar = 256;
 
-ustring MakeUnsignedString(const std::string& str) {
+ustring MakeUnsignedString(std::string_view str) {
   return {str.begin(), str.end()};
 }
 
@@ -180,8 +182,9 @@ void TestSuffixSort(ustring test_str) {
   // Expect that I[] is a permutation of [0, len].
   std::vector<size_t> sorted_suffix(suffix_array.begin(), suffix_array.end());
   std::sort(sorted_suffix.begin(), sorted_suffix.end());
-  for (size_t i = 0; i < test_str.size(); ++i)
+  for (size_t i = 0; i < test_str.size(); ++i) {
     EXPECT_EQ(i, sorted_suffix[i]);
+  }
 
   // Expect that all suffixes are strictly ordered.
   auto end = test_str.end();
@@ -193,7 +196,9 @@ void TestSuffixSort(ustring test_str) {
   }
 }
 
-constexpr const char* test_strs[] = {
+namespace {
+
+constexpr auto kTestStrs = std::to_array<std::string_view>({
     "",
     "a",
     "aa",
@@ -214,16 +219,18 @@ constexpr const char* test_strs[] = {
     "9876543210123456789",
     "aababcabcdabcdeabcdefabcdefg",
     "asdhklgalksdjghalksdjghalksdjgh",
-};
+});
+
+}  // namespace
 
 TEST(SuffixSortTest, NaiveSuffixSort) {
-  for (const std::string& test_str : test_strs) {
+  for (std::string_view test_str : kTestStrs) {
     TestSuffixSort<NaiveSuffixSort>(MakeUnsignedString(test_str));
   }
 }
 
 TEST(SuffixSortTest, InducedSuffixSortSort) {
-  for (const std::string& test_str : test_strs) {
+  for (std::string_view test_str : kTestStrs) {
     TestSuffixSort<InducedSuffixSort>(MakeUnsignedString(test_str));
   }
 }
@@ -236,8 +243,9 @@ TEST(SuffixSortTest, AllChar) {
   {
     std::vector<size_t> suffix_array =
         MakeSuffixArray<InducedSuffixSort>(all_char, kNumChar);
-    for (size_t i = 0; i < kNumChar; ++i)
+    for (size_t i = 0; i < kNumChar; ++i) {
       EXPECT_EQ(i, suffix_array[i]);
+    }
   }
 
   std::vector<unsigned char> all_char_reverse(all_char.rbegin(),
@@ -245,8 +253,9 @@ TEST(SuffixSortTest, AllChar) {
   {
     std::vector<size_t> suffix_array =
         MakeSuffixArray<InducedSuffixSort>(all_char_reverse, kNumChar);
-    for (size_t i = 0; i < kNumChar; ++i)
+    for (size_t i = 0; i < kNumChar; ++i) {
       EXPECT_EQ(kNumChar - i - 1, suffix_array[i]);
+    }
   }
 }
 
@@ -320,7 +329,7 @@ TEST(SuffixArrayTest, LowerBound) {
 }
 
 TEST(SuffixArrayTest, LowerBoundExact) {
-  for (const std::string& test_str : test_strs) {
+  for (std::string_view test_str : kTestStrs) {
     ustring test_ustr = MakeUnsignedString(test_str);
 
     std::vector<size_t> suffix_array =

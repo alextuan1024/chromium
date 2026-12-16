@@ -22,7 +22,6 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/web_contents.h"
-#include "content/public/common/url_constants.h"
 
 namespace new_tab_footer {
 
@@ -36,8 +35,7 @@ NewTabFooterController* NewTabFooterController::From(
 
 NewTabFooterController::NewTabFooterController(
     Profile* profile,
-    const std::vector<raw_ptr<ContentsContainerView, DanglingUntriaged>>&
-        contents_container_views,
+    const std::vector<raw_ptr<ContentsContainerView>>& contents_container_views,
     ui::UnownedUserDataHost& host)
     : scoped_unowned_user_data_(host, *this), profile_(profile) {
   for (ContentsContainerView* contents_container_view :
@@ -190,8 +188,10 @@ bool NewTabFooterController::ContentsViewFooterCotroller::
   if (owner_->skip_error_page_check_for_testing_) {
     return false;
   }
-  return web_contents()->GetSiteInstance()->GetSecurityPrincipal().SchemeIs(
-      content::kChromeErrorScheme);
+  return web_contents()
+      ->GetSiteInstance()
+      ->GetSecurityPrincipal()
+      .IsErrorPage();
 }
 
 bool NewTabFooterController::ContentsViewFooterCotroller::

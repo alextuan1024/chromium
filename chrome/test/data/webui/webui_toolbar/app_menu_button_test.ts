@@ -2,17 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
+import {isMac} from 'chrome://resources/js/platform.js';
 import {MenuSourceType} from 'chrome://resources/mojo/ui/base/mojom/menu_source_type.mojom-webui.js';
 import {assertArrayEquals, assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {MockTimer} from 'chrome://webui-test/mock_timer.js';
 import {TestBrowserProxy} from 'chrome://webui-test/test_browser_proxy.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import {AnimationTracker} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import type {AppMenuButtonElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {AppMenuIconType, AppMenuSeverity, BrowserProxyImpl, ContextMenuType, FocusRequestTarget} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
-import type {BrowserProxy, FocusRequestListener} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {AnimationTracker, AppMenuIconType, AppMenuSeverity, BrowserProxyImpl, ContextMenuType, FocusRequestTarget} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {AppMenuButtonElement, BrowserProxy, FocusRequestListener} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {TestToolbarUiHandler} from './test_toolbar_browser_proxy.js';
 
@@ -82,12 +82,11 @@ suite('AppMenuButtonTest', function() {
   test('Mouse Down Triggers Menu', function() {
     const button = appMenuButton.$.button;
 
-    // Simulate mouse pointerdown (detail: 1 is required to be treated as mouse
-    // click)
+    // Simulate mouse pointerdown. Real pointerdown events have detail 0.
     button.dispatchEvent(new PointerEvent('pointerdown', {
       button: 0,
       pointerType: 'mouse',
-      detail: 1,
+      detail: 0,
     }));
 
     assertEquals(1, toolbarUiHandler.getCallCount('showContextMenu'));
@@ -209,6 +208,20 @@ suite('AppMenuButtonTest', function() {
     }));
 
     assertEquals(0, toolbarUiHandler.getCallCount('showContextMenu'));
+  });
+
+  test('CtrlLeftClickOnDown', function() {
+    const button = appMenuButton.$.button;
+
+    button.dispatchEvent(new PointerEvent('pointerdown', {
+      button: 0,
+      ctrlKey: true,
+      pointerType: 'mouse',
+      detail: 1,
+    }));
+
+    assertEquals(
+        isMac ? 0 : 1, toolbarUiHandler.getCallCount('showContextMenu'));
   });
 
   test('Attribute Bindings', async function() {
@@ -476,20 +489,12 @@ suite('AppMenuButtonTest', function() {
 
   test('Glow Up Animation Lifecycle and Ripple Suppression', async function() {
     AnimationTracker.showAnimations = true;
-    // Intercept window.setTimeout to capture and manually trigger animation
-    // timer callbacks (matching the 250ms glow-up duration) without leaking
-    // test-only hooks into production code.
-    const originalSetTimeout = window.setTimeout;
-    let timeoutCallback: (() => void)|null = null;
-    let timeoutDelay = 0;
-    (window as any).setTimeout = (cb: any, ms: number) => {
-      if (ms === 250) {
-        timeoutCallback = cb;
-        timeoutDelay = ms;
-        return -1;
+    const flushUpdates = async () => {
+      while (!(await appMenuButton.updateComplete)) {
       }
-      return originalSetTimeout(cb, ms);
     };
+    const mockTimer = new MockTimer();
+    mockTimer.install();
 
     try {
       appMenuButton.glowUpEnabled = true;
@@ -504,7 +509,7 @@ suite('AppMenuButtonTest', function() {
         ...appMenuButton.state,
         isContextMenuVisible: true,
       };
-      await microtasksFinished();
+      await flushUpdates();
 
       // Glow Up should be active, animating, and forward animation icon set
       assertTrue(appMenuButton.glowUpActive);
@@ -520,12 +525,12 @@ suite('AppMenuButtonTest', function() {
               .getPropertyValue('--toolbar-chip-ink-drop-ripple-color')
               .trim());
 
-      // 2. Advance timer to complete opening animation
-      assertTrue(!!timeoutCallback);
-      assertEquals(250, timeoutDelay);
-      (timeoutCallback as any)();
-      timeoutCallback = null;
-      await microtasksFinished();
+      // 2. Advance timer to complete opening animation (250ms)
+      mockTimer.tick(249);
+      await flushUpdates();
+      assertTrue(appMenuButton.isAnimating);
+      mockTimer.tick(1);
+      await flushUpdates();
 
       // Opening animation is complete, but menu is still open:
       // glowUpActive remains true, isAnimating becomes false
@@ -545,7 +550,7 @@ suite('AppMenuButtonTest', function() {
         ...appMenuButton.state,
         isContextMenuVisible: false,
       };
-      await microtasksFinished();
+      await flushUpdates();
 
       // During closing animation, end icon is shown, still active and
       // animating
@@ -555,13 +560,12 @@ suite('AppMenuButtonTest', function() {
       assertEquals(
           'webui-toolbar:app_menu_glow_up_end', crIcon.getAttribute('icon'));
 
-      // 4. Advance timer to complete closing animation
-      assertTrue(!!timeoutCallback);
-      assertEquals(250, timeoutDelay);
-      (timeoutCallback as any)();
-      timeoutCallback = null;
-      await microtasksFinished();
-      await appMenuButton.updateComplete;
+      // 4. Advance timer to complete closing animation (250ms)
+      mockTimer.tick(249);
+      await flushUpdates();
+      assertTrue(appMenuButton.isAnimating);
+      mockTimer.tick(1);
+      await flushUpdates();
 
       // Closing animation is complete:
       // reverts to inactive, not animating, and static icon restored
@@ -570,7 +574,7 @@ suite('AppMenuButtonTest', function() {
       assertFalse(appMenuButton.hasAttribute('glow-up-active'));
       assertEquals('webui-toolbar:more_vert', crIcon.getAttribute('icon'));
     } finally {
-      (window as any).setTimeout = originalSetTimeout;
+      mockTimer.uninstall();
     }
   });
 
@@ -580,7 +584,7 @@ suite('AppMenuButtonTest', function() {
     // the DOM properly cancels any pending animation timers.
     const originalClearTimeout = window.clearTimeout;
     let clearTimeoutCalled = false;
-    (window as any).clearTimeout = (id: any) => {
+    window.clearTimeout = (id?: number) => {
       clearTimeoutCalled = true;
       originalClearTimeout(id);
     };
@@ -602,7 +606,7 @@ suite('AppMenuButtonTest', function() {
       assertFalse(appMenuButton.isAnimating);
       assertTrue(clearTimeoutCalled);
     } finally {
-      (window as any).clearTimeout = originalClearTimeout;
+      window.clearTimeout = originalClearTimeout;
     }
   });
 
@@ -681,7 +685,9 @@ suite('AppMenuButtonTest', function() {
         await microtasksFinished();
         assertEquals(
             prefersReducedMotion ? '0s' : '0.25s',
-            window.getComputedStyle(appMenuButton.$.button.$.button, '::before')
+            window
+                .getComputedStyle(
+                    appMenuButton.$.button.$.background, '::before')
                 .transitionDuration);
         if (prefersReducedMotion) {
           assertFalse(appMenuButton.glowUpActive);

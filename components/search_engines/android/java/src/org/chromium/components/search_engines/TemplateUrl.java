@@ -4,9 +4,6 @@
 
 package org.chromium.components.search_engines;
 
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-
 import org.jni_zero.CalledByNative;
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
@@ -99,7 +96,7 @@ public class TemplateUrl {
 
     /**
      * @return The template URL of the search engine. The format can be looked up in
-     *     prepopulated_engines.json.
+     *     third_party/search_engines_data/resources/definitions/prepopulated_engines.json.
      */
     public String getURL() {
         return TemplateUrlJni.get().getURL(mTemplateUrlPtr);
@@ -114,19 +111,18 @@ public class TemplateUrl {
 
     /**
      * @return The new Tab URL of the search engine. The format can be looked up in
-     *     prepopulated_engines.json.
+     *     third_party/search_engines_data/resources/definitions/prepopulated_engines.json.
      */
     public String getNewTabURL() {
         return TemplateUrlJni.get().getNewTabURL(mTemplateUrlPtr);
     }
 
     /**
-     * @return The built-in Search Engine icon (if any)
+     * @return The PNG-encoded built-in Search Engine icon bytes (if any). Must be called on the UI
+     *     thread; callers should decode the returned bytes off the UI thread.
      */
-    public @Nullable Bitmap getBuiltInSearchEngineIcon() {
-        byte @Nullable [] pngData =
-                TemplateUrlJni.get().getBuiltInSearchEngineIcon(mTemplateUrlPtr);
-        return pngData == null ? null : BitmapFactory.decodeByteArray(pngData, 0, pngData.length);
+    public byte @Nullable [] getBuiltInSearchEngineIconPngBytes() {
+        return TemplateUrlJni.get().getBuiltInSearchEngineIcon(mTemplateUrlPtr);
     }
 
     /**

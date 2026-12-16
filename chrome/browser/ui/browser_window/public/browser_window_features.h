@@ -34,11 +34,11 @@
 #include "ui/base/unowned_user_data/user_data_factory.h"
 
 class ActorBorderViewController;
+class ActorTaskSidePanelCoordinator;
 class ActorUiWindowController;
 class AvatarToolbarIphController;
 class BookmarkBarController;
 class BookmarksSidePanelCoordinator;
-class BookmarksServiceFeature;
 class BreadcrumbManagerBrowserAgent;
 
 class BrowserActions;
@@ -67,7 +67,6 @@ class BrowserWindowZoomObserver;
 class CallToActionLock;
 class ChromeLabsCoordinator;
 class ColorProviderBrowserHelper;
-class CommentsSidePanelCoordinator;
 class ContentsBorderController;
 class ContextHighlightWindowFeature;
 
@@ -84,7 +83,6 @@ class FindBarController;
 class FindBarOwner;
 class FullscreenControlHost;
 class HistoryClustersSidePanelCoordinator;
-class HistorySidePanelCoordinator;
 class ImmersiveModeController;
 class IncognitoClearBrowsingDataDialogCoordinator;
 class InitialWebUIManager;
@@ -93,6 +91,8 @@ class InstantController;
 class IOSPromoController;
 class LocationBarModel;
 class MemorySaverOptInIPHController;
+class OmniboxLatencyTracker;
+class PickUpCujController;
 class ProfileMenuCoordinator;
 class OrganizerPanelController;
 class ReadingListSidePanelCoordinator;
@@ -104,10 +104,12 @@ class SharingWindowController;
 class SidePanelRegistry;
 class SidePanelUI;
 class SigninViewController;
+class SplitViewCujController;
 class SplitViewIphController;
 class TabDragServiceFeature;
 class TabGroupFocusIphController;
 class TabListBridge;
+class TabStripFocusAnnouncer;
 
 namespace send_tab_to_self {
 class SendTabToSelfIphController;
@@ -117,12 +119,12 @@ class TabStripModel;
 class TabOverviewController;
 class TabStripServiceFeature;
 class TabsFromOtherDevicesSidePanelCoordinator;
+class ToastController;
 class ToastService;
 class TranslateController;
 class UnloadController;
 class UpgradeNotificationController;
 class VerticalTabIphController;
-class WebUIBrowserSidePanelUI;
 class WindowFeatureController;
 class WindowMetadataController;
 class ZoomBubbleCoordinator;
@@ -144,15 +146,13 @@ class DownloadToolbarUIController;
 class OverscrollPrefManager;
 #endif  // defined(USE_AURA)
 
-#if BUILDFLAG(ENABLE_EXTENSIONS) && (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC))
-class DefaultSearchExtensionControlledController;
-#endif
-
 #if BUILDFLAG(USE_ON_DEVICE_MODEL_SERVICE) && BUILDFLAG(GOOGLE_CHROME_BRANDING)
 class AIPageActionController;
 #endif
 
 #if BUILDFLAG(IS_CHROMEOS)
+class TabScrubberTarget;
+
 namespace ash::boca {
 class OnTaskLockedController;
 }  // namespace ash::boca
@@ -195,6 +195,7 @@ class ExtensionSidePanelManager;
 namespace glic {
 class GlicIphController;
 class GlicSplitButtonController;
+class SelectionToolbarController;
 }  // namespace glic
 
 namespace lens {
@@ -231,10 +232,6 @@ class SessionRestoreInfobarController;
 }  // namespace session_restore_infobar
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 
-namespace sharing_hub {
-class SharingHubWindowController;
-}  // namespace sharing_hub
-
 namespace skills {
 class SkillsUiWindowController;
 }  // namespace skills
@@ -251,6 +248,7 @@ class SharedTabGroupFeedbackController;
 }  // namespace tab_groups
 
 namespace tabs {
+class TabFreezingVoteCoordinator;
 class VerticalTabStripStateController;
 }  // namespace tabs
 
@@ -315,6 +313,8 @@ class BrowserWindowFeatures {
   // Members owned by all browser window types.
   std::unique_ptr<UnloadController> unload_controller_;
   std::unique_ptr<ActorBorderViewController> actor_border_view_controller_;
+  std::unique_ptr<ActorTaskSidePanelCoordinator>
+      actor_task_side_panel_coordinator_;
   std::unique_ptr<ttc::AiOverlayDialogController> ai_overlay_dialog_controller_;
 
   // Helper which handles bookmark app specific browser configuration.
@@ -325,7 +325,6 @@ class BrowserWindowFeatures {
   std::unique_ptr<AvatarToolbarIphController> avatar_toolbar_iph_controller_;
 
   std::unique_ptr<BookmarkBarController> bookmark_bar_controller_;
-  std::unique_ptr<BookmarksServiceFeature> bookmarks_service_feature_;
   std::unique_ptr<BookmarksSidePanelCoordinator>
       bookmarks_side_panel_coordinator_;
 
@@ -350,8 +349,6 @@ class BrowserWindowFeatures {
   std::unique_ptr<BrowserWindowZoomObserver> browser_window_zoom_observer_;
   std::unique_ptr<CallToActionLock> call_to_action_lock_;
   std::unique_ptr<ChromeLabsCoordinator> chrome_labs_coordinator_;
-  std::unique_ptr<CommentsSidePanelCoordinator>
-      comments_side_panel_coordinator_;
 
   // Helper which implements the ContentSettingBubbleModel interface.
   std::unique_ptr<BrowserContentSettingBubbleModelDelegate>
@@ -395,18 +392,20 @@ class BrowserWindowFeatures {
   std::unique_ptr<extensions::BrowserExtensionWindowController>
       extension_window_controller_;
 
+  // Must outlive `find_bar_controller_` (whose `FindBarHost` borrows it).
+  std::unique_ptr<FindBarOwner> find_bar_owner_;
+
   // The Find Bar. This may be NULL if there is no Find Bar, and if it is
   // non-NULL, it may or may not be visible.
   std::unique_ptr<FindBarController> find_bar_controller_;
-
-  std::unique_ptr<FindBarOwner> find_bar_owner_;
   std::unique_ptr<BrowserWindowFullscreenController> fullscreen_controller_;
   std::unique_ptr<glic::GlicIphController> glic_iph_controller_;
+  std::unique_ptr<glic::SelectionToolbarController>
+      glic_selection_toolbar_controller_;
   std::unique_ptr<glic::GlicSplitButtonController>
       glic_split_button_controller_;
   std::unique_ptr<HistoryClustersSidePanelCoordinator>
       history_clusters_side_panel_coordinator_;
-  std::unique_ptr<HistorySidePanelCoordinator> history_side_panel_coordinator_;
   std::unique_ptr<IncognitoClearBrowsingDataDialogCoordinator>
       incognito_clear_browsing_data_dialog_coordinator_;
   std::unique_ptr<InitialWebUIManager> initial_web_ui_manager_;
@@ -432,6 +431,7 @@ class BrowserWindowFeatures {
       memory_saver_bubble_controller_;
   std::unique_ptr<tab_groups::MostRecentSharedTabUpdateStore>
       most_recent_shared_tab_update_store_;
+  std::unique_ptr<PickUpCujController> pick_up_cuj_controller_;
   std::unique_ptr<ProfileMenuCoordinator> profile_menu_coordinator_;
   std::unique_ptr<OrganizerPanelController> organizer_panel_controller_;
   std::unique_ptr<ReadingListSidePanelCoordinator>
@@ -442,14 +442,15 @@ class BrowserWindowFeatures {
   std::unique_ptr<SessionServiceBrowserHelper> session_service_browser_helper_;
   std::unique_ptr<tab_groups::SessionServiceTabGroupSyncObserver>
       session_service_tab_group_sync_observer_;
-  std::unique_ptr<sharing_hub::SharingHubWindowController>
-      sharing_hub_window_controller_;
   std::unique_ptr<SharingWindowController> sharing_window_controller_;
   std::unique_ptr<SidePanelRegistry> side_panel_registry_;
   std::unique_ptr<SigninViewController> signin_view_controller_;
+  std::unique_ptr<SplitViewCujController> split_view_cuj_controller_;
   std::unique_ptr<SplitViewIphController> split_view_iph_controller_;
   std::unique_ptr<BrowserSyncedWindowDelegate> synced_window_delegate_;
   std::unique_ptr<TabDragServiceFeature> tab_drag_service_feature_;
+  std::unique_ptr<tabs::TabFreezingVoteCoordinator>
+      tab_freezing_vote_coordinator_;
   std::unique_ptr<tab_groups::DeletionDialogController>
       tab_group_deletion_dialog_controller_;
   std::unique_ptr<TabMenuModelDelegate> tab_menu_model_delegate_;
@@ -464,6 +465,8 @@ class BrowserWindowFeatures {
   std::unique_ptr<TabsFromOtherDevicesSidePanelCoordinator>
       tabs_from_other_devices_side_panel_coordinator_;
   std::unique_ptr<ToastService> toast_service_;
+  // Must be destroyed before toast_service_, which owns its registry.
+  std::unique_ptr<ToastController> toast_controller_;
   std::unique_ptr<TranslateController> translate_bubble_controller_;
   std::unique_ptr<ttc::EntrypointController> ttc_entrypoint_controller_;
   std::unique_ptr<UpgradeNotificationController>
@@ -472,6 +475,7 @@ class BrowserWindowFeatures {
   std::unique_ptr<send_tab_to_self::SendTabToSelfIphController>
       send_tab_to_self_iph_controller_;
   std::unique_ptr<TabGroupFocusIphController> tab_group_focus_iph_controller_;
+  std::unique_ptr<TabStripFocusAnnouncer> tab_strip_focus_announcer_;
   std::unique_ptr<VerticalTabIphController> vertical_tab_iph_controller_;
   std::unique_ptr<tabs::VerticalTabStripStateController>
       vertical_tab_strip_state_controller_;
@@ -507,18 +511,16 @@ class BrowserWindowFeatures {
       memory_saver_opt_in_iph_controller_;
   std::unique_ptr<new_tab_footer::NewTabFooterController>
       new_tab_footer_controller_;
+  std::unique_ptr<OmniboxLatencyTracker> omnibox_latency_tracker_;
   std::unique_ptr<omnibox::OmniboxPopupCloser> omnibox_popup_closer_;
   std::unique_ptr<ScrimViewController> scrim_view_controller_;
   std::unique_ptr<tab_groups::SharedTabGroupFeedbackController>
       shared_tab_group_feedback_controller_;
-  std::unique_ptr<SidePanelUI> side_panel_coordinator_;
+  std::unique_ptr<SidePanelUI> side_panel_ui_;
   std::unique_ptr<skills::SkillsUiWindowController>
       skills_ui_window_controller_;
   std::unique_ptr<split_tabs::SplitTabHighlightController>
       split_tab_highlight_controller_;
-
-  // Members owned only when a WebUIBrowserWindow is used.
-  std::unique_ptr<WebUIBrowserSidePanelUI> webui_browser_side_panel_ui_;
 
   // Platform-specific members.
 #if BUILDFLAG(IS_MAC)
@@ -546,6 +548,7 @@ class BrowserWindowFeatures {
 #if BUILDFLAG(IS_CHROMEOS)
   std::unique_ptr<chromeos::LockedStateController> locked_state_controller_;
   std::unique_ptr<ash::boca::OnTaskLockedController> on_task_locked_controller_;
+  std::unique_ptr<TabScrubberTarget> tab_scrubber_target_;
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -559,11 +562,6 @@ class BrowserWindowFeatures {
 #if BUILDFLAG(ENABLE_EXTENSIONS)
   std::unique_ptr<extensions::ExtensionBrowserWindowHelper>
       extension_browser_window_helper_;
-
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-  std::unique_ptr<DefaultSearchExtensionControlledController>
-      default_search_extension_controlled_controller_;
-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
 
 #if BUILDFLAG(USE_ON_DEVICE_MODEL_SERVICE) && BUILDFLAG(GOOGLE_CHROME_BRANDING)

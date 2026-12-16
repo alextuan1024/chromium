@@ -16,6 +16,7 @@
 #include "chrome/browser/ttc/core/pointer_tracker.h"
 #include "chrome/browser/ttc/core/session_controller.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
+#include "components/ttc/app/public/tool_types.h"
 
 namespace ttc {
 
@@ -165,7 +166,7 @@ void TtcEvalHarness::SendAudio(base::span<const int16_t> pcm16_samples,
   injected_audio_.assign(pcm16_samples.begin(), pcm16_samples.end());
   injected_audio_offset_ = 0;
 
-  audio_pump_timer_.Start(FROM_HERE, base::Milliseconds(100),
+  audio_pump_timer_.Start(FROM_HERE, base::Milliseconds(40),
                           base::BindRepeating(&TtcEvalHarness::PumpAudio,
                                               weak_factory_.GetWeakPtr()));
 }
@@ -176,7 +177,7 @@ void TtcEvalHarness::PumpAudio() {
     return;
   }
 
-  constexpr size_t kChunkSamples = 1600;  // 100 ms at 16 kHz.
+  constexpr size_t kChunkSamples = 640;  // 40 ms at 16 kHz.
   if (injected_audio_offset_ < injected_audio_.size()) {
     size_t chunk_size = std::min(
         kChunkSamples, injected_audio_.size() - injected_audio_offset_);
@@ -212,12 +213,12 @@ void TtcEvalHarness::OnOutputTranscription(const std::string& text) {
 
 void TtcEvalHarness::OnToolExecutionCompleted(const std::string& tool_name,
                                               const base::DictValue& arguments,
-                                              bool success) {
+                                              const ToolResponse& response) {
   if (current_turn_result_) {
     auto tool_call = mojom::TurnToolCall::New();
     tool_call->name = tool_name;
     base::DictValue dict = arguments.Clone();
-    if (!success) {
+    if (!response.Ok()) {
       dict.Set("error", true);
     }
     tool_call->arguments = base::Value(std::move(dict));

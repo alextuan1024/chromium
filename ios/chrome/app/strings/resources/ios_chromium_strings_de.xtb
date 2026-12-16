@@ -92,6 +92,7 @@ Du kannst erst neue Lesezeichen in deinem Konto speichern, wenn du einige gelös
 <translation id="2640367368802736659">Chromium-Tipp: Mit Google Lens suchen, was du gerade siehst</translation>
 <translation id="2650312721222849884">Aktiviere die Synchronisierung, um deine Tabs überall dort aufzurufen, wo du Chromium verwendest</translation>
 <translation id="2684230048001240293">Du kannst Chromium als Standardbrowser festlegen, um Tabs, Passwörter und Zahlungsinformationen auf allen deinen Geräten zu synchronisieren</translation>
+<translation id="2718579559592158649">Mit automatischem Browsen in Chromium mehr erledigen</translation>
 <translation id="2730884209570016437">Chromium kann nicht auf die Kamera zugreifen, da diese gerade von einer anderen App verwendet wird</translation>
 <translation id="2798503587425057129">Öffnet die Chromium-Leseliste.</translation>
 <translation id="28276745681323897">Du kannst in deinem Google-Konto <ph name="BEGIN_LINK" />festlegen, welche Chromium-Daten gespeichert werden<ph name="END_LINK" />.
@@ -285,11 +286,11 @@ Wichtige Hinweise:
 <translation id="6680609900732453726">Mit der Geräteauthentifizierung bleiben deine Browsing-Aktivitäten privat, wenn du Chromium schließt</translation>
 <translation id="6696512128741076907">Du kannst Chromium als Standardbrowser festlegen, um Links aus anderen Apps sofort zu öffnen.</translation>
 <translation id="6752854822223394465">Deine Organisation richtet Chromium ein…</translation>
-<translation id="6777348401413221846">Video im Vollbildmodus, in dem gezeigt wird, wie Chromium als Standardbrowser festgelegt werden kann: Öffne unter iOS die Chromium-Einstellungen, tippe auf „Standard-Browser-App“ und wähle „Chromium“ aus.</translation>
 <translation id="6794054469102824109">Öffnet Chromium Dino.</translation>
 <translation id="6820823224820483452">Chromium konnte nicht alle Passwörter prüfen. Versuche es morgen noch einmal.</translation>
 <translation id="6830782797004194206">Mit Chromium Autofill schneller anmelden</translation>
 <translation id="6831043979455480757">Übersetzen</translation>
+<translation id="6832746847700888936">Gemini in Chromium ausprobieren</translation>
 <translation id="6852419005633611413">Über das Startbildschirm-Dock schneller auf Chromium zugreifen</translation>
 <translation id="6852799557929001644">Du kannst in anderen Apps auf diesem Gerät auf deine Chromium-Passwörter und mehr zugreifen.</translation>
 <translation id="6911341667534646387">Chromium-Daten in deinem Google-Konto weiterhin verwenden</translation>
@@ -320,6 +321,7 @@ Nur Personen, die deine Passphrase kennen, können deine verschlüsselten Daten 
 <translation id="7531461704633548377">Aus Chromium</translation>
 <translation id="7554983317097061001">Chromium-Tipp: Chromium ins Dock verschieben</translation>
 <translation id="7576863740961052505">Chromium-Einstellungen verwalten</translation>
+<translation id="7656340475565475526">Chromium für dich suchen lassen</translation>
 <translation id="7674213385180944843">Öffne „Einstellungen“ &gt; „Datenschutz“ &gt; „Kamera“ &gt; „Chromium“ und aktiviere die Kamera.</translation>
 <translation id="7733418656985455268">Chromium-Tipp: Mit Lens suchen</translation>
 <translation id="7747820849741499258">In Chromium suchen</translation>
@@ -361,8 +363,9 @@ Nur Personen, die deine Passphrase kennen, können deine verschlüsselten Daten 
 <translation id="8602103377623855616">Chromium-Seite</translation>
 <translation id="865600487977764604">Schützt dich in Chromium und erhöht möglicherweise die Sicherheit in anderen Google-Apps, wenn du angemeldet bist.</translation>
 <translation id="8663480472502753423">Chromium auf dem neuesten Stand halten</translation>
-<translation id="8671588626059602995">Sorge dafür, dass alle Links immer in Chromium geöffnet werden.</translation>
+<translation id="8671588626059602995">Öffne alle Links immer in Chromium.</translation>
 <translation id="8685813584220679697">Melde dich bei dieser Website und in Chromium an.</translation>
+<translation id="86879825373524322">Gemini in Chromium nutzt automatisches Browsen, um dir mit deinen Tabs zu helfen und Dinge zu erledigen, z. B. Termine zu buchen oder Einkaufswagen zusammenzustellen. Der Assistent zeigt die einzelnen Schritte an und versucht, vor sensiblen Schritten deine Bestätigung einzuholen. Du hast jederzeit die Möglichkeit, den Vorgang zu unterbrechen oder selbst zu übernehmen.</translation>
 <translation id="8697693743327341604">Wenn du einen Vorschlag auswählst oder ignorierst, passt sich Chromium an, damit du in Zukunft relevantere Vorschläge siehst.</translation>
 <translation id="869832267508702259">Lege Chromium als Standardbrowser fest, um überall, wo du surfst, Informationen von Gemini zu erhalten</translation>
 <translation id="8698780336333802489">In Chromium importieren</translation>

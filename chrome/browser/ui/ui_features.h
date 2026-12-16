@@ -8,6 +8,8 @@
 #ifndef CHROME_BROWSER_UI_UI_FEATURES_H_
 #define CHROME_BROWSER_UI_UI_FEATURES_H_
 
+#include <stddef.h>
+
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 #include "build/build_config.h"
@@ -63,6 +65,7 @@ BASE_DECLARE_FEATURE(kLinuxPerProfileAppId);
 // All feature flags associated with Glow Up, apart from those in
 // ui_base_features.h
 BASE_DECLARE_FEATURE(kTabStripDeclutter);
+BASE_DECLARE_FEATURE(kTabStripDeclutterFollowUp);
 BASE_DECLARE_FEATURE_PARAM(bool, kTabStripDeclutterActiveTabCloseHideEnabled);
 BASE_DECLARE_FEATURE_PARAM(bool, kTabStripDeclutterInactiveTabCloseHideEnabled);
 BASE_DECLARE_FEATURE_PARAM(int, kTabStripDeclutterMaxTabWidthForCloseHide);
@@ -73,7 +76,6 @@ BASE_DECLARE_FEATURE_PARAM(bool, kToolbarGlowUpBookmarkEnabled);
 BASE_DECLARE_FEATURE(kMenuSimplification);
 BASE_DECLARE_FEATURE_PARAM(bool,
                            kMenuSimplificationGlicSearchAboveSaveAndPrint);
-BASE_DECLARE_FEATURE(kTabGroupColorRefresh);
 BASE_DECLARE_FEATURE(kWebuiRefresh2026);
 BASE_DECLARE_FEATURE(kAppMenuGlowUp);
 // Enables the redesigned Settings 2026 refresh features and search UX.
@@ -82,6 +84,12 @@ BASE_DECLARE_FEATURE(kSettingsRefresh2026);
 // and the search WebUI that consumes it. Only takes effect when
 // kSettingsRefresh2026 is also enabled.
 BASE_DECLARE_FEATURE(kSettingsSearch2026);
+// Enables the standalone Toolbar subpage (chrome://settings/appearance/toolbar)
+// in Settings.
+BASE_DECLARE_FEATURE(kSettingsToolbarSubpage);
+// Groups configured (non-default) permissions above default permissions on the
+// Site Details settings page. See crbug.com/534671161.
+BASE_DECLARE_FEATURE(kSiteDetailsHighlightConfiguredPermissions);
 // Enables search in the app Chrome menu.
 BASE_DECLARE_FEATURE(kChroMenuSearch);
 // Enables the redesigned History page refresh features.
@@ -92,12 +100,13 @@ BASE_DECLARE_FEATURE_PARAM(double, kChroMenuSearchSynonymWeight);
 BASE_DECLARE_FEATURE_PARAM(double, kChroMenuSearchMinScore);
 
 bool IsTabStripDeclutterEnabled();
+bool IsTabStripDeclutterActiveTabCloseHideEnabled();
+bool IsTabStripDeclutterInactiveTabCloseHideEnabled();
 bool IsToolbarGlowUpEnabled();
 bool IsToolbarGlowUpReloadEnabled();
 bool IsToolbarGlowUpBackForwardEnabled();
 bool IsToolbarGlowUpBookmarkEnabled();
 bool IsMenuSimplificationEnabled();
-bool IsTabGroupColorRefreshEnabled();
 bool IsWebuiRefresh2026Enabled();
 bool IsSettingsRefresh2026Enabled();
 bool IsSettingsSearch2026Enabled();
@@ -229,27 +238,7 @@ BASE_DECLARE_FEATURE(kOmniboxEverywhereVirtualFocusNavigation);
 BASE_DECLARE_FEATURE(kOmniboxPopupDesktopWidget);
 BASE_DECLARE_FEATURE(kWebuiBrowserVirtualFocusNavigation);
 
-BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kShowDropTargetForTabDelay);
-
-// Overrides the `kSplitViewTabDraggingUpdates` feature flag if set.
-// The drop target is only shown if the mouse hasn't moved a certain distance
-// over a period of time. The timer and distance used scales linearly with the
-// size of the drop target.
-BASE_DECLARE_FEATURE(kSplitViewDragAndDropVelocity);
-BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kSplitViewDragAndDropMinDelay);
-BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kSplitViewDragAndDropMaxDelay);
-BASE_DECLARE_FEATURE_PARAM(int, kSplitViewDragAndDropMinDistanceThreshold);
-BASE_DECLARE_FEATURE_PARAM(int, kSplitViewDragAndDropMaxDistanceThreshold);
-
-BASE_DECLARE_FEATURE(kTabDuplicateMetrics);
-
 BASE_DECLARE_FEATURE(kTabCopyLinks);
-
-BASE_DECLARE_FEATURE(kCollapseTabGroupDuringDrag);
-
-#if !BUILDFLAG(IS_ANDROID)
-BASE_DECLARE_FEATURE(kNewTabButtonContextMenu);
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 BASE_DECLARE_FEATURE(kTabHoverCardImages);
 
@@ -289,8 +278,6 @@ inline constexpr char kTabHoverCardAdditionalMaxWidthDelay[] =
 // If enabled, use desktop widget to show tab modal dialogs.
 BASE_DECLARE_FEATURE(kTabModalUsesDesktopWidget);
 
-BASE_DECLARE_FEATURE(kTearOffWebAppTabOpensWebAppWindow);
-
 #if !BUILDFLAG(IS_ANDROID)
 // Enables a three-button password save dialog variant (essentially adding a
 // "not now" button alongside "never").
@@ -308,11 +295,6 @@ BASE_DECLARE_FEATURE(kManagedProfileRequiredInterstitial);
 // Enables WebUI migration for chrome://management on Android Mobile.
 BASE_DECLARE_FEATURE(kMigrateManagementPageToWebUIOnMobile);
 
-// Cocoa to views migration.
-#if BUILDFLAG(IS_MAC)
-BASE_DECLARE_FEATURE(kViewsJSAppModalDialog);
-#endif
-
 #if BUILDFLAG(IS_MAC)
 // When enabled, a new browser window does not activate the input method for
 // its focused location bar until the window has presented its first frame.
@@ -325,10 +307,6 @@ BASE_DECLARE_FEATURE(kMacDeferInputContextUntilFirstPaint);
 // applications section.
 BASE_DECLARE_FEATURE(kPageSpecificDataDialogRelatedInstalledAppsSection);
 
-// Gates the optimization to cache LocationBarView in
-// LensOverlayHomeworkPageActionController.
-BASE_DECLARE_FEATURE(kLensOverlayHomeworkPageActionFocusOptimization);
-
 // Enables the anchored message bubble to close when deactivated (e.g. when
 // losing focus).
 BASE_DECLARE_FEATURE(kPageActionAnchoredMessageEasyDismiss);
@@ -338,10 +316,6 @@ BASE_DECLARE_FEATURE(kPageActionAnchoredMessageEasyDismiss);
 // message arrives while the tab is inactive, the message is downgraded to a
 // suggestion chip.
 BASE_DECLARE_FEATURE(kPageActionAnchoredMessageActiveTabOnly);
-
-// Gates the optimization for AI Mode page action to reduce mouse pressed
-// latency.
-BASE_DECLARE_FEATURE(kAiModePageActionOptimization);
 
 // Gates skipping unchanged-visibility omnibox suppression notifications on
 // location bar focus changes, to reduce mouse pressed latency.
@@ -357,9 +331,6 @@ BASE_DECLARE_FEATURE(kPageActionsPrioritySelectorProductMessagingController);
 // Enables the elevated capsule toolbar for page actions.
 BASE_DECLARE_FEATURE(kPageActionsElevatedToolbar);
 bool IsPageActionsElevatedToolbarEnabled();
-
-// If enabled, the by date history will show in the side panel.
-BASE_DECLARE_FEATURE(kByDateHistoryInSidePanel);
 
 // If enabled, the "Tabs from other devices" side panel will be available.
 BASE_DECLARE_FEATURE(kTabsFromOtherDevicesSidePanel);
@@ -427,18 +398,14 @@ BASE_DECLARE_FEATURE(kTabGroupsFocusing);
 BASE_DECLARE_FEATURE_PARAM(bool, kTabGroupsFocusFreezing);
 BASE_DECLARE_FEATURE_PARAM(int, kTabGroupsFocusingIphMinTabs);
 BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kTabGroupsFocusingIphPromoDelay);
+BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kTabGroupsUnfocusingIphPromoDelay);
 bool IsTabGroupsFocusFreezingEnabled();
 
 BASE_DECLARE_FEATURE(kNonGroupFocus);
 BASE_DECLARE_FEATURE_PARAM(int, kNonGroupFocusIphMinTabs);
 
-BASE_DECLARE_FEATURE(kOmniboxResizingPrioritization);
-
-BASE_DECLARE_FEATURE(kToolbarAppMenuLabelResizing);
-
-BASE_DECLARE_FEATURE(kToolbarProfileChipResizing);
-
-BASE_DECLARE_FEATURE(kToolbarGlicButtonResizing);
+BASE_DECLARE_FEATURE(kParallelUnloadDispatch);
+BASE_DECLARE_FEATURE_PARAM(size_t, kParallelUnloadMaxInFlight);
 
 // Whether or not OSCryptAsyncAvailabilityInfoBarDelegate is enabled.
 // Currently only used on MacOS as that's the only platform we can

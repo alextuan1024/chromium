@@ -50,6 +50,7 @@
 #include "ui/views/controls/button/single_animated_image_container.h"
 #include "ui/views/style/platform_style.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/widget/widget_delegate.h"
 
 namespace page_actions {
@@ -141,6 +142,11 @@ base::CallbackListSubscription PageActionView::AddVisibilityChangedCallback(
   return visibility_changed_callbacks_.Add(std::move(callback));
 }
 
+base::CallbackListSubscription PageActionView::AddAnimateOutFinishedCallback(
+    AnimateOutFinishedCallback callback) {
+  return animate_out_finished_callbacks_.Add(std::move(callback));
+}
+
 void PageActionView::SetIsChipShowingChangedCallback(
     IsChipShowingChangedCallback callback) {
   is_chip_showing_changed_callback_ = std::move(callback);
@@ -224,6 +230,7 @@ void PageActionView::OnPageActionModelChanged(
   const bool visible = model.GetVisible();
   const bool declared_changed = (declared_visible_ != visible);
   declared_visible_ = visible;
+  is_shown_or_exiting_ |= visible;
   UpdateVisibility(model);
 
   if (declared_changed) {
@@ -409,6 +416,13 @@ void PageActionView::HideImmediately() {
   declared_visible_ = false;
   ResetVisibilityAnimation(0.0);
   SetVisible(false);
+  NotifyAnimateOutFinished();
+}
+
+void PageActionView::NotifyAnimateOutFinished() {
+  if (std::exchange(is_shown_or_exiting_, false)) {
+    animate_out_finished_callbacks_.Notify(this);
+  }
 }
 
 void PageActionView::OnPageActionModelWillBeDeleted(
@@ -439,6 +453,10 @@ void PageActionView::SetVisible(bool visible) {
 
 bool PageActionView::GetDeclaredVisible() const {
   return declared_visible_;
+}
+
+bool PageActionView::IsAnimatingOut() const {
+  return !declared_visible_ && visibility_animation_.is_animating();
 }
 
 actions::ActionId PageActionView::GetActionId() const {
@@ -537,6 +555,7 @@ void PageActionView::AnimationEnded(const gfx::Animation* animation) {
     if (!declared_visible_) {
       SetEnabled(false);
       SetVisible(false);
+      NotifyAnimateOutFinished();
     } else {
       // Invalidate layout cached on the final frame while is_animating() was
       // still true.

@@ -47,6 +47,7 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
+#include "base/threading/platform_thread.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/time/default_clock.h"
 #include "base/timer/elapsed_timer.h"
@@ -138,7 +139,8 @@ std::optional<int> AwMainDelegate::BasicStartupComplete() {
   // This is needed for sharing textures across the different GL threads.
   cl->AppendSwitch(switches::kEnableThreadedTextureMailboxes);
 
-  // WebView does not yet support screen orientation locking.
+  // Suppress content's default ScreenOrientationDelegateAndroid so WebView can
+  // register its own per-WebView AwScreenOrientationDelegate instead.
   cl->AppendSwitch(switches::kDisableScreenOrientationLock);
 
   // WebView does not currently support Web Speech Synthesis API,
@@ -374,6 +376,7 @@ std::optional<int> AwMainDelegate::PostEarlyInitialization(
 
   InitializeMemorySystem(is_browser_process);
   base::Lock::InitializeFeatures();
+  base::PlatformThread::InitializeFeatures();
 
   return std::nullopt;
 }

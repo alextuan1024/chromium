@@ -60,6 +60,7 @@ import org.chromium.chrome.test.transit.page.RecentTabsPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.util.ChromeApplicationTestUtils;
 import org.chromium.chrome.test.util.ChromeTabUtils;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.WindowAndroid;
@@ -80,7 +81,7 @@ public class TabTest {
 
     private Tab mTab;
     private int mRootIdForReset;
-    private Token mTabGroupIdForReset;
+    private TabGroupId mTabGroupIdForReset;
     private CallbackHelper mOnTitleUpdatedHelper;
     private final List<Tab> mExtraTabs = new ArrayList<>();
 
@@ -282,7 +283,7 @@ public class TabTest {
         tabState.timestampMillis = 437289L;
         tabState.lastNavigationCommittedTimestampMillis = 748932L;
         tabState.rootId = 5;
-        tabState.tabGroupId = new Token(1L, 2L);
+        tabState.tabGroupId = TabGroupId.fromRawToken(new Token(1L, 2L));
         tabState.tabHasSensitiveContent = true;
         tabState.isPinned = true;
 
@@ -423,15 +424,13 @@ public class TabTest {
         }
 
         WebPageStation bgPage =
-                WebPageStation.waitForWebPageLoad(
-                        Triggers.runOnUiThreadTo(
+                Triggers.runOnUiThreadTo(
                                 () -> {
                                     TabModel model =
                                             mActivityTestRule.getActivity().getCurrentTabModel();
                                     TabModelUtils.setIndex(model, model.indexOf(bgTab));
-                                }),
-                        bgTab,
-                        secondUrl);
+                                })
+                        .reach(WebPageStation.at(secondUrl).loadedIn(bgTab));
         assertNotNull(bgTab.getView());
 
         ThreadUtils.runOnUiThreadBlocking(

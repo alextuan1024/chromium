@@ -131,6 +131,12 @@ const TemplateURL* KeywordProvider::GetTemplateUrlForText(
     return nullptr;
   }
 
+  // Suppress non-featured "@keyword" engines superseded by an enabled agent
+  // extension owning "keyword".
+  if (client_->IsSupersededByAgentExtension(*template_url)) {
+    return nullptr;
+  }
+
   return template_url;
 }
 
@@ -248,6 +254,13 @@ void KeywordProvider::Start(const AutocompleteInput& input,
 
     // Prune any keywords for inactive search engines.
     if (!template_url->CanBeUsedForKeywordMatching()) {
+      i = turls.erase(i);
+      continue;
+    }
+
+    // Prune non-featured "@keyword" engines superseded by an enabled agent
+    // extension owning "keyword".
+    if (client_->IsSupersededByAgentExtension(*template_url)) {
       i = turls.erase(i);
       continue;
     }
@@ -444,7 +457,7 @@ void KeywordProvider::FillInUrlAndContents(
         turl == GetTemplateURLService()->GetDefaultSearchProvider();
     match->destination_url = GURL(turl_ref.ReplaceSearchTerms(
         search_terms_args, GetTemplateURLService()->search_terms_data()));
-    match->contents = AutocompleteMatch::SanitizeString(remaining_input);
+    match->contents = AutocompleteInput::SanitizeString(remaining_input);
     match->contents_class.emplace_back(0, ACMatchClassification::NONE);
   }
 }

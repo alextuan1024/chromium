@@ -37,6 +37,7 @@ import org.chromium.base.supplier.NonNullObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.ui.LayoutInflaterUtils;
+import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.base.ViewUtils;
 import org.chromium.ui.insets.InsetObserver;
 import org.chromium.ui.modaldialog.DialogDismissalCause;
@@ -80,12 +81,10 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
                 assumeNonNull(mDialog)
                         .setCanceledOnTouchOutside(
                                 model.get(ModalDialogProperties.CANCEL_ON_TOUCH_OUTSIDE));
-            } else if (ModalDialogProperties.APP_MODAL_DIALOG_BACK_PRESS_HANDLER == propertyKey) {
+            } else if (ModalDialogProperties.BACK_PRESS_HANDLER == propertyKey) {
                 assumeNonNull(mDialog)
                         .getOnBackPressedDispatcher()
-                        .addCallback(
-                                model.get(
-                                        ModalDialogProperties.APP_MODAL_DIALOG_BACK_PRESS_HANDLER));
+                        .addCallback(model.get(ModalDialogProperties.BACK_PRESS_HANDLER));
             } else {
                 super.bind(model, view, propertyKey);
             }
@@ -129,6 +128,12 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
                 R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledNegativeButton_Fullscreen,
                 R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledNegativeButton_DialogWhenLarge,
                 R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledNegativeButton_Fullscreen_Dark
+            },
+            {
+                R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledButtons,
+                R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledButtons_Fullscreen,
+                R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledButtons_DialogWhenLarge,
+                R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledButtons_Fullscreen_Dark
             }
         };
         int dialogIndex = 0;
@@ -149,6 +154,9 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
         } else if (buttonStyle
                 == ModalDialogProperties.ButtonStyles.PRIMARY_OUTLINE_NEGATIVE_FILLED) {
             buttonIndex = 2;
+        } else if (buttonStyle
+                == ModalDialogProperties.ButtonStyles.PRIMARY_FILLED_NEGATIVE_FILLED) {
+            buttonIndex = 3;
         }
         mDialog = new ComponentDialog(mContext, styles[buttonIndex][dialogIndex]);
         if (mIsEdgeToEdgeEverywhereEnabled) {
@@ -231,8 +239,7 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
     @Override
     protected void removeDialogView(@Nullable PropertyModel model) {
         if (model != null) {
-            OnBackPressedCallback callback =
-                    model.get(ModalDialogProperties.APP_MODAL_DIALOG_BACK_PRESS_HANDLER);
+            OnBackPressedCallback callback = model.get(ModalDialogProperties.BACK_PRESS_HANDLER);
             if (callback != null) {
                 callback.remove();
             }
@@ -342,7 +349,7 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
                     mContext.getResources()
                             .getDimensionPixelSize(R.dimen.modal_dialog_view_external_margin);
         }
-        int horizontalMargin = mFixedMargin;
+        int horizontalMargin = hasFixedHorizontalMargin() ? mFixedMargin : 0;
         int verticalMargin =
                 ModalDialogFeatureMap.isLargeFormFactorUiEnabled(mContext)
                         ? mContext.getResources()
@@ -406,6 +413,18 @@ public class AppModalPresenter extends ModalDialogManager.Presenter {
 
     private boolean isEdgeToEdgeActive() {
         return mEdgeToEdgeStateSupplier != null && mEdgeToEdgeStateSupplier.get();
+    }
+
+    /**
+     * Whether the dialog keeps a fixed distance from the app window's left and right edges. On
+     * phones, the theme's minimum window width already keeps the window off the edges, and a fixed
+     * margin would make the dialog view narrower than its window and background.
+     *
+     * <p>TODO(crbug.com/552592781): Drop the flag check once ModalDialogUiPolish is removed.
+     */
+    private boolean hasFixedHorizontalMargin() {
+        return !ModalDialogFeatureMap.sModalDialogUiPolish.isEnabled()
+                || DeviceFormFactor.isNonMultiDisplayContextOnTablet(mContext);
     }
 
     private boolean isFullScreenDialog(Context context, @Nullable PropertyModel model) {

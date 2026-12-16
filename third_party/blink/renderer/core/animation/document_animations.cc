@@ -231,7 +231,10 @@ void DocumentAnimations::UpdateAnimationTimingIfNeeded() {
 }
 
 void DocumentAnimations::ExecutePendingCompositorTriggerNotifications() {
-  for (AnimationTrigger* trigger : triggers_) {
+  // Iterate over a copy, as any triggers constructed while executing the
+  // notifications are added to `triggers_`.
+  HeapVector<Member<AnimationTrigger>> triggers(triggers_);
+  for (AnimationTrigger* trigger : triggers) {
     trigger->ExecutePendingCompositorNotifications();
   }
 }
@@ -379,9 +382,9 @@ void DocumentAnimations::PrepareAnimationsForSVGImageReset(
 
 void DocumentAnimations::DetachCompositorTimelines() {
   if (!Platform::Current()->IsThreadedAnimationEnabled() ||
-      !document_->GetSettings()->GetAcceleratedCompositingEnabled() ||
-      !document_->GetPage())
+      !document_->GetPage() || !document_->GetPage()->DoesComposite()) {
     return;
+  }
 
   for (auto& timeline : timelines_) {
     cc::AnimationTimeline* compositor_timeline = timeline->CompositorTimeline();
@@ -398,8 +401,7 @@ void DocumentAnimations::DetachCompositorTimelines() {
 
 void DocumentAnimations::DetachCompositorTriggers() {
   if (!Platform::Current()->IsThreadedAnimationEnabled() ||
-      !document_->GetSettings()->GetAcceleratedCompositingEnabled() ||
-      !document_->GetPage()) {
+      !document_->GetPage() || !document_->GetPage()->DoesComposite()) {
     return;
   }
 
@@ -464,8 +466,31 @@ void DocumentAnimations::GetAnimationsTargetingTreeScope(
       Element* target = effect->target();
       if (!target || !target->isConnected())
         continue;
-      if (&tree_scope != &target->GetTreeScope())
+      Element* effect_target = effect->EffectTarget();
+      if (effect_target && effect_target != target &&
+          effect->pseudoElement().empty()) {
+        // When target() was sanitized to the host for an internal user-agent
+        // shadow element (effect_target != target with no pseudoElement), scope
+        // the animation to the connected effect_target so it is not exposed on
+        // the host (even if effect_target is subsequently detached).
+        if (!effect_target->isConnected() ||
+            &tree_scope != &effect_target->GetTreeScope()) {
+          continue;
+        }
+      } else if (effect_target && effect_target->IsPseudoElement() &&
+                 effect_target->isConnected()) {
+        // Connected pseudo-elements (including ones inside a user-agent shadow
+        // tree) are scoped to effect_target's TreeScope. Disconnected
+        // pseudo-elements are adopted into Document by PseudoElement::Dispose()
+        // (and CSS animations on detached UA shadow elements are canceled on
+        // detach), so disconnected pseudo-elements fall through to
+        // target->GetTreeScope() to preserve author shadow-root scoping.
+        if (&tree_scope != &effect_target->GetTreeScope()) {
+          continue;
+        }
+      } else if (&tree_scope != &target->GetTreeScope()) {
         continue;
+      }
       animations.push_back(animation);
     }
   }
@@ -537,7 +562,12 @@ void DocumentAnimations::UpdateCompositorAnimationTriggers(
     return;
   }
 
-  for (AnimationTrigger* trigger : triggers_) {
+  // Creating a compositor trigger can resolve style-dependent timeline
+  // offsets, which can synchronously recalculate slot assignments and update
+  // style. Triggers constructed by that style update are added to `triggers_`,
+  // so iterate over a copy.
+  HeapVector<Member<AnimationTrigger>> triggers(triggers_);
+  for (AnimationTrigger* trigger : triggers) {
     trigger->UpdateCompositorTrigger(paint_artifact_compositor);
   }
 }

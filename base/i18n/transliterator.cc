@@ -4,37 +4,33 @@
 
 #include "base/i18n/transliterator.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "base/check.h"
-#include "base/i18n/transliterator_buildflags.h"
-
-#if BUILDFLAG(BUILD_RUST_TRANSLIT)
-#include "base/i18n/transliterator.rs.h"
-#include "base/strings/string_view_rust.h"
-#include "base/strings/utf_string_conversions.h"
-#include "third_party/rust/cxx/v1/cxx.h"
-#else
-#include <optional>
-
 #include "base/containers/fixed_flat_map.h"
+#include "base/feature_list.h"
+#include "base/i18n/icubridge/features.h"
+#include "base/i18n/transliterator.rs.h"
 #include "base/i18n/unicodestring.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_rust.h"
+#include "base/strings/utf_string_conversions.h"
 #include "third_party/icu/source/i18n/unicode/translit.h"
+#include "third_party/rust/cxx/v1/cxx.h"
+
 #if UCONFIG_NO_TRANSLITERATION
-#error \
-    "enable_rust_translit=false requires ICU4C transliteration (UCONFIG_NO_TRANSLITERATION=0)"
-#endif
+#error "ICU4C transliterator fallback requires UCONFIG_NO_TRANSLITERATION=0"
 #endif
 
 namespace base {
 namespace i18n {
 
-#if BUILDFLAG(BUILD_RUST_TRANSLIT)
 namespace {
 
 class ICU4XTransliterator : public Transliterator {
@@ -45,35 +41,18 @@ class ICU4XTransliterator : public Transliterator {
   ~ICU4XTransliterator() override = default;
 
   std::u16string Transliterate(std::u16string_view text) const override {
-    std::string utf8_input = UTF16ToUTF8(text);
-    rust::String result = translit_ffi::transliterate(
-        *delegate_, StringViewToRustStrUTF8(utf8_input));
+    static_assert(sizeof(char16_t) == sizeof(uint16_t) &&
+                  alignof(char16_t) == alignof(uint16_t));
+    rust::String result = translit_ffi::transliterate_utf16(
+        *delegate_,
+        rust::Slice<const uint16_t>(
+            reinterpret_cast<const uint16_t*>(text.data()), text.size()));
     return UTF8ToUTF16(RustStrToStringView(rust::Str(result)));
   }
 
  private:
   rust::Box<translit_ffi::TransliteratorWrapper> delegate_;
 };
-
-}  // namespace
-
-std::unique_ptr<Transliterator> CreateTransliterator(std::string_view id) {
-  rust::Box<translit_ffi::TransliteratorWrapper> delegate =
-      translit_ffi::create_from_id(StringViewToRustSlice(id));
-  if (!translit_ffi::is_valid(*delegate)) {
-    DCHECK(false)
-        << "Unsupported transliterator ID '" << id
-        << "'; add to //tools/crates/icu4x_datagen/config.toml, run "
-           "`python3 tools/crates/run_icu4x_datagen.py generate`, and (if "
-           "using a legacy non-BCP-47 alias) map it in "
-           "//base/i18n/translit/custom_transliterator.rs.";
-    return nullptr;
-  }
-  return std::make_unique<ICU4XTransliterator>(std::move(delegate));
-}
-
-#else
-namespace {
 
 class ICUTransliterator : public Transliterator {
  public:
@@ -94,7 +73,7 @@ class ICUTransliterator : public Transliterator {
 // Legacy ICU4C copy of Chromium's custom `und-t-und-x0-*` UTS #35 rule sets
 // (pre-compiled for ICU4X via `//tools/crates/icu4x_datagen/config.toml` and
 // `//third_party/rust/icu4x_data/transliterators/*.txt`). Keep synchronized
-// until `!BUILDFLAG(BUILD_RUST_TRANSLIT)` is removed.
+// until the ICU4C transliterator fallback is removed.
 std::optional<std::string_view> CustomRulesForBcp47Id(std::string_view id) {
   static constexpr auto kCustomRules =
       base::MakeFixedFlatMap<std::string_view, std::string_view>({
@@ -140,7 +119,7 @@ std::optional<std::string_view> CustomRulesForBcp47Id(std::string_view id) {
           // in //base/i18n/transliterator_unittest.cc).
           // Keep in sync with
           // //third_party/rust/icu4x_data/transliterators/extra_conf.txt (the
-          // long-term home once `BUILD_RUST_TRANSLIT` is enabled).
+          // long-term home once the ICU4C transliterator fallback is removed).
           // IMPORTANT: Adding a digit-lookalike? Add it to `digit_lookalikes_`
           // in //components/url_formatter/spoof_checks/idn_spoof_checker.cc,
           // too.
@@ -209,6 +188,39 @@ std::optional<std::string_view> CustomRulesForBcp47Id(std::string_view id) {
            "[৪੪୫] > 8;"
            "[૭୨౨] > 9;"
            "[—一―⸺⸻] > \\-;"},
+          // Ordinary-width folding (`FoldToOrdinaryWidth`, used by
+          // //base/i18n/unicode_string_util.cc). Keep in sync with
+          // //third_party/rust/icu4x_data/transliterators/width_folding.txt.
+          // The 53 explicit rules cover every <wide>/<narrow> code point whose
+          // 1-step decomposition target decomposes further under NFKD (the 52
+          // Halfwidth Hangul Compatibility Jamo plus U+FFE3 FULLWIDTH MACRON);
+          // this set is permanently fixed under Unicode's Decomposition
+          // Mapping Stability policy
+          // (https://www.unicode.org/policies/stability_policy.html). All
+          // remaining <wide>/<narrow> code points are folded via
+          // `::[[:ea=F:][:ea=H:]] NFKD;`.
+          {"und-t-und-x0-wfold",
+           "::[[:ea=F:][:ea=H:]];"
+           "\\uFFA0 > \\u3164;"
+           "\\uFFA1 > \\u3131; \\uFFA2 > \\u3132; \\uFFA3 > \\u3133;"
+           "\\uFFA4 > \\u3134; \\uFFA5 > \\u3135; \\uFFA6 > \\u3136;"
+           "\\uFFA7 > \\u3137; \\uFFA8 > \\u3138; \\uFFA9 > \\u3139;"
+           "\\uFFAA > \\u313A; \\uFFAB > \\u313B; \\uFFAC > \\u313C;"
+           "\\uFFAD > \\u313D; \\uFFAE > \\u313E; \\uFFAF > \\u313F;"
+           "\\uFFB0 > \\u3140; \\uFFB1 > \\u3141; \\uFFB2 > \\u3142;"
+           "\\uFFB3 > \\u3143; \\uFFB4 > \\u3144; \\uFFB5 > \\u3145;"
+           "\\uFFB6 > \\u3146; \\uFFB7 > \\u3147; \\uFFB8 > \\u3148;"
+           "\\uFFB9 > \\u3149; \\uFFBA > \\u314A; \\uFFBB > \\u314B;"
+           "\\uFFBC > \\u314C; \\uFFBD > \\u314D; \\uFFBE > \\u314E;"
+           "\\uFFC2 > \\u314F; \\uFFC3 > \\u3150; \\uFFC4 > \\u3151;"
+           "\\uFFC5 > \\u3152; \\uFFC6 > \\u3153; \\uFFC7 > \\u3154;"
+           "\\uFFCA > \\u3155; \\uFFCB > \\u3156; \\uFFCC > \\u3157;"
+           "\\uFFCD > \\u3158; \\uFFCE > \\u3159; \\uFFCF > \\u315A;"
+           "\\uFFD2 > \\u315B; \\uFFD3 > \\u315C; \\uFFD4 > \\u315D;"
+           "\\uFFD5 > \\u315E; \\uFFD6 > \\u315F; \\uFFD7 > \\u3160;"
+           "\\uFFDA > \\u3161; \\uFFDB > \\u3162; \\uFFDC > \\u3163;"
+           "\\uFFE3 > \\u00AF;"
+           "::[[:ea=F:][:ea=H:]] NFKD;"},
       });
   const auto it = kCustomRules.find(base::ToLowerASCII(id));
   if (it == kCustomRules.end()) {
@@ -220,6 +232,21 @@ std::optional<std::string_view> CustomRulesForBcp47Id(std::string_view id) {
 }  // namespace
 
 std::unique_ptr<Transliterator> CreateTransliterator(std::string_view id) {
+  if (base::FeatureList::IsEnabled(kUseIcu4xTransliterator)) {
+    rust::Box<translit_ffi::TransliteratorWrapper> delegate =
+        translit_ffi::create_from_id(StringViewToRustSlice(id));
+    if (!translit_ffi::is_valid(*delegate)) {
+      DCHECK(false)
+          << "Unsupported transliterator ID '" << id
+          << "'; add to //tools/crates/icu4x_datagen/config.toml, run "
+             "`python3 tools/crates/run_icu4x_datagen.py generate`, and (if "
+             "using a legacy non-BCP-47 alias) map it in "
+             "//base/i18n/translit/custom_transliterator.rs.";
+      return nullptr;
+    }
+    return std::make_unique<ICU4XTransliterator>(std::move(delegate));
+  }
+
   UParseError parse_err;
   UErrorCode err = U_ZERO_ERROR;
   icu::UnicodeString u_id(id.data(), id.length());
@@ -239,7 +266,6 @@ std::unique_ptr<Transliterator> CreateTransliterator(std::string_view id) {
   }
   return std::make_unique<ICUTransliterator>(std::move(delegate));
 }
-#endif  // BUILDFLAG(BUILD_RUST_TRANSLIT)
 
 }  // namespace i18n
 }  // namespace base

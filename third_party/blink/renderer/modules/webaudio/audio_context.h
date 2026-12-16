@@ -97,13 +97,9 @@ class MODULES_EXPORT AudioContext final
     // Resolves the promise and sets `resolver_` to nullptr.
     void Resolve();
 
-    // Rejects the promise with a DOMException and sets `resolver_` to nullptr.
-    void Reject(DOMException* exception);
-
-    // Rejects the promise with a v8::Local<v8::Value> and sets `resolver_` to
-    // nullptr. Used when creating an exception with
-    // V8ThrowDOMException::CreateOrEmpty.
-    void Reject(v8::Local<v8::Value>);
+    // Rejects the promise with a DOMException created with the given code and
+    // message, and sets `resolver_` to nullptr.
+    void RejectWithDOMException(DOMExceptionCode, const String& message);
 
     // Detaches the resolver without resolving or rejecting.
     void Detach();
@@ -172,7 +168,8 @@ class MODULES_EXPORT AudioContext final
 
   // mojom::blink::MediaDevicesListener
   void OnDevicesChanged(mojom::blink::MediaDeviceType,
-                        const Vector<WebMediaDeviceInfo>&) override;
+                        const Vector<WebMediaDeviceInfo>&,
+                        bool has_permission) override;
 
   // FrameVisibilityObserver
   void OnFrameHidden() override;
@@ -424,6 +421,12 @@ class MODULES_EXPORT AudioContext final
                              video_input_capabilities,
                          Vector<mojom::blink::AudioInputDeviceCapabilitiesPtr>
                              audio_input_capabilities)
+      VALID_CONTEXT_REQUIRED(main_thread_sequence_checker_);
+
+  // Updates `output_device_ids_` for audio output devices and handles active
+  // sink disconnection via render error or fallback to the default sink.
+  void UpdateOutputDeviceList(mojom::blink::MediaDeviceType device_type,
+                              const Vector<WebMediaDeviceInfo>& devices)
       VALID_CONTEXT_REQUIRED(main_thread_sequence_checker_);
 
   // A helper function used to update `v8_sink_id_` whenever `sink_id_` is

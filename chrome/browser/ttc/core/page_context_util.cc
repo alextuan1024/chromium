@@ -9,13 +9,19 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/location.h"
+#include "base/notreached.h"
+#include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/actor/enterprise_policy_checker.h"
 #include "chrome/browser/search/search.h"
 #include "components/actor/core/safety_list_manager.h"
-#include "components/actor/public/mojom/actor_types.mojom.h"
-#include "components/page_content_annotations/content/page_context_fetcher.h"
-#include "content/public/browser/page.h"
-#include "content/public/browser/web_contents.h"
+#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+#include "components/optimization_guide/content/browser/page_context_eligibility.h"
+#include "components/optimization_guide/content/browser/page_context_eligibility_api.h"
+#include "components/page_content_annotations/core/page_content_annotations_features.h"
+#include "components/ttc/app/public/page_context_types.h"
+#include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+#include "third_party/blink/public/mojom/content_extraction/ai_page_content_metadata.mojom.h"
 #include "url/gurl.h"
 
 namespace ttc {
@@ -42,74 +48,100 @@ bool IsSchemeAndHostSupported(const GURL& url) {
   return url.SchemeIsHTTPOrHTTPS();
 }
 
-}  // namespace
-
-void IsUrlSupportedForPageContext(
+std::optional<PageRestrictionReason> EvaluatePageContextEligibility(
     const GURL& url,
-    const actor::EnterprisePolicyChecker* enterprise_policy_checker,
-    base::OnceCallback<void(bool)> callback) {
-  if (!IsSchemeAndHostSupported(url)) {
-    std::move(callback).Run(false);
-    return;
+    blink::mojom::PageMetadataPtr page_metadata,
+    optimization_guide::PageContextEligibility* page_context_eligibility) {
+  if (page_metadata) {
+    optimization_guide::AIPageContentResult content_for_metadata;
+    content_for_metadata.metadata = std::move(page_metadata);
+    return optimization_guide::IsPageContextEligible(
+               url.GetHost(), url.GetPath(),
+               optimization_guide::GetFrameMetadataFromPageContent(
+                   content_for_metadata),
+               page_context_eligibility)
+               ? std::nullopt
+               : std::make_optional(PageRestrictionReason::kSafetyPolicy);
   }
 
+  const optimization_guide::PageEligibilityResult result =
+      optimization_guide::CheckPageEligibility(
+          {optimization_guide::FrameUrl(url.GetHost(), url.GetPath())},
+          page_context_eligibility);
+  switch (result.status) {
+    case optimization_guide::PageEligibility::kEligible:
+    case optimization_guide::PageEligibility::kConditionalOnMetaTags:
+      return std::nullopt;
+    case optimization_guide::PageEligibility::kIneligible:
+      return PageRestrictionReason::kSafetyPolicy;
+  }
+  NOTREACHED();
+}
+
+}  // namespace
+
+std::optional<PageRestrictionReason> GetPageRestrictionForUrlSync(
+    const GURL& url,
+    const actor::EnterprisePolicyChecker* enterprise_policy_checker) {
+  if (!IsSchemeAndHostSupported(url)) {
+    return PageRestrictionReason::kUnsupportedScheme;
+  }
   if (enterprise_policy_checker &&
       enterprise_policy_checker->Evaluate(url) ==
           actor::EnterprisePolicyChecker::UrlBlockReason::kExplicitlyBlocked) {
-    std::move(callback).Run(false);
-    return;
-  }
-
-  // Ask the actor safety lists whether a navigation from `url` to itself is
-  // allowed, and invoke `callback` with false iff it is blocked. This mirrors
-  // how the actor's safety list gating predicate (see
-  // CreateSafetyListPredicate() in chrome/browser/actor/execution_engine.cc)
-  // evaluates an event that has no distinct source URL: the destination is used
-  // as the source. As there, a lack of decision (e.g. because the lists have
-  // not been loaded) does not block.
-  actor::SafetyListManager::GetInstance()->Find(
-      url, url, base::BindOnce([](actor::SafetyListManager::Decision decision) {
-                  return decision != actor::SafetyListManager::Decision::kBlock;
-                }).Then(std::move(callback)));
-}
-
-std::optional<ToolResponse> CheckPageForCapture(
-    content::WebContents* focused_contents,
-    const base::WeakPtr<content::Page>& page,
-    bool is_url_supported) {
-  if (!is_url_supported) {
-    return ToolResponse::Error(actor::mojom::ActionResultCode::kUrlBlocked,
-                               "URL is not supported for page capture");
-  }
-  if (!focused_contents) {
-    return ToolResponse::Error(actor::mojom::ActionResultCode::kTabWentAway,
-                               "No active tab");
-  }
-  if (!page || &*page != &focused_contents->GetPrimaryPage()) {
-    return ToolResponse::Error(
-        actor::mojom::ActionResultCode::kScreenshotCapturePageChanged,
-        "Focused page changed during page capture");
-  }
-  if (focused_contents->IsCrashed()) {
-    return ToolResponse::Error(actor::mojom::ActionResultCode::kRendererCrashed,
-                               "Renderer crashed");
+    return PageRestrictionReason::kEnterprisePolicy;
   }
   return std::nullopt;
 }
 
-actor::mojom::ActionResultCode ToScreenshotErrorCode(
-    page_content_annotations::FetchPageContextError error) {
-  using page_content_annotations::FetchPageContextError;
-  switch (error) {
-    case FetchPageContextError::kWebContentsWentAway:
-      return actor::mojom::ActionResultCode::kTabWentAway;
-    case FetchPageContextError::kWebContentsChanged:
-      return actor::mojom::ActionResultCode::kScreenshotCapturePageChanged;
-    case FetchPageContextError::kPageContextNotEligible:
-      return actor::mojom::ActionResultCode::kScreenshotCapturePageNotEligible;
-    case FetchPageContextError::kUnknown:
-      return actor::mojom::ActionResultCode::kScreenshotCaptureFailed;
+void GetPageRestrictionForUrl(
+    const GURL& url,
+    const actor::EnterprisePolicyChecker* enterprise_policy_checker,
+    blink::mojom::PageMetadataPtr page_metadata,
+    base::OnceCallback<void(std::optional<PageRestrictionReason>)> callback) {
+  if (std::optional<PageRestrictionReason> sync_restriction =
+          GetPageRestrictionForUrlSync(url, enterprise_policy_checker)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback), *sync_restriction));
+    return;
   }
+
+  // Ask the actor safety lists whether a navigation from `url` to itself is
+  // allowed, then check `PageContextEligibility` if allowed.
+  // This mirrors how the actor's safety list gating predicate (see
+  // `CreateSafetyListPredicate()` in chrome/browser/actor/execution_engine.cc)
+  // evaluates an event that has no distinct source URL: the destination is used
+  // as the source. As there, a lack of decision (e.g. because the lists have
+  // not been loaded) does not block.
+  actor::SafetyListManager::GetInstance()->Find(
+      url, url,
+      base::BindOnce(
+          [](GURL url, blink::mojom::PageMetadataPtr page_metadata,
+             base::OnceCallback<void(std::optional<PageRestrictionReason>)>
+                 callback,
+             actor::SafetyListManager::Decision decision) {
+            if (decision == actor::SafetyListManager::Decision::kBlock) {
+              std::move(callback).Run(PageRestrictionReason::kSafetyPolicy);
+              return;
+            }
+            optimization_guide::PageContextEligibility::GetAsync(
+                base::BindOnce(&EvaluatePageContextEligibility, std::move(url),
+                               std::move(page_metadata))
+                    .Then(std::move(callback)));
+          },
+          url, std::move(page_metadata), std::move(callback)));
+}
+
+blink::mojom::AIPageContentOptionsPtr CreateActionablePageContentOptions() {
+  auto options = optimization_guide::ActionableAIPageContentOptions(
+      /*on_critical_path=*/true);
+  if (page_content_annotations::features::
+          ShouldAnnotatedPageContentExcludeAdRelated()) {
+    options->non_salient_content_config =
+        blink::mojom::NonSalientContentConfig::New();
+    options->non_salient_content_config->exclude_ad_related = true;
+  }
+  return options;
 }
 
 }  // namespace ttc

@@ -220,6 +220,7 @@
     // This option is mutually exclusive with:
     // - `browser_process_read_access`
     // - `browser_process_read_write_access`
+    // - `enterprise_policy`
     // - `origin_trial_feature_name`
     // - `public`
     // - `settable_from_internals`
@@ -233,6 +234,22 @@
     custom_enable_check: {
       default: "",
       valid_type: "str",
+    },
+
+    // Controls a RuntimeEnabledFeature via a boolean Enterprise Policy.
+    // Set `enterprise_policy: true` to use `<FeatureName>Enabled`, or
+    // `enterprise_policy: "CustomPolicyEnabled"` (the full policy name,
+    // including any suffix such as `Enabled`) when the policy name differs
+    // from `<FeatureName>Enabled`. Omit this parameter for features without an
+    // Enterprise Policy (`enterprise_policy: false` is disallowed). Generates
+    // the `SimplePolicyHandler`, profile pref
+    // ("policy.<snake_case_policy_name>"), renderer command-line switch
+    // ("<kebab-case-policy-name>-policy"), and startup override in
+    // `WebRuntimeFeaturesBase::ApplyEnterprisePolicySwitchesFromCommandLine`.
+    // Does not require `public: true` because
+    // `ApplyEnterprisePolicySwitchesFromCommandLine` is generated in Blink and
+    // calls `RuntimeEnabledFeatures::Set<Name>Enabled` directly.
+    enterprise_policy: {
     }
   },
 
@@ -306,9 +323,10 @@
       status: "experimental",
     },
     {
-      name: "AccessibilityUseAXPositionForDocumentMarkers",
-      base_feature: "none",
-      public: true,
+      // Treat an <img> whose alt contains only whitespace like alt="". Kill
+      // switch; remove once it has shipped safely. crbug.com/526669134
+      name: "AccessibilityWhitespaceOnlyAltIsEmpty",
+      status: "stable",
     },
     {
       // https://chromestatus.com/feature/5113389252739072
@@ -379,6 +397,13 @@
       name: "AIPageContentAnchoredNonFixedOffscreenNonActionability",
       status: "stable",
     },
+    {
+      // Avoid synchronous FontCache lookup when computing default_line_height_px
+      // for line-height: normal on an <html> element with no cached primary font.
+      // Killswitch M161.
+      name: "AIPageContentAvoidColdFontLoadForLineHeight",
+      status: "stable",
+    },
     // Whether to automatically build an APC content_extraction tree on load.
     {
       name: "AIPageContentBuildOnLoadForTesting",
@@ -404,6 +429,11 @@
     // semantic ARIA role or explicit ARIA label.
     {
       name: "AIPageContentEmitInterestingAria",
+      status: "stable",
+    },
+    // Emit <label>, <legend>, <caption>, and <figcaption> with kLabel.
+    {
+      name: "AIPageContentIncludeLabel",
       status: "stable",
     },
     {
@@ -444,6 +474,14 @@
     {
       name: "AIPageContentPaidContentAnnotation",
       status: "stable"
+    },
+    {
+      // Require PrePaint to have run before setting
+      // VisualRectFlag::kUseGeometryMapper in AIPageContentAgent.
+      // Killswitch for https://crbug.com/593895757. Landed in M161, remove
+      // after M162.
+      name: "AIPageContentRequirePrePaintCleanForGeometryMapper",
+      status: "stable",
     },
     // Do not force content-visibility: auto display locks during AIPageContent
     // extraction, skipping locked off-screen content-visibility: auto subtrees.
@@ -637,20 +675,21 @@
       public: true,
     },
     {
+      // Restricts the `align` presentational hint to the HTML elements the
+      // spec lists, so unknown and custom elements, and generic hosts like
+      // <span>, no longer map `align` to `text-align`. Off by default so the
+      // existing behavior ships while
+      // kHTMLAlignAttributeNonSpecListedElement measures real usage; finch
+      // flips this on later. https://crbug.com/41441191
+      name: "AlignAttributeOnlyForSpecListedElements",
+    },
+    {
       name: "AlignZoomToCenter",
       status: "stable",
     },
     {
-      name: "AllowContentInitiatedDataUrlNavigations",
-      base_feature: "none",
-    },
-    {
       name: "AllowPreloadingWithCSPMetaTag",
       status: "experimental",
-    },
-    {
-      name: "AllowSvgUseToReferenceExternalDocumentRoot",
-      status: "stable",
     },
     {
       name: "AllowSyntheticTimingForCanvasCapture",
@@ -663,6 +702,17 @@
     {
       name: "AllowURNsInIframes",
       base_feature: "none",
+    },
+    {
+      // Sends the context User-Agent as `content_user_agent` instead of a
+      // request header. Mapped from
+      // `net::features::kAllowUserAgentHeaderFromScript` in
+      // content/child/runtime_features.cc, so that the renderer and the
+      // network service agree; it has no status for the same reason.
+      // https://crbug.com/40450316
+      name: "AllowUserAgentHeaderFromScript",
+      base_feature: "none",
+      public: true,
     },
     {
       // Instead of creating a new DOMStringList on every access to
@@ -718,7 +768,7 @@
     {
       // crbug.com/538260158
       name: "AnnotationSpaceForMultiCol",
-      status: "experimental",
+      status: "stable",
     },
     {
       name: "AnonymousIframe",
@@ -839,6 +889,12 @@
       status: "test",
     },
     {
+      // Exposes WorkletPerformance.timeOrigin in AudioWorkletGlobalScope.
+      // https://chromestatus.com/feature/5108412173123584
+      name: "AudioWorkletPerformanceTimeOrigin",
+      depends_on: ["AudioWorkletPerformance"],
+    },
+    {
       name: "AudioWorkletProcessorErrorEventType",
       status: "stable",
     },
@@ -925,6 +981,11 @@
       // Disables the synchronous focus blur behavior when a focused form control
       // is disabled.
       name: "AvoidSynchronousBlurOnDisabledAttributeChange",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/591240690.
+      name: "AvoidSynchronousBlurOnFieldsetChange",
       status: "stable",
     },
     // When enabled, enforces new interoperable semantics for 3D transforms.
@@ -1022,7 +1083,9 @@
       status: "stable",
     },
     {
+      // Kill switch for https://crbug.com/594315946 and https://crbug.com/40055486.
       name: "BlinkLifecycleScriptForbidden",
+      status: "stable",
     },
     {
       name: "BlinkRuntimeCallStats",
@@ -1030,6 +1093,15 @@
     {
       // https://chromestatus.com/feature/4830298126417920
       name: "BlobBytes",
+      status: "stable",
+    },
+    {
+      // Killswitch for blocking dangling-markup HTTP(S) URLs in
+      // RemoteFrame::Navigate() and CreateNewWindow(), and moving the existing
+      // check earlier in FrameLoader::StartNavigation().
+      // See https://crbug.com/574905103. Enabled in M161, can be removed in
+      // M164.
+      name: "BlockDanglingMarkupInRemoteAndNewWindow",
       status: "stable",
     },
     {
@@ -1043,6 +1115,14 @@
       // removed in M150.
       name: "BlockSelectPopupUnfocusedWindow",
       status: "stable",
+    },
+    {
+      // Kill switch for CSSWG border-shape rendering adjustments (backdrop-filter
+      // bounds, border-style strokes, background-clip areas, overflow,
+      // hit-testing, and bounding rects).
+      // https://crbug.com/590217342
+      name: "BorderShapeRenderingAdjustments",
+      status: "experimental",
     },
     // https://crbug.com/415304289: Mouse and Pointer boundary event dispatch
     // (i.e. dispatch of enter, leave, over, out events) tracks DOM node removal
@@ -1094,6 +1174,12 @@
       status: "experimental",
     },
     {
+      // Kill switch for caching the maximum scroll offset on Scrollbar.
+      // https://crbug.com/593694731
+      name: "CacheScrollbarMaximum",
+      status: "stable",
+    },
+    {
       name: "CacheStorageCodeCacheHint",
       origin_trial_feature_name: "CacheStorageCodeCacheHint",
       status: "experimental",
@@ -1140,6 +1226,12 @@
     {
       // Enabled by default; kept as a killswitch to be removed.
       name: "Canvas2dPathOpsWithoutBitmap",
+      status: "stable",
+    },
+    {
+      // Kill switch for freeing unused 2D canvas recording memory when the
+      // page is hidden.
+      name: "Canvas2dShrinkRecordingWhenHidden",
       status: "stable",
     },
     {
@@ -1209,7 +1301,7 @@
       // Enables icon-only mode for capability elements.
       // https://issues.chromium.org/issues/514564817
       name: "CapabilityElementIconOnlyMode",
-      status: "experimental",
+      status: "stable",
     },
     {
       // Considers the full previous code point (not one UTF-16 code unit) for
@@ -1360,11 +1452,6 @@
       status: "stable",
     },
     {
-      // Killswitch crbug.com/547894783
-      name: "ClearDisplayLockPrePaintFlags",
-      status: "stable",
-    },
-    {
       // Fixes a bug where ancestor elements retain a stale :focus-within
       // state if the focused element's subtree is removed during blur
       // or focusout events.
@@ -1372,6 +1459,15 @@
       // https://issues.chromium.org/issues/454668198
       // https://issues.chromium.org/issues/457465869
       name: "ClearFocusWithinOnSubtreeRemoval",
+      status: "stable",
+    },
+    {
+      // Killswitch for clearing the cached mouse position when a touch gesture
+      // updates hover state, so subsequent layout changes or scrolls do not
+      // revert hover back to stale mouse coordinates.
+      // https://crbug.com/368256331
+      // https://crbug.com/593343270
+      name: "ClearMousePositionOnTouchHover",
       status: "stable",
     },
     {
@@ -1461,13 +1557,15 @@
       status: "stable",
     },
     {
+      // Composite background-color animations as a deferred property instead of
+      // using a native paint worklet.
+      name: "CompositeBackgroundColorAsDeferredProperty",
+      depends_on: ["TrackAnimatedSources"],
+    },
+    {
       name: "CompositeClipPathAnimation",
       status: "stable",
       public: true,
-    },
-    {
-      name: "CompositeColorAnimation",
-      depends_on: ["TrackAnimatedSources"],
     },
     {
       name: "CompositedSelectionUpdate",
@@ -1582,6 +1680,10 @@
       status:  {"Android": "stable", "default": "experimental"},
     },
     {
+      name: "ContentVisibilityMediaPlayback",
+      status: "experimental",
+    },
+    {
       name: "ContextMenu",
       status: "experimental",
     },
@@ -1595,19 +1697,17 @@
       status: "stable",
     },
     {
-      // Enable support for requesting SecurityInfo in WebRequest API
-      // for controlled frames. See
-      // https://wicg.github.io/controlled-frame/#dictdef-securityinfo for more
-      // info.
-      name: "ControlledFrameWebRequestSecurityInfo",
-      status: "stable",
-      depends_on: ["ControlledFrame"],
-    },
-    {
       // Enables setting the `maxAge` option when creating a cookie in the
       // Cookie Store API.
       name: "CookieStoreAPIMaxAge",
       public: true,
+      status: "stable",
+    },
+    {
+      // Kill-switch for stopping the Cookie Store API from appending a
+      // trailing '/' to cookie paths that do not end with '/'.
+      // https://crbug.com/458852787
+      name: "CookieStoreAPINoTrailingSlashInPath",
       status: "stable",
     },
     {
@@ -1620,6 +1720,13 @@
       name: "CoopRestrictProperties",
       origin_trial_feature_name: "CoopRestrictProperties",
       base_feature: "none",
+    },
+    {
+      // Kill switch for https://crbug.com/581308820. Copies the incoming
+      // pointer ID onto synthesized kPointerCancel events when discarding
+      // touches targeting a recently moved cross-origin frame.
+      name: "CopyPointerIdOnDiscardedTouchCancel",
+      status: "stable",
     },
     {
       // Corrects the handling of <form> elements nested within <template> tags
@@ -1651,8 +1758,9 @@
       status: "stable",
     },
     {
-      // TODO(crbug.com/547302825): Do not enable this feature before adding
-      // Permissions Policy support.
+      // TODO(crbug.com/547302825): Do not enable this feature before keying COS
+      // grants by top-level site (`COS partition`), adding Public Hash List
+      // gating, and enforcing quota/eviction limits.
       name: "CrossOriginStorage",
       base_feature: "CrossOriginStorage",
       public: true,
@@ -2028,13 +2136,6 @@
       status: "test",
     },
     {
-      // Pseudo-classes :playing, :paused, :seeking, :buffering, :stalled,
-      // :muted, and :volume-locked for media elements.
-      // https://drafts.csswg.org/selectors/#resource-pseudos
-      name: "CSSMediaElementPseudos",
-      status: "stable",
-    },
-    {
       // https://drafts.csswg.org/css-values-5/#progress
       // media-progress()
       name: "CSSMediaProgressNotation",
@@ -2070,6 +2171,7 @@
       // Ignore the stylesheet encoding when parsing URLs, always using UTF-8.
       // See crbug.com/1485525.
       name: "CSSParserIgnoreCharsetForURLs",
+      status: "stable",
     },
     {
       // Support `polygon(round <length>, ...)` per CSS Shapes Level 1.
@@ -2113,7 +2215,14 @@
     },
     {
       name: "CSSPropertyDescriptorsOptional",
-      status: "test",
+      status: "experimental",
+    },
+    {
+      // Allows @property to register a custom property without a descriptor block.
+      // https://drafts.css-houdini.org/css-properties-values-api-1/#shorthand
+      name: "CSSPropertyRuleShorthand",
+      depends_on: ["CSSPropertyDescriptorsOptional"],
+      status: "experimental",
     },
     {
       // For ::column pseudo-element for fragment styling.
@@ -2139,7 +2248,7 @@
       // https://drafts.csswg.org/css-pseudo-4/#dom-csspseudoelement-selectortext
       name: "CSSPseudoElementSelectorText",
       depends_on: ["CSSPseudoElementInterface"],
-      status: "experimental",
+      status: "stable",
     },
     {
       name: "CSSPseudoElementViewTransitions",
@@ -2174,6 +2283,10 @@
       name: "CSSRandomFunctionTypedOM",
       status: "test",
       depends_on: ["CSSRandomFunction"],
+    },
+    {
+      name: "CSSRandomItemFunction",
+      status: "experimental",
     },
     {
       // Non-standard 'auto' keyword for the CSS resize property. Used for
@@ -2263,22 +2376,6 @@
       // scroll-target-group property sets aria-current=true on :target-current html scroll marker.
       name: "CSSScrollTargetGroupAriaCurrent",
       status: "experimental",
-    },
-    {
-      // path() and shape() basic shapes for shape-outside.
-      // https://drafts.csswg.org/css-shapes-1/#basic-shape-functions
-      // https://drafts.csswg.org/css-shapes/#shape-outside-property
-      // ChromeStatus: https://chromestatus.com/feature/5080980370096128
-      name: "CSSShapeOutsidePathAndShapeSupport",
-      status: "stable",
-    },
-    {
-      // rect() and xywh() basic shapes for shape-outside.
-      // https://drafts.csswg.org/css-shapes-1/#basic-shape-functions
-      // https://drafts.csswg.org/css-shapes/#shape-outside-property
-      // ChromeStatus: https://chromestatus.com/feature/6323071520735232
-      name: "CSSShapeOutsideRectAndXywhSupport",
-      status: "stable",
     },
     {
       // crbug.com/537526308
@@ -2556,6 +2653,12 @@
       status: "experimental",
     },
     {
+      // Killswitch for deferring Document::CheckCompletedInternal() when script
+      // is forbidden or during style/layout. See https://crbug.com/591409498.
+      name: "DeferCheckCompletedWhenScriptForbidden",
+      status: "stable",
+    },
+    {
       name: "DeferLineBoxHitTestToBackground",
       status: "stable",
     },
@@ -2689,6 +2792,12 @@
       status: "stable",
     },
     {
+      // Kill switch for disallowing render throttling while running script
+      // callbacks inside LocalFrameView::UpdateLifecyclePhasesInternal().
+      name: "DisallowThrottlingDuringLifecycleScript",
+      status: "stable",
+    },
+    {
       name: "DisconnectWebSocketOnBFCache",
       status: "stable",
     },
@@ -2740,7 +2849,30 @@
       // Android P+.
       status: { "Android": "stable" },
     },
+    {
+      // Killswitch for validating display lock containment eligibility against
+      // the LayoutObject rather than style heuristics.
+      name: "DisplayLockLayoutObjectEligibility",
+      status: "stable",
+    },
+    {
+      name: "DisplayLockPropagateDirtyBitsWhenAllowed",
+      status: "stable",
+    },
+    {
+      // Adds the `application` value to the `display-mode` media feature and
+      // allows `display-mode` values to match concurrently, so `application`
+      // can match alongside the applied display mode (e.g. `browser`).
+      name: "DisplayModeApplication",
+      status: "experimental",
+    },
 
+    {
+      // https://crbug.com/41248621: document.applets must return an
+      // HTMLCollection whose filter matches nothing.
+      name: "DocumentAppletsAlwaysEmpty",
+      status: "experimental",
+    },
     {
       name: "DocumentCookie",
     },
@@ -2826,6 +2958,7 @@
     // Enables Document Policy for DedicatedWorkers.
     {
       name: "DocumentPolicyInDedicatedWorker",
+      origin_trial_feature_name: "JSSelfProfilingInDedicatedWorker",
       status: "experimental",
     },
     {
@@ -2892,7 +3025,7 @@
       // See https://crbug.com/40943926 and
       // https://html.spec.whatwg.org/multipage/dnd.html#security-risks-in-the-drag-and-drop-model
       name: "DragThresholdRequiresMouseMovement",
-      status: "test"
+      status: "stable",
     },
     {
       // See: crrev.com/c/7874048
@@ -2907,7 +3040,13 @@
     {
       // Dispatch beforeinput for IME operations with an EditContext.
       // See https://crbug.com/41489598
+      // Temporarily disabled due to https://crbug.com/597485835.
       name: "EditContextBeforeInputForIme",
+      status: "test",
+    },
+    {
+      // Dispatch beforeinput for undo/redo with an active EditContext.
+      name: "EditContextBeforeInputForUndoRedo",
       status: "stable",
     },
     {
@@ -2931,9 +3070,35 @@
       settable_from_internals: true
     },
     {
+      // See https://crbug.com/574145399 and
+      // https://github.com/w3c/edit-context/issues/156
+      name: "EditContextOnDemand",
+      status: "experimental",
+    },
+    {
       // Update EditContext selectionStart/End before TextUpdateEvent while
       // handling deletion. See https://crbug.com/529413105
       name: "EditContextSelectionUpdateBeforeTextUpdateEvent",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/593141620
+      name: "EditingApplyStyleSkipUserAgentShadow",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/589891966
+      name: "EditingCommandAbortOnDocumentChange",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/593195037
+      name: "EditingDisallowInsertLinkInPlainText",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/593238628
+      name: "EditingParagraphInFlatTreeAvoidShadowBoundaries",
       status: "stable",
     },
     {
@@ -3019,10 +3184,24 @@
       name: "EndpointInclusiveCommitStyles",
       status: "stable",
     },
+    {
+      // Reports violations of the slot assignment recalc rules (R1-R7 in the
+      // SlotAssignment class comment in slot_assignment.h). Violations are
+      // fatal in all builds. Kill switch.
+      name: "EnforceSlotAssignmentInvariants",
+      status: "stable",
+    },
     // When enabled, the LCP algorithm ignores image entropy for the first
     // video frame. See crbug.com/434659232.
     {
       name: "EntropyIgnoredForFirstVideoFrameLCP",
+      status: "experimental",
+    },
+    // When enabled, LCP and ICP candidates and performance entries are
+    // evaluated and created at paint time rather than presentation time. See
+    // crbug.com/454082773.
+    {
+      name: "EvaluateLcpCandidatesAtPaintTime",
       status: "experimental",
     },
     {
@@ -3033,13 +3212,6 @@
     },
     {
       name: "EventPseudoTargetViewTransitionName",
-      status: "stable",
-    },
-    {
-
-      // Kill-switch for https://chromestatus.com/feature/5153386492198912
-      // Added in M144, can be removed in M146.
-      name: "EventTimingInteractionCount",
       status: "stable",
     },
     // Interoperable dispatch timing for transitionrun and media query events.
@@ -3096,6 +3268,11 @@
       // to grapheme cluster boundaries. See https://crbug.com/505643410.
       name: "ExtendSelectionAndDeleteInCodeUnits",
       status: "stable",
+    },
+    {
+      name: "ExtensionDynamicScriptMonitoring",
+      public: true,
+      base_feature: "ExtensionDynamicScriptMonitoring",
     },
     {
       name: "ExtensionScriptTagging",
@@ -3168,7 +3345,7 @@
     {
       name: "FedCmActiveModeMultipleIdentityProviders",
       depends_on: ["FedCmMultipleIdentityProviders"],
-      status: "experimental",
+      status: "test",
       base_feature: "none",
       public: true,
     },
@@ -3306,6 +3483,12 @@
       base_feature: "FileHandlingAPI",
     },
     {
+      // For <input type=file>, names files dropped on the input by their
+      // display names instead of their paths' basenames.
+      name: "FileInputDropUsesDisplayName",
+      status: "stable",
+    },
+    {
       // For <input type=file>, fires change event when same file is chosen
       // again, and retains files when cancel is pressed.
       name: "FilePickerEventsFix",
@@ -3424,7 +3607,7 @@
       // characters match diacritic variants while explicit diacritics only
       // match that diacritic (https://crbug.com/40518349).
       name: "FindInPageAsymmetricDiacriticSearch",
-      status: "test",
+      status: "stable",
     },
     {
       name: "FirstLetterParagraphOffsets",
@@ -3437,6 +3620,12 @@
     },
     {
       name: "FirstLineBoxDecorationInkOverflow",
+      status: "stable",
+    },
+    {
+      // Kill switch for mapping ::first-line break token offsets by item
+      // across length-changing text-transform edits.
+      name: "FirstLineBreakTokenOffsetMapping",
       status: "stable",
     },
     {
@@ -3519,6 +3708,21 @@
       // a Chromium level feature (kFontDataServiceForCSSLocalFonts).
     },
     {
+      // Kill switch for https://crbug.com/591913150.
+      name: "FontFaceCacheStoredKeys",
+      status: "stable",
+    },
+    {
+      // Kill switch for https://crbug.com/589815780.
+      name: "FontFaceCapabilitiesRangeValidation",
+      status: "stable",
+    },
+    {
+      // Kill switch for https://crbug.com/591913150.
+      name: "FontFaceContainerMutationChecks",
+      status: "stable",
+    },
+    {
       // Kill switch for https://crbug.com/579721442.
       name: "FontFallbackMultiplePriorityFonts",
       status: "stable",
@@ -3549,12 +3753,24 @@
       status: "stable",
     },
     {
+      // Kill switch for https://crbug.com/590484039.
+      name: "FontSinglePassTextIntercepts",
+      status: "stable",
+    },
+    {
       // crbug.com/325826179
       name: "FontUniqueNameTypefaceCache",
       status: "stable",
     },
     {
       name: "FontVariableItalicAxis",
+      status: "stable",
+    },
+    {
+      // Kill switch for https://crbug.com/594466352. Forbids inserting
+      // HTMLFrameOwnerElement into user-agent shadow trees via a CHECK unless
+      // explicitly opted in with AllowInUserAgentShadowTreeScope.
+      name: "ForbidFrameOwnerInUserAgentShadowTree",
       status: "stable",
     },
     {
@@ -3580,6 +3796,24 @@
       name: "ForceReduceMotion",
     },
     {
+      // Enables SVG and MathML <template for> patch targets per
+      // https://github.com/whatwg/html/pull/13389.
+      // https://crbug.com/431374376
+      name: "ForeignContentPatching",
+      status: "experimental",
+    },
+    {
+      // Kill switch for early formdata/dialog blocking. crbug.com/574302196.
+      name: "FormSubmissionSandboxCheckBeforeFormData",
+      status: "stable",
+    },
+    {
+      // Killswitch for forwarding BlurEventBehavior in multi-field temporal
+      // inputs (M161, https://crbug.com/595539929).
+      name: "ForwardBlurEventBehaviorInTemporalInputs",
+      status: "stable",
+    },
+    {
       // Flag for rolling out the standardized behavior where fetch calls are
       // rejected with the reason provided to the abort controller, if one was
       // provided. See crbug.com/502133195
@@ -3589,7 +3823,7 @@
     {
       name: "FractionalScrollOffsets",
       implied_by: ["FractionalScrollOffsetsForWebAPI"],
-      status: "stable",
+      status: "experimental",
     },
     {
       // https://crbug.com/40384509.
@@ -3675,13 +3909,14 @@
       // GeometryUtils mixin.
       // https://drafts.csswg.org/cssom-view/#the-geometryutils-interface
       name: "GeometryUtils",
-      status: "experimental",
+      status: "stable",
     },
     {
       // GeometryUtils for CSSPseudoElement interface.
       // https://www.w3.org/TR/cssom-view-1/#the-geometryutils-interface
       name: "GeometryUtilsForCSSPseudoElement",
-      depends_on: ["CSSPseudoElementInterface"],
+      depends_on: ["CSSPseudoElementInterface", "GeometryUtils"],
+      settable_from_internals: true,
       status: "experimental",
     },
     {
@@ -3757,7 +3992,7 @@
     {
       // Gates the navigator.globalPrivacyControl JavaScript API.
       name: "GlobalPrivacyControlApi",
-      status: "experimental",
+      status: "stable",
     },
     {
       name: "GlobalPrivacyControlForce",
@@ -3782,6 +4017,15 @@
       },
     },
     {
+      // Kill switch for crbug.com/576572140: HarfBuzz and HarfRust read a
+      // font's tables from the SkData that SkTypeface::copyTableData() hands
+      // out, which CoreText and DirectWrite typefaces provide without copying
+      // the table. When disabled, every face gets its own copy of each table.
+      name: "HarfBuzzSharedFontTables",
+      status: "stable",
+    },
+    {
+      // crbug.com/427409139
       name: "HarfRustShaping",
       status: "test",
     },
@@ -3811,9 +4055,22 @@
       name: "HideVideoControlsWhenUnneeded",
       status: "stable",
     },
+    {
+      // Kill switch for painting highlight part text unclipped, so glyph ink
+      // that overflows its part boundary stays visible below adjacent
+      // highlight backgrounds. https://crbug.com/465531995
+      name: "HighlightGlyphOverhang",
+      status: "stable",
+    },
 
     {
       name: "HighlightsFromPoint",
+      status: "stable",
+    },
+    {
+      // Kill switch for queryCommandValue("hiliteColor") returning the
+      // background color. Lands in M160 and can be removed in M162.
+      name: "HiliteColorQueryCommandValue",
       status: "stable",
     },
     {
@@ -3928,6 +4185,20 @@
       status: "stable",
     },
     {
+      // Feature flag for optimizing HTML parser yielding when the document is
+      // render-blocked only on document parsing (e.g. <link rel="expect">).
+      // https://crbug.com/40278624
+      name: "HTMLParserOptimizeRenderBlockingParsing",
+      status: "experimental",
+    },
+    {
+      // Kill switch for marking parser-open elements as parsing children before
+      // DOM insertion and updating that state across open-element stack pushes
+      // and replacements. https://crbug.com/403162503
+      name: "HTMLParserTrackOpenElements",
+      status: "stable",
+    },
+    {
       // Killswitch for crbug.com/40727112: emit a bogus comment for an
       // incomplete markup declaration at end of input instead of dropping the
       // rest of the document.
@@ -3944,6 +4215,13 @@
     {
       name: "HTMLParserYieldByUserTiming",
       status: "test",
+    },
+    {
+      // Indexes <?start> and <?marker> processing instructions by name so
+      // <template for> lookup is O(1) instead of walking the DOM tree.
+      // https://crbug.com/590209746
+      name: "HTMLPatchingMarkerMap",
+      status: "stable",
     },
     {
       // Defers image loads triggered from
@@ -3968,19 +4246,19 @@
       status: "experimental",
     },
     {
-      // Use orientation segmentation for hyphenation strings in vertical mixed
-      // text, so characters such as "+=" render sideways instead of upright.
-      // https://crbug.com/562849567
-      name: "HyphenVerticalOrientationFix",
-      status: "stable",
-    },
-    {
       name: "ICUCapitalization",
       status: "stable",
     },
     {
       // crbug.com/580881866
       name: "IcuSearchLengthLimit",
+      status: "stable",
+    },
+    {
+      // Killswitch for ignoring cross-origin `view` when computing MouseEvent
+      // coordinates (pageX/pageY and layout zoom factor).
+      // crbug.com/502106465, crbug.com/595857998
+      name: "IgnoreCrossOriginViewInMouseEvent",
       status: "stable",
     },
     {
@@ -3994,6 +4272,13 @@
     },
     {
       name: "ImageDataPixelFormat",
+      status: "stable",
+    },
+    {
+      // Kill switch for settling HTMLImageElement/SVGImageElement decode()
+      // promises in a task, as specified in
+      // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
+      name: "ImageDecodeSettleInTask",
       status: "stable",
     },
     {
@@ -4056,6 +4341,12 @@
       status: "stable",
     },
     {
+      // Stops `NeedsCollectInlines` propagation at the parent IFC root when
+      // `initial-letter` is turned on or off. https://crbug.com/590922484
+      name: "InitialLetterChildCollectInlines",
+      status: "stable",
+    },
+    {
       // See crbug.com/40695399
       name: "InlineBlockLineNavigation",
       status: "stable",
@@ -4063,7 +4354,7 @@
     {
       // See crbug.com/40910996 crbug.com/569803503
       name: "InlineContainingBlockSkipOpaque",
-      status: "stable",
+      status: "test",
     },
     {
       // crbug.com/576888320
@@ -4072,6 +4363,19 @@
     },
     {
       name: "InlineCursorSkipNonIfc",
+      status: "stable",
+    },
+    {
+      // Keeps InlineNodeData intact when InlineNode::SetTextWithOffset() bails
+      // out on a variable-length text-transform. https://crbug.com/591244133
+      name: "InlineNodeSetTextKeepData",
+      status: "stable",
+    },
+    {
+      // Skips InlineNode::SetTextWithOffset() for LayoutSVGInlineText because
+      // LayoutSVGInlineText::TextDidChange() normalizes whitespace afterward.
+      // https://crbug.com/591900986
+      name: "InlineNodeSetTextSkipSvg",
       status: "stable",
     },
     {
@@ -4275,7 +4579,21 @@
       public: true,
     },
     {
+      // Killswitch for clearing NeedsLayout on collapsed LayoutText children in
+      // BlockNode::FinishLayout() instead of FirstChild()/NextBlockSibling().
+      // See crbug.com/592003422.
+      name: "LayoutClearCollapsedTextInFinishLayout",
+      status: "stable",
+    },
+    {
       name: "LayoutIgnoreMarginsForSticky",
+    },
+    {
+      // Killswitch for marking NeedsCollectInlines when inserting a child into
+      // a LayoutBlockFlow that already has InlineNodeData before its first
+      // layout. See crbug.com/591900986.
+      name: "LayoutInsertChildCollectInlinesFix",
+      status: "stable",
     },
     {
       name: "LayoutOOFCollectInlinesFix",
@@ -4284,6 +4602,24 @@
     {
       name: "LayoutSegmentationFastPathForLatinAndPunctuation",
       status: "stable",
+    },
+    {
+      // Kill switch for flushing dirty slot assignments before flat tree
+      // traversal in `LayoutSelection::InvalidateStyleAndPaintForSelection()`.
+      // See https://crbug.com/568823649
+      name: "LayoutSelectionRecalcSlotAssignment",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/592258114
+      name: "LayoutTextGetTextBoxInfoFirstLineOffsetMap",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/584989408
+      // https://github.com/w3c/csswg-drafts/issues/10204
+      name: "LayoutTransitions",
+      status: "test",
     },
     {
       // When enabled, brings chromium into compliance with the resolution of:
@@ -4307,6 +4643,13 @@
       // stylesheets already get in StyleSheetContents::ParseAuthorStyleSheet.
       // Rules that never match never pay for their declarations.
       name: "LazyParseInlineStyleSheets",
+    },
+    {
+      // Enables the effective visual size rounding from the LCP spec and takes
+      // element transforms into account when adjusting for image upscaling.
+      // https://crbug.com/1484431
+      name: "LcpImageUpscaling",
+      status: "experimental",
     },
     {
       // Allow triggering the word suggestion from left click.
@@ -4362,6 +4705,22 @@
       status: "stable",
     },
     {
+      // Kill switch for firing `load` instead of `error` events on
+      // <link rel="prefetch"> when receiving HTTP 4xx/5xx responses, matching
+      // the HTML specification
+      // (https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch).
+      // See https://crbug.com/581608762.
+      name: "LinkPrefetchLoadEventsOnHttpError",
+      status: "stable",
+    },
+    {
+      // CHECKs that LocalFrameView::plugins_ is not mutated during iteration.
+      // When disabled, falls back to iterating a snapshot.
+      // https://crbug.com/591965513
+      name: "LocalFrameViewCheckPluginsIteration",
+      status: "stable",
+    },
+    {
       // Reverse origin trial allowing sites to opt out of Local Network Access
       // restrictions for WebRTC.
       name: "LocalNetworkAccessForWebRTCOptOut",
@@ -4389,6 +4748,13 @@
       name: "LocalNetworkAccessWebSocketsTargetAddressSpace",
       status: "experimental",
       depends_on: ["WebSocketOptionBag"],
+    },
+    {
+      // Kill switch for https://crbug.com/41293729 which makes the
+      // location.protocol setter stop navigating for non-HTTP(S) schemes,
+      // as required by the HTML spec.
+      name: "LocationProtocolSetterHttpOnly",
+      status: "stable",
     },
     {
       name: "LockedMode",
@@ -4730,6 +5096,14 @@
       name: "MonospaceGlyphCompaction",
       status: "stable",
     },
+    {
+      // Kill switch for eagerly detaching LayoutObjects during moveBefore()
+      // and slot moves via DetachReason::kAtomicMove.
+      // https://crbug.com/591887552
+      // Landed in M161, remove after M163.
+      name: "MoveBeforeEagerDetachLayoutTree",
+      status: "stable",
+    },
     // Move the selection to the last position in the list item. See
     // https://crbug.com/331841851
     {
@@ -4740,6 +5114,17 @@
       // https://issues.chromium.org/issues/41015847
       // This will be shipped in M151, and it can be removed in M153.
       name: "MoveParagraphsPreserveInlineStructure",
+      status: "stable",
+    },
+    {
+      // https://github.com/WICG/declarative-partial-updates/blob/main/template-mutation-observer-explainer.md
+      name: "MutationObserverActiveTemplate",
+      status: "experimental",
+    },
+    {
+      // Kill switch for not adding transient registrations to removed
+      // CharacterData nodes when the observer doesn't observe characterData.
+      name: "MutationObserverSkipUnusedTransientRegistrations",
       status: "stable",
     },
     {
@@ -4948,6 +5333,11 @@
       status: "stable",
     },
     {
+      // https://crbug.com/591079666
+      name: "OffsetMappingSkipPseudoElement",
+      status: "stable",
+    },
+    {
       // Kill switch for a fix to offset-path transform invalidation for
       // https://crbug.com/463409688.
       name: "OffsetPathTransformUpdateFix",
@@ -4956,6 +5346,21 @@
     {
       name: "OmitBlurEventOnElementRemoval",
       status: "test"
+    },
+    {
+      // Partial rollout of OmitBlurEventOnElementRemoval for removals inside
+      // user-agent shadow trees (see https://crbug.com/593433180).
+      name: "OmitBlurEventOnUserAgentShadowElementRemoval",
+      status: "stable",
+    },
+    {
+      // Killswitch M161 for https://crbug.com/593057701. Omits synchronous
+      // blur/change events on element removal while script is forbidden and
+      // forbids event dispatch while updating SVG <use> shadow trees.
+      // Removable once `ScriptForbiddenScope` blocks all script execution or
+      // `OmitBlurEventOnElementRemoval` ships.
+      name: "OmitBlurEventWhenScriptForbidden",
+      status: "stable",
     },
     {
       // iframes send pagehide/unload/visibilitychange when removed.
@@ -5006,6 +5411,10 @@
     {
       name: "OrientationEvent",
       status: {"Android": "stable"},
+      // Install bindings per context because DevTools mobile emulation can
+      // toggle the renderer-wide flag after shared templates are cached.
+      // Emulation does not set a browser override.
+      browser_process_read_write_access: true,
     },
     {
       name: "OriginAPI",
@@ -5162,6 +5571,13 @@
       depends_on: ["CSSScrollSnapTypePair"],
     },
     {
+      // Kill switch for skipping `PageAnimator::ServiceScriptedAnimations()`
+      // steps and rescheduling on unpause while `Page::Paused()` is true.
+      // See https://crbug.com/589392156; remove in M163.
+      name: "PageAnimatorSkipWhenPaused",
+      status: "stable",
+    },
+    {
       name: "PagePopup",
       // Android does not have support for PagePopup
       status: {"Android": "", "iOS": "", "default": "stable"},
@@ -5203,6 +5619,12 @@
     // This is to add an option to enable the Reveal button on password inputs while waiting ::reveal gets standardized.
     {
       name: "PasswordReveal",
+    },
+    {
+      // Pastes multi-line plain text into a table cell as block elements
+      // instead of cloning the cell. https://crbug.com/41170588
+      name: "PasteMultilineTextIntoTableCellAsBlocks",
+      status: "stable",
     },
     {
       name: "PaymentApp",
@@ -5269,9 +5691,22 @@
       status: "experimental",
     },
     {
+      name: "PermissionsPolicyForDedicatedWorkers",
+      status: "experimental",
+      public: true,
+    },
+    {
       name: "PermissionsPolicyForSharedWorkers",
       status: "experimental",
       public: true,
+    },
+    {
+      name: "PermissionsPolicyForWorkers",
+      base_feature: "none",
+      implied_by: [
+        "PermissionsPolicyForDedicatedWorkers",
+        "PermissionsPolicyForSharedWorkers",
+      ],
     },
     {
       name: "PermissionsRequestRevoke",
@@ -5324,12 +5759,24 @@
       status: "stable",
     },
     {
+      // Ignores disconnected or cross-document popover/invoker links during
+      // focus traversal. Disabling restores legacy handling of those links;
+      // adjacent-focus APIs remain confined to their starting document.
+      name: "PopoverInvokerDocumentConfinement",
+      status: "stable",
+    },
+    {
       // Kill switch for requiring and consuming transient user activation in
       // the browser process when creating a form-control popup widget,
       // guarding against compromised renderers opening popups without a user
       // gesture.
       // See https://crbug.com/506152584.
       name: "PopupWidgetRequiresUserActivation",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/589701327.
+      name: "PositionForPointSkipPseudoElement",
       status: "stable",
     },
     {
@@ -5388,6 +5835,10 @@
       public: true,
     },
     {
+      name: "PrefersBoldText",
+      status: "experimental",
+    },
+    {
       name: "PrefersReducedData",
       status: "experimental",
     },
@@ -5409,6 +5860,14 @@
       // foreign content in the HTML preload scanner. Ships in M155 and can be
       // removed in M158. https://crbug.com/40728681
       name: "PreloadScannerImprovements",
+      status: "stable",
+    },
+    {
+      // Kill switch for pre-painting the children of an SVG root that has
+      // multiple fragments (e.g. inside a repeated table header). Lands in
+      // M161 (may be merged earlier); the kill switch can be removed in M163.
+      // https://crbug.com/584008898
+      name: "PrePaintRepeatedSvgRootChildren",
       status: "stable",
     },
     {
@@ -5443,7 +5902,23 @@
       base_feature: "none",
     },
     {
-      name: "PreserveHtmlEquivalentTagsInTypingStyle",
+      // When enabled, LocalFrameView lifecycle updates do not use
+      // ScriptForbiddenScope::AllowUserAgentScript to override an outer
+      // ScriptForbiddenScope, and isolated SVG document
+      // lifecycle/setup/shutdown paths enter ScriptForbiddenScope.
+      // Kill switch for https://crbug.com/595753124.
+      // Landed in M161, remove after M163.
+      name: "PreserveScriptForbiddenInLifecycle",
+      status: "stable",
+    },
+    {
+      // When enabled, a range selection whose endpoint has no visible position
+      // but is itself editable keeps its raw position during selection
+      // canonicalization instead of collapsing to a caret. This keeps
+      // cut/copy/delete working when a contenteditable=false element is the
+      // first or last child of an editable root.
+      // Kill switch for https://crbug.com/40780668
+      name: "PreserveSelectionAcrossNonEditableIsland",
       status: "stable",
     },
     {
@@ -5453,6 +5928,13 @@
       // for https://crbug.com/40884623. This feature ships in M154 and can be
       // removed in M156.
       name: "PreserveUnfocusedSelectionCache",
+      status: "stable",
+    },
+    {
+      // Prevents re-entrant editing operations (e.g. execCommand, typing,
+      // undo/redo) while an editing command or undo/redo step is in progress.
+      // https://crbug.com/595953139
+      name: "PreventReentrantEditing",
       status: "stable",
     },
     {
@@ -5484,19 +5966,20 @@
       base_feature: "none",
     },
     {
+      // Validates ProcessingInstruction attribute names/values and
+      // Document.createProcessingInstruction() targets against XML 1.0 Fifth
+      // Edition Name and Char productions.
+      name: "ProcessingInstructionXmlValidation",
+    },
+    {
       name: "ProfilerAPI",
       status: "stable",
     },
     {
       // When enabled, dedicated workers can use profiler API
       name: "ProfilerAPIForDedicatedWorker",
+      origin_trial_feature_name: "JSSelfProfilingInDedicatedWorker",
       status: "experimental",
-    },
-    // Promisify programmatic scroll methods in Element and Window.
-    // https://crbug.com/41406914
-    {
-      name: "ProgrammaticScrollPromise",
-      status: "stable",
     },
     {
       // Expose `ProgressEvent` in service workers.
@@ -5570,6 +6053,15 @@
       // inputs on a shared track while preserving each input's semantics.
       // https://open-ui.org/components/enhanced-range-input.explainer/
       name: "RangeGroup",
+      status: "experimental",
+    },
+    {
+      // Kill switch for https://crbug.com/593030563. When max < min on an
+      // <input type=range>, keep the parsed maximum so the control suffers
+      // from an overflow per
+      // https://html.spec.whatwg.org/C/#range-state-(type=range).
+      name: "RangeInputReversedRangeOverflow",
+      status: "stable",
     },
     {
       name: "RasterInducingScroll",
@@ -5592,13 +6084,6 @@
       // Defense-in-depth mitigation that strips read-back disallowed (e.g.,
       // cross-origin) content when drawing elements with html-in-canvas.
       name: "ReadBackDisallowedMitigation",
-      status: "stable",
-    },
-    {
-      // getType() on a ClipboardItem triggers the
-      // clipboard read operation, implementing lazy loading for clipboard data.
-      // Chrome status entry - https://chromestatus.com/feature/5203433409871872
-      name: "ReadClipboardDataOnClipboardItemGetType",
       status: "stable",
     },
     {
@@ -5630,6 +6115,12 @@
       status: "stable",
     },
     {
+      // CHECK that a BlockNode isn't already being laid out further up on the
+      // stack when entering BlockNode::Layout(). See crbug.com/592731119
+      name: "ReentrantLayoutCheck",
+      status: "stable",
+    },
+    {
       public: true,
       name: "RegionCapture",
       status: {"Android": "experimental", "iOS": "", "default": "stable"},
@@ -5642,14 +6133,6 @@
       // It's controlled by the corresponding Chromium feature,
       // net::features::kRelatedWebsitePartitionAPI, which needs to be
       // enabled to make the whole feature work.
-    },
-    {
-      // Kill switch for https://crbug.com/376516545.
-      // Releases paint holding (deferred compositor commits) early for pages
-      // that finish parsing and produce a first paint but never reach First
-      // Contentful Paint (e.g. background-color only pages).
-      name: "ReleasePaintHoldingWithoutContentfulPaint",
-      status: "stable",
     },
     {
       name: "RelOpenerBcgDependencyHint",
@@ -5741,6 +6224,11 @@
       status: "experimental",
     },
     {
+      // https://crbug.com/593140829
+      name: "ReplacementFragmentAvoidUserAgentShadowTree",
+      status: "stable",
+    },
+    {
       name: "ReportFirstFrameTimeAsRenderTime",
       status: "test",
     },
@@ -5750,6 +6238,13 @@
     },
     {
       name: "RequestIsReloadNavigation",
+      status: "stable",
+    },
+    {
+      // Killswitch for skipping synthesized dblclick when the click event
+      // became untrusted during dispatch (e.g., via initUIEvent/initMouseEvent).
+      // crbug.com/596018532
+      name: "RequireTrustedClickForDoubleClick",
       status: "stable",
     },
     {
@@ -5787,6 +6282,11 @@
       status: "stable",
     },
     {
+      // Kill switch for https://crbug.com/591900016.
+      name: "ResponsiveIframesUnscaledNaturalSize",
+      status: "stable",
+    },
+    {
       name: "RestrictGamepadAccess",
       public: true,
       status: "experimental",
@@ -5797,10 +6297,33 @@
       status: "stable",
     },
     {
+      // Retarget boundary event targets/relatedTargets removed from shadow
+      // trees or moved across documents, including subframe removals tracked
+      // by LocalFrameRoot.
+      // crbug.com/593423268
+      name: "RetargetBoundaryEventTargets",
+      status: "stable",
+    },
+    {
       // Retarget coalesced and predicted events in PointerEvent across shadow
       // boundaries.
       // crbug.com/515272369
       name: "RetargetEventsInPointerEventLists",
+      status: "stable",
+    },
+    {
+      // Kill switch. If enabled, Event.target is retargeted against the
+      // document while default event handlers and activation behavior run, so
+      // that script run from there can't observe nodes in shadow trees.
+      // https://crbug.com/594581940. Added in M161, remove after M164.
+      name: "RetargetEventTargetInDefaultEventHandlers",
+      status: "stable",
+    },
+    {
+      // Prevent TouchEvent touch lists from leaking shadow DOM nodes after
+      // DOM mutations or post-dispatch.
+      // crbug.com/591913137
+      name: "RetargetTouchEventLists",
       status: "stable",
     },
     {
@@ -5895,6 +6418,16 @@
       origin_trial_feature_name: "RTCDiagnosticLogging",
       status: "experimental",
     },
+    {
+      // Non-standard RTCPeerConnection.createDTMFSender() method. Off by
+      // default (method removed). Enable via Finch to restore if sites break.
+      // https://crbug.com/553274713
+      name: "RTCPeerConnectionCreateDTMFSender",
+    },
+    {
+      name: "RTCRequireSessionDescriptionType",
+      status: "experimental",
+    },
     // Enables the use of |RTCRtpEncodingParameters.codec|
     {
       name: "RTCRtpEncodingParametersCodec",
@@ -5913,6 +6446,14 @@
       status: "stable",
     },
     {
+      name: "RTCRtpScriptTransformerGenerateKeyFrame",
+      status: "experimental",
+    },
+    {
+      name: "RTCRtpSFrameTransform",
+      status: "test",
+    },
+    {
       name: "RTCRtpTransport",
       status: "test",
     },
@@ -5929,11 +6470,33 @@
       status: "stable",
     },
     {
+      // https://crbug.com/591950863
+      name: "RubyAnnotationPropagationByAncestry",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/591253706
+      name: "RubyDeferFloats",
+      status: "stable",
+    },
+    {
+      // https://crbug.com/591937782
+      name: "RubyHandleOverflowBreakToken",
+      status: "stable",
+    },
+    {
       // Lets the outer line breaker, not the sub-line breakers for ruby base
       // and annotations, decide when to apply `overflow-wrap` emergency
       // breaking, so a ruby wraps at an earlier break opportunity first.
       // https://crbug.com/580840306
       name: "RubyOverflowWrapDeferToOuterLine",
+      status: "stable",
+    },
+    {
+      // Prevents PositionLeadingFloats from positioning floats inside ruby
+      // columns, and verifies leading float item indices match in
+      // LineBreaker::HandleFloat. https://crbug.com/589800513
+      name: "RubySkipLeadingFloats",
       status: "stable",
     },
     {
@@ -5999,6 +6562,12 @@
     },
     {
       name: "ScoreLineBreakerAbort",
+      status: "stable",
+    },
+    {
+      // Stops score line breaking and clears cached lines when leading floats
+      // remain unconsumed or cannot be preserved across lines.
+      name: "ScoreLineBreakerUnconsumedLeadingFloats",
       status: "stable",
     },
     {
@@ -6166,6 +6735,15 @@
       },
     },
     {
+      // Kill switch. Always hides the autofill preview popover of a listbox
+      // <select> when the suggestion is cleared, even without a layout object,
+      // and never exposes the popover's text via TextIterator when autofilled
+      // values are excluded. https://crbug.com/574306198
+      // Shipped in M161, safe to remove in M164.
+      name: "SelectAutofillPreviewAlwaysHide",
+      status: "stable",
+    },
+    {
       // The selectedcontentelement attribute is for connecting select elements
       // to arbitrary <selectedcontent> elements.
       // https://github.com/openui/open-ui/issues/1063
@@ -6175,12 +6753,13 @@
     },
     {
       // Makes the <selectedcontent> element work in <select multiple> by
-      // cloning the contents for each option which is selected into the
-      // <selectedcontent> element.
+      // cloning every option of the select into the <selectedcontent>
+      // element, where the clones of options which aren't selected are hidden
+      // by the UA stylesheet.
       // https://issues.chromium.org/issues/483769482
       name: "SelectedcontentMultiple",
       status: "experimental",
-      depends_on: ["CustomizableSelectMultiplePopup"],
+      depends_on: ["CustomizableSelectMultiplePopup", "SelectedcontentSpec3"],
     },
     {
       // When cloning an option into a <selectedcontent> element, removes
@@ -6242,6 +6821,20 @@
       status: "stable",
     },
     {
+      // Uses the line's resolved base direction (e.g. from unicode-bidi:
+      // plaintext) instead of the enclosing block's CSS direction for left and
+      // right line-boundary movement and extension.
+      // See https://crbug.com/590772371
+      name: "SelectionLineBoundaryUsesLineDirection",
+      status: "stable",
+    },
+    {
+      // Skip pseudo-element inline leaves in AbstractLineBox::PositionForPoint.
+      // See https://crbug.com/589812279
+      name: "SelectionLineSkipPseudoElement",
+      status: "stable",
+    },
+    {
       // https://issues.chromium.org/issues/40502558
       name: "SelectionRemoveRangeNotFoundError",
       status: "stable",
@@ -6251,6 +6844,18 @@
       name: "SelectionSetBaseAndExtentNonNullNode",
       status: "experimental",
       settable_from_internals: true,
+    },
+    {
+      // https://crbug.com/591919003
+      name: "SelectionSkipPseudoElement",
+      status: "stable",
+    },
+    {
+      // If enabled, adding or removing @keyframes rules only invalidates CSS
+      // animations whose animation-name matches a changed @keyframes rule,
+      // instead of every animation in the affected tree scope.
+      // https://crbug.com/594590734
+      name: "SelectiveKeyframesRuleInvalidation",
     },
     {
       // See https://chromestatus.com/feature/4811835974615040
@@ -6600,6 +7205,12 @@
       status: {"Android": "test"},
     },
     {
+      // Kill switch for clearing event- and DOM-created SMIL instance times
+      // when the timeline is seeked backwards. crbug.com/40957718
+      name: "SmilBackwardsSeekClearsInstanceTimes",
+      status: "stable",
+    },
+    {
       // Snapshot scroll-timelines post layout only. See
       // RunSnapshotPostLayoutStateSteps flag.
       name: "SnapshotScrollTimelinesPostLayout",
@@ -6669,6 +7280,26 @@
       name: "SpellCheckCustomDictionaryAPI",
       status: "experimental",
       public: true,
+      // Not exposed where there is no spell checker, so authors can detect
+      // whether supplying words would have any effect.
+      depends_on: ["SpellCheckSupported"],
+    },
+    {
+      // Makes the spellcheck IDL getter follow the default spellcheck behavior
+      // (true-by-default for text inputs, textareas and editing hosts) instead
+      // of inheriting from every ancestor. See https://crbug.com/40866451
+      name: "SpellcheckIDLDefaultBehavior",
+      status: "stable",
+    },
+    {
+      // Enabled by embedders that provide a spell checker. This reflects the
+      // embedder's capability, not whether the user has spell checking turned
+      // on. The "test" status also enables it wherever Blink test features are
+      // enabled, e.g. in web tests, where content_shell provides a mock spell
+      // checker.
+      name: "SpellCheckSupported",
+      status: "test",
+      public: true,
     },
     {
       // Splits a qualified name on its first colon, per the DOM "validate and
@@ -6719,20 +7350,6 @@
       status: "stable",
     },
     {
-      // Without this flag, an IntersectionObserver target inside a
-      // render-throttled iframe will continue to compute its intersection state
-      // as long as `NeedsLayout()` is `false` for its containing document. This
-      // is a faulty mechanism, as `NeedsLayout()` does not reliably indicate
-      // whether a document's rendering is out of date. When the flag is enabled
-      // all IntersectionObserver targets inside an iframe that becomes
-      // throttled will promptly generate a "not intersecting" notification.
-      // This is a web-visible change in behavior (though it does not reveal any
-      // new information), so it's hidden behind a flag to provide a kill switch
-      // in the event of breakage.
-      name: "StaleIntersectionGeometryForThrottledFrames",
-      status: "stable",
-    },
-    {
       // Kill switch for image context menu actions and copying rendered images
       // from standalone SVG documents.
       name: "StandaloneSVGImageActions",
@@ -6741,8 +7358,8 @@
     {
       // See https://github.com/w3c/csswg-drafts/issues/9398
       name: "StandardizedBrowserZoom",
+      enterprise_policy: true,
       status: "stable",
-      public: true,
     },
     {
       name: "StandardizedBrowserZoomOptOut",
@@ -6820,6 +7437,16 @@
       status: "stable",
     },
     {
+      // Apply rotate="<number>" on <animateMotion> as a constant rotation.
+      // https://crbug.com/543906425
+      name: "SvgAnimateMotionRotateAngle",
+      status: "stable",
+    },
+    {
+      name: "SvgAnimationIgnoreAttributeType",
+      status: "stable",
+    },
+    {
       name: "SvgAvoidResettingFilterQualityForTiledPattern",
       status: "stable",
     },
@@ -6864,19 +7491,15 @@
       status: "stable",
     },
     {
-      name: "SvgFilterUserSpaceViewportForSvg",
-      status: "stable",
-    },
-    {
       name: "SvgHyperlinkElementUtils",
       status: "experimental",
     },
     {
-      name: "SvgIgnoreNegativeEllipseRadii",
+      name: "SvgImageAnimationReset",
       status: "stable",
     },
     {
-      name: "SvgImageAnimationReset",
+      name: "SvgImageDeferRelease",
       status: "stable",
     },
     {
@@ -6884,7 +7507,19 @@
       status: "stable",
     },
     {
+      // Allow painting broken images and images with a zero natural width or
+      // height when preserveAspectRatio is none. Kill switch.
+      name: "SvgImageIgnoresZeroIntrinsicSize",
+      status: "stable",
+    },
+    {
       name: "SvgImageNonUniformScalingFix",
+      status: "stable",
+    },
+    {
+      // Kill switch for stripping ":~:" fragment directives during SVG image
+      // view lookup.
+      name: "SvgImageStripFragmentDirective",
       status: "stable",
     },
     {
@@ -6902,8 +7537,17 @@
       status: "stable",
     },
     {
+      // Reject negative SVGLengths earlier when parsing.
+      name: "SvgLengthNegativeValueHandling",
+      status: "stable",
+    },
+    {
       name: "SvgLengthResolveUnparsedValue",
       status: "stable",
+    },
+    {
+      name: "SvgNaturalSizeOnlyAbsoluteNumeric",
+      status: "experimental",
     },
     {
       name: "SvgNewZoom",
@@ -6913,6 +7557,12 @@
       // https://crbug.com/491070386
       name: "SvgOverflowAutoClipsViewport",
       status: "stable",
+    },
+    {
+      // Interpolate SVG path arc flags per SVG 2: any interpolated value > 0 is
+      // true. https://crbug.com/514531762
+      name: "SvgPathArcFlagZeroThreshold",
+      status: "experimental",
     },
     {
       // Structured access to SVG path segments via getPathData/setPathData.
@@ -6925,7 +7575,10 @@
       status: "experimental",
     },
     {
-      name: "SvgScriptElementAsyncAttribute",
+      // Kill switch for skipping restricted embedded content (cross-origin
+      // frames, remote frames, and plugins) when painting an SVG resource
+      // subtree (e.g., <feImage> element references).
+      name: "SvgResourceSubtreePreventSvgFilterPaint",
       status: "stable",
     },
     {
@@ -6936,10 +7589,6 @@
     },
     {
       name: "SvgSizingWithPreserveAspectRatioNone",
-      status: "experimental",
-    },
-    {
-      name: "SvgStyleElementReflectTypeAndMedia",
       status: "stable",
     },
     {
@@ -6962,14 +7611,6 @@
       // animateMotion, set) into the 'use' element shadow tree, instead of
       // dropping them. crbug.com/40853412
       name: "SvgUseInstanceAnimations",
-      status: "stable",
-    },
-    {
-      name: "SvgUseNestedResourceDocuments",
-      status: "stable",
-    },
-    {
-      name: "SvgUseNestedResourceDocumentsDelayLoad",
       status: "stable",
     },
     {
@@ -7013,6 +7654,11 @@
     },
     {
       name: "TabSizeInRubyBase",
+      status: "stable",
+    },
+    {
+      // Kill switch for the 0.5ch tab stop threshold. crbug.com/579016027
+      name: "TabStopThresholdCh",
       status: "stable",
     },
     {
@@ -7063,6 +7709,12 @@
       name: "TestFeatureDependent",
       depends_on: ["TestFeatureImplied"],
       base_feature: "none",
+    },
+    // For unit tests.
+    {
+      name: "TestFeatureEnterprisePolicy",
+      base_feature: "none",
+      enterprise_policy: true,
     },
     // This is a feature used for testing what happens when an origin trial
     // feature has browser-process read/write access. It should never be used
@@ -7126,6 +7778,12 @@
     {
       // https://crbug.com/578671521
       name: "TextEncodingDetectorTldHint",
+      status: "stable",
+    },
+    {
+      // Kill switch for https://crbug.com/589853631.
+      name: "TextEncodingDetectorTldHintStripTrailingDot",
+      depends_on: ["TextEncodingDetectorTldHint"],
       status: "stable",
     },
     {
@@ -7253,6 +7911,14 @@
       status: "stable",
       base_feature: "none",
     },
+    {
+      // Kill switch for https://crbug.com/593906043. Scopes touch/stylus CSS
+      // resizer drags to the initiating pointer, handles active drags before
+      // hit-testing/discard, and clears resizer drag state on cancel,
+      // interruption, or scrollable-area disposal.
+      name: "TouchResizerDragScopedToPointer",
+      status: "stable",
+    },
     // Set to reflect the kTouchTextEditingRedesign feature.
     {
       name: "TouchTextEditingRedesign",
@@ -7263,7 +7929,7 @@
       // element(s) that each property's computed value is derived from.
       // Used when deciding which animations can run on the compositor.
       name: "TrackAnimatedSources",
-      status: "stable",
+      status: "test",
     },
     {
       // Also tracks properties that inherit-by-default, such as `color`.
@@ -7271,6 +7937,13 @@
       name: "TrackAnimatedSourcesForInheritedProperties",
       depends_on: ["TrackAnimatedSources"],
       status: "experimental",
+    },
+    {
+      // Tracks whether active transform animations preserve 2D axis alignment
+      // in ComputedStyle so mid-flight keyframe/animation updates trigger a
+      // paint-property update before compositing.
+      name: "TrackTransformAnimationAxisAlignmentInStyle",
+      status: "stable",
     },
     {
       name: "TransferableRTCDataChannel",
@@ -7288,6 +7961,7 @@
         "Mac": "stable",
         "Linux": "stable",
         "ChromeOS": "stable",
+        "Android": "stable",
         "default": "",
       },
       base_feature_status: "enabled",
@@ -7705,7 +8379,7 @@
       // https://chromestatus.com/feature/5077691662073856
       // Allows an Enterprise Policy to override WebAudioBypassOutputBuffering
       name: "WebAudioBypassOutputBufferingOptOut",
-      public: true,
+      enterprise_policy: "WebAudioOutputBufferingEnabled",
     },
     {
       // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-renderquantumsize
@@ -7966,7 +8640,7 @@
         "WebMCPContinuations",
         "WebMCPDeclarativeFileInput",
         "WebMCPFormAssociatedCustomElements",
-        "WebMCPWaitForToolsUntil"
+        "WebMCPv2"
       ],
       status: "experimental",
     },
@@ -7988,9 +8662,9 @@
       status: "experimental",
     },
     {
-      // `document.modelContext.waitForToolsUntil()`, which lets a document
-      // signal that it is still registering tools.
-      name: "WebMCPWaitForToolsUntil",
+      // The WebMCP APIs on `window` that will replace `document.modelContext`.
+      // Implies `WebMCP` (see `implied_by` there).
+      name: "WebMCPv2",
       status: "experimental",
     },
     {
@@ -8006,13 +8680,6 @@
       base_feature: "none",
     },
     {
-      name: "WebOTPAssertionFeaturePolicy",
-      depends_on: ["WebOTP"],
-      public: true,
-      status: "stable",
-      base_feature: "none",
-    },
-    {
       // https://wicg.github.io/web-preferences-api/
       name: "WebPreferences",
       status: "experimental",
@@ -8020,6 +8687,18 @@
     {
       name: "WebPrinting",
       status: {"Android": "", "ChromeOS": "stable", "default": "test"},
+    },
+    {
+      // If enabled, RTCRtpSender.replaceTrack() defers posting to the signaling
+      // thread by one main-thread task so same-turn synchronous operations
+      // (such as addTrack() or removeTrack()) execute first, and leaves the
+      // promise pending if the RTCPeerConnection closes while replaceTrack()
+      // is in flight.
+      //
+      // TODO(crbug.com/595034511): Kill switch landed in M162; remove in M164
+      // once the new behavior has been stable without regressions.
+      name: "WebRtcDeferReplaceTrackTask",
+      status: "stable",
     },
     {
       // Experimental implementation of
@@ -8329,7 +9008,13 @@
     },
     {
       name: "WindowOpenAlwaysOnTop",
-      status: "test",
+      status: {
+        "Win": "test",
+        "Mac": "test",
+        "Linux": "test",
+        "ChromeOS": "test",
+        "default": "",
+      },
     },
     {
       // If enabled, "attributionsrc" in window.open() features will not
@@ -8364,6 +9049,13 @@
     {
       // Fixes an issue where Ctrl+Right Arrow skips punctuation before a newline.
       name: "WordSkipSpacesPunctuationFix",
+      status: "stable",
+    },
+    {
+      // Runs worker requestAnimationFrame callbacks directly in the BeginFrame
+      // task so that a microtask checkpoint happens between callbacks, matching
+      // window behavior. Kill switch for https://crbug.com/419327007.
+      name: "WorkerRafRunsInBeginFrameTask",
       status: "stable",
     },
     {
@@ -8415,6 +9107,10 @@
       // See XSLTSpecialTrial below.
       // crbug.com/435623334.
       name: "XSLT",
+      // Generates the `--xslt-enabled-policy` renderer switch, which must stay
+      // in sync with `blink::switches::kXSLTEnabledPolicy` read by
+      // `XSLTProcessor`.
+      enterprise_policy: true,
       public: true,
       origin_trial_feature_name: "XSLT",
       origin_trial_type: "deprecation",
@@ -8429,6 +9125,15 @@
       // trial run" message is used.
       // crbug.com/435623334.
       name: "XSLTSpecialTrial",
+    },
+    {
+      // Kill switch for building the DocumentFragment directly from libxslt's
+      // result tree when XSLTProcessor.transformToFragment() runs a stylesheet
+      // with no explicit <xsl:output method>, instead of forcing HTML
+      // serialization and HTML fragment re-parsing.
+      // https://crbug.com/581416036
+      name: "XSLTTransformToFragmentDirectDOM",
+      status: "stable",
     },
   ],
 }

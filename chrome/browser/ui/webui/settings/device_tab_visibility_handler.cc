@@ -12,7 +12,6 @@
 #include "base/check_deref.h"
 #include "base/check_op.h"
 #include "base/functional/bind.h"
-#include "base/memory/raw_ptr.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "chrome/browser/profiles/profile.h"
@@ -116,9 +115,9 @@ base::ListValue DeviceTabVisibilityHandler::GetDeviceTabVisibilityList() const {
     return {};
   }
 
-  std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>> sessions;
-  if (!open_tabs->GetAllForeignSessions(
-          &sessions, OpenTabsUIDelegate::ForeignSessionFilter::kAll)) {
+  std::vector<const SyncedSession*> sessions = open_tabs->GetAllForeignSessions(
+      OpenTabsUIDelegate::ForeignSessionFilter::kAll);
+  if (sessions.empty()) {
     return {};
   }
 

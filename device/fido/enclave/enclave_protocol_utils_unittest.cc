@@ -29,6 +29,7 @@
 #include "device/fido/enclave/constants.h"
 #include "device/fido/json_request.h"
 #include "device/fido/public/features.h"
+#include "device/fido/public/fido_constants.h"
 #include "device/fido/public/fido_transport_protocol.h"
 #include "device/fido/public/public_key_credential_params.h"
 #include "device/fido/public/public_key_credential_rp_entity.h"
@@ -358,8 +359,7 @@ TEST_F(EnclaveProtocolUtilsTest, BuildGetAssertionRequest_Success) {
 }
 
 // The enclave has no CBOR null, so `toCbor` crashes on one rather than sending
-// a request the enclave would reject outright. The killswitch restores the
-// legacy encoding of an empty byte string.
+// a request the enclave would reject outright.
 TEST_F(EnclaveProtocolUtilsTest, BuildGetAssertionRequest_JsonNull) {
   static constexpr char kJsonWithNull[] = R"({
       "extensions":{"appid":null},
@@ -369,28 +369,11 @@ TEST_F(EnclaveProtocolUtilsTest, BuildGetAssertionRequest_JsonNull) {
   ASSERT_TRUE(parsed_json);
   auto json_request =
       base::MakeRefCounted<JSONRequest>(std::move(*parsed_json));
-  auto build = [&] {
-    return BuildGetAssertionCommand(PasskeyEntity(), json_request,
-                                    kClientDataJson, /*claimed_pin=*/nullptr,
-                                    wrapped_secret(), /*secret=*/std::nullopt,
-                                    /*cmtg_device_keys=*/std::nullopt);
-  };
 
-  EXPECT_NOTREACHED_DEATH(build());
-
-  // The feature is defined in an anonymous namespace, so name it by string.
-  base::test::ScopedFeatureList killswitch;
-  killswitch.InitFromCommandLine(
-      /*enable_features=*/"",
-      /*disable_features=*/"WebAuthnEnclaveAssertNoJsonNull");
-
-  const cbor::Value command = build();
-  const cbor::Value::MapValue& request =
-      command.GetMap().find(cbor::Value("request"))->second.GetMap();
-  const cbor::Value::MapValue& extensions =
-      request.find(cbor::Value("extensions"))->second.GetMap();
-  EXPECT_THAT(extensions.find(cbor::Value("appid"))->second.GetBytestring(),
-              testing::IsEmpty());
+  EXPECT_NOTREACHED_DEATH(BuildGetAssertionCommand(
+      PasskeyEntity(), json_request, kClientDataJson, /*claimed_pin=*/nullptr,
+      wrapped_secret(), /*secret=*/std::nullopt,
+      /*cmtg_device_keys=*/std::nullopt));
 }
 
 TEST_F(EnclaveProtocolUtilsTest, BuildGetAssertionRequest_WithPIN) {
@@ -547,10 +530,11 @@ TEST_F(EnclaveProtocolUtilsTest, ParseGetAssertionResponse_Success) {
             std::vector<uint8_t>({'a', 'b'}));
   EXPECT_EQ(assertion_response.credential->id, std::vector<uint8_t>({0, 1, 2}));
 
-  ASSERT_TRUE(assertion_response.cmtg_key.has_value());
-  EXPECT_THAT(assertion_response.cmtg_key->key,
+  ASSERT_TRUE(assertion_response.cmtg_keys.has_value());
+  ASSERT_EQ(assertion_response.cmtg_keys->size(), 1u);
+  EXPECT_THAT((*assertion_response.cmtg_keys)[0].key,
               testing::ElementsAre(1, 2, 3, 4));
-  EXPECT_THAT(assertion_response.cmtg_key->signature,
+  EXPECT_THAT((*assertion_response.cmtg_keys)[0].signature,
               testing::ElementsAre(5, 6, 7, 8));
   ASSERT_TRUE(assertion_response.updated_encrypted_passkey.has_value());
   EXPECT_THAT(*assertion_response.updated_encrypted_passkey,
@@ -610,19 +594,20 @@ TEST_F(EnclaveProtocolUtilsTest, ParseMakeCredentialResponse_Success) {
   EXPECT_EQ(entity.credential_id(),
             std::string(response_cred_id.begin(), response_cred_id.end()));
   EXPECT_TRUE(
-      register_response.transports->contains(FidoTransportProtocol::kInternal));
+      register_response.transports->Has(FidoTransportProtocol::kInternal));
   EXPECT_TRUE(
-      register_response.transports->contains(FidoTransportProtocol::kHybrid));
+      register_response.transports->Has(FidoTransportProtocol::kHybrid));
   EXPECT_TRUE(register_response.is_resident_key);
   EXPECT_TRUE(register_response.attestation_object.authenticator_data()
                   .obtained_user_presence());
   EXPECT_FALSE(register_response.attestation_object.authenticator_data()
                    .obtained_user_verification());
 
-  ASSERT_TRUE(register_response.cmtg_key.has_value());
-  EXPECT_THAT(register_response.cmtg_key->key,
+  ASSERT_TRUE(register_response.cmtg_keys.has_value());
+  ASSERT_EQ(register_response.cmtg_keys->size(), 1u);
+  EXPECT_THAT((*register_response.cmtg_keys)[0].key,
               testing::ElementsAre(1, 2, 3, 4));
-  EXPECT_THAT(register_response.cmtg_key->signature,
+  EXPECT_THAT((*register_response.cmtg_keys)[0].signature,
               testing::ElementsAre(5, 6, 7, 8));
 }
 
@@ -933,6 +918,55 @@ TEST_F(EnclaveProtocolUtilsTest, RedactErroneousEnclaveResponse) {
   cbor::Value response = cbor::Value("not a valid response");
   EXPECT_EQ(cbor::Writer::Write(RedactEnclaveResponse(response)),
             cbor::Writer::Write(response));
+}
+
+// Building a MakeCredential command should include supported_algorithms only
+// when kWebAuthnGpmPasskeysP384Create is enabled.
+TEST_F(EnclaveProtocolUtilsTest,
+       BuildMakeCredentialRequest_SupportedAlgorithms) {
+  std::optional<base::Value> parsed_json = base::JSONReader::Read(
+      kMakeCredentialRequestJson, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(parsed_json);
+  auto json_request =
+      base::MakeRefCounted<JSONRequest>(std::move(*parsed_json));
+
+  auto build = [&] {
+    return BuildMakeCredentialCommand(
+        json_request, /*claimed_pin=*/nullptr, wrapped_secret(),
+        /*secret=*/std::nullopt,
+        UserPresentAndVerifiedBits::kPresentAndVerified,
+        base::as_byte_span(kClientDataJson), /*cmtg_device_key=*/std::nullopt);
+  };
+
+  // Omit supported_algorithms when kWebAuthnGpmPasskeysP384Create is disabled.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(device::kWebAuthnGpmPasskeysP384Create);
+
+    const cbor::Value command = build();
+    const cbor::Value::MapValue& map = command.GetMap();
+    EXPECT_EQ(map.find(cbor::Value("supported_algorithms")), map.end());
+  }
+
+  // Include [-7, -35] when kWebAuthnGpmPasskeysP384Create is enabled.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeature(device::kWebAuthnGpmPasskeysP384Create);
+
+    const cbor::Value command = build();
+    const cbor::Value::MapValue& map = command.GetMap();
+    auto it = map.find(cbor::Value("supported_algorithms"));
+    ASSERT_NE(it, map.end());
+    ASSERT_TRUE(it->second.is_array());
+    const cbor::Value::ArrayValue& algs = it->second.GetArray();
+    ASSERT_EQ(algs.size(), 2u);
+    ASSERT_TRUE(algs[0].is_integer());
+    ASSERT_TRUE(algs[1].is_integer());
+    EXPECT_EQ(algs[0].GetInteger(),
+              static_cast<int64_t>(CoseAlgorithmIdentifier::kEs256));
+    EXPECT_EQ(algs[1].GetInteger(),
+              static_cast<int64_t>(CoseAlgorithmIdentifier::kEs384));
+  }
 }
 
 }  // namespace enclave

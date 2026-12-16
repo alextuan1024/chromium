@@ -12,17 +12,34 @@ import org.chromium.chrome.browser.signin.services.SigninPreferencesManager;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.StateChangeReason;
 import org.chromium.components.signin.metrics.AccountConsistencyPromoAction;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
+import org.chromium.components.signin.metrics.SigninFunnelEvent;
 import org.chromium.ui.modaldialog.DialogDismissalCause;
+
+import java.util.function.BooleanSupplier;
 
 @NullMarked
 class AccountPickerDismissalLogger {
 
     private final @SigninAccessPoint int mSigninAccessPoint;
     private final boolean mIsWebSignin;
+    private final SigninPreferencesManager mSigninPreferencesManager;
+    private final BooleanSupplier mIsAccountPickerShown;
 
-    AccountPickerDismissalLogger(@SigninAccessPoint int signinAccessPoint, boolean isWebSignin) {
+    /**
+     * @param signinAccessPoint The access point of the sign-in flow.
+     * @param isWebSignin Whether this is the web sign-in flow.
+     * @param signinPreferencesManager Used to increment the web sign-in active dismissal count.
+     * @param isAccountPickerShown Whether the account picker is shown.
+     */
+    AccountPickerDismissalLogger(
+            @SigninAccessPoint int signinAccessPoint,
+            boolean isWebSignin,
+            SigninPreferencesManager signinPreferencesManager,
+            BooleanSupplier isAccountPickerShown) {
         mSigninAccessPoint = signinAccessPoint;
         mIsWebSignin = isWebSignin;
+        mSigninPreferencesManager = signinPreferencesManager;
+        mIsAccountPickerShown = isAccountPickerShown;
     }
 
     /**
@@ -73,9 +90,12 @@ class AccountPickerDismissalLogger {
 
     private void logActiveDismissal(@AccountConsistencyPromoAction int promoAction) {
         SigninMetricsUtils.logAccountConsistencyPromoAction(promoAction, mSigninAccessPoint);
+        if (mIsAccountPickerShown.getAsBoolean()) {
+            SigninMetricsUtils.logSigninFunnelEvent(
+                    mSigninAccessPoint, SigninFunnelEvent.ACCOUNT_PICKER_DISMISSED);
+        }
         if (mIsWebSignin) {
-            SigninPreferencesManager.getInstance()
-                    .incrementWebSigninAccountPickerActiveDismissalCount();
+            mSigninPreferencesManager.incrementWebSigninAccountPickerActiveDismissalCount();
         }
     }
 }

@@ -14,13 +14,13 @@
 #include "base/memory/weak_ptr.h"
 #include "base/process/process_handle.h"
 #include "base/time/time.h"
-#include "chrome/browser/task_manager/sampling/vm_memory_sampler.h"
 #include "chromeos/ash/experiences/arc/mojom/process.mojom.h"
+#include "components/task_manager/sampling/vm_memory_sampler.h"
 
 namespace task_manager {
 
 // Defines sampler that will retrieve memory footprint metrics for all arc
-// processes at once. Created by TaskManagerImpl on the UI thread.
+// processes at once. Owned by ArcProcessTaskProvider, on the UI thread.
 class ArcSharedSampler : public VmMemorySampler {
  public:
   ArcSharedSampler();

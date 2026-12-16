@@ -38,6 +38,7 @@
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "services/network/public/cpp/parsed_headers.h"
 #include "services/network/public/mojom/fetch_api.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/frame/frame_policy.h"
 #include "third_party/blink/public/common/navigation/navigation_params.h"
@@ -46,6 +47,7 @@
 #include "third_party/blink/public/mojom/frame/frame_owner_properties.mojom.h"
 #include "third_party/blink/public/mojom/frame/tree_scope_type.mojom.h"
 #include "third_party/blink/public/mojom/loader/mixed_content.mojom.h"
+#include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
 #include "third_party/blink/public/mojom/security_context/insecure_request_policy.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_container.mojom.h"
 #include "ui/base/page_transition_types.h"
@@ -83,6 +85,7 @@ TestRenderFrameHost::TestRenderFrameHost(
     const blink::DocumentToken& document_token,
     base::UnguessableToken devtools_frame_token,
     const blink::InitiatorStateToken& initiator_state_token,
+    const base::UnguessableToken& devtools_navigation_token,
     RenderFrameHostLifecycleStateImpl lifecycle_state,
     scoped_refptr<BrowsingContextState> browsing_context_state)
     : RenderFrameHostImpl(site_instance,
@@ -96,6 +99,7 @@ TestRenderFrameHost::TestRenderFrameHost(
                           document_token,
                           devtools_frame_token,
                           initiator_state_token,
+                          devtools_navigation_token,
                           /*renderer_initiated_creation_of_main_frame=*/false,
                           lifecycle_state,
                           browsing_context_state,
@@ -210,7 +214,8 @@ TestRenderFrameHost* TestRenderFrameHost::AppendChildWithPolicy(
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, frame_name, frame_unique_name,
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(),
       blink::FramePolicy({network::mojom::WebSandboxFlags::kNone,
                           allow,
                           {},
@@ -683,6 +688,15 @@ void TestRenderFrameHost::SendCommitNavigation(
     const blink::DocumentToken& document_token,
     const base::UnguessableToken& devtools_navigation_token) {
   CHECK(navigation_request->GetCommitNavigationClient());
+  last_commit_scheme_specific_factories_.clear();
+  if (subresource_loader_factories) {
+    for (const auto& [scheme, factory] :
+         subresource_loader_factories->pending_scheme_specific_factories()) {
+      last_commit_scheme_specific_factories_.insert(scheme);
+    }
+  }
+  last_commit_params_ = std::move(commit_params);
+  last_commit_response_head_ = std::move(response_head);
   commit_callback_[navigation_request] =
       BuildCommitNavigationCallback(navigation_request);
 }
@@ -701,6 +715,8 @@ void TestRenderFrameHost::SendCommitFailedNavigation(
     const base::UnguessableToken& devtools_navigation_token,
     blink::mojom::PolicyContainerPtr policy_container) {
   CHECK(navigation_request->GetCommitNavigationClient());
+  last_commit_params_.reset();
+  last_commit_response_head_.reset();
   commit_failed_callback_[navigation_request] =
       BuildCommitFailedNavigationCallback(navigation_request);
 }

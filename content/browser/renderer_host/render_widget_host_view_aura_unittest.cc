@@ -11,14 +11,17 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/sanitizer_buildflags.h"
 #include "base/strings/string_util.h"
@@ -29,12 +32,15 @@
 #include "base/test/null_task_runner.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/test/test_timeouts.h"
 #include "base/test/with_feature_override.h"
 #include "base/time/time.h"
+#include "base/token.h"
 #include "build/build_config.h"
 #include "cc/trees/render_frame_metadata.h"
 #include "components/input/event_with_latency_info.h"
+#include "components/input/features.h"
 #include "components/input/input_router.h"
 #include "components/input/mouse_wheel_event_queue.h"
 #include "components/input/native_web_keyboard_event.h"
@@ -42,11 +48,18 @@
 #include "components/input/render_widget_host_view_input_observer.h"
 #include "components/viz/common/features.h"
 #include "components/viz/common/frame_sinks/begin_frame_args.h"
+#include "components/viz/common/frame_sinks/copy_output_request.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "components/viz/common/surfaces/child_local_surface_id_allocator.h"
+#include "components/viz/common/surfaces/frame_sink_id.h"
 #include "components/viz/common/surfaces/parent_local_surface_id_allocator.h"
+#include "components/viz/common/surfaces/surface_id.h"
+#include "components/viz/common/surfaces/tracked_element_rects.h"
+#include "components/viz/host/host_frame_sink_manager.h"
 #include "components/viz/test/begin_frame_args_test.h"
 #include "components/viz/test/fake_external_begin_frame_source.h"
 #include "components/viz/test/fake_surface_observer.h"
+#include "components/viz/test/test_frame_sink_manager.h"
 #include "components/viz/test/test_latest_local_surface_id_lookup_delegate.h"
 #include "content/browser/browser_main_loop.h"
 #include "content/browser/gpu/compositor_util.h"
@@ -54,6 +67,7 @@
 #include "content/browser/renderer_host/delegated_frame_host_client_aura.h"
 #include "content/browser/renderer_host/frame_token_message_queue.h"
 #include "content/browser/renderer_host/frame_tree.h"
+#include "content/browser/renderer_host/input/touch_selection_controller_client_aura.h"
 #include "content/browser/renderer_host/overscroll_controller.h"
 #include "content/browser/renderer_host/overscroll_controller_delegate.h"
 #include "content/browser/renderer_host/render_frame_metadata_provider_impl.h"
@@ -82,6 +96,7 @@
 #include "content/test/mock_widget.h"
 #include "content/test/mock_widget_input_handler.h"
 #include "content/test/recording_cursor_client.h"
+#include "content/test/stub_render_widget_host_owner_delegate.h"
 #include "content/test/test_overscroll_delegate.h"
 #include "content/test/test_render_view_host.h"
 #include "content/test/test_web_contents.h"
@@ -90,10 +105,17 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/input/synthetic_web_input_event_builders.h"
 #include "third_party/blink/public/mojom/input/touch_event.mojom.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkColorSpace.h"
+#include "third_party/skia/include/core/SkImageInfo.h"
 #include "ui/aura/client/aura_constants.h"
+#include "ui/aura/client/drag_drop_client.h"
+#include "ui/aura/client/screen_position_client.h"
 #include "ui/aura/client/window_parenting_client.h"
 #include "ui/aura/env.h"
 #include "ui/aura/layout_manager.h"
@@ -111,12 +133,15 @@
 #include "ui/aura/window_tree_host.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/test/clipboard_test_util.h"
+#include "ui/base/clipboard/test/test_clipboard.h"
 #include "ui/base/ime/init/input_method_factory.h"
 #include "ui/base/ime/input_method.h"
+#include "ui/base/ime/input_method_observer.h"
 #include "ui/base/ime/mock_input_method.h"
 #include "ui/base/ime/mojom/text_input_state.mojom.h"
 #include "ui/base/ime/virtual_keyboard_controller.h"
 #include "ui/base/mojom/menu_source_type.mojom.h"
+#include "ui/base/owned_window_anchor.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/base/ui_base_switches.h"
 #include "ui/compositor/compositor.h"
@@ -143,6 +168,9 @@
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/selection_bound.h"
+#include "ui/touch_selection/touch_editing_controller.h"
+#include "ui/touch_selection/touch_selection_controller.h"
+#include "ui/touch_selection/touch_selection_menu_runner.h"
 #include "ui/wm/core/coordinate_conversion.h"
 #include "ui/wm/core/default_screen_position_client.h"
 #include "ui/wm/core/shadow_types.h"
@@ -159,6 +187,7 @@
 #include "third_party/blink/public/mojom/page/widget.mojom.h"
 #include "ui/base/ime/text_input_client.h"
 #include "ui/base/view_prop.h"
+#include "ui/base/win/internal_constants.h"
 #include "ui/base/win/window_event_target.h"
 #include "ui/display/win/display_info.h"
 #include "ui/display/win/screen_win.h"
@@ -216,6 +245,32 @@ CreateStylusWritingFocusResultForTesting() {
 }  // namespace
 #endif  // BUILDFLAG(IS_WIN)
 
+namespace {
+
+// `wm::DefaultScreenPositionClient` derives the root window's screen origin
+// from `WindowTreeHost::GetBoundsInPixels()`, which on Windows
+// (`ui::WinWindow`) queries `GetClientRect()` and always returns (0, 0).
+// Override `GetRootWindowOriginInScreen()` to place the test root at a known
+// non-zero screen origin across all platforms.
+class OffsetScreenPositionClient : public wm::DefaultScreenPositionClient {
+ public:
+  OffsetScreenPositionClient(aura::Window* root_window,
+                             const gfx::Point& origin_in_screen)
+      : wm::DefaultScreenPositionClient(root_window),
+        origin_in_screen_(origin_in_screen) {}
+
+ protected:
+  gfx::Point GetRootWindowOriginInScreen(
+      const aura::Window* root_window) override {
+    return origin_in_screen_;
+  }
+
+ private:
+  const gfx::Point origin_in_screen_;
+};
+
+}  // namespace
+
 void ParentHostView(RenderWidgetHostView* host_view,
                     RenderWidgetHostView* parent_host_view,
                     const gfx::Rect& bounds = gfx::Rect()) {
@@ -271,6 +326,38 @@ class TestWindowObserver : public aura::WindowObserver {
 
   // Was |window_| destroyed?
   bool destroyed_ = false;
+};
+
+// WindowObserver that runs a callback when the observed window is destroying.
+class WindowDestroyingObserver : public aura::WindowObserver {
+ public:
+  WindowDestroyingObserver(aura::Window* window,
+                           base::OnceClosure on_destroying)
+      : window_(window), on_destroying_(std::move(on_destroying)) {
+    window_->AddObserver(this);
+  }
+
+  WindowDestroyingObserver(const WindowDestroyingObserver&) = delete;
+  WindowDestroyingObserver& operator=(const WindowDestroyingObserver&) = delete;
+
+  ~WindowDestroyingObserver() override {
+    if (window_) {
+      window_->RemoveObserver(this);
+    }
+  }
+
+  void OnWindowDestroying(aura::Window* window) override {
+    CHECK_EQ(window, window_);
+    window_->RemoveObserver(this);
+    window_ = nullptr;
+    if (on_destroying_) {
+      std::move(on_destroying_).Run();
+    }
+  }
+
+ private:
+  raw_ptr<aura::Window> window_;
+  base::OnceClosure on_destroying_;
 };
 
 class FakeWindowEventDispatcher : public aura::WindowEventDispatcher {
@@ -587,9 +674,12 @@ class RenderWidgetHostViewAuraTest : public testing::Test {
     EXPECT_EQ(nullptr, host->GetView());
   }
 
+  virtual std::unique_ptr<ImageTransportFactory> CreateImageTransportFactory() {
+    return std::make_unique<TestImageTransportFactory>();
+  }
+
   void SetUpEnvironment() {
-    ImageTransportFactory::SetFactory(
-        std::make_unique<TestImageTransportFactory>());
+    ImageTransportFactory::SetFactory(CreateImageTransportFactory());
     aura_test_helper_ = std::make_unique<aura::test::AuraTestHelper>(
         ImageTransportFactory::GetInstance()->GetContextFactory());
     aura_test_helper_->SetUp();
@@ -644,6 +734,15 @@ class RenderWidgetHostViewAuraTest : public testing::Test {
   void InitViewForPopup(RenderWidgetHostViewAura* parent_view,
                         const gfx::Rect& bounds_in_screen) {
     view_->SetWidgetType(WidgetType::kPopup);
+    auto* creator_rwh = static_cast<RenderWidgetHostImpl*>(
+        web_contents_->GetPrimaryMainFrame()->GetRenderWidgetHost());
+    if (!creator_rwh->GetView()) {
+      popup_creator_view_ =
+          std::make_unique<TestRenderWidgetHostView>(creator_rwh);
+      creator_rwh->SetView(popup_creator_view_.get());
+    }
+    widget_host_->set_popup_creator_frame_id_for_testing(
+        web_contents_->GetPrimaryMainFrame()->GetGlobalId());
     // Let anchor have same origin as bounds, but its width and height should be
     // 1,1 as RenderWidgetHostViewAura sets OwnedWindowAnchorPosition as
     // kBottomLeft.
@@ -680,10 +779,18 @@ class RenderWidgetHostViewAuraTest : public testing::Test {
     if (view_) {
       DestroyView(view_.ExtractAsDangling());
     }
-    parent_view_.ExtractAsDangling()->DestroyOrDefer();
+    if (parent_view_) {
+      parent_view_.ExtractAsDangling()->DestroyOrDefer();
+    }
 
     process_host_->Cleanup();
     site_instance_group_.reset();
+    if (popup_creator_view_) {
+      static_cast<RenderWidgetHostImpl*>(
+          web_contents_->GetPrimaryMainFrame()->GetRenderWidgetHost())
+          ->SetView(nullptr);
+      popup_creator_view_.reset();
+    }
     web_contents_ = nullptr;
     process_host_ = nullptr;
     browser_context_ = nullptr;
@@ -733,6 +840,18 @@ class RenderWidgetHostViewAuraTest : public testing::Test {
         ->GetTextInputManager();
   }
 
+  RenderWidgetHostViewAura* popup_child_host_view(
+      const RenderWidgetHostViewAura* view) const {
+    return view->popup_child_host_view_;
+  }
+
+  RenderWidgetHostViewAura* popup_parent_host_view(
+      const RenderWidgetHostViewAura* view) const {
+    return view->popup_parent_host_view_;
+  }
+
+  void ShutdownView(RenderWidgetHostViewAura* view) { view->Shutdown(); }
+
 #if BUILDFLAG(IS_WIN)
   LegacyRenderWidgetHostHWND* legacy_render_widget_host_HWND() const {
     return view_->legacy_render_widget_host_HWND_;
@@ -769,13 +888,14 @@ class RenderWidgetHostViewAuraTest : public testing::Test {
   std::unique_ptr<aura::test::AuraTestHelper> aura_test_helper_;
   std::unique_ptr<BrowserContext> browser_context_;
   std::unique_ptr<WebContents> web_contents_;
+  std::unique_ptr<TestRenderWidgetHostView> popup_creator_view_;
   std::vector<std::unique_ptr<MockRenderWidgetHostDelegate>> delegates_;
   std::unique_ptr<MockRenderProcessHost> process_host_;
   scoped_refptr<SiteInstanceGroup> site_instance_group_;
 
   // Tests should set these to nullptr if they've already triggered their
   // destruction.
-  raw_ptr<RenderWidgetHostImpl> parent_host_ = nullptr;
+  raw_ptr<MockRenderWidgetHostImpl> parent_host_ = nullptr;
   // The `parent_view_` owns the object.
   // Note: It would be great turning this into a std::unique_ptr<>.
   raw_ptr<RenderWidgetHostViewAura> parent_view_ = nullptr;
@@ -1145,6 +1265,44 @@ class RenderWidgetHostViewAuraShutdownTest
 
 // Checks that a popup is positioned correctly relative to its parent using
 // screen coordinates.
+TEST_F(RenderWidgetHostViewAuraTest, GutterColorFollowsPreferredColorScheme) {
+  InitViewForFrame(nullptr);
+  ASSERT_FALSE(view_->GetBackgroundColor().has_value());
+
+  DelegatedFrameHostClientAura aura_client(view_);
+  DelegatedFrameHostClient* client = &aura_client;
+
+  // Dark view color mode must not flash white before the first paint.
+  render_widget_host_delegate()->set_color_mode(
+      ui::ColorProviderKey::ColorMode::kDark);
+  EXPECT_EQ(SK_ColorBLACK, client->DelegatedFrameHostGetGutterColor());
+
+  // Light view color mode keeps the historical white fallback.
+  render_widget_host_delegate()->set_color_mode(
+      ui::ColorProviderKey::ColorMode::kLight);
+  EXPECT_EQ(SK_ColorWHITE, client->DelegatedFrameHostGetGutterColor());
+
+  // Fallback must stay opaque so a pop-up window never shows the frame
+  // behind it (crbug.com/40581308).
+  EXPECT_EQ(SK_AlphaOPAQUE,
+            SkColorGetA(client->DelegatedFrameHostGetGutterColor()));
+
+  // An opaque per-tab base background color set by the embedder (e.g. the
+  // Chrome theme) wins over the color-mode fallback.
+  constexpr SkColor kTabBase = SkColorSetRGB(0x33, 0x66, 0x99);
+  render_widget_host_delegate()->set_base_background_color(kTabBase);
+  EXPECT_EQ(kTabBase, client->DelegatedFrameHostGetGutterColor());
+
+  // A transparent base background color (e.g. a WebUI overlay) must not
+  // leak through the gutter; the opaque color-mode fallback is used.
+  render_widget_host_delegate()->set_base_background_color(SK_ColorTRANSPARENT);
+  EXPECT_EQ(SK_ColorWHITE, client->DelegatedFrameHostGetGutterColor());
+  EXPECT_EQ(SK_AlphaOPAQUE,
+            SkColorGetA(client->DelegatedFrameHostGetGutterColor()));
+
+  render_widget_host_delegate()->set_base_background_color(std::nullopt);
+}
+
 TEST_F(RenderWidgetHostViewAuraTest, PositionChildPopup) {
   parent_view_->SetBounds(gfx::Rect(10, 10, 800, 600));
   gfx::Rect bounds_in_screen = parent_view_->GetViewBounds();
@@ -1528,6 +1686,125 @@ TEST_F(RenderWidgetHostViewAuraTest, PopupRetainsCaptureAfterMouseRelease) {
   generator.ReleaseLeftButton();
   EXPECT_TRUE(window->HasCapture());
 }
+
+// The popup takes capture while the mouse press that opened it is still held.
+// Drags and the release must still reach the parent so that the page sees
+// mousemoves and a mouseup, even if another button is pressed and released in
+// between (crbug.com/40245423).
+TEST_F(RenderWidgetHostViewAuraTest, PopupForwardsOpeningDragToParent) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->ShowWithVisibility(PageVisibilityState::kVisible);
+  parent_view_->Focus();
+
+  ui::test::EventGenerator generator(
+      parent_view_->GetNativeView()->GetRootWindow(), gfx::Point(300, 300));
+  generator.PressLeftButton();
+  ASSERT_TRUE(parent_view_->GetNativeView()->HasCapture());
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  parent_host_->input_handler()->GetAndResetDispatchedMessages();
+
+  generator.MoveMouseTo(gfx::Point(50, 50));
+  generator.PressRightButton();
+  generator.MoveMouseTo(gfx::Point(55, 55));
+  generator.ReleaseRightButton();
+  generator.MoveMouseTo(gfx::Point(60, 60));
+  generator.ReleaseLeftButton();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return parent_host_->input_handler()->dispatched_messages().size() >= 4;
+  }));
+  auto messages =
+      parent_host_->input_handler()->GetAndResetDispatchedMessages();
+  EXPECT_EQ("MouseMove MouseMove MouseMove MouseUp", GetMessageNames(messages));
+  // The right button was pressed after the popup opened, so the parent doesn't
+  // see it held.
+  const int modifiers = messages[1]->ToEvent()->Event()->Event().GetModifiers();
+  EXPECT_TRUE(modifiers & blink::WebInputEvent::kLeftButtonDown);
+  EXPECT_FALSE(modifiers & blink::WebInputEvent::kRightButtonDown);
+  EXPECT_TRUE(view_->GetNativeView()->HasCapture());
+}
+
+// While a popup holds mouse capture, every press is dispatched to the popup
+// window, wherever it happens. Check that a press outside the popup still
+// destroys it.
+TEST_F(RenderWidgetHostViewAuraTest, DestroyPopupWithCaptureClickOutsidePopup) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  EXPECT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  ASSERT_TRUE(view_->NeedsMouseCapture());
+  aura::Window* window = view_->GetNativeView();
+  ASSERT_TRUE(window);
+  EXPECT_TRUE(window->HasCapture());
+
+  // Inside the parent view, outside the popup.
+  gfx::Point click_point(200, 200);
+  EXPECT_FALSE(window->GetBoundsInScreen().Contains(click_point));
+  EXPECT_TRUE(
+      parent_view_->GetNativeView()->GetBoundsInScreen().Contains(click_point));
+
+  TestWindowObserver observer(window);
+  ui::test::EventGenerator generator(window->GetRootWindow(), click_point);
+  widget_host_ = nullptr;  // Owned by `view_`.
+  view_ = nullptr;         // Self destroying during `ClickLeftButton()`.
+  generator.ClickLeftButton();
+  EXPECT_TRUE(parent_view_->HasFocus());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Same as above, for a tap outside the popup.
+TEST_F(RenderWidgetHostViewAuraTest, DestroyPopupWithCaptureTapOutsidePopup) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  EXPECT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  aura::Window* window = view_->GetNativeView();
+  ASSERT_TRUE(window);
+  EXPECT_TRUE(window->HasCapture());
+
+  gfx::Point tap_point(200, 200);
+  EXPECT_FALSE(window->GetBoundsInScreen().Contains(tap_point));
+
+  TestWindowObserver observer(window);
+  ui::test::EventGenerator generator(window->GetRootWindow(), tap_point);
+  widget_host_ = nullptr;  // Owned by `view_`.
+  view_ = nullptr;         // Self destroying during `GestureTapAt()`.
+  generator.GestureTapAt(tap_point);
+  EXPECT_TRUE(parent_view_->HasFocus());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// A press inside a popup that holds capture keeps it open and keeps capture,
+// with the root window at a non-zero screen origin.
+TEST_F(RenderWidgetHostViewAuraTest, PopupWithCaptureClickInsideStaysOpen) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  aura::Window* window = view_->GetNativeView();
+  ASSERT_TRUE(window);
+  EXPECT_TRUE(window->HasCapture());
+
+  aura::Window* root_window = window->GetRootWindow();
+  aura::client::ScreenPositionClient* original_screen_position_client =
+      aura::client::GetScreenPositionClient(root_window);
+  {
+    OffsetScreenPositionClient screen_position_client(root_window,
+                                                      gfx::Point(300, 200));
+    ASSERT_EQ(gfx::Rect(310, 210, 100, 100), window->GetBoundsInScreen());
+
+    gfx::Point click_point(360, 260);
+    TestWindowObserver observer(window);
+    ui::test::EventGenerator generator(root_window);
+    generator.MoveMouseTo(click_point);
+    generator.ClickLeftButton();
+    EXPECT_FALSE(observer.destroyed());
+    EXPECT_TRUE(window->HasCapture());
+  }
+  aura::client::SetScreenPositionClient(root_window,
+                                        original_screen_position_client);
+}
 #endif
 
 // Test that select boxes close when their parent window loses focus (e.g. due
@@ -1606,6 +1883,336 @@ TEST_F(RenderWidgetHostViewAuraTest, PopupClosedWhileSettingBounds) {
   popup->InitAsPopup(parent_view_, gfx::Rect(10, 10, 100, 100),
                      gfx::Rect(10, 10, 1, 1));
   EXPECT_TRUE(observer->destroyed());
+}
+
+// Verify that a popup view created before InitAsPopup() reports
+// IsHTMLFormPopup() based on its widget type and handles a null `window_`
+// safely in bounds accessors and mutators.
+TEST_F(RenderWidgetHostViewAuraTest, PopupBeforeInitAsPopupHandlesNullWindow) {
+  view_->SetWidgetType(WidgetType::kPopup);
+  EXPECT_EQ(nullptr, view_->GetNativeView());
+  EXPECT_TRUE(view_->IsHTMLFormPopup());
+  EXPECT_EQ(gfx::Rect(), view_->GetViewBounds());
+  EXPECT_EQ(gfx::Rect(), view_->GetViewBoundsWithoutTransform());
+  view_->SetBounds(gfx::Rect(20, 20, 80, 60));
+  view_->SetSize(gfx::Size(80, 60));
+
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  InitViewForPopup(parent_view_, gfx::Rect(50, 60, 120, 80));
+  EXPECT_TRUE(view_->IsHTMLFormPopup());
+  EXPECT_EQ(gfx::Rect(50, 60, 120, 80), view_->GetViewBounds());
+}
+
+// On platforms that place popups relative to their anchor rect (Wayland), a
+// popup below its anchor may be flipped above it. The flip is only allowed
+// while the flipped popup stays at or below the line of death, including after
+// the popup is resized.
+TEST_F(RenderWidgetHostViewAuraTest, PopupAnchorFlipStaysBelowLineOfDeath) {
+  parent_view_->SetBounds(gfx::Rect(0, 0, 800, 600));
+  render_widget_host_delegate()->set_popup_line_of_death(100);
+  view_->SetWidgetType(WidgetType::kPopup);
+  const gfx::Rect anchor_rect(50, 300, 200, 20);
+  view_->InitAsPopup(parent_view_, gfx::Rect(50, 320, 200, 150), anchor_rect);
+  widget_host_->RendererWidgetCreated(/*for_frame_widget=*/false);
+
+  auto adjustment =
+      [&]() -> std::optional<ui::OwnedWindowConstraintAdjustment> {
+    const ui::OwnedWindowAnchor* anchor =
+        view_->GetNativeView()->GetProperty(aura::client::kOwnedWindowAnchor);
+    if (!anchor) {
+      return std::nullopt;
+    }
+    EXPECT_EQ(anchor_rect, anchor->anchor_rect);
+    return anchor->constraint_adjustment;
+  };
+
+  // Flipped above the anchor rect, the popup's top is at 150.
+  EXPECT_EQ(gfx::Rect(50, 320, 200, 150), view_->GetViewBounds());
+  EXPECT_EQ(ui::OwnedWindowConstraintAdjustment::kAdjustmentFlipY,
+            adjustment());
+
+  // Flipped above the anchor rect, the popup's top would be at 50.
+  view_->SetBounds(gfx::Rect(50, 320, 200, 250));
+  EXPECT_EQ(gfx::Rect(50, 320, 200, 250), view_->GetViewBounds());
+  EXPECT_EQ(ui::OwnedWindowConstraintAdjustment::kAdjustmentNone, adjustment());
+
+  view_->SetBounds(gfx::Rect(50, 320, 200, 200));
+  EXPECT_EQ(ui::OwnedWindowConstraintAdjustment::kAdjustmentFlipY,
+            adjustment());
+
+  view_->SetSize(gfx::Size(200, 250));
+  EXPECT_EQ(ui::OwnedWindowConstraintAdjustment::kAdjustmentNone, adjustment());
+}
+
+// A popup whose top is above its anchor rect's top but whose bottom extends
+// past the anchor (e.g. a color picker placed beside its anchor when space is
+// tight) keeps its requested bounds and disables the upward flip.
+TEST_F(RenderWidgetHostViewAuraTest, PopupOverlappingAnchorKeepsBounds) {
+  parent_view_->SetBounds(gfx::Rect(0, 0, 800, 600));
+  render_widget_host_delegate()->set_popup_line_of_death(67);
+  view_->SetWidgetType(WidgetType::kPopup);
+  const gfx::Rect anchor_rect(15, 75, 50, 27);
+  const gfx::Rect popup_bounds(65, 67, 234, 252);
+  view_->InitAsPopup(parent_view_, popup_bounds, anchor_rect);
+  widget_host_->RendererWidgetCreated(/*for_frame_widget=*/false);
+
+  EXPECT_EQ(popup_bounds, view_->GetViewBounds());
+  const ui::OwnedWindowAnchor* anchor =
+      view_->GetNativeView()->GetProperty(aura::client::kOwnedWindowAnchor);
+  ASSERT_TRUE(anchor);
+  EXPECT_EQ(anchor_rect, anchor->anchor_rect);
+  EXPECT_EQ(ui::OwnedWindowConstraintAdjustment::kAdjustmentNone,
+            anchor->constraint_adjustment);
+}
+
+// Verify that Shutdown() on a view whose destruction is already deferred is a
+// safe no-op.
+TEST_F(RenderWidgetHostViewAuraTest, ShutdownIsNoOpWhenDestroyPending) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  std::optional<input::ScopedInputDispatchPin> pin;
+  pin.emplace(view_);
+
+  FakeRenderWidgetHostViewAura* popup = view_;
+  TestWindowObserver popup_observer(popup->GetNativeView());
+  widget_host_ = nullptr;
+  view_ = nullptr;
+
+  popup->DestroyOrDefer();
+  ASSERT_TRUE(popup->destroy_pending());
+  ASSERT_FALSE(popup_observer.destroyed());
+
+  ShutdownView(popup);
+  EXPECT_TRUE(popup->destroy_pending());
+  EXPECT_FALSE(popup_observer.destroyed());
+
+  pin.reset();
+  EXPECT_TRUE(popup_observer.destroyed());
+}
+
+// Verify that DestroyOrDefer() on a pinned popup immediately unlinks it from
+// its parent so a new popup can attach before the deferred popup finishes
+// teardown.
+TEST_F(RenderWidgetHostViewAuraTest, OnDestroyOrDeferUnlinksPinnedPopupChild) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  ASSERT_EQ(view_, popup_child_host_view(parent_view_));
+  ASSERT_EQ(parent_view_, popup_parent_host_view(view_));
+
+  std::optional<input::ScopedInputDispatchPin> pin;
+  pin.emplace(view_);
+
+  FakeRenderWidgetHostViewAura* popup1 = view_;
+  TestWindowObserver popup1_observer(popup1->GetNativeView());
+  widget_host_ = nullptr;
+  view_ = nullptr;
+
+  popup1->DestroyOrDefer();
+  EXPECT_TRUE(popup1->destroy_pending());
+  EXPECT_FALSE(popup1_observer.destroyed());
+  EXPECT_EQ(nullptr, popup_child_host_view(parent_view_));
+  EXPECT_EQ(nullptr, popup_parent_host_view(popup1));
+
+  // A new popup can initialize cleanly on `parent_view_` while `popup1` is
+  // still pinned.
+  view_ = CreateView();
+  widget_host_ = static_cast<MockRenderWidgetHostImpl*>(view_->host());
+  InitViewForPopup(parent_view_, gfx::Rect(20, 20, 120, 80));
+  EXPECT_EQ(view_, popup_child_host_view(parent_view_));
+  EXPECT_EQ(parent_view_, popup_parent_host_view(view_));
+  EXPECT_TRUE(view_->IsShowing());
+
+  // Unpinning completes `popup1` teardown without affecting the new popup.
+  pin.reset();
+  EXPECT_TRUE(popup1_observer.destroyed());
+  EXPECT_EQ(view_, popup_child_host_view(parent_view_));
+  EXPECT_TRUE(view_->IsShowing());
+}
+
+// Verify that DestroyOrDefer() on a pinned parent immediately unlinks its child
+// popup so the popup no longer references a dying parent before the pin
+// unwinds.
+TEST_F(RenderWidgetHostViewAuraTest,
+       OnDestroyOrDeferUnlinksPopupFromPinnedParent) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  ASSERT_EQ(view_, popup_child_host_view(parent_view_));
+  ASSERT_EQ(parent_view_, popup_parent_host_view(view_));
+
+  std::optional<input::ScopedInputDispatchPin> parent_pin;
+  parent_pin.emplace(parent_view_);
+
+  RenderWidgetHostViewAura* parent = parent_view_.ExtractAsDangling();
+  TestWindowObserver parent_observer(parent->GetNativeView());
+  TestWindowObserver popup_observer(view_->GetNativeView());
+
+  parent->DestroyOrDefer();
+  EXPECT_TRUE(parent->destroy_pending());
+  EXPECT_FALSE(parent_observer.destroyed());
+  EXPECT_EQ(nullptr, popup_child_host_view(parent));
+  EXPECT_EQ(nullptr, popup_parent_host_view(view_));
+
+  // Unpinning destroys `parent`'s native window, which also destroys its
+  // transient child popup window.
+  widget_host_ = nullptr;
+  view_ = nullptr;
+  parent_pin.reset();
+  EXPECT_TRUE(parent_observer.destroyed());
+  EXPECT_TRUE(popup_observer.destroyed());
+}
+
+// Regression test for crbug.com/575312381: initializing a second popup on the
+// same parent shuts down the previous popup child instead of leaving it
+// orphaned.
+TEST_F(RenderWidgetHostViewAuraTest, InitAsPopupClosesPreviousPopupChild) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  EXPECT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  EXPECT_TRUE(view_->IsHTMLFormPopup());
+  EXPECT_TRUE(view_->IsShowing());
+  EXPECT_EQ(view_, popup_child_host_view(parent_view_));
+  EXPECT_EQ(parent_view_, popup_parent_host_view(view_));
+
+  TestWindowObserver popup1_observer(view_->GetNativeView());
+  base::WeakPtr<RenderWidgetHostViewBase> popup1_weak = view_->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> popup1_host_weak =
+      widget_host_->GetWeakPtr();
+
+  // Clear fixture pointers to popup 1 before popup 2's InitAsPopup() shuts it
+  // down.
+  widget_host_ = nullptr;
+  view_ = nullptr;
+
+  view_ = CreateView();
+  widget_host_ = static_cast<MockRenderWidgetHostImpl*>(view_->host());
+  InitViewForPopup(parent_view_, gfx::Rect(50, 60, 120, 80));
+
+  EXPECT_TRUE(popup1_observer.destroyed());
+  EXPECT_FALSE(popup1_weak);
+  EXPECT_FALSE(popup1_host_weak);
+  EXPECT_TRUE(view_->IsHTMLFormPopup());
+  EXPECT_TRUE(view_->IsShowing());
+  EXPECT_EQ(view_, popup_child_host_view(parent_view_));
+  EXPECT_EQ(parent_view_, popup_parent_host_view(view_));
+  EXPECT_EQ(gfx::Rect(50, 60, 120, 80), view_->GetViewBounds());
+}
+
+// Regression test for crbug.com/575312381: if shutting down the previous popup
+// child during InitAsPopup() synchronously destroys the parent view, the new
+// popup must bail out and shut itself down cleanly.
+TEST_F(RenderWidgetHostViewAuraTest,
+       InitAsPopupBailsOutWhenOldChildShutdownDestroysParent) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+  aura::Window* popup1_window = view_->GetNativeView();
+  ASSERT_TRUE(popup1_window);
+
+  bool destroyed_parent = false;
+  WindowDestroyingObserver observer(
+      popup1_window, base::BindLambdaForTesting([&]() {
+        destroyed_parent = true;
+        parent_view_.ExtractAsDangling()->DestroyOrDefer();
+      }));
+
+  // Clear fixture pointers to popup 1 before popup 2's InitAsPopup() shuts it
+  // down.
+  widget_host_ = nullptr;
+  view_ = nullptr;
+
+  FakeRenderWidgetHostViewAura* popup2 = CreateView();
+  base::WeakPtr<RenderWidgetHostViewBase> popup2_weak = popup2->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> popup2_host_weak =
+      popup2->host()->GetWeakPtr();
+  popup2->SetWidgetType(WidgetType::kPopup);
+  popup2->InitAsPopup(parent_view_, gfx::Rect(20, 20, 100, 100),
+                      gfx::Rect(20, 20, 1, 1));
+
+  EXPECT_TRUE(destroyed_parent);
+  EXPECT_EQ(nullptr, parent_view_);
+  EXPECT_FALSE(popup2_weak);
+  EXPECT_FALSE(popup2_host_weak);
+}
+
+// Verify that InitAsPopup() bails out and shuts down the new popup cleanly if
+// the parent view already has destruction pending.
+TEST_F(RenderWidgetHostViewAuraTest,
+       InitAsPopupWithDestroyPendingParentBailsOut) {
+  std::optional<input::ScopedInputDispatchPin> parent_pin;
+  parent_pin.emplace(parent_view_);
+
+  RenderWidgetHostViewAura* parent = parent_view_.ExtractAsDangling();
+  parent->DestroyOrDefer();
+  ASSERT_TRUE(parent->destroy_pending());
+
+  FakeRenderWidgetHostViewAura* popup = view_;
+  base::WeakPtr<RenderWidgetHostViewBase> popup_weak = popup->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> popup_host_weak =
+      widget_host_->GetWeakPtr();
+  widget_host_ = nullptr;
+  view_ = nullptr;
+
+  popup->SetWidgetType(WidgetType::kPopup);
+  popup->InitAsPopup(parent, gfx::Rect(10, 10, 100, 100),
+                     gfx::Rect(10, 10, 1, 1));
+
+  EXPECT_FALSE(popup_weak);
+  EXPECT_FALSE(popup_host_weak);
+  EXPECT_EQ(nullptr, popup_child_host_view(parent));
+
+  parent_pin.reset();
+}
+
+// Verify that destroying a popup's native aura::Window externally (e.g. when
+// the OS or compositor closes the hosting window) shuts down the popup's
+// RenderWidgetHostImpl and disconnects its PopupWidgetHost pipe so the
+// renderer does not keep the popup open.
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupWindowDestroyedShutsDownHostAndDisconnectsPipe) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  mojo::AssociatedRemote<blink::mojom::PopupWidgetHost> popup_host_remote;
+  widget_host_->BindPopupWidgetInterface(
+      popup_host_remote.BindNewEndpointAndPassDedicatedReceiver());
+  bool disconnected = false;
+  base::RunLoop disconnect_loop;
+  popup_host_remote.set_disconnect_handler(base::BindLambdaForTesting([&]() {
+    disconnected = true;
+    disconnect_loop.Quit();
+  }));
+
+  base::WeakPtr<RenderWidgetHostViewBase> popup_weak = view_->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> popup_host_weak =
+      widget_host_->GetWeakPtr();
+  aura::Window* popup_window = view_->GetNativeView();
+  ASSERT_TRUE(popup_window);
+
+  // Clear fixture pointers before deleting the popup window, which tears down
+  // both the view and its host.
+  widget_host_ = nullptr;
+  view_ = nullptr;
+  aura::Env::GetInstance()->gesture_recognizer()->CancelActiveTouches(
+      popup_window);
+  aura::Env::GetInstance()->gesture_recognizer()->CleanupStateForConsumer(
+      popup_window);
+  delete popup_window;
+
+  disconnect_loop.Run();
+  EXPECT_TRUE(disconnected);
+  EXPECT_FALSE(popup_weak);
+  EXPECT_FALSE(popup_host_weak);
+  EXPECT_EQ(nullptr, popup_child_host_view(parent_view_));
 }
 
 // Checks that IME-composition-event state is maintained correctly.
@@ -3665,6 +4272,153 @@ TEST_F(RenderWidgetHostViewAuraTest, UpdateCursorIfOverSelf) {
   EXPECT_EQ(0, cursor_client.calls_to_set_cursor());
 }
 
+TEST_F(RenderWidgetHostViewAuraTest, UpdateCursorWhenCapturedOutsideWindow) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      input::features::kCustomCursorViewportContainment);
+  class ScopedTestDragDropClient : public aura::client::DragDropClient {
+   public:
+    explicit ScopedTestDragDropClient(aura::Window* root_window)
+        : root_window_(root_window) {
+      aura::client::SetDragDropClient(root_window_, this);
+    }
+    ~ScopedTestDragDropClient() override {
+      aura::client::SetDragDropClient(root_window_, nullptr);
+    }
+
+    ui::mojom::DragOperation StartDragAndDrop(
+        std::unique_ptr<ui::OSExchangeData> data,
+        aura::Window* root_window,
+        aura::Window* source_window,
+        const gfx::Point& screen_location,
+        int allowed_operations,
+        ui::mojom::DragEventSource source) override {
+      return ui::mojom::DragOperation::kNone;
+    }
+#if BUILDFLAG(IS_LINUX)
+    void UpdateDragImage(const gfx::ImageSkia& image,
+                         const gfx::Vector2d& offset) override {}
+#endif
+    void DragCancel() override {}
+    bool IsDragDropInProgress() override { return in_progress_; }
+    void AddObserver(aura::client::DragDropClientObserver* observer) override {}
+    void RemoveObserver(
+        aura::client::DragDropClientObserver* observer) override {}
+
+    void set_in_progress(bool in_progress) { in_progress_ = in_progress; }
+
+   private:
+    raw_ptr<aura::Window> root_window_;
+    bool in_progress_ = false;
+  };
+
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+  view_->SetBounds(gfx::Rect(60, 60, 100, 100));
+  view_->ShowWithVisibility(PageVisibilityState::kVisible);
+  view_->set_use_real_should_skip_cursor_update(true);
+
+  aura::Window* root_window = parent_view_->GetNativeView()->GetRootWindow();
+  aura::test::TestCursorClient cursor_client(root_window);
+  ScopedTestDragDropClient drag_drop_client(root_window);
+
+  // Move pointer outside both `view_` and `root_window` while `view_` holds
+  // mouse capture: cursor updates must still apply so custom cursors can be
+  // replaced with the default pointer during a drag.
+  aura::Env::GetInstance()->SetLastMouseLocation(gfx::Point(-50, -50));
+  view_->GetNativeView()->SetCapture();
+  ASSERT_TRUE(view_->GetNativeView()->HasCapture());
+
+  cursor_client.reset_calls_to_set_cursor();
+  view_->UpdateCursorIfOverSelf();
+  EXPECT_EQ(1, cursor_client.calls_to_set_cursor());
+
+  // During an active HTML5 drag-and-drop session, `DragDropClient` owns the
+  // cursor, so `UpdateCursorIfOverSelf()` must not overwrite it outside
+  // `view_`.
+  drag_drop_client.set_in_progress(true);
+  cursor_client.reset_calls_to_set_cursor();
+  view_->UpdateCursorIfOverSelf();
+  EXPECT_EQ(0, cursor_client.calls_to_set_cursor());
+
+  view_->GetNativeView()->ReleaseCapture();
+}
+
+TEST_F(RenderWidgetHostViewAuraTest,
+       CustomCursorSizeChangeRefreshesContainment) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      input::features::kCustomCursorViewportContainment);
+  class CustomSizeCursorClient : public RecordingCursorClient {
+   public:
+    explicit CustomSizeCursorClient(aura::Window* root_window)
+        : RecordingCursorClient(root_window) {}
+
+    void SetCustomCursorSize(std::optional<int> custom_cursor_size) override {
+      custom_cursor_size_ = custom_cursor_size;
+      for (auto& observer : size_observers_) {
+        observer.OnCustomCursorSizeChanged(custom_cursor_size_);
+      }
+    }
+
+    std::optional<int> GetCustomCursorSize() const override {
+      return custom_cursor_size_;
+    }
+
+    void AddObserver(aura::client::CursorClientObserver* observer) override {
+      RecordingCursorClient::AddObserver(observer);
+      size_observers_.AddObserver(observer);
+    }
+
+    void RemoveObserver(aura::client::CursorClientObserver* observer) override {
+      size_observers_.RemoveObserver(observer);
+      RecordingCursorClient::RemoveObserver(observer);
+    }
+
+   private:
+    std::optional<int> custom_cursor_size_;
+    base::ObserverList<aura::client::CursorClientObserver>::Unchecked
+        size_observers_;
+  };
+
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+  view_->SetBounds(gfx::Rect(0, 0, 200, 200));
+  view_->ShowWithVisibility(PageVisibilityState::kVisible);
+
+  aura::Window* root_window = parent_view_->GetNativeView()->GetRootWindow();
+  CustomSizeCursorClient cursor_client(root_window);
+  cursor_client.AddObserver(view_);
+  aura::Env::GetInstance()->SetLastMouseLocation(gfx::Point(40, 40));
+
+  SkBitmap bitmap;
+  bitmap.allocN32Pixels(40, 40);
+  bitmap.eraseColor(SK_ColorRED);
+  const ui::Cursor custom_cursor =
+      ui::Cursor::NewCustom(std::move(bitmap), gfx::Point(20, 20), 1.0f);
+
+  // At (40, 40) with default cursor size, the 40x40 cursor covers [20, 60]^2
+  // and fits inside the 200x200 viewport.
+  view_->GetCursorManager()->UpdateCursorPosition(gfx::PointF(40, 40));
+  view_->UpdateCursor(custom_cursor);
+  EXPECT_EQ(ui::mojom::CursorType::kCustom,
+            view_->GetCursorManager()->GetLastSetCursorTypeForTesting());
+  EXPECT_EQ(ui::mojom::CursorType::kCustom, cursor_client.GetCursor().type());
+
+  // Scaling custom cursor height to 100 DIPs makes it 100x100 with hotspot
+  // (50, 50), so at (40, 40) it extends past (0, 0) and falls back to kPointer.
+  cursor_client.SetCustomCursorSize(100);
+  EXPECT_EQ(ui::mojom::CursorType::kPointer,
+            view_->GetCursorManager()->GetLastSetCursorTypeForTesting());
+  EXPECT_EQ(ui::mojom::CursorType::kPointer, cursor_client.GetCursor().type());
+
+  // Restoring default cursor size restores the custom cursor.
+  cursor_client.SetCustomCursorSize(std::nullopt);
+  EXPECT_EQ(ui::mojom::CursorType::kCustom,
+            view_->GetCursorManager()->GetLastSetCursorTypeForTesting());
+  EXPECT_EQ(ui::mojom::CursorType::kCustom, cursor_client.GetCursor().type());
+
+  cursor_client.RemoveObserver(view_);
+}
+
 // A cursor update from the renderer is displayed while the pointer is over the
 // unbounded surface spawned by the view, even though the surface lies outside
 // the view's bounds, and the surface window hands out the view's cursor.
@@ -3761,32 +4515,6 @@ TEST_F(RenderWidgetHostViewAuraTest, UpdateCursorOverUnboundedSurface) {
   view_->DisplayCursor(ui::Cursor(ui::mojom::CursorType::kHand));
   EXPECT_EQ(0, cursor_client.calls_to_set_cursor());
 }
-
-namespace {
-
-// `wm::DefaultScreenPositionClient` derives the root window's screen origin
-// from `WindowTreeHost::GetBoundsInPixels()`, which on Windows
-// (`ui::WinWindow`) queries `GetClientRect()` and always returns (0, 0).
-// Override `GetRootWindowOriginInScreen()` to place the test root at a known
-// non-zero screen origin across all platforms.
-class OffsetScreenPositionClient : public wm::DefaultScreenPositionClient {
- public:
-  OffsetScreenPositionClient(aura::Window* root_window,
-                             const gfx::Point& origin_in_screen)
-      : wm::DefaultScreenPositionClient(root_window),
-        origin_in_screen_(origin_in_screen) {}
-
- protected:
-  gfx::Point GetRootWindowOriginInScreen(
-      const aura::Window* root_window) override {
-    return origin_in_screen_;
-  }
-
- private:
-  const gfx::Point origin_in_screen_;
-};
-
-}  // namespace
 
 // Same as above with the surface in its own root window, as on desktop Aura
 // where the surface is a top-level window: the pointer is hit-tested in the
@@ -6035,6 +6763,33 @@ TEST_F(RenderWidgetHostViewAuraTest, KeyEvent) {
             event->native_key_code);
 }
 
+// Key events synthesized around a keyless IME commit skip the browser's
+// shortcut handling (including on InsertChar) and go to the renderer only.
+TEST_F(RenderWidgetHostViewAuraTest, SynthesizedKeyEventSkipsPreHandler) {
+  InitViewForFrame(nullptr);
+  view_->ShowWithVisibility(PageVisibilityState::kVisible);
+
+  ui::KeyEvent key_down(ui::EventType::kKeyPressed, ui::VKEY_A,
+                        ui::DomCode::US_A, ui::EF_NONE);
+  view_->DispatchSynthesizedKeyEvent(&key_down);
+  ui::KeyEvent ch_event(key_down);
+  ch_event.set_character(u'a');
+  view_->InsertChar(ch_event);
+  ui::KeyEvent key_up(ui::EventType::kKeyReleased, ui::VKEY_A,
+                      ui::DomCode::US_A, ui::EF_NONE);
+  view_->DispatchSynthesizedKeyEvent(&key_up);
+
+  EXPECT_FALSE(render_widget_host_delegate()->last_keyboard_event());
+  auto events = GetAndResetDispatchedMessages();
+  ASSERT_EQ(3u, events.size());
+  EXPECT_EQ(blink::WebInputEvent::Type::kRawKeyDown,
+            events[0]->ToEvent()->Event()->Event().GetType());
+  EXPECT_EQ(blink::WebInputEvent::Type::kChar,
+            events[1]->ToEvent()->Event()->Event().GetType());
+  EXPECT_EQ(blink::WebInputEvent::Type::kKeyUp,
+            events[2]->ToEvent()->Event()->Event().GetType());
+}
+
 TEST_F(RenderWidgetHostViewAuraTest, KeyEventsHandled) {
   ui::KeyEvent key_event1(ui::EventType::kKeyPressed, ui::VKEY_A, ui::EF_NONE);
   view_->OnKeyEvent(&key_event1);
@@ -6326,6 +7081,151 @@ TEST_F(RenderWidgetHostViewAuraOverscrollTest, ScrollDeltasResetOnEnd) {
     widget_host_->ProgressFlingIfNeeded(progress_time);
     progress_time += base::Milliseconds(17);
   }
+}
+
+// Verifies that `GestureEventAck()` pins the view while invoking the
+// overscroll controller so a synchronous `DestroyOrDefer()` during
+// `OnOverscrollModeChange()` defers teardown until `GestureEventAck()` unwinds
+// and suppresses trailing `OnOverscrollUpdate()` notifications.
+TEST_F(RenderWidgetHostViewAuraOverscrollTest,
+       GestureEventAckDefersViewDestructionDuringOverscrollModeChange) {
+  SetUpOverscrollEnvironment();
+
+  aura::Window* window = view_->GetNativeView();
+  aura::WindowTracker tracker({window});
+  bool callback_ran = false;
+  bool window_survived_callback = false;
+  bool destroy_pending_in_callback = false;
+
+  blink::WebGestureEvent gsb = blink::SyntheticWebGestureEventBuilder::Build(
+      WebInputEvent::Type::kGestureScrollBegin,
+      blink::WebGestureDevice::kTouchscreen);
+  view_->GestureEventAck(
+      gsb, blink::mojom::InputEventResultSource::kBrowser,
+      blink::mojom::InputEventResultState::kNoConsumerExists);
+
+  FakeRenderWidgetHostViewAura* raw_view = view_.ExtractAsDangling();
+  overscroll_delegate()->set_on_mode_change_callback(
+      base::BindLambdaForTesting([&]() {
+        callback_ran = true;
+        raw_view->DestroyOrDefer();
+        window_survived_callback = tracker.Contains(window);
+        if (window_survived_callback) {
+          destroy_pending_in_callback = raw_view->destroy_pending();
+        }
+      }));
+
+  blink::WebGestureEvent gsu =
+      blink::SyntheticWebGestureEventBuilder::BuildScrollUpdate(
+          300.0f, 0.0f, 0, blink::WebGestureDevice::kTouchscreen);
+  raw_view->GestureEventAck(
+      gsu, blink::mojom::InputEventResultSource::kBrowser,
+      blink::mojom::InputEventResultState::kNoConsumerExists);
+
+  EXPECT_TRUE(callback_ran);
+  EXPECT_TRUE(window_survived_callback);
+  EXPECT_TRUE(destroy_pending_in_callback);
+  EXPECT_EQ(0.0f, overscroll_delegate()->delta_x());
+  EXPECT_FALSE(tracker.Contains(window));
+  EXPECT_EQ(nullptr, widget_host_->GetView());
+}
+
+// Verifies that disabling the overscroll controller synchronously inside
+// `OnOverscrollModeChange()` during a momentum `GestureEventAck()` does not
+// dereference a null `overscroll_controller_`.
+TEST_F(RenderWidgetHostViewAuraOverscrollTest,
+       GestureEventAckSurvivesOverscrollControllerDisable) {
+  SetUpOverscrollEnvironment();
+
+  blink::WebGestureEvent gsb = blink::SyntheticWebGestureEventBuilder::Build(
+      WebInputEvent::Type::kGestureScrollBegin,
+      blink::WebGestureDevice::kTouchscreen);
+  view_->GestureEventAck(
+      gsb, blink::mojom::InputEventResultSource::kBrowser,
+      blink::mojom::InputEventResultState::kNoConsumerExists);
+
+  blink::WebGestureEvent gsu =
+      blink::SyntheticWebGestureEventBuilder::BuildScrollUpdate(
+          100.0f, 0.0f, 0, blink::WebGestureDevice::kTouchscreen);
+  view_->GestureEventAck(
+      gsu, blink::mojom::InputEventResultSource::kBrowser,
+      blink::mojom::InputEventResultState::kNoConsumerExists);
+  ASSERT_EQ(OVERSCROLL_EAST, overscroll_mode());
+
+  bool disabled_in_callback = false;
+  overscroll_delegate()->set_on_mode_change_callback(
+      base::BindLambdaForTesting([&]() {
+        disabled_in_callback = true;
+        view_->SetOverscrollControllerEnabled(false);
+      }));
+
+  blink::WebGestureEvent momentum_gsu =
+      blink::SyntheticWebGestureEventBuilder::BuildScrollUpdate(
+          -200.0f, 0.0f, 0, blink::WebGestureDevice::kTouchscreen);
+  momentum_gsu.data.scroll_update.inertial_phase =
+      blink::WebGestureEvent::InertialPhaseState::kMomentum;
+  view_->GestureEventAck(
+      momentum_gsu, blink::mojom::InputEventResultSource::kBrowser,
+      blink::mojom::InputEventResultState::kNoConsumerExists);
+
+  EXPECT_TRUE(disabled_in_callback);
+  EXPECT_EQ(nullptr, view_->overscroll_controller());
+}
+
+// Verifies that `FilterInputEvent()` defers view destruction triggered
+// synchronously during an overscroll mode change, and returns
+// `kNotConsumed` once the view is pending destruction.
+TEST_F(RenderWidgetHostViewAuraOverscrollTest,
+       FilterInputEventDefersViewDestructionDuringOverscrollModeChange) {
+  SetUpOverscrollEnvironment();
+
+  aura::Window* window = view_->GetNativeView();
+  aura::WindowTracker tracker({window});
+
+  blink::WebGestureEvent scroll_begin =
+      blink::SyntheticWebGestureEventBuilder::Build(
+          WebInputEvent::Type::kGestureScrollBegin,
+          blink::WebGestureDevice::kTouchpad);
+  view_->GestureEventAck(scroll_begin,
+                         blink::mojom::InputEventResultSource::kBrowser,
+                         blink::mojom::InputEventResultState::kNotConsumed);
+
+  blink::WebGestureEvent scroll_update =
+      blink::SyntheticWebGestureEventBuilder::BuildScrollUpdate(
+          100.0f, 0.0f, 0, blink::WebGestureDevice::kTouchpad);
+  view_->GestureEventAck(scroll_update,
+                         blink::mojom::InputEventResultSource::kBrowser,
+                         blink::mojom::InputEventResultState::kNotConsumed);
+  ASSERT_EQ(OVERSCROLL_EAST, overscroll_mode());
+
+  FakeRenderWidgetHostViewAura* raw_view = view_.ExtractAsDangling();
+  bool callback_ran = false;
+  bool window_survived_callback = false;
+  bool destroy_pending_in_callback = false;
+  overscroll_delegate()->set_on_mode_change_callback(
+      base::BindLambdaForTesting([&]() {
+        callback_ran = true;
+        raw_view->DestroyOrDefer();
+        window_survived_callback = tracker.Contains(window);
+        if (window_survived_callback) {
+          destroy_pending_in_callback = raw_view->destroy_pending();
+        }
+      }));
+
+  blink::WebGestureEvent reverse_gsu =
+      blink::SyntheticWebGestureEventBuilder::BuildScrollUpdate(
+          -80.0f, 0.0f, 0, blink::WebGestureDevice::kTouchpad);
+  // This sub-threshold reverse scroll ends the overscroll and
+  // `WillHandleEvent()` consumes it, so only the `destroy_pending()` check in
+  // `FilterInputEvent()` makes the result `kNotConsumed`.
+  EXPECT_EQ(blink::mojom::InputEventResultState::kNotConsumed,
+            raw_view->FilterInputEvent(reverse_gsu));
+
+  EXPECT_TRUE(callback_ran);
+  EXPECT_TRUE(window_survived_callback);
+  EXPECT_TRUE(destroy_pending_in_callback);
+  EXPECT_FALSE(tracker.Contains(window));
+  EXPECT_EQ(nullptr, widget_host_->GetView());
 }
 
 TEST_F(RenderWidgetHostViewAuraTest, ForwardMouseEvent) {
@@ -6754,6 +7654,11 @@ class MockWindowEventTarget : public ui::WindowEventTarget {
     return S_OK;
   }
 
+  bool ShouldPreventMouseActivate(unsigned int mouse_msg) const override {
+    last_mouse_activate_msg_ = mouse_msg;
+    return prevent_mouse_activate_;
+  }
+
   LRESULT HandlePointerMessage(unsigned int message,
                                WPARAM w_param,
                                LPARAM l_param,
@@ -6811,6 +7716,8 @@ class MockWindowEventTarget : public ui::WindowEventTarget {
   void ApplyPanGestureScrollEnd(bool tranisitioning_to_pinch) override {}
 
   uint32_t handle_pointer_count_ = 0;
+  bool prevent_mouse_activate_ = false;
+  mutable unsigned int last_mouse_activate_msg_ = 0;
   base::RepeatingCallback<void(unsigned int message)> on_handle_pointer_;
 };
 
@@ -6984,6 +7891,51 @@ TEST_F(RenderWidgetHostViewAuraTest,
   view_->Hide();
   legacy_render_widget_host_HWND()->OnPointer(WM_POINTERUPDATE, pointer_id, 0);
   EXPECT_EQ(4u, event_target.handle_pointer_count_);
+}
+
+TEST_F(RenderWidgetHostViewAuraTest,
+       LegacyRenderWidgetHostHWNDMouseActivateConsultsEventTarget) {
+  MockWindowEventTarget event_target;
+  auto prop_window_target = std::make_unique<ui::ViewProp>(
+      parent_view_->GetHostWindowHWND(),
+      ui::WindowEventTarget::kWin32InputEventTarget,
+      static_cast<ui::WindowEventTarget*>(&event_target));
+
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+  view_->ShowWithVisibility(PageVisibilityState::kVisible);
+  ASSERT_TRUE(legacy_render_widget_host_HWND());
+
+  HWND hwnd = legacy_render_widget_host_HWND()->hwnd();
+  EXPECT_EQ(MA_ACTIVATE, ::SendMessage(hwnd, WM_MOUSEACTIVATE, 0,
+                                       MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)));
+  EXPECT_EQ(static_cast<unsigned int>(WM_LBUTTONDOWN),
+            event_target.last_mouse_activate_msg_);
+
+  // When `WindowEventTarget::ShouldPreventMouseActivate()` requests preventing
+  // activation, return `MA_NOACTIVATE` without prematurely removing
+  // `kIgnoreTouchMouseActivateForWindow` (the window property that prevents a
+  // single touch-triggered activation).
+  event_target.prevent_mouse_activate_ = true;
+  ASSERT_TRUE(::SetProp(hwnd, ui::kIgnoreTouchMouseActivateForWindow,
+                        reinterpret_cast<HANDLE>(true)));
+  EXPECT_EQ(MA_NOACTIVATE, ::SendMessage(hwnd, WM_MOUSEACTIVATE, 0,
+                                         MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)));
+  EXPECT_EQ(static_cast<unsigned int>(WM_LBUTTONDOWN),
+            event_target.last_mouse_activate_msg_);
+  EXPECT_NE(nullptr, ::GetProp(hwnd, ui::kIgnoreTouchMouseActivateForWindow));
+
+  // Once `WindowEventTarget::ShouldPreventMouseActivate()` stops preventing
+  // activation, `kIgnoreTouchMouseActivateForWindow` still prevents one
+  // activation and is then removed so normal activation resumes.
+  event_target.prevent_mouse_activate_ = false;
+  EXPECT_EQ(MA_NOACTIVATE, ::SendMessage(hwnd, WM_MOUSEACTIVATE, 0,
+                                         MAKELPARAM(HTCLIENT, WM_RBUTTONDOWN)));
+  EXPECT_EQ(static_cast<unsigned int>(WM_RBUTTONDOWN),
+            event_target.last_mouse_activate_msg_);
+  EXPECT_EQ(nullptr, ::GetProp(hwnd, ui::kIgnoreTouchMouseActivateForWindow));
+  EXPECT_EQ(MA_ACTIVATE, ::SendMessage(hwnd, WM_MOUSEACTIVATE, 0,
+                                       MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)));
 }
 #endif
 
@@ -7638,7 +8590,8 @@ TEST_F(RenderWidgetHostViewAuraWithViewHarnessTest,
   context_menu_params.source_type = ui::mojom::MenuSourceType::kMouse;
   contents()->ShowContextMenu(
       *contents()->GetRenderViewHost()->GetMainRenderFrameHost(),
-      mojo::NullAssociatedRemote(), context_menu_params);
+      mojo::NullAssociatedRemote(), context_menu_params,
+      /*coords_transformed_to_root=*/true);
   EXPECT_TRUE(delegate_ptr->context_menu_request_received());
   EXPECT_EQ(delegate_ptr->context_menu_source_type(),
             ui::mojom::MenuSourceType::kMouse);
@@ -7651,7 +8604,8 @@ TEST_F(RenderWidgetHostViewAuraWithViewHarnessTest,
   context_menu_params.source_type = ui::mojom::MenuSourceType::kTouch;
   contents()->ShowContextMenu(
       *contents()->GetRenderViewHost()->GetMainRenderFrameHost(),
-      mojo::NullAssociatedRemote(), context_menu_params);
+      mojo::NullAssociatedRemote(), context_menu_params,
+      /*coords_transformed_to_root=*/true);
   EXPECT_TRUE(delegate_ptr->context_menu_request_received());
 
   // A context menu request with the `MenuSourceType::kLongTap` source type
@@ -7662,7 +8616,8 @@ TEST_F(RenderWidgetHostViewAuraWithViewHarnessTest,
   context_menu_params.source_type = ui::mojom::MenuSourceType::kLongTap;
   contents()->ShowContextMenu(
       *contents()->GetRenderViewHost()->GetMainRenderFrameHost(),
-      mojo::NullAssociatedRemote(), context_menu_params);
+      mojo::NullAssociatedRemote(), context_menu_params,
+      /*coords_transformed_to_root=*/true);
   EXPECT_TRUE(delegate_ptr->context_menu_request_received());
 
   // A context menu request with the `MenuSourceType::kLongPress` source type
@@ -7673,7 +8628,8 @@ TEST_F(RenderWidgetHostViewAuraWithViewHarnessTest,
   context_menu_params.source_type = ui::mojom::MenuSourceType::kLongPress;
   contents()->ShowContextMenu(
       *contents()->GetRenderViewHost()->GetMainRenderFrameHost(),
-      mojo::NullAssociatedRemote(), context_menu_params);
+      mojo::NullAssociatedRemote(), context_menu_params,
+      /*coords_transformed_to_root=*/true);
   EXPECT_TRUE(delegate_ptr->context_menu_request_received());
 
   RenderViewHostFactory::set_is_real_render_view_host(false);
@@ -8215,7 +9171,8 @@ TEST_F(InputMethodStateAuraTest, GetSelectedText) {
   for (auto index : active_view_sequence_) {
     render_widget_host_delegate()->set_focused_widget(
         RenderWidgetHostImpl::From(views_[index]->GetRenderWidgetHost()));
-    views_[index]->SelectionChanged(text, offset, selection_range);
+    views_[index]->SelectionChanged(text, offset, selection_range,
+                                    /*set_by_script=*/false);
     std::u16string expected_text = text.substr(
         selection_range.GetMin() - offset, selection_range.length());
 
@@ -8370,13 +9327,159 @@ TEST_F(InputMethodStateAuraTest, SelectedTextCopiedToClipboard) {
     // Change the selection of the currently focused widget. It suffices to just
     // call the method on the view.
     std::u16string expected_text = base::ASCIIToUTF16(texts[index]);
-    views_[index]->SelectionChanged(expected_text, 0U, gfx::Range(0, 5));
+    views_[index]->SelectionChanged(expected_text, 0U, gfx::Range(0, 5),
+                                    /*set_by_script=*/false);
 
     // Retrieve the selected text from clipboard and verify it is as expected.
     std::u16string result_text = ui::clipboard_test_util::ReadText(
         clipboard, ui::ClipboardBuffer::kSelection, /* data_dst = */ nullptr);
     EXPECT_EQ(expected_text, result_text);
   }
+}
+
+// Verifies that a password-like selection is not written to the selection
+// clipboard.
+TEST_F(InputMethodStateAuraTest, PasswordSelectionNotCopiedToClipboard) {
+  if (!ui::Clipboard::IsSupportedClipboardBuffer(
+          ui::ClipboardBuffer::kSelection)) {
+    return;
+  }
+
+  // Avoid the X11 selection, which is shared with concurrent test processes.
+  ui::Clipboard* clipboard = ui::TestClipboard::CreateForCurrentThread();
+  absl::Cleanup destroy_clipboard = [] {
+    ui::Clipboard::DestroyClipboardForCurrentThread();
+  };
+  render_widget_host_delegate()->set_focused_widget(
+      RenderWidgetHostImpl::From(views_[0]->GetRenderWidgetHost()));
+
+  ui::mojom::TextInputState password_state;
+  password_state.type = ui::TEXT_INPUT_TYPE_PASSWORD;
+  views_[0]->TextInputStateChanged(password_state);
+  views_[0]->SelectionChanged(u"secret", 0U, gfx::Range(0, 6),
+                              /*set_by_script=*/false);
+  EXPECT_TRUE(ui::clipboard_test_util::ReadText(clipboard,
+                                                ui::ClipboardBuffer::kSelection,
+                                                /*data_dst=*/nullptr)
+                  .empty());
+}
+
+// Verifies that a selection made during a mouse drag captured by the view is
+// only written to the selection clipboard on mouse release or capture loss.
+TEST_F(InputMethodStateAuraTest, SelectedTextCopiedToClipboardOnMouseRelease) {
+  if (!ui::Clipboard::IsSupportedClipboardBuffer(
+          ui::ClipboardBuffer::kSelection)) {
+    return;
+  }
+
+  // Avoid the X11 selection, which is shared with concurrent test processes.
+  ui::Clipboard* clipboard = ui::TestClipboard::CreateForCurrentThread();
+  absl::Cleanup destroy_clipboard = [] {
+    ui::Clipboard::DestroyClipboardForCurrentThread();
+  };
+  auto read_selection = [clipboard]() {
+    return ui::clipboard_test_util::ReadText(
+        clipboard, ui::ClipboardBuffer::kSelection, /*data_dst=*/nullptr);
+  };
+  render_widget_host_delegate()->set_focused_widget(
+      RenderWidgetHostImpl::From(views_[0]->GetRenderWidgetHost()));
+  aura::Env::GetInstance()->set_mouse_button_flags(ui::EF_LEFT_MOUSE_BUTTON);
+
+  // Without capture, the selection is written immediately.
+  views_[0]->SelectionChanged(u"t", 0U, gfx::Range(0, 1),
+                              /*set_by_script=*/false);
+  EXPECT_EQ(u"t", read_selection());
+
+  clipboard->Clear(ui::ClipboardBuffer::kSelection);
+  aura::client::ParentWindowWithContext(
+      tab_view()->GetNativeView(), aura_test_helper_->GetContext(), gfx::Rect(),
+      display::kInvalidDisplayId);
+  tab_view()->GetNativeView()->SetCapture();
+  views_[0]->SelectionChanged(u"te", 0U, gfx::Range(0, 2),
+                              /*set_by_script=*/false);
+  views_[0]->SelectionChanged(u"text", 0U, gfx::Range(0, 4),
+                              /*set_by_script=*/false);
+  EXPECT_TRUE(read_selection().empty());
+
+  ui::MouseEvent release(ui::EventType::kMouseReleased, gfx::Point(),
+                         gfx::Point(), ui::EventTimeForNow(),
+                         ui::EF_LEFT_MOUSE_BUTTON, ui::EF_LEFT_MOUSE_BUTTON);
+  tab_view()->OnMouseEvent(&release);
+  EXPECT_EQ(u"text", read_selection());
+
+  // Losing capture mid-drag also flushes the deferred selection.
+  tab_view()->GetNativeView()->SetCapture();
+  views_[0]->SelectionChanged(u"tex", 0U, gfx::Range(0, 3),
+                              /*set_by_script=*/false);
+  EXPECT_EQ(u"text", read_selection());
+  tab_view()->GetNativeView()->ReleaseCapture();
+  EXPECT_EQ(u"tex", read_selection());
+
+  // A selection change in an unfocused frame is not written.
+  views_[1]->SelectionChanged(u"stale", 0U, gfx::Range(0, 5),
+                              /*set_by_script=*/false);
+  EXPECT_EQ(u"tex", read_selection());
+
+  // The deferred selection is dropped if focus moves to another frame
+  // mid-drag, and the newly focused frame's stale selection is not written.
+  clipboard->Clear(ui::ClipboardBuffer::kSelection);
+  tab_view()->GetNativeView()->SetCapture();
+  views_[0]->SelectionChanged(u"next", 0U, gfx::Range(0, 4),
+                              /*set_by_script=*/false);
+  render_widget_host_delegate()->set_focused_widget(
+      RenderWidgetHostImpl::From(views_[1]->GetRenderWidgetHost()));
+  views_[0]->SelectionChanged(u"nexts", 0U, gfx::Range(0, 5),
+                              /*set_by_script=*/false);
+  tab_view()->OnMouseEvent(&release);
+  EXPECT_TRUE(read_selection().empty());
+  tab_view()->GetNativeView()->ReleaseCapture();
+  aura::Env::GetInstance()->set_mouse_button_flags(0);
+}
+
+// Verifies that selections made by script are not written to the selection
+// clipboard, including after a mouse drag, unless the kill switch is disabled.
+TEST_F(InputMethodStateAuraTest, ScriptSelectionNotCopiedToClipboard) {
+  if (!ui::Clipboard::IsSupportedClipboardBuffer(
+          ui::ClipboardBuffer::kSelection)) {
+    return;
+  }
+
+  ui::Clipboard* clipboard = ui::TestClipboard::CreateForCurrentThread();
+  absl::Cleanup destroy_clipboard = [] {
+    ui::Clipboard::DestroyClipboardForCurrentThread();
+  };
+  auto read_selection = [clipboard]() {
+    return ui::clipboard_test_util::ReadText(
+        clipboard, ui::ClipboardBuffer::kSelection, /*data_dst=*/nullptr);
+  };
+  for (auto index : active_view_sequence_) {
+    render_widget_host_delegate()->set_focused_widget(
+        RenderWidgetHostImpl::From(views_[index]->GetRenderWidgetHost()));
+    views_[index]->SelectionChanged(u"script", 0U, gfx::Range(0, 6),
+                                    /*set_by_script=*/true);
+    EXPECT_EQ(u"script", views_[index]->GetSelectedText());
+    EXPECT_TRUE(read_selection().empty());
+  }
+
+  render_widget_host_delegate()->set_focused_widget(
+      RenderWidgetHostImpl::From(views_[0]->GetRenderWidgetHost()));
+  aura::Env::GetInstance()->set_mouse_button_flags(ui::EF_LEFT_MOUSE_BUTTON);
+  aura::client::ParentWindowWithContext(
+      tab_view()->GetNativeView(), aura_test_helper_->GetContext(), gfx::Rect(),
+      display::kInvalidDisplayId);
+  tab_view()->GetNativeView()->SetCapture();
+  views_[0]->SelectionChanged(u"drag", 0U, gfx::Range(0, 4),
+                              /*set_by_script=*/true);
+  tab_view()->GetNativeView()->ReleaseCapture();
+  EXPECT_TRUE(read_selection().empty());
+  aura::Env::GetInstance()->set_mouse_button_flags(0);
+
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      blink::features::kPrimarySelectionIgnoresScript);
+  views_[0]->SelectionChanged(u"script", 0U, gfx::Range(0, 6),
+                              /*set_by_script=*/true);
+  EXPECT_EQ(u"script", read_selection());
 }
 
 // This test verifies that when any view on the page cancels an ongoing
@@ -8586,7 +9689,8 @@ TEST_F(RenderWidgetHostViewAuraInputMethodTest, OnCaretBoundsChanged) {
   GetInputMethod()->SetFocusedTextInputClient(parent_view_);
   GetInputMethod()->AddObserver(this);
 
-  parent_view_->SelectionChanged(std::u16string(), 0, gfx::Range());
+  parent_view_->SelectionChanged(std::u16string(), 0, gfx::Range(),
+                                 /*set_by_script=*/false);
   EXPECT_EQ(parent_view_, text_input_client_);
 
   text_input_client_ = nullptr;
@@ -8856,6 +9960,88 @@ TEST_F(RenderWidgetHostViewAuraReentrantDestructionIME,
   ui::GestureEventDetails tap_details(ui::EventType::kGestureTap);
   ui::GestureEvent gesture_tap(10, 10, 0, ui::EventTimeForNow(), tap_details);
   target_view->OnGestureEvent(&gesture_tap);
+}
+
+using RenderWidgetHostViewAuraIMETest =
+    RenderWidgetHostViewAuraReentrantDestructionIME;
+
+// Regression test for crbug.com/574410501: during a cross-RenderFrameHost
+// navigation, CommitPending() swaps the primary main frame to the incoming
+// RenderWidgetHostViewAura and focuses it before UnloadOldFrame() clears
+// TextInputManager::active_view_ for the outgoing view. Verify that when the
+// outgoing (now non-primary) view subsequently deactivates, the focused
+// incoming view dispatches OnTextInputTypeChanged(TEXT_INPUT_TYPE_NONE) to the
+// InputMethod so any open virtual keyboard is dismissed.
+TEST_F(RenderWidgetHostViewAuraIMETest, DeactivatingOldPrimaryNotifiesIME) {
+  class RecordingInputMethodObserver : public ui::InputMethodObserver {
+   public:
+    void OnFocus() override {}
+    void OnBlur() override {}
+    void OnCaretBoundsChanged(const ui::TextInputClient* client) override {}
+    void OnTextInputStateChanged(const ui::TextInputClient* client) override {
+      notifications.emplace_back(client, client ? client->GetTextInputType()
+                                                : ui::TEXT_INPUT_TYPE_NONE);
+    }
+    void OnInputMethodDestroyed(const ui::InputMethod* input_method) override {}
+
+    std::vector<std::pair<const ui::TextInputClient*, ui::TextInputType>>
+        notifications;
+  };
+
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+
+  MockRenderWidgetHostDelegate* delegate = render_widget_host_delegate();
+  TextInputManager* manager = GetTextInputManager(view_);
+
+  // 1) `view_` is the focused primary main frame widget with an active search
+  // input (e.g. chrome://os-settings/ search box).
+  delegate->set_primary_main_frame_widget(widget_host_);
+  delegate->set_focused_widget(widget_host_);
+  view_->OnWindowFocused(view_->GetNativeView(), nullptr);
+  ASSERT_EQ(view_.get(), input_method_->GetTextInputClient());
+
+  ui::mojom::TextInputState search_state;
+  search_state.type = ui::TEXT_INPUT_TYPE_SEARCH;
+  manager->UpdateTextInputState(view_, search_state);
+  ASSERT_EQ(view_.get(), manager->active_view_for_testing());
+  ASSERT_EQ(ui::TEXT_INPUT_TYPE_SEARCH, view_->GetTextInputType());
+
+  // 2) Create speculative `new_view` after `view_` is already active, then
+  // simulate CommitPending(): `new_host` becomes the primary main frame and
+  // `new_view` gains Aura focus while `active_view_` still points to `view_`.
+  auto* new_host = MockRenderWidgetHostImpl::Create(
+      GetFrameTree(), delegate, site_instance_group_->GetSafeRef(),
+      process_host_->GetNextRoutingID(), /*hidden=*/false);
+  auto* new_view = new FakeRenderWidgetHostViewAura(new_host);
+  new_view->InitAsChild(nullptr);
+  ParentHostView(new_view, parent_view_);
+  ASSERT_EQ(manager, GetTextInputManager(new_view));
+
+  delegate->set_primary_main_frame_widget(new_host);
+  delegate->set_focused_widget(new_host);
+  view_->OnWindowFocused(new_view->GetNativeView(), view_->GetNativeView());
+  new_view->OnWindowFocused(new_view->GetNativeView(), view_->GetNativeView());
+  ASSERT_EQ(new_view, input_method_->GetTextInputClient());
+  ASSERT_EQ(ui::TEXT_INPUT_TYPE_SEARCH, new_view->GetTextInputType());
+  ASSERT_FALSE(manager->IsViewFocused(view_));
+
+  // 3) Simulate UnloadOldFrame() -> DidEnterBackForwardCache(`view_`) clearing
+  // `active_view_`. `new_view` must notify the InputMethod that its
+  // TextInputType transitioned from SEARCH to NONE.
+  RecordingInputMethodObserver observer;
+  input_method_->AddObserver(&observer);
+  manager->DidEnterBackForwardCache(view_);
+  input_method_->RemoveObserver(&observer);
+
+  EXPECT_EQ(nullptr, manager->active_view_for_testing());
+  EXPECT_EQ(ui::TEXT_INPUT_TYPE_NONE, new_view->GetTextInputType());
+  ASSERT_EQ(1u, observer.notifications.size());
+  EXPECT_EQ(new_view, observer.notifications[0].first);
+  EXPECT_EQ(ui::TEXT_INPUT_TYPE_NONE, observer.notifications[0].second);
+
+  delegate->set_primary_main_frame_widget(std::nullopt);
+  DestroyView(new_view);
 }
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
@@ -9729,6 +10915,813 @@ TEST_F(RenderWidgetHostViewAuraTest,
   ParentHostView(view_, parent_view_);
   EXPECT_TRUE(base::test::RunUntil(
       [&]() { return widget_host_->visual_properties().size() == 2u; }));
+}
+
+namespace {
+
+class CallbackTouchSelectionMenuRunner : public ui::TouchSelectionMenuRunner {
+ public:
+  explicit CallbackTouchSelectionMenuRunner(base::RepeatingClosure on_close)
+      : on_close_(std::move(on_close)) {}
+  ~CallbackTouchSelectionMenuRunner() override = default;
+
+  bool IsMenuAvailable(const ui::TouchSelectionMenuClient* client,
+                       bool can_paste) const override {
+    return is_menu_available_;
+  }
+
+  void OpenMenu(base::WeakPtr<ui::TouchSelectionMenuClient> client,
+                const gfx::Rect& anchor_rect,
+                const gfx::Size& handle_image_size,
+                aura::Window* context,
+                bool can_paste) override {
+    is_running_ = true;
+    ++open_count_;
+  }
+
+  void CloseMenu() override {
+    is_running_ = false;
+    ++close_count_;
+    if (on_close_) {
+      on_close_.Run();
+    }
+  }
+
+  bool IsRunning() const override { return is_running_; }
+
+  void set_is_running(bool is_running) { is_running_ = is_running; }
+  void set_is_menu_available(bool is_menu_available) {
+    is_menu_available_ = is_menu_available;
+  }
+  int close_count() const { return close_count_; }
+  int open_count() const { return open_count_; }
+
+ private:
+  base::RepeatingClosure on_close_;
+  bool is_running_ = false;
+  bool is_menu_available_ = true;
+  int close_count_ = 0;
+  int open_count_ = 0;
+};
+
+void SendTouchPressAndRelease(RenderWidgetHostViewAura* view,
+                              const gfx::Point& location) {
+  ui::TouchEvent press(ui::EventType::kTouchPressed, location,
+                       ui::EventTimeForNow(),
+                       ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  view->OnTouchEvent(&press);
+  ui::TouchEvent release(ui::EventType::kTouchReleased, location,
+                         ui::EventTimeForNow(),
+                         ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  view->OnTouchEvent(&release);
+}
+
+cc::RenderFrameMetadata MakeCenterSelectionMetadata() {
+  cc::RenderFrameMetadata metadata;
+  metadata.selection.start.set_type(gfx::SelectionBound::CENTER);
+  metadata.selection.start.SetEdge(gfx::PointF(20, 10), gfx::PointF(20, 30));
+  metadata.selection.start.SetVisibleEdge(gfx::PointF(20, 10),
+                                          gfx::PointF(20, 30));
+  metadata.selection.start.set_visible(true);
+  metadata.selection.end = metadata.selection.start;
+  return metadata;
+}
+
+// Stands in for the client of a child frame. Like that client, it reports its
+// selection bounds to the manager again when a scroll completes.
+class ScrollReportingSelectionClient
+    : public ui::TouchSelectionControllerClient {
+ public:
+  ScrollReportingSelectionClient(TouchSelectionControllerClientManager* manager,
+                                 ui::TouchSelectionMenuClient* menu_client)
+      : manager_(manager), menu_client_(menu_client) {}
+  ~ScrollReportingSelectionClient() override = default;
+
+  // Reports an insertion handle at `x` to the manager, which makes this the
+  // active client.
+  void ReportInsertionAt(float x) {
+    gfx::SelectionBound bound;
+    bound.set_type(gfx::SelectionBound::CENTER);
+    bound.SetEdge(gfx::PointF(x, 10), gfx::PointF(x, 30));
+    bound.SetVisibleEdge(gfx::PointF(x, 10), gfx::PointF(x, 30));
+    bound.set_visible(true);
+    manager_->UpdateClientSelectionBounds(bound, bound, this, menu_client_);
+  }
+
+  // Drops the pointers to the manager, before the manager can be destroyed.
+  void ClearManager() {
+    manager_ = nullptr;
+    menu_client_ = nullptr;
+  }
+
+  // ui::TouchSelectionControllerClient:
+  bool SupportsAnimation() const override { return false; }
+  bool IsClientFocused() override { return true; }
+  void SetNeedsAnimate() override {}
+  void MoveCaret(const gfx::PointF& position) override {}
+  void MoveRangeSelectionExtent(const gfx::PointF& extent) override {}
+  void SelectBetweenCoordinates(const gfx::PointF& base,
+                                const gfx::PointF& extent) override {}
+  void OnSelectionEvent(ui::SelectionEventType event) override {}
+  void OnDragUpdate(const ui::TouchSelectionDraggable::Type type,
+                    const gfx::PointF& position) override {}
+  std::unique_ptr<ui::TouchHandleDrawable> CreateDrawable() override {
+    return nullptr;
+  }
+  void DidScroll() override {
+    // The manager can be destroyed during this call, so drop the pointers to
+    // it first.
+    TouchSelectionControllerClientManager* manager =
+        std::exchange(manager_, nullptr);
+    ui::TouchSelectionMenuClient* menu_client =
+        std::exchange(menu_client_, nullptr);
+    gfx::SelectionBound bound;
+    bound.set_type(gfx::SelectionBound::CENTER);
+    bound.SetEdge(gfx::PointF(40, 10), gfx::PointF(40, 30));
+    bound.SetVisibleEdge(gfx::PointF(40, 10), gfx::PointF(40, 30));
+    bound.set_visible(true);
+    manager->UpdateClientSelectionBounds(bound, bound, this, menu_client);
+  }
+
+ private:
+  raw_ptr<TouchSelectionControllerClientManager> manager_;
+  raw_ptr<ui::TouchSelectionMenuClient> menu_client_;
+};
+
+}  // namespace
+
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupSelectionUpdateSurvivesCloseMenuDestroy) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  ASSERT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  aura::Window* popup_window = view_->GetNativeView();
+  TestWindowObserver observer(popup_window);
+
+  // Send a touch press and tap so TouchSelectionController enables touch
+  // handles on the next selection bounds update from frame metadata.
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() {
+        // Closing the active quick menu triggers parent focus loss, which
+        // synchronously shuts down and destroys the popup view.
+        parent_view_->OnWindowFocused(/*gained_focus=*/nullptr,
+                                      parent_view_->GetNativeView());
+      }));
+  menu_runner.set_is_running(true);
+
+  view_->SetRenderFrameMetadata(MakeCenterSelectionMetadata());
+
+  FakeRenderWidgetHostViewAura* popup_view = view_.ExtractAsDangling();
+  widget_host_ = nullptr;  // Owned by `popup_view`.
+
+  popup_view->OnRenderFrameMetadataChangedAfterActivation(
+      base::TimeTicks::Now());
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Same as above, but for INSERTION_HANDLE_MOVED: the insertion handle is
+// already shown, and a later frame moves the caret while a quick menu is
+// running.
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupInsertionHandleMovedSurvivesCloseMenuDestroy) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  ASSERT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  aura::Window* popup_window = view_->GetNativeView();
+  TestWindowObserver observer(popup_window);
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() {
+        parent_view_->OnWindowFocused(/*gained_focus=*/nullptr,
+                                      parent_view_->GetNativeView());
+      }));
+
+  // Show the insertion handle. No menu is running yet, so nothing is closed
+  // and the popup stays alive.
+  view_->SetRenderFrameMetadata(MakeCenterSelectionMetadata());
+  view_->OnRenderFrameMetadataChangedAfterActivation(base::TimeTicks::Now());
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            view_->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  // Move the caret while a quick menu is running.
+  menu_runner.set_is_running(true);
+  cc::RenderFrameMetadata moved_metadata = MakeCenterSelectionMetadata();
+  moved_metadata.selection.start.SetEdge(gfx::PointF(40, 10),
+                                         gfx::PointF(40, 30));
+  moved_metadata.selection.start.SetVisibleEdge(gfx::PointF(40, 10),
+                                                gfx::PointF(40, 30));
+  moved_metadata.selection.end = moved_metadata.selection.start;
+  view_->SetRenderFrameMetadata(moved_metadata);
+
+  FakeRenderWidgetHostViewAura* popup_view = view_.ExtractAsDangling();
+  widget_host_ = nullptr;  // Owned by `popup_view`.
+
+  popup_view->OnRenderFrameMetadataChangedAfterActivation(
+      base::TimeTicks::Now());
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Same as above, but for INSERTION_HANDLE_DRAG_STOPPED, sent when the ack for
+// the end of a swipe-to-move-cursor gesture arrives while a quick menu is
+// running. The acks go through GestureEventAck(), as they do in production.
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupSwipeToMoveCursorEndSurvivesCloseMenuDestroy) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  ASSERT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  aura::Window* popup_window = view_->GetNativeView();
+  TestWindowObserver observer(popup_window);
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() {
+        parent_view_->OnWindowFocused(/*gained_focus=*/nullptr,
+                                      parent_view_->GetNativeView());
+      }));
+
+  view_->SetRenderFrameMetadata(MakeCenterSelectionMetadata());
+  view_->OnRenderFrameMetadataChangedAfterActivation(base::TimeTicks::Now());
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            view_->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  // Start the swipe-to-move-cursor gesture. No menu is running yet, so nothing
+  // is closed and the popup stays alive.
+  blink::WebGestureEvent scroll_begin =
+      blink::SyntheticWebGestureEventBuilder::Build(
+          blink::WebInputEvent::Type::kGestureScrollBegin,
+          blink::WebGestureDevice::kTouchscreen);
+  scroll_begin.data.scroll_begin.cursor_control = true;
+  view_->GestureEventAck(
+      scroll_begin, blink::mojom::InputEventResultSource::kCompositorThread,
+      blink::mojom::InputEventResultState::kConsumed);
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  // End the gesture while a quick menu is running.
+  menu_runner.set_is_running(true);
+
+  FakeRenderWidgetHostViewAura* popup_view = view_.ExtractAsDangling();
+  widget_host_ = nullptr;  // Owned by `popup_view`.
+
+  blink::WebGestureEvent scroll_end =
+      blink::SyntheticWebGestureEventBuilder::Build(
+          blink::WebInputEvent::Type::kGestureScrollEnd,
+          blink::WebGestureDevice::kTouchscreen);
+  popup_view->GestureEventAck(
+      scroll_end, blink::mojom::InputEventResultSource::kCompositorThread,
+      blink::mojom::InputEventResultState::kConsumed);
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// A touch press closes a running quick menu. The view is torn down while the
+// menu closes, and the rest of the touch dispatch must stop.
+TEST_F(RenderWidgetHostViewAuraTest, TouchPressSurvivesCloseMenuDestroy) {
+  InitViewForFrame(nullptr);
+  aura::client::ParentWindowWithContext(
+      view_->GetNativeView(), aura_test_helper_->GetContext(), gfx::Rect(),
+      display::kInvalidDisplayId);
+
+  TestWindowObserver observer(view_->GetNativeView());
+  FakeRenderWidgetHostViewAura* target_view = view_.ExtractAsDangling();
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() { target_view->DestroyOrDefer(); }));
+  menu_runner.set_is_running(true);
+
+  ui::TouchEvent press(ui::EventType::kTouchPressed, gfx::Point(30, 30),
+                       ui::EventTimeForNow(),
+                       ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  target_view->OnTouchEvent(&press);
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Same as above, but the quick menu starts running after the press, so the
+// touch release closes it.
+TEST_F(RenderWidgetHostViewAuraTest, TouchReleaseSurvivesCloseMenuDestroy) {
+  InitViewForFrame(nullptr);
+  aura::client::ParentWindowWithContext(
+      view_->GetNativeView(), aura_test_helper_->GetContext(), gfx::Rect(),
+      display::kInvalidDisplayId);
+
+  TestWindowObserver observer(view_->GetNativeView());
+  FakeRenderWidgetHostViewAura* target_view = view_.ExtractAsDangling();
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() { target_view->DestroyOrDefer(); }));
+
+  ui::TouchEvent press(ui::EventType::kTouchPressed, gfx::Point(30, 30),
+                       ui::EventTimeForNow(),
+                       ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  target_view->OnTouchEvent(&press);
+  ASSERT_EQ(0, menu_runner.close_count());
+  ASSERT_FALSE(observer.destroyed());
+
+  menu_runner.set_is_running(true);
+
+  ui::TouchEvent release(ui::EventType::kTouchReleased, gfx::Point(30, 30),
+                         ui::EventTimeForNow(),
+                         ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  target_view->OnTouchEvent(&release);
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// A quick menu command hides the touch handles, which closes the running quick
+// menu. The popup view is torn down while the menu closes, and the command
+// must stop.
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupExecuteCommandSurvivesCloseMenuDestroy) {
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  ASSERT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  aura::Window* popup_window = view_->GetNativeView();
+  TestWindowObserver observer(popup_window);
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() {
+        parent_view_->OnWindowFocused(/*gained_focus=*/nullptr,
+                                      parent_view_->GetNativeView());
+      }));
+
+  // Show the insertion handle while no menu is running, so nothing is closed
+  // and the popup stays alive.
+  view_->SetRenderFrameMetadata(MakeCenterSelectionMetadata());
+  view_->OnRenderFrameMetadataChangedAfterActivation(base::TimeTicks::Now());
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            view_->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  menu_runner.set_is_running(true);
+
+  FakeRenderWidgetHostViewAura* popup_view = view_.ExtractAsDangling();
+  widget_host_ = nullptr;  // Owned by `popup_view`.
+
+  // ExecuteCommand() is private in the client. The menu reaches it through
+  // this interface.
+  ui::TouchSelectionMenuClient* menu_client =
+      popup_view->selection_controller_client();
+  menu_client->ExecuteCommand(
+      std::to_underlying(ui::TouchEditable::MenuCommands::kCopy),
+      /*event_flags=*/0);
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// A touch context menu request hides the touch handles when the quick menu is
+// not available, which closes the running quick menu. The popup view is torn
+// down while the menu closes, and the request must stop.
+TEST_F(RenderWidgetHostViewAuraTest,
+       PopupHandleContextMenuSurvivesCloseMenuDestroy) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(
+      ::features::kTouchTextEditingRedesign);
+
+  parent_view_->SetBounds(gfx::Rect(10, 10, 400, 400));
+  parent_view_->Focus();
+  ASSERT_TRUE(parent_view_->HasFocus());
+
+  InitViewForPopup(parent_view_, gfx::Rect(10, 10, 100, 100));
+
+  aura::Window* popup_window = view_->GetNativeView();
+  TestWindowObserver observer(popup_window);
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() {
+        parent_view_->OnWindowFocused(/*gained_focus=*/nullptr,
+                                      parent_view_->GetNativeView());
+      }));
+
+  view_->SetRenderFrameMetadata(MakeCenterSelectionMetadata());
+  view_->OnRenderFrameMetadataChangedAfterActivation(base::TimeTicks::Now());
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            view_->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  // Without an available quick menu, the request takes the branch that hides
+  // the handles.
+  menu_runner.set_is_running(true);
+  menu_runner.set_is_menu_available(false);
+
+  FakeRenderWidgetHostViewAura* popup_view = view_.ExtractAsDangling();
+  widget_host_ = nullptr;  // Owned by `popup_view`.
+
+  ContextMenuParams params;
+  params.is_editable = true;
+  params.source_type = ui::mojom::MenuSourceType::kTouch;
+  EXPECT_TRUE(popup_view->selection_controller_client()->HandleContextMenu(
+      params, /*can_paste=*/false));
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// When a scroll completes, the active client can report moved selection
+// bounds, which closes the running quick menu. The view is torn down while the
+// menu closes, and the rest of the scroll handling must stop.
+TEST_F(RenderWidgetHostViewAuraTest, ScrollCompletedSurvivesCloseMenuDestroy) {
+  InitViewForFrame(nullptr);
+  view_->SetBounds(gfx::Rect(0, 0, 200, 200));
+  aura::client::ParentWindowWithContext(
+      view_->GetNativeView(), aura_test_helper_->GetContext(),
+      gfx::Rect(0, 0, 200, 200), display::kInvalidDisplayId);
+
+  TestWindowObserver observer(view_->GetNativeView());
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  FakeRenderWidgetHostViewAura* target_view = view_.ExtractAsDangling();
+  TouchSelectionControllerClientAura* client =
+      target_view->selection_controller_client();
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() { target_view->DestroyOrDefer(); }));
+
+  // Make the other client active while no menu is running, so nothing is
+  // closed and the view stays alive.
+  ScrollReportingSelectionClient scroll_client(client, client);
+  scroll_client.ReportInsertionAt(20);
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            target_view->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  menu_runner.set_is_running(true);
+
+  client->OnScrollCompleted();
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Invalidating the active client hides the touch handles, which closes the
+// running quick menu. The view is torn down while the menu closes, and the
+// invalidation must stop.
+TEST_F(RenderWidgetHostViewAuraTest, InvalidateClientSurvivesCloseMenuDestroy) {
+  InitViewForFrame(nullptr);
+  view_->SetBounds(gfx::Rect(0, 0, 200, 200));
+  aura::client::ParentWindowWithContext(
+      view_->GetNativeView(), aura_test_helper_->GetContext(),
+      gfx::Rect(0, 0, 200, 200), display::kInvalidDisplayId);
+
+  TestWindowObserver observer(view_->GetNativeView());
+
+  SendTouchPressAndRelease(view_, gfx::Point(20, 20));
+  view_->selection_controller()->HandleTapEvent(gfx::PointF(20, 20), 1);
+
+  FakeRenderWidgetHostViewAura* target_view = view_.ExtractAsDangling();
+  TouchSelectionControllerClientAura* client =
+      target_view->selection_controller_client();
+
+  CallbackTouchSelectionMenuRunner menu_runner(
+      base::BindLambdaForTesting([&]() { target_view->DestroyOrDefer(); }));
+
+  ScrollReportingSelectionClient other_client(client, client);
+  other_client.ReportInsertionAt(20);
+  ASSERT_EQ(ui::TouchSelectionController::ActiveStatus::kInsertionActive,
+            target_view->selection_controller()->active_status());
+  ASSERT_EQ(0, menu_runner.close_count());
+
+  menu_runner.set_is_running(true);
+
+  // `client` can be destroyed during the call below, so `other_client` must
+  // not keep pointers to it.
+  other_client.ClearManager();
+  client->InvalidateClient(&other_client);
+
+  EXPECT_EQ(1, menu_runner.close_count());
+  EXPECT_TRUE(observer.destroyed());
+}
+
+// Verifies that if host()->GotFocus() re-entrantly destroys the view during
+// OnWindowFocused(), the gained-focus branch returns without touching `this`.
+TEST_F(RenderWidgetHostViewAuraTest, DestroyDuringGotFocusOnWindowFocused) {
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+
+  class DestroyingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    explicit DestroyingOwnerDelegate(base::OnceClosure on_got_focus)
+        : on_got_focus_(std::move(on_got_focus)) {}
+    void RenderWidgetGotFocus() override {
+      if (on_got_focus_) {
+        std::move(on_got_focus_).Run();
+      }
+    }
+
+   private:
+    base::OnceClosure on_got_focus_;
+  };
+
+  bool destroyed = false;
+  FakeRenderWidgetHostViewAura* raw_view = view_.get();
+  base::WeakPtr<RenderWidgetHostViewBase> weak_view = raw_view->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> weak_host = widget_host_->GetWeakPtr();
+  DestroyingOwnerDelegate owner_delegate(base::BindLambdaForTesting([&]() {
+    render_widget_host_delegate()->set_widget_host(nullptr);
+    widget_host_->set_owner_delegate(nullptr);
+    view_ = nullptr;
+    widget_host_.ExtractAsDangling()->ShutdownAndDestroyWidget(true);
+    destroyed = true;
+  }));
+  widget_host_->set_owner_delegate(&owner_delegate);
+
+  raw_view->OnWindowFocused(raw_view->GetNativeView(), nullptr);
+  EXPECT_TRUE(destroyed);
+  EXPECT_FALSE(weak_host);
+  EXPECT_FALSE(weak_view);
+}
+
+// Verifies that if host()->LostFocus() re-entrantly destroys the view during
+// OnWindowFocused(), the lost-focus branch returns without touching `this`.
+TEST_F(RenderWidgetHostViewAuraTest, DestroyDuringLostFocusOnWindowFocused) {
+  InitViewForFrame(nullptr);
+  ParentHostView(view_, parent_view_);
+
+  class DestroyingOwnerDelegate : public StubRenderWidgetHostOwnerDelegate {
+   public:
+    explicit DestroyingOwnerDelegate(base::OnceClosure on_lost_focus)
+        : on_lost_focus_(std::move(on_lost_focus)) {}
+    void RenderWidgetLostFocus() override {
+      if (on_lost_focus_) {
+        std::move(on_lost_focus_).Run();
+      }
+    }
+
+   private:
+    base::OnceClosure on_lost_focus_;
+  };
+
+  bool destroyed = false;
+  FakeRenderWidgetHostViewAura* raw_view = view_.get();
+  base::WeakPtr<RenderWidgetHostViewBase> weak_view = raw_view->GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> weak_host = widget_host_->GetWeakPtr();
+  DestroyingOwnerDelegate owner_delegate(base::BindLambdaForTesting([&]() {
+    render_widget_host_delegate()->set_widget_host(nullptr);
+    widget_host_->set_owner_delegate(nullptr);
+    view_ = nullptr;
+    widget_host_.ExtractAsDangling()->ShutdownAndDestroyWidget(true);
+    destroyed = true;
+  }));
+  widget_host_->set_owner_delegate(&owner_delegate);
+
+  raw_view->OnWindowFocused(nullptr, raw_view->GetNativeView());
+  EXPECT_TRUE(destroyed);
+  EXPECT_FALSE(weak_host);
+  EXPECT_FALSE(weak_view);
+}
+
+namespace {
+
+class CopyOutputFakeFrameSinkManager : public viz::TestFrameSinkManagerImpl {
+ public:
+  void SetCopyOutputResult(const viz::FrameSinkId& frame_sink_id,
+                           SkBitmap bitmap,
+                           viz::TrackedElementRects tracked_element_rects) {
+    results_[frame_sink_id] = {std::move(bitmap),
+                               std::move(tracked_element_rects)};
+  }
+
+  const std::vector<viz::FrameSinkId>& requested_frame_sinks() const {
+    return requested_frame_sinks_;
+  }
+
+ private:
+  struct FakeResultData {
+    SkBitmap bitmap;
+    viz::TrackedElementRects tracked_element_rects;
+  };
+
+  void RequestCopyOfOutput(const viz::SurfaceId& surface_id,
+                           std::unique_ptr<viz::CopyOutputRequest> request,
+                           bool capture_exact_surface_id,
+                           base::TimeDelta timeout) override {
+    requested_frame_sinks_.push_back(surface_id.frame_sink_id());
+    auto it = results_.find(surface_id.frame_sink_id());
+    if (it == results_.end()) {
+      return;
+    }
+    SkBitmap bitmap = std::move(it->second.bitmap);
+    viz::TrackedElementRects tracked_rects =
+        std::move(it->second.tracked_element_rects);
+    results_.erase(it);
+    const gfx::Rect rect(bitmap.width(), bitmap.height());
+    auto result = std::make_unique<viz::CopyOutputSkBitmapResult>(
+        rect, std::move(bitmap));
+    result->SetTrackedElementRects(std::move(tracked_rects));
+    request->SendResult(std::move(result));
+  }
+
+  base::flat_map<viz::FrameSinkId, FakeResultData> results_;
+  std::vector<viz::FrameSinkId> requested_frame_sinks_;
+};
+
+class CopyOutputImageTransportFactory : public TestImageTransportFactory {
+ public:
+  CopyOutputImageTransportFactory() {
+    host_frame_sink_manager_.SetLocalManager(&frame_sink_manager_);
+  }
+
+  viz::HostFrameSinkManager* GetHostFrameSinkManager() override {
+    return &host_frame_sink_manager_;
+  }
+
+  CopyOutputFakeFrameSinkManager& frame_sink_manager() {
+    return frame_sink_manager_;
+  }
+
+ private:
+  CopyOutputFakeFrameSinkManager frame_sink_manager_;
+  viz::HostFrameSinkManager host_frame_sink_manager_;
+};
+
+}  // namespace
+
+class RenderWidgetHostViewAuraCopyFromSurfaceTest
+    : public RenderWidgetHostViewAuraTest {
+ public:
+  std::unique_ptr<ImageTransportFactory> CreateImageTransportFactory()
+      override {
+    auto factory = std::make_unique<CopyOutputImageTransportFactory>();
+    image_transport_factory_ = factory.get();
+    return factory;
+  }
+
+  void TearDown() override {
+    image_transport_factory_ = nullptr;
+    RenderWidgetHostViewAuraTest::TearDown();
+  }
+
+ protected:
+  CopyOutputFakeFrameSinkManager& fake_frame_sink_manager() {
+    return image_transport_factory_->frame_sink_manager();
+  }
+
+ private:
+  raw_ptr<CopyOutputImageTransportFactory> image_transport_factory_ = nullptr;
+};
+
+// Regression test for crbug.com/593918462: CopyFromSurface with an active popup
+// must merge the popup's tracked_element_rects (translated by the popup's
+// physical offset) into the combined result so password redaction covers
+// elements rendered through the popup surface.
+TEST_F(RenderWidgetHostViewAuraCopyFromSurfaceTest,
+       CopyFromSurfaceWithPopupMergesTrackedElementRects) {
+  aura_test_helper_->GetTestScreen()->SetDeviceScaleFactor(2.0f);
+
+  parent_view_->SetBounds(gfx::Rect(10, 20, 100, 80));
+  ASSERT_TRUE(parent_view_->IsSurfaceAvailableForCopy());
+
+  // Popup at (25, 40) in screen DIPs -> offset_dips = (15, 20),
+  // offset_physical = (30, 40) at DSF 2.0.
+  InitViewForPopup(parent_view_, gfx::Rect(25, 40, 30, 20));
+  ASSERT_TRUE(view_->IsSurfaceAvailableForCopy());
+
+  SkBitmap main_bitmap;
+  main_bitmap.allocPixels(
+      SkImageInfo::MakeN32Premul(200, 160, SkColorSpace::MakeSRGB()));
+  main_bitmap.eraseColor(SK_ColorBLUE);
+  const base::Token shared_password_id(1, 1);
+  const viz::TrackedElementRect main_password_rect(shared_password_id,
+                                                   gfx::Rect(10, 10, 20, 15));
+  viz::TrackedElementRects main_rects;
+  main_rects[viz::TrackedElementFeature::kPasswordTracking].push_back(
+      main_password_rect);
+  fake_frame_sink_manager().SetCopyOutputResult(parent_view_->GetFrameSinkId(),
+                                                std::move(main_bitmap),
+                                                std::move(main_rects));
+
+  SkBitmap popup_bitmap;
+  popup_bitmap.allocPixels(
+      SkImageInfo::MakeN32Premul(60, 40, SkColorSpace::MakeSRGB()));
+  popup_bitmap.eraseColor(SK_ColorGREEN);
+  // Reuse `shared_password_id` to cover the same embedded surface drawn in both
+  // the main tab and the popup, plus a second popup-only rect.
+  const viz::TrackedElementRect popup_shared_rect(shared_password_id,
+                                                  gfx::Rect(4, 6, 20, 12));
+  const viz::TrackedElementRect popup_only_rect(base::Token(2, 2),
+                                                gfx::Rect(0, 20, 15, 10));
+  viz::TrackedElementRects popup_rects;
+  popup_rects[viz::TrackedElementFeature::kPasswordTracking].push_back(
+      popup_shared_rect);
+  popup_rects[viz::TrackedElementFeature::kPasswordTracking].push_back(
+      popup_only_rect);
+  fake_frame_sink_manager().SetCopyOutputResult(
+      view_->GetFrameSinkId(), std::move(popup_bitmap), std::move(popup_rects));
+
+  base::test::TestFuture<const CopyFromSurfaceResult&> future;
+  parent_view_->CopyFromSurface(gfx::Rect(), gfx::Size(), base::TimeDelta(),
+                                future.GetCallback());
+  const CopyFromSurfaceResult& result = future.Get();
+
+  EXPECT_THAT(fake_frame_sink_manager().requested_frame_sinks(),
+              testing::ElementsAre(parent_view_->GetFrameSinkId(),
+                                   view_->GetFrameSinkId()));
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->bitmap.getColor(0, 0), SK_ColorBLUE);
+  EXPECT_EQ(result->bitmap.getColor(30, 40), SK_ColorGREEN);
+  EXPECT_EQ(result->bitmap.getColor(89, 79), SK_ColorGREEN);
+  EXPECT_EQ(result->bitmap.getColor(90, 80), SK_ColorBLUE);
+
+  viz::TrackedElementRect expected_popup_shared_rect = popup_shared_rect;
+  expected_popup_shared_rect.visible_bounds = gfx::Rect(34, 46, 20, 12);
+  viz::TrackedElementRect expected_popup_only_rect = popup_only_rect;
+  expected_popup_only_rect.visible_bounds = gfx::Rect(30, 60, 15, 10);
+  ASSERT_TRUE(result->tracked_element_rects.contains(
+      viz::TrackedElementFeature::kPasswordTracking));
+  EXPECT_THAT(
+      result->tracked_element_rects.at(
+          viz::TrackedElementFeature::kPasswordTracking),
+      testing::ElementsAre(main_password_rect, expected_popup_shared_rect,
+                           expected_popup_only_rect));
+}
+
+TEST_F(RenderWidgetHostViewAuraCopyFromSurfaceTest,
+       CopyFromSurfaceWithPopupClipsTrackedElementRects) {
+  parent_view_->SetBounds(gfx::Rect(10, 20, 100, 80));
+  ASSERT_TRUE(parent_view_->IsSurfaceAvailableForCopy());
+
+  // Popup at (95, 85) in screen DIPs -> offset = (85, 65), extending past the
+  // right and bottom edges of the 100x80 main bitmap.
+  InitViewForPopup(parent_view_, gfx::Rect(95, 85, 40, 30));
+  ASSERT_TRUE(view_->IsSurfaceAvailableForCopy());
+
+  SkBitmap main_bitmap;
+  main_bitmap.allocPixels(
+      SkImageInfo::MakeN32Premul(100, 80, SkColorSpace::MakeSRGB()));
+  main_bitmap.eraseColor(SK_ColorBLUE);
+  fake_frame_sink_manager().SetCopyOutputResult(parent_view_->GetFrameSinkId(),
+                                                std::move(main_bitmap), {});
+
+  SkBitmap popup_bitmap;
+  popup_bitmap.allocPixels(
+      SkImageInfo::MakeN32Premul(40, 30, SkColorSpace::MakeSRGB()));
+  popup_bitmap.eraseColor(SK_ColorGREEN);
+  viz::TrackedElementRects popup_rects;
+  // Partially inside main bitmap after (85, 65) offset -> (95, 75, 5, 5).
+  popup_rects[viz::TrackedElementFeature::kPasswordTracking].emplace_back(
+      base::Token(1, 1), gfx::Rect(10, 10, 20, 20));
+  // Completely outside main bitmap after offset -> dropped.
+  popup_rects[viz::TrackedElementFeature::kPasswordTracking].emplace_back(
+      base::Token(1, 2), gfx::Rect(20, 10, 15, 20));
+  // Extends past popup bounds -> clipped to popup bounds before offset, then
+  // clipped to main bounds -> (85, 65, 15, 15).
+  popup_rects[viz::TrackedElementFeature::kPasswordTracking].emplace_back(
+      base::Token(1, 3), gfx::Rect(-5, 0, 50, 40));
+  fake_frame_sink_manager().SetCopyOutputResult(
+      view_->GetFrameSinkId(), std::move(popup_bitmap), std::move(popup_rects));
+
+  base::test::TestFuture<const CopyFromSurfaceResult&> future;
+  parent_view_->CopyFromSurface(gfx::Rect(), gfx::Size(), base::TimeDelta(),
+                                future.GetCallback());
+  const CopyFromSurfaceResult& result = future.Get();
+
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->tracked_element_rects.contains(
+      viz::TrackedElementFeature::kPasswordTracking));
+  EXPECT_THAT(
+      result->tracked_element_rects.at(
+          viz::TrackedElementFeature::kPasswordTracking),
+      testing::ElementsAre(
+          viz::TrackedElementRect(base::Token(1, 1), gfx::Rect(95, 75, 5, 5)),
+          viz::TrackedElementRect(base::Token(1, 3),
+                                  gfx::Rect(85, 65, 15, 15))));
 }
 
 }  // namespace content

@@ -43,7 +43,6 @@
 #import "ios/chrome/browser/settings/ui_bundled/cells/settings_image_detail_text_item.h"
 #import "ios/chrome/browser/settings/ui_bundled/cells/sync_switch_item.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/list_model/list_model.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
@@ -159,10 +158,10 @@ constexpr CGFloat kBatchUploadSymbolPointSize = 22.;
              subscriptionEligibilityService {
   self = [super init];
   if (self) {
-    CHECK(syncService, base::NotFatalUntil::M155);
-    CHECK(authenticationService, base::NotFatalUntil::M155);
+    CHECK(syncService);
+    CHECK(authenticationService);
     CHECK(authenticationService->SigninEnabled());
-    CHECK(subscriptionEligibilityService, base::NotFatalUntil::M156);
+    CHECK(subscriptionEligibilityService);
     _syncService = syncService;
     _syncObserver = std::make_unique<SyncObserverBridge>(self, syncService);
     _identityManager = identityManager;
@@ -175,7 +174,7 @@ constexpr CGFloat kBatchUploadSymbolPointSize = 22.;
     _authenticationService = authenticationService;
     _chromeAccountManagerService = accountManagerService;
     _signedInIdentity = _authenticationService->GetPrimaryIdentity();
-    CHECK(_signedInIdentity, base::NotFatalUntil::M155);
+    CHECK(_signedInIdentity);
     _prefService = prefService;
     _subscriptionEligibilityService = subscriptionEligibilityService;
     _subscriptionEligibilityObserver = std::make_unique<
@@ -192,7 +191,7 @@ constexpr CGFloat kBatchUploadSymbolPointSize = 22.;
 }
 
 - (void)dealloc {
-  CHECK(!_authenticationService, base::NotFatalUntil::M152);
+  CHECK(!_authenticationService);
 }
 
 - (void)disconnect {

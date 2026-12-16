@@ -22,7 +22,6 @@
 #include "base/metrics/field_trial_params.h"
 #include "base/task/task_traits.h"
 #include "base/task/thread_pool.h"
-#include "chrome/browser/ai/features.h"
 #include "chrome/browser/context_hub/memory_bank/memory_bank_entry.h"
 #include "components/image_fetcher/core/image_fetcher.h"
 #include "components/image_fetcher/core/image_fetcher_types.h"
@@ -40,6 +39,7 @@
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/on_device_model/public/cpp/capabilities.h"
+#include "services/on_device_model/public/cpp/features.h"
 #include "services/on_device_model/public/mojom/on_device_model.mojom.h"
 #include "skia/ext/image_operations.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -84,10 +84,11 @@ std::string ResolvePromptApiUseCase(
     return fallback_use_case;
   }
 
-  if (base::FeatureList::IsEnabled(kAIApiFoundationalModel)) {
+  if (base::FeatureList::IsEnabled(
+          on_device_model::features::kAIApiFoundationalModel)) {
     constexpr char kModelVersionParam[] = "model_version";
     const std::string model_version = base::GetFieldTrialParamValueByFeature(
-        kAIApiFoundationalModel, kModelVersionParam);
+        on_device_model::features::kAIApiFoundationalModel, kModelVersionParam);
     auto it = feature_config.experimental_use_cases().find(model_version);
     if (it != feature_config.experimental_use_cases().end() &&
         !it->second.empty()) {
@@ -149,21 +150,18 @@ void ImageCaptionJob::Start() {
 void ImageCaptionJob::OnGetConfig(
     std::optional<mojo_base::ProtoWrapper> config_wrapper) {
   use_case_ = ResolvePromptApiUseCase(config_wrapper);
-  // Intentionally check `CanCreateSession()` without calling
+  // Intentionally check `GetClientIfAvailable()` without calling
   // `RequestAssetsFor()` so saving an image never triggers a multi-gigabyte
   // background model download when the model is not already installed.
-  model_broker_client_->GetSubscriber(use_case_).CanCreateSession(
-      {on_device_model::CapabilityFlags::kImageInput},
-      base::BindOnce(&ImageCaptionJob::OnCanCreateSession,
+  model_broker_client_->GetSubscriber(use_case_).GetClientIfAvailable(
+      base::BindOnce(&ImageCaptionJob::OnModelClientReady,
                      weak_factory_.GetWeakPtr()));
 }
 
-void ImageCaptionJob::OnCanCreateSession(
-    std::optional<optimization_guide::mojom::ModelUnavailableReason>
-        unavailable_reason,
-    std::optional<optimization_guide::mojom::ModelNotSupportedDetailedReason>
-        detailed_reason) {
-  if (unavailable_reason.has_value()) {
+void ImageCaptionJob::OnModelClientReady(
+    base::WeakPtr<optimization_guide::ModelClient> client) {
+  if (!client || !client->capabilities().Has(
+                     on_device_model::CapabilityFlags::kImageInput)) {
     Finish(/*caption=*/"");
     return;
   }
@@ -212,7 +210,7 @@ void ImageCaptionJob::GenerateCaption(SkBitmap bitmap) {
   // `WaitForClient()`: if the model transitioned to `kPendingAssets` while
   // the image was being fetched or resized, `WaitForClient()` would wait
   // indefinitely because `ImageCaptionJob` does not request asset downloads.
-  std::optional<optimization_guide::ModelClient>& subscriber_client =
+  optimization_guide::ModelClient* subscriber_client =
       model_broker_client_->GetSubscriber(use_case_).client();
   model_client_ = subscriber_client ? subscriber_client->GetWeakPtr() : nullptr;
   if (!model_client_ || !model_client_->capabilities().Has(

@@ -9,33 +9,36 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.util.SparseArray;
 
 import androidx.annotation.VisibleForTesting;
 
+import org.chromium.base.ContextUtils;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.TimeUtils;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.actor.ActorKeyedService;
-import org.chromium.chrome.browser.actor.ActorKeyedServiceFactory;
 import org.chromium.chrome.browser.actor.ActorMetrics;
 import org.chromium.chrome.browser.actor.ActorTask;
 import org.chromium.chrome.browser.actor.ActorTaskState;
 import org.chromium.chrome.browser.actor.ActorUtils;
+import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController;
+import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController.ActorRoutingSource;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceManager;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.TaskSnapshot;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.Trigger;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.notifications.NotificationConstants;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.components.browser_ui.notifications.BaseNotificationManagerProxy;
 import org.chromium.components.browser_ui.notifications.BaseNotificationManagerProxyFactory;
-import org.chromium.components.browser_ui.notifications.NotificationMetadata;
 import org.chromium.components.browser_ui.notifications.NotificationWrapper;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -48,6 +51,7 @@ public class ActorNotificationService {
     private static final String TAG = "ActorNotification";
     private static final int INVALID_TASK_ID = -1;
     private static final int INVALID_TASK_STATE = -1;
+    private static final long INVALID_WORKLOG_UPDATE_TIME = -1L;
 
     // Delay to demote terminal live notifications to regular dismissible notifications.
     // Matches the toolbar action chip collapse delay (30 seconds).
@@ -62,20 +66,22 @@ public class ActorNotificationService {
      */
     @VisibleForTesting public static final String UNPINNED_NOTIFICATION_TAG = "actor_unpinned";
 
-    private final Map<Integer, ActorTask> mTaskCache = new HashMap<>();
-    private final Map<Integer, NotificationWrapper> mNotificationCache = new HashMap<>();
-    private final Map<Integer, Integer> mTaskStates = new HashMap<>();
-    private final Map<Integer, Long> mLastWorklogUpdateTimes = new HashMap<>();
-    private final Set<Integer> mTasksWithWorkingNotificationShown = new HashSet<>();
+    // Per-task notification state keyed by task ID, holding the last resolved config, cached
+    // notification, and worklog timestamp.
+    private final SparseArray<TaskEntry> mTasks = new SparseArray<>();
     // Insertion-ordered so that the oldest pending demotion is promoted first.
     private final Map<Integer, Runnable> mDemoteRunnables = new LinkedHashMap<>();
-    private final Set<Integer> mUnpinnedTagTaskIds = new HashSet<>();
-    private final Set<Integer> mWarningTaskIds = new HashSet<>();
     // Ordered by the most recent notification category change. The last task is the live one.
     private final ArrayDeque<Integer> mLiveOrderTaskIds = new ArrayDeque<>();
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final BaseNotificationManagerProxy mNotificationManager;
     private final ActorKeyedService mKeyedService;
+
+    private static final class TaskEntry {
+        @Nullable ActorNotificationConfig mConfig;
+        @Nullable NotificationWrapper mNotification;
+        long mLastWorklogUpdateTimeMs = INVALID_WORKLOG_UPDATE_TIME;
+    }
 
     /**
      * Constructs an {@link ActorNotificationService} instance.
@@ -109,23 +115,31 @@ public class ActorNotificationService {
      * @param isWarning Whether the task is in a warning state.
      */
     public void repostNotification(int taskId, boolean isWarning) {
-        ActorTask task = getTask(taskId);
-        Integer state = mTaskStates.get(taskId);
-        if (!mNotificationCache.containsKey(taskId) || task == null || state == null) return;
-        if (isWarning) {
-            mWarningTaskIds.add(taskId);
-        } else {
-            mWarningTaskIds.remove(taskId);
+        TaskEntry entry = mTasks.get(taskId);
+        if (entry == null || entry.mNotification == null || entry.mConfig == null) return;
+        ActorNotificationConfig config = entry.mConfig;
+        boolean isLive = taskId == getLiveTaskId();
+        TaskSnapshot snapshot = config.getTask();
+        if (isWarning != config.isWarningMode()) {
+            // Records the warning mode reported by the foreground service and rebuilds the cached
+            // notification from it, without posting it; the repost below is resolved from it.
+            // Resolving it with a visible tab keeps it from counting as a loud working
+            // notification.
+            config =
+                    resolveForTrigger(
+                            config,
+                            snapshot,
+                            getStateTrigger(isWarning),
+                            isLive,
+                            /* isTabVisible= */ true);
+            rebuild(config);
         }
         // The cached notification may be loud, and the repost under the unpinned tag is a new
-        // notification to Android, so it is rebuilt silently.
-        notifyTaskNotification(
+        // notification to Android, so it is rebuilt silently. The cache keeps the notification
+        // that the foreground service may pin again.
+        mNotificationManager.notify(
                 ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ true,
-                        isWarning,
-                        /* isLive= */ taskId == getLiveTaskId()));
+                        resolveForTrigger(config, snapshot, Trigger.REPOST, isLive)));
     }
 
     /**
@@ -136,7 +150,7 @@ public class ActorNotificationService {
      * @param taskId The ID of the task whose notification was unpinned.
      */
     public void onNotificationUnpinned(int taskId) {
-        mUnpinnedTagTaskIds.add(taskId);
+        setUnpinnedNotificationTag(taskId);
         mNotificationManager.cancel(taskId);
     }
 
@@ -147,9 +161,21 @@ public class ActorNotificationService {
      * @param taskId The ID of the task whose notification was pinned.
      */
     public void onNotificationPinned(int taskId) {
-        if (mUnpinnedTagTaskIds.remove(taskId)) {
-            mNotificationManager.cancel(UNPINNED_NOTIFICATION_TAG, taskId);
+        TaskEntry entry = mTasks.get(taskId);
+        if (entry == null || entry.mConfig == null || entry.mConfig.getNotificationTag() == null) {
+            return;
         }
+        entry.mConfig = entry.mConfig.withNotificationTag(null);
+        mNotificationManager.cancel(UNPINNED_NOTIFICATION_TAG, taskId);
+    }
+
+    // Later notifications for the task are posted under the tag. The cached notification keeps
+    // its metadata, since it is only posted again after a rebuild.
+    private void setUnpinnedNotificationTag(int taskId) {
+        TaskEntry entry = mTasks.get(taskId);
+        // Only a task whose notification was resolved can be pinned to the foreground service.
+        if (entry == null || entry.mConfig == null) return;
+        entry.mConfig = entry.mConfig.withNotificationTag(UNPINNED_NOTIFICATION_TAG);
     }
 
     /**
@@ -204,17 +230,18 @@ public class ActorNotificationService {
      * Returns the notification that should be pinned to the {@link ActorForegroundService}.
      *
      * @param task The task to show the notification for.
-     * @param isSilent Whether the notification should be silent or popup if it needs to be built.
+     * @param isTabVisible Whether one of the task's tabs is visible to the user, which keeps the
+     *     notification silent if it needs to be built.
      * @param isWarning Whether the notification is in a warning state.
      * @return The notification to be used for the foreground service, or null if the task is null.
      */
     public @Nullable Notification getForegroundNotification(
-            @Nullable ActorTask task, boolean isSilent, boolean isWarning) {
+            @Nullable ActorTask task, boolean isTabVisible, boolean isWarning) {
         if (task == null) return null;
 
         // Currently, we only support pinning one task's notification.
         // In the future, this can be extended to return a grouped summary notification.
-        return getCachedNotification(task.getId(), isSilent, isWarning);
+        return getCachedNotification(task.getId(), isTabVisible, isWarning);
     }
 
     /**
@@ -222,28 +249,29 @@ public class ActorNotificationService {
      *
      * @param taskId The ID of the task that changed state.
      * @param newState The new state of the task.
-     * @param isSilent Whether the notification should be silent or popup.
+     * @param isTabVisible Whether one of the task's tabs is visible to the user, which keeps the
+     *     notification silent.
      * @param isWarning Whether the notification is in a warning state.
      */
     public void updateNotificationForTask(
-            int taskId, @ActorTaskState int newState, boolean isSilent, boolean isWarning) {
+            int taskId, @ActorTaskState int newState, boolean isTabVisible, boolean isWarning) {
         cancelDemoteRunnable(taskId);
-        if (!ActorUtils.isRunningState(newState)) {
-            mLastWorklogUpdateTimes.remove(taskId);
+        TaskEntry entry = mTasks.get(taskId);
+        if (entry != null && !ActorUtils.isRunningState(newState)) {
+            entry.mLastWorklogUpdateTimeMs = INVALID_WORKLOG_UPDATE_TIME;
         }
-        Integer oldState = mTaskStates.get(taskId);
+        ActorNotificationConfig previous = entry != null ? entry.mConfig : null;
         if (ActorUtils.isLiveNotificationEnabled()
-                && getTask(taskId) != null
-                && (oldState == null
-                        || ActorNotificationFactory.shouldUpdateNotification(oldState, newState))) {
+                && (previous != null || getTask(taskId) != null)
+                && (previous == null
+                        || ActorNotificationConfig.isNotificationCategoryChange(
+                                previous.getTaskState(), newState))) {
             makeLive(taskId);
         }
-        NotificationWrapper old = mNotificationCache.get(taskId);
+        NotificationWrapper old = entry != null ? entry.mNotification : null;
         NotificationWrapper current =
-                getOrBuildNotificationWrapper(taskId, newState, isSilent, isWarning);
-        if (ActorUtils.isCompletedState(newState)) {
-            mTasksWithWorkingNotificationShown.remove(taskId);
-        }
+                resolveStateNotification(
+                        taskId, newState, getStateTrigger(isWarning), isTabVisible);
         if (current == null) {
             cancelTaskNotifications(mNotificationManager, taskId);
             clearTaskData(taskId);
@@ -251,7 +279,7 @@ public class ActorNotificationService {
         }
 
         if (current != old) {
-            notifyTaskNotification(current);
+            mNotificationManager.notify(current);
         }
 
         if (getLiveTaskId() == taskId && ActorUtils.isCompletedState(newState)) {
@@ -275,18 +303,10 @@ public class ActorNotificationService {
             demoteNow(previousLiveTaskId);
             return;
         }
-        ActorTask task = getTask(previousLiveTaskId);
-        Integer state = mTaskStates.get(previousLiveTaskId);
-        if (task == null || state == null || ActorUtils.isCompletedState(state)) return;
-        NotificationWrapper nonLiveWrapper =
-                ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ true,
-                        /* isWarning= */ mWarningTaskIds.contains(previousLiveTaskId),
-                        /* isLive= */ false);
-        mNotificationCache.put(previousLiveTaskId, nonLiveWrapper);
-        notifyTaskNotification(nonLiveWrapper);
+        TaskEntry previousEntry = mTasks.get(previousLiveTaskId);
+        ActorNotificationConfig config = previousEntry != null ? previousEntry.mConfig : null;
+        if (config == null || ActorUtils.isCompletedState(config.getTaskState())) return;
+        applyLiveHandoff(config, /* isLive= */ false);
     }
 
     private void removeFromLiveOrder(int taskId) {
@@ -294,18 +314,17 @@ public class ActorNotificationService {
         mLiveOrderTaskIds.remove(taskId);
         int liveTaskId = getLiveTaskId();
         if (!wasLive || liveTaskId == INVALID_TASK_ID) return;
-        ActorTask task = getTask(liveTaskId);
-        Integer state = mTaskStates.get(liveTaskId);
-        if (!mNotificationCache.containsKey(liveTaskId) || task == null || state == null) return;
-        NotificationWrapper liveWrapper =
-                ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ true,
-                        /* isWarning= */ mWarningTaskIds.contains(liveTaskId),
-                        /* isLive= */ true);
-        mNotificationCache.put(liveTaskId, liveWrapper);
-        notifyTaskNotification(liveWrapper);
+        TaskEntry liveEntry = mTasks.get(liveTaskId);
+        if (liveEntry == null || liveEntry.mConfig == null || liveEntry.mNotification == null) {
+            return;
+        }
+        applyLiveHandoff(liveEntry.mConfig, /* isLive= */ true);
+    }
+
+    // Re-resolves and posts a task's notification after the live slot moved to or away from it.
+    private void applyLiveHandoff(ActorNotificationConfig config, boolean isLive) {
+        mNotificationManager.notify(
+                rebuild(resolveForTrigger(config, config.getTask(), Trigger.REPOST, isLive)));
     }
 
     private void scheduleDemotion(int taskId) {
@@ -330,17 +349,19 @@ public class ActorNotificationService {
         if (mDemoteRunnables.remove(taskId) == null) {
             return;
         }
-        ActorTask task = getTask(taskId);
-        Integer state = mTaskStates.get(taskId);
-        if (task == null || state == null || !ActorUtils.isCompletedState(state)) {
+        TaskEntry entry = mTasks.get(taskId);
+        if (entry == null
+                || entry.mConfig == null
+                || !ActorUtils.isCompletedState(entry.mConfig.getTaskState())) {
             removeFromLiveOrder(taskId);
             return;
         }
+        ActorNotificationConfig config = entry.mConfig;
 
         // Remove the live notification from the cache before notifying the manager so that if
         // maybeStopServiceNow() tears down the service, repostNotification() does not repost it
         // before we post the demoted replacement below.
-        mNotificationCache.remove(taskId);
+        entry.mNotification = null;
         if (notifyManager) {
             ActorForegroundServiceManager manager = ActorForegroundServiceManager.getInstance();
             if (manager != null) {
@@ -348,15 +369,10 @@ public class ActorNotificationService {
             }
         }
 
-        NotificationWrapper nonLiveWrapper =
-                ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ true,
-                        /* isWarning= */ mWarningTaskIds.contains(taskId),
-                        /* isLive= */ false);
-        mNotificationCache.put(taskId, nonLiveWrapper);
-        notifyTaskNotification(nonLiveWrapper);
+        // maybeStopServiceNow() can mark the task unpinned via onNotificationUnpinned(), since
+        // clearing entry.mNotification above makes repostNotification() return early.
+        ActorNotificationConfig latest = entry.mConfig;
+        applyLiveHandoff(latest != null ? latest : config, /* isLive= */ false);
         removeFromLiveOrder(taskId);
     }
 
@@ -378,20 +394,37 @@ public class ActorNotificationService {
         if (ActorUtils.isCompletedState(state)) {
             return;
         }
-        NotificationWrapper current =
-                ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ true,
-                        /* isWarning= */ false,
+        TaskEntry entry = mTasks.get(taskId);
+        ActorNotificationConfig previous = entry != null ? entry.mConfig : null;
+        TaskSnapshot snapshot = snapshotOf(task, state);
+        // The config keeps the task's warning mode, so later refreshes, demotions and reposts still
+        // show the warning, while step progress and loud resends show the plain task state, as
+        // before.
+        ActorNotificationConfig config =
+                resolveForTrigger(
+                        previous,
+                        snapshot,
+                        Trigger.STEP_PROGRESS,
                         /* isLive= */ taskId == getLiveTaskId());
-        mNotificationCache.put(taskId, current);
-        notifyTaskNotification(current);
+        if (previous == null) {
+            // Without an observed state, the task's state is still read from the task, so the
+            // config is not stored.
+            NotificationWrapper current = ActorNotificationFactory.buildNotification(config);
+            getOrCreateTaskEntry(taskId).mNotification = current;
+            mNotificationManager.notify(current);
+        } else if (Objects.requireNonNull(entry).mNotification == null
+                || config.shouldRebuild(previous)) {
+            mNotificationManager.notify(rebuild(config));
+        } else {
+            entry.mConfig = previous.withTaskStateFrom(config);
+        }
 
         if (ActorUtils.isRunningState(state) && !TextUtils.isEmpty(task.getCurrentActionName())) {
             long now = TimeUtils.elapsedRealtimeMillis();
-            Long lastTime = mLastWorklogUpdateTimes.put(taskId, now);
-            if (lastTime != null) {
+            TaskEntry worklogEntry = getOrCreateTaskEntry(taskId);
+            long lastTime = worklogEntry.mLastWorklogUpdateTimeMs;
+            worklogEntry.mLastWorklogUpdateTimeMs = now;
+            if (lastTime != INVALID_WORKLOG_UPDATE_TIME) {
                 ActorMetrics.recordTimeBetweenWorklogUpdates(now - lastTime);
             }
         }
@@ -407,24 +440,20 @@ public class ActorNotificationService {
         if (task == null || !ActorUtils.isRunningState(task.getState())) {
             return;
         }
-        @ActorTaskState int state = task.getState();
-        if (shouldForceSilent(task, state, /* isWarning= */ false)) {
+        TaskEntry entry = mTasks.get(taskId);
+        ActorNotificationConfig previous = entry != null ? entry.mConfig : null;
+        // Like step progress, a loud resend keeps the warning mode but shows the plain task state.
+        ActorNotificationConfig config =
+                resolveForTrigger(
+                        previous,
+                        snapshotOf(task, task.getState()),
+                        Trigger.RESEND_LOUD,
+                        /* isLive= */ taskId == getLiveTaskId());
+        // Skips a resend that is forced silent, since it has nothing to re-alert.
+        if (!config.shouldRebuild(previous)) {
             return;
         }
-        if (isExperimentalTriggeringSilenceEnabled(task)
-                && isWorkingNotification(state, /* isWarning= */ false)) {
-            mTasksWithWorkingNotificationShown.add(taskId);
-        }
-        NotificationWrapper loudNotification =
-                ActorNotificationFactory.buildNotification(
-                        task,
-                        state,
-                        /* isSilent= */ false,
-                        /* isWarning= */ false,
-                        /* isLive= */ taskId == getLiveTaskId());
-        mNotificationCache.put(taskId, loudNotification);
-        mTaskStates.put(taskId, state);
-        notifyTaskNotification(loudNotification);
+        mNotificationManager.notify(rebuild(config));
     }
 
     /**
@@ -435,21 +464,20 @@ public class ActorNotificationService {
      */
     public static void maybeDismissNotificationFromIntent(
             @Nullable Intent intent, @Nullable Profile profile) {
-        if (intent == null) return;
-        if (!intent.hasExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID)) return;
+        if (ActorForegroundServiceController.getActorRoutingSource(intent)
+                != ActorRoutingSource.NOTIFICATION) {
+            return;
+        }
+        if (intent == null || !intent.hasExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID)) return;
 
         int taskId = intent.getIntExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, INVALID_TASK_ID);
         if (taskId == INVALID_TASK_ID) return;
 
         int state = INVALID_TASK_STATE;
         if (profile != null) {
-            ActorKeyedService service =
-                    ActorKeyedServiceFactory.getForProfile(profile.getOriginalProfile());
-            if (service != null) {
-                ActorTask task = service.getTask(taskId);
-                if (task != null) {
-                    state = task.getState();
-                }
+            ActorTask task = ActorUtils.getTask(profile, taskId);
+            if (task != null) {
+                state = task.getState();
             }
         }
 
@@ -472,14 +500,16 @@ public class ActorNotificationService {
      * Retrieves the cached notification for a task, or creates a new one if it doesn't exist.
      *
      * @param taskId The ID of the task.
-     * @param isSilent Whether the notification should be silent or popup if it needs to be built.
+     * @param isTabVisible Whether one of the task's tabs is visible to the user, which keeps the
+     *     notification silent if it needs to be built.
      * @param isWarning Whether the notification is in a warning state.
      * @return The {@link Notification} object, or null if the task cannot be found.
      */
     @Nullable
-    public Notification getCachedNotification(int taskId, boolean isSilent, boolean isWarning) {
+    public Notification getCachedNotification(int taskId, boolean isTabVisible, boolean isWarning) {
         NotificationWrapper wrapper =
-                getOrBuildNotificationWrapper(taskId, null, isSilent, isWarning);
+                resolveStateNotification(
+                        taskId, /* newState= */ null, getStateTrigger(isWarning), isTabVisible);
         return wrapper != null ? wrapper.getNotification() : null;
     }
 
@@ -487,85 +517,107 @@ public class ActorNotificationService {
      * Returns the authoritative state for a task.
      *
      * <p>Prefers the last state delivered through {@link ActorKeyedService.Observer}, which this
-     * service records in {@link #mTaskStates}. {@link ActorTask#getState()} is only consulted for a
-     * task we have not observed a transition for yet, where CREATED is the truthful answer. A task
-     * whose native object has been destroyed cannot report its own state reliably, and this service
-     * caches {@link ActorTask} instances indefinitely in {@link #mTaskCache}.
+     * service records in {@link #mTasks}. {@link ActorTask#getState()} is only consulted for a task
+     * we have not observed a transition for yet, where CREATED is the truthful answer.
      */
     private @ActorTaskState int getEffectiveState(int taskId, ActorTask task) {
-        Integer observed = mTaskStates.get(taskId);
-        return observed != null ? observed : task.getState();
+        TaskEntry entry = mTasks.get(taskId);
+        ActorNotificationConfig observed = entry != null ? entry.mConfig : null;
+        return observed != null ? observed.getTaskState() : task.getState();
     }
 
-    private @Nullable NotificationWrapper getOrBuildNotificationWrapper(
-            int taskId, @Nullable Integer newState, boolean isSilent, boolean isWarning) {
+    // Resolves the task's notification for a state update or a foreground service refresh, and
+    // rebuilds the cached notification only when the config requires it. Does not post.
+    private @Nullable NotificationWrapper resolveStateNotification(
+            int taskId, @Nullable Integer newState, @Trigger int trigger, boolean isTabVisible) {
         ActorTask task = getTask(taskId);
-        if (task == null) return null;
-
-        @ActorTaskState int state = newState != null ? newState : getEffectiveState(taskId, task);
-        Integer oldState = mTaskStates.get(taskId);
-        NotificationWrapper cachedNotification = mNotificationCache.get(taskId);
-        boolean wasWarning = mWarningTaskIds.contains(taskId);
-        if (isWarning) {
-            mWarningTaskIds.add(taskId);
+        TaskEntry entry = mTasks.get(taskId);
+        ActorNotificationConfig previous = entry != null ? entry.mConfig : null;
+        @ActorTaskState int state;
+        TaskSnapshot snapshot;
+        if (task != null) {
+            state = newState != null ? newState : getEffectiveState(taskId, task);
+            snapshot = snapshotOf(task, state);
         } else {
-            mWarningTaskIds.remove(taskId);
+            // Terminal transitions can arrive after the task is removed from ActorKeyedService.
+            if (previous == null) return null;
+            state = newState != null ? newState : previous.getTaskState();
+            snapshot = previous.getTask().withTaskState(state);
         }
-
-        boolean shouldUpdate =
-                (cachedNotification == null)
-                        || (isWarning != wasWarning)
-                        || (oldState == null)
-                        || ActorNotificationFactory.shouldUpdateNotification(oldState, state);
-
-        if (shouldUpdate) {
-            boolean effectiveIsSilent = isSilent || shouldForceSilent(task, state, isWarning);
-            if (!effectiveIsSilent
-                    && isExperimentalTriggeringSilenceEnabled(task)
-                    && isWorkingNotification(state, isWarning)) {
-                mTasksWithWorkingNotificationShown.add(taskId);
-            }
-            cachedNotification =
-                    ActorNotificationFactory.buildNotification(
-                            task, state, effectiveIsSilent, isWarning, taskId == getLiveTaskId());
-            mNotificationCache.put(taskId, cachedNotification);
+        ActorNotificationConfig config =
+                resolveForTrigger(
+                        previous,
+                        snapshot,
+                        trigger,
+                        /* isLive= */ taskId == getLiveTaskId(),
+                        isTabVisible);
+        NotificationWrapper cachedNotification = entry != null ? entry.mNotification : null;
+        if (entry != null
+                && cachedNotification != null
+                && previous != null
+                && !config.shouldRebuild(previous)) {
+            entry.mConfig = previous.withTaskStateFrom(config);
+            return cachedNotification;
         }
-
-        mTaskStates.put(taskId, state);
-        return cachedNotification;
+        return rebuild(config);
     }
 
-    private static boolean isExperimentalTriggeringSilenceEnabled(ActorTask task) {
-        return ChromeFeatureList.sActorSilenceNotificationsAfterFirstWorking.isEnabled()
-                && task.isExperimentalTriggering();
-    }
-
-    private static boolean isWorkingNotification(@ActorTaskState int state, boolean isWarning) {
-        return !isWarning && (state == ActorTaskState.ACTING || state == ActorTaskState.REFLECTING);
-    }
-
-    private boolean shouldForceSilent(
-            ActorTask task, @ActorTaskState int state, boolean isWarning) {
-        if (!isExperimentalTriggeringSilenceEnabled(task)) {
-            return false;
+    private TaskEntry getOrCreateTaskEntry(int taskId) {
+        TaskEntry entry = mTasks.get(taskId);
+        if (entry == null) {
+            entry = new TaskEntry();
+            mTasks.put(taskId, entry);
         }
-        // Only the first non-warning working notification may alert; all other states and
-        // subsequent working updates are forced silent.
-        return !isWorkingNotification(state, isWarning)
-                || mTasksWithWorkingNotificationShown.contains(task.getId());
+        return entry;
     }
 
-    private void notifyTaskNotification(NotificationWrapper wrapper) {
-        NotificationMetadata metadata = wrapper.getMetadata();
-        if (mUnpinnedTagTaskIds.contains(metadata.id)) {
-            wrapper =
-                    new NotificationWrapper(
-                            wrapper.getNotification(),
-                            new NotificationMetadata(
-                                    metadata.type, UNPINNED_NOTIFICATION_TAG, metadata.id),
-                            wrapper.isSilent());
-        }
-        mNotificationManager.notify(wrapper);
+    // Stores the config and caches the notification built from it.
+    private NotificationWrapper rebuild(ActorNotificationConfig config) {
+        NotificationWrapper wrapper = ActorNotificationFactory.buildNotification(config);
+        TaskEntry entry = getOrCreateTaskEntry(config.getNotificationId());
+        entry.mConfig = config;
+        entry.mNotification = wrapper;
+        return wrapper;
+    }
+
+    private static ActorNotificationConfig resolveForTrigger(
+            @Nullable ActorNotificationConfig previous,
+            TaskSnapshot snapshot,
+            @Trigger int trigger,
+            boolean isLive) {
+        return resolveForTrigger(previous, snapshot, trigger, isLive, /* isTabVisible= */ false);
+    }
+
+    private static ActorNotificationConfig resolveForTrigger(
+            @Nullable ActorNotificationConfig previous,
+            TaskSnapshot snapshot,
+            @Trigger int trigger,
+            boolean isLive,
+            boolean isTabVisible) {
+        return ActorNotificationConfig.forTask(
+                ContextUtils.getApplicationContext(),
+                previous,
+                snapshot,
+                trigger,
+                isLive,
+                ActorUtils.isLiveNotificationEnabled(),
+                isTabVisible);
+    }
+
+    private static TaskSnapshot snapshotOf(ActorTask task, @ActorTaskState int taskState) {
+        return TaskSnapshot.of(
+                task,
+                taskState,
+                ChromeFeatureList.sActorStepProgressNotification.isEnabled()
+                                && ActorUtils.isRunningState(taskState)
+                        ? task.getCurrentActionName()
+                        : null,
+                ChromeFeatureList.sActorSilenceNotificationsAfterFirstWorking.isEnabled()
+                        && task.isExperimentalTriggering());
+    }
+
+    private static @Trigger int getStateTrigger(boolean isWarning) {
+        return isWarning ? Trigger.TIMEOUT_WARNING : Trigger.TASK_STATE_CHANGED;
     }
 
     private static void cancelTaskNotifications(
@@ -575,13 +627,24 @@ public class ActorNotificationService {
     }
 
     /**
-     * Returns the task with the given ID, checking both the keyed service and the local cache.
+     * Returns the task with the given ID from {@link ActorKeyedService}.
      *
      * @param taskId The ID of the task.
      * @return The {@link ActorTask} if found, null otherwise.
      */
     public @Nullable ActorTask getTask(int taskId) {
-        return mTaskCache.computeIfAbsent(taskId, mKeyedService::getTask);
+        return mKeyedService.getTask(taskId);
+    }
+
+    /**
+     * Returns whether the task with the given ID was experimentally triggered according to its
+     * cached notification config, or null if no config exists for the task.
+     */
+    public @Nullable Boolean isExperimentalTriggeringForTask(int taskId) {
+        TaskEntry entry = mTasks.get(taskId);
+        return (entry != null && entry.mConfig != null)
+                ? entry.mConfig.isExperimentalTriggering()
+                : null;
     }
 
     /** Clears local cache for all actor notifications. */
@@ -590,26 +653,14 @@ public class ActorNotificationService {
             mHandler.removeCallbacks(runnable);
         }
         mDemoteRunnables.clear();
-        mUnpinnedTagTaskIds.clear();
-        mWarningTaskIds.clear();
         mLiveOrderTaskIds.clear();
-        mNotificationCache.clear();
-        mTaskStates.clear();
-        mLastWorklogUpdateTimes.clear();
-        mTasksWithWorkingNotificationShown.clear();
-        mTaskCache.clear();
+        mTasks.clear();
     }
 
     public void clearTaskData(int taskId) {
         cancelDemoteRunnable(taskId);
-        mUnpinnedTagTaskIds.remove(taskId);
-        mWarningTaskIds.remove(taskId);
         removeFromLiveOrder(taskId);
-        mNotificationCache.remove(taskId);
-        mTaskStates.remove(taskId);
-        mLastWorklogUpdateTimes.remove(taskId);
-        mTasksWithWorkingNotificationShown.remove(taskId);
-        mTaskCache.remove(taskId);
+        mTasks.delete(taskId);
     }
 
     public static void setDemotionDelayMsForTesting(long delayMs) {
@@ -622,6 +673,7 @@ public class ActorNotificationService {
     }
 
     @Nullable NotificationWrapper getCachedNotificationWrapperForTesting(int taskId) {
-        return mNotificationCache.get(taskId);
+        TaskEntry entry = mTasks.get(taskId);
+        return entry != null ? entry.mNotification : null;
     }
 }

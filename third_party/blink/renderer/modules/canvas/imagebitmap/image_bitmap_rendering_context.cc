@@ -30,24 +30,62 @@
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/graphics/accelerated_static_bitmap_image.h"
 #include "third_party/blink/renderer/platform/graphics/canvas_non_2d_resource_provider.h"
-#include "third_party/blink/renderer/platform/graphics/canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
+#include "third_party/blink/renderer/platform/graphics/paint/paint_image.h"
 #include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
 #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkImage.h"
+#include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/core/SkSurface.h"
 
 namespace blink {
+
+namespace {
+
+// Draws `source` into `canvas`, applying `source`'s EXIF orientation when
+// non-default. Set `preserve_hdr_values` to true only when copying into a
+// destination with the same color space and HDR metadata as `source`.
+void DrawImageWithOrientation(cc::PaintCanvas& canvas,
+                              StaticBitmapImage& source,
+                              const gfx::Size& target_size,
+                              bool preserve_hdr_values) {
+  cc::PaintFlags paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  if (preserve_hdr_values) {
+    // Same-color-space raster copy: disable HDR headroom tone-mapping so
+    // PQ/HLG pixel values are preserved verbatim under the copied metadata.
+    paint.setTargetedHdrHeadroom(
+        cc::PaintFlags::TargetedHdrHeadroom::kDisableEverything);
+  }
+  if (!source.HasDefaultOrientation()) {
+    ImageDrawOptions draw_options;
+    draw_options.respect_orientation = kRespectImageOrientation;
+    source.Draw(&canvas, paint, gfx::RectF(gfx::SizeF(target_size)),
+                gfx::RectF(gfx::SizeF(source.Size())), draw_options);
+  } else {
+    canvas.drawImage(source.PaintImageForCurrentFrame(), 0, 0,
+                     SkSamplingOptions(), &paint);
+  }
+}
+
+}  // namespace
 
 // static
 scoped_refptr<StaticBitmapImage> ImageBitmapRenderingContext::MakeAccelerated(
     const scoped_refptr<StaticBitmapImage>& source,
     base::WeakPtr<WebGraphicsContext3DProviderWrapper>
         context_provider_wrapper) {
-  bool can_use_source_directly = source->IsTextureBacked();
+  if (source->IsTextureBacked() && !source->IsValid()) {
+    // Cannot export or rasterize a texture-backed image whose GPU context was
+    // lost.
+    return nullptr;
+  }
+
+  bool can_use_source_directly =
+      source->IsTextureBacked() && source->HasDefaultOrientation();
 #if BUILDFLAG(IS_MAC)
   //  On MacOS, if |source| doesn't have SCANOUT usage, it is worth copying it
   //  to a new buffer with the SCANOUT even when |source| is
@@ -74,15 +112,19 @@ scoped_refptr<StaticBitmapImage> ImageBitmapRenderingContext::MakeAccelerated(
   constexpr gpu::SharedImageUsageSet kSharedImageUsageFlags =
       gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT;
 #endif  // BUILDFLAG(IS_LINUX)
+  const gfx::Size target_size = source->PreferredDisplaySize();
+  // GPU rasterization always produces premultiplied output for non-opaque
+  // sources; kUnpremul_SkAlphaType is rejected by Skia GPU surfaces.
+  const SkAlphaType dest_alpha_type =
+      source->GetAlphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType
+                                                    : kPremul_SkAlphaType;
   auto image = AcceleratedStaticBitmapImage::CreateFromRaster(
-      source->Size(), source->GetSharedImageFormat(), source->GetAlphaType(),
+      target_size, source->GetSharedImageFormat(), dest_alpha_type,
       source->GetColorSpace(), source->GetHdrMetadata(),
       context_provider_wrapper, kSharedImageUsageFlags,
-      [&source](cc::PaintCanvas& canvas) {
-        cc::PaintFlags paint;
-        paint.setBlendMode(SkBlendMode::kSrc);
-        canvas.drawImage(source->PaintImageForCurrentFrame(), 0, 0,
-                         SkSamplingOptions(), &paint);
+      [&source, &target_size](cc::PaintCanvas& canvas) {
+        DrawImageWithOrientation(canvas, *source, target_size,
+                                 /*preserve_hdr_values=*/true);
       });
   if (image) {
     image->SetOriginClean(source->OriginClean());
@@ -222,8 +264,9 @@ ImageBitmapRenderingContext::GetImageAndResetInternal() {
   }
   scoped_refptr<StaticBitmapImage> copy_image = image_;
 
-  ResetInternalBitmapToBlackTransparent(copy_image->width(),
-                                        copy_image->height());
+  const gfx::Size reset_size = copy_image->PreferredDisplaySize();
+  ResetInternalBitmapToBlackTransparent(reset_size.width(),
+                                        reset_size.height());
 
   return copy_image;
 }
@@ -367,29 +410,32 @@ ImageBitmapRenderingContext::PrepareSoftwareSharedImage(
     return nullptr;
   }
 
-  sk_sp<SkImage> sk_image = image_->PaintImageForCurrentFrame().GetSwSkImage();
-  if (!sk_image) {
+  const PaintImage paint_image = image_->PaintImageForCurrentFrame();
+  if (!paint_image) {
     return nullptr;
   }
 
-  const gfx::Size size(image_->width(), image_->height());
+  const gfx::Size target_size = image_->PreferredDisplaySize();
 
   SoftwareResource resource =
-      CreateOrRecycleSoftwareResource(size, image_->GetColorSpace());
+      CreateOrRecycleSoftwareResource(target_size, image_->GetColorSpace());
   if (!resource.shared_image) {
     return nullptr;
   }
 
-  SkImageInfo dst_info =
-      SkImageInfo::Make(size.width(), size.height(),
-                        ToClosestSkColorType(resource.shared_image->format()),
-                        kPremul_SkAlphaType, sk_image->refColorSpace());
+  SkImageInfo dst_info = SkImageInfo::Make(
+      target_size.width(), target_size.height(),
+      ToClosestSkColorType(resource.shared_image->format()),
+      kPremul_SkAlphaType, paint_image.GetSkImageInfo().refColorSpace());
 
-  // Copy from SkImage into SharedMemory owned by |resource|.
+  // Copy pixels into SharedMemory owned by `resource`.
   auto dst_mapping = resource.shared_image->Map();
-  if (!sk_image->readPixels(/*context=*/nullptr,
-                            dst_mapping->GetSkPixmapForPlane(0, dst_info), 0,
-                            0)) {
+  if (!dst_mapping) {
+    // Mapping shared memory can fail under memory pressure or lost channel.
+    return nullptr;
+  }
+  const SkPixmap dst_pixmap = dst_mapping->GetSkPixmapForPlane(0, dst_info);
+  if (!image_->ReadPixelsWithOrientation(dst_pixmap)) {
     return nullptr;
   }
 
@@ -433,11 +479,13 @@ ImageBitmapRenderingContext::GetResourceForPushFrame(
     return nullptr;
   }
 
+  const gfx::Size target_size = image->PreferredDisplaySize();
+
   // If the size of the cached provider doesn't match that of the current image
   // (e.g. because it was created for a previous image of a different size),
   // drop it to ensure that it is recreated with the correct size below.
   if (resource_provider_for_offscreen_canvas_ &&
-      resource_provider_for_offscreen_canvas_->Size() != image->Size()) {
+      resource_provider_for_offscreen_canvas_->Size() != target_size) {
     resource_provider_for_offscreen_canvas_.reset();
   }
 
@@ -473,15 +521,14 @@ ImageBitmapRenderingContext::GetResourceForPushFrame(
     if (is_gpu_compositing_enabled) {
       resource_provider_for_offscreen_canvas_ =
           CanvasNon2DResourceProvider::Create(
-              image->Size(), format, alpha_type, color_space, hdr_metadata,
-              SharedGpuContext::ContextProviderWrapper(),
+              target_size, format, alpha_type, color_space, hdr_metadata,
               gpu::SHARED_IMAGE_USAGE_DISPLAY_READ,
               blink::BindOnce(&CanvasRenderingContextHost::NotifyGpuContextLost,
                               WrapWeakPersistent(Host())));
     } else if (static_cast<OffscreenCanvas*>(Host())->HasPlaceholderCanvas()) {
       resource_provider_for_offscreen_canvas_ =
           CanvasNon2DResourceProvider::CreateForSoftwareCompositor(
-              image->Size(), format, alpha_type, color_space, hdr_metadata,
+              target_size, format, alpha_type, color_space, hdr_metadata,
               SharedGpuContext::SharedImageInterfaceProvider(),
               blink::BindOnce(&CanvasRenderingContextHost::NotifyGpuContextLost,
                               WrapWeakPersistent(Host())));
@@ -490,8 +537,6 @@ ImageBitmapRenderingContext::GetResourceForPushFrame(
     Host()->UpdateMemoryUsage();
 
     if (resource_provider_for_offscreen_canvas_.get()) {
-      base::UmaHistogramEnumeration("Blink.Canvas.ResourceProviderType",
-                                    CanvasResourceProviderType::kSharedImage);
       Host()->DidDraw();
     }
   }
@@ -500,13 +545,11 @@ ImageBitmapRenderingContext::GetResourceForPushFrame(
     return nullptr;
   }
 
-  cc::PaintFlags paint_flags;
-  paint_flags.setBlendMode(SkBlendMode::kSrc);
   scoped_refptr<ExportedCanvasResource> resource =
       resource_provider_for_offscreen_canvas_
           ->DoExternalOverdrawAndProduceResource([&](cc::PaintCanvas& canvas) {
-            canvas.drawImage(image->PaintImageForCurrentFrame(), 0, 0,
-                             SkSamplingOptions(), &paint_flags);
+            DrawImageWithOrientation(canvas, *image, target_size,
+                                     /*preserve_hdr_values=*/false);
           });
   should_call_push_frame = true;
   return resource;

@@ -36,10 +36,6 @@ class PersonalContextEligibilityService;
 enum class PersonalContextEligibilityState;
 }  // namespace personal_context
 
-namespace subscription_eligibility {
-class SubscriptionEligibilityService;
-}  // namespace subscription_eligibility
-
 namespace signin {
 class IdentityManager;
 }
@@ -73,8 +69,6 @@ class EntityDataManagerAndroid : public EntityDataManager::Observer {
       consent_auditor::ConsentAuditor* consent_auditor,
       personal_context::PersonalContextEligibilityService*
           personal_context_eligibility_service,
-      subscription_eligibility::SubscriptionEligibilityService*
-          subscription_eligibility_service,
       bool is_off_the_record,
       WalletPassAccessManager* wallet_pass_access_manager,
       EntityDataManager* entity_data_manager);
@@ -191,6 +185,10 @@ class EntityDataManagerAndroid : public EntityDataManager::Observer {
                                  int entity_type,
                                  int record_type) const;
 
+  // Returns true if the editor for `entity_type` must show equally weighted
+  // buttons.
+  bool MustShowEquallyWeightedButtons(JNIEnv* env, int entity_type) const;
+
   // Returns whether the personal context preference is visible.
   bool IsPersonalContextPreferenceVisible(JNIEnv* env);
 
@@ -284,8 +282,6 @@ class EntityDataManagerAndroid : public EntityDataManager::Observer {
   const raw_ptr<consent_auditor::ConsentAuditor> consent_auditor_;
   const raw_ptr<personal_context::PersonalContextEligibilityService>
       personal_context_eligibility_service_;
-  const raw_ptr<subscription_eligibility::SubscriptionEligibilityService>
-      subscription_eligibility_service_;
   const bool is_off_the_record_;
   const raw_ptr<WalletPassAccessManager> wallet_pass_access_manager_;
 

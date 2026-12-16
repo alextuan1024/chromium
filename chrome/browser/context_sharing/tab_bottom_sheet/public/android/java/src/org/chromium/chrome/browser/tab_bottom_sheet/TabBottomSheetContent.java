@@ -91,11 +91,6 @@ public abstract class TabBottomSheetContent implements BottomSheetContent {
     }
 
     @Override
-    public boolean showHandlebar() {
-        return true;
-    }
-
-    @Override
     public int getVerticalScrollOffset() {
         return 0;
     }
@@ -228,7 +223,6 @@ public abstract class TabBottomSheetContent implements BottomSheetContent {
     public boolean coversBottomControls() {
         return ChromeFeatureList.sTabBottomSheet.isEnabled()
                 && ChromeFeatureList.sTabBottomSheetEdgeToEdge.isEnabled()
-                && ChromeFeatureList.sGlicNoWebview.isEnabled()
                 && mCanCoverBottomControlsSupplier.getAsBoolean();
     }
 

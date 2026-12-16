@@ -14,6 +14,12 @@
 // content.
 BASE_DECLARE_FEATURE(kAutofillAllowDefaultPreventedSubmission);
 
+// Clears the last interacted form of every frame in a submitted form,
+// including frames nested in child frames, so that none of these frames
+// submits the form again. Acts as a killswitch where the feature is enabled by
+// default.
+BASE_DECLARE_FEATURE(kAutofillClearLastInteractedFormInAllFramesIos);
+
 // Record form submissions events that are detected in the renderer before they
 // are processed. Act as a killswitch where the feature is enabled by default.
 BASE_DECLARE_FEATURE(kAutofillCountFormSubmissionInRenderer);
@@ -61,12 +67,36 @@ BASE_DECLARE_FEATURE(kAutofillRejectFormSubmissionsWithoutUserGesture);
 // Reports JS errors that occur upon handling form submission in the renderer.
 BASE_DECLARE_FEATURE(kAutofillReportFormSubmissionErrors);
 
+// Kill switch for reporting, from JS, the typed-in forms and fields that become
+// hidden. `kAutofillSubmissionDetectionHiddenFormsIos` gates submitting them in
+// the browser.
+BASE_DECLARE_FEATURE(kAutofillReportHiddenFormsIos);
+
+// Scopes keyboard accessory state and form activity event delivery to the
+// active focused field. Acts as a kill switch.
+BASE_DECLARE_FEATURE(kAutofillScopeFormActivityToFocusedFieldIos);
+
 // Makes the autofill and password infobars sticky on iOS. The sticky infobar
 // sticks there until navigating from an explicit user gesture (e.g. reload or
 // load a new page from the omnibox). This includes the infobar UI and the
 // badge. The badge may remain there after the infobar UI is dismissed from
 // timeout but will be dismissed once navigating from an explicit user gesture.
 BASE_DECLARE_FEATURE(kAutofillStickyInfobarIos);
+
+// Updates the last interacted form with fields that the page adds later.
+BASE_DECLARE_FEATURE(kAutofillSubmissionDetectionFormSnapshotIos);
+
+// Records a submission when the last interacted form becomes hidden.
+BASE_DECLARE_FEATURE(kAutofillSubmissionDetectionHiddenFormsIos);
+
+// Records a submission when an iframe with user edits unloads, and tracks
+// edits in tel, number, email, search, url and <select> fields.
+BASE_DECLARE_FEATURE(kAutofillSubmissionDetectionIframesIos);
+
+// Records a submission when a script navigates the page to a new document, and
+// labels the submissions inferred from form removals after same-document
+// navigations.
+BASE_DECLARE_FEATURE(kAutofillSubmissionDetectionNavigationIos);
 
 // Controls the progressive migration of Autofill and Password suggestion
 // pipelines to BrowserAutofillManager and PasswordAutofillManager on iOS.
@@ -111,14 +141,15 @@ extern const base::FeatureParam<int> kAutofillDocumentFormScanPeriodMs;
 // batching.
 BASE_DECLARE_FEATURE(kAutofillThrottleDocumentFormScanForceFirstScanIos);
 
-// Track password fields mutations to determine if an input had been a password
-// in its lifetime. It is used as a killswitch.
-BASE_DECLARE_FEATURE(kAutofillTrackPasswordFieldsIos);
-
 // Throttles the filtered document form scanning done for taking a snapshot of
 // specific forms on the spot. Throttles with scheduled batches.
 BASE_DECLARE_FEATURE(kAutofillThrottleFilteredDocumentFormScanIos);
 extern const base::FeatureParam<int> kAutofillFilteredDocumentFormScanPeriodMs;
+
+// Routes Autofill form activity (`focus`, `blur`, `input`, `change`) and user
+// gesture verification through `web::InputEventManager` instead of trusting
+// renderer `evt.isTrusted` or tab-global `is_user_interacting()`.
+BASE_DECLARE_FEATURE(kAutofillUseInputEventManager);
 
 // Returns true if Autofill suggestions are routed through
 // `BrowserAutofillManager` and `AutofillSuggestionControllerIOS`.

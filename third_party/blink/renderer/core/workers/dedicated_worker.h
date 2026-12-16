@@ -12,6 +12,7 @@
 #include "base/gtest_prod_util.h"
 #include "base/memory/scoped_refptr.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "services/network/public/mojom/content_security_policy.mojom-blink-forward.h"
 #include "third_party/blink/public/common/loader/worker_main_script_load_parameters.h"
 #include "third_party/blink/public/common/permissions_policy/document_policy.h"
@@ -38,6 +39,10 @@
 #include "third_party/blink/renderer/platform/wtf/forward.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "v8/include/v8-inspector.h"
+
+namespace net {
+class HttpResponseHeaders;
+}  // namespace net
 
 namespace blink {
 
@@ -68,7 +73,7 @@ class CORE_EXPORT DedicatedWorker final
   USING_PRE_FINALIZER(DedicatedWorker, Dispose);
 
  public:
-  static DedicatedWorker* Create(ExecutionContext*,
+  static DedicatedWorker* Create(ScriptState*,
                                  const V8UnionTrustedScriptURLOrUSVString* url,
                                  const WorkerOptions*,
                                  ExceptionState&);
@@ -121,7 +126,8 @@ class CORE_EXPORT DedicatedWorker final
           browser_interface_broker,
       CrossVariantMojoRemote<mojom::blink::DedicatedWorkerHostInterfaceBase>
           dedicated_worker_host,
-      const WebSecurityOrigin& origin) override;
+      const WebSecurityOrigin& origin,
+      const DevToolsWorkerToken& devtools_worker_token) override;
   void OnScriptLoadStarted(
       std::unique_ptr<WorkerMainScriptLoadParameters>
           worker_main_script_load_params,
@@ -156,7 +162,10 @@ class CORE_EXPORT DedicatedWorker final
 
  private:
   friend class DedicatedWorkerEarlyAbortTest;
+  friend class DedicatedWorkerPermissionsPolicyTest;
   FRIEND_TEST_ALL_PREFIXES(DedicatedWorkerTest, TopLevelFrameSecurityOrigin);
+  FRIEND_TEST_ALL_PREFIXES(DedicatedWorkerTest,
+                           PermissionsPolicyInWorkerGlobalScope);
 
   // Starts the worker.
   void Start();
@@ -173,10 +182,12 @@ class CORE_EXPORT DedicatedWorker final
           dip_reporting_observer);
   std::unique_ptr<GlobalScopeCreationParams> CreateGlobalScopeCreationParams(
       const KURL& script_url,
+      const KURL& final_response_url,
       mojo::PendingReceiver<mojom::blink::ReportingObserver>
           coep_reporting_observer,
       mojo::PendingReceiver<mojom::blink::ReportingObserver>
-          dip_reporting_observer);
+          dip_reporting_observer,
+      const net::HttpResponseHeaders* response_headers);
 
   scoped_refptr<WebWorkerFetchContext> CreateWebWorkerFetchContext();
   // May return nullptr.
@@ -189,6 +200,10 @@ class CORE_EXPORT DedicatedWorker final
   // renderer process, and passed to the browser. This must be initialized
   // before |context_proxy_|.
   blink::DedicatedWorkerToken token_;
+
+  // The token that identifies this worker to DevTools. The browser process
+  // sends it in OnWorkerHostCreated().
+  std::optional<DevToolsWorkerToken> devtools_worker_token_;
 
   const KURL script_request_url_;
   Member<const WorkerOptions> options_;
@@ -220,6 +235,9 @@ class CORE_EXPORT DedicatedWorker final
   // The origin used by this dedicated worker on the renderer side, calculated
   // from the browser side.
   scoped_refptr<SecurityOrigin> origin_;
+
+  // The permissions policy parsed from the 'allow' member of WorkerOptions.
+  network::ParsedPermissionsPolicy parsed_allow_parameter_;
 };
 
 }  // namespace blink

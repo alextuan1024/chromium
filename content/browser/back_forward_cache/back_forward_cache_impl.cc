@@ -85,9 +85,14 @@ const base::FeatureParam<int> kBackForwardCacheSizeCacheSize{
 const base::FeatureParam<int> kBackForwardCacheSizeForegroundCacheSize{
     &kBackForwardCacheSize, "foreground_cache_size", 0};
 
-// Feature that controls if the BFCache reacts to memory pressure.
-BASE_FEATURE(kBFCachePerformanceManagerPolicy,
-             base::FEATURE_ENABLED_BY_DEFAULT);
+// Overrides the cache size limits on memory pressure.
+BASE_FEATURE(kBackForwardCacheSizeOnMemoryPressure,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+// The number of entries to keep on both moderate and critical memory pressure,
+// regardless of the visibility. Capped to the regular cache size. If negative,
+// which is the default, memory pressure doesn't prune the cache.
+const base::FeatureParam<int> kBackForwardCacheSizeOnMemoryPressureCacheSize{
+    &kBackForwardCacheSizeOnMemoryPressure, "cache_size", -1};
 
 namespace {
 
@@ -558,45 +563,11 @@ void MarkNoWithMultipleFeatures(BackForwardCacheCanStoreDocumentResult* result,
   DCHECK(features == features_added);
 }
 
-// The foregrounded tab's cache limit on moderate memory pressure. The negative
-// value means no limit.
-int ForegroundCacheSizeOnModeratePressure() {
-  static constexpr base::FeatureParam<int>
-      foreground_cache_size_on_moderate_pressure{
-          &kBFCachePerformanceManagerPolicy,
-          "foreground_cache_size_on_moderate_pressure", 3};
-  return foreground_cache_size_on_moderate_pressure.Get();
-}
-
-// The backgrounded tab's cache limit on moderate memory pressure. The negative
-// value means no limit.
-int BackgroundCacheSizeOnModeratePressure() {
-  static constexpr base::FeatureParam<int>
-      background_cache_size_on_moderate_pressure{
-          &kBFCachePerformanceManagerPolicy,
-          "background_cache_size_on_moderate_pressure", 1};
-  return background_cache_size_on_moderate_pressure.Get();
-}
-
-// The foregrounded tab's cache limit on critical memory pressure. The negative
-// value means no limit.
-int ForegroundCacheSizeOnCriticalPressure() {
-  static constexpr base::FeatureParam<int>
-      foreground_cache_size_on_critical_pressure{
-          &kBFCachePerformanceManagerPolicy,
-          "foreground_cache_size_on_critical_pressure", 0};
-  return foreground_cache_size_on_critical_pressure.Get();
-}
-
-// The backgrounded tab's cache limit on critical memory pressure. The negative
-// value means no limit.
-int BackgroundCacheSizeOnCriticalPressure() {
-  static constexpr base::FeatureParam<int>
-      background_cache_size_on_critical_pressure{
-          &kBFCachePerformanceManagerPolicy,
-          "background_cache_size_on_critical_pressure", 0};
-  return background_cache_size_on_critical_pressure.Get();
-}
+// Cache limits under memory pressure.
+constexpr size_t kForegroundCacheSizeOnModeratePressure = 3;
+constexpr size_t kBackgroundCacheSizeOnModeratePressure = 1;
+constexpr size_t kForegroundCacheSizeOnCriticalPressure = 0;
+constexpr size_t kBackgroundCacheSizeOnCriticalPressure = 0;
 
 }  // namespace
 
@@ -723,6 +694,14 @@ BackForwardCacheImpl::BackForwardCacheImpl(WebContentsImpl& web_contents)
       max_cache_size_(GetDefaultMaxCacheSize()),
       baseline_max_cache_size_(GetDefaultMaxCacheSize()),
       max_foreground_cache_size_(GetDefaultMaxForegroundCacheSize()),
+      // The unregister check is disabled because on Android, browser tests do
+      // not run the full browser shutdown, so some WebContents (and their
+      // BackForwardCacheImpl) can outlive the MemoryConsumerRegistry.
+      memory_consumer_registration_(
+          kMemoryConsumerName,
+          kBackForwardCacheTraits,
+          this,
+          base::MemoryConsumerRegistration::CheckUnregister::kDisabled),
       weak_factory_(this) {
   BrowserContext* browser_context = web_contents.GetBrowserContext();
   should_allow_storing_pages_with_cache_control_no_store_ =
@@ -734,16 +713,8 @@ BackForwardCacheImpl::BackForwardCacheImpl(WebContentsImpl& web_contents)
       GetCacheControlNoStoreLevel() >
           CacheControlNoStoreExperimentLevel::kDoNotStore;
 
-  if (base::FeatureList::IsEnabled(kBFCachePerformanceManagerPolicy)) {
-    // The unregister check is disabled because on Android, browser tests do
-    // not run the full browser shutdown, so some WebContents (and their
-    // BackForwardCacheImpl) can outlive the MemoryConsumerRegistry.
-    memory_consumer_registration_.emplace(
-        kMemoryConsumerName, kBackForwardCacheTraits, this,
-        base::MemoryConsumerRegistration::CheckUnregister::kDisabled);
-    if (IsStatefulMemoryPressureEnabled()) {
-      max_cache_size_ = GetTargetCacheSize();
-    }
+  if (IsStatefulMemoryPressureEnabled()) {
+    max_cache_size_ = GetTargetCacheSize();
   }
 }
 
@@ -1287,9 +1258,13 @@ void BackForwardCacheImpl::NotRestoredReasonBuilder::
     // evicted.
     // TODO(crbug.com/406420935): Freeze the worker instead of blocking BFCache.
 
-    // If rfh is already in BFCache then we are evicting it and there is no need
-    // to check if it's the last active client.
-    if (!rfh->IsInBackForwardCache()) {
+    // If the page is already in BFCache then we are checking eligibility or
+    // evicting it and there is no need to check if it's the last active client.
+    // Check `root_rfh_` rather than `rfh` because pending-deletion subframes
+    // may not be in `kInBackForwardCache` state, and `CanRestoreEntry()` must
+    // not trigger `EvictBFCachedClientsIfLastActive()` on an already-BFCached
+    // page.
+    if (!root_rfh_->IsInBackForwardCache()) {
       SharedWorkerServiceImpl* service = static_cast<SharedWorkerServiceImpl*>(
           rfh->GetStoragePartition()->GetSharedWorkerService());
       if (service && service->EvictBFCachedClientsIfLastActive(rfh)) {
@@ -1475,6 +1450,13 @@ size_t BackForwardCacheImpl::EnforceCacheSizeLimitInternal(
   using NotRestoredReason = BackForwardCacheMetrics::NotRestoredReason;
   using Level = BackForwardCachePrioritizedEntryExperimentLevel;
 
+  NavigationRequest* in_flight_request =
+      web_contents_->GetPrimaryFrameTree().root()->navigation_request();
+  RenderFrameHostImpl* restoring_rfh =
+      in_flight_request
+          ? in_flight_request->GetRenderFrameHostRestoredFromBackForwardCache()
+          : nullptr;
+
   size_t count = 0;
   bool did_evict_any_entry = false;
   auto prioritized_level = GetBackForwardCachePrioritizedEntryExperimentLevel();
@@ -1494,6 +1476,11 @@ size_t BackForwardCacheImpl::EnforceCacheSizeLimitInternal(
     RenderFrameHostImpl* rfh = stored_entry->render_frame_host();
     // Skip the entry if it's already evicted.
     if (rfh->is_evicted_from_back_forward_cache()) {
+      continue;
+    }
+    // Skip the entry if an in-flight navigation is currently restoring it, so
+    // cache-size pruning never cancels or restarts an active BFCache restore.
+    if (rfh == restoring_rfh) {
       continue;
     }
     // Skip the entry if it doesn't have foregrounded progress and the eviction
@@ -1534,6 +1521,8 @@ size_t BackForwardCacheImpl::EnforceCacheSizeLimitInternal(
   if (
       // the prioritized entry is set
       prioritized_entry_ != entries_.end() &&
+      // it is not currently being restored by an in-flight navigation
+      prioritized_entry_->get()->render_frame_host() != restoring_rfh &&
       // the cache limit is 0 (e.g. due to critical memory pressure)
       limit == 0 &&
       // the level is `prioritize-unless-should-clear-all-and-no-eviction`
@@ -1788,9 +1777,9 @@ BackForwardCacheImpl::GetEntriesForRenderViewHostImpl(
 
 base::expected<BackForwardCacheImpl::Entry*,
                BackForwardCacheImpl::GetEntryFailureCase>
-BackForwardCacheImpl::GetOrEvictEntry(int navigation_entry_id) {
+BackForwardCacheImpl::FindNonEvictedEntry(int navigation_entry_id) {
   auto matching_entry = std::ranges::find(
-      entries_, navigation_entry_id, [](std::unique_ptr<Entry>& entry) {
+      entries_, navigation_entry_id, [](const std::unique_ptr<Entry>& entry) {
         return entry->render_frame_host()->nav_entry_id();
       });
 
@@ -1805,6 +1794,20 @@ BackForwardCacheImpl::GetOrEvictEntry(int navigation_entry_id) {
     return base::unexpected(
         BackForwardCacheImpl::GetEntryFailureCase::kEntryEvictedBefore);
   }
+
+  return (*matching_entry).get();
+}
+
+base::expected<BackForwardCacheImpl::Entry*,
+               BackForwardCacheImpl::GetEntryFailureCase>
+BackForwardCacheImpl::GetOrEvictEntry(int navigation_entry_id) {
+  base::expected<Entry*, GetEntryFailureCase> entry =
+      FindNonEvictedEntry(navigation_entry_id);
+  if (!entry.has_value()) {
+    return base::unexpected(entry.error());
+  }
+
+  auto* render_frame_host = (*entry)->render_frame_host();
 
   // If we are in the experiments to allow pages with cache-control:no-store
   // in back/forward cache and the page has cache-control:no-store, we should
@@ -1822,7 +1825,20 @@ BackForwardCacheImpl::GetOrEvictEntry(int navigation_entry_id) {
         BackForwardCacheImpl::GetEntryFailureCase::kEntryIneligibleAndEvicted);
   }
 
-  return (*matching_entry).get();
+  return *entry;
+}
+
+bool BackForwardCacheImpl::CanRestoreEntry(int navigation_entry_id) {
+  base::expected<Entry*, GetEntryFailureCase> entry =
+      FindNonEvictedEntry(navigation_entry_id);
+  if (!entry.has_value()) {
+    return false;
+  }
+
+  return GetCurrentBackForwardCacheEligibility(
+             (*entry)->render_frame_host(),
+             /*is_becoming_forward_entry=*/false)
+      .CanRestore();
 }
 
 bool BackForwardCacheImpl::HasPotentiallyMatchingEntry(
@@ -1955,14 +1971,9 @@ void BackForwardCacheImpl::OnReleaseMemory() {
   }
 
   // Determine the cache size depending on the visibility.
-  int cache_size = GetConfiguredPressureLimit(memory_limit());
+  size_t cache_size = GetConfiguredPressureLimit(memory_limit());
   BackForwardCache::NotRestoredReason reason =
       GetPressureReason(memory_limit());
-
-  // Do not flush BFCache if cache_size is negative (such as -1).
-  if (cache_size < 0) {
-    return;
-  }
 
   // Do not flush the BFCache if there's a pending navigation as this could
   // stop it.
@@ -1989,21 +2000,24 @@ void BackForwardCacheImpl::OnReleaseMemory() {
 }
 
 bool BackForwardCacheImpl::IsStatefulMemoryPressureEnabled() const {
-  return base::FeatureList::IsEnabled(kBFCachePerformanceManagerPolicy) &&
-         base::ShouldUseStatefulMemoryPressure(kMemoryConsumerName);
+  return base::ShouldUseStatefulMemoryPressure(kMemoryConsumerName);
 }
 
-int BackForwardCacheImpl::GetConfiguredPressureLimit(base::MemoryLimit limit) {
+size_t BackForwardCacheImpl::GetConfiguredPressureLimit(
+    base::MemoryLimit limit) {
+  CHECK(limit <= base::MemoryLimit::ModeratePressureThreshold());
+  if (base::FeatureList::IsEnabled(kBackForwardCacheSizeOnMemoryPressure)) {
+    int cache_size = kBackForwardCacheSizeOnMemoryPressureCacheSize.Get();
+    return cache_size < 0 ? baseline_max_cache_size_
+                          : static_cast<size_t>(cache_size);
+  }
   bool is_visible = IsVisible();
   if (limit <= base::MemoryLimit::CriticalPressureThreshold()) {
-    return is_visible ? ForegroundCacheSizeOnCriticalPressure()
-                      : BackgroundCacheSizeOnCriticalPressure();
+    return is_visible ? kForegroundCacheSizeOnCriticalPressure
+                      : kBackgroundCacheSizeOnCriticalPressure;
   }
-  if (limit <= base::MemoryLimit::ModeratePressureThreshold()) {
-    return is_visible ? ForegroundCacheSizeOnModeratePressure()
-                      : BackgroundCacheSizeOnModeratePressure();
-  }
-  return -1;
+  return is_visible ? kForegroundCacheSizeOnModeratePressure
+                    : kBackgroundCacheSizeOnModeratePressure;
 }
 
 BackForwardCacheMetrics::NotRestoredReason
@@ -2021,21 +2035,12 @@ size_t BackForwardCacheImpl::GetTargetCacheSize() {
     return baseline_max_cache_size_;
   }
 
-  int cache_size = GetConfiguredPressureLimit(memory_limit());
-  if (cache_size < 0) {
-    return baseline_max_cache_size_;
-  }
-
-  return std::min(static_cast<size_t>(cache_size), baseline_max_cache_size_);
+  return std::min(GetConfiguredPressureLimit(memory_limit()),
+                  baseline_max_cache_size_);
 }
 
 void BackForwardCacheImpl::EnforceMemoryPressureLimit() {
   if (memory_limit() > base::MemoryLimit::ModeratePressureThreshold()) {
-    return;
-  }
-
-  int cache_size = GetConfiguredPressureLimit(memory_limit());
-  if (cache_size < 0) {
     return;
   }
 

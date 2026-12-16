@@ -14,7 +14,11 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -24,13 +28,17 @@ import static org.chromium.ui.base.ClipboardImpl.CHROME_WEB_CUSTOM_DATA_MIME_TYP
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentProvider;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PersistableBundle;
@@ -39,6 +47,7 @@ import android.os.TransactionTooLargeException;
 import android.provider.OpenableColumns;
 import android.text.SpannableString;
 import android.text.style.RelativeSizeSpan;
+import android.view.textclassifier.TextClassifier;
 import android.widget.TextView;
 
 import androidx.annotation.StringRes;
@@ -54,9 +63,7 @@ import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
-import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
-import org.robolectric.fakes.BaseCursor;
 import org.robolectric.shadows.ShadowContentResolver;
 import org.robolectric.shadows.ShadowToast;
 
@@ -75,7 +82,10 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileWriter;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Tests logic in the Clipboard class. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -84,7 +94,9 @@ public class ClipboardTest {
 
     @Mock private Context mMockContext;
     @Mock private PackageManager mMockPm;
+    @Mock private ClipDescription mMockClipDescription;
     @Mock private ClipboardManager mMockClipboardManager;
+    @Mock private Clipboard.Natives mMockClipboardNatives;
     @Mock private ContentResolver mMockContentResolver;
     @Mock private AssetFileDescriptor mMockAssetFileDescriptor;
     @Captor private ArgumentCaptor<ClipData> mClipDataCaptor;
@@ -95,6 +107,7 @@ public class ClipboardTest {
     private ClipboardImpl mClipboard;
     private Context mRealContext;
     private String mPackageName;
+    private final Set<Uri> mMockFileUris = new HashSet<>();
 
     @Before
     public void setup() {
@@ -199,6 +212,114 @@ public class ClipboardTest {
     }
 
     @Test
+    public void testClipboardCopyUrlsToClipboard_singleUrl() {
+        mClipboard.overrideClipboardManagerForTesting(mMockClipboardManager);
+
+        GURL url = JUnitTestGURLs.SEARCH_URL;
+        mClipboard.copyUrlsToClipboard(List.of(url), /* isSensitive= */ false, "Link copied");
+
+        verify(mMockClipboardManager).setPrimaryClip(mClipDataCaptor.capture());
+        ClipData clip = mClipDataCaptor.getValue();
+        assertEquals("url", clip.getDescription().getLabel());
+        assertEquals(1, clip.getItemCount());
+        assertEquals(url.getSpec(), clip.getItemAt(0).getText());
+        assertNull(clip.getDescription().getExtras());
+    }
+
+    @Test
+    public void testClipboardCopyUrlsToClipboard_sensitive() {
+        mClipboard.overrideClipboardManagerForTesting(mMockClipboardManager);
+
+        mClipboard.copyUrlsToClipboard(
+                List.of(JUnitTestGURLs.SEARCH_URL), /* isSensitive= */ true, "Link copied");
+        mClipboard.copyUrlsToClipboard(
+                List.of(JUnitTestGURLs.SEARCH_URL, JUnitTestGURLs.EXAMPLE_URL),
+                /* isSensitive= */ true,
+                "Links copied");
+
+        verify(mMockClipboardManager, Mockito.times(2)).setPrimaryClip(mClipDataCaptor.capture());
+        for (ClipData clip : mClipDataCaptor.getAllValues()) {
+            PersistableBundle extras = clip.getDescription().getExtras();
+            assertNotNull(extras);
+            assertTrue(extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE));
+        }
+    }
+
+    @Test
+    @Config(shadows = ShadowToast.class)
+    public void testClipboardCopyUrlsToClipboard_toast() {
+        mClipboard.overrideClipboardManagerForTesting(mMockClipboardManager);
+
+        mClipboard.copyUrlsToClipboard(
+                List.of(JUnitTestGURLs.SEARCH_URL),
+                /* isSensitive= */ false,
+                /* toastText= */ null);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertNull(ShadowToast.getLatestToast());
+
+        mClipboard.copyUrlsToClipboard(
+                List.of(JUnitTestGURLs.SEARCH_URL, JUnitTestGURLs.EXAMPLE_URL),
+                /* isSensitive= */ false,
+                "Links copied");
+        RobolectricUtil.runAllBackgroundAndUi();
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+            assertNotNull(ShadowToast.getLatestToast());
+            TextView view = (TextView) ShadowToast.getLatestToast().getView();
+            assertEquals("Links copied", view.getText().toString());
+        } else {
+            assertNull(ShadowToast.getLatestToast());
+        }
+    }
+
+    @Test
+    @EnableFeatures(UiAndroidFeatures.CLIPBOARD_CONFUSED_DEPUTY_DEFENSE_TEXT)
+    public void testClipboardCopyUrlsToClipboard_multipleUrls() {
+        mClipboard.overrideClipboardManagerForTesting(mMockClipboardManager);
+
+        GURL url1 = JUnitTestGURLs.SEARCH_URL;
+        GURL url2 = JUnitTestGURLs.EXAMPLE_URL;
+        mClipboard.copyUrlsToClipboard(
+                List.of(url1, url2), /* isSensitive= */ false, "Links copied");
+
+        verify(mMockClipboardManager).setPrimaryClip(mClipDataCaptor.capture());
+        ClipData clip = mClipDataCaptor.getValue();
+        assertEquals("urls", clip.getDescription().getLabel());
+        assertTrue(clip.getDescription().hasMimeType("text/uri-list"));
+        assertTrue(clip.getDescription().hasMimeType("text/plain"));
+        assertEquals(1, clip.getItemCount());
+        assertEquals(url1.getSpec() + "\n" + url2.getSpec(), clip.getItemAt(0).getText());
+        assertNull(clip.getDescription().getExtras());
+
+        when(mMockClipboardManager.getPrimaryClip()).thenReturn(clip);
+        when(mMockClipboardManager.getPrimaryClipDescription()).thenReturn(clip.getDescription());
+        assertTrue(mClipboard.hasUrl());
+        verify(mMockClipboardManager, never()).getPrimaryClip();
+        assertEquals(url1.getSpec(), mClipboard.getUrl());
+    }
+
+    @Test
+    @EnableFeatures(UiAndroidFeatures.CLIPBOARD_CONFUSED_DEPUTY_DEFENSE_TEXT)
+    public void testHasUrl_allowsExternalSingleUriListClip() {
+        mClipboard.overrideClipboardManagerForTesting(mMockClipboardManager);
+
+        ClipData clip =
+                new ClipData(
+                        "url",
+                        new String[] {"text/uri-list", "text/plain"},
+                        new ClipData.Item(JUnitTestGURLs.EXAMPLE_URL.getSpec()));
+        ClipDescription description = spy(clip.getDescription());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            doReturn(ClipDescription.CLASSIFICATION_COMPLETE)
+                    .when(description)
+                    .getClassificationStatus();
+            doReturn(1.0f).when(description).getConfidenceScore(TextClassifier.TYPE_URL);
+        }
+        lenient().when(mMockClipboardManager.getPrimaryClip()).thenReturn(clip);
+        when(mMockClipboardManager.getPrimaryClipDescription()).thenReturn(description);
+        assertTrue(mClipboard.hasUrl());
+    }
+
+    @Test
     public void testHasCoercedTextCanGetUrl() {
         Clipboard clipboard = Clipboard.getInstance();
         ClipboardManager clipboardManager = Mockito.mock(ClipboardManager.class);
@@ -240,6 +361,8 @@ public class ClipboardTest {
 
         ClipData clipData = ClipData.newPlainText("label", "text");
         when(mMockClipboardManager.getPrimaryClip()).thenReturn(clipData);
+        when(mMockClipboardManager.getPrimaryClipDescription())
+                .thenReturn(clipData.getDescription());
         assertFalse(clipboard.hasFilenames());
         assertEquals(0, clipboard.getFilenames().length);
 
@@ -248,6 +371,8 @@ public class ClipboardTest {
         registerMockFileUri(file1);
         clipData = ClipData.newUri(cr, "label", Uri.parse(file1));
         when(mMockClipboardManager.getPrimaryClip()).thenReturn(clipData);
+        when(mMockClipboardManager.getPrimaryClipDescription())
+                .thenReturn(clipData.getDescription());
         assertTrue(clipboard.hasFilenames());
         String[][] filenames = clipboard.getFilenames();
         assertEquals(1, filenames.length);
@@ -257,6 +382,8 @@ public class ClipboardTest {
 
         clipData = createTwoFilesClipData();
         when(mMockClipboardManager.getPrimaryClip()).thenReturn(clipData);
+        when(mMockClipboardManager.getPrimaryClipDescription())
+                .thenReturn(clipData.getDescription());
         assertTrue(clipboard.hasFilenames());
         assertTwoFilesReturned(clipboard.getFilenames());
     }
@@ -269,6 +396,8 @@ public class ClipboardTest {
 
         ClipData clipData = createTwoFilesClipData();
         when(mMockClipboardManager.getPrimaryClip()).thenReturn(clipData);
+        when(mMockClipboardManager.getPrimaryClipDescription())
+                .thenReturn(clipData.getDescription());
 
         // Allowed.
         ProviderInfo otherAppInfo = createProviderInfo("com.other.app", Process.myUid() + 1);
@@ -510,16 +639,64 @@ public class ClipboardTest {
         stub.doNothing().when(mMockClipboardManager).setPrimaryClip(any(ClipData.class));
     }
 
+    private static class FakeFileContentProvider extends ContentProvider {
+        private final Set<Uri> mRegisteredUris;
+
+        FakeFileContentProvider(Set<Uri> registeredUris) {
+            mRegisteredUris = registeredUris;
+        }
+
+        @Override
+        public boolean onCreate() {
+            return true;
+        }
+
+        @Override
+        public Cursor query(
+                Uri uri,
+                String[] projection,
+                String selection,
+                String[] selectionArgs,
+                String sortOrder) {
+            if (!mRegisteredUris.contains(uri)) return null;
+            MatrixCursor cursor =
+                    new MatrixCursor(
+                            new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
+            cursor.addRow(new Object[] {null, 0L});
+            return cursor;
+        }
+
+        @Override
+        public String getType(Uri uri) {
+            return null;
+        }
+
+        @Override
+        public Uri insert(Uri uri, ContentValues values) {
+            return null;
+        }
+
+        @Override
+        public int delete(Uri uri, String selection, String[] selectionArgs) {
+            return 0;
+        }
+
+        @Override
+        public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+            return 0;
+        }
+    }
+
     private void registerMockFileUri(String uriString) {
-        ContentResolver cr = ContextUtils.getApplicationContext().getContentResolver();
-        ShadowContentResolver shadowContentResolver = Shadows.shadowOf(cr);
-
-        BaseCursor mockCursor = Mockito.mock(BaseCursor.class);
-        when(mockCursor.moveToFirst()).thenReturn(true);
-        when(mockCursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)).thenReturn(0);
-        when(mockCursor.getColumnIndex(OpenableColumns.SIZE)).thenReturn(1);
-
-        shadowContentResolver.setCursor(Uri.parse(uriString), mockCursor);
+        Uri uri = Uri.parse(uriString);
+        String authority = uri.getAuthority();
+        mMockFileUris.add(uri);
+        FakeFileContentProvider provider = new FakeFileContentProvider(mMockFileUris);
+        ProviderInfo providerInfo = new ProviderInfo();
+        int atIndex = authority.lastIndexOf('@');
+        providerInfo.authority = atIndex == -1 ? authority : authority.substring(atIndex + 1);
+        provider.attachInfo(mRealContext, providerInfo);
+        ShadowContentResolver.registerProviderInternal(authority, provider);
     }
 
     private void assertTextFromLatestToast(@StringRes int strRes) {
@@ -629,5 +806,72 @@ public class ClipboardTest {
         assertNull(mClipboard.getCoercedText());
         assertNull(mClipboard.getCustomClipData(CHROME_WEB_CUSTOM_DATA_MIME_TYPE));
         assertFalse(mClipboard.setClipboardText(Map.of(MIMETYPE_TEXT_HTML, HTML_TEXT)));
+    }
+
+    @Test
+    public void testOnPrimaryClipChangedIgnoresPreExistingAndDuplicateClipTimestamps() {
+        ClipboardJni.setInstanceForTesting(mMockClipboardNatives);
+        long nativeClipboard = 0x1234L;
+        long initialTimestamp = 1000L;
+        when(mMockClipboardManager.getPrimaryClipDescription()).thenReturn(mMockClipDescription);
+        when(mMockClipDescription.getTimestamp()).thenReturn(initialTimestamp);
+        when(mMockClipboardNatives.getLastModifiedTimeToJavaTime(nativeClipboard)).thenReturn(0L);
+
+        ClipboardImpl clipboard = new ClipboardImpl(mMockClipboardManager);
+        clipboard.setNativePtr(nativeClipboard);
+
+        // A delayed callback (e.g., Android 12+ TextClassifier update) for the clip that was
+        // already present when native attached must not spuriously bump the sequence number.
+        clipboard.onPrimaryClipChanged();
+        verify(mMockClipboardNatives, never()).getLastModifiedTimeToJavaTime(nativeClipboard);
+        verify(mMockClipboardNatives, never()).clearLocalOnlyFormats(nativeClipboard);
+        verify(mMockClipboardNatives, never()).onPrimaryClipChanged(nativeClipboard);
+
+        // Regaining window focus still invalidates native when native's last-modified time lags
+        // behind the clip timestamp.
+        clipboard.onWindowFocusChanged(true);
+        verify(mMockClipboardNatives).clearLocalOnlyFormats(nativeClipboard);
+        verify(mMockClipboardNatives)
+                .onPrimaryClipTimestampInvalidated(nativeClipboard, initialTimestamp);
+
+        clearInvocations(mMockClipboardNatives);
+
+        // A genuinely newer clip notifies native once; a duplicate callback with the same
+        // timestamp is ignored even if native's last-modified time has not advanced.
+        long newerTimestamp = 2000L;
+        when(mMockClipDescription.getTimestamp()).thenReturn(newerTimestamp);
+        clipboard.onPrimaryClipChanged();
+        verify(mMockClipboardNatives).clearLocalOnlyFormats(nativeClipboard);
+        verify(mMockClipboardNatives).onPrimaryClipChanged(nativeClipboard);
+
+        clearInvocations(mMockClipboardNatives);
+
+        clipboard.onPrimaryClipChanged();
+        verify(mMockClipboardNatives, never()).getLastModifiedTimeToJavaTime(nativeClipboard);
+        verify(mMockClipboardNatives, never()).clearLocalOnlyFormats(nativeClipboard);
+        verify(mMockClipboardNatives, never()).onPrimaryClipChanged(nativeClipboard);
+    }
+
+    @Test
+    public void testOnPrimaryClipChangedWithNullDescriptionNotifiesUnavailable() {
+        ClipboardJni.setInstanceForTesting(mMockClipboardNatives);
+        long nativeClipboard = 0x1234L;
+        when(mMockClipboardNatives.getLastModifiedTimeToJavaTime(nativeClipboard))
+                .thenReturn(1000L);
+
+        ClipboardImpl clipboard = new ClipboardImpl(mMockClipboardManager);
+        clipboard.setNativePtr(nativeClipboard);
+
+        when(mMockClipboardManager.getPrimaryClipDescription()).thenReturn(null);
+        clipboard.onPrimaryClipChanged();
+        verify(mMockClipboardNatives).onPrimaryClipUnavailable(nativeClipboard, true);
+        verify(mMockClipboardNatives, never()).onPrimaryClipChanged(nativeClipboard);
+        verify(mMockClipboardNatives, never()).clearLocalOnlyFormats(nativeClipboard);
+
+        when(mMockClipboardManager.getPrimaryClipDescription()).thenReturn(mMockClipDescription);
+        when(mMockClipDescription.getTimestamp()).thenReturn(1500L);
+        clipboard.onWindowFocusChanged(true);
+        verify(mMockClipboardNatives).clearLocalOnlyFormats(nativeClipboard);
+        verify(mMockClipboardNatives).onPrimaryClipTimestampInvalidated(nativeClipboard, 1500L);
     }
 }

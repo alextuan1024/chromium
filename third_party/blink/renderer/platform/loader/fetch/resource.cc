@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cassert>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
 
@@ -38,6 +39,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/default_clock.h"
 #include "build/build_config.h"
+#include "net/cookies/site_for_cookies.h"
 #include "services/network/public/mojom/fetch_api.mojom-blink.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/scheme_registry.h"
@@ -61,11 +63,14 @@
 #include "third_party/blink/renderer/platform/loader/fetch/resource_load_timing.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_loader.h"
 #include "third_party/blink/renderer/platform/loader/fetch/url_loader/background_response_processor.h"
+#include "third_party/blink/renderer/platform/network/http_names.h"
 #include "third_party/blink/renderer/platform/network/http_parsers.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/wtf/math_extras.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
+#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/format.h"
 #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
@@ -97,6 +102,11 @@ BASE_FEATURE(kPreventAllCrossTargetWorldReuse,
 // Feature that prevents resources from being reused if the Service Worker skip
 // policy differs between the existing and new requests.
 BASE_FEATURE(kPreventDifferentSkipServiceWorkerResourceReuse,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Feature that prevents resources from being reused if the site for cookies
+// differs between the existing and new requests.
+BASE_FEATURE(kPreventDifferentSiteForCookiesResourceReuse,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 String GetAsAttributeFromResourceType(ResourceType type) {
@@ -200,12 +210,24 @@ constexpr base::MemoryConsumerTraits kResourceTraits(
     base::MemoryConsumerTraits::InformationRetention::kLossless,
     // Pruning runs synchronously on the renderer thread.
     base::MemoryConsumerTraits::ExecutionType::kSynchronous,
+    // TODO(crbug.com/441951621): Split into per-subclass traits (or register
+    // only on subclasses that override DestroyDecodedDataIfPossible()) so
+    // ImageResource and ScriptResource use kNativeHeap while
+    // CSSStyleSheetResource uses kV8Heap.
     // Holds references managed by Blink Oilpan GC.
-    base::MemoryConsumerTraits::ReleaseGCReferences::kYes,
+    base::MemoryConsumerTraits::MemoryType::kV8Heap,
     // Does not maintain a lasting memory limit; performs one-time eviction.
     base::MemoryConsumerTraits::IsStateful::kNo,
     // Re-decoding from the encoded payload is computationally expensive.
     base::MemoryConsumerTraits::RecreateMemoryCost::kExpensive);
+
+String EffectiveUserAgent(const ResourceRequestHead& request) {
+  const AtomicString& header = request.HttpHeaderField(http_names::kUserAgent);
+  if (!header.IsNull()) {
+    return header;
+  }
+  return request.ContentUserAgent();
+}
 
 }  // namespace
 
@@ -973,6 +995,16 @@ Resource::MatchStatus Resource::CanReuse(const FetchParameters& params) const {
     return MatchStatus::kRequestCredentialsModeDoesNotMatch;
   }
 
+  // Prevent reusing a cached resource when SiteForCookies differs (e.g.,
+  // between a first-party page and a cross-site iframe), since SameSite
+  // cookies sent by the network service may differ.
+  if (base::FeatureList::IsEnabled(
+          kPreventDifferentSiteForCookiesResourceReuse) &&
+      !current_request.SiteForCookies().IsEquivalent(
+          new_request.SiteForCookies())) {
+    return MatchStatus::kSiteForCookiesDoesNotMatch;
+  }
+
   // Answers the question "can a separate request with different options be
   // re-used" (e.g. preload request). The safe (but possibly slow) answer is
   // always false.
@@ -1189,7 +1221,8 @@ bool Resource::HasCacheControlNoStoreHeader() const {
 }
 
 bool Resource::MustReloadDueToVaryHeader(
-    const ResourceRequest& new_request) const {
+    const ResourceRequest& new_request,
+    std::optional<base::FunctionRef<String()>> context_user_agent) const {
   const AtomicString& vary = GetResponse().HttpHeaderField(http_names::kVary);
   if (vary.IsNull())
     return false;
@@ -1200,6 +1233,19 @@ bool Resource::MustReloadDueToVaryHeader(
   ParseCommaDelimitedHeader(vary, vary_headers);
   for (const String& header : vary_headers) {
     AtomicString atomic_header(header);
+    // The User-Agent may be the context User-Agent rather than a header, and
+    // `new_request` may not have it yet.
+    if (RuntimeEnabledFeatures::AllowUserAgentHeaderFromScriptEnabled() &&
+        EqualIgnoringAsciiCase(atomic_header, http_names::kUserAgent)) {
+      String new_user_agent = EffectiveUserAgent(new_request);
+      if (new_user_agent.IsNull() && context_user_agent) {
+        new_user_agent = (*context_user_agent)();
+      }
+      if (EffectiveUserAgent(GetResourceRequest()) != new_user_agent) {
+        return true;
+      }
+      continue;
+    }
     if (GetResourceRequest().HttpHeaderField(atomic_header) !=
         new_request.HttpHeaderField(atomic_header)) {
       return true;
@@ -1291,10 +1337,10 @@ void Resource::DidChangePriority(ResourceLoadPriority load_priority,
 
 void Resource::UpdateResourceWidth(const AtomicString& resource_width) {
   if (resource_width) {
-    resource_request_.SetHttpHeaderField(AtomicString("sec-ch-width"),
+    resource_request_.SetHttpHeaderField(http_names::kResourceWidth,
                                          resource_width);
   } else {
-    resource_request_.ClearHttpHeaderField(AtomicString("sec-ch-width"));
+    resource_request_.ClearHttpHeaderField(http_names::kResourceWidth);
   }
 }
 

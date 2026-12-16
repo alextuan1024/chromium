@@ -35,14 +35,15 @@ import {BrowsingContextStorage} from './modules/context/BrowsingContextStorage.j
 import {NetworkStorage} from './modules/network/NetworkStorage.js';
 import {PreloadScriptStorage} from './modules/script/PreloadScriptStorage.js';
 import {RealmStorage} from './modules/script/RealmStorage.js';
-import {AclManager} from './modules/session/AclManager.js';
+import {type AclHandler, AclManager} from './modules/session/AclManager.js';
 import {
   EventManager,
   EventManagerEvents,
 } from './modules/session/EventManager.js';
 import {SpeculationProcessor} from './modules/speculation/SpeculationProcessor.js';
 import {DigitalCredentialsProcessor} from './modules/digitalCredentials/DigitalCredentialsProcessor.js';
-import type {OutgoingMessage} from './OutgoingMessage.js';
+import {WebMcpProcessor} from './modules/webmcp/WebMcpProcessor.js';
+import {OutgoingMessage} from './OutgoingMessage.js';
 
 interface BidiServerEvent extends Record<string | symbol, unknown> {
   close: void;
@@ -61,6 +62,7 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
   #bluetoothProcessor: BluetoothProcessor;
   #speculationProcessor: SpeculationProcessor;
   #digitalCredentialsProcessor: DigitalCredentialsProcessor;
+  #webMcpProcessor: WebMcpProcessor;
 
   #logger?: LoggerFn;
   #isClosed = false;
@@ -97,6 +99,7 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
     parser?: BidiCommandParameterParser,
     logger?: LoggerFn,
     restrictedMode = false,
+    aclHandler?: AclHandler,
   ) {
     super();
     this.#logger = logger;
@@ -105,7 +108,6 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
       this.#logger,
     );
     this.#transport = bidiTransport;
-    this.#transport.setOnMessage(this.#handleIncomingMessage);
     const userContextStorage = new UserContextStorage(browserCdpClient);
     const contextConfigStorage = new ContextConfigStorage(
       this.#browsingContextStorage,
@@ -114,11 +116,18 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
     // Shared by `EventManager` (filters events) and `CommandProcessor`
     // (checks commands and configures the ACL), so both see the same session
     // ACL.
-    const aclManager = new AclManager(this.#browsingContextStorage);
-    if (restrictedMode) {
-      // Restricted mode requires enabling ACL.
-      aclManager.enable();
-    }
+    const aclManager = new AclManager(
+      this.#browsingContextStorage,
+      (event) => {
+        // `goog:session.changed` is always delivered to restricted sessions
+        // without `session.subscribe` and with no `goog:channel`.
+        this.emitOutgoingMessage(
+          OutgoingMessage.createResolved(event),
+          event.method,
+        );
+      },
+      aclHandler,
+    );
     this.#eventManager = new EventManager(
       this.#browsingContextStorage,
       userContextStorage,
@@ -142,6 +151,11 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
       this.#browsingContextStorage,
       contextConfigStorage,
     );
+    this.#webMcpProcessor = new WebMcpProcessor(
+      this.#browsingContextStorage,
+      this.#eventManager,
+      this.#logger,
+    );
     this.#commandProcessor = new CommandProcessor(
       cdpConnection,
       browserCdpClient,
@@ -153,6 +167,7 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
       contextConfigStorage,
       this.#bluetoothProcessor,
       this.#digitalCredentialsProcessor,
+      this.#webMcpProcessor,
       userContextStorage,
       aclManager,
       parser,
@@ -182,6 +197,7 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
           contextConfigStorage,
           this.#bluetoothProcessor,
           this.#speculationProcessor,
+          this.#webMcpProcessor,
           this.#preloadScriptStorage,
           defaultUserContextId,
           defaultUserAgent,
@@ -231,6 +247,11 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
         this.emitOutgoingMessage(message, event);
       },
     );
+    if (restrictedMode) {
+      // Restricted mode requires enabling ACL.
+      aclManager.enable();
+    }
+    this.#transport.setOnMessage(this.#handleIncomingMessage);
   }
 
   /**
@@ -244,7 +265,21 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
     parser?: BidiCommandParameterParser,
     logger?: LoggerFn,
     restrictedMode = false,
+    aclHandler?: AclHandler,
   ): Promise<BidiServer> {
+    // We rely on the embedder to pass a valid `aclHandler` and only check
+    // the basic contract here.
+    if (aclHandler !== undefined) {
+      if (typeof aclHandler?.requestAccess !== 'function') {
+        throw new TypeError('aclHandler.requestAccess must be a function');
+      }
+      if (
+        aclHandler.setOnAccessChanged !== undefined &&
+        typeof aclHandler.setOnAccessChanged !== 'function'
+      ) {
+        throw new TypeError('aclHandler.setOnAccessChanged must be a function');
+      }
+    }
     const [defaultUserContextId, version] = await Promise.all([
       this.#getDefaultUserContextId(browserCdpClient),
       // Fetch the default User Agent to be used in `CdpTarget`. This allows to avoid
@@ -267,6 +302,7 @@ export class BidiServer extends EventEmitter<BidiServerEvent> {
       parser,
       logger,
       restrictedMode,
+      aclHandler,
     );
 
     return server;

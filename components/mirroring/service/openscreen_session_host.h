@@ -18,7 +18,6 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
-#include "base/unguessable_token.h"
 #include "components/mirroring/mojom/cast_message_channel.mojom.h"
 #include "components/mirroring/mojom/resource_provider.mojom.h"
 #include "components/mirroring/mojom/session_observer.mojom.h"
@@ -35,6 +34,7 @@
 #include "components/openscreen_platform/task_runner.h"
 #include "gpu/config/gpu_info.h"
 #include "media/capture/video/video_capture_feedback.h"
+#include "media/capture/video_capture_types.h"
 #include "media/cast/cast_environment.h"
 #include "media/cast/constants.h"
 #include "media/mojo/mojom/video_encode_accelerator.mojom.h"
@@ -89,6 +89,24 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
     : public openscreen::cast::SenderSession::Client,
       public MediaRemoter::Client {
  public:
+  // What happened with DSCP marking in a negotiated session. These values are
+  // persisted to logs. Entries should not be renumbered and numeric values
+  // should never be reused.
+  //
+  // LINT.IfChange(CastStreamingDscpOutcome)
+  enum class DscpOutcome {
+    // DSCP was not offered because kCastStreamingDscp is disabled.
+    kDisabled = 0,
+    // DSCP was offered, but the sender is not marking its packets.
+    kNotMarked = 1,
+    // The sender is marking its packets, and the receiver did not confirm DSCP.
+    kMarkedSansReceiverSupport = 2,
+    // The sender is marking its packets, and the receiver confirmed DSCP.
+    kMarkedWithReceiverSupport = 3,
+    kMaxValue = kMarkedWithReceiverSupport,
+  };
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/media/enums.xml:CastStreamingDscpOutcome)
+
   // NOTE: some notes on constructor arguments:
   //    `session_params`: connection information for the receiver.
   //    `max_resolution`: width and height that should never be exceeded.
@@ -136,8 +154,6 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
                const openscreen::Error& error) override;
 
   void RequestRefreshFrame();
-  void CreateVideoEncodeAccelerator(
-      media::cast::ReceiveVideoEncodeAcceleratorCallback callback);
 
   // MediaRemoter::Client overrides.
   void ConnectToRemotingSource(
@@ -169,11 +185,6 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
   // Called when the GPU is either set up or determined to be unavailable due
   // to software rendering being used.
   void OnAsyncInitialized(const SupportedProfiles& profiles);
-
-  // Called when the MirroringGpuFactoriesFactory has fully initialized and
-  // the GPU channel token and route ID are available.
-  void OnGpuFactoriesConfigured(const base::UnguessableToken& channel_token,
-                                int32_t route_id);
 
   // Notify `observer_` that error occurred and close the session.
   //
@@ -257,6 +268,11 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
   void StartCapturingAudio();
   void StopCapturingAudio();
 
+  // Returns video capture parameters from `mirror_settings_`, capped to the
+  // active `video_sender_` max frame rate (e.g. after an in-place hardware
+  // frame rate fallback).
+  media::VideoCaptureParams GetVideoCaptureParams() const;
+
   // Manage video capture. Note that while pause and resume are supported,
   // stopping video capture is accomplished by destroying the
   // `video_capture_client_` instance.
@@ -269,6 +285,14 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
 
   // Called to provide Open Screen with access to this host's network proxy.
   network::mojom::SocketFactory* GetSocketFactory();
+
+  // If a hardware encoder fails above the default 30 FPS, lowers the active
+  // video sender, video encoder, and video capture to 30 FPS in-place without
+  // renegotiating or capping `mirror_settings_` for subsequent codecs.
+  // Returns true if fallback occurred.
+  bool MaybeFallbackHardwareFrameRate(
+      const media::cast::FrameSenderConfig& config,
+      media::cast::OperationalStatus status);
 
   // Called to disable the given hardware codec for the remainder of the
   // session, if it has not already been disabled.
@@ -424,10 +448,6 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
   SupportedProfiles supported_profiles_;
   mojo::Remote<media::mojom::VideoEncodeAcceleratorProvider> vea_provider_;
   std::optional<MirroringGpuFactoriesFactory::UniquePtr> gpu_factories_factory_;
-  std::vector<media::cast::ReceiveVideoEncodeAcceleratorCallback>
-      pending_vea_requests_;
-  base::UnguessableToken channel_token_;
-  int32_t route_id_ = 0;
 
   // Called when the session host has fully initialized.
   AsyncInitializedCallback initialized_cb_;
@@ -475,6 +495,11 @@ class COMPONENT_EXPORT(MIRRORING_SERVICE) OpenscreenSessionHost final
 
   // Ensures that this class is accessed on a single sequence.
   SEQUENCE_CHECKER(sequence_checker_);
+
+  // Used for audio capture error callbacks. Invalidated whenever audio capture
+  // stops, to drop errors from the stopped capturer, such as when the browser
+  // closes the old source's audio stream on a tab switch.
+  base::WeakPtrFactory<OpenscreenSessionHost> audio_capture_weak_factory_{this};
 
   // Used in callbacks executed on task runners, such as by RtpStream.
   base::WeakPtrFactory<OpenscreenSessionHost> weak_factory_{this};

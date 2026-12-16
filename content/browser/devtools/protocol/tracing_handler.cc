@@ -17,6 +17,7 @@
 #include "base/format_macros.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
+#include "base/memory/ref_counted.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
@@ -24,11 +25,13 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/task/bind_post_task.h"
 #include "base/time/time.h"
 #include "base/trace_event/memory_dump_manager.h"
 #include "base/trace_event/trace_event.h"
 #include "base/trace_event/traced_value.h"
 #include "base/trace_event/tracing_agent.h"
+#include "base/unguessable_token.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "content/browser/devtools/devtools_agent_host_impl.h"
@@ -62,7 +65,6 @@
 #include "services/tracing/public/cpp/tracing_features.h"
 #include "services/tracing/public/mojom/constants.mojom-forward.h"
 #include "third_party/abseil-cpp/absl/strings/ascii.h"
-#include "third_party/inspector_protocol/crdtp/json.h"
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -320,6 +322,87 @@ void ConvertToTrackEventConfigIfNeeded(perfetto::TraceConfig& trace_config) {
 // perfetto backend.
 static bool g_any_agent_tracing = false;
 
+// Clones a tracing session by its unique session name and reads the clone's
+// trace data. Ref-counted because it's used by callbacks running on the
+// Perfetto SDK's thread, which drop the last reference once reading finished.
+class CloneTraceReader : public base::RefCountedThreadSafe<CloneTraceReader> {
+ public:
+  static void Start(
+      perfetto::BackendType backend_type,
+      const std::string& unique_session_name,
+      base::RepeatingCallback<void(std::unique_ptr<std::string>)> on_data,
+      base::OnceCallback<void(std::optional<std::string> error)> on_done) {
+    auto reader = base::WrapRefCounted(new CloneTraceReader(
+        perfetto::Tracing::NewTrace(backend_type),
+        base::BindPostTask(GetUIThreadTaskRunner({}), std::move(on_data)),
+        base::BindPostTask(GetUIThreadTaskRunner({}), std::move(on_done))));
+    // Finish() hands the session to the UI thread for destruction, so it
+    // outlives this function.
+    perfetto::TracingSession* session = reader->session_.get();
+    session->SetOnErrorCallback([reader](perfetto::TracingError error) {
+      reader->Finish(std::move(error.message));
+    });
+    session->CloneTrace(
+        {.unique_session_name = unique_session_name},
+        [reader](perfetto::TracingSession::CloneTraceCallbackArgs args) {
+          if (reader->finished()) {
+            // Failed while this callback was queued.
+            return;
+          }
+          if (!args.success) {
+            reader->Finish(std::move(args.error));
+            return;
+          }
+          reader->session_->ReadTrace(
+              [reader](perfetto::TracingSession::ReadTraceCallbackArgs args) {
+                if (reader->finished()) {
+                  // Failed while this callback was queued.
+                  return;
+                }
+                if (args.size) {
+                  reader->on_data_.Run(
+                      std::make_unique<std::string>(args.data, args.size));
+                }
+                if (!args.has_more) {
+                  reader->Finish(std::nullopt);
+                }
+              });
+        });
+  }
+
+ private:
+  friend class base::RefCountedThreadSafe<CloneTraceReader>;
+
+  CloneTraceReader(
+      std::unique_ptr<perfetto::TracingSession> session,
+      base::RepeatingCallback<void(std::unique_ptr<std::string>)> on_data,
+      base::OnceCallback<void(std::optional<std::string>)> on_done)
+      : session_(std::move(session)),
+        on_data_(std::move(on_data)),
+        on_done_(std::move(on_done)) {}
+  ~CloneTraceReader() = default;
+
+  // Called on the Perfetto SDK's thread.
+  bool finished() const { return !on_done_; }
+
+  // Called on the Perfetto SDK's thread.
+  void Finish(std::optional<std::string> error) {
+    if (finished()) {
+      // E.g. an error after all data was read.
+      return;
+    }
+    auto on_done = std::move(on_done_);
+    // Destroying the session disconnects it, which releases the callbacks that
+    // reference |this|. Destroy it on the UI thread, where it was created.
+    GetUIThreadTaskRunner({})->DeleteSoon(FROM_HERE, std::move(session_));
+    std::move(on_done).Run(std::move(error));
+  }
+
+  std::unique_ptr<perfetto::TracingSession> session_;
+  const base::RepeatingCallback<void(std::unique_ptr<std::string>)> on_data_;
+  base::OnceCallback<void(std::optional<std::string>)> on_done_;
+};
+
 }  // namespace
 
 class TracingHandler::PerfettoTracingSession {
@@ -329,7 +412,7 @@ class TracingHandler::PerfettoTracingSession {
 
   ~PerfettoTracingSession() { g_any_agent_tracing = false; }
 
-  void EnableTracing(const perfetto::TraceConfig& perfetto_config,
+  void EnableTracing(perfetto::TraceConfig perfetto_config,
                      base::OnceCallback<void(const std::string& /*error_msg*/)>
                          start_callback) {
     CHECK(!tracing_session_, base::NotFatalUntil::M159);
@@ -338,6 +421,14 @@ class TracingHandler::PerfettoTracingSession {
     g_any_agent_tracing = true;
     tracing_active_ = true;
     start_callback_ = std::move(start_callback);
+
+    // A unique session name allows cloning the session (see CloneTrace()).
+    // Chrome's tracing service requires it to be an UnguessableToken.
+    if (perfetto_config.unique_session_name().empty()) {
+      perfetto_config.set_unique_session_name(
+          base::UnguessableToken::Create().ToString());
+    }
+    unique_session_name_ = perfetto_config.unique_session_name();
 
 #if DCHECK_IS_ON()
     last_perfetto_config_ = perfetto_config;
@@ -381,9 +472,12 @@ class TracingHandler::PerfettoTracingSession {
                        base::Unretained(this)));
   }
 
-  void ChangeTraceConfig(const perfetto::TraceConfig& perfetto_config) {
+  void ChangeTraceConfig(perfetto::TraceConfig perfetto_config) {
     if (!tracing_session_)
       return;
+
+    // Keep the session name assigned by EnableTracing().
+    perfetto_config.set_unique_session_name(unique_session_name_);
 
 #if DCHECK_IS_ON()
     // Ensure that the process filter is the only thing that gets changed
@@ -458,6 +552,39 @@ class TracingHandler::PerfettoTracingSession {
   }
 
   bool HasTracingFailed() { return tracing_active_ && !tracing_session_; }
+
+  // Whether the session is recording, i.e. it was started, didn't fail and
+  // isn't being stopped.
+  bool IsRecording() const {
+    return tracing_active_ && tracing_session_ &&
+           !pending_disable_tracing_task_;
+  }
+
+  // Flushes the session's data sources into its trace buffer. |callback| is
+  // run on the UI thread.
+  void Flush(base::OnceCallback<void(bool success)> callback) {
+    CHECK(IsRecording());
+    // Perfetto requires a copyable callback.
+    auto shared_callback = base::MakeRefCounted<
+        base::RefCountedData<base::OnceCallback<void(bool)>>>(
+        base::BindPostTask(GetUIThreadTaskRunner({}), std::move(callback)));
+    tracing_session_->Flush([shared_callback](bool success) {
+      std::move(shared_callback->data).Run(success);
+    });
+  }
+
+  // Clones the session and reads the clone's trace data, i.e. a snapshot of
+  // the data recorded so far (the service flushes data sources before cloning).
+  // |on_data| receives the proto trace data in chunks and |on_done| is run
+  // with an error message on failure, or std::nullopt once all the data was
+  // read. Both are run on the UI thread.
+  void CloneTrace(
+      base::RepeatingCallback<void(std::unique_ptr<std::string>)> on_data,
+      base::OnceCallback<void(std::optional<std::string> error)> on_done) {
+    CHECK(IsRecording());
+    CloneTraceReader::Start(backend_type_, unique_session_name_,
+                            std::move(on_data), std::move(on_done));
+  }
 
   bool HasDataLossOccurred() { return data_loss_; }
 
@@ -548,6 +675,7 @@ class TracingHandler::PerfettoTracingSession {
   }
 
   std::unique_ptr<perfetto::TracingSession> tracing_session_;
+  std::string unique_session_name_;
   const bool use_proto_format_;
   perfetto::BackendType backend_type_ =
       perfetto::BackendType::kUnspecifiedBackend;
@@ -605,54 +733,28 @@ Response TracingHandler::Disable() {
   return Response::Success();
 }
 
-namespace {
-class TracingNotification : public crdtp::Serializable {
- public:
-  explicit TracingNotification(std::string json) : json_(std::move(json)) {}
-
-  void AppendSerialized(std::vector<uint8_t>* out) const override {
-    crdtp::Status status =
-        crdtp::json::ConvertJSONToCBOR(crdtp::SpanFrom(json_), out);
-    DCHECK(status.ok()) << status.ToASCIIString();
+void TracingHandler::EmitTraceEvents(
+    std::vector<base::DictValue> parsed_events) {
+  if (parsed_events.empty()) {
+    return;
   }
 
- private:
-  std::string json_;
-};
-}  // namespace
+  auto events = std::make_unique<protocol::Array<protocol::DictionaryValue>>();
+  events->reserve(parsed_events.size());
+  for (base::DictValue& event : parsed_events) {
+    events->push_back(std::make_unique<base::DictValue>(std::move(event)));
+  }
+  frontend_->DataCollected(std::move(events));
+}
 
 void TracingHandler::OnTraceDataCollected(
     std::unique_ptr<std::string> trace_fragment) {
-  const std::string valid_trace_fragment =
-      UpdateTraceDataBuffer(*trace_fragment);
-  if (valid_trace_fragment.empty())
-    return;
-
-  // Hand-craft protocol notification message so we can substitute JSON
-  // that we already got as string as a bare object, not a quoted string.
-  std::string message(
-      "{ \"method\": \"Tracing.dataCollected\", \"params\": { \"value\": [");
-  const size_t messageSuffixSize = 10;
-  message.reserve(message.size() + valid_trace_fragment.size() +
-                  messageSuffixSize - trace_data_buffer_state_.offset);
-  message.append(valid_trace_fragment, trace_data_buffer_state_.offset);
-  message += "] } }";
-
-  frontend_->sendRawNotification(
-      std::make_unique<TracingNotification>(std::move(message)));
+  EmitTraceEvents(trace_event_parser_.Append(*trace_fragment));
 }
 
 void TracingHandler::OnTraceComplete() {
-  if (!trace_data_buffer_state_.data.empty())
-    OnTraceDataCollected(std::make_unique<std::string>(""));
-
-  // TODO(crbug.com/575410219): CHECK-exclusion: Convert to a CHECK once we are
-  // confident it won't be triggered.
-  DCHECK(trace_data_buffer_state_.data.empty());
-  DCHECK_EQ(0u, trace_data_buffer_state_.pos);
-  DCHECK_EQ(0, trace_data_buffer_state_.open_braces);
-  DCHECK(!trace_data_buffer_state_.in_string);
-  DCHECK(!trace_data_buffer_state_.slashed);
+  EmitTraceEvents(trace_event_parser_.Flush());
+  trace_event_parser_.Reset();
 
   bool data_loss = session_->HasDataLossOccurred();
   process_set_monitor_.reset();
@@ -660,67 +762,7 @@ void TracingHandler::OnTraceComplete() {
   frontend_->TracingComplete(data_loss);
 }
 
-std::string TracingHandler::UpdateTraceDataBuffer(
-    const std::string& trace_fragment) {
-  size_t end = 0;
-  size_t last_open = 0;
-  TraceDataBufferState& state = trace_data_buffer_state_;
-  state.offset = 0;
-  bool update_offset = state.open_braces == 0;
-  for (; state.pos < trace_fragment.size(); ++state.pos) {
-    char c = trace_fragment[state.pos];
-    switch (c) {
-      case '{':
-        if (!state.in_string && !state.slashed) {
-          state.open_braces++;
-          if (state.open_braces == 1) {
-            last_open = state.data.size() + state.pos;
-            if (update_offset) {
-              state.offset = last_open;
-              update_offset = false;
-            }
-          }
-        }
-        break;
-      case '}':
-        if (!state.in_string && !state.slashed) {
-          // TODO(crbug.com/573976460): CHECK-exclusion: Convert to a CHECK once
-          // we are confident it won't be triggered.
-          DCHECK_GT(state.open_braces, 0);
-          state.open_braces--;
-          if (state.open_braces == 0)
-            end = state.data.size() + state.pos + 1;
-        }
-        break;
-      case '"':
-        if (!state.slashed)
-          state.in_string = !state.in_string;
-        break;
-      case 'u':
-        if (state.slashed)
-          state.pos += 4;
-        break;
-    }
-
-    if (state.in_string && c == '\\') {
-      state.slashed = !state.slashed;
-    } else {
-      state.slashed = false;
-    }
-  }
-
-  // Next starting position is usually 0 except when we are in the middle of
-  // processing a unicode character, i.e. \uxxxx.
-  state.pos -= trace_fragment.size();
-
-  std::string complete_str = state.data + trace_fragment;
-  state.data = complete_str.substr(std::max(end, last_open));
-
-  complete_str.resize(end);
-  return complete_str;
-}
-
-void TracingHandler::OnTraceToStreamComplete(const std::string& stream_handle) {
+void TracingHandler::OnTraceToStreamComplete(std::string stream_handle) {
   bool data_loss = session_->HasDataLossOccurred();
   process_set_monitor_.reset();
   session_.reset();
@@ -979,14 +1021,9 @@ void TracingHandler::AttemptAdoptStartupSession(
 Response TracingHandler::End() {
   if (!session_) {
     did_initiate_recording_ = false;
-    return Response::ServerError("Tracing is not started");
   }
-
-  if (session_->HasTracingFailed())
-    return Response::ServerError("Tracing failed");
-
-  if (pending_disable_tracing_endpoint_) {
-    return Response::ServerError("Tracing is already being stopped");
+  if (Response response = CheckIsRecording(); !response.IsSuccess()) {
+    return response;
   }
 
   scoped_refptr<TracingController::TraceDataEndpoint> endpoint;
@@ -1000,8 +1037,7 @@ Response TracingHandler::End() {
           endpoint, true /* compress_with_background_priority */);
     }
   } else {
-    // Reset the trace data buffer state.
-    trace_data_buffer_state_ = TracingHandler::TraceDataBufferState();
+    trace_event_parser_.Reset();
     endpoint = new DevToolsTraceEndpointProxy(weak_factory_.GetWeakPtr());
   }
 
@@ -1171,6 +1207,62 @@ void TracingHandler::OnMemoryDumpFinished(
       outcome == memory_instrumentation::mojom::RequestOutcome::kSuccess);
 }
 
+Response TracingHandler::CheckIsRecording() const {
+  if (!session_) {
+    return Response::ServerError("Tracing is not started");
+  }
+  if (session_->HasTracingFailed()) {
+    return Response::ServerError("Tracing failed");
+  }
+  if (!session_->IsRecording() || pending_disable_tracing_endpoint_) {
+    return Response::ServerError("Tracing is already being stopped");
+  }
+  return Response::Success();
+}
+
+void TracingHandler::Clone(std::unique_ptr<CloneCallback> callback) {
+  if (Response response = CheckIsRecording(); !response.IsSuccess()) {
+    callback->sendFailure(std::move(response));
+    return;
+  }
+
+  scoped_refptr<DevToolsStreamFile> stream =
+      DevToolsStreamFile::Create(io_context_, /*binary=*/true);
+  session_->CloneTrace(
+      base::BindRepeating(
+          [](scoped_refptr<DevToolsStreamFile> stream,
+             std::unique_ptr<std::string> data) {
+            stream->Append(std::move(data));
+          },
+          stream),
+      base::BindOnce(&TracingHandler::OnTraceCloned, weak_factory_.GetWeakPtr(),
+                     std::move(callback), stream));
+}
+
+void TracingHandler::OnTraceCloned(std::unique_ptr<CloneCallback> callback,
+                                   scoped_refptr<DevToolsStreamFile> stream,
+                                   std::optional<std::string> error) {
+  if (error) {
+    io_context_->Close(stream->handle());
+    callback->sendFailure(Response::ServerError(
+        base::StrCat({"Failed to clone the tracing session: ", *error})));
+    return;
+  }
+  callback->sendSuccess(stream->handle());
+}
+
+void TracingHandler::Flush(std::unique_ptr<FlushCallback> callback) {
+  if (Response response = CheckIsRecording(); !response.IsSuccess()) {
+    callback->sendFailure(std::move(response));
+    return;
+  }
+
+  session_->Flush(
+      base::BindOnce([](std::unique_ptr<FlushCallback> callback,
+                        bool success) { callback->sendSuccess(success); },
+                     std::move(callback)));
+}
+
 void TracingHandler::OnFrameFromVideoConsumer(
     scoped_refptr<media::VideoFrame> frame) {
   if (!IsTracing() || !did_initiate_recording_) {
@@ -1258,7 +1350,7 @@ void TracingHandler::OnEncodedVideoFrame(const std::vector<uint8_t>& data,
   }
 
   TRACE_EVENT_INSTANT(
-      TRACE_DISABLED_BY_DEFAULT("devtools.video_screenshot"), "Screenshot",
+      TRACE_DISABLED_BY_DEFAULT("devtools.video_screenshot"), "VideoScreenshot",
       meta.capture_time, "expected_display_time", meta.expected_display_time,
       "frame_sequence", meta.frame_sequence, "source_id", meta.source_id,
       "key_frame", key_frame, "av1_chunk", base::Base64Encode(data));

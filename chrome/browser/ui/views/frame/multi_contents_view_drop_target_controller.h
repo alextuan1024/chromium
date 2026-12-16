@@ -17,6 +17,7 @@
 #include "components/prefs/pref_change_registrar.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/views/view.h"
+#include "url/gurl.h"
 
 namespace content {
 struct DropData;
@@ -35,10 +36,11 @@ class MultiContentsViewDropTargetController final
       public MultiContentsDropTargetView::DragDelegate,
       public TabStripModelObserver {
  public:
-  static constexpr base::TimeDelta kShowDropTargetForLinkDelay =
-      base::Milliseconds(500);
-  static constexpr base::TimeDelta kShowDropTargetForLinkAfterHideDelay =
-      base::Milliseconds(3000);
+  static constexpr base::TimeDelta kShowDropTargetDelay =
+      base::Milliseconds(1000);
+  // Maximum distance (in DIPs) the drag can move without resetting the show
+  // drop target timer.
+  static constexpr int kShowDropTargetDistanceThreshold = 20;
   static constexpr double kNudgeShowRatio = 0.4;
   static constexpr int kNudgeShownLimit = 6;
   static constexpr int kNudgeUsedLimit = 1;
@@ -53,8 +55,9 @@ class MultiContentsViewDropTargetController final
    public:
     virtual ~DropDelegate() = default;
 
-    // Handles links that are dropped on the view.
-    virtual void HandleLinkDrop(MultiContentsDropTargetView::DropSide side,
+    // Handles links that are dropped on the view. Returns whether a new split
+    // view was created.
+    virtual bool HandleLinkDrop(MultiContentsDropTargetView::DropSide side,
                                 const ui::DropTargetEvent& event) = 0;
 
     // Handles tabs that are dropped on the view.
@@ -92,6 +95,10 @@ class MultiContentsViewDropTargetController final
   void OnWebContentsDragExit();
   void OnWebContentsDragEnded();
 
+  // Cancels any pending drop target timers and immediately hides the drop
+  // target view.
+  void ResetDropTarget();
+
   // MultiContentsDropTargetView::DragDelegate:
   bool GetDropFormats(int* formats,
                       std::set<ui::ClipboardFormatType>* format_types) override;
@@ -108,6 +115,10 @@ class MultiContentsViewDropTargetController final
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
+
+  // Returns the first droppable URL from `data`, or std::nullopt if no
+  // valid, allowed URL is present.
+  static std::optional<GURL> GetDroppableUrl(const ui::OSExchangeData& data);
 
   bool IsDropTimerRunningForTesting();
 
@@ -133,7 +144,6 @@ class MultiContentsViewDropTargetController final
   // Starts or updates a running timer to show `target_to_show`.
   void StartOrUpdateDropTargetTimer(
       const gfx::Point& point_in_view,
-      int drop_entry_point_size,
       MultiContentsDropTargetView::DropSide drop_side,
       MultiContentsDropTargetView::DragType drag_type);
   void ResetDropTargetTimers();
@@ -176,10 +186,6 @@ class MultiContentsViewDropTargetController final
   base::OneShotTimer hide_drop_target_timer_;
 
   std::optional<DropTargetShowTimer> show_nudge_timer_;
-
-  // Stores the most recent time the drop target was hidden. Used to calculate
-  // the show timer for link drags.
-  base::Time drop_target_last_hidden_;
 
   // The view that is displayed when drags hover over the "drop" region of
   // the content area.

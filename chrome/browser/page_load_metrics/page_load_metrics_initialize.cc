@@ -5,6 +5,7 @@
 #include "chrome/browser/page_load_metrics/page_load_metrics_initialize.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -26,6 +27,7 @@
 #endif
 #include "chrome/browser/heavy_ad_intervention/heavy_ad_service_factory.h"
 #include "chrome/browser/history/history_service_factory.h"
+#include "chrome/browser/page_load_metrics/observers/agent_context_page_load_metrics_observer.h"
 #include "chrome/browser/page_load_metrics/observers/bookmark_bar_page_load_metrics_observer.h"
 #include "chrome/browser/page_load_metrics/observers/captcha_metrics_observer.h"
 #include "chrome/browser/page_load_metrics/observers/chrome_gws_abandoned_page_load_metrics_observer.h"
@@ -55,10 +57,12 @@
 #include "chrome/browser/page_load_metrics/observers/webui_page_load_metrics_observer.h"
 #include "chrome/browser/preloading/prefetch/no_state_prefetch/chrome_no_state_prefetch_contents_delegate.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
 #include "chrome/browser/search/search.h"
 #include "components/no_state_prefetch/browser/no_state_prefetch_contents.h"
 #include "components/page_load_metrics/browser/features.h"
 #include "components/page_load_metrics/browser/metrics_web_contents_observer.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "components/page_load_metrics/browser/navigation_scenario.h"
 #include "components/page_load_metrics/browser/observers/ad_metrics/ads_page_load_metrics_observer.h"
 #include "components/page_load_metrics/browser/observers/navigation_initiator_page_load_metrics_observer.h"
@@ -72,6 +76,7 @@
 #include "components/page_load_metrics/google/browser/gws_abandoned_page_load_metrics_observer.h"
 #include "components/page_load_metrics/google/browser/gws_prewarm_page_load_metrics_observer.h"
 #include "content/public/browser/internal_webui_config.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/preload_serving_metrics_capsule.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/webui_config_map.h"
@@ -96,7 +101,6 @@
 #include "chrome/browser/page_load_metrics/observers/non_tab_webui_page_load_metrics_observer.h"
 #include "chrome/browser/page_load_metrics/observers/top_chrome_webui_metrics_observer.h"
 #include "chrome/browser/ui/read_anything/read_anything_soft_navigation_observer.h"
-#include "chrome/browser/ui/waap/waap_utils.h"  // nogncheck
 #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
 // The //chrome/browser/ui/webui/top_chrome dep is in the !is_android block of
 // BUILD.gn, but that target now also exists on desktop-android, and gn check
@@ -155,6 +159,8 @@ class PageLoadMetricsEmbedder
   bool ShouldObserveScheme(std::string_view scheme) override;
   page_load_metrics::NavigationScenario GetNavigationScenario(
       content::NavigationHandle* navigation_handle) const override;
+  std::optional<page_load_metrics::NavigationInitiator> GetNavigationInitiator(
+      content::NavigationHandle& navigation_handle) const override;
 
  protected:
   // page_load_metrics::PageLoadMetricsEmbedderBase:
@@ -185,8 +191,10 @@ void PageLoadMetricsEmbedder::RegisterObservers(
   }
 
 #if !BUILDFLAG(IS_ANDROID)
-  if (HasWebUIConfig(navigation_handle->GetURL()) &&
-      waap::IsForInitialWebUI(navigation_handle->GetURL())) {
+  // A navigation to the initial WebUI URL in a WebContents that is not for the
+  // initial WebUI, e.g. a tab, is a regular navigation and is not observed.
+  if (navigation_handle->IsInitialWebUINavigation() &&
+      HasWebUIConfig(navigation_handle->GetURL())) {
     tracker->AddObserver(
         std::make_unique<InitialWebUIPageLoadMetricsObserver>());
   }
@@ -297,6 +305,8 @@ void PageLoadMetricsEmbedder::RegisterObservers(
         std::make_unique<NewTabPageInitiatedPageLoadMetricsObserver>());
     tracker->AddObserver(
         std::make_unique<PreloadServingMetricsPageLoadMetricsObserver>());
+    tracker->AddObserver(
+        std::make_unique<AgentContextPageLoadMetricsObserver>());
   }
   tracker->AddObserver(
       std::make_unique<OmniboxSuggestionUsedMetricsObserver>());
@@ -394,6 +404,14 @@ PageLoadMetricsEmbedder::GetNavigationScenario(
 
   return page_load_metrics::NavigationScenario::kSameWindow;
 #endif  // BUILDFLAG(IS_ANDROID)
+}
+
+std::optional<page_load_metrics::NavigationInitiator>
+PageLoadMetricsEmbedder::GetNavigationInitiator(
+    content::NavigationHandle& navigation_handle) const {
+  const auto* chrome_ui_data = static_cast<const ChromeNavigationUIData*>(
+      navigation_handle.GetNavigationUIData());
+  return chrome_ui_data ? chrome_ui_data->navigation_initiator() : std::nullopt;
 }
 
 bool PageLoadMetricsEmbedder::IsNewTabPageUrl(const GURL& url) {

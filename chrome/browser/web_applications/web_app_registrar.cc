@@ -26,13 +26,11 @@
 #include "base/notreached.h"
 #include "base/observer_list.h"
 #include "base/strings/strcat.h"
-#include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/to_string.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/web_applications/commands/manifest_silent_update_command.h"
-#include "chrome/browser/web_applications/link_capturing_features.h"
 #include "chrome/browser/web_applications/model/management_data.h"
 #include "chrome/browser/web_applications/mojom/user_display_mode.mojom.h"
 #include "chrome/browser/web_applications/policy/web_app_policy_manager.h"
@@ -54,7 +52,6 @@
 #include "chrome/browser/web_applications/web_app_utils.h"
 #include "chrome/common/chrome_features.h"
 #include "components/webapps/common/web_app_id.h"
-#include "content/public/common/content_features.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/manifest/manifest_util.h"
@@ -63,7 +60,6 @@
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/constants/ash_pref_names.h"
 #include "ash/constants/web_app_id_constants.h"
-#include "chrome/browser/web_applications/chromeos_web_app_experiments.h"
 #endif
 
 namespace web_app {
@@ -80,68 +76,14 @@ BASE_FEATURE(kDiyAppsDefaultCaptureForcedOff,
 
 #endif
 
-struct AppStateForNavigationCapturing {
-  bool is_diy_app = false;
-  bool is_preinstalled_browser_tab_app = false;
-  bool client_mode_valid_and_specified = false;
-};
-
-// ChromeOS stores the per-app capturing setting in PreferredAppsImpl, not here.
-#if !BUILDFLAG(IS_CHROMEOS)
-bool IsNavigationCapturingSettingOffByDefault(
-    AppStateForNavigationCapturing app_state) {
-  // If the app is a DIY app, capture navigations by default unless enforced via
-  // flag.
-  if (app_state.is_diy_app &&
-      base::FeatureList::IsEnabled(kDiyAppsDefaultCaptureForcedOff)) {
-    return true;
-  }
-
-  // If the app is a preinstalled app that opens in a new browser tab, then
-  // prevent disabling capturing if the
-  // kPreinstalledBrowserTabWebAppsCaptureOnDefault flag is used. This is a
-  // stopgap in case we need to disable the setting by default, but want to keep
-  // the preinstalled apps having it on by default.
-  if (app_state.is_preinstalled_browser_tab_app &&
-      base::FeatureList::IsEnabled(
-          kPreinstalledBrowserTabWebAppsCaptureOnDefault)) {
-    return false;
-  }
-
-  switch (apps::features::GetNavigationCapturingDefaultState()) {
-    case features::CapturingState::kReimplDefaultOff:
-      return true;
-    case features::CapturingState::kReimplDefaultOn:
-      return false;
-    case features::CapturingState::kReimplOnViaClientMode:
-      // Disallow navigation capturing if the client mode is invalid or not
-      // specified in the manifest.
-      return !app_state.client_mode_valid_and_specified;
-  }
-}
-#endif
-
-bool IsAppCapturingSettingForcedOff(const webapps::AppId& app_id) {
-  if (!features::kForcedOffCapturingAppsUserSetting.Get().empty()) {
-    std::vector<std::string> forced_capturing_off_user_app_ids =
-        base::SplitString(features::kForcedOffCapturingAppsUserSetting.Get(),
-                          ",", base::TRIM_WHITESPACE,
-                          base::SPLIT_WANT_NONEMPTY);
-    for (const std::string& forced_capturing_off_user_app_id :
-         forced_capturing_off_user_app_ids) {
-      if (app_id == forced_capturing_off_user_app_id) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// Note: This can never return kBrowser. This is because the user has
-// specified that the web app should be displayed in a window, and thus
-// the lowest fallback that we can go to is kMinimalUi.
+// Resolves an app's manifest display mode when launched in a standalone window.
+// Note: This can never return `kBrowser` because the user specified a
+// window container, so the lowest fallback is `kMinimalUi`. `kUnframed` is
+// permitted only when `is_isolated` is true (Isolated Web Apps and isolated
+// sub-apps) and falls back to `kStandalone` otherwise.
 DisplayMode ResolveAppDisplayModeForStandaloneLaunchContainer(
-    DisplayMode app_display_mode) {
+    DisplayMode app_display_mode,
+    bool is_isolated) {
   switch (app_display_mode) {
     case DisplayMode::kBrowser:
     case DisplayMode::kMinimalUi:
@@ -161,17 +103,21 @@ DisplayMode ResolveAppDisplayModeForStandaloneLaunchContainer(
         return DisplayMode::kStandalone;
       }
     case DisplayMode::kUnframed:
-      return DisplayMode::kUnframed;
+      return is_isolated ? DisplayMode::kUnframed : DisplayMode::kStandalone;
   }
 }
 
-// Resolve the final display mode based on the user display mode first, then the
-// DisplayMode overrides if any. If that doesn't end up happening, fallback to
-// using the manifest provided value to resolve the final display mode.
-DisplayMode ResolveNonIsolatedEffectiveDisplayMode(
+// Resolves the base display mode from `user_display_mode` first, then
+// `display_mode_overrides` (skipping `kUnframed` when `is_isolated` is false),
+// and finally falls back to `app_display_mode` via
+// `ResolveAppDisplayModeForStandaloneLaunchContainer`. Isolated-only
+// restrictions on `kMinimalUi` and `kTabbed` are applied afterwards by
+// `ResolveEffectiveDisplayMode`.
+DisplayMode ResolveBaseEffectiveDisplayMode(
     DisplayMode app_display_mode,
     const std::vector<DisplayMode>& display_mode_overrides,
-    mojom::UserDisplayMode user_display_mode) {
+    mojom::UserDisplayMode user_display_mode,
+    bool is_isolated) {
   // First, try to resolve the DisplayMode based on the user choice of opening
   // in a tab. Fall through to the next logic if that does not work. At that
   // point, it is guaranteed to open in a standalone container.
@@ -188,8 +134,8 @@ DisplayMode ResolveNonIsolatedEffectiveDisplayMode(
   // overrides.
   for (DisplayMode override_display_mode : display_mode_overrides) {
     DisplayMode resolved_display_mode =
-        ResolveAppDisplayModeForStandaloneLaunchContainer(
-            override_display_mode);
+        ResolveAppDisplayModeForStandaloneLaunchContainer(override_display_mode,
+                                                          is_isolated);
     if (override_display_mode == resolved_display_mode) {
       return resolved_display_mode;
     }
@@ -199,26 +145,28 @@ DisplayMode ResolveNonIsolatedEffectiveDisplayMode(
   // manifest provided display mode, except for certain use-cases. Please look
   // at the comment above `ResolveAppDisplayModeForStandaloneLaunchContainer()`
   // to understand more about it.
-  return ResolveAppDisplayModeForStandaloneLaunchContainer(app_display_mode);
+  return ResolveAppDisplayModeForStandaloneLaunchContainer(app_display_mode,
+                                                           is_isolated);
 }
 
-// When user_display_mode indicates a user preference for opening in
-// a browser tab, we open in a browser tab. If the developer has specified
-// the app should utilize more advanced display modes and/or fallback chain,
-// attempt honor those preferences. Otherwise, we open in a standalone
-// window (for app_display_mode 'standalone' or 'fullscreen'), or a minimal-ui
-// window (for app_display_mode 'browser' or 'minimal-ui').
+// When `user_display_mode` indicates a user preference for opening in a browser
+// tab, opens in a browser tab. Otherwise resolves the `display_override`
+// fallback chain or falls back to `app_display_mode` ('standalone' for
+// 'standalone', 'fullscreen', or non-isolated 'unframed'; 'minimal-ui' for
+// 'browser' or 'minimal-ui').
 //
-// |is_isolated| overrides browser display mode for Isolated Web Apps because
-// they can't be open as a tab.
+// When `is_isolated` is true (for Isolated Web Apps and isolated sub-apps,
+// where `GetAppEffectiveDisplayMode` already forces a standalone user display
+// mode), `kUnframed` is permitted and `kMinimalUi` / `kTabbed` are promoted to
+// `kStandalone`.
 DisplayMode ResolveEffectiveDisplayMode(
     DisplayMode app_display_mode,
     const std::vector<DisplayMode>& app_display_mode_overrides,
     mojom::UserDisplayMode user_display_mode,
     bool is_isolated) {
-  const DisplayMode resolved_display_mode =
-      ResolveNonIsolatedEffectiveDisplayMode(
-          app_display_mode, app_display_mode_overrides, user_display_mode);
+  const DisplayMode resolved_display_mode = ResolveBaseEffectiveDisplayMode(
+      app_display_mode, app_display_mode_overrides, user_display_mode,
+      is_isolated);
   // TODO(https://crbug.com/389919693): Remove this if display mode restrictions
   // are added to the WebAppProvider system.
   if (is_isolated && (resolved_display_mode == DisplayMode::kMinimalUi ||
@@ -231,9 +179,6 @@ DisplayMode ResolveEffectiveDisplayMode(
 }
 
 }  // namespace
-
-BASE_FEATURE(kPreinstalledBrowserTabWebAppsCaptureOnDefault,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPreinstalledBrowserTabWebAppsForcedDefaultCaptureOff,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -567,7 +512,8 @@ DisplayMode WebAppRegistrar::GetAppEffectiveDisplayMode(
     return DisplayMode::kBrowser;
   }
 
-  bool is_isolated = IsIsolatedApp(app_id);
+  bool is_isolated = AppMatches(
+      app_id, WebAppFilter::IsIsolatedApp() | WebAppFilter::IsIsolatedSubApp());
 
   auto app_display_mode = GetAppDisplayMode(app_id);
   std::optional<mojom::UserDisplayMode> user_display_mode =
@@ -1186,17 +1132,6 @@ int WebAppRegistrar::CountUserInstalledDiyApps() const {
 
 bool WebAppRegistrar::CanCaptureLinksInScope(
     const webapps::AppId& app_id) const {
-  if (IsAppCapturingSettingForcedOff(app_id)) {
-    return false;
-  }
-  if (!base::FeatureList::IsEnabled(features::kPwaNavigationCapturing)
-#if BUILDFLAG(IS_CHROMEOS)
-      && !ChromeOsWebAppExperiments::
-             IsNavigationCapturingReimplEnabledForTargetApp(app_id)
-#endif
-  ) {
-    return false;
-  }
   if (!AppMatches(app_id, WebAppFilter::InstalledInChrome()) ||
       !IsSupportedDisplayModeForNavigationCapture(
           GetAppEffectiveDisplayMode(app_id))) {
@@ -1238,14 +1173,10 @@ bool WebAppRegistrar::CapturesLinksInScope(const webapps::AppId& app_id) const {
 
   switch (web_app->user_link_capturing_preference()) {
     case proto::NAVIGATION_CAPTURING_PREFERENCE_DEFAULT:
-      if (IsNavigationCapturingSettingOffByDefault(
-              {.is_diy_app = web_app->is_diy_app(),
-               .is_preinstalled_browser_tab_app =
-                   is_preinstalled_browser_tab_app,
-               .client_mode_valid_and_specified =
-                   web_app->launch_handler()
-                       .value_or(LaunchHandler())
-                       .client_mode_valid_and_specified()})) {
+      // If the app is a DIY app, capture navigations by default unless enforced
+      // via flag.
+      if (web_app->is_diy_app() &&
+          base::FeatureList::IsEnabled(kDiyAppsDefaultCaptureForcedOff)) {
         return false;
       }
       break;

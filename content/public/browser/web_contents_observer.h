@@ -33,8 +33,8 @@
 #include "third_party/blink/public/mojom/frame/viewport_intersection_state.mojom-forward.h"
 #include "third_party/blink/public/mojom/loader/resource_load_info.mojom-forward.h"
 #include "third_party/blink/public/mojom/media/capture_handle_config.mojom-forward.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 
 class GURL;
 
@@ -498,6 +498,14 @@ class CONTENT_EXPORT WebContentsObserver : public base::CheckedObserver {
   virtual void ScriptToolsReadyStateChanged(
       RenderFrameHost* render_frame_host) {}
 
+  // Invoked when a WebOTPService is bound for the document in
+  // `render_frame_host` (i.e., when
+  // `navigator.credentials.get({otp: {transport: ["sms"]}})` is used,
+  // regardless of the outcome). May be invoked for subframes when permitted by
+  // the `otp-credentials` Permissions Policy, and may be invoked more than once
+  // per document if the renderer rebinds the service.
+  virtual void OnDocumentUsedWebOtp(RenderFrameHost* render_frame_host) {}
+
   // This method is invoked when the load is done for the document represented
   // by `render_frame_host` on the renderer side, e.g. the onload event was
   // dispatched. Note that this function is not related to
@@ -642,7 +650,7 @@ class CONTENT_EXPORT WebContentsObserver : public base::CheckedObserver {
                                    RenderFrameHost* source_render_frame_host,
                                    const GURL& url,
                                    const Referrer& referrer,
-                                   WindowOpenDisposition disposition,
+                                   ui::mojom::WindowOpenDisposition disposition,
                                    ui::PageTransition transition,
                                    bool started_from_context_menu,
                                    bool renderer_initiated) {}

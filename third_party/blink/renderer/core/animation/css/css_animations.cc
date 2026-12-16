@@ -44,7 +44,6 @@
 #include "third_party/blink/renderer/core/animation/animation.h"
 #include "third_party/blink/renderer/core/animation/animation_utils.h"
 #include "third_party/blink/renderer/core/animation/compositor_animations.h"
-#include "third_party/blink/renderer/core/animation/css/compositor_keyframe_value_factory.h"
 #include "third_party/blink/renderer/core/animation/css/css_animation.h"
 #include "third_party/blink/renderer/core/animation/css/css_keyframe_effect_model.h"
 #include "third_party/blink/renderer/core/animation/css/css_timeline_map.h"
@@ -103,6 +102,7 @@
 #include "third_party/blink/renderer/core/style/scoped_css_name.h"
 #include "third_party/blink/renderer/core/style/style_base_data.h"
 #include "third_party/blink/renderer/core/style/style_timeline_scope.h"
+#include "third_party/blink/renderer/core/style/style_trigger_attachment.h"
 #include "third_party/blink/renderer/core/style_property_shorthand.h"
 #include "third_party/blink/renderer/platform/animation/timing_function.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/stable_sort.h"
@@ -1936,18 +1936,19 @@ void CSSAnimations::CalculateCompositorAnimationUpdate(
     return false;
   };
 
-  Animation::NativePaintWorkletReasons npw_reasons = 0;
+  Animation::DeferredCompositingReasons deferred_compositing_reasons = 0;
   for (auto& entry : element_animations->Animations()) {
     Animation& animation = *entry.key;
     if (snapshot(animation.effect())) {
       update.UpdateCompositorKeyframes(&animation);
     }
-    npw_reasons |= animation.GetNativePaintWorkletReasons();
+    deferred_compositing_reasons |= animation.GetDeferredCompositingReasons();
   }
 
-  if (npw_reasons != Animation::NativePaintWorkletProperties::kNoPaintWorklet) {
+  if (deferred_compositing_reasons !=
+      Animation::DeferredCompositingProperty::kNoPaintWorklet) {
     element_animations->RecalcCompositedStatusForKeyframeChange(
-        animating_element, style, npw_reasons, force_update);
+        animating_element, style, deferred_compositing_reasons, force_update);
   }
 
   for (auto& entry : element_animations->GetWorkletAnimations()) {
@@ -2162,7 +2163,8 @@ void CSSAnimations::CalculateAnimationUpdate(
             existing_animation->specified_timing != specified_timing ||
             is_paused != was_paused || logical_property_mapping_change ||
             timeline != existing_animation->Timeline() || range_changed ||
-            trigger_attachments != existing_trigger_attachments) {
+            !TriggerAttachmentsEqual(trigger_attachments,
+                                     existing_trigger_attachments)) {
           DCHECK(!is_animation_style_change);
 
           CSSAnimationProxy animation_proxy(timeline, trigger_attachments,
@@ -2290,13 +2292,6 @@ bool AffectsBackgroundColor(const AnimationEffect& effect) {
   return effect.Affects(PropertyHandle(GetCSSPropertyBackgroundColor()));
 }
 
-bool HasAnimationTrigger(size_t animation_index,
-                         ComputedStyleBuilder& builder) {
-  CSSAnimationData* data = builder.Animations();
-  return data && animation_index < data->NameList().size() &&
-         data->GetTriggerAttachments(animation_index);
-}
-
 // Returns true if the backdrop-filter value of `effect` may change, i.e. if the
 // animation needs a composited backdrop-filter effect. An animation whose value
 // can't change, such as the view transition group animation from the old
@@ -2324,65 +2319,96 @@ bool BackdropFilterMayChange(const AnimationEffect& effect,
 }
 
 void UpdateAnimationFlagsForEffect(const AnimationEffect& effect,
+                                   const CascadeFilter& filter,
                                    ComputedStyleBuilder& builder) {
-  if (effect.Affects(PropertyHandle(GetCSSPropertyOpacity())))
+  auto affects = [&](const CSSProperty& property) {
+    return filter.Accepts(property) && effect.Affects(PropertyHandle(property));
+  };
+  if (affects(GetCSSPropertyOpacity()))
     builder.SetHasCurrentOpacityAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyTransform())))
+  bool affects_transform = false;
+  if (affects(GetCSSPropertyTransform())) {
     builder.SetHasCurrentTransformAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyRotate())))
+    affects_transform = true;
+  }
+  if (affects(GetCSSPropertyRotate())) {
     builder.SetHasCurrentRotateAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyScale())))
+    affects_transform = true;
+  }
+  if (affects(GetCSSPropertyScale())) {
     builder.SetHasCurrentScaleAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyTranslate())))
+    affects_transform = true;
+  }
+  if (affects(GetCSSPropertyTranslate())) {
     builder.SetHasCurrentTranslateAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyFilter())))
+    affects_transform = true;
+  }
+  if (affects_transform &&
+      !builder.HasCurrentNonAxisAlignedTransformAnimation() &&
+      RuntimeEnabledFeatures::
+          TrackTransformAnimationAxisAlignmentInStyleEnabled()) {
+    const KeyframeEffectModelBase* model = GetKeyframeEffectModelBase(&effect);
+    if (!model || !model->PreservesTransformAxisAlignment()) {
+      builder.SetHasCurrentNonAxisAlignedTransformAnimation(true);
+    }
+  }
+  if (affects(GetCSSPropertyFilter()))
     builder.SetHasCurrentFilterAnimation(true);
-  if (effect.Affects(PropertyHandle(GetCSSPropertyBackdropFilter()))) {
+  if (affects(GetCSSPropertyBackdropFilter())) {
     builder.SetHasCurrentBackdropFilterAnimation(true);
     if (BackdropFilterMayChange(effect, builder)) {
       builder.SetHasCurrentDynamicBackdropFilterAnimation(true);
     }
   }
-  if (effect.Affects(PropertyHandle(GetCSSPropertyClipPath()))) {
+  if (affects(GetCSSPropertyClipPath())) {
     builder.SetHasCurrentClipPathAnimation(true);
   }
-  if (AffectsBackgroundColor(effect))
+  if (filter.Accepts(GetCSSPropertyBackgroundColor()) &&
+      AffectsBackgroundColor(effect))
     builder.SetHasCurrentBackgroundColorAnimation(true);
 }
+
+// Whether an inert effect has CSS `animation-trigger` attachments, used by
+// `UpdateAnimationFlagsForInertEffect()` to preserve property nodes before
+// triggers resolve and activate the animation.
+enum class UpdateAnimationFlagsTriggeredState {
+  // The effect has no triggers and should only set flags when current.
+  kNone,
+  // The effect is controlled by a trigger and must set flags even if not
+  // currently active.
+  kTriggered,
+};
 
 // Called for animations that are newly created or updated.
 void UpdateAnimationFlagsForInertEffect(
     const InertEffect& effect,
+    const CascadeFilter& filter,
     ComputedStyleBuilder& builder,
-    std::optional<size_t> animation_index = std::nullopt) {
-  bool has_triggers = RuntimeEnabledFeatures::AnimationTriggerEnabled() &&
-                      animation_index.has_value() &&
-                      HasAnimationTrigger(*animation_index, builder);
-
-  if (!effect.IsCurrent() && !has_triggers) {
+    UpdateAnimationFlagsTriggeredState triggered_state) {
+  if (!effect.IsCurrent() &&
+      triggered_state == UpdateAnimationFlagsTriggeredState::kNone) {
     // If the animation has triggers, the triggers will eventually make it
     // current. Ensure that we create the necessary property nodes.
     return;
   }
 
-  UpdateAnimationFlagsForEffect(effect, builder);
+  UpdateAnimationFlagsForEffect(effect, filter, builder);
 }
 
 // Called for existing animations that are not modified in this update.
 void UpdateAnimationFlagsForAnimation(const Animation& animation,
+                                      const CascadeFilter& filter,
                                       ComputedStyleBuilder& builder) {
   const AnimationEffect& effect = *animation.effect();
-
-  const CSSAnimation* css_animation = DynamicTo<CSSAnimation>(&animation);
-  bool has_triggers =
-      RuntimeEnabledFeatures::AnimationTriggerEnabled() && css_animation &&
-      HasAnimationTrigger(css_animation->AnimationIndex(), builder);
-
-  if (!effect.IsCurrent() && !effect.IsInEffect() && !has_triggers) {
-    return;
+  if (!effect.IsCurrent() && !effect.IsInEffect()) {
+    const auto* css_animation = DynamicTo<CSSAnimation>(&animation);
+    // TODO(crbug.com/593915967): Also account for triggers added via script.
+    if (!css_animation || !css_animation->GetTriggerAttachments()) {
+      return;
+    }
   }
 
-  UpdateAnimationFlagsForEffect(effect, builder);
+  UpdateAnimationFlagsForEffect(effect, filter, builder);
 }
 
 // Records this element as the source of tracked properties animated on it.
@@ -2414,16 +2440,54 @@ void UpdateAnimatedSources(const CSSAnimationUpdate& update,
 void CSSAnimations::UpdateAnimationFlags(Element& animating_element,
                                          CSSAnimationUpdate& update,
                                          ComputedStyleBuilder& builder) {
+  const CascadeFilter filter = animating_element.GetCascadeFilter();
   for (const auto& new_animation : update.NewAnimations()) {
-    UpdateAnimationFlagsForInertEffect(*new_animation.effect, builder,
-                                       new_animation.name_index);
+    UpdateAnimationFlagsForInertEffect(
+        *new_animation.effect, filter, builder,
+        new_animation.trigger_attachments
+            ? UpdateAnimationFlagsTriggeredState::kTriggered
+            : UpdateAnimationFlagsTriggeredState::kNone);
   }
 
-  for (const auto& updated_animation : update.AnimationsWithUpdates())
-    UpdateAnimationFlagsForInertEffect(*updated_animation.effect, builder);
+  for (const auto& updated_animation : update.AnimationsWithUpdates()) {
+    auto* existing_effect =
+        DynamicTo<KeyframeEffect>(updated_animation.animation->effect());
+    if (!existing_effect ||
+        existing_effect->EffectTarget() != &animating_element) {
+      continue;
+    }
+    if (RuntimeEnabledFeatures::
+            TrackTransformAnimationAxisAlignmentInStyleEnabled() &&
+        (existing_effect->GetIgnoreCSSKeyframes() ||
+         existing_effect->SpecifiedTiming().HasTimingOverrides())) {
+      // When setKeyframes() or updateTiming() detached keyframes or timing
+      // from CSS updates, the CSS InertEffect may disagree with the effect
+      // MaybeApplyPendingUpdate() will preserve. Evaluate flags against the
+      // effective keyframes whenever either timing is current/in-effect.
+      if (updated_animation.effect->IsCurrent() ||
+          existing_effect->IsCurrent() || existing_effect->IsInEffect() ||
+          updated_animation.trigger_attachments) {
+        const AnimationEffect& effective_effect =
+            existing_effect->GetIgnoreCSSKeyframes()
+                ? static_cast<const AnimationEffect&>(*existing_effect)
+                : static_cast<const AnimationEffect&>(
+                      *updated_animation.effect);
+        UpdateAnimationFlagsForEffect(effective_effect, filter, builder);
+      }
+      continue;
+    }
+    UpdateAnimationFlagsForInertEffect(
+        *updated_animation.effect, filter, builder,
+        updated_animation.trigger_attachments
+            ? UpdateAnimationFlagsTriggeredState::kTriggered
+            : UpdateAnimationFlagsTriggeredState::kNone);
+  }
 
-  for (const auto& entry : update.NewTransitions())
-    UpdateAnimationFlagsForInertEffect(*entry.value->effect, builder);
+  for (const auto& entry : update.NewTransitions()) {
+    UpdateAnimationFlagsForInertEffect(
+        *entry.value->effect, filter, builder,
+        UpdateAnimationFlagsTriggeredState::kNone);
+  }
 
   if (auto* element_animations = animating_element.GetElementAnimations()) {
     HeapHashSet<Member<const Animation>> cancelled_transitions =
@@ -2438,15 +2502,16 @@ void CSSAnimations::UpdateAnimationFlags(Element& animating_element,
     };
 
     for (auto& entry : element_animations->Animations()) {
-      if (!is_suppressed(*entry.key))
-        UpdateAnimationFlagsForAnimation(*entry.key, builder);
+      if (!is_suppressed(*entry.key)) {
+        UpdateAnimationFlagsForAnimation(*entry.key, filter, builder);
+      }
     }
 
     for (auto& entry : element_animations->GetWorkletAnimations()) {
       // TODO(majidvp): we should check the effect's phase before updating the
       // style once the timing of effect is ready to use.
       // https://crbug.com/814851.
-      UpdateAnimationFlagsForEffect(*entry->GetEffect(), builder);
+      UpdateAnimationFlagsForEffect(*entry->GetEffect(), filter, builder);
     }
 
     EffectStack& effect_stack = element_animations->GetEffectStack();
@@ -2489,6 +2554,8 @@ void CSSAnimations::UpdateAnimationFlags(Element& animating_element,
   }
 
   if (RuntimeEnabledFeatures::TrackAnimatedSourcesEnabled()) {
+    // TODO(freedebreuil): Investigate whether filter should be passed in here
+    // as well.
     UpdateAnimatedSources(update, animating_element, builder);
   }
 }
@@ -2554,13 +2621,18 @@ void CSSAnimations::MaybeApplyPendingUpdate(Element* element) {
   }
 
   for (const auto& entry : pending_update_.AnimationsWithUpdates()) {
-    if (entry.animation->effect()) {
-      auto* effect = To<KeyframeEffect>(entry.animation->effect());
-      if (!effect->GetIgnoreCSSKeyframes())
+    auto& css_animation = To<CSSAnimation>(*entry.animation);
+    // TODO(crbug.com/593915967): Also account for triggers added via script.
+    bool had_trigger = css_animation.GetTriggerAttachments();
+    bool did_update_model = false;
+    auto* effect = DynamicTo<KeyframeEffect>(entry.animation->effect());
+    if (effect) {
+      if (!effect->GetIgnoreCSSKeyframes()) {
         effect->SetModel(entry.effect->Model());
+        did_update_model = true;
+      }
       effect->UpdateSpecifiedTiming(entry.effect->SpecifiedTiming());
     }
-    CSSAnimation& css_animation = To<CSSAnimation>(*entry.animation);
     if (css_animation.TimelineInternal() != entry.timeline) {
       css_animation.setTimeline(entry.timeline);
       css_animation.ResetIgnoreCSSTimeline();
@@ -2572,6 +2644,12 @@ void CSSAnimations::MaybeApplyPendingUpdate(Element* element) {
       element->GetDocument()
           .GetDocumentAnimations()
           .AddCSSAnimationNeedingTriggerAttachment(&css_animation);
+    }
+    bool has_trigger = entry.trigger_attachments;
+    if (Element* target = effect ? effect->EffectTarget() : nullptr;
+        target && target != element &&
+        (has_trigger != had_trigger || (did_update_model && has_trigger))) {
+      target->SetNeedsAnimationStyleRecalc();
     }
     css_animation.SetTriggerActionPlayState(
         entry.play_state_list[entry.index % entry.play_state_list.size()]);
@@ -2914,7 +2992,7 @@ void CSSAnimations::CalculateTransitionUpdateForPropertyHandle(
     const Document& document = state.animating_element.GetDocument();
     const CSSValue* start_css_value =
         AnimationUtils::KeyframeValueFromComputedStyle(
-            property, state.old_style, document,
+            property, before_change_style, document,
             state.animating_element.GetLayoutObject());
     const CSSValue* end_css_value =
         AnimationUtils::KeyframeValueFromComputedStyle(
@@ -3024,16 +3102,6 @@ void CSSAnimations::CalculateTransitionUpdateForPropertyHandle(
   end_keyframe->SetIsAttrTainted(end.is_attr_tainted || is_attr_tainted);
   keyframes.push_back(end_keyframe);
 
-  if (property.GetCSSProperty().IsCompositableProperty() &&
-      CompositorAnimations::CompositedPropertyRequiresSnapshot(property)) {
-    CompositorKeyframeValue* from = CompositorKeyframeValueFactory::Create(
-        property, *state.before_change_style, start_keyframe->Offset().value());
-    CompositorKeyframeValue* to = CompositorKeyframeValueFactory::Create(
-        property, after_change_style, end_keyframe->Offset().value());
-    start_keyframe->SetCompositorValue(from);
-    end_keyframe->SetCompositorValue(to);
-  }
-
   auto* model = MakeGarbageCollected<TransitionKeyframeEffectModel>(keyframes);
   state.update.StartTransition(
       property, state.before_change_style, &after_change_style,
@@ -3059,6 +3127,16 @@ void CSSAnimations::CalculateTransitionUpdateForProperty(
       CalculateTransitionUpdateForStandardProperty(
           state, transition_property, transition_index, writing_direction);
       break;
+    case CSSTransitionData::kTransitionLayoutSize: {
+      // TODO(crbug.com/584989408): Decide whether `layout(...)` should also
+      // suppress regular transitions on corresponding `min-*`/`max-*`
+      // properties.
+      const CSSProperty& physical_property =
+          CSSProperty::Get(transition_property.unresolved_property)
+              .ToPhysical(writing_direction);
+      state.update.UnstartTransition(PropertyHandle(physical_property));
+      break;
+    }
     default:
       break;
   }
@@ -3395,8 +3473,12 @@ const ComputedStyle& CSSAnimations::CalculateBeforeChangeStyle(
 
       for (const auto& interpolation : sample) {
         PropertyHandle handle = interpolation->GetProperty();
-        auto interpolation_map_entry = interpolations_map.insert(
-            handle, MakeGarbageCollected<ActiveInterpolations>());
+        auto interpolation_map_entry =
+            interpolations_map.insert(handle, nullptr);
+        if (interpolation_map_entry.is_new_entry) {
+          interpolation_map_entry.stored_value->value =
+              MakeGarbageCollected<ActiveInterpolations>();
+        }
         auto& active_interpolations =
             *interpolation_map_entry.stored_value->value;
         if (!interpolation->DependsOnUnderlyingValue())
@@ -3679,6 +3761,38 @@ bool IsLineHeightPropertyHandle(const PropertyHandle& property) {
 
 bool IsZoomPropertyHandle(const PropertyHandle& property) {
   return property == PropertyHandle(GetCSSPropertyZoom());
+}
+
+bool IsHighPriorityPropertyHandle(const PropertyHandle& property) {
+  if (property.IsCSSCustomProperty()) {
+    return false;
+  }
+  const CSSProperty& css_property = property.GetCSSProperty();
+  if (!IsHighPriority(css_property.PropertyID())) {
+    return false;
+  }
+  // Font-affecting properties are handled separately (only invalidating base
+  // style when font-relative units are present).
+  if (css_property.AffectsFont()) {
+    return false;
+  }
+  switch (css_property.PropertyID()) {
+    // Handled separately in CanReuseBaseComputedStyle() behind its feature
+    // flag.
+    case CSSPropertyID::kZoom:
+    // Color resolves currentcolor at used-value time, except when accent-color
+    // depends on currentcolor (handled separately via
+    // IsAnimatingColorProperty()).
+    case CSSPropertyID::kColor:
+    case CSSPropertyID::kInternalVisitedColor:
+      return false;
+    default:
+      return true;
+  }
+}
+
+bool IsColorPropertyHandle(const PropertyHandle& property) {
+  return property == PropertyHandle(GetCSSPropertyColor());
 }
 
 bool IsDisplayPropertyHandle(const PropertyHandle& property) {
@@ -4078,6 +4192,20 @@ bool CSSAnimations::IsAnimatingZoomProperty(
   return element_animations &&
          element_animations->GetEffectStack().AffectsProperties(
              IsZoomPropertyHandle);
+}
+
+bool CSSAnimations::IsAnimatingHighPriorityProperties(
+    const ElementAnimations* element_animations) {
+  return element_animations &&
+         element_animations->GetEffectStack().AffectsProperties(
+             IsHighPriorityPropertyHandle);
+}
+
+bool CSSAnimations::IsAnimatingColorProperty(
+    const ElementAnimations* element_animations) {
+  return element_animations &&
+         element_animations->GetEffectStack().AffectsProperties(
+             IsColorPropertyHandle);
 }
 
 bool CSSAnimations::IsAnimatingRevert(

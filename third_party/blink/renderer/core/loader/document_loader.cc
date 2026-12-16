@@ -35,6 +35,7 @@
 #include <utility>
 
 #include "base/auto_reset.h"
+#include "base/check.h"
 #include "base/containers/flat_map.h"
 #include "base/containers/to_vector.h"
 #include "base/debug/crash_logging.h"
@@ -44,6 +45,7 @@
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
+#include "base/not_fatal_until.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/time/default_tick_clock.h"
@@ -54,10 +56,12 @@
 #include "net/storage_access_api/status.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
 #include "services/network/public/cpp/client_hints.h"
+#include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/header_util.h"
 #include "services/network/public/cpp/no_vary_search_header_parser.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "services/network/public/cpp/web_sandbox_flags.h"
+#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
 #include "services/network/public/mojom/timing_allow_origin.mojom-blink.h"
 #include "services/network/public/mojom/url_response_head.mojom-shared.h"
 #include "services/network/public/mojom/web_sandbox_flags.mojom-blink.h"
@@ -67,6 +71,7 @@
 #include "third_party/blink/public/common/loader/loading_behavior_flag.h"
 #include "third_party/blink/public/common/navigation/commit_url.h"
 #include "third_party/blink/public/common/scheme_registry.h"
+#include "third_party/blink/public/common/security/opaque_origin_trustworthiness.h"
 #include "third_party/blink/public/mojom/commit_result/commit_result.mojom-blink.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/frame.mojom-blink.h"
@@ -152,7 +157,7 @@
 #include "third_party/blink/renderer/core/speculation_rules/speculation_rule_set.h"
 #include "third_party/blink/renderer/core/speculation_rules/speculation_rules_header.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
-#include "third_party/blink/renderer/core/timing/event_timing.h"
+#include "third_party/blink/renderer/core/timing/performance.h"
 #include "third_party/blink/renderer/core/timing/profiler_group.h"
 #include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
 #include "third_party/blink/renderer/core/timing/window_performance.h"
@@ -357,25 +362,6 @@ ConvertPermissionStatusHashMapToFlatMap(
   return flat_map;
 }
 
-// Returns true if any ancestor of `frame` is not potentially trustworthy,
-// stopping at secure-context roots. This mirrors
-// `LocalDOMWindow::HasInsecureContextInAncestors()`, which can't be used while
-// computing the origin of a new document because its window isn't set up yet.
-bool HasInsecureContextInAncestors(const LocalFrame& frame) {
-  for (const Frame* parent = frame.Tree().Parent(); parent;
-       parent = parent->Tree().Parent()) {
-    if (parent->GetSecurityContext()->IsSecureContextRoot()) {
-      return false;
-    }
-    if (!parent->GetSecurityContext()
-             ->GetSecurityOrigin()
-             ->IsPotentiallyTrustworthy()) {
-      return true;
-    }
-  }
-  return false;
-}
-
 }  // namespace
 
 struct SameSizeAsDocumentLoader
@@ -396,6 +382,7 @@ struct SameSizeAsDocumentLoader
   scoped_refptr<EncodedFormData> http_body;
   AtomicString http_content_type;
   scoped_refptr<const SecurityOrigin> requestor_origin;
+  scoped_refptr<const SecurityOrigin> generated_document_owner_origin;
   KURL unreachable_url;
   KURL pre_redirect_url_for_failed_navigations;
   std::unique_ptr<WebNavigationBodyLoader> body_loader;
@@ -589,6 +576,8 @@ DocumentLoader::DocumentLoader(
       http_body_(params_->http_body),
       http_content_type_(static_cast<String>(params_->http_content_type)),
       requestor_origin_(params_->requestor_origin),
+      generated_document_owner_origin_(
+          params_->generated_document_owner_origin),
       unreachable_url_(params_->unreachable_url),
       pre_redirect_url_for_failed_navigations_(
           params_->pre_redirect_url_for_failed_navigations),
@@ -785,6 +774,8 @@ DocumentLoader::CreateWebNavigationParamsToCloneDocument() {
   // with the sandbox flags set in CalculateSandboxFlags().
   // |is_client_redirect_| is not copied since future same-document navigations
   // will reset the state anyways.
+  // |generated_document_owner_origin_| is not copied since the embedder did not
+  // generate the new document.
   // |archive_| and other states might need to be copied, but we need to add
   // fields to WebNavigationParams and create WebMHTMLArchive, etc.
   // TODO(https://crbug.com/1151954): Copy |archive_| and other attributes.
@@ -982,7 +973,7 @@ void DocumentLoader::DispatchLcppFontPreloads(
     fonts_link.Append(">; rel=\"preload\"; as=\"font\"");
   }
   PreloadHelper::LoadLinksFromHeader(
-      fonts_link.ToString(), GetResponse().CurrentRequestUrl(), *frame_,
+      fonts_link, GetResponse().CurrentRequestUrl(), *frame_,
       frame_->GetDocument(), mode, viewport,
       nullptr /* alternate_resource_info */,
       nullptr /* recursive_prefetch_token */, nullptr /* initiator_world */);
@@ -1077,25 +1068,23 @@ void DocumentLoader::RunURLAndHistoryUpdateSteps(
     FirePopstate fire_popstate,
     bool should_skip_screenshot,
     UserNavigationInvolvement involvement,
+    bool has_transient_user_activation,
     PerformanceTimelineEntryIdInfo interaction_id,
     bool is_browser_initiated,
     bool is_synchronously_committed,
     const SecurityOrigin* initiator_origin) {
-  // Unless the caller has explicitly provided an initiator (e.g. when
+  // Unless the caller has explicitly provided an initiator origin (e.g. when
   // committing an intercepted navigate event that was started by a different
-  // frame), use the security origin of this frame since callers of this
-  // method must already have performed same origin checks.
-  // is_browser_initiated is false and is_synchronously_committed is true
-  // because anything invoking this algorithm is a renderer-initiated navigation
-  // in this process.
+  // frame), use the security origin of this frame since direct callers of this
+  // method are same-origin synchronous updates in this frame.
   UpdateForSameDocumentNavigation(
       new_url, history_item, same_document_navigation_type, std::move(data),
       type, fire_popstate,
       initiator_origin ? initiator_origin
                        : frame_->DomWindow()->GetSecurityOrigin(),
       is_browser_initiated, is_synchronously_committed,
-      LocalFrame::HasTransientUserActivation(frame_), involvement,
-      /*has_ua_visual_transition*/ false, should_skip_screenshot,
+      has_transient_user_activation, involvement,
+      /*has_ua_visual_transition=*/false, should_skip_screenshot,
       interaction_id);
 }
 
@@ -1217,20 +1206,20 @@ void DocumentLoader::UpdateForSameDocumentNavigation(
     // Apply a heuristic to mitigate inaccurate stack tagging caused by common
     // API monkey patches (e.g., pushState or replaceState). This ensures the
     // execution is attributed to the true originator of the call.
-    AdTracker::MonkeyPatchableApi monkey_patchable_api =
-        AdTracker::MonkeyPatchableApi::kNone;
+    AdTracker::MonkeyPatchableApiSet monkey_patchable_apis;
     if (same_document_navigation_type ==
         mojom::blink::SameDocumentNavigationType::kHistoryApi) {
       if (type == WebFrameLoadType::kStandard) {
-        monkey_patchable_api = AdTracker::MonkeyPatchableApi::kHistoryPushState;
+        monkey_patchable_apis = {
+            AdTracker::MonkeyPatchableApi::kHistoryPushState};
       } else if (type == WebFrameLoadType::kReplaceCurrentItem) {
-        monkey_patchable_api =
-            AdTracker::MonkeyPatchableApi::kHistoryReplaceState;
+        monkey_patchable_apis = {
+            AdTracker::MonkeyPatchableApi::kHistoryReplaceState};
       }
     }
 
     caused_by_ad = ad_tracker->IsAdScriptInStack(
-        /*ignore_monkey_patch=*/monkey_patchable_api);
+        /*ignore_monkey_patches=*/monkey_patchable_apis);
   }
 
   if (frame_->DomWindow() &&
@@ -1351,25 +1340,30 @@ void DocumentLoader::SetHistoryItemStateForCommit(
     return;
   }
 
+  WebHistoryCommitType history_commit_type = LoadTypeToCommitType(load_type);
+  bool is_same_origin_inert_commit =
+      history_commit_type == kWebHistoryInertCommit &&
+      SecurityOrigin::Create(old_item->Url())
+          ->CanAccess(SecurityOrigin::Create(history_item_->Url()).get());
+
   // The navigation API key corresponds to a "slot" in the back/forward list,
   // and should be shared for all replacing navigations so long as the
   // navigation isn't cross-origin.
-  WebHistoryCommitType history_commit_type = LoadTypeToCommitType(load_type);
-  if (history_commit_type == kWebHistoryInertCommit &&
-      SecurityOrigin::Create(old_item->Url())
-          ->CanAccess(SecurityOrigin::Create(history_item_->Url()).get())) {
+  if (is_same_origin_inert_commit) {
     history_item_->SetNavigationApiKey(old_item->GetNavigationApiKey());
   }
 
   // The navigation API id corresponds to a "session history entry", and so
-  // should be carried over across reloads.
-  if (IsReloadLoadType(load_type))
+  // should be carried over across same-origin reloads.
+  if (IsReloadLoadType(load_type) && is_same_origin_inert_commit) {
     history_item_->SetNavigationApiId(old_item->GetNavigationApiId());
+  }
 
   // The navigation API's state is stickier than the legacy History state. It
-  // always propagates by default to a same-document navigation.
+  // always propagates by default to a same-document navigation, and across
+  // same-origin reloads.
   if (navigation_type == HistoryNavigationType::kFragment ||
-      IsReloadLoadType(load_type)) {
+      (IsReloadLoadType(load_type) && is_same_origin_inert_commit)) {
     history_item_->SetNavigationApiState(old_item->GetNavigationApiState());
   }
 
@@ -1448,7 +1442,7 @@ void DocumentLoader::BodyDataReceivedImpl(BodyData& data) {
   TRACE_EVENT("loading", "DocumentLoader::HandleData",
               perfetto::Flow::FromPointer(this), "length", encoded_data.size());
 
-  DCHECK(!frame_->GetPage()->Paused());
+  CHECK(!frame_->GetPage()->Paused(), base::NotFatalUntil::M165);
   time_of_last_data_received_ = clock_->NowTicks();
 
   if (loading_main_document_from_mhtml_archive_) {
@@ -1569,10 +1563,15 @@ void DocumentLoader::FinishedLoading(base::TimeTicks finish_time) {
   body_loader_.reset();
   virtual_time_pauser_.UnpauseVirtualTime();
 
-  DCHECK(commit_reason_ == CommitReason::kInitialization ||
-         !frame_->GetPage()->Paused() ||
-         MainThreadDebugger::Instance(frame_->DomWindow()->GetIsolate())
-             ->IsPaused());
+  if (!frame_) {
+    return;
+  }
+
+  CHECK(commit_reason_ == CommitReason::kInitialization ||
+            !frame_->GetPage()->Paused() ||
+            MainThreadDebugger::Instance(frame_->DomWindow()->GetIsolate())
+                ->IsPaused(),
+        base::NotFatalUntil::M165);
 
   if (loading_main_document_from_mhtml_archive_ && state_ < kCommitted) {
     // The browser process should block any navigation to an MHTML archive
@@ -1596,9 +1595,6 @@ void DocumentLoader::FinishedLoading(base::TimeTicks finish_time) {
   if (response_end_time.is_null())
     response_end_time = clock_->NowTicks();
   GetTiming().SetResponseEnd(response_end_time);
-
-  if (!frame_)
-    return;
 
   if (parser_) {
     if (parser_blocked_count_) {
@@ -1876,6 +1872,7 @@ mojom::CommitResult DocumentLoader::CommitSameDocumentNavigation(
     params->source_element = source_element;
     params->destination_item = history_item;
     params->initiator_origin = initiator_origin;
+    params->has_transient_user_activation = has_transient_user_activation;
     params->is_browser_initiated = is_browser_initiated;
     params->has_ua_visual_transition = has_ua_visual_transition;
     params->is_synchronously_committed_same_document =
@@ -2587,9 +2584,11 @@ scoped_refptr<SecurityOrigin> DocumentLoader::CalculateOrigin(
                                                        requestor_origin_.get());
   }
 
-  if ((policy_container_->GetPolicies().sandbox_flags &
+  const bool is_origin_sandboxed =
+      (policy_container_->GetPolicies().sandbox_flags &
        network::mojom::blink::WebSandboxFlags::kOrigin) !=
-      network::mojom::blink::WebSandboxFlags::kNone) {
+      network::mojom::blink::WebSandboxFlags::kNone;
+  if (is_origin_sandboxed) {
     // If `origin_to_commit_` is set, don't create a new opaque origin, but just
     // use `origin_to_commit_`, which is already opaque.
     scoped_refptr<SecurityOrigin> sandbox_origin;
@@ -2613,12 +2612,13 @@ scoped_refptr<SecurityOrigin> DocumentLoader::CalculateOrigin(
 
     CHECK(sandbox_origin->IsOpaque());
 
-    // If we're supposed to inherit our security origin from our
-    // owner, but we're also sandboxed, the only things we inherit are
-    // the origin's potential trustworthiness and the ability to
-    // load local resources. The latter lets about:blank iframes in
-    // file:// URL documents load images and other resources from
-    // the file system.
+    // If we're supposed to inherit our security origin from our owner, but
+    // we're also sandboxed, the only things we inherit are the origin's
+    // potential trustworthiness (handled via
+    // `IsOriginOpaqueAndPotentiallyTrustworthy()` below when
+    // `kUnifiedOpaqueOriginTrustworthiness` is enabled) and the ability to load
+    // local resources. The latter lets about:blank iframes in file:// URL
+    // documents load images and other resources from the file system.
     //
     // Note: Sandboxed about:srcdoc iframe without "allow-same-origin" aren't
     // allowed to load user's file, even if its parent can.
@@ -2626,19 +2626,19 @@ scoped_refptr<SecurityOrigin> DocumentLoader::CalculateOrigin(
       // We should only have a sandboxed, srcdoc frame without an owner
       // document if isolated-sandboxed-iframes is enabled. Only cases that
       // would normally inherit the origin need to be handled here, and a
-      // sandboxed about:blank document won't be moved out of process. data:
-      // URLs are handled separately below.
+      // sandboxed about:blank document won't be moved out of process.
       CHECK(owner_document ||
             base::FeatureList::IsEnabled(features::kIsolateSandboxedIframes));
-
-      bool is_potentially_trustworthy =
+      if (!base::FeatureList::IsEnabled(
+              features::kUnifiedOpaqueOriginTrustworthiness) &&
           origin->GetOriginOrPrecursorOriginIfOpaque()
-              ->IsPotentiallyTrustworthy();
-      if (is_potentially_trustworthy) {
+              ->IsPotentiallyTrustworthy()) {
         sandbox_origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
       }
     } else if (owner_document) {
-      if (origin->IsPotentiallyTrustworthy()) {
+      if (!base::FeatureList::IsEnabled(
+              features::kUnifiedOpaqueOriginTrustworthiness) &&
+          origin->IsPotentiallyTrustworthy()) {
         sandbox_origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
       }
       if (origin->CanLoadLocalResources()) {
@@ -2688,32 +2688,60 @@ scoped_refptr<SecurityOrigin> DocumentLoader::CalculateOrigin(
     origin->GrantLoadLocalResources();
   }
 
-  if (origin->IsOpaque()) {
-    KURL url = url_.IsEmpty() ? BlankUrl() : url_;
-    if (SecurityOrigin::Create(url)->IsPotentiallyTrustworthy()) {
-      origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
-    } else if (url.ProtocolIsData() && frame_->Tree().Parent() &&
-               !HasInsecureContextInAncestors(*frame_) &&
-               RuntimeEnabledFeatures::DataUrlSubframeSecureContextEnabled()) {
-      // data: URLs are "potentially trustworthy URLs" [1], but their origin is
-      // opaque. Per the HTML Standard's "secure context" algorithm [2], a data:
-      // document is a secure context iff its top-level document is one (and
-      // the top-level document is not itself a data: document).
-      //
-      // Only flag the origin when the ancestors are secure, since the flag is
-      // observable beyond this document: documents that alias this
-      // SecurityOrigin (e.g. the initial about:blank of a popup opened by this
-      // document, which has no ancestors to walk) must only be secure if this
-      // document is. This also lets same-process descendants walk past this
-      // document in `HasInsecureContextInAncestors()`.
-      //
-      // Frames without a parent (including fenced frame roots) are top-level,
-      // and must stay non-secure.
-      //
-      // [1]:
-      // https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-url
-      // [2]: https://html.spec.whatwg.org/C/#secure-context
-      origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
+  // Do not mark a Document-Policy-blocked response's opaque origin as
+  // potentially trustworthy: `ReplaceWithEmptyDocument()` rewrites `url_` to
+  // the placeholder `"data:,"`, which would otherwise trigger the `data:`
+  // subframe branch below and make the blocked document a secure context.
+  if (origin->IsOpaque() && !was_blocked_by_document_policy_) {
+    if (base::FeatureList::IsEnabled(
+            features::kUnifiedOpaqueOriginTrustworthiness)) {
+      const SecurityOrigin* candidate_owner_origin = nullptr;
+      if (owner_document && owner_document->domWindow()) {
+        candidate_owner_origin =
+            owner_document->domWindow()->GetSecurityOrigin();
+      } else if (Frame* candidate_owner_frame = frame_->Tree().Parent()
+                                                    ? frame_->Tree().Parent()
+                                                    : frame_->Opener()) {
+        if (const SecurityContext* owner_context =
+                candidate_owner_frame->GetSecurityContext()) {
+          candidate_owner_origin = owner_context->GetSecurityOrigin();
+        }
+      }
+      std::optional<OpaqueOriginTrustworthinessContext::OwnerOriginInfo>
+          candidate_owner;
+      if (candidate_owner_origin) {
+        candidate_owner = {
+            .origin = candidate_owner_origin->ToUrlOrigin(),
+            .is_potentially_trustworthy =
+                candidate_owner_origin->IsPotentiallyTrustworthy()};
+      }
+      std::optional<url::Origin> initiator_url_origin;
+      if (requestor_origin_) {
+        initiator_url_origin = requestor_origin_->ToUrlOrigin();
+      }
+      if (IsOriginOpaqueAndPotentiallyTrustworthy(
+              GURL(url_), origin->ToUrlOrigin(),
+              {.is_origin_sandboxed = is_origin_sandboxed,
+               .is_initial_empty_document = url_.IsEmpty(),
+               .is_subframe = frame_->Tree().Parent() != nullptr,
+               .candidate_owner = std::move(candidate_owner),
+               .initiator_origin = initiator_url_origin,
+               .data_url_subframe_secure_context_enabled =
+                   RuntimeEnabledFeatures::
+                       DataUrlSubframeSecureContextEnabled()},
+              [&] { return !frame_->HasInsecureContextInAncestors(); })) {
+        origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
+      }
+    } else {
+      KURL url = url_.IsEmpty() ? BlankUrl() : url_;
+      if (SecurityOrigin::Create(url)->IsPotentiallyTrustworthy()) {
+        origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
+      } else if (url.ProtocolIsData() && frame_->Tree().Parent() &&
+                 !frame_->HasInsecureContextInAncestors() &&
+                 RuntimeEnabledFeatures::
+                     DataUrlSubframeSecureContextEnabled()) {
+        origin->SetOpaqueOriginIsPotentiallyTrustworthy(true);
+      }
     }
   }
   if (origin_to_commit_) {
@@ -2957,7 +2985,6 @@ void DocumentLoader::InitializeWindow(Document* owner_document) {
         owner_document->domWindow()->GetAgent()->GetAgentClusterKey();
   }
 
-  bool inherited_has_storage_access = false;
   // In some rare cases, we'll re-use a LocalDOMWindow for a new Document. For
   // example, when a script calls window.open("..."), the browser gives
   // JavaScript a window synchronously but kicks off the load in the window
@@ -2971,17 +2998,6 @@ void DocumentLoader::InitializeWindow(Document* owner_document) {
     auto* agent =
         GetWindowAgentForAgentClusterKey(frame_.Get(), agent_cluster_key);
     frame_->SetDOMWindow(MakeGarbageCollected<LocalDOMWindow>(*frame_, agent));
-
-    frame_->DomWindow()->SetStorageAccessApiStatus(storage_access_api_status_);
-    inherited_has_storage_access = [this]() -> bool {
-      switch (storage_access_api_status_) {
-        case net::StorageAccessApiStatus::kNone:
-          return false;
-        case net::StorageAccessApiStatus::kAccessViaAPI:
-          return true;
-      }
-      NOTREACHED();
-    }();
   } else {
     if (frame_->GetSettings()->GetShouldReuseGlobalForUnownedMainFrame() &&
         frame_->IsMainFrame()) {
@@ -3051,9 +3067,6 @@ void DocumentLoader::InitializeWindow(Document* owner_document) {
       HeapMojoRemote<mojom::blink::ContentSecurityNotifier>(
           frame_->DomWindow());
 
-  base::UmaHistogramBoolean("API.StorageAccess.DocumentInheritedStorageAccess",
-                            inherited_has_storage_access);
-
   frame_->DomWindow()->SetInitiatorStateToken(initiator_state_token_);
 
   // Set after the window is chosen, because a same-origin commit from the
@@ -3093,6 +3106,8 @@ void DocumentLoader::InitializeWindow(Document* owner_document) {
   // SecurityContext so same-process descendants see it in
   // HasInsecureContextInAncestors().
   security_context.SetIsSecureContextRoot(is_secure_context_root_);
+  security_context.SetGeneratedDocumentOwnerOrigin(
+      generated_document_owner_origin_);
   // Requires SecurityOrigin to be initialized.
   OriginTrialContext::AddTokensFromHeader(
       frame_->DomWindow(), response_.HttpHeaderField(http_names::kOriginTrial));
@@ -3213,8 +3228,6 @@ void DocumentLoader::CommitNavigation() {
       ->GetRuntimeFeatureStateOverrideContext()
       ->ApplyOverrideValuesFromParams(modified_runtime_features_);
 
-  frame_->DomWindow()->SetCanvasNoiseToken(std::nullopt);
-
   // Previous same-document navigation tasks are not relevant once a
   // cross-document navigation has happened.
   if (auto* tracker = scheduler::TaskAttributionTracker::From(
@@ -3289,6 +3302,25 @@ void DocumentLoader::CommitNavigation() {
         document_policy_,
         response_.HttpHeaderField(http_names::kDocumentPolicyReportOnly));
   }
+
+  if (base::FeatureList::IsEnabled(
+          network::features::kEnforceStorageAccessApiRestrictions) &&
+      !frame_->DomWindow()->IsFeatureEnabled(
+          network::mojom::blink::PermissionsPolicyFeature::kStorageAccessAPI)) {
+    storage_access_api_status_ = net::StorageAccessApiStatus::kNone;
+  }
+  frame_->DomWindow()->SetStorageAccessApiStatus(storage_access_api_status_);
+  bool inherited_has_storage_access = false;
+  switch (storage_access_api_status_) {
+    case net::StorageAccessApiStatus::kNone:
+      inherited_has_storage_access = false;
+      break;
+    case net::StorageAccessApiStatus::kAccessViaAPI:
+      inherited_has_storage_access = true;
+      break;
+  }
+  base::UmaHistogramBoolean("API.StorageAccess.DocumentInheritedStorageAccess",
+                            inherited_has_storage_access);
 
   navigation_scroll_allowed_ = !frame_->DomWindow()->IsFeatureEnabled(
       mojom::blink::DocumentPolicyFeature::kForceLoadAtTop);
@@ -3511,7 +3543,10 @@ void DocumentLoader::CommitNavigation() {
 
   {
     // Notify the browser process about the commit.
-    FrameNavigationDisabler navigation_disabler(*frame_);
+    // Navigations must remain disabled across the entire commit transition
+    // (enforced by FrameLoader::CommitNavigation()).
+    CHECK(commit_reason_ == CommitReason::kInitialization ||
+          !frame_->IsNavigationAllowed());
     if (commit_reason_ == CommitReason::kInitialization) {
       // There's no observers yet so nothing to notify.
     } else if (IsJavaScriptURLOrXSLTCommitOrDiscard()) {
@@ -3551,9 +3586,6 @@ void DocumentLoader::CommitNavigation() {
         ".OutermostMainFrame.NewNavigation.IsHTTPOrHTTPS",
         timer.Elapsed());
   }
-
-  // Load the document if needed.
-  StartLoadingResponse();
 }
 
 void DocumentLoader::CreateParserPostCommit() {
@@ -4017,6 +4049,11 @@ void DocumentLoader::NotifyPrerenderingDocumentActivated(
   }
 
   GetTiming().SetActivationStart(*params.activation_start);
+
+  // Prerendered documents may complete load while prerendering before
+  // `activationStart` is known, so flush an updated navigation snapshot now.
+  Performance::NotifyDeclarativeNavigationTimingChanged(
+      frame_.Get(), /*flush_immediately=*/true);
 
   if (params.view_transition_state) {
     CHECK(!view_transition_state_);

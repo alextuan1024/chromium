@@ -40,11 +40,14 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.omnibox.LocationBarEmbedder;
 import org.chromium.chrome.browser.omnibox.R;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
+import org.chromium.chrome.browser.omnibox.suggestions.omt_prefetch.SuggestionsOmtOverlayView;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.components.omnibox.OmniboxFeatureList;
+import org.chromium.omnibox.mojom.NavigationPredictor;
 import org.chromium.ui.AsyncViewStub;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
@@ -76,6 +79,8 @@ public class AutocompleteCoordinatorUnitTest {
 
     private static class TestOmniboxSuggestionsDropdown extends OmniboxSuggestionsDropdown {
         private boolean mIsShown = true;
+        private @Nullable Integer mSelectedIndex;
+        private boolean mResetSelectionCalled;
 
         TestOmniboxSuggestionsDropdown(Context context) {
             super(context, null);
@@ -84,6 +89,16 @@ public class AutocompleteCoordinatorUnitTest {
         @Override
         public boolean isShown() {
             return mIsShown;
+        }
+
+        @Override
+        public void resetSelection() {
+            mResetSelectionCalled = true;
+        }
+
+        @Override
+        public @Nullable Integer getSelectedIndex() {
+            return mSelectedIndex;
         }
     }
 
@@ -196,6 +211,29 @@ public class AutocompleteCoordinatorUnitTest {
     }
 
     @Test
+    public void testIsFirstItemSelectedByDefault_delegatesToMediator() {
+        doReturn(true).when(mAutocompleteMediator).isFirstItemSelectedByDefault();
+        assertTrue(mAutocompleteCoordinator.isFirstItemSelectedByDefault());
+
+        doReturn(false).when(mAutocompleteMediator).isFirstItemSelectedByDefault();
+        assertFalse(mAutocompleteCoordinator.isFirstItemSelectedByDefault());
+    }
+
+    @Test
+    public void testResetSelection_notifiesMediatorWithSelectedIndex() {
+        mSuggestionsDropdown.mSelectedIndex = 0;
+        mAutocompleteCoordinator.resetSelection();
+        assertTrue(mSuggestionsDropdown.mResetSelectionCalled);
+        verify(mAutocompleteMediator).onSelectionReset(0);
+
+        mSuggestionsDropdown.mResetSelectionCalled = false;
+        mSuggestionsDropdown.mSelectedIndex = null;
+        mAutocompleteCoordinator.resetSelection();
+        assertTrue(mSuggestionsDropdown.mResetSelectionCalled);
+        verify(mAutocompleteMediator).onSelectionReset(null);
+    }
+
+    @Test
     public void testIsServingSuggestions_requiresContainerAndDropdownShown() {
         doReturn(true).when(mAutocompleteMediator).isInInputSession();
         doReturn(2).when(mAutocompleteMediator).getSuggestionCount();
@@ -254,6 +292,14 @@ public class AutocompleteCoordinatorUnitTest {
         assertNull(overlay.getParent());
         overlay.getInputThreadForTesting().join();
         assertFalse(overlay.getInputThreadForTesting().isAlive());
+    }
+
+    @Test
+    public void testPrefetchDefaultMatch() {
+        mAutocompleteCoordinator.prefetchDefaultMatch(1234L, NavigationPredictor.ENTER_KEY_DOWN);
+
+        verify(mAutocompleteMediator)
+                .prefetchDefaultMatch(1234L, NavigationPredictor.ENTER_KEY_DOWN);
     }
 
     private AutocompleteCoordinator createCoordinatorWithSuggestionsStub() {

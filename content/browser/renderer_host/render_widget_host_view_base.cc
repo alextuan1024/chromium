@@ -4,7 +4,10 @@
 
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
 
+#include <algorithm>
+#include <array>
 #include <optional>
+#include <utility>
 
 #include "base/auto_reset.h"
 #include "base/check.h"
@@ -21,7 +24,9 @@
 #include "components/input/render_widget_host_input_event_router.h"
 #include "components/input/render_widget_host_view_input_observer.h"
 #include "components/viz/common/features.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "components/viz/common/surfaces/subtree_capture_id.h"
+#include "components/viz/common/surfaces/tracked_element_rects.h"
 #include "components/viz/host/host_frame_sink_manager.h"
 #include "content/browser/compositor/surface_utils.h"
 #include "content/browser/device_posture/device_posture_provider_impl.h"
@@ -32,6 +37,7 @@
 #include "content/browser/renderer_host/input/synthetic_gesture_target_base.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_process_host_impl.h"
+#include "content/browser/renderer_host/render_view_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_delegate.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_owner_delegate.h"
@@ -45,6 +51,7 @@
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/common/page_visibility_state.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/input/web_touch_event.h"
 #include "third_party/blink/public/mojom/frame/intrinsic_sizing_info.mojom.h"
 #include "third_party/blink/public/mojom/unbounded_element/unbounded_element.mojom.h"
 #include "ui/accessibility/ax_tree_id.h"
@@ -58,6 +65,7 @@
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/gfx/geometry/size_f.h"
+#include "ui/gfx/geometry/vector2d_f.h"
 
 #if BUILDFLAG(IS_OZONE)
 #include "ui/ozone/public/ozone_platform.h"
@@ -147,11 +155,29 @@ RenderWidgetHostViewBase* RenderWidgetHostViewBase::GetRootView() {
   return this;
 }
 
+bool RenderWidgetHostViewBase::EvictIfInBackForwardCache(uint64_t reason) {
+  if (!host_) {
+    return false;
+  }
+  if (host_->owner_delegate()) {
+    return host_->owner_delegate()->EvictIfInBackForwardCache(reason);
+  }
+  if (auto creator_id = host_->GetPopupCreatorFrameId()) {
+    if (RenderFrameHostImpl* creator_rfh =
+            RenderFrameHostImpl::FromID(*creator_id)) {
+      return creator_rfh->render_view_host()->EvictIfInBackForwardCache(reason);
+    }
+  }
+  return false;
+}
+
 void RenderWidgetHostViewBase::SelectionChanged(const std::u16string& text,
                                                 size_t offset,
-                                                const gfx::Range& range) {
+                                                const gfx::Range& range,
+                                                bool set_by_script) {
   if (GetTextInputManager())
-    GetTextInputManager()->SelectionChanged(this, text, offset, range);
+    GetTextInputManager()->SelectionChanged(this, text, offset, range,
+                                            set_by_script);
 }
 
 gfx::Size RenderWidgetHostViewBase::GetRequestedRendererSize() {
@@ -288,12 +314,13 @@ void RenderWidgetHostViewBase::CopyMainAndPopupFromSurface(
           return;
         }
 
-        // Build a new callback that actually combines images.
+        // Build a new callback that actually combines images and tracked
+        // element rects.
         auto popup_done_callback = base::BindOnce(
             [](base::OnceCallback<void(const content::CopyFromSurfaceResult&)>
                    final_callback,
                const gfx::Vector2d offset,
-               const content::CopyFromSurfaceResult& main_result,
+               content::CopyFromSurfaceResult main_result,
                const content::CopyFromSurfaceResult& popup_result) {
               // If main_result is not available, there is nothing to combine
               // into.
@@ -308,6 +335,35 @@ void RenderWidgetHostViewBase::CopyMainAndPopupFromSurface(
                 SkCanvas canvas(main_result->bitmap, SkSurfaceProps{});
                 canvas.drawImage(popup_result->bitmap.asImage(), offset.x(),
                                  offset.y());
+
+                // `popup_result->tracked_element_rects` are already in the
+                // pixel coordinate space of `popup_result->bitmap` (including
+                // any `CopyOutputRequest` scaling). Clip to `popup_bounds`,
+                // translate by the same `offset` used to draw the bitmap, and
+                // clip to `main_bounds` before merging.
+                const gfx::Rect popup_bounds(popup_result->bitmap.width(),
+                                             popup_result->bitmap.height());
+                const gfx::Rect main_bounds(main_result->bitmap.width(),
+                                            main_result->bitmap.height());
+                for (const auto& [feature, rects] :
+                     popup_result->tracked_element_rects) {
+                  for (const viz::TrackedElementRect& rect : rects) {
+                    gfx::Rect visible_bounds =
+                        gfx::IntersectRects(rect.visible_bounds, popup_bounds);
+                    if (visible_bounds.IsEmpty()) {
+                      continue;
+                    }
+                    visible_bounds.Offset(offset);
+                    visible_bounds.Intersect(main_bounds);
+                    if (visible_bounds.IsEmpty()) {
+                      continue;
+                    }
+                    viz::TrackedElementRect combined_rect = rect;
+                    combined_rect.visible_bounds = visible_bounds;
+                    main_result->tracked_element_rects[feature].push_back(
+                        std::move(combined_rect));
+                  }
+                }
               }
 
               std::move(final_callback).Run(main_result);
@@ -389,9 +445,27 @@ RenderWidgetHostViewBase::CreateVideoCapturer() {
 }
 
 std::u16string RenderWidgetHostViewBase::GetSelectedText() {
-  if (!GetTextInputManager())
+  TextInputManager* text_input_manager = GetTextInputManager();
+  if (!text_input_manager) {
     return std::u16string();
-  return GetTextInputManager()->GetTextSelection(this)->selected_text();
+  }
+  const TextInputManager::TextSelection* selection =
+      text_input_manager->GetTextSelection(this);
+  // Don't export the text of a password-like selection.
+  if (!selection || selection->is_masked()) {
+    return std::u16string();
+  }
+  return selection->selected_text();
+}
+
+size_t RenderWidgetHostViewBase::GetSelectedTextLength() {
+  TextInputManager* text_input_manager = GetTextInputManager();
+  if (!text_input_manager) {
+    return 0;
+  }
+  const TextInputManager::TextSelection* selection =
+      text_input_manager->GetTextSelection(this);
+  return selection ? selection->selected_text().length() : 0;
 }
 
 void RenderWidgetHostViewBase::SetBackgroundColor(SkColor color) {
@@ -850,6 +924,19 @@ void RenderWidgetHostViewBase::ProcessTouchEvent(
     NOTREACHED();
   }
 
+  // Dismiss any active unbounded surface if a new touch sequence begins
+  // completely outside its bounds (ignoring secondary fingers landing
+  // mid-sequence).
+  if (event.IsTouchSequenceStart()) {
+    std::array<gfx::PointF, blink::WebTouchEvent::kTouchesLengthCap> points;
+    const size_t count = std::min<size_t>(event.touches_length, points.size());
+    for (size_t i = 0; i < count; ++i) {
+      points[i] = event.touches[i].PositionInWidget();
+    }
+    MaybeDismissUnboundedSurfaceForPoints(base::span(points).first(count),
+                                          /*is_touch=*/true);
+  }
+
   PreProcessTouchEvent(event);
   host()->GetRenderInputRouter()->ForwardTouchEventWithLatencyInfo(event,
                                                                    latency);
@@ -1078,6 +1165,79 @@ void RenderWidgetHostViewBase::DismissUnboundedSurface() {
              root_view && root_view != this) {
     root_view->DismissUnboundedSurface();
   }
+}
+
+bool RenderWidgetHostViewBase::IsPointInUnboundedSurface(
+    const gfx::PointF& point_in_view) {
+  RenderWidgetHostViewBase* root_view = GetRootView();
+  if (!root_view || !root_view->HasActiveUnboundedSurface()) {
+    return false;
+  }
+  UnboundedSurfaceWindow* unbounded_window =
+      root_view->GetUnboundedSurfaceWindow();
+  if (!unbounded_window || !unbounded_window->IsValid()) {
+    return false;
+  }
+  gfx::PointF point_in_root = point_in_view;
+  float tolerance = 0.0f;
+  if (this != root_view) {
+    // Allow a small float tolerance to absorb precision loss from
+    // round-tripping coordinates root -> child -> root under non-unit DSF or
+    // CSS transforms.
+    constexpr float kRoundTripTolerance = 1e-2f;
+    tolerance = kRoundTripTolerance;
+    if (!TransformPointToCoordSpaceForView(point_in_view, root_view,
+                                           &point_in_root)) {
+      point_in_root =
+          point_in_view +
+          gfx::Vector2dF(GetViewBounds().OffsetFromOrigin() -
+                         root_view->GetViewBounds().OffsetFromOrigin());
+    }
+  }
+  return unbounded_window->ContainsRootPoint(point_in_root, tolerance);
+}
+
+void RenderWidgetHostViewBase::MaybeDismissUnboundedSurfaceForPoints(
+    base::span<const gfx::PointF> points_in_view,
+    bool is_touch) {
+  if (points_in_view.empty()) {
+    return;
+  }
+  RenderWidgetHostViewBase* root_view = GetRootView();
+  UnboundedSurfaceWindow* unbounded_window =
+      root_view ? root_view->GetUnboundedSurfaceWindow() : nullptr;
+  if (!unbounded_window || !unbounded_window->IsValid()) {
+    return;
+  }
+  if (is_touch && unbounded_window->HasActiveTouch()) {
+    return;
+  }
+  for (const gfx::PointF& point : points_in_view) {
+    if (IsPointInUnboundedSurface(point)) {
+      return;
+    }
+  }
+  root_view->DismissUnboundedSurface();
+}
+
+input::RenderWidgetHostViewInput*
+RenderWidgetHostViewBase::GetUnboundedSurfaceTargetAtPoint(
+    const gfx::PointF& point_in_root,
+    gfx::PointF* transformed_point) {
+  if (!unbounded_surface_window_ ||
+      !unbounded_surface_window_->ContainsRootPoint(point_in_root)) {
+    return nullptr;
+  }
+  RenderWidgetHostViewBase* target_view =
+      unbounded_surface_window_->GetTargetView();
+  if (!target_view) {
+    return nullptr;
+  }
+  if (!TransformPointToCoordSpaceForView(point_in_root, target_view,
+                                         transformed_point)) {
+    return nullptr;
+  }
+  return target_view;
 }
 
 bool RenderWidgetHostViewBase::TakeDismissUnboundedSurfaceCalledForTesting() {

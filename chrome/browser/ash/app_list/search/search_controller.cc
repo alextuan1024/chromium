@@ -86,7 +86,7 @@ void SearchController::Initialize() {
       profile_, list_controller_, base::DefaultClock::GetInstance());
   app_discovery_metrics_manager_ =
       std::make_unique<AppDiscoveryMetricsManager>(profile_);
-  search_engine_ = std::make_unique<SearchEngine>(profile_);
+  search_engine_ = std::make_unique<SearchEngine>();
 
   if (search_features::IsLauncherSearchFileScanEnabled()) {
     search_file_scanner_ = std::make_unique<SearchFileScanner>(
@@ -98,6 +98,13 @@ void SearchController::Initialize() {
 std::vector<ash::AppListSearchControlCategory>
 SearchController::GetToggleableCategories() const {
   return toggleable_categories_;
+}
+
+void SearchController::EnsureProvidersInitialized() {
+  if (!providers_initialized_) {
+    providers_initialized_ = true;
+    search_engine_->InitializeProviders();
+  }
 }
 
 void SearchController::OnBurnInPeriodElapsed() {
@@ -126,6 +133,10 @@ void SearchController::AddProvider(std::unique_ptr<SearchProvider> provider) {
 void SearchController::StartSearch(const std::u16string& query) {
   CHECK(!query.empty(), base::NotFatalUntil::M160);
 
+  // Ensure providers are initialized even if AppListViewChanging(true) did not
+  // fire (e.g. after a tablet-mode profile switch or session restart).
+  EnsureProvidersInitialized();
+
   burn_in_controller_->Start();
 
   ash::RecordLauncherIssuedSearchQueryLength(query.length());
@@ -150,7 +161,7 @@ void SearchController::StartSearch(const std::u16string& query) {
   search_options.search_categories = std::vector<SearchCategory>();
   base::flat_set<ControlCategory> disabled_categories;
   for (const auto category : toggleable_categories_) {
-    if (!IsControlCategoryEnabled(profile_, category)) {
+    if (!IsControlCategoryEnabled(*profile_->GetPrefs(), category)) {
       disabled_categories.insert(category);
     }
   }
@@ -234,10 +245,8 @@ void SearchController::AppListViewChanging(bool is_visible) {
     app_discovery_metrics_manager_->OnLauncherOpen();
   }
 
-  // Lazily initialize search providers the first time the launcher is opened.
-  if (is_visible && !providers_initialized_) {
-    providers_initialized_ = true;
-    search_engine_->InitializeProviders();
+  if (is_visible) {
+    EnsureProvidersInitialized();
   }
 
   // On close.

@@ -145,7 +145,7 @@ using TokenResponseBuilder = OAuth2AccessTokenConsumer::TokenResponse::Builder;
 const char kAccountCapabilitiesResponseFormat[] =
     R"({"accountCapabilities": [%s]})";
 
-const char kSingleCapabilitiyResponseFormat[] =
+const char kSingleCapabilityResponseFormat[] =
     R"({"name": "%.*s", "booleanValue": %s})";
 
 const char kCapabilityParamName[] = "names=";
@@ -155,7 +155,7 @@ std::string GenerateValidAccountCapabilitiesResponse(
     bool capability_value) {
   std::vector<std::string> dict_array;
   for (std::string_view name : capability_names) {
-    dict_array.push_back(base::StringPrintf(kSingleCapabilitiyResponseFormat,
+    dict_array.push_back(base::StringPrintf(kSingleCapabilityResponseFormat,
                                             name.size(), name.data(),
                                             base::ToString(capability_value)));
   }
@@ -540,6 +540,45 @@ TEST_F(AccountCapabilitiesFetcherTest, Cancelled) {
   tester.ExpectUniqueSample(
       "Signin.AccountCapabilities.Foreground.FetchResult",
       AccountCapabilitiesFetcherGaia::FetchResult::kCancelled, 1);
+#endif  // !BUILDFLAG(IS_ANDROID)
+}
+
+TEST_F(AccountCapabilitiesFetcherTest,
+       DestroyedInSomeCapabilitiesFetchedCallback) {
+  base::MockCallback<
+      AccountCapabilitiesFetcher::OnSomeCapabilitiesFetchedCallback>
+      on_some_capabilities_fetched_callback;
+  base::MockCallback<AccountCapabilitiesFetcher::OnAllFetchesCompleteCallback>
+      on_all_fetches_complete_callback;
+  std::unique_ptr<AccountCapabilitiesFetcher> fetcher =
+      CreateFetcher(on_some_capabilities_fetched_callback.Get(),
+                    on_all_fetches_complete_callback.Get());
+  AccountCapabilities expected_capabilities;
+  AccountCapabilitiesTestMutator mutator(&expected_capabilities);
+  mutator.SetAllSupportedCapabilities(true);
+  base::HistogramTester tester;
+
+  const CoreAccountId expected_account_id = account_id();
+  fetcher->Start();
+  EXPECT_CALL(on_some_capabilities_fetched_callback,
+              Run(expected_account_id, Eq(expected_capabilities)))
+      .WillOnce([&fetcher, &expected_account_id](
+                    const CoreAccountId& fetched_account_id,
+                    const AccountCapabilities&) {
+        fetcher.reset();
+        EXPECT_EQ(fetched_account_id, expected_account_id);
+      });
+  EXPECT_CALL(on_all_fetches_complete_callback, Run(_)).Times(0);
+  ReturnAccountCapabilitiesFetchSuccess(true);
+
+#if !BUILDFLAG(IS_ANDROID)
+  tester.ExpectTotalCount(
+      "Signin.AccountCapabilities.Foreground.FetchDuration.Success", 1);
+  tester.ExpectTotalCount(
+      "Signin.AccountCapabilities.Foreground.FetchDuration.Failure", 0);
+  tester.ExpectUniqueSample(
+      "Signin.AccountCapabilities.Foreground.FetchResult",
+      AccountCapabilitiesFetcherGaia::FetchResult::kSuccess, 1);
 #endif  // !BUILDFLAG(IS_ANDROID)
 }
 

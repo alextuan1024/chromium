@@ -10,8 +10,10 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/containers/flat_set.h"
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
@@ -26,8 +28,10 @@
 #include "components/enterprise/net/core/types.h"
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/prefs/pref_change_registrar.h"
+#include "components/proxy_config/dynamic_routing_overlay_provider.h"
 #include "net/base/auth.h"
 #include "net/base/network_change_notifier.h"
+#include "net/base/proxy_chain.h"
 #include "net/http/http_response_headers.h"
 #include "net/log/net_log_with_source.h"
 #include "url/gurl.h"
@@ -42,9 +46,9 @@ namespace network {
 class SharedURLLoaderFactory;
 }  // namespace network
 
-namespace enterprise {
-class ProfileIdService;
-}  // namespace enterprise
+namespace url {
+class Origin;
+}  // namespace url
 
 namespace enterprise_net {
 
@@ -53,6 +57,7 @@ namespace enterprise_net {
 // configurations fetched from their configured Provisioning Domain (PvD).
 class EnterpriseProxyService
     : public KeyedService,
+      public proxy_config::DynamicRoutingOverlayProvider,
       public ProxyProvisioningDomainManager::Observer,
       public net::NetworkChangeNotifier::NetworkChangeObserver,
       public EnterpriseNetworkAuthService::Observer {
@@ -60,17 +65,26 @@ class EnterpriseProxyService
   class Observer : public base::CheckedObserver {
    public:
     // Called when dynamic proxy route status changes (e.g. refresh starts or
-    // completes, or dynamic routing rules update).
+    // completes, dynamic routing rules update, or
+    // `HasDomainsPendingInitialRules()` changes).
     virtual void OnDynamicProxyConfigsStatusChanged() = 0;
 
-    // Called during Shutdown(), used by non-keyed service classes (e.g.
-    // PrefProxyConfigTrackerImpl) to maintain lifetime and reset their
-    // ScopedObservation before the service is destroyed.
+    // Called during `Shutdown()` or destruction, used by non-keyed service
+    // classes to maintain lifetime and reset their `base::ScopedObservation`
+    // before the service is destroyed.
     virtual void OnEnterpriseProxyServiceDestroyed() {}
   };
 
   using GetURLLoaderFactoryCallback =
       base::RepeatingCallback<scoped_refptr<network::SharedURLLoaderFactory>()>;
+
+  // Callback invoked to clear cached proxy HTTP authentication credentials for
+  // `proxy_origins` (when non-empty) and close active/idle connections in the
+  // profile's NetworkContext(s), invoking `done_callback` once all flushes
+  // complete.
+  using FlushProxyStateCallback =
+      base::RepeatingCallback<void(const std::vector<url::Origin>&,
+                                   base::OnceClosure)>;
 
   // Outcome of the asynchronous credential fetch. Exists only for a
   // `kNeedsCredentials` match; every other decision is terminal on its own and
@@ -143,9 +157,10 @@ class EnterpriseProxyService
       PrefService* pref_service,
       EnterpriseNetworkAuthService* auth_service,
       GetURLLoaderFactoryCallback url_loader_factory_callback,
-      enterprise::ProfileIdService* profile_id_service = nullptr,
       net::NetLog* net_log = nullptr,
-      std::optional<std::string> user_agent = std::nullopt);
+      std::optional<std::string> user_agent = std::nullopt,
+      FlushProxyStateCallback flush_proxy_state_callback =
+          base::NullCallback());
 
   EnterpriseProxyService(const EnterpriseProxyService&) = delete;
   EnterpriseProxyService& operator=(const EnterpriseProxyService&) = delete;
@@ -159,8 +174,14 @@ class EnterpriseProxyService
   std::vector<ProvisioningDomainProxyConfig> GetProvisioningDomainConfigs()
       const;
 
-  // Returns true if there is at least one background refresh currently running.
+  // Returns true if a background refresh or post-refresh proxy state flush is
+  // currently in progress.
   virtual bool IsRefreshInProgress() const;
+
+  // Returns true if any managed Provisioning Domain has no routing rules yet
+  // while a refresh is in progress or while waiting in `kFailedTransient` for a
+  // retry, without copying domain configurations.
+  virtual bool HasDomainsPendingInitialRules() const;
 
   // Looks up the first matching `ProxyEndpoint` across all active Provisioning
   // Domain configs for a given `destination_url` and `proxy_chain`.
@@ -169,18 +190,13 @@ class EnterpriseProxyService
   FindMatchingProxyEndpoint(const GURL& destination_url,
                             const net::ProxyChain& proxy_chain) const;
 
-  // Returns the `net::ProxyConfig::DynamicRoutingConfig` concatenated
-  // from all valid active Provisioning Domain configs, with ordering strictly
-  // preserved and all browser-side PvD metadata removed.
-  virtual net::ProxyConfig::DynamicRoutingConfig GetDynamicRoutingConfig()
-      const;
-
   // Returns a dictionary containing detailed debugging information for all
   // managed Provisioning Domains and active fetch states.
   virtual base::DictValue GetDebugInfo() const;
 
   // Classifies a 407 Proxy Authentication challenge against the managed
-  // dynamic routes.
+  // dynamic routes. Non-HTTPS proxy challenges are always classified as
+  // `kNotApplicable`.
   //
   // Emits the ENTERPRISE_PROXY_AUTH_CHALLENGE_RECEIVED NetLog event, and for
   // every terminal decision also emits ENTERPRISE_PROXY_AUTH_CHALLENGE_RESOLVED
@@ -206,13 +222,22 @@ class EnterpriseProxyService
   virtual void FetchProxyAuthCredentials(ProxyAuthChallengeMatch match,
                                          ProxyAuthChallengeCallback callback);
 
- protected:
-  // Protected constructor for test doubles (e.g. MockEnterpriseProxyService).
-  EnterpriseProxyService();
+  // Forces a new fetch for all managed Provisioning Domains.
+  virtual void ForceRefreshAllConfigs();
 
- public:
   // KeyedService:
   void Shutdown() override;
+
+  // proxy_config::DynamicRoutingOverlayProvider:
+  void AddDynamicRoutingOverlayObserver(
+      proxy_config::DynamicRoutingOverlayProvider::Observer* observer) override;
+  void RemoveDynamicRoutingOverlayObserver(
+      proxy_config::DynamicRoutingOverlayProvider::Observer* observer) override;
+  // Returns the `net::ProxyConfig::DynamicRoutingConfig` concatenated from all
+  // valid active Provisioning Domain configs, with ordering strictly preserved
+  // and all browser-side PvD metadata removed.
+  net::ProxyConfig::DynamicRoutingConfig GetDynamicRoutingConfig()
+      const override;
 
   // ProxyProvisioningDomainManager::Observer:
   void OnProvisioningDomainStateChanged(
@@ -225,13 +250,47 @@ class EnterpriseProxyService
   // EnterpriseNetworkAuthService::Observer:
   void OnAccountStateChanged() override;
 
-  // Forces a new fetch for all managed Provisioning Domains.
-  virtual void ForceRefreshAllConfigs();
+ protected:
+  // Protected constructor and helper for test doubles (e.g.
+  // `MockEnterpriseProxyService`).
+  EnterpriseProxyService();
+  void NotifyDynamicRoutingStatusChanged();
 
  private:
   friend class EnterpriseProxyServiceTest;
 
+  // Snapshot of the resolved auth config and extra headers for an active proxy
+  // endpoint, used to detect auth or resolved-header changes across refreshes.
+  struct EndpointAuthSnapshot;
+
+  using ActiveProxyEndpointsMap =
+      base::flat_map<net::ProxyChain, std::vector<EndpointAuthSnapshot>>;
+
   void OnPolicyPrefChanged();
+
+  // Collects snapshots of all currently active proxy endpoints keyed by
+  // `net::ProxyChain` across non-permanently-failed domain managers.
+  ActiveProxyEndpointsMap CollectActiveProxyEndpoints() const;
+  // Merges active proxy endpoint snapshots from `config` into `endpoints`
+  // without clearing existing entries.
+  void CollectConfigProxyEndpoints(const ProvisioningDomainProxyConfig& config,
+                                   ActiveProxyEndpointsMap& endpoints) const;
+  // Diffs the current active proxy endpoints against `active_proxy_endpoints_`,
+  // updates `active_proxy_endpoints_` to the new snapshot, and returns any
+  // previously active chains that were removed or whose auth/headers changed.
+  base::flat_set<net::ProxyChain> ConsumeChangedProxyEndpoints();
+  // Updates `active_proxy_endpoints_` and dispatches a fire-and-forget flush
+  // for any removed or modified proxy chains.
+  void MaybeFlushChangedProxyEndpoints();
+  // Invokes `flush_proxy_state_callback_` for `proxy_chains` and guarantees
+  // `done_callback` (when non-null) runs even when there is nothing to flush or
+  // no callback is configured.
+  void FlushProxyChains(const base::flat_set<net::ProxyChain>& proxy_chains,
+                        base::OnceClosure done_callback);
+  // Completes a post-refresh flush, running any deferred policy update,
+  // refresh, or follow-up flush before ending the network pause and notifying
+  // observers.
+  void OnPostRefreshFlushComplete();
 
   // Recreates the managed `ProxyProvisioningDomainManager` instances from the
   // "ProxyProvisioningDomains" policy list. Clears all current managers and
@@ -256,21 +315,25 @@ class EnterpriseProxyService
 
   void BeginNetworkPause();
   void EndNetworkPause();
+  // Logs refresh completion, closes the network pause, and notifies observers.
+  void FinishNetworkPauseAndNotify();
 
   // Represents an in-flight OAuth token fetch for a proxy authentication
   // challenge, grouping callbacks for duplicate requests to the same proxy.
   struct PendingAuthRequest;
 
-  // Resolves variable placeholders (e.g. `${profile_id}`, `${accept_language}`)
-  // in the proxy endpoint extra headers and formats them as URL-escaped query
-  // parameters to be used as the Basic Auth username. Adds `user_agent_`, if
-  // set, as `x-user-agent`, replacing any PvD entry for that key regardless of
-  // its casing.
+  // Resolves variable placeholders (e.g. `${profile_id}`, `${accept_language}`,
+  // `${is_isolated_mode}`) in the proxy endpoint extra headers and formats them
+  // as URL-escaped query parameters to be used as the Basic Auth username. Adds
+  // `user_agent_`, if set, as `x-user-agent`, replacing any PvD entry for that
+  // key regardless of its casing.
   std::string BuildBasicAuthUsername(
       const std::vector<ProxyExtraHeader>& proxy_headers) const;
 
   void OnProxyAuthTokenFetched(PendingAuthRequest* request,
                                AccessTokenResult token_result);
+
+  void NotifyObserversOfDestruction();
 
   const raw_ptr<PrefService> pref_service_;
   const raw_ptr<EnterpriseNetworkAuthService> auth_service_;
@@ -281,13 +344,16 @@ class EnterpriseProxyService
   // initialization may not be ready at KeyedService creation time.
   GetURLLoaderFactoryCallback url_loader_factory_callback_;
 
-  const raw_ptr<enterprise::ProfileIdService> profile_id_service_;
-
   // User agent embedded in proxy credentials. A valid header value when set.
   const std::optional<std::string> user_agent_;
 
+  FlushProxyStateCallback flush_proxy_state_callback_;
+
   PrefChangeRegistrar pref_change_registrar_;
   base::ObserverList<Observer> observers_;
+  base::ObserverList<proxy_config::DynamicRoutingOverlayProvider::Observer,
+                     /*check_empty=*/true>
+      dynamic_routing_overlay_observers_;
 
   // In-memory list of provisioning domain state machines matching policy.
   std::vector<std::unique_ptr<ProxyProvisioningDomainManager>>
@@ -305,6 +371,27 @@ class EnterpriseProxyService
   // Set of managers currently executing a background fetch.
   base::flat_set<raw_ptr<ProxyProvisioningDomainManager>> refreshing_managers_;
 
+  // Last value of `HasDomainsPendingInitialRules()`, so that `observers_` are
+  // notified when it changes, even while other domains still refresh.
+  bool has_domains_pending_initial_rules_ = false;
+
+  // Snapshot of actively routed proxy endpoints keyed by `net::ProxyChain`,
+  // used to detect endpoint removals or auth/header changes across refreshes.
+  ActiveProxyEndpointsMap active_proxy_endpoints_;
+
+  // True while waiting for a post-refresh `FlushProxyStateCallback` to finish
+  // before ending the network pause and notifying routing observers.
+  bool is_post_refresh_flush_in_progress_ = false;
+
+  // Trigger of a refresh requested while `is_post_refresh_flush_in_progress_`
+  // was true, deferred until `CloseAllConnections()` completes.
+  std::optional<ProvisioningDomainRefreshTrigger> pending_refresh_trigger_;
+
+  // True if `kProxyProvisioningDomains` changed while
+  // `is_post_refresh_flush_in_progress_` was true, deferred until
+  // `CloseAllConnections()` completes.
+  bool pending_policy_recreate_ = false;
+
   // Timestamp when the current network pause started, if one is active.
   std::optional<base::TimeTicks> network_pause_start_time_;
 
@@ -313,6 +400,8 @@ class EnterpriseProxyService
 
   net::NetLogWithSource net_log_;
 
+  base::WeakPtrFactory<EnterpriseProxyService> post_refresh_flush_weak_factory_{
+      this};
   base::WeakPtrFactory<EnterpriseProxyService> weak_ptr_factory_{this};
 };
 

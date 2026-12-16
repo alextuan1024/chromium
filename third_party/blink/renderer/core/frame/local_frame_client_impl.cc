@@ -108,12 +108,12 @@
 #include "third_party/blink/renderer/core/probe/core_probes.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
 #include "third_party/blink/renderer/platform/exported/wrapped_resource_request.h"
-#include "third_party/blink/renderer/platform/exported/wrapped_resource_response.h"
 #include "third_party/blink/renderer/platform/instrumentation/histogram.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
 #include "third_party/blink/renderer/platform/network/http_parsers.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/widget/widget_base.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 #include "v8/include/v8.h"
 
@@ -329,10 +329,6 @@ void LocalFrameClientImpl::DidUpdateCurrentHistoryItem() {
 
 bool LocalFrameClientImpl::AllowContentInitiatedDataUrlNavigations(
     const KURL& url) {
-  if (RuntimeEnabledFeatures::
-          AllowContentInitiatedDataUrlNavigationsEnabled()) {
-    return true;
-  }
   if (web_frame_->Client()) {
     return web_frame_->Client()->AllowContentInitiatedDataUrlNavigations(url);
   }
@@ -418,10 +414,7 @@ void LocalFrameClientImpl::DispatchDidDispatchDOMContentLoadedEvent() {
 void LocalFrameClientImpl::DispatchDidLoadResourceFromMemoryCache(
     const ResourceRequest& request,
     const ResourceResponse& response) {
-  if (web_frame_->Client()) {
-    web_frame_->Client()->DidLoadResourceFromMemoryCache(
-        WrappedResourceRequest(request), WrappedResourceResponse(response));
-  }
+  web_frame_->DidLoadResourceFromMemoryCache(request, response);
 }
 
 void LocalFrameClientImpl::DispatchDidHandleOnloadEvents() {
@@ -514,6 +507,10 @@ void LocalFrameClientImpl::DidFinishSameDocumentNavigation(
         is_client_redirect, token, same_document_metrics_token, caused_by_ad);
   }
 
+  if (web_frame_->GetFrame() && !web_frame_->Parent()) {
+    web_frame_->ResetMainFrameRects();
+  }
+
   // Set the layout shift exclusion window for the browser initiated same
   // document navigation.
   if (is_browser_initiated) {
@@ -579,6 +576,11 @@ void LocalFrameClientImpl::DispatchDidCommitLoad(
         frame_widget->UpdateNavigationStateForCompositor(
             web_frame_->GetDocument().GetUkmSourceId(),
             KURL(web_frame_->Client()->LastCommittedUrlForUKM()));
+
+        if (!web_frame_->GetFrame()->GetPage()->IsPrerendering()) {
+          frame_widget->UpdateNavigationLowLatency(
+              NavigationLowLatencyEvent::kCommitted);
+        }
       }
     }
   }
@@ -811,6 +813,10 @@ void LocalFrameClientImpl::DidStartLoading() {
 }
 
 void LocalFrameClientImpl::DidStopLoading() {
+  if (WebFrameWidgetImpl* frame_widget = web_frame_->FrameWidgetImpl()) {
+    frame_widget->UpdateNavigationLowLatency(
+        NavigationLowLatencyEvent::kStoppedLoading);
+  }
   if (web_frame_->Client()) {
     web_frame_->Client()->DidStopLoading();
   }
@@ -917,10 +923,7 @@ void LocalFrameClientImpl::DidObserveLayoutShift(
 void LocalFrameClientImpl::SelectorMatchChanged(
     const Vector<String>& added_selectors,
     const Vector<String>& removed_selectors) {
-  if (WebLocalFrameClient* client = web_frame_->Client()) {
-    client->DidMatchCSS(base::ToVector(added_selectors, ToWebString),
-                        base::ToVector(removed_selectors, ToWebString));
-  }
+  web_frame_->DidMatchCSS(added_selectors, removed_selectors);
 }
 
 void LocalFrameClientImpl::DidCreateDocumentLoader(
@@ -1038,13 +1041,6 @@ RemotePlaybackClient* LocalFrameClientImpl::CreateRemotePlaybackClient(
       html_media_element);
 }
 
-void LocalFrameClientImpl::DidChangeName(const String& name) {
-  if (!web_frame_->Client()) {
-    return;
-  }
-  web_frame_->Client()->DidChangeName(name);
-}
-
 std::unique_ptr<WebServiceWorkerProvider>
 LocalFrameClientImpl::CreateServiceWorkerProvider() {
   if (!web_frame_->Client()) {
@@ -1142,9 +1138,7 @@ bool LocalFrameClientImpl::HandleCurrentKeyboardEvent() {
 
 void LocalFrameClientImpl::DidChangeSelection(bool is_selection_empty,
                                               blink::SyncCondition force_sync) {
-  if (web_frame_->Client()) {
-    web_frame_->Client()->DidChangeSelection(is_selection_empty, force_sync);
-  }
+  web_frame_->DidChangeSelection(is_selection_empty, force_sync);
 }
 
 void LocalFrameClientImpl::DidChangeContents() {
@@ -1166,17 +1160,14 @@ void LocalFrameClientImpl::FocusedElementChanged(Element* element) {
 
 void LocalFrameClientImpl::OnMainFrameRectangleChanged(
     const gfx::Rect& main_frame_rect) {
-  DCHECK(web_frame_->Client());
   DCHECK(web_frame_->GetFrame()->IsOutermostMainFrame());
-  web_frame_->Client()->OnMainFrameRectangleChanged(main_frame_rect);
+  web_frame_->OnMainFrameRectangleChanged(main_frame_rect);
 }
 
 void LocalFrameClientImpl::OnMainFrameViewportRectangleChanged(
     const gfx::Rect& main_frame_viewport_rect) {
-  DCHECK(web_frame_->Client());
   DCHECK(web_frame_->GetFrame()->IsOutermostMainFrame());
-  web_frame_->Client()->OnMainFrameViewportRectangleChanged(
-      main_frame_viewport_rect);
+  web_frame_->OnMainFrameViewportRectangleChanged(main_frame_viewport_rect);
 }
 
 void LocalFrameClientImpl::OnMainFrameAdRectangleChanged(

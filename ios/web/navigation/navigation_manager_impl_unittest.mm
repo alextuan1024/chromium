@@ -45,6 +45,7 @@
 #import "third_party/ocmock/OCMock/OCMock.h"
 #import "third_party/ocmock/gtest_support.h"
 #import "url/scheme_host_port.h"
+#import "url/url_constants.h"
 #import "url/url_util.h"
 
 using base::test::ios::kWaitForActionTimeout;
@@ -143,8 +144,8 @@ class NavigationManagerTest : public PlatformTest,
                               public testing::WithParamInterface<bool> {
  protected:
   NavigationManagerTest() {
-    scoped_feature_list_.InitWithFeatureStates(
-        {{kSkipAutomaticNavigationInBackForwardListKillSwitch, GetParam()}});
+    scoped_feature_list_.InitWithFeatureState(
+        features::kOptimizeWKBackForwardListAccess, GetParam());
 
     mock_web_view_ = OCMClassMock([WKWebView class]);
     mock_wk_list_ = [[CRWFakeBackForwardList alloc] init];
@@ -339,16 +340,60 @@ TEST_P(NavigationManagerTest, GetPendingItemWithIndexedPendingEntry) {
   EXPECT_EQ(url, navigation_manager()->GetPendingItem()->GetURL());
 }
 
+// Tests that AddPendingItem rewrites `javascript:` URLs to `about:blank` and
+// only unwraps `view-source:` URLs whose inner URL is `http:` or `https:`.
+TEST_P(NavigationManagerTest,
+       AddPendingItemRewritesJavaScriptAndOnlyUnwrapsHttpOrHttpsViewSource) {
+  navigation_manager()->AddPendingItem(
+      GURL("javascript:alert(1)"), Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  ASSERT_TRUE(navigation_manager()->GetPendingItem());
+  EXPECT_EQ(GURL(url::kAboutBlankURL),
+            navigation_manager()->GetPendingItem()->GetURL());
+
+  const GURL view_source_js_url("view-source:javascript:alert(1)");
+  navigation_manager()->AddPendingItem(
+      view_source_js_url, Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  ASSERT_TRUE(navigation_manager()->GetPendingItem());
+  EXPECT_EQ(view_source_js_url,
+            navigation_manager()->GetPendingItem()->GetURL());
+
+  const GURL view_source_data_url("view-source:data:text/html,hi");
+  navigation_manager()->AddPendingItem(
+      view_source_data_url, Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  ASSERT_TRUE(navigation_manager()->GetPendingItem());
+  EXPECT_EQ(view_source_data_url,
+            navigation_manager()->GetPendingItem()->GetURL());
+
+  const GURL view_source_https_url("view-source:https://example.com/path");
+  navigation_manager()->AddPendingItem(
+      view_source_https_url, Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  ASSERT_TRUE(navigation_manager()->GetPendingItem());
+  EXPECT_EQ(GURL("https://example.com/path"),
+            navigation_manager()->GetPendingItem()->GetURL());
+}
+
 // Tests that going back or negative offset is not possible without a committed
 // item.
-TEST_P(NavigationManagerTest, CanGoBackWithoutCommitedItem) {
+TEST_P(NavigationManagerTest, CanGoBackWithoutCommittedItem) {
   EXPECT_FALSE(navigation_manager()->CanGoBack());
   EXPECT_FALSE(navigation_manager()->CanGoToOffset(-1));
 }
 
-// Tests that going back or negative offset is not possible if there is ony one
+// Tests that going back or negative offset is not possible if there is only one
 // committed item.
-TEST_P(NavigationManagerTest, CanGoBackWithSingleCommitedItem) {
+TEST_P(NavigationManagerTest, CanGoBackWithSingleCommittedItem) {
   navigation_manager()->AddPendingItem(
       GURL("http://www.url.com"), Referrer(), ui::PAGE_TRANSITION_TYPED,
       web::NavigationInitiationType::BROWSER_INITIATED,
@@ -363,7 +408,7 @@ TEST_P(NavigationManagerTest, CanGoBackWithSingleCommitedItem) {
 }
 
 // Tests going back possibility with multiple committed items.
-TEST_P(NavigationManagerTest, CanGoBackWithMultipleCommitedItems) {
+TEST_P(NavigationManagerTest, CanGoBackWithMultipleCommittedItems) {
   navigation_manager()->AddPendingItem(
       GURL("http://www.url.com"), Referrer(), ui::PAGE_TRANSITION_TYPED,
       web::NavigationInitiationType::BROWSER_INITIATED,
@@ -413,14 +458,14 @@ TEST_P(NavigationManagerTest, CanGoBackWithMultipleCommitedItems) {
 
 // Tests that going forward or positive offset is not possible without a
 // committed item.
-TEST_P(NavigationManagerTest, CanGoForwardWithoutCommitedItem) {
+TEST_P(NavigationManagerTest, CanGoForwardWithoutCommittedItem) {
   EXPECT_FALSE(navigation_manager()->CanGoForward());
   EXPECT_FALSE(navigation_manager()->CanGoToOffset(1));
 }
 
-// Tests that going forward or positive offset is not possible if there is ony
+// Tests that going forward or positive offset is not possible if there is only
 // one committed item.
-TEST_P(NavigationManagerTest, CanGoForwardWithSingleCommitedItem) {
+TEST_P(NavigationManagerTest, CanGoForwardWithSingleCommittedItem) {
   navigation_manager()->AddPendingItem(
       GURL("http://www.url.com"), Referrer(), ui::PAGE_TRANSITION_TYPED,
       web::NavigationInitiationType::BROWSER_INITIATED,
@@ -434,7 +479,7 @@ TEST_P(NavigationManagerTest, CanGoForwardWithSingleCommitedItem) {
 }
 
 // Tests going forward possibility with multiple committed items.
-TEST_P(NavigationManagerTest, CanGoForwardWithMultipleCommitedEntries) {
+TEST_P(NavigationManagerTest, CanGoForwardWithMultipleCommittedEntries) {
   navigation_manager()->AddPendingItem(
       GURL("http://www.url.com"), Referrer(), ui::PAGE_TRANSITION_TYPED,
       web::NavigationInitiationType::BROWSER_INITIATED,
@@ -814,7 +859,7 @@ TEST_P(NavigationManagerTest, ReplaceSameUrlPendingItemFromDesktop) {
 
 // Tests that when the last committed item exists, adding a pending item
 // succeeds if the new item's URL is different from the last committed item.
-TEST_P(NavigationManagerTest, AddPendingItemIfDiffernetURL) {
+TEST_P(NavigationManagerTest, AddPendingItemIfDifferentURL) {
   GURL existing_url = GURL("http://www.existing.com");
   navigation_manager()->AddPendingItem(
       existing_url, Referrer(), ui::PAGE_TRANSITION_TYPED,
@@ -1194,6 +1239,8 @@ TEST_P(NavigationManagerTest, ReloadRendererPendingItemWithOriginalType) {
   GURL expected_original_url = GURL("http://www.url.com/original");
   navigation_manager()->GetPendingItem()->SetOriginalRequestURL(
       expected_original_url);
+  navigation_manager()->GetPendingItem()->SetVirtualURL(
+      GURL("http://www.url.com/virtual"));
 
   EXPECT_CALL(navigation_manager_delegate(), Reload()).Times(1);
   navigation_manager()->Reload(web::ReloadType::ORIGINAL_REQUEST_URL,
@@ -1202,6 +1249,8 @@ TEST_P(NavigationManagerTest, ReloadRendererPendingItemWithOriginalType) {
   ASSERT_TRUE(navigation_manager()->GetPendingItem());
   EXPECT_EQ(expected_original_url,
             navigation_manager()->GetPendingItem()->GetURL());
+  EXPECT_EQ(expected_original_url,
+            navigation_manager()->GetPendingItem()->GetVirtualURL());
 }
 
 // Tests that calling `Reload` with web::ReloadType::ORIGINAL_REQUEST_URL
@@ -1217,6 +1266,8 @@ TEST_P(NavigationManagerTest, ReloadUserPendingItemWithOriginalType) {
   GURL expected_original_url = GURL("http://www.url.com/original");
   navigation_manager()->GetPendingItem()->SetOriginalRequestURL(
       expected_original_url);
+  navigation_manager()->GetPendingItem()->SetVirtualURL(
+      GURL("http://www.url.com/virtual"));
 
   EXPECT_CALL(navigation_manager_delegate(), Reload()).Times(1);
   navigation_manager()->Reload(web::ReloadType::ORIGINAL_REQUEST_URL,
@@ -1225,6 +1276,8 @@ TEST_P(NavigationManagerTest, ReloadUserPendingItemWithOriginalType) {
   ASSERT_TRUE(navigation_manager()->GetPendingItem());
   EXPECT_EQ(expected_original_url,
             navigation_manager()->GetPendingItem()->GetURL());
+  EXPECT_EQ(expected_original_url,
+            navigation_manager()->GetPendingItem()->GetVirtualURL());
 }
 
 // Tests that calling `Reload` with web::ReloadType::ORIGINAL_REQUEST_URL
@@ -1249,6 +1302,8 @@ TEST_P(NavigationManagerTest, ReloadLastCommittedItemWithOriginalType) {
   ASSERT_TRUE(navigation_manager()->GetPendingItem());
   navigation_manager()->GetPendingItem()->SetOriginalRequestURL(
       expected_original_url);
+  navigation_manager()->GetPendingItem()->SetVirtualURL(
+      GURL("http://www.url.com/1/virtual"));
 
   [mock_wk_list_ setCurrentURL:@"http://www.url.com/1/original"
                   backListURLs:@[ @"http://www.url.com/0" ]
@@ -1262,6 +1317,8 @@ TEST_P(NavigationManagerTest, ReloadLastCommittedItemWithOriginalType) {
   ASSERT_TRUE(navigation_manager()->GetLastCommittedItem());
   EXPECT_EQ(expected_original_url,
             navigation_manager()->GetLastCommittedItem()->GetURL());
+  EXPECT_EQ(expected_original_url,
+            navigation_manager()->GetLastCommittedItem()->GetVirtualURL());
 }
 
 // Tests that calling `Reload` with web::ReloadType::ORIGINAL_REQUEST_URL
@@ -1287,6 +1344,8 @@ TEST_P(NavigationManagerTest,
   ASSERT_TRUE(navigation_manager()->GetPendingItem());
   navigation_manager()->GetPendingItem()->SetOriginalRequestURL(
       expected_original_url);
+  navigation_manager()->GetPendingItem()->SetVirtualURL(
+      GURL("http://www.url.com/1/virtual"));
 
   [mock_wk_list_ setCurrentURL:@"http://www.url.com/1/original"
                   backListURLs:@[ @"http://www.url.com/0" ]
@@ -1316,6 +1375,34 @@ TEST_P(NavigationManagerTest,
   ASSERT_TRUE(navigation_manager()->GetLastCommittedItem());
   EXPECT_EQ(expected_original_url,
             navigation_manager()->GetLastCommittedItem()->GetURL());
+  EXPECT_EQ(expected_original_url,
+            navigation_manager()->GetLastCommittedItem()->GetVirtualURL());
+}
+
+// Tests that calling `Reload` with `web::ReloadType::ORIGINAL_REQUEST_URL`
+// preserves a custom virtual URL when no redirect occurred.
+TEST_P(NavigationManagerTest,
+       ReloadWithOriginalTypePreservesVirtualURLWithoutRedirect) {
+  GURL url("http://www.url.com/0");
+  GURL virtual_url("http://www.url.com/virtual");
+  navigation_manager()->AddPendingItem(
+      url, Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  ASSERT_TRUE(navigation_manager()->GetPendingItem());
+  navigation_manager()->GetPendingItem()->SetVirtualURL(virtual_url);
+  [mock_wk_list_ setCurrentURL:@"http://www.url.com/0"];
+  navigation_manager()->CommitPendingItem();
+
+  EXPECT_CALL(navigation_manager_delegate(), Reload()).Times(1);
+  navigation_manager()->Reload(web::ReloadType::ORIGINAL_REQUEST_URL,
+                               false /* check_for_repost */);
+
+  ASSERT_TRUE(navigation_manager()->GetLastCommittedItem());
+  EXPECT_EQ(url, navigation_manager()->GetLastCommittedItem()->GetURL());
+  EXPECT_EQ(virtual_url,
+            navigation_manager()->GetLastCommittedItem()->GetVirtualURL());
 }
 
 // Tests that ReloadWithUserAgentType triggers new navigation with the expected
@@ -1348,7 +1435,7 @@ TEST_P(NavigationManagerTest, ReloadWithUserAgentType) {
 }
 
 // Tests that ReloadWithUserAgentType reloads on the last committed item before
-// the redirect items.
+// the redirect items and does not retain the post-redirect virtual URL.
 TEST_P(NavigationManagerTest, ReloadWithUserAgentTypeOnRedirect) {
   GURL url("http://www.1.com");
   navigation_manager()->AddPendingItem(
@@ -1373,7 +1460,46 @@ TEST_P(NavigationManagerTest, ReloadWithUserAgentTypeOnRedirect) {
   navigation_manager()->ReloadWithUserAgentType(UserAgentType::DESKTOP);
 
   NavigationItem* pending_item = navigation_manager()->GetPendingItem();
+  ASSERT_TRUE(pending_item);
   EXPECT_EQ(url, pending_item->GetURL());
+  EXPECT_EQ(url, pending_item->GetVirtualURL());
+
+  // When the reload commits at the original request URL without redirecting,
+  // both URL and virtual URL must match the reloaded URL.
+  [mock_wk_list_
+        setCurrentURL:@"http://www.1.com"
+         backListURLs:@[ @"http://www.1.com", @"http://www.url.com/redirect" ]
+      forwardListURLs:nil];
+  navigation_manager()->CommitPendingItem();
+  NavigationItem* committed_item = navigation_manager()->GetLastCommittedItem();
+  ASSERT_TRUE(committed_item);
+  EXPECT_EQ(url, committed_item->GetURL());
+  EXPECT_EQ(url, committed_item->GetVirtualURL());
+}
+
+// Tests that `ReloadWithUserAgentType` reloads the original request URL after a
+// server redirect without retaining the post-redirect URL as virtual URL.
+TEST_P(NavigationManagerTest, ReloadWithUserAgentTypeOnServerRedirect) {
+  GURL original_url("http://www.1.com");
+  GURL redirect_url("http://www.redirect.com");
+  navigation_manager()->AddPendingItem(
+      original_url, Referrer(), ui::PAGE_TRANSITION_TYPED,
+      NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  NavigationItem* item = navigation_manager()->GetPendingItem();
+  ASSERT_TRUE(item);
+  item->SetURL(redirect_url);
+  item->SetVirtualURL(redirect_url);
+  [mock_wk_list_ setCurrentURL:@"http://www.redirect.com"];
+  navigation_manager()->CommitPendingItem();
+
+  navigation_manager()->ReloadWithUserAgentType(UserAgentType::DESKTOP);
+
+  NavigationItem* pending_item = navigation_manager()->GetPendingItem();
+  ASSERT_TRUE(pending_item);
+  EXPECT_EQ(original_url, pending_item->GetURL());
+  EXPECT_EQ(original_url, pending_item->GetVirtualURL());
 }
 
 // Tests that ReloadWithUserAgentType reloads on the last committed item if
@@ -1392,7 +1518,9 @@ TEST_P(NavigationManagerTest, ReloadWithUserAgentTypeOnNewTabRedirect) {
   navigation_manager()->ReloadWithUserAgentType(UserAgentType::DESKTOP);
 
   NavigationItem* pending_item = navigation_manager()->GetPendingItem();
+  ASSERT_TRUE(pending_item);
   EXPECT_EQ(url, pending_item->GetURL());
+  EXPECT_EQ(url, pending_item->GetVirtualURL());
 }
 
 // Tests that app-specific URLs are not rewritten for renderer-initiated loads
@@ -2131,7 +2259,7 @@ TEST_P(NavigationManagerTest, GetCurrentItemImpl) {
 
 // Tests that the SSLStatus is updated when creating a new NavigationItem
 // lazily when getting it by index and the item is the current one.
-TEST_P(
+TEST_F(
     NavigationManagerTest,
     GetNavigationItemImplAtIndex_UpdateSSLStatusForLazilyCreatedItem_Enabled) {
   base::test::ScopedFeatureList feature_list;
@@ -2183,7 +2311,7 @@ TEST_P(NavigationManagerTest,
 
 // Tests that when the dedicated kill switch is activated, the SSLStatus is not
 // updated when creating a new NavigationItem lazily when getting it by index.
-TEST_P(
+TEST_F(
     NavigationManagerTest,
     GetNavigationItemImplAtIndex_UpdateSSLStatusForLazilyCreatedItem_Disabled) {
   base::test::ScopedFeatureList feature_list;
@@ -2581,19 +2709,14 @@ TEST_P(NavigationManagerTest, GoBack) {
 
   ASSERT_TRUE(manager_->CanGoBack());
 
-  const BackForwardNavigationType expected_navigation_type =
-      SkipAutomaticNavigationInBackForwardList()
-          ? BackForwardNavigationType::kToEntry
-          : BackForwardNavigationType::kBackward;
-
-  EXPECT_CALL(
-      delegate_,
-      GoToBackForwardListItem(
-          mock_wk_list_.backList[0], manager_->GetItemAtIndex(0),
-          expected_navigation_type, NavigationInitiationType::BROWSER_INITIATED,
-          /*has_user_gesture=*/true));
+  EXPECT_CALL(delegate_,
+              GoToBackForwardListItem(
+                  mock_wk_list_.backList[0], manager_->GetItemAtIndex(0),
+                  BackForwardNavigationType::kBackward,
+                  NavigationInitiationType::BROWSER_INITIATED,
+                  /*has_user_gesture=*/true));
   manager_->GoBack();
-  [mock_web_view_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_web_view_);
 }
 
 // Tests that going forward is always delegated to the underlying WKWebView
@@ -2619,19 +2742,14 @@ TEST_P(NavigationManagerTest, GoForward) {
   [mock_wk_list_ moveCurrentToIndex:0];
   ASSERT_TRUE(manager_->CanGoForward());
 
-  const BackForwardNavigationType expected_navigation_type =
-      SkipAutomaticNavigationInBackForwardList()
-          ? BackForwardNavigationType::kToEntry
-          : BackForwardNavigationType::kForward;
-
-  EXPECT_CALL(
-      delegate_,
-      GoToBackForwardListItem(
-          mock_wk_list_.forwardList[0], manager_->GetItemAtIndex(1),
-          expected_navigation_type, NavigationInitiationType::BROWSER_INITIATED,
-          /*has_user_gesture=*/true));
+  EXPECT_CALL(delegate_,
+              GoToBackForwardListItem(
+                  mock_wk_list_.forwardList[0], manager_->GetItemAtIndex(1),
+                  BackForwardNavigationType::kForward,
+                  NavigationInitiationType::BROWSER_INITIATED,
+                  /*has_user_gesture=*/true));
   manager_->GoForward();
-  [mock_web_view_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_web_view_);
 }
 
 // Tests that going forward clears uncommitted items.
@@ -2664,19 +2782,14 @@ TEST_P(NavigationManagerTest, GoForwardShouldDiscardsUncommittedItems) {
 
   EXPECT_NE(nullptr, manager_->GetPendingItem());
 
-  const BackForwardNavigationType expected_navigation_type =
-      SkipAutomaticNavigationInBackForwardList()
-          ? BackForwardNavigationType::kToEntry
-          : BackForwardNavigationType::kForward;
-
-  EXPECT_CALL(
-      delegate_,
-      GoToBackForwardListItem(
-          mock_wk_list_.forwardList[0], manager_->GetItemAtIndex(1),
-          expected_navigation_type, NavigationInitiationType::BROWSER_INITIATED,
-          /*has_user_gesture=*/true));
+  EXPECT_CALL(delegate_,
+              GoToBackForwardListItem(
+                  mock_wk_list_.forwardList[0], manager_->GetItemAtIndex(1),
+                  BackForwardNavigationType::kForward,
+                  NavigationInitiationType::BROWSER_INITIATED,
+                  /*has_user_gesture=*/true));
   manager_->GoForward();
-  [mock_web_view_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_web_view_);
 
   EXPECT_EQ(nullptr, manager_->GetPendingItem());
 }
@@ -2956,6 +3069,43 @@ TEST_P(NavigationManagerTest, TestGetVisibleWebViewOriginURLCache) {
   EXPECT_NE(gurl, cache.GetVisibleWebViewOriginURL());
   EXPECT_EQ(GURL("http://www.anotherexisting.com"),
             cache.GetVisibleWebViewOriginURL());
+}
+
+// Tests that `GetLastCommittedItem()` matches the index-based lookup.
+TEST_P(NavigationManagerTest, LastCommittedItemFastPathMatchesIndexPath) {
+  auto expect_matches_index = [&] {
+    NavigationItem* item = navigation_manager()->GetLastCommittedItem();
+    EXPECT_TRUE(item);
+    EXPECT_EQ(navigation_manager()->GetItemAtIndex(
+                  navigation_manager()->GetLastCommittedItemIndex()),
+              item);
+  };
+
+  [mock_wk_list_ setCurrentURL:@"http://www.url.com/1"
+                  backListURLs:@[ @"http://www.url.com/0" ]
+               forwardListURLs:nil];
+  navigation_manager()->AddPendingItem(
+      GURL("http://www.url.com/1"), Referrer(), ui::PAGE_TRANSITION_TYPED,
+      web::NavigationInitiationType::BROWSER_INITIATED,
+      /*is_post_navigation=*/false, /*is_error_navigation=*/false,
+      web::HttpsUpgradeType::kNone);
+  navigation_manager()->CommitPendingItem();
+  // Ensure entry 0 has a `NavigationItemImpl` attached, so reading it via
+  // `currentItem` won't return `nullptr` and silently fall back.
+  ASSERT_TRUE(navigation_manager()->GetItemAtIndex(0));
+  expect_matches_index();
+
+  // During a pending back navigation, `currentItem` is the pending item.
+  navigation_manager()->SetPendingItemIndex(0);
+  SimulateGoToIndex(0);
+  expect_matches_index();
+
+  // In detached mode, `currentItem` no longer reflects the cached session.
+  navigation_manager()->DiscardNonCommittedItems();
+  SimulateGoToIndex(1);
+  navigation_manager()->DetachFromWebView();
+  SimulateGoToIndex(0);
+  expect_matches_index();
 }
 
 // Test fixture for detach from web view mode for NavigationManagerImpl.
@@ -3399,6 +3549,64 @@ TEST_F(NavigationManagerSerialisationTest,
   EXPECT_FALSE(
       web::GetWebClient()->IsAppSpecificURL(restored_item_0->GetURL()));
   EXPECT_EQ(view_source_app_specific_url, restored_item_0->GetURL());
+}
+
+// Tests that restoring a session sanitizes `javascript:` URLs and virtual URLs
+// and only unwraps `view-source:` for valid non-app-specific `http:`/`https:`.
+TEST_F(NavigationManagerSerialisationTest,
+       RestoreSanitizesJavaScriptAndOnlyUnwrapsHttpOrHttpsViewSource) {
+  const GURL view_source_js_url("view-source:javascript:alert(1)");
+  const GURL view_source_data_url("view-source:data:text/html,hi");
+  const GURL view_source_https_url("view-source:https://example.com/path");
+
+  proto::NavigationStorage storage;
+  storage.add_items()->set_url("javascript:alert(1)");
+  proto::NavigationItemStorage* item_with_js_virtual = storage.add_items();
+  item_with_js_virtual->set_url("https://example.com/");
+  item_with_js_virtual->set_virtual_url("javascript:alert(2)");
+  storage.add_items()->set_url(view_source_js_url.spec());
+  storage.add_items()->set_url(view_source_data_url.spec());
+  storage.add_items()->set_url(view_source_https_url.spec());
+  storage.add_items()->set_url("http://www.1.com/");
+  storage.set_last_committed_item_index(5);
+
+  std::unique_ptr<web::WebStateImpl> web_state =
+      CreateWebStateImpl(web::WebState::CreateParams(GetBrowserState()));
+  std::ignore = web_state->GetView();
+
+  NavigationManagerImpl& navigation_manager =
+      web_state->GetNavigationManagerImpl();
+
+  navigation_manager.RestoreFromProto(storage);
+
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForActionTimeout, ^{
+    return navigation_manager.GetItemCount() == 6;
+  }));
+
+  NavigationItem* js_item = navigation_manager.GetItemAtIndex(0);
+  ASSERT_TRUE(js_item);
+  EXPECT_EQ(GURL(url::kAboutBlankURL), js_item->GetURL());
+  EXPECT_EQ(GURL(url::kAboutBlankURL), js_item->GetVirtualURL());
+
+  NavigationItem* virtual_js_item = navigation_manager.GetItemAtIndex(1);
+  ASSERT_TRUE(virtual_js_item);
+  EXPECT_EQ(GURL("https://example.com/"), virtual_js_item->GetURL());
+  EXPECT_EQ(GURL("https://example.com/"), virtual_js_item->GetVirtualURL());
+
+  NavigationItem* view_source_js_item = navigation_manager.GetItemAtIndex(2);
+  ASSERT_TRUE(view_source_js_item);
+  EXPECT_EQ(view_source_js_url, view_source_js_item->GetURL());
+  EXPECT_EQ(view_source_js_url, view_source_js_item->GetVirtualURL());
+
+  NavigationItem* view_source_data_item = navigation_manager.GetItemAtIndex(3);
+  ASSERT_TRUE(view_source_data_item);
+  EXPECT_EQ(view_source_data_url, view_source_data_item->GetURL());
+  EXPECT_EQ(view_source_data_url, view_source_data_item->GetVirtualURL());
+
+  NavigationItem* view_source_https_item = navigation_manager.GetItemAtIndex(4);
+  ASSERT_TRUE(view_source_https_item);
+  EXPECT_EQ(GURL("https://example.com/path"), view_source_https_item->GetURL());
+  EXPECT_EQ(view_source_https_url, view_source_https_item->GetVirtualURL());
 }
 
 }  // namespace web

@@ -44,12 +44,23 @@ def _add_ui_webui_resources_mappings(path_mappings, root_gen_dir):
   ]
 
   for c in shared_ts_folders:
-    path_mappings[f'//ui/webui/resources/{c}:build_ts'] = [
+    mappings = [
       (
         f'//resources/{c}/*',
         f'{root_gen_dir}/ui/webui/resources/tsc/{c}/*',
-      )
+      ),
     ]
+    if c != 'mojo':
+      # Shared Mojo files are mapped individually via `mojo_manifest.json`
+      # under their repo paths (e.g. `mojo/public/mojom/...`), not under
+      # `ui/webui/resources/mojo/`.
+      mappings.append(
+        (
+          f'ui/webui/resources/{c}/*',
+          f'{root_gen_dir}/ui/webui/resources/tsc/{c}/*',
+        )
+      )
+    path_mappings[f'//ui/webui/resources/{c}:build_ts'] = mappings
 
 
 # Reads a manifest file (from `generate_mojo_manifest()` or `ts_library()`) and
@@ -61,9 +72,11 @@ def _get_path_mappings_from_manifest(manifest_path, gen_dir):
     manifest_data = json.load(f)
   for entry in manifest_data.get('entries', [manifest_data]):
     dts_dir = entry.get('dts_dir', entry['base_dir'])
-    url_prefix = entry.get('url_prefix', '')
+    import_path_prefix = entry.get('import_path_prefix', '')
     for file_name in entry['files']:
-      import_path = f'{url_prefix}/{file_name}' if url_prefix else file_name
+      import_path = (
+        f'{import_path_prefix}/{file_name}' if import_path_prefix else file_name
+      )
       dts_file = re.sub(r'\.js$', '.d.ts', file_name)
       rel_dts_path = os.path.relpath(
         os.path.join(dts_dir, dts_file), gen_dir
@@ -76,10 +89,8 @@ def _add_third_party_polymer_mappings(path_mappings, root_src_dir):
   path_mappings['//third_party/polymer/v3_0:library'] = [
     (
       '//resources/polymer/v3_0/polymer/polymer_bundled.min.js',
-      (
-        f'{root_src_dir}/third_party/polymer/v3_0/components-chromium/'
-        'polymer/polymer.d.ts'
-      ),
+      f'{root_src_dir}/third_party/polymer/v3_0/components-chromium/'
+      'polymer/polymer.d.ts',
     ),
     (
       '//resources/polymer/v3_0/*',
@@ -89,17 +100,18 @@ def _add_third_party_polymer_mappings(path_mappings, root_src_dir):
 
 
 def _add_third_party_d3_mappings(path_mappings, root_src_dir):
+  d3_d_ts = f'{root_src_dir}/third_party/d3/d3.d.ts'
   path_mappings['//third_party/d3:library'] = [
-    ('//resources/d3/d3.min.js', f'{root_src_dir}/third_party/d3/src/d3.d.ts'),
+    ('//resources/d3/d3.min.js', d3_d_ts),
+    ('third_party/d3/d3.min.js', d3_d_ts),
   ]
 
 
 def _add_third_party_lit_mappings(path_mappings, root_gen_dir):
+  lit_d_ts = f'{root_gen_dir}/third_party/lit/v3_0/lit.d.ts'
   path_mappings['//third_party/lit/v3_0:build_ts'] = [
-    (
-      '//resources/lit/v3_0/lit.rollup.js',
-      f'{root_gen_dir}/third_party/lit/v3_0/lit.d.ts',
-    ),
+    ('//resources/lit/v3_0/lit.rollup.js', lit_d_ts),
+    ('third_party/lit/v3_0/lit.rollup.js', lit_d_ts),
   ]
 
 
@@ -215,7 +227,13 @@ def main(argv):
   parser.add_argument('--output_suffix', required=True)
   parser.add_argument(
     '--webui_context_type',
-    choices=['trusted', 'untrusted', 'relative', 'trusted_only'],
+    choices=[
+      'trusted',
+      'untrusted',
+      'relative',
+      'trusted_only',
+      'repo_paths',
+    ],
     default='trusted',
   )
   parser.add_argument('--pretty_print', action='store_true')
@@ -267,12 +285,19 @@ def main(argv):
       else 'chrome:'
     )
     for url, dir in mappings:
-      if args.webui_context_type != 'trusted_only':
-        path_mappings[url].append(os.path.join('./', dir).replace('\\', '/'))
-      if url.startswith("//") and args.webui_context_type != 'relative':
-        path_mappings[scheme + url].append(
-          os.path.join('./', dir).replace('\\', '/')
-        )
+      if args.webui_context_type == 'repo_paths':
+        if not url.startswith('//'):
+          path_mappings[url].append(os.path.join('./', dir).replace('\\', '/'))
+      else:
+        if url.startswith('//'):
+          if args.webui_context_type != 'trusted_only':
+            path_mappings[url].append(
+              os.path.join('./', dir).replace('\\', '/')
+            )
+          if args.webui_context_type != 'relative':
+            path_mappings[scheme + url].append(
+              os.path.join('./', dir).replace('\\', '/')
+            )
 
   for manifest_path in args.manifest_files:
     for import_path, rel_dts_path in _get_path_mappings_from_manifest(

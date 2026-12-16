@@ -30,13 +30,12 @@ import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Features.EnableFeatures;
-import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.DeferredStartupHandler;
 import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator.LeaseReason;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
-import org.chromium.chrome.browser.crypto.CipherFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.session_crypto.SessionStateCryptor;
 import org.chromium.chrome.browser.tab.TabArchiveSettings;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
@@ -45,10 +44,12 @@ import org.chromium.chrome.browser.tabmodel.TabClosingSource;
 import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
-import org.chromium.chrome.browser.tasks.tab_management.TabUiTestHelper;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.hub.RegularTabSwitcherStation;
+import org.chromium.chrome.test.transit.hub.UndoSnackbarFacility;
+import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.content_public.browser.LoadUrlParams;
 
 import java.util.ArrayList;
@@ -91,12 +92,13 @@ public class ArchivedTabsTest {
     private TabModel mRegularTabModel;
     private TabCreator mRegularTabCreator;
     private TabArchiveSettings mTabArchiveSettings;
+    private WebPageStation mPage;
 
     @Before
     public void setUp() throws Exception {
         mDeferredStartupHandler = new FakeDeferredStartupHandler();
         DeferredStartupHandler.setInstanceForTests(mDeferredStartupHandler);
-        mActivityTestRule.startOnBlankPage();
+        mPage = mActivityTestRule.startOnBlankPage();
 
         runOnUiThreadBlocking(
                 () -> {
@@ -144,48 +146,64 @@ public class ArchivedTabsTest {
         CriteriaHelper.pollUiThread(() -> 1 == mRegularTabModel.getCount());
     }
 
-    private void closeAllTabsFromTabSwitcher(ChromeTabbedActivity cta) {
-        runOnUiThreadBlocking(
-                () -> {
-                    TabModelSelector selector = cta.getTabModelSelectorSupplier().get();
-                    CloseAllTabsHelper.closeAllTabsHidingTabGroups(
-                            selector,
-                            ArchivedTabModelOrchestrator.createCloseAllTabsDelegate(selector),
-                            /* allowUndo= */ true,
-                            TabClosingSource.GRID_TAB_SWITCHER,
-                            /* closePinnedTabs= */ false);
-                });
+    // TODO(crbug.com/428024864): Migrate to a Public Transit trigger (e.g.
+    // TabSwitcherAppMenuFacility#clickCloseAllTabs() or a CloseAllTabsHelper-backed
+    // ChromeTriggers helper) instead of calling CloseAllTabsHelper directly.
+    private UndoSnackbarFacility<RegularTabSwitcherStation> closeAllTabsFromTabSwitcher(
+            RegularTabSwitcherStation tabSwitcher) {
+        return tabSwitcher
+                .runOnUiThreadTo(
+                        () -> {
+                            TabModelSelector selector = tabSwitcher.getTabModelSelector();
+                            CloseAllTabsHelper.closeAllTabsHidingTabGroups(
+                                    selector,
+                                    ArchivedTabModelOrchestrator.createCloseAllTabsDelegate(
+                                            selector),
+                                    /* allowUndo= */ true,
+                                    TabClosingSource.GRID_TAB_SWITCHER,
+                                    /* closePinnedTabs= */ false);
+                        })
+                .enterFacility(new UndoSnackbarFacility<>("2 tabs closed"));
     }
 
     @Test
     @MediumTest
     public void testCloseAllTabsAndClickUndo() {
-        ChromeTabbedActivity cta = mActivityTestRule.getActivity();
-        createArchivedTab();
-        TabUiTestHelper.enterTabSwitcher(cta);
-        closeAllTabsFromTabSwitcher(cta);
+        Destroyable lease =
+                runOnUiThreadBlocking(
+                        () ->
+                                ArchivedTabModelOrchestrator.acquireLease(
+                                        mProfile, LeaseReason.FOR_TESTING));
+        assertNotNull(lease);
+        try {
+            createArchivedTab();
+            RegularTabSwitcherStation tabSwitcher = mPage.openRegularTabSwitcher();
+            UndoSnackbarFacility<RegularTabSwitcherStation> undoSnackbar =
+                    closeAllTabsFromTabSwitcher(tabSwitcher);
 
-        CriteriaHelper.pollUiThread(() -> 0 == mArchivedTabModel.getCount());
-        CriteriaHelper.pollUiThread(() -> 0 == mTabArchiveSettings.getArchivedTabCount());
-        CriteriaHelper.pollUiThread(
-                () -> 0 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
-        CriteriaHelper.pollUiThread(() -> 0 == mRegularTabModel.getCount());
+            CriteriaHelper.pollUiThread(() -> 0 == mArchivedTabModel.getCount());
+            CriteriaHelper.pollUiThread(() -> 0 == mTabArchiveSettings.getArchivedTabCount());
+            CriteriaHelper.pollUiThread(
+                    () -> 0 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
+            CriteriaHelper.pollUiThread(() -> 0 == mRegularTabModel.getCount());
 
-        CriteriaHelper.pollInstrumentationThread(TabUiTestHelper::verifyUndoBarShowingAndClickUndo);
-        CriteriaHelper.pollUiThread(() -> 1 == mArchivedTabModel.getCount());
-        CriteriaHelper.pollUiThread(() -> 1 == mTabArchiveSettings.getArchivedTabCount());
-        CriteriaHelper.pollUiThread(
-                () -> 1 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
-        CriteriaHelper.pollUiThread(() -> 1 == mRegularTabModel.getCount());
+            undoSnackbar.pressUndo();
+            CriteriaHelper.pollUiThread(() -> 1 == mArchivedTabModel.getCount());
+            CriteriaHelper.pollUiThread(() -> 1 == mTabArchiveSettings.getArchivedTabCount());
+            CriteriaHelper.pollUiThread(
+                    () -> 1 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
+            CriteriaHelper.pollUiThread(() -> 1 == mRegularTabModel.getCount());
+        } finally {
+            runOnUiThreadBlocking(lease::destroy);
+        }
     }
 
     @Test
     @MediumTest
     @EnableFeatures(ChromeFeatureList.ARCHIVED_TABS_TEARDOWN)
     public void testCloseAllTabsAndClickUndo_AfterTeardown() {
-        ChromeTabbedActivity cta = mActivityTestRule.getActivity();
         createArchivedTab();
-        TabUiTestHelper.enterTabSwitcher(cta);
+        RegularTabSwitcherStation tabSwitcher = mPage.openRegularTabSwitcher();
 
         // Tear down before closing all tabs to exercise resurrection during close-all preparation.
         runOnUiThreadBlocking(() -> mOrchestrator.performTeardownForTesting());
@@ -193,7 +211,8 @@ public class ArchivedTabsTest {
                 runOnUiThreadBlocking(
                         () -> ArchivedTabModelOrchestrator.isInstantiatedForProfile(mProfile)));
 
-        closeAllTabsFromTabSwitcher(cta);
+        UndoSnackbarFacility<RegularTabSwitcherStation> undoSnackbar =
+                closeAllTabsFromTabSwitcher(tabSwitcher);
         CriteriaHelper.pollUiThread(() -> 0 == mTabArchiveSettings.getArchivedTabCount());
         CriteriaHelper.pollUiThread(
                 () -> 0 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
@@ -215,7 +234,7 @@ public class ArchivedTabsTest {
                 runOnUiThreadBlocking(
                         () -> ArchivedTabModelOrchestrator.isInstantiatedForProfile(mProfile)));
 
-        CriteriaHelper.pollInstrumentationThread(TabUiTestHelper::verifyUndoBarShowingAndClickUndo);
+        undoSnackbar.pressUndo();
         CriteriaHelper.pollUiThread(() -> 1 == mTabArchiveSettings.getArchivedTabCount());
         CriteriaHelper.pollUiThread(
                 () -> 1 == mTabArchiveSettings.getArchivedTabCountSupplier().get());
@@ -323,7 +342,7 @@ public class ArchivedTabsTest {
                             ArchivedTabModelOrchestrator orchestrator =
                                     ArchivedTabModelOrchestrator.getForProfile(mProfile);
                             orchestrator.maybeCreateAndInitTabModels(
-                                    tabContentManager, new CipherFactory());
+                                    tabContentManager, new SessionStateCryptor());
                             return orchestrator;
                         });
 

@@ -129,7 +129,8 @@ class OtpFormEventLoggerIntegrationTest
         CreateMockedServerResponseString(otp_form),
         CalculateFormSignature(otp_form));
     SeeForm(otp_form);
-    test_api(autofill_manager()).OnFormsParsed({otp_form});
+    test_api(autofill_manager())
+        .OnFieldTypesDeterminedImpl({otp_form.global_id()});
     return otp_form;
   }
 
@@ -228,7 +229,8 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpReady) {
   SeeForm(otp_form);
 
   // Trigger field type determination to start OTP retrieval.
-  test_api(autofill_manager()).OnFormsParsed({otp_form});
+  test_api(autofill_manager())
+      .OnFieldTypesDeterminedImpl({otp_form.global_id()});
   ASSERT_EQ(sms_otp_service().num_subscribers(), 1u);
   SimulateOtpResponse(/*returns_otp=*/true);
 
@@ -280,7 +282,8 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpNotReady) {
   SeeForm(otp_form);
 
   // Trigger field type determination to start OTP retrieval.
-  test_api(autofill_manager()).OnFormsParsed({otp_form});
+  test_api(autofill_manager())
+      .OnFieldTypesDeterminedImpl({otp_form.global_id()});
   ASSERT_EQ(sms_otp_service().num_subscribers(), 1u);
 
   // This line marks the form as interacted with which is a prerequisite for key
@@ -335,7 +338,8 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpAccepted) {
   SeeForm(otp_form);
 
   // Trigger field type determination to start OTP retrieval.
-  test_api(autofill_manager()).OnFormsParsed({otp_form});
+  test_api(autofill_manager())
+      .OnFieldTypesDeterminedImpl({otp_form.global_id()});
   ASSERT_EQ(sms_otp_service().num_subscribers(), 1u);
   SimulateOtpResponse(/*returns_otp=*/true);
 
@@ -412,7 +416,6 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpAccepted) {
         autofill_metrics::UkmEventsAre(
             {event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
              event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
-             event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
              event_metrics(autofill_metrics::FORM_EVENT_INTERACTED_ONCE),
              event_metrics(autofill_metrics::FORM_EVENT_SUGGESTIONS_SHOWN),
              event_metrics(autofill_metrics::FORM_EVENT_SUGGESTIONS_SHOWN_ONCE),
@@ -441,7 +444,8 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpNotAccepted) {
   SeeForm(otp_form);
 
   // Trigger field type determination to start OTP retrieval.
-  test_api(autofill_manager()).OnFormsParsed({otp_form});
+  test_api(autofill_manager())
+      .OnFieldTypesDeterminedImpl({otp_form.global_id()});
   ASSERT_EQ(sms_otp_service().num_subscribers(), 1u);
   SimulateOtpResponse(/*returns_otp=*/true);
 
@@ -505,7 +509,8 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpAcceptedAndCorrected) {
   SeeForm(otp_form);
 
   // Trigger field type determination to start OTP retrieval.
-  test_api(autofill_manager()).OnFormsParsed({otp_form});
+  test_api(autofill_manager())
+      .OnFieldTypesDeterminedImpl({otp_form.global_id()});
   ASSERT_EQ(sms_otp_service().num_subscribers(), 1u);
   SimulateOtpResponse(/*returns_otp=*/true);
 
@@ -584,7 +589,6 @@ TEST_F(OtpFormEventLoggerIntegrationTest, OtpAcceptedAndCorrected) {
         autofill_metrics::GetUkmEvents(test_ukm_recorder(), Ukm::kEntryName),
         autofill_metrics::UkmEventsAre(
             {event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
-             event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
              event_metrics(autofill_metrics::FORM_EVENT_DID_PARSE_FORM),
              event_metrics(autofill_metrics::FORM_EVENT_INTERACTED_ONCE),
              event_metrics(autofill_metrics::FORM_EVENT_SUGGESTIONS_SHOWN),

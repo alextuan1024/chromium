@@ -40,17 +40,21 @@
 #include "cc/animation/keyframe_effect.h"
 #include "third_party/blink/public/platform/platform.h"
 #include "third_party/blink/renderer/core/animation/animation_effect.h"
+#include "third_party/blink/renderer/core/animation/compositing/specific_compositing_decision.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_color.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_double.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_filter_operations.h"
+#include "third_party/blink/renderer/core/animation/css/compositor_keyframe_invalid.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_transform.h"
 #include "third_party/blink/renderer/core/animation/css/compositor_keyframe_value.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
 #include "third_party/blink/renderer/core/animation/keyframe_effect_model.h"
+#include "third_party/blink/renderer/core/animation/timing_calculations.h"
 #include "third_party/blink/renderer/core/css/background_color_paint_image_generator.h"
 #include "third_party/blink/renderer/core/css/clip_path_paint_image_generator.h"
 #include "third_party/blink/renderer/core/css/properties/computed_style_utils.h"
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
+#include "third_party/blink/renderer/core/css/resolver/cascade_filter.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
@@ -59,6 +63,7 @@
 #include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_transformable_container.h"
+#include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/compositing/compositing_reason_finder.h"
 #include "third_party/blink/renderer/core/paint/filter_effect_builder.h"
 #include "third_party/blink/renderer/core/paint/object_paint_properties.h"
@@ -118,15 +123,15 @@ bool IsTransformRelatedCSSProperty(const PropertyHandle property) {
          property.GetCSSProperty().IDEquals(CSSPropertyID::kTranslate);
 }
 
-bool HasNativePaintWorketReason(
-    Animation::NativePaintWorkletReasons npw_reasons,
-    Animation::NativePaintWorkletProperties property) {
+bool HasDeferredCompositingReason(
+    Animation::DeferredCompositingReasons deferred_compositing_reasons,
+    Animation::DeferredCompositingProperty property) {
   if (RuntimeEnabledFeatures::ConcurrentNativePaintWorkletsEnabled()) {
-    return npw_reasons & property;
+    return deferred_compositing_reasons & property;
   }
   // By default, only a single property can be animated on the compositor
   // thread within a single animation.
-  return npw_reasons == property;
+  return deferred_compositing_reasons == property;
 }
 
 bool HasIncompatibleAnimations(const Element& target_element,
@@ -227,6 +232,19 @@ bool IsPartOfSVGResource(const LayoutObject& layout_object) {
 
 }  // namespace
 
+CompositorAnimations::FailureReasons
+CompositorAnimations::FromSpecificCompositingDecision(
+    SpecificCompositingDecision decision) {
+#define V(decision, disposition)                 \
+  case SpecificCompositingDecision::k##decision: \
+    return CompositorAnimations::k##disposition;
+  switch (decision) {
+    FOR_EACH_ADDITIONAL_COMPOSITING_REASON_WITH_DISPOSITION(V)
+  }
+#undef V
+  NOTREACHED();
+}
+
 CompositorElementIdNamespace
 CompositorAnimations::CompositorElementNamespaceForProperty(
     CSSPropertyID property) {
@@ -270,7 +288,10 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
     double animation_playback_rate) {
   if (state.specific_reasons) {
     state.specific_reasons->ResetDetails(
-        {SpecificCompositingDecision::kUnsupportedPropertyName});
+        {SpecificCompositingDecision::kUnsupportedPropertyName,
+         /* via CompositorKeyframeValue */
+         SpecificCompositingDecision::kUnsupportedCustomPropertyType,
+         SpecificCompositingDecision::kAnimatedVariableHasOtherReference});
   }
   const auto& keyframe_effect = To<KeyframeEffectModelBase>(effect);
 
@@ -308,7 +329,12 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
   const ElementAnimations* element_animations =
       target_element.GetElementAnimations();
   DCHECK(element_animations);
+  const CascadeFilter filter = target_element.GetCascadeFilter();
   for (const auto& property : properties) {
+    if (!filter.Accepts(property.GetCSSProperty())) {
+      DefaultToUnsupportedProperty(state, property);
+    }
+
     const std::optional<AnimatedSourceProperty> tracked =
         GetAnimatedSourceProperty(property.GetCSSProperty().PropertyID());
     if (tracked &&
@@ -338,12 +364,13 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
     }
 
     // Presently native paint worklets only work with monotonic timelines.
-    Animation::NativePaintWorkletReasons npw_reasons =
-        Animation::NativePaintWorkletProperties::kNoPaintWorklet;
+    Animation::DeferredCompositingReasons deferred_compositing_reasons =
+        Animation::DeferredCompositingProperty::kNoPaintWorklet;
     if (animation_to_add) {
       AnimationTimeline* timeline = animation_to_add->TimelineInternal();
       if (timeline && timeline->IsMonotonicallyIncreasing()) {
-        npw_reasons = animation_to_add->GetNativePaintWorkletReasons();
+        deferred_compositing_reasons =
+            animation_to_add->GetDeferredCompositingReasons();
       }
     }
 
@@ -353,9 +380,10 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
       switch (property.GetCSSProperty().PropertyID()) {
         case CSSPropertyID::kBackgroundColor: {
           NativePaintImageGenerator* generator = nullptr;
-          if (HasNativePaintWorketReason(
-                  npw_reasons, Animation::NativePaintWorkletProperties::
-                                   kBackgroundColorPaintWorklet)) {
+          if (HasDeferredCompositingReason(
+                  deferred_compositing_reasons,
+                  Animation::DeferredCompositingProperty::
+                      kBackgroundColorPaintWorklet)) {
             generator = target_element.GetDocument()
                             .GetFrame()
                             ->GetBackgroundColorPaintImageGenerator();
@@ -369,9 +397,10 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
 
         case CSSPropertyID::kClipPath: {
           NativePaintImageGenerator* generator = nullptr;
-          if (HasNativePaintWorketReason(
-                  npw_reasons, Animation::NativePaintWorkletProperties::
-                                   kClipPathPaintWorklet)) {
+          if (HasDeferredCompositingReason(
+                  deferred_compositing_reasons,
+                  Animation::DeferredCompositingProperty::
+                      kClipPathPaintWorklet)) {
             DCHECK(RuntimeEnabledFeatures::CompositeClipPathAnimationEnabled());
             generator = target_element.GetDocument()
                             .GetFrame()
@@ -399,6 +428,15 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
       }
 
       bool property_not_supported = false;
+      const CompositorKeyframeValue* keyframe_value =
+          keyframe->GetCompositorKeyframeValue();
+
+      // Forward any conversion failures to the decision state.
+      if (keyframe_value && !keyframe_value->IsValid()) {
+        To<CompositorKeyframeInvalid>(keyframe_value)
+            ->AddToDecisionState(state);
+        continue;
+      }
 
       // FIXME: Determine candidacy based on the CSSValue instead of a snapshot
       // CompositorKeyframeValue.
@@ -411,9 +449,8 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
         case CSSPropertyID::kTransform:
           break;
         case CSSPropertyID::kFilter:
-          if (keyframe->GetCompositorKeyframeValue() &&
-              To<CompositorKeyframeFilterOperations>(
-                  keyframe->GetCompositorKeyframeValue())
+          if (keyframe_value &&
+              To<CompositorKeyframeFilterOperations>(keyframe_value)
                   ->Operations()
                   .HasFilterThatMovesPixels()) {
             state.disposition |= kFilterRelatedPropertyMayMovePixels;
@@ -437,10 +474,9 @@ CompositorAnimations::CheckCanStartEffectOnCompositor(
           // basis.
           break;
         case CSSPropertyID::kVariable: {
-          // Custom properties are supported only for certain property types,
-          // and only when a paint worklet is registered for that property.
-          const CompositorKeyframeValue* keyframe_value =
-              keyframe->GetCompositorKeyframeValue();
+          // Custom properties are supported only if there is a paint worklet
+          // registered for that property, and if the keyframe values are all of
+          // the same supported type.
           if (keyframe_value) {
             DCHECK(keyframe_value->IsDouble() || keyframe_value->IsColor());
             // If a custom property is not used by CSS Paint, then we should not
@@ -603,7 +639,7 @@ bool CompositorAnimations::CompositorPropertyAnimationsHaveNoEffect(
   // when the deferred image for the paint worklet is constructed.  If no ID
   // has been assigned yet, it may be because the element is outside the paint
   // apron. The animation should not run on the compositor until painted.
-  if (animation_to_add && animation_to_add->GetNativePaintWorkletReasons() !=
+  if (animation_to_add && animation_to_add->GetDeferredCompositingReasons() !=
                               Animation::kNoPaintWorklet) {
     if (!layout_object || !layout_object->FirstFragment().HasUniqueId()) {
       return true;
@@ -612,6 +648,34 @@ bool CompositorAnimations::CompositorPropertyAnimationsHaveNoEffect(
 
   return false;
 }
+
+namespace {
+
+// Returns true if `model` contains non-axis-aligned transform keyframes while
+// an affected TransformPaintPropertyNode in `paint_properties` would cause
+// PropertyTreeManager to omit the kClipAxisAlignment render surface (either
+// HasActiveTransformAnimation() is false or TransformAnimationIsAxisAligned()
+// is true).
+bool HasStaleAxisAlignedTransformNode(
+    const ObjectPaintProperties& paint_properties,
+    const KeyframeEffectModelBase& model) {
+  if (model.PreservesTransformAxisAlignment()) {
+    return false;
+  }
+  auto is_stale = [&](const CSSProperty& property,
+                      const TransformPaintPropertyNode* node) {
+    return node &&
+           (!node->HasActiveTransformAnimation() ||
+            node->TransformAnimationIsAxisAligned()) &&
+           model.Affects(PropertyHandle(property));
+  };
+  return is_stale(GetCSSPropertyTransform(), paint_properties.Transform()) ||
+         is_stale(GetCSSPropertyRotate(), paint_properties.Rotate()) ||
+         is_stale(GetCSSPropertyScale(), paint_properties.Scale()) ||
+         is_stale(GetCSSPropertyTranslate(), paint_properties.Translate());
+}
+
+}  // namespace
 
 CompositorAnimations::FailureReasons
 CompositorAnimations::CheckCanStartElementOnCompositor(
@@ -626,8 +690,8 @@ CompositorAnimations::CheckCanStartElementOnCompositor(
   // thread but disable threaded animations, and there are situations where
   // threaded animations are enabled globally but this particular LocalFrame
   // does not have a compositor (e.g. for overlays).
-  const Settings* settings = target_element.GetDocument().GetSettings();
-  if ((settings && !settings->GetAcceleratedCompositingEnabled()) ||
+  const Page* page = target_element.GetDocument().GetPage();
+  if ((page && !page->DoesComposite()) ||
       !Platform::Current()->IsThreadedAnimationEnabled()) {
     state.disposition |= kAcceleratedAnimationsDisabled;
   }
@@ -644,6 +708,8 @@ CompositorAnimations::CheckCanStartElementOnCompositor(
     // DCHECK_GE(GetDocument().Lifecycle().GetState(),
     //           DocumentLifecycle::kPrePaintClean);
     bool has_direct_compositing_reasons = false;
+    const KeyframeEffectModelBase& keyframe_model =
+        To<KeyframeEffectModelBase>(model);
     if (layout_object->IsFragmented()) {
       // Composited animation on multiple fragments is not supported.
       state.disposition |= kTargetHasInvalidCompositingState;
@@ -662,9 +728,14 @@ CompositorAnimations::CheckCanStartElementOnCompositor(
           (translate && translate->HasDirectCompositingReasons()) ||
           (effect && effect->HasDirectCompositingReasons()) ||
           (filter && filter->HasDirectCompositingReasons());
+      if (RuntimeEnabledFeatures::
+              TrackTransformAnimationAxisAlignmentInStyleEnabled() &&
+          HasStaleAxisAlignedTransformNode(*paint_properties, keyframe_model)) {
+        state.disposition |= kTargetHasInvalidCompositingState;
+      }
     }
     if (!has_direct_compositing_reasons &&
-        To<KeyframeEffectModelBase>(model).RequiresPropertyNode()) {
+        keyframe_model.RequiresPropertyNode()) {
       state.disposition |= kTargetHasInvalidCompositingState;
     }
   } else {
@@ -736,7 +807,7 @@ void CompositorAnimations::CancelIncompatibleAnimationsOnCompositor(
 void CompositorAnimations::StartAnimationOnCompositor(
     const Element& element,
     int group,
-    std::optional<double> start_time,
+    std::optional<base::TimeDelta> start_time,
     std::optional<base::TimeDelta> hold_time,
     const Timing& timing,
     const Timing::NormalizedTiming& normalized_timing,
@@ -802,6 +873,21 @@ void CompositorAnimations::AttachCompositedLayers(
       CompositorElementIdNamespace::kPrimaryEffect));
 }
 
+// static
+bool CompositorAnimations::IsSupportedTimeValue(double time_in_seconds) {
+  // Bound to the 52-bit mantissa of a double in microseconds (2^52 us ~=
+  // 4.50e9 s ~= 142.8 years). Integers exceeding 52 bits are quantized when
+  // converted to double; staying within this bound guarantees that converting
+  // between AnimationTimeDelta (double seconds) and base::TimeDelta
+  // (int64_t microseconds) and back preserves strict equality.
+  constexpr double kMaxCompositorTimeSeconds =
+      static_cast<double>(int64_t{1}
+                          << (std::numeric_limits<double>::digits - 1)) /
+      base::Time::kMicrosecondsPerSecond;
+  return std::isfinite(time_in_seconds) &&
+         std::abs(time_in_seconds) < kMaxCompositorTimeSeconds;
+}
+
 bool CompositorAnimations::ConvertTimingForCompositor(
     const Timing& timing,
     const Timing::NormalizedTiming& normalized_timing,
@@ -812,71 +898,92 @@ bool CompositorAnimations::ConvertTimingForCompositor(
     bool is_boundary_aligned) {
   timing.AssertValid();
 
-  if (animation_playback_rate == 0)
+  if (!std::isfinite(animation_playback_rate) ||
+      TimingCalculations::IsWithinAnimationTimeEpsilon(
+          0, animation_playback_rate)) {
     return false;
+  }
 
   // FIXME: Compositor does not know anything about endDelay.
-  if (!normalized_timing.end_delay.is_zero())
+  if (!normalized_timing.end_delay.is_zero()) {
     return false;
+  }
 
   if (!timing.iteration_count ||
       normalized_timing.iteration_duration.is_zero() ||
-      normalized_timing.iteration_duration.is_max())
-    return false;
-
-  DCHECK(animation_playback_rate);
-  base::TimeDelta delay =
-      base::Seconds(normalized_timing.start_delay.InSecondsF());
-  if (delay.is_max() || delay.is_min()) {
+      normalized_timing.iteration_duration.is_max()) {
     return false;
   }
-  out.start_delay = delay;
 
-  if (hold_time && (hold_time->is_max() || hold_time->is_min())) {
+  const double adjusted_iteration_count =
+      std::isfinite(timing.iteration_count)
+          ? timing.iteration_count
+          : std::numeric_limits<double>::infinity();
+  const double abs_playback_rate = std::abs(animation_playback_rate);
+  if (!std::isfinite(adjusted_iteration_count) &&
+      (animation_playback_rate < 0 ||
+       !IsSupportedTimeValue(abs_playback_rate))) {
     return false;
   }
+
+  // gfx::KeyframeModel::TrimTimeToCurrentIteration() stores the current
+  // iteration index in a 32-bit signed int.
+  const double iteration_start = timing.iteration_start;
+  constexpr double kMaxIterationIndex = std::numeric_limits<int>::max();
+  if (iteration_start > kMaxIterationIndex ||
+      (std::isfinite(adjusted_iteration_count) &&
+       iteration_start + adjusted_iteration_count > kMaxIterationIndex)) {
+    return false;
+  }
+
+  // Compute the full time range [min_time_s, max_time_s] the composited
+  // animation can produce, accounting for start_delay, duration,
+  // iteration_start, and hold_time. Dividing by |playback_rate| < 1 stretches
+  // the range in timeline time; a larger playback rate squeezes it.
+  // TODO(crbug.com/401244300): Consider treating animations with an effectively
+  // infinite iteration duration as static, since they don't require ticking on
+  // the compositor or main.
+  const double start_delay_s = normalized_timing.start_delay.InSecondsF();
+  const double iteration_duration_s =
+      normalized_timing.iteration_duration.InSecondsF();
+  const double duration_s =
+      std::isfinite(adjusted_iteration_count)
+          ? iteration_duration_s * std::max(1.0, adjusted_iteration_count)
+          : iteration_duration_s;
+  const double start_offset_s = iteration_duration_s * iteration_start;
+
+  double min_time_s = std::min(0.0, start_delay_s);
+  double max_time_s = std::max(0.0, start_delay_s) + duration_s;
+  // In cc, `hold_time` is the animation's current time at which the compositor
+  // holds until the animation starts (computed from main-thread currentTime
+  // during eligibility checks), and may lie outside the effect's active range.
+  if (hold_time) {
+    const double hold_time_s = hold_time->InSecondsF();
+    min_time_s = std::min(min_time_s, hold_time_s);
+    max_time_s = std::max(max_time_s, hold_time_s);
+  }
+  max_time_s += start_offset_s;
+
+  if (abs_playback_rate < 1) {
+    min_time_s /= abs_playback_rate;
+    max_time_s /= abs_playback_rate;
+  }
+  if (!IsSupportedTimeValue(min_time_s) || !IsSupportedTimeValue(max_time_s) ||
+      !IsSupportedTimeValue(max_time_s - min_time_s)) {
+    return false;
+  }
+
+  out.start_delay = base::Seconds(start_delay_s);
   out.hold_time = hold_time;
-
-  out.adjusted_iteration_count = std::isfinite(timing.iteration_count)
-                                     ? timing.iteration_count
-                                     : std::numeric_limits<double>::infinity();
+  out.adjusted_iteration_count = adjusted_iteration_count;
   out.scaled_duration = normalized_timing.iteration_duration;
   out.direction = timing.direction;
-
   out.playback_rate = animation_playback_rate;
   out.fill_mode = timing.fill_mode == Timing::FillMode::AUTO
                       ? Timing::FillMode::NONE
                       : timing.fill_mode;
   out.auto_fills_on_finish = is_monotonic_timeline || is_boundary_aligned;
-
-  out.iteration_start = timing.iteration_start;
-
-  // Verify that timing calculations will be correct in gfx::KeyframeModel,
-  // which uses times in base::TimeDelta rather than AnimationTimeDelta.
-  // AnimationTimeDelta is backed by a double or int64 depending on the compile
-  // options. base::TimeDelta is backed by an int64. Thus, base::TimeDelta
-  // saturates at a much lower time delta. The largest quantity worked with
-  // is the active duration or scaled active duration depending on the magnitude
-  // of the playback rate. If this value cannot be expressed in int64, then we
-  // cannot composite the animation.
-  // TODO(crbug.com/401244300): Consider treating animations with an effectively
-  // infinite iteration duration as static, since they don't require ticking on
-  // the compositor or main.
-  AnimationTimeDelta duration_saturation_check = out.scaled_duration;
-  if (animation_playback_rate < 0) {
-    // When the playback rate is positive, we only require that a single
-    // iteration has a finite duration; however, when negative, the entire
-    // active duration must be finite.
-    duration_saturation_check *= out.adjusted_iteration_count;
-  }
-  if (std::abs(animation_playback_rate) < 1) {
-    duration_saturation_check /= std::abs(animation_playback_rate);
-  }
-  // base::TimeDelta ticks are in microseconds.
-  if (duration_saturation_check.InSecondsF() >
-      std::numeric_limits<int64_t>::max() / 1e6) {
-    return false;
-  }
+  out.iteration_start = iteration_start;
 
   DCHECK_GT(out.scaled_duration, AnimationTimeDelta());
   DCHECK(out.adjusted_iteration_count > 0 ||
@@ -1002,7 +1109,7 @@ void CompositorAnimations::GetAnimationOnCompositor(
     const Timing& timing,
     const Timing::NormalizedTiming& normalized_timing,
     int group,
-    std::optional<double> start_time,
+    std::optional<base::TimeDelta> start_time,
     std::optional<base::TimeDelta> hold_time,
     const KeyframeEffectModelBase& effect,
     Vector<std::unique_ptr<cc::KeyframeModel>>& keyframe_models,
@@ -1011,9 +1118,10 @@ void CompositorAnimations::GetAnimationOnCompositor(
     bool is_boundary_aligned) {
   DCHECK(keyframe_models.empty());
   CompositorTiming compositor_timing;
-  [[maybe_unused]] bool timing_valid = ConvertTimingForCompositor(
+  bool timing_valid = ConvertTimingForCompositor(
       timing, normalized_timing, hold_time, compositor_timing,
       animation_playback_rate, is_monotonic_timeline, is_boundary_aligned);
+  CHECK(timing_valid);
 
   auto properties = effect.DynamicProperties();
   DCHECK(!properties.empty());
@@ -1067,7 +1175,7 @@ void CompositorAnimations::GetAnimationOnCompositor(
             ComputedStyleUtils::ReferenceBoxForTransform(layout_object).size());
         // CSS transforms operate in zoomed pixels, while SVG child transform
         // nodes operate in unzoomed SVG user units because zoom is applied at
-        // the SVG root (see TransformHelper::ComputeTransform3D()).
+        // the SVG root (see transform_helper::ComputeTransform3D()).
         float zoom_factor = 1.0f;
         if (RuntimeEnabledFeatures::
                 CompositeZoomedSVGTransformAnimationsEnabled() &&
@@ -1157,8 +1265,8 @@ void CompositorAnimations::GetAnimationOnCompositor(
                                   std::move(target_property_id.value()));
 
     if (start_time) {
-      keyframe_model->set_start_time(base::TimeTicks() +
-                                     base::Seconds(start_time.value()));
+      CHECK(IsSupportedTimeValue(start_time->InSecondsF()));
+      keyframe_model->set_start_time(base::TimeTicks() + start_time.value());
     }
 
     // By default, it is a kInvalidElementId.

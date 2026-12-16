@@ -9,6 +9,7 @@
 
 #import <utility>
 
+#import "base/apple/foundation_util.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/task/sequenced_task_runner.h"
 #import "components/prefs/pref_service.h"
@@ -62,20 +63,18 @@ const char kAuthorizationStatusHistogram[] =
 
 // The histogram used to record users changes to an authorized push notification
 // permission status.
-const char kNotificationAutorizationStatusChangedToAuthorized[] =
+const char kNotificationAuthorizationStatusChangedToAuthorized[] =
     "IOS.PushNotification.NotificationAutorizationStatusChangedToAuthorized";
 
 // The histogram used to record users changes to a denied push notification
 // permission status.
-const char kNotificationAutorizationStatusChangedToDenied[] =
+const char kNotificationAuthorizationStatusChangedToDenied[] =
     "IOS.PushNotification.NotificationAutorizationStatusChangedToDenied";
 
 // The histogram used to record users changes to a provisional push notification
 // permission status.
-const char kNotificationAutorizationStatusChangedToProvisional[] =
+const char kNotificationAuthorizationStatusChangedToProvisional[] =
     "IOS.PushNotification.NotificationAutorizationStatusChangedToProvisional";
-
-
 
 // The options to use when requesting notification authorization.
 constexpr UNAuthorizationOptions kAuthorizationOptions =
@@ -95,6 +94,33 @@ UNAuthorizationOptions AuthorizationOptions() {
 }
 
 }  // namespace
+
+namespace push_notification {
+
+std::optional<int> GetIntFromPayload(NSDictionary* user_info, NSString* key) {
+  id value = user_info[key];
+  if (NSNumber* number = base::apple::ObjCCast<NSNumber>(value)) {
+    return number.intValue;
+  }
+  if (NSString* string = base::apple::ObjCCast<NSString>(value)) {
+    return string.intValue;
+  }
+  return std::nullopt;
+}
+
+std::optional<PushNotificationClientId> GetClientIdFromPayload(
+    NSDictionary* user_info) {
+  std::optional<int> value =
+      GetIntFromPayload(user_info, kPushNotificationClientIdKey);
+  if (!value.has_value() ||
+      *value < static_cast<int>(PushNotificationClientId::kCommerce) ||
+      *value > static_cast<int>(PushNotificationClientId::kMaxValue)) {
+    return std::nullopt;
+  }
+  return static_cast<PushNotificationClientId>(*value);
+}
+
+}  // namespace push_notification
 
 @implementation PushNotificationUtil
 
@@ -280,20 +306,25 @@ UNAuthorizationOptions AuthorizationOptions() {
         numberWithInt:static_cast<int>(PushNotificationClientId::kSendTab)],
   };
 
-  NSString* payloadText =
-      userInfo[kSerializedChimePayloadKey][kChimeNotificationClientIdKey];
-  if (payloadText.length) {
-    // Removes the unstable prefix from the chime client id.
-    NSString* resultingClient =
-        [[payloadText componentsSeparatedByString:@":"][1]
-            stringByReplacingOccurrencesOfString:@"_unstable"
-                                      withString:@""];
-    NSNumber* number = clientIdMappings[resultingClient];
-    if (number) {
-      return static_cast<PushNotificationClientId>(number.intValue);
-    }
+  NSDictionary* chimePayload =
+      base::apple::ObjCCast<NSDictionary>(userInfo[kSerializedChimePayloadKey]);
+  NSString* payloadText = base::apple::ObjCCast<NSString>(
+      chimePayload[kChimeNotificationClientIdKey]);
+  // The chime client id is formatted as `<prefix>:<client>[:<suffix>]`.
+  NSArray<NSString*>* components =
+      [payloadText componentsSeparatedByString:@":"];
+  if (components.count < 2) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  // Removes the unstable prefix from the chime client id.
+  NSString* resultingClient =
+      [components[1] stringByReplacingOccurrencesOfString:@"_unstable"
+                                               withString:@""];
+  NSNumber* number = clientIdMappings[resultingClient];
+  if (!number) {
+    return std::nullopt;
+  }
+  return static_cast<PushNotificationClientId>(number.intValue);
 }
 
 + (BOOL)provisionalAllowedByPolicyForProfile:(ProfileIOS*)profile {
@@ -419,19 +450,19 @@ UNAuthorizationOptions AuthorizationOptions() {
 
   if (status == SettingsAuthorizationStatus::AUTHORIZED) {
     base::UmaHistogramEnumeration(
-        kNotificationAutorizationStatusChangedToAuthorized, previousStatus);
+        kNotificationAuthorizationStatusChangedToAuthorized, previousStatus);
     return YES;
   }
 
   if (status == SettingsAuthorizationStatus::DENIED) {
     base::UmaHistogramEnumeration(
-        kNotificationAutorizationStatusChangedToDenied, previousStatus);
+        kNotificationAuthorizationStatusChangedToDenied, previousStatus);
     return YES;
   }
 
   if (status == SettingsAuthorizationStatus::PROVISIONAL) {
     base::UmaHistogramEnumeration(
-        kNotificationAutorizationStatusChangedToProvisional, previousStatus);
+        kNotificationAuthorizationStatusChangedToProvisional, previousStatus);
     return YES;
   }
 

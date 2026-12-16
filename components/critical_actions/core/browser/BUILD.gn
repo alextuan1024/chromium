@@ -22,6 +22,7 @@ static_library("types") {
   ]
 
   deps = [
+    "//base:i18n",
     "//components/strings:components_strings",
     "//ui/base",
   ]
@@ -39,6 +40,7 @@ static_library("browser") {
     "critical_action_redirect_metrics_recorder.h",
     "critical_action_service.cc",
     "critical_action_service.h",
+    "critical_action_service_observer.h",
   ]
 
   public_deps = [ ":types" ]
@@ -55,6 +57,8 @@ static_library("browser") {
 source_set("test_support") {
   testonly = true
   sources = [
+    "critical_action_test_utils.cc",
+    "critical_action_test_utils.h",
     "fake_critical_action_provider.cc",
     "fake_critical_action_provider.h",
   ]
@@ -80,6 +84,7 @@ source_set("unit_tests") {
 
   deps = [
     ":browser",
+    ":test_support",
     "//base",
     "//base/test:test_support",
     "//components/history/core/browser",

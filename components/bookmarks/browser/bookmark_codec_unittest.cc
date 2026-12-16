@@ -7,8 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <limits>
 #include <memory>
+#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -16,16 +20,20 @@
 #include "base/json/json_string_value_serializer.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/gmock_expected_support.h"
 #include "base/uuid.h"
 #include "base/values.h"
 #include "components/bookmarks/browser/bookmark_model.h"
+#include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/browser/bookmark_uuids.h"
 #include "components/bookmarks/common/bookmark_features.h"
 #include "components/bookmarks/test/test_bookmark_client.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 
 namespace bookmarks {
 namespace {
@@ -77,8 +85,7 @@ void AssertNodesEqual(const BookmarkNode* expected,
     EXPECT_EQ(expected->date_folder_modified(), actual->date_folder_modified());
     ASSERT_EQ(expected->children().size(), actual->children().size());
     for (size_t i = 0; i < expected->children().size(); ++i) {
-      AssertNodesEqual(expected->children()[i].get(),
-                       actual->children()[i].get());
+      AssertNodesEqual(expected->children()[i], actual->children()[i]);
     }
   }
 }
@@ -167,14 +174,14 @@ class BookmarkCodecTest : public testing::Test {
 
   bool Decode(BookmarkCodec* codec,
               const base::DictValue& value,
-              std::set<int64_t> already_assigned_ids,
+              absl::flat_hash_set<int64_t> already_assigned_ids,
               BookmarkModel* model,
               std::string* sync_metadata_str) {
     int64_t max_id;
     bool result = codec->Decode(
-        value, already_assigned_ids, AsMutable(model->bookmark_bar_node()),
-        AsMutable(model->other_node()), AsMutable(model->mobile_node()),
-        &max_id, sync_metadata_str);
+        value, std::move(already_assigned_ids),
+        AsMutable(model->bookmark_bar_node()), AsMutable(model->other_node()),
+        AsMutable(model->mobile_node()), &max_id, sync_metadata_str);
     model->set_next_node_id(max_id);
 
     // Because the model is created by `TestBookmarkClient::CreateModel()`, the
@@ -207,8 +214,9 @@ class BookmarkCodecTest : public testing::Test {
     int64_t node_id = node->id();
     EXPECT_TRUE(assigned_ids->find(node_id) == assigned_ids->end());
     assigned_ids->insert(node_id);
-    for (const auto& child : node->children())
-      CheckIDs(child.get(), assigned_ids);
+    for (const BookmarkNode* child : node->children()) {
+      CheckIDs(child, assigned_ids);
+    }
   }
 
   void ExpectIDsUnique(BookmarkModel* model) {
@@ -302,7 +310,7 @@ TEST_F(BookmarkCodecTest, DecodeModel) {
   EXPECT_FALSE(decoder.ids_reassigned());
   EXPECT_FALSE(decoder.required_recovery());
   EXPECT_EQ(decoder.release_assigned_ids(),
-            std::set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10}));
+            absl::flat_hash_set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10}));
   EXPECT_EQ(11, decoded_model->next_node_id());
 
   // Compare with the content of model_with_sync_metadata_1.json.
@@ -312,7 +320,7 @@ TEST_F(BookmarkCodecTest, DecodeModel) {
 
   {
     const BookmarkNode* actual_folder_a1 =
-        decoded_model->bookmark_bar_node()->children()[0].get();
+        decoded_model->bookmark_bar_node()->children()[0];
     ASSERT_EQ(1u, actual_folder_a1->children().size());
 
     EXPECT_EQ(3, actual_folder_a1->id());
@@ -335,7 +343,7 @@ TEST_F(BookmarkCodecTest, DecodeModel) {
 
   {
     const BookmarkNode* actual_folder_b1 =
-        decoded_model->other_node()->children()[0].get();
+        decoded_model->other_node()->children()[0];
     ASSERT_EQ(1u, actual_folder_b1->children().size());
 
     EXPECT_EQ(4, actual_folder_b1->id());
@@ -358,7 +366,7 @@ TEST_F(BookmarkCodecTest, DecodeModel) {
 
   {
     const BookmarkNode* actual_folder_c1 =
-        decoded_model->mobile_node()->children()[0].get();
+        decoded_model->mobile_node()->children()[0];
     ASSERT_EQ(1u, actual_folder_c1->children().size());
 
     EXPECT_EQ(7, actual_folder_c1->id());
@@ -396,6 +404,69 @@ TEST_F(BookmarkCodecTest, CannotDecodeModelWithoutMobileBookmarks) {
                       /*sync_metadata_str=*/nullptr));
 }
 
+TEST_F(BookmarkCodecTest, CannotDecodeModelWithPermanentFolderMissingChildren) {
+  std::unique_ptr<BookmarkModel> model_to_encode(CreateTestModel1());
+  base::DictValue value = EncodeModel(model_to_encode.get());
+  base::DictValue* roots = value.FindDict(BookmarkCodec::kRootsKey);
+  ASSERT_TRUE(roots);
+  base::DictValue* other_dict =
+      roots->FindDict(BookmarkCodec::kOtherBookmarkFolderNameKey);
+  ASSERT_TRUE(other_dict);
+  ASSERT_TRUE(other_dict->Remove(BookmarkCodec::kChildrenKey));
+
+  // Missing `children` list on a permanent folder must fail without partially
+  // populating earlier permanent folders.
+  std::unique_ptr<BookmarkModel> decoded_model(
+      TestBookmarkClient::CreateModel());
+  BookmarkCodec decoder;
+  EXPECT_FALSE(Decode(&decoder, value, /*already_assigned_ids=*/{},
+                      decoded_model.get(), /*sync_metadata_str=*/nullptr));
+  EXPECT_TRUE(decoded_model->bookmark_bar_node()->children().empty());
+  EXPECT_TRUE(decoder.release_assigned_ids().empty());
+}
+
+TEST_F(BookmarkCodecTest, CannotDecodeModelWithPermanentFolderWrongType) {
+  std::unique_ptr<BookmarkModel> model_to_encode(CreateTestModel1());
+  base::DictValue value = EncodeModel(model_to_encode.get());
+  base::DictValue* roots = value.FindDict(BookmarkCodec::kRootsKey);
+  ASSERT_TRUE(roots);
+  base::DictValue* bb_dict =
+      roots->FindDict(BookmarkCodec::kBookmarkBarFolderNameKey);
+  ASSERT_TRUE(bb_dict);
+  bb_dict->Set(BookmarkCodec::kTypeKey, BookmarkCodec::kTypeURL);
+
+  std::unique_ptr<BookmarkModel> decoded_model(
+      TestBookmarkClient::CreateModel());
+  BookmarkCodec decoder;
+  EXPECT_FALSE(Decode(&decoder, value, /*already_assigned_ids=*/{},
+                      decoded_model.get(), /*sync_metadata_str=*/nullptr));
+}
+
+TEST_F(BookmarkCodecTest, ReassignExtremeId) {
+  std::unique_ptr<BookmarkModel> model_to_encode(CreateTestModel2());
+  base::DictValue value = EncodeModel(model_to_encode.get());
+
+  base::Value* child0_value = nullptr;
+  GetBookmarksBarChildValue(&value, 0, &child0_value);
+  child0_value->GetDict().Set(
+      BookmarkCodec::kIdKey,
+      base::NumberToString(std::numeric_limits<int64_t>::max()));
+
+  std::unique_ptr<BookmarkModel> decoded_model(
+      TestBookmarkClient::CreateModel());
+  BookmarkCodec decoder;
+  ASSERT_TRUE(Decode(&decoder, value, /*already_assigned_ids=*/{},
+                     decoded_model.get(), /*sync_metadata_str=*/nullptr));
+
+  EXPECT_TRUE(decoder.ids_reassigned());
+  EXPECT_TRUE(decoder.required_recovery());
+  ASSERT_EQ(2u, decoded_model->bookmark_bar_node()->children().size());
+  EXPECT_EQ(6, decoded_model->bookmark_bar_node()->children()[0]->id());
+  EXPECT_EQ(5, decoded_model->bookmark_bar_node()->children()[1]->id());
+  EXPECT_EQ(7, decoded_model->next_node_id());
+  ExpectIDsUnique(decoded_model.get());
+}
+
 TEST_F(BookmarkCodecTest, DecodeWithDuplicateIds) {
   base::FilePath test_file =
       GetTestDataDir().AppendASCII("bookmarks/model_with_duplicate_ids.json");
@@ -419,7 +490,7 @@ TEST_F(BookmarkCodecTest, DecodeWithDuplicateIds) {
               ElementsAre(Pair(4, 11)));
 
   EXPECT_EQ(decoder.release_assigned_ids(),
-            std::set<int64_t>({1, 3, 4, 5, 6, 7, 9, 10, 11}));
+            absl::flat_hash_set<int64_t>({1, 3, 4, 5, 6, 7, 9, 10, 11}));
   EXPECT_EQ(12, decoded_model->next_node_id());
 }
 
@@ -442,8 +513,9 @@ TEST_F(BookmarkCodecTest, DecodeWithAlreadyAssignedIds) {
   EXPECT_TRUE(decoder.ids_reassigned());
   EXPECT_TRUE(decoder.required_recovery());
 
-  EXPECT_EQ(decoder.release_assigned_ids(),
-            std::set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13}));
+  EXPECT_EQ(
+      decoder.release_assigned_ids(),
+      absl::flat_hash_set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13}));
   EXPECT_EQ(14, decoded_model->next_node_id());
 }
 
@@ -466,15 +538,42 @@ TEST_F(BookmarkCodecTest, DecodeWithDuplicateIdsAndAlreadyAssignedIds) {
   EXPECT_TRUE(decoder.ids_reassigned());
   EXPECT_TRUE(decoder.required_recovery());
 
-  EXPECT_EQ(decoder.release_assigned_ids(),
-            std::set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13}));
+  EXPECT_EQ(
+      decoder.release_assigned_ids(),
+      absl::flat_hash_set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13}));
   EXPECT_EQ(14, decoded_model->next_node_id());
+}
+
+TEST_F(BookmarkCodecTest, DecodeWithAlreadyAssignedIdsExceedingFileMaxId) {
+  base::FilePath test_file =
+      GetTestDataDir().AppendASCII("bookmarks/model_with_sync_metadata_1.json");
+  ASSERT_TRUE(base::PathExists(test_file));
+
+  JSONFileValueDeserializer deserializer(test_file);
+  std::unique_ptr<base::Value> root =
+      deserializer.Deserialize(nullptr, nullptr);
+
+  std::unique_ptr<BookmarkModel> decoded_model(
+      TestBookmarkClient::CreateModel());
+  BookmarkCodec decoder;
+  EXPECT_TRUE(Decode(&decoder, *(root->GetIfDict()),
+                     /*already_assigned_ids=*/{1, 50, 2}, decoded_model.get(),
+                     /*sync_metadata_str=*/nullptr));
+
+  EXPECT_TRUE(decoder.ids_reassigned());
+  EXPECT_TRUE(decoder.required_recovery());
+
+  EXPECT_EQ(
+      decoder.release_assigned_ids(),
+      absl::flat_hash_set<int64_t>({1, 2, 3, 4, 5, 6, 7, 9, 10, 50, 51, 52}));
+  EXPECT_TRUE(decoder.release_assigned_ids().empty());
+  EXPECT_EQ(53, decoded_model->next_node_id());
 }
 
 TEST_F(BookmarkCodecTest, EncodeAndDecodeMetaInfo) {
   // Add meta info and encode.
   std::unique_ptr<BookmarkModel> model(CreateTestModel1());
-  model->SetNodeMetaInfo(model->bookmark_bar_node()->children().front().get(),
+  model->SetNodeMetaInfo(model->bookmark_bar_node()->children().front(),
                          "node_info", "value1");
   base::DictValue value =
       EncodeModel(model.get(), /*sync_metadata_str=*/std::string());
@@ -485,7 +584,7 @@ TEST_F(BookmarkCodecTest, EncodeAndDecodeMetaInfo) {
   EXPECT_FALSE(model->root_node()->GetMetaInfo("other_key", &meta_value));
   const BookmarkNode* bbn = model->bookmark_bar_node();
   ASSERT_EQ(1u, bbn->children().size());
-  const BookmarkNode* child = bbn->children().front().get();
+  const BookmarkNode* child = bbn->children().front();
   EXPECT_TRUE(child->GetMetaInfo("node_info", &meta_value));
   EXPECT_EQ("value1", meta_value);
   EXPECT_FALSE(child->GetMetaInfo("other_key", &meta_value));
@@ -600,10 +699,9 @@ TEST_F(BookmarkCodecTest, ReassignEmptyUuid) {
   // Change UUID of child to be empty.
   base::Value* child_value = nullptr;
   GetBookmarksBarChildValue(&value, 0, &child_value);
-  std::string* uuid_str =
-      child_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(uuid_str);
-  std::string original_uuid_str = *uuid_str;
+  ASSERT_OK_AND_ASSIGN(std::string_view uuid_str,
+                       child_value->GetDict().FindStr(BookmarkCodec::kGuidKey));
+  std::string original_uuid_str(uuid_str);
   child_value->GetDict().Set(BookmarkCodec::kGuidKey, "");
 
   std::unique_ptr<BookmarkModel> decoded_model2(
@@ -639,10 +737,9 @@ TEST_F(BookmarkCodecTest, ReassignMissingUuid) {
   // Change UUID of child to be missing.
   base::Value* child_value = nullptr;
   GetBookmarksBarChildValue(&value, 0, &child_value);
-  std::string* uuid_str =
-      child_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(uuid_str);
-  std::string original_uuid_str = *uuid_str;
+  ASSERT_OK_AND_ASSIGN(std::string_view uuid_str,
+                       child_value->GetDict().FindStr(BookmarkCodec::kGuidKey));
+  std::string original_uuid_str(uuid_str);
   child_value->GetDict().Remove(BookmarkCodec::kGuidKey);
 
   std::unique_ptr<BookmarkModel> decoded_model2(
@@ -674,10 +771,8 @@ TEST_F(BookmarkCodecTest, ReassignInvalidUuid) {
   GetBookmarksBarChildValue(&value, 0, &child_value);
   child_value->GetDict().Set(BookmarkCodec::kGuidKey, kInvalidGuid);
 
-  std::string* uuid =
-      child_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(uuid);
-  ASSERT_EQ(*uuid, kInvalidGuid);
+  ASSERT_EQ(child_value->GetDict().FindStr(BookmarkCodec::kGuidKey),
+            kInvalidGuid);
 
   std::unique_ptr<BookmarkModel> decoded_model(
       TestBookmarkClient::CreateModel());
@@ -700,20 +795,18 @@ TEST_F(BookmarkCodecTest, ReassignDuplicateUuid) {
   base::Value* child1_value = nullptr;
   GetBookmarksBarChildValue(&value, 0, &child1_value);
 
-  std::string* child1_uuid =
-      child1_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(child1_uuid);
+  ASSERT_OK_AND_ASSIGN(
+      std::string_view child1_uuid,
+      child1_value->GetDict().FindStr(BookmarkCodec::kGuidKey));
 
   base::Value* child2_value = nullptr;
   GetBookmarksBarChildValue(&value, 1, &child2_value);
 
   // Change UUID of child to be duplicate.
-  child2_value->GetDict().Set(BookmarkCodec::kGuidKey, *child1_uuid);
+  child2_value->GetDict().Set(BookmarkCodec::kGuidKey, child1_uuid);
 
-  std::string* child2_uuid =
-      child2_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(child2_uuid);
-  ASSERT_EQ(*child1_uuid, *child2_uuid);
+  ASSERT_EQ(child1_uuid,
+            child2_value->GetDict().FindStr(BookmarkCodec::kGuidKey));
 
   std::unique_ptr<BookmarkModel> decoded_model(
       TestBookmarkClient::CreateModel());
@@ -769,10 +862,8 @@ TEST_F(BookmarkCodecTest, ReassignPermanentNodeDuplicateUuid) {
   // Change UUID of child to be the root node UUID.
   child_value->GetDict().Set(BookmarkCodec::kGuidKey, kRootNodeUuid);
 
-  std::string* child_uuid =
-      child_value->GetDict().FindString(BookmarkCodec::kGuidKey);
-  ASSERT_TRUE(child_uuid);
-  ASSERT_EQ(kRootNodeUuid, *child_uuid);
+  ASSERT_EQ(kRootNodeUuid,
+            child_value->GetDict().FindStr(BookmarkCodec::kGuidKey));
 
   std::unique_ptr<BookmarkModel> decoded_model(
       TestBookmarkClient::CreateModel());

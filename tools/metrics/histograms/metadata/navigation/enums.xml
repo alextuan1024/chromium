@@ -26,6 +26,20 @@ chromium-metrics-reviews@google.com.
 
 <enums>
 
+<!-- LINT.IfChange(BackForwardCacheCCNSJSNetworkRequestClassification) -->
+
+<enum name="BackForwardCacheCCNSJSNetworkRequestClassification">
+  <int value="0" label="Non-fetch request context"/>
+  <int value="1" label="Non-opaque fetch with non-empty or unknown body"/>
+  <int value="2" label="Non-opaque fetch with empty body (204 or CL=0)"/>
+  <int value="3" label="Opaque fetch with non-empty, unknown, or SW body"/>
+  <int value="4" label="Opaque empty fetch with Timing-Allow-Origin passed"/>
+  <int value="5" label="Opaque empty fetch without TAO, uncredentialed"/>
+  <int value="6" label="Opaque empty fetch without TAO, credentialed"/>
+</enum>
+
+<!-- LINT.ThenChange(//third_party/blink/renderer/core/loader/threadable_loader.h:BackForwardCacheCCNSJSNetworkRequestClassification) -->
+
 <!-- LINT.IfChange(BackForwardCacheEntryMatchResult) -->
 
 <enum name="BackForwardCacheEntryMatchResult">
@@ -217,16 +231,6 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//net/cookies/cookie_change_dispatcher.h:CookieChangeCause) -->
 
-<!-- LINT.IfChange(DeferSpeculativeRFHAction) -->
-
-<enum name="DeferSpeculativeRFHAction">
-  <int value="0" label="NotDeferred"/>
-  <int value="1" label="DeferredWithRenderProcessWarmUp"/>
-  <int value="2" label="DeferredWithoutRenderProcessWarmUp"/>
-</enum>
-
-<!-- LINT.ThenChange(//content/browser/renderer_host/render_frame_host_manager.h:DeferSpeculativeRFHAction) -->
-
 <!-- LINT.IfChange(DuplicateNavsCookieStatus) -->
 
 <enum name="DuplicateNavsCookieStatus">
@@ -346,9 +350,14 @@ chromium-metrics-reviews@google.com.
   <int value="9" label="Context Menu Search"/>
   <int value="10" label="Context Menu Open Link"/>
   <int value="11" label="Form Submission"/>
+  <int value="200" label="New Tab Page Realbox"/>
+  <int value="201" label="WebView.loadUrl()"/>
+  <int value="202" label="WebViewCompat.navigate()"/>
+  <int value="204" label="Omnibox AI Mode"/>
+  <int value="205" label="New Tab Page AI Mode"/>
 </enum>
 
-<!-- LINT.ThenChange(//components/page_load_metrics/browser/navigation_initiator.h:PageLoadMetricsNavigationInitiator|//chrome/browser/page_load_metrics/chrome_navigation_initiator.h:ChromeNavigationInitiator) -->
+<!-- LINT.ThenChange(//components/page_load_metrics/browser/navigation_initiator.h:PageLoadMetricsNavigationInitiator|//chrome/browser/page_load_metrics/chrome_navigation_initiator.h:ChromeNavigationInitiator|//android_webview/browser/page_load_metrics/aw_navigation_initiator.h:AwNavigationInitiator) -->
 
 <enum name="NavigationIsGuest">
   <int value="0" label="Not a guest navigation"/>
@@ -526,9 +535,10 @@ chromium-metrics-reviews@google.com.
   <int value="5" label="kTooManyRestart"/>
   <int value="6" label="kSendingErrorAborted"/>
   <int value="7" label="kDuringExclusiveTask"/>
+  <int value="8" label="kInactiveOrOriginMismatch"/>
 </enum>
 
-<!-- LINT.ThenChange(//content/browser/loader/navigation_url_loader_impl.cc:OnAcceptCHFrameReceivedReturnLocation) -->
+<!-- LINT.ThenChange(//content/browser/loader/navigation_url_loader_impl.h:OnAcceptCHFrameReceivedReturnLocation) -->
 
 <!-- LINT.IfChange(OriginAgentClusterAdExclusionResult) -->
 
@@ -578,7 +588,7 @@ chromium-metrics-reviews@google.com.
 
 <enum name="PreconnectTriggerEvent">
   <int value="0" label="kInitialPreconnect"/>
-  <int value="1" label="kPeriodicPreconnect"/>
+  <int value="1" label="kPeriodicPreconnect (Obsolete)"/>
   <int value="2" label="kSessionClosed"/>
   <int value="3" label="kNetworkEvent"/>
   <int value="4" label="kConnectionFailed"/>

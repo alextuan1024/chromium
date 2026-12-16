@@ -6,7 +6,6 @@
 
 #include <string>
 
-#include "base/notreached.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
@@ -93,32 +92,6 @@ void PaymentsChurnedUsersBubbleView::Hide() {
   controller_ = nullptr;
 }
 
-void PaymentsChurnedUsersBubbleView::AddedToWidget() {
-  ui::ResourceBundle& bundle = ui::ResourceBundle::GetSharedInstance();
-  int resource_id;
-  switch (
-      controller_->GetAutofillEnableResurrectingPaymentsUsersTreatmentArm()) {
-    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kSecurity: {
-      resource_id = IDR_AUTOFILL_SAVE_CARD_SECURE_LOTTIE;
-      break;
-    }
-    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kConvenience: {
-      resource_id = IDR_AUTOFILL_TURN_ON_PAYMENTS_AUTOFILL_CONVENIENTLY_LOTTIE;
-      break;
-    }
-    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kMessage:
-      NOTREACHED();
-  }
-  auto image = std::make_unique<views::ImageView>(
-      bundle.GetThemedLottieImageNamed(resource_id));
-  image->GetViewAccessibility().SetIsInvisible(true);
-  image->SetBorder(
-      views::CreateEmptyBorder(ChromeLayoutProvider::Get()
-                                   ->GetInsetsMetric(views::INSETS_DIALOG)
-                                   .set_bottom(0)));
-  GetBubbleFrameView()->SetHeaderView(std::move(image));
-}
-
 std::u16string PaymentsChurnedUsersBubbleView::GetWindowTitle() const {
   switch (
       controller_->GetAutofillEnableResurrectingPaymentsUsersTreatmentArm()) {
@@ -130,8 +103,6 @@ std::u16string PaymentsChurnedUsersBubbleView::GetWindowTitle() const {
       return l10n_util::GetStringUTF16(
           IDS_AUTOFILL_CHURNED_USERS_BUBBLE_CONVENIENCE_TITLE);
     }
-    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kMessage:
-      NOTREACHED();
   }
 }
 
@@ -184,8 +155,6 @@ void PaymentsChurnedUsersBubbleView::Init() {
           IDS_AUTOFILL_CHURNED_USERS_BUBBLE_CONVENIENCE_DESCRIPTION));
       break;
     }
-    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kMessage:
-      NOTREACHED();
   }
   description->SetMultiLine(true);
   description->SetHorizontalAlignment(gfx::ALIGN_LEFT);
@@ -201,6 +170,28 @@ void PaymentsChurnedUsersBubbleView::Init() {
       main_content_view->AddChildView(CreateLoadingProgressRow());
 
   AddChildView(std::move(main_content_view));
+
+  ui::ResourceBundle& bundle = ui::ResourceBundle::GetSharedInstance();
+  int resource_id;
+  switch (
+      controller_->GetAutofillEnableResurrectingPaymentsUsersTreatmentArm()) {
+    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kSecurity: {
+      resource_id = IDR_AUTOFILL_SAVE_CARD_SECURE_LOTTIE;
+      break;
+    }
+    case AutofillEnableResurrectingPaymentsUsersTreatmentArm::kConvenience: {
+      resource_id = IDR_AUTOFILL_TURN_ON_PAYMENTS_AUTOFILL_CONVENIENTLY_LOTTIE;
+      break;
+    }
+  }
+  auto image = std::make_unique<views::ImageView>(
+      bundle.GetThemedLottieImageNamed(resource_id));
+  image->GetViewAccessibility().SetIsInvisible(true);
+  image->SetBorder(
+      views::CreateEmptyBorder(ChromeLayoutProvider::Get()
+                                   ->GetInsetsMetric(views::INSETS_DIALOG)
+                                   .set_bottom(0)));
+  SetHeaderView(std::move(image));
 }
 
 }  // namespace autofill

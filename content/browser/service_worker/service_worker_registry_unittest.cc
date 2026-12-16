@@ -4,28 +4,53 @@
 
 #include "content/browser/service_worker/service_worker_registry.h"
 
+#include <cstddef>
+#include <optional>
+#include <string_view>
+#include <tuple>
+#include <utility>
+
 #include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/scoped_observation.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/gmock_expected_support.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "components/services/storage/public/mojom/service_worker_database.mojom.h"
+#include "components/services/storage/public/mojom/service_worker_storage_control.mojom.h"
+#include "components/services/storage/service_worker/service_worker_database.h"
 #include "components/services/storage/service_worker/service_worker_storage.h"
+#include "content/browser/renderer_host/policy_container_host.h"
 #include "content/browser/service_worker/embedded_worker_test_helper.h"
 #include "content/browser/service_worker/service_worker_client.h"
 #include "content/browser/service_worker/service_worker_context_core.h"
+#include "content/browser/service_worker/service_worker_context_core_observer.h"
+#include "content/browser/service_worker/service_worker_context_wrapper.h"
+#include "content/browser/service_worker/service_worker_registration.h"
 #include "content/browser/service_worker/service_worker_test_utils.h"
+#include "content/browser/service_worker/service_worker_version.h"
 #include "content/public/common/content_client.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/public/test/test_content_browser_client.h"
 #include "content/public/test/test_utils.h"
+#include "net/base/schemeful_site.h"
 #include "net/base/test_completion_callback.h"
 #include "net/disk_cache/disk_cache.h"
+#include "net/http/http_response_headers.h"
 #include "net/test/cert_test_util.h"
 #include "net/test/test_data_directory.h"
+#include "services/network/public/cpp/connection_allowlist.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
+#include "services/network/public/mojom/parsed_headers.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 #include "storage/browser/test/mock_special_storage_policy.h"
 #include "storage/browser/test/quota_manager_proxy_sync.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -35,6 +60,7 @@
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_database.mojom-forward.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_registration_options.mojom.h"
+#include "third_party/blink/public/mojom/storage_key/ancestor_chain_bit.mojom.h"
 
 namespace content {
 
@@ -627,6 +653,49 @@ class ServiceWorkerRegistryTest : public testing::Test {
     loop.Run();
   }
 
+  void StoreSyntheticResponseEntry(const blink::StorageKey& key,
+                                   const GURL& scope) {
+    auto response_head = network::mojom::URLResponseHead::New();
+    response_head->headers =
+        base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 200 OK");
+    response_head->headers->AddHeader("Service-Worker-Synthetic-Response",
+                                      "?1");
+    response_head->headers->AddHeader("Content-Security-Policy",
+                                      "default-src 'self'");
+    registry().StoreSyntheticResponseEntry(key, scope,
+                                           std::move(response_head));
+  }
+
+  storage::mojom::ServiceWorkerSyntheticResponseEntryPtr
+  GetSyntheticResponseEntry(const blink::StorageKey& key) {
+    base::test::TestFuture<
+        storage::mojom::ServiceWorkerDatabaseStatus,
+        storage::mojom::ServiceWorkerSyntheticResponseEntryPtr>
+        future;
+    storage_control()->GetSyntheticResponseEntry(key, future.GetCallback());
+    return std::get<1>(future.Take());
+  }
+
+  void DeleteSyntheticResponseEntries(
+      const std::vector<blink::StorageKey>& keys) {
+    base::test::TestFuture<void> future;
+    registry().DeleteSyntheticResponseEntries(keys, future.GetCallback());
+    EXPECT_TRUE(future.Wait());
+  }
+
+  // Publishes `registered_keys` and `synthetic_entries` into
+  // `StorageSharedBuffer`, matching what the storage thread writes before its
+  // startup Mojo replies reach the registry.
+  void PublishStartupSharedBuffer(
+      std::vector<blink::StorageKey> registered_keys,
+      storage::ServiceWorkerStorage::StorageSharedBuffer::
+          SyntheticResponseEntryMap synthetic_entries) {
+    registry().storage_shared_buffer().PutRegisteredKeys(
+        std::move(registered_keys));
+    registry().storage_shared_buffer().PutSyntheticResponseEntries(
+        std::move(synthetic_entries));
+  }
+
  private:
   // |user_data_directory_| must be declared first to preserve destructor order.
   base::ScopedTempDir user_data_directory_;
@@ -815,9 +884,26 @@ TEST_F(ServiceWorkerRegistryTest, StoreFindUpdateDeleteRegistration) {
   network::CrossOriginEmbedderPolicy coep_require_corp;
   coep_require_corp.value =
       network::mojom::CrossOriginEmbedderPolicyValue::kRequireCorp;
-  auto policy_container_host = base::MakeRefCounted<PolicyContainerHost>();
-  policy_container_host->set_cross_origin_embedder_policy_for_testing(
-      coep_require_corp);
+  network::ConnectionAllowlists expected_allowlists;
+  expected_allowlists.response_url = kResource1;
+  network::ConnectionAllowlist enforced_allowlist;
+  enforced_allowlist.allowlist = {"http://www.example.com/*"};
+  enforced_allowlist.reporting_endpoint = "enforced-ep";
+  enforced_allowlist.redirect_behavior =
+      network::ConnectionAllowlist::RedirectBehavior::kAllow;
+  enforced_allowlist.webrtc_behavior =
+      network::ConnectionAllowlist::WebRtcBehavior::kAllow;
+  expected_allowlists.enforced = std::move(enforced_allowlist);
+  network::ConnectionAllowlist report_only_allowlist;
+  report_only_allowlist.allowlist = {"http://www.example.com/api/*"};
+  report_only_allowlist.reporting_endpoint = "report-ep";
+  expected_allowlists.report_only = std::move(report_only_allowlist);
+
+  PolicyContainerPolicies initial_policies;
+  initial_policies.cross_origin_embedder_policy = coep_require_corp;
+  initial_policies.connection_allowlists = expected_allowlists;
+  auto policy_container_host =
+      base::MakeRefCounted<PolicyContainerHost>(std::move(initial_policies));
   live_version->SetPolicyContainerHost(std::move(policy_container_host));
   live_registration->SetWaitingVersion(live_version);
   live_registration->set_last_update_check(kYesterday);
@@ -928,6 +1014,11 @@ TEST_F(ServiceWorkerRegistryTest, StoreFindUpdateDeleteRegistration) {
   EXPECT_EQ(kYesterday, found_registration->last_update_check());
   EXPECT_EQ(ServiceWorkerVersion::INSTALLED,
             found_registration->waiting_version()->status());
+  ASSERT_TRUE(found_registration->waiting_version()->policy_container_host());
+  EXPECT_EQ(expected_allowlists, found_registration->waiting_version()
+                                     ->policy_container_host()
+                                     ->policies()
+                                     .connection_allowlists);
 
   // Update to active and update the last check time.
   scoped_refptr<ServiceWorkerVersion> temp_version =
@@ -978,6 +1069,11 @@ TEST_F(ServiceWorkerRegistryTest, StoreFindUpdateDeleteRegistration) {
   EXPECT_EQ(kToday, found_registration->last_update_check());
   EXPECT_EQ(ServiceWorkerVersion::FetchHandlerType::kEmptyFetchHandler,
             found_registration->active_version()->fetch_handler_type());
+  ASSERT_TRUE(found_registration->active_version()->policy_container_host());
+  EXPECT_EQ(expected_allowlists, found_registration->active_version()
+                                     ->policy_container_host()
+                                     ->policies()
+                                     .connection_allowlists);
 
   // Confirm that we only notified a modification once.
   EXPECT_EQ(1, helper()->quota_manager_proxy()->notify_bucket_modified_count());
@@ -2725,6 +2821,524 @@ TEST_F(ServiceWorkerRegistryTest, RetryInflightCalls_ApplyPolicyUpdates) {
   EXPECT_TRUE(registry().ShouldPurgeOnShutdownForTesting(kKey));
 }
 
+// Synthetic response entries can be stored, read and deleted. Startup origin
+// tracking for session-only purge is gated on persistence being enabled so
+// non-persistence profiles do not scan on startup, and when enabled it purges
+// persisted entries at shutdown even when the origin has no registration.
+TEST_F(ServiceWorkerRegistryTest, SyntheticResponseEntries) {
+  const GURL kScope("https://www.example.com/app");
+  const blink::StorageKey kKey =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScope));
+
+  registry().WaitForRegistrationsInitializedForTest();
+  StoreSyntheticResponseEntry(kKey, kScope);
+  storage::mojom::ServiceWorkerSyntheticResponseEntryPtr entry =
+      GetSyntheticResponseEntry(kKey);
+  ASSERT_TRUE(entry);
+  EXPECT_EQ(entry->scope, kScope);
+  EXPECT_FALSE(entry->captured_time.is_null());
+  EXPECT_TRUE(entry->response_head);
+
+  DeleteSyntheticResponseEntries({kKey});
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey));
+
+  // With persistence disabled (even when the base feature is enabled), startup
+  // skips scanning synthetic entries so session-only policy updates after
+  // restart do not track or purge the origin.
+  {
+    base::test::ScopedFeatureList persistence_disabled;
+    persistence_disabled.InitAndEnableFeature(
+        blink::features::kServiceWorkerSyntheticResponse);
+    StoreSyntheticResponseEntry(kKey, kScope);
+    EnsureRemoteCallsAreExecuted();
+    SimulateRestart();
+    special_storage_policy()->AddSessionOnly(kKey.origin().GetURL());
+    special_storage_policy()->NotifyPolicyChanged();
+    EnsureRemoteCallsAreExecuted();
+    SimulateRestart();
+    EXPECT_TRUE(GetSyntheticResponseEntry(kKey));
+  }
+
+  // With persistence enabled, startup tracks the persisted entry's origin and
+  // purges it at shutdown under the session-only storage policy.
+  base::test::ScopedFeatureList enabled_feature;
+  enabled_feature.InitAndEnableFeatureWithParameters(
+      blink::features::kServiceWorkerSyntheticResponse,
+      {{blink::features::
+            kServiceWorkerSyntheticResponsePersistHeadersAcrossSessions.name,
+        "true"}});
+  SimulateRestart();
+  EnsureRemoteCallsAreExecuted();
+  SimulateRestart();
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey));
+
+  // Deleting a non-first-party key for the same origin must not stop tracking
+  // the origin for a co-existing first-party synthetic response entry.
+  registry().WaitForRegistrationsInitializedForTest();
+  const GURL kScope2("https://other.example.com/app");
+  const blink::StorageKey kKey2 =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScope2));
+  const blink::StorageKey kThirdPartyKey2 = blink::StorageKey::Create(
+      url::Origin::Create(kScope2),
+      net::SchemefulSite(GURL("https://embedder.other-example.test")),
+      blink::mojom::AncestorChainBit::kCrossSite);
+  StoreSyntheticResponseEntry(kKey2, kScope2);
+  DeleteSyntheticResponseEntries({kThirdPartyKey2});
+  special_storage_policy()->AddSessionOnly(kKey2.origin().GetURL());
+  special_storage_policy()->NotifyPolicyChanged();
+  EnsureRemoteCallsAreExecuted();
+  SimulateRestart();
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey2));
+}
+
+// Deleting a registration or a synthetic response entry for an origin that has
+// both keeps the other intact and keeps tracking the origin for session-only
+// shutdown purge until both are gone.
+TEST_F(ServiceWorkerRegistryTest,
+       SyntheticResponseEntriesCoexistWithRegistration) {
+  registry().WaitForRegistrationsInitializedForTest();
+
+  // Origin 1: deleting the registration leaves the synthetic entry intact and
+  // keeps tracking the origin so session-only shutdown purges the entry.
+  const GURL kScope1("https://one.example.com/app");
+  const GURL kScriptUrl1("https://one.example.com/script.js");
+  const blink::StorageKey kKey1 =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScope1));
+  scoped_refptr<ServiceWorkerRegistration> reg1 =
+      CreateServiceWorkerRegistrationAndVersion(context(), kScope1, kScriptUrl1,
+                                                kKey1, /*resource_id=*/1);
+  ASSERT_EQ(StoreRegistration(reg1, reg1->waiting_version()),
+            blink::ServiceWorkerStatusCode::kOk);
+  StoreSyntheticResponseEntry(kKey1, kScope1);
+  ASSERT_EQ(DeleteRegistration(reg1), blink::ServiceWorkerStatusCode::kOk);
+  reg1.reset();
+  EXPECT_TRUE(GetSyntheticResponseEntry(kKey1));
+
+  // Origin 2: deleting the synthetic entry leaves the registration intact and
+  // keeps tracking the origin so session-only shutdown purges the registration.
+  const GURL kScope2("https://two.example.com/app");
+  const GURL kScriptUrl2("https://two.example.com/script.js");
+  const blink::StorageKey kKey2 =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScope2));
+  scoped_refptr<ServiceWorkerRegistration> reg2 =
+      CreateServiceWorkerRegistrationAndVersion(context(), kScope2, kScriptUrl2,
+                                                kKey2, /*resource_id=*/2);
+  const int64_t reg2_id = reg2->id();
+  ASSERT_EQ(StoreRegistration(reg2, reg2->waiting_version()),
+            blink::ServiceWorkerStatusCode::kOk);
+  StoreSyntheticResponseEntry(kKey2, kScope2);
+  DeleteSyntheticResponseEntries({kKey2});
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey2));
+  scoped_refptr<ServiceWorkerRegistration> found_reg2;
+  EXPECT_EQ(FindRegistrationForIdOnly(reg2_id, found_reg2),
+            blink::ServiceWorkerStatusCode::kOk);
+  reg2.reset();
+  found_reg2.reset();
+
+  // Origin 3: when both remain, session-only shutdown purges both.
+  const GURL kScope3("https://three.example.com/app");
+  const GURL kScriptUrl3("https://three.example.com/script.js");
+  const blink::StorageKey kKey3 =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScope3));
+  scoped_refptr<ServiceWorkerRegistration> reg3 =
+      CreateServiceWorkerRegistrationAndVersion(context(), kScope3, kScriptUrl3,
+                                                kKey3, /*resource_id=*/3);
+  const int64_t reg3_id = reg3->id();
+  ASSERT_EQ(StoreRegistration(reg3, reg3->waiting_version()),
+            blink::ServiceWorkerStatusCode::kOk);
+  StoreSyntheticResponseEntry(kKey3, kScope3);
+  reg3.reset();
+
+  // Synthetic-only Origin 1 is not reported as a registered storage key.
+  EXPECT_THAT(GetRegisteredStorageKeys(),
+              testing::UnorderedElementsAre(kKey2, kKey3));
+
+  special_storage_policy()->AddSessionOnly(kKey1.origin().GetURL());
+  special_storage_policy()->AddSessionOnly(kKey2.origin().GetURL());
+  special_storage_policy()->AddSessionOnly(kKey3.origin().GetURL());
+  special_storage_policy()->NotifyPolicyChanged();
+  EnsureRemoteCallsAreExecuted();
+  SimulateRestart();
+
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey1));
+  scoped_refptr<ServiceWorkerRegistration> restarted_reg2;
+  EXPECT_EQ(FindRegistrationForIdOnly(reg2_id, restarted_reg2),
+            blink::ServiceWorkerStatusCode::kErrorNotFound);
+  scoped_refptr<ServiceWorkerRegistration> restarted_reg3;
+  EXPECT_EQ(FindRegistrationForIdOnly(reg3_id, restarted_reg3),
+            blink::ServiceWorkerStatusCode::kErrorNotFound);
+  EXPECT_FALSE(GetSyntheticResponseEntry(kKey3));
+}
+
+// Test fixture for synchronous hydration of synthetic versions from the
+// startup snapshot published in `StorageSharedBuffer`.
+class ServiceWorkerRegistrySyntheticResponseSnapshotTest
+    : public ServiceWorkerRegistryTest {
+ protected:
+  class AllowAllBrowserClient : public TestContentBrowserClient {
+   public:
+    bool IsServiceWorkerSyntheticResponseAllowed(BrowserContext*,
+                                                 const GURL&) override {
+      return true;
+    }
+  };
+
+  static constexpr size_t kMaxEntries =
+      storage::ServiceWorkerDatabase::kMaxSyntheticResponseEntries;
+
+  ServiceWorkerRegistrySyntheticResponseSnapshotTest() {
+    feature_list_.InitAndEnableFeatureWithParameters(
+        blink::features::kServiceWorkerSyntheticResponse,
+        {{blink::features::
+              kServiceWorkerSyntheticResponsePersistHeadersAcrossSessions.name,
+          "true"},
+         {blink::features::kServiceWorkerSyntheticResponseMaxStoredHeaderAge
+              .name,
+          "24h"}});
+  }
+
+  void SetUp() override {
+    ServiceWorkerRegistryTest::SetUp();
+    browser_client_setting_.emplace(&browser_client_);
+  }
+
+  void TearDown() override {
+    browser_client_setting_.reset();
+    ServiceWorkerRegistryTest::TearDown();
+  }
+
+  static GURL SiteScope(size_t site) {
+    return GURL(base::StrCat(
+        {"https://site", base::NumberToString(site), ".example.com/app"}));
+  }
+
+  static blink::StorageKey SiteKey(size_t site) {
+    return blink::StorageKey::CreateFirstParty(
+        url::Origin::Create(SiteScope(site)));
+  }
+
+  static network::mojom::URLResponseHeadPtr MakeEligibleHead(
+      std::string_view source) {
+    auto head = network::mojom::URLResponseHead::New();
+    head->headers =
+        base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 200 OK");
+    head->headers->AddHeader("Service-Worker-Synthetic-Response", "?1");
+    head->headers->AddHeader("Content-Security-Policy", "default-src 'self'");
+    head->headers->AddHeader("X-Source", source);
+    return head;
+  }
+
+  // Returns the synthetic version for `site`, asserting that the lookup
+  // completes synchronously without running the message loop.
+  scoped_refptr<ServiceWorkerVersion> FindSyntheticVersionSync(
+      size_t site,
+      const blink::StorageKey& lookup_key) {
+    base::test::TestFuture<blink::ServiceWorkerStatusCode,
+                           scoped_refptr<ServiceWorkerRegistration>>
+        future;
+    registry().FindRegistrationForClientUrl(
+        ServiceWorkerRegistry::Purpose::kNotForNavigation,
+        GURL(SiteScope(site).spec() + "/page?q=1"), lookup_key,
+        future.GetCallback());
+    if (!future.IsReady()) {
+      ADD_FAILURE() << "The lookup for site " << site << " was not synchronous";
+      return nullptr;
+    }
+    scoped_refptr<ServiceWorkerRegistration> registration =
+        std::get<1>(future.Take());
+    return registration ? registration->active_version() : nullptr;
+  }
+
+  bool HasHydratedHead(size_t site, const blink::StorageKey& lookup_key) {
+    scoped_refptr<ServiceWorkerVersion> found =
+        FindSyntheticVersionSync(site, lookup_key);
+    EXPECT_TRUE(found);
+    return found && found->GetResponseHeadForSyntheticResponse();
+  }
+
+  static storage::ServiceWorkerStorage::StorageSharedBuffer::
+      SyntheticResponseEntryMap
+      MakeFullValidSnapshot(base::Time now) {
+    storage::ServiceWorkerStorage::StorageSharedBuffer::
+        SyntheticResponseEntryMap snapshot;
+    for (size_t site = 0; site < kMaxEntries; ++site) {
+      snapshot.emplace(
+          SiteKey(site),
+          storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+              SiteScope(site), now - base::Minutes(kMaxEntries - site),
+              MakeEligibleHead("snapshot")));
+    }
+    return snapshot;
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+  AllowAllBrowserClient browser_client_;
+  std::optional<ScopedContentBrowserClientSetting> browser_client_setting_;
+};
+
+// Applying the startup snapshot hydrates valid entries synchronously, drops
+// invalid future-timestamped and third-party entries before eviction so they
+// cannot evict valid entries, and keeps a pre-snapshot store over an expired
+// snapshot entry for the same key.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       HydratesSynchronouslyAndEvictsOldestValidEntry) {
+  constexpr size_t kPreStoredNewSite = kMaxEntries;
+  constexpr size_t kFutureSite = kMaxEntries + 1;
+  constexpr size_t kThirdPartySite = kMaxEntries + 2;
+  const blink::StorageKey third_party_key = blink::StorageKey::Create(
+      url::Origin::Create(SiteScope(kThirdPartySite)),
+      net::SchemefulSite(GURL("https://embedder.other-example.test")),
+      blink::mojom::AncestorChainBit::kCrossSite);
+
+  SimulateRestart();
+  const base::Time now = base::Time::Now();
+  auto snapshot = MakeFullValidSnapshot(now);
+  snapshot.emplace(
+      third_party_key,
+      storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+          SiteScope(kThirdPartySite), now, MakeEligibleHead("snapshot")));
+  snapshot.emplace(SiteKey(kFutureSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kFutureSite), now + base::Hours(48),
+                       MakeEligibleHead("snapshot")));
+  snapshot.emplace(SiteKey(kPreStoredNewSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kPreStoredNewSite), now - base::Hours(48),
+                       MakeEligibleHead("expired")));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+
+  // Storing one distinct key before snapshot apply pushes the merge to 33
+  // valid entries and evicts only the oldest valid entry (`site 0`).
+  registry().StoreSyntheticResponseEntry(SiteKey(kPreStoredNewSite),
+                                         SiteScope(kPreStoredNewSite),
+                                         MakeEligibleHead("store"));
+
+  scoped_refptr<ServiceWorkerVersion> version =
+      FindSyntheticVersionSync(1, SiteKey(1));
+  ASSERT_TRUE(version);
+  ASSERT_TRUE(version->GetResponseHeadForSyntheticResponse());
+  EXPECT_EQ("snapshot", version->GetResponseHeadForSyntheticResponse()
+                            ->headers->GetNormalizedHeader("X-Source"));
+  version.reset();
+  EXPECT_FALSE(HasHydratedHead(0, SiteKey(0)));
+  EXPECT_TRUE(HasHydratedHead(kPreStoredNewSite, SiteKey(kPreStoredNewSite)));
+  EXPECT_FALSE(HasHydratedHead(kFutureSite, SiteKey(kFutureSite)));
+  EXPECT_FALSE(HasHydratedHead(kThirdPartySite, third_party_key));
+}
+
+// Snapshot entries that fail synthetic-response eligibility (non-2xx, missing
+// opt-in, or missing CSP) are rejected and deleted from storage; valid entries
+// have cookies and `parsed_headers` stripped on ingestion.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       RejectsIneligibleSnapshotEntriesAndSanitizesValidOnes) {
+  constexpr size_t kValidSite = 0;
+  constexpr size_t kNon2xxSite = 1;
+  constexpr size_t kNoOptInSite = 2;
+  constexpr size_t kNoCspSite = 3;
+
+  // Seed ineligible entries on disk to confirm ingestion deletes them.
+  auto make_non_2xx = [] {
+    auto head = MakeEligibleHead("non2xx");
+    head->headers->ReplaceStatusLine("HTTP/1.1 404 Not Found");
+    return head;
+  };
+  auto make_no_opt_in = [] {
+    auto head = MakeEligibleHead("no-opt-in");
+    head->headers->RemoveHeader("Service-Worker-Synthetic-Response");
+    return head;
+  };
+  auto make_no_csp = [] {
+    auto head = MakeEligibleHead("no-csp");
+    head->headers->RemoveHeader("Content-Security-Policy");
+    return head;
+  };
+  registry().StoreSyntheticResponseEntry(
+      SiteKey(kNon2xxSite), SiteScope(kNon2xxSite), make_non_2xx());
+  registry().StoreSyntheticResponseEntry(
+      SiteKey(kNoOptInSite), SiteScope(kNoOptInSite), make_no_opt_in());
+  registry().StoreSyntheticResponseEntry(SiteKey(kNoCspSite),
+                                         SiteScope(kNoCspSite), make_no_csp());
+  EnsureRemoteCallsAreExecuted();
+
+  SimulateRestart();
+  const base::Time now = base::Time::Now();
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      snapshot;
+  auto valid_head = MakeEligibleHead("snapshot");
+  valid_head->headers->AddHeader("Set-Cookie", "sid=secret");
+  valid_head->parsed_headers = network::mojom::ParsedHeaders::New();
+  snapshot.emplace(SiteKey(kValidSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kValidSite), now, std::move(valid_head)));
+  snapshot.emplace(SiteKey(kNon2xxSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kNon2xxSite), now, make_non_2xx()));
+  snapshot.emplace(SiteKey(kNoOptInSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kNoOptInSite), now, make_no_opt_in()));
+  snapshot.emplace(SiteKey(kNoCspSite),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(kNoCspSite), now, make_no_csp()));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+
+  scoped_refptr<ServiceWorkerVersion> valid_version =
+      FindSyntheticVersionSync(kValidSite, SiteKey(kValidSite));
+  ASSERT_TRUE(valid_version);
+  const network::mojom::URLResponseHeadPtr& hydrated =
+      valid_version->GetResponseHeadForSyntheticResponse();
+  ASSERT_TRUE(hydrated);
+  EXPECT_FALSE(hydrated->headers->HasHeader("Set-Cookie"));
+  EXPECT_FALSE(hydrated->parsed_headers);
+  EXPECT_FALSE(HasHydratedHead(kNon2xxSite, SiteKey(kNon2xxSite)));
+  EXPECT_FALSE(HasHydratedHead(kNoOptInSite, SiteKey(kNoOptInSite)));
+  EXPECT_FALSE(HasHydratedHead(kNoCspSite, SiteKey(kNoCspSite)));
+
+  EnsureRemoteCallsAreExecuted();
+  EXPECT_FALSE(GetSyntheticResponseEntry(SiteKey(kNon2xxSite)));
+  EXPECT_FALSE(GetSyntheticResponseEntry(SiteKey(kNoOptInSite)));
+  EXPECT_FALSE(GetSyntheticResponseEntry(SiteKey(kNoCspSite)));
+}
+
+// An entry stored before the startup snapshot is applied wins over the
+// snapshot's copy, with cookies and `parsed_headers` stripped.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       PreSnapshotStoreWinsOverSnapshotAndStripsSensitiveFields) {
+  SimulateRestart();
+  const base::Time now = base::Time::Now();
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      snapshot;
+  snapshot.emplace(SiteKey(2),
+                   storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+                       SiteScope(2), now, MakeEligibleHead("snapshot")));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+
+  network::mojom::URLResponseHeadPtr stored_head = MakeEligibleHead("store");
+  stored_head->headers->AddHeader("Set-Cookie", "sid=secret");
+  stored_head->parsed_headers = network::mojom::ParsedHeaders::New();
+  registry().StoreSyntheticResponseEntry(SiteKey(2), SiteScope(2),
+                                         std::move(stored_head));
+
+  scoped_refptr<ServiceWorkerVersion> version =
+      FindSyntheticVersionSync(2, SiteKey(2));
+  ASSERT_TRUE(version);
+  ASSERT_TRUE(version->GetResponseHeadForSyntheticResponse());
+  EXPECT_EQ("store", version->GetResponseHeadForSyntheticResponse()
+                         ->headers->GetNormalizedHeader("X-Source"));
+  EXPECT_FALSE(
+      version->GetResponseHeadForSyntheticResponse()->headers->HasHeader(
+          "Set-Cookie"));
+  EXPECT_FALSE(version->GetResponseHeadForSyntheticResponse()->parsed_headers);
+}
+
+// A cross-origin lookup neither hydrates nor deletes the key's valid persisted
+// entry.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       CrossOriginLookupDoesNotHydrateOrDeleteEntry) {
+  SimulateRestart();
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      snapshot;
+  snapshot.emplace(
+      SiteKey(1),
+      storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+          SiteScope(1), base::Time::Now(), MakeEligibleHead("snapshot")));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+
+  EXPECT_FALSE(HasHydratedHead(3, SiteKey(1)));
+  EXPECT_TRUE(HasHydratedHead(1, SiteKey(1)));
+}
+
+// Storing a new entry after the snapshot is applied evicts the oldest entry
+// once the cache exceeds `kMaxEntries`.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       PostApplyStoreEvictsOldestEntry) {
+  constexpr size_t kPostApplyStoreSite = kMaxEntries;
+  SimulateRestart();
+  PublishStartupSharedBuffer(/*registered_keys=*/{},
+                             MakeFullValidSnapshot(base::Time::Now()));
+  ASSERT_TRUE(HasHydratedHead(0, SiteKey(0)));
+
+  registry().StoreSyntheticResponseEntry(SiteKey(kPostApplyStoreSite),
+                                         SiteScope(kPostApplyStoreSite),
+                                         MakeEligibleHead("store"));
+  EXPECT_FALSE(HasHydratedHead(0, SiteKey(0)));
+  EXPECT_TRUE(HasHydratedHead(1, SiteKey(1)));
+  EXPECT_TRUE(
+      HasHydratedHead(kPostApplyStoreSite, SiteKey(kPostApplyStoreSite)));
+}
+
+// Deleting an entry after the snapshot is applied erases it synchronously for
+// same-session lookups without pumping the startup Mojo reply.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       PostApplyDeleteErasesSynchronously) {
+  SimulateRestart();
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      snapshot;
+  snapshot.emplace(
+      SiteKey(3),
+      storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+          SiteScope(3), base::Time::Now(), MakeEligibleHead("snapshot")));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+  ASSERT_TRUE(HasHydratedHead(3, SiteKey(3)));
+
+  registry().DeleteSyntheticResponseEntries({SiteKey(3)});
+  EXPECT_FALSE(HasHydratedHead(3, SiteKey(3)));
+}
+
+// When the startup Mojo reply arrives after the shared-buffer snapshot was
+// already applied, it does not overwrite stores or restore evicted/deleted
+// keys.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       StartupMojoReplyDoesNotOverwriteAppliedSnapshotState) {
+  constexpr size_t kPreStoredNewSite = kMaxEntries;
+  registry().StoreSyntheticResponseEntry(SiteKey(0), SiteScope(0),
+                                         MakeEligibleHead("disk"));
+  registry().StoreSyntheticResponseEntry(SiteKey(2), SiteScope(2),
+                                         MakeEligibleHead("disk"));
+  registry().StoreSyntheticResponseEntry(SiteKey(3), SiteScope(3),
+                                         MakeEligibleHead("disk"));
+  EnsureRemoteCallsAreExecuted();
+
+  SimulateRestart();
+  PublishStartupSharedBuffer(/*registered_keys=*/{},
+                             MakeFullValidSnapshot(base::Time::Now()));
+  registry().StoreSyntheticResponseEntry(SiteKey(2), SiteScope(2),
+                                         MakeEligibleHead("store"));
+  registry().StoreSyntheticResponseEntry(SiteKey(kPreStoredNewSite),
+                                         SiteScope(kPreStoredNewSite),
+                                         MakeEligibleHead("store"));
+  // Trigger snapshot apply (evicting `site 0`), then delete `site 3`.
+  ASSERT_TRUE(HasHydratedHead(1, SiteKey(1)));
+  registry().DeleteSyntheticResponseEntries({SiteKey(3)});
+
+  EnsureRemoteCallsAreExecuted();
+  EXPECT_FALSE(HasHydratedHead(0, SiteKey(0)));
+  EXPECT_FALSE(HasHydratedHead(3, SiteKey(3)));
+  scoped_refptr<ServiceWorkerVersion> version =
+      FindSyntheticVersionSync(2, SiteKey(2));
+  ASSERT_TRUE(version);
+  ASSERT_TRUE(version->GetResponseHeadForSyntheticResponse());
+  EXPECT_EQ("store", version->GetResponseHeadForSyntheticResponse()
+                         ->headers->GetNormalizedHeader("X-Source"));
+}
+
+// A registry whose storage is disabled does not hydrate cached entries.
+TEST_F(ServiceWorkerRegistrySyntheticResponseSnapshotTest,
+       DisabledStorageDoesNotHydrateCachedEntries) {
+  SimulateRestart();
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      snapshot;
+  snapshot.emplace(
+      SiteKey(2),
+      storage::mojom::ServiceWorkerSyntheticResponseEntry::New(
+          SiteScope(2), base::Time::Now(), MakeEligibleHead("snapshot")));
+  PublishStartupSharedBuffer(/*registered_keys=*/{}, std::move(snapshot));
+  ASSERT_TRUE(HasHydratedHead(2, SiteKey(2)));
+
+  registry().PrepareForDeleteAndStartOver();
+  EXPECT_FALSE(HasHydratedHead(2, SiteKey(2)));
+}
+
 // Regression test for https://crbug.com/1165784.
 // Tests that callbacks of ServiceWorkerRegistry are always called. Calls
 // ServiceWorkerRegistry methods and destroys the instance immediately by
@@ -2846,6 +3460,243 @@ TEST_F(
           }));
   SimulateRestart();
   loop.Run();
+}
+
+TEST_F(ServiceWorkerRegistryTest, InvalidUserDataArgumentsDoNotWipeStorage) {
+  EnsureRemoteCallsAreExecuted();
+
+  struct StorageWipeObserver : public ServiceWorkerContextCoreObserver {
+    void OnDeleteAndStartOver() override { ++delete_and_start_over_count; }
+    void OnStorageWiped() override { ++storage_wiped_count; }
+    int delete_and_start_over_count = 0;
+    int storage_wiped_count = 0;
+  } observer;
+
+  base::ScopedObservation<ServiceWorkerContextWrapper,
+                          ServiceWorkerContextCoreObserver>
+      observation(&observer);
+  observation.Observe(helper()->context_wrapper());
+
+  // Store two registrations on distinct origins with script resources and user
+  // data.
+  const GURL kScopeA("https://a.example.com/scope/");
+  const GURL kScriptA("https://a.example.com/sw.js");
+  const blink::StorageKey kKeyA =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScopeA));
+  constexpr int64_t kResourceIdA = 1;
+  ASSERT_LT(0, WriteBasicResponse(storage_control(), kResourceIdA));
+  scoped_refptr<ServiceWorkerRegistration> registration_a =
+      CreateServiceWorkerRegistrationAndVersion(context(), kScopeA, kScriptA,
+                                                kKeyA, kResourceIdA);
+  const int64_t kRegistrationIdA = registration_a->id();
+  ASSERT_EQ(
+      StoreRegistration(registration_a, registration_a->waiting_version()),
+      blink::ServiceWorkerStatusCode::kOk);
+
+  const GURL kScopeB("https://b.example.com/scope/");
+  const GURL kScriptB("https://b.example.com/sw.js");
+  const blink::StorageKey kKeyB =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kScopeB));
+  constexpr int64_t kResourceIdB = 2;
+  ASSERT_LT(0, WriteBasicResponse(storage_control(), kResourceIdB));
+  scoped_refptr<ServiceWorkerRegistration> registration_b =
+      CreateServiceWorkerRegistrationAndVersion(context(), kScopeB, kScriptB,
+                                                kKeyB, kResourceIdB);
+  const int64_t kRegistrationIdB = registration_b->id();
+  ASSERT_EQ(
+      StoreRegistration(registration_b, registration_b->waiting_version()),
+      blink::ServiceWorkerStatusCode::kOk);
+
+  {
+    base::test::TestFuture<blink::ServiceWorkerStatusCode> future;
+    registry().StoreUserData(
+        kRegistrationIdA, kKeyA,
+        {{"sample_key", "value_a"}, {"prefixed_key", "prefixed_a"}},
+        future.GetCallback());
+    ASSERT_EQ(future.Get(), blink::ServiceWorkerStatusCode::kOk);
+  }
+  {
+    base::test::TestFuture<blink::ServiceWorkerStatusCode> future;
+    registry().StoreUserData(kRegistrationIdB, kKeyB,
+                             {{"sample_key", "value_b"}}, future.GetCallback());
+    ASSERT_EQ(future.Get(), blink::ServiceWorkerStatusCode::kOk);
+  }
+  EnsureRemoteCallsAreExecuted();
+
+  // Exercise all 9 UserData methods with invalid registration IDs and empty
+  // key/prefix arguments; each must fail with kErrorFailed without issuing
+  // remote storage calls or scheduling storage recovery.
+  auto expect_get_failed = [&](auto invoke_fn) {
+    base::test::TestFuture<const std::vector<std::string>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    invoke_fn(future.GetCallback());
+    EXPECT_EQ(inflight_call_count(), 0U);
+    EXPECT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kErrorFailed);
+    EXPECT_TRUE(future.Get<0>().empty());
+  };
+
+  expect_get_failed([&](ServiceWorkerRegistry::GetUserDataCallback cb) {
+    registry().GetUserData(blink::mojom::kInvalidServiceWorkerRegistrationId,
+                           {"sample_key"}, std::move(cb));
+  });
+  expect_get_failed([&](ServiceWorkerRegistry::GetUserDataCallback cb) {
+    registry().GetUserData(kRegistrationIdA, {}, std::move(cb));
+  });
+  expect_get_failed([&](ServiceWorkerRegistry::GetUserDataCallback cb) {
+    registry().GetUserData(kRegistrationIdA, {"sample_key", ""}, std::move(cb));
+  });
+  expect_get_failed([&](ServiceWorkerRegistry::GetUserDataCallback cb) {
+    registry().GetUserDataByKeyPrefix(
+        blink::mojom::kInvalidServiceWorkerRegistrationId, "prefixed_",
+        std::move(cb));
+  });
+  expect_get_failed([&](ServiceWorkerRegistry::GetUserDataCallback cb) {
+    registry().GetUserDataByKeyPrefix(kRegistrationIdA, "", std::move(cb));
+  });
+
+  for (const auto& [reg_id, prefix] :
+       std::vector<std::pair<int64_t, std::string>>{
+           {blink::mojom::kInvalidServiceWorkerRegistrationId, "prefixed_"},
+           {kRegistrationIdA, ""}}) {
+    base::test::TestFuture<blink::ServiceWorkerStatusCode,
+                           const base::flat_map<std::string, std::string>&>
+        future;
+    registry().GetUserKeysAndDataByKeyPrefix(reg_id, prefix,
+                                             future.GetCallback());
+    EXPECT_EQ(inflight_call_count(), 0U);
+    EXPECT_EQ(future.Get<0>(), blink::ServiceWorkerStatusCode::kErrorFailed);
+    EXPECT_TRUE(future.Get<1>().empty());
+  }
+
+  auto expect_status_failed = [&](auto invoke_fn) {
+    base::test::TestFuture<blink::ServiceWorkerStatusCode> future;
+    invoke_fn(future.GetCallback());
+    EXPECT_EQ(inflight_call_count(), 0U);
+    EXPECT_EQ(future.Get(), blink::ServiceWorkerStatusCode::kErrorFailed);
+  };
+
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().StoreUserData(blink::mojom::kInvalidServiceWorkerRegistrationId,
+                             kKeyA, {{"sample_key", "v"}}, std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().StoreUserData(kRegistrationIdA, kKeyA, {}, std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().StoreUserData(kRegistrationIdA, kKeyA,
+                             {{"sample_key", "v"}, {"", "empty_key_value"}},
+                             std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserData(blink::mojom::kInvalidServiceWorkerRegistrationId,
+                             {"sample_key"}, std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserData(kRegistrationIdA, {}, std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserData(kRegistrationIdA, {"sample_key", ""},
+                             std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserDataByKeyPrefixes(
+        blink::mojom::kInvalidServiceWorkerRegistrationId, {"prefixed_"},
+        std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserDataByKeyPrefixes(kRegistrationIdA, {}, std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserDataByKeyPrefixes(kRegistrationIdA, {"prefixed_", ""},
+                                          std::move(cb));
+  });
+  expect_status_failed([&](ServiceWorkerRegistry::StatusCallback cb) {
+    registry().ClearUserDataForAllRegistrationsByKeyPrefix("", std::move(cb));
+  });
+
+  {
+    base::test::TestFuture<const std::vector<std::pair<int64_t, std::string>>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserDataForAllRegistrations("", future.GetCallback());
+    EXPECT_EQ(inflight_call_count(), 0U);
+    EXPECT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kErrorFailed);
+    EXPECT_TRUE(future.Get<0>().empty());
+  }
+  {
+    base::test::TestFuture<const std::vector<std::pair<int64_t, std::string>>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserDataForAllRegistrationsByKeyPrefix("",
+                                                         future.GetCallback());
+    EXPECT_EQ(inflight_call_count(), 0U);
+    EXPECT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kErrorFailed);
+    EXPECT_TRUE(future.Get<0>().empty());
+  }
+
+  // Non-existent positive IDs and synthetic response registration IDs (<= -10)
+  // must return kErrorNotFound without wiping storage.
+  {
+    base::test::TestFuture<const std::vector<std::string>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserData(/*registration_id=*/9999, {"sample_key"},
+                           future.GetCallback());
+    EXPECT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kErrorNotFound);
+  }
+  {
+    base::test::TestFuture<const std::vector<std::string>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserData(
+        blink::mojom::kSyntheticResponseServiceWorkerRegistrationId,
+        {"sample_key"}, future.GetCallback());
+    EXPECT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kErrorNotFound);
+  }
+
+  EnsureRemoteCallsAreExecuted();
+  EXPECT_EQ(0, observer.delete_and_start_over_count);
+  EXPECT_EQ(0, observer.storage_wiped_count);
+
+  observation.Reset();
+  registration_a.reset();
+  registration_b.reset();
+  SimulateRestart();
+
+  // Verify registrations, script resources, and user data for both origins
+  // remain intact across restarts.
+  ASSERT_TRUE(VerifyBasicResponse(storage_control(), kResourceIdA, true));
+  ASSERT_TRUE(VerifyBasicResponse(storage_control(), kResourceIdB, true));
+
+  scoped_refptr<ServiceWorkerRegistration> found_a;
+  EXPECT_EQ(FindRegistrationForScope(kScopeA, kKeyA, found_a),
+            blink::ServiceWorkerStatusCode::kOk);
+  ASSERT_TRUE(found_a);
+
+  scoped_refptr<ServiceWorkerRegistration> found_b;
+  EXPECT_EQ(FindRegistrationForScope(kScopeB, kKeyB, found_b),
+            blink::ServiceWorkerStatusCode::kOk);
+  ASSERT_TRUE(found_b);
+
+  {
+    base::test::TestFuture<const std::vector<std::string>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserData(kRegistrationIdA, {"sample_key"},
+                           future.GetCallback());
+    ASSERT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kOk);
+    EXPECT_THAT(future.Get<0>(), testing::ElementsAre("value_a"));
+  }
+  {
+    base::test::TestFuture<const std::vector<std::string>&,
+                           blink::ServiceWorkerStatusCode>
+        future;
+    registry().GetUserData(kRegistrationIdB, {"sample_key"},
+                           future.GetCallback());
+    ASSERT_EQ(future.Get<1>(), blink::ServiceWorkerStatusCode::kOk);
+    EXPECT_THAT(future.Get<0>(), testing::ElementsAre("value_b"));
+  }
 }
 
 // Tests loading registration that has hid event handlers.

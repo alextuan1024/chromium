@@ -24,7 +24,6 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/test/run_until.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "base/time/tick_clock.h"
 #include "base/time/time.h"
@@ -34,8 +33,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
-#include "components/performance_manager/performance_manager_tab_helper.h"
-#include "components/performance_manager/public/features.h"
+#include "components/performance_manager/decorators/page_load_tracker_decorator.h"
 #include "components/performance_manager/public/graph/frame_node.h"
 #include "components/performance_manager/public/graph/graph.h"
 #include "components/performance_manager/public/graph/page_node.h"
@@ -332,15 +330,6 @@ class ProcessPriorityRecorder : public PageNodeObserver,
 };
 
 class ProcessPriorityBrowserTest : public InProcessBrowserTest {
- public:
-  ProcessPriorityBrowserTest() {
-    // Don't depend on the field trial testing config. Remove when
-    // kPMLoadingPageVoterV2 is enabled by default.
-    feature_list_.InitWithFeatures(
-        /*enabled_features=*/{features::kPMLoadingPageVoterV2},
-        /*disabled_features=*/{features::kPMLoadingPageVoter});
-  }
-
  protected:
   void SetUpCommandLine(base::CommandLine* command_line) override {
     InProcessBrowserTest::SetUpCommandLine(command_line);
@@ -410,7 +399,6 @@ class ProcessPriorityBrowserTest : public InProcessBrowserTest {
   TabStripModel* tab_strip_model() { return browser()->GetTabStripModel(); }
 
  private:
-  base::test::ScopedFeatureList feature_list_;
   std::unique_ptr<ProcessPriorityRecorder> recorder_;
 };
 
@@ -589,13 +577,9 @@ IN_PROC_BROWSER_TEST_F(ProcessPriorityNotAppliedBrowserTest,
   base::SimpleTestTickClock tick_clock;
   tick_clock.SetNowTicks(base::TimeTicks::Now());
   tick_clock.Advance(base::Seconds(11));
-  PerformanceManagerTabHelper* tab_helper =
-      PerformanceManagerTabHelper::FromWebContents(contents);
-  ASSERT_TRUE(tab_helper);
-  tab_helper->SetTickClockForTesting(&tick_clock);
+  PageLoadTrackerDecorator::SetTickClockForTesting(&tick_clock);
   base::ScopedClosureRunner reset_tick_clock(
-      base::BindOnce(&PerformanceManagerTabHelper::SetTickClockForTesting,
-                     base::Unretained(tab_helper),
+      base::BindOnce(&PageLoadTrackerDecorator::SetTickClockForTesting,
                      static_cast<const base::TickClock*>(nullptr)));
 
   content::TestNavigationObserver navigation_observer(contents);

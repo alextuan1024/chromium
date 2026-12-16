@@ -13,6 +13,7 @@ if (is_android) {
 fuzzable_proto_library("optimization_guide_proto") {
   proto_in_dir = "//"
   sources = [
+    "android_solution_config.proto",
     "autocomplete_scoring_model_metadata.proto",
     "autofill_field_classification_model_metadata.proto",
     "category_classifier_metadata.proto",
@@ -29,8 +30,6 @@ fuzzable_proto_library("optimization_guide_proto") {
     "features/annotation_reducer_live_tab_resolver.proto",
     "features/annotation_reducer_one_p_resolver.proto",
     "features/annotation_reducer_query_classifier.proto",
-    "features/at_memory.proto",
-    "features/atmem_query_analyzer.proto",
     "features/bling_prototyping.proto",
     "features/classify_api.proto",
     "features/common_quality_data.proto",
@@ -45,6 +44,7 @@ fuzzable_proto_library("optimization_guide_proto") {
     "features/finds.proto",
     "features/forms_classifications.proto",
     "features/gemini_antiscam_protection.proto",
+    "features/glic_action_first_suggestions.proto",
     "features/history_answer.proto",
     "features/history_query.proto",
     "features/history_query_intent.proto",
@@ -60,6 +60,7 @@ fuzzable_proto_library("optimization_guide_proto") {
     "features/quick_answers.proto",
     "features/read_aloud_generate_text.proto",
     "features/read_aloud_synthesize.proto",
+    "features/record_replay.proto",
     "features/scam_detection.proto",
     "features/skills.proto",
     "features/smart_selection_suggestions.proto",
@@ -127,6 +128,7 @@ fuzzable_proto_library("optimization_guide_proto") {
 proto_extras("optimization_guide_proto_extras") {
   sources = [
     "common_types.proto",
+    "features/actions_data.proto",
     "features/common_quality_data.proto",
     "features/content_annotation.proto",
     "model_execution.proto",

@@ -7,10 +7,12 @@
 #include <memory>
 
 #include "base/files/scoped_temp_dir.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/protobuf_matchers.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/data_model/payments/autofill_offer_data.h"
@@ -139,7 +141,8 @@ class ValuableSyncBridgeTest : public testing::Test {
   }
 
   // (Re)creates the `bridge()` with the given `app_locale`.
-  void ResetBridge(const std::string& app_locale = "en-US") {
+  void ResetBridge(const base::i18n::LanguageTag& app_locale =
+                       base::i18n::GetKnownLanguageTag("en-US")) {
     bridge_ = std::make_unique<ValuableSyncBridge>(
         mock_processor_.CreateForwardingProcessor(), app_locale, &backend_);
   }
@@ -190,8 +193,8 @@ class ValuableSyncBridgeTest : public testing::Test {
   }
 
   void AddEntities(const std::vector<EntityInstance>& entities) {
-    for (const EntityInstance& entitity : entities) {
-      entity_table_.AddOrUpdateEntityInstance(entitity);
+    for (const EntityInstance& entity : entities) {
+      entity_table_.AddOrUpdateEntityInstance(entity);
     }
   }
 
@@ -266,8 +269,8 @@ TEST_F(ValuableSyncBridgeTest, InitializationFailure) {
   ON_CALL(backend(), GetDatabase()).WillByDefault(Return(nullptr));
   EXPECT_CALL(mock_processor(), ReportError);
   // The `bridge()` was already initialized during `SetUp()`. Recreate it.
-  ValuableSyncBridge(mock_processor().CreateForwardingProcessor(), "en-US",
-                     &backend());
+  ValuableSyncBridge(mock_processor().CreateForwardingProcessor(),
+                     base::i18n::GetKnownLanguageTag("en-US"), &backend());
 }
 
 // Tests that for specifics that represent AutofillAi entities, import
@@ -578,6 +581,27 @@ TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_OfferDetailsUrl) {
   missing_pass_view_url_specifics.clear_pass_view_url();
   EXPECT_FALSE(bridge().IsEntityDataValid(
       *CreateEntityDataFromSpecifics(missing_pass_view_url_specifics)));
+
+  // Offer details url that isn't a Google domain.
+  EXPECT_FALSE(bridge().IsEntityDataValid(
+      *CreateEntityDataFromSpecifics(TestOfferSpecifics(
+          kId1, {.pass_view_url = "https://illegal.site.com/"}))));
+
+  // Offer details url that isn't HTTPS.
+  EXPECT_FALSE(bridge().IsEntityDataValid(
+      *CreateEntityDataFromSpecifics(TestOfferSpecifics(
+          kId1, {.pass_view_url = "http://pay.google.com/gp/v/valuable/1"}))));
+}
+
+TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataValid_WalletOfferDetailsUrls) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillEnableWalletDirectOffers};
+  for (const char* url : {"https://pay.google.com/gp/v/valuable/1",
+                          "https://wallet.google.com/wallet/passes/1"}) {
+    SCOPED_TRACE(url);
+    EXPECT_TRUE(bridge().IsEntityDataValid(*CreateEntityDataFromSpecifics(
+        TestOfferSpecifics(kId1, {.pass_view_url = url}))));
+  }
 }
 
 TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_IssuerDomains) {
@@ -635,6 +659,20 @@ TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_Expiry) {
       ->clear_expiration_time_unix_epoch_micros();
   EXPECT_FALSE(bridge().IsEntityDataValid(
       *CreateEntityDataFromSpecifics(missing_expiry_specifics)));
+
+  // Expired, so that expired offers aren't stored.
+  EXPECT_FALSE(bridge().IsEntityDataValid(*CreateEntityDataFromSpecifics(
+      TestOfferSpecifics(kId1, {.expiration_time_unix_epoch_micros =
+                                    (base::Time::Now() - base::Days(1) -
+                                     base::Time::UnixEpoch())
+                                        .InMicroseconds()}))));
+
+  // Not expired.
+  EXPECT_TRUE(bridge().IsEntityDataValid(*CreateEntityDataFromSpecifics(
+      TestOfferSpecifics(kId1, {.expiration_time_unix_epoch_micros =
+                                    (base::Time::Now() + base::Days(1) -
+                                     base::Time::UnixEpoch())
+                                        .InMicroseconds()}))));
 }
 
 // The issue time is optional, so offers without one must not be dropped.
@@ -668,6 +706,9 @@ TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_MissingIssuerName) {
 }
 
 TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_FeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAutofillEnableWalletDirectOffers);
   EXPECT_FALSE(bridge().IsEntityDataValid(
       *CreateEntityDataFromSpecifics(TestOfferSpecifics(kId1))));
 }
@@ -675,7 +716,7 @@ TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_FeatureDisabled) {
 TEST_F(ValuableSyncBridgeTest, IsOfferEntityDataInvalid_LocaleNotSupported) {
   base::test::ScopedFeatureList feature_list{
       features::kAutofillEnableWalletDirectOffers};
-  ResetBridge("fr-FR");
+  ResetBridge(base::i18n::GetKnownLanguageTag("fr-FR"));
   EXPECT_FALSE(bridge().IsEntityDataValid(
       *CreateEntityDataFromSpecifics(TestOfferSpecifics(kId1))));
 }
@@ -693,18 +734,19 @@ TEST_F(ValuableSyncBridgeTest, MergeFullSyncData_Offers) {
 
   const std::vector<AutofillOfferData> offers = GetAllOffersFromTable();
   ASSERT_EQ(offers.size(), 2u);
-  EXPECT_EQ(offers[0].GetOfferId(), "1");
-  EXPECT_EQ(offers[1].GetOfferId(), "2");
-  EXPECT_EQ(offers[0].GetPromoCode(), "SAFEWAY50");
-  EXPECT_EQ(offers[0].GetOfferDetailsUrl(),
-            GURL("https://safeway.com/offer-details"));
-  EXPECT_THAT(offers[0].GetMerchantOrigins(),
+  EXPECT_EQ(offers[0].offer_id(), "1");
+  EXPECT_EQ(offers[1].offer_id(), "2");
+  EXPECT_EQ(offers[0].promo_code(), "SAFEWAY50");
+  EXPECT_EQ(offers[0].offer_details_url(),
+            GURL("https://pay.google.com/gp/v/valuable/1"));
+  EXPECT_THAT(offers[0].merchant_origins(),
               ElementsAre(GURL("https://safeway.com/")));
-  EXPECT_EQ(offers[0].GetDisplayStrings().value_prop_text,
+  EXPECT_EQ(offers[0].display_strings().value_prop_text,
             "50% off your next purchase");
-  EXPECT_EQ(offers[0].GetOfferShortTitle(), "50% off");
-  EXPECT_EQ(offers[0].GetExpiry(),
-            base::Time::UnixEpoch() + base::Microseconds(123456789));
+  EXPECT_EQ(offers[0].offer_short_title(), "50% off");
+  EXPECT_EQ(offers[0].expiry(),
+            base::Time::UnixEpoch() +
+                base::Microseconds(kTestOfferExpirationTimeUnixEpochMicros));
 }
 
 // Tests that syncing the same offers twice doesn't notify observers.
@@ -1440,7 +1482,7 @@ class ValuableSyncBridgeWithIncrementalUpdates : public ValuableSyncBridge {
  public:
   ValuableSyncBridgeWithIncrementalUpdates(
       std::unique_ptr<syncer::DataTypeLocalChangeProcessor> change_processor,
-      const std::string& app_locale,
+      const base::i18n::LanguageTag& app_locale,
       AutofillWebDataBackend* web_data_backend)
       : ValuableSyncBridge(std::move(change_processor),
                            app_locale,
@@ -1455,7 +1497,8 @@ class ValuableSyncBridgeIncrementalUpdatesTest : public ValuableSyncBridgeTest {
   void SetUp() override {
     ValuableSyncBridgeTest::SetUp();
     bridge_ = std::make_unique<ValuableSyncBridgeWithIncrementalUpdates>(
-        mock_processor().CreateForwardingProcessor(), "en-US", &backend());
+        mock_processor().CreateForwardingProcessor(),
+        base::i18n::GetKnownLanguageTag("en-US"), &backend());
   }
 };
 
@@ -1599,8 +1642,8 @@ TEST_F(ValuableSyncBridgeIncrementalUpdatesTest,
 
   EXPECT_THAT(
       GetAllOffersFromTable(),
-      UnorderedElementsAre(Property(&AutofillOfferData::GetOfferId, "1"),
-                           Property(&AutofillOfferData::GetOfferId, "2")));
+      UnorderedElementsAre(Property(&AutofillOfferData::offer_id, "1"),
+                           Property(&AutofillOfferData::offer_id, "2")));
 }
 
 // Tests that an updated offer replaces the stored offer with the same id
@@ -1612,7 +1655,7 @@ TEST_F(ValuableSyncBridgeIncrementalUpdatesTest,
 
   ASSERT_TRUE(SyncOffers({TestOfferSpecifics(kId1)}));
   ASSERT_EQ(GetAllOffersFromTable().size(), 1u);
-  ASSERT_EQ(GetAllOffersFromTable()[0].GetPromoCode(), "SAFEWAY50");
+  ASSERT_EQ(GetAllOffersFromTable()[0].promo_code(), "SAFEWAY50");
 
   syncer::EntityChangeList entity_change_list;
   entity_change_list.push_back(syncer::EntityChange::CreateUpdate(
@@ -1625,8 +1668,8 @@ TEST_F(ValuableSyncBridgeIncrementalUpdatesTest,
 
   const std::vector<AutofillOfferData> offers = GetAllOffersFromTable();
   ASSERT_EQ(offers.size(), 1u);
-  EXPECT_EQ(offers[0].GetOfferId(), "1");
-  EXPECT_EQ(offers[0].GetPromoCode(), "SAFEWAY75");
+  EXPECT_EQ(offers[0].offer_id(), "1");
+  EXPECT_EQ(offers[0].promo_code(), "SAFEWAY75");
 }
 
 // Tests that a deletion removes only the offer with the matching id.
@@ -1647,7 +1690,7 @@ TEST_F(ValuableSyncBridgeIncrementalUpdatesTest,
 
   const std::vector<AutofillOfferData> offers = GetAllOffersFromTable();
   ASSERT_EQ(offers.size(), 1u);
-  EXPECT_EQ(offers[0].GetOfferId(), "2");
+  EXPECT_EQ(offers[0].offer_id(), "2");
 }
 
 // Tests that a deletion whose storage key doesn't belong to any offer leaves
@@ -1669,7 +1712,7 @@ TEST_F(ValuableSyncBridgeIncrementalUpdatesTest,
 
   const std::vector<AutofillOfferData> offers = GetAllOffersFromTable();
   ASSERT_EQ(offers.size(), 1u);
-  EXPECT_EQ(offers[0].GetOfferId(), "1");
+  EXPECT_EQ(offers[0].offer_id(), "1");
 }
 #endif  // !BUILDFLAG(IS_IOS)
 

@@ -9,6 +9,7 @@
 #include "base/synchronization/waitable_event.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
+#include "build/build_config.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/mojom/clipboard/clipboard.mojom-blink.h"
 #include "third_party/blink/public/mojom/permissions/permission.mojom-blink.h"
@@ -35,7 +36,6 @@
 #include "third_party/blink/renderer/modules/clipboard/clipboard_promise.h"
 #include "third_party/blink/renderer/modules/clipboard/mock_clipboard_permission_service.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
-#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
@@ -368,7 +368,7 @@ TEST_F(ClipboardTest, ClipboardItemGetTypeTest) {
 }
 
 // Tests that Blink.Clipboard.LazyRead.NullBlobResolved boolean histogram is
-// recorded when ResolveFormatData() resolves with a valid blob.
+// recorded when OnRead() receives a valid blob.
 TEST_F(ClipboardTest, LazyReadNullBlobResolved_Histogram) {
   base::HistogramTester histogram_tester;
   V8TestingScope scope;
@@ -584,51 +584,9 @@ TEST_F(ClipboardTest, LazyReadMultipleGetType_Histogram) {
       "Blink.Clipboard.LazyRead.TotalBlobSizeKB", 5, 1);
 }
 
-// Tests that Blink.Clipboard.EagerRead.TotalBlobSizeKB histogram is recorded
-// when clipboard.read() completes in eager (non-lazy) mode.
-TEST_F(ClipboardTest, EagerReadTotalBlobSizeKB_Histogram) {
-  ScopedReadClipboardDataOnClipboardItemGetTypeForTest disable_lazy(false);
-  base::HistogramTester histogram_tester;
-  V8TestingScope scope;
-  ExecutionContext* executionContext = GetFrame().DomWindow();
-
-  // Write ~3 KB of plain text (3072 chars ≈ 3 KB).
-  String plain_text = String(Vector<UChar>(3072, 'A'));
-  WritePlainTextToClipboard(plain_text);
-  // Write ~2 KB of HTML (2048 chars ≈ 2 KB).
-  String html_text = String(Vector<UChar>(2048, 'B'));
-  WriteHtmlToClipboard(html_text);
-
-  EXPECT_CALL(permission_service_, RequestPermission)
-      .WillOnce(WithArg<1>(
-          [](mojom::blink::PermissionService::RequestPermissionCallback
-                 callback) {
-            std::move(callback).Run(
-                mojom::blink::PermissionStatusWithDetails::New(
-                    mojom::blink::PermissionStatus::GRANTED, nullptr));
-          }));
-  BindMockPermissionService(executionContext);
-  SetSecureOrigin(executionContext);
-  SetPageFocus(true);
-
-  // Read clipboard in eager mode (lazy feature disabled).
-  ScriptPromise<IDLSequence<ClipboardItem>> promise =
-      ClipboardPromise::CreateForRead(executionContext, scope.GetScriptState(),
-                                      nullptr, scope.GetExceptionState());
-  ScriptPromiseTester read_tester(scope.GetScriptState(), promise);
-  read_tester.WaitUntilSettled();
-  ASSERT_TRUE(read_tester.IsFulfilled());
-
-  // Histogram should record ~5 KB because eager mode reads all
-  // MIME types: ~3 KB text/plain + ~2 KB text/html.
-  histogram_tester.ExpectUniqueSample(
-      "Blink.Clipboard.EagerRead.TotalBlobSizeKB", 5, 1);
-}
-
 // Tests that Blink.Clipboard.Reader.ProcessedDataNull histogram is recorded
-// the text clipboard reader receives empty data from the OS clipboard.
+// when the text clipboard reader receives empty data from the OS clipboard.
 TEST_F(ClipboardTest, ReaderProcessedDataNull_EmptyText) {
-  ScopedReadClipboardDataOnClipboardItemGetTypeForTest disable_lazy(false);
   base::HistogramTester histogram_tester;
   V8TestingScope scope;
   ExecutionContext* executionContext = GetFrame().DomWindow();
@@ -649,13 +607,18 @@ TEST_F(ClipboardTest, ReaderProcessedDataNull_EmptyText) {
   SetSecureOrigin(executionContext);
   SetPageFocus(true);
 
-  // Read clipboard in eager mode — text reader will get empty data.
   ScriptPromise<IDLSequence<ClipboardItem>> promise =
       ClipboardPromise::CreateForRead(executionContext, scope.GetScriptState(),
                                       nullptr, scope.GetExceptionState());
   ScriptPromiseTester read_tester(scope.GetScriptState(), promise);
   read_tester.WaitUntilSettled();
   ASSERT_TRUE(read_tester.IsFulfilled());
+
+  auto* get_text = MakeGarbageCollected<ClipboardItemGetType>("text/plain");
+  auto text_promise = promise.Then(scope.GetScriptState(), get_text);
+  ScriptPromiseTester text_tester(scope.GetScriptState(), text_promise);
+  text_tester.WaitUntilSettled();
+  EXPECT_TRUE(text_tester.IsFulfilled());
 
   // Histogram should record true because the text reader received empty data.
   histogram_tester.ExpectUniqueSample(
@@ -1058,7 +1021,7 @@ TEST_F(ClipboardTest, PasteEventReadPausedAfterCallRejected) {
             // Simulate alert(): the page's pausable task queues, including
             // TaskType::kClipboard, are frozen while the user copies new data.
             {
-              ScopedPagePauser pauser;
+              ScopedPagePauser pauser(script_state->GetIsolate());
               system_clipboard->WritePlainText("SecretExploitString");
               system_clipboard->CommitWrite();
               EXPECT_TRUE(base::test::RunUntil([&]() {
@@ -1125,7 +1088,7 @@ TEST_F(ClipboardTest, PasteEventReadTextPausedAfterCallRejected) {
             // Simulate alert(): the page's pausable task queues, including
             // TaskType::kClipboard, are frozen while the user copies new data.
             {
-              ScopedPagePauser pauser;
+              ScopedPagePauser pauser(script_state->GetIsolate());
               system_clipboard->WritePlainText("SecretExploitString");
               system_clipboard->CommitWrite();
               EXPECT_TRUE(base::test::RunUntil([&]() {
@@ -1161,6 +1124,7 @@ TEST_F(ClipboardTest, PasteEventReadTextPausedAfterCallRejected) {
       event_type_names::kPaste, listener, /*use_capture=*/false);
 }
 
+#if BUILDFLAG(IS_OZONE) && !BUILDFLAG(IS_CHROMEOS)
 // A paste event dispatched with the selection buffer active (middle-click
 // on Linux) must not implicitly grant readText(); the request falls through to
 // the permission service. A middle-click paste runs with SystemClipboard in
@@ -1214,6 +1178,7 @@ TEST_F(ClipboardTest, GlobalSelectionPasteEventGrantedReadTextResolves) {
                                                      listener);
 
   GetFrame().GetSystemClipboard()->SetSelectionMode(true);
+  EXPECT_TRUE(GetFrame().GetSystemClipboard()->IsSelectionMode());
   ClipboardCommands::DispatchPasteEvent(GetFrame(), PasteMode::kAllMimeTypes,
                                         EditorCommandSource::kMenuOrKeyBinding);
   GetFrame().GetSystemClipboard()->SetSelectionMode(false);
@@ -1241,6 +1206,7 @@ TEST_F(ClipboardTest, GlobalSelectionPasteEventReadTextRequiresPermission) {
   ExecutionContext* executionContext = GetFrame().DomWindow();
   WritePlainTextToClipboard("StandardBufferText");
   GetFrame().GetSystemClipboard()->CommitWrite();
+  test::RunPendingTasks();
 
   EXPECT_CALL(permission_service_, RequestPermission)
       .WillOnce(WithArg<1>(
@@ -1279,6 +1245,7 @@ TEST_F(ClipboardTest, GlobalSelectionPasteEventReadTextRequiresPermission) {
                                                      listener);
 
   GetFrame().GetSystemClipboard()->SetSelectionMode(true);
+  EXPECT_TRUE(GetFrame().GetSystemClipboard()->IsSelectionMode());
   ClipboardCommands::DispatchPasteEvent(GetFrame(), PasteMode::kAllMimeTypes,
                                         EditorCommandSource::kMenuOrKeyBinding);
   GetFrame().GetSystemClipboard()->SetSelectionMode(false);
@@ -1290,6 +1257,7 @@ TEST_F(ClipboardTest, GlobalSelectionPasteEventReadTextRequiresPermission) {
   executionContext->GetBrowserInterfaceBroker().SetBinderForTesting(
       mojom::blink::PermissionService::Name_, {});
 }
+#endif
 
 // ClipboardItem::supports() reports what write() will actually accept. A worker
 // cannot write html or svg, because building either runs a DOMParser on the

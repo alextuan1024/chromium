@@ -38,8 +38,8 @@
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/webid/constants.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/browser/webid/federated_identity_permission_context_delegate.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
 #include "content/public/browser/webid/native_idp_fetcher.h"
 #include "content/public/common/color_parser.h"
 #include "crypto/hash.h"
@@ -97,7 +97,6 @@ constexpr char kIdpPrivacyPolicyKey[] = "privacy_policy_url";
 constexpr char kIdpTermsOfServiceKey[] = "terms_of_service_url";
 
 // fedcm.json configuration keys.
-constexpr char kIdpBrandingKey[] = "branding";
 constexpr char kIdAssertionEndpoint[] = "id_assertion_endpoint";
 constexpr char kVcIssuanceEndpoint[] = "vc_issuance_endpoint";
 constexpr char kClientMetadataEndpointKey[] = "client_metadata_endpoint";
@@ -112,7 +111,17 @@ constexpr char kSupportsUseOtherAccountKey[] = "supports_use_other_account";
 
 // Shared between the well-known files and config files
 constexpr char kAccountsEndpointKey[] = "accounts_endpoint";
+constexpr char kIdpBrandingKey[] = "branding";
 constexpr char kLoginUrlKey[] = "login_url";
+
+// Size constraints, in pixels, for selecting the issuer logo from
+// `branding.icons` in the well-known file. The desktop EVP permission popup
+// renders the logo at 20x20 DIPs: prefer an icon that is crisp on 2x displays,
+// but accept any icon that covers at least 1x.
+// TODO(crbug.com/576739997): Let the embedder provide these sizes once the
+// Android bottom sheet (32dp) also shows the logo.
+constexpr int kWellKnownBrandIconIdealSize = 40;
+constexpr int kWellKnownBrandIconMinimumSize = 20;
 
 // Keys in fedcm.json 'branding' dictionary.
 constexpr char kIdpBrandingBackgroundColorKey[] = "background_color";
@@ -124,8 +133,9 @@ constexpr char kTermsOfServiceKey[] = "terms_of_service_url";
 constexpr char kClientIsThirdPartyToTopFrameOriginKey[] =
     "client_is_third_party_to_top_frame_origin";
 
-// Key of the icons list in the config's 'branding' dictionary for the IDP icon,
-// and in the client metadata endpoint response for the RP icon.
+// Key of the icons list in the well-known and config files' 'branding'
+// dictionary for the IDP icon, and in the client metadata endpoint response for
+// the RP icon.
 constexpr char kBrandingIconsKey[] = "icons";
 
 // The id assertion endpoint contains a token result.
@@ -242,6 +252,21 @@ void OnWellKnownParsed(
   well_known.privacy_policy_url = ExtractString(*result, kIdpPrivacyPolicyKey);
   well_known.terms_of_service_url =
       ExtractString(*result, kIdpTermsOfServiceKey);
+
+  // A missing or malformed `branding` is not an error.
+  if (const base::DictValue* branding = result->FindDict(kIdpBrandingKey)) {
+    if (const base::ListValue* icons = branding->FindList(kBrandingIconsKey)) {
+      GURL icon_url = FindBestMatchingIconUrl(
+          *icons, kWellKnownBrandIconIdealSize, kWellKnownBrandIconMinimumSize,
+          well_known_url);
+      // The logo is shown in browser UI, so don't fetch it over an insecure
+      // connection.
+      if (network::IsUrlPotentiallyTrustworthy(icon_url)) {
+        well_known.brand_icon_url = std::move(icon_url);
+      }
+    }
+  }
+
   if (!well_known.accounts.is_empty() && !well_known.login_url.is_empty() &&
       !result->Find(kProviderUrlListKey)) {
     std::move(callback).Run(fetch_status, std::move(well_known));
@@ -948,7 +973,8 @@ bool IdpNetworkRequestManager::SendAccountsRequest(
 void IdpNetworkRequestManager::SendTokenRequest(
     const GURL& token_url,
     const std::string& account,
-    const std::string& url_encoded_post_data,
+    const std::string& post_data,
+    const net::HttpRequestHeaders& extra_headers,
     bool idp_blindness,
     TokenRequestCallback callback,
     ContinueOnCallback continue_on,
@@ -960,7 +986,10 @@ void IdpNetworkRequestManager::SendTokenRequest(
     if (fetcher) {
       NativeIdpFetcher::RequestParams params;
       params.url = token_url;
-      params.body = url_encoded_post_data;
+      params.body = post_data;
+      for (const auto& header : extra_headers.GetHeaderVector()) {
+        params.headers[header.key] = header.value;
+      }
       fetcher->Fetch(
           params,
           base::BindOnce(&IdpNetworkRequestManager::OnNativeTokenFetched,
@@ -985,16 +1014,19 @@ void IdpNetworkRequestManager::SendTokenRequest(
     // method is POST.
     resource_request->request_initiator = url::Origin();
   }
+  resource_request->headers.MergeFrom(extra_headers);
 
   DownloadJsonAndParse(
-      std::move(resource_request), url_encoded_post_data,
+      std::move(resource_request), post_data,
       base::BindOnce(&OnTokenRequestParsed, std::move(callback),
                      std::move(continue_on), std::move(redirect_to),
                      std::move(record_error_metrics_callback), token_url),
       // We should parse the response body for the ID assertion endpoint request
       // even if the response code is non-2xx because the server may include the
       // error details with the Error API.
-      /*allow_http_error_results=*/true);
+      /*allow_http_error_results=*/true,
+      /*content_type=*/
+      idp_blindness ? "application/json" : "application/x-www-form-urlencoded");
 }
 
 void IdpNetworkRequestManager::OnNativeTokenFetched(

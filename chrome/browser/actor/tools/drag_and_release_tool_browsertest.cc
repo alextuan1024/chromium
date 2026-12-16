@@ -8,21 +8,26 @@
 #include "base/test/run_until.h"
 #include "base/test/test_future.h"
 #include "build/build_config.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/tools/drag_and_release_tool_request.h"
 #include "chrome/browser/actor/tools/tool_request.h"
 #include "chrome/browser/actor/tools/tools_test_util.h"
 #include "chrome/common/actor.mojom.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/hit_test_region_observer.h"
+#include "ui/events/platform/platform_event_source.h"
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/vector2d.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "chrome/test/base/ui_test_utils.h"
+#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "base/test/scoped_feature_list.h"
@@ -56,6 +61,22 @@ class ActorDragAndReleaseToolBrowserTest : public ActorToolsTest {
   }
   ~ActorDragAndReleaseToolBrowserTest() override = default;
 
+  void SetUp() override {
+    // Prevent native and Aura-synthesized OS mouse events from interfering with
+    // page mouse event logs (e.g., if the idle OS cursor rests over
+    // #dragLogger). Actor tools inject input directly into Blink.
+    old_ignore_native_platform_events_ =
+        ::ui::PlatformEventSource::ShouldIgnoreNativePlatformEvents();
+    ::ui::PlatformEventSource::SetIgnoreNativePlatformEvents(true);
+    ActorToolsTest::SetUp();
+  }
+
+  void TearDown() override {
+    ActorToolsTest::TearDown();
+    ::ui::PlatformEventSource::SetIgnoreNativePlatformEvents(
+        old_ignore_native_platform_events_);
+  }
+
   void SetUpOnMainThread() override {
     ActorToolsTest::SetUpOnMainThread();
     ASSERT_TRUE(embedded_test_server()->Start());
@@ -63,6 +84,7 @@ class ActorDragAndReleaseToolBrowserTest : public ActorToolsTest {
   }
 
  private:
+  bool old_ignore_native_platform_events_ = false;
 #if BUILDFLAG(IS_CHROMEOS)
   base::test::ScopedFeatureList scoped_feature_list_;
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -186,9 +208,6 @@ IN_PROC_BROWSER_TEST_F(ActorDragAndReleaseToolBrowserTest,
       embedded_https_test_server().GetURL("example.com", "/actor/drag.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
 
-  // Log starts off empty.
-  ASSERT_EQ("", EvalJs(web_contents(), "event_log.join(',')"));
-
   // Try to drag the range - it should fail since the range is offscreen (and so
   // the range_rect has bounds outside the viewport).
   {
@@ -236,6 +255,15 @@ IN_PROC_BROWSER_TEST_F(ActorDragAndReleaseToolBrowserTest,
 
 IN_PROC_BROWSER_TEST_F(ActorDragAndReleaseToolBrowserTest,
                        DragAndReleaseTool_CrossOriginSubframe) {
+#if BUILDFLAG(IS_LINUX)
+  // TODO(crbug.com/465305046): Investigate how the rounded windows feature
+  // affects the hit test.
+  // Rounded corners of restored windows make viz hit testing of the main
+  // frame asynchronous, so coordinates can't be routed synchronously to
+  // cross-process subframes. Go fullscreen, as page_tool_toctou_popup
+  // browser tests do on ChromeOS.
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+#endif
   const GURL url = embedded_https_test_server().GetURL(
       "example.com", "/actor/positioned_iframe_no_scroll.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));

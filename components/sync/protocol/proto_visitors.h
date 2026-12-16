@@ -93,9 +93,9 @@
 // To achieve that it's very important for VisitProtoFields() to be free
 // of any logic. It must just call visitor for each field in a proto.
 //
-// Logic (like clobbering sensitive fields) must be implemented in visitors.
-// For example see how ToValueVisitor (from proto_value_conversions.cc)
-// implements various customizations.
+// Logic (like redacting secrets or conditionally omitting fields) must be
+// implemented in visitors. For example see how ToValueVisitor (from
+// proto_value_conversions.cc) implements various customizations.
 
 #define VISIT_(Kind, field) \
   if (proto.has_##field())  \
@@ -252,6 +252,7 @@ VISIT_PROTO_FIELDS(const sync_pb::AutofillProfileSpecifics& proto) {
   VISIT(address_home_street_address);
   VISIT(address_home_sorting_code);
   VISIT(address_home_dependent_locality);
+  VISIT(address_home_dependent_sub_locality);
   VISIT(address_home_thoroughfare_name);
   VISIT(address_home_thoroughfare_number);
   VISIT(address_home_subpremise_name);
@@ -278,6 +279,7 @@ VISIT_PROTO_FIELDS(const sync_pb::AutofillProfileSpecifics& proto) {
   VISIT_ENUM(address_home_street_address_status);
   VISIT_ENUM(address_home_sorting_code_status);
   VISIT_ENUM(address_home_dependent_locality_status);
+  VISIT_ENUM(address_home_dependent_sub_locality_status);
   VISIT_ENUM(address_home_thoroughfare_name_status);
   VISIT_ENUM(address_home_thoroughfare_number_status);
   VISIT_ENUM(address_home_subpremise_name_status);
@@ -420,6 +422,7 @@ VISIT_PROTO_FIELDS(const sync_pb::ContactInfoSpecifics& proto) {
   VISIT(address_street_address);
   VISIT(address_sorting_code);
   VISIT(address_dependent_locality);
+  VISIT(address_dependent_sub_locality);
   VISIT(address_thoroughfare_name);
   VISIT(address_thoroughfare_number);
   VISIT(address_subpremise_name);
@@ -461,7 +464,7 @@ VISIT_PROTO_FIELDS(const sync_pb::ContactInfoSpecifics::StringToken& proto) {
 VISIT_PROTO_FIELDS(const sync_pb::CookieSpecifics& proto) {
   VISIT(unique_key);
   VISIT(name);
-  VISIT(value);
+  VISIT_SECRET(value);
   VISIT(domain);
   VISIT(path);
   VISIT(creation_time_windows_epoch_micros);
@@ -562,7 +565,7 @@ VISIT_PROTO_FIELDS(const sync_pb::CommitResponse::EntryResponse& proto) {
   VISIT(id_string);
   VISIT(version);
   VISIT(error_message);
-  VISIT(attachment_modification_time_unix_epoch_millis);
+  VISIT(attachment_id);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::DataTypeContext& proto) {
@@ -668,7 +671,7 @@ VISIT_PROTO_FIELDS(const sync_pb::SharingSpecificFields& proto) {
   VISIT_REP(enabled_features);
   VISIT(sender_id_fcm_token_v2);
   VISIT_BYTES(sender_id_p256dh_v2);
-  VISIT_BYTES(sender_id_auth_secret_v2);
+  VISIT_SECRET(sender_id_auth_secret_v2);
   VISIT(chime_representative_target_id);
 }
 
@@ -678,8 +681,7 @@ VISIT_PROTO_FIELDS(const sync_pb::PhoneAsASecurityKeySpecificFields& proto) {
   VISIT(id);
   VISIT_BYTES(peer_public_key_x962);
   VISIT_BYTES(google_credential_id);
-  // `secret` is deliberately omitted to avoid including sensitive information
-  // in debugging output, which might be included in bug reports etc.
+  VISIT_SECRET(secret);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::ChromeVersionInfo& proto) {
@@ -719,14 +721,16 @@ VISIT_PROTO_FIELDS(const sync_pb::TabContextItemContent& proto) {
 VISIT_PROTO_FIELDS(const sync_pb::EncryptedTabContextItemSpecifics& proto) {
   VISIT(container_id);
   VISIT(item_id);
-  VISIT(encrypted_content);
+  VISIT(deprecated_encrypted_content);
+  VISIT_BYTES(encrypted_content);
 }
 
 VISIT_PROTO_FIELDS(
     const sync_pb::EncryptedTabContextContainerSpecifics& proto) {
   VISIT(uuid);
-  VISIT(encryption_key);
+  VISIT(deprecated_encryption_key);
   VISIT_BYTES(container_access_token);
+  VISIT_SECRET(encryption_key);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::EntityMetadata& proto) {
@@ -1004,7 +1008,7 @@ VISIT_PROTO_FIELDS(const sync_pb::CrossUserSharingPublicKey& proto) {
 
 VISIT_PROTO_FIELDS(const sync_pb::CrossUserSharingPrivateKey& proto) {
   VISIT(version);
-  VISIT(x25519_private_key);
+  VISIT_SECRET(x25519_private_key);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::NigoriKey& proto) {
@@ -1155,7 +1159,7 @@ VISIT_PROTO_FIELDS(const sync_pb::PasswordSharingInvitationData& proto) {
 VISIT_PROTO_FIELDS(
     const sync_pb::PasswordSharingInvitationData::PasswordGroupData& proto) {
   VISIT(username_value);
-  VISIT(password_value);
+  VISIT_SECRET(password_value);
   VISIT_REP(element_data);
 }
 
@@ -1186,7 +1190,7 @@ VISIT_PROTO_FIELDS(const sync_pb::PasswordSpecificsData& proto) {
   VISIT(username_element);
   VISIT(username_value);
   VISIT(password_element);
-  VISIT(password_value);
+  VISIT_SECRET(password_value);
   VISIT(preferred);
   VISIT(date_created);
   VISIT(blacklisted);
@@ -1227,7 +1231,7 @@ VISIT_PROTO_FIELDS(const sync_pb::PasswordSpecificsData_Notes& proto) {
 
 VISIT_PROTO_FIELDS(const sync_pb::PasswordSpecificsData_Notes_Note& proto) {
   VISIT(unique_display_name);
-  VISIT(value);
+  VISIT_SECRET(value);
   VISIT(date_created_windows_epoch_micros);
   VISIT(hide_by_default);
 }
@@ -1483,6 +1487,7 @@ VISIT_PROTO_FIELDS(const sync_pb::SessionTab& proto) {
   VISIT_REP(variation_id);
   VISIT_ENUM(browser_type);
   VISIT(last_active_time_unix_epoch_millis);
+  VISIT(saved_tab_guid);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::SessionTabScreenshot& proto) {
@@ -1577,7 +1582,7 @@ VISIT_PROTO_FIELDS(const sync_pb::SyncEntity& proto) {
 
 VISIT_PROTO_FIELDS(const sync_pb::Attachment& proto) {
   VISIT(temporary_blob_id);
-  VISIT(modification_time_unix_epoch_millis);
+  VISIT(attachment_id);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::SyncEntity::CollaborationMetadata& proto) {
@@ -1676,9 +1681,10 @@ VISIT_PROTO_FIELDS(const google::protobuf::Timestamp& proto) {
 
 VISIT_PROTO_FIELDS(
     const sync_pb::TabContextContainerAccessToken::Payload& proto) {
-  VISIT(container_key);
+  VISIT(deprecated_container_key);
   VISIT(obfuscated_gaia_id);
   VISIT(container_id);
+  VISIT_SECRET(container_key);
 }
 
 VISIT_PROTO_FIELDS(const sync_pb::TabContextContainerAccessToken& proto) {
@@ -2084,7 +2090,7 @@ VISIT_PROTO_FIELDS(
 VISIT_PROTO_FIELDS(const sync_pb::WifiConfigurationSpecifics& proto) {
   VISIT_BYTES(hex_ssid);
   VISIT_ENUM(security_type);
-  VISIT_BYTES(passphrase);
+  VISIT_SECRET(passphrase);
   VISIT_ENUM(automatically_connect);
   VISIT_ENUM(is_preferred);
   VISIT(proxy_configuration);

@@ -24,11 +24,12 @@
 #import "ios/chrome/browser/enterprise/data_protection/public/features.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_browser_agent.h"
 #import "ios/chrome/browser/favicon/model/favicon_browser_agent.h"
+#import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/infobars/model/overlays/browser_agent/infobar_overlay_browser_agent_util.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_browser_agent.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_browser_agent.h"
+#import "ios/chrome/browser/intelligence/bwg/model/gemini_capabilities_manager_factory.h"
 #import "ios/chrome/browser/intelligence/contextual_cueing/contextual_cueing_browser_agent.h"
 #import "ios/chrome/browser/intelligence/contextual_cueing/features.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
@@ -51,6 +52,7 @@
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
+#import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/browser/signin/model/signin_disabled_browser_agent.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_browser_agent.h"
 #import "ios/chrome/browser/start_surface/ui_bundled/start_surface_recent_tab_browser_agent.h"
@@ -58,11 +60,9 @@
 #import "ios/chrome/browser/tab_insertion/model/tab_insertion_browser_agent.h"
 #import "ios/chrome/browser/tabs/model/synced_window_delegate_browser_agent.h"
 #import "ios/chrome/browser/tabs/model/tabs_dependency_installer_manager.h"
-#import "ios/chrome/browser/toolbar/legacy/ui_bundled/fullscreen/toolbars_size_browser_agent.h"
 #import "ios/chrome/browser/translate/model/translate_pdf_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_notifier_browser_agent.h"
-#import "ios/chrome/browser/view_source/model/view_source_browser_agent.h"
 #import "ios/chrome/browser/web/model/page_placeholder_browser_agent.h"
 #import "ios/chrome/browser/web/model/web_navigation_browser_agent.h"
 #import "ios/chrome/browser/web/model/web_state_delegate_browser_agent.h"
@@ -129,7 +129,6 @@ void AttachBrowserAgentsForActiveBrowser(Browser* browser) {
   AppLauncherBrowserAgent::CreateForBrowser(browser);
   OmniboxFocusBrowserAgent::CreateForBrowser(browser);
   AutocompleteBrowserAgent::CreateForBrowser(browser);
-  ToolbarsSizeBrowserAgent::CreateForBrowser(browser);
   if (IsAimCobrowseEnabled() && !browser_is_off_record) {
     CobrowseBrowserAgent::CreateForBrowser(browser);
   }
@@ -138,10 +137,7 @@ void AttachBrowserAgentsForActiveBrowser(Browser* browser) {
   // regular and incognito Browser (since the other Browser do not present the
   // WebStates, and may not create the tab helpers which would lead to crashes).
   if (!browser_is_inactive && !browser_is_temporary) {
-    if (IsFullscreenRefactoringEnabled()) {
-      FullscreenBrowserAgent::CreateForBrowser(browser);
-    }
-    FullscreenController::CreateForBrowser(browser);
+    FullscreenBrowserAgent::CreateForBrowser(browser);
     ReaderModeBrowserAgent::CreateForBrowser(browser);
   }
 
@@ -164,12 +160,6 @@ void AttachBrowserAgentsForActiveBrowser(Browser* browser) {
   }
 
   WebStateDelegateBrowserAgent::CreateForBrowser(browser);
-
-  // ViewSourceBrowserAgent requires TabInsertionBrowserAgent, and is only used
-  // in debug builds.
-#if !defined(NDEBUG)
-  ViewSourceBrowserAgent::CreateForBrowser(browser);
-#endif  // !defined(NDEBUG)
 
   // UrlLoadingBrowserAgent requires UrlLoadingNotifierBrowserAgent.
   UrlLoadingBrowserAgent::CreateForBrowser(browser);
@@ -221,7 +211,11 @@ void AttachBrowserAgentsForActiveBrowser(Browser* browser) {
 
   if (!browser_is_inactive && !browser_is_temporary && !browser_is_off_record &&
       IsPageActionMenuEnabled()) {
-    GeminiBrowserAgent::CreateForBrowser(browser);
+    GeminiBrowserAgent::CreateForBrowser(
+        browser, IdentityManagerFactory::GetForProfile(profile),
+        AuthenticationServiceFactory::GetForProfile(profile),
+        feature_engagement::TrackerFactory::GetForProfile(profile),
+        GeminiCapabilitiesManagerFactory::GetForProfile(profile));
   }
 
   // Must be attached after `GeminiBrowserAgent`, which it observes. Mirrors
@@ -251,9 +245,11 @@ void AttachBrowserAgentsForActiveBrowser(Browser* browser) {
     SigninDisabledBrowserAgent::CreateForBrowser(browser);
   }
 
-  // Mirrors the gating used to attach `EnterpriseProxyTabHelper`, whose
-  // delegate it is.
   // LINT.IfChange(EnterpriseProxyBrowserAgentGating)
+  // Mirrors the gating used to attach `EnterpriseProxyTabHelper`, whose
+  // delegate it is. Prerendered pages, link previews, and embedded `WebState`s
+  // (e.g. Lens overlay, Reader mode, AIM, Gemini) also get the tab helper, but
+  // they do not belong to a tab `Browser`, so they need no browser agent.
   if (!browser_is_inactive && !browser_is_temporary && !browser_is_off_record &&
       enterprise_net::IsDynamicRouteFetchingEnabled()) {
     EnterpriseProxyBrowserAgent::CreateForBrowser(browser);

@@ -82,7 +82,10 @@ class ContextProviderCommandBuffer
       const GURL& active_url,
       WebGLContextType context_type,
       bool prefer_low_power_gpu,
-      bool fail_if_major_performance_caveat);
+      bool fail_if_major_performance_caveat,
+      int32_t stream_id = 0,
+      gpu::SchedulingPriority stream_priority =
+          gpu::SchedulingPriority::kNormal);
 
   static scoped_refptr<ContextProviderCommandBuffer> CreateForRaster(
       scoped_refptr<gpu::GpuChannelHost> channel,
@@ -148,6 +151,15 @@ class ContextProviderCommandBuffer
   void SetReplyTaskRunner(
       scoped_refptr<base::SingleThreadTaskRunner> reply_task_runner);
 
+  command_buffer_metrics::ContextType context_type() const {
+    return context_type_;
+  }
+
+  // Begins asynchronous destruction for an unshared WebGL command buffer,
+  // keeping this provider alive until the GPU process replies. Must only be
+  // called on WebGL contexts.
+  void BeginAsyncDestruction();
+
  protected:
   friend class base::DeleteHelper<ContextProviderCommandBuffer>;
   ~ContextProviderCommandBuffer() override;
@@ -171,6 +183,7 @@ class ContextProviderCommandBuffer
   SEQUENCE_CHECKER(context_sequence_checker_);
 
   bool bind_tried_ = false;
+  bool async_destroy_started_ = false;
   gpu::ContextResult bind_result_;
 
   const int32_t stream_id_;

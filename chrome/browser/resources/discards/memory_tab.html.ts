@@ -2,9 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import {html} from '//resources/lit/v3_0/lit.rollup.js';
-
-import type {MemoryTabElement} from './memory_tab.js';
+import type {MemoryTabElement} from 'chrome/browser/resources/discards/memory_tab.js';
+import {html} from 'third_party/lit/v3_0/lit.rollup.js';
 
 export function getHtml(this: MemoryTabElement) {
   return html`<!--_html_template_start_-->
@@ -15,7 +14,9 @@ export function getHtml(this: MemoryTabElement) {
     </cr-button>
     <span class="status-text">
       ${this.isPaused_ ? 'Paused' : 'Refreshing every 2s'}
-      ${this.lastUpdated_ ? html`• Last updated: ${this.lastUpdated_}` : ''}
+      ${this.lastUpdated_ ? html`
+        &#x2022; Last updated: ${this.lastUpdated_}
+      ` : ''}
     </span>
   </div>
 
@@ -51,7 +52,7 @@ export function getHtml(this: MemoryTabElement) {
               <span
                   class="${
                       this.getToggleArrowClass_(this.isExpanded_(item.pid))}">
-                ▶
+                &#x25b6;
               </span>
               <span class="process-desc-text" title="${item.description}">
                 ${item.description}
@@ -95,7 +96,7 @@ export function getHtml(this: MemoryTabElement) {
                             class="${this.getToggleArrowClass_(
                                 this.isSectionExpanded_(
                                     item.pid, section.id))}">
-                          ▶
+                          &#x25b6;
                         </span>
                         <span class="section-label">${section.label}</span>
                       </div>
@@ -136,7 +137,7 @@ export function getHtml(this: MemoryTabElement) {
                                             this.isMetricExpanded_(
                                                 item.pid, section.id,
                                                 row.id))}">
-                                      ▶
+                                      &#x25b6;
                                     </span>
                                   ` : ''}
                                   <span>${row.label}</span>

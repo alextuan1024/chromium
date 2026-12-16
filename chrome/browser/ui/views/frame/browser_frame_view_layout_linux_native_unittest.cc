@@ -174,7 +174,9 @@ class TestFrameProvider : public ui::WindowFrameProvider {
   ~TestFrameProvider() override = default;
 
   // ui::WindowFrameProvider:
-  int GetTopCornerRadiusDip() override { return 0; }
+  gfx::RoundedCornersF GetCornerRadiiDip() override {
+    return gfx::RoundedCornersF();
+  }
   bool IsTopFrameTranslucent() override { return false; }
   gfx::Insets GetFrameThicknessDip() override { return frame_thickness_; }
   int GetTopAreaMinHeightDip() override { return top_area_min_height_; }
@@ -223,11 +225,12 @@ class BrowserFrameViewLayoutLinuxNativeTest : public ChromeViewsTestBase {
     ChromeViewsTestBase::SetUp();
 
     delegate_ = std::make_unique<TestLayoutDelegate>();
-    nav_button_provider_ = std::make_unique<::TestNavButtonProvider>();
+    auto nav_button_provider = std::make_unique<::TestNavButtonProvider>();
+    nav_button_provider_ = nav_button_provider.get();
     frame_provider_ = std::make_unique<::TestFrameProvider>();
     maximized_frame_provider_ = std::make_unique<::TestFrameProvider>();
     auto layout = std::make_unique<BrowserFrameViewLayoutLinuxNative>(
-        nav_button_provider_.get(),
+        std::move(nav_button_provider),
         base::BindRepeating(
             [](ui::WindowFrameProvider* frame_provider,
                ui::WindowFrameProvider* maximized_frame_provider, bool tiled,
@@ -250,8 +253,15 @@ class BrowserFrameViewLayoutLinuxNativeTest : public ChromeViewsTestBase {
   }
 
   void TearDown() override {
+    minimize_button_ = nullptr;
+    maximize_button_ = nullptr;
+    restore_button_ = nullptr;
+    close_button_ = nullptr;
     window_icon_ = nullptr;
     window_title_ = nullptr;
+    nav_button_provider_ = nullptr;
+    layout_manager_ = nullptr;
+    root_view_ = nullptr;
     widget_.reset();
 
     ChromeViewsTestBase::TearDown();
@@ -266,7 +276,7 @@ class BrowserFrameViewLayoutLinuxNativeTest : public ChromeViewsTestBase {
 
   void ResetNativeNavButtonImagesFromButtonProvider() {
     struct {
-      raw_ptr<views::ImageButton, DanglingUntriaged> button;
+      raw_ptr<views::ImageButton> button;
       ui::NavButtonProvider::FrameButtonDisplayType type;
     } const kButtons[] = {
         {minimize_button_,
@@ -303,19 +313,18 @@ class BrowserFrameViewLayoutLinuxNativeTest : public ChromeViewsTestBase {
   }
 
   std::unique_ptr<views::Widget> widget_;
-  raw_ptr<views::View, DanglingUntriaged> root_view_ = nullptr;
-  raw_ptr<BrowserFrameViewLayoutLinuxNative, DanglingUntriaged>
-      layout_manager_ = nullptr;
+  raw_ptr<views::View> root_view_ = nullptr;
+  raw_ptr<BrowserFrameViewLayoutLinuxNative> layout_manager_ = nullptr;
   std::unique_ptr<TestLayoutDelegate> delegate_;
-  std::unique_ptr<::TestNavButtonProvider> nav_button_provider_;
+  raw_ptr<::TestNavButtonProvider> nav_button_provider_ = nullptr;
   std::unique_ptr<TestFrameProvider> frame_provider_;
   std::unique_ptr<TestFrameProvider> maximized_frame_provider_;
 
   // Widgets:
-  raw_ptr<views::ImageButton, DanglingUntriaged> minimize_button_ = nullptr;
-  raw_ptr<views::ImageButton, DanglingUntriaged> maximize_button_ = nullptr;
-  raw_ptr<views::ImageButton, DanglingUntriaged> restore_button_ = nullptr;
-  raw_ptr<views::ImageButton, DanglingUntriaged> close_button_ = nullptr;
+  raw_ptr<views::ImageButton> minimize_button_ = nullptr;
+  raw_ptr<views::ImageButton> maximize_button_ = nullptr;
+  raw_ptr<views::ImageButton> restore_button_ = nullptr;
+  raw_ptr<views::ImageButton> close_button_ = nullptr;
   raw_ptr<views::View> window_icon_ = nullptr;
   raw_ptr<views::Label> window_title_ = nullptr;
 

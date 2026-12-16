@@ -55,6 +55,9 @@ GlicButtonController::GlicButtonController(
   subscriptions_.push_back(
       glic_keyed_service_->enabling().RegisterAllowedChanged(update_callback));
   subscriptions_.push_back(
+      glic_keyed_service_->enabling().RegisterOnConsentChanged(
+          update_callback));
+  subscriptions_.push_back(
       glic_keyed_service_->instance_coordinator().AddGlobalShowHideCallback(
           update_callback));
 }
@@ -73,6 +76,19 @@ void GlicButtonController::SetVerticalTabsDelegate(
 
 base::WeakPtr<GlicButtonController> GlicButtonController::GetWeakPtr() {
   return weak_ptr_factory_.GetWeakPtr();
+}
+
+bool GlicButtonController::CanPlayWayfindingCue() const {
+  GlicSplitButtonDelegate* delegate =
+      split_button_controller_->GetActiveDelegate();
+  return delegate && delegate->CanPlayGlicWayfindingCue();
+}
+
+void GlicButtonController::PlayWayfindingCue() {
+  if (GlicSplitButtonDelegate* delegate =
+          split_button_controller_->GetActiveDelegate()) {
+    delegate->PlayGlicWayfindingCue();
+  }
 }
 
 void GlicButtonController::UpdateButton() {

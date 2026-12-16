@@ -47,6 +47,12 @@
 #include "ui/color/color_provider.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/native_theme/mock_os_settings_provider.h"
+#include "ui/views/background.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "chrome/browser/ui/views/frame/browser_frame_view_linux_native.h"
+#include "ui/views/view_utils.h"
+#endif
 
 namespace {
 
@@ -84,6 +90,13 @@ class BrowserFrameViewBrowserTest : public extensions::ExtensionBrowserTest {
     ASSERT_TRUE(embedded_test_server()->Start());
 
     extensions::ExtensionBrowserTest::SetUp();
+  }
+
+  void TearDownOnMainThread() override {
+    web_contents_ = nullptr;
+    app_browser_view_ = nullptr;
+    app_browser_ = nullptr;
+    extensions::ExtensionBrowserTest::TearDownOnMainThread();
   }
 
   // Note: A "bookmark app" is a type of hosted app. All of these tests apply
@@ -125,12 +138,9 @@ class BrowserFrameViewBrowserTest : public extensions::ExtensionBrowserTest {
 
  protected:
   SkColor app_theme_color_ = SK_ColorBLUE;
-  raw_ptr<BrowserWindowInterface, AcrossTasksDanglingUntriaged> app_browser_ =
-      nullptr;
-  raw_ptr<BrowserView, AcrossTasksDanglingUntriaged> app_browser_view_ =
-      nullptr;
-  raw_ptr<content::WebContents, AcrossTasksDanglingUntriaged> web_contents_ =
-      nullptr;
+  raw_ptr<BrowserWindowInterface> app_browser_ = nullptr;
+  raw_ptr<BrowserView> app_browser_view_ = nullptr;
+  raw_ptr<content::WebContents> web_contents_ = nullptr;
   autofill::test::AutofillBrowserTestEnvironment autofill_test_environment_;
   autofill::TestAutofillManagerInjector<TestAutofillManager>
       autofill_manager_injector_;
@@ -159,6 +169,32 @@ IN_PROC_BROWSER_TEST_F(BrowserFrameViewBrowserTest, BrowserFrameColorThemed) {
   EXPECT_EQ(expected_inactive_color,
             frame_view->GetFrameColor(BrowserFrameActiveState::kInactive));
 }
+
+#if BUILDFLAG(IS_LINUX)
+// Tests that the theme's caption button background color is painted behind the
+// caption buttons (https://crbug.com/41440619).
+IN_PROC_BROWSER_TEST_F(BrowserFrameViewBrowserTest,
+                       CaptionButtonBackgroundThemed) {
+  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
+  auto get_minimize_button = [browser_view] {
+    return browser_view->browser_widget()->GetFrameView()->GetViewByID(
+        VIEW_ID_MINIMIZE_BUTTON);
+  };
+  // Non-extension themes paint no caption button background.
+  ASSERT_TRUE(get_minimize_button());
+  EXPECT_FALSE(get_minimize_button()->background());
+
+  InstallExtension(
+      test_data_dir_.AppendASCII("theme_test_captionbutton_buttoncolor"), 1);
+  views::View* minimize_button = get_minimize_button();
+  ASSERT_TRUE(minimize_button);
+  ASSERT_TRUE(minimize_button->background());
+  // Opaque theme colors are drawn at 0xCC alpha, as on Windows.
+  EXPECT_EQ(SkColorSetARGB(0xCC, 15, 25, 20),
+            minimize_button->background()->color().ResolveToSkColor(
+                minimize_button->GetColorProvider()));
+}
+#endif  // BUILDFLAG(IS_LINUX)
 
 // Tests the frame color for a bookmark app when a theme is applied.
 IN_PROC_BROWSER_TEST_F(BrowserFrameViewBrowserTest,
@@ -250,6 +286,31 @@ IN_PROC_BROWSER_TEST_F(BrowserFrameViewBrowserTest, IncognitoIsCorrectColor) {
 
   incognito_browser->GetWindow()->Close();
 }
+
+#if BUILDFLAG(IS_LINUX)
+// Incognito windows ignore the toolkit theme for their colors, so they must not
+// use the toolkit's frame and caption buttons either; otherwise the toolkit's
+// caption buttons are drawn on the dark incognito frame and can be invisible.
+IN_PROC_BROWSER_TEST_F(BrowserFrameViewBrowserTest,
+                       IncognitoDoesNotUseNativeFrame) {
+  Profile* profile = browser()->GetProfile();
+  ThemeServiceFactory::GetForProfile(profile)->UseSystemTheme();
+
+  BrowserWindowInterface* regular_browser = CreateBrowser(profile);
+  if (!views::IsViewClass<BrowserFrameViewLinuxNative>(
+          BrowserView::GetBrowserViewForBrowser(regular_browser)
+              ->browser_widget()
+              ->GetFrameView())) {
+    GTEST_SKIP() << "The toolkit does not provide native caption buttons.";
+  }
+
+  BrowserWindowInterface* incognito_browser = CreateIncognitoBrowser(profile);
+  EXPECT_FALSE(views::IsViewClass<BrowserFrameViewLinuxNative>(
+      BrowserView::GetBrowserViewForBrowser(incognito_browser)
+          ->browser_widget()
+          ->GetFrameView()));
+}
+#endif  // BUILDFLAG(IS_LINUX)
 
 // Checks that the title bar for hosted app windows is hidden when in fullscreen
 // for tab mode.

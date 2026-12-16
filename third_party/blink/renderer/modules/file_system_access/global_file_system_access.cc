@@ -36,6 +36,7 @@
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/network/http_parsers.h"
+#include "third_party/blink/renderer/platform/storage/blink_storage_key.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/ascii_ctype.h"
@@ -167,11 +168,6 @@ Vector<mojom::blink::ChooseFileSystemEntryAcceptsOptionPtr> ConvertAccepts(
 
 void VerifyIsAllowedToShowFilePicker(const LocalDOMWindow& window,
                                      ExceptionState& exception_state) {
-  if (!window.IsCurrentlyDisplayedInFrame()) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kAbortError, "");
-    return;
-  }
-
   if (!window.GetSecurityOrigin()->CanAccessFileSystem()) {
     if (window.IsSandboxed(network::mojom::blink::WebSandboxFlags::kOrigin)) {
       exception_state.ThrowSecurityError(
@@ -184,8 +180,19 @@ void VerifyIsAllowedToShowFilePicker(const LocalDOMWindow& window,
     }
   }
 
+  // Reject third-party StorageKeys (cross-site frames, cross-site ancestor
+  // chains such as A->B->A, and nonce-partitioned frames such as credentialless
+  // iframes) unconditionally, matching the browser-side check.
+  if (window.GetStorageKey().IsThirdPartyContext()) {
+    exception_state.ThrowSecurityError(
+        "Third-party contexts aren't allowed to show a file picker.");
+    return;
+  }
+
+  // Same-site cross-origin subframes and extension subframes have
+  // IsThirdPartyContext() == false; reject them unless embedder-exempted.
   LocalFrame* local_frame = window.GetFrame();
-  if ((!local_frame || local_frame->IsCrossOriginToOutermostMainFrame()) &&
+  if (local_frame && local_frame->IsCrossOriginToOutermostMainFrame() &&
       !Platform::Current()->IsFilePickerAllowedForCrossOriginSubframe(
           WebSecurityOrigin(window.GetSecurityOrigin()))) {
     exception_state.ThrowSecurityError(
@@ -193,11 +200,25 @@ void VerifyIsAllowedToShowFilePicker(const LocalDOMWindow& window,
     return;
   }
 
+  Settings* settings = local_frame ? local_frame->GetSettings() : nullptr;
+  const bool should_require_transient_activation =
+      !settings ||
+      settings->GetRequireTransientActivationForShowFileOrDirectoryPicker();
   if (!LocalFrame::HasTransientUserActivation(local_frame) &&
-      local_frame->GetSettings()
-          ->GetRequireTransientActivationForShowFileOrDirectoryPicker()) {
+      should_require_transient_activation) {
     exception_state.ThrowSecurityError(
         "Must be handling a user gesture to show a file picker.");
+    return;
+  }
+
+  // Check for a detached frame after origin and user activation checks to match
+  // the spec order (`is allowed to show a file picker` before checking whether
+  // the Window's navigable is null). Detached windows have a null `GetFrame()`
+  // (so they currently hit the activation check above; see crbug.com/1380987),
+  // but keep this guard so `ShowFilePickerImpl()` always runs with a live frame
+  // and `ExecutionContext`.
+  if (!window.IsCurrentlyDisplayedInFrame()) {
+    exception_state.ThrowDOMException(DOMExceptionCode::kAbortError, "");
     return;
   }
 }

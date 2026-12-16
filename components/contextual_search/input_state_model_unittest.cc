@@ -277,7 +277,7 @@ TEST_F(InputStateModelTest, TestSubscribeAndNotify) {
 
   EXPECT_CALL(mock_subscriber, Run(testing::_)).Times(1);
   // Setting a tool notifies subscribers.
-  input_state_model_->SetActiveTool(ToolMode::TOOL_MODE_UNSPECIFIED);
+  input_state_model_->SetActiveTool(omnibox::ToolMode::TOOL_MODE_UNSPECIFIED);
 }
 
 TEST_F(InputStateModelTest, DefaultToFirstAllowedModel) {
@@ -470,12 +470,14 @@ TEST_F(InputStateModelTest, HidesToolsFromMenu) {
 
 TEST_F(InputStateModelTest, GetAllowedTools) {
   omnibox::SearchboxConfig config;
-  config.add_tool_configs()->set_tool(omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
-  config.add_tool_configs()->set_tool(omnibox::ToolMode::TOOL_MODE_IMAGE_GEN);
-  config.add_tool_configs()->set_tool(
+  config.add_tool_configs()->set_tool_key(
+      omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
+  config.add_tool_configs()->set_tool_key(
+      omnibox::ToolMode::TOOL_MODE_IMAGE_GEN);
+  config.add_tool_configs()->set_tool_key(
       omnibox::ToolMode::TOOL_MODE_IMAGE_GEN_UPLOAD);
   auto* hidden_config = config.add_tool_configs();
-  hidden_config->set_tool(omnibox::ToolMode::TOOL_MODE_CANVAS);
+  hidden_config->set_tool_key(omnibox::ToolMode::TOOL_MODE_CANVAS);
   hidden_config->set_hide_from_menu(true);
 
   // Hidden tools and `TOOL_MODE_IMAGE_GEN_UPLOAD` are never allowed.
@@ -496,6 +498,58 @@ TEST_F(InputStateModelTest, GetAllowedTools) {
   EXPECT_EQ(
       input_state_model_->get_state_for_testing().allowed_tools,
       InputStateModel::GetAllowedTools(config, /*is_off_the_record=*/false));
+}
+
+// Tests that the model reads the numeric keys, which are all the server sends
+// once it clears the deprecated enum fields, including keys this build doesn't
+// know.
+TEST_F(InputStateModelTest, ReadsUnknownKeysWithoutDeprecatedEnums) {
+  constexpr omnibox::ToolKey kNewTool = 999;
+  constexpr omnibox::ModelKey kNewModel = 998;
+  constexpr omnibox::ModelKey kRegularModel =
+      omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR;
+  omnibox::SearchboxConfig config;
+  auto* tool_config = config.add_tool_configs();
+  tool_config->set_tool_key(kNewTool);
+  tool_config->mutable_rule()->set_allow_all_input_types(true);
+  auto* tool_param = tool_config->add_aim_url_params();
+  tool_param->set_param_key("ntl");
+  tool_param->set_param_value("1");
+
+  // The new model allows the new tool, and the regular model allows no tools.
+  auto* new_model_config = config.add_model_configs();
+  new_model_config->set_model_key(kNewModel);
+  new_model_config->mutable_rule()->set_allow_all_input_types(true);
+  new_model_config->mutable_rule()->add_allowed_tool_keys(kNewTool);
+  auto* model_param = new_model_config->add_aim_url_params();
+  model_param->set_param_key("nem");
+  model_param->set_param_value("200");
+  auto* regular_model_config = config.add_model_configs();
+  regular_model_config->set_model_key(kRegularModel);
+  regular_model_config->mutable_rule()->set_allow_all_input_types(true);
+
+  input_state_model_ = std::make_unique<InputStateModel>(
+      session_handle_, config,
+      GURL("https://www.google.com/search?ntl=1&nem=200"),
+      /*is_off_the_record=*/false, /*is_signed_in=*/false,
+      /*browser_identity_matches_aim_identity=*/false);
+  const auto& state = input_state_model_->get_state_for_testing();
+
+  EXPECT_THAT(state.allowed_tools, testing::ElementsAre(kNewTool));
+  EXPECT_THAT(state.allowed_models,
+              testing::ElementsAre(kNewModel, kRegularModel));
+  // The URL params select the new tool and model.
+  EXPECT_EQ(state.active_tool, kNewTool);
+  EXPECT_EQ(state.active_model, kNewModel);
+  EXPECT_THAT(state.disabled_models, testing::ElementsAre(kRegularModel));
+  EXPECT_THAT(input_state_model_->GetAdditionalQueryParams(),
+              testing::UnorderedElementsAre(testing::Pair("ntl", "1"),
+                                            testing::Pair("nem", "200")));
+
+  input_state_model_->SetActiveTool(omnibox::kUnspecifiedToolKey);
+  EXPECT_THAT(state.disabled_tools, testing::IsEmpty());
+  input_state_model_->SetActiveModel(kRegularModel);
+  EXPECT_THAT(state.disabled_tools, testing::ElementsAre(kNewTool));
 }
 
 TEST_F(InputStateModelTest, UpdateToolFromUrl) {
@@ -2217,6 +2271,33 @@ TEST_F(InputStateModelTest, SetIdentityStateUpdatesAllowedInputTypes) {
       testing::Not(testing::Contains(omnibox::InputType::INPUT_TYPE_DRIVE)));
 }
 
+TEST_F(InputStateModelTest, SetDrivePickerAvailableUpdatesAllowedInputTypes) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({omnibox::kComposeboxDriveContextMenuOption},
+                                {});
+
+  omnibox::SearchboxConfig config;
+  config.add_input_type_configs()->set_input_type(
+      omnibox::InputType::INPUT_TYPE_DRIVE);
+
+  auto model = std::make_unique<InputStateModel>(
+      session_handle_, config, GURL("https://www.google.com"),
+      /*is_off_the_record=*/false, /*is_signed_in=*/true,
+      /*browser_identity_matches_aim_identity=*/true);
+
+  EXPECT_THAT(model->GetInputState().allowed_input_types,
+              testing::Contains(omnibox::InputType::INPUT_TYPE_DRIVE));
+
+  model->SetDrivePickerAvailable(false);
+  EXPECT_THAT(
+      model->GetInputState().allowed_input_types,
+      testing::Not(testing::Contains(omnibox::InputType::INPUT_TYPE_DRIVE)));
+
+  model->SetDrivePickerAvailable(true);
+  EXPECT_THAT(model->GetInputState().allowed_input_types,
+              testing::Contains(omnibox::InputType::INPUT_TYPE_DRIVE));
+}
+
 TEST_F(InputStateModelTest, UpdatesSessionHandleCurrentUrl) {
   omnibox::SearchboxConfig config;
   GURL initial_url("https://www.google.com/search?q=initial&authuser=1");
@@ -2298,7 +2379,7 @@ class InputStateModelDynamicAimTest : public InputStateModelTest {
   bool WillFulfillInAim() {
     return input_state_model_->GetInputState().will_fulfill_in_aim;
   }
-  omnibox::ModelMode ActiveModel() {
+  omnibox::ModelKey ActiveModel() {
     return input_state_model_->GetInputState().active_model;
   }
 };
@@ -2383,26 +2464,78 @@ TEST_F(InputStateModelDynamicAimTest, AttachmentsRouteByMode) {
   EXPECT_TRUE(WillFulfillInAim());
 }
 
-TEST_F(InputStateModelDynamicAimTest, ServerSrpInputModeUsedWhenEnabled) {
+// Create Images with an image follows the SRP input mode and doesn't enter AI
+// Mode.
+TEST_F(InputStateModelDynamicAimTest, ImageGenWithImageStaysOnSrp) {
+  input_state_model_->EnableDynamicAimFulfillment();
+  input_state_model_->SetActiveTool(omnibox::ToolMode::TOOL_MODE_IMAGE_GEN);
+
+  // Default mode (single image).
+  SetInputs(/*images=*/1);
+  EXPECT_FALSE(WillFulfillInAim());
+  EXPECT_EQ(ActiveModel(), omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
+  EXPECT_EQ(input_state_model_->GetFulfillmentDecision().url_params,
+            (UrlParams{{"imgn", "1"}}));
+
+  // Removing the image stays on SRP.
+  SetInputs(/*images=*/0);
+  EXPECT_FALSE(WillFulfillInAim());
+  EXPECT_EQ(ActiveModel(), omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
+
+  // Two images aren't allowed on SRP, so they go to AIM.
+  SetInputs(/*images=*/2);
+  EXPECT_TRUE(WillFulfillInAim());
+  EXPECT_EQ(ActiveModel(), omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR);
+}
+
+// Tests that attachments the SRP input mode allows can go to SRP even while
+// the composition is in AI Mode.
+TEST_F(InputStateModelDynamicAimTest, CanAttachmentsGoToSrpIgnoresAiMode) {
+  input_state_model_->EnableDynamicAimFulfillment();
+  SetInputs(/*images=*/1);
+
+  input_state_model_->SetActiveModel(
+      omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR);
+
+  EXPECT_TRUE(WillFulfillInAim());
+  EXPECT_TRUE(input_state_model_->CanAttachmentsGoToSrp());
+}
+
+// Tests that attachments the SRP input mode doesn't allow can't go to SRP.
+TEST_F(InputStateModelDynamicAimTest, CanAttachmentsGoToSrpFollowsInputMode) {
   input_state_model_->EnableDynamicAimFulfillment();
 
-  // With use_server_input_rules disabled (default), server mode is ignored.
-  input_state_model_->SetServerSrpInputMode(SrpInputMode::kMultiImage);
-  EXPECT_EQ(input_state_model_->server_srp_input_mode(),
-            SrpInputMode::kMultiImage);
-  // Default Finch mode is single_image, so 2 images go to AIM.
+  SetInputs(/*images=*/2);
+  EXPECT_FALSE(input_state_model_->CanAttachmentsGoToSrp());
+
+  SetInputs(/*images=*/0, /*tabs=*/1);
+  EXPECT_FALSE(input_state_model_->CanAttachmentsGoToSrp());
+}
+
+// Tests that attachments can't go to SRP without dynamic AIM fulfillment, even
+// those the SRP input mode allows.
+TEST_F(InputStateModelDynamicAimTest,
+       CanAttachmentsGoToSrpFalseWithoutDynamicAimFulfillment) {
+  SetInputs(/*images=*/1);
+
+  EXPECT_FALSE(input_state_model_->CanAttachmentsGoToSrp());
+}
+
+TEST_F(InputStateModelDynamicAimTest, ServerSrpInputModeUsedByDefault) {
+  input_state_model_->EnableDynamicAimFulfillment();
+
+  // When server mode is unset, falls back to the hardcoded default
+  // (single_image), so 2 images go to AIM.
   SetInputs(/*images=*/2);
   EXPECT_TRUE(WillFulfillInAim());
 
-  // Enable use_server_input_rules:
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      omnibox::kDynamicAimFulfillment, {{"use_server_input_rules", "true"}});
-
-  // Clear model back to SRP mode with 2 images:
+  // With use_server_input_rules enabled by default, server mode kMultiImage
+  // is used and keeps 2 images on SRP once AI Mode is cleared.
+  input_state_model_->SetServerSrpInputMode(SrpInputMode::kMultiImage);
+  EXPECT_EQ(input_state_model_->server_srp_input_mode(),
+            SrpInputMode::kMultiImage);
   input_state_model_->SetActiveModel(
       omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
-  // Server mode is kMultiImage, so 2 images stay on SRP!
   EXPECT_FALSE(WillFulfillInAim());
   EXPECT_EQ(ActiveModel(), omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
 
@@ -2410,11 +2543,31 @@ TEST_F(InputStateModelDynamicAimTest, ServerSrpInputModeUsedWhenEnabled) {
   input_state_model_->SetServerSrpInputMode(SrpInputMode::kSingleImage);
   EXPECT_TRUE(WillFulfillInAim());
 
-  // If server mode is cleared (std::nullopt), falls back to Finch mode
-  // (single_image).
+  // If server mode is cleared (std::nullopt), falls back to Finch/hardcoded
+  // mode (single_image).
+  input_state_model_->SetServerSrpInputMode(std::nullopt);
   input_state_model_->SetActiveModel(
       omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
-  input_state_model_->SetServerSrpInputMode(std::nullopt);
+  EXPECT_TRUE(WillFulfillInAim());
+
+  // If server mode is unset while Finch srp_input_mode is set, falls back to
+  // the Finch srp_input_mode param.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        omnibox::kDynamicAimFulfillment, {{"srp_input_mode", "multi_image"}});
+    input_state_model_->SetActiveModel(
+        omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
+    EXPECT_FALSE(WillFulfillInAim());
+  }
+
+  // When use_server_input_rules is explicitly disabled, server mode is ignored.
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      omnibox::kDynamicAimFulfillment, {{"use_server_input_rules", "false"}});
+  input_state_model_->SetServerSrpInputMode(SrpInputMode::kMultiImage);
+  input_state_model_->SetActiveModel(
+      omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
   EXPECT_TRUE(WillFulfillInAim());
 }
 
@@ -2661,6 +2814,45 @@ TEST_F(InputStateModelDynamicAimTest, GetFulfillmentDecision) {
   decision = input_state_model_->GetFulfillmentDecision();
   EXPECT_TRUE(decision.will_fulfill_in_aim);
   EXPECT_EQ(decision.url_params, (UrlParams{{"udm", "50"}}));
+}
+
+TEST_F(InputStateModelTest, UpdateConfig_PopulatedToEmptyClearsState) {
+  omnibox::SearchboxConfig populated_config;
+  populated_config.mutable_rule_set();
+  populated_config.add_model_configs()->set_model(
+      omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR);
+  populated_config.add_tool_configs()->set_tool(
+      omnibox::ToolMode::TOOL_MODE_CANVAS);
+
+  auto model = std::make_unique<InputStateModel>(
+      session_handle_, populated_config, active_url_,
+      /*is_off_the_record=*/false, /*is_signed_in=*/false,
+      /*browser_identity_matches_aim_identity=*/false);
+  model->SetActiveTool(omnibox::ToolMode::TOOL_MODE_CANVAS);
+  ASSERT_TRUE(model->has_valid_config());
+  ASSERT_EQ(model->GetInputState().active_tool,
+            omnibox::ToolMode::TOOL_MODE_CANVAS);
+
+  int notify_count = 0;
+  base::CallbackListSubscription subscription =
+      model->Subscribe(base::BindRepeating(
+          [](int* count, const InputState&) { (*count)++; }, &notify_count));
+
+  // Transitioning from populated to empty clears tools and models.
+  omnibox::SearchboxConfig empty_config;
+  EXPECT_TRUE(model->UpdateConfig(empty_config));
+  EXPECT_EQ(1, notify_count);
+  EXPECT_FALSE(model->has_valid_config());
+  EXPECT_TRUE(model->GetInputState().allowed_tools.empty());
+  EXPECT_TRUE(model->GetInputState().allowed_models.empty());
+  EXPECT_EQ(model->GetInputState().active_tool,
+            omnibox::ToolMode::TOOL_MODE_UNSPECIFIED);
+  EXPECT_EQ(model->GetInputState().active_model,
+            omnibox::ModelMode::MODEL_MODE_UNSPECIFIED);
+
+  // A subsequent empty to empty update remains a no-op.
+  EXPECT_FALSE(model->UpdateConfig(empty_config));
+  EXPECT_EQ(1, notify_count);
 }
 
 }  // namespace contextual_search

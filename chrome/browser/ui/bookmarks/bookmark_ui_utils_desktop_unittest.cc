@@ -71,7 +71,7 @@ TEST_F(BookmarkUIUtilsTest, HasBookmarkURLs) {
   std::unique_ptr<BookmarkModel> model(
       bookmarks::TestBookmarkClient::CreateModel());
 
-  std::vector<raw_ptr<const BookmarkNode, DanglingUntriaged>> nodes;
+  std::vector<const BookmarkNode*> nodes;
 
   // This tests that |nodes| contains an URL.
   const BookmarkNode* page1 = model->AddURL(
@@ -97,7 +97,7 @@ TEST_F(BookmarkUIUtilsTest, HasBookmarkURLs) {
   // folder to create a two level hierarchy.
 
   // But first we have to remove the URL from |folder1|.
-  model->Remove(folder1->children().front().get(),
+  model->Remove(folder1->children().front(),
                 bookmarks::metrics::BookmarkEditSource::kOther, FROM_HERE);
 
   const BookmarkNode* subfolder1 = model->AddFolder(folder1, 0, u"Subfolder1");
@@ -110,7 +110,7 @@ TEST_F(BookmarkUIUtilsTest, HasBookmarkURLs) {
 TEST_F(BookmarkUIUtilsTest, HasBookmarkURLsAllowedInIncognitoMode) {
   std::unique_ptr<BookmarkModel> model(
       bookmarks::TestBookmarkClient::CreateModel());
-  std::vector<raw_ptr<const BookmarkNode, DanglingUntriaged>> nodes;
+  std::vector<const BookmarkNode*> nodes;
   const GURL history_page = GURL(chrome::kChromeUIHistoryURL);
 
   // This tests that |nodes| contains an disabled-in-incognito URL.
@@ -151,7 +151,7 @@ TEST_F(BookmarkUIUtilsTest, HasBookmarkURLsAllowedInIncognitoMode) {
   // folder to create a two level hierarchy.
 
   // But first we have to remove the URL from |folder1|.
-  model->Remove(folder1->children().front().get(),
+  model->Remove(folder1->children().front(),
                 bookmarks::metrics::BookmarkEditSource::kOther, FROM_HERE);
 
   const BookmarkNode* subfolder1 = model->AddFolder(folder1, 0, u"Subfolder1");

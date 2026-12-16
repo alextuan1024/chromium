@@ -11,10 +11,12 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyFloat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.Paint.FontMetrics;
 import android.text.TextPaint;
@@ -28,8 +30,8 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.chrome.R;
@@ -42,7 +44,8 @@ import org.chromium.components.tab_groups.TabGroupsFeatureMap;
 @RunWith(BaseRobolectricTestRunner.class)
 @DisableFeatures({TabGroupsFeatureMap.UPDATE_TAB_GROUP_COLORS})
 public class TitleBitmapFactoryUnitTest {
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     private static final int TAB_STRIP_HEIGHT_PX = 40;
     private static final float MAX_TEXT_HEIGHT = 100.f;
@@ -56,7 +59,6 @@ public class TitleBitmapFactoryUnitTest {
     private Context mContext;
     private TitleBitmapFactory mFactory;
     private int mFaviconDimension;
-    private int mMaxTitleWidth;
 
     @Before
     public void setup() {
@@ -66,9 +68,6 @@ public class TitleBitmapFactoryUnitTest {
         mFaviconDimension =
                 mContext.getResources()
                         .getDimensionPixelSize(R.dimen.compositor_tab_title_favicon_size);
-        mMaxTitleWidth =
-                mContext.getResources()
-                        .getDimensionPixelSize(R.dimen.compositor_tab_title_max_width);
         mFactory =
                 new TitleBitmapFactory(
                         mContext,
@@ -80,7 +79,6 @@ public class TitleBitmapFactoryUnitTest {
     public void testEnforceMaxTextHeight_AlreadyValid() {
         // Fake a valid text height.
         when(mTextPaint.getFontMetrics()).thenReturn(mFontMetrics);
-        when(mTextPaint.getTextSize()).thenReturn(VALID_TEXT_HEIGHT);
         mFontMetrics.bottom = VALID_TEXT_HEIGHT;
         mFontMetrics.top = 0.f;
 
@@ -199,22 +197,46 @@ public class TitleBitmapFactoryUnitTest {
 
     @Test
     public void testGetTabTitleBitmap_LongText() {
+        String truncatedTitle = "A".repeat(TitleBitmapFactory.MAX_NUM_TITLE_CHAR);
         String longTitle = "A".repeat(/* count= */ 2000);
+        Bitmap truncatedBitmap = mFactory.getTabTitleBitmap(truncatedTitle);
         Bitmap titleBitmap = mFactory.getTabTitleBitmap(longTitle);
         assertNotNull("Long tab title bitmap should not be null.", titleBitmap);
         assertEquals(
-                "Long tab title bitmap should be clamped to max title width.",
-                mMaxTitleWidth,
+                "Long tab title bitmap width should match the truncated prefix width.",
+                truncatedBitmap.getWidth(),
                 titleBitmap.getWidth());
+
+        // Exercise clamping to mMaxTitleWidth when MAX_NUM_TITLE_CHAR chars exceed mMaxTitleWidth.
+        int clampedMaxWidth = truncatedBitmap.getWidth() / 2;
+        assertTrue(
+                "Truncated bitmap width should exceed clampedMaxWidth.",
+                truncatedBitmap.getWidth() > clampedMaxWidth);
+        Context spyContext = spy(mContext);
+        Resources spyResources = spy(mContext.getResources());
+        when(spyContext.getResources()).thenReturn(spyResources);
+        when(spyResources.getDimensionPixelSize(R.dimen.compositor_tab_title_favicon_size))
+                .thenReturn(mFaviconDimension);
+        when(spyResources.getDimensionPixelSize(R.dimen.compositor_tab_title_max_width))
+                .thenReturn(clampedMaxWidth);
+        TitleBitmapFactory clampedFactory =
+                new TitleBitmapFactory(
+                        spyContext,
+                        /* incognito= */ false,
+                        /* tabStripHeightPx= */ TAB_STRIP_HEIGHT_PX);
+        Bitmap clampedBitmap = clampedFactory.getTabTitleBitmap(longTitle);
+        assertNotNull("Clamped tab title bitmap should not be null.", clampedBitmap);
+        assertEquals(
+                "Long tab title bitmap should be clamped to max title width.",
+                clampedMaxWidth,
+                clampedBitmap.getWidth());
     }
 
     @Test
     public void testGetGroupTitleBitmap() {
-        Token existingGroupId = new Token(/* high= */ 1L, /* low= */ 2L);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(existingGroupId)))
-                .thenReturn(true);
-        when(mTabModel.getTabGroupColor(TabGroupId.fromRawToken(existingGroupId)))
-                .thenReturn(TabGroupColorId.GREY);
+        TabGroupId existingGroupId = TabGroupId.generateNew();
+        when(mTabModel.containsTabGroup(existingGroupId)).thenReturn(true);
+        when(mTabModel.getTabGroupColor(existingGroupId)).thenReturn(TabGroupColorId.GREY);
 
         Bitmap groupBitmap =
                 mFactory.getGroupTitleBitmap(
@@ -222,9 +244,8 @@ public class TitleBitmapFactoryUnitTest {
         assertNotNull("Existing group title bitmap should not be null.", groupBitmap);
         assertTrue("Group title bitmap width should be positive.", groupBitmap.getWidth() > 0);
 
-        Token nonExistentGroupId = new Token(/* high= */ 3L, /* low= */ 4L);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(nonExistentGroupId)))
-                .thenReturn(false);
+        TabGroupId nonExistentGroupId = TabGroupId.generateNew();
+        when(mTabModel.containsTabGroup(nonExistentGroupId)).thenReturn(false);
 
         Bitmap missingGroupBitmap =
                 mFactory.getGroupTitleBitmap(
@@ -247,10 +268,9 @@ public class TitleBitmapFactoryUnitTest {
         Bitmap smallFavicon =
                 Bitmap.createBitmap(
                         mFaviconDimension / 2, mFaviconDimension / 2, Bitmap.Config.ARGB_8888);
-        Token groupId = new Token(/* high= */ 1L, /* low= */ 2L);
-        when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(groupId))).thenReturn(true);
-        when(mTabModel.getTabGroupColor(TabGroupId.fromRawToken(groupId)))
-                .thenReturn(TabGroupColorId.GREY);
+        TabGroupId groupId = TabGroupId.generateNew();
+        when(mTabModel.containsTabGroup(groupId)).thenReturn(true);
+        when(mTabModel.getTabGroupColor(groupId)).thenReturn(TabGroupColorId.GREY);
 
         Bitmap tabTitle1 = mFactory.getTabTitleBitmap("First Title");
         Bitmap favicon1 = mFactory.getFaviconBitmap(largeFavicon);
@@ -265,5 +285,19 @@ public class TitleBitmapFactoryUnitTest {
         assertNotNull(buttonText);
         assertNotNull(tabTitle2);
         assertNotNull(favicon2);
+    }
+
+    @Test
+    public void testGetTitleWidth_TruncatesBeforeMeasuring() {
+        String prefix = "A".repeat(TitleBitmapFactory.MAX_NUM_TITLE_CHAR);
+        String longTitle = prefix + "B".repeat(500);
+        assertEquals(
+                "Group title width should measure only the truncated prefix.",
+                mFactory.getTitleWidth(prefix),
+                mFactory.getTitleWidth(longTitle));
+        assertEquals(
+                "Button text width should measure only the truncated prefix.",
+                mFactory.getButtonTextWidth(prefix),
+                mFactory.getButtonTextWidth(longTitle));
     }
 }

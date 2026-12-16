@@ -31,6 +31,7 @@
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/increment_load_event_delay_count.h"
 #include "third_party/blink/renderer/core/dom/parser_content_policy.h"
+#include "third_party/blink/renderer/core/dom/tree_scope.h"
 #include "third_party/blink/renderer/core/editing/serializers/markup_formatter.h"
 #include "third_party/blink/renderer/core/editing/serializers/serialization.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
@@ -42,7 +43,7 @@
 #include "third_party/blink/renderer/core/svg/graphics/svg_image_chrome_client.h"
 #include "third_party/blink/renderer/core/xml/document_xslt.h"
 #include "third_party/blink/renderer/core/xml/parser/xml_document_parser.h"  // for parseAttributes()
-#include "third_party/blink/renderer/core/xml/parser/xml_document_parser_rs.h"  // for parseAttributesRust()
+#include "third_party/blink/renderer/core/xml/parser/xml_document_parser_rs.h"
 #include "third_party/blink/renderer/core/xml/xsl_style_sheet.h"
 #include "third_party/blink/renderer/core/xml/xslt_processor.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
@@ -51,6 +52,7 @@
 #include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_loader_options.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
 
 namespace blink {
 
@@ -122,6 +124,7 @@ CharacterData* ProcessingInstruction::CloneWithData(Document& factory,
 
 void ProcessingInstruction::DidChangeData() {
   attributes_dirty_ = true;
+  MaybeRegisterPatchMarker();
   bool was_xsl = is_xsl_;
   String href;
   String charset;
@@ -193,10 +196,27 @@ void ProcessingInstruction::ProcessAttributesIfNeeded() {
 bool ProcessingInstruction::ValidateAttributeName(
     const AtomicString& name,
     ExceptionState& exception_state) const {
-  if (!Document::IsValidAttributeLocalName(name)) {
+  const bool valid_name =
+      RuntimeEnabledFeatures::ProcessingInstructionXmlValidationEnabled()
+          ? MatchesXMLName(name)
+          : Document::IsValidAttributeLocalName(name);
+  if (!valid_name) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kInvalidCharacterError,
         StrCat({"Invalid attribute name: ", name}));
+    return false;
+  }
+  return true;
+}
+
+bool ProcessingInstruction::ValidateAttributeValue(
+    const AtomicString& value,
+    ExceptionState& exception_state) const {
+  if (RuntimeEnabledFeatures::ProcessingInstructionXmlValidationEnabled() &&
+      !MatchesXMLChars(value)) {
+    exception_state.ThrowDOMException(
+        DOMExceptionCode::kInvalidCharacterError,
+        StrCat({"Invalid attribute value: ", value}));
     return false;
   }
   return true;
@@ -227,6 +247,7 @@ bool ProcessingInstruction::hasAttribute(const AtomicString& name) {
 void ProcessingInstruction::SetAttribute(const AtomicString& name,
                                          const AtomicString& value) {
   DCHECK(ValidateAttributeName(name, ASSERT_NO_EXCEPTION));
+  DCHECK(ValidateAttributeValue(value, ASSERT_NO_EXCEPTION));
 
   ProcessAttributesIfNeeded();
   for (auto& pair : attributes_) {
@@ -252,11 +273,11 @@ void ProcessingInstruction::removeAttribute(const AtomicString& name) {
   }
 }
 
-void ProcessingInstruction::ToggleAttribute(const AtomicString& name,
+bool ProcessingInstruction::ToggleAttribute(const AtomicString& name,
                                             std::optional<bool> force,
                                             ExceptionState& exception_state) {
   if (!ValidateAttributeName(name, exception_state)) {
-    return;
+    return false;
   }
 
   const bool already_there = hasAttribute(name);
@@ -266,8 +287,10 @@ void ProcessingInstruction::ToggleAttribute(const AtomicString& name,
     if (!already_there) {
       SetAttribute(name, g_empty_atom);
     }
+    return true;
   } else {
     removeAttribute(name);
+    return false;
   }
 }
 
@@ -300,7 +323,24 @@ void ProcessingInstruction::UpdateDataFromAttributes() {
     builder.Append("\"");
   }
   SetDataFromAttributeChange(builder.ReleaseString());
+  MaybeRegisterPatchMarker();
   UpdateStylesheetIfNeeded();
+}
+
+const AtomicString& ProcessingInstruction::PatchMarkerName() {
+  if (target_ != "start" && target_ != "marker") {
+    return g_empty_atom;
+  }
+  static base::NoDestructor<AtomicString> kNamePseudoAttr(
+      AtomicString::FromLiteral<"name">());
+  return GetAttributeValue(*kNamePseudoAttr, g_empty_atom);
+}
+
+void ProcessingInstruction::MaybeRegisterPatchMarker() {
+  if (RuntimeEnabledFeatures::HTMLPatchingMarkerMapEnabled() &&
+      IsInTreeScope() && !PatchMarkerName().empty()) {
+    GetTreeScope().AddPatchMarker(*this);
+  }
 }
 
 bool ProcessingInstruction::IsXMLStylesheet() const {
@@ -464,9 +504,7 @@ void ProcessingInstruction::NotifyFinished(Resource* resource) {
     auto* parser_context = MakeGarbageCollected<CSSParserContext>(
         GetDocument(), style_resource->GetResponse().ResponseUrl(),
         style_resource->GetResponse().IsCorsSameOrigin(),
-        Referrer(style_resource->GetResponse().ResponseUrl(),
-                 style_resource->GetReferrerPolicy()),
-        style_resource->Encoding());
+        style_resource->GetReferrer(), style_resource->Encoding());
     if (style_resource->GetResourceRequest().IsAdResource()) {
       parser_context->SetIsAdRelated();
     }
@@ -504,6 +542,7 @@ void ProcessingInstruction::NotifyFinished(Resource* resource) {
 Node::InsertionNotificationRequest ProcessingInstruction::InsertedInto(
     ContainerNode& insertion_point) {
   CharacterData::InsertedInto(insertion_point);
+  MaybeRegisterPatchMarker();
   if (!insertion_point.isConnected()) {
     return kInsertionDone;
   }

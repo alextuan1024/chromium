@@ -17,7 +17,8 @@
 
 namespace zucchini {
 
-constexpr double kMismatchFatal = -std::numeric_limits<double>::infinity();
+inline constexpr double kMismatchFatal =
+    -std::numeric_limits<double>::infinity();
 
 class EncodedView;
 class EquivalenceSource;
@@ -89,11 +90,11 @@ class OffsetMapper {
   // needed for bounds checks and to handle dangling targets.
   // - From a list of |equivalences|, already sorted (by |src_offset|) and
   //   pruned, useful for tests.
-  OffsetMapper(std::deque<Equivalence>&& equivalences,
+  OffsetMapper(std::deque<Equivalence> equivalences,
                offset_t old_image_size,
                offset_t new_image_size);
   // - From a generator, useful for Zucchini-apply.
-  OffsetMapper(EquivalenceSource&& equivalence_source,
+  OffsetMapper(EquivalenceSource equivalence_source,
                offset_t old_image_size,
                offset_t new_image_size);
   // - From an EquivalenceMap that needs to be processed, useful for
@@ -101,6 +102,8 @@ class OffsetMapper {
   OffsetMapper(const EquivalenceMap& equivalence_map,
                offset_t old_image_size,
                offset_t new_image_size);
+  OffsetMapper(const OffsetMapper&) = delete;
+  OffsetMapper& operator=(const OffsetMapper&) = delete;
   ~OffsetMapper();
 
   size_t size() const { return equivalences_.size(); }
@@ -158,10 +161,12 @@ class EquivalenceMap {
   using const_iterator = std::vector<EquivalenceCandidate>::const_iterator;
 
   EquivalenceMap();
-  // Initializes the object with |equivalences|.
-  explicit EquivalenceMap(std::vector<EquivalenceCandidate>&& candidates);
-  EquivalenceMap(EquivalenceMap&&);
+  // Initializes the object with `candidates`.
+  explicit EquivalenceMap(std::vector<EquivalenceCandidate> candidates);
+  EquivalenceMap(EquivalenceMap&&) noexcept;
+  EquivalenceMap& operator=(EquivalenceMap&&) noexcept;
   EquivalenceMap(const EquivalenceMap&) = delete;
+  EquivalenceMap& operator=(const EquivalenceMap&) = delete;
   ~EquivalenceMap();
 
   // Finds relevant equivalences between |old_view| and |new_view|, using

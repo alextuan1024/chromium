@@ -15,7 +15,9 @@
 #include "base/compiler_specific.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted.h"
 #include "base/memory/sanitized_object.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list_types.h"
 #include "base/time/time.h"
@@ -53,19 +55,18 @@ class OmniboxEditModel {
   SANITIZED_OBJECT();
 
  public:
-  struct State {
+  struct State : public base::RefCounted<State> {
     State(bool user_input_in_progress,
-          const std::u16string& user_text,
-          const std::u16string& keyword,
-          const std::u16string& keyword_placeholder,
+          std::u16string user_text,
+          std::u16string keyword,
+          std::u16string keyword_placeholder,
           KeywordState keyword_state,
           metrics::OmniboxEventProto::KeywordModeEntryMethod
               keyword_mode_entry_method,
           OmniboxFocusState focus_state,
-          const AutocompleteInput& autocomplete_input);
-    State(const State& other);
+          AutocompleteInput autocomplete_input);
+    State(const State&) = delete;
     State& operator=(const State&) = delete;
-    ~State();
 
     bool user_input_in_progress;
     const std::u16string user_text;
@@ -76,6 +77,10 @@ class OmniboxEditModel {
         keyword_mode_entry_method;
     OmniboxFocusState focus_state;
     const AutocompleteInput autocomplete_input;
+
+   private:
+    friend class base::RefCounted<State>;
+    ~State();
   };
 
   // Intended for view code to update itself when the model changes. Most view
@@ -111,6 +116,10 @@ class OmniboxEditModel {
 
   void SetQueryContextualizerForTesting(
       std::unique_ptr<contextual_tasks::QueryContextualizer> contextualizer);
+  contextual_search::ContextualSearchSessionHandle*
+  GetOrCreateContextualSearchSessionHandleForTesting(Profile* profile) {
+    return GetOrCreateContextualSearchSessionHandle(profile);
+  }
 
   explicit OmniboxEditModel(OmniboxController* controller);
   OmniboxEditModel(const OmniboxEditModel&) = delete;
@@ -128,11 +137,11 @@ class OmniboxEditModel {
 
   // Returns the current state.  This assumes we are switching tabs, and changes
   // the internal state appropriately.
-  State GetStateForTabSwitch() const;
+  scoped_refptr<State> GetStateForTabSwitch() const;
 
   // Resets the tab state, then restores local state from |state|. |state| may
   // be nullptr if there is no saved state.
-  void RestoreState(const State* state);
+  void RestoreState(scoped_refptr<const State> state);
 
   // Returns the match for the current text. If the user has not edited the text
   // this is the match corresponding to the permanent text. Returns the
@@ -191,7 +200,7 @@ class OmniboxEditModel {
   bool user_input_in_progress() const { return user_input_in_progress_; }
   bool has_temporary_text() const { return has_temporary_text_; }
 
-  std::u16string user_text() const { return user_text_; }
+  const std::u16string& user_text() const { return user_text_; }
 
   // Returns true if the user has an uncommitted draft: non-empty user text, or
   // keyword mode, even with empty user text. In Full WebUI mode, a draft keeps
@@ -385,6 +394,14 @@ class OmniboxEditModel {
   // Accepts the current temporary text as the user text.
   void AcceptTemporaryTextAsUserText();
 
+  // Appends the current inline autocompletion, if any, to the user text, so
+  // that it's kept as part of the draft. Used by the Full WebUI omnibox on
+  // blur, whose text lives in the edit model rather than in a native textfield
+  // that keeps showing the autocompletion like `OmniboxViewViews` does.
+  // TODO(b/529782249): Remove this if the Full WebUI omnibox no longer relies
+  // on the edit model.
+  void AcceptInlineAutocompletionAsUserText();
+
   // Clears the current keyword.
   void ClearKeyword();
 
@@ -397,6 +414,20 @@ class OmniboxEditModel {
 
   // Clears additional text.
   void ClearAdditionalText();
+
+  // When the omnibox shows user text without inline autocompletion or
+  // temporary text, moving the caret beyond the text end will accept additional
+  // text if available. E.g. '123| - abc.com/123' would replace the omnibox text
+  // with the match's `fill_into_edit` as user text and return true. Doesn't
+  // rerun autocomplete, so the popup and its selection don't change. Otherwise,
+  // returns false and does nothing.
+  bool AcceptAdditionalText();
+
+  // Sets `text` as the user text, stopping autocomplete so that the matches,
+  // and the popup's selection, don't change. Unlike `SetUserText()`, keeps the
+  // keyword mode and the current match. Used to accept additional text. Doesn't
+  // update the view's text.
+  void SetUserTextKeepingMatches(const std::u16string& text);
 
   // Called when the view is gaining focus.  |control_down| is whether the
   // control key is down (at the time we're gaining focus).
@@ -547,6 +578,15 @@ class OmniboxEditModel {
                          bool reset_to_default = false,
                          bool force_update_ui = false,
                          bool native_update = true);
+
+  // Selects no match, e.g. when the Full WebUI omnibox moves its selection off
+  // the matches to a button like "+", which also shows the typed text without
+  // the temporary text or inline autocompletion. Unlike selecting
+  // `OmniboxPopupSelection::kNoMatch` with `SetPopupSelection()`, this keeps
+  // keyword mode, and works without results.
+  // TODO(b/529782249): Remove this if the Full WebUI omnibox no longer relies
+  // on the edit model.
+  void ClearPopupSelection();
 
   // Returns true if popup selection is on the initial line, which is usually
   // the default match (except in the no-default-match case).
@@ -723,7 +763,7 @@ class OmniboxEditModel {
 
   // An internal method to set the user text. Notably, this differs from
   // SetUserText because it does not change the user-input-in-progress state.
-  void InternalSetUserText(const std::u16string& text);
+  void InternalSetUserText(std::u16string text);
 
   // Conversion between user text and display text. User text is the text the
   // user has input. Display text is the text being shown in the edit. The
@@ -762,6 +802,11 @@ class OmniboxEditModel {
       std::u16string_view old_text,
       std::u16string_view new_text,
       size_t caret_position) const;
+
+  // Returns true if `match` is a featured agent extension match whose
+  // underlying extension was unloaded or lost agent/Incognito eligibility
+  // while the popup was open.
+  bool IsStaleFeaturedAgentExtensionMatch(const AutocompleteMatch& match) const;
 
   // Checks if a given character is a valid space character for accepting
   // keyword.
@@ -943,6 +988,11 @@ class OmniboxEditModel {
   // is used to restore the user's search terms upon a call to ClearKeyword().
   metrics::OmniboxEventProto::KeywordModeEntryMethod
       keyword_mode_entry_method_ = metrics::OmniboxEventProto::INVALID;
+
+  // True when keyword mode was entered from '@'-scoped text for a non-'@'
+  // keyword (e.g. '@myagent' -> 'myagent'), so ClearKeyword() restores the '@'
+  // prefix.
+  bool entered_keyword_with_at_prefix_ = false;
 
   // This is needed to properly update the SearchModel state when the user
   // presses escape.

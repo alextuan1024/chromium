@@ -9,7 +9,6 @@
 #include "base/scoped_observation.h"
 #include "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
 #include "content/public/browser/web_contents_observer.h"
-#include "url/gurl.h"
 
 namespace content {
 class NavigationHandle;
@@ -17,6 +16,7 @@ class NavigationHandle;
 
 namespace autofill {
 
+class AutofillOfferData;
 class AutofillOfferManager;
 class ContentAutofillClient;
 
@@ -43,15 +43,16 @@ class OfferNotificationHandler : public content::WebContentsObserver,
   void OnPaymentsDataChanged() override;
 
  protected:
-  // Returns whether the offer notification bubble is showing on the tab.
-  // Virtual for testing.
-  virtual bool IsOfferNotificationBubbleShowing() const;
+  // Returns the offer currently displayed in a showing notification bubble on
+  // the tab, or nullptr if no bubble is showing. Virtual for testing.
+  virtual const AutofillOfferData* GetShownBubbleOffer() const;
 
  private:
-  // Dismisses or updates the offer notification for the current page.
-  void UpdateOfferNotificationVisibility();
-
-  bool ValidOfferExistsForUrl(const GURL& url) const;
+  // Dismisses or updates the offer notification for the current page. When
+  // `preserve_showing_bubble` is true and the page's offer matches the
+  // currently shown bubble's offer, leaves the bubble open rather than
+  // collapsing it to its icon.
+  void UpdateOfferNotificationVisibility(bool preserve_showing_bubble = false);
 
   // Returns the browser context's offer manager. The handler is only created
   // if there is one.

@@ -261,7 +261,6 @@ component("views") {
     "controls/views_text_services_context_menu_base.h",
     "debug_utils.h",
     "deprecated_layout_immediately_pass_key.h",
-    "dialog_model_context_menu_controller.h",
     "drag_controller.h",
     "drag_utils.h",
     "event_monitor.h",
@@ -348,6 +347,7 @@ component("views") {
     "widget/native_widget_private.h",
     "widget/root_view.h",
     "widget/root_view_targeter.h",
+    "widget/scoped_widget.h",
     "widget/sublevel_manager.h",
     "widget/tooltip_manager.h",
     "widget/unique_widget_ptr.h",
@@ -356,6 +356,7 @@ component("views") {
     "widget/widget_delegate.h",
     "widget/widget_deletion_observer.h",
     "widget/widget_enumerator.h",
+    "widget/widget_guard.h",
     "widget/widget_observer.h",
     "widget/widget_removals_observer.h",
     "widget/widget_utils.h",
@@ -374,7 +375,6 @@ component("views") {
     "window/native_frame_view.h",
     "window/non_client_view.h",
     "window/window_button_order_provider.h",
-    "window/window_resources.h",
     "window/window_shape.h",
     "word_lookup_client.h",
   ]
@@ -516,7 +516,6 @@ component("views") {
     "controls/tree/tree_view_drawing_provider.cc",
     "controls/views_text_services_context_menu_base.cc",
     "debug_utils.cc",
-    "dialog_model_context_menu_controller.cc",
     "drag_utils.cc",
     "focus/external_focus_tracker.cc",
     "focus/focus_manager.cc",
@@ -584,6 +583,7 @@ component("views") {
     "widget/native_widget_private.cc",
     "widget/root_view.cc",
     "widget/root_view_targeter.cc",
+    "widget/scoped_widget.cc",
     "widget/sublevel_manager.cc",
     "widget/tooltip_manager.cc",
     "widget/unique_widget_ptr.cc",
@@ -593,6 +593,7 @@ component("views") {
     "widget/widget_delegate.cc",
     "widget/widget_deletion_observer.cc",
     "widget/widget_enumerator.cc",
+    "widget/widget_guard.cc",
     "widget/widget_utils.cc",
     "window/caption_button_layout_constants.cc",
     "window/client_view.cc",
@@ -793,6 +794,7 @@ component("views") {
       "//components/remote_cocoa/browser",
       "//ui/accelerated_widget_mac",
       "//ui/events:dom_keycode_converter",
+      "//ui/gfx:native_ui_types",
     ]
     frameworks = [
       "AppKit.framework",
@@ -1138,8 +1140,6 @@ source_set("test_support") {
     "test/mock_native_widget.h",
     "test/native_widget_factory.cc",
     "test/native_widget_factory.h",
-    "test/scoped_views_test_helper.cc",
-    "test/scoped_views_test_helper.h",
     "test/slider_test_api.cc",
     "test/slider_test_api.h",
     "test/test_layout_manager.cc",
@@ -1230,9 +1230,7 @@ source_set("test_support") {
       "test/desktop_test_views_delegate_mac.mm",
       "test/event_generator_delegate_mac.h",
       "test/event_generator_delegate_mac.mm",
-      "test/scoped_views_test_helper_cocoa.mm",
       "test/test_views_delegate_mac.mm",
-      "test/views_test_helper_mac.h",
       "test/views_test_helper_mac.mm",
       "test/widget_test_mac.mm",
     ]
@@ -1252,7 +1250,6 @@ source_set("test_support") {
       "test/desktop_test_views_delegate_aura.cc",
       "test/test_views_delegate_aura.cc",
       "test/views_test_helper_aura.cc",
-      "test/views_test_helper_aura.h",
       "test/widget_test_aura.cc",
     ]
     deps += [
@@ -1407,9 +1404,11 @@ test("views_unittests") {
     "widget/drop_helper_unittest.cc",
     "widget/native_widget_unittest.cc",
     "widget/root_view_unittest.cc",
+    "widget/scoped_widget_unittest.cc",
     "widget/sublevel_manager_unittest.cc",
     "widget/unique_widget_ptr_unittest.cc",
     "widget/widget_delegate_unittest.cc",
+    "widget/widget_guard_unittest.cc",
     "widget/widget_unittest.cc",
     "widget/widget_utils_unittest.cc",
     "window/default_frame_view_unittest.cc",
@@ -1474,6 +1473,8 @@ test("views_unittests") {
     "//ui/views/interaction:unit_tests",
     "//url",
   ]
+
+  data = [ "//tools/metrics/histograms/metadata/security/histograms.xml" ]
 
   data_deps = [
     "//testing/buildbot/filters:views_unittests_filters",
@@ -1569,6 +1570,8 @@ test("views_unittests") {
       "//components/remote_cocoa/app_shim:features",
       "//ui/accelerated_widget_mac",
     ]
+
+    deps += [ "//components/remote_cocoa/browser" ]
   }
 
   if (is_mac || enable_desktop_aura) {

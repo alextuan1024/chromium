@@ -8,9 +8,12 @@
 
 #include "media/base/media_switches.h"
 
+#include <stddef.h>
+
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/logging.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/strings/string_number_conversions.h"
 #include "build/build_config.h"
 #include "build/chromecast_buildflags.h"
@@ -369,10 +372,6 @@ namespace media {
 // Whether we should allow color space changes to flush AcceleratedVideoDecoder.
 BASE_FEATURE(kAVDColorSpaceChanges, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Controls whether AOM/VPX decoders should use the presentation thread type.
-BASE_FEATURE(kAomVpxUsePresentationThreadType,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 // Enables flash to be ducked by audio focus. This is enabled on Chrome OS which
 // has audio focus enabled.
 BASE_FEATURE(kAudioFocusDuckFlash,
@@ -398,7 +397,13 @@ const base::FeatureParam<base::TimeDelta>
 // Allows the AutoPictureInPictureTabHelper to automatically enter
 // picture-in-picture when a webpage is occluded by another window.
 BASE_FEATURE(kAutoPictureInPictureOnWindowOccluded,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+             base::FEATURE_ENABLED_BY_DEFAULT
+#else
+             base::FEATURE_DISABLED_BY_DEFAULT
+#endif
+);
 
 // Enables showing auto picture-in-picture permission details in page info.
 BASE_FEATURE(kAutoPictureInPicturePageInfoDetails,
@@ -406,10 +411,6 @@ BASE_FEATURE(kAutoPictureInPicturePageInfoDetails,
 
 // Enables Happiness Tracking Surveys for Auto Picture-in-Picture.
 BASE_FEATURE(kAutoPictureInPictureSurveys, base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Allows media to autoplay without a user gesture if the site has been
-// granted microphone or camera permissions.
-BASE_FEATURE(kAutoplayBypassForMicCamera, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Whether we should show a setting to disable autoplay policy.
 BASE_FEATURE(kAutoplayDisableSettings, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -471,6 +472,17 @@ BASE_FEATURE(kCdmProcessPriorityElevation, base::FEATURE_ENABLED_BY_DEFAULT);
 // Elevates the CDM service process' main thread priority to improve media
 // playback performance.
 BASE_FEATURE(kCdmThreadPriorityElevation, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Controls VP8 support for protected media in software-secure CDMs.
+// Owner: vpasupathy@chromium.org.
+// TODO(crbug.com/580550100): Keep until it can be safely removed; see bug for
+// details.
+BASE_FEATURE(kCdmVp8Support,
+#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
 
 // Safety switch to allow us to revert to the previous behavior of using the
 // cached bounds when the permission prompt is visible. If this feature is
@@ -563,6 +575,11 @@ BASE_FEATURE(kEncryptedMediaOcclusionTracking,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN)
 
+// Applies W3C EME section 7.6 media element restrictions to audio accessible
+// to script (WebAudio and element capture).
+BASE_FEATURE(kEncryptedMediaWebAudioRestriction,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Enables extended video bitstream validation for H.264 and H.265.
 BASE_FEATURE(kExtendedVideoBitstreamValidation,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -578,7 +595,7 @@ const base::FeatureParam<std::string> kMediaFoundationClearKeyCdmPathForTesting{
 // When enabled, URLProvisionFetcher is hardened against SSRF and OOM by
 // restricting requests and redirects to HTTPS POST, and enforcing a maximum
 // response size.
-BASE_FEATURE(kHardenUrlProvisionFetcher, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kHardenUrlProvisionFetcher, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Prevents UrlProvisionFetcher from making a provisioning request. If
 // specified, any provisioning request made will not be sent to the provisioning
@@ -717,6 +734,21 @@ BASE_FEATURE(kHeadlessCaptionEarlyStart, base::FEATURE_DISABLED_BY_DEFAULT);
 // Controls headless Live Caption experiment, which is likely unstable.
 BASE_FEATURE(kHeadlessLiveCaption, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Killswitch for enforcing HLS manifest MIME type and X-Content-Type-Options:
+// nosniff checks (crbug.com/590071819).
+BASE_FEATURE(kHlsEnforceManifestMimeAndNosniff,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Killswitch for rejecting tainted cross-origin HLS manifests and defaulting
+// unspecified HLS fetches to CORS anonymous (crbug.com/590071819).
+BASE_FEATURE(kHlsRestrictCrossOriginManifests,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Killswitch for rendering IAMF to the stream's channel layout when the sink
+// prefers the stream layout (e.g. WebAudio MediaElementAudioSourceNode).
+// Owner: lowkey@chromium.org. Expiry: M164.
+BASE_FEATURE(kIamfWebAudioStreamLayout, base::FEATURE_ENABLED_BY_DEFAULT);
+
 // Enables the internal Media Session logic without enabling the Media Session
 // service.
 BASE_FEATURE(kInternalMediaSession,
@@ -749,6 +781,18 @@ BASE_FEATURE(kLiveCaptionLogFlickerRate, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enable or disable Live Caption from the right click menu.
 BASE_FEATURE(kLiveCaptionRightClick, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Enables scrollability in Live Caption. Owner: evliu@google.com,
+// see crbug.com/413733359.
+BASE_FEATURE(kLiveCaptionScrollable, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Maximum number of lines retained in the Live Caption bubble when
+// scrollability is enabled.
+BASE_FEATURE_PARAM(size_t,
+                   kLiveCaptionScrollableMaxLines,
+                   &kLiveCaptionScrollable,
+                   "live_caption_scrollable_max_lines",
+                   250);
+
 // Enable speech recognition model LLM integration for Live Caption.
 BASE_FEATURE(kLiveCaptionSpeechRecognitionSmallExpertModel,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -771,11 +815,6 @@ BASE_FEATURE(kLiveCaptionWebAudio, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kLogSodaLoadFailures,
              "kLogSodaLoadFailures",
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Killswitch for applying leading empty edit list entries in MP4 MSE streams
-// (crbug.com/537235698).
-// TODO(crbug.com/537235698): Remove after M159 reaches stable.
-BASE_FEATURE(kMP4ApplyEmptyEditList, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kMP4TimedMetadataTrack, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -976,6 +1015,12 @@ BASE_FEATURE(kSpeakerChangeDetection, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // CanPlayThrough issued according to standard.
 BASE_FEATURE(kSpecCompliantCanPlayThrough, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Switches to the CDM's required renderer via a pipeline restart when SetCdm()
+// is called after a different renderer is already active (e.g. clear playback
+// transitioning to encrypted playback). Owner: xhwang@chromium.org.
+// TODO(b/591221182): Remove in M166 once stable.
+BASE_FEATURE(kSwitchRendererOnLateSetCdm, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables the Unified Autoplay policy by overriding the platform's default
 // autoplay policy.
@@ -1316,9 +1361,6 @@ BASE_FEATURE(kMediaCodecBlockModelOutput, base::FEATURE_DISABLED_BY_DEFAULT);
 // Kill switch for removing idiosyncratic use of MediaCodec color APIs.
 BASE_FEATURE(kMediaCodecColorSpaceCleanup, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Allow selection of low latency decoders in low delay mode.
-BASE_FEATURE(kMediaCodecLowDelayMode, base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Enables MediaDrmBridge to call into MediaDrm API to query HDCP Status to
 // support the CDM API GetStatusForPolicy.
 BASE_FEATURE(kMediaDrmGetStatusForPolicy, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1345,12 +1387,21 @@ BASE_FEATURE(kMediaDrmPreprovisioningAtStartup,
 // that it can be disabled for WebView as separate processes are not allowed.
 BASE_FEATURE(kMediaDrmQueryInSeparateProcess, base::FEATURE_ENABLED_BY_DEFAULT);
 
+// Enables passing raw CENC initData (concatenated 'pssh' boxes) directly to
+// MediaDrm in session creation (e.g. for embedded keys in the PSSH to support
+// key rotation) when supported by the platform CDM.
+BASE_FEATURE(kMediaDrmRawCencInitData, base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Allows setting SVC bitrate layers for NdkVideoEncodeAccelerator.
 BASE_FEATURE(kNdkVideoEncodeAcceleratorBitrateLayering,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Allows native temporal layer ID retrieval for NdkVideoEncodeAccelerator.
 BASE_FEATURE(kNdkVideoEncodeAcceleratorNativeSvc,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Deduplicate media notification updates and skip redundant delayed hide tasks.
+BASE_FEATURE(kOptimizeMediaNotificationUpdatesAndroid,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Pause media when headphones are unplugged or an external audio device
@@ -1375,6 +1426,11 @@ BASE_FEATURE(kSkipMediaCodecReallocation, base::FEATURE_ENABLED_BY_DEFAULT);
 // arguments for tests after M154.
 BASE_FEATURE(kStrictMediaCodecAudioDecoderSupport,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Allows CodecWrapper input queueing and output dequeueing to run without
+// holding CodecWrapper's lock on Android S+ (API 31+).
+BASE_FEATURE(kUnlockCodecWrapperAroundMediaCodecCalls,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Allow the video decoder (MediaCodecVideoDecoder) to query the MediaCrypto
 // object with a mime type to see if a secure decoder component is required.
@@ -1463,10 +1519,6 @@ BASE_FEATURE(kV4L2H264TemporalLayerHWEncoding,
 #endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_FUCHSIA)
-// TODO(b:502631767): Remove this flag once the migration is done.
-// Enables migration of CDM storage path to use SHA256.
-BASE_FEATURE(kFuchsiaCdmStoragePathMigration, base::FEATURE_ENABLED_BY_DEFAULT);
-
 // Enables use of Fuchsia's Mediacodec service for encoding.
 BASE_FEATURE(kFuchsiaMediacodecVideoEncoder, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -1524,10 +1576,29 @@ BASE_FEATURE(kCastStreamingMacHardwareH264, base::FEATURE_ENABLED_BY_DEFAULT);
 // compatible AirPods (Off, Fixed, Head Tracking).
 BASE_FEATURE(kMacAVFoundationPlayback, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Gates caching macOS native screen-capture picker sessions across repeated
+// captures via `content::desktop_capture::RetainNativeScreenCaptureSession()`.
+// Tracked under crbug.com/575410002; remove once caching has launched.
+BASE_FEATURE(kMacNativeScreenCapturePickerSessionCache,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Upper bound on the idle timeout that `NativeScreenCapturePickerMac` grants
+// to a retained capture session. Longer requests are clamped to this value;
+// non-positive or infinite values fall back to the default.
+const base::FeatureParam<base::TimeDelta>
+    kMacNativeScreenCapturePickerSessionCacheMaxIdleTimeout{
+        &kMacNativeScreenCapturePickerSessionCache, "max_idle_timeout",
+        base::Hours(8)};
+
 // Use the built-in MacOS screen-sharing picker (SCContentSharingPicker). This
 // flag will only use the built-in picker on macOS 26.4 and later due to OS
 // issues in earlier versions.
 BASE_FEATURE(kUseSCContentSharingPicker, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Lets VideoToolbox decode AV1 streams with multiple spatial layers (WebRTC
+// SVC, e.g. L2T2 or L3T3) instead of falling back to software decoding.
+BASE_FEATURE(kVideoToolboxAV1SpatialLayerDecoding,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 #endif  // BUILDFLAG(IS_MAC)
 

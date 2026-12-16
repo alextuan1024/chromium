@@ -15,6 +15,7 @@
 #include <numeric>
 #include <optional>
 #include <queue>
+#include <ranges>
 #include <set>
 #include <string>
 #include <tuple>
@@ -73,6 +74,7 @@
 #include "components/omnibox/browser/most_visited_sites_provider.h"
 #include "components/omnibox/browser/omnibox_field_trial.h"
 #include "components/omnibox/browser/omnibox_log.h"
+#include "components/omnibox/browser/omnibox_pref_names.h"
 #include "components/omnibox/browser/omnibox_prefs.h"
 #include "components/omnibox/browser/on_device_head_provider.h"
 #include "components/omnibox/browser/open_tab_provider.h"
@@ -91,6 +93,7 @@
 #include "components/omnibox/common/omnibox_feature_configs.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/open_from_clipboard/clipboard_recent_content.h"
+#include "components/prefs/pref_service.h"
 #include "components/search_engines/search_engine_type.h"
 #include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_service.h"
@@ -110,7 +113,6 @@
 #include "url/url_util.h"
 
 #if !BUILDFLAG(IS_IOS)
-#include "components/omnibox/browser/actions/history_clusters_action.h"
 #include "components/omnibox/browser/geolocation_header_service.h"
 #include "components/omnibox/browser/history_cluster_provider.h"
 #include "components/open_from_clipboard/clipboard_recent_content_generic.h"
@@ -530,11 +532,7 @@ int AutocompleteController::ApplyPiecewiseScoringTransform(
     double ml_score,
     std::vector<std::pair<double, int>> break_points) {
   // Start and end points for the line segment whose domain contains `ml_score`.
-  std::pair<double, int> start;
-  std::pair<double, int> end;
-  for (size_t i = 0; i < break_points.size() - 1; i++) {
-    start = break_points[i];
-    end = break_points[i + 1];
+  for (auto [start, end] : std::views::pairwise(break_points)) {
     if (ml_score <= end.first) {
       double m = (end.second - start.second) / (end.first - start.first);
       double b = end.second - m * end.first;
@@ -819,7 +817,7 @@ void AutocompleteController::Stop(AutocompleteStopReason stop_reason) {
   // not completed, and therefore has not been logged yet, will log it now.
   // Likewise, if the providers have not completed, and therefore have not been
   // logged yet, will log them now.
-  metrics_.OnStop();
+  metrics_.OnStop(stop_reason);
 
   for (const auto& provider : providers_) {
     provider->Stop(stop_reason);
@@ -830,11 +828,11 @@ void AutocompleteController::Stop(AutocompleteStopReason stop_reason) {
   UpdateResult(UpdateType::kStop);
   CancelNotifyChangedRequest();
 
-  const bool non_empty_result =
-      !published_result_.empty() || published_result_.has_contextual_chips();
+  const bool popup_may_be_open = !published_result_.empty() ||
+                                 published_result_.show_popup_without_matches();
   if (stop_reason == AutocompleteStopReason::kClobbered) {
     internal_result_.Reset();
-    if (non_empty_result) {
+    if (popup_may_be_open) {
       // Pass `notify_default_match` as false to clear only the popup and not
       // the edit. Passing true would, e.g., discard the selected suggestion
       // when closing the omnibox.
@@ -1660,6 +1658,8 @@ void AutocompleteController::UpdateResult(UpdateType update_type,
   const bool mia_enabled =
       AimEligibilityService::IsAimAllowedByPolicy(provider_client_->GetPrefs());
   const bool is_incognito = provider_client_->IsOffTheRecord();
+  const bool can_show_mobile_contextual_suggestions =
+      CanShowMobileContextualSuggestions();
 
   if (update_type == UpdateType::kSyncPass ||
       update_type == UpdateType::kAsyncPass ||
@@ -1667,7 +1667,8 @@ void AutocompleteController::UpdateResult(UpdateType update_type,
     internal_result_.SortAndCull(
         input_, template_url_service_, triggered_feature_service_,
         is_lens_active, can_show_contextual_suggestions, mia_enabled,
-        is_incognito, old_result.default_match_to_preserve);
+        is_incognito, old_result.default_match_to_preserve,
+        can_show_mobile_contextual_suggestions);
     internal_result_.TransferOldMatches(input_,
                                         &old_result.matches_to_transfer);
   }
@@ -1675,7 +1676,8 @@ void AutocompleteController::UpdateResult(UpdateType update_type,
   internal_result_.SortAndCull(
       input_, template_url_service_, triggered_feature_service_, is_lens_active,
       can_show_contextual_suggestions, mia_enabled, is_incognito,
-      old_result.default_match_to_preserve);
+      old_result.default_match_to_preserve,
+      can_show_mobile_contextual_suggestions);
 
   if (update_type == UpdateType::kSyncPass) {
     StartExpireTimer();
@@ -1683,13 +1685,14 @@ void AutocompleteController::UpdateResult(UpdateType update_type,
   }
 
   PostProcessMatches();
-  // TODO (crbug.com/555355466): Refactor or remove this logic when we remove
-  // OB simplification code paths.
+  // Lets the popup show without matches for AskG chips or the "+" button.
+  // The "Show AI Mode button" setting also controls the "+" button. Cleared
+  // with the result, so the popup then closes.
   const auto* client = autocomplete_provider_client();
-  internal_result_.set_has_contextual_chips(
-      client->IsOmniboxNextAimPopupEnabled() &&
-      (client->IsLensEnabled() || client->IsAskGShowChipEnabled() ||
-       can_show_contextual_suggestions));
+  internal_result_.set_show_popup_without_matches(
+      client->IsAskGShowChipEnabled() ||
+      (client->IsOmniboxNextAimPopupEnabled() &&
+       client->GetPrefs()->GetBoolean(omnibox::kShowAiModeOmniboxButton)));
 
   bool default_match_changed = CheckWhetherDefaultMatchChanged(
       old_result.last_default_match,
@@ -1976,6 +1979,47 @@ void AutocompleteController::UpdateAssociatedKeywords(
   // keyword on different matches.
   std::set<std::u16string> added_keywords;
 
+  const bool featured_agent_extension_search_enabled =
+      base::FeatureList::IsEnabled(omnibox::kFeaturedAgentExtensionSearch);
+  auto is_builtin_or_policy_featured = [](const TemplateURL* turl) {
+    return turl && (turl->starter_pack_id() !=
+                        template_url_starter_pack_data::StarterPackId::kNone ||
+                    turl->featured_by_policy());
+  };
+  auto get_featured_agent_extension_turl =
+      [&](const AutocompleteMatch& match) -> const TemplateURL* {
+    return FeaturedSearchProvider::GetFeaturedAgentExtensionTemplateURL(
+        match, template_url_service_, provider_client_.get());
+  };
+
+  std::set<std::u16string> featured_agent_extension_keywords;
+  if (featured_agent_extension_search_enabled) {
+    // Prune any stale featured agent extension matches whose underlying
+    // extension unloaded or lost eligibility before an async pass, so no
+    // `kFeaturedAgentExtensionSearch` match survives without a valid engine.
+    result->EraseMatchesWhere([&](const AutocompleteMatch& match) {
+      return AutocompleteMatch::IsFeaturedAgentExtensionSearchType(
+                 match.type) &&
+             get_featured_agent_extension_turl(match) == nullptr;
+    });
+
+    // Collect both the '@'-scoped display keywords and underlying extension
+    // keywords owned by surviving featured agent extension matches in `result`
+    // so non-featured matches do not attach a competing keyword chip or
+    // collide on `added_keywords`.
+    for (const AutocompleteMatch& match : *result) {
+      if (AutocompleteMatch::IsFeaturedAgentExtensionSearchType(match.type)) {
+        featured_agent_extension_keywords.insert(match.fill_into_edit);
+        featured_agent_extension_keywords.insert(match.keyword);
+      }
+    }
+  }
+  auto is_superseded_by_featured_agent_extension =
+      [&](const TemplateURL* turl) {
+        return turl &&
+               featured_agent_extension_keywords.contains(turl->keyword());
+      };
+
   auto add_keyword = [&](AutocompleteMatch& match,
                          const std::u16string& keyword) {
     // There shouldn't be duplicate keywords.
@@ -2016,14 +2060,31 @@ void AutocompleteController::UpdateAssociatedKeywords(
       continue;
     }
 
+    // Featured keyword matches should always have their corresponding keyword
+    // or they won't work. Check before `input_turl` so a custom engine owning
+    // a prefix of the featured keyword cannot hijack the featured row.
+    if (AutocompleteMatch::IsFeaturedSearchType(match.type)) {
+      // Surviving `kFeaturedAgentExtensionSearch` matches were validated above;
+      // use `match.keyword` directly since `match.fill_into_edit` may carry a
+      // display '@' prefix.
+      if (AutocompleteMatch::IsFeaturedAgentExtensionSearchType(match.type)) {
+        add_keyword(match, match.keyword);
+        continue;
+      }
+      const TemplateURL* match_turl = keyword_provider_->GetTemplateUrlForText(
+          match.fill_into_edit, template_url_service_);
+      CHECK(match_turl);
+      add_keyword(match, match_turl->keyword());
+      continue;
+    }
+
     // When the input text matches a keyword, even if the match inline-
     // autocompletes to a different keyword, offer tab-to-search keyword hint
-    // on the match, except for starter packed keywords or those featured by
-    // policy.
+    // on the match, except for starter packed keywords, those featured by
+    // policy, or keywords superseded by a featured agent extension match.
     if (input_turl && !added_keywords.count(input_turl->keyword()) &&
-        input_turl->starter_pack_id() ==
-            template_url_starter_pack_data::StarterPackId::kNone &&
-        !input_turl->featured_by_policy()) {
+        !is_builtin_or_policy_featured(input_turl) &&
+        !is_superseded_by_featured_agent_extension(input_turl)) {
       add_keyword(match, input_turl->keyword());
       continue;
     }
@@ -2032,19 +2093,10 @@ void AutocompleteController::UpdateAssociatedKeywords(
     const TemplateURL* match_turl = keyword_provider_->GetTemplateUrlForText(
         match.fill_into_edit, template_url_service_);
 
-    // Featured keyword matches should always have their corresponding keyword
-    // or they won't work.
-    if (AutocompleteMatch::IsFeaturedSearchType(match.type)) {
-      CHECK(match_turl);
-      add_keyword(match, match_turl->keyword());
-      continue;
-    }
-
     // Add keyword hints for non-featured keyword matches.
     if (match_turl && !added_keywords.count(match_turl->keyword()) &&
-        match_turl->starter_pack_id() ==
-            template_url_starter_pack_data::StarterPackId::kNone &&
-        !match_turl->featured_by_policy()) {
+        !is_builtin_or_policy_featured(match_turl) &&
+        !is_superseded_by_featured_agent_extension(match_turl)) {
       add_keyword(match, match_turl->keyword());
     }
   }
@@ -2355,13 +2407,43 @@ void AutocompleteController::UpdateShownInSession(AutocompleteResult* result) {
     return;
   }
 
+  const bool is_mobile_contextual_ask_in_ai_mode =
+      ShouldSuppressOpenLensActionMetrics();
   for (auto& match : *result) {
-    result->set_suggestions_shown_in_session(input_.IsZeroSuggest(), match);
+    result->set_suggestions_shown_in_session(
+        input_.IsZeroSuggest(), match, is_mobile_contextual_ask_in_ai_mode);
   }
 
   for (auto& match : *result) {
     match.session = result->session();
   }
+}
+
+bool AutocompleteController::CanShowMobileContextualSuggestions() const {
+  if (!input_.IsZeroSuggest() || input_.omit_asynchronous_matches() ||
+      !provider_client_ || provider_client_->IsOffTheRecord() ||
+      !OmniboxFieldTrial::IsMobileContextualSuggestionsEligible(
+          input_.current_page_classification(), template_url_service_)) {
+    return false;
+  }
+  const bool is_lens_active =
+      !provider_client_->AreLensEntrypointsVisible() &&
+      !provider_client_->CanOpenCoBrowsePanelWithoutLens() &&
+      !provider_client_->CanFulfillContextualSuggestionsWithoutLens();
+  return !is_lens_active &&
+         (provider_client_->IsLensEnabled() ||
+          provider_client_->CanFulfillContextualSuggestionsWithoutLens()) &&
+         provider_client_->ShouldSendContextualUrlSuggestParam();
+}
+
+bool AutocompleteController::ShouldSuppressOpenLensActionMetrics() const {
+  return input_.IsZeroSuggest() && !input_.omit_asynchronous_matches() &&
+         OmniboxFieldTrial::IsMobileContextualSuggestionsEligible(
+             input_.current_page_classification(), template_url_service_) &&
+         provider_client_ && !provider_client_->IsOffTheRecord() &&
+         omnibox_feature_configs::MobileContextualSuggestions::Get()
+                 .AskShortcutLimit() > 0 &&
+         provider_client_->CanOpenCoBrowsePanelWithoutLens();
 }
 
 void AutocompleteController::UpdateTailSuggestPrefix(

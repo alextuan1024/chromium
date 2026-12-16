@@ -7,22 +7,24 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
-#include <algorithm>
+#include <concepts>
 #include <type_traits>
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/raw_span.h"
+#include "base/numerics/safe_conversions.h"
+#include "base/types/to_address.h"
 #include "components/zucchini/algorithm.h"
 
 namespace zucchini {
 
 // Describes a region within a buffer, with starting offset and size.
 struct BufferRegion {
-  bool operator==(const BufferRegion& other) const = default;
+  friend bool operator==(const BufferRegion&, const BufferRegion&) = default;
 
   // The region data are stored as |offset| and |size|, but often it is useful
   // to represent it as an interval [lo(), hi()) = [offset, offset + size).

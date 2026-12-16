@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "base/i18n/number_formatting.h"
 #include "base/json/json_reader.h"
 #include "base/lazy_instance.h"
+#include "base/notreached.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "build/build_config.h"
@@ -29,6 +31,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/printing/background_printing_manager.h"
 #include "chrome/browser/printing/prefs_util.h"
+#include "chrome/browser/printing/print_attribution.h"
 #include "chrome/browser/printing/print_error_dialog.h"
 #include "chrome/browser/printing/print_job_manager.h"
 #include "chrome/browser/printing/print_preview_dialog_controller.h"
@@ -38,6 +41,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/browser/ui/pdf/edit_pdf_cuj_controller.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/webui/print_preview/pdf_printer_handler.h"
 #include "chrome/browser/ui/webui/print_preview/policy_settings.h"
@@ -71,6 +75,7 @@
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/icu/source/i18n/unicode/ulocdata.h"
 #include "ui/shell_dialogs/selected_file_info.h"
+#include "url/origin.h"
 
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
 #include "chrome/browser/enterprise/data_protection/print_utils.h"
@@ -118,6 +123,24 @@ mojom::PrinterType GetPrinterTypeForUserAction(UserActionBuckets user_action) {
     default:
       NOTREACHED();
   }
+}
+
+bool IsPrintInitiatedUserAction(UserActionBuckets user_action) {
+  switch (user_action) {
+    case UserActionBuckets::kPrintToPrinter:
+    case UserActionBuckets::kPrintWithExtension:
+    case UserActionBuckets::kOpenInMacPreview:
+    case UserActionBuckets::kPrintToPdf:
+    case UserActionBuckets::kPrintToGoogleDriveCros:
+      return true;
+    case UserActionBuckets::kCancel:
+    case UserActionBuckets::kFallbackToAdvancedSettingsDialog:
+    case UserActionBuckets::kPreviewFailed:
+    case UserActionBuckets::kPreviewStarted:
+    case UserActionBuckets::kInitiatorClosed:
+      return false;
+  }
+  NOTREACHED();
 }
 
 // Dictionary Fields for Print Preview initial settings. Keep in sync with
@@ -610,6 +633,8 @@ void PrintPreviewHandler::HandleGetPreview(const base::ListValue& args) {
   RenderFrameHost* rfh = manager ? manager->print_preview_rfh() : nullptr;
   if (!rfh) {
     ReportUserActionHistogram(UserActionBuckets::kInitiatorClosed);
+    print_preview_ui()->RecordCujOutcome(
+        PrintPreviewUI::CujOutcome::kInitiatorClosed);
     print_preview_ui()->OnClosePrintPreviewDialog();
     return;
   }
@@ -622,15 +647,34 @@ void PrintPreviewHandler::HandleGetPreview(const base::ListValue& args) {
   // confident it won't be triggered.
   DCHECK(display_header_footer_opt);
   if (display_header_footer_opt.value_or(false)) {
-    settings.Set(kSettingHeaderFooterTitle, initiator->GetTitle());
+    const bool is_same_origin = rfh->GetLastCommittedOrigin().IsSameOriginWith(
+        initiator->GetPrimaryMainFrame()->GetLastCommittedOrigin());
+    // Avoid leaking the initiator's title to a cross-origin subframe renderer.
+    settings.Set(kSettingHeaderFooterTitle,
+                 is_same_origin ? std::u16string_view(initiator->GetTitle())
+                                : std::u16string_view());
 
+    std::u16string footer_url;
     GURL::Replacements url_sanitizer;
     url_sanitizer.ClearUsername();
     url_sanitizer.ClearPassword();
-    const GURL& initiator_url = initiator->GetLastCommittedURL();
-    settings.Set(kSettingHeaderFooterURL,
-                 url_formatter::FormatUrl(
-                     initiator_url.ReplaceComponents(url_sanitizer)));
+    if (is_same_origin) {
+      // Use the attributed tab's URL when printing a non-tab `WebContents`
+      // associated with a tab; leave the URL empty if the attributed tab is
+      // gone.
+      if (WebContents* attribution_contents =
+              GetPrintAttributionContents(*initiator)) {
+        footer_url = url_formatter::FormatUrl(
+            attribution_contents->GetLastCommittedURL().ReplaceComponents(
+                url_sanitizer));
+      }
+    } else {
+      // Avoid leaking the top-level initiator's URL to a cross-origin
+      // subframe's renderer process by using `rfh`'s own URL instead.
+      footer_url = url_formatter::FormatUrl(
+          rfh->GetLastCommittedURL().ReplaceComponents(url_sanitizer));
+    }
+    settings.Set(kSettingHeaderFooterURL, std::move(footer_url));
   }
 
   VLOG(1) << "Print preview request start";
@@ -691,6 +735,14 @@ void PrintPreviewHandler::HandleDoPrint(const base::ListValue& args) {
   }
   ReportUserActionHistogram(user_action);
 
+  // System dialog fallback on Windows is tracked via PrintPreview.UserAction
+  // only (not as CUJ completion or abandonment). Record it as the CUJ
+  // outcome so subsequent dialog teardown does not emit Cancel.
+  if (user_action == UserActionBuckets::kFallbackToAdvancedSettingsDialog) {
+    print_preview_ui()->RecordCujOutcome(
+        PrintPreviewUI::CujOutcome::kSystemDialogFallback);
+  }
+
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
   std::string device_name = *settings.FindString(kSettingDeviceName);
 
@@ -740,7 +792,9 @@ void PrintPreviewHandler::OnVerdictByEnterprisePolicy(
     FinishHandleDoPrint(user_action, std::move(settings), std::move(data),
                         callback_id);
   } else {
-    OnPrintResult(callback_id, base::Value("NOT_ALLOWED"));
+    print_preview_ui()->RecordCujOutcome(
+        PrintPreviewUI::CujOutcome::kPolicyBlocked);
+    OnPrintResult(callback_id, user_action, base::Value("NOT_ALLOWED"));
   }
 }
 
@@ -756,10 +810,11 @@ void PrintPreviewHandler::FinishHandleDoPrint(
     const std::string& callback_id) {
   PrinterHandler* handler =
       GetPrinterHandler(GetPrinterTypeForUserAction(user_action));
-  handler->StartPrint(print_preview_ui()->initiator_title(),
-                      std::move(settings), std::move(data),
-                      base::BindOnce(&PrintPreviewHandler::OnPrintResult,
-                                     weak_factory_.GetWeakPtr(), callback_id));
+  handler->StartPrint(
+      print_preview_ui()->initiator_title(), std::move(settings),
+      std::move(data),
+      base::BindOnce(&PrintPreviewHandler::OnPrintResult,
+                     weak_factory_.GetWeakPtr(), callback_id, user_action));
 }
 
 void PrintPreviewHandler::HandleHidePreview(const base::ListValue& /*args*/) {
@@ -793,6 +848,8 @@ void PrintPreviewHandler::HandleShowSystemDialog(
     const base::ListValue& /*args*/) {
   ReportUserActionHistogram(
       UserActionBuckets::kFallbackToAdvancedSettingsDialog);
+  print_preview_ui()->RecordCujOutcome(
+      PrintPreviewUI::CujOutcome::kSystemDialogFallback);
 
   WebContents* initiator = GetInitiator();
   if (!initiator) {
@@ -815,6 +872,7 @@ void PrintPreviewHandler::HandleShowSystemDialog(
 void PrintPreviewHandler::HandleClosePreviewDialog(
     const base::ListValue& /*args*/) {
   ReportUserActionHistogram(UserActionBuckets::kCancel);
+  print_preview_ui()->RecordCujOutcome(PrintPreviewUI::CujOutcome::kCancelled);
 }
 
 void PrintPreviewHandler::GetLocaleInformation(base::DictValue* settings) {
@@ -853,6 +911,11 @@ void PrintPreviewHandler::HandleGetInitialSettings(
   CHECK(!callback_id.empty());
 
   AllowJavascript();
+  // Start CUJ tracking here rather than in the constructor:
+  // `PrintPreviewHandler`'s ctor does not have `web_ui()` yet, and
+  // `PrintPreviewUI`'s ctor runs before `PrintPreviewDialogController` maps
+  // the preview dialog to its initiator, so `GetInitiator()` is null there.
+  print_preview_ui()->MaybeStartCujSession(GetInitiator());
 
   PrinterHandler* handler = GetPrinterHandler(mojom::PrinterType::kLocal);
   base::OnceCallback<void(base::DictValue, const std::string&)> cb =
@@ -1002,6 +1065,8 @@ void PrintPreviewHandler::OnPrintPreviewFailed(int request_id) {
   if (!reported_failed_preview_) {
     reported_failed_preview_ = true;
     ReportUserActionHistogram(UserActionBuckets::kPreviewFailed);
+    print_preview_ui()->RecordCujOutcome(
+        PrintPreviewUI::CujOutcome::kPreviewFailed);
   }
 
   // Keep track of failures.
@@ -1165,8 +1230,17 @@ void PrintPreviewHandler::OnGetPrintersDone(const std::string& callback_id,
 }
 
 void PrintPreviewHandler::OnPrintResult(const std::string& callback_id,
+                                        UserActionBuckets user_action,
                                         const base::Value& error) {
   if (error.is_none()) {
+    // Record `kPrintInitiated` here rather than in `HandleDoPrint()` because
+    // `HandleDoPrint()` runs before async enterprise DLP scanning and the
+    // Save-as-PDF file picker, both of which can reject or cancel printing.
+    if (IsPrintInitiatedUserAction(user_action)) {
+      pdf::EditPdfCujController::OnPrintSucceeded(GetInitiator());
+      print_preview_ui()->RecordCujOutcome(
+          PrintPreviewUI::CujOutcome::kPrintInitiated);
+    }
     ResolveJavascriptCallback(base::Value(callback_id), error);
   } else {
     RejectJavascriptCallback(base::Value(callback_id), error);

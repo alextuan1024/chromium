@@ -4,7 +4,10 @@
 
 #import "ios/chrome/browser/download/coordinator/auto_deletion/auto_deletion_coordinator.h"
 
+#import "base/check.h"
+#import "base/files/file_path.h"
 #import "base/ios/block_types.h"
+#import "base/memory/weak_ptr.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "components/feature_engagement/public/feature_constants.h"
@@ -13,14 +16,17 @@
 #import "ios/chrome/browser/download/coordinator/auto_deletion/auto_deletion_coordinator_delegate.h"
 #import "ios/chrome/browser/download/coordinator/auto_deletion/auto_deletion_promo_mediator.h"
 #import "ios/chrome/browser/download/model/auto_deletion/auto_deletion_service.h"
+#import "ios/chrome/browser/download/model/download_manager_tab_helper.h"
 #import "ios/chrome/browser/download/ui/auto_deletion/auto_deletion_promo_commands.h"
 #import "ios/chrome/browser/download/ui/auto_deletion/auto_deletion_promo_view_controller.h"
+#import "ios/chrome/browser/download/ui/auto_deletion/constants.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/shared/coordinator/alert/action_sheet_coordinator.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/grit/ios_strings.h"
+#import "ios/web/public/download/download_task.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 
 namespace {
@@ -45,6 +51,8 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
 @end
 
 @implementation AutoDeletionCoordinator {
+  // Weak pointer to the download task associated with this coordinator.
+  base::WeakPtr<web::DownloadTask> _downloadTask;
   // The coordinator that manages the Auto-deletion action sheet.
   ActionSheetCoordinator* _actionSheetCoordinator;
   // The view controller for the Auto-deletion promo.
@@ -57,8 +65,24 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
   BOOL _stopped;
 }
 
+- (instancetype)initWithBaseViewController:(UIViewController*)viewController
+                                   browser:(Browser*)browser
+                              downloadTask:(web::DownloadTask*)downloadTask {
+  self = [super initWithBaseViewController:viewController browser:browser];
+  if (self) {
+    CHECK(downloadTask);
+    _downloadTask = downloadTask->GetWeakPtr();
+  }
+  return self;
+}
+
 - (void)start {
   _stopped = NO;
+  if (!_downloadTask) {
+    [self dismiss];
+    return;
+  }
+
   PrefService* localState = GetApplicationContext()->GetLocalState();
   BOOL isAutoDeletionEnabled =
       localState->GetBoolean(prefs::kDownloadAutoDeletionEnabled);
@@ -74,7 +98,7 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
     return;
   }
 
-  [self presentActionSheet];
+  [self registerTaskAndPresentActionSheet];
 }
 
 - (void)stop {
@@ -118,13 +142,45 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
   }
 }
 
+// Registers `_downloadTask` with `AutoDeletionService`, forwards the confirmed
+// final file path if the file was already moved to the Downloads directory, and
+// presents the Auto-deletion action sheet. Dismisses immediately if
+// `_downloadTask` was destroyed or `AutoDeletionService` declines to track it
+// (e.g. another task is already tracked or the task was cancelled or failed).
+- (void)registerTaskAndPresentActionSheet {
+  if (!_downloadTask) {
+    [self dismiss];
+    return;
+  }
+  auto_deletion::AutoDeletionService* service =
+      GetApplicationContext()->GetAutoDeletionService();
+  service->SetDownloadTask(_downloadTask.get());
+  if (!service->IsTrackingTask(_downloadTask.get())) {
+    [self dismiss];
+    return;
+  }
+  if (web::WebState* webState = _downloadTask->GetWebState()) {
+    DownloadManagerTabHelper* tabHelper =
+        DownloadManagerTabHelper::FromWebState(webState);
+    if (tabHelper &&
+        tabHelper->GetActiveDownloadTask() == _downloadTask.get()) {
+      const base::FilePath& finalPath =
+          tabHelper->GetDownloadTaskFinalFilePath();
+      if (!finalPath.empty()) {
+        service->SetDownloadPath(_downloadTask.get(), finalPath);
+      }
+    }
+  }
+  [self presentActionSheet];
+}
+
 // Presents the Auto-deletion action sheet once the promo finishes dismissing,
 // unless this coordinator was stopped in the meantime.
 - (void)presentActionSheetAfterPromoDismissal {
   if (_stopped) {
     return;
   }
-  [self presentActionSheet];
+  [self registerTaskAndPresentActionSheet];
 }
 
 // Creates the action sheet coordinator that manages the display of an action
@@ -164,6 +220,14 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
                            IDS_IOS_AUTO_DELETION_ACTION_SHEET_CANCEL_ACTION)
                 action:cancelAction
                  style:UIAlertActionStyleCancel];
+  // Release the active `AutoDeletionService` slot if the action sheet fails to
+  // present or is stopped without a button tap (e.g. tab switch or teardown).
+  // Avoid calling `-cancel` here because `-dismiss` is re-entrant in `-stop`.
+  coordinator.noInteractionAction = ^{
+    [weakSelf rejectDownloadEnrollment];
+  };
+  coordinator.alertController.view.accessibilityIdentifier =
+      kAutoDeletionActionSheetAccessibilityIdentifier;
 
   return coordinator;
 }
@@ -228,14 +292,24 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
 // action sheet's primary action button.
 - (void)scheduleFileForDeletion {
   GetApplicationContext()->GetAutoDeletionService()->SetEnrollmentStatus(
-      auto_deletion::DeletionEnrollmentStatus::kEnrolled);
+      _downloadTask.get(), auto_deletion::DeletionEnrollmentStatus::kEnrolled);
+}
+
+// Informs the `AutoDeletionService` that the user does not intend to enroll the
+// file in Auto-deletion without dismissing the coordinator.
+- (void)rejectDownloadEnrollment {
+  if (auto_deletion::AutoDeletionService* service =
+          GetApplicationContext()->GetAutoDeletionService()) {
+    service->SetEnrollmentStatus(
+        _downloadTask.get(),
+        auto_deletion::DeletionEnrollmentStatus::kNotEnrolled);
+  }
 }
 
 // Informs the `AutoDeletionService` that the user does not intend to enroll the
 // file in Auto-deletion and then closes the action sheet.
 - (void)cancel {
-  GetApplicationContext()->GetAutoDeletionService()->SetEnrollmentStatus(
-      auto_deletion::DeletionEnrollmentStatus::kNotEnrolled);
+  [self rejectDownloadEnrollment];
   [self dismiss];
 }
 
@@ -253,9 +327,8 @@ constexpr CGFloat kLargeFileSizeThreshold = 20.0;
 // 5. The user is actively downloading content in Incognito.
 - (BOOL)shouldPromoBeShown {
   int64_t byteThreshold = kLargeFileSizeThreshold * kBytesInMegaBytes;
-  BOOL downloadFileIsLarge = GetApplicationContext()
-                                 ->GetAutoDeletionService()
-                                 ->GetDownloadSizeInBytes() >= byteThreshold;
+  BOOL downloadFileIsLarge =
+      _downloadTask && _downloadTask->GetTotalBytes() >= byteThreshold;
   BOOL deviceIsNearCapacity =
       [self percentOfStorageAvailable] < kAvailableStorageThreshold;
   BOOL downloadedWhileInIncognito =

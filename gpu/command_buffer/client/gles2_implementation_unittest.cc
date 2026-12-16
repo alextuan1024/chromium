@@ -455,6 +455,50 @@ class GLES2ImplementationTest : public testing::Test {
     q->info_.sync->process_count = count;
   }
 
+  // Creates a GL_STREAM_READ buffer of `size` bytes bound to GL_ARRAY_BUFFER
+  // and simulates WebGL's fenceSync: the query allocates the shadow copy and
+  // completes. Then plays the service's part and fills the shadow copy with
+  // each byte's offset.
+  void CreateBufferWithFilledShadow(GLsizeiptr size) {
+    EXPECT_CALL(*command_buffer(), OnFlush()).Times(testing::AnyNumber());
+
+    // Allocates the query sync memory first so that the shadow copy lands
+    // where GetExpectedMappedMemory() predicts.
+    std::array<GLuint, 2> queries;
+    gl_->GenQueriesEXT(queries.size(), queries.data());
+    gl_->BeginQueryEXT(GL_READBACK_SHADOW_COPIES_UPDATED_CHROMIUM, queries[0]);
+    gl_->EndQueryEXT(GL_READBACK_SHADOW_COPIES_UPDATED_CHROMIUM);
+
+    GLuint buffer;
+    gl_->GenBuffers(1, &buffer);
+    gl_->BindBuffer(GL_ARRAY_BUFFER, buffer);
+    gl_->BufferData(GL_ARRAY_BUFFER, size, nullptr, GL_STREAM_READ);
+
+    ExpectedMemoryInfo shadow = GetExpectedMappedMemory(size);
+    // Check the prediction: the shadow copy allocation sent to the service
+    // follows the BeginQueryEXT command.
+    struct Cmds {
+      cmds::BeginQueryEXT begin_query;
+      cmds::SetReadbackBufferShadowAllocationINTERNAL set_shadow;
+    };
+    const auto* commands = static_cast<const Cmds*>(GetPut());
+    gl_->BeginQueryEXT(GL_READBACK_SHADOW_COPIES_UPDATED_CHROMIUM, queries[1]);
+    ASSERT_EQ(static_cast<uint32_t>(
+                  cmds::SetReadbackBufferShadowAllocationINTERNAL::kCmdId),
+              commands->set_shadow.header.command);
+    ASSERT_EQ(shadow.id, commands->set_shadow.shm_id);
+    ASSERT_EQ(shadow.offset, commands->set_shadow.shm_offset);
+    gl_->EndQueryEXT(GL_READBACK_SHADOW_COPIES_UPDATED_CHROMIUM);
+    QueryTracker::Query* q = GetQuery(queries[1]);
+    ASSERT_TRUE(q);
+    SetQueryProcessCount(q, q->submit_count());
+    ASSERT_TRUE(q->CheckResultsAvailable(helper_, /*flush_if_pending=*/false));
+
+    for (GLsizeiptr i = 0; i < size; ++i) {
+      shadow.span[i] = static_cast<uint8_t>(i);
+    }
+  }
+
   MappedMemoryManager* mapped_memory() { return gl_->mapped_memory_.get(); }
 
   static SharedMemoryLimits SharedMemoryLimitsForTesting() {
@@ -3828,6 +3872,82 @@ TEST_F(GLES2ImplementationTest, ClearMappedBufferMap) {
   ASSERT_TRUE(addr);
 }
 
+// Regression test for crbug.com/571218893: after a completed fence,
+// GetBufferSubDataCHROMIUM reads the readback shadow copy instead of making a
+// blocking round trip to the service, and releases the copy.
+TEST_F(GLES2ImplementationTest, GetBufferSubDataCHROMIUMUsesReadbackShadow) {
+  constexpr GLsizeiptr kBufferSize = 64;
+  constexpr GLintptr kOffset = 16;
+  constexpr GLsizeiptr kSize = 8;
+  ASSERT_NO_FATAL_FAILURE(CreateBufferWithFilledShadow(kBufferSize));
+
+  std::array<uint8_t, kSize> out = {};
+  const uint8_t* commands = static_cast<const uint8_t*>(GetPut());
+  gl_->GetBufferSubDataCHROMIUM(GL_ARRAY_BUFFER, kOffset, kSize, out.data());
+  for (GLsizeiptr i = 0; i < kSize; ++i) {
+    EXPECT_EQ(static_cast<uint8_t>(kOffset + i), out[i]) << "byte " << i;
+  }
+  // Only the token freeing the shadow copy is written; no read command.
+  EXPECT_EQ(static_cast<uint32_t>(cmd::kSetToken),
+            reinterpret_cast<const CommandHeader*>(commands)->command);
+  EXPECT_EQ(
+      sizeof(cmd::SetToken),
+      static_cast<size_t>(static_cast<const uint8_t*>(GetPut()) - commands));
+
+  // The copy was released, so the next read goes to the service.
+  struct Cmds {
+    cmds::GetBufferSubDataCHROMIUM get;
+  };
+  ExpectedMemoryInfo mem = GetExpectedMappedMemory(kSize);
+  Cmds expected;
+  expected.get.Init(GL_ARRAY_BUFFER, kOffset, kSize, mem.id, mem.offset);
+  commands = static_cast<const uint8_t*>(GetPut());
+  gl_->GetBufferSubDataCHROMIUM(GL_ARRAY_BUFFER, kOffset, kSize, out.data());
+  EXPECT_EQ(base::byte_span_from_ref(expected),
+            base::byte_span_from_ref(*reinterpret_cast<const Cmds*>(commands)));
+}
+
+// glCopyBufferSubData writes the buffer on the GPU, so it must invalidate the
+// shadow copy and the next read must go to the service.
+TEST_F(GLES2ImplementationTest, CopyBufferSubDataInvalidatesReadbackShadow) {
+  constexpr GLsizeiptr kBufferSize = 64;
+  constexpr GLsizeiptr kSize = 8;
+  ASSERT_NO_FATAL_FAILURE(CreateBufferWithFilledShadow(kBufferSize));
+
+  gl_->CopyBufferSubData(GL_COPY_READ_BUFFER, GL_ARRAY_BUFFER, 0, 0, kSize);
+
+  struct Cmds {
+    cmds::GetBufferSubDataCHROMIUM get;
+  };
+  ExpectedMemoryInfo mem = GetExpectedMappedMemory(kSize);
+  Cmds expected;
+  expected.get.Init(GL_ARRAY_BUFFER, 0, kSize, mem.id, mem.offset);
+  const void* commands = GetPut();
+  std::array<uint8_t, kSize> out = {};
+  gl_->GetBufferSubDataCHROMIUM(GL_ARRAY_BUFFER, 0, kSize, out.data());
+  EXPECT_EQ(base::byte_span_from_ref(expected),
+            base::byte_span_from_ref(*static_cast<const Cmds*>(commands)));
+}
+
+// A target whose binding isn't cached on the client (ES3 target on an ES2
+// context) must still be sent to the service, which reports the GL error.
+TEST_F(GLES2ImplementationTest, GetBufferSubDataCHROMIUMUncachedTarget) {
+  constexpr GLsizeiptr kSize = 4;
+  struct Cmds {
+    cmds::GetBufferSubDataCHROMIUM get;
+  };
+  ExpectedMemoryInfo mem = GetExpectedMappedMemory(kSize);
+  Cmds expected;
+  expected.get.Init(GL_COPY_READ_BUFFER, 0, kSize, mem.id, mem.offset);
+
+  EXPECT_CALL(*command_buffer(), OnFlush()).Times(testing::AnyNumber());
+  const void* commands = GetPut();
+  std::array<uint8_t, kSize> out = {};
+  gl_->GetBufferSubDataCHROMIUM(GL_COPY_READ_BUFFER, 0, kSize, out.data());
+  EXPECT_EQ(base::byte_span_from_ref(expected),
+            base::byte_span_from_ref(*static_cast<const Cmds*>(commands)));
+}
+
 // Test that AllocateShadowCopiesForReadback skips buffers that have been
 // deleted while in the unfenced list.
 TEST_F(GLES2ImplementationTest, AllocateShadowCopiesForReadbackNullBuffer) {
@@ -3969,6 +4089,127 @@ TEST_F(GLES2ImplementationTest, ReadbackARGBImagePixelsINTERNALPadding) {
   }
 
   EXPECT_EQ(dst_pixels, expected_pixels);
+}
+
+TEST_F(GLES2ImplementationTest, ReturnProgramInfoIgnoresStaleRelink) {
+  const GLuint kProgramId = 1;
+  struct Payload {
+    ProgramInfoHeader header;
+    ProgramInput uniform;
+    int32_t location;
+    char name[4];
+  };
+
+  auto make_program_data = [&](uint32_t link_count, GLenum uniform_type) {
+    Payload payload = {};
+    payload.header.link_status = 1;
+    payload.header.num_attribs = 0;
+    payload.header.num_uniforms = 1;
+    payload.uniform.type = uniform_type;
+    payload.uniform.size = 1;
+    payload.uniform.location_offset = offsetof(Payload, location);
+    payload.uniform.name_offset = offsetof(Payload, name);
+    payload.uniform.name_length = 1;
+    payload.location = 0;
+    payload.name[0] = 'u';
+
+    cmds::GLES2ReturnProgramInfo return_info;
+    return_info.return_data_header.return_data_type =
+        GLES2ReturnDataType::kES2ProgramInfo;
+    return_info.program_client_id = kProgramId;
+    return_info.link_count = link_count;
+
+    std::vector<uint8_t> buffer(sizeof(return_info) + sizeof(payload));
+    auto buffer_span = base::span(buffer);
+    buffer_span.first<sizeof(return_info)>().copy_from(
+        base::byte_span_from_ref(return_info));
+    buffer_span.subspan<sizeof(return_info)>().copy_from(
+        base::byte_span_from_ref(payload));
+    return buffer;
+  };
+
+  gl_->LinkProgram(kProgramId);
+  gl_->LinkProgram(kProgramId);
+
+  GpuControlClient* control_client = gl_.get();
+  std::vector<uint8_t> stale_data = make_program_data(1u, GL_INT);
+  control_client->OnGpuControlReturnData(stale_data);
+
+  std::vector<uint8_t> current_data = make_program_data(2u, GL_FLOAT_MAT4);
+  control_client->OnGpuControlReturnData(current_data);
+
+  GLsizei length = 0;
+  GLint size = 0;
+  GLenum type = 0;
+  char name[8] = {};
+  gl_->GetActiveUniform(kProgramId, 0, sizeof(name), &length, &size, &type,
+                        name);
+  EXPECT_EQ(static_cast<GLenum>(GL_FLOAT_MAT4), type);
+  EXPECT_EQ(1, size);
+  EXPECT_STREQ("u", name);
+}
+
+TEST_F(GLES2ImplementationTest,
+       ReturnProgramInfoCachesInfoLogAndInvalidatesOnValidate) {
+  const GLuint kProgramId = 1;
+  constexpr std::string_view kInfoLog = "link warning: unused varying";
+  struct Payload {
+    ProgramInfoHeader header;
+    char log[32];
+  };
+
+  Payload payload = {};
+  payload.header.link_status = 1;
+  payload.header.num_attribs = 0;
+  payload.header.num_uniforms = 0;
+  payload.header.info_log_offset = offsetof(Payload, log);
+  payload.header.info_log_length = static_cast<uint32_t>(kInfoLog.size());
+  UNSAFE_TODO(memcpy(payload.log, kInfoLog.data(), kInfoLog.size()));
+
+  cmds::GLES2ReturnProgramInfo return_info;
+  return_info.return_data_header.return_data_type =
+      GLES2ReturnDataType::kES2ProgramInfo;
+  return_info.program_client_id = kProgramId;
+  return_info.link_count = 1u;
+
+  std::vector<uint8_t> buffer(sizeof(return_info) + sizeof(payload));
+  auto buffer_span = base::span(buffer);
+  buffer_span.first<sizeof(return_info)>().copy_from(
+      base::byte_span_from_ref(return_info));
+  buffer_span.subspan<sizeof(return_info)>().copy_from(
+      base::byte_span_from_ref(payload));
+
+  gl_->LinkProgram(kProgramId);
+  ClearCommands();
+
+  GpuControlClient* control_client = gl_.get();
+  control_client->OnGpuControlReturnData(buffer);
+
+  // Both GL_INFO_LOG_LENGTH and GetProgramInfoLog must hit the client cache
+  // with zero commands written to the command buffer.
+  GLint log_len = 0;
+  gl_->GetProgramiv(kProgramId, GL_INFO_LOG_LENGTH, &log_len);
+  EXPECT_EQ(static_cast<GLint>(kInfoLog.size() + 1), log_len);
+  EXPECT_TRUE(NoCommandsWritten());
+
+  char out_buf[64] = {};
+  GLsizei written = 0;
+  gl_->GetProgramInfoLog(kProgramId, sizeof(out_buf), &written, out_buf);
+  EXPECT_EQ(static_cast<GLsizei>(kInfoLog.size()), written);
+  EXPECT_EQ(kInfoLog, std::string_view(out_buf, written));
+  EXPECT_TRUE(NoCommandsWritten());
+
+  // ValidateProgram must emit the command and invalidate the cached info log.
+  gl_->ValidateProgram(kProgramId);
+  EXPECT_FALSE(NoCommandsWritten());
+  ClearCommands();
+
+  // Subsequent GetProgramInfoLog must issue exactly one flush/IPC rather than
+  // returning the stale post-link log (and must not double-flush if empty).
+  EXPECT_CALL(*command_buffer(), OnFlush()).Times(1);
+  written = 0;
+  gl_->GetProgramInfoLog(kProgramId, sizeof(out_buf), &written, out_buf);
+  EXPECT_FALSE(NoCommandsWritten());
 }
 
 #include "gpu/command_buffer/client/gles2_implementation_unittest_autogen.h"

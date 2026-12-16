@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="sv">
+<translation id="1074351264807130949">Gemini i Chrome använder automatisk webbsökning för att jobba i dina flikar och hjälpa dig att få saker gjorda, som att boka möten, lägga saker i kundvagnar med mera. Den visar vilka åtgärder den vidtar och försöker bekräfta innan den gör något känsligt. Du kan stoppa eller ta över när som helst.</translation>
 <translation id="1076643793026027628">Chrome öppnar automatiskt inkognitolänkar till YouTube i inkognitoläget.</translation>
 <translation id="1081114897601629648">Följande lösenord importerades inte till Google Lösenordshantering eftersom de inte uppfyller kraven.</translation>
 <translation id="1086486568852410168">Sök med Google Lens</translation>
@@ -138,9 +139,11 @@ Nya bokmärken kan inte sparas i ditt konto förrän du har raderat några. Om d
 <translation id="384394811301901750">Google Chrome kan inte använda kameran just nu</translation>
 <translation id="3863841106411295595">Lägger till de angivna webbadresserna i din läslista i Chrome.</translation>
 <translation id="3878515067127964393">Slipp kopiera. Ange Chrome som standardwebbläsare i iOS.</translation>
+<translation id="3894841891831283994">Testa Gemini i Chrome</translation>
 <translation id="3901001113120561395">Få ut mesta möjliga av Chrome.</translation>
 <translation id="3913386780052199712">Inloggad i Chrome</translation>
 <translation id="3913747277937572860">Använd Chrome som standardwebbläsare och öppna webbinnehåll automatiskt.</translation>
+<translation id="3921132130819999051">Låt Chrome surfa åt dig</translation>
 <translation id="3984746313391923992">Organisationen kräver att du inte loggar in i Chrome.</translation>
 <translation id="3988789688219830639">Google Chrome har inte åtkomst till dina foton eller videor. Aktivera åtkomst i iOS-inställningar &gt; Integritet &gt; Foton.</translation>
 <translation id="4064699917955374540">Verifiera din identitet om du vill använda och spara Chrome-data i ditt Google-konto.</translation>
@@ -243,6 +246,7 @@ Testa att vänta några minuter innan du byter konto. Om du byter konto nu rader
 <translation id="6373751563207403289">Med säkerhetskontrollen skyddas du från dataintrång, osäkra webbplatser med mera. Få varningar om integritets- eller säkerhetsproblem som identifieras av Chrome.</translation>
 <translation id="6389317667633680932">Utforska nya funktioner som hjälper dig att få ut så mycket som möjligt av Chrome.</translation>
 <translation id="6427126399757991875">Organisationen konfigurerar Chrome …</translation>
+<translation id="6453685805545451386">Få saker gjorda med automatisk webbsökning i Chrome</translation>
 <translation id="6481963882741794338">Länka Chrome och andra tjänster från Google för anpassning och andra syften</translation>
 <translation id="6484712497741564393">Inloggad som <ph name="EMAIL" />.
 
@@ -372,7 +376,6 @@ Din data krypterades med lösenfrasen den <ph name="TIME" />. Ange den om du vil
 <translation id="8610372330814566250">Använd lösenord, historik, bokmärken och kreditkort från Safari i Chrome</translation>
 <translation id="8630122478628016441">Aktivera Lås inkognitoflikar när du stänger Chrome.</translation>
 <translation id="8673726683583791503">Köp med Google Lens</translation>
-<translation id="869525545193934083">Video i helskärmsläge om hur du ställer in Chrome som standardwebbläsare: Öppna Chrome-inställningarna i iOS, tryck på Standardwebbläsarapp och välj Chrome.</translation>
 <translation id="8765470054473112089">När du skriver i adressfältet eller sökrutan skickar Chrome det du skriver till standardsökmotorn för att du ska få bättre förslag. Detta är inaktiverat i inkognitoläge.</translation>
 <translation id="8772179140489533211">Visar meddelanden om att logga in i Chrome.</translation>
 <translation id="8788269841521769222">Du behöver inte komma ihåg det här lösenordet. Det sparas med Google Lösenordshantering för <ph name="EMAIL" /></translation>

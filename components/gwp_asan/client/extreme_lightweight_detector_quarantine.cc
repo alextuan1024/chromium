@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 #include "components/gwp_asan/client/extreme_lightweight_detector_quarantine.h"
 
+#include "build/build_config.h"
 #include "partition_alloc/internal/partition_page_internal.h"  // nogncheck
 #include "partition_alloc/internal/partition_root_internal.h"  // nogncheck
 #include "partition_alloc/internal_allocator.h"
@@ -68,7 +69,7 @@ bool ExtremeLightweightDetectorQuarantineBranch::IsQuarantinedForTesting(
     void* object) {
   partition_alloc::internal::ScopedGuard guard(lock_);
   uintptr_t slot_start =
-      partition_alloc::SlotStart::Unchecked(object).Untag().value();
+      partition_alloc::SlotStart::Unchecked(object).StripTag().value();
   for (const auto& slot : slots_) {
     if (slot.slot_start == slot_start) {
       return true;
@@ -81,6 +82,21 @@ void ExtremeLightweightDetectorQuarantineBranch::SetCapacityInBytes(
     size_t capacity_in_bytes) {
   branch_capacity_in_bytes_.store(capacity_in_bytes, std::memory_order_relaxed);
 }
+
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+void ExtremeLightweightDetectorQuarantineBranch::AcquireLockForFork() {
+  lock_.Acquire();
+}
+
+void ExtremeLightweightDetectorQuarantineBranch::
+    ReleaseLockAfterForkInParent() {
+  lock_.Release();
+}
+
+void ExtremeLightweightDetectorQuarantineBranch::ReinitLockAfterForkInChild() {
+  lock_.Reinit();
+}
+#endif
 
 void ExtremeLightweightDetectorQuarantineBranch::Purge() {
   partition_alloc::internal::ScopedGuard guard(lock_);
@@ -189,7 +205,7 @@ ALWAYS_INLINE void ExtremeLightweightDetectorQuarantineBranch::PurgeInternal(
     DCHECK(to_free.slot_start);
     root_->allocator_root_
         ->FreeNoHooksImmediate<partition_alloc::FreeFlags::kNone>(
-            slot_start.Tag(), slot_span);
+            slot_start.LoadTagFromMemory(), slot_span);
 
     freed_count++;
     freed_size_in_bytes += to_free_size;
@@ -253,7 +269,7 @@ ALWAYS_INLINE void ExtremeLightweightDetectorQuarantineBranch::BatchFree(
                slot_start, &root_->allocator_root_.get()));
     root_->allocator_root_
         ->FreeNoHooksImmediate<partition_alloc::FreeFlags::kNone>(
-            slot_start.Tag(), slot_span);
+            slot_start.LoadTagFromMemory(), slot_span);
   }
 }
 

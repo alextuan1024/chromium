@@ -43,11 +43,11 @@ import org.chromium.chrome.browser.user_education.IphCommandBuilder;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
 import org.chromium.components.browser_ui.share.ShareParams;
 import org.chromium.components.feature_engagement.FeatureConstants;
-import org.chromium.content_public.browser.ActionModeCallback;
-import org.chromium.content_public.browser.ActionModeCallbackHelper;
-import org.chromium.content_public.browser.SelectionMenuItem;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.ActionModeCallback;
+import org.chromium.content_public.browser.selection.ActionModeCallbackHelper;
+import org.chromium.content_public.browser.selection.SelectionMenuItem;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.base.ViewUtils;
 import org.chromium.url.GURL;
 
@@ -61,6 +61,8 @@ import java.util.function.Supplier;
 public class ChromeActionModeHandler {
     /** Observes the active WebContents being initialized into a Tab. */
     private final Callback<WebContents> mInitWebContentsObserver;
+
+    private final ActivityTabProvider.ActivityTabTabObserver mActivityTabObserver;
 
     private @Nullable Tab mActiveTab;
 
@@ -103,34 +105,46 @@ public class ChromeActionModeHandler {
                                     new GlicSelectionMenuTracker(profileSupplier)));
                 };
 
-        new ActivityTabProvider.ActivityTabTabObserver(activityTabProvider) {
-            @Override
-            public void onObservingDifferentTab(@Nullable Tab tab) {
-                // ActivityTabProvider will null out the tab passed to onObservingDifferentTab when
-                // the tab is non-interactive (e.g. when entering the TabSwitcher), but in those
-                // cases we actually still want to use the most recently selected tab.
-                if (tab == null || tab == mActiveTab) return;
-                if (mActiveTab != null && mActiveTab.isInitialized()) {
-                    TabWebContentsObserver.from(mActiveTab)
-                            .removeInitWebContentsObserver(mInitWebContentsObserver);
-                }
-                mActiveTab = tab;
-                TabWebContentsObserver.from(tab)
-                        .addInitWebContentsObserver(mInitWebContentsObserver);
-            }
+        mActivityTabObserver =
+                new ActivityTabProvider.ActivityTabTabObserver(activityTabProvider) {
+                    @Override
+                    public void onObservingDifferentTab(@Nullable Tab tab) {
+                        // ActivityTabProvider passes null for a non-interactive tab, such as when
+                        // entering the TabSwitcher. Keep using the most recently selected tab.
+                        if (tab == null || tab == mActiveTab) return;
+                        if (mActiveTab != null && !mActiveTab.isDestroyed()) {
+                            TabWebContentsObserver.from(mActiveTab)
+                                    .removeInitWebContentsObserver(mInitWebContentsObserver);
+                        }
+                        mActiveTab = tab;
+                        TabWebContentsObserver.from(tab)
+                                .addInitWebContentsObserver(mInitWebContentsObserver);
+                    }
 
-            @Override
-            public void onPageLoadStarted(Tab tab, GURL url) {
-                SelectionPopupController.fromWebContents(assertNonNull(tab.getWebContents()))
-                        .clearSelection();
-            }
+                    @Override
+                    public void onPageLoadStarted(Tab tab, GURL url) {
+                        SelectionPopupController.fromWebContents(
+                                        assertNonNull(tab.getWebContents()))
+                                .clearSelection();
+                    }
 
-            @Override
-            public void onContentChanged(Tab tab) {
-                SelectionPopupController.fromWebContents(assertNonNull(tab.getWebContents()))
-                        .clearSelection();
-            }
-        };
+                    @Override
+                    public void onContentChanged(Tab tab) {
+                        SelectionPopupController.fromWebContents(
+                                        assertNonNull(tab.getWebContents()))
+                                .clearSelection();
+                    }
+                };
+    }
+
+    /** Stops observing the activity tab and releases callbacks registered on the active tab. */
+    public void destroy() {
+        mActivityTabObserver.destroy();
+        if (mActiveTab != null && !mActiveTab.isDestroyed()) {
+            TabWebContentsObserver.from(mActiveTab)
+                    .removeInitWebContentsObserver(mInitWebContentsObserver);
+        }
+        mActiveTab = null;
     }
 
     @VisibleForTesting
@@ -141,6 +155,13 @@ public class ChromeActionModeHandler {
          */
         private static final int MAX_SHARE_QUERY_LENGTH_CHARS = 100000;
 
+        // Default Android floating toolbar dimensions (core/res/res/values/dimens.xml):
+        // floating_toolbar_height (48dp) and floating_toolbar_vertical_margin (8dp).
+        // LocalFloatingToolbarPopup requires mLineHeight + 2 * mMarginVertical (64dp) to place
+        // the toolbar above or below the content rect without falling back to the viewport top.
+        private static final float DEFAULT_FLOATING_TOOLBAR_HEIGHT_DP = 48f;
+        private static final float DEFAULT_FLOATING_TOOLBAR_VERTICAL_MARGIN_DP = 8f;
+
         private final Tab mTab;
         private final ActionModeCallbackHelper mHelper;
         private final Callback<String> mSearchCallback;
@@ -149,6 +170,8 @@ public class ChromeActionModeHandler {
         private final Supplier<@Nullable ReadAloudController> mReadAloudControllerSupplier;
         private final BrowserControlsStateProvider mControlsState;
         private final GlicSelectionMenuTracker mGlicSelectionMenuTracker;
+        private final Rect mVisibleDisplayFrame = new Rect();
+        private final int[] mViewLocation = new int[2];
 
         ChromeActionModeCallback(
                 Tab tab,
@@ -275,7 +298,9 @@ public class ChromeActionModeHandler {
                         };
                 LocaleManager.getInstance()
                         .showSearchEnginePromoIfNeeded(
-                                assertNonNull(TabUtils.getActivity(mTab)), callback);
+                                assertNonNull(TabUtils.getActivity(mTab)),
+                                mTab.getProfile().getOriginalProfile(),
+                                callback);
                 mHelper.dismissMenu();
                 return true;
             } else if (mShareDelegateSupplier.get() != null
@@ -329,24 +354,75 @@ public class ChromeActionModeHandler {
                 return;
             }
 
-            // Standard floating action mode toolbar height is ~48dp + margins (~56dp).
-            int estimatedActionModeHeight = ViewUtils.dpToPx(view.getContext(), 56f);
             int viewHeight = view.getHeight();
-            int maxBottom = viewHeight - visibleBottomControlsHeight - estimatedActionModeHeight;
+            if (outRect.bottom < 0 || outRect.top > viewHeight) {
+                return;
+            }
 
-            if (visibleTopControlsHeight > 0
-                    && outRect.top < visibleTopControlsHeight + estimatedActionModeHeight) {
+            int lineHeight =
+                    ViewUtils.dpToPx(view.getContext(), DEFAULT_FLOATING_TOOLBAR_HEIGHT_DP);
+            int marginVertical =
+                    ViewUtils.dpToPx(
+                            view.getContext(), DEFAULT_FLOATING_TOOLBAR_VERTICAL_MARGIN_DP);
+            // Matches LocalFloatingToolbarPopup's toolbarHeightWithVerticalMargin.
+            int toolbarHeight = lineHeight + 2 * marginVertical;
+            // Upper bound of LocalFloatingToolbarPopup's minimumOverflowHeightWithMargin
+            // (MIN_OVERFLOW_SIZE = 2 items + overflow button + 0.5 line scroll hint + 2 * margin).
+            int maxMinOverflowHeight =
+                    3 * lineHeight + (int) (lineHeight * 0.5f) + 2 * marginVertical;
+
+            // Measure available space against the window's visible display frame (excluding system
+            // bars and IME), matching LocalFloatingToolbarPopup#refreshViewPort.
+            mVisibleDisplayFrame.setEmpty();
+            view.getWindowVisibleDisplayFrame(mVisibleDisplayFrame);
+            mViewLocation[0] = 0;
+            mViewLocation[1] = 0;
+            view.getLocationOnScreen(mViewLocation);
+            int viewportTop =
+                    mVisibleDisplayFrame.isEmpty()
+                            ? 0
+                            : mVisibleDisplayFrame.top - mViewLocation[1];
+            int viewportBottom =
+                    mVisibleDisplayFrame.isEmpty()
+                            ? viewHeight
+                            : mVisibleDisplayFrame.bottom - mViewLocation[1];
+
+            int bottomControlsTop = Math.max(0, viewHeight - visibleBottomControlsHeight);
+            int bottomBound = Math.min(viewportBottom, bottomControlsTop);
+            int maxBottom = bottomBound - toolbarHeight;
+
+            if (visibleBottomControlsHeight > 0 && outRect.top > bottomControlsTop) {
+                // Selection starts within bottom controls; clamp top to their upper edge so
+                // placing above the selection does not overlap the bottom controls.
+                outRect.top = bottomControlsTop;
+            }
+
+            int topControlsAnchor = Math.max(visibleTopControlsHeight, viewportTop);
+            if (visibleTopControlsHeight > 0 && outRect.top < topControlsAnchor + toolbarHeight) {
                 // Insufficient space between selection and top controls; prevent action mode
                 // from placing above by setting top to 0.
                 outRect.top = 0;
-                if (outRect.bottom > maxBottom || outRect.bottom < visibleTopControlsHeight) {
-                    // For large selections or selections under top controls, anchor bottom to
-                    // the visible top controls edge so the toolbar appears immediately below them.
-                    outRect.bottom = visibleTopControlsHeight;
+                if (outRect.bottom > maxBottom || outRect.bottom < topControlsAnchor) {
+                    // Not enough space below the selection (or selection ends under top controls);
+                    // anchor bottom to the visible top controls edge so the toolbar appears
+                    // immediately below them.
+                    outRect.bottom = topControlsAnchor;
                 }
+            } else if (visibleTopControlsHeight > 0
+                    && outRect.bottom > maxBottom
+                    && outRect.top - viewportTop < maxMinOverflowHeight
+                    && viewportBottom - outRect.top + toolbarHeight < maxMinOverflowHeight) {
+                // In a short viewport (e.g. landscape or IME visible) with an overflowing menu,
+                // neither placing above nor below satisfies the framework's overflow height
+                // thresholds, which would cause it to fall back to viewport top (over top
+                // controls). Anchor directly below the top controls instead.
+                outRect.top = 0;
+                outRect.bottom = topControlsAnchor;
             } else if (visibleBottomControlsHeight > 0 && outRect.bottom > maxBottom) {
-                // Constrained near bottom controls; ensure bottom does not extend into them.
-                outRect.bottom = Math.min(outRect.bottom, viewHeight - visibleBottomControlsHeight);
+                // Insufficient space between selection and bottom controls; report no free space
+                // below so the framework places the toolbar above the selection (or at the top of
+                // the viewport when top controls are hidden).
+                outRect.bottom = Math.max(outRect.bottom, Math.max(viewHeight, viewportBottom));
             }
         }
 

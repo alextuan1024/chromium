@@ -93,6 +93,7 @@ Penanda halaman baharu tidak boleh disimpan dalam akaun anda sehingga anda memad
 <translation id="2640367368802736659">Petua Chromium: Cari perkara yang anda lihat dengan Google Lens</translation>
 <translation id="2650312721222849884">Untuk melihat tab anda daripada mana-mana tempat anda menggunakan Chromium, hidupkan penyegerakan</translation>
 <translation id="2684230048001240293">Tetapkan Chromium sebagai penyemak imbas lalai untuk menyegerakkan tab, kata laluan dan maklumat pembayaran anda pada semua peranti anda</translation>
+<translation id="2718579559592158649">Selesaikan tugasan dengan semak imbas automatik Chromium</translation>
 <translation id="2730884209570016437">Chromium tidak dapat menggunakan kamera anda kerana kamera sedang digunakan oleh aplikasi lain</translation>
 <translation id="2798503587425057129">Membuka Senarai Bacaan Chromium.</translation>
 <translation id="28276745681323897">Anda boleh <ph name="BEGIN_LINK" />mengurus data Chromium yang disimpan<ph name="END_LINK" /> dalam Google Account anda.
@@ -121,6 +122,7 @@ Untuk mendapatkan lebih banyak tetapan yang menggunakan data untuk meningkatkan 
 Tunggu beberapa minit sebelum menukar akaun. Jika anda menukar akaun sekarang, data ini akan dipadamkan.</translation>
 <translation id="3440830787838130530">Kongsi salinan kata laluan dengan kumpulan keluarga anda melalui cara yang mudah dan selamat dalam Google Password Manager</translation>
 <translation id="3445351634096573377">Buka pautan daripada mesej dan dokumen terus dalam Chromium.</translation>
+<translation id="3452692166512968448">Gemini dalam Chromium menggunakan penyemakan imbas automatik untuk berfungsi dalam tab anda dan melengkapkan tugasan yang anda berikan kepada Gemini. <ph name="BEGIN_LINK" />Ketahui lebih lanjut<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Tidak disokong pada Chromium Canary</translation>
 <translation id="347967311580159871">Untuk mendapatkan lebih banyak tetapan yang menggunakan data untuk meningkatkan pengalaman Chromium anda, akses <ph name="BEGIN_LINK" />Perkhidmatan Google<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">Kata laluan anda tidak dikongsi. Semak sambungan Internet anda dan pastikan anda dilog masuk ke Chromium. Kemudian cuba lagi.</translation>
@@ -286,11 +288,11 @@ Perkara yang perlu dipertimbangkan:
 <translation id="6680609900732453726">Pastikan penyemakan imbas anda sulit dengan pengesahan peranti apabila anda menutup Chromium</translation>
 <translation id="6696512128741076907">Tetapkan Chromium sebagai penyemak imbas lalai untuk membuka pautan dengan serta-merta daripada apl lain.</translation>
 <translation id="6752854822223394465">Organisasi anda sedang menyediakan Chromium...</translation>
-<translation id="6777348401413221846">Video skrin penuh tentang cara menetapkan Chromium sebagai lalai: Buka tetapan Chromium dalam iOS, ketik "Apl Penyemak Imbas Lalai" dan pilih Chromium.</translation>
 <translation id="6794054469102824109">Buka Permainan Dino Chromium.</translation>
 <translation id="6820823224820483452">Chromium tidak dapat menyemak semua kata laluan. Cuba lagi esok.</translation>
 <translation id="6830782797004194206">Log masuk dengan lebih pantas menggunakan autolengkap Chromium</translation>
 <translation id="6831043979455480757">Terjemah</translation>
+<translation id="6832746847700888936">Cuba Gemini dalam Chromium</translation>
 <translation id="6852419005633611413">Akses Chromium lebih pantas daripada dok skrin utama anda</translation>
 <translation id="6852799557929001644">Akses kata laluan Chromium anda dan pelbagai lagi merentas apl lain pada peranti ini.</translation>
 <translation id="6911341667534646387">Kekal menggunakan data Chromium dalam Google Account anda</translation>
@@ -321,6 +323,7 @@ Orang yang mengetahui ungkapan laluan anda sahaja yang dapat membaca data anda y
 <translation id="7531461704633548377">Daripada Chromium</translation>
 <translation id="7554983317097061001">Petua Chromium: Alihkan Chromium kepada dok</translation>
 <translation id="7576863740961052505">Urus tetapan Chromium</translation>
+<translation id="7656340475565475526">Benarkan Chromium menyemak imbas untuk anda</translation>
 <translation id="7674213385180944843">Buka Tetapan &gt; Privasi &gt; Kamera &gt; Chromium dan hidupkan kamera.</translation>
 <translation id="7733418656985455268">Petua Chromium: Cari dengan Lens</translation>
 <translation id="7747820849741499258">Cari pada Chromium</translation>
@@ -364,6 +367,7 @@ Orang yang mengetahui ungkapan laluan anda sahaja yang dapat membaca data anda y
 <translation id="8663480472502753423">Pastikan Chromium terkini</translation>
 <translation id="8671588626059602995">Pastikan semua pautan sentiasa dibuka dalam Chromium.</translation>
 <translation id="8685813584220679697">Log masuk ke laman ini dan Chromium.</translation>
+<translation id="86879825373524322">Gemini dalam Chromium menggunakan semak imbas automatik untuk berfungsi dalam tab anda dan membantu anda menyelesaikan tugasan, seperti menempah janji temu, membuat troli beli-belah dan pelbagai lagi. Gemini dan Chromium menunjukkan langkah yang diambil dan cuba meminta pengesahan sebelum mengambil langkah yang sensitif. Anda boleh menghentikan atau mengambil alih proses pada bila-bila masa.</translation>
 <translation id="8697693743327341604">Jika anda memilih atau mengabaikan cadangan, Chromium akan menyesuaikan diri untuk membantu anda memaparkan cadangan yang lebih berkaitan pada masa hadapan.</translation>
 <translation id="869832267508702259">Jadikan Chromium sebagai penyemak imbas lalai anda untuk mendapatkan cerapan Gemini di mana-mana sahaja anda menyemak imbas</translation>
 <translation id="8698780336333802489">Import kepada Chromium</translation>

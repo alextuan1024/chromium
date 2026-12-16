@@ -4,6 +4,7 @@
 
 #include "gpu/ipc/client/command_buffer_proxy_impl.h"
 
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -14,12 +15,8 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ref_counted_delete_on_sequence.h"
-#include "base/metrics/histogram.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/observer_list.h"
-#include "base/rand_util.h"
 #include "base/task/sequenced_task_runner.h"
-#include "base/timer/elapsed_timer.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
 #include "gpu/command_buffer/client/gpu_control_client.h"
@@ -409,6 +406,7 @@ void CommandBufferProxyImpl::OrderingBarrierHelper(int32_t put_offset) {
   last_flush_id_ = channel_->OrderingBarrier(
       route_id_, put_offset, std::move(pending_sync_token_fences_),
       last_fence_sync_release_);
+  last_flushed_fence_sync_release_ = last_fence_sync_release_;
 }
 
 gpu::CommandBuffer::State CommandBufferProxyImpl::WaitForTokenInRange(
@@ -585,8 +583,6 @@ void CommandBufferProxyImpl::EnsureWorkVisible() {
 
   constexpr char kEnsureWorkVisible[] = "EnsureWorkVisible";
 
-  const base::ElapsedTimer elapsed_timer;
-
   TRACE_EVENT_BEGIN("gpu,login", kEnsureWorkVisible,
                     perfetto::NamedTrack(kEnsureWorkVisible));
 
@@ -594,15 +590,6 @@ void CommandBufferProxyImpl::EnsureWorkVisible() {
 
   TRACE_EVENT_END("gpu,login", /*kEnsureWorkVisible*/
                   perfetto::NamedTrack(kEnsureWorkVisible));
-
-  if (base::ShouldRecordSubsampledMetric(0.001)) {
-    GetUMAHistogramEnsureWorkVisibleDuration()->Add(
-        elapsed_timer.Elapsed().InMicroseconds());
-
-    UMA_HISTOGRAM_CUSTOM_TIMES("GPU.EnsureWorkVisibleDurationLowRes",
-                               elapsed_timer.Elapsed(), base::Milliseconds(1),
-                               base::Seconds(5), 100);
-  }
 }
 
 gpu::CommandBufferNamespace CommandBufferProxyImpl::GetNamespaceID() const {
@@ -616,7 +603,7 @@ gpu::CommandBufferId CommandBufferProxyImpl::GetCommandBufferID() const {
 void CommandBufferProxyImpl::FlushPendingWork() {
   // Don't send messages once disconnected.
   if (!disconnected_)
-    channel_->EnsureFlush(UINT32_MAX);
+    channel_->EnsureFlush(std::numeric_limits<uint32_t>::max());
 }
 
 uint64_t CommandBufferProxyImpl::GenerateFenceSyncRelease() {
@@ -804,63 +791,6 @@ const gpu::CommandBufferSharedState* CommandBufferProxyImpl::shared_state()
   return shared_state_mapping_.GetMemoryAs<gpu::CommandBufferSharedState>();
 }
 
-base::HistogramBase*
-CommandBufferProxyImpl::GetUMAHistogramEnsureWorkVisibleDuration() {
-  if (!uma_histogram_ensure_work_visible_duration_) {
-    // Combine two linear histograms:
-    // 1/4 ms buckets in 0..15ms = 60 buckets
-    // 1/4 s buckets in 25ms .. 30s = 120 buckets
-    // This gives good cardinality for both VSYNC intervals and 30s watchdog:
-    // 0.00 ms
-    // 0.25 ms
-    // 0.50 ms
-    // 0.75 ms
-    // 1.00 ms
-    // 1.25 ms
-    // 1.50 ms
-    // ...
-    // 14.00 ms
-    // 14.25 ms
-    // 14.50 ms
-    // 14.75 ms
-    // 15.00 ms
-    // 0.25 s
-    // 0.50 s
-    // 0.75 s
-    // 1.00 s
-    // 1.25 s
-    // 1.50 s
-    // ...
-    // 29.00 s
-    // 29.25 s
-    // 29.50 s
-    // 29.75 s
-    //
-    // Histogram values are in microseconds.
-
-    std::vector<base::HistogramBase::Sample32> intervals;
-    constexpr base::HistogramBase::Sample32 k15Milliseconds = 15 * 1000;
-    constexpr base::HistogramBase::Sample32 k30Seconds = 30 * 1000 * 1000;
-    constexpr int kFirstPartCount = 60;
-    constexpr int kSecondPartCount = 120;
-    intervals.reserve(kFirstPartCount + kSecondPartCount);
-    for (int i = 0; i <= kFirstPartCount; ++i) {
-      intervals.push_back(k15Milliseconds /
-                          static_cast<float>(kFirstPartCount) * i);
-    }
-    // 0 index was already populated by the first part.
-    for (int i = 1; i < kSecondPartCount; ++i) {
-      intervals.push_back(k30Seconds / static_cast<float>(kSecondPartCount) *
-                          i);
-    }
-    uma_histogram_ensure_work_visible_duration_ =
-        base::CustomHistogram::FactoryGet(
-            "GPU.EnsureWorkVisibleDuration", intervals,
-            base::HistogramBase::kUmaTargetedHistogramFlag);
-  }
-  return uma_histogram_ensure_work_visible_duration_;
-}
-
 void CommandBufferProxyImpl::OnGpuSyncReplyError() {
   CheckLock();
   last_state_.error = gpu::error::kLostContext;
@@ -936,7 +866,7 @@ void CommandBufferProxyImpl::DisconnectChannel() {
   // Flush any pending deferred requests on the channel before sending
   // DestroyCommandBuffer (which is synchronous unless the channel is shutting
   // down).
-  channel_->EnsureFlush(UINT32_MAX);
+  channel_->EnsureFlush(std::numeric_limits<uint32_t>::max());
 
   if (is_channel_shutting_down_.load(std::memory_order_relaxed)) {
     channel_->GetGpuChannel().DestroyCommandBuffer(route_id_,
@@ -951,6 +881,52 @@ void CommandBufferProxyImpl::DisconnectChannel() {
   if (gpu_control_client_) {
     gpu_control_client_->OnGpuControlLostContext();
   }
+}
+
+void CommandBufferProxyImpl::DisconnectChannelAsync(
+    base::OnceClosure on_destroyed) {
+  CheckLock();
+  if (!channel_ || disconnected_) {
+    return;
+  }
+  disconnected_ = true;
+  uint64_t pending_release = 0;
+  {
+    base::AutoLock lock(shared_state_lock_);
+    TryUpdateStateDontReportError();
+    if (last_state_.error == gpu::error::kNoError) {
+      if (last_flushed_fence_sync_release_ > last_state_.release_count) {
+        pending_release = last_flushed_fence_sync_release_;
+      }
+      last_state_.error = gpu::error::kLostContext;
+      last_state_.context_lost_reason = error::kUnknown;
+    }
+  }
+  // Drain already-flushed GPU work before DestroyCommandBuffer bypasses the
+  // scheduler and releases sync tokens early.
+  if (pending_release != 0 &&
+      !is_channel_shutting_down_.load(std::memory_order_relaxed)) {
+    SyncToken pending_token(CommandBufferNamespace::GPU_IO, command_buffer_id_,
+                            pending_release);
+    // Safe to mark verified: `command_buffer_id_` belongs to `channel_`, and
+    // `channel_->SignalSyncToken()` atomically flushes deferred requests under
+    // `deferred_message_lock_` before sending SignalSyncToken on the same pipe
+    // (matching SharedImageInterfaceProxy::GenerateDependenciesFromSyncTokens).
+    pending_token.SetVerifyFlush();
+    channel_->SignalSyncToken(
+        {pending_token},
+        base::BindOnce(
+            [](scoped_refptr<GpuChannelHost> channel, int32_t route_id,
+               base::OnceClosure on_destroyed) {
+              channel->GetGpuChannel().DestroyCommandBuffer(
+                  route_id, std::move(on_destroyed));
+            },
+            channel_, route_id_, std::move(on_destroyed)));
+    return;
+  }
+  channel_->EnsureFlush(std::numeric_limits<uint32_t>::max());
+  channel_->GetGpuChannel().DestroyCommandBuffer(route_id_,
+                                                 std::move(on_destroyed));
 }
 
 }  // namespace gpu

@@ -19,6 +19,7 @@
 #include "base/command_line.h"
 #include "base/dcheck_is_on.h"
 #include "base/feature_list.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/functional/concurrent_closures.h"
@@ -136,6 +137,8 @@
 #include "net/base/auth.h"
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
+#include "net/base/schemeful_site.h"
+#include "net/cookies/cookie_partition_key.h"
 #include "net/cookies/cookie_setting_override.h"
 #include "net/disk_cache/backend_experiment.h"
 #include "net/disk_cache/buildflags.h"
@@ -167,6 +170,7 @@
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-shared.h"
+#include "third_party/blink/public/mojom/storage_key/ancestor_chain_bit.mojom.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "url/scheme_host_port.h"
 
@@ -190,6 +194,58 @@ namespace content {
 namespace {
 
 using Type = StoragePartitionImpl::ContextType;
+
+// Returns `std::nullopt` if there is no `top_level_site`, as the request can't
+// then be attributed to a first- or third-party context.
+std::optional<blink::StorageKey> ClearSiteDataStorageKeyFromNetwork(
+    const url::Origin& origin,
+    const std::optional<net::SchemefulSite>& top_level_site,
+    const net::CookiePartitionKey* cookie_partition_key) {
+  if (!top_level_site) {
+    return std::nullopt;
+  }
+  const bool is_same_site =
+      !top_level_site->opaque() && top_level_site->IsSameSiteWith(origin) &&
+      (!cookie_partition_key || !cookie_partition_key->IsThirdParty());
+  return blink::StorageKey::Create(
+      origin, *top_level_site,
+      is_same_site ? blink::mojom::AncestorChainBit::kSameSite
+                   : blink::mojom::AncestorChainBit::kCrossSite);
+}
+
+blink::StorageKey AdjustClearSiteDataStorageKey(
+    const blink::StorageKey& proposed_storage_key,
+    const url::Origin& context_origin,
+    const std::optional<net::SchemefulSite>& top_level_site,
+    const net::CookiePartitionKey* cookie_partition_key) {
+  // `proposed_storage_key` is derived from the initiating context's StorageKey,
+  // saved when the observer was created. It can be first-party even though the
+  // network service reports a cross-site context for the request (a different
+  // `top_level_site`, or a third-party `cookie_partition_key`). In that case,
+  // rebuild the 3P key from the trusted network data. This ensures that a
+  // Clear-Site-Data header seen in a 1P context clears 1P and 3P data, but the
+  // same header seen in a 3P context only clears 3P data.
+  if (proposed_storage_key.IsFirstPartyContext() && top_level_site &&
+      (*top_level_site != proposed_storage_key.top_level_site() ||
+       (cookie_partition_key && cookie_partition_key->IsThirdParty()))) {
+    return blink::StorageKey::Create(
+        proposed_storage_key.origin(), *top_level_site,
+        blink::mojom::AncestorChainBit::kCrossSite);
+  }
+  // If the initiating context uses a first-party StorageKey even when embedded
+  // (e.g. an extension iframe in a web page), `WithOrigin()` inherits that
+  // context as `top_level_site` rather than the web embedder. Re-scope to the
+  // network request's `top_level_site` when they disagree.
+  if (top_level_site && !proposed_storage_key.nonce() &&
+      GetContentClient()->browser()->ShouldUseFirstPartyStorageKey(
+          context_origin) &&
+      *top_level_site != proposed_storage_key.top_level_site()) {
+    return blink::StorageKey::Create(
+        proposed_storage_key.origin(), *top_level_site,
+        blink::mojom::AncestorChainBit::kCrossSite);
+  }
+  return proposed_storage_key;
+}
 
 const storage::QuotaSettings* g_test_quota_settings;
 
@@ -294,6 +350,43 @@ void OnClearedCookies(base::OnceClosure callback, uint32_t num_deleted) {
   }
 
   std::move(callback).Run();
+}
+
+void DeleteCookiesAndDeviceBoundSessions(
+    base::WeakPtr<StoragePartitionImpl> storage_partition,
+    network::mojom::CookieDeletionFilterPtr cookie_deletion_filter,
+    base::OnceClosure cookies_done,
+    network::mojom::ClearDataFilterPtr device_bound_sessions_filter,
+    base::Time begin,
+    base::Time end,
+    base::OnceClosure device_bound_sessions_done) {
+  if (cookies_done) {
+    if (storage_partition) {
+      storage_partition->GetCookieManagerForBrowserProcess()->DeleteCookies(
+          std::move(cookie_deletion_filter),
+          base::BindOnce(&OnClearedCookies,
+                         // Handle the cookie store being destroyed and the
+                         // callback thus not being called.
+                         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                             std::move(cookies_done))));
+    } else {
+      std::move(cookies_done).Run();
+    }
+  }
+  if (device_bound_sessions_done) {
+    network::mojom::DeviceBoundSessionManager* device_bound_session_manager =
+        storage_partition ? storage_partition->GetDeviceBoundSessionManager()
+                          : nullptr;
+    if (device_bound_session_manager) {
+      device_bound_session_manager->DeleteAllSessions(
+          net::device_bound_sessions::DeletionReason::kStoragePartitionCleared,
+          begin, end, std::move(device_bound_sessions_filter),
+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+              std::move(device_bound_sessions_done)));
+    } else {
+      std::move(device_bound_sessions_done).Run();
+    }
+  }
 }
 
 void ClearedGpuCache(base::OnceClosure callback) {
@@ -427,8 +520,7 @@ void ClearQuotaManagedData(
       std::move(storage_key_matcher),
       storage_key.origin().opaque() ? std::nullopt
                                     : std::make_optional(storage_key),
-      std::move(quota_client_types), perform_storage_cleanup,
-      std::move(callback));
+      quota_client_types, perform_storage_cleanup, std::move(callback));
 
   GetIOThreadTaskRunner({})->PostTask(
       FROM_HERE,
@@ -950,19 +1042,19 @@ storage::QuotaClientTypes StoragePartitionImpl::GenerateQuotaClientTypes(
   storage::QuotaClientTypes quota_client_types;
 
   if (remove_mask & StoragePartition::REMOVE_DATA_MASK_FILE_SYSTEMS) {
-    quota_client_types.insert(storage::QuotaClientType::kFileSystem);
+    quota_client_types.Put(storage::QuotaClientType::kFileSystem);
   }
   if (remove_mask & StoragePartition::REMOVE_DATA_MASK_INDEXEDDB) {
-    quota_client_types.insert(storage::QuotaClientType::kIndexedDatabase);
+    quota_client_types.Put(storage::QuotaClientType::kIndexedDatabase);
   }
   if (remove_mask & StoragePartition::REMOVE_DATA_MASK_SERVICE_WORKERS) {
-    quota_client_types.insert(storage::QuotaClientType::kServiceWorker);
+    quota_client_types.Put(storage::QuotaClientType::kServiceWorker);
   }
   if (remove_mask & StoragePartition::REMOVE_DATA_MASK_CACHE_STORAGE) {
-    quota_client_types.insert(storage::QuotaClientType::kServiceWorkerCache);
+    quota_client_types.Put(storage::QuotaClientType::kServiceWorkerCache);
   }
   if (remove_mask & StoragePartition::REMOVE_DATA_MASK_BACKGROUND_FETCH) {
-    quota_client_types.insert(storage::QuotaClientType::kBackgroundFetch);
+    quota_client_types.Put(storage::QuotaClientType::kBackgroundFetch);
   }
   return quota_client_types;
 }
@@ -992,27 +1084,14 @@ class StoragePartitionImpl::DataDeletionHelper {
 
   ~DataDeletionHelper() = default;
 
-  void ClearData(
-      const blink::StorageKey& storage_key,
-      BrowsingDataFilterBuilder* filter_builder,
-      StorageKeyPolicyMatcherFunction storage_key_policy_matcher,
-      CookieDeletionFilterPtr cookie_deletion_filter,
-      const base::FilePath& path,
-      DOMStorageContextWrapper* dom_storage_context,
-      storage::QuotaManager* quota_manager,
-      storage::SpecialStoragePolicy* special_storage_policy,
-      storage::FileSystemContext* filesystem_context,
-      network::mojom::CookieManager* cookie_manager,
-#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
-      CdmStorageManager* cdm_storage_manager,
-#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
-      network::mojom::DeviceBoundSessionManager* device_bound_session_manager,
-      KeepAliveURLLoaderService* keep_alive_url_loader_service,
-      DeclarativePerformanceObserverStore*
-          declarative_performance_observer_store,
-      bool perform_storage_cleanup,
-      const base::Time begin,
-      const base::Time end);
+  void ClearData(StoragePartitionImpl& storage_partition,
+                 const blink::StorageKey& storage_key,
+                 BrowsingDataFilterBuilder* filter_builder,
+                 StorageKeyPolicyMatcherFunction storage_key_policy_matcher,
+                 CookieDeletionFilterPtr cookie_deletion_filter,
+                 bool perform_storage_cleanup,
+                 const base::Time begin,
+                 const base::Time end);
 
  private:
   // For debugging purposes. Please add new deletion tasks at the end.
@@ -1035,7 +1114,8 @@ class StoragePartitionImpl::DataDeletionHelper {
     kCdmStorage = 14,
     kDeviceBoundSessions = 15,
     kDeclarativePerformanceObserver = 16,
-    kMaxValue = kDeclarativePerformanceObserver,
+    kKeepAliveLoads = 17,
+    kMaxValue = kKeepAliveLoads,
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/history/enums.xml:StoragePartitionRemoverTasks)
 
@@ -1359,13 +1439,23 @@ void StoragePartitionImpl::ClearNetworkRestrictionsAfterDelay(
 
 void StoragePartitionImpl::ClearNetworkRestrictionsAfterDelayCallback(
     const std::vector<base::UnguessableToken>& network_restrictions_ids) {
-  GetNetworkContext()->ClearNetworkRestrictions(network_restrictions_ids);
-
+  std::vector<base::UnguessableToken> ids_to_clear;
   for (const auto& network_restrictions_id : network_restrictions_ids) {
-    network_restrictions_ids_.erase(network_restrictions_id);
+    if (network_restrictions_ids_.erase(network_restrictions_id) > 0) {
+      ids_to_clear.push_back(network_restrictions_id);
+    }
+  }
+
+  if (!ids_to_clear.empty()) {
+    GetNetworkContext()->ClearNetworkRestrictions(ids_to_clear);
   }
 
   clear_network_restrictions_callback_for_testing_.Run();  // IN-TEST
+}
+
+bool StoragePartitionImpl::HasNetworkRestrictions(
+    const base::UnguessableToken& network_restrictions_id) const {
+  return network_restrictions_ids_.contains(network_restrictions_id);
 }
 
 // static
@@ -1565,31 +1655,32 @@ void StoragePartitionImpl::Initialize(
       step_timer.Elapsed());
   step_timer = base::ElapsedTimer();
 
-  GeneratedCodeCacheSettings settings =
-      GetContentClient()->browser()->GetGeneratedCodeCacheSettings(
-          browser_context_);
-
   // For Incognito mode, we should not persist anything on the disk so
   // we do not create a code cache. Caching the generated code in memory
   // is not useful, since V8 already maintains one copy in memory.
-  if (!is_in_memory() && settings.enabled()) {
-    generated_code_cache_context_ =
-        base::MakeRefCounted<GeneratedCodeCacheContext>();
+  if (!is_in_memory()) {
+    GeneratedCodeCacheSettings settings =
+        GetContentClient()->browser()->GetGeneratedCodeCacheSettings(
+            browser_context_);
+    if (settings.enabled()) {
+      generated_code_cache_context_ =
+          base::MakeRefCounted<GeneratedCodeCacheContext>();
 
-    base::FilePath code_cache_path;
-    if (config_.partition_domain().empty()) {
-      code_cache_path = settings.path().AppendASCII("Code Cache");
-    } else {
-      // For site isolated partitions use the config directory.
-      code_cache_path = settings.path()
-                            .Append(relative_partition_path_)
-                            .AppendASCII("Code Cache");
+      base::FilePath code_cache_path;
+      if (config_.partition_domain().empty()) {
+        code_cache_path = settings.path().AppendASCII("Code Cache");
+      } else {
+        // For site isolated partitions use the config directory.
+        code_cache_path = settings.path()
+                              .Append(relative_partition_path_)
+                              .AppendASCII("Code Cache");
+      }
+      // TODO(crbug.com/562462615): CHECK-exclusion: Convert to a CHECK once
+      // we are confident it won't be triggered.
+      DCHECK_GE(settings.size_in_bytes(), 0);
+      GetGeneratedCodeCacheContext()->Initialize(code_cache_path,
+                                                 settings.size_in_bytes());
     }
-    // TODO(crbug.com/562462615): CHECK-exclusion: Convert to a CHECK once we
-    // are confident it won't be triggered.
-    DCHECK_GE(settings.size_in_bytes(), 0);
-    GetGeneratedCodeCacheContext()->Initialize(code_cache_path,
-                                               settings.size_in_bytes());
   }
 
   font_access_manager_ = FontAccessManager::Create();
@@ -1934,7 +2025,13 @@ StoragePartitionImpl::GetDeviceBoundSessionManager() {
       !device_bound_session_manager_.is_connected()) {
     // Reset `device_bound_session_manager_` before binding it again.
     device_bound_session_manager_.reset();
-    GetNetworkContext()->GetDeviceBoundSessionManager(
+    // `GetNetworkContext()` initializes the network context if needed, which
+    // sets `device_bound_sessions_enabled_`.
+    network::mojom::NetworkContext* network_context = GetNetworkContext();
+    if (!device_bound_sessions_enabled_) {
+      return nullptr;
+    }
+    network_context->GetDeviceBoundSessionManager(
         device_bound_session_manager_.BindNewPipeAndPassReceiver());
   }
 
@@ -2705,6 +2802,17 @@ StoragePartitionImpl::CreateURLLoaderNetworkObserverForFrame(
 }
 
 mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
+StoragePartitionImpl::CreateURLLoaderNetworkObserverForFrame(
+    const content::GlobalRenderFrameHostId& frame_id,
+    const blink::StorageKey& storage_key) {
+  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver> remote;
+  url_loader_network_observers_.Add(
+      this, remote.InitWithNewPipeAndPassReceiver(),
+      URLLoaderNetworkContext::CreateForRenderFrameHost(frame_id, storage_key));
+  return remote;
+}
+
+mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
 StoragePartitionImpl::CreateURLLoaderNetworkObserverForNavigationRequest(
     NavigationRequest& navigation_request) {
   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver> remote;
@@ -2800,17 +2908,17 @@ void StoragePartitionImpl::OnClearSiteData(
   // partitioning is enabled, so we cannot directly derive `nonce` and
   // `top_level_site` from `cookie_partition_key`. That said, where
   // `cookie_partition_key` is set, it should match `nonce` and
-  // `top_level_site`. Enforcement is delayed to ensure no WebView problems.
+  // `top_level_site` (where relevant).
   if (cookie_partition_key) {
     CHECK(top_level_site, base::NotFatalUntil::M160);
-    CHECK_EQ(*top_level_site, cookie_partition_key->site(),
-             base::NotFatalUntil::M160);
     if (cookie_partition_key->nonce()) {
       CHECK(nonce, base::NotFatalUntil::M160);
       CHECK_EQ(*nonce, *cookie_partition_key->nonce(),
                base::NotFatalUntil::M160);
     } else {
       CHECK(!nonce, base::NotFatalUntil::M160);
+      CHECK_EQ(*top_level_site, cookie_partition_key->site(),
+               base::NotFatalUntil::M161);
     }
   }
 
@@ -2832,18 +2940,31 @@ void StoragePartitionImpl::OnClearSiteData(
     }
   }
 
-  // TODO(crbug.com/567972108): This function is quite fragile as the render
-  // frame host tree may not be able to accurately calculate the StorageKey in
-  // some cases (like cross-site fetches). Ideally the network service would be
-  // able to calculate and send the accurate storage key directly.
-  std::optional<blink::StorageKey> storage_key =
-      CalculateStorageKeyForClearSiteData(url::Origin::Create(url),
-                                          top_level_site, nonce);
+  // TODO(crbug.com/567972108): Reconstructing the StorageKey from
+  // observer-creation snapshots and network parameters is still fragile
+  // (callers must remember to thread the right StorageKey, and contexts can
+  // still diverge). Ideally the network service would supply the
+  // authoritative StorageKey directly.
+  //
+  // Without third-party storage partitioning (or for opaque origins) there is
+  // no partition to scope to, so `storage_key` stays `std::nullopt` and
+  // unpartitioned storage is cleared.
+  const url::Origin origin = url::Origin::Create(url);
+  std::optional<blink::StorageKey> storage_key;
+  bool storage_partition_unknown = false;
+  if (blink::StorageKey::IsThirdPartyStoragePartitioningEnabled() &&
+      !origin.opaque()) {
+    storage_key = CalculateStorageKeyForClearSiteData(
+        origin, top_level_site, nonce,
+        base::OptionalToPtr(cookie_partition_key));
+    storage_partition_unknown = !storage_key.has_value();
+  }
 
   ClearSiteDataHandler::HandleHeader(
       browser_context()->GetWeakPtr(), context.navigation_or_document(),
       GetConfig(), url, header_value, load_flags, cookie_partition_key,
-      storage_key, partitioned_state_allowed_only, std::move(callback));
+      storage_key, storage_partition_unknown, partitioned_state_allowed_only,
+      std::move(callback));
 }
 
 #if BUILDFLAG(IS_ANDROID)
@@ -2924,16 +3045,8 @@ void StoragePartitionImpl::ClearDataImpl(
   // DataDeletionHelper::DecrementTaskCount().
   deletion_helpers_running_++;
   helper->ClearData(
-      storage_key, filter_builder, std::move(storage_key_policy_matcher),
-      std::move(cookie_deletion_filter), GetPath(), dom_storage_context_.get(),
-      quota_manager_.get(), special_storage_policy_.get(),
-      filesystem_context_.get(), GetCookieManagerForBrowserProcess(),
-#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
-      cdm_storage_manager_.get(),
-#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
-      GetDeviceBoundSessionManager(), GetKeepAliveURLLoaderService(),
-      declarative_performance_observer_store_.get(), perform_storage_cleanup,
-      begin, end);
+      *this, storage_key, filter_builder, std::move(storage_key_policy_matcher),
+      std::move(cookie_deletion_filter), perform_storage_cleanup, begin, end);
 }
 
 void StoragePartitionImpl::DeletionHelperDone(base::OnceClosure callback) {
@@ -3020,22 +3133,11 @@ void StoragePartitionImpl::DataDeletionHelper::RecordUnfinishedSubTasks() {
 }
 
 void StoragePartitionImpl::DataDeletionHelper::ClearData(
+    StoragePartitionImpl& storage_partition,
     const blink::StorageKey& storage_key,
     BrowsingDataFilterBuilder* filter_builder,
     StorageKeyPolicyMatcherFunction storage_key_policy_matcher,
     CookieDeletionFilterPtr cookie_deletion_filter,
-    const base::FilePath& path,
-    DOMStorageContextWrapper* dom_storage_context,
-    storage::QuotaManager* quota_manager,
-    storage::SpecialStoragePolicy* special_storage_policy,
-    storage::FileSystemContext* filesystem_context,
-    network::mojom::CookieManager* cookie_manager,
-#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
-    CdmStorageManager* cdm_storage_manager,
-#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
-    network::mojom::DeviceBoundSessionManager* device_bound_session_manager,
-    KeepAliveURLLoaderService* keep_alive_url_loader_service,
-    DeclarativePerformanceObserverStore* declarative_performance_observer_store,
     bool perform_storage_cleanup,
     const base::Time begin,
     const base::Time end) {
@@ -3059,9 +3161,6 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
   base::ScopedClosureRunner synchronous_clear_operations(
       CreateTaskCompletionClosure(TracingDataType::kSynchronous));
 
-  scoped_refptr<storage::SpecialStoragePolicy> storage_policy_ref =
-      base::WrapRefCounted(special_storage_policy);
-
   StorageKeyMatcherFunction storage_key_matcher =
       filter_builder ? filter_builder->BuildStorageKeyFilter()
                      : StorageKeyMatcherFunction();
@@ -3069,21 +3168,21 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
   // This is preferred for new storage APIs to reduce the complexity.
   auto generic_filter = CreateGenericStorageKeyMatcher(
       storage_key, storage_key_matcher, storage_key_policy_matcher,
-      storage_policy_ref);
+      storage_partition.special_storage_policy_);
 
   auto combined_storage_key_matcher = CombineStorageKeyMatcherFunctions(
       storage_key_matcher, storage_key_policy_matcher);
 
   if (remove_mask_ & REMOVE_DATA_MASK_DECLARATIVE_PERFORMANCE_OBSERVER) {
-    if (declarative_performance_observer_store) {
+    if (DeclarativePerformanceObserverStore* store =
+            storage_partition.declarative_performance_observer_store_.get()) {
       auto completion_callback = CreateTaskCompletionClosure(
           TracingDataType::kDeclarativePerformanceObserver);
       if (!storage_key_origin_empty) {
-        declarative_performance_observer_store->ClearDataForOrigin(
-            storage_key.origin(), std::move(completion_callback));
+        store->ClearDataForOrigin(storage_key.origin(),
+                                  std::move(completion_callback));
       } else if (generic_filter.is_null()) {
-        declarative_performance_observer_store->ClearAllData(
-            std::move(completion_callback));
+        store->ClearAllData(std::move(completion_callback));
       } else {
         auto origin_matcher = base::BindRepeating(
             [](const StorageKeyMatcherFunction& filter,
@@ -3091,12 +3190,37 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
               return filter.Run(blink::StorageKey::CreateFirstParty(origin));
             },
             generic_filter);
-        declarative_performance_observer_store->ClearDataWithFilter(
-            std::move(origin_matcher), std::move(completion_callback));
+        store->ClearDataWithFilter(std::move(origin_matcher),
+                                   std::move(completion_callback));
       }
     }
   }
 
+  // Abort matching keepalive loads in the browser process first. If any active
+  // network `URLLoader`s were cancelled, ask `NetworkContext` to destroy the
+  // matching loaders in the network service and wait for the
+  // `CancelKeepaliveRequests()` reply before issuing
+  // `CookieManager::DeleteCookies()` and
+  // `DeviceBoundSessionManager::DeleteAllSessions()` (which run on separate
+  // unassociated Mojo pipes). Because `CancelKeepaliveRequests()` is sent on
+  // the `NetworkContext` pipe before `ClearData()` returns, any subsequent
+  // `ClearHttpCache()` call on `NetworkContext` is also FIFO-ordered after it.
+  const bool clear_active_keepalive_loads =
+      (remove_mask_ & REMOVE_DATA_MASK_ACTIVE_KEEPALIVE_LOADS) != 0;
+  const bool clear_inactive_keepalive_loads =
+      (remove_mask_ & REMOVE_DATA_MASK_INACTIVE_KEEPALIVE_LOADS) != 0;
+  std::vector<base::UnguessableToken> cancelled_keepalive_tokens;
+  if (clear_active_keepalive_loads || clear_inactive_keepalive_loads) {
+    if (KeepAliveURLLoaderService* keep_alive_url_loader_service =
+            storage_partition.GetKeepAliveURLLoaderService()) {
+      cancelled_keepalive_tokens =
+          keep_alive_url_loader_service->ClearKeepAliveURLLoaders(
+              generic_filter, clear_active_keepalive_loads,
+              clear_inactive_keepalive_loads);
+    }
+  }
+
+  base::OnceClosure cookies_done;
   if (remove_mask_ & REMOVE_DATA_MASK_COOKIES) {
     // The CookieDeletionFilter has a redundant time interval to `begin` and
     // `end`. Ensure that the filter has no time interval specified to help
@@ -3117,14 +3241,52 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
           net::CookiePartitionKeyCollection(storage_key.ToCookiePartitionKey());
     }
 
-    cookie_manager->DeleteCookies(
-        std::move(cookie_deletion_filter),
-        base::BindOnce(
-            &OnClearedCookies,
-            // Handle the cookie store being destroyed and the callback thus not
-            // being called.
-            mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-                CreateTaskCompletionClosure(TracingDataType::kCookies))));
+    cookies_done = CreateTaskCompletionClosure(TracingDataType::kCookies);
+  }
+
+  // `storage_key_policy_matcher` cannot be evaluated in the network service,
+  // so a deletion that is scoped only by it is not applied to device bound
+  // sessions. See `NetworkContext::ClearDeviceBoundSessionsSessionOnlyData()`.
+  network::mojom::ClearDataFilterPtr device_bound_sessions_filter;
+  base::OnceClosure device_bound_sessions_done;
+  if (remove_mask_ & REMOVE_DATA_MASK_DEVICE_BOUND_SESSIONS &&
+      (filter_builder || storage_key_policy_matcher.is_null()) &&
+      storage_partition.GetDeviceBoundSessionManager()) {
+    if (filter_builder) {
+      device_bound_sessions_filter =
+          filter_builder->BuildNetworkServiceFilter();
+    } else if (!storage_key_origin_empty) {
+      // TODO(crbug.com/329705715): `ClearDataFilter` does not support storage
+      // partitioning yet, so clearing a third-party `StorageKey` clears the
+      // sessions for `storage_key.origin()`.
+      device_bound_sessions_filter = network::mojom::ClearDataFilter::New();
+      device_bound_sessions_filter->type =
+          network::mojom::ClearDataFilter::Type::DELETE_MATCHES;
+      device_bound_sessions_filter->origins.push_back(storage_key.origin());
+    }
+    device_bound_sessions_done =
+        CreateTaskCompletionClosure(TracingDataType::kDeviceBoundSessions);
+  }
+
+  if (!cancelled_keepalive_tokens.empty()) {
+    base::OnceClosure keepalive_done =
+        CreateTaskCompletionClosure(TracingDataType::kKeepAliveLoads);
+    storage_partition.GetNetworkContext()->CancelKeepaliveRequests(
+        std::move(cancelled_keepalive_tokens),
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&DeleteCookiesAndDeviceBoundSessions,
+                           storage_partition.weak_factory_.GetWeakPtr(),
+                           std::move(cookie_deletion_filter),
+                           std::move(cookies_done),
+                           std::move(device_bound_sessions_filter), begin, end,
+                           std::move(device_bound_sessions_done))
+                .Then(std::move(keepalive_done))));
+  } else {
+    DeleteCookiesAndDeviceBoundSessions(
+        storage_partition.weak_factory_.GetWeakPtr(),
+        std::move(cookie_deletion_filter), std::move(cookies_done),
+        std::move(device_bound_sessions_filter), begin, end,
+        std::move(device_bound_sessions_done));
   }
 
   // It is not expected to only delete internal interest group data, or to
@@ -3143,8 +3305,9 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
         base::IgnoreArgs<bool>(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             CreateTaskCompletionClosure(TracingDataType::kCdmStorage))));
 
-    cdm_storage_manager->DeleteData(generic_filter, storage_key, begin, end,
-                                    std::move(cdm_deletion_callback));
+    storage_partition.cdm_storage_manager_->DeleteData(
+        generic_filter, storage_key, begin, end,
+        std::move(cdm_deletion_callback));
   }
 #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
 
@@ -3153,83 +3316,62 @@ void StoragePartitionImpl::DataDeletionHelper::ClearData(
       remove_mask_ & REMOVE_DATA_MASK_SERVICE_WORKERS ||
       remove_mask_ & REMOVE_DATA_MASK_CACHE_STORAGE) {
     ClearQuotaManagedData(
-        quota_manager, begin, end,
+        storage_partition.quota_manager_, begin, end,
         StoragePartitionImpl::GenerateQuotaClientTypes(remove_mask_),
-        storage_key, storage_policy_ref, combined_storage_key_matcher,
-        perform_storage_cleanup,
+        storage_key, storage_partition.special_storage_policy_,
+        combined_storage_key_matcher, perform_storage_cleanup,
         CreateTaskCompletionClosure(TracingDataType::kQuota));
   }
 
   if (remove_mask_ & REMOVE_DATA_MASK_LOCAL_STORAGE) {
     ClearLocalStorage(
-        base::WrapRefCounted(dom_storage_context), storage_policy_ref,
-        combined_storage_key_matcher, storage_key, perform_storage_cleanup,
-        begin, end,
+        storage_partition.dom_storage_context_,
+        storage_partition.special_storage_policy_, combined_storage_key_matcher,
+        storage_key, perform_storage_cleanup, begin, end,
         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             CreateTaskCompletionClosure(TracingDataType::kLocalStorage)));
 
     // TODO(crbug.com/41457196): Sometimes SessionStorage fails to call its
     // callback. Figure out why.
     ClearSessionStorage(
-        base::WrapRefCounted(dom_storage_context), generic_filter,
+        storage_partition.dom_storage_context_, generic_filter,
         perform_storage_cleanup,
         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             CreateTaskCompletionClosure(TracingDataType::kSessionStorage)));
   }
 
+  // Shader cache entries can't be selected by origin (WebGPU ones are keyed by
+  // NetworkIsolationKey, WebGL ones by content only), so they can only be
+  // cleared by time range, for all origins at once. When
+  // `kDisablePartialStorageCleanupForGPUDiskCache` is enabled, deletions scoped
+  // to particular origins (e.g. Clear-Site-Data, or session-only data on exit)
+  // skip them.
+  const bool is_origin_scoped_deletion =
+      !storage_key_origin_empty ||
+      (filter_builder ? !filter_builder->MatchesMostOriginsAndDomains()
+                      : !storage_key_policy_matcher.is_null());
   if ((remove_mask_ & REMOVE_DATA_MASK_SHADER_CACHE) &&
-      // Old behavior: Always execute the code block below.
-      // New behavior: If kDisablePartialStorageCleanupForGPUDiskCache == true
-      // then consider the behavior of perform_storage_cleanup
-      // in executing the code. Note that the feature flag is only relevant
-      // when perform_storage_cleanup is false.
       (!base::FeatureList::IsEnabled(
            features::kDisablePartialStorageCleanupForGPUDiskCache) ||
-       perform_storage_cleanup)) {
+       !is_origin_scoped_deletion)) {
     gpu::GpuDiskCacheFactory* gpu_cache_factory =
         GetGpuDiskCacheFactorySingleton();
     // May be null in tests where it is difficult to plumb through a test
-    // storage partition.
-    if (!path.empty() && gpu_cache_factory) {
+    // storage partition. Only clear the GPU shader disk caches that the
+    // renderers of this partition use (see `GetGpuShaderDiskCachePath()`).
+    std::optional<base::FilePath> path =
+        storage_partition.GetGpuShaderDiskCachePath();
+    if (path && !path->empty() && gpu_cache_factory) {
       // Clear the path for all the different GPU cache sub-types.
       base::RepeatingClosure barrier = base::BarrierClosure(
           gpu::kGpuDiskCacheTypes.size(),
           CreateTaskCompletionClosure(TracingDataType::kGpuCache));
       for (gpu::GpuDiskCacheType type : gpu::kGpuDiskCacheTypes) {
         gpu_cache_factory->ClearByPath(
-            path.Append(gpu::GetGpuDiskCacheSubdir(type)), begin, end,
+            path->Append(gpu::GetGpuDiskCacheSubdir(type)), begin, end,
             base::BindOnce(&ClearedGpuCache, barrier));
       }
     }
-  }
-
-  // `storage_key_policy_matcher` cannot be evaluated in the network service,
-  // so a deletion that is scoped only by it is not applied to device bound
-  // sessions. See NetworkContext::ClearDeviceBoundSessionsSessionOnlyData().
-  if (remove_mask_ & REMOVE_DATA_MASK_DEVICE_BOUND_SESSIONS &&
-      device_bound_session_manager &&
-      (filter_builder || storage_key_policy_matcher.is_null())) {
-    network::mojom::ClearDataFilterPtr filter;
-    if (filter_builder) {
-      filter = filter_builder->BuildNetworkServiceFilter();
-    } else if (!storage_key_origin_empty) {
-      // TODO(crbug.com/329705715): `ClearDataFilter` does not support storage
-      // partitioning yet, so clearing a third-party `StorageKey` clears the
-      // sessions for `storage_key.origin()`.
-      filter = network::mojom::ClearDataFilter::New();
-      filter->type = network::mojom::ClearDataFilter::Type::DELETE_MATCHES;
-      filter->origins.push_back(storage_key.origin());
-    }
-    device_bound_session_manager->DeleteAllSessions(
-        net::device_bound_sessions::DeletionReason::kStoragePartitionCleared,
-        begin, end, std::move(filter),
-        mojo::WrapCallbackWithDefaultInvokeIfNotRun(CreateTaskCompletionClosure(
-            TracingDataType::kDeviceBoundSessions)));
-  }
-
-  if (remove_mask_ & REMOVE_KEEPALIVE_LOADS_ATTEMPTING_RETRY &&
-      keep_alive_url_loader_service) {
-    keep_alive_url_loader_service->ClearKeepAliveURLLoadersAttemptingRetry();
   }
 }
 
@@ -3367,6 +3509,13 @@ void StoragePartitionImpl::ClearBluetoothAllowedDevicesMap() {
   bluetooth_allowed_devices_map_->Clear();
 }
 
+void StoragePartitionImpl::ClearBluetoothAllowedDevicesMapForOrigin(
+    const url::Origin& origin) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK(initialized_);
+  bluetooth_allowed_devices_map_->ClearForOrigin(origin);
+}
+
 void StoragePartitionImpl::AddObserver(DataRemovalObserver* observer) {
   data_removal_observers_.AddObserver(observer);
 }
@@ -3445,6 +3594,20 @@ std::optional<base::FilePath> StoragePartitionImpl::GetStoragePartitionPath()
   return browser_context_->GetPath().Append(relative_partition_path_);
 }
 
+std::optional<base::FilePath> StoragePartitionImpl::GetGpuShaderDiskCachePath()
+    const {
+  if (!is_in_memory()) {
+    return partition_path_;
+  }
+  // Only query the kill switch for the partitions whose behavior it changes.
+  if (browser_context_->IsOffTheRecord() ||
+      base::FeatureList::IsEnabled(
+          features::kGpuShaderDiskCacheOnlyForOnDiskPartitions)) {
+    return std::nullopt;
+  }
+  return partition_path_;
+}
+
 // static
 mojo::Remote<storage::mojom::StorageService>&
 StoragePartitionImpl::GetStorageService() {
@@ -3464,6 +3627,12 @@ void StoragePartitionImpl::BindLockManager(
     const base::UnguessableToken& token,
     mojo::PendingReceiver<blink::mojom::LockManager> receiver) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+  if (storage_key.origin().opaque()) {
+    // Opaque origins are not valid for Web Locks access (and serializing an
+    // opaque `StorageKey` in `QuotaDatabase` hits a `DCHECK`), so drop the
+    // receiver.
+    return;
+  }
 
   GetQuotaManagerProxy()->UpdateOrCreateBucket(
       storage::BucketInitParams::ForDefaultBucket(storage_key),
@@ -3627,15 +3796,20 @@ void StoragePartitionImpl::InitNetworkContext() {
     }
   }
 
-#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS) && !BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+  device_bound_sessions_enabled_ =
+      context_params->device_bound_sessions_enabled;
+#if !BUILDFLAG(IS_ANDROID)
   // TODO(https://crbug.com/353770817): Android does not support non-interactive
   // certificate selection. Do not enable this for Android.
-  if (base::FeatureList::IsEnabled(
+  if (device_bound_sessions_enabled_ &&
+      base::FeatureList::IsEnabled(
           net::features::kDeviceBoundSessionsClientCertSelection)) {
     context_params->device_bound_sessions_network_observer =
         CreateURLLoaderNetworkObserverForDeviceBoundSessions();
   }
-#endif
+#endif  // !BUILDFLAG(IS_ANDROID)
+#endif  // BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
 
   network_context_owner_->network_context.reset();
   CreateNetworkContextInNetworkService(
@@ -3768,9 +3942,13 @@ std::optional<blink::StorageKey>
 StoragePartitionImpl::CalculateStorageKeyForClearSiteData(
     const url::Origin& origin,
     const std::optional<net::SchemefulSite>& top_level_site,
-    const std::optional<base::UnguessableToken>& nonce) {
-  if (!blink::StorageKey::IsThirdPartyStoragePartitioningEnabled()) {
-    return std::nullopt;
+    const std::optional<base::UnguessableToken>& nonce,
+    const net::CookiePartitionKey* cookie_partition_key) {
+  CHECK(blink::StorageKey::IsThirdPartyStoragePartitioningEnabled());
+  CHECK(!origin.opaque());
+
+  if (nonce) {
+    return blink::StorageKey::CreateWithNonce(origin, *nonce);
   }
 
   const URLLoaderNetworkContext& context =
@@ -3779,43 +3957,50 @@ StoragePartitionImpl::CalculateStorageKeyForClearSiteData(
           std::get_if<URLLoaderNetworkContext::SharedOrServiceWorkerContext>(
               &context.context())) {
     if (worker_context->storage_key.has_value()) {
-      if (nonce) {
-        return blink::StorageKey::CreateWithNonce(origin, *nonce);
-      }
       return worker_context->storage_key->WithOrigin(origin);
     }
-    return std::nullopt;
+    return ClearSiteDataStorageKeyFromNetwork(origin, top_level_site,
+                                              cookie_partition_key);
   }
 
-  NavigationOrDocumentHandle* handle = context.navigation_or_document();
-  if (!handle) {
-    return std::nullopt;
-  }
-  FrameTreeNode* node = handle->GetFrameTreeNode();
-  if (!node) {
-    return std::nullopt;
-  }
-  RenderFrameHostImpl* frame_host = node->current_frame_host();
-  if (!frame_host) {
-    return std::nullopt;
+  if (std::holds_alternative<
+          URLLoaderNetworkContext::DeviceBoundSessionContext>(
+          context.context())) {
+    return ClearSiteDataStorageKeyFromNetwork(origin, top_level_site,
+                                              cookie_partition_key);
   }
 
-  blink::StorageKey proposed_storage_key =
-      frame_host->CalculateStorageKey(origin, base::OptionalToPtr(nonce));
-
-  // It's possible to get a 1P key above despite being in a cross-site fetch.
-  // The logic below resolves the issue by reconstructing the 3P key using
-  // trusted data from the network service to derive the correct 3P StorageKey.
-  // This ensures when a Clear-Site-Data header is seen in a 1P context on a
-  // fetch we clear 1P and 3P data, but when the same header is seen in a 3P
-  // context, only the 3P data is cleared.
-  if (proposed_storage_key.IsFirstPartyContext() && top_level_site &&
-      *top_level_site != proposed_storage_key.top_level_site()) {
-    proposed_storage_key = blink::StorageKey::Create(
-        proposed_storage_key.origin(), *top_level_site,
-        blink::mojom::AncestorChainBit::kCrossSite);
+  if (GetContentClient()->browser()->ShouldUseFirstPartyStorageKey(origin)) {
+    return blink::StorageKey::CreateFirstParty(origin);
   }
-  return proposed_storage_key;
+
+  if (const auto* rfh_context =
+          std::get_if<URLLoaderNetworkContext::RenderFrameHostContext>(
+              &context.context())) {
+    if (rfh_context->storage_key.has_value()) {
+      return AdjustClearSiteDataStorageKey(
+          rfh_context->storage_key->WithOrigin(origin),
+          rfh_context->storage_key->origin(), top_level_site,
+          cookie_partition_key);
+    }
+    return ClearSiteDataStorageKeyFromNetwork(origin, top_level_site,
+                                              cookie_partition_key);
+  }
+
+  // Subframe navigations scope to the parent frame's StorageKey, saved when the
+  // observer was created. Main-frame navigations have no parent and are scoped
+  // from the network parameters alone.
+  const auto& nav_context =
+      std::get<URLLoaderNetworkContext::NavigationRequestContext>(
+          context.context());
+  if (nav_context.parent_storage_key.has_value()) {
+    return AdjustClearSiteDataStorageKey(
+        nav_context.parent_storage_key->WithOrigin(origin),
+        nav_context.parent_storage_key->origin(), top_level_site,
+        cookie_partition_key);
+  }
+  return ClearSiteDataStorageKeyFromNetwork(origin, top_level_site,
+                                            cookie_partition_key);
 }
 
 GlobalRenderFrameHostId
@@ -3910,18 +4095,29 @@ bool StoragePartitionImpl::SupportsRendererAccessibleHttpCache() {
 }
 
 StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
-    GlobalRenderFrameHostId render_frame_host_id)
+    GlobalRenderFrameHostId render_frame_host_id,
+    const std::optional<blink::StorageKey>& storage_key)
     : context_(RenderFrameHostContext{}) {
-  if (auto* rfh = RenderFrameHostImpl::FromID(render_frame_host_id)) {
-    std::get<RenderFrameHostContext>(context_).navigation_or_document =
-        rfh->GetNavigationOrDocumentHandle();
+  auto& rfh_context = std::get<RenderFrameHostContext>(context_);
+  auto* rfh = RenderFrameHostImpl::FromID(render_frame_host_id);
+  if (rfh) {
+    rfh_context.navigation_or_document = rfh->GetNavigationOrDocumentHandle();
+  }
+  if (storage_key.has_value()) {
+    rfh_context.storage_key = storage_key;
+  } else if (rfh) {
+    rfh_context.storage_key = rfh->GetStorageKey();
   }
 }
 
 StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
     NavigationRequest& navigation_request)
     : context_(NavigationRequestContext{
-          navigation_request.navigation_or_document_handle()}) {}
+          navigation_request.navigation_or_document_handle(),
+          navigation_request.GetParentFrame()
+              ? std::make_optional(
+                    navigation_request.GetParentFrame()->GetStorageKey())
+              : std::nullopt}) {}
 
 StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
     const network::OriginatingProcessId& process_id,
@@ -3945,8 +4141,10 @@ StoragePartitionImpl::URLLoaderNetworkContext::~URLLoaderNetworkContext() =
 
 StoragePartitionImpl::URLLoaderNetworkContext
 StoragePartitionImpl::URLLoaderNetworkContext::CreateForRenderFrameHost(
-    GlobalRenderFrameHostId render_frame_host_id) {
-  return StoragePartitionImpl::URLLoaderNetworkContext(render_frame_host_id);
+    GlobalRenderFrameHostId render_frame_host_id,
+    const std::optional<blink::StorageKey>& storage_key) {
+  return StoragePartitionImpl::URLLoaderNetworkContext(render_frame_host_id,
+                                                       storage_key);
 }
 
 StoragePartitionImpl::URLLoaderNetworkContext
@@ -4018,6 +4216,10 @@ bool StoragePartitionImpl::URLLoaderNetworkContext::
   }
 
   return navigation_or_document()->IsInPrimaryMainFrame();
+}
+
+bool StoragePartitionImpl::IsGuest() const {
+  return is_guest_;
 }
 
 }  // namespace content

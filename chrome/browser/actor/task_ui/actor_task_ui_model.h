@@ -13,7 +13,7 @@
 #include "base/observer_list_types.h"
 #include "base/time/time.h"
 #include "base/types/id_type.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/task_id.h"
 
 namespace actor {
@@ -83,6 +83,8 @@ class ActorTaskUiModel {
     base::Time time;
     // What the task reported, ready to show.
     std::string text;
+
+    friend bool operator==(const WorklogEntry&, const WorklogEntry&) = default;
   };
 
   // What the task needs from the user before it can continue: a confirmation,
@@ -109,6 +111,8 @@ class ActorTaskUiModel {
     Kind kind = Kind::kOther;
     // Text from the task that explains what it needs, ready to show.
     std::string message;
+
+    friend bool operator==(const UserRequest&, const UserRequest&) = default;
   };
 
   // A snapshot of one task. Surfaces render it as is; they don't keep it.
@@ -129,6 +133,10 @@ class ActorTaskUiModel {
     std::optional<TaskId> actor_task_id;
     // The server-side task ID, when the task came from the server.
     std::optional<std::string> server_task_id;
+    // What the task is doing, for example "Book a flight", ready to show.
+    // Empty when the caller gave no title. Doesn't change for the task's
+    // lifetime.
+    std::string title;
 
     // Where the task is in its life.
     Lifecycle lifecycle = Lifecycle::kStarting;
@@ -140,7 +148,7 @@ class ActorTaskUiModel {
     // A caller-defined outcome code, set once the task ends, for surfaces
     // that show more than success or failure.
     std::optional<std::string> outcome_code;
-    // Oldest first.
+    // Oldest first. Surfaces decide how many entries to show.
     std::vector<WorklogEntry> worklog;
 
     // The surface the task most recently acted in on this device: a tab, or a
@@ -152,24 +160,25 @@ class ActorTaskUiModel {
     base::Time start_time;
 
     // Which controls the task allows right now, given its lifecycle and its
-    // caller. Surfaces offer only these. Empty when none apply.
+    // state, such as whether its page is in a tab. Surfaces offer only these.
+    // Empty when none apply.
     Controls allowed_controls;
+
+    friend bool operator==(const TaskView&, const TaskView&) = default;
   };
 
   class Observer : public base::CheckedObserver {
    public:
-    virtual void OnTaskAdded(const TaskView& task) {}
-    // Called whenever any field of `task` changes, including a new worklog
-    // entry.
+    // Called when the model starts listing `task`, and whenever any field of
+    // `task` changes after that, including a new worklog entry.
     virtual void OnTaskUpdated(const TaskView& task) {}
-    // The model no longer lists the task, for example after a finished task
-    // ages out.
+    // The model no longer lists the task.
     virtual void OnTaskRemoved(TaskUiId id) {}
   };
 
   virtual ~ActorTaskUiModel() = default;
 
-  // Running tasks and recently finished ones, most recently started first.
+  // Running and finished tasks, most recently started first.
   virtual std::vector<TaskView> GetTasks() const = 0;
   virtual std::optional<TaskView> GetTask(TaskUiId id) const = 0;
 
@@ -185,9 +194,10 @@ class ActorTaskUiModel {
   // Pauses the task without giving the user its page. The task waits until
   // `Resume()`.
   virtual void Pause(TaskUiId id) = 0;
-  // Gives the user control of the task's tab and brings it to the front. For a
-  // headless task, only a surface the actor layer owns can be moved into a
-  // tab; otherwise the caller decides how to show the page.
+  // Gives the user control of the task's page, selects its tab, and brings its
+  // window to the front. For a headless task, only a surface the actor layer
+  // owns can be moved into a tab; otherwise the caller decides how to show the
+  // page.
   virtual void TakeOver(TaskUiId id) = 0;
   // Hands control back to the task after `kPaused`, `kNeedsUser`, or
   // `kUserInControl`.

@@ -45,8 +45,11 @@
 #include "media/filters/opus_audio_decoder.h"
 
 #if BUILDFLAG(ENABLE_FFMPEG)
-#include "media/filters/ffmpeg_audio_decoder.h"
 #include "media/filters/ffmpeg_demuxer.h"
+#endif
+
+#if BUILDFLAG(ENABLE_FFMPEG_AUDIO_DECODERS)
+#include "media/filters/ffmpeg_audio_decoder.h"
 #endif
 
 #if BUILDFLAG(ENABLE_SYMPHONIA_DEMUXER)
@@ -106,6 +109,7 @@ class CrossOriginFileDataSourceWrapper : public CrossOriginDataSource {
     static const std::string kEmptyMimeType;
     return kEmptyMimeType;
   }
+  bool HasNoSniff() const override { return false; }
   void Initialize(base::OnceCallback<void(bool)> init_cb) override {
     std::move(init_cb).Run(true);
   }
@@ -181,6 +185,7 @@ class TestDataSourceFactory : public CrossOriginDataSource::Factory {
   void Create(const GURL& uri,
               DataSource::CacheMode,
               DataSource::EncodingMode,
+              DataSource::CorsMode,
               base::OnceCallback<void(std::unique_ptr<CrossOriginDataSource>)>
                   callback) override {
     auto file_data_source =
@@ -264,7 +269,7 @@ std::vector<std::unique_ptr<AudioDecoder>> CreateAudioDecodersForTest(
       std::make_unique<SymphoniaAudioDecoder>(media_task_runner, media_log));
 #endif
 
-#if BUILDFLAG(ENABLE_FFMPEG)
+#if BUILDFLAG(ENABLE_FFMPEG_AUDIO_DECODERS)
   audio_decoders.push_back(
       std::make_unique<FFmpegAudioDecoder>(media_task_runner, media_log));
 #endif
@@ -400,6 +405,10 @@ void PipelineIntegrationTestBase::OnError(PipelineStatus status) {
 
 void PipelineIntegrationTestBase::OnFallback(PipelineStatus status) {
   DCHECK(status != PIPELINE_OK);
+}
+
+void PipelineIntegrationTestBase::OnRendererSwitchRequired() {
+  // Integration tests do not exercise late renderer switching.
 }
 
 void PipelineIntegrationTestBase::SetCreateRendererCB(
@@ -774,6 +783,9 @@ std::unique_ptr<Renderer> PipelineIntegrationTestBase::CreateRendererImpl(
     if (webaudio_attached_ || hashing_enabled_) {
       clockless_audio_sink_->SetIsOptimizedForHardwareParametersForTesting(
           false);
+    }
+    if (webaudio_attached_) {
+      clockless_audio_sink_->SetPrefersStreamChannelLayoutForTesting(true);
     }
   }
 

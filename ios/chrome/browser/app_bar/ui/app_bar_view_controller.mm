@@ -5,37 +5,39 @@
 #import "ios/chrome/browser/app_bar/ui/app_bar_view_controller.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import <algorithm>
 #import <optional>
 
+#import "base/ios/block_types.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
+#import "base/notreached.h"
 #import "components/strings/grit/components_strings.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_assistant_button_symbol.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_background_view.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_constants.h"
-#import "ios/chrome/browser/app_bar/ui/app_bar_iph_background_view.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_mutator.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_view.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/intents/model/intents_donation_helper.h"
 #import "ios/chrome/browser/ntp/shared/metrics/home_metrics.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
+#import "ios/chrome/browser/shared/public/commands/actor_overlay_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_grid_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
+#import "ios/chrome/browser/shared/ui/util/disabled_buttons_tap_gesture_recognizer.h"
 #import "ios/chrome/browser/shared/ui/util/layout_constants.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
-#import "ios/chrome/common/ui/util/dynamic_type_util.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 
@@ -43,11 +45,10 @@ namespace {
 
 // The font size for the tab count label.
 constexpr CGFloat kTabGridFontSize = 11;
-// The size of the button images.
-constexpr CGFloat kButtonImageSize = 23;
-constexpr CGFloat kFiveButtonAppBarButtonImageSize = 24;
-// The padding between the image and the text in the buttons.
-constexpr CGFloat kButtonImagePadding = 3;
+// The size of the circular avatar in the assistant button.
+constexpr CGFloat kAvatarImageSize = 23;
+// The point size of the button symbols.
+constexpr CGFloat kButtonSymbolPointSize = 24;
 // The shadow radius for the buttons.
 constexpr CGFloat kButtonShadowRadius = 3;
 // The shadow opacity for the buttons.
@@ -65,92 +66,104 @@ constexpr CGFloat kButtonsFullscreenMoveDistance = 8;
 // Offset of the tab count label in the tab grid button tab group state.
 constexpr CGFloat kTabGroupLabelOffset = 3;
 
-// The size of the assistant button highlight.
-constexpr CGFloat kAssistantHighlightWidth = 44;
-constexpr CGFloat kAssistantHighlightHeight = 30;
+// The diameter of the circular assistant button highlight.
+constexpr CGFloat kAssistantHighlightSize = 36;
 // The animation configuration for the assistant button highlight.
 constexpr CGFloat kAssistantHighlightDuration = 0.2;
 
 // The spacing inside the stack view.
 constexpr CGFloat kStackViewSpacing = 4;
-// The horizontal margins of the stack view.
+// The horizontal margins of the stack view in portrait and in landscape.
 constexpr CGFloat kStackViewHorizontalMargin = 8;
-constexpr CGFloat kFiveButtonStackViewLandscapeHorizontalMargin = 4;
-// The vertical offset of the stack view in portrait.
-constexpr CGFloat kStackViewPortraitVerticalOffset = 2;
-constexpr CGFloat kFiveButtonStackViewPortraitVerticalOffset = 24;
+constexpr CGFloat kStackViewLandscapeHorizontalMargin = 4;
+// Bottom inset reserved for the iOS Home Indicator (5 pt height + 8 pt bottom
+// margin) in portrait so icons sit equidistant from the top of the App Bar and
+// the Home Indicator.
+constexpr CGFloat kHomeIndicatorBottomInset = 13;
 
 // The inner padding of the buttons.
 constexpr CGFloat kButtonHorizontalPadding = 4;
 constexpr CGFloat kButtonVerticalPadding = 12;
 
-// Duration of the IPH show/hide animation.
-constexpr CGFloat kIPHAnimationDuration = 0.3;
+// Background opacity for circular button backgrounds (open new tab button and
+// assistant button highlight) in light and dark modes.
+constexpr CGFloat kButtonCircleBackgroundLightAlpha = 0.07;
+constexpr CGFloat kButtonCircleBackgroundDarkAlpha = 0.25;
 
-// Background opacity for the open new tab button circle in light and dark
-// modes.
-constexpr CGFloat kOpenNewTabButtonBackgroundLightAlpha = 0.07;
-constexpr CGFloat kOpenNewTabButtonBackgroundDarkAlpha = 0.25;
+// Returns the background color for circular button backgrounds (open new tab
+// button and assistant button highlight).
+UIColor* ButtonCircleBackgroundColor() {
+  return [UIColor
+      colorWithDynamicProvider:^UIColor*(UITraitCollection* traitCollection) {
+        CGFloat alpha =
+            traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? kButtonCircleBackgroundDarkAlpha
+                : kButtonCircleBackgroundLightAlpha;
+        return [UIColor.blackColor colorWithAlphaComponent:alpha];
+      }];
+}
+
+// Size, Tab Groups corner radius, and page-transition animation duration for
+// the New Tab button background.
+constexpr CGFloat kOpenNewTabBackgroundSize = 36;
+constexpr CGFloat kOpenNewTabTabGroupsCornerRadius = 10;
+constexpr NSTimeInterval kOpenNewTabBackgroundAnimationDuration = 0.15;
+
+// Visual appearance states for the New Tab button.
+enum class OpenNewTabButtonAppearance {
+  // Browsing state: translucent dark circle behind the standard `+` symbol.
+  kBrowsing,
+  // Regular Tab Grid state: blue circle with a black `+` symbol.
+  kTabGridRegular,
+  // Incognito Tab Grid state: white circle with a black `+` symbol.
+  kTabGridIncognito,
+  // Tab Groups page state: blue rounded square with a black `+` symbol.
+  kTabGridTabGroups,
+};
+
+// Returns the background color for the New Tab button in `appearance`.
+UIColor* OpenNewTabBackgroundColor(OpenNewTabButtonAppearance appearance) {
+  switch (appearance) {
+    case OpenNewTabButtonAppearance::kBrowsing:
+      return ButtonCircleBackgroundColor();
+    case OpenNewTabButtonAppearance::kTabGridRegular:
+    case OpenNewTabButtonAppearance::kTabGridTabGroups:
+      return [UIColor colorNamed:kStaticBlue400Color];
+    case OpenNewTabButtonAppearance::kTabGridIncognito:
+      return UIColor.whiteColor;
+  }
+  NOTREACHED();
+}
+
+// Returns true if `appearance` represents an opaque Tab Grid state.
+bool IsTabGridAppearance(std::optional<OpenNewTabButtonAppearance> appearance) {
+  if (!appearance.has_value()) {
+    return false;
+  }
+  switch (appearance.value()) {
+    case OpenNewTabButtonAppearance::kBrowsing:
+      return false;
+    case OpenNewTabButtonAppearance::kTabGridRegular:
+    case OpenNewTabButtonAppearance::kTabGridIncognito:
+    case OpenNewTabButtonAppearance::kTabGridTabGroups:
+      return true;
+  }
+  NOTREACHED();
+}
 
 // Returns the color to be used as foreground color for the buttons.
 UIColor* ButtonsForegroundColor() {
-  return IsLightAppBarEnabled() ? [UIColor colorNamed:kGrey900Color]
-                                : UIColor.whiteColor;
+  return [UIColor colorNamed:kGrey900Color];
 }
 
 // Returns the inverted foreground color for the buttons.
 UIColor* InvertedButtonsForegroundColor() {
-  return IsLightAppBarEnabled() ? [UIColor colorNamed:kGrey50Color]
-                                : UIColor.blackColor;
-}
-
-// Returns the configuration for all the symbols.
-UIImageSymbolConfiguration* AppBarSymbolConfiguration() {
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    return [UIImageSymbolConfiguration
-        configurationWithPointSize:kFiveButtonAppBarButtonImageSize
-                            weight:UIImageSymbolWeightMedium
-                             scale:UIImageSymbolScaleMedium];
-  }
-  return [UIImageSymbolConfiguration
-      configurationWithPointSize:kButtonImageSize
-                          weight:UIImageSymbolWeightSemibold
-                           scale:UIImageSymbolScaleMedium];
+  return [UIColor colorNamed:kGrey50Color];
 }
 
 // Returns a symbol with the common configuration.
 UIImage* AppBarSymbol(Symbol symbol) {
-  UIImage* image = SymbolWithConfiguration(symbol, AppBarSymbolConfiguration());
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    if (symbol == SymbolPlusCircleFill) {
-      UIColor* newTabButtonBackgroundColor =
-          [UIColor colorWithDynamicProvider:^UIColor*(
-                       UITraitCollection* traitCollection) {
-            CGFloat alpha =
-                traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
-                    ? kOpenNewTabButtonBackgroundDarkAlpha
-                    : kOpenNewTabButtonBackgroundLightAlpha;
-            return [UIColor.blackColor colorWithAlphaComponent:alpha];
-          }];
-      return SymbolWithPalette(
-          image, @[ ButtonsForegroundColor(), newTabButtonBackgroundColor ]);
-    }
-  }
-  return image;
-}
-
-// Returns the font size for the buttons.
-UIFont* ButtonFontSize(UITraitCollection* traitCollection) {
-  UIContentSizeCategory category = ContentSizeCategoryWithMaxCategory(
-      traitCollection.preferredContentSizeCategory,
-      UIContentSizeCategoryExtraExtraLarge);
-  UITraitCollection* cappedTraits = [UITraitCollection
-      traitCollectionWithPreferredContentSizeCategory:category];
-  UIFontDescriptor* descriptor = [UIFontDescriptor
-      preferredFontDescriptorWithTextStyle:UIFontTextStyleCaption2
-             compatibleWithTraitCollection:cappedTraits];
-  return [UIFont systemFontOfSize:descriptor.pointSize
-                           weight:UIFontWeightMedium];
+  return SymbolWithPointSize(symbol, kButtonSymbolPointSize);
 }
 
 // Returns the alpha for the button based on its enabled and highlighted state.
@@ -159,20 +172,12 @@ CGFloat ButtonHighlightAlpha(UIButton* button) {
   return useEnabledColor ? 1.0 : 0.5;
 }
 
-// Returns the background color of the assistant button highlight.
-UIColor* AssistantHighlightBackgroundColor() {
-  UIColor* color = IsLightAppBarEnabled()
-                       ? [UIColor colorNamed:kSolidBlackColor]
-                       : UIColor.whiteColor;
-  return [color colorWithAlphaComponent:0.15];
-}
-
-// Returns `avatar` cropped into a circle of `kButtonImageSize` and centered on
-// a transparent canvas matching `reference_size` so its label aligns with SF
+// Returns `avatar` cropped into a circle of `kAvatarImageSize` and centered on
+// a transparent canvas matching `reference_size` so its icon aligns with SF
 // Symbol buttons.
 UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
                                          CGSize reference_size) {
-  UIImage* circular_avatar = CircularImageFromImage(avatar, kButtonImageSize);
+  UIImage* circular_avatar = CircularImageFromImage(avatar, kAvatarImageSize);
   CGFloat circular_avatar_height = circular_avatar.size.height;
   CGFloat circular_avatar_width = circular_avatar.size.width;
 
@@ -226,6 +231,10 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   // Whether forward/backward navigations are currently allowed.
   BOOL _canNavigateBack;
   BOOL _canNavigateForward;
+  // Whether the active tab is currently controlled by the actor.
+  BOOL _actorControlled;
+  // Tap recognizer for disabled back/forward buttons while actor-controlled.
+  DisabledButtonsTapGestureRecognizer* _disabledNavigationTapRecognizer;
   // Context menus for the App Bar buttons.
   UIMenu* _backButtonMenu;
   UIMenu* _forwardButtonMenu;
@@ -248,6 +257,12 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   UIView* _assistantHighlightView;
   // Constraints for the assistant highlight view.
   NSArray<NSLayoutConstraint*>* _assistantHighlightConstraints;
+  // Container holding `_openNewTabBackgroundView` behind `_openNewTabButton`.
+  UIView* _openNewTabButtonContainer;
+  // Background circle or rounded square behind the New Tab symbol.
+  UIView* _openNewTabBackgroundView;
+  // Last applied visual appearance for the New Tab button.
+  std::optional<OpenNewTabButtonAppearance> _openNewTabButtonAppearance;
   // The background view.
   AppBarBackgroundView* _backgroundView;
   // Whether the app bar is in incognito mode.
@@ -262,8 +277,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   UIView* _tabGridContentView;
   // The fullscreen progress.
   CGFloat _fullscreenProgress;
-  // Background view for the IPH.
-  AppBarIPHBackgroundView* _IPHBackgroundView;
   // Whether the App Bar content is rotated.
   BOOL _isRotated;
   // The current rotation angle.
@@ -284,12 +297,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   // Spacers to for button layout in landscape.
   UIView* _leadingSpacer;
   UIView* _trailingSpacer;
-  // The bounds size during the last layout pass.
-  CGSize _lastLayoutBoundsSize;
-  // The preferred content size category during the last layout pass.
-  UIContentSizeCategory _lastContentSizeCategory;
-  // Whether the Gemini floaty is currently active/invoked.
-  BOOL _geminiFloatyInvoked;
 }
 
 - (void)setLayoutState:(SceneLayoutState*)layoutState {
@@ -299,7 +306,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   [_layoutState removeObserver:self];
   _layoutState = layoutState;
   [_layoutState addObserver:self];
-  _geminiFloatyInvoked = layoutState ? layoutState.geminiFloatyInvoked : NO;
 }
 
 #pragma mark - SceneLayoutStateObserver
@@ -317,53 +323,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   }
 }
 
-- (void)layoutState:(SceneLayoutState*)layoutState
-    didChangeAssistantContainerInvoked:(BOOL)assistantContainerInvoked {
-  // Synchronize titles (which may set them to nil when labels are hidden).
-  // This replicates the behavior previously handled by
-  // didChangeGeminiFloatyInvoked:.
-  [self updateAssistantButtonTitleIfNeeded];
-  [self updateOpenNewTabButtonTitleIfNeeded];
-  [self updateTabGridButtonTitleIfNeeded];
-
-  // Trigger configurations update for all buttons so that vertical insets
-  // recalculate.
-  [_assistantButton setNeedsUpdateConfiguration];
-  [_openNewTabButton setNeedsUpdateConfiguration];
-  [_tabGridButton setNeedsUpdateConfiguration];
-
-  __weak __typeof(self) weakSelf = self;
-  [UIView animateWithDuration:kAppBarAnimationDuration
-                   animations:^{
-                     [weakSelf updateHeightConstraintForCurrentOrientation];
-                   }];
-}
-
-- (void)layoutState:(SceneLayoutState*)layoutState
-    didChangeGeminiFloatyInvoked:(BOOL)geminiFloatyInvoked {
-  if (_geminiFloatyInvoked == geminiFloatyInvoked) {
-    return;
-  }
-  _geminiFloatyInvoked = geminiFloatyInvoked;
-
-  // Trigger configurations update for all buttons.
-  [_assistantButton setNeedsUpdateConfiguration];
-  [_openNewTabButton setNeedsUpdateConfiguration];
-  [_tabGridButton setNeedsUpdateConfiguration];
-
-  // Update button titles if they need to be restored.
-  [self updateAssistantButtonTitleIfNeeded];
-  [self updateTabGridButtonTitleIfNeeded];
-  [self updateOpenNewTabButtonTitleIfNeeded];
-
-  // Update height constraint smoothly.
-  __weak __typeof(self) weakSelf = self;
-  [UIView animateWithDuration:kAppBarAnimationDuration
-                   animations:^{
-                     [weakSelf updateHeightConstraintForCurrentOrientation];
-                   }];
-}
-
 #pragma mark - Public
 
 - (void)updateForAngle:(CGFloat)angle {
@@ -372,55 +331,39 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   if (_angle == angle) {
     return;
   }
+  BOOL isInitialAngle = (_angle == CGFLOAT_MAX);
   _angle = angle;
 
   _isRotated = (angle != 0);
 
   CGAffineTransform transform = CGAffineTransformMakeRotation(angle);
   _assistantButton.transform = transform;
-  _openNewTabButton.transform = transform;
+  _openNewTabButtonContainer.transform = transform;
   _tabGridButton.transform = transform;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _backButton.transform = transform;
-    _forwardButton.transform = transform;
-  }
+  _backButton.transform = transform;
+  _forwardButton.transform = transform;
 
   if (_isRotated) {
     _stackView.transform = CGAffineTransformIdentity;
     _stackView.alpha = 1.0;
     _stackView.distribution = UIStackViewDistributionEqualSpacing;
-    if (IsFiveButtonAppBarLayoutEnabled()) {
-      _stackView.alignment = UIStackViewAlignmentCenter;
-    }
+    _stackView.alignment = UIStackViewAlignmentCenter;
     [NSLayoutConstraint activateConstraints:_buttonWidthConstraints];
     _leadingSpacer.hidden = NO;
     _trailingSpacer.hidden = NO;
     _heightConstraint.constant = AppBarHeightLandscape();
     _stackViewBottomConstraint.constant = 0;
-    if (IsFiveButtonAppBarLayoutEnabled()) {
-      _stackViewLeadingConstraint.constant =
-          kFiveButtonStackViewLandscapeHorizontalMargin;
-      _stackViewTrailingConstraint.constant =
-          -kFiveButtonStackViewLandscapeHorizontalMargin;
-    } else {
-      _stackViewLeadingConstraint.constant = 0;
-      _stackViewTrailingConstraint.constant = 0;
-    }
+    _stackViewLeadingConstraint.constant = kStackViewLandscapeHorizontalMargin;
+    _stackViewTrailingConstraint.constant =
+        -kStackViewLandscapeHorizontalMargin;
   } else {
     _stackView.distribution = UIStackViewDistributionFillEqually;
-    if (IsFiveButtonAppBarLayoutEnabled()) {
-      _stackView.alignment = UIStackViewAlignmentFill;
-    }
+    _stackView.alignment = UIStackViewAlignmentFill;
     [NSLayoutConstraint deactivateConstraints:_buttonWidthConstraints];
     _leadingSpacer.hidden = YES;
     _trailingSpacer.hidden = YES;
-    _heightConstraint.constant = [self currentAppBarHeightPortrait];
-    if (IsFiveButtonAppBarLayoutEnabled()) {
-      _stackViewBottomConstraint.constant =
-          -kFiveButtonStackViewPortraitVerticalOffset;
-    } else {
-      _stackViewBottomConstraint.constant = 0;
-    }
+    _heightConstraint.constant = AppBarHeightPortrait();
+    _stackViewBottomConstraint.constant = -kHomeIndicatorBottomInset;
     _stackViewLeadingConstraint.constant = kStackViewHorizontalMargin;
     _stackViewTrailingConstraint.constant = -kStackViewHorizontalMargin;
     if (IsGlassToolbarEnabled()) {
@@ -429,20 +372,21 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
     }
   }
 
-  [self updateAssistantButtonTitleIfNeeded];
-  [self updateTabGridButtonTitleIfNeeded];
-  [self updateOpenNewTabButtonTitleIfNeeded];
-
   [self setNeedsUpdateConfiguration:_assistantButton animationDuration:0];
   [self setNeedsUpdateConfiguration:_openNewTabButton animationDuration:0];
   [self setNeedsUpdateConfiguration:_tabGridButton animationDuration:0];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    [self setNeedsUpdateConfiguration:_backButton animationDuration:0];
-    [self setNeedsUpdateConfiguration:_forwardButton animationDuration:0];
-  }
+  [self setNeedsUpdateConfiguration:_backButton animationDuration:0];
+  [self setNeedsUpdateConfiguration:_forwardButton animationDuration:0];
 
   [self.view setNeedsLayout];
-  [self.view layoutIfNeeded];
+  // The initial angle is applied when the App Bar is first attached to the
+  // window during cold start, where a synchronous (potentially window-wide)
+  // layout is costly and has nothing to animate, so it is deferred to the next
+  // layout pass. Later angle changes (e.g. rotation) lay out immediately so the
+  // constraint changes animate with the transition.
+  if (!isInitialAngle) {
+    [self.view layoutIfNeeded];
+  }
 }
 
 - (void)updateCornerRadius:(CGFloat)cornerRadius {
@@ -451,34 +395,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
     return;
   }
   _backgroundView.cornerRadius = cornerRadius;
-}
-
-- (void)showIPHBackgroundWithCentering:(BOOL)centered {
-  if (!_IPHBackgroundView) {
-    _IPHBackgroundView = [[AppBarIPHBackgroundView alloc] init];
-    _IPHBackgroundView.translatesAutoresizingMaskIntoConstraints = NO;
-    _IPHBackgroundView.alpha = 0;
-    [_backgroundView insertSubview:_IPHBackgroundView atIndex:0];
-
-    AddSameConstraints(_backgroundView, _IPHBackgroundView);
-  }
-
-  _IPHBackgroundView.centered = centered;
-
-  UIView* background = _IPHBackgroundView;
-
-  [UIView animateWithDuration:kIPHAnimationDuration
-                   animations:^{
-                     background.alpha = 1.0;
-                   }];
-}
-
-- (void)hideIPHBackground {
-  UIView* background = _IPHBackgroundView;
-  [UIView animateWithDuration:kIPHAnimationDuration
-                   animations:^{
-                     background.alpha = 0.0;
-                   }];
 }
 
 #pragma mark - UIViewController
@@ -505,11 +421,11 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _assistantButton = [self createAssistantButton];
   _openNewTabButton = [self createOpenNewTabButton];
   _tabGridButton = [self createTabGridButton];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _backButton = [self createBackButton];
-    _forwardButton = [self createForwardButton];
-    [self updateNavigationButtons];
-  }
+  [self setUpOpenNewTabButtonContainer];
+  _backButton = [self createBackButton];
+  _forwardButton = [self createForwardButton];
+  [self updateNavigationButtons];
+  [self updateNavigationButtonsAccessibilityHints];
   [self updateTabGridButtonForTabGridVisibility];
   [self updateNewTabButtonAccessibilityLabel];
   [self updateNewTabButtonAccessibilityHint];
@@ -531,50 +447,41 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _leadingSpacer.hidden = YES;
   _trailingSpacer.hidden = YES;
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
-      _leadingSpacer, _backButton, _forwardButton, _openNewTabButton,
-      _tabGridButton, _assistantButton, _trailingSpacer
-    ]];
-  } else {
-    _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
-      _leadingSpacer, _assistantButton, _openNewTabButton, _tabGridButton,
-      _trailingSpacer
-    ]];
+  _stackView = [[UIStackView alloc] initWithArrangedSubviews:@[
+    _leadingSpacer, _backButton, _forwardButton, _openNewTabButtonContainer,
+    _tabGridButton, _assistantButton, _trailingSpacer
+  ]];
+  if (IsActorEnabled()) {
+    _disabledNavigationTapRecognizer =
+        [[DisabledButtonsTapGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(didTapDisabledNavigationButton)
+                   buttons:@[ _backButton, _forwardButton ]];
+    _disabledNavigationTapRecognizer.enabled = _actorControlled;
+    [_stackView addGestureRecognizer:_disabledNavigationTapRecognizer];
   }
   _stackView.translatesAutoresizingMaskIntoConstraints = NO;
   _stackView.distribution = UIStackViewDistributionFillEqually;
   _stackView.spacing = kStackViewSpacing;
   _stackView.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    // Allow all buttons to shrink equally in landscape if five full-size
-    // buttons do not fit on screen (e.g. when Display Zoom is enabled).
-    NSLayoutConstraint* assistantButtonWidthConstraint =
-        [_assistantButton.widthAnchor
-            constraintEqualToAnchor:_stackView.heightAnchor];
-    assistantButtonWidthConstraint.priority = UILayoutPriorityDefaultHigh;
-    _buttonWidthConstraints = @[
-      assistantButtonWidthConstraint,
-      [_openNewTabButton.widthAnchor
-          constraintEqualToAnchor:_assistantButton.widthAnchor],
-      [_tabGridButton.widthAnchor
-          constraintEqualToAnchor:_assistantButton.widthAnchor],
-      [_backButton.widthAnchor
-          constraintEqualToAnchor:_assistantButton.widthAnchor],
-      [_forwardButton.widthAnchor
-          constraintEqualToAnchor:_assistantButton.widthAnchor],
-    ];
-  } else {
-    _buttonWidthConstraints = @[
+  // Allow all buttons to shrink equally in landscape if five full-size
+  // buttons do not fit on screen (e.g. when Display Zoom is enabled).
+  NSLayoutConstraint* assistantButtonWidthConstraint =
       [_assistantButton.widthAnchor
-          constraintEqualToAnchor:_stackView.heightAnchor],
-      [_openNewTabButton.widthAnchor
-          constraintEqualToAnchor:_stackView.heightAnchor],
-      [_tabGridButton.widthAnchor
-          constraintEqualToAnchor:_stackView.heightAnchor],
-    ];
-  }
+          constraintEqualToAnchor:_stackView.heightAnchor];
+  assistantButtonWidthConstraint.priority = UILayoutPriorityDefaultHigh;
+  _buttonWidthConstraints = @[
+    assistantButtonWidthConstraint,
+    [_openNewTabButtonContainer.widthAnchor
+        constraintEqualToAnchor:_assistantButton.widthAnchor],
+    [_tabGridButton.widthAnchor
+        constraintEqualToAnchor:_assistantButton.widthAnchor],
+    [_backButton.widthAnchor
+        constraintEqualToAnchor:_assistantButton.widthAnchor],
+    [_forwardButton.widthAnchor
+        constraintEqualToAnchor:_assistantButton.widthAnchor],
+  ];
 
   UIView* view = self.view;
 
@@ -586,14 +493,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
   [_buttonsContainerView addSubview:_stackView];
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    _stackViewBottomConstraint = [_stackView.bottomAnchor
-        constraintEqualToAnchor:_buttonsContainerView.bottomAnchor
-                       constant:-kFiveButtonStackViewPortraitVerticalOffset];
-  } else {
-    _stackViewBottomConstraint = [_stackView.bottomAnchor
-        constraintEqualToAnchor:_buttonsContainerView.bottomAnchor];
-  }
+  _stackViewBottomConstraint = [_stackView.bottomAnchor
+      constraintEqualToAnchor:_buttonsContainerView.bottomAnchor
+                     constant:-kHomeIndicatorBottomInset];
   _stackViewLeadingConstraint = [_stackView.leadingAnchor
       constraintEqualToAnchor:_buttonsContainerView.leadingAnchor
                      constant:kStackViewHorizontalMargin];
@@ -601,8 +503,8 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
       constraintEqualToAnchor:_buttonsContainerView.trailingAnchor
                      constant:-kStackViewHorizontalMargin];
 
-  _heightConstraint = [view.heightAnchor
-      constraintEqualToConstant:[self currentAppBarHeightPortrait]];
+  _heightConstraint =
+      [view.heightAnchor constraintEqualToConstant:AppBarHeightPortrait()];
   [NSLayoutConstraint activateConstraints:@[
     [_backgroundView.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
     [_backgroundView.trailingAnchor
@@ -623,23 +525,8 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   [self registerForTraitChanges:@[ UITraitUserInterfaceStyle.class ]
                      withAction:@selector(updateForUserInterfaceStyle)];
 
-  [self.layoutGuideCenter referenceView:_stackView underName:kAppBarGuide];
+  [self.layoutGuideCenter referenceView:view underName:kAppBarGuide];
   [self updateAssistantButtonGuide];
-}
-
-- (void)viewWillLayoutSubviews {
-  [super viewWillLayoutSubviews];
-  CGSize boundsSize = self.view.bounds.size;
-  UIContentSizeCategory contentSizeCategory =
-      self.traitCollection.preferredContentSizeCategory;
-  if (!CGSizeEqualToSize(boundsSize, _lastLayoutBoundsSize) ||
-      ![contentSizeCategory isEqualToString:_lastContentSizeCategory]) {
-    _lastLayoutBoundsSize = boundsSize;
-    _lastContentSizeCategory = contentSizeCategory;
-    [self updateAssistantButtonTitleIfNeeded];
-    [self updateTabGridButtonTitleIfNeeded];
-    [self updateOpenNewTabButtonTitleIfNeeded];
-  }
 }
 
 #pragma mark - AppBarConsumer
@@ -657,9 +544,8 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _isTabGridVisible = tabGridVisible;
   [self updateInterfaceStyle];
   _backgroundView.hideColorBackground = tabGridVisible;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    [self updateNavigationButtons];
-  }
+  [self updateNavigationButtons];
+  [_openNewTabButton setNeedsUpdateConfiguration];
   [self updateTabGridButtonForTabGridVisibility];
   [self updateNewTabButtonForTabGroupsVisibility];
   [self updateNewTabButtonAccessibilityLabel];
@@ -673,6 +559,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _incognito = incognito;
   [self updateInterfaceStyle];
   _backgroundView.incognito = incognito;
+  [_openNewTabButton setNeedsUpdateConfiguration];
   [self updateNewTabButtonAccessibilityLabel];
   [self updateAssistantButton];
 }
@@ -706,11 +593,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
       _tabGridButtonMenu = menu;
       return;
     case AppBarButtonTypeBack:
-      CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
       _backButtonMenu = menu;
       return;
     case AppBarButtonTypeForward:
-      CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
       _forwardButtonMenu = menu;
       return;
   }
@@ -719,7 +604,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 - (void)setCanNavigateBack:(BOOL)canNavigateBack
                    forward:(BOOL)canNavigateForward {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
   if (canNavigateBack == _canNavigateBack &&
       canNavigateForward == _canNavigateForward) {
     return;
@@ -727,6 +611,15 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _canNavigateBack = canNavigateBack;
   _canNavigateForward = canNavigateForward;
   [self updateNavigationButtons];
+}
+
+- (void)setActorControlled:(BOOL)actorControlled {
+  if (_actorControlled == actorControlled) {
+    return;
+  }
+  _actorControlled = actorControlled;
+  _disabledNavigationTapRecognizer.enabled = _actorControlled;
+  [self updateNavigationButtonsAccessibilityHints];
 }
 
 - (void)setAssistantButtonState:(AppBarAssistantButtonState)state
@@ -761,6 +654,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
     return;
   }
   _isTabGroupsPageVisible = tabGroupsPageVisible;
+  [_openNewTabButton setNeedsUpdateConfiguration];
   [self updateNewTabButtonForTabGroupsVisibility];
   [self updateNewTabButtonAccessibilityLabel];
 }
@@ -780,9 +674,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _openNewTabButton.enabled = enabled;
   _tabGridButton.enabled = enabled;
   [self updateAssistantButton];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    [self updateNavigationButtons];
-  }
+  [self updateNavigationButtons];
 }
 
 #pragma mark - AppBarViewDelegate
@@ -796,9 +688,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 - (void)updateForFullscreenProgress:(CGFloat)progress {
   _fullscreenProgress = progress;
-}
-
-- (void)animateFullscreenWithAnimator:(FullscreenAnimator*)animator {
 }
 
 #pragma mark - FullscreenBrowserAgentObserving
@@ -819,7 +708,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 // Updates the enabled state of the forward and back navigation buttons in the
 // toolbar.
 - (void)updateNavigationButtons {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
   _backButton.enabled =
       _buttonsEnabled && !_isTabGridVisible && _canNavigateBack;
   _forwardButton.enabled =
@@ -836,7 +724,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
     return;
   }
 
-  CGFloat totalMove = [self currentAppBarHeightPortrait];
+  CGFloat totalMove = AppBarHeightPortrait();
   if (totalMove <= 0) {
     _stackView.transform = CGAffineTransformIdentity;
     _stackView.alpha = 1.0;
@@ -850,17 +738,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _stackView.alpha = std::clamp(
       (progress - kButtonsFadeEndProgress) / (1.0 - kButtonsFadeEndProgress),
       0.0, 1.0);
-}
-
-// Updates the height constraint based on the orientation and triggers layout.
-- (void)updateHeightConstraintForCurrentOrientation {
-  CGFloat targetHeight =
-      _isRotated ? AppBarHeightLandscape() : [self currentAppBarHeightPortrait];
-  if (_heightConstraint.constant == targetHeight) {
-    return;
-  }
-  _heightConstraint.constant = targetHeight;
-  [self.view.superview layoutIfNeeded];
 }
 
 // Conditionally registers the Tab Switcher layout guide.
@@ -899,128 +776,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   }
 }
 
-// Returns `fullTitle` if it fits within the available width for the
-// buttons, or `truncatedTitle` otherwise.
-- (NSString*)buttonTitleWithFullTitle:(NSString*)fullTitle
-                       truncatedTitle:(NSString*)truncatedTitle {
-  if (self.view.bounds.size.width == 0) {
-    return fullTitle;
-  }
-  CGSize size = [fullTitle sizeWithAttributes:@{
-    NSFontAttributeName : ButtonFontSize(self.traitCollection)
-  }];
-
-  CGFloat availableWidthForButton;
-  if (_isRotated) {
-    availableWidthForButton = self.view.bounds.size.height;
-  } else {
-    availableWidthForButton =
-        (self.view.bounds.size.width - 2 * kStackViewHorizontalMargin -
-         2 * kStackViewSpacing) /
-        3.0;
-  }
-
-  CGFloat availableWidthForTitle =
-      availableWidthForButton - 2 * kButtonHorizontalPadding;
-
-  return (size.width > availableWidthForTitle) ? truncatedTitle : fullTitle;
-}
-
-// Returns the title for the assistant button based on current state and size.
-- (NSString*)assistantButtonTitleForCurrentState {
-  if (_isRotated || [self shouldHideButtonLabels]) {
-    return nil;
-  }
-  switch (_assistantButtonState) {
-    case AppBarAssistantButtonState::kAsk:
-      return [self
-          buttonTitleWithFullTitle:l10n_util::GetNSString(
-                                       IDS_IOS_APP_BAR_ASK_GEMINI)
-                    truncatedTitle:l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK)];
-    case AppBarAssistantButtonState::kAIM:
-      return [self
-          buttonTitleWithFullTitle:l10n_util::GetNSString(
-                                       IDS_IOS_APP_BAR_ASK_GOOGLE)
-                    truncatedTitle:l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK)];
-    case AppBarAssistantButtonState::kLens:
-      return [self
-          buttonTitleWithFullTitle:l10n_util::GetNSString(
-                                       IDS_IOS_LENS_PRODUCT_NAME)
-                    truncatedTitle:l10n_util::GetNSString(
-                                       IDS_IOS_LENS_PRODUCT_NAME_TRUNCATED)];
-    case AppBarAssistantButtonState::kAccount:
-      return (_signedIn || _incognito)
-                 ? l10n_util::GetNSString(IDS_IOS_APP_BAR_ACCOUNT)
-                 : l10n_util::GetNSString(IDS_IOS_APP_BAR_SIGN_IN);
-  }
-}
-
-// Updates the assistant button title if it has changed.
-- (void)updateAssistantButtonTitleIfNeeded {
-  if (!_assistantButton) {
-    return;
-  }
-  NSString* title = [self assistantButtonTitleForCurrentState];
-  if (_assistantButton.configuration.title != title &&
-      ![_assistantButton.configuration.title isEqualToString:title]) {
-    UIButtonConfiguration* configuration = _assistantButton.configuration;
-    configuration.title = title;
-    _assistantButton.configuration = configuration;
-    [_assistantButton sizeToFit];
-  }
-}
-
-// Returns the title for the Tab Grid button based on size.
-- (NSString*)tabGridButtonTitleForCurrentState {
-  if (_isRotated || [self shouldHideButtonLabels]) {
-    return nil;
-  }
-  return [self
-      buttonTitleWithFullTitle:l10n_util::GetNSString(IDS_IOS_APP_BAR_ALL_TABS)
-                truncatedTitle:l10n_util::GetNSString(IDS_IOS_APP_BAR_TABS)];
-}
-
-// Updates the Tab Grid button title if it has changed.
-- (void)updateTabGridButtonTitleIfNeeded {
-  if (!_tabGridButton) {
-    return;
-  }
-  NSString* title = [self tabGridButtonTitleForCurrentState];
-  if (_tabGridButton.configuration.title != title &&
-      ![_tabGridButton.configuration.title isEqualToString:title]) {
-    UIButtonConfiguration* configuration = _tabGridButton.configuration;
-    configuration.title = title;
-    _tabGridButton.configuration = configuration;
-    [_tabGridButton sizeToFit];
-  }
-}
-
-// Returns the title for the Open New Tab button based on size.
-- (NSString*)openNewTabButtonTitleForCurrentState {
-  if (_isRotated || [self shouldHideButtonLabels]) {
-    return nil;
-  }
-  return [self
-      buttonTitleWithFullTitle:l10n_util::GetNSString(
-                                   IDS_IOS_TOOLS_MENU_NEW_TAB)
-                truncatedTitle:l10n_util::GetNSString(IDS_IOS_APP_BAR_NEW)];
-}
-
-// Updates the Open New Tab button title if it has changed.
-- (void)updateOpenNewTabButtonTitleIfNeeded {
-  if (!_openNewTabButton) {
-    return;
-  }
-  NSString* title = [self openNewTabButtonTitleForCurrentState];
-  if (_openNewTabButton.configuration.title != title &&
-      ![_openNewTabButton.configuration.title isEqualToString:title]) {
-    UIButtonConfiguration* configuration = _openNewTabButton.configuration;
-    configuration.title = title;
-    _openNewTabButton.configuration = configuration;
-    [_openNewTabButton sizeToFit];
-  }
-}
-
 // Updates the assistant button configuration based on the current state.
 - (void)updateAssistantButton {
   if (!_assistantButton) {
@@ -1036,7 +791,6 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   }
 
   UIButtonConfiguration* configuration = _assistantButton.configuration;
-  configuration.title = [self assistantButtonTitleForCurrentState];
   configuration.image = image ? image : AppBarSymbol(SymbolCameraLens);
 
   [self animateAssistantButtonHighlight:_assistantButtonHighlighted];
@@ -1059,9 +813,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
       [_assistantHighlightView.centerYAnchor
           constraintEqualToAnchor:_assistantButton.imageView.centerYAnchor],
       [_assistantHighlightView.widthAnchor
-          constraintEqualToConstant:kAssistantHighlightWidth],
+          constraintEqualToConstant:kAssistantHighlightSize],
       [_assistantHighlightView.heightAnchor
-          constraintEqualToConstant:kAssistantHighlightHeight],
+          constraintEqualToConstant:kAssistantHighlightSize],
     ];
     [NSLayoutConstraint activateConstraints:_assistantHighlightConstraints];
   }
@@ -1074,7 +828,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 // Returns a new "Assistant" button.
 - (UIButton*)createAssistantButton {
-  UIButton* button = [self buttonWithTitle:nil image:nil];
+  UIButton* button = [self buttonWithImage:nil];
 
   [button addTarget:self
                 action:@selector(didTapAssistantButton)
@@ -1095,11 +849,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 // Returns a new "New Tab" button.
 - (UIButton*)createOpenNewTabButton {
-  NSString* title = [self openNewTabButtonTitleForCurrentState];
-  UIImage* image =
-      AppBarSymbol(IsFiveButtonAppBarLayoutEnabled() ? SymbolPlusCircleFill
-                                                     : SymbolPlusInCircle);
-  UIButton* button = [self buttonWithTitle:title image:image];
+  UIButton* button = [self buttonWithImage:AppBarSymbol(SymbolPlus)];
   button.accessibilityIdentifier = kAppBarNewTabButtonIdentifier;
 
   [button addTarget:self
@@ -1114,25 +864,120 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   return button;
 }
 
+// Wraps `_openNewTabButton` in a container with `_openNewTabBackgroundView`
+// behind it so drop shadows apply to the `+` symbol only.
+- (void)setUpOpenNewTabButtonContainer {
+  _openNewTabButtonContainer = [[UIView alloc] init];
+  _openNewTabButtonContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+  _openNewTabBackgroundView = [[UIView alloc] init];
+  _openNewTabBackgroundView.translatesAutoresizingMaskIntoConstraints = NO;
+  _openNewTabBackgroundView.userInteractionEnabled = NO;
+  _openNewTabBackgroundView.layer.masksToBounds = YES;
+  // Match the continuous corner curve used by `TabGridNewTabButton`'s
+  // `UIButtonConfiguration`.
+  _openNewTabBackgroundView.layer.cornerCurve = kCACornerCurveContinuous;
+  [_openNewTabButtonContainer addSubview:_openNewTabBackgroundView];
+  [_openNewTabButtonContainer addSubview:_openNewTabButton];
+
+  AddSameConstraints(_openNewTabButtonContainer, _openNewTabButton);
+  AddSameCenterConstraints(_openNewTabBackgroundView,
+                           _openNewTabButtonContainer);
+  [NSLayoutConstraint activateConstraints:@[
+    [_openNewTabBackgroundView.widthAnchor
+        constraintEqualToConstant:kOpenNewTabBackgroundSize],
+    [_openNewTabBackgroundView.heightAnchor
+        constraintEqualToConstant:kOpenNewTabBackgroundSize],
+  ]];
+
+  // Apply initial background, tint, and shadow state.
+  [_openNewTabButton updateConfiguration];
+}
+
+// Returns the target visual appearance for the New Tab button.
+- (OpenNewTabButtonAppearance)currentOpenNewTabButtonAppearance {
+  if (!_isTabGridVisible) {
+    return OpenNewTabButtonAppearance::kBrowsing;
+  }
+  if (_isTabGroupsPageVisible) {
+    return OpenNewTabButtonAppearance::kTabGridTabGroups;
+  }
+  return _incognito ? OpenNewTabButtonAppearance::kTabGridIncognito
+                    : OpenNewTabButtonAppearance::kTabGridRegular;
+}
+
+// Updates the New Tab button background color and corner radius to match the
+// current state, animating only transitions between Tab Grid pages.
+- (void)updateOpenNewTabButtonAppearance {
+  OpenNewTabButtonAppearance targetAppearance =
+      [self currentOpenNewTabButtonAppearance];
+  if (targetAppearance == _openNewTabButtonAppearance) {
+    return;
+  }
+
+  BOOL animated = [self isAppBarVisible] &&
+                  IsTabGridAppearance(_openNewTabButtonAppearance) &&
+                  IsTabGridAppearance(targetAppearance);
+  _openNewTabButtonAppearance = targetAppearance;
+
+  UIView* backgroundView = _openNewTabBackgroundView;
+  ProceduralBlock applyChanges = ^{
+    backgroundView.backgroundColor =
+        OpenNewTabBackgroundColor(targetAppearance);
+    backgroundView.layer.cornerRadius =
+        targetAppearance == OpenNewTabButtonAppearance::kTabGridTabGroups
+            ? kOpenNewTabTabGroupsCornerRadius
+            : kOpenNewTabBackgroundSize / 2.0;
+  };
+
+  if (!animated) {
+    [backgroundView.layer removeAllAnimations];
+    [UIView performWithoutAnimation:applyChanges];
+    return;
+  }
+
+  [UIView animateWithDuration:kOpenNewTabBackgroundAnimationDuration
+                        delay:0
+                      options:UIViewAnimationOptionBeginFromCurrentState |
+                              UIViewAnimationOptionAllowUserInteraction
+                   animations:applyChanges
+                   completion:nil];
+}
+
+// Updates `config`, dimming alpha, background, and shadow for the New Tab
+// button.
+- (void)updateOpenNewTabConfiguration:(UIButtonConfiguration*)config
+                          activeAlpha:(CGFloat)activeAlpha {
+  [self updateOpenNewTabButtonAppearance];
+  // Dim the container so the `+` symbol and background fade uniformly instead
+  // of falling back to `tertiaryLabelColor` when disabled.
+  _openNewTabButtonContainer.alpha = activeAlpha;
+  UIColor* plusColor =
+      _isTabGridVisible ? UIColor.blackColor : ButtonsForegroundColor();
+  config.imageColorTransformer = ^UIColor*(UIColor*) {
+    return plusColor;
+  };
+  [self updateVerticalInsetsForButtonConfiguration:config];
+  // Apply the symbol color update without animation so entering the Tab Grid in
+  // Light Mode does not briefly flash the symbol white before fading to black.
+  UIButton* button = _openNewTabButton;
+  [UIView performWithoutAnimation:^{
+    button.configuration = config;
+  }];
+  [self updateShadowForButton:_openNewTabButton];
+}
+
 // Updates the vertical content insets of a button configuration based on the
 // current orientation.
 - (void)updateVerticalInsetsForButtonConfiguration:
     (UIButtonConfiguration*)config {
-  BOOL portrait = !_isRotated;
-  CGFloat topInset = kButtonVerticalPadding;
-  CGFloat bottomInset = kButtonVerticalPadding;
-  if (portrait) {
-    if ([self shouldHideButtonLabels]) {
-      topInset = (kAppBarHeightFullscreen - kButtonImageSize) / 2.0;
-      bottomInset = topInset;
-    } else {
-      topInset = kButtonVerticalPadding - kStackViewPortraitVerticalOffset;
-      bottomInset = kButtonVerticalPadding + kStackViewPortraitVerticalOffset;
-    }
-  }
+  // In portrait, keep vertical insets symmetric at zero because bottom
+  // clearance is reserved on `_stackViewBottomConstraint`, keeping all five
+  // icons vertically centered in the stack view.
+  CGFloat verticalInset = _isRotated ? kButtonVerticalPadding : 0;
   config.contentInsets =
-      NSDirectionalEdgeInsetsMake(topInset, kButtonHorizontalPadding,
-                                  bottomInset, kButtonHorizontalPadding);
+      NSDirectionalEdgeInsetsMake(verticalInset, kButtonHorizontalPadding,
+                                  verticalInset, kButtonHorizontalPadding);
 }
 
 // Updates the accessibility traits for the button based on its state.
@@ -1141,15 +986,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   if (!button.enabled) {
     accessibilityTraits |= UIAccessibilityTraitNotEnabled;
   }
-
-  BOOL selected = NO;
-  if (button == _assistantButton) {
-    selected = _assistantButtonHighlighted;
-  } else if (button == _tabGridButton) {
-    selected = _isTabGridVisible;
-  }
-
-  if (selected) {
+  if (button == _tabGridButton && _isTabGridVisible) {
     accessibilityTraits |= UIAccessibilityTraitSelected;
   }
 
@@ -1162,10 +999,8 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
     _assistantHighlightView = [[UIView alloc] init];
     _assistantHighlightView.translatesAutoresizingMaskIntoConstraints = NO;
     _assistantHighlightView.userInteractionEnabled = NO;
-    _assistantHighlightView.backgroundColor =
-        AssistantHighlightBackgroundColor();
-    _assistantHighlightView.layer.cornerRadius =
-        kAssistantHighlightHeight / 2.0;
+    _assistantHighlightView.backgroundColor = ButtonCircleBackgroundColor();
+    _assistantHighlightView.layer.cornerRadius = kAssistantHighlightSize / 2.0;
     _assistantHighlightView.layer.masksToBounds = YES;
     _assistantHighlightView.alpha = 0.0;
     [_assistantButton insertSubview:_assistantHighlightView atIndex:0];
@@ -1194,24 +1029,16 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   CGFloat activeAlpha = isAssistantButtonHighlighted ? 1.0 : highlightAlpha;
   if (button == _tabGridButton) {
     _tabGridContentView.alpha = activeAlpha;
-  } else if (IsFiveButtonAppBarLayoutEnabled() && button == _openNewTabButton) {
-    button.alpha = activeAlpha;
+  }
+
+  if (button && button == _openNewTabButton) {
+    [self updateOpenNewTabConfiguration:config activeAlpha:activeAlpha];
+    return;
   }
 
   UIColor* foregroundColor =
       [ButtonsForegroundColor() colorWithAlphaComponent:activeAlpha];
   config.baseForegroundColor = foregroundColor;
-  if (IsFiveButtonAppBarLayoutEnabled() && !IsLightAppBarEnabled() &&
-      (button == _backButton || button == _forwardButton)) {
-    // `plainButtonConfiguration` ignores `baseForegroundColor` when disabled
-    // and substitutes `tertiaryLabelColor` for the button's trait collection,
-    // which renders dark-on-dark when the device is in Light Mode and
-    // `kLightAppBar` is off. Applying `foregroundColor` via
-    // `imageColorTransformer` preserves the intended 50% dimmed symbol color.
-    config.imageColorTransformer = ^UIColor*(UIColor*) {
-      return foregroundColor;
-    };
-  }
 
   [self updateVerticalInsetsForButtonConfiguration:config];
 
@@ -1229,9 +1056,7 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   _tabGridSymbolView = tabGridSymbolView;
 
   // Set up button.
-  NSString* title = [self tabGridButtonTitleForCurrentState];
-  UIImage* image = AppBarSymbol(SymbolApp);
-  UIButton* button = [self buttonWithTitle:title image:image];
+  UIButton* button = [self buttonWithImage:AppBarSymbol(SymbolApp)];
   button.accessibilityIdentifier = kAppBarTabGridButtonIdentifier;
   _tabGridButton = button;
 
@@ -1301,14 +1126,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 // Returns a back button for web navigation.
 - (UIButton*)createBackButton {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
-  UIButton* button = [self buttonWithTitle:nil image:AppBarSymbol(SymbolBack)];
+  UIButton* button = [self buttonWithImage:AppBarSymbol(SymbolBack)];
   button.accessibilityIdentifier = kAppBarBackButtonIdentifier;
   button.accessibilityLabel = l10n_util::GetNSString(IDS_ACCNAME_BACK);
-  button.accessibilityHint =
-      IsAppBarDisableLongPressEnabled()
-          ? nil
-          : l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_BACK);
   [button addTarget:self
                 action:@selector(didTapBackButton)
       forControlEvents:UIControlEventTouchUpInside];
@@ -1321,15 +1141,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 // Returns a forward button for web navigation.
 - (UIButton*)createForwardButton {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
-  UIButton* button = [self buttonWithTitle:nil
-                                     image:AppBarSymbol(SymbolForward)];
+  UIButton* button = [self buttonWithImage:AppBarSymbol(SymbolForward)];
   button.accessibilityIdentifier = kAppBarForwardButtonIdentifier;
   button.accessibilityLabel = l10n_util::GetNSString(IDS_ACCNAME_FORWARD);
-  button.accessibilityHint =
-      IsAppBarDisableLongPressEnabled()
-          ? nil
-          : l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_FORWARD);
   [button addTarget:self
                 action:@selector(didTapForwardButton)
       forControlEvents:UIControlEventTouchUpInside];
@@ -1340,52 +1154,34 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   return button;
 }
 
-// Creates a new button with `title` and `image`.
-- (UIButton*)buttonWithTitle:(NSString*)title image:(UIImage*)image {
+// Creates a new icon-only button with `image`.
+- (UIButton*)buttonWithImage:(UIImage*)image {
   UIButtonConfiguration* configuration =
       [UIButtonConfiguration plainButtonConfiguration];
   UIButton* button = [UIButton buttonWithConfiguration:configuration
                                          primaryAction:nil];
   configuration = button.configuration;
-  configuration.imagePlacement = NSDirectionalRectEdgeTop;
-  configuration.imagePadding = kButtonImagePadding;
   configuration.image = image;
-
   configuration.baseForegroundColor = ButtonsForegroundColor();
-  __weak __typeof(self) weakSelf = self;
-  configuration.titleTextAttributesTransformer =
-      ^NSDictionary<NSAttributedStringKey, id>*(
-          NSDictionary<NSAttributedStringKey, id>* textAttributes) {
-    NSMutableDictionary* mutableAttributes = [textAttributes mutableCopy];
-    mutableAttributes[NSFontAttributeName] =
-        ButtonFontSize(weakSelf.traitCollection);
-    return mutableAttributes;
-  };
-
+  configuration.background.backgroundColor = UIColor.clearColor;
   configuration.contentInsets = NSDirectionalEdgeInsetsMake(
       kButtonVerticalPadding, kButtonHorizontalPadding, kButtonVerticalPadding,
       kButtonHorizontalPadding);
 
-  configuration.title = title;
-  configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;
-
+  __weak __typeof(self) weakSelf = self;
   button.configurationUpdateHandler = ^(UIButton* incomingButton) {
     [weakSelf updateStandardButtonConfiguration:incomingButton];
   };
 
   button.configuration = configuration;
 
-  button.titleLabel.adjustsFontSizeToFitWidth = YES;
-
   button.translatesAutoresizingMaskIntoConstraints = NO;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    // Keep buttons square when `_stackView` is center-aligned in landscape and
-    // their widths shrink below `_stackView.heightAnchor`.
-    NSLayoutConstraint* buttonHeightConstraint =
-        [button.heightAnchor constraintEqualToAnchor:button.widthAnchor];
-    buttonHeightConstraint.priority = UILayoutPriorityDefaultHigh;
-    buttonHeightConstraint.active = YES;
-  }
+  // Keep buttons square when `_stackView` is center-aligned in landscape and
+  // their widths shrink below `_stackView.heightAnchor`.
+  NSLayoutConstraint* buttonHeightConstraint =
+      [button.heightAnchor constraintEqualToAnchor:button.widthAnchor];
+  buttonHeightConstraint.priority = UILayoutPriorityDefaultHigh;
+  buttonHeightConstraint.active = YES;
 
   button.layer.shadowColor = [UIColor blackColor].CGColor;
   button.layer.shadowOffset = CGSizeMake(0, kButtonShadowOffset);
@@ -1420,7 +1216,9 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   NSString* label;
   switch (_assistantButtonState) {
     case AppBarAssistantButtonState::kAsk:
-      label = l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GEMINI);
+      label = l10n_util::GetNSString(_assistantButtonHighlighted
+                                         ? IDS_IOS_APP_BAR_CLOSE_GEMINI
+                                         : IDS_IOS_APP_BAR_ASK_GEMINI);
       break;
     case AppBarAssistantButtonState::kAIM:
       label = l10n_util::GetNSString(IDS_IOS_APP_BAR_ASK_GOOGLE);
@@ -1466,6 +1264,26 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
       (_isTabGridVisible || IsAppBarDisableLongPressEnabled())
           ? nil
           : l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_NEW_TAB);
+}
+
+// Updates the VoiceOver accessibility hints for the back and forward buttons
+// based on `_actorControlled`.
+- (void)updateNavigationButtonsAccessibilityHints {
+  if (_actorControlled) {
+    NSString* actorHint = l10n_util::GetNSString(
+        IDS_IOS_ACTOR_OVERLAY_INTERACTION_LIMITED_SNACKBAR);
+    _backButton.accessibilityHint = actorHint;
+    _forwardButton.accessibilityHint = actorHint;
+    return;
+  }
+  _backButton.accessibilityHint =
+      IsAppBarDisableLongPressEnabled()
+          ? nil
+          : l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_BACK);
+  _forwardButton.accessibilityHint =
+      IsAppBarDisableLongPressEnabled()
+          ? nil
+          : l10n_util::GetNSString(IDS_IOS_TOOLBAR_ACCESSIBILITY_HINT_FORWARD);
 }
 
 // Returns whether the App Bar can currently be seen by the user, i.e. it has a
@@ -1567,45 +1385,26 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   }
 }
 
-- (CGFloat)currentAppBarHeightPortrait {
-  return CurrentAppBarHeightPortrait(
-      _geminiFloatyInvoked, self.layoutState.assistantContainerInvoked);
-}
-
-- (BOOL)shouldHideButtonLabels {
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    return YES;
-  }
-  return _geminiFloatyInvoked || self.layoutState.assistantContainerInvoked ||
-         self.layoutState.appBarPosition != AppBarPosition::kBottom;
-}
-
 // Updates the buttons for user interface style changes.
 - (void)updateForUserInterfaceStyle {
   [self updateShadowForButton:_assistantButton];
   [self updateShadowForButton:_openNewTabButton];
   [self updateShadowForButton:_tabGridButton];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    [self updateShadowForButton:_backButton];
-    [self updateShadowForButton:_forwardButton];
-  }
+  [self updateShadowForButton:_backButton];
+  [self updateShadowForButton:_forwardButton];
 }
 
-// Updates the shadow opacity for `button` based on the user interface style.
+// Updates the shadow opacity for `button` based on the user interface style and
+// Tab Grid visibility.
 - (void)updateShadowForButton:(UIButton*)button {
-  if (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleLight &&
-      IsLightAppBarEnabled()) {
-    button.layer.shadowOpacity = 0;
-  } else {
-    button.layer.shadowOpacity = kButtonShadowOpacity;
-  }
+  BOOL hideShadow =
+      self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleLight ||
+      (_isTabGridVisible && button && button == _openNewTabButton);
+  button.layer.shadowOpacity = hideShadow ? 0 : kButtonShadowOpacity;
 }
 
 // Updates the interface style of the app bar.
 - (void)updateInterfaceStyle {
-  if (!IsLightAppBarEnabled()) {
-    return;
-  }
   if (_isTabGridVisible || _incognito) {
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
   } else {
@@ -1613,11 +1412,30 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   }
 }
 
+// Returns the view to use for context menu previews of `interaction`.
+- (UIView*)contextMenuPreviewViewForInteraction:
+    (UIContextMenuInteraction*)interaction {
+  UIView* view = interaction.view;
+  return (view == _openNewTabButton) ? _openNewTabButtonContainer : view;
+}
+
+// Returns preview parameters for `previewView`.
+- (UIPreviewParameters*)contextMenuPreviewParametersForView:
+    (UIView*)previewView {
+  UIPreviewParameters* parameters = [[UIPreviewParameters alloc] init];
+  if (previewView == _openNewTabButtonContainer) {
+    // Plain `UIView`s get rectangular lift previews, unlike `UIButton`s.
+    parameters.visiblePath = [UIBezierPath
+        bezierPathWithRoundedRect:previewView.bounds
+                     cornerRadius:kOpenNewTabBackgroundSize / 2.0];
+  }
+  return parameters;
+}
+
 #pragma mark - Actions
 
 // Called when the back button for web navigation is tapped.
 - (void)didTapBackButton {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
   if (_isNtpVisible) {
     base::RecordAction(base::UserMetricsAction("MobileToolbarBackOnNTP"));
   }
@@ -1627,12 +1445,19 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
 
 // Called when the forward button for web navigation is tapped.
 - (void)didTapForwardButton {
-  CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
   if (_isNtpVisible) {
     base::RecordAction(base::UserMetricsAction("MobileToolbarForwardOnNTP"));
   }
   base::RecordAction(base::UserMetricsAction("MobileToolbarForward"));
   [self.mutator navigateForward];
+}
+
+// Called when a disabled back or forward navigation button is tapped.
+- (void)didTapDisabledNavigationButton {
+  if (!_actorControlled) {
+    return;
+  }
+  [self.actorOverlayHandler showActorInteractionLimitedSnackbar];
 }
 
 // Called when the Assistant button is tapped.
@@ -1706,10 +1531,8 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
   } else if (view == _tabGridButton) {
     menu = _tabGridButtonMenu;
   } else if (view == _backButton) {
-    CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
     menu = _backButton.isEnabled ? _backButtonMenu : nil;
   } else if (view == _forwardButton) {
-    CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
     menu = _forwardButton.isEnabled ? _forwardButtonMenu : nil;
   }
 
@@ -1727,13 +1550,11 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
                      return menu;
                    }];
 
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    // Preserve priority order (top-to-bottom) for navigation history menus,
-    // matching the Toolbar's presentation.
-    if (view == _backButton || view == _forwardButton) {
-      configuration.preferredMenuElementOrder =
-          UIContextMenuConfigurationElementOrderPriority;
-    }
+  // Preserve priority order (top-to-bottom) for navigation history menus,
+  // matching the Toolbar's presentation.
+  if (view == _backButton || view == _forwardButton) {
+    configuration.preferredMenuElementOrder =
+        UIContextMenuConfigurationElementOrderPriority;
   }
 
   return configuration;
@@ -1744,28 +1565,21 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
                                configuration:
                                    (UIContextMenuConfiguration*)configuration
        highlightPreviewForItemWithIdentifier:(id<NSCopying>)identifier {
-  UIView* view = interaction.view;
-  if ([view isKindOfClass:[UIButton class]]) {
-    UIPreviewParameters* parameters = [[UIPreviewParameters alloc] init];
-    if (IsLightAppBarEnabled()) {
-      parameters.backgroundColor =
-          [UIColor colorWithDynamicProvider:^UIColor*(
-                       UITraitCollection* traitCollection) {
-            if (traitCollection.userInterfaceStyle ==
-                UIUserInterfaceStyleDark) {
-              return [UIColor colorNamed:kAppBarIncognitoColor];
-            }
-            return [UIColor colorNamed:kGrey200Color];
-          }];
-    } else {
-      parameters.backgroundColor =
-          _incognito ? [UIColor colorNamed:kAppBarIncognitoColor]
-                     : [UIColor colorNamed:kAppBarColor];
-    }
-
-    return [[UITargetedPreview alloc] initWithView:view parameters:parameters];
+  UIView* previewView = [self contextMenuPreviewViewForInteraction:interaction];
+  if (!previewView) {
+    return nil;
   }
-  return nil;
+  UIPreviewParameters* parameters =
+      [self contextMenuPreviewParametersForView:previewView];
+  parameters.backgroundColor = [UIColor
+      colorWithDynamicProvider:^UIColor*(UITraitCollection* traitCollection) {
+        if (traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark) {
+          return [UIColor colorNamed:kAppBarIncognitoColor];
+        }
+        return [UIColor colorNamed:kGrey200Color];
+      }];
+  return [[UITargetedPreview alloc] initWithView:previewView
+                                      parameters:parameters];
 }
 
 - (UITargetedPreview*)contextMenuInteraction:
@@ -1773,15 +1587,16 @@ UIImage* CircularAvatarImageMatchingSize(UIImage* avatar,
                                configuration:
                                    (UIContextMenuConfiguration*)configuration
        dismissalPreviewForItemWithIdentifier:(id<NSCopying>)identifier {
-  UIView* view = interaction.view;
-  if ([view isKindOfClass:[UIButton class]]) {
-    UIPreviewParameters* parameters = [[UIPreviewParameters alloc] init];
-    parameters.shadowPath = [UIBezierPath bezierPath];
-    parameters.backgroundColor = [UIColor clearColor];
-
-    return [[UITargetedPreview alloc] initWithView:view parameters:parameters];
+  UIView* previewView = [self contextMenuPreviewViewForInteraction:interaction];
+  if (!previewView) {
+    return nil;
   }
-  return nil;
+  UIPreviewParameters* parameters =
+      [self contextMenuPreviewParametersForView:previewView];
+  parameters.shadowPath = [UIBezierPath bezierPath];
+  parameters.backgroundColor = [UIColor clearColor];
+  return [[UITargetedPreview alloc] initWithView:previewView
+                                      parameters:parameters];
 }
 
 - (void)contextMenuInteraction:(UIContextMenuInteraction*)interaction

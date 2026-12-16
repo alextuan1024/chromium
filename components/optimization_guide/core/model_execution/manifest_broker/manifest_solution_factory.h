@@ -36,7 +36,7 @@ namespace optimization_guide {
 // Feature and parameter controlling the idle timeout before loaded on-device
 // models (base models and adaptations) disconnect and unload.
 // NOTE: This feature and parameter are actively used by automated benchmarks
-// and tests (e.g. Web-Workloads blink-ai, see crbug.com/562517320) via
+// and tests (e.g. Web-Workloads ChiaPerf, see crbug.com/562517320) via
 // `--enable-features=OnDeviceModelIdleTimeout:on_device_model_idle_timeout/10s`
 // to lower model offload latency between test runs. Do not remove as a dead
 // feature.
@@ -58,7 +58,9 @@ class ManifestSolutionFactory {
     kUninitialized,
     kNotDownloaded,
     kDownloading,
+    kInsufficientDiskSpace,
     kFailed,
+    kMeteredNetwork,
   };
   struct AssetInfo {
     base::FilePath path;
@@ -74,6 +76,7 @@ class ManifestSolutionFactory {
     BaseModelState& operator=(BaseModelState&& other);
 
     mojo::Remote<on_device_model::mojom::OnDeviceModel> remote_;
+    mojo::Remote<on_device_model::mojom::DecisionModel> decision_remote_;
     bool has_caches = false;
   };
 
@@ -116,9 +119,15 @@ class ManifestSolutionFactory {
     };
     Status status_ = kNotLoaded;
     proto::SolutionConfig config_;
+    // Fresh ID minted by `ModelBrokerImpl` on each config load so reloads
+    // issue a distinct solution identity.
+    ModelBrokerImpl::Solution::Id id_;
+    // Number of living `Solution` instances backed by this recipe (current or
+    // draining).
+    int active_count = 0;
   };
 
-  ManifestSolutionFactory(Manifest manifest,
+  ManifestSolutionFactory(const Manifest& manifest,
                           ModelBrokerImpl& broker_impl,
                           UsageTracker& usage_tracker,
                           on_device_model::ServiceClient& service_client,
@@ -131,6 +140,7 @@ class ManifestSolutionFactory {
   // Notifies the factory of a change in an asset's state.
   // This will may cause the factory to emit new Solutions.
   void UpdateAssetState(const std::string& asset_id, AssetState new_state);
+  bool IsAssetInitialized(const std::string& asset_id) const;
   void UpdateFreeDiskSpace(std::optional<base::ByteSize> free_disk_space);
 
   // Flush all use cases and emit new solutions for any that are now available.
@@ -140,7 +150,9 @@ class ManifestSolutionFactory {
   std::vector<std::pair<mojom::BrokerModelInfoPtr, base::FilePath>>
   GetBrokerModels() const;
 
-  const Manifest& manifest() const { return manifest_; }
+  // Returns whether any base model, adaptation, or postprocessed model
+  // currently has an active loaded model remote.
+  bool HasLoadedModel() const;
 
  private:
   class Solution;
@@ -183,8 +195,11 @@ class ManifestSolutionFactory {
   // Gets or loads the model.
   mojo::Remote<on_device_model::mojom::OnDeviceModel>& GetOrLoadModel(
       const std::string& model_id);
+  mojo::Remote<on_device_model::mojom::DecisionModel>& GetOrLoadDecisionModel(
+      const std::string& model_id);
 
   void LoadBaseModel(const std::string& model_id, BaseModelState& state);
+  void LoadDecisionModel(const std::string& model_id, BaseModelState& state);
   void LoadAdaptation(const std::string& model_id, AdaptationState& state);
   void LoadPostProcessor(const std::string& model_id,
                          PostprocessedModelState& state);
@@ -207,13 +222,12 @@ class ManifestSolutionFactory {
                             base::OnceClosure on_complete,
                             bool caches_exist);
 
+  const raw_ref<const Manifest> manifest_;
   const raw_ref<ModelBrokerImpl> broker_impl_;
   const raw_ref<on_device_model::ServiceClient> service_client_;
   const raw_ref<UsageTracker> usage_tracker_;
   const raw_ref<OnDeviceModelAccessController> access_controller_;
   const raw_ref<PerformanceClassifier> performance_classifier_;
-
-  const Manifest manifest_;
 
   base::flat_map<std::string, AssetState> assets_;
   base::flat_map<std::string, BaseModelState> base_models_;

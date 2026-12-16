@@ -7,15 +7,19 @@
 #include <algorithm>
 #include <utility>
 
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/trace_event/trace_event.h"
 #include "content/browser/loader/browser_initiated_resource_request.h"
 #include "content/browser/service_worker/service_worker_consts.h"
 #include "content/browser/service_worker/service_worker_context_core.h"
 #include "content/browser/service_worker/service_worker_context_wrapper.h"
+#include "content/browser/service_worker/service_worker_loader_helpers.h"
 #include "content/browser/service_worker/service_worker_single_script_update_checker.h"
 #include "content/browser/service_worker/service_worker_version.h"
+#include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/content_browser_client.h"
@@ -31,6 +35,11 @@
 
 namespace content {
 
+// Rebuilds the update check URLLoaderFactory from the main script's resolved
+// PolicyContainerPolicies before checking imported scripts.
+BASE_FEATURE(kServiceWorkerUpdateCheckClientSecurityState,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 ServiceWorkerUpdateChecker::ServiceWorkerUpdateChecker(
     std::vector<storage::mojom::ServiceWorkerResourceRecordPtr>
         scripts_to_compare,
@@ -44,15 +53,7 @@ ServiceWorkerUpdateChecker::ServiceWorkerUpdateChecker(
     blink::mojom::ServiceWorkerUpdateViaCache update_via_cache,
     base::TimeDelta time_since_last_check,
     ServiceWorkerContextCore* context,
-    blink::mojom::FetchClientSettingsObjectPtr fetch_client_settings_object,
-    // The network restriction ID of the creator (e.g., frame) from which this
-    // worker may inherit restrictions.
-    const std::optional<base::UnguessableToken>&
-        creator_network_restrictions_id,
-    // A unique token identifying the new version's network restrictions in the
-    // network service.
-    const base::UnguessableToken& network_restrictions_id,
-    PolicyContainerPolicies creator_policies)
+    blink::mojom::FetchClientSettingsObjectPtr fetch_client_settings_object)
     : main_script_url_(main_script_url),
       main_script_resource_id_(main_script_resource_id),
       main_script_sha256_checksum_(main_script_sha256_checksum),
@@ -64,10 +65,7 @@ ServiceWorkerUpdateChecker::ServiceWorkerUpdateChecker(
       update_via_cache_(update_via_cache),
       time_since_last_check_(time_since_last_check),
       context_(context),
-      fetch_client_settings_object_(std::move(fetch_client_settings_object)),
-      creator_network_restrictions_id_(creator_network_restrictions_id),
-      network_restrictions_id_(network_restrictions_id),
-      creator_policies_(std::move(creator_policies)) {
+      fetch_client_settings_object_(std::move(fetch_client_settings_object)) {
   CHECK(context_, base::NotFatalUntil::M159);
   CHECK(fetch_client_settings_object_, base::NotFatalUntil::M159);
   // TODO(crbug.com/565874976): CHECK-exclusion: Convert to a CHECK once we
@@ -75,7 +73,12 @@ ServiceWorkerUpdateChecker::ServiceWorkerUpdateChecker(
   DCHECK(fetch_client_settings_object_->outgoing_referrer.is_valid());
 }
 
-ServiceWorkerUpdateChecker::~ServiceWorkerUpdateChecker() = default;
+ServiceWorkerUpdateChecker::~ServiceWorkerUpdateChecker() {
+  if (network_restrictions_id_ && storage_partition_) {
+    storage_partition_->ClearNetworkRestrictionsAfterDelay(
+        {*network_restrictions_id_});
+  }
+}
 
 void ServiceWorkerUpdateChecker::Start(UpdateStatusCallback callback) {
   TRACE_EVENT("ServiceWorker", "ServiceWorkerUpdateChecker::Start",
@@ -203,6 +206,54 @@ void ServiceWorkerUpdateChecker::OnOneUpdateCheckFinished(
     }
   }
 
+  if (is_main_script && policy_container_host_ &&
+      base::FeatureList::IsEnabled(
+          kServiceWorkerUpdateCheckClientSecurityState)) {
+    if (!context_->wrapper() || context_->process_manager()->IsShutdown()) {
+      // If it's being shut down, ServiceWorkerUpdateChecker is going to be
+      // destroyed after this task. We do nothing here.
+      return;
+    }
+
+    // Rebuild `loader_factory_` using the main script's newly parsed policies
+    // (and any `Connection-Allowlist` restrictions) so imported scripts are
+    // checked under the new worker's security state.
+    const PolicyContainerPolicies& effective_policies =
+        policy_container_host_->policies();
+    base::UnguessableToken network_restrictions_id =
+        network::GetNoOpNetworkRestrictionsId();
+    if (effective_policies.connection_allowlists.enforced.has_value() ||
+        effective_policies.connection_allowlists.report_only.has_value()) {
+      if (auto* storage_partition = context_->wrapper()->storage_partition()) {
+        storage_partition_ = storage_partition->GetWeakPtr();
+        network_restrictions_id_ = base::UnguessableToken::Create();
+        network_restrictions_id = *network_restrictions_id_;
+        storage_partition->RestrictNetworkForIdsInNetworkContext(
+            {{network_restrictions_id,
+              effective_policies.connection_allowlists}},
+            base::DoNothing());
+      }
+    }
+    loader_factory_ = context_->wrapper()->GetLoaderFactoryForUpdateCheck(
+        version_to_update_->scope(),
+        service_worker_loader_helpers::BuildClientSecurityStateForWorker(
+            effective_policies, context_->wrapper()->browser_context(),
+            version_to_update_->key().origin()),
+        network_restrictions_id);
+    if (!loader_factory_) {
+      // Null `loader_factory_` indicates the storage partition is unavailable
+      // during shutdown. Running `callback_` deletes `this`.
+      std::move(callback_).Run(
+          ServiceWorkerSingleScriptUpdateChecker::Result::kFailed,
+          std::make_unique<ServiceWorkerSingleScriptUpdateChecker::FailureInfo>(
+              blink::ServiceWorkerStatusCode::kErrorAbort,
+              ServiceWorkerConsts::kShutdownErrorMessage,
+              network::URLLoaderCompletionStatus(net::ERR_ABORTED)),
+          std::map<GURL, std::string>());
+      return;
+    }
+  }
+
   const auto& record = scripts_to_compare_[next_script_index_to_compare_];
   const GURL& next_url = record->url;
   int64_t next_resource_id = record->resource_id;
@@ -288,10 +339,6 @@ void ServiceWorkerUpdateChecker::OnResourceIdAssignedForOneScriptCheck(
           : ServiceWorkerSingleScriptUpdateChecker::ScriptChecksumUpdateOption::
                 kForceUpdate,
       version_to_update_->key(),
-      // Passed through to enable inheriting restrictions from the creator and
-      // establishing the new version's own restrictions during the script
-      // update check.
-      network_restrictions_id_, creator_policies_.Clone(),
       base::BindOnce(&ServiceWorkerUpdateChecker::OnOneUpdateCheckFinished,
                      weak_factory_.GetWeakPtr(), resource_id));
 }

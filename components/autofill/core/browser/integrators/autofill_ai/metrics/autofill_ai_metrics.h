@@ -55,6 +55,11 @@ enum class AutofillAiUpsertDetailsCacheStatus {
 
 void LogUpsertDetailsCacheStatus(AutofillAiUpsertDetailsCacheStatus status);
 
+// Logs whether the account capability requiring equally weighted buttons for
+// private passes is unknown when checking import permissions.
+void LogPrivatePassEquallyWeightedButtonsCapabilityUnknown(
+    bool capability_unknown);
+
 void LogLocalEntitiesDeduplicationMetrics(
     const base::flat_map<EntityType, size_t>&
         local_entities_considered_for_deduplication_per_type,
@@ -109,6 +114,30 @@ void LogUnmaskResult(EntityInstance::RecordType record_type,
 // Logs the result of the reauthentication flow per field type.
 void LogReauthToFillResultPerFieldType(const FieldTypeSet& ai_field_types,
                                        bool auth_succeeded);
+
+// Cause for suppressing (or not suppressing) an eligible Autofill AI import
+// prompt on form submission.
+// LINT.IfChange(AutofillAiPromptSuppressionCause)
+enum class AutofillAiPromptSuppressionCause {
+  // The prompt was not suppressed and was initiated.
+  kNotSuppressed = 0,
+  // Suppressed because another Autofill AI prompt was already initiated (or
+  // would have been initiated) for this form submission.
+  kSuppressedByAutofillAiPrompt = 1,
+  // Suppressed because a higher-priority non-Autofill AI prompt (e.g., credit
+  // card or IBAN save) was already initiated for this form submission.
+  kSuppressedByHigherPriorityPrompt = 2,
+  kMaxValue = kSuppressedByHigherPriorityPrompt,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/autofill/enums.xml:AutofillAiPromptSuppressionCause)
+
+// Logs prompt suppression metrics (`Autofill.Ai.PromptSuppression.*` and
+// `Autofill.Ai.PromptSuppressionWithCause.*`, including `.AllEntities`) for an
+// eligible Autofill AI import prompt candidate.
+void LogPromptSuppressionMetrics(
+    AutofillClient::AutofillAiImportPromptType prompt_type,
+    EntityType entity_type,
+    AutofillAiPromptSuppressionCause cause);
 
 }  // namespace autofill
 

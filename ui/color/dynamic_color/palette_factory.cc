@@ -8,11 +8,12 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
-#include <vector>
 
 #include "base/containers/flat_map.h"
 #include "base/containers/span.h"
+#include "base/containers/to_vector.h"
 #include "third_party/material_color_utilities/src/cpp/cam/hct.h"
 #include "third_party/material_color_utilities/src/cpp/palettes/core.h"
 #include "third_party/material_color_utilities/src/cpp/palettes/tones.h"
@@ -168,12 +169,11 @@ template <class S, class T, size_t N>
 base::flat_map<S, T> Zip(const std::array<S, N>& keys,
                          const std::array<T, N>& values) {
   CHECK_EQ(keys.size(), values.size());
-  std::vector<std::pair<S, T>> zipped;
-  zipped.reserve(keys.size());
-  for (size_t i = 0; i < keys.size(); i++) {
-    zipped.push_back(std::make_pair(keys[i], values[i]));
-  }
-  return base::flat_map<S, T>(base::sorted_unique_t(), std::move(zipped));
+  return base::flat_map<S, T>(
+      base::sorted_unique_t(),
+      base::ToVector(std::views::zip_transform(
+          [](const S& key, const T& value) { return std::pair(key, value); },
+          keys, values)));
 }
 
 // Represents a pair of Chroma (in the range [0, 120]) and Tone (in the range
@@ -187,6 +187,14 @@ struct ChromaTonePair {
 
 std::unique_ptr<Palette> GeneratePalette(SkColor seed_color,
                                          SchemeVariant variant) {
+  // If the seed color is black, libmonet defaults to a pink primary color. This
+  // results in an unexpected user experience where all other shades of gray
+  // result in the default blue primary color. Set `seed_color` one step above
+  // black to ensure the primary blue is used, see crbug.com/1457314.
+  if (seed_color == SK_ColorBLACK) {
+    seed_color = SkColorSetRGB(0x01, 0x01, 0x01);
+  }
+
   Config config;
   switch (variant) {
     case SchemeVariant::kTonalSpot:

@@ -9,8 +9,11 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/format_macros.h"
@@ -37,6 +40,7 @@
 #include "components/sync/base/time.h"
 #include "components/sync/engine/bookmark_update_preprocessing.h"
 #include "components/sync/engine/cancelation_signal.h"
+#include "components/sync/engine/commit_and_get_updates_types.h"
 #include "components/sync/engine/commit_contribution.h"
 #include "components/sync/engine/commit_contribution_impl.h"
 #include "components/sync/engine/cycle/entity_change_metric_recording.h"
@@ -53,7 +57,7 @@ namespace syncer {
 namespace {
 
 const char kPasswordNotesStateHistogramName[] =
-    "Sync.PasswordNotesStateInUpdate";
+    "Sync.PasswordNotesStateInUpdate2";
 
 // Sync ignores updates encrypted with keys that have been missing for too long
 // from this client and will proceed normally as if those updates didn't exist.
@@ -76,6 +80,11 @@ enum class CrossUserSharingDecryptionResult {
 
 void LogPasswordNotesState(PasswordNotesStateForUMA state) {
   base::UmaHistogramEnumeration(kPasswordNotesStateHistogramName, state);
+}
+
+bool HasNonEmptyNote(const sync_pb::PasswordSpecificsData::Notes& notes) {
+  return std::ranges::any_of(
+      notes.note(), [](const auto& note) { return !note.value().empty(); });
 }
 
 void LogNudgedUpdateLatency(DataType type, base::TimeDelta latency) {
@@ -258,7 +267,18 @@ bool DecryptPasswordSpecifics(const Cryptographer& cryptographer,
     LogPasswordNotesState(PasswordNotesStateForUMA::kUnset);
     return true;
   }
-  // It is guaranteed that if `encrypted()` is decryptable, then
+  // Require both blobs to be encrypted with the same non-empty key name.
+  // Because `NigoriKeyBag` retains older keys across passphrase transitions,
+  // decrypting a backup encrypted under a different key than `encrypted` could
+  // combine payloads across encryption boundaries. Ignore only the backup
+  // rather than dropping the entire password update.
+  if (in.encrypted().key_name().empty() ||
+      in.encrypted().key_name() != in.encrypted_notes_backup().key_name()) {
+    LogPasswordNotesState(
+        PasswordNotesStateForUMA::kSetOnlyInBackupWithDifferentKey);
+    return true;
+  }
+  // Since both blobs share the same key name and `encrypted()` is decryptable,
   // `encrypted_notes_backup()` must be decryptable too. Failure to decrypt
   // `encrypted_notes_backup()` indicates a data corruption.
   if (!cryptographer.Decrypt(in.encrypted_notes_backup(),
@@ -267,11 +287,9 @@ bool DecryptPasswordSpecifics(const Cryptographer& cryptographer,
         PasswordNotesStateForUMA::kSetOnlyInBackupButCorrupted);
     return false;
   }
-  LogPasswordNotesState(PasswordNotesStateForUMA::kSetOnlyInBackup);
-  // TODO(crbug.com/40225853): Properly handle the case when both blobs are
-  // decryptable but with different keys. Ideally the password should be
-  // re-uploaded potentially by setting needs_reupload boolean in
-  // UpdateResponseData or EntityData.
+  LogPasswordNotesState(HasNonEmptyNote(out->notes())
+                            ? PasswordNotesStateForUMA::kSetOnlyInBackupNonEmpty
+                            : PasswordNotesStateForUMA::kSetOnlyInBackupEmpty);
   return true;
 }
 
@@ -460,8 +478,8 @@ void DataTypeWorker::OnCryptographerChange() {
   // Always try to decrypt, regardless of `encryption_enabled_`. This might
   // add some elements to `pending_updates_`.
   DecryptStoredEntities();
-  bool had_oudated_key_name = UpdateTypeEncryptionKeyName();
-  if (had_oudated_key_name || !pending_updates_.empty()) {
+  bool had_outdated_key_name = UpdateTypeEncryptionKeyName();
+  if (had_outdated_key_name || !pending_updates_.empty()) {
     // Push the newly decrypted updates and/or the new key name to the
     // processor.
     SendPendingUpdatesToProcessorIfReady();
@@ -505,42 +523,15 @@ void DataTypeWorker::ProcessGetUpdatesResponse(
   // TODO(rlarocque): Handle data type context conflicts.
   *data_type_state_.mutable_type_context() = mutated_context;
 
-  if (progress_marker.has_gc_directive()) {
-    if (progress_marker.gc_directive().has_version_watermark() ||
-        progress_marker.gc_directive().clear_metadata()) {
-      // Clean up all the pending updates because a new GC directive has been
-      // received which means that all existing data should be cleaned up.
-      pending_updates_.clear();
-      updates_pending_decryption_by_server_id_.clear();
-      // Since there are no more entries pending decryption, there are also no
-      // more unknown encryption keys.
-      unknown_encryption_keys_by_name_.clear();
-    }
-
-    // Ignore collaboration GC for non-shared types.
-    if (progress_marker.gc_directive().has_collaboration_gc() &&
-        SharedTypes().Has(type_)) {
-      // Clean up all the pending updates related to inactive collaborations for
-      // the shared types.
-      auto active_collaborations =
-          base::MakeFlatSet<std::string>(progress_marker.gc_directive()
-                                             .collaboration_gc()
-                                             .active_collaboration_ids());
-      std::erase_if(pending_updates_, [&active_collaborations](
-                                          const UpdateResponseData& update) {
-        return !update.entity.collaboration_metadata.has_value() ||
-               !active_collaborations.contains(
-                   update.entity.collaboration_metadata->collaboration_id()
-                       .value());
-      });
-      std::erase_if(updates_pending_decryption_by_server_id_,
-                    [&active_collaborations](const auto& pending_decryption) {
-                      const sync_pb::SyncEntity& entity =
-                          pending_decryption.second;
-                      return !active_collaborations.contains(
-                          entity.collaboration().collaboration_id());
-                    });
-    }
+  if (progress_marker.gc_directive().has_version_watermark() ||
+      progress_marker.gc_directive().clear_metadata()) {
+    // Clean up all the pending updates because a new GC directive has been
+    // received which means that all existing data should be cleaned up.
+    pending_updates_.clear();
+    updates_pending_decryption_by_server_id_.clear();
+    // Since there are no more entries pending decryption, there are also no
+    // more unknown encryption keys.
+    unknown_encryption_keys_by_name_.clear();
   }
 
   *data_type_state_.mutable_progress_marker() = progress_marker;
@@ -617,6 +608,38 @@ void DataTypeWorker::ProcessGetUpdatesResponse(
         SyncRecordDataTypeUpdateDropReason(UpdateDropReason::kFailedToDecrypt,
                                            type_);
         break;
+    }
+  }
+
+  // Filter out pending updates (including those from the current response) that
+  // belong to inactive collaborations so they are never forwarded alongside a
+  // collaboration GC directive.
+  if (pending_gc_directive_.has_value() &&
+      pending_gc_directive_->has_collaboration_gc()) {
+    // ExtractGcDirective() drops `collaboration_gc` for non-shared types.
+    CHECK(SharedTypes().Has(type_));
+    if (!pending_updates_.empty() ||
+        !updates_pending_decryption_by_server_id_.empty()) {
+      base::flat_set<std::string_view> active_collaborations =
+          base::MakeFlatSet<std::string_view>(
+              pending_gc_directive_->collaboration_gc()
+                  .active_collaboration_ids());
+      std::erase_if(pending_updates_, [&active_collaborations](
+                                          const UpdateResponseData& update) {
+        return !update.entity.collaboration_metadata.has_value() ||
+               !active_collaborations.contains(
+                   update.entity.collaboration_metadata->collaboration_id()
+                       .value());
+      });
+      std::erase_if(updates_pending_decryption_by_server_id_,
+                    [&active_collaborations](
+                        const std::pair<const std::string, sync_pb::SyncEntity>&
+                            pending_decryption) {
+                      const sync_pb::SyncEntity& entity =
+                          pending_decryption.second;
+                      return !active_collaborations.contains(
+                          entity.collaboration().collaboration_id());
+                    });
     }
   }
 
@@ -1287,6 +1310,10 @@ void DataTypeWorker::ExtractGcDirective() {
     // server returns all the entities anyway and some entities could be removed
     // in the meantime).
     pending_gc_directive_ = data_type_state_.progress_marker().gc_directive();
+    if (!SharedTypes().Has(type_)) {
+      // Ignore collaboration GC for non-shared types.
+      pending_gc_directive_->clear_collaboration_gc();
+    }
     data_type_state_.mutable_progress_marker()->clear_gc_directive();
     return;
   }
@@ -1494,8 +1521,8 @@ void DataTypeWorker::EncryptOutgoingPasswordSharingInvitations(
     specifics->clear_client_only_unencrypted_data();
     CHECK(success);
 
-    std::optional<std::vector<uint8_t>> encrypted_data =
-        cryptographer_->AuthEncryptForCrossUserSharing(
+    std::optional<Cryptographer::CrossUserSharingAuthEncryptedData>
+        encrypted_data = cryptographer_->AuthEncryptForCrossUserSharing(
             base::as_byte_span(serialized_password_data),
             base::as_byte_span(
                 entity_data->recipient_public_key.x25519_public_key()));
@@ -1504,9 +1531,10 @@ void DataTypeWorker::EncryptOutgoingPasswordSharingInvitations(
     // empty specifics (no unencrypted data will be committed to the server).
     if (encrypted_data) {
       specifics->set_encrypted_password_sharing_invitation_data(
-          encrypted_data->data(), encrypted_data->size());
+          encrypted_data->ciphertext.data(), encrypted_data->ciphertext.size());
       specifics->set_recipient_key_version(
           entity_data->recipient_public_key.version());
+      specifics->set_sender_key_version(encrypted_data->sender_key_version);
     } else {
       DLOG(ERROR) << "Failed to encrypt outgoing password sharing invitation";
     }

@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
@@ -26,7 +27,10 @@
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_timeouts.h"
+#include "base/threading/platform_thread.h"
 #include "base/threading/thread.h"
+#include "base/threading/thread_restrictions.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -45,10 +49,18 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include <optional>
+#include <string>
+
+#include "base/command_line.h"
 #include "base/message_loop/message_pump_for_io_event_win.h"
 #include "base/message_loop/message_pump_win.h"
+#include "base/strings/strcat.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/synchronization/waitable_event.h"
 #include "base/test/gtest_util.h"
 #include "base/test/scoped_message_pump_for_io_factory_win.h"
+#include "base/unguessable_token.h"
 #include "base/win/scoped_handle.h"
 #endif
 
@@ -220,6 +232,11 @@ class MockNativeWorkMessagePumpForIO
   MOCK_METHOD(bool, ScheduleNativeWork, (), (override));
 };
 
+class MockIdlePollMessagePumpForIO : public MessagePumpForIOCompletionPortImpl {
+ public:
+  MOCK_METHOD(bool, PollForIOBeforeIdle, (), (override));
+};
+
 win::ScopedHandle CreateIOEventForTesting() {
   win::ScopedHandle event(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
   PCHECK(event.is_valid());
@@ -246,6 +263,156 @@ class CallbackIOEventHandler : public MessagePumpForIO::IOEventHandler {
   RepeatingClosure callback_;
   const bool stop_watching_;
 };
+
+std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
+WatchIOEventsForTesting(size_t count,
+                        MessagePumpForIO::IOEventHandler* handler,
+                        MessagePumpForIO* pump = nullptr) {
+  std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
+      watches;
+  watches.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    watches.push_back(
+        std::make_unique<MessagePumpForIO::IOEventWatchController>(
+            CreateIOEventForTesting()));
+    if (pump) {
+      CHECK(pump->WatchIOEvent(watches.back().get(), handler));
+    } else {
+      CHECK(
+          CurrentIOThread::Get()->WatchIOEvent(watches.back().get(), handler));
+    }
+  }
+  return watches;
+}
+
+// Waits until `WaitShard` workers have queued at least `count` completions.
+// Polls the queue without running the pump, so the completions stay
+// undispatched. Fails, rather than hanging, if they aren't queued within
+// `TestTimeouts::action_timeout()`.
+[[nodiscard]] testing::AssertionResult WaitForQueuedShardCompletions(
+    const MessagePumpForIOEventImpl& pump,
+    size_t count = 1) {
+  const TimeTicks deadline = TimeTicks::Now() + TestTimeouts::action_timeout();
+  while (pump.GetPendingShardCompletionCountForTesting() < count) {
+    if (TimeTicks::Now() >= deadline) {
+      return testing::AssertionFailure()
+             << "Timed out waiting for " << count
+             << " queued shard completion(s); have "
+             << pump.GetPendingShardCompletionCountForTesting();
+    }
+    PlatformThread::YieldCurrentThread();
+  }
+  return testing::AssertionSuccess();
+}
+
+class CallbackIOHandler : public MessagePumpForIO::IOHandler {
+ public:
+  using CompletionCallback =
+      RepeatingCallback<void(MessagePumpForIO::IOContext*, DWORD, DWORD)>;
+
+  explicit CallbackIOHandler(CompletionCallback callback)
+      : IOHandler(FROM_HERE), callback_(std::move(callback)) {}
+
+  void OnIOCompleted(MessagePumpForIO::IOContext* context,
+                     DWORD bytes_transfered,
+                     DWORD error) override {
+    callback_.Run(context, bytes_transfered, error);
+  }
+
+ private:
+  CompletionCallback callback_;
+};
+
+struct OverlappedPipePair {
+  win::ScopedHandle server;
+  win::ScopedHandle client;
+};
+
+OverlappedPipePair CreateOverlappedPipePairForTesting() {
+  const std::wstring pipe_name =
+      StrCat({L"\\\\.\\pipe\\chrome.pump_test.",
+              ASCIIToWide(UnguessableToken::Create().ToString())});
+  win::ScopedHandle server(::CreateNamedPipeW(
+      pipe_name.c_str(),
+      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE, 1, 4096, 4096, 0, nullptr));
+  PCHECK(server.is_valid());
+  // Open `client` without FILE_FLAG_OVERLAPPED: it is never associated with an
+  // IOCP and tests perform synchronous 1-byte WriteFile(..., nullptr) calls on
+  // it (passing a null OVERLAPPED on an overlapped handle is undefined).
+  win::ScopedHandle client(
+      ::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                    OPEN_EXISTING, /*dwFlagsAndAttributes=*/0, nullptr));
+  PCHECK(client.is_valid());
+  return {std::move(server), std::move(client)};
+}
+
+struct SuspendedChildProcess {
+  ~SuspendedChildProcess() { TerminateAndWait(); }
+
+  void TerminateAndWait() {
+    if (process.is_valid()) {
+      ::TerminateProcess(process.get(), 0);
+      ::WaitForSingleObject(process.get(), INFINITE);
+      process.Close();
+    }
+    thread.Close();
+  }
+
+  win::ScopedHandle process;
+  win::ScopedHandle thread;
+  DWORD pid = 0;
+};
+
+SuspendedChildProcess SpawnSuspendedChildForTesting() {
+  const std::wstring program(
+      CommandLine::ForCurrentProcess()->GetProgram().value());
+  STARTUPINFOW startup_info = {.cb = sizeof(startup_info)};
+  PROCESS_INFORMATION process_info = {};
+  PCHECK(::CreateProcessW(program.c_str(), nullptr, nullptr, nullptr, FALSE,
+                          CREATE_SUSPENDED, nullptr, nullptr, &startup_info,
+                          &process_info));
+  return {.process = win::ScopedHandle(process_info.hProcess),
+          .thread = win::ScopedHandle(process_info.hThread),
+          .pid = process_info.dwProcessId};
+}
+
+void WaitForJobActiveProcessesZero(HANDLE job) {
+  const TimeTicks deadline = TimeTicks::Now() + TestTimeouts::action_timeout();
+  while (TimeTicks::Now() < deadline) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = {};
+    ASSERT_TRUE(::QueryInformationJobObject(job,
+                                            JobObjectBasicAccountingInformation,
+                                            &info, sizeof(info), nullptr));
+    if (info.ActiveProcesses == 0) {
+      return;
+    }
+    PlatformThread::Sleep(Milliseconds(1));
+  }
+  FAIL() << "Timed out waiting for job ActiveProcesses to reach 0.";
+}
+
+win::ScopedHandle DuplicateHandleForTesting(HANDLE source) {
+  HANDLE duplicated = nullptr;
+  PCHECK(::DuplicateHandle(::GetCurrentProcess(), source, ::GetCurrentProcess(),
+                           &duplicated, 0, FALSE, DUPLICATE_SAME_ACCESS));
+  return win::ScopedHandle(duplicated);
+}
+
+void QueueCancelledReadCompletion(HANDLE pipe_handle, OVERLAPPED& overlapped) {
+  win::ScopedHandle event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(event.is_valid());
+  overlapped = {};
+  overlapped.hEvent = event.get();
+  char byte = 0;
+  ASSERT_FALSE(::ReadFile(pipe_handle, &byte, 1, nullptr, &overlapped));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  ASSERT_TRUE(::CancelIoEx(pipe_handle, &overlapped));
+  DWORD transferred = 0;
+  EXPECT_FALSE(::GetOverlappedResult(pipe_handle, &overlapped, &transferred,
+                                     /*bWait=*/TRUE));
+  EXPECT_EQ(static_cast<DWORD>(ERROR_OPERATION_ABORTED), ::GetLastError());
+}
 #endif
 
 }  // namespace
@@ -260,6 +427,447 @@ TEST(MessagePumpForIOTest, FailedWakeupAllowsRetry) {
   pump.ScheduleWork();
   pump.ScheduleWork();
   pump.ScheduleWork();
+}
+
+// PollForIOBeforeIdle() is skipped while DoWork() reports immediate work, and
+// a successful poll prevents DoIdleWork().
+TEST(MessagePumpForIOTest, PollsForIOOnlyBeforeIdle) {
+  testing::StrictMock<MockIdlePollMessagePumpForIO> pump;
+  testing::NiceMock<MockMessagePumpDelegate> delegate(MessagePumpType::IO);
+  testing::InSequence sequence;
+  EXPECT_CALL(delegate, DoWork).WillOnce([] {
+    return MessagePump::Delegate::NextWorkInfo();
+  });
+  EXPECT_CALL(delegate, DoWork).WillOnce([] {
+    return MessagePump::Delegate::NextWorkInfo{TimeTicks::Max()};
+  });
+  EXPECT_CALL(pump, PollForIOBeforeIdle).WillOnce(testing::Return(true));
+  EXPECT_CALL(delegate, DoWork).WillOnce([] {
+    return MessagePump::Delegate::NextWorkInfo{TimeTicks::Max()};
+  });
+  EXPECT_CALL(pump, PollForIOBeforeIdle).WillOnce(testing::Return(false));
+  EXPECT_CALL(delegate, DoIdleWork).WillOnce([&] { pump.Quit(); });
+  pump.Run(&delegate);
+}
+
+TEST(MessagePumpForIOTest, UnregistrationIgnoresQueuedAndLateCompletions) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  OverlappedPipePair pipe = CreateOverlappedPipePairForTesting();
+  win::ScopedHandle extra_server_handle =
+      DuplicateHandleForTesting(pipe.server.get());
+
+  int handler_calls = 0;
+  MessagePumpForIO::IOContext read_context;
+  RunLoop first_read_loop;
+  auto handler = std::make_unique<CallbackIOHandler>(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD bytes, DWORD error) {
+        ++handler_calls;
+        EXPECT_EQ(context, &read_context);
+        EXPECT_EQ(bytes, 1u);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+        first_read_loop.Quit();
+      }));
+
+  MessagePumpForIO::IOHandlerRegistration registration =
+      CurrentIOThread::Get()->RegisterIOHandler(pipe.server.get(),
+                                                handler.get());
+  ASSERT_TRUE(registration);
+
+  char read_byte = 0;
+  ASSERT_FALSE(::ReadFile(pipe.server.get(), &read_byte, 1, nullptr,
+                          read_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  const char write_byte = 'x';
+  DWORD written = 0;
+  ASSERT_TRUE(
+      ::WriteFile(pipe.client.get(), &write_byte, 1, &written, nullptr));
+  first_read_loop.Run();
+  EXPECT_EQ(handler_calls, 1);
+
+  // Queue a completion packet BEFORE clearing `registration`, then destroy
+  // `handler` and queue another packet AFTER clearing `registration` via
+  // `extra_server_handle` (which keeps the kernel file object associated with
+  // the completion port).
+  OVERLAPPED queued_before_reset = {};
+  ASSERT_NO_FATAL_FAILURE(QueueCancelledReadCompletion(
+      extra_server_handle.get(), queued_before_reset));
+
+  pipe.server.Close();
+  registration = {};
+  EXPECT_FALSE(registration);
+  handler.reset();
+
+  OVERLAPPED queued_after_reset = {};
+  ASSERT_NO_FATAL_FAILURE(QueueCancelledReadCompletion(
+      extra_server_handle.get(), queued_after_reset));
+
+  // Register a second pipe and wait for its completion to prove the FIFO
+  // completion port drained both stale packets without dispatching them.
+  OverlappedPipePair drain_pipe = CreateOverlappedPipePairForTesting();
+  MessagePumpForIO::IOContext drain_context;
+  RunLoop drain_loop;
+  CallbackIOHandler drain_handler(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD, DWORD) {
+        EXPECT_EQ(context, &drain_context);
+        drain_loop.Quit();
+      }));
+  MessagePumpForIO::IOHandlerRegistration drain_registration =
+      CurrentIOThread::Get()->RegisterIOHandler(drain_pipe.server.get(),
+                                                &drain_handler);
+  ASSERT_TRUE(drain_registration);
+  ASSERT_FALSE(::ReadFile(drain_pipe.server.get(), &read_byte, 1, nullptr,
+                          drain_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  ASSERT_TRUE(
+      ::WriteFile(drain_pipe.client.get(), &write_byte, 1, &written, nullptr));
+  drain_loop.Run();
+  EXPECT_EQ(handler_calls, 1);
+}
+
+TEST(MessagePumpForIOTest, ReusedHandlerAddressDoesNotReceiveStaleCompletions) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  OverlappedPipePair stale_pipe = CreateOverlappedPipePairForTesting();
+  win::ScopedHandle extra_stale_handle =
+      DuplicateHandleForTesting(stale_pipe.server.get());
+
+  // Place both handlers sequentially in the same `std::optional` so the second
+  // handler is guaranteed to have the exact same `IOHandler*` address as the
+  // first.
+  std::optional<CallbackIOHandler> handler_slot;
+  handler_slot.emplace(BindLambdaForTesting(
+      [](MessagePumpForIO::IOContext*, DWORD, DWORD) { ADD_FAILURE(); }));
+  const MessagePumpForIO::IOHandler* const first_address = &*handler_slot;
+
+  MessagePumpForIO::IOHandlerRegistration first_registration =
+      CurrentIOThread::Get()->RegisterIOHandler(stale_pipe.server.get(),
+                                                &*handler_slot);
+  ASSERT_TRUE(first_registration);
+  stale_pipe.server.Close();
+  first_registration = {};
+  handler_slot.reset();
+
+  OverlappedPipePair active_pipe = CreateOverlappedPipePairForTesting();
+  MessagePumpForIO::IOContext active_context;
+  RunLoop active_loop;
+  int second_handler_calls = 0;
+  handler_slot.emplace(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD bytes, DWORD error) {
+        ++second_handler_calls;
+        EXPECT_EQ(context, &active_context);
+        EXPECT_EQ(bytes, 1u);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+        active_loop.Quit();
+      }));
+  ASSERT_EQ(&*handler_slot, first_address);
+
+  // Also exercise move-assignment overwriting an active registration.
+  OverlappedPipePair replaced_pipe = CreateOverlappedPipePairForTesting();
+  win::ScopedHandle extra_replaced_handle =
+      DuplicateHandleForTesting(replaced_pipe.server.get());
+  MessagePumpForIO::IOHandlerRegistration registration =
+      CurrentIOThread::Get()->RegisterIOHandler(replaced_pipe.server.get(),
+                                                &*handler_slot);
+  ASSERT_TRUE(registration);
+  registration = CurrentIOThread::Get()->RegisterIOHandler(
+      active_pipe.server.get(), &*handler_slot);
+  ASSERT_TRUE(registration);
+
+  // Completions on both `extra_stale_handle` and `extra_replaced_handle` must
+  // be ignored despite sharing `&*handler_slot`'s address / previous token.
+  OVERLAPPED stale_overlapped = {};
+  ASSERT_NO_FATAL_FAILURE(
+      QueueCancelledReadCompletion(extra_stale_handle.get(), stale_overlapped));
+  OVERLAPPED replaced_overlapped = {};
+  ASSERT_NO_FATAL_FAILURE(QueueCancelledReadCompletion(
+      extra_replaced_handle.get(), replaced_overlapped));
+
+  char read_byte = 0;
+  ASSERT_FALSE(::ReadFile(active_pipe.server.get(), &read_byte, 1, nullptr,
+                          active_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  const char write_byte = 'y';
+  DWORD written = 0;
+  ASSERT_TRUE(
+      ::WriteFile(active_pipe.client.get(), &write_byte, 1, &written, nullptr));
+  active_loop.Run();
+  EXPECT_EQ(second_handler_calls, 1);
+}
+
+TEST(MessagePumpForIOTest, PumpTeardownAllowsCrossThreadRegistrationCleanup) {
+  OverlappedPipePair pipe = CreateOverlappedPipePairForTesting();
+  CallbackIOHandler handler(BindLambdaForTesting(
+      [](MessagePumpForIO::IOContext*, DWORD, DWORD) { ADD_FAILURE(); }));
+  MessagePumpForIO::IOHandlerRegistration registration;
+
+  Thread io_thread("PumpTeardownTest");
+  ASSERT_TRUE(
+      io_thread.StartWithOptions(Thread::Options(MessagePumpType::IO, 0)));
+  WaitableEvent registered;
+  io_thread.task_runner()->PostTask(
+      FROM_HERE, BindLambdaForTesting([&] {
+        registration = CurrentIOThread::Get()->RegisterIOHandler(
+            pipe.server.get(), &handler);
+        EXPECT_TRUE(registration);
+        registered.Signal();
+      }));
+  registered.Wait();
+
+  // Stopping `io_thread` destroys its MessagePumpForIOCompletionPortImpl while
+  // `registration` is still active; clearing/destroying `registration` on this
+  // thread afterwards must succeed cleanly.
+  io_thread.Stop();
+  registration = {};
+  EXPECT_FALSE(registration);
+}
+
+TEST(MessagePumpForIOTest,
+     ReentrantUnregistrationSelfDestructionAndNewRegistration) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  OverlappedPipePair first_pipe = CreateOverlappedPipePairForTesting();
+  win::ScopedHandle extra_first_handle =
+      DuplicateHandleForTesting(first_pipe.server.get());
+  OverlappedPipePair second_pipe = CreateOverlappedPipePairForTesting();
+
+  MessagePumpForIO::IOContext first_context;
+  MessagePumpForIO::IOContext second_context;
+  char first_byte = 0;
+  char second_byte = 0;
+
+  RunLoop done_loop;
+  int first_calls = 0;
+  int second_calls = 0;
+  CallbackIOHandler second_handler(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD bytes, DWORD error) {
+        ++second_calls;
+        EXPECT_EQ(context, &second_context);
+        EXPECT_EQ(bytes, 1u);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+        done_loop.Quit();
+      }));
+
+  std::unique_ptr<CallbackIOHandler> first_handler;
+  MessagePumpForIO::IOHandlerRegistration first_registration;
+  MessagePumpForIO::IOHandlerRegistration second_registration;
+  OVERLAPPED stale_after_reentrant_clear = {};
+
+  first_handler = std::make_unique<CallbackIOHandler>(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD bytes, DWORD error) {
+        ++first_calls;
+        EXPECT_EQ(context, &first_context);
+        EXPECT_EQ(bytes, 1u);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+
+        // Unregister and destroy `first_handler` re-entrantly while inside its
+        // own `OnIOCompleted()` callback, then register a new handler (mutating
+        // `handlers_`) and queue a late completion on the first pipe.
+        first_pipe.server.Close();
+        first_registration = {};
+        first_handler.reset();
+
+        ASSERT_NO_FATAL_FAILURE(QueueCancelledReadCompletion(
+            extra_first_handle.get(), stale_after_reentrant_clear));
+
+        second_registration = CurrentIOThread::Get()->RegisterIOHandler(
+            second_pipe.server.get(), &second_handler);
+        ASSERT_TRUE(second_registration);
+
+        ASSERT_FALSE(::ReadFile(second_pipe.server.get(), &second_byte, 1,
+                                nullptr, second_context.GetOverlapped()));
+        ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+        const char write_byte = 'b';
+        DWORD written = 0;
+        ASSERT_TRUE(::WriteFile(second_pipe.client.get(), &write_byte, 1,
+                                &written, nullptr));
+      }));
+
+  first_registration = CurrentIOThread::Get()->RegisterIOHandler(
+      first_pipe.server.get(), first_handler.get());
+  ASSERT_TRUE(first_registration);
+
+  ASSERT_FALSE(::ReadFile(first_pipe.server.get(), &first_byte, 1, nullptr,
+                          first_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  const char write_byte = 'a';
+  DWORD written = 0;
+  ASSERT_TRUE(
+      ::WriteFile(first_pipe.client.get(), &write_byte, 1, &written, nullptr));
+
+  done_loop.Run();
+  EXPECT_EQ(first_calls, 1);
+  EXPECT_EQ(second_calls, 1);
+}
+
+TEST(MessagePumpForIOTest, JobObjectUnregistrationIgnoresQueuedAndLatePackets) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  win::ScopedHandle job(::CreateJobObjectW(nullptr, nullptr));
+  ASSERT_TRUE(job.is_valid());
+
+  bool saw_new_process = false;
+  bool saw_active_process_zero = false;
+  bool allow_callbacks = true;
+  DWORD expected_pid = 0;
+  RunLoop first_zero_loop;
+
+  auto handler = std::make_unique<CallbackIOHandler>(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD message, DWORD error) {
+        ASSERT_TRUE(allow_callbacks);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+        if (message == JOB_OBJECT_MSG_NEW_PROCESS) {
+          EXPECT_EQ(reinterpret_cast<uintptr_t>(context),
+                    static_cast<uintptr_t>(expected_pid));
+          saw_new_process = true;
+        } else if (message == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+          // JobObject ACTIVE_PROCESS_ZERO completions carry a null OVERLAPPED.
+          EXPECT_EQ(context, nullptr);
+          saw_active_process_zero = true;
+          first_zero_loop.Quit();
+        }
+      }));
+
+  MessagePumpForIO::IOHandlerRegistration registration =
+      CurrentIOThread::Get()->RegisterJobObject(job.get(), handler.get());
+  ASSERT_TRUE(registration);
+
+  {
+    SuspendedChildProcess first_child = SpawnSuspendedChildForTesting();
+    expected_pid = first_child.pid;
+    ASSERT_TRUE(
+        ::AssignProcessToJobObject(job.get(), first_child.process.get()));
+    first_child.TerminateAndWait();
+  }
+  first_zero_loop.Run();
+  EXPECT_TRUE(saw_new_process);
+  EXPECT_TRUE(saw_active_process_zero);
+
+  // Queue a JOB_OBJECT_MSG_NEW_PROCESS packet BEFORE unregistering, then
+  // destroy `handler` and terminate the child so EXIT_PROCESS and
+  // ACTIVE_PROCESS_ZERO (null OVERLAPPED) are queued AFTER unregistering.
+  SuspendedChildProcess second_child = SpawnSuspendedChildForTesting();
+  ASSERT_TRUE(
+      ::AssignProcessToJobObject(job.get(), second_child.process.get()));
+
+  allow_callbacks = false;
+  registration = {};
+  EXPECT_FALSE(registration);
+  handler.reset();
+
+  second_child.TerminateAndWait();
+  ASSERT_NO_FATAL_FAILURE(WaitForJobActiveProcessesZero(job.get()));
+
+  // Drain the FIFO completion port with a pipe completion to confirm all
+  // queued and late job notifications were ignored.
+  OverlappedPipePair drain_pipe = CreateOverlappedPipePairForTesting();
+  MessagePumpForIO::IOContext drain_context;
+  RunLoop drain_loop;
+  CallbackIOHandler drain_handler(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD, DWORD) {
+        EXPECT_EQ(context, &drain_context);
+        drain_loop.Quit();
+      }));
+  MessagePumpForIO::IOHandlerRegistration drain_registration =
+      CurrentIOThread::Get()->RegisterIOHandler(drain_pipe.server.get(),
+                                                &drain_handler);
+  ASSERT_TRUE(drain_registration);
+  char read_byte = 0;
+  ASSERT_FALSE(::ReadFile(drain_pipe.server.get(), &read_byte, 1, nullptr,
+                          drain_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  const char write_byte = 'z';
+  DWORD written = 0;
+  ASSERT_TRUE(
+      ::WriteFile(drain_pipe.client.get(), &write_byte, 1, &written, nullptr));
+  drain_loop.Run();
+}
+
+TEST(MessagePumpForIOTest, FailedRegistrationReturnsEmptyToken) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  CallbackIOHandler handler(BindLambdaForTesting(
+      [](MessagePumpForIO::IOContext*, DWORD, DWORD) { ADD_FAILURE(); }));
+  MessagePumpForIO::IOHandlerRegistration failed =
+      CurrentIOThread::Get()->RegisterJobObject(INVALID_HANDLE_VALUE, &handler);
+  EXPECT_FALSE(failed);
+}
+
+TEST(MessagePumpForIOTest, RegistrationMoveAndSelfMoveAssignment) {
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+
+  OverlappedPipePair pipe = CreateOverlappedPipePairForTesting();
+  win::ScopedHandle extra_server_handle =
+      DuplicateHandleForTesting(pipe.server.get());
+
+  int handler_calls = 0;
+  MessagePumpForIO::IOContext read_context;
+  RunLoop read_loop;
+  CallbackIOHandler handler(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD bytes, DWORD error) {
+        ++handler_calls;
+        EXPECT_EQ(context, &read_context);
+        EXPECT_EQ(bytes, 1u);
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+        read_loop.Quit();
+      }));
+
+  MessagePumpForIO::IOHandlerRegistration original =
+      CurrentIOThread::Get()->RegisterIOHandler(pipe.server.get(), &handler);
+  ASSERT_TRUE(original);
+
+  // Move construction transfers ownership and leaves the source empty.
+  MessagePumpForIO::IOHandlerRegistration moved(std::move(original));
+  EXPECT_FALSE(original);
+  EXPECT_TRUE(moved);
+
+  // Self-move assignment must preserve the active registration.
+  auto move_assign = [](MessagePumpForIO::IOHandlerRegistration& dst,
+                        MessagePumpForIO::IOHandlerRegistration& src) {
+    dst = std::move(src);
+  };
+  move_assign(moved, moved);
+  EXPECT_TRUE(moved);
+
+  char read_byte = 0;
+  ASSERT_FALSE(::ReadFile(pipe.server.get(), &read_byte, 1, nullptr,
+                          read_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  const char write_byte = 'm';
+  DWORD written = 0;
+  ASSERT_TRUE(
+      ::WriteFile(pipe.client.get(), &write_byte, 1, &written, nullptr));
+  read_loop.Run();
+  EXPECT_EQ(handler_calls, 1);
+
+  // Clearing the moved token unregisters the handler.
+  pipe.server.Close();
+  moved = {};
+  EXPECT_FALSE(moved);
+
+  OVERLAPPED stale_overlapped = {};
+  ASSERT_NO_FATAL_FAILURE(QueueCancelledReadCompletion(
+      extra_server_handle.get(), stale_overlapped));
+
+  OverlappedPipePair drain_pipe = CreateOverlappedPipePairForTesting();
+  MessagePumpForIO::IOContext drain_context;
+  RunLoop drain_loop;
+  CallbackIOHandler drain_handler(BindLambdaForTesting(
+      [&](MessagePumpForIO::IOContext* context, DWORD, DWORD) {
+        EXPECT_EQ(context, &drain_context);
+        drain_loop.Quit();
+      }));
+  MessagePumpForIO::IOHandlerRegistration drain_registration =
+      CurrentIOThread::Get()->RegisterIOHandler(drain_pipe.server.get(),
+                                                &drain_handler);
+  ASSERT_TRUE(drain_registration);
+  ASSERT_FALSE(::ReadFile(drain_pipe.server.get(), &read_byte, 1, nullptr,
+                          drain_context.GetOverlapped()));
+  ASSERT_EQ(static_cast<DWORD>(ERROR_IO_PENDING), ::GetLastError());
+  ASSERT_TRUE(
+      ::WriteFile(drain_pipe.client.get(), &write_byte, 1, &written, nullptr));
+  drain_loop.Run();
+  EXPECT_EQ(handler_calls, 1);
 }
 
 TEST(MessagePumpForIOEventTest, ScopedOverrideRestoresProductionBackend) {
@@ -329,29 +937,359 @@ TEST(MessagePumpForIOEventTest, PumpTeardownDetachesController) {
   controller.StopWatching();
 }
 
-TEST(MessagePumpForIOEventTest, WatchCapacityIsReleasedOnDestruction) {
-  MessagePumpForIOEventImpl pump;
+TEST(MessagePumpForIOEventTest, DispatchesAcrossMultipleShardsAndRearms) {
+  test::ScopedMessagePumpForIOEventFactoryForTesting factory;
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+  RunLoop run_loop;
+  constexpr size_t kWatchCount = 3 * MAXIMUM_WAIT_OBJECTS;
+  std::vector<std::unique_ptr<CallbackIOEventHandler>> handlers;
+  handlers.reserve(kWatchCount);
+  std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
+      watches;
+  watches.reserve(kWatchCount);
+  std::vector<int> notifications(kWatchCount);
+  size_t completed = 0;
+  for (size_t i = 0; i < kWatchCount; ++i) {
+    watches.push_back(
+        std::make_unique<MessagePumpForIO::IOEventWatchController>(
+            CreateIOEventForTesting()));
+    handlers.push_back(std::make_unique<CallbackIOEventHandler>(
+        BindLambdaForTesting([&, i] {
+          if (++notifications[i] == 1) {
+            EXPECT_TRUE(::SetEvent(watches[i]->event_handle()));
+          } else {
+            EXPECT_EQ(notifications[i], 2);
+            watches[i]->StopWatching();
+            if (++completed == kWatchCount) {
+              run_loop.Quit();
+            }
+          }
+        }),
+        /*stop_watching=*/false));
+    ASSERT_TRUE(CurrentIOThread::Get()->WatchIOEvent(watches[i].get(),
+                                                     handlers[i].get()));
+    ASSERT_TRUE(::SetEvent(watches[i]->event_handle()));
+  }
+  run_loop.Run();
+  EXPECT_EQ(completed, kWatchCount);
+}
+
+TEST(MessagePumpForIOEventTest, ShardedWatchCanBeStoppedAndRewatched) {
+  test::ScopedMessagePumpForIOEventFactoryForTesting factory;
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+  CallbackIOEventHandler unused_handler(BindRepeating([] { ADD_FAILURE(); }));
+  auto watches = WatchIOEventsForTesting(MAXIMUM_WAIT_OBJECTS, &unused_handler);
+  auto& controller = *watches.back();
+  for (int i = 0; i < 1000; ++i) {
+    controller.StopWatching();
+    ASSERT_TRUE(
+        CurrentIOThread::Get()->WatchIOEvent(&controller, &unused_handler));
+    ASSERT_TRUE(::SetEvent(controller.event_handle()));
+  }
+  for (int i = 0; i < 10; ++i) {
+    RunLoop run_loop;
+    CallbackIOEventHandler handler(run_loop.QuitClosure());
+    controller.StopWatching();
+    ASSERT_TRUE(CurrentIOThread::Get()->WatchIOEvent(&controller, &handler));
+    ASSERT_TRUE(::SetEvent(controller.event_handle()));
+    run_loop.Run();
+  }
+}
+
+TEST(MessagePumpForIOEventTest, BusyDirectWatchDoesNotStarveShards) {
+  test::ScopedMessagePumpForIOEventFactoryForTesting factory;
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+  RunLoop run_loop;
+  MessagePumpForIO::IOEventWatchController busy(CreateIOEventForTesting());
+  CallbackIOEventHandler busy_handler(
+      BindLambdaForTesting(
+          [&] { EXPECT_TRUE(::SetEvent(busy.event_handle())); }),
+      /*stop_watching=*/false);
+  CallbackIOEventHandler shard_handler(run_loop.QuitClosure());
+  CallbackIOEventHandler unused_handler(BindRepeating([] { ADD_FAILURE(); }));
+  ScopedClosureRunner stop_busy(
+      BindLambdaForTesting([&] { busy.StopWatching(); }));
+  ASSERT_TRUE(CurrentIOThread::Get()->WatchIOEvent(&busy, &busy_handler));
+  auto watches =
+      WatchIOEventsForTesting(MAXIMUM_WAIT_OBJECTS - 1, &unused_handler);
+  MessagePumpForIO::IOEventWatchController shard_watch(
+      CreateIOEventForTesting());
+  ASSERT_TRUE(
+      CurrentIOThread::Get()->WatchIOEvent(&shard_watch, &shard_handler));
+  ASSERT_TRUE(::SetEvent(busy.event_handle()));
+  ASSERT_TRUE(::SetEvent(shard_watch.event_handle()));
+  run_loop.Run();
+}
+
+TEST(MessagePumpForIOEventTest, StoppedShardedWatchCanBeResetAndRewatched) {
+  test::ScopedMessagePumpForIOEventFactoryForTesting factory;
+  SingleThreadTaskExecutor executor(MessagePumpType::IO);
+  CallbackIOEventHandler unexpected_handler(
+      BindRepeating([] { ADD_FAILURE() << "A stopped signal was restored"; }),
+      /*stop_watching=*/false);
+  auto watches =
+      WatchIOEventsForTesting(MAXIMUM_WAIT_OBJECTS, &unexpected_handler);
+  auto& controller = *watches.back();
+  MessagePumpForIO::IOEventWatchController barrier(CreateIOEventForTesting());
+  for (int i = 0; i < 1000; ++i) {
+    ASSERT_TRUE(::SetEvent(controller.event_handle()));
+    controller.StopWatching();
+    ASSERT_TRUE(::ResetEvent(controller.event_handle()));
+    ASSERT_TRUE(
+        CurrentIOThread::Get()->WatchIOEvent(&controller, &unexpected_handler));
+
+    RunLoop run_loop;
+    CallbackIOEventHandler barrier_handler(run_loop.QuitClosure());
+    ScopedClosureRunner stop_barrier(
+        BindLambdaForTesting([&] { barrier.StopWatching(); }));
+    ASSERT_TRUE(
+        CurrentIOThread::Get()->WatchIOEvent(&barrier, &barrier_handler));
+    ASSERT_TRUE(::SetEvent(barrier.event_handle()));
+    run_loop.Run();
+  }
+}
+
+TEST(MessagePumpForIOEventTest, RemovesQueuedShardedCompletions) {
+  auto owned_pump = std::make_unique<MessagePumpForIOEventImpl>();
+  MessagePumpForIOEventImpl* pump = owned_pump.get();
+  SingleThreadTaskExecutor executor(std::move(owned_pump));
+  RunLoop run_loop;
+  std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
+      watches;
+  size_t callbacks = 0;
+  size_t retained_callbacks = 0;
+  CallbackIOEventHandler handler(BindLambdaForTesting([&] {
+    EXPECT_EQ(++callbacks, 1u);
+    // The other two completions are still queued; stopping must purge them.
+    EXPECT_EQ(pump->GetPendingShardCompletionCountForTesting(), 2u);
+    for (size_t i = 0; i + 1 < watches.size(); ++i) {
+      watches[i]->StopWatching();
+    }
+    EXPECT_EQ(pump->GetPendingShardCompletionCountForTesting(), 0u);
+    EXPECT_TRUE(::SetEvent(watches.back()->event_handle()));
+  }));
+  CallbackIOEventHandler retained_handler(BindLambdaForTesting([&] {
+    ++retained_callbacks;
+    run_loop.Quit();
+  }));
+  ScopedClosureRunner stop_watches(
+      BindLambdaForTesting([&] { watches.clear(); }));
+  watches =
+      WatchIOEventsForTesting(3 * MAXIMUM_WAIT_OBJECTS - 1, &handler, pump);
+  watches.push_back(std::make_unique<MessagePumpForIO::IOEventWatchController>(
+      CreateIOEventForTesting()));
+  ASSERT_TRUE(pump->WatchIOEvent(watches.back().get(), &retained_handler));
+  // Signal three watches on the first shard. The pump isn't running, so the
+  // shard worker queues all three completions. When the
+  // first completion is dispatched, its callback stops all other watches
+  // (purging the two still-queued completions) and signals the retained watch.
+  constexpr size_t kQueuedCompletions = 3;
+  for (size_t i = 0; i < kQueuedCompletions; ++i) {
+    ASSERT_TRUE(
+        ::SetEvent(watches[MessagePumpForIOEventImpl::kMaxDirectWatches + i]
+                       ->event_handle()));
+  }
+  ASSERT_TRUE(WaitForQueuedShardCompletions(*pump, kQueuedCompletions));
+  run_loop.Run();
+  for (const auto& controller : watches) {
+    ASSERT_TRUE(::SetEvent(controller->event_handle()));
+  }
+
+  RunLoop poll_loop;
+  CallbackIOEventHandler poll_handler(poll_loop.QuitClosure());
+  MessagePumpForIO::IOEventWatchController poll_controller(
+      CreateIOEventForTesting());
+  ASSERT_TRUE(pump->WatchIOEvent(&poll_controller, &poll_handler));
+  ASSERT_TRUE(::SetEvent(poll_controller.event_handle()));
+  poll_loop.Run();
+
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(retained_callbacks, 1u);
+}
+
+TEST(MessagePumpForIOEventTest, PumpTeardownDetachesShardedControllers) {
   CallbackIOEventHandler handler(BindRepeating([] { ADD_FAILURE(); }));
   std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
       watches;
-  watches.reserve(MAXIMUM_WAIT_OBJECTS - 1);
-  for (size_t i = 0; i < MAXIMUM_WAIT_OBJECTS - 1; ++i) {
-    auto controller =
-        std::make_unique<MessagePumpForIO::IOEventWatchController>(
-            CreateIOEventForTesting());
-    ASSERT_TRUE(pump.WatchIOEvent(controller.get(), &handler));
-    watches.push_back(std::move(controller));
+  watches.reserve(3 * MAXIMUM_WAIT_OBJECTS);
+  {
+    MessagePumpForIOEventImpl pump;
+    for (size_t i = 0; i < 3 * MAXIMUM_WAIT_OBJECTS; ++i) {
+      watches.push_back(
+          std::make_unique<MessagePumpForIO::IOEventWatchController>(
+              CreateIOEventForTesting()));
+      ASSERT_TRUE(pump.WatchIOEvent(watches.back().get(), &handler));
+      ASSERT_TRUE(::SetEvent(watches.back()->event_handle()));
+    }
   }
+  for (const auto& controller : watches) {
+    EXPECT_TRUE(::SetEvent(controller->event_handle()));
+    controller->StopWatching();
+  }
+}
+
+TEST(MessagePumpForIOEventTest, ReusesShardsAfterWatchDestruction) {
+  constexpr size_t kMaxDirectWatches =
+      MessagePumpForIOEventImpl::kMaxDirectWatches;
+  constexpr size_t kMaxShardWatches =
+      MessagePumpForIOEventImpl::kMaxShardWatches;
+
+  auto owned_pump = std::make_unique<MessagePumpForIOEventImpl>();
+  MessagePumpForIOEventImpl* pump = owned_pump.get();
+  SingleThreadTaskExecutor executor(std::move(owned_pump));
+  CallbackIOEventHandler unexpected_handler(
+      BindRepeating([] { ADD_FAILURE(); }));
+
+  auto direct_watches =
+      WatchIOEventsForTesting(kMaxDirectWatches, &unexpected_handler, pump);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 0u);
+
+  auto first_shard_watches =
+      WatchIOEventsForTesting(kMaxShardWatches, &unexpected_handler, pump);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+  auto second_shard_watches =
+      WatchIOEventsForTesting(1, &unexpected_handler, pump);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 2u);
+
+  // Stopping the second shard's watch while the first shard is above half
+  // capacity retains the empty second shard within the hysteresis window.
+  second_shard_watches.clear();
+  EXPECT_EQ(pump->GetShardCountForTesting(), 2u);
+
+  // Dropping the first shard to half capacity prunes the empty second shard.
+  first_shard_watches.resize(kMaxShardWatches / 2);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+
+  // Stopping the remaining sharded watches while keeping direct watches above
+  // half capacity retains the empty first shard for reuse.
+  first_shard_watches.clear();
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+
+  RunLoop reused_shard_loop;
+  size_t callbacks = 0;
+  CallbackIOEventHandler handler(BindLambdaForTesting([&] {
+    ++callbacks;
+    reused_shard_loop.Quit();
+  }));
   MessagePumpForIO::IOEventWatchController extra(CreateIOEventForTesting());
-  EXPECT_FALSE(pump.WatchIOEvent(&extra, &handler));
-  watches.pop_back();
-  EXPECT_TRUE(pump.WatchIOEvent(&extra, &handler));
+  ASSERT_TRUE(pump->WatchIOEvent(&extra, &handler));
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+  ASSERT_TRUE(::SetEvent(extra.event_handle()));
+  reused_shard_loop.Run();
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+
+  // Dropping direct watches to half capacity while the first shard is empty
+  // prunes it, and re-filling past the direct limit spawns a new shard.
+  direct_watches.resize(kMaxDirectWatches / 2 + 1);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+  direct_watches.pop_back();
+  EXPECT_EQ(pump->GetShardCountForTesting(), 0u);
+
+  direct_watches.clear();
+  direct_watches =
+      WatchIOEventsForTesting(kMaxDirectWatches, &unexpected_handler, pump);
+  EXPECT_EQ(pump->GetShardCountForTesting(), 0u);
+
+  RunLoop respawned_shard_loop;
+  CallbackIOEventHandler respawned_handler(BindLambdaForTesting([&] {
+    ++callbacks;
+    respawned_shard_loop.Quit();
+  }));
+  ASSERT_TRUE(pump->WatchIOEvent(&extra, &respawned_handler));
+  EXPECT_EQ(pump->GetShardCountForTesting(), 1u);
+  ASSERT_TRUE(::SetEvent(extra.event_handle()));
+  respawned_shard_loop.Run();
+  EXPECT_EQ(callbacks, 2u);
+}
+
+// Threads such as BrowserProcessIOThread disallow blocking and //base sync
+// primitives. Sharded watches must still work there even though
+// StopWatching() waits for the worker to drop the handle, and pruning a shard
+// or tearing down the pump joins worker threads.
+TEST(MessagePumpForIOEventTest, ShardsWorkWhenSyncPrimitivesDisallowed) {
+  constexpr size_t kMaxDirectWatches =
+      MessagePumpForIOEventImpl::kMaxDirectWatches;
+  CallbackIOEventHandler unexpected_handler(
+      BindRepeating([] { ADD_FAILURE(); }));
+  // Outlives `pump` so that pump teardown joins a non-empty shard.
+  std::vector<std::unique_ptr<MessagePumpForIO::IOEventWatchController>>
+      retained_watches;
+
+  ScopedDisallowBlocking disallow_blocking;
+  ScopedDisallowBaseSyncPrimitives disallow_sync_primitives;
+  MessagePumpForIOEventImpl pump;
+  auto direct_watches =
+      WatchIOEventsForTesting(kMaxDirectWatches, &unexpected_handler, &pump);
+  auto sharded_watches = WatchIOEventsForTesting(1, &unexpected_handler, &pump);
+  ASSERT_EQ(pump.GetShardCountForTesting(), 1u);
+
+  // Stopping the only sharded watch with the direct tier at half capacity
+  // waits for the worker to apply the removal, then joins the empty shard.
+  direct_watches.resize(kMaxDirectWatches / 2);
+  sharded_watches.clear();
+  EXPECT_EQ(pump.GetShardCountForTesting(), 0u);
+
+  auto refill_watches = WatchIOEventsForTesting(
+      kMaxDirectWatches - direct_watches.size(), &unexpected_handler, &pump);
+  retained_watches = WatchIOEventsForTesting(1, &unexpected_handler, &pump);
+  EXPECT_EQ(pump.GetShardCountForTesting(), 1u);
+}
+
+// Verifies that sharded completions already queued on the pump get dispatched
+// before DoIdleWork(). That includes a completion queued from inside a sharded
+// callback.
+//
+// Both signals call WaitForQueuedShardCompletions() before the pump polls, so
+// `completion_available_event_` is already signaled when WaitForIOCompletion(0)
+// runs. The completion is therefore always dispatched via TakeCompletion(), and
+// PollForIOBeforeIdle() is never reached. This test does not cover the
+// ShardState::PollForCompletion() / WaitShard::PollForCompletion() hit path or
+// the `next_poll_shard_index_` cursor. Covering those would mean racing the
+// shard worker thread, and this test avoids that race so it stays
+// deterministic.
+TEST(MessagePumpForIOEventTest, DispatchesQueuedShardedCompletionBeforeIdle) {
+  MessagePumpForIOEventImpl pump;
+  testing::NiceMock<MockMessagePumpDelegate> delegate(MessagePumpType::IO);
+  CallbackIOEventHandler unexpected_handler(
+      BindRepeating([] { ADD_FAILURE(); }));
+  auto direct_watches = WatchIOEventsForTesting(
+      MessagePumpForIOEventImpl::kMaxDirectWatches, &unexpected_handler, &pump);
+
+  size_t callbacks = 0;
+  MessagePumpForIO::IOEventWatchController sharded_watch(
+      CreateIOEventForTesting());
+  CallbackIOEventHandler sharded_handler(
+      BindLambdaForTesting([&] {
+        if (++callbacks == 1u) {
+          // A completion queued from inside the callback must also be
+          // dispatched by the zero-timeout poll before DoIdleWork().
+          EXPECT_TRUE(::SetEvent(sharded_watch.event_handle()));
+          EXPECT_TRUE(WaitForQueuedShardCompletions(pump));
+        } else {
+          sharded_watch.StopWatching();
+          pump.Quit();
+        }
+      }),
+      /*stop_watching=*/false);
+  ASSERT_TRUE(::SetEvent(sharded_watch.event_handle()));
+  ASSERT_TRUE(pump.WatchIOEvent(&sharded_watch, &sharded_handler));
+  ASSERT_TRUE(WaitForQueuedShardCompletions(pump));
+
+  EXPECT_CALL(delegate, DoWork).WillRepeatedly([] {
+    return MessagePump::Delegate::NextWorkInfo{TimeTicks::Max()};
+  });
+  EXPECT_CALL(delegate, DoIdleWork).Times(0);
+  pump.Run(&delegate);
+  EXPECT_EQ(callbacks, 2u);
 }
 
 TEST(MessagePumpForIOEventTest, RejectsLegacyIOCPRegistration) {
   MessagePumpForIOEventImpl pump;
-  EXPECT_NOTREACHED_DEATH(pump.RegisterIOHandler(nullptr, nullptr));
-  EXPECT_NOTREACHED_DEATH(pump.RegisterJobObject(nullptr, nullptr));
+  EXPECT_NOTREACHED_DEATH(std::ignore =
+                              pump.RegisterIOHandler(nullptr, nullptr));
+  EXPECT_NOTREACHED_DEATH(std::ignore =
+                              pump.RegisterJobObject(nullptr, nullptr));
 }
 
 TEST(MessagePumpForIOEventTest, CompletionPortRemainsDefault) {

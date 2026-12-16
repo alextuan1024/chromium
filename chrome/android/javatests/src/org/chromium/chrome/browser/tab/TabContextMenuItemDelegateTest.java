@@ -17,7 +17,9 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.hasItem;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.verify;
 
 import android.app.Activity;
 import android.app.Instrumentation.ActivityResult;
@@ -40,11 +42,13 @@ import org.mockito.junit.MockitoRule;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DoNotBatch;
+import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.MinAndroidSdkLevel;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.bookmarks.BookmarkModel;
 import org.chromium.chrome.browser.flags.ActivityType;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.multiwindow.MultiWindowTestHelper;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
@@ -55,6 +59,7 @@ import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.bookmarks.BookmarkItem;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
+import org.chromium.content_public.browser.AdditionalNavigationParams;
 import org.chromium.content_public.common.Referrer;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.modaldialog.DialogDismissalCause;
@@ -77,6 +82,7 @@ public class TabContextMenuItemDelegateTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Mock private Runnable mContextMenuCopyLinkObserver;
+    @Mock private AdditionalNavigationParams mAdditionalNavigationParams;
     private WebPageStation mInitialPage;
     private ModalDialogManager mModalDialogManager;
     private TabContextMenuItemDelegate mContextMenuDelegate;
@@ -135,14 +141,16 @@ public class TabContextMenuItemDelegateTest {
         createContextMenuForCurrentTab();
 
         // Open a new window when there is only one existing window.
-        MultiWindowTestHelper.waitForNewChromeTabbedActivity(
-                () ->
-                        mContextMenuDelegate.openInOtherWindow(
-                                new GURL("about:blank"),
-                                new Referrer("about:blank", 0),
-                                /* isIncognito= */ false,
-                                /* preferNew= */ false,
-                                /* additionalNavigationParams= */ null));
+        mInitialPage
+                .runOnUiThreadTo(
+                        () ->
+                                mContextMenuDelegate.openInOtherWindow(
+                                        new GURL("about:blank"),
+                                        new Referrer("about:blank", 0),
+                                        /* isIncognito= */ false,
+                                        /* preferNew= */ false,
+                                        /* additionalNavigationParams= */ null))
+                .reach(CtaPageStation.newGenericBuilder().inNewWindow());
 
         // Don't show instance picker dialog when there is only one other window.
         ThreadUtils.runOnUiThreadBlocking(
@@ -160,7 +168,10 @@ public class TabContextMenuItemDelegateTest {
 
         // Create a third window. The instance picker dialog should be shown when there are at least
         // two other windows.
-        MultiWindowTestHelper.createNewChromeTabbedActivity(mActivityTestRule.getActivity());
+        mInitialPage
+                .startActivityTo(
+                        MultiWindowTestHelper.createNewWindowIntent(mInitialPage.getActivity()))
+                .reach(CtaPageStation.newGenericBuilder().inNewWindow());
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     mContextMenuDelegate.openInOtherWindow(
@@ -186,14 +197,16 @@ public class TabContextMenuItemDelegateTest {
     public void testOpenInOtherWindow_PreferNew_CreatesNewWindow() {
         createContextMenuForCurrentTab();
 
-        MultiWindowTestHelper.waitForNewChromeTabbedActivity(
-                () ->
-                        mContextMenuDelegate.openInOtherWindow(
-                                new GURL("about:blank"),
-                                new Referrer("about:blank", 0),
-                                /* isIncognito= */ false,
-                                /* preferNew= */ true,
-                                /* additionalNavigationParams= */ null));
+        mInitialPage
+                .runOnUiThreadTo(
+                        () ->
+                                mContextMenuDelegate.openInOtherWindow(
+                                        new GURL("about:blank"),
+                                        new Referrer("about:blank", 0),
+                                        /* isIncognito= */ false,
+                                        /* preferNew= */ true,
+                                        /* additionalNavigationParams= */ null))
+                .reach(CtaPageStation.newGenericBuilder().inNewWindow());
     }
 
     @Test
@@ -403,6 +416,26 @@ public class TabContextMenuItemDelegateTest {
         } finally {
             Intents.release();
         }
+    }
+
+    @Test
+    @SmallTest
+    @DisableFeatures(ChromeFeatureList.ENABLE_ANDROID_SPLIT_VIEW)
+    public void testOpenInSplitView_FeatureDisabled() {
+        createContextMenuForCurrentTab();
+        Tab sourceTab = mInitialPage.getTab();
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    assertFalse(mContextMenuDelegate.supportsOpenInSplitView());
+                    mContextMenuDelegate.onOpenInSplitView(
+                            new GURL("about:blank"),
+                            /* referrer= */ null,
+                            mAdditionalNavigationParams);
+                    assertNull(sourceTab.getSplitTabId());
+                });
+
+        verify(mAdditionalNavigationParams).destroy();
     }
 
     private void createContextMenuForCurrentTab() {

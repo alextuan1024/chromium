@@ -16,6 +16,7 @@ import type {ShowAtConfigPrefs} from '../content/read_anything_types.js';
 
 import type {GroupedActionMenuElement} from './grouped_action_menu.js';
 import {getHtml} from './line_focus_menu.html.js';
+import {SettingsItemType} from './menu_util.js';
 import type {MenuGroup, MenuStateItem, ToolbarMenu} from './menu_util.js';
 
 export const LINE_FOCUS_FEATURE_NAME = 'ReadAnythingLineFocus';
@@ -28,7 +29,9 @@ export interface LineFocusMenuElement {
 
 const LineFocusMenuElementBase = WebUiListenerMixinLit(CrLitElement);
 
-// Stores and propagates the data for the color theme menu.
+// Stores and propagates the data for the tools menu (line focus and translate).
+// TODO(crbug.com/596132896): Rename this file and class from line focus to
+// tools.
 export class LineFocusMenuElement extends LineFocusMenuElementBase implements
     ToolbarMenu {
   static get is() {
@@ -45,6 +48,7 @@ export class LineFocusMenuElement extends LineFocusMenuElementBase implements
       lineFocusStyle: {type: Object},
       lineFocusEnabled: {type: Boolean},
       lineFocusMovement: {type: Number},
+      canTranslate: {type: Boolean},
       groups_: {type: Array},
     };
   }
@@ -53,6 +57,7 @@ export class LineFocusMenuElement extends LineFocusMenuElementBase implements
   accessor lineFocusStyle: LineFocusStyle|null = null;
   accessor lineFocusEnabled: boolean = false;
   accessor lineFocusMovement: LineFocusMovement|null = null;
+  accessor canTranslate: boolean = false;
 
   proxy: Object|undefined;
 
@@ -100,12 +105,27 @@ export class LineFocusMenuElement extends LineFocusMenuElementBase implements
     },
   ];
 
+  private get translateGroup_(): MenuGroup<undefined> {
+    return {
+      items: [
+        {
+          title: loadTimeData.getString('translateLabel'),
+          icon: 'read-anything:g-translate',
+          data: undefined,
+          itemType: SettingsItemType.ACTION,
+          eventName: ToolbarEvent.TRANSLATION_REQUESTED,
+          disabled: !this.canTranslate,
+        },
+      ],
+    };
+  }
+
   private get toggleGroup_(): MenuGroup<boolean> {
     return {
       header: {
         title: loadTimeData.getString('lineFocusLabel'),
         shortcut: loadTimeData.getString('lineFocusShortcutLabel'),
-        separator: false,
+        separator: this.isTranslateVisible_(),
       },
       items: this.toggleOptions_,
       eventName: ToolbarEvent.LINE_FOCUS_TOGGLE,
@@ -138,22 +158,34 @@ export class LineFocusMenuElement extends LineFocusMenuElementBase implements
   }
 
   protected accessor groups_:
-      Array<MenuGroup<LineFocusStyle|LineFocusMovement|boolean>> = [];
+      Array<MenuGroup<LineFocusStyle|LineFocusMovement|boolean|undefined>> = [];
 
   override willUpdate(changedProperties: PropertyValues<this>) {
     super.willUpdate(changedProperties);
 
     if (changedProperties.has('lineFocusEnabled') ||
         changedProperties.has('lineFocusStyle') ||
-        changedProperties.has('lineFocusMovement')) {
+        changedProperties.has('lineFocusMovement') ||
+        changedProperties.has('canTranslate')) {
       this.computeGroups_();
     }
   }
 
+  private isTranslateVisible_(): boolean {
+    return this.visualBrowserProxy_.isReadAnythingImprovedUiEnabled() &&
+        this.visualBrowserProxy_.isReadAnythingTranslationEnabled();
+  }
+
   private computeGroups_() {
-    const groups: Array<MenuGroup<LineFocusStyle|LineFocusMovement|boolean>> = [
-      this.toggleGroup_,
-    ];
+    const groups:
+        Array<MenuGroup<LineFocusStyle|LineFocusMovement|boolean|undefined>> =
+            [];
+
+    if (this.isTranslateVisible_()) {
+      groups.push(this.translateGroup_);
+    }
+
+    groups.push(this.toggleGroup_);
 
     if (!this.visualBrowserProxy_.isReadAnythingImprovedUiEnabled() ||
         this.lineFocusEnabled) {
@@ -161,6 +193,11 @@ export class LineFocusMenuElement extends LineFocusMenuElementBase implements
     }
 
     this.groups_ = groups;
+  }
+
+  protected onTranslationRequested_() {
+    this.close();
+    this.fire(ToolbarEvent.CLOSE_ALL_MENUS);
   }
 
   protected getMenuLabel_(): string {

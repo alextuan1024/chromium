@@ -292,10 +292,33 @@ class CORE_EXPORT DisplayLockUtilities {
       const Node& node,
       IncludeSelfOrNot self = kExcludeSelf);
 
+  // Like IsInLockedSubtreeCrossingFrames, but only considers locks whose
+  // state is 'content-visibility: hidden'; subtrees skipped due to
+  // 'content-visibility: auto' do not count. A remote ancestor frame
+  // replicates only a coarse display-locked bit with no hidden/auto
+  // distinction, so any lock in a remote embedder counts as hidden.
+  //
+  // The result reflects the current style tree, so a true answer is
+  // authoritative but a false answer is not: a 'content-visibility: auto'
+  // ancestor can skip style for its subtree, and a nested
+  // 'content-visibility: hidden' lock inside that subtree is not observable
+  // until style runs. Callers that need an authoritative answer must flush
+  // style first; callers using this for measurement can accept the false
+  // negative.
+  static bool IsKnownInContentVisibilityHiddenSubtreeCrossingFrames(
+      const Node& node,
+      IncludeSelfOrNot self = kExcludeSelf);
+
   // Called when the focused element changes. These functions update locks to
   // ensure that focused element ancestors remain unlocked for 'auto' state.
   static void ElementLostFocus(Element*);
   static void ElementGainedFocus(Element*);
+
+  // Inserts inclusive ancestor display-lock contexts of `node` into
+  // `out_contexts` without clearing existing elements.
+  static void CollectInclusiveAncestorDisplayLocks(
+      const Node& node,
+      HeapHashSet<Member<DisplayLockContext>>& out_contexts);
 
   // Returns true if the selection changed functions need to be called.
   static bool NeedsSelectionChangedUpdate(const Document& document);
@@ -329,6 +352,18 @@ class CORE_EXPORT DisplayLockUtilities {
   //
   // See StyleEngine::style_recalc_root_.
   static bool IsPotentialStyleRecalcRoot(const Node& node);
+
+  // Notifies inclusive display-lock ancestors that a size container skipped
+  // style recalc and therefore requires layout to reach it in order to resume
+  // style.
+  static void NotifyStyleWasSkippedForContainer(const Node& node);
+
+  // Returns true if `element` or any flat-tree inclusive ancestor (using cached
+  // *NoRecalc flat-tree pointers) has a DisplayLockContext that is currently
+  // locked or has blocked a child style recalc. Safe to call while slot
+  // assignment recalc is forbidden or in progress.
+  static bool HasLockedOrBlockedStyleInclusiveAncestorNoRecalc(
+      const Element& element);
 
  private:
   static bool IsDisplayLockedPreventingPaintUnmemoized(const Node& node,

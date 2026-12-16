@@ -4,6 +4,8 @@
 
 #include "chrome/browser/indigo/indigo_image_replacement_manager.h"
 
+#include <string_view>
+
 #include "base/check.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
@@ -77,10 +79,11 @@ IndigoImageReplacementManager::IndigoImageReplacementManager(
 IndigoImageReplacementManager::~IndigoImageReplacementManager() = default;
 
 void IndigoImageReplacementManager::RegisterImageReplacement(
-    mojo::PendingRemote<blink::mojom::ImageReplacement> image_replacement,
+    mojo::PendingAssociatedRemote<blink::mojom::ImageReplacement>
+        image_replacement,
     bool is_primary) {
   if (is_primary) {
-    if (primary_receiver_id_.has_value()) {
+    if (state_ != State::kIdle) {
       // Registering a new primary replacement (when one was previously
       // registered) triggers a reset of all existing replacements.
       // Note: We don't want to reset the content script here as we're reacting
@@ -88,16 +91,17 @@ void IndigoImageReplacementManager::RegisterImageReplacement(
       Reset(ResetType::kResetReplacementsOnly);
     }
     active_invocation_id_ = g_invocation_id_generator.GenerateNextId();
-  } else if (!primary_receiver_id_.has_value()) {
+    state_ = State::kWaitingForPrimary;
+  } else if (state_ == State::kIdle) {
     // We ignore all non primary replacements until a primary replacement is
     // registered.
     return;
   }
 
-  mojo::Remote<blink::mojom::ImageReplacement> remote(
+  mojo::AssociatedRemote<blink::mojom::ImageReplacement> remote(
       std::move(image_replacement));
-  mojo::PendingRemote<blink::mojom::ImageReplacementHost> host_remote;
-  auto host_receiver = host_remote.InitWithNewPipeAndPassReceiver();
+  mojo::PendingAssociatedRemote<blink::mojom::ImageReplacementHost> host_remote;
+  auto host_receiver = host_remote.InitWithNewEndpointAndPassReceiver();
   // With the flag on, mirrors are tracked too so the toolbar can follow them.
   std::optional<int32_t> feature_id;
   if (is_primary || base::FeatureList::IsEnabled(
@@ -177,10 +181,15 @@ void IndigoImageReplacementManager::OnPhotoChanged() {
 
 void IndigoImageReplacementManager::ResetAllReplacements(
     base::PassKey<IndigoPageActionController>) {
+  ResetState();
+}
+
+void IndigoImageReplacementManager::ResetState() {
   receivers_.Clear();
   primary_receiver_id_ = std::nullopt;
   primary_original_image_webp_bytes_.clear();
   active_invocation_id_ = std::nullopt;
+  state_ = State::kIdle;
   CancelActiveRequest();
 
   if (HasCachedImage()) {
@@ -195,12 +204,23 @@ void IndigoImageReplacementManager::ResetAllReplacements(
   }
 }
 
+bool IndigoImageReplacementManager::HasTargetReplacement() const {
+  if (primary_receiver_id_) {
+    return true;
+  }
+  // Only mirrors can be targets once the primary is gone.
+  return !receivers_.empty() &&
+         base::FeatureList::IsEnabled(
+             features::kIndigoToolbarFollowsReplacedImage);
+}
+
 bool IndigoImageReplacementManager::RegenerateImage() {
-  if (!primary_receiver_id_.has_value() ||
-      !receivers_.HasReceiver(*primary_receiver_id_)) {
+  if (!HasTargetReplacement() ||
+      (state_ != State::kGenerating && state_ != State::kImageReady)) {
     return false;
   }
 
+  CHECK(active_invocation_id_.has_value());
   CHECK(!primary_original_image_webp_bytes_.empty());
 
   // Invalidate previous cached generated image so subsequent
@@ -260,37 +280,44 @@ IndigoImageReplacementManager::GetTrackedReplacementIds() const {
 void IndigoImageReplacementManager::ReplacementFrameAttached(
     const blink::LocalFrameToken& replacement_frame_token,
     blink::mojom::ReplacementDataPtr replacement_data) {
+  auto& image_replacement = receivers_.current_context();
+  if (image_replacement.frame_tree_node_id()) {
+    ReportBadMessage("Replacement frame already attached!");
+    return;
+  }
+
+  // The original image is shown in the extension frame, and the primary's is
+  // also used for generating.
+  if (replacement_data->original_image->webp_bytes.size() == 0) {
+    ReportBadMessage("Replacement has no original image!");
+    return;
+  }
+
   content::RenderFrameHost* image_replacement_subframe =
       content::RenderFrameHost::FromFrameToken(
           content::GlobalRenderFrameHostToken(
               page().GetMainDocument().GetProcess()->GetID().GetUnsafeValue(),
               replacement_frame_token));
   if (!image_replacement_subframe) {
-    // TODO(b/489445294): We should wait for this subframe to be attached,
-    // rather than returning early.
+    // `ImageReplacementHost` is channel-associated with `FrameHost`, so
+    // `CreateChildFrame` is processed before `ReplacementFrameAttached`. The
+    // subframe can still be absent if `CreateChildFrame` was dropped (e.g.,
+    // during teardown or deactivation) or the subframe was already detached.
     return;
   }
 
   if (image_replacement_subframe->GetParent() != &page().GetMainDocument()) {
-    receivers_.ReportBadMessage(
-        "Frame is not a child of the current document!");
-    return;
-  }
-
-  auto& image_replacement = receivers_.current_context();
-  if (image_replacement.frame_tree_node_id()) {
-    receivers_.ReportBadMessage("Replacement frame already attached!");
+    ReportBadMessage("Frame is not a child of the current document!");
     return;
   }
 
   content::FrameTreeNodeId frame_tree_node_id =
       image_replacement_subframe->GetFrameTreeNodeId();
+  // Read the shared memory only once.
   std::vector<uint8_t> image_bytes_copy;
-  if (replacement_data->original_image) {
-    image_bytes_copy.assign_range(replacement_data->original_image->webp_bytes);
-  }
+  image_bytes_copy.assign_range(replacement_data->original_image->webp_bytes);
   image_replacement.ReplacementFrameAttached(
-      frame_tree_node_id, std::move(image_bytes_copy),
+      frame_tree_node_id, image_bytes_copy,
       replacement_data->tracked_element_id, replacement_data->object_fit);
 
   content::WebContents* web_contents =
@@ -311,13 +338,20 @@ void IndigoImageReplacementManager::ReplacementFrameAttached(
   params.should_replace_current_entry = true;
   web_contents->GetController().LoadURLWithParams(std::move(params));
 
+  if (replacement_data->tracked_element_id && page().IsPrimary()) {
+    if (auto* controller = GetIndigoPageActionController()) {
+      controller->RefreshTrackedBounds();
+    }
+  }
+
   // We only use the primary image for generating the replacement image.
   // The generated image is then shared with the other replacements.
   if (!image_replacement.is_primary()) {
     return;
   }
 
-  if (auto* controller = GetIndigoPageActionController()) {
+  if (auto* controller = GetIndigoPageActionController();
+      controller && page().IsPrimary()) {
     if (auto* browser_view = BrowserView::GetBrowserViewForBrowser(
             controller->tab().GetBrowserWindowInterface())) {
       browser_view->GetViewAccessibility().AnnouncePolitely(
@@ -327,10 +361,7 @@ void IndigoImageReplacementManager::ReplacementFrameAttached(
 
   // Cache a copy of the primary replacement's original image bytes to use for
   // regeneration.
-  if (replacement_data->original_image) {
-    primary_original_image_webp_bytes_.assign_range(
-        replacement_data->original_image->webp_bytes);
-  }
+  primary_original_image_webp_bytes_ = std::move(image_bytes_copy);
 
   if (HasCachedImage()) {
     const auto input_hash =
@@ -360,12 +391,14 @@ IndigoImageReplacementManager::GetIndigoPageActionController() {
 }
 
 void IndigoImageReplacementManager::GenerateReplacementImage() {
-  CHECK(primary_receiver_id_.has_value());
+  CHECK(active_invocation_id_.has_value());
   CHECK(!primary_original_image_webp_bytes_.empty());
+  CHECK(HasTargetReplacement());
 
   CancelActiveRequest();
   photo_changed_since_last_generate_ = false;
   generate_start_time_ = base::TimeTicks::Now();
+  state_ = State::kGenerating;
 
   content::WebContents* web_contents =
       content::WebContents::FromRenderFrameHost(&page().GetMainDocument());
@@ -385,8 +418,9 @@ void IndigoImageReplacementManager::GenerateReplacementImage() {
 
 void IndigoImageReplacementManager::OnReplacementImageGenerated(
     base::expected<GeneratedImage, GenerateImageError> result) {
-  CHECK(primary_receiver_id_.has_value());
-  CHECK(receivers_.HasReceiver(*primary_receiver_id_));
+  CHECK(active_invocation_id_.has_value());
+  CHECK(HasTargetReplacement());
+  CHECK_EQ(state_, State::kGenerating);
 
   cancel_active_request_.Reset();
 
@@ -414,12 +448,18 @@ void IndigoImageReplacementManager::OnReplacementImageGenerated(
 void IndigoImageReplacementManager::NotifyReplacementsReady(bool is_cache_hit) {
   base::UmaHistogramBoolean("Indigo.Transformation.IsCacheHit", is_cache_hit);
   RecordTransformationResult(IndigoTransformationResult::kSuccess);
+  state_ = State::kImageReady;
 
   for (auto& [_, image_replacement] : receivers_.GetAllContexts()) {
     image_replacement->ReplacementImageURLReady();
   }
 
   RecordImageDisplayed();
+
+  // The toolbar and announcement would show over another page.
+  if (!page().IsPrimary()) {
+    return;
+  }
 
   if (auto* controller = GetIndigoPageActionController()) {
     controller->ShowToolbar();
@@ -441,19 +481,50 @@ void IndigoImageReplacementManager::CancelActiveRequest() {
 }
 
 void IndigoImageReplacementManager::OnReceiverDisconnected() {
-  IndigoImageReplacement& replacement = receivers_.current_context();
-  // If the primary replacement is disconnected prior to receiving the generated
-  // image, we reset all replacements.
-  if (replacement.is_primary() && generated_image_url_.is_empty()) {
-    DVLOG(1) << "Primary image replacement disconnected before receiving "
-                "generated image";
-    Reset(ResetType::kResetReplacementsAndContentScript);
-    ShowErrorToast(IndigoTransformationResult::kPrimaryImageDisconnected);
+  OnReplacementDisconnected(receivers_.current_context().is_primary());
+}
+
+void IndigoImageReplacementManager::OnReplacementDisconnected(bool is_primary) {
+  if (is_primary) {
+    primary_receiver_id_ = std::nullopt;
   }
+
+  switch (state_) {
+    case State::kIdle:
+    case State::kImageReady:
+      return;
+    case State::kWaitingForPrimary:
+      // Only the primary can supply the original image bytes.
+      if (!is_primary) {
+        return;
+      }
+      break;
+    case State::kGenerating:
+      if (HasTargetReplacement()) {
+        return;
+      }
+      break;
+  }
+
+  DVLOG(1) << "Image replacement disconnected before receiving generated image";
+  Reset(ResetType::kResetReplacementsAndContentScript);
+  ShowErrorToast(IndigoTransformationResult::kPrimaryImageDisconnected);
+}
+
+void IndigoImageReplacementManager::ReportBadMessage(std::string_view error) {
+  // Removing the receiver destroys its context, so read it first.
+  const bool is_primary = receivers_.current_context().is_primary();
+  receivers_.ReportBadMessage(error);
+  OnReplacementDisconnected(is_primary);
 }
 
 void IndigoImageReplacementManager::Reset(ResetType reset_type) {
   generate_start_time_ = base::TimeTicks();
+  // The controller only resets the primary page, so reset this one here.
+  if (!page().IsPrimary()) {
+    ResetState();
+    return;
+  }
   if (auto* controller = GetIndigoPageActionController()) {
     controller->Reset(reset_type);
   }
@@ -461,6 +532,11 @@ void IndigoImageReplacementManager::Reset(ResetType reset_type) {
 
 void IndigoImageReplacementManager::ShowErrorToast(
     IndigoTransformationResult result) {
+  // The toast would show over another page, so only record the result.
+  if (!page().IsPrimary()) {
+    RecordTransformationResult(result);
+    return;
+  }
   if (auto* controller = GetIndigoPageActionController()) {
     controller->ShowInvocationErrorToast(result);
   }

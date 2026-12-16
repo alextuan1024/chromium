@@ -46,11 +46,16 @@ overwritten by an update of the same browser.
 ## Process lifecycle
 
 The service process is started automatically when Chrome creates an instance of
-the `SystemTracingSession` COM class. Clients are refused an instance of the
-class if one is already active in the service. The service terminates when
-either the active instance is destroyed (on account of its client releasing all
-references) or if the client process terminates. Chrome is expected to hold a
-reference to the session instance for as long as ETW trace events are desired.
+the `SystemTracingSession` COM class. The class factory creates at most one
+instance over the lifetime of a service process (refusing additional activations
+with `kErrorSessionInProgress`, even before `AcceptInvitation()` is called), and
+at most one session may be activated on it; once shutdown begins, further class
+activations and invitations return `CO_E_SERVER_STOPPING`. The service
+terminates when the active session is destroyed (on account of its client
+releasing all references), the last COM reference to the process is released,
+the client process terminates, or the service receives `SERVICE_CONTROL_STOP`.
+Chrome is expected to hold a reference to the session instance for as long as
+ETW trace events are desired.
 
 ## Session activation
 

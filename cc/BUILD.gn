@@ -67,6 +67,8 @@ cc_component("cc") {
     "input/browser_controls_offset_manager_client.h",
     "input/browser_controls_offset_manager_interface.cc",
     "input/browser_controls_offset_manager_interface.h",
+    "input/browser_controls_offset_manager_synchronous.cc",
+    "input/browser_controls_offset_manager_synchronous.h",
     "input/browser_controls_offset_tag_modifications.h",
     "input/browser_controls_offset_tags.h",
     "input/browser_controls_snap_animation_controller.cc",
@@ -448,6 +450,8 @@ cc_component("cc") {
     "trees/layer_tree_mutator.h",
     "trees/layer_tree_settings.cc",
     "trees/layer_tree_settings.h",
+    "trees/low_latency_decider.cc",
+    "trees/low_latency_decider.h",
     "trees/managed_memory_policy.cc",
     "trees/managed_memory_policy.h",
     "trees/mobile_optimized_viewport_util.cc",
@@ -661,8 +665,6 @@ cc_test_static_library("test_support") {
     "test/paint_op_matchers.h",
     "test/pixel_comparator.cc",
     "test/pixel_comparator.h",
-    "test/pixel_test.cc",
-    "test/pixel_test.h",
     "test/pixel_test_output_surface.cc",
     "test/pixel_test_output_surface.h",
     "test/pixel_test_utils.cc",
@@ -806,6 +808,7 @@ cc_test("cc_unittests") {
     "input/browser_controls_animation_unittest.cc",
     "input/browser_controls_offset_manager_cib_unittest.cc",
     "input/browser_controls_offset_manager_interface_unittest.cc",
+    "input/browser_controls_offset_manager_synchronous_unittest.cc",
     "input/browser_controls_offset_manager_unittest.cc",
     "input/browser_controls_snap_animation_controller_unittest.cc",
     "input/hit_test_opaqueness_unittest.cc",
@@ -1049,7 +1052,7 @@ cc_test("cc_unittests") {
   ]
 
   if (is_android && enable_chrome_android_internal) {
-    data_deps += [ "//clank/build/bot/filters:cc_unittests_filters" ]
+    data_deps += [ "//internal/testing/filters:cc_unittests_filters" ]
   }
 
   if (skia_support_skottie) {
@@ -1072,10 +1075,7 @@ cc_test("cc_unittests") {
   }
 
   if (enable_vulkan) {
-    deps += [
-      "//gpu/vulkan:test_support",
-      "//gpu/vulkan/init",
-    ]
+    deps += []
   }
 
   if (is_ios) {
@@ -1152,7 +1152,10 @@ cc_test("cc_perftests") {
 
 if (is_android) {
   java_cpp_enum("cc_android_java_enums_srcjar") {
-    sources = [ "//cc/input/browser_controls_state.h" ]
+    sources = [
+      "//cc/input/browser_controls_snap_hint.h",
+      "//cc/input/browser_controls_state.h",
+    ]
   }
 
   generate_jni("cc_jni_headers") {

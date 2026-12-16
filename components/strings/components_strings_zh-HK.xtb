@@ -62,7 +62,6 @@
 <translation id="1095093219235104018">使用 Gemini 尋找並填入內容</translation>
 <translation id="1096545575934602868">此欄位只能包含 <ph name="MAX_ITEMS_LIMIT" /> 個項目，其餘所有項目將會捨棄。</translation>
 <translation id="1099928364755383720">自動顯示畫中畫</translation>
-<translation id="1100782917270858593">恢復瀏覽過程按鈕，㩒一下 Enter 鍵就可以恢復瀏覽過程，同埋睇到 Chrome 記錄入面嘅相關活動</translation>
 <translation id="1101672080107056897">錯誤動作</translation>
 <translation id="1104409666019087579">部分必填欄位沒有內容，請填寫後再儲存。</translation>
 <translation id="1104860668737945357">管理密碼按鈕，啟動之後就可以喺 Chrome 設定度睇同管理密碼</translation>
@@ -71,6 +70,7 @@
 <translation id="1110994991967754504">選擇對<ph name="PERMISSION_NAME" />的權限</translation>
 <translation id="1113000785583998331">要儲存 IBAN 嗎？</translation>
 <translation id="1113869188872983271">復原重新排序(&amp;U)</translation>
+<translation id="1118223006730336949">未記錄任何操作</translation>
 <translation id="1119009590493440389"><ph name="MANAGE_SYNC_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以管理 Google 帳戶儲存邊啲 Chrome 資料</translation>
 <translation id="1121990216147052230">建立待辦事項清單</translation>
 <translation id="1123753900084781868">目前無法使用即時字幕</translation>
@@ -78,6 +78,9 @@
 <translation id="112840717907525620">政策快取正確</translation>
 <translation id="1131264053432022307">您複製的圖片</translation>
 <translation id="1132735979845538847"><ph name="ORIGIN" />：如要離開全螢幕，請從頂端向下拖曳，然後輕觸返回按鈕</translation>
+<translation id="1132789342529761192">不建議上載</translation>
+<translation id="1136582904187541177"><ph name="ITEM_LABEL" />，剔選咗，選單項目。揀選就可以閂咗分享功能</translation>
+<translation id="11370190534773372">已填入信用卡詳情</translation>
 <translation id="1138458427267715730">如果產品在網絡上的任何網站降價，系統將通知你</translation>
 <translation id="1142713751288681188">紙張類型</translation>
 <translation id="1142965388643537393">旅遊資料</translation>
@@ -119,6 +122,7 @@
 <translation id="1198412233443148072"><ph name="MEMBER_FIRST_NAME" />已移除「<ph name="WEBSITE_TITLE" />」分頁</translation>
 <translation id="1201402288615127009">下一個</translation>
 <translation id="1201895884277373915">這個網站的更多內容</translation>
+<translation id="1203942045716040624">共用工作程式：<ph name="SCRIPT_URL" /></translation>
 <translation id="1204184165594298176">{0,plural, =1{禁止複製檔案}other{禁止複製 <ph name="FILE_COUNT" /> 個檔案}}</translation>
 <translation id="1205344127823614428">你可以自動填入儲存喺「Google 錢包」入面嘅付款卡。</translation>
 <translation id="1206967143813997005">縮寫簽名錯誤</translation>
@@ -136,7 +140,6 @@
 <translation id="1227224963052638717">不明政策。</translation>
 <translation id="1227677022489889280">請提供移動的原因 (必填)</translation>
 <translation id="1228893227497259893">實體識別碼錯誤</translation>
-<translation id="122989279399348496">登入後，<ph name="DOMAIN" /> 可在支援的網站上確認 <ph name="EMAIL" />，讓你無需檢查收件箱</translation>
 <translation id="1230244617745022071"><ph name="SOURCE" /> (自動偵測)</translation>
 <translation id="1232569758102978740">無標題</translation>
 <translation id="1234539281285007945">「<ph name="FIELD_1" />」為必填欄位</translation>
@@ -202,7 +205,6 @@
           <ph name="LIST_ITEM" />您的互聯網服務供應商
         <ph name="END_LIST" /></translation>
 <translation id="133753543318803399">簽發國家/地區</translation>
-<translation id="1337692097987160377">共用此分頁</translation>
 <translation id="1339601241726513588">註冊網域：</translation>
 <translation id="1340482604681802745">取貨地址</translation>
 <translation id="1343830902827845050">登入 Chrome</translation>
@@ -286,12 +288,12 @@
 <translation id="1462951478840426066">使用電腦上的字型，以便製作高傳真度內容</translation>
 <translation id="1465457928007067810">IBAN 已儲存到你的 Google 帳戶</translation>
 <translation id="1467432559032391204">向左</translation>
+<translation id="1468664791493211953">優惠</translation>
 <translation id="1472675084647422956">顯示更多</translation>
 <translation id="1473183651233018052">JIS B10</translation>
 <translation id="1473495410389165587">請輸入 3 個以上的字詞，才能取得撰寫協助</translation>
 <translation id="147358896496811705">2A0</translation>
 <translation id="1476595624592550506">變更您的密碼</translation>
-<translation id="1481450969185702334">尋找並填入</translation>
 <translation id="1482372785911828880">超幼</translation>
 <translation id="1483493594462132177">傳送</translation>
 <translation id="1484449009683144042">這是實驗版 AI 撰寫輔助功能，提供的建議不一定符合需求。
@@ -343,6 +345,7 @@
 <translation id="1569487616857761740">輸入到期日</translation>
 <translation id="1569694109004336106">Google Chrome 正在嘗試開啟 Windows Hello，以便在填入密碼時驗證。</translation>
 <translation id="1569905000953679183">擷取擴充程式安裝政策</translation>
+<translation id="1571727024875938018">如果你嘗試瀏覽的網站被攻擊，攻擊者可能會誘騙你安裝有害軟件，影響你的瀏覽方式，例如變更首頁，或在你瀏覽的網站上顯示額外廣告。為安全起見，Android 強烈建議你不要繼續瀏覽，免受攻擊。<ph name="BEGIN_LEARN_MORE_LINK" />進一步瞭解此警告訊息<ph name="END_LEARN_MORE_LINK" /></translation>
 <translation id="1572383686781055412">安全地更新 KTN</translation>
 <translation id="1572765991610098222"><ph name="WIDTH" /> x <ph name="HEIGHT" /> 吋</translation>
 <translation id="1574714699824202614">正在驗證付款方法</translation>
@@ -407,12 +410,14 @@
 <translation id="1664389769577564606">柔印感光樹脂版</translation>
 <translation id="1667730174533834274">變更設定前先驗證你的身分</translation>
 <translation id="1668071460721346172">接收驗證電郵</translation>
+<translation id="1670070366970670971">PDF 子頁框：<ph name="SUBFRAME_SITE" /></translation>
 <translation id="1670861525135254448">儲存車輛</translation>
 <translation id="1674504678466460478">從<ph name="SOURCE_LANGUAGE" />翻譯成<ph name="TARGET_LANGUAGE" /></translation>
 <translation id="1682696192498422849">先從短邊開始</translation>
 <translation id="1683083957814090281">安全地更新車輛資料</translation>
 <translation id="168693727862418163">此政策的值無法通過其綱要 (schema) 的驗證，因此會被忽略。</translation>
 <translation id="168841957122794586">伺服器憑證含有防護力薄弱的加密編譯金鑰。</translation>
+<translation id="1688473540025662423">移除<ph name="ATTACHMENT_TITLE" /></translation>
 <translation id="1688718429648938412">將會員卡儲存至「錢包」</translation>
 <translation id="1689333818294560261">暱稱</translation>
 <translation id="1699651774646344471">您現可使用 Google 帳戶中的地址</translation>
@@ -437,7 +442,6 @@
 <translation id="1723636263173393300">此政策最多只能有 <ph name="MAX_ITEMS_LIMIT" /> 個捷徑。</translation>
 <translation id="1725591448053514783">You 6 信封</translation>
 <translation id="172754119609519423">「<ph name="FIELD_1" />」、「<ph name="FIELD_2" />」或「<ph name="FIELD_3" />」為必填欄位</translation>
-<translation id="1727613060316725209">憑證有效</translation>
 <translation id="1728677426644403582">您正在查看網頁的原始碼</translation>
 <translation id="173080396488393970">不支援此信用卡類型</translation>
 <translation id="1731563515262205847">ML-DSA-65</translation>
@@ -545,7 +549,6 @@
 <translation id="1919367280705858090">瞭解如何修正特定錯誤訊息指出的錯誤</translation>
 <translation id="1919526244108283799">400 x 600 毫米</translation>
 <translation id="192020519938775529">{COUNT,plural, =0{無}=1{1 個網站}other{# 個網站}}</translation>
-<translation id="192095259937375524">分享呢個分頁按鈕，啟動之後就可以利用分享連結、建立 QR 碼、投放之類嘅功能，分享呢個分頁</translation>
 <translation id="1924727005275031552">新地址</translation>
 <translation id="1927930548546198515">Chrome 會記錄你使用此功能的方式，例如你的要求以及接受或忽略建議時的行為</translation>
 <translation id="1932098463447129402">此日期之後</translation>
@@ -583,6 +586,7 @@
 <translation id="1988881251331415125">如果拼字正確，請<ph name="BEGIN_LINK" />嘗試執行連線診斷<ph name="END_LINK" />。</translation>
 <translation id="1991370806334788445">請嘗試允許使用第三方 Cookie，這代表瀏覽保護程度較低，但網站功能較易正常運作。</translation>
 <translation id="1992331125980284532">JIS B3</translation>
+<translation id="1995173078718234136">正在掃描內容…</translation>
 <translation id="1996557034791506430">要移除權限嗎？</translation>
 <translation id="1997484222658892567"><ph name="URL" /> 要求在您的本機電腦上永久儲存大量數據</translation>
 <translation id="1997774360448418989">紙 (輕量)</translation>
@@ -602,6 +606,7 @@
 <translation id="2025891858974379949">不安全的內容</translation>
 <translation id="2027465737841872819">塑膠</translation>
 <translation id="2027707238798802149">無法使用付款卡</translation>
+<translation id="2028329426302356196">不建議下載</translation>
 <translation id="2032962459168915086"><ph name="BEGIN_LINK" />檢查 Proxy和防火牆<ph name="END_LINK" /></translation>
 <translation id="2033550997390154638">此 Chrome 執行例項正在使用手動設定的指令列標記。請注意，指令列標記可能隨時變更，且不受支援。</translation>
 <translation id="2033900728810589426">快速指令不得與 <ph name="DEFAULT_SEARCH_PROVIDER_KEYWORD_POLICY_NAME" /> 定義的預設搜尋引擎關鍵字相同：<ph name="SHORTCUT_NAME" /></translation>
@@ -666,7 +671,6 @@
 <translation id="2126374524350484896">PDF 製作工具：</translation>
 <translation id="2127090458081644412">密碼已儲存至此裝置</translation>
 <translation id="2127747486437921899">斜體</translation>
-<translation id="2129163794581571479">採用 Gemini 和 Personal Intelligence 技術。你的要求、網頁標題和網址可能會送交審核，以改善加強版自動填入。<ph name="BEGIN_LINK" />管理設定<ph name="END_LINK" /></translation>
 <translation id="2130448033692577677">您並未設定 DnsOverHttpsMode 政策，因此系統無法套用您指定的範本。</translation>
 <translation id="2130699163006053678">A3x7</translation>
 <translation id="2131006834960167560">「啟用付款資料自動填入」宜家喺成個畫面上顯示。</translation>
@@ -687,9 +691,9 @@
 <translation id="2154144347038514978">在裝置上自動啟動</translation>
 <translation id="2154484045852737596">編輯付款信用卡</translation>
 <translation id="2155260325161282517">5 x 7 吋</translation>
+<translation id="2156294658807918600">Service Worker：<ph name="SCRIPT_URL" /></translation>
 <translation id="2156467141257470387">你可在不同的 Google 產品中使用已儲存的地址。這不會改變現有公司地址。地址會儲存在 Google 帳戶 <ph name="ACCOUNT" /> 中。</translation>
 <translation id="2157640075051554492">價格追蹤通知</translation>
-<translation id="2158964559178498011">自動填入功能可在更多位置使用，按兩下 Ctrl 鍵即可尋找並填入資料</translation>
 <translation id="2161656808144014275">文字</translation>
 <translation id="2162435186600002085">主要頁首標誌</translation>
 <translation id="2162535140284745414">取得 AI 即時建議，探索全新瀏覽方式。</translation>
@@ -704,6 +708,7 @@
 <translation id="2174875517416416684">交易不成功。你的帳戶未有扣款。</translation>
 <translation id="2175630235841878061">無法下載超過 100 MB 的檔案</translation>
 <translation id="217631816678106981">不要貼上</translation>
+<translation id="2177950615300672361">無痕式分頁：<ph name="TAB_NAME" /></translation>
 <translation id="2178665390943006934">更新 Chrome 按鈕，啟動之後就可以透過 Chrome 設定更新 Chrome</translation>
 <translation id="2178904466768126352">如果你嘗試瀏覽的網站被攻擊，攻擊者可能會在你的裝置上安裝有害軟件，以竊取或刪除密碼、相片、訊息或信用卡號碼等資料。</translation>
 <translation id="2179003720612888584"><ph name="SITE_TITLE" /> (<ph name="SITE_DOMAIN_NAME" />)</translation>
@@ -771,6 +776,7 @@
 <translation id="2277949605527755300"><ph name="URL" /> 想追蹤你的手部</translation>
 <translation id="22792995594807632">下載檔案前請務必確認</translation>
 <translation id="2279607542590042584">密鑰 • Apple 密碼</translation>
+<translation id="2282146716419988068">GPU 處理程序</translation>
 <translation id="2283340219607151381">儲存和填入地址</translation>
 <translation id="2283447177162560884">刪除咗「<ph name="PAGE_TITLE" />」</translation>
 <translation id="2283599456633275070">旅遊</translation>
@@ -859,6 +865,7 @@
 <translation id="2413528052993050574">伺服器無法證明其屬於 <ph name="DOMAIN" /> 網域；其安全性憑證已被撤銷。這可能是因為設定錯誤，或有攻擊者攔截您的連線。</translation>
 <translation id="2414676293664737497">Markdown</translation>
 <translation id="2414886740292270097">灰暗</translation>
+<translation id="2425492359998362660">未簽約</translation>
 <translation id="2429702686644080813">登入以儲存影片</translation>
 <translation id="2429716554270894715">布料 (防水)</translation>
 <translation id="2436186046335138073">要允許 <ph name="HANDLER_HOSTNAME" /> 開啟所有 <ph name="PROTOCOL" /> 連結嗎？</translation>
@@ -901,6 +908,7 @@
 <translation id="2482878487686419369">通知</translation>
 <translation id="248348093745724435">裝置政策</translation>
 <translation id="248395913932153421">日</translation>
+<translation id="2484466472376869486">你的記錄會在這裡顯示</translation>
 <translation id="2491120439723279231">伺服器憑證含有錯誤。</translation>
 <translation id="2491414235131909199">有擴充程式已封鎖此頁面</translation>
 <translation id="2493122313108999546">調整咗大細</translation>
@@ -927,6 +935,7 @@
 <translation id="2526062290525841862">如要執行此應用程式，請重新啟用「隔離的網絡應用程式開發人員模式」</translation>
 <translation id="2526280916094749336">您可在不同的 Google 產品中使用已儲存的地址。此地址將會儲存在您的 Google 帳戶 (<ph name="ACCOUNT" />) 中。</translation>
 <translation id="2527451058878391043">CVC 喺信用卡嘅正面，即係信用卡號碼右上方嘅 4 位數字。</translation>
+<translation id="2527614414460013324"><ph name="ITEM_LABEL" />，剔選咗</translation>
 <translation id="2529899080962247600">此欄位只能包含 <ph name="MAX_ITEMS_LIMIT" /> 個項目，超過的項目會被忽略。</translation>
 <translation id="2530042584066815841">滑鼠鎖定與使用</translation>
 <translation id="2535585790302968248">開啟新的無痕式分頁以私下瀏覽內容</translation>
@@ -1007,19 +1016,23 @@
 <translation id="2656194288057285221">關閉 Chrome 提示按鈕，按 Enter 鍵即可關閉</translation>
 <translation id="2657637947725373811">{0,plural, =1{要傳輸機密檔案嗎？}other{要傳輸機密檔案嗎？}}</translation>
 <translation id="2660779039299703961">活動</translation>
+<translation id="2661315027005813059">向前/返回快取中的頁面：<ph name="BACK_FORWARD_CACHE_PAGE_URL" /></translation>
 <translation id="2664887757054927933">{COUNT,plural, =0{無}=1{有 1 個密碼 (<ph name="DOMAIN_LIST" />)}=2{有 2 個密碼 (<ph name="DOMAIN_LIST" />)}other{有 # 個密碼 (<ph name="DOMAIN_LIST" />)}}</translation>
 <translation id="2666092431469916601">返回頁首</translation>
 <translation id="2666117266261740852">關閉其他分頁或應用程式</translation>
 <translation id="266935134738038806">瀏覽網站</translation>
+<translation id="2670682833829583790"><ph name="ITEM_LABEL" />，選單項目。揀選就可以開咗分享功能</translation>
 <translation id="2672201172023654893">您的瀏覽器未受管理。</translation>
 <translation id="2674170444375937751">確定要從記錄中刪除這些頁面嗎？</translation>
 <translation id="2675716371350192683">你的內容不會用於提升 AI 技術。你的機構隨時可變更這些設定。</translation>
 <translation id="26774279487328902">無法再存取 <ph name="GROUP_COUNT" /> 個分頁群組</translation>
 <translation id="2677748264148917807">離開</translation>
 <translation id="2679216653373462289">使用動作和光線感應器</translation>
+<translation id="2679292132982805454">Android 內置安全功能，可在你瀏覽網站時提供保護，例如「Google 安全瀏覽」最近曾在你嘗試瀏覽的網站上<ph name="BEGIN_LINK" />發現惡意軟件<ph name="END_LINK" />。</translation>
 <translation id="2679659833697380">你的資料會儲存到裝置</translation>
 <translation id="2683195745483370038">找到其他結果</translation>
 <translation id="2686919536310834199">提供你對「幫我寫」功能的意見。</translation>
+<translation id="2687416458665007743">在設定中瞭解詳情和管理</translation>
 <translation id="2687555958734450033">最適合</translation>
 <translation id="2688186765492306706">500 x 760 毫米</translation>
 <translation id="2688969097326701645">是，請繼續</translation>
@@ -1149,7 +1162,6 @@
 <translation id="2931453528659195355">管理購物資料</translation>
 <translation id="2933624813161016821">燙金浮雕壓印</translation>
 <translation id="2935726091208500473">分享分頁</translation>
-<translation id="293796669683825859">留言</translation>
 <translation id="2938225289965773019">開放<ph name="PROTOCOL" />連結</translation>
 <translation id="2938370569652058706"><ph name="ORIGIN" />：如要顯示游標，請切換應用程式、重新載入頁面或返回</translation>
 <translation id="2940418897281183211">PNG 圖片</translation>
@@ -1170,6 +1182,7 @@
 <translation id="2962073860865348475">12 x 18 吋</translation>
 <translation id="2965779286557330949">請稍候…</translation>
 <translation id="2967098518029543669">將密碼儲存在 Google 帳戶中</translation>
+<translation id="2970246374182665350">登入後，<ph name="DOMAIN" /> 可在支援的網站上確認 <ph name="EMAIL" />，讓你無需檢查收件箱。<ph name="SETTINGS_LINK" /></translation>
 <translation id="2972581237482394796">重做(&amp;R)</translation>
 <translation id="2974468223369775963">此 IBAN 無法儲存至 Google 帳戶，因此已改為儲存至此裝置上的 Chrome。Chrome 會在你下次使用此 IBAN 時再次詢問你。</translation>
 <translation id="297667759942911166">在分頁群組中協作</translation>
@@ -1180,6 +1193,7 @@
 <translation id="2985848978986605722">用向左或者向右箭咀掣嚟瀏覽來源連結。</translation>
 <translation id="2986485254770343131">正在儲存相機檔案</translation>
 <translation id="2987034854559945715">沒有相符的功能</translation>
+<translation id="2988018669686457659">備用轉譯器</translation>
 <translation id="2989742184762224133">雙釘 (頂端)</translation>
 <translation id="2991174974383378012">與其他網站分享</translation>
 <translation id="299122504639061328">管理預設搜尋引擎和站內搜尋</translation>
@@ -1216,7 +1230,6 @@
 <translation id="3041584414879052436">「先買後付」發卡機構名單閂埋咗。</translation>
 <translation id="3041612393474885105">憑證資料</translation>
 <translation id="3041835740069544003">Chrome 現可透過更智能的表格理解能力，偵測並填寫更多表格。為此，系統可能會在雲端私人空間處理網頁內容和網址。這可以在設定中管理。</translation>
-<translation id="3047054686095898948">在「<ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE_1" />」儲存資料可以提升操作效率，例如在不同 Google 產品中填寫表格。你可以在 <ph name="ACCOUNT" /> 的「<ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE_2" />」中<ph name="BEGIN_LINK" />管理資料<ph name="END_LINK" /></translation>
 <translation id="305162504811187366">Chrome 遠端桌面記錄，包括時間戳記、主機和用戶端工作階段 ID</translation>
 <translation id="3052868890529250114">你通常可經由安全連線前往網站，但 Chrome 目前無法使用安全連線。攻擊者可能會試圖監視或修改你的網絡連線。<ph name="BEGIN_LEARN_MORE_LINK" />進一步瞭解此警告訊息<ph name="END_LEARN_MORE_LINK" /></translation>
 <translation id="3052964831964880138"><ph name="PRODUCT_NAME" /> 降價 <ph name="PRICE_DROP" /></translation>
@@ -1309,7 +1322,6 @@
 <translation id="3196374699162453920">預訂編號</translation>
 <translation id="3196902089458890316">要一律分享相關分頁，以獲得更貼題的答覆嗎？</translation>
 <translation id="3197136577151645743">可要求偵測您使用裝置的時間</translation>
-<translation id="3201749168732432347">優惠和會員卡</translation>
 <translation id="3202497928925179914"><ph name="MANAGE_SYNC_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以喺 Chrome 設定度管理同步邊啲資料</translation>
 <translation id="3203025201812691413">網址不可留空</translation>
 <translation id="320323717674993345">取消付款</translation>
@@ -1326,6 +1338,7 @@
 <translation id="3218181027817787318">相對</translation>
 <translation id="3218388919950135939">除非你確實瞭解相關風險，否則請勿瀏覽<ph name="BEGIN_LINK" />這個不安全的網站<ph name="END_LINK" />。</translation>
 <translation id="3219056262712778751">發生不明錯誤，因此遺失影片</translation>
+<translation id="3222066309010235055">預先轉譯：<ph name="PRERENDER_CONTENTS_NAME" /></translation>
 <translation id="3223287115535306850">應用程式啟動載入圖示</translation>
 <translation id="3223425961342298674">唔批准存取位置資料</translation>
 <translation id="3225277284238802910">「<ph name="FIELD_1" />」或「<ph name="FIELD_2" />」為必填欄位</translation>
@@ -1389,7 +1402,6 @@
 <translation id="3308006649705061278">機構單位 (OU)</translation>
 <translation id="3310946375819654151">Chrome 正嘗試在 <ph name="APP_NAME" /> 填入敏感資料。</translation>
 <translation id="3312952471765023168">上載成功</translation>
-<translation id="3323135197619890621">開啟自動填入功能，讓購物更輕鬆</translation>
 <translation id="3324687287337751929">4 x 6 吋</translation>
 <translation id="3325568918769906282">按遞減排序</translation>
 <translation id="3325662270238538525">最近存取及修改的檔案，包括檔案名稱、檔案內容的數碼指紋、下載來源和元數據</translation>
@@ -1458,6 +1470,7 @@
 <translation id="3443504041532578451">光碟 (光滑)</translation>
 <translation id="3447661539832366887">此裝置的擁有者已停用恐龍遊戲。</translation>
 <translation id="3447884698081792621">顯示憑證 (核發者：<ph name="ISSUER" />)</translation>
+<translation id="3449239216441121005">不建議列印</translation>
 <translation id="3450323514459570273">網站可要求控制 MIDI 裝置及將其重新編程</translation>
 <translation id="3452404311384756672">擷取間隔：</translation>
 <translation id="345268527248907593">無法連線至此網站</translation>
@@ -1498,6 +1511,7 @@
 <translation id="3525435918300186947">要控制 MIDI 裝置及將其重新編程嗎？</translation>
 <translation id="3527624163937328588">移除附件</translation>
 <translation id="3528171143076753409">伺服器憑證授權不可靠。</translation>
+<translation id="3530523231174451299">包括優惠代碼和會員卡等資料</translation>
 <translation id="3530944546672790857">{COUNT,plural, =0{在已同步的裝置上至少有 1 個項目}=1{1 個項目 (在已同步的裝置上還有更多項目)}other{# 個項目 (在已同步的裝置上還有更多項目)}}</translation>
 <translation id="3531366304259615706">使用螢幕鎖定</translation>
 <translation id="3531780078352352885">工作表</translation>
@@ -1558,7 +1572,6 @@
 <translation id="3614934205542186002"><ph name="RUN_CHROME_SAFETY_CHECK_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以喺 Chrome 設定度執行安全檢查</translation>
 <translation id="3615354126333642335"><ph name="TEXT" />，<ph name="SUBTEXT" /></translation>
 <translation id="3620865353340165509">此 IBAN 無法儲存至「Google 錢包」，因此已改為儲存至此裝置上的 Chrome。Chrome 會在你下次使用此 IBAN 時再次詢問你。</translation>
-<translation id="3621401353678567613">如要接收所追蹤產品的減價通知，請在設定中開啟通知功能。</translation>
 <translation id="362276910939193118">顯示完整記錄</translation>
 <translation id="3623041590998910684">如要使用攝錄機，請在<ph name="LINK" />向 Chrome 授予存取權。</translation>
 <translation id="3624292976554877583">標籤 (啞面)</translation>
@@ -1586,7 +1599,6 @@
 <translation id="3655670868607891010">如果您經常看到這個頁面，請嘗試這些 <ph name="HELP_LINK" />。</translation>
 <translation id="3658742229777143148">修訂</translation>
 <translation id="3659521826520353662">瀏覽過哪些管理員定義的網站和瀏覽時間：<ph name="ALLOWLISTED_WEBSITES" /></translation>
-<translation id="3663760610864720538">採用 Gemini 和 Personal Intelligence 技術。<ph name="BEGIN_LINK" />管理設定<ph name="END_LINK" /></translation>
 <translation id="3664479564786885722">搜尋其他出售此產品的店舖的更多購買選項。</translation>
 <translation id="3664782872746246217">關鍵字：</translation>
 <translation id="3670030362669914947">號碼</translation>
@@ -1599,6 +1611,7 @@
 <translation id="3676592649209844519">裝置 ID：</translation>
 <translation id="3677008721441257057">您是不是要前往&lt;a href="#" id="dont-proceed-link"&gt;<ph name="DOMAIN" />&lt;/a&gt;？</translation>
 <translation id="3678029195006412963">無法簽署要求</translation>
+<translation id="3678156199662914018">擴充功能：<ph name="EXTENSION_NAME" /></translation>
 <translation id="3678529606614285348">在新無痕式視窗中開啟網頁 (Ctrl-Shift-N)</translation>
 <translation id="3678914302246317895">請輸入 <ph name="OTP_LENGTH" /> 位數驗證碼</translation>
 <translation id="3681007416295224113">憑證資料</translation>
@@ -1635,10 +1648,10 @@
 <translation id="372429172604983730">可能造成此錯誤的應用程式包括防毒軟件、防火牆及網頁篩選或 Proxy 軟件。</translation>
 <translation id="3727101516080730231"><ph name="CREATE_GOOGLE_SLIDE_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以喺「簡報」度快速建立新嘅 Google 簡報</translation>
 <translation id="3727309136762649052">命名空間</translation>
+<translation id="3727473233247516571">向前/返回快取中的子頁框：<ph name="BACK_FORWARD_CACHE_PAGE_URL" /></translation>
 <translation id="3727850735097852673">如要透過「MacOS 鑰匙圈」使用「Google 密碼管理工具」，請重新啟動 Chrome 並允許存取「鑰匙圈」。重新啟動後，分頁將會重新開啟。</translation>
 <translation id="3728173127485570463">Chrome 瀏覽器不再需要你的指紋，就能自動填入密碼</translation>
 <translation id="3729811201279509483">手動新增分頁</translation>
-<translation id="3732370487905329239">估計送貨日期</translation>
 <translation id="3736564442532774454">Chrome 瀏覽器正嘗試在 <ph name="APP_NAME" /> 填入敏感資料。</translation>
 <translation id="3738166223076830879">您的瀏覽器由管理員管理。</translation>
 <translation id="3739842843727261045">㩒一下鍾意就可以俾正評</translation>
@@ -1733,6 +1746,7 @@
 <translation id="388632593194507180">偵測到監控</translation>
 <translation id="3886948180919384617">堆疊器 3</translation>
 <translation id="3890664840433101773">新增電郵</translation>
+<translation id="3892361780508447729">Android 內置安全功能，可在你瀏覽網站時提供保護，例如「Google 安全瀏覽」最近曾在你嘗試瀏覽的網站上<ph name="BEGIN_LINK" />發現仿冒詐騙內容<ph name="END_LINK" />。仿冒詐騙網站會偽裝成其他網站，藉此欺騙你。<ph name="NEW_LINE" />即使是平常可安心瀏覽的網站，有時亦會受攻擊者入侵。如果你認為我們的判斷有誤，且這個網站沒有危險，請<ph name="BEGIN_ERROR_LINK" />告訴我們<ph name="END_ERROR_LINK" />。</translation>
 <translation id="3892626428170730309">安全地儲存護照</translation>
 <translation id="3897092660631435901">選單</translation>
 <translation id="3901925938762663762">卡片已過期</translation>
@@ -1750,7 +1764,6 @@
 <translation id="3928806096717999469">編輯，打開新視窗</translation>
 <translation id="393417216277380082">動作和光線感應器</translation>
 <translation id="3937640725563832867">憑證發行者替代名稱</translation>
-<translation id="3938243129430544357">使用自動填入功能安全結帳</translation>
 <translation id="3939773374150895049">要使用 WebAuthn 取代 CVC 嗎？</translation>
 <translation id="3941630233824954464">啟用強制重新驗證</translation>
 <translation id="3942048175062210325">嘗試再次開啟檔案</translation>
@@ -1861,11 +1874,9 @@
 <translation id="4107047499377819067">VPN 背景服務已開始安裝，可能需時幾分鐘。</translation>
 <translation id="4110642094637545339">Google Pay、AfterPay 標誌</translation>
 <translation id="4110652170750985508">檢查您的付款</translation>
-<translation id="411071007970303441">所有參與者</translation>
 <translation id="4112140312785995938">向後回轉</translation>
 <translation id="4114007503059268298">要將此付款卡儲存至 Google 帳戶和此裝置上嗎？</translation>
 <translation id="4114146879518089587">繼續瀏覽網站</translation>
-<translation id="4115378294792113321">洋紅色</translation>
 <translation id="4116701314593212016">JIS B7</translation>
 <translation id="4116798170070772848">RA2</translation>
 <translation id="4117700440116928470">系統不支援這項政策的範圍。</translation>
@@ -1904,6 +1915,7 @@
 <translation id="4176463684765177261">已停用</translation>
 <translation id="4178863275556660738">使用卡以外的方式付款</translation>
 <translation id="4179515394835346607"><ph name="ROW_NAME" /> <ph name="ROW_CONTENT" /></translation>
+<translation id="4179882094253302558">如果你嘗試瀏覽的網站被攻擊，攻擊者可能會誘騙你安裝軟件或提供資料，例如密碼、電話號碼或信用卡號碼等資料。為安全起見，Android 強烈建議你不要繼續瀏覽。<ph name="BEGIN_LEARN_MORE_LINK" />進一步瞭解此警告訊息<ph name="END_LEARN_MORE_LINK" /></translation>
 <translation id="4185037616931963178">安全地更新糾正號碼</translation>
 <translation id="4186035307311647330">取消追蹤價格</translation>
 <translation id="4191334393248735295">長度</translation>
@@ -1994,6 +2006,7 @@
 <translation id="4297502707443874121">第 <ph name="THUMBNAIL_PAGE" /> 頁嘅縮圖</translation>
 <translation id="4297937944457164390">已更新<ph name="ATTRIBUTE_NAME" /></translation>
 <translation id="4298148761711700950">即時付款而無需上載 QR 碼</translation>
+<translation id="4298297436255194165"><ph name="WEEKDAY" /> • <ph name="DATE" /></translation>
 <translation id="4298925811540301889">此網站的 Cookie 會在你的 ChromeOS 裝置之間同步。如要管理同步內容，請前往「<ph name="SYNC_SETTINGS" />」。</translation>
 <translation id="4299360487321267760">「<ph name="APP_NAME" />」來源 <ph name="SOURCE_INDEX" /></translation>
 <translation id="4299919199185766032">捷徑名稱長度超出 <ph name="MAX_LENGTH" /> 個字元的上限。</translation>
@@ -2202,8 +2215,8 @@
 <translation id="4678379207584374453"><ph name="BEGIN_LINK" />瞭解詳情<ph name="END_LINK" /></translation>
 <translation id="4682496302933121474">要翻譯網頁嗎？</translation>
 <translation id="468314109939257734">查看虛擬卡號</translation>
-<translation id="4684818564800397688">自動填入功能可在更多位置使用，按兩下 ⌘ 鍵即可尋找並填入資料</translation>
 <translation id="4686942373615810936">剛才建立</translation>
+<translation id="468826602575103388">揀選就可以閂咗分享功能</translation>
 <translation id="4690205240253392065">選擇稍後付款服務商</translation>
 <translation id="469028408546145398">閂無痕式視窗按鈕，啟動之後就可以閂晒所有宜家開咗嘅無痕式視窗</translation>
 <translation id="4692623383562244444">搜尋引擎</translation>
@@ -2216,7 +2229,6 @@
 <translation id="4704745399240123930">此商家不接受的付款卡已停用 (例如虛擬卡)。</translation>
 <translation id="4705573018059932476">你已選擇在使用 <ph name="PROVIDER_ORIGIN" /> 的網站上透過<ph name="AUTHENTICATOR" />驗證。此供應商可能已儲存你的付款方法相關資料，你可以<ph name="LINK_TEXT" />。</translation>
 <translation id="4708268264240856090">您的連線已中斷</translation>
-<translation id="4710249055485272920">找不到資料</translation>
 <translation id="4711628883879888561">協作建立分頁群組</translation>
 <translation id="4712404868219726379">Windows Hello</translation>
 <translation id="4714279348049646935">根據學分時數、課程等級和成績點值加權計算 GPA</translation>
@@ -2271,6 +2283,7 @@
 <translation id="4775456404799771098">檔案將永久遺失</translation>
 <translation id="477945296921629067">{NUM_POPUPS,plural, =1{已封鎖彈出式視窗}other{已封鎖 # 個彈出式視窗}}</translation>
 <translation id="4780366598804516005">出紙槽 1</translation>
+<translation id="4784349455504343791"><ph name="WEBSITE_ORIGIN" /> 想使用你電子錢包中的個人資料。</translation>
 <translation id="4785273477715803444">篩選記錄</translation>
 <translation id="4785376858512657294">管理 Google 帳戶</translation>
 <translation id="4785689107224900852">切換至此分頁</translation>
@@ -2467,6 +2480,7 @@
 <translation id="5089810972385038852">州</translation>
 <translation id="5093232627742069661">風琴摺</translation>
 <translation id="5093417502834168387">登入時發生問題嗎？改用其他方式</translation>
+<translation id="5093569275467863761">向前/返回快取中的無痕子頁框：<ph name="BACK_FORWARD_CACHE_INCOGNITO_PAGE_URL" /></translation>
 <translation id="5094747076828555589">伺服器無法證明其屬於 <ph name="DOMAIN" /> 網域；其安全性憑證未取得 Chromium 的信任。這可能是因為設定錯誤，或有攻擊者攔截您的連線。</translation>
 <translation id="5096066272198024688">儲存緊資料…</translation>
 <translation id="5097099694988056070">CPU/RAM 使用情況等裝置統計資料</translation>
@@ -2725,6 +2739,7 @@
 <translation id="5512381366239323820">相機檔案</translation>
 <translation id="5513528801833998679">使用裝置登入</translation>
 <translation id="5515388687005870733">55 x 85 毫米</translation>
+<translation id="5517076320656040650">Android 內置安全功能，可在你瀏覽網站時提供保護，例如「Google 安全瀏覽」最近曾在你嘗試瀏覽的網站上<ph name="BEGIN_LINK" />發現有害軟件<ph name="END_LINK" />。</translation>
 <translation id="5519516356611866228">包括您所作的變更</translation>
 <translation id="5519696598216267194">紙 (打孔紙)</translation>
 <translation id="5520105693415771152">目前的資料不正確嗎？請通知發卡機構更新。</translation>
@@ -2743,9 +2758,9 @@
 <translation id="5540224163453853">找不到要求的文章。</translation>
 <translation id="5541086400771735334">出紙槽 7</translation>
 <translation id="5541546772353173584">新增電郵地址</translation>
-<translation id="5541735141423273733">抵達日期</translation>
 <translation id="5543452229212526547">你在頁面上的文字和該頁內容與網址都會傳送給 Google。人手審查員不會將你的內容用於提升 AI 技術，你的機構隨時可變更這些設定。</translation>
 <translation id="5543722831081909240">180 度</translation>
+<translation id="554517701842997186">轉譯器</translation>
 <translation id="5546252337258681768">裝置已解鎖</translation>
 <translation id="5548606607480005320">安全檢查</translation>
 <translation id="554868699913876106">草擬 8 星期的 5 公里訓練時間表</translation>
@@ -2766,6 +2781,7 @@
 <translation id="5572434905385510939">22 x 28 吋</translation>
 <translation id="5573090972398558474">你的機構禁止在無痕模式下瀏覽此頁面。</translation>
 <translation id="5573641252776268565">編輯護照</translation>
+<translation id="5575473780076478375">無痕模式擴充功能：<ph name="EXTENSION_NAME" /></translation>
 <translation id="5580958916614886209">請檢查您的到期月份，然後再試一次</translation>
 <translation id="5582453333200265572">更新身分證</translation>
 <translation id="5583442610070676234">可以對「<ph name="COMPARE_SET_NAME" />」比較表格執行嘅其他操作</translation>
@@ -2799,7 +2815,6 @@
 <translation id="5619721953841297650">預設</translation>
 <translation id="5624120631404540903">管理密碼</translation>
 <translation id="5627344039351500898">改為精確位置</translation>
-<translation id="5628060911499153873">儲存資料可以提升在不同 Google 產品的操作效率。資料會儲存到 <ph name="ACCOUNT" /> 的「<ph name="IDS_AUTOFILL_GOOGLE_WALLET_TITLE" />」。</translation>
 <translation id="5629630648637658800">無法載入政策設定</translation>
 <translation id="5630981295558454585">「問 Google 關於此頁的問題」按鈕，啟用就可以問 Google 有關呢頁嘅資料</translation>
 <translation id="5631439013527180824">裝置管理憑證無效</translation>
@@ -2836,10 +2851,8 @@
 <translation id="569000877158168851">除非 DnsOverHttpsMode 政策設定為 <ph name="SECURE_DNS_MODE_AUTOMATIC" /> 或 <ph name="SECURE_DNS_MODE_SECURE" />，否則 DnsOverHttpsTemplates 的值不相關，系統也不會使用該值。</translation>
 <translation id="5691848789297492617">儲存付款卡宜家顯示喺成個畫面。</translation>
 <translation id="5701381305118179107">置中</translation>
-<translation id="5707154300732650394">恢復瀏覽過程</translation>
 <translation id="57094364128775171">建議安全性強的密碼…</translation>
 <translation id="570953204696852961">紅色 3</translation>
-<translation id="5710907191777451677">改為問 Chrome 版 Gemini</translation>
 <translation id="571403275720188526">(arm64)</translation>
 <translation id="5715150588940290235">要刪除已儲存的安全碼嗎？</translation>
 <translation id="5715918316982363436">此裝置上的 <ph name="TAB_COUNT" /> (<ph name="WINDOW_COUNT" />)</translation>
@@ -2864,7 +2877,6 @@
 <translation id="573974402615125334">如要分享、加入分頁群組和協作，請同步處理記錄和分頁</translation>
 <translation id="5740911612628596808">C9 信封</translation>
 <translation id="574392208103952083">中</translation>
-<translation id="5744350700955456407">加強版自動填入功能現可從 Gmail 和「相片」等應用程式尋找並填入資料，例如訂單編號和航班確認碼</translation>
 <translation id="5745586894920491759">Chrome 會在雲端處理網頁標題和網址</translation>
 <translation id="5745733273847572235">可要求您提供位置</translation>
 <translation id="5750869797196646528">手部追蹤</translation>
@@ -2892,7 +2904,6 @@
 <translation id="5787146423283493983">金鑰協議</translation>
 <translation id="5789643057113097023">.</translation>
 <translation id="5793317771769868848">此付款方法將從此裝置上刪除</translation>
-<translation id="5794065675298686371">開啟價格追蹤通知</translation>
 <translation id="5794093550048860249">追蹤號碼</translation>
 <translation id="5796050750059455142">開啟「<ph name="BEGIN_LINK" />其他 Google 產品的智能功能<ph name="LINK_END" />」</translation>
 <translation id="5797916798049571144">已與付款卡資料一併儲存，將於結帳時自動填入</translation>
@@ -2917,11 +2928,13 @@
 <translation id="5841007907672481419">來自 <ph name="TYPE_1" /></translation>
 <translation id="5843987376989109187">目前不支援此語言。
     <ph name="BEGIN_LINK" />瞭解詳情<ph name="END_LINK" /></translation>
+<translation id="5847430652732393677">你的機構會監察網絡流量</translation>
 <translation id="5848445080378515710">檢查訂單後，你必須登入或建立 <ph name="BNPL_ISSUER_NAME" /> 帳戶。此帳戶會自動連結至「Google 錢包」。</translation>
 <translation id="5848916806551637625">Pix 帳戶會連結 <ph name="ACCOUNT_EMAIL" />。如要關閉 Pix 代碼偵測，請前往 <ph name="BEGIN_LINK1" />Chrome 設定<ph name="END_LINK1" />。</translation>
 <translation id="5851548754964597211">分頁清單</translation>
 <translation id="5851868085455377790">發行者</translation>
 <translation id="5852909432155870672">RA4</translation>
+<translation id="5857470404774131196">不建議複製</translation>
 <translation id="5860491529813859533">開啟</translation>
 <translation id="5862579898803147654">堆疊器 8</translation>
 <translation id="5863515189965725638">編輯 IBAN</translation>
@@ -3053,6 +3066,7 @@
 <translation id="6060009363608157444">DnsOverHttps 模式無效。</translation>
 <translation id="6062405040252994646">工具</translation>
 <translation id="6062937464449575061">取消追蹤價格</translation>
+<translation id="6067868180164676527"><ph name="DOCUMENT_TITLE" />，<ph name="DOCUMENT_DETAILS" />，<ph name="SHORT_URL" /></translation>
 <translation id="6069343053547121389">問「AI 模式」有關此分頁的問題</translation>
 <translation id="6070432475334343308">一個或多個檔案未能上載至「<ph name="CLOUD_PROVIDER" />」上的「<ph name="FOLDER_NAME" />」</translation>
 <translation id="6071503852498277813">內容書籤剖析器服務</translation>
@@ -3174,7 +3188,6 @@
 <translation id="6264636978858465832">「密碼管理工具」需要更多存取權</translation>
 <translation id="6265794661083428563">複製 <ph name="POLICY_NAME" /> 政策的值</translation>
 <translation id="6271264012613848937">你機構的政策禁止你瀏覽 <ph name="URL" />。如有任何問題，請聯絡管理員。</translation>
-<translation id="6272088941196661550">恢復瀏覽過程以查看 Chrome 記錄中的相關活動</translation>
 <translation id="6272383483618007430">Google 更新</translation>
 <translation id="6278015583149890680">「Google 雲端硬碟」和 OneDrive</translation>
 <translation id="6279228081537458128">稍後付款</translation>
@@ -3195,11 +3208,11 @@
 <translation id="6305205051461490394">無法存取 <ph name="URL" />。</translation>
 <translation id="6306713302480826305">此地址將從此裝置和其他已登入的裝置中刪除</translation>
 <translation id="6307968763353904914">你的銀行目前無法為此付款方法提供虛擬卡，但你仍可使用 <ph name="CARD_LABEL" /> 在網上付款。</translation>
+<translation id="6308458746221711905">如果你嘗試瀏覽的網站被攻擊，攻擊者可能會在你的裝置上安裝有害軟件，以竊取或刪除密碼、相片、訊息或信用卡號碼等資料。為安全起見，Android 強烈建議你不要繼續瀏覽。<ph name="BEGIN_LEARN_MORE_LINK" />進一步瞭解此警告訊息<ph name="END_LEARN_MORE_LINK" /></translation>
 <translation id="6309662731179180634">考驗我對某主題的認識</translation>
 <translation id="6311410654831092784">卡片紙</translation>
 <translation id="6311642842034740437">已命名的位置</translation>
 <translation id="6312113039770857350">網頁無法使用</translation>
-<translation id="6313189007657889655">訂單 ID</translation>
 <translation id="6316110367871394043">已暫停將檔案上載至「<ph name="CLOUD_PROVIDER" />」</translation>
 <translation id="63172326633386613">管理無障礙設定</translation>
 <translation id="6319672966240656136">由於你已加入 Google 的「進階保護計劃」，因此這個網站會保持封鎖狀態。<ph name="BEGIN_LEARN_MORE_LINK" />進一步瞭解此警告訊息<ph name="END_LEARN_MORE_LINK" /></translation>
@@ -3292,6 +3305,7 @@
 <translation id="6446608382365791566">新增更多資料</translation>
 <translation id="6447842834002726250">Cookie</translation>
 <translation id="6448371595882710519">進一步了解「資料控制項」</translation>
+<translation id="6449111415641327648">自訂問題</translation>
 <translation id="6450077999570164268">Quarto</translation>
 <translation id="6450212216969386944">Chou 40 信封</translation>
 <translation id="6451458296329894277">確認重新提交表格</translation>
@@ -3324,6 +3338,7 @@
 <translation id="6506936645890046535">可要求存取 Cookie</translation>
 <translation id="6506959208958864820">信封</translation>
 <translation id="6507117483253822672">隨時隨地提供撰寫網上內容的建議</translation>
+<translation id="6508261954199872201">應用程式：<ph name="APP_NAME" /></translation>
 <translation id="6508722015517270189">重新啟動 Chrome</translation>
 <translation id="6513005815064132016">可要求追蹤攝錄機的位置</translation>
 <translation id="6516242269547757923">在 Chrome 中就能付款，無需使用銀行應用程式</translation>
@@ -3334,6 +3349,7 @@
 <translation id="6520509611422418552"><ph name="MEMBER_FIRST_NAME" />已加入「<ph name="GROUP_NAME" />」分頁群組</translation>
 <translation id="6521745193039995384">未啟用</translation>
 <translation id="6524830701589638230">管理無障礙設定按鈕，啟動之後就可以喺 Chrome 設定度個人化無障礙工具</translation>
+<translation id="652643331002043144">此網站似乎與其他涉及仿冒詐騙、惡意軟件和欺詐的網站相似。</translation>
 <translation id="6529173248185917884">第七卷</translation>
 <translation id="6529602333819889595">重做刪除(&amp;R)</translation>
 <translation id="6532101170117367231">儲存至「Google 雲端硬碟」</translation>
@@ -3345,6 +3361,7 @@
 <translation id="654687379535971584"><ph name="ORIGIN" /> - <ph name="DESTINATION" /></translation>
 <translation id="6547208576736763147">雙孔 (左側)</translation>
 <translation id="6550245281449521513">唔可以鎖定滑鼠</translation>
+<translation id="6550289909915742225">優惠和獎賞</translation>
 <translation id="6551737294564628267"><ph name="ATTRIBUTE_NAME" />，新加入</translation>
 <translation id="6552244083450538912">以下各方可能會看到你的活動：你瀏覽的網站、你的僱主或學校、你的互聯網服務供應商</translation>
 <translation id="6552566579578780089">付款資料</translation>
@@ -3448,6 +3465,7 @@
 <translation id="6727094998759448074">SRA4</translation>
 <translation id="672853333773293432">使用帳戶登入</translation>
 <translation id="6732087373923685049">攝錄機</translation>
+<translation id="6736243959894955139">位址</translation>
 <translation id="6738516213925468394">您已於 <ph name="TIME" />使用<ph name="BEGIN_LINK" />同步密碼短語<ph name="END_LINK" />加密資料，請輸入密碼短語開始同步資料。</translation>
 <translation id="6740851646645036700">「幫我寫」功能目前已達使用上限，請稍後再試。</translation>
 <translation id="674375294223700098">不明的伺服器憑證錯誤。</translation>
@@ -3561,7 +3579,6 @@
 <translation id="6935077351544118151">你現可自動填入「Google 錢包」中的會員卡</translation>
 <translation id="6935179587384421592"><ph name="SIZE" />。下次瀏覽部分網站時，載入速度可能會變慢。</translation>
 <translation id="6936976777388162184">這是隨附裝置，因此無法註冊 Kiosk &amp; Signage 升級版。</translation>
-<translation id="6942444979237658241">留言 - <ph name="GROUP_NAME" /></translation>
 <translation id="6944692733090228304">您輸入密碼的網站並非由 <ph name="BEGIN_BOLD" /><ph name="ORG_NAME" /><ph name="END_BOLD" /> 管理。為保帳戶安全，請勿在其他應用程式和網站上使用相同的密碼。</translation>
 <translation id="6945116087771548601">前往下載檔案</translation>
 <translation id="6948051842255602737">遊戲結束，你嘅得分係 <ph name="SCORE" />。</translation>
@@ -3726,7 +3743,6 @@
 <translation id="721197778055552897"><ph name="BEGIN_LINK" />進一步瞭解<ph name="END_LINK" />這個問題。</translation>
 <translation id="7213191991901907140">請分享您的使用體驗</translation>
 <translation id="7219179957768738017">這個連線使用 <ph name="SSL_VERSION" />。</translation>
-<translation id="7219197639442810756">由 Gemini 建議</translation>
 <translation id="7220786058474068424">正在處理</translation>
 <translation id="7221855153210829124">顯示通知</translation>
 <translation id="7222232353993864120">電郵地址</translation>
@@ -3786,6 +3802,7 @@
 <translation id="7319430975418800333">A3</translation>
 <translation id="7320336641823683070">連線說明</translation>
 <translation id="7328315434053660512">開啟隔離視窗</translation>
+<translation id="7332053360324989309">專用工作程式：<ph name="SCRIPT_URL" /></translation>
 <translation id="733354035281974745">裝置本機帳戶覆寫</translation>
 <translation id="7334320624316649418">重做重新排序(&amp;R)</translation>
 <translation id="7335157162773372339">可要求使用攝錄機</translation>
@@ -3832,7 +3849,6 @@
 <translation id="7399616692258236448">系統會自動封鎖所有網站的位置要求 (你允許的網站除外)</translation>
 <translation id="7400418766976504921">網址</translation>
 <translation id="7402375256128852434">新增最近開啟的分頁</translation>
-<translation id="7403392780200267761">透過分享連結、建立 QR 碼、投放及其他功能來分享這個分頁</translation>
 <translation id="7403591733719184120">您的 <ph name="DEVICE_NAME" /> 已受管理</translation>
 <translation id="7404785524901232736">{NUM_SOURCES,plural, =1{已移除建議。系統不會刪除原始來源。}other{已移除建議。系統不會刪除原始來源。}}</translation>
 <translation id="7405878640835614059"><ph name="ENROLLMENT_DOMAIN" /> 已安裝支援額外功能的應用程式，這些應用程式可存取你的部分資料。</translation>
@@ -3860,6 +3876,7 @@
 <translation id="742435751935045381">工作設定檔中已安裝的應用程式和擴充程式</translation>
 <translation id="7425037327577270384">幫我寫</translation>
 <translation id="7426745633088095666">已分享的分頁</translation>
+<translation id="7427348830195639090">背景頁面：<ph name="BACKGROUND_PAGE_URL" /></translation>
 <translation id="7429429656042611765">Executive</translation>
 <translation id="7430649113830485349">查看主要操作</translation>
 <translation id="7432774160230062882">先驗證你的身分，Chromium 才能填入付款資料。</translation>
@@ -3984,6 +4001,7 @@
 <translation id="7627785503571172573">相紙 (膠片)</translation>
 <translation id="762844065391966283">一次一個物件</translation>
 <translation id="7629058630148860366">公司地址</translation>
+<translation id="7629827748548208700">分頁：<ph name="TAB_NAME" /></translation>
 <translation id="7631072086707140121">網址必須是 https。</translation>
 <translation id="7633909222644580952">效能資料和當機報告</translation>
 <translation id="7634963626477752453">已儲存到「<ph name="FOLDER_NAME" />」資料夾</translation>
@@ -4122,7 +4140,6 @@
 <translation id="7844689747373518809">{COUNT,plural, =0{無}=1{1 個應用程式 (<ph name="EXAMPLE_APP_1" />)}=2{2 個應用程式 (<ph name="EXAMPLE_APP_1" />、<ph name="EXAMPLE_APP_2" />)}other{# 個應用程式 (<ph name="EXAMPLE_APP_1" />、<ph name="EXAMPLE_APP_2" />、<ph name="AND_MORE" />)}}</translation>
 <translation id="7846161022626028328">發生錯誤，請再試一次。</translation>
 <translation id="784623644169604270">沒有近期活動</translation>
-<translation id="7848926355794727168">自動瀏覽</translation>
 <translation id="7851768487828137624">Canary</translation>
 <translation id="7853222852810008596">此貨幣不支援稍後付款</translation>
 <translation id="7855695075675558090"><ph name="TOTAL_LABEL" /> <ph name="CURRENCY_CODE" /> <ph name="FORMATTED_TOTAL_AMOUNT" /></translation>
@@ -4152,6 +4169,7 @@
 <translation id="7892865709991296481">付款設定</translation>
 <translation id="7894280532028510793">如果拼字正確，<ph name="BEGIN_LINK" />請嘗試執行網絡診斷<ph name="END_LINK" />。</translation>
 <translation id="7901831439558593470">7 x 9 吋信封</translation>
+<translation id="7903925330883316394">程式：<ph name="UTILITY_TYPE" /></translation>
 <translation id="7905064834449738336">如果你使用的密碼已在網上發佈，Chromium 就會發出警告。核對時，你的密碼和使用者名稱將會加密，任何人 (包括 Google) 均無法讀取。</translation>
 <translation id="7906177144646315659">{NUM_HOURS,plural, =1{1 小時前建立}other{{NUM_HOURS} 小時前建立}}</translation>
 <translation id="7908648876066812348">打開緊虛擬卡</translation>
@@ -4178,6 +4196,7 @@
 <translation id="7942349550061667556">紅色</translation>
 <translation id="7943397946612013052">已禁止下載</translation>
 <translation id="7943893128817522649">可要求自動下載多個檔案</translation>
+<translation id="7947144323420971076">揀選就可以開咗分享功能</translation>
 <translation id="7947285636476623132">請檢查您的到期年份，然後再試一次</translation>
 <translation id="7947813448670013867"><ph name="SEE_CHROME_TIPS_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以了解 Chrome 嘅功能</translation>
 <translation id="7947964969544524438">安全地儲存已知旅客號碼</translation>
@@ -4231,6 +4250,7 @@
 <translation id="8028993641010258682">大小</translation>
 <translation id="8029829038322015001">紅色 1</translation>
 <translation id="8032546467100845887">透明</translation>
+<translation id="8035059678007243127">向前/返回快取中的無痕頁面：<ph name="BACK_FORWARD_CACHE_INCOGNITO_PAGE_URL" /></translation>
 <translation id="8035152190676905274">筆</translation>
 <translation id="803703704549420287">清除篩選條件</translation>
 <translation id="8037117624646282037">最近使用過裝置的使用者</translation>
@@ -4305,6 +4325,7 @@
 <translation id="8172809706700703589">為我的旅程建立行李清單</translation>
 <translation id="8174047975335711832">裝置資料</translation>
 <translation id="8175053171643471349">管理會員卡</translation>
+<translation id="817536628389054635">已填入聯絡資料：<ph name="FILLED_TYPES" /></translation>
 <translation id="8175796834047840627">由於您已登入，因此 Chrome 提議將您的付款卡儲存至 Google 帳戶。您可以在設定中變更此行為。</translation>
 <translation id="8176440868214972690">此裝置的管理員已將一些資訊 (例如設定或政策) 傳送到以下網站。</translation>
 <translation id="818254048113802060">{0,plural, =1{「<ph name="FILE_NAME" />」因內容而被封鎖}other{<ph name="FILE_COUNT" /> 個檔案因內容而被封鎖}}</translation>
@@ -4395,6 +4416,7 @@
 <translation id="8312841338723044391">直播</translation>
 <translation id="8314036873065514376">商家名稱</translation>
 <translation id="8316555157357957253">使用中</translation>
+<translation id="8318680582681577962">無痕 PDF 子頁框：<ph name="SUBFRAME_SITE" /></translation>
 <translation id="8319414634934645341">擴充金鑰使用方法</translation>
 <translation id="831997045666694187">傍晚</translation>
 <translation id="8321448084834652864">你可在 Chromium 設定中隨時變更搜尋引擎設定。</translation>
@@ -4547,6 +4569,7 @@
 <translation id="8577348305244205642">虛擬卡無法使用</translation>
 <translation id="8579000896558714521">取代鍵盤</translation>
 <translation id="8579561564816585231">使用「密碼管理工具」等 Google 服務登入</translation>
+<translation id="8580478010934016252">前往付款方法</translation>
 <translation id="8581064022803799721">此網頁已儲存在「<ph name="LAST_BOOKMARKS_FOLDER" />」中。</translation>
 <translation id="858637041960032120">新增電話號碼</translation>
 <translation id="8587100480629037893">唔允許用手勢追蹤功能</translation>
@@ -4559,6 +4582,7 @@
 <translation id="8601206103050338563">TLS WWW 用戶端驗證</translation>
 <translation id="8604103095921958091">「先買後付」嘅服務條款畫面宜家顯示喺成個螢幕。</translation>
 <translation id="8605014984308506350">此網站不支援 HTTPS，且你目前處於隔離模式，因此系統顯示此警告訊息。<ph name="LEARN_MORE" /></translation>
+<translation id="8615618338313291042">無痕模式應用程式：<ph name="APP_NAME" /></translation>
 <translation id="8617269623452051934">您的裝置使用狀態</translation>
 <translation id="8619130384334725124">目前預設</translation>
 <translation id="8620276786115098679">Kaku 7 信封</translation>
@@ -4581,6 +4605,7 @@
 <translation id="8663226718884576429">訂單摘要、<ph name="TOTAL_LABEL" /> 及更多詳情</translation>
 <translation id="8663909737634214500">光碟</translation>
 <translation id="8664326323360157684">刪除瀏覽資料…</translation>
+<translation id="8671317591140346153">所有瀏覽活動</translation>
 <translation id="8671519637524426245"><ph name="SECURE_DNS_SALT" /> 的值不符合大小要求。</translation>
 <translation id="867224526087042813">簽名</translation>
 <translation id="8675446170353411473">正在將檔案上載至「<ph name="CLOUD_PROVIDER" />」</translation>
@@ -4632,6 +4657,7 @@
 <translation id="8755125092386286553">A4x9</translation>
 <translation id="875657606603537618">已嵌入的內容</translation>
 <translation id="8757526089434340176">提供 Google Pay 優惠</translation>
+<translation id="8757610766390556726">填入優惠和獎賞</translation>
 <translation id="8758529215314160755">你可以在 <ph name="BEGIN_LINK" />Google 帳戶<ph name="END_LINK" /> <ph name="ACCOUNT" /> 中編輯名稱</translation>
 <translation id="8759274551635299824">此信用卡已過期</translation>
 <translation id="87601671197631245">此網站的安全性設定過舊，因此您傳送給此網站的資料 (例如密碼、訊息或信用卡資料) 可能會外洩。</translation>
@@ -4697,6 +4723,7 @@
 <translation id="885730110891505394">與 Google 分享</translation>
 <translation id="8858065207712248076">如果您已在其他網站上重用 <ph name="BEGIN_BOLD" /><ph name="ORG_NAME" /><ph name="END_BOLD" /> 密碼，Chrome 建議您重設密碼。</translation>
 <translation id="885906927438988819">如果拼字正確，請<ph name="BEGIN_LINK" />嘗試執行 Windows 網絡診斷<ph name="END_LINK" />。</translation>
+<translation id="8859174528519900719">子頁框：<ph name="SUBFRAME_SITE" /></translation>
 <translation id="8861482055962701239">資料無法儲存至「Google 錢包」，因此已改為儲存至此裝置上的 Chrome。Chrome 會在你下次使用時詢問是否要儲存至「錢包」。</translation>
 <translation id="8863218129525348270">將付款卡儲存在裝置上，下次就能更快完成付款程序</translation>
 <translation id="8866481888320382733">解析政策設定時發生錯誤</translation>
@@ -4730,6 +4757,7 @@
 <translation id="8910898109640902752">8 x 10 吋</translation>
 <translation id="8912362522468806198">Google 帳戶</translation>
 <translation id="8914504000324227558">重新啟動 Chrome</translation>
+<translation id="8916476537757519021">無痕模式子頁框：<ph name="SUBFRAME_SITE" /></translation>
 <translation id="8918062451146297192">虛擬卡的 CVC</translation>
 <translation id="8919895429178014996">隱藏所有項目</translation>
 <translation id="8919989290032064330">要驗證身分以自動填入付款方法嗎？</translation>
@@ -4760,6 +4788,7 @@
 <translation id="8975263830901772334">您列印的檔案名稱</translation>
 <translation id="8982884016487650216">已完成載入 PDF</translation>
 <translation id="8983369100812962543">您現在可以調整應用程式大小</translation>
+<translation id="8984453891367472218">按群組排序</translation>
 <translation id="8984785270737450103">目前已關閉分享功能</translation>
 <translation id="8985112471026018799">儲存信用卡，加快結帳速度</translation>
 <translation id="8987245424886630962"><ph name="VIEW_CHROME_HISTORY_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以睇您嘅 Chrome 瀏覽記錄</translation>
@@ -4781,7 +4810,6 @@
 <translation id="901834265349196618">電郵</translation>
 <translation id="90196294733273307">顯示緊有信用卡詳情嘅對話框</translation>
 <translation id="9020742383383852663">A8</translation>
-<translation id="9021429684248523859"><ph name="SHARE_THIS_PAGE_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以透過分享連結、建立 QR 碼、投放之類嘅功能分享呢個分頁</translation>
 <translation id="902590795160480390">正在載入 PDF</translation>
 <translation id="9026253329950610248">Google 協作平台</translation>
 <translation id="9027020981272345766">試用 Chrome Enterprise Core</translation>
@@ -4839,7 +4867,6 @@
 <translation id="9114101423898634479">加入已知的旅客編號</translation>
 <translation id="9114524666733003316">正在驗證信用卡…</translation>
 <translation id="9114581008513152754">此瀏覽器未受任何公司或其他機構管理。此裝置上的活動可透過 Chrome 以外的服務管理。<ph name="BEGIN_LINK" />瞭解詳情<ph name="END_LINK" /></translation>
-<translation id="9118692854637641831"><ph name="HISTORY_CLUSTERS_SEARCH_FOCUSED_FRIENDLY_MATCH_TEXT" />，㩒一下 Tab 鍵，然後㩒一下 Enter 鍵就可以恢復瀏覽過程，同埋睇到 Chrome 記錄入面嘅相關活動</translation>
 <translation id="9119042192571987207">已上載</translation>
 <translation id="9119764377203471454">無法新增附件</translation>
 <translation id="9120593907434185157">儲存地址</translation>
@@ -4864,6 +4891,7 @@
 <translation id="9155211586651734179">已連結的音訊周邊裝置</translation>
 <translation id="9157595877708044936">設定中…</translation>
 <translation id="9158491153040481956">你最近變更的密碼已在公開資料外洩事件中外洩。如果遇到問題，「密碼管理工具」可協助你登入。</translation>
+<translation id="9161172953291434881">你信任此網站處理你的資料嗎？</translation>
 <translation id="9161794544616754735">{0,plural, =1{「<ph name="FILE_NAME" />」可能含有敏感內容}other{<ph name="FILE_COUNT" /> 個檔案可能含有敏感內容}}</translation>
 <translation id="9162097962559874470"><ph name="ORIGIN" /> - 如要離開全螢幕，請按下 |<ph name="ACCELERATOR" />|</translation>
 <translation id="9163287596625611517">Slack 訊息</translation>

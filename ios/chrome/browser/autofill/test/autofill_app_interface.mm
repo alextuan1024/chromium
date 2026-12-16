@@ -221,6 +221,18 @@ void AddAutofillProfile(autofill::PersonalDataManager* personalDataManager,
       base::test::ios::kWaitForActionTimeout, conditionBlock));
 }
 
+// Waits for any pending web database queries on `paymentsDataManager` to
+// complete so they don't overwrite subsequent in-memory test mutations (e.g.
+// AddServerCreditCardForTest()).
+void WaitForPendingPaymentQueries(
+    autofill::PaymentsDataManager* paymentsDataManager) {
+  ConditionBlock conditionBlock = ^bool {
+    return !paymentsDataManager->HasPendingPaymentQueries();
+  };
+  CHECK(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForFileOperationTimeout, conditionBlock));
+}
+
 }  // namespace
 
 namespace autofill {
@@ -370,9 +382,7 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
         std::make_unique<network::TestURLLoaderFactory>();
     // Set up the URL loader factory for the PaymentsNetworkInterface so we can
     // intercept those network requests.
-    shared_url_loader_factory_ =
-        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
-            test_url_loader_factory_.get());
+    shared_url_loader_factory_ = test_url_loader_factory_->GetSafeWeakWrapper();
 
     payments::PaymentsNetworkInterface* payments_network_interface =
         FakeCreditCardServer::GetPaymentsNetworkInterface();
@@ -489,65 +499,57 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
 
 + (NSString*)exampleProfileName {
   autofill::AutofillProfile profile = autofill::test::GetFullProfile();
-  std::u16string name =
-      profile.GetInfo(autofill::NAME_FULL, GetApplicationContext()
-                                               ->GetApplicationLocaleStorage()
-                                               ->GetTag()
-                                               .tag_string());
+  std::u16string name = profile.GetInfo(
+      autofill::NAME_FULL,
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   return base::SysUTF16ToNSString(name);
 }
 
 + (NSString*)exampleProfileAddress {
   autofill::AutofillProfile profile = autofill::test::GetFullProfile();
-  std::u16string address = profile.GetInfo(autofill::ADDRESS_HOME_LINE1,
-                                           GetApplicationContext()
-                                               ->GetApplicationLocaleStorage()
-                                               ->GetTag()
-                                               .tag_string());
+  std::u16string address = profile.GetInfo(
+      autofill::ADDRESS_HOME_LINE1,
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   return base::SysUTF16ToNSString(address);
 }
 
 + (NSString*)exampleProfileCity {
   autofill::AutofillProfile profile = autofill::test::GetFullProfile();
-  std::u16string city = profile.GetInfo(autofill::ADDRESS_HOME_CITY,
-                                        GetApplicationContext()
-                                            ->GetApplicationLocaleStorage()
-                                            ->GetTag()
-                                            .tag_string());
+  std::u16string city = profile.GetInfo(
+      autofill::ADDRESS_HOME_CITY,
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   return base::SysUTF16ToNSString(city);
 }
 
 + (NSString*)exampleProfileState {
   autofill::AutofillProfile profile = autofill::test::GetFullProfile();
-  std::u16string state = profile.GetInfo(autofill::ADDRESS_HOME_STATE,
-                                         GetApplicationContext()
-                                             ->GetApplicationLocaleStorage()
-                                             ->GetTag()
-                                             .tag_string());
+  std::u16string state = profile.GetInfo(
+      autofill::ADDRESS_HOME_STATE,
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   return base::SysUTF16ToNSString(state);
 }
 
 + (NSString*)exampleProfileZip {
   autofill::AutofillProfile profile = autofill::test::GetFullProfile();
-  std::u16string zip = profile.GetInfo(autofill::ADDRESS_HOME_ZIP,
-                                       GetApplicationContext()
-                                           ->GetApplicationLocaleStorage()
-                                           ->GetTag()
-                                           .tag_string());
+  std::u16string zip = profile.GetInfo(
+      autofill::ADDRESS_HOME_ZIP,
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   return base::SysUTF16ToNSString(zip);
 }
 
 + (void)clearCreditCardStore {
-  autofill::PaymentsDataManager& paymentsDataManager =
-      [self personalDataManager]->payments_data_manager();
+  autofill::PaymentsDataManager* paymentsDataManager =
+      &[self personalDataManager]->payments_data_manager();
   for (const autofill::CreditCard* creditCard :
-       paymentsDataManager.GetCreditCards()) {
+       paymentsDataManager->GetCreditCards()) {
     // This will not remove server cards, as they have no guid.
-    paymentsDataManager.RemoveByGUID(creditCard->guid());
+    paymentsDataManager->RemoveByGUID(creditCard->guid());
   }
 
   ProfileIOS* profile = chrome_test_util::GetOriginalProfile();
   autofill::prefs::SetAutofillPaymentMethodsEnabled(profile->GetPrefs(), YES);
+
+  WaitForPendingPaymentQueries(paymentsDataManager);
 }
 
 // Clears all server data including server cards.
@@ -565,8 +567,11 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
       personalDataManager->payments_data_manager().GetCreditCards().size();
   personalDataManager->payments_data_manager().AddCreditCard(card);
   ConditionBlock conditionBlock = ^bool {
-    return card_count <
-           personalDataManager->payments_data_manager().GetCreditCards().size();
+    return !personalDataManager->payments_data_manager()
+                .HasPendingPaymentQueries() &&
+           card_count < personalDataManager->payments_data_manager()
+                            .GetCreditCards()
+                            .size();
   };
   CHECK(base::test::ios::WaitUntilConditionOrTimeout(
       base::test::ios::kWaitForFileOperationTimeout, conditionBlock));
@@ -583,8 +588,11 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
       personalDataManager->payments_data_manager().GetCreditCards().size();
   personalDataManager->payments_data_manager().AddCreditCard(card);
   ConditionBlock conditionBlock = ^bool {
-    return card_count <
-           personalDataManager->payments_data_manager().GetCreditCards().size();
+    return !personalDataManager->payments_data_manager()
+                .HasPendingPaymentQueries() &&
+           card_count < personalDataManager->payments_data_manager()
+                            .GetCreditCards()
+                            .size();
   };
   CHECK(base::test::ios::WaitUntilConditionOrTimeout(
       base::test::ios::kWaitForFileOperationTimeout, conditionBlock));
@@ -614,6 +622,7 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
 + (NSString*)saveMaskedCreditCard {
   autofill::PersonalDataManager* personalDataManager =
       [self personalDataManager];
+  WaitForPendingPaymentQueries(&personalDataManager->payments_data_manager());
   autofill::CreditCard card =
       autofill::test::WithCvc(autofill::test::GetMaskedServerCard());
   DCHECK(card.record_type() != autofill::CreditCard::RecordType::kLocalCard);
@@ -626,6 +635,7 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
 + (NSString*)saveMaskedCreditCardEnrolledInVirtualCard {
   autofill::PersonalDataManager* personalDataManager =
       [self personalDataManager];
+  WaitForPendingPaymentQueries(&personalDataManager->payments_data_manager());
   size_t card_count =
       personalDataManager->payments_data_manager().GetCreditCards().size();
   autofill::CreditCard card =
@@ -650,6 +660,7 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
 + (NSString*)saveMaskedCreditCardEnrolledInCardInfoRetrieval {
   autofill::PersonalDataManager* personalDataManager =
       [self personalDataManager];
+  WaitForPendingPaymentQueries(&personalDataManager->payments_data_manager());
   autofill::CreditCard card =
       autofill::test::GetMaskedServerCardEnrolledIntoRuntimeRetrieval();
   CHECK_NE(card.record_type(), autofill::CreditCard::RecordType::kLocalCard);
@@ -823,18 +834,6 @@ class FakeCreditCardServer : public CreditCardSaveManager::ObserverForTest {
       autofill::test::MaskEntityInstance(entity);
   entityDataManager->AddOrUpdateEntityInstance(masked_entity);
   return base::SysUTF8ToNSString(guid_str);
-}
-
-+ (void)startPersonalContextPassportPrefetch {
-  autofill::AutofillAiPersonalContextAccessManagerImpl* accessManager =
-      [self personalContextAccessManager];
-  CHECK(accessManager);
-  autofill::EntityType passportType(autofill::EntityTypeName::kPassport);
-  autofill::test_api(*accessManager)
-      .SetTypeStatus(passportType,
-                     autofill::AutofillAiPersonalContextAccessManager::
-                         RequestStatus::kPending);
-  autofill::test_api(*accessManager).CachePresenceSignal(passportType);
 }
 
 + (BOOL)savePersonalContextPassportEntity {

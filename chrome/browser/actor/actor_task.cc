@@ -9,20 +9,24 @@
 #include <ostream>
 
 #include "base/barrier_callback.h"
+#include "base/check.h"
 #include "base/containers/map_util.h"
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/state_transitions.h"
 #include "base/strings/to_string.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
 #include "chrome/browser/actor/action_tracker_for_metrics.h"
+#include "chrome/browser/actor/actor_flow_delegate.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
 #include "chrome/browser/actor/actor_metrics.h"
-#include "chrome/browser/actor/actor_surface.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_surface_registry.h"
 #include "chrome/browser/actor/actor_util.h"
+#include "chrome/browser/actor/actuation_flow_logger.h"
 #include "chrome/browser/actor/enterprise_policy_checker.h"
 #include "chrome/browser/actor/execution_engine.h"
 #include "chrome/browser/actor/javascript_dialog_interceptor.h"
@@ -36,6 +40,8 @@
 #include "chrome/common/actor_webui.mojom.h"
 #include "chrome/common/chrome_features.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/actor_ui_mode.h"
 #include "components/actor/core/journal_details_builder.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
@@ -45,6 +51,7 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
@@ -111,21 +118,6 @@ void SetFocusState(content::WebContents* contents,
   }
 }
 
-// Returns the tabs backing `actor_surface_handles`.
-// TODO(b/567721071): Remove once callers of the TabHandle wrappers use the
-// surface API.
-ActorTask::TabHandleSet ToTabHandles(
-    const ActorTask::ActorSurfaceHandleSet& actor_surface_handles) {
-  ActorTask::TabHandleSet tabs;
-  for (ActorSurfaceHandle actor_surface_handle : actor_surface_handles) {
-    if (tabs::TabHandle tab = actor_surface_handle.GetTabHandle();
-        tab != tabs::TabHandle::Null()) {
-      tabs.insert(tab);
-    }
-  }
-  return tabs;
-}
-
 // Drops pre-existing main-frame navigations so they cannot commit ungated once
 // the surface enters actor control or transient observation.
 void StopPendingMainFrameNavigation(content::WebContents* contents) {
@@ -138,17 +130,85 @@ void StopPendingMainFrameNavigation(content::WebContents* contents) {
   }
 }
 
+ActuationFlowLogger::TaskDisposition ToTaskDisposition(
+    ActorTask::StoppedReason reason) {
+  using ActuationTurnMetadata = ActuationFlowLogger::ActuationTurnMetadata;
+  switch (reason) {
+    case ActorTask::StoppedReason::kStoppedByUser:
+      return ActuationTurnMetadata::USER_STOP_BUTTON;
+    case ActorTask::StoppedReason::kUserStartedNewChat:
+      return ActuationTurnMetadata::USER_START_NEW_CHAT;
+    case ActorTask::StoppedReason::kUserLoadedPreviousChat:
+      return ActuationTurnMetadata::USER_SWITCH_TO_PREVIOUS_CHAT;
+    case ActorTask::StoppedReason::kTabDetached:
+    case ActorTask::StoppedReason::kUserNavigatedAway:
+    case ActorTask::StoppedReason::kShutdown:
+      return ActuationTurnMetadata::BROWSER_STOP;
+    case ActorTask::StoppedReason::kTimeout:
+    case ActorTask::StoppedReason::kTaskComplete:
+    case ActorTask::StoppedReason::kModelError:
+    case ActorTask::StoppedReason::kChromeFailure:
+    case ActorTask::StoppedReason::kAbortedByPolicy:
+      return ActuationTurnMetadata::UNSPECIFIED_TASK_DISPOSITION;
+  }
+}
+
 }  // namespace
+
+ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    LastNonErrorOriginObserver() = default;
+ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    ~LastNonErrorOriginObserver() = default;
+
+void ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    StartObserving(content::WebContents* contents) {
+  Observe(contents);
+  if (contents) {
+    content::RenderFrameHost* main_frame = contents->GetPrimaryMainFrame();
+    if (main_frame && !main_frame->IsErrorDocument()) {
+      last_non_error_origin_ = main_frame->GetLastCommittedOrigin();
+      return;
+    }
+  }
+  last_non_error_origin_ = url::Origin();
+}
+
+void ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    ObservePreservingOrigin(content::WebContents* contents) {
+  Observe(contents);
+}
+
+void ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    PrimaryPageChanged(content::Page& page) {
+  content::RenderFrameHost& main_document = page.GetMainDocument();
+  if (!main_document.IsErrorDocument()) {
+    last_non_error_origin_ = main_document.GetLastCommittedOrigin();
+  }
+}
+
+void ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    AboutToBeDiscarded(content::WebContents* new_contents) {
+  ObservePreservingOrigin(new_contents);
+}
+
+void ActorTask::ActorControlledTabState::LastNonErrorOriginObserver::
+    WebContentsDestroyed() {
+  last_non_error_origin_ = url::Origin();
+}
 
 ActorTask::ActorControlledTabState::ActorControlledTabState(
     ActorTask* task,
+    ActorSurfaceHandle actor_surface_handle,
     bool stop_task_on_detach)
-    : task(task), stop_task_on_detach(stop_task_on_detach) {}
+    : task(task),
+      actor_surface_handle(actor_surface_handle),
+      stop_task_on_detach(stop_task_on_detach) {}
 ActorTask::ActorControlledTabState::~ActorControlledTabState() {
   // Stop observing the Webcontents immediately to prevent reentrant calls to
   // OnVisibilityChanged() when other members (e.g. `actuation_runner`) are
   // destroyed.
   Observe(nullptr);
+  last_non_error_origin_observer.ObservePreservingOrigin(nullptr);
 }
 
 void ActorTask::ActorControlledTabState::SetContents(
@@ -176,6 +236,11 @@ void ActorTask::ActorControlledTabState::OnVisibilityChanged(
   task->RecomputeHasVisibleTab();
 }
 
+void ActorTask::ActorControlledTabState::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  task->OnNavigationFinishedOnSurface(actor_surface_handle, *navigation_handle);
+}
+
 ActorTask::ActorTask(base::PassKey<ActorKeyedService, ActorTask>,
                      ActorKeyedService& service,
                      TaskId id,
@@ -186,6 +251,7 @@ ActorTask::ActorTask(base::PassKey<ActorKeyedService, ActorTask>,
     : service_(service),
       id_(id),
       source_info_(source_info),
+      transport_session_id_(options.transport_session_id),
       create_time_(base::TimeTicks::Now()),
       action_tracker_for_metrics_(std::make_unique<ActionTrackerForMetrics>()),
       ui_event_dispatcher_(std::move(ui_event_dispatcher)),
@@ -203,12 +269,23 @@ ActorTask::ActorTask(base::PassKey<ActorKeyedService, ActorTask>,
                               glic::mojom::FeatureMode::kUnspecified)
                         : glic::mojom::FeatureMode::kUnspecified),
       skip_history_recording_(options.skip_history_recording),
+      ui_options_(options.flow_delegate ? options.flow_delegate->GetUiOptions()
+                                        : ActorTaskUiOptions()),
       glic_initial_invocation_source_(options.glic_initial_invocation_source),
+      retain_tabs_after_act_(options.retain_tabs_after_act),
+      can_interrupt_for_focus_(options.can_interrupt_for_focus),
       policy_checker_(*policy_checker),
       delegate_(options.delegate),
+      flow_delegate_(options.flow_delegate),
       ui_weak_ptr_factory_(ui_event_dispatcher_.get()) {
   CHECK(policy_checker);
   CHECK(!id_.is_null());
+  flow_logger_ = ActuationFlowLogger::MaybeCreate(
+      source_info_, options.transport_session_id.value_or(std::string()), id_,
+      options.flow_log_sink);
+  if (flow_logger_) {
+    flow_logger_->LogCreateTask(options.initial_flow_turn_index);
+  }
   execution_engine_ = ExecutionEngine::Create(*this, options.allowed_schemes);
 }
 
@@ -236,6 +313,14 @@ std::unique_ptr<ActorTask> ActorTask::CreateForTesting(
   return std::make_unique<ActorTask>(base::PassKey<ActorTask>(), service, id,
                                      std::move(ui_event_dispatcher),
                                      source_info, policy_checker, options);
+}
+
+void ActorTask::SetConversation(TaskSourceInfo::Conversation conversation) {
+  CHECK(!conversation.id.empty());
+  CHECK(!source_info_.conversation.has_value() ||
+            source_info_.conversation == conversation,
+        base::NotFatalUntil::M161);
+  source_info_.conversation = std::move(conversation);
 }
 
 ExecutionEngine& ActorTask::GetExecutionEngine() const {
@@ -288,8 +373,8 @@ void ActorTask::SetState(State new_state) {
   static const base::NoDestructor<base::StateTransitions<State>>
       allowed_transitions(base::StateTransitions<State>(
           {{kCreated,
-            {kActing, kReflecting, kPausedByActor, kPausedByUser, kCancelled,
-             kFinished, kFailed}},
+            {kActing, kReflecting, kPausedByActor, kPausedByUser,
+             kWaitingOnUser, kCancelled, kFinished, kFailed}},
            {kActing,
             {kReflecting, kPausedByActor, kPausedByUser, kCancelled, kFinished,
              kWaitingOnUser, kFailed}},
@@ -331,6 +416,13 @@ void ActorTask::SetState(State new_state) {
                                             old_state, new_state);
 
   state_ = new_state;
+  if (state_ != State::kWaitingOnUser) {
+    interrupted_task_needs_user_control_ = false;
+  }
+  // A takeover ends once the actor controls the task again or the task ends.
+  if (IsCompleted() || IsUnderActorControl()) {
+    taken_over_ = false;
+  }
   current_state_timer_ = base::ElapsedTimer();
   actions_in_current_state_ = 0;
   // When transitioning into an actor-controlled state, start the timer for
@@ -369,9 +461,12 @@ void ActorTask::SetState(State new_state) {
                                                .old_state = old_state,
                                                .new_state = ui_task_state});
   }
-  service_->NotifyTaskStateChanged(*this);
+  if (flow_logger_ && old_state != new_state) {
+    RecordFlowStateTransition(old_state, new_state);
+  }
 
-  // If the state is to be finished/cancelled record a histogram.
+  // If the state is to be finished/cancelled record completion histograms
+  // before notifying observers, which may synchronously destroy `this`.
   if (state_ == kFinished || state_ == kCancelled || state_ == kFailed) {
     CHECK(stopped_reason_.has_value());
     RecordActorTaskVisibilityDurationHistograms(
@@ -381,6 +476,8 @@ void ActorTask::SetState(State new_state) {
         total_actor_controlled_active_time_, total_number_of_interruptions_,
         total_number_of_actions_, glic_initial_invocation_source_);
   }
+
+  service_->NotifyTaskStateChanged(*this);
 }
 
 void ActorTask::Act(std::vector<std::unique_ptr<ToolRequest>>&& actions,
@@ -473,7 +570,7 @@ void ActorTask::OnFinishedAct(
 
   // TODO(b/472322151): There's a subtle bug here - when we pause a task
   // callback_for_act_ is invoked immediately and
-  // ExecutionEngine::CancelOngoingActions is used to terminate ExecutionEngine.
+  // ExecutionEngine::CancelOngoingAct is used to terminate ExecutionEngine.
   // This relies on ActorTask's state not changing until the callback from
   // ExecutionEngine (this function) is invoked. However, if that takes longer
   // than expected and the task is resumed and a new action is sent to Act we
@@ -493,8 +590,19 @@ void ActorTask::OnFinishedAct(
     DCHECK(state_ == State::kCreated || state_ == State::kActing ||
            state_ == State::kReflecting);
     action_tracker_for_metrics_->OnFinishedAct(*result);
-    std::move(callback_for_act_)
-        .Run(std::move(action_results), std::move(observation_strategy));
+    // Remove surfaces before running the callback, which may call `Act()`
+    // again. Take the callback first in case removing a surface stops or pauses
+    // the task.
+    ActCallback callback = std::move(callback_for_act_);
+    base::WeakPtr<ActorTask> weak_this = GetWeakPtr();
+    ClearTabStateIfNotRetainingTabs();
+    std::move(callback).Run(std::move(action_results),
+                            std::move(observation_strategy));
+    // The callback may have destroyed the task or called Act() again. A new
+    // call owns the state from here.
+    if (!weak_this || callback_for_act_) {
+      return;
+    }
   }
 
   if (state_ == State::kActing) {
@@ -543,7 +651,8 @@ void ActorTask::Stop(StoppedReason stop_reason) {
       .title = title_,
       .last_acted_on_tab_handle = last_actor_surface_handle.GetTabHandle(),
       .duration = duration_,
-      .feature_mode = feature_mode_});
+      .feature_mode = feature_mode_,
+      .source_info = source_info_});
 }
 
 void ActorTask::Pause(bool from_actor) {
@@ -568,6 +677,9 @@ void ActorTask::Pause(bool from_actor) {
   }
 
   CancelOngoingActions(mojom::ActionResultCode::kTaskPaused);
+  // `OnFinishedAct()` does not clear tabs for a paused call, since the
+  // callback has already run.
+  ClearTabStateIfNotRetainingTabs();
   if (from_actor) {
     SetState(State::kPausedByActor);
   } else {
@@ -584,27 +696,69 @@ void ActorTask::Resume() {
   SetState(State::kReflecting);
 }
 
+void ActorTask::TakeOver(tabs::TabHandle tab_handle) {
+  if (IsCompleted()) {
+    return;
+  }
+  base::WeakPtr<ActorTask> weak_this = weak_ptr_factory_.GetWeakPtr();
+  if (taken_over_) {
+    CHECK(!IsUnderActorControl());
+  } else {
+    journal_->Log(
+        GURL(), id(), "ActorTask::TakeOver",
+        JournalDetailsBuilder().Add("state", ToString(state_)).Build());
+    // Recorded first, so that observers of the state change see it.
+    taken_over_ = true;
+    if (IsUnderActorControl()) {
+      Pause(/*from_actor=*/false);
+    } else {
+      // The user already has the page, so the state doesn't change. Only tell
+      // the service's observers that the task changed.
+      service_->NotifyTaskStateChanged(*this);
+    }
+  }
+  // Observers above run synchronously and may destroy, stop, or resume the
+  // task; only show takeover UI if the task is still active and taken over.
+  if (!weak_this || IsCompleted() || !IsTakenOver()) {
+    return;
+  }
+  if (flow_delegate_) {
+    flow_delegate_->OnTaskTakenOver(id_, tab_handle);
+  }
+}
+
+bool ActorTask::IsTakenOver() const {
+  return taken_over_;
+}
+
 void ActorTask::Interrupt(bool retain_user_control,
                           InterruptReason interrupt_reason) {
-  if (GetState() != State::kReflecting && GetState() != State::kActing) {
+  if (!IsStateActorControlledAndNotWaiting(GetState())) {
     return;
   }
   // TODO(crbug.com/484367299): Implement a proper actor task state for
   // interrupt-with-user-control.
   interrupted_task_needs_user_control_ = retain_user_control;
-  execution_engine_->PauseOngoingActions();
+  execution_engine_->PauseOngoingAct();
   interrupt_reason_ = interrupt_reason;
   SetState(State::kWaitingOnUser);
 }
 
-void ActorTask::Uninterrupt(State resumed_state) {
+void ActorTask::Uninterrupt(std::optional<State> new_state) {
   if (GetState() != State::kWaitingOnUser) {
     return;
   }
+  const State next_state = new_state.value_or(
+      execution_engine_->IsExecutingActCall() ? State::kActing
+                                              : State::kReflecting);
   const bool was_under_user_control = interrupted_task_needs_user_control_;
   interrupt_reason_ = std::nullopt;
   interrupted_task_needs_user_control_ = false;
-  SetState(resumed_state);
+  base::WeakPtr<ActorTask> weak_this = weak_ptr_factory_.GetWeakPtr();
+  SetState(next_state);
+  if (!weak_this) {
+    return;
+  }
   if (was_under_user_control && IsUnderActorControl()) {
     for (const auto& [actor_surface_handle, controlled_state] :
          controlled_tabs_) {
@@ -619,6 +773,12 @@ void ActorTask::Uninterrupt(State resumed_state) {
       }
       if (contents) {
         JavaScriptDialogInterceptor::DismissExistingTabModalDialog(*contents);
+        // Re-attach if the user's navigation detached `controlled_state`.
+        if (!controlled_state->web_contents()) {
+          DidContentsEnterActorControl(controlled_state.get(), contents);
+        }
+        // The user may have navigated while in control.
+        RecordHistoryEntryReachedByTask(actor_surface_handle, *contents);
       }
     }
   }
@@ -630,7 +790,7 @@ bool ActorTask::CancelOngoingActions(mojom::ActionResultCode reason) {
     return false;
   }
   did_add_tabs_callback_.Cancel();
-  execution_engine_->CancelOngoingActions(reason);
+  execution_engine_->CancelOngoingAct(reason);
 
   switch (reason) {
     case mojom::ActionResultCode::kTaskWentAway:
@@ -675,13 +835,6 @@ base::Time ActorTask::GetEndTime() const {
   return end_time_;
 }
 
-void ActorTask::AddTab(tabs::TabHandle tab_handle,
-                       bool stop_task_on_detach,
-                       AddTabCallback callback) {
-  AddActorSurface(ActorSurfaceHandle::From(tab_handle), stop_task_on_detach,
-                  std::move(callback));
-}
-
 void ActorTask::AddActorSurface(ActorSurfaceHandle actor_surface_handle,
                                 bool stop_task_on_detach,
                                 AddTabCallback callback) {
@@ -712,9 +865,13 @@ void ActorTask::AddActorSurface(ActorSurfaceHandle actor_surface_handle,
   }
 
   if (controlled_tabs_.contains(actor_surface_handle)) {
+    const bool changed = last_actuated_tab_ != actor_surface_handle;
     last_actuated_tab_ = actor_surface_handle;
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(std::move(callback), MakeOkResult()));
+    if (changed) {
+      service_->NotifyTaskSurfacesChanged(*this);
+    }
     return;
   }
 
@@ -746,7 +903,8 @@ void ActorTask::AddActorSurface(ActorSurfaceHandle actor_surface_handle,
 
   controlled_tabs_.emplace(
       actor_surface_handle,
-      std::make_unique<ActorControlledTabState>(this, stop_task_on_detach));
+      std::make_unique<ActorControlledTabState>(this, actor_surface_handle,
+                                                stop_task_on_detach));
   last_actuated_tab_ = actor_surface_handle;
 
   StopPendingMainFrameNavigation(actor_surface->GetWebContents());
@@ -767,6 +925,7 @@ void ActorTask::AddActorSurface(ActorSurfaceHandle actor_surface_handle,
         FROM_HERE, base::BindOnce(&ActorTaskDelegate::OnTabAddedToTask,
                                   delegate_, id_, tab_handle));
   }
+  service_->NotifyTaskSurfacesChanged(*this);
 }
 
 void ActorTask::OnActorSurfacePromoted(
@@ -788,15 +947,14 @@ void ActorTask::OnActorSurfacePromoted(
                            actor_surface_handle.GetTabHandle().raw_value())
           .Build());
 
-  // Outside actor control, `DidTabEnterActorControl()` does this on resume.
-  if (IsActingOnActorSurface(actor_surface_handle)) {
-    ObserveTabDiscard(*state, *tab);
-  }
+  // Discards are observed for as long as the surface is in the task.
+  ObserveTabDiscard(*state, *tab);
   NotifyUiOfAddedTab(tab_handle, base::DoNothing());
   // The delegate already got `OnTabAddedToTask()` when the surface was added,
   // and hears about the new visible tab through
   // `OnTaskTabsVisibilityChanged()`.
   RecomputeHasVisibleTab();
+  service_->NotifyTaskSurfacesChanged(*this);
 }
 
 void ActorTask::NotifyUiOfAddedTab(tabs::TabHandle tab_handle,
@@ -807,6 +965,25 @@ void ActorTask::NotifyUiOfAddedTab(tabs::TabHandle tab_handle,
                                 ui::UiEventDispatcher::AddTab{
                                     .task_id = id_, .handle = tab_handle},
                                 std::move(callback)));
+  if (flow_delegate_) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ActorTask::NotifyFlowDelegateOfAddedTab,
+                                  weak_ptr_factory_.GetWeakPtr(), tab_handle));
+  }
+}
+
+void ActorTask::NotifyFlowDelegateOfAddedTab(tabs::TabHandle tab_handle) {
+  if (!flow_delegate_ || IsCompleted() || !tab_handle.Get()) {
+    return;
+  }
+  ActorSurfaceHandle actor_surface_handle =
+      ActorSurfaceHandle::From(tab_handle);
+  ActorSurface* actor_surface = actor_surface_handle.Get();
+  if (!actor_surface || !actor_surface->IsTab() ||
+      !HasActorSurface(actor_surface_handle)) {
+    return;
+  }
+  flow_delegate_->OnTabAddedToTask(id_, tab_handle);
 }
 
 // TODO(crbug.com/450524344): Add a test for this. Note that at this point the
@@ -817,16 +994,15 @@ void ActorTask::HandleDiscardContents(tabs::TabInterface* tab,
   const ActorSurfaceHandle actor_surface_handle =
       ActorSurfaceHandle::From(tab->GetHandle());
   CHECK(controlled_tabs_.contains(actor_surface_handle));
-  if (!IsUnderActorControl()) {
-    // The observer should only be attached when we're under actor control.
-    NOTREACHED();
-  }
+  // Also called while the user controls the task, e.g. when paused.
+  RemapHistoryEntriesReachedByTask(actor_surface_handle, *old_contents,
+                                   *new_contents);
   ActorControlledTabState* state = controlled_tabs_[actor_surface_handle].get();
-  DidContentsEnterActorControl(state, new_contents);
-}
-
-void ActorTask::RemoveTab(tabs::TabHandle tab_handle) {
-  RemoveActorSurface(ActorSurfaceHandle::From(tab_handle));
+  state->last_non_error_origin_observer.ObservePreservingOrigin(new_contents);
+  if (IsUnderActorControl()) {
+    RecordHistoryEntryReachedByTask(actor_surface_handle, *new_contents);
+    DidContentsEnterActorControl(state, new_contents);
+  }
 }
 
 void ActorTask::RemoveActorSurface(ActorSurfaceHandle actor_surface_handle) {
@@ -866,11 +1042,10 @@ void ActorTask::RemoveActorSurface(ActorSurfaceHandle actor_surface_handle) {
     // before dispatching the event.
     ui_event_dispatcher_->OnActorTaskSyncChange(
         ui::UiEventDispatcher::RemoveTab{.task_id = id_, .handle = tab_handle});
+    if (!stopped_reason_.has_value()) {
+      service_->NotifyTaskSurfacesChanged(*this);
+    }
   }
-}
-
-void ActorTask::ObserveTabOnce(tabs::TabHandle tab_handle) {
-  ObserveActorSurfaceOnce(ActorSurfaceHandle::From(tab_handle));
 }
 
 void ActorTask::ObserveActorSurfaceOnce(
@@ -898,7 +1073,8 @@ void ActorTask::ObserveActorSurfaceOnce(
   auto itr = to_observe_tabs_
                  .emplace(actor_surface_handle,
                           std::make_unique<ActorControlledTabState>(
-                              this, /*stop_task_on_detach=*/true))
+                              this, actor_surface_handle,
+                              /*stop_task_on_detach=*/true))
                  .first;
   ActorControlledTabState* state = itr->second.get();
 
@@ -915,13 +1091,13 @@ void ActorTask::OnActorSurfaceWillDetach(
   // disrupting the task. If the task hasn't gotten the observation it wanted
   // for this tab, then won't be able to get it and will need to do something
   // else.
-  if (!HasActorSurface(actor_surface_handle)) {
-    return;
-  }
-
   const auto* controlled_tab_state =
       base::FindPtrOrNull(controlled_tabs_, actor_surface_handle);
-  if (!controlled_tab_state || !controlled_tab_state->stop_task_on_detach) {
+  if (!controlled_tab_state) {
+    return;
+  }
+  if (!controlled_tab_state->stop_task_on_detach) {
+    RemoveActorSurface(actor_surface_handle);
     return;
   }
 
@@ -1001,6 +1177,17 @@ void ActorTask::RecomputeHasVisibleTab() {
   service_->NotifyTaskVisibilityChanged(*this);
 }
 
+void ActorTask::ClearTabStateIfNotRetainingTabs() {
+  if (retain_tabs_after_act_) {
+    return;
+  }
+  while (!controlled_tabs_.empty()) {
+    RemoveActorSurface(controlled_tabs_.begin()->first);
+  }
+  ResetToObserveTabsSet();
+  ResetAdditionalTabObservations();
+}
+
 void ActorTask::ResetToObserveTabsSet() {
   for (const auto& [handle, state] : to_observe_tabs_) {
     // The surface may already be gone, so use the page `state` observes.
@@ -1015,16 +1202,14 @@ void ActorTask::ResetAdditionalTabObservations() {
   additional_tab_observations_.clear();
 }
 
-bool ActorTask::HasTab(tabs::TabHandle tab) const {
-  return HasActorSurface(ActorSurfaceHandle::From(tab));
-}
-
 bool ActorTask::HasActorSurface(ActorSurfaceHandle actor_surface_handle) const {
   return controlled_tabs_.contains(actor_surface_handle);
 }
 
-bool ActorTask::IsActingOnTab(tabs::TabHandle tab) const {
-  return IsActingOnActorSurface(ActorSurfaceHandle::From(tab));
+bool ActorTask::IsTrackingActorSurface(
+    ActorSurfaceHandle actor_surface_handle) const {
+  return controlled_tabs_.contains(actor_surface_handle) ||
+         to_observe_tabs_.contains(actor_surface_handle);
 }
 
 bool ActorTask::IsActingOnActorSurface(
@@ -1034,6 +1219,94 @@ bool ActorTask::IsActingOnActorSurface(
   }
 
   return HasActorSurface(actor_surface_handle);
+}
+
+bool ActorTask::IsHistoryEntryReachedByTask(
+    ActorSurfaceHandle actor_surface_handle,
+    const content::NavigationEntry& entry) const {
+  const auto* entries =
+      base::FindOrNull(history_entries_reached_by_task_, actor_surface_handle);
+  if (!entries) {
+    return false;
+  }
+  // The URL must also match: replaceState() and location.replace() change an
+  // entry's URL without changing its ID.
+  const GURL* url = base::FindOrNull(*entries, entry.GetUniqueID());
+  return url && *url == entry.GetURL();
+}
+
+size_t ActorTask::GetHistoryEntriesReachedCountForTesting(
+    ActorSurfaceHandle actor_surface_handle) const {
+  const auto* entries =
+      base::FindOrNull(history_entries_reached_by_task_, actor_surface_handle);
+  return entries ? entries->size() : 0;
+}
+
+void ActorTask::RecordHistoryEntryReachedByTask(
+    ActorSurfaceHandle actor_surface_handle,
+    content::WebContents& contents) {
+  content::NavigationController& controller = contents.GetController();
+  const int index = controller.GetLastCommittedEntryIndex();
+  if (index < 0) {
+    return;
+  }
+  const content::NavigationEntry* entry = controller.GetEntryAtIndex(index);
+  auto& entries = history_entries_reached_by_task_[actor_surface_handle];
+  entries.insert_or_assign(entry->GetUniqueID(), entry->GetURL());
+
+  // NavigationController caps session history and drops pruned forward entries.
+  // Bound our map to entries still present in the controller.
+  const int entry_count = controller.GetEntryCount();
+  if (entries.size() > static_cast<size_t>(entry_count)) {
+    absl::flat_hash_set<int> live_ids;
+    live_ids.reserve(entry_count);
+    for (int i = 0; i < entry_count; ++i) {
+      live_ids.insert(controller.GetEntryAtIndex(i)->GetUniqueID());
+    }
+    absl::erase_if(entries, [&](const auto& pair) {
+      return !live_ids.contains(pair.first);
+    });
+  }
+}
+
+void ActorTask::RemapHistoryEntriesReachedByTask(
+    ActorSurfaceHandle actor_surface_handle,
+    content::WebContents& old_contents,
+    content::WebContents& new_contents) {
+  auto it = history_entries_reached_by_task_.find(actor_surface_handle);
+  if (it == history_entries_reached_by_task_.end()) {
+    return;
+  }
+  // Discarding clones each entry with a new ID, at the same index.
+  content::NavigationController& old_controller = old_contents.GetController();
+  content::NavigationController& new_controller = new_contents.GetController();
+  absl::flat_hash_map<int, GURL> remapped;
+  if (old_controller.GetEntryCount() == new_controller.GetEntryCount()) {
+    for (int i = 0; i < old_controller.GetEntryCount(); ++i) {
+      const content::NavigationEntry* old_entry =
+          old_controller.GetEntryAtIndex(i);
+      const content::NavigationEntry* new_entry =
+          new_controller.GetEntryAtIndex(i);
+      if (IsHistoryEntryReachedByTask(actor_surface_handle, *old_entry) &&
+          new_entry->GetURL() == old_entry->GetURL()) {
+        remapped.insert_or_assign(new_entry->GetUniqueID(),
+                                  new_entry->GetURL());
+      }
+    }
+  }
+  it->second = std::move(remapped);
+}
+
+void ActorTask::OnNavigationFinishedOnSurface(
+    ActorSurfaceHandle actor_surface_handle,
+    content::NavigationHandle& handle) {
+  // Includes page-initiated traversals and reloads. Observe-only surfaces and
+  // navigations under user control don't count.
+  if (!handle.HasCommitted() || !IsActingOnActorSurface(actor_surface_handle)) {
+    return;
+  }
+  RecordHistoryEntryReachedByTask(actor_surface_handle,
+                                  *handle.GetWebContents());
 }
 
 ActorTask::ActorSurfaceHandleSet ActorTask::GetActorSurfaces() const {
@@ -1050,7 +1323,12 @@ ActorTask::ActorSurfaceHandleSet ActorTask::GetLastActedActorSurfaces() const {
   // smarter about which tabs are relevant to the last/current action.
   ActorSurfaceHandleSet actor_surface_handles = GetActorSurfaces();
   for (const auto& [actor_surface_handle, _] : to_observe_tabs_) {
-    actor_surface_handles.insert(actor_surface_handle);
+    // Re-check observation eligibility at capture time in case the surface lost
+    // sharing/focus eligibility while an action (e.g. WaitAction) was running.
+    if (!delegate_ ||
+        delegate_->CanObserveActorSurface(id_, actor_surface_handle)) {
+      actor_surface_handles.insert(actor_surface_handle);
+    }
   }
   return actor_surface_handles;
 }
@@ -1059,20 +1337,23 @@ ActorSurfaceHandle ActorTask::GetLastActuatedActorSurface() const {
   return last_actuated_tab_;
 }
 
-ActorTask::TabHandleSet ActorTask::GetTabs() const {
-  return ToTabHandles(GetActorSurfaces());
-}
-
-ActorTask::TabHandleSet ActorTask::GetLastActedTabs() const {
-  return ToTabHandles(GetLastActedActorSurfaces());
-}
-
-tabs::TabInterface* ActorTask::GetLastActuatedTab() const {
-  return GetLastActuatedTabHandle().Get();
-}
-
-tabs::TabHandle ActorTask::GetLastActuatedTabHandle() const {
-  return GetLastActuatedActorSurface().GetTabHandle();
+url::Origin ActorTask::GetLastCommittedNonErrorOrigin(
+    const content::WebContents* web_contents) const {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!web_contents) {
+    return url::Origin();
+  }
+  for (const auto& [_, state] : controlled_tabs_) {
+    if (state->last_non_error_origin_observer.web_contents() == web_contents) {
+      return state->last_non_error_origin_observer.last_non_error_origin();
+    }
+  }
+  for (const auto& [_, state] : to_observe_tabs_) {
+    if (state->last_non_error_origin_observer.web_contents() == web_contents) {
+      return state->last_non_error_origin_observer.last_non_error_origin();
+    }
+  }
+  return url::Origin();
 }
 
 void ActorTask::DidTabEnterActorControl(
@@ -1093,6 +1374,9 @@ void ActorTask::DidTabEnterActorControl(
     return;
   }
   ActorControlledTabState* state = controlled_tabs_[actor_surface_handle].get();
+
+  // The current entry is shared whenever the actor takes control.
+  RecordHistoryEntryReachedByTask(actor_surface_handle, *contents);
 
   // Only tabs discard their contents.
   if (tab) {
@@ -1116,6 +1400,9 @@ void ActorTask::DidContentsEnterActorControl(
     ActorTask::ActorControlledTabState* state,
     content::WebContents* contents) {
   SetFocusState(contents, true);
+  if (state->last_non_error_origin_observer.web_contents() != contents) {
+    state->last_non_error_origin_observer.StartObserving(contents);
+  }
   state->SetContents(contents);
   state->actuation_runner =
       contents->IncrementCapturerCount(gfx::Size(),
@@ -1157,11 +1444,11 @@ void ActorTask::DidTabExitActorControl(
     return;
   }
 
-  // Reset focus and remove observers.
+  // Reset focus and remove observers. The discard subscription stays, so that
+  // shared history entries are remapped if the tab is discarded while paused.
   MaybeRemoveJavaScriptDialogInterceptor(actor_surface_handle, *contents);
   SetFocusState(contents, std::nullopt);
   state->SetContents(nullptr);
-  state->content_discarded_subscription = {};
   DidContentsExitActorControl(state, contents);
 }
 
@@ -1265,6 +1552,72 @@ void ActorTask::SetStepProgress(std::string step_progress) {
 void ActorTask::OnActRequested() {
   ui_event_dispatcher_->OnActorTaskSyncChange(
       ui::UiEventDispatcher::ActRequested{.task_id = id_});
+}
+
+void ActorTask::SetDelegateForTesting(
+    base::WeakPtr<ActorTaskDelegate> delegate) {
+  delegate_ = std::move(delegate);
+}
+
+void ActorTask::RecordFlowStateTransition(State old_state, State new_state) {
+  CHECK(flow_logger_);
+  using enum State;
+  switch (new_state) {
+    case kPausedByUser:
+      flow_logger_->LogActuationPaused();
+      return;
+    case kWaitingOnUser:
+      if (interrupt_reason_ == InterruptReason::kWaitingUserConfirmation) {
+        flow_logger_->LogUserConfirmationRequired();
+      }
+      return;
+    case kFinished:
+      flow_logger_->LogTaskCompleted();
+      return;
+    case kCancelled:
+      if (stopped_reason_ == StoppedReason::kTimeout) {
+        flow_logger_->LogActuationFailed(
+            ActuationFlowLogger::ActuationTurnMetadata::UNKNOWN_FAILURE_REASON);
+      } else {
+        flow_logger_->LogTaskStoppedByUser(ToTaskDisposition(
+            stopped_reason_.value_or(StoppedReason::kStoppedByUser)));
+      }
+      return;
+    case kFailed: {
+      // Only a Chrome-side failure can come from the staged `ActionsResult`
+      // failure. Policy aborts and model errors log an unknown reason.
+      // TODO(b/596111161): No `StopTaskRequest::Reason` maps to
+      // `StoppedReason::kChromeFailure` yet, so a server stop never logs a
+      // staged failure from `Act()` or `ResumeTask()`. Extend the stop reason
+      // proto and the adapter mapping.
+      const bool use_pending_failure =
+          !stopped_reason_.has_value() ||
+          *stopped_reason_ == StoppedReason::kChromeFailure;
+      const ActuationFlowLogger::FailureDetails failure =
+          use_pending_failure ? flow_logger_->pending_failure().value_or(
+                                    ActuationFlowLogger::FailureDetails())
+                              : ActuationFlowLogger::FailureDetails();
+      flow_logger_->LogActuationFailed(failure.reason,
+                                       failure.action_result_code);
+      return;
+    }
+    case kCreated:
+      return;
+    case kPausedByActor:
+      flow_logger_->CancelUserConfirmation();
+      return;
+    case kActing:
+    case kReflecting:
+      // A user confirmation waits in kWaitingOnUser after an interrupt.
+      // `LogUserProvidedResponse()` does nothing unless a confirmation is
+      // pending.
+      if (old_state == kPausedByUser) {
+        flow_logger_->LogActuationResumed();
+      } else if (old_state == kWaitingOnUser) {
+        flow_logger_->LogUserProvidedResponse();
+      }
+      return;
+  }
 }
 
 // static

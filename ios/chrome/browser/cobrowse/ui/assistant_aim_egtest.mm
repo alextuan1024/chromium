@@ -4,18 +4,26 @@
 
 #import <XCTest/XCTest.h>
 
+#import <string>
+#import <string_view>
+
 #import "base/files/file_path.h"
 #import "base/functional/bind.h"
+#import "base/strings/string_number_conversions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "base/time/time.h"
 #import "components/omnibox/browser/aim_eligibility_service_features.h"
+#import "components/omnibox/browser/omnibox_pref_names.h"
 #import "components/omnibox/common/composebox_features.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_constants.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_detent.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/cobrowse/ui/assistant_aim_ui_constants.h"
 #import "ios/chrome/browser/composebox/eg_tests/composebox_app_interface.h"
+#import "ios/chrome/browser/composebox/eg_tests/composebox_egtest_util.h"
 #import "ios/chrome/browser/composebox/shared/ui/composebox_ui_constants.h"
+#import "ios/chrome/browser/metrics/model/metrics_app_interface.h"
 #import "ios/chrome/browser/scene/ui/scene_ui_constants.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
@@ -25,6 +33,7 @@
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_constants.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/test/tabs_egtest_util.h"
 #import "ios/chrome/grit/ios_strings.h"
+#import "ios/chrome/test/earl_grey/chrome_actions.h"
 #import "ios/chrome/test/earl_grey/chrome_earl_grey.h"
 #import "ios/chrome/test/earl_grey/chrome_earl_grey_ui.h"
 #import "ios/chrome/test/earl_grey/chrome_matchers.h"
@@ -32,6 +41,7 @@
 #import "ios/chrome/test/scoped_eg_synchronization_disabler.h"
 #import "ios/testing/earl_grey/app_launch_manager.h"
 #import "ios/testing/earl_grey/earl_grey_test.h"
+#import "ios/web/public/test/element_selector.h"
 #import "net/test/embedded_test_server/embedded_test_server.h"
 #import "net/test/embedded_test_server/http_request.h"
 #import "net/test/embedded_test_server/http_response.h"
@@ -44,21 +54,139 @@ namespace {
 
 constexpr char kPonyPagePath[] = "/pony.html";
 constexpr char kChromiumLogoPagePath[] = "/chromium_logo_page.html";
+constexpr char kSegmentationLastDBCompactionTimePref[] =
+    "segmentation_platform.last_db_compaction_time";
 NSString* const kPonyPageTitle = @"ponies";
 NSString* const kChromiumLogoPageTitle = @"chromium logo";
 
-// Handles simulated search requests to provide an AIM-eligible page with a
-// link.
+// Extended timeout for loading web content in a newly created `WKWebView` (a
+// new tab or the standalone Co-browse sheet). Launching a fresh WebContent
+// process on parallel simulators with coverage instrumentation can take ~7s
+// alone, pushing total load time past the default 10s
+// `kWaitForPageLoadTimeout`.
+constexpr base::TimeDelta kWaitForNewWebContentTimeout =
+    2 * base::test::ios::kWaitForPageLoadTimeout;
+
+// Handles simulated search and Co-browse test requests, including AIM-eligible
+// pages with links and subframes.
 std::unique_ptr<net::test_server::HttpResponse> HandleSearchRequest(
     const net::test_server::HttpRequest& request) {
+  if (request.relative_url.find("/page") == 0) {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("text/html");
+    std::string page_id = request.relative_url.substr(1);
+    response->set_content("<html><head><title>Title " + page_id +
+                          "</title></head><body>Content " + page_id +
+                          "</body></html>");
+    return response;
+  }
+  if (request.relative_url.find("/cobrowse_blocked_popup") == 0) {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("text/html");
+    response->set_content(
+        "<html><head><meta name=\"viewport\" "
+        "content=\"width=device-width, initial-scale=1\"></head>"
+        "<body><h1>Blocked Popup</h1>"
+        "<p>Opened by Co-browse subframe without user tap.</p>"
+        "</body></html>");
+    return response;
+  }
+  if (request.relative_url.find("/cobrowse_popup_subframe") == 0) {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("text/html");
+    response->set_content(
+        "<html><body>"
+        "<script>"
+        "  window.open('/cobrowse_blocked_popup', '_blank');"
+        "  window.parent.postMessage('subframe_popup_attempted', '*');"
+        "</script>"
+        "</body></html>");
+    return response;
+  }
+  if (request.relative_url.find("/cobrowse_referer_check") == 0) {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("text/html");
+    auto it = request.headers.find("Referer");
+    std::string referer = (it != request.headers.end()) ? it->second : "none";
+    response->set_content(
+        "<html><head><meta name=\"viewport\" "
+        "content=\"width=device-width, initial-scale=1\"></head>"
+        "<body><h1>Referer Check</h1><p>Referer: " +
+        referer + "</p></body></html>");
+    return response;
+  }
   if (request.relative_url.find("/search") != 0) {
     return nullptr;
+  }
+  // Return 204 No Content when `no_content=1` is requested without `csuir=1`
+  // so a main-browser navigation starts without committing, while the
+  // assistant sheet (which appends `csuir=1`) still loads normally.
+  if (request.relative_url.find("no_content=1") != std::string::npos &&
+      request.relative_url.find("csuir=1") == std::string::npos) {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_NO_CONTENT);
+    return response;
   }
   auto response = std::make_unique<net::test_server::BasicHttpResponse>();
   response->set_code(net::HTTP_OK);
   response->set_content_type("text/html");
+  if (request.relative_url.find("csuir=1") != std::string::npos &&
+      request.relative_url.find("q=subframe_popup") != std::string::npos) {
+    response->set_content(
+        "<html><head><meta name=\"viewport\" "
+        "content=\"width=device-width, initial-scale=1\"></head>"
+        "<body>"
+        "<h1>Fake AIM Page</h1>"
+        "<p><a href=\"/cobrowse_referer_check\" target=\"_blank\">"
+        "Safe link</a></p>"
+        "<script>"
+        "  window.webkit.messageHandlers.AimCobrowseMessageHandler"
+        "    .postMessage({'message': 'CgA='});"
+        "  window.addEventListener('message', function(event) {"
+        "    if (event.data === 'subframe_popup_attempted') {"
+        "      var status = document.createElement('p');"
+        "      status.textContent = 'Subframe popup attempted';"
+        "      document.body.appendChild(status);"
+        "    }"
+        "  });"
+        "</script>"
+        "<iframe src=\"/cobrowse_popup_subframe\" width=\"1\" height=\"1\" "
+        "style=\"border:0;\"></iframe>"
+        "</body></html>");
+    return response;
+  }
+  if (request.relative_url.find("csuir=1") != std::string::npos &&
+      request.relative_url.find("q=disallowed_scheme") != std::string::npos) {
+    response->set_content(
+        "<html><head><meta name=\"viewport\" "
+        "content=\"width=device-width, initial-scale=1\"></head>"
+        "<body>"
+        "<h1>Fake AIM Page</h1>"
+        "<script>"
+        "  window.webkit.messageHandlers.AimCobrowseMessageHandler"
+        "    .postMessage({'message': 'CgA='});"
+        "  function openInternalPage() {"
+        "    window.open('chrome://version', '_blank');"
+        "    var status = document.createElement('p');"
+        "    status.textContent = 'Internal page attempted';"
+        "    document.body.appendChild(status);"
+        "  }"
+        "</script>"
+        "<p><button type=\"button\" onclick=\"openInternalPage()\">"
+        "Open internal page</button></p>"
+        "<p><a href=\"/chromium_logo_page.html\" target=\"_blank\">"
+        "Safe link</a></p>"
+        "</body></html>");
+    return response;
+  }
   response->set_content(
-      "<html><body>"
+      "<html><head>"
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+      "</head><body>"
       "<h1>Fake AIM Page</h1>"
       "<p>This is a simulated AIM search results page.</p>"
       "<script>"
@@ -108,7 +236,8 @@ void OpenCoBrowse(const GURL& url) {
   [ChromeEarlGrey setBoolValue:YES
                    forUserPref:prefs::kCobrowseTabSharingConsentAccepted];
 
-  [ChromeEarlGrey loadURL:url];
+  [ChromeEarlGrey loadURL:url
+              withTimeout:base::test::ios::kWaitForPageLoadTimeout];
   [ChromeEarlGrey waitForPageToFinishLoading];
 
   // Focus the omnibox. Tapping fake omnibox might not be enough on all pages.
@@ -117,30 +246,34 @@ void OpenCoBrowse(const GURL& url) {
   // Wait for the composebox to be visible.
   id<GREYMatcher> composeboxMatcher =
       grey_accessibilityID(kComposeboxAccessibilityIdentifier);
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:composeboxMatcher];
+  if (![ChromeEarlGrey testUIElementAppearanceWithMatcher:composeboxMatcher]) {
+    [ChromeEarlGreyUI focusOmnibox];
+    [ChromeEarlGrey waitForUIElementToAppearWithMatcher:composeboxMatcher];
+  }
 
   // Tap on the plus button to open the menu.
-  [[EarlGrey
-      selectElementWithMatcher:
-          grey_accessibilityID(kComposeboxPlusButtonAccessibilityIdentifier)]
-      performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForAndTapButton:grey_accessibilityID(
+                              kComposeboxPlusButtonAccessibilityIdentifier)];
 
   // Tap "Attach current tab" to trigger Co-browse.
-  [[EarlGrey selectElementWithMatcher:
-                 grey_accessibilityID(
-                     kComposeboxAttachCurrentTabActionAccessibilityIdentifier)]
-      performAction:grey_tap()];
-
-  // Wait for the send button to be enabled.
   [ChromeEarlGrey
-      waitForUIElementToAppearWithMatcher:
-          grey_allOf(grey_accessibilityID(
-                         kComposeboxSendButtonAccessibilityIdentifier),
-                     grey_enabled(), nil)];
+      waitForAndTapButton:
+          grey_accessibilityID(
+              kComposeboxAttachCurrentTabActionAccessibilityIdentifier)];
 
-  [[EarlGrey
-      selectElementWithMatcher:
-          grey_accessibilityID(kComposeboxSendButtonAccessibilityIdentifier)]
+  // Wait for the send button to be enabled. Attaching a tab extracts page
+  // context and encodes a full-screen snapshot, which can exceed the default
+  // 10s UI element timeout when multiple tabs are open on iPad.
+  id<GREYMatcher> sendButtonMatcher = grey_allOf(
+      grey_accessibilityID(kComposeboxSendButtonAccessibilityIdentifier),
+      grey_enabled(), nil);
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:sendButtonMatcher
+                                  timeout:base::test::ios::
+                                              kWaitForPageLoadTimeout];
+
+  [[EarlGrey selectElementWithMatcher:sendButtonMatcher]
       performAction:grey_tap()];
 }
 
@@ -157,6 +290,17 @@ id<GREYMatcher> CloseButton() {
   return grey_accessibilityID(kAssistantAIMCloseButtonAccessibilityIdentifier);
 }
 
+// Taps the `my_link` `target="_blank"` link. Intentionally avoids
+// `[ChromeEarlGrey tapWebStateElementWithID:]`, which executes JS `.click()`
+// and waits for a JS callback from the opener `WKWebView` that can time out
+// once opening the new tab backgrounds it.
+void TapAimLink() {
+  ElementSelector* selector = [ElementSelector selectorWithElementID:"my_link"];
+  [ChromeEarlGrey waitForWebStateContainingElement:selector];
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::WebViewMatcher()]
+      performAction:chrome_test_util::TapWebElementUnverified(selector)];
+}
+
 // Verifies that the Shared Tabs sheet displays the expected tabs (by title)
 // and does not contain the absent tabs. Note that this helper requires
 // `kComposeboxPlusButtonBottomSheet` to be enabled to display the Shared Tabs
@@ -165,11 +309,9 @@ id<GREYMatcher> CloseButton() {
 void VerifySharedTabs(NSArray<NSString*>* expectedTitles,
                       NSArray<NSString*>* absentTitles,
                       BOOL dismissAfterVerification) {
-  id<GREYMatcher> plusButton = grey_allOf(
-      grey_accessibilityID(kComposeboxPlusButtonAccessibilityIdentifier),
-      grey_sufficientlyVisible(), nil);
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:plusButton];
-  [[EarlGrey selectElementWithMatcher:plusButton] performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForAndTapButton:grey_accessibilityID(
+                              kComposeboxPlusButtonAccessibilityIdentifier)];
 
   id<GREYMatcher> sharedTabsMenuItem = grey_allOf(
       grey_text(l10n_util::GetNSString(IDS_IOS_COMPOSEBOX_MENU_SHARED_TABS)),
@@ -192,9 +334,7 @@ void VerifySharedTabs(NSArray<NSString*>* expectedTitles,
     return;
   }
 
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:sharedTabsMenuItem];
-  [[EarlGrey selectElementWithMatcher:sharedTabsMenuItem]
-      performAction:grey_tap()];
+  [ChromeEarlGrey waitForAndTapButton:sharedTabsMenuItem];
 
   auto cellMatcher = [](NSString* title) {
     return grey_allOf(
@@ -203,9 +343,31 @@ void VerifySharedTabs(NSArray<NSString*>* expectedTitles,
         grey_sufficientlyVisible(), nil);
   };
 
+  id<GREYMatcher> sharedTabsCollectionView = grey_allOf(
+      grey_kindOfClassName(@"UICollectionView"),
+      grey_descendant(grey_kindOfClassName(@"UICollectionViewListCell")),
+      grey_sufficientlyVisible(), nil);
+
   {
     ScopedSynchronizationDisabler disabler;
     for (NSString* title in expectedTitles) {
+      NSError* error = nil;
+      [[EarlGrey selectElementWithMatcher:cellMatcher(title)]
+          assertWithMatcher:grey_sufficientlyVisible()
+                      error:&error];
+      while (error) {
+        NSError* scrollError = nil;
+        [[EarlGrey selectElementWithMatcher:sharedTabsCollectionView]
+            performAction:grey_scrollInDirection(kGREYDirectionDown, 150)
+                    error:&scrollError];
+        if (scrollError) {
+          break;
+        }
+        error = nil;
+        [[EarlGrey selectElementWithMatcher:cellMatcher(title)]
+            assertWithMatcher:grey_sufficientlyVisible()
+                        error:&error];
+      }
       [ChromeEarlGrey waitForUIElementToAppearWithMatcher:cellMatcher(title)];
     }
     for (NSString* title in absentTitles) {
@@ -242,18 +404,13 @@ void VerifySharedTabs(NSArray<NSString*>* expectedTitles,
 // Removes a shared tab with `title` from the Shared Tabs sheet and dismisses
 // the sheet.
 void RemoveSharedTab(NSString* title) {
-  id<GREYMatcher> plusButton = grey_allOf(
-      grey_accessibilityID(kComposeboxPlusButtonAccessibilityIdentifier),
-      grey_sufficientlyVisible(), nil);
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:plusButton];
-  [[EarlGrey selectElementWithMatcher:plusButton] performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForAndTapButton:grey_accessibilityID(
+                              kComposeboxPlusButtonAccessibilityIdentifier)];
 
-  id<GREYMatcher> sharedTabsMenuItem = grey_allOf(
-      grey_text(l10n_util::GetNSString(IDS_IOS_COMPOSEBOX_MENU_SHARED_TABS)),
-      grey_sufficientlyVisible(), nil);
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:sharedTabsMenuItem];
-  [[EarlGrey selectElementWithMatcher:sharedTabsMenuItem]
-      performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForAndTapButton:grey_text(l10n_util::GetNSString(
+                              IDS_IOS_COMPOSEBOX_MENU_SHARED_TABS))];
 
   id<GREYMatcher> cellMatcher = grey_allOf(
       grey_text(title),
@@ -300,6 +457,40 @@ void RemoveSharedTab(NSString* title) {
   [[EarlGrey selectElementWithMatcher:selectTabsMenuItem]
       performAction:grey_swipeFastInDirection(kGREYDirectionDown)];
   [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:selectTabsMenuItem];
+}
+
+// Maps `AssistantContainerDetent` to the corresponding `AssistantAimDetent`
+// histogram bucket value.
+int DetentHistogramBucket(AssistantContainerDetent detent) {
+  switch (detent) {
+    case AssistantContainerDetent::kMinimized:
+      return static_cast<int>(AssistantAimDetent::kMinimized);
+    case AssistantContainerDetent::kMedium:
+      return static_cast<int>(AssistantAimDetent::kMedium);
+    case AssistantContainerDetent::kLarge:
+      return static_cast<int>(AssistantAimDetent::kLarge);
+  }
+}
+
+// Asserts that `histogram` recorded `expectedCount` unique samples in `bucket`.
+void ExpectUniqueHistogramSample(std::string_view histogram,
+                                 int bucket,
+                                 int expectedCount) {
+  NSError* error = [MetricsAppInterface
+      expectUniqueSampleWithCount:expectedCount
+                        forBucket:bucket
+                     forHistogram:base::SysUTF8ToNSString(histogram)];
+  GREYAssertNil(error, @"Unexpected histogram sample for %s: %@",
+                std::string(histogram).c_str(), error.localizedDescription);
+}
+
+// Asserts that `histogram` recorded `expectedCount` total samples.
+void ExpectTotalHistogramCount(std::string_view histogram, int expectedCount) {
+  NSError* error =
+      [MetricsAppInterface expectTotalCount:expectedCount
+                               forHistogram:base::SysUTF8ToNSString(histogram)];
+  GREYAssertNil(error, @"Unexpected histogram count for %s: %@",
+                std::string(histogram).c_str(), error.localizedDescription);
 }
 
 }  // namespace
@@ -352,6 +543,12 @@ void RemoveSharedTab(NSString* title) {
     config.features_disabled.push_back(kAssistantAimMinimizedState);
   }
 
+  if ([self isRunningTest:@selector(testLargeStateWhenFlagEnabled)]) {
+    config.features_enabled.push_back(kAssistantAimLargeState);
+  } else {
+    config.features_disabled.push_back(kAssistantAimLargeState);
+  }
+
   if ([self isRunningTest:
                 @selector(testCobrowseAutoAttachesCurrentTabAfterNavigation)] ||
       [self
@@ -366,14 +563,27 @@ void RemoveSharedTab(NSString* title) {
                   testCobrowseRemovedTabStaysRemovedAfterRefocusingOrQuery)] ||
       [self
           isRunningTest:
-              @selector(testCobrowseNavigatingToChromeURLDoesNotAutoAttach)]) {
+              @selector(testCobrowseNavigatingToChromeURLDoesNotAutoAttach)] ||
+      [self isRunningTest:@selector(testScrollSharedTabsSheetWithManyTabs)]) {
     config.features_enabled.push_back(kComposeboxPlusButtonBottomSheet);
   }
 
   if ([self
           isRunningTest:@selector(
                             testNavigateInMainBrowserUpdatesCobrowseContext)] ||
-      [self isRunningTest:@selector(testAssistantPersistsOnColdStart)]) {
+      [self
+          isRunningTest:
+              @selector(
+                  testUncommittedAimNavigationDoesNotUpdateCobrowseContext)] ||
+      [self isRunningTest:@selector(testAssistantPersistsOnColdStart)] ||
+      [self isRunningTest:@selector(
+                              testEphemeralAssistantClosesOnSheetLinkClick)] ||
+      [self
+          isRunningTest:@selector(
+                            testCobrowseSheetBlocksUnrequestedSubframePopup)] ||
+      [self
+          isRunningTest:
+              @selector(testCobrowseSheetDropsDisallowedSchemeNewTabRequest)]) {
     config.features_enabled.push_back(kEnableCobrowseOnAimSrpTap);
   }
 
@@ -386,7 +596,15 @@ void RemoveSharedTab(NSString* title) {
       [self isRunningTest:@selector(
                               testEphemeralAssistantStaysOpenOnPushState)] ||
       [self isRunningTest:@selector(
-                              testEphemeralAssistantStaysOpenOnReplaceState)]) {
+                              testEphemeralAssistantStaysOpenOnReplaceState)] ||
+      [self isRunningTest:@selector(
+                              testEphemeralAssistantClosesOnSheetLinkClick)] ||
+      [self isRunningTest:@selector(
+                              testEphemeralAssistantClosesOnHelpMenuLink)] ||
+      [self isRunningTest:@selector(testEphemeralAssistantClosesOnNewTab)] ||
+      [self isRunningTest:@selector(testEphemeralAssistantClosesOnTabSwitch)] ||
+      [self isRunningTest:@selector(
+                              testEphemeralAssistantClosesOnEnterTabGrid)]) {
     config.features_enabled.push_back(kEphemeralBottomSheet);
   }
 
@@ -428,6 +646,8 @@ void RemoveSharedTab(NSString* title) {
     [ChromeEarlGrey clearUserPrefWithName:prefs::kCobrowseSessionActiveMap];
     [ChromeEarlGrey
         clearUserPrefWithName:prefs::kCobrowseTabSharingConsentAccepted];
+    [ChromeEarlGrey
+        clearUserPrefWithName:kSegmentationLastDBCompactionTimePref];
     [ChromeEarlGrey commitPendingUserPrefsWrite];
     [ComposeboxAppInterface setFuseboxEligible:NO];
     [ComposeboxAppInterface setTabUploadAutoSucceed:NO];
@@ -439,6 +659,15 @@ void RemoveSharedTab(NSString* title) {
   [ChromeEarlGrey clearUserPrefWithName:prefs::kCobrowseSessionActiveMap];
   [ChromeEarlGrey setBoolValue:YES
                    forUserPref:prefs::kCobrowseTabSharingConsentAccepted];
+  // TODO(crbug.com/595143910): Remove once SegmentationPlatform DB compaction
+  // is handled generically for fresh EG2 profiles.
+  // Mark SegmentationPlatform DB compaction as up to date so its 30s
+  // post-startup maintenance task (`DatabaseMaintenanceImpl::CompactSamples`)
+  // does not synchronously loop over 59 historical days on fresh profiles,
+  // which freezes `CrWebMain` for ~10s on iOS simulator bots and flakes long
+  // tests.
+  [ChromeEarlGrey setTimeValue:base::Time::Now()
+                   forUserPref:kSegmentationLastDBCompactionTimePref];
   [ChromeEarlGrey commitPendingUserPrefsWrite];
 
   ResetMakeHomeSurfaceOpenImmediately();
@@ -623,7 +852,18 @@ void RemoveSharedTab(NSString* title) {
   OpenCoBrowse(_defaultURL);
 
   // Wait for the assistant to appear.
+  AssistantContainerDetent initialDetent = [self defaultExpandedDetent];
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  WaitForDetent(initialDetent);
+
+  // When ChromeNext is disabled and the assistant opens directly in the Large
+  // detent (e.g. iPhone landscape), minimize it first so the dimmed sheet does
+  // not cover the top toolbar's Tab Grid button.
+  if (initialDetent == AssistantContainerDetent::kLarge &&
+      ![ChromeEarlGrey isChromeNextEnabled]) {
+    TapGrabberAndWaitForDetent(AssistantContainerDetent::kMinimized);
+  }
+
   // Enter Tab Grid.
   [ChromeEarlGreyUI openTabGrid];
 
@@ -695,7 +935,7 @@ void RemoveSharedTab(NSString* title) {
   // 3. Tap a link on the simulated AIM page that opens in a new tab.
   // This correctly simulates the user tapping a link in the Assistant AIM
   // sheet, because in both cases the new tab's opener is an AIM URL.
-  [ChromeEarlGrey tapWebStateElementWithID:@"my_link"];
+  TapAimLink();
 
   // Wait for the new tab to open.
   [ChromeEarlGrey waitForMainTabCount:2];
@@ -907,7 +1147,7 @@ void RemoveSharedTab(NSString* title) {
 
   // 3. Open cobrowse by tapping on a link in fake aim page B.
   // Context becomes aim page B.
-  [ChromeEarlGrey tapWebStateElementWithID:@"my_link"];
+  TapAimLink();
   [ChromeEarlGrey waitForMainTabCount:3];
 
   // Wait for cobrowse to appear on the new non-AIM tab.
@@ -934,6 +1174,81 @@ void RemoveSharedTab(NSString* title) {
                                                           @"pageA_updated")];
 }
 
+// Tests that an uncommitted JavaScript navigation to an AIM URL from a non-AIM
+// page does not overwrite the active Co-browse context.
+- (void)testUncommittedAimNavigationDoesNotUpdateCobrowseContext {
+  // 1. Open a simulated AIM page and tap a link to start Co-browse with
+  // `LegitimateQuery`.
+  [ChromeEarlGrey loadURL:[self simulatedAimURLForQuery:"LegitimateQuery"]];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+  [ChromeEarlGrey tapWebStateElementWithID:@"my_link"];
+  [ChromeEarlGrey waitForMainTabCount:2];
+
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:grey_accessibilityLabel(
+                                                          @"LegitimateQuery")];
+
+  // 2. Open a separate non-AIM tab without an AIM opener and re-show the
+  // assistant on it.
+  [ChromeEarlGrey openNewTab];
+  [ChromeEarlGrey loadURL:self.testServer->GetURL("/page1")];
+  [ChromeEarlGrey waitForWebStateContainingText:"Content page1"];
+  [ChromeEarlGrey selectTabAtIndex:1];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  [ChromeEarlGrey selectTabAtIndex:2];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:grey_accessibilityLabel(
+                                                          @"LegitimateQuery")];
+
+  // 3. Trigger an uncommitted renderer-initiated navigation to an AIM URL
+  // (HTTP 204) so the tab stays on `/page1`.
+  GURL uncommittedAimURL = self.testServer->GetURL(
+      "localhost", "/search?udm=50&q=UnexpectedQuery&mtid=unexpected_mtid&"
+                   "mstk=unexpected_mstk&no_content=1");
+  NSString* script =
+      [NSString stringWithFormat:@"window.location.assign('%s');",
+                                 uncommittedAimURL.spec().c_str()];
+  [ChromeEarlGrey evaluateJavaScriptForSideEffect:script];
+
+  // `DidStartNavigation` hides the sheet for the provisional AIM navigation,
+  // while the HTTP 204 response leaves the tab on `/page1`.
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+  [ChromeEarlGrey waitForWebStateContainingText:"Content page1"];
+
+  // 4. Navigate to another non-AIM page (no AIM opener) to commit a clean page
+  // state, then cold-start the app so a freshly created assistant sheet
+  // restores its persisted context from prefs without a fixed delay.
+  [ChromeEarlGrey loadURL:self.testServer->GetURL("/page2")];
+  [ChromeEarlGrey waitForWebStateContainingText:"Content page2"];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+
+  [ChromeEarlGrey saveSessionImmediately];
+  AppLaunchConfiguration config = [self appConfigurationForTestCase];
+  config.relaunch_policy = ForceRelaunchByKilling;
+  [[AppLaunchManager sharedManager] ensureAppLaunchedWithConfiguration:config];
+
+  // If the tab grid is showing, tap the active tab to display it.
+  NSError* error = nil;
+  [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
+                                          @"GridCellIdentifierPrefix2")]
+      assertWithMatcher:grey_sufficientlyVisible()
+                  error:&error];
+  if (!error) {
+    [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
+                                            @"GridCellIdentifierPrefix2")]
+        performAction:grey_tap()];
+  }
+
+  [ChromeEarlGrey waitForWebStateContainingText:"Content page2"];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:grey_accessibilityLabel(
+                                                          @"LegitimateQuery")];
+  [[EarlGrey
+      selectElementWithMatcher:grey_accessibilityLabel(@"UnexpectedQuery")]
+      assertWithMatcher:grey_nil()];
+}
+
 // Tests that the assistant starts in minimized state when the flag is enabled.
 // All 3 detents are available in this mode. This test verifies that we start
 // in minimized and are not stuck in it.
@@ -957,6 +1272,40 @@ void RemoveSharedTab(NSString* title) {
 
   // Verify the assistant expanded.
   WaitForDetent(AssistantContainerDetent::kLarge);
+}
+
+// Tests that the assistant starts in large state when `kAssistantAimLargeState`
+// is enabled, while keeping medium available and preserved across re-show.
+- (void)testLargeStateWhenFlagEnabled {
+  if ([self defaultExpandedDetent] == AssistantContainerDetent::kLarge) {
+    EARL_GREY_TEST_SKIPPED(
+        @"Assistant already defaults to Large detent in compact height.");
+  }
+
+  OpenCoBrowse(_defaultURL);
+
+  // Wait for the assistant to appear and verify it starts in large state.
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:grey_allOf(CloseButton(),
+                                                     grey_sufficientlyVisible(),
+                                                     nil)];
+  WaitForDetent(AssistantContainerDetent::kLarge);
+
+  // Cycle via the grabber to verify minimized and medium detents are still
+  // available.
+  TapGrabberAndWaitForDetent(AssistantContainerDetent::kMinimized);
+  TapGrabberAndWaitForDetent(AssistantContainerDetent::kMedium);
+
+  // Hide and re-show the assistant via the Tab Grid and verify `kMedium` is
+  // preserved.
+  [ChromeEarlGreyUI openTabGrid];
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:grey_accessibilityID(
+                                              kTabGridScrollViewIdentifier)];
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::TabGridDoneButton()]
+      performAction:grey_tap()];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  WaitForDetent(AssistantContainerDetent::kMedium);
 }
 
 - (void)testAssistantPersistsOnBackground {
@@ -1011,7 +1360,7 @@ void RemoveSharedTab(NSString* title) {
 
   // 2. Open cobrowse by tapping on a link in the fake aim page.
   // This opens a new non-AIM tab (pony.html), which will display the sheet.
-  [ChromeEarlGrey tapWebStateElementWithID:@"my_link"];
+  TapAimLink();
   [ChromeEarlGrey waitForMainTabCount:2];
 
   // Wait for cobrowse to appear and verify the specific query context.
@@ -1019,13 +1368,9 @@ void RemoveSharedTab(NSString* title) {
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:grey_accessibilityLabel(
                                                           @"persisted_query")];
 
-  // 3. Ensure session is saved before clean shutdown so it can be restored.
-  [ChromeEarlGrey saveSessionImmediately];
-
-  // 4. Relaunch the app.
-  AppLaunchConfiguration config = [self appConfigurationForTestCase];
-  config.relaunch_policy = ForceRelaunchByKilling;
-  [[AppLaunchManager sharedManager] ensureAppLaunchedWithConfiguration:config];
+  // 3. Relaunch the app via clean shutdown so the saved session is restored
+  // rather than triggering post-crash safe mode on repeated runs.
+  [self coldStartApp];
 
   // If the tab grid is showing, tap the active tab to display it.
   NSError* error = nil;
@@ -1283,7 +1628,7 @@ void RemoveSharedTab(NSString* title) {
   // toolbar, which would open the Tab Grid.
   [[EarlGrey selectElementWithMatcher:MainWebStateScrollView()]
       performAction:grey_swipeSlowInDirectionWithStartPoint(kGREYDirectionUp,
-                                                            0.5, 0.2)];
+                                                            0.5, 0.5)];
 
   // Verify that the toolbar is hidden.
   [ChromeEarlGreyUI waitForToolbarVisible:NO];
@@ -1478,7 +1823,7 @@ void RemoveSharedTab(NSString* title) {
   [ChromeEarlGrey waitForPageToFinishLoading];
 
   // Tap a link on the simulated AIM page that opens in a new tab.
-  [ChromeEarlGrey tapWebStateElementWithID:@"my_link"];
+  TapAimLink();
 
   // Wait for the new tab to open.
   [ChromeEarlGrey waitForMainTabCount:2];
@@ -1751,22 +2096,13 @@ void RemoveSharedTab(NSString* title) {
   VerifySharedTabs(@[], @[ kPonyPageTitle ],
                    /*dismissAfterVerification=*/YES);
 
-  // 6. Explicitly re-add pony.html manually via the Tab Picker.
-  [[EarlGrey
-      selectElementWithMatcher:
-          grey_accessibilityID(kComposeboxPlusButtonAccessibilityIdentifier)]
+  // 6. Explicitly re-add pony.html manually via the Tab Picker. Refocus the
+  // input plate first so the plus button is unhidden if dismissing the plus
+  // menu resigned first responder.
+  [[EarlGrey selectElementWithMatcher:cobrowseOmniboxLarge]
       performAction:grey_tap()];
-  id<GREYMatcher> selectTabsMatcher = grey_allOf(
-      grey_accessibilityID(kComposeboxSelectTabsActionAccessibilityIdentifier),
-      grey_sufficientlyVisible(), nil);
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:selectTabsMatcher];
-  [[EarlGrey selectElementWithMatcher:selectTabsMatcher]
-      performAction:grey_tap()];
-  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:
-                      grey_accessibilityID(
-                          kTabPickerCollectionViewAccessibilityIdentifier)];
-  [[EarlGrey selectElementWithMatcher:TabWithTitle(kPonyPageTitle)]
-      performAction:grey_tap()];
+  OpenComposeboxTabPicker();
+  SelectTabInTabPickerWithTitle(kPonyPageTitle);
   [[EarlGrey
       selectElementWithMatcher:chrome_test_util::NavigationBarDoneButton()]
       performAction:grey_tap()];
@@ -1870,9 +2206,21 @@ void RemoveSharedTab(NSString* title) {
                    /*dismissAfterVerification=*/YES);
 }
 
-// Tests that navigating to a new webpage closes the assistant when
-// `kEphemeralBottomSheet` is enabled.
+// Sets up `MetricsAppInterface`'s histogram tester and registers a teardown
+// block to release it even if the test fails early.
+- (void)setupHistogramTester {
+  GREYAssertNil([MetricsAppInterface setupHistogramTester],
+                @"Cannot setup histogram tester.");
+  [self addTeardownBlock:^{
+    GREYAssertNil([MetricsAppInterface releaseHistogramTester],
+                  @"Cannot release histogram tester.");
+  }];
+}
+
+// Tests that navigating to a new webpage closes the assistant and records
+// dismissal and reopen metrics when `kEphemeralBottomSheet` is enabled.
 - (void)testEphemeralAssistantClosesOnNavigation {
+  [self setupHistogramTester];
   OpenCoBrowse(_defaultURL);
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
 
@@ -1880,11 +2228,29 @@ void RemoveSharedTab(NSString* title) {
   [ChromeEarlGrey waitForPageToFinishLoading];
 
   [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kWebpageNavigation), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+  ExpectTotalHistogramCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 0);
+
+  // Reopening the assistant immediately after an automatic dismissal records
+  // both overall and `.Navigation` `TimeToReopenAfterAutoDismissal`.
+  OpenCoBrowse(self.testServer->GetURL(kPonyPagePath));
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  ExpectTotalHistogramCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 1);
+  ExpectTotalHistogramCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalNavigationHistogram, 1);
 }
 
-// Tests that reloading the webpage closes the assistant when
-// `kEphemeralBottomSheet` is enabled.
+// Tests that reloading the webpage closes the assistant and records dismissal
+// metrics when `kEphemeralBottomSheet` is enabled.
 - (void)testEphemeralAssistantClosesOnReload {
+  [self setupHistogramTester];
   OpenCoBrowse(_defaultURL);
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
 
@@ -1892,11 +2258,19 @@ void RemoveSharedTab(NSString* title) {
   [ChromeEarlGrey waitForPageToFinishLoading];
 
   [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kWebpageReload), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
 }
 
 // Tests that a same-document navigation (e.g., an anchor jump) keeps the
-// assistant open when `kEphemeralBottomSheet` is enabled.
+// assistant open and records a preserved-event metric when
+// `kEphemeralBottomSheet` is enabled.
 - (void)testEphemeralAssistantStaysOpenOnSameDocumentNavigation {
+  [self setupHistogramTester];
   OpenCoBrowse(_defaultURL);
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
 
@@ -1907,11 +2281,19 @@ void RemoveSharedTab(NSString* title) {
 
   [[EarlGrey selectElementWithMatcher:CloseButton()]
       assertWithMatcher:grey_sufficientlyVisible()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      static_cast<int>(
+          AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation),
+      1);
+  ExpectTotalHistogramCount(kAssistantAimDismissalReasonHistogram, 0);
 }
 
 // Tests that a `history.pushState` same-document navigation keeps the assistant
-// open when `kEphemeralBottomSheet` is enabled.
+// open and records a preserved-event metric when `kEphemeralBottomSheet` is
+// enabled.
 - (void)testEphemeralAssistantStaysOpenOnPushState {
+  [self setupHistogramTester];
   OpenCoBrowse(_defaultURL);
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
 
@@ -1922,11 +2304,19 @@ void RemoveSharedTab(NSString* title) {
 
   [[EarlGrey selectElementWithMatcher:CloseButton()]
       assertWithMatcher:grey_sufficientlyVisible()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      static_cast<int>(
+          AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation),
+      1);
+  ExpectTotalHistogramCount(kAssistantAimDismissalReasonHistogram, 0);
 }
 
 // Tests that a `history.replaceState` same-document navigation keeps the
-// assistant open when `kEphemeralBottomSheet` is enabled.
+// assistant open and records a preserved-event metric when
+// `kEphemeralBottomSheet` is enabled.
 - (void)testEphemeralAssistantStaysOpenOnReplaceState {
+  [self setupHistogramTester];
   OpenCoBrowse(_defaultURL);
   [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
 
@@ -1937,6 +2327,474 @@ void RemoveSharedTab(NSString* title) {
 
   [[EarlGrey selectElementWithMatcher:CloseButton()]
       assertWithMatcher:grey_sufficientlyVisible()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      static_cast<int>(
+          AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation),
+      1);
+  ExpectTotalHistogramCount(kAssistantAimDismissalReasonHistogram, 0);
+}
+
+// Tests that clicking a link inside the bottom sheet opens the link in a new
+// tab, closes the assistant, and records `kSheetLinkClick` without logging
+// `ReturnedAfterLinkClick` when `kEphemeralBottomSheet` is enabled.
+- (void)testEphemeralAssistantClosesOnSheetLinkClick {
+  [self setupHistogramTester];
+  [ChromeEarlGrey loadURL:[self simulatedAimURLForQuery:"sheet_link"]];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+
+  // Open the assistant by tapping a link on the simulated AIM page. The sheet
+  // starts minimized and loads the simulated AIM page containing a link to
+  // `/pony.html`.
+  TapAimLink();
+  [ChromeEarlGrey waitForMainTabCount:2];
+  WaitForDetent(AssistantContainerDetent::kMinimized);
+  TapGrabberAndWaitForDetent([self defaultExpandedDetent]);
+
+  // Tap the link inside the bottom sheet's web view via XCUITest (EarlGrey
+  // cannot match HTML DOM elements inside a secondary WKWebView directly).
+  XCUIApplication* app = [[XCUIApplication alloc] init];
+  XCUIElement* sheetLink =
+      app.otherElements[kAssistantContainerAccessibilityIdentifier]
+          .links[@"link"];
+  GREYAssertTrue(
+      [sheetLink
+          waitForExistenceWithTimeout:base::test::ios::kWaitForUIElementTimeout
+                                          .InSecondsF()],
+      @"Expected link inside bottom sheet to appear.");
+  [sheetLink tap];
+
+  // Verify the link opens in a new tab and the assistant closes.
+  [ChromeEarlGrey waitForMainTabCount:3];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kSheetLinkClick), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+  ExpectTotalHistogramCount(kAssistantAimReturnedAfterLinkClickHistogram, 0);
+}
+
+// Tests that tapping the Help menu item inside the bottom sheet closes the
+// assistant and records `kSheetMenuLinkClick` when `kEphemeralBottomSheet` is
+// enabled.
+- (void)testEphemeralAssistantClosesOnHelpMenuLink {
+  [self setupHistogramTester];
+  OpenCoBrowse(_defaultURL);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+
+  [[EarlGrey selectElementWithMatcher:
+                 grey_accessibilityID(
+                     kAssistantAIMContextMenuButtonAccessibilityIdentifier)]
+      performAction:grey_tap()];
+  [[EarlGrey selectElementWithMatcher:
+                 chrome_test_util::ContextMenuItemWithAccessibilityLabelId(
+                     IDS_IOS_TOOLS_MENU_HELP_MOBILE)] performAction:grey_tap()];
+
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kSheetMenuLinkClick), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+}
+
+// Tests that opening a new tab closes the assistant and records `kNewTab` when
+// `kEphemeralBottomSheet` is enabled.
+- (void)testEphemeralAssistantClosesOnNewTab {
+  [self setupHistogramTester];
+  OpenCoBrowse(_defaultURL);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+
+  [ChromeEarlGrey openNewTab];
+  [ChromeEarlGrey waitForMainTabCount:2];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kNewTab), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+
+  // Navigating on the new tab should not re-open the terminated session.
+  [ChromeEarlGrey loadURL:_defaultURL];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+  [[EarlGrey selectElementWithMatcher:CloseButton()]
+      assertWithMatcher:grey_nil()];
+}
+
+// Tests that switching to another tab closes the assistant and records
+// `kTabSwitch` when `kEphemeralBottomSheet` is enabled.
+- (void)testEphemeralAssistantClosesOnTabSwitch {
+  [self setupHistogramTester];
+  [ChromeEarlGrey loadURL:_defaultURL];
+  [ChromeEarlGrey openNewTab];
+  [ChromeEarlGrey waitForMainTabCount:2];
+
+  OpenCoBrowse(_defaultURL);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+
+  [ChromeEarlGrey selectTabAtIndex:0];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kTabSwitch), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+}
+
+// Tests that entering the Tab Grid closes the assistant, records `kTabGrid`,
+// and does not restore it when returning to the tab when
+// `kEphemeralBottomSheet` is enabled.
+- (void)testEphemeralAssistantClosesOnEnterTabGrid {
+  [self setupHistogramTester];
+  OpenCoBrowse(_defaultURL);
+  AssistantContainerDetent initialDetent = [self defaultExpandedDetent];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  WaitForDetent(initialDetent);
+
+  // When ChromeNext is disabled and the assistant opens directly in the Large
+  // detent (e.g. iPhone landscape), minimize it first so the dimmed sheet does
+  // not cover the top toolbar's Tab Grid button.
+  if (initialDetent == AssistantContainerDetent::kLarge &&
+      ![ChromeEarlGrey isChromeNextEnabled]) {
+    TapGrabberAndWaitForDetent(AssistantContainerDetent::kMinimized);
+  }
+
+  [ChromeEarlGreyUI openTabGrid];
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::RegularTabGrid()]
+      assertWithMatcher:grey_sufficientlyVisible()];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:CloseButton()];
+  ExpectUniqueHistogramSample(
+      kAssistantAimDismissalReasonHistogram,
+      static_cast<int>(AssistantAimDismissalReason::kTabGrid), 1);
+  ExpectUniqueHistogramSample(
+      kAssistantAimDetentAtDismissalHistogram,
+      DetentHistogramBucket([self defaultExpandedDetent]), 1);
+
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::TabGridDoneButton()]
+      performAction:grey_tap()];
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::RegularTabGrid()]
+      assertWithMatcher:grey_notVisible()];
+  [ChromeEarlGrey waitForWebStateContainingText:"Echo"];
+
+  [[EarlGrey selectElementWithMatcher:CloseButton()]
+      assertWithMatcher:grey_nil()];
+}
+
+// Tests that scrolling the Shared Tabs sheet with more than 7 shared tabs does
+// not crash and displays all selected tabs. Regression test for
+// crbug.com/585069126.
+- (void)testScrollSharedTabsSheetWithManyTabs {
+  constexpr int kExtraTabCount = 8;
+  NSMutableArray<NSString*>* expectedTitles = [NSMutableArray array];
+  for (int i = 1; i <= kExtraTabCount; ++i) {
+    if (i > 1) {
+      [ChromeEarlGrey openNewTab];
+    }
+    std::string path = "/page" + base::NumberToString(i);
+    [ChromeEarlGrey loadURL:self.testServer->GetURL(path)
+                withTimeout:base::test::ios::kWaitForPageLoadTimeout];
+    [ChromeEarlGrey
+        waitForWebStateContainingText:"Content page" + base::NumberToString(i)];
+    NSString* pageTitle = [NSString stringWithFormat:@"Title page%d", i];
+    [ChromeEarlGrey waitForCurrentTabTitle:pageTitle];
+    [expectedTitles addObject:pageTitle];
+  }
+
+  [ChromeEarlGrey openNewTab];
+  [ChromeEarlGrey waitForMainTabCount:kExtraTabCount + 1];
+  OpenCoBrowse(self.testServer->GetURL(kPonyPagePath));
+  [expectedTitles addObject:kPonyPageTitle];
+
+  // Wait for the assistant to appear in its default expanded detent.
+  AssistantContainerDetent initialDetent = [self defaultExpandedDetent];
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  WaitForDetent(initialDetent);
+
+  // Focus the input plate inside the Cobrowse assistant to expand to Large
+  // and trigger auto-attachment of the active tab.
+  id<GREYMatcher> cobrowseOmniboxInitial = grey_allOf(
+      chrome_test_util::Omnibox(),
+      grey_ancestor(grey_accessibilityID(DetentIdentifier(initialDetent))),
+      nil);
+  [[EarlGrey selectElementWithMatcher:cobrowseOmniboxInitial]
+      performAction:grey_tap()];
+  WaitForDetent(AssistantContainerDetent::kLarge);
+
+  // Wait for the auto-attached tab accordion animation to finish before
+  // tapping the plus button so the delayed slide animation does not intercept
+  // the tap.
+  id<GREYMatcher> cobrowseTabsAccordion = grey_allOf(
+      grey_accessibilityID(kComposeboxTabsAccordionAccessibilityIdentifier),
+      grey_ancestor(
+          grey_accessibilityID(kAssistantContainerDetentLargeIdentifier)),
+      grey_sufficientlyVisible(), nil);
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:cobrowseTabsAccordion
+                                  timeout:base::test::ios::
+                                              kWaitForPageLoadTimeout];
+  [ChromeEarlGrey
+      waitForUIElementToDisappearWithMatcher:cobrowseTabsAccordion
+                                     timeout:base::test::ios::
+                                                 kWaitForPageLoadTimeout];
+
+  // Open the Tab Picker and select all 8 extra tabs (9 tabs total including
+  // pony).
+  OpenComposeboxTabPicker();
+
+  // Ensure the current selected tab is visible as the tab picker requires to
+  // scroll to the bottom on iPad to see the current tab.
+  NSError* error = nil;
+  [[EarlGrey selectElementWithMatcher:TabWithTitle(kPonyPageTitle)]
+      assertWithMatcher:grey_sufficientlyVisible()
+                  error:&error];
+  if (error) {
+    [[EarlGrey selectElementWithMatcher:
+                   grey_accessibilityID(
+                       kTabPickerCollectionViewAccessibilityIdentifier)]
+        performAction:grey_scrollToContentEdge(kGREYContentEdgeBottom)];
+    [[EarlGrey selectElementWithMatcher:TabWithTitle(kPonyPageTitle)]
+        assertWithMatcher:grey_sufficientlyVisible()];
+  }
+
+  for (int i = kExtraTabCount; i >= 1; --i) {
+    SelectTabInTabPickerWithTitle(
+        [NSString stringWithFormat:@"Title page%d", i]);
+  }
+  [[EarlGrey
+      selectElementWithMatcher:chrome_test_util::NavigationBarDoneButton()]
+      performAction:grey_tap()];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:
+                      grey_accessibilityID(
+                          kTabPickerCollectionViewAccessibilityIdentifier)];
+  // Extracting Rich APC and encoding full-screen snapshots across 8 tabs can
+  // exceed the single-page 20s timeout on 13-inch iPad simulators under load.
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:cobrowseTabsAccordion
+                                                 timeout:base::Seconds(60)];
+
+  // Verify that all 9 shared tabs appear in the Shared Tabs sheet when
+  // scrolling.
+  VerifySharedTabs(expectedTitles, @[],
+                   /*dismissAfterVerification=*/YES);
+}
+
+// Tests that an allowed subframe inside the Co-browse sheet cannot open a new
+// tab without a user tap, while a subsequent user tap on an HTTP link opens a
+// new tab without leaking the AIM query URL in the Referer header.
+- (void)testCobrowseSheetBlocksUnrequestedSubframePopup {
+  [ChromeEarlGrey loadURL:[self simulatedAimURLForQuery:"subframe_popup"]];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+  [ChromeEarlGrey waitForWebStateContainingText:"Fake AIM Page"];
+
+  // Tap a search result link to open `/pony.html` in a second tab and launch
+  // the Co-browse sheet. Inside the sheet, an embedded subframe immediately
+  // calls `window.open('/cobrowse_blocked_popup', '_blank')` without any user
+  // tap.
+  TapAimLink();
+  GREYAssertTrue(base::test::ios::WaitUntilConditionOrTimeout(
+                     base::test::ios::kWaitForActionTimeout,
+                     ^{
+                       return [ChromeEarlGrey mainTabCount] >= 2UL;
+                     }),
+                 @"Expected tapping search result link to open a new tab.");
+  WaitForDetent(AssistantContainerDetent::kMinimized);
+  TapGrabberAndWaitForDetent([self defaultExpandedDetent]);
+
+  // Wait for the subframe's marker text to appear in the sheet so we know the
+  // unrequested `window.open()` call has actually executed.
+  XCUIApplication* app = [[XCUIApplication alloc] init];
+  XCUIElement* sheet =
+      app.otherElements[kAssistantContainerAccessibilityIdentifier];
+  XCUIElement* popupMarker = sheet.staticTexts[@"Subframe popup attempted"];
+  GREYAssertTrue(
+      [popupMarker waitForExistenceWithTimeout:kWaitForNewWebContentTimeout
+                                                   .InSecondsF()],
+      @"Expected subframe popup script to finish running inside the sheet.");
+
+  // Verify the unrequested popup was blocked: no third tab opened and the
+  // active tab is still `/pony.html`.
+  GREYAssertEqual(2UL, [ChromeEarlGrey mainTabCount],
+                  @"Unrequested popup from Co-browse subframe should not open "
+                  @"a new tab.");
+  [ChromeEarlGrey waitForWebStateContainingText:"pony jokes"
+                                        timeout:kWaitForNewWebContentTimeout];
+
+  // Verify a genuine user tap on an HTTP link in the same sheet still opens in
+  // a new tab, and does not send the AIM query URL as a Referer header.
+  XCUIElement* safeLink = sheet.links[@"Safe link"];
+  GREYAssertTrue(
+      [safeLink
+          waitForExistenceWithTimeout:base::test::ios::kWaitForUIElementTimeout
+                                          .InSecondsF()],
+      @"Expected safe link inside Co-browse sheet.");
+  [safeLink tap];
+
+  [ChromeEarlGrey waitForMainTabCount:3];
+  GREYAssertNil(
+      [ChromeEarlGrey
+          waitForPageToFinishLoadingWithTimeout:kWaitForNewWebContentTimeout],
+      @"Timed out waiting for new tab to finish loading.");
+  [ChromeEarlGrey waitForWebStateContainingText:"Referer: none"
+                                        timeout:kWaitForNewWebContentTimeout];
+}
+
+// Tests that calling `window.open('chrome://version', '_blank')` from a user
+// tap inside the Co-browse sheet does not open a new tab, while a subsequent
+// user tap on an HTTP link opens in a new tab.
+- (void)testCobrowseSheetDropsDisallowedSchemeNewTabRequest {
+  [ChromeEarlGrey loadURL:[self simulatedAimURLForQuery:"disallowed_scheme"]];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+  [ChromeEarlGrey waitForWebStateContainingText:"Fake AIM Page"];
+
+  TapAimLink();
+  [ChromeEarlGrey waitForMainTabCount:2];
+  GREYAssertNil(
+      [ChromeEarlGrey
+          waitForPageToFinishLoadingWithTimeout:kWaitForNewWebContentTimeout],
+      @"Timed out waiting for second tab to finish loading.");
+  [ChromeEarlGrey waitForWebStateContainingText:"pony jokes"
+                                        timeout:kWaitForNewWebContentTimeout];
+  WaitForDetent(AssistantContainerDetent::kMinimized);
+  TapGrabberAndWaitForDetent([self defaultExpandedDetent]);
+
+  XCUIApplication* app = [[XCUIApplication alloc] init];
+  XCUIElement* sheet =
+      app.otherElements[kAssistantContainerAccessibilityIdentifier];
+  XCUIElement* internalButton = sheet.buttons[@"Open internal page"];
+  GREYAssertTrue(
+      [internalButton waitForExistenceWithTimeout:kWaitForNewWebContentTimeout
+                                                      .InSecondsF()],
+      @"Expected chrome:// button inside Co-browse sheet.");
+  [internalButton tap];
+
+  // Wait for the button's click handler to finish running `window.open()`, then
+  // verify that `chrome://version` did not open in a new tab and the sheet
+  // remained expanded.
+  XCUIElement* attemptMarker = sheet.staticTexts[@"Internal page attempted"];
+  GREYAssertTrue(
+      [attemptMarker
+          waitForExistenceWithTimeout:base::test::ios::kWaitForUIElementTimeout
+                                          .InSecondsF()],
+      @"Expected chrome:// window.open handler to finish running.");
+  GREYAssertEqual(2UL, [ChromeEarlGrey mainTabCount],
+                  @"Disallowed chrome:// window.open in Co-browse sheet should "
+                  @"not open a new tab.");
+  [ChromeEarlGrey waitForWebStateContainingText:"pony jokes"];
+  WaitForDetent([self defaultExpandedDetent]);
+
+  // Verify tapping a legitimate HTTP link in the same sheet still opens a new
+  // tab, confirming the sheet was interactive.
+  XCUIElement* safeLink = sheet.links[@"Safe link"];
+  GREYAssertTrue(
+      [safeLink
+          waitForExistenceWithTimeout:base::test::ios::kWaitForUIElementTimeout
+                                          .InSecondsF()],
+      @"Expected safe link inside Co-browse sheet.");
+  [safeLink tap];
+
+  [ChromeEarlGrey waitForMainTabCount:3];
+  GREYAssertNil(
+      [ChromeEarlGrey
+          waitForPageToFinishLoadingWithTimeout:kWaitForNewWebContentTimeout],
+      @"Timed out waiting for new tab to finish loading.");
+  [ChromeEarlGrey waitForWebStateContainingText:"chromium logo"
+                                        timeout:kWaitForNewWebContentTimeout];
+}
+
+@end
+
+#pragma mark - Bottom Omnibox Tests
+
+// Test suite for Assistant AIM with bottom omnibox enabled. Inherits all tests
+// from `AssistantAIMTestCase`.
+@interface AssistantAIMBottomOmniboxTestCase : AssistantAIMTestCase
+@end
+
+@implementation AssistantAIMBottomOmniboxTestCase
+
++ (NSArray*)testInvocations {
+  if (![ChromeEarlGrey isBottomOmniboxAvailable]) {
+    return @[];
+  }
+  return [super testInvocations];
+}
+
+- (void)setUp {
+  [super setUp];
+  [ChromeEarlGrey setBoolValue:YES
+             forLocalStatePref:omnibox::kIsOmniboxInBottomPosition];
+  GREYWaitForAppToIdle(@"App failed to idle");
+  [self addTeardownBlock:^{
+    [ChromeEarlGrey
+        resetDataForLocalStatePref:omnibox::kIsOmniboxInBottomPosition];
+  }];
+}
+
+@end
+
+#pragma mark - Landscape Tests
+
+// Test suite for Assistant AIM in landscape orientation. Inherits all tests
+// from `AssistantAIMTestCase`.
+@interface AssistantAIMLandscapeTestCase : AssistantAIMTestCase
+@end
+
+@implementation AssistantAIMLandscapeTestCase
+
+- (AssistantContainerDetent)defaultExpandedDetent {
+  return [ChromeEarlGrey isIPadIdiom] ? AssistantContainerDetent::kMedium
+                                      : AssistantContainerDetent::kLarge;
+}
+
+- (void)setUp {
+  [super setUp];
+  [self addTeardownBlock:^{
+    [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationPortrait
+                                     error:nil];
+  }];
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationLandscapeLeft
+                                   error:nil];
+}
+
+- (void)coldStartApp {
+  // Clean shutdown backgrounds the app to portrait-only `SpringBoard` first.
+  // Without rotating beforehand, that orientation change causes
+  // `gracefulTerminate` to time out and hard-kill the app before background
+  // prefs are saved.
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationPortrait
+                                   error:nil];
+  [super coldStartApp];
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationLandscapeLeft
+                                   error:nil];
+}
+
+// Tests that opening the assistant in portrait, rotating to landscape, and
+// rotating back to portrait transitions the assistant from Medium to Large
+// detent and preserves the Large detent on iPhone.
+- (void)testRotateFromPortraitToLandscape {
+  if ([ChromeEarlGrey isIPadIdiom]) {
+    EARL_GREY_TEST_SKIPPED(
+        @"Compact-height landscape detent change applies to iPhone.");
+  }
+
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationPortrait
+                                   error:nil];
+
+  OpenCoBrowse(self.defaultURL);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:CloseButton()];
+  WaitForDetent(AssistantContainerDetent::kMedium);
+
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationLandscapeLeft
+                                   error:nil];
+  WaitForDetent(AssistantContainerDetent::kLarge);
+
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationPortrait
+                                   error:nil];
+  WaitForDetent(AssistantContainerDetent::kLarge);
 }
 
 @end

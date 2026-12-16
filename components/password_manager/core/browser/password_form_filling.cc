@@ -185,7 +185,7 @@ LikelyFormFilling SendFillInformationToRenderer(
                                    observed_form.IsSingleUsername();
       if (is_sign_in_form &&
           password_manager_util::ShouldShowTrustedVaultErrorInAutofill(
-              client)) {
+              client, driver)) {
         should_show_popup_without_passwords = true;
       } else {
         const url::Origin origin =
@@ -270,7 +270,7 @@ LikelyFormFilling SendFillInformationToRenderer(
         WaitForUsernameReason::kAcceptsWebAuthnCredentials;
   } else if (observed_form.IsSingleUsername()) {
     wait_for_username_reason = WaitForUsernameReason::kSingleUsernameForm;
-  } else if (client->IsActorTaskActive()) {
+  } else if (client->HasActorTaskOnTab()) {
     wait_for_username_reason = WaitForUsernameReason::kActorTaskOngoing;
   } else if (client->IsPasswordChangeOngoing() ||
              IsEligibleForPasswordChange(client, preferred_match)) {

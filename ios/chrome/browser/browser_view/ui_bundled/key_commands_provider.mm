@@ -27,12 +27,14 @@
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state_observer.h"
+#import "ios/chrome/browser/shared/coordinator/scene/state/incognito_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/public/commands/bookmarks_commands.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
+#import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
 #import "ios/chrome/browser/shared/public/commands/find_in_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/omnibox_commands.h"
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
@@ -40,6 +42,7 @@
 #import "ios/chrome/browser/shared/public/commands/reading_list_add_command.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
@@ -49,6 +52,7 @@
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/browser/tabs/model/tab_title_util.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_util.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/browser/web/model/web_navigation_browser_agent.h"
 #import "ios/chrome/browser/window_activities/model/window_activity_helpers.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -62,6 +66,17 @@
 
 using base::RecordAction;
 using base::UserMetricsAction;
+
+namespace {
+
+// Returns true if `browser` is an Incognito browser whose scene currently
+// requires authentication.
+bool IsLockedIncognitoBrowser(Browser* browser) {
+  return browser && browser->GetProfile()->IsOffTheRecord() &&
+         browser->GetSceneState().incognitoState.authenticationRequired;
+}
+
+}  // namespace
 
 @interface KeyCommandsProvider () <SceneStateObserver> {
   // The current browser object.
@@ -157,8 +172,9 @@ using base::UserMetricsAction;
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
-  // If the browser disappeared, prevent any command handling.
-  if (!_browser) {
+  // If the browser disappeared or Incognito content is locked, prevent any
+  // command handling.
+  if (!_browser || IsLockedIncognitoBrowser(_browser.get())) {
     return NO;
   }
 
@@ -193,15 +209,19 @@ using base::UserMetricsAction;
     }
     return canPerformForward;
   }
+  if (sel_isEqual(action, @selector(keyCommand_reload))) {
+    return self.tabsCount > 0 && self.navigationAgent->CanReload();
+  }
+  if (sel_isEqual(action, @selector(keyCommand_stop))) {
+    return self.tabsCount > 0 && self.navigationAgent->CanStopLoading();
+  }
   if (sel_isEqual(action, @selector(keyCommand_showHistory))) {
     return !_browser->GetProfile()->IsOffTheRecord() && self.tabsCount > 0;
   }
   if (sel_isEqual(action, @selector(keyCommand_openLocation)) ||
       sel_isEqual(action, @selector(keyCommand_closeTab)) ||
       sel_isEqual(action, @selector(keyCommand_showBookmarks)) ||
-      sel_isEqual(action, @selector(keyCommand_reload)) ||
       sel_isEqual(action, @selector(keyCommand_voiceSearch)) ||
-      sel_isEqual(action, @selector(keyCommand_stop)) ||
       sel_isEqual(action, @selector(keyCommand_showHelp)) ||
       sel_isEqual(action, @selector(keyCommand_showDownloads)) ||
       sel_isEqual(action, @selector(keyCommand_select1)) ||
@@ -269,6 +289,10 @@ using base::UserMetricsAction;
 // Changes the title to display the most appropriate string in the shortcut
 // menu.
 - (void)validateCommand:(UICommand*)command {
+  if (!_browser || IsLockedIncognitoBrowser(_browser.get())) {
+    [super validateCommand:command];
+    return;
+  }
   NSString* newTitle;
   if (command.action == @selector(keyCommand_find)) {
     newTitle = l10n_util::GetNSStringWithFixup(IDS_IOS_KEYBOARD_FIND_IN_PAGE);
@@ -469,7 +493,8 @@ using base::UserMetricsAction;
   [LayoutGuideCenterForBrowser(_browser.get())
       referenceView:nil
           underName:kVoiceSearchButtonGuide];
-  [_browserCoordinatorHandler startVoiceSearch];
+  [_voiceSearchHandler
+      startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kOther];
 }
 
 - (void)keyCommand_showSettings {
@@ -489,7 +514,7 @@ using base::UserMetricsAction;
 
 - (void)keyCommand_showDownloads {
   RecordAction(UserMetricsAction("MobileKeyCommandShowDownloads"));
-  [_browserCoordinatorHandler showDownloadsFolder];
+  [_downloadListHandler showDownloadList];
 }
 
 - (void)keyCommand_select1 {
@@ -618,7 +643,7 @@ using base::UserMetricsAction;
 }
 
 - (BOOL)isEditingText {
-  UIResponder* firstResponder = GetFirstResponder();
+  UIResponder* firstResponder = GetFirstResponderView();
   return [firstResponder isKindOfClass:[UITextField class]] ||
          [firstResponder isKindOfClass:[UITextView class]] || _keyboardVisible;
 }

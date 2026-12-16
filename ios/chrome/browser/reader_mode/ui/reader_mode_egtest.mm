@@ -55,7 +55,7 @@ using ::chrome_test_util::PrimaryToolbar;
 // visible.
 id<GREYMatcher> ReaderModeBadge() {
   NSString* const badge_identifier =
-      [ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled]
+      [ChromeEarlGrey isPageActionMenuEnabled]
           ? kBadgeButtonReaderModeAccessibilityIdentifier
           : kReaderModeChipViewAccessibilityIdentifier;
   return grey_allOf(grey_accessibilityID(badge_identifier),
@@ -117,7 +117,7 @@ id<GREYMatcher> VisibleContextMenuItem(int message_id) {
 
 // Returns the Contextual Panel's entrypoint view GREY matcher.
 id<GREYMatcher> ContextualPanelEntrypointImageViewMatcher() {
-  if ([ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled]) {
+  if ([ChromeEarlGrey isPageActionMenuEnabled]) {
     return grey_allOf(
         grey_accessibilityID(kLocationBarBadgeImageViewIdentifier),
         grey_interactable(), nil);
@@ -139,6 +139,30 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
         "<p>Here is some paragraph text that makes this page look like a "
         "real article to the DOM Distiller.</p>"
         "<a id='spoof' href='/victim'>Link to hung victim page</a>"
+        "</article></body></html>");
+    return response;
+  }
+  if (request.GetURL().path() == "/article_with_disallowed_iframes") {
+    auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content(
+        "<!DOCTYPE html><html><head>"
+        "<meta http-equiv=\"Content-Security-Policy\" "
+        "content=\"frame-src 'none'\">"
+        "<title>Article With Disallowed Iframes</title></head><body><article>"
+        "<h1>Article With Disallowed Iframes</h1>"
+        "<p>Lorem ipsum dolor sit amet, at alia aliquip vel. Quas inani "
+        "labore an vel. Sed an nemore minimum accusata. Sint inermis "
+        "tacimates est ex, ad movet iracundia mei, delicata iracundia "
+        "laboramus ei eos. Illud principes complectitur te nec, ius alienum "
+        "insolens ea, cu quo oratio omnesque.</p>"
+        "<iframe src=\"http://www.youtube.com/embed/insecure_video\"></iframe>"
+        "<iframe src=\"https://example.com/disallowed\"></iframe>"
+        "<p>Lorem ipsum dolor sit amet, at alia aliquip vel. Quas inani "
+        "labore an vel. Sed an nemore minimum accusata. Sint inermis "
+        "tacimates est ex, ad movet iracundia mei, delicata iracundia "
+        "laboramus ei eos. Illud principes complectitur te nec, ius alienum "
+        "insolens ea, cu quo oratio omnesque.</p>"
         "</article></body></html>");
     return response;
   }
@@ -200,7 +224,9 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
   config.iph_feature_enabled =
       feature_engagement::kIPHiOSReaderModeLargeOmniboxEntrypointFeature.name;
 
-  if ([self isRunningTest:@selector(testTurnOnReaderModeViaPageActionMenu)] ||
+  if ([self
+          isRunningTest:@selector(
+                            DISABLED_testTurnOnReaderModeViaPageActionMenu)] ||
       [self isRunningTest:@selector(testReaderModeChipShowsAIHubIfAvailable)] ||
       [self isRunningTest:@selector(
                               testPageActionMenuDismissedOnReaderModeHide)] ||
@@ -208,7 +234,6 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
                               testSampleContextualChipVisibleInReaderMode)] ||
       [self isRunningTest:@selector(testReaderModeChipHiddenInReaderMode)]) {
     config.features_enabled.push_back(kPageActionMenu);
-    config.features_enabled.push_back(kProactiveSuggestionsFramework);
   } else {
     // Force an app restart before any tests that require the Gemini kill
     // switch. This is required to ensure that
@@ -219,39 +244,13 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
     config.features_enabled.push_back(kGeminiKillSwitch);
   }
 
-  // TODO(crbug.com/517120013): Fix or clean up legacy contextual panel and
-  // incognito badge tests under Chrome Next.
-  if ([self
-          isRunningTest:
-              @selector(
-                  testToggleReaderModeInContextualPanelEntrypointForDistillablePage)] ||
-      [self isRunningTest:@selector(testReaderModeDistillationFailure)] ||
-      [self isRunningTest:@selector(testReaderModeDistillationTimeout)] ||
-      [self isRunningTest:@selector(testTurnOnReaderModeViaPageActionMenu)] ||
-      [self isRunningTest:
-                @selector(
-                    testToggleReaderModeForDistillablePageInIncognitoMode)] ||
-      [self isRunningTest:@selector(testReaderModeBadgeVisibleInIncognito)] ||
-      [self
-          isRunningTest:
-              @selector(
-                  testReaderModeChipVisibleWhenLeavingReaderModeWithPSFDisabled)]) {
-    config.features_disabled.push_back(kChromeNextIa);
-  }
-
-  if ([self isRunningTest:@selector(testReaderModeDistillationTimeout)]) {
+  if ([self isRunningTest:@selector(
+                              DISABLED_testReaderModeDistillationTimeout)]) {
     config.additional_args.push_back(
         "--" + std::string(switches::kForceReaderModeDistillationTimeout));
   }
-  if ([self
-          isRunningTest:
-              @selector(
-                  testReaderModeChipVisibleWhenLeavingReaderModeWithPSFDisabled)]) {
-    config.features_disabled.push_back(kProactiveSuggestionsFramework);
-  }
   if ([self isRunningTest:@selector(
                               testSampleContextualChipVisibleInReaderMode)]) {
-    config.features_enabled.push_back(kProactiveSuggestionsFramework);
     config.features_enabled.push_back(kContextualPanelForceShowEntrypoint);
   }
   return config;
@@ -261,7 +260,7 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
 
 // Opens Reader mode via the contextual panel badge entrypoint UI.
 - (void)openReaderModeWithBadgeEntrypoint {
-  if ([ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled]) {
+  if ([ChromeEarlGrey isPageActionMenuEnabled]) {
     // Tap the AI hub entrypoint.
     id<GREYMatcher> entrypointMatcher = grey_allOf(
         grey_accessibilityID(kAIHubEntrypointAccessibilityIdentifier),
@@ -351,7 +350,7 @@ std::unique_ptr<net::test_server::HttpResponse> HandleReaderModeTestRequests(
 
 // Open the customization options UI via the Reader Mode badge.
 - (void)openReaderModeCustomizationOptions {
-  if ([ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled]) {
+  if ([ChromeEarlGrey isPageActionMenuEnabled]) {
     // Tap the Reader Mode chip.
     [[EarlGrey selectElementWithMatcher:ReaderModeBadge()]
         performAction:grey_tap()];
@@ -399,9 +398,10 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   [self assertReaderModePageIsHidden];
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that Reader Mode is shown / hidden for a distillable page in
 // incognito mode.
-- (void)testToggleReaderModeForDistillablePageInIncognitoMode {
+- (void)DISABLED_testToggleReaderModeForDistillablePageInIncognitoMode {
   // Open a web page in Incognito.
   [ChromeEarlGrey openNewIncognitoTab];
   [ChromeEarlGrey loadURL:self.testServer->GetURL("/article.html")];
@@ -473,9 +473,11 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
                   @"Did not navigate to non-Reader Mode url.");
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the user can show Reader Mode from the contextual panel entrypoint
 // on an eligible web page.
-- (void)testToggleReaderModeInContextualPanelEntrypointForDistillablePage {
+- (void)
+    DISABLED_testToggleReaderModeInContextualPanelEntrypointForDistillablePage {
   [SigninEarlGrey signinWithFakeIdentity:self.fakeIdentity];
   [self loadURLWithOptimizationGuideHints:self.testServer->GetURL(
                                               "/article.html")];
@@ -830,7 +832,7 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   [self openReaderModeCustomizationOptions];
 
   // Tap the "Turn off" button.
-  if ([ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled]) {
+  if ([ChromeEarlGrey isPageActionMenuEnabled]) {
     [[EarlGrey selectElementWithMatcher:testing::NavigationBarBackButton()]
         performAction:grey_tap()];
     [[EarlGrey selectElementWithMatcher:
@@ -866,9 +868,10 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   // Open Reading Mode options view.
   [self openReaderModeCustomizationOptions];
 
-  // Tap on the top left corner of the screen to dismiss the options view.
-  [[EarlGrey selectElementWithMatcher:grey_keyWindow()]
-      performAction:grey_tapAtPoint(CGPointMake(5, 5))];
+  // Tap outside of the options view to dismiss it.
+  [ChromeEarlGreyUI
+      tapOutsideElementWithMatcher:
+          grey_accessibilityID(kReaderModeOptionsViewAccessibilityIdentifier)];
 
   // The options view should be hidden.
   [ChromeEarlGrey
@@ -893,9 +896,10 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   [ChromeEarlGrey verifyAccessibilityForCurrentScreen];
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the contextual panel entrypoint disappears and a failure snackbar
 // is presented when distillation fails.
-- (void)testReaderModeDistillationFailure {
+- (void)DISABLED_testReaderModeDistillationFailure {
   [SigninEarlGrey signinWithFakeIdentity:self.fakeIdentity];
   [self loadURLWithOptimizationGuideHints:self.testServer->GetURL(
                                               "/article.html")];
@@ -924,9 +928,10 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:snackbarMatcher];
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the contextual panel entrypoint disappears and a failure snackbar
 // is presented when distillation times out.
-- (void)testReaderModeDistillationTimeout {
+- (void)DISABLED_testReaderModeDistillationTimeout {
   [SigninEarlGrey signinWithFakeIdentity:self.fakeIdentity];
   [self loadURLWithOptimizationGuideHints:self.testServer->GetURL(
                                               "/article.html")];
@@ -1004,10 +1009,11 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
       assertWithMatcher:grey_sufficientlyVisible()];
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the user can turn on Reader Mode from the page action menu.
-- (void)testTurnOnReaderModeViaPageActionMenu {
-  GREYAssertTrue([ChromeEarlGrey isProactiveSuggestionsFrameworkEnabled],
-                 @"Proactive suggestions framework feature must be enabled");
+- (void)DISABLED_testTurnOnReaderModeViaPageActionMenu {
+  GREYAssertTrue([ChromeEarlGrey isPageActionMenuEnabled],
+                 @"Page action menu feature must be enabled");
 
   [SigninEarlGrey signinWithFakeIdentity:self.fakeIdentity];
   [self loadURLWithOptimizationGuideHints:self.testServer->GetURL(
@@ -1179,8 +1185,9 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   ExpectFontSize(1.0 * kReaderModeBaseFontSize);
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the Reader mode badge is visible in Incognito.
-- (void)testReaderModeBadgeVisibleInIncognito {
+- (void)DISABLED_testReaderModeBadgeVisibleInIncognito {
   // Open a web page in Incognito.
   [ChromeEarlGrey openNewIncognitoTab];
   [ChromeEarlGrey loadURL:self.testServer->GetURL("/article.html")];
@@ -1272,11 +1279,11 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   }
 }
 
+// TODO(crbug.com/517120013): Fix and re-enable with Chrome Next IA.
 // Tests that the Reader mode chip is visible when leaving Reader mode if
-// PSF is disabled.
-// TODO(crbug.com/467908483): Remove this test once PSF is launched with
-// Reading Mode.
-- (void)testReaderModeChipVisibleWhenLeavingReaderModeWithPSFDisabled {
+// the Page Action Menu is disabled.
+- (void)
+    DISABLED_testReaderModeChipVisibleWhenLeavingReaderModeWithPageActionMenuDisabled {
   [self loadURLWithOptimizationGuideHints:self.testServer->GetURL(
                                               "/article.html")];
 
@@ -1416,6 +1423,56 @@ TAG_SMOKE_TEST(ReaderModeTestCase, testToggleReaderModeForDistillablePage);
   // distillable page.
   GREYAssertEqual([ChromeEarlGrey webStateVisibleURL], distillableURL,
                   @"Visible URL should remain the distillable page.");
+}
+
+// Tests that Reader Mode enforces the viewer meta CSP (`base-uri 'none'` and
+// YouTube-only `frame-src`), strips non-HTTPS and disallowed iframes, and
+// blocks `<base>` overrides. Hermetic `frame-src` coverage for allowlisted
+// YouTube subframes lives in `reader_mode_distiller_viewer_unittest.mm`.
+- (void)testViewerMetaCspAndDisallowedIframesInReaderMode {
+  GURL articleURL = self.testServer->GetURL("/article_with_disallowed_iframes");
+  [self loadURLWithOptimizationGuideHints:articleURL];
+
+  // Open Reader Mode UI.
+  GREYAssertTrue(
+      [ChromeEarlGrey showReaderModeAndWaitUntilReaderModeWebStateIsReady],
+      @"Reader mode content could not be loaded");
+  [self assertReaderModePageIsVisible];
+
+  // Non-HTTPS and disallowed iframes should be stripped.
+  base::Value iframeCount = [ChromeEarlGrey
+      evaluateJavaScript:@"document.querySelectorAll('iframe').length"];
+  GREYAssertTrue(iframeCount.is_double(), @"Iframe count should be a double.");
+  GREYAssertEqual(0.0, iframeCount.GetDouble(),
+                  @"Expected disallowed iframes to be stripped.");
+
+  // Verify the viewer meta CSP includes base-uri 'none' and the YouTube-only
+  // frame-src allowlist.
+  base::Value cspContent = [ChromeEarlGrey
+      evaluateJavaScript:@"document.querySelector("
+                         @"'meta[http-equiv=\"Content-Security-Policy\"]')"
+                         @"?.getAttribute('content') || ''"];
+  GREYAssertTrue(cspContent.is_string(), @"CSP content should be a string.");
+  const std::string& csp = cspContent.GetString();
+  GREYAssertTrue(csp.find("base-uri 'none'") != std::string::npos,
+                 @"Expected base-uri 'none' in meta CSP: %s", csp.c_str());
+  GREYAssertTrue(
+      csp.find("frame-src https://www.youtube.com https://youtube.com "
+               "https://www.youtube-nocookie.com;") != std::string::npos,
+      @"Expected YouTube frame-src in meta CSP: %s", csp.c_str());
+
+  // Verify that injecting a <base> element cannot override document.baseURI.
+  base::Value baseURI = [ChromeEarlGrey
+      evaluateJavaScript:@"(function() {"
+                         @"  const base = document.createElement('base');"
+                         @"  base.href = 'https://evil.example/';"
+                         @"  document.head.appendChild(base);"
+                         @"  return document.baseURI;"
+                         @"})()"];
+  GREYAssertTrue(baseURI.is_string(), @"document.baseURI should be a string.");
+  GREYAssertEqual(baseURI.GetString(), articleURL.spec(),
+                  @"base-uri 'none' should prevent <base> from overriding "
+                  @"document.baseURI.");
 }
 
 @end

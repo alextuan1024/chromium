@@ -6,7 +6,6 @@ include_rules = [
   "+ios/chrome/browser/autocomplete/model/autocomplete_scheme_classifier_impl.h",
   "+ios/chrome/browser/badges/ui_bundled",
   "+ios/chrome/browser/cobrowse/model/cobrowse_context.h",
-  "+ios/chrome/browser/composebox/coordinator",
   "+ios/chrome/browser/composebox/menu/coordinator",
   "+ios/chrome/browser/composebox/public",
   "+ios/chrome/browser/content_suggestions/ui/content_suggestions_collection_utils.h",
@@ -17,6 +16,7 @@ include_rules = [
   "+ios/chrome/browser/drag_and_drop/model",
   "+ios/chrome/browser/feature_engagement/model/tracker_factory.h",
   "+ios/chrome/browser/fullscreen/model",
+  "+ios/chrome/browser/fullscreen/public/fullscreen_metrics.h",
   "+ios/chrome/browser/fullscreen/ui_bundled",
   "+ios/chrome/browser/infobars/model/infobar_metrics_recorder.h",
   "+ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h",
@@ -35,8 +35,6 @@ include_rules = [
   "+ios/chrome/browser/menu/public",
   "+ios/chrome/browser/menu/ui_bundled",
   "+ios/chrome/browser/ntp/model",
-  "+ios/chrome/browser/ntp/ui_bundled/new_tab_page_util.h",
-  "+ios/chrome/browser/omnibox/coordinator",
   "+ios/chrome/browser/omnibox/model",
   "+ios/chrome/browser/omnibox/public",
   "+ios/chrome/browser/omnibox/ui",
@@ -51,6 +49,11 @@ include_rules = [
   "+ios/chrome/browser/sync/model/send_tab_to_self_sync_service_factory.h",
   "+ios/chrome/browser/toolbar/legacy/ui_bundled/public/toolbar_type.h",
   "+ios/chrome/browser/url_loading/model",
-  "+ios/chrome/browser/web/model/web_navigation_util.h",
   # keep-sorted end
 ]
+
+specific_include_rules = {
+  "^location_bar_view_controller\\.mm": [
+    "+ios/chrome/browser/voice/model/voice_search_metrics_constants.h",
+  ],
+}

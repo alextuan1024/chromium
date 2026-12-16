@@ -90,12 +90,14 @@
 #include "ash/wm/splitview/split_view_types.h"
 #include "ash/wm/splitview/split_view_utils.h"
 #include "ash/wm/tablet_mode/tablet_mode_controller_test_api.h"
+#include "ash/wm/window_pin_util.h"
 #include "ash/wm/window_state.h"
 #include "ash/wm/window_util.h"
 #include "ash/wm/wm_event.h"
 #include "ash/wm/workspace/backdrop_controller.h"
 #include "ash/wm/workspace/workspace_layout_manager.h"
 #include "ash/wm/workspace_controller.h"
+#include "base/command_line.h"
 #include "base/i18n/rtl.h"
 #include "base/i18n/test/scoped_rtl_for_testing.h"
 #include "base/memory/raw_ptr.h"
@@ -172,6 +174,7 @@
 #include "ui/wm/core/decoration_controller.h"
 #include "ui/wm/core/window_modality_controller.h"
 #include "ui/wm/core/window_util.h"
+#include "ui/wm/public/activation_change_observer.h"
 
 namespace ash {
 
@@ -1213,6 +1216,73 @@ TEST_P(DesksTest, WindowActivation) {
   // Moved windows can still be activated.
   EXPECT_TRUE(wm::CanActivateWindow(win3.get()));
   EXPECT_TRUE(wm::CanActivateWindow(win4.get()));
+}
+
+TEST_P(DesksTest, NoDeskSwitchOnWindowActivationWhilePinned) {
+  std::unique_ptr<aura::Window> win1 =
+      CreateWindowWithAppType(AppType::SYSTEM_APP, {250, 100});
+  auto* controller = DesksController::Get();
+  NewDesk();
+  ASSERT_EQ(2u, controller->desks().size());
+  const Desk* desk_1 = controller->GetDeskAtIndex(0);
+  const Desk* desk_2 = controller->GetDeskAtIndex(1);
+
+  ActivateDesk(desk_2);
+  std::unique_ptr<aura::Window> win2 =
+      CreateWindowWithAppType(AppType::SYSTEM_APP, {250, 100});
+  ASSERT_TRUE(DoesActiveDeskContainWindow(win2.get()));
+
+  ActivateDesk(desk_1);
+  ASSERT_EQ(desk_1, controller->active_desk());
+  wm::ActivateWindow(win1.get());
+  ASSERT_EQ(win1.get(), window_util::GetActiveWindow());
+
+  PinWindow(win1.get(), /*trusted=*/true);
+  ASSERT_TRUE(WindowState::Get(win1.get())->IsPinned());
+
+  // Activating a window on another desk must be refused without starting a
+  // desk-switch animation or stealing activation from the pinned window.
+  EXPECT_FALSE(wm::CanActivateWindow(win2.get()));
+  wm::ActivateWindow(win2.get());
+  EXPECT_FALSE(controller->AreDesksBeingModified());
+  EXPECT_EQ(desk_1, controller->GetTargetActiveDesk());
+  EXPECT_EQ(win1.get(), window_util::GetActiveWindow());
+
+  // Also invoke `OnWindowActivating()` directly to cover its guard even if
+  // activation is not blocked earlier by `AshFocusRules::CanActivateWindow()`.
+  controller->OnWindowActivating(
+      wm::ActivationChangeObserver::ActivationReason::ACTIVATION_CLIENT,
+      win2.get(), win1.get());
+  EXPECT_FALSE(controller->AreDesksBeingModified());
+  EXPECT_EQ(desk_1, controller->GetTargetActiveDesk());
+
+  UnpinWindow(win1.get());
+  ASSERT_FALSE(WindowState::Get(win1.get())->IsPinned());
+
+  EXPECT_TRUE(wm::CanActivateWindow(win2.get()));
+  {
+    DeskSwitchAnimationWaiter waiter;
+    wm::ActivateWindow(win2.get());
+    waiter.Wait();
+  }
+  EXPECT_EQ(desk_2, controller->active_desk());
+  EXPECT_EQ(win2.get(), window_util::GetActiveWindow());
+
+  // Pinning a window on an inactive desk and then activating it must still
+  // switch to the pinned window's desk.
+  ActivateDesk(desk_1);
+  ASSERT_EQ(desk_1, controller->active_desk());
+  PinWindow(win2.get(), /*trusted=*/true);
+  ASSERT_TRUE(WindowState::Get(win2.get())->IsPinned());
+  EXPECT_TRUE(wm::CanActivateWindow(win2.get()));
+  {
+    DeskSwitchAnimationWaiter waiter;
+    wm::ActivateWindow(win2.get());
+    waiter.Wait();
+  }
+  EXPECT_EQ(desk_2, controller->active_desk());
+  EXPECT_EQ(win2.get(), window_util::GetActiveWindow());
+  UnpinWindow(win2.get());
 }
 
 TEST_P(DesksTest, ActivateDeskFromOverview) {
@@ -11425,7 +11495,19 @@ TEST_P(DesksAcceleratorsTest, DeskSwitchScreenshotMetricsRecording) {
                                      true, 2);
 }
 
-TEST_P(DesksTest, DeskCreationBlockedDuringKioskSession) {
+// TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(), and remove
+// this fixture. The test adds a kiosk user to UserManager after the default
+// user's login.
+class DesksLegacyLoginTest : public DesksTest {
+ public:
+  // AshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    DesksTest::SetUpInitParams(init_params);
+    init_params.use_legacy_login = true;
+  }
+};
+
+TEST_P(DesksLegacyLoginTest, DeskCreationBlockedDuringKioskSession) {
   // Enter Kiosk session.
   auto& user_session = ash_test_helper()->user_session_test_environment();
   const user_manager::User* kiosk_user = user_session.AddKioskChromeAppUser(
@@ -11487,6 +11569,14 @@ constexpr DeskButtonTestParams kDeskButtonTestParamCombinations[] = {
 INSTANTIATE_TEST_SUITE_P(
     All,
     DesksTest,
+    ValuesIn(kTestCombinations),
+    [](const testing::TestParamInfo<DesksTestParams>& info) {
+      return GetTestSuffix(info.param);
+    });
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    DesksLegacyLoginTest,
     ValuesIn(kTestCombinations),
     [](const testing::TestParamInfo<DesksTestParams>& info) {
       return GetTestSuffix(info.param);

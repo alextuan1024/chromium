@@ -60,6 +60,7 @@ class DebugSink {
   struct CloseRequest {
     std::string reason;
   };
+  struct AudioStreamEnd {};
   using ClientFrame = std::variant<SetupRequest,
                                    AudioInput,
                                    TextInput,
@@ -67,7 +68,8 @@ class DebugSink {
                                    ToolsetUpdate,
                                    ToolCallResponse,
                                    PlaybackStatus,
-                                   CloseRequest>;
+                                   CloseRequest,
+                                   AudioStreamEnd>;
 
   // The frames the server sends, one type per kind of frame (ServerFrame).
   // The server's SessionStatusResponse.
@@ -156,6 +158,10 @@ class DebugSink {
   virtual void OnCaptureMuted(bool muted) {}
   // The level (RMS, from 0 to 1) of a chunk of captured audio.
   virtual void OnMicLevel(float rms) {}
+  // The system's default audio output, which plays the model's replies, was
+  // muted or changed volume. `level` is from 0 to 1, or null if the device
+  // has no volume control.
+  virtual void OnOutputVolume(bool muted, std::optional<float> level) {}
 
   // From the client to the server, and the connection between them.
   virtual void OnClientFrame(const ClientFrame& frame) {}

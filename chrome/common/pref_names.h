@@ -14,8 +14,8 @@
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/common/buildflags.h"
-#include "chrome/common/pref_font_webkit_names.h"
 #include "components/compose/buildflags.h"
+#include "components/content_settings/core/common/pref_names.h"
 #include "components/offline_pages/buildflags/buildflags.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "content/public/common/buildflags.h"
@@ -129,9 +129,6 @@ inline constexpr char kImportantSitesDialogHistory[] = "important_sites_dialog";
 // This is the profile creation time.
 inline constexpr char kProfileCreationTime[] = "profile.creation_time";
 
-// Preference which stores randomly generated profile ID for LOM.
-inline constexpr char kLomProfileId[] = "private_metrics.lom.profile_id";
-
 #if BUILDFLAG(IS_WIN)
 // This is a timestamp of the last time this profile was reset by a third party
 // tool. On Windows, a third party tool may set a registry value that will be
@@ -198,14 +195,36 @@ static_assert(std::string_view(kRlzPingDelaySeconds) ==
 // absence of MIME charset specification
 inline constexpr char kDefaultCharset[] = "intl.charset_default";
 
+// Four-letter ISO 15924 script code plus NUL terminator.
+using FontScriptCode = std::array<char, 5>;
+
 // If these change, the corresponding enums in the extension API
-// experimental.fontSettings.json must also change.
+// experimental.fontSettings.json must also change. Stored inline in .rodata
+// to avoid dynamic ELF relocations.
 inline constexpr auto kWebKitScriptsForFontFamilyMaps =
-    std::to_array<const char*>({
-#define EXPAND_SCRIPT_FONT(x, script_name) script_name,
-#include "chrome/common/pref_font_script_names-inl.h"
-        ALL_FONT_SCRIPTS("unused param")
-#undef EXPAND_SCRIPT_FONT
+    std::to_array<FontScriptCode>({
+        {"Afak"}, {"Arab"}, {"Aran"}, {"Armi"}, {"Armn"}, {"Avst"}, {"Bali"},
+        {"Bamu"}, {"Bass"}, {"Batk"}, {"Beng"}, {"Blis"}, {"Bopo"}, {"Brah"},
+        {"Brai"}, {"Bugi"}, {"Buhd"}, {"Cakm"}, {"Cans"}, {"Cari"}, {"Cham"},
+        {"Cher"}, {"Cirt"}, {"Copt"}, {"Cprt"}, {"Cyrl"}, {"Cyrs"}, {"Deva"},
+        {"Dsrt"}, {"Dupl"}, {"Egyd"}, {"Egyh"}, {"Egyp"}, {"Elba"}, {"Ethi"},
+        {"Geor"}, {"Geok"}, {"Glag"}, {"Goth"}, {"Gran"}, {"Grek"}, {"Gujr"},
+        {"Guru"}, {"Hang"}, {"Hani"}, {"Hano"}, {"Hans"}, {"Hant"}, {"Hebr"},
+        {"Hluw"}, {"Hmng"}, {"Hung"}, {"Inds"}, {"Ital"}, {"Java"}, {"Jpan"},
+        {"Jurc"}, {"Kali"}, {"Khar"}, {"Khmr"}, {"Khoj"}, {"Knda"}, {"Kpel"},
+        {"Kthi"}, {"Lana"}, {"Laoo"}, {"Latf"}, {"Latg"}, {"Latn"}, {"Lepc"},
+        {"Limb"}, {"Lina"}, {"Linb"}, {"Lisu"}, {"Loma"}, {"Lyci"}, {"Lydi"},
+        {"Mand"}, {"Mani"}, {"Maya"}, {"Mend"}, {"Merc"}, {"Mero"}, {"Mlym"},
+        {"Moon"}, {"Mong"}, {"Mroo"}, {"Mtei"}, {"Mymr"}, {"Narb"}, {"Nbat"},
+        {"Nkgb"}, {"Nkoo"}, {"Nshu"}, {"Ogam"}, {"Olck"}, {"Orkh"}, {"Orya"},
+        {"Osma"}, {"Palm"}, {"Perm"}, {"Phag"}, {"Phli"}, {"Phlp"}, {"Phlv"},
+        {"Phnx"}, {"Plrd"}, {"Prti"}, {"Rjng"}, {"Roro"}, {"Runr"}, {"Samr"},
+        {"Sara"}, {"Sarb"}, {"Saur"}, {"Sgnw"}, {"Shaw"}, {"Shrd"}, {"Sind"},
+        {"Sinh"}, {"Sora"}, {"Sund"}, {"Sylo"}, {"Syrc"}, {"Syre"}, {"Syrj"},
+        {"Syrn"}, {"Tagb"}, {"Takr"}, {"Tale"}, {"Talu"}, {"Taml"}, {"Tang"},
+        {"Tavt"}, {"Telu"}, {"Teng"}, {"Tfng"}, {"Tglg"}, {"Thaa"}, {"Thai"},
+        {"Tibt"}, {"Tirh"}, {"Ugar"}, {"Vaii"}, {"Visp"}, {"Wara"}, {"Wole"},
+        {"Xpeo"}, {"Xsux"}, {"Yiii"}, {"Zmth"}, {"Zsym"}, {"Zyyy"},
     });
 
 inline constexpr size_t kWebKitScriptsForFontFamilyMapsLength =
@@ -215,16 +234,18 @@ inline constexpr size_t kWebKitScriptsForFontFamilyMapsLength =
 // in pref_names_util.cc and the pref format in font_settings_api.cc must also
 // change.
 inline constexpr char kWebKitStandardFontFamilyMap[] =
-    WEBKIT_WEBPREFS_FONTS_STANDARD;
-inline constexpr char kWebKitFixedFontFamilyMap[] = WEBKIT_WEBPREFS_FONTS_FIXED;
-inline constexpr char kWebKitSerifFontFamilyMap[] = WEBKIT_WEBPREFS_FONTS_SERIF;
+    "webkit.webprefs.fonts.standard";
+inline constexpr char kWebKitFixedFontFamilyMap[] =
+    "webkit.webprefs.fonts.fixed";
+inline constexpr char kWebKitSerifFontFamilyMap[] =
+    "webkit.webprefs.fonts.serif";
 inline constexpr char kWebKitSansSerifFontFamilyMap[] =
-    WEBKIT_WEBPREFS_FONTS_SANSERIF;
+    "webkit.webprefs.fonts.sansserif";
 inline constexpr char kWebKitCursiveFontFamilyMap[] =
-    WEBKIT_WEBPREFS_FONTS_CURSIVE;
+    "webkit.webprefs.fonts.cursive";
 inline constexpr char kWebKitFantasyFontFamilyMap[] =
-    WEBKIT_WEBPREFS_FONTS_FANTASY;
-inline constexpr char kWebKitMathFontFamilyMap[] = WEBKIT_WEBPREFS_FONTS_MATH;
+    "webkit.webprefs.fonts.fantasy";
+inline constexpr char kWebKitMathFontFamilyMap[] = "webkit.webprefs.fonts.math";
 inline constexpr char kWebKitStandardFontFamilyArabic[] =
     "webkit.webprefs.fonts.standard.Arab";
 #if BUILDFLAG(IS_WIN)
@@ -561,6 +582,11 @@ inline constexpr char kVoiceTypingHotkey[] = "browser.voice_typing_hotkey";
 inline constexpr char kVoiceTypingPressAndHoldHotkey[] =
     "browser.voice_typing_press_and_hold_hotkey";
 
+// Boolean pref indicating whether Dictation should use the on-device speech
+// recognition model.
+inline constexpr char kVoiceTypingOnDeviceEnabled[] =
+    "browser.voice_typing_on_device_enabled";
+
 // Comma separated list of domain names (e.g. "google.com,school.edu").
 // When this pref is set, the user will be able to access Google Apps
 // only using an account that belongs to one of the domains from this pref.
@@ -687,10 +713,6 @@ inline constexpr char kAccessibilityFocusHighlightEnabled[] =
 inline constexpr char kOverscrollHistoryNavigationEnabled[] =
     "settings.a11y.overscroll_history_navigation";
 #endif
-
-// Whether main node annotations are enabled.
-inline constexpr char kAccessibilityMainNodeAnnotationsEnabled[] =
-    "settings.a11y.enable_main_node_annotations";
 
 // Pref indicating the page colors option the user wants. Page colors is an
 // accessibility feature that simulates forced colors mode at the browser level.
@@ -979,6 +1001,9 @@ inline constexpr char kWebRTCIPHandlingUrl[] = "webrtc.ip_handling_url";
 // post-quantum key agreement for WebRTC.
 inline constexpr char kWebRTCPostQuantumKeyAgreement[] =
     "webrtc.post_quantum_key_agreement";
+// Controls RTP header encryption (cryptex) for WebRTC.
+inline constexpr char kWebRTCRtpHeaderEncryptionEnabled[] =
+    "webrtc.rtp_header_encryption_enabled";
 // Define the WebRTCDiagnosticLogCollectionAllowedForOrigins policy that
 // controls enabling diagnostic log collection for WebRTC.
 inline constexpr char kWebRTCDiagnosticLogCollectionAllowedForOrigins[] =
@@ -1126,8 +1151,7 @@ inline constexpr char kVerticalTabsEnabled[] = "vertical_tabs.enabled";
 inline constexpr char kVerticalTabsExpandOnHoverEnabled[] =
     "vertical_tabs.expand_on_hover";
 
-// Records whether the user has enabled vertical tabs for the first time. Only
-// used for metrics reporting purposes.
+// Records whether the user has enabled vertical tabs for the first time.
 inline constexpr char kVerticalTabsEnabledFirstTime[] =
     "vertical_tabs.enabled_first_time";
 
@@ -1449,6 +1473,16 @@ inline constexpr char kScheduledRestartLastNudgeTime[] =
 // Cleared as soon as it is read after session restore.
 inline constexpr char kScheduledRestartHatsPendingSurvey[] =
     "restart.scheduled_restart_hats_pending_survey";
+
+// Integer `chrome::RestartReason` value persisted when Chrome commits to
+// restarting during shutdown. Cleared on non-restart exits and OS session end;
+// consumed on next startup.
+inline constexpr char kPendingRestartReason[] = "restart.pending_reason";
+
+// Dictionary capturing minimal metadata (previous version, clean quit flag, and
+// OS shutdown state and timestamp) when Desktop Chrome commits to shutting
+// down. Consumed on next startup.
+inline constexpr char kShutdownSnapshot[] = "shutdown.snapshot";
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 
 // Pref name for controlling presentation of promotions, including full-tab
@@ -1549,6 +1583,11 @@ inline constexpr char kNtpCollapsedSnapshotDocument[] =
 
 // Keeps track of sync promo collapsed state in the Other Devices menu.
 inline constexpr char kNtpCollapsedSyncPromo[] = "ntp.collapsed_sync_promo";
+
+// Int64 time in ms since the Unix epoch when the user last reopened an entry
+// picked from a recently closed list.
+inline constexpr char kRecentlyClosedLastReopenTimeUnixEpochMillis[] =
+    "recently_closed.last_reopen_time_unix_epoch_millis";
 #endif  // BUILDFLAG(IS_ANDROID)
 
 // Number of times the user has opened the side panel with the customize chrome
@@ -1584,8 +1623,6 @@ inline constexpr char kNtpMicrosoftFilesModuleRetryAfterTime[] =
 inline constexpr char kNtpModulesOrder[] = "NewTabPage.ModulesOrder";
 // Whether NTP modules are visible.
 inline constexpr char kNtpModulesVisible[] = "NewTabPage.ModulesVisible";
-// Whether the AI action chips are visible in the NTP.
-inline constexpr char kNtpToolChipsVisible[] = "NewTabPage.ToolChipsVisible";
 // Dictionary of number of times a module has loaded.
 inline constexpr char kNtpModulesLoadedCountDict[] =
     "NewTabPage.ModulesLoadedCountDict";
@@ -1810,17 +1847,10 @@ inline constexpr char kWebAppsPreferences[] = "web_apps.web_app_ids";
 
 #if BUILDFLAG(IS_CHROMEOS)
 // The current migration state for PWA navigation capturing on ChromeOS, stored
-// as an integer matching values in `web_app::MigrationState`. Default
-// initialized to match that on-by-default is not enabled on ChromeOS.
+// as an integer matching values in `web_app::MigrationState`. Defaults to
+// kDefaultOff, which means that the default-on migration did not run yet.
 inline constexpr char kLastNavigationCapturingMigrationState[] =
     "web_apps.last_navigation_capturing_migration_state";
-
-// A list of web app IDs that were set as the preferred app for capturing
-// supported links before migration was executed to start capturing by default.
-// Used as a backup to revert changes if the user turns off capturing by default
-// on ChromeOS.
-inline constexpr char kWebAppsPreviouslyAppSupportedLinks[] =
-    "web_apps.previously_app_supported_links";
 #endif
 
 // The default audio capture device used by the Media content setting.
@@ -2077,37 +2107,11 @@ inline constexpr char kDnsOverHttpsAutomaticModeFallbackToDoh[] =
 inline constexpr char kAdditionalDnsQueryTypesEnabled[] =
     "async_dns.additional_dns_query_types_enabled";
 
-// A pref holding the value of the policy used to explicitly allow or deny
-// access to audio capture devices.  When enabled or not set, the user is
-// prompted for device access.  When disabled, access to audio capture devices
-// is not allowed and no prompt will be shown.
-// See also kAudioCaptureAllowedUrls.
-inline constexpr char kAudioCaptureAllowed[] = "hardware.audio_capture_enabled";
 #if BUILDFLAG(IS_CHROMEOS)
 static_assert(std::string_view(kAudioCaptureAllowed) ==
               std::string_view(ash::chrome_prefs::kAudioCaptureAllowed));
-#endif  // BUILDFLAG(IS_CHROMEOS)
-
-// Holds URL patterns that specify URLs that will be granted access to audio
-// capture devices without prompt.
-inline constexpr char kAudioCaptureAllowedUrls[] =
-    "hardware.audio_capture_allowed_urls";
-
-// A pref holding the value of the policy used to explicitly allow or deny
-// access to video capture devices.  When enabled or not set, the user is
-// prompted for device access.  When disabled, access to video capture devices
-// is not allowed and no prompt will be shown.
-inline constexpr char kVideoCaptureAllowed[] = "hardware.video_capture_enabled";
-#if BUILDFLAG(IS_CHROMEOS)
 static_assert(std::string_view(kVideoCaptureAllowed) ==
               std::string_view(ash::chrome_prefs::kVideoCaptureAllowed));
-#endif  // BUILDFLAG(IS_CHROMEOS)
-
-// Holds URL patterns that specify URLs that will be granted access to video
-// capture devices without prompt.
-inline constexpr char kVideoCaptureAllowedUrls[] =
-    "hardware.video_capture_allowed_urls";
-#if BUILDFLAG(IS_CHROMEOS)
 static_assert(std::string_view(kVideoCaptureAllowedUrls) ==
               std::string_view(ash::chrome_prefs::kVideoCaptureAllowedUrls));
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -2988,6 +2992,10 @@ inline constexpr char kReadAloudPlaybackMode[] = "readaloud.playback_mode";
 inline constexpr char kReadAloudHighlightingEnabled[] =
     "readaloud.highlighting_enabled";
 
+// Boolean that specifies whether the user has opted into sharing page content
+// and URLs with Google for Read Aloud audio playback.
+inline constexpr char kReadAloudOptedIn[] = "readaloud.opted_in";
+
 // Boolean that specifies whether the ListenToThisPageEnabled policy is true or
 // not.
 inline constexpr char kListenToThisPageEnabled[] =
@@ -3081,12 +3089,6 @@ inline constexpr char kBreachedCredentialsCount[] =
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_MAC)
-// The integer value of the ExtensibleEnterpriseSSO of whether we should enable
-// extensible enterprise SSO. This is based on the value of the
-// ExtensibleEnterpriseSSOBlocklist.
-inline constexpr char kExtensibleEnterpriseSSOEnabled[] =
-    "extensible_enterprise_sso.enabled";
-
 // The list value of the enabled handlers for extensible enterprise SSO.
 // This is based on the ExtensibleEnterpriseSSOBlocklist policy.
 inline constexpr char kExtensibleEnterpriseSSOEnabledIdps[] =
@@ -3099,10 +3101,6 @@ inline constexpr char kExtensibleEnterpriseSSOConfiguredHosts[] =
     "extensible_enterprise_sso.configured_hosts";
 
 #endif  //  BUILDFLAG(IS_MAC)
-
-// Allow or don't allow bypassing WebAudio output buffering
-inline constexpr char kWebAudioOutputBufferingEnabled[] =
-    "web_audio_output_buffering_enabled";
 
 // Boolean that specifies whether a ServiceWorker can control srcdoc iframe.
 inline constexpr char kServiceWorkerToControlSrcdocIframeEnabled[] =

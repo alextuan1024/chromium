@@ -8,12 +8,11 @@ import 'chrome://new-tab-page/lazy_load.js';
 
 import type {IframeElement} from 'chrome://new-tab-page/lazy_load.js';
 import {LhsClientAction} from 'chrome://new-tab-page/lazy_load.js';
-import type {LeftHandSideElement} from 'chrome://new-tab-page/new_tab_page.js';
-import {COLOR_PROVIDER_CHANGED, ColorChangeUpdater, NtpLhsMessageType, ThreadsRailExpandedAction, TooltipPosition, WindowProxy} from 'chrome://new-tab-page/new_tab_page.js';
-import type {CrTooltipElement} from 'chrome://resources/cr_elements/cr_tooltip/cr_tooltip.js';
+import type {Doodle, LeftHandSideElement, LhsBrandmarkElement, LhsExpandedHeaderElement} from 'chrome://new-tab-page/new_tab_page.js';
+import {COLOR_PROVIDER_CHANGED, ColorChangeUpdater, NtpLhsMessageType, ThreadsRailAction, ThreadsRailExpandedAction, ThreadsRailLoadError, TooltipPosition, WindowProxy} from 'chrome://new-tab-page/new_tab_page.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {PromiseResolver} from 'chrome://resources/js/promise_resolver.js';
-import {assertDeepEquals, assertEquals, assertFalse, assertNear, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {assertDeepEquals, assertEquals, assertFalse, assertNear, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import type {MetricsTracker} from 'chrome://webui-test/metrics_test_support.js';
 import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
 import type {TestMock} from 'chrome://webui-test/test_mock.js';
@@ -21,6 +20,7 @@ import {eventToPromise, microtasksFinished} from 'chrome://webui-test/test_util.
 
 import {installMock, keydown, LAYOUT_TOLERANCE_PX} from './test_support.js';
 
+const EXPANDED_LHS_LOAD_TIMEOUT_MS = 30000;
 const EXPANDED_LHS_ORIGIN = 'https://www.google.com';
 const EXPANDED_LHS_URL = `${EXPANDED_LHS_ORIGIN}/search?nem=341`;
 const EXPAND_RAIL_CONFIG = {
@@ -64,6 +64,41 @@ suite('NewTabPageLeftHandSideTest', () => {
     return element.shadowRoot;
   }
 
+  function getGhostLoaderHeader(): LhsExpandedHeaderElement {
+    const header =
+        getGhostLoaderShadowRoot().querySelector<LhsExpandedHeaderElement>(
+            'ntp-lhs-expanded-header');
+    assertTrue(!!header);
+    return header;
+  }
+
+  function getErrorView(): HTMLElement|null {
+    return leftHandSide.shadowRoot.querySelector<HTMLElement>('#errorView');
+  }
+
+  // The error view is only in the DOM while the rail is expanded after a load
+  // error, so a missing error view is not visible.
+  function isErrorViewVisible(): boolean {
+    const errorView = getErrorView();
+    return !!errorView && getComputedStyle(errorView).visibility === 'visible';
+  }
+
+  function getErrorViewShadowRoot(): ShadowRoot {
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    const element = errorView.querySelector<HTMLElement>('ntp-lhs-error-view');
+    assertTrue(!!element);
+    assertTrue(!!element.shadowRoot);
+    return element.shadowRoot;
+  }
+
+  function getErrorViewHeader(): LhsExpandedHeaderElement {
+    const header =
+        getErrorViewShadowRoot().querySelector<LhsExpandedHeaderElement>(
+            'ntp-lhs-expanded-header');
+    assertTrue(!!header);
+    return header;
+  }
   function getExpandedIframeWindow(): Window {
     const iframeElement = getExpandedIframe();
     assertTrue(!!iframeElement);
@@ -98,12 +133,16 @@ suite('NewTabPageLeftHandSideTest', () => {
     // transitioning.
     document.documentElement.style.setProperty('--cr-animations-disabled', '1');
     loadTimeData.overrideValues({
+      enableThreadsRailBrandmarkOverlay: false,
       expandedLhsUrl: EXPANDED_LHS_URL,
       lhsRailConfig: {items: []},
+      threadsRailLoadTimeoutMs: 0,
       threadsRailPreloadDebounceMs: 0,
     });
     metrics = fakeMetricsPrivate();
     windowProxy = installMock(WindowProxy);
+    // TestMock returns undefined for unmocked getters, which reads as offline.
+    windowProxy.setResultFor('onLine', true);
     // Prevents the iframe from actually loading the LHS page.
     windowProxy.setResultFor('createIframeSrc', '');
   });
@@ -127,9 +166,24 @@ suite('NewTabPageLeftHandSideTest', () => {
     document.dispatchEvent(new Event('visibilitychange'));
   }
 
+  // Ignore OS-level pointer events (e.g. from the real cursor resting over the
+  // rail in browser_tests) so hover preload and duration tracking do not fire
+  // unexpectedly. Attach in capture phase on `shadowRoot` because
+  // pointerenter/pointerleave do not bubble or cross shadow boundaries.
+  // Synthetic events (`!e.isTrusted`) dispatched by tests still propagate.
+  function stopTrustedPointerEvent(e: Event) {
+    if (e.isTrusted) {
+      e.stopImmediatePropagation();
+    }
+  }
+
   async function createLeftHandSide() {
     leftHandSide = document.createElement('cr-left-hand-side');
     document.body.appendChild(leftHandSide);
+    for (const eventName of ['pointerenter', 'pointerleave']) {
+      leftHandSide.shadowRoot.addEventListener(
+          eventName, stopTrustedPointerEvent, true);
+    }
     await microtasksFinished();
   }
 
@@ -145,16 +199,19 @@ suite('NewTabPageLeftHandSideTest', () => {
     const iframe = getExpandedIframe();
     assertTrue(!!iframe);
     assertEquals('light', getComputedStyle(iframe).colorScheme);
+    assertFalse(leftHandSide.$.folded.isDark);
 
     leftHandSide.isDark = true;
     await microtasksFinished();
     assertTrue(leftHandSide.hasAttribute('is-dark'));
     assertEquals('dark', getComputedStyle(iframe).colorScheme);
+    assertTrue(leftHandSide.$.folded.isDark);
 
     leftHandSide.isDark = false;
     await microtasksFinished();
     assertFalse(leftHandSide.hasAttribute('is-dark'));
     assertEquals('light', getComputedStyle(iframe).colorScheme);
+    assertFalse(leftHandSide.$.folded.isDark);
   });
 
   test('renders folded rail', async () => {
@@ -733,24 +790,53 @@ suite('NewTabPageLeftHandSideTest', () => {
         postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
         await microtasksFinished();
 
+        const rail = folded.shadowRoot.querySelector<HTMLElement>('#rail')!;
         const expandButton =
             folded.shadowRoot.querySelector<HTMLElement>('[data-index="0"]')!;
+        assertFalse(
+            leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
+        assertEquals('auto', getComputedStyle(expandButton).pointerEvents);
         expandButton.click();
         await microtasksFinished();
         assertTrue(folded.inert);
+        assertFalse(
+            leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
 
         // Closing the expanded LHS restores #folded while suppressing stale
         // post-layout pointer hit-testing until the next real pointer move.
         postLhsMessage({type: NtpLhsMessageType.NTP_LHS_CLOSE});
         await microtasksFinished();
         assertFalse(folded.inert);
-        assertTrue(folded.hasAttribute('suppress-pointer-hover_'));
+        assertTrue(leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
+        assertEquals('none', getComputedStyle(rail).pointerEvents);
         assertEquals('none', getComputedStyle(expandButton).pointerEvents);
+
+        // Rail buttons remain keyboard-focusable while hover is suppressed.
+        expandButton.focus();
+        await microtasksFinished();
+        assertEquals(expandButton, folded.shadowRoot.activeElement);
+        assertTrue(leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
 
         // Once a real pointermove occurs, pointer hit-testing is restored.
         window.dispatchEvent(new PointerEvent('pointermove'));
         await microtasksFinished();
-        assertFalse(folded.hasAttribute('suppress-pointer-hover_'));
+        assertFalse(
+            leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
+        assertEquals('auto', getComputedStyle(rail).pointerEvents);
+        assertEquals('auto', getComputedStyle(expandButton).pointerEvents);
+
+        // Disconnecting while suppressed resets hover suppression so
+        // reconnecting does not leave pointer hit-testing stuck disabled.
+        expandButton.click();
+        await microtasksFinished();
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_CLOSE});
+        await microtasksFinished();
+        assertTrue(leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
+        leftHandSide.remove();
+        document.body.appendChild(leftHandSide);
+        await microtasksFinished();
+        assertFalse(
+            leftHandSide.hasAttribute('suppress-folded-pointer-hover_'));
         assertEquals('auto', getComputedStyle(expandButton).pointerEvents);
       });
 
@@ -800,17 +886,14 @@ suite('NewTabPageLeftHandSideTest', () => {
         for (const placeholder of placeholders) {
           assertEquals('true', placeholder.getAttribute('aria-hidden'));
         }
-        const closeButton =
-            ghostLoaderShadowRoot.querySelector<HTMLElement>('#closeButton');
-        assertTrue(!!closeButton);
+        const header = getGhostLoaderHeader();
+        assertFalse(!!header.closest('[aria-hidden]'));
+        const closeButton = header.$.closeButton;
         assertFalse(!!closeButton.closest('[aria-hidden]'));
         assertEquals(
             loadTimeData.getString('aimThreadsCloseSidebarLabel'),
             closeButton.getAttribute('aria-label'));
-        const closeTooltip =
-            ghostLoaderShadowRoot.querySelector<CrTooltipElement>(
-                '#closeTooltip');
-        assertTrue(!!closeTooltip);
+        const closeTooltip = header.$.closeTooltip;
         assertEquals('closeButton', closeTooltip.for);
         assertEquals(TooltipPosition.RIGHT, closeTooltip.position);
         assertEquals(
@@ -844,13 +927,9 @@ suite('NewTabPageLeftHandSideTest', () => {
 
     const ghostLoader = getGhostLoader();
     assertTrue(!!ghostLoader);
-    const closeButton =
-        getGhostLoaderShadowRoot().querySelector<HTMLElement>('#closeButton');
-    assertTrue(!!closeButton);
-    const closeTooltip =
-        getGhostLoaderShadowRoot().querySelector<CrTooltipElement>(
-            '#closeTooltip');
-    assertTrue(!!closeTooltip);
+    const header = getGhostLoaderHeader();
+    const closeButton = header.$.closeButton;
+    const closeTooltip = header.$.closeTooltip;
     assertEquals(TooltipPosition.LEFT, closeTooltip.position);
 
     closeTooltip.show();
@@ -878,10 +957,7 @@ suite('NewTabPageLeftHandSideTest', () => {
         assertTrue(isGhostLoaderVisible());
         assertTrue(folded.inert);
         assertEquals('auto', getComputedStyle(ghostLoader).pointerEvents);
-        const closeButton =
-            getGhostLoaderShadowRoot().querySelector<HTMLElement>(
-                '#closeButton');
-        assertTrue(!!closeButton);
+        const closeButton = getGhostLoaderHeader().$.closeButton;
 
         closeButton.click();
         await microtasksFinished();
@@ -902,6 +978,548 @@ suite('NewTabPageLeftHandSideTest', () => {
         assertFalse(folded.inert);
         assertEquals(collapsedWidth, getHostWidthProperty());
       });
+
+  test('shows error view immediately when offline on expand', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('onLine', false);
+    await createLeftHandSide();
+
+    const folded = leftHandSide.$.folded;
+    await expandLeftHandSide();
+
+    assertFalse(!!getGhostLoader());
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    assertTrue(isErrorViewVisible());
+    assertTrue(folded.inert);
+    assertEquals('261px', getHostWidthProperty());
+    assertEquals('region', errorView.getAttribute('role'));
+    assertEquals(
+        loadTimeData.getString('aimThreadsHistoryLabel'),
+        errorView.getAttribute('aria-label'));
+    assertEquals('261px', errorView.style.width);
+
+    assertEquals(
+        1,
+        metrics.count(
+            'NewTabPage.ThreadsRail.LoadError', ThreadsRailLoadError.OFFLINE));
+    assertEquals(0, windowProxy.getCallCount('setTimeout'));
+    assertEquals(0, windowProxy.getCallCount('ensureLazyLoaded'));
+    assertFalse(!!getExpandedIframe());
+  });
+
+  test('shows error view after load timeout', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('setTimeout', 7);
+    windowProxy.setResultFor('now', 100);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    assertTrue(isGhostLoaderVisible());
+    assertEquals(1, windowProxy.getCallCount('setTimeout'));
+    const [callback, duration] = windowProxy.getArgs('setTimeout')[0];
+    assertEquals(EXPANDED_LHS_LOAD_TIMEOUT_MS, duration);
+
+    windowProxy.setResultFor('now', 30100);
+    callback();
+    await microtasksFinished();
+
+    assertFalse(!!getGhostLoader());
+    assertTrue(isErrorViewVisible());
+    const expanded = getExpandedIframe();
+    assertTrue(!!expanded);
+    assertTrue(expanded.hidden);
+    assertEquals(
+        1,
+        metrics.count(
+            'NewTabPage.ThreadsRail.LoadError', ThreadsRailLoadError.TIMEOUT));
+    assertEquals(
+        1,
+        metrics.count(
+            'NewTabPage.ThreadsRail.GhostLoaderShownDuration',
+            EXPANDED_LHS_LOAD_TIMEOUT_MS));
+    assertEquals(1, windowProxy.getCallCount('clearTimeout'));
+    assertEquals(7, windowProxy.getArgs('clearTimeout')[0]);
+  });
+
+  test(
+      'does not start load timeout when threadsRailLoadTimeoutMs is 0',
+      async () => {
+        windowProxy.setResultFor('setTimeout', 7);
+        windowProxy.setResultFor('now', 100);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        assertEquals(0, windowProxy.getCallCount('setTimeout'));
+        assertTrue(isGhostLoaderVisible());
+        assertFalse(!!getErrorView());
+        assertEquals(0, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+
+        windowProxy.setResultFor('now', 500);
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY});
+        await microtasksFinished();
+
+        assertFalse(isGhostLoaderVisible());
+        const expanded = getExpandedIframe();
+        assertTrue(!!expanded);
+        assertFalse(expanded.hidden);
+        assertEquals(
+            1,
+            metrics.count(
+                'NewTabPage.ThreadsRail.GhostLoaderShownDuration', 400));
+      });
+
+  test(
+      'does not start load timeout when threadsRailLoadTimeoutMs is negative',
+      async () => {
+        loadTimeData.overrideValues({
+          threadsRailLoadTimeoutMs: -1,
+        });
+        windowProxy.setResultFor('setTimeout', 7);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        assertEquals(0, windowProxy.getCallCount('setTimeout'));
+        assertTrue(isGhostLoaderVisible());
+        assertFalse(!!getErrorView());
+        assertEquals(0, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+      });
+
+  test('cancels load timeout when iframe is ready', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('setTimeout', 7);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY});
+    await microtasksFinished();
+
+    assertEquals(1, windowProxy.getCallCount('clearTimeout'));
+    assertEquals(7, windowProxy.getArgs('clearTimeout')[0]);
+    const expanded = getExpandedIframe();
+    assertTrue(!!expanded);
+    assertFalse(expanded.hidden);
+    assertFalse(expanded.inert);
+    assertFalse(!!getErrorView());
+  });
+
+  test('cancels load timeout when collapsed from ghost loader', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('setTimeout', 7);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    const closeButton = getGhostLoaderHeader().$.closeButton;
+    closeButton.click();
+    await microtasksFinished();
+
+    assertEquals(1, windowProxy.getCallCount('clearTimeout'));
+    assertEquals(7, windowProxy.getArgs('clearTimeout')[0]);
+    assertFalse(!!getErrorView());
+    assertEquals(0, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+  });
+
+  test('cancels load timeout when disconnected', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('setTimeout', 7);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    leftHandSide.remove();
+
+    assertEquals(1, windowProxy.getCallCount('clearTimeout'));
+    assertEquals(7, windowProxy.getArgs('clearTimeout')[0]);
+  });
+
+  test(
+      'ignores stale NTP_LHS_READY from discarded iframe after retry',
+      async () => {
+        loadTimeData.overrideValues({
+          threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+        });
+        windowProxy.setResultFor('setTimeout', 7);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        const oldIframe = getExpandedIframe();
+        const oldIframeWindow = getExpandedIframeWindow();
+        assertTrue(!!oldIframe);
+        const [callback] = windowProxy.getArgs('setTimeout')[0];
+        callback();
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+
+        const lazyLoadResolver = new PromiseResolver<void>();
+        windowProxy.setResultFor('ensureLazyLoaded', lazyLoadResolver.promise);
+        const retryButton =
+            getErrorViewShadowRoot().querySelector<HTMLElement>('#retryButton');
+        assertTrue(!!retryButton);
+        retryButton.click();
+        await leftHandSide.updateComplete;
+        assertFalse(!!getExpandedIframe());
+
+        postLhsMessage(
+            {type: NtpLhsMessageType.NTP_LHS_READY}, EXPANDED_LHS_ORIGIN,
+            oldIframeWindow);
+        lazyLoadResolver.resolve();
+        await microtasksFinished();
+
+        assertTrue(isGhostLoaderVisible());
+        const newIframe = getExpandedIframe();
+        assertTrue(!!newIframe);
+        assertNotEquals(oldIframe, newIframe);
+        assertTrue(newIframe.hidden);
+      });
+
+  test('reloads expanded iframe on retry when back online', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('onLine', false);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    assertTrue(isErrorViewVisible());
+    assertFalse(!!getExpandedIframe());
+    const ensureLazyLoadedCalls = windowProxy.getCallCount('ensureLazyLoaded');
+
+    windowProxy.setResultFor('onLine', true);
+    windowProxy.setResultFor('setTimeout', 7);
+    const retryButton =
+        getErrorViewShadowRoot().querySelector<HTMLElement>('#retryButton');
+    assertTrue(!!retryButton);
+    retryButton.click();
+    await microtasksFinished();
+
+    assertEquals(
+        1, metrics.count('NewTabPage.ThreadsRail.LoadErrorRetried', true));
+    assertFalse(!!getErrorView());
+    assertTrue(isGhostLoaderVisible());
+    assertEquals(
+        ensureLazyLoadedCalls + 1,
+        windowProxy.getCallCount('ensureLazyLoaded'));
+    const newIframe = getExpandedIframe();
+    assertTrue(!!newIframe);
+    assertEquals(1, windowProxy.getCallCount('setTimeout'));
+    assertEquals(
+        EXPANDED_LHS_LOAD_TIMEOUT_MS, windowProxy.getArgs('setTimeout')[0][1]);
+
+    postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
+    await microtasksFinished();
+    assertFalse(newIframe.hidden);
+    assertFalse(newIframe.inert);
+    assertFalse(isGhostLoaderVisible());
+    assertEquals('320px', getHostWidthProperty());
+  });
+
+  test('replaces failed iframe on retry after load timeout', async () => {
+    loadTimeData.overrideValues({
+      threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+    });
+    windowProxy.setResultFor('setTimeout', 7);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    const oldIframe = getExpandedIframe();
+    assertTrue(!!oldIframe);
+    const [callback] = windowProxy.getArgs('setTimeout')[0];
+    callback();
+    await microtasksFinished();
+
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    assertTrue(isErrorViewVisible());
+
+    const retryButton =
+        getErrorViewShadowRoot().querySelector<HTMLElement>('#retryButton');
+    assertTrue(!!retryButton);
+    retryButton.click();
+    await microtasksFinished();
+
+    assertEquals(
+        1, metrics.count('NewTabPage.ThreadsRail.LoadErrorRetried', true));
+    assertFalse(!!getErrorView());
+    assertTrue(isGhostLoaderVisible());
+    const newIframe = getExpandedIframe();
+    assertTrue(!!newIframe);
+    assertNotEquals(oldIframe, newIframe);
+
+    postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
+    await microtasksFinished();
+    assertFalse(newIframe.hidden);
+    assertFalse(newIframe.inert);
+  });
+
+  test('stays on error view when retrying while offline', async () => {
+    windowProxy.setResultFor('onLine', false);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    assertFalse(!!getExpandedIframe());
+    const ensureLazyLoadedCalls = windowProxy.getCallCount('ensureLazyLoaded');
+
+    const retryButton =
+        getErrorViewShadowRoot().querySelector<HTMLElement>('#retryButton');
+    assertTrue(!!retryButton);
+    retryButton.click();
+    await microtasksFinished();
+
+    assertEquals(
+        1, metrics.count('NewTabPage.ThreadsRail.LoadErrorRetried', true));
+    assertTrue(isErrorViewVisible());
+    assertFalse(!!getExpandedIframe());
+    assertEquals(
+        1,
+        metrics.count(
+            'NewTabPage.ThreadsRail.LoadError', ThreadsRailLoadError.OFFLINE));
+    assertEquals(1, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+    assertEquals(
+        ensureLazyLoadedCalls, windowProxy.getCallCount('ensureLazyLoaded'));
+  });
+
+  test(
+      'closes rail from error view close button and reloads on re-expand',
+      async () => {
+        windowProxy.setResultFor('onLine', false);
+        await createLeftHandSide();
+
+        const folded = leftHandSide.$.folded;
+        const collapsedWidth = `${folded.offsetWidth}px`;
+        await expandLeftHandSide();
+
+        assertFalse(!!getExpandedIframe());
+        const errorView = getErrorView();
+        assertTrue(!!errorView);
+        assertTrue(isErrorViewVisible());
+        const closeButton = getErrorViewHeader().$.closeButton;
+
+        closeButton.click();
+        await microtasksFinished();
+        assertFalse(folded.inert);
+        assertEquals('visible', getComputedStyle(folded).visibility);
+        assertFalse(!!getErrorView());
+        assertEquals(collapsedWidth, getHostWidthProperty());
+
+        windowProxy.setResultFor('onLine', true);
+        await expandLeftHandSide();
+        assertTrue(isGhostLoaderVisible());
+        assertFalse(!!getErrorView());
+        const newIframe = getExpandedIframe();
+        assertTrue(!!newIframe);
+        assertEquals(1, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+      });
+
+  test(
+      'clears error state and failed iframe when error view closes',
+      async () => {
+        loadTimeData.overrideValues({
+          threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+        });
+        windowProxy.setResultFor('setTimeout', 7);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        const oldIframe = getExpandedIframe();
+        assertTrue(!!oldIframe);
+        const [callback] = windowProxy.getArgs('setTimeout')[0];
+        callback();
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+
+        getErrorViewHeader().$.closeButton.click();
+        await microtasksFinished();
+        assertFalse(!!getErrorView());
+        assertFalse(!!getExpandedIframe());
+
+        await expandLeftHandSide();
+        assertTrue(isGhostLoaderVisible());
+        const newIframe = getExpandedIframe();
+        assertTrue(!!newIframe);
+        assertNotEquals(oldIframe, newIframe);
+      });
+
+  test('keeps error view on re-expand while still offline', async () => {
+    windowProxy.setResultFor('onLine', false);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    assertFalse(!!getExpandedIframe());
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    const closeButton = getErrorViewHeader().$.closeButton;
+
+    closeButton.click();
+    await microtasksFinished();
+    assertFalse(!!getErrorView());
+
+    await expandLeftHandSide();
+    assertTrue(isErrorViewVisible());
+    assertFalse(!!getGhostLoader());
+    assertEquals(
+        2,
+        metrics.count(
+            'NewTabPage.ThreadsRail.LoadError', ThreadsRailLoadError.OFFLINE));
+    assertEquals(2, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+    assertFalse(!!getExpandedIframe());
+  });
+
+  test(
+      'does not preload iframe while offline and loads normally once online',
+      async () => {
+        windowProxy.setResultFor('onLine', false);
+        await createLeftHandSide();
+
+        const folded = leftHandSide.$.folded;
+        folded.dispatchEvent(new Event('pointerenter'));
+        await microtasksFinished();
+        assertFalse(!!getExpandedIframe());
+        assertEquals(0, windowProxy.getCallCount('ensureLazyLoaded'));
+        assertEquals(0, windowProxy.getCallCount('setTimeout'));
+
+        windowProxy.setResultFor('onLine', true);
+        await expandLeftHandSide();
+        assertTrue(isGhostLoaderVisible());
+        assertFalse(!!getErrorView());
+        const expanded = getExpandedIframe();
+        assertTrue(!!expanded);
+
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
+        await microtasksFinished();
+        assertFalse(expanded.hidden);
+        assertFalse(expanded.inert);
+        assertEquals(0, metrics.count('NewTabPage.ThreadsRail.LoadError'));
+      });
+
+  test(
+      'keeps loading after timeout and shows ready iframe on retry',
+      async () => {
+        loadTimeData.overrideValues({
+          threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+        });
+        windowProxy.setResultFor('setTimeout', 7);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        const oldIframe = getExpandedIframe();
+        assertTrue(!!oldIframe);
+        const [callback] = windowProxy.getArgs('setTimeout')[0];
+        callback();
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+        assertEquals(oldIframe, getExpandedIframe());
+
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+        assertFalse(getErrorView()!.inert);
+        assertTrue(oldIframe.classList.contains('ready'));
+        assertTrue(oldIframe.inert);
+        assertEquals('hidden', getComputedStyle(oldIframe).visibility);
+        assertEquals(
+            1,
+            metrics.count('NewTabPage.ThreadsRail.ExpandedIframeLoaded', true));
+        assertEquals(0, metrics.count('NewTabPage.ThreadsRail.ExpandedShown'));
+
+        const ensureLazyLoadedCalls =
+            windowProxy.getCallCount('ensureLazyLoaded');
+        const setTimeoutCalls = windowProxy.getCallCount('setTimeout');
+        const retryButton =
+            getErrorViewShadowRoot().querySelector<HTMLElement>('#retryButton');
+        assertTrue(!!retryButton);
+        retryButton.click();
+        await microtasksFinished();
+
+        assertFalse(!!getErrorView());
+        assertFalse(isGhostLoaderVisible());
+        assertEquals(oldIframe, getExpandedIframe());
+        assertFalse(oldIframe.hidden);
+        assertFalse(oldIframe.inert);
+        assertEquals('visible', getComputedStyle(oldIframe).visibility);
+        assertEquals('320px', getHostWidthProperty());
+        assertEquals(
+            1, metrics.count('NewTabPage.ThreadsRail.ExpandedShown', true));
+        assertEquals(
+            ensureLazyLoadedCalls,
+            windowProxy.getCallCount('ensureLazyLoaded'));
+        assertEquals(setTimeoutCalls, windowProxy.getCallCount('setTimeout'));
+      });
+
+  test(
+      'preserves background-loaded iframe when closing error view',
+      async () => {
+        loadTimeData.overrideValues({
+          threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+        });
+        windowProxy.setResultFor('setTimeout', 7);
+        await createLeftHandSide();
+        await expandLeftHandSide();
+
+        const oldIframe = getExpandedIframe();
+        assertTrue(!!oldIframe);
+        const [callback] = windowProxy.getArgs('setTimeout')[0];
+        callback();
+        await microtasksFinished();
+
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 320});
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+
+        getErrorViewHeader().$.closeButton.click();
+        await microtasksFinished();
+        assertFalse(!!getErrorView());
+        assertEquals(oldIframe, getExpandedIframe());
+        assertTrue(oldIframe.inert);
+
+        await expandLeftHandSide();
+        assertFalse(isGhostLoaderVisible());
+        assertFalse(!!getErrorView());
+        assertEquals(oldIframe, getExpandedIframe());
+        assertFalse(oldIframe.inert);
+        assertEquals('320px', getHostWidthProperty());
+      });
+
+  test('positions error view close tooltip and labels', async () => {
+    document.documentElement.dir = 'rtl';
+    windowProxy.setResultFor('onLine', false);
+    await createLeftHandSide();
+    await expandLeftHandSide();
+
+    const errorView = getErrorView();
+    assertTrue(!!errorView);
+    const header = getErrorViewHeader();
+    const closeButton = header.$.closeButton;
+    const closeTooltip = header.$.closeTooltip;
+    assertEquals('closeButton', closeTooltip.for);
+    assertEquals(TooltipPosition.LEFT, closeTooltip.position);
+    assertEquals(
+        loadTimeData.getString('aimThreadsCloseSidebarLabel'),
+        closeTooltip.textContent.trim());
+
+    closeTooltip.show();
+    const closeButtonRect = closeButton.getBoundingClientRect();
+    const tooltipRect = closeTooltip.$.tooltip.getBoundingClientRect();
+    const errorViewRect = errorView.getBoundingClientRect();
+    assertNear(
+        closeButtonRect.left - 16, tooltipRect.right, LAYOUT_TOLERANCE_PX);
+    // The close button sits 12px from the rail's edge (matching
+    // lhs_ghost_loader.css) and the tooltip 16px from the button, so in RTL
+    // the tooltip ends outside of the error view.
+    assertTrue(tooltipRect.right < errorViewRect.left);
+  });
 
   test('toggles folded and expanded visibility on open and close', async () => {
     await createLeftHandSide();
@@ -1894,13 +2512,317 @@ suite('NewTabPageLeftHandSideTest', () => {
         keydown(expandButton, 'Enter');
         await microtasksFinished();
 
-        const closeButton =
-            getGhostLoaderShadowRoot().querySelector<HTMLElement>(
-                '#closeButton')!;
-        assertEquals(closeButton, getGhostLoaderShadowRoot().activeElement);
+        const header = getGhostLoaderHeader();
+        const closeButton = header.$.closeButton;
+        assertEquals(header, getGhostLoaderShadowRoot().activeElement);
+        assertEquals(closeButton, header.shadowRoot.activeElement);
         keydown(closeButton, 'Enter');
         await microtasksFinished();
         assertEquals(folded, leftHandSide.shadowRoot.activeElement);
         assertEquals(expandButton, folded.shadowRoot.activeElement);
       });
+  test(
+      'focuses error view on offline load and restores focus on close',
+      async () => {
+        loadTimeData.overrideValues({
+          lhsRailConfig: EXPAND_RAIL_CONFIG,
+          threadsRailLoadTimeoutMs: EXPANDED_LHS_LOAD_TIMEOUT_MS,
+        });
+        windowProxy.setResultFor('onLine', false);
+        await createLeftHandSide();
+
+        const folded = leftHandSide.$.folded;
+        const expandButton =
+            folded.shadowRoot.querySelector<HTMLElement>('[data-index="0"]')!;
+
+        // Expanding while offline focuses the error view container rather than
+        // its buttons, and closing from #closeButton restores focus to Open
+        // sidebar.
+        expandButton.focus();
+        expandButton.click();
+        await microtasksFinished();
+
+        const errorView = getErrorView()!;
+        assertEquals('-1', errorView.getAttribute('tabindex'));
+        assertEquals('none', getComputedStyle(errorView).outlineStyle);
+        assertEquals(errorView, leftHandSide.shadowRoot.activeElement);
+
+        const closeButton = getErrorViewHeader().$.closeButton;
+        closeButton.focus();
+        closeButton.click();
+        await microtasksFinished();
+        assertEquals(folded, leftHandSide.shadowRoot.activeElement);
+        assertEquals(expandButton, folded.shadowRoot.activeElement);
+
+        // Timing out while the ghost loader has focus transfers focus to the
+        // error view.
+        windowProxy.setResultFor('onLine', true);
+        windowProxy.setResultFor('setTimeout', 7);
+        expandButton.click();
+        await microtasksFinished();
+        assertEquals(
+            getGhostLoader()!.querySelector('ntp-lhs-ghost-loader'),
+            leftHandSide.shadowRoot.activeElement);
+
+        windowProxy.getArgs('setTimeout')[0][0]();
+        await microtasksFinished();
+        assertEquals(getErrorView(), leftHandSide.shadowRoot.activeElement);
+
+        // Timing out while focus is external does not steal focus.
+        const externalButton = document.createElement('button');
+        document.body.appendChild(externalButton);
+        getErrorViewHeader().$.closeButton.click();
+        await microtasksFinished();
+        expandButton.click();
+        await microtasksFinished();
+        externalButton.focus();
+        windowProxy.getArgs('setTimeout')[1][0]();
+        await microtasksFinished();
+        assertTrue(isErrorViewVisible());
+        assertEquals(externalButton, document.activeElement);
+        assertEquals(null, leftHandSide.shadowRoot.activeElement);
+      });
+
+  function getBrandmark(): LhsBrandmarkElement {
+    const brandmark =
+        leftHandSide.shadowRoot.querySelector<LhsBrandmarkElement>(
+            '#brandmark');
+    assertTrue(!!brandmark);
+    return brandmark;
+  }
+
+  test(
+      'mounts brandmark overlay and syncs state when overlay flag is enabled',
+      async () => {
+        loadTimeData.overrideValues({
+          enableThreadsRailBrandmarkOverlay: false,
+        });
+        await createLeftHandSide();
+        assertFalse(!!leftHandSide.shadowRoot.querySelector('#brandmark'));
+        const foldedWithoutOverlay = leftHandSide.$.folded;
+        assertFalse(foldedWithoutOverlay.hideLogo);
+        foldedWithoutOverlay.click();
+        await microtasksFinished();
+        assertEquals(
+            'flex',
+            getComputedStyle(
+                getGhostLoaderShadowRoot().querySelector('.ghost-logo')!)
+                .display);
+
+        loadTimeData.overrideValues({
+          enableThreadsRailBrandmarkOverlay: true,
+        });
+        await createLeftHandSide();
+        const folded = leftHandSide.$.folded;
+        assertTrue(folded.hideLogo);
+        const brandmark = getBrandmark();
+        assertFalse(brandmark.expanded);
+        assertFalse(brandmark.isDark);
+
+        // Expanding updates brandmark immediately and omits .ghost-logo.
+        folded.click();
+        await microtasksFinished();
+        assertTrue(isGhostLoaderVisible());
+        assertFalse(!!getGhostLoaderShadowRoot().querySelector('.ghost-logo'));
+        assertTrue(brandmark.expanded);
+
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 261});
+        leftHandSide.isDark = true;
+        await microtasksFinished();
+        assertFalse(isGhostLoaderVisible());
+        assertTrue(brandmark.expanded);
+        assertTrue(brandmark.isDark);
+
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_CLOSE});
+        await microtasksFinished();
+        assertFalse(brandmark.expanded);
+        assertEquals(
+            'none', getComputedStyle(brandmark.$.logoButton).pointerEvents);
+
+        window.dispatchEvent(new PointerEvent('pointermove'));
+        await microtasksFinished();
+        assertEquals(
+            'auto', getComputedStyle(brandmark.$.logoButton).pointerEvents);
+      });
+
+  test(
+      'forwards doodle to brandmark overlay without widening folded rail',
+      async () => {
+        const doodle: Doodle = {
+          image: null,
+          description: 'Celebrating Earth Day',
+          superGUrl: 'https://www.google.com/logos/light_super_g.png',
+          darkSuperGUrl: 'https://www.google.com/logos/dark_super_g.png',
+          smallDoodle: {
+            imageUrl: 'https://www.google.com/logos/light_small.png',
+            width: 120,
+            height: 44,
+          },
+          darkSmallDoodle: {
+            imageUrl: 'https://www.google.com/logos/dark_small.png',
+            width: 240,
+            height: 88,
+          },
+        };
+        loadTimeData.overrideValues({
+          enableThreadsRailBrandmarkOverlay: true,
+        });
+        await createLeftHandSide();
+        leftHandSide.doodle = doodle;
+        await microtasksFinished();
+
+        const folded = leftHandSide.$.folded;
+        const brandmark = getBrandmark();
+        const logoButton = brandmark.$.logoButton;
+        const wordmark = brandmark.$.wordmark;
+
+        // Defers forwarding doodle until `isDark` resolves from SetTheme() so a
+        // dark-mode NTP does not briefly request light-mode Doodle assets.
+        assertEquals(null, brandmark.doodle);
+        assertFalse(logoButton.hasAttribute('data-is-doodle'));
+
+        leftHandSide.isDark = false;
+        await microtasksFinished();
+
+        assertDeepEquals(doodle, brandmark.doodle);
+        assertTrue(logoButton.hasAttribute('data-is-doodle'));
+        assertEquals(52, logoButton.offsetWidth);
+        assertEquals(64, folded.offsetWidth);
+        const lhsRect = leftHandSide.getBoundingClientRect();
+        const logoRect = logoButton.getBoundingClientRect();
+        assertNear(lhsRect.left + 6, logoRect.left, LAYOUT_TOLERANCE_PX);
+        assertNear(lhsRect.top + 23, logoRect.top, LAYOUT_TOLERANCE_PX);
+
+        await expandLeftHandSide();
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 261});
+        await microtasksFinished();
+        assertTrue(brandmark.expanded);
+        assertTrue(wordmark.hasAttribute('data-is-doodle'));
+      });
+
+  test(
+      'navigates to googleBaseUrl on brandmark clicks without toggling rail',
+      async () => {
+        const googleBaseUrl = 'https://www.google.com/';
+        loadTimeData.overrideValues({
+          enableThreadsRailBrandmarkOverlay: true,
+          googleBaseUrl,
+        });
+        await createLeftHandSide();
+
+        const brandmark = getBrandmark();
+        brandmark.$.logoButton.click();
+        await microtasksFinished();
+
+        assertEquals(1, windowProxy.getCallCount('navigate'));
+        assertEquals(googleBaseUrl, windowProxy.getArgs('navigate')[0]);
+        assertEquals(
+            1,
+            metrics.count(
+                'NewTabPage.ThreadsRail.Action',
+                ThreadsRailAction.LOGO_CLICKED));
+        assertFalse(!!getExpandedIframe());
+
+        await expandLeftHandSide();
+        postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 261});
+        await microtasksFinished();
+
+        brandmark.$.wordmark.click();
+        assertEquals(2, windowProxy.getCallCount('navigate'));
+        assertEquals(googleBaseUrl, windowProxy.getArgs('navigate')[1]);
+        assertEquals(
+            1,
+            metrics.count(
+                'NewTabPage.ThreadsRail.ExpandedAction',
+                ThreadsRailExpandedAction.LOGO_CLICKED));
+      });
+
+  test(
+      'keeps preload timer and hover interval across brandmark and folded rail',
+      async () => {
+        loadTimeData.overrideValues({
+          enableThreadsRailBrandmarkOverlay: true,
+          threadsRailPreloadDebounceMs: 100,
+        });
+        windowProxy.setResultFor('setTimeout', 42);
+        await createLeftHandSide();
+
+        const folded = leftHandSide.$.folded;
+        const brandmark = getBrandmark();
+
+        // Hover folded at t=100, then move pointer onto brandmark at t=300.
+        windowProxy.setResultFor('now', 100);
+        folded.dispatchEvent(new PointerEvent('pointerenter'));
+        windowProxy.setResultFor('now', 300);
+        folded.dispatchEvent(
+            new PointerEvent('pointerleave', {relatedTarget: brandmark}));
+        brandmark.dispatchEvent(new PointerEvent('pointerenter'));
+        await microtasksFinished();
+        assertEquals(1, windowProxy.getCallCount('setTimeout'));
+        assertEquals(0, windowProxy.getCallCount('clearTimeout'));
+
+        // Tab from brandmark to folded at t=500, then pointer leaves outside
+        // while focus stays on folded.
+        windowProxy.setResultFor('now', 500);
+        brandmark.dispatchEvent(new FocusEvent('focusin'));
+        brandmark.dispatchEvent(
+            new FocusEvent('focusout', {relatedTarget: folded}));
+        folded.dispatchEvent(new FocusEvent('focusin'));
+        brandmark.dispatchEvent(
+            new PointerEvent('pointerleave', {relatedTarget: document.body}));
+        await microtasksFinished();
+        assertEquals(0, windowProxy.getCallCount('clearTimeout'));
+
+        // Expand at t=900 records continuous 800ms interval from t=100.
+        windowProxy.setResultFor('now', 900);
+        folded.fire('expand-rail', new MouseEvent('click'));
+        await microtasksFinished();
+        assertEquals(
+            1,
+            metrics.count(
+                'NewTabPage.ThreadsRail.LongestFocusDurationBeforeExpand',
+                800));
+      });
+
+  test('aligns brandmark geometry in LTR and RTL', async () => {
+    loadTimeData.overrideValues({
+      enableThreadsRailBrandmarkOverlay: true,
+    });
+    await createLeftHandSide();
+
+    const brandmark = getBrandmark();
+    const logoButton = brandmark.$.logoButton;
+    const wordmark = brandmark.$.wordmark;
+
+    const lhsLtrRect = leftHandSide.getBoundingClientRect();
+    const logoLtrRect = logoButton.getBoundingClientRect();
+    assertNear(lhsLtrRect.left + 12, logoLtrRect.left, LAYOUT_TOLERANCE_PX);
+    assertNear(lhsLtrRect.top + 30, logoLtrRect.top, LAYOUT_TOLERANCE_PX);
+
+    document.documentElement.dir = 'rtl';
+    const lhsCollapsedRtlRect = leftHandSide.getBoundingClientRect();
+    const logoRtlRect = logoButton.getBoundingClientRect();
+    assertNear(
+        lhsCollapsedRtlRect.right - 12, logoRtlRect.right, LAYOUT_TOLERANCE_PX);
+    document.documentElement.dir = '';
+
+    await expandLeftHandSide();
+    postLhsMessage({type: NtpLhsMessageType.NTP_LHS_READY, width: 261});
+    await microtasksFinished();
+
+    const lhsExpandedLtrRect = leftHandSide.getBoundingClientRect();
+    const wordmarkLtrRect = wordmark.getBoundingClientRect();
+    assertNear(
+        lhsExpandedLtrRect.left + 20, wordmarkLtrRect.left,
+        LAYOUT_TOLERANCE_PX);
+    assertNear(
+        lhsExpandedLtrRect.top + 32, wordmarkLtrRect.top, LAYOUT_TOLERANCE_PX);
+
+    document.documentElement.dir = 'rtl';
+    const lhsExpandedRtlRect = leftHandSide.getBoundingClientRect();
+    const wordmarkRtlRect = wordmark.getBoundingClientRect();
+    assertNear(
+        lhsExpandedRtlRect.right - 20, wordmarkRtlRect.right,
+        LAYOUT_TOLERANCE_PX);
+  });
 });

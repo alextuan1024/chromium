@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "base/check_op.h"
+#include "base/containers/flat_set.h"
 #include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
@@ -24,15 +25,21 @@
 #include "components/autofill/core/browser/form_parsing/autofill_parsing_util.h"
 #include "components/autofill/core/browser/form_structure.h"
 #include "components/autofill/core/browser/metrics/form_interactions_ukm_logger.h"
+#include "components/autofill/core/common/aliases.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_util.h"
 #include "components/autofill/core/common/dense_set.h"
+#include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/form_field_data.h"
 #include "components/autofill/core/common/html_field_types.h"
 #include "components/autofill/core/common/label_source_util.h"
+#include "components/autofill/core/common/signatures.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 
 namespace autofill::autofill_metrics {
+
+int GetFieldTypeGroupPredictionQualityMetric(FieldType field_type,
+                                             FieldTypeQualityMetric metric);
 
 namespace {
 
@@ -101,6 +108,7 @@ enum FieldTypeGroupForMetrics {
   GROUP_ADDRESS_HOME_ZIP_AND_CITY = 51,
   GROUP_ADDRESS_HOME_ZIP_PREFIX = 52,
   GROUP_ADDRESS_HOME_ZIP_SUFFIX = 53,
+  GROUP_ADDRESS_HOME_DEPENDENT_SUB_LOCALITY = 54,
   // Note: if adding an enum value here, run
   // tools/metrics/histograms/update_autofill_enums.py
   NUM_FIELD_TYPE_GROUPS_FOR_METRICS
@@ -201,342 +209,6 @@ int GetFieldTypePredictionSourceBucket(
   return (std::to_underlying(field_type) << 4) |
          std::to_underlying(prediction_source);
 }
-
-}  // namespace
-
-// First, translates |field_type| to the corresponding logical |group| from
-// |FieldTypeGroupForMetrics|.  Then, interpolates this with the given |metric|,
-// which should be in the range [0, |num_possible_metrics|).
-// Returns the interpolated index.
-//
-// The interpolation maps the pair (|group|, |metric|) to a single index, so
-// that all the indices for a given group are adjacent.  In particular, with
-// the groups {AMBIGUOUS, NAME, ...} combining with the metrics
-// {UNKNOWN, MATCH, MISMATCH}, we create this set of mapped indices:
-// {
-//   AMBIGUOUS+UNKNOWN,
-//   AMBIGUOUS+MATCH,
-//   AMBIGUOUS+MISMATCH,
-//   NAME+UNKNOWN,
-//   NAME+MATCH,
-//   NAME+MISMATCH,
-//   ...
-// }.
-//
-// Clients must ensure that |field_type| is one of the types Chrome supports
-// natively, e.g. |field_type| must not be a billing address.
-// NOTE: This is defined outside of the anonymous namespace so that it can be
-// accessed from the unit test file. It is not exposed in the header file,
-// however, because it is not intended for consumption outside of the metrics
-// implementation.
-int GetFieldTypeGroupPredictionQualityMetric(FieldType field_type,
-                                             FieldTypeQualityMetric metric) {
-  DCHECK_LT(metric, NUM_FIELD_TYPE_QUALITY_METRICS);
-
-  FieldTypeGroupForMetrics group = GROUP_AMBIGUOUS;
-  switch (GroupTypeOfFieldType(field_type)) {
-    case FieldTypeGroup::kNoGroup:
-      group = GROUP_AMBIGUOUS;
-      break;
-
-    case FieldTypeGroup::kName:
-      group = GROUP_NAME;
-      break;
-
-    case FieldTypeGroup::kCompany:
-      group = GROUP_COMPANY;
-      break;
-
-    case FieldTypeGroup::kIban:
-      group = GROUP_IBAN;
-      break;
-
-    case FieldTypeGroup::kAutofillAi:
-      group = GROUP_AUTOFILL_AI;
-      break;
-
-    case FieldTypeGroup::kLoyaltyCard:
-      group = GROUP_LOYALTY_CARD;
-      break;
-
-    case FieldTypeGroup::kAddress:
-      switch (field_type) {
-        case ADDRESS_HOME_LINE1:
-          group = GROUP_ADDRESS_LINE_1;
-          break;
-        case ADDRESS_HOME_LINE2:
-          group = GROUP_ADDRESS_LINE_2;
-          break;
-        case ADDRESS_HOME_LINE3:
-          group = GROUP_ADDRESS_LINE_3;
-          break;
-        case ADDRESS_HOME_APT:
-        case ADDRESS_HOME_APT_NUM:
-        case ADDRESS_HOME_APT_TYPE:
-          group = GROUP_ADDRESS_HOME_APT_NUM;
-          break;
-        case ADDRESS_HOME_HOUSE_NUMBER_AND_APT:
-          group = GROUP_ADDRESS_HOME_HOUSE_NUMBER_AND_APT;
-          break;
-        case ADDRESS_HOME_STREET_ADDRESS:
-          group = GROUP_STREET_ADDRESS;
-          break;
-        case ADDRESS_HOME_CITY:
-          group = GROUP_ADDRESS_CITY;
-          break;
-        case ADDRESS_HOME_STATE:
-          group = GROUP_ADDRESS_STATE;
-          break;
-        case ADDRESS_HOME_ZIP:
-          group = GROUP_ADDRESS_ZIP;
-          break;
-        case ADDRESS_HOME_ZIP_PREFIX:
-          group = GROUP_ADDRESS_HOME_ZIP_PREFIX;
-          break;
-        case ADDRESS_HOME_ZIP_SUFFIX:
-          group = GROUP_ADDRESS_HOME_ZIP_SUFFIX;
-          break;
-        case ADDRESS_HOME_COUNTRY:
-          group = GROUP_ADDRESS_COUNTRY;
-          break;
-        case ADDRESS_HOME_STREET_NAME:
-          group = GROUP_ADDRESS_HOME_STREET_NAME;
-          break;
-        case ADDRESS_HOME_SORTING_CODE:
-          group = GROUP_ADDRESS_HOME_SORTING_CODE;
-          break;
-        case ADDRESS_HOME_DEPENDENT_LOCALITY:
-          group = GROUP_ADDRESS_HOME_DEPENDENT_LOCALITY;
-          break;
-        case ADDRESS_HOME_HOUSE_NUMBER:
-          group = GROUP_ADDRESS_HOME_HOUSE_NUMBER;
-          break;
-        case ADDRESS_HOME_SUBPREMISE:
-          group = GROUP_ADDRESS_HOME_SUBPREMISE;
-          break;
-        case ADDRESS_HOME_OTHER_SUBUNIT:
-          group = GROUP_ADDRESS_HOME_OTHER_SUBUNIT;
-          break;
-        case ADDRESS_HOME_ADDRESS:
-          group = GROUP_ADDRESS_HOME_ADDRESS;
-          break;
-        case ADDRESS_HOME_ADDRESS_WITH_NAME:
-          group = GROUP_ADDRESS_HOME_ADDRESS_WITH_NAME;
-          break;
-        case ADDRESS_HOME_FLOOR:
-          group = GROUP_ADDRESS_HOME_FLOOR;
-          break;
-        case ADDRESS_HOME_LANDMARK:
-          group = GROUP_ADDRESS_HOME_LANDMARK;
-          break;
-        case ADDRESS_HOME_BETWEEN_STREETS:
-        case ADDRESS_HOME_BETWEEN_STREETS_1:
-        case ADDRESS_HOME_BETWEEN_STREETS_2:
-          group = GROUP_ADDRESS_HOME_BETWEEN_STREETS;
-          break;
-        case ADDRESS_HOME_ADMIN_LEVEL2:
-          group = GROUP_ADDRESS_HOME_ADMIN_LEVEL2;
-          break;
-        case ADDRESS_HOME_OVERFLOW:
-          group = GROUP_ADDRESS_HOME_OVERFLOW;
-          break;
-        case ADDRESS_HOME_OVERFLOW_AND_LANDMARK:
-          group = GROUP_ADDRESS_HOME_OVERFLOW_AND_LANDMARK;
-          break;
-        case ADDRESS_HOME_BETWEEN_STREETS_OR_LANDMARK:
-          group = GROUP_ADDRESS_HOME_BETWEEN_STREETS_OR_LANDMARK;
-          break;
-        case ADDRESS_HOME_STREET_LOCATION:
-          group = GROUP_ADDRESS_HOME_STREET_LOCATION;
-          break;
-        case ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY:
-          group = GROUP_ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY;
-          break;
-        case ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK:
-          group = GROUP_ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK;
-          break;
-        case ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK:
-          group = GROUP_ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK;
-          break;
-        case ADDRESS_HOME_ZIP_AND_CITY:
-          group = GROUP_ADDRESS_HOME_ZIP_AND_CITY;
-          break;
-        case DELIVERY_INSTRUCTIONS:
-          group = GROUP_DELIVERY_INSTRUCTIONS;
-          break;
-        case UNKNOWN_TYPE:
-          group = GROUP_UNKNOWN_TYPE;
-          break;
-        case NO_SERVER_DATA:
-        case EMPTY_TYPE:
-        case NAME_FIRST:
-        case NAME_MIDDLE:
-        case NAME_LAST:
-        case NAME_MIDDLE_INITIAL:
-        case NAME_FULL:
-        case NAME_SUFFIX:
-        case ALTERNATIVE_FULL_NAME:
-        case ALTERNATIVE_GIVEN_NAME:
-        case ALTERNATIVE_FAMILY_NAME:
-        case EMAIL_ADDRESS:
-        case PHONE_HOME_NUMBER:
-        case PHONE_HOME_NUMBER_PREFIX:
-        case PHONE_HOME_NUMBER_SUFFIX:
-        case PHONE_HOME_CITY_CODE:
-        case PHONE_HOME_CITY_CODE_WITH_TRUNK_PREFIX:
-        case PHONE_HOME_COUNTRY_CODE:
-        case PHONE_HOME_CITY_AND_NUMBER:
-        case PHONE_HOME_CITY_AND_NUMBER_WITHOUT_TRUNK_PREFIX:
-        case PHONE_HOME_WHOLE_NUMBER:
-        case CREDIT_CARD_NAME_FULL:
-        case CREDIT_CARD_NUMBER:
-        case CREDIT_CARD_EXP_MONTH:
-        case CREDIT_CARD_EXP_2_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_4_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR:
-        case CREDIT_CARD_TYPE:
-        case CREDIT_CARD_VERIFICATION_CODE:
-        case COMPANY_NAME:
-        case MERCHANT_EMAIL_SIGNUP:
-        case MERCHANT_PROMO_CODE:
-        case PASSWORD:
-        case ACCOUNT_CREATION_PASSWORD:
-        case NOT_ACCOUNT_CREATION_PASSWORD:
-        case USERNAME:
-        case USERNAME_AND_EMAIL_ADDRESS:
-        case NEW_PASSWORD:
-        case PROBABLY_NEW_PASSWORD:
-        case NOT_NEW_PASSWORD:
-        case CREDIT_CARD_NAME_FIRST:
-        case CREDIT_CARD_NAME_LAST:
-        case PHONE_HOME_EXTENSION:
-        case CONFIRMATION_PASSWORD:
-        case AMBIGUOUS_TYPE:
-        case SEARCH_TERM:
-        case PRICE:
-        case NUMERIC_QUANTITY:
-        case NOT_PASSWORD:
-        case SINGLE_USERNAME:
-        case NOT_USERNAME:
-        case ONE_TIME_CODE:
-        case NAME_LAST_FIRST:
-        case NAME_LAST_CONJUNCTION:
-        case NAME_LAST_SECOND:
-        case NAME_HONORIFIC_PREFIX:
-        case IBAN_VALUE:
-        case MAX_VALID_FIELD_TYPE:
-        case CREDIT_CARD_STANDALONE_VERIFICATION_CODE:
-        case SINGLE_USERNAME_FORGOT_PASSWORD:
-        case SINGLE_USERNAME_WITH_INTERMEDIATE_VALUES:
-        case PASSPORT_NUMBER:
-        case PASSPORT_ISSUING_COUNTRY:
-        case PASSPORT_EXPIRATION_DATE:
-        case PASSPORT_ISSUE_DATE:
-        case LOYALTY_MEMBERSHIP_PROGRAM:
-        case LOYALTY_MEMBERSHIP_PROVIDER:
-        case LOYALTY_MEMBERSHIP_ID:
-        case VEHICLE_LICENSE_PLATE:
-        case VEHICLE_VIN:
-        case VEHICLE_MAKE:
-        case VEHICLE_MODEL:
-        case VEHICLE_YEAR:
-        case VEHICLE_PLATE_STATE:
-        case DRIVERS_LICENSE_REGION:
-        case DRIVERS_LICENSE_NUMBER:
-        case DRIVERS_LICENSE_EXPIRATION_DATE:
-        case DRIVERS_LICENSE_ISSUE_DATE:
-        case EMAIL_OR_LOYALTY_MEMBERSHIP_ID:
-        case NATIONAL_ID_CARD_NUMBER:
-        case NATIONAL_ID_CARD_EXPIRATION_DATE:
-        case NATIONAL_ID_CARD_ISSUE_DATE:
-        case NATIONAL_ID_CARD_ISSUING_COUNTRY:
-        case REDRESS_NUMBER:
-        case KNOWN_TRAVELER_NUMBER:
-        case KNOWN_TRAVELER_NUMBER_EXPIRATION_DATE:
-        case FLIGHT_RESERVATION_FLIGHT_NUMBER:
-        case FLIGHT_RESERVATION_TICKET_NUMBER:
-        case FLIGHT_RESERVATION_CONFIRMATION_CODE:
-        case FLIGHT_RESERVATION_ARRIVAL_AIRPORT:
-        case FLIGHT_RESERVATION_DEPARTURE_AIRPORT:
-        case FLIGHT_RESERVATION_DEPARTURE_DATE:
-        case ORDER_ID:
-        case ORDER_DATE:
-        case ORDER_MERCHANT_NAME:
-        case SHIPMENT_TRACKING_NUMBER:
-          NOTREACHED() << field_type << " type is not in that group.";
-      }
-      break;
-
-    case FieldTypeGroup::kEmail:
-      group = GROUP_EMAIL;
-      break;
-
-    case FieldTypeGroup::kPhone:
-      group = GROUP_PHONE;
-      break;
-
-    case FieldTypeGroup::kCreditCard:
-      switch (field_type) {
-        case CREDIT_CARD_NAME_FULL:
-        case CREDIT_CARD_NAME_FIRST:
-        case CREDIT_CARD_NAME_LAST:
-          group = GROUP_CREDIT_CARD_NAME;
-          break;
-        case CREDIT_CARD_NUMBER:
-          group = GROUP_CREDIT_CARD_NUMBER;
-          break;
-        case CREDIT_CARD_TYPE:
-          group = GROUP_CREDIT_CARD_TYPE;
-          break;
-        case CREDIT_CARD_EXP_MONTH:
-        case CREDIT_CARD_EXP_2_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_4_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR:
-        case CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR:
-          group = GROUP_CREDIT_CARD_DATE;
-          break;
-        case CREDIT_CARD_VERIFICATION_CODE:
-          group = GROUP_CREDIT_CARD_VERIFICATION;
-          break;
-        default:
-          NOTREACHED() << field_type << " has no group assigned (ambiguous)";
-      }
-      break;
-
-    case FieldTypeGroup::kStandaloneCvcField:
-      group = GROUP_STANDALONE_CREDIT_CARD_VERIFICATION;
-      break;
-
-    case FieldTypeGroup::kPasswordField:
-      group = GROUP_PASSWORD;
-      break;
-
-    case FieldTypeGroup::kUsernameField:
-      group = GROUP_USERNAME;
-      break;
-
-    case FieldTypeGroup::kUnfillable:
-      group = GROUP_UNFILLABLE;
-      break;
-
-    case FieldTypeGroup::kOneTimePassword:
-      group = GROUP_ONE_TIME_PASSWORD;
-      break;
-
-    case FieldTypeGroup::kTransaction:
-      NOTREACHED();
-  }
-
-  // Use bits 8-15 for the group and bits 0-7 for the metric.
-  static_assert(NUM_FIELD_TYPE_QUALITY_METRICS <= UINT8_MAX,
-                "maximum field type quality metric must fit into 8 bits");
-  static_assert(NUM_FIELD_TYPE_GROUPS_FOR_METRICS <= UINT8_MAX,
-                "number of field type groups must fit into 8 bits");
-  return (group << 8) | metric;
-}
-
-namespace {
 
 const char* GetQualityMetricPredictionSource(
     QualityMetricPredictionSource source) {
@@ -795,7 +467,497 @@ void LogPredictionQualityMetrics(
       is_empty, is_ambiguous);
 }
 
+enum class FieldTypeMetricsStage {
+  kFormLoad = 0,
+  kParsing = 1,
+  kDynamicReparse = 2,
+  kSuggestion = 3,
+  kSubmission = 4,
+  kMaxValue = kSubmission,
+};
+
+enum class FieldTypeMetricsSource {
+  kHeuristic = 0,
+  kServer = 1,
+  kOverall = 2,
+  kVoted = 3,
+  kHtml = 4,
+  kMaxValue = kHtml,
+};
+
+std::string_view FieldTypeMetricsStageToString(FieldTypeMetricsStage stage) {
+  switch (stage) {
+    case FieldTypeMetricsStage::kFormLoad:
+      return "AtFormLoad";
+    case FieldTypeMetricsStage::kParsing:
+      return "AtParsing";
+    case FieldTypeMetricsStage::kDynamicReparse:
+      return "AtDynamicReparse";
+    case FieldTypeMetricsStage::kSuggestion:
+      return "AtSuggestion";
+    case FieldTypeMetricsStage::kSubmission:
+      return "AtSubmission";
+  }
+  NOTREACHED();
+}
+
+std::string_view FieldTypeMetricsSourceToString(FieldTypeMetricsSource source) {
+  switch (source) {
+    case FieldTypeMetricsSource::kHeuristic:
+      return "Heuristic";
+    case FieldTypeMetricsSource::kServer:
+      return "Server";
+    case FieldTypeMetricsSource::kOverall:
+      return "Overall";
+    case FieldTypeMetricsSource::kVoted:
+      return "Voted";
+    case FieldTypeMetricsSource::kHtml:
+      return "Html";
+  }
+  NOTREACHED();
+}
+
+bool IsFocusTriggerSource(AutofillSuggestionTriggerSource source) {
+  switch (source) {
+    case AutofillSuggestionTriggerSource::kFormControlElementClicked:
+    case AutofillSuggestionTriggerSource::kTextareaFocusedWithoutClick:
+    case AutofillSuggestionTriggerSource::kContentEditableClicked:
+    case AutofillSuggestionTriggerSource::kPasswordManagerProcessedFocusedField:
+      return true;
+    case AutofillSuggestionTriggerSource::kUnspecified:
+    case AutofillSuggestionTriggerSource::kTextFieldValueChanged:
+    case AutofillSuggestionTriggerSource::kTextFieldDidReceiveKeyDown:
+    case AutofillSuggestionTriggerSource::kOpenTextDataListChooser:
+    case AutofillSuggestionTriggerSource::kPasswordManager:
+    case AutofillSuggestionTriggerSource::kiOS:
+    case AutofillSuggestionTriggerSource::kManualFallbackPasswords:
+    case AutofillSuggestionTriggerSource::kComposeDialogLostFocus:
+    case AutofillSuggestionTriggerSource::kComposeDelayedProactiveNudge:
+    case AutofillSuggestionTriggerSource::kProactivePasswordRecovery:
+    case AutofillSuggestionTriggerSource::kGmailOneTimePasswordAvailable:
+    case AutofillSuggestionTriggerSource::kGlic:
+      return false;
+  }
+  NOTREACHED();
+}
+
+void LogFieldTypeMetrics(const AutofillField& field,
+                         DenseSet<FieldTypeMetricsStage> stages,
+                         DenseSet<FieldTypeMetricsSource> sources) {
+  if (stages.contains_any({FieldTypeMetricsStage::kFormLoad,
+                           FieldTypeMetricsStage::kParsing,
+                           FieldTypeMetricsStage::kDynamicReparse})) {
+    CHECK(!sources.contains_any(
+        {FieldTypeMetricsSource::kOverall, FieldTypeMetricsSource::kVoted}));
+  }
+  if (stages.contains(FieldTypeMetricsStage::kSuggestion)) {
+    CHECK(!sources.contains(FieldTypeMetricsSource::kVoted));
+  }
+
+  auto emit = [](FieldTypeMetricsStage stage, FieldTypeMetricsSource source,
+                 FieldType type) {
+    base::UmaHistogramExactLinear(
+        base::StrCat({"Autofill.FieldType.",
+                      FieldTypeMetricsStageToString(stage), ".",
+                      FieldTypeMetricsSourceToString(source)}),
+        type, MAX_VALID_FIELD_TYPE);
+  };
+
+  for (FieldTypeMetricsStage stage : stages) {
+    for (FieldTypeMetricsSource source : sources) {
+      switch (source) {
+        case FieldTypeMetricsSource::kHeuristic:
+          emit(stage, source, field.heuristic_type());
+          break;
+        case FieldTypeMetricsSource::kServer:
+          emit(stage, source, field.server_type());
+          break;
+        case FieldTypeMetricsSource::kOverall:
+          for (FieldType overall_type : field.Type().GetTypes()) {
+            emit(stage, source, overall_type);
+          }
+          break;
+        case FieldTypeMetricsSource::kVoted:
+          for (FieldType voted_type : field.possible_types()) {
+            emit(stage, source, voted_type);
+          }
+          break;
+        case FieldTypeMetricsSource::kHtml:
+          emit(stage, source,
+               HtmlFieldTypeToBestCorrespondingFieldType(field.html_type()));
+          break;
+      }
+    }
+  }
+}
+
+void LogFieldTypeMetrics(const FormStructure& form,
+                         DenseSet<FieldTypeMetricsStage> stages,
+                         DenseSet<FieldTypeMetricsSource> sources) {
+  for (const std::unique_ptr<AutofillField>& field : form) {
+    LogFieldTypeMetrics(*field, stages, sources);
+  }
+}
+
+// Logs field type metrics for every field of `form_structure` that also
+// appears in `form`.
+void LogFieldTypeMetrics(const FormStructure& form_structure,
+                         const FormData& form,
+                         DenseSet<FieldTypeMetricsStage> stages,
+                         DenseSet<FieldTypeMetricsSource> sources) {
+  if (std::ranges::equal(form_structure.fields(), form.fields(), {},
+                         &FormFieldData::global_id,
+                         &FormFieldData::global_id)) {
+    for (const std::unique_ptr<AutofillField>& field : form_structure) {
+      LogFieldTypeMetrics(*field, stages, sources);
+    }
+    return;
+  }
+  const auto form_field_ids = base::MakeFlatSet<FieldGlobalId>(
+      form.fields(), {}, &FormFieldData::global_id);
+  for (const std::unique_ptr<AutofillField>& field : form_structure) {
+    if (form_field_ids.contains(field->global_id())) {
+      LogFieldTypeMetrics(*field, stages, sources);
+    }
+  }
+}
+
 }  // namespace
+
+// First, translates |field_type| to the corresponding logical |group| from
+// |FieldTypeGroupForMetrics|.  Then, interpolates this with the given |metric|,
+// which should be in the range [0, |num_possible_metrics|).
+// Returns the interpolated index.
+//
+// The interpolation maps the pair (|group|, |metric|) to a single index, so
+// that all the indices for a given group are adjacent.  In particular, with
+// the groups {AMBIGUOUS, NAME, ...} combining with the metrics
+// {UNKNOWN, MATCH, MISMATCH}, we create this set of mapped indices:
+// {
+//   AMBIGUOUS+UNKNOWN,
+//   AMBIGUOUS+MATCH,
+//   AMBIGUOUS+MISMATCH,
+//   NAME+UNKNOWN,
+//   NAME+MATCH,
+//   NAME+MISMATCH,
+//   ...
+// }.
+//
+// Clients must ensure that |field_type| is one of the types Chrome supports
+// natively, e.g. |field_type| must not be a billing address.
+// NOTE: This is defined outside of the anonymous namespace so that it can be
+// accessed from the unit test file. It is not exposed in the header file,
+// however, because it is not intended for consumption outside of the metrics
+// implementation.
+int GetFieldTypeGroupPredictionQualityMetric(FieldType field_type,
+                                             FieldTypeQualityMetric metric) {
+  DCHECK_LT(metric, NUM_FIELD_TYPE_QUALITY_METRICS);
+
+  FieldTypeGroupForMetrics group = GROUP_AMBIGUOUS;
+  switch (GroupTypeOfFieldType(field_type)) {
+    case FieldTypeGroup::kNoGroup:
+      group = GROUP_AMBIGUOUS;
+      break;
+
+    case FieldTypeGroup::kName:
+      group = GROUP_NAME;
+      break;
+
+    case FieldTypeGroup::kCompany:
+      group = GROUP_COMPANY;
+      break;
+
+    case FieldTypeGroup::kIban:
+      group = GROUP_IBAN;
+      break;
+
+    case FieldTypeGroup::kAutofillAi:
+      group = GROUP_AUTOFILL_AI;
+      break;
+
+    case FieldTypeGroup::kLoyaltyCard:
+      group = GROUP_LOYALTY_CARD;
+      break;
+
+    case FieldTypeGroup::kAddress:
+      switch (field_type) {
+        case ADDRESS_HOME_LINE1:
+          group = GROUP_ADDRESS_LINE_1;
+          break;
+        case ADDRESS_HOME_LINE2:
+          group = GROUP_ADDRESS_LINE_2;
+          break;
+        case ADDRESS_HOME_LINE3:
+          group = GROUP_ADDRESS_LINE_3;
+          break;
+        case ADDRESS_HOME_APT:
+        case ADDRESS_HOME_APT_NUM:
+        case ADDRESS_HOME_APT_TYPE:
+          group = GROUP_ADDRESS_HOME_APT_NUM;
+          break;
+        case ADDRESS_HOME_HOUSE_NUMBER_AND_APT:
+          group = GROUP_ADDRESS_HOME_HOUSE_NUMBER_AND_APT;
+          break;
+        case ADDRESS_HOME_STREET_ADDRESS:
+          group = GROUP_STREET_ADDRESS;
+          break;
+        case ADDRESS_HOME_CITY:
+          group = GROUP_ADDRESS_CITY;
+          break;
+        case ADDRESS_HOME_STATE:
+          group = GROUP_ADDRESS_STATE;
+          break;
+        case ADDRESS_HOME_ZIP:
+          group = GROUP_ADDRESS_ZIP;
+          break;
+        case ADDRESS_HOME_ZIP_PREFIX:
+          group = GROUP_ADDRESS_HOME_ZIP_PREFIX;
+          break;
+        case ADDRESS_HOME_ZIP_SUFFIX:
+          group = GROUP_ADDRESS_HOME_ZIP_SUFFIX;
+          break;
+        case ADDRESS_HOME_COUNTRY:
+          group = GROUP_ADDRESS_COUNTRY;
+          break;
+        case ADDRESS_HOME_STREET_NAME:
+          group = GROUP_ADDRESS_HOME_STREET_NAME;
+          break;
+        case ADDRESS_HOME_SORTING_CODE:
+          group = GROUP_ADDRESS_HOME_SORTING_CODE;
+          break;
+        case ADDRESS_HOME_DEPENDENT_LOCALITY:
+          group = GROUP_ADDRESS_HOME_DEPENDENT_LOCALITY;
+          break;
+        case ADDRESS_HOME_HOUSE_NUMBER:
+          group = GROUP_ADDRESS_HOME_HOUSE_NUMBER;
+          break;
+        case ADDRESS_HOME_SUBPREMISE:
+          group = GROUP_ADDRESS_HOME_SUBPREMISE;
+          break;
+        case ADDRESS_HOME_OTHER_SUBUNIT:
+          group = GROUP_ADDRESS_HOME_OTHER_SUBUNIT;
+          break;
+        case ADDRESS_HOME_ADDRESS:
+          group = GROUP_ADDRESS_HOME_ADDRESS;
+          break;
+        case ADDRESS_HOME_ADDRESS_WITH_NAME:
+          group = GROUP_ADDRESS_HOME_ADDRESS_WITH_NAME;
+          break;
+        case ADDRESS_HOME_FLOOR:
+          group = GROUP_ADDRESS_HOME_FLOOR;
+          break;
+        case ADDRESS_HOME_LANDMARK:
+          group = GROUP_ADDRESS_HOME_LANDMARK;
+          break;
+        case ADDRESS_HOME_BETWEEN_STREETS:
+        case ADDRESS_HOME_BETWEEN_STREETS_1:
+        case ADDRESS_HOME_BETWEEN_STREETS_2:
+          group = GROUP_ADDRESS_HOME_BETWEEN_STREETS;
+          break;
+        case ADDRESS_HOME_ADMIN_LEVEL2:
+          group = GROUP_ADDRESS_HOME_ADMIN_LEVEL2;
+          break;
+        case ADDRESS_HOME_OVERFLOW:
+          group = GROUP_ADDRESS_HOME_OVERFLOW;
+          break;
+        case ADDRESS_HOME_OVERFLOW_AND_LANDMARK:
+          group = GROUP_ADDRESS_HOME_OVERFLOW_AND_LANDMARK;
+          break;
+        case ADDRESS_HOME_BETWEEN_STREETS_OR_LANDMARK:
+          group = GROUP_ADDRESS_HOME_BETWEEN_STREETS_OR_LANDMARK;
+          break;
+        case ADDRESS_HOME_STREET_LOCATION:
+          group = GROUP_ADDRESS_HOME_STREET_LOCATION;
+          break;
+        case ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY:
+          group = GROUP_ADDRESS_HOME_STREET_LOCATION_AND_LOCALITY;
+          break;
+        case ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK:
+          group = GROUP_ADDRESS_HOME_STREET_LOCATION_AND_LANDMARK;
+          break;
+        case ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK:
+          group = GROUP_ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK;
+          break;
+        case ADDRESS_HOME_ZIP_AND_CITY:
+          group = GROUP_ADDRESS_HOME_ZIP_AND_CITY;
+          break;
+        case ADDRESS_HOME_DEPENDENT_SUB_LOCALITY:
+          group = GROUP_ADDRESS_HOME_DEPENDENT_SUB_LOCALITY;
+          break;
+        case DELIVERY_INSTRUCTIONS:
+          group = GROUP_DELIVERY_INSTRUCTIONS;
+          break;
+        case UNKNOWN_TYPE:
+          group = GROUP_UNKNOWN_TYPE;
+          break;
+        case NO_SERVER_DATA:
+        case EMPTY_TYPE:
+        case NAME_FIRST:
+        case NAME_MIDDLE:
+        case NAME_LAST:
+        case NAME_MIDDLE_INITIAL:
+        case NAME_FULL:
+        case NAME_SUFFIX:
+        case ALTERNATIVE_FULL_NAME:
+        case ALTERNATIVE_GIVEN_NAME:
+        case ALTERNATIVE_FAMILY_NAME:
+        case EMAIL_ADDRESS:
+        case PHONE_HOME_NUMBER:
+        case PHONE_HOME_NUMBER_PREFIX:
+        case PHONE_HOME_NUMBER_SUFFIX:
+        case PHONE_HOME_CITY_CODE:
+        case PHONE_HOME_CITY_CODE_WITH_TRUNK_PREFIX:
+        case PHONE_HOME_COUNTRY_CODE:
+        case PHONE_HOME_CITY_AND_NUMBER:
+        case PHONE_HOME_CITY_AND_NUMBER_WITHOUT_TRUNK_PREFIX:
+        case PHONE_HOME_WHOLE_NUMBER:
+        case CREDIT_CARD_NAME_FULL:
+        case CREDIT_CARD_NUMBER:
+        case CREDIT_CARD_EXP_MONTH:
+        case CREDIT_CARD_EXP_2_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_4_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR:
+        case CREDIT_CARD_TYPE:
+        case CREDIT_CARD_VERIFICATION_CODE:
+        case COMPANY_NAME:
+        case MERCHANT_EMAIL_SIGNUP:
+        case MERCHANT_PROMO_CODE:
+        case PASSWORD:
+        case ACCOUNT_CREATION_PASSWORD:
+        case NOT_ACCOUNT_CREATION_PASSWORD:
+        case USERNAME:
+        case USERNAME_AND_EMAIL_ADDRESS:
+        case NEW_PASSWORD:
+        case PROBABLY_NEW_PASSWORD:
+        case NOT_NEW_PASSWORD:
+        case CREDIT_CARD_NAME_FIRST:
+        case CREDIT_CARD_NAME_LAST:
+        case PHONE_HOME_EXTENSION:
+        case CONFIRMATION_PASSWORD:
+        case AMBIGUOUS_TYPE:
+        case SEARCH_TERM:
+        case PRICE:
+        case NUMERIC_QUANTITY:
+        case NOT_PASSWORD:
+        case SINGLE_USERNAME:
+        case NOT_USERNAME:
+        case ONE_TIME_CODE:
+        case NAME_LAST_FIRST:
+        case NAME_LAST_CONJUNCTION:
+        case NAME_LAST_SECOND:
+        case NAME_HONORIFIC_PREFIX:
+        case IBAN_VALUE:
+        case MAX_VALID_FIELD_TYPE:
+        case CREDIT_CARD_STANDALONE_VERIFICATION_CODE:
+        case SINGLE_USERNAME_FORGOT_PASSWORD:
+        case SINGLE_USERNAME_WITH_INTERMEDIATE_VALUES:
+        case PASSPORT_NUMBER:
+        case PASSPORT_ISSUING_COUNTRY:
+        case PASSPORT_EXPIRATION_DATE:
+        case PASSPORT_ISSUE_DATE:
+        case LOYALTY_MEMBERSHIP_PROGRAM:
+        case LOYALTY_MEMBERSHIP_PROVIDER:
+        case LOYALTY_MEMBERSHIP_ID:
+        case VEHICLE_LICENSE_PLATE:
+        case VEHICLE_VIN:
+        case VEHICLE_MAKE:
+        case VEHICLE_MODEL:
+        case VEHICLE_YEAR:
+        case VEHICLE_PLATE_STATE:
+        case DRIVERS_LICENSE_REGION:
+        case DRIVERS_LICENSE_NUMBER:
+        case DRIVERS_LICENSE_EXPIRATION_DATE:
+        case DRIVERS_LICENSE_ISSUE_DATE:
+        case EMAIL_OR_LOYALTY_MEMBERSHIP_ID:
+        case NATIONAL_ID_CARD_NUMBER:
+        case NATIONAL_ID_CARD_EXPIRATION_DATE:
+        case NATIONAL_ID_CARD_ISSUE_DATE:
+        case NATIONAL_ID_CARD_ISSUING_COUNTRY:
+        case REDRESS_NUMBER:
+        case KNOWN_TRAVELER_NUMBER:
+        case KNOWN_TRAVELER_NUMBER_EXPIRATION_DATE:
+        case FLIGHT_RESERVATION_FLIGHT_NUMBER:
+        case FLIGHT_RESERVATION_TICKET_NUMBER:
+        case FLIGHT_RESERVATION_CONFIRMATION_CODE:
+        case FLIGHT_RESERVATION_ARRIVAL_AIRPORT:
+        case FLIGHT_RESERVATION_DEPARTURE_AIRPORT:
+        case FLIGHT_RESERVATION_DEPARTURE_DATE:
+        case ORDER_ID:
+        case ORDER_DATE:
+        case ORDER_MERCHANT_NAME:
+        case SHIPMENT_TRACKING_NUMBER:
+          NOTREACHED() << field_type << " type is not in that group.";
+      }
+      break;
+
+    case FieldTypeGroup::kEmail:
+      group = GROUP_EMAIL;
+      break;
+
+    case FieldTypeGroup::kPhone:
+      group = GROUP_PHONE;
+      break;
+
+    case FieldTypeGroup::kCreditCard:
+      switch (field_type) {
+        case CREDIT_CARD_NAME_FULL:
+        case CREDIT_CARD_NAME_FIRST:
+        case CREDIT_CARD_NAME_LAST:
+          group = GROUP_CREDIT_CARD_NAME;
+          break;
+        case CREDIT_CARD_NUMBER:
+          group = GROUP_CREDIT_CARD_NUMBER;
+          break;
+        case CREDIT_CARD_TYPE:
+          group = GROUP_CREDIT_CARD_TYPE;
+          break;
+        case CREDIT_CARD_EXP_MONTH:
+        case CREDIT_CARD_EXP_2_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_4_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR:
+        case CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR:
+          group = GROUP_CREDIT_CARD_DATE;
+          break;
+        case CREDIT_CARD_VERIFICATION_CODE:
+          group = GROUP_CREDIT_CARD_VERIFICATION;
+          break;
+        default:
+          NOTREACHED() << field_type << " has no group assigned (ambiguous)";
+      }
+      break;
+
+    case FieldTypeGroup::kStandaloneCvcField:
+      group = GROUP_STANDALONE_CREDIT_CARD_VERIFICATION;
+      break;
+
+    case FieldTypeGroup::kPasswordField:
+      group = GROUP_PASSWORD;
+      break;
+
+    case FieldTypeGroup::kUsernameField:
+      group = GROUP_USERNAME;
+      break;
+
+    case FieldTypeGroup::kUnfillable:
+      group = GROUP_UNFILLABLE;
+      break;
+
+    case FieldTypeGroup::kOneTimePassword:
+      group = GROUP_ONE_TIME_PASSWORD;
+      break;
+
+    case FieldTypeGroup::kTransaction:
+      NOTREACHED();
+  }
+
+  // Use bits 8-15 for the group and bits 0-7 for the metric.
+  static_assert(NUM_FIELD_TYPE_QUALITY_METRICS <= UINT8_MAX,
+                "maximum field type quality metric must fit into 8 bits");
+  static_assert(NUM_FIELD_TYPE_GROUPS_FOR_METRICS <= UINT8_MAX,
+                "number of field type groups must fit into 8 bits");
+  return (group << 8) | metric;
+}
 
 void LogHeuristicPredictionQualityMetrics(
     FormInteractionsUkmLogger& form_interactions_ukm_logger,
@@ -1000,6 +1162,62 @@ void LogFieldPredictionOverlapMetrics(const AutofillField& field) {
     base::UmaHistogramEnumeration(
         base::StrCat({prefix, prediction_source, field_type_str}), sample);
   }
+}
+
+void LogFieldTypeMetricsAtParsing(const FormStructure& form_structure,
+                                  const FormData& form,
+                                  FieldTypeSource source,
+                                  FieldTypeMetricsState& state) {
+  if (form.version() < form_structure.last_predicted_version(source)) {
+    return;
+  }
+  switch (source) {
+    case FieldTypeSource::kHeuristicsOrAutocomplete: {
+      const bool is_first_parse =
+          !std::exchange(state.logged_initial_parse, true);
+      LogFieldTypeMetrics(
+          form_structure, form,
+          {FieldTypeMetricsStage::kParsing,
+           is_first_parse ? FieldTypeMetricsStage::kFormLoad
+                          : FieldTypeMetricsStage::kDynamicReparse},
+          {FieldTypeMetricsSource::kHeuristic, FieldTypeMetricsSource::kHtml});
+      break;
+    }
+    case FieldTypeSource::kAutofillServer: {
+      const FormSignature form_signature = CalculateFormSignature(form);
+      if (state.last_logged_server_signature == form_signature) {
+        return;
+      }
+      const bool is_first_parse =
+          !std::exchange(state.last_logged_server_signature, form_signature);
+      LogFieldTypeMetrics(
+          form_structure, form,
+          {FieldTypeMetricsStage::kParsing,
+           is_first_parse ? FieldTypeMetricsStage::kFormLoad
+                          : FieldTypeMetricsStage::kDynamicReparse},
+          {FieldTypeMetricsSource::kServer});
+      break;
+    }
+    case FieldTypeSource::kAutofillAiModel:
+      break;
+  }
+}
+
+void LogFieldTypeMetricsAtSuggestion(
+    const AutofillField& field,
+    AutofillSuggestionTriggerSource trigger_source) {
+  if (!IsFocusTriggerSource(trigger_source)) {
+    return;
+  }
+  LogFieldTypeMetrics(
+      field, {FieldTypeMetricsStage::kSuggestion},
+      {FieldTypeMetricsSource::kHeuristic, FieldTypeMetricsSource::kServer,
+       FieldTypeMetricsSource::kOverall, FieldTypeMetricsSource::kHtml});
+}
+
+void LogFieldTypeMetricsAtSubmission(const FormStructure& form) {
+  LogFieldTypeMetrics(form, {FieldTypeMetricsStage::kSubmission},
+                      DenseSet<FieldTypeMetricsSource>::all());
 }
 
 void LogFieldTypeAtSubmissionMetrics(const AutofillField& field) {

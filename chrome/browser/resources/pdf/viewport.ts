@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import {getInstance as getAnnouncerInstance} from 'chrome://resources/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReached, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {EventTracker} from 'chrome://resources/js/event_tracker.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {hasKeyModifiers, isRTL} from 'chrome://resources/js/util.js';
@@ -1101,7 +1101,7 @@ export class Viewport {
         this.fittingType_ = fittingType;
         return;
       default:
-        assertNotReached('Invalid fittingType');
+        assertNotReachedCase(fittingType, 'Invalid fittingType');
     }
   }
 
@@ -1727,7 +1727,7 @@ export class Viewport {
   }
 
   /**
-   * Handles a navigation request to a destination from the current controller.
+   * Handles a navigation request to a destination from the plugin controller.
    * @param x The in-screen x coordinate for the destination.
    *     If `x` is undefined, retain current x coordinate value.
    * @param y The in-screen y coordinate for the destination.
@@ -2077,11 +2077,6 @@ class ScrollContent {
    * @param content The new contents.
    */
   private attachContent_(content: Node) {
-    // We don't actually replace the content in the DOM, as the controller
-    // implementations take care of "removal" in controller-specific ways:
-    //
-    // 1. Plugin content gets added once, then hidden and revealed using CSS.
-    // 2. Ink content gets removed directly from the DOM on unload.
     if (!content.parentNode) {
       this.content_.appendChild(content);
     }

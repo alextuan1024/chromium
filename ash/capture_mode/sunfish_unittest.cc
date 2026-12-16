@@ -63,9 +63,11 @@
 #include "ash/test/ash_test_base.h"
 #include "ash/test/ash_test_util.h"
 #include "ash/test/test_ash_web_view_factory.h"
+#include "ash/wm/desks/desks_util.h"
 #include "ash/wm/tablet_mode/tablet_mode_controller_test_api.h"
 #include "ash/wm/window_util.h"
 #include "base/auto_reset.h"
+#include "base/command_line.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/test/bind.h"
@@ -93,6 +95,7 @@
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/test/clipboard_test_util.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/display/screen.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/animation/throb_animation.h"
@@ -106,6 +109,7 @@
 #include "ui/views/test/widget_test.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "ui/wm/core/cursor_manager.h"
 #include "ui/wm/core/window_util.h"
 #include "url/gurl.h"
 
@@ -155,15 +159,21 @@ constexpr base::TimeDelta kImageSearchRequestStartDelay = base::Seconds(1);
 // button cannot fit inside.
 constexpr int kSmallRegionEdgeLength = 20;
 
+// Waits until an image has been captured for `expected_capture_type`. The
+// callback the test API takes is a OnceCallback that the controller consumes
+// on the next capture of *any* type, so rearm it until the expected type
+// arrives: a capture still in flight - the kTextDetection one that selecting
+// a region starts, say - would otherwise consume it and leave the wait
+// hanging until the RunLoop times out.
 void WaitForImageCapturedForSearch(PerformCaptureType expected_capture_type) {
-  base::test::TestFuture<void> image_captured_future;
-  CaptureModeTestApi().SetOnImageCapturedForSearchCallback(
-      base::BindLambdaForTesting([&](PerformCaptureType capture_type) {
-        if (capture_type == expected_capture_type) {
-          image_captured_future.SetValue();
-        }
-      }));
-  EXPECT_TRUE(image_captured_future.Wait());
+  while (true) {
+    base::test::TestFuture<PerformCaptureType> image_captured_future;
+    CaptureModeTestApi().SetOnImageCapturedForSearchCallback(
+        image_captured_future.GetCallback());
+    if (image_captured_future.Get() == expected_capture_type) {
+      return;
+    }
+  }
 }
 
 // Waits for capture mode widgets to become visible. This is necessary in some
@@ -241,6 +251,13 @@ class SunfishTestBase : public AshTestBase {
   ~SunfishTestBase() override = default;
 
   // AshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). SetUp()
+    // registers the default user to UserManager by itself.
+    init_params.use_legacy_login = true;
+  }
+
   void SetUp() override {
     base::CommandLine::ForCurrentProcess()->AppendSwitch(
         switches::kAshDebugShortcuts);
@@ -858,6 +875,45 @@ TEST_F(SunfishTest, CheckDlpRestrictions) {
   SelectCaptureModeRegion(event_generator, gfx::Rect(100, 100, 600, 500),
                           /*release_mouse=*/true, /*verify_region=*/false);
   EXPECT_FALSE(controller->IsActive());
+  test_delegate->set_is_allowed_by_dlp(true);
+}
+
+// Tests that if DLP blocks the text-detection capture triggered during session
+// initialization for a remembered region, the session ends cleanly and is not
+// registered as a `ShellObserver`.
+TEST_F(SunfishTest, SessionStoppedByDlpDuringInitialization) {
+  base::test::ScopedFeatureList scoped_feature_list(
+      features::kCaptureModeOnDeviceOcr);
+
+  auto* controller = CaptureModeController::Get();
+  controller->SetType(CaptureModeType::kImage);
+  controller->SetSource(CaptureModeSource::kRegion);
+  controller->SetUserCaptureRegion(gfx::Rect(100, 100, 200, 200),
+                                   /*by_user=*/true);
+
+  auto* test_delegate =
+      static_cast<TestCaptureModeDelegate*>(controller->delegate_for_testing());
+  // Allow the session-init DLP check to pass, then block the capture-operation
+  // DLP check that runs synchronously during `CaptureModeSession::InitInternal`
+  // for text detection.
+  test_delegate->set_on_session_state_changed_callback(
+      base::BindLambdaForTesting(
+          [test_delegate]() { test_delegate->set_is_allowed_by_dlp(false); }));
+
+  base::test::TestFuture<bool> start_future;
+  controller->Start(CaptureModeEntryType::kQuickSettings,
+                    start_future.GetCallback());
+
+  EXPECT_FALSE(start_future.Get());
+  EXPECT_FALSE(controller->IsActive());
+  EXPECT_FALSE(test_delegate->is_session_active());
+
+  // Dispatching a `ShellObserver` notification should not reach the stopped
+  // session.
+  Shell::Get()->NotifyFullscreenStateChanged(
+      /*is_fullscreen=*/false,
+      desks_util::GetActiveDeskContainerForRoot(Shell::GetPrimaryRootWindow()));
+
   test_delegate->set_is_allowed_by_dlp(true);
 }
 

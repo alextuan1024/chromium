@@ -4,10 +4,13 @@
 
 #include "components/autofill/core/browser/payments/payments_requests/create_bnpl_payment_instrument_request.h"
 
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/values.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
@@ -44,7 +47,7 @@ std::string CreateBnplPaymentInstrumentRequest::GetRequestContentType() {
 std::string CreateBnplPaymentInstrumentRequest::GetRequestContent() {
   base::DictValue request_dict;
   base::DictValue context;
-  context.Set("language_code", request_details_.app_locale);
+  context.Set("language_code", request_details_.app_locale.tag_string());
   context.Set("billable_service", kUploadPaymentMethodBillableServiceNumber);
   if (request_details_.billing_customer_number != 0) {
     context.Set("customer_context",
@@ -71,9 +74,9 @@ void CreateBnplPaymentInstrumentRequest::ParseResponse(
     const base::DictValue& response) {
   if (const base::DictValue* buy_now_pay_later_info =
           response.FindDict("buy_now_pay_later_info")) {
-    if (const std::string* instrument_id =
-            buy_now_pay_later_info->FindString("instrument_id")) {
-      instrument_id_ = std::move(*instrument_id);
+    if (std::optional<std::string_view> instrument_id =
+            buy_now_pay_later_info->FindStr("instrument_id")) {
+      instrument_id_ = *instrument_id;
     }
   }
 }

@@ -7,9 +7,10 @@
 #include <optional>
 
 #include "base/notimplemented.h"
-#include "chrome/browser/actor/actor_surface.h"
+#include "chrome/browser/actor/execution_engine_dispatcher.h"
 #include "chrome/browser/actor/tools/registry/tool_definition.h"
 #include "chrome/browser/actor/tools/tool.h"
+#include "components/actor/core/actor_surface.h"
 #include "content/public/browser/web_contents.h"
 
 namespace actor {
@@ -47,10 +48,6 @@ bool ToolRequest::IsTabScoped() const {
   return !GetActorSurfaceHandle().is_null();
 }
 
-bool ToolRequest::AddsTabToObservationSet() const {
-  return IsTabScoped();
-}
-
 GURL ToolRequest::GetURLForJournal() const {
   return GURL::EmptyGURL();
 }
@@ -61,6 +58,10 @@ ActorSurfaceHandle ToolRequest::GetActorSurfaceHandle() const {
 
 std::string ToolRequest::JournalEvent() const {
   return std::string(Name());
+}
+
+bool ToolRequest::SkipsSideEffects() const {
+  return false;
 }
 
 // Defaults to true because most tools interact with a WebContents.
@@ -99,6 +100,11 @@ void ToolRequest::SetSkipObservationDelay(bool skip_observation_delay) {
 
 bool ToolRequest::RequiresOpeningWebContents() const {
   return false;
+}
+
+std::unique_ptr<ExecutionEngineDispatcher> ToolRequest::CreateDispatcher()
+    const {
+  return nullptr;
 }
 
 TabToolRequest::TabToolRequest(ActorSurfaceHandle actor_surface_handle)

@@ -20,10 +20,14 @@
 #import "base/numerics/safe_conversions.h"
 #import "base/sequence_checker.h"
 #import "base/strings/sys_string_conversions.h"
+#import "base/time/time.h"
+#import "base/types/optional_util.h"
 #import "components/enterprise/net/core/enterprise_proxy_error_service.h"
 #import "components/enterprise/net/core/features.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error.h"
+#import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_startup_gate.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_tab_helper.h"
+#import "ios/chrome/browser/enterprise/proxy/model/features.h"
 #import "ios/chrome/browser/enterprise/proxy/model/proxy_auth_challenge_util.h"
 #import "ios/web/public/proxy/proxy_config.h"
 #import "ios/web/public/proxy/proxy_configuration_provider.h"
@@ -58,6 +62,14 @@ constexpr int64_t kUnknownNavigationId = 0;
 // `EnterpriseProxyErrorService` records for the navigation.
 constexpr NSInteger kEnterpriseProxyErrorCode = 1;
 
+constexpr char kProxyAuthChallengeResultHistogram[] =
+    "Enterprise.SecureGateway.ProxyAuthChallengeResult";
+
+void RecordProxyAuthChallengeResult(
+    SecureGatewayProxyAuthChallengeResult result) {
+  base::UmaHistogramEnumeration(kProxyAuthChallengeResultHistogram, result);
+}
+
 // Returns whether `navigation_id` is the pending main-frame navigation of
 // `web_state`.
 bool IsPendingNavigation(web::WebState* web_state, int64_t navigation_id) {
@@ -67,6 +79,18 @@ bool IsPendingNavigation(web::WebState* web_state, int64_t navigation_id) {
   EnterpriseProxyTabHelper* tab_helper =
       EnterpriseProxyTabHelper::FromWebState(web_state);
   return tab_helper && tab_helper->pending_navigation_id() == navigation_id;
+}
+
+// Cancels the challenge answered by `callback` without failing the pending
+// navigation. Answering without credentials or error would instead reject the
+// protection space, which makes CFNetwork fall back to the system "Proxy
+// Authentication Required" prompt for the Secure Gateway proxy.
+void CancelProxyAuthChallenge(
+    web::WebStateDelegate::ProxyAuthCallback callback) {
+  std::move(callback).Run(/*username=*/nil, /*password=*/nil,
+                          [NSError errorWithDomain:NSURLErrorDomain
+                                              code:NSURLErrorCancelled
+                                          userInfo:nil]);
 }
 
 // Returns the ID of the pending main-frame navigation of `web_state` if the
@@ -98,14 +122,22 @@ int64_t GetNavigationIdForChallenge(web::WebState* web_state,
 // navigation `navigation_id` of `web_state` is failed with the enterprise proxy
 // error if it is still pending and enterprise proxy error handling is enabled.
 // If that navigation is no longer pending, the disguised error recorded for it
-// is dropped instead.
+// is dropped instead. Challenges that are not attributed to a pending
+// navigation, e.g. for subresources, are cancelled. Records the result of the
+// challenge, which came with a proposed credential if
+// `has_proposed_credential`.
 void RunProxyAuthCallback(
     enterprise_net::EnterpriseProxyErrorService* enterprise_proxy_error_service,
     base::WeakPtr<web::WebState> web_state,
     int64_t navigation_id,
+    bool has_proposed_credential,
     web::WebStateDelegate::ProxyAuthCallback callback,
     const std::optional<net::AuthCredentials>& credentials) {
   if (credentials.has_value()) {
+    RecordProxyAuthChallengeResult(
+        has_proposed_credential
+            ? SecureGatewayProxyAuthChallengeResult::kCredentialsGivenAgain
+            : SecureGatewayProxyAuthChallengeResult::kCredentialsGiven);
     std::move(callback).Run(base::SysUTF16ToNSString(credentials->username()),
                             base::SysUTF16ToNSString(credentials->password()),
                             /*error=*/nil);
@@ -113,7 +145,9 @@ void RunProxyAuthCallback(
   }
 
   if (navigation_id == kUnknownNavigationId) {
-    std::move(callback).Run(/*username=*/nil, /*password=*/nil, /*error=*/nil);
+    RecordProxyAuthChallengeResult(
+        SecureGatewayProxyAuthChallengeResult::kNotAttributed);
+    CancelProxyAuthChallenge(std::move(callback));
     return;
   }
 
@@ -123,7 +157,9 @@ void RunProxyAuthCallback(
   // dropped instead, along with the disguised error just recorded for it.
   if (!IsPendingNavigation(web_state.get(), navigation_id)) {
     enterprise_proxy_error_service->RemoveDisguisedError(navigation_id);
-    std::move(callback).Run(/*username=*/nil, /*password=*/nil, /*error=*/nil);
+    RecordProxyAuthChallengeResult(
+        SecureGatewayProxyAuthChallengeResult::kErrorDropped);
+    CancelProxyAuthChallenge(std::move(callback));
     return;
   }
 
@@ -131,15 +167,29 @@ void RunProxyAuthCallback(
   // credentials, and `EnterpriseProxyTabHelper` drops the disguised error when
   // the navigation finishes.
   if (!enterprise_net::IsEnterpriseProxyErrorHandlingEnabled()) {
-    std::move(callback).Run(/*username=*/nil, /*password=*/nil, /*error=*/nil);
+    RecordProxyAuthChallengeResult(
+        SecureGatewayProxyAuthChallengeResult::kErrorHandlingDisabled);
+    CancelProxyAuthChallenge(std::move(callback));
     return;
   }
 
+  RecordProxyAuthChallengeResult(
+      SecureGatewayProxyAuthChallengeResult::kSecureGatewayError);
   std::move(callback).Run(
       /*username=*/nil, /*password=*/nil,
       [NSError errorWithDomain:kEnterpriseProxyErrorDomain
                           code:kEnterpriseProxyErrorCode
                       userInfo:nil]);
+}
+
+// Returns whether dynamic proxy routing configurations are applied. WebKit has
+// a bug prior to iOS 18.1 where it does not deliver proxy authentication
+// challenges, so they are not applied on older OS versions.
+bool IsDynamicProxyRoutingSupported() {
+  if (@available(iOS 18.1, *)) {
+    return true;
+  }
+  return false;
 }
 
 // Records the routing `rules` given to WebKit, and the number of rules left out
@@ -179,7 +229,29 @@ ProxyServiceController::ProxyServiceController(
           base::BindRepeating(
               &ProxyServiceController::OnProxyConfigurationsApplied,
               base::Unretained(this)));
-  OnDynamicProxyConfigsStatusChanged();
+  if (!IsDynamicProxyRoutingSupported()) {
+    return;
+  }
+  const base::TimeTicks update_time = base::TimeTicks::Now();
+  const net::ProxyConfig::DynamicRoutingConfig initial_config =
+      enterprise_proxy_service_->GetDynamicRoutingConfig();
+  StartupCompleteness initial_completeness = StartupCompleteness::kQueryService;
+  if (initial_config.is_update_in_progress &&
+      IsEnterpriseProxyStartupGateEnabled()) {
+    EnterpriseProxyStartupGate::RuleCacheState rule_cache_state;
+    if (enterprise_proxy_service_->HasDomainsPendingInitialRules()) {
+      initial_completeness = StartupCompleteness::kIncomplete;
+      rule_cache_state =
+          EnterpriseProxyStartupGate::RuleCacheState::kNoCachedRules;
+    } else {
+      initial_completeness = StartupCompleteness::kComplete;
+      rule_cache_state =
+          EnterpriseProxyStartupGate::RuleCacheState::kCachedRules;
+    }
+    startup_gate_.emplace(rule_cache_state);
+    waiting_for_rules_ = true;
+  }
+  PushRoutingConfig(initial_config, update_time, initial_completeness);
 }
 
 ProxyServiceController::~ProxyServiceController() = default;
@@ -204,6 +276,8 @@ bool ProxyServiceController::MaybeHandleProxyAuthChallenge(
       CreateAuthChallengeInfoFromProtectionSpace(protection_space,
                                                  response_headers);
   if (!auth_info.has_value()) {
+    RecordProxyAuthChallengeResult(
+        SecureGatewayProxyAuthChallengeResult::kNotSecureGateway);
     return false;
   }
 
@@ -216,6 +290,8 @@ bool ProxyServiceController::MaybeHandleProxyAuthChallenge(
           enterprise_proxy_error_service_->EvaluateProxyAuthChallenge(
               *auth_info, destination_url, response_headers, navigation_id);
   if (!interception.has_value()) {
+    RecordProxyAuthChallengeResult(
+        SecureGatewayProxyAuthChallengeResult::kNotSecureGateway);
     return false;
   }
 
@@ -227,11 +303,20 @@ bool ProxyServiceController::MaybeHandleProxyAuthChallenge(
       *std::move(interception),
       base::BindOnce(&RunProxyAuthCallback,
                      base::Unretained(enterprise_proxy_error_service_.get()),
-                     source->GetWeakPtr(), navigation_id, std::move(callback)));
+                     source->GetWeakPtr(), navigation_id,
+                     proposed_credential != nil, std::move(callback)));
   return true;
 }
 
+EnterpriseProxyStartupGate* ProxyServiceController::GetStartupGate() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return base::OptionalToPtr(startup_gate_);
+}
+
 void ProxyServiceController::Shutdown() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  waiting_for_rules_ = false;
+  startup_gate_.reset();
   scoped_observation_.Reset();
   proxy_configurations_applied_subscription_ = {};
   enterprise_proxy_service_ = nullptr;
@@ -243,15 +328,19 @@ void ProxyServiceController::OnDynamicProxyConfigsStatusChanged() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   CHECK(enterprise_proxy_service_);
   CHECK(proxy_configuration_provider_);
-  // WebKit has a bug prior to iOS 18.1 where it does not deliver proxy
-  // authentication challenges, so dynamic proxy routing configurations are not
-  // applied on older OS versions.
-  if (!@available(iOS 18.1, *)) {
+  if (!IsDynamicProxyRoutingSupported()) {
     return;
   }
   const base::TimeTicks update_time = base::TimeTicks::Now();
-  const net::ProxyConfig::DynamicRoutingConfig routing_config =
-      enterprise_proxy_service_->GetDynamicRoutingConfig();
+  PushRoutingConfig(enterprise_proxy_service_->GetDynamicRoutingConfig(),
+                    update_time);
+}
+
+void ProxyServiceController::PushRoutingConfig(
+    const net::ProxyConfig::DynamicRoutingConfig& routing_config,
+    base::TimeTicks update_time,
+    StartupCompleteness completeness) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   std::vector<web::ProxyRule> rules =
       web::TranslateProvisioningDomainRoutingConfig(routing_config);
   // The translation only leaves out the rules without a proxy that WebKit
@@ -271,23 +360,49 @@ void ProxyServiceController::OnDynamicProxyConfigsStatusChanged() {
     rules_ = rules;
     unsupported_rule_count_ = unsupported_rule_count;
   }
+
+  // Completeness only matters until a complete rule set has been applied.
+  bool complete = false;
+  if (waiting_for_rules_) {
+    switch (completeness) {
+      case StartupCompleteness::kQueryService:
+        complete = !enterprise_proxy_service_->HasDomainsPendingInitialRules();
+        break;
+      case StartupCompleteness::kIncomplete:
+        complete = false;
+        break;
+      case StartupCompleteness::kComplete:
+        complete = true;
+        break;
+    }
+  }
   last_request_id_ =
       proxy_configuration_provider_->UpdateProxyConfiguration(std::move(rules));
+  last_request_complete_ = complete;
 }
 
 void ProxyServiceController::OnProxyConfigurationsApplied(
     web::ProxyConfigurationProvider::RequestId request_id,
     size_t config_count) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  // Configurations set for another caller don't reflect `rules_`.
-  // `rules_change_time_` is unset when the rules are set again without having
-  // changed.
-  if (request_id != last_request_id_ || !rules_change_time_.has_value()) {
+  // Configurations set for another caller or for an older push don't reflect
+  // the latest rules from `this`.
+  if (request_id != last_request_id_) {
     return;
   }
-  base::UmaHistogramTimes(kRoutingApplyTimeHistogram,
-                          base::TimeTicks::Now() - *rules_change_time_);
-  base::UmaHistogramCounts10000(kRoutingNativeConfigCountHistogram,
-                                base::saturated_cast<int>(config_count));
-  rules_change_time_.reset();
+  // `rules_change_time_` is unset when the rules are set again without having
+  // changed.
+  if (rules_change_time_.has_value()) {
+    base::UmaHistogramTimes(kRoutingApplyTimeHistogram,
+                            base::TimeTicks::Now() - *rules_change_time_);
+    base::UmaHistogramCounts10000(kRoutingNativeConfigCountHistogram,
+                                  base::saturated_cast<int>(config_count));
+    rules_change_time_.reset();
+  }
+  if (!waiting_for_rules_ || !last_request_complete_) {
+    return;
+  }
+  waiting_for_rules_ = false;
+  CHECK(startup_gate_.has_value());
+  startup_gate_->OnRulesApplied();
 }

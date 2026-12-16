@@ -35,8 +35,13 @@ FieldTypeSet EmailInfo::GetSupportedTypes() const {
   return supported_types;
 }
 
-std::u16string EmailInfo::GetInfo(FieldType type,
-                                  std::string_view app_locale) const {
+bool EmailInfo::IsSettableType(FieldType type) const {
+  return type == EMAIL_ADDRESS || type == EMAIL_OR_LOYALTY_MEMBERSHIP_ID;
+}
+
+std::u16string EmailInfo::GetInfo(
+    FieldType type,
+    const base::i18n::LanguageTag& app_locale) const {
   return GetRawInfo(type);
 }
 
@@ -51,14 +56,15 @@ std::u16string EmailInfo::GetRawInfo(FieldType type) const {
 void EmailInfo::SetRawInfoWithVerificationStatus(FieldType type,
                                                  std::u16string_view value,
                                                  VerificationStatus status) {
-  CHECK(type == EMAIL_ADDRESS || type == EMAIL_OR_LOYALTY_MEMBERSHIP_ID);
+  CHECK(IsSettableType(type));
   email_ = value;
 }
 
-bool EmailInfo::SetInfoWithVerificationStatus(FieldType type,
-                                              std::u16string_view value,
-                                              std::string_view app_locale,
-                                              const VerificationStatus status) {
+bool EmailInfo::SetInfoWithVerificationStatus(
+    FieldType type,
+    std::u16string_view value,
+    const base::i18n::LanguageTag& app_locale,
+    const VerificationStatus status) {
   SetRawInfoWithVerificationStatus(type, value, status);
   return true;
 }

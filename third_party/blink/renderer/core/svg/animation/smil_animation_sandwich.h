@@ -89,20 +89,26 @@ class SVGAnimationElement;
 //
 // Implementation details:
 //
-// UpdateActiveAnimationStack() handles the sorting described above and
-// constructs a vector containing only the active elements.
+// UpdateActive() handles the sorting described above and constructs a vector
+// containing only the active elements.
 //
 // ApplyAnimationValues() computes the actual animation value based on the
-// vector of active elements and applies it to the target element.
+// vector of active elements and applies it to the target element. If there
+// are no active elements the animation value is cleared.
 //
 class SMILAnimationSandwich : public GarbageCollected<SMILAnimationSandwich> {
  public:
   SMILAnimationSandwich();
 
   void Add(SVGAnimationElement* animation);
-  void Remove(SVGAnimationElement* animation);
+  // Removes `animation` from the sandwich. Returns true if the sandwich became
+  // empty while active, so the caller should clear the animated value on
+  // `animation` after updating its own container state.
+  bool Remove(SVGAnimationElement* animation);
 
-  void UpdateActiveAnimationStack(SMILTime presentation_time);
+  // Update the active part of the sandwich for the specified presentation
+  // time. Returns true if the animation value needs to be updated.
+  [[nodiscard]] bool UpdateActive(SMILTime presentation_time);
   bool ApplyAnimationValues();
 
   bool IsEmpty() { return sandwich_.empty(); }

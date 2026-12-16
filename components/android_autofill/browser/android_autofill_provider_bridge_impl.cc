@@ -117,6 +117,7 @@ void AndroidAutofillProviderBridgeImpl::OnFocusChanged(
 
 void AndroidAutofillProviderBridgeImpl::ShowDatalistPopup(
     base::span<const SelectOption> options,
+    const gfx::RectF& bounds,
     bool is_rtl) {
   JNIEnv* env = AttachCurrentThread();
   ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
@@ -135,7 +136,8 @@ void AndroidAutofillProviderBridgeImpl::ShowDatalistPopup(
 
   Java_AutofillProvider_showDatalistPopup(
       env, obj, ToJavaArrayOfStrings(env, values),
-      ToJavaArrayOfStrings(env, labels), is_rtl);
+      ToJavaArrayOfStrings(env, labels), bounds.x(), bounds.y(), bounds.width(),
+      bounds.height(), is_rtl);
 }
 
 void AndroidAutofillProviderBridgeImpl::HideDatalistPopup() {
@@ -146,19 +148,6 @@ void AndroidAutofillProviderBridgeImpl::HideDatalistPopup() {
   }
 
   Java_AutofillProvider_hideDatalistPopup(env, obj);
-}
-
-void AndroidAutofillProviderBridgeImpl::OnTextFieldDidScroll(
-    const FieldInfo& field) {
-  JNIEnv* env = AttachCurrentThread();
-  ScopedJavaLocalRef<jobject> obj = java_ref_.get(env);
-  if (obj.is_null()) {
-    return;
-  }
-
-  Java_AutofillProvider_onTextFieldDidScroll(
-      env, obj, field.index, field.bounds.x(), field.bounds.y(),
-      field.bounds.width(), field.bounds.height());
 }
 
 void AndroidAutofillProviderBridgeImpl::OnFormFieldDidChange(
@@ -281,6 +270,11 @@ void AndroidAutofillProviderBridgeImpl::OnDidShowSuggestions(JNIEnv* env) {
 
 void AndroidAutofillProviderBridgeImpl::OnTriggerPasskeyRequest(JNIEnv* env) {
   delegate_->OnTriggerPasskeyRequest();
+}
+
+void AndroidAutofillProviderBridgeImpl::OnSessionEndedByContextSwitch(
+    JNIEnv* env) {
+  delegate_->OnSessionEndedByContextSwitch();
 }
 
 }  // namespace autofill

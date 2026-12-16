@@ -4,6 +4,7 @@
 
 #include "ui/platform_window/platform_window.h"
 
+#include <optional>
 #include <string>
 
 #include "ui/gfx/geometry/rect.h"
@@ -62,6 +63,8 @@ bool PlatformWindow::CanSetDecorationInsets() const {
   return false;
 }
 
+void PlatformWindow::OnDecorationInsetsChanged() {}
+
 void PlatformWindow::SetVideoCapture() {}
 
 void PlatformWindow::ReleaseVideoCapture() {}
@@ -78,6 +81,14 @@ bool PlatformWindow::IsClientControlledWindowMovementSupported() const {
   return true;
 }
 
+std::optional<bool> PlatformWindow::GetCompositorEnforcedNativeFrame() const {
+  return std::nullopt;
+}
+
 void PlatformWindow::NotifyStartupComplete(const std::string& startup_id) {}
+
+void PlatformWindow::SetGtkApplicationDBusProperties(
+    const std::string& unique_bus_name,
+    const std::string& application_object_path) {}
 
 }  // namespace ui

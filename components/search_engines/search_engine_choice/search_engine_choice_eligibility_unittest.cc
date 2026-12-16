@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/containers/fixed_flat_map.h"
@@ -15,6 +17,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
+#include "base/types/expected.h"
 #include "base/version_info/version_info.h"
 #include "components/country_codes/country_codes.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
@@ -27,6 +30,7 @@
 #include "components/regional_capabilities/regional_capabilities_test_utils.h"
 #include "components/search_engines/choice_made_location.h"
 #include "components/search_engines/search_engine_choice/buildflags.h"
+#include "components/search_engines/search_engine_choice/choice_completion_metadata_store.h"
 #include "components/search_engines/search_engine_choice/search_engine_choice_service.h"
 #include "components/search_engines/search_engine_choice/search_engine_choice_service_test_base.h"
 #include "components/search_engines/search_engine_choice/search_engine_choice_switches.h"
@@ -192,6 +196,9 @@ class SearchEngineChoiceEligibilityTest
 
     lazy_factories.search_engine_choice_service_factory =
         SearchEnginesTestEnvironment::GetSearchEngineChoiceServiceFactory(
+            // TODO(crbug.com/519920699): Remove
+            // `skip_search_engine_choice_service_init_` and the `skip_init`
+            // parameter now that `Init()` no longer needs to be deferred.
             // Deliberately do not Init the service here! We'll do it explicitly
             // either in the test itself when
             // `skip_search_engine_choice_service_init_` is set, or in
@@ -479,6 +486,10 @@ TEST_F(SearchEngineChoiceEligibilityTest,
   if (!kPhoneFormFactors.Has(ui::GetDeviceFormFactor())) {
     GTEST_SKIP();
   }
+
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(
+      switches::kSearchEngineChoiceScreenSnackbar);
 
   base::CommandLine::ForCurrentProcess()->AppendSwitchASCII(
       switches::kSearchEngineChoiceCountry, "JP");
@@ -947,6 +958,11 @@ TEST_F(SearchEngineChoiceEligibilityOverriddenProgramSettingsTest,
 
 TEST_F(SearchEngineChoiceEligibilityOverriddenProgramSettingsTest,
        CurrentEngineNotOfferedInChoiceScreen) {
+#if BUILDFLAG(IS_IOS)
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(
+      switches::kSearchEngineChoiceScreenSnackbar);
+#endif
   SetProgram(kSettingsHighlightCurrentDefault);
 
   // Naver is a prepopulated engine, but it is not available in the default set.
@@ -989,7 +1005,6 @@ struct Spec {
   // Changes and checks are executed in declaration order, as listed here.
   struct Run {
     std::optional<DeviceStateChanges> update_device_state;
-    std::optional<ChoiceStatus> expect_choice_status_before;
     std::optional<ServiceStateChanges> update_service_state;
     std::optional<ExpectationsWithServices> expect_with_services;
     std::optional<ChoiceStatus> expect_choice_status_after;
@@ -999,8 +1014,7 @@ struct Spec {
 #if !BUILDFLAG(IS_IOS)
     kDisabled,
 #endif
-    kEnableJustInTime,
-    kEnabledRetroactive
+    kEnabled,
   };
 
   std::string test_name;
@@ -1045,18 +1059,20 @@ class SearchEngineChoiceEligibilityOnRestoreTest
   void UpdateDeviceState(
       std::optional<Spec::DeviceStateChanges> state_changes,
       std::optional<CountryId>& previous_applied_variations_country_id) {
-    bool restore_detected_in_current_session = false;
     if (state_changes.has_value()) {
       if (state_changes->set_restored) {
-        restore_detected_in_current_session = true;
         latest_restore_time_ = base::Time::Now() - base::Minutes(1);
-        if (base::expected<search_engines::ChoiceCompletionMetadata,
-                           search_engines::ChoiceCompletionMetadata::ParseError>
-                metadata =
-                    search_engines::GetChoiceCompletionMetadata(pref_service_);
-            metadata.has_value()) {
-          metadata->timestamp = latest_restore_time_.value() - base::Minutes(1);
-          search_engines::SetChoiceCompletionMetadata(pref_service_, *metadata);
+        search_engines::ChoiceCompletionMetadataStore metadata_store(
+            pref_service_);
+        if (search_engines::ChoiceCompletionMetadataSetOrError all_metadata =
+                metadata_store.GetAllMetadata();
+            all_metadata.has_value()) {
+          search_engines::ChoiceCompletionMetadataSet updated_metadata;
+          for (search_engines::ChoiceCompletionMetadata entry : *all_metadata) {
+            entry.timestamp = latest_restore_time_.value() - base::Minutes(1);
+            updated_metadata.insert(std::move(entry));
+          }
+          metadata_store.SetAllMetadata(updated_metadata);
         }
       }
 
@@ -1080,8 +1096,6 @@ class SearchEngineChoiceEligibilityOnRestoreTest
     InitService({
         .variation_country_id = current_variations_country,
         .force_reset = true,
-        .restore_detected_in_current_session =
-            restore_detected_in_current_session,
     });
     previous_applied_variations_country_id = current_variations_country;
 
@@ -1144,12 +1158,7 @@ TEST_P(SearchEngineChoiceEligibilityOnRestoreTest, Run) {
         switches::kInvalidateSearchEngineChoiceOnDeviceRestoreDetection);
   } else {
     enabled_features.push_back(
-        {switches::kInvalidateSearchEngineChoiceOnDeviceRestoreDetection,
-         {{switches::kInvalidateChoiceOnRestoreIsRetroactive.name,
-           param.restore_feature_state ==
-                   Spec::RestoreFeatureState::kEnabledRetroactive
-               ? "true"
-               : "false"}}});
+        {switches::kInvalidateSearchEngineChoiceOnDeviceRestoreDetection, {}});
   }
 #endif  // !BUILDFLAG(IS_IOS)
   if (param.waffle_restrict_to_associated_countries_feature_enabled
@@ -1174,10 +1183,6 @@ TEST_P(SearchEngineChoiceEligibilityOnRestoreTest, Run) {
     UpdateDeviceState(current_run.update_device_state,
                       previous_applied_variations_country);
 
-    if (current_run.expect_choice_status_before.has_value()) {
-      CheckChoiceStatus(*current_run.expect_choice_status_before);
-    }
-
     // Done explicitly here, which is why we skip the built-in initialization
     // from the base fixture.
     search_engine_choice_service().Init();
@@ -1201,8 +1206,7 @@ INSTANTIATE_TEST_SUITE_P(
     SearchEngineChoiceEligibilityOnRestoreTest,
     ::testing::ValuesIn(
         {Spec{.test_name = "1p",
-              .restore_feature_state =
-                  Spec::RestoreFeatureState::kEnableJustInTime,
+              .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
               .runs =
                   {
                       // Sets up Chrome as running in France, and having
@@ -1223,14 +1227,12 @@ INSTANTIATE_TEST_SUITE_P(
                       },
                       // Simulates the device being restored, and its detection
                       // in this run. The client becomes eligible again for a
-                      // choice screen, the old choice is marked invalid.
+                      // choice screen; the old choice is treated as imported.
                       {
                           .update_device_state =
                               Spec::DeviceStateChanges{
                                   .set_restored = true,
                               },
-                          .expect_choice_status_before =
-                              ChoiceStatus::kFromRestoredDevice,
                           .expect_with_services =
                               Spec::ExpectationsWithServices{
                                   .static_condition =
@@ -1247,8 +1249,7 @@ INSTANTIATE_TEST_SUITE_P(
                       },
                   }},
          Spec{.test_name = "1pWaffleLocationUnknown",
-              .restore_feature_state =
-                  Spec::RestoreFeatureState::kEnableJustInTime,
+              .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
               .waffle_restrict_to_associated_countries_feature_enabled = true,
               .runs =
                   {
@@ -1279,8 +1280,6 @@ INSTANTIATE_TEST_SUITE_P(
                                   .variations_country_id = CountryId(),
                                   .set_restored = true,
                               },
-                          .expect_choice_status_before =
-                              ChoiceStatus::kFromRestoredDevice,
                           .expect_with_services =
                               Spec::ExpectationsWithServices{
                                   .static_condition =
@@ -1297,8 +1296,7 @@ INSTANTIATE_TEST_SUITE_P(
                       },
                   }},
          Spec{.test_name = "1pWaffleLocationIncompatible",
-              .restore_feature_state =
-                  Spec::RestoreFeatureState::kEnableJustInTime,
+              .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
               .waffle_restrict_to_associated_countries_feature_enabled = true,
               .runs =
                   {
@@ -1329,8 +1327,6 @@ INSTANTIATE_TEST_SUITE_P(
                                   .variations_country_id = CountryId("US"),
                                   .set_restored = true,
                               },
-                          .expect_choice_status_before =
-                              ChoiceStatus::kFromRestoredDevice,
                           .expect_with_services =
                               Spec::ExpectationsWithServices{
                                   .static_condition =
@@ -1348,8 +1344,7 @@ INSTANTIATE_TEST_SUITE_P(
                   }},
 #if BUILDFLAG(IS_IOS)
          Spec{.test_name = "1pTaiyaki",
-              .restore_feature_state =
-                  Spec::RestoreFeatureState::kEnableJustInTime,
+              .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
               .check_should_skip = base::BindRepeating([]() {
                 return !kPhoneFormFactors.Has(ui::GetDeviceFormFactor());
               }),
@@ -1380,8 +1375,6 @@ INSTANTIATE_TEST_SUITE_P(
                               Spec::DeviceStateChanges{
                                   .set_restored = true,
                               },
-                          .expect_choice_status_before =
-                              ChoiceStatus::kValidAndImported,
                           .expect_with_services =
                               Spec::ExpectationsWithServices{
                                   .static_condition =
@@ -1427,7 +1420,6 @@ INSTANTIATE_TEST_SUITE_P(
                              Spec::DeviceStateChanges{
                                  .set_restored = true,
                              },
-                         .expect_choice_status_before = ChoiceStatus::kValid,
                          .expect_with_services =
                              Spec::ExpectationsWithServices{
                                  .static_condition =
@@ -1445,8 +1437,7 @@ INSTANTIATE_TEST_SUITE_P(
          },
 #endif  // !BUILDFLAG(IS_IOS)
          Spec{.test_name = "3p",
-              .restore_feature_state =
-                  Spec::RestoreFeatureState::kEnableJustInTime,
+              .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
               .runs =
                   {
                       // Sets up Chrome as running in France, and having
@@ -1478,7 +1469,7 @@ INSTANTIATE_TEST_SUITE_P(
                       },
                       // Simulates the device being restored, and its detection
                       // in this run. The client becomes eligible again for a
-                      // choice screen, the old selection is marked invalid.
+                      // choice screen; the old choice is treated as imported.
                       {
                           .update_device_state =
                               Spec::DeviceStateChanges{
@@ -1583,8 +1574,7 @@ INSTANTIATE_TEST_SUITE_P(
 #endif  // !BUILDFLAG(IS_IOS)
          Spec{
              .test_name = "custom",
-             .restore_feature_state =
-                 Spec::RestoreFeatureState::kEnableJustInTime,
+             .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
              .runs =
                  {
                      // Sets up Chrome as running in France, and having selected
@@ -1615,16 +1605,14 @@ INSTANTIATE_TEST_SUITE_P(
                          .expect_choice_status_after = ChoiceStatus::kValid,
                      },
                      // Simulates the device being restored, and its detection
-                     // in this run. The old selection is marked invalid, but
-                     // since it's a custom search engine, we can't reprompt
-                     // over it.
+                     // in this run. The old choice is treated as imported,
+                     // but since it's a custom search engine, we can't
+                     // reprompt over it.
                      {
                          .update_device_state =
                              Spec::DeviceStateChanges{
                                  .set_restored = true,
                              },
-                         .expect_choice_status_before =
-                             ChoiceStatus::kCurrentIsNotPrepopulated,
                          .expect_with_services =
                              Spec::ExpectationsWithServices{
                                  .static_condition =
@@ -1644,8 +1632,8 @@ INSTANTIATE_TEST_SUITE_P(
                      // approximate things like a policy being lifted for
                      // example. Not having a custom DSE active makes the
                      // profile eligible for the choice screen. The non-UI DSE
-                     // change here should not affect the post-restore
-                     // invalidity flag.
+                     // change here does not record a new choice, so the
+                     // pre-restore choice is still treated as imported.
                      {
                          .update_service_state =
                              Spec::ServiceStateChanges{
@@ -1694,8 +1682,7 @@ INSTANTIATE_TEST_SUITE_P(
          },
          Spec{
              .test_name = "customGoogle",
-             .restore_feature_state =
-                 Spec::RestoreFeatureState::kEnableJustInTime,
+             .restore_feature_state = Spec::RestoreFeatureState::kEnabled,
              .runs =
                  {
                      // Sets up Chrome as running in France, and having
@@ -1725,16 +1712,14 @@ INSTANTIATE_TEST_SUITE_P(
                              },
                      },
                      // Simulates the device being restored, and its detection
-                     // in this run. The old selection is marked invalid, but
-                     // since it's a custom search engine, we can't reprompt
-                     // over it.
+                     // in this run. The old choice is treated as imported,
+                     // but since it's a custom search engine, we can't
+                     // reprompt over it.
                      {
                          .update_device_state =
                              Spec::DeviceStateChanges{
                                  .set_restored = true,
                              },
-                         .expect_choice_status_before =
-                             ChoiceStatus::kCurrentIsNotPrepopulated,
                          .expect_with_services =
                              Spec::ExpectationsWithServices{
                                  .static_condition =
@@ -1754,8 +1739,8 @@ INSTANTIATE_TEST_SUITE_P(
                      // approximate things like a policy being lifted for
                      // example. Not having a custom DSE active makes the
                      // profile eligible for the choice screen. The non-UI DSE
-                     // change here should not affect the post-restore
-                     // invalidity flag.
+                     // change here does not record a new choice, so the
+                     // pre-restore choice is still treated as imported.
                      {
                          .update_service_state =
                              Spec::ServiceStateChanges{

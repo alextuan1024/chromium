@@ -19,7 +19,9 @@
 #include <tuple>
 #include <vector>
 
+#include "base/check.h"
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/format_macros.h"
 #include "base/i18n/base_i18n_switches.h"
 #include "base/i18n/break_iterator.h"
@@ -43,11 +45,16 @@
 #include "build/build_config.h"
 #include "cc/paint/paint_record.h"
 #include "cc/paint/paint_recorder.h"
+#include "skia/ext/font_utils.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/icu/source/common/unicode/uscript.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkFontMgr.h"
 #include "third_party/skia/include/core/SkFontStyle.h"
+#include "third_party/skia/include/core/SkGraphics.h"
+#include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/core/SkString.h"
 #include "third_party/skia/include/core/SkSurface.h"
 #include "third_party/skia/include/core/SkTextBlob.h"
@@ -64,6 +71,7 @@
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/point_f.h"
+#include "ui/gfx/platform_font.h"
 #include "ui/gfx/range/range.h"
 #include "ui/gfx/range/range_f.h"
 #include "ui/gfx/render_text_harfbuzz.h"
@@ -79,6 +87,10 @@
 
 #if BUILDFLAG(IS_APPLE)
 #include "base/mac/mac_util.h"
+#endif
+
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+#include "ui/gfx/font_fallback_linux.h"
 #endif
 
 namespace gfx {
@@ -105,6 +117,18 @@ enum {
 };
 
 using FontSpan = std::pair<Font, Range>;
+
+// Returns a copy of |typeface| that has its own unique ID and that nothing
+// else references.
+sk_sp<SkTypeface> CloneTypeface(SkTypeface* typeface) {
+  int ttc_index = 0;
+  std::unique_ptr<SkStreamAsset> stream = typeface->openStream(&ttc_index);
+  CHECK(stream);
+  sk_sp<SkTypeface> clone =
+      skia::DefaultFontMgr()->makeFromStream(std::move(stream), ttc_index);
+  CHECK(clone);
+  return clone;
+}
 
 bool IsFontsSmoothingEnabled() {
 #if BUILDFLAG(IS_WIN)
@@ -322,31 +346,22 @@ class TestSkiaTextRenderer : public internal::SkiaTextRenderer {
 
  private:
   // internal::SkiaTextRenderer overrides:
-  void DrawPosText(const SkPoint* pos,
-                   const uint16_t* glyphs,
-                   size_t glyph_count) override {
-    if (glyph_count) {
+  void DrawPosText(base::span<const SkPoint> pos,
+                   base::span<const uint16_t> glyphs) override {
+    ASSERT_EQ(pos.size(), glyphs.size());
+    if (!glyphs.empty()) {
       PointF origin =
           PointF(SkScalarToFloat(pos[0].x()), SkScalarToFloat(pos[0].y()));
-      for (size_t i = 1U; i < glyph_count; ++i) {
-        origin.SetToMin(
-            // SAFETY: No way around this one (https://crbug.com/357905831);
-            // Skia passes in a raw pointer and promises that there are
-            // glyph_count elements there.
-            UNSAFE_BUFFERS(PointF(SkScalarToFloat(pos[i].x()),
-                                  SkScalarToFloat(pos[i].y()))));
+      for (const SkPoint& p : pos.subspan<1>()) {
+        origin.SetToMin(PointF(SkScalarToFloat(p.x()), SkScalarToFloat(p.y())));
       }
-      // SAFETY: No way around this one (https://crbug.com/357905831); Skia
-      // passes in a raw pointer and promises that there are glyph_count
-      // elements there.
-      UNSAFE_BUFFERS(
-          std::vector<uint16_t> run_glyphs(glyphs, glyphs + glyph_count));
+      std::vector<uint16_t> run_glyphs(glyphs.begin(), glyphs.end());
       SkColor color =
           test::RenderTextTestApi::GetRendererPaint(this).getColor();
       text_log_.push_back(TextLog(origin, std::move(run_glyphs), color));
     }
 
-    internal::SkiaTextRenderer::DrawPosText(pos, glyphs, glyph_count);
+    internal::SkiaTextRenderer::DrawPosText(pos, glyphs);
   }
 
   std::vector<TextLog> text_log_;
@@ -452,7 +467,7 @@ class RenderTextTest : public testing::Test {
   RenderTextTest()
       : task_environment_(
             base::test::SingleThreadTaskEnvironment::MainThreadType::UI),
-        render_text_(std::make_unique<RenderTextHarfBuzz>()),
+        render_text_(std::make_unique<RenderText>()),
         test_api_(new test::RenderTextTestApi(render_text_.get())),
         renderer_(canvas()) {}
 
@@ -492,6 +507,13 @@ class RenderTextTest : public testing::Test {
   internal::TextRunList* GetHarfBuzzRunList() {
     test_api()->EnsureLayout();
     return test_api()->GetHarfBuzzRunList();
+  }
+
+  void ShapeRunsWithFont(
+      std::u16string_view text,
+      const internal::TextRunHarfBuzz::FontParams& font_params,
+      std::vector<internal::TextRunHarfBuzz*>* in_out_runs) {
+    GetRenderText()->ShapeRunsWithFont(text, font_params, in_out_runs);
   }
 
   // For testing purposes, returns which fonts were chosen for which parts of
@@ -566,7 +588,7 @@ class RenderTextTest : public testing::Test {
   }
 
   void ResetRenderTextInstance() {
-    auto new_text = std::make_unique<RenderTextHarfBuzz>();
+    auto new_text = std::make_unique<RenderText>();
     test_api_ = std::make_unique<test::RenderTextTestApi>(new_text.get());
     render_text_ = std::move(new_text);
   }
@@ -577,7 +599,7 @@ class RenderTextTest : public testing::Test {
     return test_api()->GetLineContainingYCoord(text_y);
   }
 
-  RenderTextHarfBuzz* GetRenderText() { return render_text_.get(); }
+  RenderText* GetRenderText() { return render_text_.get(); }
 
   Rect GetSubstringBoundsUnion(const Range& range) {
     const std::vector<Rect> bounds = render_text_->GetSubstringBounds(range);
@@ -684,7 +706,7 @@ class RenderTextTest : public testing::Test {
   // Needed to bypass DCHECK in GetFallbackFont.
   base::test::SingleThreadTaskEnvironment task_environment_;
 
-  std::unique_ptr<RenderTextHarfBuzz> render_text_;
+  std::unique_ptr<RenderText> render_text_;
   std::unique_ptr<test::RenderTextTestApi> test_api_;
   std::vector<TextLog> text_log_;
   Canvas canvas_;
@@ -1226,6 +1248,71 @@ TEST_F(RenderTextTest, SelectWithTranslucentBackground) {
   rect_buffer.EnsureRectIsAllSameColor(0, 0, text_rect.width() - 1, 1);
 }
 
+// Gelasio ("fi") and DejaVu Sans (lam-alef) are only available through the
+// fontconfig test fonts.
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+// Ensure that when only part of a ligature is selected, the selection color
+// covers only the selected part of the ligature glyph, including the
+// underline. See crbug.com/40894449.
+TEST_F(RenderTextTest, SelectPartOfLigature) {
+  struct {
+    const char* font;
+    const char16_t* text;
+    Range selection;
+  } kTestCases[] = {
+      {"Gelasio, 40px", u"fi", Range(1, 2)},
+      {"DejaVu Sans, 40px", u"\u0644\u0627", Range(0, 1)},
+  };
+  constexpr Size kCanvasSize(100, 60);
+  SkBitmap bitmap;
+  bitmap.allocPixels(
+      SkImageInfo::MakeN32Premul(kCanvasSize.width(), kCanvasSize.height()));
+  cc::SkiaPaintCanvas paint_canvas(bitmap);
+  Canvas canvas(&paint_canvas, 1.0f);
+
+  RenderText* render_text = GetRenderText();
+  render_text->SetColor(SK_ColorBLACK);
+  render_text->set_selection_color(SK_ColorRED);
+  render_text->set_selection_background_focused_color(SK_ColorWHITE);
+  render_text->set_focused(true);
+  render_text->SetDisplayRect(Rect(kCanvasSize));
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.font);
+    render_text->SetFontList(FontList(test_case.font));
+    render_text->SetStyle(TEXT_STYLE_UNDERLINE, true);
+    render_text->SetText(test_case.text);
+    render_text->SelectRange(Range());
+    Draw();
+    // The text must be drawn as a single ligature glyph for this test.
+    ASSERT_EQ(1u, text_log().size());
+    ASSERT_EQ(1u, text_log()[0].glyphs().size());
+
+    paint_canvas.clear(SkColors::kWhite);
+    render_text->SelectRange(test_case.selection);
+    render_text->Draw(&canvas);
+
+    const Rect selection = GetSubstringBoundsUnion(test_case.selection);
+    bool red_outside_selection = false;
+    bool red_in_selection = false;
+    for (int y = 0; y < kCanvasSize.height(); ++y) {
+      for (int x = 0; x < kCanvasSize.width(); ++x) {
+        const SkColor color = bitmap.getColor(x, y);
+        if (SkColorGetR(color) <= SkColorGetG(color) + 0x40) {
+          continue;
+        }
+        if (x < selection.x() - 1 || x > selection.right() + 1) {
+          red_outside_selection = true;
+        } else if (x > selection.x() + 1 && x < selection.right() - 1) {
+          red_in_selection = true;
+        }
+      }
+    }
+    EXPECT_FALSE(red_outside_selection);
+    EXPECT_TRUE(red_in_selection);
+  }
+}
+#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+
 TEST_F(RenderTextTest, SelectRangeColoredGrapheme) {
   RenderText* render_text = GetRenderText();
   render_text->SetText(u"xe\u0301y");
@@ -1675,7 +1762,7 @@ class RenderTextTestWithRunListCase
 
 TEST_P(RenderTextTestWithRunListCase, ItemizeTextToRuns) {
   RunListCase param = GetParam();
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // Disable breaking on missing glyphs.
   render_text->ignore_missing_glyph_breaks_for_test(true);
@@ -2100,7 +2187,7 @@ TEST_P(RenderTextTestWithElideTextCase, ElideText) {
   const std::u16string display_text = param.display_text;
 
   // Retrieve the display_text width without eliding.
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(display_text);
   const int expected_width = render_text->GetContentWidth();
 
@@ -2490,7 +2577,7 @@ TEST_F(RenderTextTest, SetWhitespaceElision) {
 }
 
 TEST_F(RenderTextTest, ElidedObscuredText) {
-  auto expected_render_text = std::make_unique<RenderTextHarfBuzz>();
+  auto expected_render_text = std::make_unique<RenderText>();
   expected_render_text->SetDisplayRect(Rect(0, 0, 9999, 100));
   const char16_t elided_obscured_text[] = {RenderText::kPasswordReplacementChar,
                                            RenderText::kPasswordReplacementChar,
@@ -6108,7 +6195,7 @@ TEST_F(RenderTextTest, Multiline_NormalWidth) {
         2,
         false}});
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // Specify the fixed width for characters to suppress the possible variations
   // of linebreak results.
@@ -6287,7 +6374,7 @@ TEST_F(RenderTextTest, Multiline_HorizontalAlignment) {
   });
 
   const int kGlyphSize = 5;
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetHorizontalAlignment(ALIGN_TO_HEAD);
   SetGlyphWidth(kGlyphSize);
   render_text->SetDisplayRect(Rect(100, 1000));
@@ -6347,7 +6434,7 @@ TEST_F(RenderTextTest, Multiline_WordWrapBehavior) {
       // TODO(mukai): implement ELIDE_LONG_WORDS. It's not used right now.
   });
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetMultiline(true);
   render_text->SetText(u"foo fooooo foo");
   SetGlyphWidth(kGlyphSize);
@@ -6416,7 +6503,7 @@ TEST_F(RenderTextTest, Multiline_LineBreakerBehavior) {
        {Range(0, 4), Range(4, 7), Range(7, 11)}},
   });
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetMultiline(true);
   SetGlyphWidth(kGlyphSize);
   render_text->SetDisplayRect(Rect(0, 0, kGlyphSize * 4, 0));
@@ -6452,7 +6539,7 @@ TEST_F(RenderTextTest, Multiline_LineBreakerBehavior) {
 // Test that Surrogate pairs or combining character sequences do not get
 // separated by line breaking.
 TEST_F(RenderTextTest, Multiline_SurrogatePairsOrCombiningChars) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetMultiline(true);
   render_text->SetWordWrapBehavior(WRAP_LONG_WORDS);
 
@@ -6501,7 +6588,7 @@ TEST_F(RenderTextTest, Multiline_SurrogatePairsOrCombiningChars) {
 
 // Test that Zero width characters have the correct line breaking behavior.
 TEST_F(RenderTextTest, Multiline_ZeroWidthChars) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   render_text->SetMultiline(true);
   render_text->SetWordWrapBehavior(WRAP_LONG_WORDS);
@@ -6540,7 +6627,7 @@ TEST_F(RenderTextTest, Multiline_ZeroWidthChars) {
 }
 
 TEST_F(RenderTextTest, Multiline_ZeroWidthNewline) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetMultiline(true);
 
   const std::u16string text(u"\n\n");
@@ -6718,7 +6805,7 @@ TEST_F(RenderTextTest, HarfBuzz_HorizontalPositions) {
       {u"\u062A\u0641\u0627\u062D\u05EA\u05E4וז", "[7<-4][3<-0]"},
   });
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   for (size_t i = 0; i < std::size(cases); ++i) {
     SCOPED_TRACE(base::StringPrintf("cases[%" PRIuS "]", i));
@@ -6820,7 +6907,7 @@ TEST_F(RenderTextTest, HarfBuzz_SubglyphGraphemeCases) {
       u"\u0e08\u0e33\u0E50",
   });
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   for (size_t i = 0; i < std::size(cases); ++i) {
     SCOPED_TRACE(base::StringPrintf("Case %" PRIuS, i));
@@ -6871,7 +6958,7 @@ TEST_F(RenderTextTest, HarfBuzz_SubglyphGraphemePartition) {
   run.shape.positions.resize(4);
   run.shape.width = 20;
 
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"abcd");
 
   for (size_t i = 0; i < std::size(cases); ++i) {
@@ -6890,7 +6977,7 @@ TEST_F(RenderTextTest, HarfBuzz_SubglyphGraphemePartition) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_RunDirection) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   const std::u16string mixed = u"אב1234גדabc";
   render_text->SetText(mixed);
 
@@ -6903,7 +6990,7 @@ TEST_F(RenderTextTest, HarfBuzz_RunDirection) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_RunDirection_URLs) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   // This string, unescaped (logical order):
   // ‭www.אב.גד/הוabc/def?זח=טי‬
   const std::u16string mixed =
@@ -6930,7 +7017,7 @@ TEST_F(RenderTextTest, HarfBuzz_RunDirection_URLs) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_BreakRunsByUnicodeBlocks) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // The ▶ (U+25B6) "play character" should break runs. http://crbug.com/278913
   render_text->SetText(u"x\u25B6y");
@@ -6945,7 +7032,7 @@ TEST_F(RenderTextTest, HarfBuzz_BreakRunsByUnicodeBlocks) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_BreakRunsByEmoji) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // 😁 (U+1F601, a smile emoji) and ✨ (U+2728, a sparkle icon) can both be
   // drawn with color emoji fonts, so runs should be separated. crbug.com/448909
@@ -6997,7 +7084,7 @@ TEST_F(RenderTextTest, HarfBuzz_BreakRunsByNewline) {
 TEST_F(RenderTextTest, HarfBuzz_BreakRunsByEmojiVariationSelectors) {
   constexpr int kGlyphWidth = 30;
   SetGlyphWidth(30);
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // ☎ (U+260E BLACK TELEPHONE) and U+FE0F (a variation selector) combine to
   // form (on some platforms), ☎️, a red (or blue) telephone. The run can
@@ -7040,7 +7127,7 @@ TEST_F(RenderTextTest, HarfBuzz_BreakRunsByEmojiVariationSelectors) {
 // that font is unavailable shaping must fall through to the system text font
 // rather than producing an empty/zero-width run.
 TEST_F(RenderTextTest, HarfBuzz_TextDefaultEmojiVS16ProducesGlyphs) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // U+2666 (BLACK DIAMOND SUIT) + U+FE0F: text-default emoji + VS-16.
   // U+00A9 (COPYRIGHT SIGN) + U+FE0F: same pattern with a BMP symbol.
@@ -7095,7 +7182,7 @@ bool TypefaceMayRenderColorEmojiForTest(SkTypeface* typeface) {
 #endif
 }
 
-// The emoji pre-pass in RenderTextHarfBuzz::ShapeRuns must route bare
+// The emoji pre-pass in RenderText::ShapeRuns must route bare
 // default-emoji codepoints (Unicode `Emoji_Presentation=Yes`, no trailing
 // VS-16) through the platform color-emoji typeface so they render in color
 // on native UI surfaces (tab titles, etc.). Without the pre-pass these
@@ -7103,7 +7190,7 @@ bool TypefaceMayRenderColorEmojiForTest(SkTypeface* typeface) {
 // returns Segoe UI Symbol (which has a B&W glyph) instead of Segoe UI Emoji.
 // See crbug.com/519440127.
 TEST_F(RenderTextTest, HarfBuzz_DefaultEmojiCodepointProducesGlyphs) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // U+1F004 MAHJONG TILE RED DRAGON: canonical default-emoji codepoint in
   //   the U+1F000-U+1F02F Mahjong/Domino/Playing-Card block that Windows
@@ -7148,7 +7235,7 @@ TEST_F(RenderTextTest, HarfBuzz_DefaultEmojiCodepointProducesGlyphs) {
 // font is left as a possible follow-up; see crbug.com/520656242.
 TEST_F(RenderTextTest,
        HarfBuzz_MixedDefaultAndTextEmojiInSameRunUsesEmojiPrePass) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // U+2614 UMBRELLA WITH RAIN DROPS (Emoji_Presentation=Yes) followed by
   // U+2600 BLACK SUN WITH RAYS (Emoji_Presentation=No, text-default). Both
@@ -7174,7 +7261,7 @@ TEST_F(RenderTextTest,
 // gfx::RenderText path must refuse to shape such runs with a color-emoji
 // typeface even when one of the system fallback fonts happens to be one.
 TEST_F(RenderTextTest, HarfBuzz_EmojiDefaultVS15PrefersTextPresentation) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // U+1F310 GLOBE WITH MERIDIANS: emoji-default; the canonical case from
   //   https://crbug.com/40800376 / crbug.com/1263737.
@@ -7200,8 +7287,123 @@ TEST_F(RenderTextTest, HarfBuzz_EmojiDefaultVS15PrefersTextPresentation) {
   }
 }
 
+// Verifies that when a shaping batch contains both a normal emoji run and a
+// VS-15 (U+FE0E) run, ShapeRunsWithFont defers only the VS-15 run from the
+// color-emoji typeface regardless of run order.
+TEST_F(RenderTextTest, HarfBuzz_MixedEmojiAndVS15RunsInSameBatch) {
+  RenderText* render_text = GetRenderText();
+
+  // U+1F310 (emoji-default) and U+1F310+VS-15 both have USCRIPT_COMMON and
+  // match the emoji pre-pass, so they are passed to ShapeRunsWithFont in the
+  // same batch separated by a space run.
+  for (const bool vs15_first : {false, true}) {
+    SCOPED_TRACE(vs15_first);
+    render_text->SetText(vs15_first ? u"\xD83C\xDF10\uFE0E \xD83C\xDF10"
+                                    : u"\xD83C\xDF10 \xD83C\xDF10\uFE0E");
+    render_text->SetDisplayRect({1000, 50});
+    const internal::TextRunList* run_list = GetHarfBuzzRunList();
+    ASSERT_EQ(3U, run_list->size());
+
+    const auto& vs15_run = run_list->runs()[vs15_first ? 0 : 2];
+    const auto& emoji_run = run_list->runs()[vs15_first ? 2 : 0];
+
+    EXPECT_FALSE(TypefaceMayRenderColorEmojiForTest(
+        vs15_run->font_params.skia_face.get()))
+        << "VS-15 run was shaped with a color-emoji typeface";
+#if BUILDFLAG(IS_WIN)
+    EXPECT_EQ(0U, vs15_run->CountMissingGlyphs())
+        << "VS-15 run rendered as tofu";
+#endif
+
+    EXPECT_GT(emoji_run->shape.glyph_count, 0U);
+#if !BUILDFLAG(IS_FUCHSIA)
+    EXPECT_EQ(0U, emoji_run->CountMissingGlyphs());
+#endif
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+    EXPECT_TRUE(TypefaceMayRenderColorEmojiForTest(
+        emoji_run->font_params.skia_face.get()))
+        << "Emoji run was not routed through the platform color emoji font";
+#endif
+  }
+
+  // Multiple VS-15 runs interleaved with a normal emoji run in the same batch:
+  // both VS-15 runs must be deferred while the middle emoji run is kept.
+  render_text->SetText(u"\xD83C\xDF10\uFE0E \xD83C\xDF10 \xD83C\xDF10\uFE0E");
+  render_text->SetDisplayRect({1000, 50});
+  const internal::TextRunList* run_list = GetHarfBuzzRunList();
+  ASSERT_EQ(5U, run_list->size());
+  for (size_t index : {0U, 4U}) {
+    const auto& vs15_run = run_list->runs()[index];
+    EXPECT_FALSE(TypefaceMayRenderColorEmojiForTest(
+        vs15_run->font_params.skia_face.get()))
+        << "VS-15 run was shaped with a color-emoji typeface";
+  }
+  const auto& middle_emoji_run = run_list->runs()[2];
+  EXPECT_GT(middle_emoji_run->shape.glyph_count, 0U);
+#if !BUILDFLAG(IS_FUCHSIA)
+  EXPECT_EQ(0U, middle_emoji_run->CountMissingGlyphs());
+#endif
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+  EXPECT_TRUE(TypefaceMayRenderColorEmojiForTest(
+      middle_emoji_run->font_params.skia_face.get()))
+      << "Emoji run was not routed through the platform color emoji font";
+#endif
+}
+
+// Verifies that bare text-default emoji (`Emoji` but not `Emoji_Presentation`,
+// with no variation selector) get text presentation like in Blink, while the
+// same codepoints followed by VS-16 still get emoji presentation. On Windows,
+// DirectWrite fallback returns Segoe UI Emoji for codepoints the primary font
+// lacks, so ShapeRuns tries the platform text-emoji font (Segoe UI Symbol)
+// first. Other platforms still use the OS fallback for bare text-default
+// emoji. See crbug.com/520656242.
+TEST_F(RenderTextTest, HarfBuzz_BareTextDefaultEmojiPrefersTextPresentation) {
+  RenderText* render_text = GetRenderText();
+
+  // U+2764 HEAVY BLACK HEART: shown bare in the omnibox for URLs containing
+  //   U+2764 U+FE0F, since URL formatting keeps the VS-16 percent-escaped.
+  // U+2600 BLACK SUN WITH RAYS: BMP, routinely colored by platform font
+  //   fallback.
+  for (const char16_t* sequence : {u"\u2764", u"\u2600"}) {
+    SCOPED_TRACE(sequence);
+    render_text->SetText(sequence);
+    render_text->SetDisplayRect(Rect(1000, 50));
+    const internal::TextRunList* run_list = GetHarfBuzzRunList();
+    ASSERT_EQ(1U, run_list->size());
+    const internal::TextRunHarfBuzz* run = run_list->runs()[0].get();
+    EXPECT_GT(run->shape.glyph_count, 0U);
+#if BUILDFLAG(IS_WIN)
+    EXPECT_EQ(0U, run->CountMissingGlyphs());
+    EXPECT_FALSE(
+        TypefaceMayRenderColorEmojiForTest(run->font_params.skia_face.get()))
+        << "Bare text-default emoji was shaped with a color-emoji typeface";
+
+    // An explicit VS-16 still requests emoji presentation.
+    render_text->SetText(std::u16string(sequence) + u"\uFE0F");
+    run_list = GetHarfBuzzRunList();
+    ASSERT_EQ(1U, run_list->size());
+    run = run_list->runs()[0].get();
+    EXPECT_EQ(0U, run->CountMissingGlyphs());
+    EXPECT_TRUE(
+        TypefaceMayRenderColorEmojiForTest(run->font_params.skia_face.get()))
+        << "VS-16 run was not shaped with a color-emoji typeface";
+#endif
+  }
+
+#if BUILDFLAG(IS_WIN)
+  // A text-default emoji that the primary font covers, U+00A9 COPYRIGHT SIGN,
+  // keeps using the primary font: like in Blink, the text-emoji font is only a
+  // fallback.
+  render_text->SetText(u"\u00A9");
+  const internal::TextRunList* run_list = GetHarfBuzzRunList();
+  ASSERT_EQ(1U, run_list->size());
+  EXPECT_EQ(render_text->font_list().GetPrimaryFont().GetFontName(),
+            run_list->runs()[0]->font_params.font.GetFontName());
+#endif
+}
+
 TEST_F(RenderTextTest, HarfBuzz_OrphanedVariationSelector) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // It should never happen in normal usage, but a variation selector can appear
   // by itself. In this case, it can form its own text run, with no glyphs.
@@ -7212,7 +7414,7 @@ TEST_F(RenderTextTest, HarfBuzz_OrphanedVariationSelector) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_AsciiVariationSelector) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 #if BUILDFLAG(IS_APPLE)
   // Don't use a system font on macOS - asking for a variation selector on
   // ASCII glyphs can tickle OS bugs. See http://crbug.com/785522.
@@ -7228,7 +7430,7 @@ TEST_F(RenderTextTest, HarfBuzz_AsciiVariationSelector) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_LeadingVariationSelector) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // When a variation selector appears either side of an emoji, ensure the one
   // after is in the same run.
@@ -7240,7 +7442,7 @@ TEST_F(RenderTextTest, HarfBuzz_LeadingVariationSelector) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_TrailingVariationSelector) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // If a redundant variation selector appears in an emoji run, it also gets
   // merged into the emoji run. Usually there should be no effect. That's
@@ -7254,7 +7456,7 @@ TEST_F(RenderTextTest, HarfBuzz_TrailingVariationSelector) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphCJK) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"㐇𠁠㐇𠁠");
 
 #if BUILDFLAG(IS_WIN)
@@ -7270,7 +7472,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphCJK) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphSmallCaps) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // "ꟺ" and "Ｍ" are in the same script, but all OS's split them between
   // different fonts. This test ensures that each glyph is not in its own
@@ -7298,7 +7500,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphSmallCaps) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphSmallCapsAdjacent) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // "ꟺ" and "Ｍ" are in the same script, but all OS's split them between
   // different fonts. This test ensures that each glyph is not in its own
@@ -7319,7 +7521,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphSmallCapsAdjacent) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphDiacDev) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"क\u0308f");
 
 #if U_ICU_VERSION_MAJOR_NUM >= 76
@@ -7335,7 +7537,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsWithMissingGlyphDiacDev) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsInFontCJKAndLatin) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"㐇𠁠abc㐇𠁠");
 
 #if BUILDFLAG(IS_WIN)
@@ -7353,7 +7555,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsInFontCJKAndLatin) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_SplitRunsInFontCJKAndLatinWithEliding) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"aaaaaaaaaaaaaaaaaaaa㐇𠁠ꟺ");
 
 #if BUILDFLAG(IS_WIN)
@@ -7384,7 +7586,7 @@ TEST_F(RenderTextTest, HarfBuzz_SplitRunsInFontCJKAndLatinWithEliding) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_MultipleVariationSelectorEmoji) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // Two emoji with variation selectors appearing in a correct sequence should
   // be in the same run.
@@ -7396,7 +7598,7 @@ TEST_F(RenderTextTest, HarfBuzz_MultipleVariationSelectorEmoji) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_BreakRunsByAscii) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // ▶ (U+25B6, Geometric Shapes) and an ascii character should have
   // different runs.
@@ -7422,6 +7624,48 @@ TEST_F(RenderTextTest, HarfBuzz_BreakRunsByAscii) {
   render_text->SetText(u"🥴$");
   EXPECT_EQ(std::vector<std::u16string>({u"🥴", u"$"}), GetRunListStrings());
   EXPECT_EQ("[0->1][2]", GetRunListStructureString());
+}
+
+// Left-to-right ASCII text skips ICU BiDi analysis. Its runs must still be
+// split by script and at special characters.
+TEST_F(RenderTextTest, HarfBuzz_BreakRunsInLtrAscii) {
+  RenderText* render_text = GetRenderText();
+  render_text->SetDirectionalityMode(DIRECTIONALITY_FORCE_LTR);
+
+  render_text->SetText(u"a-b");
+  EXPECT_EQ("[0][1][2]", GetRunListStructureString());
+
+  render_text->SetText(u"Hello, world");
+  EXPECT_EQ("[0->4][5][6][7->11]", GetRunListStructureString());
+
+  render_text->SetText(u"Tab 2");
+  EXPECT_EQ("[0->2][3][4]", GetRunListStructureString());
+
+  render_text->SetText(u"a(b)");
+  EXPECT_EQ("[0][1][2][3]", GetRunListStructureString());
+
+  // ASCII text in a right-to-left paragraph still needs BiDi analysis: the
+  // trailing punctuation takes the paragraph direction, so it comes first
+  // visually.
+  render_text->SetDirectionalityMode(DIRECTIONALITY_FORCE_RTL);
+  render_text->SetText(u"abc.");
+  EXPECT_EQ("[3][0->2]", GetRunListStructureString());
+}
+
+// RenderText does not ask ICU for the scripts of ASCII code points. It
+// assumes that letters are Latin and everything else is Common, and that none
+// of them has script extensions. Verifies that ICU agrees.
+TEST_F(RenderTextTest, HarfBuzz_AsciiScriptExtensions) {
+  for (UChar32 codepoint = 0; codepoint < 0x80; ++codepoint) {
+    SCOPED_TRACE(codepoint);
+    UScriptCode scripts[2];
+    UErrorCode icu_error = U_ZERO_ERROR;
+    ASSERT_EQ(1, uscript_getScriptExtensions(codepoint, scripts,
+                                             std::size(scripts), &icu_error));
+    ASSERT_TRUE(U_SUCCESS(icu_error));
+    EXPECT_EQ(base::IsAsciiAlpha(codepoint) ? USCRIPT_LATIN : USCRIPT_COMMON,
+              scripts[0]);
+  }
 }
 
 // Test that, on Mac, font fallback mechanisms and Harfbuzz configuration cause
@@ -7453,7 +7697,7 @@ TEST_F(RenderTextTest, EmojiFlagGlyphCount) {
 }
 
 TEST_F(RenderTextTest, HarfBuzz_ShapeRunsWithMultipleFonts) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
 
   // The following text will be split in 3 runs:
   //   1) u+1F3F3 u+FE0F u+FE0F  (Segoe UI Emoji)
@@ -7480,6 +7724,100 @@ TEST_F(RenderTextTest, HarfBuzz_ShapeRunsWithMultipleFonts) {
 #endif
 }
 
+// The typeface cache must keep a reference to the typeface, because the cached
+// hb_face_t points at it.
+TEST_F(RenderTextTest, HarfBuzz_TypefaceCacheRetainsTypeface) {
+  Font font;
+  sk_sp<SkTypeface> fresh_typeface =
+      CloneTypeface(font.platform_font()->GetNativeSkTypeface().get());
+  ASSERT_TRUE(fresh_typeface->unique());
+
+  {
+    // Use a string longer than ShapeRunCache's kMaxRunLengthToCache (25) so
+    // ShapeRunCache does not retain |fresh_typeface|; only TypefaceCache does.
+    const std::u16string text(30, u'a');
+    internal::TextRunHarfBuzz run(font);
+    run.range = Range(0, text.length());
+    internal::TextRunHarfBuzz::FontParams font_params(font);
+    font_params.skia_face = fresh_typeface;
+    std::vector<internal::TextRunHarfBuzz*> runs = {&run};
+    ShapeRunsWithFont(text, font_params, &runs);
+  }
+
+  // Purge Skia's strike cache so only TypefaceCache retains |fresh_typeface|.
+  SkGraphics::PurgeFontCache();
+
+  EXPECT_FALSE(fresh_typeface->unique());
+}
+
+// The hash of a shape cache key must depend on the typeface, the script and
+// the font size, and not only on the text.
+TEST_F(RenderTextTest, HarfBuzz_ShapeRunHashIncludesFontParams) {
+  Font font;
+  sk_sp<SkTypeface> base_typeface = font.platform_font()->GetNativeSkTypeface();
+
+  internal::TextRunHarfBuzz::FontParams base_params(font);
+  base_params.skia_face = base_typeface;
+  base_params.script = USCRIPT_LATIN;
+  base_params.font_size = 12;
+
+  constexpr std::u16string_view kText = u"hello";
+  const Range range(0, kText.length());
+  const size_t base_hash =
+      RenderText::ComputeShapeRunHashForTesting(kText, base_params, range);
+
+  internal::TextRunHarfBuzz::FontParams size_params = base_params;
+  size_params.font_size = 24;
+  EXPECT_NE(base_hash, RenderText::ComputeShapeRunHashForTesting(
+                           kText, size_params, range));
+
+  internal::TextRunHarfBuzz::FontParams script_params = base_params;
+  script_params.script = USCRIPT_GREEK;
+  EXPECT_NE(base_hash, RenderText::ComputeShapeRunHashForTesting(
+                           kText, script_params, range));
+
+  internal::TextRunHarfBuzz::FontParams face_params = base_params;
+  face_params.skia_face = CloneTypeface(base_typeface.get());
+  EXPECT_NE(base_hash, RenderText::ComputeShapeRunHashForTesting(
+                           kText, face_params, range));
+}
+
+// One iterator that walks over the whole text splits all the runs into
+// graphemes, but a run must be split as if it were the whole text. The runs
+// below start inside a grapheme of the whole text.
+TEST_F(RenderTextTest, HarfBuzz_RunStartsInsideGrapheme) {
+  RenderText* render_text = GetRenderText();
+  // Only test how the text is itemized, whatever the fonts support.
+  render_text->ignore_missing_glyph_breaks_for_test(true);
+
+  // U+0600 (ARABIC NUMBER SIGN) joins the following "1" into one grapheme, but
+  // they have different scripts, so "1" starts a run.
+  render_text->SetText(u"x\u06001y");
+  EXPECT_EQ("[0][1][2][3]", GetRunListStructureString());
+
+  // ㊗ (U+3297), 🏽 (U+1F3FD, a skin tone), U+200D (ZERO WIDTH JOINER) and
+  // 👧 (U+1F467) are one grapheme. ㊗ has a different script, so 🏽 starts a
+  // run. Without ㊗, the joiner does not join 👧, which is then a grapheme and,
+  // as a pictograph, a run of its own.
+  render_text->SetText(u"\u3297\U0001F3FD\u200D\U0001F467");
+  EXPECT_EQ("[0][1->3][4->5]", GetRunListStructureString());
+
+  // U+0600 (ARABIC NUMBER SIGN, Prepend) joins the following regional indicator
+  // flag pair (🇺🇸) into one grapheme, but has a different script. After
+  // cutting at index 1, the two flag pairs (🇺🇸🇺🇸) must still pair by GB12/13
+  // as [1->4] and [5->8] (a weight break at index 3 must not split the first
+  // flag).
+  render_text->SetText(u"\u0600\U0001F1FA\U0001F1F8\U0001F1FA\U0001F1F8");
+  render_text->ApplyWeight(Font::Weight::BOLD, Range(3, 9));
+  EXPECT_EQ("[0][1->4][5->8]", GetRunListStructureString());
+
+  // The same with 🅰 (U+1F170), which has the same script as the rest, but is
+  // left-to-right in a right-to-left text.
+  render_text->SetDirectionalityMode(DIRECTIONALITY_FORCE_RTL);
+  render_text->SetText(u"\U0001F170\U0001F3FD\u200D\U0001F467");
+  EXPECT_EQ("[6<-5][4<-2][0->1]", GetRunListStructureString());
+}
+
 TEST_F(RenderTextTest, GlyphBounds) {
   const auto kTestStrings = std::to_array<const char16_t*>(
       {u"asdf 1234 qwer", u"\u0647\u0654", u"\u0645\u0631\u062D\u0628\u0627"});
@@ -7495,7 +7833,7 @@ TEST_F(RenderTextTest, GlyphBounds) {
 
 // Ensure that shaping with a non-existent font does not cause a crash.
 TEST_F(RenderTextTest, HarfBuzz_NonExistentFont) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"test");
   const internal::TextRunList* run_list = GetHarfBuzzRunList();
   ASSERT_EQ(1U, run_list->size());
@@ -7507,7 +7845,7 @@ TEST_F(RenderTextTest, HarfBuzz_NonExistentFont) {
 // Ensure an empty run returns sane values to queries.
 TEST_F(RenderTextTest, HarfBuzz_EmptyRun) {
   internal::TextRunHarfBuzz run((Font()));
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(u"abcdefgh");
 
   run.range = Range(3, 8);
@@ -7521,37 +7859,10 @@ TEST_F(RenderTextTest, HarfBuzz_EmptyRun) {
   EXPECT_EQ(Range(), glyphs);
 }
 
-TEST_F(RenderTextTest, HarfBuzz_HistogramMissingGlyphsNone) {
-  base::HistogramTester histograms;
-  internal::TextRunHarfBuzz run((Font()));
-  RenderTextHarfBuzz* render_text = GetRenderText();
-  render_text->SetText(u"abcdefgh");
-  const internal::TextRunList* run_list = GetHarfBuzzRunList();
-  ASSERT_EQ(1U, run_list->size());
-
-  // Since there are no missing glyphs, we should have 1 bucket with 0 sum.
-  histograms.ExpectTotalCount("RenderTextHarfBuzz.MissingGlyphCount", 1);
-  EXPECT_EQ(histograms.GetTotalSum("RenderTextHarfBuzz.MissingGlyphCount"), 0);
-}
-
-TEST_F(RenderTextTest, HarfBuzz_HistogramMissingGlyphsCount) {
-  base::HistogramTester histograms;
-  internal::TextRunHarfBuzz run((Font()));
-  RenderTextHarfBuzz* render_text = GetRenderText();
-  render_text->SetText(u"a\nb");
-  render_text->SetMultiline(true);
-  const internal::TextRunList* run_list = GetHarfBuzzRunList();
-  ASSERT_EQ(3U, run_list->size());
-
-  // Newlines should always be considered a missing glyph in multiline text.
-  histograms.ExpectTotalCount("RenderTextHarfBuzz.MissingGlyphCount", 1);
-  EXPECT_EQ(histograms.GetTotalSum("RenderTextHarfBuzz.MissingGlyphCount"), 1);
-}
-
 // Ensure the line breaker doesn't compute the word's width bigger than the
 // actual size. See http://crbug.com/470073
 TEST_F(RenderTextTest, HarfBuzz_WordWidthWithDiacritics) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   const std::u16string kWord = u"\u0906\u092A\u0915\u0947 ";
   render_text->SetText(kWord);
   const SizeF text_size = render_text->GetStringSizeF();
@@ -7596,7 +7907,7 @@ TEST_F(RenderTextTest, HarfBuzz_FontListFallback) {
 
   // "⊕" (U+2295, CIRCLED PLUS) should be rendered with Symbol rather than
   // falling back to some other font that's present on the system.
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetFontList(font_list);
   render_text->SetText(u"\u2295");
   const std::vector<FontSpan> spans = GetFontSpans();
@@ -7611,7 +7922,7 @@ TEST_F(RenderTextTest, HarfBuzz_FontListFallback) {
 // TODO(msw): Fallback doesn't find a glyph on Linux and Android.
 #if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
 TEST_F(RenderTextTest, HarfBuzz_UnicodeFallback) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetFontList(FontList("Arial, 12px"));
 
   // An invalid Unicode character that somehow yields Korean character "han".
@@ -7623,6 +7934,27 @@ TEST_F(RenderTextTest, HarfBuzz_UnicodeFallback) {
 #endif  // !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS) &&
         // !BUILDFLAG(IS_ANDROID)
 
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+TEST_F(RenderTextTest, HarfBuzz_MissingGlyphSkipsFallbackFontList) {
+  ClearAllFontFallbackCachesForTesting();
+  base::HistogramTester histograms;
+
+  RenderText* render_text = GetRenderText();
+  // U+1200 (Ethiopic Syllable HA) is an assigned Unicode character not covered
+  // by any font in third_party/test_fonts/test_fonts/ (the pinned Fontconfig
+  // set used by Linux/ChromeOS gfx_unittests), ensuring GetFallbackFont() fails
+  // and verifying the brute-force GetFallbackFonts() path is skipped.
+  render_text->SetText(u"\u1200");
+  const internal::TextRunList* run_list = GetHarfBuzzRunList();
+  ASSERT_EQ(1U, run_list->size());
+  EXPECT_EQ(1U, run_list->MissingGlyphCount());
+  EXPECT_EQ(0U, GetFallbackFontListCacheSizeForTesting());
+  histograms.ExpectTotalCount("RenderTextHarfBuzz.GetFallbackFontsTime", 0);
+  histograms.ExpectTotalCount(
+      "RenderTextHarfBuzz.ShapeRunsWithFallbackFontsTime", 0);
+}
+#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+
 // Ensure that the fallback fonts offered by GetFallbackFont() support glyphs
 // for different languages.
 TEST_F(RenderTextTest, HarfBuzz_FallbackFontsSupportGlyphs) {
@@ -7632,7 +7964,7 @@ TEST_F(RenderTextTest, HarfBuzz_FallbackFontsSupportGlyphs) {
   };
 
   for (const auto* text : kLanguageTests) {
-    RenderTextHarfBuzz* render_text = GetRenderText();
+    RenderText* render_text = GetRenderText();
     render_text->SetText(text);
 
     const internal::TextRunList* run_list = GetHarfBuzzRunList();
@@ -7655,7 +7987,7 @@ TEST_F(RenderTextTest, HarfBuzz_MultiRunsSupportGlyphs) {
   };
 
   for (const auto* text : kLanguageTests) {
-    RenderTextHarfBuzz* render_text = GetRenderText();
+    RenderText* render_text = GetRenderText();
     render_text->SetText(text);
 
     const int missing_glyphs = GetHarfBuzzRunList()->MissingGlyphCount();
@@ -7683,7 +8015,7 @@ class RenderTextTestWithFallbackFontCase
 
 TEST_P(RenderTextTestWithFallbackFontCase, FallbackFont) {
   FallbackFontCase param = GetParam();
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(param.text);
 
   EXPECT_EQ(GetHarfBuzzRunList()->MissingGlyphCount(), 0U);
@@ -7909,7 +8241,7 @@ TEST_F(RenderTextTest, CJKFontWithLocale) {
         base::i18n::GetLanguageTagFromString(locale).value());
     ResetRenderTextInstance();
 
-    RenderTextHarfBuzz* render_text = GetRenderText();
+    RenderText* render_text = GetRenderText();
     render_text->SetText(kCJKTest);
 
     const std::vector<FontSpan> font_spans = GetFontSpans();
@@ -7961,7 +8293,7 @@ TEST_F(RenderTextTest, ZeroWidthCharacters) {
   };
 
   for (const auto* text : kEmptyText) {
-    RenderTextHarfBuzz* render_text = GetRenderText();
+    RenderText* render_text = GetRenderText();
     render_text->SetText(text);
 
     const internal::TextRunList* run_list = GetHarfBuzzRunList();
@@ -9089,7 +9421,7 @@ TEST_F(RenderTextTest, MissingFlagEmoji) {
 // Ensures that glyph spacing is correctly applied to obscured text.
 TEST_F(RenderTextTest, ObscuredGlyphSpacing) {
   const std::u16string seuss = u"hop on pop";
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(seuss);
   render_text->SetObscured(true);
 
@@ -9110,7 +9442,7 @@ TEST_F(RenderTextTest, ObscuredGlyphSpacing) {
 // Ensures that glyph spacing is ignored for non-obscured text.
 TEST_F(RenderTextTest, ObscuredGlyphSpacingOnNonObscuredText) {
   const std::u16string seuss = u"hop on pop";
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   render_text->SetText(seuss);
   render_text->SetObscured(false);
   const int width_without_glyph_spacing = render_text->GetStringSize().width();
@@ -9123,7 +9455,7 @@ TEST_F(RenderTextTest, ObscuredGlyphSpacingOnNonObscuredText) {
 
 // Ensure font size overrides propagate through to text runs.
 TEST_F(RenderTextTest, FontSizeOverride) {
-  RenderTextHarfBuzz* render_text = GetRenderText();
+  RenderText* render_text = GetRenderText();
   const int default_font_size = render_text->font_list().GetFontSize();
   const int test_font_size_override = default_font_size + 5;
   render_text->SetText(u"0123456789");
@@ -9422,6 +9754,86 @@ TEST_F(SkiaTextRendererTest, DrawUnderlineMinimumThickness) {
                   11.0f * 2.0f * RenderText::kLineThicknessFactor);
 }
 
+// Ensure HINTING_FULL maps to SkFontHinting::kNormal so LCD surface
+// rasterization matches Skia's canonicalized shaping metrics and does not jump
+// glyph widths when subpixel rendering is suppressed (crbug.com/472679086).
+TEST_F(SkiaTextRendererTest, FullHintingUsesNormalSkiaHinting) {
+  FontRenderParams params_full;
+  params_full.antialiasing = true;
+  params_full.subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_RGB;
+  params_full.subpixel_positioning = false;
+  params_full.autohinter = true;
+  params_full.hinting = FontRenderParams::HINTING_FULL;
+
+  renderer()->SetFontRenderParams(params_full,
+                                  /*subpixel_rendering_suppressed=*/false);
+  const SkFont& font = test::RenderTextTestApi::GetRendererFont(renderer());
+  EXPECT_EQ(font.getEdging(), SkFont::Edging::kSubpixelAntiAlias);
+  EXPECT_FALSE(font.isSubpixel());
+  EXPECT_TRUE(font.isForceAutoHinting());
+  EXPECT_EQ(font.getHinting(), SkFontHinting::kNormal);
+
+  renderer()->SetFontRenderParams(params_full,
+                                  /*subpixel_rendering_suppressed=*/true);
+  EXPECT_EQ(font.getEdging(), SkFont::Edging::kAntiAlias);
+  EXPECT_FALSE(font.isSubpixel());
+  EXPECT_EQ(font.getHinting(), SkFontHinting::kNormal);
+
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+  sk_sp<SkTypeface> typeface =
+      Font(kTestFontName, 16).platform_font()->GetNativeSkTypeface();
+  ASSERT_TRUE(typeface);
+
+  FontRenderParams params_medium = params_full;
+  params_medium.hinting = FontRenderParams::HINTING_MEDIUM;
+
+  renderer()->SetTypeface(typeface);
+  renderer()->SetTextSize(16);
+  renderer()->SetFontRenderParams(params_full,
+                                  /*subpixel_rendering_suppressed=*/false);
+  const SkFont lcd_full_font = font;
+
+  renderer()->SetFontRenderParams(params_medium,
+                                  /*subpixel_rendering_suppressed=*/false);
+  const SkFont lcd_medium_font = font;
+
+  const SkGlyphID glyph_t = typeface->unicharToGlyph('t');
+  ASSERT_NE(glyph_t, 0u);
+  EXPECT_FLOAT_EQ(lcd_full_font.getWidth(glyph_t),
+                  lcd_medium_font.getWidth(glyph_t));
+
+  const SkSurfaceProps lcd_props(0, kRGB_H_SkPixelGeometry);
+  const SkImageInfo info = SkImageInfo::MakeN32Premul(32, 32);
+  sk_sp<SkSurface> full_surface = SkSurfaces::Raster(info, &lcd_props);
+  sk_sp<SkSurface> medium_surface = SkSurfaces::Raster(info, &lcd_props);
+  ASSERT_TRUE(full_surface);
+  ASSERT_TRUE(medium_surface);
+
+  SkPaint paint;
+  paint.setColor(SK_ColorBLACK);
+  const SkPoint pos = SkPoint::Make(8, 24);
+
+  full_surface->getCanvas()->clear(SK_ColorWHITE);
+  full_surface->getCanvas()->drawGlyphs({&glyph_t, 1}, {&pos, 1}, {0, 0},
+                                        lcd_full_font, paint);
+
+  medium_surface->getCanvas()->clear(SK_ColorWHITE);
+  medium_surface->getCanvas()->drawGlyphs({&glyph_t, 1}, {&pos, 1}, {0, 0},
+                                          lcd_medium_font, paint);
+
+  SkPixmap full_pixmap;
+  SkPixmap medium_pixmap;
+  ASSERT_TRUE(full_surface->peekPixels(&full_pixmap));
+  ASSERT_TRUE(medium_surface->peekPixels(&medium_pixmap));
+  for (int y = 0; y < info.height(); ++y) {
+    for (int x = 0; x < info.width(); ++x) {
+      EXPECT_EQ(full_pixmap.getColor(x, y), medium_pixmap.getColor(x, y))
+          << "LCD pixel mismatch at (" << x << ", " << y << ")";
+    }
+  }
+#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+}
+
 class RenderTextDirectionTest
     : public testing::Test,
       public testing::WithParamInterface<std::string> {
@@ -9447,12 +9859,12 @@ class RenderTextDirectionTest
           switches::kForceUIDirection, GetParam());
     }
 
-    render_text_ = std::make_unique<RenderTextHarfBuzz>();
+    render_text_ = std::make_unique<RenderText>();
     test_api_ = std::make_unique<test::RenderTextTestApi>(render_text_.get());
   }
 
   std::optional<base::i18n::ScopedDefaultIcuLocale> locale_override_;
-  std::unique_ptr<RenderTextHarfBuzz> render_text_;
+  std::unique_ptr<RenderText> render_text_;
   std::unique_ptr<test::RenderTextTestApi> test_api_;
 };
 

@@ -37,14 +37,13 @@ import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Feature;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.lens.LensController;
 import org.chromium.chrome.browser.safe_browsing.settings.SafeBrowsingSettingsFragment;
+import org.chromium.chrome.browser.settings.SettingsInTab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tips.TipsNotificationsFeatureType;
 import org.chromium.chrome.browser.toolbar.settings.AddressBarSettingsFragment;
@@ -58,7 +57,7 @@ import org.chromium.chrome.test.transit.notifications.TipsPromoMainPageBottomShe
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.RecentTabsPageStation;
 import org.chromium.chrome.test.transit.quick_delete.QuickDeleteDialogFacility;
-import org.chromium.chrome.test.transit.settings.SettingsStation;
+import org.chromium.chrome.test.transit.settings.SettingsFacility;
 import org.chromium.chrome.test.transit.signin.SigninBottomSheetFacility;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
 import org.chromium.ui.base.DeviceFormFactor;
@@ -129,10 +128,10 @@ public class TipsNotificationsFeaturePromoTest {
 
     @Test
     @MediumTest
-    // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
-    // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB, ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP})
     public void testESBBottomSheetMainPageAccept() {
+        // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
+        // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         @TipsNotificationsFeatureType
         int featureType = TipsNotificationsFeatureType.ENHANCED_SAFE_BROWSING;
 
@@ -151,12 +150,12 @@ public class TipsNotificationsFeaturePromoTest {
         assertThat(((ButtonCompat) mainPageBottomSheet.detailsButtonElement.value()).getText())
                 .isEqualTo(
                         mContext.getString(R.string.tips_promo_bottom_sheet_negative_button_text));
-        SettingsStation<SafeBrowsingSettingsFragment> safeBrowsingSettings =
+        SettingsFacility<SafeBrowsingSettingsFragment> safeBrowsingSettings =
                 mainPageBottomSheet
                         .settingsButtonElement
                         .clickTo()
-                        .arriveAt(new SettingsStation<>(SafeBrowsingSettingsFragment.class));
-        assertFinalDestination(safeBrowsingSettings);
+                        .reach(SettingsFacility.showing(SafeBrowsingSettingsFragment.class));
+        assertFinalDestination(safeBrowsingSettings.getHostStation(), safeBrowsingSettings);
 
         // Return to a PageStation for InitialStateRule to reset properly.
         safeBrowsingSettings
@@ -167,10 +166,10 @@ public class TipsNotificationsFeaturePromoTest {
     @Test
     @MediumTest
     @Feature({"RenderTest"})
-    // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
-    // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB, ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP})
     public void testESBBottomSheetDetailPageAccept() throws IOException {
+        // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
+        // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         @TipsNotificationsFeatureType
         int featureType = TipsNotificationsFeatureType.ENHANCED_SAFE_BROWSING;
         List<Integer> detailPageStepsRes =
@@ -201,12 +200,12 @@ public class TipsNotificationsFeaturePromoTest {
                 ((View) detailsPageBottomSheet.bottomSheetElement.value()),
                 "esb_feature_promo_detail_page");
 
-        SettingsStation<SafeBrowsingSettingsFragment> safeBrowsingSettings =
+        SettingsFacility<SafeBrowsingSettingsFragment> safeBrowsingSettings =
                 detailsPageBottomSheet
                         .settingsButtonElement
                         .clickTo()
-                        .arriveAt(new SettingsStation<>(SafeBrowsingSettingsFragment.class));
-        assertFinalDestination(safeBrowsingSettings);
+                        .reach(SettingsFacility.showing(SafeBrowsingSettingsFragment.class));
+        assertFinalDestination(safeBrowsingSettings.getHostStation(), safeBrowsingSettings);
 
         // Return to a PageStation for InitialStateRule to reset properly.
         safeBrowsingSettings
@@ -378,10 +377,10 @@ public class TipsNotificationsFeaturePromoTest {
 
     @Test
     @MediumTest
-    // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
-    // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB, ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP})
     public void testBottomOmniboxBottomSheetMainPageAccept() {
+        // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
+        // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         @TipsNotificationsFeatureType int featureType = TipsNotificationsFeatureType.BOTTOM_OMNIBOX;
 
         // Check that clicking the settings button on the main page opens the bottom omnibox page.
@@ -402,12 +401,12 @@ public class TipsNotificationsFeaturePromoTest {
         assertThat(((ButtonCompat) mainPageBottomSheet.detailsButtonElement.value()).getText())
                 .isEqualTo(
                         mContext.getString(R.string.tips_promo_bottom_sheet_negative_button_text));
-        SettingsStation<AddressBarSettingsFragment> bottomOmniboxSettings =
+        SettingsFacility<AddressBarSettingsFragment> bottomOmniboxSettings =
                 mainPageBottomSheet
                         .settingsButtonElement
                         .clickTo()
-                        .arriveAt(new SettingsStation<>(AddressBarSettingsFragment.class));
-        assertFinalDestination(bottomOmniboxSettings);
+                        .reach(SettingsFacility.showing(AddressBarSettingsFragment.class));
+        assertFinalDestination(bottomOmniboxSettings.getHostStation(), bottomOmniboxSettings);
 
         // Return to a PageStation for InitialStateRule to reset properly.
         bottomOmniboxSettings
@@ -418,10 +417,10 @@ public class TipsNotificationsFeaturePromoTest {
     @Test
     @MediumTest
     @Feature({"RenderTest"})
-    // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
-    // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB, ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP})
     public void testBottomOmniboxBottomSheetDetailPageAccept() throws IOException {
+        // TODO(crbug.com/574047415): Remove once Public Transit can model Settings opening in a tab
+        // from a bottom sheet (the NTP's url bar and the sheet container stay displayed).
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         @TipsNotificationsFeatureType int featureType = TipsNotificationsFeatureType.BOTTOM_OMNIBOX;
         List<Integer> detailPageStepsRes =
                 List.of(
@@ -453,12 +452,12 @@ public class TipsNotificationsFeaturePromoTest {
                 ((View) detailsPageBottomSheet.bottomSheetElement.value()),
                 "bottom_omnibox_feature_promo_detail_page");
 
-        SettingsStation<AddressBarSettingsFragment> bottomOmniboxSettings =
+        SettingsFacility<AddressBarSettingsFragment> bottomOmniboxSettings =
                 detailsPageBottomSheet
                         .settingsButtonElement
                         .clickTo()
-                        .arriveAt(new SettingsStation<>(AddressBarSettingsFragment.class));
-        assertFinalDestination(bottomOmniboxSettings);
+                        .reach(SettingsFacility.showing(AddressBarSettingsFragment.class));
+        assertFinalDestination(bottomOmniboxSettings.getHostStation(), bottomOmniboxSettings);
 
         // Return to a PageStation for InitialStateRule to reset properly.
         bottomOmniboxSettings

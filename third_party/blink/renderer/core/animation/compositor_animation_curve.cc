@@ -11,6 +11,8 @@
 #include "third_party/blink/renderer/core/animation/typed_interpolation_value.h"
 #include "third_party/blink/renderer/core/css/css_color_mix_value.h"
 #include "third_party/blink/renderer/core/css/css_value.h"
+#include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 
 namespace blink {
 
@@ -57,6 +59,20 @@ bool IsStyleDependent(const CSSValue* css_value) {
   return false;
 }
 
+void AssertKeyframeResolutionInvariants(
+    const Animation* animation,
+    const KeyframeEffect* effect,
+    const KeyframeEffectModelBase* model,
+    const Element* element,
+    const PropertyHandle& property_handle,
+    const PropertySpecificKeyframeVector* frames) {
+  DCHECK(element->GetComputedStyle());
+  DCHECK_EQ(animation->effect(), effect);
+  DCHECK_EQ(effect->EffectTarget(), element);
+  DCHECK_EQ(effect->Model(), model);
+  DCHECK_EQ(model->GetPropertySpecificKeyframes(property_handle), frames);
+}
+
 }  // end anonymous namespace
 
 bool CompositorAnimationCurve::PopulateKeyframes(Animation* animation,
@@ -73,8 +89,16 @@ bool CompositorAnimationCurve::PopulateKeyframes(Animation* animation,
   }
 
   Element* element = effect->EffectTarget();
+  if (!element || !element->GetComputedStyle() ||
+      element->GetDocument().NeedsLayoutTreeUpdate()) {
+    return false;
+  }
+
+  ScriptForbiddenScope forbid_script;
+  const PropertyHandle property_handle(PropertyName());
   const PropertySpecificKeyframeVector* frames =
-      model->GetPropertySpecificKeyframes(PropertyHandle(PropertyName()));
+      model->GetPropertySpecificKeyframes(property_handle);
+  CHECK(frames);
   for (const auto& frame : *frames) {
     double offset = frame->Offset();
     const TimingFunction& timing_function = frame->Easing();
@@ -84,12 +108,11 @@ bool CompositorAnimationCurve::PopulateKeyframes(Animation* animation,
       if (!value_filter(element, PropertyName(), css_value, nullptr)) {
         return false;
       }
-      // Resolving a keyframe value may trigger a synchronous slot assignment
-      // recalculation that detaches the element from the layout tree.
       const CSSValue* computed_value =
           StyleResolver::ComputeValue(element, property_name_, *css_value);
-      if (!computed_value || !element->GetComputedStyle() ||
-          effect->EffectTarget() != element) {
+      AssertKeyframeResolutionInvariants(animation, effect, model, element,
+                                         property_handle, frames);
+      if (!computed_value) {
         return false;
       }
       if (IsStyleDependent(css_value)) {
@@ -130,25 +153,30 @@ CompositorAnimationCurve::UpdateKeyframeSnapshot(Animation* animation) {
   CHECK(animation);
   KeyframeEffect* effect = To<KeyframeEffect>(animation->effect());
   const KeyframeEffectModelBase* model = effect->Model();
+  const PropertyHandle property_handle(PropertyName());
   const PropertySpecificKeyframeVector* frames =
-      model->GetPropertySpecificKeyframes(PropertyHandle(PropertyName()));
+      model->GetPropertySpecificKeyframes(property_handle);
   Element* element = effect->EffectTarget();
-  if (!element->GetComputedStyle()) {
+  if (!frames || !element || !element->GetComputedStyle() ||
+      element->GetDocument().NeedsLayoutTreeUpdate()) {
     // The computed style can be null if "display: none" was set during the last
-    // style update.
+    // style update. Also bail out if the style/layout tree is dirty (including
+    // dirty slot assignments) so resolving keyframe values cannot run on a
+    // dirty tree or trigger lazy slot assignment recalculation.
     return nullptr;
   }
+
+  ScriptForbiddenScope forbid_script;
   scoped_refptr<CompositorAnimationCurve> maybe_copy = nullptr;
   for (wtf_size_t index : style_dependent_keyframe_indices_) {
     const auto* css_keyframe =
-        DynamicTo<CSSPropertySpecificKeyframe>(frames->at(index).Get());
+        To<CSSPropertySpecificKeyframe>(frames->at(index).Get());
     const CSSValue* css_value = css_keyframe->Value();
     const CSSValue* computed_value =
         StyleResolver::ComputeValue(element, property_name_, *css_value);
-    // Computing the value can trigger a synchronous slot assignment
-    // recalculation that detaches the element or changes the effect target.
-    if (!computed_value || !element->GetComputedStyle() ||
-        effect->EffectTarget() != element) {
+    AssertKeyframeResolutionInvariants(animation, effect, model, element,
+                                       property_handle, frames);
+    if (!computed_value) {
       return nullptr;
     }
     UpdateKeyframe(maybe_copy, index, computed_value);
@@ -164,13 +192,14 @@ CompositorAnimationCurve::UpdateKeyframeSnapshot(Animation* animation) {
 
 wtf_size_t CompositorAnimationCurve::ComputeKeyframeIndex(
     double progress) const {
-  double result = 0;
+  CHECK_GE(Size(), 2u);
+  wtf_size_t result = 0;
   wtf_size_t limit = Size() - 2;
   double min_progress = GetBaseKeyframe(0).offset;
   double max_progress = GetBaseKeyframe(limit + 1).offset;
   if (progress >= max_progress) {
     result = limit;
-  } else if (progress > min_progress && limit > 0) {
+  } else if (progress >= min_progress && limit > 0) {
     // Most common case is that we are in the same keyframe interval as our
     // last call.
     result = last_index_.load();
@@ -200,7 +229,14 @@ double CompositorAnimationCurve::ComputeKeyframeIntervalProgress(
     double progress) const {
   double start = GetBaseKeyframe(index).offset;
   double end = GetBaseKeyframe(index + 1).offset;
-  double local_progress = (progress - start) / (end - start);
+  double range = end - start;
+  if (range == 0.0) {
+    // Zero-length endpoint interval (e.g. duplicate keyframes at 0 or 1).
+    // Hold the outer endpoint without dividing by zero or applying the
+    // interval's timing function, matching InterpolationEffect.
+    return progress < GetBaseKeyframe(0).offset ? 0.0 : 1.0;
+  }
+  double local_progress = (progress - start) / range;
 
   // TODO(crbug.com/347958668): Fix limit direction to account for phase and
   // direction. Important for making the correct decision at the boundary when

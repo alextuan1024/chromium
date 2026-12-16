@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/config/ui.gni")
+import("//components/safe_browsing/buildflags.gni")
+import("//extensions/buildflags/buildflags.gni")
 
 assert(is_win || is_mac || is_linux || is_chromeos || is_android)
 
@@ -56,6 +58,7 @@ source_set("feedback") {
     ]
     public_deps += [
       "//base",
+      "//chrome/browser:memory_details",
       "//chrome/browser/device_identity",
       "//chrome/browser/feedback:feedback_enum",
       "//components/sessions:session_id",
@@ -76,7 +79,6 @@ source_set("feedback_impl") {
   deps = [
     ":feedback",
     "//chrome/browser:browser_process",
-    "//chrome/browser:memory_details",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/signin",
     "//chrome/common:constants",
@@ -89,8 +91,6 @@ source_set("feedback_impl") {
   } else {
     sources += [
       "feedback_dialog_utils.cc",
-      "report_unsafe_site_dialog_views.cc",
-      "report_unsafe_site_dialog_views.h",
       "show_feedback_page.cc",
       "system_logs/about_system_logs_fetcher.cc",
       "system_logs/about_system_logs_fetcher.h",
@@ -111,6 +111,7 @@ source_set("feedback_impl") {
       "system_logs/log_sources/performance_log_source.h",
     ]
     public_deps += [
+      "//chrome/browser:memory_details",
       "//chrome/browser/feedback:feedback_enum",
       "//components/feedback/content:factory",
       "//components/supervised_user/core/browser:fetcher",
@@ -123,7 +124,6 @@ source_set("feedback_impl") {
       "//chrome/browser/device_identity",
       "//chrome/browser/devtools",
       "//chrome/browser/extensions",
-      "//chrome/browser/feedback/report_unsafe_site",
       "//chrome/browser/google",
       "//chrome/browser/metrics",
       "//chrome/browser/performance_manager/public/user_tuning",
@@ -136,7 +136,6 @@ source_set("feedback_impl") {
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/views/web_dialogs",
       "//chrome/browser/ui/webui/feedback",
-      "//chrome/browser/ui/webui/feedback/report_unsafe_site:mojo_bindings",
       "//chrome/browser/ui/webui/top_chrome",
       "//chrome/browser/updater",
       "//chrome/common",
@@ -160,6 +159,21 @@ source_set("feedback_impl") {
         "//components/strings:components_strings_grit",
         "//ui/base",
       ]
+    }
+
+    if (safe_browsing_mode != 0) {
+      sources += [
+        "report_unsafe_site_dialog_views.cc",
+        "report_unsafe_site_dialog_views.h",
+      ]
+      deps += [
+        "//chrome/browser/feedback/report_unsafe_site",
+        "//chrome/browser/ui/webui/feedback/report_unsafe_site:mojo_bindings",
+        "//components/safe_browsing/content/browser:client_side_detection",
+        "//ui/gfx/geometry",
+      ]
+    } else {
+      sources += [ "report_unsafe_site_dialog_stub.cc" ]
     }
   }
   if (is_chromeos) {
@@ -229,7 +243,6 @@ source_set("unit_tests") {
     ]
   } else {
     sources = [
-      "report_unsafe_site_dialog_views_unittest.cc",
       "show_feedback_page_unittest.cc",
       "system_logs/log_sources/crash_ids_source_unittest.cc",
       "system_logs/log_sources/family_info_log_source_unittest.cc",
@@ -243,6 +256,10 @@ source_set("unit_tests") {
       "//components/supervised_user/test_support",
       "//components/upload_list",
     ]
+
+    if (safe_browsing_mode != 0) {
+      sources += [ "report_unsafe_site_dialog_views_unittest.cc" ]
+    }
   }
 }
 
@@ -253,14 +270,17 @@ if (!is_android) {
     defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
 
     sources = [
-      "report_unsafe_site_dialog_browsertest.cc",
+      "system_logs/chrome_system_logs_fetcher_browsertest.cc",
       "system_logs/log_sources/chrome_internal_log_source_browsertest.cc",
+      "system_logs/log_sources/memory_details_log_source_browsertest.cc",
     ]
 
     deps = [
       ":feedback",
       ":feedback_impl",
       "//base",
+      "//base/test:test_support",
+      "//chrome/browser:memory_details",
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui/webui/feedback",
       "//chrome/browser/updater",
@@ -270,8 +290,23 @@ if (!is_android) {
       "//chrome/test/base:platform_browser_test",
       "//components/feedback",
       "//content/test:test_support",
+      "//extensions/buildflags",
+      "//net:test_support",
+      "//testing/gmock",
       "//testing/gtest",
+      "//url",
     ]
+
+    if (enable_extensions_core) {
+      deps += [
+        "//chrome/browser/extensions:test_support",
+        "//chrome/browser/profiles:profile",
+        "//extensions:test_support",
+        "//extensions/browser/api:extensions_api_client",
+        "//extensions/browser/api/feedback_private",
+        "//extensions/common",
+      ]
+    }
 
     if (is_chromeos) {
       sources += [ "show_feedback_page_browsertest.cc" ]
@@ -286,6 +321,10 @@ if (!is_android) {
     if (use_aura) {
       deps += [ "//ui/aura" ]
     }
+
+    if (safe_browsing_mode != 0) {
+      sources += [ "report_unsafe_site_dialog_browsertest.cc" ]
+    }
   }
 
   source_set("interactive_ui_tests") {
@@ -293,16 +332,20 @@ if (!is_android) {
 
     defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
 
-    sources = [ "report_unsafe_site_dialog_views_interactive_uitest.cc" ]
+    if (safe_browsing_mode != 0) {
+      sources = [ "report_unsafe_site_dialog_views_interactive_uitest.cc" ]
 
-    deps = [
-      ":feedback_impl",
-      "//base",
-      "//chrome/browser/ui/toolbar",
-      "//chrome/test:test_support",
-      "//components/safe_browsing/content/browser:client_side_detection",
-      "//content/test:test_support",
-      "//testing/gtest",
-    ]
+      deps = [
+        ":feedback_impl",
+        "//base",
+        "//chrome/browser/ui:ui_features",
+        "//chrome/browser/ui/toolbar",
+        "//chrome/test:test_support",
+        "//components/safe_browsing/content/browser:client_side_detection",
+        "//content/test:test_support",
+        "//testing/gtest",
+        "//ui/views",
+      ]
+    }
   }
 }

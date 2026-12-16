@@ -23,6 +23,7 @@
 #include "base/containers/hashing_lru_cache.h"
 #include "base/containers/unique_ptr_adapters.h"
 #include "base/functional/callback.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/sequence_checker.h"
 #include "base/time/time.h"
@@ -112,6 +113,7 @@ class HttpTransactionFactoryHandle;
 class HostPortPair;
 class IsolationInfo;
 class NetworkAnonymizationKey;
+class SSLClientContext;
 class StaticHttpUserAgentSettings;
 class URLRequestContext;
 class URLRequestContextBuilder;
@@ -289,6 +291,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
       mojo::PendingReceiver<mojom::URLLoaderFactory> receiver,
       mojom::URLLoaderFactoryParamsPtr params) override;
   void ResetURLLoaderFactories() override;
+  void CancelKeepaliveRequests(
+      const std::vector<base::UnguessableToken>& tokens,
+      CancelKeepaliveRequestsCallback callback) override;
   void GetViaObliviousHttp(
       mojom::ObliviousHttpRequestPtr request,
       mojo::PendingRemote<mojom::ObliviousHttpClient> client) override;
@@ -375,7 +380,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   void SetNetworkConditions(
       const base::UnguessableToken& throttling_profile_id,
       const base::UnguessableToken& throttling_client_id,
-      std::vector<mojom::MatchedNetworkConditionsPtr> conditions) override;
+      std::vector<mojom::MatchedNetworkConditionsPtr> conditions,
+      bool block_p2p) override;
 
   void SetSocketLayerNetworkConditions(
       const base::UnguessableToken& throttling_profile_id,
@@ -561,6 +567,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
 #if BUILDFLAG(IS_P2P_ENABLED)
   void CreateP2PSocketManager(
       const net::NetworkAnonymizationKey& network_anonymization_key,
+      const std::optional<base::UnguessableToken>& devtools_token,
       mojo::PendingRemote<mojom::P2PTrustedSocketManagerClient> client,
       mojo::PendingReceiver<mojom::P2PTrustedSocketManager>
           trusted_socket_manager,
@@ -660,6 +667,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   void FlushMatchingCachedClientCert(
       const scoped_refptr<net::X509Certificate>& certificate) override;
   void FlushClientCertCache() override;
+  void ClearClientCertCache(base::Time start_time,
+                            base::Time end_time,
+                            mojom::ClearDataFilterPtr filter,
+                            ClearClientCertCacheCallback callback) override;
   void RestrictNetworkForIds(
       std::vector<mojom::IdAndAllowlistedPatternsPtr> ids_to_patterns,
       RestrictNetworkForIdsCallback callback) override;
@@ -860,7 +871,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
       const std::vector<net::ReportingEndpoint>& endpoints) override;
   void OnReportUpdated(const net::ReportingReport* service_report) override;
   void OnReportingObserverDisconnect(mojo::RemoteSetElementId mojo_id);
-  void AddVariationsHeadersToReportingRequest(net::URLRequest* request);
+  void AddVariationsHeadersToReportingRequest(const GURL& target_url,
+                                              net::URLRequest* request);
 #endif  // BUILDFLAG(ENABLE_REPORTING)
 
   // Checks whether network access for the network restrictions ID
@@ -1083,6 +1095,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   // session while the iteration is still using it.
   std::vector<scoped_refptr<IsolatedSession>> GetAllIsolatedSessions();
 
+  // Runs `function` on the non-null SSLClientContext of the primary session
+  // and of every isolated session returned by GetAllIsolatedSessions(). Each
+  // of them caches its own client certificate decisions.
+  void ForEachSSLClientContext(
+      base::FunctionRef<void(net::SSLClientContext*)> function);
+
   // Moves `session`, which the caller removed from `isolated_sessions_`, into
   // `retired_isolated_sessions_`. The session's handle stays functional, so
   // in-flight requests continue under their captured conditions; the session
@@ -1117,6 +1135,22 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   std::unique_ptr<DeviceBoundSessionServiceDelegate>
       device_bound_session_service_delegate_;
 #endif
+
+  // Used by `http_auth_merged_preferences_`'s scheme filter, via
+  // IsAllowedToUseAllHttpAuthSchemes(), so these must outlive the
+  // URLRequestContext, and be declared before it.
+  std::unique_ptr<url_matcher::URLMatcher> url_matcher_;
+  std::unique_ptr<url_matcher::URLMatcher> proxy_url_matcher_;
+
+  // Each network context holds its own HttpAuthPreferences.
+  // The dynamic preferences of `NetworkService` and the static
+  // preferences from `NetworkContext` are merged into
+  // `http_auth_merged_preferences_` which is then used to create
+  // HttpAuthHandlers via `NetworkContext::CreateHttpAuthHandlerFactory`.
+  //
+  // The URLRequestContext's HttpAuthHandlerFactory holds a raw pointer to this,
+  // so it must outlive the URLRequestContext, and be declared before it.
+  NetworkContextHttpAuthPreferences http_auth_merged_preferences_;
 
   // Holds owning pointer to |url_request_context_|. Will contain a nullptr for
   // |url_request_context| when the NetworkContextImpl doesn't own its own
@@ -1173,7 +1207,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   mojo::UniqueReceiverSet<mojom::ProxyResolvingSocketFactory>
       proxy_resolving_socket_factories_;
 
-  mojo::ReceiverSet<mojom::SocketFactory> socket_factory_receivers_;
+  // One SocketFactory per CreateSocketFactory() pipe.
+  mojo::UniqueReceiverSet<mojom::SocketFactory> socket_factories_;
 
   // See the comment for |trust_token_store()|.
   std::unique_ptr<PendingTrustTokenStore> trust_token_store_;
@@ -1279,13 +1314,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   std::unique_ptr<NetworkQualitiesPrefDelegate>
       network_qualities_pref_delegate_;
 
-  // Each network context holds its own HttpAuthPreferences.
-  // The dynamic preferences of |NetworkService| and the static
-  // preferences from |NetworkContext| would be merged to
-  // `http_auth_merged_preferences_` which would then be used to create
-  // HttpAuthHandle via |NetworkContext::CreateHttpAuthHandlerFactory|.
-  NetworkContextHttpAuthPreferences http_auth_merged_preferences_;
-
   // Each network context holds its own WebBundleManager, which
   // manages the lifetiem of a WebBundleURLLoaderFactory object.
   WebBundleManager web_bundle_manager_;
@@ -1334,9 +1362,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
   std::set<std::unique_ptr<net::ConnectionChangeNotifier::Observer>,
            base::UniquePtrComparator>
       connection_change_observers_;
-
-  std::unique_ptr<url_matcher::URLMatcher> url_matcher_;
-  std::unique_ptr<url_matcher::URLMatcher> proxy_url_matcher_;
 
   scoped_refptr<MojoBackendFileOperationsFactory>
       http_cache_file_operations_factory_;

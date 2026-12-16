@@ -26,7 +26,7 @@
 
 #include "third_party/blink/renderer/core/editing/editor.h"
 
-#include "third_party/blink/public/web/web_local_frame_client.h"
+#include "mojo/public/mojom/base/text_direction.mojom-blink.h"
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
 #include "third_party/blink/renderer/core/clipboard/data_object.h"
 #include "third_party/blink/renderer/core/clipboard/data_transfer.h"
@@ -71,6 +71,7 @@
 #include "third_party/blink/renderer/core/events/text_event.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/local_frame_client.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
@@ -90,6 +91,7 @@
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
 
@@ -156,9 +158,17 @@ bool Editor::HandleTextEvent(TextEvent* event) {
   // TODO(editing-dev): The use of UpdateStyleAndLayout
   // needs to be audited.  See http://crbug.com/590369 for more details.
   frame_->GetDocument()->UpdateStyleAndLayout(DocumentUpdateReason::kEditing);
+  if (!IsExecutingCommandDocumentCurrent()) {
+    return false;
+  }
 
   if (event->IsPaste()) {
     if (event->PastingFragment()) {
+      if (RuntimeEnabledFeatures::
+              EditingCommandAbortOnDocumentChangeEnabled() &&
+          &event->PastingFragment()->GetDocument() != frame_->GetDocument()) {
+        return false;
+      }
       ReplaceSelectionWithFragment(
           event->PastingFragment(), false, event->ShouldSmartReplace(),
           event->ShouldMatchStyle(), InputEvent::InputType::kInsertFromPaste,
@@ -641,18 +651,36 @@ void Editor::CopyImage(const HitTestResult& result,
 }
 
 bool Editor::CanUndo() {
+  if (RuntimeEnabledFeatures::EditContextBeforeInputForUndoRedoEnabled() &&
+      frame_->GetInputMethodController().GetActiveEditContext()) {
+    return true;
+  }
+
   return undo_stack_->CanUndo();
 }
 
 void Editor::Undo() {
+  if (RuntimeEnabledFeatures::PreventReentrantEditingEnabled() &&
+      is_editing_in_progress_) {
+    return;
+  }
   undo_stack_->Undo();
 }
 
 bool Editor::CanRedo() {
+  if (RuntimeEnabledFeatures::EditContextBeforeInputForUndoRedoEnabled() &&
+      frame_->GetInputMethodController().GetActiveEditContext()) {
+    return true;
+  }
+
   return undo_stack_->CanRedo();
 }
 
 void Editor::Redo() {
+  if (RuntimeEnabledFeatures::PreventReentrantEditingEnabled() &&
+      is_editing_in_progress_) {
+    return;
+  }
   undo_stack_->Redo();
 }
 
@@ -980,8 +1008,46 @@ void Editor::ElementRemoved(Element* element) {
   }
 }
 
+bool Editor::IsExecutingCommandDocumentCurrent() const {
+  if (!RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    return true;
+  }
+  return !executing_command_document_ ||
+         (executing_command_document_.Get() == frame_->GetDocument() &&
+          executing_command_document_->GetFrame() == frame_.Get());
+}
+
+bool Editor::IsExecutingCommandDocumentCurrent(const Document& document) const {
+  if (!RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    return true;
+  }
+  return IsExecutingCommandDocumentCurrent() &&
+         (!executing_command_document_ ||
+          executing_command_document_.Get() == &document);
+}
+
+void Editor::VerifyExecutingCommandDocument() const {
+  if (!RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    return;
+  }
+  if (executing_command_document_) {
+    CHECK_EQ(executing_command_document_.Get(), frame_->GetDocument());
+  }
+}
+
+void Editor::VerifyExecutingCommandDocument(const Document& document) const {
+  if (!RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    return;
+  }
+  if (executing_command_document_) {
+    CHECK_EQ(executing_command_document_.Get(), &document);
+    CHECK_EQ(executing_command_document_.Get(), frame_->GetDocument());
+  }
+}
+
 void Editor::Trace(Visitor* visitor) const {
   visitor->Trace(frame_);
+  visitor->Trace(executing_command_document_);
   visitor->Trace(last_edit_command_);
   visitor->Trace(undo_stack_);
   visitor->Trace(mark_);

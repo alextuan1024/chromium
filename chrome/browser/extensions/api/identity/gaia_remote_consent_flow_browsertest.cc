@@ -5,6 +5,7 @@
 #include "chrome/browser/extensions/api/identity/gaia_remote_consent_flow.h"
 
 #include <optional>
+#include <string_view>
 
 #include "base/scoped_observation.h"
 #include "base/strings/strcat.h"
@@ -14,12 +15,14 @@
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/test_navigation_observer.h"
@@ -269,6 +272,66 @@ IN_PROC_BROWSER_TEST_F(GaiaRemoteConsentFlowParamBrowserTest,
   CloseBrowserSynchronously(browser());
   base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(
       FROM_HERE, std::move(keep_alive));
+}
+
+// Verifies that installing `window.OAuthConsent` during
+// `GoogleAccountsPrivateApiExtension::InjectScript()` does not resolve or
+// mutate a child frame named `OAuthConsent`, which could synchronously run
+// page script, detach the frame, and destroy the extension while on the stack.
+IN_PROC_BROWSER_TEST_F(GaiaRemoteConsentFlowParamBrowserTest,
+                       ShouldNotRunScriptDuringInstall) {
+  content::WebContents* web_contents =
+      chrome_test_utils::GetActiveWebContents(this);
+  ASSERT_TRUE(content::NavigateToURL(web_contents, consent_url()));
+
+  // Confirm that GoogleAccountsPrivateApiExtension::InjectScript() is active
+  // on `consent_url()`.
+  ASSERT_EQ(true,
+            content::EvalJs(
+                web_contents,
+                "typeof window.OAuthConsent === 'object' && "
+                "typeof window.OAuthConsent.setConsentResult === 'function'"));
+
+  constexpr std::string_view kScript = R"(
+    (async () => {
+      let callbackCalls = 0;
+
+      const target = document.createElement('iframe');
+      target.setAttribute('sandbox', 'allow-same-origin');
+      target.srcdoc =
+          '<iframe srcdoc="<iframe name=below></iframe>"></iframe>';
+      await new Promise(r => {
+        target.onload = r;
+        document.body.appendChild(target);
+      });
+
+      const child = window.open('', 'below').parent;
+      child.name = 'OAuthConsent';
+      Object.defineProperty(child, 'setConsentResult', {
+        configurable: true,
+        set() {
+          callbackCalls++;
+          target.remove();
+        },
+      });
+
+      // Trigger lazy main-world initialization of `target`.
+      const win = target.contentWindow;
+      const installed =
+          Boolean(Object.getOwnPropertyDescriptor(win, 'OAuthConsent')) &&
+          win.OAuthConsent !== child &&
+          typeof win.OAuthConsent.setConsentResult === 'function';
+      target.remove();
+
+      if (!installed) {
+        throw new Error('OAuthConsent was not installed as an own property');
+      }
+
+      return callbackCalls;
+    })()
+  )";
+
+  EXPECT_EQ(0, content::EvalJs(web_contents, kScript));
 }
 
 }  // namespace extensions

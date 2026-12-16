@@ -76,6 +76,14 @@ class LocalAuthenticationRequestControllerImplPixelTest
     return init_params;
   }
 
+  // AshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    AshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). SetUp()
+    // creates its own UserSessionTestEnvironment.
+    init_params.use_legacy_login = true;
+  }
+
   void SetUp() override {
     user_session_test_environment_ =
         std::make_unique<ash::test::UserSessionTestEnvironment>(local_state());
@@ -249,14 +257,14 @@ TEST_P(LocalAuthenticationRequestControllerImplPixelTest, FailedValidation) {
   // Verify the UI.
   EXPECT_TRUE(GetPixelDiffer()->CompareUiComponentsOnPrimaryScreen(
       GenerateScreenshotName("Ready"),
-      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 7 : 2,
+      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 8 : 3,
       view));
 
   SimulateValidation(false);
   // Verify the UI.
   EXPECT_TRUE(GetPixelDiffer()->CompareUiComponentsOnPrimaryScreen(
       GenerateScreenshotName("Fail"),
-      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 7 : 2,
+      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 8 : 3,
       view));
 }
 
@@ -280,7 +288,7 @@ TEST_P(LocalAuthenticationRequestControllerImplPixelTest, ThemeChange) {
   // Verify the UI.
   EXPECT_TRUE(GetPixelDiffer()->CompareUiComponentsOnPrimaryScreen(
       GenerateScreenshotName("Light"),
-      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 6 : 2,
+      /*revision_number=*/pixel_test_helper()->IsSystemBlurEnabled() ? 7 : 3,
       view));
 }
 

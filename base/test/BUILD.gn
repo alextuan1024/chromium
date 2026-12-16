@@ -42,7 +42,7 @@ rust_static_library("task_environment") {
   crate_root = "task_environment.rs"
   cxx_bindings = [ "task_environment.rs" ]
   allow_unsafe = true
-  deps = [
+  cxx_deps = [
     ":task_environment_shim",
     "//base",
   ]
@@ -54,10 +54,10 @@ rust_static_library("scoped_feature_list") {
   crate_root = "scoped_feature_list.rs"
   cxx_bindings = [ "scoped_feature_list.rs" ]
   allow_unsafe = true
-  deps = [
+  deps = [ "//base:feature" ]
+  cxx_deps = [
     ":scoped_feature_list_shim",
     "//base",
-    "//base:feature",
     "//base/allocator/partition_allocator:raw_ptr",
   ]
 }
@@ -68,7 +68,7 @@ rust_static_library("histogram_tester") {
   crate_root = "metrics/histogram_tester.rs"
   cxx_bindings = [ "metrics/histogram_tester.rs" ]
   allow_unsafe = true
-  deps = [
+  cxx_deps = [
     ":histogram_tester_shim",
     ":test_support",
     "//base",
@@ -101,6 +101,27 @@ source_set("scoped_feature_list_shim") {
   ]
 }
 
+source_set("dump_without_crashing_tester_shim") {
+  testonly = true
+  sources = [
+    "dump_without_crashing_tester_rust_shim.cc",
+    "dump_without_crashing_tester_rust_shim.h",
+  ]
+  deps = [ "//base" ]
+}
+
+rust_static_library("dump_without_crashing_tester") {
+  testonly = true
+  sources = [ "dump_without_crashing_tester.rs" ]
+  crate_root = "dump_without_crashing_tester.rs"
+  cxx_bindings = [ "dump_without_crashing_tester.rs" ]
+  allow_unsafe = true
+  cxx_deps = [
+    ":dump_without_crashing_tester_shim",
+    "//base",
+  ]
+}
+
 source_set("histogram_tester_shim") {
   testonly = true
   sources = [
@@ -116,6 +137,7 @@ source_set("histogram_tester_shim") {
 group("test_support_rust") {
   testonly = true
   public_deps = [
+    ":dump_without_crashing_tester",
     ":histogram_tester",
     ":scoped_feature_list",
     ":task_environment",

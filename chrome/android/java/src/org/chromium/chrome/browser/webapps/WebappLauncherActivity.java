@@ -15,6 +15,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.text.TextUtils;
@@ -35,7 +36,6 @@ import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntent
 import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
 import org.chromium.chrome.browser.browserservices.intents.WebappIntentUtils;
 import org.chromium.chrome.browser.customtabs.BaseCustomTabActivity;
-import org.chromium.chrome.browser.customtabs.CustomTabIntentDataProvider;
 import org.chromium.chrome.browser.customtabs.CustomTabLocator;
 import org.chromium.chrome.browser.customtabs.content.WebAppLaunchHandler;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
@@ -153,7 +153,12 @@ public class WebappLauncherActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         // Triggers UnsafeIntentLaunch lint warning. https://crbug.com/40255207
-        Intent intent = getIntent();
+        Intent intent = IntentUtils.sanitizeIntent(getIntent());
+        if (intent == null) {
+            finish();
+            return;
+        }
+        setIntent(intent);
         BrowserIntentUtils.addLauncherTimestampsToIntent(intent);
 
         if (WebappActionsNotificationManager.handleNotificationAction(intent)) {
@@ -170,12 +175,12 @@ public class WebappLauncherActivity extends Activity {
         ChromeWebApkHost.init();
 
         LaunchData launchData = extractLaunchData(intent);
-        if (!shouldLaunchWebapp(intent, launchData)) {
+        if (launchData == null || !shouldLaunchWebapp(intent, launchData)) {
             launchData = null;
 
             // This is not a valid WebAPK. Modify the intent so that WebApkInfo#create() (in the
             // first run logic) returns null.
-            intent.removeExtra(EXTRA_WEBAPK_PACKAGE_NAME);
+            IntentUtils.safeRemoveExtra(intent, EXTRA_WEBAPK_PACKAGE_NAME);
         }
 
         if (shouldRelaunchWebApk(intent, launchData)) {
@@ -204,11 +209,12 @@ public class WebappLauncherActivity extends Activity {
      * Extracts {@link LaunchData} from the passed-in intent. Does not validate whether the intent
      * is a valid webapp or WebAPK launch intent.
      */
-    private static LaunchData extractLaunchData(Intent intent) {
-        String webApkPackageName = WebappIntentUtils.getWebApkPackageName(intent);
-
+    private static @Nullable LaunchData extractLaunchData(Intent intent) {
         String url = WebappIntentUtils.getUrl(intent);
-        assert url != null;
+        if (url == null) {
+            return null;
+        }
+        String webApkPackageName = WebappIntentUtils.getWebApkPackageName(intent);
         if (!TextUtils.isEmpty(webApkPackageName)) {
             boolean isSplashProvidedByWebApk =
                     IntentUtils.safeGetBooleanExtra(intent, EXTRA_SPLASH_PROVIDED_BY_WEBAPK, false);
@@ -298,21 +304,39 @@ public class WebappLauncherActivity extends Activity {
             Activity launchingActivity, Intent intent, LaunchData launchData) {
         Intent launchIntent = createIntentToLaunchForWebapp(intent, launchData);
 
-        // Strip spoofed extra
-        IntentUtils.safeRemoveExtra(
-                launchIntent, CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA);
+        // Strip internal verified-data tokens so external callers cannot supply or replay them.
+        WebAppLaunchHandler.stripVerifiedDataTokens(launchIntent);
 
-        // Stash verified share data if present
+        // Stash verified share data from the sanitized launch intent if present.
+        boolean attachedShareGrants = false;
         if (launchData.isForWebApk && isShareIntent(intent)) {
-            WebAppLaunchHandler.copyShareDataPermissionsForWebApk(
-                    launchingActivity, intent, launchIntent, launchData.webApkPackageName);
+            attachedShareGrants =
+                    WebAppLaunchHandler.copyShareDataPermissionsForWebApk(
+                            launchingActivity,
+                            launchIntent,
+                            launchIntent,
+                            launchData.webApkPackageName);
         }
 
         WarmupManager.getInstance()
                 .maybePrefetchDnsForUrlInBackground(launchingActivity, launchData.url);
 
         int reparentTabId = IntentHandler.getTabId(launchIntent);
-        boolean started = IntentUtils.safeStartActivity(launchingActivity, launchIntent);
+        boolean started;
+        try {
+            started = IntentUtils.safeStartActivity(launchingActivity, launchIntent);
+        } catch (SecurityException e) {
+            if (!attachedShareGrants) {
+                throw e;
+            }
+            // Intentional degrade: retry without forwarded URI read grants if a grant was revoked
+            // mid-flight or the provider disallows dynamic URI grant forwarding. Keep
+            // EXTRA_VERIFIED_SHARE_DATA_TOKEN intact because caller authorization already succeeded
+            // and the URI may still be readable without a forwarded grant.
+            Log.w(TAG, "Unable to forward shared URI grants, launching without them.", e);
+            WebAppLaunchHandler.detachShareUriReadGrants(launchIntent);
+            started = IntentUtils.safeStartActivity(launchingActivity, launchIntent);
+        }
         if (launchData.isForWebApk && reparentTabId != Tab.INVALID_TAB_ID) {
             // Only detach the tab once the WebappActivity that adopts it has been started, so the
             // tab stays in its window if the launch fails.
@@ -326,7 +350,11 @@ public class WebappLauncherActivity extends Activity {
             launchingActivity.finishAndRemoveTask();
         } else {
             launchingActivity.finish();
-            launchingActivity.overridePendingTransition(0, R.anim.no_anim);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                launchingActivity.overridePendingTransition(0, 0);
+            } else {
+                launchingActivity.overridePendingTransition(0, R.anim.no_anim);
+            }
         }
     }
 
@@ -341,7 +369,7 @@ public class WebappLauncherActivity extends Activity {
             Intent sourceIntent, @Nullable LaunchData launchData) {
         return launchData != null
                 && launchData.isForWebApk
-                && sourceIntent.hasExtra(EXTRA_RELAUNCH);
+                && IntentUtils.safeHasExtra(sourceIntent, EXTRA_RELAUNCH);
     }
 
     /** Relaunches WebAPK. */
@@ -430,6 +458,9 @@ public class WebappLauncherActivity extends Activity {
             }
         } else {
             WebappIntentUtils.copyWebappLaunchIntentExtras(intent, launchIntent);
+            if (!launchData.isIconTrusted) {
+                launchIntent.removeExtra(WebappConstants.EXTRA_ICON);
+            }
             launchIntent.putExtra(WebappConstants.EXTRA_IS_ICON_TRUSTED, launchData.isIconTrusted);
         }
 
@@ -444,10 +475,11 @@ public class WebappLauncherActivity extends Activity {
         // CustomTabActivity activity and go back to the WebAPK activity. It is intentional that
         // Custom Tab will not be reachable with a back button.
         if (launchData.isSplashProvidedByWebApk) {
-            launchIntent.setFlags(
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            | Intent.FLAG_ACTIVITY_NO_ANIMATION
-                            | Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+            int flags = Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_FORWARD_RESULT;
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                flags |= Intent.FLAG_ACTIVITY_NO_ANIMATION;
+            }
+            launchIntent.setFlags(flags);
         } else {
             launchIntent.setFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK

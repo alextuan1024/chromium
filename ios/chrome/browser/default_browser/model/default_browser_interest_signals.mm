@@ -8,7 +8,7 @@
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/tracker.h"
 #import "ios/chrome/browser/default_browser/model/utils.h"
-#import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
+#import "ios/chrome/browser/default_browser/promo/non_modal/model/non_modal_default_browser_promo_scheduler_scene_agent.h"
 
 namespace default_browser {
 
@@ -100,13 +100,15 @@ void NotifyOmniboxURLCopyPaste(feature_engagement::Tracker* tracker) {
 void NotifyOmniboxURLCopyPasteAndNavigate(bool is_off_record,
                                           feature_engagement::Tracker* tracker,
                                           SceneState* scene_state) {
+  // In Incognito, the tracker is the regular profile's, so recording the event
+  // would persist Incognito activity.
+  if (is_off_record) {
+    return;
+  }
+
   if (tracker) {
     tracker->NotifyEvent(
         feature_engagement::events::kGenericDefaultBrowserPromoConditionsMet);
-  }
-
-  if (is_off_record) {
-    return;
   }
 
   // Notify contextual promo.
@@ -118,7 +120,14 @@ void NotifyOmniboxURLCopyPasteAndNavigate(bool is_off_record,
 }
 
 void NotifyOmniboxTextCopyPasteAndNavigate(
+    bool is_off_record,
     feature_engagement::Tracker* tracker) {
+  // In Incognito, the tracker is the regular profile's, so recording the event
+  // would persist Incognito activity.
+  if (is_off_record) {
+    return;
+  }
+
   if (tracker) {
     tracker->NotifyEvent(
         feature_engagement::events::kGenericDefaultBrowserPromoConditionsMet);

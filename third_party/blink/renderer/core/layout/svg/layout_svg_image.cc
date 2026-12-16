@@ -67,9 +67,9 @@ void LayoutSVGImage::StyleDidChange(
     const ComputedStyle& new_style,
     const StyleChangeContext& style_change_context) {
   NOT_DESTROYED();
-  TransformHelper::UpdateOffsetPath(*GetElement(), old_style);
+  transform_helper::UpdateOffsetPath(*GetElement(), old_style);
   transform_uses_reference_box_ =
-      TransformHelper::DependsOnReferenceBox(new_style);
+      transform_helper::DependsOnReferenceBox(new_style);
 
   if (old_style && EverHadLayout()) {
     bool length_attribute_changed = old_style->X() != new_style.X() ||
@@ -204,7 +204,7 @@ bool LayoutSVGImage::UpdateAfterSVGLayout(const SVGLayoutInfo& layout_info,
   }
   if (needs_transform_update_) {
     local_transform_ =
-        TransformHelper::ComputeTransformIncludingMotion(*GetElement());
+        transform_helper::ComputeTransformIncludingMotion(*GetElement());
     needs_transform_update_ = false;
     return true;
   }
@@ -238,7 +238,12 @@ bool LayoutSVGImage::NodeAtPoint(HitTestResult& result,
   TransformedHitTestLocation local_location(hit_test_location, *this);
   if (!local_location)
     return false;
-  if (HasClipPath() && !ClipPathClipper::HitTest(*this, *local_location)) {
+  // Like PaintLayer::HitTestLayer, occlusion tests skip the exact clip-path
+  // test, which can miss painted area for rect-based locations. Unlike HTML,
+  // SVG children have no clip rect from the clip-path bounds, so the whole
+  // unclipped area occludes.
+  if (HasClipPath() && !result.GetHitTestRequest().IsHitTestVisualOverflow() &&
+      !ClipPathClipper::HitTest(*this, *local_location)) {
     return false;
   }
 
@@ -248,7 +253,7 @@ bool LayoutSVGImage::NodeAtPoint(HitTestResult& result,
       hit_rules.can_hit_bounding_box) {
     gfx::RectF bounds = object_bounding_box_;
     if (is_visual_overflow) [[unlikely]] {
-      bounds = SVGLayoutSupport::ApplyFiltersToRect(*this, bounds);
+      bounds = svg_layout_support::ApplyFiltersToRect(*this, bounds);
     }
     if (local_location->Intersects(bounds)) {
       UpdateHitTestResult(result, PhysicalOffset::FromPointFRound(

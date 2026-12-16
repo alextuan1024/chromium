@@ -38,6 +38,7 @@
 #include "media/base/video_frame_metadata.h"
 #include "media/base/video_transformation.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/metrics/document_update_reason.h"
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_object_objectarray_string.h"
@@ -445,7 +446,7 @@ void Canvas2DRecorderContext::beginLayerImpl(ScriptState* script_state,
     return;
   }
 
-  sk_sp<PaintFilter> filter;
+  std::optional<FilterOperations> filter_operations;
   if (options != nullptr) {
     CHECK(exception_state != nullptr);
     if (const V8CanvasFilterInput* filter_input = options->filter();
@@ -453,29 +454,12 @@ void Canvas2DRecorderContext::beginLayerImpl(ScriptState* script_state,
       AddLayerFilterUserCount(filter_input);
 
       HTMLCanvasElement* canvas_for_filter = HostAsHTMLCanvasElement();
-      FilterOperations filter_operations = CanvasFilter::CreateFilterOperations(
+      filter_operations = CanvasFilter::CreateFilterOperations(
           *filter_input, AccessFont(canvas_for_filter), canvas_for_filter,
           CHECK_DEREF(ExecutionContext::From(script_state)), *exception_state);
       if (exception_state->HadException()) {
         return;
       }
-
-      const gfx::SizeF canvas_viewport(Width(), Height());
-      FilterEffectBuilder filter_effect_builder(
-          gfx::RectF(canvas_viewport), canvas_viewport,
-          1.0f,  // Deliberately ignore zoom on the canvas element.
-          Color::kBlack, mojom::blink::ColorScheme::kLight,
-          // 2D context filters rely on origin tainting, not subtree scoping.
-          /*is_in_canvas_subtree=*/false);
-
-      FilterEffect* filter_effect = filter_effect_builder.BuildFilterEffect(
-          std::move(filter_operations), !OriginClean());
-      if (filter_effect && filter_effect->OriginTainted() &&
-          !origin_tainted_by_content_) {
-        SetOriginTaintedByContent();
-      }
-      filter =
-          paint_filter_builder::Build(filter_effect, kInterpolationSpaceSRGB);
     }
   }
 
@@ -483,6 +467,27 @@ void Canvas2DRecorderContext::beginLayerImpl(ScriptState* script_state,
   // and layout updates), which may reset the canvas recorder or state stack.
   // Do this before acquiring `layer_canvas` and `state`.
   ResolveFilterIfNeeded();
+
+  sk_sp<PaintFilter> filter;
+  if (filter_operations) {
+    const gfx::SizeF canvas_viewport(Width(), Height());
+    FilterEffectBuilder filter_effect_builder(
+        gfx::RectF(canvas_viewport), canvas_viewport,
+        1.0f,  // Deliberately ignore zoom on the canvas element.
+        Color::kBlack, mojom::blink::ColorScheme::kLight,
+        // 2D context filters rely on origin tainting, not subtree scoping.
+        /*is_in_canvas_subtree=*/false);
+
+    FilterEffect* filter_effect = filter_effect_builder.BuildFilterEffect(
+        *filter_operations, !OriginClean());
+    if (filter_effect && filter_effect->OriginTainted() &&
+        !origin_tainted_by_content_) {
+      SetOriginTaintedByContent();
+      EnsureStateFilterResolved();
+    }
+    filter =
+        paint_filter_builder::Build(filter_effect, kInterpolationSpaceSRGB);
+  }
 
   // Create the `PaintCanvas` AFTER parsing the filter. It's possible for
   // filters to reset the canvas, using a custom object property getter for
@@ -862,13 +867,41 @@ void Canvas2DRecorderContext::reset() {
   ResetInternal();
 }
 
+namespace {
+
+// Returns true if `image_source` must always respect EXIF orientation,
+// regardless of CSS `image-orientation: none` on the destination 2D canvas.
+bool MustRespectImageOrientation(const CanvasImageSource* image_source) {
+  if (image_source->WouldTaintOrigin()) {
+    return true;
+  }
+  const CanvasRenderingContextHost* host = nullptr;
+  if (image_source->IsCanvasElement()) {
+    host = static_cast<const HTMLCanvasElement*>(image_source);
+  } else if (image_source->IsOffscreenCanvas()) {
+    host = static_cast<const OffscreenCanvas*>(image_source);
+  }
+  return host && host->IsImageBitmapRenderingContext();
+}
+
+}  // namespace
+
 RespectImageOrientationEnum
 Canvas2DRecorderContext::RespectImageOrientationInternal(
     CanvasImageSource* image_source) {
-  if (image_source->WouldTaintOrigin()) {
+  if (MustRespectImageOrientation(image_source)) {
     return kRespectImageOrientation;
   }
-  return RespectImageOrientation();
+  const RespectImageOrientationEnum respect_orientation =
+      RespectImageOrientation();
+  // `RespectImageOrientation()` can synchronously update style and layout,
+  // which could mutate `image_source` into a cross-origin or `bitmaprenderer`
+  // source via JS re-entry. Re-check so both always respect EXIF orientation.
+  if (respect_orientation != kRespectImageOrientation &&
+      MustRespectImageOrientation(image_source)) {
+    return kRespectImageOrientation;
+  }
+  return respect_orientation;
 }
 
 v8::Local<v8::Value> Canvas2DRecorderContext::strokeStyle(
@@ -876,7 +909,8 @@ v8::Local<v8::Value> Canvas2DRecorderContext::strokeStyle(
   return CanvasStyleToV8(script_state, GetState().StrokeStyle());
 }
 
-bool Canvas2DRecorderContext::ExtractColorFromV8StringAndUpdateCache(
+ColorParseResult
+Canvas2DRecorderContext::ExtractColorFromV8StringAndUpdateCache(
     v8::Isolate* isolate,
     v8::Local<v8::String> v8_string,
     ExceptionState& exception_state,
@@ -892,15 +926,17 @@ bool Canvas2DRecorderContext::ExtractColorFromV8StringAndUpdateCache(
       switch (cached_color->parse_result) {
         case ColorParseResult::kColor:
           color = cached_color->color;
-          return true;
+          return cached_color->parse_result;
         case ColorParseResult::kCurrentColor:
           color = GetCurrentColor();
-          return true;
+          return cached_color->parse_result;
         case ColorParseResult::kColorFunction:
-          // ParseColorOrCurrentColor() never returns kColorMix.
+        case ColorParseResult::kAccentColor:
+          // Color functions are resolved before caching; accent colors bypass
+          // it.
           NOTREACHED();
         case ColorParseResult::kParseFailed:
-          return false;
+          return cached_color->parse_result;
       }
     }
   }
@@ -909,8 +945,10 @@ bool Canvas2DRecorderContext::ExtractColorFromV8StringAndUpdateCache(
   String color_string = NativeValueTraits<IDLString>::NativeValue(
       isolate, v8_string, exception_state);
   const ColorParseResult parse_result =
-      ParseColorOrCurrentColor(color_string, color);
-  if (v8_string->Length()) {
+      ParseAndResolveColor(color_string, color);
+  // Accent-dependent strings must use the element's current accent on each
+  // assignment, including repeated assignments of the same string.
+  if (v8_string->Length() && parse_result != ColorParseResult::kAccentColor) {
     // Limit the size of the cache.
     if (color_cache_.size() == kColorCacheMaxSize) {
       color_cache_.pop_back();
@@ -919,7 +957,7 @@ bool Canvas2DRecorderContext::ExtractColorFromV8StringAndUpdateCache(
                                                            color, parse_result);
     color_cache_.InsertBefore(color_cache_.begin(), cached_color);
   }
-  return parse_result != ColorParseResult::kParseFailed;
+  return parse_result;
 }
 
 void Canvas2DRecorderContext::setStrokeStyle(v8::Isolate* isolate,
@@ -934,12 +972,18 @@ void Canvas2DRecorderContext::setStrokeStyle(v8::Isolate* isolate,
       return;
     }
     Color parsed_color = Color::kTransparent;
-    if (!ExtractColorFromV8StringAndUpdateCache(
-            isolate, v8_string, exception_state, parsed_color)) {
+    const ColorParseResult parse_result =
+        ExtractColorFromV8StringAndUpdateCache(isolate, v8_string,
+                                               exception_state, parsed_color);
+    if (parse_result == ColorParseResult::kParseFailed) {
       return;
     }
     if (state.StrokeStyle().IsEquivalentColor(parsed_color)) {
-      state.SetUnparsedStrokeColor(isolate, v8_string);
+      if (parse_result != ColorParseResult::kAccentColor) {
+        state.SetUnparsedStrokeColor(isolate, v8_string);
+      } else {
+        state.ClearUnparsedStrokeColor();
+      }
       return;
     }
     state.SetStrokeColor(parsed_color);
@@ -971,7 +1015,7 @@ void Canvas2DRecorderContext::setStrokeStyle(v8::Isolate* isolate,
       break;
     case V8CanvasStyleType::kString: {
       Color parsed_color = Color::kTransparent;
-      if (ParseColorOrCurrentColor(v8_style.string, parsed_color) ==
+      if (ParseAndResolveColor(v8_style.string, parsed_color) ==
           ColorParseResult::kParseFailed) {
         return;
       }
@@ -986,25 +1030,34 @@ void Canvas2DRecorderContext::setStrokeStyle(v8::Isolate* isolate,
   state.ClearResolvedFilter();
 }
 
-ColorParseResult Canvas2DRecorderContext::ParseColorOrCurrentColor(
+ColorParseResult Canvas2DRecorderContext::ParseAndResolveColor(
     const String& color_string,
-    Color& color) const {
+    Color& color) {
+  ColorThemeInfo theme_info = color_theme_info_;
+  theme_info.color_provider = GetColorProvider();
   const HTMLCanvasElement* canvas = HostAsHTMLCanvasElement();
-  const bool in_forced_colors =
+  theme_info.in_forced_colors =
       canvas && canvas->GetDocument().InForcedColorsMode();
-  const ColorParseResult parse_result = ParseCanvasColorString(
-      color_string, color,
-      /*theme_info=*/
-      {.color_provider = GetColorProvider(),
-       .color_scheme = color_scheme_,
-       .in_forced_colors = in_forced_colors,
-       .can_expose_system_accent_color = CanExposeSystemAccentColor()},
-      /*has_style_context=*/HostAsHTMLCanvasElement() != nullptr);
+  theme_info.can_expose_system_accent_color = CanExposeSystemAccentColor();
+  ColorParseResult parse_result =
+      ParseCanvasColorString(color_string, color, theme_info,
+                             /*has_style_context=*/
+                             canvas != nullptr);
+  if (parse_result == ColorParseResult::kAccentColor) {
+    theme_info.color_provider = nullptr;
+    SynchronizeColorThemeInfo();
+    theme_info = color_theme_info_;
+    theme_info.color_provider = GetColorProvider();
+    parse_result =
+        ParseCanvasColorString(color_string, color, theme_info,
+                               /*has_style_context=*/canvas != nullptr);
+  }
   if (parse_result == ColorParseResult::kCurrentColor) {
     color = GetCurrentColor();
   }
 
-  if (parse_result == ColorParseResult::kColorFunction) {
+  if (parse_result == ColorParseResult::kColorFunction ||
+      parse_result == ColorParseResult::kAccentColor) {
     const CSSValue* color_value = CSSParser::ParseSingleValue(
         CSSPropertyID::kColor, color_string,
         StrictCSSParserContext(SecureContextMode::kInsecureContext));
@@ -1021,21 +1074,20 @@ ColorParseResult Canvas2DRecorderContext::ParseColorOrCurrentColor(
     const ResolveColorValueContext context{
         .length_resolver = CSSToLengthConversionData(/*element=*/nullptr),
         .text_link_colors = text_link_colors,
-        .theme_info = {
-            .color_provider = GetColorProvider(),
-            .color_scheme = color_scheme_,
-            .in_forced_colors = in_forced_colors,
-            .can_expose_system_accent_color = CanExposeSystemAccentColor()}};
+        .theme_info = theme_info};
     const StyleColor style_color = ResolveColorValue(*color_value, context);
-    color = style_color.Resolve(GetCurrentColor(), color_scheme_);
-    return ColorParseResult::kColor;
+    color = style_color.Resolve(GetCurrentColor(), theme_info.color_scheme);
+    return parse_result == ColorParseResult::kAccentColor
+               ? ColorParseResult::kAccentColor
+               : ColorParseResult::kColor;
   }
   return parse_result;
 }
 
 const ui::ColorProvider* Canvas2DRecorderContext::GetColorProvider() const {
   if (HTMLCanvasElement* canvas = HostAsHTMLCanvasElement()) {
-    return canvas->GetDocument().GetColorProviderForPainting(color_scheme_);
+    return canvas->GetDocument().GetColorProviderForPainting(
+        color_theme_info_.color_scheme);
   }
 
   return nullptr;
@@ -1068,12 +1120,18 @@ void Canvas2DRecorderContext::setFillStyle(v8::Isolate* isolate,
       return;
     }
     Color parsed_color = Color::kTransparent;
-    if (!ExtractColorFromV8StringAndUpdateCache(
-            isolate, v8_string, exception_state, parsed_color)) {
+    const ColorParseResult parse_result =
+        ExtractColorFromV8StringAndUpdateCache(isolate, v8_string,
+                                               exception_state, parsed_color);
+    if (parse_result == ColorParseResult::kParseFailed) {
       return;
     }
     if (state.FillStyle().IsEquivalentColor(parsed_color)) {
-      state.SetUnparsedFillColor(isolate, v8_string);
+      if (parse_result != ColorParseResult::kAccentColor) {
+        state.SetUnparsedFillColor(isolate, v8_string);
+      } else {
+        state.ClearUnparsedFillColor();
+      }
       return;
     }
     state.SetFillColor(parsed_color);
@@ -1101,7 +1159,7 @@ void Canvas2DRecorderContext::setFillStyle(v8::Isolate* isolate,
       break;
     case V8CanvasStyleType::kString: {
       Color parsed_color = Color::kTransparent;
-      if (ParseColorOrCurrentColor(v8_style.string, parsed_color) ==
+      if (ParseAndResolveColor(v8_style.string, parsed_color) ==
           ColorParseResult::kParseFailed) {
         return;
       }
@@ -1114,6 +1172,42 @@ void Canvas2DRecorderContext::setFillStyle(v8::Isolate* isolate,
 
   state.ClearUnparsedFillColor();
   state.ClearResolvedFilter();
+}
+
+void Canvas2DRecorderContext::SetColorThemeInfo(const ComputedStyle* style) {
+  HTMLCanvasElement* canvas = HostAsHTMLCanvasElement();
+  if (!canvas) {
+    return;
+  }
+  const mojom::blink::ColorScheme color_scheme =
+      style ? style->UsedColorScheme() : mojom::blink::ColorScheme::kLight;
+  const Document& document = canvas->GetDocument();
+  const ColorThemeInfo theme_info{
+      .color_scheme = color_scheme,
+      .in_forced_colors = document.InForcedColorsMode(),
+      .accent_color =
+          style ? style->ResolveMirroredAccentColor() : std::nullopt,
+      .can_expose_system_accent_color = CanExposeSystemAccentColor(),
+  };
+  if (theme_info.color_scheme != color_theme_info_.color_scheme) {
+    color_cache_.clear();
+    for (auto& state : state_stack_) {
+      state->ClearUnparsedFillColor();
+      state->ClearUnparsedStrokeColor();
+    }
+  }
+  color_theme_info_ = theme_info;
+}
+
+void Canvas2DRecorderContext::SynchronizeColorThemeInfo() {
+  HTMLCanvasElement* canvas = HostAsHTMLCanvasElement();
+  if (!canvas) {
+    return;
+  }
+  canvas->GetDocument().UpdateStyleAndLayoutTreeForElement(
+      canvas, DocumentUpdateReason::kCanvas);
+  const ComputedStyle* style = canvas->EnsureComputedStyle();
+  SetColorThemeInfo(style);
 }
 
 double Canvas2DRecorderContext::lineWidth() const {
@@ -1239,7 +1333,7 @@ String Canvas2DRecorderContext::shadowColor() const {
 
 void Canvas2DRecorderContext::setShadowColor(const String& color_string) {
   Color color;
-  if (ParseColorOrCurrentColor(color_string, color) ==
+  if (ParseAndResolveColor(color_string, color) ==
       ColorParseResult::kParseFailed) {
     return;
   }
@@ -1293,15 +1387,19 @@ void Canvas2DRecorderContext::setGlobalAlpha(double alpha) {
   state.SetGlobalAlpha(alpha);
 }
 
-double Canvas2DRecorderContext::globalHDRHeadroom() const {
-  return GetState().GlobalHDRHeadroom();
+double Canvas2DRecorderContext::globalLinearHDRHeadroom() const {
+  return GetState().GlobalLinearHDRHeadroom();
 }
 
-void Canvas2DRecorderContext::setGlobalHDRHeadroom(double h) {
-  if (h < 0.f || std::isnan(h)) {
+void Canvas2DRecorderContext::setGlobalLinearHDRHeadroom(double h) {
+  if (h < 1.0 || std::isnan(h)) {
     return;
   }
-  GetState().SetGlobalHDRHeadroom(h);
+  CanvasRenderingContext2DState& state = GetState();
+  if (state.GlobalLinearHDRHeadroom() == h) {
+    return;
+  }
+  state.SetGlobalLinearHDRHeadroom(h);
 }
 
 String Canvas2DRecorderContext::globalCompositeOperation() const {
@@ -2112,9 +2210,6 @@ void Canvas2DRecorderContext::drawImage(const V8CanvasImageSource* image_source,
 
 bool Canvas2DRecorderContext::ShouldDrawImageAntialiased(
     const gfx::RectF& dest_rect) const {
-  if (!GetState().ShouldAntialias()) {
-    return false;
-  }
   const cc::PaintCanvas* c = GetPaintCanvas();
   DCHECK(c);
 
@@ -2246,6 +2341,31 @@ void Canvas2DRecorderContext::SetOriginTaintedByContent() {
   }
 }
 
+void Canvas2DRecorderContext::EnsureStateFilterResolved() {
+  if (IsTransformInvertible() && GetState().IsFilterUnresolved()) {
+    StateGetFilter();
+  }
+}
+
+void Canvas2DRecorderContext::ResolveFilterAndEnsureOriginTaintedByContent(
+    CanvasImageSource* image_source) {
+  const bool would_taint_origin = WouldTaintCanvasOrigin(image_source);
+  if (!origin_tainted_by_content_ && would_taint_origin) {
+    SetOriginTaintedByContent();
+  }
+
+  // Resolving or updating a filter can synchronously execute script (via style
+  // and layout updates), which may reset the canvas recorder, state stack, or
+  // origin-clean flag. The image was captured before filter resolution, so
+  // re-apply the taint decided above if a reset cleared it.
+  ResolveFilterIfNeeded();
+
+  if (would_taint_origin && !origin_tainted_by_content_) {
+    SetOriginTaintedByContent();
+    EnsureStateFilterResolved();
+  }
+}
+
 void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
                                         double sx,
                                         double sy,
@@ -2350,9 +2470,8 @@ void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
 
   WillDrawImage(image_source, image && image->IsTextureBacked());
 
-  if (!origin_tainted_by_content_ && WouldTaintCanvasOrigin(image_source)) {
-    SetOriginTaintedByContent();
-  }
+  const bool is_opaque = image_source->IsOpaque();
+  ResolveFilterAndEnsureOriginTaintedByContent(image_source);
 
   Draw<OverdrawOp::kDrawImage>(
       /*draw_func=*/
@@ -2370,9 +2489,9 @@ void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
         return RectContainsTransformedRect(dst_rect, clip_bounds);
       },
       /*bounds=*/dst_rect, CanvasRenderingContext2DState::kImagePaintType,
-      image_source->IsOpaque() ? CanvasRenderingContext2DState::kOpaqueImage
-                               : CanvasRenderingContext2DState::kNonOpaqueImage,
-      CanvasPerformanceMonitor::DrawType::kImage, /*resolve_filter=*/true);
+      is_opaque ? CanvasRenderingContext2DState::kOpaqueImage
+                : CanvasRenderingContext2DState::kNonOpaqueImage,
+      CanvasPerformanceMonitor::DrawType::kImage, /*resolve_filter=*/false);
 }
 
 bool Canvas2DRecorderContext::RectContainsTransformedRect(
@@ -2648,9 +2767,8 @@ void Canvas2DRecorderContext::drawMesh(
 
   WillDrawImage(image_source, image && image->IsTextureBacked());
 
-  if (!origin_tainted_by_content_ && WouldTaintCanvasOrigin(image_source)) {
-    SetOriginTaintedByContent();
-  }
+  const bool is_opaque = image_source->IsOpaque();
+  ResolveFilterAndEnsureOriginTaintedByContent(image_source);
 
   SkRect bounds = SkRect::BoundsOrEmpty(vertex_data->data());
 
@@ -2670,9 +2788,9 @@ void Canvas2DRecorderContext::drawMesh(
       NoOverdraw,
       gfx::RectF(bounds.x(), bounds.y(), bounds.width(), bounds.height()),
       CanvasRenderingContext2DState::PaintType::kFillPaintType,
-      image_source->IsOpaque() ? CanvasRenderingContext2DState::kOpaqueImage
-                               : CanvasRenderingContext2DState::kNonOpaqueImage,
-      CanvasPerformanceMonitor::DrawType::kOther, /*resolve_filter=*/true);
+      is_opaque ? CanvasRenderingContext2DState::kOpaqueImage
+                : CanvasRenderingContext2DState::kNonOpaqueImage,
+      CanvasPerformanceMonitor::DrawType::kOther, /*resolve_filter=*/false);
 }
 
 bool Canvas2DRecorderContext::ComputeDirtyRect(const gfx::RectF& local_rect,

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/check.h"
@@ -24,7 +25,9 @@
 #include "base/strings/to_string.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
+#include "base/values.h"
 #include "components/actor/core/journal_details_builder.h"
+#include "components/actor/core/tool_declaration.h"
 #include "components/optimization_guide/core/feature_registry/feature_keys.h"
 #include "components/optimization_guide/core/model_execution/optimization_guide_model_execution_error.h"
 #include "components/optimization_guide/proto/features/wire/tool_declaration.pb.h"
@@ -32,6 +35,7 @@
 #include "components/ttc/app/public/debug_sink.h"
 #include "components/ttc/app/public/server_journal_event.h"
 #include "components/ttc/features.h"
+#include "third_party/abseil-cpp/absl/functional/overload.h"
 
 namespace ttc {
 
@@ -62,6 +66,23 @@ ToProtoVerbalization(ToolDefinition::Verbalization verbalization) {
           VERBALIZATION_SILENT_ACTION;
     case ToolDefinition::Verbalization::kStandard:
       return optimization_guide::proto::ToolDefinition::VERBALIZATION_STANDARD;
+  }
+}
+
+optimization_guide::proto::ContextUpdate_PageRestrictionReason
+ToProtoRestrictionReason(PageRestrictionReason reason) {
+  using ProtoReason = optimization_guide::proto::ContextUpdate;
+  switch (reason) {
+    case PageRestrictionReason::kOther:
+      return ProtoReason::PAGE_RESTRICTION_REASON_OTHER;
+    case PageRestrictionReason::kUnsupportedScheme:
+      return ProtoReason::PAGE_RESTRICTION_REASON_UNSUPPORTED_SCHEME;
+    case PageRestrictionReason::kEnterprisePolicy:
+      return ProtoReason::PAGE_RESTRICTION_REASON_ENTERPRISE_POLICY;
+    case PageRestrictionReason::kSafetyPolicy:
+      return ProtoReason::PAGE_RESTRICTION_REASON_SAFETY_POLICY;
+    case PageRestrictionReason::kRendererUnavailable:
+      return ProtoReason::PAGE_RESTRICTION_REASON_RENDERER_UNAVAILABLE;
   }
 }
 
@@ -237,6 +258,7 @@ void TtcMesClient::Connect(Observer* observer) {
     return;
   }
 
+  current_turn_parse_failed_ = false;
   observer_ = observer;
 
   if (!model_executor_) {
@@ -421,6 +443,9 @@ void TtcMesClient::HandleServerFrame(
     const auto& update = frame.model_turn_state_update();
     if (std::optional<ModelTurnStateUpdate> state =
             ToModelTurnStateUpdate(update.state())) {
+      if (*state == ModelTurnStateUpdate::kTurnStarted) {
+        current_turn_parse_failed_ = false;
+      }
       observer_->OnModelTurnStateUpdate(*state, update.generation_id());
     }
   }
@@ -434,10 +459,6 @@ void TtcMesClient::HandleServerFrame(
 
   // TODO(b/576271717): A frame holds exactly one of these, so turn these `if`s
   // into a `switch` on `frame.frame_case()`.
-  if (frame.has_tool_call()) {
-    HandleToolCall(frame.tool_call());
-  }
-
   if (frame.has_tool_call_batch()) {
     HandleToolCallBatch(frame.tool_call_batch());
   }
@@ -470,35 +491,11 @@ void TtcMesClient::SendToolSetUpdate(const std::vector<ToolDefinition>& tools) {
   auto* update = frame.mutable_toolset_update();
   for (const ToolDefinition& tool_def : tools) {
     auto* proto_tool = update->add_active_tools();
-    auto* decl = proto_tool->mutable_tool_declaration();
-    decl->set_name(tool_def.name);
-    decl->set_description(tool_def.description);
-    if (!tool_def.parameters_json_schema.empty()) {
-      std::optional<std::string> params_json =
-          base::WriteJson(tool_def.parameters_json_schema);
-      CHECK(params_json);
-      decl->set_parameters_json_schema(std::move(*params_json));
-    }
+    *proto_tool->mutable_tool_declaration() = tool_def.declaration.ToProto();
     proto_tool->set_behavior(ToProtoBehavior(tool_def.behavior));
     proto_tool->set_verbalization(ToProtoVerbalization(tool_def.verbalization));
   }
   SendFrame(frame);
-}
-
-void TtcMesClient::HandleToolCall(
-    const optimization_guide::proto::ToolCall& tool_call) {
-  if (!observer_) {
-    return;
-  }
-  base::expected<ToolRequest, ToolResponse> tool_request =
-      ToToolRequest(tool_call);
-  if (!tool_request.has_value()) {
-    OnToolExecutionComplete(tool_call.call_id(), tool_call.name(),
-                            std::move(tool_request).error());
-    return;
-  }
-  observer_->OnToolCall(std::move(tool_request).value(),
-                        MakeToolResponseCallback(tool_call));
 }
 
 void TtcMesClient::HandleToolCallBatch(
@@ -506,8 +503,18 @@ void TtcMesClient::HandleToolCallBatch(
   if (!observer_) {
     return;
   }
-  // A call that can't be converted fails the batch like any other failure:
-  // the calls after it aren't passed on, but are answered with an error.
+  if (current_turn_parse_failed_) {
+    for (const auto& tool_call : batch.tool_calls()) {
+      OnToolExecutionComplete(
+          tool_call.call_id(), tool_call.name(),
+          ToolResponse::Error(
+              actor::mojom::ActionResultCode::kActionsCancelled));
+    }
+    return;
+  }
+  // A call that can't be converted fails the batch (and the remainder of the
+  // current model turn): the calls after it aren't passed on, and are
+  // answered with errors.
   std::vector<PendingToolCall> tool_calls;
   bool aborted = false;
   for (const auto& tool_call : batch.tool_calls()) {
@@ -524,21 +531,18 @@ void TtcMesClient::HandleToolCallBatch(
       OnToolExecutionComplete(tool_call.call_id(), tool_call.name(),
                               std::move(tool_request).error());
       aborted = true;
+      current_turn_parse_failed_ = true;
       continue;
     }
-    tool_calls.emplace_back(std::move(tool_request).value(),
-                            MakeToolResponseCallback(tool_call));
+    tool_calls.emplace_back(
+        std::move(tool_request).value(),
+        base::BindOnce(&TtcMesClient::OnToolExecutionComplete,
+                       weak_factory_.GetWeakPtr(), tool_call.call_id(),
+                       tool_call.name()));
   }
   if (!tool_calls.empty()) {
     observer_->OnToolCallBatch(std::move(tool_calls));
   }
-}
-
-ToolResponseCallback TtcMesClient::MakeToolResponseCallback(
-    const optimization_guide::proto::ToolCall& tool_call) {
-  return base::BindOnce(&TtcMesClient::OnToolExecutionComplete,
-                        weak_factory_.GetWeakPtr(), tool_call.call_id(),
-                        tool_call.name());
 }
 
 void TtcMesClient::OnToolExecutionComplete(const std::string& call_id,
@@ -574,6 +578,14 @@ void TtcMesClient::SendAudioChunk(base::span<const int16_t> audio_data) {
   SendFrame(frame);
 }
 
+void TtcMesClient::SendAudioStreamEnd() {
+  optimization_guide::proto::TtcClientFrame frame;
+  frame.set_client_timestamp_ms(
+      base::Time::Now().InMillisecondsSinceUnixEpoch());
+  frame.mutable_audio_stream_end();
+  SendFrame(frame);
+}
+
 void TtcMesClient::SendTextInput(const std::string& text) {
   optimization_guide::proto::TtcClientFrame frame;
   frame.set_client_timestamp_ms(
@@ -582,20 +594,32 @@ void TtcMesClient::SendTextInput(const std::string& text) {
   SendFrame(frame);
 }
 
-void TtcMesClient::SendContextUpdate(
-    const TabContextInfo& tab,
-    const optimization_guide::proto::AnnotatedPageContent& apc) {
+void TtcMesClient::SendContextUpdate(PageContextUpdate update) {
   optimization_guide::proto::TtcClientFrame frame;
   frame.set_client_timestamp_ms(
       base::Time::Now().InMillisecondsSinceUnixEpoch());
   auto* ctx = frame.mutable_context_update();
-  auto* active_tab = ctx->mutable_active_tab();
-  active_tab->set_url(tab.url.spec());
-  active_tab->set_title(tab.title);
-  active_tab->set_mime_type(tab.mime_type);
-  if (apc.ByteSizeLong() > 0) {
-    *ctx->mutable_annotated_page_content() = apc;
-  }
+  std::visit(absl::Overload{
+                 [&](SharedPageContext shared) {
+                   auto* active_tab = ctx->mutable_active_tab();
+                   active_tab->set_url(shared.tab.url.spec());
+                   active_tab->set_title(shared.tab.title);
+                   active_tab->set_mime_type(shared.tab.mime_type);
+                   if (shared.apc.ByteSizeLong() > 0) {
+                     *ctx->mutable_annotated_page_content() =
+                         std::move(shared.apc);
+                   }
+                 },
+                 [&](const RestrictedPageContext& restricted) {
+                   ctx->set_restriction_reason(
+                       ToProtoRestrictionReason(restricted.reason));
+                 },
+                 [](ClearedPageContext) {
+                   // Leave all fields unset so the backend clears stale page
+                   // context.
+                 },
+             },
+             std::move(update));
   SendFrame(frame);
 }
 
@@ -706,6 +730,9 @@ void TtcMesClient::ReportClientFrameToDebugSink(
       debug_sink_->OnClientFrame(
           DebugSink::CloseRequest{.reason = frame.close_request().reason()});
       break;
+    case Frame::kAudioStreamEnd:
+      debug_sink_->OnClientFrame(DebugSink::AudioStreamEnd());
+      break;
     case Frame::FRAME_NOT_SET:
       break;
     default:
@@ -752,15 +779,6 @@ void TtcMesClient::ReportServerFrameToDebugSink(
     case Frame::kTurnComplete:
       debug_sink_->OnServerFrame(DebugSink::TurnComplete());
       break;
-    case Frame::kToolCall: {
-      const auto& tool_call = frame.tool_call();
-      debug_sink_->OnServerFrame(DebugSink::ToolCall{
-          .call_id = tool_call.call_id(),
-          .name = tool_call.name(),
-          .arguments_json = tool_call.arguments_json(),
-      });
-      break;
-    }
     case Frame::kToolCallBatch:
       for (const auto& tool_call : frame.tool_call_batch().tool_calls()) {
         debug_sink_->OnServerFrame(DebugSink::ToolCall{
@@ -843,11 +861,21 @@ void TtcMesClient::LogClientFrame(
     case optimization_guide::proto::TtcClientFrame::kContextUpdate: {
       event_name = "ContextUpdate";
       const auto& ctx = frame.context_update();
-      details.Add("url", ctx.active_tab().url())
-          .Add("title", ctx.active_tab().title())
-          .Add("mime_type", ctx.active_tab().mime_type())
-          .Add("annotated_page_content_bytes",
-               ctx.annotated_page_content().ByteSizeLong());
+      if (ctx.restriction_reason() != optimization_guide::proto::ContextUpdate::
+                                          PAGE_RESTRICTION_REASON_UNSPECIFIED) {
+        details.Add("restriction_reason",
+                    EnumToString(ctx.restriction_reason(),
+                                 &optimization_guide::proto::
+                                     ContextUpdate_PageRestrictionReason_Name));
+      } else if (ctx.has_active_tab()) {
+        details.Add("url", ctx.active_tab().url())
+            .Add("title", ctx.active_tab().title())
+            .Add("mime_type", ctx.active_tab().mime_type())
+            .Add("annotated_page_content_bytes",
+                 ctx.annotated_page_content().ByteSizeLong());
+      } else {
+        details.Add("cleared", true);
+      }
       break;
     }
     case optimization_guide::proto::TtcClientFrame::kToolsetUpdate: {
@@ -869,6 +897,18 @@ void TtcMesClient::LogClientFrame(
                  EnumToString(tool.verbalization(),
                               &optimization_guide::proto::
                                   ToolDefinition_VerbalizationBehavior_Name));
+        if (!decl.resolved_arguments().empty()) {
+          base::DictValue resolved_args;
+          for (const auto& [param, resolution] : decl.resolved_arguments()) {
+            resolved_args.Set(
+                param,
+                EnumToString(resolution,
+                             &optimization_guide::proto::
+                                 ToolDeclaration_ArgumentResolution_Name));
+          }
+          details.Add(base::StrCat({prefix, "resolved_arguments"}),
+                      base::WriteJson(resolved_args).value_or(""));
+        }
       }
       break;
     }
@@ -899,6 +939,9 @@ void TtcMesClient::LogClientFrame(
     case optimization_guide::proto::TtcClientFrame::kCloseRequest:
       event_name = "CloseSessionRequest";
       details.Add("reason", frame.close_request().reason());
+      break;
+    case optimization_guide::proto::TtcClientFrame::kAudioStreamEnd:
+      event_name = "AudioStreamEnd";
       break;
     case optimization_guide::proto::TtcClientFrame::FRAME_NOT_SET:
       break;
@@ -939,14 +982,6 @@ void TtcMesClient::LogServerFrame(
       event_name = "ServerContent";
       details.Add("input_transcription", content.input_transcription())
           .Add("output_transcription", content.output_transcription());
-      break;
-    }
-    case optimization_guide::proto::TtcServerFrame::kToolCall: {
-      event_name = "ToolCall";
-      const auto& call = frame.tool_call();
-      details.Add("name", call.name())
-          .Add("call_id", call.call_id())
-          .Add("arguments_json", call.arguments_json());
       break;
     }
     case optimization_guide::proto::TtcServerFrame::kToolCallBatch: {
@@ -1052,6 +1087,7 @@ void TtcMesClient::Close() {
   }
   observer_ = nullptr;
   is_transport_connected_ = false;
+  current_turn_parse_failed_ = false;
   session_id_.clear();
 }
 

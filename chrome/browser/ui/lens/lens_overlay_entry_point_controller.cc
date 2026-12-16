@@ -4,12 +4,18 @@
 
 #include "chrome/browser/ui/lens/lens_overlay_entry_point_controller.h"
 
+#include <utility>
+
 #include "base/byte_size.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/system/sys_info.h"
+#include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
 #include "chrome/browser/command_updater.h"
+#include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
+#include "chrome/browser/contextual_tasks/contextual_tasks_panel_host.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_utils.h"
 #include "chrome/browser/lens/region_search/lens_region_search_controller.h"
 #include "chrome/browser/lens/region_search/lens_region_search_helper.h"
@@ -35,7 +41,9 @@
 #include "chrome/browser/ui/page_action/page_action_triggers.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+#include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
 #include "chrome/browser/ui/views/location_bar/lens_overlay_homework_page_action_controller.h"
+#include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions.h"
 #include "chrome/grit/branded_strings.h"
 #include "components/contextual_search/contextual_search_service.h"
 #include "components/contextual_tasks/public/features.h"
@@ -157,6 +165,23 @@ void LensOverlayEntryPointController::Initialize(
     template_url_service_observation_.Observe(template_url_service);
   }
 
+  if (contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    // The toolbar entrypoint follows the active tab's Lens overlay and Lens
+    // results.
+    active_tab_subscription_ =
+        browser_window_interface_->RegisterActiveTabDidChange(
+            base::BindRepeating(
+                &LensOverlayEntryPointController::OnActiveTabChanged,
+                base::Unretained(this)));
+    // The panel controller is created with the browser window, so it exists
+    // by the time the toolbar initializes this.
+    if (auto* const panel_controller =
+            contextual_tasks::ContextualTasksPanelController::From(
+                browser_window_interface_)) {
+      panel_controller_observation_.Observe(panel_controller);
+    }
+  }
+
   // Update all entry points.
   UpdateEntryPointsState(/*hide_if_needed=*/true);
 
@@ -224,6 +249,7 @@ void LensOverlayEntryPointController::UpdateEntryPointsState(
     }
   }
   UpdatePageActionState();
+  UpdateToolbarEntrypointSessionState();
 
   CHECK(browser_window_interface_);
 
@@ -233,6 +259,20 @@ void LensOverlayEntryPointController::UpdateEntryPointsState(
     LensOverlayHomeworkPageActionController::From(*tab_interface)
         ->UpdatePageActionIcon();
   }
+}
+
+void LensOverlayEntryPointController::
+    ScheduleToolbarEntrypointSessionStateUpdate() {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return;
+  }
+  // Callers invoke this mid-transition, before the overlay controller's state
+  // is updated, so defer the update until the state has settled.
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          &LensOverlayEntryPointController::UpdateToolbarEntrypointSessionState,
+          weak_ptr_factory_.GetWeakPtr()));
 }
 
 bool LensOverlayEntryPointController::IsUrlEduEligible(const GURL& url) const {
@@ -343,6 +383,118 @@ void LensOverlayEntryPointController::OnTemplateURLServiceChanged() {
 
 void LensOverlayEntryPointController::OnTemplateURLServiceShuttingDown() {
   template_url_service_observation_.Reset();
+}
+
+void LensOverlayEntryPointController::OnActiveTabChanged(
+    BrowserWindowInterface* browser_window_interface) {
+  // Fires before the side panel coordinator has swapped its contents for the
+  // new tab, so defer reading the panel state.
+  ScheduleToolbarEntrypointSessionStateUpdate();
+}
+
+void LensOverlayEntryPointController::UpdateToolbarEntrypointSessionState() {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return;
+  }
+  // This class does nothing if not initialized.
+  if (!browser_window_interface_) {
+    return;
+  }
+  // The toolbar may not exist yet during browser startup, or at all for
+  // non-normal browser types.
+  auto* const toolbar_button_provider =
+      ToolbarButtonProvider::From(browser_window_interface_);
+  if (!toolbar_button_provider) {
+    return;
+  }
+  auto* const pinned_toolbar_actions =
+      toolbar_button_provider->GetPinnedToolbarActions();
+  if (!pinned_toolbar_actions) {
+    return;
+  }
+
+  // Highlight while the overlay is showing; show while the overlay or Lens
+  // results are showing. On WebUI toolbars UpdateActionState also toggles
+  // visibility, so only call it on change and let
+  // ShowActionEphemerallyInToolbar have the final say.
+  const bool should_highlight = IsEnabled() && IsOverlayShowing();
+  if (pinned_toolbar_actions->IsActionHighlighted(
+          kActionSidePanelShowLensOverlayResults) != should_highlight) {
+    pinned_toolbar_actions->UpdateActionState(
+        kActionSidePanelShowLensOverlayResults, should_highlight);
+  }
+  const bool show = IsLensOverlayOrResultsShowing();
+  pinned_toolbar_actions->ShowActionEphemerallyInToolbar(
+      kActionSidePanelShowLensOverlayResults, show);
+
+  // The Contextual Tasks toolbar button depends on both the Lens overlay and
+  // the Lens results, so let it follow every update.
+  const bool results_showing = IsLensResultsShowing();
+  const bool lens_state_changed = show != lens_overlay_or_results_showing_ ||
+                                  results_showing != lens_results_showing_;
+  lens_overlay_or_results_showing_ = show;
+  lens_results_showing_ = results_showing;
+  toolbar_entrypoint_updated_callbacks_.Notify(lens_state_changed);
+}
+
+base::CallbackListSubscription
+LensOverlayEntryPointController::RegisterToolbarEntrypointUpdatedCallback(
+    base::RepeatingCallback<void(bool)> callback) {
+  return toolbar_entrypoint_updated_callbacks_.Add(std::move(callback));
+}
+
+bool LensOverlayEntryPointController::IsLensOverlayOrResultsShowing() const {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled() ||
+      !browser_window_interface_ || !IsEnabled()) {
+    return false;
+  }
+  return IsOverlayShowing() || IsLensResultsShowing();
+}
+
+bool LensOverlayEntryPointController::IsLensResultsShowing() const {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled() ||
+      !browser_window_interface_ || !IsEnabled()) {
+    return false;
+  }
+  const auto* const panel_controller =
+      contextual_tasks::ContextualTasksPanelController::From(
+          browser_window_interface_);
+  return panel_controller && panel_controller->IsPanelOpenForContextualTask() &&
+         panel_controller->IsShowingLensResults();
+}
+
+void LensOverlayEntryPointController::OnSurfaceStateChanged(
+    contextual_tasks::ContextualTasksPanelHost::SurfaceState state,
+    contextual_tasks::ContextualTasksPanelHost::StateChangeReason reason) {
+  // The side panel opened or closed, possibly on the Lens results page.
+  ScheduleToolbarEntrypointSessionStateUpdate();
+}
+
+void LensOverlayEntryPointController::OnResultsPageChanged() {
+  // The side panel may have moved onto or away from the Lens results page.
+  ScheduleToolbarEntrypointSessionStateUpdate();
+}
+
+void LensOverlayEntryPointController::OnControllerDestroyed() {
+  panel_controller_observation_.Reset();
+}
+
+bool LensOverlayEntryPointController::IsOverlayShowing() const {
+  auto* active_tab = browser_window_interface_->GetActiveTabInterface();
+  if (!active_tab) {
+    return false;
+  }
+  LensSearchController* search_controller =
+      LensSearchController::From(active_tab);
+  // The overlay controller getter will throw a CHECK error if the
+  // LensSearchController is not initialized.
+  if (!search_controller || search_controller->IsOff() ||
+      search_controller->IsClosing()) {
+    return false;
+  }
+  auto* controller = search_controller->lens_overlay_controller();
+  return controller && (controller->IsOverlayShowing() ||
+                        controller->IsOverlayInitializing());
 }
 
 actions::ActionItem* LensOverlayEntryPointController::GetToolbarEntrypoint() {

@@ -38,6 +38,7 @@
 #include "base/process/kill.h"
 #include "base/process/launch.h"
 #include "base/run_loop.h"
+#include "base/scoped_native_library.h"
 #include "base/strings/pattern.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -78,6 +79,10 @@
 
 #if BUILDFLAG(IS_APPLE)
 #include "base/apple/scoped_nsautorelease_pool.h"
+#endif
+
+#if BUILDFLAG(IS_LINUX)
+#include <dlfcn.h>  // for dlopen()
 #endif
 
 #if BUILDFLAG(IS_WIN)
@@ -368,14 +373,25 @@ bool BotModeEnabled(const CommandLine* command_line) {
 }
 
 #if BUILDFLAG(IS_LINUX)
+
+// X11 test binaries load libX11.so.6 at runtime with dlopen(), but libxcb.so.1
+// is always linked (directly or transitively via //ui/gfx/x or
+// libX11.so.6) at startup.
+bool IsLibXcbLoaded() {
+  // RTLD_NOLOAD prevents the library from loading if it is not already loaded.
+  return ScopedNativeLibrary(dlopen("libxcb.so.1", RTLD_LAZY | RTLD_NOLOAD))
+      .is_valid();
+}
+
 // Warns when tests run in parallel against a host X server instead of under
 // testing/xvfb.py (which exports XVFB_DISPLAY). Each X11 test process opens
 // several X connections, so many parallel jobs can exceed the host server's
 // client limit, and tests may also depend on window manager behavior that
 // differs from the openbox instance xvfb.py starts.
 void MaybeWarnAboutHostXServer(const CommandLine* command_line,
-                               size_t parallel_jobs) {
-  if (parallel_jobs <= 1 || BotModeEnabled(command_line)) {
+                               size_t parallel_jobs,
+                               bool bot_mode) {
+  if (parallel_jobs <= 1 || bot_mode) {
     return;
   }
   std::unique_ptr<Environment> env = Environment::Create();
@@ -386,6 +402,11 @@ void MaybeWarnAboutHostXServer(const CommandLine* command_line,
   const std::string platform =
       command_line->GetSwitchValueASCII("ozone-platform");
   if (!platform.empty() && platform != "x11") {
+    return;
+  }
+  // This binary won't connect to the X server if it doesn't have libxcb
+  // loaded.
+  if (!IsLibXcbLoaded()) {
     return;
   }
   fprintf(stderr,
@@ -420,15 +441,13 @@ CommandLine PrepareCommandLineForGTest(const CommandLine& command_line,
   switches.erase(switches::kEnableRunIOSUnittestsWithXCTest);
 #endif
 
-  if (switches.find(switches::kTestLauncherRetriesLeft) == switches.end()) {
-    switches[switches::kTestLauncherRetriesLeft] =
+  switches.try_emplace(switches::kTestLauncherRetriesLeft,
 #if BUILDFLAG(IS_WIN)
-        base::NumberToWString(
+                       base::NumberToWString(
 #else
-        base::NumberToString(
+                       base::NumberToString(
 #endif
-            retries_left);
-  }
+                           retries_left));
 
   for (CommandLine::SwitchMap::const_iterator iter = switches.begin();
        iter != switches.end(); ++iter) {
@@ -1279,7 +1298,7 @@ void TestLauncher::LaunchChildGTestProcess(
   LaunchOptions options;
   options.flags = launcher_delegate_->GetLaunchOptions();
 
-  if (BotModeEnabled(CommandLine::ForCurrentProcess())) {
+  if (bot_mode_) {
     LOG(INFO) << "Starting [" << base::JoinString(test_names, ", ") << "]";
   }
 
@@ -1508,8 +1527,7 @@ void TestLauncher::OnTestFinished(const TestResult& original_result) {
   fprintf(stdout, "%s\n", status_line.c_str());
   fflush(stdout);
 
-  if (CommandLine::ForCurrentProcess()->HasSwitch(
-          switches::kTestLauncherPrintTimestamps)) {
+  if (print_timestamps_) {
     ::logging::ScopedLoggingSettings scoped_logging_setting;
     ::logging::SetLogItems(true, true, true, true);
     LOG(INFO) << "Test_finished_timestamp";
@@ -1668,6 +1686,10 @@ bool TestLauncher::Init(CommandLine* command_line) {
     return false;
   }
 
+  bot_mode_ = BotModeEnabled(command_line);
+  print_timestamps_ =
+      command_line->HasSwitch(switches::kTestLauncherPrintTimestamps);
+
   if (command_line->HasSwitch(switches::kTestLauncherRetryLimit)) {
     int retry_limit = -1;
     if (!StringToInt(command_line->GetSwitchValueASCII(
@@ -1697,7 +1719,7 @@ bool TestLauncher::Init(CommandLine* command_line) {
     // If we are repeating tests or waiting for the first test to fail, disable
     // retries.
     retry_limit_ = 0U;
-  } else if (!BotModeEnabled(command_line) &&
+  } else if (!bot_mode_ &&
              (command_line->HasSwitch(kGTestFilterFlag) ||
               command_line->HasSwitch(kIsolatedScriptTestFilterFlag))) {
     // No retry flag specified, not in bot mode and filtered by flag
@@ -1726,7 +1748,7 @@ bool TestLauncher::Init(CommandLine* command_line) {
   fprintf(stdout, "Using %zu parallel jobs.\n", parallel_jobs_);
   fflush(stdout);
 #if BUILDFLAG(IS_LINUX)
-  MaybeWarnAboutHostXServer(command_line, parallel_jobs_);
+  MaybeWarnAboutHostXServer(command_line, parallel_jobs_, bot_mode_);
 #endif
 
   CreateAndStartThreadPool(parallel_jobs_);
@@ -1844,7 +1866,7 @@ bool TestLauncher::Init(CommandLine* command_line) {
   // When running in parallel mode we need to redirect stdio to avoid mixed-up
   // output. We also always redirect on the bots to get the test output into
   // JSON summary.
-  redirect_stdio_ = (parallel_jobs_ > 1) || BotModeEnabled(command_line);
+  redirect_stdio_ = (parallel_jobs_ > 1) || bot_mode_;
 
   CombinePositiveTestFilters(std::move(positive_gtest_filter),
                              std::move(positive_file_filter));
@@ -2153,25 +2175,25 @@ std::vector<std::string> TestLauncher::CollectTests() {
 
   for (const TestInfo& test_info : tests_) {
     std::string test_name = test_info.GetFullName();
-
-    std::string prefix_stripped_name =
-        test_info.disabled() || test_info.pre_test()
-            ? test_info.GetPrefixStrippedName()
-            : test_name;
+    std::optional<std::string> prefix_stripped_name =
+        (test_info.disabled() || test_info.pre_test())
+            ? std::make_optional(test_info.GetPrefixStrippedName())
+            : std::nullopt;
 
     // Skip the test that doesn't match the filter (if given).
     if (has_at_least_one_positive_filter_) {
-      bool found = positive_exact_filter.find(test_name) !=
-                       positive_exact_filter.end() ||
-                   positive_exact_filter.find(prefix_stripped_name) !=
-                       positive_exact_filter.end();
+      bool found = positive_exact_filter.contains(test_name) ||
+                   (prefix_stripped_name &&
+                    positive_exact_filter.contains(*prefix_stripped_name));
       if (found && enforce_exact_postive_filter_) {
-        enforced_positive_tests.insert(prefix_stripped_name);
+        enforced_positive_tests.emplace(
+            prefix_stripped_name ? *prefix_stripped_name : test_name);
       }
       if (!found) {
         for (std::string_view filter : positive_wildcards_filter) {
           if (MatchPattern(test_name, filter) ||
-              MatchPattern(prefix_stripped_name, filter)) {
+              (prefix_stripped_name &&
+               MatchPattern(*prefix_stripped_name, filter))) {
             found = true;
             break;
           }
@@ -2183,16 +2205,17 @@ std::vector<std::string> TestLauncher::CollectTests() {
       }
     }
 
-    if (negative_exact_filter.find(test_name) != negative_exact_filter.end() ||
-        negative_exact_filter.find(prefix_stripped_name) !=
-            negative_exact_filter.end()) {
+    if (negative_exact_filter.contains(test_name) ||
+        (prefix_stripped_name &&
+         negative_exact_filter.contains(*prefix_stripped_name))) {
       continue;
     }
 
     bool excluded = false;
     for (std::string_view filter : negative_wildcards_filter) {
       if (MatchPattern(test_name, filter) ||
-          MatchPattern(prefix_stripped_name, filter)) {
+          (prefix_stripped_name &&
+           MatchPattern(*prefix_stripped_name, filter))) {
         excluded = true;
         break;
       }
@@ -2203,7 +2226,8 @@ std::vector<std::string> TestLauncher::CollectTests() {
 
     // Tests with the name XYZ will cause tests with the name PRE_XYZ to run. We
     // should bucket all of these tests together.
-    if (!ShouldRunInCurrentShard(prefix_stripped_name)) {
+    if (!ShouldRunInCurrentShard(prefix_stripped_name ? *prefix_stripped_name
+                                                      : test_name)) {
       continue;
     }
 
@@ -2231,7 +2255,7 @@ std::vector<std::string> TestLauncher::CollectTests() {
     bool found_exact_positive_filter_not_enforced = false;
     for (const auto& filter : positive_exact_filter) {
       if (!ShouldRunInCurrentShard(filter) ||
-          enforced_positive_tests.contains(std::string(filter))) {
+          enforced_positive_tests.contains(filter)) {
         continue;
       }
       if (!found_exact_positive_filter_not_enforced) {
@@ -2386,11 +2410,12 @@ void TestLauncher::MaybeSaveSummaryAsJSON(
 void TestLauncher::OnTestIterationFinished() {
   TestResultsTracker::TestStatusMap tests_by_status(
       results_tracker_.GetTestStatusMapForCurrentIteration());
-  if (!tests_by_status[TestResult::TEST_UNKNOWN].empty()) {
+  if (tests_by_status.contains(TestResult::TEST_UNKNOWN)) {
     results_tracker_.AddGlobalTag(kUnreliableResultsTag);
   }
 
-  results_tracker_.PrintSummaryOfCurrentIteration();
+  results_tracker_.PrintSummaryByStatus(tests_by_status);
+  results_tracker_.MaybePrintLeaks();
 }
 
 void TestLauncher::OnOutputTimeout() {
@@ -2410,8 +2435,7 @@ void TestLauncher::OnOutputTimeout() {
 
   fflush(stdout);
 
-  if (CommandLine::ForCurrentProcess()->HasSwitch(
-          switches::kTestLauncherPrintTimestamps)) {
+  if (print_timestamps_) {
     ::logging::ScopedLoggingSettings scoped_logging_setting;
     ::logging::SetLogItems(true, true, true, true);
     LOG(INFO) << "Waiting_timestamp";

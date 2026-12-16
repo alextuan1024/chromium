@@ -37,6 +37,33 @@ ActuationWorklogConnectorVisibility ConnectorVisibility(BOOL top, BOOL bottom) {
   return ActuationWorklogConnectorVisibility::kNone;
 }
 
+// Returns whether items with `style` are part of the timeline.
+bool IsTimelineStyle(ActuationWorklogItemStyle style) {
+  switch (style) {
+    case ActuationWorklogItemStyle::kSimple:
+    case ActuationWorklogItemStyle::kLabeled:
+    case ActuationWorklogItemStyle::kCard:
+    case ActuationWorklogItemStyle::kLabeledFreeform:
+      return true;
+    case ActuationWorklogItemStyle::kFreeform:
+      return false;
+  }
+}
+
+// Returns whether items with `style` can link a connector to the next item.
+// Items ending with freeform text can't, as the connector would cross it.
+bool StyleLinksToNext(ActuationWorklogItemStyle style) {
+  switch (style) {
+    case ActuationWorklogItemStyle::kSimple:
+    case ActuationWorklogItemStyle::kLabeled:
+    case ActuationWorklogItemStyle::kCard:
+      return true;
+    case ActuationWorklogItemStyle::kFreeform:
+    case ActuationWorklogItemStyle::kLabeledFreeform:
+      return false;
+  }
+}
+
 }  // namespace
 
 @interface ActuationWorklogView () <ActuationWorklogItemViewDelegate>
@@ -80,7 +107,16 @@ ActuationWorklogConnectorVisibility ConnectorVisibility(BOOL top, BOOL bottom) {
     _mainStackView.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:_mainStackView];
 
-    AddSameConstraints(_mainStackView, self);
+    AddSameConstraintsToSides(
+        _mainStackView, self,
+        LayoutSides::kTop | LayoutSides::kLeading | LayoutSides::kBottom);
+    // Gives way while a host measures the view before it has a width (e.g. a
+    // collection view sizing its cell), as the items' fixed insets don't fit in
+    // a zero width.
+    NSLayoutConstraint* trailingConstraint = [_mainStackView.trailingAnchor
+        constraintEqualToAnchor:self.trailingAnchor];
+    trailingConstraint.priority = UILayoutPriorityRequired - 1;
+    trailingConstraint.active = YES;
 
     // Prefers the smallest height that fits the content, so self-sizing hosts
     // pinning this view with weaker constraints cannot stretch it.
@@ -383,8 +419,8 @@ ActuationWorklogConnectorVisibility ConnectorVisibility(BOOL top, BOOL bottom) {
   BOOL isLast = (index == count - 1);
   // Freeform items break the timeline, so segments only link adjacent timeline
   // items to avoid dangling dashes next to a freeform item.
-  BOOL hasTop = [self isTimelineItemAtIndex:index - 1];
-  BOOL hasBottom = isLast ? hasChip : [self isTimelineItemAtIndex:index + 1];
+  BOOL hasTop = [self isItemLinkedToNextAtIndex:index - 1];
+  BOOL hasBottom = isLast ? hasChip : [self isItemLinkedToNextAtIndex:index];
   return ConnectorVisibility(hasTop, hasBottom);
 }
 
@@ -416,7 +452,15 @@ ActuationWorklogConnectorVisibility ConnectorVisibility(BOOL top, BOOL bottom) {
   if (index < 0 || index >= (NSInteger)_itemViews.count) {
     return NO;
   }
-  return _itemViews[index].item.style != ActuationWorklogItemStyle::kFreeform;
+  return IsTimelineStyle(_itemViews[index].item.style);
+}
+
+// Returns whether a connector links the item at `index` to the next item: both
+// must be timeline items, and the first must not end with freeform text.
+- (BOOL)isItemLinkedToNextAtIndex:(NSInteger)index {
+  return [self isTimelineItemAtIndex:index] &&
+         [self isTimelineItemAtIndex:index + 1] &&
+         StyleLinksToNext(_itemViews[index].item.style);
 }
 
 @end

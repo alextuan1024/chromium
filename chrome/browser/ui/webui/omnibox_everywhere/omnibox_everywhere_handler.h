@@ -16,9 +16,11 @@
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
+#include "url/gurl.h"
 
 class MetricsReporter;
 class OmniboxEverywhereService;
+class TemplateURLService;
 
 namespace content {
 class WebUI;
@@ -43,6 +45,13 @@ class OmniboxEverywhereHandler : public ContextualSearchboxHandler,
   OmniboxEverywhereHandler& operator=(const OmniboxEverywhereHandler&) = delete;
 
   ~OmniboxEverywhereHandler() override;
+
+  // Returns the default search engine's branding, or null if there is no
+  // default search engine (e.g. disabled by policy). Used both to seed
+  // `loadTimeData` on initial WebUI creation and to push live updates over
+  // Mojo.
+  static searchbox::mojom::SearchEngineInfoPtr GetSearchEngineInfo(
+      const TemplateURLService* template_url_service);
 
   // searchbox::mojom::PageHandler:
   void ActivateKeyword(
@@ -72,6 +81,7 @@ class OmniboxEverywhereHandler : public ContextualSearchboxHandler,
 
   // SearchboxHandler:
   bool SupportsKeywordMode() const override;
+  void OnTemplateURLServiceChanged() override;
 
   // Overridden to intercept the Drive upload request, dynamically associate the
   // standalone WebContents with the latest active BrowserWindowInterface, and
@@ -83,6 +93,9 @@ class OmniboxEverywhereHandler : public ContextualSearchboxHandler,
   void AddFileContextToPage(
       const base::UnguessableToken& token,
       searchbox::mojom::SelectedFileInfoPtr file_info) override;
+  void ProcessContextAndOpenUrl(
+      GURL url,
+      const ui::mojom::WindowOpenDisposition disposition) override;
   void OpenUrl(GURL url,
                const ui::mojom::WindowOpenDisposition disposition,
                base::OnceCallback<void(content::NavigationHandle&)>
@@ -93,11 +106,16 @@ class OmniboxEverywhereHandler : public ContextualSearchboxHandler,
   void CleanupDrivePicker() override;
 
   // ProfileAttributesStorage::Observer:
+  void OnProfileAdded(const base::FilePath& profile_path) override;
+  void OnProfileWasRemoved(const base::FilePath& profile_path,
+                           const std::u16string& profile_name) override;
+  void OnProfileIsOmittedChanged(const base::FilePath& profile_path) override;
   void OnProfileAvatarChanged(const base::FilePath& profile_path) override;
   void OnProfileHighResAvatarLoaded(
       const base::FilePath& profile_path) override;
   void OnProfileNameChanged(const base::FilePath& profile_path,
                             const std::u16string& old_profile_name) override;
+  void OnProfilesOrderChanged() override;
 
   // Overridden to route file attachments and status changes to
   // OmniboxEverywhereUI so they can be dispatched or buffered for
@@ -117,6 +135,8 @@ class OmniboxEverywhereHandler : public ContextualSearchboxHandler,
   void OnHotkeyDropdownClosed(ShowHotkeyDropdownCallback callback);
   void PushFreState();
   void PushProfileInfo();
+  void PushOtherEligibleProfilesForSwitch();
+  void PushSearchEngineInfo();
 
   raw_ptr<OmniboxEverywhereService> service_;
   base::CallbackListSubscription aim_eligibility_subscription_;

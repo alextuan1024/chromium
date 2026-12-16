@@ -213,7 +213,9 @@ base::expected<std::unique_ptr<Session>, SessionError> Session::CreateIfValid(
 
   session->set_creation_date(base::Time::Now());
   session->set_expiry_date(base::Time::Now() + kSessionTtl);
-  session->set_unexportable_key_id(std::move(params.key_id));
+  if (params.key_id) {
+    session->set_unexportable_key_id(*params.key_id);
+  }
   session->set_unexportable_attestation_key_id(
       std::move(params.attestation_key_id));
 
@@ -613,6 +615,10 @@ void Session::InformOfRefreshResult(bool was_proactive,
     case kInvalidFederatedKey:
     case kSessionDeletedDuringRefresh:
     case kCrossSiteRefreshSessionConfig:
+    case kSubdomainRegistrationWellKnownUnavailable:
+    case kSubdomainRegistrationUnauthorized:
+    case kSubdomainRegistrationWellKnownMalformed:
+    case kCrossOriginRegistrationSiteNotIncluded:
 
     // We do not want to back off on many network connection errors
     // (e.g. internet disconnected), so we do not hit our maximum
@@ -633,9 +639,6 @@ void Session::InformOfRefreshResult(bool was_proactive,
     // Registration-only errors
     case kSigningKeyGenerationError:
     case kAttestationKeyGenerationError:
-    case kSubdomainRegistrationWellKnownUnavailable:
-    case kSubdomainRegistrationUnauthorized:
-    case kSubdomainRegistrationWellKnownMalformed:
     case kFederatedNotAuthorizedByProvider:
     case kFederatedNotAuthorizedByRelyingParty:
     case kSessionProviderWellKnownUnavailable:
@@ -649,13 +652,14 @@ void Session::InformOfRefreshResult(bool was_proactive,
     case kRegistrationAttemptedChallenge:
     case kInvalidFederatedSessionProviderFailedToRestoreKey:
     case kFailedToUnwrapKey:
-    case kCrossOriginRegistrationSiteNotIncluded:
-    case kInvalidPreProvisionedKeyInitiatorMissing:
     case kPreProvisionedKeyAccessNotGranted:
     case kPreProvisionedKeyNotFound:
     case kAttestationCertificationError:
     case kAttestationSigningError:
     case kFederatedRegistrationRedirected:
+    case kPreProvisionedKeyInUse:
+    case kPreProvisionedKeyDeletedDuringRegistration:
+    case kCrossSiteRegistrationSessionConfig:
       NOTREACHED();
   }
 

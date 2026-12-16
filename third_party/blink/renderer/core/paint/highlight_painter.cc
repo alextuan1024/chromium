@@ -519,7 +519,7 @@ HighlightPainter::HighlightPainter(
               fragment_item_->TextShapeResult()) {
         const ShapeResult* shape_result =
             shape_result_view->CreateShapeResult();
-        unsigned start_offset = fragment_item_->StartOffset();
+        wtf_size_t start_offset = fragment_item_->StartOffset();
         edges_info_.push_back(HighlightEdgeInfo{
             parts_[0].range.from,
             shape_result->CaretPositionForOffset(
@@ -562,11 +562,18 @@ void HighlightPainter::PaintNonCssMarkers(Phase phase) {
   for (const DocumentMarker* marker : markers_) {
     std::optional<TextOffsetRange> marker_offsets =
         mapping_context.GetTextContentOffsets(*marker);
-    if (!marker_offsets || (marker_offsets->start == marker_offsets->end)) {
+    if (!marker_offsets) {
       continue;
     }
-    const unsigned paint_start_offset = marker_offsets->start;
-    const unsigned paint_end_offset = marker_offsets->end;
+    // With preserved whitespace, DOM-to-text mapping can extend beyond this
+    // fragment. Intersect with the range being painted.
+    const unsigned paint_start_offset =
+        std::max(marker_offsets->start, fragment_paint_info_.from);
+    const unsigned paint_end_offset =
+        std::min(marker_offsets->end, fragment_paint_info_.to);
+    if (paint_start_offset >= paint_end_offset) {
+      continue;
+    }
 
     DCHECK(!DocumentMarker::MarkerTypes::HighlightPseudos().Contains(
         marker->GetType()));
@@ -971,13 +978,22 @@ void HighlightPainter::PaintHighlightOverlays(
       // double painting of ligatures for SVG so as to correctly handle
       // transformed text (include text paths). This might be fixable by
       // transforming the ink overflow before using it to expamd the clip.
+      // Adjust start/end offset when they are in the middle of a ligature.
+      // e.g., when |start_offset| is between a ligature of "fi", it needs to
+      // be adjusted to before "f".
+      unsigned start = part.range.from;
+      unsigned end = part.range.to;
+      fragment_paint_info_.shape_result->ExpandRangeToIncludePartialGlyphs(
+          &start, &end);
+
       if (fragment_item_.IsSvgText() &&
           part.type == HighlightLayerType::kSelection) [[unlikely]] {
         TextPainter::SvgTextPaintState* svg_state = text_painter_.GetSvgState();
         // SVG text painting needs to know it is painting selection.
         is_painting_selection_reset.emplace(&svg_state->is_painting_selection_,
                                             true);
-      } else {
+      } else if (!RuntimeEnabledFeatures::HighlightGlyphOverhangEnabled() ||
+                 start != part.range.from || end != part.range.to) {
         LineRelativeRect clip_rect = part_rect;
         if (part.stroke_width > 0) {
           clip_rect.Inflate(
@@ -993,14 +1009,6 @@ void HighlightPainter::PaintHighlightOverlays(
         }
         ClipToPartRect(clip_rect.EnclosingLineRelativeRect());
       }
-
-      // Adjust start/end offset when they are in the middle of a ligature.
-      // e.g., when |start_offset| is between a ligature of "fi", it needs to
-      // be adjusted to before "f".
-      unsigned start = part.range.from;
-      unsigned end = part.range.to;
-      fragment_paint_info_.shape_result->ExpandRangeToIncludePartialGlyphs(
-          &start, &end);
 
       text_painter_.Paint(fragment_paint_info_.Slice(start, end), part.style,
                           node_id, foreground_auto_dark_mode_,

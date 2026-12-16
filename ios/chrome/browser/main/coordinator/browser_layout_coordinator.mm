@@ -7,8 +7,6 @@
 #import "ios/chrome/browser/browser_view/ui_bundled/safe_area_provider.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent_observer_bridge.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_ui_updater.h"
 #import "ios/chrome/browser/main/ui/browser_layout_consumer.h"
 #import "ios/chrome/browser/main/ui/browser_layout_view_controller.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_container_coordinator.h"
@@ -17,7 +15,6 @@
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/tab_switcher/tab_strip/coordinator/tab_strip_coordinator.h"
 
@@ -36,6 +33,9 @@ inline LayoutStateBrowserPassKey PassKey() {
 }
 }  // namespace
 
+@interface BrowserLayoutCoordinator () <BrowserLayoutViewControllerDelegate>
+@end
+
 @implementation BrowserLayoutCoordinator {
   // Coordinator for the infobar banner overlay container.
   OverlayContainerCoordinator* _infobarBannerOverlayContainerCoordinator;
@@ -43,8 +43,6 @@ inline LayoutStateBrowserPassKey PassKey() {
   OverlayContainerCoordinator* _infobarModalOverlayContainerCoordinator;
   // Coordinator for the tab strip.
   TabStripCoordinator* _tabStripCoordinator;
-  // Observer for the fullscreen controller.
-  std::unique_ptr<FullscreenUIUpdater> _fullscreenUIUpdater;
   // Bridge to observe the FullscreenBrowserAgent.
   std::unique_ptr<FullscreenBrowserAgentObserverBridge>
       _fullscreenBrowserAgentObserverBridge;
@@ -64,25 +62,16 @@ inline LayoutStateBrowserPassKey PassKey() {
       [[BrowserLayoutViewController alloc] init];
   viewController.incognito = browser->GetProfile()->IsOffTheRecord();
   viewController.safeAreaProvider = _safeAreaProvider;
+  viewController.delegate = self;
   _viewController = viewController;
 
   SceneState* sceneState = browser->GetSceneState();
   viewController.layoutState = sceneState.layoutState;
 
-  if (IsFullscreenRefactoringEnabled()) {
-    FullscreenBrowserAgent* agent =
-        FullscreenBrowserAgent::FromBrowser(browser);
-    _fullscreenBrowserAgentObserverBridge =
-        std::make_unique<FullscreenBrowserAgentObserverBridge>(viewController,
-                                                               agent);
-  }
-
-  FullscreenController* fullscreenController =
-      FullscreenController::FromBrowser(browser);
-  if (fullscreenController) {
-    _fullscreenUIUpdater = std::make_unique<FullscreenUIUpdater>(
-        fullscreenController, viewController);
-  }
+  FullscreenBrowserAgent* agent = FullscreenBrowserAgent::FromBrowser(browser);
+  _fullscreenBrowserAgentObserverBridge =
+      std::make_unique<FullscreenBrowserAgentObserverBridge>(viewController,
+                                                             agent);
 
   _infobarModalOverlayContainerCoordinator =
       [[OverlayContainerCoordinator alloc]
@@ -122,7 +111,7 @@ inline LayoutStateBrowserPassKey PassKey() {
   _tabStripCoordinator = nil;
 
   _fullscreenBrowserAgentObserverBridge = nullptr;
-  _fullscreenUIUpdater = nullptr;
+  _viewController.delegate = nil;
   _viewController = nil;
   _safeAreaProvider = nil;
 }
@@ -159,6 +148,22 @@ inline LayoutStateBrowserPassKey PassKey() {
   [_tabStripCoordinator start];
 
   _viewController.tabStripViewController = _tabStripCoordinator.viewController;
+}
+
+#pragma mark - BrowserLayoutViewControllerDelegate
+
+- (void)browserLayoutViewControllerDidChangeObscuredInsetRange:
+    (BrowserLayoutViewController*)viewController {
+  // Updated first, as the BVC and the toolbar read it while fullscreen updates
+  // the obscured inset range.
+  [self.browser->GetBrowserLayoutState()
+      setStatusBandActive:viewController.statusBandActive
+                  passKey:PassKey()];
+  FullscreenBrowserAgent* agent =
+      FullscreenBrowserAgent::FromBrowser(self.browser);
+  if (agent) {
+    agent->InvalidateInsetRange();
+  }
 }
 
 #pragma mark - Properties

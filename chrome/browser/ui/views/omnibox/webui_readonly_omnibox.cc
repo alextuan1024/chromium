@@ -7,13 +7,18 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <ranges>
 
 #include "base/feature_list.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/supports_user_data.h"
+#include "base/time/time.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/location_bar/location_bar.h"
 #include "chrome/browser/ui/omnibox/ai_mode_page_action_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
@@ -83,7 +88,7 @@ WebUIReadOnlyOmnibox::WebUIReadOnlyOmnibox(
 WebUIReadOnlyOmnibox::~WebUIReadOnlyOmnibox() = default;
 
 void WebUIReadOnlyOmnibox::SaveStateToTab(content::WebContents* tab) {
-  const OmniboxEditModel::State state =
+  scoped_refptr<const OmniboxEditModel::State> state =
       controller()->edit_model()->GetStateForTabSwitch();
   // We don't need the `saved_selection_for_focus_change` mechanism because
   // <input> won't actually lose it on blur; though it turns out we have
@@ -92,7 +97,7 @@ void WebUIReadOnlyOmnibox::SaveStateToTab(content::WebContents* tab) {
   tab->SetUserData(
       OmniboxTabHelper::kOmniboxStateKey,
       std::make_unique<OmniboxState>(
-          state, selection_,
+          std::move(state), selection_,
           /*saved_selection_for_focus_change=*/gfx::Range::InvalidRange()));
 }
 
@@ -103,17 +108,23 @@ void WebUIReadOnlyOmnibox::OnTabChanged(content::WebContents* web_contents) {
 
   const OmniboxState* state = static_cast<OmniboxState*>(
       web_contents->GetUserData(OmniboxTabHelper::kOmniboxStateKey));
-  controller()->edit_model()->RestoreState(state ? &state->model_state
+  // Snapshot fields needed after `RestoreState()`, as observer notifications
+  // during `RestoreState()` may re-entrantly replace or destroy `state`.
+  const bool has_state = state != nullptr;
+  const bool should_select_all = has_state &&
+                                 state->model_state->user_input_in_progress &&
+                                 state->model_state->user_text.empty() &&
+                                 state->model_state->keyword.empty();
+  const gfx::Range selection = has_state ? state->selection : gfx::Range();
+  controller()->edit_model()->RestoreState(state ? state->model_state
                                                  : nullptr);
-  if (state) {
-    if (state->model_state.user_input_in_progress &&
-        state->model_state.user_text.empty() &&
-        state->model_state.keyword.empty()) {
+  if (has_state) {
+    if (should_select_all) {
       // See comment in OmniboxEditModel::GetStateForTabSwitch() for details on
       // this.
       SelectAll(true);
     } else {
-      selection_ = state->selection;
+      selection_ = selection;
     }
   }
 
@@ -125,6 +136,10 @@ void WebUIReadOnlyOmnibox::OnTabChanged(content::WebContents* web_contents) {
   if (IsWebViewFocused()) {
     SetFocusWithTarget(toolbar_ui_api::mojom::FocusRequestTarget::kLocationBar);
   }
+
+  ++tab_switch_version_;
+  pending_tab_switch_paint_.emplace(tab_switch_version_,
+                                    base::TimeTicks::Now());
 
   RequestUpdateWebUI();
 }
@@ -160,6 +175,20 @@ WebUIReadOnlyOmnibox::OnOmniboxAction(
 
     case toolbar_ui_api::mojom::OmniboxAction::Tag::kDragStart:
       return OnDragStart();
+
+    case toolbar_ui_api::mojom::OmniboxAction::Tag::kTabSwitchPainted:
+      if (pending_tab_switch_paint_.has_value() &&
+          pending_tab_switch_paint_->first ==
+              action->get_tab_switch_painted()) {
+        UmaHistogramTimes(
+            "InitialWebUI.Toolbar.TabSwitchUpdateRoundTrip",
+            base::TimeTicks::Now() - pending_tab_switch_paint_->second);
+        pending_tab_switch_paint_.reset();
+      }
+      return base::ok(std::monostate());
+
+    case toolbar_ui_api::mojom::OmniboxAction::Tag::kCopyOrCutAll:
+      return OnCopyOrCutAll(action->get_copy_or_cut_all());
   }
 }
 
@@ -548,6 +577,7 @@ WebUIReadOnlyOmnibox::ComputeMojoState() {
   auto state = toolbar_ui_api::mojom::OmniboxViewState::New();
   state->ui_version = ui_version_;
   state->browser_version = browser_version_;
+  state->tab_switch_version = tab_switch_version_;
   if (selection_.IsValid()) {
     state->selection = selection_;
   }
@@ -575,15 +605,13 @@ WebUIReadOnlyOmnibox::ComputeMojoState() {
   breakpoints.erase(rm_begin, rm_end);
 
   // Now we can just split the text into pieces w/proper formatting.
-  for (size_t i = 0; i < breakpoints.size() - 1; ++i) {
-    size_t begin = breakpoints[i];
-    size_t end = breakpoints[i + 1];
-
-    state->text_pieces.push_back(toolbar_ui_api::mojom::OmniboxTextPortion::New(
-        text_.substr(begin, end - begin),
-        text_strike_through_.GetBreak(begin)->second,
-        text_colors_.GetBreak(begin)->second));
-  }
+  state->text_pieces.append_range(std::views::pairwise_transform(
+      breakpoints, [this](size_t begin, size_t end) {
+        return toolbar_ui_api::mojom::OmniboxTextPortion::New(
+            text_.substr(begin, end - begin),
+            text_strike_through_.GetBreak(begin)->second,
+            text_colors_.GetBreak(begin)->second);
+      }));
 
   std::u16string placeholder_text;
   // TODO(crbug.com/507045398): Pay attention to this.
@@ -860,7 +888,9 @@ WebUIReadOnlyOmnibox::OnTextInput(
     // Let the edit model unelide as well to match what we did on the
     // WebUI side.
     bool unelide_ok = controller()->edit_model()->Unelide();
-    CHECK(unelide_ok, base::NotFatalUntil::M162);
+    // TODO(crbug.com/591365443): CHECK-exclusion: Convert to a CHECK once we
+    // are confident it won't be triggered.
+    DCHECK(unelide_ok);
     // It should produce the same text (the 'formatted full URL').
     // TODO(crbug.com/574837774): CHECK-exclusion: Convert to a CHECK once we
     // are confident it won't be triggered.
@@ -1146,6 +1176,32 @@ WebUIReadOnlyOmnibox::OnDragStart() {
   // may want to drop the text on something that the popup covers.
   if (auto* popup_closer = controller()->client()->GetOmniboxPopupCloser()) {
     popup_closer->CloseWithReason(omnibox::PopupCloseReason::kTextDrag);
+  }
+  return base::ok(std::monostate());
+}
+
+base::expected<std::monostate, mojo_base::mojom::ErrorPtr>
+WebUIReadOnlyOmnibox::OnCopyOrCutAll(uint32_t browser_version) {
+  if (browser_version != browser_version_) {
+    return base::ok(std::monostate());
+  }
+
+  std::u16string text = GetText();
+  if (text.empty()) {
+    return base::ok(std::monostate());
+  }
+
+  GURL url;
+  bool write_url = false;
+  controller()->edit_model()->AdjustTextForCopy(/*sel_min=*/0, &text, &url,
+                                                &write_url);
+  if (write_url && url.is_valid() && location_bar_) {
+    if (auto* browser = location_bar_->GetBrowser()) {
+      if (auto* browser_elements = BrowserElements::From(browser)) {
+        browser_elements->NotifyEvent(kBrowserViewElementId,
+                                      kOmniboxUrlCopiedEventId);
+      }
+    }
   }
   return base::ok(std::monostate());
 }

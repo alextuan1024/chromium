@@ -4,6 +4,8 @@
 
 #include "components/lookalikes/core/lookalike_url_util.h"
 
+#include <stdint.h>
+
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -12,7 +14,6 @@
 
 #include "base/check.h"
 #include "base/functional/callback.h"
-#include "base/hash/sha1.h"
 #include "base/i18n/char_iterator.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/no_destructor.h"
@@ -29,6 +30,7 @@
 #include "components/url_formatter/spoof_checks/top_domains/top_bucket_domains.h"
 #include "components/url_formatter/spoof_checks/top_domains/top_domain_util.h"
 #include "components/url_formatter/url_formatter.h"
+#include "crypto/obsolete/sha1.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/url_util.h"
 #include "third_party/icu/source/common/unicode/uchar.h"
@@ -110,7 +112,7 @@ const int kDefaultLaunchPercentageOnBeta = 50;
 // (components/url_formatter/tools/format_url.cc)
 // TODO(crbug.com/40855941): Generate skeletons of hard coded brand names in
 // Chrome initialization and remove manual adding of skeletons to this list.
-constexpr std::array<std::string_view, 2> kBrandNamesForCSQ[] = {
+constexpr ComboSquattingParams::BrandAndSkeleton kBrandNamesForCSQ[] = {
     {"adobe", "adobe"},
     {"airbnb", "airbnb"},
     {"alibaba", "alibaba"},
@@ -168,10 +170,12 @@ constexpr std::array<std::string_view, 2> kBrandNamesForCSQ[] = {
 // used to generate the matched domain, and original keywords are not needed for
 // that process. If you are adding a keyword here, you can generate its skeleton
 // using the format_url binary (components/url_formatter/tools/format_url.cc)
-constexpr std::string_view kSkeletonsOfPopularKeywordsForCSQ[] = {
-    // Security
-    "account",  "activate", "adrnin",   "coin",   "crypto",  "login", "logout",
-    "password", "secure",   "security", "signin", "signout", "wallet"};
+constexpr ComboSquattingParams::PopularKeyword
+    kSkeletonsOfPopularKeywordsForCSQ[] = {
+        // Security
+        "account", "activate", "adrnin",   "coin",   "crypto",
+        "login",   "logout",   "password", "secure", "security",
+        "signin",  "signout",  "wallet"};
 
 // Minimum length of brand to be checked for Combo Squatting.
 const size_t kMinBrandNameLengthForComboSquatting = 4;
@@ -708,7 +712,8 @@ bool IsComboSquatting(
         continue;
       }
 
-      for (auto keyword : combo_squatting_params.popular_keywords) {
+      for (const auto& entry : combo_squatting_params.popular_keywords) {
+        std::string_view keyword(entry);
         size_t keyword_pos = skeleton.find(keyword);
         if (keyword_pos == std::string::npos) {
           // Keyword not found, ignore.
@@ -1437,6 +1442,11 @@ void ResetTopBucketDomainsParamsForTesting() {
   *params = {top_bucket_domains::kTopBucketEditDistanceSkeletons};
 }
 
+std::array<uint8_t, crypto::obsolete::kSha1Size> Sha1ForHeuristicCohort(
+    std::string_view hostname) {
+  return crypto::obsolete::Sha1::Hash(hostname);
+}
+
 bool IsHeuristicEnabledForHostname(
     const reputation::SafetyTipsConfig* config_proto,
     const reputation::HeuristicLaunchConfig::Heuristic heuristic,
@@ -1446,8 +1456,8 @@ bool IsHeuristicEnabledForHostname(
   if (!config_proto) {
     return false;
   }
-  base::SHA1Digest hash =
-      base::SHA1Hash(base::as_byte_span(lookalike_etld_plus_one));
+  const std::array<uint8_t, crypto::obsolete::kSha1Size> hash =
+      Sha1ForHeuristicCohort(lookalike_etld_plus_one);
   float cohort = hash[0u] / 2.56;
   for (const reputation::HeuristicLaunchConfig& config :
        config_proto->launch_config()) {

@@ -14,7 +14,6 @@ import org.chromium.base.SysUtils;
 import org.chromium.base.TimeUtils;
 import org.chromium.build.BuildConfig;
 import org.chromium.build.annotations.NullMarked;
-import org.chromium.build.annotations.Nullable;
 import org.chromium.components.cached_flags.BooleanCachedFeatureParam;
 import org.chromium.components.cached_flags.CachedFeatureParam;
 import org.chromium.components.cached_flags.CachedFlag;
@@ -287,6 +286,7 @@ public abstract class ChromeFeatureList {
     public static final String ACTOR_LIVE_NOTIFICATION = "ActorLiveNotification";
     public static final String ACTOR_LOGIN_PERMISSIONS_UI = "ActorLoginPermissionsUi";
     public static final String ACTOR_NOTIFICATION_INTENT_ROUTING = "ActorNotificationIntentRouting";
+    public static final String ACTOR_NOTIFICATION_OPT_IN_MESSAGE = "ActorNotificationOptInMessage";
     public static final String ACTOR_SILENCE_NOTIFICATIONS_AFTER_FIRST_WORKING =
             "ActorSilenceNotificationsAfterFirstWorking";
     public static final String ACTOR_STEP_PROGRESS_NOTIFICATION = "ActorStepProgressNotification";
@@ -325,8 +325,10 @@ public abstract class ChromeFeatureList {
     public static final String ANDROID_DESKTOP_BOOKMARK_LAYOUT = "AndroidDesktopBookmarkLayout";
     public static final String ANDROID_DESKTOP_BOOKMARK_POPUP = "AndroidDesktopBookmarkPopup";
     public static final String ANDROID_DESKTOP_HISTORY_LAYOUT = "AndroidDesktopHistoryLayout";
+    public static final String ANDROID_DESKTOP_WEB_UI_DOWNLOADS = "AndroidDesktopWebUiDownloads";
     public static final String ANDROID_DESKTOP_WEB_UI_HISTORY = "AndroidDesktopWebUiHistory";
     public static final String ANDROID_DEVICE_SIGNALS_DISCLAIMER = "AndroidDeviceSignalsDisclaimer";
+    public static final String ANDROID_DEV_TOOLS_DOCKING = "AndroidDevToolsDocking";
     public static final String ANDROID_ELEGANT_TEXT_HEIGHT = "AndroidElegantTextHeight";
     public static final String ANDROID_FIRST_RUN_LAUNCH_BOUNDS = "AndroidFirstRunLaunchBounds";
     public static final String ANDROID_FRE_LAYOUT_UPDATE = "AndroidFreLayoutUpdate";
@@ -345,15 +347,16 @@ public abstract class ChromeFeatureList {
     public static final String ANDROID_OPEN_INCOGNITO_AS_WINDOW_RESTRICTIONS =
             "AndroidOpenIncognitoAsWindowRestrictions";
     public static final String ANDROID_PAGE_INFO_AS_APP_MENU_ITEM = "AndroidPageInfoAsAppMenuItem";
+    public static final String ANDROID_PREWARM_PLURAL_RULES = "AndroidPrewarmPluralRules";
     public static final String ANDROID_PROGRESS_BAR_CANCEL_ON_WINDOW_INVISIBLE =
             "AndroidProgressBarCancelOnWindowInvisible";
     public static final String ANDROID_PROGRESS_BAR_VISUAL_UPDATE =
             "AndroidProgressBarVisualUpdate";
+    public static final String ANDROID_RESTORE_ON_STARTUP_POLICY = "AndroidRestoreOnStartupPolicy";
     public static final String ANDROID_SAVE_CARD_NON_BLOCKING_DIALOG =
             "AndroidSaveCardNonBlockingDialog";
     public static final String ANDROID_SETTINGS_URL = "AndroidSettingsUrl";
     public static final String ANDROID_SET_GOOGLE_ACCOUNT_IN_HELP = "AndroidSetGoogleAccountInHelp";
-    public static final String ANDROID_STARTUP_IMPROVEMENTS = "AndroidStartupImprovements";
     // TODO(crbug.com/427496366): Remove once internal clank reference in
     // ChromeDataSharingUIDelegatePTTest is removed.
     public static final String ANDROID_SURFACE_COLOR_UPDATE = "AndroidSurfaceColorUpdate";
@@ -368,13 +371,13 @@ public abstract class ChromeFeatureList {
     public static final String ANDROID_TAB_SKIP_SAVE_TABS_TASK_KILLSWITCH =
             "AndroidTabSkipSaveTabsTaskKillswitch";
     public static final String ANDROID_TAB_UI_REFACTOR = "AndroidTabUiRefactor";
-    public static final String ANDROID_THEME_MODULE = "AndroidThemeModule";
     public static final String ANDROID_THEME_RESOURCE_PROVIDER = "AndroidThemeResourceProvider";
     public static final String ANDROID_TIPS_NOTIFICATIONS = "AndroidTipsNotifications";
     public static final String ANDROID_TIPS_NOTIFICATIONS_V2 = "AndroidTipsNotificationsV2";
     public static final String ANDROID_TOOLBAR_CAPTURE_ON_DESKTOP =
             "AndroidToolbarCaptureOnDesktop";
     public static final String ANDROID_VERTICAL_TABS = "AndroidVerticalTabs";
+    public static final String ANDROID_WEB_UI_TAB_GROUPS_PANE = "AndroidWebUiTabGroupsPane";
     public static final String ANDROID_WINDOW_MANAGEMENT_WEB_API = "AndroidWindowManagementWebApi";
     public static final String ANDROID_XR_IMMERSIVE_PLAYER = "AndroidXrImmersivePlayer";
     public static final String ANDROID_XR_USES_SURFACE_CONTROL = "AndroidXRUsesSurfaceControl";
@@ -424,7 +427,6 @@ public abstract class ChromeFeatureList {
             "AutofillAndroidKeyboardAccessoryDynamicPositioning";
     public static final String AUTOFILL_ANDROID_KEYBOARD_ACCESSORY_HOVER_PREVIEW =
             "AutofillAndroidKeyboardAccessoryHoverPreview";
-    public static final String AUTOFILL_AT_MEMORY = "AutofillAtMemory";
     public static final String AUTOFILL_CARD_SCANNING_BUGFIXES = "AutofillCardScanningBugfixes";
     public static final String AUTOFILL_ENABLE_AI_BASED_AMOUNT_EXTRACTION =
             "AutofillEnableAiBasedAmountExtraction";
@@ -465,13 +467,13 @@ public abstract class ChromeFeatureList {
             "BackGestureReflectsDesktopBehavior";
     public static final String BLOCK_INTENTS_WHILE_LOCKED = "BlockIntentsWhileLocked";
     public static final String BOOKMARKS_BAR_CONTEXT_MENU = "BookmarksBarContextMenu";
+    public static final String BOOKMARKS_BAR_CUT_COPY_PASTE = "BookmarksBarCutCopyPaste";
     public static final String BOOKMARKS_BAR_NTP = "BookmarksBarNTP";
     public static final String BOOKMARK_PANE_ANDROID = "BookmarkPaneAndroid";
     public static final String BOOKMARK_WIDGET_V2 = "BookmarkWidgetV2";
     public static final String BOTTOM_CONTROLS_JANK_IMPROVEMENT = "BottomControlsJankImprovement";
     public static final String BOTTOM_SHEET_AS_BROWSER_CONTROLS = "BottomSheetAsBrowserControls";
     public static final String BOTTOM_SHEET_ON_DESKTOP_WINDOWING = "BottomSheetOnDesktopWindowing";
-    public static final String BROWSER_CONTROLS_DEBUGGING = "BrowserControlsDebugging";
     public static final String BROWSER_CONTROLS_EARLY_RESIZE = "BrowserControlsEarlyResize";
     public static final String BROWSER_CONTROLS_EXTRA_HIDE_GESTURES =
             "BrowserControlsExtraHideGestures";
@@ -529,24 +531,24 @@ public abstract class ChromeFeatureList {
     public static final String CCT_RESIZABLE_FOR_THIRD_PARTIES = "CCTResizableForThirdParties";
     public static final String CCT_TAB_MODAL_DIALOG = "CCTTabModalDialog";
     public static final String CCT_TAB_RESUMPTION = "CctTabResumption";
+    public static final String CCT_VERIFY_SESSION_CALLER_UID = "CCTVerifySessionCallerUid";
     public static final String CHANGE_UNFOCUSED_PRIORITY = "ChangeUnfocusedPriority";
+    public static final String CHOICE_ENGINE_DSE_ACTUATION = "ChoiceEngineDseActuation";
     public static final String CHOICE_ENGINE_STATUS_REPORTING = "ChoiceEngineStatusReporting";
     public static final String CHROME_NATIVE_URL_OVERRIDING = "ChromeNativeUrlOverriding";
     public static final String CHROME_SEARCH_ONLY_CLAY_SCOPE = "ChromeSearchOnlyClayScope";
     public static final String CHROME_SURVEY_NEXT_ANDROID = "ChromeSurveyNextAndroid";
     public static final String CLAMP_AUTOMOTIVE_SCALING = "ClampAutomotiveScaling";
+    public static final String CLANK_BUBBLES = "ClankBubbles";
     public static final String CLANK_DEFAULT_SEARCH_API = "ClankDefaultSearchApi";
     public static final String CLANK_GLIC_CONTEXT_MENU = "ClankGlicContextMenu";
     public static final String CLANK_OMNIBOX_MINIMIZATION = "ClankOmniboxMinimization";
     public static final String CLANK_STARTUP_LATENCY_INJECTION = "ClankStartupLatencyInjection";
     public static final String CLANK_STARTUP_TAB_OPTIMIZATIONS = "ClankStartupTabOptimizations";
-    public static final String CLANK_WHATS_NEW = "ClankWhatsNew";
     public static final String CLEAR_INTENT_WHEN_RECREATED = "ClearIntentWhenRecreated";
     public static final String COMMAND_LINE_ON_NON_ROOTED = "CommandLineOnNonRooted";
     public static final String COMMERCE_MERCHANT_VIEWER = "CommerceMerchantViewer";
     public static final String COMPOSITOR_VIEW_REMEASURE_FIX = "CompositorViewRemeasureFix";
-    public static final String COMPOSITOR_VIEW_SHRINK_WHEN_KEYBOARD_HIDDEN =
-            "CompositorViewShrinkWhenKeyboardHidden";
     public static final String CONTENT_CAPTURE_SEND_METADATA_FOR_DATA_SHARE =
             "ContentCaptureSendMetadataForDataShare";
     public static final String CONTEXTUAL_PAGE_ACTIONS = "ContextualPageActions";
@@ -574,6 +576,8 @@ public abstract class ChromeFeatureList {
             "CrossDevicePrefTrackerExtraLogs";
     public static final String CROSS_DEVICE_TAB_PANE_ANDROID = "CrossDeviceTabPaneAndroid";
     public static final String CROSS_DEVICE_TASK_HANDOFF = "CrossDeviceTaskHandoff";
+    public static final String CROSS_DEVICE_TASK_HANDOFF_PROPAGATE_FORM_FIELDS =
+            "CrossDeviceTaskHandoffPropagateFormFields";
     public static final String CROSS_DEVICE_THEME_TRACKER = "CrossDeviceThemeTracker";
     public static final String CROSS_WINDOW_TAB_GROUP_OPERATIONS = "CrossWindowTabGroupOperations";
     public static final String DARKEN_WEBSITES_CHECKBOX_IN_THEMES_SETTING =
@@ -585,11 +589,13 @@ public abstract class ChromeFeatureList {
     public static final String DATA_SHARING_JOIN_ONLY = "DataSharingJoinOnly";
     public static final String DBD_PASSWORD_REMOVAL_ON_ANDROID = "DbdPasswordRemovalOnAndroid";
     public static final String DEBUG_TOOLBAR_POSITIONING = "DebugToolbarPositioning";
-    public static final String DEFAULT_BROWSER_PROMO_ENTRY_POINT = "DefaultBrowserPromoEntryPoint";
-    public static final String DEFAULT_BROWSER_PROMO_FRE = "DefaultBrowserPromoFre";
+    public static final String DEDUPE_MEDIA_ROUTER_SESSION_REGISTRATION =
+            "DedupeMediaRouterSessionRegistration";
     public static final String DEFER_ARCHIVED_TAB_MODEL_CREATION = "DeferArchivedTabModelCreation";
     public static final String DEFER_DETACHED_NATIVE_PAGE_FREEZE = "DeferDetachedNativePageFreeze";
     public static final String DEFER_NAVIGATION_STATE_CHANGED = "DeferNavigationStateChanged";
+    public static final String DENSITY_CHANGE_RECREATION_RACE_FIX =
+            "DensityChangeRecreationRaceFix";
     public static final String DESKTOP_ANDROID_LINK_CAPTURING = "DesktopAndroidLinkCapturing";
     public static final String DESKTOP_ANDROID_TWA_DELETE_BROWSER_DATA =
             "DesktopAndroidTWADeleteBrowserData";
@@ -598,6 +604,7 @@ public abstract class ChromeFeatureList {
             "DesktopAndroidTWADisclosuresHelpLink";
     public static final String DESKTOP_ANDROID_WEB_APP_HEADER_APP_NAME =
             "DesktopAndroidWebAppHeaderAppName";
+    public static final String DESTROY_ORPHANED_REPARENTING_TABS = "DestroyOrphanedReparentingTabs";
     public static final String DETAILED_LANGUAGE_SETTINGS = "DetailedLanguageSettings";
     public static final String DEVICE_REAUTH_REFACTOR = "DeviceReauthRefactor";
     public static final String DISABLE_GRID_TAB_SWITCHER = "DisableGridTabSwitcher";
@@ -612,12 +619,15 @@ public abstract class ChromeFeatureList {
     public static final String DRAW_CUTOUT_EDGE_TO_EDGE = "DrawCutoutEdgeToEdge";
     public static final String EDGE_TO_EDGE_AUTOMOTIVE = "EdgeToEdgeAutomotive";
     public static final String EDGE_TO_EDGE_BOTTOM_CHIN = "EdgeToEdgeBottomChin";
-    public static final String EDGE_TO_EDGE_EVERYWHERE = "EdgeToEdgeEverywhere";
+    public static final String EDGE_TO_EDGE_EVERYWHERE_FULL_ROLLOUT =
+            "EdgeToEdgeEverywhereFullRollout";
     public static final String EDGE_TO_EDGE_EXTRA_LOGS = "EdgeToEdgeExtraLogs";
     public static final String EDGE_TO_EDGE_MONITOR_CONFIGURATIONS =
             "EdgeToEdgeMonitorConfigurations";
     public static final String EDGE_TO_EDGE_TABLET = "EdgeToEdgeTablet";
     public static final String EDGE_TO_EDGE_TOP_INSET = "EdgeToEdgeTopInset";
+    public static final String EDGE_TO_EDGE_TOP_PAGE_COLOR_SAMPLING =
+            "EdgeToEdgeTopPageColorSampling";
     public static final String EDGE_TO_EDGE_USE_BACKUP_NAVBAR_INSETS =
             "EdgeToEdgeUseBackupNavbarInsets";
     public static final String EMAIL_VERIFICATION_PROTOCOL = "EmailVerificationProtocol";
@@ -660,6 +670,7 @@ public abstract class ChromeFeatureList {
             "FeedNullItemAnimatorOnScrollRestore";
     public static final String FILLING_PASSWORDS_FROM_ANY_ORIGIN = "FillingPasswordsFromAnyOrigin";
     public static final String FIX_TOOLBAR_HAIRLINE_REGRESSION = "FixToolbarHairlineRegression";
+    public static final String FLOATING_PILL_LAYER = "FloatingPillLayer";
     public static final String FLYOUT_IN_BOOKMARKS_BAR = "FlyoutInBookmarksBar";
     public static final String FORCE_TRANSLUCENT_NOTIFICATION_TRAMPOLINE =
             "ForceTranslucentNotificationTrampoline";
@@ -672,15 +683,14 @@ public abstract class ChromeFeatureList {
             "FullscreenVideoPictureInPicture";
     public static final String GESTURE_USER_EDUCATION_BACK_SWIPE = "GestureUserEducationBackSwipe";
     public static final String GLIC = "Glic";
+    public static final String GLIC_ACTIVITY_HUB = "GlicActivityHub";
     public static final String GLIC_ANDROID_TABLET = "GlicAndroidTablet";
     public static final String GLIC_BACKGROUND_ACTUATION = "GlicBackgroundActuation";
     public static final String GLIC_BACKGROUND_ACTUATION_TAB_GROUP_SYNC =
             "GlicBackgroundActuationTabGroupSync";
     public static final String GLIC_BACKGROUND_TRIGGERING = "GlicBackgroundTriggering";
+    public static final String GLIC_CAMERA_SETTING = "GlicCameraSetting";
     public static final String GLIC_NATIVE_FRE_ANDROID = "GlicNativeFreAndroid";
-    public static final String GLIC_NO_WEBVIEW = "GlicNoWebview";
-    public static final String GLIC_SHARE_IMAGE = "GlicShareImage";
-    public static final String GLIC_VOICE = "GlicVoice";
     public static final String GMSCORE_BIND_SERVICE_OPTIMIZATION = "GmsCoreBindServiceOptimization";
     public static final String GMS_CORE_ULP = "GmsCoreUlp";
     // TODO(crbug.com/427271320): Remove once internal clank reference in
@@ -695,6 +705,9 @@ public abstract class ChromeFeatureList {
     public static final String HOME_BUTTON_REMOVAL = "HomeButtonRemoval";
     public static final String HTTPS_FIRST_BALANCED_MODE = "HttpsFirstBalancedMode";
     public static final String HTTPS_FIRST_DIALOG_UI = "HttpsFirstDialogUi";
+    public static final String HTTPS_UPGRADES_EXPLICIT_HTTP_OPT_OUT =
+            "HttpsUpgradesExplicitHttpOptOut";
+    public static final String IGNORE_NEW_INTENTS_DURING_STARTUP = "IgnoreNewIntentsDuringStartup";
     public static final String INCOGNITO_AS_WINDOW_FULL_SCREEN = "IncognitoAsWindowFullScreen";
     public static final String INCOGNITO_MODE_FORCED_ANDROID = "IncognitoModeForcedAndroid";
     public static final String INCOGNITO_SCREENSHOT = "IncognitoScreenshot";
@@ -704,6 +717,7 @@ public abstract class ChromeFeatureList {
     public static final String IN_APP_UPDATE_FLOW = "InAppUpdateFlow";
     public static final String IN_APP_WINDOW_MANAGER_DEPRECATION = "InAppWindowManagerDeprecation";
     public static final String IPH_BOOKMARK_BAR_VISIBILITY = "IPH_BookmarkBarVisibility";
+    public static final String IPH_NTP_FUSEBOX_ANIMATION = "IPH_NtpFuseboxAnimation";
     public static final String KEYBOARD_ESC_BACK_NAVIGATION = "KeyboardEscBackNavigation";
     public static final String LENS_BYPASS_COMPRESSION_FOR_C2PA = "LensBypassCompressionForC2pa";
     public static final String LENS_OVERLAY_ANDROID = "LensOverlayAndroid";
@@ -722,9 +736,10 @@ public abstract class ChromeFeatureList {
     public static final String LOOKALIKE_NAVIGATION_URL_SUGGESTIONS_UI =
             "LookalikeUrlNavigationSuggestionsUI";
     public static final String LOW_END_MEMORY_EXPERIMENT = BaseFeatures.LOW_END_MEMORY_EXPERIMENT;
-    public static final String MALICIOUS_APK_DOWNLOAD_CHECK = "MaliciousApkDownloadCheck";
     public static final String MAYLAUNCHURL_USES_SEPARATE_STORAGE_PARTITION =
             "MayLaunchUrlUsesSeparateStoragePartition";
+    public static final String MEDIA_CAPTURE_DEFER_BRING_TAB_TO_FRONT =
+            "MediaCaptureDeferBringTabToFront";
     public static final String MEDIA_CAPTURE_NOTIFICATION_REFRESH_MEDIA_TYPES =
             "MediaCaptureNotificationRefreshMediaTypes";
     public static final String MIGRATE_MANAGEMENT_TO_WEBUI_ON_MOBILE =
@@ -745,15 +760,17 @@ public abstract class ChromeFeatureList {
     public static final String NTP_AURORA = "NtpAurora";
     public static final String NTP_AURORA_V2 = "NtpAuroraV2";
     public static final String NTP_CUSTOMIZE_WEBUI_ANDROID = "NtpCustomizeWebUiAndroid";
-    public static final String NTP_VISION = "NtpVision";
+    public static final String OFFLOAD_STARTUP_SETTINGS_OBSERVERS =
+            "OffloadStartupSettingsObservers";
     public static final String OMAHA_MIN_SDK_VERSION_ANDROID = "OmahaMinSdkVersionAndroid";
     public static final String OMNIBOX_CACHE_SUGGESTION_RESOURCES =
             "OmniboxCacheSuggestionResources";
+    public static final String OMNIBOX_FUSEBOX_USER_ED_TAB_PICKER_HEADER =
+            "OmniboxFuseboxUserEdTabPickerHeader";
     public static final String ONE_STEP_AIM_ACCESS = "OneStepAimAccess";
     public static final String ON_DEMAND_BACKGROUND_TAB_CONTEXT_CAPTURE_OPTIMIZATION =
             "OnDemandBackgroundTabContextCaptureOptimization";
     public static final String ON_STARTUP_SETTINGS_UI_DESKTOP = "OnStartupSettingsUiDesktop";
-    public static final String ON_STARTUP_WINDOW_POLICY = "OnStartupWindowPolicy";
     public static final String OPEN_DOWNLOAD_IN_FILES_APP_IF_NO_HANDLER_FOUND =
             "OpenDownloadInFilesAppIfNoHandlerFound";
     public static final String OPEN_DOWNLOAD_IN_NEW_TAB = "OpenDownloadInNewTab";
@@ -763,6 +780,10 @@ public abstract class ChromeFeatureList {
             "PageInfoAboutThisSiteMoreLangs";
     public static final String PAINT_PREVIEW_DEMO = "PaintPreviewDemo";
     public static final String PARTNER_CUSTOMIZATIONS_UMA = "PartnerCustomizationsUma";
+    public static final String PASSWORD_SAVE_IN_CONTEXT_ERROR_RESOLUTION =
+            "PasswordSaveInContextErrorResolution";
+    public static final String PASSWORD_STORE_ANDROID_BACKEND_PAGED_READS =
+            "PasswordStoreAndroidBackendPagedReads";
     public static final String PDF_LAUNCHER_ACTIVITY = "PdfLauncherActivity";
     public static final String PDF_REUSE_FRAGMENT = "PdfReuseFragment";
     public static final String PERMISSION_DEDICATED_CPSS_SETTING_ANDROID =
@@ -776,7 +797,6 @@ public abstract class ChromeFeatureList {
             "PrepopulatedEnginesShadowVariants";
     public static final String PRERENDER2 = "Prerender2";
     public static final String PRICE_ANNOTATIONS = "PriceAnnotations";
-    public static final String PRICE_CHANGE_MODULE = "PriceChangeModule";
     public static final String PRINT_FALLBACK_TO_PRIMARY_MAIN_FRAME =
             "PrintFallbackToPrimaryMainFrame";
     public static final String PRINT_SELECTION_MENU = "PrintSelectionMenu";
@@ -785,8 +805,6 @@ public abstract class ChromeFeatureList {
     public static final String PROTECT_RECENTLY_VISIBLE_TAB = "ProtectRecentlyVisibleTab";
     public static final String PUSH_MESSAGING_DISALLOW_SENDER_IDS =
             "PushMessagingDisallowSenderIDs";
-    public static final String PWA_RESTORE_UI = "PwaRestoreUi";
-    public static final String PWA_RESTORE_UI_AT_STARTUP = "PwaRestoreUiAtStartup";
     public static final String QUEUED_COMPOSITOR_WEB_CONTENTS_UPDATES =
             "QueuedCompositorWebContentsUpdates";
     public static final String QUIET_NOTIFICATION_PROMPTS = "QuietNotificationPrompts";
@@ -794,6 +812,12 @@ public abstract class ChromeFeatureList {
     public static final String READALOUD_IPH_MENU_BUTTON_HIGHLIGHT_CCT =
             "ReadAloudIPHMenuButtonHighlightCCT";
     public static final String READER_MODE_CPA_REENTRY = "ReaderModeCpaReentry";
+    public static final String READER_MODE_CPA_SNOOZE_POLICY = "ReaderModeCpaSnoozePolicy";
+    public static final String READER_MODE_DELAY_BOTTOM_SHEET_PEEK =
+            "ReaderModeDelayBottomSheetPeek";
+    public static final String READER_MODE_TOGGLE_LINKS = "ReaderModeToggleLinks";
+    public static final String RECOVER_FROM_UNCREATABLE_NATIVE_PAGE =
+            "RecoverFromUncreatableNativePage";
     public static final String REENGAGEMENT_NOTIFICATION = "ReengagementNotification";
     public static final String REMOVE_EXTRA_HEADERS_ON_CROSS_ORIGIN_REDIRECT =
             "RemoveExtraHeadersOnCrossOriginRedirect";
@@ -813,7 +837,6 @@ public abstract class ChromeFeatureList {
             "SafetyHubUnifiedPasswordsModule";
     public static final String SAFETY_HUB_WEAK_AND_REUSED_PASSWORDS =
             "SafetyHubWeakAndReusedPasswords";
-    public static final String SAFE_BROWSING_DELAYED_WARNINGS = "SafeBrowsingDelayedWarnings";
     public static final String SAFE_BROWSING_EXTENDED_REPORTING_REMOVE_PREF_DEPENDENCY =
             "ExtendedReportingRemovePrefDependency";
     public static final String SCHEDULE_WINDOW_CLEANING = "ScheduleWindowCleaning";
@@ -843,6 +866,7 @@ public abstract class ChromeFeatureList {
             "SettingsSearchCollapsibleSearchBox";
     public static final String SHARE_CUSTOM_ACTIONS_IN_CCT = "ShareCustomActionsInCCT";
     public static final String SHOW_BLOCKED_SENSITIVE_DOWNLOAD = "ShowBlockedSensitiveDownload";
+    public static final String SHOW_BOTTOM_CHIN_ON_SMALL_TABLETS = "ShowBottomChinOnSmallTablets";
     public static final String SHOW_DOWNLOAD_SCANNING_STATE = "ShowDownloadScanningState";
     public static final String SHOW_TAB_LIST_ANIMATIONS = "ShowTabListAnimations";
     public static final String SHOW_WARNINGS_FOR_SUSPICIOUS_NOTIFICATIONS =
@@ -864,7 +888,7 @@ public abstract class ChromeFeatureList {
     public static final String SUGGESTION_ANSWERS_COLOR_REVERSE = "SuggestionAnswersColorReverse";
     public static final String SUPPRESS_ACCESSIBILITY_ON_DEFERRED_CONTENT_VIEW =
             "SuppressAccessibilityOnDeferredContentView";
-    public static final String SYNC_RESTORE_ON_STARTUP_PREF = "SyncRestoreOnStartupPref";
+    public static final String SYNC_CROSS_DEVICE_14_DAY_EXPIRY = "SyncCrossDevice14DayExpiry";
     public static final String SYNC_TRUSTED_VAULT_ERROR_MESSAGE_DURATION =
             "SyncTrustedVaultErrorMessageDuration";
     public static final String TABBED_CCT_IF_ALLOWED_BY_EMBEDDER = "TabbedCctIfAllowedByEmbedder";
@@ -878,6 +902,7 @@ public abstract class ChromeFeatureList {
             "TabBottomSheetSmoothKeyboardResize";
     public static final String TAB_CLOSURE_COMMITTED_METHOD_REFACTOR =
             "TabClosureCommittedMethodRefactor";
+    public static final String TAB_COPY_LINKS = "TabCopyLinks";
     public static final String TAB_GROUP_ACTIONS_SUBMENUS = "TabGroupActionsSubmenus";
     public static final String TAB_GROUP_CONTEXT_MENU_LIVE_TITLE_UPDATE =
             "TabGroupContextMenuLiveTitleUpdate";
@@ -886,8 +911,6 @@ public abstract class ChromeFeatureList {
     public static final String TAB_STATE_ATTRIBUTES_MARK_DIRTY_EAGERLY =
             "TabStateAttributesMarkDirtyEagerly";
     public static final String TAB_STORAGE_SQLITE_PROTOTYPE = "TabStorageSqlitePrototype";
-    public static final String TAB_STRIP_HEIGHT_TRANSITION_GLITCH_FIX =
-            "TabStripHeightTransitionGlitchFix";
     public static final String TAB_STRIP_LAYOUT_TRANSITION_DEBOUNCE_FIX =
             "TabStripLayoutTransitionDebounceFix";
     public static final String TAB_STRIP_LINK_DRAG_DROP = "TabStripLinkDragDrop";
@@ -915,9 +938,10 @@ public abstract class ChromeFeatureList {
     public static final String TOOLBAR_PROGRESS_BAR_REFACTOR = "ToolbarProgressBarRefactor";
     public static final String TOOLBAR_SCROLL_ABLATION = "AndroidToolbarScrollAblation";
     public static final String TOOLBAR_SNAPSHOT_REFACTOR = "ToolbarSnapshotRefactor";
-    public static final String TOOLBAR_TABLET_RESIZE_REFACTOR = "ToolbarTabletResizeRefactor";
     public static final String TOP_TOOLBAR_SCENE_LAYER_SKIP_UPDATE_ON_PROGRESS =
             "TopToolbarSceneLayerSkipUpdateOnProgress";
+    public static final String TOUCH_TO_FILL_PASSWORD_INPUT_PROTECTION =
+            "TouchToFillPasswordInputProtection";
     public static final String TOUCH_TO_SEARCH_CALLOUT = "TouchToSearchCallout";
     public static final String TRIM_MEMORY_BACKGROUND_IS_SEVERE = "TrimMemoryBackgroundIsSevere";
     public static final String TRUSTED_VAULT_REFRESH_STALE_PRE_ENROLLMENT_KEY =
@@ -950,7 +974,6 @@ public abstract class ChromeFeatureList {
     public static final String USE_WEB_UI_BOOKMARKS_ANDROID = "UseWebUiBookmarksAndroid";
     public static final String USE_WEB_UI_NTP_3P_DSE = "UseWebUiNtp3PDSE";
     public static final String USE_WEB_UI_NTP_ANDROID = "UseWebUiNtpAndroid";
-    public static final String VERIFY_QWACS = "VerifyQWACs";
     public static final String VERIFY_STARTUP_SIGNIN_STATE = "VerifyStartupSigninState";
     public static final String VIRTUAL_KEYBOARD_LIVE_HEIGHT_ONCE_SETTLED =
             "VirtualKeyboardLiveHeightOnceSettled";
@@ -964,33 +987,12 @@ public abstract class ChromeFeatureList {
     public static final String WEB_APP_NAVIGATION_BAR_THEME_COLOR = "WebAppNavigationBarThemeColor";
     public static final String WEB_APP_SHORT_EDGES_CUTOUT_MODE = "WebAppShortEdgesCutoutMode";
     public static final String WEB_OTP_CROSS_DEVICE_SIMPLE_STRING = "WebOtpCrossDeviceSimpleString";
-    public static final String WEB_UI_ANDROID_THEMING = "WebUiAndroidTheming";
     public static final String WIDE_SCREEN_FEED_FOR_FOLDABLES = "WideScreenFeedForFoldables";
     public static final String XPLAT_SYNCED_SETUP_THEMES = "XplatSyncedSetupThemes";
     public static final String XSURFACE_METRICS_REPORTING = "XsurfaceMetricsReporting";
 
     // keep-sorted end
     // LINT.ThenChange(//chrome/browser/flags/android/chrome_feature_list.cc:FeaturesExposedToJava)
-
-    /**
-     * This map contains each flag's default value in tests, which is previously a CachedFlag's
-     * defaultValueInTests. This is what gets returned when you run {@link
-     * ChromeFeatureList#isEnabled(String)} in test builds. It should be in sync with the
-     * fieldtrial_testing_config.json.
-     */
-    static final @Nullable Map<String, Boolean> sFlagsDefaultValuesInTests =
-            !BuildConfig.IS_FOR_TEST
-                    ? null
-                    : Map.ofEntries(
-                            Map.entry(ACCOUNT_FOR_SUPPRESSED_KEYBOARD_INSETS, true),
-                            Map.entry(ANDROID_THEME_MODULE, true),
-                            Map.entry(ANDROID_THEME_RESOURCE_PROVIDER, false),
-                            Map.entry(AVOID_TASK_TRAMPOLINES, true),
-                            Map.entry(DEVICE_REAUTH_REFACTOR, true),
-                            Map.entry(GMSCORE_BIND_SERVICE_OPTIMIZATION, true),
-                            Map.entry(NTP_AURORA, true),
-                            Map.entry(NTP_AURORA_V2, true),
-                            Map.entry(UNIVERSAL_KEYBOARD_HANDLING, true));
 
     // keep-sorted start group_prefixes=["public static final CachedFlag"]
     public static final CachedFlag sAccountPickerDialog =
@@ -1002,7 +1004,10 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sAllocInstanceIdIncreasedDefaultRange =
             newCachedFlag(ALLOC_INSTANCE_ID_INCREASED_DEFAULT_RANGE, /* defaultValue= */ true);
     public static final CachedFlag sAndroidAdaptiveUiTransitions =
-            newCachedFlag(ANDROID_ADAPTIVE_UI_TRANSITIONS, /* defaultValue= */ false);
+            newCachedFlag(
+                    ANDROID_ADAPTIVE_UI_TRANSITIONS,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sAndroidAnimatedProgressBarInBrowser =
             newCachedFlag(ANDROID_ANIMATED_PROGRESS_BAR_IN_BROWSER, /* defaultValue= */ false);
     public static final CachedFlag sAndroidApb144Patch1 = newCachedFlag(APB144_PATCH1, true);
@@ -1027,6 +1032,8 @@ public abstract class ChromeFeatureList {
             newCachedFlag(ANDROID_AUTO_PROJECTED, false);
     public static final CachedFlag sAndroidBottomBar =
             newCachedFlag(ANDROID_BOTTOM_BAR, false, /* defaultValueInTests= */ true);
+    public static final CachedFlag sAndroidDesktopWebUiDownloads =
+            newCachedFlag(ANDROID_DESKTOP_WEB_UI_DOWNLOADS, /* defaultValue= */ false);
     public static final CachedFlag sAndroidDesktopWebUiHistory =
             newCachedFlag(
                     ANDROID_DESKTOP_WEB_UI_HISTORY,
@@ -1044,6 +1051,11 @@ public abstract class ChromeFeatureList {
             newCachedFlag(ANDROID_OPEN_INCOGNITO_AS_WINDOW_RESTRICTIONS, true);
     public static final CachedFlag sAndroidPageInfoAsAppMenuItem =
             newCachedFlag(ANDROID_PAGE_INFO_AS_APP_MENU_ITEM, true);
+    public static final CachedFlag sAndroidPrewarmPluralRules =
+            newCachedFlag(
+                    ANDROID_PREWARM_PLURAL_RULES,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sAndroidProgressBarCancelOnWindowInvisible =
             newCachedFlag(
                     ANDROID_PROGRESS_BAR_CANCEL_ON_WINDOW_INVISIBLE,
@@ -1054,8 +1066,8 @@ public abstract class ChromeFeatureList {
                     ANDROID_PROGRESS_BAR_VISUAL_UPDATE,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ false);
-    public static final CachedFlag sAndroidStartupImprovements =
-            newCachedFlag(ANDROID_STARTUP_IMPROVEMENTS, /* defaultValue= */ true);
+    public static final CachedFlag sAndroidRestoreOnStartupPolicy =
+            newCachedFlag(ANDROID_RESTORE_ON_STARTUP_POLICY, /* defaultValue= */ false);
     public static final CachedFlag sAndroidTabDeclutterDedupeTabIdsKillSwitch =
             newCachedFlag(ANDROID_TAB_DECLUTTER_DEDUPE_TAB_IDS_KILL_SWITCH, true);
     public static final CachedFlag sAndroidTabPersistentStoreActiveTabPrefs =
@@ -1074,13 +1086,10 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sAndroidVerticalTabs =
             newCachedFlag(
                     ANDROID_VERTICAL_TABS,
-                    /* defaultValue= */ false,
+                    /* defaultValue= */ BuildConfig.IS_DESKTOP_ANDROID,
                     /* defaultValueInTests= */ true);
     public static final CachedFlag sAndroidWindowManagementWebApi =
-            newCachedFlag(
-                    ANDROID_WINDOW_MANAGEMENT_WEB_API,
-                    /* defaultValue= */ false,
-                    /* defaultValueInTests= */ true);
+            newCachedFlag(ANDROID_WINDOW_MANAGEMENT_WEB_API, true);
     public static final CachedFlag sAndroidXrImmersivePlayer =
             newCachedFlag(ANDROID_XR_IMMERSIVE_PLAYER, false);
     public static final CachedFlag sAppSpecificHistory = newCachedFlag(APP_SPECIFIC_HISTORY, true);
@@ -1123,8 +1132,6 @@ public abstract class ChromeFeatureList {
             newCachedFlag(BOTTOM_SHEET_AS_BROWSER_CONTROLS, true);
     public static final CachedFlag sBottomSheetOnDesktopWindowing =
             newCachedFlag(BOTTOM_SHEET_ON_DESKTOP_WINDOWING, /* defaultValue= */ true);
-    public static final CachedFlag sBrowserControlsDebugging =
-            newCachedFlag(BROWSER_CONTROLS_DEBUGGING, false);
     public static final CachedFlag sBrowserControlsHidingToken =
             newCachedFlag(BROWSER_CONTROLS_HIDING_TOKEN, /* defaultValue= */ true);
     public static final CachedFlag sBrowserControlsLockoutDuration =
@@ -1148,7 +1155,10 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sCctDestroyTabWhenModelIsEmpty =
             newCachedFlag(CCT_DESTROY_TAB_WHEN_MODEL_IS_EMPTY, true);
     public static final CachedFlag sCctEarlyInitPowerManager =
-            newCachedFlag(CCT_EARLY_INIT_POWER_MANAGER, false);
+            newCachedFlag(
+                    CCT_EARLY_INIT_POWER_MANAGER,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sCctFreInSameTask = newCachedFlag(CCT_FRE_IN_SAME_TASK, true);
     public static final CachedFlag sCctGoogleBottomBar =
             newCachedFlag(
@@ -1179,15 +1189,23 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sCctResetTimeoutAllowed =
             newCachedFlag(CCT_RESET_TIMEOUT_ALLOWED, true);
     public static final CachedFlag sCctResetTimeoutSkipConfigurationChanges =
-            newCachedFlag(CCT_RESET_TIMEOUT_SKIP_CONFIGURATION_CHANGES, false);
+            newCachedFlag(
+                    CCT_RESET_TIMEOUT_SKIP_CONFIGURATION_CHANGES,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sCctResizableForThirdParties =
             newCachedFlag(CCT_RESIZABLE_FOR_THIRD_PARTIES, true);
     public static final CachedFlag sCctTabModalDialog = newCachedFlag(CCT_TAB_MODAL_DIALOG, true);
     public static final CachedFlag sCctTabResumption = newCachedFlag(CCT_TAB_RESUMPTION, false);
+    public static final CachedFlag sCctVerifySessionCallerUid =
+            newCachedFlag(CCT_VERIFY_SESSION_CALLER_UID, true);
+    public static final CachedFlag sChoiceEngineDseActuation =
+            newCachedFlag(CHOICE_ENGINE_DSE_ACTUATION, false);
     public static final CachedFlag sChromeNativeUrlOverriding =
             newCachedFlag(CHROME_NATIVE_URL_OVERRIDING, BuildConfig.IS_DESKTOP_ANDROID);
     public static final CachedFlag sClampAutomotiveScaling =
             newCachedFlag(CLAMP_AUTOMOTIVE_SCALING, true);
+    public static final CachedFlag sClankBubbles = newCachedFlag(CLANK_BUBBLES, false);
     public static final CachedFlag sClankOmniboxMinimization =
             newCachedFlag(CLANK_OMNIBOX_MINIMIZATION, false);
     public static final CachedFlag sClankStartupLatencyInjection =
@@ -1203,8 +1221,6 @@ public abstract class ChromeFeatureList {
             newCachedFlag(COMMAND_LINE_ON_NON_ROOTED, false);
     public static final CachedFlag sCompositorViewRemeasureFix =
             newCachedFlag(COMPOSITOR_VIEW_REMEASURE_FIX, true);
-    public static final CachedFlag sCompositorViewShrinkWhenKeyboardHidden =
-            newCachedFlag(COMPOSITOR_VIEW_SHRINK_WHEN_KEYBOARD_HIDDEN, /* defaultValue= */ true);
     public static final CachedFlag sContextMenuCopyVideoFrame =
             newCachedFlag(CONTEXT_MENU_COPY_VIDEO_FRAME_ANDROID, true);
     public static final CachedFlag sContextMenuDownloadVideoFrame =
@@ -1224,16 +1240,13 @@ public abstract class ChromeFeatureList {
                     /* defaultValueInTests= */ true);
     public static final CachedFlag sCrossDeviceTabPaneAndroid =
             newCachedFlag(CROSS_DEVICE_TAB_PANE_ANDROID, false);
-    public static final CachedFlag sDefaultBrowserPromoEntryPoint =
-            newCachedFlag(
-                    DEFAULT_BROWSER_PROMO_ENTRY_POINT,
-                    /* defaultValue= */ true,
-                    /* defaultValueInTests= */ true);
     public static final CachedFlag sDeferArchivedTabModelCreation =
             newCachedFlag(
                     DEFER_ARCHIVED_TAB_MODEL_CREATION,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ true);
+    public static final CachedFlag sDensityChangeRecreationRaceFix =
+            newCachedFlag(DENSITY_CHANGE_RECREATION_RACE_FIX, /* defaultValue= */ true);
     public static final CachedFlag sDesktopAndroidLinkCapturing =
             newCachedFlag(DESKTOP_ANDROID_LINK_CAPTURING, true);
     public static final CachedFlag sDesktopAndroidTWADeleteBrowserData =
@@ -1244,19 +1257,18 @@ public abstract class ChromeFeatureList {
             newCachedFlag(DESKTOP_ANDROID_TWA_DISCLOSURES_HELP_LINK, true);
     public static final CachedFlag sDesktopAndroidWebAppHeaderAppName =
             newCachedFlag(DESKTOP_ANDROID_WEB_APP_HEADER_APP_NAME, true);
+    public static final CachedFlag sDestroyOrphanedReparentingTabs =
+            newCachedFlag(DESTROY_ORPHANED_REPARENTING_TABS, /* defaultValue= */ true);
     public static final CachedFlag sDisablePartnerHomepageAndroid =
-            newCachedFlag(
-                    DISABLE_PARTNER_HOMEPAGE_ANDROID,
-                    /* defaultValue= */ false,
-                    /* defaultValueInTests= */ false);
+            newCachedFlag(DISABLE_PARTNER_HOMEPAGE_ANDROID, /* defaultValue= */ true);
     public static final CachedFlag sDocumentPictureInPictureAPI =
             newCachedFlag(DOCUMENT_PICTURE_IN_PICTURE_API, false, /* defaultValueInTests= */ true);
     public static final CachedFlag sEdgeToEdgeAutomotive =
             newCachedFlag(EDGE_TO_EDGE_AUTOMOTIVE, /* defaultValue= */ true);
     public static final CachedFlag sEdgeToEdgeBottomChin =
             newCachedFlag(EDGE_TO_EDGE_BOTTOM_CHIN, /* defaultValue= */ true);
-    public static final CachedFlag sEdgeToEdgeEverywhere =
-            newCachedFlag(EDGE_TO_EDGE_EVERYWHERE, /* defaultValue= */ true);
+    public static final CachedFlag sEdgeToEdgeEverywhereFullRollout =
+            newCachedFlag(EDGE_TO_EDGE_EVERYWHERE_FULL_ROLLOUT, /* defaultValue= */ true);
     public static final CachedFlag sEdgeToEdgeExtraLogs =
             newCachedFlag(EDGE_TO_EDGE_EXTRA_LOGS, /* defaultValue= */ false);
     public static final CachedFlag sEdgeToEdgeMonitorConfigurations =
@@ -1268,6 +1280,8 @@ public abstract class ChromeFeatureList {
                     EDGE_TO_EDGE_TOP_INSET,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ true);
+    public static final CachedFlag sEdgeToEdgeTopPageColorSampling =
+            newCachedFlag(EDGE_TO_EDGE_TOP_PAGE_COLOR_SAMPLING, /* defaultValue= */ false);
     public static final CachedFlag sEdgeToEdgeUseBackupNavbarInsets =
             newCachedFlag(EDGE_TO_EDGE_USE_BACKUP_NAVBAR_INSETS, true);
     public static final CachedFlag sEnableAndroidSidePanel =
@@ -1294,7 +1308,7 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sEnableAndroidSidePanelLogs =
             newCachedFlag(ENABLE_ANDROID_SIDE_PANEL_LOGS, false);
     public static final CachedFlag sEnableAndroidSidePanelManualResizing =
-            newCachedFlag(ENABLE_ANDROID_SIDE_PANEL_MANUAL_RESIZING, false);
+            newCachedFlag(ENABLE_ANDROID_SIDE_PANEL_MANUAL_RESIZING, true);
     public static final CachedFlag sEnableAndroidSplitView =
             newCachedFlag(
                     ENABLE_ANDROID_SPLIT_VIEW,
@@ -1336,18 +1350,20 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sGlicBackgroundActuationTabGroupSync =
             newCachedFlag(GLIC_BACKGROUND_ACTUATION_TAB_GROUP_SYNC, true);
     public static final CachedFlag sGlicBackgroundTriggering =
-            newCachedFlag(GLIC_BACKGROUND_TRIGGERING, false);
+            newCachedFlag(
+                    GLIC_BACKGROUND_TRIGGERING,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ !BuildConfig.IS_DESKTOP_ANDROID);
     public static final CachedFlag sHistoryPaneAndroid =
             newCachedFlag(
                     HISTORY_PANE_ANDROID,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ true);
     public static final CachedFlag sHomeButtonRemoval =
+            newCachedFlag(HOME_BUTTON_REMOVAL, /* defaultValue= */ false);
+    public static final CachedFlag sInAppUpdateFlow =
             newCachedFlag(
-                    HOME_BUTTON_REMOVAL,
-                    /* defaultValue= */ false,
-                    /* defaultValueInTests= */ true);
-    public static final CachedFlag sInAppUpdateFlow = newCachedFlag(IN_APP_UPDATE_FLOW, false);
+                    IN_APP_UPDATE_FLOW, /* defaultValue= */ false, /* defaultValueInTests= */ true);
     public static final CachedFlag sKeyboardEscBackNavigation =
             newCachedFlag(KEYBOARD_ESC_BACK_NAVIGATION, true);
     public static final CachedFlag sLensBypassCompressionForC2pa =
@@ -1370,11 +1386,6 @@ public abstract class ChromeFeatureList {
                     LOCK_TOP_CONTROLS_ON_LARGE_TABLETS_V2,
                     /* defaultValue= */ true,
                     /* defaultValueInTests= */ true);
-    public static final CachedFlag sMaliciousApkDownloadCheck =
-            newCachedFlag(
-                    MALICIOUS_APK_DOWNLOAD_CHECK,
-                    /* defaultValue= */ true,
-                    /* defaultValueInTests= */ true);
     public static final CachedFlag sMigrateManagementToWebUIOnMobile =
             newCachedFlag(
                     MIGRATE_MANAGEMENT_TO_WEBUI_ON_MOBILE,
@@ -1393,14 +1404,18 @@ public abstract class ChromeFeatureList {
             newCachedFlag(NOTIFICATION_TRAMPOLINE, false);
     public static final CachedFlag sNotificationTrampolineNoNewTask =
             newCachedFlag(NOTIFICATION_TRAMPOLINE_NO_NEW_TASK, true);
-    public static final CachedFlag sNtpVision =
-            newCachedFlag(NTP_VISION, /* defaultValue= */ false);
+    public static final CachedFlag sOffloadStartupSettingsObservers =
+            newCachedFlag(
+                    OFFLOAD_STARTUP_SETTINGS_OBSERVERS,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sOnStartupSettingsUiDesktop =
             newCachedFlag(ON_STARTUP_SETTINGS_UI_DESKTOP, /* defaultValue= */ true);
-    public static final CachedFlag sOnStartupWindowPolicy =
-            newCachedFlag(ON_STARTUP_WINDOW_POLICY, /* defaultValue= */ true);
     public static final CachedFlag sOneStepAimAccess =
-            newCachedFlag(ONE_STEP_AIM_ACCESS, /* defaultValue= */ false);
+            newCachedFlag(
+                    ONE_STEP_AIM_ACCESS,
+                    /* defaultValue= */ false,
+                    /* defaultValueInTests= */ true);
     public static final CachedFlag sPaintPreviewDemo = newCachedFlag(PAINT_PREVIEW_DEMO, false);
     public static final CachedFlag sPdfReuseFragment =
             newCachedFlag(
@@ -1411,7 +1426,6 @@ public abstract class ChromeFeatureList {
             newCachedFlag(PERSIST_ACROSS_REBOOTS_DEBUG_LOGS, false);
     public static final CachedFlag sPictureInPictureMovesToolbarAndroid =
             newCachedFlag(PICTURE_IN_PICTURE_MOVES_TOOLBAR_ANDROID, true);
-    public static final CachedFlag sPriceChangeModule = newCachedFlag(PRICE_CHANGE_MODULE, true);
     public static final CachedFlag sProtectRecentlyVisibleTab =
             newCachedFlag(PROTECT_RECENTLY_VISIBLE_TAB, false);
     public static final CachedFlag sQueuedCompositorWebContentsUpdates =
@@ -1437,6 +1451,8 @@ public abstract class ChromeFeatureList {
             newCachedFlag(SETTINGS_IN_TAB_URL_NAV, /* defaultValue= */ true);
     public static final CachedFlag sSettingsSearchCollapsibleSearchBox =
             newCachedFlag(SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX, /* defaultValue= */ false);
+    public static final CachedFlag sShowBottomChinOnSmallTablets =
+            newCachedFlag(SHOW_BOTTOM_CHIN_ON_SMALL_TABLETS, /* defaultValue= */ true);
     public static final CachedFlag sShutdownPreNativeThreadPoolAfterStartup =
             newCachedFlag(
                     BaseFeatures.SHUTDOWN_PRE_NATIVE_THREAD_POOL_AFTER_STARTUP,
@@ -1444,8 +1460,6 @@ public abstract class ChromeFeatureList {
                     /* defaultValueInTests= */ true);
     public static final CachedFlag sStartSurfaceReturnTime =
             newCachedFlag(START_SURFACE_RETURN_TIME, true);
-    public static final CachedFlag sSyncRestoreOnStartupPref =
-            newCachedFlag(SYNC_RESTORE_ON_STARTUP_PREF, /* defaultValue= */ true);
     public static final CachedFlag sTabClosureCommittedMethodRefactor =
             newCachedFlag(TAB_CLOSURE_COMMITTED_METHOD_REFACTOR, false);
     public static final CachedFlag sTabGroupActionsSubmenus =
@@ -1463,8 +1477,6 @@ public abstract class ChromeFeatureList {
                     TAB_STORAGE_SQLITE_PROTOTYPE,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ true);
-    public static final CachedFlag sTabStripHeightTransitionGlitchFix =
-            newCachedFlag(TAB_STRIP_HEIGHT_TRANSITION_GLITCH_FIX, /* defaultValue= */ true);
     public static final CachedFlag sTabStripLayoutTransitionDebounceFix =
             newCachedFlag(TAB_STRIP_LAYOUT_TRANSITION_DEBOUNCE_FIX, /* defaultValue= */ true);
     public static final CachedFlag sTabSwitcherMessagesOnDesktopWindowingKillSwitch =
@@ -1505,8 +1517,6 @@ public abstract class ChromeFeatureList {
                     TOOLBAR_SNAPSHOT_REFACTOR,
                     /* defaultValue= */ false,
                     /* defaultValueInTests= */ true);
-    public static final CachedFlag sToolbarTabletResizeRefactor =
-            newCachedFlag(TOOLBAR_TABLET_RESIZE_REFACTOR, /* defaultValue= */ true);
     public static final CachedFlag sTouchToSearchCallout =
             newCachedFlag(
                     TOUCH_TO_SEARCH_CALLOUT,
@@ -1529,7 +1539,7 @@ public abstract class ChromeFeatureList {
     public static final CachedFlag sUseWebUiNtpAndroid =
             newCachedFlag(USE_WEB_UI_NTP_ANDROID, BuildConfig.IS_DESKTOP_ANDROID);
     public static final CachedFlag sVirtualKeyboardLiveHeightOnceSettled =
-            newCachedFlag(VIRTUAL_KEYBOARD_LIVE_HEIGHT_ONCE_SETTLED, true);
+            newCachedFlag(VIRTUAL_KEYBOARD_LIVE_HEIGHT_ONCE_SETTLED, false);
     public static final CachedFlag sVirtualKeyboardResizesContentTransientOvershootFix =
             newCachedFlag(VIRTUAL_KEYBOARD_RESIZES_CONTENT_TRANSIENT_OVERSHOOT_FIX, true);
     public static final CachedFlag sVirtualKeyboardTransientInnerHeightFix =
@@ -1540,11 +1550,6 @@ public abstract class ChromeFeatureList {
             newCachedFlag(
                     WEB_APP_SHORT_EDGES_CUTOUT_MODE,
                     /* defaultValue= */ false,
-                    /* defaultValueInTests= */ true);
-    public static final CachedFlag sWebUiAndroidTheming =
-            newCachedFlag(
-                    WEB_UI_ANDROID_THEMING,
-                    /* defaultValue= */ BuildConfig.IS_DESKTOP_ANDROID,
                     /* defaultValueInTests= */ true);
     // keep-sorted end
 
@@ -1569,6 +1574,7 @@ public abstract class ChromeFeatureList {
                     sAndroidAutoMintedTwa,
                     sAndroidAutoProjected,
                     sAndroidBottomBar,
+                    sAndroidDesktopWebUiDownloads,
                     sAndroidDesktopWebUiHistory,
                     sAndroidElegantTextHeight,
                     sAndroidKeyboardShortcutOpenFile,
@@ -1576,9 +1582,10 @@ public abstract class ChromeFeatureList {
                     sAndroidOpenIncognitoAsWindow,
                     sAndroidOpenIncognitoAsWindowRestrictions,
                     sAndroidPageInfoAsAppMenuItem,
+                    sAndroidPrewarmPluralRules,
                     sAndroidProgressBarCancelOnWindowInvisible,
                     sAndroidProgressBarVisualUpdate,
-                    sAndroidStartupImprovements,
+                    sAndroidRestoreOnStartupPolicy,
                     sAndroidTabDeclutterDedupeTabIdsKillSwitch,
                     sAndroidTabPersistentStoreActiveTabPrefs,
                     sAndroidTabSkipSaveTabsKillswitch,
@@ -1603,7 +1610,6 @@ public abstract class ChromeFeatureList {
                     sBottomControlsJankImprovement,
                     sBottomSheetAsBrowserControls,
                     sBottomSheetOnDesktopWindowing,
-                    sBrowserControlsDebugging,
                     sBrowserControlsHidingToken,
                     sBrowserControlsLockoutDuration,
                     sCacheIsGoogleSigned,
@@ -1630,15 +1636,17 @@ public abstract class ChromeFeatureList {
                     sCctResizableForThirdParties,
                     sCctTabModalDialog,
                     sCctTabResumption,
+                    sCctVerifySessionCallerUid,
+                    sChoiceEngineDseActuation,
                     sChromeNativeUrlOverriding,
                     sClampAutomotiveScaling,
+                    sClankBubbles,
                     sClankOmniboxMinimization,
                     sClankStartupLatencyInjection,
                     sClankStartupTabOptimizations,
                     sClearIntentWhenRecreated,
                     sCommandLineOnNonRooted,
                     sCompositorViewRemeasureFix,
-                    sCompositorViewShrinkWhenKeyboardHidden,
                     sContextMenuCopyVideoFrame,
                     sContextMenuDownloadVideoFrame,
                     sContextualPanelCloseButton,
@@ -1648,22 +1656,24 @@ public abstract class ChromeFeatureList {
                     sControlsInBrowserToolbarSwipeMock,
                     sCpaTabGroupingButton,
                     sCrossDeviceTabPaneAndroid,
-                    sDefaultBrowserPromoEntryPoint,
                     sDeferArchivedTabModelCreation,
+                    sDensityChangeRecreationRaceFix,
                     sDesktopAndroidLinkCapturing,
                     sDesktopAndroidTWADeleteBrowserData,
                     sDesktopAndroidTWADisclosures,
                     sDesktopAndroidTWADisclosuresHelpLink,
                     sDesktopAndroidWebAppHeaderAppName,
+                    sDestroyOrphanedReparentingTabs,
                     sDisablePartnerHomepageAndroid,
                     sDocumentPictureInPictureAPI,
                     sEdgeToEdgeAutomotive,
                     sEdgeToEdgeBottomChin,
-                    sEdgeToEdgeEverywhere,
+                    sEdgeToEdgeEverywhereFullRollout,
                     sEdgeToEdgeExtraLogs,
                     sEdgeToEdgeMonitorConfigurations,
                     sEdgeToEdgeTablet,
                     sEdgeToEdgeTopInset,
+                    sEdgeToEdgeTopPageColorSampling,
                     sEdgeToEdgeUseBackupNavbarInsets,
                     sEnableAndroidSidePanel,
                     sEnableAndroidSidePanelDevFeature,
@@ -1693,23 +1703,20 @@ public abstract class ChromeFeatureList {
                     sLensSendRawFileMediaTypes,
                     sLoadAllTabsAtStartup,
                     sLockTopControlsOnLargeTabletsV2,
-                    sMaliciousApkDownloadCheck,
                     sMigrateManagementToWebUIOnMobile,
                     sMostVisitedTilesReselect,
                     sMoveToFrontInLaunchIntentDispatcher,
                     sNewTabPageCustomizationThemeSync,
                     sNotificationTrampoline,
                     sNotificationTrampolineNoNewTask,
-                    sNtpVision,
+                    sOffloadStartupSettingsObservers,
                     sOnStartupSettingsUiDesktop,
-                    sOnStartupWindowPolicy,
                     sOneStepAimAccess,
                     sPaintPreviewDemo,
                     sPdfReuseFragment,
                     sPersistAcrossReboots,
                     sPersistAcrossRebootsDebugLogs,
                     sPictureInPictureMovesToolbarAndroid,
-                    sPriceChangeModule,
                     sProtectRecentlyVisibleTab,
                     sQueuedCompositorWebContentsUpdates,
                     sReportNotificationContentDetectionData,
@@ -1719,14 +1726,13 @@ public abstract class ChromeFeatureList {
                     sSettingsInTabDesktop,
                     sSettingsInTabUrlNav,
                     sSettingsSearchCollapsibleSearchBox,
+                    sShowBottomChinOnSmallTablets,
                     sShutdownPreNativeThreadPoolAfterStartup,
                     sStartSurfaceReturnTime,
-                    sSyncRestoreOnStartupPref,
                     sTabClosureCommittedMethodRefactor,
                     sTabGroupActionsSubmenus,
                     sTabSharingToolbarAndroid,
                     sTabStorageSqlitePrototype,
-                    sTabStripHeightTransitionGlitchFix,
                     sTabStripLayoutTransitionDebounceFix,
                     sTabSwitcherMessagesOnDesktopWindowingKillSwitch,
                     sTabWindowManagerReportIndicesMismatch,
@@ -1737,7 +1743,6 @@ public abstract class ChromeFeatureList {
                     sToolbarPhoneAnimationRefactor,
                     sToolbarProgressBarRefactor,
                     sToolbarSnapshotRefactor,
-                    sToolbarTabletResizeRefactor,
                     sTouchToSearchCallout,
                     sTtc,
                     sUseActivityManagerForTabActivation,
@@ -1750,8 +1755,7 @@ public abstract class ChromeFeatureList {
                     sVirtualKeyboardResizesContentTransientOvershootFix,
                     sVirtualKeyboardTransientInnerHeightFix,
                     sWebApkMinShellApkVersion,
-                    sWebAppShortEdgesCutoutMode,
-                    sWebUiAndroidTheming
+                    sWebAppShortEdgesCutoutMode
                     // keep-sorted end
                     );
 
@@ -1774,6 +1778,8 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(ACTOR_LIVE_NOTIFICATION, true);
     public static final MutableFlagWithSafeDefault sActorNotificationIntentRouting =
             newMutableFlagWithSafeDefault(ACTOR_NOTIFICATION_INTENT_ROUTING, true);
+    public static final MutableFlagWithSafeDefault sActorNotificationOptInMessage =
+            newMutableFlagWithSafeDefault(ACTOR_NOTIFICATION_OPT_IN_MESSAGE, false);
     public static final MutableFlagWithSafeDefault sActorSilenceNotificationsAfterFirstWorking =
             newMutableFlagWithSafeDefault(ACTOR_SILENCE_NOTIFICATIONS_AFTER_FIRST_WORKING, false);
     public static final MutableFlagWithSafeDefault sActorStepProgressNotification =
@@ -1802,6 +1808,8 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(ANDROID_TIPS_NOTIFICATIONS, true);
     public static final MutableFlagWithSafeDefault sAndroidTipsNotificationsV2 =
             newMutableFlagWithSafeDefault(ANDROID_TIPS_NOTIFICATIONS_V2, false);
+    public static final MutableFlagWithSafeDefault sAndroidWebUiTabGroupsPane =
+            newMutableFlagWithSafeDefault(ANDROID_WEB_UI_TAB_GROUPS_PANE, false);
     public static final MutableFlagWithSafeDefault sAndroidZoomImmersive =
             newMutableFlagWithSafeDefault(ANDROID_ZOOM_IMMERSIVE, false);
     public static final MutableFlagWithSafeDefault sAutofillCardScanningBugfixes =
@@ -1810,6 +1818,8 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(AUXILIARY_SEARCH_HISTORY_DONATION, false);
     public static final MutableFlagWithSafeDefault sBookmarksBarContextMenu =
             newMutableFlagWithSafeDefault(BOOKMARKS_BAR_CONTEXT_MENU, false);
+    public static final MutableFlagWithSafeDefault sBookmarksBarCutCopyPaste =
+            newMutableFlagWithSafeDefault(BOOKMARKS_BAR_CUT_COPY_PASTE, true);
     public static final MutableFlagWithSafeDefault sBookmarksBarNTP =
             newMutableFlagWithSafeDefault(BOOKMARKS_BAR_NTP, false);
     public static final MutableFlagWithSafeDefault sBrowserControlsEarlyResize =
@@ -1823,7 +1833,7 @@ public abstract class ChromeFeatureList {
     public static final MutableFlagWithSafeDefault sBrowserControlsSnapOnHeightChange =
             newMutableFlagWithSafeDefault(BROWSER_CONTROLS_SNAP_ON_HEIGHT_CHANGE, true);
     public static final MutableFlagWithSafeDefault sBrowsingHistoryFilterByActor =
-            newMutableFlagWithSafeDefault(BROWSING_HISTORY_FILTER_BY_ACTOR, false);
+            newMutableFlagWithSafeDefault(BROWSING_HISTORY_FILTER_BY_ACTOR, true);
     public static final MutableFlagWithSafeDefault sBrowsingHistoryFilterByDomainV2 =
             newMutableFlagWithSafeDefault(BROWSING_HISTORY_FILTER_BY_DOMAIN_V2, false);
     public static final MutableFlagWithSafeDefault sBrowsingHistoryFilterByTime =
@@ -1832,12 +1842,14 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(CONTEXTUAL_TASKS_ENTRY_POINTS, false);
     public static final MutableFlagWithSafeDefault sCriticalActionHistory =
             newMutableFlagWithSafeDefault(CRITICAL_ACTION_HISTORY, false);
+    public static final MutableFlagWithSafeDefault sCrossDeviceTaskHandoffPropagateFormFields =
+            newMutableFlagWithSafeDefault(CROSS_DEVICE_TASK_HANDOFF_PROPAGATE_FORM_FIELDS, true);
     public static final MutableFlagWithSafeDefault sCrossWindowTabGroupOperations =
             newMutableFlagWithSafeDefault(CROSS_WINDOW_TAB_GROUP_OPERATIONS, true);
     public static final MutableFlagWithSafeDefault sDebugToolbarPositioning =
             newMutableFlagWithSafeDefault(DEBUG_TOOLBAR_POSITIONING, false);
-    public static final MutableFlagWithSafeDefault sDefaultBrowserPromoFre =
-            newMutableFlagWithSafeDefault(DEFAULT_BROWSER_PROMO_FRE, true);
+    public static final MutableFlagWithSafeDefault sDedupeMediaRouterSessionRegistration =
+            newMutableFlagWithSafeDefault(DEDUPE_MEDIA_ROUTER_SESSION_REGISTRATION, true);
     public static final MutableFlagWithSafeDefault sDeferDetachedNativePageFreeze =
             newMutableFlagWithSafeDefault(DEFER_DETACHED_NATIVE_PAGE_FREEZE, true);
     public static final MutableFlagWithSafeDefault sDisableGridTabSwitcher =
@@ -1854,10 +1866,12 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(FED_CM_IDP_LINKS, false);
     public static final MutableFlagWithSafeDefault sFedCmPermissionUiWithContainer =
             newMutableFlagWithSafeDefault(FED_CM_PERMISSION_UI_WITH_CONTAINER, false);
+    public static final MutableFlagWithSafeDefault sFloatingPillLayer =
+            newMutableFlagWithSafeDefault(FLOATING_PILL_LAYER, false);
     public static final MutableFlagWithSafeDefault sFlyoutInBookmarksBar =
             newMutableFlagWithSafeDefault(FLYOUT_IN_BOOKMARKS_BAR, false);
-    public static final MutableFlagWithSafeDefault sGlicNoWebview =
-            newMutableFlagWithSafeDefault(GLIC_NO_WEBVIEW, false);
+    public static final MutableFlagWithSafeDefault sGlicActivityHub =
+            newMutableFlagWithSafeDefault(GLIC_ACTIVITY_HUB, false);
     public static final MutableFlagWithSafeDefault sHighPrioritySiteNotifications =
             newMutableFlagWithSafeDefault(HIGH_PRIORITY_SITE_NOTIFICATIONS, true);
     public static final MutableFlagWithSafeDefault sIncognitoScreenshot =
@@ -1870,18 +1884,34 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(INLINE_PDF_V2_INCOGNITO, false);
     public static final MutableFlagWithSafeDefault sIphBookmarkBarVisibility =
             newMutableFlagWithSafeDefault(IPH_BOOKMARK_BAR_VISIBILITY, false);
+    public static final MutableFlagWithSafeDefault sIphNtpFuseboxAnimation =
+            newMutableFlagWithSafeDefault(IPH_NTP_FUSEBOX_ANIMATION, false);
     public static final MutableFlagWithSafeDefault sLongScreenshotsNoMemoryCheck =
             newMutableFlagWithSafeDefault(LONG_SCREENSHOTS_NO_MEMORY_CHECK, false);
     public static final MutableFlagWithSafeDefault sLongScreenshotsNumViewports =
             newMutableFlagWithSafeDefault(LONG_SCREENSHOTS_NUM_VIEWPORTS, false);
+    public static final MutableFlagWithSafeDefault sMediaCaptureDeferBringTabToFront =
+            newMutableFlagWithSafeDefault(MEDIA_CAPTURE_DEFER_BRING_TAB_TO_FRONT, true);
     public static final MutableFlagWithSafeDefault sMediaCaptureNotificationRefreshMediaTypes =
             newMutableFlagWithSafeDefault(MEDIA_CAPTURE_NOTIFICATION_REFRESH_MEDIA_TYPES, true);
+    public static final MutableFlagWithSafeDefault sOmniboxFuseboxUserEdTabPickerHeader =
+            newMutableFlagWithSafeDefault(OMNIBOX_FUSEBOX_USER_ED_TAB_PICKER_HEADER, false);
     public static final MutableFlagWithSafeDefault
             sOnDemandBackgroundTabContextCaptureOptimization =
                     newMutableFlagWithSafeDefault(
-                            ON_DEMAND_BACKGROUND_TAB_CONTEXT_CAPTURE_OPTIMIZATION, false);
+                            ON_DEMAND_BACKGROUND_TAB_CONTEXT_CAPTURE_OPTIMIZATION, true);
+    public static final MutableFlagWithSafeDefault sPasswordStoreAndroidBackendPagedReads =
+            newMutableFlagWithSafeDefault(PASSWORD_STORE_ANDROID_BACKEND_PAGED_READS, false);
     public static final MutableFlagWithSafeDefault sPdfLauncherActivity =
             newMutableFlagWithSafeDefault(PDF_LAUNCHER_ACTIVITY, false);
+    public static final MutableFlagWithSafeDefault sReaderModeCpaSnoozePolicy =
+            newMutableFlagWithSafeDefault(READER_MODE_CPA_SNOOZE_POLICY, false);
+    public static final MutableFlagWithSafeDefault sReaderModeDelayBottomSheetPeek =
+            newMutableFlagWithSafeDefault(READER_MODE_DELAY_BOTTOM_SHEET_PEEK, false);
+    public static final MutableFlagWithSafeDefault sReaderModeToggleLinks =
+            newMutableFlagWithSafeDefault(READER_MODE_TOGGLE_LINKS, false);
+    public static final MutableFlagWithSafeDefault sRecoverFromUncreatableNativePage =
+            newMutableFlagWithSafeDefault(RECOVER_FROM_UNCREATABLE_NATIVE_PAGE, true);
     public static final MutableFlagWithSafeDefault sRemoveExtraHeadersOnCrossOriginRedirect =
             newMutableFlagWithSafeDefault(REMOVE_EXTRA_HEADERS_ON_CROSS_ORIGIN_REDIRECT, true);
     public static final MutableFlagWithSafeDefault sRestoreTabGroupsOnFre =
@@ -1908,6 +1938,8 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(SKIP_DETACHED_TAB_RESIZE_ON_SIZE_CHANGED, true);
     public static final MutableFlagWithSafeDefault sSkipDuplicateOnUrlUpdated =
             newMutableFlagWithSafeDefault(SKIP_DUPLICATE_ON_URL_UPDATED, false);
+    public static final MutableFlagWithSafeDefault sSyncCrossDevice14DayExpiry =
+            newMutableFlagWithSafeDefault(SYNC_CROSS_DEVICE_14_DAY_EXPIRY, false);
     public static final MutableFlagWithSafeDefault sTabBottomSheet =
             newMutableFlagWithSafeDefault(TAB_BOTTOM_SHEET, true);
     public static final MutableFlagWithSafeDefault sTabBottomSheetEdgeToEdge =
@@ -1920,6 +1952,8 @@ public abstract class ChromeFeatureList {
             newMutableFlagWithSafeDefault(TAB_BOTTOM_SHEET_RESIZE_WEBVIEW, false);
     public static final MutableFlagWithSafeDefault sTabBottomSheetSmoothKeyboardResize =
             newMutableFlagWithSafeDefault(TAB_BOTTOM_SHEET_SMOOTH_KEYBOARD_RESIZE, true);
+    public static final MutableFlagWithSafeDefault sTabCopyLinks =
+            newMutableFlagWithSafeDefault(TAB_COPY_LINKS, false);
     public static final MutableFlagWithSafeDefault sTabSearchForDesktop =
             newMutableFlagWithSafeDefault(TAB_SEARCH_FOR_DESKTOP, false);
     public static final MutableFlagWithSafeDefault sTabStateAttributesMarkDirtyEagerly =
@@ -1972,8 +2006,6 @@ public abstract class ChromeFeatureList {
                     "jump_to_completion_with_fade";
     public static final String ANDROID_DEVICE_SIGNALS_DISCLAIMER_CLEAR_CONSENT =
             "clear_device_signals_permission_on_startup";
-    public static final String ANDROID_THEME_MODULE_FORCE_DEPENDENCIES =
-            "force_theme_module_dependencies";
     public static final String ANDROID_THEME_RESOURCE_PROVIDER_FORCE_LIGHT = "force_light_theme";
     public static final String FRE_STRING_CHANGES_PERSONALIZED = "personalized";
     public static final String FRE_STRING_CHANGES_SAFETY = "safety";
@@ -1987,6 +2019,7 @@ public abstract class ChromeFeatureList {
     public static final String NTP_AURORA_PADDING_STYLE = "padding_style";
     public static final String NTP_AURORA_V2_ACTION_CHIPS = "action_chips";
     public static final String NTP_AURORA_V2_LAYOUT_TYPE = "layout_type";
+    public static final String SETTINGS_IA_REORGANIZATION_ARM = "arm";
     public static final String USE_P_LINK_IN_HELP_HOMEPAGE_CONTEXTS =
             "extra_homepage_help_contexts";
     public static final String XPLAT_SYNCED_SETUP_THEMES_OBSERVATION_ONLY = "observation_only";
@@ -2025,65 +2058,13 @@ public abstract class ChromeFeatureList {
                     Map.entry(
                             IPH_BOOKMARK_BAR_VISIBILITY,
                             Map.of(IPH_BOOKMARK_BAR_VISIBILITY_VARIANT, "medium")),
+                    Map.entry(
+                            SETTINGS_IA_REORGANIZATION,
+                            Map.of(SETTINGS_IA_REORGANIZATION_ARM, "direction_1")),
                     Map.entry(USE_P_LINK_IN_HELP, Map.of(USE_P_LINK_IN_HELP_HOMEPAGE_CONTEXTS, "")),
                     Map.entry(
                             XPLAT_SYNCED_SETUP_THEMES,
                             Map.of(XPLAT_SYNCED_SETUP_THEMES_OBSERVATION_ONLY, "false")));
-
-    /**
-     * This map contains each parameter's default value in tests. This is what gets returned when
-     * you run functions like {@link ChromeFeatureList#getFieldTrialParamByFeatureAsBoolean(String,
-     * String)} in test builds. It should be in sync with the fieldtrial_testing_config.json.
-     */
-    static final @Nullable Map<String, Map<String, String>> sParamsDefaultValuesInTests =
-            !BuildConfig.IS_FOR_TEST
-                    ? null
-                    : Map.ofEntries(
-                            Map.entry(
-                                    ANDROID_DEVICE_SIGNALS_DISCLAIMER,
-                                    Map.of(
-                                            ANDROID_DEVICE_SIGNALS_DISCLAIMER_CLEAR_CONSENT,
-                                            "false")),
-                            Map.entry(
-                                    ANDROID_THEME_MODULE,
-                                    Map.of(ANDROID_THEME_MODULE_FORCE_DEPENDENCIES, "false")),
-                            Map.entry(
-                                    ANDROID_THEME_RESOURCE_PROVIDER,
-                                    Map.of(ANDROID_THEME_RESOURCE_PROVIDER_FORCE_LIGHT, "false")),
-                            Map.entry(
-                                    FRE_STRING_CHANGES,
-                                    Map.ofEntries(
-                                            Map.entry(FRE_STRING_CHANGES_PERSONALIZED, "true"),
-                                            Map.entry(FRE_STRING_CHANGES_SAFETY, "false"),
-                                            Map.entry(FRE_STRING_CHANGES_SEAMLESSNESS, "false"))),
-                            Map.entry(
-                                    GLIC_NATIVE_FRE_ANDROID,
-                                    Map.ofEntries(
-                                            Map.entry(
-                                                    GLIC_NATIVE_FRE_ANDROID_SKELETON_TIMEOUT_MS,
-                                                    "15000"),
-                                            Map.entry(
-                                                    GLIC_NATIVE_FRE_ANDROID_USE_TRAIN_ENTERPRISE_COPY,
-                                                    "false"))),
-                            Map.entry(
-                                    IPH_BOOKMARK_BAR_VISIBILITY,
-                                    Map.of(IPH_BOOKMARK_BAR_VISIBILITY_VARIANT, "medium")),
-                            Map.entry(
-                                    NTP_AURORA,
-                                    Map.ofEntries(
-                                            Map.entry(NTP_AURORA_CHANGE_BUTTON_COLOR, "true"),
-                                            Map.entry(NTP_AURORA_PADDING_STYLE, "3"))),
-                            Map.entry(
-                                    NTP_AURORA_V2,
-                                    Map.ofEntries(
-                                            Map.entry(NTP_AURORA_V2_ACTION_CHIPS, "1"),
-                                            Map.entry(NTP_AURORA_V2_LAYOUT_TYPE, "0"))),
-                            Map.entry(
-                                    USE_P_LINK_IN_HELP,
-                                    Map.of(USE_P_LINK_IN_HELP_HOMEPAGE_CONTEXTS, "")),
-                            Map.entry(
-                                    XPLAT_SYNCED_SETUP_THEMES,
-                                    Map.of(XPLAT_SYNCED_SETUP_THEMES_OBSERVATION_ONLY, "false")));
 
     // CachedFeatureParam instances.
     /* Alphabetical order by feature name, arbitrary order by param name: */
@@ -2260,7 +2241,7 @@ public abstract class ChromeFeatureList {
             newBooleanCachedFeatureParam(
                     DISABLE_PARTNER_HOMEPAGE_ANDROID,
                     "disable_partner_homepage_android_for_zero_tabs",
-                    false);
+                    /* defaultValue= */ true);
 
     /**
      * A cached parameter used for specifying the height of the Google Bottom Bar in DP, when its
@@ -2330,24 +2311,29 @@ public abstract class ChromeFeatureList {
                     CCT_RESIZABLE_FOR_THIRD_PARTIES, "default_policy", "use-denylist");
 
     /**
-     * Experiment arm selector for {@link #CLANK_OMNIBOX_MINIMIZATION}: "hide_on_same_origin_nav"
-     * (Experiment A) or "minimize_omnibox" (Experiment B).
+     * Arm selector for {@link #CLANK_OMNIBOX_MINIMIZATION}: "hide_on_same_origin_nav" or
+     * "minimize_omnibox".
      */
     public static final StringCachedFeatureParam sClankOmniboxMinimizationArm =
             newStringCachedFeatureParam(
                     CLANK_OMNIBOX_MINIMIZATION, "arm", "hide_on_same_origin_nav");
 
-    /** Delay in ms before revealing the Omnibox on slow loads in Experiment A. */
+    /**
+     * Delay in ms before revealing the Omnibox on slow loads for the "hide_on_same_origin_nav" arm.
+     */
     public static final IntCachedFeatureParam sClankOmniboxMinimizationFallbackShowAfterMs =
             newIntCachedFeatureParam(CLANK_OMNIBOX_MINIMIZATION, "fallback_show_after_ms", 1000);
 
-    /** Whether to suppress pull-to-refresh until the Omnibox is fully revealed in Experiment A. */
+    /**
+     * Whether to suppress pull-to-refresh until the Omnibox is fully revealed for the
+     * "hide_on_same_origin_nav" arm.
+     */
     public static final BooleanCachedFeatureParam
             sClankOmniboxMinimizationSuppressPullToRefreshReveal =
                     newBooleanCachedFeatureParam(
                             CLANK_OMNIBOX_MINIMIZATION, "suppress_pull_to_refresh_reveal", true);
 
-    /** Compact toolbar height in dp for Experiment B (Mini-Omnibox). */
+    /** Compact toolbar height in dp for the "minimize_omnibox" arm. */
     public static final IntCachedFeatureParam sClankOmniboxMinimizationMiniToolbarHeightDp =
             newIntCachedFeatureParam(CLANK_OMNIBOX_MINIMIZATION, "mini_toolbar_height_dp", 44);
 
@@ -2358,14 +2344,6 @@ public abstract class ChromeFeatureList {
     public static final IntCachedFeatureParam sClankStartupLatencyInjectionAmountMs =
             newIntCachedFeatureParam(
                     CLANK_STARTUP_LATENCY_INJECTION, "latency_injection_amount_millis", 0);
-
-    /*
-    A cached param that determines whether we show the menu item (entry point) in the app menu
-    (3-dot menu).
-    */
-    public static final BooleanCachedFeatureParam sDefaultBrowserPromoEntryPointShowAppMenu =
-            newBooleanCachedFeatureParam(
-                    DEFAULT_BROWSER_PROMO_ENTRY_POINT, "show_app_menu_item", true);
 
     public static final BooleanCachedFeatureParam
             sNewTabPageCustomizationThemeDebugShowColorPicker =
@@ -2451,8 +2429,6 @@ public abstract class ChromeFeatureList {
     public static final StringCachedFeatureParam sInAppUpdateRestartMode =
             newStringCachedFeatureParam(IN_APP_UPDATE_FLOW, "restart_mode", "snackbar");
 
-    public static final BooleanCachedFeatureParam sMaliciousApkDownloadCheckTelemetryOnly =
-            newBooleanCachedFeatureParam(MALICIOUS_APK_DOWNLOAD_CHECK, "telemetry_only", false);
     public static final BooleanCachedFeatureParam sMostVisitedTilesReselectLaxSchemeHost =
             newBooleanCachedFeatureParam(MOST_VISITED_TILES_RESELECT, "lax_scheme_host", false);
     public static final BooleanCachedFeatureParam sMostVisitedTilesReselectLaxRef =
@@ -2474,13 +2450,6 @@ public abstract class ChromeFeatureList {
     public static final IntCachedFeatureParam sOmahaMinSdkVersionMinSdkVersion =
             newIntCachedFeatureParam(OMAHA_MIN_SDK_VERSION_ANDROID, "min_sdk_version", -1);
 
-    public static final BooleanCachedFeatureParam
-            sPriceChangeModuleSkipShoppingPersistedTabDataDelayedInit =
-                    newBooleanCachedFeatureParam(
-                            PRICE_CHANGE_MODULE,
-                            "skip_shopping_persisted_tab_data_delayed_initialization",
-                            true);
-
     public static final IntCachedFeatureParam sReadAloudAudioOverviewsSpeedAdditionPercentage =
             newIntCachedFeatureParam(
                     READALOUD_AUDIO_OVERVIEWS,
@@ -2492,13 +2461,6 @@ public abstract class ChromeFeatureList {
                     READALOUD_AUDIO_OVERVIEWS,
                     "read_aloud_audio_overviews_supported_languages",
                     "en");
-
-    /**
-     * Experiment arm selector for {@link #SETTINGS_IA_REORGANIZATION}: "direction_1" (default),
-     * "direction_2" or "direction_3".
-     */
-    public static final StringCachedFeatureParam sSettingsIaReorganizationArm =
-            newStringCachedFeatureParam(SETTINGS_IA_REORGANIZATION, "arm", "direction_1");
 
     public static final BooleanCachedFeatureParam sShouldConsiderLanguageInOverviewReadability =
             newBooleanCachedFeatureParam(
@@ -2518,6 +2480,13 @@ public abstract class ChromeFeatureList {
 
     public static final StringCachedFeatureParam sTabStorageSqlitePrototypePhase =
             newStringCachedFeatureParam(TAB_STORAGE_SQLITE_PROTOTYPE, "phase", "");
+
+    public static final BooleanCachedFeatureParam sTabbedCctEnableSearchBar =
+            newBooleanCachedFeatureParam(
+                    TABBED_CCT_IF_ENABLED_BY_EMBEDDER, "enable_search_bar", true);
+    public static final BooleanCachedFeatureParam sTabbedCctShowExpiryBanner =
+            newBooleanCachedFeatureParam(
+                    TABBED_CCT_IF_ENABLED_BY_EMBEDDER, "show_expiry_banner", false);
 
     public static final IntCachedFeatureParam
             sTabWindowManagerReportIndicesMismatchTimeDiffThresholdMs =
@@ -2615,7 +2584,6 @@ public abstract class ChromeFeatureList {
                     sClankOmniboxMinimizationMiniToolbarHeightDp,
                     sClankOmniboxMinimizationSuppressPullToRefreshReveal,
                     sClankStartupLatencyInjectionAmountMs,
-                    sDefaultBrowserPromoEntryPointShowAppMenu,
                     sDisablePartnerHomepageAndroidApplyToAllCountries,
                     sDisablePartnerHomepageAndroidForZeroTabs,
                     sEdgeToEdgeTabletInvisibleBottomChinMinWidth,
@@ -2635,7 +2603,6 @@ public abstract class ChromeFeatureList {
                     sInAppUpdateRestartMode,
                     sLockTopControlsForceAdjustHeightOnStartup,
                     sLowMemoryDeviceThresholdMb,
-                    sMaliciousApkDownloadCheckTelemetryOnly,
                     sMostVisitedTilesReselectLaxPath,
                     sMostVisitedTilesReselectLaxQuery,
                     sMostVisitedTilesReselectLaxRef,
@@ -2648,15 +2615,15 @@ public abstract class ChromeFeatureList {
                     sNotificationTrampolineNormalJobDurationMs,
                     sNotificationTrampolineTimeoutPriorNativeInitMs,
                     sOmahaMinSdkVersionMinSdkVersion,
-                    sPriceChangeModuleSkipShoppingPersistedTabDataDelayedInit,
                     sReadAloudAudioOverviewsSpeedAdditionPercentage,
                     sReadAloudAudioOverviewsSupportedLanguages,
                     sSafetyFrePromoArm,
-                    sSettingsIaReorganizationArm,
                     sShouldConsiderLanguageInOverviewReadability,
                     sStartSurfaceReturnTimeTabletSecs,
                     sTabStorageSqlitePrototypePhase,
                     sTabWindowManagerReportIndicesMismatchTimeDiffThresholdMs,
+                    sTabbedCctEnableSearchBar,
+                    sTabbedCctShowExpiryBanner,
                     sTipsSelfServiceAlwaysShowOptInPromo,
                     sTipsSelfServiceResetFeatureTipShown,
                     sTouchToSearchCalloutIph,
@@ -2698,6 +2665,9 @@ public abstract class ChromeFeatureList {
             sContextualTasksEntryPointsToolbarButton =
                     sContextualTasksEntryPoints.newBooleanParam("toolbar_button", true);
     public static final MutableBooleanParamWithSafeDefault
+            sCriticalActionHistoryEnableChatLinkouts =
+                    sCriticalActionHistory.newBooleanParam("enable_chat_linkouts", true);
+    public static final MutableBooleanParamWithSafeDefault
             sCrossWindowTabGroupOperationsRemoteGroupOperations =
                     sCrossWindowTabGroupOperations.newBooleanParam(
                             "remote_group_operations", false);
@@ -2709,6 +2679,8 @@ public abstract class ChromeFeatureList {
             sFREStringChanges.newBooleanParam(FRE_STRING_CHANGES_SEAMLESSNESS, false);
     public static final MutableBooleanParamWithSafeDefault sInlinePdfV2EnableFormFilling =
             sInlinePdfV2.newBooleanParam("enable_form_filling", false);
+    public static final MutableBooleanParamWithSafeDefault sIphNtpFuseboxAnimationAnimateHintText =
+            sIphNtpFuseboxAnimation.newBooleanParam("x_animate_hint_text", false);
     public static final MutableIntParamWithSafeDefault sLongScreenshotsNumViewportsCriticalMemory =
             sLongScreenshotsNumViewports.newIntParam("num_viewports_critical_memory", 5);
     public static final MutableIntParamWithSafeDefault sLongScreenshotsNumViewportsModerateMemory =
@@ -2716,28 +2688,42 @@ public abstract class ChromeFeatureList {
     public static final MutableBooleanParamWithSafeDefault
             sOnDemandBackgroundTabContextCaptureCancelLoadOnDeselection =
                     sOnDemandBackgroundTabContextCaptureOptimization.newBooleanParam(
-                            "cancel_load_on_deselection", false);
+                            "cancel_load_on_deselection", true);
     public static final MutableBooleanParamWithSafeDefault
             sOnDemandBackgroundTabContextCaptureLimitConcurrentLoadIfNeeded =
                     sOnDemandBackgroundTabContextCaptureOptimization.newBooleanParam(
-                            "limit_concurrent_load_if_needed", false);
+                            "limit_concurrent_load_if_needed", true);
     public static final MutableIntParamWithSafeDefault
             sOnDemandBackgroundTabContextCaptureMaximumConcurrentLoadIfNeeded =
                     sOnDemandBackgroundTabContextCaptureOptimization.newIntParam(
-                            "maximum_concurrent_load_if_needed", 4);
+                            "maximum_concurrent_load_if_needed", 6);
     public static final MutableIntParamWithSafeDefault
             sOnDemandBackgroundTabContextCaptureMinimumConcurrentLoadIfNeeded =
                     sOnDemandBackgroundTabContextCaptureOptimization.newIntParam(
                             "minimum_concurrent_load_if_needed", 1);
     public static final MutableBooleanParamWithSafeDefault sOnDemandBackgroundTabEnableFirstPaint =
             sOnDemandBackgroundTabContextCaptureOptimization.newBooleanParam(
-                    "enable_first_paint", false);
+                    "enable_first_paint", true);
     public static final MutableIntParamWithSafeDefault sOnDemandBackgroundTabFirstPaintDelayMs =
             sOnDemandBackgroundTabContextCaptureOptimization.newIntParam("first_paint_delay_ms", 0);
     public static final MutableBooleanParamWithSafeDefault
             sOnDemandBackgroundTabReleaseSlotOnDomContentLoaded =
                     sOnDemandBackgroundTabContextCaptureOptimization.newBooleanParam(
-                            "release_slot_on_dom_content_loaded", false);
+                            "release_slot_on_dom_content_loaded", true);
+    public static final MutableIntParamWithSafeDefault
+            sPasswordStoreAndroidBackendPagedReadsMinGmsVersion =
+                    sPasswordStoreAndroidBackendPagedReads.newIntParam(
+                            "min_gms_version", 265030000);
+    public static final MutableBooleanParamWithSafeDefault
+            sReaderModeCpaSnoozePolicyA11yOptInBypassesLimit =
+                    sReaderModeCpaSnoozePolicy.newBooleanParam("a11y_opt_in_bypasses_limit", false);
+    public static final MutableBooleanParamWithSafeDefault
+            sReaderModeCpaSnoozePolicyRequireA11yOptIn =
+                    sReaderModeCpaSnoozePolicy.newBooleanParam("require_a11y_opt_in", false);
+    public static final MutableIntParamWithSafeDefault sReaderModeCpaSnoozePolicyShowLimit =
+            sReaderModeCpaSnoozePolicy.newIntParam("show_limit", 3);
+    public static final MutableIntParamWithSafeDefault sReaderModeCpaSnoozePolicySnoozeHours =
+            sReaderModeCpaSnoozePolicy.newIntParam("snooze_hours", 72);
     public static final MutableBooleanParamWithSafeDefault sSwipeToSwitchPaneAnimateSearchBox =
             sEnableSwipeToSwitchPane.newBooleanParam("animate_search_box", false);
     public static final MutableBooleanParamWithSafeDefault

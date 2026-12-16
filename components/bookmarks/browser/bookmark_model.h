@@ -27,6 +27,7 @@
 #include "components/bookmarks/browser/bookmark_client.h"
 #include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/browser/bookmark_undo_provider.h"
+#include "components/bookmarks/browser/id_index.h"
 #include "components/bookmarks/browser/uuid_index.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
 #include "components/keyed_service/core/keyed_service.h"
@@ -197,7 +198,7 @@ class BookmarkModel : public BookmarkUndoProvider,
 
   // Removes the last child under `parent`. This is identical to invoking
   // `Remove()` for the actual child, i.e.
-  // `Remove(parent->children()[parent->children().size() - 1].get())`. The
+  // `Remove(parent->children().back())`. The
   // only difference is that `RemoveLastChild()` is guaranteed to require
   // constant time, for advanced cases where performance is a concern (to be
   // more accurate, it exhibits logarithmic runtime complexity with respect to
@@ -208,9 +209,11 @@ class BookmarkModel : public BookmarkUndoProvider,
                        const base::Location& location);
 
   // Removes all the non-permanent bookmark nodes that are editable by the user.
-  // Observers are only notified when all nodes have been removed. There is no
-  // notification for individual node removals. `location` is used for logging
-  // purposes and investigations.
+  // Observers are notified once via `BookmarkAllUserNodesRemoved()` when all
+  // nodes have been removed (there are no notifications for individual node
+  // removals), followed by `BookmarkPermanentNodeVisibilityChanged()` for any
+  // permanent folders whose visibility changed as a result. `location` is used
+  // for logging purposes and investigations.
   void RemoveAllUserBookmarks(const base::Location& location);
 
   // Moves `node` to `new_parent` and inserts it at the given `index`.
@@ -296,6 +299,10 @@ class BookmarkModel : public BookmarkUndoProvider,
   // to components/bookmarks owners for guidance.
   const BookmarkNode* GetNodeByUuid(const base::Uuid& uuid,
                                     NodeTypeForUuidLookup type) const;
+
+  // Returns the node with the given `id`, or null if no node exists matching
+  // `id`.
+  const BookmarkNode* GetNodeById(int64_t id) const;
 
   // Returns the most recently added user node for the `url`; urls from any
   // nodes that are not editable by the user are never returned by this call.
@@ -488,6 +495,9 @@ class BookmarkModel : public BookmarkUndoProvider,
   // Adds the `node` at `parent` in the specified `index` and notifies its
   // observers. `added_by_user` is true when a new bookmark was added by the
   // user and false when a node is added by sync or duplicated.
+  // When `parent` is `root_`, this does not call
+  // `RefreshPermanentFolderVisibility()`; callers adding permanent folders
+  // directly under `root_` must call it after adding all of them.
   BookmarkNode* AddNode(BookmarkNode* parent,
                         size_t index,
                         std::unique_ptr<BookmarkNode> node,
@@ -530,6 +540,12 @@ class BookmarkModel : public BookmarkUndoProvider,
       const BookmarkNode* node,
       NodeTypeForUuidLookup old_type_for_uuid_lookup,
       NodeTypeForUuidLookup new_type_for_uuid_lookup);
+
+  // Returns true if `node` is non-null and currently part of this model
+  // (including `root_node()`, permanent folders, managed nodes, and user
+  // bookmarks). Returns false for null, removed nodes (even if still alive for
+  // undo), or nodes belonging to another model or tree.
+  bool IsNodeInModel(const BookmarkNode* node) const;
 
   // Returns true if the parent and index are valid.
   bool IsValidIndex(const BookmarkNode* parent, size_t index, bool allow_end);
@@ -667,6 +683,11 @@ class BookmarkModel : public BookmarkUndoProvider,
   base::flat_map<NodeTypeForUuidLookup, UuidIndex> uuid_index_;
 
   scoped_refptr<UrlIndex> url_index_;
+
+  // All nodes in the model (including `root_node()`, permanent folders, and
+  // managed nodes) indexed by `BookmarkNode::id()`. Declared after `url_index_`
+  // so it is destroyed before `url_index_` and `owned_root_`.
+  IdIndex id_index_;
 
   // See description of IsDoingExtensiveChanges above.
   int extensive_changes_ = 0;

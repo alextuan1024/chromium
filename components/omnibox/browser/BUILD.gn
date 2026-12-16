@@ -78,7 +78,6 @@ aggregate_vector_icons("omnibox_vector_icons") {
     "install_desktop.icon",
     "install_desktop_old.icon",
     "journeys_chrome_refresh_old.icon",
-    "journeys_old.icon",
     "notes_spark.icon",
     "notes_spark_old.icon",
     "notification_add.icon",
@@ -96,8 +95,6 @@ aggregate_vector_icons("omnibox_vector_icons") {
     "search_spark.icon",
     "search_spark_old.icon",
     "secure_page_info_chrome_refresh_old.icon",
-    "share.icon",
-    "share_chrome_refresh_old.icon",
     "spark.icon",
     "star.icon",
     "star_active_chrome_refresh_old.icon",
@@ -118,27 +115,6 @@ aggregate_vector_icons("omnibox_vector_icons") {
     "wb_sunny.icon",
     "wb_sunny_filled.icon",
   ]
-
-  if (is_mac) {
-    sources += [
-      "ios_share.icon",
-      "share_mac_chrome_refresh_old.icon",
-    ]
-  }
-
-  if (is_win) {
-    sources += [
-      "share_win_chrome_refresh_old.icon",
-      "share_windows.icon",
-    ]
-  }
-
-  if (is_linux) {
-    sources += [
-      "send.icon",
-      "share_linux_chrome_refresh_old.icon",
-    ]
-  }
 }
 
 static_library("vector_icons") {
@@ -394,6 +370,7 @@ static_library("browser") {
     ":pref_names",
     "//base",
     "//base:i18n",
+    "//base/i18n:language_tag",
     "//components/content_settings/core/browser",
     "//components/google/core/common",
     "//components/history/core/browser",
@@ -401,14 +378,12 @@ static_library("browser") {
     "//components/lens/proto/server:proto",
     "//components/omnibox/common",
     "//components/omnibox/resources:omnibox_pedal_synonyms",
+    "//components/optimization_guide/core",
     "//components/saved_tab_groups/public",
     "//components/security_state/core",
+    "//third_party/litert:tflite",
     "//third_party/metrics_proto",
     "//third_party/omnibox_proto",
-    "//third_party/tflite",
-    "//third_party/tflite:tflite_public_headers",
-    "//third_party/tflite_support",
-    "//third_party/tflite_support:tflite_support_proto",
     "//url",
   ]
 
@@ -425,7 +400,7 @@ static_library("browser") {
     "//components/metrics",
     "//components/navigation_metrics",
     "//components/open_from_clipboard",
-    "//components/optimization_guide/core",
+    "//components/optimization_guide/core/inference:tflite_tensor_conversions",
     "//components/optimization_guide/proto:optimization_guide_proto",
     "//components/pref_registry",
     "//components/prefs",
@@ -464,6 +439,8 @@ static_library("browser") {
     sources += [
       "actions/omnibox_action_factory_android.cc",
       "actions/omnibox_action_factory_android.h",
+      "android/omnibox_icon_bridge.cc",
+      "android/omnibox_icon_bridge.h",
       "autocomplete_match_android.cc",
       "autocomplete_result_android.cc",
     ]
@@ -667,7 +644,6 @@ if (is_android) {
     ]
     deps = [
       ":java_resources",
-      "//chrome/browser/flags:java",
       "//components/browser_ui/styles/android:java_resources",
       "//components/embedder_support/android:util_java",
       "//components/security_state/core:security_state_enums_java",
@@ -683,6 +659,7 @@ if (is_android) {
       "android/java/src/org/chromium/components/omnibox/AutocompleteRequestType.java",
       "android/java/src/org/chromium/components/omnibox/AutocompleteResult.java",
       "android/java/src/org/chromium/components/omnibox/OmniboxFocusReason.java",
+      "android/java/src/org/chromium/components/omnibox/OmniboxIconBridge.java",
       "android/java/src/org/chromium/components/omnibox/PageClassificationUtils.java",
       "android/java/src/org/chromium/components/omnibox/TextSelection.java",
       "android/java/src/org/chromium/components/omnibox/ToolModeUtils.java",
@@ -699,9 +676,6 @@ if (is_android) {
       "//components/browser_ui/settings/android:java",
       "//components/browser_ui/styles/android:java_resources",
       "//components/browser_ui/widget/android:java",
-      "//components/cached_flags:java",
-      "//components/embedder_support/android:util_java",
-      "//components/omnibox/common:features_java",
       "//components/search_engines/android:java",
       "//third_party/android_deps:protobuf_lite_runtime_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
@@ -729,6 +703,7 @@ if (is_android) {
     sources = [
       "android/java/src/org/chromium/components/omnibox/AutocompleteInputUnitTest.java",
       "android/java/src/org/chromium/components/omnibox/AutocompleteResultUnitTest.java",
+      "android/java/src/org/chromium/components/omnibox/OmniboxIconBridgeUnitTest.java",
       "android/java/src/org/chromium/components/omnibox/OmniboxUrlEmphasizerUnitTest.java",
       "android/java/src/org/chromium/components/omnibox/PageClassificationUtilsUnitTest.java",
       "android/java/src/org/chromium/components/omnibox/SecurityStatusIconUnitTest.java",
@@ -741,11 +716,10 @@ if (is_android) {
       "//base:base_java",
       "//base:base_java_test_support",
       "//base:base_junit_test_support",
-      "//components/browser_ui/settings/android:java",
       "//components/browser_ui/styles/android:java_resources",
-      "//components/omnibox/common:features_java",
       "//components/security_state/core:security_state_enums_java",
       "//third_party/android_deps:protobuf_lite_runtime_java",
+      "//third_party/jni_zero:jni_zero_java",
       "//third_party/junit",
       "//third_party/metrics_proto:metrics_proto_java",
       "//third_party/mockito:mockito_java",
@@ -790,6 +764,7 @@ if (is_android) {
       "//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/suggestions/action/OmniboxActionFactory.java",
       "android/java/src/org/chromium/components/omnibox/AutocompleteMatch.java",
       "android/java/src/org/chromium/components/omnibox/AutocompleteResult.java",
+      "android/java/src/org/chromium/components/omnibox/OmniboxIconBridge.java",
       "android/java/src/org/chromium/components/omnibox/action/OmniboxAction.java",
     ]
   }
@@ -839,6 +814,7 @@ static_library("test_support") {
   public_deps = [
     ":browser",
     "//base",
+    "//base/i18n:language_tag",
   ]
 
   deps = [
@@ -906,6 +882,7 @@ source_set("unit_tests") {
     "autocomplete_grouper_groups_unittest.cc",
     "autocomplete_grouper_sections_unittest.cc",
     "autocomplete_input_unittest.cc",
+    "autocomplete_match_classification_unittest.cc",
     "autocomplete_match_type_unittest.cc",
     "autocomplete_match_unittest.cc",
     "autocomplete_provider_unittest.cc",
@@ -1091,7 +1068,10 @@ source_set("unit_tests") {
   }
 
   if (is_android) {
-    sources += [ "omnibox_word_boundary_unittest.cc" ]
+    sources += [
+      "android/omnibox_icon_bridge_unittest.cc",
+      "omnibox_word_boundary_unittest.cc",
+    ]
     deps += [ "//components/location/android:test_support" ]
   }
 
@@ -1134,6 +1114,7 @@ fuzzer_test("search_suggestion_parser_fuzzer") {
 }
 
 mojom("mojo_bindings") {
+  generate_java = true
   sources = [ "omnibox.mojom" ]
   webui_module_path = "chrome://resources/mojo/components/omnibox/browser"
 
@@ -1141,6 +1122,7 @@ mojom("mojo_bindings") {
     "//components/omnibox/composebox:mojo_bindings",
     "//mojo/public/mojom/base",
     "//ui/base/mojom",
+    "//ui/gfx/geometry/mojom",
     "//ui/gfx/mojom",
     "//ui/gfx/range/mojom",
     "//url/mojom:url_mojom_gurl",
@@ -1159,6 +1141,7 @@ mojom("mojo_bindings") {
 
 if (!is_ios) {
   mojom("fusebox_action_mojo_bindings") {
+    generate_java = true
     sources = [ "fusebox_action.mojom" ]
     webui_module_path = "chrome://resources/mojo/components/omnibox/browser"
     public_deps = [ "//components/omnibox/composebox:mojo_bindings" ]
@@ -1178,6 +1161,7 @@ if (!is_ios) {
   }
 
   mojom("suggest_template_info_mojo_bindings") {
+    generate_java = true
     sources = [ "suggest_template_info.mojom" ]
     webui_module_path = "chrome://resources/mojo/components/omnibox/browser"
     public_deps = [

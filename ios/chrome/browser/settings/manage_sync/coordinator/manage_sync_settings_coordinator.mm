@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/settings/manage_sync/coordinator/manage_sync_settings_coordinator.h"
 
+#import <UIKit/UIKit.h>
+
 #import "base/check_op.h"
 #import "base/functional/bind.h"
 #import "base/functional/callback.h"
@@ -440,10 +442,7 @@ enum class ActionAfterReauth {
   }
   GURL url = google_util::AppendGoogleLocaleParam(
       GURL(kSyncGoogleDashboardURL),
-      std::string(GetApplicationContext()
-                      ->GetApplicationLocaleStorage()
-                      ->GetTag()
-                      .tag_string()));
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag());
   OpenNewTabCommand* command = [OpenNewTabCommand commandWithURLFromChrome:url];
   id<SceneCommands> handler =
       HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
@@ -522,14 +521,15 @@ enum class ActionAfterReauth {
   // Stopping the manage accounts coordinator if it’s already opened. See
   // crbug.com/383373460
   [self stopManageAccountsNavigationController];
-  _manageAccountsNavigationController = [SettingsNavigationController
-             accountsControllerForBrowser:self.browser
-                       baseViewController:self.viewController
-                                 delegate:self
-                closeSettingsOnAddAccount:NO
-                        showSignoutButton:NO
-                           showDoneButton:YES
-      signoutDismissalByParentCoordinator:YES];
+  _manageAccountsNavigationController =
+      [SettingsNavigationController accountsControllerForBrowser:self.browser
+                                                        delegate:self
+                                       closeSettingsOnAddAccount:NO
+                                               showSignoutButton:NO
+                                                  showDoneButton:YES];
+  [self.viewController presentViewController:_manageAccountsNavigationController
+                                    animated:YES
+                                  completion:nil];
 }
 
 - (void)showManageYourGoogleAccount {
@@ -767,7 +767,7 @@ enum class ActionAfterReauth {
 #pragma mark - BulkUploadCoordinatorDelegate
 
 - (void)bulkUploadCoordinatorShouldStop:(BulkUploadCoordinator*)coordinator {
-  CHECK_EQ(coordinator, _bulkUploadCoordinator, base::NotFatalUntil::M155);
+  CHECK_EQ(coordinator, _bulkUploadCoordinator);
   [self stopBulkUpload];
 }
 

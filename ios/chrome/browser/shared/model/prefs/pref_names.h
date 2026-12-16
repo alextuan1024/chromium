@@ -307,12 +307,6 @@ inline constexpr char kIOSLastKnownNTPWebStateIndex[] =
 inline constexpr char kIosMagicStackSegmentationMVTImpressionsSinceFreshness[] =
     "ios.magic_stack_segmentation.most_visited_sites_freshness";
 
-// Integer representing the number of impressions of the Parcel Tracking module
-// since a freshness signal.
-inline constexpr char
-    kIosMagicStackSegmentationParcelTrackingImpressionsSinceFreshness[] =
-        "ios.magic_stack_segmentation.parcel_tracking_freshness";
-
 // Integer representing the number of impressions of the ShopCard module
 // since a freshness signal.
 inline constexpr char
@@ -375,6 +369,11 @@ inline constexpr char kIosPromosManagerSingleDisplayPendingPromos[] =
 // campaigns.
 inline constexpr char kIosPromosManagerSingleDisplayActivePromos[] =
     "ios.promos_manager.single_display_active_promos";
+
+// Time preference containing the last time the user reopened a recently closed
+// tab from Recent Tabs.
+inline constexpr char kIosRecentlyClosedLastReopenTime[] =
+    "ios.recently_closed.last_reopen_time";
 
 // Time preference containing the last run time of the Safety Check.
 inline constexpr char kIosSafetyCheckManagerLastRunTime[] =
@@ -578,12 +577,6 @@ inline constexpr char kLevelUpPhotoSearchesPerformedStat[] =
 inline constexpr char kNTPContentSuggestionsEnabled[] =
     "ios.ntp.content_suggestions_enabled";
 
-// Added in M149 to resolve an issue where images were stored too large on disk
-// after being upscaled and transcoded. This will be removed after M153 when the
-// migration is complete.
-inline constexpr char kIosImageFetcherShouldClearCache[] =
-    "ios.image_fetcher_should_clear_cache";
-
 // Preference that holds a boolean indicating whether suggestions for supervised
 // users on the NTP are enabled.
 inline constexpr char kNTPContentSuggestionsForSupervisedUserEnabled[] =
@@ -736,6 +729,9 @@ inline constexpr char kAgeMismatchSignoutTimestamp[] =
 inline constexpr char kAllowChromeDataInBackups[] =
     "ios.allow_chrome_data_in_backups";
 
+// A boolean specifying whether the dinosaur easter egg game is enabled.
+inline constexpr char kAllowDinosaurEasterEgg[] = "allow_dinosaur_easter_egg";
+
 // Preference that holds the string value indicating the NTP URL to use for the
 // NTP Location policy.
 inline constexpr char kNewTabPageLocationOverride[] =
@@ -857,6 +853,9 @@ inline constexpr char kIOSBwgConsent[] = "ios.bwg.consent";
 // A boolean specifying whether the Gemini Live consent form has been accepted.
 inline constexpr char kIOSGeminiLiveConsent[] = "ios.bwg.live_consent";
 
+// A boolean specifying whether the Gemini Actor consent form has been accepted.
+inline constexpr char kIOSGeminiActorConsent[] = "ios.bwg.actor_consent";
+
 // A boolean specifying whether the BWG precise location setting is enabled.
 inline constexpr char kIOSBWGPreciseLocationSetting[] =
     "ios.bwg.precise.location.setting";
@@ -864,10 +863,6 @@ inline constexpr char kIOSBWGPreciseLocationSetting[] =
 // A boolean specifying whether the BWG page content setting is enabled.
 inline constexpr char kIOSBWGPageContentSetting[] =
     "ios.bwg.page.content.setting";
-
-// An integer specifying how many times the BWG Promo was shown.
-inline constexpr char kIOSBWGPromoImpressionCount[] =
-    "ios.bwg.promo_impressions";
 
 // A boolean specifying whether the Gemini Live intro sequence has been played.
 inline constexpr char kIOSGeminiLiveIntroPlayed[] =
@@ -879,6 +874,10 @@ inline constexpr char kIOSGeminiCameraSetting[] = "ios.gemini.camera.setting";
 // A boolean specifying whether the Gemini suggestions setting is enabled.
 inline constexpr char kIOSGeminiSuggestionsSetting[] =
     "ios.gemini.suggestions.setting";
+
+// A boolean specifying whether the Gemini Auto Browse setting is enabled.
+inline constexpr char kIOSGeminiAutoBrowseSetting[] =
+    "ios.gemini.auto_browse.setting";
 
 // A dictionary storing per-vertical UI state (consecutive Message ignores,
 // whether a Message was accepted, and whether the vertical permanently switched

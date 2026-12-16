@@ -7,6 +7,8 @@
 
 #include "remoting/host/host_main.h"
 
+#include <stdio.h>
+
 #include <string>
 
 #include "base/at_exit.h"
@@ -64,12 +66,25 @@
 #include "base/apple/scoped_nsautorelease_pool.h"
 #endif  // BUILDFLAG(IS_APPLE)
 
+#if BUILDFLAG(IS_MAC)
+#include <cstdlib>
+#include <vector>
+
+#include "remoting/host/audio_capturer_mac.h"
+#include "remoting/host/mac/permission_utils.h"
+#include "remoting/host/mac/sandbox_mac.h"
+#endif  // BUILDFLAG(IS_MAC)
+
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
 #include <commctrl.h>
 #include <shellapi.h>
 #endif  // BUILDFLAG(IS_WIN)
+
+#if BUILDFLAG(REMOTING_USE_HOST_ENTRY_POINT)
+#include <iostream>
+#endif  // BUILDFLAG(REMOTING_USE_HOST_ENTRY_POINT)
 
 namespace remoting {
 
@@ -83,6 +98,7 @@ int PeerConnectionProcessMain();
 #endif
 #if BUILDFLAG(IS_WIN)
 int FileChooserMain();
+bool LowerRdpProcessIntegrityLevel();
 int RdpDesktopSessionMain();
 int UrlForwarderConfiguratorMain();
 #endif  // BUILDFLAG(IS_WIN)
@@ -322,6 +338,20 @@ int HostMain(int argc, char** argv) {
     process_type = command_line->GetSwitchValueASCII(kProcessTypeSwitchName);
   }
 
+#if BUILDFLAG(IS_MAC)
+  const bool is_sandboxed_worker = process_type == kProcessTypeNetwork ||
+                                   process_type == kProcessTypePeerConnection;
+  if (is_sandboxed_worker) {
+    // Unlike Linux (`fork()` + `LaunchOptions::PreExecDelegate` in
+    // `LinuxWorkerProcessLauncherDelegate`), `base::LaunchProcess()` on macOS
+    // uses `posix_spawn()`, which has no `PreExecDelegate`
+    // (`!BUILDFLAG(IS_APPLE)`) and no public macOS `posix_spawn` API to switch
+    // to an arbitrary UID/GID before `exec`. Drop `root -> nobody` (-2) here at
+    // the start of `HostMain()`.
+    mac::DropRootPrivilegesAndAcquireBootstrapPort();
+  }
+#endif  // BUILDFLAG(IS_MAC)
+
 #if BUILDFLAG(IS_LINUX)
   if (process_type == kProcessTypePeerConnection) {
     // The peer connection process handles untrusted network traffic, and all
@@ -353,6 +383,33 @@ int HostMain(int argc, char** argv) {
   // Enable debug logs.
   InitHostLogging();
 
+#if BUILDFLAG(IS_MAC)
+  if (command_line->HasSwitch(kCheckAccessibilityPermissionSwitchName)) {
+    return mac::CanInjectInput() ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (command_line->HasSwitch(kCheckScreenRecordingPermissionSwitchName)) {
+    bool permission_granted = mac::CanRecordScreen();
+    if (!permission_granted) {
+      // This adds the host bundle to the list of apps under Security & Privacy
+      // -> Screen Recording. This may also show a system prompt (if the bundle
+      // was not previously in the list).
+      mac::RequestScreenCapturePermission();
+    }
+    return permission_granted ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (command_line->HasSwitch(kListAudioDevicesSwitchName)) {
+    std::vector<AudioCapturerMac::AudioDeviceInfo> audio_devices =
+        AudioCapturerMac::GetAudioDevices();
+    printf("Audio devices:\n");
+    for (const auto& audio_device : audio_devices) {
+      printf("\n");
+      printf("  Device name: %s\n", audio_device.device_name.c_str());
+      printf("  Device UID: %s\n", audio_device.device_uid.c_str());
+    }
+    return kSuccessExitCode;
+  }
+#endif  // BUILDFLAG(IS_MAC)
+
 #if !BUILDFLAG(IS_CHROMEOS)
   if (command_line->HasSwitch(kAgentStatusSwitchName) ||
       command_line->HasSwitch(kTerminalTitleSwitchName)) {
@@ -367,6 +424,18 @@ int HostMain(int argc, char** argv) {
   // Only allow root to access the runtime state.
   EnsureRootOwnedDirectory(GetRunDir(), 0700);
 #endif  // BUILDFLAG(IS_LINUX)
+
+#if BUILDFLAG(IS_WIN)
+  if (process_type == kProcessTypeRdpDesktopSession) {
+    // Lower the RDP session process (remoting_curtain.exe, COM-activated as
+    // LocalService) to Medium IL before initializing Crashpad or other host
+    // subsystems, so its Crashpad handler also runs at Medium IL rather than
+    // System IL when operating on LocalService's Crashpad database.
+    if (!LowerRdpProcessIntegrityLevel()) {
+      return kInitializationFailed;
+    }
+  }
+#endif  // BUILDFLAG(IS_WIN)
 
 #if defined(REMOTING_ENABLE_CRASH_REPORTING)
   // Initialize crash reporting as early as possible. On Mac the command-line
@@ -406,14 +475,18 @@ int HostMain(int argc, char** argv) {
       InitializeCrashpadReporting();
     }
 #elif BUILDFLAG(IS_WIN)
-    // TODO: joedow - Enable crash reporting for the RDP process.
     if (command_line->HasSwitch(kCrashpadHandlerPipe)) {
       if (!InitializeCrashpadClient(
               command_line->GetSwitchValueNative(kCrashpadHandlerPipe))) {
         LOG(ERROR) << "Failed to initialize Crashpad client.";
       }
     } else if (process_type == kProcessTypeDaemon ||
+               process_type == kProcessTypeRdpDesktopSession ||
                process_type == kProcessTypeSingleProcessHost) {
+      // The RDP desktop session (remoting_curtain.exe) is COM-activated as
+      // LocalService rather than spawned by the daemon, so it starts its own
+      // Medium-IL Crashpad handler here (after LowerRdpProcessIntegrityLevel())
+      // using LocalService's hardened Crashpad database.
       InitializeCrashpadReporting();
     } else if (process_type == kProcessTypeDesktop ||
                process_type == kProcessTypeNetwork ||
@@ -451,6 +524,12 @@ int HostMain(int argc, char** argv) {
 
   remoting::LoadResources("");
 
+#if BUILDFLAG(IS_MAC)
+  if (is_sandboxed_worker) {
+    mac::EnterSeatbeltSandbox(process_type);
+  }
+#endif  // BUILDFLAG(IS_MAC)
+
   bool is_broker_process = false;
 #if !BUILDFLAG(IS_MAC)
   // The single-process host process should act as the mojo broker, except on
@@ -470,9 +549,23 @@ int HostMain(int argc, char** argv) {
     Usage(command_line->GetProgram());
   }
 
-  remoting::UnloadResources();
-
   return exit_code;
 }
+
+#if BUILDFLAG(REMOTING_USE_HOST_ENTRY_POINT)
+void RunHostMainAndExit(int (*main_fn)(int, char**)) {
+  // CommandLine::Init() ignores the passed parameters on Windows, so it is
+  // safe to pass (0, nullptr) here.
+  int exit_code = main_fn(0, nullptr);
+  // ExitProcess() bypasses remoting_core.dll CRT atexit stdio flushing, so
+  // flush C++ and C output streams centrally before terminating.
+  std::cout.flush();
+  std::clog.flush();
+  std::wcout.flush();
+  std::wclog.flush();
+  fflush(nullptr);
+  ::ExitProcess(exit_code);
+}
+#endif  // BUILDFLAG(REMOTING_USE_HOST_ENTRY_POINT)
 
 }  // namespace remoting

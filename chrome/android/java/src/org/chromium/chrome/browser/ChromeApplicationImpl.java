@@ -6,9 +6,9 @@ package org.chromium.chrome.browser;
 
 import android.app.Application;
 import android.content.res.Configuration;
-import android.os.Build;
 
 import org.chromium.base.BinderCallsListener;
+import org.chromium.base.MemoryPressureListener;
 import org.chromium.base.SysUtils;
 import org.chromium.base.version_info.Channel;
 import org.chromium.base.version_info.VersionConstants;
@@ -26,6 +26,7 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fonts.FontPreloader;
 import org.chromium.chrome.browser.night_mode.SystemNightModeMonitor;
 import org.chromium.chrome.browser.notifications.chime.ChimeDelegate;
+import org.chromium.chrome.browser.tips.TipsNotificationPermissionObserver;
 import org.chromium.components.browser_ui.util.BrowserUiUtilsCachedFlags;
 import org.chromium.components.browser_ui.util.GlobalDiscardableReferencePool;
 import org.chromium.components.module_installer.util.ModuleUtil;
@@ -84,6 +85,7 @@ public class ChromeApplicationImpl extends SplitCompatApplication.Impl {
         // Set Chrome factory for mapping BackgroundTask classes to TaskIds.
         ChromeBackgroundTaskFactory.setAsDefault();
         ContextualNotificationPermissionRequesterImpl.initialize();
+        TipsNotificationPermissionObserver.register();
 
         new ChimeDelegate().initialize();
 
@@ -128,7 +130,7 @@ public class ChromeApplicationImpl extends SplitCompatApplication.Impl {
         return (level >= Application.TRIM_MEMORY_RUNNING_LOW
                         && level < Application.TRIM_MEMORY_UI_HIDDEN)
                 || level >= Application.TRIM_MEMORY_MODERATE
-                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                || (MemoryPressureListener.supportsModernTrim()
                         && level >= Application.TRIM_MEMORY_BACKGROUND
                         && ChromeFeatureList.sTrimMemoryBackgroundIsSevere.isEnabled());
     }

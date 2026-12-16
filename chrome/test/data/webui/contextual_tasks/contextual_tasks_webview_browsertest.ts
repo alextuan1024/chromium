@@ -6,12 +6,27 @@ import 'chrome://contextual-tasks/app.js';
 
 import {isFullWebView} from 'chrome://contextual-tasks/web_view_type.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
-import {assertEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
 
 import {fixtureUrl, setupTestHandler} from './contextual_tasks_test_utils.js';
 
-suite('ContextualTasksWebviewTest', function() {
+// Registers the hooks shared by the suites below, which are separate so that
+// each one can run as its own browser test.
+function installWebviewTestHooks() {
+  setup(() => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    loadTimeData.overrideValues({chrome_host: ''});
+  });
+
+  teardown(() => {
+    document.body.innerHTML = window.trustedTypes!.emptyHTML;
+  });
+}
+
+suite('ContextualTasksWebviewTest UrlParams', () => {
+  installWebviewTestHooks();
+
   test('webview does not add gsc param when in tab', async () => {
     const {handler} = setupTestHandler(fixtureUrl);
     handler.setIsShownInTab(true);
@@ -106,6 +121,10 @@ suite('ContextualTasksWebviewTest', function() {
     threadFrame.src = 'https://www.google.com/';
     await completionPromise;
   });
+});
+
+suite('ContextualTasksWebviewTest HeadersHostAndViewport', () => {
+  installWebviewTestHooks();
 
   test('webview adds user agent to request headers', async () => {
     setupTestHandler(fixtureUrl);
@@ -227,5 +246,105 @@ suite('ContextualTasksWebviewTest', function() {
 
     threadFrame.src = 'https://www.google.com/';
     await completionPromise;
+  });
+});
+
+suite('ContextualTasksWebviewTest PermissionRequest', () => {
+  installWebviewTestHooks();
+
+  function dispatchPermissionRequest(
+      threadFrame: HTMLElement, permission: string,
+      url: string): {allowed: boolean, denied: boolean} {
+    let allowed = false;
+    let denied = false;
+    const event = new CustomEvent('permissionrequest', {
+                    bubbles: true,
+                    cancelable: true,
+                  }) as any;
+    event.permission = permission;
+    event.request = {
+      url,
+      allow: () => {
+        allowed = true;
+      },
+      deny: () => {
+        denied = true;
+      },
+    };
+
+    threadFrame.dispatchEvent(event);
+    return {allowed, denied};
+  }
+
+  async function createThreadFrame() {
+    setupTestHandler(fixtureUrl);
+
+    const appElement = document.createElement('contextual-tasks-app');
+    document.body.appendChild(appElement);
+    await microtasksFinished();
+
+    const threadFrame = appElement.$.threadFrame;
+    assertTrue(!!threadFrame, 'Thread frame not found');
+    return threadFrame;
+  }
+
+  test('geolocation allowed for exact google base origin', async () => {
+    const threadFrame = await createThreadFrame();
+    const result = dispatchPermissionRequest(
+        threadFrame, 'geolocation', 'https://www.google.com/search?q=test');
+    assertTrue(result.allowed);
+    assertFalse(result.denied);
+  });
+
+  test('geolocation denied for non-matching origins and urls', async () => {
+    const threadFrame = await createThreadFrame();
+    const disallowedUrls = [
+      'https://example.com/page',
+      'https://sites.google.com/page',
+      'https://evil.googleusercontent.com/page',
+      'http://www.google.com/search?q=test',
+      'https://www.google.com:8443/search?q=test',
+      'about:blank',
+      'not-a-valid-url',
+      '',
+    ];
+    for (const url of disallowedUrls) {
+      const result = dispatchPermissionRequest(threadFrame, 'geolocation', url);
+      assertFalse(result.allowed, `Expected geolocation denied for ${url}`);
+      assertTrue(result.denied, `Expected explicit deny for ${url}`);
+    }
+  });
+
+  test('geolocation denied when googleBaseOrigin is empty', async () => {
+    const originalGoogleBaseOrigin =
+        loadTimeData.valueExists('googleBaseOrigin') ?
+        loadTimeData.getString('googleBaseOrigin') :
+        '';
+    loadTimeData.overrideValues({googleBaseOrigin: ''});
+    try {
+      const threadFrame = await createThreadFrame();
+      const result = dispatchPermissionRequest(
+          threadFrame, 'geolocation', 'https://www.google.com/search?q=test');
+      assertFalse(result.allowed);
+      assertTrue(result.denied);
+    } finally {
+      loadTimeData.overrideValues({googleBaseOrigin: originalGoogleBaseOrigin});
+    }
+  });
+
+  test('download permission allowed', async () => {
+    const threadFrame = await createThreadFrame();
+    const result = dispatchPermissionRequest(
+        threadFrame, 'download', 'https://www.google.com/image.png');
+    assertTrue(result.allowed);
+    assertFalse(result.denied);
+  });
+
+  test('unhandled permission denied by default', async () => {
+    const threadFrame = await createThreadFrame();
+    const result = dispatchPermissionRequest(
+        threadFrame, 'media', 'https://www.google.com/');
+    assertFalse(result.allowed);
+    assertTrue(result.denied);
   });
 });

@@ -30,6 +30,7 @@
 #include "ui/views/controls/label.h"
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/style/typography.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/widget/widget.h"
 
 using base::UserMetricsAction;
@@ -84,7 +85,7 @@ void CriticalNotificationBubbleView::OnCountdown() {
 
     base::RecordAction(UserMetricsAction("CriticalNotification_AutoRestart"));
     refresh_timer_.Stop();
-    chrome::AttemptRestart();
+    chrome::AttemptRestart(chrome::RestartReason::kCriticalUpdate);
   }
 
   // Update the counter. It may seem counter-intuitive to update the message
@@ -125,7 +126,7 @@ void CriticalNotificationBubbleView::OnDialogCancelled() {
 void CriticalNotificationBubbleView::OnDialogAccepted() {
   UpgradeDetector::GetInstance()->acknowledge_critical_update();
   base::RecordAction(UserMetricsAction("CriticalNotification_Restart"));
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kCriticalUpdate);
 }
 
 void CriticalNotificationBubbleView::Init() {

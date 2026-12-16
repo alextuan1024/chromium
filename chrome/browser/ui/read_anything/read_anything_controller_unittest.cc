@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 
+#include "base/memory/weak_ptr.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/time/time.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
@@ -20,20 +21,21 @@
 #include "chrome/browser/ui/side_panel/mock_side_panel_ui.h"
 #include "chrome/browser/ui/side_panel/side_panel_enums.h"
 #include "chrome/browser/ui/side_panel/side_panel_registry.h"
+#include "chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_ui.h"
+#include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
 #include "chrome/common/read_anything/read_anything.mojom.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/prefs/pref_service.h"
 #include "components/tabs/public/mock_tab_interface.h"
+#include "content/public/browser/visibility.h"
+#include "content/public/test/scoped_web_ui_controller_factory_registration.h"
 #include "pdf/buildflags.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
-
-#if BUILDFLAG(ENABLE_PDF)
 #include "url/gurl.h"
-#endif  // BUILDFLAG(ENABLE_PDF)
 
 using read_anything::mojom::ReadAnythingOpenTrigger;
-using read_anything::mojom::ReadAnythingPresentationState;
+using read_anything::mojom::ReadAnythingWebUiOwner;
 
 namespace {
 
@@ -84,11 +86,10 @@ class ReadAnythingControllerUnitTest : public ChromeRenderViewHostTestHarness {
         mock_browser_window_interface_->GetUnownedUserDataHost());
     ON_CALL(*mock_side_panel_ui_,
             Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
-        .WillByDefault([this]() {
-          SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
-        });
+        .WillByDefault(
+            [this]() { SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel); });
     ON_CALL(*mock_side_panel_ui_, Close).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     });
 
     mock_tab_ = std::make_unique<tabs::MockTabInterface>();
@@ -109,11 +110,10 @@ class ReadAnythingControllerUnitTest : public ChromeRenderViewHostTestHarness {
 
     ON_CALL(mock_immersive_observer_, OnShowImmersive)
         .WillByDefault([this](ReadAnythingOpenTrigger trigger) {
-          SetPresentationState(
-              ReadAnythingPresentationState::kInImmersiveOverlay);
+          SetWebUiOwner(ReadAnythingWebUiOwner::kImmersiveOverlay);
         });
     ON_CALL(mock_immersive_observer_, OnCloseImmersive).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     });
 
     controller_->AddImmersiveActivationObserver(&mock_immersive_observer_);
@@ -122,7 +122,7 @@ class ReadAnythingControllerUnitTest : public ChromeRenderViewHostTestHarness {
 
   void TearDown() override {
     if (controller_) {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
       controller_->RemoveImmersiveActivationObserver(&mock_immersive_observer_);
       controller_->RemoveObserver(&lifecycle_observer_);
     }
@@ -148,8 +148,55 @@ class ReadAnythingControllerUnitTest : public ChromeRenderViewHostTestHarness {
   void TogglePresentation(bool is_user_initiated) {
     controller_->TogglePresentation(is_user_initiated);
   }
-  void SetPresentationState(ReadAnythingPresentationState new_state) {
-    controller_->set_presentation_state(new_state);
+  void SetWebUiOwner(ReadAnythingWebUiOwner new_owner) {
+    controller_->set_web_ui_owner(new_owner);
+  }
+  void NotifyReadAnythingVisibilityChanged(content::Visibility visibility) {
+    controller_->OnReadAnythingVisibilityChanged(visibility);
+  }
+
+  // Creates a WebUI wrapper, simulates it becoming visible and shown, and
+  // returns ownership to the controller so the wrapper stays cached for reuse.
+  base::WeakPtr<content::WebContents> CreateAndCacheShownWebUIWrapper(
+      ReadAnythingWebUiOwner owner) {
+    ReadAnythingContentsWrapper wrapper =
+        controller_->GetOrCreateWebUIWrapper(owner);
+    base::WeakPtr<content::WebContents> contents =
+        wrapper->web_contents()->GetWeakPtr();
+    NotifyReadAnythingVisibilityChanged(content::Visibility::VISIBLE);
+    controller_->OnEntryShown(ReadAnythingOpenTrigger::kOmniboxChip);
+    NotifyReadAnythingVisibilityChanged(content::Visibility::HIDDEN);
+    controller_->TransferWebUiOwnership(std::move(wrapper), owner);
+    controller_->OnEntryHidden();
+    return contents;
+  }
+
+  void ExpectShowImmersiveOpensIn(ReadAnythingWebUiOwner expected) {
+    base::HistogramTester histogram_tester;
+    if (expected == ReadAnythingWebUiOwner::kSidePanel) {
+      EXPECT_CALL(mock_immersive_observer_, OnShowImmersive).Times(0);
+      EXPECT_CALL(*mock_side_panel_ui_,
+                  Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
+          .Times(1);
+    } else {
+      EXPECT_EQ(expected, ReadAnythingWebUiOwner::kImmersiveOverlay);
+      EXPECT_CALL(mock_immersive_observer_,
+                  OnShowImmersive(ReadAnythingOpenTrigger::kOmniboxChip))
+          .Times(1);
+      EXPECT_CALL(*mock_side_panel_ui_,
+                  Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
+          .Times(0);
+    }
+    ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
+    EXPECT_EQ(controller_->GetWebUiOwner(), expected);
+    if (expected == ReadAnythingWebUiOwner::kSidePanel) {
+      histogram_tester.ExpectUniqueSample(
+          "Accessibility.ReadAnything.SidePanelTriggeredByEmptyState",
+          ReadAnythingOpenTrigger::kOmniboxChip, 1);
+    } else {
+      histogram_tester.ExpectTotalCount(
+          "Accessibility.ReadAnything.SidePanelTriggeredByEmptyState", 0);
+    }
   }
 
   // Makes the hosts report to the controller when they show or hide Reading
@@ -160,22 +207,21 @@ class ReadAnythingControllerUnitTest : public ChromeRenderViewHostTestHarness {
     ON_CALL(*mock_side_panel_ui_,
             Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
         .WillByDefault([this]() {
-          SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+          SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
           controller_->OnEntryShown(
               ReadAnythingOpenTrigger::kReadAnythingTogglePresentationButton);
         });
     ON_CALL(*mock_side_panel_ui_, Close).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
       controller_->OnEntryHidden();
     });
     ON_CALL(mock_immersive_observer_, OnShowImmersive)
         .WillByDefault([this](ReadAnythingOpenTrigger trigger) {
-          SetPresentationState(
-              ReadAnythingPresentationState::kInImmersiveOverlay);
+          SetWebUiOwner(ReadAnythingWebUiOwner::kImmersiveOverlay);
           controller_->OnEntryShown(trigger);
         });
     ON_CALL(mock_immersive_observer_, OnCloseImmersive).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
       controller_->OnEntryHidden();
     });
   }
@@ -196,8 +242,8 @@ TEST_F(ReadAnythingControllerUnitTest,
        OnEmptyStateChanged_EmptyInImmersive_TogglesToSidePanel) {
   base::HistogramTester histogram_tester;
   ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 
   EXPECT_CALL(mock_immersive_observer_, OnCloseImmersive).Times(1);
   EXPECT_CALL(*mock_side_panel_ui_,
@@ -205,8 +251,7 @@ TEST_F(ReadAnythingControllerUnitTest,
       .Times(1);
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
 
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInSidePanel);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kSidePanel);
   histogram_tester.ExpectUniqueSample(
       "Accessibility.ReadAnything.SidePanelTriggeredByEmptyState",
       ReadAnythingOpenTrigger::kReadAnythingTogglePresentationButton, 1);
@@ -215,8 +260,8 @@ TEST_F(ReadAnythingControllerUnitTest,
 TEST_F(ReadAnythingControllerUnitTest,
        OnEmptyStateChanged_NotEmptyInImmersive_StaysImmersive) {
   ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 
   EXPECT_CALL(mock_immersive_observer_, OnCloseImmersive).Times(0);
   EXPECT_CALL(*mock_side_panel_ui_,
@@ -224,20 +269,19 @@ TEST_F(ReadAnythingControllerUnitTest,
       .Times(0);
   controller_->OnEmptyStateChanged(/*is_empty=*/false);
 
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
        OnEmptyStateChanged_EmptyInSidePanel_StaysInSidePanel) {
   base::HistogramTester histogram_tester;
-  SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
 
   EXPECT_CALL(mock_immersive_observer_, OnCloseImmersive).Times(0);
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
 
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInSidePanel);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kSidePanel);
   histogram_tester.ExpectTotalCount(
       "Accessibility.ReadAnything.SidePanelTriggeredByEmptyState", 0);
 }
@@ -245,7 +289,7 @@ TEST_F(ReadAnythingControllerUnitTest,
 TEST_F(ReadAnythingControllerUnitTest,
        OnEmptyStateChanged_OpenWithEmptyState_OpensInSidePanel) {
   base::HistogramTester histogram_tester;
-  SetPresentationState(ReadAnythingPresentationState::kInactive);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
 
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
 
@@ -263,57 +307,125 @@ TEST_F(ReadAnythingControllerUnitTest,
       ReadAnythingOpenTrigger::kOmniboxChip, 1);
 }
 
-TEST_F(ReadAnythingControllerUnitTest, AutomaticToggleDoesNotUpdatePreference) {
-  PrefService* prefs = profile()->GetPrefs();
-  // Initial state should be immersive.
-  EXPECT_EQ(
-      prefs->GetInteger(
-          prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
-      static_cast<int>(read_anything::mojom::ReadAnythingPresentationState::
-                           kInImmersiveOverlay));
+TEST_F(ReadAnythingControllerUnitTest, PrimaryPageChanged_ResetsEmptyState) {
+  NavigateAndCommit(GURL("https://a.test/"));
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
+  controller_->OnEmptyStateChanged(/*is_empty=*/true);
 
-  ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  // The new page hasn't been distilled yet, so the previous page's empty state
+  // shouldn't redirect Reading Mode to the side panel.
+  NavigateAndCommit(GURL("https://b.test/"));
+
+  ExpectShowImmersiveOpensIn(ReadAnythingWebUiOwner::kImmersiveOverlay);
+}
+
+TEST_F(ReadAnythingControllerUnitTest,
+       OnSoftNavigation_IgnoresEmptyStateUntilRecreated) {
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
+  controller_->OnSoftNavigation();
+
+  // The doomed WebUI stays alive in the side panel until replaced; if it
+  // reports empty state before closing, reopening should still open immersive
+  // because a fresh WebUI will be created.
+  controller_->OnEmptyStateChanged(/*is_empty=*/true);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
+
+  ExpectShowImmersiveOpensIn(ReadAnythingWebUiOwner::kImmersiveOverlay);
+}
+
+TEST_F(ReadAnythingControllerUnitTest,
+       GetOrCreateWebUIWrapper_ResetsEmptyState) {
+  content::ScopedWebUIConfigRegistration config_registration(
+      std::make_unique<ReadAnythingUIUntrustedConfig>());
+
+  base::WeakPtr<content::WebContents> original_contents =
+      CreateAndCacheShownWebUIWrapper(ReadAnythingWebUiOwner::kSidePanel);
+  ASSERT_TRUE(original_contents);
+
+  controller_->RecreateWebUIWrapper();
+  controller_->OnEmptyStateChanged(/*is_empty=*/true);
+
+  // Creating a fresh WebUI replaces the cached wrapper, clears
+  // should_recreate_web_ui_, and must also clear the old WebUI's empty state so
+  // closing and reopening doesn't inherit it.
+  ReadAnythingContentsWrapper replacement =
+      controller_->GetOrCreateWebUIWrapper(
+          ReadAnythingWebUiOwner::kImmersiveOverlay);
+  EXPECT_FALSE(original_contents);
+
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
+  ExpectShowImmersiveOpensIn(ReadAnythingWebUiOwner::kImmersiveOverlay);
+}
+
+TEST_F(ReadAnythingControllerUnitTest,
+       GetOrCreateWebUIWrapper_PreservesEmptyStateOnReuse) {
+  content::ScopedWebUIConfigRegistration config_registration(
+      std::make_unique<ReadAnythingUIUntrustedConfig>());
+
+  base::WeakPtr<content::WebContents> original_contents =
+      CreateAndCacheShownWebUIWrapper(
+          ReadAnythingWebUiOwner::kImmersiveOverlay);
+  ASSERT_TRUE(original_contents);
 
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
 
-  EXPECT_EQ(
-      prefs->GetInteger(
-          prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
-      static_cast<int>(ReadAnythingPresentationState::kInImmersiveOverlay));
+  // Reusing the existing WebUI wrapper must preserve is_showing_empty_state_.
+  ReadAnythingContentsWrapper reused_wrapper =
+      controller_->GetOrCreateWebUIWrapper(ReadAnythingWebUiOwner::kSidePanel);
+  EXPECT_EQ(reused_wrapper->web_contents(), original_contents.get());
+  controller_->TransferWebUiOwnership(std::move(reused_wrapper),
+                                      ReadAnythingWebUiOwner::kSidePanel);
+
+  ExpectShowImmersiveOpensIn(ReadAnythingWebUiOwner::kSidePanel);
+}
+
+TEST_F(ReadAnythingControllerUnitTest, AutomaticToggleDoesNotUpdatePreference) {
+  PrefService* prefs = profile()->GetPrefs();
+  // Initial state should be immersive.
+  EXPECT_EQ(prefs->GetInteger(
+                prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
+            static_cast<int>(ReadAnythingWebUiOwner::kImmersiveOverlay));
+
+  ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
+
+  controller_->OnEmptyStateChanged(/*is_empty=*/true);
+
+  EXPECT_EQ(prefs->GetInteger(
+                prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
+            static_cast<int>(ReadAnythingWebUiOwner::kImmersiveOverlay));
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
        TogglePresentation_UpdatesPreferenceWhenUserInitiated) {
   PrefService* prefs = profile()->GetPrefs();
   ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 
   TogglePresentation(/*is_user_initiated=*/true);
 
   EXPECT_EQ(prefs->GetInteger(
                 prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
-            static_cast<int>(ReadAnythingPresentationState::kInSidePanel));
+            static_cast<int>(ReadAnythingWebUiOwner::kSidePanel));
 
-  SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
 
   TogglePresentation(/*is_user_initiated=*/true);
 
-  EXPECT_EQ(
-      prefs->GetInteger(
-          prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
-      static_cast<int>(ReadAnythingPresentationState::kInImmersiveOverlay));
+  EXPECT_EQ(prefs->GetInteger(
+                prefs::kAccessibilityReadAnythingLastOpenedPresentationState),
+            static_cast<int>(ReadAnythingWebUiOwner::kImmersiveOverlay));
 }
 
 TEST_F(ReadAnythingControllerUnitTest, ShowInPreferredUI_RespectsPreference) {
   PrefService* prefs = profile()->GetPrefs();
   prefs->SetInteger(
       prefs::kAccessibilityReadAnythingLastOpenedPresentationState,
-      static_cast<int>(ReadAnythingPresentationState::kInSidePanel));
+      static_cast<int>(ReadAnythingWebUiOwner::kSidePanel));
 
-  SetPresentationState(ReadAnythingPresentationState::kInactive);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
   EXPECT_CALL(mock_immersive_observer_, OnShowImmersive).Times(0);
   EXPECT_CALL(*mock_side_panel_ui_,
               Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
@@ -322,7 +434,7 @@ TEST_F(ReadAnythingControllerUnitTest, ShowInPreferredUI_RespectsPreference) {
 
   prefs->SetInteger(
       prefs::kAccessibilityReadAnythingLastOpenedPresentationState,
-      static_cast<int>(ReadAnythingPresentationState::kInImmersiveOverlay));
+      static_cast<int>(ReadAnythingWebUiOwner::kImmersiveOverlay));
 
   EXPECT_CALL(mock_immersive_observer_,
               OnShowImmersive(ReadAnythingOpenTrigger::kAppMenu))
@@ -339,13 +451,12 @@ TEST_F(ReadAnythingControllerUnitTest, ToggleUI_TogglesAndRespectsPreference) {
   // Preference is Side Panel -> ToggleUI opens Side Panel.
   prefs->SetInteger(
       prefs::kAccessibilityReadAnythingLastOpenedPresentationState,
-      static_cast<int>(ReadAnythingPresentationState::kInSidePanel));
+      static_cast<int>(ReadAnythingWebUiOwner::kSidePanel));
   EXPECT_CALL(*mock_side_panel_ui_,
               Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
       .Times(1);
   ToggleUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInSidePanel);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kSidePanel);
 
   // ToggleUI when open in Side Panel -> closes Side Panel with animation.
   EXPECT_CALL(*mock_side_panel_ui_,
@@ -353,30 +464,28 @@ TEST_F(ReadAnythingControllerUnitTest, ToggleUI_TogglesAndRespectsPreference) {
                     /*suppress_animations=*/false))
       .Times(1);
   ToggleUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInactive);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kController);
 
   // Preference is Immersive -> ToggleUI opens Immersive.
   prefs->SetInteger(
       prefs::kAccessibilityReadAnythingLastOpenedPresentationState,
-      static_cast<int>(ReadAnythingPresentationState::kInImmersiveOverlay));
+      static_cast<int>(ReadAnythingWebUiOwner::kImmersiveOverlay));
   EXPECT_CALL(mock_immersive_observer_,
               OnShowImmersive(ReadAnythingOpenTrigger::kOmniboxChip))
       .Times(1);
   ToggleUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 
   // ToggleUI when open in Immersive -> closes Immersive.
   EXPECT_CALL(mock_immersive_observer_, OnCloseImmersive).Times(1);
   ToggleUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInactive);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kController);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
        ShowImmersiveUI_FromSidePanel_ClosesSidePanelWithoutAnimation) {
-  SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
 
   EXPECT_CALL(*mock_side_panel_ui_,
               Close(SidePanelEntryHideReason::kSidePanelClosed,
@@ -384,14 +493,14 @@ TEST_F(ReadAnythingControllerUnitTest,
       .Times(1);
   EXPECT_CALL(mock_immersive_observer_, OnShowImmersive).Times(1);
   ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
        TogglePresentation_WhileShown_MovesSession) {
   SimulateHostLifecycleEvents();
-  SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
   controller_->OnEntryShown(ReadAnythingOpenTrigger::kAppMenu);
 
   // Switching presentations moves the session to the immersive overlay,
@@ -403,14 +512,14 @@ TEST_F(ReadAnythingControllerUnitTest,
           ReadAnythingOpenTrigger::kReadAnythingTogglePresentationButton))
       .Times(1);
   TogglePresentation(/*is_user_initiated=*/true);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
        TogglePresentation_AfterSoftNavigation_StartsNewSession) {
   SimulateHostLifecycleEvents();
-  SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
   controller_->OnEntryShown(ReadAnythingOpenTrigger::kAppMenu);
 
   // A soft navigation recreates the WebUI the next time it's used, so
@@ -428,8 +537,8 @@ TEST_F(ReadAnythingControllerUnitTest,
                  testing::_));
   }
   TogglePresentation(/*is_user_initiated=*/true);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
@@ -447,8 +556,7 @@ TEST_F(ReadAnythingControllerUnitTest,
               Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
       .Times(0);
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInactive);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kController);
   testing::Mock::VerifyAndClearExpectations(&lifecycle_observer_);
 
   // Opening Reading Mode again later starts a new session.
@@ -457,8 +565,8 @@ TEST_F(ReadAnythingControllerUnitTest,
   EXPECT_CALL(lifecycle_observer_,
               Activate(true, ReadAnythingOpenTrigger::kAppMenu, testing::_));
   ShowImmersiveUI(ReadAnythingOpenTrigger::kAppMenu);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  EXPECT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingControllerUnitTest,
@@ -469,8 +577,7 @@ TEST_F(ReadAnythingControllerUnitTest,
   // OnEntryShown().
   ON_CALL(mock_immersive_observer_, OnShowImmersive)
       .WillByDefault([this](ReadAnythingOpenTrigger trigger) {
-        SetPresentationState(
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+        SetWebUiOwner(ReadAnythingWebUiOwner::kImmersiveOverlay);
       });
   ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
 
@@ -485,14 +592,13 @@ TEST_F(ReadAnythingControllerUnitTest,
                  testing::_));
   }
   controller_->OnEmptyStateChanged(/*is_empty=*/true);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInSidePanel);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kSidePanel);
   testing::Mock::VerifyAndClearExpectations(&lifecycle_observer_);
 
   // Closing the side panel records one shown session (for the side panel) and
   // one early close (for the loading overlay).
   EXPECT_CALL(lifecycle_observer_, Activate(false, testing::_, testing::_));
-  SetPresentationState(ReadAnythingPresentationState::kInactive);
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
   controller_->OnEntryHidden();
   histogram_tester.ExpectTotalCount(
       "Accessibility.ReadAnything.ShownDurationMax1Day", 1);
@@ -517,8 +623,7 @@ TEST_F(ReadAnythingControllerUnitTest,
   EXPECT_CALL(lifecycle_observer_,
               Activate(false, testing::_, testing::Optional(testing::_)));
   TogglePresentation(/*is_user_initiated=*/true);
-  EXPECT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInactive);
+  EXPECT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kController);
   histogram_tester.ExpectTotalCount(
       "Accessibility.ReadAnything.ShownDurationMax1Day", 1);
   testing::Mock::VerifyAndClearExpectations(&lifecycle_observer_);

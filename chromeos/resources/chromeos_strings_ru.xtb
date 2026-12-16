@@ -812,7 +812,7 @@
 <translation id="4428374560396076622">Сеть "<ph name="NETWORK_NAME" />" отключена.</translation>
 <translation id="4428840632568803690">Говорящий <ph name="SPEAKER_LABEL" /></translation>
 <translation id="4429881212383817840">Срок действия билета Kerberos истекает</translation>
-<translation id="4430019312045809116">Объем</translation>
+<translation id="4430019312045809116">Громкость</translation>
 <translation id="4431821876790500265">Посмотреть отчет</translation>
 <translation id="4443192710976771874">красный</translation>
 <translation id="4447592701292766824">Не удалось создать описание этого контента.</translation>
@@ -1304,6 +1304,7 @@
 <translation id="6515056490985026110">Не удалось создать названия, так как расшифровка слишком короткая.</translation>
 <translation id="6516990319416533844">Чтобы проверить скорость зарядки батареи, разрядите ее в течение короткого промежутка времени.</translation>
 <translation id="6517239166834772319">Возможности</translation>
+<translation id="6519652455775285263">Скриншот и домены вкладок Chrome</translation>
 <translation id="6526200165918397681">Подобрать цвет под обои</translation>
 <translation id="6527081081771465939">Неизвестный протокол обеспечения безопасности сети Wi-Fi.</translation>
 <translation id="6527303717912515753">Поделиться</translation>

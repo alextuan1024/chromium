@@ -66,8 +66,7 @@ class SessionsGetRecentlyClosedFunction : public ExtensionFunction {
   api::sessions::Session CreateSessionModel(
       const sessions::tab_restore::Entry& entry);
 #if BUILDFLAG(IS_ANDROID)
-  void OnGetRecentlyClosedWindow(
-      const base::android::JavaRef<jobject>& j_tab_model);
+  void OnGetRecentlyClosedWindow(base::android::JavaRef<jobject> j_tab_model);
 #endif  // BUILDFLAG(IS_ANDROID)
 
   size_t max_results_ = api::sessions::MAX_SESSION_RESULTS;
@@ -115,8 +114,8 @@ class SessionsRestoreFunction : public ExtensionFunction {
  private:
   ResponseValue GetRestoredTabResult(content::WebContents* contents);
   ResponseValue GetRestoredWindowResult(int window_id);
-  ResponseAction RestoreMostRecentlyClosed(BrowserWindowInterface* browser);
-  ResponseAction RestoreLocalSession(const SessionId& session_id,
+  // A null session_id restores the most recently closed entry.
+  ResponseAction RestoreLocalSession(const SessionId* session_id,
                                      BrowserWindowInterface* browser);
   ResponseAction RestoreForeignSession(const SessionId& session_id,
                                        BrowserWindowInterface* browser);
@@ -130,8 +129,7 @@ class SessionsRestoreFunction : public ExtensionFunction {
   ResponseAction QueryRecentlyClosedEntitiesManager(int instance_id);
 
   // Callback for `QueryRecentlyClosedEntitiesManager()`.
-  void OnGetRecentlyClosedWindow(
-      const base::android::JavaRef<jobject>& j_tab_model);
+  void OnGetRecentlyClosedWindow(base::android::JavaRef<jobject> j_tab_model);
 
   // Callback for browser window creation.
   void OnBrowserWindowCreated(BrowserWindowInterface* browser);

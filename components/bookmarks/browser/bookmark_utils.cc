@@ -4,22 +4,26 @@
 
 #include "components/bookmarks/browser/bookmark_utils.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
 #include <array>
-#include <memory>
 #include <unordered_set>
 #include <utility>
 
+#include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/functional/function_ref.h"
 #include "base/i18n/case_conversion.h"
 #include "base/i18n/string_search.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
+#include "base/notreached.h"
 #include "base/strings/string_util.h"
+#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/uuid.h"
@@ -27,6 +31,7 @@
 #include "components/bookmarks/browser/bookmark_client.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/browser/bookmark_node.h"
+#include "components/bookmarks/browser/bookmark_node_iterator.h"
 #include "components/bookmarks/browser/scoped_group_bookmark_actions.h"
 #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
@@ -34,7 +39,6 @@
 #include "components/prefs/pref_service.h"
 #include "components/query_parser/query_parser.h"
 #include "components/url_formatter/url_formatter.h"
-#include "ui/base/models/tree_node_iterator.h"
 #include "url/gurl.h"
 
 using base::Time;
@@ -77,29 +81,15 @@ void CloneBookmarkNodeImpl(BookmarkModel* model,
 bool DoesBookmarkTextContainWords(const std::u16string& text,
                                   const std::vector<std::u16string>& words) {
   for (size_t i = 0; i < words.size(); ++i) {
-    if (!base::i18n::StringSearchIgnoringCaseAndAccents(words[i], text, nullptr,
-                                                        nullptr)) {
+    // Falls back to symmetric case- and accent-insensitive matching when
+    // `base::i18n::kAsymmetricDiacriticStringSearch` is disabled.
+    if (!base::i18n::StringSearch(words[i], text,
+                                  base::i18n::StringSearchSensitivity::
+                                      kCaseInsensitiveAsymmetricAccents)) {
       return false;
     }
   }
   return true;
-}
-
-// Recursively searches for a node satisfying the functor `pred` . Returns
-// nullptr if not found.
-template <typename Predicate>
-const BookmarkNode* FindNode(const BookmarkNode* node, Predicate pred) {
-  if (pred(node)) {
-    return node;
-  }
-
-  for (const auto& child : node->children()) {
-    const BookmarkNode* result = FindNode(child.get(), pred);
-    if (result) {
-      return result;
-    }
-  }
-  return nullptr;
 }
 
 template <class type>
@@ -135,7 +125,7 @@ void GetMostRecentEntries(
     BookmarkModel* model,
     size_t limit,
     std::multiset<const BookmarkNode*, Comparator>* nodes_set) {
-  ui::TreeNodeIterator<const BookmarkNode> iterator(model->root_node());
+  BookmarkNodeIterator iterator(model->root_node());
   while (iterator.has_next()) {
     const BookmarkNode* node = iterator.Next();
     if (node->is_url()) {
@@ -188,7 +178,7 @@ void CloneBookmarkNode(BookmarkModel* model,
 std::vector<raw_ptr<const BookmarkNode>> GetMostRecentlyModifiedUserFolders(
     BookmarkModel* model) {
   std::vector<raw_ptr<const BookmarkNode>> nodes;
-  ui::TreeNodeIterator<const BookmarkNode> iterator(
+  BookmarkNodeIterator iterator(
       model->root_node(), base::BindRepeating(&PruneFoldersForDisplay, model));
 
   while (iterator.has_next()) {
@@ -327,9 +317,7 @@ BookmarkNodesSplitByAccountAndLocal GetPermanentNodesForDisplay(
     const BookmarkModel* model) {
   BookmarkNodesSplitByAccountAndLocal permanent_nodes;
 
-  for (const auto& permanent_node : model->root_node()->children()) {
-    BookmarkNode* node = permanent_node.get();
-
+  for (const BookmarkNode* node : model->root_node()->children()) {
     // Do not include permanent nodes if they should not be visible.
     if (PruneFoldersForDisplay(model, node)) {
       continue;
@@ -416,10 +404,9 @@ std::vector<const BookmarkNode*> GetBookmarksMatchingProperties(
         iterator, model, query, query_words, max_count);
   }
 
-  ui::TreeNodeIterator<const BookmarkNode> iterator(model->root_node());
-  return GetBookmarksMatchingPropertiesImpl<
-      ui::TreeNodeIterator<const BookmarkNode>>(iterator, model, query,
-                                                query_words, max_count);
+  BookmarkNodeIterator iterator(model->root_node());
+  return GetBookmarksMatchingPropertiesImpl<BookmarkNodeIterator>(
+      iterator, model, query, query_words, max_count);
 }
 
 // Parses the provided query and returns a vector of query words.
@@ -484,7 +471,7 @@ void DeleteBookmarkFolders(BookmarkModel* model,
   // Remove the folders that were removed. This has to be done after all the
   // other changes have been committed.
   for (auto iter = ids.begin(); iter != ids.end(); ++iter) {
-    const BookmarkNode* node = GetBookmarkNodeByID(model, *iter);
+    const BookmarkNode* node = model->GetNodeById(*iter);
     if (!node) {
       continue;
     }
@@ -527,12 +514,6 @@ bool IsBookmarkedByUser(BookmarkModel* model, const GURL& url) {
   return false;
 }
 
-const BookmarkNode* GetBookmarkNodeByID(const BookmarkModel* model,
-                                        int64_t id) {
-  return FindNode(model->root_node(),
-                  [id](const BookmarkNode* node) { return node->id() == id; });
-}
-
 bool IsDescendantOf(const BookmarkNode* node, const BookmarkNode* root) {
   return node && node->HasAncestor(root);
 }
@@ -560,6 +541,45 @@ const BookmarkNode* GetParentForNewNodes(BookmarkModel* model,
       GetMostRecentlyModifiedUserFolders(model);
   CHECK(!nodes.empty());
   return nodes[0];
+}
+
+void MakeTitleUnique(size_t child_count,
+                     base::FunctionRef<const BookmarkNode*(size_t)> get_child,
+                     const GURL& url,
+                     std::u16string* title) {
+  std::unordered_set<std::u16string> titles;
+  std::u16string original_title_lower = base::i18n::ToLower(*title);
+  for (size_t i = 0; i < child_count; ++i) {
+    const BookmarkNode* node = get_child(i);
+    if (node->is_url() && node->url() == url &&
+        base::StartsWith(base::i18n::ToLower(node->GetTitle()),
+                         original_title_lower, base::CompareCase::SENSITIVE)) {
+      titles.insert(node->GetTitle());
+    }
+  }
+
+  if (!titles.contains(*title)) {
+    return;
+  }
+
+  for (size_t i = 0; i < titles.size(); ++i) {
+    std::u16string new_title =
+        *title + base::ASCIIToUTF16(base::StringPrintf(" (%zu)", i + 1));
+    if (!titles.contains(new_title)) {
+      *title = std::move(new_title);
+      return;
+    }
+  }
+  NOTREACHED();
+}
+
+void MakeTitleUnique(const BookmarkNode* parent,
+                     const GURL& url,
+                     std::u16string* title) {
+  CHECK(parent);
+  MakeTitleUnique(
+      parent->children().size(),
+      [parent](size_t index) { return parent->children()[index]; }, url, title);
 }
 
 bool PruneFoldersForDisplay(const BookmarkModel* model,

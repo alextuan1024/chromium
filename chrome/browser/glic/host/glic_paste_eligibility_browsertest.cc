@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #include "base/functional/callback_helpers.h"
+#include "base/location.h"
+#include "base/run_loop.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
@@ -27,6 +30,8 @@
 #include "net/dns/mock_host_resolver.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/clipboard_monitor.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/clipboard/test/clipboard_test_util.h"
 #include "ui/base/clipboard/test/test_clipboard.h"
 #include "url/gurl.h"
@@ -111,14 +116,14 @@ class GlicPasteEligibilityBrowserTest : public GlicBrowserTest {
   }
 
   void InstallBlockedNoticesRecorder(content::WebContents* glic_guest) {
-    ASSERT_TRUE(content::ExecJs(glic_guest, R"(
+    ASSERT_TRUE(content::ExecJs(glic_guest, R"js(
       (async () => {
         window.__capturedBlockedNotices = [];
         await window.client.getInitialized();
         window.client.browser.getDataTransferActionsBlockedNotices().subscribe(
             notice => window.__capturedBlockedNotices.push(notice));
       })()
-    )"));
+    )js"));
   }
 
   base::ListValue GetCapturedBlockedNotices(content::WebContents* glic_guest) {
@@ -379,7 +384,7 @@ IN_PROC_BROWSER_TEST_F(
 IN_PROC_BROWSER_TEST_F(
     GlicPasteEligibilityBrowserTest,
     InlineImageSelectionCopyPreservesEligibilityDespiteTrailingEmptyTextWrite) {
-  constexpr char kSelectInlineImageJs[] = R"(
+  constexpr char kSelectInlineImageJs[] = R"js(
     (async () => {
       let box = document.getElementById('img-box');
       if (!box) {
@@ -399,7 +404,7 @@ IN_PROC_BROWSER_TEST_F(
       selection.selectAllChildren(box);
       return selection.rangeCount === 1 && !selection.isCollapsed;
     })()
-  )";
+  )js";
 
   const GURL eligible_url =
       embedded_test_server()->GetURL("eligible.example.com", "/title1.html");
@@ -659,10 +664,10 @@ IN_PROC_BROWSER_TEST_F(
 
   // Copy rich HTML + plain text from the ineligible tab via Blink's real copy
   // pipeline so the clipboard contains multiple formats under a single seqno.
-  ASSERT_TRUE(content::ExecJs(source_contents, R"(
+  ASSERT_TRUE(content::ExecJs(source_contents, R"js(
     document.body.innerHTML = '<b>blocked html</b> plain text';
     window.getSelection().selectAllChildren(document.body);
-  )"));
+  )js"));
   source_contents->Copy();
   ASSERT_TRUE(base::test::RunUntil([&]() {
     auto* clipboard = ui::Clipboard::GetForCurrentThread();
@@ -676,30 +681,15 @@ IN_PROC_BROWSER_TEST_F(
 
   // Focus a rich-text contenteditable target in the Glic guest so a single
   // renderer Paste() triggers multiple per-format ClipboardHost read RPCs
-  // (ReadHtml followed by ReadText fallback). When the guest is embedded in
-  // an outer WebUI WebContents (kGlicNoWebview disabled), first focus the
-  // <webview> and its internal <iframe> (SlimWebview on Android renders the
-  // guest <iframe> inside an open shadow root without delegating focus()) so
-  // the outer WebContents's focused frame tree points to the guest before
-  // focusing #paste_target inside the guest.
-  if (content::WebContents* outer_contents =
-          glic_guest->GetOuterWebContents()) {
-    outer_contents->Focus();
-    ASSERT_TRUE(content::ExecJs(outer_contents, R"(
-      const webview = document.getElementById('guestFrame');
-      if (webview) {
-        webview.focus();
-        webview.shadowRoot?.querySelector('iframe')?.focus();
-      }
-    )"));
-  }
-  ASSERT_TRUE(content::ExecJs(glic_guest, R"(
+  // (ReadHtml followed by ReadText fallback).
+  glic_guest->Focus();
+  ASSERT_TRUE(content::ExecJs(glic_guest, R"js(
     const target = document.createElement('div');
     target.id = 'paste_target';
     target.contentEditable = 'true';
     document.body.appendChild(target);
     target.focus();
-  )"));
+  )js"));
   ASSERT_TRUE(base::test::RunUntil([&]() {
     return glic_guest->GetFocusedFrame() == glic_guest->GetPrimaryMainFrame();
   }));
@@ -744,6 +734,170 @@ IN_PROC_BROWSER_TEST_F(
         static_cast<int>(
             mojom::DataTransferActionsBlockedReason::kIneligiblePageContext));
   }
+}
+
+// Runs tasks already posted to the UI thread, such as the monitor's
+// FinalizePendingCopy().
+void RunPostedTasks() {
+  base::RunLoop run_loop;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, run_loop.QuitClosure());
+  run_loop.Run();
+}
+
+IN_PROC_BROWSER_TEST_F(GlicPasteEligibilityBrowserTest,
+                       StaleClipboardNotificationDoesNotDropPendingCopy) {
+  const GURL url = embedded_test_server()->GetURL("/title1.html");
+  tabs::TabInterface* active_tab = GetTabListInterface()->GetActiveTab();
+  ASSERT_TRUE(content::NavigateToURL(active_tab->GetContents(), url));
+
+  ASSERT_OK(OpenGlicForActiveTab());
+
+  content::WebContents* source_contents = active_tab->GetContents();
+  content::WebContents* glic_guest = GetReadyGuest();
+  ASSERT_TRUE(glic_guest);
+
+  content::ClipboardEndpoint source = content::ClipboardEndpoint::ForFrame(
+      ui::DataTransferEndpoint(url),
+      base::BindLambdaForTesting(
+          [source_contents] { return source_contents->GetBrowserContext(); }),
+      *source_contents->GetPrimaryMainFrame());
+
+  // Simulate ClipboardHostImpl buffering a write after copy policy runs, before
+  // CommitWrite() writes to the clipboard.
+  content::ClipboardPasteData data;
+  data.text = u"copied";
+  auto wrapped =
+      glic::WrapClipboardCopyAllowedCallback(source, data, base::DoNothing());
+  std::move(wrapped).Run(ui::ClipboardFormatType::PlainTextType(), data,
+                         std::nullopt);
+  ASSERT_TRUE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  // Deliver a stale clipboard-changed notification while the clipboard sequence
+  // number is still unchanged.
+  ui::ClipboardMonitor::GetInstance()->NotifyClipboardDataChanged();
+  RunPostedTasks();
+  EXPECT_TRUE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  // Now commit the real clipboard write.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(u"copied");
+  }
+  RunPostedTasks();
+  EXPECT_FALSE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  const ui::ClipboardMetadata metadata = {
+      .size = 12,
+      .format_type = ui::ClipboardFormatType::PlainTextType(),
+      .seqno = ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+          ui::ClipboardBuffer::kCopyPaste),
+  };
+  base::HistogramTester histogram_tester;
+  EXPECT_TRUE(glic::IsClipboardPasteAllowed(
+      source, MakeGuestDestination(glic_guest), metadata));
+  histogram_tester.ExpectTotalCount("Glic.Paste.FailedEligibilityReason.Web",
+                                    0);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    GlicPasteEligibilityBrowserTest,
+    StaleClipboardNotificationDoesNotOverwritePriorIneligibleCopy) {
+  const GURL ineligible_url =
+      embedded_test_server()->GetURL("ineligible.example.com", "/title1.html");
+  const GURL eligible_url =
+      embedded_test_server()->GetURL("eligible.example.com", "/title2.html");
+
+  tabs::TabInterface* active_tab = GetTabListInterface()->GetActiveTab();
+  content::WebContents* source_contents = active_tab->GetContents();
+  ASSERT_TRUE(content::NavigateToURL(source_contents, ineligible_url));
+
+  ASSERT_OK(OpenGlicForActiveTab());
+  content::WebContents* glic_guest = GetReadyGuest();
+  ASSERT_TRUE(glic_guest);
+
+  // First, copy and commit from an ineligible page so the clipboard holds a
+  // tracked ineligible entry.
+  content::ClipboardEndpoint ineligible_source =
+      content::ClipboardEndpoint::ForFrame(
+          ui::DataTransferEndpoint(ineligible_url),
+          base::BindLambdaForTesting([source_contents] {
+            return source_contents->GetBrowserContext();
+          }),
+          *source_contents->GetPrimaryMainFrame());
+  content::ClipboardPasteData ineligible_data;
+  ineligible_data.text = u"secret";
+  auto wrapped_ineligible = glic::WrapClipboardCopyAllowedCallback(
+      ineligible_source, ineligible_data, base::DoNothing());
+  std::move(wrapped_ineligible)
+      .Run(ui::ClipboardFormatType::PlainTextType(), ineligible_data,
+           std::nullopt);
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(u"secret");
+  }
+  RunPostedTasks();
+  ASSERT_FALSE(glic::HasPendingClipboardCopyEligibilityForTesting());
+  const ui::ClipboardSequenceNumberToken ineligible_seqno =
+      ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+          ui::ClipboardBuffer::kCopyPaste);
+
+  // Navigate to an eligible page and stage a new copy without committing it.
+  ASSERT_TRUE(content::NavigateToURL(source_contents, eligible_url));
+  content::ClipboardEndpoint eligible_source =
+      content::ClipboardEndpoint::ForFrame(
+          ui::DataTransferEndpoint(eligible_url),
+          base::BindLambdaForTesting([source_contents] {
+            return source_contents->GetBrowserContext();
+          }),
+          *source_contents->GetPrimaryMainFrame());
+  content::ClipboardPasteData eligible_data;
+  eligible_data.text = u"public";
+  auto wrapped_eligible = glic::WrapClipboardCopyAllowedCallback(
+      eligible_source, eligible_data, base::DoNothing());
+  std::move(wrapped_eligible)
+      .Run(ui::ClipboardFormatType::PlainTextType(), eligible_data,
+           std::nullopt);
+  ASSERT_TRUE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  // A stale notification while the clipboard still holds `ineligible_seqno`
+  // must neither drop the pending eligible copy nor overwrite the recorded
+  // ineligibility of `ineligible_seqno`.
+  ui::ClipboardMonitor::GetInstance()->NotifyClipboardDataChanged();
+  RunPostedTasks();
+  EXPECT_TRUE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  const ui::ClipboardMetadata ineligible_metadata = {
+      .size = 12,
+      .format_type = ui::ClipboardFormatType::PlainTextType(),
+      .seqno = ineligible_seqno,
+  };
+  base::HistogramTester histogram_tester;
+  EXPECT_FALSE(glic::IsClipboardPasteAllowed(ineligible_source,
+                                             MakeGuestDestination(glic_guest),
+                                             ineligible_metadata));
+  histogram_tester.ExpectUniqueSample("Glic.Paste.FailedEligibilityReason.Web",
+                                      0 /* kPageContextIneligible */, 1);
+
+  // Once the eligible write commits, the pending copy finalizes and pastes are
+  // allowed.
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(u"public");
+  }
+  RunPostedTasks();
+  EXPECT_FALSE(glic::HasPendingClipboardCopyEligibilityForTesting());
+
+  const ui::ClipboardMetadata eligible_metadata = {
+      .size = 12,
+      .format_type = ui::ClipboardFormatType::PlainTextType(),
+      .seqno = ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+          ui::ClipboardBuffer::kCopyPaste),
+  };
+  EXPECT_TRUE(glic::IsClipboardPasteAllowed(
+      eligible_source, MakeGuestDestination(glic_guest), eligible_metadata));
+  histogram_tester.ExpectUniqueSample("Glic.Paste.FailedEligibilityReason.Web",
+                                      0 /* kPageContextIneligible */, 1);
 }
 
 }  // namespace

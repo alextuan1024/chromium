@@ -12,6 +12,7 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.prefs.LocalStatePrefs;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.google_apis.gaia.GaiaId;
 
 /** Util methods for interacting with managed browser (enterprise) state. */
 @JNINamespace("enterprise_util")
@@ -57,6 +58,29 @@ public class ManagedBrowserUtils {
         return ManagedBrowserUtilsJni.get().isOnFileDownloadedEnterpriseConnectorEnabled(profile);
     }
 
+    /** Wrapper around native call to check if "OnBulkDataEntryEnterpriseConnector" is enabled. */
+    public static boolean isOnBulkDataEntryEnterpriseConnectorEnabled(Profile profile) {
+        return ManagedBrowserUtilsJni.get().isOnBulkDataEntryEnterpriseConnectorEnabled(profile);
+    }
+
+    /**
+     * Records whether the user has accepted management for the account identified by {@code gaiaId}
+     * in {@code profile}. The acceptance is stored per account. {@code profile} must not be
+     * off-the-record.
+     */
+    public static void setUserAcceptedAccountManagement(
+            Profile profile, GaiaId gaiaId, boolean accepted) {
+        ManagedBrowserUtilsJni.get().setUserAcceptedAccountManagement(profile, gaiaId, accepted);
+    }
+
+    /**
+     * Returns whether the user has accepted management for the account identified by {@code gaiaId}
+     * in {@code profile}. {@code profile} must not be off-the-record.
+     */
+    public static boolean hasUserAcceptedAccountManagement(Profile profile, GaiaId gaiaId) {
+        return ManagedBrowserUtilsJni.get().hasUserAcceptedAccountManagement(profile, gaiaId);
+    }
+
     @NativeMethods
     public interface Natives {
         boolean isBrowserManaged(@JniType("Profile*") Profile profile);
@@ -73,5 +97,15 @@ public class ManagedBrowserUtils {
         boolean isEnterpriseRealTimeUrlCheckModeEnabled(@JniType("Profile*") Profile profile);
 
         boolean isOnFileDownloadedEnterpriseConnectorEnabled(@JniType("Profile*") Profile profile);
+
+        boolean isOnBulkDataEntryEnterpriseConnectorEnabled(@JniType("Profile*") Profile profile);
+
+        void setUserAcceptedAccountManagement(
+                @JniType("Profile*") Profile profile,
+                @JniType("GaiaId") GaiaId gaiaId,
+                boolean accepted);
+
+        boolean hasUserAcceptedAccountManagement(
+                @JniType("Profile*") Profile profile, @JniType("GaiaId") GaiaId gaiaId);
     }
 }

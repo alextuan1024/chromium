@@ -9,10 +9,15 @@
 
 #include "base/command_line.h"
 #include "base/feature_list.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/version.h"
 #include "build/build_config.h"
 #include "third_party/blink/public/common/features_generated.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "base/android/device_info.h"
+#endif  // BUILDFLAG(IS_ANDROID)
 
 namespace on_device_translation {
 
@@ -34,10 +39,39 @@ const base::FeatureParam<std::string> kTranslationAPILibraryMinimumVersion{
 
 const base::FeatureParam<base::TimeDelta> kTranslationAPIServiceIdleTimeout{
     &blink::features::kTranslationAPI, "TranslationAPIServiceIdleTimeout",
-    base::Minutes(1)};
+#if BUILDFLAG(IS_ANDROID)
+    // Starting the service again costs a process launch, a library load, and a
+    // model load, which is most of the time of `create()` on Android.
+    base::Seconds(20)
+#else
+    base::Minutes(1)
+#endif  // BUILDFLAG(IS_ANDROID)
+};
 
-const base::FeatureParam<size_t> kTranslationAPIMaxServiceCount{
-    &blink::features::kTranslationAPI, "TranslationAPIMaxServiceCount", 10};
+size_t GetTranslationAPIMaxServiceCount() {
+  size_t default_value = 10;
+#if BUILDFLAG(IS_ANDROID)
+  if (!base::android::device_info::is_desktop()) {
+    // Each service is a separate sandboxed process that holds about 79 to 84
+    // MiB per loaded language pair.
+    default_value = 2;
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+  size_t parsed_value = 0;
+  if (base::StringToSizeT(base::GetFieldTrialParamValueByFeature(
+                              blink::features::kTranslationAPI,
+                              "TranslationAPIMaxServiceCount"),
+                          &parsed_value)) {
+    return parsed_value;
+  }
+  return default_value;
+}
+
+// Require 5 GiB of free disk space by default before starting a new language
+// pack download across all platforms.
+const base::FeatureParam<size_t> kTranslationAPILanguagePackMinFreeDiskSpaceMB{
+    &blink::features::kTranslationAPI,
+    "TranslationAPILanguagePackMinFreeDiskSpaceMB", 5120};
 
 const base::FeatureParam<base::TimeDelta> kTranslationAPIModelIdleUnloadTimeout{
     &blink::features::kTranslationAPI, "TranslationAPIModelIdleUnloadTimeout",
@@ -58,6 +92,48 @@ const base::FeatureParam<int> kTranslationAPIMaxInputSizeBytes{
     // that phones may run short of memory for. 256 KiB is about 40,000
     // English words.
     256 * 1024
+#else
+    0
+#endif  // BUILDFLAG(IS_ANDROID)
+};
+
+const base::FeatureParam<size_t> kTranslationAPIMinPhysicalMemoryMB{
+    &blink::features::kTranslationAPI, "TranslationAPIMinPhysicalMemoryMB",
+#if BUILDFLAG(IS_ANDROID)
+    // Leaves out devices with 2 GB of RAM or less, which report less than
+    // 2048 MB. That includes Android Go devices.
+    2048
+#else
+    0
+#endif  // BUILDFLAG(IS_ANDROID)
+};
+
+int GetTranslationAPIMaxInstalledLanguagePacks() {
+  return base::GetFieldTrialParamByFeatureAsInt(
+      blink::features::kTranslationAPI,
+      "TranslationAPIMaxInstalledLanguagePacks", 0);
+}
+
+BASE_FEATURE(kTranslationAPIBlockDownloadsOnMeteredNetwork,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+const base::FeatureParam<int> kTranslationAPIMaxPendingInputBytesPerOrigin{
+    &blink::features::kTranslationAPI,
+    "TranslationAPIMaxPendingInputBytesPerOrigin",
+#if BUILDFLAG(IS_ANDROID)
+    // Four inputs of the largest size that one call accepts.
+    4 * 256 * 1024
+#else
+    0
+#endif  // BUILDFLAG(IS_ANDROID)
+};
+
+const base::FeatureParam<int> kTranslationAPIMaxQueuedInputBytesPerOrigin{
+    &blink::features::kTranslationAPI,
+    "TranslationAPIMaxQueuedInputBytesPerOrigin",
+#if BUILDFLAG(IS_ANDROID)
+    // A page that translates all of its text at once doesn't fail.
+    16 * 1024 * 1024
 #else
     0
 #endif  // BUILDFLAG(IS_ANDROID)

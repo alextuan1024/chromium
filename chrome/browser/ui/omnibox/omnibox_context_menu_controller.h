@@ -65,7 +65,6 @@ class WebContents;
 
 namespace contextual_search {
 class ContextualSearchSessionHandle;
-struct FileInfo;
 enum class ContextUploadErrorType;
 }  // namespace contextual_search
 
@@ -84,8 +83,6 @@ class TabSimpleMenuModel : public ui::SimpleMenuModel {
  private:
   raw_ptr<OmniboxContextMenuController> controller_;
 };
-
-enum class OmniboxPopupState;
 
 // OmniboxContextMenuController creates and manages state for the context menu
 // shown for the omnibox.
@@ -133,13 +130,16 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   }
 
   void ExecuteCommand(int command_id, int event_flags) override;
+  // Runs the item for `input_type`, `tool` or `model`, whichever is
+  // specified, in that order of precedence. Used by the WebUI context menu,
+  // which renders the items itself and only reports the picked item. Only runs
+  // items the input state allows and enables, matching `menu_model()` and
+  // `IsCommandIdEnabled()`. If the input state hasn't arrived yet, runs the
+  // item once it arrives, if it allows the item.
+  void ExecuteWebUIMenuAction(omnibox::InputType input_type,
+                              omnibox::ToolKey tool,
+                              omnibox::ModelKey model);
   bool IsCommandIdEnabled(int command_id) const override;
-  bool IsCommandIdEnabledHelper(
-      int command_id,
-      omnibox::ToolMode aim_tool_mode,
-      const std::vector<contextual_search::FileInfo>& file_infos,
-      int max_num_files,
-      OmniboxPopupState popup_state) const;
   bool IsCommandIdVisible(int command_id) const override;
   std::u16string GetTooltipForCommandId(int command_id) const;
   void AddTabContext(const TabInfo& tab_info);
@@ -197,16 +197,6 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
       VerifyModelPickerCheckmark_FlagOff);
 
   FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
-                           IsCommandIdEnabledHelper_InitialState);
-  FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
-                           IsCommandIdEnabledHelper_ImageGenMode);
-  FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
-                           IsCommandIdEnabledHelper_WithImageFile);
-  FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
-                           IsCommandIdEnabledHelper_WithNonImageFile);
-  FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
-                           IsCommandIdEnabledHelper_MaxFiles);
-  FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
                            GetMaxTabSuggestions_UsesServerLimit);
   FRIEND_TEST_ALL_PREFIXES(OmniboxContextMenuControllerTest,
                            GetIconForInputType_Drive);
@@ -230,13 +220,7 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   void InitializeMenuItemInfo();
   // Constructs the context menu UI using the imperative SimpleMenuModel API.
   void BuildMenu();
-  // Adds a IDC_* style command to the menu with a string16.
-  void AddItem(int id, const std::u16string str);
-  // Adds a IDC_* style command to the menu with a localized string and icon.
-  void AddItemWithStringIdAndIcon(int id,
-                                  int localization_id,
-                                  const ui::ImageModel& icon);
-  // Adds a IDC_* style command to the menu with a string16 and icon.
+  // Adds an item with the given command ID, label, and icon to the menu.
   void AddItemWithIcon(int command_id,
                        const std::u16string& label,
                        const ui::ImageModel& icon);
@@ -272,7 +256,23 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   void OnFaviconDataAvailable(
       int command_id,
       const favicon_base::FaviconImageResult& image_result);
-  void OnGetInputState(const std::optional<omnibox::InputState>& input_state);
+  // An item picked in the WebUI context menu. See `ExecuteWebUIMenuAction()`.
+  struct WebUIMenuAction {
+    omnibox::InputType input_type;
+    omnibox::ToolKey tool;
+    omnibox::ModelKey model;
+  };
+  bool IsWebUIMenuActionEnabled(const WebUIMenuAction& action) const;
+  void RunWebUIMenuAction(const WebUIMenuAction& action, bool allow_defer);
+
+  // Runs an input, tool or model item from the input state. Shared by the
+  // native menu, through `ExecuteCommand()`, and the WebUI menu, through
+  // `ExecuteWebUIMenuAction()`. Callers check that the item is enabled.
+  void AddInput(omnibox::InputType input_type);
+  void SelectTool(omnibox::ToolKey tool);
+  void SelectModel(omnibox::ModelKey model);
+
+  void PreserveAimPopupContextOnClose();
   void OnInputStateChanged(const omnibox::InputState& new_state);
 
   void UpdateSearchboxContextToolMode(omnibox::ToolMode tool_mode);
@@ -294,20 +294,20 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   ui::ImageModel GetIconForInputType(omnibox::InputType input_type) const;
 
   /* Helpers for ToolMode input_state fields. */
-  const omnibox::ToolConfig* GetToolConfig(omnibox::ToolMode tool) const;
+  const omnibox::ToolConfig* GetToolConfig(omnibox::ToolKey tool) const;
   std::optional<omnibox::SectionConfig> GetToolSectionConfig() const;
-  bool IsToolEnabled(omnibox::ToolMode tool) const;
-  std::u16string GetMenuLabelForTool(omnibox::ToolMode tool) const;
-  ui::ImageModel GetIconForTool(omnibox::ToolMode tool) const;
-  std::u16string GetTooltipForTool(omnibox::ToolMode tool) const;
+  bool IsToolEnabled(omnibox::ToolKey tool) const;
+  std::u16string GetMenuLabelForTool(omnibox::ToolKey tool) const;
+  ui::ImageModel GetIconForTool(omnibox::ToolKey tool) const;
+  std::u16string GetTooltipForTool(omnibox::ToolKey tool) const;
 
   /* Helpers for ModelMode input_state fields. */
-  const omnibox::ModelConfig* GetModelConfig(omnibox::ModelMode model) const;
+  const omnibox::ModelConfig* GetModelConfig(omnibox::ModelKey model) const;
   std::optional<omnibox::SectionConfig> GetModelSectionConfig() const;
-  bool IsModelEnabled(omnibox::ModelMode model) const;
-  std::u16string GetMenuLabelForModel(omnibox::ModelMode model) const;
-  ui::ImageModel GetIconForModel(omnibox::ModelMode model) const;
-  std::u16string GetTooltipForModel(omnibox::ModelMode model) const;
+  bool IsModelEnabled(omnibox::ModelKey model) const;
+  std::u16string GetMenuLabelForModel(omnibox::ModelKey model) const;
+  ui::ImageModel GetIconForModel(omnibox::ModelKey model) const;
+  std::u16string GetTooltipForModel(omnibox::ModelKey model) const;
 
   OmniboxController* GetOmniboxController() const;
   OmniboxEditModel* GetEditModel();
@@ -318,8 +318,8 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   // the selection. Without a handler, which happens before the AI Mode page
   // loads, adds the selection to the pending searchbox context, which the
   // page receives and applies when it is shown.
-  void SetActiveToolMode(omnibox::ToolMode tool_mode);
-  void SetActiveModelMode(omnibox::ModelMode model_mode);
+  void SetActiveToolMode(omnibox::ToolKey tool_mode);
+  void SetActiveModelMode(omnibox::ModelKey model_mode);
   virtual OmniboxPopupUI* GetOmniboxPopupUI() const;
   virtual bool IsLoomnibox() const;
   virtual ContextualSearchboxHandler* GetContextualSearchboxHandler() const;
@@ -343,15 +343,20 @@ class OmniboxContextMenuController : public ui::SimpleMenuModel::Delegate {
   std::optional<int> single_tab_command_id_;
 
   omnibox::InputState input_state_;
+  // A WebUI menu action waiting for the input state. See
+  // `ExecuteWebUIMenuAction()`.
+  std::optional<WebUIMenuAction> pending_webui_menu_action_;
+  // Whether `input_state_` holds a state from the searchbox handler.
+  bool input_state_received_ = false;
 
   std::map<omnibox::InputType, MenuItemInfo> input_type_info_;
   std::map<int, omnibox::InputType> input_type_for_command_id_;
 
-  std::map<omnibox::ToolMode, MenuItemInfo> tool_info_;
-  std::map<int, omnibox::ToolMode> tool_for_command_id_;
+  std::map<omnibox::ToolKey, MenuItemInfo> tool_info_;
+  std::map<int, omnibox::ToolKey> tool_for_command_id_;
 
-  std::map<omnibox::ModelMode, MenuItemInfo> model_info_;
-  std::map<int, omnibox::ModelMode> model_for_command_id_;
+  std::map<omnibox::ModelKey, MenuItemInfo> model_info_;
+  std::map<int, omnibox::ModelKey> model_for_command_id_;
 
   mutable std::optional<std::vector<OmniboxContextMenuController::TabInfo>>
       cached_recent_tabs_;

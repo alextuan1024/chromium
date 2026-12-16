@@ -182,6 +182,34 @@ chromium-metrics-reviews@google.com.
   <variant name=".Reject" summary="reject"/>
 </variants>
 
+<variants name="SCContentSharingPickerType">
+  <variant name="Screen" summary="screen-sharing"/>
+  <variant name="Window" summary="window-sharing"/>
+</variants>
+
+<variants name="SymphoniaDemuxerContainer">
+  <variant name="ADTS" summary="ADTS"/>
+  <variant name="FLAC" summary="FLAC"/>
+  <variant name="MP3" summary="MP3"/>
+  <variant name="MP4" summary="MP4/MOV"/>
+  <variant name="Ogg" summary="Ogg"/>
+  <variant name="Unknown" summary="unknown or other containers"/>
+  <variant name="WAV" summary="WAV"/>
+  <variant name="WebM" summary="WebM/Matroska"/>
+</variants>
+
+<variants name="SymphoniaDemuxerOptionalContainer">
+  <variant name="" summary="all containers"/>
+  <variant name=".ADTS" summary="ADTS"/>
+  <variant name=".FLAC" summary="FLAC"/>
+  <variant name=".MP3" summary="MP3"/>
+  <variant name=".MP4" summary="MP4/MOV"/>
+  <variant name=".Ogg" summary="Ogg"/>
+  <variant name=".Unknown" summary="unknown or other containers"/>
+  <variant name=".WAV" summary="WAV"/>
+  <variant name=".WebM" summary="WebM/Matroska"/>
+</variants>
+
 <variants name="VideoCaptureDeviceEnumerationMode">
   <variant name=".DevicesOnly"
       summary="video capture device-only enumerations (Windows only, without
@@ -463,6 +491,33 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Cast.Receiver.BindingsConnectDelay" units="ms"
+    expires_after="2027-06-01">
+  <owner>sandv@google.com</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records the elapsed time between primary main-frame navigation commit and
+    posting the bindings control MessagePort in BindingsMessagePortConnector.
+    Recorded once per connected document when the control port is posted,
+    including (~0ms) when ConnectBindingsAfterDocumentLoad is disabled.
+  </summary>
+</histogram>
+
+<histogram name="Cast.Receiver.BindingsConnectTrigger"
+    enum="CastReceiverBindingsConnectTrigger" expires_after="2027-06-01">
+  <owner>sandv@google.com</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records which lifecycle event triggered posting the bindings control
+    MessagePort in BindingsMessagePortConnector (feature disabled, already
+    loaded, document onload completed, DidFinishLoad, aborted load, failed load,
+    or safety timeout). Recorded once per connected document when the control
+    port is posted; if multiple terminal load signals arrive while a newer
+    primary main-frame navigation is in flight, only the first signal is latched
+    and recorded.
+  </summary>
+</histogram>
+
 <histogram name="Cast.Sender.RemotePlayback.InitiationLocation"
     enum="RemotePlaybackInitiationLocation" expires_after="2027-08-01">
   <owner>jophba@chromium.org</owner>
@@ -494,6 +549,28 @@ chromium-metrics-reviews@google.com.
   <owner>openscreen-eng@google.com</owner>
   <summary>
     Records which audio codec was negotiated during a mirroring session.
+  </summary>
+</histogram>
+
+<histogram name="CastStreaming.Sender.Dscp.Outcome"
+    enum="CastStreamingDscpOutcome" expires_after="2027-12-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records whether the sender marked its packets with DSCP, and whether the
+    receiver confirmed DSCP support in its ANSWER. Recorded each time a
+    mirroring or remoting session is negotiated.
+  </summary>
+</histogram>
+
+<histogram name="CastStreaming.Sender.Dscp.SetResult" enum="NetErrorCodes"
+    expires_after="2027-12-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records the net error returned when the Cast Streaming sender sets DSCP on
+    its UDP socket. 0 means success. Recorded each time the sender sets DSCP,
+    which happens once per negotiated session when marking is enabled.
   </summary>
 </histogram>
 
@@ -896,7 +973,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Android.AudioFocusRequestResult"
-    enum="AudioFocusRequestResult" expires_after="2027-04-11">
+    enum="AudioFocusRequestResult" expires_after="2027-06-13">
   <owner>philyan@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>Records the result of the audio focus request on Android.</summary>
@@ -914,6 +991,21 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Media.Android.MediaCodec.OutputFrame.AhbFormat"
+    enum="AHardwareBufferFormat" expires_after="2027-09-01">
+  <owner>philyan@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    The AHardwareBuffer_Desc.format value (including vendor-specific HAL pixel
+    formats) of the first described MediaCodec OutputFrame after codec creation
+    and each non-empty output format change (within the 15-probe per-codec cap),
+    recorded in the GPU process when
+    Media.Android.MediaCodec.OutputFrame.Eligibility is Eligible (even if the
+    buffer failed validation). Sparse; unlabeled vendor formats appear as signed
+    32-bit decimal values (values with bit 31 set appear negative).
+  </summary>
+</histogram>
+
 <histogram name="Media.Android.MediaCodec.OutputFrame.Eligibility"
     enum="MediaCodecOutputFrameEligibility" expires_after="2027-09-01">
   <owner>philyan@chromium.org</owner>
@@ -927,24 +1019,53 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Media.Android.MediaCodec.OutputFrame.GetOutputFrameTime"
+    units="microseconds" expires_after="2027-09-01">
+  <owner>philyan@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Time spent in a single MediaCodec.getOutputFrame() call (including JNI) in
+    the GPU process. Recorded on each probed output buffer (the first 3
+    non-empty buffers after codec creation, Flush(), and each non-empty output
+    format change, capped at 15 calls per codec, when
+    Media.Android.MediaCodec.OutputFrame.Eligibility is Eligible), for both
+    successful and failed calls. Only recorded on clients with high-resolution
+    clocks.
+  </summary>
+</histogram>
+
+<histogram name="Media.Android.MediaCodec.OutputFrame.OverlayCapable"
+    enum="Boolean" expires_after="2027-09-01">
+  <owner>philyan@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Whether the AHardwareBuffer returned by a MediaCodec.getOutputFrame() probe
+    has AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY set. Recorded in the GPU process
+    for the first described buffer after codec creation and each non-empty
+    output format change (within the 15-probe per-codec cap), when
+    Media.Android.MediaCodec.OutputFrame.Eligibility is Eligible (even if the
+    buffer failed validation).
+  </summary>
+</histogram>
+
 <histogram name="Media.Android.MediaCodec.OutputFrame.Status.{VideoCodec}"
     enum="MediaCodecOutputFrameStatus" expires_after="2027-09-01">
   <owner>philyan@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
-    Android: result of each MediaCodec.getOutputFrame() probe call made in the
-    GPU process for a decoded video buffer of a {VideoCodec} block model
-    decoder. Recorded on probed output buffers only when
-    Media.Android.MediaCodec.OutputFrame.Eligibility is Eligible (see
-    MediaCodecVideoDecoder::GetOutputFrameEligibility()). Covers both
-    getOutputFrame() failures and post-call AHardwareBuffer validation
-    rejections (recording the first failing check).
+    Result of each MediaCodec.getOutputFrame() probe call made in the GPU
+    process for a decoded video buffer of a {VideoCodec} block model decoder.
+    Recorded on each probed output buffer (the first 3 non-empty buffers after
+    codec creation, Flush(), and each non-empty output format change, capped at
+    15 calls per codec, when Media.Android.MediaCodec.OutputFrame.Eligibility is
+    Eligible). Covers both getOutputFrame() failures and post-call
+    AHardwareBuffer validation rejections (recording the first failing check).
   </summary>
   <token key="VideoCodec" variants="VideoCodec"/>
 </histogram>
 
 <histogram name="Media.Android.MediaCodec.VideoInputExceedsMaxCapacity"
-    enum="Boolean" expires_after="2027-03-24">
+    enum="Boolean" expires_after="2027-05-23">
   <owner>sobek@google.com</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -1021,7 +1142,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Android.AAudio.InputTimestampDiscontinuitySizeV2"
-    units="ms" expires_after="2027-03-14">
+    units="ms" expires_after="2027-05-23">
   <owner>tguilbert@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -1079,7 +1200,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.Audio.Android.AAudioFramesPerBurstChanged.{Direction}{AudioLatencyTag}"
-    enum="Boolean" expires_after="2027-04-04">
+    enum="Boolean" expires_after="2027-06-06">
   <owner>tguilbert@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -1165,7 +1286,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Android.AAudioXRunCount.Output.Interval"
-    units="glitches" expires_after="2027-04-11">
+    units="glitches" expires_after="2027-06-13">
   <owner>tguilbert@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -1291,7 +1412,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Autoplay" enum="AutoplaySource"
-    expires_after="2027-04-07">
+    expires_after="2027-06-06">
   <owner>evliu@google.com</owner>
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
@@ -1299,7 +1420,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.DetectedMissingCallbacks"
-    enum="BooleanMissingCallbacks" expires_after="2027-04-11">
+    enum="BooleanMissingCallbacks" expires_after="2027-06-13">
   <owner>guidou@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -1353,7 +1474,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.Mac.AUAudioInputStream.ChosenSampleFormat"
-    enum="SampleFormat" expires_after="2027-04-11">
+    enum="SampleFormat" expires_after="2027-06-13">
   <owner>lowkey@google.com</owner>
   <owner>tguilbert@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
@@ -1464,7 +1585,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.Audio.Capture.NeuralResidualEchoEstimationModelAvailable"
-    enum="BooleanAvailable" expires_after="2027-04-11">
+    enum="BooleanAvailable" expires_after="2027-06-13">
   <owner>saza@chromium.org</owner>
   <owner>devicentepena@webrtc.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -1477,7 +1598,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.ProcessingAudioFifo.MaxUsage"
-    units="buffers" expires_after="2027-03-21">
+    units="buffers" expires_after="2027-05-23">
   <owner>tguilbert@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>fhernqvist@google.com</owner>
@@ -1490,7 +1611,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.ProcessingAudioFifo.Overruns"
-    units="count" expires_after="2027-03-21">
+    units="count" expires_after="2027-05-23">
   <owner>tguilbert@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>fhernqvist@google.com</owner>
@@ -1725,7 +1846,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.Win.InitError.FormatRelated"
-    enum="AudioStreamFormatRelatedInitError" expires_after="2027-03-21">
+    enum="AudioStreamFormatRelatedInitError" expires_after="2027-05-23">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -1791,7 +1912,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Capture.Win.TimeToGetAudioClient" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>henrika@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -1998,7 +2119,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.InputStartupSuccessMac{MacAudioInputVariants}"
-    enum="BooleanSuccess" expires_after="2027-04-04">
+    enum="BooleanSuccess" expires_after="2027-06-06">
   <owner>henrika@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
   <summary>
@@ -2203,7 +2324,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Mac.NoiseSuppressionAvailable"
-    enum="BooleanSuccess" expires_after="2027-04-11">
+    enum="BooleanSuccess" expires_after="2027-06-13">
   <owner>brandstrom@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
   <summary>
@@ -2212,24 +2333,74 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.MakeAudioInputStreamStatus"
-    enum="MakeAudioStreamStatus" expires_after="2026-08-30">
+    enum="MakeAudioStreamStatus" expires_after="2027-12-08">
   <owner>yuhsuan@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
   <summary>
     Logged at each call to AudioManagerBase::MakeAudioInputStream to indicate
     any errors.
+
+    Warning: this histogram was expired from 2026-08-30 to 2026-12-09; data may
+    be missing.
   </summary>
 </histogram>
 
 <histogram name="Media.Audio.MakeAudioOutputStreamStatus"
-    enum="MakeAudioStreamStatus" expires_after="2027-03-07">
+    enum="MakeAudioStreamStatus" expires_after="2027-06-06">
   <owner>yuhsuan@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
   <summary>
     Logged at each call to AudioManagerBase::MakeAudioOutputStream to indicate
     any errors.
+  </summary>
+</histogram>
+
+<histogram name="Media.Audio.Output.Win.SessionAttenuation.{Component}"
+    units="dB" expires_after="2027-05-19">
+  <owner>henrika@chromium.org</owner>
+  <owner>olka@chromium.org</owner>
+  <summary>
+    Attenuation in whole dB of one part of the volume of the Windows audio
+    session that a WASAPI output stream belongs to: {Component}. Recorded once
+    each time a shared-mode output stream is opened, only when that part is
+    below 0.99, and whether or not the session is muted (Windows keeps the
+    volumes while muted; mute itself is not included). 0 means less than 0.5 dB;
+    100 means 100 dB or more. A user who opens many streams contributes many
+    samples. See also Media.Audio.Output.Win.SessionVolumeState.
+  </summary>
+  <token key="Component">
+    <variant name="SessionVolume"
+        summary="the session volume (ISimpleAudioVolume, the app's slider in
+                 the Windows volume mixer), -20 * log10(session volume)"/>
+    <variant name="UnequalChannelVolume"
+        summary="the per-channel volumes (IChannelAudioVolume, not shown in
+                 the Windows volume mixer) when they differ by more than
+                 0.005, e.g. a balance setting; -20 * log10(lowest channel
+                 volume)"/>
+    <variant name="UniformChannelVolume"
+        summary="the per-channel volumes (IChannelAudioVolume, not shown in
+                 the Windows volume mixer) when all channels are reduced by
+                 the same amount (within 0.005), or the session is mono; -20
+                 * log10(lowest channel volume)"/>
+  </token>
+</histogram>
+
+<histogram name="Media.Audio.Output.Win.SessionVolumeState"
+    enum="AudioOutputSessionVolumeState" expires_after="2027-05-19">
+  <owner>henrika@chromium.org</owner>
+  <owner>olka@chromium.org</owner>
+  <summary>
+    Which part of the Windows audio session volume reduces the level of a WASAPI
+    output stream: the session volume and mute (ISimpleAudioVolume, shown in the
+    Windows volume mixer) and the per-channel volumes (IChannelAudioVolume, not
+    shown in the mixer). Windows saves these per device, executable path and
+    session, and other applications can change them. Mute is independent of the
+    volumes (Windows keeps the volumes while muted), so each volume state is
+    recorded both unmuted and muted. A volume counts as reduced below 0.99.
+    Recorded once each time a shared-mode output stream is opened, so a user who
+    opens many streams contributes many samples.
   </summary>
 </histogram>
 
@@ -2513,7 +2684,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Render.OutputDeviceAuthorizationTime" units="ms"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>olka@chromium.org</owner>
   <owner>henrika@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -2530,7 +2701,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Render.OutputDeviceAuthorizationTimedOut"
-    enum="BooleanTimedOut" expires_after="2027-04-04">
+    enum="BooleanTimedOut" expires_after="2027-06-06">
   <owner>guidou@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -2614,8 +2785,35 @@ chromium-metrics-reviews@google.com.
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
     Records the error code associated with a failed Symphonia audio decoder
-    decoding attempt.
+    decoding attempt. Recorded each time Symphonia returns a non-Ok decode
+    status.
   </summary>
+</histogram>
+
+<histogram name="Media.Audio.Symphonia.DecodeError.{Severity}.{Codec}"
+    enum="SymphoniaDecodeStatus" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records the error code associated with a {Severity} Symphonia audio decoder
+    error while decoding {Codec}. Recorded each time Symphonia returns a non-Ok
+    decode status.
+  </summary>
+  <token key="Severity">
+    <variant name="Dropped"
+        summary="non-fatal (single packet dropped, playback continued)"/>
+    <variant name="Fatal" summary="fatal (decoder entered error state)"/>
+  </token>
+<!-- LINT.IfChange(SymphoniaAudioDecoderCodec) -->
+
+  <token key="Codec">
+    <variant name="FLAC" summary="FLAC"/>
+    <variant name="MP3" summary="MP3"/>
+    <variant name="PCM" summary="PCM"/>
+    <variant name="Vorbis" summary="Vorbis"/>
+  </token>
+<!-- LINT.ThenChange(//media/filters/symphonia_audio_decoder.cc:SymphoniaAudioDecoderCodec) -->
+
 </histogram>
 
 <histogram name="Media.Audio.Symphonia.DemuxerFallbackContainer"
@@ -2632,16 +2830,18 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="Media.Audio.Symphonia.DemuxerInitResult"
+<histogram name="Media.Audio.Symphonia.DemuxerInitResult{Container}"
     enum="SymphoniaDemuxerInitResult" expires_after="2027-08-01">
   <owner>jophba@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
-    Records the outcome of each SymphoniaDemuxer initialization: whether
-    Symphonia demuxed the media, fell back to FFmpegDemuxer (and why), or failed
-    with an error. SymphoniaDemuxer is only used when the kSymphoniaDemuxing
-    feature is enabled.
+    Records the outcome of each SymphoniaDemuxer initialization for {Container}:
+    whether Symphonia demuxed the media, fell back to FFmpegDemuxer (and why),
+    or failed with a probe, read, or no-streams error. Recorded once per
+    completed SymphoniaDemuxer::Initialize() call when kSymphoniaDemuxing is
+    enabled.
   </summary>
+  <token key="Container" variants="SymphoniaDemuxerOptionalContainer"/>
 </histogram>
 
 <histogram name="Media.Audio.Symphonia.InitStatus" enum="SymphoniaInitStatus"
@@ -2727,7 +2927,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.Win.CoreAudioUtil.SharedModeInitializeTime"
-    units="ms" expires_after="2027-03-14">
+    units="ms" expires_after="2027-05-23">
   <owner>henrika@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>media-audio@chromium.org</owner>
@@ -2802,7 +3002,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Audio.{Type}.LargestGlitchMs2" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>olka@chromium.org</owner>
   <owner>saza@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -2861,7 +3061,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioCapturerAudioGlitches" enum="AudioGlitchResult"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>olka@chromium.org</owner>
   <owner>gustaf@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -2973,7 +3173,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioDuckerWin.UnduckSessionResult"
-    enum="BooleanSuccess" expires_after="2027-03-21">
+    enum="BooleanSuccess" expires_after="2027-05-23">
   <owner>steimel@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -2985,7 +3185,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioInputController{MediaAudioInputControllerTime}"
-    units="ms" expires_after="2027-04-01">
+    units="ms" expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>henrika@chromium.org</owner>
@@ -3004,7 +3204,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioInputDevice.AudioServiceDelay" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -3015,7 +3215,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioInputDevice.AudioServiceGlitchCount{Duration}"
-    units="glitches" expires_after="2027-04-11">
+    units="glitches" expires_after="2027-06-13">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -3029,7 +3229,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioInputDevice.AudioServiceGlitchDuration{Duration}"
-    units="permille" expires_after="2027-04-04">
+    units="permille" expires_after="2027-06-06">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -3043,7 +3243,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioOutputController.CallbackError" enum="BooleanError"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>olka@chromium.org</owner>
   <owner>guidou@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -3126,7 +3326,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioOutputController{MediaAudioOutputControllerTime}"
-    units="ms" expires_after="2027-03-30">
+    units="ms" expires_after="2027-05-30">
   <owner>olka@chromium.org</owner>
   <owner>henrika@chromium.org</owner>
   <owner>guidou@chromium.org</owner>
@@ -3151,7 +3351,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioOutputDevice.AudioServiceDelay{LatencyTag}"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>dalecurtis@chromium.org</owner>
@@ -3166,7 +3366,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.AudioOutputDevice.AudioServiceGlitchCount{Duration}{LatencyTag}"
-    units="glitches" expires_after="2027-04-11">
+    units="glitches" expires_after="2027-06-13">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>dalecurtis@chromium.org</owner>
@@ -3184,7 +3384,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.AudioOutputDevice.AudioServiceGlitchDuration{Duration}{LatencyTag}"
-    units="permille" expires_after="2027-04-04">
+    units="permille" expires_after="2027-06-06">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>dalecurtis@chromium.org</owner>
@@ -3202,7 +3402,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Media.AudioOutputResampler.OpenLowLatencyStream2"
     enum="AudioOutputResamplerLowLatencyOpenStreamResult"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>olka@chromium.org</owner>
   <owner>armax@chromium.org</owner>
   <owner>guidou@chromium.org</owner>
@@ -3230,7 +3430,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioRendererAudioGlitches2{LatencyTag}"
-    enum="AudioGlitchResult" expires_after="2027-04-04">
+    enum="AudioGlitchResult" expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>olka@chromium.org</owner>
   <owner>tguilbert@chromium.org</owner>
@@ -3266,7 +3466,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.AudioRendererMissedDeadline3{Mixing}{Duration}{LatencyTag}"
-    units="misses" expires_after="2027-04-11">
+    units="misses" expires_after="2027-06-13">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>dalecurtis@chromium.org</owner>
@@ -3296,7 +3496,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.AudioService.AudioManagerStartupTime" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>fhernqvist@google.com</owner>
   <owner>olka@chromium.org</owner>
   <owner>webrtc-audio-uma@google.com</owner>
@@ -3336,7 +3536,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.AutoPictureInPicture.EnterPictureInPicture.AutomaticReason.{AutomaticReason}.PromptResultV2"
-    enum="MediaAutoPictureInPicturePromptResult" expires_after="2027-03-14">
+    enum="MediaAutoPictureInPicturePromptResult" expires_after="2027-05-23">
   <owner>bkeen@google.com</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -3523,7 +3723,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Media.AutoPictureInPicture.EnterPictureInPicture.AutomaticReasonV2.{AutomaticReason}.TotalTimeForSession"
-    units="ms" expires_after="2027-01-03">
+    units="ms" expires_after="2028-01-03">
   <owner>bkeen@google.com</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -3655,7 +3855,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Media.AutoPictureInPicture.SafeBrowsingCheckResult"
     enum="AutoPictureInPictureSafeBrowsingCheckResult"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>thefrog@chromium.org</owner>
   <owner>chrome-counter-abuse-alerts@google.com</owner>
   <summary>
@@ -3686,7 +3886,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.BreakoutBox.Usage" enum="BreakoutBoxUsage"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>guidou@chromium.org</owner>
   <owner>tguilbert@chromium.org</owner>
   <summary>
@@ -3829,13 +4029,22 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="Media.ContentAudioDecoder.DecodeTimePerFrame" units="ms"
+<histogram name="Media.ContentAudioDecoder.DecodeSpeed" units="x realtime"
     expires_after="2027-08-01">
   <owner>jophba@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
+  <improvement direction="HIGHER_IS_BETTER"/>
   <summary>
-    Records the average amount of time per frame required to decode an audio
-    file provided to the WebAudio API.
+    Records the decode speed for a DecodeAudioFileData() call as multiples of
+    real time (decoded audio duration divided by elapsed wall-clock decode time,
+    rounded down to an integer; bucket 0 means slower than real time). Recorded
+    once per successful DecodeAudioFileData() call when both the decoded
+    duration and elapsed decode time are positive. Note that this covers all
+    DecodeAudioFileData() callers, including WebAudio decodeAudioData(),
+    internal PannerNode HRTF database WAV loads, and LanguageModelPromptBuilder
+    audio decoding.
+
+    This histogram only records metrics on machines with high-resolution clocks.
   </summary>
 </histogram>
 
@@ -4038,6 +4247,26 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Media.DocumentPictureInPicture.CreateResult"
+    enum="DocumentPipCreateResult" expires_after="2027-11-13">
+  <owner>steimel@chromium.org</owner>
+  <owner>tluk@chromium.org</owner>
+  <owner>jiayuchen@microsoft.com</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records Attempt once per document picture-in-picture request reaching
+    PiP-specific browser-navigation validation, then at most one additional
+    sample for success or explicit rejection. When several validation checks
+    would fail, only the first rejection is recorded. Success means successful
+    compositor presentation feedback was observed for the window. Closing before
+    presentation is not recorded as a failure. Canceled or pending requests and
+    process crashes may leave an Attempt sample without an outcome. Use the
+    Attempt bucket, not the histogram's total count, as the request count.
+    Excludes earlier renderer and common navigation rejections, including
+    profile shutdown. Recorded on desktop platforms only.
+  </summary>
+</histogram>
+
 <histogram name="Media.DocumentPictureInPicture.RequestedInitialHeight"
     units="px" expires_after="2026-12-16">
   <owner>steimel@chromium.org</owner>
@@ -4109,7 +4338,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.DocumentPictureInPicture.ScreenCaptureExclusion"
-    enum="Boolean" expires_after="2027-04-08">
+    enum="Boolean" expires_after="2027-06-13">
   <owner>kron@chromium.org</owner>
   <owner>video-cmi-apis@google.com</owner>
   <summary>
@@ -4126,7 +4355,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.DocumentPictureInPicture.Win.DisplayAffinityResult"
-    enum="DisplayAffinityResult" expires_after="2027-04-08">
+    enum="DisplayAffinityResult" expires_after="2027-06-13">
   <owner>kron@chromium.org</owner>
   <owner>video-cmi-apis@google.com</owner>
   <summary>
@@ -4162,7 +4391,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.DroppedFrameCount2.{RendererType}.{ClearOrEncrypted}"
-    units="units" expires_after="2027-04-11">
+    units="units" expires_after="2027-06-13">
   <owner>dalecurtis@chromium.org</owner>
   <owner>frankli@microsoft.com</owner>
   <owner>media-dev-uma@chromium.org</owner>
@@ -5013,10 +5242,11 @@ chromium-metrics-reviews@google.com.
   <owner>xhwang@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
-    Whether the CDM is available for Widevine or not. In normal cases, this is
-    reported once per render process if the EME API is used. In rare cases it
-    could be reported more than once if the CDM is not available and then is
-    component updated.
+    Whether the software secure (library) CDM is available for Widevine.
+    Reported at most once per browser session, after an EME query for Widevine
+    is first triggered by a website. Before M161, it was reported on the first
+    key system capability update for any key system, and again whenever the
+    availability changed, e.g. after a component update.
   </summary>
 </histogram>
 
@@ -5122,7 +5352,9 @@ chromium-metrics-reviews@google.com.
   <summary>
     The status of the CDM capability query. This can be used to inspect the
     reason when no capability reported. Reported at most once per browser
-    session per key system when EME query is triggered by a website.
+    session when an EME query for {KeySystem} is triggered by a website. Before
+    M160, it was reported for all key systems on the first EME query for any key
+    system.
   </summary>
   <token key="KeySystem" variants="KeySystemForHardwareSecureOnly"/>
 </histogram>
@@ -5133,7 +5365,9 @@ chromium-metrics-reviews@google.com.
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
     The CdmInfo::Status of {KeySystem} hardware secure CDM capability. Reported
-    at most once per browser session when EME query is triggered by a website.
+    at most once per browser session when an EME query for {KeySystem} is
+    triggered by a website. Before M160, it was reported for all key systems on
+    the first EME query for any key system.
   </summary>
   <token key="KeySystem" variants="KeySystemForHardwareSecureOnly"/>
 </histogram>
@@ -5143,10 +5377,11 @@ chromium-metrics-reviews@google.com.
   <owner>xhwang@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
-    When hardware secure decryption is enabled, whether {KeySystem} hardware
-    secure decryption is actually supported by the platform (device). Reported
-    at most once per browser session when EME query is triggered by a website,
-    and when {KeySystem} hardware secure CDM was registered.
+    When {KeySystem} hardware secure CdmInfo::Status is kEnabled, whether
+    {KeySystem} hardware secure decryption is supported by the platform
+    (device). Reported at most once per browser session when an EME query for
+    {KeySystem} is triggered by a website. Before M160, it was reported for all
+    key systems on the first EME query for any key system.
   </summary>
   <token key="KeySystem" variants="KeySystemForHardwareSecureOnly"/>
 </histogram>
@@ -5156,10 +5391,11 @@ chromium-metrics-reviews@google.com.
   <owner>xhwang@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
-    When hardware secure decryption is enabled and supported by {KeySystem},
+    When {KeySystem} hardware secure decryption is enabled and supported,
     whether {VideoCodec} video codec is supported by the platform (device).
-    Reported at most once per browser session when EME query is triggered by a
-    website, and when {KeySystem} hardware secure CDM was registered.
+    Reported at most once per browser session when an EME query for {KeySystem}
+    is triggered by a website. Before M160, it was reported for all key systems
+    on the first EME query for any key system.
   </summary>
   <token key="KeySystem" variants="KeySystemForHardwareSecureOnly"/>
   <token key="VideoCodec" variants="VideoCodec"/>
@@ -5250,8 +5486,73 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Media.FFmpegVideoDecoder.H264.ChromaSubsampling"
+    enum="VideoChromaSampling" expires_after="2027-11-23">
+  <owner>eugene@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records each distinct H.264 chroma subsampling format (4:2:0, 4:2:2, 4:4:4,
+    or 4:0:0 monochrome) parsed by H264Parser during a conformant
+    FFmpegVideoDecoder session. Recorded when an H.264 FFmpegVideoDecoder
+    session ends (on re-initialization or destruction) if at least one frame was
+    successfully decoded and H264Parser parsed the stream without error.
+  </summary>
+</histogram>
+
+<histogram name="Media.FFmpegVideoDecoder.H264.ColorDepth" units="bits"
+    expires_after="2027-11-23">
+  <owner>eugene@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records each distinct H.264 color bit depth (e.g., 8, 10, 12) parsed by
+    H264Parser during a conformant FFmpegVideoDecoder session. Recorded when an
+    H.264 FFmpegVideoDecoder session ends (on re-initialization or destruction)
+    if at least one frame was successfully decoded and H264Parser parsed the
+    stream without error.
+  </summary>
+</histogram>
+
+<histogram name="Media.FFmpegVideoDecoder.H264.Conformant" enum="Boolean"
+    expires_after="2027-11-23">
+  <owner>eugene@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records whether an H.264 stream successfully decoded by FFmpegVideoDecoder
+    could be parsed without error by media::H264Parser (true) or caused a parser
+    error / failed to parse any SPS+slice (false). Recorded once when an H.264
+    FFmpegVideoDecoder session ends (on re-initialization or destruction) if at
+    least one frame was successfully decoded. Used to measure how often FFmpeg
+    decodes non-conformant streams that strict parsers reject.
+  </summary>
+</histogram>
+
+<histogram name="Media.FFmpegVideoDecoder.H264.Interlacing"
+    enum="H264Interlacing" expires_after="2027-11-23">
+  <owner>eugene@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records the H.264 interlacing mode (progressive, PAFF, MBAFF, or both)
+    parsed by H264Parser during a conformant FFmpegVideoDecoder session.
+    Recorded once when an H.264 FFmpegVideoDecoder session ends (on
+    re-initialization or destruction) if at least one frame was successfully
+    decoded and H264Parser parsed the stream without error.
+  </summary>
+</histogram>
+
+<histogram name="Media.FFmpegVideoDecoder.H264.Profile"
+    enum="VideoCodecProfile" expires_after="2027-11-23">
+  <owner>eugene@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records each distinct H.264 profile parsed by H264Parser during a conformant
+    FFmpegVideoDecoder session. Recorded when an H.264 FFmpegVideoDecoder
+    session ends (on re-initialization or destruction) if at least one frame was
+    successfully decoded and H264Parser parsed the stream without error.
+  </summary>
+</histogram>
+
 <histogram name="Media.FrameInfo.GuessedInitialCodedSizeSuccess"
-    enum="BooleanSuccess" expires_after="2027-04-11">
+    enum="BooleanSuccess" expires_after="2027-06-13">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5454,7 +5755,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.GlobalMediaControls.MediaItemUIUpdatedViewAction"
-    enum="MediaItemUIUpdatedViewAction" expires_after="2027-03-31">
+    enum="MediaItemUIUpdatedViewAction" expires_after="2027-05-30">
   <owner>yrw@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5475,7 +5776,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.GlobalMediaControls.RepeatUsage" enum="BooleanIsRepeat"
-    expires_after="2027-03-31">
+    expires_after="2027-05-30">
   <owner>steimel@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5487,7 +5788,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.GlobalMediaControls.UserActionFocus"
-    enum="BooleanFocused" expires_after="2027-03-31">
+    enum="BooleanFocused" expires_after="2027-05-30">
   <owner>steimel@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5613,7 +5914,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.HasAcceleratedVideoDecode.{CodecType}"
-    enum="BooleanSupported" expires_after="2027-04-11">
+    enum="BooleanSupported" expires_after="2027-06-13">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5641,7 +5942,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.HLS.InitializationError" enum="HlsDemuxerStatus"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>tmathmeyer@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5650,7 +5951,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.HLS.ParserError" units="sparse"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>tmathmeyer@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5660,7 +5961,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.HLS.PlaybackError" enum="HlsDemuxerStatus"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>tmathmeyer@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -5733,18 +6034,8 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="Media.MappableSharedImageVideoFramePool.UnsupportedFormat"
-    enum="VideoPixelFormatUnion" expires_after="2026-05-24">
-  <owner>magchen@chromium.org</owner>
-  <owner>cros-gfx-video@google.com</owner>
-  <summary>
-    MappableSharedImageVideoFramePool is called with an unsupported VideoFrame
-    pixel format. Emitted on VideoFrame arrival.
-  </summary>
-</histogram>
-
 <histogram name="Media.MeanTimeBetweenRebuffers{MediaRebufferingCategories}"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <summary>
     The total watch time (see Media.WatchTime) of a given playback divided by
@@ -5961,7 +6252,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.MediaDevices.GetUserMedia.Result3"
-    enum="UserMediaRequestResult" expires_after="2027-03-21">
+    enum="UserMediaRequestResult" expires_after="2027-05-23">
   <owner>toprice@chromium.org</owner>
   <owner>agpalak@chromium.org</owner>
   <owner>rtc-meet-in-chrome@google.com</owner>
@@ -6419,7 +6710,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.MediaPlaybackWhileNotVisible.InterruptionType"
-    enum="MediaPlaybackInterruptionType" expires_after="2027-04-07">
+    enum="MediaPlaybackInterruptionType" expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>gabrielbrito@microsoft.com</owner>
   <owner>media-dev-uma@chromium.org</owner>
@@ -6441,7 +6732,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.MediaRecorder.Codec.{Query}.{Result}"
-    enum="MediaRecorderVideoCodec" expires_after="2026-11-29">
+    enum="MediaRecorderVideoCodec" expires_after="2027-06-01">
   <owner>handellm@google.com</owner>
   <owner>guidou@google.com</owner>
   <summary>
@@ -6458,20 +6749,6 @@ chromium-metrics-reviews@google.com.
     <variant name="Supported" summary="supported"/>
     <variant name="Unsupported" summary="unsupported"/>
   </token>
-</histogram>
-
-<histogram name="Media.MediaRecorder.TrackTransformationChangeCount"
-    units="count" expires_after="2025-06-08">
-  <owner>handellm@google.com</owner>
-  <owner>guidou@chromium.org</owner>
-  <summary>
-    The number of transformation changes received on a recorded video track.
-    Recorded when a MediaRecorder has stopped recording. 0 means there were no
-    frames delivered to the recorder. 1 means the first frame did or did not
-    have transformation information attached, and no subsequent changes in
-    transformation beyond the first frame. N means there were N-1 changes in
-    transformation after the initial received frame.
-  </summary>
 </histogram>
 
 <histogram name="Media.MediaStreamManager.DesktopVideoDeviceUpdate4"
@@ -6780,16 +7057,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="Media.MojoVideoEncodeAccelerator.InputStorageType"
-    enum="VideoFrameStorageType" expires_after="2024-05-26">
-  <owner>hiroh@chromium.org</owner>
-  <owner>chromeos-gfx-video@chromium.org</owner>
-  <summary>
-    The storage type of media::VideoFrame passed to MojoVideoEncodeAccelerator
-    for encoding. The histogram is recorded every frame encode request.
-  </summary>
-</histogram>
-
 <histogram name="Media.MSE.AudioCodec" enum="MSECodec" expires_after="never">
 <!-- expires-never: Codec support planning metric. -->
 
@@ -6922,7 +7189,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Notification.UserAction" enum="MediaSessionAction"
-    expires_after="2027-03-31">
+    expires_after="2027-05-30">
   <owner>yrw@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -7145,6 +7412,22 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Media.PipelineStatus.SRC.{DemuxerType}" enum="PipelineStatus"
+    expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Final pipeline status for progressive src= playbacks (excluding MSE, HLS,
+    and MediaStreams) that used {DemuxerType}. Recorded once when
+    MediaMetricsProvider is destroyed at the end of a media player's lifecycle,
+    including playbacks that failed before tracks were discovered.
+  </summary>
+  <token key="DemuxerType">
+    <variant name="FFmpegDemuxer" summary="FFmpegDemuxer"/>
+    <variant name="SymphoniaDemuxer" summary="SymphoniaDemuxer"/>
+  </token>
+</histogram>
+
 <histogram name="Media.PipelineStatus.Start" enum="PipelineStatus"
     expires_after="2027-09-22">
   <owner>xhwang@chromium.org</owner>
@@ -7244,7 +7527,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.RegionCapture.ProduceCropTarget.Function.Result"
-    enum="ProduceTargetFunctionResult" expires_after="2027-03-25">
+    enum="ProduceTargetFunctionResult" expires_after="2027-05-30">
   <owner>eladalon@chromium.org</owner>
   <owner>jophba@chromium.org</owner>
   <owner>mfoltz@chromium.org</owner>
@@ -7260,7 +7543,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.RegionCapture.ProduceCropTarget.Promise.Result"
-    enum="ProduceTargetPromiseResult" expires_after="2027-03-25">
+    enum="ProduceTargetPromiseResult" expires_after="2027-05-30">
   <owner>eladalon@chromium.org</owner>
   <owner>jophba@chromium.org</owner>
   <owner>mfoltz@chromium.org</owner>
@@ -7745,9 +8028,46 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram
+    name="Media.ScreenCaptureKit.SCContentSharingPicker.RequestOutcome.{PickerType}"
+    enum="SCContentSharingPickerRequestOutcome" expires_after="2027-11-01">
+  <owner>tovep@chromium.org</owner>
+  <owner>kron@chromium.org</owner>
+  <owner>webrtc-video@google.com</owner>
+  <summary>
+    Records the mutually-exclusive terminal outcome of each macOS
+    SCContentSharingPicker {PickerType} request initiated via
+    NativeScreenCapturePickerMac::Open(). Emitted once per Open() call, either
+    immediately if rejected because another picker request is already pending,
+    when the first OS observer response arrives, or when the pending request is
+    terminated before any OS response (via Close(), screen lock, or picker
+    destruction).
+  </summary>
+  <token key="PickerType" variants="SCContentSharingPickerType"/>
+</histogram>
+
+<histogram
+    name="Media.ScreenCaptureKit.SCContentSharingPicker.RequestTracking.{PickerType}"
+    enum="SCContentSharingPickerRequestTracking" expires_after="2027-11-01">
+  <owner>tovep@chromium.org</owner>
+  <owner>kron@chromium.org</owner>
+  <owner>webrtc-video@google.com</owner>
+  <summary>
+    Tracks each macOS SCContentSharingPicker {PickerType} attempt from
+    NativeScreenCapturePickerMac::Open() so lost attempts can be measured within
+    a single histogram. Emits Opened on entry to Open() (before checking whether
+    another request is already pending) and emits OutcomeRecorded whenever any
+    terminal bucket in the corresponding RequestOutcome histogram is recorded.
+    Comparing Opened against OutcomeRecorded reveals attempts that never
+    recorded an outcome (for example, due to browser crash, force quit, shutdown
+    after the UI loop exits, or a caller never invoking Close()).
+  </summary>
+  <token key="PickerType" variants="SCContentSharingPickerType"/>
+</histogram>
+
 <histogram name="Media.ScreenCaptureKit.SCContentSharingPicker.SessionEvent"
     enum="ScreenCaptureKitSCContentSharingPickerSessionEvent"
-    expires_after="2027-01-04">
+    expires_after="2028-01-04">
   <owner>tovep@chromium.org</owner>
   <owner>kron@chromium.org</owner>
   <owner>brandstrom@chromium.org</owner>
@@ -7759,8 +8079,25 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram
+    name="Media.ScreenCaptureKit.SCContentSharingPicker.StartCaptureResult"
+    enum="ScreenCaptureKitStartCaptureResult" expires_after="2027-12-01">
+  <owner>tovep@chromium.org</owner>
+  <owner>kron@chromium.org</owner>
+  <owner>webrtc-video@google.com</owner>
+  <summary>
+    Records the completion result of SCStream startCaptureWithCompletionHandler:
+    in ScreenCaptureKitDeviceMac for macOS native picker
+    (SCContentSharingPicker) sessions. Emitted once per
+    startCaptureWithCompletionHandler: callback with 0 on success, the
+    SCStreamErrorCode (e.g., -3803 for SCStreamErrorMissingEntitlements) when
+    the error is in SCStreamErrorDomain, or 1 when an error from another domain
+    is returned.
+  </summary>
+</histogram>
+
 <histogram name="Media.ScreenCaptureKit.SCContentSharingPicker.StopAudioEvent"
-    enum="SCContentSharingPickerStopAudioEvent" expires_after="2027-01-04">
+    enum="SCContentSharingPickerStopAudioEvent" expires_after="2028-01-04">
   <owner>tovep@chromium.org</owner>
   <owner>kron@chromium.org</owner>
   <owner>brandstrom@chromium.org</owner>
@@ -7768,6 +8105,35 @@ chromium-metrics-reviews@google.com.
     Records when the macOS native sharing picker triggers a stop_audio_callback
     and when application audio capture is actually stopped.
   </summary>
+</histogram>
+
+<histogram
+    name="Media.ScreenCaptureKit.SCContentSharingPicker.TimeToOutcome.{PickerType}.{Outcome}"
+    units="ms" expires_after="2027-11-01">
+  <owner>tovep@chromium.org</owner>
+  <owner>kron@chromium.org</owner>
+  <owner>webrtc-video@google.com</owner>
+  <summary>
+    Records the elapsed duration from opening the macOS SCContentSharingPicker
+    for a {PickerType} request until it reaches the {Outcome} state. For
+    RejectedAlreadyPending, records how long the already-pending picker request
+    has been waiting when the new Open() call is rejected.
+  </summary>
+  <token key="PickerType" variants="SCContentSharingPickerType"/>
+<!-- LINT.IfChange(SCContentSharingPickerRequestOutcomeSuffix) -->
+
+  <token key="Outcome">
+    <variant name="CancelledByUser" summary="CancelledByUser"/>
+    <variant name="ClosedBeforeResponse" summary="ClosedBeforeResponse"/>
+    <variant name="DestroyedBeforeResponse" summary="DestroyedBeforeResponse"/>
+    <variant name="FailedWithError" summary="FailedWithError"/>
+    <variant name="RejectedAlreadyPending" summary="RejectedAlreadyPending"/>
+    <variant name="ScreenLockedBeforeResponse"
+        summary="ScreenLockedBeforeResponse"/>
+    <variant name="Selected" summary="Selected"/>
+  </token>
+<!-- LINT.ThenChange(//content/browser/media/capture/native_screen_capture_picker_mac.mm:SCContentSharingPickerRequestOutcomeSuffix) -->
+
 </histogram>
 
 <histogram name="Media.ScreenCaptureKit.SCContentSharingPicker2"
@@ -7795,7 +8161,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Session.EnterPictureInPictureV2"
-    enum="MediaSessionEnterPictureInPictureType" expires_after="2027-04-04">
+    enum="MediaSessionEnterPictureInPictureType" expires_after="2027-06-06">
   <owner>steimel@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -7866,10 +8232,10 @@ chromium-metrics-reviews@google.com.
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
     Audio codec used in plain src= (not MSE) HTML5 media if the media container
-    is Ogg. Recorded once for each supported audio track when FFmpegDemuxer
-    initializes. Ogg normally carries Vorbis, Opus, or FLAC; other codecs come
-    from legacy OGM streams. Used to decide which Ogg audio mappings the
-    Symphonia-based replacement for FFmpegDemuxer needs to support.
+    is Ogg. Recorded once for each supported audio track when FFmpegDemuxer or
+    SymphoniaDemuxer initializes. Ogg normally carries Vorbis, Opus, or FLAC;
+    other codecs come from legacy OGM streams. Used to decide which Ogg audio
+    mappings the Symphonia-based replacement for FFmpegDemuxer needs to support.
   </summary>
 </histogram>
 
@@ -7909,6 +8275,60 @@ chromium-metrics-reviews@google.com.
     Video codec used in plain src= (not MSE) HTML5 media if the media container
     is WebM.
   </summary>
+</histogram>
+
+<histogram name="Media.Symphonia.Demuxer.ProbeTime.{Container}"
+    units="microseconds" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <improvement direction="LOWER_IS_BETTER"/>
+  <summary>
+    Wall-clock time spent sniffing and probing a {Container} stream in
+    SymphoniaDemuxer on the blocking sequence. Recorded once per successful
+    SymphoniaDemuxer initialization.
+
+    This histogram only records metrics on machines with high-resolution clocks.
+  </summary>
+  <token key="Container" variants="SymphoniaDemuxerContainer"/>
+</histogram>
+
+<histogram name="Media.Symphonia.Demuxer.ReadStatus.{Container}"
+    enum="SymphoniaDemuxerReadStatus" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records mid-stream packet read outcomes for {Container} in SymphoniaDemuxer.
+    Recorded on terminal playback outcomes (clean EOS, or clean stop after
+    reading packets) and whenever a mid-stream parse error, read error, or
+    in-flight read abort occurs.
+  </summary>
+  <token key="Container" variants="SymphoniaDemuxerContainer"/>
+</histogram>
+
+<histogram name="Media.Symphonia.Demuxer.SeekStatus.{Container}"
+    enum="SymphoniaDemuxerSeekStatus" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Records the outcome of each SymphoniaDemuxer seek (including track-change
+    seeks) for {Container}. Recorded once when a seek completes or is aborted.
+  </summary>
+  <token key="Container" variants="SymphoniaDemuxerContainer"/>
+</histogram>
+
+<histogram name="Media.Symphonia.Demuxer.SeekTime.{Container}"
+    units="microseconds" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <improvement direction="LOWER_IS_BETTER"/>
+  <summary>
+    Wall-clock time spent executing a seek in SymphoniaDemuxer on the blocking
+    sequence for {Container}. Recorded once per completed seek (Ok or
+    OutOfRange).
+
+    This histogram only records metrics on machines with high-resolution clocks.
+  </summary>
+  <token key="Container" variants="SymphoniaDemuxerContainer"/>
 </histogram>
 
 <histogram name="Media.ThumbnailCapturerMac.ShareableContentErrorPercentage"
@@ -7983,7 +8403,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.TrackChangePipelineStatus.{DemuxerName}"
-    enum="PipelineStatus" expires_after="2026-12-28">
+    enum="PipelineStatus" expires_after="2027-03-28">
   <owner>tmathmeyer@chromium.org</owner>
   <owner>media-dev@chromium.org</owner>
   <summary>
@@ -8244,17 +8664,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="Media.VAJDA.ResponseToClient"
-    enum="MjpegDecodeAcceleratorErrorCode" expires_after="2022-01-07">
-  <owner>andrescj@chromium.org</owner>
-  <owner>chromeos-gfx@chromium.org</owner>
-  <summary>
-    The response given to the client by VaapiJpegDecodeAccelerator for a decode
-    request. This is recorded when the decode succeeds or fails. The recorded
-    value corresponds to a MjpegDecodeAccelerator::Error.
-  </summary>
-</histogram>
-
 <histogram name="Media.VAVDA.VaapiWrapperCreationSuccess" enum="BooleanSuccess"
     expires_after="2026-09-01">
   <owner>hiroh@chromium.org</owner>
@@ -8267,7 +8676,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Video.Autoplay" enum="AutoplaySource"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>evliu@google.com</owner>
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
@@ -8371,7 +8780,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.Video.Roughness{VideoFrameRateRange}" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>eugene@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -8426,6 +8835,21 @@ chromium-metrics-reviews@google.com.
 
     Warning: this histogram was expired from 2026-10-11 to M159; data may be
     missing.
+  </summary>
+</histogram>
+
+<histogram name="Media.VideoCapture.DesktopCaptureDevice.FrameProcessingTime"
+    units="microseconds" expires_after="2027-06-30">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Time DesktopCaptureDevice spends getting one captured screen or window frame
+    into a capture buffer: scaling, letterboxing, pixel format conversion, and
+    copies. Recorded once per frame that the desktop capturer delivers,
+    including frames dropped because the capture buffer pool is full. Frames
+    skipped because nothing changed on screen and GPU texture frames are not
+    recorded. Used to compare the ZeroCopyDesktopCapture path against the legacy
+    path. Only recorded on clients with high-resolution clocks.
   </summary>
 </histogram>
 
@@ -8499,6 +8923,50 @@ chromium-metrics-reviews@google.com.
     Video Capture Device frame rate requested by VideoCaptureManager on
     AllocateAndStart(). The collection is made in the VideoCaptureController
     upon reception of the first frame.
+  </summary>
+</histogram>
+
+<histogram name="Media.VideoCapture.FrameSink.CaptureMode"
+    enum="FrameSinkCaptureMode" expires_after="2027-12-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records the compositing backend (GPU, software compositing, or SwiftShader)
+    and selected video pixel format for a FrameSink capture session (such as tab
+    or Aura/Mac Views window capture). Recorded once per capture session start
+    in FrameSinkVideoCaptureDevice::AllocateAndStartWithReceiverInternal().
+  </summary>
+</histogram>
+
+<histogram name="Media.VideoCapture.FrameSink.DeliveryLatency"
+    units="microseconds" expires_after="2027-12-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Measures the time from when Viz finished capturing a frame
+    (capture_end_time) until VideoCaptureImpl::OnVideoFrameReady() finishes
+    wrapping or binding the frame and is ready to deliver it to tracks in the
+    renderer. Captures cross-process IPC, buffer handle duplication/mapping, and
+    renderer-side SharedImage binding latency. Recorded on every delivered frame
+    whose metadata includes capture_end_time (FrameSink-based tab and window
+    capture).
+
+    Warning: This metric does not include reports from clients with
+    low-resolution clocks.
+  </summary>
+</histogram>
+
+<histogram name="Media.VideoCapture.FrameSink.TotalCaptureLatency" units="ms"
+    expires_after="2027-12-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Measures the end-to-end latency from when Viz started capturing a frame
+    (capture_begin_time) until VideoCaptureImpl::OnVideoFrameReady() is ready to
+    deliver it to tracks in the renderer. Format-agnostic across I420 and NV12.
+    Recorded on every delivered frame whose metadata includes both
+    capture_begin_time and capture_end_time (FrameSink-based tab and window
+    capture).
   </summary>
 </histogram>
 
@@ -8787,7 +9255,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.VideoCapture.Win.ErrorEvent" enum="Hresult"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>toprice@chromium.org</owner>
   <owner>rtc-meet-in-chrome@google.com</owner>
   <summary>
@@ -8895,6 +9363,22 @@ chromium-metrics-reviews@google.com.
     regardless of clock resolution.
   </summary>
   <token key="DbOperation" variants="DbOperation"/>
+</histogram>
+
+<histogram name="Media.VideoEncode.MFVEA.Intel.VP9.UnsolicitedKeyFrameCount"
+    units="frames" expires_after="2027-06-08">
+  <owner>mikaeln@google.com</owner>
+  <owner>media-dev-uma@chromium.org</owner>
+  <summary>
+    Count of Intel MediaFoundation VP9 encoder output frames (including
+    internally discarded padding outputs) in a session where
+    MFSampleExtension_CleanPoint was set even though no key frame was expected
+    (neither requested, periodic-GOP, nor the implicit first frame after start
+    or resize), with counts &gt;= 1000 grouped in the overflow bucket. A
+    CleanPoint emitted on the first frame after client Flush() is counted as
+    unsolicited. Recorded once on encoder destruction for Intel VP9 sessions
+    that produced at least one output frame for which no key frame was expected.
+  </summary>
 </histogram>
 
 <histogram
@@ -9152,7 +9636,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.WatchTime.AudioVideo.Muted.{Category}" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -9196,7 +9680,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.WatchTime.{TrackType}.Background.{Category}" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -9237,7 +9721,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.WatchTime.{TrackType}.Discarded.{Category}" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -9266,7 +9750,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Media.WatchTime{MediaWatchTimeCategories}" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>dalecurtis@chromium.org</owner>
   <owner>media-dev-uma@chromium.org</owner>
   <summary>
@@ -9583,6 +10067,7 @@ chromium-metrics-reviews@google.com.
     <variant name="VaapiVideoDecodeAccelerator" summary=""/>
     <variant name="VaapiVideoDecodeAccelerator.Vpp" summary=""/>
     <variant name="VaapiVideoDecoder" summary=""/>
+    <variant name="VaapiVideoDecoder.Vpp" summary=""/>
     <variant name="VaapiVideoEncodeAccelerator" summary=""/>
     <variant name="VaapiVideoEncodeAccelerator.Vpp" summary=""/>
   </token>
@@ -9863,6 +10348,17 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="MediaRouter.Cast.CreateRoute.SinkDiscoveryType"
+    enum="MediaRouterCastDiscoveryType" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    The discovery method of the target Cast sink when a Cast route is created.
+    Recorded in CastMediaRouteProvider::CreateRoute after the sink and source
+    are validated and before launching the session.
+  </summary>
+</histogram>
+
 <histogram name="MediaRouter.Cast.Discovery.ConnectedDevicesCount"
     units="devices" expires_after="2027-08-01">
   <owner>jophba@chromium.org</owner>
@@ -10063,6 +10559,17 @@ chromium-metrics-reviews@google.com.
     Records when the GPU context for the MirroringGpuFactoriesFactory instance
     is lost. This should prompt a renegotiation without that hardware encoder
     configuration being offered.
+  </summary>
+</histogram>
+
+<histogram name="MediaRouter.MirroringService.LoweredHardwareFrameRate"
+    enum="VideoCodec" expires_after="2027-08-01">
+  <owner>jophba@chromium.org</owner>
+  <owner>openscreen-eng@google.com</owner>
+  <summary>
+    Records the video codec when a hardware encoder fails above 30 FPS during a
+    mirroring session, prompting an in-place fallback to 30 FPS hardware
+    encoding before denylisting the codec.
   </summary>
 </histogram>
 

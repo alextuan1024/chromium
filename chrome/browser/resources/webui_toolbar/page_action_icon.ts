@@ -7,7 +7,7 @@ import './icons.js';
 import '//resources/cr_elements/cr_icon/cr_icon.js';
 import './toolbar_chip_button.js';
 
-import {assert} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import {skColorToRgba} from '//resources/js/color_utils.js';
 import {TrackedElementManager} from '//resources/js/tracked_element/tracked_element_manager.js';
 import {ensureTransitionEndEvent} from '//resources/js/util.js';
@@ -54,6 +54,7 @@ const initialState: PageActionState = {
   animationStyle: PageActionAnimationStyle.kStandard,
   trailingIcon: null,
   showTrailingIcon: false,
+  isAnchoredMessageVisible: false,
 };
 
 const PageActionIconElementBase =
@@ -135,6 +136,21 @@ export class PageActionIconElement extends PageActionIconElementBase {
     super.willUpdate(changedProperties);
 
     if (changedProperties.has('state')) {
+      // Sync host attributes before render() and super.updated() so style and
+      // layout reads in ToolbarActionMixin (getAnimations() / layout-now) see
+      // the final mode attributes and do not start spurious
+      // slide-and-crossfade transitions on initial render.
+      const isSlideAndCrossfade = this.state.animationStyle ===
+          PageActionAnimationStyle.kSlideAndCrossfade;
+      this.toggleAttribute(
+          'is-aim', this.state.pageActionId === PageActionId.kActionAiMode);
+      this.toggleAttribute('slide-and-crossfade', isSlideAndCrossfade);
+      this.toggleAttribute(
+          'show-trailing-icon',
+          this.hasTrailingIcon_() && this.state.showTrailingIcon);
+      this.toggleAttribute(
+          'anchored-message-visible', this.state.isAnchoredMessageVisible);
+
       const oldState = changedProperties.get('state');
       this.wasShowingChip_ =
           oldState?.pageActionId === this.state.pageActionId &&
@@ -182,17 +198,21 @@ export class PageActionIconElement extends PageActionIconElementBase {
 
     // Only play the bookmark transition icon animation while connected if we
     // have a previous icon state on the same tab and action to compare against.
-    if (this.isConnected &&
-        this.state.pageActionId === PageActionId.kActionBookmarkThisTab &&
-        this.glowUpEnabled && oldIconName && oldIconName !== newIconName) {
-      if (oldIconName === 'webui-toolbar:star' &&
-          newIconName === 'webui-toolbar:star_filled') {
-        this.playIconAnimation_('start');
-      } else if (
-          oldIconName === 'webui-toolbar:star_filled' &&
-          newIconName === 'webui-toolbar:star') {
-        this.playIconAnimation_('end');
-      }
+    if (!oldIconName || oldIconName === newIconName) {
+      return;
+    }
+    const canGlowUp = this.isConnected && this.glowUpEnabled &&
+        AnimationTracker.showAnimations &&
+        this.state.pageActionId === PageActionId.kActionBookmarkThisTab;
+    if (canGlowUp && oldIconName === 'webui-toolbar:star' &&
+        newIconName === 'webui-toolbar:star_filled') {
+      this.playIconAnimation_('start');
+    } else if (
+        canGlowUp && oldIconName === 'webui-toolbar:star_filled' &&
+        newIconName === 'webui-toolbar:star') {
+      this.playIconAnimation_('end');
+    } else {
+      this.cancelIconAnimation_();
     }
   }
   protected shouldShowLabel_(): boolean {
@@ -200,7 +220,7 @@ export class PageActionIconElement extends PageActionIconElementBase {
   }
 
   protected shouldAnimate_(): boolean {
-    if (!this.state.text) {
+    if (!this.state.text || !AnimationTracker.showAnimations) {
       return false;
     }
     return this.state.shouldShowChip ?
@@ -224,14 +244,6 @@ export class PageActionIconElement extends PageActionIconElementBase {
       this.$.button.toggleAttribute('force-focus-ring', this.forceFocusRing);
     }
     if (changedProperties.has('state')) {
-      const isSlideAndCrossfade = this.state.animationStyle ===
-          PageActionAnimationStyle.kSlideAndCrossfade;
-      this.toggleAttribute(
-          'is-aim', this.state.pageActionId === PageActionId.kActionAiMode);
-      this.toggleAttribute('slide-and-crossfade', isSlideAndCrossfade);
-      this.toggleAttribute(
-          'show-trailing-icon',
-          this.hasTrailingIcon_() && this.state.showTrailingIcon);
       const oldState = changedProperties.get('state');
       const isTabSwitch =
           !oldState || this.state.tabSwitchToken !== oldState.tabSwitchToken;
@@ -242,8 +254,7 @@ export class PageActionIconElement extends PageActionIconElementBase {
               this.state.pageActionId, this.shouldShowLabel_());
         };
 
-        if (isTabSwitch || !this.shouldAnimate_() ||
-            !AnimationTracker.showAnimations) {
+        if (isTabSwitch || !this.shouldAnimate_()) {
           fireIpc();
         } else {
           const button = this.$.button;
@@ -379,8 +390,17 @@ export class PageActionIconElement extends PageActionIconElementBase {
         return PageActionTrigger.kKeyboard;
       case MenuSourceType.kMouse:
         return PageActionTrigger.kMouse;
-      default:
+      case MenuSourceType.kNone:
+      case MenuSourceType.kTouchEditMenu:
+      case MenuSourceType.kLongPress:
+      case MenuSourceType.kLongTap:
+      case MenuSourceType.kTouchHandle:
+      case MenuSourceType.kStylus:
+      case MenuSourceType.kAdjustSelection:
+      case MenuSourceType.kAdjustSelectionReset:
         throw new Error('Unknown sourceType ' + sourceType);
+      default:
+        assertNotReachedCase(sourceType);
     }
   }
 

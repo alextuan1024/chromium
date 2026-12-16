@@ -5,8 +5,6 @@
 #ifndef CONTENT_PUBLIC_RENDERER_RENDER_FRAME_H_
 #define CONTENT_PUBLIC_RENDERER_RENDER_FRAME_H_
 
-#include <stddef.h>
-
 #include <memory>
 #include <string>
 #include <string_view>
@@ -50,7 +48,6 @@ class WebView;
 }  // namespace blink
 
 namespace gfx {
-class Range;
 class Rect;
 }  // namespace gfx
 
@@ -126,11 +123,6 @@ class CONTENT_EXPORT RenderFrame : public base::SupportsUserData {
   virtual blink::AssociatedInterfaceProvider*
   GetRemoteAssociatedInterfaces() = 0;
 
-  // Notifies the browser of text selection changes made.
-  virtual void SetSelectedText(const std::u16string& selection_text,
-                               size_t offset,
-                               const gfx::Range& range) = 0;
-
   // Adds |message| to the DevTools console.
   virtual void AddMessageToConsole(blink::mojom::ConsoleMessageLevel level,
                                    const std::string& message) = 0;
@@ -189,15 +181,6 @@ class CONTENT_EXPORT RenderFrame : public base::SupportsUserData {
   // this RenderFrame.
   virtual blink::scheduler::WebAgentGroupScheduler&
   GetAgentGroupScheduler() = 0;
-
-  using LoadFromMemoryCacheCallback =
-      base::RepeatingCallback<void(const GURL& response_url,
-                                   int request_id,
-                                   base::ByteSize encoded_body_length,
-                                   const std::string& mime_type,
-                                   bool from_archive)>;
-  virtual void SetLoadFromMemoryCacheCallback(
-      LoadFromMemoryCacheCallback callback) = 0;
 
   // Sets the callback which is called when the renderer observes a new response
   // start, completion, and cancellation.

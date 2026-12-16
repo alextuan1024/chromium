@@ -3,17 +3,24 @@
 // found in the LICENSE file.
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/files/file_path.h"
-#include "base/task/current_thread.h"
+#include "base/memory/weak_ptr.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
+#include "base/types/expected.h"
 #include "base/version.h"
 #include "components/optimization_guide/core/model_execution/configs/manifest_builder.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_broker_state.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/test/fake_manifest_broker.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/test/scenario_builder.h"
@@ -29,6 +36,10 @@
 #include "components/optimization_guide/proto/features/compose.pb.h"
 #include "components/optimization_guide/proto/features/example_for_testing.pb.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
+#include "components/optimization_guide/public/mojom/model_broker.mojom.h"
+#include "mojo/public/cpp/base/proto_wrapper.h"
+#include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/test_support/test_utils.h"
 #include "services/on_device_model/public/cpp/features.h"
 #include "services/on_device_model/public/cpp/test_support/fake_service.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -42,7 +53,16 @@ class ManifestSolutionFactoryTest : public testing::Test {
  public:
   ManifestSolutionFactoryTest() = default;
 
+  void SetUp() override {
+    if (!features::IsOnDeviceExecutionEnabled()) {
+      GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+    }
+  }
+
   void TearDown() override {
+    if (IsSkipped()) {
+      return;
+    }
     // Service should eventually idle out after all sessions are destroyed.
     EXPECT_TRUE(base::test::RunUntil(
         [&]() { return !fake_.launcher().is_service_running(); }));
@@ -108,8 +128,21 @@ TEST_F(ManifestSolutionFactoryTest, SessionFailsForMissingFeature) {
   EXPECT_FALSE(session_future.Take());
 }
 
+class ExampleProtoManifestSolutionFactoryTest
+    : public ManifestSolutionFactoryTest {
+ public:
+  void SetUp() override {
+#if defined(OFFICIAL_BUILD)
+    GTEST_SKIP() << "ExampleForTesting proto descriptors are omitted in "
+                    "official builds.";
+#else
+    ManifestSolutionFactoryTest::SetUp();
+#endif
+  }
+};
+
 // Test that a simple feature can be executed successfully.
-TEST_F(ManifestSolutionFactoryTest, ExecuteTestFeature) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest, ExecuteTestFeature) {
   ScenarioBuilder(fake_.component_state())
       .AddBaseModel("model_A")
       .AddUnsafeSolution("test", "model_A")
@@ -141,7 +174,7 @@ TEST_F(ManifestSolutionFactoryTest, ExecuteTestFeature) {
 }
 
 // Test that the GPU cache feature can be executed successfully.
-TEST_F(ManifestSolutionFactoryTest, ExecuteTestGpuCacheFeature) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest, ExecuteTestGpuCacheFeature) {
   base::test::ScopedFeatureList feature_list;
   // TODO(crbug.com/461547475): GPU cache flag is experimental for now, remove
   // once it's no longer needed.
@@ -197,7 +230,8 @@ TEST_F(ManifestSolutionFactoryTest, ExecuteTestGpuCacheFeature) {
 
 // Test that MTP drafter weight and program caches are plumbed when speculative
 // decoding is enabled.
-TEST_F(ManifestSolutionFactoryTest, ExecuteTestGpuMtpDrafterCacheFeature) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest,
+       ExecuteTestGpuMtpDrafterCacheFeature) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       {on_device_model::features::kOnDeviceModelGpuProgramCache,
@@ -254,7 +288,8 @@ TEST_F(ManifestSolutionFactoryTest, ExecuteTestGpuMtpDrafterCacheFeature) {
 
 // Test that weight caches written by the CPU backend are invalidated before
 // they are used by the GPU backend, while the program cache is kept.
-TEST_F(ManifestSolutionFactoryTest, InvalidatesWeightCachesOnBackendChange) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest,
+       InvalidatesWeightCachesOnBackendChange) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       {on_device_model::features::kOnDeviceModelGpuProgramCache,
@@ -305,7 +340,7 @@ TEST_F(ManifestSolutionFactoryTest, InvalidatesWeightCachesOnBackendChange) {
 }
 
 // Test that a simple feature can be executed successfully.
-TEST_F(ManifestSolutionFactoryTest, ExecuteTestFeatureWithHints) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest, ExecuteTestFeatureWithHints) {
   ScenarioBuilder(fake_.component_state())
       .AddBaseModel(
           "model_A",
@@ -344,7 +379,8 @@ TEST_F(ManifestSolutionFactoryTest, ExecuteTestFeatureWithHints) {
   EXPECT_EQ(*response.value(), expected_response);
 }
 
-TEST_F(ManifestSolutionFactoryTest, ExecuteTestFeatureWithAdaptation) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest,
+       ExecuteTestFeatureWithAdaptation) {
   ScenarioBuilder(fake_.component_state())
       .AddBaseModel("model_A")
       .AddAdaptation("model_A1", "model_A")
@@ -451,25 +487,25 @@ TEST_F(ManifestSolutionFactoryTest, PropagatesModelCapabilities) {
   // Verify that a supported capability succeeds.
   on_device_model::Capabilities required_caps;
   required_caps.Put(on_device_model::CapabilityFlags::kImageInput);
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      future;
-  subscriber.CanCreateSession(required_caps, future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> future;
+  fake_.client().CheckAvailability("case_A", required_caps,
+                                   future.GetCallback());
 
-  auto [reason, detailed_reason] = future.Take();
-  // No unavailable reason because capability is supported.
-  EXPECT_FALSE(reason.has_value());
+  // No unavailable info because capability is supported.
+  EXPECT_FALSE(future.Get());
 
   // Verify that an unsupported capability (e.g., Audio) fails.
   on_device_model::Capabilities audio_caps;
   audio_caps.Put(on_device_model::CapabilityFlags::kAudioInput);
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      audio_future;
-  subscriber.CanCreateSession(audio_caps, audio_future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> audio_future;
+  fake_.client().CheckAvailability("case_A", audio_caps,
+                                   audio_future.GetCallback());
 
-  auto [audio_reason, audio_detailed_reason] = audio_future.Take();
-  EXPECT_EQ(audio_reason, mojom::ModelUnavailableReason::kNotSupported);
+  EXPECT_EQ(audio_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kNotSupported,
+                mojom::ModelNotSupportedDetailedReason::
+                    kModelAdaptationNotAvailable));
 }
 
 TEST_F(ManifestSolutionFactoryTest, IdleTimeoutOverride) {
@@ -513,7 +549,7 @@ TEST_F(ManifestSolutionFactoryTest, IdleTimeoutOverride) {
   EXPECT_FALSE(fake_.launcher().is_service_running());
 }
 
-TEST_F(ManifestSolutionFactoryTest, ExecuteModelWithPostprocessor) {
+TEST_F(ExampleProtoManifestSolutionFactoryTest, ExecuteModelWithPostprocessor) {
   base::test::ScopedFeatureList feature_list{kOnDeviceWebSpeechPolisherModel};
 
   ScenarioBuilder(fake_.component_state())
@@ -617,6 +653,433 @@ TEST_F(ManifestSolutionFactoryTest,
                 .client()
                 ->base_model(),
             OnDeviceBaseModel::kSpeechRecognitionSmallExpert);
+}
+
+TEST_F(ManifestSolutionFactoryTest, CreateDecisionSession) {
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel(
+          "laya_en_wint8_component",
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {}, 100,
+              {proto::BaseModelRecipe::MODEL_INTERFACE_DECISION}))
+      .AddUnsafeSolution("laya_en_wint8", "laya_en_wint8_component")
+      .Finish();
+  fake_.Startup();
+
+  fake_.client().RequestAssetsFor("laya_en_wint8");
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  fake_.client()
+      .GetSubscriber("laya_en_wint8")
+      .WaitForClient(client_future.GetCallback());
+  base::WeakPtr<ModelClient> client = client_future.Take();
+  ASSERT_TRUE(client);
+  EXPECT_EQ(client->base_model(), OnDeviceBaseModel::kLayaEnWint8);
+  EXPECT_TRUE(client->supports_decision_sessions());
+
+  auto query = on_device_model::mojom::DecisionQuery::New();
+  auto question = on_device_model::mojom::DecisionQuestion::New();
+  question->id = "urgent";
+  question->prompt = "Is it urgent?";
+  question->type = on_device_model::mojom::DecisionQuestionType::kBoolean;
+  question->options.push_back(
+      on_device_model::mojom::DecisionOption::New("true", ""));
+  question->options.push_back(
+      on_device_model::mojom::DecisionOption::New("false", ""));
+  query->questions.push_back(std::move(question));
+
+  mojo::Remote<on_device_model::mojom::DecisionSession> decision_session;
+  client->solution().CreateDecisionSession(
+      std::move(query), decision_session.BindNewPipeAndPassReceiver());
+
+  base::test::TestFuture<std::optional<
+      std::vector<on_device_model::mojom::DecisionQuestionResultPtr>>>
+      decide_future;
+  decision_session->Decide("true", decide_future.GetCallback());
+  auto results = decide_future.Take();
+  ASSERT_TRUE(results.has_value());
+  ASSERT_EQ(results->size(), 1u);
+  ASSERT_EQ((*results)[0]->probabilities.size(), 2u);
+  EXPECT_FLOAT_EQ((*results)[0]->probabilities[0], 0.8f);
+  EXPECT_FLOAT_EQ((*results)[0]->probabilities[1], 0.2f);
+}
+
+TEST_F(ManifestSolutionFactoryTest, CreateSessionRejectsDecisionOnlyInterface) {
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel(
+          "laya_en_wint8_component",
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {}, 100,
+              {proto::BaseModelRecipe::MODEL_INTERFACE_DECISION}))
+      .AddUnsafeSolution("laya_en_wint8", "laya_en_wint8_component")
+      .Finish();
+  fake_.Startup();
+
+  fake_.client().RequestAssetsFor("laya_en_wint8");
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  fake_.client()
+      .GetSubscriber("laya_en_wint8")
+      .WaitForClient(client_future.GetCallback());
+  base::WeakPtr<ModelClient> client = client_future.Take();
+  ASSERT_TRUE(client);
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  mojo::Remote<on_device_model::mojom::Session> session;
+  client->solution().CreateSession(
+      session.BindNewPipeAndPassReceiver(),
+      on_device_model::mojom::SessionParams::New());
+  EXPECT_EQ(bad_message_observer.WaitForBadMessage(),
+            "Model recipe laya_en_wint8_component_recipe does not support the "
+            "language interface");
+  session.FlushForTesting();
+  EXPECT_FALSE(session.is_connected());
+  EXPECT_FALSE(fake_.launcher().is_service_running());
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       CreateDecisionSessionRejectsLanguageOnlyInterface) {
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel(
+          "model_A",
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {}, 100,
+              {proto::BaseModelRecipe::MODEL_INTERFACE_LANGUAGE}))
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+
+  fake_.client().RequestAssetsFor("test");
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  fake_.client().GetSubscriber("test").WaitForClient(
+      client_future.GetCallback());
+  base::WeakPtr<ModelClient> client = client_future.Take();
+  ASSERT_TRUE(client);
+  EXPECT_FALSE(client->supports_decision_sessions());
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  mojo::Remote<on_device_model::mojom::DecisionSession> decision_session;
+  client->solution().CreateDecisionSession(
+      on_device_model::mojom::DecisionQuery::New(),
+      decision_session.BindNewPipeAndPassReceiver());
+  EXPECT_EQ(
+      bad_message_observer.WaitForBadMessage(),
+      "Model recipe model_A_recipe does not support the decision interface");
+  decision_session.FlushForTesting();
+  EXPECT_FALSE(decision_session.is_connected());
+  EXPECT_FALSE(fake_.launcher().is_service_running());
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       CreateDecisionSessionRejectsDefaultEmptyInterfaces) {
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+
+  fake_.client().RequestAssetsFor("test");
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  fake_.client().GetSubscriber("test").WaitForClient(
+      client_future.GetCallback());
+  base::WeakPtr<ModelClient> client = client_future.Take();
+  ASSERT_TRUE(client);
+  EXPECT_FALSE(client->supports_decision_sessions());
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  mojo::Remote<on_device_model::mojom::DecisionSession> decision_session;
+  client->solution().CreateDecisionSession(
+      on_device_model::mojom::DecisionQuery::New(),
+      decision_session.BindNewPipeAndPassReceiver());
+  EXPECT_EQ(
+      bad_message_observer.WaitForBadMessage(),
+      "Model recipe model_A_recipe does not support the decision interface");
+  decision_session.FlushForTesting();
+  EXPECT_FALSE(decision_session.is_connected());
+  EXPECT_FALSE(fake_.launcher().is_service_running());
+}
+
+TEST_F(ManifestSolutionFactoryTest, QuarantineBlocksServeAndDownload) {
+  base::test::ScopedFeatureList eviction_enabled(kOnDeviceModelEviction);
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A", proto::SolutionConfig{},
+                         proto::SolutionRecipe::SERVING_POLICY_QUARANTINED)
+      .Finish();
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  task_environment_.RunUntilIdle();
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> availability_future;
+  fake_.client().CheckAvailability("test", {},
+                                   availability_future.GetCallback());
+  EXPECT_EQ(
+      availability_future.Get(),
+      mojom::ModelUnavailableInfo::New(
+          mojom::ModelUnavailableReason::kNotSupported,
+          mojom::ModelNotSupportedDetailedReason::kFeatureExecutionNotEnabled));
+  EXPECT_FALSE(fake_.component_state().IsRegistered("model_A_key"));
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       QuarantineRetainsInstalledWeightsWithoutServing) {
+  base::test::ScopedFeatureList eviction_enabled(kOnDeviceModelEviction);
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  EXPECT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  {
+    base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+    fake_.client().GetSubscriber("test").WaitForClient(
+        client_future.GetCallback());
+    EXPECT_TRUE(client_future.Get());
+  }
+
+  fake_.SimulateShutdown();
+  {
+    base::test::ScopedFeatureList quarantine_feature;
+    quarantine_feature.InitAndEnableFeatureWithParameters(
+        kOnDeviceModelQuarantine, {{"solution_recipe_ids", "test_solution"}});
+    fake_.Startup();
+    task_environment_.RunUntilIdle();
+    task_environment_.FastForwardBy(base::Seconds(2));
+
+    base::test::TestFuture<mojom::ModelUnavailableInfoPtr> availability_future;
+    fake_.client().CheckAvailability("test", {},
+                                     availability_future.GetCallback());
+    EXPECT_EQ(availability_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kNotSupported,
+                  mojom::ModelNotSupportedDetailedReason::
+                      kFeatureExecutionNotEnabled));
+    EXPECT_FALSE(fake_.component_state().WasUninstallRequested("model_A_key"));
+    EXPECT_TRUE(fake_.component_state().IsInstalled(
+        {"model_A_key", base::Version("1.0.0.0")}));
+  }
+
+  fake_.SimulateShutdown();
+  fake_.Startup();
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  fake_.client().GetSubscriber("test").WaitForClient(
+      client_future.GetCallback());
+  EXPECT_TRUE(client_future.Get());
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       QuarantineRetainsInstalledWeightsMidSession) {
+  base::test::ScopedFeatureList eviction_enabled(kOnDeviceModelEviction);
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  EXPECT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  {
+    base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+    fake_.client().GetSubscriber("test").WaitForClient(
+        client_future.GetCallback());
+    EXPECT_TRUE(client_future.Get());
+  }
+  EXPECT_EQ(fake_.component_state().GetRegistrationCount("model_A_key"), 1);
+
+  // A mid-session manifest update marking the solution quarantined must stop
+  // serving immediately while keeping installed weights past the uninstall
+  // delay.
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A", proto::SolutionConfig{},
+                         proto::SolutionRecipe::SERVING_POLICY_QUARANTINED)
+      .Finish();
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return fake_.client().GetSubscriber("test").unavailable_reason() ==
+           mojom::ModelUnavailableReason::kNotSupported;
+  }));
+  task_environment_.FastForwardBy(base::Seconds(2));
+
+  {
+    base::test::TestFuture<mojom::ModelUnavailableInfoPtr> availability_future;
+    fake_.client().CheckAvailability("test", {},
+                                     availability_future.GetCallback());
+    EXPECT_EQ(availability_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kNotSupported,
+                  mojom::ModelNotSupportedDetailedReason::
+                      kFeatureExecutionNotEnabled));
+  }
+  EXPECT_FALSE(fake_.component_state().WasUninstallRequested("model_A_key"));
+  EXPECT_TRUE(fake_.component_state().IsInstalled(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  // Clearing quarantine in a subsequent manifest update resumes serving without
+  // re-downloading.
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return static_cast<bool>(fake_.client().GetSubscriber("test").client());
+  }));
+  {
+    base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+    fake_.client().GetSubscriber("test").WaitForClient(
+        client_future.GetCallback());
+    EXPECT_TRUE(client_future.Get());
+  }
+  EXPECT_EQ(fake_.component_state().GetRegistrationCount("model_A_key"), 1);
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       QuarantineCleansUpIncompleteDownloadOnRestart) {
+  base::test::ScopedFeatureList eviction_enabled(kOnDeviceModelEviction);
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  EXPECT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  EXPECT_FALSE(fake_.component_state().IsInstalled(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  fake_.SimulateShutdown();
+  base::test::ScopedFeatureList quarantine_feature;
+  quarantine_feature.InitAndEnableFeatureWithParameters(
+      kOnDeviceModelQuarantine, {{"solution_recipe_ids", "test_solution"}});
+  fake_.Startup();
+  task_environment_.RunUntilIdle();
+  task_environment_.FastForwardBy(base::Seconds(2));
+
+  EXPECT_TRUE(fake_.component_state().WaitForUninstall("model_A_key"));
+  EXPECT_FALSE(fake_.component_state().IsRegistered(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  EXPECT_EQ(fake_.component_state().GetRegistrationCount("model_A_key"), 0);
+  EXPECT_FALSE(fake_.component_state().IsInstalled(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> availability_future;
+  fake_.client().CheckAvailability("test", {},
+                                   availability_future.GetCallback());
+  EXPECT_EQ(
+      availability_future.Get(),
+      mojom::ModelUnavailableInfo::New(
+          mojom::ModelUnavailableReason::kNotSupported,
+          mojom::ModelNotSupportedDetailedReason::kFeatureExecutionNotEnabled));
+}
+
+TEST_F(ManifestSolutionFactoryTest,
+       QuarantineCleansUpIncompleteDownloadMidSession) {
+  base::test::ScopedFeatureList eviction_enabled(kOnDeviceModelEviction);
+  fake_.component_state().SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+  fake_.Startup();
+  fake_.client().RequestAssetsFor("test");
+  EXPECT_TRUE(fake_.component_state().WaitForRegistration(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  EXPECT_FALSE(fake_.component_state().IsInstalled(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  // Quarantining the solution mid-session must clean up the incomplete
+  // registration instead of letting it keep downloading.
+  ScenarioBuilder(fake_.component_state())
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A", proto::SolutionConfig{},
+                         proto::SolutionRecipe::SERVING_POLICY_QUARANTINED)
+      .Finish();
+  task_environment_.RunUntilIdle();
+  task_environment_.FastForwardBy(base::Seconds(2));
+
+  EXPECT_TRUE(fake_.component_state().WaitForUninstall("model_A_key"));
+  EXPECT_FALSE(fake_.component_state().IsRegistered(
+      {"model_A_key", base::Version("1.0.0.0")}));
+  EXPECT_EQ(fake_.component_state().GetRegistrationCount("model_A_key"), 1);
+  EXPECT_FALSE(fake_.component_state().IsInstalled(
+      {"model_A_key", base::Version("1.0.0.0")}));
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> availability_future;
+  fake_.client().CheckAvailability("test", {},
+                                   availability_future.GetCallback());
+  EXPECT_EQ(
+      availability_future.Get(),
+      mojom::ModelUnavailableInfo::New(
+          mojom::ModelUnavailableReason::kNotSupported,
+          mojom::ModelNotSupportedDetailedReason::kFeatureExecutionNotEnabled));
+}
+
+TEST_F(ManifestSolutionFactoryTest, MeteredNetworkEligibilityReasonPrecedence) {
+  ManifestBuilder builder;
+  builder.Add("base_asset", OnDemandComponent("key_base", "1.0.0.0"));
+  builder.Add("adapt_asset", OnDemandComponent("key_adapt", "1.0.0.0"));
+  builder.Add(
+      "base_recipe",
+      BaseModelRecipe(
+          FileReference("base_asset", "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE, {},
+              100)));
+  builder.Add("adapt_recipe",
+              AdaptationRecipe("base_recipe",
+                               FileReference("adapt_asset", "weights.bin")));
+  builder.Add(
+      "test_solution",
+      SolutionRecipe("adapt_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "test"},
+              "test_solution");
+
+  base::expected<Manifest, Manifest::ParseError> manifest = Manifest::Create(
+      base::FilePath(), builder.Build(), DeviceCategory::kGpuHighTier);
+  ASSERT_TRUE(manifest.has_value());
+  UsageTracker usage_tracker(&fake_.local_state());
+  ModelBrokerImpl broker_impl(usage_tracker, base::DoNothing(),
+                              base::DoNothing());
+  on_device_model::ServiceClient service_client(fake_.launcher().LaunchFn());
+  OnDeviceModelAccessController access_controller(fake_.local_state());
+  PerformanceClassifier performance_classifier(&fake_.local_state(),
+                                               service_client.GetSafeRef());
+  ManifestSolutionFactory factory(
+      *manifest, broker_impl, usage_tracker, service_client, access_controller,
+      performance_classifier, base::DoNothing(), base::DoNothing());
+
+  auto get_eligibility = [&]() {
+    return broker_impl.GetSolutionProvider(mojom::OnDeviceFeature::kTest)
+        .eligibility();
+  };
+
+  // `kMeteredNetwork` takes precedence over `kNoOnDeviceFeatureUsed` (lower
+  // precedence) when one required asset is `kNotDownloaded` and another is
+  // `kMeteredNetwork`.
+  factory.UpdateAssetState(
+      "base_asset",
+      base::unexpected(
+          ManifestSolutionFactory::AssetUnavailableReason::kNotDownloaded));
+  factory.UpdateAssetState(
+      "adapt_asset",
+      base::unexpected(
+          ManifestSolutionFactory::AssetUnavailableReason::kMeteredNetwork));
+  EXPECT_EQ(get_eligibility(), OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  // `kInsufficientDiskSpace` (higher precedence) takes precedence over
+  // `kMeteredNetwork`.
+  factory.UpdateAssetState(
+      "base_asset",
+      base::unexpected(ManifestSolutionFactory::AssetUnavailableReason::
+                           kInsufficientDiskSpace));
+  EXPECT_EQ(get_eligibility(),
+            OnDeviceModelEligibilityReason::kInsufficientDiskSpace);
 }
 
 }  // namespace optimization_guide

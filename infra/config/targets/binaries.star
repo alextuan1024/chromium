@@ -489,6 +489,15 @@ targets.binaries.console_test_launcher(
 )
 
 targets.binaries.windowed_test_launcher(
+    name = "cast_streaming_unittests",
+    label = "//components/cast_streaming:cast_streaming_unittests",
+    # Used by the Open Screen repo's client.openscreen.chromium builders
+    # through @chromium-targets, not by any builder in this repo.
+    skip_usage_check = True,
+    module_scheme = "gtest",
+)
+
+targets.binaries.windowed_test_launcher(
     name = "cast_unittests",
     label = "//media/cast:cast_unittests",
     module_scheme = "gtest",
@@ -1077,6 +1086,13 @@ targets.binaries.generated_script(
 targets.binaries.generated_script(
     name = "devtools_node_unit_tests",
     label = "//:devtools_node_unit_tests",
+    skip_usage_check = True,
+    module_scheme = "mocha",
+)
+
+targets.binaries.generated_script(
+    name = "devtools_script_tests",
+    label = "//:devtools_script_tests",
     skip_usage_check = True,
     module_scheme = "mocha",
 )
@@ -1686,6 +1702,15 @@ targets.binaries.windowed_test_launcher(
 )
 
 targets.binaries.windowed_test_launcher(
+    name = "media_remoting_unittests",
+    label = "//media/remoting:media_remoting_unittests",
+    # Used by the Open Screen repo's client.openscreen.chromium builders
+    # through @chromium-targets, not by any builder in this repo.
+    skip_usage_check = True,
+    module_scheme = "gtest",
+)
+
+targets.binaries.windowed_test_launcher(
     name = "message_center_unittests",
     label = "//ui/message_center:message_center_unittests",
     module_scheme = "gtest",
@@ -1712,6 +1737,15 @@ targets.binaries.console_test_launcher(
     name = "minidump_uploader_test",
     label = "//components/minidump_uploader:minidump_uploader_test",
     # All references have been moved to starlark
+    skip_usage_check = True,
+    module_scheme = "gtest",
+)
+
+targets.binaries.windowed_test_launcher(
+    name = "mirroring_unittests",
+    label = "//components/mirroring:mirroring_unittests",
+    # Used by the Open Screen repo's client.openscreen.chromium builders
+    # through @chromium-targets, not by any builder in this repo.
     skip_usage_check = True,
     module_scheme = "gtest",
 )
@@ -1865,6 +1899,12 @@ targets.binaries.generated_script(
 )
 
 targets.binaries.generated_script(
+    name = "litert_conversation_e2e_tests",
+    label = "//components/optimization_guide/internal/testing:litert_conversation_e2e_tests",
+    module_scheme = "flat",
+)
+
+targets.binaries.generated_script(
     name = "litert_lm_advanced_main_legacy_tests",
     label = "//components/optimization_guide/internal/testing:litert_lm_advanced_main_legacy_tests",
     module_scheme = "flat",
@@ -1898,6 +1938,8 @@ targets.binaries.generated_script(
 targets.binaries.console_test_launcher(
     name = "openscreen_unittests",
     label = "//chrome/browser/media/router:openscreen_unittests",
+    # All references have been moved to starlark
+    skip_usage_check = True,
     module_scheme = "gtest",
 )
 
@@ -2943,6 +2985,14 @@ targets.binaries.console_test_launcher(
     args = [
         "--test-launcher-timeout=400000",
     ],
+    module_scheme = "gtest",
+)
+
+targets.binaries.generated_script(
+    name = "zucchini_dex_integration_test",
+    label = "//components/zucchini:zucchini_dex_integration_test",
+    # All references have been moved to starlark
+    skip_usage_check = True,
     module_scheme = "gtest",
 )
 

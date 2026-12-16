@@ -44,8 +44,8 @@ import org.chromium.chrome.browser.tab.TabBrowserControlsConstraintsHelper;
 import org.chromium.components.browser_ui.desktop_windowing.DesktopWindowStateManager;
 import org.chromium.components.browser_ui.widget.gesture.SwipeGestureListener.ScrollDirection;
 import org.chromium.components.browser_ui.widget.gesture.SwipeGestureListener.SwipeHandler;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.base.LocalizationUtils;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.resources.ResourceManager;
@@ -872,7 +872,7 @@ public class OverlayPanel extends OverlayPanelAnimation
     }
 
     @Override
-    public void onUpOrCancel() {
+    public void onUpOrCancel(long eventTimeMs) {
         handleSwipeEnd();
     }
 
@@ -882,7 +882,7 @@ public class OverlayPanel extends OverlayPanelAnimation
     }
 
     @Override
-    public void click(float x, float y, int buttons, int modifiers) {
+    public void click(float x, float y, int buttons, int modifiers, long eventTimeMs) {
         handleClick(x, y);
     }
 

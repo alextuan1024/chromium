@@ -22,6 +22,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &switches::kAiSubscriptionAvatarRingFollowup,
     &switches::kCctSignInPrompt,
     &switches::kCrossDeviceSignin,
+    &switches::kDisableAddAccountWhenRestricted,
     &switches::kEnableAccountPreviewUseAppAccount,
     &switches::kEnableActivitylessSigninAllEntryPoint,
     &switches::kEnableAccountPreviewPreferredAccount,
@@ -36,6 +37,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &switches::kSyncEnableBookmarksInTransportMode,
     &switches::kMakeIdentityManagerSourceOfAccounts,
     &switches::kMakeIdentityManagerSourceOfAccountsPart2,
+    &switches::kMakeIdentityManagerSourceOfAccountsPart3,
     &switches::kMigrateAccountManagerDelegate,
     &switches::kFullscreenSigninMediatorStateMachine,
     &switches::kFullscreenSignInPromoUseDate,
@@ -43,7 +45,6 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &switches::kHandleMdmErrorsForDasherAccountsOnAndroid,
     &switches::kSmartEmailLineBreaking,
     &switches::kSupportWebSigninAddSession,
-    &switches::kSkipRefreshTokenCheckInIdentityManager,
     &switches::kChromeAndroidIdentitySurveyFirstRun,
     &switches::kChromeAndroidIdentitySurveyWeb,
     &switches::kChromeAndroidIdentitySurveyNtpSigninButton,
@@ -54,8 +55,9 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &switches::kForceShowWebSigninLoadingDialog,
     &switches::kSigninButtonProfileMenu,
     &switches::kSigninButtonProfileMenuErrorCard,
+    &switches::kEnableAccountMenu,
     &switches::kSigninButtonProfileMenuRefinements,
-    &switches::kSigninLevelUpButton,
+    &switches::kSignOutWhenSigninNotAllowed,
 };
 
 // static

@@ -1329,18 +1329,6 @@ targets.mixin(
     ),
 )
 
-# Restricts Linux GPU High Tier Gemma 4 AI WPT tasks to NVIDIA and AMD discrete
-# GPUs to prevent VK_ERROR_DEVICE_LOST failures on Intel integrated graphics
-# (see https://crbug.com/547936735).
-targets.mixin(
-    name = "linux_gpu_high_tier_gemma4_ai_wpt_dimensions",
-    swarming = targets.swarming(
-        dimensions = {
-            "gpu": "10de|1002",
-        },
-    ),
-)
-
 # Expands Windows CPU AI WPT tasks across all x86-64 Windows 10 and Windows 11
 # hosts (both GCE VMs and physical machines) so CPU WPT shards do not saturate
 # the 11 Windows GCE VMs in chrome.tests.intelligence.
@@ -1365,20 +1353,6 @@ targets.mixin(
         dimensions = {
             "cpu": "x86-64",
             "gpu": "10de|8086|1002:7340|1002:744c|1002:7480|1002:7550",
-            "os": "Windows",
-        },
-    ),
-)
-
-# Restricts Windows GPU Gemma 4 AI WPT tasks to Windows 10 and Windows 11 x86-64
-# NVIDIA discrete GPUs to prevent D3D12 vision compilation crashes on AMD
-# integrated graphics (see https://crbug.com/547946848).
-targets.mixin(
-    name = "win_gpu_gemma4_ai_wpt_dimensions",
-    swarming = targets.swarming(
-        dimensions = {
-            "cpu": "x86-64",
-            "gpu": "10de",
             "os": "Windows",
         },
     ),
@@ -1927,7 +1901,7 @@ targets.mixin(
             targets.cipd_package(
                 package = "infra/tools/mac_toolchain/${platform}",
                 location = ".",
-                revision = "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d",
+                revision = "git_revision:052c60afad74af770f11bf6650ea52483c974078",
             ),
         ],
     ),
@@ -2057,6 +2031,8 @@ targets.mixin(
         "--gerrit-issue=${patch_issue}",
         "--gerrit-patchset=${patch_set}",
         "--buildbucket-id=${buildbucket_build_id}",
+        "--code-review-system=${patch_host}",
+        "--continuous-integration-system=${ci_system}",
     ],
 )
 
@@ -2247,9 +2223,18 @@ targets.mixin(
             targets.cipd_package(
                 package = "chromium/android_webview/tools/cts_archive",
                 location = "android_webview/tools/cts_archive/cipd",
-                revision = "oW6-jyOPGwPJeLlaldYwrxZoYqzXpjO1OZUdyF3Qq7sC",
+                revision = "khUWcsrVsyx_JBwD11LksKGd48OuadqqUSxcsC7UiWkC",
             ),
         ],
+    ),
+)
+
+targets.mixin(
+    name = "win-any",
+    swarming = targets.swarming(
+        dimensions = {
+            "os": "Windows",
+        },
     ),
 )
 
@@ -2518,12 +2503,12 @@ targets.mixin(
     name = "xcode_27_beta",
     args = [
         "--xcode-build-version",
-        "27c5035i",
+        "27c47",
     ],
     swarming = targets.swarming(
         named_caches = [
             swarming.cache(
-                name = "xcode_ios_27c5035i",
+                name = "xcode_ios_27c47",
                 path = "Xcode.app",
             ),
         ],

@@ -56,13 +56,16 @@ class TestPageHandler extends TestBrowserProxy implements PageHandlerInterface {
 class TestDrivePickerApiProxy extends TestBrowserProxy implements
     DrivePickerApiProxy {
   pickerResolver = new PromiseResolver<SanitizedDriveFile[]|'CANCEL'>();
+  onLoaded: (() => void)|null = null;
 
   constructor() {
     super(['showPicker']);
   }
 
-  showPicker(oauthToken: string, apiKey: string, appId: string, isGlic = false):
-      Promise<SanitizedDriveFile[]|'CANCEL'> {
+  showPicker(
+      oauthToken: string, apiKey: string, appId: string, isGlic = false,
+      onLoaded?: () => void): Promise<SanitizedDriveFile[]|'CANCEL'> {
+    this.onLoaded = onLoaded ?? null;
     this.methodCalled('showPicker', [oauthToken, apiKey, appId, isGlic]);
     return this.pickerResolver.promise;
   }
@@ -73,7 +76,7 @@ class TestResultHandler extends TestBrowserProxy implements
   receiver = new DrivePickerResultHandlerReceiver(this);
 
   constructor() {
-    super(['onSelection', 'onCancel', 'onError']);
+    super(['onSelection', 'onCancel', 'onError', 'onPickerLoaded']);
   }
 
   onSelection(files: DriveFile[]) {
@@ -86,6 +89,10 @@ class TestResultHandler extends TestBrowserProxy implements
 
   onError(error: DrivePickerError) {
     this.methodCalled('onError', error);
+  }
+
+  onPickerLoaded() {
+    this.methodCalled('onPickerLoaded');
   }
 }
 
@@ -192,6 +199,10 @@ suite('DrivePickerHostUntrustedAppTest', function() {
     assertDeepEquals(['token-1', 'key-1', '', true], glicArgs);
     assertTrue(document.body.classList.contains('glic-picker'));
 
+    // The picker rendering is forwarded to the result handler.
+    apiProxy.onLoaded!();
+    await glicResultHandler.whenCalled('onPickerLoaded');
+
     const sampleFile: SanitizedDriveFile = {
       id: 'file-1',
       mimeType: 'application/pdf',
@@ -200,7 +211,7 @@ suite('DrivePickerHostUntrustedAppTest', function() {
       sizeBytes: 42n,
       resourceKey: null,
       iconUrl: null,
-      thumbnailUrl: null,
+      videoDurationSec: null,
     };
     apiProxy.pickerResolver.resolve([sampleFile]);
     const selectedFiles = await glicResultHandler.whenCalled('onSelection');
@@ -272,6 +283,7 @@ suite('DrivePickerHostUntrustedAppTest', function() {
         let capturedViews: RecordedView[] = [];
         let capturedMaxItems: number|null = null;
         let capturedAppId: string|null = null;
+        let capturedFeatures: string[] = [];
         let capturedCallback: (data: GooglePickerResponse) => void = () => {
           assertTrue(false, 'Picker callback was not set');
         };
@@ -336,7 +348,8 @@ suite('DrivePickerHostUntrustedAppTest', function() {
             capturedMaxItems = max;
             return this;
           }
-          enableFeature(_feature: string) {
+          enableFeature(feature: string) {
+            capturedFeatures.push(feature);
             return this;
           }
           setCallback(callback: (data: GooglePickerResponse) => void) {
@@ -359,7 +372,7 @@ suite('DrivePickerHostUntrustedAppTest', function() {
           DocsViewMode: {GRID: 'grid', LIST: 'list'},
           ViewId: {DOCS: 'all'},
           Feature: {MULTISELECT_ENABLED: 'multiselectEnabled'},
-          Action: {PICKED: 'picked', CANCEL: 'cancel'},
+          Action: {PICKED: 'picked', CANCEL: 'cancel', LOADED: 'loaded'},
           Response: {ACTION: 'action', DOCUMENTS: 'docs'},
           Document: {
             ID: 'id',
@@ -367,6 +380,7 @@ suite('DrivePickerHostUntrustedAppTest', function() {
             NAME: 'name',
             TYPE: 'type',
             ICON_URL: 'iconUrl',
+            DURATION: 'duration',
           },
           Type: {
             DOCUMENT: 'document',
@@ -382,7 +396,9 @@ suite('DrivePickerHostUntrustedAppTest', function() {
 
         // 1. Glic mode: 5 labeled tabs, setMaxItems(10), omitted setAppId, and
         // partial sanitization retains valid document when another fails.
-        const glicPromise = realProxy.showPicker('tok', 'key', '', true);
+        let loadedCount = 0;
+        const glicPromise =
+            realProxy.showPicker('tok', 'key', '', true, () => loadedCount++);
         await microtasksFinished();
         assertEquals(5, capturedViews.length);
         assertEquals('list', capturedViews[0]!.mode);
@@ -398,6 +414,11 @@ suite('DrivePickerHostUntrustedAppTest', function() {
         assertEquals(10, capturedMaxItems);
         assertEquals(null, capturedAppId);
 
+        // `LOADED` is reported without ending the picker session.
+        assertEquals(0, loadedCount);
+        capturedCallback({action: 'loaded'});
+        assertEquals(1, loadedCount);
+
         capturedCallback({
           action: 'picked',
           docs: [
@@ -407,6 +428,7 @@ suite('DrivePickerHostUntrustedAppTest', function() {
               name: 'valid.pdf',
               type: 'document',
               sizeBytes: 100,
+              duration: 3660.5,
             },
             {
               id: 'invalid id with spaces',
@@ -421,6 +443,11 @@ suite('DrivePickerHostUntrustedAppTest', function() {
         assertTrue(Array.isArray(glicResult));
         assertEquals(1, glicResult.length);
         assertEquals('valid-file-1', glicResult[0]!.id);
+        assertEquals(3660.5, glicResult[0]!.videoDurationSec);
+
+        // Late `LOADED` after settlement does not invoke `onLoaded` again.
+        capturedCallback({action: 'loaded'});
+        assertEquals(1, loadedCount);
 
         // 2. Non-Glic mode: 1 unlabeled tab, setAppId called, and fail-fast on
         // invalid document in multi-select.
@@ -434,6 +461,8 @@ suite('DrivePickerHostUntrustedAppTest', function() {
         assertEquals(undefined, capturedViews[0]!.label);
         assertEquals(null, capturedMaxItems);
         assertEquals('12345', capturedAppId);
+        // `LOADED` is a safe no-op when `onLoaded` is omitted.
+        capturedCallback({action: 'loaded'});
         capturedCallback({
           action: 'picked',
           docs: [
@@ -493,5 +522,72 @@ suite('DrivePickerHostUntrustedAppTest', function() {
           allInvalidError = e;
         }
         assertEquals(DrivePickerError.kUnsupportedFileType, allInvalidError);
+
+        // 5. Photo and video selections preserve allowlisted `iconUrl` without
+        // synthesizing a thumbnail URL.
+        const photoIconUrl =
+            'https://drive-thirdparty.googleusercontent.com/16/type/image/jpeg';
+        const videoIconUrl =
+            'https://drive-thirdparty.googleusercontent.com/16/type/video/mp4';
+        const mediaPromise = realProxy.showPicker('tok', 'key', '12345', false);
+        await microtasksFinished();
+        capturedCallback({
+          action: 'picked',
+          docs: [
+            {
+              id: 'photo-id-1',
+              mimeType: 'image/jpeg',
+              name: 'photo.jpg',
+              type: 'photo',
+              sizeBytes: 123,
+              iconUrl: photoIconUrl,
+            },
+            {
+              id: 'video-id-1',
+              mimeType: 'video/mp4',
+              name: 'clip.mp4',
+              type: 'video',
+              sizeBytes: 456,
+              iconUrl: videoIconUrl,
+            },
+          ],
+        });
+        const mediaResult = await mediaPromise;
+        assertTrue(Array.isArray(mediaResult));
+        assertEquals(2, mediaResult.length);
+        assertEquals('photo', mediaResult[0]!.type);
+        assertEquals('image/jpeg', mediaResult[0]!.mimeType);
+        assertEquals(photoIconUrl, mediaResult[0]!.iconUrl);
+        assertFalse('thumbnailUrl' in mediaResult[0]!);
+        assertEquals('video', mediaResult[1]!.type);
+        assertEquals('video/mp4', mediaResult[1]!.mimeType);
+        assertEquals(videoIconUrl, mediaResult[1]!.iconUrl);
+        assertFalse('thumbnailUrl' in mediaResult[1]!);
+
+        // 6. Only Glic mode on a dark page asks the picker for dark mode.
+        const originalMatchMedia = window.matchMedia;
+        const showPickerAndGetFeatures =
+            async (isGlic: boolean, isDark: boolean) => {
+          window.matchMedia = (query: string) =>
+              ({
+                matches: isDark && query === '(prefers-color-scheme: dark)',
+              }) as MediaQueryList;
+          capturedFeatures = [];
+          const promise = realProxy.showPicker('tok', 'key', '', isGlic);
+          await microtasksFinished();
+          capturedCallback({action: 'cancel'});
+          assertEquals('CANCEL', await promise);
+          return capturedFeatures;
+        };
+        try {
+          assertTrue((await showPickerAndGetFeatures(true, true))
+                         .includes('darkMode'));
+          assertFalse((await showPickerAndGetFeatures(true, false))
+                          .includes('darkMode'));
+          assertFalse((await showPickerAndGetFeatures(false, true))
+                          .includes('darkMode'));
+        } finally {
+          window.matchMedia = originalMatchMedia;
+        }
       });
 });

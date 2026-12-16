@@ -11,7 +11,6 @@
 #include "base/debug/dump_without_crashing.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
-#include "components/prefs/pref_service.h"
 #include "components/regional_capabilities/regional_capabilities_country_id.h"
 #include "components/regional_capabilities/regional_capabilities_service.h"
 #include "components/regional_capabilities/regional_capabilities_switches.h"
@@ -26,21 +25,16 @@
 namespace TemplateURLPrepopulateData {
 
 Resolver::Resolver(
-    PrefService& prefs,
     regional_capabilities::RegionalCapabilitiesService& regional_capabilities)
-    : profile_prefs_(prefs), regional_capabilities_(regional_capabilities) {}
+    : regional_capabilities_(regional_capabilities) {}
 
-std::vector<std::unique_ptr<TemplateURLData>> Resolver::GetPrepopulatedEngines()
-    const {
-  return TemplateURLPrepopulateData::GetPrepopulatedEngines(
-      profile_prefs_.get(),
-      regional_capabilities_->GetRegionalPrepopulatedEngines());
+PrepopulatedEngineVector Resolver::GetPrepopulatedEngines() const {
+  return regional_capabilities_->GetRegionalPrepopulatedEngines();
 }
 
 std::unique_ptr<TemplateURLData> Resolver::GetPrepopulatedEngine(
     int prepopulated_id) const {
   return TemplateURLPrepopulateData::GetPrepopulatedEngine(
-      profile_prefs_.get(),
       regional_capabilities_->GetRegionalPrepopulatedEngines(),
       prepopulated_id);
 }
@@ -48,7 +42,6 @@ std::unique_ptr<TemplateURLData> Resolver::GetPrepopulatedEngine(
 std::unique_ptr<TemplateURLData> Resolver::GetEngineFromFullList(
     int prepopulated_id) const {
   return TemplateURLPrepopulateData::GetPrepopulatedEngineFromFullList(
-      profile_prefs_.get(),
       regional_capabilities_->GetRegionalPrepopulatedEngines(),
       regional_capabilities_->GetRegionalVariants(), prepopulated_id);
 }
@@ -56,7 +49,6 @@ std::unique_ptr<TemplateURLData> Resolver::GetEngineFromFullList(
 std::unique_ptr<TemplateURLData> Resolver::GetEngineFromFullList(
     std::u16string_view keyword) const {
   return TemplateURLPrepopulateData::GetPrepopulatedEngineFromFullList(
-      profile_prefs_.get(),
       regional_capabilities_->GetRegionalPrepopulatedEngines(),
       regional_capabilities_->GetRegionalVariants(), keyword);
 }
@@ -68,15 +60,13 @@ const PrepopulatedEngine* Resolver::GetEngineFromFullList(
       regional_capabilities_->GetRegionalVariants());
 }
 
-std::vector<raw_ptr<const PrepopulatedEngine>>
-Resolver::GetAllPrepopulatedEngines() const {
+PrepopulatedEngineVector Resolver::GetAllPrepopulatedEngines() const {
   return TemplateURLPrepopulateData::GetAllPrepopulatedEngines(
       regional_capabilities_->GetRegionalPrepopulatedEngines());
 }
 
 std::unique_ptr<TemplateURLData> Resolver::GetFallbackSearch() const {
   return TemplateURLPrepopulateData::GetPrepopulatedFallbackSearch(
-      profile_prefs_.get(),
       regional_capabilities_->GetRegionalPrepopulatedEngines());
 }
 
@@ -95,8 +85,7 @@ Resolver::ComputeDatabaseUpdateRequirements(
 
   BuiltinKeywordsMetadata current_metadata{
       .country_id = regional_capabilities_->GetCountryId(),
-      .data_version =
-          TemplateURLPrepopulateData::GetDataVersion(&profile_prefs_.get()),
+      .data_version = TemplateURLPrepopulateData::GetDataVersion(),
       .prepopulated_engines_migration_state = current_migration_state,
   };
 
@@ -144,7 +133,9 @@ Resolver::ComputeDatabaseUpdateRequirements(
 
   if (keywords_metadata.builtin_keyword_data_version <
       current_metadata.data_version) {
-    // The built-in data from `prepopulated_engines.json` has been updated.
+    // The built-in data from
+    // third_party/search_engines_data/resources/definitions/prepopulated_engines.json
+    // has been updated.
     return current_metadata;
   }
 

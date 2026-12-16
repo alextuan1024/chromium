@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/feature_list.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -19,11 +20,13 @@
 #include "ui/aura/env.h"
 #include "ui/aura/env_input_state_controller.h"
 #include "ui/aura/null_window_targeter.h"
+#include "ui/aura/scoped_enable_unadjusted_mouse_events.h"
 #include "ui/aura/scoped_window_targeter.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_delegate.h"
 #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
 #include "ui/base/ozone_buildflags.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
 #include "ui/compositor/compositor.h"
@@ -34,6 +37,7 @@
 #include "ui/linux/linux_ui.h"
 #include "ui/linux/window_frame_provider.h"
 #include "ui/native_theme/native_theme.h"
+#include "ui/platform_window/extensions/system_modal_extension.h"
 #include "ui/platform_window/extensions/wayland_extension.h"
 #include "ui/platform_window/extensions/x11_extension.h"
 #include "ui/platform_window/platform_window.h"
@@ -91,6 +95,26 @@ class SwapWithNewSizeObserverHelper : public ui::CompositorObserver {
   base::ScopedObservation<ui::Compositor, ui::CompositorObserver>
       compositor_observation_{this};
   const HelperCallback callback_;
+};
+
+class ScopedEnableUnadjustedMouseEventsWayland
+    : public aura::ScopedEnableUnadjustedMouseEvents {
+ public:
+  explicit ScopedEnableUnadjustedMouseEventsWayland(
+      base::OnceClosure on_destroy)
+      : on_destroy_(std::move(on_destroy)) {}
+
+  ScopedEnableUnadjustedMouseEventsWayland(
+      const ScopedEnableUnadjustedMouseEventsWayland&) = delete;
+  ScopedEnableUnadjustedMouseEventsWayland& operator=(
+      const ScopedEnableUnadjustedMouseEventsWayland&) = delete;
+
+  ~ScopedEnableUnadjustedMouseEventsWayland() override {
+    std::move(on_destroy_).Run();
+  }
+
+ private:
+  base::OnceClosure on_destroy_;
 };
 
 }  // namespace
@@ -249,6 +273,15 @@ gfx::Insets DesktopWindowTreeHostLinux::CalculateInsetsInDIP(
   return frame_view_linux->GetRestoredFrameBorderInsets();
 }
 
+void DesktopWindowTreeHostLinux::OnCompositorEnforcedNativeFrameChanged() {
+  // Replace the frame to match the decoration mode chosen by the compositor.
+  auto* widget = GetWidget();
+  if (widget && widget->non_client_view()) {
+    widget->non_client_view()->UpdateFrame();
+  }
+  UpdateFrameHints();
+}
+
 void DesktopWindowTreeHostLinux::OnWindowTiledStateChanged(
     ui::WindowTiledEdges new_tiled_edges) {
   auto* widget = GetWidget();
@@ -267,6 +300,14 @@ void DesktopWindowTreeHostLinux::OnWindowTiledStateChanged(
   UpdateFrameRegions();
 }
 
+void DesktopWindowTreeHostLinux::OnWindowManagerCapabilitiesChanged(
+    ui::WindowManagerCapabilities new_capabilities) {
+  wm_capabilities_ = new_capabilities;
+  if (non_client_window_event_filter_) {
+    non_client_window_event_filter_->set_wm_capabilities(new_capabilities);
+  }
+}
+
 void DesktopWindowTreeHostLinux::UpdateFrameRegions() {
   auto* widget = GetWidget();
   if (!widget || !widget->non_client_view()) {
@@ -279,7 +320,12 @@ void DesktopWindowTreeHostLinux::UpdateFrameRegions() {
     return;
   }
 
+  frame_view_linux->UpdateWindowRoundedCorners();
+
   auto* window = platform_window();
+  if (window->GetPlatformWindowState() == ui::PlatformWindowState::kMinimized) {
+    return;
+  }
   float scale = device_scale_factor();
   gfx::Insets frame_insets = frame_view_linux->GetFrameBorderInsets();
 
@@ -323,6 +369,21 @@ void DesktopWindowTreeHostLinux::OnNativeThemeUpdated(
   UpdateFrameRegions();
 }
 
+void DesktopWindowTreeHostLinux::OnWindowActivated(ActivationReason reason,
+                                                   aura::Window* gained_active,
+                                                   aura::Window* lost_active) {
+  // Transfer Wayland subsurface activation within an already-active toplevel
+  // when a window inside an inactive host gains Aura activation.
+  if (!base::FeatureList::IsEnabled(
+          features::kOzoneBubblesUsePlatformWidgets) ||
+      !gained_active || IsActive() || !platform_window()) {
+    return;
+  }
+  if (auto* wayland_extension = ui::GetWaylandExtension(*platform_window())) {
+    wayland_extension->ActivateWithinToplevel();
+  }
+}
+
 void DesktopWindowTreeHostLinux::Init(const Widget::InitParams& params) {
   DesktopWindowTreeHostPlatform::Init(params);
 
@@ -343,16 +404,36 @@ void DesktopWindowTreeHostLinux::OnNativeWidgetCreated(
   DesktopWindowTreeHostPlatform::OnNativeWidgetCreated(params);
 }
 
+void DesktopWindowTreeHostLinux::OnWidgetInitDone() {
+  DesktopWindowTreeHostPlatform::OnWidgetInitDone();
+  if (auto* activation_client = wm::GetActivationClient(window())) {
+    activation_observation_.Observe(activation_client);
+  }
+}
+
+void DesktopWindowTreeHostLinux::Close() {
+  activation_observation_.Reset();
+  DesktopWindowTreeHostPlatform::Close();
+}
+
+void DesktopWindowTreeHostLinux::CloseNow() {
+  activation_observation_.Reset();
+  DesktopWindowTreeHostPlatform::CloseNow();
+}
+
 void DesktopWindowTreeHostLinux::InitModalType(
     ui::mojom::ModalType modal_type) {
   switch (modal_type) {
     case ui::mojom::ModalType::kNone:
+    case ui::mojom::ModalType::kChild:
       break;
-    default:
-      // TODO(erg): Figure out under what situations |modal_type| isn't
-      // none. The comment in desktop_native_widget_aura.cc suggests that this
-      // is rare.
-      NOTIMPLEMENTED();
+    case ui::mojom::ModalType::kWindow:
+    case ui::mojom::ModalType::kSystem:
+      if (auto* modal_extension =
+              ui::GetSystemModalExtension(*platform_window())) {
+        modal_extension->SetSystemModal(true);
+      }
+      break;
   }
 }
 
@@ -474,6 +555,7 @@ void DesktopWindowTreeHostLinux::DispatchEvent(ui::Event* event) {
 }
 
 void DesktopWindowTreeHostLinux::OnClosed() {
+  activation_observation_.Reset();
   DestroyNonClientEventFilter();
   DesktopWindowTreeHostPlatform::OnClosed();
 }
@@ -487,6 +569,16 @@ void DesktopWindowTreeHostLinux::OnBoundsChanged(const BoundsChange& change) {
 
   if (weak_this.get()) {
     UpdateFrameHints();
+  }
+}
+
+void DesktopWindowTreeHostLinux::OnWindowStateChanged(
+    ui::PlatformWindowState old_state,
+    ui::PlatformWindowState new_state) {
+  auto weak_this = weak_factory_.GetWeakPtr();
+  DesktopWindowTreeHostPlatform::OnWindowStateChanged(old_state, new_state);
+  if (weak_this.get()) {
+    UpdateFrameRegions();
   }
 }
 
@@ -565,15 +657,35 @@ void DesktopWindowTreeHostLinux::AddAdditionalInitProperties(
       linux_ui_theme && linux_ui_theme->PreferDarkTheme();
 }
 
-base::flat_map<std::string, std::string>
-DesktopWindowTreeHostLinux::GetKeyboardLayoutMap() {
-  if (auto* linux_ui = ui::LinuxUi::instance()) {
-    return linux_ui->GetKeyboardLayoutMap();
+std::unique_ptr<aura::ScopedEnableUnadjustedMouseEvents>
+DesktopWindowTreeHostLinux::RequestUnadjustedMovement() {
+  if (!SupportsMouseLock()) {
+    return nullptr;
   }
-  return WindowTreeHostPlatform::GetKeyboardLayoutMap();
+  if (++unadjusted_movement_counter_ == 1) {
+    auto* wayland_extension =
+        ui::GetWaylandToplevelExtension(*platform_window());
+    wayland_extension->SetUseUnadjustedMovement(true);
+  }
+  return std::make_unique<ScopedEnableUnadjustedMouseEventsWayland>(
+      base::BindOnce(&DesktopWindowTreeHostLinux::DisableUnadjustedMovement,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void DesktopWindowTreeHostLinux::DisableUnadjustedMovement() {
+  CHECK_GT(unadjusted_movement_counter_, 0u);
+  if (--unadjusted_movement_counter_ == 0 && platform_window()) {
+    if (auto* wayland_extension =
+            ui::GetWaylandToplevelExtension(*platform_window())) {
+      wayland_extension->SetUseUnadjustedMovement(false);
+    }
+  }
 }
 
 bool DesktopWindowTreeHostLinux::SupportsMouseLock() {
+  if (!platform_window()) {
+    return false;
+  }
   auto* wayland_extension = ui::GetWaylandToplevelExtension(*platform_window());
   if (!wayland_extension) {
     return false;
@@ -595,9 +707,11 @@ void DesktopWindowTreeHostLinux::LockMouse(aura::Window* window) {
 void DesktopWindowTreeHostLinux::UnlockMouse(aura::Window* window) {
   DesktopWindowTreeHostPlatform::UnlockMouse(window);
 
-  if (SupportsMouseLock()) {
-    auto* wayland_extension =
-        ui::GetWaylandToplevelExtension(*platform_window());
+  if (!platform_window()) {
+    return;
+  }
+  if (auto* wayland_extension =
+          ui::GetWaylandToplevelExtension(*platform_window())) {
     wayland_extension->LockPointer(false /*enabled*/);
   }
 }
@@ -613,6 +727,7 @@ void DesktopWindowTreeHostLinux::CreateNonClientEventFilter() {
   CHECK(!non_client_window_event_filter_, base::NotFatalUntil::M163);
   non_client_window_event_filter_ = std::make_unique<WindowEventFilterClass>(
       this, GetWmMoveResizeHandler(*platform_window()));
+  non_client_window_event_filter_->set_wm_capabilities(wm_capabilities_);
 }
 
 void DesktopWindowTreeHostLinux::DestroyNonClientEventFilter() {

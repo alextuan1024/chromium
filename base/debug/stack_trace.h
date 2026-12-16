@@ -6,6 +6,7 @@
 #define BASE_DEBUG_STACK_TRACE_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <array>
 #include <iosfwd>
@@ -42,8 +43,10 @@ namespace base::debug {
 BASE_EXPORT bool EnableInProcessStackDumping();
 
 #if BUILDFLAG(IS_WIN)
-// Returns `true` if EnableInProcessStackDumping() was called and succeeded.
-// Only supported on Windows.
+// Returns `true` if in-process DbgHelp symbolization is active. Note that this
+// is `false` when BUILDFLAG(PRINT_UNSYMBOLIZED_STACK_TRACES) is enabled, where
+// EnableInProcessStackDumping() registers the exception filter to log the
+// exception code without initializing DbgHelp. Only supported on Windows.
 BASE_EXPORT bool InProcessStackDumpingEnabledForTesting();
 
 // Allows tests to exercise code that runs when symbolization is not available.
@@ -105,7 +108,9 @@ class BASE_EXPORT StackTrace {
 #if BUILDFLAG(IS_WIN)
   // Creates a stacktrace for an exception.
   // Note: this function will throw an import not found (StackWalk64) exception
-  // on system without dbghelp 5.1.
+  // on system without dbghelp 5.1. When
+  // BUILDFLAG(PRINT_UNSYMBOLIZED_STACK_TRACES) is enabled, these constructors
+  // skip StackWalk64 and produce an empty trace.
   StackTrace(_EXCEPTION_POINTERS* exception_pointers);
   StackTrace(const _CONTEXT* context);
 #endif
@@ -183,6 +188,16 @@ BASE_EXPORT std::ostream& operator<<(std::ostream& os, const StackTrace& s);
 // Record a stack trace with up to |count| frames into |trace|. Returns the
 // number of frames read.
 BASE_EXPORT size_t CollectStackTrace(span<const void*> trace);
+
+#if BUILDFLAG(IS_ANDROID) && !(BUILDFLAG(EXCLUDE_UNWIND_TABLES) && \
+                               BUILDFLAG(CAN_UNWIND_WITH_FRAME_POINTERS))
+// Feeds synthetic (ip, sp) pairs into Android's _Unwind_Backtrace frame
+// collector for unit testing loop detection and termination conditions.
+BASE_EXPORT size_t
+CollectStackTraceFromFramesForTesting(span<const uintptr_t> ips,
+                                      span<const uintptr_t> sps,
+                                      span<const void*> out_trace);
+#endif
 
 // A helper for tests that must either override the default suppression of
 // symbolized stack traces in death tests, or the default generation of them in

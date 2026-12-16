@@ -24,7 +24,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="SmartSelection.InlineCue.ClickToOverlayRenderedTime.{PrewarmState}"
-    units="ms" expires_after="2027-03-30">
+    units="ms" expires_after="2027-05-30">
   <owner>wusirui@google.com</owner>
   <owner>naai-xfn@google.com</owner>
   <summary>
@@ -56,12 +56,54 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="SmartSelection.Invocation.ByEntryPoint"
-    enum="SmartSelectionEntryPoint" expires_after="2027-04-14">
+    enum="SmartSelectionEntryPoint" expires_after="2027-06-13">
   <owner>schwering@google.com</owner>
   <owner>jkeitel@google.com</owner>
   <summary>
     Records the entry point from which Smart Selection was invoked. Recorded
     once per overlay session when the session is initialized.
+  </summary>
+</histogram>
+
+<histogram name="SmartSelection.QuickAnswers.AnswerLatency" units="ms"
+    expires_after="2027-06-30">
+  <owner>wusirui@google.com</owner>
+  <owner>naai-xfn@google.com</owner>
+  <summary>
+    Records the elapsed time from when an inline explanation is requested from
+    the model to when the rendered explanation is shown in the card. Only
+    recorded when a valid answer is shown to the user.
+  </summary>
+</histogram>
+
+<histogram name="SmartSelection.QuickAnswers.AnswerLength" units="characters"
+    expires_after="2027-06-30">
+  <owner>wusirui@google.com</owner>
+  <owner>naai-xfn@google.com</owner>
+  <summary>
+    Records the visible character count of a rendered inline explanation when it
+    is shown to the user.
+  </summary>
+</histogram>
+
+<histogram name="SmartSelection.QuickAnswers.AnswerWordCount" units="words"
+    expires_after="2027-06-30">
+  <owner>wusirui@google.com</owner>
+  <owner>naai-xfn@google.com</owner>
+  <summary>
+    Records the count of visible whitespace-delimited words in a rendered inline
+    explanation when it is shown to the user.
+  </summary>
+</histogram>
+
+<histogram name="SmartSelection.QuickAnswers.SearchLinksCount" units="links"
+    expires_after="2027-06-30">
+  <owner>wusirui@google.com</owner>
+  <owner>naai-xfn@google.com</owner>
+  <summary>
+    Records the number of search links rendered in an inline explanation when it
+    is shown to the user (exact buckets for 0 to 5, with 6+ in the overflow
+    bucket).
   </summary>
 </histogram>
 
@@ -85,6 +127,18 @@ chromium-metrics-reviews@google.com.
     (either a search bar prompt or suggestion chips). Only recorded if the
     initial selection stage succeeded (preselected text or completed spatial
     selection).
+  </summary>
+</histogram>
+
+<histogram name="SmartSelection.Submission.PromptEndpoint"
+    enum="SmartSelectionPromptEndpoint" expires_after="2027-04-14">
+  <owner>dtapuska@chromium.org</owner>
+  <owner>schwering@google.com</owner>
+  <summary>
+    Recorded each time a prompt is submitted from the Smart Selection overlay
+    prompt input box on desktop (before endpoint invocation; excludes suggestion
+    chips and panel-initiated sessions), indicating which prompt endpoint
+    destination was selected.
   </summary>
 </histogram>
 

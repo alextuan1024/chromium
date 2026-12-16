@@ -34,7 +34,6 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.Callback;
-import org.chromium.base.Token;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
@@ -47,7 +46,7 @@ import org.chromium.chrome.browser.tab_group_suggestion.SuggestionMetricsService
 import org.chromium.chrome.browser.tab_ui.TabSwitcherGroupSuggestionService.SuggestionLifecycleObserver;
 import org.chromium.chrome.browser.tabmodel.TabGroupMergeNotificationType;
 import org.chromium.chrome.browser.tabmodel.TabModel;
-import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.chrome.browser.tabwindow.ProfileTabWindowLookup;
 import org.chromium.chrome.browser.tasks.tab_management.MessageCardView.ServiceDismissActionProvider;
 import org.chromium.chrome.browser.tasks.tab_management.MessageService.MessageModelFactory;
 import org.chromium.chrome.browser.tasks.tab_management.TabGroupSuggestionMessageService.StartMergeAnimation;
@@ -82,7 +81,7 @@ public class TabGroupSuggestionMessageServiceUnitTest {
     @Mock private SuggestionLifecycleObserver mSuggestionLifecycleObserver;
     @Mock private StartMergeAnimation mStartMergeAnimation;
     @Mock private SuggestionMetricsService mSuggestionMetricsService;
-    @Mock private TabWindowManager mTabWindowManager;
+    @Mock private ProfileTabWindowLookup mProfileTabWindowLookup;
     @Mock private Tab mTab1;
     @Mock private Tab mTab2;
     @Mock private Tab mTab3;
@@ -111,7 +110,7 @@ public class TabGroupSuggestionMessageServiceUnitTest {
                                 tabModelSupplier,
                                 mAddOnMessageAfterTabCallback,
                                 mStartMergeAnimation,
-                                mTabWindowManager));
+                                mProfileTabWindowLookup));
         mTabGroupSuggestionMessageService.initialize(mServiceDismissActionProvider);
 
         doAnswer(
@@ -219,9 +218,9 @@ public class TabGroupSuggestionMessageServiceUnitTest {
     public void testGroupTabsAction() {
         List<Integer> tabIds = List.of(TAB1_ID, TAB2_ID);
         List<Tab> tabs = List.of(mTab1, mTab2);
-        Token tabGroupId = new Token(1L, 2L);
+        TabGroupId tabGroupId = TabGroupId.generateNew();
         when(mTab1.getTabGroupId()).thenReturn(tabGroupId);
-        when(mTabWindowManager.findWindowIdForTabGroup(tabGroupId)).thenReturn(1);
+        when(mProfileTabWindowLookup.findWindowIdForTabGroup(tabGroupId)).thenReturn(1);
 
         mTabGroupSuggestionMessageService.addGroupMessageForTabs(
                 tabIds, mSuggestionLifecycleObserver);
@@ -238,8 +237,7 @@ public class TabGroupSuggestionMessageServiceUnitTest {
                         tabs, mTab1, TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP);
         verify(mTabGroupSuggestionMessageService).dismissMessage(any());
         verify(mSuggestionMetricsService)
-                .onSuggestionAccepted(
-                        1, GroupCreationSource.GTS_SUGGESTION, TabGroupId.fromRawToken(tabGroupId));
+                .onSuggestionAccepted(1, GroupCreationSource.GTS_SUGGESTION, tabGroupId);
     }
 
     @Test
@@ -317,7 +315,7 @@ public class TabGroupSuggestionMessageServiceUnitTest {
         // Simulate tab group ID being set.
         doAnswer(
                         ignored -> {
-                            when(mTab1.getTabGroupId()).thenReturn(Token.createRandom());
+                            when(mTab1.getTabGroupId()).thenReturn(TabGroupId.generateNew());
                             return null;
                         })
                 .when(mTabModel)

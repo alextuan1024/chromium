@@ -4,14 +4,13 @@
 
 #import "ios/chrome/browser/side_swipe/ui_bundled/side_swipe_ui_controller.h"
 
+#import <optional>
+
 #import "base/ios/block_types.h"
 #import "base/notreached.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/animated_scoped_fullscreen_disabler.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/fullscreen/ui_bundled/scoped_fullscreen_disabler.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
@@ -69,14 +68,13 @@ const CGFloat kIpadTabSwipeDistance = 100;
   // Whether to allow navigating from the trailing edge.
   BOOL _trailingEdgeNavigationEnabled;
 
-  // Used in iPad side swipe gesture, tracks the starting tab index.
-  unsigned int _startingTabIndex;
+  // Used in iPad side swipe gesture, tracks the starting tab index while an
+  // iPad swipe is active.
+  std::optional<int> _startingTabIndex;
 
   // The disabler that prevents the toolbar from being scrolled away when the
   // side swipe gesture is being recognized.
   std::unique_ptr<ScopedFullscreenDisabler> _fullscreenDisabler;
-  std::unique_ptr<AnimatedScopedFullscreenDisabler>
-      _legacyAnimatedFullscreenDisabler;
 
   // The fullscreen browser agent.
   raw_ptr<FullscreenBrowserAgent> _fullscreenBrowserAgent;
@@ -88,14 +86,13 @@ const CGFloat kIpadTabSwipeDistance = 100;
   raw_ptr<SnapshotBrowserAgent> _snapshotBrowserAgent;
 }
 
-- (instancetype)
-    initWithFullscreenController:(FullscreenController*)fullscreenController
-          fullscreenBrowserAgent:(FullscreenBrowserAgent*)fullscreenBrowserAgent
-                    webStateList:(WebStateList*)webStateList
-            snapshotBrowserAgent:(SnapshotBrowserAgent*)snapshotBrowserAgent {
+- (instancetype)initWithFullscreenBrowserAgent:
+                    (FullscreenBrowserAgent*)fullscreenBrowserAgent
+                                  webStateList:(WebStateList*)webStateList
+                          snapshotBrowserAgent:
+                              (SnapshotBrowserAgent*)snapshotBrowserAgent {
   self = [super init];
   if (self) {
-    _fullscreenController = fullscreenController;
     _fullscreenBrowserAgent = fullscreenBrowserAgent;
     _snapshotBrowserAgent = snapshotBrowserAgent;
     _webStateList = webStateList;
@@ -106,8 +103,14 @@ const CGFloat kIpadTabSwipeDistance = 100;
 - (void)disconnect {
   [_tabSideSwipeView disconnect];
   [self removeHorizontalGestureRecognizers];
+  _fullscreenDisabler.reset();
+  if (_startingTabIndex.has_value()) {
+    _startingTabIndex.reset();
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:kSideSwipeDidStopNotification
+                      object:nil];
+  }
   _snapshotBrowserAgent = nullptr;
-  _fullscreenController = nullptr;
   _fullscreenBrowserAgent = nullptr;
   _webStateList = nullptr;
 }
@@ -269,11 +272,7 @@ const CGFloat kIpadTabSwipeDistance = 100;
   // first, and confirm the right gesture recognizer is firing.
   if ([self.toolbarInteractionHandler
           isInsideToolbar:[gesture.view convertPoint:location toView:nil]]) {
-    if (![gesture isEqual:_panGestureRecognizer]) {
-      return NO;
-    }
-
-    return [_sideSwipeUIControllerDelegate canBeginToolbarSwipe];
+    return [gesture isEqual:_panGestureRecognizer];
   }
 
   // Otherwise, only allow contentView touches with `swipeGestureRecognizer_`.
@@ -545,27 +544,12 @@ const CGFloat kIpadTabSwipeDistance = 100;
                    }];
 }
 
-// Handles tab swipe completion following an update to the iPad snapshot.
-- (void)handleiPadSnapshotOnTabSwipe {
-  [[NSNotificationCenter defaultCenter]
-      postNotificationName:kSideSwipeWillStartNotification
-                    object:nil];
-  _startingTabIndex = [self.tabsDelegate activeTabIndex];
-}
-
 // Handles page swipes.
 - (void)handleSwipeToNavigate:(SideSwipeGestureRecognizer*)gesture {
   if (gesture.state == UIGestureRecognizerStateBegan) {
     // Make sure the Toolbar is visible by disabling Fullscreen.
-    if (IsFullscreenRefactoringEnabled()) {
-      _fullscreenDisabler =
-          std::make_unique<ScopedFullscreenDisabler>(self.fullscreenHandler);
-    } else {
-      _legacyAnimatedFullscreenDisabler =
-          std::make_unique<AnimatedScopedFullscreenDisabler>(
-              self.fullscreenController);
-      _legacyAnimatedFullscreenDisabler->StartAnimation();
-    }
+    _fullscreenDisabler =
+        std::make_unique<ScopedFullscreenDisabler>(self.fullscreenHandler);
 
     _inSwipe = YES;
     [_sideSwipeUIControllerDelegate
@@ -614,7 +598,6 @@ const CGFloat kIpadTabSwipeDistance = 100;
     // Enable fullscreen functionality after the Toolbar has been shown, and
     // the gesture is over.
     _fullscreenDisabler = nullptr;
-    _legacyAnimatedFullscreenDisabler = nullptr;
   }
 
   __weak SideSwipeUIController* weakSelf = self;
@@ -643,18 +626,8 @@ const CGFloat kIpadTabSwipeDistance = 100;
         [[_sideSwipeUIControllerDelegate sideSwipeContentView] frame];
 
     // Add horizontal stack view controller.
-    CGFloat headerHeight =
-        IsFullscreenRefactoringEnabled()
-            ? _fullscreenBrowserAgent->insets().top
-            : self.fullscreenController->GetCurrentViewportInsets().top;
-
-    CGFloat bottomMargin = 0;
-    if (IsFullscreenRefactoringEnabled()) {
-      bottomMargin = _fullscreenBrowserAgent->insets().bottom;
-    } else {
-      bottomMargin =
-          self.fullscreenController->GetCurrentViewportInsets().bottom;
-    }
+    CGFloat headerHeight = _fullscreenBrowserAgent->insets().top;
+    CGFloat bottomMargin = _fullscreenBrowserAgent->insets().bottom;
 
     if (_tabSideSwipeView) {
       [_tabSideSwipeView setFrame:frame];
@@ -696,27 +669,34 @@ const CGFloat kIpadTabSwipeDistance = 100;
 
 // Handles iPad tab swipe gestures.
 - (void)handleiPadTabSwipe:(SideSwipeGestureRecognizer*)gesture {
-  // Don't handle swipe when there are no tabs.
-  int count = [self.tabsDelegate tabCount];
-  if (count == 0) {
-    return;
-  }
+  id<SideSwipeTabDelegate> tabsDelegate = self.tabsDelegate;
+  int count = [tabsDelegate tabCount];
 
   if (gesture.state == UIGestureRecognizerStateBegan) {
-    // Disable fullscreen while the side swipe gesture is occurring.
-    if (IsFullscreenRefactoringEnabled()) {
-      _fullscreenDisabler = std::make_unique<ScopedFullscreenDisabler>(
-          self.fullscreenHandler, /*animated=*/false);
-    } else {
-      _fullscreenDisabler =
-          std::make_unique<ScopedFullscreenDisabler>(self.fullscreenController);
+    // Don't handle swipe when there are no tabs or no active tab.
+    if (count == 0) {
+      return;
     }
-    __weak SideSwipeUIController* weakSelf = self;
-    [self.tabsDelegate updateActiveTabSnapshot:^() {
-      [weakSelf handleiPadSnapshotOnTabSwipe];
-    }];
-    return;
+    int startingTabIndex = [tabsDelegate activeTabIndex];
+    if (startingTabIndex < 0) {
+      return;
+    }
+
+    // Disable fullscreen while the side swipe gesture is occurring.
+    _fullscreenDisabler = std::make_unique<ScopedFullscreenDisabler>(
+        self.fullscreenHandler, /*animated=*/false);
+
+    // Latch the starting tab synchronously before requesting an async snapshot
+    // update so early Changed events cannot observe a stale index.
+    _startingTabIndex = startingTabIndex;
+    [tabsDelegate updateActiveTabSnapshot:nil];
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:kSideSwipeWillStartNotification
+                      object:nil];
   } else if (gesture.state == UIGestureRecognizerStateChanged) {
+    if (count == 0 || !_startingTabIndex.has_value()) {
+      return;
+    }
     // Side swipe for iPad involves changing the selected tab as the swipe moves
     // across the width of the view.  The screen is broken up into
     // `kIpadTabSwipeDistance` / `width` segments, with the current tab in the
@@ -736,10 +716,10 @@ const CGFloat kIpadTabSwipeDistance = 100;
         indexDelta = 0 - indexDelta;
       }
 
-      int currentIndex = [self.tabsDelegate activeTabIndex];
+      int currentIndex = [tabsDelegate activeTabIndex];
       DCHECK_GE(currentIndex, 0);
       // Wrap around edges.
-      int newIndex = (int)(_startingTabIndex + indexDelta) % count;
+      int newIndex = (*_startingTabIndex + indexDelta) % count;
 
       // C99 defines the modulo result as negative if our offset is negative.
       if (newIndex < 0) {
@@ -747,15 +727,22 @@ const CGFloat kIpadTabSwipeDistance = 100;
       }
 
       if (newIndex != currentIndex) {
-        [self.tabsDelegate willTabSwitchWithSwipeToTabIndex:newIndex];
-        [self.tabsDelegate tabSwitchWithSwipeToTabIndex:newIndex];
+        [tabsDelegate willTabSwitchWithSwipeToTabIndex:newIndex];
+        [tabsDelegate tabSwitchWithSwipeToTabIndex:newIndex];
       }
     }
   } else {
-    [self.tabsDelegate didCompleteTabSwitchWithSwipe];
+    if (!_startingTabIndex.has_value()) {
+      return;
+    }
+    _startingTabIndex.reset();
+    [tabsDelegate didCompleteTabSwitchWithSwipe];
 
-    // Redisplay the view if it was in overlay preview mode.
-    [_sideSwipeUIControllerDelegate sideSwipeRedisplayTabView];
+    // Redisplay the view if it was in overlay preview mode and an active tab
+    // still exists to display.
+    if (count > 0 && [tabsDelegate activeTabIndex] >= 0) {
+      [_sideSwipeUIControllerDelegate sideSwipeRedisplayTabView];
+    }
     [[NSNotificationCenter defaultCenter]
         postNotificationName:kSideSwipeDidStopNotification
                       object:nil];
@@ -763,9 +750,6 @@ const CGFloat kIpadTabSwipeDistance = 100;
     // Stop disabling fullscreen.
     _fullscreenDisabler = nullptr;
   }
-  CHECK_NE(gesture.state, UIGestureRecognizerStateBegan)
-      << "UI gesture must go through snapshot completion callback to complete "
-         "processing.";
 }
 
 // Determines whether edge navigation is enabled for the specified swipe

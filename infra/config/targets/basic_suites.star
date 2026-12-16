@@ -1035,6 +1035,15 @@ targets.legacy_basic_suite(
 targets.legacy_basic_suite(
     # TODO(crbug.com/554055689): Remove this thin wrapper and directly use the
     # underlying test once V8 is migrated to use Starlark test specs.
+    name = "legacy_webgl_conformance_d3d11_passthrough_tests",
+    tests = {
+        "webgl_conformance_d3d11_passthrough_tests": targets.legacy_test_config(),
+    },
+)
+
+targets.legacy_basic_suite(
+    # TODO(crbug.com/554055689): Remove this thin wrapper and directly use the
+    # underlying test once V8 is migrated to use Starlark test specs.
     name = "legacy_webgl_conformance_tests",
     tests = {
         "webgl_conformance_tests": targets.legacy_test_config(),
@@ -1117,35 +1126,11 @@ targets.legacy_basic_suite(
 )
 
 targets.legacy_basic_suite(
-    name = "gpu_webgl2_conformance_d3d11_passthrough_telemetry_tests",
-    tests = {
-        "webgl2_conformance_d3d11_passthrough_tests": targets.legacy_test_config(
-            swarming = targets.swarming(
-                # These tests currently take about an hour and fifteen minutes
-                # to run. Split them into roughly 5-minute shards.
-                shards = 20,
-            ),
-        ),
-    },
-)
-
-targets.legacy_basic_suite(
     name = "gpu_webgl2_conformance_metal_passthrough_graphite_telemetry_tests",
     tests = {
         "webgl2_conformance_metal_passthrough_graphite_tests": targets.legacy_test_config(
             swarming = targets.swarming(
                 shards = 20,
-            ),
-        ),
-    },
-)
-
-targets.legacy_basic_suite(
-    name = "gpu_webgl_conformance_d3d11_passthrough_telemetry_tests",
-    tests = {
-        "webgl_conformance_d3d11_passthrough_tests": targets.legacy_test_config(
-            swarming = targets.swarming(
-                shards = 2,
             ),
         ),
     },
@@ -1470,6 +1455,20 @@ targets.legacy_basic_suite(
 )
 
 targets.legacy_basic_suite(
+    name = "litert_conversation_e2e_tests_gpu_suite",
+    tests = {
+        "litert_conversation_e2e_tests_gpu": targets.legacy_test_config(),
+    },
+)
+
+targets.legacy_basic_suite(
+    name = "litert_conversation_e2e_tests_cpu_suite",
+    tests = {
+        "litert_conversation_e2e_tests_cpu": targets.legacy_test_config(),
+    },
+)
+
+targets.legacy_basic_suite(
     name = "litert_lm_advanced_main_legacy_tests_cpu_suite",
     tests = {
         "litert_lm_advanced_main_legacy_tests_cpu": targets.legacy_test_config(),
@@ -1480,20 +1479,6 @@ targets.legacy_basic_suite(
     name = "litert_lm_advanced_main_legacy_tests_gpu_suite",
     tests = {
         "litert_lm_advanced_main_legacy_tests_gpu": targets.legacy_test_config(),
-    },
-)
-
-targets.legacy_basic_suite(
-    name = "openscreen_chromium_gtests",
-    tests = {
-        "cast_unittests": targets.legacy_test_config(),
-        "components_unittests": targets.legacy_test_config(
-            swarming = targets.swarming(
-                shards = 2,
-            ),
-        ),
-        "media_unittests": targets.legacy_test_config(),
-        "openscreen_unittests": targets.legacy_test_config(),
     },
 )
 
@@ -1669,13 +1654,6 @@ targets.legacy_basic_suite(
     name = "chrome_ai_wpt_tests_manifest_gpu_low_tier_gemma4_conversation_suite",
     tests = {
         "chrome_ai_wpt_tests_manifest_gpu_low_tier_gemma4_conversation": _CHROME_AI_WPT_TEST_CONFIG,
-    },
-)
-
-targets.legacy_basic_suite(
-    name = "optimization_guide_android_gtests",
-    tests = {
-        # TODO(mgeorgaklis): Add optimization_guide_unittests when they become Android compatible.
     },
 )
 

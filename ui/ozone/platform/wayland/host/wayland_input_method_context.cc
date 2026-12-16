@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/command_line.h"
@@ -36,22 +37,25 @@
 #include "ui/events/base_event_utils.h"
 #include "ui/events/event.h"
 #include "ui/events/keycodes/dom/dom_code.h"
+#include "ui/events/keycodes/dom/dom_keyboard_layout.h"
+#include "ui/events/keycodes/keyboard_code_conversion.h"
 #include "ui/events/ozone/events_ozone.h"
+#include "ui/events/ozone/layout/keyboard_layout_engine.h"
+#include "ui/events/ozone/layout/keyboard_layout_engine_manager.h"
 #include "ui/events/types/event_type.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/range/range.h"
 #include "ui/ozone/common/features.h"
+#include "ui/ozone/platform/wayland/common/wayland_switches.h"
 #include "ui/ozone/platform/wayland/common/wayland_util.h"
 #include "ui/ozone/platform/wayland/host/span_style.h"
 #include "ui/ozone/platform/wayland/host/wayland_connection.h"
 #include "ui/ozone/platform/wayland/host/wayland_seat.h"
 #include "ui/ozone/platform/wayland/host/wayland_window.h"
-#include "ui/ozone/public/ozone_switches.h"
 
 #if BUILDFLAG(USE_XKBCOMMON)
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-#include "ui/events/ozone/layout/keyboard_layout_engine_manager.h"
 #include "ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.h"
 #endif
 
@@ -561,6 +565,7 @@ void WaylandInputMethodContext::Focus(bool skip_virtual_keyboard_update) {
 
 void WaylandInputMethodContext::Blur(bool skip_virtual_keyboard_update) {
   focused_ = false;
+  pending_display_virtual_keyboard_ = false;
   MaybeUpdateActivated(skip_virtual_keyboard_update);
 }
 
@@ -601,6 +606,9 @@ void WaylandInputMethodContext::SetSurroundingText(
     const gfx::Range& text_range,
     const gfx::Range& composition_range,
     const gfx::Range& selection_range) {
+  if (IsPasswordInput()) {
+    return;
+  }
   DVLOG(1) << __func__ << " text=" << text << " text_range=" << text_range
            << " composition_range=" << composition_range
            << " selection_range=" << selection_range;
@@ -637,7 +645,7 @@ void WaylandInputMethodContext::SendSurroundingText(
     const gfx::Range& text_range,
     const gfx::Range& composition_range,
     const gfx::Range& selection_range) {
-  if (!text_input_v3_ && !text_input_v1_) {
+  if (IsPasswordInput() || (!text_input_v3_ && !text_input_v1_)) {
     return;
   }
 
@@ -712,6 +720,12 @@ void WaylandInputMethodContext::SendSurroundingText(
   }
 }
 
+bool WaylandInputMethodContext::IsPasswordInput() const {
+  return attributes_.input_type == TEXT_INPUT_TYPE_PASSWORD ||
+         (attributes_.flags & (TEXT_INPUT_FLAG_HAS_BEEN_PASSWORD |
+                               TEXT_INPUT_FLAG_HAS_BEEN_CUSTOM_PASSWORD));
+}
+
 VirtualKeyboardController*
 WaylandInputMethodContext::GetVirtualKeyboardController() {
   if (!text_input_v3_ && !text_input_v1_) {
@@ -720,14 +734,62 @@ WaylandInputMethodContext::GetVirtualKeyboardController() {
   return this;
 }
 
+bool WaylandInputMethodContext::SynthesizeKeylessCommitPress(
+    std::optional<char16_t> ch,
+    KeyEvent* event) const {
+  if (!text_input_v3_) {
+    return false;
+  }
+  const DomKey key = ch ? DomKey::FromCharacter(*ch) : DomKey::PROCESS;
+  DomCode code = DomCode::NONE;
+  KeyboardCode key_code = ch ? VKEY_UNKNOWN : VKEY_PROCESSKEY;
+  int flags = EF_NONE;
+  auto* engine = KeyboardLayoutEngineManager::GetKeyboardLayoutEngine();
+  DomKey candidate_key;
+  KeyboardCode candidate_vkey;
+  if (ch && engine &&
+      engine->Lookup(DomCode::SPACE, EF_NONE, &candidate_key,
+                     &candidate_vkey) &&
+      candidate_key != DomKey::UNIDENTIFIED) {
+    for (int mods : {EF_NONE, EF_SHIFT_DOWN, EF_ALTGR_DOWN,
+                     EF_SHIFT_DOWN | EF_ALTGR_DOWN}) {
+      for (size_t i = 0; i <= kWritingSystemKeyDomCodes.size(); ++i) {
+        DomCode c = i == 0 ? DomCode::SPACE : kWritingSystemKeyDomCodes[i - 1];
+        if (engine->Lookup(c, mods, &candidate_key, &candidate_vkey) &&
+            candidate_key == key) {
+          *event = KeyEvent(EventType::kKeyPressed, candidate_vkey, c, mods,
+                            key, EventTimeForNow());
+          return true;
+        }
+      }
+    }
+  } else if (ch) {
+    code = UsLayoutDomKeyToDomCode(key);
+    key_code = DomCodeToUsLayoutKeyboardCode(code);
+    if (code != DomCode::NONE &&
+        DomCodeToUsLayoutCharacter(code, EF_NONE) != *ch) {
+      flags = EF_SHIFT_DOWN;
+    }
+  }
+  *event = KeyEvent(EventType::kKeyPressed, key_code, code, flags, key,
+                    EventTimeForNow());
+  return true;
+}
+
 bool WaylandInputMethodContext::DisplayVirtualKeyboard() {
   if (!text_input_v3_ && !text_input_v1_) {
     return false;
   }
 
-  // Text-input-v3 does not support input panel show/hide yet.
   if (text_input_v1_) {
     text_input_v1_->ShowInputPanel();
+  } else if (activated_) {
+    text_input_v3_->ShowInputPanel();
+  } else if (focused_) {
+    // Show the input panel once zwp_text_input_v3.enter arrives.
+    pending_display_virtual_keyboard_ = true;
+  } else {
+    return false;
   }
   return true;
 }
@@ -737,7 +799,9 @@ void WaylandInputMethodContext::DismissVirtualKeyboard() {
     return;
   }
 
-  // Text-input-v3 does not support input panel show/hide yet.
+  pending_display_virtual_keyboard_ = false;
+  // text-input-v3 version 1 has no request to hide the input panel; it is
+  // hidden when text input is disabled.
   if (text_input_v1_) {
     text_input_v1_->HideInputPanel();
   }
@@ -1085,20 +1149,28 @@ void WaylandInputMethodContext::MaybeUpdateActivated(
       text_input_v3_->SetClient(text_input_v3_client_.get());
       text_input_v3_->Enable(attributes_.input_type, attributes_.flags,
                              attributes_.should_do_learning);
+      // For text-input-v3, the input panel is shown only on explicit requests
+      // (e.g. a click or tap in the text field), as enabling again would show
+      // it on every focus change.
+      if (std::exchange(pending_display_virtual_keyboard_, false)) {
+        text_input_v3_->ShowInputPanel();
+      }
     } else {
       text_input_v1_->SetClient(text_input_v1_client_.get());
       text_input_v1_->Activate(window_.get());
       text_input_v1_->SetContentType(attributes_.input_type, attributes_.flags,
                                      attributes_.should_do_learning);
+      if (!skip_virtual_keyboard_update) {
+        DisplayVirtualKeyboard();
+      }
     }
-    if (!skip_virtual_keyboard_update)
-      DisplayVirtualKeyboard();
   } else {
-    if (!skip_virtual_keyboard_update)
-      DismissVirtualKeyboard();
     if (text_input_v3_) {
       text_input_v3_->Disable();
     } else {
+      if (!skip_virtual_keyboard_update) {
+        DismissVirtualKeyboard();
+      }
       text_input_v1_->Deactivate();
     }
   }

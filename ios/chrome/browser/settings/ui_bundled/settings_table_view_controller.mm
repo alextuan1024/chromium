@@ -53,7 +53,9 @@
 #import "ios/chrome/browser/bubble/ui_bundled/bubble_constants.h"
 #import "ios/chrome/browser/bubble/ui_bundled/bubble_view_controller_presenter.h"
 #import "ios/chrome/browser/catalogs/ui/button_catalog_view_controller.h"
+#import "ios/chrome/browser/catalogs/ui/default_browser_promo_catalog_view_controller.h"
 #import "ios/chrome/browser/catalogs/ui/lottie_catalog_view_controller.h"
+#import "ios/chrome/browser/catalogs/ui/promos_manager_catalog_view_controller.h"
 #import "ios/chrome/browser/catalogs/ui/table_cell_catalog_view_controller.h"
 #import "ios/chrome/browser/catalogs/ui/view_catalog_view_controller.h"
 #import "ios/chrome/browser/catalogs/ui/view_controller_catalog_view_controller.h"
@@ -456,10 +458,12 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     _syncObserverBridge.reset(new SyncObserverBridge(self, syncService));
 
     PrefService* localState = GetApplicationContext()->GetLocalState();
-    _showMemoryDebugToolsEnabled = [[PrefBackedBoolean alloc]
-        initWithPrefService:localState
-                   prefName:prefs::kShowMemoryDebuggingTools];
-    [_showMemoryDebugToolsEnabled setObserver:self];
+    if (experimental_flags::IsMemoryDebuggingEnabled()) {
+      _showMemoryDebugToolsEnabled = [[PrefBackedBoolean alloc]
+          initWithPrefService:localState
+                     prefName:prefs::kShowMemoryDebuggingTools];
+      [_showMemoryDebugToolsEnabled setObserver:self];
+    }
 
     _authService = AuthenticationServiceFactory::GetForProfile(_profile);
     _identity = _authService->GetPrimaryIdentity();
@@ -485,7 +489,7 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
                                                               self);
     _subscriptionEligibilityService =
         SubscriptionEligibilityServiceFactory::GetForProfile(_profile);
-    CHECK(_subscriptionEligibilityService, base::NotFatalUntil::M156);
+    CHECK(_subscriptionEligibilityService);
     _subscriptionEligibilityObserverBridge = std::make_unique<
         subscription_eligibility::SubscriptionEligibilityObserverBridge>(
         _subscriptionEligibilityService, self);
@@ -499,10 +503,12 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
                                                              self);
       }
     }
-    _bottomOmniboxEnabled = [[PrefBackedBoolean alloc]
-        initWithPrefService:localState
-                   prefName:omnibox::kIsOmniboxInBottomPosition];
-    [_bottomOmniboxEnabled setObserver:self];
+    if (IsBottomOmniboxAvailable()) {
+      _bottomOmniboxEnabled = [[PrefBackedBoolean alloc]
+          initWithPrefService:localState
+                     prefName:omnibox::kIsOmniboxInBottomPosition];
+      [_bottomOmniboxEnabled setObserver:self];
+    }
 
     _discoverFeedVisibilityBrowserAgent =
         DiscoverFeedVisibilityBrowserAgent::FromBrowser(browser);
@@ -585,8 +591,8 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     return;
   }
 
-  [self maybeShowSigninIPH];
   [self maybeShowLevelUpWalkthroughIPH];
+  [self maybeShowSigninIPH];
 }
 
 #pragma mark SettingsRootTableViewController
@@ -726,6 +732,10 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     [model addItem:[self viewCatalogDetailItem]
         toSectionWithIdentifier:SettingsSectionIdentifierDebug];
     [model addItem:[self lottieCatalogDetailItem]
+        toSectionWithIdentifier:SettingsSectionIdentifierDebug];
+    [model addItem:[self promosManagerCatalogDetailItem]
+        toSectionWithIdentifier:SettingsSectionIdentifierDebug];
+    [model addItem:[self defaultBrowserPromoCatalogDetailItem]
         toSectionWithIdentifier:SettingsSectionIdentifierDebug];
   }
 
@@ -1348,6 +1358,27 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
           accessibilityIdentifier:nil];
 }
 
+// Returns the detail item that opens the Promos Manager Catalog debug screen.
+- (TableViewDetailIconItem*)promosManagerCatalogDetailItem {
+  return [self detailItemWithType:SettingsItemTypePromosManagerCatalog
+                             text:@"Promos Manager Catalog"
+                       detailText:nil
+                           symbol:SettingsRootSymbol(SymbolCart)
+            symbolBackgroundColor:[UIColor colorNamed:kGrey400Color]
+          accessibilityIdentifier:nil];
+}
+
+// Returns the detail item that opens the Default Browser Promo Catalog debug
+// screen.
+- (TableViewDetailIconItem*)defaultBrowserPromoCatalogDetailItem {
+  return [self detailItemWithType:SettingsItemTypeDefaultBrowserPromoCatalog
+                             text:@"Default Browser Promo Catalog"
+                       detailText:nil
+                           symbol:SettingsRootSymbol(SymbolCart)
+            symbolBackgroundColor:[UIColor colorNamed:kGrey400Color]
+          accessibilityIdentifier:nil];
+}
+
 #pragma mark Item Constructors
 
 - (TableViewDetailIconItem*)detailItemWithType:(NSInteger)type
@@ -1516,7 +1547,8 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     case SettingsItemTypeVoiceSearch:
       base::RecordAction(base::UserMetricsAction("Settings.VoiceSearch"));
       controller = [[VoiceSearchTableViewController alloc]
-          initWithPrefs:_profile->GetPrefs()];
+          initWithPrefs:_profile->GetPrefs()
+                 source:VoiceSearchSettingsSource::kChromeSettings];
       break;
     case SettingsItemTypeSafetyCheck:
       base::RecordAction(base::UserMetricsAction("Settings.SafetyCheck"));
@@ -1609,6 +1641,17 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     case SettingsItemTypeLottieCatalog:
       [self.navigationController
           pushViewController:[[LottieCatalogViewController alloc] init]
+                    animated:YES];
+      break;
+    case SettingsItemTypePromosManagerCatalog:
+      [self.navigationController
+          pushViewController:[[PromosManagerCatalogViewController alloc] init]
+                    animated:YES];
+      break;
+    case SettingsItemTypeDefaultBrowserPromoCatalog:
+      [self.navigationController
+          pushViewController:[[DefaultBrowserPromoCatalogViewController alloc]
+                                 init]
                     animated:YES];
       break;
     case SettingsItemTypeBWGSettings:
@@ -2110,7 +2153,10 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
 }
 
 - (void)maybeShowSigninIPH {
-  if (_settingsAreDismissed) {
+  if (_settingsAreDismissed || _bubblePresenter) {
+    // Settings can be dismissed before the posted `-maybeShowSigninIPH` task
+    // runs, or a bubble can already be active across repeated `-viewDidAppear:`
+    // calls.
     return;
   }
   if (!_authService->HasPrimaryIdentity()) {
@@ -2135,14 +2181,15 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
       ^(IPHDismissalReasonType dismissReason) {
         [weakSelf signinIPHDismissed];
       };
-  _bubblePresenter = [[BubbleViewControllerPresenter alloc]
-           initWithText:l10n_util::GetNSString(IDS_IOS_SETTING_IPH_SIGNIN)
-                  title:nil
-         arrowDirection:BubbleArrowDirectionUp
-              alignment:BubbleAlignmentCenter
-             bubbleType:BubbleViewTypeDefault
-        pageControlPage:BubblePageControlPageNone
-      dismissalCallback:dismissalCallback];
+  BubbleViewControllerPresenter* presenter =
+      [[BubbleViewControllerPresenter alloc]
+               initWithText:l10n_util::GetNSString(IDS_IOS_SETTING_IPH_SIGNIN)
+                      title:nil
+             arrowDirection:BubbleArrowDirectionUp
+                  alignment:BubbleAlignmentCenter
+                 bubbleType:BubbleViewTypeDefault
+            pageControlPage:BubblePageControlPageNone
+          dismissalCallback:dismissalCallback];
   CGPoint anchorPointInCell = CGPointMake(CGRectGetMidX(accountCell.bounds),
                                           CGRectGetMaxY(accountCell.bounds));
   CGPoint anchorPointInWindow = [self.view.window convertPoint:anchorPointInCell
@@ -2151,15 +2198,13 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
   // The IPH must be presented if
   // `_featureEngagementTracker->ShouldTriggerHelpUI()` returns true.
   BOOL canShowSigninIPH =
-      [_bubblePresenter canPresentInView:self.view
-                             anchorPoint:anchorPointInWindow] &&
+      [presenter canPresentInView:self.view anchorPoint:anchorPointInWindow] &&
       _featureEngagementTracker->ShouldTriggerHelpUI(
           feature_engagement::kIPHiOSReplaceSyncPromosWithSignInPromos);
   if (canShowSigninIPH) {
+    _bubblePresenter = presenter;
     [_bubblePresenter presentInViewController:self
                                   anchorPoint:anchorPointInWindow];
-  } else {
-    _bubblePresenter = nil;
   }
 }
 
@@ -2173,7 +2218,10 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
 // Presents the Level Up Payment Methods walkthrough IPH if needed.
 - (void)maybeShowLevelUpWalkthroughIPH {
   if (!self.shouldShowLevelUpPaymentMethodsWalkthroughIPH ||
-      _settingsAreDismissed) {
+      _settingsAreDismissed || _bubblePresenter) {
+    // Return early if the walkthrough is not requested, settings are already
+    // dismissed, or a bubble is already active across repeated
+    // `-viewDidAppear:` calls.
     return;
   }
 
@@ -2346,7 +2394,7 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
 }
 
 // Updates the privacy detail item badge if the extension service has a load
-// error and silent mode is not enabled.
+// error.
 - (void)updatePrivacyDetailItem {
   if (!_privacyDetailItem || !_profile) {
     return;
@@ -2895,7 +2943,17 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
 #pragma mark - BooleanObserver
 
 - (void)booleanDidChange:(id<ObservableBoolean>)observableBoolean {
+  // If the model hasn't been created yet, no need to update anything.
+  if (!self.tableViewModel) {
+    return;
+  }
+
   if (observableBoolean == _showMemoryDebugToolsEnabled) {
+    // `_showMemoryDebugToolsItem` can be nil if `EnableMemoryDebugging` in
+    // `NSUserDefaults` changed between initialization and `-loadModel`.
+    if (!_showMemoryDebugToolsItem) {
+      return;
+    }
     // Update the Item.
     _showMemoryDebugToolsItem.on = [_showMemoryDebugToolsEnabled value];
     // Update the Cell.
@@ -2906,6 +2964,7 @@ enum class IOSDefaultBrowserSettingsPassivePromoAction {
     // allowed. Reload all sections in the model to account for the change.
     [self.tableView reloadData];
   } else if (observableBoolean == _bottomOmniboxEnabled) {
+    CHECK(_addressBarPreferenceItem);
     _addressBarPreferenceItem.detailText =
         [_bottomOmniboxEnabled value]
             ? l10n_util::GetNSString(IDS_IOS_BOTTOM_ADDRESS_BAR_OPTION)

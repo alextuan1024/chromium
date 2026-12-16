@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 
 #include "base/compiler_specific.h"
 #include "base/files/file_util.h"
 #include "base/functional/callback_helpers.h"
+#include "base/no_destructor.h"
 #include "base/test/gmock_callback_support.h"
 #include "media/base/test_data_util.h"
 #include "media/filters/hls_data_source_provider.h"
@@ -18,7 +20,11 @@ namespace media {
 using testing::_;
 
 MockDataSource::~MockDataSource() = default;
-MockDataSource::MockDataSource() = default;
+MockDataSource::MockDataSource() {
+  static const base::NoDestructor<std::string> kEmptyMimeType;
+  ON_CALL(*this, GetMimeType())
+      .WillByDefault(testing::ReturnRef(*kEmptyMimeType));
+}
 
 MockHlsDataSourceProvider::MockHlsDataSourceProvider() = default;
 MockHlsDataSourceProvider::~MockHlsDataSourceProvider() = default;
@@ -115,10 +121,21 @@ void MockDataSourceFactory::Create(
     const GURL& uri,
     DataSource::CacheMode cache_mode,
     DataSource::EncodingMode encoding_mode,
+    DataSource::CorsMode cors_mode,
     base::OnceCallback<void(std::unique_ptr<CrossOriginDataSource>)> cb) {
+  requested_cors_modes_[uri] = cors_mode;
   auto mock = std::make_unique<testing::NiceMock<MockDataSource>>();
   Setup(mock.get(), uri, cache_mode, encoding_mode);
   std::move(cb).Run(std::move(mock));
+}
+
+std::optional<DataSource::CorsMode> MockDataSourceFactory::GetRequestedCorsMode(
+    const GURL& uri) const {
+  auto it = requested_cors_modes_.find(uri);
+  if (it == requested_cors_modes_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
 }
 
 void MockDataSourceFactory::Expect(DataSourceBehavior behavior) {
@@ -146,8 +163,14 @@ void MockDataSourceFactory::ConfigureAsSuccess(MockDataSource* mock,
   ON_CALL(*mock, Stop()).WillByDefault(testing::Return());
   ON_CALL(*mock, GetUrlAfterRedirects()).WillByDefault(testing::Return(uri));
   ON_CALL(*mock, GetUrlDataOrigin()).WillByDefault(testing::Return(uri));
+  ON_CALL(*mock, HasOpaqueServiceWorkerSubstitution())
+      .WillByDefault(testing::Return(false));
+  static const base::NoDestructor<std::string> kEmptyMimeType;
   ON_CALL(*mock, DidRedirect()).WillByDefault(testing::Return(false));
   ON_CALL(*mock, WouldTaintOrigin()).WillByDefault(testing::Return(false));
+  ON_CALL(*mock, GetMimeType())
+      .WillByDefault(testing::ReturnRef(*kEmptyMimeType));
+  ON_CALL(*mock, HasNoSniff()).WillByDefault(testing::Return(false));
 }
 
 // static
@@ -157,6 +180,7 @@ void MockDataSourceFactory::ConfigureAsFailure(MockDataSource* mock) {
   EXPECT_CALL(*mock, Stop()).Times(0);
   EXPECT_CALL(*mock, GetUrlAfterRedirects()).Times(0);
   EXPECT_CALL(*mock, GetUrlDataOrigin()).Times(0);
+  EXPECT_CALL(*mock, HasOpaqueServiceWorkerSubstitution()).Times(0);
   EXPECT_CALL(*mock, DidRedirect()).Times(0);
   ON_CALL(*mock, WouldTaintOrigin()).WillByDefault(testing::Return(false));
 }
@@ -170,8 +194,14 @@ void MockDataSourceFactory::ConfigureAsRedirect(MockDataSource* mock,
   ON_CALL(*mock, GetUrlAfterRedirects())
       .WillByDefault(testing::Return(target_uri));
   ON_CALL(*mock, GetUrlDataOrigin()).WillByDefault(testing::Return(target_uri));
+  ON_CALL(*mock, HasOpaqueServiceWorkerSubstitution())
+      .WillByDefault(testing::Return(false));
+  static const base::NoDestructor<std::string> kEmptyMimeType;
   ON_CALL(*mock, DidRedirect()).WillByDefault(testing::Return(true));
   ON_CALL(*mock, WouldTaintOrigin()).WillByDefault(testing::Return(false));
+  ON_CALL(*mock, GetMimeType())
+      .WillByDefault(testing::ReturnRef(*kEmptyMimeType));
+  ON_CALL(*mock, HasNoSniff()).WillByDefault(testing::Return(false));
 }
 
 void MockDataSourceFactory::DefaultSetup(

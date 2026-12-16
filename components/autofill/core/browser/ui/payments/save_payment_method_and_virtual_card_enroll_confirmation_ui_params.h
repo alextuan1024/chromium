@@ -53,7 +53,7 @@ struct SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams {
   static SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams
   CreateForChurnedUsersAcceptanceSuccess(base::RepeatingClosure link_callback);
   static SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams
-  CreateForSaveCardFailure(bool is_for_save_and_fill);
+  CreateForSaveCardFailure();
   static SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams
   CreateForVirtualCardFailure(const std::u16string card_label);
   static SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams
@@ -62,6 +62,8 @@ struct SavePaymentMethodAndVirtualCardEnrollConfirmationUiParams {
   CreateForSaveIbanFailure(bool hit_max_strikes);
 
   bool is_success;
+  // Whether the Google Wallet logo is shown next to the title. Applies to both
+  // success and failure confirmations, depending on the situation.
   bool should_display_wallet_logo;
   std::u16string title_text;
   std::u16string description_text;

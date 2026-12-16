@@ -8,12 +8,15 @@
 #include "base/json/json_writer.h"
 #include "base/values.h"
 #include "chrome/browser/chrome_content_browser_client.h"
+#include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/permissions/permission_manager_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/web_ui_mocha_browser_test.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/content_settings/core/common/content_settings_utils.h"
 #include "components/permissions/contexts/geolocation_permission_context_android.h"
 #include "components/permissions/permission_manager.h"
@@ -30,6 +33,9 @@
 #include "net/test/embedded_test_server/http_response.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "ui/base/device_form_factor.h"
+#include "ui/webui/webui_allowlist.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace {
 constexpr char kCrossOrigin[] = "cross.origin";
@@ -53,10 +59,14 @@ class GuestWebContentsObserver : public content::WebContentsObserver {
 class SlimWebviewBrowserTest : public WebUIMochaBrowserTest,
                                public content::WebContentsObserver {
  public:
-  // While these tests are independent of Glic, we use the Glic host as a
-  // convenient way to get a WebUI instance that has all the sources and
-  // bindings set up correctly.
-  SlimWebviewBrowserTest() { set_test_loader_host(chrome::kChromeUIGlicHost); }
+  // While these tests are independent of Glic, we use the Glic experimental
+  // opt-in host as a convenient way to get a WebUI instance that has all the
+  // SlimWebView sources and bindings set up correctly.
+  SlimWebviewBrowserTest() {
+    scoped_feature_list_.InitWithFeatures(
+        {features::kGlic, features::kGlicExperimentalTriggering}, {});
+    set_test_loader_host(chrome::kChromeUIGlicExperimentalOptInHost);
+  }
 
   void SetUpDefaultCommandLine(base::CommandLine* command_line) override {
     WebUIMochaBrowserTest::SetUpDefaultCommandLine(command_line);
@@ -100,6 +110,9 @@ class SlimWebviewBrowserTest : public WebUIMochaBrowserTest,
     }
     auto* profile =
         Profile::FromBrowserContext(web_contents->GetBrowserContext());
+    WebUIAllowlist::GetOrCreate(profile)->RegisterAutoGrantedPermission(
+        url::Origin::Create(GURL(chrome::kChromeUIGlicExperimentalOptInURL)),
+        ContentSettingsType::GEOLOCATION);
     auto* permission_manager = PermissionManagerFactory::GetForProfile(profile);
     auto& contexts = permission_manager->PermissionContextsForTesting();
     auto it = contexts.find(content_settings::GeolocationContentSettingsType());
@@ -174,7 +187,9 @@ class SlimWebviewBrowserTest : public WebUIMochaBrowserTest,
   std::vector<std::unique_ptr<GuestWebContentsObserver>> guest_observers_;
   std::map<std::string, net::test_server::HttpRequest::HeaderMap>
       captured_headers_;
-  base::test::ScopedFeatureList scoped_feature_list_{features::kGlic};
+  glic::GlicEnabling::ScopedBypassEnablementChecksForTesting
+      bypass_glic_enablement_;
+  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 IN_PROC_BROWSER_TEST_F(SlimWebviewBrowserTest, All) {

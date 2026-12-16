@@ -5,12 +5,14 @@
 #include "chrome/browser/ui/navigator/browser_navigator_browsertest.h"
 
 #include <memory>
+#include <optional>
 
 #include "base/compiler_specific.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "build/build_config.h"
@@ -18,7 +20,9 @@
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/file_system_access/file_system_access_features.h"
 #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager_uma_helper.h"
 #include "chrome/browser/prefs/incognito_mode_prefs.h"
+#include "chrome/browser/profiles/nuke_profile_directory_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
 #include "chrome/browser/search/search.h"
@@ -49,6 +53,7 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/user_education/show_promo_in_page.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
@@ -68,6 +73,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/page_navigator.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_view_host.h"
@@ -210,7 +216,7 @@ bool BrowserNavigatorTest::OpenPOSTURLInNewForegroundTabAndGetTitle(
 BrowserWindowInterface* BrowserNavigatorTest::CreateEmptyBrowserForType(
     BrowserWindowInterface::Type type,
     Profile* profile) {
-  BrowserWindowInterface* browser = CreateBrowserWindow(
+  BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(type, profile, /*from_user_gesture=*/true));
   chrome::AddTabAt(browser, GURL(), -1, true);
   return browser;
@@ -369,6 +375,51 @@ BrowserWindowInterface* BrowserNavigatorTest::NavigateHelper(
 }
 
 namespace {
+
+IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
+                       ChromePagesRejectDisallowedWindowCreation) {
+  Profile* profile = browser()->GetProfile();
+  Profile* incognito_profile = profile->GetPrimaryOTRProfile(
+      /*create_if_needed=*/true);
+  IncognitoModePrefs::SetAvailability(
+      profile->GetPrefs(), policy::IncognitoModeAvailability::kDisabled);
+  ASSERT_EQ(BrowserWindowInterface::CreationStatus::kErrorProfileUnsuitable,
+            GetBrowserWindowCreationStatusForProfile(*incognito_profile));
+  const size_t browser_count =
+      GlobalBrowserCollection::GetInstance()->GetSize();
+
+  chrome::ShowSettingsSubPageForProfile(incognito_profile, std::string());
+  chrome::ShowPageWithPromoForProfile(incognito_profile,
+                                      ShowPromoInPage::Params());
+  chrome::ShowSharedTabGroupActivity(incognito_profile);
+  ShowSingletonTab(incognito_profile, GetSettingsURL());
+  ShowSingletonTabOverwritingNTP(incognito_profile, GetSettingsURL());
+
+  EXPECT_EQ(browser_count, GlobalBrowserCollection::GetInstance()->GetSize());
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
+                       RejectedNormalWindowDoesNotNavigateIncognito) {
+  Profile* profile = browser()->GetProfile();
+  BrowserWindowInterface* incognito_browser = CreateIncognitoBrowser();
+  CloseBrowserSynchronously(browser());
+  MarkProfileDirectoryForDeletion(profile->GetPath());
+  ASSERT_EQ(BrowserWindowInterface::CreationStatus::kErrorProfileUnsuitable,
+            GetBrowserWindowCreationStatusForProfile(*profile));
+  content::WebContents* contents =
+      incognito_browser->GetTabStripModel()->GetActiveWebContents();
+  const GURL original_url = contents->GetLastCommittedURL();
+
+  NavigateParams params(MakeNavigateParams(incognito_browser));
+  params.url = GetSettingsURL();
+  params.disposition = ui::mojom::WindowOpenDisposition::kSingletonTab;
+  EXPECT_FALSE(Navigate(&params));
+
+  EXPECT_EQ(nullptr, params.browser);
+  EXPECT_EQ(1u, GlobalBrowserCollection::GetInstance()->GetSize());
+  EXPECT_EQ(1, incognito_browser->GetTabStripModel()->count());
+  EXPECT_EQ(original_url, contents->GetLastCommittedURL());
+}
 
 // This test verifies that when a navigation occurs within a tab, the tab count
 // of the Browser remains the same and the current tab bears the loaded URL.
@@ -2071,6 +2122,20 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
   EXPECT_EQ(base::UTF8ToUTF16(expected_url), omnibox_view->GetText());
 }
 
+using DocumentPipCreateResult =
+    PictureInPictureWindowManagerUmaHelper::DocumentPipCreateResult;
+
+void ExpectCreateResult(const base::HistogramTester& histogram_tester,
+                        DocumentPipCreateResult result) {
+  histogram_tester.ExpectBucketCount(
+      "Media.DocumentPictureInPicture.CreateResult",
+      DocumentPipCreateResult::kAttempt, 1);
+  histogram_tester.ExpectBucketCount(
+      "Media.DocumentPictureInPicture.CreateResult", result, 1);
+  histogram_tester.ExpectTotalCount(
+      "Media.DocumentPictureInPicture.CreateResult", 2);
+}
+
 // Dual-mode fixture for the Document Picture-in-Picture creation tests. The
 // bool parameter toggles `kDocumentPipStandaloneWindow`, so each test runs
 // against both the legacy Browser-backed path (param == false) and the
@@ -2200,6 +2265,7 @@ IN_PROC_BROWSER_TEST_P(BrowserNavigatorPictureInPictureTest,
 
 IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
                        Disposition_PictureInPicture_CantFromAnotherPip) {
+  base::HistogramTester histogram_tester;
   // Make sure that attempting to open a picture in picture window from a
   // picture in picture window fails.
   BrowserWindowInterface* pip = CreateEmptyBrowserForType(
@@ -2218,6 +2284,7 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
   Navigate(&params);
 
   EXPECT_EQ(params.browser, nullptr);
+  ExpectCreateResult(histogram_tester, DocumentPipCreateResult::kInvalidOpener);
 }
 
 IN_PROC_BROWSER_TEST_P(
@@ -2251,12 +2318,15 @@ IN_PROC_BROWSER_TEST_P(
   // Attempt to open another Document PiP window with `browser()` (a TYPE_NORMAL
   // window) as `params.browser` and `pip_child` as `params.source_contents`.
   NavigateParams second_params = MakeNavigateParams(browser());
-  second_params.disposition = WindowOpenDisposition::kNewPictureInPicture;
+  second_params.disposition =
+      ui::mojom::WindowOpenDisposition::kNewPictureInPicture;
   second_params.source_contents = pip_child;
   second_params.contents_to_insert = WebContents::Create(web_contents_params);
+  base::HistogramTester histogram_tester;
   EXPECT_EQ(nullptr, Navigate(&second_params));
   EXPECT_EQ(nullptr, second_params.browser);
   EXPECT_EQ(pip_child, manager->GetChildWebContents());
+  ExpectCreateResult(histogram_tester, DocumentPipCreateResult::kInvalidOpener);
 
   manager->ExitPictureInPicture();
 }
@@ -2264,6 +2334,7 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_F(
     BrowserNavigatorTest,
     Disposition_PictureInPicture_CantWithoutASourceContents) {
+  base::HistogramTester histogram_tester;
   // Opening a picture-in-picture window without a source contents should fail.
   BrowserWindowInterface* pip = CreateEmptyBrowserForType(
       BrowserWindowInterface::TYPE_FLOATING, browser()->GetProfile());
@@ -2272,10 +2343,12 @@ IN_PROC_BROWSER_TEST_F(
   params.source_contents = nullptr;
 
   EXPECT_EQ(nullptr, Navigate(&params));
+  ExpectCreateResult(histogram_tester, DocumentPipCreateResult::kInvalidOpener);
 }
 
 IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
                        Disposition_PictureInPicture_CantFromAboutBlank) {
+  base::HistogramTester histogram_tester;
   // Disallow document PiP windows from opening from a window with about:blank
   // in the omnibox
   BrowserWindowInterface* pip = CreateEmptyBrowserForType(
@@ -2287,6 +2360,37 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
   EXPECT_TRUE(tab->GetLastCommittedURL().IsAboutBlank());
   params.source_contents = tab;
   EXPECT_EQ(nullptr, Navigate(&params));
+  ExpectCreateResult(histogram_tester,
+                     DocumentPipCreateResult::kUnsupportedOpenerUrl);
+}
+
+IN_PROC_BROWSER_TEST_P(BrowserNavigatorPictureInPictureTest,
+                       Disposition_PictureInPicture_MissingOptions) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/simple.html")));
+  WebContents* opener = browser()->GetTabStripModel()->GetActiveWebContents();
+  base::HistogramTester histogram_tester;
+  NavigateParams params(
+      browser(),
+      WebContents::Create(WebContents::CreateParams(browser()->GetProfile())));
+  params.disposition = ui::mojom::WindowOpenDisposition::kNewPictureInPicture;
+  params.source_contents = opener;
+  EXPECT_EQ(nullptr, Navigate(&params));
+  EXPECT_EQ(nullptr, params.browser);
+  ExpectCreateResult(histogram_tester,
+                     DocumentPipCreateResult::kMissingPipOptions);
+  auto* manager = PictureInPictureWindowManager::GetInstance();
+  EXPECT_EQ(nullptr, manager->GetWebContents());
+  EXPECT_EQ(nullptr, manager->GetChildWebContents());
+}
+
+IN_PROC_BROWSER_TEST_P(BrowserNavigatorPictureInPictureTest,
+                       NonPipNavigationDoesNotRecordCreateResult) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GURL("about:blank")));
+  histogram_tester.ExpectTotalCount(
+      "Media.DocumentPictureInPicture.CreateResult", 0);
 }
 
 class BrowserNavigatorStandalonePictureInPictureTest
@@ -2327,11 +2431,13 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_TRUE(ui_test_utils::NavigateToURL(
       browser(), embedded_test_server()->GetURL("/title1.html")));
 
+  base::HistogramTester histogram_tester;
   NavigateParams params = MakeStandalonePipNavigateParams();
   WebContents* child = params.contents_to_insert.get();
   params.source_contents = nullptr;
 
   EXPECT_EQ(nullptr, Navigate(&params));
+  ExpectCreateResult(histogram_tester, DocumentPipCreateResult::kInvalidOpener);
   EXPECT_EQ(nullptr, params.source_contents);
   EXPECT_EQ(browser(), params.browser);
   EXPECT_EQ(nullptr, params.navigated_or_inserted_contents);
@@ -2354,11 +2460,14 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorStandalonePictureInPictureTest,
                        Disposition_PictureInPicture_CantFromAboutBlank) {
   WebContents* opener = browser()->GetTabStripModel()->GetActiveWebContents();
   ASSERT_TRUE(opener->GetLastCommittedURL().IsAboutBlank());
+  base::HistogramTester histogram_tester;
   NavigateParams params = MakeStandalonePipNavigateParams();
   WebContents* child = params.contents_to_insert.get();
   params.source_contents = opener;
 
   EXPECT_EQ(nullptr, Navigate(&params));
+  ExpectCreateResult(histogram_tester,
+                     DocumentPipCreateResult::kUnsupportedOpenerUrl);
   EXPECT_EQ(opener, params.source_contents);
   EXPECT_EQ(browser(), params.browser);
   EXPECT_EQ(nullptr, params.navigated_or_inserted_contents);
@@ -2432,6 +2541,43 @@ IN_PROC_BROWSER_TEST_P(BrowserNavigatorPictureInPictureTest,
       params.browser));
   EXPECT_NE(BrowserInitState::From(params.browser)->create_params().app_name,
             std::string());
+}
+
+IN_PROC_BROWSER_TEST_P(
+    BrowserNavigatorPictureInPictureTest,
+    Disposition_PictureInPicture_DisallowedWhenIncognitoForced) {
+  auto pip_options = blink::mojom::PictureInPictureWindowOptions::New();
+  WebContents::CreateParams web_contents_params(browser()->GetProfile());
+  web_contents_params.picture_in_picture_options = *pip_options;
+
+  net::EmbeddedTestServer https_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  ASSERT_TRUE(https_server.Start());
+  WebContents* tab = browser()->GetTabStripModel()->GetActiveWebContents();
+  const GURL url = https_server.GetURL("/simple.html");
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+
+  IncognitoModePrefs::SetAvailability(
+      browser()->GetProfile()->GetPrefs(),
+      policy::IncognitoModeAvailability::kForced);
+
+  base::HistogramTester histogram_tester;
+  NavigateParams params = MakeNavigateParams(browser());
+  params.disposition = ui::mojom::WindowOpenDisposition::kNewPictureInPicture;
+  params.source_contents = tab;
+  params.contents_to_insert = WebContents::Create(web_contents_params);
+  WebContents* child = params.contents_to_insert.get();
+  const size_t browser_count =
+      GlobalBrowserCollection::GetInstance()->GetSize();
+
+  EXPECT_EQ(nullptr, Navigate(&params));
+  EXPECT_EQ(nullptr, params.browser);
+  EXPECT_EQ(nullptr, params.navigated_or_inserted_contents);
+  EXPECT_EQ(child, params.contents_to_insert.get());
+  EXPECT_EQ(browser_count, GlobalBrowserCollection::GetInstance()->GetSize());
+  ExpectCreateResult(histogram_tester, DocumentPipCreateResult::kInvalidOpener);
+  auto* manager = PictureInPictureWindowManager::GetInstance();
+  EXPECT_EQ(nullptr, manager->GetWebContents());
+  EXPECT_EQ(nullptr, manager->GetChildWebContents());
 }
 
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -3074,6 +3220,77 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTest,
   EXPECT_FALSE(tab_strip_model->IsTabSelected(2));
 }
 
+// Verifies that re-issuing an in-flight main-frame navigation via
+// `OpenURLParams::FromNavigationHandle()` and `WebContents::OpenURL()` (which
+// populates an explicit primary main frame `FrameTreeNodeId` and routes
+// through `Navigate()` -> `LoadURLParamsFromNavigateParams()`) preserves
+// carried `ChromeNavigationUIData` fields while resetting single-attempt
+// caller-supplied fields.
+IN_PROC_BROWSER_TEST_F(
+    BrowserNavigatorTest,
+    ReissuedMainFrameNavigationPreservesCarriedNavigationUIData) {
+  constexpr int64_t kBookmarkId = 42;
+  ASSERT_TRUE(embedded_test_server()->Start());
+  const GURL initial_url = embedded_test_server()->GetURL("/title1.html");
+  const GURL reissued_url = embedded_test_server()->GetURL("/title2.html");
+
+  content::WebContents* active_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  ASSERT_NE(nullptr, active_contents);
+
+  content::TestNavigationManager initial_navigation(active_contents,
+                                                    initial_url);
+  NavigateParams initial_params(MakeNavigateParams());
+  initial_params.url = initial_url;
+  initial_params.disposition = ui::mojom::WindowOpenDisposition::kCurrentTab;
+  initial_params.navigation_ui_data = std::make_unique<ChromeNavigationUIData>(
+      /*navigation_initiator=*/std::nullopt);
+  initial_params.navigation_ui_data->set_bookmark_id(kBookmarkId);
+  initial_params.navigation_ui_data->set_force_no_https_upgrade(true);
+#if !BUILDFLAG(IS_ANDROID)
+  initial_params.navigation_ui_data->set_navigation_initiated_from_sync(true);
+#endif
+  Navigate(&initial_params);
+
+  ASSERT_TRUE(initial_navigation.WaitForRequestStart());
+  content::NavigationHandle* initial_handle =
+      initial_navigation.GetNavigationHandle();
+  ASSERT_NE(nullptr, initial_handle);
+  const auto* initial_ui_data = static_cast<const ChromeNavigationUIData*>(
+      initial_handle->GetNavigationUIData());
+  ASSERT_NE(nullptr, initial_ui_data);
+  EXPECT_EQ(kBookmarkId, initial_ui_data->bookmark_id());
+  EXPECT_FALSE(initial_ui_data->is_using_https_as_default_scheme());
+  EXPECT_TRUE(initial_ui_data->force_no_https_upgrade());
+#if !BUILDFLAG(IS_ANDROID)
+  EXPECT_TRUE(initial_ui_data->navigation_initiated_from_sync());
+#endif
+
+  content::OpenURLParams reissued_open_url_params =
+      content::OpenURLParams::FromNavigationHandle(initial_handle);
+  reissued_open_url_params.url = reissued_url;
+  EXPECT_EQ(active_contents->GetPrimaryMainFrame()->GetFrameTreeNodeId(),
+            reissued_open_url_params.frame_tree_node_id);
+
+  ASSERT_TRUE(initial_navigation.WaitForNavigationFinished());
+
+  TestNavigationUIDataObserver reissued_observer(reissued_url);
+  active_contents->OpenURL(reissued_open_url_params,
+                           /*navigation_handle_callback=*/{});
+  reissued_observer.Wait();
+  EXPECT_TRUE(reissued_observer.last_navigation_succeeded());
+
+  const ChromeNavigationUIData* reissued_ui_data =
+      reissued_observer.last_navigation_ui_data();
+  ASSERT_NE(nullptr, reissued_ui_data);
+  EXPECT_EQ(std::nullopt, reissued_ui_data->bookmark_id());
+  EXPECT_FALSE(reissued_ui_data->is_using_https_as_default_scheme());
+  EXPECT_FALSE(reissued_ui_data->force_no_https_upgrade());
+#if !BUILDFLAG(IS_ANDROID)
+  EXPECT_TRUE(reissued_ui_data->navigation_initiated_from_sync());
+#endif
+}
+
 class BrowserNavigatorTestAlwaysOnTop : public BrowserNavigatorTest {
  public:
   BrowserNavigatorTestAlwaysOnTop() {
@@ -3087,11 +3304,16 @@ class BrowserNavigatorTestAlwaysOnTop : public BrowserNavigatorTest {
 
 IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
                        AlwaysOnTopPopupAttribute) {
-  ASSERT_TRUE(embedded_test_server()->Start());
-  GURL opener_url(embedded_test_server()->GetURL("/title1.html"));
+  net::EmbeddedTestServer https_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  https_server.SetSSLConfig(net::EmbeddedTestServer::CERT_TEST_NAMES);
+  https_server.AddDefaultHandlers(GetChromeTestDataDir());
+  ASSERT_TRUE(https_server.Start());
+  GURL opener_url(https_server.GetURL("a.test", "/title1.html"));
+  GURL cross_origin_url(https_server.GetURL("b.test", "/title2.html"));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), opener_url));
 
-  // 1. Without permission, window.alwaysOnTopPopup should return false.
+  // 1. Without permission, window.alwaysOnTopPopup should return false (both
+  // with an opener and with noopener).
   {
     ui_test_utils::BrowserCreatedObserver observer;
     EXPECT_EQ(false,
@@ -3110,12 +3332,35 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
     ASSERT_TRUE(new_contents);
     EXPECT_EQ(false, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
   }
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(content::ExecJs(
+        browser()->tab_strip_model()->GetActiveWebContents(),
+        content::JsReplace(
+            "window.open($1, '_blank', 'popup,noopener,alwaysontop=true');",
+            opener_url)));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+    content::WebContents* new_contents =
+        popup_browser->GetActiveTabInterface()->GetContents();
+    ASSERT_TRUE(new_contents);
+    ASSERT_TRUE(content::WaitForLoadStop(new_contents));
+    EXPECT_EQ(false, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
+  }
 
-  // 2. With permission, window.alwaysOnTopPopup should return true.
-  HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
-      ->SetContentSettingDefaultScope(opener_url, opener_url,
-                                      ContentSettingsType::WINDOW_MANAGEMENT,
-                                      CONTENT_SETTING_ALLOW);
+  // 2. With permission granted to both a.com and b.com, main-frame popups
+  // (including noopener) should open as TYPE_FLOATING with alwaysOnTopPopup
+  // true.
+  auto* settings_map =
+      HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile());
+  settings_map->SetContentSettingDefaultScope(
+      opener_url, opener_url, ContentSettingsType::WINDOW_MANAGEMENT,
+      CONTENT_SETTING_ALLOW);
+  settings_map->SetContentSettingDefaultScope(
+      cross_origin_url, cross_origin_url,
+      ContentSettingsType::WINDOW_MANAGEMENT, CONTENT_SETTING_ALLOW);
 
   {
     ui_test_utils::BrowserCreatedObserver observer;
@@ -3130,10 +3375,397 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
               BrowserWindowInterface::Type::TYPE_FLOATING);
     EXPECT_FALSE(DesktopBrowserWindowCapabilities::IsDocumentPictureInPicture(
         popup_browser));
+    const auto* init_state = BrowserInitState::From(popup_browser);
+    EXPECT_FALSE(init_state->create_params().can_maximize);
+    EXPECT_FALSE(init_state->create_params().can_fullscreen);
+    EXPECT_TRUE(init_state->create_params().omit_from_session_restore);
+    EXPECT_TRUE(init_state->omit_from_session_restore());
     content::WebContents* new_contents =
         popup_browser->GetActiveTabInterface()->GetContents();
     ASSERT_TRUE(new_contents);
     EXPECT_EQ(true, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
+  }
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(content::ExecJs(
+        browser()->tab_strip_model()->GetActiveWebContents(),
+        content::JsReplace(
+            "window.open($1, '_blank', 'popup,noopener,alwaysontop=true');",
+            opener_url)));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+    content::WebContents* new_contents =
+        popup_browser->GetActiveTabInterface()->GetContents();
+    ASSERT_TRUE(new_contents);
+    ASSERT_TRUE(content::WaitForLoadStop(new_contents));
+    EXPECT_EQ(true, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
+  }
+
+  // 3. Same-origin subframe with window-management permissions policy disabled
+  // cannot open an always-on-top popup.
+  content::WebContents* opener_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  {
+    ASSERT_TRUE(
+        content::ExecJs(opener_contents,
+                        "const iframe = document.createElement('iframe');"
+                        "iframe.allow = \"window-management 'none'\";"
+                        "iframe.src = '/title2.html';"
+                        "document.body.appendChild(iframe);"));
+    ASSERT_TRUE(content::WaitForLoadStop(opener_contents));
+    content::RenderFrameHost* subframe =
+        content::ChildFrameAt(opener_contents->GetPrimaryMainFrame(), 0);
+    ASSERT_TRUE(subframe);
+
+    ui_test_utils::BrowserCreatedObserver observer;
+    EXPECT_EQ(false,
+              content::EvalJs(
+                  subframe,
+                  "window.open('about:blank', 'popup3', 'alwaysontop=true')"
+                  ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+    content::WebContents* new_contents =
+        popup_browser->GetActiveTabInterface()->GetContents();
+    ASSERT_TRUE(new_contents);
+    EXPECT_EQ(false, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
+  }
+
+  // 4. Cross-origin OOPIF a.com(b.com) without allow="window-management" (and
+  // nested a.com(b.com(a.com)) beneath it) cannot open an always-on-top popup,
+  // whereas a.com(b.com) with allow="window-management" succeeds.
+  {
+    ASSERT_TRUE(content::ExecJs(
+        opener_contents,
+        content::JsReplace("const oopif = document.createElement('iframe');"
+                           "oopif.src = $1;"
+                           "document.body.appendChild(oopif);",
+                           cross_origin_url)));
+    ASSERT_TRUE(content::WaitForLoadStop(opener_contents));
+    content::RenderFrameHost* oopif_denied =
+        content::ChildFrameAt(opener_contents->GetPrimaryMainFrame(), 1);
+    ASSERT_TRUE(oopif_denied);
+
+    ui_test_utils::BrowserCreatedObserver denied_observer;
+    EXPECT_EQ(false,
+              content::EvalJs(
+                  oopif_denied,
+                  "window.open('about:blank', 'popup4', 'alwaysontop=true')"
+                  ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* denied_browser = denied_observer.Wait();
+    ASSERT_TRUE(denied_browser);
+    EXPECT_EQ(denied_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+
+    // Nested a.com inside un-delegated b.com must also be denied.
+    ASSERT_TRUE(content::ExecJs(
+        oopif_denied,
+        content::JsReplace("const nested = document.createElement('iframe');"
+                           "nested.allow = 'window-management';"
+                           "nested.src = $1;"
+                           "document.body.appendChild(nested);",
+                           opener_url)));
+    ASSERT_TRUE(content::WaitForLoadStop(opener_contents));
+    content::RenderFrameHost* nested_a = content::ChildFrameAt(oopif_denied, 0);
+    ASSERT_TRUE(nested_a);
+
+    ui_test_utils::BrowserCreatedObserver nested_observer;
+    EXPECT_EQ(false,
+              content::EvalJs(
+                  nested_a,
+                  "window.open('about:blank', 'popup5', 'alwaysontop=true')"
+                  ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* nested_browser = nested_observer.Wait();
+    ASSERT_TRUE(nested_browser);
+    EXPECT_EQ(nested_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+
+    // Delegating allow="window-management" to cross-origin b.com succeeds.
+    ASSERT_TRUE(content::ExecJs(
+        opener_contents,
+        content::JsReplace("const allowed = document.createElement('iframe');"
+                           "allowed.allow = 'window-management';"
+                           "allowed.src = $1;"
+                           "document.body.appendChild(allowed);",
+                           cross_origin_url)));
+    ASSERT_TRUE(content::WaitForLoadStop(opener_contents));
+    content::RenderFrameHost* oopif_allowed =
+        content::ChildFrameAt(opener_contents->GetPrimaryMainFrame(), 2);
+    ASSERT_TRUE(oopif_allowed);
+
+    ui_test_utils::BrowserCreatedObserver allowed_observer;
+    EXPECT_EQ(true,
+              content::EvalJs(
+                  oopif_allowed,
+                  "window.open('about:blank', 'popup6', 'alwaysontop=true')"
+                  ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* allowed_browser = allowed_observer.Wait();
+    ASSERT_TRUE(allowed_browser);
+    EXPECT_EQ(allowed_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+  }
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
+                       BlockedAlwaysOnTopPopupEnforcesPermission) {
+  net::EmbeddedTestServer https_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  https_server.SetSSLConfig(net::EmbeddedTestServer::CERT_TEST_NAMES);
+  https_server.AddDefaultHandlers(GetChromeTestDataDir());
+  ASSERT_TRUE(https_server.Start());
+  GURL opener_url(https_server.GetURL("a.test", "/title1.html"));
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), opener_url));
+
+  content::WebContents* opener_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  auto* popup_blocker =
+      blocked_content::PopupBlockerTabHelper::FromWebContents(opener_contents);
+  ASSERT_TRUE(popup_blocker);
+  auto* settings_map =
+      HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile());
+
+  // 1. Blocked popup requested without window-management permission opens as a
+  // normal TYPE_POPUP when the user clicks through in the omnibox UI.
+  content::ExecuteScriptAsyncWithoutUserGesture(
+      opener_contents,
+      "window.open('about:blank', 'blocked1', 'popup,alwaysontop=true');");
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return popup_blocker->GetBlockedPopupsCount() == 1u; }));
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    popup_blocker->ShowBlockedPopup(
+        popup_blocker->GetBlockedPopupRequests().begin()->first,
+        ui::mojom::WindowOpenDisposition::kCurrentTab);
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+  }
+
+  // 2. Blocked popup requested while window-management was granted, then
+  // revoked before clicking through, must also fall back to TYPE_POPUP.
+  settings_map->SetContentSettingDefaultScope(
+      opener_url, opener_url, ContentSettingsType::WINDOW_MANAGEMENT,
+      CONTENT_SETTING_ALLOW);
+  content::ExecuteScriptAsyncWithoutUserGesture(
+      opener_contents,
+      "window.open('about:blank', 'blocked2', 'popup,alwaysontop=true');");
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return popup_blocker->GetBlockedPopupsCount() == 1u; }));
+  settings_map->SetContentSettingDefaultScope(
+      opener_url, opener_url, ContentSettingsType::WINDOW_MANAGEMENT,
+      CONTENT_SETTING_BLOCK);
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    popup_blocker->ShowBlockedPopup(
+        popup_blocker->GetBlockedPopupRequests().begin()->first,
+        ui::mojom::WindowOpenDisposition::kCurrentTab);
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_POPUP);
+  }
+
+  // 3. Blocked popup requested and clicked through while window-management
+  // remains granted opens as TYPE_FLOATING.
+  settings_map->SetContentSettingDefaultScope(
+      opener_url, opener_url, ContentSettingsType::WINDOW_MANAGEMENT,
+      CONTENT_SETTING_ALLOW);
+  content::ExecuteScriptAsyncWithoutUserGesture(
+      opener_contents,
+      "window.open('about:blank', 'blocked3', 'popup,alwaysontop=true');");
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return popup_blocker->GetBlockedPopupsCount() == 1u; }));
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    popup_blocker->ShowBlockedPopup(
+        popup_blocker->GetBlockedPopupRequests().begin()->first,
+        ui::mojom::WindowOpenDisposition::kCurrentTab);
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+  }
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
+                       AlwaysOnTopFromAppWindow) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  GURL opener_url(embedded_test_server()->GetURL("/title1.html"));
+
+  BrowserWindowInterface* app_browser =
+      CreateEmptyBrowserForApp(browser()->GetProfile());
+  ASSERT_TRUE(app_browser);
+  const std::string app_name =
+      BrowserInitState::From(app_browser)->create_params().app_name;
+  ASSERT_FALSE(app_name.empty());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(app_browser, opener_url));
+  content::WebContents* app_contents =
+      app_browser->GetTabStripModel()->GetActiveWebContents();
+  ASSERT_TRUE(app_contents);
+
+  // 1. Without window-management permission, an app opener falls back to
+  // TYPE_APP_POPUP with alwaysOnTopPopup == false.
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    EXPECT_EQ(
+        false,
+        content::EvalJs(
+            app_contents,
+            "window.open('about:blank', 'app_popup1', 'popup,alwaysontop=true')"
+            ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_APP_POPUP);
+  }
+
+  // 2. With window-management permission granted, an app opener creates a
+  // TYPE_FLOATING window that preserves app_name and sets alwaysOnTopPopup.
+  HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
+      ->SetContentSettingDefaultScope(opener_url, opener_url,
+                                      ContentSettingsType::WINDOW_MANAGEMENT,
+                                      CONTENT_SETTING_ALLOW);
+
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    EXPECT_EQ(
+        true,
+        content::EvalJs(
+            app_contents,
+            "window.open('about:blank', 'app_popup2', 'popup,alwaysontop=true')"
+            ".alwaysOnTopPopup;"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+    EXPECT_FALSE(DesktopBrowserWindowCapabilities::IsDocumentPictureInPicture(
+        popup_browser));
+    const auto* init_state = BrowserInitState::From(popup_browser);
+    EXPECT_EQ(init_state->create_params().app_name, app_name);
+    EXPECT_FALSE(init_state->create_params().can_maximize);
+    EXPECT_FALSE(init_state->create_params().can_fullscreen);
+    EXPECT_TRUE(init_state->omit_from_session_restore());
+    content::WebContents* new_contents =
+        popup_browser->GetActiveTabInterface()->GetContents();
+    ASSERT_TRUE(new_contents);
+    EXPECT_EQ(true, content::EvalJs(new_contents, "window.alwaysOnTopPopup"));
+  }
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserNavigatorTestAlwaysOnTop,
+                       AlwaysOnTopInitialBoundsClamping) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  GURL opener_url(embedded_test_server()->GetURL("/title1.html"));
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), opener_url));
+
+  HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
+      ->SetContentSettingDefaultScope(opener_url, opener_url,
+                                      ContentSettingsType::WINDOW_MANAGEMENT,
+                                      CONTENT_SETTING_ALLOW);
+
+  content::WebContents* opener_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  ASSERT_TRUE(opener_contents);
+
+  const display::Display display =
+      display::Screen::Get()->GetDisplayNearestWindow(
+          browser()->GetWindow()->GetNativeWindow());
+  const gfx::Size min_inner_size =
+      PictureInPictureWindowManager::GetMinimumInnerWindowSize();
+  const gfx::Size max_window_size =
+      PictureInPictureWindowManager::GetMaximumWindowSize(display);
+
+  // 1. Omitted width/height gets sensible non-maximized default bounds within
+  // [min_inner_size, max_window_size] rather than inheriting the opener's
+  // normal browser bounds or maximized state.
+  browser()->GetWindow()->Maximize();
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(content::ExecJs(opener_contents,
+                                "window.open('about:blank', 'default_bounds', "
+                                "'popup,alwaysontop=true');"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+    EXPECT_FALSE(popup_browser->GetWindow()->IsMaximized());
+
+    const gfx::Rect bounds =
+        BrowserInitState::From(popup_browser)->override_bounds();
+    EXPECT_GE(bounds.width(), min_inner_size.width());
+    EXPECT_GE(bounds.height(), min_inner_size.height());
+    EXPECT_LE(bounds.width(), max_window_size.width());
+    EXPECT_LE(bounds.height(), max_window_size.height());
+  }
+
+  // 2. Oversized width/height is clamped to <= max_window_size (80% of
+  // display).
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(
+        content::ExecJs(opener_contents,
+                        "window.open('about:blank', 'oversized_bounds', "
+                        "'popup,alwaysontop=true,width=5000,height=5000');"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+
+    const gfx::Rect bounds =
+        BrowserInitState::From(popup_browser)->override_bounds();
+    EXPECT_EQ(bounds.size(), max_window_size);
+    EXPECT_LE(popup_browser->GetWindow()->GetBounds().width(),
+              max_window_size.width());
+    EXPECT_LE(popup_browser->GetWindow()->GetBounds().height(),
+              max_window_size.height());
+  }
+
+  // 3. Undersized width/height is clamped to >= minimum floating window size.
+  {
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(
+        content::ExecJs(opener_contents,
+                        "window.open('about:blank', 'undersized_bounds', "
+                        "'popup,alwaysontop=true,width=50,height=50');"));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+
+    const gfx::Rect bounds =
+        BrowserInitState::From(popup_browser)->override_bounds();
+    EXPECT_GE(bounds.width(), min_inner_size.width());
+    EXPECT_GE(bounds.height(), min_inner_size.height());
+    EXPECT_GE(popup_browser->GetWindow()->GetBounds().width(),
+              min_inner_size.width());
+    EXPECT_GE(popup_browser->GetWindow()->GetBounds().height(),
+              min_inner_size.height());
+  }
+
+  // 4. Caller-specified left/top within display work_area is respected.
+  {
+    const gfx::Point target_origin =
+        display.work_area().origin() + gfx::Vector2d(50, 60);
+    ui_test_utils::BrowserCreatedObserver observer;
+    ASSERT_TRUE(content::ExecJs(
+        opener_contents,
+        content::JsReplace(
+            "window.open('about:blank', 'positioned_bounds', "
+            "'popup,alwaysontop=true,left=' + $1 + ',top=' + $2 + "
+            "',width=320,height=240');",
+            target_origin.x(), target_origin.y())));
+    BrowserWindowInterface* popup_browser = observer.Wait();
+    ASSERT_TRUE(popup_browser);
+    EXPECT_EQ(popup_browser->GetType(),
+              BrowserWindowInterface::Type::TYPE_FLOATING);
+
+    const gfx::Rect bounds =
+        BrowserInitState::From(popup_browser)->override_bounds();
+    EXPECT_EQ(bounds.origin(), target_origin);
   }
 }
 

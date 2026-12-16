@@ -28,6 +28,7 @@ import org.chromium.base.Callback;
 import org.chromium.base.Log;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.task.PostTask;
+import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.actor.ActorKeyedService;
@@ -38,11 +39,12 @@ import org.chromium.chrome.browser.actor.ActorTaskId;
 import org.chromium.chrome.browser.actor.ActorTaskState;
 import org.chromium.chrome.browser.actor.ActorUtils;
 import org.chromium.chrome.browser.actor.StoppedReason;
-import org.chromium.chrome.browser.actor.background_tabs.OffscreenRenderingManager;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceManager;
+import org.chromium.chrome.browser.actor.notifications.ActorBroadcastReceiver;
 import org.chromium.chrome.browser.actor.notifications.ActorNotificationFactory;
 import org.chromium.chrome.browser.actor.ui.R;
 import org.chromium.chrome.browser.notifications.NotificationConstants;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileTokenUtils;
 import org.chromium.chrome.browser.tab.Tab;
@@ -54,6 +56,7 @@ import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -67,7 +70,6 @@ public class ActorPictureInPictureController
                 PictureInPictureDelegate.OnPictureInPictureEventListener {
 
     private static final String TAG = "ActorPiPController";
-    private static final int REQUEST_CODE_PAUSE_RESUME = 101;
     private static final long PIP_EXIT_DELAY_MS = TimeUnit.MINUTES.toMillis(1);
 
     private final ComponentActivity mActivity;
@@ -83,6 +85,7 @@ public class ActorPictureInPictureController
 
     private @Nullable ActorKeyedService mActorService;
     private boolean mInActorPiP;
+    private boolean mIsPipEnabled;
     private @Nullable ActorPictureInPictureOverlayCoordinator mPipOverlayCoordinator;
     private @Nullable Runnable mExitPipRunnable;
     private @Nullable Runnable mTabSelectRunnable;
@@ -109,6 +112,31 @@ public class ActorPictureInPictureController
             Callback<Boolean> toggleGlicCallback,
             Size lastNormalSizeBeforePip,
             Callback<Boolean> onPipChangedCallback) {
+        this(
+                activity,
+                profileSupplier,
+                rootViewSupplier,
+                tabModelSelectorSupplier,
+                hideTabSwitcherCallback,
+                toggleGlicCallback,
+                lastNormalSizeBeforePip,
+                onPipChangedCallback,
+                // Use a sequenced runner so async setPictureInPictureParams IPCs stay off the UI
+                // thread while preserving FIFO order.
+                PostTask.createSequencedTaskRunner(TaskTraits.USER_VISIBLE_MAY_BLOCK));
+    }
+
+    @VisibleForTesting
+    ActorPictureInPictureController(
+            ComponentActivity activity,
+            Supplier<@Nullable Profile> profileSupplier,
+            Supplier<@Nullable ViewGroup> rootViewSupplier,
+            Supplier<@Nullable TabModelSelector> tabModelSelectorSupplier,
+            Runnable hideTabSwitcherCallback,
+            Callback<Boolean> toggleGlicCallback,
+            Size lastNormalSizeBeforePip,
+            Callback<Boolean> onPipChangedCallback,
+            Executor pipExecutor) {
         mActivity = activity;
         mProfileSupplier = profileSupplier;
         mRootViewSupplier = rootViewSupplier;
@@ -119,8 +147,7 @@ public class ActorPictureInPictureController
         mOnPipChangedCallback = onPipChangedCallback;
         // Initialize the AndroidX PiP delegate.
         // Activity extends ComponentActivity, so this is valid.
-        mPipDelegate =
-                new BasicPictureInPicture(activity, PostTask.getBackgroundUserVisibleExecutor());
+        mPipDelegate = new BasicPictureInPicture(activity, pipExecutor);
         mPipDelegate.addOnPictureInPictureEventListener(
                 ContextCompat.getMainExecutor(activity), this);
         updatePipState();
@@ -146,13 +173,14 @@ public class ActorPictureInPictureController
         }
     }
 
-    /** Checks if there are active Actor tasks. */
+    /** Checks if there are active Actor tasks and background actuation is not enabled. */
     public boolean shouldEnterPip() {
         if (!ActorUtils.isActorPipSupported()) return false;
         if (mActivity.isFinishing() || mActivity.isDestroyed()) return false;
         ActorKeyedService service = maybeGetActorService();
-        if (service == null) return false;
-        return service.getActiveTasksCount() > 0;
+        if (service == null || service.getActiveTasksCount() <= 0) return false;
+        // Checked last because it queries NotificationManager over Binder on the UI thread.
+        return !ActorUtils.isBackgroundActuationEnabled();
     }
 
     /** Returns the current tab being acted upon by the active Actor task. */
@@ -194,15 +222,21 @@ public class ActorPictureInPictureController
     public void updatePipState() {
         if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
         boolean active = shouldEnterPip();
+        if (!active && !mIsPipEnabled) {
+            return;
+        }
         // The Jetpack PiP library handles auto-entry (setAutoEnterEnabled) internally
         // on Android 12+ when setEnabled(true) is called.
         try {
             mPipDelegate.setEnabled(active);
             if (active) {
                 mPipDelegate.setAspectRatio(new Rational(16, 9));
+                updatePausePlayActions();
+            } else {
+                mPipDelegate.setActions(Collections.emptyList());
             }
-            updatePausePlayActions();
             mPipDelegate.commit();
+            mIsPipEnabled = active;
         } catch (IllegalStateException | IllegalArgumentException e) {
             Log.e(TAG, "Failed to update PiP state", e);
         }
@@ -236,7 +270,7 @@ public class ActorPictureInPictureController
         }
 
         if (mInActorPiP && mPipOverlayCoordinator != null) {
-            updatePipOverlayStatus(newState);
+            mPipOverlayCoordinator.updateStatus(newState);
         }
     }
 
@@ -274,15 +308,6 @@ public class ActorPictureInPictureController
             mHandler.removeCallbacks(mExitPipRunnable);
             mExitPipRunnable = null;
         }
-    }
-
-    void updatePipOverlayStatus(@ActorTaskState int newState) {
-        if (!mInActorPiP || mPipOverlayCoordinator == null) return;
-
-        maybeGetActorService();
-        if (mActorService == null) return;
-        mPipOverlayCoordinator.updateStatus(newState);
-        updatePipState();
     }
 
     private void updatePausePlayActions() {
@@ -325,10 +350,14 @@ public class ActorPictureInPictureController
 
         Intent intent = createIntentForPauseResumeAction(taskId, actionName);
 
+        // Use taskId as the requestCode alongside the profile-scoped intent identifier so
+        // pre-registering PictureInPictureParams on another Activity does not reuse a shared
+        // PendingIntent and overwrite another Activity's live or pre-registered PiP RemoteAction
+        // extras under FLAG_UPDATE_CURRENT.
         PendingIntent pendingIntent =
                 PendingIntent.getBroadcast(
                         mActivity,
-                        REQUEST_CODE_PAUSE_RESUME,
+                        taskId,
                         intent,
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
@@ -405,6 +434,7 @@ public class ActorPictureInPictureController
                 };
         mHandler.post(mTabSelectRunnable);
 
+        // TODO(crbug.com/595223129): Skip this when a BackgroundSession owns mActingTab.
         stopOffscreenRendering();
         hideOverlay();
         updatePipState();
@@ -475,23 +505,36 @@ public class ActorPictureInPictureController
         }
 
         if (mActorService != null) {
-            for (ActorTask task : mActorService.getActiveTasks()) {
-                mActorService.stopTask(task.getId(), StoppedReason.SHUTDOWN);
+            // With background actuation, tasks outlive the activity and continue in the
+            // foreground service. Check for active tasks first to skip the Binder IPC when idle.
+            List<ActorTask> activeTasks = mActorService.getActiveTasks();
+            if (!activeTasks.isEmpty() && !ActorUtils.isBackgroundActuationEnabled()) {
+                for (ActorTask task : activeTasks) {
+                    mActorService.stopTask(task.getId(), StoppedReason.SHUTDOWN);
+                }
             }
             mActorService.removeObserver(this);
             mActorService = null;
         }
+        mPipDelegate.removeOnPictureInPictureEventListener(this);
         // If the activity is finishing/destroyed, the OS will sweep up PiP parameters
         // automatically.
         if (!mActivity.isFinishing() && !mActivity.isDestroyed()) {
             mPipDelegate.setEnabled(false).setActions(Collections.emptyList()).commit();
         }
-        OffscreenRenderingManager.getInstance().destroy();
+        mIsPipEnabled = false;
+        // Only release the acting tab; other tabs may still be rendering offscreen for background
+        // actuation.
+        if (mActingTab != null && mActingTab.getWebContents() != null) {
+            // TODO(crbug.com/595223129): Skip this when a BackgroundSession owns mActingTab.
+            OffscreenRenderingManager.getInstance().stopOffscreenRendering(mActingTab);
+        }
+        mActingTab = null;
     }
 
     @VisibleForTesting
     Intent createIntentForPauseResumeAction(@ActorTaskId int taskId, String actionName) {
-        Intent intent = new Intent(actionName).setPackage(mActivity.getPackageName());
+        Intent intent = new Intent(mActivity, ActorBroadcastReceiver.class).setAction(actionName);
 
         Profile profile = mProfileSupplier.get();
         if (profile != null) {
@@ -520,7 +563,8 @@ public class ActorPictureInPictureController
             ActorTask task = service.getCurrentActiveTask();
             if (task != null) {
                 mPipOverlayCoordinator.updateTitle(task.getTitle());
-                updatePipOverlayStatus(task.getState());
+                mPipOverlayCoordinator.updateStatus(task.getState());
+                updatePipState();
             }
         }
     }

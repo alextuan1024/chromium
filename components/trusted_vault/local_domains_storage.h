@@ -70,7 +70,9 @@ class LocalDomainsStorage : public StandaloneTrustedVaultStorage {
 
   // StandaloneTrustedVaultStorage implementation:
   void ReadDataFromDisk() override;
-  void ClearDataForUser(const GaiaId& gaia_id) override;
+  void BatchMutateStorage(base::FunctionRef<void()> mutator) override;
+  void ClearDomainDataForUser(const GaiaId& gaia_id,
+                              SecurityDomainId domain) override;
   void ClearDataForUnknownUsersOrMarkForDeletion(
       const base::flat_set<GaiaId>& known_gaia_ids,
       const std::optional<GaiaId>& primary_account_gaia_id) override;
@@ -181,6 +183,8 @@ class LocalDomainsStorage : public StandaloneTrustedVaultStorage {
            std::vector<crypto::ProcessBoundString>>
       vault_keys_;
   std::map<GaiaId, crypto::ProcessBoundString> physical_device_private_keys_;
+  int write_batch_depth_ = 0;
+  bool has_pending_write_ = false;
 };
 
 }  // namespace trusted_vault

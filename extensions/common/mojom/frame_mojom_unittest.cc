@@ -81,7 +81,6 @@ class TestFrameImpl : public mojom::LocalFrame, public mojom::LocalFrameHost {
                             mojom::ResponseWrapper::NewList(base::ListValue()),
                             std::string(), nullptr);
   }
-  void ResponseAck(const base::Uuid& request_uuid) override {}
   void WatchedPageChange(
       const std::vector<std::string>& css_selectors) override {}
   void DetailedConsoleMessageAdded(
@@ -123,6 +122,11 @@ class TestFrameImpl : public mojom::LocalFrame, public mojom::LocalFrameHost {
                         mojo::PendingAssociatedRemote<mojom::MessagePort> port,
                         mojo::PendingAssociatedReceiver<mojom::MessagePortHost>
                             port_host) override {}
+  void OpenChannelToDriver(
+      const PortId& port_id,
+      mojo::PendingAssociatedRemote<mojom::MessagePort> port,
+      mojo::PendingAssociatedReceiver<mojom::MessagePortHost> port_host)
+      override {}
 
  private:
   mojo::Receiver<mojom::LocalFrame> local_frame_receiver_;

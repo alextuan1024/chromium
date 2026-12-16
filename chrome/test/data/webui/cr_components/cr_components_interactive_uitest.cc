@@ -8,6 +8,7 @@
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/web_ui_mocha_browser_test.h"
 #include "chrome/test/base/web_ui_test_data_source.h"
+#include "chrome/test/data/webui/cr_components/composebox_test_webui_config.h"
 #include "components/history_clusters/core/features.h"
 #include "content/public/browser/web_ui_data_source.h"
 #include "content/public/browser/webui_config.h"
@@ -64,6 +65,24 @@ IN_PROC_BROWSER_TEST_F(CrComponentsFocusTest, CrShortcutInput) {
 IN_PROC_BROWSER_TEST_F(CrComponentsFocusTest, ComposeboxAimButton) {
   RunTest("cr_components/composebox/composebox_aim_button_test.js",
           "runMochaSuite('ComposeboxAimButtonFocusTest')");
+}
+
+IN_PROC_BROWSER_TEST_F(CrComponentsFocusTest, ContextualActionMenu) {
+  auto config = RegisterComposeboxTestConfig();
+  RunTest("cr_components/composebox/contextual_action_menu_test.js",
+          "mocha.run()");
+}
+
+IN_PROC_BROWSER_TEST_F(CrComponentsFocusTest, ContextualEntrypointAndMenu) {
+  auto config = RegisterComposeboxTestConfig();
+  RunTest("cr_components/composebox/contextual_entrypoint_and_menu_test.js",
+          "runMochaSuite('ContextualEntrypointAndMenuFocusTest')");
+}
+
+IN_PROC_BROWSER_TEST_F(CrComponentsFocusTest, ThemeColor) {
+  set_test_loader_host(chrome::kChromeUICustomizeChromeSidePanelHost);
+  RunTest("cr_components/theme_color_picker/theme_color_test.js",
+          "runMochaSuite('CrComponentsThemeColorFocusTest')");
 }
 
 class CrComponentsHistoryClustersFocusTest : public WebUIMochaFocusTest {

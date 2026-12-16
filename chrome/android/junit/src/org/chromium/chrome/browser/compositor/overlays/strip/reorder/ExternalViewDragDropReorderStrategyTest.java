@@ -287,10 +287,7 @@ public class ExternalViewDragDropReorderStrategyTest extends ReorderStrategyTest
         setupDragDropState(/* isGroupDrag= */ true);
 
         // Group tabs.
-        mockTabGroup(
-                GROUP_ID1,
-                mModel.getTabById(INTERACTING_VIEW_ID),
-                mModel.getTabById(TAB_ID2));
+        mockTabGroup(GROUP_ID1, mModel.getTabById(INTERACTING_VIEW_ID), mModel.getTabById(TAB_ID2));
         float initialBottomIndicatorWidth = mInteractingGroupTitle.getBottomIndicatorWidth();
 
         // Start reorder to set interacting view - bottom indicator width should be 0 for
@@ -390,7 +387,7 @@ public class ExternalViewDragDropReorderStrategyTest extends ReorderStrategyTest
         verify(mModel)
                 .mergeListOfTabsToExistingGroup(
                         mTabListCaptor.capture(),
-                        eq(TabGroupId.fromRawToken(GROUP_ID1)),
+                        eq(GROUP_ID1),
                         eq(expectedMergeIndex),
                         eq(TabGroupMergeNotificationType.DONT_NOTIFY));
         List<Tab> mergedTabs = mTabListCaptor.getValue();
@@ -497,7 +494,7 @@ public class ExternalViewDragDropReorderStrategyTest extends ReorderStrategyTest
                     new TabGroupMetadata(
                             /* selectedTabId= */ INTERACTING_VIEW_ID,
                             /* sourceWindowId= */ 1,
-                            /* tabGroupId= */ new Token(2L, 2L),
+                            /* tabGroupId= */ TabGroupId.generateNew(),
                             /* tabIdsToUrls= */ new ArrayList<>(),
                             /* tabGroupColor= */ 0,
                             /* tabGroupTitle= */ "Collaboration Group",

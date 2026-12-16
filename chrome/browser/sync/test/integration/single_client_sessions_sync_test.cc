@@ -352,6 +352,8 @@ IN_PROC_BROWSER_TEST_P(SingleClientSessionsSyncTest, PRE_SessionStartTime) {
       embedded_test_server()->GetURL("www.host1.com", "/sync/simple.html");
   NavigateTab(0, url);
   WaitForURLOnServer(url);
+  // Wait for final tab updates to commit so the tab node is freed on restart.
+  ASSERT_TRUE(CommittedAllNudgedChangesChecker(GetSyncService(0)).Wait());
 
   // Ensure the session start time was properly populated in the header.
   std::vector<sync_pb::SyncEntity> entities =
@@ -424,6 +426,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSessionsSyncTest, UpdateSessionTag) {
   // Note: The only tab that exists is an NTP, which is not interesting and thus
   // not uploaded. So the only SESSIONS entity on the server is now a header.
   ASSERT_TRUE(SessionEntitiesChecker(
+                  GetFakeServer(),
                   UnorderedElementsAre(SessionHeader(first_cache_guid)))
                   .Wait());
 
@@ -442,6 +445,7 @@ IN_PROC_BROWSER_TEST_P(SingleClientSessionsSyncTest, UpdateSessionTag) {
 
   // Ensure that a session header with the new cache GUID was uploaded.
   EXPECT_TRUE(SessionEntitiesChecker(
+                  GetFakeServer(),
                   UnorderedElementsAre(SessionHeader(first_cache_guid),
                                        SessionHeader(second_cache_guid)))
                   .Wait());

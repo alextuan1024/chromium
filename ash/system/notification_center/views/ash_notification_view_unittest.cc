@@ -46,6 +46,7 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/data_transfer_policy/mock_data_transfer_policy_controller.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/compositor/compositor.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/test/layer_animation_stopped_waiter.h"
 #include "ui/compositor/test/test_utils.h"
@@ -68,6 +69,7 @@
 #include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/button/label_button.h"
 #include "ui/views/controls/label.h"
+#include "ui/views/controls/progress_bar.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/layout/layout_types.h"
 #include "ui/views/test/button_test_api.h"
@@ -396,8 +398,7 @@ class AshNotificationViewTestBase : public AshTestBase,
     return static_cast<AshNotificationView*>(
         view->grouped_notifications_container_->children().front());
   }
-  std::vector<raw_ptr<views::View, DanglingUntriaged>> GetChildNotifications(
-      AshNotificationView* view) {
+  views::View::Views GetChildNotifications(AshNotificationView* view) {
     return view->grouped_notifications_container_->children();
   }
   views::View* GetMainView(AshNotificationView* view) {

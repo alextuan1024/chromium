@@ -14,7 +14,6 @@
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/containers/flat_map.h"
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/functional/function_ref.h"
@@ -48,12 +47,11 @@
 #include "components/services/app_service/public/cpp/share_target.h"
 #include "components/webapps/browser/installable/installable_evaluator.h"
 #include "components/webapps/browser/installable/installable_metrics.h"
-#include "content/public/browser/web_contents.h"
 #include "net/base/schemeful_site.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/manifest/manifest.h"
 #include "third_party/blink/public/common/manifest/manifest_icon_selector.h"
 #include "third_party/blink/public/common/safe_url_pattern.h"
+#include "third_party/blink/public/common/scheme_registry.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
 #include "third_party/blink/public/mojom/manifest/manifest_migration_behavior.mojom.h"
@@ -61,6 +59,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace web_app {
 
@@ -616,7 +615,7 @@ ManifestToWebAppInstallInfoJob::CreateAndStart(
     WebAppDataRetriever& data_retriever,
     bool background_installation,
     webapps::WebappInstallSource install_source,
-    base::WeakPtr<content::WebContents> web_contents,
+    base::WeakPtr<content::Page> page,
     base::FunctionRef<void(IconUrlSizeSet&)> icon_url_modifications,
     base::DictValue& debug_data,
     WebAppInstallInfoCreationCallback creation_callback,
@@ -626,25 +625,29 @@ ManifestToWebAppInstallInfoJob::CreateAndStart(
       manifest, data_retriever, background_installation, install_source,
       debug_data, std::move(creation_callback), options,
       std::move(fallback_info)));
-  job->Start(web_contents, icon_url_modifications);
+  job->Start(std::move(page), icon_url_modifications);
   return job;
 }
 
 void ManifestToWebAppInstallInfoJob::FetchIcons(
     WebAppInstallInfo& install_info,
-    content::WebContents& web_contents,
+    base::WeakPtr<content::Page> page,
     base::OnceClosure callback,
     std::optional<base::FunctionRef<void(IconUrlSizeSet&)>>
         icon_url_modifications,
     IconUrlExtractionOptions icon_url_options) {
   CHECK(creation_callback_.is_null());
   CHECK(options_.defer_icon_fetching);
-  install_info_for_icon_fetch_ = &install_info;
   // The final callback will be called with a blank unique ptr, that is fine and
   // we ignore it.
   creation_callback_ =
       base::IgnoreArgs<std::unique_ptr<WebAppInstallInfo>>(std::move(callback));
-  FetchIconsInternal(web_contents, icon_url_modifications, icon_url_options);
+  if (!GetLivePrimaryWebContents(page)) {
+    PostPrimaryPageChangedFailure();
+    return;
+  }
+  install_info_for_icon_fetch_ = &install_info;
+  FetchIconsInternal(std::move(page), icon_url_modifications, icon_url_options);
 }
 
 IconsDownloadedResult ManifestToWebAppInstallInfoJob::icon_download_result()
@@ -692,15 +695,12 @@ WebAppInstallInfo& ManifestToWebAppInstallInfoJob::install_info() {
 }
 
 void ManifestToWebAppInstallInfoJob::Start(
-    base::WeakPtr<content::WebContents> web_contents,
+    base::WeakPtr<content::Page> page,
     base::FunctionRef<void(IconUrlSizeSet&)> icon_url_modifications) {
-  // Exit early if the web contents is being destroyed.
-  if (!web_contents || web_contents->IsBeingDestroyed()) {
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            &ManifestToWebAppInstallInfoJob::CompleteJobAndRunCallback,
-            weak_ptr_factory_.GetWeakPtr()));
+  // Exit early if the page is no longer primary or its WebContents is shutting
+  // down.
+  if (!GetLivePrimaryWebContents(page)) {
+    PostPrimaryPageChangedFailure();
     return;
   }
 
@@ -729,12 +729,21 @@ void ManifestToWebAppInstallInfoJob::Start(
             weak_ptr_factory_.GetWeakPtr()));
     return;
   }
-  FetchIconsInternal(*web_contents, icon_url_modifications,
+  FetchIconsInternal(std::move(page), icon_url_modifications,
                      IconUrlExtractionOptions());
 }
 
+void ManifestToWebAppInstallInfoJob::PostPrimaryPageChangedFailure() {
+  icon_fetch_result_ = IconsDownloadedResult::kPrimaryPageChanged;
+  debug_data_->Set("icon_download_result", base::ToString(icon_fetch_result_));
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ManifestToWebAppInstallInfoJob::CompleteJobAndRunCallback,
+                     weak_ptr_factory_.GetWeakPtr()));
+}
+
 void ManifestToWebAppInstallInfoJob::FetchIconsInternal(
-    content::WebContents& web_contents,
+    base::WeakPtr<content::Page> page,
     std::optional<base::FunctionRef<void(IconUrlSizeSet&)>>
         icon_url_modifications,
     IconUrlExtractionOptions icon_url_options) {
@@ -769,8 +778,10 @@ void ManifestToWebAppInstallInfoJob::FetchIconsInternal(
   }
 
   data_retriever_->GetIcons(
-      &web_contents, icon_urls_to_download, options_.download_page_favicons,
-      options_.fail_all_if_any_fail,
+      std::move(page), icon_urls_to_download,
+      IconDownloaderOptions{
+          .download_page_favicons = options_.download_page_favicons,
+          .fail_all_if_any_fail = options_.fail_all_if_any_fail},
       base::BindOnce(
           &ManifestToWebAppInstallInfoJob::OnIconsFetchedGetInstallInfo,
           weak_ptr_factory_.GetWeakPtr()));
@@ -809,7 +820,8 @@ void ManifestToWebAppInstallInfoJob::ParseManifestAndPopulateInfo() {
   }
   for (const auto& override_item : manifest_.display_override()) {
     if (override_item.display() == DisplayMode::kUnframed) {
-      if (base::FeatureList::IsEnabled(blink::features::kUnframedIwa)) {
+      if (blink::CommonSchemeRegistry::IsIsolatedAppScheme(
+              manifest_.GetOrigin().scheme())) {
         install_info().display_override.push_back(
             DisplayOverride::CreateUnframed(override_item.url_patterns()));
       }
@@ -851,14 +863,6 @@ void ManifestToWebAppInstallInfoJob::ParseManifestAndPopulateInfo() {
   GURL inferred_scope = install_info().scope.is_valid()
                             ? install_info().scope
                             : install_info().start_url().GetWithoutFilename();
-  if (base::FeatureList::IsEnabled(
-          blink::features::kWebAppManifestLockScreen) &&
-      manifest_.lock_screen() &&
-      manifest_.lock_screen()->start_url.is_valid() &&
-      IsInScope(manifest_.lock_screen()->start_url, inferred_scope)) {
-    install_info().lock_screen_start_url = manifest_.lock_screen()->start_url;
-  }
-
   if (manifest_.note_taking() &&
       manifest_.note_taking()->new_note_url.is_valid() &&
       IsInScope(manifest_.note_taking()->new_note_url, inferred_scope)) {
@@ -931,20 +935,22 @@ void ManifestToWebAppInstallInfoJob::OnIconsFetchedGetInstallInfo(
     RecordIconUpdateMetrics(result, icons_map, icons_http_results);
   }
 
-  // Bypass populating product icons, even generated ones, if icons have not
-  // been downloaded.
-  PopulateProductIcons(&install_info(), &icons_map);
-  if (install_info().is_generated_icon) {
-    debug_data_->Set("is_generated_icon", true);
-  }
-  if (options_.use_manifest_icons_as_trusted) {
-    install_info().trusted_icon_bitmaps.any = install_info().icon_bitmaps.any;
-    install_info().trusted_icon_bitmaps.maskable =
-        install_info().icon_bitmaps.maskable;
+  if (result == IconsDownloadedResult::kPrimaryPageChanged) {
+    install_info_.reset();
   } else {
-    PopulateTrustedIconBitmaps(install_info(), icons_map);
+    PopulateProductIcons(&install_info(), &icons_map);
+    if (install_info().is_generated_icon) {
+      debug_data_->Set("is_generated_icon", true);
+    }
+    if (options_.use_manifest_icons_as_trusted) {
+      install_info().trusted_icon_bitmaps.any = install_info().icon_bitmaps.any;
+      install_info().trusted_icon_bitmaps.maskable =
+          install_info().icon_bitmaps.maskable;
+    } else {
+      PopulateTrustedIconBitmaps(install_info(), icons_map);
+    }
+    PopulateOtherIcons(&install_info(), icons_map);
   }
-  PopulateOtherIcons(&install_info(), icons_map);
   RecordDownloadedIconsResultAndHttpStatusCodes(result, icons_http_results);
 
   base::DictValue icon_errors =

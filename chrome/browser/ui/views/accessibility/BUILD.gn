@@ -64,7 +64,6 @@ source_set("impl") {
     deps += [
       "//chrome/browser/ui:accessibility_util",
       "//chrome/browser/ui:browser_window_header",
-      "//chrome/browser/ui/waap:manager",
     ]
   }
 
@@ -138,6 +137,7 @@ if (!is_android) {
       "//components/prefs",
       "//components/prefs:test_support",
       "//content/test:test_support",
+      "//media",
       "//testing/gmock",
       "//testing/gtest",
       "//ui/base:test_support",
@@ -166,11 +166,16 @@ if (!is_android) {
     }
 
     if (is_win) {
-      sources += [ "tab_strip_dump_accessibility_events_browsertest.cc" ]
+      sources += [
+        "tab_strip_dump_accessibility_events_browsertest.cc",
+        "uia_accessibility_event_waiter_browsertest.cc",
+      ]
       deps += [
+        ":uia_test_support",
         "//chrome/browser/ui:browser_tabstrip",
         "//chrome/browser/ui/tabs:features",
       ]
+      libs = [ "uiautomationcore.lib" ]
     }
   }
 
@@ -194,7 +199,10 @@ if (!is_android) {
         "//components/live_caption:constants",
         "//components/on_device_translation/buildflags",
         "//components/soda",
+        "//content/test:test_support",
+        "//media",
         "//ui/views:test_support",
+        "//url",
       ]
 
       if (enable_on_device_translation) {
@@ -216,10 +224,7 @@ if (!is_android) {
       if (use_atk) {
         sources += [ "browser_accessibility_uitest_auralinux.cc" ]
         configs += [ "//build/config/linux/atk" ]
-        deps += [
-          "//chrome/browser/devtools:test_support",
-          "//content/test:test_support",
-        ]
+        deps += [ "//chrome/browser/devtools:test_support" ]
       }
     }
   }
@@ -235,6 +240,7 @@ if (is_win) {
     ]
     deps = [
       "//base",
+      "//base/test:test_support",
       "//ui/accessibility",
       "//ui/views",
     ]

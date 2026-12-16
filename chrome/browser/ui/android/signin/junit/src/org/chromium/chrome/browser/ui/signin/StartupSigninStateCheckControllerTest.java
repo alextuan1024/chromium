@@ -116,7 +116,7 @@ public class StartupSigninStateCheckControllerTest {
         verify(mDisclaimerController)
                 .show(
                         eq(mIdentityManager),
-                        eq(TestAccounts.MANAGED_ACCOUNT),
+                        eq(TestAccounts.MANAGED_ACCOUNT.getId()),
                         eq(ShownOn.SIGNIN_STATE_RECOVERY),
                         mListenerCaptor.capture());
         return mListenerCaptor.getValue();
@@ -335,6 +335,24 @@ public class StartupSigninStateCheckControllerTest {
                         eq(TestAccounts.MANAGED_ACCOUNT),
                         mIsAccountManagedCallbackCaptor.capture());
         mController.onDestroy();
+        mIsAccountManagedCallbackCaptor.getValue().onResult(true);
+
+        verify(mDisclaimerController, never()).show(any(), any(), anyInt(), any());
+        verify(mModalDialogManager, never()).showDialog(any(), anyInt());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_NEW_MANAGEMENT_NOTICE)
+    public void testSignedOutBeforeManagedStatusFetched_doesNotShowDisclaimer() {
+        when(mIdentityManager.getPrimaryAccountInfo()).thenReturn(TestAccounts.MANAGED_ACCOUNT);
+        when(mSigninManager.getUserAcceptedAccountManagement()).thenReturn(false);
+
+        mController.onFinishNativeInitialization();
+        verify(mSigninManager)
+                .isAccountManaged(
+                        eq(TestAccounts.MANAGED_ACCOUNT),
+                        mIsAccountManagedCallbackCaptor.capture());
+        simulateSignOut();
         mIsAccountManagedCallbackCaptor.getValue().onResult(true);
 
         verify(mDisclaimerController, never()).show(any(), any(), anyInt(), any());

@@ -15,8 +15,9 @@ namespace android_webview {
 // which files have read / write access.
 // All these methods must always be called on the UI thread.
 //
-// This implementation allows read and write to all files, with a blocklist for
-// files that are internal to the chromium engine.
+// There is a blocklist for files that are internal to the chromium engine.
+// Access to files that are requested programmatically via web APIs without
+// user/app involvement are denied.
 //
 // In WebView, all files are opened via WebChromeClient#onFileChooser() which
 // is where the hosting app can filter any files that they do not want to allow
@@ -74,8 +75,8 @@ class AwFileSystemAccessPermissionContext
                         const content::PathInfo& new_path) override;
   void NotifyEntryModified(const url::Origin& origin,
                            const content::PathInfo& path) override;
-  void NotifyEntryRemoved(const url::Origin& origin,
-                          const content::PathInfo& path) override;
+  void NotifyEntryRemovalAttempted(const url::Origin& origin,
+                                   const content::PathInfo& path) override;
   void OnFileCreatedFromShowSaveFilePicker(
       const GURL& file_picker_binding_context,
       const storage::FileSystemURL& url) override;

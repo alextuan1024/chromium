@@ -10,6 +10,7 @@
 #import "ios/chrome/browser/authentication/test/signin_matchers.h"
 #import "ios/chrome/browser/authentication/ui_bundled/signin/signin_constants.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
+#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
 #import "ios/chrome/browser/signin/model/test_constants.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -19,6 +20,7 @@
 #import "ios/chrome/test/earl_grey/chrome_test_case.h"
 #import "ios/testing/earl_grey/earl_grey_test.h"
 #import "net/test/embedded_test_server/embedded_test_server.h"
+#import "url/gurl.h"
 
 // ConsistencyPromoSigninCoordinator EarlGrey tests.
 // Note: Since those tests are not using real identities, it is not possible
@@ -59,7 +61,8 @@
   [SigninEarlGrey addFakeIdentity:fakeIdentity];
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
   const GURL url = self.testServer->GetURL("/echo");
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
   [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
   [[EarlGrey selectElementWithMatcher:chrome_test_util::
                                           ConsistencySigninSkipButtonMatcher()]
@@ -74,7 +77,8 @@
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
   const GURL url = self.testServer->GetURL("/echo");
 
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
 
   [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
 }
@@ -92,7 +96,8 @@
   // Show the web sign-in consistency dialog for the last time.
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
   const GURL url = self.testServer->GetURL("/echo");
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
   [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
   [[EarlGrey selectElementWithMatcher:chrome_test_util::
                                           ConsistencySigninSkipButtonMatcher()]
@@ -103,7 +108,8 @@
       [ChromeEarlGrey userIntegerPref:prefs::kSigninWebSignDismissalCount],
       @"Dismissal count should be increased to the max value");
   // Asks for the web sign-in consistency that should not succeed.
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
   [SigninEarlGreyUI verifyWebSigninIsVisible:NO];
   GREYAssertEqual(
       kDefaultWebSignInDismissalCount,
@@ -119,7 +125,8 @@
   [SigninEarlGrey addFakeIdentity:fakeIdentity];
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
   const GURL url = self.testServer->GetURL("/echo");
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
   [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
   [[EarlGrey selectElementWithMatcher:
                  chrome_test_util::ConsistencySigninPrimaryButtonMatcher()]
@@ -149,7 +156,8 @@
   [SigninEarlGrey addFakeIdentity:fakeIdentity];
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
   const GURL url = self.testServer->GetURL("/echo");
-  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url];
+  [SigninEarlGrey triggerConsistencyPromoSigninDialogWithURL:url
+                                              prefilledEmail:nil];
   [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
   [[EarlGrey selectElementWithMatcher:
                  chrome_test_util::ConsistencySigninPrimaryButtonMatcher()]
@@ -304,6 +312,46 @@
       performAction:grey_tap()];
   [SigninEarlGreyUI verifyWebSigninIsVisible:NO];
   [SigninEarlGrey verifySignedInWithFakeIdentity:fakeIdentity1];
+}
+
+// Tests that when multiple accounts are on the device and `prefilledEmail`
+// matches the second account, that account is pre-selected in the web sign-in
+// bottom sheet.
+- (void)testPrefilledAccountSelected {
+  FakeSystemIdentity* fakeIdentity1 = [FakeSystemIdentity fakeIdentity1];
+  FakeSystemIdentity* fakeIdentity2 = [FakeSystemIdentity fakeIdentity2];
+  [SigninEarlGrey addFakeIdentity:fakeIdentity1];
+  [SigninEarlGrey addFakeIdentity:fakeIdentity2];
+  GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
+  const GURL url = self.testServer->GetURL("/echo");
+
+  [SigninEarlGrey
+      triggerConsistencyPromoSigninDialogWithURL:url
+                                  prefilledEmail:fakeIdentity2.userEmail];
+
+  [SigninEarlGreyUI verifyWebSigninIsVisible:YES];
+  [[EarlGrey
+      selectElementWithMatcher:chrome_test_util::AccountChooserButtonMatcher(
+                                   fakeIdentity2)]
+      assertWithMatcher:grey_sufficientlyVisible()];
+}
+
+@end
+
+// Subclasses `ConsistencyPromoSigninCoordinatorTestCase` so every inherited
+// test runs with `kConsistencySigninFormSheet` enabled.
+// TODO(crbug.com/454848037): Remove this subclass once
+// `kConsistencySigninFormSheet` is enabled by default and cleaned up.
+@interface ConsistencyPromoSigninCoordinatorFormSheetTestCase
+    : ConsistencyPromoSigninCoordinatorTestCase
+@end
+
+@implementation ConsistencyPromoSigninCoordinatorFormSheetTestCase
+
+- (AppLaunchConfiguration)appConfigurationForTestCase {
+  AppLaunchConfiguration config = [super appConfigurationForTestCase];
+  config.features_enabled.push_back(kConsistencySigninFormSheet);
+  return config;
 }
 
 @end

@@ -4,10 +4,14 @@
 
 #include "services/on_device_model/fake/fake_chrome_ml_api.h"
 
+#include <atomic>
+
 #include "base/check.h"
 #include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/logging.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -142,6 +146,36 @@ size_t TokenizeBytes(const void* user_data,
 // all of these unittests use context_usage by default.
 bool g_calculate_tokens_decoded = false;
 
+struct FakeToolCallsOverride {
+  std::vector<FakeToolCallBatch> batches;
+};
+
+struct FakeToolCallsOverrideState {
+  base::Lock lock;
+  std::optional<FakeToolCallsOverride> override GUARDED_BY(lock);
+};
+
+FakeToolCallsOverrideState& GetFakeToolCallsOverrideState() {
+  static base::NoDestructor<FakeToolCallsOverrideState> state;
+  return *state;
+}
+
+std::optional<FakeToolCallsOverride> GetFakeToolCallsOverride() {
+  auto& state = GetFakeToolCallsOverrideState();
+  base::AutoLock auto_lock(state.lock);
+  return state.override;
+}
+
+std::vector<FakeToolCallBatch> WrapBatches(
+    std::vector<std::vector<FakeToolCall>> batches) {
+  std::vector<FakeToolCallBatch> wrapped;
+  wrapped.reserve(batches.size());
+  for (auto& batch : batches) {
+    wrapped.emplace_back(std::move(batch));
+  }
+  return wrapped;
+}
+
 }  // namespace
 
 void InitDawnProcs(const DawnProcTable& procs) {}
@@ -178,6 +212,15 @@ struct FakeModelInstance {
   std::string mtp_drafter_program_cache_data;
 };
 
+struct ToolCallIdCounter
+    : public base::RefCountedThreadSafe<ToolCallIdCounter> {
+  std::atomic<int> next{1};
+
+ private:
+  friend class base::RefCountedThreadSafe<ToolCallIdCounter>;
+  ~ToolCallIdCounter() = default;
+};
+
 struct FakeSessionInstance {
   raw_ptr<FakeModelInstance> model_instance;
   std::string adaptation_data;
@@ -191,8 +234,11 @@ struct FakeSessionInstance {
   bool allow_speculative_decoding = false;
   // Whether tool declarations have been appended in a system prompt.
   bool has_tool_declarations = false;
-  // Whether tool calls have been emitted and tool responses are expected.
-  bool awaiting_tool_responses = false;
+  // Monotonically increasing suffix shared across session clones so
+  // multi-turn generations (including when `add_output_tokens_to_context` is
+  // false) and cloned sessions do not reuse `kFakeToolCallId`.
+  scoped_refptr<ToolCallIdCounter> next_tool_call_id =
+      base::MakeRefCounted<ToolCallIdCounter>();
 };
 
 struct FakeCancelInstance {
@@ -282,7 +328,7 @@ ChromeMLSession CloneSession(ChromeMLSession session) {
       .temperature = instance->temperature,
       .allow_speculative_decoding = instance->allow_speculative_decoding,
       .has_tool_declarations = instance->has_tool_declarations,
-      .awaiting_tool_responses = instance->awaiting_tool_responses,
+      .next_tool_call_id = instance->next_tool_call_id,
   });
 }
 
@@ -297,6 +343,7 @@ bool SessionAppend(ChromeMLSession session,
   auto* instance = reinterpret_cast<FakeSessionInstance*>(session);
   std::string text;
   bool in_system_prompt = false;
+  bool has_invalid_tool = false;
   for (size_t i = 0; i < options->input_size; i++) {
     // SAFETY: `options->input_size` describes how big `options->input` is.
     const ml::InputPiece& piece = UNSAFE_BUFFERS(options->input[i]);
@@ -309,8 +356,10 @@ bool SessionAppend(ChromeMLSession session,
             [&](const ml::AudioBuffer&) {
               CHECK(instance->enable_audio_input);
             },
-            [&](const ml::ToolDeclaration&) {
-              if (in_system_prompt) {
+            [&](const ml::ToolDeclaration& decl) {
+              if (decl.name == kFakeInvalidToolName) {
+                has_invalid_tool = true;
+              } else if (in_system_prompt) {
                 instance->has_tool_declarations = true;
               } else {
                 LOG(WARNING)
@@ -318,14 +367,16 @@ bool SessionAppend(ChromeMLSession session,
               }
             },
             [](const ml::ToolCall&) {},
-            [&](const ml::ToolResponse&) {
-              instance->awaiting_tool_responses = false;
-            },
+            [](const ml::ToolResponse&) {},
             [](const std::string&) {},
             [](bool) {},
         },
         piece);
     text += PieceToString(piece);
+  }
+  if (has_invalid_tool) {
+    // Fail without calling `context_saved_fn`, see `ChromeMLAPI`.
+    return false;
   }
   if (options->max_tokens < text.size()) {
     text.resize(options->max_tokens);
@@ -418,11 +469,40 @@ bool SessionGenerate(ChromeMLSession session,
     g_constraint_fns.Delete(options->constraint);
   }
 
-  // Simulate tool calls when tool declarations were appended.
+  // Simulate tool calls when configured by tests or when tool declarations
+  // were appended.
+  if (auto override = GetFakeToolCallsOverride();
+      override.has_value() && instance->has_tool_declarations) {
+    for (const auto& batch : override->batches) {
+      std::vector<ChromeMLToolCall> c_calls;
+      c_calls.reserve(batch.tool_calls.size());
+      for (const auto& tc : batch.tool_calls) {
+        c_calls.push_back(ChromeMLToolCall{
+            .call_id = tc.call_id.c_str(),
+            .name = tc.name.c_str(),
+            .arguments_json = tc.arguments_json.c_str(),
+        });
+      }
+      ChromeMLExecutionOutput tool_output = {};
+      tool_output.status = ChromeMLExecutionStatus::kInProgress;
+      tool_output.text = batch.text ? batch.text->c_str() : nullptr;
+      tool_output.thought = batch.thought ? batch.thought->c_str() : nullptr;
+      tool_output.tool_calls = c_calls.empty() ? nullptr : c_calls.data();
+      tool_output.tool_calls_size = c_calls.size();
+      (*options->output_fn)(&tool_output);
+    }
+    OutputChunk("");
+    return true;
+  }
+
   if (instance->has_tool_declarations) {
-    instance->awaiting_tool_responses = true;
+    const int call_number = instance->next_tool_call_id->next.fetch_add(1);
+    std::string call_id =
+        call_number == 1
+            ? std::string(kFakeToolCallId)
+            : base::StrCat({"fake_call_", base::NumberToString(call_number)});
     ChromeMLToolCall fake_call = {
-        .call_id = kFakeToolCallId,
+        .call_id = call_id.c_str(),
         .name = kFakeToolName,
         .arguments_json = R"({"arg":"value"})",
     };
@@ -580,6 +660,8 @@ void DestroyGpuDelegate(TfLiteDelegate* delegate) {}
 struct FakeASRStream {
   ChromeMLASRStreamOutputFn output_fn;
   std::string polisher_data;
+  bool received_audio = false;
+  bool ended = false;
 };
 
 struct LastAsrStreamOptionsState {
@@ -627,6 +709,10 @@ ChromeMLASRStream ASRCreateStream(ChromeMLSession session,
 void ASRAddAudioChunk(ChromeMLASRStream stream, ml::AudioBuffer* audio_buffer) {
   auto* fake_stream = reinterpret_cast<FakeASRStream*>(stream);
   CHECK(fake_stream);
+  if (fake_stream->ended) {
+    return;
+  }
+  fake_stream->received_audio = true;
   if (fake_stream->output_fn) {
     std::string transcript_str(kFakeAsrTranscript);
     if (!fake_stream->polisher_data.empty()) {
@@ -646,6 +732,28 @@ void ASRAddAudioChunk(ChromeMLASRStream stream, ml::AudioBuffer* audio_buffer) {
 
 void ASRDestroyStream(ChromeMLASRStream stream) {
   delete reinterpret_cast<FakeASRStream*>(stream);
+}
+
+void ASREndStream(ChromeMLASRStream stream) {
+  auto* fake_stream = reinterpret_cast<FakeASRStream*>(stream);
+  CHECK(fake_stream);
+  if (fake_stream->ended) {
+    return;
+  }
+  fake_stream->ended = true;
+  // Emit a final result for the "remaining" audio, if there was any audio.
+  if (fake_stream->output_fn && fake_stream->received_audio) {
+    std::string transcript_str(kFakeAsrEndOfStreamTranscript);
+    if (!fake_stream->polisher_data.empty()) {
+      transcript_str += " (Polisher: " + fake_stream->polisher_data + ")";
+    }
+    ChromeMLASRStreamOutput output;
+    output.push_back(ChromeMLASRStreamOutputTranscript{
+        .transcript = transcript_str.c_str(),
+        .is_final = true,
+    });
+    fake_stream->output_fn(output);
+  }
 }
 
 const ChromeMLAPI g_api = {
@@ -681,6 +789,7 @@ const ChromeMLAPI g_api = {
             .CreateStream = &ASRCreateStream,
             .AddAudioChunk = &ASRAddAudioChunk,
             .DestroyStream = &ASRDestroyStream,
+            .EndStream = &ASREndStream,
         },
 };
 
@@ -703,6 +812,51 @@ void ResetLastAsrStreamOptionsForTesting() {
 
 base::AutoReset<bool> EnableCalculateTokensDecodedForTesting() {
   return {&g_calculate_tokens_decoded, true};
+}
+
+FakeToolCall::FakeToolCall() = default;
+FakeToolCall::FakeToolCall(std::string call_id,
+                           std::string name,
+                           std::string arguments_json)
+    : call_id(std::move(call_id)),
+      name(std::move(name)),
+      arguments_json(std::move(arguments_json)) {}
+FakeToolCall::FakeToolCall(const FakeToolCall&) = default;
+FakeToolCall::FakeToolCall(FakeToolCall&&) = default;
+FakeToolCall& FakeToolCall::operator=(const FakeToolCall&) = default;
+FakeToolCall& FakeToolCall::operator=(FakeToolCall&&) = default;
+FakeToolCall::~FakeToolCall() = default;
+
+FakeToolCallBatch::FakeToolCallBatch() = default;
+FakeToolCallBatch::FakeToolCallBatch(std::vector<FakeToolCall> tool_calls,
+                                     std::optional<std::string> text,
+                                     std::optional<std::string> thought)
+    : tool_calls(std::move(tool_calls)),
+      text(std::move(text)),
+      thought(std::move(thought)) {}
+FakeToolCallBatch::FakeToolCallBatch(const FakeToolCallBatch&) = default;
+FakeToolCallBatch::FakeToolCallBatch(FakeToolCallBatch&&) = default;
+FakeToolCallBatch& FakeToolCallBatch::operator=(const FakeToolCallBatch&) =
+    default;
+FakeToolCallBatch& FakeToolCallBatch::operator=(FakeToolCallBatch&&) = default;
+FakeToolCallBatch::~FakeToolCallBatch() = default;
+
+ScopedFakeToolCalls::ScopedFakeToolCalls(
+    std::vector<std::vector<FakeToolCall>> batches)
+    : ScopedFakeToolCalls(WrapBatches(std::move(batches))) {}
+
+ScopedFakeToolCalls::ScopedFakeToolCalls(
+    std::vector<FakeToolCallBatch> batches) {
+  auto& state = GetFakeToolCallsOverrideState();
+  base::AutoLock auto_lock(state.lock);
+  CHECK(!state.override.has_value());
+  state.override = FakeToolCallsOverride{.batches = std::move(batches)};
+}
+
+ScopedFakeToolCalls::~ScopedFakeToolCalls() {
+  auto& state = GetFakeToolCallsOverrideState();
+  base::AutoLock auto_lock(state.lock);
+  state.override.reset();
 }
 
 }  // namespace fake_ml

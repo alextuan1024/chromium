@@ -9,8 +9,10 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "base/byte_size.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ref_counted.h"
@@ -26,6 +28,7 @@
 #include "third_party/blink/public/mojom/blob/blob_url_store.mojom.h"
 
 namespace base {
+class RefCountedMemory;
 class TaskRunner;
 }
 
@@ -33,6 +36,7 @@ namespace storage {
 class BlobStorageContext;
 class FileSystemContext;
 class FileSystemURL;
+class ScopedFile;
 namespace mojom {
 class BlobStorageContext;
 }
@@ -75,9 +79,19 @@ class CONTENT_EXPORT ChromeBlobStorageContext
   void BindMojoContext(
       mojo::PendingReceiver<storage::mojom::BlobStorageContext> receiver);
 
-  // Returns a NULL scoped_ptr on failure.
+  // `data` must be non-null and must not be mutated after calling this method.
+  // Always returns a non-null BlobHandle, though the underlying blob may be
+  // broken (e.g., if quota is exceeded).
   std::unique_ptr<BlobHandle> CreateMemoryBackedBlob(
-      base::span<const uint8_t> data,
+      scoped_refptr<base::RefCountedMemory> data,
+      const std::string& content_type);
+
+  // Takes ownership of `file`, retaining it while the blob's file data is
+  // referenced. `file` must be non-null (have a non-empty name) and a non-zero
+  // size. Returns nullptr on failure.
+  std::unique_ptr<BlobHandle> CreateTempFileBackedBlob(
+      storage::ScopedFile file,
+      base::ByteSize size,
       const std::string& content_type);
 
   // Creates a FileSystem File blob accessible by the renderer via the blob
@@ -92,7 +106,7 @@ class CONTENT_EXPORT ChromeBlobStorageContext
       const storage::FileSystemURL& url,
       const std::string& blob_uuid,
       const std::string& content_type,
-      const uint64_t file_size,
+      std::optional<base::ByteSize> file_size,
       const base::Time& file_modification_time,
       file_access::ScopedFileAccessDelegate::RequestFilesAccessIOCallback
           file_access);
@@ -105,7 +119,7 @@ class CONTENT_EXPORT ChromeBlobStorageContext
       const storage::FileSystemURL& url,
       const std::string& blob_uuid,
       const std::string& content_type,
-      const uint64_t file_size,
+      std::optional<base::ByteSize> file_size,
       const base::Time& file_modification_time);
 
   // Returns a SharedURLLoaderFactory capable of creating URLLoaders for exactly
@@ -130,11 +144,6 @@ class CONTENT_EXPORT ChromeBlobStorageContext
   static scoped_refptr<network::SharedURLLoaderFactory> URLLoaderFactoryForUrl(
       StoragePartition* storage_partition,
       const GURL& url);
-
-  // Must be called on the UI thread.
-  static mojo::PendingRemote<blink::mojom::Blob> GetBlobRemote(
-      BrowserContext* browser_context,
-      const std::string& uuid);
 
  protected:
   virtual ~ChromeBlobStorageContext();

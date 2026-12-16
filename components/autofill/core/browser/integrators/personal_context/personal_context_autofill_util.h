@@ -16,10 +16,6 @@ class PersonalContextEligibilityService;
 class GoogleGroupsManager;
 class PrefService;
 
-namespace subscription_eligibility {
-class SubscriptionEligibilityService;
-}
-
 namespace signin {
 class IdentityManager;
 }
@@ -32,6 +28,14 @@ namespace autofill {
 
 class AutofillClient;
 class EntityDataManager;
+
+// Returns true if the Personal Context notice should be shown in Ambient
+// Autofill.
+bool ShouldShowPersonalContextAmbientAutofillNotice(AutofillClient& client);
+
+// Called when the user has acknowledged the Personal Context notice in Ambient
+// Autofill.
+void MarkPersonalContextAmbientAutofillNoticeAsAcknowledged(PrefService* prefs);
 
 // Returns true if the Personal Context setting should be shown in the
 // Autofill settings page.
@@ -50,9 +54,7 @@ bool ShouldShowPersonalContextAutofillSetting(
     bool is_wallet_public_pass_storage_enabled,
     bool is_off_the_record,
     const GeoIpCountryCode& country_code,
-    personal_context::PersonalContextEligibilityService* eligibility_service,
-    const subscription_eligibility::SubscriptionEligibilityService*
-        subscription_service);
+    personal_context::PersonalContextEligibilityService* eligibility_service);
 
 }  // namespace autofill
 

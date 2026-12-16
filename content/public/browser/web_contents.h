@@ -58,6 +58,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/platform/inspect/ax_api_type.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 #include "ui/color/color_provider_key.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/native_ui_types.h"
@@ -87,6 +88,7 @@ struct RendererPreferences;
 }  // namespace blink
 
 namespace cc {
+struct BrowserControlsAnimationParams;
 struct BrowserControlsOffsetTagModifications;
 }  // namespace cc
 
@@ -144,6 +146,7 @@ class SurfaceEmbedConnector;
 class UnownedInnerWebContentsClient;
 class WebContentsDelegate;
 class WebUI;
+struct ContextMenuParams;
 struct DropData;
 struct GlobalDOMNodeId;
 struct MHTMLGenerationParams;
@@ -373,6 +376,19 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
 
     // See PrivilegedParams. Unset for ordinary WebContents.
     std::optional<PrivilegedParams> privileged_params;
+
+    // True if the `WebContents` is created for one specific initial WebUI (see
+    // `WebUIConfig::IsInitialWebUI()` and
+    // `NavigationHandle::IsInitialWebUINavigation()`). When true,
+    // `site_instance` must be set to a `SiteInstance` with a site URL for that
+    // initial WebUI; `WebContents::Create()` CHECKs these preconditions. Only
+    // loads or reloads of that initial WebUI are initial WebUI navigations, and
+    // other navigations in this `WebContents` are cancelled (except
+    // `about:blank` when `features::kDebugTopChromeWebUI` is enabled). In any
+    // other `WebContents` (e.g. a tab), navigating to the same URL is a regular
+    // navigation. Tests that create a `WebContents` to exercise initial WebUI
+    // navigations must set this and `site_instance` as well.
+    bool is_for_initial_webui = false;
   };
 
   // Token that causes input to be blocked on this WebContents for at least as
@@ -925,6 +941,17 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   // calls to IncrementCapturerCount().
   virtual bool IsBeingVisiblyCaptured() = 0;
 
+  // Tells this WebContents's renderers that they are visible, so the page and
+  // its view keep rendering and producing compositor frames even while
+  // GetVisibility() is OCCLUDED or HIDDEN, for the lifetime of the returned
+  // ScopedClosureRunner. Use it only for short periods, such as waiting for
+  // the first paint of a page whose window opened occluded; callers should
+  // not hold it indefinitely. Unlike IncrementCapturerCount(), this does not
+  // change GetVisibility(), IsBeingCaptured(), or the last active time.
+  // Nested calls are allowed; once all returned runners have run or been
+  // destroyed, the renderers get the current GetVisibility() state again.
+  [[nodiscard]] virtual base::ScopedClosureRunner KeepPageVisible() = 0;
+
 #if BUILDFLAG(IS_MAC) && BUILDFLAG(USE_EXTERNAL_POPUP_MENU)
   // Temporarily forbids this WebContents from using external popup menus for
   // the lifetime of the returned ScopedClosureRunner. Nested calls are allowed.
@@ -978,6 +1005,11 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   // whether a browser-initiated main-frame navigation request should be exempt
   // from the extensions webRequest/DNR APIs.
   virtual bool IsPrivileged() = 0;
+
+  // Keeps the primary main frame renderer process of a hidden WebContents
+  // running at foreground scheduling priority across main-frame process
+  // transitions while keeping the WebContents hidden.
+  virtual void BoostBackgroundExecution() = 0;
 
   // Convenience method for notifying the delegate of a navigation state
   // change.
@@ -1147,7 +1179,7 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   //
   // Always returns a non-null value.
   //
-  // TODO(crbug.com/40939539): Consider replacing this with
+  // TODO(crbug.com/40287334): Consider replacing this with
   // GuestViewBase::GetTopLevelWebContents, since that is now the only case
   // where this would return a contents other than |this|.
   virtual WebContents* GetResponsibleWebContents() = 0;
@@ -1200,8 +1232,9 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
                                                 int end_adjust,
                                                 bool show_selection_menu) = 0;
 
-  // Returns the bounds of the text selection in global screen coordinates in
-  // DIPs.
+  // Returns the bounds of the text selection clipped to the visible viewport in
+  // global screen coordinates in DIPs, or `std::nullopt` if there is no
+  // selection or it falls outside the visible viewport.
   virtual const std::optional<gfx::Rect> GetTextSelectionBounds(
       RenderFrameHost* render_frame_host) const = 0;
 
@@ -1224,12 +1257,15 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   // Replaces the misspelling in the current selection.
   virtual void ReplaceMisspelling(const std::u16string& word) = 0;
 
-  // Let the renderer know that the menu has been closed.
-  virtual void NotifyContextMenuClosed(const GURL& link_followed) = 0;
+  // Notifies the originating document's renderer that the context menu
+  // identified by `params` has been closed.
+  virtual void NotifyContextMenuClosed(const ContextMenuParams& params) = 0;
 
-  // Executes custom context menu action that was provided from Blink.
-  virtual void ExecuteCustomContextMenuCommand(int action,
-                                               const GURL& link_followed) = 0;
+  // Executes a custom context menu action provided from Blink on the
+  // originating document's renderer identified by `params`.
+  virtual void ExecuteCustomContextMenuCommand(
+      int action,
+      const ContextMenuParams& params) = 0;
 
   // Views and focus -----------------------------------------------------------
 
@@ -1776,6 +1812,13 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
       const std::optional<cc::BrowserControlsOffsetTagModifications>&
           offset_tag_modifications) = 0;
 
+  // Starts an animation of the browser controls visible heights in the
+  // renderer of the primary page. See cc::BrowserControlsAnimationParams for
+  // the target heights, duration and easing curve. Does nothing if the primary
+  // main frame's renderer isn't live. ControlsInBrowser must be enabled.
+  virtual void StartBrowserControlsAnimation(
+      const cc::BrowserControlsAnimationParams& params) = 0;
+
   // Indicates that the primary main frame should collect draggable regions set
   // using the app-region CSS property.
   virtual void SetSupportsDraggableRegions(bool supports_draggable_regions) = 0;
@@ -1904,8 +1947,9 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   // (e.g. they're hovering over a back button). `disposition` indicates where
   // the navigation is predicted to happen (which could differ from where the
   // navigation actually happens).
-  virtual void BackNavigationLikely(PreloadingPredictor predictor,
-                                    WindowOpenDisposition disposition) = 0;
+  virtual void BackNavigationLikely(
+      PreloadingPredictor predictor,
+      ui::mojom::WindowOpenDisposition disposition) = 0;
 
   // Returns a scope object that needs to be owned by caller in order to
   // disallow custom cursors. Custom cursors whose width or height are larger
@@ -1947,7 +1991,13 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
   // a popup, etc.). This value is determined at the point of
   // creation, such as during a navigation that results in a new WebContents
   // (e.g., from a link click with `target="_blank"`, `window.open()`).
-  virtual WindowOpenDisposition GetOriginalWindowOpenDisposition() const = 0;
+  virtual ui::mojom::WindowOpenDisposition GetOriginalWindowOpenDisposition()
+      const = 0;
+
+  // Returns true if this WebContents was created for an initial WebUI (see
+  // `CreateParams::is_for_initial_webui`). Immutable for the lifetime of the
+  // WebContents.
+  virtual bool IsForInitialWebUI() const = 0;
 
  private:
   // This interface should only be implemented inside content.

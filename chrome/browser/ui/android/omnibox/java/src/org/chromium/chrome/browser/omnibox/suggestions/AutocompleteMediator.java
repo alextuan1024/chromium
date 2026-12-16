@@ -10,7 +10,6 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
 import android.content.Context;
-import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
 import android.os.SystemClock;
@@ -24,7 +23,6 @@ import androidx.annotation.StringRes;
 import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.Callback;
-import org.chromium.base.TimeUtils.UptimeMillisTimer;
 import org.chromium.base.TraceEvent;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.NonNullObservableSupplier;
@@ -52,6 +50,8 @@ import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.FuseboxState;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentModelList;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentModelList.FuseboxAttachmentChangeListener;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxCoordinator;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AiModeActivationSource;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
 import org.chromium.chrome.browser.omnibox.suggestions.AutocompleteController.OnSuggestionsReceivedListener;
 import org.chromium.chrome.browser.omnibox.suggestions.AutocompleteCoordinator.NavigationTarget;
@@ -61,6 +61,7 @@ import org.chromium.chrome.browser.omnibox.suggestions.SelectionController.Trave
 import org.chromium.chrome.browser.omnibox.suggestions.SuggestionCommonProperties.RoundSides;
 import org.chromium.chrome.browser.omnibox.suggestions.action.OmniboxActionDelegateImpl;
 import org.chromium.chrome.browser.omnibox.suggestions.action.OmniboxActionFactory;
+import org.chromium.chrome.browser.omnibox.suggestions.action.OmniboxContextualSearchFulfillmentAction;
 import org.chromium.chrome.browser.omnibox.suggestions.basic.BasicSuggestionProcessor.BookmarkState;
 import org.chromium.chrome.browser.omnibox.voice.VoiceRecognitionIntentHandler;
 import org.chromium.chrome.browser.preloading.PreloadingFeatureMap;
@@ -77,6 +78,7 @@ import org.chromium.chrome.browser.ui.side_ui.SideUiObserver;
 import org.chromium.chrome.browser.ui.side_ui.SideUiStateProvider;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.chrome.browser.ui.vertical_tabs.VerticalTabUtils;
+import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
 import org.chromium.components.omnibox.AutocompleteInput;
@@ -94,12 +96,14 @@ import org.chromium.components.omnibox.OmniboxSuggestionType;
 import org.chromium.components.omnibox.PageClassificationUtils;
 import org.chromium.components.omnibox.ToolModeUtils;
 import org.chromium.components.omnibox.action.OmniboxAction;
+import org.chromium.components.omnibox.action.OmniboxActionId;
 import org.chromium.components.search_engines.StarterPackId;
 import org.chromium.components.search_engines.TemplateUrl;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.omnibox.mojom.NavigationPredictor;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.base.PageTransition;
 import org.chromium.ui.base.WindowAndroid;
@@ -173,6 +177,7 @@ class AutocompleteMediator
     private final OmniboxSuggestionsDropdownEmbedder mEmbedder;
     private @Nullable AutocompleteInput mAutocompleteInput;
     private @Nullable FuseboxSessionState mSessionState;
+    private int mAdjustGurlGeneration;
     private @Nullable FuseboxAttachmentModelList mFuseboxAttachmentModelList;
     private final LocationBarEmbedderUiOverrides mUiOverrides;
     private final SettableNonNullObservableSupplier<Integer> mRoundSidesSupplier =
@@ -188,6 +193,7 @@ class AutocompleteMediator
     private final Callback<Boolean> mOnShouldAutocompleteChanged = state -> onInputChanged();
     private final Callback<@AutocompleteState Integer> mOnAutocompleteStateChanged =
             this::onAutocompleteStateChanged;
+    private @AutocompleteState int mLastAutocompleteState = AutocompleteState.DISABLED;
     private final NonNullObservableSupplier<Boolean> mUrlTextWrappingSupplier;
     private final Callback<Boolean> mOnUrlTextWrappingChanged = _ -> onUrlTextWrappingChanged();
 
@@ -235,12 +241,9 @@ class AutocompleteMediator
     private boolean mIgnoreOmniboxItemSelection = true;
     private boolean mActivityWindowFocused;
 
-    // The number of touch down events sent to native during an omnibox session.
-    private int mNumTouchDownEventForwardedInOmniboxSession;
-    // The number of prefetches that were started from touch down events during an omnibox session.
-    private int mNumPrefetchesStartedInOmniboxSession;
-    // The suggestion that the last prefetch was started for within the current omnibox session.
-    private @Nullable AutocompleteMatch mLastPrefetchStartedSuggestion;
+    // Forwards navigation-likely signals to native for prefetch, and owns the per-session prefetch
+    // state.
+    private final NavigationPrefetcher mNavigationPrefetcher = new NavigationPrefetcher();
 
     // Observer watching for changes to the visual state of the omnibox suggestions.
     private @Nullable OmniboxSuggestionsVisualStateObserver mOmniboxSuggestionsVisualStateObserver;
@@ -300,16 +303,14 @@ class AutocompleteMediator
         mLifecycleDispatcher.register(this);
         Activity activity = windowAndroid.getActivity().get();
         mActivityWindowFocused =
-                isXiaomiDevice() || (activity != null && activity.hasWindowFocus());
+                hasUnreliableTopResumedSignal() || (activity != null && activity.hasWindowFocus());
         mDeferredIMEWindowInsetApplicationCallback = deferredIMEWindowInsetApplicationCallback;
         mUiOverrides = uiOverrides;
         mUiOverrides
                 .getSideUiStateProviderSupplier()
                 .addSyncObserverAndCallIfNonNull(mSideUiStateProviderObserver);
 
-        var pm = context.getPackageManager();
-        var dialIntent = new Intent(Intent.ACTION_DIAL);
-        OmniboxActionFactory.setDialerAvailable(!pm.queryIntentActivities(dialIntent, 0).isEmpty());
+        OmniboxActionFactory.preloadDialerAvailability();
 
         mAnimationDriver = initializeAnimationDriver();
 
@@ -421,16 +422,29 @@ class AutocompleteMediator
     }
 
     /**
+     * Retrieve the default (first) omnibox suggestion, if available.
+     *
+     * @return The default suggestion, or {@code null} if unavailable.
+     */
+    @Nullable AutocompleteMatch getDefaultMatch() {
+        if (mAutocompleteResult == null) return null;
+        var suggestions = mAutocompleteResult.getSuggestionsList();
+        return suggestions.isEmpty() ? null : suggestions.get(0);
+    }
+
+    /**
      * Retrieve the omnibox suggestion at the specified index. The index represents the ordering in
      * the underlying model. The index does not represent visibility due to the current scroll
      * position of the list.
      *
      * @param matchIndex The index of the suggestion to fetch.
-     * @return The suggestion at the given index.
+     * @return The suggestion at the given index, or {@code null} if unavailable or out of bounds.
      */
-    public @Nullable AutocompleteMatch getSuggestionAt(int matchIndex) {
-        return mAutocompleteResult != null
-                ? mAutocompleteResult.getSuggestionsList().get(matchIndex)
+    @Nullable AutocompleteMatch getSuggestionAtForTest(int matchIndex) {
+        if (mAutocompleteResult == null) return null;
+        var suggestions = mAutocompleteResult.getSuggestionsList();
+        return (matchIndex >= 0 && matchIndex < suggestions.size())
+                ? suggestions.get(matchIndex)
                 : null;
     }
 
@@ -482,6 +496,33 @@ class AutocompleteMediator
         mIgnoreOmniboxItemSelection = true;
     }
 
+    /**
+     * Returns whether the suggestions list selects the first (default) item simultaneously with the
+     * URL bar (i.e. uses {@link TraversalMode#WRAPPING}).
+     */
+    boolean isFirstItemSelectedByDefault() {
+        return mListPropertyModel.get(SuggestionListProperties.SELECTION_MODE)
+                == TraversalMode.WRAPPING;
+    }
+
+    /**
+     * Synchronizes omnibox preview state after dropdown selection is reset. When resetting back to
+     * the default match (index 0) while the view is detached (e.g. scrolled offscreen), the view's
+     * selection callback cannot run synchronously, so focus the default match directly to restore
+     * the omnibox editing text and preview match URL.
+     *
+     * @param selectedIndex The dropdown index selected after reset, or null if parked at sentinel.
+     */
+    void onSelectionReset(@Nullable Integer selectedIndex) {
+        if (selectedIndex != null && selectedIndex == 0 && !mIgnoreOmniboxItemSelection) {
+            AutocompleteMatch match = getDefaultMatch();
+            if (match != null) {
+                onSuggestionFocused(match);
+            }
+        }
+        mIgnoreOmniboxItemSelection = true;
+    }
+
     /** Signals that native initialization has completed. */
     void onNativeInitialized() {
         mDropdownViewInfoListManager.onNativeInitialized();
@@ -520,7 +561,11 @@ class AutocompleteMediator
         setAutocompleteController(session.getAutocompleteController());
         mSessionState = session;
         setFuseboxAttachmentModelList(mSessionState.getFuseboxAttachmentModelList());
+        mNavigationPrefetcher.beginInput();
 
+        boolean shouldArmFocusToImeMetric =
+                mAutocompleteInput != null
+                        && mAutocompleteInput.getAutocompleteState() == AutocompleteState.ENABLED;
         if (!alreadyInInput) {
             // Propagate the information about omnibox session state change to all the processors
             // first.
@@ -533,11 +578,14 @@ class AutocompleteMediator
 
             updateModel();
 
-            mDeferredIMEWindowInsetApplicationCallback.attach(mWindowAndroid);
+            mDeferredIMEWindowInsetApplicationCallback.attach(
+                    mWindowAndroid, shouldArmFocusToImeMetric);
 
             dismissDeleteDialog(DialogDismissalCause.DISMISSED_BY_NATIVE);
 
             mOmniboxFocusResultedInNavigation = false;
+        } else if (!shouldArmFocusToImeMetric) {
+            mDeferredIMEWindowInsetApplicationCallback.cancelFocusToImeAnimationMetric();
         }
 
         if (mAutocompleteInput == null) return;
@@ -591,15 +639,9 @@ class AutocompleteMediator
             OmniboxMetrics.recordSuggestionsListScrolled(
                     mAutocompleteInput.getPageClassification(),
                     mAutocompleteInput.isSuggestionsListScrolled());
-
-            // Reset the per omnibox session state of touch down prefetch.
-            OmniboxMetrics.recordNumPrefetchesStartedInOmniboxSession(
-                    mNumPrefetchesStartedInOmniboxSession);
         }
 
-        mNumTouchDownEventForwardedInOmniboxSession = 0;
-        mNumPrefetchesStartedInOmniboxSession = 0;
-        mLastPrefetchStartedSuggestion = null;
+        mNavigationPrefetcher.endInput(/* wasInInputSession= */ isInInputSession());
 
         mOmniboxInZeroPrefixState = null;
         mNewOmniboxEditSessionTimestamp = -1;
@@ -611,6 +653,7 @@ class AutocompleteMediator
         setAutocompleteInput(null);
         setAutocompleteController(null);
 
+        ++mAdjustGurlGeneration;
         mSessionState = null;
         setFuseboxAttachmentModelList(null);
     }
@@ -683,12 +726,17 @@ class AutocompleteMediator
         }
         mAutocompleteInput = input;
         if (mAutocompleteInput != null) {
+            mLastAutocompleteState = mAutocompleteInput.getAutocompleteState();
             mAutocompleteInput
                     .getRequestTypeSupplier()
                     .addSyncObserver(mOnAutocompleteRequestTypeChanged);
             mAutocompleteInput
                     .getSiteSearchDataSupplier()
                     .addSyncObserver(mOnSiteSearchDataChanged);
+            SiteSearchData siteSearchData = mAutocompleteInput.getSiteSearchData();
+            if (siteSearchData != null) {
+                mUrlBarEditingTextProvider.setSiteSearchChip(siteSearchData.fullName);
+            }
             // Don't call onTextChange right away, wait for the user text supplier to be added.
             mAutocompleteInput
                     .getShouldAllowUserTextAutocompletionSupplier()
@@ -697,6 +745,8 @@ class AutocompleteMediator
             mAutocompleteInput
                     .getAutocompleteStateSupplier()
                     .addSyncObserver(mOnAutocompleteStateChanged);
+        } else {
+            mLastAutocompleteState = AutocompleteState.DISABLED;
         }
     }
 
@@ -776,8 +826,12 @@ class AutocompleteMediator
             AutocompleteMatch suggestion, int matchIndex, GURL url, int modifiers) {
         if (!isInInputSession()) return;
 
-        if (suggestion.getTakeoverAction() != null) {
-            onOmniboxActionClicked(suggestion.getTakeoverAction(), matchIndex);
+        OmniboxAction takeoverAction = suggestion.getTakeoverAction();
+        if (takeoverAction != null) {
+            if (!maybeFulfillContextualSuggestionInAiMode(
+                    suggestion, takeoverAction, matchIndex, url)) {
+                onOmniboxActionClicked(suggestion, takeoverAction, matchIndex);
+            }
             return;
         }
 
@@ -841,34 +895,85 @@ class AutocompleteMediator
     @Override
     public void onSuggestionTouchDown(
             AutocompleteMatch suggestion, int matchIndex, long eventTime) {
-        if (!isInInputSession()) return;
-        if (mNumTouchDownEventForwardedInOmniboxSession
-                >= OmniboxFeatures.getMaxPrefetchesPerOmniboxSession()) {
+        if (!isInInputSession() || !mAutocompleteInput.isConventionalRequestType()) {
             return;
         }
-        mNumTouchDownEventForwardedInOmniboxSession++;
-
-        OmniboxMetrics.recordSuggestionTouchDownDelay(
-                new UptimeMillisTimer(eventTime).getElapsedMillis());
-
-        boolean wasPrefetchStarted =
-                mAutocomplete.onSuggestionTouchDown(
-                        mSessionState.getContextualTasksWebContents(), suggestion, matchIndex);
-        if (wasPrefetchStarted) {
-            mNumPrefetchesStartedInOmniboxSession++;
-            mLastPrefetchStartedSuggestion = suggestion;
-        }
+        mNavigationPrefetcher.onNavigationLikely(
+                mAutocomplete,
+                mSessionState.getContextualTasksWebContents(),
+                suggestion,
+                matchIndex,
+                eventTime,
+                NavigationPredictor.TOUCH_DOWN);
     }
 
     @Override
-    public void onOmniboxActionClicked(OmniboxAction action, int position) {
-        var match = getSuggestionAt(position);
-        if (match != null) {
-            recordMetrics(match, action, position, action.disposition);
+    public void onOmniboxActionClicked(
+            AutocompleteMatch suggestion, OmniboxAction action, int position) {
+        if (action.actionId == OmniboxActionId.CONTEXTUAL_SEARCH_OPEN_LENS
+                && isContextualFulfillmentInAiModeEnabled()
+                && mFuseboxCoordinator.attachCurrentTab(
+                        FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT,
+                        AiModeActivationSource.CONTEXTUAL_ASK_SHORTCUT)) {
+            return;
         }
+        recordMetrics(suggestion, action, position, action.disposition);
         if (action.execute(mOmniboxActionDelegate)) {
             finishInteraction();
         }
+    }
+
+    @EnsuresNonNullIf(
+            value = {"mAutocompleteInput", "mSessionState", "mAutocomplete"},
+            result = true)
+    private boolean isContextualFulfillmentInAiModeEnabled() {
+        return isInInputSession() && OmniboxFeatures.isMobileContextualSuggestionsEnabled();
+    }
+
+    private boolean maybeFulfillContextualSuggestionInAiMode(
+            AutocompleteMatch suggestion, OmniboxAction action, int matchIndex, GURL url) {
+        if (action.actionId != OmniboxActionId.CONTEXTUAL_SEARCH_FULFILLMENT
+                || !isContextualFulfillmentInAiModeEnabled()) {
+            return false;
+        }
+
+        recordMetrics(suggestion, action, matchIndex, action.disposition);
+        if (!mFuseboxCoordinator.attachCurrentTab(
+                FuseboxAttachmentButtonType.CONTEXTUAL_SUGGESTION,
+                AiModeActivationSource.CONTEXTUAL_SUGGESTION)) {
+            if (action.execute(mOmniboxActionDelegate)) {
+                finishInteraction();
+            }
+            return true;
+        }
+
+        FuseboxSessionState sessionState = mSessionState;
+        boolean openInNewTab = shouldOpenAimRequestInNewTab();
+        int transition = suggestion.getTransition();
+        long inputStart = mLastActionUpTimestamp;
+        GURL fulfillmentUrl =
+                action instanceof OmniboxContextualSearchFulfillmentAction fulfillmentAction
+                                && !GURL.isEmptyOrInvalid(fulfillmentAction.fulfillmentUrl)
+                        ? fulfillmentAction.fulfillmentUrl
+                        : url;
+        adjustGurlForRequestType(
+                fulfillmentUrl,
+                finalUrl -> {
+                    if (mSessionState != sessionState) return;
+                    if (GURL.isEmptyOrInvalid(finalUrl)) {
+                        mOmniboxActionDelegate.issueContextualSearchQuery(fulfillmentUrl);
+                        finishInteraction();
+                        return;
+                    }
+                    mOmniboxFocusResultedInNavigation = true;
+                    mDelegate.loadUrl(
+                            new OmniboxLoadUrlParams.Builder(finalUrl.getSpec(), transition)
+                                    .setInputStartTimestamp(inputStart)
+                                    .setOpenInNewTab(openInNewTab)
+                                    .build());
+                    mHandler.post(this::finishInteraction);
+                });
+        return true;
     }
 
     private String stripKeywordIfNecessary(String text) {
@@ -1489,10 +1594,21 @@ class AutocompleteMediator
     }
 
     private void onAutocompleteStateChanged(@AutocompleteState int state) {
+        @AutocompleteState int previousState = mLastAutocompleteState;
+        mLastAutocompleteState = state;
         if (state == AutocompleteState.ENABLED) {
+            // Only re-arm when exiting STANDBY_NO_FOCUS (which subsequently requests UrlBar focus
+            // and the soft IME). STANDBY -> ENABLED transitions (e.g. hardware-keyboard typing,
+            // arrow navigation, enterAiMode()) do not request the soft IME.
+            if (previousState == AutocompleteState.STANDBY_NO_FOCUS) {
+                mDeferredIMEWindowInsetApplicationCallback.armFocusToImeAnimationMetric();
+            }
             onInputChanged();
-        } else if (state == AutocompleteState.STANDBY) {
-            stopAutocomplete(AutocompleteStopReason.CLOBBERED);
+        } else {
+            mDeferredIMEWindowInsetApplicationCallback.cancelFocusToImeAnimationMetric();
+            if (state == AutocompleteState.STANDBY) {
+                stopAutocomplete(AutocompleteStopReason.CLOBBERED);
+            }
         }
     }
 
@@ -1545,6 +1661,7 @@ class AutocompleteMediator
         // navigation while the Omnibox input session is not active.
         try (TraceEvent e = TraceEvent.scoped("AutocompleteMediator.loadTypedOmniboxText")) {
             if (!isInInputSession()) return;
+            mNavigationPrefetcher.onTypedTextActivated(eventTime);
             boolean openInBackground = target == NavigationTarget.NEW_BACKGROUND_TAB;
             boolean openInNewTab =
                     target == NavigationTarget.NEW_TAB
@@ -1613,7 +1730,8 @@ class AutocompleteMediator
                     eventTime,
                     openInNewTab,
                     openInNewWindow,
-                    openInBackground);
+                    openInBackground,
+                    text);
         }
     }
 
@@ -1632,6 +1750,30 @@ class AutocompleteMediator
     private static boolean canLoadPastedMatchWithoutReview(AutocompleteMatch match) {
         GURL url = match.getUrl();
         return url.isValid() && UrlUtilities.isHttpOrHttps(url);
+    }
+
+    /**
+     * Returns whether the user typed an explicit http:// URL and is opening the URL as typed. This
+     * matches AutocompleteInput::typed_url_had_http_scheme() as used by OmniboxEditModel on
+     * Desktop.
+     *
+     * <p>The URL scheme alone is not enough. The omnibox does not add https:// to input without a
+     * scheme, so typing "example.com" also gives an http:// URL_WHAT_YOU_TYPED match.
+     *
+     * @param match The match being opened.
+     * @param url The URL of the match.
+     * @param inputText The text that the user typed or pasted.
+     */
+    private static boolean isTypedExplicitHttpUrl(
+            AutocompleteMatch match, GURL url, String inputText) {
+        return match.getType() == OmniboxSuggestionType.URL_WHAT_YOU_TYPED
+                && UrlConstants.HTTP_SCHEME.equals(url.getScheme())
+                && inputText.regionMatches(
+                        /* ignoreCase= */ true,
+                        /* toffset= */ 0,
+                        UrlConstants.HTTP_URL_PREFIX,
+                        /* ooffset= */ 0,
+                        UrlConstants.HTTP_URL_PREFIX.length());
     }
 
     /**
@@ -1661,16 +1803,77 @@ class AutocompleteMediator
                 inputStart,
                 openInNewTab,
                 openInNewWindow,
-                openInBackground);
+                openInBackground,
+                urlText);
+    }
+
+    /**
+     * Handles the IME signal for a touch-down on its action key (e.g. Go/Search), sent before the
+     * key is released. Prefetches the default match, only if the current suggestions were computed
+     * for the current Omnibox text in a conventional search request. Non-conventional requests,
+     * stale suggestions (e.g. when the latest keystroke has not been processed by autocomplete yet)
+     * and zero-prefix suggestions are not prefetched.
+     *
+     * @param downTimeMs The validated touch-down time in the uptimeMillis time base, or {@code
+     *     null} if the IME did not provide a valid timestamp.
+     */
+    void onImeActionKeyDown(@Nullable Long downTimeMs) {
+        if (!isInInputSession()) {
+            mNavigationPrefetcher.onImeActionKeyDownOutsideInputSession();
+            return;
+        }
+        // Null if the current suggestions are stale. Otherwise areSuggestionsForUrlText()
+        // guarantees that there is at least one suggestion.
+        AutocompleteMatch defaultMatchForCurrentText =
+                areSuggestionsForUrlText(mUrlBarEditingTextProvider.getTextWithAutocomplete())
+                        ? getDefaultMatch()
+                        : null;
+        mNavigationPrefetcher.onImeActionKeyDown(
+                mAutocomplete,
+                mSessionState.getContextualTasksWebContents(),
+                downTimeMs,
+                mAutocompleteInput.isInZeroPrefixContext(),
+                mAutocompleteInput.isConventionalRequestType(),
+                defaultMatchForCurrentText);
+    }
+
+    /**
+     * Triggers a prefetch for the default match. On Enter key-down, the match is skipped if the IME
+     * action key-down signal already forwarded it in this session (see {@link
+     * NavigationPrefetcher#onNavigationLikely}).
+     *
+     * @param eventTime Uptime of the triggering input event in milliseconds.
+     * @param navigationPredictor The user interaction that triggered this signal.
+     */
+    void prefetchDefaultMatch(
+            long eventTime, @NavigationPredictor.EnumType int navigationPredictor) {
+        AutocompleteMatch defaultMatch = getDefaultMatch();
+        if (defaultMatch == null
+                || !isInInputSession()
+                || !mAutocompleteInput.isConventionalRequestType()) {
+            return;
+        }
+        mNavigationPrefetcher.onNavigationLikely(
+                mAutocomplete,
+                mSessionState.getContextualTasksWebContents(),
+                defaultMatch,
+                /* matchIndex= */ 0,
+                eventTime,
+                navigationPredictor);
+    }
+
+    /** Returns whether the current suggestions were computed for the supplied Omnibox text. */
+    private boolean areSuggestionsForUrlText(String urlText) {
+        return getSuggestionCount() > 0
+                && mUrlTextAfterSuggestionsReceived != null
+                && urlText.trim().equals(mUrlTextAfterSuggestionsReceived.trim());
     }
 
     private @Nullable AutocompleteMatch getSuggestionMatchForUrlText(String urlText) {
-        if (getSuggestionCount() > 0
-                && mUrlTextAfterSuggestionsReceived != null
-                && urlText.trim().equals(mUrlTextAfterSuggestionsReceived.trim())) {
+        if (areSuggestionsForUrlText(urlText)) {
             // Common case: the user typed something, received suggestions, then pressed enter.
             // This triggers the Default Match.
-            return getSuggestionAt(0);
+            return getDefaultMatch();
         } else {
             // Less common case: there are no valid omnibox suggestions. This can happen if the
             // user tapped the URL bar to dismiss the suggestions, then pressed enter. This can
@@ -1701,6 +1904,8 @@ class AutocompleteMediator
      * @param openInNewWindow Whether the URL will be loaded in a new window. If {@code true}, the
      *     URL will be loaded in a new window. If {@code false}, The URL will be loaded in the
      *     current window.
+     *     <p>The current {@link AutocompleteInput} text is used as the text that produced {@code
+     *     suggestion}.
      */
     @VisibleForTesting
     /* package */ void loadUrlForOmniboxMatch(
@@ -1712,13 +1917,42 @@ class AutocompleteMediator
             boolean openInNewWindow,
             boolean openInBackground) {
         if (!isInInputSession()) return;
+        loadUrlForOmniboxMatch(
+                matchIndex,
+                suggestion,
+                url,
+                inputStart,
+                openInNewTab,
+                openInNewWindow,
+                openInBackground,
+                assumeNonNull(mAutocompleteInput).getTextForAutocomplete());
+    }
+
+    /**
+     * Same as above, with the text that produced {@code suggestion}. Use it when that text may not
+     * be the current {@link AutocompleteInput} text, e.g. for pasted text.
+     *
+     * @param inputText The text that the user typed or pasted.
+     */
+    private void loadUrlForOmniboxMatch(
+            int matchIndex,
+            AutocompleteMatch suggestion,
+            GURL url,
+            long inputStart,
+            boolean openInNewTab,
+            boolean openInNewWindow,
+            boolean openInBackground,
+            String inputText) {
+        if (!isInInputSession()) return;
 
         try (TraceEvent e = TraceEvent.scoped("AutocompleteMediator.loadUrlFromOmniboxMatch")) {
             OmniboxMetrics.recordFocusToOpenTime(
                     System.currentTimeMillis()
                             - assumeNonNull(mAutocompleteInput).getUrlFocusTime());
 
-            mOmniboxFocusResultedInNavigation = true;
+            // Check the match URL before updateSuggestionUrlIfNeeded() rewrites it.
+            final boolean urlTypedWithHttpScheme =
+                    isTypedExplicitHttpUrl(suggestion, url, inputText);
 
             url = updateSuggestionUrlIfNeeded(suggestion, url);
 
@@ -1744,8 +1978,13 @@ class AutocompleteMediator
             }
 
             final int finalTransition = transition;
+            FuseboxSessionState sessionState = mSessionState;
             Callback<GURL> onUrlReady =
                     (finalUrl) -> {
+                        if (mSessionState != sessionState || GURL.isEmptyOrInvalid(finalUrl)) {
+                            return;
+                        }
+                        mOmniboxFocusResultedInNavigation = true;
                         finishLoadUrlForOmniboxMatch(
                                 suggestion,
                                 finalUrl,
@@ -1753,7 +1992,8 @@ class AutocompleteMediator
                                 openInNewTab,
                                 openInNewWindow,
                                 openInBackground,
-                                finalTransition);
+                                finalTransition,
+                                urlTypedWithHttpScheme);
                     };
 
             adjustGurlForRequestType(url, onUrlReady);
@@ -1765,9 +2005,11 @@ class AutocompleteMediator
             boolean openInNewTab,
             boolean openInNewWindow,
             boolean openInBackground) {
-        mOmniboxFocusResultedInNavigation = true;
+        @Nullable FuseboxSessionState sessionState = mSessionState;
         Callback<GURL> onUrlReady =
                 (finalUrl) -> {
+                    if (mSessionState != sessionState || GURL.isEmptyOrInvalid(finalUrl)) return;
+                    mOmniboxFocusResultedInNavigation = true;
                     mDelegate.loadUrl(
                             new OmniboxLoadUrlParams.Builder(
                                             finalUrl.getSpec(), PageTransition.TYPED)
@@ -1790,6 +2032,7 @@ class AutocompleteMediator
      */
     @VisibleForTesting
     /* package */ void adjustGurlForRequestType(GURL url, Callback<GURL> callback) {
+        int generation = ++mAdjustGurlGeneration;
         if (!isInInputSession()) {
             callback.onResult(url);
             return;
@@ -1804,7 +2047,12 @@ class AutocompleteMediator
             return;
         }
 
-        bridge.getAimUrlFromInputState(url, callback);
+        bridge.getAimUrlFromInputState(
+                url,
+                finalUrl -> {
+                    if (mAdjustGurlGeneration != generation) return;
+                    callback.onResult(finalUrl);
+                });
     }
 
     private void finishLoadUrlForOmniboxMatch(
@@ -1814,7 +2062,8 @@ class AutocompleteMediator
             boolean openInNewTab,
             boolean openInNewWindow,
             boolean openInBackground,
-            int transition) {
+            int transition,
+            boolean urlTypedWithHttpScheme) {
         try (TraceEvent e =
                 TraceEvent.scoped("AutocompleteMediator.finishLoadUrlForOmniboxMatch")) {
             if (suggestion.isExtensionMatch()) {
@@ -1870,6 +2119,7 @@ class AutocompleteMediator
                             .setIsRecentlyClosedTab(
                                     suggestion.getType()
                                             == OmniboxSuggestionType.RECENTLY_CLOSED_TAB)
+                            .setUrlTypedWithHttpScheme(urlTypedWithHttpScheme)
                             .build());
 
             mHandler.post(this::finishInteraction);
@@ -1893,7 +2143,6 @@ class AutocompleteMediator
         final @Nullable AutocompleteController autocomplete;
 
         if (!isInInputSession()) {
-            if (!OmniboxFeatures.sOmniboxSessionlessVoiceSearch.isEnabled()) return;
             if (fallbackProfile == null) return;
             profile = fallbackProfile;
             autocomplete = AutocompleteController.getForProfile(profile);
@@ -1909,17 +2158,25 @@ class AutocompleteMediator
         @Nullable AutocompleteMatch match =
                 autocomplete != null ? autocomplete.classify(query) : null;
 
-        GURL url;
-        if (match == null
-                || match.isSearchSuggestion()
-                || ToolModeUtils.isAimRequest(requestType)) {
-            url = TemplateUrlServiceFactory.getForProfile(profile).getUrlForVoiceSearchQuery(query);
-        } else {
-            url = match.getUrl();
-        }
+        @Nullable GURL directUrl =
+                ToolModeUtils.isAimRequest(requestType)
+                        ? null
+                        : OmniboxUrlUtils.getDirectVoiceNavigationUrl(match);
+        GURL url =
+                directUrl != null
+                        ? directUrl
+                        : TemplateUrlServiceFactory.getForProfile(profile)
+                                .getUrlForVoiceSearchQuery(query);
+        if (GURL.isEmptyOrInvalid(url)) return;
 
+        @Nullable FuseboxSessionState sessionState = mSessionState;
         boolean openInNewTab = shouldOpenAimRequestInNewTab();
-        adjustGurlForRequestType(url, finalUrl -> finishLoadUrlFromVoice(finalUrl, openInNewTab));
+        adjustGurlForRequestType(
+                url,
+                finalUrl -> {
+                    if (mSessionState != sessionState || GURL.isEmptyOrInvalid(finalUrl)) return;
+                    finishLoadUrlFromVoice(finalUrl, openInNewTab);
+                });
     }
 
     private void finishLoadUrlFromVoice(GURL url, boolean openInNewTab) {
@@ -1963,6 +2220,36 @@ class AutocompleteMediator
         PostTask.postTask(
                 TaskTraits.UI_BEST_EFFORT,
                 () -> autocomplete.startPrefetch(dataProvider.getWebContents(), input));
+    }
+
+    /**
+     * Triggers prewarming on focus when focus-time zero-suggest prefetch is skipped, preserving the
+     * {@code PrewarmZeroSuggestTrigger} experiment behavior without issuing a duplicate ZPS
+     * prefetch.
+     *
+     * <p>This call must be static to guarantee no dependency on AutocompleteMediator's internal
+     * state, specifically this method must not depend on mAutocomplete being available.
+     *
+     * @param profile The profile to prewarm for.
+     * @param dataProvider Context describing page to prewarm for.
+     */
+    static void maybeStartPrewarm(Profile profile, LocationBarDataProvider dataProvider) {
+        if (dataProvider.isLoading()
+                || !PreloadingFeatureMap.getInstance().shouldPrewarmOnZeroSuggest()) {
+            return;
+        }
+
+        var autocomplete = AutocompleteController.getForProfile(profile);
+        if (autocomplete == null) return;
+
+        PostTask.postTask(
+                TaskTraits.UI_BEST_EFFORT,
+                () -> {
+                    WebContents webContents = dataProvider.getWebContents();
+                    if (webContents != null && !webContents.isDestroyed()) {
+                        autocomplete.startPrewarm(webContents);
+                    }
+                });
     }
 
     /** Update whether the Omnibox session is active. */
@@ -2146,7 +2433,7 @@ class AutocompleteMediator
             if (mAutocompleteResult == null) return;
             assert isInInputSession();
 
-            OmniboxMetrics.recordTouchDownPrefetchResult(match, mLastPrefetchStartedSuggestion);
+            mNavigationPrefetcher.onSuggestionOpened(match);
 
             GURL currentPageUrl = mAutocompleteInput.getPageUrl();
             long elapsedTimeSinceModified = getElapsedTimeSinceInputChange();
@@ -2345,7 +2632,7 @@ class AutocompleteMediator
 
     @Override
     public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
-        if (isXiaomiDevice()) return;
+        if (hasUnreliableTopResumedSignal()) return;
 
         mActivityWindowFocused = isTopResumedActivity;
         boolean showSuggestionsContainer = isTopResumedActivity;
@@ -2403,12 +2690,14 @@ class AutocompleteMediator
     }
 
     /**
-     * Returns whether the current device is manufactured by Xiaomi, where {@link
-     * Activity#onTopResumedActivityChanged(boolean)} is unreliable and can prevent the Omnibox
-     * suggestions list from showing up (https://crbug.com/553658291).
+     * Returns whether the current device is known to have unreliable {@link
+     * Activity#onTopResumedActivityChanged(boolean)} signaling (Xiaomi and vivo devices), which can
+     * prevent the Omnibox suggestions list from showing up (https://crbug.com/553658291,
+     * https://crbug.com/590200905).
      */
-    private static boolean isXiaomiDevice() {
-        return "xiaomi".equalsIgnoreCase(Build.MANUFACTURER);
+    private static boolean hasUnreliableTopResumedSignal() {
+        return "xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
+                || "vivo".equalsIgnoreCase(Build.MANUFACTURER);
     }
 
     private boolean hasAttachments() {

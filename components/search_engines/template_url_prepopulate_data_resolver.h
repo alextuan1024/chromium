@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
 #include "components/keyed_service/core/keyed_service.h"
@@ -17,7 +18,6 @@
 #include "components/search_engines/search_engine_type.h"
 
 struct TemplateURLData;
-class PrefService;
 
 namespace regional_capabilities {
 class RegionalCapabilitiesService;
@@ -26,6 +26,10 @@ class RegionalCapabilitiesService;
 namespace TemplateURLPrepopulateData {
 
 struct PrepopulatedEngine;
+
+using PrepopulatedEngineVector = std::vector<raw_ptr<const PrepopulatedEngine>>;
+using PrepopulatedEngineSpan =
+    base::span<const raw_ptr<const PrepopulatedEngine>>;
 
 // Provides context on TemplateURLPrepopulateData's data set.
 struct BuiltinKeywordsMetadata {
@@ -41,18 +45,17 @@ struct BuiltinKeywordsMetadata {
       prepopulated_engines_migration_state;
 };
 
-// Resolves prepopulated engines using on various information from the browser
-// context, like country, state of some prefs, etc.
-// Use this service instead directly calling functions from
+// Resolves prepopulated engines using regional capabilities information from
+// the browser context, like country and program settings.
+// Use this service instead of directly calling functions from
 // `TemplateURLPrepopulateData`.
 class Resolver : public KeyedService {
  public:
-  Resolver(PrefService& prefs,
-           regional_capabilities::RegionalCapabilitiesService&
-               regional_capabilities);
+  explicit Resolver(regional_capabilities::RegionalCapabilitiesService&
+                        regional_capabilities);
 
-  // Returns the prepopulated URLs for the profile country.
-  std::vector<std::unique_ptr<TemplateURLData>> GetPrepopulatedEngines() const;
+  // Returns the prepopulated engines for the profile country.
+  PrepopulatedEngineVector GetPrepopulatedEngines() const;
 
   // Returns the prepopulated search engine with the given `prepopulated_id`
   // from the profile country's known prepopulated search engines, or `nullptr`
@@ -84,8 +87,7 @@ class Resolver : public KeyedService {
   // all the other regional lists, deduplicated by ID. When several definitions
   // share an ID, the profile country's one is used, matching
   // `GetEngineFromFullList(id)`.
-  std::vector<raw_ptr<const PrepopulatedEngine>> GetAllPrepopulatedEngines()
-      const;
+  PrepopulatedEngineVector GetAllPrepopulatedEngines() const;
 
   // Returns the fallback default search provider, currently hardcoded to be
   // Google, or whichever one is the first of the list if Google is not in the
@@ -141,7 +143,6 @@ class Resolver : public KeyedService {
       const TemplateURLData& pre_migration_engine) const;
 
  private:
-  raw_ref<PrefService> profile_prefs_;
   raw_ref<regional_capabilities::RegionalCapabilitiesService>
       regional_capabilities_;
 };

@@ -18,6 +18,7 @@
 #include "base/rand_util.h"
 #include "base/threading/platform_thread.h"
 #include "base/time/time.h"
+#include "third_party/jni_zero/jni_zero.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "base/base_jni/InputHintChecker_jni.h"
@@ -83,7 +84,7 @@ void InputHintChecker::InitializeFeatures() {
 }
 
 void InputHintChecker::SetView(JNIEnv* env,
-                               const jni_zero::JavaRef<jobject>& root_view) {
+                               jni_zero::JavaRef<jobject> root_view) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   InitState state = FetchState();
   if (state == InitState::kFailedToInitialize) {
@@ -213,9 +214,9 @@ void InputHintChecker::TransitionToState(InitState new_state) {
 }
 
 void InputHintChecker::RunOffThreadInitialization() {
-  JNIEnv* env = AttachCurrentThread();
+  JNIEnv* env = jni_zero::AttachCurrentThreadWithName("InputHintCheckerInit");
   InitGlobalRefsAndMethodIds(env);
-  DetachFromVM();
+  jni_zero::DetachCurrentThread();
 }
 
 void InputHintChecker::InitGlobalRefsAndMethodIds(JNIEnv* env) {
@@ -298,7 +299,7 @@ void InputHintChecker::RecordInputHintResult(InputHintResult result) {
 }
 
 static void JNI_InputHintChecker_SetView(_JNIEnv* env,
-                                         const jni_zero::JavaRef<jobject>& v) {
+                                         jni_zero::JavaRef<jobject> v) {
   InputHintChecker::GetInstance().SetView(env, v);
 }
 

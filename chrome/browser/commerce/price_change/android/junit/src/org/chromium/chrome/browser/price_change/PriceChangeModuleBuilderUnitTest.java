@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -25,7 +26,6 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 import org.chromium.base.Callback;
-import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.browser.commerce.ShoppingServiceFactory;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate;
@@ -33,13 +33,13 @@ import org.chromium.chrome.browser.magic_stack.ModuleProvider;
 import org.chromium.chrome.browser.price_tracking.PriceTrackingFeatures;
 import org.chromium.chrome.browser.price_tracking.PriceTrackingUtilities;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileProvider;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.ui.favicon.FaviconHelper;
 import org.chromium.chrome.browser.ui.favicon.FaviconHelperJni;
 import org.chromium.components.commerce.core.CommerceFeatureUtils;
 import org.chromium.components.commerce.core.CommerceFeatureUtilsJni;
 import org.chromium.components.commerce.core.ShoppingService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.shadows.ShadowAppCompatResources;
 
 /** Test relating to {@link PriceChangeModuleBuilder} */
@@ -49,7 +49,6 @@ public class PriceChangeModuleBuilderUnitTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Mock private Profile mProfile;
-    @Mock private ProfileProvider mProfileProvider;
     @Mock private TabModelSelector mTabModelSelector;
     @Mock private ShoppingService mShoppingService;
     @Mock private ModuleDelegate mModuleDelegate;
@@ -64,17 +63,16 @@ public class PriceChangeModuleBuilderUnitTest {
         when(mFaviconHelperJniMock.init()).thenReturn(1L);
         FaviconHelperJni.setInstanceForTesting(mFaviconHelperJniMock);
         when(mProfile.isOffTheRecord()).thenReturn(false);
-        when(mProfileProvider.getOriginalProfile()).thenReturn(mProfile);
+        when(mModuleDelegate.getProfile()).thenReturn(mProfile);
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
+        UserPrefs.setPrefServiceForTesting(
+                mProfile, PriceTrackingUtilities.createPrefServiceForTesting());
         CommerceFeatureUtilsJni.setInstanceForTesting(mCommerceFeatureUtilsJniMock);
         doReturn(true).when(mCommerceFeatureUtilsJniMock).isPriceAnnotationsEnabled(anyLong());
 
-        var profileProviderSupplier = new OneshotSupplierImpl<ProfileProvider>();
-        profileProviderSupplier.set(mProfileProvider);
         mModuleBuilder =
                 new PriceChangeModuleBuilder(
-                        RuntimeEnvironment.getApplication(),
-                        profileProviderSupplier,
-                        mTabModelSelector);
+                        RuntimeEnvironment.getApplication(), mTabModelSelector);
         ShoppingServiceFactory.setShoppingServiceForTesting(mShoppingService);
     }
 
@@ -83,24 +81,9 @@ public class PriceChangeModuleBuilderUnitTest {
         doReturn(false).when(mCommerceFeatureUtilsJniMock).isPriceAnnotationsEnabled(anyLong());
         assertFalse(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(mProfile));
 
+        assertFalse(mModuleBuilder.isEligible(mProfile));
         assertFalse(mModuleBuilder.build(mModuleDelegate, mBuildCallback));
         verify(mBuildCallback, never()).onResult(any(ModuleProvider.class));
-    }
-
-    @Test
-    public void testBuildModule_NotEligibleWithoutProfileProvider() {
-        mModuleBuilder =
-                new PriceChangeModuleBuilder(
-                        RuntimeEnvironment.getApplication(),
-                        new OneshotSupplierImpl<ProfileProvider>(),
-                        mTabModelSelector);
-        assertFalse(mModuleBuilder.isEligible());
-    }
-
-    @Test
-    public void testBuildModule_NotEligibleWithoutProfile() {
-        when(mProfileProvider.getOriginalProfile()).thenReturn(null);
-        assertFalse(mModuleBuilder.isEligible());
     }
 
     @Test
@@ -109,7 +92,31 @@ public class PriceChangeModuleBuilderUnitTest {
         PriceTrackingFeatures.setPriceAnnotationsEnabledForTesting(true);
         assertTrue(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(mProfile));
 
+        assertTrue(mModuleBuilder.isEligible(mProfile));
         assertTrue(mModuleBuilder.build(mModuleDelegate, mBuildCallback));
         verify(mBuildCallback, times(1)).onResult(any(ModuleProvider.class));
+    }
+
+    @Test
+    public void testTrackPricesOnTabs_PerProfile() {
+        PriceTrackingFeatures.setIsSignedInAndSyncEnabledForTesting(true);
+        PriceTrackingFeatures.setPriceAnnotationsEnabledForTesting(true);
+        Profile otherProfile = mock(Profile.class);
+        when(otherProfile.getOriginalProfile()).thenReturn(otherProfile);
+        UserPrefs.setPrefServiceForTesting(
+                otherProfile, PriceTrackingUtilities.createPrefServiceForTesting());
+        Profile incognitoProfile = mock(Profile.class);
+        when(incognitoProfile.isOffTheRecord()).thenReturn(true);
+        when(incognitoProfile.getOriginalProfile()).thenReturn(mProfile);
+
+        PriceTrackingUtilities.setTrackPricesOnTabsEnabled(mProfile, true);
+        PriceTrackingUtilities.setTrackPricesOnTabsEnabled(otherProfile, false);
+
+        assertTrue(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(mProfile));
+        assertFalse(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(otherProfile));
+        // Off-the-record profiles use the setting of their original profile.
+        assertTrue(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(incognitoProfile));
+        PriceTrackingUtilities.setTrackPricesOnTabsEnabled(incognitoProfile, false);
+        assertFalse(PriceTrackingUtilities.isTrackPricesOnTabsEnabled(mProfile));
     }
 }

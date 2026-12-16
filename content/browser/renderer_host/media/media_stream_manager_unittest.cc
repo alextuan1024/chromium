@@ -30,6 +30,7 @@
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "content/browser/media/media_devices_util.h"
+#include "content/browser/permissions/permission_controller_impl.h"
 #include "content/browser/renderer_host/media/audio_output_authorization_handler.h"
 #include "content/browser/renderer_host/media/media_stream_ui_proxy.h"
 #include "content/browser/renderer_host/media/mock_video_capture_provider.h"
@@ -39,6 +40,7 @@
 #include "content/public/browser/media_observer.h"
 #include "content/public/browser/media_request_state.h"
 #include "content/public/common/buildflags.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/test/browser_task_environment.h"
@@ -56,6 +58,8 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "ui/gfx/native_ui_types.h"
 #include "url/gurl.h"
@@ -110,7 +114,8 @@ namespace {
 const char kFakeDeviceIdPrefix[] = "fake_device_id_";
 const GlobalRenderFrameHostId kRenderFrameHostId{1, 2};
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 enum class CapturedSurfaceControlAPI {
   kSendWheel,
   kIncreaseZoomLevel,
@@ -226,7 +231,7 @@ class MockMediaObserver : public MediaObserver {
                     const GURL&,
                     blink::mojom::MediaStreamType,
                     MediaRequestState));
-  MOCK_METHOD2(OnCreatingAudioStream, void(int, int));
+  MOCK_METHOD2(OnCreatingAudioStream, void(ChildProcessId, int));
   MOCK_METHOD5(OnSetCapturingLinkSecured,
                void(int, int, int, blink::mojom::MediaStreamType, bool));
 };
@@ -360,13 +365,11 @@ class TestMediaStreamDispatcherHost
   void FocusCapturedSurface(const std::string& label, bool focus) override {}
 #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
 
-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
   void ApplySubCaptureTarget(const base::UnguessableToken& device_id,
                              media::mojom::SubCaptureTargetType type,
                              const base::Token& target,
                              uint32_t sub_capture_target_version,
                              ApplySubCaptureTargetCallback callback) override {}
-#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE)
 
   void GetOpenDevice(int32_t page_request_id,
                      const base::UnguessableToken& session_id,
@@ -418,7 +421,8 @@ blink::StreamControls GetAudioStreamControls(std::string hmac_device_id) {
   return stream_controls;
 }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 // Make an arbitrary valid CapturedWheelAction.
 CapturedWheelActionPtr MakeCapturedWheelActionPtr() {
   return CapturedWheelAction::New(
@@ -427,7 +431,7 @@ CapturedWheelActionPtr MakeCapturedWheelActionPtr() {
       /*wheel_delta_x=*/0,
       /*wheel_delta_y=*/0);
 }
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif
 
 blink::mojom::StreamSelectionInfoPtr NewSearchBySessionId(
     base::flat_map<std::string, base::UnguessableToken> session_id_map) {
@@ -759,6 +763,48 @@ class MediaStreamManagerTest : public ::testing::Test {
   std::string GetLatestLabel() const {
     CHECK(!media_stream_manager_->requests_.empty());
     return media_stream_manager_->requests_.rbegin()->first;
+  }
+
+  bool HasRequest(const std::string& label) const {
+    return media_stream_manager_->FindRequest(label) != nullptr;
+  }
+
+  // Adds a request that is made on behalf of the document identified by
+  // `document_token`, and returns the label of the request. The request is not
+  // processed any further until the task environment runs.
+  std::string AddRequestForDocument(
+      std::optional<blink::DocumentToken> document_token) {
+    MediaDeviceSaltAndOrigin salt_and_origin =
+        MediaDeviceSaltAndOrigin::Empty();
+    salt_and_origin.set_document_token(std::move(document_token));
+    media_stream_manager_->GenerateStreams(
+        kRenderFrameHostId, /*requester_id=*/1, /*page_request_id=*/1,
+        blink::StreamControls(/*request_audio=*/false, /*request_video=*/true),
+        std::move(salt_and_origin), /*user_gesture=*/false,
+        StreamSelectionInfo::NewSearchOnlyByDeviceId({}), base::DoNothing(),
+        base::DoNothing(), base::DoNothing(), base::DoNothing(),
+        base::DoNothing(), base::DoNothing(), base::DoNothing());
+    return GetLatestLabel();
+  }
+
+  mojo::Remote<blink::mojom::MediaStreamDispatcherHost> AddDispatcherHost(
+      std::optional<blink::DocumentToken> document_token,
+      base::RepeatingClosure cancel_requests_callback = base::DoNothing()) {
+    mojo::Remote<blink::mojom::MediaStreamDispatcherHost> client;
+    media_stream_manager_->RegisterDispatcherHost(
+        std::make_unique<TestMediaStreamDispatcherHost>(),
+        client.BindNewPipeAndPassReceiver(), std::move(document_token),
+        std::move(cancel_requests_callback));
+    return client;
+  }
+
+  mojo::Remote<media::mojom::VideoCaptureHost> AddVideoCaptureHost(
+      std::optional<blink::DocumentToken> document_token) {
+    mojo::Remote<media::mojom::VideoCaptureHost> client;
+    media_stream_manager_->RegisterVideoCaptureHost(
+        std::make_unique<TestVideoCaptureHost>(),
+        client.BindNewPipeAndPassReceiver(), std::move(document_token));
+    return client;
   }
 
   std::string GenerateStreamsAndWaitForApproval(
@@ -1298,62 +1344,6 @@ TEST_F(MediaStreamManagerTest, VideoDeviceIdToSessionId) {
       media_stream_manager_
           ->VideoDeviceIdToSessionId(video_device_1.id, kRenderFrameHostId)
           .is_empty());
-}
-
-TEST_F(MediaStreamManagerTest, AudioOutputAuthorizationUsesBoundFrame) {
-  media_stream_manager_->UseFakeUIFactoryForTests(base::BindRepeating([]() {
-    return std::make_unique<FakeMediaStreamUIProxy>(
-        /*tests_use_fake_render_frame_hosts=*/true);
-  }));
-
-  const blink::MediaStreamDevice audio_device = CreateOrSearchAudioDeviceStream(
-      blink::mojom::StreamSelectionInfo::NewSearchOnlyByDeviceId({}));
-  ASSERT_TRUE(audio_device.session_id());
-
-  const GlobalRenderFrameHostId other_frame(
-      kRenderFrameHostId.child_id, kRenderFrameHostId.frame_routing_id + 1);
-  const GlobalRenderFrameHostId other_process(
-      ChildProcessId(kRenderFrameHostId.child_id.value() + 1),
-      kRenderFrameHostId.frame_routing_id);
-
-  {
-    AudioOutputAuthorizationHandler handler(
-        audio_system_.get(), media_stream_manager_.get(), kRenderFrameHostId);
-    base::test::TestFuture<media::OutputDeviceStatus,
-                           const media::AudioParameters&, const std::string&,
-                           const std::string&>
-        authorization;
-    handler.RequestDeviceAuthorization(audio_device.session_id(), std::string(),
-                                       authorization.GetCallback());
-    // The selected device may be either the default device or an output device
-    // matched to the audio input. Only authorization is relevant here.
-    EXPECT_EQ(authorization.Get<0>(), media::OUTPUT_DEVICE_STATUS_OK);
-  }
-
-  const auto expect_not_authorized =
-      [&](GlobalRenderFrameHostId render_frame_host_id) {
-        SCOPED_TRACE(testing::Message()
-                     << "child_id=" << render_frame_host_id.child_id.value()
-                     << ", frame_routing_id="
-                     << render_frame_host_id.frame_routing_id);
-        AudioOutputAuthorizationHandler handler(audio_system_.get(),
-                                                media_stream_manager_.get(),
-                                                render_frame_host_id);
-        base::test::TestFuture<media::OutputDeviceStatus,
-                               const media::AudioParameters&,
-                               const std::string&, const std::string&>
-            authorization;
-        handler.RequestDeviceAuthorization(audio_device.session_id(),
-                                           std::string(),
-                                           authorization.GetCallback());
-        EXPECT_EQ(authorization.Get<0>(),
-                  media::OUTPUT_DEVICE_STATUS_ERROR_NOT_AUTHORIZED);
-        EXPECT_EQ(authorization.Get<2>(), std::string());
-        EXPECT_EQ(authorization.Get<3>(), std::string());
-      };
-
-  expect_not_authorized(other_frame);
-  expect_not_authorized(other_process);
 }
 
 TEST_F(MediaStreamManagerTest, GenerateAndReuseStreamForAudioDevice) {
@@ -2044,6 +2034,94 @@ TEST_F(MediaStreamManagerTest, RegisterUnregisterHosts) {
   EXPECT_FALSE(video_capture_client2.is_connected());
 }
 
+// Two documents can make requests from the same frame, one after the other, so
+// requests are told apart by their document. Only the requests of the given
+// document are cancelled, and only the hosts of that document are asked to
+// cancel the requests that they hold themselves.
+TEST_F(MediaStreamManagerTest, CancelAllRequestsForDocument) {
+  EXPECT_CALL(*media_observer_, OnMediaRequestStateChanged(_, _, _, _, _, _))
+      .Times(testing::AnyNumber());
+
+  const blink::DocumentToken document;
+  const blink::DocumentToken other_document;
+  const std::string label = AddRequestForDocument(document);
+  const std::string other_label = AddRequestForDocument(other_document);
+  const std::string no_document_label = AddRequestForDocument(std::nullopt);
+
+  base::MockRepeatingClosure cancel_host_requests;
+  base::MockRepeatingClosure cancel_other_host_requests;
+  base::MockRepeatingClosure cancel_no_document_host_requests;
+  auto client = AddDispatcherHost(document, cancel_host_requests.Get());
+  auto other_client =
+      AddDispatcherHost(other_document, cancel_other_host_requests.Get());
+  auto no_document_client =
+      AddDispatcherHost(std::nullopt, cancel_no_document_host_requests.Get());
+
+  EXPECT_CALL(cancel_host_requests, Run());
+  EXPECT_CALL(cancel_other_host_requests, Run()).Times(0);
+  EXPECT_CALL(cancel_no_document_host_requests, Run()).Times(0);
+  media_stream_manager_->CancelAllRequestsForDocument(document);
+
+  EXPECT_FALSE(HasRequest(label));
+  EXPECT_TRUE(HasRequest(other_label));
+  EXPECT_TRUE(HasRequest(no_document_label));
+  // The hosts are kept, so that their documents can use them again.
+  EXPECT_EQ(media_stream_manager_->num_dispatcher_hosts(), 3u);
+
+  media_stream_manager_->CancelRequest(other_label);
+  media_stream_manager_->CancelRequest(no_document_label);
+}
+
+// Closing the hosts of a document closes them even though their pipes are
+// still open, and cancels the requests of the document. Other documents, and
+// hosts that were not created for a document, are not affected.
+TEST_F(MediaStreamManagerTest, CloseHostsAndRequestsForDocument) {
+  EXPECT_CALL(*media_observer_, OnMediaRequestStateChanged(_, _, _, _, _, _))
+      .Times(testing::AnyNumber());
+
+  const blink::DocumentToken document;
+  const blink::DocumentToken other_document;
+  const std::string label = AddRequestForDocument(document);
+  const std::string other_label = AddRequestForDocument(other_document);
+  const std::string no_document_label = AddRequestForDocument(std::nullopt);
+
+  auto dispatcher_client = AddDispatcherHost(document);
+  auto other_dispatcher_client = AddDispatcherHost(other_document);
+  auto no_document_dispatcher_client = AddDispatcherHost(std::nullopt);
+  auto video_capture_client = AddVideoCaptureHost(document);
+  auto other_video_capture_client = AddVideoCaptureHost(other_document);
+  auto no_document_video_capture_client = AddVideoCaptureHost(std::nullopt);
+  base::test::TestFuture<void> dispatcher_client_closed;
+  dispatcher_client.set_disconnect_handler(
+      dispatcher_client_closed.GetCallback());
+  base::test::TestFuture<void> video_capture_client_closed;
+  video_capture_client.set_disconnect_handler(
+      video_capture_client_closed.GetCallback());
+
+  media_stream_manager_->CloseHostsAndRequestsForDocument(document);
+
+  EXPECT_EQ(media_stream_manager_->num_dispatcher_hosts(), 2u);
+  EXPECT_EQ(media_stream_manager_->num_video_capture_hosts(), 2u);
+  EXPECT_FALSE(HasRequest(label));
+  EXPECT_TRUE(HasRequest(other_label));
+  EXPECT_TRUE(HasRequest(no_document_label));
+
+  // Cancel the other requests, so that they are not processed when tasks run.
+  media_stream_manager_->CancelRequest(other_label);
+  media_stream_manager_->CancelRequest(no_document_label);
+
+  EXPECT_TRUE(dispatcher_client_closed.Wait());
+  EXPECT_TRUE(video_capture_client_closed.Wait());
+  other_dispatcher_client.FlushForTesting();
+  no_document_dispatcher_client.FlushForTesting();
+  other_video_capture_client.FlushForTesting();
+  no_document_video_capture_client.FlushForTesting();
+  EXPECT_TRUE(other_dispatcher_client.is_connected());
+  EXPECT_TRUE(no_document_dispatcher_client.is_connected());
+  EXPECT_TRUE(other_video_capture_client.is_connected());
+  EXPECT_TRUE(no_document_video_capture_client.is_connected());
+}
+
 class MediaStreamManagerTestWithWebContents : public MediaStreamManagerTest {
  protected:
   void SetUp() override {
@@ -2066,10 +2144,11 @@ class MediaStreamManagerTestWithWebContents : public MediaStreamManagerTest {
       GlobalRenderFrameHostId render_frame_host_id,
       const blink::StreamControls& controls,
       MediaDeviceSaltAndOrigin salt_and_origin,
-      MediaStreamManager::GenerateStreamsCallback generate_stream_cb) {
+      MediaStreamManager::GenerateStreamsCallback generate_stream_cb,
+      int page_request_id = 0) {
     media_stream_manager_->GenerateStreams(
-        render_frame_host_id, /*requester_id=*/0, /*page_request_id=*/0,
-        controls, salt_and_origin,
+        render_frame_host_id, /*requester_id=*/0, page_request_id, controls,
+        salt_and_origin,
         /*user_gesture=*/false,
         /*audio_stream_selection_info_ptr=*/
         NewSearchBySessionId({}), std::move(generate_stream_cb),
@@ -2090,12 +2169,118 @@ class MediaStreamManagerTestWithWebContents : public MediaStreamManagerTest {
     return future.Take();
   }
 
+  struct SharedPageRequestIdLabels {
+    std::string audio_label;
+    std::string video_label;
+  };
+
+  // Opens an audio-only request followed by a video-only request on
+  // `render_frame_host_id_`, both using `page_request_id`, and returns their
+  // labels. Sets up a single fake video capture device.
+  SharedPageRequestIdLabels GenerateAudioAndVideoStreamsWithSharedPageRequestId(
+      const MediaDeviceSaltAndOrigin& salt_and_origin,
+      int page_request_id) {
+    const std::string kAudioRawId = GetAudioInputDeviceId(0);
+    const char kVideoRawId[] = "video_device_1";
+    SetVideoCaptureDevices({media::VideoCaptureDeviceInfo{
+        media::VideoCaptureDeviceDescriptor{/*display_name=*/"Camera",
+                                            /*device_id=*/kVideoRawId}}});
+    const std::string kAudioHmacId =
+        GetHMACForRawMediaDeviceID(salt_and_origin, kAudioRawId);
+    const std::string kVideoHmacId =
+        GetHMACForRawMediaDeviceID(salt_and_origin, kVideoRawId);
+
+    SharedPageRequestIdLabels labels;
+    using StreamsGeneratedFuture =
+        base::test::TestFuture<blink::mojom::MediaStreamRequestResult,
+                               const std::string&,
+                               blink::mojom::StreamDevicesSetPtr, bool>;
+    {
+      StreamsGeneratedFuture audio_future;
+      GenerateStreams(render_frame_host_id_,
+                      GetAudioStreamControls(kAudioHmacId), salt_and_origin,
+                      audio_future.GetCallback(), page_request_id);
+      auto [result, label, devices, ptz] = audio_future.Take();
+      EXPECT_EQ(result, blink::mojom::MediaStreamRequestResult::OK);
+      labels.audio_label = label;
+    }
+    {
+      StreamsGeneratedFuture video_future;
+      GenerateStreams(render_frame_host_id_,
+                      GetVideoStreamControls(kVideoHmacId), salt_and_origin,
+                      video_future.GetCallback(), page_request_id);
+      auto [result, label, devices, ptz] = video_future.Take();
+      EXPECT_EQ(result, blink::mojom::MediaStreamRequestResult::OK);
+      labels.video_label = label;
+    }
+    return labels;
+  }
+
   RenderViewHostTestEnabler rvh_test_enabler_;
   TestBrowserContext browser_context_;
   std::unique_ptr<TestWebContents> web_contents_;
   raw_ptr<RenderFrameHost> render_frame_host_;
   GlobalRenderFrameHostId render_frame_host_id_;
 };
+
+TEST_F(MediaStreamManagerTestWithWebContents,
+       AudioOutputAuthorizationUsesBoundFrame) {
+  // The audio session is bound to a frame that exists. Whether the opened
+  // audio input has a matched output device depends on the audio hardware of
+  // the machine running the test. If it does, authorization looks up the frame
+  // to hash the output device ID, and is rejected if the frame does not exist.
+  const blink::MediaStreamDevice audio_device = CreateOrSearchAudioDeviceStream(
+      blink::mojom::StreamSelectionInfo::NewSearchOnlyByDeviceId({}),
+      render_frame_host_id_);
+  ASSERT_TRUE(audio_device.session_id());
+
+  const GlobalRenderFrameHostId other_frame(
+      render_frame_host_id_.child_id,
+      render_frame_host_id_.frame_routing_id + 1);
+  const GlobalRenderFrameHostId other_process(
+      ChildProcessId(render_frame_host_id_.child_id.value() + 1),
+      render_frame_host_id_.frame_routing_id);
+
+  {
+    AudioOutputAuthorizationHandler handler(audio_system_.get(),
+                                            media_stream_manager_.get(),
+                                            render_frame_host_id_);
+    base::test::TestFuture<media::OutputDeviceStatus,
+                           const media::AudioParameters&, const std::string&,
+                           const std::string&>
+        authorization;
+    handler.RequestDeviceAuthorization(audio_device.session_id(), std::string(),
+                                       authorization.GetCallback());
+    // The selected device may be either the default device or an output device
+    // matched to the audio input. Only authorization is relevant here.
+    EXPECT_EQ(authorization.Get<0>(), media::OUTPUT_DEVICE_STATUS_OK);
+  }
+
+  const auto expect_not_authorized =
+      [&](GlobalRenderFrameHostId render_frame_host_id) {
+        SCOPED_TRACE(testing::Message()
+                     << "child_id=" << render_frame_host_id.child_id.value()
+                     << ", frame_routing_id="
+                     << render_frame_host_id.frame_routing_id);
+        AudioOutputAuthorizationHandler handler(audio_system_.get(),
+                                                media_stream_manager_.get(),
+                                                render_frame_host_id);
+        base::test::TestFuture<media::OutputDeviceStatus,
+                               const media::AudioParameters&,
+                               const std::string&, const std::string&>
+            authorization;
+        handler.RequestDeviceAuthorization(audio_device.session_id(),
+                                           std::string(),
+                                           authorization.GetCallback());
+        EXPECT_EQ(authorization.Get<0>(),
+                  media::OUTPUT_DEVICE_STATUS_ERROR_NOT_AUTHORIZED);
+        EXPECT_EQ(authorization.Get<2>(), std::string());
+        EXPECT_EQ(authorization.Get<3>(), std::string());
+      };
+
+  expect_not_authorized(other_frame);
+  expect_not_authorized(other_process);
+}
 
 TEST_F(MediaStreamManagerTestWithWebContents,
        GetRawDeviceIdsOpenedForFrame_AudioCapture) {
@@ -2203,6 +2388,100 @@ TEST_F(MediaStreamManagerTestWithWebContents,
                   render_frame_host_,
                   blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE)
                   .empty());
+}
+
+TEST_F(MediaStreamManagerTestWithWebContents,
+       PermissionRevocationCancelsMatchingRequestWithSharedPageRequestId) {
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  web_contents_->NavigateAndCommit(kUrl);
+  render_frame_host_ = web_contents_->GetPrimaryMainFrame();
+  render_frame_host_id_ = render_frame_host_->GetGlobalId();
+
+  PermissionControllerImpl* permission_controller =
+      PermissionControllerImpl::FromBrowserContext(&browser_context_);
+  ASSERT_TRUE(permission_controller);
+  for (blink::PermissionType permission :
+       {blink::PermissionType::AUDIO_CAPTURE,
+        blink::PermissionType::VIDEO_CAPTURE}) {
+    base::test::TestFuture<PermissionControllerImpl::OverrideStatus> future;
+    permission_controller->SetPermissionOverride(
+        kOrigin, kOrigin, permission, blink::mojom::PermissionStatus::GRANTED,
+        future.GetCallback());
+    ASSERT_EQ(future.Get(),
+              PermissionControllerImpl::OverrideStatus::kOverrideSet);
+  }
+
+  // Register an audio request first and a video request second with the same
+  // page_request_id.
+  constexpr int kSharedPageRequestId = 7;
+  const auto [audio_label, video_label] =
+      GenerateAudioAndVideoStreamsWithSharedPageRequestId(
+          MediaDeviceSaltAndOrigin("salt", kOrigin), kSharedPageRequestId);
+
+  // Wait for UI-thread subscription and IO-thread SetPermissionSubscriptionIDs.
+  {
+    base::RunLoop subscribe_loop;
+    GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](base::OnceClosure quit) {
+                         GetIOThreadTaskRunner({})->PostTask(FROM_HERE,
+                                                             std::move(quit));
+                       },
+                       subscribe_loop.QuitClosure()));
+    subscribe_loop.Run();
+  }
+  ASSERT_EQ(
+      media_stream_manager_->GetDevicesOpenedByRequest(audio_label).size(), 1u);
+  ASSERT_EQ(
+      media_stream_manager_->GetDevicesOpenedByRequest(video_label).size(), 1u);
+
+  // Revoke camera permission only. This must cancel the video request, not the
+  // audio request sharing the same page_request_id.
+  base::test::TestFuture<PermissionControllerImpl::OverrideStatus>
+      revoke_future;
+  permission_controller->SetPermissionOverride(
+      kOrigin, kOrigin, blink::PermissionType::VIDEO_CAPTURE,
+      blink::mojom::PermissionStatus::DENIED, revoke_future.GetCallback());
+  ASSERT_EQ(revoke_future.Get(),
+            PermissionControllerImpl::OverrideStatus::kOverrideSet);
+
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return media_stream_manager_->GetDevicesOpenedByRequest(video_label)
+        .empty();
+  }));
+  // Flush the IO thread to verify the audio request is not cancelled.
+  {
+    base::RunLoop flush_loop;
+    GetIOThreadTaskRunner({})->PostTask(FROM_HERE, flush_loop.QuitClosure());
+    flush_loop.Run();
+  }
+  EXPECT_EQ(
+      media_stream_manager_->GetDevicesOpenedByRequest(audio_label).size(), 1u);
+
+  media_stream_manager_->CancelRequest(audio_label);
+}
+
+TEST_F(MediaStreamManagerTestWithWebContents,
+       CancelRequestByPageRequestIdCancelsAllMatchingRequests) {
+  constexpr int kSharedPageRequestId = 7;
+  const auto [audio_label, video_label] =
+      GenerateAudioAndVideoStreamsWithSharedPageRequestId(
+          MediaDeviceSaltAndOrigin::Empty(), kSharedPageRequestId);
+
+  ASSERT_EQ(
+      media_stream_manager_->GetDevicesOpenedByRequest(audio_label).size(), 1u);
+  ASSERT_EQ(
+      media_stream_manager_->GetDevicesOpenedByRequest(video_label).size(), 1u);
+
+  media_stream_manager_->CancelRequest(render_frame_host_id_,
+                                       /*requester_id=*/0,
+                                       kSharedPageRequestId);
+
+  EXPECT_TRUE(
+      media_stream_manager_->GetDevicesOpenedByRequest(audio_label).empty());
+  EXPECT_TRUE(
+      media_stream_manager_->GetDevicesOpenedByRequest(video_label).empty());
 }
 
 class MediaStreamManagerTestForTransfers : public MediaStreamManagerTest {
@@ -2463,7 +2742,8 @@ TEST_F(MediaStreamManagerTestForTransfers,
   EXPECT_EQ(result_, blink::mojom::MediaStreamRequestResult::INVALID_STATE);
 }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 class MediaStreamManagerCapturedSurfaceControlTest
     : public MediaStreamManagerTest {
  public:
@@ -2743,7 +3023,8 @@ TEST_P(MediaStreamManagerCapturedSurfaceControlActionTest,
   // TODO(crbug.com/41485502): Use a dedicated error.
   EXPECT_EQ(result_, CapturedSurfaceControlResult::kUnknownError);
 }
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 
 TEST_F(MediaStreamManagerTest,
        OpenNativeScreenCapturePicker_StopAudioCallbackStopsAudio) {

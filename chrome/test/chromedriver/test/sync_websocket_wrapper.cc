@@ -28,6 +28,15 @@ bool SyncWebSocketWrapper::Send(const std::string& message) {
   return wrapped_socket_->Send(message);
 }
 
+void SyncWebSocketWrapper::PostMessage(std::string message) {
+  wrapped_socket_->PostMessage(std::move(message));
+}
+
+SyncWebSocket::PostMessageCallback
+SyncWebSocketWrapper::GetPostMessageCallback() {
+  return wrapped_socket_->GetPostMessageCallback();
+}
+
 SyncWebSocket::StatusCode SyncWebSocketWrapper::ReceiveNextMessage(
     std::string* message,
     const Timeout& timeout) {
@@ -41,4 +50,15 @@ bool SyncWebSocketWrapper::HasNextMessage() {
 void SyncWebSocketWrapper::SetNotificationCallback(
     base::RepeatingClosure callback) {
   wrapped_socket_->SetNotificationCallback(std::move(callback));
+}
+
+void SyncWebSocketWrapper::RegisterCdpSessionHandler(std::string cdp_session_id,
+                                                     MessageCallback callback) {
+  wrapped_socket_->RegisterCdpSessionHandler(std::move(cdp_session_id),
+                                             std::move(callback));
+}
+
+void SyncWebSocketWrapper::UnregisterCdpSessionHandler(
+    const std::string& cdp_session_id) {
+  wrapped_socket_->UnregisterCdpSessionHandler(cdp_session_id);
 }

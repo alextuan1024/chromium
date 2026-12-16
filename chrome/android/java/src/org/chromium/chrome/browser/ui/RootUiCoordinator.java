@@ -6,9 +6,7 @@ package org.chromium.chrome.browser.ui;
 
 import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
-import static org.chromium.chrome.browser.app.ChromeActivity.HANDOFF_SDK_VERSION;
-import static org.chromium.chrome.browser.ui.activity_recreation.ActivityRecreationController.IS_TAB_SWITCHER_SHOWN;
-import static org.chromium.chrome.browser.ui.activity_recreation.ActivityRecreationController.URL_BAR_EDIT_TEXT;
+import static org.chromium.chrome.browser.handoff.HandoffUtils.HANDOFF_SDK_VERSION;
 
 import android.app.Activity;
 import android.app.Fragment;
@@ -59,7 +57,6 @@ import org.chromium.chrome.browser.ActivityUtils;
 import org.chromium.chrome.browser.ChromeActionModeHandler;
 import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.WebSearchDelegate;
-import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.autofill.anchored_dialog.AnchoredDialogCoordinator;
 import org.chromium.chrome.browser.autofill.anchored_dialog.AnchoredDialogCoordinatorProvider;
@@ -104,6 +101,7 @@ import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
 import org.chromium.chrome.browser.fullscreen.ImmersiveModeMetrics;
 import org.chromium.chrome.browser.fullscreen.ImmersiveModeMetrics.ImmersiveModeEntryMethod;
+import org.chromium.chrome.browser.fullscreen.ImmersiveModeMetrics.ImmersiveModeExitReason;
 import org.chromium.chrome.browser.glic.GlicKeyedService.GlicInvocationSource;
 import org.chromium.chrome.browser.handoff.HandoffController;
 import org.chromium.chrome.browser.host_zoom.HostZoomListenerFactory;
@@ -177,8 +175,8 @@ import org.chromium.chrome.browser.tab_ui.TabSwitcher;
 import org.chromium.chrome.browser.tabmodel.IncognitoStateProvider;
 import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
+import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
-import org.chromium.chrome.browser.tabmodel.TabModelSelectorBase;
 import org.chromium.chrome.browser.tabstrip.StripVisibilityState;
 import org.chromium.chrome.browser.tabwindow.TabWindowInfo;
 import org.chromium.chrome.browser.theme.AdjustedTopUiThemeColorProvider;
@@ -255,6 +253,7 @@ import org.chromium.components.messages.MessageDispatcherProvider;
 import org.chromium.components.messages.MessagesFactory;
 import org.chromium.components.signin.SigninFeatureMap;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
+import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
 import org.chromium.components.ukm.UkmRecorder;
 import org.chromium.components.web_distiller.core.WebDistillerUrlUtils;
 import org.chromium.content_public.browser.BrowserContextHandle;
@@ -403,6 +402,7 @@ public class RootUiCoordinator
     private @Nullable BottomSheetObserver mBottomSheetObserver;
     protected final CallbackController mCallbackController;
     protected final BrowserControlsManager mBrowserControlsManager;
+    private @Nullable ChromeActionModeHandler mChromeActionModeHandler;
     private BrowserControlsStateProvider.@Nullable Observer mBrowserControlsObserver;
     protected final MonotonicObservableSupplier<TabModelSelector> mTabModelSelectorSupplier;
     protected final OneshotSupplier<TabSwitcher> mTabSwitcherSupplier;
@@ -977,6 +977,11 @@ public class RootUiCoordinator
         destroyUnownedUserDataSuppliers();
         mActivityLifecycleDispatcher.unregister(this);
 
+        if (mChromeActionModeHandler != null) {
+            mChromeActionModeHandler.destroy();
+            mChromeActionModeHandler = null;
+        }
+
         if (mExclusiveAccessManager != null) {
             mExclusiveAccessManager.destroy();
         }
@@ -1296,9 +1301,6 @@ public class RootUiCoordinator
     @Override
     public void onInflationComplete() {
         mScrimManagerSupplier.set(buildScrimWidget());
-        if (!ChromeFeatureList.sAndroidStartupImprovements.isEnabled()) {
-            mFindToolbarManagerSupplier.get();
-        }
         initializeToolbar();
     }
 
@@ -1319,14 +1321,15 @@ public class RootUiCoordinator
                     };
             modalDialogManager.addObserver(mModalDialogManagerObserver);
         }
-        new ChromeActionModeHandler(
-                mActivityTabProvider,
-                new WebSearchDelegate(mActivityTabProvider, mTabModelSelectorSupplier)
-                        ::performSearch,
-                showWebSearchInActionMode(),
-                mShareDelegateSupplier,
-                mBrowserControlsManager,
-                mReadAloudControllerSupplier);
+        mChromeActionModeHandler =
+                new ChromeActionModeHandler(
+                        mActivityTabProvider,
+                        new WebSearchDelegate(mActivityTabProvider, mTabModelSelectorSupplier)
+                                ::performSearch,
+                        showWebSearchInActionMode(),
+                        mShareDelegateSupplier,
+                        mBrowserControlsManager,
+                        mReadAloudControllerSupplier);
 
         mCaptureController =
                 new MediaCaptureOverlayController(
@@ -1438,11 +1441,7 @@ public class RootUiCoordinator
         if (contextualSearchManager != null) {
             contextualSearchManager.addObserver(mReadAloudContextualSearchObserver);
         }
-        if (!ChromeFeatureList.sAndroidStartupImprovements.isEnabled()) {
-            initReaderModeBottomSheetManager();
-        } else {
-            initReaderModeBottomSheetLazyObserver();
-        }
+        initReaderModeBottomSheetLazyObserver();
 
         if (DeviceInfo.isAutomotive()) {
             mAutomotiveBackButtonToolbarCoordinator =
@@ -1511,7 +1510,7 @@ public class RootUiCoordinator
                 new ReaderModeBottomSheetManager(
                         mActivity,
                         assertNonNull(getBottomSheetController()),
-                        mActivityTabProvider,
+                        mActivityTabProvider.asObservable(),
                         mBrowserControlsManager,
                         mTopUiThemeColorProvider);
         if (mReaderModeTabObserver != null) {
@@ -1948,34 +1947,46 @@ public class RootUiCoordinator
         if (id == R.id.show_menu && mAppMenuCoordinator != null) {
             mAppMenuCoordinator.showAppMenuForKeyboardEvent();
             return true;
-        } else if (id == R.id.find_in_page_id) {
+        } else if (id == R.id.find_in_page_id
+                || id == R.id.find_next_id
+                || id == R.id.find_previous_id) {
+            if (mLayoutStateProvider != null
+                    && mLayoutStateProvider.isLayoutVisible(LayoutType.HUB)) {
+                return false;
+            }
             Tab tab = mActivityTabProvider.get();
+            if (tab == null) return false;
             // PDF pages require Android pdf viewer API to "find in page".
-            if (tab != null) {
-                NativePage nativePage = tab.getNativePage();
-                if (nativePage != null && nativePage.isPdf()) {
-                    assert nativePage instanceof PdfPage;
-                    return ((PdfPage) nativePage).findInPage();
+            NativePage nativePage = tab.getNativePage();
+            if (nativePage != null && nativePage.isPdf()) {
+                assert nativePage instanceof PdfPage;
+                PdfPage pdfPage = (PdfPage) nativePage;
+                boolean handled =
+                        id == R.id.find_in_page_id
+                                ? pdfPage.findInPage()
+                                : pdfPage.findNext(id == R.id.find_next_id);
+                if (!handled) return false;
+            } else {
+                FindToolbarManager findToolbarManager = getOrCreateFindToolbarManager();
+                // Null only after destroy(). Report the action as handled anyway: there is nothing
+                // to show, and no other (equally torn down) handler should get a chance to act on
+                // it.
+                if (findToolbarManager == null) return true;
+                if (id == R.id.find_in_page_id) {
+                    findToolbarManager.showToolbar();
+                } else {
+                    findToolbarManager.findNext(/* forward= */ id == R.id.find_next_id);
                 }
             }
-
-            FindToolbarManager findToolbarManager = getOrCreateFindToolbarManager();
-            // Null only after destroy(). Report the action as handled anyway: there is nothing to
-            // show, and no other (equally torn down) handler should get a chance to act on it.
-            if (findToolbarManager == null) return true;
-            findToolbarManager.showToolbar();
-
             if (fromMenu) {
                 RecordUserAction.record("MobileMenuFindInPage");
-                if (tab == null) {
-                    return true;
-                }
                 WebContents webContents = tab.getWebContents();
-                assert webContents != null;
-                new UkmRecorder(webContents, "MobileMenu.FindInPage")
-                        .addBooleanMetric("HasOccurred")
-                        .record();
-            } else {
+                if (webContents != null) {
+                    new UkmRecorder(webContents, "MobileMenu.FindInPage")
+                            .addBooleanMetric("HasOccurred")
+                            .record();
+                }
+            } else if (id == R.id.find_in_page_id) {
                 RecordUserAction.record("MobileShortcutFindInPage");
             }
             return true;
@@ -2018,6 +2029,7 @@ public class RootUiCoordinator
             TrackerFactory.getTrackerForProfile(tab.getProfile())
                     .notifyEvent(EventConstants.PAGE_ZOOM_OPENED);
             mPageZoomBarCoordinator.show(tab.getWebContents());
+            return true;
         } else if (id == R.id.fullscreen_button) {
             toggleImmersiveMode(fromMenu);
             return true;
@@ -2076,17 +2088,25 @@ public class RootUiCoordinator
             return;
         }
 
-        // Entry Method Split: Record whether Browser immersive mode was entered via the 3-dot app
-        // menu fullscreen button or via keyboard shortcut (F11).
-        if (!mFullscreenManager.getPersistentFullscreenMode()) {
+        // Entry Method Split and Exit Reason Breakdown: Record whether Browser immersive mode was
+        // entered via the 3-dot app menu fullscreen button or keyboard shortcut (F11). Also
+        // attribute an exit triggered via the keyboard shortcut.
+        boolean isExitingImmersiveMode = mFullscreenManager.getPersistentFullscreenMode();
+        if (!isExitingImmersiveMode) {
             ImmersiveModeMetrics.recordEntryMethod(
                     fromMenu
                             ? ImmersiveModeEntryMethod.APP_MENU_FULLSCREEN_BUTTON
                             : ImmersiveModeEntryMethod.KEYBOARD_SHORTCUT);
+        } else if (!fromMenu) {
+            mFullscreenManager.setPendingBrowserImmersiveExitReasonIfUnset(
+                    ImmersiveModeExitReason.KEYBOARD_SHORTCUT);
         }
 
         assumeNonNull(mExclusiveAccessManager);
         mExclusiveAccessManager.toggleBrowserFullscreenMode(/* userInitiated= */ true);
+        if (isExitingImmersiveMode && !fromMenu) {
+            mFullscreenManager.clearPendingBrowserImmersiveExitReason();
+        }
         if (mAppMenuCoordinator != null) {
             mAppMenuCoordinator.getAppMenuHandler().hideAppMenu();
         }
@@ -2223,12 +2243,7 @@ public class RootUiCoordinator
                     /* onShareRunnable= */ () -> {
                         assertNonNull(mToolbarManager).endFuseboxInput();
                     },
-                    /* onSigninTapped= */ () -> {
-                        assertNonNull(mToolbarManager).endFuseboxInput();
-                    },
                     mWindowAndroid,
-                    mActivityResultTracker,
-                    assertNonNull(mDeviceLockActivityLauncherSupplier.get()),
                     trackerSupplier,
                     mScrimManagerSupplier.asNonNull(),
                     mReaderModeIphControllerSupplier,
@@ -2266,22 +2281,15 @@ public class RootUiCoordinator
                             },
                             // Open Quick Delete Dialog callback:
                             () -> {
-                                Profile profile = mProfileSupplier.asNonNull().get();
-                                TabModelSelectorBase tabModelSelector =
-                                        ArchivedTabModelOrchestrator.getForProfile(profile)
-                                                .getTabModelSelector();
-                                assert tabModelSelector != null;
                                 QuickDeleteController quickDeleteController =
-                                        new QuickDeleteController(
+                                        QuickDeleteDelegateImpl.createController(
                                                 mActivity,
-                                                new QuickDeleteDelegateImpl(
-                                                        profile.getOriginalProfile(),
-                                                        mTabSwitcherSupplier),
+                                                mProfileSupplier.asNonNull().get(),
+                                                mTabSwitcherSupplier,
                                                 mModalDialogManagerSupplier.get(),
                                                 assertNonNull(mSnackbarManagerSupplier.get()),
                                                 mLayoutManager,
-                                                mTabModelSelectorSupplier.asNonNull().get(),
-                                                tabModelSelector);
+                                                mTabModelSelectorSupplier.asNonNull().get());
                                 quickDeleteController.showDialog();
                             },
                             TabWindowManagerSingleton::getInstance,
@@ -2540,9 +2548,9 @@ public class RootUiCoordinator
     }
 
     private FindToolbarManager createFindToolbarManager() {
-        // This uses the activity, so it must not run after destroy(). The lazy supplier is
-        // triggered from onInflationComplete() (flag off, i.e. long before destroy()) and from
-        // getOrCreateFindToolbarManager(), which returns early once the activity is gone.
+        // This uses the activity, so it must not run after destroy(). The lazy supplier is only
+        // triggered from getOrCreateFindToolbarManager(), which returns early once the activity is
+        // gone.
         assert mActivity != null;
         int stubId = getFindToolbarStub();
         FindToolbarManager manager =
@@ -2779,7 +2787,8 @@ public class RootUiCoordinator
                             mEdgeToEdgeManager,
                             mBrowserControlsManager,
                             mLayoutManagerSupplier,
-                            mFullscreenManager);
+                            mFullscreenManager,
+                            getSideUiStateProviderSupplier());
             mEdgeToEdgeControllerSupplier.set(mEdgeToEdgeController);
             // TODO(crbug.com/498302496): Pass mEdgeToEdgeController directly to downstream
             // consumers (e.g. ToolbarManager, NewTabAnimationLayout) instead of using
@@ -3065,14 +3074,7 @@ public class RootUiCoordinator
      *     information.
      */
     public void onSavePersistentState(PersistableBundle outPersistentState) {
-        if (mToolbarManager != null && mToolbarManager.isUrlBarFocused()) {
-            outPersistentState.putString(
-                    URL_BAR_EDIT_TEXT, mToolbarManager.getUrlBarTextWithoutAutocomplete());
-        }
-        if (mLayoutManager != null) {
-            outPersistentState.putBoolean(
-                    IS_TAB_SWITCHER_SHOWN, mLayoutManager.isLayoutVisible(LayoutType.HUB));
-        }
+        mActivityRecreationController.savePersistentState(outPersistentState);
     }
 
     /**
@@ -3117,14 +3119,25 @@ public class RootUiCoordinator
                     }
                 };
 
+        TabModelSelector tabModelSelector = mTabModelSelectorSupplier.get();
+        @Nullable TabModel regularTabModel =
+                tabModelSelector != null ? tabModelSelector.getModel(/* incognito= */ false) : null;
+
         mRestoreTabsFeatureHelper.maybeShowPromo(
                 mActivity,
                 mProfileSupplier.get(),
                 mTabCreatorManagerSupplier.asNonNull().get(),
+                regularTabModel,
+                getTabGroupUiActionHandlerSupplier(),
                 assertNonNull(getBottomSheetController()),
                 gtsTabListModelSizeSupplier,
                 scrollGTSToRestoredTabsCallback,
                 mModalDialogManagerSupplier);
+    }
+
+    /** Returns a supplier for the {@link TabGroupUiActionHandler} for this activity. */
+    protected Supplier<@Nullable TabGroupUiActionHandler> getTabGroupUiActionHandlerSupplier() {
+        return () -> null;
     }
 
     private void bringTabToFront(TabWindowInfo tabWindowInfo, GURL url) {
@@ -3216,6 +3229,10 @@ public class RootUiCoordinator
 
     public void setScrimManagerForTesting(ScrimManager scrimManager) {
         mScrimManagerSupplier.set(scrimManager);
+    }
+
+    public void setPageZoomBarCoordinatorForTesting(PageZoomBarCoordinator pageZoomBarCoordinator) {
+        mPageZoomBarCoordinator = pageZoomBarCoordinator;
     }
 
     public @Nullable ReaderModeBottomSheetManager initReaderModeBottomSheetManagerForTesting() {

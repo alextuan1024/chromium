@@ -28,8 +28,6 @@ import type {ContextualTasksOnboardingTooltipElement} from './onboarding_tooltip
 // </if>
 // clang-format on
 
-
-
 import '//resources/cr_elements/cr_button/cr_button.js';
 import './error_dialog.js';
 import './error_page.js';
@@ -60,12 +58,41 @@ import {isFullWebView} from './web_view_type.js';
 import type {WebViewType} from './web_view_type.js';
 import {WindowManager} from './window_manager.js';
 
-
 // <if expr="is_android and not enable_webui_contextual_tasks_composebox">
 // ContextualTasksComposeboxElement and ContextualTasksOnboardingTooltipElement
 // are not compiled on standard Android without composebox.
-type ContextualTasksComposeboxElement = any;
-type ContextualTasksOnboardingTooltipElement = any;
+interface ContextualTasksComposeboxElement extends HTMLElement {
+  clearInputAndFocus(querySubmitted?: boolean): void;
+  deleteFile(fileToken: unknown): void;
+  getComposebox(): {
+    getAutomaticActiveTabChipElement(): Element|null,
+    getContextEntrypointElement(): Element|null,
+    getHasAutomaticActiveTabChipToken(): boolean,
+    submitCleanup(): void,
+  };
+  injectInput(input: InjectedInput): Promise<void>;
+  onInputStateUpdate(
+      toolMode?: number, modelMode?: number,
+      data?: Record<string, unknown>): void;
+  startExpandAnimation(): void;
+  tryFocus(): void;
+}
+
+interface ContextualTasksOnboardingTooltipElement extends HTMLElement {
+  shouldShow: boolean;
+  numberOfTimesTooltipShownForTesting: number;
+  userDismissedTooltipForTesting: boolean;
+  tooltipResizeObserverForTesting: ResizeObserver|null;
+  updateTooltipVisibility(
+      hasToken: boolean, target: Element|null, container?: Element|null): void;
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    'contextual-tasks-onboarding-tooltip':
+        ContextualTasksOnboardingTooltipElement;
+  }
+}
 // </if>
 
 declare global {
@@ -226,7 +253,6 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
         reflect: true,
       },
       isAiPage_: {type: Boolean, reflect: true},
-      isUserSignedIn_: {type: Boolean},
       // <if expr="not is_android or enable_webui_contextual_tasks_composebox">
       isLensOverlayShowing_: {type: Boolean},
       isOverlayOpenForAimVisualSearch_: {type: Boolean},
@@ -261,9 +287,6 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
       friendlyZeroStateTitle: {type: String},
       friendlyZeroStateSubtitle: {type: String},
       occluders_: {type: Array},
-      // <if expr="not is_android or enable_webui_contextual_tasks_composebox">
-      showOnboardingTooltip_: {type: Boolean},
-      // </if>
       // <if expr="not is_android">
       askGTooltipTarget_: {type: Object},
       composeboxElement_: {type: Object},
@@ -301,7 +324,7 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
   protected accessor energyEffectEnabled_: boolean =
       loadTimeData.getBoolean('energyEffectEnabled');
   // <if expr="not is_android or enable_webui_contextual_tasks_composebox">
-  protected accessor showOnboardingTooltip_: boolean =
+  protected readonly showOnboardingTooltip_: boolean =
       loadTimeData.getBoolean('showOnboardingTooltip');
   // </if>
   // <if expr="not is_android">
@@ -344,7 +367,7 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
   // though top-level navigation could fail for numerous reasons.
   protected accessor isLoadError_: boolean = !window.navigator.onLine;
   protected accessor isAiPage_: boolean = loadTimeData.getBoolean('isAiPage');
-  protected accessor isUserSignedIn_: boolean =
+  protected readonly isUserSignedIn_: boolean =
       loadTimeData.getBoolean('isSignedIn');
   protected accessor isAimEligible_: boolean =
       loadTimeData.getBoolean('isAimEligible');
@@ -809,7 +832,8 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
     this.eventTracker_.removeAll();
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     // <if expr="not is_android">
     this.composeboxElement_ = this.composebox_;
     // </if>
@@ -1024,7 +1048,6 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
   }
   // </if>
 
-
   private playZeroStateAnimations_() {
     this.clearZeroStateAnimations_();
     this.classList.add('play-zero-state');
@@ -1202,7 +1225,6 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
     this.isFrameLoading = true;
     const wasAiPage = this.isAiPage_;
     const wasZeroState = this.isZeroState_;
-
 
     const {isAiPage} = await this.browserProxy_.handler.isAiPage(ev.url);
     const {isZeroState} = await this.browserProxy_.handler.isZeroState(ev.url);
@@ -1483,7 +1505,7 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
     // Set the bottom of the rect instead of the top to allow the composebox to
     // expand upwards.
     const style: string[] = [
-      `--composebox-margin-bottom: 0;`,  // Need to remove margin on the child
+      '--composebox-margin-bottom: 0;',  // Need to remove margin on the child
                                          // container.
       // <if expr="is_android">
       `--composebox-max-width: ${relativeRect.width}px;`,
@@ -1493,9 +1515,9 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
       `bottom: ${this.offsetHeight - relativeRect.bottom}px;`,
       `left: ${relativeRect.left}px;`,
       `width: ${relativeRect.width}px;`,
-      `margin: 0;`,
-      `max-width: none;`,
-      `min-width: 0;`,
+      'margin: 0;',
+      'max-width: none;',
+      'min-width: 0;',
     ];
     return style.join(' ');
   }
@@ -1516,9 +1538,9 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
       `bottom: ${this.offsetHeight - relativeRectTop + bottomGap}px;`,
       `left: ${relativeRectLeft}px;`,
       `width: ${width}px;`,
-      `margin: 0;`,
-      `max-width: none;`,
-      `min-width: 0;`,
+      'margin: 0;',
+      'max-width: none;',
+      'min-width: 0;',
     ].join(' ');
   }
   // </if>
@@ -1557,15 +1579,16 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
     } :
                                             null;
 
-    const scaledOccluders =
-        this.occluders_.map(occluder => ({
-                              top: occluder.top * scale,
-                              left: occluder.left * scale,
-                              width: occluder.width * scale,
-                              height: occluder.height * scale,
-                              right: occluder.right * scale,
-                              bottom: occluder.bottom * scale,
-                            }));
+    const scaledOccluders = this.occluders_.map(occluder => {
+      return {
+        top: occluder.top * scale,
+        left: occluder.left * scale,
+        width: occluder.width * scale,
+        height: occluder.height * scale,
+        right: occluder.right * scale,
+        bottom: occluder.bottom * scale,
+      };
+    });
 
     // If occluders are present, set the clip path and a z-index that ensures
     // the thread frame is above the occluders.
@@ -1644,7 +1667,6 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
   get isLoadErrorForTesting() {
     return this.isLoadError_;
   }
-
 
   getEnableNativeZeroStateSuggestionsForTesting() {
     return this.enableNativeZeroStateSuggestions_;
@@ -1751,17 +1773,33 @@ export class ContextualTasksAppElement extends ContextualTasksAppElementBase {
       }]);
     }
 
-    // Allow downloading files. This is necessary since aim can generate
-    // images for download.
-    this.$.threadFrame.addEventListener('permissionrequest', (e: Event) => {
-      const permissionEvent = e as chrome.webviewTag.PermissionRequestEvent |
-          PermissionRequestEvent;
-      if (permissionEvent.permission === 'download') {
-        permissionEvent.request.allow();
-      } else if (permissionEvent.permission === 'geolocation') {
-        permissionEvent.request.allow();
-      }
-    });
+    // Allow downloading files (since AIM can generate images for download) and
+    // geolocation requests only from the exact Google base origin. Registered
+    // via `eventTracker_` so it is cleaned up in `disconnectedCallback()`.
+    this.eventTracker_.add(
+        this.$.threadFrame, 'permissionrequest', (e: Event) => {
+          const permissionEvent =
+              e as chrome.webviewTag.PermissionRequestEvent |
+              PermissionRequestEvent;
+          if (permissionEvent.permission === 'download') {
+            permissionEvent.request.allow();
+          } else if (permissionEvent.permission === 'geolocation') {
+            const request = permissionEvent.request as
+                chrome.webviewTag.GeolocationPermissionRequest;
+            const parsedUrl = request.url ? URL.parse(request.url) : null;
+            const allowedOrigin = loadTimeData.valueExists('googleBaseOrigin') ?
+                loadTimeData.getString('googleBaseOrigin') :
+                '';
+            if (allowedOrigin && parsedUrl &&
+                parsedUrl.origin === allowedOrigin) {
+              request.allow();
+            } else {
+              request.deny();
+            }
+          } else {
+            permissionEvent.request.deny();
+          }
+        });
 
     const userAgentSuffix = loadTimeData.getString('userAgentSuffix');
     if (userAgentSuffix) {

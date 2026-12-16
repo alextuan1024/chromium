@@ -1,5 +1,6 @@
 include_rules = [
   "-chrome/browser",
+  # keep-sorted start
   "+chrome/browser/android/customtabs/chrome_origin_verifier.h",
   "+chrome/browser/android/oom_intervention/oom_intervention_decider.h",
   "+chrome/browser/android/search_permissions/search_permissions_service.h",
@@ -69,7 +70,6 @@ include_rules = [
   "+chrome/browser/history/web_history_service_factory.h",
   "+chrome/browser/language/url_language_histogram_factory.h",
   "+chrome/browser/lifetime/browser_shutdown.h",
-  "+chrome/browser/login_detection/login_detection_prefs.h",
   "+chrome/browser/media/cdm_document_service_impl.h",
   "+chrome/browser/media/clear_key_cdm_test_helper.h",
   "+chrome/browser/media/media_engagement_service.h",
@@ -88,7 +88,6 @@ include_rules = [
   "+chrome/browser/payments/browser_binding/browser_bound_key_deleter_service.h",
   "+chrome/browser/payments/browser_binding/browser_bound_key_deleter_service_factory.h",
   "+chrome/browser/payments/browser_binding/mock_browser_bound_key_deleter_service.h",
-  "+chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h",
   "+chrome/browser/permissions/permission_actions_history_factory.h",
   "+chrome/browser/permissions/permission_decision_auto_blocker_factory.h",
   "+chrome/browser/plugins/chrome_plugin_service_filter.h",
@@ -181,10 +180,12 @@ include_rules = [
   "+chrome/browser/webid/federated_identity_permission_context_factory.h",
   "+device/fido/cros/credential_store.h",
   "+device/fido/platform_credential_store.h",
+  # keep-sorted end
 ]
 
 specific_include_rules = {
   ".*_(unit|browser|api)test\\.cc": [
+    "+chrome/browser/preloading/prefetch/no_state_prefetch/no_state_prefetch_unit_test_utils.h",
     "+components/private_verification_tokens/common/private_verification_tokens_database.h",
     "+components/private_verification_tokens/common/private_verification_tokens_token.h"
   ],

@@ -32,6 +32,8 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kAndroidEnableBackgroundMediaLargeFormFactors);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidFallbackToNextSlot);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidForceTextInputStateUpdateUponFocus);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(
+    kAndroidForceTextInputStateUpdateUponWindowFocus);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidMediaInsertion);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidNavigationBlurTransitionAnimation);
 CONTENT_EXPORT extern const base::FeatureParam<int>
@@ -45,30 +47,9 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidPkAutocorrectUnderlineV2);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kAndroidRemoveSetLocalFocusWorkaroundOnBaklava);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidReplayDelKeyEvent);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidWarmUpSpareRendererWithTimeout);
-CONTENT_EXPORT extern const base::FeatureParam<std::string>
-    kAndroidSpareRendererCreationTiming;
-inline constexpr const char kAndroidSpareRendererCreationAfterLoading[] =
-    "after-loading";
-inline constexpr const char kAndroidSpareRendererCreationAfterFirstPaint[] =
-    "after-first-paint";
-inline constexpr const char
-    kAndroidSpareRendererCreationDelayedDuringLoading[] =
-        "delayed-during-loading";
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kAndroidSpareRendererAddNavigationThrottle;
-CONTENT_EXPORT extern const base::FeatureParam<int>
-    kAndroidSpareRendererCreationDelayMs;
-CONTENT_EXPORT extern const base::FeatureParam<int>
-    kAndroidSpareRendererTimeoutSeconds;
-CONTENT_EXPORT extern const base::FeatureParam<int>
-    kAndroidSpareRendererMemoryThreshold;
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kAndroidSpareRendererKillWhenBackgrounded;
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kAndroidSpareRendererOnlyForNavigation;
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kAndroidSpareRendererOnlyWarmupAfterWebPageLoaded;
+#if BUILDFLAG(IS_ANDROID)
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kAndroidSpeechRecognitionAudioLevels);
+#endif  // BUILDFLAG(IS_ANDROID)
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kArtificialUIDelay);
 CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kInitialWebUIDelayDuration);
 CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kViewsUIDelayDuration);
@@ -104,13 +85,6 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kClearCrossSiteCrossBrowsingContextGroupWindowName);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kDeferSessionStorageScavengingOnStartup);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kDeferSpeculativeRFHCreation);
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kWarmupSpareProcessCreationWhenDeferRFH;
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kCreateSpeculativeRFHFilterRestore;
-CONTENT_EXPORT extern const base::FeatureParam<int>
-    kCreateSpeculativeRFHDelayMs;
 // Allows full debugging of Top Chrome Webium in devtools.
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kDebugTopChromeWebUI);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionJsApi);
@@ -164,13 +138,15 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kForwardMemoryPressureToBlinkIsolates);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebIdentityDigitalCredentials);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebIdentityDigitalCredentialsCreation);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kGpuApiPermission);
+CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kGpuApiPermissionWebGPU);
+CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kGpuApiPermissionWebGL);
+CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kGpuApiPermissionWebNN);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kGuestViewMPArch);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kIdbSqliteBackingStore);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kIdbSqliteOnDiskRollout);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kIgnoreDuplicateNavs);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kInitialWebUI);
-CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
-                                          kInitialWebUIUseSeparateProcess);
 CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
                                           kInitialWebUIHighStreamPriority);
 CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kInitialWebUIWithoutSpellCheck);
@@ -185,9 +161,8 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
 CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
                                           kSkipIgnoreRendererInitiatedNavs);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kInstalledApp);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kInstalledAppProvider);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kIsolatesPriorityUseProcessPriority);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kIsolatesPriorityBestEffortWhenHidden);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kIsolatesPriorityUserVisibleAsBestEffort);
 // LINT.IfChange
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kIsolatedWebApps);
 // LINT.ThenChange(//PRESUBMIT.py)
@@ -203,10 +178,10 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kLazyBrowserInterfaceBroker);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kLoadingPredictorLimitPreconnectSocketCount);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kLogJsConsoleMessages);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kLowerPAMemoryLimitForNonMainRenderers);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kMBIMode);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebRtcHWDecoding);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebRtcHWEncoding);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebRtcSuspendInhibition);
 
 enum class MBIMode {
   // In this mode, the AgentSchedulingGroup will use the process-wide legacy IPC
@@ -241,6 +216,8 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kNetworkQualityEstimatorWebHoldback);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kNetworkServiceInProcess);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kNoSelectionMenuCaching);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kNoStatePrefetchHoldback);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(
+    kObserveURLLoaderFactoryDisconnectInProcess);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kOriginIsolationHeader);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kOverscrollHistoryNavigation);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPdfOpaqueOrigin);
@@ -269,9 +246,13 @@ CONTENT_EXPORT extern const base::FeatureParam<
     PrefetchAheadOfImminentNavigationForceWaitNVSHeaderPolicy>
     kPrefetchAheadOfImminentNavigationForceWaitNVSHeaderPolicy;
 CONTENT_EXPORT extern const base::FeatureParam<bool>
+    kPrefetchAheadOfImminentNavigationShouldBypassDataPipeTee;
+CONTENT_EXPORT extern const base::FeatureParam<bool>
     kPrefetchAheadOfImminentNavigationUseBlockUntilHeadTimeout;
 CONTENT_EXPORT extern const base::FeatureParam<bool>
     kPrefetchAheadOfImminentNavigationUsePrefetchLoaderTimeout;
+CONTENT_EXPORT extern const base::FeatureParam<base::TimeDelta>
+    kPrefetchAheadOfImminentNavigationPrefetchLoaderTimeout;
 
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrefetchOffTheMainThread);
 CONTENT_EXPORT extern const base::FeatureParam<bool>
@@ -289,6 +270,7 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
                                           kPrerender2ReuseSearchResultHost);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrerenderActivationBeacon);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPreviewHandwritingGesture);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrewarmNonPrerenderSpeculativeRFH);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kFeaturePolicyHeader);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrivacySandboxAdsAPIsOverride);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kProcessSelectionDeferringConditions);
@@ -313,7 +295,6 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(base::TimeDelta,
                                           kResourceBrokerGraceWindow);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kRestrictThreadPoolInBackground);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kRFHHiddenWhenHiddenButPainting);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kSpareRendererProcessPriority);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kSkipIPCChannelPausingForNonGuests);
 CONTENT_EXPORT extern const base::FeatureParam<bool>
     kSkipIPCChannelPausingForNonGuestsInternalWebUiOnly;
@@ -356,6 +337,7 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kUserMediaCaptureOnFocus);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebLockScreenApi);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebOTP);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebViewAsyncDrawOnly);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kSpareRendererForPrivilegedWebContents);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kSpareRendererForSitePerProcess);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kStrictOriginIsolation);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kSuppressDifferentOriginSubframeJSDialogs);
@@ -397,8 +379,6 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebOtpBackendAuto);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebPayments);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebUICodeCache);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebUIBundledCodeCache);
-CONTENT_EXPORT extern const base::FeatureParam<bool>
-    kWebUIBundledCodeCacheGenerateResourceMap;
 #if !BUILDFLAG(IS_ANDROID)
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kWebUIJSErrorReportingExtended);
 #endif
@@ -439,7 +419,6 @@ CONTENT_EXPORT extern const base::FeatureParam<int>
     kAndroidMonitorZoomScalingFactor;
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kGinJavaBridgeMojoSkipClearObjectsOnMainDocumentReady);
-CONTENT_EXPORT BASE_DECLARE_FEATURE(kReduceGpuPriorityOnBackground);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kRestrictInteractionsInSwipeRegionOnFullscreen);
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kSmartZoom);

@@ -23,7 +23,7 @@ import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarFeatures;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarConfigUtils;
-import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTask.NativeBrowserWindowInterface;
+import org.chromium.chrome.browser.ui.browser_window.NativeBrowserWindowInterface;
 import org.chromium.components.feature_engagement.EventConstants;
 import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.content_public.browser.RenderFrameHost;
@@ -194,7 +194,7 @@ public class GlicKeyedServiceImpl implements GlicKeyedService {
         if (BottomBarConfigUtils.isBottomBarEnabled(ContextUtils.getApplicationContext())) {
             return false;
         }
-        int setting = AdaptiveToolbarPrefs.getCustomizationSetting();
+        int setting = AdaptiveToolbarPrefs.getCustomizationSetting(profile);
         if (setting == AdaptiveToolbarButtonVariant.GLIC) {
             return true;
         }

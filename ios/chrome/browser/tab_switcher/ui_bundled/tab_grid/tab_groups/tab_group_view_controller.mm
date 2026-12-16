@@ -15,11 +15,11 @@
 #import "ios/chrome/browser/menu/ui_bundled/action_factory.h"
 #import "ios/chrome/browser/saved_tab_groups/ui/face_pile_color_updater.h"
 #import "ios/chrome/browser/saved_tab_groups/ui/face_pile_providing.h"
+#import "ios/chrome/browser/saved_tab_groups/ui/tab_group_removal_type.h"
 #import "ios/chrome/browser/share_kit/model/sharing_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
 #import "ios/chrome/browser/shared/model/web_state_list/tab_group.h"
 #import "ios/chrome/browser/shared/public/commands/tab_groups_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/elements/extended_touch_target_button.h"
 #import "ios/chrome/browser/shared/ui/elements/gradient/gradient_view.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
@@ -31,10 +31,10 @@
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_gradient_view.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_mutator.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_presentation_commands.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_removal_commands.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_groups_constants.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_bottom_toolbar.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_toolbars_grid_delegate.h"
-#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_group_action_type.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -70,7 +70,6 @@ constexpr CGFloat kSpace = 8;
 
 // Container constraints.
 constexpr CGFloat kContainerMargin = 12;
-constexpr CGFloat kDefaultContainerMultiplier = 0.8;
 constexpr CGFloat kContainerMultiplier = 0.75;
 constexpr CGFloat kContainerCornerRadius = 24;
 
@@ -335,11 +334,8 @@ UIButton* TopToolbarButton(Symbol symbol,
                                             constant:-kContainerMargin],
   ];
   _largeWidthConstraints = @[
-    [_container.widthAnchor
-        constraintEqualToAnchor:self.view.widthAnchor
-                     multiplier:IsChromeNextIaEnabled()
-                                    ? kContainerMultiplier
-                                    : kDefaultContainerMultiplier],
+    [_container.widthAnchor constraintEqualToAnchor:self.view.widthAnchor
+                                         multiplier:kContainerMultiplier],
   ];
 
   [self updateContainerConstraints];
@@ -347,11 +343,8 @@ UIButton* TopToolbarButton(Symbol symbol,
   [NSLayoutConstraint activateConstraints:@[
     [self.view.centerXAnchor constraintEqualToAnchor:_container.centerXAnchor],
     [self.view.centerYAnchor constraintEqualToAnchor:_container.centerYAnchor],
-    [_container.heightAnchor
-        constraintEqualToAnchor:self.view.heightAnchor
-                     multiplier:IsChromeNextIaEnabled()
-                                    ? kContainerMultiplier
-                                    : kDefaultContainerMultiplier],
+    [_container.heightAnchor constraintEqualToAnchor:self.view.heightAnchor
+                                          multiplier:kContainerMultiplier],
   ]];
 
   _topToolbar = [self configuredTopToolbar];
@@ -861,10 +854,10 @@ UIButton* TopToolbarButton(Symbol symbol,
 - (void)ungroup {
   // Shows the confirmation to ungroup the current group (keep the tab) and
   // close the view. Do nothing when a user cancels the action.
-  [_tabGroupsHandler
-      showTabGroupConfirmationForAction:TabGroupActionType::kUngroupTabGroup
-                                  group:_tabGroup
-                             sourceView:_menuButton];
+  [self.tabGroupRemovalHandler
+      requestTabGroupRemoval:TabGroupRemovalType::kUngroup
+                       group:_tabGroup
+                  sourceView:_menuButton];
 }
 
 // Closes the tabs and deletes the current group and closes the view.
@@ -877,10 +870,10 @@ UIButton* TopToolbarButton(Symbol symbol,
 - (void)deleteGroup {
   // Shows the confirmation to delete the tabs, delete the current group and
   // close the view. Do nothing when a user cancels the action.
-  [_tabGroupsHandler
-      showTabGroupConfirmationForAction:TabGroupActionType::kDeleteTabGroup
-                                  group:_tabGroup
-                             sourceView:_menuButton];
+  [self.tabGroupRemovalHandler
+      requestTabGroupRemoval:TabGroupRemovalType::kDelete
+                       group:_tabGroup
+                  sourceView:_menuButton];
 }
 
 // Deletes the shared group and closes the view.
@@ -888,10 +881,10 @@ UIButton* TopToolbarButton(Symbol symbol,
   CHECK(_gridViewController.shared);
   CHECK_EQ(_sharingState, SharingState::kSharedAndOwned);
 
-  [_tabGroupsHandler
-      startLeaveOrDeleteSharedGroup:_tabGroup
-                          forAction:TabGroupActionType::kDeleteSharedTabGroup
-                         sourceView:_menuButton];
+  [self.tabGroupRemovalHandler
+      requestTabGroupRemoval:TabGroupRemovalType::kDeleteShared
+                       group:_tabGroup
+                  sourceView:_menuButton];
 }
 
 // Leaves the shared group and closes the view.
@@ -899,10 +892,10 @@ UIButton* TopToolbarButton(Symbol symbol,
   CHECK(_gridViewController.shared);
   CHECK_EQ(_sharingState, SharingState::kShared);
 
-  [_tabGroupsHandler
-      startLeaveOrDeleteSharedGroup:_tabGroup
-                          forAction:TabGroupActionType::kLeaveSharedTabGroup
-                         sourceView:_menuButton];
+  [self.tabGroupRemovalHandler
+      requestTabGroupRemoval:TabGroupRemovalType::kLeaveShared
+                       group:_tabGroup
+                  sourceView:_menuButton];
 }
 
 // Called when the size class changed.

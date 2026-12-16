@@ -19,8 +19,6 @@ class AuthenticationService;
 class FullscreenBrowserAgent;
 @protocol FullscreenBrowserAgentObserving;
 @protocol FullscreenCommands;
-class FullscreenController;
-@protocol FullscreenUIElement;
 class GeminiBrowserAgent;
 @protocol GeminiCommands;
 class GeminiService;
@@ -30,7 +28,6 @@ class GeminiService;
 class PrefService;
 class ProfileIOS;
 @protocol SceneCommands;
-@class SceneLayoutState;
 @class SceneState;
 @protocol SettingsCommands;
 class TabBasedIPHBrowserAgent;
@@ -86,9 +83,6 @@ class WebStateList;
 // Handler for the lens overlay commands.
 @property(nonatomic, weak) id<LensOverlayCommands> lensOverlayHandler;
 
-// The layout state of the scene.
-@property(nonatomic, weak) SceneLayoutState* layoutState;
-
 // The scene state used to gate UI updates until the scene UI is enabled.
 @property(nonatomic, weak) SceneState* sceneState;
 
@@ -99,18 +93,13 @@ class WebStateList;
 @property(nonatomic, weak) id<FullscreenCommands> incognitoFullscreenHandler;
 
 // The consumer of this mediator.
-@property(nonatomic, weak)
-    id<AppBarConsumer, FullscreenUIElement, FullscreenBrowserAgentObserving>
-        consumer;
+@property(nonatomic, weak) id<AppBarConsumer, FullscreenBrowserAgentObserving>
+    consumer;
 
 // Initializes the mediator with the two web state lists.
 - (instancetype)
            initWithRegularWebStateList:(WebStateList*)regularWebStateList
                  incognitoWebStateList:(WebStateList*)incognitoWebStateList
-           regularFullscreenController:
-               (FullscreenController*)regularFullscreenController
-         incognitoFullscreenController:
-             (FullscreenController*)incognitoFullscreenController
          regularFullscreenBrowserAgent:
              (FullscreenBrowserAgent*)regularFullscreenBrowserAgent
        incognitoFullscreenBrowserAgent:
@@ -147,10 +136,6 @@ class WebStateList;
 
 // Resets the incognito web state list.
 - (void)setIncognitoWebStateList:(WebStateList*)incognitoWebStateList;
-
-// Resets the incognito fullscreen controller.
-- (void)setIncognitoFullscreenController:
-    (FullscreenController*)fullscreenController;
 
 // Resets the incognito fullscreen browser agent.
 - (void)setIncognitoFullscreenBrowserAgent:

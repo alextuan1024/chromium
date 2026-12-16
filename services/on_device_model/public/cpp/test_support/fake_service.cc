@@ -219,6 +219,12 @@ void FakeOnDeviceSession::Score(const std::string& text,
   std::move(callback).Run(0.5);
 }
 
+void FakeOnDeviceSession::ScoreTokens(const std::vector<std::string>& texts,
+                                      ScoreTokensCallback callback) {
+  TRACE_EVENT("optimization_guide", "FakeOnDeviceSession::ScoreTokens");
+  std::move(callback).Run(std::vector<float>(texts.size(), 0.5f));
+}
+
 void FakeOnDeviceSession::GetProbabilitiesBlocking(
     const std::string& text,
     GetProbabilitiesBlockingCallback callback) {
@@ -372,6 +378,7 @@ void FakeOnDeviceSession::GenerateImpl(
   }
 
   uint32_t output_token_count = 0;
+  base::TimeDelta remaining_execute_delay = settings_->execute_delay;
   if (settings_->model_execute_result.empty()) {
     for (const auto& context : context_) {
       std::string text = CtxToString(*context, params_->capabilities);
@@ -381,6 +388,8 @@ void FakeOnDeviceSession::GenerateImpl(
       output_token_count += text.size();
       auto chunk = mojom::ResponseChunk::New();
       chunk->text = text;
+      chunk->execution_duration =
+          std::exchange(remaining_execute_delay, base::TimeDelta());
       remote->OnResponse(std::move(chunk));
     }
     if (params_->top_k != ml::kMinTopK ||
@@ -388,6 +397,8 @@ void FakeOnDeviceSession::GenerateImpl(
       auto chunk = mojom::ResponseChunk::New();
       chunk->text += "TopK: " + base::NumberToString(params_->top_k) +
                      ", Temp: " + base::NumberToString(params_->temperature);
+      chunk->execution_duration =
+          std::exchange(remaining_execute_delay, base::TimeDelta());
       remote->OnResponse(std::move(chunk));
     }
   } else {
@@ -395,6 +406,8 @@ void FakeOnDeviceSession::GenerateImpl(
       output_token_count += text.size();
       auto chunk = mojom::ResponseChunk::New();
       chunk->text = text;
+      chunk->execution_duration =
+          std::exchange(remaining_execute_delay, base::TimeDelta());
       remote->OnResponse(std::move(chunk));
     }
   }
@@ -409,6 +422,7 @@ void FakeOnDeviceSession::GenerateImpl(
   }
 
   auto summary = mojom::ResponseSummary::New();
+  summary->execution_duration = remaining_execute_delay;
   constexpr int kEosTokenCount = 1;
   summary->output_token_count = output_token_count + kEosTokenCount;
   if (options->max_output_tokens &&
@@ -440,7 +454,7 @@ void FakeOnDeviceSession::AppendImpl(
   uint32_t tokens_processed = std::min(input_tokens, max_tokens);
   context_.emplace_back(std::move(options));
   if (client) {
-    client->OnComplete(tokens_processed);
+    client->OnComplete(tokens_processed, settings_->append_delay);
   }
 }
 
@@ -608,7 +622,9 @@ void FakeSafetyModelHolder::Reset(
 }
 
 FakeDecisionModel::FakeDecisionModel(
-    on_device_model::mojom::DecisionModelParamsPtr params) {
+    FakeOnDeviceServiceSettings* settings,
+    on_device_model::mojom::DecisionModelParamsPtr params)
+    : settings_(settings) {
   if (params) {
     if (params->assets.weights.IsFile() &&
         params->assets.weights.file().IsValid()) {
@@ -628,6 +644,7 @@ void FakeDecisionModel::StartSession(
     mojo::PendingReceiver<mojom::DecisionSession> session) {
   TRACE_EVENT("optimization_guide", "FakeDecisionModel::StartSession",
               perfetto::Flow::FromPointer(this));
+  queries_.push_back(query.Clone());
   sessions_.Add(this, std::move(session), std::move(query));
 }
 
@@ -636,54 +653,75 @@ void FakeDecisionModel::Decide(const std::string& input,
   TRACE_EVENT("optimization_guide", "FakeDecisionModel::Decide",
               perfetto::Flow::FromPointer(this), "input", input);
   CHECK(has_decision_model_);
-  if (input.find("fail") != std::string::npos) {
-    std::move(callback).Run(std::nullopt);
+  inputs_.push_back(input);
+  std::optional<std::vector<mojom::DecisionQuestionResultPtr>> response;
+  if (input.find("fail") == std::string::npos) {
+    const mojom::DecisionQueryPtr& query = sessions_.current_context();
+    std::vector<mojom::DecisionQuestionResultPtr> results;
+    // For each question, score options by checking whether their label appears
+    // as a substring of `input`:
+    // - If no options match (or all options match), distribute probability
+    //   uniformly across all options.
+    // - Otherwise, split 0.8 evenly among matching options and the remaining
+    //   0.2 evenly among non-matching options.
+    if (query) {
+      results.reserve(query->questions.size());
+      for (const auto& question : query->questions) {
+        auto result = mojom::DecisionQuestionResult::New();
+        const size_t num_options = question->options.size();
+        if (num_options == 0) {
+          results.push_back(std::move(result));
+          continue;
+        }
+
+        std::vector<float> scores(num_options, 0.0f);
+        size_t match_count = 0;
+        for (size_t i = 0; i < num_options; ++i) {
+          const std::string& label = question->options[i]->label;
+          if (!label.empty() && input.find(label) != std::string::npos) {
+            scores[i] = 1.0f;
+            ++match_count;
+          }
+        }
+
+        if (match_count == 0) {
+          result->probabilities.assign(num_options, 1.0f / num_options);
+        } else {
+          constexpr float kMatchedProb = 0.8f;
+          const float remaining_prob =
+              (match_count < num_options) ? (1.0f - kMatchedProb) : 1.0f;
+          const float per_match = (match_count < num_options)
+                                      ? (kMatchedProb / match_count)
+                                      : (1.0f / match_count);
+          const float per_non_match =
+              (match_count < num_options)
+                  ? (remaining_prob / (num_options - match_count))
+                  : 0.0f;
+          for (size_t i = 0; i < num_options; ++i) {
+            result->probabilities.push_back(scores[i] > 0.0f ? per_match
+                                                             : per_non_match);
+          }
+        }
+        results.push_back(std::move(result));
+      }
+    }
+    response = std::move(results);
+  }
+  if (settings_ && !settings_->execute_delay.is_zero()) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&FakeDecisionModel::FinishDecide,
+                       weak_factory_.GetWeakPtr(), std::move(callback),
+                       std::move(response)),
+        settings_->execute_delay);
     return;
   }
+  FinishDecide(std::move(callback), std::move(response));
+}
 
-  const mojom::DecisionQueryPtr& query = sessions_.current_context();
-  std::vector<mojom::DecisionQuestionResultPtr> results;
-  if (query) {
-    results.reserve(query->questions.size());
-    for (const auto& question : query->questions) {
-      auto result = mojom::DecisionQuestionResult::New();
-      const size_t num_options = question->options.size();
-      if (num_options == 0) {
-        results.push_back(std::move(result));
-        continue;
-      }
-
-      std::vector<float> scores(num_options, 0.0f);
-      size_t match_count = 0;
-      for (size_t i = 0; i < num_options; ++i) {
-        const std::string& label = question->options[i]->label;
-        if (!label.empty() && input.find(label) != std::string::npos) {
-          scores[i] = 1.0f;
-          ++match_count;
-        }
-      }
-
-      if (match_count == 0) {
-        result->probabilities.assign(num_options, 1.0f / num_options);
-      } else {
-        constexpr float kMatchedProb = 0.8f;
-        const float remaining_prob =
-            (match_count < num_options) ? (1.0f - kMatchedProb) : 1.0f;
-        const float per_match = (match_count < num_options)
-                                    ? (kMatchedProb / match_count)
-                                    : (1.0f / match_count);
-        const float per_non_match =
-            (match_count < num_options)
-                ? (remaining_prob / (num_options - match_count))
-                : 0.0f;
-        for (size_t i = 0; i < num_options; ++i) {
-          result->probabilities.push_back(scores[i] > 0.0f ? per_match
-                                                           : per_non_match);
-        }
-      }
-      results.push_back(std::move(result));
-    }
-  }
+void FakeDecisionModel::FinishDecide(
+    DecideCallback callback,
+    std::optional<std::vector<mojom::DecisionQuestionResultPtr>> results) {
   std::move(callback).Run(std::move(results));
 }
 
@@ -691,10 +729,12 @@ FakeDecisionModelHolder::FakeDecisionModelHolder() = default;
 FakeDecisionModelHolder::~FakeDecisionModelHolder() = default;
 
 void FakeDecisionModelHolder::Reset(
+    FakeOnDeviceServiceSettings* settings,
     mojom::DecisionModelParamsPtr params,
     mojo::PendingReceiver<mojom::DecisionModel> model_receiver) {
   model_.Clear();
-  auto test_model = std::make_unique<FakeDecisionModel>(std::move(params));
+  auto test_model =
+      std::make_unique<FakeDecisionModel>(settings, std::move(params));
   auto* raw_model = test_model.get();
   model_.Add(std::move(test_model), std::move(model_receiver), raw_model);
 }
@@ -792,7 +832,7 @@ void FakeOnDeviceModelService::LoadDecisionModel(
     std::move(callback).Run(mojom::LoadModelResult::kSuccess);
     return;
   }
-  decision_model_holder_.Reset(std::move(params), std::move(model));
+  decision_model_holder_.Reset(settings_, std::move(params), std::move(model));
   std::move(callback).Run(mojom::LoadModelResult::kSuccess);
 }
 
@@ -805,6 +845,7 @@ void FakeOnDeviceModelService::GetDeviceAndPerformanceInfo(
   performance_info->performance_class = settings_->performance_class;
   performance_info->vram_mb = settings_->vram_mb;
   auto device_info = mojom::DeviceInfo::New();
+  device_info->gpu_blocked_reason = settings_->gpu_blocked_reason;
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(std::move(callback), std::move(performance_info),

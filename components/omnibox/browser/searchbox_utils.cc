@@ -58,7 +58,14 @@ namespace searchbox {
 
 InteractionMetricsTracker::InteractionMetricsTracker() = default;
 
-InteractionMetricsTracker::~InteractionMetricsTracker() = default;
+InteractionMetricsTracker::~InteractionMetricsTracker() {
+  // Flush pending navigation metrics on teardown in case the searchbox is
+  // destroyed by navigation without firing a blur event (e.g., virtual focus
+  // keeping DOM focus in the input on match click).
+  if (focus_resulted_in_navigation_) {
+    FocusChanged(false);
+  }
+}
 
 void InteractionMetricsTracker::FocusChanged(bool focused) {
   if (focused) {
@@ -574,6 +581,15 @@ KeywordLabelNames GetKeywordLabelNames(const std::u16string& keyword,
   return names;
 }
 
+const gfx::VectorIcon& GetSearchSparkIcon() {
+#if BUILDFLAG(IS_IOS)
+  return gfx::VectorIcon::EmptyIcon();
+#else
+  return features::IsRoundedIconsEnabled() ? omnibox::kSearchSparkIcon
+                                           : omnibox::kSearchSparkOldIcon;
+#endif
+}
+
 const gfx::VectorIcon& GetKeywordVectorIcon(const TemplateURL& turl) {
 #if BUILDFLAG(IS_IOS)
   return gfx::VectorIcon::EmptyIcon();
@@ -585,8 +601,7 @@ const gfx::VectorIcon& GetKeywordVectorIcon(const TemplateURL& turl) {
     case StarterPackId::kGemini:
       return omnibox::kSparkIcon;
     case StarterPackId::kAiMode:
-      return features::IsRoundedIconsEnabled() ? omnibox::kSearchSparkIcon
-                                               : omnibox::kSearchSparkOldIcon;
+      return GetSearchSparkIcon();
     case StarterPackId::kBookmarks:
       return features::IsRoundedIconsEnabled()
                  ? omnibox::kStarFilledIcon
@@ -719,7 +734,9 @@ std::u16string GetAccessibilityLabelForSelection(
       if (AutocompleteMatch::IsFeaturedSearchType(match.type)) {
         int message_id = ask_keyword ? IDS_ACC_ASK_KEYWORD_MODE_WITH_SHORTCUT
                                      : IDS_ACC_KEYWORD_MODE_WITH_SHORTCUT;
-        return l10n_util::GetStringFUTF16(message_id, match.keyword,
+        const std::u16string& display_keyword =
+            match.fill_into_edit.empty() ? match.keyword : match.fill_into_edit;
+        return l10n_util::GetStringFUTF16(message_id, display_keyword,
                                           replacement_string);
       }
       int message_id =

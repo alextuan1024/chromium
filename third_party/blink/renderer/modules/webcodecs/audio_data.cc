@@ -246,6 +246,7 @@ media::SampleFormat RemovePlanar(media::SampleFormat format) {
 
     case media::kSampleFormatPlanarS32:
     case media::kSampleFormatS32:
+    case media::kSampleFormatS24:
       return media::kSampleFormatS32;
 
     case media::kSampleFormatPlanarF32:
@@ -292,6 +293,8 @@ class ArrayBufferContentsAsAudioExternalMemory
     CHECK_LE(base::to_address(span.end()),
              UNSAFE_TODO(contents_data + contents_.DataLength()));
   }
+
+  ~ArrayBufferContentsAsAudioExternalMemory() override { span_ = {}; }
 
  private:
   ArrayBufferContents contents_;

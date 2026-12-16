@@ -1,0 +1,257 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(!is_android)
+
+source_set("task_permission_dialog") {
+  sources = [
+    "agent_task_permission_dialog.cc",
+    "agent_task_permission_dialog.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//chrome/browser/agents",
+    "//ui/base",
+  ]
+
+  deps = [
+    "//chrome/app:generated_resources",
+    "//chrome/browser/ui/browser_window",
+    "//components/constrained_window",
+    "//components/strings:components_strings",
+    "//components/tabs:public",
+    "//components/url_formatter",
+    "//components/vector_icons",
+    "//ui/base/mojom",
+    "//ui/color:color_headers",
+    "//ui/compositor",
+    "//ui/gfx",
+    "//ui/views",
+    "//url",
+  ]
+}
+
+source_set("actuation_overlay") {
+  sources = [
+    "agent_actuation_overlay_view.cc",
+    "agent_actuation_overlay_view.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//chrome/browser/agents",
+    "//chrome/browser/ui/tabs:tab_strip_model_observer",
+    "//components/tabs:public",
+    "//content/public/browser",
+    "//ui/base/metadata",
+    "//ui/gfx",
+    "//ui/gfx/animation",
+    "//ui/gfx/geometry",
+    "//ui/views",
+  ]
+
+  deps = [
+    "//cc/paint",
+    "//chrome/app:generated_resources",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/tabs:tab_strip",
+    "//skia",
+    "//third_party/blink/public/common:headers",
+    "//ui/base",
+    "//ui/color",
+    "//ui/color:color_headers",
+    "//ui/compositor",
+    "//ui/views/controls/webview",
+  ]
+}
+
+source_set("agents") {
+  sources = [
+    "agent_button_base.cc",
+    "agent_button_base.h",
+    "agent_flyout_bubble_controller.cc",
+    "agent_flyout_bubble_controller.h",
+    "agent_install_dialog.cc",
+    "agent_install_dialog.h",
+    "agent_tab_strip_button.cc",
+    "agent_tab_strip_button.h",
+    "agent_toolbar_button.cc",
+    "agent_toolbar_button.h",
+    "agent_toolbar_buttons_container.cc",
+    "agent_toolbar_buttons_container.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//chrome/browser/agents",
+    "//chrome/browser/ui/views/bubble",
+    "//chrome/browser/ui/views/tabs:tab_strip_button",
+    "//chrome/browser/ui/views/toolbar:toolbar_button",
+    "//extensions/browser",
+    "//extensions/common",
+    "//ui/base",
+    "//ui/base/metadata",
+    "//ui/color:color_headers",
+    "//ui/gfx",
+    "//ui/views",
+  ]
+
+  deps = [
+    "//cc/paint",
+    "//chrome/app:branded_strings",
+    "//chrome/app:generated_resources",
+    "//chrome/app/theme:theme_resources",
+    "//chrome/browser/agents:prefs",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/themes",
+    "//chrome/browser/ui:layout_constants",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/color:color_headers",
+    "//chrome/browser/ui/side_panel",
+    "//chrome/browser/ui/webui/agents_flyout",
+    "//chrome/common",
+    "//chrome/common:chrome_features",
+    "//chrome/common/extensions",
+    "//components/constrained_window",
+    "//components/sessions",
+    "//components/tabs:public",
+    "//content/public/common",
+    "//net",
+    "//skia",
+    "//ui/color",
+    "//ui/compositor",
+    "//url",
+  ]
+}
+
+source_set("unit_tests") {
+  testonly = true
+  sources = [
+    "agent_actuation_overlay_view_unittest.cc",
+    "agent_install_dialog_unittest.cc",
+    "agent_task_permission_dialog_unittest.cc",
+    "agent_toolbar_buttons_container_unittest.cc",
+  ]
+  deps = [
+    ":actuation_overlay",
+    ":agents",
+    ":task_permission_dialog",
+    "//base/test:test_support",
+    "//base/version_info",
+    "//chrome/app:generated_resources",
+    "//chrome/browser/agents",
+    "//chrome/browser/agents:impl",
+    "//chrome/browser/agents:prefs",
+    "//chrome/browser/themes",
+    "//chrome/browser/ui:layout_constants",
+    "//chrome/browser/ui/browser_window/test:test_support",
+    "//chrome/browser/ui/color:color_headers",
+    "//chrome/browser/ui/side_panel:test_support",
+    "//chrome/browser/ui/tabs:tab_model",
+    "//chrome/browser/ui/tabs:tab_strip",
+    "//chrome/browser/ui/tabs:test_support",
+    "//chrome/common:chrome_features",
+    "//chrome/test:test_support",
+    "//chrome/test/views",
+    "//components/keyed_service/core",
+    "//components/prefs",
+    "//components/sessions",
+    "//components/strings:components_strings",
+    "//components/tabs:public",
+    "//components/tabs:test_support",
+    "//content/public/browser",
+    "//content/test:test_support",
+    "//extensions/browser",
+    "//extensions/common",
+    "//skia",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//third_party/blink/public/common:headers",
+    "//ui/base",
+    "//ui/base/mojom",
+    "//ui/color",
+    "//ui/compositor",
+    "//ui/events",
+    "//ui/events:test_support",
+    "//ui/gfx",
+    "//ui/gfx:test_support",
+    "//ui/views",
+    "//ui/views:test_support",
+    "//ui/views/controls/webview",
+    "//url",
+  ]
+}
+
+source_set("browser_tests") {
+  testonly = true
+  defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+  sources = [
+    "agent_flyout_bubble_controller_browsertest.cc",
+    "agent_install_dialog_browsertest.cc",
+    "agent_task_permission_dialog_browsertest.cc",
+  ]
+  deps = [
+    ":agents",
+    ":task_permission_dialog",
+    "//base/test:test_support",
+    "//base/version_info",
+    "//chrome/browser/agents",
+    "//chrome/browser/extensions",
+    "//chrome/browser/extensions:test_support",
+    "//chrome/browser/extensions/api/side_panel",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui:browser_window_header",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/side_panel",
+    "//chrome/browser/ui/tabs:tab_strip",
+    "//chrome/browser/ui/views/bubble",
+    "//chrome/browser/ui/views/frame:browser_view_header",
+    "//chrome/browser/ui/webui/top_chrome",
+    "//chrome/common:chrome_features",
+    "//chrome/test:test_support",
+    "//chrome/test/base:chrome_test_utils",
+    "//components/sessions",
+    "//components/tabs:public",
+    "//components/version_info",
+    "//content/public/browser",
+    "//content/test:test_support",
+    "//extensions:test_support",
+    "//extensions/browser",
+    "//extensions/common",
+    "//net",
+    "//net:test_support",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//ui/views",
+    "//url",
+  ]
+}
+
+source_set("interactive_ui_tests") {
+  testonly = true
+  defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+  sources = [ "agent_flyout_bubble_controller_interactive_uitest.cc" ]
+  deps = [
+    ":agents",
+    "//base/test:test_support",
+    "//build:buildflag_header_h",
+    "//chrome/browser/agents",
+    "//chrome/browser/agents:prefs",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui:view_ids",
+    "//chrome/browser/ui/views/bubble",
+    "//chrome/browser/ui/views/frame:browser_view_header",
+    "//chrome/browser/ui/views/toolbar",
+    "//chrome/common:chrome_features",
+    "//chrome/test:test_support",
+    "//chrome/test/base:interactive_test_utils",
+    "//components/prefs",
+    "//content/test:test_support",
+    "//testing/gtest",
+    "//ui/base:test_support",
+    "//ui/gfx",
+    "//ui/views",
+  ]
+}

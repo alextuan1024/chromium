@@ -8,15 +8,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/barrier_closure.h"
+#include "base/base_paths_win.h"
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/metrics/field_trial.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions_win.h"
@@ -98,6 +103,7 @@ TEST_F(TaskbarManagerTest, ShouldOfferToPin) {
   browser_util::ShouldOfferToPin(
       ShellUtil::GetBrowserModelId(/*is_per_user_install=*/true),
       browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
+      /*check_if_profiles_pinned=*/false,
       base::BindOnce(&TaskbarManagerTest::OnCanPinToTaskbarResult,
                      base::Unretained(this)));
 
@@ -155,6 +161,7 @@ TEST_F(TaskbarManagerTest, FallbackUsedForBrowserOnWin10) {
   browser_util::ShouldOfferToPin(
       ShellUtil::GetBrowserModelId(InstallUtil::IsPerUserInstall()),
       browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
+      /*check_if_profiles_pinned=*/false,
       base::BindOnce(&TaskbarManagerTest::OnCanPinToTaskbarResult,
                      base::Unretained(this)));
 
@@ -182,6 +189,7 @@ TEST_F(TaskbarManagerTest, FallbackNotUsedForOtherAppUserModelIds) {
   browser_util::ShouldOfferToPin(
       L"Chromium.TaskbarManagerTest.WebApp",
       browser_util::PinAppToTaskbarChannel::kPinWebApp,
+      /*check_if_profiles_pinned=*/false,
       base::BindOnce(&TaskbarManagerTest::OnCanPinToTaskbarResult,
                      base::Unretained(this)));
 
@@ -203,7 +211,7 @@ TEST_F(TaskbarManagerTest, ResultCallbackRunsOnCallingUIThread) {
   browser_util::ShouldOfferToPin(
       ShellUtil::GetBrowserModelId(/*is_per_user_install=*/true),
       browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
-      base::BindLambdaForTesting([&](bool) {
+      /*check_if_profiles_pinned=*/false, base::BindLambdaForTesting([&](bool) {
         ran_on_ui_thread =
             content::BrowserThread::CurrentlyOn(content::BrowserThread::UI);
         got_result_.Quit();
@@ -225,6 +233,7 @@ TEST_F(TaskbarManagerTest, ResultCallbackRunsOnCallingBackgroundSequence) {
         browser_util::ShouldOfferToPin(
             ShellUtil::GetBrowserModelId(/*is_per_user_install=*/true),
             browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
+            /*check_if_profiles_pinned=*/false,
             base::BindLambdaForTesting([&, calling_task_runner, quit](bool) {
               ran_on_calling_sequence =
                   calling_task_runner->RunsTasksInCurrentSequence();
@@ -234,6 +243,29 @@ TEST_F(TaskbarManagerTest, ResultCallbackRunsOnCallingBackgroundSequence) {
 
   got_result_.Run();
   EXPECT_TRUE(ran_on_calling_sequence);
+}
+
+// `IsAnyProfilePinnedToTaskbar()` should return false when no Chrome profile is
+// pinned, or when searching for pinned profiles fails.
+TEST_F(TaskbarManagerTest, IsAnyProfilePinnedToTaskbar) {
+  base::win::ScopedCOMInitializer com_initializer;
+  ASSERT_TRUE(com_initializer.Succeeded());
+
+  // Set taskbar shortcut folder paths to temp folders so checking for pinned
+  // profiles returns "not pinned".
+  base::ScopedPathOverride taskbar_override(base::DIR_TASKBAR_PINS);
+  base::ScopedPathOverride implicit_override(base::DIR_IMPLICIT_APP_SHORTCUTS);
+  EXPECT_FALSE(browser_util::internal::IsAnyProfilePinnedToTaskbar());
+
+  // Set taskbar shortcut folder paths to empty paths so checking for pinned
+  // profiles fails.
+  base::ScopedPathOverride empty_taskbar_override(base::DIR_TASKBAR_PINS,
+                                                  base::FilePath(),
+                                                  /*should_skip_check=*/true);
+  base::ScopedPathOverride empty_implicit_override(
+      base::DIR_IMPLICIT_APP_SHORTCUTS, base::FilePath(),
+      /*should_skip_check=*/true);
+  EXPECT_FALSE(browser_util::internal::IsAnyProfilePinnedToTaskbar());
 }
 
 // Tests for how taskbar pinning handles the process-wide App User Model ID
@@ -441,7 +473,7 @@ TEST_F(TaskbarManagerAppUserModelIdTest, ConcurrentPublicRequestsAllComplete) {
     browser_util::ShouldOfferToPin(
         ShellUtil::GetBrowserModelId(/*is_per_user_install=*/true),
         browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
-        count_result);
+        /*check_if_profiles_pinned=*/false, count_result);
   }
 
   run_loop.Run();
@@ -449,18 +481,19 @@ TEST_F(TaskbarManagerAppUserModelIdTest, ConcurrentPublicRequestsAllComplete) {
   EXPECT_EQ(kConcurrentFlowCount, results);
 }
 
-// Exercises the `IPinnedList3` fallback end to end on any host. The OS version
-// is faked as Windows 10 21H1 so the fallback is eligible even on Windows 11
-// bots, the Start Menu and Desktop directories and the policy registry hives
-// are redirected so the tests are hermetic, and `SetCanPinToTaskbarDelegate()`
-// blocks the real `IPinnedList3::Modify()` so nothing is ever pinned to the
-// host's taskbar.
-class TaskbarManagerPinnedList3FallbackTest : public testing::Test {
+// Base fixture for hermetic `IPinnedList3` fallback tests on any host. The OS
+// version is faked as Windows 10 21H1 so the fallback is eligible even on
+// Windows 11 bots, the Start Menu and Desktop directories and the policy
+// registry hives are redirected, and `SetCanPinToTaskbarDelegate()` blocks the
+// real `IPinnedList3::Modify()` so nothing is ever pinned to the host's
+// taskbar.
+class TaskbarManagerWin10PinnedList3TestBase : public testing::Test {
  public:
+  explicit TaskbarManagerWin10PinnedList3TestBase(
+      const base::Feature& enabled_feature)
+      : feature_list_(enabled_feature) {}
+
   void SetUp() override {
-    if (browser_util::PinLimitedAccessFeatureAvailable()) {
-      GTEST_SKIP() << "The fallback only runs when the feature is unavailable.";
-    }
     ASSERT_TRUE(com_initializer_.Succeeded());
     ASSERT_NO_FATAL_FAILURE(
         registry_override_.OverrideRegistry(HKEY_CURRENT_USER));
@@ -490,36 +523,6 @@ class TaskbarManagerPinnedList3FallbackTest : public testing::Test {
         path, properties, base::win::ShortcutOperation::kCreateAlways);
   }
 
-  // Runs `ShouldOfferToPin()` (if `check_only`) or `PinAppToTaskbar()` and
-  // returns the single result it recorded.
-  browser_util::PinResultMetric RunFlow(bool check_only,
-                                        const std::wstring& app_user_model_id) {
-    base::HistogramTester histogram_tester;
-    base::test::TestFuture<bool> future;
-    if (check_only) {
-      browser_util::ShouldOfferToPin(
-          app_user_model_id,
-          browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
-          future.GetCallback());
-    } else {
-      browser_util::PinAppToTaskbar(
-          app_user_model_id,
-          browser_util::PinAppToTaskbarChannel::kSettingsPage,
-          future.GetCallback());
-    }
-    const bool result = future.Get();
-    const std::vector<base::Bucket> buckets = histogram_tester.GetAllSamples(
-        check_only ? kShouldPinResultMetric : kPinResultMetric);
-    EXPECT_EQ(1u, buckets.size());
-    if (buckets.empty()) {
-      return browser_util::PinResultMetric::kMaxValue;
-    }
-    const auto metric =
-        static_cast<browser_util::PinResultMetric>(buckets[0].min);
-    EXPECT_EQ(metric == browser_util::PinResultMetric::kSuccess, result);
-    return metric;
-  }
-
   // The result the fallback should produce for `shortcut` once it reaches the
   // real `IPinnedList3`. That depends on the host: Windows 10 reports whether
   // it is pinned, but newer Windows 11 builds no longer provide the interface.
@@ -538,8 +541,9 @@ class TaskbarManagerPinnedList3FallbackTest : public testing::Test {
                       : browser_util::PinResultMetric::kTaskbarManagerError;
   }
 
-  base::test::ScopedFeatureList feature_list_{
-      browser_util::kWin10TaskbarPinFallback};
+  // `feature_list_` must be initialized before `task_environment_` starts
+  // thread-pool workers.
+  base::test::ScopedFeatureList feature_list_;
   base::test::ScopedOSInfoOverride os_override_{
       base::test::ScopedOSInfoOverride::Type::kWin10Pro21H1};
   base::ScopedPathOverride start_menu_override_{base::DIR_START_MENU};
@@ -553,6 +557,54 @@ class TaskbarManagerPinnedList3FallbackTest : public testing::Test {
   std::wstring app_user_model_id_;
   base::FilePath exe_path_;
   base::FilePath shortcut_path_;
+};
+
+// Exercises the `IPinnedList3` fallback end to end when the Limited Access
+// Feature is unavailable (`kWin10TaskbarPinFallback`).
+class TaskbarManagerPinnedList3FallbackTest
+    : public TaskbarManagerWin10PinnedList3TestBase {
+ public:
+  TaskbarManagerPinnedList3FallbackTest()
+      : TaskbarManagerWin10PinnedList3TestBase(
+            browser_util::kWin10TaskbarPinFallback) {}
+
+  void SetUp() override {
+    if (browser_util::PinLimitedAccessFeatureAvailable()) {
+      GTEST_SKIP() << "The fallback only runs when the feature is unavailable.";
+    }
+    TaskbarManagerWin10PinnedList3TestBase::SetUp();
+  }
+
+ protected:
+  // Runs `ShouldOfferToPin()` (if `check_only`) or `PinAppToTaskbar()` and
+  // returns the single result it recorded.
+  browser_util::PinResultMetric RunFlow(bool check_only,
+                                        const std::wstring& app_user_model_id) {
+    base::HistogramTester histogram_tester;
+    base::test::TestFuture<bool> future;
+    if (check_only) {
+      browser_util::ShouldOfferToPin(
+          app_user_model_id,
+          browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
+          /*check_if_profiles_pinned=*/false, future.GetCallback());
+    } else {
+      browser_util::PinAppToTaskbar(
+          app_user_model_id,
+          browser_util::PinAppToTaskbarChannel::kSettingsPage,
+          future.GetCallback());
+    }
+    const bool result = future.Get();
+    const std::vector<base::Bucket> buckets = histogram_tester.GetAllSamples(
+        check_only ? kShouldPinResultMetric : kPinResultMetric);
+    EXPECT_EQ(1u, buckets.size());
+    if (buckets.empty()) {
+      return browser_util::PinResultMetric::kMaxValue;
+    }
+    const auto metric =
+        static_cast<browser_util::PinResultMetric>(buckets[0].min);
+    EXPECT_EQ(metric == browser_util::PinResultMetric::kSuccess, result);
+    return metric;
+  }
 };
 
 TEST_F(TaskbarManagerPinnedList3FallbackTest, NoShortcut) {
@@ -639,4 +691,246 @@ TEST_F(TaskbarManagerPinnedList3FallbackTest, NotUsedWhenFeatureDisabled) {
   feature_list.InitAndDisableFeature(browser_util::kWin10TaskbarPinFallback);
   EXPECT_EQ(browser_util::PinResultMetric::kFeatureNotAvailable,
             RunFlow(/*check_only=*/true, app_user_model_id_));
+}
+
+// Exercises retrying via `IPinnedList3` when `ITaskbarManager` returns a
+// retryable WinRT API error (`kWin10TaskbarPinFallbackOnError`), and verifies
+// that it never activates or disturbs `kWin10TaskbarPinFallback` field trials.
+class TaskbarManagerErrorFallbackTest
+    : public TaskbarManagerWin10PinnedList3TestBase {
+ public:
+  TaskbarManagerErrorFallbackTest()
+      : TaskbarManagerWin10PinnedList3TestBase(
+            browser_util::kWin10TaskbarPinFallbackOnError) {}
+
+ protected:
+  browser_util::PinResultMetric RunErrorResult(
+      bool check_only,
+      const std::wstring& app_user_model_id,
+      browser_util::PinResultMetric winrt_result) {
+    base::test::TestFuture<browser_util::PinResultMetric> future;
+    browser_util::internal::OnLimitedAccessFeatureResult(
+        app_user_model_id, check_only, /*check_if_profiles_pinned=*/false,
+        future.GetSequenceBoundCallback(), winrt_result);
+    return future.Get();
+  }
+
+  // Installs separate inactive field trials for `kWin10TaskbarPinFallback` and
+  // `kWin10TaskbarPinFallbackOnError` so tests can verify each path activates
+  // only its own study.
+  void InitIsolatedFallbackTrials(
+      base::test::ScopedFeatureList& base_scope,
+      base::test::ScopedFeatureList& override_scope) {
+    base_scope.InitWithEmptyFeatureAndFieldTrialLists();
+
+    scoped_refptr<base::FieldTrial> existing_trial =
+        base::FieldTrialList::CreateFieldTrial("ExistingFallbackStudy",
+                                               "Enabled");
+    scoped_refptr<base::FieldTrial> error_trial =
+        base::FieldTrialList::CreateFieldTrial("ErrorFallbackStudy", "Enabled");
+    ASSERT_TRUE(existing_trial);
+    ASSERT_TRUE(error_trial);
+    ASSERT_FALSE(base::FieldTrialList::IsTrialActive("ExistingFallbackStudy"));
+    ASSERT_FALSE(base::FieldTrialList::IsTrialActive("ErrorFallbackStudy"));
+
+    auto custom_feature_list = std::make_unique<base::FeatureList>();
+    custom_feature_list->RegisterFieldTrialOverride(
+        browser_util::kWin10TaskbarPinFallback.name,
+        base::FeatureList::OVERRIDE_ENABLE_FEATURE, existing_trial.get());
+    custom_feature_list->RegisterFieldTrialOverride(
+        browser_util::kWin10TaskbarPinFallbackOnError.name,
+        base::FeatureList::OVERRIDE_ENABLE_FEATURE, error_trial.get());
+
+    override_scope.InitWithFeatureList(std::move(custom_feature_list));
+  }
+};
+
+TEST_F(TaskbarManagerErrorFallbackTest, RetriesOnRetryableWinRTErrors) {
+  // Without a matching shortcut, `PinWithPinnedList3()` always returns
+  // `kPinningNotAllowed`, proving even `kCOMError` enters the fallback on
+  // Windows 11 hosts where `IsShortcutPinnedToTaskbar()` returns nullopt.
+  EXPECT_EQ(browser_util::PinResultMetric::kPinningNotAllowed,
+            RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                           browser_util::PinResultMetric::kCOMError));
+
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+  for (auto error : {browser_util::PinResultMetric::kCOMError,
+                     browser_util::PinResultMetric::kTaskbarManagerError}) {
+    EXPECT_EQ(ExpectedIPinnedList3Result(shortcut_path_, /*check_only=*/true),
+              RunErrorResult(/*check_only=*/true, app_user_model_id_, error));
+    EXPECT_EQ(ExpectedIPinnedList3Result(shortcut_path_, /*check_only=*/false),
+              RunErrorResult(/*check_only=*/false, app_user_model_id_, error));
+  }
+}
+
+// Policy blocks, user-dismissed confirmation dialogs (`kPinCurrentAppFailed`),
+// async result failures (`kPostAsyncResultsFailed`, which may occur after the
+// confirmation dialog was shown), already-pinned states, and successes must
+// never be retried via `IPinnedList3`.
+TEST_F(TaskbarManagerErrorFallbackTest, DoesNotRetryNonRetryableResults) {
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+  for (auto result : {browser_util::PinResultMetric::kSuccess,
+                      browser_util::PinResultMetric::kPostAsyncResultsFailed,
+                      browser_util::PinResultMetric::kPinningNotAllowed,
+                      browser_util::PinResultMetric::kAlreadyPinned,
+                      browser_util::PinResultMetric::kPinCurrentAppFailed}) {
+    EXPECT_EQ(result,
+              RunErrorResult(/*check_only=*/false, app_user_model_id_, result));
+  }
+}
+
+TEST_F(TaskbarManagerErrorFallbackTest, GroupPolicyBlocksErrorFallback) {
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+  for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+    base::win::RegKey key(root,
+                          L"Software\\Policies\\Microsoft\\Windows\\Explorer",
+                          KEY_SET_VALUE);
+    ASSERT_EQ(ERROR_SUCCESS, key.WriteValue(L"NoPinningToTaskbar", 1));
+    EXPECT_EQ(browser_util::PinResultMetric::kPinningNotAllowed,
+              RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+    ASSERT_EQ(ERROR_SUCCESS, key.DeleteValue(L"NoPinningToTaskbar"));
+  }
+}
+
+TEST_F(TaskbarManagerErrorFallbackTest,
+       NotUsedWhenFeatureDisabledEvenIfExistingFallbackEnabled) {
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{browser_util::kWin10TaskbarPinFallback},
+      /*disabled_features=*/{browser_util::kWin10TaskbarPinFallbackOnError});
+  EXPECT_EQ(browser_util::PinResultMetric::kCOMError,
+            RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                           browser_util::PinResultMetric::kCOMError));
+}
+
+TEST_F(TaskbarManagerErrorFallbackTest, NotUsedOnUnsupportedWindowsOrWebApp) {
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+  EXPECT_EQ(browser_util::PinResultMetric::kCOMError,
+            RunErrorResult(/*check_only=*/true, app_user_model_id_ + L".WebApp",
+                           browser_util::PinResultMetric::kCOMError));
+
+  // Windows 11, and Windows 10 before RS5 (kWin10Pro is version 1703).
+  for (auto os : {base::test::ScopedOSInfoOverride::Type::kWin11Pro,
+                  base::test::ScopedOSInfoOverride::Type::kWin10Pro}) {
+    base::test::ScopedOSInfoOverride os_override(os);
+    EXPECT_EQ(browser_util::PinResultMetric::kCOMError,
+              RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+  }
+}
+
+// Verifies complete experiment isolation: handling a WinRT error activates only
+// `kWin10TaskbarPinFallbackOnError`'s trial (and only on retryable errors),
+// never activating a trial attached to the running `kWin10TaskbarPinFallback`
+// study.
+TEST_F(TaskbarManagerErrorFallbackTest, DoesNotActivateExistingFallbackTrial) {
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+
+  base::test::ScopedFeatureList base_scope;
+  base::test::ScopedFeatureList override_scope;
+  ASSERT_NO_FATAL_FAILURE(
+      InitIsolatedFallbackTrials(base_scope, override_scope));
+
+  // Non-retryable results must not activate either trial.
+  EXPECT_EQ(browser_util::PinResultMetric::kPinningNotAllowed,
+            RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                           browser_util::PinResultMetric::kPinningNotAllowed));
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ExistingFallbackStudy"));
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ErrorFallbackStudy"));
+
+  // Unsupported OS versions (Windows 11) must not activate either trial even on
+  // a retryable WinRT error.
+  {
+    base::test::ScopedOSInfoOverride win11_override(
+        base::test::ScopedOSInfoOverride::Type::kWin11Pro);
+    EXPECT_EQ(browser_util::PinResultMetric::kCOMError,
+              RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+    EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ExistingFallbackStudy"));
+    EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ErrorFallbackStudy"));
+  }
+
+  // A retryable WinRT error activates only the error-fallback trial.
+  EXPECT_EQ(ExpectedIPinnedList3Result(shortcut_path_, /*check_only=*/true),
+            RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                           browser_util::PinResultMetric::kCOMError));
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ExistingFallbackStudy"));
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive("ErrorFallbackStudy"));
+}
+
+// Reverse isolation check: the existing `!PinLimitedAccessFeatureAvailable()`
+// fallback path activates only `kWin10TaskbarPinFallback`'s trial and never
+// touches `kWin10TaskbarPinFallbackOnError`.
+TEST_F(TaskbarManagerErrorFallbackTest,
+       ExistingFallbackDoesNotActivateErrorFallbackTrial) {
+  if (browser_util::PinLimitedAccessFeatureAvailable()) {
+    GTEST_SKIP() << "The existing fallback only runs when LAF is unavailable.";
+  }
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+
+  base::test::ScopedFeatureList base_scope;
+  base::test::ScopedFeatureList override_scope;
+  ASSERT_NO_FATAL_FAILURE(
+      InitIsolatedFallbackTrials(base_scope, override_scope));
+
+  base::test::TestFuture<bool> future;
+  browser_util::ShouldOfferToPin(
+      app_user_model_id_,
+      browser_util::PinAppToTaskbarChannel::kPinToTaskbarInfoBar,
+      /*check_if_profiles_pinned=*/false, future.GetCallback());
+  ASSERT_TRUE(future.Wait());
+
+  EXPECT_TRUE(base::FieldTrialList::IsTrialActive("ExistingFallbackStudy"));
+  EXPECT_FALSE(base::FieldTrialList::IsTrialActive("ErrorFallbackStudy"));
+}
+
+TEST_F(TaskbarManagerErrorFallbackTest, RecordsFallbackOnErrorHistogram) {
+  static constexpr char kShouldPinFallbackHistogram[] =
+      "Windows.ShouldPinToTaskbarFallbackOnErrorResult";
+  static constexpr char kPinFallbackHistogram[] =
+      "Windows.TaskbarPinFallbackOnErrorResult";
+
+  ASSERT_TRUE(CreateShortcut(shortcut_path_, exe_path_));
+
+  {
+    base::HistogramTester histogram_tester;
+    const auto expected =
+        ExpectedIPinnedList3Result(shortcut_path_, /*check_only=*/true);
+    EXPECT_EQ(expected,
+              RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+    histogram_tester.ExpectUniqueSample(kShouldPinFallbackHistogram, expected,
+                                        1);
+    histogram_tester.ExpectTotalCount(kPinFallbackHistogram, 0);
+  }
+
+  {
+    base::HistogramTester histogram_tester;
+    const auto expected =
+        ExpectedIPinnedList3Result(shortcut_path_, /*check_only=*/false);
+    EXPECT_EQ(expected,
+              RunErrorResult(/*check_only=*/false, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+    histogram_tester.ExpectTotalCount(kShouldPinFallbackHistogram, 0);
+    histogram_tester.ExpectUniqueSample(kPinFallbackHistogram, expected, 1);
+  }
+
+  // Non-retryable errors and disabled-feature runs must not emit the histogram.
+  {
+    base::HistogramTester histogram_tester;
+    EXPECT_EQ(
+        browser_util::PinResultMetric::kPinningNotAllowed,
+        RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                       browser_util::PinResultMetric::kPinningNotAllowed));
+    base::test::ScopedFeatureList disabled_feature;
+    disabled_feature.InitAndDisableFeature(
+        browser_util::kWin10TaskbarPinFallbackOnError);
+    EXPECT_EQ(browser_util::PinResultMetric::kCOMError,
+              RunErrorResult(/*check_only=*/true, app_user_model_id_,
+                             browser_util::PinResultMetric::kCOMError));
+    histogram_tester.ExpectTotalCount(kShouldPinFallbackHistogram, 0);
+    histogram_tester.ExpectTotalCount(kPinFallbackHistogram, 0);
+  }
 }

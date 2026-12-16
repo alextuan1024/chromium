@@ -4774,7 +4774,14 @@ class ParameterizedLaunchWebAuthFlowTest
     : public LaunchWebAuthFlowFunctionTestWithPopupWindow,
       public testing::WithParamInterface<WebAuthFlowTestParams> {};
 
-IN_PROC_BROWSER_TEST_P(ParameterizedLaunchWebAuthFlowTest, RedirectMatching) {
+// TODO(https://crbug.com/585675029): Flaky on Android.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_RedirectMatching DISABLED_RedirectMatching
+#else
+#define MAYBE_RedirectMatching RedirectMatching
+#endif
+IN_PROC_BROWSER_TEST_P(ParameterizedLaunchWebAuthFlowTest,
+                       MAYBE_RedirectMatching) {
   const auto& params = GetParam();
 
   std::unique_ptr<net::EmbeddedTestServer> https_server = LaunchHttpsServer();
@@ -5117,7 +5124,7 @@ IN_PROC_BROWSER_TEST_F(OnSignInChangedEventTest,
   CoreAccountId primary_account_id = SignIn("primary@example.com");
 
   AddExpectedEvent(base::MakeRefCounted<EventArgs>(
-      api::identity::OnSignInChanged::Create(account_info, true)));
+      api::identity::OnSignInChanged::Create(account_info, false)));
 
   // Revoke the refresh token and verify that the callback fires.
   SetInvalidRefreshTokenForPrimaryAccount();
@@ -5137,7 +5144,7 @@ IN_PROC_BROWSER_TEST_F(OnSignInChangedEventTest,
   CoreAccountId primary_account_id = SignIn("primary@example.com");
 
   AddExpectedEvent(base::MakeRefCounted<EventArgs>(
-      api::identity::OnSignInChanged::Create(account_info, true)));
+      api::identity::OnSignInChanged::Create(account_info, false)));
   SetInvalidRefreshTokenForPrimaryAccount();
 
   account_info.id = "gaia_id_for_primary_example.com";

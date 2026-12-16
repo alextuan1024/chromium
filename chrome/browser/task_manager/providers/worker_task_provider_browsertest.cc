@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "chrome/browser/task_manager/providers/worker_task_provider.h"
-
 #include <memory>
 #include <vector>
 
@@ -16,16 +14,17 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_test_util.h"
 #include "chrome/browser/profiles/profile_window.h"
-#include "chrome/browser/task_manager/providers/task_provider_observer.h"
+#include "chrome/browser/task_manager/providers/chrome_worker_task_provider.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/strings/grit/components_strings.h"
+#include "components/task_manager/task_provider_observer.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
@@ -74,13 +73,13 @@ class WorkerTaskProviderBrowserTest : public InProcessBrowserTest,
   }
 
   void StartUpdating() {
-    task_provider_ = std::make_unique<WorkerTaskProvider>();
+    task_provider_ = std::make_unique<ChromeWorkerTaskProvider>();
     task_provider_->SetObserver(this);
   }
 
   void StopUpdating() {
-    task_provider_->ClearObserver();
     tasks_.clear();
+    task_provider_->ClearObserver();
     task_provider_.reset();
   }
 
@@ -133,9 +132,7 @@ class WorkerTaskProviderBrowserTest : public InProcessBrowserTest,
     }
   }
 
-  const std::vector<raw_ptr<Task, DanglingUntriaged>>& tasks() const {
-    return tasks_;
-  }
+  const std::vector<raw_ptr<Task>>& tasks() const { return tasks_; }
   TaskProvider* task_provider() const { return task_provider_.get(); }
 
  protected:
@@ -156,7 +153,7 @@ class WorkerTaskProviderBrowserTest : public InProcessBrowserTest,
   std::unique_ptr<WorkerTaskProvider> task_provider_;
 
   // Tasks created by |task_provider_|.
-  std::vector<raw_ptr<Task, DanglingUntriaged>> tasks_;
+  std::vector<raw_ptr<Task>> tasks_;
 
   base::OnceClosure quit_closure_for_waiting_;
 

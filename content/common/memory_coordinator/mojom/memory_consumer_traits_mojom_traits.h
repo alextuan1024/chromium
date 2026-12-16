@@ -8,10 +8,49 @@
 #include <utility>
 
 #include "base/memory_coordinator/traits.h"
-#include "content/common/memory_coordinator/mojom/memory_coordinator.mojom.h"
+#include "base/notreached.h"
+#include "build/build_config.h"
+#include "content/common/memory_coordinator/mojom/memory_coordinator.mojom-shared.h"
+#include "mojo/public/cpp/bindings/enum_traits.h"
 #include "mojo/public/cpp/bindings/struct_traits.h"
 
 namespace mojo {
+
+template <>
+struct EnumTraits<content::mojom::MemoryType,
+                  base::MemoryConsumerTraits::MemoryType> {
+  static content::mojom::MemoryType ToMojom(
+      base::MemoryConsumerTraits::MemoryType input) {
+    switch (input) {
+      case base::MemoryConsumerTraits::MemoryType::kNativeHeap:
+        return content::mojom::MemoryType::kNativeHeap;
+      case base::MemoryConsumerTraits::MemoryType::kV8Heap:
+        return content::mojom::MemoryType::kV8Heap;
+#if BUILDFLAG(IS_ANDROID)
+      case base::MemoryConsumerTraits::MemoryType::kJavaHeap:
+        return content::mojom::MemoryType::kJavaHeap;
+#endif
+      case base::MemoryConsumerTraits::MemoryType::kUnmanaged:
+        NOTREACHED();
+    }
+    NOTREACHED();
+  }
+
+  static base::MemoryConsumerTraits::MemoryType FromMojom(
+      content::mojom::MemoryType input) {
+    switch (input) {
+      case content::mojom::MemoryType::kNativeHeap:
+        return base::MemoryConsumerTraits::MemoryType::kNativeHeap;
+      case content::mojom::MemoryType::kV8Heap:
+        return base::MemoryConsumerTraits::MemoryType::kV8Heap;
+#if BUILDFLAG(IS_ANDROID)
+      case content::mojom::MemoryType::kJavaHeap:
+        return base::MemoryConsumerTraits::MemoryType::kJavaHeap;
+#endif
+    }
+    NOTREACHED();
+  }
+};
 
 template <>
 struct StructTraits<content::mojom::MemoryConsumerTraitsDataView,
@@ -51,9 +90,8 @@ struct StructTraits<content::mojom::MemoryConsumerTraitsDataView,
   static uint8_t recreate_memory_cost(const base::MemoryConsumerTraits& input) {
     return std::to_underlying(input.recreate_memory_cost);
   }
-  static uint8_t release_gc_references(
-      const base::MemoryConsumerTraits& input) {
-    return std::to_underlying(input.release_gc_references);
+  static uint8_t memory_type(const base::MemoryConsumerTraits& input) {
+    return std::to_underlying(input.memory_type);
   }
   static uint8_t garbage_collects_v8_heap(
       const base::MemoryConsumerTraits& input) {
@@ -96,8 +134,7 @@ struct StructTraits<content::mojom::MemoryConsumerTraitsDataView,
           ConvertToEnum(input.in_process(), &output->in_process) &&
           ConvertToEnum(input.recreate_memory_cost(),
                         &output->recreate_memory_cost) &&
-          ConvertToEnum(input.release_gc_references(),
-                        &output->release_gc_references) &&
+          ConvertToEnum(input.memory_type(), &output->memory_type) &&
           ConvertToEnum(input.garbage_collects_v8_heap(),
                         &output->garbage_collects_v8_heap) &&
           ConvertToEnum(input.is_stateful(), &output->is_stateful) &&

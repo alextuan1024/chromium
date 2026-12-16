@@ -8,10 +8,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/files/file_path.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
@@ -86,6 +89,7 @@ struct BookmarkNodeData {
     BookmarkNode::MetaInfoMap meta_info_map;
 
     int64_t id() const { return id_; }
+    void set_id(int64_t id) { id_ = id; }
 
    private:
     friend struct BookmarkNodeData;
@@ -141,10 +145,24 @@ struct BookmarkNodeData {
       ui::ClipboardBuffer buffer,
       base::OnceCallback<void(std::unique_ptr<BookmarkNodeData>)> callback);
 
+  // Parses newline-delimited valid URLs from `text` into bookmark data.
+  // Returns null if `text` is empty or any non-empty line is not a valid URL.
+  static std::unique_ptr<BookmarkNodeData> FromText(std::u16string_view text);
+
+  // Reads plain text from `buffer` and parses it via `FromText()`. Passes null
+  // to `callback` if the clipboard does not contain valid plain-text URLs.
+  // `notify_if_restricted` controls whether to notify the user if clipboard
+  // access is restricted by policy.
+  static void ReadFromTextClipboard(
+      ui::ClipboardBuffer buffer,
+      bool notify_if_restricted,
+      base::OnceCallback<void(std::unique_ptr<BookmarkNodeData>)> callback);
+
 #if defined(TOOLKIT_VIEWS)
-  // Writes elements to data. If there is only one element and it is a URL
-  // the URL and title are written to the clipboard in a format other apps can
-  // use.
+  // Writes elements to data. If the first element is a URL, its URL and title
+  // are written in a format other apps can use. If there are several elements
+  // and all of them are URLs, they're also written as text, one per line, like
+  // WriteToClipboard() does.
   // `profile_path` is used to identify which profile the data came from. Use an
   // empty path to indicate that the data is not associated with any profile.
   void Write(const base::FilePath& profile_path,
@@ -202,6 +220,12 @@ struct BookmarkNodeData {
   std::vector<Element> elements;
 
  private:
+#if !BUILDFLAG(IS_APPLE)
+  // Returns the URL of each URL element and the title of each folder, one per
+  // line.
+  std::u16string GetText() const;
+#endif
+
   // Path of the profile we originated from.
   base::FilePath profile_path_;
 };

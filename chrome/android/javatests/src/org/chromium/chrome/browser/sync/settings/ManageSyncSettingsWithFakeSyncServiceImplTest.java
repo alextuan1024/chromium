@@ -38,6 +38,7 @@ import androidx.test.filters.SmallTest;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -47,6 +48,7 @@ import org.mockito.junit.MockitoRule;
 import org.chromium.base.Promise;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.CommandLineFlags;
+import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.HistogramWatcher;
@@ -59,6 +61,8 @@ import org.chromium.chrome.browser.sync.FakeSyncServiceImpl;
 import org.chromium.chrome.browser.sync.SyncSettingsUtils;
 import org.chromium.chrome.browser.sync.SyncTestRule;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.components.signin.AccountManagerFacadeProvider;
 import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.test.util.FakeAccountManagerFacade;
@@ -87,12 +91,20 @@ public class ManageSyncSettingsWithFakeSyncServiceImplTest {
                 }
             };
 
-    // SettingsActivity has to be finished before the outer ChromeTabbedActivity can be finished,
-    // otherwise trying to finish ChromeTabbedActivity won't work (SyncTestRule extends
-    // ChromeTabbedActivityTestRule).
     @Rule(order = 1)
+    public final FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
+
+    // SettingsActivity has to be finished before the outer ChromeTabbedActivity can be finished,
+    // otherwise trying to finish ChromeTabbedActivity won't work.
+    @Rule(order = 2)
     public final SettingsTestRule<ManageSyncSettings> mSettingsTestRule =
             new SettingsTestRule<>(ManageSyncSettings.class);
+
+    @Before
+    public void setUp() {
+        mCtaTestRule.startOnBlankPage();
+    }
 
     private SettingsActivityInterface mSettingsActivityInterface;
 
@@ -331,11 +343,18 @@ public class ManageSyncSettingsWithFakeSyncServiceImplTest {
         ManageSyncSettings fragment = startManageSyncPreferences();
         waitForView(is(fragment.getView()));
 
-        Preference encryption = fragment.findPreference(ManageSyncSettings.PREF_ENCRYPTION);
+        Preference encryption =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> fragment.findPreference(ManageSyncSettings.PREF_ENCRYPTION));
 
         // Check text summary.
         String expectedSummary = fragment.getString(R.string.identity_error_card_button_verify);
-        Assert.assertEquals(expectedSummary, encryption.getSummary().toString());
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    CharSequence summary = encryption.getSummary();
+                    Criteria.checkThat(
+                            summary == null ? null : summary.toString(), is(expectedSummary));
+                });
 
         // Mimic the user tapping on Encryption.
         clickPreference(encryption);

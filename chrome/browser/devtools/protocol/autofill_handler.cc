@@ -11,17 +11,15 @@
 #include "base/containers/to_vector.h"
 #include "base/functional/bind.h"
 #include "base/i18n/language_tag.h"
-#include "base/i18n/tag_converters.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/browser/devtools/protocol/autofill.h"
+#include "chrome/browser/devtools/protocol/autofill_profile_builder.h"
 #include "components/autofill/content/browser/content_autofill_client.h"
 #include "components/autofill/content/browser/content_autofill_driver.h"
 #include "components/autofill/content/browser/content_autofill_driver_factory.h"
-#include "components/autofill/core/browser/data_model/addresses/autofill_i18n_api.h"
 #include "components/autofill/core/browser/data_model/addresses/autofill_profile.h"
 #include "components/autofill/core/browser/data_model/payments/credit_card.h"
-#include "components/autofill/core/browser/field_type_util.h"
 #include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/filling/addresses/field_filling_address_util.h"
 #include "components/autofill/core/browser/filling/filling_product.h"
@@ -29,7 +27,6 @@
 #include "components/autofill/core/browser/foundations/autofill_manager.h"
 #include "components/autofill/core/browser/foundations/browser_autofill_manager.h"
 #include "components/autofill/core/browser/foundations/scoped_autofill_managers_observation.h"
-#include "components/autofill/core/browser/manual_testing_import.h"
 #include "components/autofill/core/browser/ui/addresses/autofill_address_util.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/form_field_data.h"
@@ -37,11 +34,29 @@
 #include "components/autofill/core/common/unique_ids.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/web_contents.h"
 #include "third_party/blink/public/common/features.h"
 
 namespace {
 
 using protocol::Response;
+
+constexpr char kPlatformAutofillNotSupportedError[] =
+    "Autofill is not supported when using platform autofill";
+
+// Returns the `BrowserAutofillManager` for `driver`, or `nullptr` if platform
+// autofill (WebView or 3P Autofill on Android) is used, in which case the
+// driver's manager is an `AndroidAutofillManager` instead.
+autofill::BrowserAutofillManager* GetBrowserAutofillManager(
+    autofill::ContentAutofillDriver& driver) {
+  if (driver.GetAutofillClient().UsesPlatformAutofill()) {
+    return nullptr;
+  }
+  // Safe because `BrowserAutofillManager` is always used when platform
+  // autofill is not enabled.
+  return static_cast<autofill::BrowserAutofillManager*>(
+      &driver.GetAutofillManager());
+}
 
 std::optional<autofill::FormGlobalId> FindFormIdForField(
     autofill::ContentAutofillDriver* driver,
@@ -57,14 +72,10 @@ std::optional<autofill::FormGlobalId> FindFormIdForField(
   return form_structure->global_id();
 }
 
-std::optional<std::string> GetRenderFrameDevtoolsToken(
-    const std::string& target_id,
-    const std::string& frame_token) {
-  auto host = content::DevToolsAgentHost::GetForId(target_id);
-  CHECK(host);
-
+std::string GetRenderFrameDevtoolsToken(content::WebContents& web_contents,
+                                        const std::string& frame_token) {
   std::string result;
-  host->GetWebContents()->GetOutermostWebContents()->ForEachRenderFrameHost(
+  web_contents.GetOutermostWebContents()->ForEachRenderFrameHost(
       [&result, &frame_token](content::RenderFrameHost* rfh) {
         if (rfh->GetFrameToken().ToString() == frame_token) {
           result = rfh->GetDevToolsFrameToken().ToString();
@@ -99,8 +110,15 @@ void AutofillHandler::Trigger(
     return;
   }
 
+  content::WebContents* web_contents = host->GetWebContents();
+  if (!web_contents) {
+    callback->sendFailure(
+        Response::ServerError("No web contents in the target"));
+    return;
+  }
+
   content::RenderFrameHost* outermost_primary_rfh =
-      host->GetWebContents()->GetOutermostWebContents()->GetPrimaryMainFrame();
+      web_contents->GetOutermostWebContents()->GetPrimaryMainFrame();
   content::RenderFrameHost* frame_rfh = nullptr;
 
   if (frame_id.has_value()) {
@@ -126,24 +144,48 @@ void AutofillHandler::Trigger(
     return;
   }
 
+  if (autofill_driver->GetAutofillClient().UsesPlatformAutofill()) {
+    callback->sendFailure(
+        Response::ServerError(kPlatformAutofillNotSupportedError));
+    return;
+  }
+
   // The form extraction is done by AutofillAgent in renderer process and might
   // not be finished yet, so we need to trigger it and to wait for it to finish
-  // before continuing. See https://crbug.com/442016685.
+  // before continuing. See https://crbug.com/442016685. The frame might be
+  // detached or navigated in the meantime, so `frame_rfh` must not be used
+  // after the form extraction.
   autofill_driver->GetAutofillManager().TriggerFormExtractionInAllFrames(
-      /*force=*/false, base::BindOnce(&AutofillHandler::ContinueTrigger,
-                                      weak_ptr_factory_.GetWeakPtr(), frame_rfh,
-                                      field_id, frame_id, std::move(card),
-                                      std::move(address), std::move(callback)));
+      /*force=*/false,
+      base::BindOnce(&AutofillHandler::ContinueTrigger,
+                     weak_ptr_factory_.GetWeakPtr(),
+                     frame_rfh->GetWeakDocumentPtr(), field_id, frame_id,
+                     std::move(card), std::move(address), std::move(callback)));
 }
 
 void AutofillHandler::ContinueTrigger(
-    content::RenderFrameHost* frame_rfh,
+    content::WeakDocumentPtr weak_document,
     int field_id,
     std::optional<String> frame_id,
     std::unique_ptr<protocol::Autofill::CreditCard> card,
     std::unique_ptr<protocol::Autofill::Address> address,
     std::unique_ptr<TriggerCallback> callback,
     bool success) {
+  // `weak_document` stays valid while the document is pending deletion or in
+  // the back/forward cache, so also check that it's still active.
+  content::RenderFrameHost* frame_rfh =
+      weak_document.AsRenderFrameHostIfValid();
+  if (!frame_rfh || !frame_rfh->IsActive()) {
+    callback->sendFailure(
+        Response::ServerError("Frame was detached or navigated"));
+    return;
+  }
+  if (!frame_rfh->IsRenderFrameLive()) {
+    callback->sendFailure(
+        Response::ServerError("RenderFrameHost is being destroyed"));
+    return;
+  }
+
   autofill::LocalFrameToken frame_token(frame_rfh->GetFrameToken().value());
   autofill::FieldGlobalId global_field_id = {
       frame_token, autofill::FieldRendererId(field_id)};
@@ -177,6 +219,14 @@ void AutofillHandler::ContinueTrigger(
     return;
   }
 
+  autofill::BrowserAutofillManager* autofill_manager =
+      GetBrowserAutofillManager(*autofill_driver);
+  if (!autofill_manager) {
+    callback->sendFailure(
+        Response::ServerError(kPlatformAutofillNotSupportedError));
+    return;
+  }
+
   // Validate that card and address are mutually exclusive.
   if (card && address) {
     callback->sendFailure(
@@ -202,49 +252,29 @@ void AutofillHandler::ContinueTrigger(
                                  base::UTF8ToUTF16(card->GetExpiryYear()));
     tmp_autofill_card.SetRawInfo(autofill::CREDIT_CARD_VERIFICATION_CODE,
                                  base::UTF8ToUTF16(card->GetCvc()));
-    static_cast<autofill::BrowserAutofillManager&>(
-        autofill_driver->GetAutofillManager())
-        .FillOrPreviewForm(
-            autofill::mojom::ActionPersistence::kFill, *form_id,
-            global_field_id, autofill::FillingProduct::kCreditCard,
-            &tmp_autofill_card, autofill::AutofillTriggerSource::kDevtools,
-            /*require_user_confirmation=*/false,
-            /*blocked_fields=*/{});
+    autofill_manager->FillOrPreviewForm(
+        autofill::mojom::ActionPersistence::kFill, *form_id, global_field_id,
+        autofill::FillingProduct::kCreditCard, &tmp_autofill_card,
+        autofill::AutofillTriggerSource::kDevtools,
+        /*require_user_confirmation=*/false,
+        /*blocked_fields=*/{});
   }
   if (address) {
-    std::string country_code =
-        autofill::i18n_model_definition::kLegacyHierarchyCountryCodeString;
+    AutofillProfileBuilder profile_builder;
     for (const auto& field : *address->GetFields()) {
-      if (field->GetName() == "ADDRESS_HOME_COUNTRY") {
-        country_code = field->GetValue();
-        break;
-      }
-    }
-    autofill::AddressCountryCode address_country_code(country_code);
-    autofill::AutofillProfile tmp_autofill_profile(address_country_code);
-    for (const auto& field : *address->GetFields()) {
-      std::string field_name = field->GetName();
-      std::string field_value = field->GetValue();
-
-      // Map field names to FieldType and set them.
-      autofill::FieldType field_type =
-          autofill::TypeNameToFieldType(field_name);
-      if (!IsAddressType(field_type)) {
-        callback->sendFailure(
-            Response::InvalidRequest("Unsupported field type: " + field_name));
+      if (!profile_builder.AddField(field->GetName(), field->GetValue())) {
+        callback->sendFailure(Response::InvalidRequest(
+            "Unsupported field type: " + field->GetName()));
         return;
       }
-      tmp_autofill_profile.SetRawInfo(field_type,
-                                      base::UTF8ToUTF16(field_value));
     }
-    static_cast<autofill::BrowserAutofillManager&>(
-        autofill_driver->GetAutofillManager())
-        .FillOrPreviewForm(autofill::mojom::ActionPersistence::kFill, *form_id,
-                           global_field_id, autofill::FillingProduct::kAddress,
-                           &tmp_autofill_profile,
-                           autofill::AutofillTriggerSource::kDevtools,
-                           /*require_user_confirmation=*/false,
-                           /*blocked_fields=*/{});
+    autofill::AutofillProfile tmp_autofill_profile = profile_builder.Build();
+    autofill_manager->FillOrPreviewForm(
+        autofill::mojom::ActionPersistence::kFill, *form_id, global_field_id,
+        autofill::FillingProduct::kAddress, &tmp_autofill_profile,
+        autofill::AutofillTriggerSource::kDevtools,
+        /*require_user_confirmation=*/false,
+        /*blocked_fields=*/{});
   }
 
   // `FillOrPreviewForm()` has sent the values to the renderers over the same
@@ -268,35 +298,31 @@ void AutofillHandler::SetAddresses(
     return;
   }
 
+  const base::i18n::LanguageTag locale =
+      base::i18n::GetKnownLanguageTag("en-US");
   std::vector<autofill::AutofillProfile> test_address_for_countries;
-  base::ListValue profiles;
-
   for (const auto& address : *addresses) {
-    base::DictValue address_fields;
+    AutofillProfileBuilder profile_builder;
     for (const auto& field : *address->GetFields()) {
-      address_fields.Set(field->GetName(), field->GetValue());
-    }
-    profiles.Append(std::move(address_fields));
-  }
-
-  std::optional<std::vector<autofill::AutofillProfile>> autofill_profiles =
-      autofill::AutofillProfilesFromJSON(&profiles);
-  if (autofill_profiles) {
-    const std::string locale = "en-US";
-    for (autofill::AutofillProfile& profile : *autofill_profiles) {
-      const std::u16string test_address_country =
-          profile.GetInfo(autofill::FieldType::ADDRESS_HOME_COUNTRY, locale);
-      // The current test address for Germany is based on the old model. If the
-      // new model is enabled we should not offer it in the list of
-      // available addresses.
-      // TODO(b/40270486): Offer a test address version for when the new model
-      // is enabled.
-      if (test_address_country == u"Germany") {
-        continue;
+      if (!profile_builder.AddField(field->GetName(), field->GetValue())) {
+        std::move(callback)->sendFailure(
+            Response::InvalidParams("Invalid address fields"));
+        return;
       }
-      profile.set_is_devtools_testing_profile(true);
-      test_address_for_countries.push_back(profile);
     }
+    autofill::AutofillProfile profile = profile_builder.Build();
+    const std::u16string test_address_country =
+        profile.GetInfo(autofill::FieldType::ADDRESS_HOME_COUNTRY, locale);
+    // The current test address for Germany is based on the old model. If the
+    // new model is enabled we should not offer it in the list of
+    // available addresses.
+    // TODO(b/40270486): Offer a test address version for when the new model
+    // is enabled.
+    if (test_address_country == u"Germany") {
+      continue;
+    }
+    profile.set_is_devtools_testing_profile(true);
+    test_address_for_countries.push_back(profile);
   }
 
   autofill::ContentAutofillDriver* autofill_driver = GetAutofillDriver();
@@ -306,10 +332,8 @@ void AutofillHandler::SetAddresses(
     return;
   }
 
-  static_cast<autofill::BrowserAutofillManager&>(
-      autofill_driver->GetAutofillManager())
-      .client()
-      .set_test_addresses(test_address_for_countries);
+  autofill_driver->GetAutofillClient().set_test_addresses(
+      std::move(test_address_for_countries));
   std::move(callback)->sendSuccess();
 }
 
@@ -329,6 +353,15 @@ void AutofillHandler::OnFillOrPreviewForm(
     return;
   }
 
+  // `WebContents` can be null if prerender activation disconnected this target
+  // from its page while the session remained attached.
+  scoped_refptr<content::DevToolsAgentHost> host =
+      content::DevToolsAgentHost::GetForId(target_id_);
+  content::WebContents* web_contents = host ? host->GetWebContents() : nullptr;
+  if (!web_contents) {
+    return;
+  }
+
   const autofill::FormStructure& form =
       CHECK_DEREF(manager.FindCachedFormById(form_id));
   const autofill::AutofillProfile* profile_used_to_fill_form =
@@ -345,7 +378,8 @@ void AutofillHandler::OnFillOrPreviewForm(
   }();
 
   // Devtools is already in English, so we can default the locale to en-US.
-  const std::string locale = "en-US";
+  const base::i18n::LanguageTag locale =
+      base::i18n::GetKnownLanguageTag("en-US");
 
   auto filled_fields_to_be_sent_to_devtools =
       std::make_unique<protocol::Array<protocol::Autofill::FilledField>>();
@@ -379,7 +413,8 @@ void AutofillHandler::OnFillOrPreviewForm(
       std::string failure_to_fill;
       filled_value =
           autofill::GetFillingValueAndTypeForProfile(
-              *profile_used_to_fill_form, locale,
+              *profile_used_to_fill_form,
+              base::i18n::GetKnownLanguageTag("en-US"),
               field->Type().GetAddressType(), *field,
               manager.client().GetAddressNormalizer(), &failure_to_fill)
               .value;
@@ -397,10 +432,8 @@ void AutofillHandler::OnFillOrPreviewForm(
                     ? protocol::Autofill::FillingStrategyEnum::AutofillInferred
                     : protocol::Autofill::FillingStrategyEnum::
                           AutocompleteAttribute)
-            .SetFrameId(
-                GetRenderFrameDevtoolsToken(
-                    target_id_, field->global_id().frame_token->ToString())
-                    .value_or(""))
+            .SetFrameId(GetRenderFrameDevtoolsToken(
+                *web_contents, field->global_id().frame_token->ToString()))
             .SetFieldId(field->renderer_id().value())
             .Build());
   }
@@ -411,8 +444,7 @@ void AutofillHandler::OnFillOrPreviewForm(
   autofill::GetAddressComponents(
       base::UTF16ToUTF8(profile_used_to_fill_form->GetRawInfo(
           autofill::ADDRESS_HOME_COUNTRY)),
-      base::i18n::GetLanguageTagFromString(locale).value_or(
-          base::i18n::GetKnownLanguageTag("und")),
+      locale,
       /*include_literals=*/false, &components, nullptr);
 
   // `profile_address_fields` is used to represent a profile as seen in the
@@ -506,6 +538,7 @@ void AutofillHandler::OnAutofillManagerStateChanged(
 void AutofillHandler::OnContentAutofillDriverFactoryDestroyed(
     autofill::ContentAutofillDriverFactory& factory) {
   autofill_manager_observation_.Reset();
+  factory_observation_.Reset();
 }
 
 void AutofillHandler::OnContentAutofillDriverCreated(
@@ -572,6 +605,7 @@ Response AutofillHandler::Enable() {
 Response AutofillHandler::Disable() {
   enabled_ = false;
   autofill_manager_observation_.Reset();
+  factory_observation_.Reset();
   autofill::AutofillClient* autofill_client = GetAutofillClient();
   if (autofill_client) {
     autofill_client->set_test_addresses({});

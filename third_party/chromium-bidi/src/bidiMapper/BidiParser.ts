@@ -20,16 +20,19 @@ import type {
   Bluetooth,
   Browser,
   BrowsingContext,
+  GoogBrowser,
   GoogCdp,
+  GoogScript,
   GoogSession,
+  GoogStorage,
   Emulation,
   GoogBrowsingContext,
+  GoogWebmcp,
   Input,
   Network,
   Permissions,
   Script,
   Session,
-  Storage,
   WebExtension,
   UAClientHints,
   DigitalCredentials,
@@ -86,9 +89,10 @@ export interface BidiCommandParameterParser {
 
   // Browser module
   // keep-sorted start block=yes
+  // Include `goog:` extensions declared in `goog.cddl`.
   parseCreateUserContextParameters(
     params: unknown,
-  ): Browser.CreateUserContextParameters;
+  ): GoogBrowser.CreateUserContextParameters;
   parseRemoveUserContextParameters(
     params: unknown,
   ): Browser.RemoveUserContextParameters;
@@ -98,6 +102,10 @@ export interface BidiCommandParameterParser {
   parseSetDownloadBehaviorParameters(
     params: unknown,
   ): Browser.SetDownloadBehaviorParameters;
+  // Keep the parser contract aligned with the synced browser CDDL command.
+  parseSetFileDialogBehaviorParameters(
+    params: unknown,
+  ): Browser.SetFileDialogBehaviorParameters;
   // keep-sorted end
 
   // Browsing Context module
@@ -147,6 +155,15 @@ export interface BidiCommandParameterParser {
   parseGetAccessibilityTreeParams(
     params: unknown,
   ): GoogBrowsingContext.GetAccessibilityTreeParameters;
+  // keep-sorted end
+
+  // Goog WebMCP module
+  // keep-sorted start block=yes
+  parseCancelInvocationParams(
+    params: unknown,
+  ): GoogWebmcp.CancelInvocationParameters;
+  parseGetToolsParams(params: unknown): GoogWebmcp.GetToolsParameters;
+  parseInvokeToolParams(params: unknown): GoogWebmcp.InvokeToolParameters;
   // keep-sorted end
 
   // Emulation module
@@ -252,9 +269,11 @@ export interface BidiCommandParameterParser {
   parseAddPreloadScriptParams(
     params: unknown,
   ): Script.AddPreloadScriptParameters;
-  parseCallFunctionParams(params: unknown): Script.CallFunctionParameters;
+  // Include `goog:` extensions declared in `goog.cddl`.
+  parseCallFunctionParams(params: unknown): GoogScript.CallFunctionParameters;
   parseDisownParams(params: unknown): Script.DisownParameters;
-  parseEvaluateParams(params: unknown): Script.EvaluateParameters;
+  // Include `goog:` extensions declared in `goog.cddl`.
+  parseEvaluateParams(params: unknown): GoogScript.EvaluateParameters;
   parseGetRealmsParams(params: unknown): Script.GetRealmsParameters;
   parseRemovePreloadScriptParams(
     params: unknown,
@@ -263,16 +282,24 @@ export interface BidiCommandParameterParser {
 
   // Session module
   // keep-sorted start block=yes
-  parseSetAclParams(params: unknown): GoogSession.SetAclParameters;
+  parseRequestAccessParams(
+    params: unknown,
+  ): GoogSession.RequestAccessParameters;
+  parseRevokeAccessParams(params: unknown): GoogSession.RevokeAccessParameters;
   parseSubscribeParams(params: unknown): Session.SubscribeParameters;
   parseUnsubscribeParams(params: unknown): Session.UnsubscribeParameters;
   // keep-sorted end
 
   // Storage module
   // keep-sorted start block=yes
-  parseDeleteCookiesParams(params: unknown): Storage.DeleteCookiesParameters;
-  parseGetCookiesParams(params: unknown): Storage.GetCookiesParameters;
-  parseSetCookieParams(params: unknown): Storage.SetCookieParameters;
+  // Include `goog:` extensions declared in `goog.cddl`.
+  parseDeleteCookiesParams(
+    params: unknown,
+  ): GoogStorage.DeleteCookiesParameters;
+  // Include `goog:` extensions declared in `goog.cddl`.
+  parseGetCookiesParams(params: unknown): GoogStorage.GetCookiesParameters;
+  // Include `goog:` extensions declared in `goog.cddl`.
+  parseSetCookieParams(params: unknown): GoogStorage.SetCookieParameters;
   // keep-sorted end
 
   // WebExtenstion module

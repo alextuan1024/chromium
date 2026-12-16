@@ -733,8 +733,7 @@ class AccessibilityWinBrowserTest::AccessibleChecker {
   void SetExpectedState(LONG expected_state);
 
  private:
-  typedef std::vector<raw_ptr<AccessibleChecker, VectorExperimental>>
-      AccessibleCheckerVector;
+  typedef std::vector<raw_ptr<AccessibleChecker>> AccessibleCheckerVector;
 
   void CheckAccessibleName(IAccessible* accessible);
   void CheckAccessibleRole(IAccessible* accessible);
@@ -2378,9 +2377,12 @@ IN_PROC_BROWSER_TEST_F(AccessibilityWinBrowserTest,
                        TestBasicMSAAAccessibilityModeChange) {
   // Disable the automatic enablement done by AccessibilityBrowserTest.
   SetInitialAccessibilityMode({});
-  // Enable complete accessibility.
+  // Enable basic accessibility so the initial web contents tree is exposed
+  // without setting kExtendedProperties, which can trigger asynchronous
+  // Windows assistive-technology discovery and install a kFromPlatform
+  // screen-reader mode.
   std::optional<ScopedAccessibilityModeOverride> accessibility_mode(
-      ui::kAXModeComplete);
+      ui::kAXModeBasic);
 
   LoadInitialAccessibilityTreeFromHtml(R"HTML(
       <p>Hello world.</p>

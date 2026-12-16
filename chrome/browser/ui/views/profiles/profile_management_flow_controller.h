@@ -112,22 +112,10 @@ class ProfileManagementFlowController
 
   void OnReloadRequested();
 
-  // Cancel the signed-in profile setup or sign-in (because of an error) and
-  // returns back to the main picker screen (if the original EntryPoint was to
-  // open the picker).
-  virtual void CancelSigninFlow() = 0;
-
   // Creates and configures the native toolbar builder with flow-specific
   // buttons. Overrides in subclasses should retrieve the builder from the base
   // class first to inherit common configurations (e.g. the back button).
   virtual ProfilePickerToolbar::Builder CreateToolbarBuilder();
-
-  // Picks the profile with `profile_path`.
-  // `pick_profile_complete_callback` will be called on profile load.
-  virtual void PickProfile(
-      const base::FilePath& profile_path,
-      ProfilePicker::ProfilePickingArgs args,
-      base::OnceCallback<void(bool)> pick_profile_complete_callback) = 0;
 
   // Clears the current state and reset it to the initial state that shows the
   // main screen. When calling this function the state should not be the

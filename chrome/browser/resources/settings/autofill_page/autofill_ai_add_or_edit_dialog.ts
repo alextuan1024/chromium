@@ -151,14 +151,6 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
 
       years_: {type: Array},
 
-      enableSavePrivatePassesToWallet_: {type: Boolean},
-
-      // <if expr="_google_chrome">
-      isWalletPassBranding2026Enabled_: {type: Boolean},
-
-      autofillEnableGradientGoogleLogos_: {type: Boolean},
-      // </if>
-
       /**
        * True while waiting for the backend to respond from Wallet API call.
        */
@@ -191,12 +183,12 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   protected accessor privacyPolicyLinkText_: string|undefined;
   protected accessor legalMessageHtml_: TrustedHTML =
       window.trustedTypes!.emptyHTML;
-  private accessor enableSavePrivatePassesToWallet_: boolean =
+  private readonly enableSavePrivatePassesToWallet_: boolean =
       loadTimeData.getBoolean('enableAutofillAiWalletPrivatePasses');
   // <if expr="_google_chrome">
-  private accessor isWalletPassBranding2026Enabled_: boolean =
+  private readonly isWalletPassBranding2026Enabled_: boolean =
       loadTimeData.getBoolean('isAutofillAiWalletPassBranding2026Enabled');
-  private accessor autofillEnableGradientGoogleLogos_: boolean =
+  private readonly autofillEnableGradientGoogleLogos_: boolean =
       loadTimeData.getBoolean('autofillEnableGradientGoogleLogos');
   // </if>
   protected accessor saveInProgress_: boolean = false;
@@ -306,9 +298,10 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
       assert(this.entityInstance);
       const existingAttributeInstance =
           this.entityInstance.attributeInstances.find(
-              existingAttributeInstance =>
-                  existingAttributeInstance.type.typeName ===
-                  attributeType.typeName);
+              existingAttributeInstance => {
+                return existingAttributeInstance.type.typeName ===
+                    attributeType.typeName;
+              });
       this.convertCountryAttributeInstance_(existingAttributeInstance);
 
       return {
@@ -346,10 +339,11 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
       // the <hr> TODO below is solved.
       // The find operation will always find a match. Currently, the only entry
       // that doesn't have a name or a country code is the separator.
-      attributeInstance.value = this.countryList_
-                                    .find(
-                                        country => attributeInstance.value ===
-                                            country.name)!.countryCode!;
+      attributeInstance.value =
+          this.countryList_
+              .find(country => {
+                return attributeInstance.value === country.name;
+              })!.countryCode!;
     }
   }
 
@@ -418,7 +412,9 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   protected onCountrySelectChange_(e: Event): void {
     const target = e.currentTarget as HTMLSelectElement;
     const index = Number(target.dataset['index']);
-    this.completeAttributeInstanceList_[index].value = target.value;
+    const item = this.completeAttributeInstanceList_[index];
+    assert(item);
+    item.value = target.value;
     this.requestUpdate();
     this.onAttributeInstanceFieldInput_(e);
   }
@@ -426,8 +422,9 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   protected onMonthSelectChange_(e: Event): void {
     const target = e.currentTarget as HTMLSelectElement;
     const index = Number(target.dataset['index']);
-    (this.completeAttributeInstanceList_[index].value as DateValue).month =
-        target.value;
+    const item = this.completeAttributeInstanceList_[index];
+    assert(item);
+    (item.value as DateValue).month = target.value;
     this.requestUpdate();
     this.onAttributeInstanceFieldInput_(e);
   }
@@ -435,8 +432,9 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   protected onDaySelectChange_(e: Event): void {
     const target = e.currentTarget as HTMLSelectElement;
     const index = Number(target.dataset['index']);
-    (this.completeAttributeInstanceList_[index].value as DateValue).day =
-        target.value;
+    const item = this.completeAttributeInstanceList_[index];
+    assert(item);
+    (item.value as DateValue).day = target.value;
     this.requestUpdate();
     this.onAttributeInstanceFieldInput_(e);
   }
@@ -444,8 +442,9 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   protected onYearSelectChange_(e: Event): void {
     const target = e.currentTarget as HTMLSelectElement;
     const index = Number(target.dataset['index']);
-    (this.completeAttributeInstanceList_[index].value as DateValue).year =
-        target.value;
+    const item = this.completeAttributeInstanceList_[index];
+    assert(item);
+    (item.value as DateValue).year = target.value;
     this.requestUpdate();
     this.onAttributeInstanceFieldInput_(e);
   }
@@ -454,7 +453,9 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
       e: CustomEvent<{value: string}>): void {
     const target = e.currentTarget as HTMLElement;
     const index = Number(target.dataset['index']);
-    this.completeAttributeInstanceList_[index].value = e.detail.value;
+    const item = this.completeAttributeInstanceList_[index];
+    assert(item);
+    item.value = e.detail.value;
     this.requestUpdate();
   }
 
@@ -623,30 +624,16 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
       };
     }
 
-    if (loadTimeData.getBoolean('enableAutofillAiWalletPrivatePasses')) {
-      // Show footer only when it is a new entity and type supports Wallet
-      // storage. This is sufficient because the entities stored in Wallet are
-      // not editable from the settings.
-      const manageYourInfoLink = `<a target="_blank" href="${
-          this.walletManageYourInfoUrl_(this.entityInstance.type)}">${
-          i18n('autofillAiManageYourInfo')}</a>`;
-      return {
-        html: i18nAdvanced('saveInfoToWalletSettingsAccountNotice', {
-          substitutions:
-              [walletTitle, manageYourInfoLink, walletTitle, this.userEmail_],
-          tags: ['a'],
-          attrs: ['href', 'target'],
-        }),
-        stringNames,
-      };
-    }
-
-    // Show footer only when it is a new entity and type supports Wallet
-    // storage. This is sufficient because the entities stored in Wallet are
-    // not editable from the settings.
+    const manageYourInfoLink = `<a target="_blank" href="${
+        this.walletManageYourInfoUrl_(this.entityInstance.type)}">${
+        i18n('autofillAiManageYourInfo')}</a>`;
     return {
-      html: sanitizeInnerHtml(
-          i18n('saveInfoToWalletAccountNotice', walletTitle, this.userEmail_)),
+      html: i18nAdvanced('saveInfoToWalletSettingsAccountNotice', {
+        substitutions:
+            [walletTitle, manageYourInfoLink, walletTitle, this.userEmail_],
+        tags: ['a'],
+        attrs: ['href', 'target'],
+      }),
       stringNames,
     };
     // LINT.ThenChange(//chrome/browser/extensions/api/autofill_private/autofill_private_api_browsertest.cc:WalletPrivatePassConsentStrings)
@@ -655,8 +642,7 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
   private formatLegalMessageLines_(
       lines: chrome.autofillPrivate.LegalMessageLine[]): string {
     let html = '';
-    for (let i = 0; i < lines.length; ++i) {
-      const line = lines[i];
+    for (const [i, line] of lines.entries()) {
       let lineHtml = '';
       let lastIndex = 0;
       const sortedLinks = [...line.links].sort((a, b) => a.start - b.start);
@@ -814,6 +800,13 @@ export class SettingsAutofillAiAddOrEditDialogElement extends
         chrome.autofillPrivate.EntityPassType.PRIVATE_PASS;
   }
   // </if>
+
+  protected mustShowEquallyWeightedButtons_(): boolean {
+    return loadTimeData.getBoolean(
+               'mustShowEquallyWeightedButtonsForPrivatePasses') &&
+        this.entityInstance?.type.passType ===
+        chrome.autofillPrivate.EntityPassType.PRIVATE_PASS;
+  }
 
   /**
    * Returns true if the value is not empty and it is not made out only of

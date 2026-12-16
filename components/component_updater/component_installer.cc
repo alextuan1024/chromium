@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -24,6 +26,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/task_traits.h"
 #include "base/task/thread_pool.h"
+#include "base/types/expected_macros.h"
 #include "base/values.h"
 #include "base/version.h"
 #include "build/build_config.h"
@@ -82,6 +85,10 @@ bool ComponentInstallerPolicy::AllowUpdatesOnMeteredConnections() const {
 bool ComponentInstallerPolicy::AllowUpdates() const {
   return true;
 }
+
+void ComponentInstallerPolicy::OnVersionDirectoryDeleteResult(
+    VersionDirectoryDeleteReason reason,
+    base::File::Error error) const {}
 
 ComponentInstaller::RegistrationInfo::RegistrationInfo()
     : version(kNullVersion) {}
@@ -168,12 +175,14 @@ Result ComponentInstaller::InstallHelper(const base::FilePath& unpack_path,
     return Result(InstallError::BAD_MANIFEST);
   }
 
-  const std::string* version_ascii = local_manifest->FindString("version");
-  if (!version_ascii || !base::IsStringASCII(*version_ascii)) {
+  ASSIGN_OR_RETURN(std::string_view version_ascii,
+                   local_manifest->FindStr("version"),
+                   Result(InstallError::INVALID_VERSION));
+  if (!base::IsStringASCII(version_ascii)) {
     return Result(InstallError::INVALID_VERSION);
   }
 
-  const base::Version manifest_version(*version_ascii);
+  const base::Version manifest_version(version_ascii);
 
   VLOG(1) << "Install: version=" << manifest_version.GetString()
           << " current version=" << current_version_.GetString();
@@ -317,7 +326,8 @@ bool ComponentInstaller::FindPreinstallation(
     return false;
   }
 
-  std::string* version_lexical = manifest->FindString("version");
+  std::optional<std::string_view> version_lexical =
+      manifest->FindStr("version");
   if (!version_lexical || !base::IsStringASCII(*version_lexical)) {
     DVLOG(1) << "Failed to get component version from the manifest.";
     return false;
@@ -363,7 +373,7 @@ std::optional<base::DictValue> ComponentInstaller::GetValidInstallationManifest(
       std::ranges::none_of(*accept_archs, [](const base::Value& v) {
         static const std::string_view current_arch =
             update_client::UpdateQueryParams::GetArch();
-        return v.is_string() && v.GetString() == current_arch;
+        return v.is_string() && v.GetStr() == current_arch;
       })) {
     return std::nullopt;
   }
@@ -472,12 +482,19 @@ void ComponentInstaller::DeleteUnselectedComponentVersions(
     // Delete any component version directory that was not selected.
     if (version.IsValid() &&
         !(selected_version && version == *selected_version)) {
-      base::DeletePathRecursively(path);
+      const bool deleted = base::DeletePathRecursively(path);
+      const base::File::Error error =
+          deleted ? base::File::FILE_OK : base::File::GetLastFileError();
+      installer_policy_->OnVersionDirectoryDeleteResult(
+          ComponentInstallerPolicy::VersionDirectoryDeleteReason::
+              kUnselectedVersion,
+          error);
     }
   }
 }
 
-std::optional<base::FilePath> ComponentInstaller::GetComponentDirectory() {
+std::optional<base::FilePath>
+ComponentInstaller::GetOrCreateComponentDirectory() {
   base::FilePath base_component_dir;
   if (!base::PathService::Get(DIR_COMPONENT_USER, &base_component_dir)) {
     return std::nullopt;
@@ -520,7 +537,7 @@ void ComponentInstaller::StartRegistration(
       FindPreinstallation(root, registration_info)) {
   }
 
-  std::optional<base::FilePath> base_dir = GetComponentDirectory();
+  std::optional<base::FilePath> base_dir = GetOrCreateComponentDirectory();
 
   if (!base_dir) {
     return;
@@ -536,20 +553,29 @@ void ComponentInstaller::UninstallOnTaskRunner() {
   CHECK(task_runner_);
   CHECK(task_runner_->RunsTasksInCurrentSequence());
 
-  const std::optional<base::FilePath> base_dir = GetComponentDirectory();
-  if (!base_dir) {
-    return;
-  }
   // Only try to delete any files that are in our user-level install path.
-  base::FilePath userInstallPath;
-  if (!base::PathService::Get(DIR_COMPONENT_USER, &userInstallPath)) {
+  base::FilePath user_install_path;
+  if (!base::PathService::Get(DIR_COMPONENT_USER, &user_install_path)) {
     return;
   }
-  if (!userInstallPath.IsParent(*base_dir)) {
+  // Resolve the component path directly instead of calling
+  // GetOrCreateComponentDirectory(), which creates (and on ChromeOS chmods) the
+  // directory.
+  const base::FilePath base_dir =
+      user_install_path.Append(installer_policy_->GetRelativeInstallDir());
+  // Guard against an empty relative install dir (a path is not its own parent)
+  // so we never enumerate or delete DIR_COMPONENT_USER itself.
+  if (!user_install_path.IsParent(base_dir)) {
+    return;
+  }
+  if (!base::DirectoryExists(base_dir)) {
+    // Still run custom uninstall hooks (e.g. clearing prefs or unloading
+    // in-memory state) even when no files exist on disk.
+    installer_policy_->OnCustomUninstall();
     return;
   }
 
-  base::FileEnumerator file_enumerator(*base_dir, false,
+  base::FileEnumerator file_enumerator(base_dir, false,
                                        base::FileEnumerator::DIRECTORIES);
   for (base::FilePath path = file_enumerator.Next(); !path.value().empty();
        path = file_enumerator.Next()) {
@@ -561,15 +587,21 @@ void ComponentInstaller::UninstallOnTaskRunner() {
       continue;
     }
 
-    if (!base::DeletePathRecursively(path)) {
+    const bool deleted = base::DeletePathRecursively(path);
+    const base::File::Error error =
+        deleted ? base::File::FILE_OK : base::File::GetLastFileError();
+    if (!deleted) {
       DVLOG(0) << "Couldn't delete " << path.value();
     }
+    installer_policy_->OnVersionDirectoryDeleteResult(
+        ComponentInstallerPolicy::VersionDirectoryDeleteReason::kUninstall,
+        error);
   }
 
   // Delete the base directory if it's empty now.
-  if (base::IsDirectoryEmpty(*base_dir)) {
-    if (!base::DeleteFile(*base_dir)) {
-      DVLOG(0) << "Couldn't delete " << base_dir->value();
+  if (base::IsDirectoryEmpty(base_dir)) {
+    if (!base::DeleteFile(base_dir)) {
+      DVLOG(0) << "Couldn't delete " << base_dir.value();
     }
   }
 

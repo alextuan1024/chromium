@@ -140,6 +140,31 @@ id<GREYMatcher> SearchBar() {
                     grey_sufficientlyVisible(), nil);
 }
 
+// Focuses the search bar in the country selection view. On iOS 26+ compact
+// layouts (e.g. iPhone Duo), UIKit may collapse the search bar into a floating
+// toolbar "Search" button that must be tapped first to expand it.
+void FocusCountrySearchBar() {
+  NSError* error = nil;
+  [[EarlGrey selectElementWithMatcher:SearchBar()]
+      assertWithMatcher:grey_sufficientlyVisible()
+                  error:&error];
+  if (error) {
+    Class floatingBarClass = NSClassFromString(@"_UIFloatingBarContainerView");
+    GREYAssertNotNil(floatingBarClass,
+                     @"Search bar not visible and _UIFloatingBarContainerView "
+                     @"not available.");
+    [[EarlGrey
+        selectElementWithMatcher:grey_allOf(grey_ancestor(grey_kindOfClass(
+                                                floatingBarClass)),
+                                            grey_accessibilityLabel(@"Search"),
+                                            grey_userInteractionEnabled(),
+                                            grey_sufficientlyVisible(), nil)]
+        performAction:grey_tap()];
+  } else {
+    [[EarlGrey selectElementWithMatcher:SearchBar()] performAction:grey_tap()];
+  }
+}
+
 // Matcher for the search bar's scrim.
 id<GREYMatcher> SearchBarScrim() {
   return grey_accessibilityID(kAutofillCountrySelectionSearchScrimId);
@@ -214,8 +239,9 @@ void TypeTextInXframeField(NSString* fieldID, NSString* text) {
       [self
           isRunningTest:@selector(testUserData_LocalHideBottomSheetOnCancel)]) {
     // TODO(crbug.com/467331873): Re-enable this when the test is updated for
-    // PSF.
-    config.features_disabled.push_back(kProactiveSuggestionsFramework);
+    // Page Action Menu.
+    config.features_disabled.push_back(kPageActionMenu);
+    config.features_enabled.push_back(kGeminiKillSwitch);
   }
 
   config.features_disabled.push_back(
@@ -656,7 +682,7 @@ TAG_SMOKE_TEST(SaveProfileEGTest, testUserData_LocalUpdate);
       performAction:grey_tap()];
 
   // Focus the search bar.
-  [[EarlGrey selectElementWithMatcher:SearchBar()] performAction:grey_tap()];
+  FocusCountrySearchBar();
 
   // Verify the scrim is visible when search bar is focused but not typed in.
   [[EarlGrey selectElementWithMatcher:SearchBarScrim()]
@@ -667,7 +693,7 @@ TAG_SMOKE_TEST(SaveProfileEGTest, testUserData_LocalUpdate);
 
   // Verify countries are searchable using their name in the current
   // locale.
-  [[EarlGrey selectElementWithMatcher:SearchBar()] performAction:grey_tap()];
+  FocusCountrySearchBar();
 
   [[EarlGrey selectElementWithMatcher:SearchBar()]
       performAction:grey_replaceText(@"Germany")];

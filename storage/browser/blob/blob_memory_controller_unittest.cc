@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "base/compiler_specific.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/memory_coordinator/memory_coordinator_features.h"
@@ -15,8 +16,10 @@
 #include "base/memory_coordinator/utils.h"
 #include "base/run_loop.h"
 #include "base/system/sys_info.h"
+#include "base/task/thread_pool.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/test/test_future.h"
 #include "base/test/test_simple_task_runner.h"
 #include "base/threading/thread_restrictions.h"
 #include "storage/browser/blob/blob_data_builder.h"
@@ -419,7 +422,7 @@ TEST_F(BlobMemoryControllerTest, CancelMemoryRequest) {
   EXPECT_EQ(kTestBlobStorageMaxBlobMemorySize, controller.disk_usage());
 
   items.clear();
-  // Run cleanup tasks from the ShareableFileReferences.
+  // Run file ownership cleanup tasks.
   base::RunLoop().RunUntilIdle();
   RunFileThreadTasks();
   base::RunLoop().RunUntilIdle();
@@ -466,7 +469,7 @@ TEST_F(BlobMemoryControllerTest, FileRequest) {
 
   // Do the work to populate the file.
   EXPECT_EQ(1u, files_created_.size());
-  EXPECT_TRUE(future_file.Populate(std::move(files_created_[0].file_reference),
+  EXPECT_TRUE(future_file.Populate(std::move(files_created_[0].backing_file),
                                    files_created_[0].last_modified));
   {
     base::ScopedAllowBlockingForTesting allow_blocking;
@@ -476,12 +479,45 @@ TEST_F(BlobMemoryControllerTest, FileRequest) {
   EXPECT_FALSE(items[0]->item()->IsFutureFileItem());
 
   items.clear();
-  // Run cleanup tasks from the ShareableFileReferences.
+  // Run file ownership cleanup tasks.
   base::RunLoop().RunUntilIdle();
   RunFileThreadTasks();
   base::RunLoop().RunUntilIdle();
 
   EXPECT_EQ(0u, controller.disk_usage());
+}
+
+TEST_F(BlobMemoryControllerTest, FileAllocationResizeCleanup) {
+  scoped_refptr<base::SequencedTaskRunner> runner =
+      base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+  BlobMemoryController controller(temp_dir_.GetPath(), runner);
+  SetTestMemoryLimits(&controller);
+  BlobDataBuilder builder("file");
+  builder.AppendFutureFile(0, 10, 0);
+  std::vector<scoped_refptr<ShareableBlobDataItem>> items =
+      CreateSharedDataItems(builder);
+  base::test::TestFuture<std::vector<FileCreationInfo>, bool> created;
+  controller.ReserveFileQuota(std::move(items), created.GetCallback());
+  ASSERT_TRUE(created.Get<1>());
+  std::vector<FileCreationInfo> files = std::get<0>(created.Take());
+  ASSERT_EQ(1u, files.size());
+  scoped_refptr<ScopedBackingFile> backing_file =
+      std::move(files[0].backing_file);
+  const base::FilePath path = backing_file->data.path();
+  files.clear();
+
+  EXPECT_EQ(10u, controller.disk_usage());
+  controller.GrowFileAllocation(&backing_file->data, 20);
+  EXPECT_EQ(30u, controller.disk_usage());
+  controller.ShrinkFileAllocation(&backing_file->data, 30, 15);
+  EXPECT_EQ(15u, controller.disk_usage());
+  backing_file.reset();
+  EXPECT_EQ(0u, controller.disk_usage());
+  base::RunLoop deleted;
+  runner->PostTaskAndReply(FROM_HERE, base::DoNothing(), deleted.QuitClosure());
+  deleted.Run();
+  base::ScopedAllowBlockingForTesting allow_blocking;
+  EXPECT_FALSE(base::PathExists(path));
 }
 
 TEST_F(BlobMemoryControllerTest, CancelFileRequest) {
@@ -625,7 +661,7 @@ TEST_F(BlobMemoryControllerTest, PartialEviction) {
   std::vector<scoped_refptr<ShareableBlobDataItem>> small_items;
   for (size_t i = 0; i < kLimit / kItemSize; i++) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(std::string(kItemSize, 'e'));
+    builder.AppendDataForTesting(std::string(kItemSize, 'e'));
     std::vector<scoped_refptr<ShareableBlobDataItem>> items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -676,7 +712,7 @@ TEST_F(BlobMemoryControllerTest, NotifyMemoryItemsUsedWhilePaging) {
 
   // Populate item A.
   BlobDataBuilder builder_a("fake_a");
-  builder_a.AppendData(std::string(300, 'a'));
+  builder_a.AppendDataForTesting(std::string(300, 'a'));
   std::vector<scoped_refptr<ShareableBlobDataItem>> items_a =
       CreateSharedDataItems(builder_a);
   EXPECT_FALSE(
@@ -687,7 +723,7 @@ TEST_F(BlobMemoryControllerTest, NotifyMemoryItemsUsedWhilePaging) {
 
   // Reserving item B goes above the paging limit, so item A starts paging.
   BlobDataBuilder builder_b("fake_b");
-  builder_b.AppendData(std::string(200, 'b'));
+  builder_b.AppendDataForTesting(std::string(200, 'b'));
   std::vector<scoped_refptr<ShareableBlobDataItem>> items_b =
       CreateSharedDataItems(builder_b);
   EXPECT_FALSE(
@@ -708,7 +744,7 @@ TEST_F(BlobMemoryControllerTest, NotifyMemoryItemsUsedWhilePaging) {
   // Reserving item C goes above the paging limit again, so item B is paged.
   // This only happens if B was tracked.
   BlobDataBuilder builder_c("fake_c");
-  builder_c.AppendData(std::string(300, 'c'));
+  builder_c.AppendDataForTesting(std::string(300, 'c'));
   std::vector<scoped_refptr<ShareableBlobDataItem>> items_c =
       CreateSharedDataItems(builder_c);
   EXPECT_FALSE(
@@ -736,7 +772,7 @@ TEST_F(BlobMemoryControllerTest, FullEviction) {
        i < kTestBlobStorageMaxBlobMemorySize - kTestBlobStorageMinFileSizeBytes;
        i++) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(std::string(kData, 1));
+    builder.AppendDataForTesting(std::string(kData, 1));
     std::vector<scoped_refptr<ShareableBlobDataItem>> items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -796,7 +832,7 @@ TEST_F(BlobMemoryControllerTest, PagingStopsWhenFull) {
   std::array<bool, kBlobsThatCanFit> memory_requested = {};
   for (size_t i = 0; i < kBlobsThatCanFit; i++) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(std::string(kData, kDataSize));
+    builder.AppendDataForTesting(std::string(kData, kDataSize));
     std::vector<scoped_refptr<ShareableBlobDataItem>> items =
         CreateSharedDataItems(builder);
     EXPECT_TRUE(controller.CanReserveQuota(kDataSize));
@@ -1268,7 +1304,7 @@ TEST_F(BlobMemoryControllerTest, StatelessMemoryPressure) {
                         1;
   for (size_t i = 0; i < size_to_load; i++) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(std::string(kData, 1));
+    builder.AppendDataForTesting(std::string(kData, 1));
     std::vector<scoped_refptr<ShareableBlobDataItem>> items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -1337,7 +1373,7 @@ TEST_F(BlobMemoryControllerTest, StatefulMemoryPressureBlobDisabled) {
                         1;
   for (size_t i = 0; i < size_to_load; i++) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(std::string(kData, 1));
+    builder.AppendDataForTesting(std::string(kData, 1));
     std::vector<scoped_refptr<ShareableBlobDataItem>> items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -1414,7 +1450,7 @@ TEST_F(BlobMemoryControllerTest, StatefulMemoryPressure) {
   std::vector<scoped_refptr<ShareableBlobDataItem>> items;
   for (int i = 0; i < 4; ++i) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(kData);
+    builder.AppendDataForTesting(kData);
     std::vector<scoped_refptr<ShareableBlobDataItem>> builder_items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -1479,7 +1515,7 @@ TEST_F(BlobMemoryControllerTest, StatefulMemoryPressure) {
   std::vector<scoped_refptr<ShareableBlobDataItem>> new_items;
   for (int i = 0; i < 2; ++i) {
     BlobDataBuilder builder2("new_fake");
-    builder2.AppendData(kData);
+    builder2.AppendDataForTesting(kData);
     std::vector<scoped_refptr<ShareableBlobDataItem>> builder_items =
         CreateSharedDataItems(builder2);
     base::WeakPtr<QuotaAllocationTask> memory_task =
@@ -1518,7 +1554,7 @@ TEST_F(BlobMemoryControllerTest, StatefulMemoryPressureCriticalBypass) {
   std::vector<scoped_refptr<ShareableBlobDataItem>> items;
   for (int i = 0; i < 4; ++i) {
     BlobDataBuilder builder("fake");
-    builder.AppendData(kData);
+    builder.AppendDataForTesting(kData);
     std::vector<scoped_refptr<ShareableBlobDataItem>> builder_items =
         CreateSharedDataItems(builder);
     base::WeakPtr<QuotaAllocationTask> memory_task =

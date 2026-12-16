@@ -26,9 +26,11 @@
 #include "base/supports_user_data.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "components/google/core/common/google_util.h"
 #include "components/language/core/browser/url_language_histogram.h"
 #include "components/translate/content/browser/content_record_page_language.h"
+#include "components/translate/core/browser/language_state.h"
 #include "components/translate/core/browser/translate_client.h"
 #include "components/translate/core/browser/translate_download_manager.h"
 #include "components/translate/core/browser/translate_manager.h"
@@ -37,6 +39,7 @@
 #include "components/translate/core/common/translate_features.h"
 #include "components/translate/core/common/translate_metrics.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_details.h"
 #include "content/public/browser/navigation_entry.h"
@@ -53,8 +56,12 @@
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace translate {
+
+BASE_FEATURE(kTranslateValidateRegisterPageFrame,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 using ::base::i18n::GetKnownLanguageTag;
 using ::base::i18n::GetLanguageTagFromString;
@@ -69,6 +76,36 @@ const int kMaxTranslateLoadCheckAttempts = 20;
 bool IsReadingModeSidePanel(const GURL& url) {
   return url.SchemeIs(content::kChromeUIUntrustedScheme) &&
          url.host() == kReadingModeSidePanelHost;
+}
+
+#if !BUILDFLAG(IS_ANDROID)
+bool IsReadingModeSidePanelOrigin(const url::Origin& origin) {
+  return origin.scheme() == content::kChromeUIUntrustedScheme &&
+         origin.host() == kReadingModeSidePanelHost;
+}
+#endif
+
+bool IsValidRegisterPageSender(content::WebContents* driver_web_contents,
+                               content::RenderFrameHost* sender_rfh,
+                               const GURL& reported_url) {
+  if (!driver_web_contents || !sender_rfh || !sender_rfh->IsActive() ||
+      !sender_rfh->IsInPrimaryMainFrame()) {
+    return false;
+  }
+
+  if (sender_rfh == driver_web_contents->GetPrimaryMainFrame()) {
+    return !IsReadingModeSidePanel(reported_url);
+  }
+
+#if !BUILDFLAG(IS_ANDROID)
+  // On desktop, Reading Mode's WebUI runs in a separate WebContents whose
+  // ContentTranslateDriver receiver is bound onto the host tab's driver.
+  return !sender_rfh->IsErrorDocument() &&
+         IsReadingModeSidePanelOrigin(sender_rfh->GetLastCommittedOrigin()) &&
+         IsReadingModeSidePanel(reported_url);
+#else
+  return false;
+#endif
 }
 
 class ContentTranslateDriverUserData : public base::SupportsUserData::Data {
@@ -170,6 +207,39 @@ bool ContentTranslateDriver::IsLinkNavigation() {
                                       ui::PAGE_TRANSITION_LINK);
 }
 
+void ContentTranslateDriver::PrepareToTranslatePage(
+    int page_seq_no,
+    std::string_view original_source_lang,
+    std::string_view target_lang,
+    bool triggered_from_menu) {
+  if (!IsPdfTranslation()) {
+    return;
+  }
+  // A PDF is translated in Reading Mode once it shows the PDF's content, so
+  // the translation may never start or finish. Time it out from when it's
+  // requested, so that the user isn't left waiting for it indefinitely.
+  // Starting the timer again for a new translation restarts the timeout.
+  timed_pdf_translation_ = TimedPdfTranslation{
+      std::string(original_source_lang), std::string(target_lang)};
+  MaybeStartPdfTranslationTimer();
+}
+
+void ContentTranslateDriver::MaybeStartPdfTranslationTimer() {
+  if (!timed_pdf_translation_ ||
+      web_contents()->GetVisibility() == content::Visibility::HIDDEN) {
+    return;
+  }
+  pdf_translation_timeout_timer_.Start(
+      FROM_HERE, kPdfTranslationTimeout,
+      base::BindOnce(&ContentTranslateDriver::OnPdfTranslationTimeout,
+                     weak_pointer_factory_.GetWeakPtr()));
+}
+
+void ContentTranslateDriver::StopPdfTranslationTimer() {
+  timed_pdf_translation_.reset();
+  pdf_translation_timeout_timer_.Stop();
+}
+
 void ContentTranslateDriver::OnTranslateEnabledChanged() {
   for (auto& observer : translation_observers_)
     observer.OnTranslateEnabledChanged(web_contents());
@@ -198,7 +268,7 @@ std::vector<mojom::TranslateAgent*> ContentTranslateDriver::GetTranslateAgents(
       (IsPdfTranslation() ||
        (translate_manager_ && translate_manager_->translate_client() &&
         translate_manager_->translate_client()->IsReadingModeOpen() &&
-        features::IsImprovedReadAloudEnabled()))) {
+        features::IsReadAnythingTranslationEnabled()))) {
     agents.push_back(it->second.side_panel_agent.get());
   }
 #endif
@@ -223,7 +293,8 @@ void ContentTranslateDriver::TranslatePage(int page_seq_no,
                      weak_pointer_factory_.GetWeakPtr()));
 
   for (mojom::TranslateAgent* agent : agents) {
-    (agent == page_agents.main_agent.get()
+    // The main agent may not be bound, e.g. if only Reading Mode's agent is.
+    (page_agents.main_agent.is_bound() && agent == page_agents.main_agent.get()
          ? page_agents.main_agent_translated
          : page_agents.side_panel_agent_translated) = true;
 
@@ -254,6 +325,9 @@ void ContentTranslateDriver::TranslatePage(int page_seq_no,
 }
 
 void ContentTranslateDriver::RevertTranslation(int page_seq_no) {
+  // Reverting also stops a translation that's in progress (see
+  // TranslateManager::CancelPendingTranslation()), so it can't time out.
+  StopPdfTranslationTimer();
   std::map<int, PageAgents>::iterator it = translate_agents_.find(page_seq_no);
   if (it == translate_agents_.end())
     return;  // This page has navigated away.
@@ -264,10 +338,7 @@ void ContentTranslateDriver::RevertTranslation(int page_seq_no) {
     it->second.main_agent->RevertTranslation();
   }
 
-  if (it->second.side_panel_agent.is_bound() &&
-      std::exchange(it->second.side_panel_agent_translated, false)) {
-    it->second.side_panel_agent->RevertTranslation();
-  }
+  RevertSidePanelTranslationIfNeeded(it->second);
 }
 
 bool ContentTranslateDriver::IsIncognito() const {
@@ -384,7 +455,53 @@ void ContentTranslateDriver::MaybeTriggerPendingPdfTranslation() {
   translate_manager_->GetLanguageState()->ClearPendingTranslationLanguages();
 }
 
+void ContentTranslateDriver::MaybeRetranslatePdf() {
+  if (!IsPdfTranslation()) {
+    return;
+  }
+  LanguageState* language_state = translate_manager_->GetLanguageState();
+  // A translation that hasn't started yet translates the content drawn by the
+  // time it starts. See MaybeTriggerPendingPdfTranslation().
+  if (language_state->pending_source_language().has_value()) {
+    return;
+  }
+  // A translation that's running may not translate the content drawn since it
+  // started. Translate again once it finishes.
+  if (language_state->translation_pending()) {
+    should_retranslate_pdf_ = true;
+    return;
+  }
+  if (!language_state->IsPageTranslated()) {
+    return;
+  }
+  auto it = translate_agents_.find(active_page_seq_no_);
+  if (it == translate_agents_.end() ||
+      !it->second.side_panel_agent.is_bound()) {
+    return;
+  }
+
+  // The translate script ignores a translation to the language it already
+  // translated to, so revert first so that it translates the redrawn content.
+  RevertSidePanelTranslationIfNeeded(it->second);
+  translate_manager_->TranslatePage(language_state->source_language(),
+                                    language_state->current_language(),
+                                    /*triggered_from_menu=*/false);
+}
+
 // content::WebContentsObserver methods
+void ContentTranslateDriver::OnVisibilityChanged(
+    content::Visibility visibility) {
+  // Reading Mode doesn't distill a PDF while its tab is in the background, so
+  // the PDF's translation can't progress then. Don't time it out while hidden,
+  // and restart the full timeout once the tab is shown again, as Reading Mode
+  // resumes distilling it.
+  if (visibility == content::Visibility::HIDDEN) {
+    pdf_translation_timeout_timer_.Stop();
+  } else if (!pdf_translation_timeout_timer_.IsRunning()) {
+    MaybeStartPdfTranslationTimer();
+  }
+}
+
 void ContentTranslateDriver::DidFinishNavigation(
     content::NavigationHandle* navigation_handle) {
   if (!navigation_handle->HasCommitted()) {
@@ -428,6 +545,17 @@ void ContentTranslateDriver::DidFinishNavigation(
       navigation_handle->IsSameDocument(),
       navigation_handle->IsInPrimaryMainFrame(), reload,
       navigation_handle->GetHrefTranslate(), navigation_from_google);
+
+  if (!navigation_handle->IsSameDocument()) {
+    // The Reading Mode side panel WebContents does not navigate with the main
+    // page. Revert any active translation in the persistent side panel agent so
+    // its injected Translate library does not remain in a stale translated
+    // state for the new document.
+    auto it = translate_agents_.find(active_page_seq_no_);
+    if (it != translate_agents_.end()) {
+      RevertSidePanelTranslationIfNeeded(it->second);
+    }
+  }
 }
 
 void ContentTranslateDriver::OnPageAway(int page_seq_no) {
@@ -436,6 +564,7 @@ void ContentTranslateDriver::OnPageAway(int page_seq_no) {
     return;
   }
   it->second.main_agent.reset();
+  it->second.main_agent_translated = false;
   if (!it->second.side_panel_agent.is_bound()) {
     translate_agents_.erase(it);
   }
@@ -447,14 +576,51 @@ void ContentTranslateDriver::OnSidePanelAway(int page_seq_no) {
     return;
   }
   it->second.side_panel_agent.reset();
+  it->second.side_panel_agent_translated = false;
   if (!it->second.main_agent.is_bound()) {
     translate_agents_.erase(it);
   }
 }
 
+ContentTranslateDriver::MojoReceiver::MojoReceiver(
+    translate::ContentTranslateDriver& driver)
+    : driver_(driver) {}
+
+ContentTranslateDriver::MojoReceiver::~MojoReceiver() = default;
+
+void ContentTranslateDriver::MojoReceiver::AddReceiver(
+    mojo::PendingReceiver<translate::mojom::ContentTranslateDriver> receiver,
+    content::GlobalRenderFrameHostId render_frame_host_id) {
+  receivers_.Add(this, std::move(receiver), render_frame_host_id);
+}
+
+void ContentTranslateDriver::MojoReceiver::RegisterPage(
+    mojo::PendingRemote<translate::mojom::TranslateAgent> translate_agent,
+    const translate::LanguageDetectionDetails& details,
+    bool page_level_translation_criteria_met) {
+  if (!driver_->web_contents()) {
+    return;
+  }
+
+  content::RenderFrameHost* const sender_rfh =
+      content::RenderFrameHost::FromID(receivers_.current_context());
+  if (!IsValidRegisterPageSender(driver_->web_contents(), sender_rfh,
+                                 details.url) &&
+      base::FeatureList::IsEnabled(kTranslateValidateRegisterPageFrame)) {
+    return;
+  }
+
+  driver_->RegisterPage(std::move(translate_agent), details,
+                        page_level_translation_criteria_met);
+}
+
 void ContentTranslateDriver::AddReceiver(
-    mojo::PendingReceiver<translate::mojom::ContentTranslateDriver> receiver) {
-  receivers_.Add(this, std::move(receiver));
+    mojo::PendingReceiver<translate::mojom::ContentTranslateDriver> receiver,
+    content::RenderFrameHost* render_frame_host) {
+  mojo_receiver_.AddReceiver(std::move(receiver),
+                             render_frame_host
+                                 ? render_frame_host->GetGlobalId()
+                                 : content::GlobalRenderFrameHostId());
 }
 
 void ContentTranslateDriver::RegisterPage(
@@ -497,13 +663,11 @@ void ContentTranslateDriver::RegisterPage(
   }
 
   // Save the page language on the navigation entry so it can be synced.
-  // TODO(crbug.com/40779913): The mojo IPC coming from the renderer might
-  // race with a navigation, so the page that sent this message might already
-  // be in the pending delete state after being navigated away from.
-  // Rearchitect the renderer-browser Mojo connection to be able to explicitly
-  // determine the document/content::Page with which this language
-  // determination event is associated, thus avoiding the potential for corner
-  // cases where the detected language is attributed to the wrong page.
+  // Cross-RenderFrameHost races (such as frames in pending deletion or
+  // back-forward cache) are filtered in `MojoReceiver::RegisterPage()`.
+  // TODO(crbug.com/40779913): Associate the renderer-browser Mojo connection
+  // with a specific document/content::Page to also distinguish same-RFH
+  // cross-document navigations.
   auto* const entry = web_contents()->GetController().GetLastCommittedEntry();
   SetPageLanguageInNavigation(details.adopted_language, entry);
   for (LanguageDetectionObserver& observer : language_detection_observers()) {
@@ -559,7 +723,10 @@ void ContentTranslateDriver::OnPageTranslated(
     const std::string& source_lang,
     const std::string& translated_lang,
     TranslateErrors error_type) {
+  // The translation is over, whatever the result.
+  StopPdfTranslationTimer();
   if (cancelled) {
+    should_retranslate_pdf_ = false;
     // Informs the |TranslateMetricsLogger| that the translation was cancelled.
     translate_manager_->GetActiveTranslateMetricsLogger()
         ->LogTranslationFinished(false, error_type);
@@ -569,6 +736,44 @@ void ContentTranslateDriver::OnPageTranslated(
   translate_manager_->PageTranslated(source_lang, translated_lang, error_type);
   for (auto& observer : translation_observers_)
     observer.OnPageTranslated(source_lang, translated_lang, error_type);
+
+  // Reading Mode may have drawn a PDF's content again while it was being
+  // translated.
+  if (std::exchange(should_retranslate_pdf_, false) &&
+      error_type == TranslateErrors::NONE) {
+    MaybeRetranslatePdf();
+  }
+}
+
+void ContentTranslateDriver::OnPdfTranslationTimeout() {
+  CHECK(timed_pdf_translation_);
+  const TimedPdfTranslation translation = *std::exchange(
+      timed_pdf_translation_, std::nullopt);
+  LanguageState* language_state = translate_manager_->GetLanguageState();
+  // The translation may have ended without the timer being stopped, e.g. if
+  // the user navigated away.
+  if (!language_state->translation_pending()) {
+    return;
+  }
+  // Stop the translation, whether it hasn't started yet or is in progress, and
+  // restore the original content.
+  translate_manager_->CancelPendingTranslation();
+  // Report the translation as failed, so that the translate UI shows the error
+  // and observers, such as Reading Mode, stop waiting for it. This is reported
+  // before the page is marked untranslated below, so that observers can tell a
+  // failed translation from one the user reverted.
+  OnPageTranslated(/*cancelled=*/false, translation.source_lang,
+                   translation.target_lang,
+                   TranslateErrors::TRANSLATION_TIMEOUT);
+  // When the PDF was already translated, e.g. when it was being translated
+  // again, cancelling also reverted the previous translation, so update the
+  // language state to match.
+  if (language_state->IsPageTranslated()) {
+    language_state->SetCurrentLanguage(language_state->source_language());
+  }
+  // Like any reverted PDF translation, close Reading Mode if it was opened for
+  // the translation.
+  translate_manager_->translate_client()->RevertPdfTranslation();
 }
 
 int ContentTranslateDriver::UpdatePageSequenceNumber() {
@@ -630,5 +835,14 @@ void ContentTranslateDriver::BindMainTranslateAgent(
   agents.main_agent.set_disconnect_handler(
       base::BindOnce(&ContentTranslateDriver::OnPageAway,
                      base::Unretained(this), page_seq_no));
+}
+
+void ContentTranslateDriver::RevertSidePanelTranslationIfNeeded(
+    PageAgents& agents) {
+  // Untranslated agents lack the injected translate script (NOTREACHED).
+  if (agents.side_panel_agent.is_bound() &&
+      std::exchange(agents.side_panel_agent_translated, false)) {
+    agents.side_panel_agent->RevertTranslation();
+  }
 }
 }  // namespace translate

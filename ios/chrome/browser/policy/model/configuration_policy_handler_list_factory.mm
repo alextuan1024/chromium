@@ -16,6 +16,7 @@
 #import "components/collaboration/public/pref_names.h"
 #import "components/commerce/core/pref_names.h"
 #import "components/component_updater/pref_names.h"
+#import "components/content_settings/core/browser/auto_select_certificate_policy_handler.h"
 #import "components/content_settings/core/common/pref_names.h"
 #import "components/contextual_search/pref_names.h"
 #import "components/contextual_search/search_content_sharing_policy_handler.h"
@@ -41,6 +42,7 @@
 #import "components/omnibox/browser/omnibox_prefs.h"
 #import "components/optimization_guide/core/feature_registry/feature_registration.h"
 #import "components/password_manager/core/common/password_manager_pref_names.h"
+#import "components/personal_context/core/personal_context_prefs.h"
 #import "components/policy/core/browser/boolean_disabling_policy_handler.h"
 #import "components/policy/core/browser/configuration_policy_handler.h"
 #import "components/policy/core/browser/configuration_policy_handler_list.h"
@@ -66,7 +68,9 @@
 #import "components/variations/pref_names.h"
 #import "components/variations/service/variations_service.h"
 #import "ios/chrome/browser/policy/model/browser_signin_policy_handler.h"
+#import "ios/chrome/browser/policy/model/developer_tools_policy_handler.h"
 #import "ios/chrome/browser/policy/model/gemini_spark_settings_policy_handler.h"
+#import "ios/chrome/browser/policy/model/network_prediction_policy_handler.h"
 #import "ios/chrome/browser/policy/model/new_tab_page_location_policy_handler.h"
 #import "ios/chrome/browser/policy/model/restrict_accounts_policy_handler.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
@@ -87,6 +91,9 @@ constexpr auto kSimplePolicyMap = std::to_array<PolicyToPreferenceMapEntry>({
     base::Value::Type::BOOLEAN },
   { policy::key::kAllowDeletingBrowserHistory,
     prefs::kAllowDeletingBrowserHistory,
+    base::Value::Type::BOOLEAN },
+  { policy::key::kAllowDinosaurEasterEgg,
+    prefs::kAllowDinosaurEasterEgg,
     base::Value::Type::BOOLEAN },
   { policy::key::kAppStoreRatingEnabled,
     prefs::kAppStoreRatingPolicyEnabled,
@@ -118,6 +125,9 @@ constexpr auto kSimplePolicyMap = std::to_array<PolicyToPreferenceMapEntry>({
   { policy::key::kPasswordManagerPasskeysEnabled,
     password_manager::prefs::kCredentialsEnablePasskeys,
     base::Value::Type::BOOLEAN },
+  { policy::key::kPasswordProtectionChangePasswordURL,
+    prefs::kPasswordProtectionChangePasswordURL,
+    base::Value::Type::STRING },
   { policy::key::kPasswordSharingEnabled,
     password_manager::prefs::kPasswordSharingEnabled,
     base::Value::Type::BOOLEAN },
@@ -148,6 +158,9 @@ constexpr auto kSimplePolicyMap = std::to_array<PolicyToPreferenceMapEntry>({
   { policy::key::kPrintingEnabled,
     prefs::kPrintingEnabled,
     base::Value::Type::BOOLEAN },
+  { policy::key::kSafeBrowsingAllowlistDomains,
+    prefs::kSafeBrowsingAllowlistDomains,
+    base::Value::Type::LIST },
   { policy::key::kSafeBrowsingEnabled,
     prefs::kSafeBrowsingEnabled,
     base::Value::Type::BOOLEAN },
@@ -208,6 +221,9 @@ constexpr auto kSimplePolicyMap = std::to_array<PolicyToPreferenceMapEntry>({
   { policy::key::kGenAiDefaultSettings,
     prefs::kGenAiEnabledByPolicy,
     base::Value::Type::INTEGER },
+  { policy::key::kChromeSuggestionsSettings,
+    optimization_guide::prefs::kChromeSuggestionsSettings,
+    base::Value::Type::INTEGER },
   { policy::key::kNTPCustomBackgroundEnabled,
     prefs::kNTPCustomBackgroundEnabledByPolicy,
     base::Value::Type::BOOLEAN },
@@ -260,6 +276,7 @@ std::unique_ptr<policy::ConfigurationPolicyHandlerList> BuildPolicyHandlerList(
       autofill::prefs::kAutofillCreditCardEnabled));
   handlers->AddHandler(
       std::make_unique<policy::BrowserSigninPolicyHandler>(chrome_schema));
+  handlers->AddHandler(std::make_unique<DeveloperToolsPolicyHandler>());
   handlers->AddHandler(
       std::make_unique<policy::RestrictAccountsPolicyHandler>(chrome_schema));
   handlers->AddHandler(std::make_unique<policy::DefaultSearchPolicyHandler>());
@@ -350,6 +367,10 @@ std::unique_ptr<policy::ConfigurationPolicyHandlerList> BuildPolicyHandlerList(
       omnibox::kThirdPartyAiChatSettings,
       GenAiDefaultSettingsPolicyHandler::PolicyValueToPrefMap(
           {{0, 0}, {1, 0}, {2, 1}}));
+  gen_ai_default_policies.emplace_back(
+      policy::key::kGeminiSettings, prefs::kGeminiEnabledByPolicy,
+      GenAiDefaultSettingsPolicyHandler::PolicyValueToPrefMap(
+          {{0, 0}, {1, 0}, {2, 1}}));
   // Default value for SearchContentSharingSettings is 0 if
   // GenAiDefaultSettings value is 0 or 1, or 1 if the latter is 2.
   gen_ai_default_policies.emplace_back(
@@ -359,7 +380,7 @@ std::unique_ptr<policy::ConfigurationPolicyHandlerList> BuildPolicyHandlerList(
           {{0, 0}, {1, 0}, {2, 1}}));
   gen_ai_default_policies.emplace_back(
       policy::key::kAutofillGenAiSettings,
-      optimization_guide::prefs::kFindAndFillWithGeminiSettings);
+      personal_context::prefs::kFindAndFillWithGeminiSettings);
   gen_ai_default_policies.emplace_back(
       policy::key::kAutofillPredictionSettings,
       optimization_guide::prefs::
@@ -468,12 +489,8 @@ std::unique_ptr<policy::ConfigurationPolicyHandlerList> BuildPolicyHandlerList(
           data_controls::kDataControlsRulesPref, chrome_schema));
 
   handlers->AddHandler(
-      std::make_unique<policy::SimpleJsonStringSchemaValidatingPolicyHandler>(
-          policy::key::kAutoSelectCertificateForUrls,
-          prefs::kManagedAutoSelectCertificateForUrls,
-          chrome_schema.GetValidationSchema(),
-          policy::SimpleSchemaValidatingPolicyHandler::RECOMMENDED_ALLOWED,
-          policy::SimpleSchemaValidatingPolicyHandler::MANDATORY_ALLOWED));
+      std::make_unique<content_settings::AutoSelectCertificatePolicyHandler>(
+          chrome_schema));
 
   handlers->AddHandler(std::make_unique<policy::IncognitoModePolicyHandler>());
 
@@ -495,6 +512,8 @@ std::unique_ptr<policy::ConfigurationPolicyHandlerList> BuildPolicyHandlerList(
       prefs::kGeminiActOnWebBlockedForURLs));
 
   handlers->AddHandler(std::make_unique<GeminiSparkSettingsPolicyHandler>());
+
+  handlers->AddHandler(std::make_unique<NetworkPredictionPolicyHandler>());
 
   return handlers;
 }

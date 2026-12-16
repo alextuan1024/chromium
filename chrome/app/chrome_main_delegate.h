@@ -44,10 +44,22 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
 #endif
 
   // `timestamps.exe_entry_point_ticks` is the time at which the main function
-  // of the executable was entered. On Windows, StartupTimestamps contains
-  // timing information for calls to base::PreReadFile. `timestamps`' lifetime
-  // does not need to last beyond the constructor call.
+  // of the executable was entered (either a `base::TimeTicks` in the current
+  // process's clock domain, or on Windows a QPC-derived `base::TimeDelta` from
+  // chrome.exe). On Windows, StartupTimestamps also contains timing information
+  // for calls to base::PreReadFile. `timestamps`' lifetime does not need to
+  // last beyond the constructor call.
+#if BUILDFLAG(IS_WIN) && !defined(BUILDING_CHROME_RENDERER)
+  // `launched_from_main_dll_loader` is true when constructed from
+  // `ChromeMain()` in `chrome.dll`, indicating the process was launched via
+  // `MainDllLoader` (where `chrome.dll`, `chrome_elf.dll`, and optionally
+  // `chrome_renderer.dll` exist as separate DLLs) rather than a monolithic
+  // test/fuzzer binary.
+  explicit ChromeMainDelegate(const StartupTimestamps& timestamps,
+                              bool launched_from_main_dll_loader = false);
+#else
   explicit ChromeMainDelegate(const StartupTimestamps& timestamps);
+#endif
 
   ChromeMainDelegate(const ChromeMainDelegate&) = delete;
   ChromeMainDelegate& operator=(const ChromeMainDelegate&) = delete;
@@ -65,7 +77,7 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
   // content::ContentMainDelegate:
   std::optional<int> BasicStartupComplete() override;
   void PreSandboxStartup() override;
-  void SandboxInitialized(const std::string& process_type) override;
+  void SandboxInitialized(InvokedIn invoked_in) override;
   std::variant<int, content::MainFunctionParams> RunProcess(
       const std::string& process_type,
       content::MainFunctionParams main_function_params) override;
@@ -111,6 +123,14 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
 #if !defined(BUILDING_CHROME_RENDERER)
   std::unique_ptr<ChromeContentBrowserClient> chrome_content_browser_client_;
   std::unique_ptr<ChromeContentUtilityClient> chrome_content_utility_client_;
+#if BUILDFLAG(IS_WIN)
+  // Entry-point QPC delta passed from chrome.exe, forwarded to the isolated
+  // browser process if this process becomes the stub.
+  base::TimeDelta exe_entry_point_qpc_delta_;
+  // True when constructed from `ChromeMain()`, indicating the process was
+  // launched via `MainDllLoader` rather than a monolithic test/fuzzer binary.
+  const bool launched_from_main_dll_loader_ = false;
+#endif
 #endif  // !defined(BUILDING_CHROME_RENDERER)
   std::unique_ptr<tracing::TracingSamplerProfiler> tracing_sampler_profiler_;
 

@@ -36,6 +36,7 @@
 #include "third_party/blink/renderer/core/css/resolver/style_resolver_state.h"
 #include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/css_value_keywords.h"
 #include "third_party/blink/renderer/core/dom/container_node.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
@@ -114,6 +115,69 @@ namespace blink {
 using mojom::blink::FormControlType;
 
 namespace {
+
+// System color pairings:
+// https://drafts.csswg.org/css-color-4/#system-color-pairings
+CSSValueID GetPairedSystemColor(CSSValueID color) {
+  switch (color) {
+    case CSSValueID::kAccentcolor:
+      return CSSValueID::kAccentcolortext;
+    case CSSValueID::kAccentcolortext:
+      return CSSValueID::kAccentcolor;
+
+    case CSSValueID::kActivetext:
+    case CSSValueID::kLinktext:
+    case CSSValueID::kVisitedtext:
+      return CSSValueID::kCanvas;
+
+    case CSSValueID::kButtonborder:
+      // Per spec, ButtonBorder is allowed to be paired with ButtonFace, Canvas,
+      // or Field. Chromium has chosen ButtonFace.
+      return CSSValueID::kButtonface;
+
+    case CSSValueID::kButtonface:
+      return CSSValueID::kButtontext;
+    case CSSValueID::kButtontext:
+      return CSSValueID::kButtonface;
+
+    case CSSValueID::kCanvas:
+      return CSSValueID::kCanvastext;
+    case CSSValueID::kCanvastext:
+      return CSSValueID::kCanvas;
+
+    case CSSValueID::kField:
+      return CSSValueID::kFieldtext;
+    case CSSValueID::kFieldtext:
+      return CSSValueID::kField;
+
+    case CSSValueID::kHighlight:
+      return CSSValueID::kHighlighttext;
+    case CSSValueID::kHighlighttext:
+      return CSSValueID::kHighlight;
+
+    case CSSValueID::kMark:
+      return CSSValueID::kMarktext;
+    case CSSValueID::kMarktext:
+      return CSSValueID::kMark;
+
+    case CSSValueID::kSelecteditem:
+      return CSSValueID::kSelecteditemtext;
+    case CSSValueID::kSelecteditemtext:
+      return CSSValueID::kSelecteditem;
+
+    case CSSValueID::kGraytext:
+    case CSSValueID::kInternalGrammarErrorColor:
+    case CSSValueID::kInternalSpellingErrorColor:
+    case CSSValueID::kInternalSearchColor:
+    case CSSValueID::kInternalSearchTextColor:
+    case CSSValueID::kInternalCurrentSearchColor:
+    case CSSValueID::kInternalCurrentSearchTextColor:
+      return CSSValueID::kInvalid;
+
+    default:
+      NOTREACHED();
+  }
+}
 
 bool IsOverflowClipOrVisible(EOverflow overflow) {
   return overflow == EOverflow::kClip || overflow == EOverflow::kVisible;
@@ -421,13 +485,29 @@ static bool StopPropagateTextDecorations(const ComputedStyleBuilder& builder,
 }
 
 void StyleAdjuster::AdjustStyleForEditing(ComputedStyleBuilder& builder,
-                                          Element* element) {
+                                          Element* element,
+                                          StyleResolverState* state) {
   if (element && element->editContext()) {
     // If an element is associated with an EditContext, it should
     // become editable and should have -webkit-user-modify set to
     // read-write. This overrides any other values that have been
     // specified for contenteditable or -webkit-user-modify on that element.
     builder.SetUserModify(EUserModify::kReadWrite);
+  }
+
+  // Elements inside a user-agent shadow root must not be editable unless they
+  // are (or are inside) a TextControlElement's inner editor. Otherwise, author
+  // CSS setting `-webkit-user-modify` on author-stylable UA shadow
+  // pseudo-elements (such as `details::details-content` or
+  // `select::picker(select)`) can turn internal UA shadow elements into
+  // focusable editing hosts and leak the closed UA ShadowRoot.
+  if (element && builder.UserModify() != EUserModify::kReadOnly &&
+      element->IsInUserAgentShadowRoot() &&
+      !IsInTextControlInnerEditor(*element)) {
+    builder.SetUserModify(EUserModify::kReadOnly);
+    if (state) {
+      state->SetHadUAShadowUserModifyClamped();
+    }
   }
 
   if (builder.UserModify() != EUserModify::kReadWritePlaintextOnly) {
@@ -760,10 +840,6 @@ void StyleAdjuster::AdjustOverflow(ComputedStyleBuilder& builder,
 }
 
 static bool IsCanvasWithContentDrawable(const Element* element) {
-  if (!element || !element->IsCanvasOrInCanvasSubtree()) {
-    return false;
-  }
-
   if (const auto* canvas = DynamicTo<HTMLCanvasElement>(element)) {
     return canvas->IsContentDrawable();
   }
@@ -772,10 +848,15 @@ static bool IsCanvasWithContentDrawable(const Element* element) {
 }
 
 // Direct children of a <canvas content=drawable> element have their style
-// adjusted to be blockified and have static position.
+// adjusted to be blockified and have static position, unless they are
+// reparented out of the canvas (e.g. rendered in the top layer or as a
+// ::scroll-marker pseudo-element).
 // See: https://github.com/WICG/html-in-canvas
-static bool IsContentDrawableCanvasChild(const Element* element) {
-  if (!element || !element->IsInCanvasSubtree()) {
+static bool IsContentDrawableCanvasChild(const ComputedStyleBuilder& builder,
+                                         const Element* element,
+                                         bool is_in_top_layer) {
+  if (!builder.IsInCanvasSubtree() || !element || element->IsPseudoElement() ||
+      is_in_top_layer) {
     return false;
   }
   const auto* parent_canvas = DynamicTo<HTMLCanvasElement>(
@@ -787,17 +868,19 @@ void StyleAdjuster::AdjustStyleForDisplay(
     ComputedStyleBuilder& builder,
     const ComputedStyle& layout_parent_style,
     const Element* element,
-    Document* document) {
-  bool is_immediate_canvas_child = IsContentDrawableCanvasChild(element);
+    Document* document,
+    bool is_in_top_layer) {
+  bool is_immediate_canvas_child =
+      IsContentDrawableCanvasChild(builder, element, is_in_top_layer);
 
   if ((layout_parent_style.BlockifiesChildren() && !HostIsInputFile(element)) ||
       is_immediate_canvas_child) {
     builder.SetIsInBlockifyingDisplay();
     if (builder.Display() != EDisplay::kContents) {
       builder.SetDisplay(EquivalentBlockDisplay(builder.Display()));
-      if (!builder.HasOutOfFlowPosition()) {
-        builder.SetIsFlexOrGridOrCustomItem();
-      }
+      builder.SetIsFlexOrGridOrCustomItem(!builder.HasOutOfFlowPosition());
+    } else {
+      builder.SetIsFlexOrGridOrCustomItem(false);
     }
     if (layout_parent_style.IsDisplayFlex() ||
         layout_parent_style.IsDisplayWebkitBox() ||
@@ -808,9 +891,14 @@ void StyleAdjuster::AdjustStyleForDisplay(
     }
 
     if (is_immediate_canvas_child) {
-      builder.SetIsContentDrawableCanvasChild();
+      builder.SetIsContentDrawableCanvasChild(true);
       builder.SetPosition(EPosition::kStatic);
+    } else {
+      builder.SetIsContentDrawableCanvasChild(false);
     }
+  } else {
+    builder.SetIsFlexOrGridOrCustomItem(false);
+    builder.SetIsContentDrawableCanvasChild(false);
   }
 
   if (layout_parent_style.InlinifiesChildren() &&
@@ -829,8 +917,10 @@ void StyleAdjuster::AdjustStyleForDisplay(
       }
     }
     DCHECK(!builder.IsFloating());
-    builder.SetIsInInlinifyingDisplay();
+    builder.SetIsInInlinifyingDisplay(true);
     builder.SetDisplay(EquivalentInlineDisplay(builder.Display()));
+  } else {
+    builder.SetIsInInlinifyingDisplay(false);
   }
 
   if (builder.StyleType() == kPseudoIdScrollMarkerGroup) {
@@ -1082,6 +1172,28 @@ void StyleAdjuster::AdjustForForcedColorsMode(ComputedStyleBuilder& builder,
       .can_expose_system_accent_color =
           document.IsInWebAppScope() && document.IsInitialProfile()};
 
+  // If the foreground color is a system color, use the corresponding
+  // system color pair for the background. Note that using
+  // InternalForcedBackgroundColor only modifies the starting value that will be
+  // used if the background color is overridden. Any alpha specified in the
+  // style will still be respected, as well as the case where the style has
+  // specified a system color background color.
+  // https://drafts.csswg.org/css-color-adjust-1/#forced-colors-properties
+  if (builder.Color().IsSystemColor()) {
+    const CSSValueID background =
+        GetPairedSystemColor(builder.Color().GetColorKeyword());
+    if (background != CSSValueID::kInvalid) {
+      builder.SetInternalForcedBackgroundColor(StyleColor(background));
+    }
+  }
+  if (builder.InternalVisitedColor().IsSystemColor()) {
+    const CSSValueID background =
+        GetPairedSystemColor(builder.InternalVisitedColor().GetColorKeyword());
+    if (background != CSSValueID::kInvalid) {
+      builder.SetInternalForcedVisitedBackgroundColor(StyleColor(background));
+    }
+  }
+
   // Re-resolve some internal forced color properties whose initial
   // values are system colors. This is necessary to ensure we get
   // the correct computed value from the color provider for the
@@ -1089,6 +1201,11 @@ void StyleAdjuster::AdjustForForcedColorsMode(ComputedStyleBuilder& builder,
   if (builder.InternalForcedBackgroundColor().IsSystemColor()) {
     builder.SetInternalForcedBackgroundColor(
         builder.InternalForcedBackgroundColor().ResolveSystemColor(theme_info));
+  }
+  if (builder.InternalForcedVisitedBackgroundColor().IsSystemColor()) {
+    builder.SetInternalForcedVisitedBackgroundColor(
+        builder.InternalForcedVisitedBackgroundColor().ResolveSystemColor(
+            theme_info));
   }
   // Per the CSS Color Adjustment specification [1]:
   // In forced-colors mode, if 'font-variant-emoji' computes to 'normal' or
@@ -1152,6 +1269,10 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
   const auto* svg_element = DynamicTo<SVGElement>(element);
   const auto* styled_svg_element =
       svg_element ? To<SVGElement>(state.GetStyledElement()) : nullptr;
+
+  if (state.IsInCanvasSubtree()) {
+    builder.SetIsInCanvasSubtree(true);
+  }
 
   auto* html_element = DynamicTo<HTMLElement>(element);
   if (html_element &&
@@ -1217,12 +1338,11 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
       builder.SetDisplay(EquivalentBlockDisplay(builder.Display()));
     }
 
-    // A <mtd> element creates an anonymous mrow. All children within MahtML
+    // A <mtd> element creates an anonymous mrow. All children within MathML
     // objects must be blockified.
-    if (IsA<MathMLTableCellElement>(element) &&
-        builder.Display() == EDisplay::kTableCell) {
-      builder.SetForcesBlockifiesChildren();
-    }
+    builder.SetForcesBlockifiesChildren(IsA<MathMLTableCellElement>(element) &&
+                                        builder.Display() ==
+                                            EDisplay::kTableCell);
     // "math" display values on non-MathML elements compute to flow display
     // values.
     if (!IsA<MathMLElement>(element) && builder.IsDisplayMath()) {
@@ -1235,7 +1355,8 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
 
     if (builder.StyleType() != kPseudoIdScrollMarker) {
       AdjustStyleForDisplay(builder, layout_parent_style, element,
-                            element ? &element->GetDocument() : nullptr);
+                            element ? &element->GetDocument() : nullptr,
+                            is_in_top_layer);
     }
 
     if (builder.StyleType() == kPseudoIdScrollMarkerGroup) {
@@ -1250,6 +1371,27 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
         containment |= kContainsSize;
       }
       builder.SetContain(containment);
+    } else if (builder.StyleType() == kPseudoIdScrollMarker) {
+      // For ::scroll-marker, fall back to block / inline for list-item display
+      // types.
+      //
+      // TODO(crbug.com/596011746): This is not from any spec, but
+      // ::scroll-marker pseudo-elements don't allow an associated ::marker
+      // pseudo-element, so no marker would be displayed anyway. If there's an
+      // enclosing ordered <ol> list element, attaching scroll markers would
+      // otherwise cause all preceding or succeeding items (depending on <ol>
+      // order) to be marked for layout, which would be a bad thing to do in the
+      // middle of layout (which is when ::scroll-marker pseudo-elements are
+      // attached). That's also fixable (by forcing style containment), but not
+      // meaningful as long as ::scroll-marker::marker isn't supported (if
+      // that's even something we want).
+      if (builder.Display() == EDisplay::kListItem) {
+        builder.SetDisplay(EDisplay::kBlock);
+      } else if (builder.Display() == EDisplay::kFlowRootListItem) {
+        builder.SetDisplay(EDisplay::kFlowRoot);
+      } else if (builder.Display() == EDisplay::kInlineListItem) {
+        builder.SetDisplay(EDisplay::kInline);
+      }
     }
 
     // If this is a child of a LayoutCustom, we need the name of the parent
@@ -1266,6 +1408,11 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
       builder.SetBackdropFilter(FilterOperations());
       builder.ClearAnimatedSource(CSSPropertyID::kBackdropFilter);
     }
+  } else {
+    builder.SetForcesBlockifiesChildren(false);
+    builder.SetIsFlexOrGridOrCustomItem(false);
+    builder.SetIsInInlinifyingDisplay(false);
+    builder.SetIsContentDrawableCanvasChild(false);
   }
 
   // We don't adjust the first letter style earlier because we may change the
@@ -1285,7 +1432,7 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
   // https://github.com/WICG/html-in-canvas
   // The `content=drawable` attribute ... causes descendants of the <canvas>
   // with the `drawable` attribute to imply `isolation: isolate`.
-  if (element && element->CanvasForDrawing()) {
+  if (builder.IsInCanvasSubtree() && element && element->CanvasForDrawing()) {
     builder.SetIsolation(EIsolation::kIsolate);
   }
 
@@ -1299,6 +1446,8 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
     if (!builder.HasAutoZIndex()) {
       builder.SetForcesStackingContext(true);
     }
+  } else {
+    builder.SetAllowsZIndex(false);
   }
 
   bool is_replaced_normal_flow_video =
@@ -1359,23 +1508,13 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
     AdjustSliderContainerStyle(*element, builder);
   }
 
-  AdjustStyleForEditing(builder, element);
+  AdjustStyleForEditing(builder, element, &state);
 
   if (IsA<MathMLElement>(element)) {
     if (builder.Display() == EDisplay::kContents) {
       // https://drafts.csswg.org/css-display/#unbox-mathml
       builder.SetDisplay(EDisplay::kNone);
     }
-  }
-
-  // If this node is sticky it marks the creation of a sticky subtree, which we
-  // must track to properly handle document lifecycle in some cases.
-  //
-  // It is possible that this node is already in a sticky subtree (i.e. we have
-  // nested sticky nodes) - in that case the bit will already be set via
-  // inheritance from the ancestor and there is no harm to setting it again.
-  if (builder.GetPosition() == EPosition::kSticky) {
-    builder.SetSubtreeIsSticky(true);
   }
 
   if (builder.InternalOverscrollContainer() !=
@@ -1405,6 +1544,7 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
     builder.SetHasLayoutContainmentForOverscrollContainer(
         !is_root_scrolled_body);
   } else {
+    builder.SetIsInOverscrollContainer(parent_style.IsInOverscrollContainer());
     builder.SetHasLayoutContainmentForOverscrollContainer(false);
   }
 
@@ -1444,6 +1584,9 @@ void StyleAdjuster::AdjustComputedStyle(StyleResolverState& state,
   if (builder.ContentVisibility() == EContentVisibility::kAuto) {
     builder.SetContainIntrinsicSizeAuto();
   }
+
+  DCHECK(!builder.IsInInlinifyingDisplay() ||
+         (!builder.HasOutOfFlowPosition() && !builder.IsFloating()));
 }
 
 bool StyleAdjuster::MayAdjustStyleForTheme(const ComputedStyle& style) {
@@ -1583,10 +1726,10 @@ bool StyleAdjuster::IsCacheCompatible(
     return true;
   }
   if (layout_parent_style_a.Display() != layout_parent_style_b.Display() ||
-      layout_parent_style_a.IsInBlockifyingDisplay() !=
-          layout_parent_style_b.IsInBlockifyingDisplay() ||
-      layout_parent_style_a.IsInInlinifyingDisplay() !=
-          layout_parent_style_b.IsInInlinifyingDisplay() ||
+      layout_parent_style_a.BlockifiesChildren() !=
+          layout_parent_style_b.BlockifiesChildren() ||
+      layout_parent_style_a.InlinifiesChildren() !=
+          layout_parent_style_b.InlinifiesChildren() ||
       layout_parent_style_a.IsInZIndexAllowingDisplay() !=
           layout_parent_style_b.IsInZIndexAllowingDisplay()) {
     // The layout parent style's display style affects blockification,
@@ -1622,10 +1765,11 @@ bool StyleAdjuster::IsCacheCompatible(
 }
 
 StyleAdjuster::ElementTypeForCache StyleAdjuster::GetElementTypeCacheKey(
-    const ComputedStyle& layout_parent_style,
-    const Element& element) {
+    const StyleResolverState& state) {
   // NOTE: As described in the .h file, kIsNotElement is a special value
   // for “cannot cache style adjustment for this element”.
+
+  const Element& element = state.GetElement();
 
   // Has special handling for top-layer, blockification, stacking context
   // and many other things.
@@ -1641,7 +1785,7 @@ StyleAdjuster::ElementTypeForCache StyleAdjuster::GetElementTypeCacheKey(
 
   // Has special handling in a number of places (including depending on
   // parents' IsContentDrawable() status).
-  if (element.IsCanvasOrInCanvasSubtree()) {
+  if (state.IsInCanvasSubtree()) {
     return {ElementType::kIsNotElement};
   }
 
@@ -1663,7 +1807,7 @@ StyleAdjuster::ElementTypeForCache StyleAdjuster::GetElementTypeCacheKey(
   // If the layout parent style inlinifies children, we need to do a tree walk
   // to find out if our (non-replaced) parent is a field set of media element
   // (see ShouldBeInlinified()).
-  if (layout_parent_style.InlinifiesChildren()) {
+  if (state.LayoutParentStyle()->InlinifiesChildren()) {
     return {ElementType::kIsNotElement};
   }
 

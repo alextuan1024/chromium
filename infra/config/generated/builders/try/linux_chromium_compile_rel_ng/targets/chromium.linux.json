@@ -195,7 +195,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "swarming": {
           "dimensions": {
@@ -271,13 +273,8 @@
           "dimensions": {
             "os": "Ubuntu-22.04"
           },
-          "optional_dimensions": {
-            "30": {
-              "cpu": "x86-64-e4"
-            }
-          },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 24
+          "shards": 37
         },
         "test": "browser_tests",
         "test_id_prefix": "ninja://chrome/test:browser_tests/"
@@ -401,7 +398,7 @@
             "os": "Ubuntu-22.04"
           },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 1
+          "shards": 2
         },
         "test": "components_unittests",
         "test_id_prefix": "ninja://components:components_unittests/"
@@ -796,13 +793,8 @@
           "dimensions": {
             "os": "Ubuntu-22.04"
           },
-          "optional_dimensions": {
-            "30": {
-              "cpu": "x86-64-e4"
-            }
-          },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 17
+          "shards": 18
         },
         "test": "interactive_ui_tests",
         "test_id_prefix": "ninja://chrome/test:interactive_ui_tests/"
@@ -1324,7 +1316,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "swarming": {
           "dimensions": {
@@ -1629,13 +1623,8 @@
           "dimensions": {
             "os": "Ubuntu-22.04"
           },
-          "optional_dimensions": {
-            "30": {
-              "cpu": "x86-64-e4"
-            }
-          },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 4
+          "shards": 3
         },
         "test": "blink_web_tests",
         "test_id_prefix": "ninja://:blink_web_tests/"
@@ -2108,13 +2097,8 @@
           "dimensions": {
             "os": "Ubuntu-22.04"
           },
-          "optional_dimensions": {
-            "30": {
-              "cpu": "x86-64-e4"
-            }
-          },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 12
+          "shards": 14
         },
         "test": "headless_shell_wpt",
         "test_id_prefix": "ninja://:headless_shell_wpt/"
@@ -2324,11 +2308,6 @@
           "dimensions": {
             "os": "Ubuntu-22.04"
           },
-          "optional_dimensions": {
-            "30": {
-              "cpu": "x86-64-e4"
-            }
-          },
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
           "shards": 7
         },
@@ -2474,8 +2453,15 @@
         "test_id_prefix": "ninja://ui/views:views_perftests/"
       },
       {
-        "experiment_percentage": 10,
         "isolate_profile_data": true,
+        "location_filters": [
+          "third_party/chromium-bidi/.+",
+          "chrome/test/chromedriver/.+",
+          "content/browser/devtools/.+",
+          "chrome/browser/devtools/.+",
+          "third_party/blink/public/devtools_protocol/.+",
+          "third_party/blink/renderer/core/inspector/.+"
+        ],
         "merge": {
           "script": "//testing/merge_scripts/standard_isolated_script_merge.py"
         },
@@ -2497,8 +2483,10 @@
         "test_id_prefix": "ninja://third_party/chromium-bidi:webdriver_bidi_e2e_tests/"
       },
       {
-        "experiment_percentage": 10,
         "isolate_profile_data": true,
+        "location_filters": [
+          "third_party/chromium-bidi/.+"
+        ],
         "merge": {
           "script": "//testing/merge_scripts/standard_isolated_script_merge.py"
         },
@@ -2547,6 +2535,74 @@
         },
         "test": "chrome_wpt_tests",
         "test_id_prefix": "ninja://:chrome_wpt_tests/"
+      },
+      {
+        "args": [
+          "--enable-websocket-h3",
+          "--flag-specific=websocket-h3",
+          "--num-retries=3",
+          "external/wpt/websockets",
+          "--write-run-histories-to=${ISOLATED_OUTDIR}/run_histories.json"
+        ],
+        "ci_only": true,
+        "experiment_percentage": 100,
+        "isolate_profile_data": true,
+        "merge": {
+          "args": [
+            "--verbose"
+          ],
+          "script": "//third_party/blink/tools/merge_web_test_results.py"
+        },
+        "module_name": "//:blink_wpt_tests",
+        "module_scheme": "webtest",
+        "name": "websocket_h3_content_shell_wpt_tests",
+        "resultdb": {
+          "enable": true,
+          "has_native_resultdb_integration": true
+        },
+        "results_handler": "layout tests",
+        "swarming": {
+          "dimensions": {
+            "os": "Ubuntu-22.04"
+          },
+          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
+        },
+        "test": "blink_wpt_tests",
+        "test_id_prefix": "ninja://:blink_wpt_tests/"
+      },
+      {
+        "args": [
+          "--enable-websocket-h3",
+          "--flag-specific=websocket-h3",
+          "--no-virtual-tests",
+          "--inverted-test-launcher-filter-file=../../third_party/blink/web_tests/TestLists/content_shell.filter",
+          "external/wpt/websockets"
+        ],
+        "ci_only": true,
+        "experiment_percentage": 100,
+        "isolate_profile_data": true,
+        "merge": {
+          "args": [
+            "--verbose"
+          ],
+          "script": "//third_party/blink/tools/merge_web_test_results.py"
+        },
+        "module_name": "//:headless_shell_wpt",
+        "module_scheme": "webtest",
+        "name": "websocket_h3_headless_shell_wpt_tests",
+        "resultdb": {
+          "enable": true,
+          "has_native_resultdb_integration": true
+        },
+        "results_handler": "layout tests",
+        "swarming": {
+          "dimensions": {
+            "os": "Ubuntu-22.04"
+          },
+          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
+        },
+        "test": "headless_shell_wpt",
+        "test_id_prefix": "ninja://:headless_shell_wpt/"
       },
       {
         "isolate_profile_data": true,
@@ -2657,7 +2713,7 @@
     "gtest_tests": [
       {
         "args": [
-          "--enable-features=OriginKeyedProcessesByDefault"
+          "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "script": "//testing/merge_scripts/standard_gtest_merge.py"
@@ -2677,7 +2733,7 @@
       },
       {
         "args": [
-          "--enable-features=OriginKeyedProcessesByDefault"
+          "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "script": "//testing/merge_scripts/standard_gtest_merge.py"
@@ -2697,7 +2753,7 @@
       },
       {
         "args": [
-          "--enable-features=OriginKeyedProcessesByDefault"
+          "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "script": "//testing/merge_scripts/standard_gtest_merge.py"
@@ -2716,7 +2772,7 @@
       },
       {
         "args": [
-          "--enable-features=OriginKeyedProcessesByDefault"
+          "--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "script": "//testing/merge_scripts/standard_gtest_merge.py"
@@ -2739,7 +2795,7 @@
         "args": [
           "--num-retries=3",
           "--write-run-histories-to=${ISOLATED_OUTDIR}/run_histories.json",
-          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault"
+          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "args": [
@@ -2769,7 +2825,7 @@
         "args": [
           "--num-retries=3",
           "--write-run-histories-to=${ISOLATED_OUTDIR}/run_histories.json",
-          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault"
+          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "args": [
@@ -2798,7 +2854,7 @@
       {
         "args": [
           "--test-launcher-filter-file=../../third_party/blink/web_tests/TestLists/chrome.filter",
-          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault"
+          "--additional-driver-flag=--enable-features=OriginKeyedProcessesByDefault,ExcludeAdsFromOriginIsolation"
         ],
         "merge": {
           "args": [

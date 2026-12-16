@@ -10,16 +10,14 @@
 #include "base/feature_list.h"
 #include "base/memory_coordinator/utils.h"
 #include "base/strings/strcat.h"
-#include "build/build_config.h"
-#include "chrome/browser/glic/glic_metrics.h"
 #include "chrome/browser/glic/host/host.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_instance.h"
 #include "chrome/browser/glic/public/glic_provider_metrics.h"
 #include "chrome/browser/glic/service/glic_instance_impl.h"
-#include "chrome/browser/glic/service/glic_invoke_preparation.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_features.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 
@@ -117,18 +115,6 @@ void GlicInstanceCoordinatorMetrics::RecordActivateTabCandidateTabCount(
       "ActivateTabWithConversation.CandidateTabCount", count);
 }
 
-void GlicInstanceCoordinatorMetrics::RecordNativeFreSelectionOutcome(
-    NativeFreSelectionOutcome outcome) {
-#if BUILDFLAG(IS_ANDROID)
-  // A consented profile gets no FRE, so there is no routing decision to record.
-  if (outcome == NativeFreSelectionOutcome::kAlreadyConsented) {
-    return;
-  }
-  GetMetricReporter().RecordEnumeration("Fre.Android.SelectionOutcome",
-                                        outcome);
-#endif  // BUILDFLAG(IS_ANDROID)
-}
-
 void GlicInstanceCoordinatorMetrics::OnReleaseMemory(
     base::MemoryLimit memory_limit) {
   if (memory_limit > base::kModerateMemoryPressureThreshold) {
@@ -181,16 +167,21 @@ void GlicInstanceCoordinatorMetrics::RecordMemoryFootprint(
   for (const auto& item : web_contents_list) {
     if (item.webui_contents &&
         item.webui_contents != item.web_client_contents) {
-      auto* process = item.webui_contents->GetPrimaryMainFrame()->GetProcess();
-      if (process && process->IsInitializedAndNotDead()) {
-        unique_webui_processes.insert(process);
+      if (auto* main_frame = item.webui_contents->GetPrimaryMainFrame()) {
+        auto* process = main_frame->GetProcess();
+        if (process && process->IsInitializedAndNotDead()) {
+          unique_webui_processes.insert(process);
+        }
       }
     }
     if (item.web_client_contents) {
-      auto* process =
-          item.web_client_contents->GetPrimaryMainFrame()->GetProcess();
-      if (process && process->IsInitializedAndNotDead()) {
-        unique_client_processes.insert(process);
+      if (auto* main_frame = item.web_client_contents->GetPrimaryMainFrame()) {
+        main_frame->ForEachRenderFrameHost([&](content::RenderFrameHost* rfh) {
+          auto* process = rfh->GetProcess();
+          if (process && process->IsInitializedAndNotDead()) {
+            unique_client_processes.insert(process);
+          }
+        });
       }
     }
   }
@@ -215,16 +206,17 @@ void GlicInstanceCoordinatorMetrics::RecordMemoryFootprint(
 
   GlicMetricReporter metric_reporter = GetMetricReporter();
   metric_reporter.RecordMemoryLargeMB(
-      base::StrCat({"Instance.AvgWebUIPrivateMemoryFootprint", suffix}),
+      base::StrCat({"Instance.AvgWebUIPrivateMemoryFootprint2", suffix}),
       avg_webui_mb);
   metric_reporter.RecordMemoryLargeMB(
-      base::StrCat({"Instance.AvgClientPrivateMemoryFootprint", suffix}),
+      base::StrCat({"Instance.AvgClientPrivateMemoryFootprint2", suffix}),
       avg_client_mb);
   metric_reporter.RecordMemoryLargeMB(
-      base::StrCat({"Instance.AvgTotalPrivateMemoryFootprint", suffix}),
+      base::StrCat({"Instance.AvgTotalPrivateMemoryFootprint2", suffix}),
       avg_total_mb);
   metric_reporter.RecordMemoryLargeMB(
-      base::StrCat({"Instance.TotalPrivateMemoryFootprint", suffix}), total_mb);
+      base::StrCat({"Instance.TotalPrivateMemoryFootprint2", suffix}),
+      total_mb);
 }
 
 int GlicInstanceCoordinatorMetrics::GetVisibleInstanceCount() const {

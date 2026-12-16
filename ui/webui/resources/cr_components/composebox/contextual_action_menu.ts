@@ -15,8 +15,9 @@ import {MojoPluralStringProxy} from '//resources/cr_components/search/mojo_plura
 import {AnchorAlignment} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import type {CrActionMenuElement, ShowAtPositionConfig} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import {I18nMixinLit} from '//resources/cr_elements/i18n_mixin_lit.js';
-import {assert} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
+import {getDeepActiveElement} from '//resources/js/util.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import {TabAttachmentSource} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
@@ -118,6 +119,7 @@ export class ContextualActionMenuElement extends
       smartTabSharingVisible: {type: Boolean},
       tabPreviewUrl_: {type: String},
       disableAutoReposition: {type: Boolean},
+      keepOpenOnResize: {type: Boolean},
       contextManagementInComposeboxEnabled: {
         reflect: true,
         type: Boolean,
@@ -157,6 +159,9 @@ export class ContextualActionMenuElement extends
   accessor contextMenuTooltipsEnabled: boolean =
       getLoadTimeBoolean('composeboxContextMenuTooltipsEnabled', false);
   accessor disableAutoReposition: boolean = false;
+  // Keeps the menu open when the window resizes. See
+  // `CrActionMenuElement.keepOpenOnResize`.
+  accessor keepOpenOnResize: boolean = false;
   accessor isSidePanel: boolean = false;
   accessor shareTabsFlyoutOpen: boolean = false;
   accessor unboundedMenuEnabled: boolean = false;
@@ -207,7 +212,7 @@ export class ContextualActionMenuElement extends
   private wasSmartTabSharingOptionShown_: boolean = false;
   private accessor isOpen_: boolean = false;
 
-  private get supportedTools_(): Map<ToolMode, {
+  private get supportedTools_(): Map<number, {
     icon: string,
   }> {
     return new Map([
@@ -239,6 +244,16 @@ export class ContextualActionMenuElement extends
 
   override disconnectedCallback() {
     super.disconnectedCallback();
+    if (this.repositionFocusRafId_ !== null) {
+      cancelAnimationFrame(this.repositionFocusRafId_);
+      this.repositionFocusRafId_ = null;
+    }
+    this.close();
+    window.removeEventListener('blur', this.onWindowBlur_);
+    if (this.layoutResizeObserver_) {
+      this.layoutResizeObserver_.disconnect();
+      this.layoutResizeObserver_ = null;
+    }
     this.resetShareTabsFlyout_();
   }
 
@@ -272,6 +287,13 @@ export class ContextualActionMenuElement extends
   override updated(changedProperties: PropertyValues<this>) {
     super.updated(changedProperties);
 
+    if (changedProperties.has('unboundedMenuEnabled') &&
+        this.unboundedMenuEnabled) {
+      // CrActionMenuElement.setUnbounded() is one-way; unboundedMenuEnabled is
+      // a static feature-flag gate and is not toggled back to false.
+      void this.$.menu.setUnbounded();
+    }
+
     if (this.contextManagementInComposeboxEnabled) {
       if (changedProperties.has('selectedTabIds') ||
           changedProperties.has('aimThreadRestoredTabs')) {
@@ -291,10 +313,10 @@ export class ContextualActionMenuElement extends
 
       if (this.open && this.anchor_) {
         if (changedProperties.has('tabSuggestions') &&
-            !this.shareTabsFlyoutOpen) {
+            !this.shareTabsFlyoutOpen && !this.unboundedMenuEnabled) {
           this.showAt(this.anchor_);
         } else {
-          this.reposition_();
+          this.reapplyPosition_();
         }
       }
       if (this.shareTabsFlyoutOpen) {
@@ -351,14 +373,21 @@ export class ContextualActionMenuElement extends
   }
 
   close() {
-    this.$.menu.close();
+    this.unboundedOpenRequestId_++;
+    this.$.menu.close(!this.isConnected);
   }
 
   private onWindowBlur_ = this.close.bind(this);
   private layoutResizeObserver_?: ResizeObserver|null = null;
   private lastConfig_?: Parameters<CrActionMenuElement['showAt']>[1];
+  private unboundedOpenRequestId_: number = 0;
+  private repositionFocusRafId_: number|null = null;
 
-  private reposition_() {
+  /**
+   * Re-pins the open dialog to the anchor's current rect using `lastConfig_`
+   * without re-evaluating above/below/beside placement (unlike `reposition()`).
+   */
+  private reapplyPosition_() {
     if (!this.anchor_ || !this.open || !this.lastConfig_) {
       return;
     }
@@ -368,6 +397,15 @@ export class ContextualActionMenuElement extends
       return;
     }
     const height = rect.height;
+
+    if (this.isUnboundedDialog_()) {
+      // Unbounded menus use CSS anchor positioning; do not stamp JS inline
+      // coordinates via positionDialog_().
+      if (this.shareTabsFlyoutOpen) {
+        this.updateFlyoutPosition_();
+      }
+      return;
+    }
 
     const doc = document.scrollingElement || document.documentElement;
     const scrollLeft = doc.scrollLeft;
@@ -402,9 +440,12 @@ export class ContextualActionMenuElement extends
 // Determines where menu can be placed automatically by renderer
 // based on the menu's set max/min heights.
   private constrainMenuHeight_(maxHeight: number) {
-    // Height limit is either the constant, or window size (minus buffer).
+    // Height limit is either the constant, or window/screen size (minus
+    // buffer).
+    const boundHeight = this.unboundedMenuEnabled ? window.screen.availHeight :
+                                                    window.innerHeight;
     const defaultMaxHeight =
-        Math.min(DEFAULT_MAX_MENU_HEIGHT_PX, window.innerHeight - VIEWPORT_BUFFER_PX);
+        Math.min(DEFAULT_MAX_MENU_HEIGHT_PX, boundHeight - VIEWPORT_BUFFER_PX);
     // Cap menu height based on the limit. Make sure it is above minimum.
     const constrainedHeight =
         Math.max(MIN_MENU_HEIGHT_PX, Math.min(defaultMaxHeight, maxHeight));
@@ -436,19 +477,84 @@ export class ContextualActionMenuElement extends
     return limitX;
   }
 
+  /**
+   * Re-evaluates menu placement (above, below, or beside the anchor) and
+   * height constraints against the current viewport while the menu is open,
+   * without resetting open-session state or metrics. Preserves focus within
+   * the menu. Optionally updates the anchor element if re-rendered.
+   */
+  reposition(anchor?: HTMLElement) {
+    const target = anchor ?? this.anchor_;
+    if (!this.open || !target) {
+      return;
+    }
+    this.anchor_ = target;
+    // Placing the menu via `this.$.menu.showAt()` moves focus to it, as when
+    // it opens. Keep the user's place in the menu instead.
+    const focused = getDeepActiveElement();
+    const keepFocus =
+        focused instanceof HTMLElement && this.shadowRoot.contains(focused);
+    if (this.placeAt_(target)) {
+      this.updateScrollable_();
+    }
+    if (keepFocus) {
+      focused.focus();
+      if (this.repositionFocusRafId_ !== null) {
+        cancelAnimationFrame(this.repositionFocusRafId_);
+      }
+      // `showAt()` may also focus the first item on the next frame.
+      this.repositionFocusRafId_ = requestAnimationFrame(() => {
+        this.repositionFocusRafId_ = null;
+        if (this.open && focused.isConnected) {
+          focused.focus();
+        }
+      });
+    }
+  }
+
   showAt(anchor: HTMLElement) {
-    this.wasSmartTabSharingOptionShown_ = false;
-    this.shouldResetFlyoutScroll_ = true;
+    const wasOpen = this.open;
+    if (!wasOpen) {
+      this.wasSmartTabSharingOptionShown_ = false;
+      this.shouldResetFlyoutScroll_ = true;
+    }
     this.anchor_ = anchor;
+    if (!this.placeAt_(anchor)) {
+      return;
+    }
+    if (wasOpen) {
+      this.updateScrollable_();
+    } else {
+      this.finalizeMenuOpen_();
+    }
+  }
+
+  /**
+   * Places the menu relative to `anchor`. Returns true when the bounded menu
+   * was placed synchronously and the caller should finish post-placement work
+   * (`finalizeMenuOpen_()` or `updateScrollable_()`), or false if placement was
+   * skipped (empty rect) or handled by the unbounded path.
+   */
+  private placeAt_(anchor: HTMLElement): boolean {
     const rect = anchor.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0 && rect.top === 0 &&
         rect.left === 0) {
-      return;
+      return false;
     }
 
     const menuWidth = this.computeMenuWidth_();
     // Clear any previous max height limit before measuring natural full height.
     this.$.menu.style.removeProperty('--contextual-menu-max-height');
+
+    if (this.unboundedMenuEnabled &&
+        'showUnboundedElement' in HTMLElement.prototype) {
+      if (!this.$.menu.getDialog().hasAttribute('unbounded')) {
+        void this.ensureUnboundedAndOpen_(anchor);
+        return false;
+      }
+      this.openUnboundedMenu_(anchor);
+      return false;
+    }
 
     // Show the menu initially to render it and measure its natural height.
     this.$.menu.showAt(anchor, {
@@ -541,16 +647,53 @@ export class ContextualActionMenuElement extends
     // Position the menu using the finalized alignment.
     this.lastConfig_ = config;
     this.$.menu.showAt(anchor, config);
-    this.reposition_();
+    this.reapplyPosition_();
+    return true;
+  }
+
+  private async ensureUnboundedAndOpen_(anchor: HTMLElement) {
+    const requestId = ++this.unboundedOpenRequestId_;
+    await this.$.menu.setUnbounded();
+    if (!this.isConnected || !anchor.isConnected ||
+        requestId !== this.unboundedOpenRequestId_) {
+      return;
+    }
+    this.openUnboundedMenu_(anchor);
+  }
+
+  private openUnboundedMenu_(anchor: HTMLElement) {
+    const wasOpen = this.open;
+    this.constrainMenuHeight_(window.screen.availHeight - VIEWPORT_BUFFER_PX);
+    const config: ShowAtConfig = {
+      anchorAlignmentX: AnchorAlignment.AFTER_START,
+      anchorAlignmentY: AnchorAlignment.AFTER_END,
+      noOffset: true,
+    };
+    this.lastConfig_ = config;
+    if (wasOpen) {
+      this.reapplyPosition_();
+    } else {
+      this.$.menu.showAt(anchor, config);
+    }
+    this.isOpen_ = true;
+    if (!wasOpen) {
+      this.finalizeMenuOpen_();
+    }
+  }
+
+  private finalizeMenuOpen_() {
     window.addEventListener('blur', this.onWindowBlur_);
 
     if (this.layoutResizeObserver_) {
       this.layoutResizeObserver_.disconnect();
     }
     this.layoutResizeObserver_ = new ResizeObserver(() => {
-      this.reposition_();
+      this.reapplyPosition_();
     });
     this.layoutResizeObserver_.observe(document.body);
+    if (this.isUnboundedDialog_()) {
+      this.layoutResizeObserver_.observe(this.$.menu.getDialog());
+    }
 
     if (this.contextManagementInComposeboxEnabled) {
       this.updateSharingTabsText_();
@@ -609,25 +752,25 @@ export class ContextualActionMenuElement extends
     return disabledItems.includes(item);
   }
 
-  protected isToolDisabled_(tool: ToolMode): boolean {
+  protected isToolDisabled_(tool: number): boolean {
     if (this.isToolActive_(tool)) {
       return false;
     }
     return this.isItemDisabled_(tool, this.inputState?.disabledTools);
   }
 
-  protected isToolActive_(tool: ToolMode): boolean {
+  protected isToolActive_(tool: number): boolean {
     if (!this.inputState) {
       return false;
     }
     return this.inputState.activeTool === tool;
   }
 
-  protected isModelDisabled_(model: ModelMode): boolean {
+  protected isModelDisabled_(model: number): boolean {
     return this.isItemDisabled_(model, this.inputState?.disabledModels);
   }
 
-  protected isModelActive_(model: ModelMode): boolean {
+  protected isModelActive_(model: number): boolean {
     if (!this.inputState) {
       return false;
     }
@@ -651,7 +794,9 @@ export class ContextualActionMenuElement extends
     return new Set((this.aimThreadRestoredTabs || []).map(t => t.tabId));
   }
 
-  protected getToolLabel_(tool: ToolMode): string {
+  // Takes any key, since the server can send tools that this client doesn't
+  // know.
+  protected getToolLabel_(tool: number): string {
     if (this.inputState) {
       const config = this.inputState.toolConfigs.find(c => c.tool === tool);
       if (config && config.menuLabel) {
@@ -670,7 +815,7 @@ export class ContextualActionMenuElement extends
     }
   }
 
-  protected getModelLabel_(model: ModelMode): string {
+  protected getModelLabel_(model: number): string {
     if (this.inputState) {
       const config = this.inputState.modelConfigs.find(c => c.model === model);
       if (config && config.menuLabel) {
@@ -678,9 +823,6 @@ export class ContextualActionMenuElement extends
       }
     }
     switch (model) {
-      // We don't have a string for the regular model in the client code.
-      case ModelMode.kGeminiRegular:
-        return '';
       case ModelMode.kGeminiProAutoroute:
         return this.i18n('geminiModelAuto');
       case ModelMode.kGeminiPro:
@@ -690,7 +832,7 @@ export class ContextualActionMenuElement extends
     }
   }
 
-  protected getToolTooltip_(tool: ToolMode): string {
+  protected getToolTooltip_(tool: number): string {
     if (!this.contextMenuTooltipsEnabled) {
       return '';
     }
@@ -703,7 +845,7 @@ export class ContextualActionMenuElement extends
     return '';
   }
 
-  protected getModelTooltip_(model: ModelMode): string {
+  protected getModelTooltip_(model: number): string {
     if (!this.contextMenuTooltipsEnabled) {
       return '';
     }
@@ -756,8 +898,10 @@ export class ContextualActionMenuElement extends
         return this.i18n('uploadFile');
       case InputType.kDrive:
         return this.i18n('addDriveFile');
-      default:
+      case InputType.kUnspecified:
         return '';
+      default:
+        assertNotReachedCase(inputType);
     }
   }
 
@@ -798,10 +942,9 @@ export class ContextualActionMenuElement extends
   // Checks if a tab item in the context menu should be disabled.
   protected isTabDisabled_(tab: TabInfo): boolean {
     const isRestored = this.contextManagementInComposeboxEnabled &&
-        (this.aimThreadRestoredTabs || [])
-            .some(
-                restoredTab => restoredTab.tabId === tab.tabId &&
-                    restoredTab.url === tab.url);
+        (this.aimThreadRestoredTabs || []).some(restoredTab => {
+          return restoredTab.tabId === tab.tabId && restoredTab.url === tab.url;
+        });
     if (isRestored) {
       if (this.enableTabDeselection_ && this.isTabSelected_(tab)) {
         return false;
@@ -1110,6 +1253,11 @@ export class ContextualActionMenuElement extends
     }
   }
 
+  private isUnboundedDialog_(): boolean {
+    return this.unboundedMenuEnabled &&
+        this.$.menu.getDialog().hasAttribute('unbounded');
+  }
+
   private updateFlyoutPosition_() {
     this.updateComplete.then(() => {
       const trigger =
@@ -1135,11 +1283,21 @@ export class ContextualActionMenuElement extends
       const triggerRect = trigger.getBoundingClientRect();
       const flyoutWidth = flyout.offsetWidth || DEFAULT_FLYOUT_WIDTH_PX;
       const viewportWidth = window.innerWidth;
+      const availLeft =
+          (window.screen as Screen & {availLeft?: number}).availLeft ?? 0;
+      const availTop =
+          (window.screen as Screen & {availTop?: number}).availTop ?? 0;
+      const spaceRight = this.unboundedMenuEnabled ?
+          (availLeft + window.screen.availWidth -
+           (window.screenX + triggerRect.right)) :
+          (viewportWidth - triggerRect.right);
+      const spaceLeft = this.unboundedMenuEnabled ?
+          (window.screenX + triggerRect.left - availLeft) :
+          triggerRect.left;
 
-      if (flyoutWidth + SHARE_TABS_FLYOUT_GAP_PX <=
-          viewportWidth - triggerRect.right) {
+      if (flyoutWidth + SHARE_TABS_FLYOUT_GAP_PX <= spaceRight) {
         this.shareTabsFlyoutPosition_ = 'right';
-      } else if (triggerRect.left >= flyoutWidth + SHARE_TABS_FLYOUT_GAP_PX) {
+      } else if (spaceLeft >= flyoutWidth + SHARE_TABS_FLYOUT_GAP_PX) {
         this.shareTabsFlyoutPosition_ = 'left';
       } else {
         this.shareTabsFlyoutPosition_ = 'bottom';
@@ -1177,13 +1335,20 @@ export class ContextualActionMenuElement extends
       let flyoutIndent = 0;
       if (this.shareTabsFlyoutPosition_ === 'bottom') {
         const rtl = getComputedStyle(this).direction === 'rtl';
+        const isUnbounded = this.isUnboundedDialog_();
         if (rtl) {
-          const maxRight = triggerRect.right - flyoutWidth - VIEWPORT_BUFFER_PX;
+          const rightAnchor = isUnbounded ?
+              (window.screenX + triggerRect.right - availLeft) :
+              triggerRect.right;
+          const maxRight = rightAnchor - flyoutWidth - VIEWPORT_BUFFER_PX;
           flyoutIndent =
               Math.max(0, Math.min(SHARE_TABS_FLYOUT_INDENT_PX, maxRight));
         } else {
-          const maxLeft = viewportWidth - triggerRect.left - flyoutWidth -
-              VIEWPORT_BUFFER_PX;
+          const availableRight = isUnbounded ?
+              (availLeft + window.screen.availWidth -
+               (window.screenX + triggerRect.left)) :
+              (viewportWidth - triggerRect.left);
+          const maxLeft = availableRight - flyoutWidth - VIEWPORT_BUFFER_PX;
           flyoutIndent =
               Math.max(0, Math.min(SHARE_TABS_FLYOUT_INDENT_PX, maxLeft));
         }
@@ -1196,7 +1361,10 @@ export class ContextualActionMenuElement extends
         flyoutTop = triggerRect.bottom + SHARE_TABS_FLYOUT_GAP_PX;
       }
 
-      const spaceBelow = window.innerHeight - flyoutTop;
+      const spaceBelow = this.unboundedMenuEnabled ?
+          (availTop + window.screen.availHeight -
+           (window.screenY + flyoutTop)) :
+          (window.innerHeight - flyoutTop);
       const maxFlyoutHeight = Math.max(
           MIN_MENU_HEIGHT_PX,
           Math.min(
@@ -1239,6 +1407,9 @@ export class ContextualActionMenuElement extends
   }
 
   private updateScrollable_() {
+    if (this.unboundedMenuEnabled) {
+      return;
+    }
     this.updateComplete.then(() => {
       const dialog = this.$.menu.getDialog();
       if (this.open && dialog) {
@@ -1295,12 +1466,16 @@ export class ContextualActionMenuElement extends
 
   protected onModelClick_(e: Event) {
     const button = e.currentTarget as HTMLElement;
-    const model = Number(button.dataset['model']) as ModelMode;
+    const model = Number(button.dataset['model']);
     this.fire('model-click', {model});
     this.$.menu.close();
   }
 
   protected onMenuClose_() {
+    if (this.repositionFocusRafId_ !== null) {
+      cancelAnimationFrame(this.repositionFocusRafId_);
+      this.repositionFocusRafId_ = null;
+    }
     window.removeEventListener('blur', this.onWindowBlur_);
     if (this.layoutResizeObserver_) {
       this.layoutResizeObserver_.disconnect();
@@ -1316,7 +1491,7 @@ export class ContextualActionMenuElement extends
     this.fire('close');
   }
 
-  protected getIconForToolMode_(mode: ToolMode): string|undefined {
+  protected getIconForToolMode_(mode: number): string|undefined {
     if (getLoadTimeBoolean('useSearchboxConfigIconIds', false)) {
       const config = this.inputState?.toolConfigs.find(c => c.tool === mode);
       return `searchbox_config:${config ? config.icon : 0}`;
@@ -1325,7 +1500,7 @@ export class ContextualActionMenuElement extends
     return this.supportedTools_.get(mode)?.icon;
   }
 
-  protected getIconForModelMode_(mode: ModelMode): string|undefined {
+  protected getIconForModelMode_(mode: number): string|undefined {
     if (getLoadTimeBoolean('useSearchboxConfigIconIds', false) &&
         this.inputState) {
       const config = this.inputState.modelConfigs.find(c => c.model === mode);

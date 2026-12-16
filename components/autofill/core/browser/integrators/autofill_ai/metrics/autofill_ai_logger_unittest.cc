@@ -359,9 +359,10 @@ TEST_F(BaseAutofillAiTest, NumberOfFilledFields) {
   form->field(1)->AddFieldModifier(FieldModifier::kAutofill);
   form->field(1)->set_filling_product(FillingProduct::kAutocomplete);
   {
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
 
     // Only one field should be recorded, since Autocomplete is excluded from
     // the counts.
@@ -372,11 +373,12 @@ TEST_F(BaseAutofillAiTest, NumberOfFilledFields) {
   }
   {
     AddOrUpdateEntityInstance(test::GetPassportEntityInstance());
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     form->field(2)->AddFieldModifier(FieldModifier::kAutofill);
     form->field(2)->set_filling_product(FillingProduct::kAutofillAi);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(
         "Autofill.Ai.NumberOfFilledFields.Total.OptedIn", 2, 1);
     histogram_tester.ExpectUniqueSample(
@@ -443,7 +445,8 @@ class AutofillAiFunnelMetricsTest
 
   void SubmitOrAbandonForm(const FormStructure& form) {
     if (submitted()) {
-      manager().OnFormSubmitted(form, /*ukm_source_id=*/{});
+      manager().OnFormSubmitted(form, /*ukm_source_id=*/{},
+                                /*allow_prompt=*/true);
     } else {
       // The destructor would trigger the logging of *Funnel*Abandoned* metrics.
       RecreateManager();
@@ -483,7 +486,7 @@ INSTANTIATE_TEST_SUITE_P(
 // Tests Autofill.Ai.Funnel.*.Eligibility2.
 TEST_P(AutofillAiFunnelMetricsTest, Eligibility) {
   std::unique_ptr<FormStructure> form = CreateForm();
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
 
   base::HistogramTester histogram_tester;
   SubmitOrAbandonForm(*form);
@@ -504,7 +507,7 @@ TEST_P(AutofillAiFunnelMetricsTest, Eligibility) {
 TEST_P(AutofillAiFunnelMetricsTest, ReadinessAfterEligibility) {
   std::unique_ptr<FormStructure> form = CreateForm();
   {  // The user has no entities stored.
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
     SubmitOrAbandonForm(*form);
     ExpectFunnelRecording(histogram_tester, "ReadinessAfterEligibility",
@@ -512,7 +515,7 @@ TEST_P(AutofillAiFunnelMetricsTest, ReadinessAfterEligibility) {
   }
   {  // The user has entities stored.
     AddOrUpdateEntityInstance(CreateEntity());
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
     SubmitOrAbandonForm(*form);
     ExpectFunnelRecording(histogram_tester, "ReadinessAfterEligibility",
@@ -526,14 +529,14 @@ TEST_P(AutofillAiFunnelMetricsTest, SuggestionAfterReadiness) {
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
   {  // The user didn't trigger suggestions.
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
     SubmitOrAbandonForm(*form);
     ExpectFunnelRecording(histogram_tester, "SuggestionAfterReadiness",
                           /*sample=*/0);
   }
   {  // The user triggered suggestions.
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     manager().OnAutofillAiSuggestionsShown(
         *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
         /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -550,7 +553,7 @@ TEST_P(AutofillAiFunnelMetricsTest, FillAfterSuggestion) {
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
   auto set_up_funnel = [&] {
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     manager().OnAutofillAiSuggestionsShown(
         *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
         /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -580,7 +583,7 @@ TEST_P(AutofillAiFunnelMetricsTest, CorrectionAfterFill) {
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
   auto set_up_funnel = [&] {
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     manager().OnAutofillAiSuggestionsShown(
         *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
         /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -680,17 +683,19 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(AutofillAiKeyMetricsTest, FillingReadiness) {
   std::unique_ptr<FormStructure> form = CreateForm();
   {
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingReadiness",
                               /*sample=*/0);
   }
   {
     AddOrUpdateEntityInstance(CreateEntity());
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingReadiness",
                               /*sample=*/1);
   }
@@ -698,12 +703,13 @@ TEST_P(AutofillAiKeyMetricsTest, FillingReadiness) {
 
 TEST_P(AutofillAiKeyMetricsTest, FillingAssistance) {
   std::unique_ptr<FormStructure> form = CreateForm();
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
   {
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingAssistance",
                               /*sample=*/0);
   }
@@ -715,7 +721,8 @@ TEST_P(AutofillAiKeyMetricsTest, FillingAssistance) {
                                   /*filled_fields=*/{},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingAssistance",
                               /*sample=*/1);
   }
@@ -725,13 +732,14 @@ TEST_P(AutofillAiKeyMetricsTest, FillingAcceptance) {
   std::unique_ptr<FormStructure> form = CreateForm();
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
       /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
   {
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingAcceptance",
                               /*sample=*/0);
   }
@@ -740,7 +748,8 @@ TEST_P(AutofillAiKeyMetricsTest, FillingAcceptance) {
                                   /*filled_fields=*/{},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingAcceptance",
                               /*sample=*/1);
   }
@@ -750,7 +759,7 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectness) {
   std::unique_ptr<FormStructure> form = CreateForm();
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
       /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -759,7 +768,8 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectness) {
                                 /*ukm_source_id=*/{});
   {
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingCorrectness",
                               /*sample=*/1);
   }
@@ -767,7 +777,8 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectness) {
     manager().OnEditedAutofilledField(*form, *form->field(0),
                                       /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingCorrectness",
                               /*sample=*/0);
   }
@@ -777,7 +788,7 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectnessMergeConstraints) {
   std::unique_ptr<FormStructure> form = CreateForm();
   EntityInstance entity = CreateEntity();
   AddOrUpdateEntityInstance(entity);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0), {GetSuggestion(entity)}, /*metadata=*/{},
       /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -805,14 +816,16 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectnessMergeConstraints) {
       };
   {
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     expect_merge_constraints_recording(histogram_tester, /*sample=*/1);
   }
   if (form->field(0) != &merge_constraint_field) {
     manager().OnEditedAutofilledField(*form, *form->field(0),
                                       /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingCorrectness",
                               /*sample=*/0);
     expect_merge_constraints_recording(histogram_tester, /*sample=*/1);
@@ -821,7 +834,8 @@ TEST_P(AutofillAiKeyMetricsTest, FillingCorrectnessMergeConstraints) {
     manager().OnEditedAutofilledField(*form, merge_constraint_field,
                                       /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     ExpectKeyMetricsRecording(histogram_tester, "FillingCorrectness",
                               /*sample=*/0);
     expect_merge_constraints_recording(histogram_tester, /*sample=*/0);
@@ -842,7 +856,7 @@ TEST_F(BaseAutofillAiTest, KeyMetrics_MixedForm) {
       test::GetDriversLicenseEntityInstance();
   AddOrUpdateEntityInstance(vehicle_entity);
   AddOrUpdateEntityInstance(drivers_license_entity);
-  manager().OnFormSeen(*mixed_form);
+  manager().UpdateLoggerReadinessData(*mixed_form);
 
   // Assistance should be true for both.
   manager().OnAutofillAiSuggestionsShown(
@@ -869,7 +883,8 @@ TEST_F(BaseAutofillAiTest, KeyMetrics_MixedForm) {
                                     /*ukm_source_id=*/{});
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*mixed_form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*mixed_form, /*ukm_source_id=*/{},
+                            /*allow_prompt=*/true);
 
   histogram_tester.ExpectUniqueSample(
       "Autofill.Ai.KeyMetrics.FillingReadiness.Vehicle", 1, 1);
@@ -922,7 +937,7 @@ TEST_F(BaseAutofillAiTest, KeyMetrics_PerRecordType) {
            .record_type = EntityInstance::RecordType::kPersonalContext}));
   AddOrUpdateEntityInstance(local_entity);
   AddOrUpdateEntityInstance(ambient_entity);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0),
       {GetSuggestion(local_entity), GetSuggestion(ambient_entity)},
@@ -933,7 +948,7 @@ TEST_F(BaseAutofillAiTest, KeyMetrics_PerRecordType) {
                                 /*ukm_source_id=*/{});
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{}, /*allow_prompt=*/true);
 
   histogram_tester.ExpectUniqueSample(
       "Autofill.Ai.KeyMetrics.FillingReadiness.PersonalContext", 1, 1);
@@ -1062,9 +1077,10 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingReadiness) {
   std::unique_ptr<FormStructure> form = CreateForm();
   {
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingReadiness"), 0,
                                         1);
     histogram_tester.ExpectUniqueSample(
@@ -1078,9 +1094,10 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingReadiness) {
   {
     AddOrUpdateEntityInstance(CreateShoppingEntity(
         u"non-affiliated.com", u"ID_NON_AFF", record_type()));
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingReadiness"), 0,
                                         1);
     histogram_tester.ExpectUniqueSample(
@@ -1091,9 +1108,10 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingReadiness) {
   {
     AddOrUpdateEntityInstance(
         CreateShoppingEntity(u"affiliated.com", u"ID_AFF", record_type()));
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingReadiness"), 1,
                                         1);
     histogram_tester.ExpectUniqueSample(
@@ -1111,10 +1129,11 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAssistance) {
       CreateShoppingEntity(u"affiliated.com", u"ID_AFF", record_type());
   AddOrUpdateEntityInstance(non_affiliated);
   AddOrUpdateEntityInstance(affiliated);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   {
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingAssistance"),
                                         0, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1127,7 +1146,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAssistance) {
                                   /*filled_fields=*/{form->field(0)},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingAssistance"),
                                         0, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1140,7 +1160,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAssistance) {
                                   /*filled_fields=*/{form->field(0)},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingAssistance"),
                                         1, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1158,14 +1179,15 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAcceptance) {
       CreateShoppingEntity(u"affiliated.com", u"ID_AFF", record_type());
   AddOrUpdateEntityInstance(non_affiliated);
   AddOrUpdateEntityInstance(affiliated);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   {
     manager().OnAutofillAiSuggestionsShown(
         *form, *form->field(0), {GetSuggestion(non_affiliated)},
         /*metadata=*/{}, /*ukm_source_id=*/{},
         /*update_suggestions_callback=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectTotalCount(GetHistogramName("FillingAcceptance"), 0);
     histogram_tester.ExpectTotalCount(
         GetHistogramName("FillingAcceptance", record_type()), 0);
@@ -1180,7 +1202,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAcceptance) {
                                   /*filled_fields=*/{form->field(0)},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingAcceptance"),
                                         0, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1193,7 +1216,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingAcceptance) {
                                   /*filled_fields=*/{form->field(0)},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingAcceptance"),
                                         1, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1211,13 +1235,14 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingCorrectness) {
       CreateShoppingEntity(u"affiliated.com", u"ID_AFF", record_type());
   AddOrUpdateEntityInstance(non_affiliated);
   AddOrUpdateEntityInstance(affiliated);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   {
     manager().OnDidFillSuggestion(non_affiliated, *form, *form->field(1),
                                   /*filled_fields=*/{form->field(1)},
                                   /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectTotalCount(GetHistogramName("FillingCorrectness"),
                                       0);
     histogram_tester.ExpectTotalCount(
@@ -1232,7 +1257,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingCorrectness) {
     manager().OnEditedAutofilledField(*form, *form->field(1),
                                       /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingCorrectness"),
                                         1, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1244,7 +1270,8 @@ TEST_P(AutofillAiAffiliatedKeyMetricsTest, FillingCorrectness) {
     manager().OnEditedAutofilledField(*form, *form->field(0),
                                       /*ukm_source_id=*/{});
     base::HistogramTester histogram_tester;
-    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+    manager().OnFormSubmitted(*form, /*ukm_source_id=*/{},
+                              /*allow_prompt=*/true);
     histogram_tester.ExpectUniqueSample(GetHistogramName("FillingCorrectness"),
                                         0, 1);
     histogram_tester.ExpectUniqueSample(
@@ -1258,7 +1285,7 @@ TEST_F(BaseAutofillAiTest, NonShoppingFormDoesNotEmitAffiliatedKeyMetrics) {
   std::unique_ptr<FormStructure> form = CreatePassportForm();
   EntityInstance passport = test::GetPassportEntityInstance();
   AddOrUpdateEntityInstance(passport);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0), {GetSuggestion(passport)}, /*metadata=*/{},
       /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
@@ -1267,7 +1294,7 @@ TEST_F(BaseAutofillAiTest, NonShoppingFormDoesNotEmitAffiliatedKeyMetrics) {
                                 /*ukm_source_id=*/{});
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{}, /*allow_prompt=*/true);
   for (const auto& [name, count] :
        histogram_tester.GetTotalCountsForPrefix("Autofill.Ai.KeyMetrics.")) {
     EXPECT_FALSE(name.ends_with(".Affiliated")) << name;
@@ -1325,7 +1352,7 @@ class AutofillAiPersonalContextSuppressionTest : public BaseAutofillAiTest {
     AddOrUpdateEntityInstance(passport1);
     AddOrUpdateEntityInstance(passport2);
     AddOrUpdateEntityInstance(drivers_license);
-    manager().OnFormSeen(*form);
+    manager().UpdateLoggerReadinessData(*form);
     manager().OnAutofillAiSuggestionsShown(
         *form, *form->field(0),
         {GetSuggestion(passport1), GetSuggestion(passport2),
@@ -1349,7 +1376,7 @@ TEST_F(AutofillAiPersonalContextSuppressionTest, Submitted) {
       ShowPersonalContextEntitiesAndSuppressOne();
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{}, /*allow_prompt=*/true);
   EXPECT_THAT(histogram_tester.GetAllSamples(
                   "Autofill.Ai.Suppression.Passport.PersonalContext"),
               BucketsAre(Bucket(false, 1), Bucket(true, 1)));
@@ -1391,13 +1418,13 @@ TEST_F(AutofillAiPersonalContextSuppressionTest, NoneShown) {
   EntityInstance passport = test::GetPassportEntityInstance(
       {.record_type = EntityInstance::RecordType::kLocal});
   AddOrUpdateEntityInstance(passport);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
   manager().OnAutofillAiSuggestionsShown(
       *form, *form->field(0), {GetSuggestion(passport)}, /*metadata=*/{},
       /*ukm_source_id=*/{}, /*update_suggestions_callback=*/{});
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{}, /*allow_prompt=*/true);
   histogram_tester.ExpectTotalCount(
       "Autofill.Ai.Suppression.Passport.PersonalContext", 0);
   histogram_tester.ExpectTotalCount("Autofill.Ai.Suppression.PersonalContext",
@@ -1414,7 +1441,7 @@ TEST_F(AutofillAiPersonalContextSuppressionTest,
       test::MaskEntityInstance(test::GetPassportEntityInstanceWithRandomGuid(
           {.record_type = EntityInstance::RecordType::kPersonalContext}));
   AddOrUpdateEntityInstance(passport);
-  manager().OnFormSeen(*form);
+  manager().UpdateLoggerReadinessData(*form);
 
   Suggestion source_attribution(SuggestionType::kAutofillAiSourceAttribution);
   source_attribution.payload = Suggestion::AutofillAiPayload(passport.guid());
@@ -1428,7 +1455,7 @@ TEST_F(AutofillAiPersonalContextSuppressionTest,
                                          /*update_suggestions_callback=*/{});
 
   base::HistogramTester histogram_tester;
-  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{});
+  manager().OnFormSubmitted(*form, /*ukm_source_id=*/{}, /*allow_prompt=*/true);
   histogram_tester.ExpectTotalCount(
       "Autofill.Ai.KeyMetrics.FillingAcceptance.Passport.PersonalContext", 0);
   histogram_tester.ExpectTotalCount(

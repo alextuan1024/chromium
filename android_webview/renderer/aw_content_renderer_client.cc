@@ -38,6 +38,7 @@
 #include "components/visitedlink/renderer/visitedlink_reader.h"
 #include "content/public/child/child_thread.h"
 #include "content/public/common/url_constants.h"
+#include "content/public/renderer/key_system_support_client.h"
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_thread.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
@@ -217,6 +218,13 @@ void AwContentRendererClient::
     blink::WebRuntimeFeatures::EnableManualText(true);
   }
 
+#if BUILDFLAG(ENABLE_SPELLCHECK)
+  // These builds create a SpellCheckProvider for each frame in
+  // RenderFrameCreated(), so pages have a spell checker and
+  // document.spellCheckCustomDictionary can be exposed.
+  blink::WebRuntimeFeatures::EnableSpellCheckSupported(true);
+#endif
+
   // Enable the overall android.webview namespace.
   blink::WebRuntimeFeatures::EnableBlinkExtensionWebView(true);
   // Enable the android.webview.getExperimentalMediaIntegrityProvider API.
@@ -292,7 +300,7 @@ void AwContentRendererClient::RunScriptsAtDocumentEnd(
       js_injection::mojom::DocumentInjectionTime::kDocumentEnd);
 }
 
-std::unique_ptr<media::KeySystemSupportRegistration>
+std::unique_ptr<content::KeySystemSupportClient>
 AwContentRendererClient::GetSupportedKeySystems(
     content::RenderFrame* render_frame,
     media::GetSupportedKeySystemsCB cb) {

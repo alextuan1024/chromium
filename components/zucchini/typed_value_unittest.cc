@@ -28,12 +28,24 @@ TEST(TypedIdTest, Comparison) {
   EXPECT_FALSE(ValueA(0) == ValueA(42));
   EXPECT_FALSE(ValueA(0) != ValueA(0));
   EXPECT_TRUE(ValueA(0) != ValueA(42));
+  EXPECT_TRUE(ValueA(0) < ValueA(42));
+  EXPECT_FALSE(ValueA(0) < ValueA(0));
+  EXPECT_FALSE(ValueA(42) < ValueA(0));
+  EXPECT_TRUE(ValueA(42) > ValueA(0));
+  EXPECT_FALSE(ValueA(0) > ValueA(0));
+  EXPECT_FALSE(ValueA(0) > ValueA(42));
+  EXPECT_TRUE(ValueA(0) <= ValueA(42));
+  EXPECT_TRUE(ValueA(0) <= ValueA(0));
+  EXPECT_FALSE(ValueA(42) <= ValueA(0));
+  EXPECT_TRUE(ValueA(42) >= ValueA(0));
+  EXPECT_TRUE(ValueA(0) >= ValueA(0));
+  EXPECT_FALSE(ValueA(0) >= ValueA(42));
 }
 
 TEST(TypedIdTest, StrongType) {
-  static_assert(!std::is_convertible<ValueA, ValueB>::value,
+  static_assert(!std::is_convertible_v<ValueA, ValueB>,
                 "ValueA should not be convertible to ValueB");
-  static_assert(!std::is_convertible<ValueB, ValueA>::value,
+  static_assert(!std::is_convertible_v<ValueB, ValueA>,
                 "ValueB should not be convertible to ValueA");
 }
 

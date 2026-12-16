@@ -9,10 +9,12 @@
 #include <vector>
 
 #include "base/feature_list.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/common/child_process_id_util.h"
 #include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_util.h"
 #include "extensions/browser/process_map.h"
 #include "extensions/browser/script_injection_tracker.h"
 #include "extensions/common/constants.h"
@@ -231,6 +233,15 @@ void URLLoaderFactoryManager::OverrideURLLoaderFactoryParams(
     // RenderFrameHost::MarkIsolatedWorldAsRequiringSeparateURLLoaderFactory is
     // called and the time
     // ContentBrowserClient::OverrideURLLoaderFactoryParams is called.
+    return;
+  }
+
+  // Dedicated PDF content processes are unprivileged even when their origin (or
+  // its precursor) has an extension scheme. Never grant them extension
+  // URLLoaderFactory privileges (such as CORS/ORB bypasses).
+  if (!factory_params->process_id.is_browser() &&
+      util::IsPdfProcess(content::ToChildProcessId(
+          factory_params->process_id.renderer_process_id()))) {
     return;
   }
 

@@ -125,7 +125,6 @@
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_sync_bridge.h"
 #include "chrome/browser/web_applications/web_app_utils.h"
-#include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/extensions/manifest_handlers/app_launch_info.h"
 #include "chrome/common/pref_names.h"
@@ -353,10 +352,7 @@ class ShelfPlatformAppBrowserTest : public extensions::PlatformAppBrowserTest {
 
 class ShelfAppBrowserTest : public extensions::ExtensionBrowserTest {
  protected:
-  ShelfAppBrowserTest() {
-    scoped_feature_list_.InitAndDisableFeature(
-        ::features::kWebAppInstallDialog);
-  }
+  ShelfAppBrowserTest() = default;
   ShelfAppBrowserTest(const ShelfAppBrowserTest&) = delete;
   ShelfAppBrowserTest& operator=(const ShelfAppBrowserTest&) = delete;
   ~ShelfAppBrowserTest() override = default;
@@ -472,9 +468,6 @@ class ShelfAppBrowserTest : public extensions::ExtensionBrowserTest {
   }
 
   raw_ptr<ChromeShelfController, DanglingUntriaged> controller_ = nullptr;
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 class ShelfAppBrowserTestNoDefaultBrowser : public ShelfAppBrowserTest {
@@ -2133,7 +2126,8 @@ IN_PROC_BROWSER_TEST_F(ShelfAppBrowserTest, ActivateAfterSessionRestore) {
   // Create a new browser - without activating it - and load an "app" into it.
   BrowserWindowCreateParams params(profile(), /*from_user_gesture=*/true);
   params.initial_show_state = ui::mojom::WindowShowState::kInactive;
-  BrowserWindowInterface* browser2 = CreateBrowserWindow(std::move(params));
+  BrowserWindowInterface* browser2 =
+      CreateBrowserWindowForTesting(std::move(params));
   SetRefocusURL(shortcut_id, GURL("https://www.example.com/path/*"));
   std::string url = "https://www.example.com/path/bla";
   ui_test_utils::NavigateToURLWithDisposition(
@@ -2604,7 +2598,7 @@ IN_PROC_BROWSER_TEST_F(ShelfWebAppBrowserTest,
   browser_observer.Wait();
 
   ash::ShelfID shelf_id(app_id);
-  EXPECT_FALSE(ChromeShelfController::instance()->IsPinned(shelf_id));
+  EXPECT_TRUE(ChromeShelfController::instance()->IsPinned(shelf_id));
   EXPECT_EQ(
       shelf_id,
       ChromeShelfController::instance()->shelf_model()->active_shelf_id());
@@ -3239,7 +3233,7 @@ class V1App {
 IN_PROC_BROWSER_TEST_F(ShelfAppBrowserTestNoDefaultBrowser,
                        BrowserMenuGeneration) {
   EXPECT_EQ(0U, GlobalBrowserCollection::GetInstance()->GetSize());
-  BrowserWindowInterface* browser1 = CreateBrowserWindow(
+  BrowserWindowInterface* browser1 = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(profile(), /*from_user_gesture=*/true));
   chrome::NewTab(browser1, NewTabTypes::kNoUserAction);
 
@@ -3699,7 +3693,7 @@ class ShelfMultiProfileBrowserTest : public MixinBasedInProcessBrowserTest {
       Profile* profile,
       const std::string& title,
       const std::string& url) {
-    BrowserWindowInterface* browser = CreateBrowserWindow(
+    BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
         BrowserWindowCreateParams(profile, /*from_user_gesture=*/false));
     chrome::AddTabAt(browser, GURL(url), 0, /*foreground=*/true);
     browser->GetWindow()->Show();
@@ -3870,7 +3864,7 @@ IN_PROC_BROWSER_TEST_F(ShelfMultiProfileBrowserTest,
   item_browser.id = ash::ShelfID(app_constants::kChromeAppId);
 
   // Check that the menu is empty before the browser window is shown.
-  BrowserWindowInterface* browser0 = CreateBrowserWindow(
+  BrowserWindowInterface* browser0 = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(profile0(), /*from_user_gesture=*/true));
   chrome::NewTab(browser0, NewTabTypes::kNoUserAction);
   CheckAppMenu(controller_, item_browser, {});

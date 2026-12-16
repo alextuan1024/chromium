@@ -24,6 +24,7 @@
 #include "base/types/pass_key.h"
 #include "components/autofill/core/browser/autofill_format_string.h"
 #include "components/autofill/core/browser/autofill_type.h"
+#include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/data_quality/addresses/profile_token_quality.h"
 #include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/filling/filling_product.h"
@@ -31,7 +32,6 @@
 #include "components/autofill/core/browser/heuristic_source.h"
 #include "components/autofill/core/browser/metrics/log_event.h"
 #include "components/autofill/core/browser/proto/password_requirements.pb.h"
-#include "components/autofill/core/browser/suggestions/suggestion_util.h"
 #include "components/autofill/core/common/dense_set.h"
 #include "components/autofill/core/common/form_field_data.h"
 #include "components/autofill/core/common/html_field_types.h"
@@ -336,12 +336,7 @@ class AutofillField : public FormFieldData {
   // suggestions and filling are suppressed on Desktop. This function can be
   // used to determine whether suggestions and filling should be suppressed for
   // this field (independently of the predicted type).
-  // `ac_unrecognized_behavior` describes the general behavior (as per
-  // `AutofillClient`) whether fields with unrecognized autocomplete value can
-  // have suppressed suggestions in general. The concrete behavior is influenced
-  // by the concrete `AutofillField` and the operating system.
-  bool ShouldSuppressSuggestionsAndFillingByDefault(
-      AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) const;
+  bool ShouldSuppressSuggestionsAndFillingByDefault() const;
 
   // Returns the current value, formatted as desired for import:
   // (1) If the field value hasn't changed since it was seen and the field is a
@@ -471,6 +466,14 @@ class AutofillField : public FormFieldData {
     filling_product_ = filling_product;
   }
   FillingProduct filling_product() const { return filling_product_; }
+
+  void set_filled_entity_record_type(
+      std::optional<EntityInstance::RecordType> filled_entity_record_type) {
+    filled_entity_record_type_ = filled_entity_record_type;
+  }
+  std::optional<EntityInstance::RecordType> filled_entity_record_type() const {
+    return filled_entity_record_type_;
+  }
 
   bool WasAutofilledWithFallback() const;
 
@@ -664,6 +667,10 @@ class AutofillField : public FormFieldData {
   // tied to the field type, as some filling mechanisms are independent of the
   // field type (e.g. Autocomplete).
   FillingProduct filling_product_ = FillingProduct::kNone;
+
+  // The record type of the Autofill AI entity last used to fill the field, if
+  // the last autofill operation was performed by Autofill AI.
+  std::optional<EntityInstance::RecordType> filled_entity_record_type_;
 
   // Denotes whether a user triggered suggestions from this field.
   bool did_trigger_suggestions_ = false;

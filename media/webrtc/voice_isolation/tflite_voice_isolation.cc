@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -243,10 +244,10 @@ TfLiteVoiceIsolation::TfLiteVoiceIsolation(
       input_tensor_span_(WrapInputTensor(interpreter_.get(), /*index=*/0)),
       output_tensor_span_(WrapOutputTensor(interpreter_.get(), /*index=*/0)),
       bias_(std::move(bias)),
-      denoising_only_dfts_(
-          base::AlignedUninit<float>(kFrameSize,
-                                     SpeechMaskEstimator::kDftAlignment)),
-      speech_mask_estimator_(/*dft_size=*/kExpectedFftSize) {
+      denoising_only_dfts_(base::AlignedUninit<float>(
+          kFrameSize,
+          SpeechMaskAndNoiseEstimator::kDftAlignment)),
+      speech_mask_and_noise_estimator_(/*dft_size=*/kExpectedFftSize) {
   CHECK_EQ(input_tensor_span_.size(), kFrameSize);
   CHECK_EQ(interpreter_->inputs().size(), 1u);
   CHECK_EQ(interpreter_->outputs().size(), 1u);
@@ -419,8 +420,13 @@ TfLiteVoiceIsolation::MaybeCreate(const tflite::FlatBufferModel* model) {
 
 TfLiteVoiceIsolation::~TfLiteVoiceIsolation() = default;
 
-void TfLiteVoiceIsolation::ProcessAudio(base::span<const float> input_dfts,
-                                        base::span<float> output_dfts) {
+// Processes a span of two 20 ms real DFT frames packed in PFFFT ordered layout
+// with 50% overlap and returns the estimator's mean-square removed-noise power
+// (>= 0.0), or std::nullopt on the first call after construction or
+// ClearBuffers().
+std::optional<double> TfLiteVoiceIsolation::ProcessAudio(
+    base::span<const float> input_dfts,
+    base::span<float> output_dfts) {
   TRACE_EVENT("audio", "TfLiteVoiceIsolation::ProcessAudio");
   CHECK_EQ(input_dfts.size(), FrameSize());
   CHECK_EQ(output_dfts.size(), FrameSize());
@@ -460,9 +466,9 @@ void TfLiteVoiceIsolation::ProcessAudio(base::span<const float> input_dfts,
 
   // The denoising-only output of the model removes noise but keeps
   // reverberation. Unpack it with the DC and Nyquist components of the input
-  // and estimate the speech mask from it, so that the mask only reflects the
-  // noise that the model removes. This runs before the output loop, which may
-  // overwrite `input_dfts` if it aliases `output_dfts`.
+  // and estimate the speech mask and removed-noise power from it, so neither
+  // counts removed reverberation as removed noise. This runs before the output
+  // loop, which may overwrite `input_dfts` if it aliases `output_dfts`.
   const base::span<float> denoising_only_dfts(denoising_only_dfts_);
   for (size_t i = 0; i < kNumFfts; ++i) {
     const size_t frame_index = i * kExpectedFftSize * num_output_channels;
@@ -481,7 +487,7 @@ void TfLiteVoiceIsolation::ProcessAudio(base::span<const float> input_dfts,
       denoising_only_slice[j + 3] = temp_output_[denoising_only_index + 1];
     }
   }
-  speech_mask_estimator_.Estimate(input_dfts, denoising_only_dfts);
+  speech_mask_and_noise_estimator_.Estimate(input_dfts, denoising_only_dfts);
 
   // Mix the dereverberated output (channel 0 of the model) with the
   // denoising-only output unpacked above, so that a little of the room
@@ -507,6 +513,8 @@ void TfLiteVoiceIsolation::ProcessAudio(base::span<const float> input_dfts,
                             kDenoisingOnlyWeight * denoising_only_slice[j + 3];
     }
   }
+
+  return speech_mask_and_noise_estimator_.noise_power();
 }
 
 size_t TfLiteVoiceIsolation::FrameSize() const {
@@ -544,7 +552,7 @@ void TfLiteVoiceIsolation::RecordInferenceExecutionTime(
 }
 
 void TfLiteVoiceIsolation::ClearBuffers() {
-  speech_mask_estimator_.Clear();
+  speech_mask_and_noise_estimator_.Clear();
   CHECK(ResetState());
 }
 
@@ -555,8 +563,13 @@ base::TimeDelta TfLiteVoiceIsolation::AlgorithmicDelay() const {
   return base::TimeDelta();
 }
 
+// 161 values, one per bin of the 16kHz DFTs, from DC to Nyquist. Estimated
+// over the window of the first input DFT of the call (so it lags the second
+// DFT by 10 ms at 50 calls per second with 50%-overlapping 20 ms windows);
+// see speech_mask_and_noise_estimator.cc for the boundary limitations at DC
+// (bin 0), Nyquist (bin 160), and the top bins near 8 kHz (bins 158..160).
 base::span<const float> TfLiteVoiceIsolation::SpeechMask() const {
-  return speech_mask_estimator_.mask();
+  return speech_mask_and_noise_estimator_.mask();
 }
 
 }  // namespace media

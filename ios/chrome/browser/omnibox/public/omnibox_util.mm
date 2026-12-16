@@ -93,6 +93,7 @@ OmniboxSuggestionIconType GetOmniboxSuggestionIconTypeForAutocompleteMatchType(
     case omnibox::AutocompleteMatchType::kTileRepeatableQuery:
     case omnibox::AutocompleteMatchType::kHistoryEmbeddings:
     case omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch:
+    case omnibox::AutocompleteMatchType::kFeaturedAgentExtensionSearch:
     case omnibox::AutocompleteMatchType::kHistoryEmbeddingsAnswer:
     default:
       DUMP_WILL_BE_NOTREACHED()
@@ -113,7 +114,7 @@ GetOmniboxSuggestionIconTypeForSuggestTemplateInfoIconType(
     omnibox::SuggestTemplateInfo::IconType type) {
   // Update this assertion and the switch below whenever values are added.
   static_assert(omnibox::SuggestTemplateInfo::IconType_MAX ==
-                omnibox::SuggestTemplateInfo::PROMPT_SUGGESTION);
+                omnibox::SuggestTemplateInfo::SCHEDULE_AUTO);
   switch (type) {
     case omnibox::SuggestTemplateInfo_IconType_HISTORY:
       return OmniboxSuggestionIconType::kSearchHistory;
@@ -123,6 +124,8 @@ GetOmniboxSuggestionIconTypeForSuggestTemplateInfoIconType(
       return OmniboxSuggestionIconType::kSearchWithSparkle;
     case omnibox::SuggestTemplateInfo_IconType_PROMPT_SUGGESTION:
       return OmniboxSuggestionIconType::kPromptSuggestion;
+    case omnibox::SuggestTemplateInfo_IconType_SCHEDULE_AUTO:
+      return OmniboxSuggestionIconType::kScheduleAuto;
     case omnibox::SuggestTemplateInfo_IconType_TRENDING:
       return OmniboxSuggestionIconType::kSearchTrend;
     case omnibox::SuggestTemplateInfo_IconType_SUB_ARROW_RIGHT:

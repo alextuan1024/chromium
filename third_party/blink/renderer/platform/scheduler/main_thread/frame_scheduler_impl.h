@@ -10,6 +10,7 @@
 #include <memory>
 #include <utility>
 
+#include "base/containers/enum_set.h"
 #include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -39,6 +40,7 @@
 #include "third_party/perfetto/include/perfetto/tracing/traced_value_forward.h"
 
 namespace base {
+class LazyNow;
 namespace sequence_manager {
 class TaskQueue;
 }  // namespace sequence_manager
@@ -160,6 +162,11 @@ class PLATFORM_EXPORT FrameSchedulerImpl : public FrameScheduler,
 
   void UpdatePolicy();
 
+  // Re-evaluates scroll throttling for this frame without triggering lifecycle
+  // observers. No-op for frames that are not cross-origin to the nearest main
+  // frame.
+  void OnScrollStateChanged();
+
   // Whether the frame is opted-out from CPU time throttling and intensive wake
   // up throttling.
   bool opted_out_from_aggressive_throttling() const {
@@ -187,8 +194,8 @@ class PLATFORM_EXPORT FrameSchedulerImpl : public FrameScheduler,
 
   // Returns the list of active features which currently tracked by the
   // scheduler for back-forward cache metrics.
-  HashSet<SchedulingPolicy::Feature>
-  GetActiveFeaturesTrackedForBackForwardCacheMetrics() override;
+  base::EnumSet<SchedulingPolicy::Feature>
+  GetActiveFeaturesTrackedForBackForwardCacheMetrics() const override;
 
   std::unique_ptr<WebSchedulingTaskQueue> CreateWebSchedulingTaskQueue(
       WebSchedulingQueueType,
@@ -287,6 +294,14 @@ class PLATFORM_EXPORT FrameSchedulerImpl : public FrameScheduler,
 
   // Whether the frame is considered important.
   bool IsImportant() const;
+
+  // Whether this cross-origin frame should be throttled because a scroll is in
+  // progress elsewhere.
+  bool ShouldThrottleForScroll() const;
+
+  void UpdateThrottlingForTaskQueue(MainThreadTaskQueue* task_queue,
+                                    ThrottlingType previous_throttling_type,
+                                    base::LazyNow* lazy_now);
 
   // Whether the frame and parent page are visible (note: unlike
   // `IsFrameVisible()`, this always returns false when the parent page is
@@ -390,10 +405,6 @@ class PLATFORM_EXPORT FrameSchedulerImpl : public FrameScheduler,
 
   // Map of all TaskRunners, indexed by TaskType.
   TaskRunnerMap task_runners_;
-
-  // The number of times WebRTC instances throttle back to the default thread
-  // type.
-  size_t thread_type_throttled_to_default_count_ = 0;
 
   // TODO(altimin): Remove after we have have 1:1 relationship between frames
   // and documents.

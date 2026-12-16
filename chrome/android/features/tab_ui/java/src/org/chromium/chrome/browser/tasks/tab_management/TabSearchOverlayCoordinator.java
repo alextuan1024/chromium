@@ -57,11 +57,12 @@ import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator;
 import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator.LeaseReason;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.back_press.BackPressManager;
-import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
 import org.chromium.chrome.browser.compositor.CompositorViewHolder;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.lifecycle.ConfigurationChangedObserver;
+import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
 import org.chromium.chrome.browser.omnibox.BackKeyBehaviorDelegate;
 import org.chromium.chrome.browser.omnibox.LocationBarCoordinator;
 import org.chromium.chrome.browser.omnibox.LocationBarEmbedder;
@@ -86,19 +87,21 @@ import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncServiceFactory;
 import org.chromium.chrome.browser.tabmodel.TabGroupUtils;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.chrome.browser.tabmodel.TabModelType;
 import org.chromium.chrome.browser.tabwindow.TabWindowInfo;
+import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.components.browser_ui.desktop_windowing.AppHeaderState;
 import org.chromium.components.browser_ui.desktop_windowing.DesktopWindowStateManager;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
 import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
+import org.chromium.components.tab_group_sync.OpeningSource;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
 import org.chromium.ui.AsyncViewStub;
 import org.chromium.ui.base.KeyNavigationUtil;
 import org.chromium.ui.base.WindowAndroid;
-import org.chromium.ui.edge_to_edge.EdgeToEdgeSystemBarColorHelper;
 import org.chromium.ui.insets.InsetObserver;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.ui.modelutil.PropertyKey;
@@ -173,7 +176,6 @@ public class TabSearchOverlayCoordinator
     private final NullableObservableSupplier<ModalDialogManager> mModalDialogManagerSupplier;
     private final ActivityLifecycleDispatcher mLifecycleDispatcher;
     private final MonotonicObservableSupplier<TabModelSelector> mTabModelSelectorSupplier;
-    private final @Nullable EdgeToEdgeSystemBarColorHelper mEdgeToEdgeSystemBarColorHelper;
     private final BackPressManager mBackPressManager;
     private final MonotonicObservableSupplier<CompositorViewHolder> mCompositorViewHolderSupplier;
     private final OneshotSupplier<TabGroupUiActionHandler> mTabGroupUiActionHandlerSupplier;
@@ -222,7 +224,6 @@ public class TabSearchOverlayCoordinator
      * @param modalDialogManagerSupplier Supplier for the modal dialog manager.
      * @param lifecycleDispatcher Dispatcher for activity lifecycle events.
      * @param tabModelSelectorSupplier Supplier for the tab model selector.
-     * @param edgeToEdgeSystemBarColorHelper Helper for managing system bar colors in edge-to-edge.
      * @param backPressManager Manager for intercepting and handling system-level back presses.
      * @param compositorViewHolderSupplier Supplier for the compositor view holder.
      * @param tabGroupUiActionHandlerSupplier Supplier for the tab group UI action handler.
@@ -239,7 +240,6 @@ public class TabSearchOverlayCoordinator
             NullableObservableSupplier<ModalDialogManager> modalDialogManagerSupplier,
             ActivityLifecycleDispatcher lifecycleDispatcher,
             MonotonicObservableSupplier<TabModelSelector> tabModelSelectorSupplier,
-            @Nullable EdgeToEdgeSystemBarColorHelper edgeToEdgeSystemBarColorHelper,
             BackPressManager backPressManager,
             MonotonicObservableSupplier<CompositorViewHolder> compositorViewHolderSupplier,
             OneshotSupplier<TabGroupUiActionHandler> tabGroupUiActionHandlerSupplier,
@@ -253,7 +253,6 @@ public class TabSearchOverlayCoordinator
         mModalDialogManagerSupplier = modalDialogManagerSupplier;
         mLifecycleDispatcher = lifecycleDispatcher;
         mTabModelSelectorSupplier = tabModelSelectorSupplier;
-        mEdgeToEdgeSystemBarColorHelper = edgeToEdgeSystemBarColorHelper;
         mBackPressManager = backPressManager;
         mCompositorViewHolderSupplier = compositorViewHolderSupplier;
         mTabGroupUiActionHandlerSupplier = tabGroupUiActionHandlerSupplier;
@@ -426,8 +425,7 @@ public class TabSearchOverlayCoordinator
                 this::bringTabGroupToFront,
                 omniboxActionDelegate,
                 /* backPressManager= */ null,
-                embedder,
-                mEdgeToEdgeSystemBarColorHelper);
+                embedder);
         setSearchUiElements();
 
         mSearchUiCoordinator
@@ -656,23 +654,24 @@ public class TabSearchOverlayCoordinator
             return true;
         }
 
+        TabWindowInfo matchingTabWindowInfo = findMatchingOpenTab(params.url, isIncognito);
+        if (matchingTabWindowInfo != null) {
+            bringTabToFront(matchingTabWindowInfo, matchingTabWindowInfo.tab.getUrl());
+            return true;
+        }
+
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(params.url));
         intent.setComponent(
                 new ComponentName(mActivity.getApplicationContext(), ChromeLauncherActivity.class));
 
-        // If an existing open tab already matches this query, reuse it.
-        intent.putExtra(WebappConstants.REUSE_URL_MATCHING_TAB_ELSE_NEW_TAB, true);
-
         // Include support for incognito mode.
-        intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, isIncognito);
+        intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, isIncognito);
         if (isIncognito) {
             intent.putExtra(Browser.EXTRA_APPLICATION_ID, mActivity.getPackageName());
         }
 
         // Ensure new tabs opened from search suggestions are appended to the end of the tab
-        // strip rather than inserted adjacent to the active tab. If an existing tab matches the
-        // URL, REUSE_URL_MATCHING_TAB_ELSE_NEW_TAB causes Chrome to switch to it in place, so this
-        // insertion index only applies when a new tab must be created.
+        // strip rather than inserted adjacent to the active tab.
         TabModelSelector selector = mTabModelSelectorSupplier.get();
         if (selector != null) {
             TabModel tabModel = selector.getModel(isIncognito);
@@ -688,6 +687,93 @@ public class TabSearchOverlayCoordinator
 
         hide(TabSearchDismissalReason.URL_LOADED);
         return true;
+    }
+
+    /**
+     * Finds an open, non-closing tab matching {@code url} in the target (regular or incognito)
+     * model, preferring the current window before checking other open tabbed windows.
+     */
+    private @Nullable TabWindowInfo findMatchingOpenTab(String url, boolean isIncognito) {
+        if (url.isEmpty()) return null;
+
+        TabModelSelector currentSelector = mTabModelSelectorSupplier.get();
+        if (currentSelector == null) return null;
+
+        boolean canLaunchCrossWindowIntent = MultiWindowUtils.isMultiInstanceApi31Enabled();
+
+        // Prefer a match in the current window to avoid switching windows unnecessarily.
+        TabModel currentWindowModel = currentSelector.getModel(isIncognito);
+        if (currentWindowModel != null) {
+            Tab matchingTab = findMatchingTabInModel(currentWindowModel, url);
+            if (matchingTab != null) {
+                int windowId =
+                        TabWindowManagerSingleton.getInstance()
+                                .getWindowIdForSelector(currentSelector);
+                // In-model switches select directly; cross-model switches need MI API31 and a
+                // valid window ID so SearchActivityUtils.bringTabToFront's intent can launch.
+                if (currentSelector.getCurrentModel() == currentWindowModel
+                        || (canLaunchCrossWindowIntent
+                                && windowId != TabWindowManager.INVALID_WINDOW_ID)) {
+                    return new TabWindowInfo(
+                            windowId, currentSelector, currentWindowModel, matchingTab);
+                }
+            }
+        }
+
+        // Cross-window switching requires MI API31 and a known profile to stay profile-scoped.
+        if (!canLaunchCrossWindowIntent) return null;
+        Profile targetProfile = getTargetProfile(currentWindowModel, isIncognito);
+        if (targetProfile == null) return null;
+
+        // Fall back to other open tabbed windows belonging to the same profile; skip non-standard
+        // (e.g. headless/archived) models.
+        TabWindowManager tabWindowManager = TabWindowManagerSingleton.getInstance();
+        for (TabModelSelector selector : tabWindowManager.getAllTabModelSelectors()) {
+            if (selector == null || selector == currentSelector) continue;
+            int windowId = tabWindowManager.getWindowIdForSelector(selector);
+            if (windowId == TabWindowManager.INVALID_WINDOW_ID) continue;
+
+            TabModel tabModel = selector.getModel(isIncognito);
+            if (tabModel == null || tabModel.getTabModelType() != TabModelType.STANDARD) continue;
+            if (!targetProfile.equals(tabModel.getProfile())) continue;
+
+            Tab matchingTab = findMatchingTabInModel(tabModel, url);
+            if (matchingTab != null) {
+                return new TabWindowInfo(windowId, selector, tabModel, matchingTab);
+            }
+        }
+        return null;
+    }
+
+    private @Nullable Profile getTargetProfile(
+            @Nullable TabModel currentWindowModel, boolean isIncognito) {
+        Profile modelProfile = currentWindowModel != null ? currentWindowModel.getProfile() : null;
+        if (modelProfile != null) return modelProfile;
+
+        // Fall back when the current model has no profile yet (e.g. an empty IncognitoTabModelImpl
+        // or StubTabModel) so cross-window matching still works without creating an OTR profile.
+        Profile profile = mProfileSupplier.get();
+        if (profile == null || profile.shutdownStarted()) return null;
+        return isIncognito
+                ? profile.getPrimaryOtrProfile(/* createIfNeeded= */ false)
+                : profile.getOriginalProfile();
+    }
+
+    /**
+     * Scans {@code tabModel} for a non-closing tab matching {@code url}. Used instead of {@link
+     * org.chromium.chrome.browser.tabmodel.TabModelUtils#getTabIndexByUrl} to skip closing tabs.
+     */
+    private static @Nullable Tab findMatchingTabInModel(TabModel tabModel, String url) {
+        for (int i = 0; i < tabModel.getCount(); i++) {
+            Tab tab = tabModel.getTabAt(i);
+            if (tab == null || tab.isClosing()) continue;
+            GURL tabUrl = tab.getUrl();
+            if (GURL.isEmptyOrInvalid(tabUrl)) continue;
+            if (url.equals(tabUrl.getSpec())) {
+                return tab;
+            }
+        }
+        return null;
     }
 
     /**
@@ -749,7 +835,7 @@ public class TabSearchOverlayCoordinator
             TabGroupUiActionHandler handler = mTabGroupUiActionHandlerSupplier.get();
             if (handler == null) return;
 
-            handler.openTabGroup(syncGroup.syncId);
+            handler.openTabGroup(syncGroup.syncId, OpeningSource.OPENED_FROM_REVISIT_UI);
             // Re-fetch the synced group to obtain the newly mapped local group ID.
             syncGroup = syncService.getGroup(tabGroupId);
             if (syncGroup == null || syncGroup.localId == null) return;

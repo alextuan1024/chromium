@@ -77,6 +77,10 @@ const char kXdndActionCopy[] = "XdndActionCopy";
 const char kXdndActionMove[] = "XdndActionMove";
 const char kXdndActionLink[] = "XdndActionLink";
 
+// The target will do something that the source would not understand. The
+// source only needs to provide a copy of the data.
+const char kXdndActionPrivate[] = "XdndActionPrivate";
+
 // Triggers the XDS protocol.
 const char kXdndActionDirectSave[] = "XdndActionDirectSave";
 
@@ -151,6 +155,10 @@ DragOperation AtomToDragOperation(x11::Atom atom) {
   }
   if (atom == connection->GetAtom(kXdndActionLink)) {
     return DragOperation::kLink;
+  }
+  // Sent by targets such as Emacs. Treat it as a copy.
+  if (atom == connection->GetAtom(kXdndActionPrivate)) {
+    return DragOperation::kCopy;
   }
   return DragOperation::kNone;
 }
@@ -660,17 +668,47 @@ x11::Window XDragDropClient::FindWindowFor(const gfx::Point& screen_point) {
   //     target window. XDND messages should be sent to the proxy, and their
   //     window field should point to the target.
 
-  // Figure out which window we should test as XdndAware. If |target| has
-  // XdndProxy, it will set that proxy on target, and if not, |target|'s
-  // original value will remain.
-  auto* connection = x11::Connection::Get();
-  connection->GetPropertyAs(target, connection->GetAtom(kXdndProxy), &target);
+  return FindXdndAwareWindow(target);
+}
 
-  uint32_t version;
-  if (connection->GetPropertyAs(target, connection->GetAtom(kXdndAware),
-                                &version) &&
-      version >= kMaxXdndVersion) {
-    return target;
+// static
+x11::Window XDragDropClient::FindXdndAwareWindow(x11::Window window) {
+  // GetWindowAtPoint() returns the deepest window with a WM_NAME, but the XDND
+  // spec places XdndAware on the top-level window, and some toolkits (e.g. Java
+  // AWT) set WM_NAME on its children. Walk up from |window| to the first
+  // ancestor (below the root) that is XdndAware.
+  auto* connection = x11::Connection::Get();
+  const x11::Window root = connection->default_root();
+  const auto* cache = x11::WindowCache::instance();
+  while (window != x11::Window::None && window != root) {
+    // Figure out which window should be tested as XdndAware. If |window| has
+    // XdndProxy, it will set that proxy on |candidate|, and if not, |window|'s
+    // original value will remain.
+    x11::Window candidate = window;
+    connection->GetPropertyAs(window, connection->GetAtom(kXdndProxy),
+                              &candidate);
+
+    uint32_t version;
+    if (connection->GetPropertyAs(candidate, connection->GetAtom(kXdndAware),
+                                  &version)) {
+      return version >= kMaxXdndVersion ? candidate : x11::Window::None;
+    }
+
+    // Move to the parent, preferring the cached window tree to avoid a round
+    // trip.
+    x11::Window parent = x11::Window::None;
+    if (cache) {
+      auto it = cache->windows().find(window);
+      if (it != cache->windows().end()) {
+        parent = it->second.parent;
+      }
+    }
+    if (parent == x11::Window::None) {
+      if (auto reply = connection->QueryTree(window).Sync()) {
+        parent = reply->parent;
+      }
+    }
+    window = parent;
   }
   return x11::Window::None;
 }

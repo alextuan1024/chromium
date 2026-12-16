@@ -6,6 +6,7 @@
 
 #import "base/functional/callback_helpers.h"
 #import "base/memory/raw_ptr.h"
+#import "base/strings/sys_string_conversions.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/test_future.h"
 #import "components/sync/test/test_sync_service.h"
@@ -82,6 +83,10 @@
 
 namespace {
 
+// Name and value of a HTTP header provided by Lens.
+NSString* const kLensHeaderName = @"X-Lens-Capabilities";
+NSString* const kLensHeaderValue = @"<lens capabilities>";
+
 class LensResultPageMediatorTest : public PlatformTest {
  public:
   LensResultPageMediatorTest() {
@@ -120,13 +125,13 @@ class LensResultPageMediatorTest : public PlatformTest {
 
   // Tests whether the navigation is allowed by the policy provider.
   [[nodiscard]] bool TestShouldAllowRequest(NSString* url_string,
-                                            bool target_frame_is_main) {
+                                            bool target_frame_is_main,
+                                            bool is_user_initiated = true) {
     NSURL* url = [NSURL URLWithString:url_string];
     const web::WebStatePolicyDecider::RequestInfo request_info(
         ui::PageTransition::PAGE_TRANSITION_LINK, target_frame_is_main,
         /*target_frame_is_cross_origin=*/false,
-        /*target_window_is_cross_origin=*/false,
-        /*is_user_initiated=*/true,
+        /*target_window_is_cross_origin=*/false, is_user_initiated,
         /*user_tapped_recently=*/false);
     __block bool callback_called = false;
     __block web::WebStatePolicyDecider::PolicyDecision policy_decision =
@@ -270,6 +275,92 @@ TEST_F(LensResultPageMediatorTest, ShouldAllowLensGoogleNavigation) {
                                      /*target_frame_is_main=*/true));
 }
 
+// Tests that the Lens surface query parameter must match exactly for the
+// navigation to be allowed.
+TEST_F(LensResultPageMediatorTest, ShouldRequireExactLensSurfaceQueryParam) {
+  EXPECT_TRUE(
+      TestShouldAllowRequest(@"https://www.google.com?q=a&lns_surface=4",
+                             /*target_frame_is_main=*/true));
+  EXPECT_FALSE(fake_delegate_.openInNewTabRequested);
+
+  NSArray<NSString*>* urls = @[
+    // Other value starting with the expected one.
+    @"https://www.google.com?lns_surface=45",
+    // Expected string inside of another query parameter.
+    @"https://www.google.com?q=lns_surface=4",
+    @"https://www.google.com?other_lns_surface=4",
+    // Expected string in the path or in the fragment.
+    @"https://www.google.com/lns_surface=4",
+    @"https://www.google.com#lns_surface=4",
+  ];
+  for (NSString* url in urls) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(url));
+    fake_delegate_.openInNewTabRequested = NO;
+    EXPECT_FALSE(TestShouldAllowRequest(url, /*target_frame_is_main=*/true));
+    EXPECT_TRUE(fake_delegate_.openInNewTabRequested);
+  }
+}
+
+// Tests that the Lens HTTP headers are only added to secure requests to Google.
+TEST_F(LensResultPageMediatorTest, ShouldOnlyAddLensHeadersToSecureGoogleURL) {
+  AttachFakeWebState();
+  NSDictionary<NSString*, NSString*>* http_headers =
+      @{kLensHeaderName : kLensHeaderValue};
+
+  [mediator_ loadResultsURL:GURL("https://www.google.com/search?q=test")
+                httpHeaders:http_headers];
+  std::optional<web::NavigationManager::WebLoadParams> load_params =
+      GetFakeNavigationManager()->GetLastLoadURLWithParams();
+  ASSERT_TRUE(load_params.has_value());
+  EXPECT_NSEQ(load_params->extra_headers[kLensHeaderName], kLensHeaderValue);
+
+  // Not a secure connection.
+  [mediator_ loadResultsURL:GURL("http://www.google.com/search?q=test")
+                httpHeaders:http_headers];
+  load_params = GetFakeNavigationManager()->GetLastLoadURLWithParams();
+  ASSERT_TRUE(load_params.has_value());
+  EXPECT_EQ(load_params->url.scheme(), "http");
+  EXPECT_FALSE(load_params->extra_headers[kLensHeaderName]);
+
+  // Not a Google URL.
+  [mediator_ loadResultsURL:GURL("https://www.chromium.org/search?q=test")
+                httpHeaders:http_headers];
+  load_params = GetFakeNavigationManager()->GetLastLoadURLWithParams();
+  ASSERT_TRUE(load_params.has_value());
+  EXPECT_EQ(load_params->url.host(), "www.chromium.org");
+  EXPECT_FALSE(load_params->extra_headers[kLensHeaderName]);
+}
+
+// Tests that a navigation is reloaded with the Lens HTTP headers only when it
+// is a secure request to Google.
+TEST_F(LensResultPageMediatorTest,
+       ShouldOnlyReloadSecureNavigationWithHeaders) {
+  AttachFakeWebState();
+  [mediator_ loadResultsURL:GURL("https://www.google.com/search?q=test")
+                httpHeaders:@{kLensHeaderName : kLensHeaderValue}];
+
+  // The secure navigation is cancelled and loaded again with the headers.
+  EXPECT_FALSE(
+      TestShouldAllowRequest(@"https://www.google.com/search?lns_surface=4",
+                             /*target_frame_is_main=*/true));
+  std::optional<web::NavigationManager::WebLoadParams> load_params =
+      GetFakeNavigationManager()->GetLastLoadURLWithParams();
+  ASSERT_TRUE(load_params.has_value());
+  EXPECT_EQ(load_params->url,
+            GURL("https://www.google.com/search?lns_surface=4&cs=0"));
+  EXPECT_NSEQ(load_params->extra_headers[kLensHeaderName], kLensHeaderValue);
+
+  // The navigation that is not secure continues without the headers.
+  EXPECT_TRUE(
+      TestShouldAllowRequest(@"http://www.google.com/search?lns_surface=4",
+                             /*target_frame_is_main=*/true));
+  load_params = GetFakeNavigationManager()->GetLastLoadURLWithParams();
+  ASSERT_TRUE(load_params.has_value());
+  EXPECT_EQ(load_params->url,
+            GURL("https://www.google.com/search?lns_surface=4&cs=0"));
+  EXPECT_FALSE(fake_delegate_.openInNewTabRequested);
+}
+
 // Tests that other navigation is not allowed but opens a new tab.
 TEST_F(LensResultPageMediatorTest, ShouldOpenOtherNavigationInNewTab) {
   EXPECT_FALSE(fake_delegate_.openInNewTabRequested);
@@ -354,6 +445,43 @@ TEST_F(LensResultPageMediatorTest, ShouldAllowAnyNavigationNotInMainFrame) {
                                      /*target_frame_is_main=*/false));
 }
 
+// Tests that subframe navigations to AI-Mode SRP URLs are allowed in-frame
+// without opening a new tab.
+TEST_F(LensResultPageMediatorTest, ShouldAllowAIMSRPNavigationInSubframe) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kLensLoadAIMInLensResultPage);
+  NSArray<NSString*>* urls = @[
+    @"https://www.google.com/search?udm=50",
+    @"https://www.google.com/search?udm=50&vsrid=123",
+  ];
+
+  for (NSString* url in urls) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(url));
+    fake_delegate_.openInNewTabRequested = NO;
+
+    bool allowed = TestShouldAllowRequest(url, /*target_frame_is_main=*/false,
+                                          /*is_user_initiated=*/false);
+
+    EXPECT_TRUE(allowed);
+    EXPECT_FALSE(fake_delegate_.openInNewTabRequested);
+  }
+}
+
+// Tests that main-frame navigations to AI-Mode SRP URLs are cancelled and
+// opened in a new tab when `kLensLoadAIMInLensResultPage` is disabled.
+TEST_F(LensResultPageMediatorTest,
+       ShouldOpenAIMSRPNavigationInNewTabForMainFrame) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kLensLoadAIMInLensResultPage);
+
+  bool allowed = TestShouldAllowRequest(
+      @"https://www.google.com/search?udm=50&vsrid=123",
+      /*target_frame_is_main=*/true, /*is_user_initiated=*/true);
+
+  EXPECT_FALSE(allowed);
+  EXPECT_TRUE(fake_delegate_.openInNewTabRequested);
+}
+
 // Tests that search bar is reshown when navigating away from AIM overlay
 // via a new document (non-same-document) navigation such as a region search.
 TEST_F(LensResultPageMediatorTest,
@@ -373,7 +501,7 @@ TEST_F(LensResultPageMediatorTest,
   [[mock_bottom_sheet_commands expect] hideSearchBar];
 
   fake_web_state_->OnNavigationStarted(&aim_context);
-  [mock_bottom_sheet_commands verify];
+  EXPECT_OCMOCK_VERIFY(mock_bottom_sheet_commands);
 
   // Simulate followup region search navigation (new document to region SRP
   // URL).
@@ -385,7 +513,7 @@ TEST_F(LensResultPageMediatorTest,
   [[mock_bottom_sheet_commands expect] showSearchBar];
 
   fake_web_state_->OnNavigationStarted(&region_search_context);
-  [mock_bottom_sheet_commands verify];
+  EXPECT_OCMOCK_VERIFY(mock_bottom_sheet_commands);
 }
 
 // Test that proxy auth challenges are forwarded to the browser
@@ -445,6 +573,24 @@ TEST_F(LensResultPageMediatorTest, ForwardsProxyAuthToBrowserWebStateDelegate) {
   } else {
     GTEST_SKIP() << "Requires iOS 18.1+";
   }
+}
+
+// Tests that `-disconnect` clears `_browserWebStateDelegate` so destroying the
+// delegate before the mediator does not leave a dangling pointer.
+TEST_F(LensResultPageMediatorTest, DisconnectClearsBrowserWebStateDelegate) {
+  auto browser_delegate = std::make_unique<web::FakeWebStateDelegate>();
+  web::WebState::CreateParams params(profile_.get());
+  LensResultPageMediator* local_mediator = [[LensResultPageMediator alloc]
+       initWithWebStateParams:params
+      browserWebStateDelegate:browser_delegate.get()
+                 webStateList:nil
+                  isIncognito:NO];
+
+  [local_mediator disconnect];
+  browser_delegate.reset();
+
+  EXPECT_EQ(local_mediator.webState, nullptr);
+  local_mediator = nil;
 }
 
 }  // namespace

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import {hasKeyModifiers} from '//resources/js/util.js';
+
 /**
  * Navigates focus through focusable elements using ArrowUp and ArrowDown keys.
  */
@@ -39,30 +41,10 @@ export class KeyArrowNavigationService {
   }
 
   /**
-   * Rebuilds the navigation elements list.
-   */
-  rebuildNavigationElements() {
-    this.elements_ = this.getNavigableElements_();
-    if (this.elements_.length === 0) {
-      this.focusIndex_ = 0;
-      return;
-    }
-    this.focusIndex_ =
-        Math.max(0, Math.min(this.focusIndex_, this.elements_.length - 1));
-  }
-
-  /**
    * Returns the element at current focus index for testing.
    */
   getElementAtFocusIndexForTesting(): HTMLElement {
     return this.elements_[this.focusIndex_]!;
-  }
-
-  /**
-   * Returns the list of navigable elements for testing.
-   */
-  getElementsForTesting(): HTMLElement[] {
-    return [...this.elements_];
   }
 
   /**
@@ -94,6 +76,10 @@ export class KeyArrowNavigationService {
   }
 
   private handleKeyArrowEvent_(event: KeyboardEvent) {
+    if (hasKeyModifiers(event) || event.isComposing) {
+      return;
+    }
+
     const {key} = event;
     if (key !== 'ArrowUp' && key !== 'ArrowDown') {
       return;
@@ -112,9 +98,10 @@ export class KeyArrowNavigationService {
 
     // Do not navigate on arrow keys if focus is within an open dialog (e.g.
     // an opened action menu).
-    if (path.some(
-            el => (el as HTMLElement).tagName === 'DIALOG' ||
-                (el as HTMLElement).tagName === 'CR-ACTION-MENU')) {
+    if (path.some(el => {
+          return (el as HTMLElement).tagName === 'DIALOG' ||
+              (el as HTMLElement).tagName === 'CR-ACTION-MENU';
+        })) {
       return;
     }
 

@@ -16,10 +16,10 @@
 #include "chrome/browser/actor/ui/actor_ui_tab_controller_interface.h"
 #include "chrome/browser/actor/ui/actor_ui_window_controller.h"
 #include "chrome/browser/actor/ui/handoff_button_controller.h"
-#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/common/chrome_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/constrained_window/constrained_window_views.h"
 #include "components/tabs/public/tab_interface.h"
 #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
@@ -57,12 +57,8 @@ ActorUiTabController::ActorUiTabController(
 ActorUiTabController::~ActorUiTabController() = default;
 
 void ActorUiTabController::RegisterTabSubscriptions() {
-  if (base::FeatureList::IsEnabled(
-          features::kGlicHandoffButtonHideWhenModalUIShown)) {
-    tab_subscriptions_.push_back(
-        tab_->RegisterModalUIChanged(base::BindRepeating(
-            &ActorUiTabController::OnModalUIChanged, base::Unretained(this))));
-  }
+  tab_subscriptions_.push_back(tab_->RegisterModalUIChanged(base::BindRepeating(
+      &ActorUiTabController::OnModalUIChanged, base::Unretained(this))));
 }
 
 void ActorUiTabController::OnUiTabStateChange(const UiTabState& ui_tab_state,
@@ -145,7 +141,8 @@ void ActorUiTabController::SetActorTabIndicatorVisibility(
 }
 
 void ActorUiTabController::OnViewBoundsChanged() {
-  if (!actor_keyed_service_->GetTaskFromTab(*tab_)) {
+  if (!actor_keyed_service_->GetTaskFromActorSurface(
+          ActorSurfaceHandle::From(tab_->GetHandle()))) {
     return;
   }
   UpdateUi(base::BindOnce(&LogAndIgnoreCallbackError, "OnViewBoundsChanged"));
@@ -212,9 +209,7 @@ bool ActorUiTabController::ComputeActorOverlayVisibility() {
 }
 
 bool ActorUiTabController::ComputeHandoffButtonVisibility() {
-  if (base::FeatureList::IsEnabled(
-          features::kGlicHandoffButtonHideWhenModalUIShown) &&
-      !tab_->CanShowModalUI()) {
+  if (!tab_->CanShowModalUI()) {
     return false;
   }
 
@@ -253,15 +248,19 @@ bool ActorUiTabController::ComputeHandoffButtonVisibility() {
 }
 
 void ActorUiTabController::SetActorTaskPaused() {
-  if (auto* task = actor_keyed_service_->GetTaskFromTab(*tab_)) {
-    task->Pause(/*from_actor=*/false);
-  } else {
+  ActorTask* task = actor_keyed_service_->GetTaskFromActorSurface(
+      ActorSurfaceHandle::From(tab_->GetHandle()));
+  if (!task) {
     VLOG(1) << "There is no active task acting on this tab.";
+    return;
   }
+
+  task->TakeOver(tab_->GetHandle());
 }
 
 void ActorUiTabController::SetActorTaskResume() {
-  if (auto* task = actor_keyed_service_->GetTaskFromTab(*tab_)) {
+  if (auto* task = actor_keyed_service_->GetTaskFromActorSurface(
+          ActorSurfaceHandle::From(tab_->GetHandle()))) {
     task->Resume();
   } else {
     VLOG(1) << "There is no active task acting on this tab.";

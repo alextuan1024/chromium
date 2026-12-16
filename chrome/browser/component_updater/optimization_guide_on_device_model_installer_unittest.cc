@@ -11,13 +11,20 @@
 #include <utility>
 #include <vector>
 
+#include "base/byte_size.h"
+#include "base/callback_list.h"
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/weak_ptr.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
+#include "base/task/execution_fence.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_path_override.h"
 #include "base/test/test_future.h"
 #include "base/version.h"
@@ -26,6 +33,8 @@
 #include "components/component_updater/component_updater_paths.h"
 #include "components/component_updater/component_updater_service.h"
 #include "components/component_updater/mock_component_updater_service.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager_delegate.h"
+#include "components/optimization_guide/core/model_execution/manifest_provider.h"
 #include "components/update_client/crx_update_item.h"
 #include "components/update_client/update_client.h"
 #include "components/update_client/update_client_errors.h"
@@ -35,6 +44,10 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
+#if BUILDFLAG(IS_POSIX)
+#include <unistd.h>
+#endif
+
 namespace component_updater {
 namespace {
 
@@ -42,6 +55,8 @@ using AssetManager =
     optimization_guide::ManifestAssetManagerDelegate::AssetManager;
 using InstalledAsset =
     optimization_guide::ManifestAssetManagerDelegate::InstalledAsset;
+using DiskSpaceCheckReason =
+    optimization_guide::ManifestMonitorDelegate::DiskSpaceCheckReason;
 using ::testing::_;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -112,6 +127,40 @@ class OptimizationGuideOnDeviceModelInstallerTest : public testing::Test {
 
   content::BrowserTaskEnvironment task_environment_;
 };
+TEST_F(OptimizationGuideOnDeviceModelInstallerTest,
+       GetFreeDiskSpacePromotesQueuedAndSubsequentChecks) {
+  base::ScopedPathOverride path_override(DIR_COMPONENT_USER);
+  auto delegate = CreateManifestAssetManagerDelegate();
+  base::ScopedBestEffortExecutionFence fence;
+
+  base::test::TestFuture<std::optional<base::ByteSize>> queued;
+  delegate->GetFreeDiskSpace(queued.GetCallback());
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kInitialization,
+                                      /*user_visible=*/true);
+  EXPECT_TRUE(queued.Get().has_value());
+
+  base::test::TestFuture<std::optional<base::ByteSize>> subsequent;
+  delegate->GetFreeDiskSpace(subsequent.GetCallback());
+  EXPECT_TRUE(subsequent.Get().has_value());
+
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kAssetRegistration,
+                                      /*user_visible=*/true);
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kInitialization,
+                                      /*user_visible=*/false);
+  base::test::TestFuture<std::optional<base::ByteSize>> foreground;
+  delegate->GetFreeDiskSpace(foreground.GetCallback());
+  EXPECT_TRUE(foreground.Get().has_value());
+
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kInitialization,
+                                      /*user_visible=*/true);
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kAssetRegistration,
+                                      /*user_visible=*/false);
+  base::test::TestFuture<std::optional<base::ByteSize>> initializing;
+  delegate->GetFreeDiskSpace(initializing.GetCallback());
+  EXPECT_TRUE(initializing.Get().has_value());
+  delegate->SetDiskSpaceCheckPriority(DiskSpaceCheckReason::kInitialization,
+                                      /*user_visible=*/false);
+}
 
 TEST_F(OptimizationGuideOnDeviceModelInstallerTest, GetInstalledAssets) {
   base::ScopedPathOverride path_override(DIR_COMPONENT_USER);
@@ -515,7 +564,173 @@ TEST_F(OptimizationGuideOnDeviceModelInstallerTest,
   delegate->Uninstall(kValidPublicKeyHex);
   EXPECT_EQ(registered_observer, nullptr);
 }
+
+TEST_F(OptimizationGuideOnDeviceModelInstallerTest,
+       RecordsComponentDirectoryDeletionHistograms) {
+  base::ScopedPathOverride path_override(DIR_COMPONENT_USER);
+  base::FilePath install_dir;
+  ASSERT_TRUE(base::PathService::Get(DIR_COMPONENT_USER, &install_dir));
+
+  base::FilePath component_dir =
+      install_dir.Append(FILE_PATH_LITERAL("OptGuideManifestModel"))
+          .AppendASCII(kValidPublicKeyHex);
+  for (const char* version : {"1.0.0.0", "2.0.0.0"}) {
+    base::FilePath dir = component_dir.AppendASCII(version);
+    ASSERT_TRUE(base::CreateDirectory(dir));
+    ASSERT_TRUE(
+        base::WriteFile(dir.AppendASCII("manifest.json"),
+                        base::StrCat({R"({"version":")", version, R"("})"})));
+  }
+
+  auto cus = std::make_unique<testing::NiceMock<MockComponentUpdateService>>();
+  EXPECT_CALL(*cus, RegisterComponent(_)).WillOnce(Return(true));
+  TestingBrowserProcess::GetGlobal()->SetComponentUpdater(std::move(cus));
+
+  testing::NiceMock<MockAssetManager> asset_manager;
+  auto delegate = CreateManifestAssetManagerDelegate();
+  delegate->SetAssetManager(asset_manager.GetWeakPtr());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<void> registered;
+  EXPECT_CALL(asset_manager, InstallerRegistered(kValidPublicKeyHex, _, _))
+      .WillOnce([&] { registered.SetValue(); });
+  delegate->RegisterOnDemandComponent(kValidPublicKeyHex, "2.0.0.0",
+                                      "gemma4_component");
+  ASSERT_TRUE(registered.Wait());
+
+  base::test::TestFuture<void> uninstalled;
+  EXPECT_CALL(asset_manager, OnAssetUninstalled(kValidPublicKeyHex))
+      .WillOnce([&] { uninstalled.SetValue(); });
+  delegate->Uninstall(kValidPublicKeyHex);
+  ASSERT_TRUE(uninstalled.Wait());
+
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.ComponentDirectoryDeleteResult."
+      "DeleteUnselected",
+      -base::File::FILE_OK, 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.ComponentDirectoryDeleteResult."
+      "Uninstall",
+      -base::File::FILE_OK, 1);
+}
+
+#if BUILDFLAG(IS_POSIX)
+TEST_F(OptimizationGuideOnDeviceModelInstallerTest,
+       RecordsComponentDirectoryDeletionFailureHistograms) {
+  if (geteuid() == 0) {
+    GTEST_SKIP();
+  }
+
+  base::ScopedPathOverride path_override(DIR_COMPONENT_USER);
+  base::FilePath install_dir;
+  ASSERT_TRUE(base::PathService::Get(DIR_COMPONENT_USER, &install_dir));
+
+  base::FilePath component_dir =
+      install_dir.Append(FILE_PATH_LITERAL("OptGuideManifestModel"))
+          .AppendASCII(kValidPublicKeyHex);
+  base::FilePath locked_dir = component_dir.AppendASCII("1.0.0.0");
+  base::FilePath v2_dir = component_dir.AppendASCII("2.0.0.0");
+  ASSERT_TRUE(base::CreateDirectory(locked_dir));
+  ASSERT_TRUE(base::WriteFile(locked_dir.AppendASCII("weights.bin"), "data"));
+  ASSERT_TRUE(base::CreateDirectory(v2_dir));
+  ASSERT_TRUE(base::WriteFile(v2_dir.AppendASCII("manifest.json"),
+                              R"({"version":"2.0.0.0"})"));
+  ASSERT_TRUE(base::SetPosixFilePermissions(locked_dir, 0555));
+  base::ScopedClosureRunner restore_permissions(base::BindOnce(
+      [](base::FilePath dir) { base::SetPosixFilePermissions(dir, 0755); },
+      locked_dir));
+
+  auto cus = std::make_unique<testing::NiceMock<MockComponentUpdateService>>();
+  EXPECT_CALL(*cus, RegisterComponent(_)).WillOnce(Return(true));
+  TestingBrowserProcess::GetGlobal()->SetComponentUpdater(std::move(cus));
+
+  testing::NiceMock<MockAssetManager> asset_manager;
+  auto delegate = CreateManifestAssetManagerDelegate();
+  delegate->SetAssetManager(asset_manager.GetWeakPtr());
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<void> registered;
+  EXPECT_CALL(asset_manager, InstallerRegistered(kValidPublicKeyHex, _, _))
+      .WillOnce([&] { registered.SetValue(); });
+  delegate->RegisterOnDemandComponent(kValidPublicKeyHex, "2.0.0.0",
+                                      "gemma4_component");
+  ASSERT_TRUE(registered.Wait());
+
+  ASSERT_TRUE(base::DeletePathRecursively(v2_dir));
+  base::test::TestFuture<void> uninstalled;
+  EXPECT_CALL(asset_manager, OnAssetUninstalled(kValidPublicKeyHex))
+      .WillOnce([&] { uninstalled.SetValue(); });
+  delegate->Uninstall(kValidPublicKeyHex);
+  ASSERT_TRUE(uninstalled.Wait());
+
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.ComponentDirectoryDeleteResult."
+      "DeleteUnselected",
+      -base::File::FILE_ERROR_ACCESS_DENIED, 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.ComponentDirectoryDeleteResult."
+      "Uninstall",
+      -base::File::FILE_ERROR_ACCESS_DENIED, 1);
+}
+#endif  // BUILDFLAG(IS_POSIX)
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+class ManifestProviderInstallationTest : public testing::TestWithParam<bool> {};
+
+TEST_P(ManifestProviderInstallationTest, VerifiesRequiredConfigFile) {
+  content::BrowserTaskEnvironment task_environment;
+  base::ScopedPathOverride user_path_override(DIR_COMPONENT_USER);
+  base::ScopedPathOverride preinstalled_path_override(
+      DIR_COMPONENT_PREINSTALLED);
+  base::FilePath root;
+  ASSERT_TRUE(base::PathService::Get(DIR_COMPONENT_USER, &root));
+  const base::FilePath install_dir =
+      root.AppendASCII("OptimizationGuideModelsManifest")
+          .AppendASCII("1.2.3.4");
+  ASSERT_TRUE(base::CreateDirectory(install_dir));
+  ASSERT_TRUE(base::WriteFile(install_dir.AppendASCII("manifest.json"),
+                              R"({"version":"1.2.3.4"})"));
+
+  const base::FilePath required_file(
+      FILE_PATH_LITERAL("android_summarizer_solution_config.binarypb"));
+  const bool has_required_file = GetParam();
+  if (has_required_file) {
+    ASSERT_TRUE(base::WriteFile(install_dir.Append(required_file), "config"));
+  }
+
+  auto service =
+      std::make_unique<testing::NiceMock<MockComponentUpdateService>>();
+  base::test::TestFuture<void> registered;
+  std::optional<base::Version> registered_version;
+  const bool allow_metered = true;
+  EXPECT_CALL(*service, RegisterComponent(testing::_))
+      .WillOnce([&](const ComponentRegistration& component) {
+        registered_version = component.version;
+        EXPECT_EQ(component.allow_updates_on_metered_connection, allow_metered);
+        registered.SetValue();
+        return true;
+      });
+  TestingBrowserProcess::GetGlobal()->SetComponentUpdater(std::move(service));
+  base::ScopedClosureRunner reset_service(base::BindOnce([] {
+    TestingBrowserProcess::GetGlobal()->SetComponentUpdater(nullptr);
+  }));
+  auto provider = CreateManifestProvider(required_file, allow_metered);
+  base::test::TestFuture<base::FilePath> ready;
+  base::CallbackListSubscription subscription =
+      provider->ListenForManifestReady(ready.GetRepeatingCallback());
+
+  ASSERT_TRUE(registered.Wait());
+  ASSERT_TRUE(registered_version);
+  if (has_required_file) {
+    EXPECT_EQ(*registered_version, base::Version("1.2.3.4"));
+    EXPECT_EQ(ready.Get(), install_dir);
+  } else {
+    EXPECT_EQ(*registered_version, base::Version("0.0.0.0"));
+    EXPECT_FALSE(ready.IsReady());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(, ManifestProviderInstallationTest, testing::Bool());
 
 }  // namespace
 }  // namespace component_updater

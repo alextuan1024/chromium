@@ -30,24 +30,37 @@
 
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 
+#include <array>
+#include <optional>
+
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/test/scoped_feature_list.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "services/network/public/cpp/web_sandbox_flags.h"
+#include "services/network/public/mojom/cross_origin_opener_policy.mojom-blink.h"
+#include "services/network/public/mojom/source_location.mojom-blink.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/loader/referrer_utils.h"
+#include "third_party/blink/public/common/scheme_registry.h"
 #include "third_party/blink/public/mojom/devtools/console_message.mojom-blink-forward.h"
 #include "third_party/blink/public/web/web_window_features.h"
 #include "third_party/blink/renderer/bindings/core/v8/isolated_world_csp.h"
+#include "third_party/blink/renderer/bindings/core/v8/sanitize_script_errors.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
-#include "third_party/blink/renderer/bindings/core/v8/v8_promise_rejection_event_init.h"
-#include "third_party/blink/renderer/core/dom/events/event.h"
-#include "third_party/blink/renderer/core/event_type_names.h"
-#include "third_party/blink/renderer/core/events/error_event.h"
-#include "third_party/blink/renderer/core/events/promise_rejection_event.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_microtasks_scope.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_reporting_observer_callback.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_reporting_observer_options.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/frame/coop_access_violation_report_body.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+#include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/report.h"
+#include "third_party/blink/renderer/core/frame/reporting_observer.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/inspector/console_message.h"
@@ -55,6 +68,7 @@
 #include "third_party/blink/renderer/core/loader/empty_clients.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
+#include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
 #include "third_party/blink/renderer/core/testing/mock_policy_container_host.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
@@ -66,6 +80,7 @@
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
+#include "v8/include/v8.h"
 
 namespace blink {
 
@@ -345,65 +360,6 @@ TEST_F(LocalDOMWindowTest, StorageAccessApiStatus) {
             net::StorageAccessApiStatus::kAccessViaAPI);
 }
 
-TEST_F(LocalDOMWindowTest, EventRespectsWorldOfCurrentEvent) {
-  LocalFrame* frame = &GetFrame();
-  LocalDOMWindow* window = frame->DomWindow();
-  ScriptState* main_world_script_state = ToScriptStateForMainWorld(frame);
-  v8::Isolate* isolate = main_world_script_state->GetIsolate();
-
-  constexpr int kIsolatedWorldId = 1;
-  DOMWrapperWorld* isolated_world =
-      DOMWrapperWorld::EnsureIsolatedWorld(isolate, kIsolatedWorldId);
-  ASSERT_TRUE(isolated_world->IsIsolatedWorld());
-  ScriptState* isolated_world_script_state =
-      ToScriptState(frame, *isolated_world);
-
-  auto event_visible_in = [window](ScriptState* script_state) {
-    ScriptState::Scope scope(script_state);
-    return !window->event(script_state).IsUndefined();
-  };
-
-  // An event with no world binding is visible in every world.
-  window->SetCurrentEvent(Event::Create(event_type_names::kChange));
-  EXPECT_TRUE(event_visible_in(main_world_script_state));
-  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
-
-  // An ErrorEvent bound to an isolated world is only visible in that world.
-  {
-    ScriptState::Scope scope(isolated_world_script_state);
-    window->SetCurrentEvent(ErrorEvent::Create(isolated_world_script_state));
-  }
-  EXPECT_FALSE(event_visible_in(main_world_script_state));
-  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
-
-  // An ErrorEvent bound to the main world is only visible in the main world.
-  {
-    ScriptState::Scope scope(main_world_script_state);
-    window->SetCurrentEvent(ErrorEvent::Create(main_world_script_state));
-  }
-  EXPECT_TRUE(event_visible_in(main_world_script_state));
-  EXPECT_FALSE(event_visible_in(isolated_world_script_state));
-
-  // A PromiseRejectionEvent bound to an isolated world is only visible in
-  // that world.
-  {
-    ScriptState::Scope scope(isolated_world_script_state);
-    v8::Local<v8::Promise::Resolver> resolver =
-        v8::Promise::Resolver::New(isolated_world_script_state->GetContext())
-            .ToLocalChecked();
-    auto* init = PromiseRejectionEventInit::Create();
-    init->setPromise(
-        MemberScriptPromise<IDLAny>(isolate, resolver->GetPromise()));
-    window->SetCurrentEvent(PromiseRejectionEvent::Create(
-        isolated_world_script_state, event_type_names::kUnhandledrejection,
-        init));
-  }
-  EXPECT_FALSE(event_visible_in(main_world_script_state));
-  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
-
-  window->SetCurrentEvent(nullptr);
-}
-
 TEST_F(LocalDOMWindowTest, CanExecuteScriptsDuringDetach) {
   GetFrame().Loader().DetachDocument();
   EXPECT_NE(GetFrame().DomWindow(), nullptr);
@@ -666,6 +622,522 @@ TEST_F(LocalDOMWindowWithSubframeTest, OutgoingReferrerUrlSrcdoc) {
   // Its outgoing referrer URL should walk up to the parent frame's URL.
   EXPECT_EQ(KURL("https://www.example.com/parent.html"),
             child_window->OutgoingReferrerUrl());
+}
+
+TEST_F(LocalDOMWindowWithSubframeTest,
+       UntrustworthySecureContextRootMakesAncestorsInsecure) {
+  ScopedDataUrlSubframeSecureContextForTest data_url_secure(true);
+
+  NavigateTo(KURL("http://example.com/parent.html"));
+  GetFrame().DomWindow()->GetSecurityContext().SetIsSecureContextRoot(true);
+  ASSERT_FALSE(
+      GetFrame().DomWindow()->GetSecurityOrigin()->IsPotentiallyTrustworthy());
+
+  SetBodyInnerHTML(R"HTML(<iframe id="child"></iframe>)HTML");
+  LocalFrame& child = ChildFrame();
+
+  auto commit_child = [&](const KURL& url) {
+    auto params = WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+    MockPolicyContainerHost mock_policy_container_host;
+    params->policy_container = std::make_unique<blink::WebPolicyContainer>(
+        blink::WebPolicyContainerPolicies(),
+        mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
+    params->initiator_state_token = InitiatorStateToken();
+    child.Loader().CommitNavigation(std::move(params), /*extra_data=*/nullptr);
+    test::RunPendingTasks();
+  };
+
+  // An https: child under an untrustworthy secure-context root must not be a
+  // secure context.
+  commit_child(KURL("https://secure.example/child.html"));
+  LocalDOMWindow* https_child_window = child.DomWindow();
+  ASSERT_NE(https_child_window, nullptr);
+  ASSERT_TRUE(
+      https_child_window->GetSecurityOrigin()->IsPotentiallyTrustworthy());
+  EXPECT_FALSE(https_child_window->IsSecureContext());
+
+  // A data: child under an untrustworthy secure-context root must not have its
+  // opaque origin marked potentially trustworthy.
+  commit_child(KURL("data:text/html,hello"));
+  LocalDOMWindow* data_child_window = child.DomWindow();
+  ASSERT_NE(data_child_window, nullptr);
+  ASSERT_TRUE(data_child_window->GetSecurityOrigin()->IsOpaque());
+  EXPECT_FALSE(
+      data_child_window->GetSecurityOrigin()->IsPotentiallyTrustworthy());
+  EXPECT_FALSE(data_child_window->IsSecureContext());
+}
+
+// Regression test for crbug.com/546631275: alwaysOnTopPopup must return false
+// for subframes inside an always-on-top popup.
+TEST_F(LocalDOMWindowWithSubframeTest, AlwaysOnTopPopupReturnsFalseInSubframe) {
+  NavigateTo(KURL("https://www.example.com/parent.html"));
+  SetBodyInnerHTML(R"HTML(
+    <iframe id="child"></iframe>
+  )HTML");
+  LocalFrame& child = ChildFrame();
+  LocalDOMWindow* main_window = GetFrame().DomWindow();
+  LocalDOMWindow* child_window = child.DomWindow();
+  ASSERT_NE(main_window, nullptr);
+  ASSERT_NE(child_window, nullptr);
+
+  EXPECT_FALSE(main_window->alwaysOnTopPopup());
+  EXPECT_FALSE(child_window->alwaysOnTopPopup());
+
+  GetFrame().GetPage()->SetAlwaysOnTopPopup(true);
+  EXPECT_TRUE(main_window->alwaysOnTopPopup());
+  EXPECT_FALSE(child_window->alwaysOnTopPopup());
+
+  GetFrame().GetPage()->SetAlwaysOnTopPopup(false);
+  EXPECT_FALSE(main_window->alwaysOnTopPopup());
+  EXPECT_FALSE(child_window->alwaysOnTopPopup());
+}
+
+namespace {
+
+class ScopedExtensionScheme {
+ public:
+  ScopedExtensionScheme()
+      : registered_(
+            !CommonSchemeRegistry::IsExtensionScheme("chrome-extension")) {
+    if (registered_) {
+      CommonSchemeRegistry::RegisterURLSchemeAsExtension("chrome-extension");
+    }
+  }
+  ~ScopedExtensionScheme() {
+    if (registered_) {
+      CommonSchemeRegistry::RemoveURLSchemeAsExtensionForTest(
+          "chrome-extension");
+    }
+  }
+
+ private:
+  bool registered_;
+};
+
+class FakeCoopReporter final
+    : public network::mojom::blink::CrossOriginOpenerPolicyReporter {
+ public:
+  struct QueuedReport {
+    network::mojom::blink::CoopAccessReportType report_type;
+    String property;
+    network::mojom::blink::SourceLocationPtr source_location;
+    String reported_window_url;
+  };
+
+  mojo::PendingRemote<network::mojom::blink::CrossOriginOpenerPolicyReporter>
+  BindNewPipeAndPassRemote() {
+    receiver_.reset();
+    return receiver_.BindNewPipeAndPassRemote();
+  }
+
+  void QueueAccessReport(network::mojom::blink::CoopAccessReportType type,
+                         const String& property,
+                         network::mojom::blink::SourceLocationPtr location,
+                         const String& reported_window_url) override {
+    reports_.emplace_back(type, property, std::move(location),
+                          reported_window_url);
+  }
+
+  void FlushForTesting() { receiver_.FlushForTesting(); }
+
+  const Vector<QueuedReport>& reports() const { return reports_; }
+
+ private:
+  Vector<QueuedReport> reports_;
+  mojo::Receiver<network::mojom::blink::CrossOriginOpenerPolicyReporter>
+      receiver_{this};
+};
+
+ReportingObserver* CreateObservingReporter(ScriptState* script_state,
+                                           LocalDOMWindow* window) {
+  v8::Local<v8::Function> callback_fn =
+      v8::Function::New(script_state->GetContext(),
+                        [](const v8::FunctionCallbackInfo<v8::Value>&) {})
+          .ToLocalChecked();
+  ReportingObserver* observer = ReportingObserver::Create(
+      window, V8ReportingObserverCallback::Create(callback_fn),
+      ReportingObserverOptions::Create());
+  observer->observe();
+  return observer;
+}
+
+void InstallCoopMonitor(
+    LocalDOMWindow* target_window,
+    LocalFrame* accessing_frame,
+    network::mojom::blink::CoopAccessReportType report_type,
+    FakeCoopReporter& reporter,
+    const String& reported_window_url = "https://other.example/popup.html") {
+  target_window->InstallCoopAccessMonitor(
+      accessing_frame,
+      network::mojom::blink::CrossOriginOpenerPolicyReporterParams::New(
+          report_type, reporter.BindNewPipeAndPassRemote(),
+          reported_window_url));
+}
+
+}  // namespace
+
+TEST_F(LocalDOMWindowTest, ReportCoopAccessSourceLocationSanitization) {
+  ScopedExtensionScheme scoped_extension_scheme;
+  GetFrame().GetSettings()->SetScriptEnabled(true);
+  NavigateTo(KURL("https://reporting.example/page.html"));
+  LocalDOMWindow* accessing_window = GetFrame().DomWindow();
+  ScriptState* script_state = ToScriptStateForMainWorld(&GetFrame());
+  ASSERT_TRUE(script_state);
+
+  auto target_page = std::make_unique<DummyPageHolder>();
+  LocalDOMWindow* target_window = target_page->GetFrame().DomWindow();
+
+  ScriptState::Scope script_scope(script_state);
+  V8DoNotRunMicrotasksScope microtasks_scope(script_state);
+
+  Persistent<ReportingObserver> observer =
+      CreateObservingReporter(script_state, accessing_window);
+
+  auto InstallMonitor =
+      [&](FakeCoopReporter& reporter,
+          network::mojom::blink::CoopAccessReportType report_type) {
+        InstallCoopMonitor(target_window, &GetFrame(), report_type, reporter);
+      };
+
+  auto ExpectEmptyLocation =
+      [](const FakeCoopReporter& reporter,
+         const HeapVector<Member<Report>>& observer_reports) {
+        ASSERT_EQ(1u, reporter.reports().size());
+        EXPECT_EQ("blur", reporter.reports()[0].property);
+        ASSERT_TRUE(reporter.reports()[0].source_location);
+        EXPECT_EQ("", reporter.reports()[0].source_location->url);
+        EXPECT_EQ(0u, reporter.reports()[0].source_location->line);
+        EXPECT_EQ(0u, reporter.reports()[0].source_location->column);
+
+        ASSERT_EQ(1u, observer_reports.size());
+        const auto* body = static_cast<const CoopAccessViolationReportBody*>(
+            observer_reports[0]->body());
+        EXPECT_TRUE(body->sourceFile().IsNull());
+        EXPECT_EQ(std::nullopt, body->lineNumber());
+        EXPECT_EQ(std::nullopt, body->columnNumber());
+      };
+
+  auto ExpectLocation = [](const FakeCoopReporter& reporter,
+                           const HeapVector<Member<Report>>& observer_reports,
+                           const String& expected_url, unsigned expected_line,
+                           unsigned expected_column) {
+    ASSERT_EQ(1u, reporter.reports().size());
+    EXPECT_EQ("blur", reporter.reports()[0].property);
+    ASSERT_TRUE(reporter.reports()[0].source_location);
+    EXPECT_EQ(expected_url, reporter.reports()[0].source_location->url);
+    EXPECT_EQ(expected_line, reporter.reports()[0].source_location->line);
+    EXPECT_EQ(expected_column, reporter.reports()[0].source_location->column);
+
+    ASSERT_EQ(1u, observer_reports.size());
+    const auto* body = static_cast<const CoopAccessViolationReportBody*>(
+        observer_reports[0]->body());
+    EXPECT_EQ(expected_url, body->sourceFile());
+    EXPECT_EQ(expected_line, body->lineNumber());
+    EXPECT_EQ(expected_column, body->columnNumber());
+  };
+
+  // 1. Opaque scripts omit source location on Mojo and ReportingObserver even
+  // with cross-origin, same-origin, or chrome-extension:// //# sourceURL
+  // directives (and cannot suppress reporting by spoofing an extension scheme),
+  // while the DevTools console retains the location.
+  struct OpaqueCase {
+    const char* script_url;
+    const char* source_url_comment;
+    const char* expected_console_url;
+  };
+  constexpr std::array kOpaqueCases = {
+      OpaqueCase{
+          .script_url = "https://cross-origin.example/no-cors.js",
+          .source_url_comment =
+              "\n//# "
+              "sourceURL=https://cross-origin.example/body-only/sample.js",
+          .expected_console_url =
+              "https://cross-origin.example/body-only/sample.js",
+      },
+      OpaqueCase{
+          .script_url = "https://reporting.example/redirect.js",
+          .source_url_comment =
+              "\n//# "
+              "sourceURL=https://reporting.example/body-only/same-origin.js",
+          .expected_console_url =
+              "https://reporting.example/body-only/same-origin.js",
+      },
+      OpaqueCase{
+          .script_url = "https://cross-origin.example/no-cors-ext-spoof.js",
+          .source_url_comment = "\n//# sourceURL=chrome-extension://"
+                                "abcdefghijklmnopabcdefghijklmnop/spoof.js",
+          .expected_console_url =
+              "chrome-extension://abcdefghijklmnopabcdefghijklmnop/spoof.js",
+      },
+  };
+  for (const auto& test_case : kOpaqueCases) {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessFromCoopPageToOpenee);
+    const wtf_size_t console_count_before =
+        GetPage().GetConsoleMessageStorage().size();
+
+    frame_test_helpers::RunInScriptStack(
+        script_state, KURL(test_case.script_url),
+        [&]() { target_window->ReportCoopAccess("blur"); },
+        SanitizeScriptErrors::kSanitize, test_case.source_url_comment);
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ExpectEmptyLocation(reporter, observer_reports);
+    ASSERT_EQ(console_count_before + 1,
+              GetPage().GetConsoleMessageStorage().size());
+    EXPECT_EQ(test_case.expected_console_url, GetPage()
+                                                  .GetConsoleMessageStorage()
+                                                  .at(console_count_before)
+                                                  ->Location()
+                                                  ->Url());
+  }
+
+  // 2. Non-opaque script (same-origin or CORS-enabled cross-origin with
+  // //# sourceURL=): Mojo and ReportingObserver preserve source location.
+  {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessFromCoopPageToOpenee);
+
+    frame_test_helpers::RunInScriptStack(
+        script_state, KURL("https://cdn.example/cors.js"),
+        [&]() { target_window->ReportCoopAccess("blur"); },
+        SanitizeScriptErrors::kDoNotSanitize,
+        "\n//# sourceURL=https://cdn.example/body-only/cors.js");
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ExpectLocation(reporter, observer_reports,
+                   "https://cdn.example/body-only/cors.js", 2u, 9u);
+  }
+
+  // 3. Cross-origin V8 stack frame with incumbent/current context entered as
+  // the reporting window: Mojo and ReportingObserver omit source location.
+  {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessFromCoopPageToOpenee);
+
+    V8TestingScope cross_origin_scope(
+        KURL("https://other.example/subframe.html"));
+    frame_test_helpers::RunInScriptStack(
+        cross_origin_scope.GetScriptState(),
+        KURL("https://other.example/subframe-script.js"), [&]() {
+          ScriptState::Scope reporting_scope(script_state);
+          v8::Context::BackupIncumbentScope backup_incumbent(
+              script_state->GetContext());
+          target_window->ReportCoopAccess("blur");
+        });
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ExpectEmptyLocation(reporter, observer_reports);
+  }
+
+  // 4. Access-to-COOP-page reports send an empty source location over IPC and
+  // do not queue a ReportingObserver report.
+  {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessToCoopPageFromOpener);
+
+    frame_test_helpers::RunInScriptStack(
+        script_state, KURL("https://reporting.example/app.js"),
+        [&]() { target_window->ReportCoopAccess("blur"); },
+        SanitizeScriptErrors::kDoNotSanitize);
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ASSERT_EQ(1u, reporter.reports().size());
+    ASSERT_TRUE(reporter.reports()[0].source_location);
+    EXPECT_EQ("", reporter.reports()[0].source_location->url);
+    EXPECT_EQ(0u, reporter.reports()[0].source_location->line);
+    EXPECT_EQ(0u, reporter.reports()[0].source_location->column);
+    EXPECT_TRUE(observer_reports.empty());
+  }
+
+  // 5. When the current V8 context belongs to a LocalDOMWindow with a distinct
+  // security token (same-process cross-origin window), incumbent context is
+  // used: same-origin script locations are preserved, opaque ones omitted.
+  {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessFromCoopPageToOpenee);
+
+    V8TestingScope accessed_window_scope(
+        KURL("https://sub.reporting.example/openee.html"));
+    frame_test_helpers::RunInScriptStack(
+        script_state, KURL("https://reporting.example/app.js"),
+        [&]() {
+          ScriptState::Scope accessed_scope(
+              accessed_window_scope.GetScriptState());
+          target_window->ReportCoopAccess("blur");
+        },
+        SanitizeScriptErrors::kDoNotSanitize);
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ExpectLocation(reporter, observer_reports,
+                   "https://reporting.example/app.js", 2u, 9u);
+  }
+  {
+    FakeCoopReporter reporter;
+    InstallMonitor(reporter, network::mojom::blink::CoopAccessReportType::
+                                 kAccessFromCoopPageToOpenee);
+
+    V8TestingScope accessed_window_scope(
+        KURL("https://sub.reporting.example/openee.html"));
+    frame_test_helpers::RunInScriptStack(
+        script_state, KURL("https://cross-origin.example/no-cors.js"),
+        [&]() {
+          ScriptState::Scope accessed_scope(
+              accessed_window_scope.GetScriptState());
+          target_window->ReportCoopAccess("blur");
+        },
+        SanitizeScriptErrors::kSanitize,
+        "\n//# sourceURL=https://cross-origin.example/body-only/sample.js");
+    HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+    reporter.FlushForTesting();
+
+    ExpectEmptyLocation(reporter, observer_reports);
+  }
+
+  observer->disconnect();
+}
+
+TEST_F(LocalDOMWindowTest, CoopAccessExtensionURLsAreNotReported) {
+  url::ScopedSchemeRegistryForTests scoped_registry;
+  url::AddStandardScheme("chrome-extension", url::SCHEME_WITH_HOST);
+  ScopedExtensionScheme scoped_extension_scheme;
+  GetFrame().GetSettings()->SetScriptEnabled(true);
+  NavigateTo(KURL("https://www.example.com/"));
+  LocalFrame* frame = &GetFrame();
+  LocalDOMWindow* window = frame->DomWindow();
+  ScriptState* main_script_state = ToScriptStateForMainWorld(frame);
+  ASSERT_TRUE(main_script_state);
+
+  constexpr int kIsolatedWorldId = 1;
+  DOMWrapperWorld* isolated_world = DOMWrapperWorld::EnsureIsolatedWorld(
+      window->GetIsolate(), kIsolatedWorldId);
+  ASSERT_TRUE(isolated_world);
+  ScriptState* isolated_script_state = ToScriptState(frame, *isolated_world);
+  ASSERT_TRUE(isolated_script_state);
+
+  ScriptState::Scope main_scope(main_script_state);
+  V8DoNotRunMicrotasksScope microtasks_scope(main_script_state);
+  Persistent<ReportingObserver> observer =
+      CreateObservingReporter(main_script_state, window);
+
+  const KURL kReportedPopupUrl("https://www.example.com/popup.html");
+  FakeCoopReporter from_coop_reporter;
+  InstallCoopMonitor(
+      window, frame,
+      network::mojom::blink::CoopAccessReportType::kAccessFromCoopPageToOpenee,
+      from_coop_reporter, kReportedPopupUrl.GetString());
+  FakeCoopReporter to_coop_reporter;
+  InstallCoopMonitor(
+      window, frame,
+      network::mojom::blink::CoopAccessReportType::kAccessToCoopPageFromOpener,
+      to_coop_reporter, kReportedPopupUrl.GetString());
+
+  const wtf_size_t console_count_before =
+      GetPage().GetConsoleMessageStorage().size();
+
+  // Extension accesses (script URL in isolated/main world, or URL-less script
+  // in an extension isolated world like chrome.scripting.executeScript({func}))
+  // must not report or consume either monitor direction.
+  const KURL kExtensionScriptUrl(
+      "chrome-extension://abcdefghijklmnopabcdefghijklmnop/script.js");
+  constexpr int kExtensionOriginWorldId = 2;
+  DOMWrapperWorld::SetIsolatedWorldSecurityOrigin(
+      kExtensionOriginWorldId, SecurityOrigin::Create(kExtensionScriptUrl));
+  base::ScopedClosureRunner clear_isolated_origin(base::BindOnce([]() {
+    DOMWrapperWorld::SetIsolatedWorldSecurityOrigin(kExtensionOriginWorldId,
+                                                    nullptr);
+  }));
+  DOMWrapperWorld* extension_origin_world =
+      DOMWrapperWorld::EnsureIsolatedWorld(window->GetIsolate(),
+                                           kExtensionOriginWorldId);
+  ASSERT_TRUE(extension_origin_world);
+  ScriptState* extension_origin_script_state =
+      ToScriptState(frame, *extension_origin_world);
+  ASSERT_TRUE(extension_origin_script_state);
+
+  frame_test_helpers::RunInScriptStack(
+      isolated_script_state, kExtensionScriptUrl,
+      [&]() { window->ReportCoopAccess("blur"); });
+  frame_test_helpers::RunInScriptStack(
+      main_script_state, kExtensionScriptUrl,
+      [&]() { window->ReportCoopAccess("blur"); });
+  frame_test_helpers::RunInScriptStack(
+      extension_origin_script_state, KURL(),
+      [&]() { window->ReportCoopAccess("blur"); });
+  EXPECT_TRUE(observer->takeRecords().empty());
+  from_coop_reporter.FlushForTesting();
+  to_coop_reporter.FlushForTesting();
+
+  EXPECT_TRUE(from_coop_reporter.reports().empty());
+  EXPECT_TRUE(to_coop_reporter.reports().empty());
+  EXPECT_EQ(console_count_before, GetPage().GetConsoleMessageStorage().size());
+
+  // A subsequent access from a regular page script still reports on both
+  // unconsumed monitors.
+  const KURL kPageScriptUrl("https://www.example.com/script.js");
+  frame_test_helpers::RunInScriptStack(
+      main_script_state, kPageScriptUrl,
+      [&]() { window->ReportCoopAccess("blur"); });
+  HeapVector<Member<Report>> observer_reports = observer->takeRecords();
+  from_coop_reporter.FlushForTesting();
+  to_coop_reporter.FlushForTesting();
+
+  ASSERT_EQ(1u, from_coop_reporter.reports().size());
+  EXPECT_EQ("blur", from_coop_reporter.reports()[0].property);
+  EXPECT_EQ(kPageScriptUrl.GetString(),
+            from_coop_reporter.reports()[0].source_location->url);
+  EXPECT_EQ(kReportedPopupUrl.GetString(),
+            from_coop_reporter.reports()[0].reported_window_url);
+
+  ASSERT_EQ(1u, to_coop_reporter.reports().size());
+  EXPECT_EQ("blur", to_coop_reporter.reports()[0].property);
+  EXPECT_EQ("", to_coop_reporter.reports()[0].source_location->url);
+  EXPECT_EQ(kReportedPopupUrl.GetString(),
+            to_coop_reporter.reports()[0].reported_window_url);
+
+  ASSERT_EQ(1u, observer_reports.size());
+  EXPECT_EQ(ReportType::kCoopAccessViolation, observer_reports[0]->type());
+  const auto* body = static_cast<const CoopAccessViolationReportBody*>(
+      observer_reports[0]->body());
+  EXPECT_EQ(kPageScriptUrl.GetString(), body->sourceFile());
+
+  observer->disconnect();
+
+  // A URL-less script (e.g. eval or blob:) in an extension page's main world
+  // must also be suppressed without capturing a console message.
+  {
+    V8TestingScope ext_page_scope(
+        KURL("chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html"));
+    ASSERT_EQ("chrome-extension",
+              ext_page_scope.GetWindow().GetSecurityOrigin()->Protocol());
+    const wtf_size_t ext_console_count_before =
+        ext_page_scope.GetPage().GetConsoleMessageStorage().size();
+
+    FakeCoopReporter ext_page_reporter;
+    InstallCoopMonitor(window, &ext_page_scope.GetFrame(),
+                       network::mojom::blink::CoopAccessReportType::
+                           kAccessToCoopPageFromOpener,
+                       ext_page_reporter, kReportedPopupUrl.GetString());
+
+    frame_test_helpers::RunInScriptStack(
+        ext_page_scope.GetScriptState(), KURL(),
+        [&]() { window->ReportCoopAccess("blur"); });
+    ext_page_reporter.FlushForTesting();
+
+    EXPECT_TRUE(ext_page_reporter.reports().empty());
+    EXPECT_EQ(ext_console_count_before,
+              ext_page_scope.GetPage().GetConsoleMessageStorage().size());
+  }
 }
 
 }  // namespace blink

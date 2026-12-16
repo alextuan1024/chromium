@@ -6,6 +6,8 @@
 
 #import <UIKit/UIKit.h>
 
+#import <utility>
+
 #import "base/functional/bind.h"
 #import "base/functional/callback.h"
 #import "base/memory/ptr_util.h"
@@ -15,6 +17,7 @@
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_coordinator_factory.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_coordinator.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_impl_delegate.h"
+#import "ios/chrome/browser/overlays/ui_bundled/overlay_request_ui_state.h"
 
 namespace {
 
@@ -249,8 +252,8 @@ void OverlayPresentationContextImpl::ShowOverlayUI(
   }
   // Present the overlay UI and update the UI state.
   GetRequestUIState(request_id)
-      ->OverlayPresentionRequested(std::move(presentation_callback),
-                                   std::move(dismissal_callback));
+      ->OverlayPresentationRequested(std::move(presentation_callback),
+                                     std::move(dismissal_callback));
   SetRequest(request);
 }
 
@@ -445,6 +448,10 @@ void OverlayPresentationContextImpl::DismissPresentedUI(
 void OverlayPresentationContextImpl::OverlayUIWasDismissed() {
   DCHECK(request_id_);
   DCHECK(GetRequestUIState(request_id_)->has_callback());
+  // Re-evaluate layout in case the presented overlay VC dismissed itself
+  // (e.g., `UIAlertController` action tap or popover dismissal) without
+  // invoking `-dismissViewControllerAnimated:completion:` on the context VC.
+  [presentation_context_view_controller_.view setNeedsLayout];
   // If there is another request in the active WebState's OverlayRequestQueue,
   // executing the state's dismissal callback will trigger the presentation of
   // the next request.  If the presented request remains unchanged after calling

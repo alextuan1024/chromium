@@ -438,7 +438,7 @@ following members:
      member. See [User Counting](#user-counting).
  *   `ping_freshness`: A random 128-bit number, written into the client's
      storage alongside the next value of rd, and rotated whenever the client
-     stores a new value for rd. See [Ping Freshess](#ping-freshness). A value of
+     stores a new value for rd. See [User Counting](#user-counting). A value of
      "" (empty string) indicates that no value was available. Default: "".
 
 #### `data` Objects (Update Check Request)
@@ -581,16 +581,15 @@ that the application requires to install. It has the following members:
      Entries prefixed with a `-` (negative entries) indicate non-compatible
      hosts. Non-prefixed entries indicate compatible guests.
 
-     An application is compatible with the current architecture if:
-     * `arch` is empty, or
-     * none of the negative entries within `arch` match the current host
-       architecture exactly, and there are no non-negative entries, or
-     * one of the non-negative entries within `arch` matches the current
-       architecture, or is compatible with the current architecture (i.e., it is
-       a compatible guest for the current host). The latter is determined by
-       `::IsWow64GuestMachineSupported()` on Windows.
-       * If `::IsWow64GuestMachineSupported()` is not available, returns `true`
-         if `arch` is x86.
+     An application is not compatible with the current architecture if one of
+     the negative entries within `arch` matches the current host architecture,
+     where "x64" matches "x86_64". Otherwise, it is compatible if:
+     * there are no non-prefixed entries within `arch`, or
+     * one of the non-prefixed entries within `arch` matches the current
+       architecture, or is a compatible guest for the current host. On Windows,
+       `::IsWow64GuestMachineSupported()` determines the compatible guests. If
+       that function is not available or fails, only x86 is a compatible
+       guest.
 
      Examples:
      * `arch` == "x86".

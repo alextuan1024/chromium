@@ -156,6 +156,7 @@ class BLINK_PLATFORM_EXPORT WebURLResponse {
   void VisitHttpHeaderFields(WebHTTPHeaderVisitor*) const;
 
   void SetHasMajorCertificateErrors(bool);
+  bool HasRangeRequested() const;
   void SetHasRangeRequested(bool);
   void SetTimingAllowPassed(bool);
   bool TimingAllowPassed() const;
@@ -221,6 +222,9 @@ class BLINK_PLATFORM_EXPORT WebURLResponse {
   void SetUrlListViaServiceWorker(const std::vector<WebURL>&);
   // Returns true if the URL list is not empty.
   bool HasUrlListViaServiceWorker() const;
+  // Returns the first URL in the URL list via ServiceWorker, or an empty
+  // WebURL if the list is empty.
+  WebURL InitialUrlViaServiceWorker() const;
 
   // The cache name of the CacheStorage from where the response is served via
   // the ServiceWorker. Null if the response isn't from the CacheStorage.

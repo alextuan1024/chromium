@@ -14,9 +14,14 @@
 #include "base/synchronization/waitable_event.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/simple_test_tick_clock.h"
+#include "base/time/default_tick_clock.h"
+#include "base/time/time.h"
+#include "build/build_config.h"
 #include "net/base/net_errors.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/service_worker/service_worker_types.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_response.mojom-blink.h"
 #include "third_party/blink/public/mojom/service_worker/dispatch_fetch_event_params.mojom-blink.h"
@@ -30,13 +35,16 @@
 #include "third_party/blink/renderer/core/workers/worker_reporting_proxy.h"
 #include "third_party/blink/renderer/modules/service_worker/service_worker_thread.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
 #include "third_party/blink/renderer/platform/scheduler/public/thread_scheduler.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+#include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "v8/include/cppgc/testing.h"
 
 namespace blink {
@@ -638,8 +646,17 @@ class ServiceWorkerGlobalScopeGCTest : public ServiceWorkerGlobalScopeTest {
 // across the Oilpan hash table allocation in
 // `pending_streaming_upload_fetch_events_.insert(...)` when a garbage
 // collection is triggered on allocation (crbug.com/565681452).
+// TODO(crbug.com/586910800): Re-enable once TSan and Fuchsia timeouts are
+// fixed.
+#if defined(THREAD_SANITIZER) || BUILDFLAG(IS_FUCHSIA)
+#define MAYBE_RespondToFetchEventWithNoResponse_StreamingUploadGC \
+  DISABLED_RespondToFetchEventWithNoResponse_StreamingUploadGC
+#else
+#define MAYBE_RespondToFetchEventWithNoResponse_StreamingUploadGC \
+  RespondToFetchEventWithNoResponse_StreamingUploadGC
+#endif
 TEST_F(ServiceWorkerGlobalScopeGCTest,
-       RespondToFetchEventWithNoResponse_StreamingUploadGC) {
+       MAYBE_RespondToFetchEventWithNoResponse_StreamingUploadGC) {
   const KURL script_url("http://fake.url/");
   auto creation_params = GlobalScopeCreationParams::CreateForWorkerForTesting(
       security_origin_.get(), script_url);
@@ -750,5 +767,183 @@ TEST_F(ServiceWorkerGlobalScopeGCTest,
 
   EXPECT_EQ(1, response_callback.fallback_count());
   EXPECT_EQ(1, response_callback.request_body_count());
+}
+
+TEST_F(ServiceWorkerGlobalScopeTest,
+       PopupCapabilityDelegationLifespanAndRevocation) {
+  static_assert(kPopupCapabilityDelegationLifespan == base::Seconds(5));
+  ScopedCapabilityDelegationPopupForTest feature_enabled(true);
+
+  const KURL script_url("http://fake.url/");
+  worker_thread_->Start(GlobalScopeCreationParams::CreateForWorkerForTesting(
+                            security_origin_.get(), script_url),
+                        WorkerBackingThreadStartupData::CreateDefault(),
+                        std::make_unique<WorkerDevToolsParams>());
+
+  base::WaitableEvent completion_event;
+  PostCrossThreadTask(
+      *worker_thread_->GetWorkerBackingThread().BackingThread().GetTaskRunner(),
+      FROM_HERE,
+      CrossThreadBindOnce(&base::WaitableEvent::Signal,
+                          CrossThreadUnretained(&completion_event)));
+  completion_event.Wait();
+
+  base::RunLoop run_loop;
+  PostCrossThreadTask(
+      *worker_thread_->GetWorkerBackingThread().BackingThread().GetTaskRunner(),
+      FROM_HERE,
+      CrossThreadBindOnce(
+          [](WorkerThread* thread, base::RunLoop* run_loop_ptr) {
+            base::SimpleTestTickClock clock;
+            clock.SetNowTicks(base::TimeTicks::Now());
+            auto* global_scope =
+                To<ServiceWorkerGlobalScope>(thread->GlobalScope());
+            global_scope->SetPopupCapabilityTickClockForTesting(&clock);
+            base::ScopedClosureRunner reset_clock(blink::BindOnce(
+                &ServiceWorkerGlobalScope::
+                    SetPopupCapabilityTickClockForTesting,
+                WrapWeakPersistent(global_scope),
+                blink::Unretained(base::DefaultTickClock::GetInstance())));
+            using Kind = ServiceWorkerGlobalScope::WindowInteractionKind;
+
+            // 1. Grant 1 stays active at +4s and at the exact +5s boundary.
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/1, Kind::kNotificationClick);
+            clock.Advance(base::Seconds(4));
+            EXPECT_TRUE(global_scope->IsPopupCapabilityDelegationAllowed());
+            clock.Advance(base::Seconds(1));
+            EXPECT_TRUE(global_scope->IsPopupCapabilityDelegationAllowed());
+
+            // 2. Past the 5s popup lifespan (+5s + 1ms), popup delegation
+            // is denied, while an unconsumed grant still permits openWindow()
+            // (preserving the existing 10s window).
+            clock.Advance(base::Milliseconds(1));
+            EXPECT_FALSE(global_scope->IsPopupCapabilityDelegationAllowed());
+            EXPECT_FALSE(global_scope->ConsumePopupCapabilityDelegation());
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/1);
+
+            // 3. Consuming grant 2 for popup delegation blocks openWindow()
+            // even past +5s, and draining the grants vector fails closed while
+            // the feature is enabled (only bypassing when disabled).
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/2, Kind::kNotificationClick);
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            clock.Advance(base::Seconds(6));
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/2);
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            {
+              ScopedCapabilityDelegationPopupForTest feature_disabled(false);
+              global_scope->AllowWindowInteractionGrant(
+                  /*event_id=*/99, Kind::kNotificationClick);
+              EXPECT_FALSE(global_scope->IsPopupCapabilityDelegationAllowed());
+              EXPECT_TRUE(
+                  global_scope->ConsumeWindowInteractionForOpenWindow());
+            }
+
+            // 4. Revoking overlapping event 3 leaves event 4's grant active.
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/3, Kind::kNotificationClick);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/4, Kind::kNotificationClick);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/3);
+            EXPECT_TRUE(global_scope->IsPopupCapabilityDelegationAllowed());
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            EXPECT_FALSE(global_scope->ConsumePopupCapabilityDelegation());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/4);
+
+            // 5. Overlapping notificationclick + other window interaction
+            // event: popup delegation + 1st openWindow() succeed, 2nd
+            // openWindow() fails (no 2N + 1 bypass).
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/5, Kind::kNotificationClick);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/6, Kind::kPaymentRequest);
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/6);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/5);
+
+            // 6. Opposite order: openWindow() consumes the other window
+            // interaction event first, so the notificationclick can still
+            // delegate popup.
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/7, Kind::kNotificationClick);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/8, Kind::kPaymentRequest);
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/8);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/7);
+
+            // 7. Marking event 9 openWindow-expired prevents it from opening
+            // when a fresh event 10 arrives, without clearing event 9's
+            // popup delegation or letting event 10 open two windows.
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/9, Kind::kNotificationClick);
+            global_scope->MarkNotificationClickOpenWindowExpired(
+                /*event_id=*/9);
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            // Reset and re-test expiration with a fresh event 10:
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/9);
+
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/9, Kind::kNotificationClick);
+            global_scope->MarkNotificationClickOpenWindowExpired(
+                /*event_id=*/9);
+            clock.Advance(base::Seconds(10));
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/10, Kind::kNotificationClick);
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_FALSE(global_scope->ConsumePopupCapabilityDelegation());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/10);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/9);
+
+            // 8. PaymentRequestEvent.openWindow() consumes strictly
+            // kPaymentRequest: earlier kBackgroundFetchClick stays intact when
+            // the later kPaymentRequest completes, and a second call does not
+            // burn an overlapping kNotificationClick grant.
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/11, Kind::kBackgroundFetchClick);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/12, Kind::kPaymentRequest);
+            EXPECT_TRUE(global_scope->ConsumePaymentRequestForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/12);
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_FALSE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/11);
+
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/13, Kind::kPaymentRequest);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/14, Kind::kNotificationClick);
+            EXPECT_TRUE(global_scope->ConsumePaymentRequestForOpenWindow());
+            EXPECT_FALSE(global_scope->ConsumePaymentRequestForOpenWindow());
+            EXPECT_TRUE(global_scope->ConsumePopupCapabilityDelegation());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/14);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/13);
+
+            // 9. clients.openWindow() prefers least-capable grants first
+            // (kBackgroundFetchClick before kPaymentRequest).
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/15, Kind::kPaymentRequest);
+            global_scope->AllowWindowInteractionGrant(
+                /*event_id=*/16, Kind::kBackgroundFetchClick);
+            EXPECT_TRUE(global_scope->ConsumeWindowInteractionForOpenWindow());
+            EXPECT_TRUE(global_scope->ConsumePaymentRequestForOpenWindow());
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/16);
+            global_scope->RevokeWindowInteractionGrant(/*event_id=*/15);
+
+            run_loop_ptr->Quit();
+          },
+          CrossThreadUnretained(worker_thread_.get()),
+          CrossThreadUnretained(&run_loop)));
+
+  run_loop.Run();
 }
 }  // namespace blink

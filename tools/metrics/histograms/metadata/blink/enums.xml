@@ -74,20 +74,6 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//third_party/blink/renderer/platform/graphics/canvas_hibernation_handler.h:CanvasHibernationEvent) -->
 
-<enum name="CanvasResourceProviderType">
-  <int value="0" label="Texture"/>
-  <int value="1" label="Bitmap"/>
-  <int value="2" label="Shared Bitmap"/>
-  <int value="3" label="Texture Gpu Memory Buffer"/>
-  <int value="4" label="Bitmap Gpu Memory Buffer"/>
-  <int value="5" label="Shared Image"/>
-  <int value="6" label="Direct Gpu Memory Buffer"/>
-  <int value="7" label="Passthrough"/>
-  <int value="8" label="Swap Chain"/>
-  <int value="9" label="Deprecated"/>
-  <int value="10" label="External Bitmap"/>
-</enum>
-
 <!-- LINT.IfChange(CapabilityElementGeolocationAccuracyMode) -->
 
 <enum name="CapabilityElementGeolocationAccuracyMode">
@@ -4505,8 +4491,9 @@ Called by update_use_counter_feature_enum.py.-->
   <int value="3951" label="TextShadowInHighlightPseudo"/>
   <int value="3952" label="TextShadowNotNoneInHighlightPseudo"/>
   <int value="3953" label="SameSiteNoneRequired"/>
-  <int value="3954" label="SameSiteNoneIncludedBySamePartyTopResource"/>
-  <int value="3955" label="SameSiteNoneIncludedBySamePartyAncestors"/>
+  <int value="3954"
+      label="OBSOLETE_SameSiteNoneIncludedBySamePartyTopResource"/>
+  <int value="3955" label="OBSOLETE_SameSiteNoneIncludedBySamePartyAncestors"/>
   <int value="3956" label="SameSiteNoneIncludedBySameSiteLax"/>
   <int value="3957" label="SameSiteNoneIncludedBySameSiteStrict"/>
   <int value="3958"
@@ -6069,7 +6056,7 @@ Called by update_use_counter_feature_enum.py.-->
   <int value="5339" label="WebAppManifestIcons"/>
   <int value="5340" label="WebAppManifestScreenshots"/>
   <int value="5341" label="WebAppManifestScope"/>
-  <int value="5342" label="WebAppManifestLockScreen"/>
+  <int value="5342" label="OBSOLETE_WebAppManifestLockScreen"/>
   <int value="5343" label="WebAppManifestNoteTaking"/>
   <int value="5344" label="WebAppManifestPermissionsPolicy"/>
   <int value="5345" label="WebAppManifestPrefer_Related_Applications"/>
@@ -6947,6 +6934,26 @@ Called by update_use_counter_feature_enum.py.-->
   <int value="6159" label="WindowFeaturesAttribute"/>
   <int value="6160" label="LanguageModel_Create_ThinkingEffort"/>
   <int value="6161" label="LanguageModel_Prompt_ThinkingEffort"/>
+  <int value="6162" label="DeclarativeShadowDomRejectedByDocumentOpen"/>
+  <int value="6163" label="MediaElementPlayingWhileContentVisibilityHidden"/>
+  <int value="6164" label="JSSelfProfilingInDedicatedWorker"/>
+  <int value="6165" label="HTMLAlignAttributeNonSpecListedElement"/>
+  <int value="6166" label="AudioVideoTracks"/>
+  <int value="6167" label="V8WasmWideArithmetic"/>
+  <int value="6168" label="SplitTabRequestNotGranted"/>
+  <int value="6169" label="PrefersBoldTextMediaFeature"/>
+  <int value="6170" label="CapabilityDelegationOfPopup"/>
+  <int value="6171" label="CSPEmbeddedEnforcementTrustedTypes"/>
+  <int value="6172" label="ToolManagerRegisterTool"/>
+  <int value="6173" label="SVGUseShadowTreeInlineEventHandler"/>
+  <int value="6174" label="SVGUseShadowTreeEventListener"/>
+  <int value="6175" label="SubmitEventSubmitterReadAfterShadowDispatch"/>
+  <int value="6176" label="V8RTCPeerConnection_GenerateCertificate_Method"/>
+  <int value="6177" label="ContainerTimingAttributeOnBodyOrHtml"/>
+  <int value="6178" label="LinkRelStyleSheetImport"/>
+  <int value="6179" label="HTMLFrameElementSrcdoc"/>
+  <int value="6180" label="ToolSourceCreated"/>
+  <int value="6181" label="MediaElementAudioSourceWithEncryptedMedia"/>
 </enum>
 
 <!-- LINT.ThenChange(//third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom:WebFeature) -->
@@ -7109,6 +7116,7 @@ Called by update_permissions_policy_enum.py.-->
   <int value="149" label="PublicKeyCredentialsRemoteClientDataJson"/>
   <int value="150" label="UnboundedElement"/>
   <int value="151" label="SemanticEmbedder"/>
+  <int value="152" label="CrossOriginStorage"/>
 </enum>
 
 <!-- LINT.IfChange(FedCmAccountChooserResult) -->
@@ -7191,7 +7199,7 @@ Called by update_permissions_policy_enum.py.-->
   <int value="8" label="Segmentation platform (obsolete)"/>
 </enum>
 
-<!-- LINT.ThenChange(//content/public/browser/webid/identity_request_dialog_controller.h:DismissReason) -->
+<!-- LINT.ThenChange(//content/public/browser/webid/dialog_controller.h:DismissReason) -->
 
 <!-- LINT.IfChange(FedCmClosePopupWindowReason) -->
 
@@ -7685,7 +7693,7 @@ Called by update_permissions_policy_enum.py.-->
   <int value="3" label="User signed in"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/browser/ui/webid/identity_dialog_controller.h:UserAction) -->
+<!-- LINT.ThenChange(//chrome/browser/ui/webid/ui_feedback_tracker.h:UserAction) -->
 
 <!-- LINT.IfChange(FedCmUserInfoStatus) -->
 
@@ -7743,14 +7751,6 @@ Called by update_permissions_policy_enum.py.-->
 </enum>
 
 <!-- LINT.ThenChange(//third_party/blink/renderer/core/loader/cookie_jar.h:FirstCookieRequest) -->
-
-<enum name="ImageSelectionRetrievalOutcome">
-  <int value="0" label="Cached image node was successfully retrieved."/>
-  <int value="1" label="Cached image node was not found."/>
-  <int value="2"
-      label="Specified frame was different from the cached node so the image
-             was not retrieved."/>
-</enum>
 
 <!-- LINT.IfChange(InlineScriptCacheFetchResult) -->
 
@@ -9317,7 +9317,7 @@ Called by update_use_counter_feature_enum.py.-->
   <int value="304" label="AppShareTargets"/>
   <int value="305" label="AppShortcuts"/>
   <int value="306" label="Fetchlater"/>
-  <int value="307" label="DRAFT_WasmBranchHinting"/>
+  <int value="307" label="WasmBranchHinting"/>
   <int value="308" label="ExplicitResourceManagement"/>
   <int value="309" label="AppLaunchHandler"/>
   <int value="310" label="Function"/>
@@ -9469,6 +9469,38 @@ Called by update_use_counter_feature_enum.py.-->
       label="SameSiteCookieInclusionChangedByCrossSiteRedirectNoInitiator"/>
   <int value="456" label="DRAFT_GeolocationAccuracyModeApproximate"/>
   <int value="457" label="DRAFT_InputCheckboxDefaultIndeterminate"/>
+  <int value="458" label="AudioVideoTracks"/>
+  <int value="459" label="AbortsignalTimeout"/>
+  <int value="460" label="LightDarkImage"/>
+  <int value="461" label="Alpha"/>
+  <int value="462" label="Createimagebitmap"/>
+  <int value="463" label="LoadingLazy"/>
+  <int value="464" label="Modulepreload"/>
+  <int value="465" label="PreloadingResponsiveImages"/>
+  <int value="466" label="StorageManager"/>
+  <int value="467" label="UserActivation"/>
+  <int value="468" label="Zoom"/>
+  <int value="469" label="Arianotify"/>
+  <int value="470" label="BaselineShift"/>
+  <int value="471" label="Devicepixelratio"/>
+  <int value="472" label="OpenPseudo"/>
+  <int value="473" label="OverflowAnchor"/>
+  <int value="474" label="SharedWorkers"/>
+  <int value="475" label="WasmJspi"/>
+  <int value="476" label="ProgressFunction"/>
+  <int value="477" label="SiblingCount"/>
+  <int value="478" label="SwitchControl"/>
+  <int value="479" label="IteratorConcat"/>
+  <int value="480" label="MathSumPrecise"/>
+  <int value="481" label="AnimationsCssAnimationAccessors"/>
+  <int value="482" label="RectXywh"/>
+  <int value="483" label="ShapeFunction"/>
+  <int value="484" label="CrispEdges"/>
+  <int value="485" label="ToggleeventSource"/>
+  <int value="486" label="TextDecorationSkipInkAll"/>
+  <int value="487" label="TextIndentEachLine"/>
+  <int value="488" label="TextIndentHanging"/>
+  <int value="489" label="Autocorrect"/>
 </enum>
 
 <!-- LINT.ThenChange(//third_party/blink/public/mojom/use_counter/metrics/webdx_feature.mojom:WebDXFeature) -->

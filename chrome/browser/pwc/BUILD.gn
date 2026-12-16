@@ -40,6 +40,7 @@ source_set("pwc") {
   deps = [
     "//chrome/browser:bad_message",
     "//components/back_forward_cache",
+    "//ui/gfx/geometry",
   ]
 }
 
@@ -63,6 +64,7 @@ source_set("unit_tests") {
     "//content/test:test_support",
     "//testing/gtest",
     "//third_party/blink/public/common",
+    "//ui/gfx/geometry",
     "//url",
   ]
 }
@@ -78,8 +80,11 @@ source_set("browser_tests") {
     ":mojo_bindings",
     ":pwc",
     "//base/test:test_support",
+    "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/test:test_support",
     "//components/back_forward_cache",
+    "//components/content_settings/core/browser",
+    "//components/content_settings/core/common",
     "//content/public/browser",
     "//content/test:test_support",
     "//mojo/public/cpp/bindings",

@@ -4,15 +4,30 @@
 
 #include "components/optimization_guide/core/model_execution/android/model_broker_android.h"
 
+#include <stdint.h>
+
 #include <memory>
 #include <optional>
 #include <utility>
 
-#include "base/task/current_thread.h"
+#include "base/callback_list.h"
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "base/types/expected.h"
 #include "components/optimization_guide/core/model_execution/android/android_manifest.h"
 #include "components/optimization_guide/core/model_execution/configs/summarize_solution_config.h"
+#include "components/optimization_guide/core/model_execution/manifest_provider.h"
+#include "components/optimization_guide/core/model_execution/model_broker_client.h"
+#include "components/optimization_guide/core/model_execution/on_device_capability.h"
 #include "components/optimization_guide/core/model_execution/on_device_features.h"
 #include "components/optimization_guide/core/model_execution/on_device_model_download_progress_manager.h"
 #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
@@ -24,17 +39,37 @@
 #include "components/optimization_guide/core/model_execution/test/response_holder.h"
 #include "components/optimization_guide/core/model_execution/usage_tracker.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
+#include "components/optimization_guide/proto/android_solution_config.pb.h"
 #include "components/optimization_guide/proto/feature_configs.pb.h"
+#include "components/optimization_guide/proto/manifest.pb.h"
 #include "components/optimization_guide/proto/model_execution.pb.h"
-#include "components/optimization_guide/public/mojom/model_broker.mojom-shared.h"
+#include "components/optimization_guide/proto/model_quality_metadata.pb.h"
+#include "components/optimization_guide/proto/on_device_model_execution_config.pb.h"
+#include "components/optimization_guide/public/mojom/model_broker.mojom.h"
+#include "mojo/public/cpp/base/proto_wrapper.h"
+#include "services/on_device_model/android/model_downloader_android.h"
+#include "services/on_device_model/on_device_model_mojom_impl.h"
+#include "services/on_device_model/public/cpp/capabilities.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace optimization_guide {
 
 namespace {
 
-using BaseModelSpec = on_device_model::ModelDownloaderAndroid::BaseModelSpec;
 using ModelStatus = on_device_model::ModelDownloaderAndroid::ModelStatus;
+
+class FakeManifestProvider : public ManifestProvider {
+ public:
+  base::CallbackListSubscription ListenForManifestReady(
+      ReadyCallback callback) override {
+    return callbacks_.Add(std::move(callback));
+  }
+  void Notify(const base::FilePath& directory) { callbacks_.Notify(directory); }
+  bool HasSubscribers() const { return !callbacks_.empty(); }
+
+ private:
+  base::RepeatingCallbackList<void(base::FilePath)> callbacks_;
+};
 
 proto::OnDeviceModelExecutionFeatureConfig UnsafeFeatureConfig(
     mojom::OnDeviceFeature feature) {
@@ -65,6 +100,15 @@ std::unique_ptr<FakeAndroidManifestAsset> MakeSummarizerManifestAsset(
   return asset;
 }
 
+void SimulateModelDownload(FakeModelBrokerAndroid& broker,
+                           mojom::OnDeviceFeature feature,
+                           const on_device_model::AICoreModelSpec& spec) {
+  // Resetting the request causes the next request to start a new download.
+  broker.broker().SetUseCaseRequested(ToUseCaseName(feature), false);
+  broker.broker().SetUseCaseRequested(ToUseCaseName(feature), true);
+  broker.java_helper().TriggerDownloaderOnAvailable(spec.name, spec.version);
+}
+
 class ModelBrokerAndroidFeatureDisabledList {
  public:
   ModelBrokerAndroidFeatureDisabledList() {
@@ -74,25 +118,6 @@ class ModelBrokerAndroidFeatureDisabledList {
             });
   }
   ~ModelBrokerAndroidFeatureDisabledList() = default;
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-class RequirePersistentModeForScamDetectionEnabledFeatureList {
- public:
-  RequirePersistentModeForScamDetectionEnabledFeatureList() {
-    feature_list_.InitWithFeaturesAndParameters(
-        {
-            {features::kOptimizationGuideModelExecution, {}},
-            {features::kAICorePrompt, {}},
-            {features::kAICoreScamDetection, {}},
-            {features::kAICoreTest, {}},
-            {features::kRequirePersistentModeForScamDetection, {}},
-        },
-        {});
-  }
-  ~RequirePersistentModeForScamDetectionEnabledFeatureList() = default;
 
  private:
   base::test::ScopedFeatureList feature_list_;
@@ -114,29 +139,37 @@ class ModelBrokerAndroidTest : public testing::Test {
         MakeFeatureManifestAsset(mojom::OnDeviceFeature::kTest));
   }
 
-  void InstallScamDetectionFeatureConfig() {
-    fake_broker_.UpdateManifest(
-        MakeFeatureManifestAsset(mojom::OnDeviceFeature::kScamDetection));
-  }
-
+  // Requests a session for `feature` and completes the pending model download.
+  // Returns the session, or null after adding a test failure if any step fails.
   std::unique_ptr<OnDeviceSession> DownloadModelAndCreateSession(
       ModelBrokerClient& client,
       mojom::OnDeviceFeature feature) {
     base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
     client.CreateSession(feature, SessionConfigParams{}, future.GetCallback());
-    base::test::RunUntil([&]() {
-      return client.GetSubscriber(feature).unavailable_reason() ==
-             mojom::ModelUnavailableReason::kPendingAssets;
-    });
+    if (!base::test::RunUntil([&]() {
+          return client.GetSubscriber(feature).unavailable_reason() ==
+                 mojom::ModelUnavailableReason::kPendingAssets;
+        })) {
+      ADD_FAILURE() << "Timed out waiting for kPendingAssets for " << feature;
+      return nullptr;
+    }
     fake_broker_.java_helper().TriggerDownloaderOnAvailable(spec_.name,
                                                             spec_.version);
-    return future.Take();
+    if (!future.Wait()) {
+      ADD_FAILURE() << "Timed out waiting for the session for " << feature;
+      return nullptr;
+    }
+    std::unique_ptr<OnDeviceSession> session = future.Take();
+    if (!session) {
+      ADD_FAILURE() << "Failed to create the session for " << feature;
+    }
+    return session;
   }
 
  protected:
   base::test::TaskEnvironment task_environment_{
       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
-  BaseModelSpec spec_{.name = "Test", .version = "0.0.1"};
+  on_device_model::AICoreModelSpec spec_{.name = "Test", .version = "0.0.1"};
   FakeModelBrokerAndroid fake_broker_{{
       .base_model_spec = spec_,
       .preinstall_base_model = false,
@@ -150,33 +183,15 @@ TEST_F(ModelBrokerAndroidTest, RequirePersistentModeForTest) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
 
   fake_broker_.java_helper().VerifyDownloaderParams(
       proto::ModelExecutionFeature::MODEL_EXECUTION_FEATURE_TEST,
       /*require_persistent_mode=*/true);
-}
-
-TEST_F(ModelBrokerAndroidTest, DoesNotRequirePersistentModeForScamDetection) {
-  InstallScamDetectionFeatureConfig();
-  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
-
-  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
-  client.CreateSession(mojom::OnDeviceFeature::kScamDetection,
-                       SessionConfigParams{}, future.GetCallback());
-  base::test::RunUntil([&]() {
-    return client.GetSubscriber(mojom::OnDeviceFeature::kScamDetection)
-               .unavailable_reason() ==
-           mojom::ModelUnavailableReason::kPendingAssets;
-  });
-
-  fake_broker_.java_helper().VerifyDownloaderParams(
-      proto::ModelExecutionFeature::MODEL_EXECUTION_FEATURE_SCAM_DETECTION,
-      /*require_persistent_mode=*/false);
 }
 
 // Verify that when requesting a session while assets are still pending, the
@@ -187,17 +202,29 @@ TEST_F(ModelBrokerAndroidTest, PendingClient) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
   EXPECT_FALSE(future.IsReady());
   EXPECT_TRUE(client.HasSubscriber(mojom::OnDeviceFeature::kTest));
 }
 
+class ExampleProtoModelBrokerAndroidTest : public ModelBrokerAndroidTest {
+ public:
+  void SetUp() override {
+#if defined(OFFICIAL_BUILD)
+    GTEST_SKIP() << "ExampleForTesting proto descriptors are omitted in "
+                    "official builds.";
+#else
+    ModelBrokerAndroidTest::SetUp();
+#endif
+  }
+};
+
 // Verify that CreateSession and ExecuteModel works when the download succeeds.
-TEST_F(ModelBrokerAndroidTest, ExecuteModel) {
+TEST_F(ExampleProtoModelBrokerAndroidTest, ExecuteModel) {
   InstallTestFeatureConfig();
   ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
 
@@ -235,7 +262,7 @@ TEST_F(ModelBrokerAndroidTest, ExecuteModel) {
 }
 
 // Verify that ExecuteModel succeeds after the model is disconnected.
-TEST_F(ModelBrokerAndroidTest, ExecuteModelAfterModelDisconnected) {
+TEST_F(ExampleProtoModelBrokerAndroidTest, ExecuteModelAfterModelDisconnected) {
   InstallTestFeatureConfig();
   ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
 
@@ -270,19 +297,19 @@ TEST_F(ModelBrokerAndroidTest, DownloadFailure) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
   fake_broker_.java_helper().TriggerDownloaderOnUnavailable(
       on_device_model::ModelDownloaderAndroid::DownloadFailureReason::
           kUnknownError);
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kNotSupported;
-  });
+  }));
   EXPECT_EQ(future.Get(), nullptr);
 }
 
@@ -297,20 +324,43 @@ TEST_F(ModelBrokerAndroidTest, EnterprisePolicyDisallowsModel) {
   InstallTestFeatureConfig();
   ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
 
-  base::test::TestFuture<std::optional<mojom::ModelUnavailableReason>,
-                         std::optional<mojom::ModelNotSupportedDetailedReason>>
-      can_create_future;
-  client.GetSubscriber(mojom::OnDeviceFeature::kTest)
-      .CanCreateSession({}, can_create_future.GetCallback());
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> can_create_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                           can_create_future.GetCallback());
 
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
   EXPECT_EQ(can_create_future.Get(),
-            std::make_tuple(
+            mojom::ModelUnavailableInfo::New(
                 mojom::ModelUnavailableReason::kNotSupported,
                 mojom::ModelNotSupportedDetailedReason::kFeatureNotEnabled));
   EXPECT_EQ(future.Get(), nullptr);
+}
+
+// Verify that CheckAvailability evaluates solution and AICore capabilities once
+// a solution is ready.
+TEST_F(ModelBrokerAndroidTest, CheckAvailabilityCapabilities) {
+  InstallTestFeatureConfig();
+  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
+  ASSERT_TRUE(
+      DownloadModelAndCreateSession(client, mojom::OnDeviceFeature::kTest));
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> image_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest,
+                           {on_device_model::CapabilityFlags::kImageInput},
+                           image_future.GetCallback());
+  EXPECT_FALSE(image_future.Get());
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> audio_future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest,
+                           {on_device_model::CapabilityFlags::kAudioInput},
+                           audio_future.GetCallback());
+  EXPECT_EQ(audio_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kNotSupported,
+                mojom::ModelNotSupportedDetailedReason::
+                    kModelAdaptationNotAvailable));
 }
 
 // Verify that model download is triggered for a feature that has recently
@@ -343,11 +393,11 @@ TEST_F(ModelBrokerAndroidTest, DownloadProgressObserver) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
 
   // Trigger download progress — observer1 should receive the normalized update.
   fake_broker_.java_helper().TriggerDownloaderOnDownloadProgress(500, 1000);
@@ -431,20 +481,21 @@ TEST_F(ModelBrokerAndroidTest, FailedManifestLoadPreservesCurrentSolution) {
   auto original_client = subscriber.client()->GetWeakPtr();
 
   fake_broker_.broker().OnManifestLoaded(
-      base::unexpected(AndroidManifest::ParseError::kInvalidConfig));
+      base::unexpected(AndroidManifest::LoadResult::kParseFailed));
 
   // Verify the existing session still works.
   base::test::TestFuture<std::optional<uint32_t>> token_count;
   session->GetSizeInTokens("input", token_count.GetCallback());
   ASSERT_EQ(token_count.Get(), 5u);
   ASSERT_TRUE(original_client);
-  ASSERT_TRUE(subscriber.client().has_value());
+  ASSERT_TRUE(subscriber.client());
   EXPECT_EQ(subscriber.client()->GetWeakPtr().get(), original_client.get());
   EXPECT_EQ(subscriber.client()->token_limits().max_execute_tokens,
             kAndroidMaxExecuteTokens);
 }
 
-TEST_F(ModelBrokerAndroidTest, ComponentConfigReplacesBuiltinForNewSessions) {
+TEST_F(ExampleProtoModelBrokerAndroidTest,
+       ComponentConfigReplacesBuiltinForNewSessions) {
   constexpr uint32_t kComponentMaxExecuteTokens = 1234;
 
   ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
@@ -454,6 +505,8 @@ TEST_F(ModelBrokerAndroidTest, ComponentConfigReplacesBuiltinForNewSessions) {
   EXPECT_EQ(builtin_session->GetTokenLimits().max_execute_tokens,
             kAndroidMaxExecuteTokens);
   auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kSummarize);
+  base::WeakPtr<ModelClient> old_client = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(old_client);
 
   fake_broker_.UpdateManifest(
       MakeSummarizerManifestAsset(kComponentMaxExecuteTokens));
@@ -461,7 +514,7 @@ TEST_F(ModelBrokerAndroidTest, ComponentConfigReplacesBuiltinForNewSessions) {
   // Wait for the replacement to reach the subscriber through Mojo. Its token
   // limit distinguishes the component config from the previous built-in config.
   ASSERT_TRUE(base::test::RunUntil([&]() {
-    return subscriber.client().has_value() &&
+    return !old_client && subscriber.client() &&
            subscriber.client()->token_limits().max_execute_tokens ==
                kComponentMaxExecuteTokens;
   }));
@@ -515,7 +568,7 @@ TEST_F(ModelBrokerAndroidTest,
                            std::move(config));
   fake_broker_.UpdateManifest(std::move(asset));
   ASSERT_TRUE(base::test::RunUntil([&]() {
-    return subscriber.client().has_value() &&
+    return !old_client && subscriber.client() &&
            subscriber.client()->token_limits().max_execute_tokens ==
                kAndroidMaxExecuteTokens;
   }));
@@ -528,6 +581,84 @@ TEST_F(ModelBrokerAndroidTest,
   ASSERT_TRUE(builtin_session);
   EXPECT_EQ(builtin_session->GetTokenLimits().max_execute_tokens,
             kAndroidMaxExecuteTokens);
+}
+
+TEST_F(ExampleProtoModelBrokerAndroidTest, ModelSpecChangesRefreshSolution) {
+  InstallTestFeatureConfig();
+  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
+  auto session =
+      DownloadModelAndCreateSession(client, mojom::OnDeviceFeature::kTest);
+  ASSERT_TRUE(session);
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kTest);
+  ASSERT_TRUE(subscriber.client());
+  auto original_client = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(original_client);
+
+  // A new name invalidates the old solution even when the version is the same.
+  SimulateModelDownload(fake_broker_, mojom::OnDeviceFeature::kTest,
+                        {.name = "new-model", .version = spec_.version});
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !original_client && subscriber.client() &&
+           subscriber.client()->GetWeakPtr();
+  }));
+  proto::ExampleForTestingRequest request;
+  request.set_string_value("input");
+  ResponseHolder stale_response;
+  session->ExecuteModel(request, stale_response.GetStreamingCallback());
+  EXPECT_FALSE(stale_response.GetFinalStatus());
+  EXPECT_EQ(stale_response.error(), OnDeviceError::kGenericFailure);
+
+  auto updated_client = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(updated_client);
+  // A version change for the same name also refreshes the solution.
+  SimulateModelDownload(fake_broker_, mojom::OnDeviceFeature::kTest,
+                        {.name = "new-model", .version = "2"});
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !updated_client && subscriber.client() &&
+           subscriber.client()->GetWeakPtr();
+  }));
+
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> replacement;
+  client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
+                       replacement.GetCallback());
+  session = replacement.Take();
+  ASSERT_TRUE(session);
+  ResponseHolder response;
+  session->ExecuteModel(request, response.GetStreamingCallback());
+  ASSERT_TRUE(response.GetFinalStatus());
+  ASSERT_TRUE(response.model_execution_info());
+  const auto& metadata = response.model_execution_info()
+                             ->on_device_model_execution_info()
+                             .model_versions()
+                             .on_device_model_service_version()
+                             .on_device_base_model_metadata();
+  EXPECT_EQ(metadata.base_model_name(), "new-model");
+  EXPECT_EQ(metadata.base_model_version(), "2");
+}
+
+TEST_F(ModelBrokerAndroidTest, UnchangedModelSpecPreservesSolution) {
+  InstallTestFeatureConfig();
+  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
+  auto session =
+      DownloadModelAndCreateSession(client, mojom::OnDeviceFeature::kTest);
+  ASSERT_TRUE(session);
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kTest);
+  ASSERT_TRUE(subscriber.client());
+  auto original_client = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(original_client);
+
+  SimulateModelDownload(fake_broker_, mojom::OnDeviceFeature::kTest, spec_);
+  // The fake reports the model synchronously. A new session through the
+  // original client requires its solution to remain connected, otherwise the
+  // new session would fail.
+  ASSERT_TRUE(original_client);
+  auto new_session =
+      original_client->CreateSession(SessionConfigParams{}, nullptr);
+  ASSERT_TRUE(new_session);
+  base::test::TestFuture<std::optional<uint32_t>> token_count;
+  new_session->GetSizeInTokens("input", token_count.GetCallback());
+  EXPECT_EQ(token_count.Get(), 5u);
+  EXPECT_TRUE(original_client);
 }
 
 TEST_F(ModelBrokerAndroidTest, ProvidesSummarizerFeatureRoutingConfig) {
@@ -566,11 +697,11 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, ModelStatusUnavailable) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kNotSupported;
-  });
+  }));
   EXPECT_EQ(future.Get(), nullptr);
 }
 
@@ -585,11 +716,11 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, ModelStatusDownloading) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
   EXPECT_FALSE(future.IsReady());
 }
 
@@ -604,12 +735,61 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, ModelStatusDownloadable) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingUsage;
-  });
+  }));
   EXPECT_FALSE(future.IsReady());
+}
+
+// Verify that CheckAvailability returns kPendingUsage for a downloadable model
+// without creating a persistent subscriber.
+TEST_F(ModelBrokerAndroidStatusCheckTest,
+       CheckAvailabilityDownloadableDoesNotCreateSubscriber) {
+  fake_broker_.java_helper().settings().SetDefaultStatusCheckResult(
+      ModelStatus::kDownloadable);
+  InstallTestFeatureConfig();
+  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
+  EXPECT_FALSE(client.HasSubscriber(mojom::OnDeviceFeature::kTest));
+
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                           future.GetCallback());
+  EXPECT_EQ(future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
+  EXPECT_FALSE(client.HasSubscriber(mojom::OnDeviceFeature::kTest));
+}
+
+// Verify that destroying ModelBrokerAndroid while CheckAvailability is queued
+// in BrokerInit closes Mojo receivers before dropping pending callbacks.
+TEST(ModelBrokerAndroidTeardownTest,
+     BrokerDestructionWithQueuedCheckAvailability) {
+  base::test::TaskEnvironment task_environment{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  std::optional<FakeModelBrokerAndroid> fake_broker;
+  fake_broker.emplace(FakeModelBrokerAndroid::Options{
+      .preinstall_base_model = false,
+  });
+  fake_broker->java_helper().settings().SetDefaultStatusCheckResult(
+      std::nullopt);
+  fake_broker->UpdateManifest(
+      MakeFeatureManifestAsset(mojom::OnDeviceFeature::kTest));
+
+  ModelBrokerClient client(fake_broker->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<mojom::ModelUnavailableInfoPtr> future;
+  client.CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                           future.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return fake_broker->java_helper().GetStatusCheckerCount() == 2;
+  }));
+  EXPECT_FALSE(future.IsReady());
+
+  fake_broker.reset();
+  EXPECT_EQ(future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kNotSupported, std::nullopt));
 }
 
 // Verify that when model status is kApiNotAvailable (e.g., Chrome-branded
@@ -625,11 +805,11 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, ModelStatusApiNotAvailable) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
   EXPECT_FALSE(future.IsReady());
 }
 
@@ -647,12 +827,12 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, BarrierWaitsForAllStatusChecks) {
                        future.GetCallback());
 
   // CheckModelStatus creates one status checker per unique AICore
-  // feature. With kAICorePrompt and kScamDetection enabled plus kAICoreTest
-  // enabled in the test feature list, the unique AICore features are: PROMPT
-  // (covers kPromptApi, kSummarize), SCAM_DETECTION (kScamDetection), and TEST.
-  base::test::RunUntil([&]() {
-    return fake_broker_.java_helper().GetStatusCheckerCount() == 3;
-  });
+  // feature. With kAICorePrompt and kAICoreTest enabled in the test feature
+  // list, the unique AICore features are: PROMPT (covers kPromptApi,
+  // kSummarize) and TEST.
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return fake_broker_.java_helper().GetStatusCheckerCount() == 2;
+  }));
 
   // Complete status checks for all AICore features. The barrier fires,
   // solutions are updated, and the subscriber for kTest feature is added.
@@ -661,12 +841,49 @@ TEST_F(ModelBrokerAndroidStatusCheckTest, BarrierWaitsForAllStatusChecks) {
 
   // All status checkers should have been destroyed after completion.
   EXPECT_EQ(fake_broker_.java_helper().GetStatusCheckerCount(), 0);
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kPendingAssets;
-  });
+  }));
   EXPECT_FALSE(future.IsReady());
+}
+
+TEST_F(ModelBrokerAndroidStatusCheckTest,
+       RecordsConsumerWaitLatencyForStatusCheck) {
+  constexpr char kHistogram[] =
+      "OptimizationGuide.OnDeviceModel.ModelBrokerConsumerWaitLatency";
+  fake_broker_.java_helper().settings().SetDefaultStatusCheckResult(
+      std::nullopt);
+  InstallTestFeatureConfig();
+  base::HistogramTester histogram_tester;
+  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
+
+  // Idle time before the first consumer request must not be counted.
+  task_environment_.FastForwardBy(base::Seconds(10));
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
+  client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
+                       future.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return fake_broker_.java_helper().GetStatusCheckerCount() == 2;
+  }));
+
+  task_environment_.FastForwardBy(base::Seconds(7));
+  fake_broker_.java_helper().TriggerAllDownloadersOnStatusCheckResult(
+      ModelStatus::kAvailable);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
+               .unavailable_reason() ==
+           mojom::ModelUnavailableReason::kPendingAssets;
+  }));
+
+  histogram_tester.ExpectUniqueTimeSample(kHistogram, base::Seconds(7), 1);
+
+  // Subsequent consumer requests do not emit another sample.
+  base::test::TestFuture<std::optional<mojo_base::ProtoWrapper>> config_future;
+  client.GetConfig(mojom::OnDeviceFeature::kTest, config_future.GetCallback());
+  ASSERT_TRUE(config_future.Wait());
+  histogram_tester.ExpectTotalCount(kHistogram, 1);
 }
 
 TEST_F(ModelBrokerAndroidStatusCheckTest,
@@ -681,38 +898,9 @@ TEST_F(ModelBrokerAndroidStatusCheckTest,
   fake_broker_.java_helper().TriggerDownloaderOnAvailable(spec_.name,
                                                           spec_.version);
 
-  // The returned BaseModelSpec makes the summarize solution available.
-  EXPECT_TRUE(base::test::RunUntil(
+  // The returned AICoreModelSpec makes the summarize solution available.
+  ASSERT_TRUE(base::test::RunUntil(
       [&]() { return !subscriber.unavailable_reason().has_value(); }));
-}
-
-class ModelBrokerAndroidRequirePersistentModeEnabledTest
-    : public ModelBrokerAndroidTest {
- public:
-  ModelBrokerAndroidRequirePersistentModeEnabledTest() = default;
-  ~ModelBrokerAndroidRequirePersistentModeEnabledTest() override = default;
-
- private:
-  RequirePersistentModeForScamDetectionEnabledFeatureList feature_list_;
-};
-
-TEST_F(ModelBrokerAndroidRequirePersistentModeEnabledTest,
-       RequirePersistentModeForScamDetection) {
-  InstallScamDetectionFeatureConfig();
-  ModelBrokerClient client(fake_broker_.BindAndPassRemote(), nullptr);
-
-  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
-  client.CreateSession(mojom::OnDeviceFeature::kScamDetection,
-                       SessionConfigParams{}, future.GetCallback());
-  base::test::RunUntil([&]() {
-    return client.GetSubscriber(mojom::OnDeviceFeature::kScamDetection)
-               .unavailable_reason() ==
-           mojom::ModelUnavailableReason::kPendingAssets;
-  });
-
-  fake_broker_.java_helper().VerifyDownloaderParams(
-      proto::ModelExecutionFeature::MODEL_EXECUTION_FEATURE_SCAM_DETECTION,
-      /*require_persistent_mode=*/true);
 }
 
 class ModelBrokerAndroidFeatureDisabledTest : public ModelBrokerAndroidTest {
@@ -731,12 +919,362 @@ TEST_F(ModelBrokerAndroidFeatureDisabledTest, FeatureDisabled) {
   base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
   client.CreateSession(mojom::OnDeviceFeature::kTest, SessionConfigParams{},
                        future.GetCallback());
-  base::test::RunUntil([&]() {
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     return client.GetSubscriber(mojom::OnDeviceFeature::kTest)
                .unavailable_reason() ==
            mojom::ModelUnavailableReason::kNotSupported;
-  });
+  }));
   EXPECT_EQ(future.Get(), nullptr);
+}
+
+class ModelBrokerAndroidManifestTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(directory_.CreateUniqueTempDir());
+    auto provider = std::make_unique<FakeManifestProvider>();
+    provider_ = provider.get();
+    broker_ = std::make_unique<FakeModelBrokerAndroid>(
+        FakeModelBrokerAndroid::Options{}, std::move(provider));
+    broker_->java_helper().settings().SetDefaultStatusCheckResult(
+        on_device_model::ModelDownloaderAndroid::ModelStatus::kApiNotAvailable);
+  }
+
+  void TearDown() override {
+    provider_ = nullptr;
+    broker_.reset();
+  }
+
+  // Creates a valid Summarizer config with the given token limit.
+  proto::AndroidSolutionConfig MakeConfig(uint32_t limit) {
+    proto::AndroidSolutionConfig config;
+    *config.mutable_solution_config() = BuildAndroidSummarizeSolutionConfig();
+    config.mutable_solution_config()
+        ->mutable_feature()
+        ->mutable_input_config()
+        ->set_max_execute_tokens(limit);
+    return config;
+  }
+
+  // Writes a component config and notifies the broker of its directory.
+  void DeliverManifest(uint32_t limit) {
+    proto::AndroidSolutionConfig config = MakeConfig(limit);
+    ASSERT_TRUE(base::WriteFile(
+        directory_.GetPath().Append(kAndroidSummarizerConfigFileName),
+        config.SerializeAsString()));
+    provider_->Notify(directory_.GetPath());
+  }
+
+  // The barrier runs after the replies for earlier loads finish.
+  bool WaitForManifestLoads() {
+    base::test::TestFuture<void> done;
+    broker_->broker().FlushManifestLoadsForTesting(done.GetCallback());
+    return done.Wait();
+  }
+
+  base::test::TaskEnvironment task_environment_{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  base::ScopedTempDir directory_;
+  raw_ptr<FakeManifestProvider> provider_ = nullptr;
+  std::unique_ptr<FakeModelBrokerAndroid> broker_;
+};
+
+TEST_F(ModelBrokerAndroidManifestTest, DisabledExecutionDoesNotSubscribe) {
+  // Override the fake broker's default enabled feature before constructing the
+  // real broker.
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kOptimizationGuideModelExecution);
+
+  broker_->broker();
+
+  EXPECT_FALSE(provider_->HasSubscribers());
+  EXPECT_EQ(broker_->java_helper().GetStatusCheckerCount(), 0);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, DisabledComponentLoadingUsesBuiltin) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAndroidModelConfigComponentLoading);
+
+  broker_->broker();
+  // Component loading is disabled, so the broker should have no subscription.
+  EXPECT_FALSE(provider_->HasSubscribers());
+
+  // Disabling component loading still allows on-device execution to proceed
+  // with the built-in configuration.
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, future.GetCallback());
+  auto session = future.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens,
+            kAndroidMaxExecuteTokens);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, ConfigLoadsBeforeFirstUse) {
+  broker_->broker();
+  EXPECT_TRUE(provider_->HasSubscribers());
+  DeliverManifest(1234);
+  ASSERT_TRUE(WaitForManifestLoads());
+  EXPECT_EQ(broker_->java_helper().GetStatusCheckerCount(), 0);
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, future.GetCallback());
+  auto session = future.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens, 1234u);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, LoadedConfigReplacesActiveSolution) {
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> initial;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, initial.GetCallback());
+  auto session = initial.Take();
+  ASSERT_TRUE(session);
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kSummarize);
+  auto original = subscriber.client()->GetWeakPtr();
+  DeliverManifest(1234);
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !original && subscriber.client() &&
+           subscriber.client()->token_limits().max_execute_tokens == 1234u;
+  }));
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> replacement;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, replacement.GetCallback());
+  auto new_session = replacement.Take();
+  ASSERT_TRUE(new_session);
+  EXPECT_EQ(new_session->GetTokenLimits().max_execute_tokens, 1234u);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, InvalidFilesPreserveAcceptedConfig) {
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> initial;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, initial.GetCallback());
+  ASSERT_TRUE(initial.Take());
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kSummarize);
+  DeliverManifest(1234);
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return subscriber.client() &&
+           subscriber.client()->token_limits().max_execute_tokens == 1234u;
+  }));
+  auto accepted_client = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(accepted_client);
+
+  const base::FilePath path =
+      directory_.GetPath().Append(kAndroidSummarizerConfigFileName);
+  ASSERT_TRUE(base::WriteFile(path, "invalid protobuf"));
+  provider_->Notify(directory_.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+  EXPECT_TRUE(accepted_client);
+
+  auto config = MakeConfig(2345);
+  config.mutable_solution_config()->mutable_feature()->set_feature(
+      proto::MODEL_EXECUTION_FEATURE_TEST);
+  ASSERT_TRUE(base::WriteFile(path, config.SerializeAsString()));
+  provider_->Notify(directory_.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+  EXPECT_TRUE(accepted_client);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, LoadsConfigsInNotificationOrder) {
+  base::ScopedTempDir first_directory;
+  base::ScopedTempDir second_directory;
+  ASSERT_TRUE(first_directory.CreateUniqueTempDir());
+  ASSERT_TRUE(second_directory.CreateUniqueTempDir());
+  ASSERT_TRUE(base::WriteFile(
+      first_directory.GetPath().Append(kAndroidSummarizerConfigFileName),
+      MakeConfig(1234).SerializeAsString()));
+  ASSERT_TRUE(base::WriteFile(
+      second_directory.GetPath().Append(kAndroidSummarizerConfigFileName),
+      MakeConfig(2345).SerializeAsString()));
+
+  broker_->broker();
+  provider_->Notify(first_directory.GetPath());
+  provider_->Notify(second_directory.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, future.GetCallback());
+  auto session = future.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens, 2345u);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, ModelSpecCheckedAfterFactoryAssignment) {
+  // Mark the feature as recently used before the solution factory is created.
+  broker_->broker().SetUseCaseRequested(
+      ToUseCaseName(mojom::OnDeviceFeature::kSummarize), true);
+
+  // The fake reports the installed model synchronously. The callback triggers
+  // a model-spec check through `solution_factory_` during initialization.
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> future;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, future.GetCallback());
+  // The session succeeds because the factory is constructed and assigned before
+  // the callback.
+  auto session = future.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens,
+            kAndroidMaxExecuteTokens);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, ModelChangeSelectsCompatibleConfig) {
+  provider_ = nullptr;
+  broker_.reset();
+  auto provider = std::make_unique<FakeManifestProvider>();
+  provider_ = provider.get();
+  broker_ = std::make_unique<FakeModelBrokerAndroid>(
+      FakeModelBrokerAndroid::Options{.preinstall_base_model = false},
+      std::move(provider));
+  broker_->java_helper().settings().SetDefaultStatusCheckResult(
+      ModelStatus::kApiNotAvailable);
+  broker_->broker();
+
+  // Deliver a component config that requires model version 2.
+  auto config = MakeConfig(1234);
+  config.mutable_model_requirements()->set_model_name("model");
+  config.mutable_model_requirements()->set_model_version("2");
+  ASSERT_TRUE(base::WriteFile(
+      directory_.GetPath().Append(kAndroidSummarizerConfigFileName),
+      config.SerializeAsString()));
+  provider_->Notify(directory_.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> initial;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, initial.GetCallback());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return client.GetSubscriber(mojom::OnDeviceFeature::kSummarize)
+               .unavailable_reason() ==
+           mojom::ModelUnavailableReason::kPendingAssets;
+  }));
+
+  // Version 1 is incompatible, so the first session uses the built-in config.
+  broker_->java_helper().TriggerDownloaderOnAvailable("model", "1");
+  auto session = initial.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens,
+            kAndroidMaxExecuteTokens);
+
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kSummarize);
+  auto original = subscriber.client()->GetWeakPtr();
+
+  // Version 2 matches the component config and replaces the old solution.
+  SimulateModelDownload(*broker_, mojom::OnDeviceFeature::kSummarize,
+                        {.name = "model", .version = "2"});
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !original && subscriber.client() &&
+           subscriber.client()->token_limits().max_execute_tokens == 1234u;
+  }));
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, CompatibleConfigUpdateReplacesSolution) {
+  const FakeModelBrokerAndroid::Options options;
+  auto config = MakeConfig(1234);
+  config.mutable_model_requirements()->set_model_name(
+      options.base_model_spec.name);
+  config.mutable_model_requirements()->set_model_version(
+      options.base_model_spec.version);
+  const auto path =
+      directory_.GetPath().Append(kAndroidSummarizerConfigFileName);
+
+  // Load a config compatible with the fake's preinstalled model.
+  broker_->broker();
+  ASSERT_TRUE(base::WriteFile(path, config.SerializeAsString()));
+  provider_->Notify(directory_.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+
+  ModelBrokerClient client(broker_->BindAndPassRemote(), nullptr);
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> initial;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, initial.GetCallback());
+  auto session = initial.Take();
+  ASSERT_TRUE(session);
+  EXPECT_EQ(session->GetTokenLimits().max_execute_tokens, 1234u);
+  auto& subscriber = client.GetSubscriber(mojom::OnDeviceFeature::kSummarize);
+  ASSERT_TRUE(subscriber.client());
+  auto original = subscriber.client()->GetWeakPtr();
+  ASSERT_TRUE(original);
+
+  // Deliver a new config with the same model requirements and a new limit.
+  config.mutable_solution_config()
+      ->mutable_feature()
+      ->mutable_input_config()
+      ->set_max_execute_tokens(2345);
+  ASSERT_TRUE(base::WriteFile(path, config.SerializeAsString()));
+  provider_->Notify(directory_.GetPath());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return !original && subscriber.client() &&
+           subscriber.client()->token_limits().max_execute_tokens == 2345u;
+  }));
+
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> updated;
+  client.CreateSession(mojom::OnDeviceFeature::kSummarize,
+                       SessionConfigParams{}, updated.GetCallback());
+  auto updated_session = updated.Take();
+  ASSERT_TRUE(updated_session);
+  EXPECT_EQ(updated_session->GetTokenLimits().max_execute_tokens, 2345u);
+}
+
+TEST_F(ModelBrokerAndroidManifestTest, RecordsManifestLoadResults) {
+  constexpr char kHistogram[] =
+      "OptimizationGuide.ModelExecution.AndroidManifestLoadResult";
+  base::HistogramTester histograms;
+  base::ScopedTempDir missing_file;
+  base::ScopedTempDir invalid_proto;
+  base::ScopedTempDir missing_feature;
+  base::ScopedTempDir wrong_feature;
+  ASSERT_TRUE(missing_file.CreateUniqueTempDir());
+  ASSERT_TRUE(invalid_proto.CreateUniqueTempDir());
+  ASSERT_TRUE(missing_feature.CreateUniqueTempDir());
+  ASSERT_TRUE(wrong_feature.CreateUniqueTempDir());
+  ASSERT_TRUE(base::WriteFile(
+      invalid_proto.GetPath().Append(kAndroidSummarizerConfigFileName),
+      "invalid protobuf"));
+  ASSERT_TRUE(base::WriteFile(
+      missing_feature.GetPath().Append(kAndroidSummarizerConfigFileName), ""));
+  auto config = MakeConfig(2345);
+  config.mutable_solution_config()->mutable_feature()->set_feature(
+      proto::MODEL_EXECUTION_FEATURE_TEST);
+  ASSERT_TRUE(base::WriteFile(
+      wrong_feature.GetPath().Append(kAndroidSummarizerConfigFileName),
+      config.SerializeAsString()));
+
+  broker_->broker();
+  // A valid config records a successful load.
+  DeliverManifest(1234);
+  // A missing file records a read failure.
+  provider_->Notify(missing_file.GetPath());
+  // An invalid proto records a parse failure.
+  provider_->Notify(invalid_proto.GetPath());
+  // A missing feature records a missing feature failure.
+  provider_->Notify(missing_feature.GetPath());
+  // A wrong feature records a feature mismatch failure.
+  provider_->Notify(wrong_feature.GetPath());
+  ASSERT_TRUE(WaitForManifestLoads());
+  histograms.ExpectBucketCount(
+      kHistogram, static_cast<int>(AndroidManifest::LoadResult::kSuccess), 1);
+  histograms.ExpectBucketCount(
+      kHistogram, static_cast<int>(AndroidManifest::LoadResult::kReadFailed),
+      1);
+  histograms.ExpectBucketCount(
+      kHistogram, static_cast<int>(AndroidManifest::LoadResult::kParseFailed),
+      1);
+  histograms.ExpectBucketCount(
+      kHistogram,
+      static_cast<int>(AndroidManifest::LoadResult::kMissingFeature), 1);
+  histograms.ExpectBucketCount(
+      kHistogram,
+      static_cast<int>(AndroidManifest::LoadResult::kFeatureMismatch), 1);
+  histograms.ExpectTotalCount(kHistogram, 5);
 }
 
 }  // namespace

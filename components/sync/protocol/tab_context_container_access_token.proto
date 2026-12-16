@@ -8,6 +8,7 @@ option java_multiple_files = true;
 option java_package = "org.chromium.components.sync.protocol";
 
 option optimize_for = LITE_RUNTIME;
+option objc_class_prefix = "GCR";
 
 package sync_pb;
 
@@ -19,13 +20,19 @@ message TabContextContainerAccessToken {
   // Plaintext structure serialized and encrypted into `encrypted_payload`
   // using the ephemeral key identified by `name`.
   message Payload {
-    optional AgileSymmetricKeySet container_key = 1;
+    // Deprecated in M161; replaced by `container_key`.
+    optional AgileSymmetricKeySet deprecated_container_key = 1;
     optional string obfuscated_gaia_id = 2;
     // Lowercase string representation of a base::Uuid.
     optional string container_id = 3;
+    // Serialized Tink AEAD keyset (`ProtoKeysetFormat`) used to encrypt items
+    // in this container. Replaces `deprecated_container_key` in M161.
+    optional bytes container_key = 4;
   }
 
   optional string name = 1;
+  // Tink AEAD ciphertext of the serialized `Payload` message, encrypted with
+  // empty associated data using the ephemeral key identified by `name`.
   optional bytes encrypted_payload = 2;
   optional google.protobuf.Timestamp expire_time = 3;
 }

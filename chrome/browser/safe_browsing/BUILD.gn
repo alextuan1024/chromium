@@ -22,6 +22,7 @@ static_library("safe_browsing") {
   ]
 
   public_deps = [
+    "//base",
     "//chrome/browser/metrics",
     "//chrome/browser/notifications",
   ]
@@ -150,6 +151,9 @@ static_library("safe_browsing") {
       "generated_security_settings_bundle_pref.cc",
       "settings/generated_safe_browsing_pref.cc",
     ]
+    public_deps +=
+        [ "//chrome/browser/extensions/api/settings_private:generated_pref" ]
+    deps += [ "//chrome/common/extensions/api" ]
   }
 
   if (is_chromeos) {
@@ -208,7 +212,6 @@ static_library("safe_browsing") {
       "client_side_detection/chrome_client_side_detection_service_delegate.h",
       "client_side_detection/client_side_detection_service_factory.h",
       "client_side_detection/intelligent_scan_delegate/client_side_detection_intelligent_scan_delegate_factory.h",
-      "client_side_detection/intelligent_scan_delegate/client_side_detection_intelligent_scan_delegate_util.h",
       "cloud_content_scanning/file_analysis_request.h",
       "db/chrome_sb_protocol_config_provider.h",
       "db/v5_get_hash_protocol_manager_factory.h",
@@ -231,10 +234,8 @@ static_library("safe_browsing") {
       "gemini_antiscam_protection/gemini_antiscam_protection_service_factory.h",
       "interstitials/chrome_safe_browsing_blocking_page_factory.h",
       "interstitials/chrome_ui_manager_delegate.h",
-      "interstitials/delayed_warning_navigation_throttle.h",
       "interstitials/phishy_interaction_tracker.h",
       "interstitials/test_safe_browsing_blocking_page_quiet.h",
-      "interstitials/user_interaction_observer.h",
       "navigation_observer/safe_browsing_navigation_observer_manager_factory.h",
       "network_context_service.h",
       "network_context_service_factory.h",
@@ -256,7 +257,6 @@ static_library("safe_browsing") {
       "tailored_security/message_retry_handler.h",
       "tailored_security/tailored_security_service_factory.h",
       "tailored_security/tailored_security_url_observer.h",
-      "telemetry/telemetry_service.h",
       "triggers/trigger_creator.h",
     ]
     sources += [
@@ -267,7 +267,6 @@ static_library("safe_browsing") {
       "client_side_detection/chrome_client_side_detection_service_delegate.cc",
       "client_side_detection/client_side_detection_service_factory.cc",
       "client_side_detection/intelligent_scan_delegate/client_side_detection_intelligent_scan_delegate_factory.cc",
-      "client_side_detection/intelligent_scan_delegate/client_side_detection_intelligent_scan_delegate_util.cc",
       "cloud_content_scanning/file_analysis_request.cc",
       "db/chrome_sb_protocol_config_provider.cc",
       "db/v5_get_hash_protocol_manager_factory.cc",
@@ -290,10 +289,8 @@ static_library("safe_browsing") {
       "gemini_antiscam_protection/gemini_antiscam_protection_service_factory.cc",
       "interstitials/chrome_safe_browsing_blocking_page_factory.cc",
       "interstitials/chrome_ui_manager_delegate.cc",
-      "interstitials/delayed_warning_navigation_throttle.cc",
       "interstitials/phishy_interaction_tracker.cc",
       "interstitials/test_safe_browsing_blocking_page_quiet.cc",
-      "interstitials/user_interaction_observer.cc",
       "navigation_observer/safe_browsing_navigation_observer_manager_factory.cc",
       "network_context_service.cc",
       "network_context_service_factory.cc",
@@ -315,7 +312,6 @@ static_library("safe_browsing") {
       "tailored_security/message_retry_handler.cc",
       "tailored_security/tailored_security_service_factory.cc",
       "tailored_security/tailored_security_url_observer.cc",
-      "telemetry/telemetry_service.cc",
       "triggers/trigger_creator.cc",
     ]
     if (is_android) {
@@ -361,12 +357,9 @@ static_library("safe_browsing") {
       "//components/content_settings/core/browser",
       "//components/enterprise/connectors/core",
       "//components/enterprise/connectors/core:cloud_content_scanning",
-      "//components/no_state_prefetch/browser",
-      "//components/omnibox/browser",
       "//components/password_manager/content/browser",
       "//components/password_manager/core/browser/features:password_features",
       "//components/password_manager/core/browser/form_parsing",
-      "//components/permissions",
       "//components/safe_browsing/content/browser",
       "//components/safe_browsing/content/browser:client_side_detection",
       "//components/safe_browsing/content/browser:client_side_detection_service",
@@ -385,6 +378,7 @@ static_library("safe_browsing") {
       "//components/safe_browsing/core/browser:token_fetcher",
       "//components/safe_browsing/core/browser:verdict_cache_manager",
       "//components/safe_browsing/core/browser/client_side_detection/intelligent_scan_delegate",
+      "//components/safe_browsing/core/browser/client_side_detection/intelligent_scan_delegate:intelligent_scan_delegate_base",
       "//components/safe_browsing/core/browser/db:allowlist_checker_client",
       "//components/safe_browsing/core/browser/db:v5_get_hash_protocol_manager",
       "//components/safe_browsing/core/browser/db:v5_search_hashes_cache",
@@ -582,6 +576,7 @@ static_library("safe_browsing") {
         "//components/gcm_driver/instance_id",
         "//components/keyed_service/content",
         "//components/language/core/common",
+        "//components/omnibox/browser",
         "//components/policy/core/browser",
         "//components/policy/core/common:common_constants",
         "//components/prefs",
@@ -599,6 +594,7 @@ static_library("safe_browsing") {
         "//components/security_interstitials/core:unsafe_resource",
         "//components/sync",
         "//content/public/browser",
+        "//crypto",
         "//extensions/browser",
         "//net",
         "//services/network/public/cpp",
@@ -639,6 +635,7 @@ static_library("safe_browsing") {
         "tailored_security/consented_message_android.h",
         "tailored_security/unconsented_message_android.h",
         "telemetry/android/android_telemetry_service.h",
+        "telemetry/android/android_telemetry_service_factory.h",
       ]
       sources += [
         "android/download_protection_metrics_data.cc",
@@ -653,6 +650,7 @@ static_library("safe_browsing") {
         "tailored_security/consented_message_android.cc",
         "tailored_security/unconsented_message_android.cc",
         "telemetry/android/android_telemetry_service.cc",
+        "telemetry/android/android_telemetry_service_factory.cc",
       ]
       deps += [
         "//chrome/android:chrome_jni_headers",
@@ -771,13 +769,7 @@ source_set("unit_tests") {
     "advanced_protection/advanced_protection_status_manager_factory_unittest.cc",
     "advanced_protection/advanced_protection_status_manager_unittest.cc",
     "advanced_protection/application_advanced_protection_status_detector_unittest.cc",
-    "db/v5_get_hash_protocol_manager_factory_unittest.cc",
-    "db/v5_search_hashes_cache_factory_unittest.cc",
-    "gemini_antiscam_protection/gemini_antiscam_protection_service_factory_unittest.cc",
     "metrics/bundled_settings_metrics_provider_unittest.cc",
-    "notification_content_detection/notification_content_detection_service_factory_unittest.cc",
-    "notification_telemetry/notification_telemetry_service_factory_unittest.cc",
-    "notification_telemetry/notification_telemetry_service_unittest.cc",
   ]
 
   deps = [
@@ -805,6 +797,8 @@ source_set("unit_tests") {
     sources += [
       "chrome_user_population_helper_unittest.cc",
       "client_side_detection/client_side_detection_host_unittest.cc",
+      "db/v5_get_hash_protocol_manager_factory_unittest.cc",
+      "db/v5_search_hashes_cache_factory_unittest.cc",
       "download_protection/download_item_metadata_unittest.cc",
       "download_protection/download_protection_service_unittest.cc",
       "download_protection/download_protection_unittest_util.cc",
@@ -813,10 +807,15 @@ source_set("unit_tests") {
       "download_protection/download_request_maker_unittest.cc",
       "download_protection/file_analyzer_unittest.cc",
       "download_protection/file_system_access_metadata_unittest.cc",
+      "gemini_antiscam_protection/gemini_antiscam_protection_service_factory_unittest.cc",
       "gemini_antiscam_protection/gemini_antiscam_protection_service_unittest.cc",
       "interstitials/chrome_ui_manager_delegate_unittest.cc",
+      "network_context_service_factory_unittest.cc",
       "network_context_service_unittest.cc",
+      "notification_content_detection/notification_content_detection_service_factory_unittest.cc",
       "notification_content_detection/notification_content_detection_util_unittest.cc",
+      "notification_telemetry/notification_telemetry_service_factory_unittest.cc",
+      "notification_telemetry/notification_telemetry_service_unittest.cc",
       "password_protection/chrome_password_protection_service_unittest.cc",
       "threat_details/threat_details_unittest.cc",
     ]
@@ -858,6 +857,7 @@ source_set("unit_tests") {
       "//components/safe_browsing/core/browser/client_side_detection",
       "//components/safe_browsing/core/browser/client_side_detection:client_side_detection_service_base",
       "//components/safe_browsing/core/browser/client_side_detection/intelligent_scan_delegate",
+      "//components/safe_browsing/core/browser/client_side_detection/intelligent_scan_delegate:intelligent_scan_delegate_base",
       "//components/safe_browsing/core/browser/db:v5_get_hash_protocol_manager",
       "//components/safe_browsing/core/browser/sync",
       "//components/safe_browsing/core/common/phishing_classifier:unit_tests_support",
@@ -919,6 +919,7 @@ source_set("unit_tests") {
     sources += [
       "cloud_content_scanning/cloud_binary_upload_service_factory_unittest.cc",
     ]
+    deps += [ "//components/enterprise/isolated_mode:test_support" ]
   }
 
   if (safe_browsing_mode == 1) {
@@ -998,7 +999,6 @@ source_set("unit_tests") {
       "//components/enterprise/common/proto:connectors_proto",
       "//components/enterprise/connectors/core",
       "//components/enterprise/isolated_mode",
-      "//components/enterprise/isolated_mode:test_support",
       "//components/enterprise/obfuscation/core:enterprise_obfuscation",
       "//components/history/content/browser",
       "//components/history/core/browser",
@@ -1059,12 +1059,16 @@ source_set("unit_tests") {
       "settings/safe_browsing_pref_change_handler_android_unittest.cc",
       "tailored_security/chrome_tailored_security_service_android_unittest.cc",
       "tailored_security/consented_message_android_unittest.cc",
+      "telemetry/android/android_telemetry_service_factory_unittest.cc",
       "telemetry/android/android_telemetry_service_unittest.cc",
     ]
     deps += [
+      "//chrome/browser/download",
       "//chrome/browser/ui/android/hats",
       "//chrome/browser/ui/android/tab_model:test_support",
+      "//components/download/public/common:test_support",
       "//components/history/core/test",
+      "//components/keyed_service/core",
       "//components/messages/android:test_support",
       "//components/safe_browsing/android:real_time_url_checks_allowlist",
       "//components/safe_browsing/android:safe_browsing_api_handler",
@@ -1107,7 +1111,9 @@ source_set("unit_tests") {
     }
 
     deps += [
+      "//chrome/browser/extensions:test_support",
       "//chrome/browser/sync",
+      "//chrome/browser/ui/browser_window/test:test_support",
       "//chrome/browser/ui/tabs:test_support",
       "//chrome/browser/ui/toasts",
       "//chrome/browser/ui/toasts:test_support",
@@ -1334,7 +1340,6 @@ source_set("browser_tests") {
       ":safe_browsing",
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui/omnibox",
-      "//chrome/browser/ui/views/frame:browser_view_header",
       "//chrome/test:test_support",
       "//components/safe_browsing/content/browser/web_ui",
     ]
@@ -1393,6 +1398,8 @@ source_set("browser_tests") {
       "//chrome/common:constants",
       "//chrome/test:test_support",
       "//chrome/test/base:browser_test_waiters",
+      "//components/enterprise/common/proto:chrome_reporting_entity",
+      "//components/enterprise/common/proto:upload_request_response",
       "//components/enterprise/connectors/core",
       "//components/enterprise/isolated_mode",
       "//components/enterprise/isolated_mode:test_support",
@@ -1427,6 +1434,7 @@ source_set("browser_tests") {
       "hashprefix_realtime/ohttp_key_service_browsertest.cc",
       "interstitials/safe_browsing_blocking_page_test.cc",
       "navigation_observer/safe_browsing_navigation_observer_browsertest.cc",
+      "network_context_service_browsertest.cc",
       "notification_content_detection/notification_content_detection_service_browsertest.cc",
       "password_protection/chrome_password_protection_service_browsertest.cc",
       "password_protection/chrome_password_protection_service_sync_browsertest.cc",
@@ -1440,12 +1448,9 @@ source_set("browser_tests") {
       ":verdict_cache_manager_factory",
       "//base",
       "//base/test:test_support",
-      "//build:branding_buildflags",
       "//chrome/browser/interstitials:idn_test_support",
       "//chrome/browser/metrics/desktop_session_duration",
       "//chrome/browser/optimization_guide:test_support",
-      "//chrome/browser/password_manager:test_support",
-      "//chrome/browser/password_manager:test_support_ui",
       "//chrome/browser/password_manager/factories",
       "//chrome/browser/policy:test_support",
       "//chrome/browser/profiles:profile",
@@ -1455,20 +1460,22 @@ source_set("browser_tests") {
       "//chrome/browser/ssl:cert_verifier_test_support",
       "//chrome/browser/sync:factories",
       "//chrome/browser/sync/test/integration:sync_integration_test_support",
-      "//chrome/browser/ui:browser_tabstrip",
       "//chrome/browser/ui:chrome_pages",
       "//chrome/browser/ui/browser_window",
       "//chrome/browser/ui/exclusive_access:test_support",
       "//chrome/browser/ui/hats",
       "//chrome/browser/ui/hats:test_support",
+      "//chrome/browser/ui/navigator",
       "//chrome/browser/ui/toasts:test_support",
-      "//chrome/browser/ui/views/page_info",
+      "//chrome/browser/ui/views/frame:browser_view_header",
+      "//chrome/browser/ui/web_applications/test:test_support_ui",
+      "//chrome/browser/web_applications:web_applications_test_support",
       "//chrome/common:constants",
       "//chrome/test:test_support",
       "//chrome/test/base:chrome_test_scoped_utils",
+      "//components/enterprise/isolated_mode:test_support",
       "//components/error_page/content/browser",
       "//components/no_state_prefetch/browser",
-      "//components/omnibox/browser",
       "//components/optimization_guide/core:model_execution_test_support",
       "//components/safe_browsing/content/browser:client_side_detection",
       "//components/safe_browsing/content/browser:client_side_detection_images_cache",
@@ -1502,13 +1509,14 @@ source_set("browser_tests") {
       "//components/safe_browsing/core/common/proto:csd_proto",
       "//components/search_engines",
       "//components/user_manager",
+      "//components/webapps/common",
       "//components/webui/chrome_urls",
       "//content/public/browser",
       "//content/test:browsertest_support",
       "//net",
       "//net:test_support",
       "//testing/gtest",
-      "//ui/events:test_support",
+      "//ui/views",
     ]
   }
 }

@@ -147,6 +147,9 @@ public class FakeAccountManagerFacade implements AccountManagerFacade {
     /** Used as the result of {@link #didAccountFetchSucceed()}. */
     private boolean mDidAccountFetchingSucceed = true;
 
+    /** Used as the result of {@link #isAddingAccountsAllowed()}. */
+    private boolean mIsAddingAccountsAllowed = true;
+
     private final boolean mSerializeToPrefs;
 
     /**
@@ -284,17 +287,23 @@ public class FakeAccountManagerFacade implements AccountManagerFacade {
     @Override
     public void checkIsSubjectToParentalControls(
             CoreAccountInfo coreAccountInfo, ChildAccountStatusListener listener) {
-
-        final AccountCapabilities accountCapabilities;
+        // Match production AccountManagerFacadeImpl behavior by reporting (false, null) if the
+        // account is absent (e.g. removed concurrently or seeded only into IdentityManager by
+        // native tests).
+        final @Nullable AccountCapabilities accountCapabilities;
         if (!SigninFeatureMap.sMigrateAccountManagerDelegate.isEnabled()) {
             AccountHolder accountHolder = getAccountHolder(coreAccountInfo.getId());
-            accountCapabilities = assertNonNull(accountHolder).getAccountCapabilities();
+            accountCapabilities =
+                    accountHolder != null ? accountHolder.getAccountCapabilities() : null;
         } else {
             FakePlatformAccount account = getPlatformAccount(coreAccountInfo.getGaiaId());
-            accountCapabilities = assertNonNull(account).getAccountInfo().getAccountCapabilities();
+            accountCapabilities =
+                    account != null ? account.getAccountInfo().getAccountCapabilities() : null;
         }
 
-        boolean isChild = accountCapabilities.isSubjectToParentalControls() == Tribool.TRUE;
+        boolean isChild =
+                accountCapabilities != null
+                        && accountCapabilities.isSubjectToParentalControls() == Tribool.TRUE;
         // Emulate the same behavior as production code and post on the UI thread.
         ThreadUtils.postOnUiThread(
                 () -> listener.onStatusReady(isChild, isChild ? coreAccountInfo : null));
@@ -315,8 +324,28 @@ public class FakeAccountManagerFacade implements AccountManagerFacade {
     @Override
     public void createAddAccountIntent(
             @Nullable String prefilledEmail, Callback<@Nullable Intent> callback) {
+        if (!isAddingAccountsAllowed()) {
+            // Like Android, which returns no intent when adding accounts isn't allowed. Android
+            // also shows its own message in that case, which this fake doesn't emulate.
+            callback.onResult(null);
+            return;
+        }
         callback.onResult(
                 new Intent(ContextUtils.getApplicationContext(), AddAccountActivityStub.class));
+    }
+
+    @Override
+    public boolean isAddingAccountsAllowed() {
+        return mIsAddingAccountsAllowed;
+    }
+
+    /**
+     * Sets the result of {@link #isAddingAccountsAllowed()}. When false, {@link
+     * #createAddAccountIntent} returns no intent, like Android, while {@link #addAccount} still
+     * works, so that tests can seed accounts.
+     */
+    public void setAddingAccountsAllowed(boolean isAddingAccountsAllowed) {
+        mIsAddingAccountsAllowed = isAddingAccountsAllowed;
     }
 
     @Override
@@ -535,6 +564,7 @@ public class FakeAccountManagerFacade implements AccountManagerFacade {
     public void resetForTesting() {
         ThreadUtils.checkUiThread();
         mDidAccountFetchingSucceed = true;
+        mIsAddingAccountsAllowed = true;
         mGetAccessTokenError.clear();
         mAccountToAdd = null;
         removeAllAccounts();

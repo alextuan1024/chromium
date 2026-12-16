@@ -44,6 +44,7 @@
             "builder_spec": {
               "builder_group": "chromium.dawn",
               "execution_mode": "COMPILE_AND_TEST",
+              "gn_check_generated": true,
               "legacy_chromium_config": {
                 "apply_configs": [
                   "mb"
@@ -145,6 +146,10 @@
       ],
       "mirroring_builder_group_and_names": [
         {
+          "builder": "dawn-try-win-x64-sw-deps-rel",
+          "group": "tryserver.chromium.dawn"
+        },
+        {
           "builder": "dawn-win10-x64-deps-rel",
           "group": "tryserver.chromium.dawn"
         }
@@ -158,7 +163,9 @@
     ],
     "enable_cloud_monitoring": true,
     "enable_cloud_trace": true,
-    "experiments": [],
+    "experiments": [
+      "auto-restat-content"
+    ],
     "profile_mode": "cloud",
     "project": "rbe-chromium-trusted",
     "remote_jobs": 80

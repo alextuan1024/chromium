@@ -110,7 +110,7 @@ export class ComposeboxDropdownElement extends CrLitElement {
   // height. A value of 0 indicates that no suggestions should be shown.
   // A value of null or -1 indicates that all suggestions should be shown.
   accessor maxSuggestions: number|null = null;
-  accessor toolMode: ToolMode = ToolMode.kUnspecified;
+  accessor toolMode: number = ToolMode.kUnspecified;
   accessor overrideClampLineNum: number = -1;
   accessor richImageSuggestionsEnabled: boolean = false;
   accessor isImageBatchLoading_: boolean = false;
@@ -391,10 +391,11 @@ export class ComposeboxDropdownElement extends CrLitElement {
       return;
     }
 
-    const imageMatches = this.result.matches.filter(
-        (m, index) => !this.isMatchHidden_(index) &&
-            m.suggestTemplate.style === SuggestStyle.kRichImage &&
-            Boolean(m.suggestTemplate.image?.url));
+    const imageMatches = this.result.matches.filter((m, index) => {
+      return !this.isMatchHidden_(index) &&
+          m.suggestTemplate.style === SuggestStyle.kRichImage &&
+          Boolean(m.suggestTemplate.image?.url);
+    });
     if (imageMatches.length === 0) {
       this.isImageBatchLoading_ = false;
       return;

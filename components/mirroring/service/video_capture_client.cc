@@ -56,35 +56,56 @@ void VideoCaptureClient::Start(FrameDeliverCallback deliver_callback,
                                base::OnceClosure error_callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(1) << __func__;
-  DCHECK(!deliver_callback.is_null());
+  CHECK(!deliver_callback.is_null());
+  stop_requested_ = false;
+  switching_video_capture_host_ = false;
+  restarting_with_params_ = false;
+  pending_deliver_callback_.Reset();
   frame_deliver_callback_ = std::move(deliver_callback);
   error_callback_ = std::move(error_callback);
 
   video_capture_host_->Start(DeviceId(), SessionId(), params_,
                              receiver_.BindNewPipeAndPassRemote());
+  // If the host goes away without reporting ENDED (e.g. the browser revokes
+  // it before it processes Start()), treat that as ENDED so capture can
+  // restart on the next host instead of stalling.
+  receiver_.set_disconnect_handler(base::BindOnce(
+      &VideoCaptureClient::OnObserverDisconnected, base::Unretained(this)));
+}
+
+void VideoCaptureClient::OnObserverDisconnected() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DVLOG(1) << __func__;
+  OnStateChanged(media::mojom::VideoCaptureResult::NewState(
+      media::mojom::VideoCaptureState::ENDED));
 }
 
 void VideoCaptureClient::Stop() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(1) << __func__;
+  stop_requested_ = true;
   video_capture_host_->Stop(DeviceId());
 }
 
 void VideoCaptureClient::Pause() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(2) << __func__;
+  pending_deliver_callback_.Reset();
+  restarting_with_params_ = false;
   if (frame_deliver_callback_.is_null()) {
     return;
   }
   frame_deliver_callback_.Reset();
-  video_capture_host_->Pause(DeviceId());
+  if (!switching_video_capture_host_) {
+    video_capture_host_->Pause(DeviceId());
+  }
 }
 
 void VideoCaptureClient::Resume(FrameDeliverCallback deliver_callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(2) << __func__;
-  DCHECK(!deliver_callback.is_null());
-  if (!frame_deliver_callback_.is_null()) {
+  CHECK(!deliver_callback.is_null());
+  if (!frame_deliver_callback_.is_null() || !CanResume()) {
     return;
   }
   frame_deliver_callback_ = std::move(deliver_callback);
@@ -103,10 +124,66 @@ void VideoCaptureClient::SwitchVideoCaptureHost(
     mojo::PendingRemote<media::mojom::VideoCaptureHost> host) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(2) << __func__;
-  switching_video_capture_host_ = true;
   video_capture_host_.reset();
   video_capture_host_.Bind(std::move(host));
-  DCHECK(video_capture_host_);
+  CHECK(video_capture_host_);
+
+  if (receiver_.is_bound()) {
+    // Capture restarts on the new host once the old host reports
+    // STOPPED/ENDED, which it does when its connection is closed above.
+    switching_video_capture_host_ = true;
+    return;
+  }
+
+  // The old host already ended capture, e.g. because the browser revoked it
+  // before this switch arrived. Restart now if capture was active.
+  switching_video_capture_host_ = false;
+  if (!stop_requested_ && !pending_deliver_callback_.is_null()) {
+    RestartCapture(std::move(pending_deliver_callback_));
+  }
+}
+
+void VideoCaptureClient::RestartCapture(FrameDeliverCallback deliver_callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  first_frame_ref_time_ = base::TimeTicks();
+  // Advance past `last_timestamp_` so restarted capturers that reset frame
+  // timestamps to zero do not collide with the last enqueued RTP timestamp.
+  accumulated_time_ = last_timestamp_ + base::Milliseconds(1);
+  Start(std::move(deliver_callback), std::move(error_callback_));
+}
+
+void VideoCaptureClient::RestartWithParams(
+    const media::VideoCaptureParams& params,
+    FrameDeliverCallback deliver_callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(!deliver_callback.is_null());
+  if (params_ == params) {
+    return;
+  }
+  params_ = params;
+  // Drop any in-flight frames captured with the old params until the host
+  // confirms it has stopped and restarts with `params_`.
+  frame_deliver_callback_.Reset();
+  pending_deliver_callback_ = std::move(deliver_callback);
+  if (receiver_.is_bound()) {
+    restarting_with_params_ = true;
+    if (!switching_video_capture_host_ && !stop_requested_) {
+      Stop();
+    }
+  } else if (video_capture_host_.is_connected()) {
+    first_frame_ref_time_ = base::TimeTicks();
+    accumulated_time_ = last_timestamp_ + base::Milliseconds(1);
+    Start(std::move(pending_deliver_callback_), std::move(error_callback_));
+  }
+  // Otherwise the host is gone (e.g. revoked by the browser), and capture
+  // restarts with `pending_deliver_callback_` once SwitchVideoCaptureHost()
+  // provides a new host.
+}
+
+bool VideoCaptureClient::CanResume() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return receiver_.is_bound() && !stop_requested_ &&
+         !switching_video_capture_host_ && !restarting_with_params_;
 }
 
 void VideoCaptureClient::OnStateChanged(
@@ -127,14 +204,26 @@ void VideoCaptureClient::OnStateChanged(
         client_buffers_.clear();
         weak_factory_.InvalidateWeakPtrs();
         receiver_.reset();
-        if (switching_video_capture_host_) {
-          switching_video_capture_host_ = false;
-          first_frame_ref_time_ = base::TimeTicks();
-          accumulated_time_ = last_timestamp_;
-          Start(std::move(frame_deliver_callback_), std::move(error_callback_));
+        const bool should_restart =
+            switching_video_capture_host_ || restarting_with_params_;
+        switching_video_capture_host_ = false;
+        restarting_with_params_ = false;
+        FrameDeliverCallback deliver_cb =
+            pending_deliver_callback_ ? std::move(pending_deliver_callback_)
+                                      : std::move(frame_deliver_callback_);
+        pending_deliver_callback_.Reset();
+        frame_deliver_callback_.Reset();
+        if (should_restart && !deliver_cb.is_null()) {
+          RestartCapture(std::move(deliver_cb));
+        } else if (!should_restart && !stop_requested_ &&
+                   !deliver_cb.is_null()) {
+          // The host ended capture without being asked to. The browser does
+          // this when it revokes capture of the old source ahead of a source
+          // switch, and the SwitchVideoCaptureHost() call may arrive after
+          // this. Keep the callbacks so capture can restart on the new host.
+          pending_deliver_callback_ = std::move(deliver_cb);
         } else {
           error_callback_.Reset();
-          frame_deliver_callback_.Reset();
         }
         break;
     }

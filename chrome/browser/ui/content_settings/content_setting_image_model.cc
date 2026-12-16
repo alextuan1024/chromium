@@ -815,6 +815,20 @@ void ContentSettingImageModel::SetFramebustBlockedIcon() {
   icon_badge_ = &gfx::VectorIcon::EmptyIcon();
 }
 
+bool ContentSettingImageModel::IsBlockedOnSystemLevel(
+    ContentSettingsType type) const {
+  return blocked_on_system_level_types_.contains(type);
+}
+
+void ContentSettingImageModel::ClearBlockedOnSystemLevel() {
+  blocked_on_system_level_types_.clear();
+}
+
+void ContentSettingImageModel::AddBlockedOnSystemLevelType(
+    ContentSettingsType type) {
+  blocked_on_system_level_types_.insert(type);
+}
+
 // Generic blocked content settings --------------------------------------------
 
 ContentSettingBlockedImageModel::ContentSettingBlockedImageModel(
@@ -911,8 +925,9 @@ bool ContentSettingGeolocationImageModel::UpdateAndGetVisibility(
     return false;
   }
 
-  // Reset the explanatory string in all cases.
+  // Reset the explanatory and accessibility strings in all cases.
   set_explanatory_string_id(0);
+  set_accessibility_string_id(0);
 
   if (is_allowed) {
     if (!system_permission_settings::IsAllowed(
@@ -1091,7 +1106,7 @@ bool ContentSettingMediaImageModel::UpdateAndGetVisibility(
     WebContents* web_contents) {
   // The system-level permission's state can be changed. Reset it before
   // calculating the site-level permission's state.
-  set_blocked_on_system_level(false);
+  ClearBlockedOnSystemLevel();
   set_should_auto_open_bubble(false);
 
   PageSpecificContentSettings* content_settings =
@@ -1123,26 +1138,52 @@ bool ContentSettingMediaImageModel::UpdateAndGetVisibility(
       SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/true);
       set_tooltip(l10n_util::GetStringUTF16(IDS_MICROPHONE_CAMERA_BLOCKED));
       set_accessibility_string_id(IDS_MICROPHONE_CAMERA_BLOCKED);
-    } else if (DidCameraAccessFailBecauseOfSystemLevelBlock() ||
-               DidMicAccessFailBecauseOfSystemLevelBlock()) {
-      set_blocked_on_system_level(true);
-      SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/true);
-      set_tooltip(
-          l10n_util::GetStringUTF16(IDS_CAMERA_MIC_TURNED_OFF_IN_MACOS));
-      set_accessibility_string_id(IDS_CAMERA_MIC_TURNED_OFF_IN_MACOS);
-      if (content_settings->camera_was_just_granted_on_site_level() ||
-          content_settings->mic_was_just_granted_on_site_level()) {
-        // Automatically trigger the new bubble, if the camera
-        // and/or mic was just granted on a site level, but blocked on a
-        // system level.
-        set_should_auto_open_bubble(true);
-      } else {
-        set_explanatory_string_id(IDS_CAMERA_TURNED_OFF);
-      }
     } else {
-      SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/false);
-      set_tooltip(l10n_util::GetStringUTF16(IDS_MICROPHONE_CAMERA_ALLOWED));
-      set_accessibility_string_id(IDS_MICROPHONE_CAMERA_ALLOWED);
+      const bool camera_system_blocked =
+          DidCameraAccessFailBecauseOfSystemLevelBlock();
+      const bool mic_system_blocked =
+          DidMicAccessFailBecauseOfSystemLevelBlock();
+      if (camera_system_blocked && mic_system_blocked) {
+        AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_CAMERA);
+        AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_MIC);
+        SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/true);
+        set_tooltip(
+            l10n_util::GetStringUTF16(IDS_CAMERA_MIC_TURNED_OFF_IN_MACOS));
+        set_accessibility_string_id(IDS_CAMERA_MIC_TURNED_OFF_IN_MACOS);
+        if (content_settings->camera_was_just_granted_on_site_level() ||
+            content_settings->mic_was_just_granted_on_site_level()) {
+          // Automatically trigger the new bubble, if the camera
+          // and/or mic was just granted on a site level, but blocked on a
+          // system level.
+          set_should_auto_open_bubble(true);
+        } else {
+          set_explanatory_string_id(IDS_CAMERA_TURNED_OFF);
+        }
+      } else if (camera_system_blocked) {
+        AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_CAMERA);
+        SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/true);
+        set_tooltip(l10n_util::GetStringUTF16(IDS_CAMERA_TURNED_OFF_IN_MACOS));
+        set_accessibility_string_id(IDS_CAMERA_TURNED_OFF_IN_MACOS);
+        if (content_settings->camera_was_just_granted_on_site_level()) {
+          set_should_auto_open_bubble(true);
+        } else {
+          set_explanatory_string_id(IDS_CAMERA_TURNED_OFF);
+        }
+      } else if (mic_system_blocked) {
+        AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_MIC);
+        SetIcon(ContentSettingsType::MEDIASTREAM_MIC, /*blocked=*/true);
+        set_tooltip(l10n_util::GetStringUTF16(IDS_MIC_TURNED_OFF_IN_MACOS));
+        set_accessibility_string_id(IDS_MIC_TURNED_OFF_IN_MACOS);
+        if (content_settings->mic_was_just_granted_on_site_level()) {
+          set_should_auto_open_bubble(true);
+        } else {
+          set_explanatory_string_id(IDS_MIC_TURNED_OFF);
+        }
+      } else {
+        SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/false);
+        set_tooltip(l10n_util::GetStringUTF16(IDS_MICROPHONE_CAMERA_ALLOWED));
+        set_accessibility_string_id(IDS_MICROPHONE_CAMERA_ALLOWED);
+      }
     }
     return true;
   }
@@ -1153,7 +1194,7 @@ bool ContentSettingMediaImageModel::UpdateAndGetVisibility(
       set_tooltip(l10n_util::GetStringUTF16(IDS_CAMERA_BLOCKED));
       set_accessibility_string_id(IDS_CAMERA_BLOCKED);
     } else if (DidCameraAccessFailBecauseOfSystemLevelBlock()) {
-      set_blocked_on_system_level(true);
+      AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_CAMERA);
       SetIcon(ContentSettingsType::MEDIASTREAM_CAMERA, /*blocked=*/true);
       set_tooltip(l10n_util::GetStringUTF16(IDS_CAMERA_TURNED_OFF_IN_MACOS));
       set_accessibility_string_id(IDS_CAMERA_TURNED_OFF_IN_MACOS);
@@ -1176,7 +1217,7 @@ bool ContentSettingMediaImageModel::UpdateAndGetVisibility(
       set_tooltip(l10n_util::GetStringUTF16(IDS_MICROPHONE_BLOCKED));
       set_accessibility_string_id(IDS_MICROPHONE_BLOCKED);
     } else if (DidMicAccessFailBecauseOfSystemLevelBlock()) {
-      set_blocked_on_system_level(true);
+      AddBlockedOnSystemLevelType(ContentSettingsType::MEDIASTREAM_MIC);
       SetIcon(ContentSettingsType::MEDIASTREAM_MIC, /*blocked=*/true);
       set_tooltip(l10n_util::GetStringUTF16(IDS_MIC_TURNED_OFF_IN_MACOS));
       set_accessibility_string_id(IDS_MIC_TURNED_OFF_IN_MACOS);
@@ -1454,7 +1495,7 @@ bool ContentSettingNotificationsImageModel::UpdateAndGetVisibility(
     WebContents* web_contents) {
   set_should_auto_open_bubble(false);
   set_should_keep_label_expanded(false);
-  set_blocked_on_system_level(false);
+  ClearBlockedOnSystemLevel();
   set_explanatory_string_id(0);
 
 #if BUILDFLAG(IS_MAC)
@@ -1523,7 +1564,7 @@ bool ContentSettingNotificationsImageModel::UpdateAndGetVisibility(
         base::RecordAction(base::UserMetricsAction(
             "ContentSettings.Notifications.SystemPermissionIconShown"));
       }
-      set_blocked_on_system_level(true);
+      AddBlockedOnSystemLevelType(ContentSettingsType::NOTIFICATIONS);
       // If the user explicitly turned off notifications for this app at the
       // system level (from the system permission prompt or from macOS System
       // Settings), only show the icon without drawing further attention to it.

@@ -4,7 +4,6 @@
 
 #include "components/discardable_memory/service/discardable_shared_memory_manager.h"
 
-#include <stddef.h>
 #include <stdint.h>
 
 #include <array>
@@ -62,8 +61,8 @@ class DiscardableSharedMemoryManagerTest : public testing::Test {
 };
 
 TEST_F(DiscardableSharedMemoryManagerTest, AllocateForClient) {
-  constexpr int kDataSize = 1024;
-  std::array<uint8_t, kDataSize> data;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
+  std::array<uint8_t, kDataSize.InBytes()> data;
   data.fill(0x80);
 
   base::UnsafeSharedMemoryRegion shared_region;
@@ -85,7 +84,7 @@ TEST_F(DiscardableSharedMemoryManagerTest, AllocateForClient) {
 }
 
 TEST_F(DiscardableSharedMemoryManagerTest, Purge) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region1;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -107,7 +106,8 @@ TEST_F(DiscardableSharedMemoryManagerTest, Purge) {
 
   // Enough memory for both allocations.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory1.mapped_size() + memory2.mapped_size());
+  manager_->SetMaxBytesForTesting(memory1.mapped_size() +
+                                  memory2.mapped_size());
 
   task_environment_.FastForwardBy(base::Seconds(1));
   memory1.Unlock(0, 0);
@@ -134,7 +134,7 @@ TEST_F(DiscardableSharedMemoryManagerTest, Purge) {
 
   // Just enough memory for one allocation.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory2.mapped_size());
+  manager_->SetMaxBytesForTesting(memory2.mapped_size());
   EXPECT_FALSE(manager_->enforce_memory_policy_pending());
 
   // LRU allocation should still be resident.
@@ -148,7 +148,7 @@ TEST_F(DiscardableSharedMemoryManagerTest, Purge) {
 }
 
 TEST_F(DiscardableSharedMemoryManagerTest, EnforceMemoryPolicy) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -161,7 +161,8 @@ TEST_F(DiscardableSharedMemoryManagerTest, EnforceMemoryPolicy) {
 
   // Not enough memory for one allocation.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory.mapped_size() - 1);
+  manager_->SetMaxBytesForTesting(memory.mapped_size() -
+                                  base::ByteSizeDelta(1));
   // We need to enforce memory policy as our memory usage is currently above
   // the limit.
   EXPECT_TRUE(manager_->enforce_memory_policy_pending());
@@ -186,7 +187,7 @@ TEST_F(DiscardableSharedMemoryManagerTest, EnforceMemoryPolicy) {
 
 TEST_F(DiscardableSharedMemoryManagerTest,
        ReduceMemoryAfterSegmentHasBeenDeleted) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region1;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -216,7 +217,7 @@ TEST_F(DiscardableSharedMemoryManagerTest,
   // Make sure the manager is able to reduce memory after the segment 1 was
   // deleted.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(0);
+  manager_->SetMaxBytesForTesting(base::ByteSize(0));
 
   // Unlock segment 2.
   task_environment_.FastForwardBy(base::Seconds(1));
@@ -225,7 +226,7 @@ TEST_F(DiscardableSharedMemoryManagerTest,
 
 #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 TEST_F(DiscardableSharedMemoryManagerTest, OnModerateMemoryPressure) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region1;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -243,7 +244,8 @@ TEST_F(DiscardableSharedMemoryManagerTest, OnModerateMemoryPressure) {
 
   // Allow two segments to be resident so moderate pressure should trim to one.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory1.mapped_size() + memory2.mapped_size());
+  manager_->SetMaxBytesForTesting(memory1.mapped_size() +
+                                  memory2.mapped_size());
   task_environment_.FastForwardBy(base::Seconds(1));
   memory1.Unlock(0, 0);
   task_environment_.FastForwardBy(base::Seconds(1));
@@ -257,14 +259,13 @@ TEST_F(DiscardableSharedMemoryManagerTest, OnModerateMemoryPressure) {
       task_environment_.QuitClosure());
   task_environment_.RunUntilQuit();
 
-  EXPECT_EQ(base::ByteSize(memory2.mapped_size()),
-            manager_->GetAllocatedSize());
+  EXPECT_EQ(memory2.mapped_size(), manager_->GetAllocatedSize());
   EXPECT_FALSE(memory1.IsMemoryResident());
   EXPECT_TRUE(memory2.IsMemoryResident());
 }
 
 TEST_F(DiscardableSharedMemoryManagerTest, OnCriticalMemoryPressure) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region1;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -281,7 +282,8 @@ TEST_F(DiscardableSharedMemoryManagerTest, OnCriticalMemoryPressure) {
   ASSERT_TRUE(memory2.Map(kDataSize));
 
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory1.mapped_size() + memory2.mapped_size());
+  manager_->SetMaxBytesForTesting(memory1.mapped_size() +
+                                  memory2.mapped_size());
   task_environment_.FastForwardBy(base::Seconds(1));
   memory1.Unlock(0, 0);
   task_environment_.FastForwardBy(base::Seconds(1));
@@ -317,20 +319,21 @@ class DiscardableSharedMemoryManagerScheduleEnforceMemoryPolicyTest
 
 class SetMaxBytesRunner : public base::DelegateSimpleThread::Delegate {
  public:
-  SetMaxBytesRunner(DiscardableSharedMemoryManager* manager, size_t bytes)
+  SetMaxBytesRunner(DiscardableSharedMemoryManager* manager,
+                    base::ByteSize bytes)
       : manager_(manager), bytes_(bytes) {}
   ~SetMaxBytesRunner() override = default;
 
-  void Run() override { manager_->SetMaxBytes(bytes_); }
+  void Run() override { manager_->SetMaxBytesForTesting(bytes_); }
 
  private:
   const raw_ptr<DiscardableSharedMemoryManager> manager_;
-  const size_t bytes_;
+  const base::ByteSize bytes_;
 };
 
 TEST_F(DiscardableSharedMemoryManagerScheduleEnforceMemoryPolicyTest,
        SetMaxBytesOnSimpleThread) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -339,7 +342,7 @@ TEST_F(DiscardableSharedMemoryManagerScheduleEnforceMemoryPolicyTest,
 
   // Set the max bytes to a value that will require EnforceMemoryPolicy()
   // to be schedule on a thread without a message loop.
-  SetMaxBytesRunner runner(manager_.get(), kDataSize - 1);
+  SetMaxBytesRunner runner(manager_.get(), kDataSize - base::ByteSizeDelta(1));
   base::DelegateSimpleThread thread(&runner, "max_bytes_setter");
   thread.Start();
   thread.Join();
@@ -348,7 +351,7 @@ TEST_F(DiscardableSharedMemoryManagerScheduleEnforceMemoryPolicyTest,
 #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 TEST_F(DiscardableSharedMemoryManagerTest,
        MemoryConsumerLimitUpdateAndRelease) {
-  constexpr int kDataSize = 1024;
+  constexpr base::ByteSize kDataSize = base::KiB(1);
 
   base::UnsafeSharedMemoryRegion shared_region1;
   manager_->AllocateLockedDiscardableSharedMemoryForClient(
@@ -366,7 +369,8 @@ TEST_F(DiscardableSharedMemoryManagerTest,
 
   // Allow two segments to be resident.
   task_environment_.FastForwardBy(base::Seconds(1));
-  manager_->SetMaxBytes(memory1.mapped_size() + memory2.mapped_size());
+  manager_->SetMaxBytesForTesting(memory1.mapped_size() +
+                                  memory2.mapped_size());
   task_environment_.FastForwardBy(base::Seconds(1));
   memory1.Unlock(0, 0);
   task_environment_.FastForwardBy(base::Seconds(1));
@@ -380,7 +384,7 @@ TEST_F(DiscardableSharedMemoryManagerTest,
   manager_->FlushMemoryPressureTaskRunnerForTesting(
       task_environment_.QuitClosure());
   task_environment_.RunUntilQuit();
-  EXPECT_EQ(base::ByteSize(memory1.mapped_size() + memory2.mapped_size()),
+  EXPECT_EQ(memory1.mapped_size() + memory2.mapped_size(),
             manager_->GetAllocatedSize());
   EXPECT_TRUE(memory1.IsMemoryResident());
   EXPECT_TRUE(memory2.IsMemoryResident());
@@ -390,8 +394,7 @@ TEST_F(DiscardableSharedMemoryManagerTest,
   manager_->FlushMemoryPressureTaskRunnerForTesting(
       task_environment_.QuitClosure());
   task_environment_.RunUntilQuit();
-  EXPECT_EQ(base::ByteSize(memory2.mapped_size()),
-            manager_->GetAllocatedSize());
+  EXPECT_EQ(memory2.mapped_size(), manager_->GetAllocatedSize());
   EXPECT_FALSE(memory1.IsMemoryResident());
   EXPECT_TRUE(memory2.IsMemoryResident());
 
@@ -401,8 +404,7 @@ TEST_F(DiscardableSharedMemoryManagerTest,
   manager_->FlushMemoryPressureTaskRunnerForTesting(
       task_environment_.QuitClosure());
   task_environment_.RunUntilQuit();
-  EXPECT_EQ(base::ByteSize(memory2.mapped_size()),
-            manager_->GetAllocatedSize());
+  EXPECT_EQ(memory2.mapped_size(), manager_->GetAllocatedSize());
 
   // Critical pressure (0% limit) should reduce limit and release all segments.
   test_memory_consumer_registry_.NotifyUpdateMemoryLimitAndRelease(

@@ -38,11 +38,13 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &features::kPaymentHandlerDialogUseInitiatorInUrlLoad,
     &features::kPaymentHandlerDialogUseFrameOriginAsInitiator,
     &features::kPaymentHandlerDynamicCustomSize,
+    &features::kPaymentRequestRejectOpaqueOrigins,
     &kAndroidPaymentIntentsOmitDeprecatedParameters,
     &kGooglePayViaAndroidIntents,
     &kOmitParametersInReadyToPay,
     &kReconnectOnLostConnectionToUpdatePaymentDetailsService,
     &kSecurePaymentConfirmationBbksAllowTeeStorage,
+    &kSecurePaymentConfirmationBbksAllowTeeStoragePreS,
     &kShowReadyToPayDebugInfo,
     &kSurfaceWalletErrorCodeFromIntent,
     &kUpdatePaymentDetailsIntentFilterInPaymentApp,
@@ -64,11 +66,13 @@ static int64_t JNI_PaymentFeatureMap_GetNativeMap(JNIEnv* env) {
 // Android only features.
 BASE_FEATURE(kAndroidPaymentIntentsOmitDeprecatedParameters,
              base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kGooglePayViaAndroidIntents, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kGooglePayViaAndroidIntents, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kOmitParametersInReadyToPay, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kReconnectOnLostConnectionToUpdatePaymentDetailsService,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kSecurePaymentConfirmationBbksAllowTeeStorage,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kSecurePaymentConfirmationBbksAllowTeeStoragePreS,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kShowReadyToPayDebugInfo, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSurfaceWalletErrorCodeFromIntent,

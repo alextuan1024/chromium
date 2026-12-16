@@ -38,6 +38,13 @@ cr-grid {
   width: 20px;
 }
 
+/* Hosts set --cr-theme-color-picker-custom-color-background instead, since
+ * this overrides --cr-theme-color-swatch-background set on the picker. */
+#customColor {
+  --cr-theme-color-swatch-background:
+      var(--cr-theme-color-picker-custom-color-background, transparent);
+}
+
 managed-dialog {
   --cr-dialog-width: min(calc(100% - 32px), 512px);
 }
@@ -52,4 +59,16 @@ cr-theme-color {
 
 :host-context([webui-rounded-icons]) #colorPickerIcon {
   -webkit-mask-image: url(chrome://resources/images/colorize.svg);
+}
+
+@media (forced-colors: active) {
+  /* Blink would force this masked background to Canvas and hide the icon, so
+   * use ButtonText, like cr_icon_button.css. For a picked custom color,
+   * updateCustomColor_() sets an inline color from the color pipeline, which
+   * already provides high contrast colors in Windows high contrast mode (see
+   * cr_button.css), so forced-color-adjust: none keeps it. */
+  #colorPickerIcon {
+    background-color: ButtonText;
+    forced-color-adjust: none;
+  }
 }

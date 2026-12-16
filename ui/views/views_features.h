@@ -14,7 +14,6 @@ namespace views::features {
 // Please keep alphabetized.
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kAllowWindowCaptureExclusionInRemoteSessions);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kApplyInitialUrlToWebContents);
-VIEWS_EXPORT BASE_DECLARE_FEATURE(kChildWindowRealignedOnWidgetMove);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kDisableDragDropForUnneededWidgets);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kEnableInputProtection);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kEnableTouchDragCursorSync);
@@ -28,6 +27,7 @@ VIEWS_EXPORT BASE_DECLARE_FEATURE(kNotifyCompositorOfWindowOcclusionOnMacOs);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kNotifyCompositorOfWindowVisibilityOnMacOs);
 #endif
 #if BUILDFLAG(IS_WIN)
+VIEWS_EXPORT BASE_DECLARE_FEATURE(kSkipRedundantInitialDwmFrameExtension);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kSkipRedundantMaximizedFrameChange);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kSkipRedundantSendFrameChanged);
 VIEWS_EXPORT BASE_DECLARE_FEATURE(kSkipRedundantWindowActivation);

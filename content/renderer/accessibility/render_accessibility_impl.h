@@ -8,6 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "base/callback_list.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/weak_ptr.h"
@@ -91,6 +93,8 @@ class CONTENT_EXPORT RenderAccessibilityImpl : public RenderAccessibility,
   ui::AXMode GetAXMode() const override;
   void SetPluginAXTreeActionTargetAdapter(
       PluginAXTreeActionTargetAdapter* adapter) override;
+  base::CallbackListSubscription AddSerializationObserver(
+      base::RepeatingClosure callback) override;
 #if BUILDFLAG(IS_CHROMEOS)
   void FireLayoutComplete() override;
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -164,12 +168,20 @@ class CONTENT_EXPORT RenderAccessibilityImpl : public RenderAccessibility,
   // Called whenever the "ack" message is received for a serialization message
   // sent to the browser process, indicating it was received.
   void OnSerializationReceived();
+  void NotifySerializationObservers();
+
+  void RunActionAfterLayout(base::OnceClosure callback);
+  void HitTestAfterLayout(
+      const gfx::Point& point,
+      ax::mojom::Event event_to_fire,
+      int request_id,
+      blink::mojom::RenderAccessibility::HitTestCallback callback);
+  void PerformActionAfterLayout(const ui::AXActionData& data);
 
   // RenderFrameObserver implementation.
   void OnDestruct() override;
 
   // Handlers for messages from the browser to the renderer.
-  void OnLoadInlineTextBoxes(const ui::AXActionTarget* target);
   void OnGetImageData(const ui::AXActionTarget* target,
                       const gfx::Size& max_size);
 
@@ -179,10 +191,6 @@ class CONTENT_EXPORT RenderAccessibilityImpl : public RenderAccessibility,
   // Marks all AXObjects with the given role in the current tree dirty.
   void MarkAllAXObjectsDirty(ax::mojom::Role role,
                              ax::mojom::Action event_from_action);
-
-  // Ensure that SendAccessibilitySerialization() will be called at the next
-  // available opportunity, so that any dirty objects will be serialized soon.
-  void ScheduleImmediateAXUpdate();
 
   // Returns the document for the active popup if any.
   blink::WebDocument GetPopupDocument();
@@ -261,9 +269,22 @@ class CONTENT_EXPORT RenderAccessibilityImpl : public RenderAccessibility,
   // mode and any other active AXContext objects' accessibility modes.
   ui::AXMode accessibility_mode_;
 
+  // Observers notified after each accessibility serialization is dispatched.
+  base::RepeatingClosureList serialization_observers_;
+
   // So we can queue up tasks to be executed later.
   base::WeakPtrFactory<RenderAccessibilityImpl>
       weak_factory_for_pending_events_{this};
+
+  // Used for deferred HitTest / PerformAction callbacks waiting on clean
+  // layout and AX (kept separate from |weak_factory_for_pending_events_| which
+  // enforces single in-flight HandleAXEvents serialization ACKs).
+  base::WeakPtrFactory<RenderAccessibilityImpl> weak_factory_for_actions_{this};
+
+  // Used to post and coalesce asynchronous serialization observer
+  // notifications after an AX serialization is dispatched.
+  base::WeakPtrFactory<RenderAccessibilityImpl>
+      weak_factory_for_serialization_observers_{this};
 
   friend class AXImageAnnotatorTest;
   friend class PluginActionHandlingTest;

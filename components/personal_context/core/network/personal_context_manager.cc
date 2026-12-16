@@ -5,14 +5,21 @@
 #include "components/personal_context/core/network/personal_context_manager.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/location.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
+#include "base/sequence_checker.h"
 #include "base/strings/strcat.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
@@ -22,6 +29,7 @@
 #include "components/personal_context/core/network/personal_context_fetcher.h"
 #include "components/personal_context/core/personal_context_debug_features.h"
 #include "components/personal_context/core/personal_context_types.h"
+#include "components/personal_context/proto/context_memory_service.pb.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "url/gurl.h"
@@ -34,20 +42,14 @@ constexpr char kContextMemoryServiceBaseUrl[] =
     "https://contextmemoryservice.pa.googleapis.com/v1";
 
 // Returns the base URL of the Context Memory Service. If the
-// `kContextMemoryServiceBaseUrlSwitch` is set, its value is returned. If the
-// `kContextMemoryServiceBaseUrlParam` feature parameter is set, its value is
-// returned. Otherwise, the production URL is returned.
+// `kContextMemoryServiceBaseUrlSwitch` is set, its value is returned.
+// Otherwise, the production URL is returned.
 GURL GetContextMemoryServiceBaseUrl() {
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
   if (command_line->HasSwitch(
           features::debug::kContextMemoryServiceBaseUrlSwitch)) {
     return GURL(command_line->GetSwitchValueASCII(
         features::debug::kContextMemoryServiceBaseUrlSwitch));
-  }
-  const std::string base_url_override =
-      features::debug::kContextMemoryServiceBaseUrlParam.Get();
-  if (!base_url_override.empty()) {
-    return GURL(base_url_override);
   }
 
   return GURL(kContextMemoryServiceBaseUrl);
@@ -61,9 +63,14 @@ size_t GetMaxParallelFeatureFetchers(proto::ContextMemoryFeature feature) {
   switch (feature) {
     case proto::CONTEXT_MEMORY_FEATURE_AMBIENT_AUTOFILL:
       return 2;
+    case proto::CONTEXT_MEMORY_FEATURE_KNOWLEDGE_VAULT:
+      // Vault browsing, search, and status polls run concurrently with
+      // long-running Ask calls.
+      return 4;
     case proto::CONTEXT_MEMORY_FEATURE_AT_MEMORY:
     case proto::CONTEXT_MEMORY_FEATURE_AUTO_TODOS:
     case proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH:
+    case proto::CONTEXT_MEMORY_FEATURE_PROJECT_RESUME:
       return 1;
     default:
       NOTREACHED();
@@ -80,7 +87,27 @@ size_t GetMaxParallelPiiFeatureFetchers(proto::ContextMemoryFeature feature) {
     case proto::CONTEXT_MEMORY_FEATURE_AT_MEMORY:
     case proto::CONTEXT_MEMORY_FEATURE_AUTO_TODOS:
     case proto::CONTEXT_MEMORY_FEATURE_SMART_SEARCH:
+    case proto::CONTEXT_MEMORY_FEATURE_KNOWLEDGE_VAULT:
+    case proto::CONTEXT_MEMORY_FEATURE_PROJECT_RESUME:
       return 1;
+    default:
+      NOTREACHED();
+  }
+}
+
+// The maximum number of parallel `MutateContext()` calls allowed for the
+// `feature`. Must be at least 1.
+// Unlike read requests, in-flight mutations are never cancelled when a new
+// mutation arrives; requests exceeding this cap fail with `kRequestThrottled`.
+size_t GetMaxParallelMutateFeatureFetchers(
+    proto::ContextMemoryFeature feature) {
+  switch (feature) {
+    case proto::CONTEXT_MEMORY_FEATURE_AUTO_TODOS:
+      return 10;
+    case proto::CONTEXT_MEMORY_FEATURE_KNOWLEDGE_VAULT:
+      // Allow overlapping capture or cold-start requests without prematurely
+      // throttling short bursts.
+      return 4;
     default:
       NOTREACHED();
   }
@@ -96,10 +123,16 @@ void RecordFetchContextResultHistogram(proto::ContextMemoryFeature feature,
 
 void RecordFetchContextLatencyHistogram(proto::ContextMemoryFeature feature,
                                         base::TimeDelta latency) {
-  base::UmaHistogramMediumTimes(
+  const std::string name =
       base::StrCat({"PersonalContext.FetchContext.Latency.",
-                    GetStringNameForContextMemoryFeature(feature)}),
-      latency);
+                    GetStringNameForContextMemoryFeature(feature)});
+  // Project Resume requests take minutes, which is more than the 3 minutes
+  // that `UmaHistogramMediumTimes()` covers.
+  if (feature == proto::CONTEXT_MEMORY_FEATURE_PROJECT_RESUME) {
+    base::UmaHistogramLongTimes100(name, latency);
+    return;
+  }
+  base::UmaHistogramMediumTimes(name, latency);
 }
 
 void RecordFetchPiiEntitiesResultHistogram(proto::ContextMemoryFeature feature,
@@ -114,6 +147,22 @@ void RecordFetchPiiEntitiesLatencyHistogram(proto::ContextMemoryFeature feature,
                                             base::TimeDelta latency) {
   base::UmaHistogramMediumTimes(
       base::StrCat({"PersonalContext.FetchPiiEntities.Latency.",
+                    GetStringNameForContextMemoryFeature(feature)}),
+      latency);
+}
+
+void RecordMutateContextResultHistogram(proto::ContextMemoryFeature feature,
+                                        bool success) {
+  base::UmaHistogramBoolean(
+      base::StrCat({"PersonalContext.MutateContext.Result.",
+                    GetStringNameForContextMemoryFeature(feature)}),
+      success);
+}
+
+void RecordMutateContextLatencyHistogram(proto::ContextMemoryFeature feature,
+                                         base::TimeDelta latency) {
+  base::UmaHistogramMediumTimes(
+      base::StrCat({"PersonalContext.MutateContext.Latency.",
                     GetStringNameForContextMemoryFeature(feature)}),
       latency);
 }
@@ -137,6 +186,7 @@ void PersonalContextManager::Shutdown() {
   weak_ptr_factory_.InvalidateWeakPtrs();
   active_fetchers_.clear();
   active_pii_fetchers_.clear();
+  active_mutate_fetchers_.clear();
 }
 
 void PersonalContextManager::FetchContext(
@@ -256,6 +306,75 @@ void PersonalContextManager::OnFetchPiiEntitiesResponse(
 
   RecordFetchPiiEntitiesResultHistogram(feature, /*success=*/true);
   std::move(callback).Run(FetchPiiEntitiesResult(std::move(fetch_response)));
+}
+
+void PersonalContextManager::MutateContext(
+    proto::ContextMemoryFeature feature,
+    const google::protobuf::MessageLite& request_metadata,
+    std::optional<base::TimeDelta> timeout,
+    MutateContextCallback callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  ActiveFeatureFetchers& fetchers_for_feature =
+      active_mutate_fetchers_[feature];
+  if (fetchers_for_feature.size() >=
+      GetMaxParallelMutateFeatureFetchers(feature)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<PersonalContextManager> weak_self,
+               proto::ContextMemoryFeature feature,
+               MutateContextCallback callback) {
+              if (!weak_self) {
+                return;
+              }
+              RecordMutateContextResultHistogram(feature, /*success=*/false);
+              std::move(callback).Run(MutateContextResult(
+                  base::unexpected(ContextMemoryError::FromExecutionError(
+                      ContextMemoryError::ExecutionError::kRequestThrottled))));
+            },
+            weak_ptr_factory_.GetWeakPtr(), feature, std::move(callback)));
+    return;
+  }
+
+  FetcherId fetcher_id = next_fetcher_id_++;
+  auto fetcher = std::make_unique<PersonalContextFetcher>(
+      feature, identity_manager_, url_loader_factory_, memory_service_url_);
+
+  auto [fetcher_it, inserted] =
+      fetchers_for_feature.emplace(fetcher_id, std::move(fetcher));
+  CHECK(inserted);
+  fetcher_it->second->MutateContext(
+      request_metadata, timeout,
+      base::BindOnce(&PersonalContextManager::OnMutateContextResponse,
+                     weak_ptr_factory_.GetWeakPtr(), feature, fetcher_id,
+                     base::TimeTicks::Now(), std::move(callback)));
+}
+
+void PersonalContextManager::OnMutateContextResponse(
+    proto::ContextMemoryFeature feature,
+    FetcherId fetcher_id,
+    base::TimeTicks start_time,
+    MutateContextCallback callback,
+    base::expected<const proto::MutateContextResponse, ContextMemoryError>
+        mutate_response) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  active_mutate_fetchers_[feature].erase(fetcher_id);
+
+  RecordMutateContextLatencyHistogram(feature,
+                                      base::TimeTicks::Now() - start_time);
+
+  if (!mutate_response.has_value()) {
+    RecordMutateContextResultHistogram(feature, /*success=*/false);
+    std::move(callback).Run(MutateContextResult(
+        base::unexpected(mutate_response.error()), /*server_request_id=*/""));
+    return;
+  }
+
+  RecordMutateContextResultHistogram(feature, /*success=*/true);
+  std::move(callback).Run(
+      MutateContextResult(base::ok(mutate_response->response_metadata()),
+                          mutate_response->server_request_id()));
 }
 
 }  // namespace personal_context

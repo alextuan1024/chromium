@@ -420,7 +420,7 @@ chromium-metrics-reviews@google.com.
   <int value="9" label="Off the record or guest profile"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/browser/ui/webauthn/passkey_upgrade_request_controller.h:PasskeyUpgradeResult) -->
+<!-- LINT.ThenChange(//components/webauthn/core/browser/webauthn_metrics_util.h:PasskeyUpgradeResult) -->
 
 <!-- LINT.IfChange(SignalAllAcceptedCredentialsResultEnum) -->
 
@@ -542,6 +542,19 @@ chromium-metrics-reviews@google.com.
   <int value="8" label="Canceled"/>
 </enum>
 
+<enum name="WebAuthenticationCoseAlgorithm">
+  <int value="-257" label="RS256"/>
+  <int value="-50" label="ML-DSA-87"/>
+  <int value="-49" label="ML-DSA-65"/>
+  <int value="-48" label="ML-DSA-44"/>
+  <int value="-37" label="PS256"/>
+  <int value="-36" label="ES512"/>
+  <int value="-35" label="ES384"/>
+  <int value="-8" label="EdDSA"/>
+  <int value="-7" label="ES256"/>
+  <int value="0" label="Unknown"/>
+</enum>
+
 <!-- LINT.IfChange(WebAuthenticationCredentialRequestResult) -->
 
 <enum name="WebAuthenticationCredentialRequestResult">
@@ -571,9 +584,14 @@ chromium-metrics-reviews@google.com.
   <int value="23" label="Android FIDO2 legacy error"/>
   <int value="24" label="Android Identity Credentials Module success"/>
   <int value="25" label="Android Identity Credentials Module error"/>
+  <int value="26" label="iOS Chrome GPM passkey success"/>
+  <int value="27" label="iOS Chrome GPM passkey error"/>
+  <int value="28" label="iOS WebKit passthrough GPM passkey success"/>
+  <int value="29" label="iOS WebKit passthrough non-GPM passkey success"/>
+  <int value="30" label="iOS WebKit passthrough error or cancellation"/>
 </enum>
 
-<!-- LINT.ThenChange(//content/browser/webauth/authenticator_request_outcome_enums.h:CredentialRequestResult) -->
+<!-- LINT.ThenChange(//components/webauthn/core/browser/webauthn_request_outcome_enums.h:CredentialRequestResult) -->
 
 <!-- LINT.IfChange(WebAuthenticationDeduplicatedType) -->
 
@@ -905,6 +923,15 @@ chromium-metrics-reviews@google.com.
   <int value="19" label="Blocked by actor task"/>
 </enum>
 
+<!-- LINT.IfChange(WebAuthenticationNonCanonicalRpIdOutcome) -->
+
+<enum name="WebAuthenticationNonCanonicalRpIdOutcome">
+  <int value="0" label="Allowed"/>
+  <int value="1" label="Rejected"/>
+</enum>
+
+<!-- LINT.ThenChange(//content/browser/webauth/webauth_request_security_checker_impl.h:NonCanonicalRpIdOutcome) -->
+
 <!-- LINT.IfChange(ErrorUIEventType) -->
 
 <enum name="WebAuthenticationPasskeyUnlockErrorUiEvent">
@@ -935,7 +962,7 @@ chromium-metrics-reviews@google.com.
   <int value="4" label="WebAuthn Immediate Get Request"/>
 </enum>
 
-<!-- LINT.ThenChange(//content/browser/webauth/authenticator_request_outcome_enums.h:AuthenticationRequestMode) -->
+<!-- LINT.ThenChange(//components/webauthn/core/browser/webauthn_request_outcome_enums.h:AuthenticationRequestMode) -->
 
 <!-- LINT.IfChange(WebAuthenticationResidentKeyRequirement) -->
 
@@ -950,6 +977,17 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//third_party/blink/renderer/modules/credentialmanagement/authentication_credentials_container.cc:WebAuthenticationResidentKeyRequirement) -->
+
+<!-- LINT.IfChange(WebAuthenticationRpIdCanonicalForm) -->
+
+<enum name="WebAuthenticationRpIdCanonicalForm">
+  <int value="0" label="Canonical"/>
+  <int value="1" label="Canonical after ASCII lowercasing"/>
+  <int value="2" label="Non-canonical (e.g. Unicode or percent-encoded)"/>
+  <int value="3" label="Invalid host"/>
+</enum>
+
+<!-- LINT.ThenChange(//components/webauthn/core/browser/webauthn_security_utils.h:RpIdCanonicalForm) -->
 
 <!-- LINT.IfChange(WebAuthenticationUnexportableKeyProviderType) -->
 

@@ -5,6 +5,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/files/file_path.h"
@@ -12,29 +14,37 @@
 #include "base/functional/function_ref.h"
 #include "base/json/values_util.h"
 #include "base/memory/weak_ptr.h"
+#include "base/run_loop.h"
 #include "base/scoped_observation.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
-#include "base/test/power_monitor_test.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
 #include "base/version.h"
 #include "components/optimization_guide/core/model_execution/configs/manifest_builder.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/disk_space_status.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_broker_state.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/manifest_monitor.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/test/fake_manifest_broker.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/test/manifest_component_directory.h"
+#include "components/optimization_guide/core/model_execution/manifest_broker/test/scenario_builder.h"
 #include "components/optimization_guide/core/model_execution/manifest_broker/test/test_manifest_asset_manager_component_state.h"
+#include "components/optimization_guide/core/model_execution/on_device_capability.h"
 #include "components/optimization_guide/core/model_execution/on_device_model_names.h"
 #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
 #include "components/optimization_guide/core/model_execution/test/mock_download_progress_observer.h"
 #include "components/optimization_guide/core/model_execution/usage_tracker.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
+#include "components/optimization_guide/public/mojom/model_broker.mojom.h"
 #include "components/prefs/testing_pref_service.h"
 #include "components/update_client/update_client.h"
 #include "components/update_client/update_client_errors.h"
@@ -49,10 +59,8 @@
 namespace optimization_guide {
 namespace {
 
-using UnavailableReason = std::optional<mojom::ModelUnavailableReason>;
-using CanCreateSessionFuture = base::test::TestFuture<
-    std::optional<mojom::ModelUnavailableReason>,
-    std::optional<mojom::ModelNotSupportedDetailedReason>>;
+using CheckAvailabilityFuture =
+    base::test::TestFuture<mojom::ModelUnavailableInfoPtr>;
 
 // Helper to build a manifest for testing.
 // Each asset added to this manifest will be associated with
@@ -166,14 +174,30 @@ class DummyManifest {
 
 class ManifestAssetManagerTest : public testing::Test {
  public:
-  ManifestAssetManagerTest() {
-    scoped_feature_list_.InitWithFeatures(
-        {features::kOptimizationGuideModelExecution},
-        {features::kAIModelUnloadableProgress});
+  void SetUp() override {
+    if (!features::IsOnDeviceExecutionEnabled()) {
+      GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+    }
   }
 
   void UpdateManifest(const DummyManifest& manifest) {
     component_state_.UpdateManifest(manifest.BuildAsset());
+  }
+
+  void UpdateCorruptManifest() {
+    std::unique_ptr<ManifestComponentDirectory> manifest_dir =
+        DummyManifest().BuildAsset();
+    ASSERT_TRUE(base::WriteFile(manifest_dir->path().Append(kManifestFileName),
+                                "corrupt"));
+    component_state_.UpdateManifest(std::move(manifest_dir));
+  }
+
+  OnDeviceModelEligibilityReason WaitForEligibility(
+      mojom::OnDeviceFeature feature) {
+    base::test::TestFuture<OnDeviceModelEligibilityReason> future;
+    manifest_broker_state_->GetOnDeviceModelEligibilityAsync(
+        feature, {}, future.GetCallback());
+    return future.Get();
   }
 
   void MakeAssetInstallable(const DummyAsset& asset) {
@@ -191,11 +215,15 @@ class ManifestAssetManagerTest : public testing::Test {
     UpdateManifest(dummy_manifest);
   }
 
-  void Startup() {
+  void Startup(ManifestBrokerState::IsModelEnabledCallback is_model_enabled =
+                   base::BindRepeating([](OnDeviceBaseModel,
+                                          OnDeviceModelCategory) {
+                     return true;
+                   })) {
     manifest_broker_state_ = std::make_unique<ManifestBrokerState>(
         local_state_.local_state(), component_state_.CreateDelegate(),
-        fake_launcher_.LaunchFn(),
-        &component_state_.component_update_service());
+        fake_launcher_.LaunchFn(), &component_state_.component_update_service(),
+        std::move(is_model_enabled));
     model_broker_client_ = std::make_unique<ModelBrokerClient>(
         manifest_broker_state_->BindAndPassRemoteBroker(), nullptr);
     // Bind a subscriber to trigger initialization.
@@ -215,10 +243,18 @@ class ManifestAssetManagerTest : public testing::Test {
     return future.Get();
   }
 
+  std::vector<mojom::BrokerAssetInfoPtr> GetBrokerAssets() {
+    base::test::TestFuture<mojom::BrokerStateInfoPtr> future;
+    manifest_broker_state_->GetStateInfo(future.GetCallback());
+    return std::move(future.Take()->assets);
+  }
+
  protected:
+  base::test::ScopedFeatureList scoped_feature_list_{
+      {features::kOptimizationGuideModelExecution},
+      {features::kAIModelUnloadableProgress}};
   base::test::TaskEnvironment task_environment_{
       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
-  base::test::ScopedFeatureList scoped_feature_list_;
   ModelBrokerPrefService local_state_;
   TestManifestAssetManagerComponentState component_state_;
   on_device_model::FakeOnDeviceServiceSettings fake_settings_;
@@ -522,10 +558,12 @@ TEST_F(ManifestAssetManagerTest, SimulatesAssetReady) {
   auto& subscriber =
       model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
 
-  CanCreateSessionFuture future;
-  subscriber.CanCreateSession({}, future.GetCallback());
-  EXPECT_EQ(future.Get<UnavailableReason>(),
-            mojom::ModelUnavailableReason::kPendingAssets);
+  CheckAvailabilityFuture future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          future.GetCallback());
+  EXPECT_EQ(future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
 
   base::HistogramTester histogram_tester;
   MakeAssetInstallable(asset);
@@ -735,6 +773,92 @@ TEST_F(ManifestAssetManagerTest, UninstallsWhenRunningOutOfDiskSpace) {
       Manifest::UninstallReason::kInsufficientDisk, 1);
 }
 
+TEST_F(ManifestAssetManagerTest, DoesNotUninstallOnManifestParseError) {
+  DummyAsset asset = DummyAsset::For("compose");
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  MakeAssetsInstallable(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  SimulateShutdown();
+
+  base::HistogramTester histogram_tester;
+  UpdateCorruptManifest();
+  Startup();
+  EXPECT_EQ(WaitForEligibility(mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kFeatureExecutionNotEnabled);
+  task_environment_.FastForwardBy(base::Seconds(11));
+  EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.ManifestLoadOutcome",
+      ManifestMonitor::LoadOutcome::kProtoParseError, 1);
+
+  // Disabling the setting still uninstalls after the parse error.
+  local_state_.local_state().SetBoolean(
+      model_execution::prefs::localstate::kOnDeviceAiUserSettingsEnabled,
+      false);
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
+      Manifest::UninstallReason::kDisallowedByUser, 1);
+}
+
+TEST_F(ManifestAssetManagerTest,
+       MidSessionManifestParseErrorPreservesValidManifest) {
+  DummyAsset asset = DummyAsset::For("compose");
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  MakeAssetsInstallable(DummyManifest().Add(asset));
+  Startup();
+  base::WeakPtr<ModelClient> client =
+      WaitForClient(mojom::OnDeviceFeature::kCompose);
+  ASSERT_TRUE(client);
+
+  base::HistogramTester histogram_tester;
+  UpdateCorruptManifest();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return histogram_tester.GetBucketCount(
+               "OptimizationGuide.OnDeviceModel.ManifestLoadOutcome",
+               ManifestMonitor::LoadOutcome::kProtoParseError) == 1;
+  }));
+  task_environment_.FastForwardBy(base::Seconds(11));
+  EXPECT_TRUE(client);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
+  EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
+}
+
+TEST_F(ManifestAssetManagerTest,
+       RecoversFromManifestParseErrorWhenValidManifestArrives) {
+  DummyAsset asset = DummyAsset::For("compose");
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  MakeAssetsInstallable(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  SimulateShutdown();
+
+  base::HistogramTester histogram_tester;
+  UpdateCorruptManifest();
+  Startup();
+  EXPECT_EQ(WaitForEligibility(mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kFeatureExecutionNotEnabled);
+
+  UpdateManifest(DummyManifest().Add(asset));
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_TRUE(WaitForClient(mojom::OnDeviceFeature::kCompose));
+  // The kept model is reused without uninstalling or downloading it again.
+  EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.ManifestLoadOutcome",
+      ManifestMonitor::LoadOutcome::kProtoParseError, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.ManifestLoadOutcome",
+      ManifestMonitor::LoadOutcome::kSuccess, 1);
+}
+
 TEST_F(ManifestAssetManagerTest, DoesNotInstallWhenFeatureNotEnabled) {
   DummyAsset asset = DummyAsset::For("compose");
   usage_tracker_.RaisePriority(asset.use_case,
@@ -932,6 +1056,9 @@ TEST_F(ManifestAssetManagerTest, DoesNotInstallWhenNotEnoughDiskSpace) {
   Startup();
   task_environment_.RunUntilIdle();
   EXPECT_FALSE(component_state_.IsRegistered(asset.ToInstallTarget()));
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kInsufficientDiskSpace);
   histogram_tester.ExpectUniqueSample(
       "OptimizationGuide.ModelExecution.OnDeviceModelInstallCriteria."
       "AtRegistration.DiskSpaceWhenNotEnoughAvailable",
@@ -961,10 +1088,10 @@ TEST_F(ManifestAssetManagerTest, AssetRemainsInstalledAfterRetentionPeriod) {
   Startup();
   EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
 
-  // Within the 30-day retention period, the asset should remain installed.
+  // Within the 45-day retention period, the asset should remain installed.
   {
     base::HistogramTester histogram_tester;
-    task_environment_.FastForwardBy(base::Days(29));
+    task_environment_.FastForwardBy(base::Days(44));
     UpdateManifest(DummyManifest().Add(asset));
     task_environment_.RunUntilIdle();
     EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
@@ -1000,10 +1127,10 @@ TEST_F(ManifestAssetManagerTest,
   Startup();
   EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
 
-  // Within the 30-day retention period, the asset should remain installed.
+  // Within the 45-day retention period, the asset should remain installed.
   {
     base::HistogramTester histogram_tester;
-    task_environment_.FastForwardBy(base::Days(29));
+    task_environment_.FastForwardBy(base::Days(44));
     UpdateManifest(DummyManifest().Add(asset));
     task_environment_.RunUntilIdle();
     EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
@@ -1012,7 +1139,7 @@ TEST_F(ManifestAssetManagerTest,
         1);
   }
 
-  // After the 30-day retention period expires, the asset should be uninstalled.
+  // After the 45-day retention period expires, the asset should be uninstalled.
   {
     base::HistogramTester histogram_tester;
     task_environment_.FastForwardBy(base::Days(2));
@@ -1044,11 +1171,11 @@ TEST_F(ManifestAssetManagerTest, AutoRemoveUnusedModelsPrefControlsEviction) {
   Startup();
   EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
 
-  // Advance past the 30-day retention period. Because auto-remove is false, the
+  // Advance past the 45-day retention period. Because auto-remove is false, the
   // asset should remain installed.
   {
     base::HistogramTester histogram_tester;
-    task_environment_.FastForwardBy(base::Days(31));
+    task_environment_.FastForwardBy(base::Days(46));
     UpdateManifest(DummyManifest().Add(asset));
     ASSERT_TRUE(base::test::RunUntil([&]() {
       return histogram_tester
@@ -1067,6 +1194,111 @@ TEST_F(ManifestAssetManagerTest, AutoRemoveUnusedModelsPrefControlsEviction) {
           kOnDeviceAiAutoRemoveUnusedModelsEnabled,
       true);
   EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+}
+
+TEST_F(ManifestAssetManagerTest,
+       IncompleteDownloadCleanedUpWhenPriorityDecaysOnRestart) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{kOnDeviceModelUsageTracking,
+        {{"recent_use_period", "15d"}, {"retention_period", "30d"}}}},
+      {});
+
+  DummyAsset asset = DummyAsset::For("compose");
+  component_state_.SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_FALSE(component_state_.IsInstalled(asset.ToInstallTarget()));
+
+  SimulateShutdown();
+  // Advance into the kRetain window (>15d recent-use, <=30d retention); an
+  // incomplete download should be cleaned up instead of resumed on startup.
+  base::HistogramTester histogram_tester;
+  task_environment_.FastForwardBy(base::Days(16));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+  EXPECT_FALSE(component_state_.IsRegistered(asset.ToInstallTarget()));
+  EXPECT_EQ(component_state_.GetRegistrationCount(asset.public_key), 0);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
+      Manifest::UninstallReason::kIncompleteDownload, 1);
+}
+
+TEST_F(ManifestAssetManagerTest,
+       IncompleteDownloadCleanedUpWhenPriorityDropsMidSession) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{kOnDeviceModelUsageTracking,
+        {{"recent_use_period", "15d"}, {"retention_period", "30d"}}}},
+      {});
+
+  DummyAsset asset = DummyAsset::For("compose");
+  component_state_.SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_EQ(component_state_.GetRegistrationCount(asset.public_key), 1);
+
+  // Decay priority to kRetain (>15d recent-use, <=30d retention) and trigger a
+  // registration update; the incomplete download should be cleaned up.
+  base::HistogramTester histogram_tester;
+  task_environment_.FastForwardBy(base::Days(16));
+  UpdateManifest(DummyManifest().Add(asset));
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+  EXPECT_FALSE(component_state_.IsRegistered(asset.ToInstallTarget()));
+  EXPECT_EQ(component_state_.GetRegistrationCount(asset.public_key), 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
+      Manifest::UninstallReason::kIncompleteDownload, 1);
+}
+
+TEST_F(ManifestAssetManagerTest,
+       IncompleteUpgradeCleanedUpWhenPriorityDropsMidSession) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{kOnDeviceModelUsageTracking,
+        {{"recent_use_period", "15d"}, {"retention_period", "30d"}}}},
+      {});
+
+  DummyAsset asset_v1 = DummyAsset::For("compose")
+                            .WithAssetId("gemma4_component")
+                            .WithVersion("1.0.0.0");
+  DummyAsset asset_v2 = asset_v1.WithVersion("2.0.0.0");
+  usage_tracker_.RaisePriority(asset_v1.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  MakeAssetsInstallable(DummyManifest().Add(asset_v1));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset_v1.ToInstallTarget()));
+  EXPECT_EQ(ManifestAssetManager::GetModelInstallState(
+                local_state_.local_state(), OnDeviceBaseModel::kGemma4),
+            OnDeviceModelControl::ModelInstallState::kInstalled);
+
+  // Start an upgrade to v2 while offline so it stalls in kOnDemandDownloading.
+  component_state_.SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  UpdateManifest(DummyManifest().Add(asset_v2));
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset_v2.ToInstallTarget()));
+
+  // Decay priority to kRetain (>15d recent-use, <=30d retention) and trigger a
+  // registration update; the interrupted upgrade must be cleaned up with
+  // kTargetVersionChanged and recorded as kUninstalledObsolete.
+  base::HistogramTester histogram_tester;
+  task_environment_.FastForwardBy(base::Days(16));
+  UpdateManifest(DummyManifest().Add(asset_v2));
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset_v2.public_key));
+  EXPECT_EQ(ManifestAssetManager::GetModelInstallState(
+                local_state_.local_state(), OnDeviceBaseModel::kGemma4),
+            OnDeviceModelControl::ModelInstallState::kUninstalledObsolete);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Gemma4",
+      Manifest::UninstallReason::kTargetVersionChanged, 1);
 }
 
 TEST_F(ManifestAssetManagerTest, DoesNotInstallWhenNoEligibleUseCaseUse) {
@@ -1108,14 +1340,14 @@ TEST_F(ManifestAssetManagerTest, UninstallModels) {
       "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
       Manifest::UninstallReason::kUserRequested, 1);
 
-  // Re-install the asset and advance past the 30-day retention period. Because
+  // Re-install the asset and advance past the 45-day retention period. Because
   // auto-remove is still false, background eviction must remain disabled.
   task_environment_.FastForwardBy(base::Seconds(2));
   MakeAssetsInstallable(DummyManifest().Add(asset));
   manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
   EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
   EXPECT_EQ(component_state_.GetRegistrationCount(asset.public_key), 2);
-  task_environment_.FastForwardBy(base::Days(31));
+  task_environment_.FastForwardBy(base::Days(46));
   UpdateManifest(DummyManifest().Add(asset));
   task_environment_.RunUntilIdle();
   EXPECT_FALSE(component_state_.WasUninstallRequested(asset.public_key));
@@ -1145,9 +1377,9 @@ TEST_F(ManifestAssetManagerTest,
   EXPECT_TRUE(
       component_state_.WaitForRegistration(test_asset.ToInstallTarget()));
 
-  // Advance past the 30-day retention period so `test_asset` is kEvictable,
+  // Advance past the 45-day retention period so `test_asset` is kEvictable,
   // but retained because auto-remove is disabled.
-  task_environment_.FastForwardBy(base::Days(31));
+  task_environment_.FastForwardBy(base::Days(46));
 
   base::HistogramTester histogram_tester;
   manifest_broker_state_->UninstallCapability(OnDeviceBaseModel::kGemma4);
@@ -1323,9 +1555,10 @@ TEST_F(ManifestAssetManagerTest, AssetAvailableAfterManifestUpdate) {
   UpdateManifest(DummyManifest().Add(asset));
 
   // The client should remain available and able to create sessions immediately.
-  CanCreateSessionFuture can_create_future;
-  subscriber.CanCreateSession({}, can_create_future.GetCallback());
-  EXPECT_EQ(can_create_future.Get<UnavailableReason>(), std::nullopt);
+  CheckAvailabilityFuture can_create_future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          can_create_future.GetCallback());
+  EXPECT_FALSE(can_create_future.Get());
 }
 
 TEST_F(ManifestAssetManagerTest,
@@ -1361,8 +1594,9 @@ TEST_F(ManifestAssetManagerTest,
 
   auto& subscriber =
       model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
-  CanCreateSessionFuture future;
-  subscriber.CanCreateSession({}, future.GetCallback());
+  CheckAvailabilityFuture future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          future.GetCallback());
 
   EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
   EXPECT_TRUE(
@@ -1379,7 +1613,7 @@ TEST_F(ManifestAssetManagerTest,
   // does not emit a transient kNotDownloaded before OnAssetReady delivers the
   // install path.
   component_state_.RunPendingRegistrations(asset.public_key);
-  EXPECT_EQ(future.Get<UnavailableReason>(), std::nullopt);
+  EXPECT_FALSE(future.Get());
 
   base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
   subscriber.WaitForClient(client_future.GetCallback());
@@ -1528,7 +1762,7 @@ TEST_F(ManifestAssetManagerTest,
   EXPECT_TRUE(component_state_.IsUninstalled(orphan_v1.public_key));
   histogram_tester.ExpectUniqueSample(
       "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
-      Manifest::UninstallReason::kObsolete, 1);
+      Manifest::UninstallReason::kTargetVersionChanged, 1);
 }
 
 TEST_F(ManifestAssetManagerTest,
@@ -1560,7 +1794,7 @@ TEST_F(ManifestAssetManagerTest,
   EXPECT_TRUE(component_state_.IsUninstalled(target.public_key));
   histogram_tester.ExpectUniqueSample(
       "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason.Unknown",
-      Manifest::UninstallReason::kObsolete, 1);
+      Manifest::UninstallReason::kInterruptedUninstallOrInvalidDir, 1);
 }
 
 TEST_F(ManifestAssetManagerTest, OrphanedAssetScanDisabledByFeature) {
@@ -1608,8 +1842,9 @@ TEST_F(ManifestAssetManagerTest, DeferPendingAssetsUntilRegistered) {
 
   auto& subscriber =
       model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
-  CanCreateSessionFuture future;
-  subscriber.CanCreateSession({}, future.GetCallback());
+  CheckAvailabilityFuture future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          future.GetCallback());
 
   // Wait for disk-space evaluation, registration request, and manifest solution
   // config loading. Still registering `asset`, so the factory has not yet been
@@ -1626,11 +1861,12 @@ TEST_F(ManifestAssetManagerTest, DeferPendingAssetsUntilRegistered) {
   EXPECT_FALSE(future.IsReady());
 
   // Complete registration (not yet installed on disk): the factory is notified
-  // that the asset is not downloaded, resolving CanCreateSession with
+  // that the asset is not downloaded, resolving CheckAvailability with
   // kPendingAssets.
   component_state_.RunPendingRegistrations(asset.public_key);
-  EXPECT_EQ(future.Get<UnavailableReason>(),
-            mojom::ModelUnavailableReason::kPendingAssets);
+  EXPECT_EQ(future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
 
   // Simulate download completion: the model client becomes ready.
   MakeAssetInstallable(asset);
@@ -1668,11 +1904,13 @@ TEST_F(ManifestAssetManagerTest,
   // BrokerAssetState::kNotInstalled).
   auto& subscriber =
       model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
-  CanCreateSessionFuture can_create_future;
-  subscriber.CanCreateSession({}, can_create_future.GetCallback());
+  CheckAvailabilityFuture can_create_future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          can_create_future.GetCallback());
   component_state_.RunPendingRegistrations();
-  EXPECT_EQ(can_create_future.Get<UnavailableReason>(),
-            mojom::ModelUnavailableReason::kPendingAssets);
+  EXPECT_EQ(can_create_future.Get(),
+            mojom::ModelUnavailableInfo::New(
+                mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
   {
     auto assets = get_broker_assets();
     ASSERT_EQ(assets.size(), 1u);
@@ -1820,7 +2058,8 @@ TEST_F(ManifestAssetManagerTest, GetModelsReflectsComponentStates) {
     auto models = get_models();
     ASSERT_EQ(models.size(), 3u);
     EXPECT_EQ(models[0].base_model, OnDeviceBaseModel::kV3NanoCpu);
-    EXPECT_EQ(models[0].status, OnDeviceModelControl::ModelStatus::kDownloading);
+    EXPECT_EQ(models[0].status,
+              OnDeviceModelControl::ModelStatus::kDownloading);
     EXPECT_EQ(models[0].size_bytes, 0u);
   }
 
@@ -1871,7 +2110,8 @@ TEST_F(ManifestAssetManagerTest, GetModelsReflectsComponentStates) {
   {
     auto models = get_models();
     ASSERT_EQ(models.size(), 3u);
-    EXPECT_EQ(models[0].status, OnDeviceModelControl::ModelStatus::kDownloading);
+    EXPECT_EQ(models[0].status,
+              OnDeviceModelControl::ModelStatus::kDownloading);
     EXPECT_EQ(models[1].status,
               OnDeviceModelControl::ModelStatus::kDownloadable);
     EXPECT_EQ(models[2].status, OnDeviceModelControl::ModelStatus::kUpdating);
@@ -1941,7 +2181,8 @@ TEST_F(ManifestAssetManagerTest, GetModelsEmptyOnUninstallManifest) {
     manifest_broker_state_->GetModels(future.GetCallback());
     ASSERT_EQ(future.Get().size(), 1u);
     EXPECT_EQ(future.Get()[0].base_model, OnDeviceBaseModel::kGemma4);
-    EXPECT_EQ(future.Get()[0].status, OnDeviceModelControl::ModelStatus::kReady);
+    EXPECT_EQ(future.Get()[0].status,
+              OnDeviceModelControl::ModelStatus::kReady);
   }
 
   // Turning off the user setting activates an uninstall manifest with no
@@ -1985,22 +2226,23 @@ TEST_F(ManifestAssetManagerTest,
                       proto::BaseModelRecipe::BACKEND_TYPE_GPU,
                       proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
                       {}, 100)));
-  builder.Add("base_recipe_2",
-              BaseModelRecipe(
-                  FileReference(base_asset.asset_id, "weights.bin"),
-                  BaseModelRecipeArgs(
-                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
-                      proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE,
-                      {}, 100)));
+  builder.Add(
+      "base_recipe_2",
+      BaseModelRecipe(
+          FileReference(base_asset.asset_id, "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE, {},
+              100)));
 
   builder.Add("ready_adapt_recipe",
               AdaptationRecipe("base_recipe_2",
                                FileReference(ready_adapt_asset.asset_id,
                                              "adaptation_weights.bin")));
 
-  builder.Add("base_1_solution",
-              SolutionRecipe("base_recipe_1",
-                             FileReference("manifest", "config.pb")));
+  builder.Add(
+      "base_1_solution",
+      SolutionRecipe("base_recipe_1", FileReference("manifest", "config.pb")));
   builder.Add("ready_adapt_solution",
               SolutionRecipe("ready_adapt_recipe",
                              FileReference("manifest", "config.pb")));
@@ -2033,7 +2275,273 @@ TEST_F(ManifestAssetManagerTest,
   ASSERT_EQ(models.size(), 1u);
   EXPECT_EQ(models[0].base_model, OnDeviceBaseModel::kGemma4);
   EXPECT_EQ(models[0].status, OnDeviceModelControl::ModelStatus::kReady);
+  EXPECT_EQ(models[0].category, OnDeviceModelCategory::kGeneralPurpose);
+  EXPECT_EQ(models[0].display_name, "Gemma 4");
   EXPECT_GT(models[0].size_bytes, 0u);
+}
+
+TEST_F(ManifestAssetManagerTest, GetModelsReadsManifestModelIdAndUiMetadata) {
+  DummyAsset visible_asset =
+      DummyAsset::For("proofreader").WithAssetId("custom_proofreader_asset");
+  DummyAsset hidden_asset =
+      DummyAsset::For("compose").WithAssetId("custom_hidden_gemma_asset");
+  DummyAsset future_enum_asset =
+      DummyAsset::For("prompt_api").WithAssetId("nano_v3_gpu_component");
+
+  MakeAssetInstallable(visible_asset);
+  MakeAssetInstallable(hidden_asset);
+  MakeAssetInstallable(future_enum_asset);
+
+  ManifestBuilder builder;
+  builder.Add(
+      visible_asset.asset_id,
+      OnDemandComponent(
+          visible_asset.public_key, visible_asset.version,
+          proto::MODEL_ID_PROOFREADER_SMALL_EXPERT,
+          ModelUiMetadata(proto::MODEL_CATEGORY_PROOFREADING, "Gemma 197M")));
+  // Explicit model_id without ui_metadata means hidden.
+  builder.Add(hidden_asset.asset_id,
+              OnDemandComponent(hidden_asset.public_key, hidden_asset.version,
+                                proto::MODEL_ID_GEMMA_4));
+  // An unrecognized future open-enum model_id must resolve to kUnknown rather
+  // than falling back to legacy asset_id string matching.
+  builder.Add(
+      future_enum_asset.asset_id,
+      OnDemandComponent(
+          future_enum_asset.public_key, future_enum_asset.version,
+          static_cast<proto::ModelId>(999),
+          ModelUiMetadata(proto::MODEL_CATEGORY_GENERAL_PURPOSE, "Future")));
+
+  builder.Add(
+      "visible_recipe",
+      BaseModelRecipe(
+          FileReference(visible_asset.asset_id, "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE, {},
+              100)));
+  builder.Add("hidden_recipe",
+              BaseModelRecipe(
+                  FileReference(hidden_asset.asset_id, "weights.bin"),
+                  BaseModelRecipeArgs(
+                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                      proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
+                      {}, 100)));
+  builder.Add("future_enum_recipe",
+              BaseModelRecipe(
+                  FileReference(future_enum_asset.asset_id, "weights.bin"),
+                  BaseModelRecipeArgs(
+                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                      proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
+                      {}, 100)));
+
+  builder.Add(
+      "visible_solution",
+      SolutionRecipe("visible_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(
+      "hidden_solution",
+      SolutionRecipe("hidden_recipe", FileReference("manifest", "config.pb")));
+  builder.Add("future_enum_solution",
+              SolutionRecipe("future_enum_recipe",
+                             FileReference("manifest", "config.pb")));
+
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "proofreader"},
+              "visible_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "compose"},
+              "hidden_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "prompt_api"},
+              "future_enum_solution");
+
+  auto manifest_component =
+      std::make_unique<ManifestComponentDirectory>(builder.Build());
+  manifest_component->Add("config.pb", proto::SolutionConfig());
+  component_state_.UpdateManifest(std::move(manifest_component));
+
+  usage_tracker_.RaisePriority("proofreader",
+                               UsageTracker::Priority::kUserBlocking);
+  usage_tracker_.RaisePriority("compose",
+                               UsageTracker::Priority::kUserBlocking);
+  usage_tracker_.RaisePriority("prompt_api",
+                               UsageTracker::Priority::kUserBlocking);
+
+  base::HistogramTester histogram_tester;
+  Startup();
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(visible_asset.ToInstallTarget()));
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(hidden_asset.ToInstallTarget()));
+  EXPECT_TRUE(component_state_.WaitForRegistration(
+      future_enum_asset.ToInstallTarget()));
+
+  base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>> future;
+  manifest_broker_state_->GetModels(future.GetCallback());
+  std::vector<OnDeviceModelControl::ModelInfo> models = future.Take();
+
+  EXPECT_THAT(models,
+              testing::ElementsAre(testing::AllOf(
+                  testing::Field(&OnDeviceModelControl::ModelInfo::base_model,
+                                 OnDeviceBaseModel::kProofreaderSmallExpert),
+                  testing::Field(&OnDeviceModelControl::ModelInfo::status,
+                                 OnDeviceModelControl::ModelStatus::kReady),
+                  testing::Field(&OnDeviceModelControl::ModelInfo::category,
+                                 OnDeviceModelCategory::kProofreading),
+                  testing::Field(&OnDeviceModelControl::ModelInfo::display_name,
+                                 "Gemma 197M"))));
+
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.InstalledModel",
+      OnDeviceBaseModel::kProofreaderSmallExpert, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.InstalledModel",
+      OnDeviceBaseModel::kGemma4, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.InstalledModel",
+      OnDeviceBaseModel::kUnknown, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.InstalledModel",
+      OnDeviceBaseModel::kV3NanoGpu, 0);
+
+  // Update attempt telemetry uses the manifest `model_id` rather than the
+  // arbitrary `asset_id`.
+  component_state_.SendUpdateEvent(visible_asset.public_key,
+                                   update_client::ComponentState::kUpToDate);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUpdateAttemptOutcome."
+      "ProofreaderSmallExpert",
+      ManifestAssetManager::UpdateAttemptOutcome::kUpToDate, 1);
+
+  // Uninstalling hidden capabilities (missing `ui_metadata`) is ignored.
+  manifest_broker_state_->UninstallCapability(OnDeviceBaseModel::kGemma4);
+  task_environment_.FastForwardBy(base::Seconds(2));
+  EXPECT_FALSE(component_state_.WasUninstallRequested(hidden_asset.public_key));
+  manifest_broker_state_->UninstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  EXPECT_TRUE(component_state_.WaitForUninstall(visible_asset.public_key));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason."
+      "ProofreaderSmallExpert",
+      Manifest::UninstallReason::kUserRequested, 1);
+
+  // Reinstalling the visible capability works via manifest metadata.
+  manifest_broker_state_->InstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(visible_asset.ToInstallTarget()));
+}
+
+TEST_F(ManifestAssetManagerTest, IsModelEnabledGatesGetModelsAndActions) {
+  DummyAsset nano_asset =
+      DummyAsset::For("compose").WithAssetId("nano_v3_gpu_component");
+  DummyAsset proofreader_asset =
+      DummyAsset::For("proofreader").WithAssetId("custom_proofreader_asset");
+
+  MakeAssetInstallable(nano_asset);
+  MakeAssetInstallable(proofreader_asset);
+
+  ManifestBuilder builder;
+  builder.Add(
+      nano_asset.asset_id,
+      OnDemandComponent(nano_asset.public_key, nano_asset.version,
+                        proto::MODEL_ID_V3_NANO_GPU,
+                        ModelUiMetadata(proto::MODEL_CATEGORY_GENERAL_PURPOSE,
+                                        "Gemini Nano")));
+  builder.Add(
+      proofreader_asset.asset_id,
+      OnDemandComponent(
+          proofreader_asset.public_key, proofreader_asset.version,
+          proto::MODEL_ID_PROOFREADER_SMALL_EXPERT,
+          ModelUiMetadata(proto::MODEL_CATEGORY_PROOFREADING, "Gemma 197M")));
+
+  builder.Add("nano_recipe",
+              BaseModelRecipe(
+                  FileReference(nano_asset.asset_id, "weights.bin"),
+                  BaseModelRecipeArgs(
+                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                      proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
+                      {}, 100)));
+  builder.Add(
+      "proofreader_recipe",
+      BaseModelRecipe(
+          FileReference(proofreader_asset.asset_id, "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE, {},
+              100)));
+  builder.Add(
+      "nano_solution",
+      SolutionRecipe("nano_recipe", FileReference("manifest", "config.pb")));
+  builder.Add("proofreader_solution",
+              SolutionRecipe("proofreader_recipe",
+                             FileReference("manifest", "config.pb")));
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "compose"},
+              "nano_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "proofreader"},
+              "proofreader_solution");
+
+  auto manifest_component =
+      std::make_unique<ManifestComponentDirectory>(builder.Build());
+  manifest_component->Add("config.pb", proto::SolutionConfig());
+  component_state_.UpdateManifest(std::move(manifest_component));
+
+  usage_tracker_.RaisePriority("compose",
+                               UsageTracker::Priority::kUserBlocking);
+
+  bool proofreading_enabled = false;
+  Startup(base::BindRepeating(
+      [](bool* proofreading_enabled, OnDeviceBaseModel,
+         OnDeviceModelCategory category) {
+        return category != OnDeviceModelCategory::kProofreading ||
+               *proofreading_enabled;
+      },
+      base::Unretained(&proofreading_enabled)));
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(nano_asset.ToInstallTarget()));
+
+  // Proofreading is disabled by the predicate: hidden from GetModels() and
+  // InstallCapability() is a no-op.
+  {
+    base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>> future;
+    manifest_broker_state_->GetModels(future.GetCallback());
+    EXPECT_THAT(future.Take(), testing::ElementsAre(testing::Field(
+                                   &OnDeviceModelControl::ModelInfo::base_model,
+                                   OnDeviceBaseModel::kV3NanoGpu)));
+  }
+  manifest_broker_state_->InstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  task_environment_.FastForwardBy(base::Seconds(2));
+  EXPECT_FALSE(component_state_.IsRegistered(proofreader_asset.public_key));
+
+  // Enabling proofreading exposes it in GetModels() and allows install.
+  proofreading_enabled = true;
+  {
+    base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>> future;
+    manifest_broker_state_->GetModels(future.GetCallback());
+    EXPECT_THAT(
+        future.Take(),
+        testing::UnorderedElementsAre(
+            testing::Field(&OnDeviceModelControl::ModelInfo::base_model,
+                           OnDeviceBaseModel::kV3NanoGpu),
+            testing::Field(&OnDeviceModelControl::ModelInfo::base_model,
+                           OnDeviceBaseModel::kProofreaderSmallExpert)));
+  }
+  manifest_broker_state_->InstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  EXPECT_TRUE(component_state_.WaitForRegistration(
+      proofreader_asset.ToInstallTarget()));
+
+  // Disabling proofreading again blocks UninstallCapability() even though the
+  // model is kReady; re-enabling allows uninstall.
+  proofreading_enabled = false;
+  manifest_broker_state_->UninstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  task_environment_.FastForwardBy(base::Seconds(2));
+  EXPECT_FALSE(
+      component_state_.WasUninstallRequested(proofreader_asset.public_key));
+
+  proofreading_enabled = true;
+  manifest_broker_state_->UninstallCapability(
+      OnDeviceBaseModel::kProofreaderSmallExpert);
+  EXPECT_TRUE(component_state_.WaitForUninstall(proofreader_asset.public_key));
 }
 
 class TestModelControlObserver : public OnDeviceModelControl::Observer {
@@ -2187,6 +2695,11 @@ TEST_F(ManifestAssetManagerTest, ModelInstallStateFromExistingPrefs) {
                base::DictValue()
                    .Set("asset_id", "gemma4_component")
                    .Set("requested_version", "uninstalling"))
+          .Set("reserved_key",
+               base::DictValue()
+                   .Set("asset_id", "proofreader_small_expert_model_component")
+                   .Set("model_id", 1)
+                   .Set("requested_version", "1.0"))
           .Set("adapt_key", base::DictValue()
                                 .Set("asset_id", "compose_adaptation_component")
                                 .Set("requested_version", "1.0")));
@@ -2203,6 +2716,10 @@ TEST_F(ManifestAssetManagerTest, ModelInstallStateFromExistingPrefs) {
   EXPECT_EQ(ModelInstallState::kNeverInstalled,
             ManifestAssetManager::GetModelInstallState(
                 prefs, OnDeviceBaseModel::kGemma4));
+  // Reserved proto enum values (1..4) are ignored and fall back to `asset_id`.
+  EXPECT_EQ(ModelInstallState::kInstalled,
+            ManifestAssetManager::GetModelInstallState(
+                prefs, OnDeviceBaseModel::kProofreaderSmallExpert));
   EXPECT_EQ(ModelInstallState::kNeverInstalled,
             ManifestAssetManager::GetModelInstallState(
                 prefs, OnDeviceBaseModel::kUnknown));
@@ -2495,14 +3012,11 @@ TEST_F(ManifestAssetManagerTest, RecordsOnDemandUpdateResults) {
   UpdateManifest(DummyManifest().Add(base_asset));
   Startup();
   manifest_broker_state_->SetUseCaseRequested(base_asset.use_case, true);
-  EXPECT_TRUE(
-      component_state_.WaitForRegistration(base_asset.ToInstallTarget()));
-  ASSERT_TRUE(base::test::RunUntil([&]() {
-    return startup_histograms.GetBucketCount(
-               "OptimizationGuide.ModelExecution."
-               "OnDeviceModelOnDemandUpdateResult.V3NanoGpu",
-               update_client::Error::UPDATE_DISABLED) == 1;
-  }));
+  // Use `RunUntilIdle()` rather than `base::test::RunUntil()` because the
+  // failed on-demand update schedules a repeating retry timer that would
+  // otherwise cause `MOCK_TIME` to auto-advance before idle callbacks fire.
+  task_environment_.RunUntilIdle();  // nocheck
+  EXPECT_TRUE(component_state_.IsRegistered(base_asset.ToInstallTarget()));
 
   startup_histograms.ExpectUniqueSample(
       "OptimizationGuide.ModelExecution."
@@ -2519,6 +3033,1199 @@ TEST_F(ManifestAssetManagerTest, RecordsOnDemandUpdateResults) {
         "OnDeviceModelOnDemandUpdateResult.V3NanoGpu",
         error, 1);
   }
+}
+
+TEST_F(ManifestAssetManagerTest,
+       StartupRecordsFreeDiskSpaceAndStagingFreeDiskSpaceSeparately) {
+  base::HistogramTester histogram_tester;
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  component_state_.SetStagingFreeDiskSpace(base::GiB(7));
+
+  DummyAsset asset =
+      DummyAsset::For("compose").WithAssetId("nano_v3_gpu_component");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return !histogram_tester
+                .GetAllSamples("OptimizationGuide.OnDeviceModel.FreeDiskSpace")
+                .empty() &&
+           !histogram_tester
+                .GetAllSamples(
+                    "OptimizationGuide.OnDeviceModel.StagingFreeDiskSpace")
+                .empty();
+  }));
+
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.FreeDiskSpace", base::GiB(25).InMiB(),
+      1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.StagingFreeDiskSpace",
+      base::GiB(7).InMiB(), 1);
+}
+
+struct DemandedInstallStagingSpaceTestCase {
+  std::string_view name;
+  std::string_view use_case;
+  std::string_view asset_id;
+  bool is_already_installed = false;
+  bool is_adaptation = false;
+  bool expect_recorded;
+};
+
+class ManifestAssetManagerDemandedInstallStagingSpaceTest
+    : public ManifestAssetManagerTest,
+      public testing::WithParamInterface<DemandedInstallStagingSpaceTestCase> {
+};
+
+TEST_P(ManifestAssetManagerDemandedInstallStagingSpaceTest,
+       RecordsOnlyForUninstalledGeneralPurposeBaseModel) {
+  const auto& test_case = GetParam();
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  component_state_.SetStagingFreeDiskSpace(base::GiB(6));
+  component_state_.SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+
+  DummyAsset asset = DummyAsset::For(std::string(test_case.use_case))
+                         .WithAssetId(std::string(test_case.asset_id));
+  if (test_case.is_already_installed) {
+    component_state_.SetInstalled(asset.ToInstallTarget());
+  }
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+
+  DummyManifest manifest;
+  if (test_case.is_adaptation) {
+    DummyAsset base_model =
+        DummyAsset::For("compose").WithAssetId("nano_v3_gpu_component");
+    component_state_.SetInstalled(base_model.ToInstallTarget());
+    manifest.Add(base_model).AddAdaptation(asset, base_model.asset_id);
+  } else {
+    manifest.Add(asset);
+  }
+  UpdateManifest(manifest);
+
+  base::HistogramTester histogram_tester;
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  const std::string registration_histogram =
+      base::StrCat({"OptimizationGuide.ModelExecution."
+                    "OnDeviceModelInstalledAtRegistrationTime.",
+                    ConvertBaseModelToUmaModelName(
+                        ConvertComponentKeyToEnum(asset.asset_id))});
+  if (test_case.expect_recorded) {
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return histogram_tester.GetBucketCount(
+                 registration_histogram, test_case.is_already_installed) == 1 &&
+             !histogram_tester
+                  .GetAllSamples(
+                      "OptimizationGuide.OnDeviceModel."
+                      "StagingFreeDiskSpaceAtDemandedInstall")
+                  .empty();
+    }));
+    histogram_tester.ExpectUniqueSample(
+        "OptimizationGuide.OnDeviceModel.StagingFreeDiskSpaceAtDemandedInstall",
+        base::GiB(6).InMiB(), 1);
+  } else {
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return histogram_tester.GetBucketCount(
+                 registration_histogram, test_case.is_already_installed) == 1;
+    }));
+    // Flush any task posted by `GetStagingFreeDiskSpace()` on the current
+    // sequence before asserting that no sample was recorded.
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+    histogram_tester.ExpectTotalCount(
+        "OptimizationGuide.OnDeviceModel.StagingFreeDiskSpaceAtDemandedInstall",
+        0);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    ManifestAssetManagerDemandedInstallStagingSpaceTest,
+    testing::Values(
+        DemandedInstallStagingSpaceTestCase{
+            .name = "UninstalledGeneralPurposeBaseModel",
+            .use_case = "compose",
+            .asset_id = "nano_v3_gpu_component",
+            .expect_recorded = true,
+        },
+        DemandedInstallStagingSpaceTestCase{
+            .name = "AlreadyInstalledBaseModel",
+            .use_case = "test",
+            .asset_id = "nano_v3_cpu_component",
+            .is_already_installed = true,
+            .expect_recorded = false,
+        },
+        DemandedInstallStagingSpaceTestCase{
+            .name = "Classifier",
+            .use_case = "scam_detection",
+            .asset_id = "classifier_component",
+            .expect_recorded = false,
+        },
+        DemandedInstallStagingSpaceTestCase{
+            .name = "SmallExpert",
+            .use_case = "proofreader_api",
+            .asset_id = "proofreader_small_expert_model_component",
+            .expect_recorded = false,
+        },
+        DemandedInstallStagingSpaceTestCase{
+            .name = "Adaptation",
+            .use_case = "summarizer_api",
+            .asset_id = "summarizer_lora_component",
+            .is_adaptation = true,
+            .expect_recorded = false,
+        }),
+    [](const testing::TestParamInfo<DemandedInstallStagingSpaceTestCase>&
+           info) { return std::string(info.param.name); });
+
+class ManifestAssetManagerMidSessionLowDiskTest
+    : public ManifestAssetManagerTest {
+ protected:
+  // Expires disk-space freshness (10s) and triggers a new
+  // `UpdateRegistrations()` disk check with `free_space`.
+  void TriggerDiskSpaceRefresh(base::ByteSize free_space) {
+    task_environment_.FastForwardBy(base::Seconds(11));
+    base::RunLoop run_loop;
+    component_state_.SetFreeDiskSpace(free_space);
+    component_state_.SetOnFreeDiskSpaceDelivered(run_loop.QuitClosure());
+    // Toggle an observed local-state pref so `PrefChangeRegistrar` fires
+    // `UpdateRegistrations()` (it only notifies when the value changes).
+    const bool current = local_state_.local_state().GetBoolean(
+        model_execution::prefs::localstate::
+            kOnDeviceAiAutoRemoveUnusedModelsEnabled);
+    local_state_.local_state().SetBoolean(
+        model_execution::prefs::localstate::
+            kOnDeviceAiAutoRemoveUnusedModelsEnabled,
+        !current);
+    run_loop.Run();
+  }
+
+  // Starts up with a single ready `nano_v3_gpu_component` asset and returns it.
+  DummyAsset StartupWithReadyAsset(
+      base::HistogramTester& histogram_tester,
+      base::ByteSize initial_free_space = base::GiB(25)) {
+    DummyAsset asset =
+        DummyAsset::For("compose").WithAssetId("nano_v3_gpu_component");
+    usage_tracker_.RaisePriority(asset.use_case,
+                                 UsageTracker::Priority::kUserBlocking);
+    component_state_.SetFreeDiskSpace(initial_free_space);
+    MakeAssetsInstallable(DummyManifest().Add(asset));
+    Startup();
+    EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+    EXPECT_TRUE(base::test::RunUntil([&]() {
+      return histogram_tester.GetBucketCount(
+                 "OptimizationGuide.OnDeviceModel.InstalledModel",
+                 OnDeviceBaseModel::kV3NanoGpu) > 0;
+    }));
+    return asset;
+  }
+};
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest,
+       DropAndRecoveryToRetainBandViaTimer) {
+  base::HistogramTester histogram_tester;
+  DummyAsset asset = StartupWithReadyAsset(histogram_tester);
+
+  // Normal sessions must do zero background disk-space polling.
+  const int calls_after_startup = component_state_.free_disk_space_call_count();
+  task_environment_.FastForwardBy(base::Minutes(30));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(), calls_after_startup);
+
+  // Trigger a mid-session drop from 25 GiB to 4 GiB.
+  TriggerDiskSpaceRefresh(base::GiB(4));
+
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop",
+      ManifestAssetManager::MidSessionLowDiskDrop::kModelNotLoaded, 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+
+  // While still <= 5 GiB, the first checkpoint (10m) polls read-only without
+  // emitting recovery or triggering extra registrations.
+  const int calls_after_drop = component_state_.free_disk_space_call_count();
+  const int registrations_after_drop =
+      component_state_.GetRegistrationCount(asset.public_key);
+  task_environment_.FastForwardBy(base::Minutes(10));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_drop + 1);
+  EXPECT_EQ(component_state_.GetRegistrationCount(asset.public_key),
+            registrations_after_drop);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+
+  // Next checkpoint is at 30m (20m later), so no poll happens at 20m.
+  task_environment_.FastForwardBy(base::Minutes(10));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_drop + 1);
+
+  // Disk recovers into the retain band (5 GiB, 20 GiB) without another
+  // `OnPriorityIncrease()`; the 30m checkpoint observes recovery and stops.
+  component_state_.SetFreeDiskSpace(base::GiB(12));
+  task_environment_.FastForwardBy(base::Minutes(10));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      ManifestAssetManager::MidSessionLowDiskRecoveryTime::kWithin30Minutes, 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+
+  // Timer stops immediately upon entering `kRecovered`.
+  const int calls_after_recovery =
+      component_state_.free_disk_space_call_count();
+  task_environment_.FastForwardBy(base::Hours(24));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_recovery);
+
+  // Repeated oscillations within the same `kReady` episode must not emit
+  // additional drop or recovery samples.
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  TriggerDiskSpaceRefresh(base::GiB(25));
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop", 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest, DropReportsModelLoaded) {
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  ScenarioBuilder(component_state_)
+      .AddBaseModel("model_A")
+      .AddUnsafeSolution("test", "model_A")
+      .Finish();
+
+  base::HistogramTester histogram_tester;
+  Startup();
+
+  // Create a live session so the base model remote is actively loaded in
+  // `ManifestSolutionFactory`.
+  base::test::TestFuture<ModelBrokerClient::CreateSessionResult> session_future;
+  model_broker_client_->CreateSession(mojom::OnDeviceFeature::kTest,
+                                      SessionConfigParams{},
+                                      session_future.GetCallback());
+  ModelBrokerClient::CreateSessionResult session = session_future.Take();
+  ASSERT_TRUE(session);
+
+  // Drop disk space below 5 GiB while keeping the session alive (idle timeout
+  // is 1m).
+  TriggerDiskSpaceRefresh(base::GiB(4));
+
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop",
+      ManifestAssetManager::MidSessionLowDiskDrop::kModelLoaded, 1);
+
+  // Release session so service idles out cleanly.
+  session.reset();
+  task_environment_.FastForwardBy(base::Minutes(2));
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest, IgnoresStartupLowDisk) {
+  // First install the asset which persists across restarts.
+  base::HistogramTester initial_histogram_tester;
+  DummyAsset asset = StartupWithReadyAsset(initial_histogram_tester);
+  SimulateShutdown();
+
+  // Restart with deferred disk-space callbacks so `ManifestMonitor` observes
+  // > 5 GiB while `ManifestAssetManager`'s initial evaluation observes 4 GiB.
+  // This avoids loading the uninstall manifest on startup.
+  base::HistogramTester histogram_tester;
+  component_state_.SetDeferDiskSpaceCallbacks(true);
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  Startup();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return component_state_.pending_disk_space_checks() == 1u; }));
+  component_state_.RunPendingDiskSpaceCallbacks();
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return component_state_.pending_disk_space_checks() == 1u; }));
+  component_state_.SetFreeDiskSpace(base::GiB(4));
+  component_state_.SetDeferDiskSpaceCallbacks(false);
+  component_state_.RunPendingDiskSpaceCallbacks();
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return histogram_tester.GetBucketCount(
+               "OptimizationGuide.OnDeviceModel.InstalledModel",
+               OnDeviceBaseModel::kV3NanoGpu) > 0;
+  }));
+
+  // With the retained asset `kReady`, refreshing at 4 GiB and then 25 GiB must
+  // not record a mid-session drop or recovery.
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  TriggerDiskSpaceRefresh(base::GiB(25));
+  task_environment_.FastForwardBy(base::Minutes(20));
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop", 0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest, IgnoresNonReadyAsset) {
+  base::HistogramTester histogram_tester;
+  DummyAsset asset =
+      DummyAsset::For("compose").WithAssetId("nano_v3_gpu_component");
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kUserBlocking);
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  component_state_.SetDownloadScenario(
+      TestManifestAssetManagerComponentState::DownloadScenario::kOffline);
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return histogram_tester.GetBucketCount(
+               "OptimizationGuide.ModelExecution."
+               "OnDeviceModelInstalledAtRegistrationTime.V3NanoGpu",
+               false) == 1;
+  }));
+
+  TriggerDiskSpaceRefresh(base::GiB(4));
+
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop", 0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest, StopsPollingOnUninstall) {
+  base::HistogramTester histogram_tester;
+  DummyAsset asset = StartupWithReadyAsset(histogram_tester);
+
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop", 1);
+
+  manifest_broker_state_->UninstallModels();
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+  task_environment_.FastForwardBy(base::Seconds(2));
+
+  const int calls_after_uninstall =
+      component_state_.free_disk_space_call_count();
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  task_environment_.FastForwardBy(base::Minutes(30));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_uninstall);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      0);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest,
+       RecoveryAtInstallBandThreshold) {
+  base::HistogramTester histogram_tester;
+  StartupWithReadyAsset(histogram_tester);
+
+  // Drop to the inclusive 5 GiB boundary and recover to the inclusive 20 GiB
+  // install-band boundary at the 10m checkpoint.
+  TriggerDiskSpaceRefresh(base::GiB(5));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop",
+      ManifestAssetManager::MidSessionLowDiskDrop::kModelNotLoaded, 1);
+
+  component_state_.SetFreeDiskSpace(base::GiB(20));
+  task_environment_.FastForwardBy(base::Minutes(10));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      ManifestAssetManager::MidSessionLowDiskRecoveryTime::kWithin10Minutes, 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      0);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest,
+       LatchResetsAfterUninstallAndReinstall) {
+  base::HistogramTester histogram_tester;
+  DummyAsset asset = StartupWithReadyAsset(histogram_tester);
+
+  // Complete a drop and recovery in the first installed episode.
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  component_state_.SetFreeDiskSpace(base::GiB(12));
+  task_environment_.FastForwardBy(base::Minutes(10));
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop", 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      ManifestAssetManager::MidSessionLowDiskRecoveryTime::kWithin10Minutes, 1);
+
+  // Uninstalling all ready components resets the latch.
+  manifest_broker_state_->UninstallModels();
+  EXPECT_TRUE(component_state_.WaitForUninstall(asset.public_key));
+  task_environment_.FastForwardBy(base::Seconds(2));
+
+  // Reinstall once sufficient disk space is available.
+  task_environment_.FastForwardBy(base::Seconds(11));
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  const int installed_before_reinstall = histogram_tester.GetBucketCount(
+      "OptimizationGuide.OnDeviceModel.InstalledModel",
+      OnDeviceBaseModel::kV3NanoGpu);
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return histogram_tester.GetBucketCount(
+               "OptimizationGuide.OnDeviceModel.InstalledModel",
+               OnDeviceBaseModel::kV3NanoGpu) > installed_before_reinstall;
+  }));
+
+  // A second drop and recovery should be recorded in the new installed episode.
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskDrop",
+      ManifestAssetManager::MidSessionLowDiskDrop::kModelNotLoaded, 2);
+
+  component_state_.SetFreeDiskSpace(base::GiB(25));
+  task_environment_.FastForwardBy(base::Minutes(10));
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "InstallBand",
+      ManifestAssetManager::MidSessionLowDiskRecoveryTime::kWithin10Minutes, 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      1);
+}
+
+TEST_F(ManifestAssetManagerMidSessionLowDiskTest,
+       CheckpointBackoffScheduleAndOver24HoursRecovery) {
+  base::HistogramTester histogram_tester;
+  StartupWithReadyAsset(histogram_tester);
+
+  TriggerDiskSpaceRefresh(base::GiB(4));
+  const int calls_after_drop = component_state_.free_disk_space_call_count();
+
+  // Verify polls fire at exact checkpoints: 10m, 30m, 1h, 2h, 6h, 24h.
+  const base::TimeDelta step_deltas[] = {
+      base::Minutes(10), base::Minutes(20), base::Minutes(30),
+      base::Hours(1),    base::Hours(4),    base::Hours(18),
+  };
+  int expected_polls = 0;
+  for (base::TimeDelta step : step_deltas) {
+    task_environment_.FastForwardBy(step - base::Seconds(1));
+    EXPECT_EQ(component_state_.free_disk_space_call_count(),
+              calls_after_drop + expected_polls);
+    task_environment_.FastForwardBy(base::Seconds(1));
+    ++expected_polls;
+    EXPECT_EQ(component_state_.free_disk_space_call_count(),
+              calls_after_drop + expected_polls);
+  }
+
+  // After 24h, polls repeat every 24h. Recovering at 48h logs `kOver24Hours`.
+  task_environment_.FastForwardBy(base::Hours(23));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_drop + 6);
+
+  component_state_.SetFreeDiskSpace(base::GiB(12));
+  task_environment_.FastForwardBy(base::Hours(1));
+  EXPECT_EQ(component_state_.free_disk_space_call_count(),
+            calls_after_drop + 7);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.OnDeviceModel.MidSessionLowDiskRecoveryTime."
+      "RetainBand",
+      ManifestAssetManager::MidSessionLowDiskRecoveryTime::kOver24Hours, 1);
+}
+
+TEST_F(ManifestAssetManagerTest,
+       OnDemandDownloadFailureTransitionsBackToRegisteredAndRetries) {
+  DummyAsset asset = DummyAsset::For("compose");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  // 1. Registration completes and an on-demand foreground download is
+  // requested (`kOnDemandDownloading` -> `kForegroundInstalling`).
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_TRUE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kForegroundInstalling);
+  }
+
+  // 2. Simulate the on-demand download failing on an unmetered connection
+  // (e.g., transient server or unpack error). The asset must transition out of
+  // `kOnDemandDownloading` back to `kRegistered` (`kNotInstalled`) instead of
+  // remaining permanently stuck in `kForegroundInstalling`.
+  ModelSubscriber& subscriber =
+      model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kNotInstalled);
+  }
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kModelToBeInstalled);
+  {
+    CheckAvailabilityFuture availability_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose,
+                                            {},
+                                            availability_future.GetCallback());
+    EXPECT_EQ(availability_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
+  }
+
+  // 3. Immediate user-blocking requests within the per-component failure
+  // backoff window are throttled and do not hammer `RequestUpdate()`.
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kNotInstalled);
+  }
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // 4. Once the failure backoff expires, the automatic retry timer re-requests
+  // the on-demand update and completes installation once the asset is
+  // installable.
+  task_environment_.FastForwardBy(kInitialDownloadRetryDelay);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kForegroundInstalling);
+  }
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kModelToBeInstalled);
+
+  MakeAssetInstallable(asset);
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  subscriber.WaitForClient(client_future.GetCallback());
+  EXPECT_TRUE(client_future.Get());
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kReady);
+  }
+
+  // Spurious failure notifications for unknown or already-ready assets are
+  // ignored.
+  component_state_.SimulateDownloadFailed("unknown_public_key");
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kReady);
+  }
+}
+
+TEST_F(ManifestAssetManagerTest,
+       OnDemandDownloadFailureBackoffDoublesAndCapsAtMaxDelay) {
+  DummyAsset asset = DummyAsset::For("compose");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_TRUE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // Consecutive failures double the retry delay from 5 minutes up to the
+  // 6-hour cap.
+  static constexpr base::TimeDelta kExpectedDelays[] = {
+      base::Minutes(5),   base::Minutes(10), base::Minutes(20),
+      base::Minutes(40),  base::Minutes(80), base::Minutes(160),
+      base::Minutes(320), base::Hours(6),    base::Hours(6),
+  };
+  for (base::TimeDelta expected_delay : kExpectedDelays) {
+    component_state_.SimulateDownloadFailed(asset.public_key);
+    EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+    // 1 second before the backoff expires, neither the timer nor an explicit
+    // user-blocking request starts a download.
+    task_environment_.FastForwardBy(expected_delay - base::Seconds(1));
+    manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+    EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+    // Advancing the final second triggers the retry.
+    task_environment_.FastForwardBy(base::Seconds(1));
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+    }));
+  }
+
+  // Switching to a metered connection and back to unmetered resets the failure
+  // backoff and immediately retries once unmetered.
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  component_state_.SetConnectionMetered(true);
+  component_state_.SetConnectionMetered(false);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+
+  // If the connection briefly switches to metered and back to unmetered while
+  // an on-demand download is still in flight, a late completion callback from
+  // the cancelled attempt must not arm a backoff and must immediately retry.
+  component_state_.SetConnectionMetered(true);
+  component_state_.SetConnectionMetered(false);
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+}
+
+TEST_F(ManifestAssetManagerTest, InstallCapabilityResetsDownloadRetryBackoff) {
+  DummyAsset asset = DummyAsset::For("compose").WithAssetId("gemma4_component");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_TRUE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // Fail twice so backoff increases from 5 minutes to 10 minutes.
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  task_environment_.FastForwardBy(kInitialDownloadRetryDelay);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // Repeating `SetUseCaseRequested()` within the backoff window is throttled.
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // Explicit user-triggered installation resets backoff and retries
+  // immediately.
+  manifest_broker_state_->InstallCapability(OnDeviceBaseModel::kGemma4);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+
+  // If the user-triggered attempt also fails, backoff starts fresh at
+  // `kInitialDownloadRetryDelay` rather than resuming at 20 minutes.
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  task_environment_.FastForwardBy(kInitialDownloadRetryDelay -
+                                  base::Seconds(1));
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  task_environment_.FastForwardBy(base::Seconds(1));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+}
+
+TEST_F(
+    ManifestAssetManagerTest,
+    OnDemandDownloadRetriesDoNotDuplicateRegistrationModeAndStopAfterPriorityDecay) {
+  DummyAsset asset =
+      DummyAsset::For("prompt_api").WithAssetId("nano_v3_gpu_component");
+  base::HistogramTester histogram_tester;
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.ModelExecution.OnDeviceModelRegistrationMode."
+      "V3NanoGpu",
+      ManifestAssetManager::RegistrationMode::kForegroundOnDemand, 1);
+
+  // Automatic retries before `kRecentUsePeriod` (1 day) elapses do not emit
+  // duplicate `OnDeviceModelRegistrationMode` samples. Total elapsed time
+  // across these delays is 22h35m.
+  static constexpr base::TimeDelta kBackoffDelaysWithinRecentUsePeriod[] = {
+      base::Minutes(5),   base::Minutes(10), base::Minutes(20),
+      base::Minutes(40),  base::Minutes(80), base::Minutes(160),
+      base::Minutes(320), base::Hours(6),    base::Hours(6),
+  };
+  for (base::TimeDelta delay : kBackoffDelaysWithinRecentUsePeriod) {
+    component_state_.SimulateDownloadFailed(asset.public_key);
+    EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+    task_environment_.FastForwardBy(delay);
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+    }));
+  }
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.ModelExecution.OnDeviceModelRegistrationMode."
+      "V3NanoGpu",
+      ManifestAssetManager::RegistrationMode::kForegroundOnDemand, 1);
+
+  // One more 6-hour retry pushes elapsed time past 1 day (28h35m >
+  // `kRecentUsePeriod`). When the retry timer fires, `RecomputeAssetPriorities`
+  // decays the asset below `kUserBlocking`, stopping retries indefinitely.
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  task_environment_.FastForwardBy(kMaxDownloadRetryDelay);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  task_environment_.FastForwardBy(base::Days(1));
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+
+  // Re-requesting after the incomplete registration was uninstalled
+  // re-registers the component and clears logged-mode state so a new
+  // `kForegroundOnDemand` sample is recorded.
+  EXPECT_TRUE(component_state_.WasUninstallRequested(asset.public_key));
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return histogram_tester.GetBucketCount(
+               "OptimizationGuide.ModelExecution."
+               "OnDeviceModelRegistrationMode.V3NanoGpu",
+               ManifestAssetManager::RegistrationMode::kForegroundOnDemand) ==
+           2;
+  }));
+}
+
+TEST_F(ManifestAssetManagerTest,
+       RepeatedUserBlockingRequestsRecoverFromLowDiskAndAvoidReadyUpdates) {
+  DummyAsset asset = DummyAsset::For("compose");
+  component_state_.SetFreeDiskSpace(base::GiB(20) - base::ByteSizeDelta(1));
+  MakeAssetsInstallable(DummyManifest().Add(asset));
+  Startup();
+  base::HistogramTester low_disk_histograms;
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return low_disk_histograms.GetBucketCount(
+               "OptimizationGuide.ModelExecution.OnDeviceModelInstallCriteria."
+               "AtRegistration.DiskSpaceWhenNotEnoughAvailable",
+               19) == 1;
+  }));
+  EXPECT_FALSE(component_state_.IsRegistered(asset.ToInstallTarget()));
+
+  // Once disk space is restored and the disk-space TTL expires, a subsequent
+  // user-blocking request (at the same priority) triggers registration and
+  // completes installation.
+  component_state_.SetFreeDiskSpace(base::GiB(100));
+  task_environment_.FastForwardBy(base::Seconds(11));
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  ASSERT_TRUE(WaitForClient(mojom::OnDeviceFeature::kCompose));
+
+  // Once all required assets are ready, subsequent user-blocking requests (such
+  // as repeated `StartSession()` calls after the disk-space TTL expires) do not
+  // re-run `UpdateRegistrations()` or request updates.
+  task_environment_.FastForwardBy(base::Seconds(11));
+  base::HistogramTester histogram_tester;
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  task_environment_.FastForwardBy(base::Seconds(1));
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.ModelExecution.OnDeviceModelEvictableAssetsCount", 0);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+}
+
+TEST_F(ManifestAssetManagerTest,
+       MeteredConnectionReportsUnavailableAndRecoversWhenUnmetered) {
+  DummyAsset asset = DummyAsset::For("compose");
+  usage_tracker_.RaisePriority(asset.use_case,
+                               UsageTracker::Priority::kBestEffort);
+  component_state_.SetConnectionMetered(true);
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+
+  // Toggling connection cost while initial disk space evaluation is still in
+  // flight must not prematurely notify the factory before registration.
+  component_state_.SetConnectionMetered(false);
+  component_state_.SetConnectionMetered(true);
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  auto& subscriber =
+      model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
+  {
+    CheckAvailabilityFuture availability_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose,
+                                            {},
+                                            availability_future.GetCallback());
+    EXPECT_EQ(availability_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kTransientError,
+                  mojom::ModelNotSupportedDetailedReason::kMeteredNetwork));
+  }
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  // Requesting the use case while metered does not start a foreground download.
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+  EXPECT_FALSE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  // Switching to unmetered starts the foreground download
+  // (`kModelToBeInstalled`), then installs the asset (`kSuccess`).
+  component_state_.SetConnectionMetered(false);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kModelToBeInstalled);
+  {
+    CheckAvailabilityFuture pending_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose,
+                                            {}, pending_future.GetCallback());
+    EXPECT_EQ(pending_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kPendingAssets, std::nullopt));
+  }
+
+  MakeAssetInstallable(asset);
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  subscriber.WaitForClient(client_future.GetCallback());
+  EXPECT_TRUE(client_future.Get());
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
+
+  // Switching back to a metered connection keeps an installed model available.
+  component_state_.SetConnectionMetered(true);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
+  CheckAvailabilityFuture ready_future;
+  model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kCompose, {},
+                                          ready_future.GetCallback());
+  EXPECT_FALSE(ready_future.Get());
+}
+
+TEST_F(ManifestAssetManagerTest,
+       MidDownloadSwitchToMeteredRecoversWhenUnmetered) {
+  DummyAsset asset = DummyAsset::For("compose");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  EXPECT_TRUE(component_state_.WaitForRegistration(asset.ToInstallTarget()));
+  EXPECT_TRUE(component_state_.WasOnDemandUpdateRequested(asset.public_key));
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kForegroundInstalling);
+  }
+
+  // Advance past the disk freshness TTL before switching to metered so eager
+  // factory notifications are exercised.
+  task_environment_.FastForwardBy(kDiskSpaceFreshnessThreshold +
+                                  base::Seconds(1));
+
+  // Switching to metered keeps the in-flight state until CUS reports
+  // completion.
+  component_state_.SetConnectionMetered(true);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kModelToBeInstalled);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kForegroundInstalling);
+  }
+
+  // Once the aborted download reports completion on metered, state reverts to
+  // `kNotInstalled` and eligibility transitions to `kMeteredNetwork`.
+  component_state_.SimulateDownloadFailed(asset.public_key);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+  {
+    std::vector<mojom::BrokerAssetInfoPtr> assets = GetBrokerAssets();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_EQ(assets[0]->state, mojom::BrokerAssetState::kNotInstalled);
+  }
+
+  // Switching back to unmetered with stale disk space immediately updates
+  // eligibility to `kModelToBeInstalled` and resumes the foreground download.
+  task_environment_.FastForwardBy(kDiskSpaceFreshnessThreshold +
+                                  base::Seconds(1));
+  component_state_.SetConnectionMetered(false);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kModelToBeInstalled);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return component_state_.WasOnDemandUpdateRequested(asset.public_key);
+  }));
+
+  MakeAssetInstallable(asset);
+  auto& subscriber =
+      model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
+  base::test::TestFuture<base::WeakPtr<ModelClient>> client_future;
+  subscriber.WaitForClient(client_future.GetCallback());
+  EXPECT_TRUE(client_future.Get());
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
+}
+
+TEST_F(ManifestAssetManagerTest,
+       UnusedUseCaseOnMeteredConnectionReportsMeteredNetwork) {
+  DummyAsset shared_asset = DummyAsset::For("compose");
+  DummyAsset unused_only_asset = DummyAsset::For("test");
+
+  // `compose` has been used (`kBestEffort`), while `prompt_api` (sharing
+  // `shared_asset`) and `test` (`unused_only_asset`) have never been used.
+  usage_tracker_.RaisePriority("compose", UsageTracker::Priority::kBestEffort);
+  component_state_.SetConnectionMetered(true);
+
+  ManifestBuilder builder;
+  builder.Add(shared_asset.asset_id,
+              OnDemandComponent(shared_asset.public_key, shared_asset.version));
+  builder.Add(unused_only_asset.asset_id,
+              OnDemandComponent(unused_only_asset.public_key,
+                                unused_only_asset.version));
+  builder.Add(
+      "shared_recipe",
+      BaseModelRecipe(
+          FileReference(shared_asset.asset_id, "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_CPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_UNSPECIFIED, {}, 100)));
+  builder.Add(
+      "unused_recipe",
+      BaseModelRecipe(
+          FileReference(unused_only_asset.asset_id, "weights.bin"),
+          BaseModelRecipeArgs(
+              proto::BaseModelRecipe::BACKEND_TYPE_CPU,
+              proto::BaseModelRecipe::PERFORMANCE_HINT_UNSPECIFIED, {}, 100)));
+  builder.Add(
+      "shared_solution",
+      SolutionRecipe("shared_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(
+      "unused_solution",
+      SolutionRecipe("unused_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "compose"},
+              "shared_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "prompt_api"},
+              "shared_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "test"},
+              "unused_solution");
+
+  auto manifest_component =
+      std::make_unique<ManifestComponentDirectory>(builder.Build());
+  manifest_component->Add("config.pb", proto::SolutionConfig());
+  component_state_.UpdateManifest(std::move(manifest_component));
+  Startup();
+
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(shared_asset.ToInstallTarget()));
+  EXPECT_FALSE(component_state_.IsRegistered(unused_only_asset.public_key));
+
+  // Used and unused features report `kMeteredNetwork` (`kTransientError`) on
+  // a metered connection when required assets are not installed.
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kPromptApi),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kTest),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  {
+    CheckAvailabilityFuture prompt_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kPromptApi,
+                                            {}, prompt_future.GetCallback());
+    EXPECT_EQ(prompt_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kTransientError,
+                  mojom::ModelNotSupportedDetailedReason::kMeteredNetwork));
+  }
+
+  // Explicitly requesting uninstall while metered still reports
+  // `kMeteredNetwork` (both while uninstalling and once uninstalled), then
+  // `kNoOnDeviceFeatureUsed` once unmetered.
+  manifest_broker_state_->SetUseCaseRequested("compose", false);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+  task_environment_.FastForwardBy(base::Seconds(2));
+  EXPECT_TRUE(component_state_.WasUninstallRequested(shared_asset.public_key));
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  // Switching to unmetered transitions unused and uninstalled features back to
+  // `kNoOnDeviceFeatureUsed` (`kPendingUsage`) without registering
+  // `unused_only_asset`.
+  component_state_.SetConnectionMetered(false);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kNoOnDeviceFeatureUsed);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kPromptApi),
+            OnDeviceModelEligibilityReason::kNoOnDeviceFeatureUsed);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kTest),
+            OnDeviceModelEligibilityReason::kNoOnDeviceFeatureUsed);
+  EXPECT_FALSE(component_state_.IsRegistered(unused_only_asset.public_key));
+
+  {
+    CheckAvailabilityFuture prompt_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kPromptApi,
+                                            {}, prompt_future.GetCallback());
+    EXPECT_EQ(prompt_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
+    CheckAvailabilityFuture test_future;
+    model_broker_client_->CheckAvailability(mojom::OnDeviceFeature::kTest, {},
+                                            test_future.GetCallback());
+    EXPECT_EQ(test_future.Get(),
+              mojom::ModelUnavailableInfo::New(
+                  mojom::ModelUnavailableReason::kPendingUsage, std::nullopt));
+  }
+}
+
+TEST_F(ManifestAssetManagerTest,
+       LowDiskSpaceOnMeteredConnectionReportsInsufficientDiskSpace) {
+  DummyAsset asset = DummyAsset::For("compose");
+  UpdateManifest(DummyManifest().Add(asset));
+  Startup();
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return manifest_broker_state_->GetOnDeviceModelEligibility(
+               mojom::OnDeviceFeature::kCompose) ==
+           OnDeviceModelEligibilityReason::kNoOnDeviceFeatureUsed;
+  }));
+
+  // Drop free disk space below the on-demand threshold while metered; because
+  // low disk space blocks installation regardless of network, report
+  // `kInsufficientDiskSpace` rather than `kMeteredNetwork`.
+  task_environment_.FastForwardBy(kDiskSpaceFreshnessThreshold +
+                                  base::Seconds(1));
+  component_state_.SetFreeDiskSpace(base::GiB(1));
+  component_state_.SetConnectionMetered(true);
+  manifest_broker_state_->SetUseCaseRequested(asset.use_case, true);
+
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return manifest_broker_state_->GetOnDeviceModelEligibility(
+               mojom::OnDeviceFeature::kCompose) ==
+           OnDeviceModelEligibilityReason::kInsufficientDiskSpace;
+  }));
+  EXPECT_FALSE(component_state_.IsRegistered(asset.public_key));
+}
+
+TEST_F(ManifestAssetManagerTest,
+       MultiAssetRecipeWithOneMissingAssetReportsMeteredNetwork) {
+  DummyAsset base_asset =
+      DummyAsset::For("base").WithAssetId("gemma4_component");
+  DummyAsset adapt_asset = DummyAsset::For("compose").WithVersion("12345");
+
+  // Only `base_asset` is installable initially; `adapt_asset` is missing.
+  MakeAssetInstallable(base_asset);
+
+  ManifestBuilder builder;
+  builder.Add(base_asset.asset_id,
+              OnDemandComponent(base_asset.public_key, base_asset.version));
+  builder.Add(adapt_asset.asset_id,
+              OnDemandComponent(adapt_asset.public_key, adapt_asset.version));
+  builder.Add("base_recipe",
+              BaseModelRecipe(
+                  FileReference(base_asset.asset_id, "weights.bin"),
+                  BaseModelRecipeArgs(
+                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
+                      proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
+                      {}, 100)));
+  builder.Add(
+      "adapt_recipe",
+      AdaptationRecipe("base_recipe", FileReference(adapt_asset.asset_id,
+                                                    "adaptation_weights.bin")));
+  builder.Add(
+      "base_solution",
+      SolutionRecipe("base_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(
+      "adapt_solution",
+      SolutionRecipe("adapt_recipe", FileReference("manifest", "config.pb")));
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "prompt_api"},
+              "base_solution");
+  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "compose"},
+              "adapt_solution");
+
+  auto manifest_component =
+      std::make_unique<ManifestComponentDirectory>(builder.Build());
+  manifest_component->Add("config.pb", proto::SolutionConfig());
+  component_state_.UpdateManifest(std::move(manifest_component));
+
+  Startup();
+  manifest_broker_state_->SetUseCaseRequested("prompt_api", true);
+  manifest_broker_state_->SetUseCaseRequested("compose", true);
+
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(base_asset.ToInstallTarget()));
+  EXPECT_TRUE(
+      component_state_.WaitForRegistration(adapt_asset.ToInstallTarget()));
+
+  auto& prompt_subscriber =
+      model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kPromptApi);
+  base::test::TestFuture<base::WeakPtr<ModelClient>> prompt_client_future;
+  prompt_subscriber.WaitForClient(prompt_client_future.GetCallback());
+  EXPECT_TRUE(prompt_client_future.Get());
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kPromptApi),
+            OnDeviceModelEligibilityReason::kSuccess);
+
+  // Switch to metered while `base_asset` is installed and `adapt_asset` is not.
+  component_state_.SimulateDownloadFailed(adapt_asset.public_key);
+  component_state_.SetConnectionMetered(true);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kPromptApi),
+            OnDeviceModelEligibilityReason::kSuccess);
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kMeteredNetwork);
+
+  // Once unmetered and `adapt_asset` becomes installable, `compose` succeeds.
+  component_state_.SetConnectionMetered(false);
+  component_state_.UpdateModelAdaptation(
+      adapt_asset.public_key,
+      std::make_unique<FakeAdaptationAsset>(FakeAdaptationAsset::Content{
+          .weight = 42,
+      }));
+  auto& compose_subscriber =
+      model_broker_client_->GetSubscriber(mojom::OnDeviceFeature::kCompose);
+  base::test::TestFuture<base::WeakPtr<ModelClient>> compose_client_future;
+  compose_subscriber.WaitForClient(compose_client_future.GetCallback());
+  EXPECT_TRUE(compose_client_future.Get());
+  EXPECT_EQ(manifest_broker_state_->GetOnDeviceModelEligibility(
+                mojom::OnDeviceFeature::kCompose),
+            OnDeviceModelEligibilityReason::kSuccess);
 }
 
 }  // namespace

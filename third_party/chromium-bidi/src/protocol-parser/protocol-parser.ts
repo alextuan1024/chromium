@@ -38,8 +38,8 @@ export function parseObject<T extends ZodType<object>>(
 ): Protocol.ChromiumBidi.WithGoogParams<z.infer<T>> {
   const parseResult = schema.safeParse(obj);
   if (parseResult.success) {
-    // Move `goog:`-prefixed extension attributes stripped by Zod into
-    // `goog:params` with the `goog:` prefix stripped.
+    // Copy top-level `goog:`-prefixed attributes into `goog:params` with the
+    // `goog:` prefix stripped.
     const googParams =
       typeof obj === 'object' && obj !== null
         ? Object.fromEntries(
@@ -53,13 +53,16 @@ export function parseObject<T extends ZodType<object>>(
       'goog:params': googParams,
     };
   }
-  const errorMessage = parseResult.error.issues
-    .map(
-      (e) =>
-        `${e.message} in ` +
-        `${e.path.map((p: unknown) => JSON.stringify(p)).join('/')}.`,
-    )
-    .join(' ');
+  // Deduplicate issues reported by both sides of intersected schemas.
+  const errorMessage = [
+    ...new Set(
+      parseResult.error.issues.map(
+        (e) =>
+          `${e.message} in ` +
+          `${e.path.map((p: unknown) => JSON.stringify(p)).join('/')}.`,
+      ),
+    ),
+  ].join(' ');
 
   throw new InvalidArgumentException(errorMessage);
 }
@@ -69,12 +72,11 @@ export namespace Browser {
   // keep-sorted start block=yes
   export function parseCreateUserContextParameters(
     params: unknown,
-  ): Protocol.Browser.CreateUserContextParameters {
-    // Work around of `cddlconv` https://github.com/google/cddlconv/issues/19.
+  ): Protocol.GoogBrowser.CreateUserContextParameters {
     return parseObject(
       params,
-      WebDriverBidi.Browser.CreateUserContextParametersSchema,
-    ) as Protocol.Browser.CreateUserContextParameters;
+      WebDriverBidiGoog.GoogBrowser.CreateUserContextParametersSchema,
+    );
   }
   export function parseRemoveUserContextParameters(
     params: unknown,
@@ -99,6 +101,15 @@ export namespace Browser {
       params,
       WebDriverBidi.Browser.SetDownloadBehaviorParametersSchema,
     ) as Protocol.Browser.SetDownloadBehaviorParameters;
+  }
+  export function parseSetFileDialogBehaviorParameters(
+    params: unknown,
+  ): Protocol.Browser.SetFileDialogBehaviorParameters {
+    // Cast restores non-empty tuples widened by https://github.com/google/cddlconv/issues/19.
+    return parseObject(
+      params,
+      WebDriverBidi.Browser.SetFileDialogBehaviorParametersSchema,
+    ) as Protocol.Browser.SetFileDialogBehaviorParameters;
   }
   // keep-sorted end
 }
@@ -212,22 +223,27 @@ export namespace Script {
       WebDriverBidi.Script.AddPreloadScriptParametersSchema,
     ) as Protocol.Script.AddPreloadScriptParameters;
   }
-  export function parseCallFunctionParams(params: unknown) {
+  export function parseCallFunctionParams(
+    params: unknown,
+  ): Protocol.GoogScript.CallFunctionParameters {
+    // `Script.LocalValueSchema` is `z.ZodType`, so `arguments`/`this` infer as `unknown`.
     return parseObject(
       params,
-      WebDriverBidi.Script.CallFunctionParametersSchema,
-    ) as Protocol.Script.CallFunctionParameters;
+      WebDriverBidiGoog.GoogScript.CallFunctionParametersSchema,
+    ) as Protocol.GoogScript.CallFunctionParameters;
   }
   export function parseDisownParams(
     params: unknown,
   ): Protocol.Script.DisownParameters {
     return parseObject(params, WebDriverBidi.Script.DisownParametersSchema);
   }
-  export function parseEvaluateParams(params: unknown) {
+  export function parseEvaluateParams(
+    params: unknown,
+  ): Protocol.GoogScript.EvaluateParameters {
     return parseObject(
       params,
-      WebDriverBidi.Script.EvaluateParametersSchema,
-    ) as Protocol.Script.EvaluateParameters;
+      WebDriverBidiGoog.GoogScript.EvaluateParametersSchema,
+    );
   }
   export function parseGetRealmsParams(
     params: unknown,
@@ -538,38 +554,29 @@ export namespace Input {
 export namespace Storage {
   // keep-sorted start block=yes
 
-  export function parseDeleteCookiesParams(params: unknown) {
-    // Work around of `cddlconv` https://github.com/google/cddlconv/issues/19.
-    // The generated schema `SameSiteSchema` in `src/protocol-parser/webdriver-bidi.ts` is
-    // of type `"none" | "strict" | "lax"` which is not assignable to generated enum
-    // `SameSite` in `src/protocol/webdriver-bidi.ts`.
-    // TODO: remove cast after https://github.com/google/cddlconv/issues/19 is fixed.
+  export function parseDeleteCookiesParams(
+    params: unknown,
+  ): Protocol.GoogStorage.DeleteCookiesParameters {
     return parseObject(
       params,
-      WebDriverBidi.Storage.DeleteCookiesParametersSchema,
-    ) as Protocol.Storage.DeleteCookiesParameters;
+      WebDriverBidiGoog.GoogStorage.DeleteCookiesParametersSchema,
+    );
   }
-  export function parseGetCookiesParams(params: unknown) {
-    // Work around of `cddlconv` https://github.com/google/cddlconv/issues/19.
-    // The generated schema `SameSiteSchema` in `src/protocol-parser/webdriver-bidi.ts` is
-    // of type `"none" | "strict" | "lax"` which is not assignable to generated enum
-    // `SameSite` in `src/protocol/webdriver-bidi.ts`.
-    // TODO: remove cast after https://github.com/google/cddlconv/issues/19 is fixed.
+  export function parseGetCookiesParams(
+    params: unknown,
+  ): Protocol.GoogStorage.GetCookiesParameters {
     return parseObject(
       params,
-      WebDriverBidi.Storage.GetCookiesParametersSchema,
-    ) as Protocol.Storage.GetCookiesParameters;
+      WebDriverBidiGoog.GoogStorage.GetCookiesParametersSchema,
+    );
   }
-  export function parseSetCookieParams(params: unknown) {
-    // Work around of `cddlconv` https://github.com/google/cddlconv/issues/19.
-    // The generated schema `SameSiteSchema` in `src/protocol-parser/webdriver-bidi.ts` is
-    // of type `"none" | "strict" | "lax"` which is not assignable to generated enum
-    // `SameSite` in `src/protocol/webdriver-bidi.ts`.
-    // TODO: remove cast after https://github.com/google/cddlconv/issues/19 is fixed.
+  export function parseSetCookieParams(
+    params: unknown,
+  ): Protocol.GoogStorage.SetCookieParameters {
     return parseObject(
       params,
-      WebDriverBidi.Storage.SetCookieParametersSchema,
-    ) as Protocol.Storage.SetCookieParameters;
+      WebDriverBidiGoog.GoogStorage.SetCookieParametersSchema,
+    );
   }
   // keep-sorted end
 }
@@ -625,12 +632,50 @@ export namespace GoogBrowsingContext {
 export namespace GoogSession {
   // keep-sorted start block=yes
 
-  export function parseSetAclRequest(
+  export function parseRequestAccessRequest(
     params: unknown,
-  ): Protocol.GoogSession.SetAclParameters {
+  ): Protocol.GoogSession.RequestAccessParameters {
     return parseObject(
       params,
-      WebDriverBidiGoog.GoogSession.SetAclParametersSchema,
+      WebDriverBidiGoog.GoogSession.RequestAccessParametersSchema,
+    ) as Protocol.GoogSession.RequestAccessParameters;
+  }
+  export function parseRevokeAccessRequest(
+    params: unknown,
+  ): Protocol.GoogSession.RevokeAccessParameters {
+    return parseObject(
+      params,
+      WebDriverBidiGoog.GoogSession.RevokeAccessParametersSchema,
+    ) as Protocol.GoogSession.RevokeAccessParameters;
+  }
+  // keep-sorted end
+}
+
+/** @see `src/protocol/goog.cddl` */
+export namespace GoogWebmcp {
+  // keep-sorted start block=yes
+  export function parseCancelInvocationParams(
+    params: unknown,
+  ): Protocol.GoogWebmcp.CancelInvocationParameters {
+    return parseObject(
+      params,
+      WebDriverBidiGoog.GoogWebmcp.CancelInvocationParametersSchema,
+    );
+  }
+  export function parseGetToolsParams(
+    params: unknown,
+  ): Protocol.GoogWebmcp.GetToolsParameters {
+    return parseObject(
+      params,
+      WebDriverBidiGoog.GoogWebmcp.GetToolsParametersSchema,
+    );
+  }
+  export function parseInvokeToolParams(
+    params: unknown,
+  ): Protocol.GoogWebmcp.InvokeToolParameters {
+    return parseObject(
+      params,
+      WebDriverBidiGoog.GoogWebmcp.InvokeToolParametersSchema,
     );
   }
   // keep-sorted end
@@ -653,6 +698,18 @@ export namespace Permissions {
   }
   // keep-sorted end
 }
+
+// TODO(https://crbug.com/40265040): Switch to the generated schema once
+// https://github.com/whatwg/bluetooth/pull/672 merges.
+// Kept outside `generated/` so `tools/update_bidi_types.py` does not drop it.
+const SimulateGattMtuChangeParametersSchema = z.object({
+  // Target browsing context ID.
+  context: z.string(),
+  // Simulated peripheral address.
+  address: z.string(),
+  // Proposed CDDL defines `mtu` as `uint`.
+  mtu: z.number().int().nonnegative(),
+});
 
 export namespace Bluetooth {
   // keep-sorted start block=yes
@@ -745,9 +802,10 @@ export namespace Bluetooth {
   export function parseSimulateGattMtuChangeParams(
     params: unknown,
   ): Protocol.Bluetooth.SimulateGattMtuChangeParameters {
+    // Use the local schema until upstream CDDL includes this command.
     return parseObject(
       params,
-      WebDriverBidiBluetooth.Bluetooth.SimulateGattMtuChangeParametersSchema,
+      SimulateGattMtuChangeParametersSchema,
     ) as Protocol.Bluetooth.SimulateGattMtuChangeParameters;
   }
   export function parseSimulatePreconnectedPeripheralParams(

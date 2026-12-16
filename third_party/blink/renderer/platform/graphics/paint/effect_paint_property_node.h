@@ -26,6 +26,7 @@ class ClipPaintPropertyNodeOrAlias;
 class PropertyTreeState;
 class TransformPaintPropertyNode;
 class TransformPaintPropertyNodeOrAlias;
+struct PaintFrameSecurityOrigin;
 
 // Effect nodes are abstraction of isolated groups, along with optional effects
 // that can be applied to the composited output of the group.
@@ -109,15 +110,11 @@ class PLATFORM_EXPORT EffectPaintPropertyNode final
   struct PLATFORM_EXPORT CanvasDrawableState
       : public GarbageCollected<CanvasDrawableState> {
    public:
-    bool operator==(const CanvasDrawableState& other) const {
-      return id == other.id && paint_state == other.paint_state &&
-             content_effect == other.content_effect &&
-             content_clip == other.content_clip &&
-             content_transform == other.content_transform;
-    }
+    bool operator==(const CanvasDrawableState& other) const;
 
     DOMNodeId id = kInvalidDOMNodeId;
     CanvasDrawablePaintState paint_state;
+    Member<const PaintFrameSecurityOrigin> frame_origin;
     Member<const EffectPaintPropertyNodeOrAlias> content_effect;
     Member<const ClipPaintPropertyNodeOrAlias> content_clip;
     Member<const TransformPaintPropertyNodeOrAlias> content_transform;
@@ -170,8 +167,6 @@ class PLATFORM_EXPORT EffectPaintPropertyNode final
     bool self_or_ancestor_participates_in_view_transition = false;
 
     bool needs_effect_for_2d_scale_transform = false;
-
-    bool is_in_tainted_subtree = false;
 
     bool is_in_drawable_canvas_subtree = false;
 
@@ -309,12 +304,15 @@ class PLATFORM_EXPORT EffectPaintPropertyNode final
         CompositingReason::kCanvasDrawableElement);
   }
 
-  bool IsInTaintedSubtree() const { return state_.is_in_tainted_subtree; }
-
   // True if this effect belongs to a `[drawable]` element or its subtree
   // within a `<canvas content=drawable>`. This is false for canvas
   // descendants outside of a `[drawable]` subtree (including after a nested
-  // `<canvas>` resets the state) and for elements rendered in the top layer.
+  // `<canvas>` resets the state), for descendants of SVG hidden containers
+  // (e.g., `<mask>`, `<pattern>`, `<clipPath>`), and for elements (and their
+  // subtrees) that escape their canvas into the top layer (unless under a
+  // nested `<canvas content=drawable>`). Note that a top-layer element inside
+  // an iframe under an outer `[drawable]` canvas is still in that outer
+  // drawable subtree.
   bool IsInDrawableCanvasSubtree() const {
     return state_.is_in_drawable_canvas_subtree;
   }
@@ -422,6 +420,12 @@ class PLATFORM_EXPORT EffectPaintPropertyNode final
   const CanvasDrawablePaintState* canvas_drawable_paint_state() const {
     return state_.canvas_drawable_state
                ? &state_.canvas_drawable_state->paint_state
+               : nullptr;
+  }
+
+  const PaintFrameSecurityOrigin* canvas_drawable_frame_origin() const {
+    return state_.canvas_drawable_state
+               ? state_.canvas_drawable_state->frame_origin.Get()
                : nullptr;
   }
 

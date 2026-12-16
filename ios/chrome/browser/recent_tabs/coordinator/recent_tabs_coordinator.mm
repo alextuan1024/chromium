@@ -7,6 +7,7 @@
 #import <string>
 #import <utility>
 
+#import "base/check_op.h"
 #import "base/ios/block_types.h"
 #import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
@@ -39,6 +40,7 @@
 #import "ios/chrome/browser/recent_tabs/coordinator/recent_tabs_coordinator_delegate.h"
 #import "ios/chrome/browser/recent_tabs/coordinator/recent_tabs_mediator.h"
 #import "ios/chrome/browser/recent_tabs/coordinator/recent_tabs_menu_helper.h"
+#import "ios/chrome/browser/recent_tabs/model/recently_closed_reopen_util.h"
 #import "ios/chrome/browser/recent_tabs/ui/recent_tabs_menu_provider.h"
 #import "ios/chrome/browser/recent_tabs/ui/recent_tabs_presentation_delegate.h"
 #import "ios/chrome/browser/recent_tabs/ui/recent_tabs_table_view_controller.h"
@@ -59,6 +61,7 @@
 #import "ios/chrome/browser/shared/ui/table_view/table_view_navigation_controller.h"
 #import "ios/chrome/browser/shared/ui/table_view/table_view_navigation_controller_constants.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator_delegate.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_params.h"
 #import "ios/chrome/browser/signin/model/account_preview_data_service_factory.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
@@ -78,6 +81,7 @@
 
 @interface RecentTabsCoordinator () <HistorySyncPopupCoordinatorDelegate,
                                      RecentTabsPresentationDelegate,
+                                     SharingCoordinatorDelegate,
                                      SigninPromoViewMediatorDelegate,
                                      SigninReauthCoordinatorDelegate,
                                      TabContextMenuDelegate>
@@ -114,8 +118,8 @@
   CHECK(!_authenticationService);
   CHECK(!_syncService);
   CHECK(!_reauthCoordinator);
-  CHECK(!_signinCoordinator, base::NotFatalUntil::M156);
-  CHECK(!_signinPromoViewMediator, base::NotFatalUntil::M156);
+  CHECK(!_signinCoordinator);
+  CHECK(!_signinPromoViewMediator);
 }
 
 #pragma mark - ChromeCoordinator
@@ -226,8 +230,7 @@
   [self stopReauthCoordinator];
   self.recentTabsNavigationController = nil;
   self.recentTabsContextMenuHelper = nil;
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator = nil;
+  [self stopSharingCoordinator];
   [self.mediator disconnect];
   self.mediator.consumer = nil;
   self.mediator = nil;
@@ -297,12 +300,17 @@
   }
   base::RecordAction(
       base::UserMetricsAction("MobileRecentTabManagerRecentTabOpened"));
+  ProfileIOS* profile = self.profile;
+  bool isOffTheRecord = profile->IsOffTheRecord();
+  if (!isOffTheRecord) {
+    RecordRecentlyClosedTabReopen(profile->GetPrefs());
+  }
   WebStateList* webStateList = self.browser->GetWebStateList();
   web::WebState* activeWebState = webStateList->GetActiveWebState();
   bool is_ntp =
       activeWebState && activeWebState->GetVisibleURL() == kChromeUINewTabURL;
   new_tab_page_uma::RecordNTPAction(
-      self.profile->IsOffTheRecord(), is_ntp,
+      isOffTheRecord, is_ntp,
       new_tab_page_uma::ACTION_OPENED_RECENTLY_CLOSED_ENTRY);
 
   ui::mojom::WindowOpenDisposition disposition =
@@ -323,9 +331,8 @@
   sync_sessions::OpenTabsUIDelegate* openTabs =
       SessionSyncServiceFactory::GetForProfile(self.profile)
           ->GetOpenTabsUIDelegate();
-  const sessions::SessionTab* toLoad = nullptr;
-  if (openTabs->GetForeignTab(distantTab->session_tag, distantTab->tab_id,
-                              &toLoad)) {
+  if (const sessions::SessionTab* toLoad = openTabs->GetForeignTab(
+          distantTab->session_tag, distantTab->tab_id)) {
     base::TimeDelta time_since_last_use = base::Time::Now() - toLoad->timestamp;
     base::UmaHistogramCustomTimes("IOS.DistantTab.TimeSinceLastUse",
                                   time_since_last_use, base::Minutes(1),
@@ -455,17 +462,20 @@
 - (void)shareURL:(const GURL&)URL
            title:(NSString*)title
         scenario:(SharingScenario)scenario
-        fromView:(UIView*)view {
+        fromView:(UIView*)view
+       incognito:(BOOL)incognito {
   SharingParams* params = [[SharingParams alloc] initWithURL:URL
                                                        title:title
                                                     scenario:scenario];
-  [self.sharingCoordinator stop];
-  self.sharingCoordinator = [[SharingCoordinator alloc]
+  [self stopSharingCoordinator];
+  SharingCoordinator* coordinator = [[SharingCoordinator alloc]
       initWithBaseViewController:self.recentTabsTableViewController
                          browser:self.browser
                           params:params
                       sourceItem:view];
-  [self.sharingCoordinator start];
+  coordinator.delegate = self;
+  self.sharingCoordinator = coordinator;
+  [coordinator start];
 }
 
 - (void)removeSessionAtTableSectionWithIdentifier:(NSInteger)sectionIdentifier {
@@ -485,6 +495,13 @@
                 didFinishWithResult:(HistorySyncResult)result {
   [self stopHistorySyncPopupCoordinator];
   [self.mediator refreshSessionsView];
+}
+
+#pragma mark - SharingCoordinatorDelegate
+
+- (void)sharingCoordinatorShouldStop:(SharingCoordinator*)coordinator {
+  CHECK_EQ(self.sharingCoordinator, coordinator);
+  [self stopSharingCoordinator];
 }
 
 #pragma mark - SigninPromoViewMediatorDelegate
@@ -530,6 +547,14 @@
   _reauthCoordinator.delegate = nil;
   [_reauthCoordinator stop];
   _reauthCoordinator = nil;
+}
+
+// Stops and releases `self.sharingCoordinator`.
+- (void)stopSharingCoordinator {
+  SharingCoordinator* coordinator = self.sharingCoordinator;
+  coordinator.delegate = nil;
+  [coordinator stop];
+  self.sharingCoordinator = nil;
 }
 
 - (void)stopSigninCoordinator {

@@ -9,23 +9,28 @@
 
 #include "base/check.h"
 #include "base/no_destructor.h"
+#include "base/numerics/clamped_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/html/html_image_element.h"
 #include "third_party/blink/renderer/core/html/loading_attribute.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/inspector/identifiers_factory.h"
 #include "third_party/blink/renderer/core/paint/timing/element_timing.h"
 #include "third_party/blink/renderer/core/paint/timing/image_paint_timing_detector.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_detector.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_record.h"
+#include "third_party/blink/renderer/core/paint/timing/paint_timing_utils.h"
 #include "third_party/blink/renderer/core/paint/timing/text_paint_timing_detector.h"
 #include "third_party/blink/renderer/core/timing/largest_contentful_paint.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/traced_value.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "ui/gfx/geometry/rect_conversions.h"
 
@@ -34,13 +39,6 @@ namespace blink {
 BASE_FEATURE(kLcpEntropyGatedOnCors, base::FEATURE_ENABLED_BY_DEFAULT);
 
 namespace {
-
-constexpr const char kTraceCategories[] = "loading,rail,devtools.timeline";
-
-constexpr const char kLCPCandidate[] = "largestContentfulPaint::Candidate";
-
-constexpr const char kLCPCandidateForSoftNavs[] =
-    "largestContentfulPaint::CandidateForSoftNavigation";
 
 void PopulateFrameTraceData(TracedValue& value, const LocalFrame& frame) {
   value.SetBoolean("isMainFrame", frame.IsMainFrame());
@@ -151,79 +149,8 @@ LargestContentfulPaintCalculator::LargestContentfulPaintCalculator(
   CHECK(delegate_);
 }
 
-template <IsDerivedFromPaintTimingRecord T>
-void LargestContentfulPaintCalculator::ProcessLcpCandidates(
-    const HeapVector<Member<T>>& records,
-    LcpCandidates* candidates) {
-  // ICP processes its own candidates so it can group by context.
-  CHECK(delegate_->IsHardNavigation());
-
-  for (const auto& record : records) {
-    // Filter out anything that wasn't a valid candidate for LCP but might have
-    // been valid for other PaintTiming clients.
-    if (!record->IsNeededForLargestContentfulPaint()) {
-      continue;
-    }
-    // Hard navigation LCP does not consider records whose node has been removed
-    // from the DOM.
-    //
-    // TODO(crbug.com/454082773): we should consider allowing these to be LCP
-    // candidates since they would have been shown to the user, and since it
-    // better matches the LCP spec.
-    if (record->WasNodeRemoved()) {
-      continue;
-    }
-    candidates->MaybeUpdateCandidate(record.Get());
-  }
-}
-
-void LargestContentfulPaintCalculator::OnFramePresented(
-    const HeapVector<Member<ImageRecord>>& image_records,
-    const HeapVector<Member<TextRecord>>& text_records,
-    const base::TimeTicks& presentation_timestamp,
-    const DOMPaintTimingInfo& paint_timing_info,
-    uint64_t navigation_id) {
-  auto* per_frame_candidates = MakeGarbageCollected<LcpCandidates>();
-  ProcessLcpCandidates(image_records, per_frame_candidates);
-  ProcessLcpCandidates(text_records, per_frame_candidates);
-  OnFramePresented(per_frame_candidates, presentation_timestamp,
-                   paint_timing_info, navigation_id);
-}
-
-void LargestContentfulPaintCalculator::OnFramePresented(
-    LcpCandidates* candidates,
-    const base::TimeTicks& presentation_timestamp,
-    const DOMPaintTimingInfo& paint_timing_info,
-    uint64_t navigation_id) {
-  PendingCandidateData candidate_data =
-      UpdateLargestContentfulPaint(candidates);
-  if (!candidate_data.metrics_callback) {
-    CHECK(!candidate_data.lcp_entry);
-    return;
-  }
-
-  std::move(*candidate_data.metrics_callback)
-      .Run(presentation_timestamp, paint_timing_info, navigation_id);
-
-  if (candidate_data.lcp_entry) {
-    delegate_->EmitLcpPerformanceEntry(paint_timing_info,
-                                       candidate_data.lcp_entry);
-    if (LocalDOMWindow* window = window_performance_->DomWindow()) {
-      if (candidate_data.lcp_trace_data) {
-        TRACE_EVENT_MARK_WITH_TIMESTAMP2(
-            kTraceCategories,
-            delegate_->IsHardNavigation() ? kLCPCandidate
-                                          : kLCPCandidateForSoftNavs,
-            presentation_timestamp, "data",
-            std::move(candidate_data.lcp_trace_data), "frame",
-            GetFrameIdForTracing(window->GetFrame()));
-      }
-    }
-  }
-}
-
 LargestContentfulPaintCalculator::PendingCandidateData
-LargestContentfulPaintCalculator::UpdateLargestContentfulPaint(
+LargestContentfulPaintCalculator::MaybeUpdateLargestContentfulPaint(
     LcpCandidates* candidates) {
   // Compute the current web-exposed candidate size before these values get
   // updated in the call below.
@@ -520,7 +447,8 @@ std::unique_ptr<TracedValue>
 LargestContentfulPaintCalculator::CreateWebExposedLcpCandidateTraceData(
     const PaintTimingRecord& record) {
   LocalDOMWindow* window = window_performance_->DomWindow();
-  if (!window || !TRACE_EVENT_CATEGORY_ENABLED(kTraceCategories)) {
+  if (!window || !TRACE_EVENT_CATEGORY_ENABLED(
+                     paint_timing::kWebExposedLcpTraceCategories)) {
     return nullptr;
   }
 
@@ -556,6 +484,9 @@ LargestContentfulPaintCalculator::CreateWebExposedLcpCandidateTraceData(
       const AtomicString& loading_attr =
           html_image_element->FastGetAttribute(html_names::kLoadingAttr);
       value->SetString("loadingAttr", loading_attr);
+      const AtomicString& fetch_priority_attr =
+          html_image_element->FastGetAttribute(html_names::kFetchpriorityAttr);
+      value->SetString("fetchPriorityAttr", fetch_priority_attr);
     }
   } else {
     CHECK(record.IsTextRecord());
@@ -580,6 +511,9 @@ void LargestContentfulPaintCalculator::ReportMetricsCandidateToTrace(
 }
 
 void LargestContentfulPaintCalculator::OnImageFirstPaint(ImageRecord* record) {
+  if (!IsEligibleForLcp(*record)) {
+    return;
+  }
   if (record->EffectiveVisualSize() >
           largest_presented_image_details_.paint_size &&
       record->IsEffectiveSizeLargerThan(largest_pending_image_)) {
@@ -677,21 +611,33 @@ bool LargestContentfulPaintCalculator::IsEligibleForLcp(
 // static
 EffectiveVisualSizeResult
 LargestContentfulPaintCalculator::ComputeEffectiveVisualSize(
-    const LayoutObject& object,
     const MediaTiming& media_timing,
-    const gfx::Rect& image_border,
     const gfx::RectF& mapped_visual_rect,
+    const gfx::RectF& client_content_rect,
     const gfx::Size& intrinsic_size,
     uint64_t viewport_area,
-    const PaintTimingDetector& detector) {
+    IsDocumentBackground is_document_background) {
   EffectiveVisualSizeResult result;
+  const bool use_upscaling_fix =
+      RuntimeEnabledFeatures::LcpImageUpscalingEnabled();
 
-  // "1. Let width be intersectionRect’s width, rounded up to the nearest
-  //     integer."
-  // "2. Let height be intersectionRect’s height, rounded up to the nearest
-  //    integer."
-  // "3. Let size be width * height."
-  uint64_t size = mapped_visual_rect.size().GetArea();
+  uint64_t size;
+  if (use_upscaling_fix) {
+    // "1. Let width be intersectionRect’s width, rounded up to the nearest
+    //     integer."
+    const uint64_t width =
+        base::ClampCeil<uint64_t>(mapped_visual_rect.width());
+
+    // "2. Let height be intersectionRect’s height, rounded up to the nearest
+    //    integer."
+    const uint64_t height =
+        base::ClampCeil<uint64_t>(mapped_visual_rect.height());
+
+    // "3. Let size be width * height."
+    size = base::ClampMul(width, height);
+  } else {
+    size = mapped_visual_rect.size().GetArea();
+  }
 
   // If the rect occupies the whole viewport, disregard this candidate by saying
   // the size is 0.
@@ -706,11 +652,15 @@ LargestContentfulPaintCalculator::ComputeEffectiveVisualSize(
   //
   // Note: An SVG image size is computed with respect to the virtual viewport of
   // the SVG, so `size` can be larger than `viewport_area` in edge cases.
-  if (size >= viewport_area) {
+  //
+  // Background images of <body>, <html> or their pseudo-elements are handled
+  // like viewport-covering images.
+  if (size >= viewport_area || is_document_background) {
     // Rather than returning null, return the actual size to differentiate from
     // the 0-size case, which downstream processing handles differently.
     result.size = size;
     result.is_viewport_covered = true;
+    result.is_document_background = is_document_background.value();
     return result;
   }
 
@@ -730,11 +680,20 @@ LargestContentfulPaintCalculator::ComputeEffectiveVisualSize(
 
   // "8.11 Let boundingClientArea be clientContentRect’s width *
   //       clientContentRect’s height."
-  //
-  // Transform visual rect to window before downscaling.
-  gfx::RectF bounding_client_rect =
-      detector.BlinkSpaceToDIPs(gfx::RectF(image_border));
-  const uint64_t bounding_client_area = bounding_client_rect.size().GetArea();
+  double bounding_client_area;
+  if (use_upscaling_fix) {
+    // Round the client content rect dimensions up too. At fractional device
+    // scale factors the rect can be device-pixel snapped; rounding both keeps
+    // the upscaling adjustment consistent with the rounded intersection size.
+    const uint64_t client_width =
+        base::ClampCeil<uint64_t>(client_content_rect.width());
+    const uint64_t client_height =
+        base::ClampCeil<uint64_t>(client_content_rect.height());
+    bounding_client_area = static_cast<double>(client_width) * client_height;
+  } else {
+    bounding_client_area =
+        static_cast<uint64_t>(client_content_rect.size().GetArea());
+  }
 
   // "8.12 Let scaleFactor be boundingClientArea / naturalArea."
   // "8.13 If scaleFactor is greater than 1, then divide size by scaleFactor."

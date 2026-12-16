@@ -34,6 +34,7 @@ include_rules = [
   "+extensions/strings/grit/extensions_strings.h",
   "+services/device/public/mojom",
   "+services/screen_ai",
+  "+services/webnn/public/cpp/webnn_features.h",
   "+services/webnn/public/mojom/features.mojom.h",
   "+services/webnn/webnn_switches.h",
   "+services/preferences/tracked",
@@ -74,6 +75,9 @@ specific_include_rules = {
     "+ash/wm/window_pin_util.h",
   ],
   r"browser_tabstrip_browsertest_chromeos\.cc": [
+    "+ash/wm/window_pin_util.h",
+  ],
+  r"browser_view_exclusive_access_context_browsertest\.cc": [
     "+ash/wm/window_pin_util.h",
   ],
   r"fullscreen_controller_browsertest\.cc": [

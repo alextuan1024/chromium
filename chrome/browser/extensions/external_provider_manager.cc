@@ -41,6 +41,7 @@
 #include "extensions/browser/forced_extensions/install_stage_tracker.h"
 #include "extensions/browser/management_policy.h"
 #include "extensions/browser/pending_extension_manager.h"
+#include "extensions/browser/unloaded_extension_reason.h"
 #include "extensions/browser/updater/extension_cache.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/constants.h"
@@ -546,14 +547,8 @@ bool ExternalProviderManager::CheckForAndMaybeBlockPolicyTakeover(
     return false;
   }
 
-  // Is the incoming request trying to install a policy extension?
-  bool is_incoming_forced = Manifest::IsPolicyLocation(info.download_location);
-  bool is_incoming_recommended =
-      info.download_location == ManifestLocation::kExternalPrefDownload &&
-      extension_management->IsForcedOrRecommendedInstallConfigured(
-          info.extension_id, info.update_url.spec());
-
-  if (!is_incoming_forced && !is_incoming_recommended) {
+  if (!extension_management->IsPolicyDownload(info.download_location,
+                                              info.extension_id)) {
     return false;
   }
 

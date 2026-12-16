@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/webui/signin/profile_picker_handler.h"
 
 #include <algorithm>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -46,6 +47,7 @@
 #include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/profiles/profile_colors_util.h"
 #include "chrome/browser/ui/profiles/profile_picker.h"
+#include "chrome/browser/ui/profiles/profile_picker_flow_delegate.h"
 #include "chrome/browser/ui/profiles/profile_view_utils.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/profiles/profile_management_types.h"
@@ -264,8 +266,8 @@ void OpenLearnMoreURL(bool is_profile_list_empty,
 
 }  // namespace
 
-ProfilePickerHandler::ProfilePickerHandler(bool is_glic_version)
-    : is_glic_version_(is_glic_version) {}
+ProfilePickerHandler::ProfilePickerHandler(Version version)
+    : version_(version) {}
 
 ProfilePickerHandler::~ProfilePickerHandler() {
   OnJavascriptDisallowed();
@@ -289,11 +291,13 @@ void ProfilePickerHandler::RegisterMessages() {
   web_ui()->RegisterMessageCallback(
       "launchSelectedProfile",
       base::BindRepeating(&ProfilePickerHandler::HandleLaunchSelectedProfile,
-                          base::Unretained(this), /*open_settings=*/false));
+                          base::Unretained(this),
+                          /*open_edit_profile=*/false));
   web_ui()->RegisterMessageCallback(
-      "openManageProfileSettingsSubPage",
+      "openEditProfile",
       base::BindRepeating(&ProfilePickerHandler::HandleLaunchSelectedProfile,
-                          base::Unretained(this), /*open_settings=*/true));
+                          base::Unretained(this),
+                          /*open_edit_profile=*/true));
   web_ui()->RegisterMessageCallback(
       "launchGuestProfile",
       base::BindRepeating(&ProfilePickerHandler::HandleLaunchGuestProfile,
@@ -379,6 +383,8 @@ void ProfilePickerHandler::OnJavascriptDisallowed() {
   profile_attributes_storage_observation_.Reset();
   gather_profile_statistics_weak_factory_.InvalidateWeakPtrs();
   profile_statistics_keep_alive_.reset();
+  main_view_initialized_ = false;
+  pending_locked_profile_switch_path_.reset();
   weak_factory_.InvalidateWeakPtrs();
 }
 
@@ -386,10 +392,16 @@ void ProfilePickerHandler::HandleMainViewInitialize(
     const base::ListValue& args) {
   AllowJavascript();
   PushProfilesList();
+  main_view_initialized_ = true;
+  if (pending_locked_profile_switch_path_.has_value()) {
+    base::FilePath profile_path =
+        *std::exchange(pending_locked_profile_switch_path_, std::nullopt);
+    LaunchLockedProfileByPath(profile_path);
+  }
 }
 
 void ProfilePickerHandler::HandleLaunchSelectedProfile(
-    bool open_settings,
+    bool open_edit_profile,
     const base::ListValue& args) {
   TRACE_EVENT1("browser", "ProfilePickerHandler::HandleLaunchSelectedProfile",
                "args", args.DebugString());
@@ -417,13 +429,15 @@ void ProfilePickerHandler::HandleLaunchSelectedProfile(
   }
 
   bool should_record_startup_metrics = !creation_time_on_startup_.is_null();
-  ProfilePicker::PickProfile(
-      *profile_path,
-      ProfilePicker::ProfilePickingArgs{
-          .open_settings = open_settings,
-          .should_record_startup_metrics = should_record_startup_metrics},
-      base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
-                     weak_factory_.GetWeakPtr()));
+  if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+    delegate->PickProfile(
+        *profile_path,
+        ProfilePicker::ProfilePickingArgs{
+            .open_edit_profile = open_edit_profile,
+            .should_record_startup_metrics = should_record_startup_metrics},
+        base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
+                       weak_factory_.GetWeakPtr()));
+  }
 }
 
 void ProfilePickerHandler::TryLaunchLockedProfile(
@@ -436,19 +450,26 @@ void ProfilePickerHandler::TryLaunchLockedProfile(
   // and if there is a RestrictSigninToPattern policy, the account would also
   // need to match the policy filter.
 
+  // Glic and Omnibox Everywhere versions cannot run reauth or fresh sign-in
+  // (`GetActiveTime().is_null()`) steps; show an error dialog instead.
+  // Pre-existing active signed-out profiles (`!GetActiveTime().is_null()`)
+  // intentionally fall through to `ForceSigninUIError::ReauthNotAllowed()`
+  // below, since they cannot be re-authed in regular Chrome either.
+  if ((version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) &&
+      (entry.GetSigninState() != SigninState::kNotSignedIn ||
+       entry.CanBeManaged() || entry.GetActiveTime().is_null())) {
+    DisplaySigninErrorDialog(
+        /*profile_path=*/base::FilePath(),
+        version_ == Version::kGlic
+            ? ForceSigninUIError::ReauthNotSupportedByGlicFlow()
+            : ForceSigninUIError::ReauthNotSupportedByOmniboxEverywhereFlow());
+    OnResetPickerButtons(false);
+    return;
+  }
+
   // Reauth attempt.
   if (entry.GetSigninState() != SigninState::kNotSignedIn ||
       entry.CanBeManaged()) {
-    // Glic version cannot run the reauth steps, show a dialog instead that
-    // will redirect the user to the regular version of the picker.
-    if (is_glic_version_) {
-      DisplaySigninErrorDialog(
-          /*profile_path=*/base::FilePath(),
-          ForceSigninUIError::ReauthNotSupportedByGlicFlow());
-      OnResetPickerButtons(false);
-      return;
-    }
-
     g_browser_process->profile_manager()->LoadProfileByPath(
         entry.GetPath(), /*incognito=*/false,
         base::BindOnce(&ProfilePickerHandler::OnProfileLoadedForSwitchToReauth,
@@ -462,17 +483,19 @@ void ProfilePickerHandler::TryLaunchLockedProfile(
   if (entry.GetActiveTime().is_null()) {
     // Triggers a fresh sign in via profile picker without existing email
     // address.
-    std::vector<StepSwitchFinishedCallback> callbacks;
-    callbacks.emplace_back(
-        base::BindOnce(&ProfilePickerHandler::OnLoadSigninFinished,
-                       weak_factory_.GetWeakPtr()));
-    callbacks.emplace_back(
-        base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
-                       weak_factory_.GetWeakPtr()));
-    ProfilePicker::SwitchToSignIn(
-        entry.GetPath(),
-        CombineCallbacks<StepSwitchFinishedCallback, bool>(std::move(callbacks))
-            .value());
+    if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+      std::vector<StepSwitchFinishedCallback> callbacks;
+      callbacks.emplace_back(
+          base::BindOnce(&ProfilePickerHandler::OnLoadSigninFinished,
+                         weak_factory_.GetWeakPtr()));
+      callbacks.emplace_back(
+          base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
+                         weak_factory_.GetWeakPtr()));
+      delegate->SwitchToSignIn(
+          entry.GetPath(), CombineCallbacks<StepSwitchFinishedCallback, bool>(
+                               std::move(callbacks))
+                               .value());
+    }
     return;
   }
 
@@ -484,6 +507,27 @@ void ProfilePickerHandler::TryLaunchLockedProfile(
       /*profile_path=*/base::FilePath(),
       ForceSigninUIError::ReauthNotAllowed());
   OnResetPickerButtons(false);
+}
+
+void ProfilePickerHandler::TryLaunchLockedProfileWhenInitialized(
+    const base::FilePath& profile_path) {
+  if (main_view_initialized_) {
+    LaunchLockedProfileByPath(profile_path);
+    return;
+  }
+  pending_locked_profile_switch_path_ = profile_path;
+}
+
+void ProfilePickerHandler::LaunchLockedProfileByPath(
+    const base::FilePath& profile_path) {
+  ProfileAttributesEntry* entry =
+      g_browser_process->profile_manager()
+          ->GetProfileAttributesStorage()
+          .GetProfileAttributesWithPath(profile_path);
+  if (!entry || entry->IsOmitted() || !entry->IsSigninRequired()) {
+    return;
+  }
+  TryLaunchLockedProfile(*entry);
 }
 
 void ProfilePickerHandler::OnProfileLoadedForSwitchToReauth(Profile* profile) {
@@ -512,12 +556,14 @@ void ProfilePickerHandler::OnProfileLoadedForSwitchToReauth(Profile* profile) {
     return;
   }
 
-  ProfilePicker::SwitchToReauth(
-      profile,
-      base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
-                     weak_factory_.GetWeakPtr()),
-      base::BindOnce(&ProfilePickerHandler::DisplayForceSigninErrorDialog,
-                     weak_factory_.GetWeakPtr(), profile->GetPath()));
+  if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+    delegate->SwitchToReauth(
+        profile,
+        base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
+                       weak_factory_.GetWeakPtr()),
+        base::BindOnce(&ProfilePickerHandler::DisplayForceSigninErrorDialog,
+                       weak_factory_.GetWeakPtr(), profile->GetPath()));
+  }
 }
 
 void ProfilePickerHandler::DisplaySigninErrorDialog(
@@ -552,16 +598,29 @@ void ProfilePickerHandler::DisplayForceSigninErrorDialog(
                     base::Value(profile_path.AsUTF16Unsafe()));
 }
 
+void ProfilePickerHandler::ResetPickerButtons() {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  FireWebUIListener("load-signin-finished", base::Value(false));
+  FireWebUIListener("reset-picker-buttons", base::Value(false));
+}
+
 void ProfilePickerHandler::HandleLaunchGuestProfile(
     const base::ListValue& args) {
+  if (version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) {
+    return;
+  }
   // TODO(crbug.com/40123459): Add check |IsGuestModeEnabled| once policy
   // checking has been added to the UI.
-  ProfilePicker::PickProfile(
-      ProfileManager::GetGuestProfilePath(),
-      ProfilePicker::ProfilePickingArgs{.open_settings = false,
-                                        .should_record_startup_metrics = false},
-      base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
-                     weak_factory_.GetWeakPtr()));
+  if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+    delegate->PickProfile(
+        ProfileManager::GetGuestProfilePath(),
+        ProfilePicker::ProfilePickingArgs{
+            .open_edit_profile = false, .should_record_startup_metrics = false},
+        base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
+                       weak_factory_.GetWeakPtr()));
+  }
 }
 
 void ProfilePickerHandler::HandleAskOnStartupChanged(
@@ -631,6 +690,9 @@ void ProfilePickerHandler::HandleGetAvailableIcons(
 
 void ProfilePickerHandler::HandleContinueWithoutAccount(
     const base::ListValue& args) {
+  if (version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) {
+    return;
+  }
   CHECK_EQ(1U, args.size());
 
   // profileColor is undefined for the default theme.
@@ -639,10 +701,15 @@ void ProfilePickerHandler::HandleContinueWithoutAccount(
     profile_color = args[0].GetInt();
   }
 
+  ProfilePickerFlowDelegate* delegate = GetFlowDelegate();
+  if (!delegate) {
+    return;
+  }
+
   RecordProfilePickerAction(ProfilePickerAction::kLaunchNewProfile);
-  ProfileMetrics::LogProfileAddNewUser(
-      ProfileMetrics::ADD_NEW_PROFILE_PICKER_LOCAL);
-  ProfilePicker::SwitchToSignedOutPostIdentityFlow(profile_color);
+  ProfileMetrics::LogProfileAddNewProfile(
+      ProfileMetrics::ProfileAdd::kProfilePickerSignedOut);
+  delegate->SwitchToSignedOutPostIdentityFlow(profile_color);
 }
 
 void ProfilePickerHandler::HandleGetProfileState(const base::ListValue& args) {
@@ -672,6 +739,9 @@ void ProfilePickerHandler::HandleGetProfileState(const base::ListValue& args) {
 
 void ProfilePickerHandler::HandleConfirmProfileSwitch(
     const base::ListValue& args) {
+  if (version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) {
+    return;
+  }
   if (args.empty()) {
     return;
   }
@@ -683,11 +753,29 @@ void ProfilePickerHandler::HandleConfirmProfileSwitch(
     return;
   }
 
+  ProfileAttributesEntry* entry =
+      g_browser_process->profile_manager()
+          ->GetProfileAttributesStorage()
+          .GetProfileAttributesWithPath(*profile_path);
+  if (!entry || entry->IsOmitted()) {
+    return;
+  }
+
+  ProfilePickerFlowDelegate* delegate = GetFlowDelegate();
+  if (!delegate) {
+    return;
+  }
+
+  if (entry->IsSigninRequired()) {
+    delegate->ConfirmProfileSwitchToLockedProfile(*profile_path);
+    return;
+  }
+
   // TODO(crbug.com/40751337): remove the profile used for the sign-in
   // flow.
-  ProfilePicker::PickProfile(
+  delegate->PickProfile(
       *profile_path,
-      ProfilePicker::ProfilePickingArgs{.open_settings = false,
+      ProfilePicker::ProfilePickingArgs{.open_edit_profile = false,
                                         .should_record_startup_metrics = false},
       base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
                      weak_factory_.GetWeakPtr()));
@@ -695,7 +783,12 @@ void ProfilePickerHandler::HandleConfirmProfileSwitch(
 
 void ProfilePickerHandler::HandleCancelProfileSwitch(
     const base::ListValue& args) {
-  ProfilePicker::CancelSignInFlow();
+  if (version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) {
+    return;
+  }
+  if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+    delegate->CancelSignInFlow();
+  }
 }
 
 void ProfilePickerHandler::HandleRecordSignInPromoImpression(
@@ -747,15 +840,12 @@ void ProfilePickerHandler::HandleRemoveProfile(const base::ListValue& args) {
   // loading from disk (or if loading failed).
   gather_profile_statistics_weak_factory_.InvalidateWeakPtrs();
 
-  // Deleting the profile may delete `this` (see See
-  // https://crbug.com/40934491), if the profile picker was shown in a tab. Keep
-  // the `ScopedProfileKeepAlive` until the end of the function, to avoid the
-  // profile being unloaded and reloaded.
+  // Keep the `ScopedProfileKeepAlive` until the end of the function so the
+  // profile is not unloaded and reloaded while deletion starts.
   std::unique_ptr<ScopedProfileKeepAlive> profile_statistics_keep_alive =
       std::move(profile_statistics_keep_alive_);
   webui::DeleteProfileAtPath(*profile_path,
                              ProfileMetrics::DELETE_PROFILE_USER_MANAGER);
-  // Do not use `this` after this point, it may be deleted.
 }
 
 namespace {
@@ -797,7 +887,7 @@ void ProfilePickerHandler::HandleUpdateProfileOrder(
 
 void ProfilePickerHandler::HandleOnLearnMoreClicked(
     const base::ListValue& args) {
-  CHECK(is_glic_version_);
+  CHECK(version_ == Version::kGlic);
   CHECK_EQ(0U, args.size());
 
   bool is_profile_list_empty = GetProfilesAttributesForDisplay().empty();
@@ -877,6 +967,9 @@ void ProfilePickerHandler::OnProfileStatisticsReceived(
 
 void ProfilePickerHandler::HandleSelectNewAccount(const base::ListValue& args) {
   AllowJavascript();
+  if (version_ == Version::kGlic || version_ == Version::kOmniboxEverywhere) {
+    return;
+  }
   CHECK_EQ(1U, args.size());
   std::optional<SkColor> profile_color = args[0].GetIfInt();
   if (signin_util::IsForceSigninEnabled()) {
@@ -884,15 +977,19 @@ void ProfilePickerHandler::HandleSelectNewAccount(const base::ListValue& args) {
     // profile color. Generate a new profile color here.
     profile_color = GenerateNewProfileColor().color;
   }
-  std::vector<StepSwitchFinishedCallback> callbacks;
-  callbacks.emplace_back(base::BindOnce(
-      &ProfilePickerHandler::OnLoadSigninFinished, weak_factory_.GetWeakPtr()));
-  callbacks.emplace_back(base::BindOnce(
-      &ProfilePickerHandler::OnResetPickerButtons, weak_factory_.GetWeakPtr()));
-  ProfilePicker::SwitchToSignIn(
-      profile_color,
-      CombineCallbacks<StepSwitchFinishedCallback, bool>(std::move(callbacks))
-          .value());
+  if (ProfilePickerFlowDelegate* delegate = GetFlowDelegate()) {
+    std::vector<StepSwitchFinishedCallback> callbacks;
+    callbacks.emplace_back(
+        base::BindOnce(&ProfilePickerHandler::OnLoadSigninFinished,
+                       weak_factory_.GetWeakPtr()));
+    callbacks.emplace_back(
+        base::BindOnce(&ProfilePickerHandler::OnResetPickerButtons,
+                       weak_factory_.GetWeakPtr()));
+    delegate->SwitchToSignIn(
+        profile_color,
+        CombineCallbacks<StepSwitchFinishedCallback, bool>(std::move(callbacks))
+            .value());
+  }
 }
 
 void ProfilePickerHandler::OnLoadSigninFinished(bool success) {
@@ -947,7 +1044,7 @@ ProfilePickerHandler::GetProfilesAttributesForDisplay() {
   // In Glic version, only allow profile entries that are eligible. This may
   // cause the returned profile list to be empty, and will display different
   // strings in the Ui.
-  if (is_glic_version_) {
+  if (version_ == Version::kGlic) {
     std::erase_if(ordered_entries, [](const ProfileAttributesEntry* entry) {
       return !entry->IsGlicEligible();
     });
@@ -1043,7 +1140,7 @@ void ProfilePickerHandler::OnProfileAdded(const base::FilePath& profile_path) {
   if (entry->IsOmitted()) {
     return;
   }
-  if (is_glic_version_ && !entry->IsGlicEligible()) {
+  if (version_ == Version::kGlic && !entry->IsGlicEligible()) {
     return;
   }
 
@@ -1064,7 +1161,8 @@ void ProfilePickerHandler::OnProfileIsOmittedChanged(
           ->GetProfileAttributesStorage()
           .GetProfileAttributesWithPath(profile_path);
   CHECK(entry);
-  if (entry->IsOmitted() || (is_glic_version_ && !entry->IsGlicEligible())) {
+  if (entry->IsOmitted() ||
+      (version_ == Version::kGlic && !entry->IsGlicEligible())) {
     RemoveProfileFromListAndPushUpdates(profile_path);
   } else {
     AddProfileToListAndPushUpdates(profile_path);
@@ -1100,7 +1198,7 @@ void ProfilePickerHandler::OnProfileSupervisedUserIdChanged(
 
 void ProfilePickerHandler::OnProfileIsGlicEligibleChanged(
     const base::FilePath& profile_path) {
-  if (!is_glic_version_) {
+  if (version_ != Version::kGlic) {
     return;
   }
 
@@ -1158,6 +1256,10 @@ void ProfilePickerHandler::MaybeUpdateGuestMode() {
   CHECK(IsJavascriptAllowed());
   FireWebUIListener("guest-mode-availability-updated",
                     base::Value(profiles::IsGuestModeEnabled()));
+}
+
+ProfilePickerFlowDelegate* ProfilePickerHandler::GetFlowDelegate() {
+  return ProfilePickerFlowDelegate::FromWebContents(web_ui()->GetWebContents());
 }
 
 void RecordProfilePickerAction(ProfilePickerAction action) {

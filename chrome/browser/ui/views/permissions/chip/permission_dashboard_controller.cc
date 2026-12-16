@@ -16,12 +16,14 @@
 #include "chrome/browser/ui/views/content_setting_bubble_contents.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
+#include "chrome/browser/ui/views/permissions/chip/chip_controller.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_chip_interface.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_chip_view.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_dashboard_interface.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_prompt_chip_model.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/content_settings/browser/page_specific_content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/permissions/permission_indicators_tab_data.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/permissions/permission_uma_util.h"
@@ -325,6 +327,9 @@ bool PermissionDashboardController::Update(
       content_settings::PageSpecificContentSettings::GetForFrame(
           location_bar_->GetWebContents()->GetPrimaryMainFrame());
 
+  // Clear ignored state before showing the chip so `View::SetVisible(true)`
+  // does not see `!IsAccessibilityFocusable()` and spuriously advance focus.
+  indicator_chip->SetAccessibilityIgnored(false);
   indicator_chip->SetVisible(true);
 
   if (ShouldExpandChipIndicator(content_settings)) {
@@ -450,6 +455,11 @@ bool PermissionDashboardController::SuppressVerboseIndicator() {
   }
 
   return false;
+}
+
+bool PermissionDashboardController::IsPermissionPromptChipVisible() const {
+  return request_chip_controller_ &&
+         request_chip_controller_->IsPermissionPromptChipVisible();
 }
 
 void PermissionDashboardController::StartCollapseTimer() {
@@ -670,20 +680,19 @@ std::u16string PermissionDashboardController::GetMediaStreamIndicatorTitle(
       content_settings->GetMicrophoneCameraState();
 
   if (model->blocked_on_system_level()) {
-    if (state.Has(content_settings::PageSpecificContentSettings::
-                      kMicrophoneAccessed) &&
-        state.Has(
-            content_settings::PageSpecificContentSettings::kCameraAccessed)) {
+    const bool camera_blocked =
+        model->IsBlockedOnSystemLevel(ContentSettingsType::MEDIASTREAM_CAMERA);
+    const bool mic_blocked =
+        model->IsBlockedOnSystemLevel(ContentSettingsType::MEDIASTREAM_MIC);
+    if (camera_blocked && mic_blocked) {
       return l10n_util::GetStringUTF16(IDS_CAMERA_MICROPHONE_CANNOT_ACCESS);
     }
 
-    if (state.Has(
-            content_settings::PageSpecificContentSettings::kCameraAccessed)) {
+    if (camera_blocked) {
       return l10n_util::GetStringUTF16(IDS_CAMERA_CANNOT_ACCESS);
     }
 
-    if (state.Has(content_settings::PageSpecificContentSettings::
-                      kMicrophoneAccessed)) {
+    if (mic_blocked) {
       return l10n_util::GetStringUTF16(IDS_MICROPHONE_CANNOT_ACCESS);
     }
   }

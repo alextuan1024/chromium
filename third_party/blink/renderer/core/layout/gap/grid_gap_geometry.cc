@@ -4,6 +4,10 @@
 
 #include "third_party/blink/renderer/core/layout/gap/grid_gap_geometry.h"
 
+#include "third_party/blink/renderer/core/layout/block_break_token.h"
+#include "third_party/blink/renderer/core/layout/fragmentation_utils.h"
+#include "third_party/blink/renderer/core/layout/grid/grid_break_token_data.h"
+
 namespace blink {
 
 void GridGapGeometry::AdjustCrossGapsRangesForFragmentation(
@@ -18,6 +22,28 @@ void GridGapGeometry::AdjustCrossGapsRangesForFragmentation(
           column_gaps_segment_ranges_start_indices[i]);
     }
   }
+}
+
+std::optional<wtf_size_t> GridGapGeometry::StitchedRowGapCount(
+    const PhysicalBoxFragment& box_fragment) const {
+  return To<GridBreakTokenData>(GetFirstFragmentBreakTokenData(box_fragment))
+      .GetTotalRowGapCount();
+}
+
+wtf_size_t GridGapGeometry::StitchedRowGapIndex(
+    const PhysicalBoxFragment& box_fragment,
+    wtf_size_t paint_order_gap_index,
+    std::optional<wtf_size_t> cross_gap_owner_index) const {
+  CHECK(!cross_gap_owner_index);
+  const auto* previous_break_token = FindPreviousBreakToken(box_fragment);
+
+  // The first fragment's gap indices are already relative to the container.
+  if (!previous_break_token) {
+    return paint_order_gap_index;
+  }
+  return To<GridBreakTokenData>(previous_break_token->TokenData())
+             ->GetFirstUnprocessedRowGapIndex() +
+         paint_order_gap_index;
 }
 
 void GridGapGeometry::GenerateCrossIntersectionList(

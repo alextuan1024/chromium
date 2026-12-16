@@ -33,6 +33,7 @@
 #include "chrome/browser/context_hub/auto_todos/auto_todos_store.h"
 #include "chrome/browser/context_hub/memory_bank/memory_bank.h"
 #include "chrome/browser/context_hub/memory_bank/memory_bank_chat_types.h"
+#include "chrome/browser/context_hub/project_resume/project_resume_store.h"
 #include "chrome/browser/context_hub/tab_group_store/tab_group_entry.h"
 #include "chrome/browser/ui/webui/context_hub/context_hub.mojom.h"
 #include "components/keyed_service/core/keyed_service.h"
@@ -97,8 +98,10 @@ namespace context_hub {
 
 class ContextHubBackend;
 class ImageCaptionJob;
+class ProjectResumeFetcher;
 class TabGroupStore;
 struct FetchedChatImage;
+struct ProjectResumeFetchResult;
 
 class ContextHubService : public KeyedService,
                           public AutoTodosStore::Observer,
@@ -129,14 +132,17 @@ class ContextHubService : public KeyedService,
     virtual void OnMemoryBankEntriesDeleted(const std::vector<int64_t>& ids) {}
     // Called with the effective Auto Tab Groups preferences (the stored
     // document, or the defaults when nothing is stored) whenever they change.
+    // `source` says what changed them.
     virtual void OnAutoTabGroupsPreferencesChanged(
-        const std::string& effective_text) {}
+        const std::string& effective_text,
+        browser::context_hub::mojom::PreferencesChangeSource source) {}
   };
 
   // Hard cap, in UTF-8 bytes, on the Auto Tab Groups preferences document kept
-  // in the browser process. Deliberately a constant rather than a feature
-  // param: the server enforces the same bound.
-  static constexpr size_t kMaxAutoTabGroupsPreferencesLength = 4000;
+  // in the browser process. Defined in `context_hub.mojom` so the IPC bound
+  // and WebUI share the single compile-time constant.
+  static constexpr size_t kMaxAutoTabGroupsPreferencesLength =
+      browser::context_hub::mojom::kMaxAutoTabGroupsPreferencesLength;
 
   ContextHubService(
       Profile* profile,
@@ -154,7 +160,8 @@ class ContextHubService : public KeyedService,
       std::unique_ptr<ContextHubBackend> context_hub_backend,
       std::unique_ptr<AutoTodosStore> auto_todos_store,
       std::unique_ptr<optimization_guide::ModelBrokerClient>
-          model_broker_client);
+          model_broker_client,
+      std::unique_ptr<ProjectResumeStore> project_resume_store = nullptr);
 
   ContextHubService(const ContextHubService&) = delete;
   ContextHubService& operator=(const ContextHubService&) = delete;
@@ -407,6 +414,13 @@ class ContextHubService : public KeyedService,
   void ExecuteSmartSearch(const std::string& query,
                           SmartSearchCallback callback);
 
+  // Runs `callback` with the Project Resume cards of the signed-in account;
+  // see `ProjectResumeFetcher::Fetch()`. Runs `callback` with an empty result
+  // if Project Resume is disabled.
+  void FetchProjectResume(
+      bool force_refresh,
+      base::OnceCallback<void(ProjectResumeFetchResult)> callback);
+
   using ConfirmAllTabGroupsCallback =
       base::OnceCallback<void(bool success,
                               std::vector<base::Uuid> added_group_guids)>;
@@ -439,8 +453,11 @@ class ContextHubService : public KeyedService,
   }
 
  private:
-  // Implements `SetAutoTabGroupsPreferences()` and the refinement write path.
-  bool StoreAutoTabGroupsPreferences(std::string_view text);
+  // Implements `SetAutoTabGroupsPreferences()` (`kUser`) and the refinement
+  // write path (`kRefinement`); reports `source` to observers.
+  bool StoreAutoTabGroupsPreferences(
+      std::string_view text,
+      browser::context_hub::mojom::PreferencesChangeSource source);
 
   // Attempts to generate 1P AutoTodos if eligible and not already in flight.
   void MaybeTriggerFirstPartyAutoTodosGeneration();
@@ -788,6 +805,10 @@ class ContextHubService : public KeyedService,
   std::unique_ptr<TabGroupStore> tab_group_store_;
 
   std::unique_ptr<AutoTodosStore> auto_todos_store_;
+
+  // Fetches and caches Project Resume cards. Null if Project Resume is
+  // disabled.
+  std::unique_ptr<ProjectResumeFetcher> project_resume_fetcher_;
 
   // Metadata for the most recent First Party Auto Todos generation during the
   // current browser session.

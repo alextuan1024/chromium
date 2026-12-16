@@ -2,8 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/ozone.gni")
+
 source_set("actor") {
   sources = [
+    "glic_actor_flow_delegate.cc",
+    "glic_actor_flow_delegate.h",
     "glic_actor_journal_handler.cc",
     "glic_actor_journal_handler.h",
     "glic_actor_metrics.cc",
@@ -26,7 +30,9 @@ source_set("actor") {
     "//chrome/browser/glic:glic_metrics",
     "//chrome/browser/glic:mojo_bindings",
     "//chrome/browser/signin",
+    "//chrome/browser/ui/browser_window",
     "//chrome/common:actor_webui_mojom",
+    "//chrome/common:glic_enums_mojom",
     "//components/actor/public/mojom:mojo_bindings",
     "//components/critical_actions/core/browser",
     "//components/enterprise/buildflags",
@@ -40,6 +46,7 @@ source_set("actor") {
   public_deps = [
     "//chrome/browser/profiles:profile",
     "//components/actor/core:journal",
+    "//components/performance_manager",
   ]
 }
 
@@ -51,6 +58,7 @@ source_set("browser_tests") {
     "glic_actor_attempt_otp_filling_browsertest.cc",
     "glic_actor_conversation_anchor_browsertest.cc",
     "glic_actor_task_lifecycle_browsertest.cc",
+    "new_glic_actor_functional_browsertest.cc",
     "new_glic_actor_functional_browsertest.h",
   ]
 
@@ -66,23 +74,33 @@ source_set("browser_tests") {
     "//chrome/browser/glic:glic_metrics",
     "//chrome/browser/glic/test_support",
     "//chrome/common:actor_webui_mojom",
-    "//chrome/test:test_support",
+    "//components/actor/core:features",
+    "//components/actor/public/mojom:mojo_bindings",
     "//components/affiliations/core/browser:test_support",
     "//components/critical_actions/core/browser",
     "//components/keyed_service/content",
     "//components/one_time_tokens/core/browser:test_support",
+    "//components/performance_manager",
+    "//net:test_support",
   ]
 
   if (!is_android) {
     sources += [
       "glic_actor_action_execution_browsertest.cc",
       "glic_actor_context_fetch_browsertest.cc",
-      "glic_actor_functional_browsertest.cc",
-      "glic_actor_functional_browsertest.h",
       "glic_actor_metrics_functional_browsertest.cc",
       "glic_actor_tab_functional_browsertest.cc",
     ]
-    deps += [ "//chrome/browser/actor/ui" ]
+    deps += [
+      "//chrome/browser/actor/ui",
+      "//chrome/browser/profiles:profile",
+      "//chrome/test/base:ui_test_utils",
+      "//components/actor/core",
+      "//components/optimization_guide/content/browser:test_support",
+      "//components/policy/core/common:test_support",
+      "//components/prefs",
+      "//services/service_manager/public/cpp",
+    ]
   }
 }
 
@@ -97,4 +115,113 @@ source_set("test_support") {
     "//components/actor/core",
     "//components/optimization_guide/proto:optimization_guide_proto",
   ]
+}
+
+if (!is_android) {
+  source_set("interactive_ui_test_support") {
+    testonly = true
+    defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+    sources = [
+      "glic_actor_interactive_uitest_common.cc",
+      "glic_actor_interactive_uitest_common.h",
+    ]
+    public_deps = [
+      "//base",
+      "//chrome/browser/actor",
+      "//chrome/browser/glic:mojo_bindings",
+      "//chrome/browser/glic/test_support",
+      "//components/actor/public/mojom:mojo_bindings",
+      "//components/optimization_guide/proto:optimization_guide_proto",
+      "//components/tabs:public",
+      "//ui/base/interaction",
+      "//ui/gfx/geometry",
+    ]
+    deps = [
+      "//chrome/browser/actor:test_support",
+      "//chrome/browser/glic",
+      "//chrome/browser/glic:impl",
+      "//chrome/browser/glic/public:features",
+      "//chrome/common",
+      "//chrome/common:constants",
+      "//components/actor/core",
+      "//components/actor/core:features",
+      "//components/optimization_guide/core",
+      "//components/sessions:session_id",
+      "//content/test:test_support",
+      "//net:test_support",
+      "//testing/gmock",
+    ]
+  }
+
+  source_set("interactive_ui_tests") {
+    testonly = true
+    defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+    sources = [
+      "glic_actor_attempt_form_filling_interactive_ui_test.cc",
+      "glic_actor_autofill_interactive_uitest.cc",
+      "glic_actor_click_tool_interactive_uitest.cc",
+      "glic_actor_drag_and_release_tool_interactive_uitest.cc",
+      "glic_actor_general_interactive_uitest.cc",
+      "glic_actor_media_control_tool_interactive_uitest.cc",
+      "glic_actor_mouse_move_tool_interactive_uitest.cc",
+      "glic_actor_navigation_tool_interactive_uitest.cc",
+      "glic_actor_popup_interactive_uitest.cc",
+      "glic_actor_script_tool_interactive_uitest.cc",
+      "glic_actor_scroll_to_tool_interactive_uitest.cc",
+      "glic_actor_scroll_tool_interactive_uitest.cc",
+      "glic_actor_select_tool_interactive_uitest.cc",
+      "glic_actor_task_management_interactive_uitest.cc",
+      "glic_actor_toctou_interactive_uitest.cc",
+      "glic_actor_type_tool_interactive_uitest.cc",
+      "glic_actor_window_management_tool_interactive_uitest.cc",
+    ]
+    deps = [
+      ":actor",
+      ":interactive_ui_test_support",
+      ":test_support",
+      "//base",
+      "//base/test:test_support",
+      "//chrome/browser/actor",
+      "//chrome/browser/actor:test_support",
+      "//chrome/browser/actor:tools_test_support",
+      "//chrome/browser/actor/ui",
+      "//chrome/browser/devtools:test_support",
+      "//chrome/browser/download:test_support",
+      "//chrome/browser/glic",
+      "//chrome/browser/glic:mojo_bindings",
+      "//chrome/browser/glic/public:features",
+      "//chrome/browser/glic/test_support",
+      "//chrome/browser/ui:browser_element_identifiers",
+      "//chrome/browser/ui:browser_tabstrip",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//chrome/browser/ui/zoom",
+      "//chrome/common",
+      "//chrome/common:constants",
+      "//chrome/test/base:ui_test_utils",
+      "//components/actor/core",
+      "//components/actor/core:features",
+      "//components/actor/public/mojom:mojo_bindings",
+      "//components/autofill/core/browser/actor:test_support",
+      "//components/autofill/core/common:features",
+      "//components/optimization_guide/content/browser",
+      "//components/optimization_guide/proto:optimization_guide_proto",
+      "//components/sessions:session_id",
+      "//components/tabs:public",
+      "//content/test:test_support",
+      "//testing/gmock",
+      "//testing/gtest",
+      "//third_party/blink/public/common:headers",
+      "//ui/base/mojom:ui_base_types",
+      "//ui/gfx/geometry",
+      "//ui/views:test_support",
+    ]
+    if (use_ozone) {
+      deps += [ "//ui/ozone" ]
+    }
+    if (is_chromeos) {
+      deps += [ "//chromeos/constants" ]
+    }
+    data_deps = [ "//chrome/test/data/webui/glic:generate_test_files" ]
+  }
 }

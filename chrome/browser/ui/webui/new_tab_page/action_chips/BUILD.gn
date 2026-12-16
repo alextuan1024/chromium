@@ -22,6 +22,8 @@ mojom("mojo_bindings") {
 # TODO(b/502297163): Enable for Android.
 source_set("action_chips") {
   sources = [
+    "action_chips_eligibility.cc",
+    "action_chips_eligibility.h",
     "action_chips_generator.cc",
     "action_chips_generator.h",
     "action_chips_handler.cc",
@@ -41,19 +43,25 @@ source_set("action_chips") {
   ]
   deps = [
     "//base",
+    "//base/i18n:language_tag",
     "//chrome/app:generated_resources",
     "//chrome/app:generated_resources_grit",
     "//chrome/browser:browser_process",
+    "//chrome/browser:global_features",
     "//chrome/browser/autocomplete",
     "//chrome/browser/autocomplete:aim_eligibility_service",
     "//chrome/browser/contextual_search",
     "//chrome/browser/profiles",
     "//chrome/browser/search_engines",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/webui/new_tab_page/composebox/variations",
     "//chrome/common",
+    "//components/application_locale_storage",
     "//components/contextual_search:public",
     "//components/feature_engagement/public",
-    "//components/omnibox/browser:fusebox_action_mojo_utils",
+    "//components/omnibox/browser",
+    "//components/omnibox/browser:suggest_template_info_mojo_utils",
+    "//components/omnibox/common",
     "//components/prefs",
     "//components/search",
     "//components/sessions",
@@ -61,6 +69,7 @@ source_set("action_chips") {
     "//content/public/common",
     "//mojo/public/cpp/bindings",
     "//third_party/abseil-cpp:absl",
+    "//third_party/metrics_proto",
     "//third_party/omnibox_proto",
     "//url",
   ]
@@ -75,6 +84,7 @@ source_set("action_chips") {
 source_set("unit_tests") {
   testonly = true
   sources = [
+    "action_chips_eligibility_unittest.cc",
     "action_chips_generator_unittest.cc",
     "action_chips_mojo_test_utils.cc",
     "action_chips_mojo_test_utils.h",
@@ -86,16 +96,23 @@ source_set("unit_tests") {
   deps = [
     ":action_chips",
     "//base/test:test_support",
+    "//chrome/browser/autocomplete:aim_eligibility_service",
     "//chrome/browser/search_engines",
     "//chrome/browser/sessions",
     "//chrome/browser/ui:test_support",
+    "//chrome/browser/ui/webui/new_tab_page/composebox/variations",
     "//chrome/test:test_support",
+    "//chrome/test/base:chrome_test_scoped_utils",
     "//components/contextual_search:prefs",
     "//components/omnibox/browser:fusebox_action_mojo_test_utils",
-    "//components/omnibox/browser:fusebox_action_mojo_utils",
+    "//components/omnibox/browser:test_support",
+    "//components/omnibox/common",
+    "//components/search",
+    "//components/search_engines",
     "//components/tabs:test_support",
     "//components/variations",
     "//content/test:test_support",
+    "//services/network/public/cpp",
     "//testing/gmock",
     "//testing/gtest",
   ]

@@ -17,6 +17,7 @@
 #include "base/allocator/partition_alloc_features.h"
 #include "base/allocator/scheduler_loop_quarantine_config.h"
 #include "base/at_exit.h"
+#include "base/base_switches.h"
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
@@ -44,6 +45,7 @@
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock_impl.h"
 #include "base/synchronization/lock_metrics_recorder.h"
+#include "base/synchronization/lock_metrics_recorder_tags.h"
 #include "base/system/sys_info.h"
 #include "base/task/common/task_annotator.h"
 #include "base/task/single_thread_task_runner.h"
@@ -94,7 +96,9 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/background_thread_pool_field_trial.h"
+#include "base/android/library_loader/library_loader_hooks.h"
 #include "base/system/sys_info.h"
+#include "partition_alloc/partition_alloc.h"
 #endif
 
 #if BUILDFLAG(IS_IOS)
@@ -141,6 +145,8 @@ BootloaderOverride GetBootloaderOverride() {
 // first attempt. This is based on the insight that processes often don't live
 // paste this minute.
 constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
+
+DEFINE_LOCK_METRIC_TAG(kPartitionAllocLockMetricTag, "PartitionAllocLock");
 
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
 // Only tolerate up to |total_size_of_committed_pages >>
@@ -240,11 +246,6 @@ MemoryReclaimerSupport::~MemoryReclaimerSupport() = default;
 MemoryReclaimerSupport::MemoryReclaimerSupport() = default;
 
 void MemoryReclaimerSupport::Start(scoped_refptr<TaskRunner> task_runner) {
-  if (!base::FeatureList::IsEnabled(
-          base::features::kPartitionAllocMemoryReclaimer)) {
-    return;
-  }
-
   // Can be called several times.
   if (has_pending_task_) {
     return;
@@ -293,11 +294,6 @@ void MemoryReclaimerSupport::Run() {
 
 // static
 TimeDelta MemoryReclaimerSupport::GetInterval() {
-  TimeDelta delay = features::kPartitionAllocMemoryReclaimerInterval.Get();
-  if (delay.is_positive()) {
-    return delay;
-  }
-
   return Microseconds(::partition_alloc::MemoryReclaimer::Instance()
                           ->GetRecommendedReclaimIntervalInMicroseconds());
 }
@@ -315,7 +311,7 @@ void MemoryReclaimerSupport::MaybeScheduleTask(TimeDelta delay) {
 }
 
 const LockMetricTagList& GetPartitionAllocLockMetricTagList() {
-  static constexpr LockMetricTagList tags{LockMetricTag("PartitionAllocLock")};
+  static constexpr LockMetricTagList tags{kPartitionAllocLockMetricTag};
   return tags;
 }
 
@@ -605,29 +601,27 @@ std::string ExtractDanglingPtrSignature(std::string_view stacktrace) {
   return "invalid_format";
 }
 
-std::string ExtractDanglingPtrSignature(debug::TaskTrace task_trace) {
+std::string ExtractDanglingPtrTaskSignature(std::string_view task_trace) {
   if (task_trace.empty()) {
     return "No active task";
   }
-  return ExtractDanglingPtrSignature(task_trace.ToString());
+  return ExtractDanglingPtrSignature(task_trace);
 }
 
 std::string ExtractDanglingPtrSignature(
-    std::optional<DanglingPointerFreeInfo> free_info,
-    debug::StackTrace release_stack_trace,
-    debug::TaskTrace release_task_trace) {
-  if (free_info) {
-    return StringPrintf(
-        "[DanglingSignature]\t%s\t%s\t%s\t%s",
-        ExtractDanglingPtrSignature(free_info->stack_trace.ToString()).c_str(),
-        ExtractDanglingPtrSignature(free_info->task_trace).c_str(),
-        ExtractDanglingPtrSignature(release_stack_trace.ToString()).c_str(),
-        ExtractDanglingPtrSignature(release_task_trace).c_str());
-  }
+    std::optional<std::string_view> free_stack_trace,
+    std::optional<std::string_view> free_task_trace,
+    std::string_view release_stack_trace,
+    std::string_view release_task_trace) {
   return StringPrintf(
-      "[DanglingSignature]\t%s\t%s\t%s\t%s", "missing", "missing",
-      ExtractDanglingPtrSignature(release_stack_trace.ToString()).c_str(),
-      ExtractDanglingPtrSignature(release_task_trace).c_str());
+      "[DanglingSignature]\t%s\t%s\t%s\t%s",
+      free_stack_trace ? ExtractDanglingPtrSignature(*free_stack_trace).c_str()
+                       : "missing",
+      free_task_trace
+          ? ExtractDanglingPtrTaskSignature(*free_task_trace).c_str()
+          : "missing",
+      ExtractDanglingPtrSignature(release_stack_trace).c_str(),
+      ExtractDanglingPtrTaskSignature(release_task_trace).c_str());
 }
 
 bool operator==(const debug::TaskTrace& lhs, const debug::TaskTrace& rhs) {
@@ -678,6 +672,20 @@ void DanglingRawPtrReleased(uintptr_t id) {
     }
   }
 
+  // Symbolize each trace only once, because this is costly.
+  std::optional<std::string> free_stack_str;
+  std::optional<std::string> free_task_str;
+  if (free_info) {
+    free_stack_str = free_info->stack_trace.ToString();
+    free_task_str = free_info->task_trace.empty()
+                        ? std::string()
+                        : free_info->task_trace.ToString();
+  }
+  const std::string release_stack_str = stack_trace_release.ToString();
+  const std::string release_task_str = task_trace_release.empty()
+                                           ? std::string()
+                                           : task_trace_release.ToString();
+
   {
     // Log the full error in a single LogMessage. Printing StackTrace is
     // expensive, so we want to avoid interleaving the output with other logs.
@@ -687,17 +695,15 @@ void DanglingRawPtrReleased(uintptr_t id) {
     // The dangling signature can be used by script to locate the origin of
     // every dangling pointers.
     error << "\n\n"
-          << ExtractDanglingPtrSignature(free_info, stack_trace_release,
-                                         task_trace_release)
+          << ExtractDanglingPtrSignature(free_stack_str, free_task_str,
+                                         release_stack_str, release_task_str)
           << "\n\n";
 
     error << "[DanglingPtr](1/3) A raw_ptr/raw_ref is dangling.\n\n";
 
-    auto print_traces = [](debug::StackTrace stack_trace,
-                           debug::TaskTrace task_trace, std::ostream& error) {
-      error << "Stack trace:\n";
-      error << stack_trace << "\n";
-
+    auto print_traces = [](std::string_view stack_trace,
+                           std::string_view task_trace, std::ostream& error) {
+      error << "Stack trace:\n" << stack_trace << "\n";
       // Printing "Task trace:" is implied by the TaskTrace itself.
       if (!task_trace.empty()) {
         error << task_trace << "\n";
@@ -707,14 +713,14 @@ void DanglingRawPtrReleased(uintptr_t id) {
     error << "[DanglingPtr](2/3) ";
     if (free_info) {
       error << "First, the memory was freed at:\n\n";
-      print_traces(free_info->stack_trace, free_info->task_trace, error);
+      print_traces(*free_stack_str, *free_task_str, error);
     } else {
       error << "It was not recorded where the memory was freed.\n";
     }
 
     error << "[DanglingPtr](3/3) Later, the dangling raw_ptr was released "
              "at:\n\n";
-    print_traces(stack_trace_release, task_trace_release, error);
+    print_traces(release_stack_str, release_task_str, error);
 
     error << "Please check for more information on:\n";
     error << "https://chromium.googlesource.com/chromium/src/+/main/docs/";
@@ -730,14 +736,19 @@ void DanglingRawPtrReleased(uintptr_t id) {
 }
 
 void CheckDanglingRawPtrBufferEmpty() {
-  internal::PartitionAutoLock guard(g_stack_trace_buffer_lock);
+  // Move entries out under the lock so we don't hold g_stack_trace_buffer_lock
+  // while allocating/symbolizing/logging (which could re-enter the allocator
+  // and deadlock).
+  DanglingRawPtrBuffer leaked_entries;
+  {
+    internal::PartitionAutoLock guard(g_stack_trace_buffer_lock);
+    leaked_entries = std::exchange(g_stack_trace_buffer, {});
+  }
 
   // TODO(crbug.com/40260713): Check for leaked refcount on Android.
-#if BUILDFLAG(IS_ANDROID)
-  g_stack_trace_buffer = DanglingRawPtrBuffer();
-#else
+#if !BUILDFLAG(IS_ANDROID)
   bool errors = false;
-  for (const auto& entry : g_stack_trace_buffer) {
+  for (const auto& entry : leaked_entries) {
     if (!entry) {
       continue;
     }
@@ -898,12 +909,50 @@ void InstallUnretainedDanglingRawPtrChecks() {
   }
 }
 
+namespace {
+
+#if PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
+void HighBrpRefCountDetectedDumpWithoutCrashing() {
+  PA_NO_CODE_FOLDING();
+  // TODO(crbug.com/572999423): Remove once high BRP refcounts are investigated.
+  SCOPED_CRASH_KEY_BOOL("PartitionAlloc", "high_brp_ref_count", true);
+  debug::DumpWithoutCrashing();
+}
+#endif  // PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
+
+void ConfigureHighBrpRefCountDump([[maybe_unused]] bool enable_brp) {
+#if PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
+  const bool enable =
+      enable_brp &&
+      FeatureList::IsEnabled(features::kPartitionAllocDumpOnHighBrpRefCount);
+  partition_alloc::SetHighBrpRefCountDetectedFn(
+      enable ? &HighBrpRefCountDetectedDumpWithoutCrashing : nullptr);
+#endif  // PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
+}
+
+}  // namespace
+
+void ConfigureHighBrpRefCountDumpForTesting(bool enable_brp) {
+  ConfigureHighBrpRefCountDump(enable_brp);
+}
+
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+namespace {
+bool IsSchedulerLoopQuarantineConfigured() {
+  return (base::CommandLine::InitializedForCurrentProcess() &&
+          base::CommandLine::ForCurrentProcess()->HasSwitch(
+              ::switches::kPartitionAllocSchedulerLoopQuarantine)) ||
+         base::FeatureList::IsEnabled(
+             base::features::kPartitionAllocSchedulerLoopQuarantine);
+}
+}  // namespace
+#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+
 bool IsSchedulerLoopQuarantineEnabled(std::string_view process_type) {
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
   return base::allocator::PartitionAllocSupport::
              ShouldEnablePartitionAllocWithAdvancedChecks(process_type) &&
-         base::FeatureList::IsEnabled(
-             base::features::kPartitionAllocSchedulerLoopQuarantine);
+         IsSchedulerLoopQuarantineConfigured();
 #else
   return false;
 #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
@@ -914,11 +963,6 @@ void ReconfigurePartitionForKnownProcess(std::string_view process_type) {
   // TODO(keishi): Move the code to enable BRP back here after Finch
   // experiments.
 }
-
-#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
-BASE_FEATURE(kPartitionAllocMakeSchedulerLoopQuarantinePurgeNoOp,
-             FEATURE_ENABLED_BY_DEFAULT);
-#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
 
 void MakeFreeNoOp() {
   // Ignoring `free()` during Shutdown would allow developers to introduce new
@@ -937,11 +981,8 @@ void MakeFreeNoOp() {
 #endif  // PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
 
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
-  if (base::FeatureList::IsEnabled(
-          kPartitionAllocMakeSchedulerLoopQuarantinePurgeNoOp)) {
-    partition_alloc::internal::ThreadBoundSchedulerLoopQuarantineBranch::
-        DangerouslyDisablePurge();
-  }
+  partition_alloc::internal::ThreadBoundSchedulerLoopQuarantineBranch::
+      DangerouslyDisablePurge();
 #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
 }
 
@@ -950,8 +991,7 @@ void MakeFreeNoOp() {
 void ReconfigureSchedulerLoopQuarantineBranch(
     SchedulerLoopQuarantineBranchType branch_type) {
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
-  if (!base::FeatureList::IsEnabled(
-          base::features::kPartitionAllocSchedulerLoopQuarantine)) {
+  if (!IsSchedulerLoopQuarantineConfigured()) {
     return;
   }
   std::string process_type_identifier = GetProcessTypeIdentifier();
@@ -964,6 +1004,10 @@ void ReconfigureSchedulerLoopQuarantineBranch(
         ->ReconfigureSchedulerLoopQuarantineForCurrentThread(config);
   }
 #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+}
+
+void ActivateMiracleObject() {
+  PartitionAllocSupport::Get()->ActivateMiracleObjectInternal();
 }
 
 PartitionAllocSupport* PartitionAllocSupport::Get() {
@@ -1204,6 +1248,7 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
     partition_alloc::internal::SuppressCorruptionDetectedCrash();
   }
 #endif  // PA_BUILDFLAG(IS_IOS) && PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
+  ConfigureHighBrpRefCountDump(brp_config.enable_brp);
 
   // Configure ASAN hooks to report the `MiraclePtr status`. This is enabled
   // only if BackupRefPtr is normally enabled in the current process for the
@@ -1235,6 +1280,28 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
   }
 #endif  // PA_BUILDFLAG(USE_ASAN_BACKUP_REF_PTR_V2)
 #endif  // PA_BUILDFLAG(USE_ASAN_BACKUP_REF_PTR)
+
+#if BUILDFLAG(IS_ANDROID)
+  // Bionic's TLS_SLOT_APP is a process-wide resource. A WebView host process
+  // belongs to the embedding app, whose other native code may use the slot
+  // (the Go runtime does); only opt in for process types Chrome owns, and guard
+  // behind a feature flag as a killswitch in case external native code loaded
+  // in Chrome-owned processes claims the slot.
+  switch (base::android::GetLibraryProcessType()) {
+    case base::android::PROCESS_BROWSER:
+    case base::android::PROCESS_CHILD:
+    case base::android::PROCESS_WEBVIEW_CHILD:
+    case base::android::PROCESS_WEBVIEW_NONEMBEDDED:
+      if (base::FeatureList::IsEnabled(
+              base::features::kPartitionAllocAndroidFastTls)) {
+        partition_alloc::EnableAndroidFastTls();
+      }
+      break;
+    case base::android::PROCESS_WEBVIEW:
+    case base::android::PROCESS_UNINITIALIZED:
+      break;
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
 
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
   auto bucket_distribution = allocator_shim::BucketDistribution::kNeutral;
@@ -1279,6 +1346,22 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
   // check here too to wrap the GetMemoryTaggingModeForCurrentThread() call.
   if (!base::FeatureList::IsEnabled(
           base::features::kKillPartitionAllocMemoryTagging)) {
+#if BUILDFLAG(IS_APPLE)
+    // On Apple platforms, XNU enables MTE for the whole process at exec time
+    // based on its entitlements, always in synchronous mode, and it can't be
+    // changed afterwards. So unlike below, the startup mode doesn't indicate a
+    // forced configuration: only tag PartitionAlloc memory if the feature (and
+    // its process type configuration) says so.
+    enable_memory_tagging = ShouldEnableMemoryTagging(process_type);
+    memory_tagging_reporting_mode =
+        enable_memory_tagging
+            ? partition_alloc::internal::GetMemoryTaggingModeForCurrentThread()
+            : partition_alloc::TagViolationReportingMode::kDisabled;
+    if (enable_memory_tagging) {
+      VLOG(1) << "PartitionAlloc: Memory tagging enabled (Process: "
+              << process_type << ")";
+    }
+#else
     // If synchronous mode is enabled from startup it means this is a test or it
     // was force enabled in Chrome some how so honor that choice.
     partition_alloc::TagViolationReportingMode
@@ -1355,6 +1438,7 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
       }
 #endif  // BUILDFLAG(IS_ANDROID)
     }
+#endif  // BUILDFLAG(IS_APPLE)
   }
 #endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
 
@@ -1423,23 +1507,14 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
         features::kPartitionAllocMinProvisioningSizeInBytes.Get());
   }
 
-  // `ReconfigureAfterTaskRunnerInit()` is called on the Main thread, however
-  // if there is no concern about UaF during the browser process start up
-  // (because no web content is being loaded) it is safe to delay the feature to
-  // avoid impacting process start up metrics.
-  //
-  // See SchedulerLoopQuarantineWebContentsObserver for more details.
-  const bool is_browser = process_type.empty();
-  if (!is_browser) {
-    ReconfigureSchedulerLoopQuarantineBranch(
-        SchedulerLoopQuarantineBranchType::kMain);
-  }
-
-  bool enable_pa_with_advanced_checks =
-      ShouldEnablePartitionAllocWithAdvancedChecks(process_type);
-  if (enable_pa_with_advanced_checks) {
-    allocator_shim::InstallPartitionAllocWithAdvancedChecks();
-  }
+  // Configure the main thread's SchedulerLoopQuarantine branch and
+  // MiracleObject activation state. If `kMain` has `"activate-lazily": true`
+  // (the default for `browser/main`), `Configure()` keeps the branch disabled
+  // on creation until `ActivateMiracleObject()` is called on the main thread,
+  // and `InstallPartitionAllocWithAdvancedChecks()` is also deferred when all
+  // enabled MiracleObject branches (excluding `SANITIZED_OBJECT()` / "amsc")
+  // are lazy.
+  ConfigureMiracleObject(process_type, process_type_identifier);
 #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
 
 #if BUILDFLAG(IS_WIN)
@@ -1544,20 +1619,12 @@ void PartitionAllocSupport::ReconfigureAfterTaskRunnerInit(
 #endif
 #endif
 
-  partition_alloc::PartitionRoot::SetStraightenLargerSlotSpanFreeListsMode(
-      base::FeatureList::IsEnabled(
-          base::features::kPartitionAllocStraightenLargerSlotSpanFreeLists)
-          ? features::kPartitionAllocStraightenLargerSlotSpanFreeListsMode.Get()
-          : partition_alloc::StraightenLargerSlotSpanFreeListsMode::kNever);
-  partition_alloc::PartitionRoot::SetSortSmallerSlotSpanFreeListsEnabled(
-      base::FeatureList::IsEnabled(
-          base::features::kPartitionAllocSortSmallerSlotSpanFreeLists));
   partition_alloc::PartitionRoot::SetSortActiveSlotSpansEnabled(
       base::FeatureList::IsEnabled(
           base::features::kPartitionAllocSortActiveSlotSpans));
 }
 
-void PartitionAllocSupport::OnForegrounded(bool has_main_frame) {
+void PartitionAllocSupport::OnForegrounded() {
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
   // Other changes are renderer-only, not this one.
   MemoryReclaimerSupport::Instance().SetForegrounded(true);
@@ -1569,14 +1636,9 @@ void PartitionAllocSupport::OnForegrounded(bool has_main_frame) {
     }
   }
 #if PA_CONFIG(THREAD_CACHE_SUPPORTED)
-  if (!base::FeatureList::IsEnabled(
-          features::kLowerPAMemoryLimitForNonMainRenderers) ||
-      has_main_frame) {
-    ::partition_alloc::ThreadCache::SetLargestCachedSize(largest_cached_size_);
-  }
+  ::partition_alloc::ThreadCache::SetLargestCachedSize(largest_cached_size_);
 #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
-  if (base::FeatureList::IsEnabled(
-          features::kPartitionAllocAdjustSizeWhenInForeground)) {
+  if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
     int16_t size = static_cast<int16_t>(
         features::kPartitionAllocForegroundEmptySlotSpanRingSize.Get());
     for (size_t partition_index = 0;
@@ -1621,8 +1683,7 @@ void PartitionAllocSupport::OnBackgrounded() {
       base::Seconds(10));
 
 #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
-  if (base::FeatureList::IsEnabled(
-          features::kPartitionAllocAdjustSizeWhenInForeground)) {
+  if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
     int16_t size = static_cast<int16_t>(
         features::kPartitionAllocBackgroundEmptySlotSpanRingSize.Get());
     for (size_t partition_index = 0;
@@ -1630,6 +1691,62 @@ void PartitionAllocSupport::OnBackgrounded() {
       allocator_shim::internal::PartitionAllocMalloc::Allocator(partition_index)
           ->AdjustSlotSpanRing(size,
                                kBackgroundMaxEmptySlotSpansDirtyBytesShift);
+    }
+  }
+#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+}
+
+void PartitionAllocSupport::ReconfigureMiracleObjectForTesting(
+    std::string_view process_type) {
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+  ConfigureMiracleObject(process_type, GetProcessTypeIdentifier());
+#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+}
+
+void PartitionAllocSupport::ConfigureMiracleObject(
+    std::string_view process_type,
+    std::string_view process_type_identifier) {
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+  ReconfigureSchedulerLoopQuarantineBranch(
+      SchedulerLoopQuarantineBranchType::kMain);
+
+  const bool enable_pa_with_advanced_checks =
+      ShouldEnablePartitionAllocWithAdvancedChecks(process_type);
+  const MiracleObjectActivationConfig miracle_object_config =
+      GetMiracleObjectActivationConfig(process_type_identifier);
+  const bool has_lazy_miracle_object =
+      enable_pa_with_advanced_checks && miracle_object_config.has_lazy_branch;
+  const bool defer_advanced_checks =
+      has_lazy_miracle_object && !miracle_object_config.has_eager_branch;
+
+  deferred_advanced_checks_.store(defer_advanced_checks,
+                                  std::memory_order_release);
+  has_lazy_miracle_object_.store(has_lazy_miracle_object,
+                                 std::memory_order_release);
+
+  if (enable_pa_with_advanced_checks && !defer_advanced_checks) {
+    allocator_shim::InstallPartitionAllocWithAdvancedChecks();
+  }
+#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+}
+
+void PartitionAllocSupport::ActivateMiracleObjectInternal() {
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+  if (!has_lazy_miracle_object_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  for (size_t partition_index = 0;
+       partition_index < allocator_shim::kNumPartitions; ++partition_index) {
+    allocator_shim::internal::PartitionAllocMalloc::Allocator(partition_index)
+        ->ActivateSchedulerLoopQuarantineForCurrentThread();
+  }
+
+  if (deferred_advanced_checks_.load(std::memory_order_acquire)) {
+    base::AutoLock scoped_lock(lock_);
+    if (deferred_advanced_checks_.load(std::memory_order_relaxed)) {
+      allocator_shim::InstallPartitionAllocWithAdvancedChecks();
+      deferred_advanced_checks_.store(false, std::memory_order_release);
     }
   }
 #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)

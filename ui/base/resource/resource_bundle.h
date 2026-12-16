@@ -19,7 +19,9 @@
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/files/memory_mapped_file.h"
+#include "base/functional/function_ref.h"
 #include "base/gtest_prod_util.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/sequence_checker.h"
 #include "build/build_config.h"
@@ -34,15 +36,16 @@ namespace base {
 class File;
 class Lock;
 class RefCountedMemory;
-namespace i18n {
-class LanguageTag;
-}  // namespace i18n
 }  // namespace base
 
 namespace ui {
 
 class DataPack;
 class ResourceHandle;
+
+namespace test {
+class ScopedResourceBundleLocale;
+}  // namespace test
 
 // ResourceBundle is a central facility to load images and other resources,
 // such as theme graphics. Every resource is loaded only once.
@@ -169,9 +172,8 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
     virtual ~Delegate() = default;
   };
 
-  // RAII object for tests that wraps SwapSharedInstanceForTesting() to swap out
-  // (and then back in) the current shared instance and, on Android, also the
-  // Android global locale packs.
+  // RAII object for tests that swaps out (and then back in) the current shared
+  // instance and, on Android, also the Android global locale packs.
   class COMPONENT_EXPORT(UI_BASE) SharedInstanceSwapperForTesting {
    public:
     SharedInstanceSwapperForTesting();
@@ -179,6 +181,12 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
     ~SharedInstanceSwapperForTesting();
 
    private:
+#if BUILDFLAG(IS_ANDROID)
+    // Swaps `android_locale_packs_` with the Android global locale packs.
+    // Defined in resource_bundle_android.cc.
+    void SwapAndroidLocalePacks();
+#endif  // BUILDFLAG(IS_ANDROID)
+
     raw_ptr<ResourceBundle> instance_;
 #if BUILDFLAG(IS_ANDROID)
     std::vector<ResourceBundle::FdAndRegion> android_locale_packs_;
@@ -188,6 +196,8 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   using LottieData = std::vector<uint8_t>;
   using LottieImageParseFunction = gfx::ImageSkia (*)(LottieData);
   using LottieThemedImageParseFunction = ui::ImageModel (*)(LottieData);
+  using ResourceBufferAllocator =
+      base::FunctionRef<base::span<uint8_t>(size_t)>;
 
   // Initialize the ResourceBundle for this process. Does not take ownership of
   // the |delegate| value. Returns the language selected or an empty string if
@@ -201,8 +211,24 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // the files are hardcoded in ResourceBundle. Fix it to allow to specify which
   // files are loaded (e.g. add a new method in Delegate).
   // |load_resources| controls whether or not LoadCommonResources is called.
+  //
+  // `pref_locale` is resolved to a `LanguageTag` with
+  // `l10n_util::GetApplicationLocale()` (which also sets the default ICU
+  // locale): the command line (--lang) takes precedence, then `pref_locale`,
+  // then the system locale. If no locale
+  // with resources on disk could be resolved, no locale resources are loaded
+  // and an empty string is returned.
   static std::string InitSharedInstanceWithLocale(
       const std::string& pref_locale,
+      Delegate* delegate,
+      LoadResources load_resources);
+
+  // Same as above, but takes a `LanguageTag`, whose resources are loaded as
+  // is: the command line and system locale are not consulted, and the default
+  // ICU locale is not changed.
+  // Returns whether the locale resources were loaded.
+  static bool InitSharedInstanceWithLocale(
+      const base::i18n::LanguageTag& pref_locale,
       Delegate* delegate,
       LoadResources load_resources);
 
@@ -224,22 +250,6 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
 
   // Delete the ResourceBundle for this process if it exists.
   static void CleanupSharedInstance();
-
-  // Returns the existing shared instance and sets it to the given instance. On
-  // Android, it also sets the global android locale pack data to
-  // |new_android_locale_packs| and returns the original data in
-  // |old_android_locale_packs|.
-  //
-  // Prefer to use the RAII class SharedInstanceSwapperForTesting instead of
-  // calling this directly when possible.
-  static ResourceBundle* SwapSharedInstanceForTesting(
-      ResourceBundle* instance
-#if BUILDFLAG(IS_ANDROID)
-      ,
-      const std::vector<ResourceBundle::FdAndRegion>& new_android_locale_packs,
-      std::vector<ResourceBundle::FdAndRegion>* old_android_locale_packs
-#endif  // BUILDFLAG(IS_ANDROID)
-  );
 
   // Returns true after the global resource loader instance has been created.
   static bool HasSharedInstance();
@@ -295,7 +305,15 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // existing or future image resources. |locale_resources_data_| is protected
   // by a lock for the duration of the swap, as GetLocalizedString() may be
   // concurrently invoked on another thread.
+  // `pref_locale` is resolved to a `LanguageTag` the same way as in
+  // `InitSharedInstanceWithLocale()`.
   std::string ReloadLocaleResources(const std::string& pref_locale);
+
+  // Same as above, but takes a `LanguageTag`, whose resources are loaded as
+  // is: the command line and system locale are not consulted, and the default
+  // ICU locale is not changed.
+  // Returns whether the locale resources were loaded.
+  bool ReloadLocaleResources(const base::i18n::LanguageTag& pref_locale);
 
   // Gets image with the specified resource_id from the current module data.
   // Returns a pointer to a shared instance of gfx::ImageSkia. This shared
@@ -335,6 +353,16 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // Loads the raw bytes of a scale independent data resource or null.
   scoped_refptr<base::RefCountedMemory> LoadDataResourceBytes(
       int resource_id) const;
+
+  // Like LoadDataResourceBytes(), but writes the resource (decompressed, if
+  // necessary) into the buffer returned by `allocate`, which is called once
+  // with the resource's non-zero size and must return either a span of exactly
+  // that size or an empty span to abort. This avoids an intermediate buffer
+  // when the caller has its own destination (e.g. a Mojo data pipe). Returns
+  // false without calling `allocate` if the resource is not found, is empty, or
+  // a Delegate is set; also returns false if `allocate` returns an empty span.
+  bool LoadDataResourceInto(int resource_id,
+                            ResourceBufferAllocator allocate) const;
 
   // Returns whether `resource_id` is compressed (gzip, brotli, or zstd) in
   // this bundle. Returns false if the resource is not found.
@@ -403,10 +431,6 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // system have changed, for example, when the locale has changed.
   void ReloadFonts();
 
-  // Overrides the path to the pak file from which the locale resources will be
-  // loaded. Pass an empty path to undo.
-  void OverrideLocalePakForTest(const base::FilePath& pak_path);
-
   // Overrides a localized string resource with the given string. If no delegate
   // is present, the |string| will be returned when getting the localized string
   // |resource_id|. If |ReloadLocaleResources| is called, all overrides are
@@ -425,6 +449,10 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // to the sandboxed renderer process.
   static base::FilePath GetLocaleFilePath(std::string_view app_locale);
 
+  // Same as above, but takes a `LanguageTag`.
+  static base::FilePath GetLocaleFilePath(
+      const base::i18n::LanguageTag& app_locale);
+
   // Returns the maximum scale factor currently loaded.
   // Returns k100Percent if no resource is loaded.
   ResourceScaleFactor GetMaxResourceScaleFactor() const;
@@ -438,14 +466,17 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
     mangle_localized_strings_ = mangle;
   }
 
-  const std::string& GetLoadedLocale() const { return loaded_locale_; }
+  // Returns the loaded locale, or `std::nullopt` if no locale resources have
+  // been loaded. Always returns `std::nullopt` on Android, where
+  // LoadLocaleResources() does not record the loaded locale.
+  const std::optional<base::i18n::LanguageTag>& GetLoadedLocale() const {
+    return loaded_locale_;
+  }
 
   // Gets whether overriding locale strings is supported.
   bool get_can_override_locale_string_resources_for_test() {
     return can_override_locale_string_resources_;
   }
-
-  const base::FilePath& GetOverriddenPakPath() const;
 
  private:
   FRIEND_TEST_ALL_PREFIXES(ResourceBundleTest, DelegateGetImageNamed);
@@ -455,6 +486,7 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   friend class ResourceBundleImageTest;
   friend class ResourceBundleTest;
   friend class ChromeBrowserMainMacBrowserTest;
+  friend class test::ScopedResourceBundleLocale;
 
   class BitmapImageSource;
 
@@ -482,12 +514,25 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // |max_scale_factor_| accordingly.
   void AddResourceHandle(std::unique_ptr<ResourceHandle> resource_handle);
 
-  // Try to load the locale specific strings from an external data module.
-  // Returns the locale that is loaded or an empty string if no resources were
+  // Try to load the locale specific strings for `locale` from an external data
+  // module. `locale` is std::nullopt when no locale could be resolved; in that
+  // case, no locale resources are loaded. Returns whether resources were
   // loaded. If |crash_on_failure| is true on non-Android platforms, the process
-  // is terminated if a candidate locale file could not be loaded.
-  std::string LoadLocaleResources(const std::string& pref_locale,
-                                  bool crash_on_failure);
+  // is terminated if the locale file could not be loaded.
+  bool LoadLocaleResources(const std::optional<base::i18n::LanguageTag>& locale,
+                           bool crash_on_failure);
+
+  // Implementation of InitSharedInstanceWithLocale(). See
+  // LoadLocaleResources() for `locale`.
+  static bool InitSharedInstanceWithLocaleInternal(
+      const std::optional<base::i18n::LanguageTag>& locale,
+      Delegate* delegate,
+      LoadResources load_resources);
+
+  // Implementation of ReloadLocaleResources(). See LoadLocaleResources() for
+  // `locale`.
+  bool ReloadLocaleResourcesInternal(
+      const std::optional<base::i18n::LanguageTag>& locale);
 
   // Load test resources in given paths. If either path is empty an empty
   // resource pack is loaded.
@@ -585,8 +630,6 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   // Must be accessed only from UI thread.
   std::map<FontDetails, gfx::FontList> font_cache_;
 
-  base::FilePath overridden_pak_path_;
-
   IdToStringMap overridden_locale_strings_;
 
   bool can_override_locale_string_resources_ = true;
@@ -595,8 +638,9 @@ class COMPONENT_EXPORT(UI_BASE) ResourceBundle {
   bool mangle_localized_strings_ = false;
 
   // This is currently just used by the testing infrastructure to make sure
-  // the loaded locale_ is en-US at the start of each unit_test.
-  std::string loaded_locale_;
+  // the loaded locale_ is en-US at the start of each unit_test. Unset until
+  // locale resources are loaded.
+  std::optional<base::i18n::LanguageTag> loaded_locale_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 };

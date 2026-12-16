@@ -18,6 +18,7 @@
 #include "ui/display/types/native_display_delegate.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/geometry/vector2d.h"
+#include "ui/ozone/platform/wayland/host/wayland_output.h"
 #include "ui/ozone/platform/wayland/host/wayland_window.h"
 #include "ui/ozone/platform/wayland/host/xdg_session.h"
 #include "ui/ozone/public/platform_session_manager.h"
@@ -34,6 +35,7 @@ enum class TooltipTrigger;
 
 namespace ui {
 
+class GtkSurface1;
 class OrgKdeKwinAppmenu;
 class XdgToplevel;
 
@@ -59,10 +61,17 @@ class WaylandToplevelWindow : public WaylandWindow,
   // Notify that this window's active state may change.
   void UpdateActivationState();
 
+  WaylandBubble* active_bubble() const { return active_bubble_; }
+  void SetActiveBubble(WaylandBubble* bubble);
+  bool IsInBubbleAncestry(const WaylandWindow* window) const;
+
+  bool use_unadjusted_movement() const { return use_unadjusted_movement_; }
+
   // WaylandWindow overrides:
   void SetBoundsInDIP(const gfx::Rect& bounds_dip) override;
   void UpdateWindowScale(bool update_bounds) override;
   WaylandToplevelWindow* AsWaylandToplevelWindow() override;
+  const WaylandToplevelWindow* AsWaylandToplevelWindow() const override;
 
   // Configure related:
   void HandleToplevelConfigure(int32_t width,
@@ -74,6 +83,8 @@ class WaylandToplevelWindow : public WaylandWindow,
       int32_t width,
       int32_t height,
       const WindowStates& window_states) override;
+  void HandleToplevelWmCapabilities(
+      const WindowManagerCapabilities& capabilities);
   void HandleSurfaceConfigure(uint32_t serial) override;
   void OnCloseRequest() override;
   uint32_t DispatchEvent(const PlatformEvent& event) override;
@@ -86,8 +97,10 @@ class WaylandToplevelWindow : public WaylandWindow,
                     PlatformWindowDelegate::State* state) override;
   bool IsActive() const override;
   bool IsSuspended() const override;
+  void OnFrameCallbackOcclusionChanged() override;
   void SetWindowGeometry(const PlatformWindowDelegate::State& state) override;
   base::WeakPtr<WaylandWindow> AsWeakPtr() override;
+  void OnEnteredOutputsChanged() override;
 
   // WmDragHandler:
   bool ShouldReleaseCaptureForDrag(ui::OSExchangeData* data) const override;
@@ -125,10 +138,19 @@ class WaylandToplevelWindow : public WaylandWindow,
   bool ShouldUseNativeFrame() const override;
   bool ShouldUpdateWindowShape() const override;
   bool CanSetDecorationInsets() const override;
+  void OnDecorationInsetsChanged() override;
   void SetOpaqueRegion(
       std::optional<std::vector<gfx::Rect>> region_px) override;
   void SetInputRegion(std::optional<std::vector<gfx::Rect>> region_px) override;
   bool IsClientControlledWindowMovementSupported() const override;
+  std::optional<bool> GetCompositorEnforcedNativeFrame() const override;
+  void SetGtkApplicationDBusProperties(
+      const std::string& unique_bus_name,
+      const std::string& application_object_path) override;
+
+  // Called on zxdg_toplevel_decoration_v1.configure with the decoration mode
+  // chosen by the compositor.
+  void OnDecorationModeConfigured(bool server_side);
 
   // WmMoveLoopHandler:
   bool RunMoveLoop(const gfx::Vector2d& drag_offset) override;
@@ -140,6 +162,7 @@ class WaylandToplevelWindow : public WaylandWindow,
       bool allow_system_drag) override;
   bool SupportsPointerLock() override;
   void LockPointer(bool enabled) override;
+  void SetUseUnadjustedMovement(bool enabled) override;
   void SetAppmenu(const std::string& service_name,
                   const std::string& object_path) override;
   void UnsetAppmenu() override;
@@ -160,6 +183,8 @@ class WaylandToplevelWindow : public WaylandWindow,
   void OnSessionDestroying() override;
 
  private:
+  enum class FullscreenState { kNone, kCompositor, kClient };
+
   // XdgToplevelSession instances are owned by toplevel windows, given their
   // close lifecycle, though ownership might be transferred to the associated
   // XdgSession, during removals, for example. To make this relationship more
@@ -185,8 +210,6 @@ class WaylandToplevelWindow : public WaylandWindow,
                              int64_t viz_seq,
                              bool from_client) override;
 
-  void UpdateSystemModal();
-
   void TriggerStateChanges(PlatformWindowState window_state,
                            int64_t fullscreen_display_id);
 
@@ -210,6 +233,19 @@ class WaylandToplevelWindow : public WaylandWindow,
   // Sends set_fullscreen and a wl_display.sync to track when the compositor has
   // processed it.
   void SendSetFullscreen(int64_t fullscreen_display_id);
+  void SendUnsetFullscreen();
+
+  // Computes the platform window state for an xdg_toplevel configure and
+  // updates `fullscreen_state_`, `previously_maximized_` and
+  // `last_configured_window_state_`.
+  PlatformWindowState UpdateConfiguredWindowState(
+      int32_t width_dip,
+      int32_t height_dip,
+      const WindowStates& window_states);
+
+  // applied_state().window_state, except that compositor-initiated fullscreen
+  // mapped to kMaximized is kFullScreen.
+  PlatformWindowState GetRawAppliedWindowState() const;
 
   // wl_callback_listener callback for `fullscreen_sync_callback_`.
   static void OnFullscreenSyncDone(void* data,
@@ -243,6 +279,10 @@ class WaylandToplevelWindow : public WaylandWindow,
   // completed.
   void OnDeferredHide();
 
+  // Runs or resends a Minimize() that was requested before the toplevel was
+  // mapped.
+  void MaybeMinimizeOnMap();
+
   // Whether this toplevel restores a toplevel of a session.
   bool IsRestoredFromSession() const;
 
@@ -272,6 +312,19 @@ class WaylandToplevelWindow : public WaylandWindow,
   // Try to announce the appmenu associated with this toplevel, if there's any.
   void TryAnnounceAppmenu();
 
+  void MaybeUpdateOcclusionState();
+
+  // Sends the GTK application D-Bus properties, if there are any.
+  void TryAnnounceGtkApplicationDBusProperties();
+
+  // Declared before `xdg_toplevel_` so that the toplevel role is destroyed
+  // first, which lets compositors (e.g. KWin) save the toplevel's state in the
+  // session.
+  std::unique_ptr<XdgToplevelSession> toplevel_session_;
+
+  // Whether UpdateSessionStateIfNeeded has run for this window.
+  bool session_state_updated_ = false;
+
   std::unique_ptr<XdgToplevel> xdg_toplevel_;
 
   // True if it's maximized before requesting the window state change from the
@@ -279,11 +332,24 @@ class WaylandToplevelWindow : public WaylandWindow,
   bool previously_maximized_ = false;
 
   // The window state carried by the last xdg_toplevel configure, independent of
-  // states the client applied without waiting for the compositor.
+  // states the client applied without waiting for the compositor. Any
+  // xdg_toplevel fullscreen is kFullScreen here, even when it maps to
+  // kMaximized.
   PlatformWindowState last_configured_window_state_ =
       PlatformWindowState::kUnknown;
 
+  FullscreenState fullscreen_state_ = FullscreenState::kNone;
+
   bool pending_minimize_ = false;
+
+  // Set when Minimize() is called before the toplevel is mapped. Some
+  // compositors (e.g. Weston) ignore set_minimized for unmapped toplevels, so
+  // it is sent (again) once the first buffer has been committed.
+  bool minimize_on_map_ = false;
+
+  // Whether a frame with a root surface buffer has been committed since the
+  // toplevel was created, i.e. whether it is mapped.
+  bool root_buffer_committed_ = false;
 
   // Set while the compositor has not yet processed the last set_minimized
   // request. Configures received in the meantime were sent before the
@@ -310,6 +376,13 @@ class WaylandToplevelWindow : public WaylandWindow,
   bool is_active_ = false;
   bool is_xdg_active_ = false;
   bool is_suspended_ = false;
+  PlatformWindowOcclusionState occlusion_state_ =
+      PlatformWindowOcclusionState::kUnknown;
+
+  // Authoritative active subsurface bubble in this toplevel's window tree.
+  // Cleared when the toplevel loses OS activation.
+  raw_ptr<WaylandBubble> active_bubble_ = nullptr;
+  uint64_t bubble_activation_epoch_ = 0;
 
   // Id of the chromium app passed through
   // PlatformWindowInitProperties::wm_class_name. This is used by Wayland
@@ -329,11 +402,19 @@ class WaylandToplevelWindow : public WaylandWindow,
   // the client.
   bool frame_type_changed_ = false;
 
+  // The decoration mode last requested with `set_mode`, i.e. the client's
+  // preference. `use_native_frame_` follows the mode configured by the
+  // compositor, which may differ.
+  bool requested_native_frame_ = false;
+
   std::optional<std::vector<gfx::Rect>> opaque_region_px_;
   std::optional<std::vector<gfx::Rect>> input_region_px_;
 
   // Current modal status.
   bool system_modal_ = false;
+
+  // Whether this window requested unadjusted relative pointer movement.
+  bool use_unadjusted_movement_ = false;
 
   // The desk index for the window.
   // If |workspace_| is -1, window is visible on all workspaces.
@@ -352,6 +433,10 @@ class WaylandToplevelWindow : public WaylandWindow,
   // and may already be tearing down.
   bool hide_deferred_ = false;
 
+  // Set while HideNow() hides children; makes IsVisible() false and guards
+  // against re-entrant hiding and bubble activation.
+  bool hiding_ = false;
+
   raw_ptr<WorkspaceExtensionDelegate> workspace_extension_delegate_ = nullptr;
 
   gfx::ImageSkia initial_icon_;
@@ -360,13 +445,30 @@ class WaylandToplevelWindow : public WaylandWindow,
   raw_ptr<XdgSession> session_;
   base::ScopedObservation<XdgSession, XdgSession::Observer> session_observer_{
       this};
-  std::unique_ptr<XdgToplevelSession> toplevel_session_;
 
   // Global application menu integration.
   std::unique_ptr<OrgKdeKwinAppmenu> appmenu_;
   std::string appmenu_service_name_;
   std::string appmenu_object_path_;
 
+  // GNOME Shell integration. `gtk_surface1_` lives as long as the root
+  // surface: gtk_shell1 allows only one gtk_surface1 per wl_surface, and
+  // compositors with gtk_shell1 older than version 4 cannot release it.
+  std::unique_ptr<GtkSurface1> gtk_surface1_;
+  std::string gtk_unique_bus_name_;
+  std::string gtk_application_object_path_;
+
+  // The last known result of GetPreferredEnteredOutputId(), used to notify the
+  // delegate when the window moves to another output.
+  std::optional<WaylandOutput::Id> last_preferred_entered_output_id_;
+
+  base::WeakPtr<WaylandToplevelWindow> parent_toplevel_;
+
+  // Dedicated to in-flight xdg_activation token requests (ActivateWithToken).
+  // Invalidated on Minimize() so stale activation callbacks cannot unminimize
+  // the window.
+  base::WeakPtrFactory<WaylandToplevelWindow> activation_weak_ptr_factory_{
+      this};
   base::WeakPtrFactory<WaylandToplevelWindow> weak_ptr_factory_{this};
 };
 

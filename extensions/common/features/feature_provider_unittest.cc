@@ -16,6 +16,7 @@
 #include "build/android_buildflags.h"
 #include "build/build_config.h"
 #include "extensions/common/extension_builder.h"
+#include "extensions/common/features/complex_feature.h"
 #include "extensions/common/features/feature.h"
 #include "extensions/common/features/simple_feature.h"
 #include "extensions/common/manifest.h"
@@ -103,6 +104,157 @@ TEST(FeatureProviderTest, ManifestFeatureAvailability) {
                                        mojom::ContextType::kUnspecified, GURL(),
                                        kUnspecifiedContextId, TestContextData())
                 .result());
+}
+
+TEST(FeatureProviderTest, ManifestFeatureAvailableToExtension) {
+  const FeatureProvider* provider = FeatureProvider::GetManifestFeatures();
+
+  scoped_refptr<const Extension> extension =
+      ExtensionBuilder("test extension").Build();
+
+  const Feature* feature = provider->GetFeature("description");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+            feature->IsAvailableToExtension(extension.get()).result());
+
+  // This is a generic extension, so an app-only feature isn't allowed.
+  feature = provider->GetFeature("app.background");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kInvalidType,
+            feature->IsAvailableToExtension(extension.get()).result());
+
+  // Features not listed in the manifest aren't allowed.
+  feature = provider->GetFeature("background");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kNotPresent,
+            feature->IsAvailableToExtension(extension.get()).result());
+
+  feature = provider->GetFeature("background.service_worker");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kNotPresent,
+            feature->IsAvailableToExtension(extension.get()).result());
+
+  // Both top-level and dotted manifest keys are available when present.
+  scoped_refptr<const Extension> extension_with_background =
+      ExtensionBuilder("with background")
+          .SetBackgroundContext(
+              ExtensionBuilder::BackgroundContext::SERVICE_WORKER)
+          .Build();
+
+  feature = provider->GetFeature("background");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+            feature->IsAvailableToExtension(extension_with_background.get())
+                .result());
+
+  feature = provider->GetFeature("background.service_worker");
+  ASSERT_TRUE(feature);
+  EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+            feature->IsAvailableToExtension(extension_with_background.get())
+                .result());
+}
+
+TEST(FeatureProviderTest, ManifestFeatureDependencyAvailableToExtension) {
+  static constexpr auto kBackgroundDependency =
+      std::to_array<std::string_view>({"manifest:background"});
+  static constexpr auto kServiceWorkerDependency =
+      std::to_array<std::string_view>({"manifest:background.service_worker"});
+  static constexpr SimpleFeatureData kBackgroundDependentData = {
+      .config = {.dependencies = StaticSpan(kBackgroundDependency)}};
+  static constexpr SimpleFeatureData kServiceWorkerDependentData = {
+      .config = {.dependencies = StaticSpan(kServiceWorkerDependency)}};
+  SimpleFeature background_dependent{
+      StaticFeatureData(kBackgroundDependentData)};
+  SimpleFeature service_worker_dependent{
+      StaticFeatureData(kServiceWorkerDependentData)};
+
+  static constexpr auto kAppBackgroundDependency =
+      std::to_array<std::string_view>({"manifest:app.background"});
+  static constexpr auto kComplexFeatures = std::to_array<SimpleFeatureData>({
+      {.config = {.dependencies = StaticSpan(kAppBackgroundDependency)}},
+      {.config = {.dependencies = StaticSpan(kBackgroundDependency)}},
+  });
+  static constexpr ComplexFeatureData kComplexData = {
+      .features = StaticSpan(kComplexFeatures),
+      .feature_type = ComplexFeatureType::kSimple,
+  };
+  ComplexFeature complex_dependent{StaticFeatureData(kComplexData)};
+
+  scoped_refptr<const Extension> extension_without_background =
+      ExtensionBuilder("without background").Build();
+  scoped_refptr<const Extension> extension_with_background =
+      ExtensionBuilder("with background")
+          .SetBackgroundContext(
+              ExtensionBuilder::BackgroundContext::SERVICE_WORKER)
+          .Build();
+
+  EXPECT_EQ(Feature::AvailabilityResult::kNotPresent,
+            background_dependent
+                .IsAvailableToExtension(extension_without_background.get())
+                .result());
+  EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+            background_dependent
+                .IsAvailableToExtension(extension_with_background.get())
+                .result());
+
+  EXPECT_EQ(Feature::AvailabilityResult::kNotPresent,
+            service_worker_dependent
+                .IsAvailableToExtension(extension_without_background.get())
+                .result());
+  EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+            service_worker_dependent
+                .IsAvailableToExtension(extension_with_background.get())
+                .result());
+
+  EXPECT_EQ(Feature::AvailabilityResult::kInvalidType,
+            complex_dependent
+                .IsAvailableToExtension(extension_without_background.get())
+                .result());
+  EXPECT_EQ(
+      Feature::AvailabilityResult::kIsAvailable,
+      complex_dependent.IsAvailableToExtension(extension_with_background.get())
+          .result());
+}
+
+// Tests that chrome_url_overrides.keyboard and activationmessage are only
+// available to component extensions on ChromeOS.
+TEST(FeatureProviderTest, ChromeUrlOverridesKeyboardAvailability) {
+  const FeatureProvider* provider = FeatureProvider::GetManifestFeatures();
+  ASSERT_TRUE(provider);
+
+  for (const char* name : {"chrome_url_overrides.keyboard",
+                           "chrome_url_overrides.activationmessage"}) {
+    SCOPED_TRACE(name);
+    const Feature* feature = provider->GetFeature(name);
+    ASSERT_TRUE(feature);
+
+    // Non-component location should not be available on ChromeOS.
+    EXPECT_EQ(Feature::AvailabilityResult::kInvalidLocation,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kInternal, 3,
+                      Feature::CHROMEOS_PLATFORM, kUnspecifiedContextId)
+                  .result());
+
+    // Component location on ChromeOS should be available.
+    EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kComponent, 3,
+                      Feature::CHROMEOS_PLATFORM, kUnspecifiedContextId)
+                  .result());
+
+    // Component location on other platforms should not be available.
+    EXPECT_EQ(Feature::AvailabilityResult::kInvalidPlatform,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kComponent, 3,
+                      Feature::LINUX_PLATFORM, kUnspecifiedContextId)
+                  .result());
+  }
 }
 
 // Tests that a real permission feature is available for the correct types of

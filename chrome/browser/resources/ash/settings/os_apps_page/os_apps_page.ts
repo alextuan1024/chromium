@@ -29,7 +29,7 @@ import {I18nMixin} from 'chrome://resources/ash/common/cr_elements/i18n_mixin.js
 import type {App} from 'chrome://resources/cr_components/app_management/app_management.mojom-webui.js';
 import {AppManagementEntryPoint, AppManagementEntryPointsHistogramName} from 'chrome://resources/cr_components/app_management/constants.js';
 import {getAppIcon, getSelectedApp} from 'chrome://resources/cr_components/app_management/util.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js';
 
@@ -70,7 +70,7 @@ export function isAppInstalled(app: AppWithNotifications): boolean {
     case Readiness.kUnknown:
       return false;
     default:
-      assertNotReached();
+      assertNotReachedCase(app.readiness);
   }
 }
 
@@ -299,12 +299,12 @@ export class OsSettingsAppsPageElement extends OsSettingsAppsPageElementBase {
 
     this.addFocusConfig(routes.APP_MANAGEMENT, '#appManagementRow');
     this.addFocusConfig(routes.APP_NOTIFICATIONS, '#appNotificationsRow');
-    this.addFocusConfig(
-        routes.ANDROID_APPS_DETAILS,
-        () => this.shadowRoot!.querySelector<HTMLElement>(
-            this.androidAppsInfo.playStoreEnabled ?
-                '#androidApps .subpage-arrow' :
-                '#arcEnable'));
+    this.addFocusConfig(routes.ANDROID_APPS_DETAILS, () => {
+      return this.shadowRoot!.querySelector<HTMLElement>(
+          this.androidAppsInfo.playStoreEnabled ?
+              '#androidApps .subpage-arrow' :
+              '#arcEnable');
+    });
   }
 
   override currentRouteChanged(newRoute: Route, oldRoute?: Route): void {

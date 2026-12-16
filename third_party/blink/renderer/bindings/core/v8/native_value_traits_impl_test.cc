@@ -7,14 +7,20 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <utility>
 
+#include "base/auto_reset.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/stack_allocated.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest-death-test.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/abseil-cpp/absl/numeric/int128.h"
+#include "third_party/blink/renderer/bindings/core/v8/async_sequence.h"
 #include "third_party/blink/renderer/bindings/core/v8/idl_types.h"
 #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl_bigint.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
@@ -22,9 +28,19 @@
 #include "third_party/blink/renderer/bindings/core/v8/v8_test_sequence_callback.h"
 #include "third_party/blink/renderer/core/testing/internals.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/to_blink_string.h"
+#include "third_party/blink/renderer/platform/bindings/v8_binding.h"
+#include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
+#include "v8/include/v8-callbacks.h"
+#include "v8/include/v8-isolate.h"
+#include "v8/include/v8-local-handle.h"
+#include "v8/include/v8-persistent-handle.h"
+#include "v8/include/v8-primitive.h"
 
 namespace blink {
 
@@ -215,6 +231,54 @@ TEST(NativeValueTraitsImplTest, IDLRecord) {
   }
 }
 
+TEST(NativeValueTraitsImplTest, IDLAsyncSequence) {
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope;
+  {
+    // 1. If Type(V) is not Object, throw a TypeError.
+    DummyExceptionStateForTesting exception_state;
+    EXPECT_FALSE(NativeValueTraits<IDLAsyncSequence<IDLString>>::NativeValue(
+        scope.GetIsolate(), V8String(scope.GetIsolate(), "not an object"),
+        exception_state));
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(ESErrorType::kTypeError, exception_state.CodeAs<ESErrorType>());
+  }
+  {
+    // An object with neither iteration method is step 3.2's TypeError.
+    DummyExceptionStateForTesting exception_state;
+    EXPECT_FALSE(NativeValueTraits<IDLAsyncSequence<IDLString>>::NativeValue(
+        scope.GetIsolate(), v8::Object::New(scope.GetIsolate()),
+        exception_state));
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(ESErrorType::kTypeError, exception_state.CodeAs<ESErrorType>());
+  }
+  {
+    NonThrowableExceptionState exception_state;
+    EXPECT_TRUE(NativeValueTraits<IDLAsyncSequence<IDLString>>::NativeValue(
+        scope.GetIsolate(), v8::Array::New(scope.GetIsolate()),
+        exception_state));
+  }
+}
+
+TEST(NativeValueTraitsImplTest, IDLAsyncSequenceNullable) {
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope;
+  {
+    NonThrowableExceptionState exception_state;
+    EXPECT_FALSE(
+        NativeValueTraits<IDLNullable<IDLAsyncSequence<IDLString>>>::
+            NativeValue(scope.GetIsolate(), v8::Null(scope.GetIsolate()),
+                        exception_state));
+  }
+  {
+    NonThrowableExceptionState exception_state;
+    EXPECT_TRUE(
+        NativeValueTraits<IDLNullable<IDLAsyncSequence<IDLString>>>::
+            NativeValue(scope.GetIsolate(), v8::Array::New(scope.GetIsolate()),
+                        exception_state));
+  }
+}
+
 TEST(NativeValueTraitsImplTest, IDLSequence) {
   test::TaskEnvironment task_environment;
   V8TestingScope scope;
@@ -329,6 +393,146 @@ TEST(NativeValueTraitsImplTest, IDLSequence) {
         NativeValueTraits<IDLSequence<IDLBoolean>>::NativeValue(
             scope.GetIsolate(), v8_object, exception_state);
     EXPECT_EQ(Vector<bool>({true, false}), boolean_sequence);
+  }
+}
+
+TEST(NativeValueTraitsImplTest, NumericIDLSequenceFastPath) {
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope;
+  v8::Isolate* isolate = scope.GetIsolate();
+  NonThrowableExceptionState exception_state;
+
+  // Packed Smi array.
+  {
+    v8::Local<v8::Array> v8_array =
+        EvaluateScriptForArray(scope, "[0, 1, -1, 42]");
+    EXPECT_EQ(Vector<int32_t>({0, 1, -1, 42}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, v8_array, exception_state));
+    EXPECT_EQ(Vector<uint32_t>({0u, 1u, 0xFFFFFFFFu, 42u}),
+              NativeValueTraits<IDLSequence<IDLUnsignedLong>>::NativeValue(
+                  isolate, v8_array, exception_state));
+    EXPECT_EQ(Vector<float>({0.0f, 1.0f, -1.0f, 42.0f}),
+              NativeValueTraits<IDLSequence<IDLUnrestrictedFloat>>::NativeValue(
+                  isolate, v8_array, exception_state));
+    EXPECT_EQ(
+        Vector<double>({0.0, 1.0, -1.0, 42.0}),
+        NativeValueTraits<IDLSequence<IDLUnrestrictedDouble>>::NativeValue(
+            isolate, v8_array, exception_state));
+  }
+
+  // Packed double array including wrap-around and non-finite values.
+  {
+    v8::Local<v8::Array> v8_array = EvaluateScriptForArray(
+        scope, "[1.5, -2.5, 2147483648.0, Infinity, -Infinity, NaN]");
+    EXPECT_EQ(
+        Vector<int32_t>({1, -2, std::numeric_limits<int32_t>::min(), 0, 0, 0}),
+        NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(isolate, v8_array,
+                                                             exception_state));
+    EXPECT_EQ(Vector<uint32_t>({1u, 0xFFFFFFFEu, 0x80000000u, 0u, 0u, 0u}),
+              NativeValueTraits<IDLSequence<IDLUnsignedLong>>::NativeValue(
+                  isolate, v8_array, exception_state));
+
+    Vector<float> float_seq =
+        NativeValueTraits<IDLSequence<IDLUnrestrictedFloat>>::NativeValue(
+            isolate, v8_array, exception_state);
+    ASSERT_EQ(6u, float_seq.size());
+    EXPECT_EQ(1.5f, float_seq[0]);
+    EXPECT_EQ(-2.5f, float_seq[1]);
+    EXPECT_EQ(2147483648.0f, float_seq[2]);
+    EXPECT_TRUE(std::isinf(float_seq[3]) && float_seq[3] > 0);
+    EXPECT_TRUE(std::isinf(float_seq[4]) && float_seq[4] < 0);
+    EXPECT_TRUE(std::isnan(float_seq[5]));
+
+    Vector<double> double_seq =
+        NativeValueTraits<IDLSequence<IDLUnrestrictedDouble>>::NativeValue(
+            isolate, v8_array, exception_state);
+    ASSERT_EQ(6u, double_seq.size());
+    EXPECT_EQ(1.5, double_seq[0]);
+    EXPECT_EQ(-2.5, double_seq[1]);
+    EXPECT_EQ(2147483648.0, double_seq[2]);
+    EXPECT_TRUE(std::isinf(double_seq[3]) && double_seq[3] > 0);
+    EXPECT_TRUE(std::isinf(double_seq[4]) && double_seq[4] < 0);
+    EXPECT_TRUE(std::isnan(double_seq[5]));
+  }
+
+  // Holey Smi and holey double arrays (holes convert as undefined: 0 / NaN).
+  {
+    v8::Local<v8::Array> holey_smi =
+        EvaluateScriptForArray(scope, "[10, , -3]");
+    EXPECT_EQ(Vector<int32_t>({10, 0, -3}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, holey_smi, exception_state));
+    EXPECT_EQ(Vector<uint32_t>({10u, 0u, static_cast<uint32_t>(-3)}),
+              NativeValueTraits<IDLSequence<IDLUnsignedLong>>::NativeValue(
+                  isolate, holey_smi, exception_state));
+    Vector<float> holey_smi_f32 =
+        NativeValueTraits<IDLSequence<IDLUnrestrictedFloat>>::NativeValue(
+            isolate, holey_smi, exception_state);
+    ASSERT_EQ(3u, holey_smi_f32.size());
+    EXPECT_EQ(10.0f, holey_smi_f32[0]);
+    EXPECT_TRUE(std::isnan(holey_smi_f32[1]));
+    EXPECT_EQ(-3.0f, holey_smi_f32[2]);
+
+    v8::Local<v8::Array> holey_double =
+        EvaluateScriptForArray(scope, "[1.5, , -3.5]");
+    EXPECT_EQ(Vector<int32_t>({1, 0, -3}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, holey_double, exception_state));
+    Vector<double> holey_double_f64 =
+        NativeValueTraits<IDLSequence<IDLUnrestrictedDouble>>::NativeValue(
+            isolate, holey_double, exception_state);
+    ASSERT_EQ(3u, holey_double_f64.size());
+    EXPECT_EQ(1.5, holey_double_f64[0]);
+    EXPECT_TRUE(std::isnan(holey_double_f64[1]));
+    EXPECT_EQ(-3.5, holey_double_f64[2]);
+  }
+
+  // Fallback path for mixed element types and prototype elements on holes.
+  {
+    v8::Local<v8::Array> mixed =
+        EvaluateScriptForArray(scope, "[1, '2.5', null]");
+    EXPECT_EQ(Vector<int32_t>({1, 2, 0}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, mixed, exception_state));
+    EXPECT_EQ(Vector<float>({1.0f, 2.5f, 0.0f}),
+              NativeValueTraits<IDLSequence<IDLUnrestrictedFloat>>::NativeValue(
+                  isolate, mixed, exception_state));
+    EXPECT_EQ(
+        Vector<double>({1.0, 2.5, 0.0}),
+        NativeValueTraits<IDLSequence<IDLUnrestrictedDouble>>::NativeValue(
+            isolate, mixed, exception_state));
+  }
+  // Fallback path when array length changes or element conversion throws.
+  {
+    v8::Local<v8::Array> shrinking = EvaluateScriptForArray(
+        scope, "let s = [1, {valueOf() { s.length = 2; return 2; }}, 3, 4]; s");
+    EXPECT_EQ(Vector<int32_t>({1, 2}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, shrinking, exception_state));
+
+    v8::Local<v8::Array> growing = EvaluateScriptForArray(
+        scope, "let g = [1, {valueOf() { g.push(4); return 2; }}, 3]; g");
+    EXPECT_EQ(Vector<int32_t>({1, 2, 3, 4}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, growing, exception_state));
+
+    v8::Local<v8::Array> throwing = EvaluateScriptForArray(
+        scope, "[1, {valueOf() { throw new Error('boom'); }}, 3]");
+    DummyExceptionStateForTesting throwing_exception_state;
+    std::ignore = NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+        isolate, throwing, throwing_exception_state);
+    EXPECT_TRUE(throwing_exception_state.HadException());
+  }
+  {
+    v8::Local<v8::Array> holey =
+        EvaluateScriptForArray(scope, "Array.prototype[1] = 99; [1.5, , 3.5]");
+    EXPECT_EQ(Vector<int32_t>({1, 99, 3}),
+              NativeValueTraits<IDLSequence<IDLLong>>::NativeValue(
+                  isolate, holey, exception_state));
+    EXPECT_EQ(Vector<float>({1.5f, 99.0f, 3.5f}),
+              NativeValueTraits<IDLSequence<IDLUnrestrictedFloat>>::NativeValue(
+                  isolate, holey, exception_state));
   }
 }
 
@@ -1128,6 +1332,130 @@ TEST(NativeValueTraitsImplTest,
         "provided double value is non-finite.",
         ExtractCaughtExceptionMessage(scope, try_catch));
   }
+}
+
+TEST(NativeValueTraitsImplTest,
+     StringAdapterToStringViewReentrantExternalization) {
+  // Though triggering re-entrant externalization from a GC epilogue callback
+  // is contrived, real Blink paths such as LazySourceLocation::Url() can
+  // externalize strings at surprising times during GC/sweeping.
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope;
+  v8::Isolate* isolate = scope.GetIsolate();
+  NonThrowableExceptionState exception_state;
+
+  struct CallbackState {
+    STACK_ALLOCATED();
+
+   public:
+    v8::Local<v8::String> target;
+    String reentrant_string;
+  } state;
+
+  // When armed during ToStringView(), externalize the target v8::String first
+  // with a separate String so the outer externalization attempt fails.
+  auto gc_epilogue = [](v8::Isolate* isolate, v8::GCType, v8::GCCallbackFlags,
+                        void* data) {
+    auto* s = static_cast<CallbackState*>(data);
+    v8::Local<v8::String> target = std::exchange(s->target, {});
+    if (!target.IsEmpty() && !target->IsExternal()) {
+      s->reentrant_string =
+          ToBlinkString<String>(isolate, target, kExternalize);
+    }
+  };
+  isolate->AddGCEpilogueCallback(gc_epilogue, &state);
+  base::ScopedClosureRunner remove_callback(base::BindOnce(
+      [](v8::Isolate* isolate, v8::Isolate::GCCallbackWithData cb, void* data) {
+        isolate->RemoveGCEpilogueCallback(cb, data);
+      },
+      isolate, gc_epilogue, &state));
+
+  // Pre-allocate distinct 512 KB ConsStrings sharing one 4 KB leaf, then
+  // promote them to old space so ToStringView() can externalize them and cross
+  // V8's external-memory GC threshold with minimal V8 heap growth.
+  Vector<v8::Global<v8::String>> candidates;
+  {
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::String> tail =
+        v8::String::NewFromUtf8(isolate, std::string(4096, 'a').c_str())
+            .ToLocalChecked();
+    for (int i = 0; i < 7; ++i) {  // 4 KB * 2^7 = 512 KB.
+      tail = v8::String::Concat(isolate, tail, tail);
+    }
+    for (int i = 0; i < 256; ++i) {
+      v8::Local<v8::String> prefix = V8String(isolate, String::Number(i));
+      candidates.emplace_back(isolate,
+                              v8::String::Concat(isolate, prefix, tail));
+    }
+  }
+  ThreadState::Current()->CollectAllGarbageForTesting();
+
+  // Convert candidates until V8's external-memory accounting triggers the GC
+  // callback inside ToStringView(), then verify the returned view stays valid.
+  for (const auto& candidate : candidates) {
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::String> v8_string = candidate.Get(isolate);
+
+    auto adapter = NativeValueTraits<IDLString>::NativeValue(isolate, v8_string,
+                                                             exception_state);
+    StringView view;
+    {
+      base::AutoReset<v8::Local<v8::String>> arm(&state.target, v8_string);
+      view = adapter;
+    }
+    if (!state.reentrant_string.IsNull()) {
+      EXPECT_EQ(view, state.reentrant_string);
+      break;
+    }
+  }
+  EXPECT_FALSE(state.reentrant_string.IsNull());
+
+  // Release the large externalized strings before subsequent tests run.
+  candidates.clear();
+  ThreadState::Current()->CollectAllGarbageForTesting();
+}
+
+TEST(NativeValueTraitsImplTest,
+     StringAdapterToStringViewSurvivesInternalizationAndGC) {
+  test::TaskEnvironment task_environment;
+  V8TestingScope scope;
+  v8::Isolate* isolate = scope.GetIsolate();
+  NonThrowableExceptionState exception_state;
+
+  // Pre-externalize an internalized string-table entry with a separate String
+  // so internalizing `v8_string` below may detach its external resource and
+  // redirect it to a different one.
+  String expected(std::string(128, 'b'));
+  v8::Local<v8::String> existing_internalized =
+      V8AtomicString(isolate, expected);
+  ToBlinkString<String>(isolate, existing_internalized, kExternalize);
+
+  // Create a separate non-internalized string with the same content and
+  // promote it to old space so ToStringView() can externalize it.
+  v8::Local<v8::String> v8_string =
+      v8::String::NewFromOneByte(isolate, expected.Span8().data(),
+                                 v8::NewStringType::kNormal, expected.length())
+          .ToLocalChecked();
+  ThreadState::Current()->CollectAllGarbageForTesting();
+
+  auto adapter = NativeValueTraits<IDLString>::NativeValue(isolate, v8_string,
+                                                           exception_state);
+  StringView view = adapter;
+
+  // Internalizing may turn `v8_string` into a ThinString pointing to
+  // `existing_internalized`, allowing GC to dispose `v8_string`'s external
+  // resource while `view` is still live.
+  v8_string->InternalizeString(isolate);
+  ThreadState::Current()->CollectAllGarbageForTesting();
+
+  EXPECT_EQ(view, expected);
+
+  // A repeated conversion must reuse the same backing StringImpl rather than
+  // overwriting `wtf_string_` and freeing `view`.
+  StringView second_view = adapter;
+  EXPECT_EQ(second_view.SharedImpl(), view.SharedImpl());
+  EXPECT_EQ(second_view, expected);
+  EXPECT_EQ(view, expected);
 }
 
 }  // namespace

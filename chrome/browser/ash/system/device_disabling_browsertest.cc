@@ -20,7 +20,7 @@
 #include "chrome/browser/ash/login/test/oobe_screen_waiter.h"
 #include "chrome/browser/ash/login/test/scoped_policy_update.h"
 #include "chrome/browser/ash/login/wizard_controller.h"
-#include "chrome/browser/ash/system/device_disabling_manager.h"
+#include "chrome/browser/ash/system/device_disabled_state_tracker.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/browser_process_platform_part.h"
 #include "chrome/browser/global_features.h"
@@ -38,6 +38,7 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "dbus/object_path.h"
+#include "services/network/public/cpp/shared_url_loader_factory.h"
 
 namespace ash {
 namespace system {
@@ -221,7 +222,7 @@ class PresetPolicyDeviceDisablingTest : public DeviceDisablingTest {
 // Same test as the one in DeviceDisablingTest, except the policy is being set
 // before Chrome process is started. This test covers a crash
 // (crbug.com/41311924) in DeviceDisabledScreen where it would try to access
-// DeviceDisablingManager even though it wasn't yet constructed fully.
+// DeviceDisabledStateTracker even though it wasn't yet constructed fully.
 IN_PROC_BROWSER_TEST_F(PresetPolicyDeviceDisablingTest,
                        DisableBeforeStartup) {
   EXPECT_TRUE(DeviceDisabledScreenShown());
@@ -256,11 +257,12 @@ class DeviceDisablingBeforeLoginHostCreated
 // https://crbug.com/40681894). This tests checks this flow.
 IN_PROC_BROWSER_TEST_F(DeviceDisablingBeforeLoginHostCreated,
                        ShowsDisabledScreen) {
-  EXPECT_TRUE(
-      system::DeviceDisablingManager::IsDeviceDisabledDuringNormalOperation());
+  EXPECT_TRUE(system::DeviceDisabledStateTracker::
+                  IsDeviceDisabledDuringNormalOperation());
   EXPECT_EQ(nullptr, LoginDisplayHost::default_host());
-  EXPECT_NE(nullptr,
-            g_browser_process->platform_part()->device_disabling_manager());
+  EXPECT_NE(
+      nullptr,
+      g_browser_process->platform_part()->device_disabled_state_tracker());
   ShowLoginWizard(
       g_browser_process->local_state(), g_browser_process->metrics_service(),
       g_browser_process->GetFeatures()->application_locale_storage(),
@@ -272,6 +274,7 @@ IN_PROC_BROWSER_TEST_F(DeviceDisablingBeforeLoginHostCreated,
       g_browser_process->platform_part()
           ->multi_user_sign_in_policy_controller(),
       g_browser_process->platform_part()->GetSystemClock(),
+      g_browser_process->platform_part()->GetTimezoneResolverManager(),
       OOBE_SCREEN_UNKNOWN);
   // Check for WizardController state.
   OobeScreenWaiter(DeviceDisabledScreenView::kScreenId).Wait();

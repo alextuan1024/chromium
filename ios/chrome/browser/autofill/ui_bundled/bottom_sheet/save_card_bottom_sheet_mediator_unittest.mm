@@ -31,8 +31,10 @@
 #import "ios/chrome/browser/autofill/model/bottom_sheet/save_card_bottom_sheet_model.h"
 #import "ios/chrome/browser/autofill/model/features.h"
 #import "ios/chrome/browser/autofill/model/message/autofill_legal_message_line.h"
+#import "ios/chrome/browser/autofill/public/scan_card_metrics.h"
 #import "ios/chrome/browser/autofill/ui_bundled/autofill_credit_card_ui_type.h"
 #import "ios/chrome/browser/autofill/ui_bundled/bottom_sheet/save_card_bottom_sheet_consumer.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
 #import "ios/chrome/browser/shared/public/commands/autofill_commands.h"
 #import "ios/chrome/browser/shared/ui/util/accessibility_util.h"
 #import "ios/web/public/test/fakes/fake_web_frames_manager.h"
@@ -75,6 +77,16 @@ constexpr std::string_view kCreditCardUploadSuccessConfirmationShownPrefix =
     "Autofill.CreditCardUpload.ConfirmationShown";
 constexpr std::string_view kCreditCardUploadSuccessConfirmationResultPrefix =
     "Autofill.CreditCardUpload.ConfirmationResult";
+constexpr char16_t kScannedCardNumber[] = u"4111111111111111";
+constexpr char16_t kScannedExpirationMonth[] = u"11";
+constexpr char16_t kScannedExpirationYear[] = u"28";
+constexpr char16_t kCardNumber[] = u"4242424242424242";
+constexpr char16_t kExpirationDate[] = u"12/2030";
+constexpr char16_t kExpirationMonth[] = u"12";
+constexpr char16_t kExpirationYear[] = u"2030";
+constexpr char16_t kCardholderName[] = u"Jane Doe";
+constexpr char16_t kCVC[] = u"123";
+constexpr char16_t kNickname[] = u"Personal";
 
 autofill::AutofillSaveCardUiInfo CreateAutofillSaveCardUiInfo(bool for_upload) {
   autofill::AutofillSaveCardUiInfo ui_info = autofill::AutofillSaveCardUiInfo();
@@ -121,10 +133,36 @@ autofill::AutofillSaveCardUiInfo CreateAutofillSaveCardUiInfo(bool for_upload) {
 @property(nonatomic, strong) UIImage* issuerIcon;
 @property(nonatomic, strong) NSArray<AutofillLegalMessageLine*>* legalMessages;
 @property(nonatomic, assign) BOOL saveButtonEnabled;
+@property(nonatomic, copy) NSString* restoredCardNumber;
+@property(nonatomic, copy) NSString* restoredExpirationDate;
+@property(nonatomic, copy) NSString* restoredCardholderName;
+@property(nonatomic, copy) NSString* restoredCVC;
+@property(nonatomic, copy) NSString* restoredNickname;
+@property(nonatomic, copy) NSString* restoredScannedCardNumber;
+@property(nonatomic, copy) NSString* restoredScannedExpirationMonth;
+@property(nonatomic, copy) NSString* restoredScannedExpirationYear;
 
 @end
 
 @implementation FakeSaveCardBottomSheetConsumer
+
+- (void)restoreCardNumber:(NSString*)cardNumber
+            expirationDate:(NSString*)expirationDate
+            cardholderName:(NSString*)cardholderName
+                       CVC:(NSString*)CVC
+                  nickname:(NSString*)nickname
+         scannedCardNumber:(NSString*)scannedCardNumber
+    scannedExpirationMonth:(NSString*)scannedExpirationMonth
+     scannedExpirationYear:(NSString*)scannedExpirationYear {
+  self.restoredCardNumber = cardNumber;
+  self.restoredExpirationDate = expirationDate;
+  self.restoredCardholderName = cardholderName;
+  self.restoredCVC = CVC;
+  self.restoredNickname = nickname;
+  self.restoredScannedCardNumber = scannedCardNumber;
+  self.restoredScannedExpirationMonth = scannedExpirationMonth;
+  self.restoredScannedExpirationYear = scannedExpirationYear;
+}
 
 - (void)setCardNameAndLastFourDigits:(NSString*)label
                   withCardExpiryDate:(NSString*)subLabel
@@ -222,6 +260,7 @@ class SaveCardBottomSheetMediatorTest : public PlatformTest {
         AutofillBottomSheetJavaScriptFeature::GetInstance()
             ->GetSupportedContentWorld();
     web_state->SetWebFramesManager(content_world, std::move(frames_manager));
+    ActorTabHelper::CreateForWebState(web_state);
     AutofillBottomSheetTabHelper::CreateForWebState(web_state);
     return AutofillBottomSheetTabHelper::FromWebState(web_state);
   }
@@ -875,14 +914,14 @@ TEST_F(SaveCardBottomSheetMediatorTest, OnUpdatedAndAcceptedForSaveAndFill) {
           testing::Field(
               &autofill::payments::PaymentsAutofillClient::
                   UserProvidedCardSaveAndFillDetails::expiration_date_month,
-              u"12"),
+              kExpirationMonth),
           testing::Field(
               &autofill::payments::PaymentsAutofillClient::
                   UserProvidedCardSaveAndFillDetails::expiration_date_year,
-              u"2030"),
+              kExpirationYear),
           testing::Field(&autofill::payments::PaymentsAutofillClient::
                              UserProvidedCardSaveAndFillDetails::security_code,
-                         testing::Optional(std::u16string(u"123"))),
+                         testing::Optional(std::u16string(kCVC))),
           testing::Field(&autofill::payments::PaymentsAutofillClient::
                              UserProvidedCardSaveAndFillDetails::nickname,
                          testing::Optional(std::u16string(u"My Test Card"))))));
@@ -893,7 +932,7 @@ TEST_F(SaveCardBottomSheetMediatorTest, OnUpdatedAndAcceptedForSaveAndFill) {
                    forField:AutofillCreditCardUIType::kExpMonth];
   [mediator_ didUpdateValue:@"John Doe"
                    forField:AutofillCreditCardUIType::kFullName];
-  [mediator_ didUpdateValue:@"123"
+  [mediator_ didUpdateValue:base::SysUTF16ToNSString(kCVC)
                    forField:AutofillCreditCardUIType::kSecurityCode];
   [mediator_ didUpdateValue:@"My Test Card"
                    forField:AutofillCreditCardUIType::kNickname];
@@ -924,7 +963,7 @@ TEST_F(SaveCardBottomSheetMediatorTest,
               u"2025"),
           testing::Field(&autofill::payments::PaymentsAutofillClient::
                              UserProvidedCardSaveAndFillDetails::security_code,
-                         testing::Optional(std::u16string(u"123"))),
+                         testing::Optional(std::u16string(kCVC))),
           testing::Field(&autofill::payments::PaymentsAutofillClient::
                              UserProvidedCardSaveAndFillDetails::nickname,
                          testing::Optional(std::u16string(u"My Test Card"))))));
@@ -935,7 +974,7 @@ TEST_F(SaveCardBottomSheetMediatorTest,
                    forField:AutofillCreditCardUIType::kExpMonth];
   [mediator_ didUpdateValue:@"John Doe"
                    forField:AutofillCreditCardUIType::kFullName];
-  [mediator_ didUpdateValue:@"123"
+  [mediator_ didUpdateValue:base::SysUTF16ToNSString(kCVC)
                    forField:AutofillCreditCardUIType::kSecurityCode];
   [mediator_ didUpdateValue:@"My Test Card"
                    forField:AutofillCreditCardUIType::kNickname];
@@ -970,11 +1009,11 @@ TEST_F(SaveCardBottomSheetMediatorTest, UpdateSaveButtonStatus) {
 
   EXPECT_FALSE(consumer.saveButtonEnabled);
 
-  [mediator_ didUpdateValue:@"4242424242424242"
+  [mediator_ didUpdateValue:base::SysUTF16ToNSString(kCardNumber)
                    forField:AutofillCreditCardUIType::kNumber];
   [mediator_ didUpdateValue:@"122029"
                    forField:AutofillCreditCardUIType::kExpMonth];
-  [mediator_ didUpdateValue:@"123"
+  [mediator_ didUpdateValue:base::SysUTF16ToNSString(kCVC)
                    forField:AutofillCreditCardUIType::kSecurityCode];
   [mediator_ didUpdateValue:@"Card"
                    forField:AutofillCreditCardUIType::kNickname];
@@ -1295,6 +1334,20 @@ class SaveCardBottomSheetMediatorTestForSaveScanAndFill
                 initWithUIModel:std::move(model)
         autofillCommandsHandler:mock_autofill_commands_handler_];
   }
+
+  // Hands a Scan and Save model to `tab_helper` and returns a non-owning
+  // pointer that is valid while `tab_helper` holds the model.
+  MockSaveCardBottomSheetModel* StageScanSaveAndFillModelInTabHelper(
+      AutofillBottomSheetTabHelper* tab_helper) {
+    auto model = std::make_unique<MockSaveCardBottomSheetModel>(
+        CreateAutofillSaveCardUiInfo(/*for_upload=*/true),
+        autofill::payments::PaymentsAutofillClient::
+            CardSaveAndFillDialogCallback(base::DoNothing()),
+        autofill::payments::PaymentsAutofillClient::SaveCreditCardOptions());
+    MockSaveCardBottomSheetModel* model_ptr = model.get();
+    tab_helper->ShowSaveCardBottomSheet(std::move(model));
+    return model_ptr;
+  }
 };
 
 TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill, SetConsumer) {
@@ -1314,4 +1367,270 @@ TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill, SetConsumer) {
     EXPECT_NSEQ(messages[index].messageText,
                 (consumer.legalMessages[index]).messageText);
   }
+}
+
+// Tests that dismissing the Scan and Save sheet via a legal link saves all
+// entered fields and scan baselines to the model.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       SaveScanSaveAndFillEditStateOnLinkClick) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn,
+                                 kAutofillReshowScanCardPromptOnTabReturn},
+                                {});
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  MockSaveCardBottomSheetModel* model_ptr =
+      StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  SaveCardBottomSheetMediator* mediator = [[SaveCardBottomSheetMediator alloc]
+            initWithTabHelper:tab_helper
+      autofillCommandsHandler:mock_autofill_commands_handler_];
+  [mediator didScanCardNumber:base::SysUTF16ToNSString(kScannedCardNumber)
+              expirationMonth:base::SysUTF16ToNSString(kScannedExpirationMonth)
+               expirationYear:base::SysUTF16ToNSString(kScannedExpirationYear)];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kCardNumber)
+                  forField:AutofillCreditCardUIType::kNumber];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kExpirationDate)
+                  forField:AutofillCreditCardUIType::kExpMonth];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kCardholderName)
+                  forField:AutofillCreditCardUIType::kFullName];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kCVC)
+                  forField:AutofillCreditCardUIType::kSecurityCode];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kNickname)
+                  forField:AutofillCreditCardUIType::kNickname];
+  [mediator onBottomSheetDismissedWithLinkClicked:YES];
+  [mediator disconnect];
+
+  ASSERT_TRUE(model_ptr->scan_save_and_fill_edit_state().has_value());
+  const autofill::SaveCardBottomSheetModel::ScanSaveAndFillEditState& state =
+      *model_ptr->scan_save_and_fill_edit_state();
+  EXPECT_EQ(state.card_number, kCardNumber);
+  EXPECT_EQ(state.expiration_date, kExpirationDate);
+  EXPECT_EQ(state.cardholder_name, kCardholderName);
+  EXPECT_EQ(state.cvc, kCVC);
+  EXPECT_EQ(state.nickname, kNickname);
+  EXPECT_EQ(state.scanned_card_number, kScannedCardNumber);
+  EXPECT_EQ(state.scanned_expiration_month, kScannedExpirationMonth);
+  EXPECT_EQ(state.scanned_expiration_year, kScannedExpirationYear);
+}
+
+// Tests that saved Scan and Save edit state (including scan baselines) on the
+// model is restored into the mediator, consumer, save button state, and
+// submitted on save.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       RestoreScanSaveAndFillEditStateOnTabReturn) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn,
+                                 kAutofillReshowScanCardPromptOnTabReturn},
+                                {});
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  MockSaveCardBottomSheetModel* model_ptr =
+      StageScanSaveAndFillModelInTabHelper(tab_helper);
+  model_ptr->set_scan_save_and_fill_edit_state({
+      .card_number = kCardNumber,
+      .expiration_date = kExpirationDate,
+      .cardholder_name = kCardholderName,
+      .cvc = kCVC,
+      .nickname = kNickname,
+      .scanned_card_number = kScannedCardNumber,
+      .scanned_expiration_month = kScannedExpirationMonth,
+      .scanned_expiration_year = kScannedExpirationYear,
+  });
+
+  SaveCardBottomSheetMediator* mediator = [[SaveCardBottomSheetMediator alloc]
+            initWithTabHelper:tab_helper
+      autofillCommandsHandler:mock_autofill_commands_handler_];
+  EXPECT_TRUE(mediator.hasSavedScanSaveAndFillEditState);
+
+  FakeSaveCardBottomSheetConsumer* consumer =
+      [[FakeSaveCardBottomSheetConsumer alloc] init];
+  mediator.consumer = consumer;
+
+  EXPECT_NSEQ(consumer.restoredCardNumber,
+              base::SysUTF16ToNSString(kCardNumber));
+  EXPECT_NSEQ(consumer.restoredExpirationDate,
+              base::SysUTF16ToNSString(kExpirationDate));
+  EXPECT_NSEQ(consumer.restoredCardholderName,
+              base::SysUTF16ToNSString(kCardholderName));
+  EXPECT_NSEQ(consumer.restoredCVC, base::SysUTF16ToNSString(kCVC));
+  EXPECT_NSEQ(consumer.restoredNickname, base::SysUTF16ToNSString(kNickname));
+  EXPECT_NSEQ(consumer.restoredScannedCardNumber,
+              base::SysUTF16ToNSString(kScannedCardNumber));
+  EXPECT_NSEQ(consumer.restoredScannedExpirationMonth,
+              base::SysUTF16ToNSString(kScannedExpirationMonth));
+  EXPECT_NSEQ(consumer.restoredScannedExpirationYear,
+              base::SysUTF16ToNSString(kScannedExpirationYear));
+  EXPECT_TRUE(consumer.saveButtonEnabled);
+
+  EXPECT_CALL(
+      *model_ptr,
+      OnUpdatedAndAcceptedForSaveAndFill(AllOf(
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::card_number,
+                kCardNumber),
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::expiration_date_month,
+                kExpirationMonth),
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::expiration_date_year,
+                kExpirationYear),
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::cardholder_name,
+                kCardholderName),
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::cvc,
+                kCVC),
+          Field(&autofill::payments::PaymentsAutofillClient::
+                    UserProvidedCardSaveAndFillDetails::nickname,
+                Optional(std::u16string(kNickname))))));
+  [mediator didTapSave];
+
+  [mediator disconnect];
+}
+
+// Tests that dismissing an empty manual Scan and Save sheet via a legal link
+// still records saved state so tab return skips the scanner.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       SaveAndRestoreEmptyScanSaveAndFillEditStateOnLinkClick) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn,
+                                 kAutofillReshowScanCardPromptOnTabReturn},
+                                {});
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  SaveCardBottomSheetMediator* first_mediator =
+      [[SaveCardBottomSheetMediator alloc]
+                initWithTabHelper:tab_helper
+          autofillCommandsHandler:mock_autofill_commands_handler_];
+  [first_mediator onBottomSheetDismissedWithLinkClicked:YES];
+  [first_mediator disconnect];
+
+  SaveCardBottomSheetMediator* second_mediator =
+      [[SaveCardBottomSheetMediator alloc]
+                initWithTabHelper:tab_helper
+          autofillCommandsHandler:mock_autofill_commands_handler_];
+  EXPECT_TRUE(second_mediator.hasSavedScanSaveAndFillEditState);
+
+  FakeSaveCardBottomSheetConsumer* second_consumer =
+      [[FakeSaveCardBottomSheetConsumer alloc] init];
+  second_mediator.consumer = second_consumer;
+  EXPECT_FALSE(second_consumer.saveButtonEnabled);
+
+  [second_mediator disconnect];
+}
+
+// Tests that tapping a legal link with only
+// `kAutofillReshowSavePromptOnTabReturn` enabled does not save Scan and Save
+// edit state.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       LinkClickWithScanCardFlagDisabledDoesNotSaveScanSaveAndFillEditState) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn},
+                                {kAutofillReshowScanCardPromptOnTabReturn});
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  MockSaveCardBottomSheetModel* model_ptr =
+      StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  SaveCardBottomSheetMediator* mediator = [[SaveCardBottomSheetMediator alloc]
+            initWithTabHelper:tab_helper
+      autofillCommandsHandler:mock_autofill_commands_handler_];
+  [mediator didUpdateValue:base::SysUTF16ToNSString(kCardNumber)
+                  forField:AutofillCreditCardUIType::kNumber];
+  [mediator onBottomSheetDismissedWithLinkClicked:YES];
+  [mediator disconnect];
+
+  EXPECT_FALSE(model_ptr->scan_save_and_fill_edit_state().has_value());
+  EXPECT_FALSE(model_ptr->scan_card_offer_result_pending());
+}
+
+// Tests that tapping a legal link with `kAutofillReshowSavePromptOnTabReturn`
+// disabled does not save Scan and Save edit state.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       LinkClickWithFlagDisabledDoesNotSaveScanSaveAndFillEditState) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowScanCardPromptOnTabReturn},
+                                {kAutofillReshowSavePromptOnTabReturn});
+
+  [mediator_ didUpdateValue:base::SysUTF16ToNSString(kCardNumber)
+                   forField:AutofillCreditCardUIType::kNumber];
+  EXPECT_CALL(*model_, OnCanceled());
+  [mediator_ onBottomSheetDismissedWithLinkClicked:YES];
+
+  EXPECT_FALSE(model_->scan_save_and_fill_edit_state().has_value());
+  EXPECT_FALSE(model_->scan_card_offer_result_pending());
+}
+
+// Tests that a Scan and Save prompt closed for a legal link logs
+// `IOS.ScanCardOfferToSave` as `kIgnore` once when it expires without reshow.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       LinkClickThenExpiryLogsScanCardOfferIgnoreOnce) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn,
+                                 kAutofillReshowScanCardPromptOnTabReturn},
+                                {});
+  base::HistogramTester histogram_tester;
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  SaveCardBottomSheetMediator* mediator = [[SaveCardBottomSheetMediator alloc]
+            initWithTabHelper:tab_helper
+      autofillCommandsHandler:mock_autofill_commands_handler_];
+  [mediator onBottomSheetDismissedWithLinkClicked:YES];
+  [mediator disconnect];
+  histogram_tester.ExpectTotalCount(kScanCardOfferToSaveHistogram, 0);
+
+  // Staging a new prompt expires the pending one.
+  StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  histogram_tester.ExpectUniqueSample(kScanCardOfferToSaveHistogram,
+                                      ScanCardOfferToSaveAction::kIgnore, 1);
+}
+
+// Tests that a prompt reshown after a legal link click and then saved does not
+// log `IOS.ScanCardOfferToSave` on expiry, since the reshown sheet logs it.
+TEST_F(SaveCardBottomSheetMediatorTestForSaveScanAndFill,
+       ReshowThenSaveDoesNotLogScanCardOfferOnExpiry) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kAutofillReshowSavePromptOnTabReturn,
+                                 kAutofillReshowScanCardPromptOnTabReturn},
+                                {});
+  base::HistogramTester histogram_tester;
+  web::FakeWebState web_state;
+  AutofillBottomSheetTabHelper* tab_helper =
+      CreateTabHelperForWebState(&web_state);
+  MockSaveCardBottomSheetModel* model_ptr =
+      StageScanSaveAndFillModelInTabHelper(tab_helper);
+
+  SaveCardBottomSheetMediator* first_mediator =
+      [[SaveCardBottomSheetMediator alloc]
+                initWithTabHelper:tab_helper
+          autofillCommandsHandler:mock_autofill_commands_handler_];
+  [first_mediator onBottomSheetDismissedWithLinkClicked:YES];
+  [first_mediator disconnect];
+
+  SaveCardBottomSheetMediator* second_mediator =
+      [[SaveCardBottomSheetMediator alloc]
+                initWithTabHelper:tab_helper
+          autofillCommandsHandler:mock_autofill_commands_handler_];
+  FakeSaveCardBottomSheetConsumer* second_consumer =
+      [[FakeSaveCardBottomSheetConsumer alloc] init];
+  second_mediator.consumer = second_consumer;
+  EXPECT_CALL(*model_ptr, OnUpdatedAndAcceptedForSaveAndFill(testing::_));
+  [second_mediator didTapSave];
+
+  // Expires the prompt while the reshown sheet is still open.
+  model_ptr->OnIgnored();
+  [second_mediator disconnect];
+
+  histogram_tester.ExpectTotalCount(kScanCardOfferToSaveHistogram, 0);
 }

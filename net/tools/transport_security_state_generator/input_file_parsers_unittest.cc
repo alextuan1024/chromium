@@ -254,6 +254,38 @@ TEST(InputFileParsersTest, ParseHstsJsonUnknownPolicy) {
   EXPECT_FALSE(ParseHstsJson(unknown_policy, &entries));
 }
 
+// Test that parsing valid JSON containing an entry with a non-boolean
+// include_subdomains value fails.
+TEST(InputFileParsersTest, ParseHstsJsonInvalidIncludeSubdomains) {
+  TransportSecurityStateEntries entries;
+
+  std::string string_subdomains =
+      "{"
+      "  \"entries\": ["
+      "    {"
+      "      \"name\": \"preloaded.test\","
+      "      \"policy\": \"test\","
+      "      \"include_subdomains\": \"true\""
+      "    }"
+      "  ]"
+      "}";
+
+  EXPECT_FALSE(ParseHstsJson(string_subdomains, &entries));
+
+  std::string int_subdomains =
+      "{"
+      "  \"entries\": ["
+      "    {"
+      "      \"name\": \"preloaded.test\","
+      "      \"policy\": \"test\","
+      "      \"include_subdomains\": 1"
+      "    }"
+      "  ]"
+      "}";
+
+  EXPECT_FALSE(ParseHstsJson(int_subdomains, &entries));
+}
+
 // Test parsing of all 3 SPKI formats.
 TEST(InputFileParsersTest, ParseCertificatesFile) {
   std::string valid =
@@ -454,6 +486,44 @@ TEST(InputFileParsersTest, ParseCertificatesFileInvalidTimestamp) {
 
   std::string valid = timestamp_prefix + certificate;
   EXPECT_TRUE(ParseCertificatesFile(valid, &pinsets, &unused));
+}
+
+TEST(InputFileParsersTest, ParseStrongKeysJsonValid) {
+  std::string valid =
+      "{"
+      "  \"entries\": ["
+      "    {\"name\": \"strong-key.test\"},"
+      "    {\"name\": \"subdomains.test\", \"include_subdomains\": true},"
+      "    {\"name\": \"no-subdomains.test\", \"include_subdomains\": false}"
+      "  ]"
+      "}";
+
+  StrongKeyEntries entries;
+  ASSERT_TRUE(ParseStrongKeysJson(valid, &entries));
+  ASSERT_EQ(3U, entries.size());
+  EXPECT_EQ("strong-key.test", entries[0]->hostname);
+  EXPECT_FALSE(entries[0]->include_subdomains);
+  EXPECT_EQ("subdomains.test", entries[1]->hostname);
+  EXPECT_TRUE(entries[1]->include_subdomains);
+  EXPECT_EQ("no-subdomains.test", entries[2]->hostname);
+  EXPECT_FALSE(entries[2]->include_subdomains);
+
+  StrongKeyEntries empty_entries;
+  EXPECT_TRUE(ParseStrongKeysJson("{\"entries\": []}", &empty_entries));
+  EXPECT_TRUE(empty_entries.empty());
+}
+
+TEST(InputFileParsersTest, ParseStrongKeysJsonInvalid) {
+  StrongKeyEntries entries;
+
+  EXPECT_FALSE(ParseStrongKeysJson("not json", &entries));
+  EXPECT_FALSE(ParseStrongKeysJson("{}", &entries));
+  EXPECT_FALSE(ParseStrongKeysJson("{\"entries\": [{}]}", &entries));
+  EXPECT_FALSE(
+      ParseStrongKeysJson("{\"entries\": [{\"name\": \"\"}]}", &entries));
+  EXPECT_FALSE(ParseStrongKeysJson(
+      "{\"entries\": [{\"name\": \"example.test\", \"unknown_key\": true}]}",
+      &entries));
 }
 
 }  // namespace

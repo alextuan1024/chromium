@@ -11,7 +11,6 @@
 #include <string_view>
 #include <utility>
 
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
@@ -120,7 +119,8 @@ void SafeBrowsingBlockingPageTestHelper::MaybeWaitForAsyncChecksToComplete(
   // don't wait for the tracker to say the checkers size reached 0, because
   // that will never occur.
   if (tracker->PendingCheckersSizeForTesting() > 0u) {
-    base::RunLoop async_checks_completed_run_loop;
+    base::RunLoop async_checks_completed_run_loop(
+        base::RunLoop::Type::kNestableTasksAllowed);
     tracker->SetOnAllCheckersCompletedForTesting(
         async_checks_completed_run_loop.QuitClosure());
     async_checks_completed_run_loop.Run();
@@ -173,7 +173,8 @@ TestSafeBrowsingBlockingPageFactory::CreateSafeBrowsingPage(
       always_show_back_to_safety_,
       /*is_enhanced_protection_message_enabled=*/true,
       IsSafeBrowsingPolicyManaged(*prefs),
-      "cpn_safe_browsing" /* help_center_article_link */);
+      "cpn_safe_browsing" /* help_center_article_link */,
+      /*use_webview_strings=*/false);
 
 #if BUILDFLAG(FULL_SAFE_BROWSING)
   mock_sentiment_service_ = static_cast<MockTrustSafetySentimentService*>(
@@ -384,13 +385,6 @@ Profile* SafeBrowsingBlockingPagePlatformBrowserTest::profile() {
 // --- SafeBrowsingBlockingPageRealTimeUrlCheckTest class implementation --- //
 SafeBrowsingBlockingPageRealTimeUrlCheckTest::
     SafeBrowsingBlockingPageRealTimeUrlCheckTest() = default;
-
-void SafeBrowsingBlockingPageRealTimeUrlCheckTest::SetUp() {
-  scoped_feature_list_.InitWithFeatures(
-      /*enabled_features=*/{},
-      /*disabled_features=*/{kDelayedWarnings});
-  SafeBrowsingBlockingPagePlatformBrowserTest::SetUp();
-}
 
 void SafeBrowsingBlockingPageRealTimeUrlCheckTest::SetUpOnMainThread() {
   host_resolver()->AddRule("*", "127.0.0.1");

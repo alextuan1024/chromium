@@ -14,7 +14,6 @@ import("//build/util/process_version.gni")
 import("//chrome/installer/installers.gni")
 import("//chrome/version.gni")
 import("//components/optimization_guide/features.gni")
-import("//services/on_device_model/on_device_model.gni")
 import("//third_party/angle/gni/angle.gni")
 import("//third_party/widevine/cdm/widevine.gni")
 import("//ui/gl/features.gni")
@@ -112,9 +111,6 @@ if (is_chrome_branded) {
 if (build_with_internal_optimization_guide) {
   packaging_files_shlibs +=
       [ "$root_out_dir/liboptimization_guide_internal.so" ]
-  if (enable_ml_internal) {
-    packaging_files_shlibs += [ "$root_out_dir/libLiteRtWebGpuAccelerator.so" ]
-  }
 }
 
 packaging_files_binaries = packaging_files_executables + packaging_files_shlibs
@@ -287,12 +283,6 @@ if (build_with_internal_optimization_guide) {
       "//components/optimization_guide/internal:optimization_guide_internal",
     ]
   }
-  if (enable_ml_internal) {
-    strip_binary("strip_ml_drift_webgpu_accelerator") {
-      binary_input = "$root_out_dir/libLiteRtWebGpuAccelerator.so"
-      deps = [ "//components/optimization_guide/internal/third_party/odml:ml_drift_webgpu_accelerator_so" ]
-    }
-  }
 }
 
 if (use_qt5) {
@@ -377,6 +367,7 @@ copy("common_packaging_files") {
     "common/apt.include",
     "common/default-app-block.template",
     "common/default-app.template",
+    "common/defaults_list.include",
     "common/desktop.template",
     "common/key.include",
     "common/metainfo.xml.template",
@@ -386,6 +377,8 @@ copy("common_packaging_files") {
     "common/repo_variables.include",
     "common/rpm.include",
     "common/rpmrepo.cron",
+    "common/rpmrepo.service",
+    "common/rpmrepo.timer",
     "common/symlinks.include",
     "common/variables.include",
     "common/wrapper",
@@ -559,12 +552,6 @@ group("installer_deps") {
       ":strip_optimization_guide",
       "//components/optimization_guide/internal:optimization_guide_internal",
     ]
-    if (enable_ml_internal) {
-      public_deps += [
-        ":strip_ml_drift_webgpu_accelerator",
-        "//components/optimization_guide/internal/third_party/odml:ml_drift_webgpu_accelerator_so",
-      ]
-    }
   }
   if (use_qt5) {
     public_deps += [
@@ -581,6 +568,9 @@ group("installer_deps") {
 }
 
 # Creates .deb and .rpm (RPM for non-ChromeOS only) installer packages.
+# Non-official builds omit $chrome_version_full from the output filename so
+# incremental builds overwrite packages in place instead of leaking old
+# version-stamped archives across //chrome/VERSION bumps.
 #
 # channel:
 #   Name of the channel.
@@ -601,7 +591,11 @@ template("linux_package") {
     script = "debian/build.py"
 
     inputs = packaging_files
-    outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}-1_${deb_arch}.deb" ]
+    if (is_official_build) {
+      outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}-1_${deb_arch}.deb" ]
+    } else {
+      outputs = [ "$root_out_dir/${package}-${channel}_${deb_arch}.deb" ]
+    }
 
     args = [
       "-a",
@@ -639,7 +633,11 @@ template("linux_package") {
       script = "rpm/build.py"
 
       inputs = packaging_files
-      outputs = [ "$root_out_dir/${package}-${channel}-${chrome_version_full}-1.${rpm_arch}.rpm" ]
+      if (is_official_build) {
+        outputs = [ "$root_out_dir/${package}-${channel}-${chrome_version_full}-1.${rpm_arch}.rpm" ]
+      } else {
+        outputs = [ "$root_out_dir/${package}-${channel}.${rpm_arch}.rpm" ]
+      }
 
       args = [
         "-a",
@@ -673,7 +671,12 @@ template("linux_package") {
         script = "flatpak/build.py"
 
         inputs = packaging_files
-        outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}-1_${flatpak_arch}.flatpak" ]
+        if (is_official_build) {
+          outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}-1_${flatpak_arch}.flatpak" ]
+        } else {
+          outputs =
+              [ "$root_out_dir/${package}-${channel}_${flatpak_arch}.flatpak" ]
+        }
 
         args = [
           "-a",
@@ -731,7 +734,11 @@ template("linux_package") {
                    "snap/chrome.launcher.in",
                    "snap/snap.yaml.in",
                  ]
-        outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}_${snap_arch}.snap" ]
+        if (is_official_build) {
+          outputs = [ "$root_out_dir/${package}-${channel}_${chrome_version_full}_${snap_arch}.snap" ]
+        } else {
+          outputs = [ "$root_out_dir/${package}-${channel}_${snap_arch}.snap" ]
+        }
 
         args = [
           "-a",

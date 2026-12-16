@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #include <algorithm>
+#include <tuple>
 
 #include "base/containers/flat_set.h"
 #include "base/containers/span.h"
@@ -68,6 +69,21 @@ TEST(AcceleratorTableTest, PrintKeySupport) {
 #endif  // BUILDFLAG(IS_CHROMEOS)
 }
 
+// On Linux, Alt+F4 belongs to the window manager, which may disable or remap
+// it, so the browser must not close the window itself.
+TEST(AcceleratorTableTest, AltF4ClosesWindowExceptOnLinux) {
+  bool has_alt_f4 = std::ranges::any_of(
+      GetAcceleratorList(), [](const AcceleratorMapping& mapping) {
+        return mapping.keycode == ui::VKEY_F4 &&
+               mapping.modifiers == ui::EF_ALT_DOWN;
+      });
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+  EXPECT_FALSE(has_alt_f4);
+#else
+  EXPECT_TRUE(has_alt_f4);
+#endif
+}
+
 TEST(AcceleratorTableTest, OpenFeedbackWithSearchBasedAccelerator) {
   int command_id = -1;
   for (const auto& entry : GetAcceleratorList()) {
@@ -95,7 +111,36 @@ TEST(AcceleratorTableTest, EveryAcceleratorMapsToAnAction) {
   }
 }
 
+// Every accelerator in the consolidated platform table should trigger a
+// declarative Action so that it can be resolved through the Actions framework,
+// and there should be no duplicate (command_id, keycode, modifiers) entries.
+TEST(AcceleratorTableTest, EveryConsolidatedAcceleratorMapsToAnAction) {
+  const auto all_accelerators = GetAllAcceleratorsForCurrentPlatform();
+  EXPECT_FALSE(all_accelerators.empty());
+  base::flat_set<std::tuple<int, ui::KeyboardCode, int>> seen;
+  for (const auto& entry : all_accelerators) {
+    EXPECT_TRUE(entry.action_id.has_value())
+        << "Consolidated accelerator command " << entry.command_id
+        << " has no associated action. Add an E(kActionFoo, IDC_FOO) entry in "
+           "chrome/browser/ui/actions/chrome_action_id.h.";
+    EXPECT_TRUE(
+        seen.emplace(entry.command_id, entry.keycode, entry.modifiers).second)
+        << "Duplicate consolidated accelerator entry for command "
+        << entry.command_id;
+  }
+}
+
 #if !BUILDFLAG(IS_MAC)
+TEST(AcceleratorTableTest, ConsolidatedTableIncludesStandardEditAccelerators) {
+  const auto cut_accels = GetAcceleratorsForActionId(actions::kActionCut);
+  EXPECT_FALSE(cut_accels.empty());
+  EXPECT_EQ(cut_accels.front(),
+            ui::Accelerator(ui::VKEY_X, ui::EF_PLATFORM_ACCELERATOR));
+
+  const auto reload_accels = GetAcceleratorsForActionId(kActionReload);
+  EXPECT_GE(reload_accels.size(), 2u);
+}
+
 TEST(AcceleratorTableTest, NewWindowAcceleratorMapsToNewWindowAction) {
   EXPECT_TRUE(std::ranges::any_of(
       GetAcceleratorList(), [](const AcceleratorMapping& mapping) {

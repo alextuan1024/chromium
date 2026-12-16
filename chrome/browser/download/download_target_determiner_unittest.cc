@@ -10,6 +10,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/containers/span.h"
@@ -26,15 +27,19 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/test_future.h"
+#include "base/values.h"
 #include "build/android_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/download/chrome_download_manager_delegate.h"
 #include "chrome/browser/download/download_confirmation_result.h"
 #include "chrome/browser/download/download_crx_util.h"
+#include "chrome/browser/download/download_file_picker.h"
 #include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/download/download_prompt_status.h"
 #include "chrome/browser/download/download_stats.h"
 #include "chrome/browser/history/history_service_factory.h"
+#include "chrome/browser/signin/identity_manager_factory.h"
+#include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
 #include "chrome/browser/supervised_user/child_accounts/child_account_service_factory.h"
 #include "chrome/browser/supervised_user/supervised_user_test_util.h"
 #include "chrome/common/buildflags.h"
@@ -43,23 +48,25 @@
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/download/public/common/download_interrupt_reasons.h"
+#include "components/download/public/common/download_source.h"
 #include "components/download/public/common/download_target_info.h"
 #include "components/download/public/common/mock_download_item.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_service.h"
-#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
-#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_test_util.h"
-#include "components/safe_browsing/core/common/features.h"
-#include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+#include "components/safe_browsing/buildflags.h"
+#include "components/safe_browsing/content/common/file_type_policies/proto/download_file_types.pb.h"
+#include "components/supervised_user/core/browser/supervised_user_test_environment.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "components/user_manager/scoped_user_manager.h"
 #include "content/public/browser/download_item_utils.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/buildflags.h"
+#include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
 #include "extensions/buildflags/buildflags.h"
@@ -72,6 +79,14 @@
 #include "ui/shell_dialogs/selected_file_info.h"
 #include "url/origin.h"
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_prefs.h"
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_test_util.h"
+#include "components/safe_browsing/core/common/features.h"
+#include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+#endif
+
 #if BUILDFLAG(ENABLE_PLUGINS)
 #include "content/public/browser/plugin_service.h"
 #include "content/public/browser/plugin_service_filter.h"
@@ -79,16 +94,19 @@
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "extensions/browser/extension_registry.h"
+#include "extensions/browser/renderer_startup_helper.h"
 #include "extensions/common/extension.h"
+#include "extensions/common/extension_builder.h"
 #endif
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/login/users/fake_chrome_user_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_file_destination.h"
 #include "chrome/browser/ash/policy/dlp/dlp_files_controller_ash.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_file_destination.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_factory.h"
-#include "chrome/browser/chromeos/policy/dlp/test/mock_dlp_rules_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager_factory.h"
+#include "chrome/browser/ash/policy/dlp/test/mock_dlp_rules_manager.h"
 #include "components/user_manager/test_helper.h"
 #endif
 
@@ -105,7 +123,6 @@ using ::testing::Truly;
 using ::testing::WithArg;
 using ConflictAction = DownloadPathReservationTracker::FilenameConflictAction;
 using safe_browsing::DownloadFileType;
-using safe_browsing::FileTypePolicies;
 
 namespace {
 
@@ -402,20 +419,26 @@ class DownloadTargetDeterminerTest : public ChromeRenderViewHostTestHarness {
  protected:
   // ChromeRenderViewHostTestHarness overrides.
   TestingProfile::TestingFactories GetTestingFactories() const override {
-    return {TestingProfile::TestingFactory{
-        HistoryServiceFactory::GetInstance(),
-        HistoryServiceFactory::GetDefaultFactory()}};
+    return IdentityTestEnvironmentProfileAdaptor::
+        GetIdentityTestEnvironmentFactoriesWithAppendedFactories(
+            {TestingProfile::TestingFactory{
+                HistoryServiceFactory::GetInstance(),
+                HistoryServiceFactory::GetDefaultFactory()}});
   }
 
  private:
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   void SetUpFileTypePolicies();
+#endif
 
   base::FilePath test_download_dir_;
   std::unique_ptr<DownloadPrefs> download_prefs_;
   ::testing::NiceMock<MockDownloadTargetDeterminerDelegate> delegate_;
   NullWebContentsDelegate web_contents_delegate_;
   base::FilePath test_virtual_dir_;
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   safe_browsing::FileTypePoliciesTestOverlay file_type_configuration_;
+#endif
 };
 
 void DownloadTargetDeterminerTest::SetUp() {
@@ -430,7 +453,9 @@ void DownloadTargetDeterminerTest::SetUp() {
   web_contents()->SetDelegate(&web_contents_delegate_);
   test_virtual_dir_ = test_download_dir().Append(FILE_PATH_LITERAL("virtual"));
   delegate_.SetupDefaults();
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   SetUpFileTypePolicies();
+#endif
 #if BUILDFLAG(IS_ANDROID)
   profile()->GetTestingPrefService()->SetInteger(
       prefs::kPromptForDownloadAndroid,
@@ -480,6 +505,7 @@ DownloadTargetDeterminerTest::CreateActiveDownloadItem(
       .WillByDefault(ReturnRefOfCopy(download_url));
   ON_CALL(*item, GetRequestInitiator())
       .WillByDefault(ReturnRefOfCopy(std::optional<url::Origin>()));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRefOfCopy(GURL()));
   ON_CALL(*item, GetState())
       .WillByDefault(Return(DownloadItem::IN_PROGRESS));
   ON_CALL(*item, GetTargetDisposition())
@@ -621,6 +647,7 @@ void DownloadTargetDeterminerTest::VerifyDownloadTarget(
   }
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 void DownloadTargetDeterminerTest::SetUpFileTypePolicies() {
   std::unique_ptr<safe_browsing::DownloadFileTypeConfig> fake_file_type_config =
       std::make_unique<safe_browsing::DownloadFileTypeConfig>();
@@ -647,6 +674,7 @@ void DownloadTargetDeterminerTest::SetUpFileTypePolicies() {
 
   file_type_configuration_.SwapConfig(fake_file_type_config);
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // static
 void MockDownloadTargetDeterminerDelegate::NullPromptUser(
@@ -688,6 +716,7 @@ void NotifyExtensionsOverridePath(
   std::move(callback).Run(new_path, DownloadPathReservationTracker::UNIQUIFY);
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST_F(DownloadTargetDeterminerTest, Basic) {
   const DownloadTestCase kBasicTestCases[] = {
       {// Automatic Safe
@@ -911,6 +940,7 @@ TEST_F(DownloadTargetDeterminerTest,
 
   RunTestCasesWithActiveItem(kNoSBManagedTestCases);
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 TEST_F(DownloadTargetDeterminerTest, CancelSaveAs) {
   const DownloadTestCase kCancelSaveAsTestCases[] = {
@@ -997,6 +1027,7 @@ TEST_F(DownloadTargetDeterminerTest, DangerousUrl) {
   RunTestCasesWithActiveItem(kSafeBrowsingTestCases);
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // The SafeBrowsing check is performed early. Make sure that a download item
 // that has been marked as MAYBE_DANGEROUS_CONTENT behaves correctly.
 TEST_F(DownloadTargetDeterminerTest, MaybeDangerousContent) {
@@ -1116,6 +1147,90 @@ TEST_F(DownloadTargetDeterminerTest,
     RunTestCasesWithActiveItem(kSafeBrowsingTestCases);
   }
 }
+
+TEST_F(DownloadTargetDeterminerTest,
+       ExemptDomainFileTypePairsFromFileTypeDownloadWarnings) {
+  base::ListValue exemptions =
+      base::ListValue()
+          .Append(
+              safe_browsing::CreateNotDangerousOverridePolicyEntryForTesting(
+                  "kindabad", {"exempt.example.com"}))
+          .Append(
+              safe_browsing::CreateNotDangerousOverridePolicyEntryForTesting(
+                  "bad", {"exempt.example.com"}));
+  profile()->GetTestingPrefService()->SetManagedPref(
+      safe_browsing::file_type::prefs::
+          kExemptDomainFileTypePairsFromFileTypeDownloadWarnings,
+      base::Value(std::move(exemptions)));
+
+  // Exempt (extension, domain) pairs are not dangerous, while the same
+  // extension from another domain still is.
+  const DownloadTestCase kExemptionTestCases[] = {
+      {// 0: Exempt `ALLOW_ON_USER_GESTURE` type.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS,
+       "http://exempt.example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_CRDOWNLOAD},
+
+      {// 1: Exempt `DANGEROUS` type.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://exempt.example.com/foo.bad", "",
+       FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.bad"), DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_CRDOWNLOAD},
+
+      {// 2: `DANGEROUS` type from a domain that is not exempt.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::DANGEROUS, "http://other.example.com/foo.bad", "",
+       FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.bad"), DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED}};
+
+  RunTestCasesWithActiveItem(kExemptionTestCases);
+
+  // The exemption also applies when the "DownloadRestrictions" policy is set
+  // to 1 or 2, which otherwise keeps the danger level of user-approved
+  // downloads.
+  ON_CALL(*delegate(), CheckDownloadUrl_(_, _, _))
+      .WillByDefault(WithArg<2>(ScheduleCallback(
+          download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT)));
+  for (int download_restrictions : {1, 2}) {
+    profile()->GetTestingPrefService()->SetInteger(
+        policy::policy_prefs::kDownloadRestrictions, download_restrictions);
+
+    const DownloadTestCase kDownloadRestrictionsTestCases[] = {
+        {// 0: Forced exempt `DANGEROUS` type.
+         FORCED, download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT,
+         DownloadFileType::NOT_DANGEROUS, "http://exempt.example.com/foo.bad",
+         "", FILE_PATH_LITERAL("forced-foo.bad"),
+
+         FILE_PATH_LITERAL("forced-foo.bad"),
+         DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+         EXPECT_UNCONFIRMED},
+
+        {// 1: Forced `DANGEROUS` type from a domain that is not exempt.
+         FORCED, download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT,
+         DownloadFileType::DANGEROUS, "http://other.example.com/foo.bad", "",
+         FILE_PATH_LITERAL("forced-foo.bad"),
+
+         FILE_PATH_LITERAL("forced-foo.bad"),
+         DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+         EXPECT_UNCONFIRMED}};
+
+    RunTestCasesWithActiveItem(kDownloadRestrictionsTestCases);
+  }
+}
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Test whether the last saved directory is used for 'Save As' downloads.
 #if BUILDFLAG(IS_DESKTOP_ANDROID)
@@ -1578,6 +1693,7 @@ TEST_F(DownloadTargetDeterminerTest, LocalPathFailed) {
   RunTestCasesWithActiveItem(kLocalPathFailedCases);
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Downloads that have a danger level of ALLOW_ON_USER_GESTURE should be marked
 // as safe depending on whether there was a user gesture associated with the
 // download and whether the referrer was visited prior to today.
@@ -1771,6 +1887,7 @@ TEST_F(DownloadTargetDeterminerTest, TransitionType) {
     RunTestCase(download_test_case, base::FilePath(), item.get());
   }
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // These test cases are run with "Prompt for download" user preference set to
 // true.
@@ -1861,6 +1978,7 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_AutoOpen) {
   RunTestCasesWithActiveItem(base::span_from_ref(kAutoOpen));
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // If an embedder responds to a RequestConfirmation with a new path and a
 // CONTINUE_WITHOUT_CONFIRMATION, then we shouldn't consider the file as safe.
 TEST_F(DownloadTargetDeterminerTest, ContinueWithoutConfirmation_SaveAs) {
@@ -1886,6 +2004,7 @@ TEST_F(DownloadTargetDeterminerTest, ContinueWithoutConfirmation_SaveAs) {
               GetPathInDownloadDir(FILE_PATH_LITERAL("foo.kindabad"))))));
   RunTestCasesWithActiveItem(base::span_from_ref(kTestCase));
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Same as ContinueWithoutConfirmation_SaveAs, but the embedder response
 // indicates that the user confirmed the path. Hence the danger level of the
@@ -2050,7 +2169,8 @@ TEST_F(DownloadTargetDeterminerTest, BlockDownloadsForSupervisedUser) {
   };
 
   ChildAccountServiceFactory::GetForProfile(profile());
-  profile()->SetIsSupervisedProfile();
+  supervised_user::SupervisedUserTestEnvironment::EnableSupervisedAccount(
+      IdentityManagerFactory::GetForProfile(profile()));
   supervised_user_test_util::SetManualFilterForHost(profile(), "example.com",
                                                     /*allowlist=*/false);
 
@@ -2078,7 +2198,8 @@ TEST_F(DownloadTargetDeterminerTest,
       EXPECT_EMPTY};
 
   ChildAccountServiceFactory::GetForProfile(profile());
-  profile()->SetIsSupervisedProfile();
+  supervised_user::SupervisedUserTestEnvironment::EnableSupervisedAccount(
+      IdentityManagerFactory::GetForProfile(profile()));
   supervised_user_test_util::SetManualFilterForHost(profile(), "blocked.com",
                                                     /*allowlist=*/false);
   supervised_user_test_util::SetManualFilterForHost(
@@ -2123,6 +2244,7 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsSafe) {
 
        EXPECT_CRDOWNLOAD},
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
       {// 2: Automatic Dangerous
        AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
        DownloadFileType::ALLOW_ON_USER_GESTURE,
@@ -2132,6 +2254,7 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsSafe) {
        DownloadItem::TARGET_DISPOSITION_OVERWRITE,
 
        EXPECT_UNCONFIRMED},
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
       {// 3: Forced Safe
        FORCED, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
@@ -2160,6 +2283,7 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsSafe) {
   RunTestCasesWithActiveItem(kNotifyExtensionsTestCases);
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Test that filenames provided by extensions are passed into SafeBrowsing
 // checks and dangerous download checks.
 TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsUnsafe) {
@@ -2198,6 +2322,7 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsUnsafe) {
           download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT)));
   RunTestCasesWithActiveItem(base::span_from_ref(kHandledBySafeBrowsing));
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Test that conflict actions set by extensions are passed correctly into
 // ReserveVirtualPath.
@@ -2345,6 +2470,151 @@ TEST_F(DownloadTargetDeterminerTest,
   item->NotifyObserversDownloadUpdated();
 }
 
+// Verify that resuming a previously user-confirmed download outside the default
+// download directory succeeds without re-prompting, while an automatic retry or
+// resumed unprompted download enforces containment on extension suggestions
+// without blocking valid relative subdirectories.
+TEST_F(DownloadTargetDeterminerTest, ResumedDownloadContainment) {
+  ASSERT_TRUE(base::CreateDirectory(test_download_dir()));
+
+  auto reserve_real_path =
+      [this](DownloadItem* download, const base::FilePath& virtual_path,
+             bool create_directory,
+             DownloadPathReservationTracker::FilenameConflictAction action,
+             DownloadTargetDeterminerDelegate::ReservedPathCallback& callback) {
+        base::FilePath document_dir;
+        DownloadPathReservationTracker::GetReservedPath(
+            download, virtual_path, download_prefs()->DownloadPath(),
+            document_dir, create_directory, action, std::move(callback),
+            delegate()->last_containment_directory());
+      };
+
+  // 1. Non-regression: resuming a download whose path outside the default
+  // download directory was previously confirmed by the user succeeds without
+  // showing a second confirmation prompt.
+  {
+    base::FilePath outside_dir =
+        profile()->GetPath().AppendASCII("OutsideConfirmedDir");
+    ASSERT_TRUE(base::CreateDirectory(outside_dir));
+    base::FilePath confirmed_path = outside_dir.AppendASCII("confirmed.txt");
+
+    std::unique_ptr<download::MockDownloadItem> item = CreateActiveDownloadItem(
+        1, {SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+            DownloadFileType::NOT_DANGEROUS, "http://example.com/confirmed.txt",
+            "text/plain", FILE_PATH_LITERAL(""), FILE_PATH_LITERAL(""),
+            DownloadItem::TARGET_DISPOSITION_PROMPT, EXPECT_CRDOWNLOAD});
+    ON_CALL(*item, GetLastReason())
+        .WillByDefault(
+            Return(download::DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED));
+
+    EXPECT_CALL(*delegate(), NotifyExtensions_(_, _, _)).Times(0);
+    EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, confirmed_path, _, _, _))
+        .WillOnce(reserve_real_path);
+    EXPECT_CALL(*delegate(), RequestConfirmation_(_, _, _, _)).Times(0);
+
+    TargetInfoAndDangerLevel target_info =
+        RunDownloadTargetDeterminer(confirmed_path, item.get());
+    EXPECT_EQ(confirmed_path, target_info.target_info.target_path);
+    EXPECT_EQ(DownloadItem::TARGET_DISPOSITION_PROMPT,
+              target_info.target_info.target_disposition);
+
+    EXPECT_CALL(*item, GetState())
+        .WillRepeatedly(Return(download::DownloadItem::COMPLETE));
+    item->NotifyObserversDownloadUpdated();
+  }
+
+#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+  // 2. Boundary check: on an automatic retry / resumed unprompted download, an
+  // extension filename suggestion traversing a symlink outside the default
+  // download directory is redirected into the default download directory and
+  // requires user confirmation.
+  {
+    base::FilePath outside_dir =
+        profile()->GetPath().AppendASCII("OutsideTargetDir");
+    ASSERT_TRUE(base::CreateDirectory(outside_dir));
+    base::FilePath symlink_path =
+        test_download_dir().AppendASCII("symlink_dir");
+    ASSERT_TRUE(base::CreateSymbolicLink(outside_dir, symlink_path));
+
+    std::unique_ptr<download::MockDownloadItem> item = CreateActiveDownloadItem(
+        2, {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+            DownloadFileType::NOT_DANGEROUS, "http://example.com/sample.txt",
+            "text/plain", FILE_PATH_LITERAL(""), FILE_PATH_LITERAL(""),
+            DownloadItem::TARGET_DISPOSITION_PROMPT, EXPECT_EMPTY});
+    ON_CALL(*item, GetLastReason())
+        .WillByDefault(Return(
+            download::
+                DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH));
+
+    base::FilePath suggested_rel_path(
+        FILE_PATH_LITERAL("symlink_dir/sample.txt"));
+    base::FilePath redirected_path =
+        test_download_dir().AppendASCII("sample.txt");
+
+    EXPECT_CALL(*delegate(), NotifyExtensions_(_, _, _))
+        .WillOnce(WithArg<2>(ScheduleCallback2(
+            suggested_rel_path, DownloadPathReservationTracker::OVERWRITE)));
+    EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, _, true, _, _))
+        .WillOnce(reserve_real_path);
+    EXPECT_CALL(*delegate(),
+                RequestConfirmation_(
+                    _, redirected_path,
+                    DownloadConfirmationReason::TARGET_PATH_NOT_WRITEABLE, _))
+        .WillOnce(WithArg<3>(ScheduleCallback2(
+            DownloadConfirmationResult::CANCELED, ui::SelectedFileInfo())));
+
+    TargetInfoAndDangerLevel target_info = RunDownloadTargetDeterminer(
+        test_download_dir().AppendASCII("sample.txt"), item.get());
+    EXPECT_EQ(download::DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+              target_info.target_info.interrupt_reason);
+    EXPECT_TRUE(target_info.target_info.target_path.empty());
+
+    EXPECT_CALL(*item, GetState())
+        .WillRepeatedly(Return(download::DownloadItem::CANCELLED));
+    item->NotifyObserversDownloadUpdated();
+  }
+#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+
+#if !BUILDFLAG(IS_ANDROID)
+  // 3. Benign counterpart: on an automatic retry / resumed unprompted download,
+  // an extension suggestion inside a valid subdirectory of Downloads succeeds
+  // without prompting.
+  {
+    std::unique_ptr<download::MockDownloadItem> item = CreateActiveDownloadItem(
+        3, {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+            DownloadFileType::NOT_DANGEROUS, "http://example.com/sample.txt",
+            "text/plain", FILE_PATH_LITERAL(""),
+            FILE_PATH_LITERAL("valid_subdir/sample.txt"),
+            DownloadItem::TARGET_DISPOSITION_OVERWRITE, EXPECT_CRDOWNLOAD});
+    ON_CALL(*item, GetLastReason())
+        .WillByDefault(Return(
+            download::
+                DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH));
+
+    base::FilePath valid_rel_path(FILE_PATH_LITERAL("valid_subdir/sample.txt"));
+    base::FilePath expected_valid_path =
+        GetPathInDownloadDir(FILE_PATH_LITERAL("valid_subdir/sample.txt"));
+
+    EXPECT_CALL(*delegate(), NotifyExtensions_(_, _, _))
+        .WillOnce(WithArg<2>(ScheduleCallback2(
+            valid_rel_path, DownloadPathReservationTracker::OVERWRITE)));
+    EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, _, true, _, _))
+        .WillOnce(reserve_real_path);
+    EXPECT_CALL(*delegate(), RequestConfirmation_(_, _, _, _)).Times(0);
+
+    TargetInfoAndDangerLevel target_info = RunDownloadTargetDeterminer(
+        test_download_dir().AppendASCII("sample.txt"), item.get());
+    EXPECT_EQ(expected_valid_path, target_info.target_info.target_path);
+    EXPECT_EQ(DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+              target_info.target_info.target_disposition);
+
+    EXPECT_CALL(*item, GetState())
+        .WillRepeatedly(Return(download::DownloadItem::COMPLETE));
+    item->NotifyObserversDownloadUpdated();
+  }
+#endif  // !BUILDFLAG(IS_ANDROID)
+}
+
 // Test that relative paths returned by extensions are always relative to the
 // default downloads path.
 TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsLocalFile) {
@@ -2400,6 +2670,7 @@ TEST_F(DownloadTargetDeterminerTest, InitialVirtualPathUnsafe) {
   RunTestCase(test_case, GetPathInDownloadDir(kInitialPath), item.get());
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Prompting behavior for resumed downloads is based on the last interrupt
 // reason. If the reason indicates that the target path may not be suitable for
 // the download (ACCESS_DENIED, NO_SPACE, etc..), then the user should be
@@ -2483,6 +2754,7 @@ TEST_F(DownloadTargetDeterminerTest, ResumedNoPrompt) {
     RunTestCase(test_case, GetPathInDownloadDir(kInitialPath), item.get());
   }
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Test that a forced download doesn't prompt, even if the interrupt reason
 // suggests that the target path may not be suitable for downloads.
@@ -2519,6 +2791,7 @@ TEST_F(DownloadTargetDeterminerTest, ResumedForcedDownload) {
   RunTestCase(test_case, GetPathInDownloadDir(kInitialPath), item.get());
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Prompting behavior for resumed downloads is based on the last interrupt
 // reason. If the reason indicates that the target path may not be suitable for
 // the download (ACCESS_DENIED, NO_SPACE, etc..), then the user should be
@@ -2718,6 +2991,7 @@ TEST_F(DownloadTargetDeterminerTest, IntermediateNameForResumed) {
       EXPECT_EQ(expected_intermediate_path, info.target_info.intermediate_path);
   }
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Test MIME type determination based on the target filename.
 TEST_F(DownloadTargetDeterminerTest, MIMETypeDetermination) {
@@ -2812,6 +3086,7 @@ TEST_F(DownloadTargetDeterminerTest, MIMETypeDetermination) {
   }
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Test that the mime type given by the server may determine the target file
 // extension.
 // The file extension is generated through mime type when:
@@ -2905,6 +3180,7 @@ TEST_F(DownloadTargetDeterminerTest, MimeTypeFileExtension) {
     RunTestCase(kTestCases[i].general, base::FilePath(), item.get());
   }
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Test that a user validated download won't be treated as dangerous.
 TEST_F(DownloadTargetDeterminerTest, ResumedWithUserValidatedDownload) {
@@ -3428,6 +3704,7 @@ TEST_F(DownloadTargetDeterminerTest, DetermineLocalPathReturnsContentUri) {
   EXPECT_EQ(info.target_info.target_path.value(), "content://media/123");
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST_F(DownloadTargetDeterminerTest,
        ContentUri_PreservesDisplayNameAndDangerLevel) {
   const DownloadTestCase kSaveAsTestCase = {
@@ -3489,6 +3766,7 @@ TEST_F(DownloadTargetDeterminerTest,
               info.target_info.danger_type);
   }
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 TEST_F(DownloadTargetDeterminerTest,
        ContentUri_BypassesDownloadPrefsSaveFilePath) {
@@ -3522,6 +3800,7 @@ TEST_F(DownloadTargetDeterminerTest,
   EXPECT_EQ(initial_save_dir, download_prefs()->SaveFilePath());
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 TEST_F(DownloadTargetDeterminerTest,
        ContentUri_EmptyDisplayNameFallsBackToGenerateFileName) {
   profile()->GetTestingPrefService()->SetInteger(
@@ -3560,6 +3839,7 @@ TEST_F(DownloadTargetDeterminerTest,
   EXPECT_EQ(download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
             info.target_info.danger_type);
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -3723,6 +4003,789 @@ TEST_F(DownloadTargetDeterminerDlpTest, PromptAlways_SafeAutomatic) {
                   _, GetPathInDownloadDir(FILE_PATH_LITERAL("automatic.txt")),
                   DownloadConfirmationReason::DLP_BLOCKED, _));
   RunTestCasesWithActiveItem(base::span_from_ref(kSafeAutomatic));
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest, DataUrlWithOpaqueInitiatorUsesTabUrl) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator = url::Origin();
+  GURL tab_url("https://example.com/page.html");
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(tab_url));
+
+  EXPECT_CALL(*mock_files_controller_,
+              ShouldPromptBeforeDownload(policy::DlpFileDestination(tab_url),
+                                         test_download_dir()))
+      .WillOnce(testing::Return(false));
+  EXPECT_CALL(*delegate(), RequestConfirmation_).Times(0);
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+
+  const DownloadTestCase kBlockedDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+  EXPECT_CALL(*mock_files_controller_,
+              ShouldPromptBeforeDownload(policy::DlpFileDestination(tab_url),
+                                         test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kBlockedDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       DataUrlWithAboutBlankTabAndNoPrecursorReturnsEmptyAndPrompts) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator = url::Origin();
+  GURL about_blank("about:blank");
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(about_blank));
+
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(item.get()).is_valid());
+  EXPECT_CALL(*mock_files_controller_, ShouldPromptBeforeDownload).Times(0);
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       DataUrlWithDataTabAndNoPrecursorReturnsEmptyAndPrompts) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator = url::Origin();
+  GURL data_tab("data:text/html,<h1>sensitive payload</h1>");
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(data_tab));
+
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(item.get()).is_valid());
+  EXPECT_CALL(*mock_files_controller_, ShouldPromptBeforeDownload).Times(0);
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       DataUrlWithAboutBlankTabAndPrecursorUsesPrecursorOrigin) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  const GURL kRestrictedOriginUrl("https://restricted.corp.example.com/");
+  std::optional<url::Origin> opaque_initiator =
+      url::Origin::Create(kRestrictedOriginUrl).DeriveNewOpaqueOrigin();
+  GURL about_blank("about:blank");
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(about_blank));
+
+  EXPECT_EQ(kRestrictedOriginUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(*mock_files_controller_,
+              ShouldPromptBeforeDownload(
+                  policy::DlpFileDestination(kRestrictedOriginUrl),
+                  test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       DataUrlWithFilesystemTabUnwrapsInnerOrigin) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator = url::Origin();
+  GURL filesystem_tab(
+      "filesystem:https://restricted.corp.example.com/temporary/page.html");
+  const GURL kExpectedOrigin("https://restricted.corp.example.com/");
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(filesystem_tab));
+
+  EXPECT_EQ(kExpectedOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(
+      *mock_files_controller_,
+      ShouldPromptBeforeDownload(policy::DlpFileDestination(kExpectedOrigin),
+                                 test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(
+    DownloadTargetDeterminerDlpTest,
+    DataUrlWithPrecursorPreservesSameOriginTabPathAndDistinguishesCrossOrigin) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  const GURL kRestrictedOriginUrl("https://restricted.corp.example.com/");
+  std::optional<url::Origin> opaque_initiator =
+      url::Origin::Create(kRestrictedOriginUrl).DeriveNewOpaqueOrigin();
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+
+  // Same-origin tab URL preserves the full path for path-based DLP rules.
+  GURL same_origin_tab("https://restricted.corp.example.com/secret/page.html");
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(same_origin_tab));
+  EXPECT_EQ(same_origin_tab,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(
+      *mock_files_controller_,
+      ShouldPromptBeforeDownload(policy::DlpFileDestination(same_origin_tab),
+                                 test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+
+  // Cross-origin embedding tab does not mask a restricted subframe's precursor.
+  GURL cross_origin_tab("https://safe.example.com/wrapper.html");
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(cross_origin_tab));
+  EXPECT_EQ(kRestrictedOriginUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(*mock_files_controller_,
+              ShouldPromptBeforeDownload(
+                  policy::DlpFileDestination(kRestrictedOriginUrl),
+                  test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       DataUrlWithNonOpaqueInitiatorPreservesSameOriginTabPath) {
+  SetupRulesManager();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  GURL empty_referrer;
+  const GURL kSameOriginTab(
+      "https://restricted.corp.example.com/secret/page.html");
+  std::optional<url::Origin> non_opaque_initiator =
+      url::Origin::Create(kSameOriginTab);
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(non_opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(kSameOriginTab));
+
+  EXPECT_EQ(kSameOriginTab,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(
+      *mock_files_controller_,
+      ShouldPromptBeforeDownload(policy::DlpFileDestination(kSameOriginTab),
+                                 test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kDataUrlTestCase, base::FilePath(), item.get());
+}
+
+TEST_F(DownloadTargetDeterminerDlpTest,
+       FilesystemUrlTakesPrecedenceOverCrossOriginInitiator) {
+  SetupRulesManager();
+
+  const DownloadTestCase kFilesystemTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "filesystem:https://restricted.corp.example.com/temporary/secret.txt",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("secret.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  SetPromptForDownload(false);
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kFilesystemTestCase);
+  GURL cross_origin_referrer("https://other.example.com/page.html");
+  std::optional<url::Origin> cross_origin_initiator =
+      url::Origin::Create(cross_origin_referrer);
+  const GURL kExpectedOrigin("https://restricted.corp.example.com/");
+  ON_CALL(*item, GetReferrerUrl())
+      .WillByDefault(ReturnRef(cross_origin_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(cross_origin_initiator));
+
+  EXPECT_EQ(kExpectedOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+  EXPECT_CALL(
+      *mock_files_controller_,
+      ShouldPromptBeforeDownload(policy::DlpFileDestination(kExpectedOrigin),
+                                 test_download_dir()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(*delegate(),
+              RequestConfirmation_(
+                  _, GetPathInDownloadDir(FILE_PATH_LITERAL("secret.txt")),
+                  DownloadConfirmationReason::DLP_BLOCKED, _));
+  RunTestCase(kFilesystemTestCase, base::FilePath(), item.get());
+}
+#endif
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlFromCrossOriginSubframePreservesSubframePath) {
+  const GURL kMainUrl("https://portal.example.com/wrapper.html");
+  const GURL kSubframeUrl(
+      "https://restricted.corp.example.com/secret/frame.html");
+  NavigateAndCommit(kMainUrl);
+  ASSERT_EQ(kMainUrl, main_rfh()->GetLastCommittedURL());
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      kSubframeUrl, subframe);
+  ASSERT_EQ(kSubframeUrl, subframe->GetLastCommittedURL());
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  content::DownloadItemUtils::AttachInfo(item.get(), profile(), web_contents(),
+                                         subframe->GetGlobalId());
+  ASSERT_EQ(subframe,
+            content::DownloadItemUtils::GetRenderFrameHost(item.get()));
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator =
+      url::Origin::Create(kSubframeUrl).DeriveNewOpaqueOrigin();
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(kMainUrl));
+
+  EXPECT_EQ(kSubframeUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+
+  // When the initiator's precursor does not match the subframe's origin, the
+  // cross-origin subframe URL is rejected in favor of a same-origin tab URL.
+  std::optional<url::Origin> main_precursor =
+      url::Origin::Create(kMainUrl).DeriveNewOpaqueOrigin();
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(main_precursor));
+  EXPECT_EQ(kMainUrl, DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlPrefersCommittedTabUrlOverPendingTabUrl) {
+  const GURL kCommittedUrl(
+      "https://restricted.corp.example.com/secret/page.html");
+  const GURL kPendingUrl(
+      "https://restricted.corp.example.com/public/page.html");
+  NavigateAndCommit(kCommittedUrl);
+  ASSERT_EQ(kCommittedUrl, web_contents()->GetLastCommittedURL());
+
+  // Attach and detach a child subframe so `GetRenderFrameHost()` is null while
+  // `GetWebContents()` remains non-null, forcing resolution through `tab_url`.
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  const content::GlobalRenderFrameHostId subframe_id = subframe->GetGlobalId();
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  content::DownloadItemUtils::AttachInfo(item.get(), profile(), web_contents(),
+                                         subframe_id);
+  content::RenderFrameHostTester::For(subframe)->Detach();
+  ASSERT_EQ(nullptr,
+            content::DownloadItemUtils::GetRenderFrameHost(item.get()));
+  ASSERT_EQ(web_contents(),
+            content::DownloadItemUtils::GetWebContents(item.get()));
+
+  GURL empty_referrer;
+  std::optional<url::Origin> opaque_initiator =
+      url::Origin::Create(kCommittedUrl).DeriveNewOpaqueOrigin();
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(opaque_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(kPendingUrl));
+
+  EXPECT_EQ(kCommittedUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlBlobSubframeFallsBackToSameOriginTabPath) {
+  const GURL kMainUrl("https://restricted.corp.example.com/secret/page.html");
+  const GURL kBlobSubframeUrl(
+      "blob:https://restricted.corp.example.com/12345678");
+  NavigateAndCommit(kMainUrl);
+  ASSERT_EQ(kMainUrl, main_rfh()->GetLastCommittedURL());
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      kBlobSubframeUrl, subframe);
+  ASSERT_EQ(kBlobSubframeUrl, subframe->GetLastCommittedURL());
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  content::DownloadItemUtils::AttachInfo(item.get(), profile(), web_contents(),
+                                         subframe->GetGlobalId());
+  ASSERT_EQ(subframe,
+            content::DownloadItemUtils::GetRenderFrameHost(item.get()));
+  GURL empty_referrer;
+  std::optional<url::Origin> blob_initiator =
+      url::Origin::Create(kBlobSubframeUrl);
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(blob_initiator));
+
+  // The origin-only `blob:` subframe URL does not mask the path-bearing
+  // same-origin tab URL.
+  EXPECT_EQ(kMainUrl, DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlReferrerAndBrowserNavigationPrecedence) {
+  const GURL kTabUrl("https://tab.example.com/secret/page.html");
+  const GURL kReferrerUrl("https://referrer.example.com/source/page.html");
+  const GURL kDataUrl("data:text/plain;base64,SGVsbG8=");
+  NavigateAndCommit(kTabUrl);
+  ASSERT_EQ(kTabUrl, main_rfh()->GetLastCommittedURL());
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  // Without `request_initiator`, an HTTP/S referrer takes precedence over the
+  // frame's committed origin (matching `BaseFile::GetEffectiveAuthorityURL`).
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  std::optional<url::Origin> no_initiator;
+  ON_CALL(*item, GetRequestInitiator()).WillByDefault(ReturnRef(no_initiator));
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(kReferrerUrl));
+  EXPECT_EQ(kReferrerUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+
+  // Browser-initiated navigation downloads (e.g. omnibox/bookmark `data:` URLs)
+  // without an initiator or HTTP/S referrer must not inherit the tab's
+  // previously committed document.
+  GURL empty_referrer;
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetDownloadSource())
+      .WillByDefault(Return(download::DownloadSource::NAVIGATION));
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(item.get()).is_valid());
+
+  // Non-navigation downloads without an initiator and without a referrer (e.g.
+  // `SaveFrameWithHeaders` on an HTTPS page where referrer is stripped) still
+  // recover the committed frame URL.
+  ON_CALL(*item, GetDownloadSource())
+      .WillByDefault(Return(download::DownloadSource::WEB_CONTENTS_API));
+  EXPECT_EQ(kTabUrl, DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+
+  // A present anonymous opaque initiator (e.g. `<canvas>` Save-As) recovers
+  // the committed frame's origin and full path.
+  std::optional<url::Origin> anonymous_opaque = url::Origin();
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(anonymous_opaque));
+  EXPECT_EQ(kTabUrl, DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
+
+  // When a present anonymous opaque initiator has no frame/tab authority, an
+  // HTTP/S referrer must NOT be trusted.
+  ::testing::NiceMock<download::MockDownloadItem> detached_item;
+  GURL empty_tab;
+  ON_CALL(detached_item, GetURL()).WillByDefault(ReturnRef(kDataUrl));
+  ON_CALL(detached_item, GetTabUrl()).WillByDefault(ReturnRef(empty_tab));
+  ON_CALL(detached_item, GetReferrerUrl())
+      .WillByDefault(ReturnRef(kReferrerUrl));
+  ON_CALL(detached_item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(anonymous_opaque));
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(&detached_item).is_valid());
+
+  // Non-HTTP/S referrers (e.g. `file:`) are ignored even without an initiator.
+  GURL file_referrer("file:///etc/passwd");
+  ON_CALL(detached_item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(no_initiator));
+  ON_CALL(detached_item, GetReferrerUrl())
+      .WillByDefault(ReturnRef(file_referrer));
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(&detached_item).is_valid());
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlFileOriginsPreserveRemoteHostAndLocalFile) {
+  const GURL kDataUrl("data:text/plain;base64,SGVsbG8=");
+  GURL empty_referrer;
+  GURL empty_tab;
+
+  // Direct `file://server/...`, `ftp://...`, and `blob:file://server/...` URLs.
+  ::testing::NiceMock<download::MockDownloadItem> direct_item;
+  std::optional<url::Origin> no_initiator;
+  ON_CALL(direct_item, GetReferrerUrl())
+      .WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(direct_item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(no_initiator));
+  ON_CALL(direct_item, GetTabUrl()).WillByDefault(ReturnRef(empty_tab));
+
+  const GURL kRemoteFileUrl("file://server/share/doc.txt");
+  ON_CALL(direct_item, GetURL()).WillByDefault(ReturnRef(kRemoteFileUrl));
+  EXPECT_EQ(kRemoteFileUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+
+  const GURL kFtpUrl("ftp://files.example.com/archive.bin");
+  ON_CALL(direct_item, GetURL()).WillByDefault(ReturnRef(kFtpUrl));
+  EXPECT_EQ(kFtpUrl,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+
+  const GURL kBlobRemoteFileUrl("blob:file://server/1234");
+  ON_CALL(direct_item, GetURL()).WillByDefault(ReturnRef(kBlobRemoteFileUrl));
+  EXPECT_EQ(GURL("file://server/"),
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+
+  // A local `file://` precursor on `about:blank` resolves to `file:///`.
+  GURL about_blank("about:blank");
+  std::optional<url::Origin> local_file_precursor =
+      url::Origin::Create(GURL("file:///home/user/page.html"))
+          .DeriveNewOpaqueOrigin();
+  ON_CALL(direct_item, GetURL()).WillByDefault(ReturnRef(kDataUrl));
+  ON_CALL(direct_item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(local_file_precursor));
+  ON_CALL(direct_item, GetTabUrl()).WillByDefault(ReturnRef(about_blank));
+  EXPECT_EQ(GURL("file:///"),
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+
+  // A non-opaque `file://server/share/page.html` initiator preserves its
+  // remote host and does NOT falsely match a local `file:///local/other.html`
+  // tab URL.
+  const GURL kRemoteFilePage("file://server/share/page.html");
+  const GURL kLocalFileTab("file:///local/other.html");
+  std::optional<url::Origin> remote_file_initiator =
+      url::Origin::Create(kRemoteFilePage);
+  ON_CALL(direct_item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(remote_file_initiator));
+  ON_CALL(direct_item, GetTabUrl()).WillByDefault(ReturnRef(kLocalFileTab));
+  EXPECT_EQ(GURL("file://server/"),
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+
+  // When the tab itself is on `file://server/...`, the full remote path is
+  // preserved.
+  ON_CALL(direct_item, GetTabUrl()).WillByDefault(ReturnRef(kRemoteFilePage));
+  EXPECT_EQ(kRemoteFilePage,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&direct_item));
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlBlobStep1NullAndPrimaryMainFrameOrigin) {
+  EXPECT_FALSE(
+      DownloadFilePicker::GetEffectiveAuthorityURL(nullptr).is_valid());
+
+  GURL empty_referrer;
+  GURL empty_tab;
+  ::testing::NiceMock<download::MockDownloadItem> item;
+  ON_CALL(item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(item, GetTabUrl()).WillByDefault(ReturnRef(empty_tab));
+
+  // Step 1: `blob:https://...` takes precedence over a cross-origin initiator.
+  const GURL kBlobHttpsUrl("blob:https://restricted.corp.example.com/1234");
+  const GURL kExpectedOrigin("https://restricted.corp.example.com/");
+  std::optional<url::Origin> cross_origin_initiator =
+      url::Origin::Create(GURL("https://other.example.com/"));
+  ON_CALL(item, GetURL()).WillByDefault(ReturnRef(kBlobHttpsUrl));
+  ON_CALL(item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(cross_origin_initiator));
+  EXPECT_EQ(kExpectedOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&item));
+
+  // Step 1 -> Step 4: opaque `blob:null/...` falls through to the initiator
+  // precursor (and returns empty when no authority exists).
+  const GURL kBlobNullUrl("blob:null/1234");
+  std::optional<url::Origin> restricted_precursor =
+      url::Origin::Create(kExpectedOrigin).DeriveNewOpaqueOrigin();
+  ON_CALL(item, GetURL()).WillByDefault(ReturnRef(kBlobNullUrl));
+  ON_CALL(item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(restricted_precursor));
+  EXPECT_EQ(kExpectedOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&item));
+
+  std::optional<url::Origin> anonymous_opaque = url::Origin();
+  ON_CALL(item, GetRequestInitiator())
+      .WillByDefault(ReturnRef(anonymous_opaque));
+  EXPECT_FALSE(DownloadFilePicker::GetEffectiveAuthorityURL(&item).is_valid());
+
+  // Step 6: when an `about:blank` tab inherits an authority origin on the
+  // primary main frame and the initiating subframe is detached
+  // (`render_frame_host == null`), Step 6 recovers the primary main frame's
+  // inherited authority origin.
+  const GURL kOriginTabUrl("https://restricted.corp.example.com/page.html");
+  const GURL kAboutBlankUrl("about:blank");
+  NavigateAndCommit(kOriginTabUrl);
+  ASSERT_EQ(kOriginTabUrl, main_rfh()->GetLastCommittedURL());
+  content::NavigationSimulator::NavigateAndCommitFromDocument(kAboutBlankUrl,
+                                                              main_rfh());
+  ASSERT_EQ(kAboutBlankUrl, main_rfh()->GetLastCommittedURL());
+  ASSERT_EQ(url::Origin::Create(kOriginTabUrl),
+            main_rfh()->GetLastCommittedOrigin());
+
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  const content::GlobalRenderFrameHostId subframe_id = subframe->GetGlobalId();
+  const GURL kDataDownloadUrl("data:text/plain;base64,SGVsbG8=");
+  ON_CALL(item, GetURL()).WillByDefault(ReturnRef(kDataDownloadUrl));
+  content::DownloadItemUtils::AttachInfo(&item, profile(), web_contents(),
+                                         subframe_id);
+  content::RenderFrameHostTester::For(subframe)->Detach();
+  ASSERT_EQ(nullptr, content::DownloadItemUtils::GetRenderFrameHost(&item));
+  ASSERT_EQ(web_contents(), content::DownloadItemUtils::GetWebContents(&item));
+
+  EXPECT_EQ(kExpectedOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(&item));
+}
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+TEST_F(DownloadTargetDeterminerTest,
+       EffectiveAuthorityUrlFromBlobExtensionSubframe) {
+  constexpr char kExtId[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  scoped_refptr<const extensions::Extension> extension =
+      extensions::ExtensionBuilder("test").SetID(kExtId).Build();
+  extensions::ExtensionRegistry* registry =
+      extensions::ExtensionRegistry::Get(profile());
+  registry->AddEnabled(extension);
+  extensions::RendererStartupHelperFactory::GetForBrowserContext(profile())
+      ->OnExtensionLoaded(*extension);
+
+  const GURL kExtPageUrl(
+      "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/page.html");
+  const GURL kBlobExtUrl(
+      "blob:chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1234");
+  const GURL kExpectedExtOrigin(
+      "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/");
+  NavigateAndCommit(kExtPageUrl);
+  ASSERT_EQ(kExtPageUrl, main_rfh()->GetLastCommittedURL());
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(main_rfh())->AppendChild("subframe");
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      kBlobExtUrl, subframe);
+  ASSERT_EQ(kBlobExtUrl, subframe->GetLastCommittedURL());
+
+  const DownloadTestCase kDataUrlTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "data:text/plain;base64,SGVsbG8=",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("download.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kDataUrlTestCase);
+  content::DownloadItemUtils::AttachInfo(item.get(), profile(), web_contents(),
+                                         subframe->GetGlobalId());
+  ASSERT_EQ(subframe,
+            content::DownloadItemUtils::GetRenderFrameHost(item.get()));
+  GURL empty_referrer;
+  GURL empty_tab;
+  std::optional<url::Origin> ext_initiator = url::Origin::Create(kBlobExtUrl);
+  ON_CALL(*item, GetReferrerUrl()).WillByDefault(ReturnRef(empty_referrer));
+  ON_CALL(*item, GetRequestInitiator()).WillByDefault(ReturnRef(ext_initiator));
+  ON_CALL(*item, GetTabUrl()).WillByDefault(ReturnRef(empty_tab));
+
+  // `tab_url` is unsupported (`chrome-extension://...`) and `initiator_url` is
+  // unsupported, so only Step 5 (`frame_url`) resolves the `blob:` extension
+  // subframe origin.
+  EXPECT_EQ(kExpectedExtOrigin,
+            DownloadFilePicker::GetEffectiveAuthorityURL(item.get()));
 }
 #endif
 

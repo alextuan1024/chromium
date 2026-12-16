@@ -6,6 +6,7 @@
 #define CONTENT_BROWSER_MEDIA_CDM_REGISTRY_IMPL_H_
 
 #include <set>
+#include <string>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -61,11 +62,16 @@ class CONTENT_EXPORT CdmRegistryImpl : public CdmRegistry,
   std::unique_ptr<CdmInfo> GetCdmInfo(const std::string& key_system,
                                       CdmInfo::Robustness robustness) const;
 
-  // Observes key system capabilities updates. Capabilities still being lazily
-  // initialized are reported with CdmCapabilityQueryStatus::kPending, and `cb`
-  // is called again once they are finalized. The `cb` is always called on the
-  // original thread this function was called on. If
-  // `allow_hw_secure_capability_check` is true, then `this` is allowed to check
+  // Observes key system capabilities updates. `cb` is called with the current
+  // capabilities and again whenever they change, always on the original thread
+  // this function was called on:
+  // - Capabilities that do not need lazy initialization (e.g. software secure
+  //   CDMs with known capabilities) are reported immediately, even if their key
+  //   system has not been requested.
+  // - Capabilities that need lazy initialization are reported with
+  //   CdmCapabilityQueryStatus::kPending until their key system is requested
+  //   via RequestKeySystemCapabilities() and initialization finishes.
+  // If `allow_hw_secure_capability_check` is true, `this` is allowed to check
   // capability for hardware secure key systems.
   //
   // Returns a `base::CallbackListSubscription` which is owned by the caller. If
@@ -73,6 +79,16 @@ class CONTENT_EXPORT CdmRegistryImpl : public CdmRegistry,
   base::CallbackListSubscription ObserveKeySystemCapabilities(
       bool allow_hw_secure_capability_check,
       KeySystemCapabilitiesUpdateCB cb);
+
+  // Called when `key_system` is queried, e.g. by a page that calls
+  // requestMediaKeySystemAccess(). Starts the lazy initialization of the
+  // registered key systems that match `key_system` (which may be a sub key
+  // system), for all robustness levels. Observers are notified when the results
+  // are ready. If there is no observer yet, the lazy initialization starts when
+  // the first one is added. Requesting the same key system again does nothing.
+  // `key_system` may come from a renderer, so strings that match no registered
+  // CDM are ignored.
+  void RequestKeySystemCapabilities(const std::string& key_system);
 
  private:
   // Make the test a friend class so it could create CdmRegistryImpl directly,
@@ -88,14 +104,17 @@ class CONTENT_EXPORT CdmRegistryImpl : public CdmRegistry,
   // lazily initialized (in which case Status::kUninitialized is returned).
   std::pair<std::optional<media::CdmCapability>, CdmInfo::Status> GetCapability(
       const std::string& key_system,
-      CdmInfo::Robustness robustness);
+      CdmInfo::Robustness robustness) const;
 
-  // Returns the capability for `key_system` with robustness `robustness`, or
-  // `kPending` if lazy initialization is still in progress, or `kUnknown` if
-  // finalized without a capability. Also reports UMA once finalized.
+  // Returns the capability for `key_system` with robustness `robustness`,
+  // `kPending` if lazy initialization is allowed and either has not started yet
+  // or is in progress, or `kUnknown` if no capability is supported.
   media::CdmCapabilityOrStatus GetCapabilityOrStatus(
       const std::string& key_system,
-      CdmInfo::Robustness robustness);
+      CdmInfo::Robustness robustness) const;
+
+  // Returns whether capability checks are allowed for `robustness`.
+  bool IsCapabilityCheckAllowed(CdmInfo::Robustness robustness) const;
 
   // Attempts to finalize KeySystemCapabilities. May lazy initialize CDM
   // capabilities asynchronously if needed.
@@ -143,7 +162,14 @@ class CONTENT_EXPORT CdmRegistryImpl : public CdmRegistry,
   absl::flat_hash_set<std::string> GetSupportedKeySystems() const;
 
   // Returns the capabailities for all registered key systems.
-  KeySystemCapabilities GetKeySystemCapabilities();
+  KeySystemCapabilities GetKeySystemCapabilities() const;
+
+  // Reports the UMA for the `robustness` capability of `key_system` if it is
+  // final. Called when `key_system` is first requested, and when its lazy
+  // initialization finishes, which only starts after that request. Each
+  // happens at most once per key system and robustness.
+  void ReportCapabilityUMA(const std::string& key_system,
+                           CdmInfo::Robustness robustness) const;
 
   // Sets callbacks to query for secure capability for testing.
   using CapabilityCB =
@@ -164,6 +190,11 @@ class CONTENT_EXPORT CdmRegistryImpl : public CdmRegistry,
   // Key system and robustness pairs pending CdmCapability lazy initialization.
   std::set<std::pair<std::string, CdmInfo::Robustness>>
       pending_lazy_initializations_;
+
+  // Registered key systems requested via RequestKeySystemCapabilities(). Lazy
+  // initialization only starts for these. Never cleared: the capabilities are
+  // shared by all observers.
+  absl::flat_hash_set<std::string> requested_key_systems_;
 
   // Callback for testing to avoid device dependency.
   CapabilityCB capability_cb_for_testing_;

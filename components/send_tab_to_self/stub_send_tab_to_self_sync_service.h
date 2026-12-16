@@ -9,12 +9,12 @@
 #include <optional>
 
 #include "base/memory/weak_ptr.h"
+#include "base/types/optional_ref.h"
 #include "components/send_tab_to_self/entry_point_display_reason.h"
 #include "components/send_tab_to_self/fake_send_tab_to_self_model.h"
 #include "components/send_tab_to_self/send_tab_to_self_sync_service.h"
 #include "components/sync/test/fake_data_type_controller_delegate.h"
-
-class GURL;
+#include "url/gurl.h"
 
 namespace send_tab_to_self {
 
@@ -30,7 +30,7 @@ class StubSendTabToSelfSyncService : public SendTabToSelfSyncService {
 
   // SendTabToSelfSyncService:
   std::optional<EntryPointDisplayReason> GetEntryPointDisplayReason(
-      const GURL& url_to_share) override;
+      base::optional_ref<const GURL> url_to_share) override;
   SendTabToSelfModel* GetSendTabToSelfModel() override;
   base::WeakPtr<syncer::DataTypeControllerDelegate> GetControllerDelegate()
       override;
@@ -40,12 +40,18 @@ class StubSendTabToSelfSyncService : public SendTabToSelfSyncService {
 
   FakeSendTabToSelfModel* GetFakeSendTabToSelfModel();
 
+  // Returns the URL passed to the last `GetEntryPointDisplayReason()` call.
+  const std::optional<GURL>& last_url_to_share() const {
+    return last_url_to_share_;
+  }
+
  private:
   void UpdateTargetDevicesForDisplayReason();
 
   FakeSendTabToSelfModel model_;
   syncer::FakeDataTypeControllerDelegate fake_delegate_;
   std::optional<EntryPointDisplayReason> entry_point_display_reason_;
+  std::optional<GURL> last_url_to_share_;
 };
 
 }  // namespace send_tab_to_self

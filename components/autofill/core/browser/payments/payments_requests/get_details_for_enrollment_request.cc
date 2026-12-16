@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/notreached.h"
@@ -60,7 +61,7 @@ std::string GetDetailsForEnrollmentRequest::GetRequestContent() {
   base::DictValue request_dict;
 
   base::DictValue context;
-  context.Set("language_code", request_details_.app_locale);
+  context.Set("language_code", request_details_.app_locale.tag_string());
   int billable_service_number = 0;
   switch (request_details_.source) {
     case VirtualCardEnrollmentSource::kUpstream:
@@ -125,9 +126,8 @@ void GetDetailsForEnrollmentRequest::ParseResponse(
                             /*escape_apostrophes=*/true);
   }
 
-  const auto* context_token = response.FindString("context_token");
   response_details_.vcn_context_token =
-      context_token ? *context_token : std::string();
+      response.FindStr("context_token").value_or("");
 }
 
 bool GetDetailsForEnrollmentRequest::IsResponseComplete() {

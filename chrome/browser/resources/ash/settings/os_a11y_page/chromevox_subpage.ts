@@ -11,7 +11,6 @@
 import 'chrome://resources/ash/common/cr_elements/localized_link/localized_link.js';
 import 'chrome://resources/ash/common/cr_elements/cr_shared_vars.css.js';
 import '../settings_shared.css.js';
-import './ax_annotations_section.js';
 import './bluetooth_braille_display_ui.js';
 
 import type {BrailleTable} from 'chrome://resources/ash/common/accessibility/braille_table.js';
@@ -19,10 +18,10 @@ import {JP_BRAILLE_TENJI_TABLE} from 'chrome://resources/ash/common/accessibilit
 import type {CrInputElement} from 'chrome://resources/ash/common/cr_elements/cr_input/cr_input.js';
 import {I18nMixin} from 'chrome://resources/ash/common/cr_elements/i18n_mixin.js';
 import {WebUiListenerMixin} from 'chrome://resources/ash/common/cr_elements/web_ui_listener_mixin.js';
+import {assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js';
 
-import {assertExhaustive} from '../assert_extras.js';
 import {DeepLinkingMixin} from '../common/deep_linking_mixin.js';
 import {RouteOriginMixin} from '../common/route_origin_mixin.js';
 import type {DropdownMenuOptionList, SettingsDropdownMenuElement} from '../controls/settings_dropdown_menu.js';
@@ -318,12 +317,6 @@ export class SettingsChromeVoxSubpageElement extends
         },
       },
 
-      mainNodeAnnotationsFeatureEnabled_: {
-        type: String,
-        value: loadTimeData.getBoolean('mainNodeAnnotationsEnabled'),
-        readOnly: true,
-      },
-
       japaneseBrailleEnabled_: {
         type: String,
         value: loadTimeData.getBoolean('japaneseBrailleEnabled'),
@@ -361,7 +354,6 @@ export class SettingsChromeVoxSubpageElement extends
   declare private brailleTables_: BrailleTable[];
   declare private developerOptionsExpanded_: boolean;
   declare private readonly eventStreamFilters_: string[];
-  declare private readonly mainNodeAnnotationsFeatureEnabled_: boolean;
   declare private readonly japaneseBrailleEnabled_: boolean;
 
   // Regular expressions that will match against a voice name if it contains a
@@ -700,7 +692,7 @@ export class SettingsChromeVoxSubpageElement extends
         brailleTable = this.getPref(BRAILLE_TABLE_8_PREF_KEY).value;
         break;
       default:
-        assertExhaustive(brailleTableType);
+        assertNotReachedCase(brailleTableType);
     }
     this.setPrefValue(BRAILLE_TABLE_PREF_KEY, brailleTable);
   }
@@ -720,7 +712,7 @@ export class SettingsChromeVoxSubpageElement extends
         this.setPrefValue(BRAILLE_TABLE_8_PREF_KEY, brailleTable);
         break;
       default:
-        assertExhaustive(brailleTableType);
+        assertNotReachedCase(brailleTableType);
     }
   }
 }

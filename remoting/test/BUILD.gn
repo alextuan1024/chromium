@@ -4,6 +4,22 @@
 
 import("//remoting/remoting_options.gni")
 
+static_library("benchmark_profiler") {
+  testonly = true
+
+  sources = [
+    "benchmark_profiler.cc",
+    "benchmark_profiler.h",
+  ]
+
+  configs += [ "//build/config/compiler:wexit_time_destructors" ]
+
+  public_deps = [
+    "//base",
+    "//remoting/base:perfetto_tracing",
+  ]
+}
+
 static_library("test_support") {
   testonly = true
 
@@ -64,9 +80,67 @@ static_library("test_support") {
     "//third_party/abseil-cpp:absl",
   ]
 
+  if (enable_remoting_host) {
+    sources += [
+      "video_pipeline_client_components.cc",
+      "video_pipeline_client_components.h",
+      "video_pipeline_runner.cc",
+      "video_pipeline_runner.h",
+      "video_pipeline_telemetry.cc",
+      "video_pipeline_telemetry.h",
+    ]
+
+    deps += [
+      "//base/test:test_support",
+      "//remoting/protocol:test_support",
+    ]
+  }
+
   # TODO(crbug.com/40031409): Fix code that adds exit-time destructors and
   # enable the diagnostic by removing this line.
   configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+}
+
+source_set("video_benchmark_config") {
+  testonly = true
+
+  sources = [
+    "video_benchmark_config.cc",
+    "video_benchmark_config.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//remoting/codec:encoder",
+    "//third_party/webrtc_overrides:webrtc_component",
+  ]
+}
+
+if (enable_remoting_host) {
+  source_set("unit_tests") {
+    testonly = true
+
+    sources = [
+      "benchmark_profiler_unittest.cc",
+      "video_benchmark_config_unittest.cc",
+      "video_pipeline_client_components_unittest.cc",
+      "video_pipeline_runner_unittest.cc",
+      "video_pipeline_telemetry_unittest.cc",
+    ]
+
+    deps = [
+      ":benchmark_profiler",
+      ":test_support",
+      ":video_benchmark_config",
+      "//base",
+      "//base/test:test_support",
+      "//remoting/protocol",
+      "//remoting/test/frame_generator:unit_tests",
+      "//testing/gmock",
+      "//testing/gtest",
+      "//third_party/webrtc_overrides:webrtc_component",
+    ]
+  }
 }
 
 if (enable_remoting_host && !is_android && !is_chromeos) {

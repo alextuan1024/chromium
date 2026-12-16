@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="lt">
+<translation id="1074351264807130949">„Gemini“ naršyklėje „Chrome“ naudoja automatinį naršymą, kad veiktų jūsų skirtukuose ir padėtų atlikti užduotis, pvz., rezervuoti susitikimus, kurti pirkinių krepšelius ir kt. Jis rodo atliekamus veiksmus ir bando gauti patvirtinimą prieš atlikdamas neskelbtinus veiksmus. Galite bet kada sustabdyti arba perimti atliekamus veiksmus.</translation>
 <translation id="1076643793026027628">„Chrome“ automatiškai atidaro „YouTube“ inkognito nuorodas inkognito režimu.</translation>
 <translation id="1081114897601629648">Toliau nurodyti slaptažodžiai nebuvo importuoti į „Google“ slaptažodžių tvarkyklę, nes jie neatitinka reikalavimų.</translation>
 <translation id="1086486568852410168">Paieška naudojant „Google Lens“</translation>
@@ -138,9 +139,11 @@ Naujų žymių negalima išsaugoti paskyroje, kol ištrinsite kai kurias žymes.
 <translation id="384394811301901750">„Google Chrome“ šiuo metu negali naudoti fotoaparato</translation>
 <translation id="3863841106411295595">Pridedami įvesti URL prie skaitymo sąrašo naršyklėje „Chrome“.</translation>
 <translation id="3878515067127964393">Venkite kopijavimo. Nustatykite „Chrome“ kaip numatytąją „iOS“ naršyklę.</translation>
+<translation id="3894841891831283994">Išbandykite „Gemini“ naršyklėje „Chrome“</translation>
 <translation id="3901001113120561395">Išnaudokite visas „Chrome“ galimybes.</translation>
 <translation id="3913386780052199712">Prisijungta prie „Chrome“</translation>
 <translation id="3913747277937572860">Nustatykite „Chrome“ kaip numatytąją naršyklę ir automatiškai atidarykite žiniatinklio turinį.</translation>
+<translation id="3921132130819999051">Leiskite „Chrome“ naršyti už jus</translation>
 <translation id="3984746313391923992">Jūsų organizacija reikalauja likti atsijungus nuo „Chrome“.</translation>
 <translation id="3988789688219830639">„Google Chrome“ nepasiekia nuotraukų ar vaizdo įr. Įgal. prieigą apsil. „iOS“ nustatymai“ &gt; „Privatumas“ &gt; „Nuotraukos“.</translation>
 <translation id="4064699917955374540">Jei norite naudoti ir išsaugoti „Chrome“ duomenis „Google“ paskyroje, patvirtinkite savo tapatybę.</translation>
@@ -162,6 +165,7 @@ Naujų žymių negalima išsaugoti paskyroje, kol ištrinsite kai kurias žymes.
 <translation id="4647910807533196601">Atidaryti naujausią skirtuką naršyklėje „Chrome“</translation>
 <translation id="4693084815234024320">Naudojate „Chrome“ inkognito režimą</translation>
 <translation id="4713740144985377441">Grįžkite į „Chrome“, kad įkeltumėte failą</translation>
+<translation id="472030797110265740">„Gemini“ naršyklėje „Chrome“ naudoja automatinį naršymą, kad veiktų jūsų skirtukuose ir atliktų jūsų pateiktas užduotis. <ph name="BEGIN_LINK" />Sužinokite daugiau<ph name="END_LINK" /></translation>
 <translation id="4724297637870447613">„Chrome“ naudojimas visuose įrenginiuose</translation>
 <translation id="4733290155432110050">Pereikite tiesiai į „Chrome“</translation>
 <translation id="4738647308035481133">„Google Chrome“ puslapis</translation>
@@ -243,6 +247,7 @@ Pabandykite palaukti kelias minutes prieš perjungdami paskyras. Jei dabar perju
 <translation id="6373751563207403289">Saugos patikra padeda apsisaugoti nuo duomenų saugos pažeidimų, nesaugių svetainių ir kt. Gaukite įspėjimus apie bet kokias privatumo ar saugos problemas, kurias „Chrome“ aptinka.</translation>
 <translation id="6389317667633680932">Peržiūrėkite naujas funkcijas, kad galėtumėte išnaudoti visas „Chrome“ galimybes.</translation>
 <translation id="6427126399757991875">Jūsų organizacija konfigūruoja „Chrome“...</translation>
+<translation id="6453685805545451386">Atlikite užduotis naudodami „Chrome“ automatinį naršymą</translation>
 <translation id="6481963882741794338">Susiekite „Chrome“ ir kitas „Google“ paslaugas, kad būtų galima suasmeninti ir kitais tikslais</translation>
 <translation id="6484712497741564393">Prisijungta kaip <ph name="EMAIL" />.
 
@@ -372,7 +377,6 @@ Duomenys užšifruoti naudojant slaptafrazę <ph name="TIME" />. Įveskite ją, 
 <translation id="8610372330814566250">Naudokite „Safari“ slaptažodžius, istoriją, žymes ir kredito korteles naršyklėje „Chrome“</translation>
 <translation id="8630122478628016441">Įjunkite parinktį „Užrakinti inkognito skirtukus uždarius „Chrome“.</translation>
 <translation id="8673726683583791503">Apsipirkimas naudojant „Google Lens“</translation>
-<translation id="869525545193934083">Vaizdo įrašas, kaip nustatyti „Chrome“ kaip numatytąją naršyklę, viso ekrano režimu: atidarykite „Chrome“ nustatymus sistemoje „iOS“, palieskite „Numatytosios naršyklės programa“ ir pasirinkite „Chrome“.</translation>
 <translation id="8765470054473112089">Kai įvedate tekstą adreso juostoje ar paieškos laukelyje, „Chrome“ siunčia tai, ką įvedate, į numatytąjį paieškos variklį, kad gautų geresnių pasiūlymų. Ši funkcija inkognito režimu išjungta.</translation>
 <translation id="8772179140489533211">Rodomi raginimai prisijungti prie „Chrome“.</translation>
 <translation id="8788269841521769222">Jums nereikia prisiminti šio slaptažodžio. Jis bus išsaugotas „Google“ slaptažodžių tvarkytuvėje kaip priskirtas el. pašto adresui <ph name="EMAIL" /></translation>

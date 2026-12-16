@@ -9,6 +9,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/metrics_hashes.h"
@@ -29,7 +30,11 @@ namespace {
 
 constexpr char kDefaultSourceName[] = "en-US";
 constexpr char kDefaultTargetName[] = "de-DE";
+constexpr base::i18n::LanguageTag kDefaultTargetTag =
+    base::i18n::GetKnownLanguageTag(kDefaultTargetName);
 constexpr char kIdeographicLanguage[] = "ja-JP";
+constexpr base::i18n::LanguageTag kIdeographicLanguageTag =
+    base::i18n::GetKnownLanguageTag(kIdeographicLanguage);
 constexpr char kInvalidLanguageName[] = "_";
 constexpr char kTranscriptionFull[] =
     "The red fox jumped over the lazy brown dog. Hello there!";
@@ -63,8 +68,9 @@ class BabelOrcaCaptionTranslatorTest : public testing::Test {
     // In tests below we are emulating calls to translate in
     // mid session, so here we inject some default values so
     // that we record the switching metrics correctly.
-    caption_translator_->SetDefaultLanguagesForTesting(kDefaultSourceName,
-                                                       kDefaultSourceName);
+    caption_translator_->SetDefaultLanguagesForTesting(
+        kDefaultSourceName,
+        base::i18n::GetKnownLanguageTag(kDefaultSourceName));
   }
 
   std::unique_ptr<BabelOrcaCaptionTranslator> caption_translator_;
@@ -79,7 +85,8 @@ TEST_F(BabelOrcaCaptionTranslatorTest, NoCallbackNoOp) {
   BabelOrcaCaptionTranslator::OnTranslationCallback null_callback;
   caption_translator_->Translate(
       media::SpeechRecognitionResult(kTranscriptionFull, false),
-      std::move(null_callback), kDefaultSourceName, kDefaultSourceName);
+      std::move(null_callback), kDefaultSourceName,
+      base::i18n::GetKnownLanguageTag(kDefaultSourceName));
   EXPECT_EQ(translation_dispatcher_->GetNumGetTranslationCalls(), 0);
 }
 
@@ -95,24 +102,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, FailsIfSourceIsNotValid) {
           [&translation_result](const media::SpeechRecognitionResult& result) {
             translation_result = result.transcription;
           }),
-      kInvalidLanguageName, kDefaultTargetName);
-  EXPECT_EQ(translation_result, kTranscriptionFull);
-  EXPECT_EQ(translation_dispatcher_->GetNumGetTranslationCalls(), 0);
-}
-
-TEST_F(BabelOrcaCaptionTranslatorTest, FailsIfTargetNotValid) {
-  translation_dispatcher_->InjectTranslationResult(kTranslationResult);
-  std::string translation_result;
-
-  // Expect this call to do nothing because the language string should not
-  // be valid.
-  caption_translator_->Translate(
-      media::SpeechRecognitionResult(kTranscriptionFull, false),
-      base::BindLambdaForTesting(
-          [&translation_result](const media::SpeechRecognitionResult& result) {
-            translation_result = result.transcription;
-          }),
-      kDefaultSourceName, kInvalidLanguageName);
+      kInvalidLanguageName, kDefaultTargetTag);
   EXPECT_EQ(translation_result, kTranscriptionFull);
   EXPECT_EQ(translation_dispatcher_->GetNumGetTranslationCalls(), 0);
 }
@@ -130,7 +120,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest,
           [&translation_result](const media::SpeechRecognitionResult& result) {
             translation_result = result.transcription;
           }),
-      kDefaultTargetName, kDefaultTargetName);
+      kDefaultTargetName, kDefaultTargetTag);
 
   EXPECT_EQ(translation_result, kTranscriptionFull);
   histograms.ExpectTotalCount(boca::kBocaBabelorcaTargetLanguage, 0);
@@ -152,7 +142,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, NoCacheTranslationNotFinal) {
           [&translation_result](const media::SpeechRecognitionResult& result) {
             translation_result = result.transcription;
           }),
-      kIdeographicLanguage, kDefaultTargetName);
+      kIdeographicLanguage, kDefaultTargetTag);
 
   EXPECT_EQ(translation_result, kTranslationResult);
   histograms.ExpectTotalCount(boca::kBocaBabelorcaTargetLanguage, 1);
@@ -175,7 +165,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, NoCacheTranslationFinal) {
           [&translation_result](const media::SpeechRecognitionResult& result) {
             translation_result = result.transcription;
           }),
-      kIdeographicLanguage, kDefaultTargetName);
+      kIdeographicLanguage, kDefaultTargetTag);
 
   // Final translations with no caching have a space appended to the
   // end of the result, see
@@ -210,7 +200,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, CachingTranslationNoWorkNeeded) {
               const media::SpeechRecognitionResult& result) {
             first_translation_result = result.transcription;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
   EXPECT_EQ(first_translation_result, kTranslationResult);
 
   // Change the injected translation result to ensure we're retrieving
@@ -223,7 +213,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, CachingTranslationNoWorkNeeded) {
               const media::SpeechRecognitionResult& result) {
             second_translation_result = result.transcription;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
   // Since we only passed the first sentence, we only expect to get the
   // first sentence back.
   EXPECT_EQ(second_translation_result, kTranslationResultFirstSentence);
@@ -255,7 +245,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, CachingTranslationClearsCache) {
               const media::SpeechRecognitionResult& result) {
             first_translation_result = result.transcription;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
   EXPECT_EQ(first_translation_result, kTranslationResult);
 
   translation_dispatcher_->InjectTranslationResult(kOtherTranslationResult);
@@ -266,7 +256,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, CachingTranslationClearsCache) {
               const media::SpeechRecognitionResult& result) {
             second_translation_result = result.transcription;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
   EXPECT_EQ(second_translation_result, kOtherTranslationResult);
 
   histograms.ExpectTotalCount(boca::kBocaBabelorcaTargetLanguage, 1);
@@ -298,7 +288,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest,
           [&translation_result](const media::SpeechRecognitionResult& result) {
             translation_result = result.transcription;
           }),
-      kIdeographicLanguage, kDefaultTargetName);
+      kIdeographicLanguage, kDefaultTargetTag);
 
   histograms.ExpectTotalCount(boca::kBocaBabelorcaTargetLanguage, 0);
   histograms.ExpectBucketCount(boca::kBocaBabelorcaTargetLanguage,
@@ -335,7 +325,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&first_dispatch_handled](const media::SpeechRecognitionResult&) {
             first_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   translation_dispatcher_->SetDispatchHandler(base::BindLambdaForTesting(
       [&second_bound_dispatch](base::OnceCallback<void()> callback) {
@@ -348,7 +338,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&second_dispatch_handled](const media::SpeechRecognitionResult&) {
             second_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   // We expect that these dispatches are bound, as they should both
   // have skipped the queue since they're int he current segment.
@@ -367,7 +357,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&third_dispatch_handled](const media::SpeechRecognitionResult&) {
             third_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   // we expect the third dispatch to be bound immediately.
   ASSERT_FALSE(third_bound_dispatch.is_null());
@@ -388,7 +378,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&fourth_dispatch_handled](const media::SpeechRecognitionResult&) {
             fourth_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   caption_translator_->Translate(
       media::SpeechRecognitionResult(kTranscriptionPartialWithMore,
@@ -399,7 +389,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
             // handled.
             fifth_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   // Note here that is_final is false, even though it is we still expect that
   // this one will be handled as it is the most up to date segment that the
@@ -410,7 +400,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&sixth_dispatch_handled](const media::SpeechRecognitionResult&) {
             sixth_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
 
   // At this point the first request is still pending, so we expect that none of
   // the translations have been handled. When we invoke the third_bound_dispatch
@@ -435,7 +425,7 @@ TEST_F(BabelOrcaCaptionTranslatorTest, DispatchTranslationsInOrder) {
           [&seventh_dispatch_handled](const media::SpeechRecognitionResult&) {
             seventh_dispatch_handled = true;
           }),
-      kDefaultSourceName, kIdeographicLanguage);
+      kDefaultSourceName, kIdeographicLanguageTag);
   EXPECT_TRUE(seventh_dispatch_handled);
 }
 

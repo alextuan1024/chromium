@@ -27,10 +27,10 @@ enum InspectorIssueCode {
   kDeprecationIssue,
   kFederatedAuthUserInfoRequestIssue,
   kPartitioningBlobURLIssue,
-  kUserReidentificationIssue,
   kPerformanceIssue,
   kEmailVerificationRequestIssue,
   kWebInstallIssue,
+  kWebMCPToolRejectionIssue,
 };
 
 // Information about a cookie that is affected by an issue.
@@ -273,11 +273,31 @@ enum WebInstallIssueReason {
   kManifestMissingNameOrShortName,
   kManifestMissingId,
   kNoManifest,
+  kManifestNetworkError,
+  kManifestParsingError,
+  kManifestInvalidContentType,
+  kManifestRedirectNotAllowed,
 };
 
 struct WebInstallIssueDetails {
   url.mojom.Url? manifest_url;
   WebInstallIssueReason reason;
+};
+
+// Represents the reason a set of WebMCP script tools was rejected. Should be
+// updated alongside WebMCPToolRejectionReason in
+// third_party/blink/public/devtools_protocol/domains/Audits.pdl.
+enum WebMCPToolRejectionReason {
+  kUnspecified,
+  kSecurity,
+  kThrottling,
+  kQuality,
+  kScanPending,
+};
+
+struct WebMCPToolRejectionIssueDetails {
+  WebMCPToolRejectionReason reason;
+  array<string> tool_names;
 };
 
 struct BounceTrackingIssueDetails {
@@ -336,28 +356,11 @@ struct GenericIssueDetails {
 
 enum DeprecationIssueType {
   kExampleBrowserProcessDeprecation,
-  kRelatedWebsiteSets,
 };
 
 struct DeprecationIssueDetails {
   DeprecationIssueType type;
   AffectedLocation affected_location;
-};
-
-enum UserReidentificationIssueType {
-  kBlockedFrameNavigation,
-  kBlockedSubresource,
-  kNoisedCanvasReadback,
-};
-
-// Information for an issue notifying the user about an intervention that took
-// place as the result of a suspected user reidentification. This type of issue
-// is used for several interventions such as blocking subresources or
-// navigations, and canvas noise.
-struct UserReidentificationIssueDetails {
-  UserReidentificationIssueType type;
-  AffectedRequest? request;
-  AffectedLocation? sourceCodeLocation;
 };
 
 // A collection of optional fields that may store additional data depending
@@ -378,10 +381,10 @@ struct InspectorIssueDetails {
   DeprecationIssueDetails? deprecation_issue_details;
   FederatedAuthUserInfoRequestIssueDetails?
       federated_auth_user_info_request_details;
-  UserReidentificationIssueDetails? user_reidentification_issue_details;
   PerformanceIssueDetails? performance_issue_details;
   EmailVerificationRequestIssueDetails? email_verification_request_details;
   WebInstallIssueDetails? web_install_issue_details;
+  WebMCPToolRejectionIssueDetails? web_mcp_tool_rejection_issue_details;
   mojo_base.mojom.UnguessableToken? issue_id;
 };
 

@@ -4,6 +4,7 @@
 
 #include "components/android_autofill/browser/android_autofill_provider.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "base/android/android_info.h"
@@ -35,6 +36,8 @@
 #include "components/autofill/core/common/signatures.h"
 #include "components/autofill/core/common/unique_ids.h"
 #include "components/password_manager/core/browser/password_form.h"
+#include "components/security_state/content/content_utils.h"
+#include "components/security_state/core/security_state.h"
 #include "components/webauthn/android/webauthn_cred_man_delegate_factory.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_handle.h"
@@ -96,6 +99,30 @@ WebAuthnCredManDelegate* GetCredManDelegate(content::RenderFrameHost* rfh) {
 
 bool AllowCredManOnField(const FormFieldData& field) {
   return field.parsed_autocomplete() && field.parsed_autocomplete()->webauthn;
+}
+
+// Returns whether the committed main-frame document of `web_contents` was
+// loaded with a certificate error, i.e. the user proceeded through an SSL
+// interstitial. The Android Autofill framework only learns the web domain of a
+// form, so the Autofill service cannot tell such a page from the genuine
+// origin. Like Chrome's password manager (see
+// `ChromePasswordManagerClient::IsFillingEnabled()`), we therefore do not
+// expose the page to Autofill services at all.
+//
+// This intentionally checks only for certificate errors and not
+// `AutofillClient::IsContextSecure()`, which is also false for pages that are
+// secure contexts elsewhere, e.g. http://localhost.
+bool HasCertificateError(content::WebContents* web_contents) {
+  return security_state::HasMajorCertificateError(
+      *security_state::GetCommittedSecurityState(web_contents));
+}
+
+// Returns whether Android Autofill should be blocked on the current page of
+// `web_contents` because of a certificate error.
+bool ShouldBlockForCertificateError(content::WebContents* web_contents) {
+  return base::FeatureList::IsEnabled(
+             features::kAndroidAutofillBlockOnCertificateError) &&
+         HasCertificateError(web_contents);
 }
 
 constexpr base::TimeDelta kWasBottomSheetShownFlipTimeout =
@@ -252,7 +279,7 @@ void AndroidAutofillProvider::OnAskForValuesToFill(
     return;
   }
   bridge_->ShowDatalistPopup(
-      field.datalist_options(),
+      field.datalist_options(), field.bounds(),
       field.text_direction() == base::i18n::RIGHT_TO_LEFT);
 }
 
@@ -285,6 +312,24 @@ bool AndroidAutofillProvider::IsFormSimilarToCachedForm(
 void AndroidAutofillProvider::StartNewSession(AndroidAutofillManager* manager,
                                               const FormData& form,
                                               const FormFieldData& field) {
+  // Without a session, the Autofill service is never queried and nothing can
+  // be filled or saved, so this is the chokepoint for broken-TLS pages. The
+  // metric is recorded independently of the feature state to measure how often
+  // sessions would be blocked.
+  const bool has_certificate_error = HasCertificateError(web_contents());
+  // Interactions with a form can call this function repeatedly (e.g. a blocked
+  // form never becomes the linked form), so record the metric once per form.
+  if (last_form_with_session_start_attempt_ != form.global_id()) {
+    last_form_with_session_start_attempt_ = form.global_id();
+    base::UmaHistogramBoolean(kCertificateErrorOnSessionStartUma,
+                              has_certificate_error);
+  }
+  if (has_certificate_error &&
+      base::FeatureList::IsEnabled(
+          features::kAndroidAutofillBlockOnCertificateError)) {
+    return;
+  }
+
   // Create session state if it doesn't exist
   if (!session_state_) {
     session_state_.emplace();
@@ -488,6 +533,10 @@ bool AndroidAutofillProvider::HasPasskeyRequest() {
       GetRenderFrameHost(session_state_->manager.get(), field->host_frame()));
 }
 
+void AndroidAutofillProvider::OnSessionEndedByContextSwitch() {
+  Reset();
+}
+
 void AndroidAutofillProvider::OnTriggerPasskeyRequest() {
   if (credman_sheet_status_ == CredManBottomSheetLifecycle::kIsShowing) {
     return;
@@ -512,26 +561,6 @@ void AndroidAutofillProvider::OnTextFieldValueChanged(
     const FormFieldData& field,
     const base::TimeTicks timestamp) {
   MaybeFireFormFieldDidChange(manager, form, field);
-}
-
-void AndroidAutofillProvider::OnTextFieldDidScroll(
-    AndroidAutofillManager* manager,
-    const FormData& form,
-    const FormFieldData& field) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  FieldInfo field_info;
-  if (!IsLinkedForm(form)) {
-    return;
-  }
-  CHECK(session_state_ && session_state_->form);
-
-  // `IsLinkedForm()` ensures session_state_ and session_state_->form exist.
-  if (!session_state_->form->GetFieldByGlobalId(field, &field_info.index)) {
-    return;
-  }
-
-  field_info.bounds = ToClientAreaBound(field.bounds());
-  bridge_->OnTextFieldDidScroll(field_info);
 }
 
 void AndroidAutofillProvider::OnSelectControlSelectionChanged(
@@ -761,10 +790,30 @@ bool AndroidAutofillProvider::IntendsToShowBottomSheet(
       IntendsToShowCredMan(
           *found_field,
           GetRenderFrameHost(&manager, found_field->host_frame()));
+  // `AutofillManager.showAutofillDialog()` is deprecated in Android 16 and
+  // always returns false, so don't suppress the keyboard for prefill requests
+  // on Android 16+. Also skip suppression if the form's field IDs no longer
+  // match the cached form, since Java will not try to show the bottom sheet.
+  const bool skip_unneeded_suppression = base::FeatureList::IsEnabled(
+      features::kAndroidAutofillSkipPrefillKeyboardSuppression);
+  const bool should_suppress_for_prefill =
+      ArePrefillRequestsSupported() &&
+      (!skip_unneeded_suppression ||
+       base::android::android_info::sdk_int() <
+           base::android::android_info::SDK_VERSION_BAKLAVA);
+  // `kAndroidAutofillDisablePrefillKeyboardSuppression` is queried last, so
+  // that only clients whose keyboard would otherwise be suppressed for a
+  // prefill request join its experiment.
   return intends_to_show_credman ||
-         (ArePrefillRequestsSupported() && !has_used_cached_form_ &&
+         (should_suppress_for_prefill && !has_used_cached_form_ &&
           cached_data_ && cached_data_->cached_form &&
-          form == cached_data_->cached_form->form().global_id());
+          form == cached_data_->cached_form->form().global_id() &&
+          (!skip_unneeded_suppression ||
+           std::ranges::equal(cached_data_->cached_form->form().fields(),
+                              form_data.fields(), {}, &FormFieldData::global_id,
+                              &FormFieldData::global_id)) &&
+          !base::FeatureList::IsEnabled(
+              features::kAndroidAutofillDisablePrefillKeyboardSuppression));
 }
 
 bool AndroidAutofillProvider::WasBottomSheetJustShown(
@@ -777,7 +826,11 @@ bool AndroidAutofillProvider::WasBottomSheetJustShown(
   was_shown_bottom_sheet_timer_.Start(
       FROM_HERE, kWasBottomSheetShownFlipTimeout, this,
       &AndroidAutofillProvider::SetBottomSheetShownOff);
-  return was_bottom_sheet_just_shown_;
+  // If prefill keyboard suppression is disabled, the keyboard isn't suppressed
+  // while the prefill bottom sheet is showing either.
+  return was_bottom_sheet_just_shown_ &&
+         !base::FeatureList::IsEnabled(
+             features::kAndroidAutofillDisablePrefillKeyboardSuppression);
 }
 
 void AndroidAutofillProvider::SetBottomSheetShownOff() {
@@ -877,6 +930,7 @@ gfx::RectF AndroidAutofillProvider::ToClientAreaBound(
 }
 
 void AndroidAutofillProvider::Reset() {
+  const bool has_active_session = session_state_ || cached_data_;
   ClearCredManCompletionCallback(CredManBottomSheetLifecycle::kNotShown);
 
   // Clear all session-specific state.
@@ -885,7 +939,9 @@ void AndroidAutofillProvider::Reset() {
   was_shown_bottom_sheet_timer_.Stop();
   was_bottom_sheet_just_shown_ = false;
 
-  CancelSession();
+  if (has_active_session) {
+    CancelSession();
+  }
 
   // Resets the Java instance and hides the datalist popup if there is one.
   bridge_->Reset();
@@ -927,7 +983,11 @@ bool AndroidAutofillProvider::ArePrefillRequestsSupported() const {
 void AndroidAutofillProvider::MaybeSendPrefillRequest(
     const AndroidAutofillManager& manager,
     FormGlobalId form_id) {
-  if (!ArePrefillRequestsSupported()) {
+  // A prefill request cannot fill without a session (see `StartNewSession()`),
+  // but it would still send the form to the Autofill service and suppress the
+  // keyboard in anticipation of a bottom sheet.
+  if (!ArePrefillRequestsSupported() ||
+      ShouldBlockForCertificateError(web_contents())) {
     return;
   }
 

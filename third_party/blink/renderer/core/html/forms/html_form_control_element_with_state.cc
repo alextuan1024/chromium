@@ -25,6 +25,7 @@
 #include "third_party/blink/renderer/core/html/forms/html_form_control_element_with_state.h"
 
 #include "base/no_destructor.h"
+#include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/events/event.h"
 #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
 #include "third_party/blink/renderer/core/html_names.h"
@@ -176,6 +177,15 @@ HTMLFormControlElementWithState::HTMLFormControlElementWithState(
     : HTMLFormControlElement(tag_name, doc) {}
 
 HTMLFormControlElementWithState::~HTMLFormControlElementWithState() = default;
+
+bool HTMLFormControlElementWithState::ClearSensitiveStateForCanvas() {
+  if (!HasSuggestedValueForCanvas()) {
+    return false;
+  }
+  ClearSuggestedValueForCanvas();
+  DCHECK(!HasSuggestedValueForCanvas());
+  return true;
+}
 
 bool HTMLFormControlElementWithState::ShouldAutocomplete() const {
   if (!Form())
@@ -394,6 +404,18 @@ void HTMLFormControlElementWithState::FinishParsingChildren() {
 
 bool HTMLFormControlElementWithState::IsFormControlElementWithState() const {
   return true;
+}
+
+void HTMLFormControlElementWithState::DidRecalcStyle(
+    const StyleRecalcChange change) {
+  HTMLFormControlElement::DidRecalcStyle(change);
+  // Hide suggested values when under canvas, to prevent leaking this
+  // information to javascript. There is no need to handle the case when an
+  // element is moved outside a canvas subtree, and it is okay to leave the
+  // previews hidden.
+  if (HasInCanvasSubtreeStyle() && HasSuggestedValueForCanvas()) {
+    GetDocument().ScheduleClearSensitiveStateForCanvas(*this);
+  }
 }
 
 void HTMLFormControlElementWithState::ResetImpl() {

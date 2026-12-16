@@ -43,7 +43,7 @@
 #include "chrome/common/chrome_paths.h"
 #include "components/bookmarks/browser/bookmark_client.h"
 #include "components/bookmarks/browser/bookmark_model.h"
-#include "components/bookmarks/browser/bookmark_utils.h"
+#include "components/bookmarks/browser/bookmark_node_iterator.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
 #include "components/bookmarks/managed/managed_bookmark_service.h"
 #include "components/bookmarks/test/test_matchers.h"
@@ -59,7 +59,6 @@
 #include "components/sync/test/entity_builder_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/skia/include/core/SkBitmap.h"
-#include "ui/base/models/tree_node_iterator.h"
 #include "ui/gfx/favicon_size.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/image/image_skia_rep.h"
@@ -203,7 +202,7 @@ class FaviconChangeObserver : public bookmarks::BookmarkModelObserver {
 size_t CountNodesWithTitlesMatching(BookmarkModel* model,
                                     BookmarkNode::Type node_type,
                                     const std::u16string& title) {
-  ui::TreeNodeIterator<const BookmarkNode> iterator(model->root_node());
+  bookmarks::BookmarkNodeIterator iterator(model->root_node());
   // Walk through the model tree looking for bookmark nodes of node type
   // |node_type| whose titles match |title|.
   size_t count = 0;
@@ -218,7 +217,7 @@ size_t CountNodesWithTitlesMatching(BookmarkModel* model,
 
 // Returns the number of nodes of node type |node_type| in |model|.
 size_t CountNodes(BookmarkModel* model, BookmarkNode::Type node_type) {
-  ui::TreeNodeIterator<const BookmarkNode> iterator(model->root_node());
+  bookmarks::BookmarkNodeIterator iterator(model->root_node());
   // Walk through the model tree looking for bookmark nodes of node type
   // |node_type|.
   size_t count = 0;
@@ -412,11 +411,11 @@ bool NodesMatch(const BookmarkNode* node_a, const BookmarkNode* node_b) {
 // Note: Some peripheral fields like creation times are allowed to mismatch.
 bool BookmarkModelsMatch(BookmarkModel* model_a, BookmarkModel* model_b) {
   // base::Unretained() is safe because these iterators are short-lived.
-  ui::TreeNodeIterator<const BookmarkNode> iterator_a(
+  bookmarks::BookmarkNodeIterator iterator_a(
       model_a->root_node(),
       base::BindRepeating(&bookmarks::BookmarkClient::IsNodeManaged,
                           base::Unretained(model_a->client())));
-  ui::TreeNodeIterator<const BookmarkNode> iterator_b(
+  bookmarks::BookmarkNodeIterator iterator_b(
       model_b->root_node(),
       base::BindRepeating(&bookmarks::BookmarkClient::IsNodeManaged,
                           base::Unretained(model_b->client())));
@@ -449,7 +448,7 @@ std::vector<raw_ptr<const BookmarkNode>> GetAllBookmarkNodes(
   // Add root node separately as iterator does not include it.
   all_nodes.push_back(model->root_node());
 
-  ui::TreeNodeIterator<const BookmarkNode> iterator(model->root_node());
+  bookmarks::BookmarkNodeIterator iterator(model->root_node());
   while (iterator.has_next()) {
     all_nodes.push_back(iterator.Next());
   }
@@ -536,7 +535,7 @@ const BookmarkNode* AddURL(int profile,
                            const std::u16string& title,
                            const GURL& url) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  if (bookmarks::GetBookmarkNodeByID(model, parent->id()) != parent) {
+  if (model->GetNodeById(parent->id()) != parent) {
     LOG(ERROR) << "Node " << parent->GetTitle() << " does not belong to "
                << "Profile " << profile;
     return nullptr;
@@ -569,7 +568,7 @@ const BookmarkNode* AddFolder(int profile,
                               size_t index,
                               const std::u16string& title) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  if (bookmarks::GetBookmarkNodeByID(model, parent->id()) != parent) {
+  if (model->GetNodeById(parent->id()) != parent) {
     LOG(ERROR) << "Node " << parent->GetTitle() << " does not belong to "
                << "Profile " << profile;
     return nullptr;
@@ -587,7 +586,7 @@ void SetTitle(int profile,
               const BookmarkNode* node,
               const std::u16string& new_title) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, node->id()), node)
+  ASSERT_EQ(model->GetNodeById(node->id()), node)
       << "Node " << node->GetTitle() << " does not belong to "
       << "Profile " << profile;
   model->SetTitle(node, new_title,
@@ -600,7 +599,7 @@ void SetFavicon(int profile,
                 const gfx::Image& image,
                 FaviconSource favicon_source) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, node->id()), node)
+  ASSERT_EQ(model->GetNodeById(node->id()), node)
       << "Node " << node->GetTitle() << " does not belong to "
       << "Profile " << profile;
   ASSERT_EQ(BookmarkNode::URL, node->type())
@@ -611,7 +610,7 @@ void SetFavicon(int profile,
 
 void ExpireFavicon(int profile, const BookmarkNode* node) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, node->id()), node)
+  ASSERT_EQ(model->GetNodeById(node->id()), node)
       << "Node " << node->GetTitle() << " does not belong to "
       << "Profile " << profile;
   ASSERT_EQ(BookmarkNode::URL, node->type())
@@ -662,7 +661,7 @@ void DeleteFaviconMappings(int profile,
                            const BookmarkNode* node,
                            FaviconSource favicon_source) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, node->id()), node)
+  ASSERT_EQ(model->GetNodeById(node->id()), node)
       << "Node " << node->GetTitle() << " does not belong to "
       << "Profile " << profile;
   ASSERT_EQ(BookmarkNode::URL, node->type())
@@ -676,7 +675,7 @@ const BookmarkNode* SetURL(int profile,
                            const BookmarkNode* node,
                            const GURL& new_url) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  if (bookmarks::GetBookmarkNodeByID(model, node->id()) != node) {
+  if (model->GetNodeById(node->id()) != node) {
     LOG(ERROR) << "Node " << node->GetTitle() << " does not belong to "
                << "Profile " << profile;
     return nullptr;
@@ -693,7 +692,7 @@ void Move(int profile,
           const BookmarkNode* new_parent,
           size_t index) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, node->id()), node)
+  ASSERT_EQ(model->GetNodeById(node->id()), node)
       << "Node " << node->GetTitle() << " does not belong to "
       << "Profile " << profile;
   model->Move(node, new_parent, index);
@@ -701,32 +700,30 @@ void Move(int profile,
 
 void Remove(int profile, const BookmarkNode* parent, size_t index) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, parent->id()), parent)
+  ASSERT_EQ(model->GetNodeById(parent->id()), parent)
       << "Node " << parent->GetTitle() << " does not belong to "
       << "Profile " << profile;
-  model->Remove(parent->children()[index].get(),
+  model->Remove(parent->children()[index],
                 bookmarks::metrics::BookmarkEditSource::kOther, FROM_HERE);
 }
 
 void SortChildren(int profile, const BookmarkNode* parent) {
   BookmarkModel* model = GetBookmarkModel(profile);
-  ASSERT_EQ(bookmarks::GetBookmarkNodeByID(model, parent->id()), parent)
+  ASSERT_EQ(model->GetNodeById(parent->id()), parent)
       << "Node " << parent->GetTitle() << " does not belong to "
       << "Profile " << profile;
   model->SortChildren(parent);
 }
 
 void ReverseChildOrder(int profile, const BookmarkNode* parent) {
-  ASSERT_EQ(
-      bookmarks::GetBookmarkNodeByID(GetBookmarkModel(profile), parent->id()),
-      parent)
+  ASSERT_EQ(GetBookmarkModel(profile)->GetNodeById(parent->id()), parent)
       << "Node " << parent->GetTitle() << " does not belong to "
       << "Profile " << profile;
   if (parent->children().empty()) {
     return;
   }
   for (size_t i = 0; i < parent->children().size(); ++i) {
-    Move(profile, parent->children().back().get(), parent, i);
+    Move(profile, parent->children().back(), parent, i);
   }
 }
 
@@ -746,7 +743,7 @@ bool AllModelsMatch() {
 }
 
 bool ContainsDuplicateBookmarks(int profile) {
-  ui::TreeNodeIterator<const BookmarkNode> iterator(
+  bookmarks::BookmarkNodeIterator iterator(
       GetBookmarkModel(profile)->root_node());
   while (iterator.has_next()) {
     const BookmarkNode* node = iterator.Next();
@@ -1030,9 +1027,11 @@ bool BookmarkFaviconLoadedChecker::IsExitConditionSatisfied(std::ostream* os) {
 }
 
 ServerBookmarksEqualityChecker::ServerBookmarksEqualityChecker(
+    fake_server::FakeServer* fake_server,
     std::vector<ExpectedBookmark> expected_bookmarks,
     syncer::Cryptographer* cryptographer)
-    : cryptographer_(cryptographer),
+    : FakeServerMatchStatusChecker(fake_server),
+      cryptographer_(cryptographer),
       expected_bookmarks_(std::move(expected_bookmarks)) {}
 
 bool ServerBookmarksEqualityChecker::IsExitConditionSatisfied(
@@ -1147,7 +1146,7 @@ bool BookmarkModelMatchesFakeServerChecker::IsExitConditionSatisfied(
   // less nodes than the fake server.
   size_t bookmarks_count = 0;
   const bookmarks::BookmarkNode* root_node = model_view_->root_node();
-  ui::TreeNodeIterator<const bookmarks::BookmarkNode> iterator(root_node);
+  bookmarks::BookmarkNodeIterator iterator(root_node);
   while (iterator.has_next()) {
     const BookmarkNode* node = iterator.Next();
 

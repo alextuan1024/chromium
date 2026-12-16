@@ -9,11 +9,33 @@
 
 namespace optimization_guide {
 
+proto::ModelUiMetadata ModelUiMetadata(proto::ModelCategory category,
+                                       const std::string& display_name) {
+  proto::ModelUiMetadata metadata;
+  metadata.set_category(category);
+  metadata.set_display_name(display_name);
+  return metadata;
+}
+
 proto::OnDemandComponent OnDemandComponent(const std::string& public_key,
                                            const std::string& target_version) {
   proto::OnDemandComponent component;
   component.set_public_key(public_key);
   component.set_target_version(target_version);
+  return component;
+}
+
+proto::OnDemandComponent OnDemandComponent(
+    const std::string& public_key,
+    const std::string& target_version,
+    proto::ModelId model_id,
+    std::optional<proto::ModelUiMetadata> ui_metadata) {
+  proto::OnDemandComponent component =
+      OnDemandComponent(public_key, target_version);
+  component.set_model_id(model_id);
+  if (ui_metadata) {
+    *component.mutable_ui_metadata() = std::move(*ui_metadata);
+  }
   return component;
 }
 
@@ -29,11 +51,13 @@ BaseModelRecipeArgs::BaseModelRecipeArgs(
     proto::BaseModelRecipe::BackendType backend_type,
     proto::BaseModelRecipe::PerformanceHint performance_hint,
     std::vector<int32_t> supported_ranks,
-    int32_t max_tokens)
+    int32_t max_tokens,
+    std::vector<proto::BaseModelRecipe::ModelInterface> model_interfaces)
     : backend_type(backend_type),
       performance_hint(performance_hint),
       supported_ranks(std::move(supported_ranks)),
-      max_tokens(max_tokens) {}
+      max_tokens(max_tokens),
+      model_interfaces(std::move(model_interfaces)) {}
 
 BaseModelRecipeArgs::~BaseModelRecipeArgs() = default;
 
@@ -52,6 +76,10 @@ proto::BaseModelRecipe BaseModelRecipe(proto::FileReference weights_file,
     recipe.add_supported_adaptation_ranks(rank);
   }
   recipe.set_max_tokens(args.max_tokens);
+  for (proto::BaseModelRecipe::ModelInterface model_interface :
+       args.model_interfaces) {
+    recipe.add_model_interfaces(model_interface);
+  }
   return recipe;
 }
 
@@ -72,11 +100,16 @@ proto::PostprocessedModelRecipe PostprocessedModelRecipe(
   return recipe;
 }
 
-proto::SolutionRecipe SolutionRecipe(const std::string& model_recipe_id,
-                                     proto::FileReference config_file) {
+proto::SolutionRecipe SolutionRecipe(
+    const std::string& model_recipe_id,
+    proto::FileReference config_file,
+    proto::SolutionRecipe::ServingPolicy serving_policy) {
   proto::SolutionRecipe recipe;
   recipe.set_model_recipe_id(model_recipe_id);
   *recipe.mutable_config_file() = std::move(config_file);
+  if (serving_policy != proto::SolutionRecipe::SERVING_POLICY_UNSPECIFIED) {
+    recipe.set_serving_policy(serving_policy);
+  }
   return recipe;
 }
 

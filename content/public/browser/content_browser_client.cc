@@ -59,7 +59,7 @@
 #include "content/public/browser/web_authentication_delegate.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_view_delegate.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/browser/webid/native_idp_fetcher.h"
 #include "content/public/common/alternative_error_page_override_info.mojom.h"
 #include "content/public/common/content_features.h"
@@ -94,11 +94,13 @@
 #include "third_party/blink/public/common/manifest/manifest.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_cloud_identifier.mojom.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_error.mojom.h"
 #include "third_party/blink/public/mojom/origin_trials/origin_trials_settings.mojom.h"
 #include "third_party/blink/public/mojom/payments/secure_payment_confirmation_service.mojom.h"
 #include "ui/base/clipboard/clipboard_metadata.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/shell_dialogs/select_file_policy.h"
 #include "url/gurl.h"
@@ -110,6 +112,10 @@
 #else
 #include "content/public/browser/authenticator_request_client_delegate.h"
 #include "third_party/blink/public/mojom/installedapp/related_application.mojom.h"
+#endif
+
+#if BUILDFLAG(IS_WIN)
+#include "components/app_launch_prefetch/app_launch_prefetch.h"
 #endif
 
 namespace content {
@@ -279,8 +285,8 @@ ContentBrowserClient::DetermineAddressSpaceFromURL(const GURL& url) {
   return network::mojom::IPAddressSpace::kUnknown;
 }
 
-void ContentBrowserClient::LogWebUIUsage(
-    std::variant<WebUI*, GURL> webui_variant) {
+void ContentBrowserClient::LogWebUIUsage(const GURL& web_ui_url,
+                                         WebUI* web_ui) {
   return;
 }
 
@@ -419,11 +425,8 @@ bool ContentBrowserClient::ShouldUrlUseApplicationIsolationLevel(
   return false;
 }
 
-bool ContentBrowserClient::IsInitialWebUIURL(const GURL& url) {
-  return false;
-}
-
-bool ContentBrowserClient::IsTopChromeWebUIURL(const GURL& url) {
+bool ContentBrowserClient::ShouldUseTopChromeWebUIProcess(
+    const GURL& site_url) {
   return false;
 }
 
@@ -449,6 +452,11 @@ ContentBrowserClient::GetWebContentsFromWindowIfCaptureHandleAllowed(
 }
 
 size_t ContentBrowserClient::GetMaxRendererProcessCountOverride() {
+  return 0u;
+}
+
+size_t ContentBrowserClient::GetMaxRendererProcessCountPerShardOverride(
+    BrowserContext* browser_context) {
   return 0u;
 }
 
@@ -718,16 +726,6 @@ std::string ContentBrowserClient::GetWebUIHostnameForCodeCacheMetrics(
   return std::string();
 }
 
-bool ContentBrowserClient::IsWebUIBundledCodeCachingEnabled(
-    const GURL& site_url) const {
-  return false;
-}
-
-base::flat_map<GURL, int>
-ContentBrowserClient::GetWebUIResourceUrlToCodeCacheMap() const {
-  return base::flat_map<GURL, int>();
-}
-
 void ContentBrowserClient::AllowCertificateError(
     WebContents* web_contents,
     int cert_error,
@@ -839,7 +837,7 @@ bool ContentBrowserClient::CanCreateWindow(
     const GURL& target_url,
     const Referrer& referrer,
     const std::string& frame_name,
-    WindowOpenDisposition disposition,
+    ui::mojom::WindowOpenDisposition disposition,
     const blink::mojom::WindowFeatures& features,
     bool user_gesture,
     bool opener_suppressed,
@@ -1029,6 +1027,12 @@ ContentBrowserClient::GetRendererSandboxPolicyExtension(
   return std::nullopt;
 }
 
+app_launch_prefetch::SubprocessType
+ContentBrowserClient::GetRendererSubprocessType(
+    const base::CommandLine& command_line) {
+  return app_launch_prefetch::SubprocessType::kRenderer;
+}
+
 bool ContentBrowserClient::IsUtilityCetCompatible(
     const std::string& utility_sub_type) {
   return true;
@@ -1092,6 +1096,12 @@ ContentBrowserClient::CreateURLLoaderThrottlesForKeepAlive(
     BrowserContext* browser_context,
     FrameTreeNodeId frame_tree_node_id) {
   return std::vector<std::unique_ptr<blink::URLLoaderThrottle>>();
+}
+
+ContentBrowserClient::FetchLaterURLLoaderThrottleFactory
+ContentBrowserClient::CreateFetchLaterURLLoaderThrottleFactory(
+    WebContents* web_contents) {
+  return base::NullCallback();
 }
 
 mojo::PendingRemote<network::mojom::URLLoaderFactory>
@@ -1598,6 +1608,13 @@ bool ContentBrowserClient::IsClipboardAllowedForServiceWorker(
   return false;
 }
 
+#if BUILDFLAG(IS_CHROMEOS)
+bool ContentBrowserClient::CanUseFileSystemCustomData(
+    const url::Origin& origin) const {
+  return false;
+}
+#endif
+
 void ContentBrowserClient::IsClipboardPasteAllowedByPolicy(
     const ClipboardEndpoint& source,
     const ClipboardEndpoint& destination,
@@ -1619,6 +1636,14 @@ bool ContentBrowserClient::IsDragAllowedByPolicy(
     const ClipboardEndpoint& source,
     const DropData& drop_data) {
   return true;
+}
+
+void ContentBrowserClient::CheckFileChooserFilesAllowedByPolicy(
+    RenderFrameHost* render_frame_host,
+    std::vector<blink::mojom::FileChooserFileInfoPtr> files,
+    blink::mojom::FileChooserParams_Mode mode,
+    CheckFileChooserFilesAllowedCallback callback) {
+  std::move(callback).Run(std::move(files));
 }
 
 #if BUILDFLAG(ENABLE_VR)
@@ -1692,9 +1717,10 @@ void ContentBrowserClient::OnKeepaliveRequestStarted(BrowserContext*) {}
 
 void ContentBrowserClient::OnKeepaliveRequestFinished() {}
 
-void ContentBrowserClient::OnFetchKeepAliveRequestCreated(BrowserContext&) {}
-
-void ContentBrowserClient::OnFetchKeepAliveRequestDestroyed(BrowserContext&) {}
+base::ScopedClosureRunner
+ContentBrowserClient::AcquireFetchKeepAliveRequestHold(BrowserContext&) {
+  return base::ScopedClosureRunner();
+}
 
 void ContentBrowserClient::SuppressXSLTDeprecationBanner(RenderFrameHost*) {}
 
@@ -1713,10 +1739,10 @@ bool ContentBrowserClient::HasErrorPage(int http_status_code) {
   return false;
 }
 
-std::unique_ptr<IdentityRequestDialogController>
+std::unique_ptr<webid::DialogController>
 ContentBrowserClient::CreateIdentityRequestDialogController(
     WebContents* web_contents) {
-  return std::make_unique<IdentityRequestDialogController>();
+  return std::make_unique<webid::DialogController>();
 }
 
 std::unique_ptr<DigitalIdentityProvider>
@@ -1851,6 +1877,12 @@ bool ContentBrowserClient::IsSecureContextRoot(
     FrameTreeNodeId frame_tree_node_id,
     const GURL& url) {
   return false;
+}
+
+std::optional<url::Origin>
+ContentBrowserClient::GetOwnerOriginForGeneratedDocument(
+    NavigationHandle& navigation_handle) {
+  return std::nullopt;
 }
 
 bool ContentBrowserClient::IsCrossOriginSubframeAllowedToShowFilePicker(

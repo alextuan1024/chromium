@@ -37,6 +37,8 @@
 
 namespace blink {
 
+class LanguageModelPromptToolCalls;
+
 // The class that represents a `LanguageModel` object.
 class MODULES_EXPORT LanguageModel final : public EventTarget,
                                            public ExecutionContextClient {
@@ -52,23 +54,13 @@ class MODULES_EXPORT LanguageModel final : public EventTarget,
       mojo::PendingRemote<mojom::blink::AILanguageModel> pending_remote,
       scoped_refptr<base::SequencedTaskRunner> task_runner,
       mojom::blink::AILanguageModelInstanceInfoPtr info,
-      bool has_context = false,
-      bool has_warned_non_balanced_thinking = false);
+      bool has_context = false);
   ~LanguageModel() override = default;
 
   bool has_context() const { return has_context_; }
-  bool has_warned_non_balanced_thinking() const {
-    return has_warned_non_balanced_thinking_;
-  }
-  // The runtime applies one sampling configuration across both reasoning and
-  // the final answer, and reasoning models are calibrated for `"balanced"`
-  // sampling during thinking (greedy or custom sampling can cause repetitive
-  // or incoherent thoughts). Warn at most once per session instead of
-  // rejecting or overriding explicit sampling options so sessions can mix
-  // thinking and `"none"` turns (see crbug.com/546151578).
-  void MaybeWarnNonBalancedSamplingForThinking(
-      std::optional<mojom::blink::AILanguageModelThinkingEffort>
-          prompt_thinking_effort = std::nullopt);
+
+  // Logs a console warning if thinking is enabled with non-"balanced" sampling.
+  void MaybeWarnNonBalancedSamplingForThinking() const;
 
   void Trace(Visitor* visitor) const override;
 
@@ -147,9 +139,9 @@ class MODULES_EXPORT LanguageModel final : public EventTarget,
  private:
   void ResolvePromiseOnComplete(
       ScriptPromiseResolver<V8LanguageModelPromptResult>* resolver,
+      LanguageModelPromptToolCalls* prompt_tool_calls,
       const String& response,
       mojom::blink::ModelExecutionContextInfoPtr context_info);
-  void HandleToolCalls(Vector<mojom::blink::ToolCallPtr> tool_calls);
   void OnResponseComplete(
       mojom::blink::ModelExecutionContextInfoPtr context_info);
   void OnContextOverflow();
@@ -174,11 +166,16 @@ class MODULES_EXPORT LanguageModel final : public EventTarget,
       ResolverWithAbortSignal<IDLDouble>* resolver,
       Vector<mojom::blink::AILanguageModelPromptPtr> prompts);
 
+  // Validates that the execution context is valid, `signal` is not aborted, and
+  // the Mojo session is still connected. Throws and returns false on failure.
+  bool ValidateSessionState(ScriptState* script_state,
+                            AbortSignal* signal,
+                            ExceptionState& exception_state) const;
+
   // Validates common prompt input and returns true on success.
+  // Caller must call `ValidateSessionState()` first.
   // Returns false and throws exceptions on failure.
-  bool ValidateInput(ScriptState* script_state,
-                     const V8LanguageModelPrompt* input,
-                     AbortSignal* signal,
+  bool ValidateInput(const V8LanguageModelPrompt* input,
                      ExceptionState& exception_state);
 
   // Validates and processes prompt input and returns the processed constraints.
@@ -193,12 +190,8 @@ class MODULES_EXPORT LanguageModel final : public EventTarget,
   HeapMojoRemote<mojom::blink::AILanguageModel> language_model_remote_;
   // Info about the language model's supported types and instance state.
   blink::mojom::blink::AILanguageModelInstanceInfoPtr info_;
-  // Tool calls from the current response, populated by HandleToolCalls.
-  Vector<mojom::blink::ToolCallPtr> pending_tool_calls_;
   // Whether the session has any context, including pending requests.
   bool has_context_ = false;
-  // Whether this session has already logged the non balanced sampling warning.
-  bool has_warned_non_balanced_thinking_ = false;
 };
 
 }  // namespace blink

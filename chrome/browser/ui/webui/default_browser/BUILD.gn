@@ -16,7 +16,10 @@ source_set("default_browser_modal") {
     "default_browser_modal_ui.h",
   ]
 
-  public_deps = [ "//base" ]
+  public_deps = [
+    "//base",
+    "//chrome/browser:shell_integration",
+  ]
 
   deps = [
     "//chrome/app/theme:chrome_unscaled_resources",
@@ -32,6 +35,7 @@ source_set("default_browser_modal") {
     "//chrome/common",
     "//components/strings:components_strings",
     "//content/public/browser",
+    "//ui/base",
     "//ui/base/interaction",
     "//ui/gfx",
     "//ui/views",
@@ -115,10 +119,11 @@ if (is_win) {
       ":visual_guided_setter",
       "//base",
       "//base/test:test_support",
-      "//chrome/browser:shell_integration",
       "//chrome/browser/default_browser",
+      "//chrome/browser/default_browser:test_support",
       "//chrome/browser/ui/startup/default_browser_prompt",
       "//chrome/test:test_support",
+      "//content/public/browser",
       "//content/test:test_support",
       "//mojo/public/cpp/bindings",
       "//testing/gtest",
@@ -127,6 +132,7 @@ if (is_win) {
       "//ui/gfx",
       "//ui/views",
       "//ui/views:test_support",
+      "//url",
     ]
   }
 
@@ -140,6 +146,7 @@ if (is_win) {
     deps = [
       ":default_browser_modal",
       "//base",
+      "//base/test:test_support",
       "//chrome/browser/default_browser",
       "//chrome/browser/ui:browser_window_header",
       "//chrome/browser/ui/navigator",
@@ -150,6 +157,7 @@ if (is_win) {
       "//content/test:test_support",
       "//ui/base/interaction",
       "//ui/gfx",
+      "//ui/views",
     ]
   }
 }
@@ -161,22 +169,6 @@ source_set("browser_tests") {
 
   sources = []
   deps = []
-
-  if (!is_chromeos && !is_android) {
-    sources += [ "default_browser_modal_ui_browsertest.cc" ]
-    deps += [
-      ":default_browser_modal",
-      "//base/test:test_support",
-      "//chrome/browser/profiles:profile",
-      "//chrome/browser/ui/browser_window",
-      "//chrome/browser/ui/webui/top_chrome",
-      "//chrome/common",
-      "//chrome/test:test_support",
-      "//content/public/browser",
-      "//content/test:test_support",
-      "//url",
-    ]
-  }
 
   if (is_win) {
     sources += [ "visual_guided_setter_ui_browsertest.cc" ]

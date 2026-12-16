@@ -39,6 +39,7 @@
 -BackgroundTracingManagerBrowserTest.PerfettoSystemBackgroundScenarioRuleId
 -BrowserGpuChannelHostFactoryTest.GrContextKeepsGpuChannelAlive
 -CaptureScreenshotTest.CaptureScreenshotBeyondViewport_InnerScrollbarsAreShown
+-CaptureScreenshotTest.TracingVideoScreenshots
 -CaptureScreenshotTest.TransparentScreenshotsFull
 -ContentBrowserTest.RendererCrashCallStack
 -ContentSecurityPolicyIsolatedAppWebSocketBrowserTest.CheckCsp/Ws
@@ -103,7 +104,7 @@
 # TODO(crbug.com/40276556): unexpected `fallback_after_restore` ID.
 # Resize-while-hidden should give the `DelegatedFrameHost` a new primary ID
 # and fallback ID.
--BFCachedRenderWidgetHostViewBrowserTest.BFCachedPageResizedWhileHiddenShouldNotHavePreservedFallback
+-All/BFCachedRenderWidgetHostViewBrowserTest.BFCachedPageResizedWhileHiddenShouldNotHavePreservedFallback*
 
 # TODO(crbug.com/40278487): `WCImpl::GetSize()` should be replaced by
 # `WC::GetRenderWidgetHostView()->GetViewBounds()`; `ui::GrabViewSnapshot` isn't
@@ -201,7 +202,6 @@
 # These tests are flaky.
 -All/SitePerProcessBrowserTest.DetachedIframeUnloadHandlerABCB/0
 -All/SitePerProcessBrowserTest.DetachedIframeUnloadHandlerABCB/1
--All/SitePerProcessBrowserTest.HiddenOOPIFWillNotGenerateCompositorFrames/0
 -BackForwardCacheBrowserTest.DoesNotCacheIfSpeechRecognitionIsStarted
 -IndexedDBBrowserTest.CanDeleteWhenOverQuotaTest
 -NavigationBrowserTest.NavigateToAboutBlankWhileFirstNavigationPending
@@ -338,6 +338,11 @@
 -All/SitePerProcessWithMainFrameThresholdWithTotalLimitTest.ExcessiveAllocation/0
 -All/SitePerProcessWithMainFrameThresholdWithTotalLimitTest.ExcessiveAllocation/1
 
+# TODO(crbug.com/596675593):
+# SitePerProcessWithMainFrameThresholdDevToolsTest.PassiveDevToolsEnumerationAllowsReuse
+# has been failing on iOS Blink since https://crrev.com/c/8913924.
+-SitePerProcessWithMainFrameThresholdDevToolsTest.PassiveDevToolsEnumerationAllowsReuse
+
 # TODO(crbug.com/373461927): This test has been failing since
 # https://crrev.com/c/5716290.
 -PrerenderBrowserTest.BackgroundedPage_ActivateOnLinkClick_TargetBlank_WithTargetHintBlank
@@ -453,6 +458,10 @@
 -FileSystemChooserBrowserTest.ShowThenHide
 -FileSystemChooserBrowserTest.ShowThenResizeSmall
 
+# TODO(crbug.com/596675592): FileSystemChooserMinWindowSizeBrowserTest has been
+# failing on iOS Blink since https://crrev.com/c/8950576.
+-FileSystemChooserMinWindowSizeBrowserTest.ShowThenResizeSmall
+
 # TODO(crbug.com/454067890): The test has been failing since
 # https://crrev.com/c/6734221.
 -All/AudioServiceBrowserTest.GetUserMediaEcRemoteOnly/SystemAecAvailable
@@ -467,10 +476,8 @@
 -PrerenderUntilScriptBrowserTest.TargetBlank
 
 # TODO(crbug.com/463721931): The test below are flaky on the bot.
--All/CoopRestrictPropertiesReportingBrowserTest.NavigationVirtualBrowsingContextGroup/RDCrashedFrame_BFCacheDisabled
 -All/NavigationControllerHistoryInterventionBrowserTest.TestHonorStickyActivationWithChildFrameCrossDocument/RDAllFrames_BFCacheDisabled
 -All/NavigationControllerHistoryInterventionBrowserTest.TestHonorStickyActivationWithChildFrameCrossDocument/RDAllFrames_BFCacheEnabled
--All/VirtualBrowsingContextGroupTest.Navigation/RDCrashedFrame_BFCacheEnabled
 
 # TODO(crbug.com/514423254): Miscellaneous content_browsertests failures on iOS
 # Blink.
@@ -483,7 +490,6 @@
 -All/InterestGroupComponentWorkletValidation.RunAdAuctionComponentWorkletTrigger_JoinOrigin/3
 -All/MediaSessionImplUkmBrowserTest.RecordsUkm_BrowserInitiated_AutoPip_IsDryRun/1
 -All/NavigationControllerBrowserTest.BackToIframeWithContent/RDAllFrames_BFCacheDisabled
--All/NavigationControllerBrowserTest.DontIgnoreBackAfterNavEntryLimit/RDCrashedFrame_BFCacheDisabled
 -All/ServiceWorkerBrowserTestWithStoragePartitioning.StorageKeyWithHostPermissionsWithDedicatedWorkers/0
 -All/ServiceWorkerBrowserTestWithStoragePartitioning.StorageKeyWithHostPermissionsWithDedicatedWorkers/1
 -All/ServiceWorkerBrowserTestWithStoragePartitioning.StorageKeyWithHostPermissionsWithSharedWorkers/0
@@ -494,7 +500,7 @@
 -All/ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest.NetworkRequest_Wins_Redirect_PassThrough/3
 -ServiceWorkerNoBestEffortTasksTest.ValidatePreconditions
 -ServiceWorkerSyntheticResponseBrowserTest.HeaderMis
--All/SitePerProcessPerDocumentIsolatedSandboxedIframeTest.SiblingSrcdocIframesGetDifferentProcesses/1
+-All/SitePerProcessPerDocumentIsolatedSandboxedIframeTest.SiblingSrcdocIframesGetDifferentProcesses/0
 -All/SoapByDefaultVirtualBrowsingContextGroupTest.NoHeader/RDAllFrames_BFCacheEnabled
 -All/StartupTracingTest.TestEnableTracing/0
 -All/StartupTracingTest.TestEnableTracing/1
@@ -518,3 +524,9 @@
 -StorageBucketsIntegrationTestSuite/ClearSiteDataHandlerStorageBucketsBrowserTest.StorageBucketsIntegrationTest/0
 -WebThemeEngineImplDefaultBrowserTest.ActiveLinkAndVisitedTextAreDistinctInDarkMode
 -WebThemeEngineImplDefaultBrowserTest.FieldAndCanvasAreDistinctInDarkMode
+
+# TODO(crbug.com/595373395): RenderFrameHostManagerPrewarmBrowserTest has been
+# failing on iOS Blink since https://crrev.com/c/8666780.
+-All/RenderFrameHostManagerPrewarmBrowserTest.CreateRenderFrameHostForPrewarmedProcess_Adopted/0
+-All/RenderFrameHostManagerPrewarmBrowserTest.CreateRenderFrameHostForPrewarmedProcess_UrlScopedReuseRejectsIneligiblePath/0
+-All/RenderFrameHostManagerPrewarmBrowserTest.CreateRenderFrameHostForPrewarmedProcess_UseCurrentRFHAndCrossSiteDiscard/0

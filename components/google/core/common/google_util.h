@@ -68,8 +68,13 @@ base::i18n::LanguageTag GetGoogleLocale(
 
 // Adds the Google locale string to the URL (e.g., hl=en-US).  This does not
 // check to see if the param already exists.
+[[nodiscard]] GURL AppendGoogleLocaleParam(
+    const GURL& url,
+    const std::string& application_locale);
+
+// Same as above, but takes a `base::i18n::LanguageTag`.
 GURL AppendGoogleLocaleParam(const GURL& url,
-                             const std::string& application_locale);
+                             const base::i18n::LanguageTag& application_locale);
 
 // Returns the Google country code string for the given Google homepage URL.
 // Returns an empty string if |google_homepage_url| contains no country code.
@@ -172,9 +177,9 @@ const std::vector<std::string>& GetGoogleRegistrableDomains();
 // Derived from net::AppendOrReplaceQueryParameter, that can't be used because
 // it escapes ":" to "%3A", but the servers requires the colon not to be
 // escaped. See: http://crbug.com/413845.
-GURL AppendToAsyncQueryParam(const GURL& url,
-                             const std::string& key,
-                             const std::string& value);
+[[nodiscard]] GURL AppendToAsyncQueryParam(const GURL& url,
+                                           const std::string& key,
+                                           const std::string& value);
 
 // Returns Google Search mode used by the user. This corresponds to the tab
 // (e.g. web result, image results, video results, etc.) the user is on. This

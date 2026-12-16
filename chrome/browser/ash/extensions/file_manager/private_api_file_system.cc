@@ -72,14 +72,14 @@
 #include "chrome/browser/ash/fileapi/file_system_backend.h"
 #include "chrome/browser/ash/fileapi/recent_disk_source.h"
 #include "chrome/browser/ash/policy/dlp/dialogs/files_policy_dialog.h"
+#include "chrome/browser/ash/policy/dlp/dlp_file_destination.h"
 #include "chrome/browser/ash/policy/dlp/dlp_files_controller_ash.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager_factory.h"
 #include "chrome/browser/ash/policy/dlp/files_policy_notification_manager.h"
 #include "chrome/browser/ash/policy/dlp/files_policy_notification_manager_factory.h"
 #include "chrome/browser/ash/policy/skyvault/policy_utils.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_file_destination.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chromeos/ash/components/browser_context_helper/browser_context_types.h"
@@ -100,6 +100,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/storage_partition.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/url_constants.h"
 #include "extensions/browser/extension_function.h"
 #include "extensions/browser/extension_util.h"
@@ -152,14 +153,11 @@ const char kRootPath[] = "/";
 void GetSizeStatsAsync(const base::FilePath& mount_path,
                        uint64_t* total_size,
                        uint64_t* remaining_size) {
-  std::optional<int64_t> size =
-      base::SysInfo::AmountOfTotalDiskSpace(mount_path);
-  if (size) {
-    *total_size = *size;
-  }
-  size = base::SysInfo::AmountOfFreeDiskSpace(mount_path);
-  if (size) {
-    *remaining_size = *size;
+  const std::optional<base::SysInfo::DiskSpaceInfo> disk_space =
+      base::SysInfo::AmountOfDiskSpace(mount_path);
+  if (disk_space) {
+    *total_size = disk_space->total.InBytes();
+    *remaining_size = disk_space->available.InBytes();
   }
 }
 
@@ -559,11 +557,10 @@ ExtensionFunction::ResponseAction FileWatchFunctionBase::Run() {
   }
 
   // First param is url of a file to watch.
-  if (args().empty() || !args()[0].is_string() ||
-      args()[0].GetString().empty()) {
+  if (args().empty() || !args()[0].is_string() || args()[0].GetStr().empty()) {
     return RespondNow(Error("Empty watch URL"));
   }
-  const std::string& url = args()[0].GetString();
+  std::string_view url = args()[0].GetStr();
 
   Profile* const profile = Profile::FromBrowserContext(browser_context());
   scoped_refptr<storage::FileSystemContext> file_system_context =
@@ -1589,6 +1586,10 @@ FileManagerPrivateInternalStartIOTaskFunction::Run() {
   const std::optional<Params> params = Params::Create(args());
   EXTENSION_FUNCTION_VALIDATE(params);
 
+  if (!render_frame_host() || !render_frame_host()->GetProcess()) {
+    return RespondNow(Error("Invalid state"));
+  }
+
   auto* const profile = Profile::FromBrowserContext(browser_context());
   scoped_refptr<storage::FileSystemContext> file_system_context =
       file_manager::util::GetFileSystemContextForRenderFrameHost(
@@ -1600,6 +1601,19 @@ FileManagerPrivateInternalStartIOTaskFunction::Run() {
     return RespondNow(Error("Cannot find VolumeManager"));
   }
 
+  auto type = IoTaskTypeToChromeEnum(params->type);
+  if (!type) {
+    return RespondNow(Error("Invalid I/O task type given."));
+  }
+
+  const std::vector<Profile*> profiles =
+      g_browser_process && g_browser_process->profile_manager()
+          ? g_browser_process->profile_manager()->GetLoadedProfiles()
+          : std::vector<Profile*>();
+  auto* const security_policy = ChildProcessSecurityPolicy::GetInstance();
+  const content::ChildProcessId child_process_id =
+      render_frame_host()->GetProcess()->GetID();
+
   storage::ExternalMountPoints* mount_points =
       storage::ExternalMountPoints::GetSystemInstance();
 
@@ -1609,6 +1623,12 @@ FileManagerPrivateInternalStartIOTaskFunction::Run() {
     storage::FileSystemURL cracked_url =
         file_system_context->CrackURLInFirstPartyContext(gurl);
     if (!cracked_url.is_valid()) {
+      return RespondNow(Error("Invalid source URL *", Redact(url)));
+    }
+    if (BelongsToOtherProfile(profile, profiles, /*crack_profile=*/nullptr,
+                              cracked_url) &&
+        (type.value() != file_manager::io_task::OperationType::kCopy ||
+         !security_policy->CanReadFile(child_process_id, cracked_url.path()))) {
       return RespondNow(Error("Invalid source URL *", Redact(url)));
     }
     base::FilePath virtual_path;
@@ -1624,19 +1644,25 @@ FileManagerPrivateInternalStartIOTaskFunction::Run() {
     cracked_url = mount_points->CreateCrackedFileSystemURL(
         cracked_url.storage_key(), storage::kFileSystemTypeExternal,
         virtual_path);
+    if (BelongsToOtherProfile(profile, profiles, /*crack_profile=*/nullptr,
+                              cracked_url) &&
+        (type.value() != file_manager::io_task::OperationType::kCopy ||
+         !security_policy->CanReadFile(child_process_id, cracked_url.path()))) {
+      return RespondNow(Error("Invalid source URL *", Redact(url)));
+    }
     source_urls.push_back(std::move(cracked_url));
-  }
-
-  auto type = IoTaskTypeToChromeEnum(params->type);
-  if (!type) {
-    return RespondNow(Error("Invalid I/O task type given."));
   }
 
   storage::FileSystemURL destination_folder_url;
   if (params->params.destination_folder_url) {
     destination_folder_url = file_system_context->CrackURLInFirstPartyContext(
         GURL(*(params->params.destination_folder_url)));
-    if (!destination_folder_url.is_valid()) {
+    // `startIOTask` is always invoked from the destination Files app window
+    // (e.g., paste, drop, or extract target), so legitimate destination folders
+    // always belong to the calling profile.
+    if (!destination_folder_url.is_valid() ||
+        BelongsToOtherProfile(profile, profiles, /*crack_profile=*/nullptr,
+                              destination_folder_url)) {
       return RespondNow(Error("Invalid destination folder url."));
     }
   }

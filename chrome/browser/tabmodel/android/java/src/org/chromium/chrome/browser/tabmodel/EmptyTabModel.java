@@ -24,6 +24,7 @@ import org.chromium.chrome.browser.tab.TabDestroyStatus;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tabmodel.NextTabPolicy.NextTabPolicySupplier;
+import org.chromium.chrome.browser.ui.browser_window.NativeBrowserWindowInterface;
 import org.chromium.components.split_tabs.SplitTabId;
 import org.chromium.components.split_tabs.SplitTabVisualData;
 import org.chromium.components.tab_groups.TabGroupColorId;
@@ -78,7 +79,8 @@ public class EmptyTabModel implements IncognitoTabModelInternal {
     }
 
     @Override
-    public void associateWithBrowserWindow(long nativeAndroidBrowserWindow) {}
+    public void associateWithBrowserWindow(
+            JniPtr<NativeBrowserWindowInterface> nativeAndroidBrowserWindow) {}
 
     @Override
     public void dissociateWithBrowserWindow() {}
@@ -164,6 +166,12 @@ public class EmptyTabModel implements IncognitoTabModelInternal {
     public NullableObservableSupplier<Tab> getCurrentTabSupplier() {
         assert false : "This should be unreachable in production, it may be mocked for testing.";
         return ObservableSuppliers.alwaysNull();
+    }
+
+    @Override
+    public NonNullObservableSupplier<List<Tab>> getForegroundTabsSupplier() {
+        assert false : "This should be unreachable in production, it may be mocked for testing.";
+        return ObservableSuppliers.createNonNull(Collections.emptyList());
     }
 
     @Override
@@ -494,6 +502,12 @@ public class EmptyTabModel implements IncognitoTabModelInternal {
     public @Nullable SplitTabId createSplit(List<Tab> tabs, SplitTabVisualData visualData) {
         return null;
     }
+
+    @Override
+    public void unsplit(SplitTabId splitTabId) {}
+
+    @Override
+    public void setSplitTabVisualData(SplitTabId splitTabId, SplitTabVisualData visualData) {}
 
     @Override
     public @Nullable SplitTabData getSplitTabData(SplitTabId splitTabId) {

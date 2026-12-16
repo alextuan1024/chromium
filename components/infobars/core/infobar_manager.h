@@ -5,13 +5,15 @@
 #ifndef COMPONENTS_INFOBARS_CORE_INFOBAR_MANAGER_H_
 #define COMPONENTS_INFOBARS_CORE_INFOBAR_MANAGER_H_
 
-#include <stddef.h>
-
+#include <concepts>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
 #include "base/observer_list.h"
+#include "base/observer_list_types.h"
 #include "base/supports_user_data.h"
 #include "components/infobars/core/infobar_delegate.h"
 #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
@@ -28,9 +30,9 @@ class InfoBar;
 class InfoBarManager : public base::SupportsUserData {
  public:
   // Observer class for infobar events.
-  class Observer {
+  class Observer : public base::CheckedObserver {
    public:
-    virtual ~Observer();
+    ~Observer() override;
 
     virtual void OnInfoBarAdded(InfoBar* infobar);
     virtual void OnInfoBarRemoved(InfoBar* infobar, bool animate);
@@ -53,7 +55,8 @@ class InfoBarManager : public base::SupportsUserData {
   // value of |replace_existing|, |infobar| is either deleted immediately
   // without being added, or is added as replacement for the matching infobar.
   //
-  // Returns the infobar if it was successfully added.
+  // Returns the infobar if it was successfully added, or null if it wasn't
+  // or an observer removed it again while being notified.
   template <typename T>
     requires std::derived_from<T, InfoBar>
   T* AddInfoBar(std::unique_ptr<T> infobar, bool replace_existing = false) {
@@ -89,9 +92,7 @@ class InfoBarManager : public base::SupportsUserData {
   }
 
   // Returns managed infobars.
-  const std::vector<raw_ptr<InfoBar, VectorExperimental>>& infobars() const {
-    return infobars_;
-  }
+  const std::vector<raw_ptr<InfoBar>>& infobars() const { return infobars_; }
 
   // Must be called when a navigation happens.
   void OnNavigation(const InfoBarDelegate::NavigationDetails& details);
@@ -138,7 +139,7 @@ class InfoBarManager : public base::SupportsUserData {
   // infobars directly once they've been added to this; instead, when we're
   // done with an infobar, we instruct it to delete itself and then orphan it.
   // See RemoveInfoBarInternal().
-  using InfoBars = std::vector<raw_ptr<InfoBar, VectorExperimental>>;
+  using InfoBars = std::vector<raw_ptr<InfoBar>>;
 
   void RemoveInfoBarInternal(InfoBar* infobar, bool animate);
 
@@ -151,8 +152,8 @@ class InfoBarManager : public base::SupportsUserData {
   // `AddInfoBar()`, `RemoveInfoBar()`, or `ReplaceInfoBar()`.
   base::ObserverList<Observer,
                      /*check_empty=*/true,
-                     base::ObserverListReentrancyPolicy::kAllowReentrancy>::
-      Unchecked observer_list_;
+                     base::ObserverListReentrancyPolicy::kAllowReentrancy>
+      observer_list_;
 };
 
 }  // namespace infobars

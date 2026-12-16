@@ -7,7 +7,9 @@
 #include <memory>
 
 #include "base/command_line.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
@@ -15,12 +17,16 @@
 #include "base/values.h"
 #include "base/version_info/version_info.h"
 #include "build/branding_buildflags.h"
+#include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/component_updater/optimization_guide_on_device_model_installer.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/metrics/chrome_metrics_service_accessor.h"
+#include "chrome/browser/optimization_guide/model_execution/on_device_model_ui_metadata.h"
 #include "chrome/browser/optimization_guide/prediction/chrome_profile_download_service_tracker.h"
 #include "chrome/common/channel_info.h"
 #include "chrome/common/chrome_paths.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/component_updater/installer_policies/prediction_model_component_installer.h"
 #include "components/optimization_guide/core/delivery/optimization_guide_model_provider.h"
 #include "components/optimization_guide/core/delivery/prediction_manager.h"
@@ -35,6 +41,11 @@
 #include "content/public/browser/service_process_host.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "components/optimization_guide/core/model_execution/android/android_manifest.h"
+#include "components/optimization_guide/core/model_execution/manifest_provider.h"
+#endif
 
 namespace optimization_guide {
 
@@ -156,7 +167,9 @@ ChromePredictionManager::ChromePredictionManager()
       prediction_manager_(&prediction_model_store_,
                           g_browser_process->shared_url_loader_factory(),
                           g_browser_process->local_state(),
-                          g_browser_process->GetApplicationLocale(),
+                          g_browser_process->GetFeatures()
+                              ->application_locale_storage()
+                              ->GetTag(),
                           OptimizationGuideLogger::GetInstance(),
                           base::BindRepeating(&unzip::LaunchUnzipper)) {
   prediction_model_store_.Initialize(GetBaseStoreDir());
@@ -170,7 +183,8 @@ OptimizationGuideGlobalState::OptimizationGuideGlobalState(
     LaunchServiceCallback launch_service_callback) {
   auto manifest_broker_state = std::make_unique<ManifestBrokerState>(
       *g_browser_process->local_state(), CreateManifestDelegate(),
-      launch_service_callback, g_browser_process->component_updater());
+      launch_service_callback, g_browser_process->component_updater(),
+      base::BindRepeating(&IsOnDeviceModelEnabled));
 
   manifest_broker_state->performance_classifier()
       .ListenForPerformanceClassAvailable(
@@ -184,8 +198,13 @@ OptimizationGuideGlobalState::OptimizationGuideGlobalState(
 OptimizationGuideGlobalState::OptimizationGuideGlobalState() {
 
 #if BUILDFLAG(IS_ANDROID)
-  on_device_capability_ =
-      std::make_unique<ModelBrokerAndroid>(*g_browser_process->local_state());
+  on_device_capability_ = std::make_unique<ModelBrokerAndroid>(
+      *g_browser_process->local_state(),
+      component_updater::CreateManifestProvider(
+          base::FilePath(kAndroidSummarizerConfigFileName),
+          // Keep update disabled on metered connections until the component
+          // payload size is known and capable for metered connections.
+          /*allow_updates_on_metered_connections=*/false));
 #else   // !BUILDFLAG(IS_ANDROID)
   // Create a stub capability that can't do anything.
   on_device_capability_ = std::make_unique<OnDeviceCapability>();

@@ -18,8 +18,10 @@
 #include "chrome/browser/contextual_tasks/contextual_tasks.mojom.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_types.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_ui_service.h"
-#include "chrome/browser/ui/views/permissions/permission_prompt_observer.h"
+#include "chrome/browser/speech/speech_audio_level_observer.h"
 #include "components/omnibox/browser/searchbox.mojom.h"
+#include "components/omnibox/common/input_state.h"
+#include "components/permissions/permission_prompt_observer.h"
 #include "content/public/browser/document_user_data.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
@@ -66,15 +68,19 @@ class ContextualTasksExtensionHandler
       public composebox::mojom::PageHandlerFactory,
       public composebox::mojom::PageHandler,
       public searchbox::mojom::PageHandler,
-      public PermissionPromptObserver::Observer {
+      public permissions::PermissionPromptObserver::Observer,
+      public speech::SpeechAudioLevelObserver::Observer {
  public:
   ~ContextualTasksExtensionHandler() override;
 
   void OnLensOverlayStateChanged(bool is_showing);
 
-  // PermissionPromptObserver::Observer:
+  // permissions::PermissionPromptObserver::Observer:
   void OnPermissionPromptChanged(bool is_showing,
                                  const gfx::Size& prompt_size) override;
+
+  // speech::SpeechAudioLevelObserver::Observer:
+  void OnSpeechAudioLevelChanged(float level) override;
 
   void BindContextualTasksFactory(
       mojo::PendingReceiver<
@@ -149,9 +155,8 @@ class ContextualTasksExtensionHandler
                    bool shift_key,
                    bool is_voice_search) override;
 
-  void SetActiveToolMode(omnibox::ToolMode tool, bool is_set_by_aim) override;
-  void SetActiveModelMode(omnibox::ModelMode model,
-                          bool is_set_by_aim) override;
+  void SetActiveToolMode(omnibox::ToolKey tool, bool is_set_by_aim) override;
+  void SetActiveModelMode(omnibox::ModelKey model, bool is_set_by_aim) override;
 
   // These are stubs required to implement searchbox::mojom::PageHandler
   // (which is shared with Realbox) but are not used by the extension
@@ -227,8 +232,8 @@ class ContextualTasksExtensionHandler
   void DeleteTabContext(int32_t tab_id) override;
   void ClearFiles(bool should_block_auto_suggested_tabs) override;
   void OpenLensSearch() override;
-  void RecordToolSelectionAction(omnibox::ToolMode tool) override;
-  void RecordModelSelectionAction(omnibox::ModelMode model) override;
+  void RecordToolSelectionAction(omnibox::ToolKey tool) override;
+  void RecordModelSelectionAction(omnibox::ModelKey model) override;
   void ActivateMetricsFunnel(const std::string& funnel_name) override;
   void GetDriveDisclaimerStatus(
       GetDriveDisclaimerStatusCallback callback) override;
@@ -311,12 +316,12 @@ class ContextualTasksExtensionHandler
       subscribed_session_handle_;
   base::CallbackListSubscription tab_context_subscription_;
 
-  base::ScopedObservation<PermissionPromptObserver,
-                          PermissionPromptObserver::Observer>
+  base::ScopedObservation<permissions::PermissionPromptObserver,
+                          permissions::PermissionPromptObserver::Observer>
       permission_prompt_observation_{this};
-
-  omnibox::ToolMode active_tool_ = omnibox::TOOL_MODE_UNSPECIFIED;
-  omnibox::ModelMode active_model_ = omnibox::MODEL_MODE_UNSPECIFIED;
+  base::ScopedObservation<speech::SpeechAudioLevelObserver,
+                          speech::SpeechAudioLevelObserver::Observer>
+      speech_audio_level_observation_{this};
 
   std::unique_ptr<ui::TrackedElementHandler> tracked_element_handler_;
 #if !BUILDFLAG(IS_ANDROID)

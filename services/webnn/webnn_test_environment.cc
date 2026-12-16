@@ -6,12 +6,15 @@
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/task/sequence_manager/task_queue.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/run_until.h"
 #include "gpu/command_buffer/service/gpu_task_priority.h"
 #include "gpu/command_buffer/service/scheduler.h"
+#include "gpu/command_buffer/service/sync_point_manager.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
@@ -24,7 +27,23 @@
 
 #if BUILDFLAG(WEBNN_USE_TFLITE) || BUILDFLAG(WEBNN_USE_LITERT)
 #include "services/webnn/host/weights_file_creator_impl.h"
-#include "services/webnn/public/cpp/in_process_context_provider.h"  // nogncheck
+#include "services/webnn/in_process_context_provider.h"
+#endif
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+#include <iterator>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "base/check.h"
+#include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
+#include "base/thread_annotations.h"
+#include "build/build_config.h"
+#include "services/webnn/webnn_dawn_wire_test_helper.h"
+#include "third_party/dawn/include/dawn/native/DawnNative.h"  // nogncheck
+#include "third_party/dawn/include/dawn/webgpu_cpp.h"         // nogncheck
 #endif
 
 #if BUILDFLAG(IS_APPLE)
@@ -39,6 +58,160 @@
 namespace webnn::test {
 
 namespace {
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+constexpr wgpu::BackendType GetPreferredDawnBackendType() {
+#if BUILDFLAG(IS_APPLE)
+  return wgpu::BackendType::Metal;
+#elif BUILDFLAG(IS_WIN)
+  return wgpu::BackendType::D3D12;
+#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+  return wgpu::BackendType::Vulkan;
+#else
+  return wgpu::BackendType::Undefined;
+#endif
+}
+
+constexpr bool ShouldForceFallbackAdapter() {
+#if BUILDFLAG(IS_LINUX)
+  // Prefer Chromium's bundled SwiftShader ICD on Linux unit tests instead of
+  // loading uninstrumented host Vulkan drivers (which are slow to initialize
+  // and incompatible with TSan/MSan).
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Pools `dawn::native::Instance` objects across tests so backend libraries
+// (such as Vulkan/Metal/D3D12 ICDs) are not repeatedly `dlopen`ed, enumerated,
+// and `dlclose`d for every test context, which otherwise causes `TestFuture`
+// timeouts under ASan/TSan. Each active `TestDawnWireContext` exclusively owns
+// its checked-out `dawn::native::Instance` while in use.
+class DawnNativeInstancePool {
+ public:
+  void WarmUp() {
+    {
+      base::AutoLock auto_lock(lock_);
+      if (warmed_up_) {
+        return;
+      }
+      warmed_up_ = true;
+    }
+
+    // Pre-create and enumerate two instances outside per-call `TestFuture`
+    // timeouts (covering tests that hold two contexts simultaneously).
+    std::vector<std::unique_ptr<dawn::native::Instance>> instances;
+    instances.reserve(2);
+    for (int i = 0; i < 2; ++i) {
+      if (auto instance = CreateAndEnumerateInstance()) {
+        instances.push_back(std::move(instance));
+      }
+    }
+
+    base::AutoLock auto_lock(lock_);
+    for (auto& instance : instances) {
+      free_instances_.push_back(std::move(instance));
+    }
+  }
+
+  std::unique_ptr<dawn::native::Instance> Acquire() {
+    {
+      base::AutoLock auto_lock(lock_);
+      if (!free_instances_.empty()) {
+        auto instance = std::move(free_instances_.back());
+        free_instances_.pop_back();
+        return instance;
+      }
+    }
+    return CreateAndEnumerateInstance();
+  }
+
+  void Release(std::unique_ptr<dawn::native::Instance> instance) {
+    if (!instance || !instance->Get()) {
+      return;
+    }
+    base::AutoLock auto_lock(lock_);
+    free_instances_.push_back(std::move(instance));
+  }
+
+ private:
+  static std::unique_ptr<dawn::native::Instance> CreateAndEnumerateInstance() {
+    static constexpr wgpu::InstanceFeatureName kTimedWaitAny =
+        wgpu::InstanceFeatureName::TimedWaitAny;
+    wgpu::InstanceDescriptor instance_desc = {};
+    instance_desc.requiredFeatureCount = 1;
+    instance_desc.requiredFeatures = &kTimedWaitAny;
+
+    static constexpr const char* kEnabledInstanceToggles[] = {
+        "allow_unsafe_apis"};
+    wgpu::DawnTogglesDescriptor toggles_desc = {};
+    toggles_desc.enabledToggles = kEnabledInstanceToggles;
+    toggles_desc.enabledToggleCount = std::size(kEnabledInstanceToggles);
+    instance_desc.nextInChain = &toggles_desc;
+
+    auto instance = std::make_unique<dawn::native::Instance>(&instance_desc);
+    if (!instance->Get()) {
+      return nullptr;
+    }
+
+    wgpu::RequestAdapterOptions adapter_options = {};
+    adapter_options.backendType = GetPreferredDawnBackendType();
+    adapter_options.forceFallbackAdapter = ShouldForceFallbackAdapter();
+    if (instance->EnumerateAdapters(&adapter_options).empty() &&
+        adapter_options.backendType != wgpu::BackendType::Undefined) {
+      adapter_options.backendType = wgpu::BackendType::Undefined;
+      adapter_options.forceFallbackAdapter = false;
+      instance->EnumerateAdapters(&adapter_options);
+    }
+    return instance;
+  }
+
+  base::Lock lock_;
+  bool warmed_up_ GUARDED_BY(lock_) = false;
+  std::vector<std::unique_ptr<dawn::native::Instance>> free_instances_
+      GUARDED_BY(lock_);
+};
+
+DawnNativeInstancePool& GetDawnNativeInstancePool() {
+  static base::NoDestructor<DawnNativeInstancePool> pool;
+  return *pool;
+}
+
+class PooledDawnNativeInstance : public TestDawnNativeInstance {
+ public:
+  explicit PooledDawnNativeInstance(
+      std::unique_ptr<dawn::native::Instance> instance)
+      : instance_(std::move(instance)) {
+    CHECK(instance_);
+    CHECK(instance_->Get());
+  }
+
+  ~PooledDawnNativeInstance() override {
+    GetDawnNativeInstancePool().Release(std::move(instance_));
+  }
+
+  WGPUInstanceImpl* Get() override { return instance_->Get(); }
+  const DawnProcTable& GetProcs() const override {
+    return dawn::native::GetProcs();
+  }
+  bool ProcessEvents() override {
+    return dawn::native::InstanceProcessEvents(instance_->Get());
+  }
+
+ private:
+  std::unique_ptr<dawn::native::Instance> instance_;
+};
+
+std::unique_ptr<TestDawnNativeInstance> AcquirePooledDawnNativeInstance() {
+  std::unique_ptr<dawn::native::Instance> instance =
+      GetDawnNativeInstancePool().Acquire();
+  if (!instance || !instance->Get()) {
+    return nullptr;
+  }
+  return std::make_unique<PooledDawnNativeInstance>(std::move(instance));
+}
+#endif  // BUILDFLAG(WEBNN_USE_LITERT)
 
 // Mimics the renderer-process behavior of falling back to an in-process
 // backend (TFLite, LiteRT, or ORT) when the GPU-process
@@ -104,11 +277,14 @@ class InProcessFallbackContextProvider : public mojom::WebNNContextProvider {
     WeightsFileCreatorImpl::Create(
         weights_file_creator.InitWithNewPipeAndPassReceiver(), url::Origin(),
         is_incognito_);
-    mojo::ScopedMessagePipeHandle in_process_pipe =
-        webnn::CreateInProcessContextProvider(weights_file_creator.PassPipe(),
-                                              task_runner_);
-    in_process_remote_.Bind(mojo::PendingRemote<mojom::WebNNContextProvider>(
-        std::move(in_process_pipe), 0u));
+    WebGPUContextHelperCallback webgpu_context_helper;
+#if BUILDFLAG(WEBNN_USE_LITERT)
+    webgpu_context_helper = base::BindRepeating(&CreateTestWebGpuContext);
+#endif
+    BindInProcessContextProvider(
+        in_process_remote_.BindNewPipeAndPassReceiver(),
+        std::move(weights_file_creator), task_runner_,
+        std::move(webgpu_context_helper));
   }
 #endif  // BUILDFLAG(WEBNN_USE_TFLITE) || BUILDFLAG(WEBNN_USE_LITERT)
 
@@ -136,6 +312,16 @@ class TaskEnvironmentWithGpuPriorities : public base::test::TaskEnvironment {
 };
 
 }  // namespace
+
+#if BUILDFLAG(WEBNN_USE_LITERT)
+void CreateTestWebGpuContext(
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+    WebGpuContextHelperOnceCallback callback) {
+  CreateTestDawnWireWebGpuContext(
+      base::BindOnce(&AcquirePooledDawnNativeInstance), std::move(task_runner),
+      std::move(callback));
+}
+#endif  // BUILDFLAG(WEBNN_USE_LITERT)
 
 FakeWebNNBrowserHostForTesting::FakeWebNNBrowserHostForTesting()
     : receiver_(this) {}
@@ -232,10 +418,26 @@ WebNNTestEnvironment::WebNNTestEnvironment(
           task_environment
               ? std::move(task_environment)
               : std::make_unique<TaskEnvironmentWithGpuPriorities>()),
-      destruction_callback_(
-          base::BindRepeating(&WebNNTestEnvironment::OnContextDestroyed,
-                              base::Unretained(this))) {
-  WebNNContextImpl::SetDestructionCallbackForTesting(&destruction_callback_);
+      sync_point_manager_(std::make_unique<gpu::SyncPointManager>()),
+      scheduler_(gpu::Scheduler::Create(sync_point_manager_.get())),
+      initial_created_context_count_(
+          WebNNContextImpl::GetTotalCreatedContextCountForTesting()) {
+  WebNNContextImpl::SetDestructionCallbackForTesting(base::BindRepeating(
+      [](scoped_refptr<base::SingleThreadTaskRunner> main_task_runner,
+         base::WeakPtr<WebNNTestEnvironment> self) {
+        if (main_task_runner->RunsTasksInCurrentSequence()) {
+          if (self) {
+            self->OnContextDestroyed();
+          }
+        } else {
+          main_task_runner->PostTask(
+              FROM_HERE,
+              base::BindOnce(&WebNNTestEnvironment::OnContextDestroyed,
+                             std::move(self)));
+        }
+      },
+      task_environment_->GetMainThreadTaskRunner(),
+      weak_factory_.GetWeakPtr()));
   gpu::GpuFeatureInfo gpu_feature_info;
   gpu::GPUInfo gpu_info;
 
@@ -252,15 +454,6 @@ WebNNTestEnvironment::WebNNTestEnvironment(
         DISABLE_WEBNN_FOR_GPU);
   }
 
-  // Initialize a Gpu Scheduler so tests can also use a scheduler
-  // runner without the Gpu service. We only need to initialize once for the
-  // whole GPU process and no teardown logic is needed, so use a global
-  // singleton here. The sync point manager must come first since it is
-  // passed to the scheduler as a naked pointer.
-  static base::NoDestructor<gpu::SyncPointManager> g_webnn_sync_point_manager;
-  static base::NoDestructor<gpu::Scheduler> g_webnn_scheduler{
-      g_webnn_sync_point_manager.get()};
-
   mojo::PendingRemote<mojom::WebNNBrowserHost> webnn_browser_host_proxy;
   fake_webnn_browser_host_.Bind(
       webnn_browser_host_proxy.InitWithNewPipeAndPassReceiver());
@@ -268,7 +461,7 @@ WebNNTestEnvironment::WebNNTestEnvironment(
       std::move(gpu_feature_info), std::move(gpu_info),
       /*shared_image_manager=*/nullptr, /*peak_memory_monitor=*/nullptr,
       std::move(lose_all_contexts_callback),
-      task_environment_->GetMainThreadTaskRunner(), g_webnn_scheduler.get(),
+      task_environment_->GetMainThreadTaskRunner(), scheduler_.get(),
       std::move(webnn_browser_host_proxy));
   context_provider_->SetDisconnectHandlerForTesting(base::BindRepeating(
       &WebNNTestEnvironment::OnReceiverDisconnected, base::Unretained(this)));
@@ -276,7 +469,15 @@ WebNNTestEnvironment::WebNNTestEnvironment(
 
 void WebNNTestEnvironment::BindWebNNContextProvider(
     mojo::PendingReceiver<mojom::WebNNContextProvider> pending_receiver,
-    bool is_incognito) {
+    bool is_incognito,
+    bool are_third_party_cookies_blocked) {
+#if BUILDFLAG(WEBNN_USE_LITERT)
+  if (!WebNNContextProviderImpl::HasBackendForTesting() &&
+      base::FeatureList::IsEnabled(
+          mojom::features::kWebNNLiteRTGpuInRenderer)) {
+    GetDawnNativeInstancePool().WarmUp();
+  }
+#endif
   // All tests use the same client ID since no other client exists.
   constexpr int32_t kFakeClientIdForTesting = 0;
   // All tests use the same tracing ID since no other client exists.
@@ -285,7 +486,10 @@ void WebNNTestEnvironment::BindWebNNContextProvider(
   mojo::PendingRemote<mojom::WebNNContextProvider> gpu_process_remote;
   context_provider_->BindWebNNContextProvider(
       gpu_process_remote.InitWithNewPipeAndPassReceiver(),
-      {is_incognito, kFakeClientIdForTesting, kFakeClientTracingIdForTesting});
+      {.is_incognito = is_incognito,
+       .are_third_party_cookies_blocked = are_third_party_cookies_blocked,
+       .client_id = kFakeClientIdForTesting,
+       .client_tracing_id = kFakeClientTracingIdForTesting});
 
   mojo::MakeSelfOwnedReceiver(
       std::make_unique<InProcessFallbackContextProvider>(
@@ -301,12 +505,6 @@ void WebNNTestEnvironment::OnReceiverDisconnected() {
 }
 
 void WebNNTestEnvironment::OnContextDestroyed() {
-  if (!task_environment_->GetMainThreadTaskRunner()->BelongsToCurrentThread()) {
-    task_environment_->GetMainThreadTaskRunner()->PostTask(
-        FROM_HERE, base::BindOnce(&WebNNTestEnvironment::OnContextDestroyed,
-                                  base::Unretained(this)));
-    return;
-  }
   destroyed_context_count_++;
 }
 
@@ -314,20 +512,23 @@ void WebNNTestEnvironment::WaitForAllContextsToBeDestroyed() {
   // Mojo pipe closure notifications are delivered by the IO thread (managed
   // by ScopedMojoIoForTest inside TaskEnvironment). Flushing the thread pool
   // and worker thread ensures those notifications have been forwarded to the
-  // GPU scheduler, which then posts disconnect tasks to the main thread.
+  // GPU scheduler or in-renderer context sequence, which then posts disconnect
+  // and removal tasks.
   base::ThreadPoolInstance::Get()->FlushForTesting();
   context_provider_->FlushForTesting();
 
-  // Wait for all contexts to be fully destroyed (not just removed from the
-  // provider's map). After RemoveWebNNContextImpl erases a context,
-  // OnTaskRunnerDeleter posts the actual deletion to the owning task runner.
-  // The destructor explicitly resets gpu_task_scheduler_ (releasing
-  // MultiplexRouter refs) then fires our callback, incrementing
-  // destroyed_context_count_.
-  const size_t target_destroyed =
-      destroyed_context_count_ + context_provider_->GetContextCountForTesting();
-  EXPECT_TRUE(base::test::RunUntil(
-      [&]() { return destroyed_context_count_ >= target_destroyed; }));
+  // Wait for all contexts created in this environment (both GPU-process and
+  // in-renderer) to finish ~WebNNContextImpl(). For contexts deleted on a
+  // worker sequence via OnTaskRunnerDeleter, the destruction callback posts
+  // back to the main thread to wake RunUntil without data races.
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    const size_t created_context_count =
+        WebNNContextImpl::GetTotalCreatedContextCountForTesting() -
+        initial_created_context_count_;
+    return destroyed_context_count_ >= created_context_count;
+  }));
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+  context_provider_->FlushForTesting();
 }
 
 void WebNNTestEnvironment::RunUntilIdle() {
@@ -342,7 +543,10 @@ void WebNNTestEnvironment::TearDown() {
 }
 
 WebNNTestEnvironment::~WebNNTestEnvironment() {
-  WebNNContextImpl::SetDestructionCallbackForTesting(nullptr);
+  WaitForAllContextsToBeDestroyed();
+  context_provider_.reset();
+  task_environment_->RunUntilIdle();
+  WebNNContextImpl::SetDestructionCallbackForTesting({});
 }
 
 }  // namespace webnn::test

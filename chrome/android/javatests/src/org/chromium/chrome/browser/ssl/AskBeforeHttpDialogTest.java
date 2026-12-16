@@ -20,25 +20,21 @@ import org.junit.runner.RunWith;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CommandLineFlags;
-import org.chromium.base.test.util.CriteriaHelper;
-import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.chrome.browser.preferences.Pref;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.transit.ssl.AskBeforeHttpDialogFacility;
 import org.chromium.chrome.test.transit.tabmodel.TabClosingCondition;
-import org.chromium.components.browser_ui.modaldialog.ModalDialogTestUtils;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.content_public.common.ContentSwitches;
 import org.chromium.net.test.EmbeddedTestServer;
-import org.chromium.ui.modaldialog.ModalDialogManager;
 
 @RunWith(ChromeJUnit4ClassRunner.class)
 @Batch(Batch.PER_CLASS)
@@ -68,7 +64,7 @@ public class AskBeforeHttpDialogTest {
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
+                    UserPrefs.get(mActivityTestRule.getProfile(false))
                             .setBoolean(Pref.HTTPS_ONLY_MODE_ENABLED, true);
                 });
     }
@@ -80,7 +76,7 @@ public class AskBeforeHttpDialogTest {
         // Unsets the HFM preference, which also clears the allowlist.
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
+                    UserPrefs.get(mActivityTestRule.getProfile(false))
                             .setBoolean(Pref.HTTPS_ONLY_MODE_ENABLED, false);
                 });
     }
@@ -172,7 +168,6 @@ public class AskBeforeHttpDialogTest {
 
     @Test
     @LargeTest
-    @DisabledTest(message = "https://crbug.com/581428041")
     public void testDialogIsShownAndClickLearnMoreWorks() {
         // Expect 0 = "TOTAL_VISITS" and 4 = "SHOW_LEARN_MORE" once, and 0 = "SHOW" once.
         var histogramWatcher =
@@ -195,19 +190,23 @@ public class AskBeforeHttpDialogTest {
         assertTrue(newTab.getTab().getUrl().getSpec().contains("p=first_mode"));
 
         // Close the new tab, which should bring us back to the original tab and resume the dialog.
-        ChromeTriggers.closeCurrentTabTo(newTab)
-                .waitFor(new TabClosingCondition(newTab.tabModelElement));
-
-        // Wait for the dialog to be shown again on the original tab.
-        CriteriaHelper.pollUiThread(
-                () -> mActivityTestRule.getActivity().getModalDialogManager().isShowing());
-        ModalDialogTestUtils.checkCurrentPresenter(
-                mActivityTestRule.getActivity().getModalDialogManager(),
-                ModalDialogManager.ModalDialogType.TAB);
+        // The resumed tab modal dialog disables the menu button, so skip the default
+        // ToolbarFacility (which expects an enabled menu button).
+        AskBeforeHttpDialogFacility resumedDialog = new AskBeforeHttpDialogFacility();
+        CtaPageStation resumedPage =
+                ChromeTriggers.closeCurrentTabTo(newTab)
+                        .reach(
+                                newTab.nextTabSelected(
+                                                CtaPageStation.newGenericBuilder()
+                                                        .withFacility(resumedDialog))
+                                        .withoutDefaultChild(CtaPageStation::getDefaultToolbar));
 
         // We should not log a user decision or double count SHOW, as we treat the dialog as still
         // being present.
         histogramWatcher.assertExpected();
+
+        // Dismiss the dialog so it does not leak into the next batched test.
+        resumedDialog.clickContinue(resumedPage, httpUrl);
     }
 
     @Test
@@ -259,19 +258,18 @@ public class AskBeforeHttpDialogTest {
         assertEquals(initialUrl, finalPage.getTab().getUrl().getSpec());
 
         // Press the forward button. Wait for the dialog to reappear.
-        ThreadUtils.runOnUiThreadBlocking(() -> finalPage.getTab().goForward());
-
-        // Wait for the dialog to be shown again.
-        CriteriaHelper.pollUiThread(
-                () -> mActivityTestRule.getActivity().getModalDialogManager().isShowing());
-        ModalDialogTestUtils.checkCurrentPresenter(
-                mActivityTestRule.getActivity().getModalDialogManager(),
-                ModalDialogManager.ModalDialogType.TAB);
+        AskBeforeHttpDialogFacility forwardDialog = new AskBeforeHttpDialogFacility();
+        finalPage
+                .runOnUiThreadTo(() -> finalPage.getTab().goForward())
+                .enterFacility(forwardDialog);
 
         // Verify we navigated to the http url that is displaying the dialog
         assertEquals(httpUrl, finalPage.getTab().getUrl().getSpec());
 
         histogramWatcher.assertExpected();
+
+        // Dismiss the dialog so it does not leak into the next batched test.
+        forwardDialog.clickGoBack(finalPage, initialUrl);
     }
 
     @Test

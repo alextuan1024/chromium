@@ -45,7 +45,9 @@ public interface MultiInstanceOrchestrator {
      * Creates a new ChromeTabbedActivity instance.
      *
      * @param sourceActivity The activity used to launch the intent.
-     * @param isIncognito Whether the new window should be in incognito mode.
+     * @param profile The {@link Profile} to bind the new window to, or {@code null} to use the
+     *     default regular profile. Opens an incognito window when {@code profile} is
+     *     off-the-record.
      * @param additionalIntentExtras An optional bundle specifying extras to add to the intent used
      *     to create the new window.
      * @param startActivityOptions An optional bundle that will be used to start the activity.
@@ -54,10 +56,30 @@ public interface MultiInstanceOrchestrator {
      */
     boolean createNewWindow(
             Activity sourceActivity,
-            boolean isIncognito,
+            @Nullable Profile profile,
             @Nullable Bundle additionalIntentExtras,
             @Nullable Bundle startActivityOptions,
             @NewWindowAppSource int source);
+
+    /**
+     * Focuses the most recently accessed live {@code ChromeTabbedActivity} matching {@code
+     * profile}, or creates a new window for {@code profile} if none is currently open.
+     *
+     * <p>{@code profile} must be a regular (non-off-the-record) {@link Profile}. If incognito
+     * windows are forced by policy for {@code profile}, its primary off-the-record profile is
+     * targeted instead; otherwise incognito windows are ignored. When multi-profile or
+     * multi-instance API 31+ support is disabled, this delegates directly to {@link
+     * #createNewWindow}.
+     *
+     * @param sourceActivity The activity initiating the request.
+     * @param profile The target regular {@link Profile}. Must not be off-the-record.
+     * @param source The new window creation source used for metrics if a new window is created.
+     * @return {@code true} if an existing window was matched (and moved to the front if in a
+     *     different task than {@code sourceActivity}) or a new window was successfully created,
+     *     {@code false} otherwise.
+     */
+    boolean focusExistingWindowOrCreateNewForProfile(
+            Activity sourceActivity, Profile profile, @NewWindowAppSource int source);
 
     /**
      * Creates a new ChromeTabbedActivity instance from an existing {@link WebContents}.
@@ -193,7 +215,8 @@ public interface MultiInstanceOrchestrator {
      * @param parentTabId The ID of the parent tab, or {@link Tab#INVALID_TAB_ID}.
      * @param preferNew Whether we should prioritize launching the tab in a new window.
      * @param isIncognito Whether the target window should be an incognito window when supported.
-     * @param openInTabGroup Whether additional URLs should be opened in a tab group with the primary URL.
+     * @param openInTabGroup Whether additional URLs should be opened in a tab group with the
+     *     primary URL.
      * @return {@code true} if the url launch request was successful, {@code false} otherwise.
      */
     boolean openUrlsInOtherWindow(

@@ -8,13 +8,13 @@
 #include <optional>
 #include <utility>
 
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
+#include "base/types/optional_util.h"
 #include "build/build_config.h"
 #include "chrome/browser/favicon/favicon_utils.h"
 #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
@@ -31,9 +31,11 @@
 #include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
 #include "chrome/browser/ui/tabs/split_tab_util.h"
+#include "chrome/browser/ui/tabs/tab_accessibility.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_group_deletion_dialog_controller.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
+#include "chrome/browser/ui/tabs/tab_group_strings.h"
 #include "chrome/browser/ui/tabs/tab_group_theme.h"
 #include "chrome/browser/ui/tabs/tab_menu_model.h"
 #include "chrome/browser/ui/tabs/tab_menu_model_delegate.h"
@@ -43,7 +45,6 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
 #include "chrome/browser/ui/tabs/tab_utils.h"
-#include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/contextual_tasks/contextual_tasks_close_button_controller.h"
 #include "chrome/browser/ui/views/frame/browser_frame_view.h"
@@ -51,10 +52,8 @@
 #include "chrome/browser/ui/views/frame/browser_widget.h"
 #include "chrome/browser/ui/views/frame/glass_frame_service.h"
 #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-#include "chrome/browser/ui/views/tabs/groups/tab_group_accessibility.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab.h"
-#include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
 #include "chrome/browser/ui/views/tabs/tab_strip.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
@@ -177,7 +176,11 @@ void BrowserTabStripController::InitFromModel(TabStrip* tabstrip) {
 
   // Set the active selected tab.
   if (!model_->empty()) {
-    tabstrip_->SetSelection(GetSelectionModel());
+    const tabs::TabStripModelSelectionState& selection_state =
+        model_->selection_model();
+    tabstrip_->SetSelection(selection_state.selected_tabs(),
+                            selection_state.active_tab_handle(),
+                            selection_state.anchor_tab_handle());
   }
 
   tabstrip_->StopAnimating();
@@ -191,10 +194,6 @@ void BrowserTabStripController::InitFromModel(TabStrip* tabstrip) {
                 base::Unretained(this)));
     OnGlassFrameEligibilityChanged(
         service->IsBrowserWindowEligible(browser_view_->browser()));
-  }
-
-  if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
-    UpdateAllTabsFocusFreezing();
   }
 }
 
@@ -594,16 +593,14 @@ void BrowserTabStripController::OnTabStripModelChanged(
                                .is_pinned = tab_interface->IsPinned()});
       }
       AddTabs(tabs_to_add);
-      for (const auto& contents : change.GetInsert()->contents) {
-        UpdateTabFocusFreezing(contents.tab->GetHandle());
-      }
       break;
     }
     case TabStripModelChange::kRemoved: {
       for (const auto& contents : change.GetRemove()->contents) {
         hover_tab_selector_.CancelTabTransition();
         tabstrip_->RemoveTabAt(contents.contents, contents.index,
-                               contents.contents == selection.old_contents);
+                               contents.tab->GetHandle() ==
+                                   selection.old_state.active_tab_handle());
         if (contents.remove_reason ==
                 TabRemovedReason::kInsertedIntoSidePanel ||
             contents.remove_reason ==
@@ -630,7 +627,9 @@ void BrowserTabStripController::OnTabStripModelChanged(
   }
 
   if (selection.selection_changed()) {
-    tabstrip_->SetSelection(selection.new_model);
+    tabstrip_->SetSelection(selection.new_state.selected_tabs(),
+                            selection.new_state.active_tab_handle(),
+                            selection.new_state.anchor_tab_handle());
   }
 }
 
@@ -673,22 +672,14 @@ void BrowserTabStripController::OnTabGroupChanged(
       const TabGroupChange::VisualsChange* visuals_delta =
           change.GetVisualsChange();
       const tab_groups::TabGroupVisualData* old_visuals =
-          visuals_delta->old_visuals;
+          base::OptionalToPtr(visuals_delta->old_visuals);
       const tab_groups::TabGroupVisualData* new_visuals =
-          visuals_delta->new_visuals;
+          base::OptionalToPtr(visuals_delta->new_visuals);
       if (old_visuals &&
           old_visuals->is_collapsed() != new_visuals->is_collapsed()) {
         gfx::Range tabs_in_group = ListTabsInGroup(change.group);
         for (auto i = tabs_in_group.start(); i < tabs_in_group.end(); ++i) {
           tabstrip_->tab_at(i)->SetVisible(!new_visuals->is_collapsed());
-          if (new_visuals->is_collapsed()) {
-            tabstrip_->tab_at(i)->CreateFreezingVote(
-                FreezingVoteReason::kCollapsedGroup,
-                model_->GetWebContentsAt(i));
-          } else {
-            tabstrip_->tab_at(i)->ReleaseFreezingVote(
-                FreezingVoteReason::kCollapsedGroup);
-          }
         }
       }
 
@@ -716,7 +707,6 @@ void BrowserTabStripController::OnTabPinnedStateChanged(tabs::TabHandle tab) {
   if (tabs::TabInterface* tab_interface = tab.Get()) {
     tabstrip_->OnTabPinnedStateChanged(tab, tab_interface->IsPinned());
   }
-  UpdateTabFocusFreezing(tab);
 }
 
 void BrowserTabStripController::TabGroupedStateChanged(
@@ -733,24 +723,12 @@ void BrowserTabStripController::TabGroupedStateChanged(
   if (new_group.has_value()) {
     tabstrip_->OnGroupContentsChanged(new_group.value());
   }
-
-  UpdateTabFocusFreezing(tab);
 }
 
 void BrowserTabStripController::OnSplitTabChanged(
     const SplitTabChange& change) {
-  auto to_handles =
-      [](const std::vector<std::pair<tabs::TabInterface*, int>>& tabs) {
-        std::vector<tabs::TabHandle> handles;
-        handles.reserve(tabs.size());
-        for (const auto& [tab, index] : tabs) {
-          handles.push_back(tab->GetHandle());
-        }
-        return handles;
-      };
-
   if (change.type == SplitTabChange::Type::kAdded) {
-    tabstrip_->OnSplitCreated(to_handles(change.GetAddedChange()->tabs()),
+    tabstrip_->OnSplitCreated(change.GetAddedChange()->tab_handles(),
                               change.split_id);
 
     // Stop animating if we are updating an active split.
@@ -759,7 +737,7 @@ void BrowserTabStripController::OnSplitTabChanged(
       tabstrip_->StopAnimating();
     }
   } else if (change.type == SplitTabChange::Type::kRemoved) {
-    tabstrip_->OnSplitRemoved(to_handles(change.GetRemovedChange()->tabs()));
+    tabstrip_->OnSplitRemoved(change.GetRemovedChange()->tab_handles());
 
     // Stop animating if we are updating an active split.
     if (change.GetRemovedChange()->reason() ==
@@ -768,7 +746,7 @@ void BrowserTabStripController::OnSplitTabChanged(
     }
   } else if (change.type == SplitTabChange::Type::kContentsChanged) {
     tabstrip_->OnSplitContentsChanged(
-        to_handles(change.GetContentsChange()->new_tabs()));
+        change.GetContentsChange()->new_tab_handles());
     tabstrip_->StopAnimating();
   }
 }
@@ -788,8 +766,6 @@ void BrowserTabStripController::OnTabGroupFocusChanged(
       frame_view->SchedulePaint();
     }
   }
-
-  UpdateAllTabsFocusFreezing();
 }
 
 void BrowserTabStripController::OnTabGroupPromoted(
@@ -824,40 +800,6 @@ void BrowserTabStripController::UpdateFocusModeTheme(
 
   if (browser_view_ && browser_view_->browser_widget()) {
     browser_view_->browser_widget()->SetUserColorOverride(color);
-  }
-}
-
-void BrowserTabStripController::UpdateTabFocusFreezing(
-    tabs::TabHandle tab_handle) {
-  if (!features::IsTabGroupsFocusFreezingEnabled()) {
-    return;
-  }
-  tabs::TabInterface* tab_interface = tab_handle.Get();
-  if (!tabstrip_ || !tab_interface ||
-      model_->GetIndexOfTab(tab_handle) == TabStripModel::kNoTab) {
-    return;
-  }
-  Tab* tab = tabstrip_->GetTabForHandle(tab_handle);
-  if (!tab) {
-    return;
-  }
-  const std::optional<tab_groups::TabGroupId> focused_group =
-      model_->GetFocusedGroup();
-  if (focused_group.has_value() && !tab->data().pinned &&
-      tab->group() != focused_group.value()) {
-    tab->CreateFreezingVote(FreezingVoteReason::kFocusedGroup,
-                            tab_interface->GetContents());
-  } else {
-    tab->ReleaseFreezingVote(FreezingVoteReason::kFocusedGroup);
-  }
-}
-
-void BrowserTabStripController::UpdateAllTabsFocusFreezing() {
-  if (!features::IsTabGroupsFocusFreezingEnabled() || !tabstrip_) {
-    return;
-  }
-  for (tabs::TabInterface* tab : *model_) {
-    UpdateTabFocusFreezing(tab->GetHandle());
   }
 }
 

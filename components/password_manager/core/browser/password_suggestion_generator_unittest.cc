@@ -5,6 +5,8 @@
 #include "components/password_manager/core/browser/password_suggestion_generator.h"
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -14,6 +16,8 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/types/expected.h"
+#include "base/types/optional_ref.h"
+#include "build/build_config.h"
 #include "components/affiliations/core/browser/match_type.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
 #include "components/autofill/core/browser/integrators/identity_credential/mock_identity_credential_delegate.h"
@@ -41,9 +45,11 @@
 #include "components/strings/grit/components_strings.h"
 #include "components/sync/base/features.h"
 #include "components/sync/base/user_selectable_type.h"
+#include "components/sync/service/sync_service.h"
 #include "components/sync/test/mock_sync_service.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/l10n/l10n_util.h"
 #include "ui/gfx/image/image.h"
 #include "url/gurl.h"
 
@@ -66,6 +72,7 @@ using testing::IsEmpty;
 using testing::Matcher;
 using testing::NiceMock;
 using testing::Not;
+using testing::Optional;
 using testing::Property;
 using testing::Return;
 using testing::ReturnRef;
@@ -172,6 +179,24 @@ Matcher<Suggestion> EqualsManagePasswordsSuggestion(
                      Suggestion::Icon::kGooglePasswordManager));
 }
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+Matcher<Suggestion> EqualsDefaultPasswordSuggestion() {
+  return EqualsDomainPasswordSuggestion(
+      SuggestionType::kPasswordEntry, u"username",
+      std::u16string(8u, constants::kPasswordReplacementChar),
+      /*realm_label=*/u"", gfx::Image());
+}
+
+Matcher<Suggestion> EqualsUnlockTrustedVaultSuggestion() {
+  return EqualsSuggestion(SuggestionType::kPendingStateTrustedVaultError,
+                          l10n_util::GetStringUTF16(
+                              IDS_PASSWORD_MANAGER_UNLOCK_TRUSTED_VAULT_PROMO),
+                          Suggestion::Icon::kGooglePasswordManager);
+}
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
+
 #if !BUILDFLAG(IS_ANDROID)
 Matcher<Suggestion> EqualsTroubleSigningInSuggestion(
     const Suggestion::Payload& payload) {
@@ -239,9 +264,10 @@ MATCHER(AutofillFieldTypeIsPassword, "") {
 Suggestion::PasswordSuggestionDetails PasswordAndMetadataToSuggestionDetails(
     const PasswordAndMetadata& credential) {
   return Suggestion::PasswordSuggestionDetails(
-      credential.username_value, credential.password_value,
-      credential.backup_password_value.value(), credential.realm,
-      credential.is_grouped_affiliation);
+      credential.username_value,
+      PasswordString(std::u16string(credential.password_value)),
+      PasswordString(std::u16string(credential.backup_password_value.value())),
+      credential.realm, credential.is_grouped_affiliation);
 }
 class MockPasswordManagerClient : public StubPasswordManagerClient {
  public:
@@ -422,10 +448,10 @@ class PasswordSuggestionGeneratorTest : public testing::Test {
             SuggestionType::kPasswordEntry, u"http://example.com", username,
             Suggestion::Icon::kGlobe,
             /*is_acceptable=*/true, gfx::Image(),
-            Suggestion::PasswordSuggestionDetails(username, u"password",
-                                                  "http://example.com/",
-                                                  u"http://example.com",
-                                                  /*is_cross_domain=*/true)),
+            Suggestion::PasswordSuggestionDetails(
+                username, PasswordString(u"password"), "http://example.com/",
+                u"http://example.com",
+                /*is_cross_domain=*/true)),
         EqualsSuggestion(SuggestionType::kSeparator),
         EqualsManagePasswordsSuggestion());
   }
@@ -953,19 +979,20 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateSuggestedPasswordsSection(
       {password_form()}, IsTriggeredOnPasswordForm(true));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/false)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/false)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -973,19 +1000,20 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateSuggestedPasswordsSection(
       {grouped_password_form()}, IsTriggeredOnPasswordForm(true));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -993,19 +1021,20 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateAllPasswordsSection(
       {credential_ui_entry()}, IsTriggeredOnPasswordForm(true));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -1015,17 +1044,18 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateAllPasswordsSection(
       {credential}, IsTriggeredOnPasswordForm(true));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"Netflix",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              /*custom_icon=*/gfx::Image(),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password", sign_on,
-                                  u"Netflix", /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"Netflix",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      /*custom_icon=*/gfx::Image(),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          sign_on, u"Netflix", /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -1044,7 +1074,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com")),
               Suggestion::PasswordSuggestionDetails(
-                  u"", u"password", "https://google.com/", u"google.com",
+                  u"", PasswordString(u"password"), "https://google.com/",
+                  u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsManagePasswordsSuggestion()));
@@ -1066,7 +1097,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com")),
               Suggestion::PasswordSuggestionDetails(
-                  u"", u"password", "https://google.com/", u"google.com",
+                  u"", PasswordString(u"password"), "https://google.com/",
+                  u"google.com",
                   /*is_cross_domain=*/true)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsManagePasswordsSuggestion()));
@@ -1077,19 +1109,20 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateSuggestedPasswordsSection(
       {password_form()}, IsTriggeredOnPasswordForm(false));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/false,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/false)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/false,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/false)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -1097,19 +1130,20 @@ TEST_F(PasswordSuggestionGeneratorTest,
   std::vector<Suggestion> suggestions = GenerateAllPasswordsSection(
       {credential_ui_entry()}, IsTriggeredOnPasswordForm(false));
 
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"username@example.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/false,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"username@example.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"username@example.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/false,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"username@example.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -1125,29 +1159,30 @@ TEST_F(PasswordSuggestionGeneratorTest,
       GenerateAllPasswordsSection({entry}, IsTriggeredOnPasswordForm(true));
 
   // Only the first domain is used to create the suggestion.
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"amazon.com",
-                              u"example@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://amazon.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"example@google.com", u"password",
-                                  "https://amazon.com/", u"amazon.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"example@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"example@google.com", u"password",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"amazon.com",
+                      u"example@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://amazon.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"example@google.com", PasswordString(u"password"),
+                          "https://amazon.com/", u"amazon.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"example@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"example@google.com", PasswordString(u"password"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 TEST_F(PasswordSuggestionGeneratorTest,
@@ -1173,49 +1208,50 @@ TEST_F(PasswordSuggestionGeneratorTest,
                                   IsTriggeredOnPasswordForm(true));
 
   // Manual fallback suggestions are sorted by domain name.
-  EXPECT_THAT(suggestions,
-              ElementsAre(EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"amazon.com",
-                              u"fourth@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://amazon.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"fourth@google.com", u"second",
-                                  "https://amazon.com/", u"amazon.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"google.com",
-                              u"first@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://google.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"first@google.com", u"first",
-                                  "https://google.com/", u"google.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"microsoft.com",
-                              u"second@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://microsoft.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"second@google.com", u"first",
-                                  "https://microsoft.com/", u"microsoft.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsManualFallbackSuggestion(
-                              SuggestionType::kPasswordEntry, u"netflix.com",
-                              u"third@google.com", Suggestion::Icon::kGlobe,
-                              /*is_acceptable=*/true,
-                              Suggestion::FaviconDetails(
-                                  /*domain_url=*/GURL("https://netflix.com")),
-                              Suggestion::PasswordSuggestionDetails(
-                                  u"third@google.com", u"second",
-                                  "https://netflix.com/", u"netflix.com",
-                                  /*is_cross_domain=*/true)),
-                          EqualsSuggestion(SuggestionType::kSeparator),
-                          EqualsManagePasswordsSuggestion()));
+  EXPECT_THAT(
+      suggestions,
+      ElementsAre(EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"amazon.com",
+                      u"fourth@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://amazon.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"fourth@google.com", PasswordString(u"second"),
+                          "https://amazon.com/", u"amazon.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"google.com",
+                      u"first@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://google.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"first@google.com", PasswordString(u"first"),
+                          "https://google.com/", u"google.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"microsoft.com",
+                      u"second@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://microsoft.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"second@google.com", PasswordString(u"first"),
+                          "https://microsoft.com/", u"microsoft.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsManualFallbackSuggestion(
+                      SuggestionType::kPasswordEntry, u"netflix.com",
+                      u"third@google.com", Suggestion::Icon::kGlobe,
+                      /*is_acceptable=*/true,
+                      Suggestion::FaviconDetails(
+                          /*domain_url=*/GURL("https://netflix.com")),
+                      Suggestion::PasswordSuggestionDetails(
+                          u"third@google.com", PasswordString(u"second"),
+                          "https://netflix.com/", u"netflix.com",
+                          /*is_cross_domain=*/true)),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
 }
 
 // Test that the webauthn sign in with another device suggestion is positioned
@@ -1242,8 +1278,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com")),
               Suggestion::PasswordSuggestionDetails(
-                  u"username@example.com", u"password", "https://google.com/",
-                  u"google.com",
+                  u"username@example.com", PasswordString(u"password"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsSuggestion(SuggestionType::kWebauthnSignInWithAnotherDevice,
@@ -1263,20 +1299,21 @@ TEST_F(PasswordSuggestionGeneratorTest,
   EXPECT_THAT(
       suggestions[0].children,
       ElementsAre(
-          EqualsSuggestion(SuggestionType::kPasswordFieldByFieldFilling,
-                           u"username@example.com", Suggestion::Icon::kNoIcon,
-                           Suggestion::PasswordSuggestionDetails(
-                               u"username@example.com", u"password",
-                               "https://google.com/", u"google.com",
-                               /*is_cross_domain=*/false)),
+          EqualsSuggestion(
+              SuggestionType::kPasswordFieldByFieldFilling,
+              u"username@example.com", Suggestion::Icon::kNoIcon,
+              Suggestion::PasswordSuggestionDetails(
+                  u"username@example.com", PasswordString(u"password"),
+                  "https://google.com/", u"google.com",
+                  /*is_cross_domain=*/false)),
           EqualsSuggestion(
               SuggestionType::kFillPassword,
               l10n_util::GetStringUTF16(
                   IDS_PASSWORD_MANAGER_MANUAL_FALLBACK_FILL_PASSWORD_ENTRY),
               Suggestion::Icon::kNoIcon,
               Suggestion::PasswordSuggestionDetails(
-                  u"username@example.com", u"password", "https://google.com/",
-                  u"google.com",
+                  u"username@example.com", PasswordString(u"password"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsSuggestion(
@@ -1296,20 +1333,21 @@ TEST_F(PasswordSuggestionGeneratorTest,
   EXPECT_THAT(
       suggestions[0].children,
       ElementsAre(
-          EqualsSuggestion(SuggestionType::kPasswordFieldByFieldFilling,
-                           u"username@example.com", Suggestion::Icon::kNoIcon,
-                           Suggestion::PasswordSuggestionDetails(
-                               u"username@example.com", u"password",
-                               "https://google.com/", u"google.com",
-                               /*is_cross_domain=*/true)),
+          EqualsSuggestion(
+              SuggestionType::kPasswordFieldByFieldFilling,
+              u"username@example.com", Suggestion::Icon::kNoIcon,
+              Suggestion::PasswordSuggestionDetails(
+                  u"username@example.com", PasswordString(u"password"),
+                  "https://google.com/", u"google.com",
+                  /*is_cross_domain=*/true)),
           EqualsSuggestion(
               SuggestionType::kFillPassword,
               l10n_util::GetStringUTF16(
                   IDS_PASSWORD_MANAGER_MANUAL_FALLBACK_FILL_PASSWORD_ENTRY),
               Suggestion::Icon::kNoIcon,
               Suggestion::PasswordSuggestionDetails(
-                  u"username@example.com", u"password", "https://google.com/",
-                  u"google.com",
+                  u"username@example.com", PasswordString(u"password"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/true)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsSuggestion(
@@ -1335,7 +1373,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
                   IDS_PASSWORD_MANAGER_MANUAL_FALLBACK_FILL_PASSWORD_ENTRY),
               Suggestion::Icon::kNoIcon,
               Suggestion::PasswordSuggestionDetails(
-                  u"", u"password", "https://google.com/", u"google.com",
+                  u"", PasswordString(u"password"), "https://google.com/",
+                  u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsSuggestion(
@@ -1361,7 +1400,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
                   IDS_PASSWORD_MANAGER_MANUAL_FALLBACK_FILL_PASSWORD_ENTRY),
               Suggestion::Icon::kNoIcon,
               Suggestion::PasswordSuggestionDetails(
-                  u"", u"password", "https://google.com/", u"google.com",
+                  u"", PasswordString(u"password"), "https://google.com/",
+                  u"google.com",
                   /*is_cross_domain=*/true)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsSuggestion(
@@ -1409,8 +1449,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"first@google.com", u"first", "https://google.com/",
-                  u"google.com",
+                  u"first@google.com", PasswordString(u"first"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsManualFallbackSuggestion(
               SuggestionType::kPasswordEntry, u"microsoft.com",
@@ -1419,8 +1459,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://microsoft.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"second@google.com", u"second", "https://microsoft.com/",
-                  u"microsoft.com",
+                  u"second@google.com", PasswordString(u"second"),
+                  "https://microsoft.com/", u"microsoft.com",
                   /*is_cross_domain=*/true)),
           EqualsSuggestion(
               SuggestionType::kTitle,
@@ -1433,8 +1473,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"first@google.com", u"first", "https://google.com/",
-                  u"google.com",
+                  u"first@google.com", PasswordString(u"first"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsManualFallbackSuggestion(
               SuggestionType::kPasswordEntry, u"microsoft.com",
@@ -1443,8 +1483,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://microsoft.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"second@google.com", u"second", "https://microsoft.com/",
-                  u"microsoft.com",
+                  u"second@google.com", PasswordString(u"second"),
+                  "https://microsoft.com/", u"microsoft.com",
                   /*is_cross_domain=*/true)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsManagePasswordsSuggestion()));
@@ -1492,8 +1532,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://microsoft.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"first@google.com", u"first", "https://microsoft.com/",
-                  u"microsoft.com",
+                  u"first@google.com", PasswordString(u"first"),
+                  "https://microsoft.com/", u"microsoft.com",
                   /*is_cross_domain=*/false)),
           EqualsManualFallbackSuggestion(
               SuggestionType::kPasswordEntry, u"google.com",
@@ -1502,8 +1542,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://google.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"second@google.com", u"second", "https://google.com/",
-                  u"google.com",
+                  u"second@google.com", PasswordString(u"second"),
+                  "https://google.com/", u"google.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(
               SuggestionType::kTitle,
@@ -1516,8 +1556,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://amazon.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"third@google.com", u"third", "https://amazon.com/",
-                  u"amazon.com",
+                  u"third@google.com", PasswordString(u"third"),
+                  "https://amazon.com/", u"amazon.com",
                   /*is_cross_domain=*/true)),
           EqualsManualFallbackSuggestion(
               SuggestionType::kPasswordEntry, u"microsoft.com",
@@ -1526,8 +1566,8 @@ TEST_F(PasswordSuggestionGeneratorTest,
               Suggestion::FaviconDetails(
                   /*domain_url=*/GURL("https://microsoft.com/")),
               Suggestion::PasswordSuggestionDetails(
-                  u"first@google.com", u"first", "https://microsoft.com/",
-                  u"microsoft.com",
+                  u"first@google.com", PasswordString(u"first"),
+                  "https://microsoft.com/", u"microsoft.com",
                   /*is_cross_domain=*/false)),
           EqualsSuggestion(SuggestionType::kSeparator),
           EqualsManagePasswordsSuggestion()));
@@ -1802,6 +1842,193 @@ TEST_F(PasswordSuggestionGeneratorTest,
                                       FillingReauthPromoShown::kNotShown, 1);
 }
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+class PasswordSuggestionGeneratorTrustedVaultTest
+    : public PasswordSuggestionGeneratorTest {
+ protected:
+  void SetUp() override {
+    PasswordSuggestionGeneratorTest::SetUp();
+    EnablePasswordSync();
+    ON_CALL(sync_service(), GetUserActionableError())
+        .WillByDefault(Return(syncer::SyncService::UserActionableError::
+                                  kNeedsTrustedVaultKeyForPasswords));
+  }
+
+  std::vector<Suggestion> GetSuggestions(
+      base::optional_ref<const PasswordFormFillData> fill_data = std::nullopt,
+      const std::u16string& username_filter = u"",
+      OffersGeneration offers_generation = OffersGeneration(false)) {
+    return generator().GetSuggestionsForDomain(
+        undo_controller(), fill_data, favicon(), username_filter,
+        offers_generation, ShowPasswordSuggestions(true),
+        ShowWebAuthnCredentials(false), ShowIdentityCredentials(false));
+  }
+
+  base::test::ScopedFeatureList feature_list_{
+      password_manager::features::kPasswordSignInInContextErrorResolution};
+};
+
+// Tests that the unlock option is shown alone when no credentials exist.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       GeneratesUnlockPromoWhenLocked_Alone) {
+  base::HistogramTester histogram_tester;
+  EXPECT_THAT(GetSuggestions(),
+              ElementsAre(EqualsUnlockTrustedVaultSuggestion()));
+  histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                      FillingReauthPromoShown::kShownAlone, 1);
+}
+
+// Tests that the unlock option is appended between local credentials and
+// footer.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       GeneratesUnlockPromoWhenLocked_WithLocalCredentials) {
+  base::HistogramTester histogram_tester;
+  EXPECT_THAT(GetSuggestions(password_form_fill_data()),
+              ElementsAre(EqualsDefaultPasswordSuggestion(),
+                          EqualsSuggestion(SuggestionType::kSeparator),
+                          EqualsUnlockTrustedVaultSuggestion(),
+                          EqualsSuggestion(SuggestionType::kSeparator),
+                          EqualsManagePasswordsSuggestion()));
+  histogram_tester.ExpectUniqueSample(
+      kTrustedVaultPromoHistogramName,
+      FillingReauthPromoShown::kShownWithOtherSuggestions, 1);
+}
+
+// Tests that the unlock option stays visible when filtering out credentials.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       GeneratesUnlockOptionWhenLocked_NonMatchingUsernameFilter) {
+  base::HistogramTester histogram_tester;
+  EXPECT_THAT(GetSuggestions(password_form_fill_data(), u"nonmatching"),
+              ElementsAre(EqualsUnlockTrustedVaultSuggestion()));
+  histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                      FillingReauthPromoShown::kShownAlone, 1);
+}
+
+// Tests that generation is suppressed while locked, including on signup forms.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       DoesNotOfferPasswordGenerationWhenLocked) {
+  base::HistogramTester histogram_tester;
+  EXPECT_THAT(
+      GetSuggestions(password_form_fill_data(), u"", OffersGeneration(true)),
+      ElementsAre(EqualsDefaultPasswordSuggestion(),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsUnlockTrustedVaultSuggestion(),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
+  histogram_tester.ExpectUniqueSample(
+      kTrustedVaultPromoHistogramName,
+      FillingReauthPromoShown::kShownWithOtherSuggestions, 1);
+
+  // On a registration form with 0 saved credentials (`!fill_data.has_value()`),
+  // both password generation and the sign-in unlock option are suppressed, and
+  // no sample is recorded since no popup is shown.
+  EXPECT_THAT(GetSuggestions(std::nullopt, u"", OffersGeneration(true)),
+              IsEmpty());
+  histogram_tester.ExpectTotalCount(kTrustedVaultPromoHistogramName, 1);
+}
+
+// Tests that the unlock option is hidden and generation stays on when disabled.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       UnlockPromoSuppressedAndGenerationOfferedWhenFeatureDisabled) {
+  feature_list_.Reset();
+  feature_list_.InitAndDisableFeature(
+      password_manager::features::kPasswordSignInInContextErrorResolution);
+  base::HistogramTester histogram_tester;
+
+  EXPECT_THAT(
+      GetSuggestions(password_form_fill_data(), u"", OffersGeneration(true)),
+      ElementsAre(EqualsDefaultPasswordSuggestion(),
+                  EqualsGeneratePasswordSuggestion(),
+                  EqualsSuggestion(SuggestionType::kSeparator),
+                  EqualsManagePasswordsSuggestion()));
+  histogram_tester.ExpectTotalCount(kTrustedVaultPromoHistogramName, 0);
+}
+
+// Tests that the unlock option is suppressed on Google and settings origins.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       SuppressedOnGaiaOrSettingsURL) {
+  {
+    base::HistogramTester histogram_tester;
+    ON_CALL(client(), GetLastCommittedURL()).WillByDefault(ReturnRef(kGaiaURL));
+    EXPECT_THAT(GetSuggestions(password_form_fill_data()),
+                ElementsAre(EqualsDefaultPasswordSuggestion(),
+                            EqualsSuggestion(SuggestionType::kSeparator),
+                            EqualsManagePasswordsSuggestion()));
+    histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                        FillingReauthPromoShown::kNotShown, 1);
+  }
+
+  {
+    base::HistogramTester histogram_tester;
+    EXPECT_THAT(GetSuggestions(), IsEmpty());
+    histogram_tester.ExpectTotalCount(kTrustedVaultPromoHistogramName, 0);
+  }
+
+  {
+    base::HistogramTester histogram_tester;
+    ON_CALL(client(), GetLastCommittedURL())
+        .WillByDefault(ReturnRef(kPasswordsManagerURL));
+    EXPECT_THAT(GetSuggestions(password_form_fill_data()),
+                ElementsAre(EqualsDefaultPasswordSuggestion(),
+                            EqualsSuggestion(SuggestionType::kSeparator),
+                            EqualsManagePasswordsSuggestion()));
+    histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                        FillingReauthPromoShown::kNotShown, 1);
+  }
+
+  // Embedded Google subframe on an external main-frame URL is also suppressed.
+  ON_CALL(client(), GetLastCommittedURL())
+      .WillByDefault(ReturnRef(kExternalURL));
+  driver().set_last_committed_url(kGaiaURL);
+  EXPECT_EQ(generator().GetTrustedVaultUnlockSuggestion(), std::nullopt);
+}
+
+// Tests that GetTrustedVaultUnlockSuggestion returns the promo while locked.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_ReturnsUnlockPromoWhenLocked) {
+  EXPECT_THAT(generator().GetTrustedVaultUnlockSuggestion(),
+              Optional(EqualsUnlockTrustedVaultSuggestion()));
+}
+
+// Tests that GetTrustedVaultUnlockSuggestion returns nullopt when unlocked.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_ReturnsNulloptWhenUnlocked) {
+  ON_CALL(sync_service(), GetUserActionableError())
+      .WillByDefault(Return(syncer::SyncService::UserActionableError::kNone));
+  EXPECT_EQ(generator().GetTrustedVaultUnlockSuggestion(), std::nullopt);
+}
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+// Tests that the signin-pending option takes precedence over the unlock option.
+TEST_F(PasswordSuggestionGeneratorTrustedVaultTest,
+       PendingStateSigninTakesPrecedenceOverTrustedVaultError) {
+  base::HistogramTester histogram_tester;
+  AccountInfo account = signin::MakePrimaryAccountAvailable(
+      identity_test_env()->identity_manager(), "example@google.com",
+      signin::ConsentLevel::kSignin);
+  identity_test_env()->SetInvalidRefreshTokenForAccount(account.GetAccountId());
+
+  EXPECT_EQ(generator().GetTrustedVaultUnlockSuggestion(), std::nullopt);
+  EXPECT_THAT(
+      GetSuggestions(),
+      ElementsAre(EqualsSuggestion(SuggestionType::kPendingStateSignin)));
+  histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                      FillingReauthPromoShown::kNotShown, 1);
+
+  EXPECT_THAT(GetSuggestions(password_form_fill_data()),
+              ElementsAre(EqualsDefaultPasswordSuggestion(),
+                          EqualsSuggestion(SuggestionType::kSeparator),
+                          EqualsSuggestion(SuggestionType::kPendingStateSignin),
+                          EqualsSuggestion(SuggestionType::kSeparator),
+                          EqualsManagePasswordsSuggestion()));
+  histogram_tester.ExpectUniqueSample(kTrustedVaultPromoHistogramName,
+                                      FillingReauthPromoShown::kNotShown, 2);
+}
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
 
 #if !BUILDFLAG(IS_ANDROID)
 TEST_F(PasswordSuggestionGeneratorTest,

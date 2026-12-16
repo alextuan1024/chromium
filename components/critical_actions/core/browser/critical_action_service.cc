@@ -7,18 +7,25 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/flat_set.h"
 #include "base/logging.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/time/time.h"
 #include "components/critical_actions/core/browser/critical_action_backend.h"
 #include "components/critical_actions/core/browser/critical_action_metrics.h"
+#include "components/critical_actions/core/browser/critical_action_service_observer.h"
+#include "components/critical_actions/core/browser/critical_action_types.h"
 #include "components/critical_actions/core/browser/features.h"
 
 namespace critical_actions {
@@ -40,23 +47,88 @@ bool DropOversizedConversationAnchorId(CriticalActionEntry& entry) {
   return true;
 }
 
+template <typename Cache, typename Predicate>
+void ErasePendingNavigationActionsIf(Cache& cache, Predicate predicate) {
+  for (auto it = cache.begin(); it != cache.end();) {
+    std::erase_if(it->second.pending_actions, predicate);
+    if (!it->second.visit_id.has_value() &&
+        it->second.pending_actions.empty()) {
+      it = cache.Erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+template <typename Cache, typename Predicate>
+void ErasePendingConversationIdsIf(Cache& cache, Predicate predicate) {
+  for (auto it = cache.begin(); it != cache.end();) {
+    std::erase_if(it->second, predicate);
+    if (it->second.empty()) {
+      it = cache.Erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// Returns the capacity for a cache sized by `param`, falling back to its
+// default if configured to 0: base::LRUCache::Put() inserts nothing into a
+// cache with a max size of 0. Negative values already fall back to
+// `default_value` inside `base::FeatureParam<size_t>`.
+size_t GetCacheCapacity(const base::FeatureParam<size_t>& param) {
+  CHECK_GT(param.default_value, 0u);
+  const size_t capacity = param.Get();
+  if (capacity > 0) {
+    return capacity;
+  }
+  DVLOG(1) << "Field trial param " << param.name
+           << " is 0. Falling back to default value of " << param.default_value;
+  return param.default_value;
+}
+
+// Drops `entry.metadata` if it fails `IsValidMetadata()`.
+void DropInvalidMetadata(CriticalActionEntry& entry) {
+  if (IsValidMetadata(entry.metadata)) {
+    return;
+  }
+  RecordMetadataDropped(entry.metadata.size() > kMaxMetadataLength
+                            ? MetadataDropReason::kServiceTooLong
+                            : MetadataDropReason::kServiceInvalidJson);
+  DLOG(WARNING) << "Dropping invalid or oversized metadata (length="
+                << entry.metadata.size() << ")";
+  // Assign default-constructed std::string() rather than .clear() so any
+  // oversized heap buffer is freed immediately before queuing in
+  // `navigation_cache_` or posting to the backend.
+  entry.metadata = std::string();
+}
+
 }  // namespace
 
 CriticalActionService::CriticalActionService(
     const base::FilePath& db_path,
     scoped_refptr<base::SequencedTaskRunner> backend_task_runner,
     history::HistoryService* history_service)
-    : backend_(backend_task_runner, db_path),
-      navigation_cache_(features::kMaxNavigationCacheCapacity.Get()),
+    : backend_(
+          backend_task_runner,
+          db_path,
+          // Read on this sequence rather than on the backend sequence, like
+          // the cache capacities below. Negative values are treated as 0,
+          // which disables queueing.
+          base::saturated_cast<size_t>(features::kMaxPendingDeletions.Get()),
+          base::saturated_cast<size_t>(features::kMaxPendingVisitIds.Get())),
+      navigation_cache_(
+          GetCacheCapacity(features::kMaxNavigationCacheCapacity)),
       redirect_metrics_recorder_(
-          features::kMaxVisitToActionsCacheCapacity.Get()),
+          GetCacheCapacity(features::kMaxVisitToActionsCacheCapacity)),
       task_to_conversation_cache_(
-          features::kMaxTaskToConversationCacheCapacity.Get()),
+          GetCacheCapacity(features::kMaxTaskToConversationCacheCapacity)),
       task_to_critical_action_ids_cache_(
-          features::kMaxTaskToCriticalActionIdsCacheCapacity.Get()),
-      task_to_anchor_cache_(base::saturated_cast<size_t>(
-          features::kMaxTaskToAnchorCacheCapacity.Get())) {
-  backend_.AsyncCall(&CriticalActionBackend::Init);
+          GetCacheCapacity(features::kMaxTaskToCriticalActionIdsCacheCapacity)),
+      task_to_anchor_cache_(
+          GetCacheCapacity(features::kMaxTaskToAnchorCacheCapacity)) {
+  // `backend_` opens the database lazily on first use, so that creating the
+  // service with the profile does not open (or create) the database file.
   if (history_service) {
     history_service_observation_.Observe(history_service);
   }
@@ -64,6 +136,18 @@ CriticalActionService::CriticalActionService(
 
 CriticalActionService::~CriticalActionService() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+}
+
+void CriticalActionService::AddObserver(
+    CriticalActionServiceObserver* observer) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  observers_.AddObserver(observer);
+}
+
+void CriticalActionService::RemoveObserver(
+    CriticalActionServiceObserver* observer) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  observers_.RemoveObserver(observer);
 }
 
 void CriticalActionService::Shutdown() {
@@ -74,11 +158,6 @@ void CriticalActionService::Shutdown() {
     DropPendingActions(state,
                        VisitIdResolutionOutcome::kEvictedServiceShutdown);
   }
-  navigation_cache_.Clear();
-  redirect_metrics_recorder_.Clear();
-  task_to_conversation_cache_.Clear();
-  task_to_anchor_cache_.Clear();
-
   for (const auto& [_, actions] : task_to_critical_action_ids_cache_) {
     for (const auto& pending_action : actions) {
       RecordConversationIdDeferredResolutionOutcome(
@@ -86,7 +165,7 @@ void CriticalActionService::Shutdown() {
           ConversationIdDeferredResolutionOutcome::kEvictedServiceShutdown);
     }
   }
-  task_to_critical_action_ids_cache_.Clear();
+  ClearAllCaches();
   backend_.Reset();
 }
 
@@ -96,7 +175,7 @@ void CriticalActionService::OnHistoryDeletions(
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // Return early when clearing all history, as this wipes the entire database.
   if (deletion_info.IsAllHistory()) {
-    DeleteCriticalActionsInTimeRange(base::Time(), base::Time::Max());
+    DeleteAllCriticalActions();
     return;
   }
 
@@ -113,9 +192,9 @@ void CriticalActionService::OnHistoryDeletions(
   // Always clean up by `deleted_visit_ids()` as well, since an action's
   // `timestamp` can fall outside `time_range()` even when its visit is inside.
   if (!deletion_info.deleted_visit_ids().empty()) {
-    std::vector<int64_t> visit_ids(deletion_info.deleted_visit_ids().begin(),
-                                   deletion_info.deleted_visit_ids().end());
-    DeleteCriticalActionsByVisitIds(visit_ids);
+    DeleteCriticalActionsByVisitIds(
+        base::flat_set<int64_t>(std::from_range, base::sorted_unique,
+                                deletion_info.deleted_visit_ids()));
   }
 }
 
@@ -134,6 +213,8 @@ void CriticalActionService::OnURLVisitedWithNavigationId(
   auto it = navigation_cache_.Get(nav_id);
   if (it == navigation_cache_.end()) {
     it = navigation_cache_.Put(nav_id, NavigationState());
+    // Put() fails only for a max size of 0, which the constructor rules out.
+    CHECK(it != navigation_cache_.end());
   }
 
   NavigationState& state = it->second;
@@ -164,8 +245,12 @@ void CriticalActionService::AddCriticalAction(
   if (!backend_) {
     return;
   }
+  // Notify with the entry as received, before it is resolved and persisted.
+  observers_.Notify(&CriticalActionServiceObserver::OnCriticalActionSubmitted,
+                    entry, /*navigation_id=*/std::nullopt);
   CriticalActionEntry resolved_entry = entry;
   MaybeResolveConversationAnchorId(resolved_entry);
+  DropInvalidMetadata(resolved_entry);
   PersistCriticalAction(std::move(resolved_entry));
 }
 
@@ -247,6 +332,10 @@ void CriticalActionService::AddCriticalActionWithNavigationId(
   if (!backend_) {
     return;
   }
+  // Notify before the `navigation_id` check, so that observers also get the
+  // entries that are dropped here or while waiting for their visit.
+  observers_.Notify(&CriticalActionServiceObserver::OnCriticalActionSubmitted,
+                    entry, navigation_id);
   if (navigation_id == 0) {
     RecordVisitIdResolutionOutcome(
         entry.action_source, VisitIdResolutionOutcome::kDroppedNoNavigationId);
@@ -255,6 +344,7 @@ void CriticalActionService::AddCriticalActionWithNavigationId(
 
   CriticalActionEntry resolved_entry = entry;
   MaybeResolveConversationAnchorId(resolved_entry);
+  DropInvalidMetadata(resolved_entry);
 
   auto it = navigation_cache_.Get(navigation_id);
   if (it != navigation_cache_.end() && it->second.visit_id.has_value()) {
@@ -277,6 +367,8 @@ void CriticalActionService::AddCriticalActionWithNavigationId(
                          VisitIdResolutionOutcome::kEvictedCapacityExceeded);
     }
     it = navigation_cache_.Put(navigation_id, NavigationState());
+    // Put() fails only for a max size of 0, which the constructor rules out.
+    CHECK(it != navigation_cache_.end());
   }
   it->second.pending_actions.push_back(std::move(resolved_entry));
 }
@@ -330,6 +422,16 @@ void CriticalActionService::DeleteCriticalAction(
   if (!backend_) {
     return;
   }
+  ErasePendingNavigationActionsIf(
+      navigation_cache_,
+      [critical_action_id](const CriticalActionEntry& entry) {
+        return entry.critical_action_id == critical_action_id;
+      });
+  ErasePendingConversationIdsIf(
+      task_to_critical_action_ids_cache_,
+      [critical_action_id](const PendingCriticalAction& pending) {
+        return pending.critical_action_id == critical_action_id;
+      });
   backend_.AsyncCall(&CriticalActionBackend::DeleteCriticalAction)
       .WithArgs(std::string(critical_action_id));
 }
@@ -341,18 +443,60 @@ void CriticalActionService::DeleteCriticalActionsInTimeRange(
   if (!backend_) {
     return;
   }
+  ErasePendingNavigationActionsIf(
+      navigation_cache_,
+      [start_time, end_time](const CriticalActionEntry& entry) {
+        return entry.timestamp >= start_time && entry.timestamp < end_time;
+      });
+  ErasePendingConversationIdsIf(
+      task_to_critical_action_ids_cache_,
+      [start_time, end_time](const PendingCriticalAction& pending) {
+        return pending.timestamp >= start_time && pending.timestamp < end_time;
+      });
   backend_.AsyncCall(&CriticalActionBackend::DeleteCriticalActionsInTimeRange)
       .WithArgs(start_time, end_time);
 }
 
 void CriticalActionService::DeleteCriticalActionsByVisitIds(
-    const std::vector<int64_t>& visit_ids) {
+    base::flat_set<int64_t> visit_ids) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!backend_ || visit_ids.empty()) {
+    return;
+  }
+  for (auto it = navigation_cache_.begin(); it != navigation_cache_.end();) {
+    if (it->second.visit_id.has_value() &&
+        visit_ids.contains(*it->second.visit_id)) {
+      it = navigation_cache_.Erase(it);
+    } else {
+      ++it;
+    }
+  }
+  ErasePendingConversationIdsIf(
+      task_to_critical_action_ids_cache_,
+      [&visit_ids](const PendingCriticalAction& pending) {
+        return pending.visit_id > 0 && visit_ids.contains(pending.visit_id);
+      });
+  redirect_metrics_recorder_.RemoveVisits(visit_ids);
+  backend_.AsyncCall(&CriticalActionBackend::DeleteCriticalActionsByVisitIds)
+      .WithArgs(std::move(visit_ids).extract());
+}
+
+void CriticalActionService::DeleteAllCriticalActions() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!backend_) {
     return;
   }
-  backend_.AsyncCall(&CriticalActionBackend::DeleteCriticalActionsByVisitIds)
-      .WithArgs(visit_ids);
+  ClearAllCaches();
+  backend_.AsyncCall(&CriticalActionBackend::DeleteAllCriticalActions);
+}
+
+void CriticalActionService::ClearAllCaches() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  navigation_cache_.Clear();
+  redirect_metrics_recorder_.Clear();
+  task_to_conversation_cache_.Clear();
+  task_to_critical_action_ids_cache_.Clear();
+  task_to_anchor_cache_.Clear();
 }
 
 void CriticalActionService::DropPendingActions(
@@ -409,6 +553,7 @@ CriticalActionService::ResolveConversationAnchorId(CriticalActionEntry& entry) {
 
 void CriticalActionService::PersistCriticalAction(CriticalActionEntry entry) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(IsValidMetadata(entry.metadata));
   if (!backend_) {
     return;
   }
@@ -441,13 +586,14 @@ ConversationIdResolutionOutcome CriticalActionService::MaybeSetConversationId(
       task_to_critical_action_ids_cache_.Get(entry.actor_task_id);
   if (critical_action_it != task_to_critical_action_ids_cache_.end()) {
     critical_action_it->second.push_back(
-        PendingCriticalAction{entry.critical_action_id, entry.action_source});
+        PendingCriticalAction{entry.critical_action_id, entry.action_source,
+                              entry.timestamp, entry.visit_id});
     return ConversationIdResolutionOutcome::kDeferredCacheMiss;
   }
 
   if (task_to_critical_action_ids_cache_.size() >=
           task_to_critical_action_ids_cache_.max_size() &&
-      task_to_critical_action_ids_cache_.max_size() > 0) {
+      !task_to_critical_action_ids_cache_.empty()) {
     for (const auto& pending_action :
          task_to_critical_action_ids_cache_.rbegin()->second) {
       RecordConversationIdDeferredResolutionOutcome(
@@ -456,9 +602,9 @@ ConversationIdResolutionOutcome CriticalActionService::MaybeSetConversationId(
     }
   }
   task_to_critical_action_ids_cache_.Put(
-      entry.actor_task_id,
-      std::vector<PendingCriticalAction>{
-          {entry.critical_action_id, entry.action_source}});
+      entry.actor_task_id, std::vector<PendingCriticalAction>{
+                               {entry.critical_action_id, entry.action_source,
+                                entry.timestamp, entry.visit_id}});
 
   return ConversationIdResolutionOutcome::kDeferredCacheMiss;
 }

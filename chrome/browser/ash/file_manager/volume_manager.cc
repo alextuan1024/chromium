@@ -35,15 +35,14 @@
 #include "chrome/browser/ash/drive/drive_integration_service.h"
 #include "chrome/browser/ash/file_manager/fileapi_util.h"
 #include "chrome/browser/ash/file_manager/path_util.h"
-#include "chrome/browser/ash/file_manager/snapshot_manager.h"
 #include "chrome/browser/ash/file_manager/volume_manager_factory.h"
 #include "chrome/browser/ash/file_manager/volume_manager_observer.h"
 #include "chrome/browser/ash/policy/skyvault/local_files_migration_manager.h"
 #include "chrome/browser/ash/policy/skyvault/policy_utils.h"
-#include "chrome/browser/ash/profiles/profile_helper.h"
 #include "chrome/browser/ash/smb_client/smb_service.h"
 #include "chrome/browser/ash/smb_client/smb_service_factory.h"
 #include "chrome/browser/media_galleries/fileapi/mtp_device_map_service.h"
+#include "chromeos/ash/components/browser_context_helper/browser_context_types.h"
 #include "chromeos/ash/components/policy/external_storage/device_id.h"
 #include "chromeos/ash/components/policy/external_storage/external_storage_policy_controller.h"
 #include "chromeos/ash/experiences/arc/arc_util.h"
@@ -287,13 +286,13 @@ VolumeManager::VolumeManager(
       disk_mount_manager_(disk_mount_manager),
       file_system_provider_service_(file_system_provider_service),
       get_mtp_storage_info_callback_(get_mtp_storage_info_callback),
-      snapshot_manager_(new SnapshotManager(profile_)),
       documents_provider_root_manager_(
           std::make_unique<DocumentsProviderRootManager>(
               profile_,
               arc::ArcFileSystemOperationRunner::GetForBrowserContext(
                   profile_))) {
   CHECK(profile_);
+  CHECK(ash::IsUserBrowserContext(profile_));
   if (!drive_integration_service_) {
     CHECK_IS_TEST();
   }
@@ -311,13 +310,6 @@ VolumeManager* VolumeManager::Get(content::BrowserContext* context) {
 
 void VolumeManager::Initialize() {
   VLOG(1) << *this << "::Initialize";
-
-  // If in the Sign in profile or the lock screen app profile or lock screen
-  // profile, skip mounting and listening for mount events.
-  if (!ash::ProfileHelper::IsUserProfile(profile_)) {
-    VLOG(1) << *this << ": Not a user profile: " << profile_->GetDebugName();
-    return;
-  }
 
   if (!fusebox_daemon_) {
     fusebox_daemon_ = file_manager::FuseBoxDaemon::GetInstance();
@@ -421,7 +413,6 @@ void VolumeManager::Shutdown() {
 
   weak_ptr_factory_.InvalidateWeakPtrs();
 
-  snapshot_manager_.reset();
   pref_change_registrar_.RemoveAll();
   disk_mount_manager_->RemoveObserver(this);
   documents_provider_root_manager_->RemoveObserver(this);

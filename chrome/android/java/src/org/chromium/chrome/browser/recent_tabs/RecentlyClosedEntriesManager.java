@@ -29,6 +29,7 @@ import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowApp
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.PersistedInstanceType;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
 import org.chromium.chrome.browser.ntp.TitleUtil;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
@@ -36,6 +37,7 @@ import org.chromium.chrome.browser.tabmodel.TabModelSelectorObserver;
 import org.chromium.chrome.browser.tabmodel.TabPersistentStoreImpl;
 import org.chromium.chrome.browser.tabmodel.TabPersistentStoreImpl.ClosedWindowTabInfo;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.components.user_prefs.UserPrefs;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -192,7 +194,7 @@ public class RecentlyClosedEntriesManager {
     @CalledByNative
     public static void getRecentlyClosedWindow(
             int instanceId,
-            @JniType("base::OnceCallback<void(const jni_zero::JavaRef<jobject>&)>&&")
+            @JniType("base::OnceCallback<void(jni_zero::JavaRef<jobject>)>&&")
                     JniOnceCallback<@Nullable RecentlyClosedWindowMetadata> callback) {
         Set<RecentlyClosedEntriesManager> managers =
                 RecentlyClosedEntriesManagerTrackerImpl.getInstance().getManagers();
@@ -273,6 +275,14 @@ public class RecentlyClosedEntriesManager {
         new TabStateInitializedObserver(selector, timestamp, windowInstanceId, callback);
     }
 
+    /** Records when the user last reopened an entry picked from a recently closed list. */
+    public static void recordReopen(Profile profile) {
+        UserPrefs.get(profile)
+                .setLong(
+                        Pref.RECENTLY_CLOSED_LAST_REOPEN_TIME_UNIX_EPOCH_MILLIS,
+                        TimeUtils.currentTimeMillis());
+    }
+
     /**
      * Updates the list of recently closed entries by merging list of closed windows and closed
      * tabs/groups.
@@ -297,6 +307,7 @@ public class RecentlyClosedEntriesManager {
      */
     public void openRecentlyClosedTab(RecentlyClosedTab tab, int windowDisposition) {
         mRecentlyClosedTabManager.openRecentlyClosedTab(mRegularTabModel, tab, windowDisposition);
+        recordReopen(mProfile);
     }
 
     /**
@@ -344,6 +355,7 @@ public class RecentlyClosedEntriesManager {
     public void openRecentlyClosedEntry(RecentlyClosedEntry entry) {
         if (entry instanceof SessionRecentlyClosedEntry) {
             mRecentlyClosedTabManager.openRecentlyClosedEntry(mRegularTabModel, entry);
+            recordReopen(mProfile);
         } else if (entry instanceof RecentlyClosedWindow closedWindow) {
             if (canRestoreWindow()) {
                 mMultiInstanceManager.openWindow(
@@ -351,6 +363,7 @@ public class RecentlyClosedEntriesManager {
             } else {
                 mMultiInstanceManager.showInstanceCreationLimitMessage();
             }
+            recordReopen(mProfile);
         }
     }
 
@@ -668,21 +681,16 @@ public class RecentlyClosedEntriesManager {
         List<RecentlyClosedWindow> recentlyClosedWindows = new ArrayList<>();
 
         for (InstanceInfo info : instanceInfoList) {
-            // Use lastAccessedTime as the closure time if a valid closureTime is not available.
-            long closureTime = info.closureTime > 0 ? info.closureTime : info.lastAccessedTime;
-            assert closureTime > 0 : "Expected a valid window closure time.";
+            assert info.closureTime > 0 : "Expected a valid window closure time.";
             recentlyClosedWindows.add(
                     new RecentlyClosedWindow(
-                            closureTime,
+                            info.closureTime,
                             info.instanceId,
                             info.url,
                             info.customTitle,
                             info.title,
                             info.tabCount));
         }
-
-        recentlyClosedWindows.sort(
-                (window1, window2) -> Long.compare(window2.getTimestamp(), window1.getTimestamp()));
         return recentlyClosedWindows;
     }
 

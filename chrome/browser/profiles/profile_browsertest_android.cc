@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include <memory>
+#include <utility>
 
 #include "base/check_op.h"
 #include "base/command_line.h"
@@ -18,15 +19,22 @@
 #include "base/task/thread_pool.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/threading/thread_restrictions.h"
+#include "base/values.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/flags/android/chrome_feature_list.h"
+#include "chrome/browser/prefs/session_startup_pref.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_key.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_test_util.h"
 #include "chrome/common/chrome_constants.h"
-#include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_paths_internal.h"
 #include "chrome/test/base/android/android_browser_test.h"
+#include "components/policy/core/browser/browser_policy_connector.h"
+#include "components/policy/core/common/mock_configuration_policy_provider.h"
+#include "components/policy/core/common/policy_map.h"
+#include "components/policy/core/common/policy_types.h"
+#include "components/policy/policy_constants.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/test/browser_test.h"
@@ -152,13 +160,12 @@ IN_PROC_BROWSER_TEST_F(ProfileDeleteMediaBrowserTest, DeleteMediaCache) {
 
 // Android builds the startup profile's ProfileKey, PrefService and
 // ProtoDatabaseProvider in StartupData before any Profile exists. With
-// AndroidMultiprofileStartupData enabled, a second regular profile must load
-// its own data instead of taking over (already consumed) StartupData.
+// AndroidMultiprofile enabled, a second regular profile must load its own data
+// instead of taking over (already consumed) `StartupData`.
 class ProfileAndroidSecondProfileBrowserTest : public AndroidBrowserTest {
  public:
   ProfileAndroidSecondProfileBrowserTest() {
-    feature_list_.InitAndEnableFeature(
-        features::kAndroidMultiprofileStartupData);
+    feature_list_.InitAndEnableFeature(chrome::android::kAndroidMultiprofile);
   }
 
  private:
@@ -174,9 +181,6 @@ IN_PROC_BROWSER_TEST_F(ProfileAndroidSecondProfileBrowserTest,
   Profile* startup_profile = GetProfile();
   ASSERT_TRUE(startup_profile);
 
-  // ProfileManager::GenerateNextProfileDirectoryPath() requires
-  // profiles::IsMultipleProfilesEnabled(), which follows kAndroidMultiprofile
-  // and is not enabled in this test.
   base::FilePath second_path =
       profile_manager->user_data_dir().AppendASCII("Profile 1");
   Profile& second_profile =
@@ -190,3 +194,46 @@ IN_PROC_BROWSER_TEST_F(ProfileAndroidSecondProfileBrowserTest,
   ASSERT_TRUE(second_profile.GetPrefs());
   EXPECT_NE(startup_profile->GetPrefs(), second_profile.GetPrefs());
 }
+
+// Sets RestoreOnStartup by mandatory policy before startup (parameter: policy
+// value and whether session cookies are expected to be restored).
+class ProfileRestoreOnStartupPolicyBrowserTest
+    : public AndroidBrowserTest,
+      public testing::WithParamInterface<std::pair<int, bool>> {
+ public:
+  ProfileRestoreOnStartupPolicyBrowserTest() {
+    feature_list_.InitAndEnableFeature(
+        chrome::android::kAndroidRestoreOnStartupPolicy);
+  }
+
+ protected:
+  void SetUpInProcessBrowserTestFixture() override {
+    policy_provider_.SetDefaultReturns(
+        /*is_initialization_complete_return=*/true,
+        /*is_first_policy_load_complete_return=*/true);
+    policy::PolicyMap policies;
+    policies.Set(policy::key::kRestoreOnStartup, policy::POLICY_LEVEL_MANDATORY,
+                 policy::POLICY_SCOPE_MACHINE, policy::POLICY_SOURCE_PLATFORM,
+                 base::Value(GetParam().first), nullptr);
+    policy_provider_.UpdateChromePolicy(policies);
+    policy::BrowserPolicyConnector::SetPolicyProviderForTesting(
+        &policy_provider_);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+  testing::NiceMock<policy::MockConfigurationPolicyProvider> policy_provider_;
+};
+
+IN_PROC_BROWSER_TEST_P(ProfileRestoreOnStartupPolicyBrowserTest,
+                       SessionCookiesFollowPolicy) {
+  EXPECT_EQ(GetParam().second, GetProfile()->ShouldRestoreOldSessionCookies());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    ProfileRestoreOnStartupPolicyBrowserTest,
+    testing::Values(std::make_pair(SessionStartupPref::kPrefValueLast, true),
+                    std::make_pair(SessionStartupPref::kPrefValueURLs, false),
+                    std::make_pair(SessionStartupPref::kPrefValueNewTab,
+                                   false)));

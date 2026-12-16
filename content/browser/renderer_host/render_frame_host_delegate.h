@@ -200,12 +200,16 @@ class CONTENT_EXPORT RenderFrameHostDelegate {
   virtual void RenderFrameDeleted(RenderFrameHostImpl* render_frame_host) {}
 
   // A context menu should be shown, to be built using the context information
-  // provided in the supplied params.
-  virtual void ShowContextMenu(
+  // provided in the supplied params. `coords_transformed_to_root` indicates
+  // whether `params.x` and `params.y` were successfully mapped to the root
+  // view's coordinate space. Returns true if the menu request was accepted
+  // (not suppressed).
+  virtual bool ShowContextMenu(
       RenderFrameHostImpl& render_frame_host,
       mojo::PendingAssociatedRemote<blink::mojom::ContextMenuClient>
           context_menu_client,
-      const ContextMenuParams& params) {}
+      const ContextMenuParams& params,
+      bool coords_transformed_to_root);
 
   // A JavaScript alert, confirmation or prompt dialog should be shown.
   // Will only be called for active frames belonging to a primary page.
@@ -272,6 +276,9 @@ class CONTENT_EXPORT RenderFrameHostDelegate {
   // The script tool ready status for this frame has changed.
   virtual void ScriptToolsReadyStateChanged(
       RenderFrameHostImpl* render_frame_host) {}
+
+  // The document in `render_frame_host` used WebOTP.
+  virtual void OnDocumentUsedWebOtp(RenderFrameHostImpl* render_frame_host) {}
 
   // The onload handler in the frame has completed. Only called for the main
   // frames.

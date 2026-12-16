@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/barrier_closure.h"
+#include "base/check.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
@@ -19,11 +20,16 @@
 #include "base/task/single_thread_task_runner.h"
 #include "components/favicon_base/select_favicon_frames.h"
 #include "components/webapps/browser/android/webapps_icon_utils.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "net/base/data_url.h"
 #include "net/base/network_isolation_key.h"
+#include "services/network/public/cpp/ip_address_space_util.h"
+#include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/simple_url_loader.h"
+#include "services/network/public/mojom/client_security_state.mojom.h"
+#include "services/network/public/mojom/ip_address_space.mojom.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "third_party/smhasher/src/src/MurmurHash2.h"
@@ -46,6 +52,59 @@ std::string ComputeMurmur2Hash(const std::string& raw_image_data) {
   return base::NumberToString(hash);
 }
 
+// Builds a ClientSecurityState used to enforce Local Network Access (LNA) on
+// the browser-initiated icon fetch. The icon URLs come from the (untrusted)
+// web app manifest, so without a ClientSecurityState the network service would
+// allow requests to private/loopback addresses.
+//
+// If `web_contents` is still alive and its primary main frame is same-origin
+// with `request_initiator`, the address space of that frame is used. Otherwise
+// the initiator is conservatively treated as public.
+//
+// The request is not associated with a document that could hold the LNA
+// permission or show its prompt, so the policy is set to `kBlock`
+// (fail-closed) rather than `kPermissionBlock`. This also blocks local icons
+// for public sites that were granted the LNA permission.
+network::mojom::ClientSecurityStatePtr BuildClientSecurityState(
+    content::WebContents* web_contents,
+    const url::Origin& request_initiator) {
+  auto state = network::mojom::ClientSecurityState::New();
+  state->ip_address_space = network::mojom::IPAddressSpace::kPublic;
+  state->is_web_secure_context =
+      network::IsOriginPotentiallyTrustworthy(request_initiator);
+  state->local_network_access_request_policy =
+      network::mojom::LocalNetworkAccessRequestPolicy::kBlock;
+
+  if (!web_contents) {
+    return state;
+  }
+  content::RenderFrameHost* rfh = web_contents->GetPrimaryMainFrame();
+  if (request_initiator.opaque() ||
+      !request_initiator.IsSameOriginWith(rfh->GetLastCommittedOrigin())) {
+    return state;
+  }
+
+  std::optional<network::CalculateClientAddressSpaceParams> params;
+  std::optional<network::mojom::IPAddressSpace> sw_address_space;
+  if (const network::mojom::URLResponseHead* response_head =
+          rfh->GetLastResponseHead()) {
+    if (response_head->was_fetched_via_service_worker &&
+        response_head->client_address_space !=
+            network::mojom::IPAddressSpace::kUnknown) {
+      sw_address_space = response_head->client_address_space;
+    }
+    params.emplace(sw_address_space, &response_head->remote_endpoint);
+  }
+  network::mojom::IPAddressSpace frame_address_space =
+      network::CalculateClientAddressSpace(rfh->GetLastCommittedURL(), params);
+  // Fail closed: if the frame's address space cannot be determined, keep
+  // treating the initiator as public.
+  if (frame_address_space != network::mojom::IPAddressSpace::kUnknown) {
+    state->ip_address_space = frame_address_space;
+  }
+  return state;
+}
+
 }  // anonymous namespace
 
 WebApkSingleIconHasher::WebApkSingleIconHasher(
@@ -56,7 +115,9 @@ WebApkSingleIconHasher::WebApkSingleIconHasher(
     int timeout_ms,
     WebappIcon* webapk_icon,
     base::OnceClosure callback)
-    : icon_(webapk_icon), callback_(std::move(callback)) {
+    : icon_(webapk_icon),
+      request_initiator_(request_initiator),
+      callback_(std::move(callback)) {
   DCHECK(url_loader_factory);
 
   if (!icon_->url().is_valid()) {
@@ -87,6 +148,8 @@ WebApkSingleIconHasher::WebApkSingleIconHasher(
   resource_request->trusted_params->isolation_info = net::IsolationInfo::Create(
       net::IsolationInfo::RequestType::kOther, request_initiator,
       request_initiator, net::SiteForCookies());
+  resource_request->trusted_params->client_security_state =
+      BuildClientSecurityState(web_contents.get(), request_initiator);
   resource_request->request_initiator = request_initiator;
   resource_request->url = icon_->url();
   resource_request->credentials_mode = network::mojom::CredentialsMode::kOmit;
@@ -139,18 +202,27 @@ void WebApkSingleIconHasher::OnSimpleLoaderComplete(
     return;
   }
 
+  content::RenderFrameHost* primary_main_frame =
+      web_contents->GetPrimaryMainFrame();
+  CHECK(primary_main_frame);
+  if (request_initiator_.opaque() ||
+      !request_initiator_.IsSameOriginWith(
+          primary_main_frame->GetLastCommittedOrigin())) {
+    RunCallbackAndFinish();
+    return;
+  }
+
   download_timeout_timer_.Start(
       FROM_HERE, base::Milliseconds(timeout_ms),
       base::BindOnce(&WebApkSingleIconHasher::OnDownloadTimedOut,
                      base::Unretained(this)));
 
   const gfx::Size preferred_size(ideal_icon_size, ideal_icon_size);
-  web_contents->DownloadImage(
-      simple_url_loader->GetFinalURL(),
-      false,  // is_favicon
-      preferred_size,
-      std::numeric_limits<int>::max(),  // max size
-      false,                            // normal cache policy
+  web_contents->DownloadImageInFrame(
+      primary_main_frame->GetGlobalId(), simple_url_loader->GetFinalURL(),
+      /*is_favicon=*/false, preferred_size,
+      /*max_bitmap_size=*/std::numeric_limits<int>::max(),
+      /*bypass_cache=*/false,
       base::BindOnce(&WebApkSingleIconHasher::OnImageDownloaded,
                      weak_ptr_factory_.GetWeakPtr(), std::move(response_body),
                      ideal_icon_size));
@@ -199,6 +271,7 @@ void WebApkSingleIconHasher::SetIconDataAndHashFromSkBitmap(
 
 void WebApkSingleIconHasher::OnDownloadTimedOut() {
   simple_url_loader_.reset();
+  weak_ptr_factory_.InvalidateWeakPtrs();
   RunCallbackAndFinish();
 }
 

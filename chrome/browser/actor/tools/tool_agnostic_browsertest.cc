@@ -22,6 +22,7 @@
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/task_id.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "content/public/browser/render_frame_host.h"
@@ -260,6 +261,15 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
 // works.
 IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
                        InvokeToolCrossSiteSubframeWithCoordinateTarget) {
+#if BUILDFLAG(IS_LINUX)
+  // TODO(crbug.com/465305046): Investigate how the rounded windows feature
+  // affects the hit test.
+  // Rounded corners of restored windows make viz hit testing of the main
+  // frame asynchronous, so coordinates can't be routed synchronously to
+  // cross-process subframes. Go fullscreen, as page_tool_toctou_popup
+  // browser tests do on ChromeOS.
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+#endif
   const GURL url = embedded_https_test_server().GetURL(
       "a.com", "/actor/positioned_iframe_no_scroll.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
@@ -563,9 +573,9 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
 
   std::unique_ptr<ToolRequest> action =
       MakeClickRequest(*main_frame(), button_id.value());
-  tabs::TabHandle tab = action->GetActorSurfaceHandle().GetTabHandle();
-  ASSERT_NE(tab, tabs::TabHandle::Null());
-  ASSERT_FALSE(actor_task().GetTabs().contains(tab));
+  ActorSurfaceHandle actor_surface_handle = action->GetActorSurfaceHandle();
+  ASSERT_NE(actor_surface_handle.GetTabHandle(), tabs::TabHandle::Null());
+  ASSERT_FALSE(actor_task().GetActorSurfaces().contains(actor_surface_handle));
 
   // Tab-scoped actions require async site_policy checks.
   ActResultFuture result;
@@ -590,7 +600,7 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
   // Ensure the tab is added to the task without waiting for those checks to
   // resolve. This is needed as the site policy checks may query task tabs (e.g.
   // a "Switch To Tab" button while confirming a non-allowlisted URL).
-  EXPECT_TRUE(actor_task().GetTabs().contains(tab));
+  EXPECT_TRUE(actor_task().GetActorSurfaces().contains(actor_surface_handle));
 }
 
 IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
@@ -605,16 +615,16 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
 
   std::unique_ptr<ToolRequest> action =
       MakeClickRequest(*main_frame(), button_id.value());
-  tabs::TabHandle tab = action->GetActorSurfaceHandle().GetTabHandle();
+  ActorSurfaceHandle actor_surface_handle = action->GetActorSurfaceHandle();
 
-  ASSERT_TRUE(actor_task().GetTabs().empty());
+  ASSERT_TRUE(actor_task().GetActorSurfaces().empty());
 
-  std::optional<ActorTask::TabHandleSet> tabs_at_acting_start;
+  std::optional<ActorTask::ActorSurfaceHandleSet> surfaces_at_acting_start;
   auto subscription = actor_keyed_service().AddTaskStateChangedCallback(
       base::BindLambdaForTesting([&](ActorTask& task) {
         CHECK(task.id() == actor_task().id());
         if (task.GetState() == ActorTask::State::kActing) {
-          tabs_at_acting_start.emplace(actor_task().GetTabs());
+          surfaces_at_acting_start.emplace(actor_task().GetActorSurfaces());
         }
       }));
 
@@ -623,8 +633,8 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTest,
   actor_task().Act(ToRequestList(action), result.GetCallback());
   ExpectOkResult(result);
 
-  ASSERT_TRUE(tabs_at_acting_start.has_value());
-  EXPECT_TRUE(tabs_at_acting_start->contains(tab));
+  ASSERT_TRUE(surfaces_at_acting_start.has_value());
+  EXPECT_TRUE(surfaces_at_acting_start->contains(actor_surface_handle));
 }
 
 // Ensure ActorKeyedService removes a task from its tracked task set when the
@@ -802,7 +812,8 @@ IN_PROC_BROWSER_TEST_F(ActorToolAgnosticBrowserTestWithCustomDelay,
   ASSERT_TRUE(start_future.Wait());
   ASSERT_EQ(actor_task().GetExecutionEngine().state(),
             ExecutionEngine::State::kToolInvoke);
-  ASSERT_TRUE(actor_task().GetTabs().contains(tab_handle));
+  ASSERT_TRUE(actor_task().GetActorSurfaces().contains(
+      ActorSurfaceHandle::From(tab_handle)));
   ASSERT_FALSE(result.IsReady());
 
   web_contents()->Close();

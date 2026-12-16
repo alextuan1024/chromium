@@ -67,11 +67,13 @@
 - (web::JavaScriptDialogPresenter*)javaScriptDialogPresenterForWebState:
     (web::WebState*)webState;
 
-// Called when the media permission is requested and to acquire the decision
-// handler needed to process the user's decision to grant, deny media
-// permissions or show the default prompt that asks for permissions.
+// Called when the media permission is requested, with the top-level `origin`
+// that WebKit attributes the request to, and to acquire the decision handler
+// needed to process the user's decision to grant, deny media permissions or
+// show the default prompt that asks for permissions.
 - (void)webState:(web::WebState*)webState
     handlePermissions:(NSArray<NSNumber*>*)permissions
+            forOrigin:(const url::Origin&)origin
       decisionHandler:(web::WebStatePermissionDecisionHandler)decisionHandler;
 
 // Called when geolocation permission is requested and to acquire the decision
@@ -111,8 +113,13 @@
 // specified by `protectionSpace`, and is unable to respond using cached
 // credentials. `failureResponse` is the response that caused the challenge to
 // be issued, or nil if no response was received. Clients must call `handler`
-// with `username` and `password` on success, with `error` to cancel navigation
-// with a specific error, or with nil parameters to cancel authentication.
+// with `username` and `password` on success, with `error` to cancel the
+// challenge and fail the navigation with `error`, or with nil parameters to
+// reject the protection space, which lets iOS handle the challenge, e.g. by
+// prompting for credentials. An `NSURLErrorCancelled` error only cancels the
+// challenge, without being used as the navigation error. Credentials passed to
+// `handler` aren't persisted, so this is called for every proxy challenge,
+// typically once per new proxy connection.
 // If not implemented, forwards the challenge to
 // `webState:didRequestHTTPAuthForProtectionSpace...`
 // to maintain backwards compatibility for embedders that rely on that method
@@ -187,6 +194,7 @@ class WebStateDelegateBridge : public web::WebStateDelegate {
   void HandlePermissionsDecisionRequest(
       WebState* source,
       NSArray<NSNumber*>* permissions,
+      const url::Origin& origin,
       WebStatePermissionDecisionHandler handler) override;
   void RequestGeolocationPermission(
       WebState* source,

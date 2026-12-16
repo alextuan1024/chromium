@@ -166,6 +166,36 @@ PseudoElement* PseudoElement::Create(Element* parent,
 
 const QualifiedName& PseudoElementTagName(PseudoId pseudo_id) {
   switch (pseudo_id) {
+    case kPseudoIdSelection: {
+      static const base::NoDestructor<QualifiedName> selection(
+          AtomicString::FromLiteral<"::selection">());
+      return *selection;
+    }
+    case kPseudoIdTargetText: {
+      static const base::NoDestructor<QualifiedName> target_text(
+          AtomicString::FromLiteral<"::target-text">());
+      return *target_text;
+    }
+    case kPseudoIdSpellingError: {
+      static const base::NoDestructor<QualifiedName> spelling_error(
+          AtomicString::FromLiteral<"::spelling-error">());
+      return *spelling_error;
+    }
+    case kPseudoIdGrammarError: {
+      static const base::NoDestructor<QualifiedName> grammar_error(
+          AtomicString::FromLiteral<"::grammar-error">());
+      return *grammar_error;
+    }
+    case kPseudoIdSearchText: {
+      static const base::NoDestructor<QualifiedName> search_text(
+          AtomicString::FromLiteral<"::search-text">());
+      return *search_text;
+    }
+    case kPseudoIdHighlight: {
+      static const base::NoDestructor<QualifiedName> highlight(
+          AtomicString::FromLiteral<"::highlight">());
+      return *highlight;
+    }
     case kPseudoIdAfter: {
       static const base::NoDestructor<QualifiedName> after(
           AtomicString::FromLiteral<"::after">());
@@ -683,7 +713,7 @@ void PseudoElement::AttachLayoutTree(AttachContext& context) {
         StyleContainmentScope* scope =
             tree.FindOrCreateEnclosingScopeForElement(*this);
         scope->AttachItem(*To<LayoutQuote>(child));
-        tree.UpdateOutermostDirtyScope(scope);
+        tree.UpdateOutermostDirtyScope(scope, GetDocument());
       }
       if (auto* layout_counter = DynamicTo<LayoutCounter>(child)) {
         if (context.counters_context.AttachmentRootIsDocumentElement()) {
@@ -847,6 +877,16 @@ Element& PseudoElement::UltimateOriginatingElement() const {
   // Should not invoke this method on disposed pseudo-elements.
   CHECK(parent);
   return *parent;
+}
+
+CascadeFilter PseudoElement::GetCascadeFilter() const {
+  // Disposed pseudo-elements have no originating element (e.g. an animation
+  // may still reference a disposed pseudo-element target).
+  const Element* parent = parentElement();
+  while (parent && parent->IsPseudoElement()) {
+    parent = parent->parentElement();
+  }
+  return parent ? parent->GetCascadeFilter() : CascadeFilter();
 }
 
 bool PseudoElementLayoutObjectIsNeeded(PseudoId pseudo_id,

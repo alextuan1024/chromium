@@ -11,9 +11,9 @@
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
 #include "chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h"
 #include "chrome/browser/ui/views/permissions/permission_prompt_bubble_view_factory.h"
-#include "chrome/browser/ui/views/permissions/permission_prompt_observer.h"
 #include "chrome/browser/ui/views/permissions/permission_prompt_style.h"
 #include "components/permissions/features.h"
+#include "components/permissions/permission_prompt_observer.h"
 #include "content/public/browser/web_contents.h"
 
 PermissionPromptBubble::PermissionPromptBubble(
@@ -38,20 +38,38 @@ PermissionPromptBubble::~PermissionPromptBubble() {
 }
 
 void PermissionPromptBubble::ShowBubble() {
-  raw_ptr<PermissionPromptBubbleBaseView> prompt_bubble =
-      CreatePermissionPromptBubbleView(web_contents(), delegate()->GetWeakPtr(),
-                                       PermissionPromptStyle::kBubbleOnly);
-  prompt_bubble_tracker_.SetView(prompt_bubble);
-  prompt_bubble->Show();
-  prompt_bubble->GetWidget()->AddObserver(this);
+  const base::WeakPtr<PermissionPromptBubble> weak_this =
+      weak_factory_.GetWeakPtr();
+  {
+    PermissionPromptBubbleBaseView* const prompt_bubble =
+        CreatePermissionPromptBubbleView(web_contents(),
+                                         delegate()->GetWeakPtr(),
+                                         PermissionPromptStyle::kBubbleOnly);
+    prompt_bubble_tracker_.SetView(prompt_bubble);
+    prompt_bubble->Show();
+  }
+  // Showing the bubble can synchronously trigger activation, focus, or tab
+  // changes that destroy `this` (via PermissionRequestManager::DeletePrompt) or
+  // close the bubble. See crbug.com/589392169.
+  if (!weak_this) {
+    return;
+  }
+  PermissionPromptBubbleBaseView* const prompt_bubble = GetPromptBubble();
+  views::Widget* const widget =
+      prompt_bubble ? prompt_bubble->GetWidget() : nullptr;
+  if (!widget) {
+    return;
+  }
+  widget->AddObserver(this);
   parent_was_visible_when_activation_changed_ =
-      prompt_bubble->GetWidget()->GetPrimaryWindowWidget()->IsVisible();
+      widget->GetPrimaryWindowWidget()->IsVisible();
 
   disallowed_custom_cursors_scope_ =
       web_contents()->CreateDisallowCustomCursorScope(
           /*max_dimension_dips=*/0);
 
-  auto* observer = PermissionPromptObserver::FromWebContents(web_contents());
+  auto* observer =
+      permissions::PermissionPromptObserver::FromWebContents(web_contents());
   if (observer) {
     // Notify it is showing, but there is no minimum height/width.
     observer->NotifyPermissionPromptChanged(
@@ -61,22 +79,28 @@ void PermissionPromptBubble::ShowBubble() {
 
 void PermissionPromptBubble::CleanUpPromptBubble() {
   if (GetPromptBubble()) {
-    auto* observer = PermissionPromptObserver::FromWebContents(web_contents());
+    auto* observer =
+        permissions::PermissionPromptObserver::FromWebContents(web_contents());
     if (observer) {
       observer->NotifyPermissionPromptChanged(
           /*is_showing=*/false, gfx::Size());
     }
 
-    views::Widget* widget = GetPromptBubble()->GetWidget();
-    widget->RemoveObserver(this);
+    views::Widget* const widget = GetPromptBubble()->GetWidget();
+    if (widget) {
+      widget->RemoveObserver(this);
+    }
     prompt_bubble_tracker_.SetView(nullptr);
     disallowed_custom_cursors_scope_.RunAndReset();
-    widget->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
+    if (widget) {
+      widget->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
+    }
   }
 }
 
 void PermissionPromptBubble::OnWidgetDestroying(views::Widget* widget) {
-  auto* observer = PermissionPromptObserver::FromWebContents(web_contents());
+  auto* observer =
+      permissions::PermissionPromptObserver::FromWebContents(web_contents());
   if (observer) {
     observer->NotifyPermissionPromptChanged(
         /*is_showing=*/false, gfx::Size());

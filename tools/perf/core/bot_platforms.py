@@ -433,7 +433,7 @@ def _load_library_perf_tests(
 
 @_register('performance_browser_tests')
 def _performance_browser_tests(
-  estimated_runtime: int = 67, flags: tuple[str, ...] = ()
+  estimated_runtime: int = 40, flags: tuple[str, ...] = ()
 ):
   return ExecutableConfig(
     'performance_browser_tests',
@@ -641,63 +641,44 @@ def _browser_startup_crossbench(
   """Browser startup benchmark for InitialWebUI vs Baseline."""
   # We cannot use --browser-config here because it conflicts with the
   # --browser flag automatically added by the Chromium test runner.
-
-  # NOTE: To update INITIAL_WEBUI_FEATURES and the shard maps:
-  # 1. Edit chrome/browser/ui/webui/webui_toolbar/scripts/enabled.sh.
-  # 2. Run generate_chrome_flags.py in that directory (which updates
-  #    about_flags.cc, INITIAL_WEBUI_FEATURES below, and the
-  #    browser_startup.crossbench entries in tools/perf/core/shard_maps/).
-  #    Pass --update-crossbench to also update
-  #    config/benchmark/browser_startup/browser.config.hjson in
-  #    third_party/crossbench.
-  INITIAL_WEBUI_FEATURES = (
-    "BypassOutdatedSurfaceActivation,"
-    "DeferHistoryBackendInit,"
-    "DeferLayoutDuringBrowserStartup,"
-    "DeferSessionStorageScavengingOnStartup,"
-    "DeferSpellcheckInitialization,"
-    "GpuPersistentCacheAsyncInitialize,"
-    "GtkPrefetchNavButtonIcons,"
-    "InitialWebUI,"
-    "InitialWebUISurfaceSync:deadline_in_frames/12000/"
-    "renderer_commit_delay_ms/100000,"
-    "InitialWebUIWithoutExtensions,"
-    "InitialWebUIWithoutSpellCheckForNtp,"
-    "InitialWebUIWithoutTranslateForNtp,"
-    "LazyKeyedServiceInstantiation,"
-    "OmniboxAimPopupDeferCreation,"
-    "OmniboxWebUIPopupDeferCreation,"
-    "OnlyUseWindowResizeHelperOnResize,"
-    "OptimizeVariationsIpc,"
-    "PerDependencyDeadlines,"
-    "PrioritizeCompositorTaskRunnerOnStartup,"
-    "PrioritizeResizeTaskRunnerOnStartup,"
-    "SendGPUChannelEarly,"
-    "SkipIPCChannelPausingForNonGuests,"
-    "TopChromeWebUISharedRenderer,"
-    "WebUIBackForwardButton,"
-    "WebUIBundledCodeCache,"
-    "WebUIBypassMojoConnections,"
-    "WebUIHomeButton,"
-    "WebUIReloadButton:WebUIReloadButtonBypassLoaderThrottles/true/"
-    "WebUIReloadButtonDeferBrowserViewShow/false/"
-    "WebUIReloadButtonKeepVisibleUntilPaint/true/"
-    "WebUIReloadButtonPrewarmWebUI/true/"
-    "WebUIReloadButtonPrewarmWebUIPreNavigate/true/"
-    "WebUIReloadButtonRestartUnresponsive/true/"
-    "WebUIReloadButtonRestartUnresponsiveRenderersTimeout/5s,"
-    "WebUISplitTabsButton,"
-    "WebUIToolbarFrameEvictionOptOut,"
-    "WebiumMetricsMapping:config/"
-    "CjsKOUV2ZW50TGF0ZW5jeS5HZXN0dXJlU2Nyb2xsVXBkYXRlLlRvdWNoc2NyZWVuLlRvdGFs"
-    "TGF0ZW5jeQooCiZQYWdlTG9hZC5JbnRlcmFjdGl2ZVRpbWluZy5JbnB1dERlbGF5Mwo4CjZH"
-    "cmFwaGljcy5TbW9vdGhuZXNzLlBlcmNlbnREcm9wcGVkRnJhbWVzMy5BbGxTZXF1ZW5jZXM="
-  )
+  # `--extra-browser-args` is additive across shard and job args, so passing a
+  # second `--initial-webui-features=...` collides in Crossbench; override
+  # individual features with `--disable-features` / `--enable-features` instead.
   return CrossbenchConfig(
     'browser_startup.crossbench',
     'browser-startup',
     estimated_runtime=estimated_runtime,
-    flags=(f'--enable-features={INITIAL_WEBUI_FEATURES}', *flags),
+    flags=('--extra-browser-args=--initial-webui-features=enabled', *flags),
+    repeat=10,
+  )
+
+
+# TODO(crbug.com/458578081): Remove once StartupOptimizationsStudy launches or
+# folds into default browser startup.
+@_register('browser_startup_optimization.crossbench')
+def _browser_startup_optimization_crossbench(
+  estimated_runtime: int = 60, flags: tuple[str, ...] = ()
+):
+  """Browser startup benchmark with StartupOptimizationsStudy flags enabled."""
+  # NOTE: Keep in sync with the Desktop StartupOptimizationsStudy Finch study.
+  # When updating this list, also update the matching
+  # browser_startup_optimization.crossbench entries in
+  # tools/perf/core/shard_maps/{linux-r350,mac-m1-pro,win-10}-perf_map.json;
+  # tools/perf/generate_perf_sharding.py validate enforces parity.
+  STARTUP_OPTIMIZATION_FEATURES = (
+    "DeferBackgroundTabLoadsWhileVisiblePageLoads,"
+    "GtkCacheNavButtonIcons,"
+    "GtkPrefetchNavButtonIcons,"
+    "InitialWebUIChromeOptimizations,"
+    "OptimizeVariationsIpc,"
+    "PrioritizeWebUINavigationURLLoader,"
+    "WebUISyncDataPipeWrite"
+  )
+  return CrossbenchConfig(
+    'browser_startup_optimization.crossbench',
+    'browser-startup',
+    estimated_runtime=estimated_runtime,
+    flags=(f'--enable-features={STARTUP_OPTIMIZATION_FEATURES}', *flags),
     repeat=10,
   )
 
@@ -759,19 +740,6 @@ def _motionmark1_3_crossbench(
   """Alias for the latest MotionMark 1.3.X version."""
   return CrossbenchConfig(
     'motionmark1.3.crossbench',
-    'motionmark_1.3',
-    estimated_runtime=estimated_runtime,
-    flags=flags,
-  )
-
-
-@_register('motionmark1.3-turbolev.crossbench')
-def _motionmark1_3_turbolev_crossbench(
-  estimated_runtime: int = 360, flags: tuple[str, ...] = ()
-):
-  flags += ('--js-flags=--turbolev',)
-  return CrossbenchConfig(
-    'motionmark1.3-turbolev.crossbench',
     'motionmark_1.3',
     estimated_runtime=estimated_runtime,
     flags=flags,
@@ -1020,6 +988,24 @@ def _crossbench_p90_embedder(
   )
 
 
+# Intentionally omit the 'web-power'/'web_power' prefix:
+# crossbench_result_converter.convert() dispatches on the display name, so a
+# 'web_power*' display name would route to _web_power() and fail on the missing
+# web_power_cpu_time.csv instead of using the generic TraceProcessor CSV /
+# chrome_histograms converter path.
+@_register('scrolling.crossbench')
+def _crossbench_scrolling(
+  estimated_runtime: int = 400, flags: tuple[str, ...] = ()
+):
+  return CrossbenchConfig(
+    'scrolling.crossbench',
+    'web-power-scroll',
+    estimated_runtime=estimated_runtime,
+    flags=flags,
+    auto_enable_field_trials=False,
+  )
+
+
 @_register('devtools_frontend.crossbench')
 def _devtools_frontend_crossbench(
   estimated_runtime: int = 60, flags: tuple[str, ...] = ()
@@ -1032,13 +1018,13 @@ def _devtools_frontend_crossbench(
   )
 
 
-@_register('blink-ai.crossbench')
-def _crossbench_blink_ai(
+@_register('chiaperf.crossbench')
+def _crossbench_chiaperf(
   estimated_runtime: int = 300, flags: tuple[str, ...] = ()
 ):
   return CrossbenchConfig(
-    'blink-ai.crossbench',
-    'blink-ai',
+    'chiaperf.crossbench',
+    'chiaperf',
     estimated_runtime=estimated_runtime,
     stories=('language_model',),
     flags=flags,
@@ -1047,14 +1033,14 @@ def _crossbench_blink_ai(
 
 
 # TODO(crbug.com/582419288): Remove after defaulting to Gemma 4.
-@_register('blink-ai-v4.crossbench')
-def _crossbench_blink_ai_v4(
+@_register('chiaperf-v4.crossbench')
+def _crossbench_chiaperf_v4(
   estimated_runtime: int = 300, flags: tuple[str, ...] = ()
 ):
   flags += ('--model=v4',)
   return CrossbenchConfig(
-    'blink-ai-v4.crossbench',
-    'blink-ai',
+    'chiaperf-v4.crossbench',
+    'chiaperf',
     estimated_runtime=estimated_runtime,
     stories=('language_model',),
     flags=flags,
@@ -1097,8 +1083,8 @@ PLATFORM_INFO = {
     'is_fyi': False,
   },
   # Uses the shared chrome.tests.intelligence pool and is reserved exclusively
-  # for blink-ai.crossbench. Do not schedule other benchmarks on this bot.
-  # TODO(crbug.com/582419288): Remove blink-ai-v4.crossbench after defaulting
+  # for chiaperf.crossbench. Do not schedule other benchmarks on this bot.
+  # TODO(crbug.com/582419288): Remove chiaperf-v4.crossbench after defaulting
   # to Gemma 4.
   'linux-rtx4070-perf': {
     'description': 'Ubuntu-24.04, NVIDIA GeForce RTX 4070',
@@ -1106,7 +1092,7 @@ PLATFORM_INFO = {
     'platform_os': 'linux',
     'is_fyi': False,
     'allowed_benchmarks': frozenset(
-      {'blink-ai.crossbench', 'blink-ai-v4.crossbench'}
+      {'chiaperf.crossbench', 'chiaperf-v4.crossbench'}
     ),
   },
   'linux-nvidia-dgx-spark-arm-perf': {
@@ -1297,12 +1283,6 @@ PLATFORM_INFO = {
     'is_fyi': False,
     'pinpoint_only': True,
   },
-  'android-pixel-fold-perf': {
-    'description': 'Android U',
-    'num_shards': 8,
-    'platform_os': 'android',
-    'is_fyi': False,
-  },
   'android-pixel-tangor-perf': {
     'description': 'Android U',
     'num_shards': 8,
@@ -1322,18 +1302,6 @@ PLATFORM_INFO = {
     'is_fyi': False,
   },
   'android-pixel9-perf': {
-    'description': 'Android B',
-    'num_shards': 4,
-    'platform_os': 'android',
-    'is_fyi': False,
-  },
-  'android-pixel9-pro-perf': {
-    'description': 'Android B',
-    'num_shards': 4,
-    'platform_os': 'android',
-    'is_fyi': False,
-  },
-  'android-pixel9-pro-xl-perf': {
     'description': 'Android B',
     'num_shards': 4,
     'platform_os': 'android',
@@ -1374,6 +1342,12 @@ PLATFORM_INFO = {
     'description': 'Android B',
     'num_shards': 1,
     'platform_os': 'android',
+    'is_fyi': False,
+  },
+  'ios-iphone15pro-perf': {
+    'description': 'iPhone 15 Pro (iPhone16,1), iOS 26',
+    'num_shards': 1,
+    'platform_os': 'ios',
     'is_fyi': False,
   },
   'fuchsia-perf-nsn': {

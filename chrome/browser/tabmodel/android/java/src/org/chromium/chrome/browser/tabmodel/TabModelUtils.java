@@ -13,13 +13,16 @@ import org.chromium.base.supplier.SupplierUtils;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tab.TabHidingType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.WindowAndroid;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Predicate;
 
 /**
@@ -131,6 +134,99 @@ public class TabModelUtils {
      */
     public static void setIndex(TabModel model, int index) {
         model.setIndex(index, TabSelectionType.FROM_USER);
+    }
+
+    /**
+     * Activates the next or previous non-null tab in {@code model} that does not belong to a
+     * collapsed tab group, wrapping around the ends of the model. No-ops if fewer than two tabs
+     * exist, the active index is out of bounds, or no other eligible tab exists.
+     *
+     * @param model The {@link TabModel} to act on.
+     * @param forward Whether to advance forward ({@code true}) or backward ({@code false}).
+     */
+    public static void selectRelativeTab(TabModel model, boolean forward) {
+        int tabCount = model.getCount();
+        if (tabCount <= 1) return;
+
+        int startIndex = model.index();
+        if (startIndex < 0 || startIndex >= tabCount) return;
+
+        int delta = forward ? 1 : -1;
+        int nextIndex = Math.floorMod(startIndex + delta, tabCount);
+        @Nullable TabGroupId lastCollapsedGroupId = null;
+        while (nextIndex != startIndex) {
+            @Nullable Tab tab = model.getTabAt(nextIndex);
+            if (tab != null) {
+                @Nullable TabGroupId tabGroupId = tab.getTabGroupId();
+                if (tabGroupId == null) break;
+                if (!Objects.equals(tabGroupId, lastCollapsedGroupId)) {
+                    if (!model.getTabGroupCollapsed(tabGroupId)) break;
+                    lastCollapsedGroupId = tabGroupId;
+                }
+            }
+            nextIndex = Math.floorMod(nextIndex + delta, tabCount);
+        }
+        if (nextIndex == startIndex) return;
+
+        setIndex(model, nextIndex);
+    }
+
+    /**
+     * Activates the tab at {@code targetVisibleIndex} among non-null tabs in {@code model} that do
+     * not belong to a collapsed tab group. No-ops if {@code targetVisibleIndex} is negative or
+     * greater than or equal to the number of eligible tabs.
+     *
+     * @param model The {@link TabModel} to act on.
+     * @param targetVisibleIndex Zero-based index counting only non-null, non-collapsed tabs.
+     */
+    public static void selectTabByVisibleIndex(TabModel model, int targetVisibleIndex) {
+        int tabCount = model.getCount();
+        if (targetVisibleIndex < 0 || targetVisibleIndex >= tabCount) return;
+
+        int visibleIndex = 0;
+        @Nullable TabGroupId lastGroupId = null;
+        boolean lastGroupCollapsed = false;
+        for (int i = 0; i < tabCount; i++) {
+            @Nullable Tab tab = model.getTabAt(i);
+            if (tab == null) continue;
+            @Nullable TabGroupId tabGroupId = tab.getTabGroupId();
+            if (tabGroupId != null) {
+                if (!Objects.equals(tabGroupId, lastGroupId)) {
+                    lastGroupId = tabGroupId;
+                    lastGroupCollapsed = model.getTabGroupCollapsed(tabGroupId);
+                }
+                if (lastGroupCollapsed) continue;
+            }
+            if (visibleIndex == targetVisibleIndex) {
+                setIndex(model, i);
+                return;
+            }
+            visibleIndex++;
+        }
+    }
+
+    /**
+     * Activates the last non-null tab in {@code model} that does not belong to a collapsed tab
+     * group. No-ops if the model is empty or no eligible tab exists.
+     *
+     * @param model The {@link TabModel} to act on.
+     */
+    public static void selectLastTab(TabModel model) {
+        @Nullable TabGroupId lastCollapsedGroupId = null;
+        for (int i = model.getCount() - 1; i >= 0; i--) {
+            @Nullable Tab tab = model.getTabAt(i);
+            if (tab == null) continue;
+            @Nullable TabGroupId tabGroupId = tab.getTabGroupId();
+            if (tabGroupId != null) {
+                if (Objects.equals(tabGroupId, lastCollapsedGroupId)) continue;
+                if (model.getTabGroupCollapsed(tabGroupId)) {
+                    lastCollapsedGroupId = tabGroupId;
+                    continue;
+                }
+            }
+            setIndex(model, i);
+            return;
+        }
     }
 
     /**
@@ -334,6 +430,92 @@ public class TabModelUtils {
     }
 
     /**
+     * Returns an unmodifiable snapshot containing {@code tab} and any foreground partner tabs in
+     * the given {@code selector}'s current {@link TabModel}.
+     *
+     * <p>If {@code selector} is {@code null} or {@code tab} is not among {@code selector}'s
+     * foreground tabs (e.g., an early Custom Tab before it is added to a {@link TabModel}, or a
+     * non-foreground tab), returns {@code List.of(tab)}.
+     *
+     * @param tab The {@link Tab} to query.
+     * @param selector The {@link TabModelSelector} to query, or {@code null} if not yet
+     *     initialized.
+     * @return An unmodifiable snapshot list containing {@code tab} and its foreground partners, if
+     *     any.
+     */
+    public static List<Tab> getTabWithForegroundPartners(
+            Tab tab, @Nullable TabModelSelector selector) {
+        if (selector == null) {
+            return List.of(tab);
+        }
+
+        List<Tab> foregroundTabs = selector.getForegroundTabsSupplier().get();
+        return foregroundTabs.contains(tab) ? List.copyOf(foregroundTabs) : List.of(tab);
+    }
+
+    /**
+     * Shows all foreground tabs in the current {@link TabModel} of the given {@code selector}.
+     *
+     * <p>Prefer this over calling {@link Tab#show(int)} directly so all visible panes in a Split
+     * View are shown together.
+     *
+     * @param selector The {@link TabModelSelector} whose current model's foreground tabs should be
+     *     shown.
+     * @param type The {@link TabSelectionType} passed to {@link Tab#show(int)}.
+     */
+    public static void showForegroundTabs(TabModelSelector selector, @TabSelectionType int type) {
+        showTabs(selector.getForegroundTabsSupplier().get(), type);
+    }
+
+    /**
+     * Shows {@code tab} and any foreground partner tabs.
+     *
+     * <p>Prefer this over calling {@link Tab#show(int)} directly when operating on a specific tab
+     * that may be detached or in a Split View.
+     *
+     * @param tab The {@link Tab} to show.
+     * @param selector The {@link TabModelSelector} to query, or {@code null} if not yet
+     *     initialized.
+     * @param type The {@link TabSelectionType} passed to {@link Tab#show(int)}.
+     * @see #getTabWithForegroundPartners(Tab, TabModelSelector)
+     */
+    public static void showTabWithForegroundPartners(
+            Tab tab, @Nullable TabModelSelector selector, @TabSelectionType int type) {
+        showTabs(getTabWithForegroundPartners(tab, selector), type);
+    }
+
+    /**
+     * Hides all foreground tabs in the current {@link TabModel} of the given {@code selector}.
+     *
+     * <p>Prefer this over calling {@link Tab#hide(int)} directly so all visible panes in a Split
+     * View are hidden together.
+     *
+     * @param selector The {@link TabModelSelector} whose current model's foreground tabs should be
+     *     hidden.
+     * @param type The {@link TabHidingType} passed to {@link Tab#hide(int)}.
+     */
+    public static void hideForegroundTabs(TabModelSelector selector, @TabHidingType int type) {
+        hideTabs(selector.getForegroundTabsSupplier().get(), type);
+    }
+
+    /**
+     * Hides {@code tab} and any foreground partner tabs.
+     *
+     * <p>Prefer this over calling {@link Tab#hide(int)} directly when operating on a specific tab
+     * that may be detached or in a Split View.
+     *
+     * @param tab The {@link Tab} to hide.
+     * @param selector The {@link TabModelSelector} to query, or {@code null} if not yet
+     *     initialized.
+     * @param type The {@link TabHidingType} passed to {@link Tab#hide(int)}.
+     * @see #getTabWithForegroundPartners(Tab, TabModelSelector)
+     */
+    public static void hideTabWithForegroundPartners(
+            Tab tab, @Nullable TabModelSelector selector, @TabHidingType int type) {
+        hideTabs(getTabWithForegroundPartners(tab, selector), type);
+    }
+
+    /**
      * Returns whether the given {@link TabModel} contains at least one unpinned tab.
      *
      * @param tabModel The {@link TabModel} to check.
@@ -360,5 +542,21 @@ public class TabModelUtils {
             }
         }
         return tabs;
+    }
+
+    private static void showTabs(List<Tab> tabs, @TabSelectionType int type) {
+        for (Tab tab : tabs) {
+            if (!tab.isDestroyed() && tab.isHidden()) {
+                tab.show(type);
+            }
+        }
+    }
+
+    private static void hideTabs(List<Tab> tabs, @TabHidingType int type) {
+        for (Tab tab : tabs) {
+            if (!tab.isDestroyed() && !tab.isHidden()) {
+                tab.hide(type);
+            }
+        }
     }
 }

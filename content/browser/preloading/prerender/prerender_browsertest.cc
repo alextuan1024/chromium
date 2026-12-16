@@ -63,11 +63,15 @@
 #include "content/browser/preloading/speculation_rules/speculation_rules_util.h"
 #include "content/browser/renderer_host/browsing_context_state.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
+#include "content/browser/renderer_host/media/audio_output_authorization_handler.h"
 #include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/navigation_throttle_runner.h"
 #include "content/browser/renderer_host/navigation_type.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_process_host_impl.h"
+#include "content/browser/renderer_host/render_view_host_impl.h"
+#include "content/browser/renderer_host/render_widget_host_impl.h"
+#include "content/browser/security/cpsp/child_process_security_policy_impl.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/common/content_navigation_policy.h"
@@ -120,6 +124,7 @@
 #include "content/test/content_browser_test_utils_internal.h"
 #include "content/test/mock_commit_deferring_condition.h"
 #include "content/test/render_document_feature.h"
+#include "media/base/media_switches.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote_set.h"
 #include "mojo/public/cpp/system/functions.h"
@@ -2574,6 +2579,458 @@ IN_PROC_BROWSER_TEST_P(NoVarySearchPrerenderBrowserTest,
         /*ready_time=*/kMockElapsedTime,
         blink::mojom::SpeculationEagerness::kImmediate)});
   }
+}
+
+// Tests that when an embedder-prerendered page calls history.replaceState to an
+// NVS-equivalent URL during prerendering, its URL is still updated to the
+// activating navigation URL before firing prerenderingchange, and that embedder
+// prerender activation propagates the activating navigation's transition type
+// to the committed NavigationEntry.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       InexactUrlMatchAfterSameDocumentReplaceState) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kReplacedUrl = GetUrl("/no_vary_search_a.html?prerender&a=1");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      prerender_helper()->AddEmbedderTriggeredPrerenderAsync(
+          kPrerenderingUrl, PreloadingTriggerType::kEmbedder,
+          "EmbedderSuffixForTest", ui::PAGE_TRANSITION_LINK);
+  ASSERT_TRUE(prerender_handle);
+  WaitForPrerenderLoadCompletion(kPrerenderingUrl);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kReplacedUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kReplacedUrl);
+  EXPECT_EQ("replaced", EvalJs(prerender_rfh, "window.history.state.state"));
+  ASSERT_TRUE(ExecJs(prerender_rfh, R"(
+    window.urlOnPrerenderingChange = null;
+    document.addEventListener('prerenderingchange', () => {
+      window.urlOnPrerenderingChange = window.location.href;
+    }, {once: true});
+  )"));
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kNavigationUrl);
+  EXPECT_EQ(kNavigationUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ(kNavigationUrl,
+            EvalJs(web_contents(), "window.urlOnPrerenderingChange"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      1);
+  // TODO(crbug.com/584980581): LocalFrameMojoHandler::UpdatePrerenderURL()
+  // currently passes nullptr as state data to RunURLAndHistoryUpdateSteps(),
+  // resetting window.history.state to null. Preserve the existing history
+  // state object in Blink in a follow-up and update this assertion.
+  EXPECT_EQ(base::Value(), EvalJs(web_contents(), "window.history.state"));
+  ASSERT_TRUE(web_contents()->GetController().GetLastCommittedEntry());
+  EXPECT_TRUE(ui::PageTransitionTypeIncludingQualifiersIs(
+      web_contents()
+          ->GetController()
+          .GetLastCommittedEntry()
+          ->GetTransitionType(),
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR)));
+}
+
+// Tests that when an embedder-prerendered page calls history.replaceState to
+// the exact activating URL (while initial_url != navigation_url), activation
+// skips UpdatePrerenderURL() and preserves window.history.state.
+IN_PROC_BROWSER_TEST_F(
+    PrerenderBrowserTest,
+    InexactUrlMatchMatchingReplacedUrlSkipsUpdatePrerenderUrl) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kNavigationUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kNavigationUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kNavigationUrl);
+  EXPECT_EQ(kNavigationUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ("replaced", EvalJs(web_contents(), "window.history.state.state"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      0);
+}
+
+// Tests that when an embedder-prerendered page performs a cross-document
+// navigation (via an anchor click) to an NVS-equivalent URL during
+// prerendering, activation preserves both the navigated document's URL and its
+// PAGE_TRANSITION_LINK transition instead of overwriting them.
+IN_PROC_BROWSER_TEST_F(
+    PrerenderBrowserTest,
+    InexactUrlMatchPreservesCrossDocumentNavigationToEquivalentUrl) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kCrossDocUrl = GetUrl("/no_vary_search_a.html?prerender&a=1");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+
+  TestNavigationManager cross_doc_manager(web_contents(), kCrossDocUrl);
+  ASSERT_TRUE(ExecJs(prerender_rfh, JsReplace(R"(
+    const a = document.createElement('a');
+    a.href = $1;
+    document.body.appendChild(a);
+    a.click();
+  )",
+                                              kCrossDocUrl.spec())));
+  ASSERT_TRUE(cross_doc_manager.WaitForNavigationFinished());
+  ASSERT_TRUE(cross_doc_manager.was_successful());
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kCrossDocUrl);
+  EXPECT_EQ(kCrossDocUrl, EvalJs(web_contents(), "window.location.href"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      0);
+  ASSERT_TRUE(web_contents()->GetController().GetLastCommittedEntry());
+  EXPECT_TRUE(
+      ui::PageTransitionTypeIncludingQualifiersIs(web_contents()
+                                                      ->GetController()
+                                                      .GetLastCommittedEntry()
+                                                      ->GetTransitionType(),
+                                                  ui::PAGE_TRANSITION_LINK));
+}
+
+// Tests that when an embedder prerender's initial navigation server-redirects
+// to an NVS-equivalent URL, activation preserves the redirected URL instead of
+// calling UpdatePrerenderURL(), while still propagating the activating
+// navigation's transition type to the committed NavigationEntry.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       InexactUrlMatchPreservesServerRedirectToEquivalentUrl) {
+  net::test_server::ControllableHttpResponse redirect_response(
+      embedded_test_server(), "/nvs_redirect_test?prerender");
+  net::test_server::ControllableHttpResponse final_response(
+      embedded_test_server(), "/nvs_redirect_test?prerender&a=1");
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  const GURL kInitialUrl = embedded_test_server()->GetURL("/empty.html");
+  const GURL kPrerenderingUrl =
+      embedded_test_server()->GetURL("/nvs_redirect_test?prerender");
+  const GURL kRedirectedUrl =
+      embedded_test_server()->GetURL("/nvs_redirect_test?prerender&a=1");
+  const GURL kNavigationUrl =
+      embedded_test_server()->GetURL("/nvs_redirect_test?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      prerender_helper()->AddEmbedderTriggeredPrerenderAsync(
+          kPrerenderingUrl, PreloadingTriggerType::kEmbedder,
+          "EmbedderSuffixForTest", ui::PAGE_TRANSITION_LINK);
+  ASSERT_TRUE(prerender_handle);
+
+  redirect_response.WaitForRequest();
+  redirect_response.Send(
+      "HTTP/1.1 302 Found\r\n"
+      "Location: /nvs_redirect_test?prerender&a=1\r\n\r\n");
+  redirect_response.Done();
+
+  final_response.WaitForRequest();
+  final_response.Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/html\r\n"
+      "No-Vary-Search: params=(\"a\")\r\n\r\n"
+      "<html></html>");
+  final_response.Done();
+
+  WaitForPrerenderLoadCompletion(kPrerenderingUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kRedirectedUrl);
+  EXPECT_EQ(kRedirectedUrl, EvalJs(web_contents(), "window.location.href"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      0);
+  ASSERT_TRUE(web_contents()->GetController().GetLastCommittedEntry());
+  EXPECT_TRUE(ui::PageTransitionTypeIncludingQualifiersIs(
+      web_contents()
+          ->GetController()
+          .GetLastCommittedEntry()
+          ->GetTransitionType(),
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR)));
+}
+
+// Tests that for Speculation Rules prerenders, calling history.replaceState to
+// an NVS-equivalent URL during prerendering preserves the replaced URL and
+// history.state on an inexact activation.
+IN_PROC_BROWSER_TEST_P(
+    NoVarySearchPrerenderBrowserTest,
+    InexactUrlMatchPreservesReplaceStateForSpeculationRules) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kReplacedUrl = GetUrl("/no_vary_search_a.html?prerender&a=1");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  PrerenderHostId host_id = AddPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kReplacedUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kReplacedUrl);
+
+  NavigatePrimaryPage(kNavigationUrl);
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForSpeculationRule(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kReplacedUrl);
+  EXPECT_EQ(kReplacedUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ("replaced", EvalJs(web_contents(), "window.history.state.state"));
+}
+
+// Tests that a fragment navigation (#hash) during embedder prerendering is
+// preserved on activation instead of being clobbered by UpdatePrerenderURL().
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       InexactUrlMatchPreservesFragmentAfterHashNavigation) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kHashUrl = GetUrl("/no_vary_search_a.html?prerender#dashboard");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(ExecJs(prerender_rfh, "location.hash = '#dashboard';"));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kHashUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kHashUrl);
+  EXPECT_EQ(kHashUrl, EvalJs(web_contents(), "window.location.href"));
+}
+
+// Tests that an exact-match embedder activation (navigation_url == initial_url)
+// does not revert a same-document history.replaceState performed during
+// prerendering and preserves window.history.state.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       ExactUrlMatchPreservesSameDocumentReplaceState) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender&a=1");
+  const GURL kReplacedUrl = GetUrl("/no_vary_search_a.html?prerender");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kReplacedUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kReplacedUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kPrerenderingUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kReplacedUrl);
+  EXPECT_EQ(kReplacedUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ("replaced", EvalJs(web_contents(), "window.history.state.state"));
+}
+
+// Tests that when an embedder-prerendered page calls history.replaceState to a
+// same-path URL modifying a parameter NOT ignored by No-Vary-Search, activation
+// preserves the replaced URL and history.state instead of overwriting them.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       InexactUrlMatchAfterNonEquivalentReplaceState) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/no_vary_search_a.html?prerender");
+  const GURL kReplacedUrl = GetUrl("/no_vary_search_a.html?prerender&b=1");
+  const GURL kNavigationUrl = GetUrl("/no_vary_search_a.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kReplacedUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kReplacedUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kReplacedUrl);
+  EXPECT_EQ(kReplacedUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ("replaced", EvalJs(web_contents(), "window.history.state.state"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      0);
+}
+
+// Tests that when an embedder prerender matched via a custom
+// url_match_predicate (without a No-Vary-Search response header) calls
+// history.replaceState during prerendering, activation safely handles the
+// missing No-Vary-Search header and preserves the replaced URL and state.
+IN_PROC_BROWSER_TEST_F(
+    PrerenderBrowserTest,
+    InexactUrlMatchWithUrlPredicateWithoutNoVarySearchPreservesReplaceState) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/empty.html?prerender");
+  const GURL kReplacedUrl = GetUrl("/empty.html?prerender&a=1");
+  const GURL kNavigationUrl = GetUrl("/empty.html?prerender&a=3");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      web_contents_impl()->StartPrerendering(
+          kPrerenderingUrl, PreloadingTriggerType::kEmbedder,
+          "EmbedderSuffixForTest",
+          /*additional_headers=*/net::HttpRequestHeaders(),
+          /*no_vary_search_hint=*/std::nullopt,
+          ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                    ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
+          /*should_warm_up_compositor=*/false,
+          /*should_prepare_paint_tree=*/true,
+          PreloadingHoldbackStatus::kUnspecified,
+          PreloadPipelineInfo::Create(
+              /*planned_max_preloading_type=*/PreloadingType::kPrerender),
+          /*preloading_attempt=*/nullptr,
+          /*url_match_predicate=*/
+          base::BindRepeating(
+              [](const GURL& url, const std::optional<UrlMatchType>&) {
+                return url.path() == "/empty.html";
+              }),
+          /*prerender_navigation_handle_callback=*/{},
+          /*allow_reuse=*/false,
+          /*navigation_ui_data=*/nullptr);
+  ASSERT_TRUE(prerender_handle);
+  WaitForPrerenderLoadCompletion(kPrerenderingUrl);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_TRUE(
+      ExecJs(prerender_rfh,
+             JsReplace("history.replaceState({state: 'replaced'}, '', $1);",
+                       kReplacedUrl.spec())));
+  EXPECT_EQ(prerender_rfh->GetLastCommittedURL(), kReplacedUrl);
+
+  prerender_helper()->NavigatePrimaryPage(
+      kNavigationUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kReplacedUrl);
+  EXPECT_EQ(kReplacedUrl, EvalJs(web_contents(), "window.location.href"));
+  EXPECT_EQ("replaced", EvalJs(web_contents(), "window.history.state.state"));
+  histogram_tester().ExpectTotalCount(
+      "Navigation.Prerender.NoVarySearchCommitDeferTime.Embedder_"
+      "EmbedderSuffixForTest",
+      0);
+}
+
+// Tests that when an embedder-prerendered page performs a cross-document client
+// redirect during prerendering (e.g., via location.replace()), activation
+// preserves the client-redirect transition on the committed NavigationEntry
+// instead of overwriting it with the activating navigation's transition.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       EmbedderActivationPreservesClientRedirectTransition) {
+  const GURL kInitialUrl = GetUrl("/empty.html");
+  const GURL kPrerenderingUrl = GetUrl("/empty.html?prerender");
+  const GURL kRedirectedUrl = GetUrl("/empty.html?redirected");
+
+  ASSERT_TRUE(NavigateToURL(shell(), kInitialUrl));
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerender(kPrerenderingUrl);
+  ASSERT_TRUE(prerender_handle);
+  PrerenderHostId host_id = GetHostForUrl(kPrerenderingUrl);
+  ASSERT_TRUE(host_id);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+
+  TestNavigationManager redirect_manager(web_contents(), kRedirectedUrl);
+  ASSERT_TRUE(ExecJs(prerender_rfh, JsReplace("location.replace($1);",
+                                              kRedirectedUrl.spec())));
+  ASSERT_TRUE(redirect_manager.WaitForNavigationFinished());
+  ASSERT_TRUE(redirect_manager.was_successful());
+
+  prerender_helper()->NavigatePrimaryPage(
+      kPrerenderingUrl,
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_GENERATED |
+                                ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
+
+  ASSERT_EQ(false, EvalJs(web_contents(), "document.prerendering"));
+  ExpectFinalStatusForEmbedder(PrerenderFinalStatus::kActivated);
+  EXPECT_EQ(web_contents()->GetLastCommittedURL(), kRedirectedUrl);
+  ASSERT_TRUE(web_contents()->GetController().GetLastCommittedEntry());
+  EXPECT_TRUE(ui::PageTransitionTypeIncludingQualifiersIs(
+      web_contents()
+          ->GetController()
+          .GetLastCommittedEntry()
+          ->GetTransitionType(),
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_LINK |
+                                ui::PAGE_TRANSITION_CLIENT_REDIRECT)));
 }
 
 // Tests that the speculationrules trigger works.
@@ -7379,6 +7836,155 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest, CancelOnMoveWindowTo) {
       DisallowActivationReasonId::kWindowPlacement, 1);
 }
 
+class PrerenderAudioOutputBrowserTest : public PrerenderBrowserTest {
+ public:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    PrerenderBrowserTest::SetUpCommandLine(command_line);
+    command_line->AppendSwitch(switches::kDisableAudioOutput);
+    command_line->AppendSwitchASCII(
+        switches::kAutoplayPolicy,
+        switches::autoplay::kNoUserGestureRequiredPolicy);
+  }
+
+ protected:
+  static constexpr std::string_view kStartWebAudioScript = R"(
+    window.audioCtx = new AudioContext();
+    const osc = window.audioCtx.createOscillator();
+    osc.connect(window.audioCtx.destination);
+    osc.start();
+    window.audioCtx.state;
+  )";
+
+ private:
+  base::test::ScopedFeatureList feature_list_{
+      kDisallowAudioOutputDuringPrerendering};
+};
+
+// Tests that a prerendered page creating a WebAudio AudioContext defers audio
+// playback during prerendering and becomes audible upon activation once
+// RenderFrameHostImpl::RendererWillActivateForPrerendering() releases the audio
+// output stream restriction.
+IN_PROC_BROWSER_TEST_F(PrerenderAudioOutputBrowserTest,
+                       AudioContextPlaysAfterActivation) {
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/title1.html");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  test::PrerenderHostObserver host_observer(*web_contents_impl(), host_id);
+  RenderFrameHostImpl* prerender_main_frame =
+      GetPrerenderedMainFrameHost(host_id);
+
+  EXPECT_EQ("suspended", EvalJs(prerender_main_frame, kStartWebAudioScript,
+                                EvalJsOptions::EXECUTE_SCRIPT_NO_USER_GESTURE));
+  EXPECT_FALSE(web_contents()->IsCurrentlyAudible());
+  EXPECT_TRUE(HasHostForUrl(prerendering_url));
+
+  NavigatePrimaryPage(prerendering_url);
+  EXPECT_TRUE(host_observer.was_activated());
+  EXPECT_TRUE(base::test::RunUntil(
+      [&]() { return web_contents()->IsCurrentlyAudible(); }));
+  EXPECT_EQ("running", EvalJs(web_contents(), "window.audioCtx.state;"));
+}
+
+// Tests that a child iframe in a prerendered page creating a WebAudio
+// AudioContext defers audio playback during prerendering and becomes audible
+// upon activation once RendererWillActivateForPrerendering() releases the
+// per-frame restriction.
+IN_PROC_BROWSER_TEST_F(PrerenderAudioOutputBrowserTest,
+                       SubframeAudioContextPlaysAfterActivation) {
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/page_with_iframe.html");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  test::PrerenderHostObserver host_observer(*web_contents_impl(), host_id);
+  RenderFrameHostImpl* prerender_main_frame =
+      GetPrerenderedMainFrameHost(host_id);
+  RenderFrameHost* child_frame = ChildFrameAt(prerender_main_frame, 0);
+  ASSERT_TRUE(child_frame);
+
+  EXPECT_EQ("suspended", EvalJs(child_frame, kStartWebAudioScript,
+                                EvalJsOptions::EXECUTE_SCRIPT_NO_USER_GESTURE));
+  EXPECT_FALSE(web_contents()->IsCurrentlyAudible());
+  EXPECT_TRUE(HasHostForUrl(prerendering_url));
+
+  NavigatePrimaryPage(prerendering_url);
+  EXPECT_TRUE(host_observer.was_activated());
+  EXPECT_TRUE(base::test::RunUntil(
+      [&]() { return web_contents()->IsCurrentlyAudible(); }));
+  EXPECT_EQ("running", EvalJs(child_frame, "window.audioCtx.state;"));
+}
+
+// Tests that requesting an audio output stream while prerendering cancels
+// prerendering with kAudioOutput.
+IN_PROC_BROWSER_TEST_F(PrerenderAudioOutputBrowserTest,
+                       CancelOnAudioOutputStreamDuringPrerendering) {
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/title1.html");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  test::PrerenderHostObserver host_observer(*web_contents_impl(), host_id);
+  RenderFrameHostImpl* prerender_main_frame =
+      GetPrerenderedMainFrameHost(host_id);
+
+  // Unlike HTMLMediaElement URL loads and WebAudio, playing a live audio
+  // MediaStream via srcObject is not deferred by Blink during prerendering and
+  // attempts to acquire an audio output stream immediately. Mute the element so
+  // MediaSessionController does not pause playback for the inactive
+  // prerendering frame before TrackAudioRenderer starts its output sink.
+  constexpr std::string_view kPlayMediaStreamAudioScript = R"(
+    (async () => {
+      const generator = new MediaStreamTrackGenerator({kind: 'audio'});
+      window.audio = new Audio();
+      window.audio.muted = true;
+      window.audio.srcObject = new MediaStream([generator]);
+      await window.audio.play();
+      const writer = generator.writable.getWriter();
+      await writer.write(new AudioData({
+        format: 'f32',
+        sampleRate: 48000,
+        numberOfFrames: 480,
+        numberOfChannels: 1,
+        timestamp: 0,
+        data: new Float32Array(480),
+      }));
+    })();
+  )";
+  ExecuteScriptAsyncWithoutUserGesture(prerender_main_frame,
+                                       kPlayMediaStreamAudioScript);
+
+  host_observer.WaitForDestroyed();
+  EXPECT_FALSE(host_observer.was_activated());
+  EXPECT_FALSE(HasHostForUrl(prerendering_url));
+  ExpectFinalStatusForSpeculationRule(PrerenderFinalStatus::kAudioOutput);
+}
+
+// Tests that constructing an AudioContext with a non-default sinkId while
+// prerendering rejects device authorization and cancels prerendering with
+// kAudioOutput.
+IN_PROC_BROWSER_TEST_F(PrerenderAudioOutputBrowserTest,
+                       CancelOnNonDefaultAudioContextSinkIdDuringPrerendering) {
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/title1.html");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  test::PrerenderHostObserver host_observer(*web_contents_impl(), host_id);
+  RenderFrameHostImpl* prerender_main_frame =
+      GetPrerenderedMainFrameHost(host_id);
+
+  ExecuteScriptAsyncWithoutUserGesture(
+      prerender_main_frame,
+      "new AudioContext({sinkId: 'non-default-sink-id'});");
+
+  host_observer.WaitForDestroyed();
+  EXPECT_FALSE(host_observer.was_activated());
+  EXPECT_FALSE(HasHostForUrl(prerendering_url));
+  ExpectFinalStatusForSpeculationRule(PrerenderFinalStatus::kAudioOutput);
+}
+
 // Tests that prerendering cannot request the browser to create a popup widget.
 IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest, NoPopupWidget) {
   const GURL initial_url = GetUrl("/empty.html");
@@ -7781,15 +8387,8 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest, MojoCapabilityControl_LoosenMode) {
         count_speculative += (rfh->lifecycle_state() ==
                               RenderFrameHostLifecycleStateImpl::kSpeculative);
       });
-  // With feature DeferSpeculativeRFHCreation, the speculative RFH won't be
-  // created when the navigation starts.
-  if (base::FeatureList::IsEnabled(features::kDeferSpeculativeRFHCreation)) {
-    ASSERT_EQ(all_prerender_frames.size(), 3u);
-    ASSERT_EQ(count_speculative, 0u);
-  } else {
-    ASSERT_EQ(all_prerender_frames.size(), 4u);
-    ASSERT_EQ(count_speculative, 1u);
-  }
+  ASSERT_EQ(all_prerender_frames.size(), 4u);
+  ASSERT_EQ(count_speculative, 1u);
 
   // 5. Renderers attempt to build Mojo connections for kDefer and kGrant
   // interfaces during prerendering. This part simulates them.
@@ -12240,6 +12839,52 @@ class PrerenderBackForwardCacheBrowserTest : public PrerenderBrowserTest {
 };
 
 IN_PROC_BROWSER_TEST_F(PrerenderBackForwardCacheBrowserTest,
+                       DocumentActivationHistory) {
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/title1.html");
+  auto expect_history = [](RenderFrameHostImpl* rfh, bool was_bfcache_restored,
+                           bool was_prerender_activated) {
+    const auto& data = rfh->document_associated_data();
+    EXPECT_EQ(was_bfcache_restored, data.was_bfcache_restored());
+    EXPECT_EQ(was_prerender_activated, data.was_prerender_activated());
+  };
+
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+  RenderFrameHostImplWrapper initial_rfh(current_frame_host());
+  expect_history(initial_rfh.get(), false, false);
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  RenderFrameHostImplWrapper prerender_rfh(
+      GetPrerenderedMainFrameHost(host_id));
+  expect_history(prerender_rfh.get(), false, false);
+
+  test::PrerenderHostObserver host_observer(*web_contents(), prerendering_url);
+  NavigatePrimaryPage(prerendering_url);
+  ASSERT_TRUE(host_observer.was_activated());
+  ASSERT_EQ(prerender_rfh.get(), current_frame_host());
+  expect_history(prerender_rfh.get(), false, true);
+  ASSERT_TRUE(initial_rfh->IsInBackForwardCache());
+  expect_history(initial_rfh.get(), false, false);
+
+  ASSERT_TRUE(HistoryGoBack(web_contents()));
+  ASSERT_EQ(initial_rfh.get(), current_frame_host());
+  expect_history(initial_rfh.get(), true, false);
+  ASSERT_TRUE(prerender_rfh->IsInBackForwardCache());
+  expect_history(prerender_rfh.get(), false, true);
+
+  ASSERT_TRUE(HistoryGoForward(web_contents()));
+  ASSERT_EQ(prerender_rfh.get(), current_frame_host());
+  expect_history(prerender_rfh.get(), true, true);
+
+  ASSERT_TRUE(
+      NavigateToURL(shell(), prerendering_url.Resolve("#same-document")));
+  expect_history(current_frame_host(), true, true);
+
+  ASSERT_TRUE(NavigateToURL(shell(), GetUrl("/title2.html")));
+  expect_history(current_frame_host(), false, false);
+}
+
+IN_PROC_BROWSER_TEST_F(PrerenderBackForwardCacheBrowserTest,
                        SessionStorageAfterBackNavigation) {
   const GURL initial_url = GetUrl("/prerender/session_storage.html");
   const GURL prerendering_url =
@@ -12280,12 +12925,12 @@ IN_PROC_BROWSER_TEST_F(PrerenderBackForwardCacheBrowserTest,
 }
 
 // Regression test for crbug.com/568719351:
-// Verifies that if a BackForwardCache restore navigation triggers prerender
-// activation checks in NavigationRequest::BeginNavigation(), and cancelling a
-// matching prerender synchronously starts a queued pending prerender whose
-// navigation evicts the BFCached page being restored (synchronously destroying
-// the primary main frame's NavigationRequest), BeginNavigation() does not
-// access `this` after it is destroyed.
+// Verifies that when a BackForwardCache restore navigation triggers prerender
+// activation checks in NavigationRequest::BeginNavigation(), cancelling a
+// matching prerender does not synchronously start a queued pending prerender
+// inside BeginNavigation(). Instead, the queued prerender starts asynchronously
+// in a posted task after BeginNavigation() returns, and if that evicts the
+// BFCached page being restored, the navigation restarts and completes cleanly.
 IN_PROC_BROWSER_TEST_F(PrerenderBackForwardCacheBrowserTest,
                        EvictBackForwardCacheDuringPrerenderActivationCheck) {
   net::test_server::ControllableHttpResponse response1(
@@ -12317,31 +12962,38 @@ IN_PROC_BROWSER_TEST_F(PrerenderBackForwardCacheBrowserTest,
   registry_observer.WaitForTrigger(prerender2_url);
 
   // 3. When `prerender2_url` starts its initial navigation (triggered
-  // synchronously when `prerender1_url` is cancelled during
+  // asynchronously in a posted task after `prerender1_url` is cancelled during
   // `FindPotentialHostToActivate()`), evict `initial_rfh` from BFCache (e.g.
   // simulating ServiceWorker activation evicting BFCached controllees). This
-  // synchronously calls `RestartBackForwardCachedNavigationAsync()` and
-  // destroys the in-flight BFCache restore `NavigationRequest`.
+  // calls `RestartBackForwardCachedNavigationAsync()` and destroys the
+  // in-flight BFCache restore `NavigationRequest`.
+  bool prerender2_started = false;
   bool evicted_during_prerender2_start = false;
   base::RunLoop primary_page_changed_loop;
   testing::NiceMock<MockWebContentsObserver> observer(web_contents());
   ON_CALL(observer, DidStartNavigation(testing::_))
       .WillByDefault([&](NavigationHandle* navigation_handle) {
-        if (navigation_handle->GetURL() == prerender2_url &&
-            initial_rfh->IsInBackForwardCache()) {
-          evicted_during_prerender2_start = true;
-          initial_rfh->EvictFromBackForwardCacheWithReason(
-              BackForwardCacheMetrics::NotRestoredReason::
-                  kServiceWorkerVersionActivation);
+        if (navigation_handle->GetURL() == prerender2_url) {
+          prerender2_started = true;
+          if (initial_rfh->IsInBackForwardCache()) {
+            evicted_during_prerender2_start = true;
+            initial_rfh->EvictFromBackForwardCacheWithReason(
+                BackForwardCacheMetrics::NotRestoredReason::
+                    kServiceWorkerVersionActivation);
+          }
         }
       });
   ON_CALL(observer, PrimaryPageChanged(testing::_))
       .WillByDefault([&](Page&) { primary_page_changed_loop.Quit(); });
 
-  // 4. Navigate back to `initial_url`. The BFCache restore navigation is
-  // restarted as a normal navigation and should complete without crashing.
+  // 4. Navigate back to `initial_url`. `prerender2_url` should not start
+  // synchronously inside `BeginNavigation()`; it starts in a posted task after
+  // `GoBackOrForward()` returns. Whether that task runs before or after the
+  // BFCache restore commits depends on task ordering, so only check that the
+  // navigation completes without crashing.
   shell()->GoBackOrForward(-1);
-  EXPECT_TRUE(evicted_during_prerender2_start);
+  EXPECT_FALSE(prerender2_started);
+  EXPECT_FALSE(evicted_during_prerender2_start);
   primary_page_changed_loop.Run();
   EXPECT_EQ(web_contents()->GetLastCommittedURL(), initial_url);
 }
@@ -14602,8 +15254,8 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest, TriggeredPrerenderUkm) {
 
   // PrerenderPageLoad:TriggeredPrerender is recorded for the initiator page
   // load.
-  const std::vector<raw_ptr<const ukm::mojom::UkmEntry, DanglingUntriaged>>
-      entries = ukm_recorder.GetEntriesByName(
+  const std::vector<raw_ptr<const ukm::mojom::UkmEntry>> entries =
+      ukm_recorder.GetEntriesByName(
           ukm::builders::PrerenderPageLoad::kEntryName);
   ASSERT_EQ(1u, entries.size());
   EXPECT_EQ(web_contents()->GetPrimaryMainFrame()->GetPageUkmSourceId(),
@@ -14925,6 +15577,11 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
               network::mojom::WebSandboxFlags::kAll &
                   ~network::mojom::WebSandboxFlags::kScripts &
                   ~network::mojom::WebSandboxFlags::kAutomaticFeatures);
+    EXPECT_TRUE(prerendered_render_frame_host->browsing_context_state()
+                    ->current_replication_state()
+                    .has_potentially_trustworthy_unique_origin);
+    EXPECT_TRUE(prerendered_render_frame_host
+                    ->IsLastCommittedOriginPotentiallyTrustworthy());
   }
 
   test::PrerenderHostObserver host_observer(*web_contents(), prerendering_url);
@@ -14952,6 +15609,12 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
               network::mojom::WebSandboxFlags::kAll &
                   ~network::mojom::WebSandboxFlags::kScripts &
                   ~network::mojom::WebSandboxFlags::kAutomaticFeatures);
+    EXPECT_TRUE(current_frame_host()
+                    ->browsing_context_state()
+                    ->current_replication_state()
+                    .has_potentially_trustworthy_unique_origin);
+    EXPECT_TRUE(
+        current_frame_host()->IsLastCommittedOriginPotentiallyTrustworthy());
   }
 }
 
@@ -15120,37 +15783,6 @@ IN_PROC_BROWSER_TEST_F(PrerenderSpecificRequestHeadersBrowserTest,
   // but not the Sec-Speculation-Tags header.
   EXPECT_TRUE(TestSecPurposePrefetchHeader(prerender_url));
   EXPECT_FALSE(HasSecSpeculationTagsHeader(prerender_url));
-}
-
-// Tests that a redirected request for the initial prerender navigation has the
-// Purpose, Sec-Purpose, and Sec-Speculation-Tags headers.
-//
-// TODO(nhiroki/domenic): Move this test to WPT.
-// speculation-rules/prerender/headers.https.html is a good starting point.
-IN_PROC_BROWSER_TEST_F(PrerenderSpecificRequestHeadersBrowserTest,
-                       RedirectionOnInitialNavigation) {
-  // Navigate to an initial page.
-  ASSERT_TRUE(NavigateToURL(shell(), GetUrl("/empty.html")));
-
-  // Start prerendering a URL that causes same-origin redirection.
-  const GURL redirected_url = GetUrl("/empty.html?prerender");
-  const GURL prerendering_url =
-      GetUrl("/server-redirect?" + redirected_url.spec());
-  RedirectChainObserver redirect_chain_observer(*shell()->web_contents(),
-                                                redirected_url);
-  AddPrerender(prerendering_url);
-  ASSERT_EQ(2u, redirect_chain_observer.redirect_chain().size());
-  EXPECT_EQ(prerendering_url, redirect_chain_observer.redirect_chain()[0]);
-  EXPECT_EQ(redirected_url, redirect_chain_observer.redirect_chain()[1]);
-
-  // Both the initial request and the redirected request should have the
-  // headers.
-  EXPECT_TRUE(TestSecPurposePrefetchHeader(prerendering_url));
-  EXPECT_TRUE(HasSecSpeculationTagsHeader(prerendering_url));
-  EXPECT_EQ(GetSecSpeculationTagsHeader(prerendering_url), "null");
-  EXPECT_TRUE(TestSecPurposePrefetchHeader(redirected_url));
-  EXPECT_TRUE(HasSecSpeculationTagsHeader(redirected_url));
-  EXPECT_EQ(GetSecSpeculationTagsHeader(redirected_url), "null");
 }
 
 IN_PROC_BROWSER_TEST_F(PrerenderSpecificRequestHeadersBrowserTest,
@@ -16422,13 +17054,6 @@ IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest, FocusChangeInPrerenderedPage) {
 IN_PROC_BROWSER_TEST_F(
     PrerenderBrowserTest,
     UnusedRenderWidgetHostFrameTreePointerUpdatedOnActivation) {
-  // Since the render view host won't be created until the response is received
-  // if feature DeferSpeculativeRFHCreation is on. The test is no longer valid
-  // for this case.
-  if (base::FeatureList::IsEnabled(features::kDeferSpeculativeRFHCreation)) {
-    return;
-  }
-
   IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
 
   // Navigate to an initial page.
@@ -16590,6 +17215,292 @@ IN_PROC_BROWSER_TEST_P(PrerenderPendingDeletionSubframeBrowserTest,
   EXPECT_EQ(iframe->current_frame_host()->frame_tree(), &primary_frame_tree);
   EXPECT_EQ(iframe->current_frame_host()->GetLastCommittedURL(),
             next_iframe_url);
+}
+
+class PrerenderProxyOnlyRenderViewHostBrowserTest
+    : public PrerenderBrowserTest,
+      public ::testing::WithParamInterface<bool> {
+ public:
+  bool KeepOldRFHPendingDeletionUntilActivation() const { return GetParam(); }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PrerenderProxyOnlyRenderViewHostBrowserTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "PendingDeletionUntilActivation"
+                                             : "DeletedBeforeActivation";
+                         });
+
+// Tests that a proxy-only RenderViewHost kept alive by a
+// NavigationStateKeepAlive in a prerendered page has its FrameTree updated to
+// the primary FrameTree on activation, instead of keeping a dangling pointer to
+// the destroyed prerendering FrameTree. Covers both:
+// - `DeletedBeforeActivation`: the old RenderFrameHost finishes unloading and
+//   is deleted before activation.
+// - `PendingDeletionUntilActivation`: the old RenderFrameHost stays pending
+//   deletion until `ClearRFHsPendingShutdown()` deletes it during activation.
+// Regression test for crbug.com/596801153.
+IN_PROC_BROWSER_TEST_P(PrerenderProxyOnlyRenderViewHostBrowserTest,
+                       ProxyOnlyRenderViewHostRehomedOnActivation) {
+  IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
+
+  // Navigate to an initial page.
+  const GURL initial_url = GetUrl("/empty.html");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  // Start a prerender that opts in to cross-origin iframes so that cross-site
+  // subframe navigations below are not deferred until activation.
+  const GURL prerendering_url = GetUrl(
+      "/set-header?Supports-Loading-Mode: prerender-cross-origin-frames");
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  RenderFrameHostImpl* prerender_rfh = GetPrerenderedMainFrameHost(host_id);
+
+  // Add a cross-site iframe to the prerendered page.
+  const GURL initial_iframe_url = GetCrossSiteUrl("/title1.html");
+  EXPECT_TRUE(AddTestUtilJS(prerender_rfh));
+  ASSERT_EQ("LOADED", EvalJs(prerender_rfh,
+                             JsReplace("add_iframe($1)", initial_iframe_url)));
+  ASSERT_EQ(prerender_rfh->child_count(), 1u);
+  FrameTreeNode* iframe = prerender_rfh->child_at(0);
+  RenderFrameHostImplWrapper old_iframe_rfh(iframe->current_frame_host());
+  ASSERT_NE(old_iframe_rfh->GetProcess(), prerender_rfh->GetProcess());
+
+  SiteInstanceGroup* old_group = old_iframe_rfh->GetSiteInstance()->group();
+  const SiteInstanceGroupId old_group_id = old_group->GetId();
+  base::WeakPtr<RenderViewHostImpl> old_rvh =
+      old_iframe_rfh->render_view_host()->GetWeakPtr();
+  RenderProcessHost* old_process = old_iframe_rfh->GetProcess();
+
+  // Issue a NavigationStateKeepAlive on the iframe's SiteInstanceGroup so its
+  // proxy and RenderViewHost survive after its last active RenderFrameHost is
+  // deleted.
+  mojo::PendingRemote<blink::mojom::NavigationStateKeepAliveHandle> keep_alive;
+  old_iframe_rfh->IssueKeepAliveHandle(
+      keep_alive.InitWithNewPipeAndPassReceiver(),
+      old_iframe_rfh->current_initiator_state_token());
+  ASSERT_EQ(old_group->keep_alive_count(), 1u);
+
+  if (KeepOldRFHPendingDeletionUntilActivation()) {
+    // Keep the old RenderFrameHost pending deletion until activation, matching
+    // the case where ClearRFHsPendingShutdown() deletes it during activation.
+    old_iframe_rfh->DoNotDeleteForTesting();
+  }
+
+  // Navigate the iframe to another site during prerendering.
+  const GURL next_iframe_url = ssl_server().GetURL("c.test", "/title2.html");
+  TestNavigationManager iframe_navigation(web_contents(), next_iframe_url);
+  ASSERT_TRUE(ExecJs(old_iframe_rfh.get(),
+                     JsReplace("location.href = $1;", next_iframe_url)));
+  ASSERT_TRUE(iframe_navigation.WaitForNavigationFinished());
+  ASSERT_TRUE(iframe_navigation.was_committed());
+  ASSERT_NE(iframe->current_frame_host(), old_iframe_rfh.get());
+  ASSERT_NE(iframe->current_frame_host()->GetProcess(), old_process);
+  if (KeepOldRFHPendingDeletionUntilActivation()) {
+    ASSERT_FALSE(old_iframe_rfh.IsDestroyed());
+  } else {
+    ASSERT_TRUE(old_iframe_rfh.WaitUntilRenderFrameDeleted());
+    ASSERT_TRUE(old_iframe_rfh.IsDestroyed());
+    ASSERT_EQ(old_group->active_frame_count(), 0u);
+    ASSERT_EQ(old_group->keep_alive_count(), 1u);
+    ASSERT_TRUE(old_rvh);
+  }
+
+  // Activate the prerendered page.
+  EXPECT_EQ(old_rvh->GetPageLifecycleStateManager()
+                ->CalculatePageLifecycleState()
+                ->visibility,
+            PageVisibilityState::kHidden);
+  test::PrerenderHostObserver host_observer(*web_contents(), host_id);
+  NavigatePrimaryPage(prerendering_url);
+  ASSERT_TRUE(host_observer.was_activated());
+  ASSERT_EQ(current_frame_host(), prerender_rfh);
+
+  // `old_group` is proxy-only because of `keep_alive`. Its RenderViewHost must
+  // now point to and be registered in the primary FrameTree.
+  EXPECT_TRUE(old_iframe_rfh.IsDestroyed());
+  EXPECT_EQ(old_group->active_frame_count(), 0u);
+  EXPECT_EQ(old_group->keep_alive_count(), 1u);
+  ASSERT_TRUE(old_rvh);
+  FrameTree& primary_frame_tree = web_contents_impl()->GetPrimaryFrameTree();
+  EXPECT_EQ(old_rvh->frame_tree(), &primary_frame_tree);
+  EXPECT_EQ(old_rvh->GetWidget()->frame_tree(), &primary_frame_tree);
+  EXPECT_TRUE(old_rvh->is_registered_with_frame_tree());
+  EXPECT_EQ(primary_frame_tree.GetRenderViewHost(old_group).get(),
+            old_rvh.get());
+  EXPECT_EQ(old_rvh->GetPageLifecycleStateManager()
+                ->CalculatePageLifecycleState()
+                ->visibility,
+            web_contents_impl()->GetPageVisibilityState());
+  EXPECT_TRUE(
+      current_frame_host()->browsing_context_state()->proxy_hosts().contains(
+          old_group_id));
+
+  // Killing the proxy-only renderer process triggers
+  // WebContentsImpl::RenderViewTerminated(), which dereferences
+  // `old_rvh->frame_tree()`. This must not access the destroyed prerendering
+  // FrameTree.
+  {
+    ScopedAllowRendererCrashes allow_renderer_crashes(old_process);
+    RenderProcessHostWatcher crash_observer(
+        old_process, RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
+    EXPECT_TRUE(old_process->Shutdown(0));
+    crash_observer.Wait();
+  }
+  ASSERT_TRUE(old_rvh);
+  EXPECT_EQ(old_rvh->frame_tree(), &primary_frame_tree);
+
+  // Releasing the keep-alive triggers KeepAliveCountIsZero() -> DisallowReuse()
+  // -> UnregisterRenderViewHost() on the primary FrameTree and destroys the
+  // proxy-only RenderViewHost cleanly.
+  keep_alive.reset();
+  EXPECT_TRUE(base::test::RunUntil([&]() { return !old_rvh; }));
+  EXPECT_FALSE(
+      current_frame_host()->browsing_context_state()->proxy_hosts().contains(
+          old_group_id));
+}
+
+// Regression test verifying that a pending-deletion RenderFrameHost on the
+// prerendering root is deleted before TakePrerenderedPage() rather than in
+// FrameTree::Shutdown() after page->render_view_hosts() are rehomed:
+// 1. During RenderFrameDeleted(), the RFH and its RVH still agree on the
+//    prerendering FrameTree.
+// 2. If a NavigationStateKeepAlive is active on the old main frame's
+//    SiteInstanceGroup, its proxy and RVH survive activation (not dropped by
+//    StoredPage::ActiveFrameCountIsZero()) and are rehomed to the primary
+//    FrameTree.
+IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
+                       PendingDeletionRootRFHWithKeepAliveOnActivation) {
+  IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
+
+  const GURL initial_url = GetUrl("/empty.html");
+  const GURL prerendering_url = GetUrl("/empty.html?prerender");
+  const GURL next_main_url =
+      GetSameSiteCrossOriginUrl("/prerender/prerender_with_opt_in_header.html");
+
+  // Isolate `b.a.test` before creating the prerender so that navigating the
+  // prerendered main frame from `a.test` to `b.a.test` swaps SiteInstanceGroup
+  // within the same BrowsingInstance.
+  ChildProcessSecurityPolicyImpl::GetInstance()->AddFutureIsolatedOrigins(
+      {url::Origin::Create(next_main_url)},
+      ChildProcessSecurityPolicy::IsolatedOriginSource::TEST);
+
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  PrerenderHostId host_id = AddPrerender(prerendering_url);
+  RenderFrameHostImplWrapper old_main_rfh(GetPrerenderedMainFrameHost(host_id));
+  SiteInstanceGroup* old_group = old_main_rfh->GetSiteInstance()->group();
+  const SiteInstanceGroupId old_group_id = old_group->GetId();
+  base::WeakPtr<RenderViewHostImpl> old_rvh =
+      old_main_rfh->render_view_host()->GetWeakPtr();
+  RenderProcessHost* old_process = old_main_rfh->GetProcess();
+
+  // Keep `old_group`'s proxy and RenderViewHost alive after `old_main_rfh` is
+  // deleted.
+  mojo::PendingRemote<blink::mojom::NavigationStateKeepAliveHandle> keep_alive;
+  old_main_rfh->IssueKeepAliveHandle(
+      keep_alive.InitWithNewPipeAndPassReceiver(),
+      old_main_rfh->current_initiator_state_token());
+  ASSERT_EQ(old_group->keep_alive_count(), 1u);
+
+  // Keep `old_main_rfh` in the root's pending deletion list until activation.
+  old_main_rfh->DoNotDeleteForTesting();
+
+  // Navigate the prerendered main frame to the isolated same-site cross-origin
+  // URL.
+  TestNavigationManager main_navigation(web_contents(), next_main_url);
+  NavigatePrerenderedPage(host_id, next_main_url);
+  ASSERT_TRUE(main_navigation.WaitForNavigationFinished());
+  ASSERT_TRUE(main_navigation.was_committed());
+
+  RenderFrameHostImpl* new_main_rfh = GetPrerenderedMainFrameHost(host_id);
+  ASSERT_NE(new_main_rfh, old_main_rfh.get());
+  ASSERT_NE(new_main_rfh->GetSiteInstance()->group(), old_group);
+  ASSERT_TRUE(new_main_rfh->GetSiteInstance()->IsRelatedSiteInstance(
+      old_main_rfh->GetSiteInstance()));
+  ASSERT_FALSE(old_main_rfh.IsDestroyed());
+  ASSERT_EQ(old_main_rfh->lifecycle_state(),
+            RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers);
+
+  // Verify that when `old_main_rfh` is deleted on activation, its FrameTree
+  // still matches its RenderViewHost's and RenderWidgetHost's FrameTree (and
+  // that it is still torn down on the prerendering FrameTree).
+  class RenderFrameDeletedObserver : public WebContentsObserver {
+   public:
+    RenderFrameDeletedObserver(WebContents* web_contents,
+                               RenderFrameHostImpl* target_rfh)
+        : WebContentsObserver(web_contents), target_rfh_(target_rfh) {}
+
+    void RenderFrameDeleted(RenderFrameHost* rfh) override {
+      if (rfh != target_rfh_) {
+        return;
+      }
+      auto* rfh_impl = static_cast<RenderFrameHostImpl*>(rfh);
+      saw_deleted_ = true;
+      EXPECT_EQ(rfh_impl->frame_tree(),
+                rfh_impl->render_view_host()->frame_tree());
+      EXPECT_EQ(rfh_impl->frame_tree(),
+                rfh_impl->render_view_host()->GetWidget()->frame_tree());
+      EXPECT_TRUE(rfh_impl->frame_tree()->is_prerendering());
+      target_rfh_ = nullptr;
+    }
+
+    bool saw_deleted() const { return saw_deleted_; }
+
+   private:
+    raw_ptr<RenderFrameHostImpl> target_rfh_;
+    bool saw_deleted_ = false;
+  };
+  RenderFrameDeletedObserver delete_observer(web_contents(),
+                                             old_main_rfh.get());
+
+  // Activate the prerendered page.
+  ASSERT_EQ(web_contents_impl()->GetPageVisibilityState(),
+            PageVisibilityState::kVisible);
+  test::PrerenderHostObserver host_observer(*web_contents(), host_id);
+  NavigatePrimaryPage(prerendering_url);
+  ASSERT_TRUE(host_observer.was_activated());
+  ASSERT_EQ(current_frame_host(), new_main_rfh);
+
+  // `old_main_rfh` must have been deleted cleanly on the prerendering
+  // FrameTree, while `old_rvh` and its proxy survive because of `keep_alive`
+  // and are rehomed to the primary FrameTree.
+  EXPECT_TRUE(old_main_rfh.IsDestroyed());
+  EXPECT_TRUE(delete_observer.saw_deleted());
+  EXPECT_EQ(old_group->active_frame_count(), 0u);
+  EXPECT_EQ(old_group->keep_alive_count(), 1u);
+  ASSERT_TRUE(old_rvh);
+  FrameTree& primary_frame_tree = web_contents_impl()->GetPrimaryFrameTree();
+  EXPECT_EQ(old_rvh->frame_tree(), &primary_frame_tree);
+  EXPECT_EQ(old_rvh->GetWidget()->frame_tree(), &primary_frame_tree);
+  EXPECT_TRUE(old_rvh->is_registered_with_frame_tree());
+  EXPECT_EQ(primary_frame_tree.GetRenderViewHost(old_group).get(),
+            old_rvh.get());
+  EXPECT_EQ(old_rvh->GetPageLifecycleStateManager()
+                ->CalculatePageLifecycleState()
+                ->visibility,
+            PageVisibilityState::kVisible);
+  EXPECT_TRUE(
+      current_frame_host()->browsing_context_state()->proxy_hosts().contains(
+          old_group_id));
+
+  // Verify process termination and keep-alive release work cleanly on the
+  // primary FrameTree.
+  {
+    ScopedAllowRendererCrashes allow_renderer_crashes(old_process);
+    RenderProcessHostWatcher crash_observer(
+        old_process, RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
+    ASSERT_TRUE(old_process->Shutdown(0));
+    crash_observer.Wait();
+  }
+  ASSERT_TRUE(old_rvh);
+  EXPECT_EQ(old_rvh->frame_tree(), &primary_frame_tree);
+
+  keep_alive.reset();
+  EXPECT_TRUE(base::test::RunUntil([&]() { return !old_rvh; }));
+  EXPECT_FALSE(
+      current_frame_host()->browsing_context_state()->proxy_hosts().contains(
+          old_group_id));
 }
 
 // Tests that window.close() can cancel speculation rules.
@@ -18045,6 +18956,222 @@ IN_PROC_BROWSER_TEST_P(
     EXPECT_EQ(navigation_process, initial_process);
     EXPECT_NE(navigation_process, prerender_process);
   }
+}
+
+class PrewarmSpeculativeRFHBrowserTest
+    : public PrerenderProcessReuseBrowserTest {
+ public:
+  PrewarmSpeculativeRFHBrowserTest() {
+    feature_list_.InitWithFeatures(
+        {features::kPreferWarmRendererProcess,
+         features::kPreferWarmRendererProcessAvoidPrewarmContention,
+         features::kPrewarmNonPrerenderSpeculativeRFH},
+        {});
+  }
+
+  // content::BrowserTestBase:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    PrerenderProcessReuseBrowserTest::SetUpCommandLine(command_line);
+    command_line->RemoveSwitch(switches::kSitePerProcess);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(PrewarmSpeculativeRFHBrowserTest,
+                       PrewarmSpeculativeRFH_AdoptedOnSameSiteNavigation) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  // 1. Navigate to an initial empty page in RPH_0.
+  const GURL initial_url("about:blank");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+  RenderProcessHost* initial_process = current_frame_host()->GetProcess();
+
+  // 2. Prerender a cross-site page on a.test in RPH_1.
+  const GURL prerender_url =
+      embedded_test_server()->GetURL("a.test", "/title1.html");
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerenderAsync(prerender_url);
+  prerender_helper()->WaitForPrerenderLoadCompletion(prerender_url);
+  PrerenderHostId prerender_host_id =
+      prerender_helper()->GetHostForUrl(prerender_url);
+  ASSERT_TRUE(prerender_host_id);
+  RenderProcessHostImpl* prerender_process =
+      static_cast<RenderProcessHostImpl*>(
+          GetProcessForPrerenderHost(prerender_host_id));
+  ASSERT_TRUE(prerender_process);
+  EXPECT_NE(initial_process, prerender_process);
+  EXPECT_TRUE(prerender_process->IsOnlyHostingPrerenderedFramesOrEmpty());
+
+  // 3. Pre-create a speculative RenderFrameHost in RPH_1 without swapping the
+  // primary main frame.
+  PrerenderHost* prerender_host =
+      web_contents_impl()->GetPrerenderHostRegistry()->FindNonReservedHostById(
+          prerender_host_id);
+  ASSERT_TRUE(prerender_host);
+  RenderFrameHostManager* rfh_manager =
+      web_contents_impl()->GetPrimaryFrameTree().root()->render_manager();
+  EXPECT_TRUE(
+      rfh_manager->CreateRenderFrameHostForPrewarmedProcess(*prerender_host));
+  EXPECT_EQ(current_frame_host()->GetProcess(), initial_process);
+
+  RenderFrameHostImpl* prewarmed_rfh =
+      rfh_manager->prewarmed_speculative_frame_host();
+  ASSERT_TRUE(prewarmed_rfh);
+  EXPECT_EQ(prewarmed_rfh->GetProcess(), prerender_process);
+  EXPECT_TRUE(prewarmed_rfh->IsRenderFrameLive());
+  EXPECT_TRUE(prewarmed_rfh->is_prewarmed_speculative_rfh());
+  EXPECT_TRUE(prerender_process->IsOnlyHostingPrerenderedFramesOrEmpty());
+  // The uncommitted prewarmed speculative RFH must not cause
+  // `HasLoadingFrames()` to treat `prerender_process` as actively loading.
+  EXPECT_FALSE(prerender_process->HasLoadingFrames());
+
+  bool visited_prewarmed_rfh = false;
+  web_contents_impl()->ForEachRenderFrameHostImplIncludingSpeculative(
+      [&](RenderFrameHostImpl* rfh) {
+        if (rfh == prewarmed_rfh) {
+          visited_prewarmed_rfh = true;
+        }
+      });
+  EXPECT_TRUE(visited_prewarmed_rfh);
+
+  // 4. Navigate to a non-prerendered page same-site with a.test and verify the
+  // prewarmed speculative RFH is adopted in O(1) without creating a new
+  // speculative RFH.
+  base::HistogramTester nav_histogram_tester;
+  const GURL navigation_url =
+      embedded_test_server()->GetURL("a.test", "/title2.html");
+  EXPECT_TRUE(NavigateToURL(shell(), navigation_url));
+  EXPECT_EQ(current_frame_host(), prewarmed_rfh);
+  EXPECT_EQ(current_frame_host()->GetProcess(), prerender_process);
+  EXPECT_EQ(rfh_manager->prewarmed_speculative_frame_host(), nullptr);
+  nav_histogram_tester.ExpectTotalCount("Navigation.CreateSpeculativeRFH", 0);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    PrewarmSpeculativeRFHBrowserTest,
+    PrewarmSpeculativeRFH_DiscardedOnCrossSiteNavigationReusingRPH0) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  // 1. Navigate to an initial empty page in RPH_0.
+  const GURL initial_url("about:blank");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+  RenderProcessHost* initial_process = current_frame_host()->GetProcess();
+
+  // 2. Prerender a cross-site page on a.test in RPH_1.
+  const GURL prerender_url =
+      embedded_test_server()->GetURL("a.test", "/title1.html");
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerenderAsync(prerender_url);
+  prerender_helper()->WaitForPrerenderLoadCompletion(prerender_url);
+  PrerenderHostId prerender_host_id =
+      prerender_helper()->GetHostForUrl(prerender_url);
+  ASSERT_TRUE(prerender_host_id);
+  PrerenderHost* prerender_host =
+      web_contents_impl()->GetPrerenderHostRegistry()->FindNonReservedHostById(
+          prerender_host_id);
+  ASSERT_TRUE(prerender_host);
+
+  // 3. Pre-create a speculative RenderFrameHost in RPH_1.
+  RenderFrameHostManager* rfh_manager =
+      web_contents_impl()->GetPrimaryFrameTree().root()->render_manager();
+  EXPECT_TRUE(
+      rfh_manager->CreateRenderFrameHostForPrewarmedProcess(*prerender_host));
+  RenderFrameHostImpl* prewarmed_rfh =
+      rfh_manager->prewarmed_speculative_frame_host();
+  ASSERT_TRUE(prewarmed_rfh);
+  RenderFrameDeletedObserver prewarmed_deleted_observer(prewarmed_rfh);
+
+  // 4. Same-document navigation on about:blank (`use_current_rfh` is true)
+  // retains `prewarmed_rfh`, while navigating from about:blank to b.test
+  // discards `prewarmed_rfh` even when b.test reuses the initial unlocked
+  // process RPH_0 (`use_current_rfh` is true).
+  EXPECT_TRUE(NavigateToURL(shell(), GURL("about:blank#fragment")));
+  EXPECT_FALSE(prewarmed_deleted_observer.deleted());
+  EXPECT_EQ(rfh_manager->prewarmed_speculative_frame_host(), prewarmed_rfh);
+
+  const GURL b_url = embedded_test_server()->GetURL("b.test", "/title1.html");
+  EXPECT_TRUE(NavigateToURL(shell(), b_url));
+  EXPECT_EQ(current_frame_host()->GetProcess(), initial_process);
+  prewarmed_deleted_observer.WaitUntilDeleted();
+  EXPECT_EQ(rfh_manager->prewarmed_speculative_frame_host(), nullptr);
+}
+
+IN_PROC_BROWSER_TEST_F(PrewarmSpeculativeRFHBrowserTest,
+                       PrewarmSpeculativeRFH_DiscardedOnPrerenderActivation) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  // 1. Navigate to an initial empty page in RPH_0.
+  const GURL initial_url("about:blank");
+  ASSERT_TRUE(NavigateToURL(shell(), initial_url));
+
+  // 2. Prerender a cross-site page on a.test in RPH_1.
+  const GURL prerender_url =
+      embedded_test_server()->GetURL("a.test", "/title1.html");
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerenderAsync(prerender_url);
+  prerender_helper()->WaitForPrerenderLoadCompletion(prerender_url);
+  PrerenderHostId prerender_host_id =
+      prerender_helper()->GetHostForUrl(prerender_url);
+  ASSERT_TRUE(prerender_host_id);
+  PrerenderHost* prerender_host =
+      web_contents_impl()->GetPrerenderHostRegistry()->FindNonReservedHostById(
+          prerender_host_id);
+  ASSERT_TRUE(prerender_host);
+  RenderProcessHost* prerender_process =
+      GetProcessForPrerenderHost(prerender_host_id);
+  ASSERT_TRUE(prerender_process);
+
+  // 3. Pre-create a speculative RenderFrameHost in RPH_1.
+  RenderFrameHostManager* rfh_manager =
+      web_contents_impl()->GetPrimaryFrameTree().root()->render_manager();
+  EXPECT_TRUE(
+      rfh_manager->CreateRenderFrameHostForPrewarmedProcess(*prerender_host));
+  RenderFrameHostImpl* prewarmed_rfh =
+      rfh_manager->prewarmed_speculative_frame_host();
+  ASSERT_TRUE(prewarmed_rfh);
+  RenderFrameDeletedObserver prewarmed_deleted_observer(prewarmed_rfh);
+
+  // 4. Activate the prerendered page and verify the prewarmed speculative RFH
+  // is discarded.
+  EXPECT_TRUE(NavigateToURL(shell(), prerender_url));
+  prewarmed_deleted_observer.WaitUntilDeleted();
+  EXPECT_EQ(rfh_manager->prewarmed_speculative_frame_host(), nullptr);
+  EXPECT_NE(current_frame_host(), prewarmed_rfh);
+  EXPECT_EQ(current_frame_host()->GetProcess(), prerender_process);
+}
+
+IN_PROC_BROWSER_TEST_F(PrewarmSpeculativeRFHBrowserTest,
+                       PrewarmSpeculativeRFH_DiscardedOnPrerenderCancelled) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  ASSERT_TRUE(NavigateToURL(shell(), GURL("about:blank")));
+  const GURL prerender_url =
+      embedded_test_server()->GetURL("a.test", "/title1.html");
+  std::unique_ptr<PrerenderHandle> prerender_handle =
+      AddEmbedderTriggeredPrerenderAsync(prerender_url);
+  prerender_helper()->WaitForPrerenderLoadCompletion(prerender_url);
+  PrerenderHostId prerender_host_id =
+      prerender_helper()->GetHostForUrl(prerender_url);
+  ASSERT_TRUE(prerender_host_id);
+  PrerenderHost* prerender_host =
+      web_contents_impl()->GetPrerenderHostRegistry()->FindNonReservedHostById(
+          prerender_host_id);
+  ASSERT_TRUE(prerender_host);
+
+  RenderFrameHostManager* rfh_manager =
+      web_contents_impl()->GetPrimaryFrameTree().root()->render_manager();
+  EXPECT_TRUE(
+      rfh_manager->CreateRenderFrameHostForPrewarmedProcess(*prerender_host));
+  RenderFrameHostImpl* prewarmed_rfh =
+      rfh_manager->prewarmed_speculative_frame_host();
+  ASSERT_TRUE(prewarmed_rfh);
+  RenderFrameDeletedObserver prewarmed_deleted_observer(prewarmed_rfh);
+
+  prerender_handle.reset();
+  prewarmed_deleted_observer.WaitUntilDeleted();
+  EXPECT_EQ(rfh_manager->prewarmed_speculative_frame_host(), nullptr);
 }
 
 class PrerenderUntilScriptBaseBrowserTest

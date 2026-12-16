@@ -6,6 +6,8 @@ package org.chromium.chrome.browser.tab;
 
 import static org.chromium.build.NullUtil.assumeNonNull;
 
+import androidx.annotation.VisibleForTesting;
+
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
 
@@ -17,6 +19,7 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.cc.input.BrowserControlsOffsetTagModifications;
 import org.chromium.cc.input.BrowserControlsState;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsOffsetTagsInfo;
+import org.chromium.chrome.browser.browser_controls.BrowserControlsUtils;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.components.browser_ui.util.BrowserControlsVisibilityDelegate;
 import org.chromium.content_public.browser.NavigationHandle;
@@ -117,6 +120,50 @@ public class TabBrowserControlsConstraintsHelper implements UserData {
         TabBrowserControlsConstraintsHelper helper = safeGet(tab);
         if (helper == null) return;
         helper.update(current, animate);
+    }
+
+    /**
+     * Starts an animation of the browser controls visible heights in the renderer. Does nothing
+     * when ControlsInBrowser is disabled. The animation eases along the cubic bezier from (0, 0) to
+     * (1, 1) with control points (x1, y1) and (x2, y2).
+     *
+     * <p>Calling this with arguments that violate the constraints below crashes the browser
+     * process.
+     *
+     * @param tab The tab whose renderer should animate.
+     * @param targetTopVisibleHeight Top controls visible height at the end of the animation, in
+     *     physical pixels. Must be finite.
+     * @param targetBottomVisibleHeight Bottom controls visible height at the end of the animation,
+     *     in physical pixels. Must be finite.
+     * @param durationMs Duration of the animation. Zero applies the targets on the next frame. Must
+     *     not be negative.
+     * @param x1 X coordinate of the first control point. Must be in [0, 1].
+     * @param y1 Y coordinate of the first control point. Must be finite.
+     * @param x2 X coordinate of the second control point. Must be in [0, 1].
+     * @param y2 Y coordinate of the second control point. Must be finite.
+     */
+    public static void startBrowserControlsAnimation(
+            Tab tab,
+            float targetTopVisibleHeight,
+            float targetBottomVisibleHeight,
+            long durationMs,
+            float x1,
+            float y1,
+            float x2,
+            float y2) {
+        if (tab.isDestroyed()) return;
+        WebContents webContents = tab.getWebContents();
+        if (webContents == null) return;
+        TabBrowserControlsConstraintsHelperJni.get()
+                .startBrowserControlsAnimation(
+                        webContents,
+                        targetTopVisibleHeight,
+                        targetBottomVisibleHeight,
+                        durationMs,
+                        x1,
+                        y1,
+                        x2,
+                        y2);
     }
 
     /** Constructor */
@@ -235,7 +282,11 @@ public class TabBrowserControlsConstraintsHelper implements UserData {
 
         boolean isNewStateForced = isStateForced(constraints);
         if (!mOffsetTagsInfo.hasTags() && !isNewStateForced) {
-            updateOffsetTags(new BrowserControlsOffsetTagsInfo(), constraints);
+            BrowserControlsOffsetTagsInfo tagsInfo =
+                    BrowserControlsUtils.isBrowserPositioningControls()
+                            ? BrowserControlsOffsetTagsInfo.createContentOnly()
+                            : new BrowserControlsOffsetTagsInfo();
+            updateOffsetTags(tagsInfo, constraints);
         } else if (mOffsetTagsInfo.hasTags() && isNewStateForced) {
             updateOffsetTags(new BrowserControlsOffsetTagsInfo(null, null, null), constraints);
         }
@@ -290,6 +341,15 @@ public class TabBrowserControlsConstraintsHelper implements UserData {
                         current,
                         animate,
                         offsetTagModifications);
+
+        // Without CIB, the state update reaches the renderer, it decides whether the
+        // controls offsets need to be updated. With CIB, the browser owns the controls, so we
+        // forward the state update so the browser can decide what to do.
+        if (BrowserControlsUtils.isBrowserPositioningControls()) {
+            for (TabObserver observer : mTab.getTabObservers()) {
+                observer.onBrowserControlsStateUpdated(mTab, constraints, current, animate);
+            }
+        }
     }
 
     private @BrowserControlsState int getConstraints() {
@@ -301,12 +361,23 @@ public class TabBrowserControlsConstraintsHelper implements UserData {
     }
 
     @NativeMethods
-    interface Natives {
+    @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
+    public interface Natives {
         void updateState(
                 @JniType("content::WebContents*") WebContents webContents,
                 int contraints,
                 int current,
                 boolean animate,
                 BrowserControlsOffsetTagModifications offsetTagsInfo);
+
+        void startBrowserControlsAnimation(
+                @JniType("content::WebContents*") WebContents webContents,
+                float targetTopControlsVisibleHeight,
+                float targetBottomControlsVisibleHeight,
+                long durationMs,
+                float curveX1,
+                float curveY1,
+                float curveX2,
+                float curveY2);
     }
 }

@@ -37,7 +37,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.Caret.FirstVisible" enum="Boolean"
-    expires_after="2027-02-28">
+    expires_after="2027-05-23">
   <owner>andyphan@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -58,7 +58,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.EngineLifetime" units="ms" expires_after="2027-03-21">
+<histogram name="PDF.EngineLifetime" units="ms" expires_after="2027-05-23">
   <owner>rhalavati@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -68,7 +68,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.FirstPaintTime" units="ms" expires_after="2027-03-21">
+<histogram name="PDF.FirstPaintTime" units="ms" expires_after="2027-05-23">
   <owner>rhalavati@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -80,7 +80,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.FormType" enum="PDFFormTypes" expires_after="2027-03-21">
+<histogram name="PDF.FormType" enum="PDFFormTypes" expires_after="2027-05-23">
   <owner>dhoss@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -176,7 +176,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.Ink2SaveHas{AnnotationType}" enum="Boolean"
-    expires_after="2027-03-14">
+    expires_after="2027-05-23">
   <owner>thestig@chromium.org</owner>
   <owner>andyphan@chromium.org</owner>
   <summary>
@@ -244,7 +244,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.Ink2Stroke{Brush}Size" enum="PDFInk2StrokeBrushSize"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>andyphan@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -322,7 +322,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.Ink2TextAnnotationStrikethrough" enum="Boolean"
-    expires_after="2027-02-14">
+    expires_after="2027-06-06">
   <owner>thestig@chromium.org</owner>
   <owner>andyphan@chromium.org</owner>
   <summary>
@@ -445,7 +445,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.PageHasText" enum="Boolean" expires_after="2027-03-21">
+<histogram name="PDF.PageHasText" enum="Boolean" expires_after="2027-05-23">
   <owner>rhalavati@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>
@@ -463,7 +463,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.RenderAndPaintTime" units="ms" expires_after="2027-04-04">
+<histogram name="PDF.RenderAndPaintTime" units="ms" expires_after="2027-06-06">
   <owner>thestig@chromium.org</owner>
   <owner>ask@chromium.org</owner>
   <summary>
@@ -474,7 +474,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.RenderAndPaintVisiblePagesTime" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>thestig@chromium.org</owner>
   <owner>ask@chromium.org</owner>
   <summary>
@@ -484,7 +484,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.RenderPaintAndFlushTime" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>thestig@chromium.org</owner>
   <owner>ask@chromium.org</owner>
   <summary>
@@ -514,7 +514,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="PDF.SaveToDrive.FileSize" units="KB"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>faizur@google.com</owner>
   <owner>clarkbrian@chromium.org</owner>
   <summary>
@@ -585,7 +585,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.SchemeIsFile" enum="Boolean" expires_after="2027-03-14">
+<histogram name="PDF.SchemeIsFile" enum="Boolean" expires_after="2027-05-23">
   <owner>thestig@chromium.org</owner>
   <owner>andyphan@chromium.org</owner>
   <summary>
@@ -629,7 +629,27 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="PDF.Version" enum="PDFVersion" expires_after="2027-04-11">
+<histogram name="PDF.TextlessPageFilledPathCount.{ImageStatus}" units="paths"
+    expires_after="2027-06-14">
+  <owner>rhalavati@chromium.org</owner>
+  <owner>andyphan@chromium.org</owner>
+  <summary>
+    Records the number of visible top-level filled vector path objects
+    (including fill-and-stroke paths, excluding fully transparent fills) on a
+    PDF page {ImageStatus} that has no extractable text characters. Recorded
+    once per page on its first load when PDF.PageHasText records false,
+    including 0 when no such top-level path objects are present, and capped at
+    10000. Paths and images inside Form XObjects are not counted, and each path
+    object counts as 1 even if it contains multiple subpaths. Omitted in Print
+    Preview.
+  </summary>
+  <token key="ImageStatus">
+    <variant name="WithImages" summary="with at least one top-level image"/>
+    <variant name="WithoutImages" summary="without top-level images"/>
+  </token>
+</histogram>
+
+<histogram name="PDF.Version" enum="PDFVersion" expires_after="2027-06-13">
   <owner>dhoss@chromium.org</owner>
   <owner>thestig@chromium.org</owner>
   <summary>Tracks versions of documents opened in the PDF viewer.</summary>

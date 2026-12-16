@@ -50,7 +50,6 @@ export function createComposeboxFile(
         isDeletable: true,
         iconName: null,
         supportsUnimodal: true,
-        thumbnailUrl: null,
       },
       override);
 }
@@ -85,7 +84,6 @@ export function setupComposeboxTest(): ComposeboxTestElement {
       'composeboxImageFileTypes':
           'image/avif,image/bmp,image/jpeg,image/png,image/webp,image/heif,image/heic',
       'composeboxAttachmentFileTypes': '.pdf,application/pdf',
-      'contextualMenuUsePecApi': false,
       'composeboxSmartTabSharingVisible': false,
       'contextManagementInComposeboxEnabled': false,
       'searchboxComposePlaceholder': 'Placeholder',
@@ -100,11 +98,11 @@ export function setupComposeboxTest(): ComposeboxTestElement {
     });
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
 
-    const handler = installMock(
-        PageHandlerRemote,
-        mock => ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
-            mock, new SearchboxPageHandlerRemote(),
-            new SearchboxPageCallbackRouter())));
+    const handler = installMock(PageHandlerRemote, mock => {
+      ComposeboxProxyImpl.setInstance(new ComposeboxProxyImpl(
+          mock, new SearchboxPageHandlerRemote(),
+          new SearchboxPageCallbackRouter()));
+    });
     const searchboxHandler = installMock(
         SearchboxPageHandlerRemote,
         mock => ComposeboxProxyImpl.getInstance().searchboxHandler = mock);
@@ -145,7 +143,6 @@ export function createComposeboxElement(
     properties: Partial<NtpComposeboxElement> = {}) {
   testProxy.element = document.createElement('ntp-composebox');
   Object.assign(testProxy.element, {
-    usePecApi: loadTimeData.getBoolean('contextualMenuUsePecApi'),
     smartTabSharingVisible:
         loadTimeData.getBoolean('composeboxSmartTabSharingVisible'),
     contextManagementInComposeboxEnabled:

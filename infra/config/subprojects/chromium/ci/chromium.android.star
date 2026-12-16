@@ -99,6 +99,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -158,6 +159,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -221,6 +223,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -309,6 +312,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -360,6 +364,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -408,6 +413,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -502,6 +508,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -559,6 +566,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -617,6 +625,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -674,6 +683,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -797,6 +807,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -877,13 +888,19 @@ ci.builder(
                      "All/PaymentHandlerEnforceFullDelegationTest.WhenEnabled_ShowPaymentSheet_WhenDisabled_Reject/1"),
                 ],
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 5,
                 ),
             ),
             "base_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator.base_unittests.filter",
                 ],
+            ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 2,
+                ),
             ),
             "chrome_public_test_apk": targets.mixin(
                 args = [
@@ -896,6 +913,12 @@ ci.builder(
                     # Don't enable render tests on non-CQ builders
                     "--skia-gold-consider-unsupported",
                 ],
+            ),
+            "components_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
             ),
             "content_browsertests": targets.remove(
                 reason = "TODO(crbug.com/40263601): Temporarily remove it from android-12L builder due to infra flakiness.",
@@ -918,6 +941,10 @@ ci.builder(
                     # Don't enable render tests on non-CQ builders
                     "--skia-gold-consider-unsupported",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
             ),
             "crashpad_tests": targets.mixin(
                 args = [
@@ -946,7 +973,8 @@ ci.builder(
                     "--skia-gold-consider-unsupported",
                 ],
                 swarming = targets.swarming(
-                    shards = 9,
+                    hard_timeout_sec = 7200,
+                    shards = 2,
                 ),
             ),
         },
@@ -1077,6 +1105,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1168,6 +1197,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1197,18 +1227,24 @@ ci.builder(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.bf_cache_content_browsertests.filter",
                 ],
                 swarming = targets.swarming(
-                    shards = 30,
+                    hard_timeout_sec = 7200,
+                    shards = 10,
                 ),
             ),
             "bf_cache_android_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 8,
+                    hard_timeout_sec = 7200,
+                    shards = 4,
                 ),
             ),
             "webview_instrumentation_test_apk_bfcache_mutations": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.webview_instrumentation_test_apk_bfcache_mutations.filter",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 4,
+                ),
             ),
         },
     ),
@@ -1236,6 +1272,7 @@ ci.builder(
             # Allows the bot to measure low-end arm32 and high-end arm64 using
             # a single build.
             "android_low_end_secondary_toolchain",
+            "no_v8_builtins_optimization",
         ],
     ),
     builderless = False,
@@ -1277,6 +1314,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1330,6 +1368,9 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        # Also enables the check on try/android-cronet-arm-rel, which mirrors
+        # this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1381,6 +1422,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1431,6 +1473,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1482,6 +1525,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1529,6 +1573,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1582,6 +1627,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -1644,6 +1690,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2205,6 +2252,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2257,6 +2305,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2311,6 +2360,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2369,15 +2419,15 @@ ci.builder(
             ),
 
             # If you change this, make similar changes in android-x86-code-coverage
-            "chrome_public_test_apk": targets.mixin(
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 75,
+            "chrome_public_test_apk": [
+                targets.mixin(
+                    swarming = targets.swarming(
+                        shards = 75,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             # If you change this, make similar changes in android-x86-code-coverage
             "components_browsertests": targets.mixin(
                 swarming = targets.swarming(
@@ -2385,32 +2435,32 @@ ci.builder(
                 ),
             ),
             # If you change this, make similar changes in android-x86-code-coverage
-            "content_browsertests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_10.content_browsertests.filter",
-                ],
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 75,
+            "content_browsertests": [
+                targets.mixin(
+                    args = [
+                        "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_10_11.content_browsertests.filter",
+                    ],
+                    swarming = targets.swarming(
+                        shards = 75,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             # If you change this, make similar changes in android-x86-code-coverage
             "content_shell_crash_test": targets.remove(
                 reason = "crbug.com/40131701",
             ),
             # If you change this, make similar changes in android-x86-code-coverage
-            "content_shell_test_apk": targets.mixin(
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 6,
+            "content_shell_test_apk": [
+                targets.mixin(
+                    swarming = targets.swarming(
+                        shards = 6,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             # If you change this, make similar changes in android-x86-code-coverage
             "content_unittests": targets.mixin(
                 ci_only = True,
@@ -2516,6 +2566,9 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
+        # Also enables the check on try/android-10-x86-nofieldtrial-rel,
+        # try/android-x86-rel, which mirror this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2577,22 +2630,22 @@ ci.builder(
                     shards = 10,
                 ),
             ),
-            "chrome_public_test_apk": targets.mixin(
-                args = [
-                    "--disable-field-trial-config",
-                    "--skia-gold-consider-unsupported",
-                ],
-                # Remove from CQ to save test resource. More details can be
-                # found in https://crbug.com/548722074
-                ci_only = True,
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 75,
+            "chrome_public_test_apk": [
+                targets.mixin(
+                    args = [
+                        "--disable-field-trial-config",
+                        "--skia-gold-consider-unsupported",
+                    ],
+                    # Remove from CQ to save test resource. More details can be
+                    # found in https://crbug.com/548722074
+                    ci_only = True,
+                    swarming = targets.swarming(
+                        shards = 75,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             "chrome_public_unit_test_apk": targets.mixin(
                 args = [
                     "--disable-field-trial-config",
@@ -2608,36 +2661,36 @@ ci.builder(
             "components_unittests": targets.mixin(
                 enable_rts_filtering = True,
             ),
-            "content_browsertests": targets.mixin(
-                args = [
-                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_10.content_browsertests.filter",
-                ],
-                enable_rts_filtering = True,
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 75,
+            "content_browsertests": [
+                targets.mixin(
+                    args = [
+                        "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_10_11.content_browsertests.filter",
+                    ],
+                    enable_rts_filtering = True,
+                    swarming = targets.swarming(
+                        shards = 75,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             "content_shell_crash_test": targets.remove(
                 reason = "crbug.com/40131701",
             ),
-            "content_shell_test_apk": targets.mixin(
-                args = [
-                    "--disable-field-trial-config",
-                    "--skia-gold-consider-unsupported",
-                ],
-                enable_rts_filtering = True,
-                swarming = targets.swarming(
-                    dimensions = {
-                        # use 8-core to shorten runtime
-                        "cores": "8",
-                    },
-                    shards = 6,
+            "content_shell_test_apk": [
+                targets.mixin(
+                    args = [
+                        "--disable-field-trial-config",
+                        "--skia-gold-consider-unsupported",
+                    ],
+                    enable_rts_filtering = True,
+                    swarming = targets.swarming(
+                        shards = 6,
+                    ),
                 ),
-            ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             "content_unittests": targets.mixin(
                 ci_only = True,
             ),
@@ -2752,6 +2805,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -2782,7 +2836,13 @@ ci.builder(
                     "--gtest_filter=-All/ChromeBrowsingDataLifetimeManagerScheduledRemovalTest.History/*",
                 ],
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 4,
+                ),
+            ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 2,
                 ),
             ),
             "cc_unittests": targets.mixin(
@@ -2791,9 +2851,27 @@ ci.builder(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_11_12.cc_unittests.filter",
                 ],
             ),
+            "chrome_public_test_apk": [
+                targets.mixin(
+                    args = [
+                        "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_11.chrome_public_test_apk.filter",
+                        "--timeout-scale=2.0",
+                    ],
+                    swarming = targets.swarming(
+                        shards = 13,
+                    ),
+                ),
+                "emulator-8-cores",
+            ],
+            "chrome_public_unit_test_apk": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
+            ),
             "components_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 2,
+                    shards = 1,
                 ),
             ),
             "components_unittests": targets.mixin(
@@ -2801,15 +2879,33 @@ ci.builder(
                     # TODO(crbug.com/40174843): Fix the test failure
                     "--gtest_filter=-FieldFormatterTest.DifferentLocales",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
             ),
+            "content_browsertests": [
+                targets.mixin(
+                    args = [
+                        "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_10_11.content_browsertests.filter",
+                    ],
+                    swarming = targets.swarming(
+                        hard_timeout_sec = 7200,
+                        shards = 9,
+                    ),
+                ),
+                # use 8-core to shorten runtime
+                "emulator-8-cores",
+            ],
             "content_shell_test_apk": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_11.content_shell_test_apk.filter",
                     "--timeout-scale=2.0",
                 ],
-            ),
-            "content_browsertests": targets.remove(
-                reason = "TODO(crbug.com/40152686): Temporarily remove it from android-11 ci builder until it is stable.",
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
             ),
             "crashpad_tests": targets.mixin(
                 args = [
@@ -2835,6 +2931,11 @@ ci.builder(
                     "--gtest_filter=-PacLibraryTest.ActualPacMyIpAddress*",
                 ],
             ),
+            "unit_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
             "viz_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_11.viz_unittests.filter",
@@ -2845,6 +2946,10 @@ ci.builder(
                     # TODO(crbug.com/40173842) Enable this test once the issue is fixed.
                     "--gtest_filter=-org.chromium.net.NetworkChangeNotifierTest.testNetworkChangeNotifierJavaObservers",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 3,
+                ),
             ),
             "webview_ui_test_app_test_apk": targets.remove(
                 reason = "crbug.com/1165280",
@@ -2886,6 +2991,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3054,6 +3160,10 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        # Also enables the check on ci/android-12l-x64-rel-cq, which copies this
+        # spec, and on try/android-12l-x64-rel-cq, try/android-13-x64-rel and
+        # try/android-x64-rel.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3192,6 +3302,10 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        # Also enables the check on android-arm64-rel, which mirrors this
+        # builder. "ci/Android Release (Pixel 2)" sets the same value for
+        # mirroring.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3309,6 +3423,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3333,6 +3448,12 @@ ci.builder(
             "linux-jammy",
         ],
         per_test_modifications = {
+            "android_browsertests": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 3,
+                ),
+            ),
             "android_sync_integration_tests": targets.mixin(
                 args = [
                     "--emulator-debug-tags=all,-qemud,-sensors",
@@ -3353,6 +3474,10 @@ ci.builder(
                     # https://crbug.com/352586409
                     "--gtest_filter=-All/HTMLPreloadScannerLCPPLazyLoadImageTest.TokenStreamMatcherWithLoadingLazy/*",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
             ),
             "chrome_public_test_apk": targets.mixin(
                 args = [
@@ -3373,19 +3498,27 @@ ci.builder(
                     # crbug.com/361638641
                     "--gtest_filter=-BrowsingTopicsStateTest.EpochsForSite_FourEpochs_SwitchTimeArrived",
                 ],
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
             ),
             "content_browsertests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14.content_browsertests.filter",
                 ],
                 swarming = targets.swarming(
-                    shards = 40,
+                    hard_timeout_sec = 7200,
+                    shards = 10,
                 ),
             ),
             "content_shell_test_apk": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.content_shell_test_apk.filter",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
             ),
             "content_unittests": targets.mixin(
                 args = [
@@ -3431,7 +3564,8 @@ ci.builder(
             ),
             "webview_instrumentation_test_apk_multiple_process_mode": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 2,
                 ),
             ),
         },
@@ -3473,6 +3607,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3494,6 +3629,13 @@ ci.builder(
             "has_native_resultdb_integration",
             "linux-jammy",
         ],
+        per_test_modifications = {
+            "chrome_public_test_apk": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 15,
+                ),
+            ),
+        },
     ),
     targets_settings = targets.settings(
         os_type = targets.os_type.ANDROID,
@@ -3529,6 +3671,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3652,6 +3795,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3680,7 +3824,14 @@ ci.builder(
         per_test_modifications = {
             "android_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 6,
+                ),
+            ),
+            "android_browsertests_no_fieldtrial": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 5,
                 ),
             ),
             "android_sync_integration_tests": targets.mixin(
@@ -3696,12 +3847,22 @@ ci.builder(
             "base_unittests_android_death_tests": targets.mixin(
                 ci_only = True,
             ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 2,
+                ),
+            ),
             "chrome_public_test_apk": targets.mixin(
                 args = [
                     "--emulator-debug-tags=all",
                 ],
                 swarming = targets.swarming(
-                    shards = 50,
+                    shards = 21,
+                ),
+            ),
+            "components_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
                 ),
             ),
             "content_browsertests": targets.mixin(
@@ -3710,7 +3871,8 @@ ci.builder(
                 ],
                 ci_only = True,
                 swarming = targets.swarming(
-                    shards = 40,
+                    hard_timeout_sec = 7200,
+                    shards = 16,
                 ),
             ),
             "content_shell_test_apk": targets.mixin(
@@ -3762,7 +3924,7 @@ ci.builder(
             ),
             "webview_instrumentation_test_apk_multiple_process_mode": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    shards = 3,
                 ),
             ),
         },
@@ -3804,6 +3966,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3876,6 +4039,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -3906,12 +4070,24 @@ ci.builder(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.base_unittests.filter",
                 ],
             ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 1,
+                ),
+            ),
+            "components_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
             "content_browsertests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_15_tablet.content_browsertests.filter",
                 ],
                 swarming = targets.swarming(
-                    shards = 40,
+                    hard_timeout_sec = 7200,
+                    shards = 16,
                 ),
             ),
             "chrome_public_test_apk": targets.mixin(
@@ -3931,6 +4107,10 @@ ci.builder(
                 args = [
                     "--skia-gold-consider-unsupported",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
             ),
             "content_unittests": targets.mixin(
                 args = [
@@ -4017,18 +4197,25 @@ ci.builder(
         per_test_modifications = {
             "android_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 5,
                 ),
             ),
             "android_browsertests_no_fieldtrial": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 5,
                 ),
             ),
             "base_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.base_unittests.filter",
                 ],
+            ),
+            "blink_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 2,
+                ),
             ),
             "chrome_public_test_apk": targets.mixin(
                 args = [
@@ -4038,6 +4225,9 @@ ci.builder(
                     # TODO(crbug.com/583923418): Find a long-term fix.
                     "--skia-gold-consider-unsupported",
                 ],
+                swarming = targets.swarming(
+                    shards = 18,
+                ),
             ),
             "chrome_public_unit_test_apk": targets.mixin(
                 args = [
@@ -4045,12 +4235,18 @@ ci.builder(
                     "--skia-gold-consider-unsupported",
                 ],
             ),
+            "components_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
+            ),
             "content_browsertests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_16.content_browsertests.filter",
                 ],
                 swarming = targets.swarming(
-                    shards = 30,
+                    hard_timeout_sec = 7200,
+                    shards = 10,
                 ),
             ),
             "content_shell_test_apk": targets.mixin(
@@ -4059,6 +4255,10 @@ ci.builder(
                     # See chrome_public_test_apk.
                     "--skia-gold-consider-unsupported",
                 ],
+                swarming = targets.swarming(
+                    hard_timeout_sec = 7200,
+                    shards = 2,
+                ),
             ),
             "content_unittests": targets.mixin(
                 args = [
@@ -4090,6 +4290,9 @@ ci.builder(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.unit_tests.filter",
                 ],
+                swarming = targets.swarming(
+                    shards = 1,
+                ),
             ),
             "webview_instrumentation_test_apk_multiple_process_mode": targets.mixin(
                 args = [
@@ -4097,7 +4300,8 @@ ci.builder(
                     "--skia-gold-consider-unsupported",
                 ],
                 swarming = targets.swarming(
-                    shards = 12,
+                    hard_timeout_sec = 7200,
+                    shards = 2,
                 ),
             ),
         },
@@ -4138,6 +4342,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -4157,6 +4362,7 @@ ci.builder(
             "android_rel_isolated_scripts",
             "content_shell_freeze_test",
             "gtests_once",
+            "zucchini_dex_integration_test",
         ],
         mixins = [
             "16-x64-emulator",
@@ -4284,6 +4490,19 @@ ci.builder(
                     shards = 12,
                 ),
             ),
+            "zucchini_dex_integration_test": targets.per_test_modification(
+                mixins = [
+                    "chromium_tests_pool",
+                    "x86-64",
+                    targets.mixin(
+                        ci_only = True,
+                    ),
+                ],
+                remove_mixins = [
+                    "16-x64-emulator",
+                    "emulator-8-cores",
+                ],
+            ),
         },
     ),
     targets_settings = targets.settings(
@@ -4320,6 +4539,9 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        # Also enables the check on try/android-17-x64-rel, try/android-x64-rel,
+        # which mirror this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -4328,7 +4550,6 @@ ci.builder(
             "remoteexec",
             "minimal_symbols",
             "x64",
-            "strip_debug_info",
             "android_fastbuild",
             "webview_debug_package_name",
             "webview_shell",
@@ -4336,27 +4557,32 @@ ci.builder(
     ),
     targets = targets.bundle(
         targets = [
-            "android_emulator_fyi_gtests",
-            "android_fyi_isolated_scripts",
+            "android_16_emulator_gtests",
+            "android_rel_isolated_scripts",
+            "content_shell_freeze_test",
+            "gtests_once",
         ],
         mixins = [
             "17-x64-emulator",
             "emulator-8-cores",
             "has_native_resultdb_integration",
+            "isolate_profile_data",
             "linux-jammy",
         ],
         per_test_modifications = {
             "android_browsertests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.phone.android_browsertests.filter",
+                ],
+                enable_rts_filtering = True,
                 swarming = targets.swarming(
-                    shards = 10,
+                    shards = 25,
                 ),
             ),
-            "chrome_public_test_apk": targets.mixin(
-                args = [
-                    "--emulator-debug-tags=all",
-                ],
+            "android_sync_integration_tests": targets.mixin(
+                enable_rts_filtering = True,
                 swarming = targets.swarming(
-                    shards = 30,
+                    shards = 4,
                 ),
             ),
             "base_unittests": targets.mixin(
@@ -4364,24 +4590,62 @@ ci.builder(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_14_15_16.base_unittests.filter;../../testing/buildbot/filters/android.emulator_17.base_unittests.filter",
                 ],
             ),
+            "base_unittests_android_death_tests": targets.mixin(
+                ci_only = True,
+            ),
+            "blink_unittests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
             "cc_unittests": targets.mixin(
                 args = [
-                    # TODO(crbug.com/558813685): Remove once emulator is updated past 37.1.11
+                    # TODO(crbug.com/558813685): Remove once the emulator binary (not the
+                    # system image, already 37.2) is updated past 37.1.11
                     # with the Gfxstream VK_EXT_host_image_copy fix.
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_17.cc_unittests.filter",
                 ],
             ),
-            "content_browsertests": targets.mixin(
+            "components_browsertests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 30,
+                    shards = 3,
                 ),
             ),
-            "content_shell_crash_test": targets.remove(
-                reason = "crbug.com/40131701",
+            "components_unittests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
+            "content_shell_freeze_test": targets.mixin(
+                # TODO (b/511219429): Remove once stability is established and also add to android_rel_isolated_scripts
+                ci_only = True,
+            ),
+            "chrome_public_test_apk": targets.mixin(
+                args = [
+                    "--emulator-debug-tags=all",
+                    "--enable-leak-checks",
+                ],
+                enable_rts_filtering = True,
+                swarming = targets.swarming(
+                    shards = 47,
+                ),
+            ),
+            "chrome_public_unit_test_apk": targets.mixin(
+                enable_rts_filtering = True,
+            ),
+            "content_browsertests": targets.mixin(
+                ci_only = True,
+                swarming = targets.swarming(
+                    shards = 40,
+                ),
+            ),
+            "content_shell_test_apk": targets.mixin(
+                ci_only = True,
             ),
             "content_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_15_16.content_unittests.filter",
+                ],
+            ),
+            "crashpad_tests": targets.mixin(
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator.crashpad_tests.filter",
                 ],
             ),
             "gl_tests_validating": targets.mixin(
@@ -4392,6 +4656,14 @@ ci.builder(
             "gwp_asan_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_15_16.gwp_asan_unittests.filter",
+                ],
+            ),
+            "layer_list_mode_cc_unittests": targets.mixin(
+                args = [
+                    # TODO(crbug.com/558813685): Remove once the emulator binary (not the
+                    # system image, already 37.2) is updated past 37.1.11
+                    # with the Gfxstream VK_EXT_host_image_copy fix.
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_17.cc_unittests.filter",
                 ],
             ),
             "media_unittests": targets.mixin(
@@ -4406,12 +4678,39 @@ ci.builder(
                     "--gtest_filter=-ScopedDirTest.CloseOutOfScope:PosixSharedMemoryTest.CreateAndMap",
                 ],
             ),
+            "services_unittests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 2,
+                ),
+            ),
+            "trees_in_viz_cc_unittests": targets.mixin(
+                args = [
+                    # TODO(crbug.com/558813685): Remove once the emulator binary (not the
+                    # system image, already 37.2) is updated past 37.1.11
+                    # with the Gfxstream VK_EXT_host_image_copy fix.
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_17.cc_unittests.filter",
+                ],
+            ),
+            "unit_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 4,
+                ),
+            ),
             "viz_unittests": targets.mixin(
                 args = [
-                    # TODO(crbug.com/558813685): Remove once emulator is updated past 37.1.11
+                    # TODO(crbug.com/558813685): Remove once the emulator binary (not the
+                    # system image, already 37.2) is updated past 37.1.11
                     # with the Gfxstream VK_EXT_host_image_copy fix.
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.emulator_17.viz_unittests.filter",
                 ],
+            ),
+            "webview_ui_test_app_test_apk_no_field_trial": targets.mixin(
+                ci_only = True,
+            ),
+            "webview_instrumentation_test_apk_multiple_process_mode": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 12,
+                ),
             ),
         },
     ),
@@ -4449,6 +4748,7 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -4516,6 +4816,9 @@ ci.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        # Also enables the check on try/android-webview-13-x64-hostside-rel,
+        # try/android-x64-rel, which mirror this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -4574,7 +4877,7 @@ ci.builder(
             target_platform = builder_config.target_platform.ANDROID,
         ),
         android_config = builder_config.android_config(config = "base_config"),
-        run_tests_serially = True,
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -4589,6 +4892,7 @@ ci.builder(
     ),
     targets = targets.bundle(
         targets = [
+            "base_unittests_android_death_tests",
             "chromium_gtests",
         ],
         mixins = [
@@ -4596,12 +4900,6 @@ ci.builder(
             "tokay_on_15",
         ],
         per_test_modifications = {
-            "angle_unittests": targets.mixin(
-                args = [
-                    # TODO(anglebug.com/42265874): Re-enable once crrev.com/c/8829389 rolls in.
-                    "--isolated-script-test-filter=-SystemUtils.PageFaultHandlerProtect",
-                ],
-            ),
             "base_unittests": targets.mixin(
                 args = [
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.mte.base_unittests.filter",

@@ -6,9 +6,14 @@
 
 #include <stddef.h>
 
+#include <string>
+#include <vector>
+
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_split.h"
 #include "base/strings/stringprintf.h"
+#include "build/build_config.h"
 #include "content/browser/renderer_host/navigator.h"
 #include "content/browser/renderer_host/render_frame_host_factory.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
@@ -22,6 +27,7 @@
 #include "content/test/test_render_view_host.h"
 #include "content/test/test_web_contents.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/frame/frame_owner_element_type.h"
 #include "third_party/blink/public/common/frame/frame_policy.h"
@@ -182,9 +188,9 @@ TEST_F(FrameTreeTest, FrameNodeQueue) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->current_frame_host(), process_id, 15, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -192,9 +198,9 @@ TEST_F(FrameTreeTest, FrameNodeQueue) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName1",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->current_frame_host(), process_id, 16, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -202,9 +208,9 @@ TEST_F(FrameTreeTest, FrameNodeQueue) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName2",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
 
   EXPECT_EQ(3U, root->child_count());
   FrameTree::NodeIterator node_iterator = frame_tree.Nodes().begin();
@@ -251,9 +257,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->current_frame_host(), process_id, 15, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -261,9 +267,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName1",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->current_frame_host(), process_id, 16, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -271,9 +277,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName2",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->child_at(0)->current_frame_host(), process_id, 244,
       CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
@@ -281,9 +287,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName3",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->child_at(1)->current_frame_host(), process_id, 255,
       CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
@@ -291,9 +297,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, no_children_node, "uniqueName4",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       root->child_at(0)->current_frame_host(), process_id, 245,
       CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
@@ -301,9 +307,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName5",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
 
   EXPECT_EQ(
       "1: [14: [244: [], 245: []], "
@@ -319,9 +325,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName6",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_16->current_frame_host(), process_id, 265, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -329,9 +335,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName7",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_16->current_frame_host(), process_id, 266, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -339,9 +345,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName8",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_16->current_frame_host(), process_id, 267, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -349,9 +355,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, deep_subtree, "uniqueName9",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_16->current_frame_host(), process_id, 268, CreateStubFrameRemote(),
       CreateStubBrowserInterfaceBrokerReceiver(),
@@ -359,9 +365,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName10",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
 
   FrameTreeNode* child_267 = child_16->child_at(3);
   frame_tree.AddFrame(
@@ -371,9 +377,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName11",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_267->child_at(0)->current_frame_host(), process_id, 455,
       CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
@@ -381,9 +387,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName12",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_267->child_at(0)->child_at(0)->current_frame_host(), process_id,
       555, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
@@ -391,9 +397,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName13",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
   frame_tree.AddFrame(
       child_267->child_at(0)->child_at(0)->child_at(0)->current_frame_host(),
       process_id, 655, CreateStubFrameRemote(),
@@ -402,9 +408,9 @@ TEST_F(FrameTreeTest, Shape) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName14",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
-      kOwnerType, false);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), false, kOwnerType, false);
 
   // Now that's it's fully built, verify the tree structure is as expected.
   EXPECT_EQ(
@@ -482,27 +488,27 @@ TEST_F(FrameTreeTest, FindFrames) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "child0", "uniqueName0", false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   main_test_rfh()->OnCreateChildFrame(
       23, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
       CreateStubPolicyContainerBindParams(),
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "child1", "uniqueName1", false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   main_test_rfh()->OnCreateChildFrame(
       24, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
       CreateStubPolicyContainerBindParams(),
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName2",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   FrameTreeNode* child0 = root->child_at(0);
   FrameTreeNode* child1 = root->child_at(1);
   FrameTreeNode* child2 = root->child_at(2);
@@ -514,9 +520,9 @@ TEST_F(FrameTreeTest, FindFrames) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "grandchild", "uniqueName3",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   FrameTreeNode* grandchild = child1->child_at(0);
 
   // Ensure they can be found by FTN id.
@@ -549,27 +555,27 @@ TEST_F(FrameTreeTest, PreviousSibling) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "child0", "uniqueName0", false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   main_test_rfh()->OnCreateChildFrame(
       23, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
       CreateStubPolicyContainerBindParams(),
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "child1", "uniqueName1", false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   main_test_rfh()->OnCreateChildFrame(
       24, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
       CreateStubPolicyContainerBindParams(),
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "child2", "uniqueName2", false,
       blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   FrameTreeNode* child0 = root->child_at(0);
   FrameTreeNode* child1 = root->child_at(1);
   FrameTreeNode* child2 = root->child_at(2);
@@ -581,9 +587,9 @@ TEST_F(FrameTreeTest, PreviousSibling) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, "grandchild", "uniqueName3",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   FrameTreeNode* grandchild = child1->child_at(0);
 
   // Test PreviousSibling().
@@ -612,9 +618,9 @@ TEST_F(FrameTreeTest, ObserverWalksTreeDuringFrameCreation) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   EXPECT_EQ(
       "RenderFrameCreated(14) -> 1: [14: []]\n"
       "RenderFrameHostChanged(new)(14) -> 1: [14: []]",
@@ -625,9 +631,9 @@ TEST_F(FrameTreeTest, ObserverWalksTreeDuringFrameCreation) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName1",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   EXPECT_EQ(
       "RenderFrameCreated(18) -> 1: [14: [], 18: []]\n"
       "RenderFrameHostChanged(new)(18) -> 1: [14: [], 18: []]",
@@ -652,9 +658,9 @@ TEST_F(FrameTreeTest, ObserverWalksTreeAfterCrash) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   EXPECT_EQ(
       "RenderFrameCreated(22) -> 1: [22: []]\n"
       "RenderFrameHostChanged(new)(22) -> 1: [22: []]",
@@ -665,27 +671,39 @@ TEST_F(FrameTreeTest, ObserverWalksTreeAfterCrash) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName1",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   EXPECT_EQ(
       "RenderFrameCreated(23) -> 1: [22: [], 23: []]\n"
       "RenderFrameHostChanged(new)(23) -> 1: [22: [], 23: []]",
       activity.GetLog());
 
-  // Crash the renderer
+  // Crash the renderer. Sibling deletion order in ResetChildren() depends on
+  // std::vector's unspecified element destruction order, while both child
+  // frames must be deleted before the main frame and RenderProcessGone.
   main_test_rfh()->GetProcess()->SimulateCrash();
-  EXPECT_EQ(
-      "RenderFrameDeleted(22) -> 1*: []\n"
-      "RenderFrameDeleted(23) -> 1*: []\n"
-      "RenderFrameDeleted(1) -> 1*: []\n"
-      "RenderProcessGone -> 1*: []",
-      activity.GetLog());
+  std::vector<std::string> lines = base::SplitString(
+      activity.GetLog(), "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+  ASSERT_EQ(4u, lines.size());
+  EXPECT_THAT(
+      std::vector(lines.begin(), lines.begin() + 2),
+      testing::UnorderedElementsAre("RenderFrameDeleted(22) -> 1*: []",
+                                    "RenderFrameDeleted(23) -> 1*: []"));
+  EXPECT_EQ("RenderFrameDeleted(1) -> 1*: []", lines[2]);
+  EXPECT_EQ("RenderProcessGone -> 1*: []", lines[3]);
 }
 
 // Ensure that frames are not added to the tree, if the process passed in
 // is different than the process of the parent node.
-TEST_F(FrameTreeTest, FailAddFrameWithWrongProcessId) {
+// TODO(crbug.com/593128967): Flaky death test on Android.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_FailAddFrameWithWrongProcessId \
+  DISABLED_FailAddFrameWithWrongProcessId
+#else
+#define MAYBE_FailAddFrameWithWrongProcessId FailAddFrameWithWrongProcessId
+#endif
+TEST_F(FrameTreeTest, MAYBE_FailAddFrameWithWrongProcessId) {
   contents()->NavigateAndCommit(GURL("http://www.google.com"));
   FrameTree& frame_tree = contents()->GetPrimaryFrameTree();
   FrameTreeNode* root = frame_tree.root();
@@ -702,8 +720,9 @@ TEST_F(FrameTreeTest, FailAddFrameWithWrongProcessId) {
           CreateStubAssociatedInterfaceProviderReceiver(),
           blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
           false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-          blink::DocumentToken(), blink::InitiatorStateToken(),
-          blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), false,
+          blink::DocumentToken(), base::UnguessableToken::Create(),
+          blink::InitiatorStateToken(), blink::FramePolicy(),
+          blink::mojom::FrameOwnerProperties(), false,
           blink::FrameOwnerElementType::kIframe, false),
       "");
   ASSERT_EQ("1: []", GetTreeState(frame_tree));
@@ -724,18 +743,18 @@ TEST_F(FrameTreeTest, ProcessCrashClearsGlobalMap) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
   main_test_rfh()->OnCreateChildFrame(
       23, CreateStubFrameRemote(), CreateStubBrowserInterfaceBrokerReceiver(),
       CreateStubPolicyContainerBindParams(),
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName1",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
 
   // Add one grandchild frame.
   RenderFrameHostImpl* child1_rfh = root->child_at(0)->current_frame_host();
@@ -745,9 +764,9 @@ TEST_F(FrameTreeTest, ProcessCrashClearsGlobalMap) {
       CreateStubAssociatedInterfaceProviderReceiver(),
       blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName2",
       false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-      blink::DocumentToken(), blink::InitiatorStateToken(),
-      blink::FramePolicy(), blink::mojom::FrameOwnerProperties(), kOwnerType,
-      ukm::kInvalidSourceId);
+      blink::DocumentToken(), base::UnguessableToken::Create(),
+      blink::InitiatorStateToken(), blink::FramePolicy(),
+      blink::mojom::FrameOwnerProperties(), kOwnerType, ukm::kInvalidSourceId);
 
   // Ensure they can be found by id.
   FrameTreeNodeId id1 = root->child_at(0)->frame_tree_node_id();

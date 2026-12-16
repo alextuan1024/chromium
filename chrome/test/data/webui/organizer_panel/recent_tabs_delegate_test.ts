@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import {browserProxyFactory, OrganizerListSectionItemIconType, PageHandlerRemote, RecentTabsDelegate, SectionId, SplitTabLayout} from 'chrome://organizer-panel.top-chrome/organizer_panel.js';
+import {browserProxyFactory, OrganizerListSectionItemIconType, OrganizerPanelAction, PageHandlerRemote, RecentTabsDelegate, SectionId, SplitTabLayout} from 'chrome://organizer-panel.top-chrome/organizer_panel.js';
 import type {OrganizerListSectionClient, OrganizerListSectionItem, PageRemote, ProfileData, RecentlyClosedSplitView, RecentlyClosedTab, RecentlyClosedTabGroup} from 'chrome://organizer-panel.top-chrome/organizer_panel.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {render} from 'chrome://resources/lit/v3_0/lit.rollup.js';
@@ -134,7 +134,9 @@ suite('RecentTabsDelegateTest', () => {
   test('returns id and header', () => {
     assertEquals(SectionId.kRecentlyClosed, delegate.getId());
     assertEquals('Recently closed', delegate.getHeader());
-    assertEquals('OpenRecentlyClosedEntry', delegate.getItemClickAction());
+    assertEquals(
+        OrganizerPanelAction.kOpenRecentlyClosedEntry,
+        delegate.getItemClickAction());
   });
 
   test('returns tabs sorted by MRU', async () => {
@@ -146,6 +148,7 @@ suite('RecentTabsDelegateTest', () => {
   test('populates section item fields for a tab', async () => {
     const items = await delegate.getItems();
     const item = items[0]!;
+    assertEquals(youtubeTab.tabId.toString(), item.id);
     assertDeepEquals([youtubeTab.title], item.title);
     assertDeepEquals(
         [{text: youtubeTab.lastActiveElapsedText, matchable: false}],
@@ -181,6 +184,7 @@ suite('RecentTabsDelegateTest', () => {
     assertEquals(youtubeTab, items[0]!.data);
 
     // Second: tabGroup (250n)
+    assertEquals('10', items[1]!.id);
     assertDeepEquals([tabGroup.title], items[1]!.title);
     assertEquals(1, items[1]!.description?.length);
     assertDeepEquals(
@@ -497,6 +501,7 @@ suite('RecentTabsDelegateTest', () => {
         assertEquals(1, items.length);
 
         const item = items[0]!;
+        assertEquals('20', item.id);
         assertDeepEquals([loadTimeData.getString('splitView')], item.title);
         assertDeepEquals(
             [loadTimeData.getString('splitView'), 'Docs', 'Sheets'],

@@ -7,10 +7,12 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "ash/system/tray/system_tray_observer.h"
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
@@ -99,19 +101,20 @@ class WelcomeScreen : public BaseScreen,
 
   void UpdateLanguageList();
 
-  // Set locale and input method. If `locale` is empty or doesn't change, set
-  // the `input_method` directly. If `input_method` is empty or ineligible, we
+  // Set locale and input method. If `locale` doesn't change, set the
+  // `input_method` directly. If `input_method` is empty or ineligible, we
   // don't change the current `input_method`.
-  void SetApplicationLocaleAndInputMethod(const std::string& locale,
+  void SetApplicationLocaleAndInputMethod(const base::i18n::LanguageTag& locale,
                                           const std::string& input_method);
   std::string GetInputMethod() const;
 
-  void SetApplicationLocale(const std::string& locale, const bool is_from_ui);
-  void SetInputMethod(const std::string& input_method);
-  void SetTimezone(const std::string& timezone_id);
+  void SetApplicationLocale(const base::i18n::LanguageTag& locale,
+                            bool is_from_ui);
+  void SetInputMethod(std::string_view input_method);
+  void SetTimezone(std::string_view timezone_id);
   std::string GetTimezone() const;
 
-  void SetDeviceRequisition(const std::string& requisition);
+  void SetDeviceRequisition(std::string_view requisition);
 
   void AddObserver(Observer* observer);
   void RemoveObserver(Observer* observer);

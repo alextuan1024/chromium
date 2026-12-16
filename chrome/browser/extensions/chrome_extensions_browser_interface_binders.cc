@@ -4,6 +4,7 @@
 
 #include "chrome/browser/extensions/chrome_extensions_browser_interface_binders.h"
 
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "build/branding_buildflags.h"
@@ -23,6 +24,13 @@
 #include "extensions/common/permissions/api_permission.h"
 #include "extensions/common/permissions/permissions_data.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
+
+#if !BUILDFLAG(IS_ANDROID) && BUILDFLAG(ENABLE_EXTENSIONS)
+#include "chrome/browser/agents/permissions/chrome_permission_host_impl.h"
+#include "chrome/common/agents/permissions/mojom/chrome_permission.mojom.h"
+#include "chrome/common/chrome_features.h"
+#include "components/surface_embed/common/features.h"
+#endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS)
 #include "extensions/browser/api/mime_handler_private/mime_handler_private.h"
@@ -56,7 +64,7 @@
 #include "ui/accessibility/accessibility_features.h"
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-#include "chromeos/ash/services/ime/public/mojom/input_engine.mojom.h"
+#include "chromeos/ash/services/ime/public/mojom/ime_service.mojom.h"
 #include "chromeos/services/machine_learning/public/cpp/service_connection.h"  // nogncheck
 #include "ui/base/ime/ash/extension_ime_util.h"
 #include "ui/base/ime/ash/input_method_manager.h"
@@ -65,7 +73,6 @@
 #if BUILDFLAG(PLATFORM_CFM)
 #include "chrome/browser/ash/chromebox_for_meetings/meet_browser/meet_browser_service.h"
 #include "chrome/browser/ash/chromebox_for_meetings/xu_camera/xu_camera_service.h"
-#include "chromeos/ash/components/chromebox_for_meetings/features.h"
 #endif
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -137,7 +144,9 @@ void BindCfmServiceContext(
     content::RenderFrameHost* render_frame_host,
     mojo::PendingReceiver<chromeos::cfm::mojom::CfmServiceContext> receiver) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
-  chromeos::cfm::ServiceConnection::GetInstance()->BindServiceContext(
+  // Extensions only consume CfM services, so bind a context that cannot
+  // register service adaptors of its own.
+  chromeos::cfm::ServiceConnection::GetInstance()->BindRestrictedServiceContext(
       std::move(receiver));
 #if BUILDFLAG(PLATFORM_CFM)
   ash::cfm::MeetBrowserService::Get()->SetMeetGlobalRenderFrameToken(
@@ -194,16 +203,6 @@ void PopulateChromeFrameBindersForExtension(
   }
 #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
 
-// The experimentation framework used to manage the
-// `ash::cfm::features::kMojoServices` feature flag requires
-// Chrome to restart before updates are applied. Meet Devices have
-// a variable uptime ranging from a week or more and set by the
-// admin. Additionally its kiosked process is not tied to a chromium
-// release and can be dynamically updated during Chrome runtime.
-// Unfortunately this makes it difficult to fully predict when the
-// flag will be applied to all devices across the fleet.
-// As such we proactively support the case for devices that may be
-// in a different state than expected from the kiosked process.
 // TODO(b/341493979): Deprecate after CfM LaCrOS migration is completed.
 #if BUILDFLAG(PLATFORM_CFM)
   if (chromeos::cfm::IsChromeboxForMeetingsHashedAppId(
@@ -213,15 +212,8 @@ void PopulateChromeFrameBindersForExtension(
     binder_map->Add<ash::cfm::mojom::XuCamera>(
         [](content::RenderFrameHost* frame_host,
            mojo::PendingReceiver<ash::cfm::mojom::XuCamera> receiver) {
-          if (base::FeatureList::IsEnabled(ash::cfm::features::kXuControls)) {
-            ash::cfm::XuCameraService::Get()->BindServiceContext(
-                std::move(receiver), frame_host->GetGlobalId());
-          } else {
-            receiver.ResetWithReason(
-                static_cast<uint32_t>(
-                    chromeos::cfm::mojom::DisconnectReason::kFinchDisabledCode),
-                chromeos::cfm::mojom::DisconnectReason::kFinchDisabledMessage);
-          }
+          ash::cfm::XuCameraService::Get()->BindServiceContext(
+              std::move(receiver), frame_host->GetGlobalId());
         });
   }
 #endif  // BUILDFLAG(PLATFORM_CFM)
@@ -308,6 +300,19 @@ void PopulateChromeFrameBindersForExtension(
   binder_map->Add<mime_handler::MimeHandlerService>(&BindMimeHandlerService);
   binder_map->Add<mime_handler::BeforeUnloadControl>(&BindBeforeUnloadControl);
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
+
+#if !BUILDFLAG(IS_ANDROID) && BUILDFLAG(ENABLE_EXTENSIONS)
+  // Register unconditionally when kAgents is enabled and let
+  // ChromePermissionHostImpl::Create() drop receivers for non-agent
+  // extensions, non-regular profiles, or nested documents cleanly instead of
+  // killing the renderer via ReportNoBinderForInterface.
+  if (base::FeatureList::IsEnabled(features::kAgents) &&
+      base::FeatureList::IsEnabled(features::kAgentsPermissionElement) &&
+      base::FeatureList::IsEnabled(surface_embed::features::kSurfaceEmbed)) {
+    binder_map->Add<agents::mojom::ChromePermissionHost>(
+        &agents::ChromePermissionHostImpl::Create);
+  }
+#endif  // !BUILDFLAG(IS_ANDROID) && BUILDFLAG(ENABLE_EXTENSIONS)
 }
 
 void PopulateChromeServiceWorkerBindersForExtension(

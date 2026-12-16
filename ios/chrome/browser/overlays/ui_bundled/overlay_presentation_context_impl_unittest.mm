@@ -4,16 +4,19 @@
 
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_impl.h"
 
+#import <Foundation/Foundation.h>
+
 #import "base/functional/bind.h"
 #import "base/ios/ios_util.h"
+#import "base/memory/raw_ptr.h"
 #import "base/test/ios/wait_util.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_presentation_context_observer.h"
 #import "ios/chrome/browser/overlays/model/public/overlay_request.h"
 #import "ios/chrome/browser/overlays/model/public/test_modality/test_contained_overlay_request_config.h"
 #import "ios/chrome/browser/overlays/model/public/test_modality/test_presented_overlay_request_config.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_impl_delegate.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_util.h"
+#import "ios/chrome/browser/overlays/ui_bundled/overlay_presentation_context_view_controller.h"
 #import "ios/chrome/browser/overlays/ui_bundled/test/test_overlay_presentation_context.h"
 #import "ios/chrome/browser/shared/model/browser/test/test_browser.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
@@ -25,7 +28,7 @@
 using base::test::ios::kWaitForUIElementTimeout;
 using base::test::ios::WaitUntilConditionOrTimeout;
 
-@class FakeOverlayPresenationContextDelegate;
+@class FakeOverlayPresentationContextDelegate;
 
 namespace {
 
@@ -72,7 +75,7 @@ OverlayPresentationContext::UIPresentationCapabilities GetCapabilities(
 class OverlayPresentationContextImplTest;
 
 // Fake delegate to use for tests.
-@interface FakeOverlayPresenationContextDelegate
+@interface FakeOverlayPresentationContextDelegate
     : NSObject <OverlayPresentationContextImplDelegate>
 @property(nonatomic, assign) OverlayPresentationContextImplTest* test;
 @end
@@ -83,9 +86,8 @@ class OverlayPresentationContextImplTest : public PlatformTest {
   OverlayPresentationContextImplTest() {
     profile_ = TestProfileIOS::Builder().Build();
     browser_ = std::make_unique<TestBrowser>(profile_.get());
-    FullscreenController::CreateForBrowser(browser_.get());
     context_ = std::make_unique<TestOverlayPresentationContext>(browser_.get());
-    delegate_ = [[FakeOverlayPresenationContextDelegate alloc] init];
+    delegate_ = [[FakeOverlayPresentationContextDelegate alloc] init];
     root_view_controller_ = [[UIViewController alloc] init];
     root_view_controller_.definesPresentationContext = YES;
     scoped_window_.Get().rootViewController = root_view_controller_;
@@ -191,7 +193,7 @@ class OverlayPresentationContextImplTest : public PlatformTest {
   std::unique_ptr<TestBrowser> browser_;
   std::unique_ptr<TestOverlayPresentationContext> context_;
   MockOverlayPresentationContextImplObserver observer_;
-  FakeOverlayPresenationContextDelegate* delegate_ = nil;
+  FakeOverlayPresentationContextDelegate* delegate_ = nil;
   ScopedKeyWindow scoped_window_;
   UIViewController* root_view_controller_ = nil;
   bool overlay_presentation_finished_ = false;
@@ -206,9 +208,19 @@ class OverlayPresentationContextImplTest : public PlatformTest {
   bool supports_presented_ui_ = false;
 };
 
-// FakeOverlayPresenationContextDelegate implementation needs to be declared
+// `FakeOverlayPresentationContextDelegate` implementation needs to be declared
 // after the test fixture so that it can call its public API.
-@implementation FakeOverlayPresenationContextDelegate
+@implementation FakeOverlayPresentationContextDelegate {
+  raw_ptr<OverlayPresentationContextImplTest> _test;
+}
+
+- (OverlayPresentationContextImplTest*)test {
+  return _test.get();
+}
+
+- (void)setTest:(OverlayPresentationContextImplTest*)test {
+  _test = test;
+}
 
 - (void)updatePresentationContext:(OverlayPresentationContextImpl*)context
       forPresentationCapabilities:
@@ -362,4 +374,99 @@ TEST_F(OverlayPresentationContextImplTest, PresentedOverlayUI) {
   EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout,
                                           dismissal_completion_condition));
   EXPECT_EQ(OverlayDismissalReason::kCancellation, overlay_dismissal_reason_);
+}
+
+// Tests that `OverlayUIWasDismissed()` invalidates the presentation context
+// view controller's layout so it resizes back to `CGRectZero` even before (or
+// without) `OverlayPresentationContextViewController`'s own
+// `-dismissViewControllerAnimated:completion:` layout hook running.
+TEST_F(OverlayPresentationContextImplTest,
+       PresentedOverlayDismissalResizesContextViewToZero) {
+  // Present a real `OverlayPresentationContextViewController` directly so we
+  // can verify its frame collapses back to `CGRectZero` on dismissal.
+  OverlayPresentationContextViewController* context_vc =
+      [[OverlayPresentationContextViewController alloc] init];
+  context_vc.definesPresentationContext = YES;
+  context_vc.modalPresentationStyle = UIModalPresentationOverCurrentContext;
+
+  EXPECT_CALL(observer_,
+              OverlayPresentationContextWillChangePresentationCapabilities(
+                  context_.get(), GetCapabilities(false, true)));
+  EXPECT_CALL(observer_,
+              OverlayPresentationContextDidChangePresentationCapabilities(
+                  context_.get()));
+
+  __block bool context_presented = NO;
+  [root_view_controller_
+      presentViewController:context_vc
+                   animated:NO
+                 completion:^{
+                   context_->SetPresentationContextViewController(context_vc);
+                   context_presented = YES;
+                 }];
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^bool {
+    return context_presented;
+  }));
+
+  std::unique_ptr<OverlayRequest> request =
+      OverlayRequest::CreateWithConfig<TestPresentedOverlay>();
+  __block bool presentation_finished = NO;
+  __block bool dismissal_finished = NO;
+  __block CGRect frame_in_dismissal_callback = CGRectNull;
+  __block CGRect container_frame_in_dismissal_callback = CGRectNull;
+  UIView* context_view = context_vc.view;
+  UIView* container_view = context_vc.presentationController.containerView;
+
+  context_->ShowOverlayUI(request.get(), base::BindOnce(^{
+                            presentation_finished = YES;
+                          }),
+                          base::BindOnce(^(OverlayDismissalReason reason) {
+                            // Runs synchronously inside
+                            // `OverlayUIWasDismissed()`, before
+                            // `OverlayPresentationContextViewController`'s own
+                            // post-completion `setNeedsLayout`.
+                            // `layoutIfNeeded` only collapses the frame if
+                            // `OverlayUIWasDismissed()` invalidated layout
+                            // itself.
+                            [context_view layoutIfNeeded];
+                            frame_in_dismissal_callback = context_view.frame;
+                            container_frame_in_dismissal_callback =
+                                container_view.frame;
+                            dismissal_finished = YES;
+                          }));
+
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^bool {
+    UIViewController* presented = context_vc.presentedViewController;
+    return presented && !presented.beingPresented && presentation_finished;
+  }));
+  [context_view setNeedsLayout];
+  [context_view layoutIfNeeded];
+  ASSERT_FALSE(CGRectIsEmpty(context_view.frame));
+  ASSERT_FALSE(CGRectIsEmpty(container_view.frame));
+
+  context_->CancelOverlayUI(request.get());
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^bool {
+    return !context_vc.presentedViewController && dismissal_finished;
+  }));
+
+  EXPECT_TRUE(CGRectEqualToRect(frame_in_dismissal_callback, CGRectZero));
+  EXPECT_TRUE(
+      CGRectEqualToRect(container_frame_in_dismissal_callback, CGRectZero));
+
+  // Dismiss `context_vc` before fixture teardown.
+  EXPECT_CALL(observer_,
+              OverlayPresentationContextWillChangePresentationCapabilities(
+                  context_.get(), GetCapabilities(false, false)));
+  EXPECT_CALL(observer_,
+              OverlayPresentationContextDidChangePresentationCapabilities(
+                  context_.get()));
+  context_->SetPresentationContextViewController(nil);
+  __block bool context_dismissed = NO;
+  [root_view_controller_ dismissViewControllerAnimated:NO
+                                            completion:^{
+                                              context_dismissed = YES;
+                                            }];
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^bool {
+    return context_dismissed;
+  }));
 }

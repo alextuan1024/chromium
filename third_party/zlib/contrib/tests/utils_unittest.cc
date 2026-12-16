@@ -15,8 +15,8 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/path_service.h"
 
-#include "third_party/zlib/contrib/minizip/unzip.h"
-#include "third_party/zlib/contrib/minizip/zip.h"
+#include "third_party/minizip/src/unzip.h"
+#include "third_party/minizip/src/zip.h"
 #endif
 
 #include "compare256.h"
@@ -1297,6 +1297,261 @@ TEST(ZlibTest, InflateChunkRefillLiteralBitBudget) {
   EXPECT_EQ('b', output[5]);
 }
 
+static voidpf debug_alloc(voidpf opaque, uInt items, uInt size) {
+  size_t n = items * size;
+  void *p = malloc(n);
+  if (!p)
+    return p;
+  memset(p, 255, n);
+  return p;
+}
+
+TEST(ZlibTest, InflateWindowZeroInit) {
+  // $ echo "0hello123hello" | gzip | xxd -i
+  static const uint8_t kCompressed[] = {
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x33, 0xc8,
+  0x48, 0xcd, 0xc9, 0xc9, 0x37, 0x34, 0x32, 0x06, 0xd3, 0x5c, 0x00, 0x32,
+  0x8e, 0x87, 0x00, 0x0f, 0x00, 0x00, 0x00
+  };
+
+  unsigned char out[256] = {0};
+  z_stream stream = {};
+  // Use an allocator that initializes memory with 255-bytes.
+  stream.zalloc = debug_alloc;
+  stream.next_in = const_cast<uint8_t*>(kCompressed);
+  stream.avail_in = sizeof(kCompressed);
+
+  // Initialize inflation (+32 for gzip header).
+  ASSERT_EQ(Z_OK, inflateInit2(&stream, 15 + 32));
+
+  // Extract the first part, forcing zlib to save it in the window for later.
+  stream.next_out = out;
+  stream.avail_out = 6;
+  ASSERT_EQ(Z_OK, inflate(&stream, Z_SYNC_FLUSH));
+
+  // Extract the rest, performing a wide copy (for the backref) from the window.
+  stream.avail_out = sizeof(out) - stream.total_out;
+  ASSERT_EQ(Z_STREAM_END, inflate(&stream, Z_FINISH));
+  EXPECT_EQ(std::string(out, out + stream.total_out), "0hello123hello\n");
+  for (unsigned char c : out) {
+    EXPECT_NE(255, c); // No debug bytes from the window in out.
+  }
+
+  ASSERT_EQ(Z_OK, inflateEnd(&stream));
+}
+
+TEST(ZlibTest, InflateCopyWindowInit) {
+  // A window-sized (32768) byte sequence ending with "hello", followed by
+  // another "hello":
+  // $ printf "%32768shello" hello | gzip | xxd -i
+  static const uint8_t kCompressed[] = {
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xed, 0xc4,
+  0x31, 0x09, 0x00, 0x00, 0x08, 0x00, 0xb0, 0x2a, 0x96, 0x13, 0x3c, 0x04,
+  0xfb, 0x7f, 0x82, 0x35, 0xdc, 0x8e, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0xc0, 0x6b, 0x95, 0xdd, 0x73, 0x2d, 0x6f, 0xc6, 0x49, 0x63,
+  0x05, 0x80, 0x00, 0x00
+  };
+
+  unsigned char out[65536] = {0};
+  z_stream stream = {};
+  // Use an allocator that initializes memory with 255-bytes.
+  stream.zalloc = debug_alloc;
+  stream.next_in = const_cast<uint8_t*>(kCompressed);
+  stream.avail_in = sizeof(kCompressed);
+
+  // Initialize inflation (+32 for gzip header).
+  ASSERT_EQ(Z_OK, inflateInit2(&stream, 15 + 32));
+
+  // Extract the first part, forcing zlib to save it in the window for later.
+  stream.next_out = out;
+  stream.avail_out = 32768;
+  ASSERT_EQ(Z_OK, inflate(&stream, Z_SYNC_FLUSH));
+
+  // The stream copy should have a fully initialized window.
+  z_stream stream_cpy = {};
+  ASSERT_EQ(Z_OK, inflateCopy(&stream_cpy, &stream));
+  ASSERT_EQ(Z_OK, inflateEnd(&stream));
+
+  // Extract the rest, performing a wide copy (for the backref) from the end of
+  // the window.
+  stream_cpy.avail_out = sizeof(out) - stream_cpy.total_out;
+  ASSERT_EQ(Z_STREAM_END, inflate(&stream_cpy, Z_FINISH));
+  EXPECT_EQ(std::string(out + 32768 - 5, out + stream_cpy.total_out),
+            "hellohello");
+  for (unsigned char c : out) {
+    EXPECT_NE(255, c); // No debug bytes from the window in out.
+  }
+  ASSERT_EQ(Z_OK, inflateEnd(&stream_cpy));
+}
+
+TEST(ZlibTest, InflateResetWindowInit) {
+  // A long (larger than a window) sequence of x's:
+  // $ perl -e 'print "x" x 50000' | gzip | xxd -i
+  static const uint8_t kCompressed1[] = {
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xed, 0xc1,
+  0x01, 0x0d, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0xda, 0x8f, 0x6f, 0x0f, 0x07,
+  0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x4f, 0x06, 0xda, 0x1f, 0xee, 0xb5, 0x50, 0xc3, 0x00, 0x00
+  };
+
+  // $ echo "0hello123hello" | gzip | xxd -i
+  static const uint8_t kCompressed2[] = {
+  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x33, 0xc8,
+  0x48, 0xcd, 0xc9, 0xc9, 0x37, 0x34, 0x32, 0x06, 0xd3, 0x5c, 0x00, 0x32,
+  0x8e, 0x87, 0x00, 0x0f, 0x00, 0x00, 0x00
+  };
+
+  unsigned char out[65536] = {0};
+  z_stream stream = {};
+
+  // Fill the window with x's.
+  stream.next_in = const_cast<uint8_t*>(kCompressed1);
+  stream.avail_in = sizeof(kCompressed1);
+  ASSERT_EQ(Z_OK, inflateInit2(&stream, 15 + 32));
+  stream.next_out = out;
+  stream.avail_out = 32768;
+  ASSERT_EQ(Z_OK, inflate(&stream, Z_SYNC_FLUSH));
+
+  // Resetting should clear the window.
+  ASSERT_EQ(Z_OK, inflateReset(&stream));
+  memset(out, 0, sizeof(out));
+
+  // Extract the first part of kCompressed2, forcing zlib to save it in the
+  // window for later.
+  stream.next_in = const_cast<uint8_t*>(kCompressed2);
+  stream.avail_in = sizeof(kCompressed2);
+  stream.next_out = out;
+  stream.avail_out = 6;
+  ASSERT_EQ(Z_OK, inflate(&stream, Z_SYNC_FLUSH));
+
+  // Extract the rest, performing a wide copy (for the backref) from the window.
+  stream.avail_out = sizeof(out) - stream.total_out;
+  ASSERT_EQ(Z_STREAM_END, inflate(&stream, Z_FINISH));
+  EXPECT_EQ(std::string(out, out + stream.total_out), "0hello123hello\n");
+  for (unsigned char c : out) {
+    EXPECT_NE('x', c); // No x's from the first inflation window in out.
+  }
+
+  ASSERT_EQ(Z_OK, inflateEnd(&stream));
+}
+
+// Deflates `input` with an initialized `stream`. When `chunk_size` is non-zero,
+// input is fed in fixed-size chunks with Z_NO_FLUSH before Z_FINISH.
+static std::vector<uint8_t> DeflateWithStream(
+    z_stream* stream,
+    const std::vector<uint8_t>& input,
+    size_t chunk_size = 0) {
+  std::vector<uint8_t> out;
+  uint8_t buf[4096];
+
+  auto drain = [&](int flush) {
+    int ret;
+    do {
+      stream->next_out = buf;
+      stream->avail_out = sizeof(buf);
+      ret = deflate(stream, flush);
+      EXPECT_TRUE(ret == Z_OK || ret == Z_STREAM_END);
+      out.insert(out.end(), buf, buf + (sizeof(buf) - stream->avail_out));
+    } while (ret == Z_OK && (flush == Z_FINISH || stream->avail_in > 0));
+    return ret;
+  };
+
+  if (chunk_size > 0) {
+    for (size_t offset = 0; offset < input.size(); offset += chunk_size) {
+      size_t remaining = input.size() - offset;
+      stream->next_in = const_cast<Bytef*>(input.data() + offset);
+      stream->avail_in =
+          static_cast<uInt>(chunk_size < remaining ? chunk_size : remaining);
+      drain(Z_NO_FLUSH);
+    }
+    stream->next_in = Z_NULL;
+    stream->avail_in = 0;
+  } else {
+    stream->next_in = const_cast<Bytef*>(input.data());
+    stream->avail_in = static_cast<uInt>(input.size());
+  }
+
+  EXPECT_EQ(Z_STREAM_END, drain(Z_FINISH));
+  return out;
+}
+
+// Compresses `input` with a freshly initialized raw deflate stream.
+static std::vector<uint8_t> DeflateFresh(const std::vector<uint8_t>& input,
+                                         int level) {
+  z_stream stream = {};
+  EXPECT_EQ(Z_OK, deflateInit2(&stream, level, Z_DEFLATED, -MAX_WBITS, 8,
+                               Z_DEFAULT_STRATEGY));
+  std::vector<uint8_t> out = DeflateWithStream(&stream, input);
+  EXPECT_EQ(Z_OK, deflateEnd(&stream));
+  return out;
+}
+
+// Verify that a stream reused via deflateReset() produces the exact same bytes
+// as a freshly initialized stream. Under the 4-byte hash, insert_string() reads
+// one byte past the input at lookahead == MIN_MATCH, so stale bytes left past
+// the end of a shorter stream after deflateReset() would otherwise skew output.
+TEST(ZlibTest, DeflateResetStreamEquivalence) {
+  z_stream reused = {};
+  ASSERT_EQ(Z_OK, deflateInit2(&reused, 9, Z_DEFLATED, -MAX_WBITS, 8,
+                               Z_DEFAULT_STRATEGY));
+
+  // Prime the window with non-zero bytes from a longer stream so high_water
+  // advances well past the shorter inputs tested below.
+  std::vector<uint8_t> primer(4096);
+  for (size_t i = 0; i < primer.size(); ++i) {
+    primer[i] = static_cast<uint8_t>(0x5Au ^ (i * 31u + (i >> 4)));
+  }
+  DeflateWithStream(&reused, primer);
+
+  // Zero-filled inputs hash (0, 0, 0, window[len]) at the last position,
+  // exposing any unzeroed byte left behind in the window by the primer.
+  for (int level : {9, 6, 1}) {
+    for (size_t len : {size_t{261}, size_t{519}, size_t{1811}}) {
+      std::vector<uint8_t> input(len, 0);
+      ASSERT_EQ(Z_OK, deflateReset(&reused));
+      ASSERT_EQ(Z_OK, deflateParams(&reused, level, Z_DEFAULT_STRATEGY));
+      EXPECT_EQ(DeflateFresh(input, level), DeflateWithStream(&reused, input))
+          << "level=" << level << " len=" << len;
+    }
+  }
+
+  // Also check streamed multi-chunk inputs across varied data patterns and
+  // window-wrapping sizes after switching compression levels.
+  static constexpr struct {
+    int level;
+    size_t len;
+    size_t chunk_size;
+    uint8_t pattern_step;
+  } kCases[] = {
+      {6, 777, 137, 0},      // All-zero, small chunks.
+      {9, 1811, 251, 1},     // Repeating ramp, mid-size chunks.
+      {1, 2048, 313, 37},    // High-entropy stride, level 1.
+      {6, 35000, 4096, 13},  // Exceeds 32 KiB window to trigger slide_hash().
+      {9, 1024, 97, 0},      // Shorter zero-filled stream after a 35 KiB one.
+  };
+  for (const auto& tc : kCases) {
+    std::vector<uint8_t> input(tc.len);
+    for (size_t i = 0; i < tc.len; ++i) {
+      input[i] = tc.pattern_step
+                     ? static_cast<uint8_t>((i * tc.pattern_step) & 0xff)
+                     : 0;
+    }
+    ASSERT_EQ(Z_OK, deflateReset(&reused));
+    ASSERT_EQ(Z_OK, deflateParams(&reused, tc.level, Z_DEFAULT_STRATEGY));
+    EXPECT_EQ(DeflateFresh(input, tc.level),
+              DeflateWithStream(&reused, input, tc.chunk_size))
+        << "level=" << tc.level << " len=" << tc.len
+        << " chunk=" << tc.chunk_size;
+  }
+
+  ASSERT_EQ(Z_OK, deflateEnd(&reused));
+}
+
 // TODO(gustavoa): make these tests run standalone.
 #ifndef CMAKE_STANDALONE_UNITTESTS
 
@@ -1434,7 +1689,11 @@ static base::FilePath TestDataDir() {
 TEST(ZlibTest, ZipUnicodePathExtraSizeFilenameOverflow) {
   // This is based on components/test/data/unzip_service/bug953599.zip (added
   // in https://crrev.com/1004132), with the Unicode Path Extra Field's
-  // dataSize hex edited to four.
+  // dataSize hex edited to four. The 15 bytes left after that field form a
+  // record of their own (its dataSize at offset 0x75 hex edited to 11),
+  // because minizip rejects an extra field whose records overrun it. That
+  // record starts with 0xc8, the last byte of the name CRC, so a parser that
+  // ignores the short dataSize would find a matching CRC.
   base::FilePath zip_file = TestDataDir().AppendASCII("unicode_path_extra_overflow.zip");
   unzFile uzf = unzOpen(zip_file.AsUTF8Unsafe().c_str());
   ASSERT_NE(uzf, nullptr);

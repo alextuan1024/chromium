@@ -5,10 +5,11 @@
 package org.chromium.ui.base;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.doReturn;
-import static org.robolectric.Shadows.shadowOf;
 
-import android.webkit.MimeTypeMap;
+import android.content.ClipDescription;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -30,8 +31,7 @@ public class MimeTypeUtilsTest {
 
     @Test
     public void testGetMimeTypeFromUrlText() {
-        updateMockGurlSpec("file://file.html");
-        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("html", "text/html");
+        updateMockGurlSpec("file://file.txt");
         assertEquals(
                 "Expecting text mime type",
                 MimeTypeUtils.Type.TEXT,
@@ -41,7 +41,6 @@ public class MimeTypeUtilsTest {
     @Test
     public void testGetMimeTypeFromUrlImage() {
         updateMockGurlSpec("file://file.jpg");
-        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("jpg", "image/jpeg");
         assertEquals(
                 "Expecting image mime type",
                 MimeTypeUtils.Type.IMAGE,
@@ -51,7 +50,6 @@ public class MimeTypeUtilsTest {
     @Test
     public void testGetMimeTypeFromUrlAudio() {
         updateMockGurlSpec("file://file.mp3");
-        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("mp3", "audio/mpeg");
         assertEquals(
                 "Expecting audio mime type",
                 MimeTypeUtils.Type.AUDIO,
@@ -61,7 +59,6 @@ public class MimeTypeUtilsTest {
     @Test
     public void testGetMimeTypeFromUrlVideo() {
         updateMockGurlSpec("file://file.mp4");
-        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("mp4", "video/mp4");
         assertEquals(
                 "Expecting video mime type",
                 MimeTypeUtils.Type.VIDEO,
@@ -71,7 +68,6 @@ public class MimeTypeUtilsTest {
     @Test
     public void testGetMimeTypeFromUrlPDF() {
         updateMockGurlSpec("file://file.pdf");
-        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("pdf", "application/pdf");
         assertEquals(
                 "Expecting PDF mime type",
                 MimeTypeUtils.Type.PDF,
@@ -91,6 +87,60 @@ public class MimeTypeUtilsTest {
                 "Expecting unknown mime type for file with no extension",
                 MimeTypeUtils.Type.UNKNOWN,
                 MimeTypeUtils.getMimeTypeForUrl(mMockedUrl));
+    }
+
+    @Test
+    public void testClipDescriptionHasBookmarkContent() {
+        assertTrue(
+                MimeTypeUtils.clipDescriptionHasBookmarkContent(
+                        createDescription(
+                                MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_ITEM,
+                                ClipDescription.MIMETYPE_TEXT_INTENT,
+                                ClipDescription.MIMETYPE_TEXT_PLAIN)));
+        assertTrue(
+                MimeTypeUtils.clipDescriptionHasBookmarkContent(
+                        createDescription(MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_FOLDER)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkContent(
+                        createDescription(ClipDescription.MIMETYPE_TEXT_PLAIN)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkContent(
+                        createDescription(MimeTypeUtils.CHROME_MIMETYPE_TAB)));
+        assertFalse(MimeTypeUtils.clipDescriptionHasBookmarkContent(null));
+    }
+
+    @Test
+    public void testClipDescriptionHasBookmarkItem() {
+        assertTrue(
+                MimeTypeUtils.clipDescriptionHasBookmarkItem(
+                        createDescription(
+                                MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_ITEM,
+                                ClipDescription.MIMETYPE_TEXT_PLAIN)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkItem(
+                        createDescription(MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_FOLDER)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkItem(
+                        createDescription(ClipDescription.MIMETYPE_TEXT_PLAIN)));
+        assertFalse(MimeTypeUtils.clipDescriptionHasBookmarkItem(null));
+    }
+
+    @Test
+    public void testClipDescriptionHasBookmarkFolder() {
+        assertTrue(
+                MimeTypeUtils.clipDescriptionHasBookmarkFolder(
+                        createDescription(MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_FOLDER)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkFolder(
+                        createDescription(MimeTypeUtils.CHROME_MIMETYPE_BOOKMARK_ITEM)));
+        assertFalse(
+                MimeTypeUtils.clipDescriptionHasBookmarkFolder(
+                        createDescription(ClipDescription.MIMETYPE_TEXT_PLAIN)));
+        assertFalse(MimeTypeUtils.clipDescriptionHasBookmarkFolder(null));
+    }
+
+    private static ClipDescription createDescription(String... mimeTypes) {
+        return new ClipDescription(/* label= */ null, mimeTypes);
     }
 
     private void updateMockGurlSpec(String spec) {

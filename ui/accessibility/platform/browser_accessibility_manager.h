@@ -30,7 +30,6 @@
 #include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/ax_node_position.h"
 #include "ui/accessibility/ax_range.h"
-#include "ui/accessibility/ax_serializable_tree.h"
 #include "ui/accessibility/ax_tree.h"
 #include "ui/accessibility/ax_tree_manager.h"
 #include "ui/accessibility/ax_tree_observer.h"
@@ -292,7 +291,8 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
 
   // Called when the renderer process has notified us of tree changes. Returns
   // false in fatal-error conditions, in which case the caller should destroy
-  // the manager.
+  // the manager. Note: `details.updates` entries may be moved out during
+  // dispatch.
   virtual bool OnAccessibilityEvents(AXUpdatesAndEvents& details);
 
   // Allows derived classes to do event pre-processing
@@ -430,10 +430,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
 
   float device_scale_factor() const;
 
-  AXSerializableTree* ax_serializable_tree() const {
-    return static_cast<AXSerializableTree*>(ax_tree());
-  }
-
   // AXTreeObserver implementation.
   void OnNodeCreated(AXTree* tree, AXNode* node) override;
   void OnNodeReparented(AXTree* tree, AXNode* node) override;
@@ -570,6 +566,9 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
 
   virtual std::unique_ptr<BrowserAccessibility> CreateBrowserAccessibility(
       AXNode* node);
+
+  virtual AXActionData CreateSetSelectionActionData(
+      const BrowserAccessibility::AXRange& range) const;
 
   // An object that can retrieve information or perform actions on our behalf,
   // based on which layer this code is running on, Web vs. Views.

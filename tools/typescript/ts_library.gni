@@ -16,6 +16,7 @@ template("ts_library") {
                              "tsconfig_base",
                              "path_mappings_file",
                              "manifest_excludes",
+                             "metadata",
                              "testonly",
                              "visibility",
                            ])
@@ -78,7 +79,16 @@ template("ts_library") {
     ]
 
     if (defined(in_files)) {
-      args += [ "--in_files" ] + in_files
+      # Pass via a response file to stay under the Windows command line limit.
+      if (host_os == "win") {
+        response_file_contents = in_files
+        args += [
+          "--in_files_file",
+          "{{response_file_name}}",
+        ]
+      } else {
+        args += [ "--in_files" ] + in_files
+      }
     }
 
     if (defined(path_mappings_file)) {
@@ -131,6 +141,10 @@ template("ts_library") {
 
     if (defined(invoker.enable_source_maps) && invoker.enable_source_maps) {
       args += [ "--enable_source_maps" ]
+    }
+
+    if (defined(invoker.map_root_dir_paths) && invoker.map_root_dir_paths) {
+      args += [ "--map_root_dir_paths" ]
     }
 
     if (defined(extra_deps)) {

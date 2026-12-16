@@ -29,6 +29,14 @@ which is the source of truth for their types. To add or change a `goog:` command
 or event, edit the CDDL and regenerate the TypeScript and Zod definitions as
 described in [Update CDDL types](#update-cddl-types).
 
+The `goog:` fields that extend standard WebDriver BiDi types (for example the
+`goog:` fields of `storage.setCookie` and `network.Cookie`) are described in the
+same file, as `goog_<module>.<Type>` maps that start with the extended
+`<module>.<Type>` (e.g. `goog_browser.CreateUserContextParameters` extending
+`browser.CreateUserContextParameters`). Parse command parameters with the
+generated `goog:` schema to validate these fields and keep them in the parsed
+parameters.
+
 In addition to [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/) it has:
 
 ### Command `goog:cdp.sendCommand`
@@ -65,6 +73,59 @@ top-level browsing context. The command implements the specification draft
 - The value of a relation property in `properties`, for example `labelledby`, is
   the space-separated list of the shared IDs of the related DOM nodes.
 
+### Module `goog:webmcp`
+
+The module exposes the [WebMCP](https://webmachinelearning.github.io/webmcp)
+tools that documents register, on top of the CDP `WebMCP` domain. It is a proof
+of concept of the `webmcp` module in a draft of the WebMCP specification, with
+the same shapes and the `goog:` prefix. `src/protocol/goog.cddl` defines the
+types.
+
+A browsing context is a WebDriver BiDi
+[navigable](https://html.spec.whatwg.org/#navigable): a tab's top-level frame,
+or an iframe. Its ID is the DevTools frame ID, which in Chromium identifies a
+`FrameTreeNode`. Unlike a `RenderFrameHost`, a `Document` or a `DOMWindow`, it
+stays the same when the frame navigates. Tools belong to the browsing context of
+the document that registered them.
+
+- Command `goog:webmcp.getTools` returns the tools registered in `context` and
+  its descendant browsing contexts (iframes, at any depth). The tools are
+  ordered by browsing context in tree order, and by registration within a
+  browsing context.
+- Command `goog:webmcp.invokeTool` starts an invocation of the tool `tool` in
+  `context` with `input`, and returns its `invocation` ID. It does not wait for
+  the result.
+- Command `goog:webmcp.cancelInvocation` cancels the pending invocation
+  `invocation` in `context`.
+- Events `goog:webmcp.toolsAdded` and `goog:webmcp.toolsRemoved` report tools
+  registered and unregistered in a browsing context.
+- Events `goog:webmcp.toolInvoked` and `goog:webmcp.toolResponded` report the
+  start and the result of an invocation, whoever started it. `output` is
+  untrusted content of the page.
+
+Notes and limitations:
+
+- The mapper enables the CDP `WebMCP` domain on a target the first time a client
+  subscribes to `goog:webmcp` for it, or runs a `goog:webmcp` command for it.
+  Enabling the domain makes CDP report ("replay") the tools that are already
+  registered, as `WebMCP.toolsAdded` events. The mapper keeps these tools for
+  `goog:webmcp.getTools`, but does not emit `goog:webmcp.toolsAdded` events for
+  them, since they were not just added. Subscribe first, then get the tools.
+- `goog:webmcp.toolInvoked` is only emitted for registered tools. Invoking a
+  tool that is not registered only emits `goog:webmcp.toolResponded` with
+  status `error`.
+- Tools that a same-process iframe registered before the mapper enabled the CDP
+  `WebMCP` domain are missing, because `WebMCP.enable` replays only the tools of
+  the target's root frame.
+- When a document goes away (navigation, iframe removal), its tools are dropped
+  without `goog:webmcp.toolsRemoved` events. A document restored from the
+  back/forward cache doesn't get its tools back.
+- An unknown `tool` or `invocation` causes an `invalid argument` error, and an
+  unknown or closed `context` a `no such frame` error. A browser without the
+  CDP `WebMCP` domain causes an `unsupported operation` error. With the WebMCP
+  feature disabled, there are no tools, so invoking one causes an
+  `invalid argument` error.
+
 ### Events `goog:cdp`
 
 The event `goog:cdp.<CDP Event Name>` contains a CDP event.
@@ -75,8 +136,10 @@ The event `goog:cdp.<CDP Event Name>` contains a CDP event.
 per the proposal
 [WICG/agentic-webdriver-bidi](https://github.com/WICG/agentic-webdriver-bidi).
 
-- A restricted session starts with an empty ACL. Only `goog:session.setAcl`
-  changes the ACL.
+- A restricted session starts without access grants.
+  `goog:session.requestAccess` and `goog:session.revokeAccess` change them.
+  BiDi Mapper removes grants when the embedder lowers access or a top-level
+  navigable closes (see Event `goog:session.changed`).
 - A restricted session cannot use `acceptInsecureCerts: true`,
   `unhandledPromptBehavior`, `'goog:prerenderingDisabled': true`, or
   `'goog:disableNetworkDurableMessages': true`. Requesting them in
@@ -91,33 +154,80 @@ per the proposal
 - Before `session.new`, all commands except `session.new` and `session.status`
   fail with `invalid session id`.
 
-### Command `goog:session.setAcl`
+### Commands `goog:session.requestAccess` and `goog:session.revokeAccess`
 
-The command requests or retracts access for a restricted session. It takes
-the full desired access control list (ACL) in `acl` and an optional `reason`,
-and returns the ACL now in effect. In a standard (non-restricted) session, the
-command fails with `unsupported operation`. The command implements the proposal
+`goog:session.requestAccess` adds access grants to a restricted session, and
+`goog:session.revokeAccess` removes them, per the proposal
+[WICG/agentic-webdriver-bidi](https://github.com/WICG/agentic-webdriver-bidi).
+In a standard (non-restricted) session, both commands fail with
+`unsupported operation`.
+
+- `goog:session.requestAccess` takes a non-empty list of `grants`, each with
+  `commands`, `events`, and an optional `context`, and an optional `reason`. It
+  returns the new grants with all their fields, including the `grant` ID, one
+  per item, in the same order.
+- A grant with a top-level navigable in `context` allows its commands and events
+  in that navigable and its child navigables. A grant without `context` (or
+  with `context: null`) allows only commands without a navigable target, such as
+  `browsingContext.create`. `browsingContext.getTree` fits both: without `root`
+  it needs a grant without `context`, and with `root` a grant for the navigable
+  of `root`.
+- Supported events are `browsingContext.contextCreated`,
+  `browsingContext.contextDestroyed`, `browsingContext.fragmentNavigated`,
+  `browsingContext.historyUpdated`, `browsingContext.navigationCommitted`,
+  `browsingContext.userPromptClosed`, `browsingContext.userPromptOpened`,
+  `log.entryAdded` and the `goog:webmcp` events. All of them need a grant for a
+  navigable.
+- The request is all-or-nothing: an item without commands and events, with an
+  unsupported command or event, out of the scope of its `context`, or with an
+  unknown or non-top-level `context` fails the request and adds no grants.
+- Without an embedder `aclHandler`, every valid request is granted. With an
+  `aclHandler` passed to `runMapperInstance`, the mapper sends it the highest
+  access level (`read` or `write`) that the request needs in each navigable.
+  If the embedder refuses, the request fails with `unsupported operation` and
+  adds no grants. Requests without a navigable are not sent to the embedder.
+- The embedder can lower the access level of a navigable (`none`, `read` or
+  `write`). The mapper removes the grants that need a higher level and emits
+  `goog:session.changed`.
+- `goog:session.revokeAccess` takes a non-empty list of grant IDs and ignores
+  unknown IDs. A command or event stays allowed while another grant contains
+  it.
+- `session.subscribe` and `session.unsubscribe` need no grant. Clients can
+  subscribe to any event, but get only the events the grants allow when the
+  event is sent. Events are not buffered in restricted sessions (buffer size is
+  0).
+
+### Event `goog:session.changed`
+
+Sent when the browser changes the grants of a restricted session, per the
+proposal
 [WICG/agentic-webdriver-bidi](https://github.com/WICG/agentic-webdriver-bidi).
 
-- The client sends the full desired ACL, not a diff, so the call is idempotent.
-- `reason` tells the user why the access is needed. It is untrusted
-  client text.
-- Unsupported commands and events, and unknown or non-top-level navigables,
-  are dropped. The rest becomes the session ACL and is returned.
-- `events` lists the events the session gets. Supported events are
-  `browsingContext.contextCreated`, `browsingContext.contextDestroyed`,
-  `browsingContext.fragmentNavigated`, `browsingContext.historyUpdated`,
-  `browsingContext.navigationCommitted`, `browsingContext.userPromptClosed`,
-  `browsingContext.userPromptOpened` and `log.entryAdded`. Events without a
-  navigable need a `default` grant.
-- `session.subscribe` and `session.unsubscribe` need no grant. Clients can
-  subscribe to any event, but get only the events the ACL allows when the event
-  is sent. Events are not buffered in restricted sessions (buffer size is 0).
-- If the browser refuses part of the request, the result lists the refused
-  entries in `denied`, with an optional `reason`. Until the browser can decide
-  on requests, every request is allowed as is.
-- `goog:session.setAcl` commands are processed one at a time, in order. Other
-  commands don't wait for them and are checked against the ACL in effect.
+- Parameters contain all `grants` of the session and an optional `reason`
+  string from the browser.
+- Always delivered to restricted sessions without `session.subscribe` and
+  regardless of the grants. Subscribing to `goog:session.changed` via
+  `session.subscribe` fails with `invalid argument`.
+- Sent when the embedder lowers the access of a navigable and grants are
+  removed, with the `reason` from the embedder.
+- Sent when a top-level navigable with grants closes, after its
+  `browsingContext.contextDestroyed`, with
+  `reason: "The browsing context was closed."`. Closing removes the grants of
+  the navigable and fails its pending `goog:session.requestAccess` calls.
+
+### Field `goog:useSandboxWorld`
+
+`script.evaluate` and `script.callFunction` accept an optional boolean
+`goog:useSandboxWorld` parameter in restricted sessions:
+
+- When `goog:useSandboxWorld` is `true` in a restricted session, `target.sandbox`
+  must be a non-empty string, and the mapper creates a Blink `SandboxWorld`
+  (`Page.createIsolatedWorld` with `sandboxWorld: true`) instead of a regular
+  isolated world.
+- In restricted sessions, `script.evaluate` and `script.callFunction` require
+  `read` access when `goog:useSandboxWorld` is `true`, and `write` access
+  otherwise.
+- In unrestricted sessions, valid `goog:useSandboxWorld` values are ignored.
 
 ### Field `goog:channel`
 
@@ -250,11 +360,11 @@ Run the server:
 ./tools/run_bidi_server.py --gen-dir ../../out/Default/gen/third_party/chromium-bidi
 ```
 
-By default, the server runs on port `8080`. Use the `PORT=` environment variable or `--port=` argument to run it on another port:
+By default, the server runs on port `8290`. Blink web tests do not use this port. Use the `PORT=` environment variable or `--port=` argument to run it on another port:
 
 ```sh
-PORT=8081 ./tools/run_bidi_server.py --gen-dir ../../out/Default/gen/third_party/chromium-bidi
-./tools/run_bidi_server.py --gen-dir ../../out/Default/gen/third_party/chromium-bidi --port=8081
+PORT=8291 ./tools/run_bidi_server.py --gen-dir ../../out/Default/gen/third_party/chromium-bidi
+./tools/run_bidi_server.py --gen-dir ../../out/Default/gen/third_party/chromium-bidi --port=8291
 ```
 
 ## Running
@@ -386,10 +496,10 @@ Run a specific test using the `-k` filter:
 ../../out/Default/bin/run_webdriver_bidi_e2e_tests -- -k <TestName>
 ```
 
-Use the `PORT` environment variable to connect to another port:
+By default, the tests start the server on port `8290`. Use the `PORT` environment variable to use another port:
 
 ```sh
-PORT=8081 ../../out/Default/bin/run_webdriver_bidi_e2e_tests
+PORT=8291 ../../out/Default/bin/run_webdriver_bidi_e2e_tests
 ```
 
 Use `HEADLESS` to run the tests in headless (new or old) or headful modes.
@@ -458,6 +568,10 @@ There are 2 main components:
 
 1. ChromeDriver (C++ server), which hosts the WebDriver BiDi WebSocket and HTTP endpoints and manages browser instances.
 2. Front-end BiDi Mapper in `src/bidiMapper` (bundled into `mapperTab.js`). It runs inside the browser, receives BiDi commands from ChromeDriver, and translates them to CDP commands.
+
+### Embedding Mapper
+
+Mapper can also be embedded directly in JavaScript/TypeScript hosts (such as Puppeteer or Playwright) via `BidiMapper.BidiServer`. See [docs/embedding.md](docs/embedding.md) for the required transports and setup details.
 
 ## Contributing
 

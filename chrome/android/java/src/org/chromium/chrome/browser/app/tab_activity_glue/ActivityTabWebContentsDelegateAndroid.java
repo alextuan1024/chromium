@@ -73,7 +73,6 @@ import org.chromium.chrome.browser.util.WindowFeatures;
 import org.chromium.components.embedder_support.contextmenu.ContextMenuUtils;
 import org.chromium.components.embedder_support.delegate.WebContentsDelegateAndroid.ImmersivePlaybackConfirmationCallback;
 import org.chromium.components.messages.MessageDispatcherProvider;
-import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.ImmersivePlaybackConfirmationStatus;
 import org.chromium.content_public.browser.ImmersiveProjectionType;
 import org.chromium.content_public.browser.ImmersiveStereoMode;
@@ -371,12 +370,8 @@ public class ActivityTabWebContentsDelegateAndroid extends TabWebContentsDelegat
                         /* notify= */ TabGroupMergeNotificationType.DONT_NOTIFY);
                 if (mChromeActivityNativeDelegate != null) {
                     assert Objects.equals(newTab.getTabGroupId(), sourceTab.getTabGroupId());
-                    assert tabModel.getTabsInGroup(
-                                    TabGroupId.fromOptionalToken(newTab.getTabGroupId()))
-                            .contains(sourceTab);
-                    assert tabModel.getTabsInGroup(
-                                    TabGroupId.fromOptionalToken(sourceTab.getTabGroupId()))
-                            .contains(newTab);
+                    assert tabModel.getTabsInGroup(newTab.getTabGroupId()).contains(sourceTab);
+                    assert tabModel.getTabsInGroup(sourceTab.getTabGroupId()).contains(newTab);
                 }
             }
         }
@@ -675,6 +670,14 @@ public class ActivityTabWebContentsDelegateAndroid extends TabWebContentsDelegat
             boolean prefersNavigationBar,
             boolean prefersStatusBar,
             long displayId) {
+        // Called when the renderer reports a fullscreen state or option change (not a request to
+        // enter fullscreen). Forwarded only so option updates (e.g. navigationUI) take effect
+        // while this tab is already in fullscreen. If the renderer reports that it entered
+        // fullscreen after the browser has already exited, this must not re-enter fullscreen
+        // (crbug.com/1320538). Both checks are needed: in browser immersive mode the window stays
+        // in persistent fullscreen after tab fullscreen ends, and during a move to another
+        // display the tab is fullscreen natively before the window is.
+        if (!isFullscreen() || !isFullscreenForTabOrPending()) return;
         if (mExclusiveAccessManager != null) {
             mExclusiveAccessManager.enterFullscreenModeForTab(
                     renderFrameHost,

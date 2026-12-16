@@ -4,25 +4,28 @@
 
 #import "ios/chrome/browser/intelligence/bwg/test/gemini_actuation_worklog_app_interface.h"
 
+#import <memory>
+#import <optional>
 #import <vector>
 
 #import "base/functional/bind.h"
-#import "base/functional/callback_helpers.h"
+#import "base/memory/weak_ptr.h"
 #import "base/no_destructor.h"
 #import "base/strings/sys_string_conversions.h"
-#import "base/task/sequenced_task_runner.h"
 #import "base/test/ios/wait_util.h"
 #import "components/actor/core/task_source_info.h"
-#import "components/optimization_guide/proto/features/actions_data.pb.h"
 #import "components/password_manager/core/browser/actor_login/actor_login_types.h"
 #import "ios/chrome/browser/intelligence/actor/coordinator/actuation_worklog_coordinator.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_service.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_service_factory.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_task_intervention_delegate.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_task_options.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_types.h"
+#import "ios/chrome/browser/intelligence/actor/public/enterprise_policy_checker.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/actor_form_suggestion.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actuation_worklog_view_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/test/gemini_actuation_worklog_test_helper.h"
+#import "ios/chrome/browser/intelligence/bwg/ui/gemini_container_view_controller.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
@@ -34,6 +37,26 @@ namespace {
 std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
   static base::NoDestructor<std::vector<actor::ActorTaskId>> task_ids;
   return *task_ids;
+}
+
+// Returns storage for the opt-out policy checker used by worklog EG test tasks.
+// Reset in `stopActuationWorklogCoordinatorOnMinimalUI` so `WeakPtrFactory`
+// state does not outlive test runs.
+std::unique_ptr<actor::NullEnterprisePolicyChecker>& GetPolicyCheckerStorage() {
+  static base::NoDestructor<std::unique_ptr<actor::NullEnterprisePolicyChecker>>
+      policy_checker;
+  return *policy_checker;
+}
+
+// Returns a weak pointer to the opt-out policy checker for worklog EG tests.
+base::WeakPtr<actor::EnterprisePolicyChecker> GetPolicyChecker() {
+  std::unique_ptr<actor::NullEnterprisePolicyChecker>& policy_checker =
+      GetPolicyCheckerStorage();
+  if (!policy_checker) {
+    policy_checker = std::make_unique<actor::NullEnterprisePolicyChecker>();
+  }
+
+  return policy_checker->GetWeakPtr();
 }
 
 }  // namespace
@@ -56,9 +79,17 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
   [coordinator start];
 
   ActuationWorklogViewController* viewController = coordinator.viewController;
-  viewController.displayMode = ActuationWorklogDisplayModeCompact;
-  viewController.modalPresentationStyle = UIModalPresentationFullScreen;
-  [coordinator.baseViewController presentViewController:viewController
+  // Hosts the worklog and its intervention like the Gemini floaty does.
+  GeminiContainerViewController* containerViewController =
+      [[GeminiContainerViewController alloc]
+          initWithWorklogViewController:viewController
+             interventionViewController:coordinator.interventionViewController];
+  [containerViewController
+      setWorklogDisplayMode:ActuationWorklogDisplayModeCompact];
+  [containerViewController setActuationActive:YES];
+  containerViewController.modalPresentationStyle =
+      UIModalPresentationFullScreen;
+  [coordinator.baseViewController presentViewController:containerViewController
                                                animated:NO
                                              completion:nil];
 }
@@ -80,16 +111,11 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
     }
   }
   GetCreatedTaskIds().clear();
+  GetPolicyCheckerStorage().reset();
 }
 
 + (void)stopObservingWorklogTask {
   [[GeminiActuationWorklogAppInterface sharedWorklogHelper] stopObservingTask];
-}
-
-+ (void)setWorklogDisplayModeExpanded {
-  [GeminiActuationWorklogAppInterface sharedWorklogHelper]
-      .coordinator.viewController.displayMode =
-      ActuationWorklogDisplayModeExpanded;
 }
 
 + (BOOL)hasActiveTask {
@@ -121,36 +147,34 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
 
 + (void)startWorklogTaskWithCredentialSuggestions:(NSArray<NSString*>*)usernames
                                 completionHandler:(void (^)(NSString* username))
-                                                      completionHandler
-                                       nextAction:(NSData*)nextActionProto {
+                                                      completionHandler {
   ProfileIOS* profile = chrome_test_util::GetOriginalProfile();
   actor::ActorService* actorService =
       actor::ActorServiceFactory::GetForProfile(profile);
   CHECK(actorService);
 
+  NSMutableArray<NSNumber*>* taskCreatedResults = [NSMutableArray array];
   actor::ActorTaskId taskID = actorService->CreateTask(
-      "Test Task",
-      actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kTest,
-                            /*id=*/std::nullopt),
-      /*allow_incognito_web_states=*/false);
+      actor::ActorTaskOptions(
+          "Test Task",
+          actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kTest),
+          GetPolicyChecker()),
+      base::BindOnce([](NSMutableArray<NSNumber*>* results, actor::ActorTaskId,
+                        bool success) { [results addObject:@(success)]; },
+                     taskCreatedResults));
   GetCreatedTaskIds().push_back(taskID);
 
   GeminiActuationWorklogTestHelper* worklogHelper =
       [GeminiActuationWorklogAppInterface sharedWorklogHelper];
   [worklogHelper startObservingTaskWithID:taskID actorService:actorService];
 
-  // Wait for the asynchronous task observer registration snapshot (which pushes
-  // the initial "Task started" item) to be delivered on this sequence before
-  // requesting the suggestion intervention.
-  __block BOOL snapshotDelivered = NO;
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(^{
-        snapshotDelivered = YES;
-      }));
+  // Wait for task creation to finish; the observer's registration snapshot is
+  // posted before the creation callback, so it has already been delivered.
   CHECK(base::test::ios::WaitUntilConditionOrTimeout(
       base::test::ios::kWaitForActionTimeout, ^bool {
-        return snapshotDelivered;
+        return taskCreatedResults.count > 0;
       }));
+  CHECK(taskCreatedResults.firstObject.boolValue);
 
   NSMutableArray<ActorFormSuggestion*>* suggestions = [NSMutableArray array];
   int64_t IDCounter = 1;
@@ -165,20 +189,15 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
         addObject:[[ActorFormSuggestion alloc] initWithCredential:credential]];
   }
 
-  base::WeakPtr<actor::ActorService> weakActorService =
-      actorService->GetWeakPtr();
   [worklogHelper.interventionDelegate
                   actorTask:taskID
       selectFromSuggestions:suggestions
-          completionHandler:^(ActorFormSuggestion* selectedSuggestion,
-                              BOOL shouldStorePermission) {
-            [GeminiActuationWorklogAppInterface
-                handleSelectedSuggestion:selectedSuggestion
-                                 forTask:taskID
-                            actorService:weakActorService.get()
-                       completionHandler:completionHandler
-                              nextAction:nextActionProto];
-          }];
+                   callback:^(actor::InterventionDelegateResult<
+                              actor::SuggestionSelection> result) {
+                     [GeminiActuationWorklogAppInterface
+                         handleSelectedSuggestion:result.value().suggestion
+                                completionHandler:completionHandler];
+                   }];
 }
 
 #pragma mark - Private
@@ -195,15 +214,9 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
 }
 
 // Helper method that invokes `completion` with the username from
-// `selectedSuggestion` (or `nil` if no credential was selected). If a
-// credential was selected and both `nextActionProto` and `actorService` are
-// non-nil, executes the serialized `Action` in `nextActionProto` on
-// `actorService` for `taskID`.
+// `selectedSuggestion` (or `nil` if no credential was selected).
 + (void)handleSelectedSuggestion:(ActorFormSuggestion*)selectedSuggestion
-                         forTask:(actor::ActorTaskId)taskID
-                    actorService:(actor::ActorService*)actorService
-               completionHandler:(void (^)(NSString* username))completion
-                      nextAction:(NSData*)nextActionProto {
+               completionHandler:(void (^)(NSString* username))completion {
   NSString* username = nil;
   if (selectedSuggestion && selectedSuggestion.credential) {
     username =
@@ -211,14 +224,6 @@ std::vector<actor::ActorTaskId>& GetCreatedTaskIds() {
   }
   if (completion) {
     completion(username);
-  }
-  if (username && nextActionProto && actorService) {
-    optimization_guide::proto::Action action;
-    CHECK(action.ParseFromArray([nextActionProto bytes],
-                                [nextActionProto length]));
-    actorService->PerformActions(taskID, {action}, "Next step",
-                                 /*added_writable_mainframe_origins=*/{},
-                                 base::DoNothing());
   }
 }
 

@@ -45,6 +45,14 @@ public class UiAndroidFeatureList {
             newMutableFlagWithSafeDefault(
                     UiAndroidFeatures.CHECK_LOCAL_NETWORK_PERMISSION_REVOKED_COMPAT, true);
 
+    public static final MutableFlagWithSafeDefault sClankStartupOptimizationsUiAndroid =
+            newMutableFlagWithSafeDefault(
+                    UiAndroidFeatures.CLANK_STARTUP_OPTIMIZATIONS_UI_ANDROID, false);
+
+    public static final MutableFlagWithSafeDefault sDropDataProviderOwnershipCheck =
+            newMutableFlagWithSafeDefault(
+                    UiAndroidFeatures.DROP_DATA_PROVIDER_OWNERSHIP_CHECK, true);
+
     public static final MutableFlagWithSafeDefault sPointerLockMouseDensityCompensation =
             newMutableFlagWithSafeDefault(
                     UiAndroidFeatures.POINTER_LOCK_MOUSE_DENSITY_COMPENSATION, true);
@@ -55,7 +63,7 @@ public class UiAndroidFeatureList {
     public static final CachedFlag sAndroidUseDisplayTopology =
             newCachedFlag(
                     UiAndroidFeatures.ANDROID_USE_DISPLAY_TOPOLOGY,
-                    /* defaultValue= */ false,
+                    /* defaultValue= */ true,
                     /* defaultValueInTests= */ true);
 
     public static final CachedFlag sConnectedDisplayDensityDebugLogs =

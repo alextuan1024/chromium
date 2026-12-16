@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/function_ref.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "build/build_config.h"
@@ -196,9 +197,6 @@ void RemoveAllBookmarks(BookmarkModel* model,
 // by the user.
 bool IsBookmarkedByUser(BookmarkModel* model, const GURL& url);
 
-// Returns the node with `id`, or NULL if there is no node with `id`.
-const BookmarkNode* GetBookmarkNodeByID(const BookmarkModel* model, int64_t id);
-
 // Returns true if `node` is a descendant of `root`.
 bool IsDescendantOf(const BookmarkNode* node, const BookmarkNode* root);
 
@@ -212,6 +210,20 @@ bool HasDescendantsOf(
 // opportunity to suggest contextually relevant folders.
 const BookmarkNode* GetParentForNewNodes(BookmarkModel* model,
                                          const GURL& url = GURL());
+
+// Updates `title` so that (`url`, `title`) is unique among the direct children
+// exposed by `get_child` (of count `child_count`). `title` must be non-null,
+// and `get_child` must return non-null nodes.
+void MakeTitleUnique(size_t child_count,
+                     base::FunctionRef<const BookmarkNode*(size_t)> get_child,
+                     const GURL& url,
+                     std::u16string* title);
+
+// Convenience overload for a single parent `BookmarkNode`. Both `parent` and
+// `title` must be non-null.
+void MakeTitleUnique(const BookmarkNode* parent,
+                     const GURL& url,
+                     std::u16string* title);
 
 // This pruning keeps visible, non-managed folder nodes.
 bool PruneFoldersForDisplay(const BookmarkModel* model,

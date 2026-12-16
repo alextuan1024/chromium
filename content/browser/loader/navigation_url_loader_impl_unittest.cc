@@ -5,18 +5,28 @@
 #include "content/browser/loader/navigation_url_loader_impl.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/strings/stringprintf.h"
+#include "base/synchronization/lock.h"
+#include "base/test/bind.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "components/ukm/test_ukm_recorder.h"
+#include "components/variations/net/variations_http_headers.h"
+#include "components/variations/variations.mojom.h"
+#include "components/variations/variations_client.h"
 #include "content/browser/loader/navigation_loader_interceptor.h"
 #include "content/browser/loader/navigation_url_loader.h"
 #include "content/browser/renderer_host/document_associated_data.h"
@@ -30,6 +40,7 @@
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/navigation_ui_data.h"
 #include "content/public/browser/storage_partition.h"
+#include "content/public/browser/url_loader_throttles.h"
 #include "content/public/common/buildflags.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
@@ -41,14 +52,22 @@
 #include "content/public/test/test_utils.h"
 #include "content/test/test_navigation_url_loader_delegate.h"
 #include "content/test/test_web_contents.h"
+#include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/system/data_pipe.h"
 #include "net/base/load_flags.h"
 #include "net/base/mock_network_change_notifier.h"
 #include "net/base/net_errors.h"
+#include "net/cookies/site_for_cookies.h"
+#include "net/http/http_request_headers.h"
+#include "net/http/http_response_headers.h"
 #include "net/proxy_resolution/configured_proxy_resolution_service.h"
 #include "net/storage_access_api/status.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "net/test/embedded_test_server/http_request.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "net/url_request/redirect_info.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_builder.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
@@ -56,23 +75,30 @@
 #include "services/network/pervasive_resources/shared_resource_checker.h"
 #include "services/network/public/cpp/cors/origin_access_list.h"
 #include "services/network/public/cpp/features.h"
+#include "services/network/public/cpp/http_request_headers_update_params.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy.h"
+#include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/single_request_url_loader_factory.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
+#include "services/network/public/mojom/accept_ch_frame_observer.mojom.h"
 #include "services/network/public/mojom/early_hints.mojom.h"
 #include "services/network/public/mojom/fetch_api.mojom.h"
 #include "services/network/public/mojom/link_header.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
+#include "services/network/public/mojom/web_client_hints_types.mojom-shared.h"
 #include "services/network/resource_scheduler/resource_scheduler_client.h"
 #include "services/network/test/url_loader_context_for_tests.h"
 #include "services/network/url_loader.h"
 #include "services/network/url_request_context_owner.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/loader/url_loader_throttle.h"
 #include "third_party/blink/public/common/navigation/navigation_params.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/loader/mixed_content.mojom.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 #if BUILDFLAG(ENABLE_PLUGINS)
 #include "content/public/browser/plugin_service.h"
@@ -82,16 +108,32 @@ namespace content {
 
 using testing::Optional;
 
+namespace {
+class TestAcceptCHFrameInterceptor;
+}  // namespace
+
 class NavigationURLLoaderImplTest : public testing::Test {
  public:
   NavigationURLLoaderImplTest()
+      : NavigationURLLoaderImplTest(
+            BrowserTaskEnvironment::TimeSource::SYSTEM_TIME) {}
+
+ protected:
+  // Tests in this suite talk to real background test servers on separate
+  // threads. Using real time by default prevents simulated clocks from
+  // auto-advancing and prematurely firing navigation timeouts while the main
+  // thread waits for server responses.
+  explicit NavigationURLLoaderImplTest(
+      BrowserTaskEnvironment::TimeSource time_source)
       : task_environment_(std::make_unique<BrowserTaskEnvironment>(
             base::test::TaskEnvironment::MainThreadType::IO,
-            content::BrowserTaskEnvironment::TimeSource::MOCK_TIME)),
+            time_source)),
         network_change_notifier_(
             net::test::MockNetworkChangeNotifier::Create()) {
     browser_context_ = std::make_unique<TestBrowserContext>();
     http_test_server_.AddDefaultHandlers(
+        base::FilePath(FILE_PATH_LITERAL("content/test/data")));
+    dummy_navigation_server_.AddDefaultHandlers(
         base::FilePath(FILE_PATH_LITERAL("content/test/data")));
 
 #if BUILDFLAG(ENABLE_PLUGINS)
@@ -99,6 +141,7 @@ class NavigationURLLoaderImplTest : public testing::Test {
 #endif
   }
 
+ public:
   ~NavigationURLLoaderImplTest() override {
     browser_context_.reset();
     // Reset the BrowserTaskEnvironment to force destruction of the local
@@ -145,12 +188,18 @@ class NavigationURLLoaderImplTest : public testing::Test {
           std::nullopt,
       std::optional<url::Origin> initiator_origin = std::nullopt) {
     // NavigationURLLoader assumes that the corresponding FrameTreeNode has an
-    // associated NavigationRequest.
+    // associated NavigationRequest. Use a hanging local URL rather than an
+    // external domain so the background loader does not fail with DNS
+    // resolution error and clear `FrameTreeNode::navigation_request()` while
+    // the test runs nested message loops.
     // NOTE: This also creates and starts another `NavigationURLLoaderImpl`
     // (`NavigationRequest::loader_`) but it's not the `NavigationURLLoaderImpl`
     // being tested (=the return value of this method).
+    if (!dummy_navigation_server_.Started()) {
+      EXPECT_TRUE(dummy_navigation_server_.Start());
+    }
     pending_navigation_ = NavigationSimulator::CreateBrowserInitiated(
-        GURL("https://example.com"), web_contents_.get());
+        dummy_navigation_server_.GetURL("/hung"), web_contents_.get());
     pending_navigation_->Start();
 
     blink::mojom::BeginNavigationParamsPtr begin_params =
@@ -308,6 +357,20 @@ class NavigationURLLoaderImplTest : public testing::Test {
   }
 
  protected:
+  // A started loader whose only interceptor is a
+  // `TestAcceptCHFrameInterceptor`.
+  struct AcceptCHFrameTestLoader {
+    std::unique_ptr<NavigationURLLoaderImpl> loader;
+    // Owned by `loader`.
+    raw_ptr<TestAcceptCHFrameInterceptor> interceptor;
+  };
+
+  // Creates and starts a loader for `url` with a `TestAcceptCHFrameInterceptor`
+  // and waits until the interceptor has received the first request.
+  AcceptCHFrameTestLoader StartAcceptCHFrameTestLoaderAndWaitForRequest(
+      const GURL& url,
+      TestNavigationURLLoaderDelegate* delegate);
+
   void SetupClientHintsControllerDelegate(
       const std::vector<network::mojom::WebClientHintsType>& client_hints) {
     blink::UserAgentMetadata ua_metadata;
@@ -325,6 +388,7 @@ class NavigationURLLoaderImplTest : public testing::Test {
       client_hints_controller_delegate_;
   std::unique_ptr<TestBrowserContext> browser_context_;
   net::EmbeddedTestServer http_test_server_;
+  net::EmbeddedTestServer dummy_navigation_server_;
   std::unique_ptr<RenderViewHostTestEnabler> rvh_test_enabler_;
   std::unique_ptr<TestWebContents> web_contents_;
   // NavigationURLLoaderImpl relies on the existence of the
@@ -868,12 +932,339 @@ class TestDoubleRedirectInterceptor final : public NavigationLoaderInterceptor {
   mojo::Remote<network::mojom::URLLoaderClient> client_;
 };
 
+// Intercepts navigation requests, clones `accept_ch_frame_observer` on each
+// request copy (matching `ResourceRequest` copies such as Service Worker
+// navigation preload), and allows tests to drive redirects and responses.
+class TestAcceptCHFrameInterceptor final : public NavigationLoaderInterceptor {
+ public:
+  TestAcceptCHFrameInterceptor() = default;
+  TestAcceptCHFrameInterceptor(const TestAcceptCHFrameInterceptor&) = delete;
+  TestAcceptCHFrameInterceptor& operator=(const TestAcceptCHFrameInterceptor&) =
+      delete;
+  ~TestAcceptCHFrameInterceptor() override = default;
+
+  int request_count() const { return static_cast<int>(requests_.size()); }
+  const std::vector<network::ResourceRequest>& requests() const {
+    return requests_;
+  }
+  mojo::Remote<network::mojom::AcceptCHFrameObserver>& observer_at(
+      size_t index) {
+    return cloned_observers_.at(index);
+  }
+
+  void WaitForRequestCount(int expected_count) {
+    if (request_count() >= expected_count) {
+      return;
+    }
+    expected_request_count_ = expected_count;
+    request_wait_loop_ = std::make_unique<base::RunLoop>();
+    request_wait_loop_->Run();
+    request_wait_loop_.reset();
+  }
+
+  void SendRedirect(const GURL& to_url) {
+    ASSERT_THAT(requests_, testing::Not(testing::IsEmpty()));
+    auto [redirect_info, head] = Create302Redirect(requests_.back().url, to_url,
+                                                   requests_.back().method);
+    client_->OnReceiveRedirect(redirect_info, std::move(head));
+  }
+
+  void SendResponse() {
+    auto head = network::mojom::URLResponseHead::New();
+    head->mime_type = "text/html";
+    head->headers = net::HttpResponseHeaders::TryToCreate(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n");
+    mojo::ScopedDataPipeConsumerHandle consumer_handle;
+    mojo::ScopedDataPipeProducerHandle producer_handle;
+    ASSERT_EQ(MOJO_RESULT_OK,
+              mojo::CreateDataPipe(nullptr, producer_handle, consumer_handle));
+    producer_handle.reset();
+    client_->OnReceiveResponse(std::move(head), std::move(consumer_handle),
+                               /*cached_metadata=*/std::nullopt);
+  }
+
+ private:
+  void MaybeCreateLoader(
+      const network::ResourceRequest& tentative_resource_request,
+      BrowserContext* browser_context,
+      LoaderCallback callback,
+      FallbackCallback fallback_callback) override {
+    auto factory = base::MakeRefCounted<network::SingleRequestURLLoaderFactory>(
+        base::BindOnce(&TestAcceptCHFrameInterceptor::HandleRequest,
+                       base::Unretained(this)));
+    std::move(callback).Run(NavigationLoaderInterceptor::Result(
+        std::move(factory), SubresourceLoaderParams()));
+  }
+
+  void HandleRequest(
+      const network::ResourceRequest& request,
+      mojo::PendingReceiver<network::mojom::URLLoader> loader,
+      mojo::PendingRemote<network::mojom::URLLoaderClient> client) {
+    // Copying `request` clones `trusted_params->accept_ch_frame_observer` via
+    // `AcceptCHFrameObserver::Clone()`, mirroring navigation preload copies.
+    requests_.push_back(request);
+    mojo::Remote<network::mojom::AcceptCHFrameObserver> observer_remote;
+    if (requests_.back().trusted_params &&
+        requests_.back().trusted_params->accept_ch_frame_observer) {
+      observer_remote.Bind(
+          std::move(requests_.back().trusted_params->accept_ch_frame_observer));
+    }
+    cloned_observers_.push_back(std::move(observer_remote));
+
+    loader_receiver_ = std::move(loader);
+    client_.reset();
+    client_.Bind(std::move(client));
+
+    if (request_wait_loop_ && request_count() >= expected_request_count_) {
+      request_wait_loop_->Quit();
+    }
+  }
+
+  std::vector<network::ResourceRequest> requests_;
+  std::vector<mojo::Remote<network::mojom::AcceptCHFrameObserver>>
+      cloned_observers_;
+  int expected_request_count_ = 0;
+  std::unique_ptr<base::RunLoop> request_wait_loop_;
+  mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver_;
+  mojo::Remote<network::mojom::URLLoaderClient> client_;
+};
+
+// Intercepts response handling via `MaybeCreateLoaderForResponse()` and holds
+// `client_receiver` open without sending redirects or responses, keeping
+// `LoaderHolder` in `State::kLoadingViaReceiver`.
+class TestHoldingResponseInterceptor final
+    : public NavigationLoaderInterceptor {
+ public:
+  TestHoldingResponseInterceptor() = default;
+  TestHoldingResponseInterceptor(const TestHoldingResponseInterceptor&) =
+      delete;
+  TestHoldingResponseInterceptor& operator=(
+      const TestHoldingResponseInterceptor&) = delete;
+  ~TestHoldingResponseInterceptor() override = default;
+
+  int response_count() const { return response_count_; }
+
+ private:
+  void MaybeCreateLoader(
+      const network::ResourceRequest& tentative_resource_request,
+      BrowserContext* browser_context,
+      LoaderCallback callback,
+      FallbackCallback fallback_callback) override {
+    std::move(callback).Run(std::nullopt);
+  }
+
+  bool MaybeCreateLoaderForResponse(
+      const network::URLLoaderCompletionStatus& status,
+      const network::ResourceRequest& request,
+      network::mojom::URLResponseHeadPtr* response_head,
+      mojo::ScopedDataPipeConsumerHandle* response_body,
+      mojo::PendingReceiver<network::mojom::URLLoaderClient>* client_receiver,
+      blink::ThrottlingURLLoader* url_loader,
+      bool* skip_other_interceptors) override {
+    ++response_count_;
+    *client_receiver = client_.BindNewPipeAndPassReceiver();
+    return true;
+  }
+
+  int response_count_ = 0;
+  mojo::Remote<network::mojom::URLLoaderClient> client_;
+};
+
 // This sets the timeout timer but doesn't expect the timer is fired
 // automatically. If needed, the timer should be fired explicitly e.g. via
 // `TriggerTimeoutForTesting()`.
 void SetLargeNavigationTimeout(NavigationURLLoaderImpl& loader) {
   loader.SetNavigationTimeout(base::Seconds(1000));
 }
+
+constexpr char kTestHeader[] = "X-Test-Header";
+
+// A `blink::URLLoaderThrottle` that adds `kTestHeader` to the request in
+// `WillStartRequest()` when the request URL is `header_url`, and removes the
+// header on the first redirect it observes. This mimics throttles that add a
+// header for some URLs and remove it only once, when redirected away from such
+// a URL.
+class TestHeaderThrottle final : public blink::URLLoaderThrottle {
+ public:
+  explicit TestHeaderThrottle(const GURL& header_url)
+      : header_url_(header_url) {}
+  TestHeaderThrottle(const TestHeaderThrottle&) = delete;
+  TestHeaderThrottle& operator=(const TestHeaderThrottle&) = delete;
+  ~TestHeaderThrottle() override = default;
+
+  // blink::URLLoaderThrottle:
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    if (request->url == header_url_) {
+      request->headers.SetHeader(kTestHeader, "1");
+      header_added_ = true;
+    }
+  }
+
+  void WillRedirectRequest(
+      net::RedirectInfo* redirect_info,
+      const network::mojom::URLResponseHead& response_head,
+      bool* defer,
+      network::HttpRequestHeadersUpdateParams* headers_update_params) override {
+    if (header_added_ && !header_removed_) {
+      headers_update_params->removed_headers.push_back(kTestHeader);
+      header_removed_ = true;
+    }
+  }
+
+ private:
+  const GURL header_url_;
+  bool header_added_ = false;
+  bool header_removed_ = false;
+};
+
+// A `blink::URLLoaderThrottle` that adds `kTestHeader` to the request in
+// `WillStartRequest()` when the request URL is `header_url`, removes the
+// header on every redirect to another URL, and restarts the request from the
+// original URL via `RestartWithURLReset` on the first response. This mimics
+// throttles that rely on the restarted request having the headers added in
+// `WillStartRequest()`, which isn't called again on the restart.
+class TestRestartWithURLResetHeaderThrottle final
+    : public blink::URLLoaderThrottle {
+ public:
+  explicit TestRestartWithURLResetHeaderThrottle(const GURL& header_url)
+      : header_url_(header_url) {}
+  TestRestartWithURLResetHeaderThrottle(
+      const TestRestartWithURLResetHeaderThrottle&) = delete;
+  TestRestartWithURLResetHeaderThrottle& operator=(
+      const TestRestartWithURLResetHeaderThrottle&) = delete;
+  ~TestRestartWithURLResetHeaderThrottle() override = default;
+
+  // blink::URLLoaderThrottle:
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    if (request->url == header_url_) {
+      request->headers.SetHeader(kTestHeader, "1");
+    }
+  }
+
+  void WillRedirectRequest(
+      net::RedirectInfo* redirect_info,
+      const network::mojom::URLResponseHead& response_head,
+      bool* defer,
+      network::HttpRequestHeadersUpdateParams* headers_update_params) override {
+    if (redirect_info->new_url != header_url_) {
+      headers_update_params->removed_headers.push_back(kTestHeader);
+    }
+  }
+
+  void BeforeWillProcessResponse(
+      const GURL& response_url,
+      const network::mojom::URLResponseHead& response_head,
+      RestartWithURLReset* restart_with_url_reset) override {
+    if (!restarted_) {
+      restarted_ = true;
+      *restart_with_url_reset = RestartWithURLReset(true);
+    }
+  }
+
+ private:
+  const GURL header_url_;
+  bool restarted_ = false;
+};
+
+// A `ContentBrowserClient` that creates a `ThrottleType` throttle, constructed
+// with `header_url`, for each `CreateURLLoaderThrottles()` call.
+template <typename ThrottleType>
+class TestThrottleContentBrowserClient : public ContentBrowserClient {
+ public:
+  explicit TestThrottleContentBrowserClient(const GURL& header_url)
+      : header_url_(header_url) {}
+  TestThrottleContentBrowserClient(const TestThrottleContentBrowserClient&) =
+      delete;
+  TestThrottleContentBrowserClient& operator=(
+      const TestThrottleContentBrowserClient&) = delete;
+  ~TestThrottleContentBrowserClient() override = default;
+
+  // ContentBrowserClient:
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
+  CreateURLLoaderThrottles(
+      const network::ResourceRequest& request,
+      BrowserContext* browser_context,
+      const base::RepeatingCallback<WebContents*()>& wc_getter,
+      NavigationUIData* navigation_ui_data,
+      FrameTreeNodeId frame_tree_node_id,
+      std::optional<int64_t> navigation_id) override {
+    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
+    throttles.push_back(std::make_unique<ThrottleType>(header_url_));
+    return throttles;
+  }
+
+ private:
+  const GURL header_url_;
+};
+
+// A `NavigationLoaderInterceptor` that records the tentative requests passed
+// to `MaybeCreateLoader()`, and intercepts (and records) only the requests to
+// `intercept_url`. Other requests fall back to the default loader.
+class TestRecordingInterceptor final : public NavigationLoaderInterceptor {
+ public:
+  explicit TestRecordingInterceptor(const GURL& intercept_url)
+      : intercept_url_(intercept_url) {}
+  TestRecordingInterceptor(const TestRecordingInterceptor&) = delete;
+  TestRecordingInterceptor& operator=(const TestRecordingInterceptor&) = delete;
+  ~TestRecordingInterceptor() override = default;
+
+  const std::vector<network::ResourceRequest>& tentative_requests() const {
+    return tentative_requests_;
+  }
+  const std::vector<network::ResourceRequest>& intercepted_requests() const {
+    return intercepted_requests_;
+  }
+
+  void WaitForInterceptedRequest() {
+    if (!intercepted_requests_.empty()) {
+      return;
+    }
+    base::RunLoop run_loop;
+    on_intercepted_request_ = run_loop.QuitClosure();
+    run_loop.Run();
+  }
+
+ private:
+  // NavigationLoaderInterceptor:
+  void MaybeCreateLoader(
+      const network::ResourceRequest& tentative_resource_request,
+      BrowserContext* browser_context,
+      LoaderCallback callback,
+      FallbackCallback fallback_callback) override {
+    tentative_requests_.push_back(tentative_resource_request);
+    if (tentative_resource_request.url != intercept_url_) {
+      std::move(callback).Run(std::nullopt);
+      return;
+    }
+    auto factory = base::MakeRefCounted<network::SingleRequestURLLoaderFactory>(
+        base::BindOnce(&TestRecordingInterceptor::HandleRequest,
+                       base::Unretained(this)));
+    std::move(callback).Run(NavigationLoaderInterceptor::Result(
+        std::move(factory), SubresourceLoaderParams()));
+  }
+
+  void HandleRequest(
+      const network::ResourceRequest& request,
+      mojo::PendingReceiver<network::mojom::URLLoader> loader,
+      mojo::PendingRemote<network::mojom::URLLoaderClient> client) {
+    intercepted_requests_.push_back(request);
+    loader_receiver_ = std::move(loader);
+    client_.reset();
+    client_.Bind(std::move(client));
+    if (on_intercepted_request_) {
+      std::move(on_intercepted_request_).Run();
+    }
+  }
+
+  const GURL intercept_url_;
+  std::vector<network::ResourceRequest> tentative_requests_;
+  std::vector<network::ResourceRequest> intercepted_requests_;
+  base::OnceClosure on_intercepted_request_;
+  mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver_;
+  mojo::Remote<network::mojom::URLLoaderClient> client_;
+};
 
 #if BUILDFLAG(IS_ANDROID)
 class TestContentUriContentBrowserClient : public ContentBrowserClient {
@@ -898,6 +1289,23 @@ class TestContentUriContentBrowserClient : public ContentBrowserClient {
 #endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace
+
+NavigationURLLoaderImplTest::AcceptCHFrameTestLoader
+NavigationURLLoaderImplTest::StartAcceptCHFrameTestLoaderAndWaitForRequest(
+    const GURL& url,
+    TestNavigationURLLoaderDelegate* delegate) {
+  auto interceptor = std::make_unique<TestAcceptCHFrameInterceptor>();
+  auto* interceptor_ptr = interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(interceptor));
+  auto loader = CreateTestLoader(
+      url, std::string(), "GET", delegate, blink::NavigationDownloadPolicy(),
+      /*is_main_frame=*/true, /*upgrade_if_insecure=*/false,
+      /*is_ad_tagged=*/false, std::move(interceptors));
+  loader->Start();
+  interceptor_ptr->WaitForRequestCount(1);
+  return {std::move(loader), interceptor_ptr};
+}
 
 // Timeout case (failure) while waiting for the response from URLLoader.
 TEST_F(NavigationURLLoaderImplTest, TimeoutDuringURLLoader) {
@@ -1646,9 +2054,21 @@ TEST_F(NavigationURLLoaderImplTest, UpgradeIfInsecureTest) {
   EXPECT_EQ(expected_url, redirect_info.new_url);
 }
 
+// Uses a simulated clock so timeout expiration can be verified without waiting
+// in real time. Only safe for tests whose requests never expect a server
+// response before the timeout fires; tests that wait on real background test
+// server responses must use the real-time base fixture to avoid premature
+// clock advancement.
+class NavigationURLLoaderImplMockTimeTest : public NavigationURLLoaderImplTest {
+ public:
+  NavigationURLLoaderImplMockTimeTest()
+      : NavigationURLLoaderImplTest(
+            BrowserTaskEnvironment::TimeSource::MOCK_TIME) {}
+};
+
 // Tests that when a navigation timeout is set and the navigation takes longer
 // than that timeout, then the navigation load fails with ERR_TIMED_OUT.
-TEST_F(NavigationURLLoaderImplTest, NavigationTimeoutTest) {
+TEST_F(NavigationURLLoaderImplMockTimeTest, NavigationTimeoutTest) {
   ASSERT_TRUE(http_test_server_.Start());
   const GURL url = http_test_server_.GetURL("/hung");
   TestNavigationURLLoaderDelegate delegate;
@@ -1669,9 +2089,13 @@ TEST_F(NavigationURLLoaderImplTest, NavigationTimeoutRedirectTest) {
   TestNavigationURLLoaderDelegate delegate;
   auto loader = CreateTestLoader(redirect_url, std::string(), "GET", &delegate);
   loader->Start();
-  loader->SetNavigationTimeout(base::Seconds(3));
+  SetLargeNavigationTimeout(*loader);
   delegate.WaitForRequestRedirected();
   loader->FollowRedirect({});
+  // Trigger the timeout explicitly after following the redirect so we verify
+  // the timer stayed active across the redirect without waiting in real time.
+  EXPECT_TRUE(loader->IsNavigationTimeoutRunningForTesting());
+  loader->TriggerTimeoutForTesting();
   delegate.WaitForRequestFailed();
   EXPECT_EQ(net::ERR_TIMED_OUT, delegate.net_error());
 }
@@ -1682,13 +2106,13 @@ TEST_F(NavigationURLLoaderImplTest, NavigationTimeoutAfterResponseStartedTest) {
   TestNavigationURLLoaderDelegate delegate;
   auto loader = CreateTestLoader(url, std::string(), "GET", &delegate);
   loader->Start();
-  loader->SetNavigationTimeout(base::Seconds(30));
+  SetLargeNavigationTimeout(*loader);
+  EXPECT_TRUE(loader->IsNavigationTimeoutRunningForTesting());
   delegate.WaitForResponseStarted();
 
-  // Once response has started, OnReceiveResponse() cancels the navigation
-  // timeout timer. Advancing time past the timeout should not trigger the
-  // timer or cause any request failure.
-  task_environment_->FastForwardBy(base::Seconds(35));
+  // Once a response has started, the navigation timeout should be canceled so
+  // it cannot later trigger a request failure.
+  EXPECT_FALSE(loader->IsNavigationTimeoutRunningForTesting());
   EXPECT_EQ(net::OK, delegate.net_error());
 }
 
@@ -2055,6 +2479,424 @@ TEST_F(NavigationURLLoaderImplTest, ResponseWhileRedirectParseHeadersPending) {
   EXPECT_EQ(delegate.on_request_handled_counter(), 1);
 }
 
+// Verify that a cloned AcceptCHFrameObserver on an active intercepted loader
+// (such as Service Worker navigation preload prior to response settlement)
+// restarts the navigation, closes the superseded leg's observer pipe, and
+// attaches the requested client hint header.
+TEST_F(NavigationURLLoaderImplTest,
+       ClonedAcceptCHFrameObserverRestartsActiveLoader) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL target_url("https://a.example/page");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto [loader, interceptor_ptr] =
+      StartAcceptCHFrameTestLoaderAndWaitForRequest(target_url, &delegate);
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_bound());
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_connected());
+  EXPECT_FALSE(
+      interceptor_ptr->requests()[0].headers.HasHeader("sec-ch-ua-arch"));
+
+  base::test::TestFuture<int32_t> status_future;
+  interceptor_ptr->observer_at(0)->OnAcceptCHFrameReceived(
+      url::Origin::Create(target_url),
+      {network::mojom::WebClientHintsType::kUAArch},
+      status_future.GetCallback());
+  EXPECT_EQ(status_future.Get(), net::ERR_ABORTED);
+
+  interceptor_ptr->WaitForRequestCount(2);
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  EXPECT_FALSE(interceptor_ptr->observer_at(0).is_connected());
+  EXPECT_TRUE(
+      interceptor_ptr->requests()[1].headers.HasHeader("sec-ch-ua-arch"));
+
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendResponse());
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(delegate.net_error(), net::OK);
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+}
+
+// Verify that cloned AcceptCHFrameObserver pipes from an intercepted leg are
+// closed immediately on redirect (even while redirect ParseHeaders() is
+// pending), and that new Clone() requests while redirect ParseHeaders() is
+// active are dropped.
+TEST_F(NavigationURLLoaderImplTest,
+       ClonedAcceptCHFrameObserverRevokedOnRedirectWhileParseHeadersPending) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL initial_url("https://a.example/start");
+  const GURL redirected_url("https://b.example/target");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto [loader, interceptor_ptr] =
+      StartAcceptCHFrameTestLoaderAndWaitForRequest(initial_url, &delegate);
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_bound());
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_connected());
+
+  // Pause during redirect ParseHeaders() (ExclusiveTaskType::kRedirect).
+  delegate.set_clear_parsed_headers_on_redirect(true);
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendRedirect(redirected_url));
+  delegate.WaitForOnReceiveRedirect();
+
+  // Cloning while an exclusive task (redirect ParseHeaders()) is in progress
+  // must drop the new receiver even before received_response_ is set.
+  mojo::Remote<network::mojom::AcceptCHFrameObserver> during_redirect_observer;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->Clone(during_redirect_observer.BindNewPipeAndPassReceiver());
+
+  // Sending OnAcceptCHFrameReceived on leg 1's observer pipe while redirect
+  // ParseHeaders() is in flight must be ignored because the non-default
+  // loader's observer pipe was already closed on redirect.
+  bool leg1_callback_ran = false;
+  interceptor_ptr->observer_at(0)->OnAcceptCHFrameReceived(
+      url::Origin::Create(initial_url),
+      {network::mojom::WebClientHintsType::kUAArch},
+      base::BindOnce([](bool* ran, int32_t) { *ran = true; },
+                     &leg1_callback_ran));
+
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(delegate.on_redirect_handled_counter(), 1);
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  EXPECT_FALSE(interceptor_ptr->observer_at(0).is_connected());
+  EXPECT_FALSE(leg1_callback_ran);
+  during_redirect_observer.FlushForTesting();
+  EXPECT_FALSE(during_redirect_observer.is_connected());
+
+  loader->FollowRedirect({});
+  interceptor_ptr->WaitForRequestCount(2);
+  ASSERT_TRUE(interceptor_ptr->observer_at(1).is_bound());
+  interceptor_ptr->observer_at(1).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(1).is_connected());
+  EXPECT_EQ(interceptor_ptr->requests()[1].url, redirected_url);
+
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendResponse());
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(delegate.net_error(), net::OK);
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+}
+
+// Verify that cross-origin and opaque-origin OnAcceptCHFrameReceived calls
+// return net::OK without restarting or adding headers, and record the
+// kInactiveOrOriginMismatch return location bucket.
+TEST_F(NavigationURLLoaderImplTest,
+       AcceptCHFrameCrossOriginOrOpaqueOriginIgnored) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL target_url("https://b.example/target");
+  const GURL cross_origin_url("https://a.example/other");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto [loader, interceptor_ptr] =
+      StartAcceptCHFrameTestLoaderAndWaitForRequest(target_url, &delegate);
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_bound());
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_connected());
+
+  base::HistogramTester histogram_tester;
+  {
+    base::test::TestFuture<int32_t> cross_origin_status;
+    interceptor_ptr->observer_at(0)->OnAcceptCHFrameReceived(
+        url::Origin::Create(cross_origin_url),
+        {network::mojom::WebClientHintsType::kUAArch},
+        cross_origin_status.GetCallback());
+    EXPECT_EQ(cross_origin_status.Get(), net::OK);
+  }
+  {
+    base::test::TestFuture<int32_t> opaque_origin_status;
+    interceptor_ptr->observer_at(0)->OnAcceptCHFrameReceived(
+        url::Origin(), {network::mojom::WebClientHintsType::kUAArch},
+        opaque_origin_status.GetCallback());
+    EXPECT_EQ(opaque_origin_status.Get(), net::OK);
+  }
+  EXPECT_EQ(interceptor_ptr->request_count(), 1);
+  EXPECT_FALSE(loader->GetResourceRequestForTesting().headers.HasHeader(
+      "sec-ch-ua-arch"));
+  histogram_tester.ExpectUniqueSample(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+      NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+          kInactiveOrOriginMismatch,
+      2);
+  histogram_tester.ExpectTotalCount(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ExecutionTime", 2);
+
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendResponse());
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(delegate.net_error(), net::OK);
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+}
+
+// Verify that once OnReceiveResponse unbinds the loader and async
+// ParseHeaders() is pending, cloned AcceptCHFrameObserver remotes are
+// disconnected, late Clone() calls drop their receivers, and
+// OnAcceptCHFrameReceived cannot reset LoaderHolder or restart the navigation.
+TEST_F(NavigationURLLoaderImplTest,
+       AcceptCHFrameIgnoredWhileResponseParseHeadersPending) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL initial_url("https://a.example/start");
+  const GURL inner_url("https://a.example/inner.html");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto [loader, interceptor_ptr] =
+      StartAcceptCHFrameTestLoaderAndWaitForRequest(initial_url, &delegate);
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_bound());
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(0).is_connected());
+
+  // Redirect to the second leg.
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendRedirect(inner_url));
+  delegate.WaitForRequestRedirected();
+  loader->FollowRedirect({});
+  interceptor_ptr->WaitForRequestCount(2);
+  ASSERT_TRUE(interceptor_ptr->observer_at(1).is_bound());
+  interceptor_ptr->observer_at(1).FlushForTesting();
+  ASSERT_TRUE(interceptor_ptr->observer_at(1).is_connected());
+
+  // Force async ParseHeaders() on the response so execution pauses while
+  // LoaderHolder is in State::kUnbound.
+  delegate.set_clear_parsed_headers_on_response(true);
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendResponse());
+  delegate.WaitForOnReceiveResponse();
+  EXPECT_EQ(delegate.on_request_handled_counter(), 0);
+
+  // Late Clone() after OnReceiveResponse() must drop the receiver.
+  mojo::Remote<network::mojom::AcceptCHFrameObserver> post_response_observer;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->Clone(post_response_observer.BindNewPipeAndPassReceiver());
+
+  // Queue OnAcceptCHFrameReceived over both Mojo remotes while ParseHeaders()
+  // is still pending, and also verify direct invocation returns net::OK without
+  // hitting LoaderHolder::CheckState() or restarting.
+  bool leg1_callback_ran = false;
+  interceptor_ptr->observer_at(0)->OnAcceptCHFrameReceived(
+      url::Origin::Create(initial_url),
+      {network::mojom::WebClientHintsType::kUAArch},
+      base::BindOnce([](bool* ran, int32_t) { *ran = true; },
+                     &leg1_callback_ran));
+  bool leg2_callback_ran = false;
+  interceptor_ptr->observer_at(1)->OnAcceptCHFrameReceived(
+      url::Origin::Create(inner_url),
+      {network::mojom::WebClientHintsType::kUAArch},
+      base::BindOnce([](bool* ran, int32_t) { *ran = true; },
+                     &leg2_callback_ran));
+
+  base::HistogramTester histogram_tester;
+  std::optional<int32_t> direct_status;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->OnAcceptCHFrameReceived(
+          url::Origin::Create(inner_url),
+          {network::mojom::WebClientHintsType::kUAArch},
+          base::BindOnce([](std::optional<int32_t>* out,
+                            int32_t status) { *out = status; },
+                         &direct_status));
+  EXPECT_EQ(direct_status, net::OK);
+  EXPECT_EQ(interceptor_ptr->request_count(), 2);
+  EXPECT_FALSE(loader->GetResourceRequestForTesting().headers.HasHeader(
+      "sec-ch-ua-arch"));
+  histogram_tester.ExpectUniqueSample(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+      NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+          kInactiveOrOriginMismatch,
+      1);
+
+  // Allow ParseHeaders() to finish and verify the response commits normally.
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(delegate.net_error(), net::OK);
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+  EXPECT_EQ(interceptor_ptr->request_count(), 2);
+
+  interceptor_ptr->observer_at(0).FlushForTesting();
+  EXPECT_FALSE(interceptor_ptr->observer_at(0).is_connected());
+  EXPECT_FALSE(leg1_callback_ran);
+  interceptor_ptr->observer_at(1).FlushForTesting();
+  EXPECT_FALSE(interceptor_ptr->observer_at(1).is_connected());
+  EXPECT_FALSE(leg2_callback_ran);
+  post_response_observer.FlushForTesting();
+  EXPECT_FALSE(post_response_observer.is_connected());
+}
+
+// Verify that non-HTTP(S) navigations leave `accept_ch_frame_observer` unbound
+// in `CreateThrottlingLoaderAndStart()` and ignore `OnAcceptCHFrameReceived()`
+// with `net::OK` even when `origin.IsSameOriginWith(url_)` is true.
+TEST_F(NavigationURLLoaderImplTest, AcceptCHFrameUnboundAndIgnoredForNonHttp) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL blob_url(
+      "blob:https://a.example/00000000-0000-0000-0000-000000000000");
+  const url::Origin blob_origin = url::Origin::Create(blob_url);
+  ASSERT_TRUE(blob_origin.IsSameOriginWith(blob_url));
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto [loader, interceptor_ptr] =
+      StartAcceptCHFrameTestLoaderAndWaitForRequest(blob_url, &delegate);
+  EXPECT_FALSE(interceptor_ptr->observer_at(0).is_bound());
+
+  base::HistogramTester histogram_tester;
+  std::optional<int32_t> status;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->OnAcceptCHFrameReceived(
+          blob_origin, {network::mojom::WebClientHintsType::kUAArch},
+          base::BindOnce(
+              [](std::optional<int32_t>* out, int32_t val) { *out = val; },
+              &status));
+  EXPECT_EQ(status, net::OK);
+  EXPECT_EQ(interceptor_ptr->request_count(), 1);
+  histogram_tester.ExpectUniqueSample(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+      NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+          kInactiveOrOriginMismatch,
+      1);
+
+  ASSERT_NO_FATAL_FAILURE(interceptor_ptr->SendResponse());
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(delegate.net_error(), net::OK);
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+}
+
+// Verify that `OnAcceptCHFrameReceived()` arriving over a cloned pipe while a
+// reused default loader is executing an exclusive task replies `net::OK`
+// without aborting when no restart is needed, and replies `net::ERR_ABORTED`
+// before `OnComplete()` closes the observer pipes and fails the navigation when
+// a restart would otherwise be triggered.
+TEST_F(NavigationURLLoaderImplTest,
+       AcceptCHFrameDuringExclusiveTaskAbortsNavigation) {
+  ASSERT_TRUE(http_test_server_.Start());
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL redirect_url = http_test_server_.GetURL("/redirect301-to-echo");
+  const GURL final_url = http_test_server_.GetURL("/echo");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto async_interceptor = std::make_unique<TestAsyncInterceptor>();
+  auto* async_interceptor_ptr = async_interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(async_interceptor));
+
+  auto loader =
+      CreateTestLoader(redirect_url, std::string(), "GET", &delegate,
+                       blink::NavigationDownloadPolicy(),
+                       /*is_main_frame=*/true,
+                       /*upgrade_if_insecure=*/false,
+                       /*is_ad_tagged=*/false, std::move(interceptors));
+  loader->Start();
+
+  async_interceptor_ptr->WaitUntilMaybeCreateLoader();
+  async_interceptor_ptr->Unblock();
+
+  // Default loader is now active (`State::kLoadingViaLoader`, no exclusive
+  // task). Clone an `AcceptCHFrameObserver` pipe and follow the redirect into
+  // the next interceptor check so `State::kLoadingViaLoader` and
+  // `ExclusiveTaskType::kInterceptor` are active simultaneously.
+  mojo::Remote<network::mojom::AcceptCHFrameObserver> cloned_observer;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->Clone(cloned_observer.BindNewPipeAndPassReceiver());
+
+  delegate.WaitForRequestRedirected();
+  loader->FollowRedirect({});
+  async_interceptor_ptr->WaitUntilMaybeCreateLoader();
+  cloned_observer.FlushForTesting();
+  ASSERT_TRUE(cloned_observer.is_connected());
+
+  // When no critical hints are missing (no restart needed), the call should
+  // still reply `net::OK` without aborting the navigation.
+  {
+    base::HistogramTester histogram_tester;
+    base::test::TestFuture<int32_t> ok_future;
+    cloned_observer->OnAcceptCHFrameReceived(url::Origin::Create(final_url),
+                                             /*accept_ch_frame=*/{},
+                                             ok_future.GetCallback());
+    EXPECT_EQ(ok_future.Get(), net::OK);
+    EXPECT_EQ(delegate.on_request_handled_counter(), 0);
+    EXPECT_TRUE(cloned_observer.is_connected());
+    histogram_tester.ExpectUniqueSample(
+        "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+        NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+            kNoCriticalHintsMissing,
+        1);
+  }
+
+  base::HistogramTester histogram_tester;
+  base::test::TestFuture<int32_t> status_future;
+  cloned_observer->OnAcceptCHFrameReceived(
+      url::Origin::Create(final_url),
+      {network::mojom::WebClientHintsType::kUAArch},
+      status_future.GetCallback());
+  EXPECT_EQ(status_future.Get(), net::ERR_ABORTED);
+
+  cloned_observer.FlushForTesting();
+  EXPECT_FALSE(cloned_observer.is_connected());
+  if (delegate.on_request_handled_counter() == 0) {
+    delegate.WaitForRequestFailed();
+  }
+  EXPECT_EQ(delegate.on_request_handled_counter(), 1);
+  EXPECT_EQ(delegate.net_error(), net::ERR_ABORTED);
+  histogram_tester.ExpectUniqueSample(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+      NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+          kDuringExclusiveTask,
+      1);
+
+  async_interceptor_ptr->Unblock();
+}
+
+// Verify that `LoaderHolder::BindReceiver()` (`MaybeCreateLoaderForResponse()`)
+// closes cloned `AcceptCHFrameObserver` pipes and rejects subsequent `Clone()`
+// and `OnAcceptCHFrameReceived()` calls while in `State::kLoadingViaReceiver`.
+TEST_F(NavigationURLLoaderImplTest,
+       ClonedAcceptCHFrameObserverRevokedOnBindReceiver) {
+  ASSERT_TRUE(http_test_server_.Start());
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  const GURL hung_url = http_test_server_.GetURL("/hung");
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto response_interceptor =
+      std::make_unique<TestHoldingResponseInterceptor>();
+  auto* response_interceptor_ptr = response_interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(response_interceptor));
+
+  auto loader =
+      CreateTestLoader(hung_url, std::string(), "GET", &delegate,
+                       blink::NavigationDownloadPolicy(),
+                       /*is_main_frame=*/true,
+                       /*upgrade_if_insecure=*/false,
+                       /*is_ad_tagged=*/false, std::move(interceptors));
+  loader->Start();
+  SetLargeNavigationTimeout(*loader);
+
+  mojo::Remote<network::mojom::AcceptCHFrameObserver> cloned_observer;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->Clone(cloned_observer.BindNewPipeAndPassReceiver());
+  cloned_observer.FlushForTesting();
+  ASSERT_TRUE(cloned_observer.is_connected());
+
+  // Trigger `OnComplete(ERR_TIMED_OUT)` -> `MaybeCreateLoaderForResponse()` ->
+  // `LoaderHolder::BindReceiver()`, transitioning to `kLoadingViaReceiver`
+  // while `received_response_` is still false.
+  static_cast<NavigationURLLoaderImpl*>(loader.get())
+      ->TriggerTimeoutForTesting();
+  ASSERT_EQ(response_interceptor_ptr->response_count(), 1);
+  cloned_observer.FlushForTesting();
+  EXPECT_FALSE(cloned_observer.is_connected());
+
+  mojo::Remote<network::mojom::AcceptCHFrameObserver> post_bind_observer;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->Clone(post_bind_observer.BindNewPipeAndPassReceiver());
+  post_bind_observer.FlushForTesting();
+  EXPECT_FALSE(post_bind_observer.is_connected());
+
+  base::HistogramTester histogram_tester;
+  std::optional<int32_t> status;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->OnAcceptCHFrameReceived(url::Origin::Create(hung_url),
+                                {network::mojom::WebClientHintsType::kUAArch},
+                                base::BindOnce([](std::optional<int32_t>* out,
+                                                  int32_t val) { *out = val; },
+                                               &status));
+  EXPECT_EQ(status, net::OK);
+  histogram_tester.ExpectUniqueSample(
+      "Navigation.URLLoader.OnAcceptCHFrameReceived.ReturnLocation",
+      NavigationURLLoaderImpl::OnAcceptCHFrameReceivedReturnLocation::
+          kInactiveOrOriginMismatch,
+      1);
+}
+
 #if BUILDFLAG(IS_ANDROID)
 TEST_F(NavigationURLLoaderImplTest, DisallowedContentUriNavigation) {
   TestContentUriContentBrowserClient test_browser_client(/*is_allowed=*/false);
@@ -2150,5 +2992,544 @@ TEST_F(NavigationURLLoaderImplTest, RedirectToAllowedContentUri) {
   EXPECT_EQ(content_url, test_browser_client.last_url());
 }
 #endif  // BUILDFLAG(IS_ANDROID)
+
+// Tests that header removals requested by a throttle on a redirect which is
+// followed by the current (default) loader are reflected to the navigation's
+// `ResourceRequest`, which is used when the request is restarted later.
+TEST_F(NavigationURLLoaderImplTest,
+       ThrottleHeaderRemovalOnRedirectUpdatesResourceRequest) {
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL final_url = http_test_server_.GetURL("/echo");
+  const GURL start_url =
+      http_test_server_.GetURL("/server-redirect?" + final_url.spec());
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader = CreateTestLoader(start_url, std::string(), "GET", &delegate);
+  TestThrottleContentBrowserClient<TestHeaderThrottle> test_browser_client(
+      start_url);
+  ScopedContentBrowserClientSetting setting(&test_browser_client);
+
+  loader->Start();
+
+  delegate.WaitForRequestRedirected();
+  EXPECT_TRUE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+  loader->FollowRedirect({});
+  EXPECT_EQ(final_url, loader->GetResourceRequestForTesting().url);
+  EXPECT_FALSE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(net::OK, delegate.net_error());
+  EXPECT_FALSE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+}
+
+// Tests that a header removed by a throttle on a redirect followed by the
+// default loader isn't sent to an interceptor which intercepts the request on
+// a later redirect (e.g. a service worker).
+TEST_F(NavigationURLLoaderImplTest,
+       ThrottleHeaderRemovalOnRedirectIsKeptForInterceptedRequest) {
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL intercepted_url = http_test_server_.GetURL("/intercepted");
+  const GURL second_url =
+      http_test_server_.GetURL("/server-redirect?" + intercepted_url.spec());
+  const GURL start_url =
+      http_test_server_.GetURL("/server-redirect?" + second_url.spec());
+
+  auto interceptor =
+      std::make_unique<TestRecordingInterceptor>(intercepted_url);
+  auto* interceptor_ptr = interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(interceptor));
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader =
+      CreateTestLoader(start_url, std::string(), "GET", &delegate,
+                       blink::NavigationDownloadPolicy(),
+                       /*is_main_frame=*/true,
+                       /*upgrade_if_insecure=*/false,
+                       /*is_ad_tagged=*/false, std::move(interceptors));
+  TestThrottleContentBrowserClient<TestHeaderThrottle> test_browser_client(
+      start_url);
+  ScopedContentBrowserClientSetting setting(&test_browser_client);
+
+  loader->Start();
+
+  // The first redirect is followed by the default loader. The throttle removes
+  // the header on this redirect.
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(second_url, delegate.redirect_info().new_url);
+  EXPECT_TRUE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+  loader->FollowRedirect({});
+  EXPECT_FALSE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+
+  // The second redirect is intercepted, and the request is restarted with a new
+  // loader.
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(intercepted_url, delegate.redirect_info().new_url);
+  loader->FollowRedirect({});
+  interceptor_ptr->WaitForInterceptedRequest();
+
+  ASSERT_EQ(1u, interceptor_ptr->intercepted_requests().size());
+  EXPECT_EQ(intercepted_url, interceptor_ptr->intercepted_requests()[0].url);
+  EXPECT_FALSE(interceptor_ptr->intercepted_requests()[0].headers.HasHeader(
+      kTestHeader));
+}
+
+// Tests that a header removed by a throttle on a redirect followed by the
+// default loader isn't resurrected when the navigation is restarted by an
+// ACCEPT_CH frame on a later redirect leg.
+TEST_F(NavigationURLLoaderImplTest,
+       ThrottleHeaderRemovalOnRedirectIsKeptOnAcceptCHFrameRestart) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL hung_url = http_test_server_.GetURL("/hung");
+  const GURL start_url =
+      http_test_server_.GetURL("/server-redirect?" + hung_url.spec());
+
+  // Doesn't intercept anything, but records the tentative requests.
+  auto interceptor = std::make_unique<TestRecordingInterceptor>(GURL());
+  auto* interceptor_ptr = interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(interceptor));
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader =
+      CreateTestLoader(start_url, std::string(), "GET", &delegate,
+                       blink::NavigationDownloadPolicy(),
+                       /*is_main_frame=*/true,
+                       /*upgrade_if_insecure=*/false,
+                       /*is_ad_tagged=*/false, std::move(interceptors));
+  TestThrottleContentBrowserClient<TestHeaderThrottle> test_browser_client(
+      start_url);
+  ScopedContentBrowserClientSetting setting(&test_browser_client);
+
+  loader->Start();
+
+  // The redirect is followed by the default loader. The throttle removes the
+  // header on this redirect.
+  delegate.WaitForRequestRedirected();
+  EXPECT_TRUE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+  loader->FollowRedirect({});
+  EXPECT_FALSE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+  const size_t tentative_request_count_before_restart =
+      interceptor_ptr->tentative_requests().size();
+
+  // Restart the navigation on the second leg (`hung_url`).
+  base::test::TestFuture<int32_t> status_future;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->OnAcceptCHFrameReceived(url::Origin::Create(hung_url),
+                                {network::mojom::WebClientHintsType::kUAArch},
+                                status_future.GetCallback());
+  EXPECT_EQ(net::ERR_ABORTED, status_future.Get());
+
+  ASSERT_EQ(tentative_request_count_before_restart + 1,
+            interceptor_ptr->tentative_requests().size());
+  const network::ResourceRequest& restarted_request =
+      interceptor_ptr->tentative_requests().back();
+  EXPECT_EQ(hung_url, restarted_request.url);
+  EXPECT_TRUE(restarted_request.headers.HasHeader("sec-ch-ua-arch"));
+  EXPECT_FALSE(restarted_request.headers.HasHeader(kTestHeader));
+  EXPECT_FALSE(
+      loader->GetResourceRequestForTesting().headers.HasHeader(kTestHeader));
+}
+
+// Tests that a restart with `RestartWithURLReset` (e.g. for Critical-CH)
+// replays the original request, including the headers added by throttles in
+// `WillStartRequest()`, even after a throttle removed the headers on a
+// redirect followed by the default loader.
+TEST_F(NavigationURLLoaderImplTest,
+       RestartWithURLResetReplaysOriginalHeadersAfterRedirect) {
+  struct ObservedRequest {
+    std::string path;
+    bool has_test_header;
+  };
+  base::Lock lock;
+  std::vector<ObservedRequest> observed_requests;
+  http_test_server_.RegisterRequestMonitor(base::BindLambdaForTesting(
+      [&](const net::test_server::HttpRequest& request) {
+        base::AutoLock auto_lock(lock);
+        observed_requests.push_back(
+            {.path = std::string(request.GetURL().path()),
+             .has_test_header = request.headers.contains(kTestHeader)});
+      }));
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL final_url = http_test_server_.GetURL("/echo");
+  const GURL start_url =
+      http_test_server_.GetURL("/server-redirect-307?" + final_url.spec());
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader = CreateTestLoader(start_url, std::string(), "GET", &delegate);
+  TestThrottleContentBrowserClient<TestRestartWithURLResetHeaderThrottle>
+      test_browser_client(start_url);
+  ScopedContentBrowserClientSetting setting(&test_browser_client);
+
+  loader->Start();
+
+  // The redirect to `final_url` is followed by the default loader. The
+  // throttle removes the header on this redirect.
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(final_url, delegate.redirect_info().new_url);
+  loader->FollowRedirect({});
+
+  // The response for `final_url` restarts the request from `start_url`.
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(start_url, delegate.redirect_info().new_url);
+  loader->FollowRedirect({});
+
+  delegate.WaitForRequestRedirected();
+  EXPECT_EQ(final_url, delegate.redirect_info().new_url);
+  loader->FollowRedirect({});
+
+  delegate.WaitForResponseStarted();
+  EXPECT_EQ(net::OK, delegate.net_error());
+  ASSERT_TRUE(http_test_server_.ShutdownAndWaitUntilComplete());
+
+  base::AutoLock auto_lock(lock);
+  ASSERT_EQ(4u, observed_requests.size());
+  EXPECT_EQ("/server-redirect-307", observed_requests[0].path);
+  EXPECT_TRUE(observed_requests[0].has_test_header);
+  EXPECT_EQ("/echo", observed_requests[1].path);
+  EXPECT_FALSE(observed_requests[1].has_test_header);
+  // The restarted request to `start_url` has the header again.
+  EXPECT_EQ("/server-redirect-307", observed_requests[2].path);
+  EXPECT_TRUE(observed_requests[2].has_test_header);
+  EXPECT_EQ("/echo", observed_requests[3].path);
+  EXPECT_FALSE(observed_requests[3].has_test_header);
+}
+
+namespace {
+
+// A throttle that adds both a regular header and a `cors_exempt_header` when
+// starting `mutate_url`, and records the headers seen when starting
+// `observe_url` (e.g., after a fallback redirect restarts the loader).
+class TestHeaderMutatingThrottle final : public blink::URLLoaderThrottle {
+ public:
+  // `observed_headers` and `observed_cors_exempt_headers` must be non-null and
+  // outlive this throttle.
+  TestHeaderMutatingThrottle(
+      const GURL& mutate_url,
+      const GURL& observe_url,
+      net::HttpRequestHeaders* observed_headers,
+      net::HttpRequestHeaders* observed_cors_exempt_headers)
+      : mutate_url_(mutate_url),
+        observe_url_(observe_url),
+        observed_headers_(observed_headers),
+        observed_cors_exempt_headers_(observed_cors_exempt_headers) {
+    CHECK(observed_headers_);
+    CHECK(observed_cors_exempt_headers_);
+  }
+
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    if (request->url == mutate_url_) {
+      request->headers.SetHeader("X-Throttle-Regular", "secret-regular");
+      request->cors_exempt_headers.SetHeader("X-Client-Data",
+                                             "secret-variations");
+    } else if (request->url == observe_url_) {
+      *observed_headers_ = request->headers;
+      *observed_cors_exempt_headers_ = request->cors_exempt_headers;
+    }
+  }
+
+ private:
+  GURL mutate_url_;
+  GURL observe_url_;
+  const raw_ptr<net::HttpRequestHeaders> observed_headers_;
+  const raw_ptr<net::HttpRequestHeaders> observed_cors_exempt_headers_;
+};
+
+class TestHeaderMutatingBrowserClient final : public ContentBrowserClient {
+ public:
+  TestHeaderMutatingBrowserClient(const GURL& mutate_url,
+                                  const GURL& observe_url)
+      : mutate_url_(mutate_url), observe_url_(observe_url) {}
+
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
+  CreateURLLoaderThrottles(
+      const network::ResourceRequest& request,
+      BrowserContext* browser_context,
+      const base::RepeatingCallback<WebContents*()>& wc_getter,
+      NavigationUIData* navigation_ui_data,
+      FrameTreeNodeId frame_tree_node_id,
+      std::optional<int64_t> navigation_id) override {
+    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
+    throttles.push_back(std::make_unique<TestHeaderMutatingThrottle>(
+        mutate_url_, observe_url_, &observed_headers_,
+        &observed_cors_exempt_headers_));
+    return throttles;
+  }
+
+  const net::HttpRequestHeaders& observed_headers() const {
+    return observed_headers_;
+  }
+  const net::HttpRequestHeaders& observed_cors_exempt_headers() const {
+    return observed_cors_exempt_headers_;
+  }
+
+ private:
+  GURL mutate_url_;
+  GURL observe_url_;
+  net::HttpRequestHeaders observed_headers_;
+  net::HttpRequestHeaders observed_cors_exempt_headers_;
+};
+
+// Intercepts response handling for `trigger_url` via
+// `MaybeCreateLoaderForResponse()` (which causes `NavigationURLLoaderImpl` to
+// call `LoaderHolder::BindReceiver()` and destroy `url_loader_`), then sends a
+// synthetic redirect to `fallback_url` (mirroring Signed Exchange and
+// HTTPS-Upgrades fallback redirects).
+class TestFallbackRedirectInterceptor final
+    : public NavigationLoaderInterceptor {
+ public:
+  TestFallbackRedirectInterceptor(const GURL& trigger_url,
+                                  const GURL& fallback_url)
+      : trigger_url_(trigger_url), fallback_url_(fallback_url) {}
+
+ private:
+  void MaybeCreateLoader(
+      const network::ResourceRequest& tentative_resource_request,
+      BrowserContext* browser_context,
+      LoaderCallback callback,
+      FallbackCallback fallback_callback) override {
+    std::move(callback).Run(std::nullopt);
+  }
+
+  bool MaybeCreateLoaderForResponse(
+      const network::URLLoaderCompletionStatus& status,
+      const network::ResourceRequest& request,
+      network::mojom::URLResponseHeadPtr* response_head,
+      mojo::ScopedDataPipeConsumerHandle* response_body,
+      mojo::PendingReceiver<network::mojom::URLLoaderClient>* client_receiver,
+      blink::ThrottlingURLLoader* url_loader,
+      bool* skip_other_interceptors) override {
+    if (request.url != trigger_url_) {
+      return false;
+    }
+    *client_receiver = client_.BindNewPipeAndPassReceiver();
+    net::RedirectInfo redirect_info;
+    redirect_info.status_code = 307;
+    redirect_info.new_method = "GET";
+    redirect_info.new_url = fallback_url_;
+    redirect_info.new_site_for_cookies =
+        net::SiteForCookies::FromUrl(fallback_url_);
+    client_->OnReceiveRedirect(redirect_info,
+                               network::mojom::URLResponseHead::New());
+    return true;
+  }
+
+  GURL trigger_url_;
+  GURL fallback_url_;
+  mojo::Remote<network::mojom::URLLoaderClient> client_;
+};
+
+}  // namespace
+
+TEST_F(NavigationURLLoaderImplTest,
+       FallbackRedirectRestoresPreThrottleHeaders) {
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL initial_url = http_test_server_.GetURL("/echo");
+  const GURL fallback_url = http_test_server_.GetURL("/echoall");
+
+  TestHeaderMutatingBrowserClient browser_client(initial_url, fallback_url);
+  ScopedContentBrowserClientSetting setting(&browser_client);
+
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::make_unique<TestFallbackRedirectInterceptor>(
+      initial_url, fallback_url));
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader = CreateTestLoader(
+      initial_url, "X-Initial: 1\r\nX-Remove-Me: old", "GET", &delegate,
+      blink::NavigationDownloadPolicy(), /*is_main_frame=*/true,
+      /*upgrade_if_insecure=*/false, /*is_ad_tagged=*/false,
+      std::move(interceptors));
+  loader->Start();
+  delegate.WaitForRequestRedirected();
+
+  network::HttpRequestHeadersUpdateParams params;
+  params.removed_headers.push_back("X-Remove-Me");
+  params.modified_headers.SetHeader("X-Redirect-Regular", "2");
+  params.modified_cors_exempt_headers.SetHeader("Last-Event-ID", "3");
+  loader->FollowRedirect(std::move(params));
+  delegate.WaitForResponseStarted();
+
+  EXPECT_FALSE(
+      browser_client.observed_headers().HasHeader("X-Throttle-Regular"));
+  EXPECT_FALSE(
+      browser_client.observed_cors_exempt_headers().HasHeader("X-Client-Data"));
+  EXPECT_FALSE(browser_client.observed_headers().HasHeader("X-Remove-Me"));
+  EXPECT_EQ("1", browser_client.observed_headers().GetHeader("X-Initial"));
+  EXPECT_EQ("2",
+            browser_client.observed_headers().GetHeader("X-Redirect-Regular"));
+  EXPECT_EQ("3", browser_client.observed_cors_exempt_headers().GetHeader(
+                     "Last-Event-ID"));
+}
+
+TEST_F(NavigationURLLoaderImplTest,
+       MultiHopRedirectThenFallbackRestoresPreThrottleHeaders) {
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL hop2_url = http_test_server_.GetURL("/echo");
+  const GURL hop1_url =
+      http_test_server_.GetURL("/server-redirect?" + hop2_url.spec());
+  const GURL fallback_url = http_test_server_.GetURL("/echoall");
+
+  TestHeaderMutatingBrowserClient browser_client(hop1_url, fallback_url);
+  ScopedContentBrowserClientSetting setting(&browser_client);
+
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::make_unique<TestFallbackRedirectInterceptor>(
+      hop2_url, fallback_url));
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader = CreateTestLoader(
+      hop1_url, "X-Initial: 1\r\nX-Remove-On-Hop1: old", "GET", &delegate,
+      blink::NavigationDownloadPolicy(), /*is_main_frame=*/true,
+      /*upgrade_if_insecure=*/false, /*is_ad_tagged=*/false,
+      std::move(interceptors));
+  loader->Start();
+
+  // Hop 1: server redirect handled by the active `url_loader_`.
+  delegate.WaitForRequestRedirected();
+  network::HttpRequestHeadersUpdateParams hop1_params;
+  hop1_params.removed_headers.push_back("X-Remove-On-Hop1");
+  hop1_params.modified_headers.SetHeader("X-Added-On-Hop1-Regular", "h1-reg");
+  hop1_params.modified_cors_exempt_headers.SetHeader("Last-Event-ID", "h1-ex");
+  loader->FollowRedirect(std::move(hop1_params));
+
+  // Hop 2: interceptor binds receiver and issues a fallback redirect.
+  delegate.WaitForRequestRedirected();
+  loader->FollowRedirect({});
+  delegate.WaitForResponseStarted();
+
+  EXPECT_FALSE(
+      browser_client.observed_headers().HasHeader("X-Throttle-Regular"));
+  EXPECT_FALSE(
+      browser_client.observed_cors_exempt_headers().HasHeader("X-Client-Data"));
+  EXPECT_FALSE(browser_client.observed_headers().HasHeader("X-Remove-On-Hop1"));
+  EXPECT_EQ("1", browser_client.observed_headers().GetHeader("X-Initial"));
+  EXPECT_EQ("h1-reg", browser_client.observed_headers().GetHeader(
+                          "X-Added-On-Hop1-Regular"));
+  EXPECT_EQ("h1-ex", browser_client.observed_cors_exempt_headers().GetHeader(
+                         "Last-Event-ID"));
+}
+
+TEST_F(NavigationURLLoaderImplTest,
+       AcceptCHFrameRestartRestoresPreThrottleHeaders) {
+  SetupClientHintsControllerDelegate(/*client_hints=*/{});
+  ASSERT_TRUE(http_test_server_.Start());
+  const GURL hung_url = http_test_server_.GetURL("/hung");
+
+  auto interceptor = std::make_unique<TestRecordingInterceptor>(GURL());
+  auto* interceptor_ptr = interceptor.get();
+  std::vector<std::unique_ptr<NavigationLoaderInterceptor>> interceptors;
+  interceptors.push_back(std::move(interceptor));
+
+  TestHeaderMutatingBrowserClient browser_client(hung_url, GURL());
+  ScopedContentBrowserClientSetting setting(&browser_client);
+
+  TestNavigationURLLoaderDelegate delegate;
+  auto loader = CreateTestLoader(
+      hung_url, "X-Initial: 1", "GET", &delegate,
+      blink::NavigationDownloadPolicy(), /*is_main_frame=*/true,
+      /*upgrade_if_insecure=*/false, /*is_ad_tagged=*/false,
+      std::move(interceptors));
+  loader->Start();
+
+  const size_t tentative_request_count_before_restart =
+      interceptor_ptr->tentative_requests().size();
+  base::test::TestFuture<int32_t> status_future;
+  static_cast<network::mojom::AcceptCHFrameObserver*>(loader.get())
+      ->OnAcceptCHFrameReceived(url::Origin::Create(hung_url),
+                                {network::mojom::WebClientHintsType::kUAArch},
+                                status_future.GetCallback());
+  EXPECT_EQ(net::ERR_ABORTED, status_future.Get());
+
+  ASSERT_EQ(tentative_request_count_before_restart + 1,
+            interceptor_ptr->tentative_requests().size());
+  const network::ResourceRequest& restarted =
+      interceptor_ptr->tentative_requests().back();
+  EXPECT_FALSE(restarted.headers.HasHeader("X-Throttle-Regular"));
+  EXPECT_FALSE(restarted.cors_exempt_headers.HasHeader("X-Client-Data"));
+  EXPECT_EQ("1", restarted.headers.GetHeader("X-Initial"));
+}
+
+namespace {
+
+class FakeVariationsClientForThrottleTest
+    : public variations::VariationsClient {
+ public:
+  bool IsOffTheRecord() const override { return false; }
+
+  variations::mojom::VariationsHeadersPtr GetVariationsHeaders()
+      const override {
+    auto headers = variations::mojom::VariationsHeaders::New();
+    headers->headers_map[variations::mojom::GoogleWebVisibility::ANY] =
+        "test-any";
+    headers->headers_map[variations::mojom::GoogleWebVisibility::FIRST_PARTY] =
+        "test-first-party";
+    return headers;
+  }
+};
+
+class VariationsTestBrowserContext : public TestBrowserContext {
+ public:
+  variations::VariationsClient* GetVariationsClient() override {
+    return &variations_client_;
+  }
+
+ private:
+  FakeVariationsClientForThrottleTest variations_client_;
+};
+
+}  // namespace
+
+TEST_F(NavigationURLLoaderImplTest,
+       CreateContentBrowserURLLoaderThrottlesOmitsVariationsThrottle) {
+  VariationsTestBrowserContext browser_context;
+  auto wc_getter =
+      base::BindRepeating([]() -> WebContents* { return nullptr; });
+
+  auto run_throttles = [&](bool include_variations_throttle) {
+    network::ResourceRequest request;
+    request.url = GURL("https://www.google.com/cert.cbor");
+    request.method = "GET";
+    request.credentials_mode = network::mojom::CredentialsMode::kOmit;
+
+    auto throttles = CreateContentBrowserURLLoaderThrottles(
+        request, &browser_context, wc_getter, /*navigation_ui_data=*/nullptr,
+        FrameTreeNodeId(), /*navigation_id=*/std::nullopt,
+        include_variations_throttle);
+    for (const auto& throttle : throttles) {
+      bool defer = false;
+      throttle->WillStartRequest(&request, &defer);
+    }
+    return request;
+  };
+
+  {
+    base::HistogramTester histograms;
+    network::ResourceRequest request =
+        run_throttles(/*include_variations_throttle=*/true);
+    EXPECT_TRUE(
+        request.cors_exempt_headers.HasHeader(variations::kClientDataHeader));
+    histograms.ExpectTotalCount("Variations.Headers.RequestContextCategory", 1);
+  }
+
+  {
+    base::HistogramTester histograms;
+    network::ResourceRequest request =
+        run_throttles(/*include_variations_throttle=*/false);
+    EXPECT_FALSE(
+        request.cors_exempt_headers.HasHeader(variations::kClientDataHeader));
+    EXPECT_FALSE(request.headers.HasHeader(variations::kClientDataHeader));
+    histograms.ExpectTotalCount("Variations.Headers.RequestContextCategory", 0);
+  }
+}
 
 }  // namespace content

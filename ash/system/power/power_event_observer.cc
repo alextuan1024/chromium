@@ -22,10 +22,12 @@
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/memory/raw_ptr.h"
 #include "base/scoped_multi_source_observation.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chromeos/ash/components/feature_usage/feature_usage_metrics.h"
+#include "chromeos/dbus/power_manager/suspend.pb.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host.h"
 #include "ui/base/user_activity/user_activity_detector.h"
@@ -216,7 +218,7 @@ class CompositorWatcher : public ui::CompositorObserver {
   // state is to determine whether compositors can be safely stopped (i.e. their
   // visibility set to false), so there should be no need for tracking
   // compositors that were hidden to start with.
-  std::map<ui::Compositor*, CompositorInfo> pending_compositing_;
+  std::map<raw_ptr<ui::Compositor>, CompositorInfo> pending_compositing_;
   base::ScopedMultiSourceObservation<ui::Compositor, ui::CompositorObserver>
       compositor_observations_;
 
@@ -312,7 +314,7 @@ void PowerEventObserver::OnLockAnimationsComplete() {
 }
 
 void PowerEventObserver::SuspendImminent(
-    power_manager::SuspendImminent::Reason reason) {
+    power_manager::SuspendImminent_Reason reason) {
   VLOG(1) << "PowerEventObserver::SuspendImminent: reason=" << reason
           << ", lock=" << static_cast<int>(lock_state_);
   suspend_in_progress_ = true;

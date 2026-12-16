@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="cs">
+<translation id="1074351264807130949">Gemini v Chromu může pomocí automatického procházení pracovat ve vašich kartách a pomáhat vám s různými úkoly, jako jsou rezervace schůzek, vkládání věcí do nákupních košíků a podobně. Ukazuje jednotlivé kroky a u těch citlivých se snaží žádat o potvrzení. Kdykoli můžete převzít kontrolu nebo Gemini zastavit.</translation>
 <translation id="1076643793026027628">Odkazy z YouTube v anonymním režimu otevírá Chrome automaticky v anonymních oknech.</translation>
 <translation id="1081114897601629648">Následující hesla se do Správce hesel Google neimportovala, protože neodpovídají požadavkům.</translation>
 <translation id="1086486568852410168">Vyhledat pomocí Google Lens</translation>
@@ -138,9 +139,11 @@ Nové záložky nebude možné do účtu uložit, dokud některé nesmažete. Po
 <translation id="384394811301901750">Google Chrome teď nemůže použít fotoaparát</translation>
 <translation id="3863841106411295595">Přidá zadané adresy URL do seznamu četby v prohlížeči Chrome.</translation>
 <translation id="3878515067127964393">Už žádné kopírování. Nastavte si Chrome v systému iOS jako výchozí prohlížeč.</translation>
+<translation id="3894841891831283994">Vyzkoušejte Gemini v Chromu</translation>
 <translation id="3901001113120561395">Využijte Chrome na maximum.</translation>
 <translation id="3913386780052199712">Jste přihlášeni do Chromu jako</translation>
 <translation id="3913747277937572860">Nastavte si Chrome jako výchozí prohlížeč a otevírejte webový obsah automaticky.</translation>
+<translation id="3921132130819999051">Nechte Chrome procházet internet za vás</translation>
 <translation id="3984746313391923992">Organizace vyžaduje, abyste zůstali odhlášeni z Chromu.</translation>
 <translation id="3988789688219830639">Google Chrome nemá přístup k vašim fotkám nebo videím. Povolte přístup v systému iOS v Nastavení &gt; Soukromí &gt; Fotky.</translation>
 <translation id="4064699917955374540">Pokud chcete používat a ukládat data prohlížeče Chrome ve svém účtu Google, ověřte svoji totožnost.</translation>
@@ -243,6 +246,7 @@ Zkuste před přepnutím účtů pár minut počkat. Pokud teď přepnete účty
 <translation id="6373751563207403289">Bezpečnostní kontrola vás chrání před úniky dat, nebezpečnými weby a dalšími hrozbami. Nechte si zasílat upozornění na problémy s ochranou soukromí nebo zabezpečením, které u vás Chrome zjistí.</translation>
 <translation id="6389317667633680932">Prozkoumejte nové funkce, které vám pomohou využít Chrome na maximum.</translation>
 <translation id="6427126399757991875">Vaše organizace nastavuje Chrome…</translation>
+<translation id="6453685805545451386">Automatické procházení v Chromu vám usnadní práci</translation>
 <translation id="6481963882741794338">Propojte Chrome a další služby Google pro personalizaci a další účely</translation>
 <translation id="6484712497741564393">Jste přihlášeni jako <ph name="EMAIL" />.
 
@@ -372,7 +376,6 @@ Vaše data byla <ph name="TIME" /> zašifrována pomocí heslové fráze. Pokud 
 <translation id="8610372330814566250">Používejte hesla, historii, záložky a kreditní karty z prohlížeče Safari v Chromu</translation>
 <translation id="8630122478628016441">Zapněte možnost Při zavření Chromu zamknout anonymní karty.</translation>
 <translation id="8673726683583791503">Nakupujte pomocí Google Lens</translation>
-<translation id="869525545193934083">Celoobrazovkový videonávod, jak nastavit Chrome jako výchozí prohlížeč: V systému iOS otevřete Nastavení Chromu, klepněte na Výchozí prohlížeč a vyberte Chrome.</translation>
 <translation id="8765470054473112089">Při psaní do adresního řádku nebo vyhledávacího pole odesílá Chrome zadaný text do výchozího vyhledávače, aby vám mohl nabízet lepší návrhy. V anonymním režimu je tato funkce vypnutá.</translation>
 <translation id="8772179140489533211">Zobrazuje výzvy k přihlášení do Chromu.</translation>
 <translation id="8788269841521769222">Toto heslo si nebudete muset pamatovat. Uloží se do Správce hesel Google pro účet <ph name="EMAIL" />.</translation>

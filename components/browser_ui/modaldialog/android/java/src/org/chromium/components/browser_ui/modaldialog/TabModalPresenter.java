@@ -25,8 +25,9 @@ import org.chromium.base.Callback;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.NullUnmarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.content_public.browser.SelectionPopupController;
+import org.chromium.components.browser_ui.widget.animation.CancelAwareAnimatorListener;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.LayoutInflaterUtils;
 import org.chromium.ui.accessibility.AccessibilityState;
 import org.chromium.ui.interpolators.Interpolators;
@@ -142,6 +143,9 @@ public abstract class TabModalPresenter extends ModalDialogManager.Presenter {
         } else if (buttonStyles
                 == ModalDialogProperties.ButtonStyles.PRIMARY_OUTLINE_NEGATIVE_FILLED) {
             style = R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledNegativeButton;
+        } else if (buttonStyles
+                == ModalDialogProperties.ButtonStyles.PRIMARY_FILLED_NEGATIVE_FILLED) {
+            style = R.style.ThemeOverlay_BrowserUI_ModalDialog_FilledButtons;
         }
         mDialogView = loadDialogView(style);
         mModelChangeProcessor =
@@ -273,7 +277,12 @@ public abstract class TabModalPresenter extends ModalDialogManager.Presenter {
             int horizontalMargin =
                     resources.getDimensionPixelSize(
                             R.dimen.modal_dialog_view_horizontal_margin_lff);
-            params.setMargins(horizontalMargin, /* top= */ 0, horizontalMargin, /* bottom= */ 0);
+            int verticalMargin =
+                    ModalDialogFeatureMap.sModalDialogUiPolish.isEnabled()
+                            ? resources.getDimensionPixelSize(
+                                    R.dimen.modal_dialog_view_vertical_margin_lff)
+                            : 0;
+            params.setMargins(horizontalMargin, verticalMargin, horizontalMargin, verticalMargin);
         }
 
         assumeNonNull(mDialogView).setBackgroundResource(R.drawable.dialog_bg_no_shadow);
@@ -285,19 +294,29 @@ public abstract class TabModalPresenter extends ModalDialogManager.Presenter {
                 .setDuration(ENTER_EXIT_ANIMATION_DURATION_MS)
                 .alpha(1f)
                 .setInterpolator(Interpolators.LINEAR_OUT_SLOW_IN_INTERPOLATOR)
+                // onEnd() doesn't run when runExitAnimation() cancels this animation, so a dialog
+                // being dismissed doesn't take focus or become important for accessibility again.
                 .setListener(
-                        new AnimatorListenerAdapter() {
+                        new CancelAwareAnimatorListener() {
                             @Override
-                            public void onAnimationStart(Animator animation) {
+                            public void onStart(Animator animation) {
                                 assumeNonNull(mDialogView)
                                         .onEnterAnimationStarted(animation.getDuration());
                             }
 
                             @Override
                             @SuppressWarnings("AccessibilityFocus")
-                            public void onAnimationEnd(Animator animation) {
+                            public void onEnd(Animator animation) {
                                 if (mDialogView != null) {
                                     updateContainerHierarchy(true);
+                                    // Take keyboard focus only if the dialog came to the front,
+                                    // which marks it important for accessibility. A subclass can
+                                    // keep it behind, e.g. while the URL bar has focus.
+                                    if (mDialogView.getImportantForAccessibility()
+                                                    == View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                                            && !mDialogView.hasFocus()) {
+                                        mDialogView.requestFocus();
+                                    }
                                     mDialogView.post(
                                             () -> {
                                                 if (mDialogView != null) {

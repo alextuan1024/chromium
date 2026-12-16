@@ -31,8 +31,7 @@ class VIZ_SERVICE_EXPORT DCLayerOverlayProcessor final
       public base::PowerStateObserver {
  public:
   using FilterOperationsMap =
-      base::flat_map<AggregatedRenderPassId,
-                     raw_ptr<cc::FilterOperations, CtnExperimental>>;
+      base::flat_map<AggregatedRenderPassId, raw_ptr<cc::FilterOperations>>;
   // When |skip_initialization_for_testing| is true, object will be isolated
   // for unit tests.
   explicit DCLayerOverlayProcessor(
@@ -202,6 +201,11 @@ class VIZ_SERVICE_EXPORT DCLayerOverlayProcessor final
     // at the end of processing overlays. This vector stores indices of damages
     // in |surface_damage_rect_list| that can be removed.
     std::vector<size_t> damages_to_be_removed;
+
+    // Separately track max overlay and underlay counts so we know what z-order
+    // to assign candidates as we process them.
+    int next_overlay_z_order = 1;
+    int next_underlay_z_order = -1;
   };
   using RenderPassCurrentFrameStateMap =
       base::flat_map<raw_ptr<AggregatedRenderPass>,
@@ -228,9 +232,6 @@ class VIZ_SERVICE_EXPORT DCLayerOverlayProcessor final
     // latency canvas or protected video which are allowed for multiple
     // overlays.
     bool has_non_clear_video_overlays = false;
-
-    // Used for recording overlay histograms.
-    bool has_occluding_damage_rect = false;
 
     // Whether to reject all overlays for this frame. This can be true if we
     // have more than one overlay quad and not all of them are promoted to

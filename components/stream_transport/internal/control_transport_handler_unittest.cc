@@ -4,6 +4,7 @@
 
 #include "components/stream_transport/internal/control_transport_handler.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -35,8 +36,8 @@ class TestTransportSession : public TransportSession {
       const google::protobuf::MessageLite& message) override {
     return {};
   }
-  void OnMessage(PayloadType payload_type,
-                 std::string_view serialized_payload) override {}
+  void OnWakeMessage(PayloadType payload_type,
+                     std::string_view serialized_payload) override {}
   void Close() override {}
 
  private:
@@ -56,7 +57,7 @@ class MockTransportSession : public TransportSession {
                const google::protobuf::MessageLite& message),
               (override));
   MOCK_METHOD(void,
-              OnMessage,
+              OnWakeMessage,
               (PayloadType payload_type, std::string_view serialized_payload),
               (override));
   MOCK_METHOD(void, Close, (), (override));
@@ -287,6 +288,141 @@ TEST(ControlTransportHandlerTest, OnMessageStartSessionAckIsSilentNoop) {
   histogram_tester.ExpectUniqueSample(
       "StreamTransport.Downstream.ControlCommand",
       DownstreamControlCommand::kStartSessionAck, 1);
+}
+
+TEST(ControlTransportHandlerTest, OnMessageResendUpstreamInvokesCallback) {
+  base::HistogramTester histogram_tester;
+  TestTransportSession session("session_resend");
+  std::string callback_session_id;
+  int64_t received_from_seq = 0;
+
+  ControlTransportHandler handler(
+      &session, base::DoNothing(), base::DoNothing(),
+      base::BindLambdaForTesting(
+          [&](std::string_view session_id, int64_t from_sequence_number) {
+            callback_session_id = std::string(session_id);
+            received_from_seq = from_sequence_number;
+          }));
+
+  browser_actuator::ControlCommand command;
+  command.mutable_resend_upstream()->set_from_sequence_number(41);
+
+  handler.OnMessage(PayloadType::kControl, command.SerializeAsString());
+
+  EXPECT_EQ(callback_session_id, "session_resend");
+  EXPECT_EQ(received_from_seq, 41);
+  histogram_tester.ExpectUniqueSample(
+      "StreamTransport.Downstream.ControlCommand",
+      DownstreamControlCommand::kResendUpstream, 1);
+}
+
+TEST(ControlTransportHandlerTest, OnMessageResendUpstreamWithNullSessionNoops) {
+  base::HistogramTester histogram_tester;
+  bool resend_called = false;
+
+  ControlTransportHandler handler(
+      nullptr, base::DoNothing(), base::DoNothing(),
+      base::BindLambdaForTesting(
+          [&](std::string_view, int64_t) { resend_called = true; }));
+
+  browser_actuator::ControlCommand command;
+  command.mutable_resend_upstream()->set_from_sequence_number(1);
+
+  handler.OnMessage(PayloadType::kControl, command.SerializeAsString());
+
+  EXPECT_FALSE(resend_called);
+  histogram_tester.ExpectUniqueSample(
+      "StreamTransport.Downstream.ControlCommand",
+      DownstreamControlCommand::kResendUpstream, 1);
+}
+
+TEST(ControlTransportHandlerTest, OnMessageUpstreamUnavailableIsIgnored) {
+  base::HistogramTester histogram_tester;
+  MockTransportSession session("session_1");
+  bool close_channel_called = false;
+  bool close_session_called = false;
+  bool resend_called = false;
+
+  ControlTransportHandler handler(
+      &session,
+      base::BindLambdaForTesting([&]() { close_channel_called = true; }),
+      base::BindLambdaForTesting(
+          [&](std::string_view) { close_session_called = true; }),
+      base::BindLambdaForTesting(
+          [&](std::string_view, int64_t) { resend_called = true; }));
+
+  EXPECT_CALL(session, SendUpstreamMessage(testing::_, testing::_)).Times(0);
+
+  browser_actuator::ControlCommand command;
+  command.mutable_upstream_unavailable()->set_reason(
+      browser_actuator::ControlCommand::UpstreamUnavailable::REASON_EVICTED);
+
+  handler.OnMessage(PayloadType::kControl, command.SerializeAsString());
+
+  EXPECT_FALSE(close_channel_called);
+  EXPECT_FALSE(close_session_called);
+  EXPECT_FALSE(resend_called);
+  histogram_tester.ExpectUniqueSample(
+      "StreamTransport.Downstream.ControlCommand",
+      DownstreamControlCommand::kUpstreamUnavailable, 1);
+}
+
+TEST(ControlTransportHandlerTest, OnMessageReconnectSessionSendsAck) {
+  base::HistogramTester histogram_tester;
+  MockTransportSession session("session_1");
+  ControlTransportHandler handler(&session, base::DoNothing(),
+                                  base::DoNothing());
+
+  EXPECT_CALL(session, SendUpstreamMessage(PayloadType::kControl, testing::_))
+      .WillOnce([&](PayloadType type, const google::protobuf::MessageLite& msg)
+                    -> base::expected<void, SendUpstreamMessageError> {
+        EXPECT_EQ(
+            msg.GetTypeName(),
+            browser_actuator::ControlCommand::default_instance().GetTypeName());
+        const auto* cmd =
+            static_cast<const browser_actuator::ControlCommand*>(&msg);
+        EXPECT_TRUE(cmd->has_reconnect_session_ack());
+        return {};
+      });
+
+  browser_actuator::ControlCommand command;
+  command.mutable_reconnect_session();
+
+  handler.OnMessage(PayloadType::kControl, command.SerializeAsString());
+
+  histogram_tester.ExpectUniqueSample(
+      "StreamTransport.Downstream.ControlCommand",
+      DownstreamControlCommand::kReconnectSession, 1);
+}
+
+TEST(ControlTransportHandlerTest, OnMessageReconnectSessionAckIsIgnored) {
+  base::HistogramTester histogram_tester;
+  MockTransportSession session("session_1");
+  bool close_channel_called = false;
+  bool close_session_called = false;
+  bool resend_called = false;
+
+  ControlTransportHandler handler(
+      &session,
+      base::BindLambdaForTesting([&]() { close_channel_called = true; }),
+      base::BindLambdaForTesting(
+          [&](std::string_view) { close_session_called = true; }),
+      base::BindLambdaForTesting(
+          [&](std::string_view, int64_t) { resend_called = true; }));
+
+  EXPECT_CALL(session, SendUpstreamMessage(testing::_, testing::_)).Times(0);
+
+  browser_actuator::ControlCommand command;
+  command.mutable_reconnect_session_ack();
+
+  handler.OnMessage(PayloadType::kControl, command.SerializeAsString());
+
+  EXPECT_FALSE(close_channel_called);
+  EXPECT_FALSE(close_session_called);
+  EXPECT_FALSE(resend_called);
+  histogram_tester.ExpectUniqueSample(
+      "StreamTransport.Downstream.ControlCommand",
+      DownstreamControlCommand::kReconnectSessionAck, 1);
 }
 
 }  // namespace

@@ -18,7 +18,10 @@
 // Requests pausing the active actuation task.
 - (void)pauseActuation;
 
-// Called when the user triggers `action` on the active intervention UI.
+// Called when the user triggers `action` of the pending intervention from the
+// header. Same selector as in `ActuationInterventionMutator`, so that both are
+// handled alike.
+// TODO(crbug.com/583897274): Remove once the host owns the header.
 - (void)didTriggerInterventionAction:(ActuationInterventionAction*)action;
 
 @end

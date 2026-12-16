@@ -11,7 +11,6 @@
 
 #include "base/check.h"
 #include "base/feature_list.h"
-#include "base/notreached.h"
 #include "base/types/optional_ref.h"
 #include "base/types/optional_util.h"
 #include "build/build_config.h"
@@ -281,7 +280,9 @@ bool CookieSettingsBase::IsAnyStorageAccessAllowed(
          // ensure that only partitioned storage is available. This developer
          // flag is meant to simulate Chrome's behavior when 3P cookies are
          // turned down to help developers test their site.
-         net::cookie_util::IsForceThirdPartyCookieBlockingEnabled();
+         (net::cookie_util::IsForceThirdPartyCookieBlockingEnabled() &&
+          !overrides.Has(
+              net::CookieSettingOverride::kForceDisablePartitionedCookies));
 }
 
 bool CookieSettingsBase::IsCookieSessionOnly(const GURL& origin) const {
@@ -292,35 +293,6 @@ bool CookieSettingsBase::IsCookieSessionOnly(const GURL& origin) const {
       origin, GURL(), ContentSettingsType::COOKIES, &setting_info);
   DCHECK(IsValidSetting(setting));
   return setting == CONTENT_SETTING_SESSION_ONLY;
-}
-
-net::CookieAccessSemantics
-CookieSettingsBase::GetCookieAccessSemanticsForDomain(
-    std::string_view cookie_domain) const {
-  ContentSetting setting = GetSettingForLegacyCookieAccess(cookie_domain);
-  DCHECK(IsValidSettingForLegacyAccess(setting));
-  switch (setting) {
-    case CONTENT_SETTING_ALLOW:
-      return net::CookieAccessSemantics::LEGACY;
-    case CONTENT_SETTING_BLOCK:
-      return net::CookieAccessSemantics::NONLEGACY;
-    default:
-      NOTREACHED();
-  }
-}
-
-net::CookieScopeSemantics CookieSettingsBase::GetCookieScopeSemanticsForDomain(
-    std::string_view cookie_domain) const {
-  ContentSetting setting = GetSettingForLegacyCookieScope(cookie_domain);
-  DCHECK(IsValidSettingForLegacyAccess(setting));
-  switch (setting) {
-    case CONTENT_SETTING_ALLOW:
-      return net::CookieScopeSemantics::LEGACY;
-    case CONTENT_SETTING_BLOCK:
-      return net::CookieScopeSemantics::NONLEGACY;
-    default:
-      NOTREACHED();
-  }
 }
 
 CookieSettingsBase::ModifierMode CookieSettingsBase::GetModifierMode(
@@ -434,13 +406,16 @@ CookieSettingsBase::GetCookieSettingInternal(
     url = websocket_mapped_url;
   }
 
+  const bool allow_partitioned_cookies = !overrides.Has(
+      net::CookieSettingOverride::kForceDisablePartitionedCookies);
+
   // Auto-allow in extensions or for WebUI embedding a secure origin.
   if (ShouldAlwaysAllowCookies(url, first_party_url, overrides)) {
     if (info) {
       *info = SettingInfo{};
     }
     return CookieSettingWithMetadata{/*cookie_setting=*/CONTENT_SETTING_ALLOW,
-                                     /*allow_partitioned_cookies=*/true,
+                                     allow_partitioned_cookies,
                                      /*is_explicit_setting=*/false,
                                      /*third_party_cookie_allow_mechanism=*/
                                      ThirdPartyCookieAllowMechanism::kNone,
@@ -484,13 +459,12 @@ CookieSettingsBase::GetCookieSettingInternal(
     }
     const CookieSettingWithMetadata out{
         cookie_setting,
-        /*allow_partitioned_cookies=*/true,
+        allow_partitioned_cookies,
         is_explicit_setting,
         /*third_party_cookie_allow_mechanism=*/allow_cookies->mechanism,
         is_third_party_request,
     };
     CHECK(!out.BlockedByThirdPartyCookieBlocking());
-    CHECK(out.allow_partitioned_cookies());
     return out;
   }
 
@@ -503,14 +477,10 @@ CookieSettingsBase::GetCookieSettingInternal(
       *info = std::move(setting_info);
     }
     const CookieSettingWithMetadata out{
-        CONTENT_SETTING_BLOCK,
-        /*allow_partitioned_cookies=*/true,
-        is_explicit_setting,
-        ThirdPartyCookieAllowMechanism::kNone,
-        is_third_party_request,
-    };
-    CHECK(out.BlockedByThirdPartyCookieBlocking());
-    CHECK(out.allow_partitioned_cookies());
+        CONTENT_SETTING_BLOCK, allow_partitioned_cookies, is_explicit_setting,
+        ThirdPartyCookieAllowMechanism::kNone, is_third_party_request};
+    CHECK_EQ(out.BlockedByThirdPartyCookieBlocking(),
+             allow_partitioned_cookies);
     return out;
   }
 
@@ -528,7 +498,6 @@ CookieSettingsBase::GetCookieSettingInternal(
       is_third_party_request,
   };
   CHECK(!out.BlockedByThirdPartyCookieBlocking());
-  CHECK(!out.allow_partitioned_cookies());
   return out;
 }
 
@@ -613,30 +582,6 @@ bool CookieSettingsBase::IsAllowedByStorageAccessGrant(
                            /*info=*/nullptr) == CONTENT_SETTING_ALLOW;
 }
 
-ContentSetting CookieSettingsBase::GetSettingForLegacyCookieAccess(
-    std::string_view cookie_domain) const {
-  // The content setting patterns are treated as domains, not URLs, so the
-  // scheme is irrelevant (so we can just arbitrarily pass false).
-  GURL cookie_domain_url = net::cookie_util::CookieOriginToURL(
-      cookie_domain, false /* secure scheme */);
-
-  return GetContentSetting(cookie_domain_url, GURL(),
-                           ContentSettingsType::LEGACY_COOKIE_ACCESS,
-                           /*info=*/nullptr);
-}
-
-ContentSetting CookieSettingsBase::GetSettingForLegacyCookieScope(
-    std::string_view cookie_domain) const {
-  // The content setting patterns are treated as registrable domains, not URLs,
-  // so the scheme is irrelevant (so we can just arbitrarily pass false).
-  net::SchemefulSite registrable_domain(net::cookie_util::CookieOriginToURL(
-      cookie_domain, false /*secure_scheme=*/));
-
-  return GetContentSetting(registrable_domain.GetURL(), GURL(),
-                           ContentSettingsType::LEGACY_COOKIE_SCOPE,
-                           /*info=*/nullptr);
-}
-
 // static
 bool CookieSettingsBase::IsValidSetting(ContentSetting setting) {
   return (setting == CONTENT_SETTING_ALLOW ||
@@ -649,11 +594,6 @@ bool CookieSettingsBase::IsAllowed(ContentSetting setting) {
   DCHECK(IsValidSetting(setting));
   return (setting == CONTENT_SETTING_ALLOW ||
           setting == CONTENT_SETTING_SESSION_ONLY);
-}
-
-// static
-bool CookieSettingsBase::IsValidSettingForLegacyAccess(ContentSetting setting) {
-  return (setting == CONTENT_SETTING_ALLOW || setting == CONTENT_SETTING_BLOCK);
 }
 
 }  // namespace content_settings

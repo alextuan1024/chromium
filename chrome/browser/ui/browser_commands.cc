@@ -43,6 +43,9 @@
 #include "chrome/browser/contextual_tasks/contextual_tasks_side_panel_coordinator.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_utils.h"
 #include "chrome/browser/devtools/devtools_window.h"
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#include "chrome/browser/dino/dino_bookmark_iph_controller.h"
+#endif
 #include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/favicon/favicon_utils.h"
 #include "chrome/browser/feedback/report_unsafe_site_dialog.h"
@@ -107,8 +110,6 @@
 #include "chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h"
 #include "chrome/browser/ui/scoped_tabbed_browser_displayer.h"
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_bubble.h"
-#include "chrome/browser/ui/sharing_hub/screenshot/screenshot_captured_bubble_controller.h"
-#include "chrome/browser/ui/sharing_hub/sharing_hub_bubble_controller.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry_key.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
@@ -224,6 +225,7 @@
 #include "ui/base/models/list_selection_model.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/base/scoped_time.h"
 #include "ui/events/event.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/views/accessibility/view_accessibility.h"
@@ -254,7 +256,6 @@
 
 #if BUILDFLAG(ENABLE_PDF)
 #include "chrome/browser/pdf/pdf_extension_util.h"
-#include "pdf/pdf_features.h"
 #endif
 
 #if BUILDFLAG(ENABLE_PRINTING)
@@ -291,9 +292,10 @@
 #endif
 
 #if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/browser_element_identifiers.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
-#include "chrome/browser/ui/toasts/toast_features.h"
 #include "chrome/browser/ui/views/contextual_tasks/contextual_tasks_close_button_controller.h"
 #endif
 
@@ -497,9 +499,11 @@ void MoveGroupToWindowImpl(BrowserWindowInterface* source,
   target->GetWindow()->Show();
 }
 
-void MoveTabsToWindowImpl(BrowserWindowInterface* source,
-                          BrowserWindowInterface* target,
-                          const std::vector<int>& tab_indices) {
+void MoveTabsToWindowImpl(
+    BrowserWindowInterface* source,
+    BrowserWindowInterface* target,
+    const std::vector<int>& tab_indices,
+    std::optional<tab_groups::TabGroupId> target_group = std::nullopt) {
   if (tab_indices.empty()) {
     return;
   }
@@ -519,30 +523,67 @@ void MoveTabsToWindowImpl(BrowserWindowInterface* source,
           ? source_model->GetActiveTab()
           : source_model->GetTabAtIndex(tab_indices[0]);
 
+  // Insert directly into `target_group` so that an ungrouped active tab does
+  // not end focus mode in `target`.
+  std::optional<tab_groups::TabGroupId> insertion_group;
+  if (target_group.has_value() && target_model->group_model() &&
+      target_model->group_model()->ContainsTabGroup(*target_group)) {
+    insertion_group = target_group;
+  }
+  const auto insertion_index = [&]() {
+    return insertion_group.has_value()
+               ? static_cast<int>(target_model->group_model()
+                                      ->GetTabGroup(*insertion_group)
+                                      ->ListTabs()
+                                      .end())
+               : target_model->count();
+  };
+
   for (auto& tab_or_collection :
        source_model->DetachTabsAndCollectionsForInsertion(tab_indices)) {
     if (auto tab =
             std::get_if<std::unique_ptr<DetachedTab>>(&tab_or_collection)) {
       bool active = active_tab == tab->get()->tab.get();
-      bool pinned = tab->get()->was_pinned_at_time_of_removal;
+      // Grouped tabs cannot be pinned.
+      bool pinned = !insertion_group.has_value() &&
+                    tab->get()->was_pinned_at_time_of_removal;
       int add_types = (active ? AddTabTypes::ADD_ACTIVE : 0) |
                       (pinned ? AddTabTypes::ADD_PINNED : 0);
-      target_model->InsertDetachedTabAt(target_model->count(),
-                                        std::move(tab->get()->tab), add_types);
+      target_model->InsertDetachedTabAt(insertion_index(),
+                                        std::move(tab->get()->tab), add_types,
+                                        insertion_group);
     } else if (auto collection =
                    std::get_if<std::unique_ptr<DetachedTabCollection>>(
                        &tab_or_collection)) {
       if (std::holds_alternative<std::unique_ptr<tabs::TabGroupTabCollection>>(
               collection->get()->collection_)) {
+        // Groups cannot nest, and flattening a whole group here would bypass
+        // saved-group deletion confirmation. Append this and later tabs to keep
+        // their order.
+        insertion_group.reset();
         target_model->InsertDetachedTabGroupAt(std::move(*collection),
                                                target_model->count());
       } else {
-        bool pinned = collection->get()->pinned_;
+        // Activate `active_tab` if it fell back to a tab in an inactive split.
+        if (!collection->get()->active_index_.has_value()) {
+          int index = 0;
+          for (tabs::TabInterface* split_tab :
+               *std::get<std::unique_ptr<tabs::SplitTabCollection>>(
+                   collection->get()->collection_)) {
+            if (split_tab == active_tab) {
+              collection->get()->active_index_ = index;
+              break;
+            }
+            ++index;
+          }
+        }
+        bool pinned =
+            !insertion_group.has_value() && collection->get()->pinned_;
         target_model->InsertDetachedSplitTabAt(
             std::move(*collection),
             pinned ? target_model->IndexOfFirstNonPinnedTab()
-                   : target_model->count(),
-            pinned);
+                   : insertion_index(),
+            pinned, insertion_group);
       }
     }
   }
@@ -556,7 +597,8 @@ BrowserWindowInterface* CreateNewBrowser(BrowserWindowInterface* browser,
                                          bool user_gesture) {
   return waap::CreateBrowserWindowAndRecordCreationSource(
       BrowserWindowCreateParams(browser->GetProfile(), user_gesture),
-      waap::NewWindowCreationSource::kMoveTabsToNewWindow);
+      waap::NewWindowCreationSource::kMoveTabsToNewWindow,
+      ui::ScopedTime::GetCurrent(ui::kInputEventTime));
 }
 
 struct MruTabEntry {
@@ -984,9 +1026,11 @@ void ReloadInternal(BrowserWindowInterface* browser,
     // a defensive copy into a more stable form before we begin. We take
     // WebContents* so we can follow the tabs as they shift within the same
     // tabstrip (e.g. if `disposition` is NEW_BACKGROUND_TAB).
-    for (tabs::TabInterface* t :
+    for (tabs::TabHandle handle :
          tab_strip_model->selection_model().selected_tabs()) {
-      tabs_to_reload.push_back(t);
+      if (tabs::TabInterface* t = handle.Get()) {
+        tabs_to_reload.push_back(t);
+      }
     }
   } else {
     CHECK(active_tab);
@@ -1159,7 +1203,9 @@ int GetContentRestrictions(const BrowserWindowInterface* browser) {
   return content_restrictions;
 }
 
-void NewEmptyWindow(Profile* profile, bool should_trigger_session_restore) {
+void NewEmptyWindow(Profile* profile,
+                    bool should_trigger_session_restore,
+                    base::TimeTicks trigger_time) {
   bool off_the_record = profile->IsOffTheRecord();
   if (off_the_record) {
     if (IncognitoModePrefs::GetAvailability(profile) ==
@@ -1185,11 +1231,11 @@ void NewEmptyWindow(Profile* profile, bool should_trigger_session_restore) {
     } else {
       base::RecordAction(UserMetricsAction("NewIncognitoWindow2"));
     }
-    OpenEmptyWindow(otr_profile, should_trigger_session_restore);
+    OpenEmptyWindow(otr_profile, should_trigger_session_restore, trigger_time);
   } else if (!should_trigger_session_restore) {
     base::RecordAction(UserMetricsAction("NewWindow"));
     OpenEmptyWindow(profile->GetOriginalProfile(),
-                    /*should_trigger_session_restore=*/false);
+                    /*should_trigger_session_restore=*/false, trigger_time);
   } else {
     base::RecordAction(UserMetricsAction("NewWindow"));
     SessionService* session_service =
@@ -1198,13 +1244,15 @@ void NewEmptyWindow(Profile* profile, bool should_trigger_session_restore) {
     if (!session_service ||
         !session_service->RestoreIfNecessary(StartupTabs(),
                                              /* restore_apps */ false)) {
-      OpenEmptyWindow(profile->GetOriginalProfile());
+      OpenEmptyWindow(profile->GetOriginalProfile(),
+                      /*should_trigger_session_restore=*/true, trigger_time);
     }
   }
 }
 
 BrowserWindowInterface* OpenEmptyWindow(Profile* profile,
-                                        bool should_trigger_session_restore) {
+                                        bool should_trigger_session_restore,
+                                        base::TimeTicks trigger_time) {
   if (GetBrowserWindowCreationStatusForProfile(*profile) !=
       BrowserWindowInterface::CreationStatus::kOk) {
     return nullptr;
@@ -1221,7 +1269,8 @@ BrowserWindowInterface* OpenEmptyWindow(Profile* profile,
 
   BrowserWindowInterface* browser =
       waap::CreateBrowserWindowAndRecordCreationSource(
-          std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow);
+          std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow,
+          trigger_time);
 
   // Startup tabs could be created during browser creation. Add an empty tab
   // only if no tabs are created.
@@ -1513,6 +1562,7 @@ base::WeakPtr<content::NavigationHandle> OpenCurrentURL(
   params.url_typed_with_http_scheme =
       location_bar->navigation_params().url_typed_with_http_scheme;
   params.extra_headers = location_bar->navigation_params().extra_headers;
+  params.remove_extra_headers_on_cross_origin_redirect = true;
   auto result = Navigate(&params);
 
 #if BUILDFLAG(ENABLE_EXTENSIONS)
@@ -1539,7 +1589,7 @@ void Stop(BrowserWindowInterface* browser) {
   browser->GetTabStripModel()->GetActiveWebContents()->Stop();
 }
 
-void NewWindow(BrowserWindowInterface* browser) {
+void NewWindow(BrowserWindowInterface* browser, base::TimeTicks trigger_time) {
   Profile* const profile = browser->GetProfile();
 #if BUILDFLAG(IS_MAC)
   // Web apps should open a window to their launch page.
@@ -1576,11 +1626,13 @@ void NewWindow(BrowserWindowInterface* browser) {
   }
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
 #endif  // BUILDFLAG(IS_MAC)
-  NewEmptyWindow(profile->GetOriginalProfile());
+  NewEmptyWindow(profile->GetOriginalProfile(),
+                 /*should_trigger_session_restore=*/true, trigger_time);
 }
 
-void NewIncognitoWindow(Profile* profile) {
-  NewEmptyWindow(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
+void NewIncognitoWindow(Profile* profile, base::TimeTicks trigger_time) {
+  NewEmptyWindow(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true),
+                 /*should_trigger_session_restore=*/true, trigger_time);
 }
 
 void CloseWindow(BrowserWindowInterface* browser) {
@@ -1744,8 +1796,9 @@ void CloseTab(BrowserWindowInterface* browser) {
   const auto& selected_tabs =
       browser->GetTabStripModel()->selection_model().selected_tabs();
   bool all_selected_tabs_pinned = !selected_tabs.empty();
-  for (const tabs::TabInterface* tab : selected_tabs) {
-    if (!tab->IsPinned()) {
+  for (tabs::TabHandle handle : selected_tabs) {
+    const tabs::TabInterface* tab = handle.Get();
+    if (!tab || !tab->IsPinned()) {
       all_selected_tabs_pinned = false;
       break;
     }
@@ -2018,10 +2071,12 @@ bool CanDuplicateTabAt(const BrowserWindowInterface* browser, int index) {
   return contents;
 }
 
-void MoveTabsToExistingWindow(BrowserWindowInterface* source,
-                              BrowserWindowInterface* target,
-                              const std::vector<int>& tab_indices) {
-  MoveTabsToWindowImpl(source, target, tab_indices);
+void MoveTabsToExistingWindow(
+    BrowserWindowInterface* source,
+    BrowserWindowInterface* target,
+    const std::vector<int>& tab_indices,
+    std::optional<tab_groups::TabGroupId> target_group) {
+  MoveTabsToWindowImpl(source, target, tab_indices, target_group);
 }
 
 void MoveGroupToExistingWindow(BrowserWindowInterface* source,
@@ -2189,10 +2244,6 @@ bool GroupAllUngroupedTabs(BrowserWindowInterface* browser) {
 }
 
 void AddNewTabToRecentGroup(BrowserWindowInterface* browser) {
-  if (!base::FeatureList::IsEnabled(features::kNewTabButtonContextMenu)) {
-    return;
-  }
-
   TabStripModel* tab_strip_model = browser->GetTabStripModel();
 
   if (!tab_strip_model->SupportsTabGroups()) {
@@ -2309,6 +2360,16 @@ void Exit() {
 
 void BookmarkCurrentTab(BrowserWindowInterface* browser) {
   base::RecordAction(base::UserMetricsAction("Star"));
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+  if (dino::MaybeBookmarkDinoFromIph(browser)) {
+    if (browser->IsActive()) {
+      BrowserWindow::FromBrowser(browser)->ShowBookmarkBubble(
+          GURL(dino::kDinoUrl), /*already_bookmarked=*/false);
+    }
+    RecordBookmarksAdded(browser->GetProfile());
+    return;
+  }
+#endif
   BookmarkModel* model =
       BookmarkModelFactory::GetForBrowserContext(browser->GetProfile());
   GURL url;
@@ -2343,8 +2404,7 @@ void BookmarkCurrentTabInFolder(BrowserWindowInterface* browser,
   if (!BookmarkCurrentTabHelper(browser, model, &url, &title)) {
     return;
   }
-  const bookmarks::BookmarkNode* parent =
-      bookmarks::GetBookmarkNodeByID(model, folder_id);
+  const bookmarks::BookmarkNode* parent = model->GetNodeById(folder_id);
   if (parent) {
     bool was_bookmarked_by_user = bookmarks::IsBookmarkedByUser(model, url);
     model->AddNewURL(parent, 0, title, url);
@@ -2416,19 +2476,17 @@ void MoveTabsToReadLater(BrowserWindowInterface* browser,
   }
 
 #if !BUILDFLAG(IS_ANDROID)
-  if (toast_features::IsEnabled(toast_features::kReadingListToast)) {
-    // Don't show the reading list toast if the side panel is visible.
-    if (SidePanelUI::From(browser)->IsSidePanelEntryShowing(
-            SidePanelEntryKey(SidePanelEntryId::kReadingList))) {
-      return;
-    }
+  // Don't show the reading list toast if the side panel is visible.
+  if (SidePanelUI::From(browser)->IsSidePanelEntryShowing(
+          SidePanelEntryKey(SidePanelEntryId::kReadingList))) {
+    return;
+  }
 
-    ToastController* const toast_controller = ToastController::From(browser);
-    if (toast_controller) {
-      ToastParams params = ToastParams(ToastId::kAddedToReadingList);
-      params.body_string_cardinality_param = added_to_read_later;
-      toast_controller->MaybeShowToast(std::move(params));
-    }
+  ToastController* const toast_controller = ToastController::From(browser);
+  if (toast_controller) {
+    ToastParams params = ToastParams(ToastId::kAddedToReadingList);
+    params.body_string_cardinality_param = added_to_read_later;
+    toast_controller->MaybeShowToast(std::move(params));
   }
 #endif
 }
@@ -2624,23 +2682,6 @@ void GenerateQRCode(BrowserWindowInterface* browser) {
   controller->ShowBubble(entry->GetURL());
 }
 
-void SharingHub(BrowserWindowInterface* browser) {
-  WebContents* web_contents =
-      browser->GetTabStripModel()->GetActiveWebContents();
-  sharing_hub::SharingHubBubbleController* controller =
-      sharing_hub::SharingHubBubbleController::CreateOrGetFromWebContents(
-          web_contents);
-  controller->ShowBubble(share::ShareAttempt(web_contents));
-}
-
-void ScreenshotCapture(BrowserWindowInterface* browser) {
-  WebContents* web_contents =
-      browser->GetTabStripModel()->GetActiveWebContents();
-  sharing_hub::ScreenshotCapturedBubbleController* controller =
-      sharing_hub::ScreenshotCapturedBubbleController::Get(web_contents);
-  controller->Capture(browser);
-}
-
 void ShowTtcMenuItem(BrowserWindowInterface* browser) {
   if (ttc::EntrypointController* controller =
           ttc::EntrypointController::From(browser)) {
@@ -2657,8 +2698,7 @@ void SavePage(BrowserWindowInterface* browser) {
     base::RecordAction(UserMetricsAction("PDF.SavePage"));
 #if BUILDFLAG(ENABLE_PDF)
     // The PDF viewer may handle the event by itself.
-    if (chrome_pdf::features::IsOopifPdfEnabled() &&
-        pdf_extension_util::MaybeDispatchSaveEvent(
+    if (pdf_extension_util::MaybeDispatchSaveEvent(
             current_tab->GetPrimaryMainFrame())) {
       return;
     }
@@ -2890,9 +2930,19 @@ void CloseFind(BrowserWindowInterface* browser) {
       find_in_page::SelectionAction::kKeep, find_in_page::ResultAction::kKeep);
 }
 
+content::WebContents* GetZoomTargetWebContents(
+    BrowserWindowInterface* browser) {
+  if (SidePanelUI* const side_panel_ui = SidePanelUI::From(browser)) {
+    if (content::WebContents* const side_panel_contents =
+            side_panel_ui->GetFocusedZoomableContents()) {
+      return side_panel_contents;
+    }
+  }
+  return browser->GetTabStripModel()->GetActiveWebContents();
+}
+
 void Zoom(BrowserWindowInterface* browser, content::PageZoom zoom) {
-  zoom::PageZoom::Zoom(browser->GetTabStripModel()->GetActiveWebContents(),
-                       zoom);
+  zoom::PageZoom::Zoom(GetZoomTargetWebContents(browser), zoom);
 }
 
 namespace {
@@ -3095,7 +3145,7 @@ void MaybeUpdateChrome(BrowserWindowInterface* browser) {
                               /*auto_update_enabled=*/false);
   } else {
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-    chrome::AttemptRelaunch();
+    chrome::AttemptRelaunch(chrome::RestartReason::kMenuRelaunch);
 #else
     base::RecordAction(UserMetricsAction("UpdateChrome"));
     BrowserWindow::FromBrowser(browser)->ShowUpdateChromeDialog();
@@ -3200,13 +3250,16 @@ void CopyURL(BrowserWindowInterface* browser,
   scw.WriteText(base::UTF8ToUTF16(web_contents->GetVisibleURL().spec()));
 
 #if !BUILDFLAG(IS_ANDROID)
-  if (toast_features::IsEnabled(toast_features::kLinkCopiedToast)) {
-    ToastController* const toast_controller = ToastController::From(browser);
-    if (toast_controller) {
-      ToastParams params(ToastId::kLinkCopied);
-      params.body_string_cardinality_param = 1;
-      toast_controller->MaybeShowToast(std::move(params));
+  if (browser) {
+    if (auto* browser_elements = BrowserElements::From(browser)) {
+      browser_elements->NotifyEvent(kBrowserViewElementId, kUrlCopiedEventId);
     }
+  }
+  ToastController* const toast_controller = ToastController::From(browser);
+  if (toast_controller) {
+    ToastParams params(ToastId::kLinkCopied);
+    params.body_string_cardinality_param = 1;
+    toast_controller->MaybeShowToast(std::move(params));
   }
 #endif
 }

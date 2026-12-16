@@ -95,11 +95,6 @@ export class ExtensionsItemListElement extends ExtensionsItemListElementBase {
         type: Boolean,
         state: true,
       },
-
-      showExtensionsPinnedByDefault_: {
-        type: Boolean,
-        state: true,
-      },
     };
   }
 
@@ -110,7 +105,7 @@ export class ExtensionsItemListElement extends ExtensionsItemListElementBase {
   accessor isMv2DeprecationNoticeDismissed: boolean = false;
   accessor extensionsPinnedByDefault: boolean = false;
   accessor filter: string = '';
-  protected accessor showExtensionsPinnedByDefault_: boolean =
+  protected readonly showExtensionsPinnedByDefault_: boolean =
       loadTimeData.getBoolean('enableExtensionsPinnedByDefault');
   protected accessor filteredExtensions_:
       chrome.developerPrivate.ExtensionInfo[] = [];
@@ -216,8 +211,10 @@ export class ExtensionsItemListElement extends ExtensionsItemListElementBase {
       return null;
     }
 
-    return i => [i.name, i.id].some(
-               s => s.toLowerCase().includes(formattedFilter));
+    return i => {
+      return [i.name, i.id].some(
+          s => s.toLowerCase().includes(formattedFilter));
+    };
   }
 
   /**
@@ -237,10 +234,10 @@ export class ExtensionsItemListElement extends ExtensionsItemListElementBase {
    * in the review panel.
    */
   private computeUnsafeExtensions_(): chrome.developerPrivate.ExtensionInfo[] {
-    return this.extensions.filter(
-        extension =>
-            !!(extension.safetyCheckText &&
-               extension.safetyCheckText.panelString));
+    return this.extensions.filter(extension => {
+      return !!(
+          extension.safetyCheckText && extension.safetyCheckText.panelString);
+    });
   }
 
   /**
@@ -259,7 +256,6 @@ export class ExtensionsItemListElement extends ExtensionsItemListElementBase {
     // none left after the user finished reviewing the extensions.
     return this.unsafeExtensions_.length !== 0 || this.reviewPanelShown_;
   }
-
 
   /*
    * Indicates whether the mv2 deprecation panel is shown.

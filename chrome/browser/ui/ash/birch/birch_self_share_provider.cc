@@ -8,9 +8,9 @@
 #include "ash/birch/birch_model.h"
 #include "ash/constants/ash_pref_names.h"
 #include "ash/shell.h"
+#include "base/check_deref.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
-#include "chrome/browser/profiles/profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/send_tab_to_self/metrics_util.h"
 #include "components/send_tab_to_self/send_tab_to_self_entry.h"
@@ -19,32 +19,17 @@
 
 namespace ash {
 
-namespace {
-
-// The time before a `SendTabToSelfEntry` should be excluded from the
-// `BirchModel`. This is the same expiration time for a device in
-// `GetTargetDeviceInfoSortedList` for `SendTabToSelfBridge`.
-constexpr base::TimeDelta kEntryExpiration = base::Days(10);
-
-bool IsEntryExpired(base::Time shared_time) {
-  return base::Time::Now() - shared_time > kEntryExpiration;
-}
-
-}  // namespace
-
 BirchSelfShareProvider::BirchSelfShareProvider(
-    Profile* profile,
+    PrefService* prefs,
     send_tab_to_self::SendTabToSelfSyncService* sync_service)
-    : profile_(profile), sync_service_(sync_service) {
+    : prefs_(CHECK_DEREF(prefs)), sync_service_(sync_service) {
   CHECK(sync_service_);
 }
 
 BirchSelfShareProvider::~BirchSelfShareProvider() = default;
 
 void BirchSelfShareProvider::RequestBirchDataFetch() {
-  const auto* const pref_service = profile_->GetPrefs();
-  if (!pref_service ||
-      !pref_service->GetList(prefs::kContextualGoogleIntegrationsConfiguration)
+  if (!prefs_->GetList(prefs::kContextualGoogleIntegrationsConfiguration)
            .contains(prefs::kChromeSyncIntegrationName)) {
     // ChromeSync integration is disabled by policy.
     Shell::Get()->birch_model()->SetSelfShareItems({});
@@ -89,11 +74,11 @@ void BirchSelfShareProvider::RequestBirchDataFetch() {
 
   items_.clear();
 
+  const base::Time now = base::Time::Now();
   for (std::string guid : new_guids) {
     const send_tab_to_self::SendTabToSelfEntry* entry =
         model->GetEntryByGUID(guid);
-    if (entry && !entry->IsOpened() &&
-        !IsEntryExpired(entry->GetSharedTime())) {
+    if (entry && !entry->IsOpened() && !entry->IsExpired(now)) {
       const std::string entry_guid = entry->GetGUID();
       const std::string device_cache_guid =
           entry->GetTargetDeviceSyncCacheGuid();

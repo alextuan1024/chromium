@@ -9,6 +9,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyFloat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -30,12 +32,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.cc.input.BrowserControlsSnapHintAction;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.components.embedder_support.view.ContentView;
 import org.chromium.content_public.browser.WebContents;
@@ -49,7 +53,9 @@ import org.chromium.ui.mojom.VirtualKeyboardMode;
 @EnableFeatures(ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU)
 @DisableFeatures(ChromeFeatureList.ANIMATED_IMAGE_DRAG_SHADOW)
 public class TabViewAndroidDelegateTest {
-    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
+
     private final ArgumentCaptor<TabObserver> mTabObserverCaptor =
             ArgumentCaptor.forClass(TabObserver.class);
 
@@ -77,7 +83,6 @@ public class TabViewAndroidDelegateTest {
         when(mWindowAndroid.getApplicationBottomInsetTracker())
                 .thenReturn(mApplicationInsetSupplier);
         when(mTab.getWindowAndroid()).thenReturn(mWindowAndroid);
-        when(mTab.getWebContents()).thenReturn(mWebContents);
 
         mContentView =
                 ContentView.createContentView(
@@ -88,6 +93,7 @@ public class TabViewAndroidDelegateTest {
 
     @Test
     public void testInset() {
+        when(mTab.getWebContents()).thenReturn(mWebContents);
         mVisualViewportInsetSupplier.set(10);
         assertEquals(
                 "The bottom inset for the tab should be non-zero.",
@@ -97,6 +103,7 @@ public class TabViewAndroidDelegateTest {
 
     @Test
     public void testInset_afterHidden() {
+        when(mTab.getWebContents()).thenReturn(mWebContents);
         mVisualViewportInsetSupplier.set(10);
 
         when(mTab.isHidden()).thenReturn(true);
@@ -110,6 +117,7 @@ public class TabViewAndroidDelegateTest {
 
     @Test
     public void testInset_afterDetachAndAttach() {
+        when(mTab.getWebContents()).thenReturn(mWebContents);
         mVisualViewportInsetSupplier.set(10);
 
         assertEquals(
@@ -170,5 +178,70 @@ public class TabViewAndroidDelegateTest {
         mViewAndroidDelegate.autofill(new SparseArray<>());
         verify(mTab, never()).changeWebContentBackgroundColor(anyInt());
         verify(mTab, never()).autofill(any());
+    }
+
+    @Test
+    public void testOnBrowserControlsSnapHintChanged_forwardsToOffsetHelper() {
+        TabBrowserControlsOffsetHelper helper = mock(TabBrowserControlsOffsetHelper.class);
+        TabBrowserControlsOffsetHelper.setInstanceForTesting(helper);
+
+        mViewAndroidDelegate.onBrowserControlsSnapHintChanged(
+                BrowserControlsSnapHintAction.CAN_SHOW,
+                /* slowness= */ 0.5f,
+                /* isScrollEndOrInertial= */ true);
+        verify(helper)
+                .notifyControlsSnapHintChanged(
+                        BrowserControlsSnapHintAction.CAN_SHOW,
+                        /* slowness= */ 0.5f,
+                        /* isScrollEndOrInertial= */ true);
+    }
+
+    @Test
+    public void testOnBrowserControlsSnapHintChanged_ignoredAfterDestroy() {
+        TabBrowserControlsOffsetHelper helper = mock(TabBrowserControlsOffsetHelper.class);
+        TabBrowserControlsOffsetHelper.setInstanceForTesting(helper);
+
+        mViewAndroidDelegate.destroy();
+        mViewAndroidDelegate.onBrowserControlsSnapHintChanged(
+                BrowserControlsSnapHintAction.CAN_HIDE,
+                /* slowness= */ 0.5f,
+                /* isScrollEndOrInertial= */ false);
+        verify(helper, never()).notifyControlsSnapHintChanged(anyInt(), anyFloat(), anyBoolean());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void testOnControlsChanged_forwardsRendererOffsets() {
+        TabBrowserControlsOffsetHelper helper = mock(TabBrowserControlsOffsetHelper.class);
+        TabBrowserControlsOffsetHelper.setInstanceForTesting(helper);
+
+        mViewAndroidDelegate.onControlsChanged(
+                /* topControlsOffsetY= */ -10,
+                /* contentOffsetY= */ 20,
+                /* topControlsMinHeightOffsetY= */ 5,
+                /* bottomControlsOffsetY= */ 30,
+                /* bottomControlsMinHeightOffsetY= */ 15);
+        verify(helper)
+                .setOffsets(
+                        /* topControlsOffset= */ -10,
+                        /* contentOffset= */ 20,
+                        /* topControlsMinHeightOffset= */ 5,
+                        /* bottomControlsOffset= */ 30,
+                        /* bottomControlsMinHeightOffset= */ 15);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void testOnControlsChanged_ignoresRendererOffsetsWithControlsInBrowser() {
+        TabBrowserControlsOffsetHelper helper = mock(TabBrowserControlsOffsetHelper.class);
+        TabBrowserControlsOffsetHelper.setInstanceForTesting(helper);
+
+        mViewAndroidDelegate.onControlsChanged(
+                /* topControlsOffsetY= */ -10,
+                /* contentOffsetY= */ 20,
+                /* topControlsMinHeightOffsetY= */ 5,
+                /* bottomControlsOffsetY= */ 30,
+                /* bottomControlsMinHeightOffsetY= */ 15);
+        verify(helper, never()).setOffsets(anyInt(), anyInt(), anyInt(), anyInt(), anyInt());
     }
 }

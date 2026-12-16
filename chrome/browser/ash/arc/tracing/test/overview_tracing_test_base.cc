@@ -8,12 +8,14 @@
 #include <time.h>
 
 #include "ash/constants/ash_switches.h"
+#include "base/command_line.h"
 #include "base/test/test_file_util.h"
 #include "chrome/browser/ash/arc/tracing/test/overview_tracing_test_handler.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/exo/surface.h"
 #include "components/exo/wm_helper.h"
 #include "content/public/test/browser_task_environment.h"
+#include "ui/gfx/presentation_feedback.h"
 
 namespace arc {
 
@@ -22,6 +24,15 @@ OverviewTracingTestBase::OverviewTracingTestBase()
           base::test::TaskEnvironment::TimeSource::MOCK_TIME)) {}
 
 OverviewTracingTestBase::~OverviewTracingTestBase() = default;
+
+void OverviewTracingTestBase::SetUpInitParams(
+    ash::AshTestHelper::InitParams& init_params) {
+  ChromeAshTestBase::SetUpInitParams(init_params);
+  // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn().
+  // UserManager is initialized before AshTestHelper::SetUp(), so
+  // UserSessionTestEnvironment is not available.
+  init_params.use_legacy_login = true;
+}
 
 void OverviewTracingTestBase::SetUp() {
   arc_app_test_.PreProfileSetUp();

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <compare>
 #include <iterator>
 #include <vector>
 
@@ -31,8 +32,8 @@ namespace zucchini {
 // - The projected values for "old" and "new" are used to build the equivalence
 //   map.
 
-constexpr size_t kReferencePaddingProjection = 256;
-constexpr size_t kBaseReferenceProjection = 257;
+inline constexpr size_t kReferencePaddingProjection = 256;
+inline constexpr size_t kBaseReferenceProjection = 257;
 
 // A Range (providing begin and end iterators) that adapts ImageIndex to make
 // image data appear as an Encoded Image, that is encoded data under a higher
@@ -98,17 +99,15 @@ class EncodedView {
       return *this;
     }
 
-    friend bool operator==(Iterator a, Iterator b) { return a.pos_ == b.pos_; }
+    friend bool operator==(const Iterator& a, const Iterator& b) {
+      return a.pos_ == b.pos_;
+    }
 
-    friend bool operator<(Iterator a, Iterator b) { return a.pos_ < b.pos_; }
+    friend auto operator<=>(const Iterator& a, const Iterator& b) {
+      return a.pos_ <=> b.pos_;
+    }
 
-    friend bool operator>(Iterator a, Iterator b) { return b < a; }
-
-    friend bool operator<=(Iterator a, Iterator b) { return !(b < a); }
-
-    friend bool operator>=(Iterator a, Iterator b) { return !(a < b); }
-
-    friend difference_type operator-(Iterator a, Iterator b) {
+    friend difference_type operator-(const Iterator& a, const Iterator& b) {
       return a.pos_ - b.pos_;
     }
 
@@ -136,7 +135,7 @@ class EncodedView {
   // remain valid for the lifetime of the object.
   explicit EncodedView(const ImageIndex& image_index);
   EncodedView(const EncodedView&) = delete;
-  const EncodedView& operator=(const EncodedView&) = delete;
+  EncodedView& operator=(const EncodedView&) = delete;
   ~EncodedView();
 
   // Projects |location| to a scalar value that describes the content at a
@@ -153,22 +152,23 @@ class EncodedView {
 
   // Associates |labels| to targets for a given |pool|, replacing previous
   // association. Values in |labels| must be smaller than |bound|.
-  void SetLabels(PoolTag pool, std::vector<uint32_t>&& labels, size_t bound);
+  void SetLabels(PoolTag pool, std::vector<uint32_t> labels, size_t bound);
   const ImageIndex& image_index() const { return *image_index_; }
 
   // Range functions.
-  size_type size() const { return size_type(image_index_->size()); }
-  const_iterator begin() const {
-    return const_iterator{this, difference_type(0)};
+  size_type size() const {
+    return static_cast<size_type>(image_index_->size());
   }
+  const_iterator begin() const { return const_iterator{this, 0}; }
   const_iterator end() const {
-    return const_iterator{this, difference_type(size())};
+    return const_iterator{this, static_cast<difference_type>(size())};
   }
 
  private:
   struct PoolInfo {
     PoolInfo();
-    PoolInfo(PoolInfo&&);
+    PoolInfo(PoolInfo&&) noexcept;
+    PoolInfo& operator=(PoolInfo&&) noexcept;
     ~PoolInfo();
 
     // |labels| translates IndirectReference target_key to label.

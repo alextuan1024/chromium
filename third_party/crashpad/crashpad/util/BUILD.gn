@@ -44,8 +44,8 @@ if (crashpad_is_apple && !crashpad_is_tvos) {
       sources = [
         # The iOS SDK doesn’t have any .defs files. Get them directly from
         # xnu.
-        "../third_party/xnu/osfmk/mach/exc.defs",
-        "../third_party/xnu/osfmk/mach/mach_exc.defs",
+        "../third_party/xnu/xnu/osfmk/mach/exc.defs",
+        "../third_party/xnu/xnu/osfmk/mach/mach_exc.defs",
       ]
     }
 
@@ -144,7 +144,6 @@ if (crashpad_is_apple && !crashpad_is_tvos) {
     args += [
       "--",
       "-I" + rebase_path("..", root_build_dir),
-      "-I" + rebase_path("../compat/mac", root_build_dir),
     ]
     if (crashpad_is_ios) {
       args += [ "-I" + rebase_path("../compat/ios", root_build_dir) ]
@@ -420,6 +419,8 @@ crashpad_static_library("util") {
       "ios/ios_intermediate_dump_writer.h",
       "ios/ios_system_data_collector.h",
       "ios/ios_system_data_collector.mm",
+      "ios/memory_tagging.cc",
+      "ios/memory_tagging.h",
       "ios/raw_logging.cc",
       "ios/raw_logging.h",
       "ios/scoped_background_task.h",
@@ -595,11 +596,13 @@ crashpad_static_library("util") {
 
   public_deps = [
     ":no_cfi_icall",
+    "$mini_chromium_source_parent:base",
+    "$mini_chromium_source_parent:build",
     "../compat",
     "../third_party/zlib",
   ]
 
-  deps = [ "$mini_chromium_source_parent:base" ]
+  deps = []
 
   configs = [ "../build:flock_always_supported_defines" ]
 
@@ -669,9 +672,14 @@ crashpad_static_library("net") {
     "net/url.h",
   ]
 
-  deps = [
+  public_deps = [
     ":util",
     "$mini_chromium_source_parent:base",
+  ]
+
+  deps = [
+    "$mini_chromium_source_parent:build",
+    "../third_party/zlib",
   ]
 
   if (crashpad_is_apple) {
@@ -706,6 +714,7 @@ crashpad_static_library("net") {
     }
   } else if (crashpad_http_transport_impl == "libcurl") {
     sources += [ "net/http_transport_libcurl.cc" ]
+    deps += [ ":no_cfi_icall" ]
   }
 }
 
@@ -718,6 +727,7 @@ if (!crashpad_is_android && !crashpad_is_ios) {
       ":net",
       ":util",
       "$mini_chromium_source_parent:base",
+      "$mini_chromium_source_parent:build",
       "../third_party/cpp-httplib",
       "../third_party/zlib",
       "../tools:tool_support",
@@ -762,6 +772,7 @@ source_set("no_cfi_icall") {
 
 source_set("util_test") {
   testonly = true
+  public = []
 
   configs += [ "../build:flock_always_supported_defines" ]
 
@@ -876,6 +887,7 @@ source_set("util_test") {
     sources += [
       "ios/ios_intermediate_dump_reader_test.cc",
       "ios/ios_intermediate_dump_writer_test.cc",
+      "ios/memory_tagging_test.cc",
       "ios/scoped_vm_map_test.cc",
       "ios/scoped_vm_read_test.cc",
     ]
@@ -940,8 +952,10 @@ source_set("util_test") {
 
   deps = [
     ":net",
+    ":no_cfi_icall",
     ":util",
     "$mini_chromium_source_parent:base",
+    "$mini_chromium_source_parent:build",
     "../client",
     "../compat",
     "../test",
@@ -977,7 +991,7 @@ source_set("util_test") {
   if (crashpad_is_in_chromium && (crashpad_is_linux || crashpad_is_android)) {
     # TODO(crbug.com/1163794): Disabling MemoryMap tests if PartitionAlloc is
     # used for malloc.
-    deps += [ "//base/allocator:buildflags" ]
+    deps += [ "//base/allocator/partition_allocator:buildflags" ]
   }
 
   if (crashpad_is_win) {

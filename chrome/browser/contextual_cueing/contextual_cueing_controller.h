@@ -21,13 +21,10 @@
 #include "components/contextual_cueing/contextual_cueing_enums.h"
 #include "components/favicon_base/favicon_types.h"
 #include "components/optimization_guide/proto/features/contextual_cueing.pb.h"
-#include "components/page_content_annotations/core/page_content_annotations_service.h"
 #include "components/sessions/core/session_id.h"
 #include "components/sync/service/sync_service.h"
-#include "components/sync/service/sync_service_observer.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
 #include "url/gurl.h"
 
@@ -56,6 +53,10 @@ class PageActionObserver;
 enum class PageActionPriorityCategory;
 }  // namespace page_actions
 
+namespace page_content_annotations {
+class PageContentExtractionService;
+}  // namespace page_content_annotations
+
 namespace signin {
 class IdentityManager;
 }  // namespace signin
@@ -69,11 +70,7 @@ namespace contextual_cueing {
 class ContextualCueingService;
 struct CueTabMetrics;
 
-class ContextualCueingController
-    : public page_content_annotations::PageContentAnnotationsService::
-          PageContentAnnotationsObserver,
-      public syncer::SyncServiceObserver,
-      public TabListInterfaceObserver {
+class ContextualCueingController : public TabListInterfaceObserver {
  public:
   DECLARE_USER_DATA(ContextualCueingController);
 
@@ -91,17 +88,6 @@ class ContextualCueingController
   // Once registered, cue types are never unregistered -- features may prevent
   // cues by returning false from IsEligible.
   void RegisterCueTarget(CueTargetType type, std::unique_ptr<CueTarget> target);
-
-  // page_content_annotations::PageContentAnnotationsService::
-  // PageContentAnnotationsServiceObserver:
-  void OnPageContentAnnotated(
-      const page_content_annotations::HistoryVisit& visit,
-      const page_content_annotations::PageContentAnnotationsResult& result)
-      override;
-
-  // syncer::SyncServiceObserver:
-  void OnStateChanged(syncer::SyncService* sync) override;
-  void OnSyncShutdown(syncer::SyncService* sync) override;
 
   // TabListInterfaceObserver:
   void OnTabRemoved(TabListInterface& tab_list,
@@ -149,6 +135,7 @@ class ContextualCueingController
   void OnCueInteraction(
       ContextualCueingInteraction interaction_type,
       CueTargetType cue_type,
+      UcbTargetKey ucb_key,
       const optimization_guide::proto::ContextualCue& cue,
       const std::vector<tabs::TabHandle>& tabs_to_show,
       const std::vector<optimization_guide::proto::Tab>& background_tabs,
@@ -162,24 +149,20 @@ class ContextualCueingController
  private:
   // Initiates a model execution request to MES for the current window state,
   // requesting only surfaces for the winning target.
-  void InitiateModelExecutionRequest(CueTargetType winning_target_type);
+  void InitiateModelExecutionRequest(CueTargetType winning_target_type,
+                                     UcbTargetKey winning_ucb_key,
+                                     bool matched_multiple_ucb_keys,
+                                     bool include_active_tab_script_tools);
 
   // Callback for when the history query completes. Populates `historical_tabs`
   // on `request` and initiates model execution.
   void OnHistoryQueryComplete(
+      CueTargetType winning_target_type,
+      UcbTargetKey winning_ucb_key,
+      bool matched_multiple_ucb_keys,
       optimization_guide::proto::Tab active_tab,
       optimization_guide::proto::ContextualCueingRequest request,
       history::QueryResults results);
-
-  // The V1 single-source evaluation path, triggered by page content
-  // annotations. Performs URL eligibility checks, category classification
-  // (delegated to the registered CueTarget), quota/backoff checks, and then
-  // invokes InitiateModelExecutionRequest() if all checks pass.
-  //
-  // TODO(b/523306363): Remove once the V2 multi-source path is fully launched.
-  void RunGlicSingleSourcePath(
-      const page_content_annotations::HistoryVisit& visit,
-      const page_content_annotations::PageContentAnnotationsResult& result);
 
   // Shared implementation of `EvaluateCues()` and `EvaluateCueForTarget()`.
   // If `only_type` is set, only considers the target registered for it.
@@ -189,8 +172,7 @@ class ContextualCueingController
   // barrier and forwarded to OnAllEligibilityChecksComplete.
   struct EligibilityResult {
     CueTargetType type;
-    bool eligible;
-    CueTarget::ContentGenerator generator;
+    CueTarget::EligibilityCheckResult result;
   };
 
   // Called when every candidate target has responded to CheckEligibility.
@@ -207,6 +189,7 @@ class ContextualCueingController
   // records a failure.
   void OnContentGenerated(
       CueTargetType type,
+      UcbTargetKey ucb_key,
       CueIntrusiveness intrusiveness,
       std::optional<optimization_guide::proto::ContextualCue> cue);
 
@@ -220,6 +203,9 @@ class ContextualCueingController
 
   // Callback for when the model execution response is received.
   void OnModelExecutionResponseReceived(
+      CueTargetType winning_target_type,
+      UcbTargetKey winning_ucb_key,
+      bool matched_multiple_ucb_keys,
       optimization_guide::proto::Tab active_tab,
       std::vector<optimization_guide::proto::Tab> background_tabs,
       optimization_guide::OptimizationGuideModelExecutionResult result,
@@ -244,6 +230,7 @@ class ContextualCueingController
 
   void ShowCue(
       CueTargetType cue_type,
+      UcbTargetKey ucb_key,
       CueIntrusiveness intrusiveness,
       const CueTarget& target,
       const optimization_guide::proto::ContextualCue& cue,
@@ -255,6 +242,7 @@ class ContextualCueingController
 #endif
   struct ActiveCueData {
     ActiveCueData(CueTargetType cue_type,
+                  UcbTargetKey ucb_key,
                   optimization_guide::proto::ContextualCue cue,
                   std::vector<tabs::TabHandle> tabs_to_show,
                   std::vector<optimization_guide::proto::Tab> background_tabs,
@@ -266,6 +254,7 @@ class ContextualCueingController
     ActiveCueData& operator=(const ActiveCueData&);
 
     CueTargetType cue_type;
+    UcbTargetKey ucb_key;
     optimization_guide::proto::ContextualCue cue;
     std::vector<tabs::TabHandle> tabs_to_show;
     std::vector<optimization_guide::proto::Tab> background_tabs;
@@ -275,6 +264,7 @@ class ContextualCueingController
   };
 
   void OnCueClicked(CueTargetType cue_type,
+                    UcbTargetKey ucb_key,
                     optimization_guide::proto::ContextualCue cue,
                     std::vector<tabs::TabHandle> tabs_to_show,
                     std::vector<optimization_guide::proto::Tab> background_tabs,
@@ -307,11 +297,6 @@ class ContextualCueingController
   // Starts observing the SidePanelUI to detect when it is shown.
   void ObserveSidePanel();
 
-  // Returns the list of cue surfaces that are currently eligible to show a cue.
-  absl::flat_hash_set<optimization_guide::proto::ContextualCueingSurface>
-  GetEligibleCueSurfaces();
-
-  void UpdateCategoryClassifierObservation();
   bool IsHistorySyncEnabled() const;
 
   // Not owned. Guaranteed to outlive `this`.
@@ -326,18 +311,14 @@ class ContextualCueingController
   base::ScopedObservation<TabListInterface, TabListInterfaceObserver>
       tab_list_observation_{this};
   raw_ptr<ContextualCueingService> contextual_cueing_service_;
-  raw_ptr<page_content_annotations::PageContentAnnotationsService>
-      page_content_annotations_service_;
   raw_ptr<OptimizationGuideKeyedService> optimization_guide_keyed_service_;
-  raw_ptr<OptimizationGuideLogger> optimization_guide_logger_;
   raw_ptr<syncer::SyncService> sync_service_;
   raw_ptr<TemplateURLService> template_url_service_;
   raw_ptr<signin::IdentityManager> identity_manager_;
   raw_ptr<favicon::FaviconService> favicon_service_;
-  bool is_observing_category_classifier_ = false;
-  base::ScopedObservation<syncer::SyncService, syncer::SyncServiceObserver>
-      sync_service_observation_{this};
   raw_ptr<history::HistoryService> history_service_;
+  raw_ptr<page_content_annotations::PageContentExtractionService>
+      page_content_extraction_service_;
   absl::flat_hash_map<CueTargetType, std::unique_ptr<CueTarget>> cue_targets_;
   base::CallbackListSubscription side_panel_shown_subscription_;
   base::TimeTicks cue_shown_time_;
@@ -358,6 +339,8 @@ class ContextualCueingController
       scoped_unowned_user_data_;
 
   base::WeakPtrFactory<ContextualCueingController> weak_ptr_factory_{this};
+  base::WeakPtrFactory<ContextualCueingController> evaluation_weak_ptr_factory_{
+      this};
 };
 
 }  // namespace contextual_cueing

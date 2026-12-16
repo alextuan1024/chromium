@@ -15,7 +15,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNotNull;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -53,6 +55,7 @@ import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.device.DeviceConditions;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentDetailsFetcher.PendingFileAttachment;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentRecyclerViewAdapter.FuseboxAttachmentType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentReadResult;
@@ -96,9 +99,9 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
     public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     @Mock private ContentResolver mContentResolver;
-    @Mock private Callback<@Nullable FuseboxAttachment> mCallback;
+    @Mock private Callback<@Nullable PendingFileAttachment> mCallback;
 
-    @Captor private ArgumentCaptor<FuseboxAttachment> mAttachmentCaptor;
+    @Captor private ArgumentCaptor<PendingFileAttachment> mAttachmentCaptor;
 
     private Context mContext;
     private FuseboxAttachmentDetailsFetcher mFetcher;
@@ -276,12 +279,14 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
             @FuseboxAttachmentButtonType int expectedButtonType) {
         verify(mCallback).onResult(mAttachmentCaptor.capture());
         verifyNoMoreInteractions(mCallback);
-        FuseboxAttachment attachment = mAttachmentCaptor.getValue();
+        PendingFileAttachment pending = mAttachmentCaptor.getValue();
+        assertNotNull(pending);
+        FuseboxAttachment attachment = pending.attachment;
 
         assertNotNull(attachment);
         assertEquals(expectedTitle, attachment.title);
         assertEquals(expectedMimeType, attachment.mimeType);
-        assertArrayEquals(expectedData, attachment.data);
+        assertArrayEquals(expectedData, pending.data);
         assertEquals(expectedThumbnail, getThumbnailFromAttachment(attachment));
         assertEquals(expectedType, attachment.type);
         assertEquals(expectedButtonType, attachment.buttonType);
@@ -378,7 +383,7 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
     }
 
     @Test
-    public void testFetchAttachmentDetails_forTextFile() {
+    public void testFetchAttachmentDetails_forTextFile() throws IOException {
         String title = "file.txt";
         String mimeType = MimeTypeUtils.TEXT_PLAIN_MIME_TYPE;
         byte[] data = SAMPLE_DATA;
@@ -396,10 +401,11 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
                 thumbnail,
                 FuseboxAttachmentType.ATTACHMENT_FILE,
                 buttonType);
+        verify(mContentResolver, never()).loadThumbnail(any(), any(), any());
     }
 
     @Test
-    public void testFetchAttachmentDetails_forPdf() {
+    public void testFetchAttachmentDetails_forPdf() throws IOException {
         String title = "document.pdf";
         String mimeType = MimeTypeUtils.PDF_MIME_TYPE;
         byte[] data = SAMPLE_DATA;
@@ -412,6 +418,7 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
 
         verifyAttachmentResult(
                 title, mimeType, data, thumbnail, FuseboxAttachmentType.ATTACHMENT_PDF, buttonType);
+        verify(mContentResolver, never()).loadThumbnail(any(), any(), any());
     }
 
     @Test
@@ -1179,10 +1186,11 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
      */
     private FuseboxAttachment verifyTranscodedToJpeg(byte[] original) {
         verify(mCallback).onResult(mAttachmentCaptor.capture());
-        FuseboxAttachment attachment = mAttachmentCaptor.getValue();
-        assertNotNull(attachment);
+        PendingFileAttachment pending = mAttachmentCaptor.getValue();
+        assertNotNull(pending);
+        FuseboxAttachment attachment = pending.attachment;
         assertEquals(MimeTypeUtils.IMAGE_JPEG_MIME_TYPE, attachment.mimeType);
-        assertThat(attachment.data).isNotEqualTo(original);
+        assertThat(pending.data).isNotEqualTo(original);
         return attachment;
     }
 
@@ -1267,12 +1275,13 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
         RobolectricUtil.runAllBackgroundAndUi();
 
         verify(mCallback).onResult(mAttachmentCaptor.capture());
-        FuseboxAttachment attachment = mAttachmentCaptor.getValue();
+        PendingFileAttachment pending = mAttachmentCaptor.getValue();
+        assertNotNull(pending);
+        FuseboxAttachment attachment = pending.attachment;
 
-        assertNotNull(attachment);
         assertEquals(title, attachment.title);
         assertEquals(mimeType, attachment.mimeType);
-        assertThat(attachment.data).isNotEqualTo(c2paData);
+        assertThat(pending.data).isNotEqualTo(c2paData);
         assertEquals(thumbnail, getThumbnailFromAttachment(attachment));
         assertEquals(FuseboxAttachmentType.ATTACHMENT_IMAGE, attachment.type);
         assertEquals(buttonType, attachment.buttonType);
@@ -1403,5 +1412,131 @@ public class FuseboxAttachmentDetailsFetcherUnitTest {
                 FuseboxAttachmentDetailsFetcher.getTargetSizeForDownscaling(width, height);
 
         verifyDownscaleTargetWithinLimits(targetSize, "Area over limit, image should be scaled");
+    }
+
+    @Test
+    public void testFetchAttachmentDetails_queryThrowsException_fallsBackToUriTitle() {
+        when(mContentResolver.query(eq(SAMPLE_URI), isNull(), isNull(), isNull(), isNull()))
+                .thenThrow(new SecurityException("Permission denied"));
+        when(mContentResolver.getType(SAMPLE_URI)).thenReturn(MimeTypeUtils.IMAGE_PNG_MIME_TYPE);
+        mAttachmentData = SAMPLE_DATA;
+        setupMockBitmapDecoder(SAMPLE_SMALL_BITMAP, /* throwOom= */ false);
+        mFetcher =
+                new FuseboxAttachmentDetailsFetcher(
+                        mContext,
+                        mContentResolver,
+                        SAMPLE_URI,
+                        mCallback,
+                        FuseboxAttachmentButtonType.FILES);
+
+        mFetcher.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verifyAttachmentResult(
+                SAMPLE_URI.getLastPathSegment(),
+                MimeTypeUtils.IMAGE_PNG_MIME_TYPE,
+                SAMPLE_DATA,
+                SAMPLE_SMALL_BITMAP,
+                FuseboxAttachmentType.ATTACHMENT_IMAGE,
+                FuseboxAttachmentButtonType.FILES);
+    }
+
+    @Test
+    public void testFetchAttachmentDetails_getTypeThrowsIllegalArgumentException_failsGracefully() {
+        MatrixCursor cursor =
+                new MatrixCursor(new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
+        cursor.addRow(new Object[] {SAMPLE_TITLE, FILE_SIZE_SMALL});
+        when(mContentResolver.query(eq(SAMPLE_URI), isNull(), isNull(), isNull(), isNull()))
+                .thenReturn(cursor);
+        when(mContentResolver.getType(SAMPLE_URI))
+                .thenThrow(new IllegalArgumentException("Bad URI"));
+        mFetcher =
+                new FuseboxAttachmentDetailsFetcher(
+                        mContext,
+                        mContentResolver,
+                        SAMPLE_URI,
+                        mCallback,
+                        FuseboxAttachmentButtonType.FILES);
+        var readResultWatcher =
+                newReadResultWatcher(
+                        FuseboxAttachmentReadResult.PROVIDER_ERROR, MimeTypeUtils.Type.UNKNOWN);
+
+        mFetcher.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mCallback).onResult(null);
+        readResultWatcher.assertExpected();
+    }
+
+    @Test
+    public void
+            testFetchAttachmentDetails_openInputStreamThrowsSecurityException_failsWithProviderError()
+                    throws IOException {
+        setupFetcherWithAttachment(
+                SAMPLE_PNG_TITLE,
+                MimeTypeUtils.IMAGE_PNG_MIME_TYPE,
+                SAMPLE_DATA,
+                /* thumbnail= */ null,
+                FuseboxAttachmentButtonType.FILES);
+        when(mContentResolver.openInputStream(SAMPLE_URI))
+                .thenThrow(new SecurityException("No access"));
+        var readResultWatcher =
+                newReadResultWatcher(
+                        FuseboxAttachmentReadResult.PROVIDER_ERROR, MimeTypeUtils.Type.IMAGE);
+
+        mFetcher.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mCallback).onResult(null);
+        readResultWatcher.assertExpected();
+    }
+
+    @Test
+    public void
+            testFetchAttachmentDetails_openInputStreamThrowsIllegalState_failsWithProviderError()
+                    throws IOException {
+        setupFetcherWithAttachment(
+                SAMPLE_PNG_TITLE,
+                MimeTypeUtils.IMAGE_PNG_MIME_TYPE,
+                SAMPLE_DATA,
+                /* thumbnail= */ null,
+                FuseboxAttachmentButtonType.FILES);
+        when(mContentResolver.openInputStream(SAMPLE_URI))
+                .thenThrow(new IllegalStateException("Provider failed"));
+        var readResultWatcher =
+                newReadResultWatcher(
+                        FuseboxAttachmentReadResult.PROVIDER_ERROR, MimeTypeUtils.Type.IMAGE);
+
+        mFetcher.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mCallback).onResult(null);
+        readResultWatcher.assertExpected();
+    }
+
+    @Test
+    public void testFetchAttachmentDetails_loadThumbnailThrowsSecurityException_succeeds()
+            throws IOException {
+        setupFetcherWithAttachment(
+                SAMPLE_PNG_TITLE,
+                MimeTypeUtils.IMAGE_PNG_MIME_TYPE,
+                SAMPLE_DATA,
+                /* thumbnail= */ null,
+                FuseboxAttachmentButtonType.GALLERY);
+        doThrow(new SecurityException("Thumbnail denied"))
+                .when(mContentResolver)
+                .loadThumbnail(any(), any(), any());
+        setupMockBitmapDecoder(SAMPLE_SMALL_BITMAP, /* throwOom= */ false);
+
+        mFetcher.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verifyAttachmentResult(
+                SAMPLE_PNG_TITLE,
+                MimeTypeUtils.IMAGE_PNG_MIME_TYPE,
+                SAMPLE_DATA,
+                SAMPLE_SMALL_BITMAP,
+                FuseboxAttachmentType.ATTACHMENT_IMAGE,
+                FuseboxAttachmentButtonType.GALLERY);
     }
 }

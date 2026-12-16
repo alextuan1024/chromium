@@ -93,6 +93,7 @@ Ne možete da sačuvate nove obeleživače na nalogu dok neke ne izbrišete. Ako
 <translation id="2640367368802736659">Savet za Chromium: Pretražujte ono što vidite pomoću Google objektiva</translation>
 <translation id="2650312721222849884">Da biste videli kartice na bilo kojem uređaju na kom koristite Chromium, uključite sinhronizaciju</translation>
 <translation id="2684230048001240293">Podesite Chromium kao podrazumevanu aplikaciju za sinhronizovanje kartica, lozinki i informacija o plaćanju na svim uređajima</translation>
+<translation id="2718579559592158649">Obavljajte zadatke pomoću Chromium automatskog pregledanja</translation>
 <translation id="2730884209570016437">Chromium ne može da koristi kameru zato što je već koristi druga aplikacija</translation>
 <translation id="2798503587425057129">Otvara Chromium listu za čitanje.</translation>
 <translation id="28276745681323897">Možete da <ph name="BEGIN_LINK" />upravljate time koji Chromium podaci se čuvaju<ph name="END_LINK" /> na Google nalogu.
@@ -121,6 +122,7 @@ Još podešavanja koja koriste podatke za poboljšanje doživljaja Chromium-a po
 Sačekajte nekoliko minuta pre nego što promenite nalog. Ako sada promenite nalog, ovi podaci će se izbrisati.</translation>
 <translation id="3440830787838130530">Lako i bezbedno delite kopiju lozinke sa grupom za porodicu u Google menadžeru lozinki</translation>
 <translation id="3445351634096573377">Otvarajte linkove iz poruka i dokumenata direktno u Chromium-u.</translation>
+<translation id="3452692166512968448">Gemini u Chromium-u koristi automatsko pregledanje za rad na karticama i obavljanje zadataka koje mu dodelite. <ph name="BEGIN_LINK" />Saznajte više<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Nije podržano u verziji Chromium Canary</translation>
 <translation id="347967311580159871">Više podešavanja koja koriste podatke za poboljšanje doživljaja Chromium-a potražite u <ph name="BEGIN_LINK" />Google uslugama<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">Lozinka se ne deli. Proverite internet vezu i uverite se da ste prijavljeni u Chromium. Onda probajte ponovo.</translation>
@@ -286,11 +288,11 @@ Da biste promenili ovo podešavanje, <ph name="BEGIN_LINK" />izbrišite Chromium
 <translation id="6680609900732453726">Zaštitite privatnost pregledanja pomoću potvrde identiteta uređaja kada zatvorite Chromium</translation>
 <translation id="6696512128741076907">Podesite Chromium kao podrazumevani pregledač da biste odmah otvarali linkove iz drugih aplikacija.</translation>
 <translation id="6752854822223394465">Vaša organizacija podešava Chromium...</translation>
-<translation id="6777348401413221846">Video preko celog ekrana o tome kako da podesite Chromium kao podrazumevani pregledač: Otvorite podešavanja Chromium-a u iOS-u, dodirnite Podrazumevana aplikacija za pregledač i izaberite Chromium.</translation>
 <translation id="6794054469102824109">Otvara igru Chromium dinosaurus.</translation>
 <translation id="6820823224820483452">Chromium nije uspeo da proveri sve lozinke. Probajte ponovo sutra.</translation>
 <translation id="6830782797004194206">Brže se prijavljujte pomoću automatskog popunjavanja u Chromium-u</translation>
 <translation id="6831043979455480757">Prevedi</translation>
+<translation id="6832746847700888936">Isprobajte Gemini u Chromium-u</translation>
 <translation id="6852419005633611413">Brže pristupajte Chromium-u sa trake s aplikacijama na početnom ekranu</translation>
 <translation id="6852799557929001644">Pristupajte Chromium lozinkama i ostalim funkcijama u drugim aplikacijama na ovom uređaju.</translation>
 <translation id="6911341667534646387">Nastavite da koristite Chromium podatke na Google nalogu</translation>
@@ -321,6 +323,7 @@ Samo neko ko ima pristupnu frazu može da čita šifrovane podatke. Pristupna fr
 <translation id="7531461704633548377">Iz Chromium-a</translation>
 <translation id="7554983317097061001">Savet za Chromium: Premestite Chromium na traku s aplikacijama</translation>
 <translation id="7576863740961052505">Upravljanje podešavanjima Chromium-a</translation>
+<translation id="7656340475565475526">Dozvolite da Chromium pregleda za vas</translation>
 <translation id="7674213385180944843">Otvorite Podešavanja &gt; Privatnost &gt; Kamera &gt; Chromium i uključite kameru.</translation>
 <translation id="7733418656985455268">Savet za Chromium: Pretražujte pomoću Objektiva</translation>
 <translation id="7747820849741499258">Pretraži u Chromium-u</translation>
@@ -364,6 +367,7 @@ Samo neko ko ima pristupnu frazu može da čita šifrovane podatke. Pristupna fr
 <translation id="8663480472502753423">Redovno ažuriraju Chromium</translation>
 <translation id="8671588626059602995">Uverite se da se svi linkovi uvek otvaraju u Chromium-u.</translation>
 <translation id="8685813584220679697">Prijavite se na ovaj sajt i u Chromium.</translation>
+<translation id="86879825373524322">Gemini u Chromium-u koristi automatsko pregledanje da bi radio na karticama i pomagao vam da obavljate stvari, poput zakazivanja termina, pravljenja korpi za kupovinu i drugog. Prikazuje svoje korake i pokušava da potvrdi pre nego što preduzme osetljive radnje. U svakom trenutku možete da zaustavite ili preuzmete kontrolu.</translation>
 <translation id="8697693743327341604">Ako izaberete ili zanemarite predlog, Chromium će se prilagoditi tako da vam ubuduće prikazuje relevantnije predloge.</translation>
 <translation id="869832267508702259">Podesite Chromium kao podrazumevani pregledač da biste dobijali Gemini uvide gde god da pregledate</translation>
 <translation id="8698780336333802489">Uvezi u Chromium</translation>

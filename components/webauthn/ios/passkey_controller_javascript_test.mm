@@ -17,9 +17,17 @@
 
 @interface PasskeyScriptMessageHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, strong) WKScriptMessage* lastReceivedMessage;
+@property(nonatomic, strong) NSMutableArray<WKScriptMessage*>* receivedMessages;
 @end
 
 @implementation PasskeyScriptMessageHandler
+
+- (instancetype)init {
+  if ((self = [super init])) {
+    _receivedMessages = [NSMutableArray array];
+  }
+  return self;
+}
 
 - (void)configureForWebView:(WKWebView*)webView {
   [webView.configuration.userContentController
@@ -30,6 +38,7 @@
 - (void)userContentController:(WKUserContentController*)userContentController
       didReceiveScriptMessage:(WKScriptMessage*)message {
   self.lastReceivedMessage = message;
+  [self.receivedMessages addObject:message];
 }
 
 @end
@@ -38,51 +47,51 @@ namespace webauthn {
 
 namespace {
 
-const char kNavigatorCredentialsCreateUrl[] = "/credentialsCreate";
-const char kNavigatorCredentialsGetUrl[] = "/credentialsGet";
-const char kNavigatorCredentialsConditionalGetUrl[] =
+constexpr char kNavigatorCredentialsCreateUrl[] = "/credentialsCreate";
+constexpr char kNavigatorCredentialsGetUrl[] = "/credentialsGet";
+constexpr char kNavigatorCredentialsConditionalGetUrl[] =
     "/credentialsConditionalGet";
-const char kNavigatorCredentialsCreateMissingRpIdUrl[] =
+constexpr char kNavigatorCredentialsCreateMissingRpIdUrl[] =
     "/credentialsCreateMissingRpId";
-const char kNavigatorCredentialsCreateUnsupportedAlgorithmUrl[] =
+constexpr char kNavigatorCredentialsCreateUnsupportedAlgorithmUrl[] =
     "/credentialsCreateUnsupportedAlgorithm";
-const char kNavigatorCredentialsCreateMultipleAlgorithmsUrl[] =
+constexpr char kNavigatorCredentialsCreateMultipleAlgorithmsUrl[] =
     "/credentialsCreateMultipleAlgorithms";
-const char kNavigatorCredentialsGetWithUserHandleUrl[] =
+constexpr char kNavigatorCredentialsGetWithUserHandleUrl[] =
     "/credentialsGetWithUserHandle";
-const char kNavigatorCredentialsCreateWithResultUrl[] =
+constexpr char kNavigatorCredentialsCreateWithResultUrl[] =
     "/credentialsCreateWithResult";
-const char kNavigatorCredentialsGetWithResultUrl[] =
+constexpr char kNavigatorCredentialsGetWithResultUrl[] =
     "/credentialsGetWithResult";
-const char kAnotherPageUrl[] = "/anotherPage";
+constexpr char kAnotherPageUrl[] = "/anotherPage";
 
-const char kNavigatorCredentialsCreatePageHtml[] =
+constexpr char kNavigatorCredentialsCreatePageHtml[] =
     "<html><body><script>"
     "navigator.credentials.create({ publicKey: { "
     "challenge: new ArrayBuffer(0), "
     "rp: { id: new ArrayBuffer(0), name: '' },"
     "user: { id: new ArrayBuffer(0), name: '', displayName: '' } } });"
     "</script></body></html>";
-const char kNavigatorCredentialsGetPageHtml[] =
+constexpr char kNavigatorCredentialsGetPageHtml[] =
     "<html><body><script>"
     "navigator.credentials.get({ publicKey: { "
     "challenge: new ArrayBuffer(0) } });"
     "</script></body></html>";
-const char kNavigatorCredentialsConditionalGetPageHtml[] =
+constexpr char kNavigatorCredentialsConditionalGetPageHtml[] =
     "<html><body><script>"
     "navigator.credentials.get({ "
     "mediation: 'conditional', "
     "publicKey: { challenge: new ArrayBuffer(0) } "
     "});"
     "</script></body></html>";
-const char kNavigatorCredentialsCreateMissingRpIdPageHtml[] =
+constexpr char kNavigatorCredentialsCreateMissingRpIdPageHtml[] =
     "<html><body><script>"
     "navigator.credentials.create({ publicKey: { "
     "challenge: new ArrayBuffer(0), "
     "rp: { name: 'My Website' },"
     "user: { id: new ArrayBuffer(0), name: '', displayName: '' } } });"
     "</script></body></html>";
-const char kNavigatorCredentialsCreateUnsupportedAlgorithmPageHtml[] =
+constexpr char kNavigatorCredentialsCreateUnsupportedAlgorithmPageHtml[] =
     "<html><body><script>"
     "navigator.credentials.create({ publicKey: { "
     "challenge: new ArrayBuffer(0), "
@@ -90,7 +99,7 @@ const char kNavigatorCredentialsCreateUnsupportedAlgorithmPageHtml[] =
     "user: { id: new ArrayBuffer(0), name: '', displayName: '' },"
     "pubKeyCredParams: [{ type: 'public-key', alg: -257 }] } });"
     "</script></body></html>";
-const char kNavigatorCredentialsCreateMultipleAlgorithmsPageHtml[] =
+constexpr char kNavigatorCredentialsCreateMultipleAlgorithmsPageHtml[] =
     "<html><body><script>"
     "navigator.credentials.create({ publicKey: { "
     "challenge: new ArrayBuffer(0), "
@@ -99,7 +108,7 @@ const char kNavigatorCredentialsCreateMultipleAlgorithmsPageHtml[] =
     "pubKeyCredParams: [{ type: 'public-key', alg: -257 }, "
     "{ type: 'public-key', alg: -7 }] } });"
     "</script></body></html>";
-const char kNavigatorCredentialsGetWithUserHandlePageHtml[] =
+constexpr char kNavigatorCredentialsGetWithUserHandlePageHtml[] =
     "<html><body><script>"
     "window.onload = () => {"
     "  window.getPromise = navigator.credentials.get({ "
@@ -112,7 +121,7 @@ const char kNavigatorCredentialsGetWithUserHandlePageHtml[] =
     "  });"
     "};"
     "</script></body></html>";
-const char kNavigatorCredentialsCreateWithResultPageHtml[] =
+constexpr char kNavigatorCredentialsCreateWithResultPageHtml[] =
     "<html><body><script>"
     "window.onload = () => {"
     "  navigator.credentials.create({ publicKey: { "
@@ -126,7 +135,7 @@ const char kNavigatorCredentialsCreateWithResultPageHtml[] =
     "  });"
     "};"
     "</script></body></html>";
-const char kNavigatorCredentialsGetWithResultPageHtml[] =
+constexpr char kNavigatorCredentialsGetWithResultPageHtml[] =
     "<html><body><script>"
     "window.onload = () => {"
     "  navigator.credentials.get({ "
@@ -138,7 +147,27 @@ const char kNavigatorCredentialsGetWithResultPageHtml[] =
     "  });"
     "};"
     "</script></body></html>";
-const char kAnotherPageHtml[] = "<html><body>Another Page</body></html>";
+constexpr char kAnotherPageHtml[] = "<html><body>Another Page</body></html>";
+
+NSString* const kConditionalGetOnlyNativeCapabilitiesJs =
+    @"if (typeof PublicKeyCredential !== 'undefined') {"
+    @"  Object.defineProperty(PublicKeyCredential, "
+    @"'isConditionalMediationAvailable', {"
+    @"    value: async () => true,"
+    @"    configurable: true,"
+    @"    writable: true"
+    @"  });"
+    @"  Object.defineProperty(PublicKeyCredential, "
+    @"'getClientCapabilities', {"
+    @"    value: async () => ({"
+    @"      conditionalGet: true,"
+    @"      conditionalCreate: false,"
+    @"      userVerifyingPlatformAuthenticator: true"
+    @"    }),"
+    @"    configurable: true,"
+    @"    writable: true"
+    @"  });"
+    @"}";
 
 NSString* const kDisableNativeCapabilitiesJs =
     @"if (typeof PublicKeyCredential !== 'undefined') {"
@@ -274,11 +303,12 @@ NSString* const kCheckResultReceivedJs = @"window.resultReceived";
 NSString* const kGetPromiseResultJs = @"window.promiseResult";
 NSString* const kGetPromiseErrorJs = @"window.promiseError";
 
-const char kModalTestNameSubstring[] = "Modal";
-const char kConditionalTestNameSubstring[] = "Conditional";
-const char kUnsupportedResolvesWithNullTestNameSubstring[] =
+constexpr char kModalTestNameSubstring[] = "Modal";
+constexpr char kConditionalTestNameSubstring[] = "Conditional";
+constexpr char kUnsupportedResolvesWithNullTestNameSubstring[] =
     "UnsupportedResolvesWithNull";
-const char kPassthroughNullAttachmentTestNameSubstring[] =
+constexpr char kConditionalGetOnlyTestNameSubstring[] = "OnlyGetAvailable";
+constexpr char kPassthroughNullAttachmentTestNameSubstring[] =
     "PassthroughNullAttachment";
 
 NSString* const kMockCredentialWithNullAttachmentJs =
@@ -317,6 +347,7 @@ NSString* const kMockCredentialWithNullAttachmentJs =
     @"navigator.credentials.get = async (options) => mockCredential;";
 
 NSString* const kEventKey = @"event";
+NSString* const kIsConditionalKey = @"isConditional";
 NSString* const kFrameIdKey = @"frameId";
 NSString* const kRequestIdKey = @"requestId";
 NSString* const kRequestKey = @"request";
@@ -332,6 +363,8 @@ NSString* const kLogCreateRequestEvent = @"logCreateRequest";
 NSString* const kLogGetRequestEvent = @"logGetRequest";
 NSString* const kHandleCreateRequestEvent = @"handleCreateRequest";
 NSString* const kHandleGetRequestEvent = @"handleGetRequest";
+NSString* const kCancelRequestEvent = @"cancelRequest";
+NSString* const kCleanupRequestEvent = @"cleanupRequest";
 
 // Provides responses for initial page and destination URLs.
 std::unique_ptr<net::test_server::HttpResponse> StandardResponse(
@@ -422,6 +455,16 @@ class PasskeyControllerJavaScriptTest : public web::JavascriptTest {
           addUserScript:disableScript];
     }
 
+    if (test_name.find(kConditionalGetOnlyTestNameSubstring) !=
+        std::string::npos) {
+      WKUserScript* conditional_get_only_script = [[WKUserScript alloc]
+            initWithSource:kConditionalGetOnlyNativeCapabilitiesJs
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:NO];
+      [web_view().configuration.userContentController
+          addUserScript:conditional_get_only_script];
+    }
+
     if (test_name.find(kPassthroughNullAttachmentTestNameSubstring) !=
         std::string::npos) {
       WKUserScript* mockScript = [[WKUserScript alloc]
@@ -469,10 +512,12 @@ TEST_F(PasskeyControllerJavaScriptTest,
 
   NSDictionary* body = message_handler().lastReceivedMessage.body;
   NSArray* allKeys = body.allKeys;
-  EXPECT_EQ(allKeys.count, 1ul);
+  EXPECT_EQ(allKeys.count, 2ul);
   EXPECT_TRUE([allKeys containsObject:kEventKey]);
+  EXPECT_TRUE([allKeys containsObject:kIsConditionalKey]);
 
   EXPECT_NSEQ(kLogCreateRequestEvent, body[kEventKey]);
+  EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
 }
 
 TEST_F(PasskeyControllerJavaScriptTest,
@@ -487,10 +532,12 @@ TEST_F(PasskeyControllerJavaScriptTest,
 
   NSDictionary* body = message_handler().lastReceivedMessage.body;
   NSArray* allKeys = body.allKeys;
-  EXPECT_EQ(allKeys.count, 1ul);
+  EXPECT_EQ(allKeys.count, 2ul);
   EXPECT_TRUE([allKeys containsObject:kEventKey]);
+  EXPECT_TRUE([allKeys containsObject:kIsConditionalKey]);
 
   EXPECT_NSEQ(kLogGetRequestEvent, body[kEventKey]);
+  EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
 }
 
 TEST_F(PasskeyControllerJavaScriptTest,
@@ -564,10 +611,12 @@ TEST_F(PasskeyControllerJavaScriptTest,
 
   NSDictionary* body = message_handler().lastReceivedMessage.body;
   NSArray* allKeys = body.allKeys;
-  EXPECT_EQ(allKeys.count, 1ul);
+  EXPECT_EQ(allKeys.count, 2ul);
   EXPECT_TRUE([allKeys containsObject:kEventKey]);
+  EXPECT_TRUE([allKeys containsObject:kIsConditionalKey]);
 
   EXPECT_NSEQ(kLogCreateRequestEvent, body[kEventKey]);
+  EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
 }
 
 TEST_F(PasskeyControllerJavaScriptTest,
@@ -1210,6 +1259,366 @@ TEST_F(PasskeyControllerJavaScriptTest,
   NSDictionary* body = message_handler().lastReceivedMessage.body;
   EXPECT_NSEQ(@"logGetResolved", body[kEventKey]);
   EXPECT_NSEQ(@"credential_id", body[@"credentialId"]);
+  EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
+}
+
+// Tests that deferring a modal get() request back to WebKit passthrough does
+// not emit a duplicate logGetRequest event.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsModalGetDeferPassthroughNullAttachmentNoDoubleLog) {
+  GURL get_url = server().GetURL(kNavigatorCredentialsGetWithResultUrl);
+  ASSERT_TRUE(LoadUrl(get_url));
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+  NSDictionary* handle_body = message_handler().lastReceivedMessage.body;
+  ASSERT_NSEQ(kHandleGetRequestEvent, handle_body[kEventKey]);
+  NSString* request_id = handle_body[kRequestIdKey];
+  ASSERT_TRUE(request_id != nil);
+
+  [message_handler().receivedMessages removeAllObjects];
+  message_handler().lastReceivedMessage = nil;
+
+  NSString* defer_js = [NSString
+      stringWithFormat:kDeferToRendererFormat, request_id,
+                       static_cast<int>(
+                           PasskeyRequestParams::RequestType::kModal)];
+  web::test::ExecuteJavaScriptInWebView(web_view(), defer_js);
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        for (WKScriptMessage* msg in message_handler().receivedMessages) {
+          if ([msg.body[kEventKey] isEqualToString:@"logGetResolved"]) {
+            return YES;
+          }
+        }
+        return NO;
+      }));
+
+  bool saw_log_get_request = false;
+  bool saw_log_get_resolved = false;
+  for (WKScriptMessage* msg in message_handler().receivedMessages) {
+    NSDictionary* body = msg.body;
+    if ([body[kEventKey] isEqualToString:kLogGetRequestEvent]) {
+      saw_log_get_request = true;
+    } else if ([body[kEventKey] isEqualToString:@"logGetResolved"]) {
+      saw_log_get_resolved = true;
+      EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
+    }
+  }
+  EXPECT_FALSE(saw_log_get_request);
+  EXPECT_TRUE(saw_log_get_resolved);
+}
+
+// Tests that deferring a modal create() request back to WebKit passthrough
+// does not emit a duplicate logCreateRequest event.
+TEST_F(
+    PasskeyControllerJavaScriptTest,
+    NavigatorCredentialsModalCreateDeferPassthroughNullAttachmentNoDoubleLog) {
+  GURL create_url = server().GetURL(kNavigatorCredentialsCreateWithResultUrl);
+  ASSERT_TRUE(LoadUrl(create_url));
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+  NSDictionary* handle_body = message_handler().lastReceivedMessage.body;
+  ASSERT_NSEQ(kHandleCreateRequestEvent, handle_body[kEventKey]);
+  NSString* request_id = handle_body[kRequestIdKey];
+  ASSERT_TRUE(request_id != nil);
+
+  [message_handler().receivedMessages removeAllObjects];
+  message_handler().lastReceivedMessage = nil;
+
+  NSString* defer_js = [NSString
+      stringWithFormat:kDeferToRendererFormat, request_id,
+                       static_cast<int>(
+                           PasskeyRequestParams::RequestType::kModal)];
+  web::test::ExecuteJavaScriptInWebView(web_view(), defer_js);
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        for (WKScriptMessage* msg in message_handler().receivedMessages) {
+          if ([msg.body[kEventKey] isEqualToString:@"logCreateResolved"]) {
+            return YES;
+          }
+        }
+        return NO;
+      }));
+
+  bool saw_log_create_request = false;
+  bool saw_log_create_resolved = false;
+  for (WKScriptMessage* msg in message_handler().receivedMessages) {
+    NSDictionary* body = msg.body;
+    if ([body[kEventKey] isEqualToString:kLogCreateRequestEvent]) {
+      saw_log_create_request = true;
+    } else if ([body[kEventKey] isEqualToString:@"logCreateResolved"]) {
+      saw_log_create_resolved = true;
+      EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
+    }
+  }
+  EXPECT_FALSE(saw_log_create_request);
+  EXPECT_TRUE(saw_log_create_resolved);
+}
+
+// Tests that when WebKit's concurrent passthrough wins a conditional get(),
+// passkey_controller sends 'cleanupRequest' instead of 'cancelRequest' and
+// tags 'logGetResolved' with isConditional=true.
+TEST_F(
+    PasskeyControllerJavaScriptTest,
+    NavigatorCredentialsConditionalGetPassthroughNullAttachmentSendsCleanup) {
+  GURL get_url = server().GetURL(kNavigatorCredentialsConditionalGetUrl);
+  ASSERT_TRUE(LoadUrl(get_url));
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        bool saw_resolved = false;
+        bool saw_cleanup = false;
+        for (WKScriptMessage* msg in message_handler().receivedMessages) {
+          NSString* event = msg.body[kEventKey];
+          if ([event isEqualToString:@"logGetResolved"]) {
+            saw_resolved = true;
+          } else if ([event isEqualToString:kCleanupRequestEvent]) {
+            saw_cleanup = true;
+          }
+        }
+        return saw_resolved && saw_cleanup;
+      }));
+
+  bool saw_cancel = false;
+  bool saw_log_get_request = false;
+  for (WKScriptMessage* msg in message_handler().receivedMessages) {
+    NSDictionary* body = msg.body;
+    NSString* event = body[kEventKey];
+    if ([event isEqualToString:kCancelRequestEvent]) {
+      saw_cancel = true;
+    } else if ([event isEqualToString:kLogGetRequestEvent]) {
+      saw_log_get_request = true;
+    } else if ([event isEqualToString:@"logGetResolved"] ||
+               [event isEqualToString:kCleanupRequestEvent]) {
+      EXPECT_NSEQ(@YES, body[kIsConditionalKey]);
+    }
+  }
+  EXPECT_FALSE(saw_cancel);
+  EXPECT_FALSE(saw_log_get_request);
+}
+
+// Tests that aborting a modal get() via AbortSignal sends 'cancelRequest' with
+// isConditional=false.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsModalGetAbortSignalSendsCancelRequest) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  NSString* abort_js = @"window.abortController = new AbortController();"
+                       @"navigator.credentials.get({"
+                       @"  signal: window.abortController.signal,"
+                       @"  publicKey: { challenge: new ArrayBuffer(0) }"
+                       @"}).catch(() => {});";
+  web::test::ExecuteJavaScriptInWebView(web_view(), abort_js);
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+  ASSERT_NSEQ(kHandleGetRequestEvent,
+              message_handler().lastReceivedMessage.body[kEventKey]);
+
+  web::test::ExecuteJavaScriptInWebView(web_view(),
+                                        @"window.abortController.abort();");
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return [message_handler().lastReceivedMessage.body[kEventKey]
+            isEqualToString:kCancelRequestEvent];
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(kCancelRequestEvent, body[kEventKey]);
+  EXPECT_NSEQ(@NO, body[kIsConditionalKey]);
+}
+
+// Tests that in Control (conditional flag disabled), conditional get()
+// passthrough tags logGetRequest with isConditional=true.
+// Note: test name intentionally omits "Conditional" so the fixture keeps
+// kIOSPasskeyConditionalLoginWithShim disabled.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsAutofillGetControlLogsMediationFlag) {
+  GURL get_url = server().GetURL(kNavigatorCredentialsConditionalGetUrl);
+  ASSERT_TRUE(LoadUrl(get_url));
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(kLogGetRequestEvent, body[kEventKey]);
+  EXPECT_NSEQ(@YES, body[kIsConditionalKey]);
+}
+
+// Tests that `deferToRenderer` for `kConditionalCreate` resolves with `null`
+// when WebKit supports `isConditionalMediationAvailable()` (`conditionalGet`)
+// but `getClientCapabilities().conditionalCreate` is `false`.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsConditionalCreateOnlyGetAvailableResolvesWithNull) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  web::test::ExecuteJavaScriptInWebView(web_view(),
+                                        kTriggerConditionalCreateJs);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  ASSERT_NSEQ(body[kEventKey], kHandleCreateRequestEvent);
+
+  NSString* request_id = body[kRequestIdKey];
+  ASSERT_TRUE(request_id != nil);
+
+  NSString* defer_js = [NSString
+      stringWithFormat:kDeferToRendererFormat, request_id,
+                       static_cast<int>(PasskeyRequestParams::RequestType::
+                                            kConditionalCreate)];
+  web::test::ExecuteJavaScriptInWebView(web_view(), defer_js);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        NSObject* result =
+            web::test::ExecuteJavaScript(web_view(), kCheckResultReceivedJs);
+        return [result isKindOfClass:[NSNumber class]] &&
+               [(NSNumber*)result boolValue];
+      }));
+
+  NSObject* promise_result =
+      web::test::ExecuteJavaScript(web_view(), kGetPromiseResultJs);
+  EXPECT_NSEQ(promise_result, [NSNull null]);
+
+  NSObject* promise_error =
+      web::test::ExecuteJavaScript(web_view(), kGetPromiseErrorJs);
+  EXPECT_NSEQ(promise_error, nil);
+}
+
+// Tests that a modal `create()` request with
+// `authenticatorSelection.authenticatorAttachment` set to `'cross-platform'`
+// passes through to WebKit instead of being handled by the browser shim.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsModalCreateCrossPlatformAttachmentPassthrough) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  NSString* create_js =
+      @"navigator.credentials.create({"
+      @"  publicKey: {"
+      @"    challenge: new ArrayBuffer(1),"
+      @"    rp: { id: '127.0.0.1', name: 'Test' },"
+      @"    user: { id: new ArrayBuffer(1), name: 'u', displayName: 'U' },"
+      @"    authenticatorSelection: { authenticatorAttachment: "
+      @"'cross-platform' }"
+      @"  }"
+      @"}).catch(() => {});";
+  web::test::ExecuteJavaScriptInWebView(web_view(), create_js);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(body[kEventKey], kLogCreateRequestEvent);
+  EXPECT_NSEQ(body[kIsConditionalKey], @NO);
+}
+
+// Tests that a modal `create()` request with
+// `authenticatorSelection.authenticatorAttachment` set to `'platform'` is
+// handled by the browser shim.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsModalCreatePlatformAttachmentHandled) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  NSString* create_js =
+      @"navigator.credentials.create({"
+      @"  publicKey: {"
+      @"    challenge: new ArrayBuffer(1),"
+      @"    rp: { id: '127.0.0.1', name: 'Test' },"
+      @"    user: { id: new ArrayBuffer(1), name: 'u', displayName: 'U' },"
+      @"    authenticatorSelection: { authenticatorAttachment: 'platform' }"
+      @"  }"
+      @"}).catch(() => {});";
+  web::test::ExecuteJavaScriptInWebView(web_view(), create_js);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(body[kEventKey], kHandleCreateRequestEvent);
+}
+
+// Tests that a modal `create()` request with an unknown
+// `authenticatorSelection.authenticatorAttachment` value is treated as
+// allowing platform authenticators and handled by the browser shim.
+TEST_F(PasskeyControllerJavaScriptTest,
+       NavigatorCredentialsModalCreateUnknownAttachmentHandled) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  NSString* create_js =
+      @"navigator.credentials.create({"
+      @"  publicKey: {"
+      @"    challenge: new ArrayBuffer(1),"
+      @"    rp: { id: '127.0.0.1', name: 'Test' },"
+      @"    user: { id: new ArrayBuffer(1), name: 'u', displayName: 'U' },"
+      @"    authenticatorSelection: { authenticatorAttachment: 'unknown' }"
+      @"  }"
+      @"}).catch(() => {});";
+  web::test::ExecuteJavaScriptInWebView(web_view(), create_js);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(body[kEventKey], kHandleCreateRequestEvent);
+}
+
+// Tests that a conditional `create()` request with
+// `authenticatorSelection.authenticatorAttachment` set to `'cross-platform'`
+// passes through to WebKit instead of being handled by the browser shim.
+TEST_F(
+    PasskeyControllerJavaScriptTest,
+    NavigatorCredentialsConditionalCreateCrossPlatformAttachmentPassthrough) {
+  GURL another_url = server().GetURL(kAnotherPageUrl);
+  ASSERT_TRUE(LoadUrl(another_url));
+
+  NSString* create_js =
+      @"navigator.credentials.create({"
+      @"  mediation: 'conditional',"
+      @"  publicKey: {"
+      @"    challenge: new ArrayBuffer(1),"
+      @"    rp: { id: '127.0.0.1', name: 'Test' },"
+      @"    user: { id: new ArrayBuffer(1), name: 'u', displayName: 'U' },"
+      @"    authenticatorSelection: { authenticatorAttachment: "
+      @"'cross-platform' }"
+      @"  }"
+      @"}).catch(() => {});";
+  web::test::ExecuteJavaScriptInWebView(web_view(), create_js);
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        return message_handler().lastReceivedMessage != nil;
+      }));
+
+  NSDictionary* body = message_handler().lastReceivedMessage.body;
+  EXPECT_NSEQ(body[kEventKey], kLogCreateRequestEvent);
+  EXPECT_NSEQ(body[kIsConditionalKey], @YES);
 }
 
 }  // namespace webauthn

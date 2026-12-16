@@ -35,7 +35,7 @@ namespace content {
 // ServiceWorkerRaceNetworkRequestURLLoaderClient when the fetch handler
 // responds first for Static Routing race requests.
 BASE_FEATURE(kServiceWorkerRaceNetworkRequestDeprecateTwoPhaseWrite,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Kill switch for crbug.com/559592113.
 BASE_FEATURE(kServiceWorkerAutoPreloadFixRedirectHang,
@@ -82,9 +82,11 @@ enum class DataTransferCompletionResult {
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/service/enums.xml:RaceNetworkRequestDataTransferResult)
 
-// Omit navigation-only fields before forwarding the response head to the fetch
-// handler. The fetch handler observes the response as a subresource fetch and
-// does not require internal timing or SSL info.
+// Omit navigation-only and browser-only fields before forwarding the response
+// head to the fetch handler. The fetch handler observes the response as a
+// subresource fetch and does not require internal timing or SSL info, and
+// `request_cookies` may contain `HttpOnly` cookies that must not be forwarded
+// to an untrusted renderer.
 void SanitizeResponseHeadForFetchHandler(
     network::mojom::URLResponseHeadPtr& head) {
   if (!head) {
@@ -92,6 +94,7 @@ void SanitizeResponseHeadForFetchHandler(
   }
   head->load_timing_internal_info.reset();
   head->ssl_info.reset();
+  head->request_cookies.clear();
 }
 
 }  // namespace
@@ -653,6 +656,12 @@ void ServiceWorkerRaceNetworkRequestURLLoaderClient::Read(
   }
 
   CHECK(read_buffer_manager_.has_value());
+  if (!write_buffer_manager_for_race_network_request_.IsWatching() &&
+      !write_buffer_manager_for_fetch_handler_.IsWatching()) {
+    TransitionState(State::kAborted);
+    Abort();
+    return;
+  }
   if (read_buffer_manager_->BytesRemaining() > 0) {
     write_buffer_manager_for_race_network_request_.ArmOrNotify();
     write_buffer_manager_for_fetch_handler_.ArmOrNotify();
@@ -720,8 +729,15 @@ void ServiceWorkerRaceNetworkRequestURLLoaderClient::TwoPhaseWrite(
       case MOJO_RESULT_OK:
         break;
       case MOJO_RESULT_FAILED_PRECONDITION:
-        TransitionState(State::kAborted);
-        Abort();
+        // The fetch-handler consumer pipe is closed (for example, the fetch
+        // handler finished without calling `fetch(event.request)`). End the
+        // active write on the navigation pipe, stop writing to the
+        // fetch-handler pipe, and continue transferring data to navigation.
+        write_buffer_manager_for_race_network_request_.EndWriteData(0);
+        write_buffer_manager_for_fetch_handler_.CancelWatching();
+        write_buffer_manager_for_fetch_handler_.ResetProducer();
+        clone_response_for_fetch_handler_cancelled_ = true;
+        write_buffer_manager_for_race_network_request_.ArmOrNotify();
         return;
       case MOJO_RESULT_SHOULD_WAIT:
         // When the data pipe returns MOJO_RESULT_SHOULD_WAIT, the data pipe is
@@ -792,6 +808,10 @@ void ServiceWorkerRaceNetworkRequestURLLoaderClient::TwoPhaseWrite(
     num_bytes_to_consume =
         write_buffer_manager_for_fetch_handler_.CopyAndCompleteWriteData(
             read_buffer);
+  } else {
+    TransitionState(State::kAborted);
+    Abort();
+    return;
   }
   CompleteReadData(num_bytes_to_consume);
 }
@@ -1015,6 +1035,12 @@ void ServiceWorkerRaceNetworkRequestURLLoaderClient::CancelWriteData(
   // handle |body_|. Even though one data pipe is canceled, the data transfer
   // process to the other data pipe has to be continued.
   if (read_buffer_manager_.has_value() && read_buffer_manager_->IsWatching()) {
+    if (!write_buffer_manager_for_race_network_request_.IsWatching() &&
+        !write_buffer_manager_for_fetch_handler_.IsWatching()) {
+      TransitionState(State::kAborted);
+      Abort();
+      return;
+    }
     read_buffer_manager_->ArmOrNotify();
   }
 }

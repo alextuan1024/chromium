@@ -46,6 +46,7 @@
 #include "ui/aura/window_delegate.h"
 #include "ui/aura/window_tree_host_observer.h"
 #include "ui/base/ime/text_input_client.h"
+#include "ui/base/ui_base_types.h"
 #include "ui/display/display_observer.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
@@ -164,6 +165,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   void UpdateCursor(const ui::Cursor& cursor) override;
   void DisplayCursor(const ui::Cursor& cursor) override;
   input::CursorManager* GetCursorManager() override;
+  std::optional<int> GetCustomCursorSizeInDip() const override;
   void SetIsLoading(bool is_loading) override;
   void RenderProcessGone() override;
   void ShowWithVisibility(PageVisibilityState page_visibility) final;
@@ -235,6 +237,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   void SetEvictOnHide(bool evict_on_hide) override;
   void FocusedNodeChanged(bool is_editable_node,
                           const gfx::Rect& node_bounds_in_screen) override;
+  void OnFocusedWidgetChanged() override;
 #if BUILDFLAG(IS_WIN)
   bool ShouldInitiateStylusWriting() override;
   std::optional<ui::StylusHandwritingPropertiesWin>
@@ -356,6 +359,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   // Notify TSF (via text store) when URL of the frame in focus changes.
   void NotifyOnFrameFocusChanged() override;
 #endif  // BUILDFLAG(IS_WIN)
+  void DispatchSynthesizedKeyEvent(ui::KeyEvent* event) override;
 
   // Overridden from display::DisplayObserver:
   void OnDisplayMetricsChanged(const display::Display& display,
@@ -396,8 +400,8 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
 
   // Overridden from aura::client::CursorClientObserver:
   void OnCursorVisibilityChanged(bool is_visible) override;
-
-  // Overridden from aura::client::CursorClientObserver:
+  void OnCustomCursorSizeChanged(
+      std::optional<int> custom_cursor_size) override;
   void OnSystemCursorSizeChanged(const gfx::Size& cursor_size) override;
 
   // Overridden from aura::client::FocusChangeObserver:
@@ -561,7 +565,10 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest,
                            UpdateCursorIfOverSelf);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest,
-                           VisibleViewportTest);
+                           UpdateCursorWhenCapturedOutsideWindow);
+  FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest,
+                           CustomCursorSizeChangeRefreshesContainment);
+  FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest, VisibleViewportTest);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest,
                            OverscrollResetsOnBlur);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewAuraTest,
@@ -642,6 +649,10 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   // there is no surface or it has no native window (e.g. mid-destruction).
   aura::Window* GetUnboundedSurfaceNativeWindow() const;
 
+  // Returns true if `window_` or its unbounded surface holds mouse capture
+  // outside an active HTML5 drag-and-drop session.
+  bool HasNonDragMouseCapture() const;
+
   // Returns true if the pointer is over `window_` or over the unbounded
   // surface spawned by this view. The surface may live in its own root
   // window, so it is hit-tested in that root.
@@ -703,6 +714,10 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   void OnTextSelectionChanged(TextInputManager* text_input_mangager,
                               RenderWidgetHostViewBase* updated_view) override;
 
+  // Writes the selection deferred during a mouse drag, if any, to the
+  // selection clipboard.
+  void FlushPendingSelectionClipboard();
+
   // Detaches |this| from the input method object.
   // is_removed flag is true if this is called while the window is
   // getting removed/destroyed, false, otherwise.
@@ -731,6 +746,13 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   // Used to set the |popup_child_host_view_| on the |popup_parent_host_view_|
   // and to notify the |event_handler_|.
   void SetPopupChild(RenderWidgetHostViewAura* popup_child_host_view);
+
+  // For popups: platforms that place the popup relative to
+  // `popup_anchor_rect_` (Wayland) put it below the anchor rect, or flip it
+  // above when it doesn't fit below. Updates `kOwnedWindowAnchor` so that the
+  // flipped placement is only allowed when a popup of `popup_size` stays at or
+  // below the line of death.
+  void UpdatePopupAnchor(const gfx::Size& popup_size);
 
   // Called when the window title is changed.
   void WindowTitleChanged();
@@ -825,10 +847,22 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
   // `popup_parent_host_view_` and `popup_child_host_view_` form a matched
   // pair: if one side is set, the other side points back. Every path that
   // breaks the link clears both directions before either view is freed, so
-  // neither can dangle. See `InitAsPopup()`, which unlinks any previous child
-  // before re-parenting, and ~RenderWidgetHostViewAura(), which unlinks
-  // whichever side is set and CHECKs that the pair agrees.
+  // neither can dangle. See `InitAsPopup()`, which unlinks and shuts down any
+  // previous child before re-parenting, `OnDestroyOrDefer()`, and
+  // ~RenderWidgetHostViewAura(), which unlink whichever side is set and CHECK
+  // that the pair agrees.
   raw_ptr<RenderWidgetHostViewAura> popup_parent_host_view_;
+
+  // For popups, the anchor rect in screen coordinates passed to InitAsPopup()
+  // and the constraint adjustment last set in `kOwnedWindowAnchor`.
+  std::optional<gfx::Rect> popup_anchor_rect_;
+  std::optional<ui::OwnedWindowConstraintAdjustment> popup_anchor_adjustment_;
+
+  // The mouse buttons that were held when this popup took mouse capture from
+  // its parent and have not been released yet. Drags and the releases of these
+  // buttons are forwarded to the parent so that the page sees the mousemoves
+  // and mouseups.
+  int forward_mouse_buttons_to_parent_ = 0;
 
   // Our child popup host. NULL if we do not have a child popup.
   raw_ptr<RenderWidgetHostViewAura> popup_child_host_view_;
@@ -844,6 +878,12 @@ class CONTENT_EXPORT RenderWidgetHostViewAura
 
   // Indicates if there is onging composition text.
   bool has_composition_text_;
+
+  // The focused view whose text selection changed during a mouse drag
+  // captured by this view. Its selection is written to the selection
+  // clipboard on mouse release or capture loss, so a drag only publishes the
+  // final selection.
+  base::WeakPtr<RenderWidgetHostViewBase> pending_selection_clipboard_view_;
 
   // Current tooltip text.
   std::u16string tooltip_;

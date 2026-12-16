@@ -20,6 +20,7 @@
 #import "ios/chrome/browser/ntp/model/new_tab_page_util.h"
 #import "ios/chrome/browser/saved_tab_groups/model/ios_tab_group_sync_util.h"
 #import "ios/chrome/browser/saved_tab_groups/model/tab_group_sync_service_factory.h"
+#import "ios/chrome/browser/saved_tab_groups/ui/tab_group_removal_type.h"
 #import "ios/chrome/browser/share_kit/model/share_kit_service.h"
 #import "ios/chrome/browser/share_kit/model/share_kit_service_factory.h"
 #import "ios/chrome/browser/share_kit/model/sharing_state.h"
@@ -36,6 +37,7 @@
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_context_menu/tab_cell.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_context_menu/tab_item.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_metrics.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_removal_commands.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_group_item.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_switcher_item.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_utils.h"
@@ -164,11 +166,9 @@ using tab_groups::SharingState;
   }
 
   if (!IsURLNewTabPage(item.URL)) {
+    __weak __typeof(cell) weakCell = cell;
     shareAction = [actionFactory actionToShareWithBlock:^{
-      [self.contextMenuDelegate shareURL:item.URL
-                                   title:item.title
-                                scenario:SharingScenario::TabGridItem
-                                fromView:cell];
+      [weakSelf shareItem:item fromCell:weakCell];
     }];
 
     if ([self canSendToYourDeviceForItem:item]) {
@@ -393,9 +393,10 @@ using tab_groups::SharingState;
 
   if (sharingState == SharingState::kNotShared) {
     [editActions addObject:[actionFactory actionToUngroupTabGroupWithBlock:^{
-                   [weakSelf.contextMenuDelegate ungroupTabGroup:weakGroup
-                                                       incognito:incognito
-                                                      sourceView:cell];
+                   [weakSelf.tabGroupRemovalHandler
+                       requestTabGroupRemoval:TabGroupRemovalType::kUngroup
+                                        group:weakGroup
+                                   sourceView:cell];
                  }]];
   }
   [menuElements addObject:[UIMenu menuWithTitle:@""
@@ -415,24 +416,30 @@ using tab_groups::SharingState;
       case SharingState::kNotShared: {
         [destructiveActions
             addObject:[actionFactory actionToDeleteTabGroupWithBlock:^{
-              [weakSelf.contextMenuDelegate deleteTabGroup:weakGroup
-                                                sourceView:cell];
+              [weakSelf.tabGroupRemovalHandler
+                  requestTabGroupRemoval:TabGroupRemovalType::kDelete
+                                   group:weakGroup
+                              sourceView:cell];
             }]];
         break;
       }
       case SharingState::kShared: {
         [destructiveActions
             addObject:[actionFactory actionToLeaveSharedTabGroupWithBlock:^{
-              [weakSelf.contextMenuDelegate leaveSharedTabGroup:weakGroup
-                                                     sourceView:cell];
+              [weakSelf.tabGroupRemovalHandler
+                  requestTabGroupRemoval:TabGroupRemovalType::kLeaveShared
+                                   group:weakGroup
+                              sourceView:cell];
             }]];
         break;
       }
       case SharingState::kSharedAndOwned: {
         [destructiveActions
             addObject:[actionFactory actionToDeleteSharedTabGroupWithBlock:^{
-              [weakSelf.contextMenuDelegate deleteSharedTabGroup:weakGroup
-                                                      sourceView:cell];
+              [weakSelf.tabGroupRemovalHandler
+                  requestTabGroupRemoval:TabGroupRemovalType::kDeleteShared
+                                   group:weakGroup
+                              sourceView:cell];
             }]];
         break;
       }
@@ -594,6 +601,18 @@ using tab_groups::SharingState;
       _incognito ? BrowserList::BrowserType::kIncognito
                  : BrowserList::BrowserType::kRegularAndInactive;
   return browserList->BrowsersOfType(browserType);
+}
+
+// Shares `item` anchored at `cell`.
+- (void)shareItem:(TabItem*)item fromCell:(TabCell*)cell {
+  if (!cell) {
+    return;
+  }
+  [self.contextMenuDelegate shareURL:item.URL
+                               title:item.title
+                            scenario:SharingScenario::TabGridItem
+                            fromView:cell
+                           incognito:self.incognito];
 }
 
 @end

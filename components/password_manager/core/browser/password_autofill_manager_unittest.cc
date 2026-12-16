@@ -26,6 +26,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/gmock_move_support.h"
+#include "base/test/gtest_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
@@ -35,7 +36,10 @@
 #include "build/build_config.h"
 #include "components/autofill/core/browser/filling/filling_product.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
+#include "components/autofill/core/browser/foundations/autofill_driver.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
+#include "components/autofill/core/browser/foundations/test_autofill_driver.h"
+#include "components/autofill/core/browser/foundations/test_autofill_driver_factory.h"
 #include "components/autofill/core/browser/integrators/identity_credential/mock_identity_credential_delegate.h"
 #include "components/autofill/core/browser/suggestions/suggestion.h"
 #include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
@@ -56,12 +60,16 @@
 #include "components/favicon_base/favicon_callback.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/mock_password_feature_manager.h"
+#include "components/password_manager/core/browser/mock_password_manager.h"
 #include "components/password_manager/core/browser/mock_password_suggestion_flow.h"
 #include "components/password_manager/core/browser/mock_webauthn_credentials_delegate.h"
 #include "components/password_manager/core/browser/passkey_credential.h"
+#include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_manager.h"
+#include "components/password_manager/core/browser/password_manager_constants.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
 #include "components/password_manager/core/browser/password_manual_fallback_flow.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/password_suggestion_generator.h"
 #include "components/password_manager/core/browser/stub_password_manager_client.h"
 #include "components/password_manager/core/browser/stub_password_manager_driver.h"
@@ -71,6 +79,8 @@
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/strings/grit/components_strings.h"
 #include "components/sync/test/test_sync_service.h"
+#include "components/sync/test/test_sync_user_settings.h"
+#include "components/trusted_vault/trusted_vault_client.h"
 #include "components/ukm/test_ukm_recorder.h"
 #include "device/fido/public/features.h"
 #include "manage_passwords_referrer.h"
@@ -169,7 +179,7 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
   MOCK_METHOD(void,
               FillSuggestion,
               (const std::u16string&,
-               const std::u16string&,
+               const PasswordString&,
                base::OnceCallback<void(bool)>),
               (override));
   MOCK_METHOD(void,
@@ -183,6 +193,10 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
        autofill::mojom::AutofillSuggestionAvailability suggestion_availability),
       (override));
   MOCK_METHOD(PasswordManager*, GetPasswordManager, (), (override));
+  MOCK_METHOD(autofill::AutofillDriver*,
+              GetAutofillDriver,
+              (),
+              (const, override));
   MOCK_METHOD(bool, CanShowAutofillUi, (), (const, override));
   MOCK_METHOD(bool, HasValidURL, (bool), (override));
   MOCK_METHOD(bool, IsRenderFrameHostSupported, (), (override));
@@ -215,16 +229,27 @@ class TestPasswordManagerClient : public StubPasswordManagerClient {
     return &test_sync_service_;
   }
 
+  syncer::TestSyncService* test_sync_service() { return &test_sync_service_; }
+
   signin::IdentityTestEnvironment& identity_test_env() {
     return identity_test_env_;
   }
 
+  using PasswordManagerClient::GetPasswordManager;
+  MOCK_METHOD(const PasswordManagerInterface*,
+              GetPasswordManager,
+              (),
+              (const, override));
   using PasswordManagerClient::IsFillingEnabled;
   MOCK_METHOD(bool,
               IsFillingEnabled,
               (const url::Origin&, base::optional_ref<const GURL>),
               (const, override));
   MOCK_METHOD(void, GeneratePassword, (PasswordGenerationType), (override));
+  MOCK_METHOD(void,
+              StartTrustedVaultKeyRetrieval,
+              (trusted_vault::TrustedVaultUserActionTriggerForUMA),
+              (override));
   MOCK_METHOD(favicon::FaviconService*, GetFaviconService, (), (override));
   MOCK_METHOD(void,
               NavigateToManagePasswordsPage,
@@ -265,11 +290,11 @@ class TestPasswordManagerClient : public StubPasswordManagerClient {
       (override));
 #endif
 #if !BUILDFLAG(IS_ANDROID)
-  MOCK_METHOD(bool, IsActorTaskActive, (), (override));
+  MOCK_METHOD(bool, IsActorTaskActive, (), (const, override));
 #endif  // !BUILDFLAG(IS_ANDROID)
 
  private:
-  MockPasswordManagerDriver driver_;
+  NiceMock<MockPasswordManagerDriver> driver_;
   signin::IdentityTestEnvironment identity_test_env_;
   syncer::TestSyncService test_sync_service_;
   std::unique_ptr<MockPasswordFeatureManager> feature_manager_{
@@ -395,6 +420,9 @@ class PasswordAutofillManagerTest : public testing::Test {
 
     ON_CALL(*client->mock_driver(), CanShowAutofillUi)
         .WillByDefault(Return(true));
+    ON_CALL(*client->mock_driver(), HasValidURL).WillByDefault(Return(true));
+    ON_CALL(*client->mock_driver(), IsRenderFrameHostSupported)
+        .WillByDefault(Return(true));
 #if !BUILDFLAG(IS_ANDROID)
     ON_CALL(*client, IsActorTaskActive).WillByDefault(Return(false));
 #endif  //! BUILDFLAG(IS_ANDROID)
@@ -438,9 +466,7 @@ class PasswordAutofillManagerTest : public testing::Test {
  protected:
   autofill::PasswordFormFillData& fill_data() { return fill_data_; }
 
-  base::test::SingleThreadTaskEnvironment& task_environment() {
-    return task_environment_;
-  }
+  base::test::TaskEnvironment& task_environment() { return task_environment_; }
 
   std::unique_ptr<PasswordAutofillManager> password_autofill_manager_;
 
@@ -452,9 +478,8 @@ class PasswordAutofillManagerTest : public testing::Test {
   std::u16string backup_password_;
 
  private:
-  // The TestAutofillDriver uses a SequencedWorkerPool which expects the
-  // existence of a MessageLoop.
-  base::test::SingleThreadTaskEnvironment task_environment_{
+  // The AutofillManager of a TestAutofillDriver posts tasks to the thread pool.
+  base::test::TaskEnvironment task_environment_{
       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
 
   autofill::test::AutofillUnitTestEnvironment autofill_environment_;
@@ -467,8 +492,10 @@ TEST_F(PasswordAutofillManagerTest, SuccessfulFillSuggestion) {
   NiceMock<MockAutofillClient> autofill_client;
   InitializePasswordAutofillManager(&client, &autofill_client);
 
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
   password_autofill_manager_->DidAcceptSuggestion(
       autofill::test::CreateAutofillSuggestion(
           autofill::SuggestionType::kPasswordEntry, test_username_),
@@ -551,9 +578,9 @@ TEST_F(PasswordAutofillManagerTest, PreviewSuggestion) {
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client, nullptr);
 
-  EXPECT_CALL(*client.mock_driver(),
-              PreviewSuggestion(test_username_,
-                                std::u16string(test_password_.length(), '*')));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      PreviewSuggestion(test_username_, std::u16string(kPasswordPreviewMask)));
   EXPECT_TRUE(
       password_autofill_manager_->PreviewSuggestionForTest(test_username_));
   testing::Mock::VerifyAndClearExpectations(client.mock_driver());
@@ -565,6 +592,20 @@ TEST_F(PasswordAutofillManagerTest, PreviewSuggestion) {
   password_autofill_manager_->DidNavigateFrame();
   EXPECT_FALSE(
       password_autofill_manager_->PreviewSuggestionForTest(test_username_));
+}
+
+TEST_F(PasswordAutofillManagerTest, PreviewSuggestionUsesFixedLengthMask) {
+  fill_data().preferred_login.password_value = u"thirteenchars";
+  TestPasswordManagerClient client;
+  InitializePasswordAutofillManager(&client, nullptr);
+  const Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
+      autofill::SuggestionType::kPasswordEntry, test_username_);
+
+  EXPECT_CALL(
+      *client.mock_driver(),
+      PreviewSuggestion(test_username_, std::u16string(kPasswordPreviewMask)));
+
+  password_autofill_manager_->DidSelectSuggestion(suggestion);
 }
 
 TEST_F(PasswordAutofillManagerTest, DoNotPreviewGroupedSuggestion) {
@@ -614,8 +655,10 @@ TEST_F(PasswordAutofillManagerTest, ExternalDelegatePasswordSuggestions) {
       AreImagesEqual(std::get<gfx::Image>(open_args.suggestions[0].custom_icon),
                      kTestFavicon));
 
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
   // Accepting a suggestion should trigger a call to hide the popup.
   EXPECT_CALL(
       autofill_client,
@@ -682,7 +725,9 @@ TEST_F(PasswordAutofillManagerTest,
   // When selecting the account-stored credential, make sure the filled
   // password belongs to the selected credential (and not to the first match).
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, duplicate.password_value, _));
+              FillSuggestion(
+                  test_username_,
+                  PasswordString(std::u16string(duplicate.password_value)), _));
   EXPECT_CALL(
       autofill_client,
       HideSuggestions(autofill::SuggestionHidingReason::kAcceptSuggestion,
@@ -963,15 +1008,17 @@ TEST_F(PasswordAutofillManagerTest, PreviewAndFillEmptyUsernameSuggestion) {
   // Check that preview of the empty username works.
   EXPECT_CALL(*client.mock_driver(),
               PreviewSuggestion(std::u16string(),
-                                std::u16string(test_password_.length(), '*')));
+                                std::u16string(kPasswordPreviewMask)));
   const Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       autofill::SuggestionType::kPasswordEntry, no_username_string);
   password_autofill_manager_->DidSelectSuggestion(suggestion);
   testing::Mock::VerifyAndClearExpectations(client.mock_driver());
 
   // Check that fill of the empty username works.
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(std::u16string(), test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(std::u16string(),
+                     PasswordString(std::u16string(test_password_)), _));
   EXPECT_CALL(
       autofill_client,
       HideSuggestions(autofill::SuggestionHidingReason::kAcceptSuggestion,
@@ -1250,6 +1297,46 @@ class PasswordAutofillManagerReauthTest
       : base::test::WithFeatureOverride(features::kDeviceReauthRefactor) {}
 
   bool IsRefactorEnabled() const { return IsParamFeatureEnabled(); }
+
+ protected:
+  device_reauth::MockDeviceAuthenticator& StartOngoingBiometricAuth(
+      TestPasswordManagerClient& client,
+      MockAutofillClient& autofill_client,
+      const autofill::PasswordFormFillData& initial_fill_data,
+      device_reauth::DeviceAuthenticator::AuthenticateCallback*
+          out_auth_callback) {
+    auto authenticator =
+        std::make_unique<device_reauth::MockDeviceAuthenticator>();
+    device_reauth::MockDeviceAuthenticator* authenticator_ptr =
+        authenticator.get();
+
+    InitializePasswordAutofillManager(&client, &autofill_client);
+    password_autofill_manager_->OnAddPasswordFillData(initial_fill_data);
+    password_autofill_manager_->ShowSuggestions(kTriggeringField);
+
+    ON_CALL(client, IsReauthBeforeFillingRequired).WillByDefault(Return(true));
+    ON_CALL(client, IsReauthBeforeFillingRequiredLegacy)
+        .WillByDefault(Return(true));
+    EXPECT_CALL(*authenticator_ptr, AuthenticateWithMessage)
+        .WillOnce([out_auth_callback](
+                      const std::u16string&,
+                      device_reauth::DeviceAuthenticator::AuthenticateCallback
+                          callback) {
+          if (out_auth_callback) {
+            *out_auth_callback = std::move(callback);
+          }
+        });
+    EXPECT_CALL(client, GetDeviceAuthenticator)
+        .WillOnce(Return(testing::ByMove(std::move(authenticator))));
+
+    password_autofill_manager_->DidAcceptSuggestion(
+        autofill::test::CreateAutofillSuggestion(
+            autofill::SuggestionType::kPasswordEntry, test_username_),
+        SuggestionPosition{.multi_index = {1}});
+    testing::Mock::VerifyAndClearExpectations(authenticator_ptr);
+    testing::Mock::VerifyAndClearExpectations(client.mock_driver());
+    return *authenticator_ptr;
+  }
 };
 
 TEST_P(PasswordAutofillManagerReauthTest, FillsSuggestionIfAuthNotAvailable) {
@@ -1277,8 +1364,10 @@ TEST_P(PasswordAutofillManagerReauthTest, FillsSuggestionIfAuthNotAvailable) {
 
   // Suggestions should always be filled if the authenticator is not available
   // or it cannot be used.
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
 
   ON_CALL(client, IsReauthBeforeFillingRequired).WillByDefault(Return(false));
   ON_CALL(client, IsReauthBeforeFillingRequiredLegacy)
@@ -1316,8 +1405,10 @@ TEST_P(PasswordAutofillManagerReauthTest, FillsSuggestionIfAuthSuccessful) {
                   autofill::SuggestionType::kAllSavedPasswordsEntry));
 
   // The suggestion should be filled if the authentication is successful.
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
 
   // Accepting a suggestion should trigger a call to hide the popup.
   EXPECT_CALL(
@@ -1374,7 +1465,8 @@ TEST_P(PasswordAutofillManagerReauthTest, DoesntFillSuggestionIfAuthFailed) {
 
   // The suggestion should not be filled if the authentication fails.
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _))
+              FillSuggestion(test_username_,
+                             PasswordString(std::u16string(test_password_)), _))
       .Times(0);
   // Accepting a suggestion should trigger a call to hide the popup.
   EXPECT_CALL(
@@ -1423,7 +1515,8 @@ TEST_P(PasswordAutofillManagerReauthTest,
   password_autofill_manager_->ShowSuggestions(kTriggeringField);
 
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _))
+              FillSuggestion(test_username_,
+                             PasswordString(std::u16string(test_password_)), _))
       .Times(0);
   EXPECT_CALL(
       autofill_client,
@@ -1477,7 +1570,8 @@ TEST_P(PasswordAutofillManagerReauthTest,
                   autofill::SuggestionType::kSeparator,
                   autofill::SuggestionType::kAllSavedPasswordsEntry));
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _))
+              FillSuggestion(test_username_,
+                             PasswordString(std::u16string(test_password_)), _))
       .Times(0);
 
   // The authenticator exists and is available.
@@ -1527,7 +1621,8 @@ TEST_P(PasswordAutofillManagerReauthTest,
                   autofill::SuggestionType::kSeparator,
                   autofill::SuggestionType::kAllSavedPasswordsEntry));
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _))
+              FillSuggestion(test_username_,
+                             PasswordString(std::u16string(test_password_)), _))
       .Times(0);
 
   // The authenticator exists and is available.
@@ -1578,7 +1673,8 @@ TEST_P(PasswordAutofillManagerReauthTest,
                   autofill::SuggestionType::kSeparator,
                   autofill::SuggestionType::kAllSavedPasswordsEntry));
   EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _))
+              FillSuggestion(test_username_,
+                             PasswordString(std::u16string(test_password_)), _))
       .Times(0);
 
   // The authenticator exists and is available.
@@ -1603,6 +1699,208 @@ TEST_P(PasswordAutofillManagerReauthTest,
 
   EXPECT_CALL(*authenticator_ptr, Cancel());
   password_autofill_manager_->OnAddPasswordFillData(CreateTestFormFillData());
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       DoesNotCancelOngoingBiometricAuthOnUnchangedFillData) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                &auth_callback);
+
+  // Re-receiving identical fill data (e.g. from `DidFinishLoad()` or dynamic
+  // DOM mutations) should not cancel the ongoing authentication.
+  EXPECT_CALL(authenticator, Cancel).Times(0);
+  password_autofill_manager_->OnAddPasswordFillData(fill_data);
+
+  ASSERT_TRUE(auth_callback);
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
+  std::move(auth_callback).Run(/*success=*/true);
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       DoesNotCancelOngoingBiometricAuthOnFillDataMetadataOrPathChange) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                &auth_callback);
+
+  // Changes to non-credential metadata (e.g. late server predictions, form
+  // renderer IDs, or same-origin SPA path updates) should not cancel auth.
+  autofill::PasswordFormFillData updated_fill_data = fill_data;
+  updated_fill_data.url = GURL("https://example.com/login/step2");
+  updated_fill_data.form_renderer_id = autofill::FormRendererId(42);
+  updated_fill_data.username_element_renderer_id =
+      autofill::FieldRendererId(101);
+  updated_fill_data.password_element_renderer_id =
+      autofill::FieldRendererId(102);
+  updated_fill_data.wait_for_username = !fill_data.wait_for_username;
+
+  EXPECT_CALL(authenticator, Cancel).Times(0);
+  password_autofill_manager_->OnAddPasswordFillData(updated_fill_data);
+
+  ASSERT_TRUE(auth_callback);
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
+  std::move(auth_callback).Run(/*success=*/true);
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       DoesNotCancelOngoingBiometricAuthOnEmptyFillData) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                &auth_callback);
+
+  // Empty fill data (e.g. WebAuthn-only form on the same origin) does not
+  // replace `fill_data_` and should not cancel ongoing password auth.
+  autofill::PasswordFormFillData empty_fill_data;
+  empty_fill_data.url = GURL("https://example.com/login");
+
+  EXPECT_CALL(authenticator, Cancel).Times(0);
+  password_autofill_manager_->OnAddPasswordFillData(empty_fill_data);
+
+  ASSERT_TRUE(auth_callback);
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
+  std::move(auth_callback).Run(/*success=*/true);
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       CancelsOngoingBiometricAuthOnCrossOriginFillData) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                /*out_auth_callback=*/nullptr);
+
+  autofill::PasswordFormFillData cross_origin_fill_data = fill_data;
+  cross_origin_fill_data.url = GURL("https://other.example/login");
+
+  testing::InSequence s;
+  testing::MockFunction<void()> checkpoint;
+  EXPECT_CALL(authenticator, Cancel());
+  EXPECT_CALL(checkpoint, Call());
+  password_autofill_manager_->OnAddPasswordFillData(cross_origin_fill_data);
+  checkpoint.Call();
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       CancelsOngoingBiometricAuthOnCrossOriginEmptyFillData) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                /*out_auth_callback=*/nullptr);
+
+  autofill::PasswordFormFillData cross_origin_empty_fill_data;
+  cross_origin_empty_fill_data.url = GURL("https://other.example/login");
+
+  testing::InSequence s;
+  testing::MockFunction<void()> checkpoint;
+  EXPECT_CALL(authenticator, Cancel());
+  EXPECT_CALL(checkpoint, Call());
+  password_autofill_manager_->OnAddPasswordFillData(
+      cross_origin_empty_fill_data);
+  checkpoint.Call();
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       CancelsOngoingBiometricAuthOnPreferredLoginChange) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                /*out_auth_callback=*/nullptr);
+
+  autofill::PasswordFormFillData updated_fill_data = fill_data;
+  updated_fill_data.preferred_login.password_value = u"updated_password";
+
+  testing::InSequence s;
+  testing::MockFunction<void()> checkpoint;
+  EXPECT_CALL(authenticator, Cancel());
+  EXPECT_CALL(checkpoint, Call());
+  password_autofill_manager_->OnAddPasswordFillData(updated_fill_data);
+  checkpoint.Call();
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       CancelsOngoingBiometricAuthOnAdditionalLoginsChange) {
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                /*out_auth_callback=*/nullptr);
+
+  autofill::PasswordFormFillData updated_fill_data = fill_data;
+  autofill::PasswordAndMetadata extra_login;
+  extra_login.username_value = u"bob";
+  extra_login.password_value = u"secret";
+  updated_fill_data.additional_logins.push_back(extra_login);
+
+  testing::InSequence s;
+  testing::MockFunction<void()> checkpoint;
+  EXPECT_CALL(authenticator, Cancel());
+  EXPECT_CALL(checkpoint, Call());
+  password_autofill_manager_->OnAddPasswordFillData(updated_fill_data);
+  checkpoint.Call();
+}
+
+TEST_P(PasswordAutofillManagerReauthTest,
+       CancelsOngoingBiometricAuthOnUnchangedFillDataWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kSkipBiometricReauthCancelOnUnchangedFillData);
+
+  NiceMock<TestPasswordManagerClient> client;
+  NiceMock<MockAutofillClient> autofill_client;
+  autofill::PasswordFormFillData fill_data = CreateTestFormFillData();
+  fill_data.url = GURL("https://example.com/login");
+
+  device_reauth::MockDeviceAuthenticator& authenticator =
+      StartOngoingBiometricAuth(client, autofill_client, fill_data,
+                                /*out_auth_callback=*/nullptr);
+
+  testing::InSequence s;
+  testing::MockFunction<void()> checkpoint;
+  EXPECT_CALL(authenticator, Cancel());
+  EXPECT_CALL(checkpoint, Call());
+  password_autofill_manager_->OnAddPasswordFillData(fill_data);
+  checkpoint.Call();
 }
 
 TEST_P(PasswordAutofillManagerReauthTest,
@@ -1692,8 +1990,10 @@ TEST_P(PasswordAutofillManagerReauthTest, MetricsRecordedForBiometricAuth) {
       SuggestionPosition{.multi_index = {1}});
 
   // Simulate successful authentication and expect successful filling.
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
   std::move(auth_callback).Run(true);
 
   // Verify reported metrics.
@@ -2282,6 +2582,47 @@ TEST_F(PasswordAutofillManagerTest,
   password_autofill_manager_->ShowSuggestions(kTriggeringField);
 }
 
+// Verifies that probing `ShowSuggestions()` with matching vs. non-matching
+// `typed_username` values for a grouped credential produces identical
+// `ShowAutofillSuggestions()` and `SetSuggestionAvailability()` signals,
+// preventing a compromised renderer from using them as a prefix oracle.
+TEST_F(PasswordAutofillManagerTest,
+       GroupedCredentialDoesNotLeakUsernamePrefixViaSuggestionAvailability) {
+  TestPasswordManagerClient client;
+  NiceMock<MockAutofillClient> autofill_client;
+  InitializePasswordAutofillManager(&client, &autofill_client);
+
+  autofill::PasswordFormFillData fill_data;
+  fill_data.url = GURL("https://site.example/");
+  fill_data.wait_for_username = true;
+  fill_data.preferred_login.username_value = u"grouped_secret_user";
+  fill_data.preferred_login.password_value = u"grouped_password";
+  fill_data.preferred_login.realm = "https://grouped.example/";
+  fill_data.preferred_login.is_grouped_affiliation = true;
+  password_autofill_manager_->OnAddPasswordFillData(fill_data);
+
+  EXPECT_CALL(*client.mock_driver(), CanShowAutofillUi)
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(autofill_client, HideSuggestions).Times(0);
+
+  for (const std::u16string& probe : {u"grouped", u"zzz"}) {
+    autofill::TriggeringField field = kTriggeringField;
+    field.typed_username = probe;
+    EXPECT_CALL(autofill_client, ShowAutofillSuggestions);
+    EXPECT_CALL(
+        *client.mock_driver(),
+        SetSuggestionAvailability(
+            kElementId, autofill::mojom::AutofillSuggestionAvailability::
+                            kAutofillAvailable));
+    password_autofill_manager_->ShowSuggestions(field);
+    testing::Mock::VerifyAndClearExpectations(&autofill_client);
+    testing::Mock::VerifyAndClearExpectations(client.mock_driver());
+    EXPECT_CALL(*client.mock_driver(), CanShowAutofillUi)
+        .WillRepeatedly(Return(true));
+    EXPECT_CALL(autofill_client, HideSuggestions).Times(0);
+  }
+}
+
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(PasswordAutofillManagerTest, NoPreviewSuggestionWithAuthBeforeFilling) {
@@ -2300,16 +2641,10 @@ TEST_F(PasswordAutofillManagerTest, NoPreviewSuggestionWithAuthBeforeFilling) {
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
 TEST_F(PasswordAutofillManagerTest, ManualFallback_InvokesFlow) {
-  base::test::ScopedFeatureList security_checks_feature_list{
-      features::kPasswordManualFallbackSecurityChecks};
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client,
                                     /*autofill_client=*/nullptr);
 
-  ON_CALL(*client.mock_driver(), HasValidURL(/*may_kill_renderer=*/true))
-      .WillByDefault(Return(true));
-  ON_CALL(*client.mock_driver(), IsRenderFrameHostSupported())
-      .WillByDefault(Return(true));
   autofill::TriggeringField field = kTriggeringField;
   field.trigger_source =
       autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords;
@@ -2323,16 +2658,12 @@ TEST_F(PasswordAutofillManagerTest, ManualFallback_InvokesFlow) {
 
 TEST_F(PasswordAutofillManagerTest,
        ManualFallback_UrlInsecure_NoManualFallback) {
-  base::test::ScopedFeatureList security_checks_feature_list{
-      features::kPasswordManualFallbackSecurityChecks};
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client,
                                     /*autofill_client=*/nullptr);
 
   ON_CALL(*client.mock_driver(), HasValidURL(/*may_kill_renderer=*/true))
       .WillByDefault(Return(false));
-  ON_CALL(*client.mock_driver(), IsRenderFrameHostSupported())
-      .WillByDefault(Return(true));
   EXPECT_CALL(manual_fallback_flow(), RunFlow).Times(0);
   autofill::TriggeringField field = kTriggeringField;
   field.trigger_source =
@@ -2344,14 +2675,10 @@ TEST_F(PasswordAutofillManagerTest,
 
 TEST_F(PasswordAutofillManagerTest,
        ManualFallback_FrameHostNotSupported_NoManualFallback) {
-  base::test::ScopedFeatureList security_checks_feature_list{
-      features::kPasswordManualFallbackSecurityChecks};
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client,
                                     /*autofill_client=*/nullptr);
 
-  ON_CALL(*client.mock_driver(), HasValidURL(/*may_kill_renderer=*/true))
-      .WillByDefault(Return(true));
   ON_CALL(*client.mock_driver(), IsRenderFrameHostSupported())
       .WillByDefault(Return(false));
   EXPECT_CALL(manual_fallback_flow(), RunFlow).Times(0);
@@ -2384,16 +2711,10 @@ TEST_F(PasswordAutofillManagerTest,
 }
 
 TEST_F(PasswordAutofillManagerTest, ManualFallback_FlowResetOnNavigation) {
-  base::test::ScopedFeatureList security_checks_feature_list{
-      features::kPasswordManualFallbackSecurityChecks};
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client,
                                     /*autofill_client=*/nullptr);
 
-  ON_CALL(*client.mock_driver(), HasValidURL(/*may_kill_renderer=*/true))
-      .WillByDefault(Return(true));
-  ON_CALL(*client.mock_driver(), IsRenderFrameHostSupported())
-      .WillByDefault(Return(true));
   autofill::TriggeringField field = kTriggeringField;
   field.trigger_source =
       autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords;
@@ -2577,8 +2898,10 @@ TEST_F(PasswordAutofillManagerTest,
 
   password_autofill_manager_->DeleteFillData();
 
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, test_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(test_password_)), _));
   std::move(confirmation_callback).Run();
 }
 
@@ -2611,7 +2934,8 @@ TEST_F(PasswordAutofillManagerTest,
       autofill::test::CreateAutofillSuggestion(
           autofill::SuggestionType::kBackupPasswordEntry, test_username_,
           Suggestion::PasswordSuggestionDetails(
-              test_username_, test_password_, backup_password_,
+              test_username_, PasswordString(std::u16string(test_password_)),
+              PasswordString(std::u16string(backup_password_)),
               /*signon_realm=*/"https://grouped.com/",
               /*is_cross_domain=*/true));
 
@@ -2650,7 +2974,8 @@ TEST_F(PasswordAutofillManagerTest,
       autofill::test::CreateAutofillSuggestion(
           autofill::SuggestionType::kBackupPasswordEntry, test_username_,
           Suggestion::PasswordSuggestionDetails(
-              test_username_, test_password_, backup_password_,
+              test_username_, PasswordString(std::u16string(test_password_)),
+              PasswordString(std::u16string(backup_password_)),
               /*signon_realm=*/"", /*is_cross_domain=*/false));
   password_autofill_manager_->DidSelectSuggestion(
       same_domain_backup_suggestion);
@@ -2696,7 +3021,8 @@ TEST_F(PasswordAutofillManagerTest,
   NiceMock<MockAutofillClient> autofill_client;
   InitializePasswordAutofillManager(&client, &autofill_client);
   Suggestion::PasswordSuggestionDetails payload(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"https://grouped.com/", /*is_cross_domain=*/true);
 
   EXPECT_CALL(client, ShowCrossDomainConfirmationPopup);
@@ -2855,11 +3181,14 @@ TEST_F(PasswordAutofillManagerTest,
   NiceMock<MockAutofillClient> autofill_client;
   InitializePasswordAutofillManager(&client, &autofill_client);
   const Suggestion::Payload& payload = Suggestion::PasswordSuggestionDetails(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"", /*is_cross_domain=*/false);
 
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, backup_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(backup_password_)), _));
   base::HistogramTester histogram;
   password_autofill_manager_->DidAcceptSuggestion(
       autofill::test::CreateAutofillSuggestion(
@@ -2879,15 +3208,15 @@ TEST_F(PasswordAutofillManagerTest,
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client, nullptr);
   const Suggestion::PasswordSuggestionDetails payload(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"", /*is_cross_domain=*/false);
   const Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       autofill::SuggestionType::kBackupPasswordEntry, test_username_, payload);
 
   EXPECT_CALL(
       *client.mock_driver(),
-      PreviewSuggestion(test_username_,
-                        std::u16string(backup_password_.length(), '*')));
+      PreviewSuggestion(test_username_, std::u16string(kPasswordPreviewMask)));
   password_autofill_manager_->DidSelectSuggestion(suggestion);
   testing::Mock::VerifyAndClearExpectations(client.mock_driver());
 
@@ -2900,7 +3229,8 @@ TEST_F(PasswordAutofillManagerTest,
   TestPasswordManagerClient client;
   InitializePasswordAutofillManager(&client, nullptr);
   const Suggestion::PasswordSuggestionDetails payload(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"", /*is_cross_domain=*/true);
   const Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       autofill::SuggestionType::kBackupPasswordEntry, test_username_, payload);
@@ -2925,7 +3255,8 @@ TEST_F(
 
   InitializePasswordAutofillManager(&client, nullptr);
   const Suggestion::PasswordSuggestionDetails payload(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"", /*is_cross_domain=*/false);
   const Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       autofill::SuggestionType::kBackupPasswordEntry, test_username_, payload);
@@ -2942,11 +3273,14 @@ TEST_F(PasswordAutofillManagerTest,
   NiceMock<MockAutofillClient> autofill_client;
   InitializePasswordAutofillManager(&client, &autofill_client);
   const Suggestion::Payload& payload = Suggestion::PasswordSuggestionDetails(
-      test_username_, test_password_, backup_password_,
+      test_username_, PasswordString(std::u16string(test_password_)),
+      PasswordString(std::u16string(backup_password_)),
       /*signon_realm=*/"", /*is_cross_domain=*/false);
 
-  EXPECT_CALL(*client.mock_driver(),
-              FillSuggestion(test_username_, backup_password_, _));
+  EXPECT_CALL(
+      *client.mock_driver(),
+      FillSuggestion(test_username_,
+                     PasswordString(std::u16string(backup_password_)), _));
   password_autofill_manager_->DidAcceptSuggestion(
       autofill::test::CreateAutofillSuggestion(
           autofill::SuggestionType::kBackupPasswordEntry, test_username_,
@@ -3039,5 +3373,179 @@ TEST_F(PasswordAutofillManagerTest, UpdatePopupIsNoOpForOtherManager) {
   pam1.OnAddPasswordFillData(data);
 }
 
+TEST_F(PasswordAutofillManagerTest, DidAcceptSuggestion_UnlockTrustedVault) {
+  TestPasswordManagerClient client;
+  NiceMock<MockAutofillClient> autofill_client;
+  InitializePasswordAutofillManager(&client, &autofill_client);
+
+  base::HistogramTester histograms;
+  EXPECT_CALL(client, StartTrustedVaultKeyRetrieval(
+                          trusted_vault::TrustedVaultUserActionTriggerForUMA::
+                              kPasswordAutofillDropdown));
+  EXPECT_CALL(
+      autofill_client,
+      HideSuggestions(autofill::SuggestionHidingReason::kAcceptSuggestion,
+                      std::optional(FillingProduct::kPassword)));
+
+  Suggestion suggestion(
+      autofill::SuggestionType::kPendingStateTrustedVaultError);
+  suggestion.main_text.value = u"Unlock Google Password Manager";
+  password_autofill_manager_->DidAcceptSuggestion(
+      suggestion, SuggestionPosition{.multi_index = {0}});
+
+  histograms.ExpectUniqueSample(
+      kDropdownSelectedHistogram,
+      metrics_util::PasswordDropdownSelectedOption::kUnlockTrustedVault, 1);
+}
+
+TEST_F(PasswordAutofillManagerTest,
+       DidSelectSuggestion_UnlockTrustedVault_NoPreview) {
+  TestPasswordManagerClient client;
+  InitializePasswordAutofillManager(&client, nullptr);
+
+  Suggestion suggestion(
+      autofill::SuggestionType::kPendingStateTrustedVaultError);
+  suggestion.main_text.value = test_username_;
+
+  EXPECT_CALL(*client.mock_driver(), PreviewSuggestion).Times(0);
+  password_autofill_manager_->DidSelectSuggestion(suggestion);
+}
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+class PasswordAutofillManagerTrustedVaultTest
+    : public PasswordAutofillManagerTest {
+ protected:
+  void SetUp() override {
+    PasswordAutofillManagerTest::SetUp();
+    autofill_client_.GetAutofillDriverFactory().CreateAndActivate();
+    autofill_driver().set_frame_token(frame_token_);
+    client_.mock_driver()->set_last_committed_url(GURL(kMainFrameUrl));
+    ON_CALL(*client_.mock_driver(), GetAutofillDriver)
+        .WillByDefault(Return(&autofill_driver()));
+    ON_CALL(client_, GetPasswordManager)
+        .WillByDefault(Return(&password_manager_));
+    client_.test_sync_service()->GetUserSettings()->SetTrustedVaultKeyRequired(
+        true);
+    InitializePasswordAutofillManager(&client_, &autofill_client_);
+  }
+
+  autofill::TestAutofillDriver& autofill_driver() {
+    return *autofill_client_.GetAutofillDriverFactory().driver();
+  }
+
+  base::test::ScopedFeatureList feature_list_{
+      password_manager::features::kPasswordSignInInContextErrorResolution};
+  const autofill::LocalFrameToken frame_token_ =
+      autofill::test::MakeLocalFrameToken();
+  const autofill::FieldRendererId username_renderer_id_{10};
+  const autofill::FieldRendererId password_renderer_id_{11};
+  const autofill::FieldRendererId other_renderer_id_{12};
+  NiceMock<MockAutofillClient> autofill_client_;
+  NiceMock<TestPasswordManagerClient> client_;
+  NiceMock<MockPasswordManager> password_manager_;
+};
+
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_LoginForm) {
+  PasswordForm login_form;
+  login_form.username_element_renderer_id = username_renderer_id_;
+  login_form.password_element_renderer_id = password_renderer_id_;
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), username_renderer_id_))
+      .WillByDefault(Return(&login_form));
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), password_renderer_id_))
+      .WillByDefault(Return(&login_form));
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), other_renderer_id_))
+      .WillByDefault(Return(nullptr));
+
+  std::optional<Suggestion> suggestion =
+      password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+          {frame_token_, username_renderer_id_});
+  ASSERT_TRUE(suggestion.has_value());
+  EXPECT_EQ(suggestion->type,
+            autofill::SuggestionType::kPendingStateTrustedVaultError);
+
+  // Non-username fields or fields outside a parsed sign-in form return nullopt.
+  EXPECT_EQ(password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+                {frame_token_, password_renderer_id_}),
+            std::nullopt);
+  EXPECT_EQ(password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+                {frame_token_, other_renderer_id_}),
+            std::nullopt);
+}
+
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_SingleUsernameForm) {
+  PasswordForm single_username_form;
+  single_username_form.username_element_renderer_id = username_renderer_id_;
+  ASSERT_TRUE(single_username_form.IsSingleUsername());
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), username_renderer_id_))
+      .WillByDefault(Return(&single_username_form));
+
+  std::optional<Suggestion> suggestion =
+      password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+          {frame_token_, username_renderer_id_});
+  ASSERT_TRUE(suggestion.has_value());
+  EXPECT_EQ(suggestion->type,
+            autofill::SuggestionType::kPendingStateTrustedVaultError);
+}
+
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_OnlyForFallbackSuppressed) {
+  PasswordForm fallback_form;
+  fallback_form.only_for_fallback = true;
+  fallback_form.username_element_renderer_id = username_renderer_id_;
+  fallback_form.password_element_renderer_id = password_renderer_id_;
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), username_renderer_id_))
+      .WillByDefault(Return(&fallback_form));
+
+  EXPECT_EQ(password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+                {frame_token_, username_renderer_id_}),
+            std::nullopt);
+}
+
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_SignupFormSuppressed) {
+  PasswordForm signup_form;
+  signup_form.username_element_renderer_id = username_renderer_id_;
+  signup_form.new_password_element_renderer_id = autofill::FieldRendererId(13);
+  ON_CALL(password_manager_,
+          GetParsedObservedForm(client_.mock_driver(), username_renderer_id_))
+      .WillByDefault(Return(&signup_form));
+
+  EXPECT_EQ(password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+                {frame_token_, username_renderer_id_}),
+            std::nullopt);
+}
+
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       GetTrustedVaultUnlockSuggestion_MismatchedFrameToken) {
+  EXPECT_CHECK_DEATH(
+      password_autofill_manager_->GetTrustedVaultUnlockSuggestion(
+          {autofill::test::MakeLocalFrameToken(), username_renderer_id_}));
+}
+
+// Tests that `OnAddPasswordFillData()` does not record `TrustedVaultPromo`
+// when another popup is open.
+TEST_F(PasswordAutofillManagerTrustedVaultTest,
+       OnAddPasswordFillData_DoesNotRecordPromoForOtherPopup) {
+  autofill_client_.TestAutofillClient::ShowAutofillSuggestions(
+      AutofillClient::PopupOpenArgs(), /*delegate=*/nullptr);
+  autofill_client_.set_autofill_suggestions(
+      {Suggestion(autofill::SuggestionType::kPendingStateTrustedVaultError)});
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(autofill_client_, UpdateAutofillSuggestions).Times(0);
+  password_autofill_manager_->OnAddPasswordFillData(CreateTestFormFillData());
+
+  histogram_tester.ExpectTotalCount(kTrustedVaultPromoHistogramName, 0);
+}
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
 }  // namespace
 }  // namespace password_manager

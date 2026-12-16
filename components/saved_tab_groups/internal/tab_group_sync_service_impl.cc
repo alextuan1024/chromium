@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 
 #include "base/functional/callback_helpers.h"
@@ -461,7 +462,7 @@ void TabGroupSyncServiceImpl::RemoveGroup(const base::Uuid& sync_id) {
 
 void TabGroupSyncServiceImpl::UpdateVisualData(
     const LocalTabGroupID local_group_id,
-    const tab_groups::TabGroupVisualData* visual_data) {
+    const tab_groups::TabGroupVisualData& visual_data) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   VLOG(2) << __func__;
   model_->UpdateVisualDataLocally(local_group_id, visual_data);
@@ -653,15 +654,20 @@ void TabGroupSyncServiceImpl::MoveTab(const LocalTabGroupID& group_id,
     return;
   }
 
-  auto* tab = group->GetTab(tab_id);
-  if (!tab) {
+  std::optional<int> curr_index = group->GetIndexOfTab(tab_id);
+  if (!curr_index.has_value()) {
     DVLOG(1) << __func__ << " Called for a tab that doesn't exist";
+    return;
+  }
+  if (curr_index.value() == new_group_index) {
     return;
   }
 
   UpdateAttributions(group_id);
-  model_->MoveTabInGroupTo(group->saved_guid(), tab->saved_tab_guid(),
-                           new_group_index);
+  model_->MoveTabInGroupTo(
+      group->saved_guid(),
+      group->saved_tabs()[curr_index.value()].saved_tab_guid(),
+      new_group_index);
   LogEvent(TabGroupEvent::kTabGroupTabsReordered, group_id, std::nullopt);
 }
 
@@ -922,8 +928,8 @@ bool TabGroupSyncServiceImpl::ShouldExposeSavedTabGroupInList(
   }
 
   if (std::ranges::contains(
-          shared_tab_groups_waiting_for_collaboration_, group.saved_guid(),
-          [](const auto& entry) { return std::get<1>(entry); })) {
+          std::views::elements<1>(shared_tab_groups_waiting_for_collaboration_),
+          group.saved_guid())) {
     // The shared tab group should not be returned while its collaboration is
     // not available.
     return false;
@@ -1112,6 +1118,11 @@ void TabGroupSyncServiceImpl::ConnectLocalTabGroup(
     // See crbug.com/392174867 for more details.
     coordinator_->OnTabGroupRemoved(local_id, TriggerSource::REMOTE);
   }
+}
+
+bool TabGroupSyncServiceImpl::IsSavedBridgeSyncing() const {
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  return sync_bridge_mediator_->IsSavedBridgeSyncing();
 }
 
 bool TabGroupSyncServiceImpl::IsRemoteDevice(
@@ -2148,7 +2159,9 @@ void TabGroupSyncServiceImpl::NotifyTabGroupSharingResult(
 
   TabGroupSharingCallback callback = std::move(it->second.callback);
   tab_group_sharing_timeout_info_.erase(it);
-  std::move(callback).Run(result);
+  if (callback) {
+    std::move(callback).Run(result);
+  }
 }
 
 std::optional<SavedTabGroup>

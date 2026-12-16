@@ -5,23 +5,28 @@
 #ifndef CONTENT_BROWSER_BLUETOOTH_WEB_BLUETOOTH_SERVICE_IMPL_H_
 #define CONTENT_BROWSER_BLUETOOTH_WEB_BLUETOOTH_SERVICE_IMPL_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/functional/callback.h"
 #include "base/gtest_prod_util.h"
 #include "base/scoped_observation.h"
 #include "build/build_config.h"
 #include "content/browser/bad_message.h"
+#include "content/browser/bluetooth/bluetooth_allowed_devices_map.h"
 #include "content/browser/bluetooth/web_bluetooth_pairing_manager_delegate.h"
 #include "content/browser/renderer_host/back_forward_cache_disabling_feature_handle.h"
 #include "content/common/content_export.h"
 #include "content/public/browser/bluetooth_delegate.h"
 #include "content/public/browser/bluetooth_scanning_prompt.h"
 #include "content/public/browser/document_user_data.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "device/bluetooth/bluetooth_adapter.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
@@ -71,6 +76,7 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
       public WebContentsObserver,
       public device::BluetoothAdapter::Observer,
       public BluetoothDelegate::FramePermissionObserver,
+      public BluetoothAllowedDevicesMap::Observer,
       public WebBluetoothPairingManagerDelegate {
  public:
   static blink::mojom::WebBluetoothResult TranslateConnectErrorAndRecord(
@@ -122,6 +128,10 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
   // BluetoothDelegate::FramePermissionObserverimplementation:
   void OnPermissionRevoked(const url::Origin& origin) override;
   content::RenderFrameHost* GetRenderFrameHost() override;
+
+  // BluetoothAllowedDevicesMap::Observer:
+  void OnAllowedDevicesClearedForOrigin(const url::Origin& origin) override;
+  void OnAllowedDevicesCleared() override;
 
 #if PAIR_BLUETOOTH_ON_DEMAND()
   void SetPairingManagerForTesting(
@@ -217,6 +227,11 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
   class ScanningClient;
   struct DeferredStartNotificationData;
 
+  // Checks that Web Bluetooth is allowed and the owning document is active.
+  // Returns BLUETOOTH_NOT_ALLOWED when permission is denied, or
+  // DOCUMENT_NOT_ACTIVE when the document is no longer active.
+  blink::mojom::WebBluetoothResult CheckBluetoothAllowedAndActive();
+
   // Returns false if `this` is already bound.
   bool Bind(mojo::PendingReceiver<blink::mojom::WebBluetoothService> receiver);
 
@@ -225,6 +240,10 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
   // is this->render_frame_host() and not some other frame in the same tab.
   void OnVisibilityChanged(Visibility visibility) override;
   void OnWebContentsLostFocus(RenderWidgetHost* render_widget_host) override;
+  void RenderFrameHostStateChanged(
+      RenderFrameHost* render_frame_host,
+      RenderFrameHost::LifecycleState old_state,
+      RenderFrameHost::LifecycleState new_state) override;
 
   // BluetoothAdapter::Observer:
   void AdapterPoweredChanged(device::BluetoothAdapter* adapter,
@@ -385,8 +404,10 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
       RemoteServerGetPrimaryServicesCallback callback,
       device::BluetoothDevice* device);
 
-  // Callback for BluetoothDeviceChooserController::GetDevice.
-  void OnGetDevice(RequestDeviceCallback callback,
+  // Callback for BluetoothDeviceChooserController::GetDevice. `request_id`
+  // identifies the controller instance that initiated the request.
+  void OnGetDevice(uint64_t request_id,
+                   RequestDeviceCallback callback,
                    blink::mojom::WebBluetoothResult result,
                    blink::mojom::WebBluetoothRequestDeviceOptionsPtr options,
                    const std::string& device_id);
@@ -489,11 +510,19 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
   bool AreScanFiltersAllowed(const std::optional<ScanFilters>& filters) const;
 
   // Clears state associated with Bluetooth LE Scanning.
-  void ClearAdvertisementClients();
+  void ClearAdvertisementClients(
+      blink::mojom::WebBluetoothResult pending_watch_result =
+          blink::mojom::WebBluetoothResult::WATCH_ADVERTISEMENTS_ABORTED);
 
   // Cleans up active GATT connections, notify sessions, and watch
   // advertisement clients associated with `device_id`.
   void CleanupDeviceState(const blink::WebBluetoothDeviceId& device_id);
+
+  // Cleans up active GATT connections, pending connections, watch
+  // advertisement clients, and notify sessions for devices not in
+  // `permitted_ids`.
+  void RevokeUnpermittedDevices(
+      const std::set<blink::WebBluetoothDeviceId>& permitted_ids);
 
   // Returns true if the device identified by |device_id| has permission to be
   // accessed. Checks either the new permissions backend (BluetoothDelegate) or
@@ -539,6 +568,11 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
 
   // Used to open a BluetoothChooser and start a device discovery session.
   std::unique_ptr<BluetoothDeviceChooserController> device_chooser_controller_;
+
+  // Monotonically increasing identifier for `device_chooser_controller_` so a
+  // delayed callback from a superseded request does not reset a newer active
+  // chooser.
+  uint64_t device_chooser_request_id_ = 0;
 
   // Used to open a BluetoothScanningPrompt.
   std::unique_ptr<BluetoothDeviceScanningPromptController>
@@ -609,10 +643,20 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
                           BluetoothDelegate::FramePermissionObserver>
       observer_{this};
 
+  base::ScopedObservation<BluetoothAllowedDevicesMap,
+                          BluetoothAllowedDevicesMap::Observer>
+      allowed_devices_map_observer_{this};
+
   // A set contains device ids that have GATT connection attempt ongoing.
   std::unordered_set<blink::WebBluetoothDeviceId,
                      blink::WebBluetoothDeviceIdHash>
       pending_connection_device_ids_;
+
+  // Maps device IDs with an in-flight pairing operation to their Bluetooth
+  // device address so CancelPairing() can still cancel OS pairing if device
+  // permission is revoked or forgotten while pairing is in progress.
+  base::flat_map<blink::WebBluetoothDeviceId, std::string>
+      pending_pairing_device_addresses_;
 
   base::WeakPtrFactory<WebBluetoothServiceImpl> weak_ptr_factory_{this};
 };

@@ -45,6 +45,10 @@ class MockToolbarButtonProvider : public ToolbarButtonProvider {
               (),
               (override));
   MOCK_METHOD(PinnedToolbarActions*, GetPinnedToolbarActions, (), (override));
+  MOCK_METHOD(agents::AgentToolbarButtonsContainer*,
+              GetAgentToolbarButtonsContainer,
+              (),
+              (override));
   MOCK_METHOD(gfx::Size, GetToolbarButtonSize, (), (const, override));
   MOCK_METHOD(views::BubbleAnchor,
               GetDefaultExtensionDialogAnchor,
@@ -97,6 +101,7 @@ class MockAvatarToolbarButton : public AvatarToolbarButtonInterface {
                bool),
               (override));
   MOCK_METHOD(bool, HasExplicitButtonState, (), (const, override));
+  MOCK_METHOD(bool, HasActivePromo, (), (const, override));
   MOCK_METHOD(bool, IsReadyForIPH, (), (const, override));
   MOCK_METHOD(void, AddObserver, (Observer*), (override));
   MOCK_METHOD(void, RemoveObserver, (Observer*), (override));

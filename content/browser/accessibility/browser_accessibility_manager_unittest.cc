@@ -14,8 +14,10 @@
 #include "base/scoped_observation.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
+#include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "build/buildflag.h"
+#include "ui/accessibility/accessibility_features.h"
 #include "ui/accessibility/ax_tree_observer.h"
 #include "ui/accessibility/platform/ax_platform_tree_manager.h"
 #include "ui/accessibility/platform/browser_accessibility.h"
@@ -56,6 +58,19 @@ gfx::AcceleratedWidget MakeAcceleratedWidget(uintptr_t value) {
 #endif
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_ANDROID)
+void ExpectAndroidPosition(
+    const BrowserAccessibilityManagerAndroid::AndroidPosition& position,
+    ui::AXNodeID expected_id,
+    int expected_offset,
+    ExtendedSelectionOffsetType expected_type) {
+  ASSERT_NE(nullptr, position.node);
+  EXPECT_EQ(expected_id, position.node->GetId());
+  EXPECT_EQ(expected_offset, position.offset);
+  EXPECT_EQ(expected_type, position.offset_type);
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 class CountingAXTreeObserver : public ui::AXTreeObserver {
  public:
@@ -1655,6 +1670,76 @@ TEST_F(BrowserAccessibilityManagerTest, TestOnNodeReparented) {
   // hence the normal tree update process cannot be followed.
 }
 
+class BrowserAccessibilityManagerSelectionTest
+    : public BrowserAccessibilityManagerTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  BrowserAccessibilityManagerSelectionTest() {
+#if BUILDFLAG(IS_ANDROID)
+    scoped_feature_list_.InitWithFeatureState(
+        features::kAccessibilitySelectionOffsetTypes,
+        IsSelectionOffsetTypesEnabled());
+#endif  // BUILDFLAG(IS_ANDROID)
+  }
+
+  bool IsSelectionOffsetTypesEnabled() const { return GetParam(); }
+
+#if BUILDFLAG(IS_ANDROID)
+  void SetChildSelectionData(ui::AXTreeData* tree_data,
+                             ui::AXNodeID anchor_id,
+                             int anchor_offset,
+                             ui::AXNodeID focus_id,
+                             int focus_offset,
+                             bool is_backward) const {
+    tree_data->sel_is_backward = is_backward;
+    tree_data->sel_anchor_object_id = anchor_id;
+    tree_data->sel_anchor_offset = anchor_offset;
+    tree_data->sel_anchor_affinity = ax::mojom::TextAffinity::kDownstream;
+    tree_data->sel_focus_object_id = focus_id;
+    tree_data->sel_focus_offset = focus_offset;
+    tree_data->sel_focus_affinity = ax::mojom::TextAffinity::kDownstream;
+    if (IsSelectionOffsetTypesEnabled()) {
+      tree_data->sel_anchor_offset_type = ax::mojom::OffsetType::kChild;
+      tree_data->sel_focus_offset_type = ax::mojom::OffsetType::kChild;
+    }
+  }
+
+  std::unique_ptr<BrowserAccessibilityManagerAndroid>
+  CreateAndroidManagerWithChildSelection(
+      ui::AXTreeUpdate update,
+      ui::AXNodeID anchor_id,
+      int anchor_offset,
+      ui::AXNodeID focus_id,
+      int focus_offset,
+      bool is_backward,
+      ui::AXPlatformTreeManagerDelegate* delegate = nullptr) {
+    SetChildSelectionData(&update.tree_data, anchor_id, anchor_offset, focus_id,
+                          focus_offset, is_backward);
+    return std::unique_ptr<BrowserAccessibilityManagerAndroid>(
+        static_cast<BrowserAccessibilityManagerAndroid*>(
+            CreateBrowserAccessibilityManager(
+                update, node_id_delegate_,
+                delegate ? delegate
+                         : test_browser_accessibility_delegate_.get())));
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+
+ private:
+#if BUILDFLAG(IS_ANDROID)
+  base::test::ScopedFeatureList scoped_feature_list_;
+#endif  // BUILDFLAG(IS_ANDROID)
+};
+
+#if BUILDFLAG(IS_ANDROID)
+INSTANTIATE_TEST_SUITE_P(All,
+                         BrowserAccessibilityManagerSelectionTest,
+                         ::testing::Bool());
+#else
+INSTANTIATE_TEST_SUITE_P(All,
+                         BrowserAccessibilityManagerSelectionTest,
+                         ::testing::Values(false));
+#endif  // BUILDFLAG(IS_ANDROID)
+
 #if BUILDFLAG(IS_ANDROID)
 // On Android, the Selection API only allows character offsets
 // (`OFFSET_TYPE_TEXT`) on nodes where
@@ -1666,7 +1751,7 @@ TEST_F(BrowserAccessibilityManagerTest, TestOnNodeReparented) {
 // tree positions (`BEFORE_TEXT` and child index 0 with `anchor_child_count ==
 // 0`) and represents them as child-offset positions (`OFFSET_TYPE_CHILD`)
 // before and after the node on its unignored parent.
-TEST_F(BrowserAccessibilityManagerTest,
+TEST_P(BrowserAccessibilityManagerSelectionTest,
        GetSelectionRangeOnNonTextSelectableLeaf) {
   ui::AXNodeData root;
   root.id = 1;
@@ -1687,6 +1772,10 @@ TEST_F(BrowserAccessibilityManagerTest,
   update.tree_data.sel_focus_object_id = button.id;
   update.tree_data.sel_focus_offset = 6;
   update.tree_data.sel_focus_affinity = ax::mojom::TextAffinity::kDownstream;
+  if (IsSelectionOffsetTypesEnabled()) {
+    update.tree_data.sel_anchor_offset_type = ax::mojom::OffsetType::kText;
+    update.tree_data.sel_focus_offset_type = ax::mojom::OffsetType::kText;
+  }
 
   std::unique_ptr<ui::BrowserAccessibilityManager> manager(
       CreateBrowserAccessibilityManager(
@@ -1716,7 +1805,7 @@ TEST_F(BrowserAccessibilityManagerTest,
 // to child-offset positions before the target child when
 // `child_index < anchor_child_count` and after the last child when
 // `child_index == anchor_child_count`.
-TEST_F(BrowserAccessibilityManagerTest,
+TEST_P(BrowserAccessibilityManagerSelectionTest,
        GetSelectionRangeOnContainerTreePositions) {
   ui::AXNodeData root;
   root.id = 1;
@@ -1735,6 +1824,10 @@ TEST_F(BrowserAccessibilityManagerTest,
   update.tree_data.sel_focus_object_id = root.id;
   update.tree_data.sel_focus_offset = 1;
   update.tree_data.sel_focus_affinity = ax::mojom::TextAffinity::kDownstream;
+  if (IsSelectionOffsetTypesEnabled()) {
+    update.tree_data.sel_anchor_offset_type = ax::mojom::OffsetType::kChild;
+    update.tree_data.sel_focus_offset_type = ax::mojom::OffsetType::kChild;
+  }
 
   std::unique_ptr<ui::BrowserAccessibilityManager> manager(
       CreateBrowserAccessibilityManager(
@@ -1759,12 +1852,633 @@ TEST_F(BrowserAccessibilityManagerTest,
   EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD,
             range->focus.offset_type);
 }
+
+// Verifies that when Blink serializes a tree position (`OffsetType::kChild`) at
+// the start or end of a container whose children are all ignored (e.g.
+// `<div id="box"><span aria-hidden="true">Hidden</span></div>`), Android
+// reports child offsets `0` (before `box`) and `1` (after `box`) on `root`
+// rather than converting `box` to a text position or clamping character
+// offsets. When `kAccessibilitySelectionOffsetTypes` is disabled, Blink leaves
+// the offset types unset (`std::nullopt`) and `GetSelectionRange` falls back to
+// legacy behavior (treating `box` as a text position because all of its
+// children are ignored). Uses `kGenericContainer`, which has
+// `IsTextSelectable() == true` when it has 0 unignored children and therefore
+// also exercises `ShouldConvertChromeTreePositionToAndroidTextPosition()`.
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeOnContainerWithIgnoredChild) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2, 5};
+
+  ui::AXNodeData box;
+  box.id = 2;
+  box.role = ax::mojom::Role::kGenericContainer;
+  box.child_ids = {3};
+
+  ui::AXNodeData hidden_span;
+  hidden_span.id = 3;
+  hidden_span.role = ax::mojom::Role::kGenericContainer;
+  hidden_span.AddState(ax::mojom::State::kIgnored);
+  hidden_span.child_ids = {4};
+
+  ui::AXNodeData hidden_text;
+  hidden_text.id = 4;
+  hidden_text.role = ax::mojom::Role::kStaticText;
+  hidden_text.SetName("Hidden");
+  hidden_text.AddState(ax::mojom::State::kIgnored);
+
+  ui::AXNodeData paragraph;
+  paragraph.id = 5;
+  paragraph.role = ax::mojom::Role::kParagraph;
+  paragraph.child_ids = {6};
+
+  ui::AXNodeData visible_text;
+  visible_text.id = 6;
+  visible_text.role = ax::mojom::Role::kStaticText;
+  visible_text.SetName("Visible");
+
+  // Case 1: `sel_anchor_offset = 0` (before `hidden_span`, start of `box`).
+  ui::AXTreeUpdate update = MakeAXTreeUpdateForTesting(
+      root, box, hidden_span, hidden_text, paragraph, visible_text);
+  update.tree_data.sel_is_backward = false;
+  update.tree_data.sel_anchor_object_id = box.id;
+  update.tree_data.sel_anchor_offset = 0;
+  update.tree_data.sel_anchor_affinity = ax::mojom::TextAffinity::kDownstream;
+  update.tree_data.sel_focus_object_id = visible_text.id;
+  update.tree_data.sel_focus_offset = 3;
+  update.tree_data.sel_focus_affinity = ax::mojom::TextAffinity::kDownstream;
+  if (IsSelectionOffsetTypesEnabled()) {
+    update.tree_data.sel_anchor_offset_type = ax::mojom::OffsetType::kChild;
+    update.tree_data.sel_focus_offset_type = ax::mojom::OffsetType::kText;
+  }
+
+  std::unique_ptr<ui::BrowserAccessibilityManager> manager(
+      CreateBrowserAccessibilityManager(
+          update, node_id_delegate_,
+          test_browser_accessibility_delegate_.get()));
+  auto* android_manager =
+      static_cast<BrowserAccessibilityManagerAndroid*>(manager.get());
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+
+  ASSERT_NE(nullptr, range->anchor.node);
+  if (IsSelectionOffsetTypesEnabled()) {
+    EXPECT_EQ(root.id, range->anchor.node->GetId());
+    EXPECT_EQ(0, range->anchor.offset);
+    EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD,
+              range->anchor.offset_type);
+  } else {
+    EXPECT_EQ(box.id, range->anchor.node->GetId());
+    EXPECT_EQ(0, range->anchor.offset);
+    EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+              range->anchor.offset_type);
+  }
+
+  ASSERT_NE(nullptr, range->focus.node);
+  EXPECT_EQ(paragraph.id, range->focus.node->GetId());
+  EXPECT_EQ(3, range->focus.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->focus.offset_type);
+
+  // Case 2: `sel_anchor_offset = 1` (after `hidden_span`, end of `box`).
+  ui::AXTreeData end_data = manager->GetTreeData();
+  end_data.sel_anchor_offset = 1;
+  manager->ax_tree()->UpdateDataForTesting(end_data);
+
+  range = android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+
+  ASSERT_NE(nullptr, range->anchor.node);
+  if (IsSelectionOffsetTypesEnabled()) {
+    EXPECT_EQ(root.id, range->anchor.node->GetId());
+    EXPECT_EQ(1, range->anchor.offset);
+    EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD,
+              range->anchor.offset_type);
+  } else {
+    EXPECT_EQ(box.id, range->anchor.node->GetId());
+    EXPECT_EQ(1, range->anchor.offset);
+    EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+              range->anchor.offset_type);
+  }
+
+  ASSERT_NE(nullptr, range->focus.node);
+  EXPECT_EQ(paragraph.id, range->focus.node->GetId());
+  EXPECT_EQ(3, range->focus.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->focus.offset_type);
+}
+
+// Verifies that selection endpoints on empty text-selectable leaves—both
+// directly anchored on `<p id="empty" tabindex="0"></p>` and anchored on the
+// childless inner editor `<div>` of an empty `<input>` (`Role::kTextField`)—
+// round-trip as text offset 0 (`OFFSET_TYPE_TEXT`) on the platform leaf.
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeOnEmptyTextSelectableLeaf) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2, 3, 5};
+
+  ui::AXNodeData empty_paragraph;
+  empty_paragraph.id = 2;
+  empty_paragraph.role = ax::mojom::Role::kParagraph;
+  empty_paragraph.AddState(ax::mojom::State::kFocusable);
+
+  ui::AXNodeData paragraph;
+  paragraph.id = 3;
+  paragraph.role = ax::mojom::Role::kParagraph;
+  paragraph.child_ids = {4};
+
+  ui::AXNodeData text;
+  text.id = 4;
+  text.role = ax::mojom::Role::kStaticText;
+  text.SetName("Hello");
+
+  ui::AXNodeData text_field;
+  text_field.id = 5;
+  text_field.role = ax::mojom::Role::kTextField;
+  text_field.AddState(ax::mojom::State::kEditable);
+  text_field.child_ids = {6};
+
+  ui::AXNodeData inner_editor;
+  inner_editor.id = 6;
+  inner_editor.role = ax::mojom::Role::kGenericContainer;
+  inner_editor.AddState(ax::mojom::State::kEditable);
+
+  ui::AXTreeUpdate update = MakeAXTreeUpdateForTesting(
+      root, empty_paragraph, paragraph, text, text_field, inner_editor);
+  update.tree_data.sel_is_backward = false;
+  update.tree_data.sel_anchor_object_id = empty_paragraph.id;
+  update.tree_data.sel_anchor_offset = 0;
+  update.tree_data.sel_anchor_affinity = ax::mojom::TextAffinity::kDownstream;
+  update.tree_data.sel_focus_object_id = text.id;
+  update.tree_data.sel_focus_offset = 2;
+  update.tree_data.sel_focus_affinity = ax::mojom::TextAffinity::kDownstream;
+  if (IsSelectionOffsetTypesEnabled()) {
+    update.tree_data.sel_anchor_offset_type = ax::mojom::OffsetType::kChild;
+    update.tree_data.sel_focus_offset_type = ax::mojom::OffsetType::kText;
+  }
+
+  std::unique_ptr<ui::BrowserAccessibilityManager> manager(
+      CreateBrowserAccessibilityManager(
+          update, node_id_delegate_,
+          test_browser_accessibility_delegate_.get()));
+  auto* android_manager =
+      static_cast<BrowserAccessibilityManagerAndroid*>(manager.get());
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+
+  ASSERT_NE(nullptr, range->anchor.node);
+  EXPECT_EQ(empty_paragraph.id, range->anchor.node->GetId());
+  EXPECT_EQ(0, range->anchor.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->anchor.offset_type);
+
+  ASSERT_NE(nullptr, range->focus.node);
+  EXPECT_EQ(paragraph.id, range->focus.node->GetId());
+  EXPECT_EQ(2, range->focus.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->focus.offset_type);
+
+  // Caret on the childless inner editor of an empty `Role::kTextField`
+  // (`original_position->GetAnchor() != lowest_platform_ancestor->node()`).
+  ui::AXTreeData inner_editor_data = manager->GetTreeData();
+  inner_editor_data.sel_anchor_object_id = inner_editor.id;
+  inner_editor_data.sel_anchor_offset = 0;
+  inner_editor_data.sel_focus_object_id = inner_editor.id;
+  inner_editor_data.sel_focus_offset = 0;
+  if (IsSelectionOffsetTypesEnabled()) {
+    inner_editor_data.sel_anchor_offset_type = ax::mojom::OffsetType::kChild;
+    inner_editor_data.sel_focus_offset_type = ax::mojom::OffsetType::kChild;
+  }
+  manager->ax_tree()->UpdateDataForTesting(inner_editor_data);
+
+  range = android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+
+  ASSERT_NE(nullptr, range->anchor.node);
+  EXPECT_EQ(text_field.id, range->anchor.node->GetId());
+  EXPECT_EQ(0, range->anchor.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->anchor.offset_type);
+
+  ASSERT_NE(nullptr, range->focus.node);
+  EXPECT_EQ(text_field.id, range->focus.node->GetId());
+  EXPECT_EQ(0, range->focus.offset);
+  EXPECT_EQ(ExtendedSelectionOffsetType::OFFSET_TYPE_TEXT,
+            range->focus.offset_type);
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeBackwardWithTrailingIgnoredNode) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2, 4};
+
+  ui::AXNodeData paragraph;
+  paragraph.id = 2;
+  paragraph.role = ax::mojom::Role::kParagraph;
+  paragraph.child_ids = {3};
+
+  ui::AXNodeData text;
+  text.id = 3;
+  text.role = ax::mojom::Role::kStaticText;
+  text.SetName("Hello");
+
+  ui::AXNodeData trailing_ignored;
+  trailing_ignored.id = 4;
+  trailing_ignored.role = ax::mojom::Role::kGenericContainer;
+  trailing_ignored.AddState(ax::mojom::State::kIgnored);
+  trailing_ignored.child_ids = {5};
+
+  ui::AXNodeData trailing_text;
+  trailing_text.id = 5;
+  trailing_text.role = ax::mojom::Role::kStaticText;
+  trailing_text.SetName("Hidden");
+  trailing_text.AddState(ax::mojom::State::kIgnored);
+
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> android_manager =
+      CreateAndroidManagerWithChildSelection(
+          MakeAXTreeUpdateForTesting(root, paragraph, text, trailing_ignored,
+                                     trailing_text),
+          root.id, 2, root.id, 0, /*is_backward=*/true);
+
+  // Outward adjustment (`kMoveForward`) on `anchor` walks past the trailing
+  // ignored node off the end of the document; clamping inward preserves the
+  // selection and re-anchors symmetrically onto `root`.
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+
+  // Round-trip reversed Android root child offsets (`child(root, 1)` ->
+  // `child(root, 0)`) through `ConvertAndroidSelectionPositionToChrome`.
+  auto* android_root = static_cast<BrowserAccessibilityAndroid*>(
+      android_manager->GetBrowserAccessibilityRoot());
+  ui::BrowserAccessibility::AXPosition chrome_anchor =
+      android_manager->ConvertAndroidSelectionPositionToChrome(
+          android_root, 1, ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ui::BrowserAccessibility::AXPosition chrome_focus =
+      android_manager->ConvertAndroidSelectionPositionToChrome(
+          android_root, 0, ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ASSERT_TRUE(chrome_anchor->IsTreePosition());
+  EXPECT_EQ(root.id, chrome_anchor->anchor_id());
+  EXPECT_EQ(1, chrome_anchor->child_index());
+  ASSERT_TRUE(chrome_focus->IsTreePosition());
+  EXPECT_EQ(root.id, chrome_focus->anchor_id());
+  EXPECT_EQ(0, chrome_focus->child_index());
+
+  ui::AXTreeData round_trip_data = android_manager->GetTreeData();
+  SetChildSelectionData(&round_trip_data, chrome_anchor->anchor_id(),
+                        chrome_anchor->child_index(), chrome_focus->anchor_id(),
+                        chrome_focus->child_index(), /*is_backward=*/true);
+  android_manager->ax_tree()->UpdateDataForTesting(round_trip_data);
+
+  range = android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeBackwardWithIgnoredBodyAndNestedContainers) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2};
+
+  ui::AXNodeData ignored_body;
+  ignored_body.id = 2;
+  ignored_body.role = ax::mojom::Role::kGenericContainer;
+  ignored_body.AddState(ax::mojom::State::kIgnored);
+  ignored_body.child_ids = {3, 7};
+
+  ui::AXNodeData outer_region;
+  outer_region.id = 3;
+  outer_region.role = ax::mojom::Role::kRegion;
+  outer_region.SetName("Outer");
+  outer_region.child_ids = {4};
+
+  ui::AXNodeData inner_region;
+  inner_region.id = 4;
+  inner_region.role = ax::mojom::Role::kRegion;
+  inner_region.SetName("Inner");
+  inner_region.child_ids = {5};
+
+  ui::AXNodeData paragraph;
+  paragraph.id = 5;
+  paragraph.role = ax::mojom::Role::kParagraph;
+  paragraph.child_ids = {6};
+
+  ui::AXNodeData text;
+  text.id = 6;
+  text.role = ax::mojom::Role::kStaticText;
+  text.SetName("Hello");
+
+  ui::AXNodeData trailing_ignored;
+  trailing_ignored.id = 7;
+  trailing_ignored.role = ax::mojom::Role::kGenericContainer;
+  trailing_ignored.AddState(ax::mojom::State::kIgnored);
+
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> android_manager =
+      CreateAndroidManagerWithChildSelection(
+          MakeAXTreeUpdateForTesting(root, ignored_body, outer_region,
+                                     inner_region, paragraph, text,
+                                     trailing_ignored),
+          ignored_body.id, 2, ignored_body.id, 0, /*is_backward=*/true);
+
+  // Confirm both intermediate containers stay unignored so
+  // `TryReanchorToOriginalAnchor()` bypasses its fast-return and climbs
+  // multiple levels along the `is_at_end` boundary back to `root`.
+  ASSERT_FALSE(android_manager->GetFromID(outer_region.id)->IsIgnored());
+  ASSERT_FALSE(android_manager->GetFromID(inner_region.id)->IsIgnored());
+  ASSERT_EQ(inner_region.id, android_manager->GetFromID(paragraph.id)
+                                 ->node()
+                                 ->GetUnignoredParent()
+                                 ->id());
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeForwardWithLeadingAndTrailingIgnoredNodes) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2, 3, 5};
+
+  ui::AXNodeData leading_ignored;
+  leading_ignored.id = 2;
+  leading_ignored.role = ax::mojom::Role::kGenericContainer;
+  leading_ignored.AddState(ax::mojom::State::kIgnored);
+
+  ui::AXNodeData paragraph;
+  paragraph.id = 3;
+  paragraph.role = ax::mojom::Role::kParagraph;
+  paragraph.child_ids = {4};
+
+  ui::AXNodeData text;
+  text.id = 4;
+  text.role = ax::mojom::Role::kStaticText;
+  text.SetName("Hello");
+
+  ui::AXNodeData trailing_ignored;
+  trailing_ignored.id = 5;
+  trailing_ignored.role = ax::mojom::Role::kGenericContainer;
+  trailing_ignored.AddState(ax::mojom::State::kIgnored);
+
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> android_manager =
+      CreateAndroidManagerWithChildSelection(
+          MakeAXTreeUpdateForTesting(root, leading_ignored, paragraph, text,
+                                     trailing_ignored),
+          root.id, 0, root.id, 3, /*is_backward=*/false);
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      android_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeAllIgnoredDocumentReturnsNullopt) {
+  ui::AXNodeData root;
+  root.id = 1;
+  root.role = ax::mojom::Role::kRootWebArea;
+  root.child_ids = {2};
+
+  ui::AXNodeData ignored_div;
+  ignored_div.id = 2;
+  ignored_div.role = ax::mojom::Role::kGenericContainer;
+  ignored_div.AddState(ax::mojom::State::kIgnored);
+  ignored_div.child_ids = {3};
+
+  ui::AXNodeData ignored_text;
+  ignored_text.id = 3;
+  ignored_text.role = ax::mojom::Role::kStaticText;
+  ignored_text.SetName("Hidden");
+  ignored_text.AddState(ax::mojom::State::kIgnored);
+
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> android_manager =
+      CreateAndroidManagerWithChildSelection(
+          MakeAXTreeUpdateForTesting(root, ignored_div, ignored_text),
+          ignored_div.id, 1, ignored_div.id, 0, /*is_backward=*/true);
+
+  EXPECT_EQ(std::nullopt, android_manager->GetSelectionRange());
+
+  ui::AXTreeData forward_data = android_manager->GetTreeData();
+  SetChildSelectionData(&forward_data, ignored_div.id, 0, ignored_div.id, 1,
+                        /*is_backward=*/false);
+  android_manager->ax_tree()->UpdateDataForTesting(forward_data);
+
+  EXPECT_EQ(std::nullopt, android_manager->GetSelectionRange());
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeInSubframeWithEdgeIgnoredNodes) {
+  ui::AXNodeData child_root;
+  child_root.id = 1;
+  child_root.role = ax::mojom::Role::kRootWebArea;
+  child_root.child_ids = {2, 3, 5};
+
+  ui::AXNodeData child_leading_ignored;
+  child_leading_ignored.id = 2;
+  child_leading_ignored.role = ax::mojom::Role::kGenericContainer;
+  child_leading_ignored.AddState(ax::mojom::State::kIgnored);
+
+  ui::AXNodeData child_paragraph;
+  child_paragraph.id = 3;
+  child_paragraph.role = ax::mojom::Role::kParagraph;
+  child_paragraph.child_ids = {4};
+
+  ui::AXNodeData child_text;
+  child_text.id = 4;
+  child_text.role = ax::mojom::Role::kStaticText;
+  child_text.SetName("Inside");
+
+  ui::AXNodeData child_trailing_ignored;
+  child_trailing_ignored.id = 5;
+  child_trailing_ignored.role = ax::mojom::Role::kGenericContainer;
+  child_trailing_ignored.AddState(ax::mojom::State::kIgnored);
+
+  ui::AXTreeUpdate child_update = MakeAXTreeUpdateForTesting(
+      child_root, child_leading_ignored, child_paragraph, child_text,
+      child_trailing_ignored);
+
+  ui::AXNodeData parent_root;
+  parent_root.id = 1;
+  parent_root.role = ax::mojom::Role::kRootWebArea;
+  parent_root.child_ids = {2, 3, 4};
+
+  ui::AXNodeData parent_before;
+  parent_before.id = 2;
+  parent_before.role = ax::mojom::Role::kParagraph;
+  parent_before.child_ids = {5};
+
+  ui::AXNodeData parent_before_text;
+  parent_before_text.id = 5;
+  parent_before_text.role = ax::mojom::Role::kStaticText;
+  parent_before_text.SetName("Before");
+
+  ui::AXNodeData iframe;
+  iframe.id = 3;
+  iframe.role = ax::mojom::Role::kIframe;
+  iframe.AddChildTreeId(child_update.tree_data.tree_id);
+
+  ui::AXNodeData parent_after;
+  parent_after.id = 4;
+  parent_after.role = ax::mojom::Role::kParagraph;
+  parent_after.child_ids = {6};
+
+  ui::AXNodeData parent_after_text;
+  parent_after_text.id = 6;
+  parent_after_text.role = ax::mojom::Role::kStaticText;
+  parent_after_text.SetName("After");
+
+  ui::AXTreeUpdate parent_update =
+      MakeAXTreeUpdateForTesting(parent_root, parent_before, parent_before_text,
+                                 iframe, parent_after, parent_after_text);
+  child_update.tree_data.parent_tree_id = parent_update.tree_data.tree_id;
+
+  ui::TestAXPlatformTreeManagerDelegate child_delegate;
+  child_delegate.is_root_frame_ = false;
+  std::unique_ptr<ui::BrowserAccessibilityManager> parent_manager(
+      CreateBrowserAccessibilityManager(
+          parent_update, node_id_delegate_,
+          test_browser_accessibility_delegate_.get()));
+
+  // Backward Select All inside the subframe: `kMoveForward` on `anchor` leaves
+  // the subframe into `parent_after`, the parent-climbing loop returns null,
+  // and the inward retry keeps the selection active within the subframe.
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> child_manager =
+      CreateAndroidManagerWithChildSelection(
+          child_update, child_root.id, 3, child_root.id, 0,
+          /*is_backward=*/true, &child_delegate);
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      child_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, child_root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, child_root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+
+  // Forward Select All inside the subframe: `kMoveBackward` on `anchor` leaves
+  // the subframe into `parent_before`, climbs to null, and retries inward.
+  ui::AXTreeData forward_data = child_manager->GetTreeData();
+  SetChildSelectionData(&forward_data, child_root.id, 0, child_root.id, 3,
+                        /*is_backward=*/false);
+  child_manager->ax_tree()->UpdateDataForTesting(forward_data);
+
+  range = child_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, child_root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, child_root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+}
+
+TEST_P(BrowserAccessibilityManagerSelectionTest,
+       GetSelectionRangeLeadingIgnoredNodeBeforeIframeHost) {
+  ui::AXNodeData child_root;
+  child_root.id = 1;
+  child_root.role = ax::mojom::Role::kRootWebArea;
+  child_root.child_ids = {2};
+
+  ui::AXNodeData child_paragraph;
+  child_paragraph.id = 2;
+  child_paragraph.role = ax::mojom::Role::kParagraph;
+  child_paragraph.child_ids = {3};
+
+  ui::AXNodeData child_text;
+  child_text.id = 3;
+  child_text.role = ax::mojom::Role::kStaticText;
+  child_text.SetName("Inside");
+
+  ui::AXTreeUpdate child_update =
+      MakeAXTreeUpdateForTesting(child_root, child_paragraph, child_text);
+
+  ui::AXNodeData parent_root;
+  parent_root.id = 1;
+  parent_root.role = ax::mojom::Role::kRootWebArea;
+  parent_root.child_ids = {2, 3};
+
+  ui::AXNodeData leading_ignored;
+  leading_ignored.id = 2;
+  leading_ignored.role = ax::mojom::Role::kGenericContainer;
+  leading_ignored.AddState(ax::mojom::State::kIgnored);
+
+  ui::AXNodeData iframe;
+  iframe.id = 3;
+  iframe.role = ax::mojom::Role::kIframe;
+  iframe.AddChildTreeId(child_update.tree_data.tree_id);
+
+  ui::AXTreeUpdate parent_update =
+      MakeAXTreeUpdateForTesting(parent_root, leading_ignored, iframe);
+  child_update.tree_data.parent_tree_id = parent_update.tree_data.tree_id;
+
+  // Forward Select All when `leading_ignored` precedes an iframe host: the
+  // inward `kMoveForward` retry descends into the child tree and climbs back to
+  // `TreePosition(iframe, 0)`, which must resolve before `iframe` (offset 0),
+  // not after it.
+  ui::TestAXPlatformTreeManagerDelegate child_delegate;
+  child_delegate.is_root_frame_ = false;
+  std::unique_ptr<BrowserAccessibilityManagerAndroid> parent_manager =
+      CreateAndroidManagerWithChildSelection(parent_update, parent_root.id, 0,
+                                             parent_root.id, 2,
+                                             /*is_backward=*/false);
+  std::unique_ptr<ui::BrowserAccessibilityManager> child_manager(
+      CreateBrowserAccessibilityManager(child_update, node_id_delegate_,
+                                        &child_delegate));
+
+  std::optional<BrowserAccessibilityManagerAndroid::SelectionRange> range =
+      parent_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, parent_root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, parent_root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+
+  // Backward selection hitting `TreePosition(iframe, 0)` on the primary pass
+  // also places `focus` before `iframe`.
+  ui::AXTreeData backward_data = parent_manager->GetTreeData();
+  SetChildSelectionData(&backward_data, parent_root.id, 2, parent_root.id, 0,
+                        /*is_backward=*/true);
+  parent_manager->ax_tree()->UpdateDataForTesting(backward_data);
+
+  range = parent_manager->GetSelectionRange();
+  ASSERT_TRUE(range.has_value());
+  ExpectAndroidPosition(range->anchor, parent_root.id, 1,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+  ExpectAndroidPosition(range->focus, parent_root.id, 0,
+                        ExtendedSelectionOffsetType::OFFSET_TYPE_CHILD);
+}
 #endif  // BUILDFLAG(IS_ANDROID)
 
 // Verifies that `SetSelection(AXRange)` sends the kind of each endpoint to the
-// renderer in `AXActionData`, so that it does not have to infer whether each
-// offset is a character offset or a child index.
-TEST_F(BrowserAccessibilityManagerTest, SetSelectionSendsOffsetTypes) {
+// renderer in `AXActionData` on Android when
+// `kAccessibilitySelectionOffsetTypes` is enabled, leaving offset types unset
+// when disabled or on other platforms.
+TEST_P(BrowserAccessibilityManagerSelectionTest, SetSelectionSendsOffsetTypes) {
   ui::AXNodeData root;
   root.id = 1;
   root.role = ax::mojom::Role::kRootWebArea;
@@ -1800,10 +2514,15 @@ TEST_F(BrowserAccessibilityManagerTest, SetSelectionSendsOffsetTypes) {
   EXPECT_EQ(ax::mojom::Action::kSetSelection, action_data.action);
   EXPECT_EQ(static_text.id, action_data.anchor_node_id);
   EXPECT_EQ(1, action_data.anchor_offset);
-  EXPECT_EQ(ax::mojom::OffsetType::kText, action_data.anchor_offset_type);
   EXPECT_EQ(root.id, action_data.focus_node_id);
   EXPECT_EQ(2, action_data.focus_offset);
-  EXPECT_EQ(ax::mojom::OffsetType::kChild, action_data.focus_offset_type);
+  if (IsSelectionOffsetTypesEnabled()) {
+    EXPECT_EQ(ax::mojom::OffsetType::kText, action_data.anchor_offset_type);
+    EXPECT_EQ(ax::mojom::OffsetType::kChild, action_data.focus_offset_type);
+  } else {
+    EXPECT_EQ(std::nullopt, action_data.anchor_offset_type);
+    EXPECT_EQ(std::nullopt, action_data.focus_offset_type);
+  }
 }
 
 // Regression test for b/560514888: non-BrowserAccessibilityManager

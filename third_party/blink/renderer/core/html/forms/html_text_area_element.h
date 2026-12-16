@@ -51,7 +51,7 @@ class CORE_EXPORT HTMLTextAreaElement final : public TextControlElement {
 
   String Value() const override;
   void SetValue(
-      const String&,
+      const String,
       TextFieldEventBehavior = TextFieldEventBehavior::kDispatchNoEvent,
       TextControlSetValueSelection =
           TextControlSetValueSelection::kSetSelectionToEnd,
@@ -134,6 +134,7 @@ class CORE_EXPORT HTMLTextAreaElement final : public TextControlElement {
 
   mojom::blink::FormControlType FormControlType() const override;
   bool SupportsReadOnly() const override { return true; }
+  bool SupportsRequired() const override { return true; }
   const AtomicString& FormControlTypeAsString() const override;
 
   FormControlState SaveFormControlState() const override;
@@ -173,8 +174,6 @@ class CORE_EXPORT HTMLTextAreaElement final : public TextControlElement {
   bool ValueMissing(const String*) const;
   bool TooLong(const String*, NeedsToCheckDirtyFlag) const;
   bool TooShort(const String*, NeedsToCheckDirtyFlag) const;
-
-  void DidChangeIsInCanvasSubtree(CanvasSubtreePropagation) final;
 
   unsigned rows_;
   unsigned cols_;

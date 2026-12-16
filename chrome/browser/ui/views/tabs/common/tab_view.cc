@@ -4,10 +4,12 @@
 
 #include "chrome/browser/ui/views/tabs/common/tab_view.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 
 #include "base/check_deref.h"
+#include "base/feature_list.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ref.h"
 #include "base/metrics/histogram_functions.h"
@@ -24,6 +26,7 @@
 #include "chrome/browser/ui/layout_constants.h"
 #include "chrome/browser/ui/tab_contents/core_tab_helper.h"
 #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
+#include "chrome/browser/ui/tabs/tab_accessibility.h"
 #include "chrome/browser/ui/tabs/tab_change_type.h"
 #include "chrome/browser/ui/tabs/tab_data.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
@@ -32,11 +35,11 @@
 #include "chrome/browser/ui/tabs/tab_style.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
-#include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/event_utils.h"
 #include "chrome/browser/ui/views/frame/browser_frame_view.h"
 #include "chrome/browser/ui/views/frame/themed_background.h"
 #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+#include "chrome/browser/ui/views/tabs/common/tab_agent_activity_painter.h"
 #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
 #include "chrome/browser/ui/views/tabs/common/tab_collection_z_order_manager.h"
 #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
@@ -51,19 +54,18 @@
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
 #include "chrome/browser/ui/views/tabs/tab/glow_hover_controller.h"
-#include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_close_button.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_title.h"
 #include "chrome/browser/ui/views/tabs/tab_style_views.h"
 #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
 #include "chrome/common/buildflags.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/grit/theme_resources.h"
 #include "components/contextual_tasks/public/features.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "components/tabs/public/tab_alert.h"
-#include "components/tabs/public/tab_collection_types.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -278,6 +280,10 @@ class TabStyleViewDelegateImpl : public TabStyleViewDelegate {
 
   bool IsPinned() const override { return tab_view_->pinned_; }
 
+  bool HasAgentActivityEffect() const override {
+    return tab_view_->HasAgentActivityEffect();
+  }
+
   bool ShouldPaintTabBackgroundColor() const override {
     return tab_view_->should_fill_background_tab_color_;
   }
@@ -316,7 +322,7 @@ TabView::TabView(TabCollectionNode* collection_node)
                                   this,
                                   kGlowHoverAnimationDuration)
                             : nullptr) {
-  tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
+  tabs::TabInterface* tab = GetTabInterface();
   BrowserWindowInterface* browser_window = tab->GetBrowserWindowInterface();
 
   bool should_create_underline = false;
@@ -418,57 +424,6 @@ void TabView::StepLoadingAnimation(const base::TimeDelta& elapsed_time) {
   icon_->SetCanPaintToLayer(
       collection_node_ &&
       collection_node_->GetController()->CanPaintThrobberToLayer());
-}
-
-void TabView::CreateFreezingVote(FreezingVoteReason reason) {
-  auto& vote = GetFreezingVote(reason);
-  if (!vote.has_value()) {
-    if (const tabs::TabInterface* tab = GetTabInterface()) {
-      vote.emplace(tab->GetContents());
-    }
-  }
-}
-
-void TabView::ReleaseFreezingVote(FreezingVoteReason reason) {
-  GetFreezingVote(reason).reset();
-}
-
-bool TabView::HasFreezingVote(FreezingVoteReason reason) const {
-  switch (reason) {
-    case FreezingVoteReason::kCollapsedGroup:
-      return collapsed_freezing_vote_.has_value();
-    case FreezingVoteReason::kFocusedGroup:
-      return focus_mode_freezing_vote_.has_value();
-  }
-  NOTREACHED();
-}
-
-bool TabView::HasFreezingVote() const {
-  return collapsed_freezing_vote_.has_value() ||
-         focus_mode_freezing_vote_.has_value();
-}
-
-void TabView::UpdateFocusFreezing() {
-  if (!features::IsTabGroupsFocusFreezingEnabled()) {
-    return;
-  }
-  const tabs::TabInterface* tab = GetTabInterface();
-  if (!tab) {
-    return;
-  }
-  const auto* controller =
-      collection_node_ ? collection_node_->GetController() : nullptr;
-  if (!controller) {
-    return;
-  }
-  const std::optional<tab_groups::TabGroupId> focused_group =
-      controller->GetFocusedGroup();
-  if (focused_group.has_value() && !tab->IsPinned() &&
-      tab->GetGroup() != focused_group.value()) {
-    CreateFreezingVote(FreezingVoteReason::kFocusedGroup);
-  } else {
-    ReleaseFreezingVote(FreezingVoteReason::kFocusedGroup);
-  }
 }
 
 void TabView::UpdateHovered(bool hovered) {
@@ -857,14 +812,28 @@ void TabView::PaintChildren(const views::PaintInfo& info) {
 }
 
 void TabView::OnPaint(gfx::Canvas* canvas) {
-  // Split pinned tabs have a merged background that is rendered in
-  // `SplitTabView`.
-  if (orientation_ == TabStripOrientation::kVertical && pinned_ && split_) {
+  if (orientation_ == TabStripOrientation::kHorizontal) {
+    if (HasAgentActivityEffect()) {
+      PaintAgentActivityEffect(canvas);
+    }
+    tab_styling()->PaintTab(canvas);
+    views::View::OnPaint(canvas);
+    return;
+  }
+
+  // Split pinned vertical tabs have a merged background rendered in
+  // `SplitTabView`, so only paint the inner agent activity rim on this view.
+  if (pinned_ && split_) {
+    if (HasAgentActivityEffect()) {
+      PaintAgentActivityEffect(canvas);
+    }
     return;
   }
 
   tab_styling()->PaintTab(canvas);
-
+  if (HasAgentActivityEffect()) {
+    PaintAgentActivityEffect(canvas);
+  }
   views::View::OnPaint(canvas);
 }
 
@@ -882,16 +851,14 @@ void TabView::AddedToWidget() {
   if (collection_node_) {
     UpdateAccessibleName();
   }
-
-  // Recompute the hovered state as mouse events are not processed if a view
-  // removed from the widget and added.
-  if (!split_) {
-    UpdateHovered(IsMouseHovered());
-  }
 }
 
 void TabView::RemovedFromWidget() {
   paint_as_active_subscription_ = {};
+
+  // When a view is removed from a widget, the root view's mouse_move_handler_
+  // is cleared so we do not receive an OnMouseExited event, so manually clear
+  // the hover state.
   if (!split_) {
     UpdateHovered(false);
   }
@@ -1042,7 +1009,6 @@ bool TabView::IsApparentlyActive() const {
 }
 
 void TabView::AlertStateChanged() {
-  // TODO(crbug.com/457525548): Update hover card.
   InvalidateLayout();
 }
 
@@ -1097,6 +1063,17 @@ void TabView::ResetCollectionNode() {
   tab_state_changed_subscription_ = base::CallbackListSubscription();
   collapsed_state_changed_subscription_ = base::CallbackListSubscription();
   node_destroyed_subscription_ = base::CallbackListSubscription();
+
+  // Stop any running agent activity effect on close, keeping
+  // `tab_data_.agent_activity_state` intact so close-button visibility does not
+  // flash back during the close shrink animation.
+  if (agent_activity_painter_) {
+    const bool was_showing = agent_activity_painter_->IsShowing();
+    agent_activity_painter_->StopImmediately();
+    if (was_showing) {
+      SchedulePaint();
+    }
+  }
 
   collection_node_ = nullptr;
 
@@ -1155,8 +1132,7 @@ void TabView::OnCollapseStateChanged(
 void TabView::OnTabStateChanged() {
   CHECK(collection_node_);
 
-  tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
-  CHECK(tab);
+  tabs::TabInterface* tab = GetTabInterface();
 
   const TabStripModel* tab_strip_model =
       tab->GetBrowserWindowInterface()->GetTabStripModel();
@@ -1169,8 +1145,6 @@ void TabView::OnTabStateChanged() {
 
   SetSelection(tab->IsSelected());
   UpdateTabData(tab_data_observer_->tab_data());
-
-  UpdateFocusFreezing();
 
   UpdateColors();
   alert_indicator_->UpdateEnabledForMuteToggle();
@@ -1188,6 +1162,8 @@ void TabView::UpdateZOrder() {
     target_z = ZOrderLevel::kSelected;
   } else if (IsHovering() || HasFocus()) {
     target_z = ZOrderLevel::kHovered;
+  } else if (HasAgentActivityEffect()) {
+    target_z = ZOrderLevel::kAgentActivity;
   }
 
   if (GetProperty(kTabZOrderKey) != target_z) {
@@ -1232,7 +1208,7 @@ void TabView::UpdateTabData(const tabs::TabData& data) {
   tabs::TabData old_data = std::move(tab_data_);
   tab_data_ = data;
 
-  tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
+  tabs::TabInterface* tab = GetTabInterface();
 
   if (tabs::ShouldUpdateAccessibleName(old_data, tab_data_)) {
     UpdateAccessibleName();
@@ -1249,7 +1225,19 @@ void TabView::UpdateTabData(const tabs::TabData& data) {
                       tab_data_.needs_attention);
   UpdateTitle(tab_data_.title, tab_data_.should_render_loading_title);
   alert_indicator_->TransitionToAlertState(tab_data_.alert_state);
+  if (base::FeatureList::IsEnabled(features::kAgents)) {
+    if (!active_ && !pinned_ &&
+        (old_data.agent_activity_state == tabs::AgentActivityState::kWorking) !=
+            (tab_data_.agent_activity_state ==
+             tabs::AgentActivityState::kWorking)) {
+      InvalidateLayout();
+    }
+    UpdateAgentActivityEffect();
+  }
   SetHoverCardDataFrom(tab_data_);
+  if (old_data != tab_data_) {
+    UpdateHoverCardForTabDataChanged();
+  }
 }
 
 void TabView::SetDataForTesting(const tabs::TabData& data) {
@@ -1434,12 +1422,12 @@ bool TabView::IsInExpandOnHover(int width) const {
   return collapsed_ && width > CollapsedWidth();
 }
 
+tabs::TabInterface* TabView::GetTabInterface() {
+  return collection_node_ ? collection_node_->GetTabInterface() : nullptr;
+}
+
 const tabs::TabInterface* TabView::GetTabInterface() const {
-  if (!collection_node_) {
-    return nullptr;
-  }
-  return std::get<tabs::ConstDanglingUntriagedTabInterface>(
-      collection_node_->GetNodeData());
+  return collection_node_ ? collection_node_->GetTabInterface() : nullptr;
 }
 
 void TabView::UpdateHoverCard(HoverCardAnchorTarget* target,
@@ -1451,6 +1439,20 @@ void TabView::UpdateHoverCard(HoverCardAnchorTarget* target,
   if (TabHoverCardController* hover_card_controller =
           collection_node_->GetController()->GetHoverCardController()) {
     hover_card_controller->UpdateHoverCard(target, hover_card_update_type);
+  }
+}
+
+void TabView::UpdateHoverCardForTabDataChanged() {
+  if (!collection_node_ || !collection_node_->GetController()) {
+    return;
+  }
+
+  if (TabHoverCardController* hover_card_controller =
+          collection_node_->GetController()->GetHoverCardController();
+      hover_card_controller &&
+      hover_card_controller->IsHoverCardShowingForTab(this)) {
+    hover_card_controller->UpdateHoverCard(
+        this, HoverCardUpdateType::kTabDataChanged);
   }
 }
 
@@ -1466,17 +1468,45 @@ SkScalar TabView::GetCornerRadius() const {
       (split_ ? GetInsets().height() : 0));
 }
 
-std::optional<performance_manager::freezing::FreezingVote>&
-TabView::GetFreezingVote(FreezingVoteReason reason) {
-  switch (reason) {
-    case FreezingVoteReason::kCollapsedGroup:
-      return collapsed_freezing_vote_;
-    case FreezingVoteReason::kFocusedGroup:
-      return focus_mode_freezing_vote_;
-  }
-  NOTREACHED();
+bool TabView::HasAgentActivityEffect() const {
+  return agent_activity_painter_ && agent_activity_painter_->IsShowing();
 }
 
+void TabView::UpdateAgentActivityEffect() {
+  tabs::AgentActivityState effective_state = tab_data_.agent_activity_state;
+  // On active horizontal tabs, the bottom outer glow is clipped at the toolbar
+  // edge, so suppress viewing animation until the tab becomes inactive.
+  if (orientation_ == TabStripOrientation::kHorizontal && active_ &&
+      effective_state == tabs::AgentActivityState::kViewing) {
+    effective_state = tabs::AgentActivityState::kNone;
+  }
+  const tabs::AgentActivityState previous_state =
+      agent_activity_painter_ ? agent_activity_painter_->target_state()
+                              : tabs::AgentActivityState::kNone;
+  if (previous_state == effective_state) {
+    return;
+  }
+  if (!agent_activity_painter_) {
+    agent_activity_painter_ = std::make_unique<TabAgentActivityPainter>(
+        this, base::BindRepeating(&TabView::OnAgentActivityFadeOutComplete,
+                                  base::Unretained(this)));
+  }
+  agent_activity_painter_->SetState(effective_state);
+  UpdateZOrder();
+  SchedulePaint();
+}
+
+void TabView::OnAgentActivityFadeOutComplete() {
+  UpdateZOrder();
+  SchedulePaint();
+}
+
+void TabView::PaintAgentActivityEffect(gfx::Canvas* canvas) const {
+  CHECK(agent_activity_painter_);
+  agent_activity_painter_->Paint(
+      canvas,
+      TabAgentActivityPainter::BuildPaintParams(*tab_styling(), orientation_));
+}
 TabView::LayoutManager* TabView::layout_manager() {
   return static_cast<TabView::LayoutManager*>(GetLayoutManager());
 }

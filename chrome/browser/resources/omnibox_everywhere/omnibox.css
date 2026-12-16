@@ -21,8 +21,8 @@
   --cr-searchbox-icon-left-position: 9px;
   --cr-searchbox-icon-right-position: 0px;
   --cr-searchbox-icon-width: 26px;
-  --cr-searchbox-dropdown-header-padding-inline-start: 9px;
-  --cr-searchbox-match-padding-inline-start: 9px;
+  --cr-searchbox-dropdown-header-padding-inline-start: 16px;
+  --cr-searchbox-match-padding-inline-start: 16px;
   --cr-searchbox-match-text-padding-inline-start: 8px;
   --cr-searchbox-voice-icon-offset: 16px;
   --cr-searchbox-voice-search-button-width: 0px;
@@ -87,6 +87,9 @@
   #inputWrapper {
     border: 1px solid ActiveBorder;
   }
+  #inputWrapper::after {
+    border: none;
+  }
 }
 
 :host([dropdown-is-visible]) {
@@ -94,9 +97,7 @@
 }
 
 #inputWrapper {
-  --cr-searchbox-dropdown-header-padding-inline-start: 9px;
   --cr-searchbox-icon-left-position: 9px;
-  --cr-searchbox-match-padding-inline-start: 9px;
   display: flex;
   flex-direction: column;
   height: auto;
@@ -113,10 +114,10 @@
  * via #inputWrapper margin-top 8px -> padding-top 6px) to center-align G with
  * the 32px match icons/thumbnails and 16px card inset below. */
 #inputWrapper::before {
-  background: linear-gradient(
-          var(--omnibox-inactive-hover-overlay, transparent),
-          var(--omnibox-inactive-hover-overlay, transparent)),
-      var(--color-searchbox-background);
+  background-color: var(--color-searchbox-background);
+  background-image: linear-gradient(
+      var(--omnibox-inactive-hover-overlay, transparent),
+      var(--omnibox-inactive-hover-overlay, transparent));
   border-radius: var(--cr-searchbox-border-radius);
   bottom: 0;
   box-shadow: 0 4px 20px 2px rgba(0, 0, 0, 0.25);
@@ -126,13 +127,52 @@
   pointer-events: none;
   position: absolute;
   top: 0;
-  transition: border-radius var(--loomnibox-animation-duration)
+  transition: background-color var(--loomnibox-animation-duration)
+          var(--loomnibox-animation-easing),
+      border-radius var(--loomnibox-animation-duration)
           var(--loomnibox-animation-easing),
       inset-inline-end var(--loomnibox-animation-duration)
           var(--loomnibox-animation-easing),
       inset-inline-start var(--loomnibox-animation-duration)
           var(--loomnibox-animation-easing);
   z-index: -1;
+}
+
+#inputWrapper::after {
+  border: 1px solid transparent;
+  border-radius: var(--cr-searchbox-border-radius);
+  bottom: 0;
+  box-sizing: border-box;
+  content: '';
+  inset-inline-end: -7px;
+  inset-inline-start: -7px;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  transition: border-color var(--loomnibox-animation-duration)
+          var(--loomnibox-animation-easing),
+      border-radius var(--loomnibox-animation-duration)
+          var(--loomnibox-animation-easing),
+      inset-inline-end var(--loomnibox-animation-duration)
+          var(--loomnibox-animation-easing),
+      inset-inline-start var(--loomnibox-animation-duration)
+          var(--loomnibox-animation-easing);
+  z-index: 2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :host(:not([dropdown-is-visible]):not([has-user-input])) {
+    --color-searchbox-background: var(--color-sys-omnibox-container);
+  }
+
+  #inputWrapper::after {
+    border-color: color-mix(
+        in srgb, var(--color-sys-outline) 25%, var(--color-sys-omnibox-container));
+  }
+
+  :host(:not([dropdown-is-visible]):not([has-user-input])) #profileIcon {
+    --profile-container-background: var(--color-sys-surface-container-highest);
+  }
 }
 
 /* search-animated-glow uses 'border-radius: inherit', which would inherit 0px
@@ -196,6 +236,7 @@ cr-searchbox-input::part(searchbox-input),
 
 cr-searchbox-input::part(searchbox-input) {
   align-self: center;
+  cursor: text;
   padding-top: 2px;
 }
 
@@ -304,7 +345,6 @@ cr-searchbox-input:has(#lensPlaceholder:not([hidden]))::part(
 --contextual-entrypoint-and-carousel-context-menu-container-padding-inline-start
   : 0px;
   --text-input-inline-start-spacing: 16px;
-  --cr-searchbox-match-padding-inline-start: 9px;
 
   /* Used in search-animated-glow-element. */
   --search-animated-glow-drag-drop-placeholder-top: 18px;
@@ -313,6 +353,14 @@ cr-searchbox-input:has(#lensPlaceholder:not([hidden]))::part(
 
 :host-context([energy-effect-enabled_]):host([is-fusebox-enabled]) {
   --cr-searchbox-border: 1px solid var(--color-searchbox-border);
+}
+
+/* Align the dropdown edges with #inputWrapper::before/::after (-7px) so
+ * match hover backgrounds and #focusIndicator sit flush against the card's
+ * left edge, while preserving the 16px icon/header inset. */
+cr-searchbox-dropdown {
+  margin-inline: -7px;
+  overflow: hidden;
 }
 
 cr-searchbox-dropdown::part(dropdown-content) {
@@ -390,6 +438,10 @@ cr-composebox-contextual-entrypoint-and-menu,
 
 #inputWrapper:has(search-animated-glow[animation-state='dragging'])::before {
   background: transparent;
+}
+
+#inputWrapper:has(search-animated-glow[animation-state='dragging'])::after {
+  border-color: transparent;
 }
 
 :host([is-fusebox-enabled][is-dragging-file])
@@ -476,15 +528,9 @@ cr-composebox-contextual-entrypoint-button,
 
 /* Allow dragging the window from the search input when empty while preserving
  * text selection once text or keyword mode is active. */
-:host([draggable-empty-input])
-    :not([in-keyword-mode])::part(searchbox-input):placeholder-shown {
+:not([in-keyword-mode])::part(searchbox-input):placeholder-shown {
   -webkit-app-region: drag;
   -webkit-user-drag: none;
-}
-
-cr-searchbox-input,
-cr-searchbox-input::part(searchbox-input) {
-  cursor: text;
 }
 
 cr-searchbox-input::part(icon),
@@ -501,7 +547,8 @@ cr-searchbox-input::part(icon),
 /* Overrides the defaults when collapsed to a single-line pill. Set on
  * #inputWrapper (not :host) so outer app.css --cr-searchbox-height: 48px
  * cannot override the 44px collapsed pill height. */
-:host(:not([dropdown-is-visible]):not([has-user-input])) #inputWrapper {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #inputWrapper {
   --cr-searchbox-border-radius: 22px;
   --cr-searchbox-height: 44px;
   --cr-searchbox-input-height: 44px;
@@ -513,30 +560,38 @@ cr-searchbox-input::part(icon),
   padding-top: 0;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input])) #inputWrapper::before {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #inputWrapper::before,
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #inputWrapper::after {
   inset-inline-end: 0;
   inset-inline-start: 0;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input])) search-animated-glow {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) search-animated-glow {
   height: 100%;
   inset-inline-start: 0;
   width: 100%;
 }
 
 /* 48px profile offset + 3x28px buttons + 2x4px gaps + 8px clearance. */
-:host(:not([dropdown-is-visible]):not([has-user-input])) cr-searchbox-input {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) cr-searchbox-input {
   padding-inline-end: 148px;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input]))
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open]))
     #inputWrapper:has(#profileIcon[is-enterprise-profile]) cr-searchbox-input {
   padding-inline-end: calc(148px + var(--enterprise-profile-clearance));
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input]))
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open]))
     cr-searchbox-input::part(searchbox-input),
-:host(:not([dropdown-is-visible]):not([has-user-input])) #lensPlaceholder {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #lensPlaceholder {
   height: var(--cr-searchbox-height, 44px);
   overflow: hidden;
   padding-block: 10px;
@@ -544,19 +599,22 @@ cr-searchbox-input::part(icon),
   white-space: nowrap;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input])) #composeButton,
-:host(:not([dropdown-is-visible]):not([has-user-input]))
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #composeButton,
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open]))
     .contextualEntrypointContainer {
   display: none;
 }
 
 /* Pill-only; a focused button stays so ArrowDown on it doesn't drop focus. */
-:host(:is([dropdown-is-visible], [has-user-input]))
+:host(:is([dropdown-is-visible], [has-user-input], [is-context-menu-open]))
     .searchbox-icon-button-container.overflow:not(:focus-within) {
   display: none;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input])) #bottomControls {
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open])) #bottomControls {
   inset-inline-end: 48px;
   padding: 0;
   position: absolute;
@@ -564,12 +622,14 @@ cr-searchbox-input::part(icon),
   width: auto;
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input]))
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open]))
     #inputWrapper:has(#profileIcon[is-enterprise-profile]) #bottomControls {
   inset-inline-end: calc(48px + var(--enterprise-profile-clearance));
 }
 
-:host(:not([dropdown-is-visible]):not([has-user-input]))
+:host(:not([dropdown-is-visible]):not([has-user-input]):not(
+    [is-context-menu-open]))
     #bottomControls .searchbox-icon-button-container {
   height: 28px;
   width: 28px;
@@ -592,7 +652,8 @@ cr-searchbox-input::part(icon),
 
 @media (prefers-reduced-motion: reduce) {
   :host,
-  :host(:not([dropdown-is-visible]):not([has-user-input])) #inputWrapper {
+  :host(:not([dropdown-is-visible]):not([has-user-input]):not(
+      [is-context-menu-open])) #inputWrapper {
     --loomnibox-animation-duration: 0ms;
   }
 }

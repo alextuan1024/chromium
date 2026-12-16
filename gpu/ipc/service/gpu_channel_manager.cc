@@ -31,6 +31,7 @@
 #include "gpu/command_buffer/common/constants.h"
 #include "gpu/command_buffer/common/context_creation_attribs.h"
 #include "gpu/command_buffer/common/sync_token.h"
+#include "gpu/command_buffer/service/context_lost_exit_handler.h"
 #include "gpu/command_buffer/service/feature_info.h"
 #include "gpu/command_buffer/service/gl_utils.h"
 #include "gpu/command_buffer/service/gpu_persistent_cache.h"
@@ -848,6 +849,13 @@ void GpuChannelManager::OnApplicationForegounded() {
   application_backgrounded_ = false;
 }
 
+bool GpuChannelManager::HasActiveStatefulContext() const {
+  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+  return std::ranges::any_of(gpu_channels_, [](const auto& kv) {
+    return kv.second->HasActiveStatefulContext();
+  });
+}
+
 void GpuChannelManager::PerformImmediateCleanup() {
   TRACE_EVENT0("viz", __PRETTY_FUNCTION__);
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
@@ -1008,8 +1016,7 @@ scoped_refptr<SharedContextState> GpuChannelManager::GetSharedContextState(
 
   // TODO(penghuang): https://crbug.com/899735 Handle device lost for Vulkan.
   auto shared_context_state = base::MakeRefCounted<SharedContextState>(
-      std::move(share_group), std::move(surface), std::move(context),
-      use_virtualized_gl_contexts,
+      std::move(context), use_virtualized_gl_contexts,
       base::BindOnce(&GpuChannelManager::OnContextLost, base::Unretained(this),
                      context_lost_count_ + 1),
       gpu_preferences_.gr_context_type, vulkan_context_provider_,
@@ -1074,8 +1081,7 @@ void GpuChannelManager::OnContextLost(
     return;
   DCHECK_EQ(context_lost_count, context_lost_count_ + 1);
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
-  // ANGLE doesn't support recovering from context lost very well.
-  bool force_restart = use_passthrough_cmd_decoder();
+  bool force_restart = ShouldAlwaysExitOnContextLost(gpu_preferences_);
 
   // Add crash keys for context lost count and time.
   static auto* const lost_count_crash_key = base::debug::AllocateCrashKeyString(
@@ -1105,9 +1111,9 @@ void GpuChannelManager::OnContextLost(
   }
 
   context_lost_time_ = lost_time;
-  bool is_gl = gpu_preferences_.gr_context_type == GrContextType::kGL;
-  if (!force_restart && synthetic_loss && is_gl)
+  if (!force_restart && synthetic_loss) {
     return;
+  }
 
   // Lose all other contexts.
   if (gl::GLContext::LosesAllContextsOnContextLost() ||
@@ -1117,8 +1123,7 @@ void GpuChannelManager::OnContextLost(
   }
 
   // Work around issues with recovery by allowing a new GPU process to launch.
-  if (force_restart || gpu_driver_bug_workarounds_.exit_on_context_lost ||
-      (shared_context_state_ && !shared_context_state_->GrContextIsGL())) {
+  if (force_restart || gpu_driver_bug_workarounds_.exit_on_context_lost) {
     delegate_->MaybeExitOnContextLost(context_lost_reason);
   }
 }

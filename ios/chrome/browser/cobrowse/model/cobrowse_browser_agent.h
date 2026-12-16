@@ -5,11 +5,21 @@
 #ifndef IOS_CHROME_BROWSER_COBROWSE_MODEL_COBROWSE_BROWSER_AGENT_H_
 #define IOS_CHROME_BROWSER_COBROWSE_MODEL_COBROWSE_BROWSER_AGENT_H_
 
+#import <optional>
+#import <string_view>
+
 #import "base/callback_list.h"
+#import "base/containers/enum_set.h"
+#import "base/scoped_observation.h"
+#import "base/time/time.h"
 #import "components/prefs/pref_change_registrar.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_tab_helper.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/shared/model/browser/browser_user_data.h"
+#import "ios/chrome/browser/shared/model/web_state_list/web_state_list_observer.h"
 #import "ios/chrome/browser/tabs/model/tabs_dependency_installer.h"
+
+class WebStateList;
 
 @class CobrowseContext;
 @class CobrowseSceneStateObserver;
@@ -17,7 +27,8 @@
 // Browser agent that manages the CobrowseTabHelper delegate.
 class CobrowseBrowserAgent : public BrowserUserData<CobrowseBrowserAgent>,
                              public CobrowseTabHelper::Delegate,
-                             public TabsDependencyInstaller {
+                             public TabsDependencyInstaller,
+                             public WebStateListObserver {
  public:
   // Interface to be implemented by the UI layer to provide state information.
   class UIStateProvider {
@@ -43,7 +54,9 @@ class CobrowseBrowserAgent : public BrowserUserData<CobrowseBrowserAgent>,
   bool ShouldHideAssistantForWebState(web::WebState* web_state) override;
   void SetCobrowseContext(CobrowseContext* context) override;
   bool IsWebStateActive(web::WebState* web_state) override;
-  void TerminateSession() override;
+  void TerminateSession(AssistantAimDismissalReason reason) override;
+  void RecordEphemeralPreservedEvent(
+      AssistantAimEphemeralPreservedEvent event) override;
 
   // TabsDependencyInstaller:
   void OnWebStateInserted(web::WebState* web_state) override;
@@ -52,8 +65,21 @@ class CobrowseBrowserAgent : public BrowserUserData<CobrowseBrowserAgent>,
   void OnActiveWebStateChanged(web::WebState* old_active,
                                web::WebState* new_active) override;
 
+  // WebStateListObserver:
+  void WebStateListDidChange(WebStateList* web_state_list,
+                             const WebStateListChange& change,
+                             const WebStateListStatus& status) override;
+  void WebStateListDestroyed(WebStateList* web_state_list) override;
+
  private:
   friend class BrowserUserData<CobrowseBrowserAgent>;
+
+  // Timestamp and trigger-specific histogram name of an automatic ephemeral
+  // dismissal, used to measure how quickly users reopen the sheet.
+  struct AutoDismissal {
+    base::TimeTicks timestamp;
+    std::string_view reopen_histogram;
+  };
 
   explicit CobrowseBrowserAgent(Browser* browser);
 
@@ -77,15 +103,31 @@ class CobrowseBrowserAgent : public BrowserUserData<CobrowseBrowserAgent>,
   // Whether a cobrowse session is currently active for this browser.
   bool is_session_active_ = false;
 
+  // Preserved event types already recorded during the active session so each
+  // type is logged at most once per session.
+  base::EnumSet<AssistantAimEphemeralPreservedEvent,
+                AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation,
+                AssistantAimEphemeralPreservedEvent::kMaxValue>
+      recorded_preserved_events_;
+
+  // Most recent automatic ephemeral dismissal, if any.
+  std::optional<AutoDismissal> last_auto_dismissal_;
+
+  // Observation of the browser's `WebStateList` to distinguish tab switches,
+  // new tabs, and closed tabs for dismissal metrics.
+  base::ScopedObservation<WebStateList, WebStateListObserver>
+      web_state_list_observation_{this};
+
   // Subscription for eligibility changes.
   base::CallbackListSubscription eligibility_subscription_;
 
   // Registrar for observing preference changes.
   PrefChangeRegistrar pref_change_registrar_;
 
-  // Observer for `SceneState` transitions. Listens for when the scene enters
-  // the foreground active state to terminate any active cobrowse session if the
-  // Start Surface inactivity threshold has elapsed.
+  // Observer for `SceneState` and `TabGridState` transitions. Terminates any
+  // active cobrowse session when returning to foreground after the Start
+  // Surface inactivity threshold has elapsed, or when entering the Tab Grid
+  // with `kEphemeralBottomSheet` enabled.
   __strong CobrowseSceneStateObserver* scene_state_observer_ = nil;
 };
 

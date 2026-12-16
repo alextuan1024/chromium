@@ -12,6 +12,7 @@ import androidx.annotation.VisibleForTesting;
 import androidx.core.widget.ImageViewCompat;
 
 import org.chromium.base.Callback;
+import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.NullableObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -26,6 +27,7 @@ import org.chromium.chrome.browser.ui.actions.ActionRegistry;
 import org.chromium.chrome.browser.ui.actions.HomeActionProperties;
 import org.chromium.components.browser_ui.widget.BrowserUiListMenuUtils;
 import org.chromium.components.browser_ui.widget.ListItemBuilder;
+import org.chromium.ui.interaction.TrackedElementViews;
 import org.chromium.ui.listmenu.ListMenu;
 import org.chromium.ui.listmenu.ListMenuDelegate;
 import org.chromium.ui.modelutil.MVCListAdapter;
@@ -42,6 +44,9 @@ import java.util.function.Supplier;
 // TODO(crbug.com/40676825): Fix the visibility bug on NTP.
 @NullMarked
 public class HomeButtonCoordinator extends ToolbarChildButton implements TintObserver {
+    /** The `ElementTracker` identifier for the home button. */
+    public static final String ELEMENT_IDENTIFIER = "kToolbarHomeButtonElementId";
+
     private static final int ID_SETTINGS = 0;
 
     private final Context mContext;
@@ -81,12 +86,19 @@ public class HomeButtonCoordinator extends ToolbarChildButton implements TintObs
         mHomeButton = (HomeButton) homeButton;
         mOnMenuClickCallback = onMenuClickCallback;
         mIsHomeButtonMenuDisabled = isHomepageMenuDisabledSupplier;
-        mClickCallback = clickCallback;
         mHomeActionModelSupplier =
                 actionRegistry != null ? actionRegistry.get(ActionId.HOME_BUTTON) : null;
 
+        // Set element identifier and hook up activated event.
+        TrackedElementViews.setTrackedElementIdentifier(homeButton, ELEMENT_IDENTIFIER);
+        mClickCallback =
+                (int metaState, int buttonState) -> {
+                    TrackedElementViews.maybeSendActivatedEvent(mHomeButton);
+                    clickCallback.onClickWithMeta(metaState, buttonState);
+                };
+
         mHomeButton.setOnLongClickListener(this::onLongClickHomeButton);
-        mHomeButton.setClickCallback(clickCallback);
+        mHomeButton.setClickCallback(mClickCallback);
 
         initializeMenuDelegate();
         if (mHomeActionModelSupplier != null) {
@@ -133,7 +145,14 @@ public class HomeButtonCoordinator extends ToolbarChildButton implements TintObs
 
     private void onModelChanged(@Nullable PropertyModel model) {
         if (model == null) return;
-        model.set(HomeActionProperties.CLICK_WITH_META_CALLBACK, mClickCallback);
+        model.set(
+                HomeActionProperties.CLICK_WITH_META_CALLBACK,
+                (metaState, buttonState) -> {
+                    // TODO(crbug.com/493273525): ActionRegistry is bottom-bar-only; gate if top
+                    // toolbar migrates.
+                    RecordUserAction.record("Android.BottomBar.Home");
+                    mClickCallback.onClickWithMeta(metaState, buttonState);
+                });
         model.set(HomeActionProperties.LONG_PRESS_MENU_DELEGATE, mListMenuDelegate);
     }
 
@@ -166,6 +185,16 @@ public class HomeButtonCoordinator extends ToolbarChildButton implements TintObs
             float unfocusedAlpha,
             int brandedColorScheme) {
         ImageViewCompat.setImageTintList(mHomeButton, tint);
+    }
+
+    /**
+     * Cleans up coordinator resources and unsubscribes from external events. An instance can't be
+     * used after this method is called.
+     */
+    @Override
+    public void destroy() {
+        super.destroy();
+        TrackedElementViews.setTrackedElementIdentifier(mHomeButton, /* nativeIdentifier= */ null);
     }
 
     public MVCListAdapter.@Nullable ModelList getMenuForTesting() {

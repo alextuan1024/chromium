@@ -151,16 +151,6 @@ gn_args.config(
 )
 
 gn_args.config(
-    name = "arm-generic",
-    args_file = "//build/args/chromeos/arm-generic.gni",
-)
-
-gn_args.config(
-    name = "arm-generic-crostoolchain",
-    args_file = "//build/args/chromeos/arm-generic-crostoolchain.gni",
-)
-
-gn_args.config(
     name = "arm64",
     args = {
         "target_cpu": "arm64",
@@ -1114,6 +1104,17 @@ gn_args.config(
     name = "no_symbols",
     args = {
         "symbol_level": 0,
+    },
+)
+
+# Used by binary-size bots so V8 tryjobs (which sync src/v8 to HEAD without
+# builtins PGO profiles) can run without clobber builds or separate bots.
+# Builtins PGO only reorders blocks/builtins in mksnapshot and does not
+# meaningfully affect binary size deltas.
+gn_args.config(
+    name = "no_v8_builtins_optimization",
+    args = {
+        "v8_enable_builtins_optimization": False,
     },
 )
 

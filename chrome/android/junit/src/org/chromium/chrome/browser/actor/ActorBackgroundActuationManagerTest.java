@@ -7,6 +7,7 @@ package org.chromium.chrome.browser.actor;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -40,16 +41,15 @@ import org.chromium.base.ApplicationStatus;
 import org.chromium.base.Callback;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.HistogramWatcher;
-import org.chromium.chrome.browser.ChromeTabbedActivity;
+import org.chromium.chrome.browser.TestChromeTabbedActivity;
 import org.chromium.chrome.browser.actor.background_tabs.BackgroundSession;
-import org.chromium.chrome.browser.actor.background_tabs.OffscreenRenderingManager;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.init.AsyncInitializationActivity;
 import org.chromium.chrome.browser.multiwindow.MultiWindowTestUtils;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileResolver;
 import org.chromium.chrome.browser.profiles.ProfileResolverJni;
 import org.chromium.chrome.browser.tab.Tab;
@@ -69,26 +69,17 @@ import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.url.GURL;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /** Unit tests for {@link ActorBackgroundActuationManager}. */
 @RunWith(BaseRobolectricTestRunner.class)
 @Config(shadows = {ShadowSystemClock.class})
 public class ActorBackgroundActuationManagerTest {
-    // Subclass to supply a mock ActivityWindowAndroid without running
-    // ChromeTabbedActivity#onCreate.
-    private static class TestChromeTabbedActivity extends ChromeTabbedActivity {
-        private ActivityWindowAndroid mWindowAndroid;
-
-        @Override
-        public ActivityWindowAndroid getWindowAndroid() {
-            return mWindowAndroid;
-        }
-    }
-
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     private static final String MESSAGE_ID_SUCCESS = "message_id_success";
@@ -140,7 +131,6 @@ public class ActorBackgroundActuationManagerTest {
         when(mProfile.isOffTheRecord()).thenReturn(false);
         when(mTabModel.getTabRemover()).thenReturn(mTabRemover);
 
-        ProfileManager.setLastUsedProfileForTesting(mProfile);
         when(mTabModel.getTabCreator()).thenReturn(mTabCreator);
         mManager = new ActorBackgroundActuationManager();
     }
@@ -150,7 +140,6 @@ public class ActorBackgroundActuationManagerTest {
         ActorMetrics.resetForTesting();
         ActorForegroundServiceController.setInstanceForTesting(null);
         ProfileResolverJni.setInstanceForTesting(null);
-        ProfileManager.resetForTesting();
         BackgroundTabPoolManager.resetForTesting();
         ActorKeyedServiceFactory.setForTesting(null);
         OffscreenRenderingManager.setInstanceForTesting(null);
@@ -162,7 +151,7 @@ public class ActorBackgroundActuationManagerTest {
     }
 
     private void setupWarmActivityMocks() {
-        mActivity.mWindowAndroid = mWindowAndroid;
+        mActivity.setWindowAndroid(mWindowAndroid);
         mActivity.setTabModelOrchestratorForTesting(mTabModelOrchestrator);
         when(mTabModelOrchestrator.getTabPersistentStore()).thenReturn(mTabPersistentStore);
 
@@ -469,7 +458,7 @@ public class ActorBackgroundActuationManagerTest {
                         mTabDelegateFactory,
                         /* waitDurationMs= */ 0,
                         /* isColdStart= */ false));
-        mManager.onTaskCompleted(123);
+        mManager.onTaskCompleted(mActorKeyedService, 123);
         ActorMetrics.getInstance().onTaskStateChangedForTesting(123, ActorTaskState.FINISHED);
 
         ActorTask newTask = mock(ActorTask.class);
@@ -524,8 +513,9 @@ public class ActorBackgroundActuationManagerTest {
         when(fcmTask.getId()).thenReturn(123);
         when(fcmTask.getTabs()).thenReturn(Collections.emptySet());
         when(fcmTask.getLastActuatedTabId()).thenReturn(100);
-        when(mActorKeyedService.getTask(123)).thenReturn(fcmTask);
-        mManager.onTaskCompleted(123);
+        ActorKeyedService taskService = mock(ActorKeyedService.class);
+        when(taskService.getTask(123)).thenReturn(fcmTask);
+        mManager.onTaskCompleted(taskService, 123);
 
         // 4. Launch a new non-FCM foreground task on the reused tab and transition to background.
         when(mTabModel.indexOf(mTab)).thenReturn(0);
@@ -662,6 +652,9 @@ public class ActorBackgroundActuationManagerTest {
 
     @Test
     public void testProvisionBackgroundTabForTask_Success() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(true);
+        when(mActorKeyedService.getTask(123)).thenReturn(task);
         var watcher =
                 HistogramWatcher.newSingleRecordWatcher(
                         ActorMetrics.ACTOR_BACKGROUND_ACTUATION_TAB_CREATED_IN_BACKGROUND,
@@ -704,6 +697,7 @@ public class ActorBackgroundActuationManagerTest {
         when(task.isUnderActorControl()).thenReturn(true);
         when(task.getTabs()).thenReturn(Collections.singleton(100));
         when(mActorKeyedService.getActiveTasks()).thenReturn(Collections.singletonList(task));
+        when(mActorKeyedService.getTask(123)).thenReturn(task);
 
         when(mTabModel.getTabCreator()).thenReturn(mTabCreator);
         mManager.transitionActiveTasksToBackground(mTabModelSelector);
@@ -770,6 +764,110 @@ public class ActorBackgroundActuationManagerTest {
         verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
         verify(mTab).destroy();
         verify(callback).onResult(null);
+    }
+
+    @Test
+    public void
+            testProvisionBackgroundTabForTask_TaskNotUnderActorControlWhileInFlight_DestroysTab() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(false);
+        when(mActorKeyedService.getTask(123)).thenReturn(task);
+
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+        mManager.provisionBackgroundTabForTask(mProfile, 123, callback);
+        triggerPageLoadFinished();
+
+        verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
+        verify(mTab).destroy();
+        verify(callback).onResult(null);
+        assertFalse(mManager.hasBackgroundSessionForTask(123));
+    }
+
+    @Test
+    public void testProvisionBackgroundTabForTask_ManagerDestroyedWhileInFlight_DestroysTab() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(true);
+        when(mActorKeyedService.getTask(123)).thenReturn(task);
+
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+        mManager.provisionBackgroundTabForTask(mProfile, 123, callback);
+        mManager.destroy();
+        triggerPageLoadFinished();
+
+        verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
+        verify(mTab).destroy();
+        verify(callback).onResult(null);
+        assertFalse(mManager.hasBackgroundSessionForTask(123));
+    }
+
+    @Test
+    public void testProvisionBackgroundTabForTask_TaskRemovedWhileInFlight_DestroysTab() {
+        when(mActorKeyedService.getTask(123)).thenReturn(null);
+
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+        mManager.provisionBackgroundTabForTask(mProfile, 123, callback);
+        triggerPageLoadFinished();
+
+        verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
+        verify(mTab).destroy();
+        verify(callback).onResult(null);
+        assertFalse(mManager.hasBackgroundSessionForTask(123));
+    }
+
+    @Test
+    public void testDiscardBackgroundTabForTask_RemovesSessionAndDestroysTab() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(true);
+        when(mActorKeyedService.getTask(123)).thenReturn(task);
+
+        List<TabObserver> tabObservers = new ArrayList<>();
+        doAnswer(
+                        inv -> {
+                            tabObservers.add(inv.getArgument(0));
+                            return null;
+                        })
+                .when(mTab)
+                .addObserver(any());
+        doAnswer(
+                        inv -> {
+                            for (TabObserver observer : new ArrayList<>(tabObservers)) {
+                                observer.onDestroyed(mTab);
+                            }
+                            return null;
+                        })
+                .when(mTab)
+                .destroy();
+
+        @SuppressWarnings("unchecked")
+        Callback<Tab> callback = mock(Callback.class);
+        mManager.provisionBackgroundTabForTask(mProfile, 123, callback);
+        triggerPageLoadFinished();
+        assertTrue(mManager.hasBackgroundSessionForTask(123));
+
+        mManager.discardBackgroundTabForTask(mProfile, 123, mTab);
+
+        assertFalse(mManager.hasBackgroundSessionForTask(123));
+        verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
+        verify(mTab).destroy();
+        BackgroundTabPool pool = BackgroundTabPoolManager.acquire(mProfile);
+        try {
+            assertNull(pool.getLiveTab(TAB_ID));
+        } finally {
+            BackgroundTabPoolManager.release(pool);
+        }
+    }
+
+    @Test
+    public void testDiscardBackgroundTabForTask_AttachedToTabModel_DoesNotDestroy() {
+        when(mTab.hasParentCollection()).thenReturn(true);
+
+        mManager.discardBackgroundTabForTask(mProfile, 123, mTab);
+
+        verify(mOffscreenRenderingManager, never()).stopOffscreenRendering(mTab);
+        verify(mTab, never()).destroy();
     }
 
     @Test
@@ -904,7 +1002,7 @@ public class ActorBackgroundActuationManagerTest {
 
     @Test
     public void testOnTaskCompleted_NoSession_NoOp() {
-        mManager.onTaskCompleted(999);
+        mManager.onTaskCompleted(mActorKeyedService, 999);
         verify(mTab, never()).updateAttachment(any(), any());
     }
 
@@ -949,7 +1047,7 @@ public class ActorBackgroundActuationManagerTest {
         mManager.transitionActiveTasksToBackground(mTabModelSelector);
         assertEquals(1, mManager.getBackgroundSessions().size());
 
-        mManager.onTaskCompleted(500);
+        mManager.onTaskCompleted(mActorKeyedService, 500);
 
         // Offscreen rendering should be stopped for the tab to conserve resources
         verify(mOffscreenRenderingManager).stopOffscreenRendering(mTab);
@@ -959,6 +1057,9 @@ public class ActorBackgroundActuationManagerTest {
 
     @Test
     public void testHasBackgroundSessionForTask_TaskScopedSession() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(true);
+        when(mActorKeyedService.getTask(500)).thenReturn(task);
         @SuppressWarnings("unchecked")
         Callback<Tab> callback = mock(Callback.class);
         mManager.provisionBackgroundTabForTask(mProfile, 500, callback);
@@ -1203,7 +1304,7 @@ public class ActorBackgroundActuationManagerTest {
                                 ActorMetrics.ACTOR_BACKGROUND_ACTUATION_RESTORE_LATENCY_TOTAL_COLD)
                         .build();
 
-        mManager.onTaskCompleted(777);
+        mManager.onTaskCompleted(mActorKeyedService, 777);
 
         watcher.assertExpected();
         verify(mTab).updateAttachment(eq(mWindowAndroid), any());
@@ -1268,6 +1369,9 @@ public class ActorBackgroundActuationManagerTest {
 
     @Test
     public void testProvisionBackgroundTabForTask_RecordsBackgroundExecutionDuration() {
+        ActorTask task = mock(ActorTask.class);
+        when(task.isUnderActorControl()).thenReturn(true);
+        when(mActorKeyedService.getTask(500)).thenReturn(task);
         ActorForegroundServiceController controller = mock(ActorForegroundServiceController.class);
         when(controller.hasBackgroundSessionForTask(anyInt()))
                 .thenAnswer(inv -> mManager.hasBackgroundSessionForTask(inv.getArgument(0)));

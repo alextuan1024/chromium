@@ -2,20 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://resources/cr_elements/cr_button/cr_button.js';
 import 'chrome://resources/cr_elements/cr_collapse/cr_collapse.js';
 import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
 import 'chrome://resources/cr_components/cr_shortcut_input/cr_shortcut_input.js';
 import '../controls/settings_toggle_button.js';
 import 'chrome://resources/cr_elements/cr_expand_button/cr_expand_button.js';
 import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+import '../geic_page/geic_assistant_switcher.js';
 import '../icons.html.js';
 import '../privacy_icons.html.js';
-// <if expr="not is_chromeos">
-import '../relaunch_confirmation_dialog.js';
-// </if>
 import '../settings_page/settings_subpage.js';
 import './glic_login_permissions_page.js';
+import './glic_web_actuation_section.js';
 // <if expr="_google_chrome">
 import '../internal/icons.html.js';
 
@@ -33,11 +31,10 @@ import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
-import {AiPageActions, GlicAssistantSelection} from '../ai_page/constants.js';
+import {AiPageActions} from '../ai_page/constants.js';
 import type {SettingsToggleButtonElement} from '../controls/settings_toggle_button.js';
 import type {MetricsBrowserProxy} from '../metrics_browser_proxy.js';
 import {MetricsBrowserProxyImpl} from '../metrics_browser_proxy.js';
-import {RelaunchMixinLit, RestartType} from '../relaunch_mixin_lit.js';
 import {routes} from '../route.js';
 import {Router} from '../router.js';
 import {SettingsViewMixinLit} from '../settings_page/settings_view_mixin_lit.js';
@@ -46,6 +43,7 @@ import type {GlicBrowserProxy} from './glic_browser_proxy.js';
 import {GlicBrowserProxyImpl} from './glic_browser_proxy.js';
 import {getCss} from './glic_subpage.css.js';
 import {getHtml} from './glic_subpage.html.js';
+import {WEB_ACTUATION_ENABLED_PREF_KEY} from './glic_web_actuation_section.js';
 
 export enum SettingsGlicPageFeaturePrefName {
   CLOSED_CAPTIONS_ENABLED = 'glic.closed_captioning_enabled',
@@ -71,8 +69,6 @@ const OS_WIDGET_TOGGLE_ELEMENT_ID = 'kGlicOsToggleElementId';
 const OS_WIDGET_KEYBOARD_SHORTCUT_ELEMENT_ID =
     'kGlicOsWidgetKeyboardShortcutElementId';
 
-const WEB_ACTUATION_ENABLED_PREF_KEY =
-    'synthetic.settings.glic.web_actuation_enabled';
 const EXPERIMENTAL_TRIGGERING_ENABLED_PREF_KEY =
     'synthetic.settings.glic.experimental_triggering_enabled';
 
@@ -81,9 +77,9 @@ interface GlicUserStatusPref {
   isEnterpriseAccountDataProtected?: boolean;
 }
 
-const SettingsGlicSubpageElementBase = SettingsViewMixinLit(
-    RelaunchMixinLit(HelpBubbleMixinLit(I18nMixinLit(
-        WebUiListenerMixinLit(PrefServiceObserverMixinLit(CrLitElement))))));
+const SettingsGlicSubpageElementBase =
+    SettingsViewMixinLit(HelpBubbleMixinLit(I18nMixinLit(
+        WebUiListenerMixinLit(PrefServiceObserverMixinLit(CrLitElement)))));
 
 export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
   static get is() {
@@ -101,34 +97,17 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
   static override get properties() {
     return {
       disallowedByAdmin_: {type: Boolean},
+      showDevicePolicyToggle_: {type: Boolean},
       userStatusPref_: {type: Object},
       launcherEnabledPref_: {type: Object},
       registeredShortcut_: {type: String},
       registeredFocusToggleShortcut_: {type: String},
       registeredSelectionShortcut_: {type: String},
       tabAccessToggleExpanded_: {type: Boolean},
-      closedCaptionsToggleEnabled_: {type: Boolean},
-      headlessCaptionsEnabled_: {type: Boolean},
-      glicExtensionsFeatureEnabled_: {type: Boolean},
-      glicUserStatusCheckFeatureEnabled_: {type: Boolean},
-      glicSelectionFeatureEnabled_: {type: Boolean},
-      glicHotkeyLocalScopeEnabled_: {type: Boolean},
-      showGlicDefaultTabContextSetting_: {type: Boolean},
-      showGlicExperimentalTriggering_: {type: Boolean},
       experimentalTriggeringExpanded_: {type: Boolean},
-      showGlicPersonalContextLink_: {type: Boolean},
-      showGlicInstructionLink_: {type: Boolean},
-      showGlicKeepSidepanelOpenOnNewTabsSetting_: {type: Boolean},
-      showGlicShakeTrigger_: {type: Boolean},
-      microphoneToggleEnabled_: {type: Boolean},
       defaultTabAccessToggleExpanded_: {type: Boolean},
-      webActuationFeatureEnabled_: {type: Boolean},
       webActuationEnabledPref_: {type: Object},
       isWebActuationDisabledForEnterprise_: {type: Boolean},
-      webActuationEnabledExpanded_: {type: Boolean},
-      actorLoginFederatedLoginSupportEnabled_: {type: Boolean},
-      devicePolicyButtonDisabled_: {type: Boolean},
-      showDevicePolicyToggle_: {type: Boolean},
     };
   }
 
@@ -144,43 +123,39 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
   protected accessor registeredFocusToggleShortcut_: string = '';
   protected accessor registeredSelectionShortcut_: string = '';
   protected accessor tabAccessToggleExpanded_: boolean = false;
-  protected accessor closedCaptionsToggleEnabled_: boolean =
+  protected readonly closedCaptionsToggleEnabled_: boolean =
       loadTimeData.getBoolean('glicCanUseLive');
-  protected accessor headlessCaptionsEnabled_: boolean =
+  protected readonly headlessCaptionsEnabled_: boolean =
       loadTimeData.getBoolean('headlessCaptionsEnabled');
-  protected accessor glicExtensionsFeatureEnabled_: boolean =
+  protected readonly glicExtensionsFeatureEnabled_: boolean =
       loadTimeData.getBoolean('glicExtensionsFeatureEnabled');
-  private accessor glicUserStatusCheckFeatureEnabled_: boolean =
+  private readonly glicUserStatusCheckFeatureEnabled_: boolean =
       loadTimeData.getBoolean('glicUserStatusCheckFeatureEnabled');
-  protected accessor glicSelectionFeatureEnabled_: boolean =
+  protected readonly glicSelectionFeatureEnabled_: boolean =
       loadTimeData.getBoolean('glicSelectionFeatureEnabled');
-  protected accessor glicHotkeyLocalScopeEnabled_: boolean =
+  protected readonly glicHotkeyLocalScopeEnabled_: boolean =
       loadTimeData.getBoolean('glicHotkeyLocalScopeEnabled');
-  protected accessor showGlicDefaultTabContextSetting_: boolean =
+  protected readonly showGlicDefaultTabContextSetting_: boolean =
       loadTimeData.getBoolean('showGlicDefaultTabContextSetting');
-  protected accessor showGlicExperimentalTriggering_: boolean =
+  protected readonly showGlicExperimentalTriggering_: boolean =
       loadTimeData.getBoolean('showGlicExperimentalTriggering');
   protected accessor experimentalTriggeringExpanded_: boolean = false;
-  protected accessor showGlicPersonalContextLink_: boolean =
+  protected readonly showGlicPersonalContextLink_: boolean =
       loadTimeData.getBoolean('showGeminiPersonalContextLink');
-  protected accessor showGlicInstructionLink_: boolean =
+  protected readonly showGlicInstructionLink_: boolean =
       loadTimeData.getBoolean('showInstructionLink');
-  protected accessor showGlicKeepSidepanelOpenOnNewTabsSetting_: boolean =
+  protected readonly showGlicKeepSidepanelOpenOnNewTabsSetting_: boolean =
       loadTimeData.getBoolean('showGlicKeepSidepanelOpenOnNewTabsSetting');
-  protected accessor showGlicShakeTrigger_: boolean =
+  protected readonly showGlicShakeTrigger_: boolean =
       loadTimeData.getBoolean('showGlicShakeTrigger');
-  protected accessor microphoneToggleEnabled_: boolean =
+  protected readonly microphoneToggleEnabled_: boolean =
       loadTimeData.getBoolean('glicCanUseLive');
   protected accessor defaultTabAccessToggleExpanded_: boolean = false;
-  protected accessor webActuationFeatureEnabled_: boolean = false;
-  protected accessor isWebActuationDisabledForEnterprise_: boolean =
+  private accessor isWebActuationDisabledForEnterprise_: boolean =
       loadTimeData.getBoolean('isWebActuationDisabledForEnterprise');
-  protected accessor webActuationEnabledExpanded_: boolean = false;
-  protected accessor actorLoginFederatedLoginSupportEnabled_: boolean =
+  protected readonly actorLoginFederatedLoginSupportEnabled_: boolean =
       loadTimeData.getBoolean('actorLoginFederatedLoginSupportEnabled');
-  protected accessor devicePolicyButtonDisabled_: boolean = false;
-  protected accessor showDevicePolicyToggle_: boolean =
-      loadTimeData.getBoolean('showGeicDevicePolicyToggle');
+  protected accessor showDevicePolicyToggle_: boolean = false;
 
   private shortcutInput_: string = '';
   private focusToggleShortcutInput_: string = '';
@@ -219,39 +194,20 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
     this.addWebUiListener(
         'glic-disallowed-by-admin-changed',
         this.disallowedByAdminChanged_.bind(this));
+    this.browserProxy_.getShowGeicDevicePolicyToggle().then(
+        (show: boolean) => this.showDevicePolicyToggle_ = show);
+    this.addWebUiListener(
+        'show-geic-device-policy-toggle-changed',
+        (show: boolean) => this.showDevicePolicyToggle_ = show);
     this.addWebUiListener(
         'glic-web-actuation-disabled-for-enterprise-changed',
-        (disabledForEnterprise: boolean) =>
-            this.onWebActuationDisabledForEnterpriseChanged_(
-                disabledForEnterprise));
-    this.addWebUiListener(
-        'glic-web-actuation-toggle-visibility-changed',
-        (visible: boolean) =>
-            this.onWebActuationToggleVisibilityChanged_(visible));
-    this.addWebUiListener(
-        'glic-web-actuation-enabled-changed', (enabled: boolean) => {
-          PrefService.getInstance().setPrefValue(
-              WEB_ACTUATION_ENABLED_PREF_KEY, enabled);
+        (disabledForEnterprise: boolean) => {
+          this.isWebActuationDisabledForEnterprise_ = disabledForEnterprise;
         });
     this.addWebUiListener(
         'glic-experimental-triggering-enabled-changed', (enabled: boolean) => {
           PrefService.getInstance().setPrefValue(
               EXPERIMENTAL_TRIGGERING_ENABLED_PREF_KEY, enabled);
-        });
-
-    this.browserProxy_.getWebActuationToggleVisibility().then(
-        (visible: boolean) => {
-          this.onWebActuationToggleVisibilityChanged_(visible);
-        });
-
-    Promise
-        .all([
-          this.browserProxy_.getWebActuationEnabled(),
-          PrefService.getInstance().whenInitialized(),
-        ])
-        .then(([enabled]) => {
-          PrefService.getInstance().setPrefValue(
-              WEB_ACTUATION_ENABLED_PREF_KEY, enabled);
         });
 
     Promise
@@ -273,18 +229,6 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
     this.browserProxy_.getGlicSelectionShortcut().then(shortcut => {
       this.registeredSelectionShortcut_ = shortcut;
     });
-  }
-
-  override willUpdate(changedProperties: PropertyValues<this>) {
-    super.willUpdate(changedProperties);
-
-    const changedPrivateProperties =
-        changedProperties as Map<PropertyKey, unknown>;
-    if (changedPrivateProperties.has('webActuationEnabledPref_')) {
-      this.webActuationEnabledExpanded_ =
-          !this.isWebActuationDisabledForEnterprise_ &&
-          !!this.webActuationEnabledPref_?.value;
-    }
   }
 
   override updated(changedProperties: PropertyValues<this>) {
@@ -498,13 +442,18 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
         AiPageActions.GLIC_SHORTCUTS_LOCATION_TOGGLE_LEARN_MORE_CLICKED);
   }
 
-  protected onTabAccessToggleLearnMoreClicked_() {
+  protected onTabAccessLearnMoreClick_() {
     this.metricsBrowserProxy_.recordAction(
         AiPageActions.GLIC_SHORTCUTS_TAB_ACCESS_TOGGLE_LEARN_MORE_CLICKED);
   }
 
-  protected onTabAccessLearnMoreClick_() {
-    this.onTabAccessToggleLearnMoreClicked_();
+  protected onDefaultTabAccessSubLabelClick_(e: Event) {
+    if ((e.target as HTMLElement).tagName !== 'A') {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    this.onDefaultTabAccessToggleSubLabelLinkClicked_();
   }
 
   protected onDefaultTabAccessToggleSubLabelLinkClicked_() {
@@ -580,13 +529,11 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
   // i18nAdvanced is needed to allow for translating strings containing HTML.
   // The glicDefaultTabAccessToggleSublabel strings contain <ph> elements which
   // are translated to <a> tags to provide a link in the label.
-  protected getDefaultTabAccessSubLabel_(): string {
-    return this
-        .i18nAdvanced(
-            this.isEnterpriseAccountDataProtected_() ?
-                'glicDefaultTabAccessToggleSublabelDataProtected' :
-                'glicDefaultTabAccessToggleSublabel')
-        .toString();
+  protected getDefaultTabAccessSubLabel_(): TrustedHTML {
+    return this.i18nAdvanced(
+        this.isEnterpriseAccountDataProtected_() ?
+            'glicDefaultTabAccessToggleSublabelDataProtected' :
+            'glicDefaultTabAccessToggleSublabel');
   }
 
   private getDefaultTabAccessLearnMoreUrl_(): string {
@@ -610,20 +557,6 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
     return element;
   }
 
-  protected onWebActuationToggleSettingsBooleanControlChange_(
-      event: CustomEvent<boolean>) {
-    const target = event.target as SettingsToggleButtonElement;
-    const enabled = target.checked;
-    this.browserProxy_.setWebActuationEnabled(enabled);
-    this.metricsBrowserProxy_.recordAction(
-        'Glic.Settings.WebActuation' + (enabled ? '.Enabled' : '.Disabled'));
-  }
-
-  protected onWebActuationEnabledExpandedChanged_(
-      e: CustomEvent<{value: boolean}>) {
-    this.webActuationEnabledExpanded_ = e.detail.value;
-  }
-
   protected onExperimentalTriggeringSettingsBooleanControlChange_(
       event: CustomEvent<boolean>) {
     const target = event.target as SettingsToggleButtonElement;
@@ -644,75 +577,27 @@ export class SettingsGlicSubpageElement extends SettingsGlicSubpageElementBase {
     this.experimentalTriggeringExpanded_ = e.detail.value;
   }
 
-  protected onExperimentalTriggeringToggleSubLabelLinkClicked_() {
+  protected onExperimentalTriggeringSubLabelClick_(e: Event) {
+    if ((e.target as HTMLElement).tagName !== 'A') {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
     this.metricsBrowserProxy_.recordAction(
         AiPageActions.GLIC_SHORTCUTS_WEB_ACTUATION_TOGGLE_LEARN_MORE_CLICKED);
     OpenWindowProxyImpl.getInstance().openUrl(
         loadTimeData.getString('glicExperimentalTriggeringLearnMoreUrl'));
   }
 
-  protected getExperimentalTriggeringSubLabel_(): string {
-    return this
-        .i18nAdvanced('glicExperimentalTriggeringSublabel', {
-          attrs: ['aria-label', 'aria-description'],
-        })
-        .toString();
-  }
-
-  protected onWebActuationExpandClick_() {
-    this.webActuationEnabledExpanded_ = !this.webActuationEnabledExpanded_;
-  }
-
-  protected onWebActuationToggleSubLabelLinkClicked_() {
-    this.metricsBrowserProxy_.recordAction(
-        AiPageActions.GLIC_SHORTCUTS_WEB_ACTUATION_TOGGLE_LEARN_MORE_CLICKED);
-    OpenWindowProxyImpl.getInstance().openUrl(
-        this.getWebActuationLearnMoreUrl_());
-  }
-
-  protected getWebActuationSubLabel_(): TrustedHTML {
-    return this.i18nAdvanced('glicWebActuationToggleSublabelV2', {
-      attrs: ['aria-label', 'aria-description', 'target'],
+  protected getExperimentalTriggeringSubLabel_(): TrustedHTML {
+    return this.i18nAdvanced('glicExperimentalTriggeringSublabel', {
+      attrs: ['aria-label', 'aria-description'],
     });
-  }
-
-  protected getWebActuationToggleConsider_(): TrustedHTML {
-    return this.i18nAdvanced('glicWebActuationToggleConsider2V2', {
-      attrs: ['aria-label', 'aria-description', 'target'],
-    });
-  }
-
-  private getWebActuationLearnMoreUrl_(): string {
-    return loadTimeData.getString('glicWebActuationToggleLearnMoreUrl');
-  }
-
-  private onWebActuationDisabledForEnterpriseChanged_(
-      disabledForEnterprise: boolean) {
-    this.isWebActuationDisabledForEnterprise_ = disabledForEnterprise;
-    if (this.isWebActuationDisabledForEnterprise_) {
-      this.webActuationEnabledExpanded_ = false;
-    }
-  }
-
-  private onWebActuationToggleVisibilityChanged_(visible: boolean) {
-    this.webActuationFeatureEnabled_ = visible;
   }
 
   protected isExperimentalTriggeringDisabled_(): boolean {
     return !this.webActuationEnabledPref_?.value ||
         this.isWebActuationDisabledForEnterprise_;
-  }
-
-  override onRelaunchDialogClose(event: Event) {
-    super.onRelaunchDialogClose(event);
-    this.devicePolicyButtonDisabled_ = false;
-  }
-
-  protected onDevicePolicyButtonClick_() {
-    this.devicePolicyButtonDisabled_ = true;
-    this.browserProxy_.switchAssistantSelection(
-        GlicAssistantSelection.ENTERPRISE);
-    this.performRestart(RestartType.RESTART);
   }
 
   protected onMediaUnderstandingToggleSubLabelLinkClicked_() {

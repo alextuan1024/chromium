@@ -31,6 +31,7 @@
 #include "third_party/blink/renderer/core/css/rule_set.h"
 
 #include <memory>
+#include <ranges>
 #include <type_traits>
 #include <vector>
 
@@ -39,10 +40,12 @@
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/css/css_font_selector.h"
 #include "third_party/blink/renderer/core/css/css_keyframes_rule.h"
+#include "third_party/blink/renderer/core/css/css_mixin_parameter_value.h"
 #include "third_party/blink/renderer/core/css/css_position_try_rule.h"
 #include "third_party/blink/renderer/core/css/css_private_bindings.h"
 #include "third_party/blink/renderer/core/css/css_selector.h"
 #include "third_party/blink/renderer/core/css/css_selector_list.h"
+#include "third_party/blink/renderer/core/css/css_variable_data.h"
 #include "third_party/blink/renderer/core/css/media_values.h"
 #include "third_party/blink/renderer/core/css/mixin_map.h"
 #include "third_party/blink/renderer/core/css/navigation_query.h"
@@ -102,12 +105,15 @@ static inline ValidPropertyFilter DetermineValidPropertyFilter(
       case CSSSelector::kPseudoMarker:
         return ValidPropertyFilter::kMarker;
       case CSSSelector::kPseudoSelection:
-      case CSSSelector::kPseudoTargetText:
-      case CSSSelector::kPseudoGrammarError:
-      case CSSSelector::kPseudoSpellingError:
-      case CSSSelector::kPseudoHighlight:
       case CSSSelector::kPseudoSearchText:
-        return ValidPropertyFilter::kHighlight;
+      case CSSSelector::kPseudoTargetText:
+      case CSSSelector::kPseudoHighlight:
+      case CSSSelector::kPseudoSpellingError:
+      case CSSSelector::kPseudoGrammarError:
+        return IsAnimatableHighlightPseudoElement(
+                   CSSSelector::GetPseudoId(component->GetPseudoType()))
+                   ? ValidPropertyFilter::kHighlight
+                   : ValidPropertyFilter::kHighlightWithoutAnimations;
       default:
         break;
     }
@@ -150,18 +156,13 @@ RuleData::RuleData(StyleRule* rule,
     : rule_(rule),
       selector_index_(selector_index),
       position_(position),
+      is_starting_style_((add_rule_flags & kRuleIsStartingStyle) != 0),
       specificity_(Selector().Specificity()),
       link_match_type_(
           DetermineLinkMatchType(add_rule_flags, Selector(), style_scope)),
       valid_property_filter_(
           static_cast<std::underlying_type_t<ValidPropertyFilter>>(
-              DetermineValidPropertyFilter(Selector()))),
-      is_entirely_covered_by_bucketing_(
-          false),  // Will be computed in ComputeEntirelyCoveredByBucketing().
-      is_easy_(false),  // Ditto.
-      is_starting_style_((add_rule_flags & kRuleIsStartingStyle) != 0),
-      bloom_hash_size_(0),
-      bloom_hash_pos_(0) {
+              DetermineValidPropertyFilter(Selector()))) {
   ComputeBloomFilterHashes(style_scope, bloom_hash_backing);
 }
 
@@ -1047,6 +1048,14 @@ const CSSPrivateBindings* RuleSet::PrivateScopeForMixinRules(
 
 namespace {
 
+// Private declarations cascade alongside the enclosing rule's declarations.
+StyleRule* CreatePrivateStyleRule(const StyleRule& parent,
+                                  CSSPropertyValueSet* properties,
+                                  const MixinParameterBindings* bindings) {
+  auto selectors = CSSSelectorList::Copy(parent.FirstSelector());
+  return StyleRule::Create(selectors, properties, bindings);
+}
+
 CSSPropertyValueSet* RenamePrivateDeclarations(
     const CSSPropertyValueSet& declarations,
     const PrivateNameMap& mixin_to_local_hygienic_names) {
@@ -1114,12 +1123,8 @@ void RuleSet::AddChildRules(StyleRule* parent_rule,
             parameter_bindings = applying_mixin->mixin_parameter_bindings;
           }
           if (declarations_properties) {
-            // Add the @private declarations as a rule with the parent's
-            // selectors, so they cascade with the parent's other declarations.
-            auto selectors =
-                CSSSelectorList::Copy(parent_rule->FirstSelector());
-            StyleRule* declarations = StyleRule::Create(
-                selectors, declarations_properties, parameter_bindings);
+            StyleRule* declarations = CreatePrivateStyleRule(
+                *parent_rule, declarations_properties, parameter_bindings);
             AddStyleRule(declarations, parent_rule, medium, mixins,
                          add_rule_flags, apply_mixins_stack, container_queries,
                          cascade_layer, style_scope);
@@ -1319,6 +1324,7 @@ void RuleSet::ApplyMixin(StyleRule* parent_rule,
     }
 
     HeapHashMap<String, MixinParameterBindings::Binding> bindings;
+    HeapVector<CSSPropertyValue> parameter_properties;
     for (unsigned i = 0; i < mixin_rule->GetParameters().size(); ++i) {
       const StyleRuleFunction::Parameter& parameter =
           mixin_rule->GetParameters()[i];
@@ -1331,16 +1337,19 @@ void RuleSet::ApplyMixin(StyleRule* parent_rule,
       if (i < apply_mixin_rule->GetArguments().size()) {
         argument_data = apply_mixin_rule->GetArguments()[i];
       }
-      if (!argument_data && !parameter.default_value) {
-        // No parameter given, and no default. This isn't spec-ed yet;
-        // see https://github.com/w3c/csswg-drafts/issues/12796.
-        // For now, we just don't add a binding (effectively option 2).
-        continue;
-      }
-      bindings.insert(
-          parameter.name,
-          MixinParameterBindings::Binding{
-              argument_data, parameter.default_value, parameter.type});
+      // The binding pairs the argument from @apply with the parameter's type
+      // and default value from @mixin. All parameters share the same value
+      // placeholder, so the cascade uses the private property's name to find
+      // the binding. Descendants inherit the value computed on the element
+      // where the mixin is applied.
+      AtomicString private_name =
+          PropertyRegistry::AllocatePrivatePropertyName();
+      bindings.insert(parameter.name,
+                      MixinParameterBindings::Binding{
+                          private_name, argument_data, parameter.default_value,
+                          parameter.type});
+      parameter_properties.emplace_back(CSSPropertyName(private_name),
+                                        *CSSMixinParameterValue::Create());
     }
 
     MixinParameterBindings* mixin_parameter_bindings =
@@ -1349,7 +1358,19 @@ void RuleSet::ApplyMixin(StyleRule* parent_rule,
             apply_mixins_stack.empty()
                 ? nullptr
                 : apply_mixins_stack.back().mixin_parameter_bindings,
-            private_scope_);
+            private_scope_, apply_mixin_rule->ParserContext(),
+            mixin_rule->ParserContext());
+
+    if (!parameter_properties.empty()) {
+      StyleRule* parameter_rule = CreatePrivateStyleRule(
+          *parent_rule,
+          ImmutableCSSPropertyValueSet::Create(
+              parameter_properties, parent_rule->Properties().CssParserMode()),
+          mixin_parameter_bindings);
+      AddStyleRule(parameter_rule, parent_rule, medium, mixins, add_rule_flags,
+                   apply_mixins_stack, container_queries, cascade_layer,
+                   style_scope);
+    }
 
     const CSSPrivateBindings* outer_private_scope = private_scope_;
 
@@ -2008,9 +2029,9 @@ const CascadeLayer* RuleSet::GetLayerForTest(const RuleData& rule) const {
       layer_intervals_[0].start_position > rule.GetPosition()) {
     return implicit_outer_layer_.Get();
   }
-  for (unsigned i = 1; i < layer_intervals_.size(); ++i) {
-    if (layer_intervals_[i].start_position > rule.GetPosition()) {
-      return layer_intervals_[i - 1].value.Get();
+  for (auto [prev, curr] : std::views::pairwise(layer_intervals_)) {
+    if (curr.start_position > rule.GetPosition()) {
+      return prev.value.Get();
     }
   }
   return layer_intervals_.back().value.Get();

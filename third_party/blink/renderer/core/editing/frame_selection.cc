@@ -64,13 +64,16 @@
 #include "third_party/blink/renderer/core/editing/selection_modifier.h"
 #include "third_party/blink/renderer/core/editing/selection_template.h"
 #include "third_party/blink/renderer/core/editing/serializers/serialization.h"
+#include "third_party/blink/renderer/core/editing/spellcheck/spell_checker.h"
 #include "third_party/blink/renderer/core/editing/text_affinity.h"
 #include "third_party/blink/renderer/core/editing/visible_position.h"
 #include "third_party/blink/renderer/core/editing/visible_selection.h"
 #include "third_party/blink/renderer/core/editing/visible_units.h"
 #include "third_party/blink/renderer/core/event_type_names.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/local_frame_client.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
@@ -266,8 +269,8 @@ void FrameSelection::SetSelection(const SelectionInDomTree& selection,
 
 // If a selection range is programmatically set (e.g. via setSelectionRange)
 // to the same range, we notify the selection controller so that subsequent
-// mouse releases do not collapse it. However, if this occurs during a mouse
-// or touch release event (mouseup, click, pointerup, touchend), the user is
+// mouse releases do not collapse it. However, if this occurs while
+// dispatching mouse release events (pointerup, mouseup, click), the user is
 // clicking on an already-selected range, so the selection should still
 // collapse as expected.
 void FrameSelection::MaybeNotifyEventHandlerForSelectionChange(
@@ -279,16 +282,10 @@ void FrameSelection::MaybeNotifyEventHandlerForSelectionChange(
   if (!options.ShouldNotifySelectionControllerOfUnchangedSelection()) {
     return;
   }
-  if (LocalDOMWindow* window = frame_->DomWindow()) {
-    if (Event* current_event = window->CurrentEvent()) {
-      const AtomicString& type = current_event->type();
-      if (type == event_type_names::kMouseup ||
-          type == event_type_names::kClick ||
-          type == event_type_names::kPointerup ||
-          type == event_type_names::kTouchend) {
-        return;
-      }
-    }
+  if (frame_->GetEventHandler()
+          .GetSelectionController()
+          .IsDispatchingMouseReleaseEvents()) {
+    return;
   }
   NotifyEventHandlerForSelectionChange();
 }
@@ -348,9 +345,13 @@ bool FrameSelection::SetSelectionDeprecated(
       selection_editor_->GetSelectionInDomTree();
   const bool is_changed = old_selection_in_dom_tree != new_selection;
   const bool should_show_handle = options.ShouldShowHandle();
-  if (!is_changed && is_handle_visible_ == should_show_handle &&
-      is_directional_ == options.IsDirectional())
+  const bool is_unchanged = !is_changed &&
+                            is_handle_visible_ == should_show_handle &&
+                            is_directional_ == options.IsDirectional();
+  UpdateIsSetByScript(is_unchanged);
+  if (is_unchanged) {
     return false;
+  }
   Document& current_document = GetDocument();
   if (is_changed) {
     AssertUserSelection(new_selection, options);
@@ -365,6 +366,20 @@ bool FrameSelection::SetSelectionDeprecated(
 
   DCHECK_EQ(current_document, GetDocument());
   return true;
+}
+
+void FrameSelection::UpdateIsSetByScript(bool selection_unchanged) {
+  if (!IsAvailable() ||
+      !base::FeatureList::IsEnabled(features::kPrimarySelectionIgnoresScript)) {
+    return;
+  }
+  const bool was_set_by_script = is_set_by_script_;
+  // Assume that script is running if the isolate is in a context.
+  is_set_by_script_ = GetDocument().GetAgent().isolate()->InContext();
+  // A changed selection is synced by `Editor::RespondToChangedSelection()`.
+  if (selection_unchanged && was_set_by_script && !is_set_by_script_) {
+    frame_->GetEditor().SyncSelection(SyncCondition::kNotForced);
+  }
 }
 
 void FrameSelection::DidSetSelectionDeprecated(
@@ -556,6 +571,11 @@ void FrameSelection::NodeWillBeRemoved(Node& node) {
 
 void FrameSelection::DidChangeFocus() {
   UpdateAppearance();
+  // Lets idle spell checking run a check it skipped while the editable wasn't
+  // focused. Page focus changes and focus returning from another frame don't
+  // come through here, but they don't need to: they leave
+  // Document::FocusedElement() unchanged, so no check was skipped for focus.
+  frame_->GetSpellChecker().RespondToChangedFocus();
 }
 
 void FrameSelection::UpdateTextOverflowOfSelectionFocus(const Element& element,
@@ -627,6 +647,9 @@ bool FrameSelection::Modify(SelectionModifyAlteration alter,
   }
 
   if (!modified) {
+    if (alter == SelectionModifyAlteration::kExtend) {
+      UpdateIsSetByScript(/*selection_unchanged=*/true);
+    }
     if (set_selection_by == SetSelectionBy::kSystem)
       return false;
     // If spatial navigation enabled, focus navigator will move focus to
@@ -859,6 +882,7 @@ void FrameSelection::DidAttachDocument(Document* document) {
 
 void FrameSelection::ContextDestroyed() {
   granularity_ = TextGranularity::kCharacter;
+  is_set_by_script_ = false;
 
   layout_selection_->ContextDestroyed();
   selection_editor_->ContextDestroyed();

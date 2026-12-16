@@ -23,6 +23,7 @@
 #include "components/tab_groups/tab_group_id.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/base/models/image_model.h"
 #include "ui/base/mojom/menu_source_type.mojom-forward.h"
 #include "ui/views/context_menu_controller.h"
 #include "ui/views/view_observer.h"
@@ -34,10 +35,16 @@ struct TabSizeInfo;
 class TabStyle;
 
 namespace tabs {
+struct TabGroupData;
 class TabGroupDataObserver;
-}
+}  // namespace tabs
+
+namespace gfx {
+class RoundedCornersF;
+}  // namespace gfx
 
 namespace views {
+class Background;
 class ImageView;
 class Label;
 class View;
@@ -117,6 +124,9 @@ class TabGroupHeader : public TabSlotView,
   // Returns whether the attention indicator should be shown.
   bool ShouldShowAttentionIndicator() const;
 
+  bool IsGroupFocused() const;
+  bool HasAgentIcon() const;
+
   // Returns the separator opacities for testing.
   TabStyle::SeparatorOpacities GetSeparatorOpacitiesForTesting() const;
 
@@ -125,9 +135,11 @@ class TabGroupHeader : public TabSlotView,
 
   bool is_collapsed_for_testing() const { return is_collapsed_; }
   views::View* title_chip_for_testing() const { return title_chip_; }
+  const views::ImageView* sync_icon_for_testing() const { return sync_icon_; }
   TabGroupUnfocusButton* unfocus_chip_for_testing() const {
     return unfocus_chip_;
   }
+  void ApplyTabGroupDataForTesting(const tabs::TabGroupData& tab_group_data);
 
  private:
   friend class TabGroupEditorBubbleViewDialogBrowserTest;
@@ -138,7 +150,7 @@ class TabGroupHeader : public TabSlotView,
 
   // Calculate the width for this View.
   int GetDesiredWidth() const;
-  // Determines if the sync icon should be shown in the header.
+  // Determines if the sync or agent icon should be shown in the header.
   bool ShouldShowHeaderIcon() const;
 
   // Returns the current animated height of the chip.
@@ -149,6 +161,12 @@ class TabGroupHeader : public TabSlotView,
 
   // Updates the local is_collapsed_ state.
   void SetCollapsedState();
+
+  SkColor GetForegroundColor() const;
+  std::unique_ptr<views::Background> CreateHeaderChipBackground(
+      bool is_titled,
+      bool is_focused,
+      const gfx::RoundedCornersF& radii) const;
 
   void UpdateTitleView();
   void UpdateSyncIconView();
@@ -164,6 +182,7 @@ class TabGroupHeader : public TabSlotView,
   void UpdateAccessibleName();
 
   void OnTabGroupDataChanged();
+  void ApplyTabGroupData(const tabs::TabGroupData& tab_group_data);
   int GetUnfocusChipWidthWithGap() const;
   void MaybeUpdateHoverStatus(const ui::MouseEvent& event);
 
@@ -212,6 +231,7 @@ class TabGroupHeader : public TabSlotView,
   bool needs_attention_ = false;
   bool is_ephemeral_ = false;
   bool is_title_chip_hovered_ = false;
+  ui::ImageModel agent_icon_;
 
   TabGroupEditorBubbleTracker editor_bubble_tracker_;
   base::CallbackListSubscription editor_bubble_opened_subscription_;

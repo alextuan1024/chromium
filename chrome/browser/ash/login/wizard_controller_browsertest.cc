@@ -5,6 +5,7 @@
 #include "chrome/browser/ash/login/wizard_controller.h"
 
 #include <memory>
+#include <optional>
 #include <tuple>
 
 #include "ash/constants/ash_features.h"
@@ -318,25 +319,16 @@ class ScopedEnrollmentStateFetcherFactory {
   base::OnceClosure created_callback_;
 };
 
-struct SwitchLanguageTestData {
-  SwitchLanguageTestData() : result("", "", false), done(false) {}
-
-  locale_util::LanguageSwitchResult result;
-  bool done;
-};
-
-void OnLocaleSwitched(SwitchLanguageTestData* self,
-                      const locale_util::LanguageSwitchResult& result) {
-  self->result = result;
-  self->done = true;
-}
-
-void RunSwitchLanguageTest(const std::string& locale,
-                           const std::string& expected_locale,
+void RunSwitchLanguageTest(const base::i18n::LanguageTag& locale,
+                           const base::i18n::LanguageTag& expected_locale,
                            const bool expect_success) {
-  SwitchLanguageTestData data;
-  locale_util::SwitchLanguageCallback callback(
-      base::BindOnce(&OnLocaleSwitched, base::Unretained(&data)));
+  std::optional<locale_util::LanguageSwitchResult> result;
+  locale_util::SwitchLanguageCallback callback(base::BindOnce(
+      [](std::optional<locale_util::LanguageSwitchResult>* result_out,
+         const locale_util::LanguageSwitchResult& result) {
+        result_out->emplace(result);
+      },
+      base::Unretained(&result)));
   locale_util::SwitchLanguage(
       g_browser_process->GetFeatures()->application_locale_storage(), locale,
       true, false, std::move(callback), ProfileManager::GetActiveUserProfile());
@@ -344,10 +336,10 @@ void RunSwitchLanguageTest(const std::string& locale,
   // Token writing moves control to BlockingPool and back.
   content::RunAllTasksUntilIdle();
 
-  EXPECT_EQ(data.done, true);
-  EXPECT_EQ(data.result.requested_locale, locale);
-  EXPECT_EQ(data.result.loaded_locale, expected_locale);
-  EXPECT_EQ(data.result.success, expect_success);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->requested_locale, locale);
+  EXPECT_EQ(result->loaded_locale, expected_locale);
+  EXPECT_EQ(result->success, expect_success);
 }
 
 void SetUpCrasAndEnableChromeVox(int volume_percent, bool mute_on) {
@@ -474,7 +466,8 @@ IN_PROC_BROWSER_TEST_F(WizardControllerTest, SwitchLanguage) {
   const std::u16string en_str =
       l10n_util::GetStringUTF16(IDS_LOGIN_GET_STARTED);
 
-  RunSwitchLanguageTest("fr", "fr", true);
+  RunSwitchLanguageTest(base::i18n::GetKnownLanguageTag("fr"),
+                        base::i18n::GetKnownLanguageTag("fr"), true);
   EXPECT_EQ("fr", g_browser_process->GetApplicationLocale());
   EXPECT_EQ("fr", base::i18n::GetDefaultIcuLocale().language_subtag());
   EXPECT_FALSE(base::i18n::IsRTL());
@@ -483,7 +476,8 @@ IN_PROC_BROWSER_TEST_F(WizardControllerTest, SwitchLanguage) {
 
   EXPECT_NE(en_str, fr_str);
 
-  RunSwitchLanguageTest("ar", "ar", true);
+  RunSwitchLanguageTest(base::i18n::GetKnownLanguageTag("ar"),
+                        base::i18n::GetKnownLanguageTag("ar"), true);
   EXPECT_EQ("ar", g_browser_process->GetApplicationLocale());
   EXPECT_EQ("ar", base::i18n::GetDefaultIcuLocale().language_subtag());
   EXPECT_TRUE(base::i18n::IsRTL());

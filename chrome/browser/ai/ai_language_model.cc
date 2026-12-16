@@ -5,11 +5,13 @@
 #include "chrome/browser/ai/ai_language_model.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <string_view>
 
 #include "base/check.h"
 #include "base/check_op.h"
@@ -37,6 +39,7 @@
 #include "components/optimization_guide/core/model_execution/on_device_capability.h"
 #include "components/optimization_guide/core/model_execution/on_device_telemetry_logger.h"
 #include "components/optimization_guide/core/model_execution/optimization_guide_model_execution_error.h"
+#include "components/optimization_guide/core/model_execution/repetition_checker.h"
 #include "components/optimization_guide/core/model_execution/session_impl.h"
 #include "components/optimization_guide/core/model_execution/substitution.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
@@ -48,6 +51,8 @@
 #include "mojo/public/cpp/bindings/message.h"
 #include "services/on_device_model/public/cpp/capabilities.h"
 #include "services/on_device_model/public/cpp/features.h"
+#include "services/on_device_model/public/cpp/tool_validation.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "third_party/blink/public/common/features_generated.h"
 #include "third_party/blink/public/mojom/ai/ai_common.mojom-shared.h"
 #include "third_party/blink/public/mojom/ai/ai_language_model.mojom-shared.h"
@@ -167,7 +172,9 @@ on_device_model::mojom::InputPtr ConvertToInput(
           break;
         }
         case blink::mojom::AILanguageModelPromptContent::Tag::kToolCall: {
-          if (!capabilities.Has(on_device_model::CapabilityFlags::kToolUse)) {
+          if (prompt->role !=
+                  blink::mojom::AILanguageModelPromptRole::kAssistant ||
+              !capabilities.Has(on_device_model::CapabilityFlags::kToolUse)) {
             return nullptr;
           }
           auto call = GetToolCallFromDict(content->get_tool_call());
@@ -179,7 +186,8 @@ on_device_model::mojom::InputPtr ConvertToInput(
           break;
         }
         case blink::mojom::AILanguageModelPromptContent::Tag::kToolResponse: {
-          if (!capabilities.Has(on_device_model::CapabilityFlags::kToolUse)) {
+          if (prompt->role != blink::mojom::AILanguageModelPromptRole::kUser ||
+              !capabilities.Has(on_device_model::CapabilityFlags::kToolUse)) {
             return nullptr;
           }
           // TODO(crbug.com/422803232): Support image/audio result types.
@@ -337,6 +345,13 @@ ConvertToOnDeviceExecutionResult(
       // output limit.
       return optimization_guide::OnDeviceRequestTelemetryLogger::Result::
           kUsedOnDevice;
+    case blink::mojom::ModelStreamingResponseStatus::kErrorResponseLowQuality:
+      return optimization_guide::OnDeviceRequestTelemetryLogger::Result::
+          kResponseHadRepeats;
+    case blink::mojom::ModelStreamingResponseStatus::
+        kErrorResponseParsingFailed:
+      return optimization_guide::OnDeviceRequestTelemetryLogger::Result::
+          kFailedConstructingResponseMessage;
     case blink::mojom::ModelStreamingResponseStatus::kErrorSessionDestroyed:
     case blink::mojom::ModelStreamingResponseStatus::kErrorFailedToCountTokens:
     case blink::mojom::ModelStreamingResponseStatus::kErrorUnknown:
@@ -345,6 +360,53 @@ ConvertToOnDeviceExecutionResult(
     default:
       NOTREACHED();
   }
+}
+
+// Bounds the trailing UTF-8 byte window checked by `HasRepeatingSuffix()` so
+// per-chunk repetition checks stay fast on long responses.
+constexpr size_t kRepetitionGuardMaxWindowBytes = 2048;
+
+struct RepetitionGuardConfig {
+  int min_repeat_bytes = 0;
+  int min_consecutive_repeats = 0;
+  bool halt = false;
+};
+
+std::optional<RepetitionGuardConfig> GetRepetitionGuardConfig() {
+  if (!base::FeatureList::IsEnabled(
+          features::kAILanguageModelRepetitionGuard)) {
+    return std::nullopt;
+  }
+  const int min_repeat_bytes =
+      features::kAILanguageModelRepetitionGuardMinRepeatBytes.Get();
+  const int min_consecutive_repeats =
+      features::kAILanguageModelRepetitionGuardMinConsecutiveRepeats.Get();
+  if (min_repeat_bytes <= 0 || min_consecutive_repeats <= 1 ||
+      static_cast<size_t>(min_repeat_bytes) >
+          kRepetitionGuardMaxWindowBytes /
+              static_cast<size_t>(min_consecutive_repeats)) {
+    return std::nullopt;
+  }
+  return RepetitionGuardConfig{
+      .min_repeat_bytes = min_repeat_bytes,
+      .min_consecutive_repeats = min_consecutive_repeats,
+      .halt = features::kAILanguageModelRepetitionGuardHalt.Get(),
+  };
+}
+
+bool HasRepeatingResponseSuffix(const RepetitionGuardConfig& config,
+                                std::string_view text) {
+  if (text.size() > kRepetitionGuardMaxWindowBytes) {
+    text.remove_prefix(text.size() - kRepetitionGuardMaxWindowBytes);
+  }
+  return optimization_guide::HasRepeatingSuffix(
+      config.min_repeat_bytes, config.min_consecutive_repeats, text);
+}
+
+void LogRepetitionGuardOutcome(
+    AILanguageModel::RepetitionGuardOutcome outcome) {
+  base::UmaHistogramEnumeration(
+      "AI.Session.LanguageModel.RepetitionGuardOutcome", outcome);
 }
 
 }  // namespace
@@ -369,6 +431,7 @@ class AILanguageModel::PromptState
       on_device_model::mojom::ResponseConstraintPtr constraint,
       blink::mojom::AILanguageModelThinkingEffort thinking_effort,
       bool include_thoughts,
+      const base::flat_set<std::string>& declared_tool_names,
       base::WeakPtr<OptimizationGuideLogger> logger,
       Mode mode,
       std::unique_ptr<optimization_guide::OnDeviceRequestTelemetryLogger>
@@ -378,11 +441,18 @@ class AILanguageModel::PromptState
         constraint_(std::move(constraint)),
         thinking_effort_(thinking_effort),
         include_thoughts_(include_thoughts),
+        declared_tool_names_(declared_tool_names),
         logger_(std::move(logger)),
         mode_(mode),
         telemetry_logger_(std::move(telemetry_logger)) {
     CHECK(telemetry_logger_);
     if (mode_ == Mode::kAppendAndGenerate) {
+      // TODO(crbug.com/593082605): Follow up with detection-only metrics for
+      // constrained responses (bucketed separately), since constrained decoding
+      // can loop too.
+      if (!constraint_) {
+        repetition_guard_config_ = GetRepetitionGuardConfig();
+      }
       // `kUsedOnDevice` represents a completed generation and will be
       // overwritten in `OnError()` if execution fails or is cancelled.
       telemetry_logger_->set_result(
@@ -425,9 +495,11 @@ class AILanguageModel::PromptState
       max_output_tokens_ =
           std::min(max_output_tokens_, configured_max_output_tokens);
     }
+    // Observe disconnects via `context_receiver_` and `response_receiver_`
+    // rather than `session_`, to avoid racing with `StreamingResponder`'s
+    // `GenerateError` reason and misinterpreting `ModelDisconnectReason` (used
+    // on `Session`) as a `GenerateError`.
     session_.Bind(std::move(session));
-    session_.set_disconnect_with_reason_handler(
-        base::BindOnce(&PromptState::OnDisconnect, base::Unretained(this)));
 
     if (!constraint_.is_null()) {
       auto hint_options = on_device_model::mojom::HintOptions::New();
@@ -447,6 +519,13 @@ class AILanguageModel::PromptState
     if (mode_ == Mode::kAppendAndGenerate) {
       base::UmaHistogramEnumeration("AI.Session.LanguageModel.ThinkingEffort",
                                     thinking_effort_);
+      // `Context::ReserveSpace()` only evicts enough oldest turns to fit the
+      // incoming prompt, not the thinking budget. Once a long session hovers
+      // near its context limit, `available_context_tokens` can stay small and
+      // clamp thinking down (potentially to 0) on subsequent turns.
+      // TODO(crbug.com/546151578): Consider clamping against
+      // `max_output_tokens_` alone (which includes the output buffer) if
+      // steady-state clamping near overflow proves too aggressive.
       const uint32_t thinking_token_budget = ResolveThinkingBudget(
           thinking_effort_,
           std::min(available_context_tokens, max_output_tokens_), model_client);
@@ -510,8 +589,6 @@ class AILanguageModel::PromptState
   bool IsValid() const { return !!responder_; }
 
   mojo::Remote<on_device_model::mojom::Session> TakeSession() {
-    // Clear disconnect handler to avoid referencing `this`.
-    session_.set_disconnect_handler(base::DoNothing());
     return std::move(session_);
   }
 
@@ -532,7 +609,20 @@ class AILanguageModel::PromptState
   Mode mode() const { return mode_; }
 
  private:
-  bool completed_ = false;
+  bool ReportExecutionDuration(std::optional<base::TimeDelta> duration) {
+    if (!duration) {
+      return true;
+    }
+    if (duration->is_negative() || duration->is_inf()) {
+      mojo::ReportBadMessage("Invalid execution duration.");
+      OnError(blink::mojom::ModelStreamingResponseStatus::kErrorUnknown);
+      return false;
+    }
+    if (duration->is_positive()) {
+      responder_->OnExecutionDuration(*duration);
+    }
+    return true;
+  }
 
   void OnDisconnect(uint32_t custom_reason, const std::string& description) {
     VLOG(1) << "LanguageModel ModelStreamingResponder disconnect; reason: "
@@ -554,7 +644,11 @@ class AILanguageModel::PromptState
   }
 
   // on_device_model::mojom::ContextClient:
-  void OnComplete(uint32_t tokens_processed) override {
+  void OnComplete(uint32_t tokens_processed,
+                  std::optional<base::TimeDelta> execution_duration) override {
+    if (!ReportExecutionDuration(execution_duration)) {
+      return;
+    }
     CHECK(telemetry_logger_);
     telemetry_logger_->RecordContextTime();
     base::UmaHistogramMediumTimes(
@@ -579,6 +673,9 @@ class AILanguageModel::PromptState
 
   // on_device_model::mojom::StreamingResponder:
   void OnResponse(on_device_model::mojom::ResponseChunkPtr chunk) override {
+    if (!ReportExecutionDuration(chunk->execution_duration)) {
+      return;
+    }
     if (chunk->thought.has_value()) {
       thought_chunks_++;
       // Thoughts are dropped here unless the session expects them.
@@ -599,10 +696,34 @@ class AILanguageModel::PromptState
     }
     output_tokens_++;
     full_response_ += chunk->text;
+    if (repetition_guard_config_ && !has_repeats_detected_ &&
+        !chunk->text.empty() &&
+        HasRepeatingResponseSuffix(*repetition_guard_config_, full_response_)) {
+      has_repeats_detected_ = true;
+      if (logger_ && logger_->ShouldEnableDebugLogs()) {
+        OPTIMIZATION_GUIDE_LOGGER(
+            optimization_guide_common::mojom::LogSource::MODEL_EXECUTION,
+            logger_.get())
+            << (repetition_guard_config_->halt
+                    ? "Halting PromptApi response due to repeating suffix:\n"
+                    : "Detected repeating suffix in PromptApi response:\n")
+            << full_response_;
+      }
+      if (repetition_guard_config_->halt) {
+        LogRepetitionGuardOutcome(
+            AILanguageModel::RepetitionGuardOutcome::kHalted);
+        OnError(blink::mojom::ModelStreamingResponseStatus::
+                    kErrorResponseLowQuality);
+        return;
+      }
+    }
     responder_->OnStreaming(chunk->text);
   }
 
   void OnComplete(on_device_model::mojom::ResponseSummaryPtr summary) override {
+    if (!ReportExecutionDuration(summary->execution_duration)) {
+      return;
+    }
     completed_ = true;
     response_token_count_ = summary->output_token_count;
     token_count_ += summary->output_token_count;
@@ -628,7 +749,17 @@ class AILanguageModel::PromptState
     uint64_t total_generated_tokens =
         uint64_t{summary->output_token_count} + thought_chunks_ +
         (thought_chunks_ > 0 ? kTruncationTokenSlack : 0u);
-    if (total_generated_tokens >= max_output_tokens_) {
+    const bool truncated = total_generated_tokens >= max_output_tokens_;
+    if (repetition_guard_config_) {
+      LogRepetitionGuardOutcome(
+          !has_repeats_detected_
+              ? AILanguageModel::RepetitionGuardOutcome::kNoRepeats
+              : (truncated ? AILanguageModel::RepetitionGuardOutcome::
+                                 kRepeatsTruncated
+                           : AILanguageModel::RepetitionGuardOutcome::
+                                 kRepeatsCompleted));
+    }
+    if (truncated) {
       OnError(blink::mojom::ModelStreamingResponseStatus::
                   kErrorResponseExceedsMaxTokens);
       return;
@@ -650,6 +781,39 @@ class AILanguageModel::PromptState
     // Forward tool calls from the model.
     if (!responder_) {
       return;
+    }
+
+    auto reject_bad_message = [&](std::string_view reason) {
+      response_receiver_.ReportBadMessage(reason);
+      OnError(blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    };
+
+    // Validate the entire batch before logging, recording state, or forwarding
+    // to Blink so invalid batches are rejected atomically.
+    if (tool_calls.empty()) {
+      reject_bad_message("Received empty tool calls batch.");
+      return;
+    }
+    absl::flat_hash_set<std::string_view> batch_call_ids;
+    batch_call_ids.reserve(tool_calls.size());
+    for (const auto& tc : tool_calls) {
+      if (tc->name.empty() || !declared_tool_names_->contains(tc->name)) {
+        reject_bad_message("Received undeclared tool call name.");
+        return;
+      }
+      if (tc->call_id.empty()) {
+        reject_bad_message("Received empty tool call id.");
+        return;
+      }
+      if (turn_call_ids_.contains(tc->call_id) ||
+          !batch_call_ids.insert(tc->call_id).second) {
+        reject_bad_message("Received duplicate tool call id.");
+        return;
+      }
+    }
+    for (const auto& tc : tool_calls) {
+      turn_call_ids_.emplace(tc->call_id);
     }
 
     if (logger_ && logger_->ShouldEnableDebugLogs()) {
@@ -719,14 +883,21 @@ class AILanguageModel::PromptState
   uint32_t thought_chunks_ = 0;
   // Generated tool calls retained for context replay.
   std::vector<on_device_model::mojom::ToolCallPtr> tool_calls_;
+  // Tool call IDs accepted so far in this turn.
+  absl::flat_hash_set<std::string> turn_call_ids_;
+  // Owned by `AILanguageModel`, which outlives `PromptState`.
+  const base::raw_ref<const base::flat_set<std::string>> declared_tool_names_;
 
   base::WeakPtr<OptimizationGuideLogger> logger_;
+  std::optional<RepetitionGuardConfig> repetition_guard_config_;
+  bool has_repeats_detected_ = false;
   // The maximum number of tokens allowed for output.
   uint32_t max_output_tokens_ = 0;
   Mode mode_;
 
   std::unique_ptr<optimization_guide::OnDeviceRequestTelemetryLogger>
       telemetry_logger_;
+  bool completed_ = false;
 
   base::WeakPtrFactory<PromptState> weak_factory_{this};
 };
@@ -839,6 +1010,66 @@ AILanguageModel::GetDefaultSupportedLanguageBaseCodes() {
                                      kSupportedBaseLanguages.end());
 }
 
+// static
+std::optional<std::string_view> AILanguageModel::GetInvalidToolRoleError(
+    const std::vector<blink::mojom::AILanguageModelPromptPtr>& prompts) {
+  for (const auto& prompt : prompts) {
+    for (const auto& content : prompt->content) {
+      switch (content->which()) {
+        case blink::mojom::AILanguageModelPromptContent::Tag::kToolCall:
+          if (prompt->role !=
+              blink::mojom::AILanguageModelPromptRole::kAssistant) {
+            return "Tool calls must use the assistant role.";
+          }
+          break;
+        case blink::mojom::AILanguageModelPromptContent::Tag::kToolResponse:
+          if (prompt->role != blink::mojom::AILanguageModelPromptRole::kUser) {
+            return "Tool responses must use the user role.";
+          }
+          break;
+        case blink::mojom::AILanguageModelPromptContent::Tag::kText:
+        case blink::mojom::AILanguageModelPromptContent::Tag::kThought:
+        case blink::mojom::AILanguageModelPromptContent::Tag::kBitmap:
+        case blink::mojom::AILanguageModelPromptContent::Tag::kAudio:
+          break;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// static
+std::optional<std::string> AILanguageModel::GetInvalidToolsError(
+    base::span<const blink::mojom::AILanguageModelToolDeclarationPtr> tools) {
+  if (tools.empty()) {
+    return std::nullopt;
+  }
+  if (tools.size() > on_device_model::kMaxToolCount) {
+    return base::StrCat({"Tool count exceeds maximum of ",
+                         base::NumberToString(on_device_model::kMaxToolCount),
+                         "."});
+  }
+  on_device_model::ToolDeclarationValidator validator;
+  for (const auto& tool : tools) {
+    if (!tool) {
+      return "Tool declaration must not be null.";
+    }
+    if (tool->description.empty()) {
+      return "Tool description cannot be empty.";
+    }
+    const std::string* type = tool->input_schema.FindString("type");
+    if (!type || *type != "object") {
+      return "Tool inputSchema 'type' must be 'object'.";
+    }
+    auto result =
+        validator.Add(tool->name, tool->description, tool->input_schema);
+    if (!result.has_value()) {
+      return std::move(result).error();
+    }
+  }
+  return std::nullopt;
+}
+
 AILanguageModel::AILanguageModel(
     AIContextBoundObjectSet& context_bound_object_set,
     on_device_model::mojom::SessionParamsPtr session_params,
@@ -901,13 +1132,26 @@ void AILanguageModel::Initialize(
     bool include_thoughts,
     mojo::PendingRemote<blink::mojom::AIManagerCreateLanguageModelClient>
         create_client) {
-  tools_ = std::move(tools);
+  if (GetInvalidToolsError(tools).has_value()) {
+    mojo::Remote<blink::mojom::AIManagerCreateLanguageModelClient>
+        client_remote(std::move(create_client));
+    on_device_ai::SendClientRemoteError(
+        client_remote,
+        blink::mojom::AIManagerCreateClientError::kUnableToCreateSession);
+    return;
+  }
+
+  declared_tool_names_.clear();
+  for (const auto& tool : tools) {
+    CHECK(!tool->name.empty());
+    CHECK(declared_tool_names_.insert(tool->name).second);
+  }
   thinking_effort_ = thinking_effort;
   include_thoughts_ = include_thoughts;
 
   // If tools are provided but no system prompt exists, prepend a synthetic
   // system prompt so tool declarations have a place to be embedded.
-  if (!tools_.empty() &&
+  if (!tools.empty() &&
       !std::ranges::any_of(initial_prompts, [](const auto& prompt) {
         return prompt->role == blink::mojom::AILanguageModelPromptRole::kSystem;
       })) {
@@ -920,7 +1164,7 @@ void AILanguageModel::Initialize(
     InitializeGetInputSizeComplete(nullptr, std::move(create_client), 0);
   } else {
     auto input =
-        ConvertToInput(initial_prompts, session_params_->capabilities, tools_);
+        ConvertToInput(initial_prompts, session_params_->capabilities, tools);
     if (!input) {
       mojo::Remote<blink::mojom::AIManagerCreateLanguageModelClient>
           client_remote(std::move(create_client));
@@ -949,6 +1193,10 @@ void AILanguageModel::Prompt(
     std::optional<blink::mojom::AILanguageModelThinkingEffort> thinking_effort,
     mojo::PendingRemote<blink::mojom::ModelStreamingResponder>
         pending_responder) {
+  if (auto error = GetInvalidToolRoleError(prompts)) {
+    receiver_.ReportBadMessage(*error);
+    return;
+  }
   AddToQueue(base::BindOnce(&AILanguageModel::PromptInternal,
                             weak_ptr_factory_.GetWeakPtr(), std::move(prompts),
                             std::move(constraint), thinking_effort,
@@ -959,6 +1207,10 @@ void AILanguageModel::Append(
     std::vector<blink::mojom::AILanguageModelPromptPtr> prompts,
     mojo::PendingRemote<blink::mojom::ModelStreamingResponder>
         pending_responder) {
+  if (auto error = GetInvalidToolRoleError(prompts)) {
+    receiver_.ReportBadMessage(*error);
+    return;
+  }
   AddToQueue(base::BindOnce(&AILanguageModel::AppendInternal,
                             weak_ptr_factory_.GetWeakPtr(), std::move(prompts),
                             std::move(pending_responder)));
@@ -978,6 +1230,10 @@ void AILanguageModel::Destroy() {
 void AILanguageModel::MeasureInputUsage(
     std::vector<blink::mojom::AILanguageModelPromptPtr> prompts,
     MeasureInputUsageCallback callback) {
+  if (auto error = GetInvalidToolRoleError(prompts)) {
+    receiver_.ReportBadMessage(*error);
+    return;
+  }
   EnsureSessionConnected();
   auto input = ConvertToInput(std::move(prompts), session_params_->capabilities,
                               /*tools=*/{});
@@ -1121,7 +1377,9 @@ void AILanguageModel::InitializeGetInputSizeComplete(
                      weak_ptr_factory_.GetWeakPtr()));
 }
 
-void AILanguageModel::OnComplete(uint32_t tokens_processed) {
+void AILanguageModel::OnComplete(
+    uint32_t tokens_processed,
+    std::optional<base::TimeDelta> execution_duration) {
   initial_session_->Clone(current_session_.BindNewPipeAndPassReceiver());
   if (create_client_) {
     create_client_->OnResult(BindRemote(), GetLanguageModelInstanceInfo());
@@ -1163,8 +1421,9 @@ void AILanguageModel::ForkInternal(
       *context_bound_object_set_, session_params_.Clone(), model_client_,
       std::move(session), logger_);
   clone->context_ = std::make_unique<Context>(*context_);
+  clone->initial_input_ = initial_input_.Clone();
 
-  clone->tools_ = mojo::Clone(tools_);
+  clone->declared_tool_names_ = declared_tool_names_;
   clone->thinking_effort_ = thinking_effort_;
   clone->include_thoughts_ = include_thoughts_;
 
@@ -1214,8 +1473,9 @@ void AILanguageModel::PromptInternal(
   }
   prompt_state_ = std::make_unique<PromptState>(
       std::move(pending_responder), input.Clone(), std::move(constraint),
-      thinking_effort.value_or(thinking_effort_), include_thoughts_, logger_,
-      PromptState::Mode::kAppendAndGenerate, std::move(logger));
+      thinking_effort.value_or(thinking_effort_), include_thoughts_,
+      declared_tool_names_, logger_, PromptState::Mode::kAppendAndGenerate,
+      std::move(logger));
   GetSizeInTokens(
       std::move(input),
       base::BindOnce(&AILanguageModel::PromptGetInputSizeComplete,
@@ -1356,8 +1616,8 @@ void AILanguageModel::AppendInternal(
   prompt_state_ = std::make_unique<PromptState>(
       std::move(pending_responder), input.Clone(), /*constraint=*/nullptr,
       blink::mojom::AILanguageModelThinkingEffort::kNone,
-      /*include_thoughts=*/false, logger_, PromptState::Mode::kAppendOnly,
-      std::move(logger));
+      /*include_thoughts=*/false, declared_tool_names_, logger_,
+      PromptState::Mode::kAppendOnly, std::move(logger));
   // The rest of the logic can be shared with Prompt() since PromptState() will
   // handle correctly calling this for append mode.
   GetSizeInTokens(

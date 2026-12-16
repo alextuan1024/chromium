@@ -4,6 +4,7 @@
 
 #include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 
+#include <cstdlib>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -14,6 +15,8 @@
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_auto_reset.h"
+#include "base/memory/weak_ptr.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/scoped_observation.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
@@ -48,6 +51,7 @@
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size_conversions.h"
+#include "ui/gfx/geometry/vector2d.h"
 #include "ui/views/corewm/tooltip.h"
 #include "ui/views/corewm/tooltip_controller.h"
 #include "ui/views/drag_utils.h"
@@ -190,13 +194,14 @@ class DesktopNativeWidgetTopLevelHandler : public aura::WindowObserver,
     // realign `child_window_` back to (0, 0). Otherwise preserve the legacy
     // `native_window` `WindowObserver` path.
     if (base::FeatureList::IsEnabled(
-            views::features::kChildWindowRealignedOnWidgetMove)) {
+            ::features::kChildWindowRealignedOnWidgetMove)) {
       top_level_handler->top_level_widget_observation_.Observe(
           top_level_handler->top_level_widget_);
     } else {
       top_level_handler->native_window_observation_.Observe(native_window);
     }
     top_level_handler->child_window_ = child_window;
+    top_level_handler->child_origin_in_screen_ = bounds.origin();
     return native_window;
   }
 
@@ -236,13 +241,32 @@ class DesktopNativeWidgetTopLevelHandler : public aura::WindowObserver,
     // place of SetSize. We need to pass the bounds in screen coordinates to
     // the Widget::SetBounds function.
     if (top_level_widget_ && window == child_window_) {
+      // The widget is already where RealignChildWindow() puts the child.
+      if (realigning_child_window_) {
+        return;
+      }
+      child_origin_in_screen_ = window->GetBoundsInScreen().origin();
       top_level_widget_->SetBounds(window->GetBoundsInScreen());
     } else if (top_level_widget_ &&
                native_window_observation_.IsObservingSource(window)) {
-      // Only the origin is realigned: the widget's size is the child's size
-      // after a DIP/pixel round trip, so copying it back would feed rounding
-      // error into the child on fractional device scale factors.
-      child_window_->SetBounds(gfx::Rect(child_window_->bounds().size()));
+      RealignChildWindow();
+    }
+  }
+
+  void OnWindowPropertyChanged(aura::Window* window,
+                               const void* key,
+                               intptr_t old) override {
+    // The anchor places the top level widget (see
+    // DesktopWindowTreeHostPlatform::GetOwnedWindowAnchorAndRectInDIP()), so
+    // forward updates of the child window's anchor to it.
+    if (!top_level_widget_ || window != child_window_ ||
+        key != aura::client::kOwnedWindowAnchor) {
+      return;
+    }
+    if (const ui::OwnedWindowAnchor* anchor =
+            window->GetProperty(aura::client::kOwnedWindowAnchor)) {
+      top_level_widget_->GetNativeView()->SetProperty(
+          aura::client::kOwnedWindowAnchor, *anchor);
     }
   }
 
@@ -256,13 +280,8 @@ class DesktopNativeWidgetTopLevelHandler : public aura::WindowObserver,
 
   void OnWidgetBoundsChanged(Widget* widget,
                              const gfx::Rect& new_bounds) override {
-    // Realign the child to (0, 0) on both moves and resizes of the hosting
-    // widget. Only the origin is realigned: the widget's size is the child's
-    // size after a DIP/pixel round trip, so copying it back would feed
-    // rounding error into the child on fractional device scale factors.
-    if (child_window_) {
-      child_window_->SetBounds(gfx::Rect(child_window_->bounds().size()));
-    }
+    // Realign the child on both moves and resizes of the hosting widget.
+    RealignChildWindow();
   }
 
  private:
@@ -270,12 +289,55 @@ class DesktopNativeWidgetTopLevelHandler : public aura::WindowObserver,
 
   ~DesktopNativeWidgetTopLevelHandler() override = default;
 
+  // Moves `child_window_` back to the origin of `top_level_widget_`. Only the
+  // origin is realigned: the widget's size is the child's size after a
+  // DIP/pixel round trip, so copying it back would feed rounding error into
+  // the child on fractional device scale factors. The widget's origin goes
+  // through the same round trip and may land up to a rounding step away from
+  // where the child was placed; that offset is kept. Pulling the child to the
+  // rounded origin would move it away from the position its owner requested
+  // (e.g. a <select> popup's renderer), which then requests it again, and the
+  // two never settle.
+  void RealignChildWindow() {
+    if (!child_window_ || !top_level_widget_) {
+      return;
+    }
+    gfx::Vector2d offset =
+        child_origin_in_screen_ -
+        top_level_widget_->GetWindowBoundsInScreen().origin();
+    const float scale = display::Screen::Get()
+                            ->GetDisplayNearestWindow(child_window_)
+                            .device_scale_factor();
+    const int max_rounding_error = base::ClampCeil(1.0f / scale);
+    if (std::abs(offset.x()) > max_rounding_error ||
+        std::abs(offset.y()) > max_rounding_error) {
+      offset = gfx::Vector2d();
+    }
+    // Observers of the bounds change may destroy `child_window_`, which
+    // deletes `this`.
+    base::WeakPtr<DesktopNativeWidgetTopLevelHandler> weak_this =
+        weak_ptr_factory_.GetWeakPtr();
+    base::WeakAutoReset realigning(
+        weak_this,
+        &DesktopNativeWidgetTopLevelHandler::realigning_child_window_, true);
+    child_window_->SetBounds(gfx::Rect(gfx::PointAtOffsetFromOrigin(offset),
+                                       child_window_->bounds().size()));
+    if (weak_this) {
+      child_origin_in_screen_ = child_window_->GetBoundsInScreen().origin();
+    }
+  }
+
   raw_ptr<Widget> top_level_widget_ = nullptr;
   raw_ptr<aura::Window> child_window_ = nullptr;
+  // Where `child_window_` was last placed on screen.
+  gfx::Point child_origin_in_screen_;
+  bool realigning_child_window_ = false;
   base::ScopedObservation<Widget, WidgetObserver> top_level_widget_observation_{
       this};
   base::ScopedObservation<aura::Window, aura::WindowObserver>
       native_window_observation_{this};
+  base::WeakPtrFactory<DesktopNativeWidgetTopLevelHandler> weak_ptr_factory_{
+      this};
 };
 
 class DesktopNativeWidgetAuraWindowParentingClient
@@ -515,13 +577,33 @@ void DesktopNativeWidgetAura::HandleActivationChanged(bool active) {
                                &DesktopNativeWidgetAura::should_activate_,
                                std::make_optional(active));
 
+  // A re-entrant observer may destroy or close the widget, e.g. `CloseNow()`
+  // on a WIDGET_OWNS_NATIVE_WIDGET widget clears `host_` and `content_window_`
+  // in `OnHostClosed()` without deleting `this`.
+  auto weak_this = weak_ptr_factory_.GetWeakPtr();
+  auto is_alive = [&weak_this, this] {
+    return weak_this && native_widget_delegate_ && content_window_ && host_;
+  };
+  aura::Window* active_window = activation_client->GetActiveWindow();
   if (active) {
-    // TODO(nektar): We need to harmonize the firing of accessibility
-    // events between platforms.
-    // https://crbug.com/897177
-    NotifyAccessibilityEvent(ax::mojom::Event::kWindowActivated);
-
-    if (GetWidget()->HasFocusManager()) {
+    // Keep another window in the root (e.g. a browser-modal dialog) active.
+    const bool other_window_active =
+        active_window && !content_window_->Contains(active_window);
+    // Restore activation to the child window (e.g. a bubble) that was active
+    // when this widget lost activation.
+    aura::Window* child_to_reactivate =
+        window_to_reactivate_.windows().empty()
+            ? nullptr
+            : window_to_reactivate_.windows().front();
+    window_to_reactivate_.RemoveAll();
+    if (!other_window_active && child_to_reactivate &&
+        host_->window()->Contains(child_to_reactivate) &&
+        child_to_reactivate->IsVisible()) {
+      activation_client->ActivateWindow(child_to_reactivate);
+      if (!is_alive()) {
+        return;
+      }
+    } else if (GetWidget()->HasFocusManager() && !other_window_active) {
       // This function can be called before the focus manager has had a
       // chance to set the focused view. In which case we should get the
       // last focused view.
@@ -532,6 +614,9 @@ void DesktopNativeWidgetAura::HandleActivationChanged(bool active) {
       if (!view_for_activation || !view_for_activation->GetWidget()) {
         view_for_activation = GetWidget()->GetRootView();
         activation_client->ActivateWindow(content_window_);
+        if (is_alive() && wm::IsActiveWindow(content_window_)) {
+          restore_focus_on_activate_ = false;
+        }
       } else if (view_for_activation == focus_manager->GetStoredFocusView()) {
         // Update activation before restoring focus to prevent race condition.
         // RestoreFocusedView() will activate the widget if Widget::IsActive()
@@ -548,15 +633,23 @@ void DesktopNativeWidgetAura::HandleActivationChanged(bool active) {
         // get activated and focused. Thus, we are not left with multiple
         // focuses. For aura child widgets, since their views are managed by
         // |focus_manager|, we then allow restoring focused view.
-        if (!wm::GetModalTransient(GetWidget()->GetNativeView())) {
+        if (is_alive() &&
+            !wm::GetModalTransient(GetWidget()->GetNativeView())) {
           focus_manager->RestoreFocusedView();
           // Set to false if desktop native widget has activated activation
           // change, so that aura window activation change focus restore
           // operation can be ignored.
-          restore_focus_on_activate_ = false;
+          if (is_alive()) {
+            restore_focus_on_activate_ = false;
+          }
         }
       }
+      if (!is_alive()) {
+        return;
+      }
+    }
 
+    if (GetWidget()->HasFocusManager()) {
       // A modal transient child, e.g. a window-modal dialog shown before this
       // widget was first activated, takes activation instead of
       // `content_window_`, so focus wasn't restored above. As `content_window_`
@@ -565,30 +658,62 @@ void DesktopNativeWidgetAura::HandleActivationChanged(bool active) {
       // `content_window_` is activated, e.g. when the modal closes, so that a
       // view focused while the widget is inactive (see
       // `FocusManager::SetFocusedViewWithReason()`) gets focus then.
-      if (wm::GetModalTransient(GetWidget()->GetNativeView()) &&
-          !wm::IsActiveWindow(content_window_)) {
+      // The same applies when another window keeps activation above.
+      if (!wm::IsActiveWindow(content_window_)) {
         restore_focus_on_activate_ = true;
       }
 
       // Refreshes the focus info to IMF in case that IMF cached the old info
       // about focused text input client when it was "inactive".
       GetInputMethod()->OnFocus();
+      if (!is_alive()) {
+        return;
+      }
     }
-  } else {
+
+    if (!wm::IsActiveWindow(content_window_)) {
+      return;
+    }
+
     // TODO(nektar): We need to harmonize the firing of accessibility
     // events between platforms.
     // https://crbug.com/897177
-    NotifyAccessibilityEvent(ax::mojom::Event::kWindowDeactivated);
+    NotifyAccessibilityEvent(ax::mojom::Event::kWindowActivated);
+  } else {
+    const bool was_content_window_active = wm::IsActiveWindow(content_window_);
 
     // If we're not active we need to deactivate the corresponding
     // aura::Window. This way if a child widget is active it gets correctly
     // deactivated (child widgets don't get native desktop activation changes,
     // only aura activation changes).
-    aura::Window* active_window = activation_client->GetActiveWindow();
+    window_to_reactivate_.RemoveAll();
+    if (active_window && active_window != content_window_ &&
+        host_->window()->Contains(active_window)) {
+      window_to_reactivate_.Add(active_window);
+    }
     if (active_window) {
       activation_client->DeactivateWindow(active_window);
+      if (!is_alive()) {
+        return;
+      }
       GetInputMethod()->OnBlur();
+      if (!is_alive()) {
+        return;
+      }
     }
+
+    if (!was_content_window_active) {
+      return;
+    }
+
+    // TODO(nektar): We need to harmonize the firing of accessibility
+    // events between platforms.
+    // https://crbug.com/897177
+    NotifyAccessibilityEvent(ax::mojom::Event::kWindowDeactivated);
+  }
+
+  if (!is_alive()) {
+    return;
   }
 
   // At this point the FocusController's state should have been appropriately
@@ -1123,20 +1248,37 @@ bool DesktopNativeWidgetAura::IsVisibleOnScreen() const {
 }
 
 void DesktopNativeWidgetAura::Activate() {
+  // An explicit activation request targets `content_window_`, not the child
+  // window that was active when this widget lost activation.
+  window_to_reactivate_.RemoveAll();
   if (desktop_window_tree_host_ && content_window_) {
-    bool was_tree_active = desktop_window_tree_host_->IsActive();
+    const bool was_tree_active = desktop_window_tree_host_->IsActive();
+    auto weak_this = weak_ptr_factory_.GetWeakPtr();
     desktop_window_tree_host_->Activate();
+    if (!weak_this || !desktop_window_tree_host_ || !content_window_) {
+      return;
+    }
 
-    // If the whole window tree host was already active,
-    // treat this as a request to focus |content_window_|.
-    //
-    // Note: it might make sense to always focus |content_window_|,
-    // since if client code is calling Widget::Activate() they probably
-    // want that particular widget to be activated, not just something
-    // within that widget hierarchy.
-    if (was_tree_active &&
-        focus_client_->GetFocusedWindow() != content_window_) {
-      focus_client_->FocusWindow(content_window_);
+    if (desktop_window_tree_host_->IsActive()) {
+      // If the window tree host was already active, treat this as a request to
+      // focus `content_window_`. If it just activated synchronously while
+      // another window in the root held activation, `HandleActivationChanged()`
+      // kept that window active, so move focus to `content_window_` now.
+      if ((was_tree_active &&
+           focus_client_->GetFocusedWindow() != content_window_) ||
+          !content_window_->Contains(focus_client_->GetFocusedWindow())) {
+        focus_client_->FocusWindow(content_window_);
+      }
+    } else if (wm::ActivationClient* activation_client =
+                   wm::GetActivationClient(host_->window())) {
+      // Host activation is asynchronous. Clear any active non-modal sibling now
+      // (`BaseFocusRules` preserves modal transients) so
+      // `HandleActivationChanged(true)` activates `content_window_` when host
+      // activation arrives.
+      aura::Window* active_window = activation_client->GetActiveWindow();
+      if (active_window && !content_window_->Contains(active_window)) {
+        activation_client->ActivateWindow(content_window_);
+      }
     }
   }
 }
@@ -1288,6 +1430,12 @@ void DesktopNativeWidgetAura::ScheduleLayout() {
 
 void DesktopNativeWidgetAura::SetCursor(const ui::Cursor& cursor) {
   cursor_ = cursor;
+  // The drag-and-drop client owns the cursor during a drag session.
+  aura::client::DragDropClient* drag_drop_client =
+      aura::client::GetDragDropClient(host_->window());
+  if (drag_drop_client && drag_drop_client->IsDragDropInProgress()) {
+    return;
+  }
   aura::client::CursorClient* cursor_client =
       aura::client::GetCursorClient(host_->window());
   if (cursor_client) {
@@ -1625,20 +1773,18 @@ void DesktopNativeWidgetAura::OnWindowActivated(
   CHECK(content_window_ == gained_active || content_window_ == lost_active,
         base::NotFatalUntil::M163);
   if (gained_active == content_window_ && restore_focus_on_activate_) {
-    restore_focus_on_activate_ = false;
     // For OS_LINUX, desktop native widget may not be activated when child
     // widgets gets aura activation changes. Only when desktop native widget is
     // active, we can rely on aura activation to restore focused view.
     if (GetWidget() && GetWidget()->IsActive()) {
+      restore_focus_on_activate_ = false;
       GetWidget()->GetFocusManager()->RestoreFocusedView();
     }
-  } else if (lost_active == content_window_ && GetWidget()->HasFocusManager()) {
-    CHECK(!restore_focus_on_activate_, base::NotFatalUntil::M163);
+  } else if (lost_active == content_window_ && !restore_focus_on_activate_ &&
+             GetWidget() && GetWidget()->HasFocusManager()) {
     restore_focus_on_activate_ = true;
     // Pass in false so that ClearNativeFocus() isn't invoked.
-    if (GetWidget()) {
-      GetWidget()->GetFocusManager()->StoreFocusedView(false);
-    }
+    GetWidget()->GetFocusManager()->StoreFocusedView(false);
   }
 
   // This widget is considered active when both its window tree host and its
@@ -1665,10 +1811,6 @@ void DesktopNativeWidgetAura::OnWindowActivated(
     native_widget_delegate_->OnNativeWidgetActivationChanged(
         content_window_activated);
   }
-
-  // Give the native widget a chance to handle any specific changes it needs.
-  desktop_window_tree_host_->OnActiveWindowChanged(
-      content_window_->Contains(gained_active));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

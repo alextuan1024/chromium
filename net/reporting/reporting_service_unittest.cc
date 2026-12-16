@@ -4,6 +4,7 @@
 
 #include "net/reporting/reporting_service.h"
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -11,8 +12,10 @@
 #include "base/functional/bind.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/tick_clock.h"
+#include "base/timer/mock_timer.h"
 #include "base/values.h"
 #include "net/base/features.h"
 #include "net/base/isolation_info.h"
@@ -233,12 +236,47 @@ TEST_P(ReportingServiceTest, ProcessReportToHeader) {
       kEndpoint_));
 }
 
+TEST_P(ReportingServiceTest, ProcessReportToHeaderLargeWeights) {
+  const std::string max_weight =
+      base::NumberToString(std::numeric_limits<int>::max());
+  service()->ProcessReportToHeader(
+      kOrigin_, kNak_,
+      "{\"endpoints\":[{\"url\":\"" + kEndpoint_.spec() +
+          "\",\"weight\":1},{\"url\":\"" + kEndpoint2_.spec() +
+          "\",\"weight\":" + max_weight + "}],\"group\":\"" + kGroup_ +
+          "\",\"max_age\":86400}");
+  service()->QueueReport(kUrl_, std::nullopt, kNak_, kUserAgent_, kGroup_,
+                         kType_, base::DictValue(), 0,
+                         ReportingTargetType::kDeveloper);
+  FinishLoading(true /* load_success */);
+
+  EXPECT_EQ(2u, context()->cache()->GetEndpointCount());
+  ASSERT_EQ(1u, context()->test_uploader()->pending_uploads().size());
+  EXPECT_EQ(kEndpoint_,
+            context()->test_uploader()->pending_uploads()[0]->url());
+  context()->test_uploader()->pending_uploads()[0]->Complete(
+      ReportingUploader::Outcome::SUCCESS);
+
+  // Queue a second report so the deterministic generator draws index 1 and
+  // selects the second endpoint.
+  service()->QueueReport(kUrl_, std::nullopt, kNak_, kUserAgent_, kGroup_,
+                         kType_, base::DictValue(), 0,
+                         ReportingTargetType::kDeveloper);
+  ASSERT_TRUE(context()->test_delivery_timer()->IsRunning());
+  context()->test_delivery_timer()->Fire();
+
+  ASSERT_EQ(1u, context()->test_uploader()->pending_uploads().size());
+  EXPECT_EQ(kEndpoint2_,
+            context()->test_uploader()->pending_uploads()[0]->url());
+  context()->test_uploader()->pending_uploads()[0]->Complete(
+      ReportingUploader::Outcome::SUCCESS);
+}
+
 TEST_P(ReportingServiceTest, ProcessReportingEndpointsHeader) {
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   FinishLoading(true /* load_success */);
 
   // Endpoint should not be part of the persistent store.
@@ -262,9 +300,8 @@ TEST_P(ReportingServiceTest,
 
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   FinishLoading(true /* load_success */);
 
   // Endpoint should not be part of the persistent store.
@@ -282,9 +319,8 @@ TEST_P(ReportingServiceTest, SendReportsAndRemoveSource) {
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\", " +
                               kGroup2_ + "=\"" + kEndpoint2_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   // This report should be sent immediately, starting the delivery agent timer.
   service()->QueueReport(kUrl_, kReportingSource_, kNak_, kUserAgent_, kGroup_,
                          kType_, base::DictValue(), 0,
@@ -316,9 +352,8 @@ TEST_P(ReportingServiceTest, SendReportsForSource) {
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\", " +
                               kGroup2_ + "=\"" + kEndpoint2_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
 
   // 1st report: sent immediately and starts the delivery agent timer.
   service()->QueueReport(kUrl_, kReportingSource_, kNak_, kUserAgent_, kGroup_,
@@ -396,9 +431,8 @@ TEST_P(ReportingServiceTest,
   }
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   // Add a "create report" task to the backlog (service not initialized yet).
   service()->QueueReport(kUrl_, kReportingSource_, kNak_, kUserAgent_, kGroup_,
                          kType_, base::DictValue(), 0,
@@ -436,9 +470,8 @@ TEST_P(ReportingServiceTest,
   }
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   // Add a "create report" task to the backlog (service not initialized yet).
   service()->QueueReport(kUrl_, kReportingSource_, kNak_, kUserAgent_, kGroup_,
                          kType_, base::DictValue(), 0,
@@ -479,9 +512,8 @@ TEST_P(ReportingServiceTest,
   auto parsed_header =
       ParseReportingEndpoints(kGroup_ + "=\"" + kEndpoint_.spec() + "\", " +
                               kGroup2_ + "=\"" + kEndpoint2_.spec() + "\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   // This report should be sent immediately, starting the delivery agent timer.
   service()->QueueReport(kUrl_, kReportingSource_, kNak_, kUserAgent_, kGroup_,
                          kType_, base::DictValue(), 0,
@@ -531,9 +563,8 @@ TEST_P(ReportingServiceTest,
 
 TEST_P(ReportingServiceTest, ProcessReportingEndpointsHeaderPathAbsolute) {
   auto parsed_header = ParseReportingEndpoints(kGroup_ + "=\"/path-absolute\"");
-  ASSERT_TRUE(parsed_header.has_value());
   service()->SetDocumentReportingEndpoints(*kReportingSource_, kOrigin_,
-                                           kIsolationInfo_, *parsed_header);
+                                           kIsolationInfo_, parsed_header);
   FinishLoading(true /* load_success */);
 
   // Endpoint should not be part of the persistent store.

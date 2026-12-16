@@ -5,6 +5,7 @@
 #include "third_party/blink/renderer/modules/webaudio/audio_param_handler.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 
@@ -148,6 +149,12 @@ float LinearRampAtTime(double t,
                        double time1,
                        float value2,
                        double time2) {
+  if (t >= time2) {
+    return value2;
+  }
+  if (t <= time1) {
+    return value1;
+  }
   return value1 + (value2 - value1) * (t - time1) / (time2 - time1);
 }
 
@@ -161,10 +168,14 @@ float ExponentialRampAtTime(double t,
   DCHECK(!std::isnan(value1) && std::isfinite(value1));
   DCHECK(!std::isnan(value2) && std::isfinite(value2));
 
-  return (value1 == 0.0f || std::signbit(value1) != std::signbit(value2))
-             ? value1
-             : value1 *
-                   fdlibm::pow(value2 / value1, (t - time1) / (time2 - time1));
+  if (t >= time2) {
+    return value2;
+  }
+  if (t <= time1 || value1 == 0.0f || value2 == 0.0f ||
+      std::signbit(value1) != std::signbit(value2)) {
+    return value1;
+  }
+  return value1 * fdlibm::pow(value2 / value1, (t - time1) / (time2 - time1));
 }
 
 // Compute the value of a set curve event at time t with the given event
@@ -173,14 +184,19 @@ float ValueCurveAtTime(double t,
                        double time1,
                        double duration,
                        base::span<const float> curve_data) {
-  double curve_index = (curve_data.size() - 1) / duration * (t - time1);
-  size_t k = std::min(static_cast<size_t>(curve_index), curve_data.size() - 1);
-  size_t k1 = std::min(k + 1, curve_data.size() - 1);
-  float c0 = curve_data[k];
-  float c1 = curve_data[k1];
-  float delta = std::min(curve_index - k, 1.0);
-
-  return c0 + (c1 - c0) * delta;
+  if (t <= time1 || duration <= 0) {
+    return curve_data.front();
+  }
+  const double max_index = curve_data.size() - 1;
+  const double curve_index = max_index * ((t - time1) / duration);
+  if (curve_index >= max_index) {
+    return curve_data.back();
+  }
+  const size_t k = static_cast<size_t>(curve_index);
+  // Interpolate in double precision to preserve the full precision of
+  // `curve_index - k` and avoid intermediate float rounding error.
+  return static_cast<float>(
+      std::lerp(curve_data[k], curve_data[k + 1], curve_index - k));
 }
 
 }  // namespace
@@ -1141,9 +1157,9 @@ void AudioParamHandler::CancelAndHoldAtTime(double cancel_time,
     return;
   }
 
-  cancel_time = ClampedToCurrentTime(cancel_time);
-
   base::AutoLock locker(events_lock_);
+
+  cancel_time = ClampedToCurrentTime(cancel_time);
 
   wtf_size_t i;
   // Find the first event at or just past `cancel_time`.
@@ -1179,19 +1195,37 @@ void AudioParamHandler::CancelAndHoldAtTime(double cancel_time,
 
   switch (event_type) {
     case ParamEvent::Type::kLinearRampToValue:
-    case ParamEvent::Type::kExponentialRampToValue: {
-      // For these events we need to remember the parameters of the event
-      // for a CancelValues event so that we can properly cancel the event
-      // and hold the value.
-      std::unique_ptr<ParamEvent> saved_event = ParamEvent::CreateGeneralEvent(
-          event_type, cancelled_event->Value(), cancelled_event->Time(),
-          cancelled_event->InitialValue(), cancelled_event->CallTime(),
-          cancelled_event->TimeConstant(), cancelled_event->Duration(),
-          cancelled_event->Curve(), cancelled_event->CurvePointsPerSecond(),
-          cancelled_event->CurveEndValue(), nullptr);
+    case ParamEvent::Type::kExponentialRampToValue:
+    case ParamEvent::Type::kCancelValues: {
+      ParamEvent* source_event = (event_type == ParamEvent::Type::kCancelValues)
+                                     ? cancelled_event->SavedEvent()
+                                     : cancelled_event;
+      if (source_event) {
+        // For these events we need to remember the parameters of the event
+        // for a CancelValues event so that we can properly cancel the event
+        // and hold the value. If cancelling a kCancelValues event whose
+        // cancelled value has already been resolved by the audio thread,
+        // preserve that resolved (value, time) endpoint rather than the
+        // original ramp target so subsequent events or clamping cannot re-aim
+        // or extrapolate past the earlier cancellation point.
+        const bool has_resolved_cancel =
+            event_type == ParamEvent::Type::kCancelValues &&
+            cancelled_event->HasDefaultCancelledValue();
+        const float saved_value = has_resolved_cancel ? cancelled_event->Value()
+                                                      : source_event->Value();
+        const double saved_time = has_resolved_cancel ? cancelled_event->Time()
+                                                      : source_event->Time();
+        std::unique_ptr<ParamEvent> saved_event =
+            ParamEvent::CreateGeneralEvent(
+                source_event->GetType(), saved_value, saved_time,
+                source_event->InitialValue(), source_event->CallTime(),
+                source_event->TimeConstant(), source_event->Duration(),
+                source_event->Curve(), source_event->CurvePointsPerSecond(),
+                source_event->CurveEndValue(), nullptr);
 
-      new_event = ParamEvent::CreateCancelValuesEvent(cancel_time,
-                                                      std::move(saved_event));
+        new_event = ParamEvent::CreateCancelValuesEvent(cancel_time,
+                                                        std::move(saved_event));
+      }
     } break;
     case ParamEvent::Type::kSetTarget: {
       if (cancelled_event->Time() < cancel_time) {
@@ -1241,8 +1275,7 @@ void AudioParamHandler::CancelAndHoldAtTime(double cancel_time,
     } break;
     case ParamEvent::Type::kSetValue:
     case ParamEvent::Type::kSetValueCurveEnd:
-    case ParamEvent::Type::kCancelValues:
-      // Nothing needs to be done for a SetValue or CancelValues event.
+      // Nothing needs to be done for a SetValue or SetValueCurveEnd event.
       break;
     case ParamEvent::Type::kLastType:
       NOTREACHED();
@@ -1697,15 +1730,22 @@ void AudioParamHandler::ProcessSetTargetFollowedByRamp(
       // SetTarget is starting somewhere between currentFrame - 1 and
       // currentFrame. Compute the value the SetTarget would have at the
       // currentFrame.
-      value = event->Value() + (value - event->Value()) *
-                                   fdlibm::exp(-(start_time - event->Time()) /
-                                               event->TimeConstant());
+      //
+      // Skip the update when `elapsed_time` is 0.0 (including when `start_time`
+      // was clamped to `event->Time()` above) to avoid 0.0 / 0.0 NaNs with a
+      // subnormal `event->TimeConstant()` under `DenormalDisabler`.
+      if (const double elapsed_time = start_time - event->Time();
+          elapsed_time > 0.0) {
+        const float target = event->Value();
+        value = target + (double{value} - target) *
+                             fdlibm::exp(-elapsed_time / event->TimeConstant());
+      }
     } else {
       // SetTarget has already started.  Update `value` one frame because it's
       // the value from the previous frame.
-      float discrete_time_constant =
-          static_cast<float>(audio_utilities::DiscreteTimeConstantForSampleRate(
-              event->TimeConstant(), control_rate));
+      const double discrete_time_constant =
+          audio_utilities::DiscreteTimeConstantForSampleRate(
+              event->TimeConstant(), control_rate);
       value += (event->Value() - value) * discrete_time_constant;
     }
 
@@ -1764,8 +1804,10 @@ AudioParamHandler::HandleCancelValues(const ParamEvent* current_event,
         } else {
           // If the next event would have been a LinearRamp or
           // ExponentialRamp, we need to compute a new end value for
-          // the event so that the curve works continues as if it were
-          // not cancelled.
+          // the event so that the curve continues as if it were
+          // not cancelled. If `next_event` was clamped past
+          // `saved_event->Time()`, LinearRampAtTime()/ExponentialRampAtTime()
+          // clamp to `saved_event->Value()` rather than extrapolating.
           switch (saved_event->GetType()) {
             case ParamEvent::Type::kLinearRampToValue:
               value2 =
@@ -1845,10 +1887,14 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessLinearRamp(
     //  value = value1 +
     //    ((currentFrame/sampleRate - time1) + i * sampleFrameTimeIncr) * k
     //    * (value2 -value1), i in 0..3
+    //
+    // Clamp to [`time1`, `time2`] because frame-vs-seconds rounding can place
+    // `current_frame / sample_rate` slightly outside the event domain.
+    const double sample_time =
+        std::clamp(current_frame / sample_rate, time1, time2);
     __m128 v_value =
         _mm_mul_ps(_mm_set_ps1(1 / sample_rate), _mm_set_ps(3, 2, 1, 0));
-    v_value =
-        _mm_add_ps(v_value, _mm_set_ps1(current_frame / sample_rate - time1));
+    v_value = _mm_add_ps(v_value, _mm_set_ps1(sample_time - time1));
     v_value = _mm_mul_ps(v_value, _mm_set_ps1(k * value_delta));
     v_value = _mm_add_ps(v_value, _mm_set_ps1(value1));
     __m128 v_inc = _mm_set_ps1(4 / sample_rate * k * value_delta);
@@ -1879,7 +1925,12 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessLinearRamp(
   std::ranges::generate(
       values.subspan(write_index, fill_to_frame - write_index),
       [=, &current_frame, &value]() {
-        float x = (current_frame / sample_rate - time1) * k;
+        // Clamp to [`time1`, `time2`] because frame-vs-seconds rounding can
+        // place `current_frame / sample_rate` slightly outside the event
+        // domain.
+        const double sample_time =
+            std::clamp(current_frame / sample_rate, time1, time2);
+        float x = (sample_time - time1) * k;
         // value = (1 - x) * value1 + x * value2;
         value = value1 + x * value_delta;
         ++current_frame;
@@ -1908,6 +1959,7 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessExponentialRamp(
     value = value1;
     std::ranges::fill(values.subspan(write_index, fill_to_frame - write_index),
                       value);
+    current_frame += fill_to_frame - write_index;
     write_index = fill_to_frame;
   } else {
     double delta_time = time2 - time1;
@@ -1936,11 +1988,14 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessExponentialRamp(
 
     // Compute the per-sample multiplier.
     double multiplier = fdlibm::pow(value2 / value1, 1.0 / num_sample_frames);
+    // Clamp to [`time1`, `time2`] because frame-vs-seconds rounding can place
+    // `current_frame / sample_rate` slightly outside the event domain.
+    const double sample_time =
+        std::clamp(current_frame / sample_rate, time1, time2);
     // Set the starting value of the exponential ramp.  Do not attempt
     // to optimize pow to powf.  See crbug.com/771306.
-    value = value1 *
-            fdlibm::pow(value2 / static_cast<double>(value1),
-                        (current_frame / sample_rate - time1) / delta_time);
+    value = value1 * fdlibm::pow(value2 / double{value1},
+                                 (sample_time - time1) / delta_time);
     double accumulator = value;
     std::ranges::generate(
         values.subspan(write_index, fill_to_frame - write_index), [&]() {
@@ -1978,11 +2033,13 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessSetTarget(
   //
   //   v(t) = v2 + (v1 - v2)*exp(-(t-t1/tau))
   //
-  float target = value1;
-  float time_constant = event->TimeConstant();
-  float discrete_time_constant =
-      static_cast<float>(audio_utilities::DiscreteTimeConstantForSampleRate(
-          time_constant, control_rate));
+  const float target = value1;
+  // Keep these values in double precision to avoid accumulating rounding error
+  // and/or issues with underflow flushing to 0.0f.
+  const double time_constant = event->TimeConstant();
+  const double discrete_time_constant =
+      audio_utilities::DiscreteTimeConstantForSampleRate(time_constant,
+                                                         control_rate);
 
   // Set the starting value correctly.  This is only needed when the
   // current time is "equal" to the start time of this event.  This is
@@ -1996,9 +2053,15 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessSetTarget(
     // unsigned and could be 0.
     if (ramp_start_frame <= current_frame &&
         current_frame < ramp_start_frame + 1) {
-      value = target + (value - target) *
-                           fdlibm::exp(-(current_frame / sample_rate - time1) /
-                                       time_constant);
+      // Frame-based vs. seconds-based rounding can make `elapsed_time` <= 0.0
+      // even when the event is active on `current_frame`. Skip the update in
+      // that case to avoid backward extrapolation and 0.0 / 0.0 NaNs with a
+      // subnormal `time_constant` under `DenormalDisabler`.
+      if (const double elapsed_time = current_frame / sample_rate - time1;
+          elapsed_time > 0.0) {
+        value = target + (double{value} - target) *
+                             fdlibm::exp(-elapsed_time / time_constant);
+      }
     } else {
       // Otherwise, need to compute a new value because `value` is the
       // last computed value of SetTarget.  Time has progressed by one
@@ -2027,7 +2090,7 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessSetTarget(
       // v2 = v0 + (t - v0) * c + (t - v0) * c - (t - v0) * c * c
       // v2 = v0 + (t - v0) * c * (2 - c)
       // Thus c0 = c, c1 = c*(2-c). The same logic applies to c2 and c3.
-      const float c0 = discrete_time_constant;
+      const auto c0 = static_cast<float>(discrete_time_constant);
       const float c1 = c0 * (2 - c0);
       const float c2 = c0 * ((c0 - 3) * c0 + 3);
       const float c3 = c0 * (c0 * ((4 - c0) * c0 - 6) + 4);
@@ -2057,10 +2120,11 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessSetTarget(
 #endif
 
     // Serially process remaining values
+    double accumulator = value;
     std::ranges::generate(
         values.subspan(write_index, fill_to_frame - write_index), [&]() {
-          float v = value;
-          value += (target - value) * discrete_time_constant;
+          const auto v = static_cast<float>(accumulator);
+          accumulator += (target - accumulator) * discrete_time_constant;
           return v;
         });
     write_index = fill_to_frame;
@@ -2138,14 +2202,19 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessSetValueCurve(
   // Index into the curve data using a floating-point value.
   // We're scaling the number of curve points by the duration (see
   // curvePointsPerFrame).
+  const double max_curve_index = curve_data.size() - 1;
   double curve_virtual_index = 0;
   if (time1 < current_frame / sample_rate) {
     // Index somewhere in the middle of the curve data.
     // Don't use timeToSampleFrame() since we want the exact
     // floating-point frame.
     double frame_offset = current_frame - time1 * sample_rate;
-    curve_virtual_index = curve_points_per_frame * frame_offset;
+    if (frame_offset > 0) {
+      curve_virtual_index =
+          std::min(curve_points_per_frame * frame_offset, max_curve_index);
+    }
   }
+  curve_points_per_frame = std::min(curve_points_per_frame, max_curve_index);
 
   // Set the default value in case fillToFrame is 0.
   value = curve_end_value;
@@ -2296,13 +2365,15 @@ std::tuple<size_t, float, size_t> AudioParamHandler::ProcessCancelValues(
     double cancel_frame = time1 * sample_rate;
     if (event_index >= 1 && cancel_frame <= current_frame &&
         current_frame < cancel_frame + 1) {
-      ParamEvent::Type last_event_type = events_[event_index - 1]->GetType();
-      if (last_event_type == ParamEvent::Type::kSetTarget) {
-        float target = events_[event_index - 1]->Value();
-        float time_constant = events_[event_index - 1]->TimeConstant();
-        float discrete_time_constant = static_cast<float>(
+      if (const ParamEvent& last_event = *events_[event_index - 1];
+          last_event.GetType() == ParamEvent::Type::kSetTarget) {
+        const float target = last_event.Value();
+        // Keep these values in double precision to avoid accumulating rounding
+        // error and/or issues with underflow flushing to 0.0f.
+        const double time_constant = last_event.TimeConstant();
+        const double discrete_time_constant =
             audio_utilities::DiscreteTimeConstantForSampleRate(time_constant,
-                                                               control_rate));
+                                                               control_rate);
         value += (target - value) * discrete_time_constant;
       }
     }

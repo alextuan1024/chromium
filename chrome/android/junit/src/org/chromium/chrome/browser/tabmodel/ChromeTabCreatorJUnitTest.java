@@ -327,7 +327,8 @@ public class ChromeTabCreatorJUnitTest {
                         mockTab,
                         /* sourceSelector= */ null,
                         /* shouldReload= */ false,
-                        () -> finalizeRan[0] = true);
+                        () -> finalizeRan[0] = true,
+                        /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN);
         AsyncTabParamsManagerSingleton.getInstance().add(tabId, params);
 
         doAnswer(
@@ -445,7 +446,8 @@ public class ChromeTabCreatorJUnitTest {
                         mockTab,
                         /* sourceSelector= */ null,
                         /* shouldReload= */ false,
-                        /* finalizeCallback= */ null);
+                        /* finalizeCallback= */ null,
+                        /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN);
         AsyncTabParamsManagerSingleton.getInstance().add(tabId, params);
 
         Intent intent = new Intent();
@@ -511,30 +513,12 @@ public class ChromeTabCreatorJUnitTest {
         LoadUrlParams destroyLoadUrlParams = new LoadUrlParams("https://example.com");
         AdditionalNavigationParams destroyAdditionalParams = mock(AdditionalNavigationParams.class);
         destroyLoadUrlParams.setAdditionalNavigationParams(destroyAdditionalParams);
-        WebContents destroyWebContents = mock(WebContents.class);
-        AsyncTabCreationParams destroyParams =
-                new AsyncTabCreationParams(destroyLoadUrlParams, destroyWebContents);
+        AsyncTabCreationParams destroyParams = new AsyncTabCreationParams(destroyLoadUrlParams);
 
         destroyParams.destroy();
 
         verify(destroyAdditionalParams).destroy();
-        verify(destroyWebContents).destroy();
         assertNull(destroyLoadUrlParams.getAdditionalNavigationParams());
-
-        LoadUrlParams preservedLoadUrlParams = new LoadUrlParams("https://example.com");
-        AdditionalNavigationParams preservedAdditionalParams =
-                mock(AdditionalNavigationParams.class);
-        preservedLoadUrlParams.setAdditionalNavigationParams(preservedAdditionalParams);
-        WebContents preservedWebContents = mock(WebContents.class);
-        AsyncTabCreationParams preservedParams =
-                new AsyncTabCreationParams(preservedLoadUrlParams, preservedWebContents);
-
-        preservedParams.destroyPreservingLoadUrlParams();
-
-        verify(preservedAdditionalParams, never()).destroy();
-        verify(preservedWebContents).destroy();
-        assertEquals(
-                preservedAdditionalParams, preservedLoadUrlParams.getAdditionalNavigationParams());
     }
 
     @Test
@@ -554,7 +538,8 @@ public class ChromeTabCreatorJUnitTest {
                         mockTab,
                         /* sourceSelector= */ null,
                         /* shouldReload= */ false,
-                        /* finalizeCallback= */ null);
+                        /* finalizeCallback= */ null,
+                        /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN);
         AsyncTabParamsManagerSingleton.getInstance().add(tabId, params);
 
         assertNull(
@@ -629,7 +614,8 @@ public class ChromeTabCreatorJUnitTest {
                         mockTab,
                         /* sourceSelector= */ null,
                         /* shouldReload= */ false,
-                        /* finalizeCallback= */ null);
+                        /* finalizeCallback= */ null,
+                        /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN);
         AsyncTabParamsManagerSingleton.getInstance().add(tabId, params);
 
         Intent intent = new Intent();
@@ -675,7 +661,8 @@ public class ChromeTabCreatorJUnitTest {
                                 tab,
                                 /* sourceSelector= */ null,
                                 shouldReload,
-                                /* finalizeCallback= */ null));
+                                /* finalizeCallback= */ null,
+                                /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN));
 
         assertEquals(
                 tab,

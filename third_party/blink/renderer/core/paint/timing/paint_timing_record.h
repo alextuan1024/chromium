@@ -5,7 +5,6 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_TIMING_PAINT_TIMING_RECORD_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_TIMING_PAINT_TIMING_RECORD_H_
 
-#include <memory>
 #include <optional>
 #include <type_traits>
 
@@ -14,7 +13,6 @@
 #include "third_party/blink/renderer/core/paint/timing/effective_visual_size_result.h"
 #include "third_party/blink/renderer/core/paint/timing/lcp_objects.h"
 #include "third_party/blink/renderer/core/paint/timing/media_record_id.h"
-#include "third_party/blink/renderer/core/timing/performance_entry.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/member.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
@@ -60,15 +58,12 @@ class CORE_EXPORT PaintTimingRecord
 
   const gfx::RectF& RootVisualRect() const { return root_visual_rect_; }
 
-  bool HasPaintTime() const { return !paint_time_.is_null(); }
-  base::TimeTicks PaintTime() const { return paint_time_; }
-  void SetPaintTime(base::TimeTicks paint_time,
-                    const DOMPaintTimingInfo& info) {
-    paint_time_ = paint_time;
-    paint_timing_info_ = info;
-  }
-  const DOMPaintTimingInfo& PaintTimingInfo() const {
-    return paint_timing_info_;
+  // Returns the element timing intersection rect, see
+  // element_timing_utils::ComputeIntersectionRect(). Image records set it when
+  // queued for reporting, and only once a container root exists.
+  const gfx::RectF& IntersectionRect() const { return intersection_rect_; }
+  void SetIntersectionRect(const gfx::RectF& rect) {
+    intersection_rect_ = rect;
   }
 
   SoftNavigationContext* GetSoftNavigationContext() const {
@@ -112,9 +107,8 @@ class CORE_EXPORT PaintTimingRecord
   const Member<Node> node_;
   const WeakMember<LayoutObject> node_layout_object_;
   const gfx::RectF root_visual_rect_;
+  gfx::RectF intersection_rect_;
   bool is_needed_for_lcp_ = false;
-  base::TimeTicks paint_time_;
-  DOMPaintTimingInfo paint_timing_info_;
   Member<SoftNavigationContext> soft_navigation_context_;
   // LCP rect information, only populated when tracing is enabled.
   std::optional<LCPRectInfo> lcp_rect_info_;
@@ -124,7 +118,7 @@ class CORE_EXPORT TextRecord final : public PaintTimingRecord {
  public:
   TextRecord(Node* node,
              uint64_t new_recorded_size,
-             const gfx::RectF& element_timing_rect,
+             const gfx::RectF& intersection_rect,
              const gfx::Rect& frame_visual_rect,
              const gfx::RectF& root_visual_rect);
 
@@ -133,9 +127,6 @@ class CORE_EXPORT TextRecord final : public PaintTimingRecord {
     return effective_visual_size_;
   }
 
-  // See element_timing_utils::ComputeIntersectionRect().
-  const gfx::RectF& ElementTimingRect() const { return element_timing_rect_; }
-
   bool WasPreviouslyReported() const { return was_previously_reported_; }
   void SetWasPreviouslyReported(bool value) {
     was_previously_reported_ = value;
@@ -143,7 +134,6 @@ class CORE_EXPORT TextRecord final : public PaintTimingRecord {
 
  private:
   const uint64_t effective_visual_size_;
-  const gfx::RectF element_timing_rect_;
   bool was_previously_reported_ = false;
 };
 

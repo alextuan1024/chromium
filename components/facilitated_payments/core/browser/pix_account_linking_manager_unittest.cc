@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
@@ -98,7 +99,7 @@ class PixAccountLinkingManagerTest : public testing::Test {
             GetDetailsForCreatePaymentInstrument(
                 testing::_, testing::_, testing::_, testing::_, testing::_))
         .WillByDefault([](long, const std::vector<uint8_t>&, base::DictValue,
-                          auto callback, const std::string&) {
+                          auto callback, const base::i18n::LanguageTag&) {
           std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                       PaymentsRpcResult::kSuccess,
                                   true, std::vector<uint8_t>{1, 2, 3});
@@ -141,7 +142,7 @@ class PixAccountLinkingManagerTest : public testing::Test {
   std::unique_ptr<autofill::TestPaymentsDataManager> payments_data_manager_;
   const url::Origin kPixPaymentPageOrigin =
       url::Origin::Create(GURL("https://example.com"));
-  const base::TimeDelta kShowPromptDelay = base::Seconds(3);
+  const base::TimeDelta kShowPromptDelay = base::Seconds(7);
   std::unique_ptr<autofill::TestStrikeDatabase> test_strike_database_;
 
  private:
@@ -163,7 +164,7 @@ TEST_F(PixAccountLinkingManagerTest, SuccessPathShowsPrompt) {
   // Expect the prompt to be shown then.
   EXPECT_CALL(client(), ShowPixAccountLinkingPrompt(0, testing::_, testing::_));
 
-  // Fast-forward time by 3 seconds to trigger the delayed task.
+  // Fast-forward time by 7 seconds to trigger the delayed task.
   task_environment_.FastForwardBy(kShowPromptDelay);
 }
 
@@ -180,7 +181,7 @@ TEST_F(PixAccountLinkingManagerTest,
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([&pending_rpc_callback](long, const std::vector<uint8_t>&,
                                         base::DictValue, auto callback,
-                                        const std::string&) {
+                                        const base::i18n::LanguageTag&) {
         pending_rpc_callback = std::move(callback);
         return base::StrongAlias<autofill::payments::RequestIdTag,
                                  std::string>();
@@ -195,7 +196,7 @@ TEST_F(PixAccountLinkingManagerTest,
   task_environment_.FastForwardBy(kShowPromptDelay);
 
   // Now backend response completes with success (and action token {1, 2, 3}).
-  // The prompt should be shown immediately because the 3s delay has already
+  // The prompt should be shown immediately because the 7s delay has already
   // passed.
   EXPECT_CALL(client(), ShowPixAccountLinkingPrompt(0, testing::_, testing::_));
   std::move(pending_rpc_callback)
@@ -232,21 +233,21 @@ TEST_F(PixAccountLinkingManagerTest,
 TEST_F(PixAccountLinkingManagerTest, CustomDelayShowsPrompt) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeatureWithParameters(
-      kEnablePixAccountLinkingNative, {{"trigger_delay_seconds", "7"}});
+      kEnablePixAccountLinkingNative, {{"trigger_delay_seconds", "10"}});
 
   // The prompt should not be shown synchronously.
   EXPECT_CALL(client(), ShowPixAccountLinkingPrompt).Times(0);
   manager()->MaybeShowPixAccountLinkingPrompt(kPixPaymentPageOrigin);
 
-  // Fast-forward time by 3 seconds (default delay). The prompt should NOT be
+  // Fast-forward time by 7 seconds (default delay). The prompt should NOT be
   // shown yet.
-  task_environment_.FastForwardBy(base::Seconds(3));
+  task_environment_.FastForwardBy(base::Seconds(7));
 
   // Expect the prompt to be shown then.
   EXPECT_CALL(client(), ShowPixAccountLinkingPrompt(0, testing::_, testing::_));
 
-  // Fast-forward time by another 4 seconds to reach 7 seconds.
-  task_environment_.FastForwardBy(base::Seconds(4));
+  // Fast-forward time by another 3 seconds to reach 10 seconds.
+  task_environment_.FastForwardBy(base::Seconds(3));
 }
 
 TEST_F(PixAccountLinkingManagerTest, ClientTokenNotAvailable_PromptNotShown) {
@@ -283,7 +284,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(0, testing::_, testing::_,
                                                    testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 /*is_eligible=*/true, std::vector<uint8_t>{});
@@ -318,7 +319,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 false, std::vector<uint8_t>{});
@@ -417,7 +418,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 /*is_eligible=*/true, std::vector<uint8_t>{});
@@ -656,7 +657,7 @@ TEST_F(PixAccountLinkingManagerTest,
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([&pending_rpc_callback](long, const std::vector<uint8_t>&,
                                         base::DictValue, auto callback,
-                                        const std::string&) {
+                                        const base::i18n::LanguageTag&) {
         pending_rpc_callback = std::move(callback);
         return base::StrongAlias<autofill::payments::RequestIdTag,
                                  std::string>();
@@ -690,7 +691,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 false, std::vector<uint8_t>{});
@@ -713,7 +714,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(
             autofill::payments::PaymentsAutofillClient::PaymentsRpcResult::
                 kSuccess,
@@ -881,7 +882,7 @@ TEST_F(PixAccountLinkingManagerTest,
               GetDetailsForCreatePaymentInstrument(
                   testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 /*is_eligible=*/true,
@@ -1022,19 +1023,16 @@ TEST_F(PixAccountLinkingManagerTest, DoOnClientTokenReceived) {
   EXPECT_CALL(
       *payments_network_interface(),
       GetDetailsForCreatePaymentInstrument(testing::_, expected_token,
-                                           testing::_, testing::_,
-                                           testing::_))
+                                           testing::_, testing::_, testing::_))
       .WillOnce([&expected_payload](long, const std::vector<uint8_t>&,
                                     base::DictValue payload, auto,
-                                    const std::string&) {
+                                    const base::i18n::LanguageTag&) {
         EXPECT_EQ(payload, expected_payload);
         return base::StrongAlias<autofill::payments::RequestIdTag,
                                  std::string>();
       });
 
   test_api().DoOnClientTokenReceived(expected_token);
-
-  EXPECT_EQ(test_api().client_token(), expected_token);
 }
 
 TEST_F(PixAccountLinkingManagerTest, DoOnAccountLinkingResult_Success) {
@@ -1081,11 +1079,10 @@ TEST_F(PixAccountLinkingManagerTest, DoOnAccountLinkingResult_Canceled) {
   base::HistogramTester histogram_tester;
 
   EXPECT_CALL(*payments_network_interface(),
-              GetDetailsForCreatePaymentInstrument(testing::_, testing::_,
-                                                   testing::_, testing::_,
-                                                   testing::_))
+              GetDetailsForCreatePaymentInstrument(
+                  testing::_, testing::_, testing::_, testing::_, testing::_))
       .WillOnce([](long, const std::vector<uint8_t>&, base::DictValue,
-                   auto callback, const std::string&) {
+                   auto callback, const base::i18n::LanguageTag&) {
         std::move(callback).Run(autofill::payments::PaymentsAutofillClient::
                                     PaymentsRpcResult::kSuccess,
                                 /*is_eligible=*/true,

@@ -38,14 +38,14 @@ class PolicyProvider : public ObservableProvider {
   ~PolicyProvider() override;
   static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
 
-  // Parses a list of JSON-encoded `{pattern, filter}` strings (from the
-  // `AutoSelectCertificateForUrls` or
-  // `DeviceLoginScreenAutoSelectCertificateForUrls` policies) and appends
-  // `ContentSettingsType::AUTO_SELECT_CERTIFICATE` entries to `value_map`.
-  // Callers should clear existing `AUTO_SELECT_CERTIFICATE` entries from
-  // `value_map` first (or pass a fresh map) if they want to replace them.
+  // Populates `value_map` with `ContentSettingsType::AUTO_SELECT_CERTIFICATE`
+  // entries from `rule_list`, where each element must be a `base::DictValue`
+  // with `{ "pattern": <string>, "filter": <dict> }`. Non-dict entries,
+  // entries with invalid patterns, and entries missing a valid `filter`
+  // dictionary are ignored. Appends to `value_map`; callers should clear
+  // existing entries first (or pass a fresh map) if they want to replace them.
   static void PopulateAutoSelectCertificateSettings(
-      const base::ListValue& pref_list,
+      const base::ListValue& rule_list,
       OriginValueMap& value_map) EXCLUSIVE_LOCKS_REQUIRED(value_map.GetLock());
 
   // ProviderInterface implementations.

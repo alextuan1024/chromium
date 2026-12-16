@@ -455,6 +455,31 @@ TEST_P(WaylandClipboardTest, ReadFromClipboardUppercaseUtf8Charset) {
   EXPECT_EQ("utf8_text", text);
 }
 
+// Regression test for crbug.com/595851851. When a source offers the UTF-8
+// text type in both spellings, the canonical lower-case one is read, even if
+// it is offered last.
+TEST_P(WaylandClipboardTest, ReadFromClipboardPrefersExactUtf8Charset) {
+  PostToServerAndWait([buffer = WhichBufferToUse()](
+                          wl::TestWaylandServerThread* server) {
+    auto* data_offer = GetSelectionDevice(server, buffer)->OnDataOffer();
+    data_offer->OnOffer("text/plain;charset=UTF-8", ToClipboardData(""));
+    data_offer->OnOffer(kMimeTypeUtf8PlainText, ToClipboardData("utf8_text"));
+    GetSelectionDevice(server, buffer)->OnSelection(data_offer);
+  });
+
+  std::string text;
+  base::MockCallback<PlatformClipboard::RequestDataClosure> callback;
+  EXPECT_CALL(callback, Run(_)).WillOnce([&text](PlatformClipboard::Data data) {
+    ASSERT_TRUE(data);
+    text = std::string(base::as_string_view(*data));
+  });
+
+  clipboard_->RequestClipboardData(WhichBufferToUse(), kMimeTypePlainText,
+                                   callback.Get());
+  WaitForClipboardTasks();
+  EXPECT_EQ("utf8_text", text);
+}
+
 TEST_P(WaylandClipboardTest, ReadFromClipboardWithoutOffer) {
   // When no data offer is advertised and client requests clipboard data from
   // the server, the response callback should be gracefully called with null
@@ -701,6 +726,77 @@ TEST_P(CopyPasteOnlyClipboardTest, DISABLED_OverlappingReadRequests) {
   WaitForClipboardTasks();
   EXPECT_EQ("html", html);
   EXPECT_EQ("text", text);
+}
+
+// Regression test for crbug.com/595861360.
+TEST_P(CopyPasteOnlyClipboardTest, ConsecutiveDataOffersReplaceStaleOffer) {
+  uint32_t stale_offer_id = 0;
+  uint32_t active_offer_id = 0;
+  PostToServerAndWait(
+      [&stale_offer_id, &active_offer_id](wl::TestWaylandServerThread* server) {
+        auto* data_device = server->data_device_manager()->data_device();
+        auto* stale_offer = data_device->OnDataOffer();
+        stale_offer_id = wl_resource_get_id(stale_offer->resource());
+        stale_offer->OnOffer(kMimeTypePlainText, ToClipboardData("stale"));
+
+        auto* active_offer = data_device->OnDataOffer();
+        active_offer_id = wl_resource_get_id(active_offer->resource());
+        active_offer->OnOffer(kMimeTypeUtf8PlainText,
+                              ToClipboardData(kSampleClipboardText));
+        data_device->OnSelection(active_offer);
+      });
+
+  PostToServerAndWait([stale_offer_id,
+                       active_offer_id](wl::TestWaylandServerThread* server) {
+    EXPECT_EQ(nullptr, server->GetObject<wl::TestDataOffer>(stale_offer_id));
+    EXPECT_NE(nullptr, server->GetObject<wl::TestDataOffer>(active_offer_id));
+  });
+
+  std::string text;
+  base::MockCallback<PlatformClipboard::RequestDataClosure> callback;
+  EXPECT_CALL(callback, Run(_)).WillOnce([&text](PlatformClipboard::Data data) {
+    ASSERT_TRUE(data);
+    text = std::string(base::as_string_view(*data));
+  });
+  clipboard_->RequestClipboardData(ClipboardBuffer::kCopyPaste,
+                                   kMimeTypeUtf8PlainText, callback.Get());
+  WaitForClipboardTasks();
+  EXPECT_EQ(kSampleClipboardText, text);
+}
+
+// Regression test for crbug.com/595861360.
+TEST_P(CopyPasteOnlyClipboardTest, NullSelectionAndEnterDropPendingOffer) {
+  uint32_t stale_selection_offer_id = 0;
+  PostToServerAndWait(
+      [&stale_selection_offer_id](wl::TestWaylandServerThread* server) {
+        auto* data_device = server->data_device_manager()->data_device();
+        auto* stale_offer = data_device->OnDataOffer();
+        stale_selection_offer_id = wl_resource_get_id(stale_offer->resource());
+        data_device->OnSelection(nullptr);
+      });
+  PostToServerAndWait([stale_selection_offer_id](
+                          wl::TestWaylandServerThread* server) {
+    EXPECT_EQ(nullptr,
+              server->GetObject<wl::TestDataOffer>(stale_selection_offer_id));
+  });
+
+  uint32_t stale_enter_offer_id = 0;
+  PostToServerAndWait([&stale_enter_offer_id,
+                       surface_id = window_->root_surface()->get_surface_id()](
+                          wl::TestWaylandServerThread* server) {
+    auto* data_device = server->data_device_manager()->data_device();
+    auto* surface = server->GetObject<wl::MockSurface>(surface_id)->resource();
+    auto* stale_offer = data_device->OnDataOffer();
+    stale_enter_offer_id = wl_resource_get_id(stale_offer->resource());
+    data_device->OnEnter(server->GetNextSerial(), surface, 0, 0, nullptr);
+    // A null enter without a pending offer must also be ignored cleanly.
+    data_device->OnEnter(server->GetNextSerial(), surface, 0, 0, nullptr);
+  });
+  PostToServerAndWait(
+      [stale_enter_offer_id](wl::TestWaylandServerThread* server) {
+        EXPECT_EQ(nullptr,
+                  server->GetObject<wl::TestDataOffer>(stale_enter_offer_id));
+      });
 }
 
 INSTANTIATE_TEST_SUITE_P(

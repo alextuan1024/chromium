@@ -384,7 +384,7 @@ enum class AccessPoint : int {
   kGeminiExternalAppStoreEvent = 113,
   // Sign-in promo card shown on the Password Manager page. Desktop only.
   kPasswordManagerCard = 114,
-  // Triggered by an enterprise proxy authentication challenge. iOS only.
+  // Triggered by an enterprise proxy authentication challenge. iOS and Android.
   kEnterpriseProxy = 115,
   // Triggered from the "Sync history to see other device tabs" item in the
   // "Other device tabs" app menu. Desktop only.
@@ -394,10 +394,15 @@ enum class AccessPoint : int {
   // Triggered from the temporary account switching row in the Profile Menu.
   // Desktop only.
   kProfileMenuSwitchAccount = 118,
+  // Triggered when entering the Gemini flow from the Magic Stack Chrome Tip
+  // card. iOS only.
+  kGeminiMagicStackTip = 119,
+  // Triggered when a signed-out user starts a TTC session. Android only.
+  kTtcEntryPoint = 120,
   // Add values above this line with a corresponding label to the
   // "SigninAccessPoint" enum in
   // tools/metrics/histograms/metadata/signin/enums.xml.
-  kMaxValue = kProfileMenuSwitchAccount,  // This must be last.
+  kMaxValue = kTtcEntryPoint,  // This must be last.
 };
 // LINT.ThenChange(/tools/metrics/histograms/metadata/signin/enums.xml)
 
@@ -543,6 +548,55 @@ enum class AccountReconcilorState {
   // Always the last enumerated type.
   kMaxValue = kInactive,
 };
+
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+// Enum values used for `Signin.ProcessMirrorHeaders.LoadingDialog.Status`.
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// GENERATED_JAVA_ENUM_PACKAGE: org.chromium.components.signin.metrics
+// LINT.IfChange(WebSigninLoadingDialogStatus)
+enum class WebSigninLoadingDialogStatus {
+  kNotShown = 0,
+  kShown = 1,
+  kDismissedByUser = 2,
+  kMaxValue = kDismissedByUser,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/signin/enums.xml:WebSigninLoadingDialogStatus)
+
+// Enum values used for `Signin.ProcessMirrorHeaders.WaitOutcome`.
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// GENERATED_JAVA_ENUM_PACKAGE: org.chromium.components.signin.metrics
+// LINT.IfChange(WebSigninWaitOutcome)
+enum class WebSigninWaitOutcome {
+  kCompletedWithoutDialog = 0,
+  kCompletedWithDialog = 1,
+  kAbortedWithoutDialog = 2,
+  kAbortedWithDialogCancelButton = 3,
+  kAbortedWithDialogTouchOutside = 4,
+  kAbortedWithDialogOther = 5,
+  kAuthErrorWithoutDialog = 6,
+  kAuthErrorWithDialog = 7,
+  kOtherErrorWithoutDialog = 8,
+  kOtherErrorWithDialog = 9,
+  kMaxValue = kOtherErrorWithDialog,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/signin/enums.xml:WebSigninWaitOutcome)
+
+// Outcome categories used as histogram suffixes for
+// `Signin.ProcessMirrorHeaders.LoadingDuration.*`. Not persisted directly as an
+// enum histogram.
+// GENERATED_JAVA_ENUM_PACKAGE: org.chromium.components.signin.metrics
+enum class WebSigninLoadingDurationResult {
+  kSuccess = 0,
+  kAuthError = 1,
+  kOtherError = 2,
+  kAborted = 3,
+  kMaxValue = kAborted,
+};
+#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 
 // This is the relationship between the account used to sign into chrome, and
 // the account(s) used to sign into the content area/cookie jar. This enum
@@ -713,14 +767,6 @@ enum class SigninFunnelEvent {
 // LINT.ThenChange(//tools/metrics/histograms/metadata/signin/enums.xml:SigninFunnelEvent)
 
 #if BUILDFLAG(IS_IOS)
-// The reason an alert dialog is shown when the user is about to sign out.
-enum class SignoutDataLossAlertReason : int {
-  // The user has unsynced data that will be lost on signout.
-  kSignoutWithUnsyncedData = 0,
-  // A managed user is signing out and the data will be cleared from the device.
-  kSignoutWithClearDataForManagedUser = 1,
-};
-
 // Values of Signin.AccountType histogram. This histogram records if the user
 // uses a gmail account or a managed account when signing in.
 // These values are persisted to logs. Entries should not be renumbered and
@@ -881,12 +927,6 @@ void RecordRefreshTokenUpdatedFromSource(bool refresh_token_is_valid,
 void RecordRefreshTokenRevokedFromSource(SourceForRefreshTokenOperation source);
 
 #if BUILDFLAG(IS_IOS)
-// Records whether the user choose to "Sign Out" or "Cancel" when an alert for
-// data loss is displayed.
-void RecordSignoutConfirmationFromDataLossAlert(
-    SignoutDataLossAlertReason reason,
-    bool signout_confirmed);
-
 // Records the progression of the reauthentication flow that was started within
 // the sign-in flow designated by `access_point`. `event` is converted into a
 // suffix for `Signin.Reauth.InSigninFlow` histogram family.
@@ -905,14 +945,11 @@ void RecordReauthFlowEventInExplicitFlow(ReauthAccessPoint access_point,
 void RecordOpenTabCountOnSignin(signin::ConsentLevel consent_level,
                                 size_t tabs_count);
 
-// Records the history opt-in state, at the moment of signin or turning on sync.
-// For `ConsentLevel::kSync` users, this is true by default. Conversely, for
-// `ConsentLevel::kSignin` users, it's false by default, unless the same user
-// was previously signed in and has opted in then. Note that, depending on the
-// signin entry point and other conditions, the user may be presented with a
-// history opt-in right after this is recorded.
+// Records the history opt-in state at the moment of signin. This is false by
+// default, unless the same user was previously signed in and has opted in then.
+// Note that, depending on the signin entry point and other conditions, the user
+// may be presented with a history opt-in right after this is recorded.
 void RecordHistoryOptInStateOnSignin(signin_metrics::AccessPoint access_point,
-                                     signin::ConsentLevel consent_level,
                                      bool opted_in);
 
 // -----------------------------------------------------------------------------
@@ -929,6 +966,19 @@ void RecordSigninImpressionUserActionForAccessPoint(AccessPoint access_point);
 // Records |Signin.AccountConsistencyPromoAction.{PromoEvent}| histogram.
 void RecordConsistencyPromoUserAction(AccountConsistencyPromoAction action,
                                       AccessPoint access_point);
+
+// Records whether the web sign-in loading dialog was shown or dismissed in
+// `Signin.ProcessMirrorHeaders.LoadingDialog.Status`.
+void RecordWebSigninLoadingDialogStatus(WebSigninLoadingDialogStatus status);
+
+// Records the outcome of waiting for Gaia cookies after web sign-in in
+// `Signin.ProcessMirrorHeaders.WaitOutcome`.
+void RecordWebSigninWaitOutcome(WebSigninWaitOutcome outcome);
+
+// Records the duration of waiting for Gaia cookies after web sign-in in
+// `Signin.ProcessMirrorHeaders.LoadingDuration.*`.
+void RecordWebSigninLoadingDuration(WebSigninLoadingDurationResult result,
+                                    base::TimeDelta duration);
 #endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 
 }  // namespace signin_metrics

@@ -98,10 +98,18 @@ class AccountPreviewDataServiceImpl : public AccountPreviewDataService,
       const override;
   std::optional<AccountPreviewPreference> GetPreferredAccountForSwitching()
       const override;
+  void GetPreferredAccountForSwitchingWhenReady(
+      base::OnceCallback<void(std::optional<AccountPreviewPreference>)>
+          callback,
+      base::TimeDelta timeout) override;
   void GetPreviewPreferenceForAccount(
       const GaiaId& gaia_id,
       base::OnceCallback<void(std::optional<AccountPreviewPreference>)>
           callback) override;
+  void GetPreviewDataForAccount(
+      const GaiaId& gaia_id,
+      base::OnceCallback<void(std::optional<AccountPreviewData>)> callback)
+      override;
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
   void GetPreferredAccountForSigninAsync(
       base::OnceCallback<void(std::optional<AccountPreviewPreference>)>
@@ -147,6 +155,7 @@ class AccountPreviewDataServiceImpl : public AccountPreviewDataService,
 
  private:
   bool IsRateLimited() const;
+  bool IsBatchFetchInProgress() const;
   void RefreshAllAccountPreviewData();
   void EnsureAllAccountsFetched(FetchTriggerCause cause);
   void FetchAccountPreviewData(const GaiaId& gaia_id);
@@ -163,14 +172,29 @@ class AccountPreviewDataServiceImpl : public AccountPreviewDataService,
   void OnAllFetchesCompleted(bool should_reset_periodic_timer);
   void OnAllAccountsFetchCanceled();
   void FinalizeAllAccountsFetch(bool fetch_completed);
+  bool IsSigninAllowed() const;
   void OnSigninAllowedPrefChanged();
   void CreateAndStartRepeatingTimer();
   void ResetTimer();
   std::vector<AccountPreviewHeuristicContext> GetHeuristicContexts() const;
-  void ComputeAndStorePreferredAccount(
+  AccountPreviewSelectionResult ComputeAndStorePreferredAccount(
       base::span<const AccountPreviewHeuristicContext> contexts);
-  void ComputeAndStoreSwitchingAccount(
+  AccountSwitchingSelectionResult ComputeAndStoreSwitchingAccount(
       base::span<const AccountPreviewHeuristicContext> contexts);
+
+  // Records blessed account status for a newly set primary account. Must run
+  // before the preferred account is recomputed.
+  void MaybeRecordBlessedAccountStatus(
+      const PrimaryAccountChangeEvent& event_details);
+
+  std::optional<CoreAccountId> GetValidAccountIdForSingleRequest(
+      const GaiaId& gaia_id) const;
+  std::optional<AccountPreviewPreference>
+  FindMatchingStoredPreviewPreferenceForAccount(const GaiaId& gaia_id) const;
+  void EnqueueSinglePreviewDataRequest(
+      const CoreAccountId& account_id,
+      const GaiaId& gaia_id,
+      base::OnceCallback<void(std::optional<AccountPreviewData>)> callback);
 
   void NotifyBatchBarrierOnFetchCompleted(const GaiaId& gaia_id);
   void MaybeNotifySinglePendingRequests(const GaiaId& gaia_id);
@@ -230,11 +254,11 @@ class AccountPreviewDataServiceImpl : public AccountPreviewDataService,
                       GaiaId::Hash>
       active_fetchers_;
   // Used to track single account requests - originating from
-  // `GetPreviewPreferenceForAccount()`.
-  absl::flat_hash_map<GaiaId,
-                      std::vector<base::OnceCallback<void(
-                          std::optional<AccountPreviewPreference>)>>,
-                      GaiaId::Hash>
+  // `GetPreviewDataForAccount()` or `GetPreviewPreferenceForAccount()`.
+  absl::flat_hash_map<
+      GaiaId,
+      std::vector<base::OnceCallback<void(std::optional<AccountPreviewData>)>>,
+      GaiaId::Hash>
       single_pending_requests_;
   // Used to track batch requests - originating from any source that requires
   // to compute the overall preferred account.
@@ -250,20 +274,34 @@ class AccountPreviewDataServiceImpl : public AccountPreviewDataService,
   bool waiting_for_primary_account_token_ = false;
 
   PrefChangeRegistrar pref_change_registrar_;
+#if BUILDFLAG(IS_IOS)
+  PrefChangeRegistrar local_state_pref_change_registrar_;
+#endif
   base::ScopedObservation<IdentityManager, IdentityManager::Observer>
       identity_manager_observation_{this};
 
+  struct PendingPreferenceRequest;
+
+  void OnPendingSwitchingAccountRequestTimedOut(
+      PendingPreferenceRequest* request);
+  void ResolvePendingSwitchingAccountRequests(
+      std::optional<AccountPreviewPreference> preference);
+  // Requests originating from `GetPreferredAccountForSwitchingWhenReady()` that
+  // wait for an in-flight batch fetch to finish computing the switching
+  // account.
+  std::vector<std::unique_ptr<PendingPreferenceRequest>>
+      pending_switching_account_requests_;
+
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
-  struct PendingPreferredAccountRequest;
   // Called when a preferred account request times out.
   void OnPendingPreferredAccountRequestTimedOut(
-      PendingPreferredAccountRequest* request);
+      PendingPreferenceRequest* request);
   void ResolvePendingPreferredAccountRequests(
       std::optional<AccountPreviewPreference> preference,
       AsyncPreferredAccountResult result);
   // Requests originating from `GetPreferredAccountForSigninAsync()` that
   // wait for the preferred account computation to complete.
-  std::vector<std::unique_ptr<PendingPreferredAccountRequest>>
+  std::vector<std::unique_ptr<PendingPreferenceRequest>>
       pending_preferred_account_requests_;
 #endif
 

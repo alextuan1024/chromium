@@ -126,6 +126,7 @@
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/command_line.h"
@@ -140,6 +141,7 @@
 #include "base/metrics/histogram_macros_local.h"
 #include "base/metrics/histogram_samples.h"
 #include "base/metrics/persistent_histogram_allocator.h"
+#include "base/metrics/persistent_memory_allocator.h"
 #include "base/metrics/statistics_recorder.h"
 #include "base/metrics/user_metrics.h"
 #include "base/process/process_handle.h"
@@ -339,8 +341,7 @@ MetricsService::MetricsService(MetricsStateManager* state_manager,
       recording_state_(UNSET),
       test_mode_active_(false),
       state_(CONSTRUCTED),
-      idle_since_last_transmission_(false),
-      session_id_(-1) {
+      idle_since_last_transmission_(false) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(state_manager_);
   DCHECK(client_);
@@ -485,7 +486,23 @@ int MetricsService::GetLowEntropySource() {
 
 void MetricsService::Purge() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  ++recording_generation_;
   reporting_service_.metrics_log_store()->Purge();
+  if (state_ >= INITIALIZED) {
+    delegating_provider_.OnClientStateCleared();
+  }
+}
+
+// static
+void MetricsService::ClearLogRecordAndSessionIdPrefs(PrefService* local_state) {
+  local_state->ClearPref(prefs::kMetricsLogRecordId);
+  local_state->ClearPref(prefs::kMetricsLogFinalizedRecordId);
+  local_state->ClearPref(prefs::kMetricsSessionID);
+}
+
+void MetricsService::ClearLogRecordAndSessionIdPrefs() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  ClearLogRecordAndSessionIdPrefs(local_state_);
 }
 
 int MetricsService::GetOldLowEntropySource() {
@@ -511,8 +528,40 @@ void MetricsService::EnableRecording() {
   state_manager_->ForceClientIdCreation();
   client_->SetMetricsClientId(state_manager_->client_id());
 
+  // If `kMetricsSessionID` was cleared (for example after an opt-out earlier in
+  // this session), re-initialize it to 0 before opening a new log so the fresh
+  // recording session does not carry over the prior counter.
+  const bool session_id_reset =
+      local_state_->GetInteger(prefs::kMetricsSessionID) < 0;
+  if (session_id_reset) {
+    local_state_->SetInteger(prefs::kMetricsSessionID, 0);
+  }
+
+  // If recording was disabled while `IsTooEarlyToCloseLog()` was true,
+  // `current_log_` may still be open with a prior client ID or pre-reset
+  // session/record IDs (for example after opting out and opting back in during
+  // the same session). Discard it so a fresh log is opened under the current
+  // client ID, birth-year offset, and reset counters.
+  if (current_log_ &&
+      (session_id_reset || current_log_->uma_proto()->client_id() !=
+                               MetricsLog::Hash(state_manager_->client_id()))) {
+    current_log_.reset();
+  }
+
   if (!current_log_) {
     OpenNewLog();
+  }
+
+  // If recording is being re-enabled after an opt-out earlier in the session,
+  // PrepareProviderMetricsTask() stopped rescheduling itself while inactive.
+  // Restart it here so independent logs can be collected again.
+  if (state_ > INITIALIZED && !provider_metrics_task_scheduled_) {
+    provider_metrics_task_scheduled_ = true;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&MetricsService::PrepareProviderMetricsTask,
+                       self_ptr_factory_.GetWeakPtr()),
+        2 * GetInitializationDelay());
   }
 
   delegating_provider_.OnRecordingEnabled();
@@ -536,6 +585,7 @@ void MetricsService::DisableRecording() {
   if (recording_state_ == INACTIVE)
     return;
   recording_state_ = INACTIVE;
+  ++recording_generation_;
 
   base::RemoveActionCallback(action_callback_);
 
@@ -836,13 +886,18 @@ void MetricsService::UpdateCurrentUserMetricsChoice(bool user_choice) {
 }
 
 void MetricsService::ResetClientId() {
-  // Pref must be cleared in order for ForceClientIdCreation to generate a new
-  // client ID.
-  local_state_->ClearPref(prefs::kMetricsClientID);
-  local_state_->ClearPref(prefs::kMetricsLogFinalizedRecordId);
-  local_state_->ClearPref(prefs::kMetricsLogRecordId);
-  state_manager_->ForceClientIdCreation();
+  // Discard any open log bound to the prior client ID before resetting, so
+  // clearing demographics suppression and rolling a fresh offset cannot attach
+  // the new offset to a log stamped with the old client ID.
+  current_log_.reset();
+  ClearLogRecordAndSessionIdPrefs();
+  state_manager_->ResetClientId();
   client_->SetMetricsClientId(state_manager_->client_id());
+  if (recording_active()) {
+    local_state_->SetInteger(prefs::kMetricsSessionID, 0);
+    OpenNewLog(/*call_providers=*/!pending_ongoing_log_);
+    RecordCurrentEnvironment(current_log_.get(), /*complete=*/false);
+  }
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -896,8 +951,6 @@ void MetricsService::InitializeMetricsState() {
     version_changed = true;
   }
 
-  session_id_ = local_state_->GetInteger(prefs::kMetricsSessionID);
-
   StabilityMetricsProvider& provider = *stability_metrics_provider_;
   const bool was_last_shutdown_clean = WasLastShutdownClean();
   if (!was_last_shutdown_clean) {
@@ -946,8 +999,9 @@ void MetricsService::InitializeMetricsState() {
   }
 
   // Update session ID.
-  ++session_id_;
-  local_state_->SetInteger(prefs::kMetricsSessionID, session_id_);
+  local_state_->SetInteger(
+      prefs::kMetricsSessionID,
+      local_state_->GetInteger(prefs::kMetricsSessionID) + 1);
 
   // Notify stability metrics providers about the launch.
   provider.LogLaunch();
@@ -989,6 +1043,7 @@ void MetricsService::OpenNewLog(bool call_providers) {
                        self_ptr_factory_.GetWeakPtr()),
         initialization_delay);
 
+    provider_metrics_task_scheduled_ = true;
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
         FROM_HERE,
         base::BindOnce(&MetricsService::PrepareProviderMetricsTask,
@@ -1114,7 +1169,13 @@ void MetricsService::CloseCurrentLog(
   // RecordIncrementalStabilityElements only exists on the derived
   // MetricsLog class.
   std::unique_ptr<MetricsLog> current_log(std::move(current_log_));
-  RecordCurrentEnvironment(current_log.get(), /*complete=*/true);
+  // Skip flushing the persistent system profile during shutdown to avoid
+  // contending with SnapshotDeltasAndFinalizeLog() on the main thread or
+  // stalling shutdown on slow storage.
+  const bool flush_persistent_system_profile =
+      reason != MetricsLogsEventManager::CreateReason::kServiceShutdown;
+  RecordCurrentEnvironment(current_log.get(), /*complete=*/true,
+                           flush_persistent_system_profile);
   current_log->AssignFinalizedRecordId(local_state_);
   current_log->RecordCurrentSessionData(&delegating_provider_, local_state_);
   current_log->SetLogCreationType(
@@ -1471,14 +1532,11 @@ void MetricsService::CheckForClonedInstall() {
   state_manager_->CheckForClonedInstall();
 }
 
-bool MetricsService::ShouldResetClientIdsOnClonedInstall() {
-  return state_manager_->ShouldResetClientIdsOnClonedInstall();
-}
-
 std::unique_ptr<MetricsLog> MetricsService::CreateLog(
     MetricsLog::LogType log_type) {
   auto new_metrics_log = std::make_unique<MetricsLog>(
-      state_manager_->client_id(), session_id_, log_type, client_);
+      state_manager_->client_id(),
+      local_state_->GetInteger(prefs::kMetricsSessionID), log_type, client_);
   new_metrics_log->AssignRecordId(local_state_);
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -1500,6 +1558,15 @@ void MetricsService::RemoveLogsObserver(
   logs_event_manager_.RemoveObserver(observer);
 }
 
+bool MetricsService::IsDebugDataAllowed() const {
+  return client_->IsMetricsDebugDataAllowed();
+}
+
+void MetricsService::NotifyLogsCleared() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  logs_event_manager_.NotifyLogsCleared();
+}
+
 void MetricsService::SetPersistentSystemProfile(
     const std::string& serialized_proto,
     bool complete) {
@@ -1518,50 +1585,85 @@ std::string MetricsService::RecordCurrentEnvironmentHelper(
   return recorder.SerializeAndRecordEnvironmentToPrefs(system_profile);
 }
 
-void MetricsService::RecordCurrentEnvironment(MetricsLog* log, bool complete) {
+void MetricsService::RecordCurrentEnvironment(
+    MetricsLog* log,
+    bool complete,
+    bool flush_persistent_system_profile) {
   DCHECK(client_);
   std::string serialized_proto =
       RecordCurrentEnvironmentHelper(log, local_state_, &delegating_provider_);
 
   SetPersistentSystemProfile(serialized_proto, complete);
-  client_->OnEnvironmentUpdate(&serialized_proto);
+
+  // Strip UMA client and session identifiers before exporting the system
+  // profile to crash reporting, while keeping them intact in `log`, prefs, and
+  // GlobalPersistentSystemProfile.
+  SystemProfileProto stripped_system_profile =
+      log->uma_proto()->system_profile();
+  MetricsLog::ClearUmaIdentifiers(&stripped_system_profile);
+  std::string stripped_serialized_proto;
+  if (stripped_system_profile.SerializeToString(&stripped_serialized_proto)) {
+    client_->OnEnvironmentUpdate(&stripped_serialized_proto);
+  }
 
   // The call to SetPersistentSystemProfile() above will have written the
-  // current system profile to persistent memory. Because it may span over
-  // multiple pages, it is possible that the system profile may become corrupted
-  // if only certain pages were flushed to disk. For example, say we overwrite
-  // the persistent memory's system profile with a newer one, and that it spans
-  // over two pages. Then, the OS flushes the second page, but not the first
-  // page. If the device is shut down unexpectedly, e.g. due to a power outage,
-  // then the first page will contain the beginning of the old system profile,
-  // while the second page will contain the ending of the new system profile,
-  // resulting in an unparsable system profile and rendering the whole file
-  // useless. So, manually schedule a flush every time we overwrite the system
-  // profile with a new one to ensure we don't ever get a corrupted one.
-  if (base::FeatureList::IsEnabled(
+  // current system profile into the persistent memory's active system-profile
+  // segment(s). Schedule a targeted flush of only those segment(s) rather than
+  // the entire allocator prefix so the system profile is persisted to disk
+  // without stalling on unrelated histogram pages.
+  if (flush_persistent_system_profile &&
+      base::FeatureList::IsEnabled(
           features::kFlushPersistentSystemProfileOnWrite)) {
-    base::ThreadPool::PostTask(
-        FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
-        base::BindOnce([]() {
-          if (auto* allocator = base::GlobalHistogramAllocator::Get()) {
-            // Ideally, we'd just call Flush() with the |sync| parameter set to
-            // false on the main thread, but Windows does not support async
-            // flushing, so do this synchronously on a background thread
-            // instead.
-            allocator->memory_allocator()->Flush(/*sync=*/true);
-          }
-        }));
+    if (base::PersistentHistogramAllocator* allocator =
+            base::GlobalHistogramAllocator::Get()) {
+      std::vector<base::PersistentMemoryAllocator::Reference> flush_refs =
+          GlobalPersistentSystemProfile::GetInstance()->GetFlushRefs(
+              allocator->memory_allocator());
+      if (!flush_refs.empty()) {
+        if (!persistent_system_profile_flush_task_runner_) {
+          persistent_system_profile_flush_task_runner_ =
+              base::ThreadPool::CreateSequencedTaskRunner(
+                  {base::TaskPriority::BEST_EFFORT, base::MayBlock(),
+                   // CONTINUE_ON_SHUTDOWN is safe because
+                   // GlobalHistogramAllocator is intentionally leaked for the
+                   // lifetime of the process, and avoids blocking shutdown on a
+                   // synchronous flush of the .pma file.
+                   base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN});
+        }
+        persistent_system_profile_flush_task_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](std::vector<base::PersistentMemoryAllocator::Reference>
+                       refs) {
+                  if (base::PersistentHistogramAllocator* global_allocator =
+                          base::GlobalHistogramAllocator::Get()) {
+                    // Ideally, we'd just call FlushBlock() with `sync` set to
+                    // false on the main thread, but Windows does not support
+                    // async flushing, so do this synchronously on a background
+                    // thread instead.
+                    base::PersistentMemoryAllocator* mem_allocator =
+                        global_allocator->memory_allocator();
+                    for (base::PersistentMemoryAllocator::Reference ref :
+                         refs) {
+                      mem_allocator->FlushBlock(ref, /*sync=*/true);
+                    }
+                  }
+                },
+                std::move(flush_refs)));
+      }
+    }
   }
 }
 
 void MetricsService::PrepareProviderMetricsLogDone(
+    uint64_t generation,
     std::unique_ptr<IndependentMetricsLoader> loader,
     bool success) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(independent_loader_active_);
   DCHECK(loader);
 
-  if (success) {
+  if (success && recording_active() && generation == recording_generation_) {
     // If not already done, finalize the log that was created independently by
     // the metrics provider.
     if (!loader->HasFinalizedLog()) {
@@ -1581,6 +1683,10 @@ void MetricsService::PrepareProviderMetricsLogDone(
 
 bool MetricsService::PrepareProviderMetricsLog() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  if (!recording_active()) {
+    return false;
+  }
 
   // If something is still pending, stop now and indicate that there is
   // still work to do.
@@ -1612,7 +1718,8 @@ bool MetricsService::PrepareProviderMetricsLog() {
       IndependentMetricsLoader* loader_ptr = loader.get();
       loader_ptr->Run(
           base::BindOnce(&MetricsService::PrepareProviderMetricsLogDone,
-                         self_ptr_factory_.GetWeakPtr(), std::move(loader)),
+                         self_ptr_factory_.GetWeakPtr(), recording_generation_,
+                         std::move(loader)),
           provider.get());
 
       // Something was found so there may still be more work to do.
@@ -1626,8 +1733,13 @@ bool MetricsService::PrepareProviderMetricsLog() {
 
 void MetricsService::PrepareProviderMetricsTask() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  provider_metrics_task_scheduled_ = false;
+  if (!recording_active()) {
+    return;
+  }
   bool found = PrepareProviderMetricsLog();
   base::TimeDelta next_check = found ? base::Seconds(5) : base::Minutes(15);
+  provider_metrics_task_scheduled_ = true;
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(&MetricsService::PrepareProviderMetricsTask,

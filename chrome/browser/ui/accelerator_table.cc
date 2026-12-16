@@ -100,6 +100,8 @@ constexpr AcceleratorMapping kAcceleratorMap[] = {
     {ui::VKEY_NUMPAD8, ui::EF_PLATFORM_ACCELERATOR, IDC_SELECT_TAB_7},
     {ui::VKEY_B, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
      IDC_SHOW_BOOKMARK_BAR},
+    {ui::VKEY_L, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
+     IDC_TOGGLE_VERTICAL_TABS_COLLAPSE},
     {ui::VKEY_OEM_MINUS, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_MINUS},
     {ui::VKEY_SUBTRACT, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_MINUS},
     {ui::VKEY_0, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_NORMAL},
@@ -111,7 +113,11 @@ constexpr AcceleratorMapping kAcceleratorMap[] = {
     {ui::VKEY_F3, ui::EF_NONE, IDC_FIND_NEXT},
     {ui::VKEY_F3, ui::EF_SHIFT_DOWN, IDC_FIND_PREVIOUS},
     {ui::VKEY_F4, ui::EF_CONTROL_DOWN, IDC_CLOSE_TAB},
+#if !BUILDFLAG(IS_LINUX)
+    // On Linux, closing windows with Alt+F4 is left to the window manager,
+    // which may disable or remap the shortcut.
     {ui::VKEY_F4, ui::EF_ALT_DOWN, IDC_CLOSE_WINDOW},
+#endif
     {ui::VKEY_F5, ui::EF_NONE, IDC_RELOAD},
     {ui::VKEY_F5, ui::EF_CONTROL_DOWN, IDC_RELOAD_BYPASSING_CACHE},
     {ui::VKEY_F5, ui::EF_SHIFT_DOWN, IDC_RELOAD_BYPASSING_CACHE},
@@ -170,8 +176,6 @@ constexpr AcceleratorMapping kDevToolsAcceleratorMap[] = {
 constexpr AcceleratorMapping kDesktopOnlyAcceleratorMap[] = {
     {ui::VKEY_M, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
      IDC_SHOW_AVATAR_MENU},
-    {ui::VKEY_L, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
-     IDC_TOGGLE_VERTICAL_TABS_COLLAPSE},
 #if BUILDFLAG(ENABLE_PRINTING)
     {ui::VKEY_P, ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN, IDC_BASIC_PRINT},
 #endif  // BUILDFLAG(ENABLE_PRINTING)
@@ -296,8 +300,6 @@ constexpr AcceleratorMapping kAndroidAcceleratorMap[] = {
      IDC_CLEAR_BROWSING_DATA},
     {ui::VKEY_OEM_2, ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN,
      IDC_HELP_PAGE_VIA_KEYBOARD},
-    {ui::VKEY_A, ui::EF_SHIFT_DOWN | ui::EF_ALT_DOWN, IDC_TAB_SEARCH},
-    {ui::VKEY_ESCAPE, ui::EF_CONTROL_DOWN, IDC_TASK_MANAGER_SHORTCUT},
     {ui::VKEY_F10, ui::EF_SHIFT_DOWN, IDC_OPEN_TAB_STRIP_CONTEXT_MENU},
     {ui::VKEY_LEFT, ui::EF_CONTROL_DOWN, IDC_REORDER_TAB_STRIP_ITEM_LEFT},
     {ui::VKEY_RIGHT, ui::EF_CONTROL_DOWN, IDC_REORDER_TAB_STRIP_ITEM_RIGHT},
@@ -433,6 +435,60 @@ std::vector<AcceleratorMapping> GetAcceleratorList() {
   }
 
   return *accelerators;
+}
+
+std::vector<AcceleratorMapping> GetAllAcceleratorsForCurrentPlatform() {
+  std::vector<AcceleratorMapping> all_accelerators;
+  auto append_unique = [&all_accelerators](const AcceleratorMapping& mapping) {
+    const bool already_present = std::ranges::any_of(
+        all_accelerators, [&](const AcceleratorMapping& existing) {
+          return existing.command_id == mapping.command_id &&
+                 existing.keycode == mapping.keycode &&
+                 existing.modifiers == mapping.modifiers;
+        });
+    if (!already_present) {
+      all_accelerators.push_back(mapping);
+    }
+  };
+
+#if BUILDFLAG(IS_MAC)
+  for (const auto& [command_id, accel] : GetAllMacAccelerators()) {
+    append_unique({accel.key_code(), accel.modifiers(), command_id,
+                   chrome::GetActionIdForCommandId(command_id)});
+  }
+#else
+  constexpr int kStandardEditCommandIds[] = {IDC_CUT, IDC_COPY, IDC_PASTE};
+  for (int command_id : kStandardEditCommandIds) {
+    ui::Accelerator accel;
+    if (GetStandardAcceleratorForCommandId(command_id, &accel)) {
+      append_unique({accel.key_code(), accel.modifiers(), command_id,
+                     chrome::GetActionIdForCommandId(command_id)});
+    }
+  }
+#endif
+
+  // Append GetAcceleratorList() (on macOS, modifier-free shortcuts like Esc/F7;
+  // on non-macOS, all Aura/platform tables).
+  for (const auto& mapping : GetAcceleratorList()) {
+    append_unique(mapping);
+  }
+
+  return all_accelerators;
+}
+
+std::vector<ui::Accelerator> GetAcceleratorsForActionId(
+    actions::ActionId action_id) {
+  std::vector<ui::Accelerator> accelerators;
+  for (const auto& mapping : GetAllAcceleratorsForCurrentPlatform()) {
+    if (mapping.action_id != action_id) {
+      continue;
+    }
+    ui::Accelerator accelerator(mapping.keycode, mapping.modifiers);
+    if (!std::ranges::contains(accelerators, accelerator)) {
+      accelerators.push_back(accelerator);
+    }
+  }
+  return accelerators;
 }
 
 void ClearAcceleratorListForTesting() {

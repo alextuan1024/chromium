@@ -26,6 +26,7 @@
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/pref_registry/pref_registry_syncable.h"
+#include "components/prefs/pref_service.h"
 #include "components/sync/base/data_type.h"
 #include "components/sync/model/sync_change.h"
 #include "components/sync/protocol/entity_specifics.pb.h"
@@ -96,9 +97,6 @@ class ThemeLocalDataBatchUploaderTest
     // Setting a matching update URL is necessary to make the test theme
     // considered syncable.
     extension_test_util::SetGalleryUpdateURL(GURL(kCustomThemeUrl));
-
-    // Prevent theme preprocessing in tests to avoid errors.
-    ThemeService::DisableThemePackForTesting();
 
     extensions::ExtensionServiceTestBase::SetUp();
     // Avoid using the real SyncService instance, to avoid triggering sync

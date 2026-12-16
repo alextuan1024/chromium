@@ -4,8 +4,7 @@
 
 #include "components/policy/test_support/fake_dmserver.h"
 
-#include <unistd.h>
-
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <string_view>
@@ -16,6 +15,7 @@
 #include "base/base64.h"
 #include "base/base_paths.h"
 #include "base/containers/fixed_flat_set.h"
+#include "base/containers/span.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer.h"
@@ -28,23 +28,23 @@
 #include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/process/launch.h"
-#include "base/scoped_observation.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/bind_post_task.h"
 #include "base/time/time.h"
-#include "base/timer/timer.h"
 #include "base/types/optional_util.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "components/enterprise/common/proto/upload_request_response.pb.h"
 #include "components/enterprise/connectors/core/reporting_event_mappings.h"
+#include "components/gcm_driver/fake_gcm_server.h"
 #include "components/policy/core/common/cloud/cloud_policy_constants.h"
 #include "components/policy/policy_constants_mutable.h"
 #include "components/policy/proto/cloud_policy.pb.h"
 #include "components/policy/test_support/client_storage.h"
 #include "components/policy/test_support/embedded_policy_test_server.h"
-#include "components/policy/test_support/fake_fcm_server.h"
 #include "components/policy/test_support/policy_storage.h"
 #include "components/policy/test_support/remote_commands_state.h"
 #include "components/policy/test_support/report_storage.h"
@@ -95,23 +95,27 @@ constexpr char kActionBlock[] = "block";
 constexpr char kReasonBlockedCategory[] = "blocked_category";
 constexpr char kReasonRiskScore[] = "risk_score";
 
-constexpr char kDefaultPolicyBlobFilename[] = "policy.json";
-constexpr char kDefaultClientStateFilename[] = "state.json";
+constexpr base::FilePath::CharType kDefaultPolicyBlobFilename[] =
+    FILE_PATH_LITERAL("policy.json");
+constexpr base::FilePath::CharType kDefaultClientStateFilename[] =
+    FILE_PATH_LITERAL("state.json");
 constexpr int kDefaultMinLogLevel = logging::LOGGING_INFO;
 constexpr bool kDefaultLogToConsole = false;
 constexpr int kDefaultPort = 6112;
 // ChromeOS does not connect to the FCM server of fake_dmserver.
 constexpr std::optional<int> kDefaultFcmPort =
     BUILDFLAG(IS_CHROMEOS) ? std::nullopt : std::optional<int>(6113);
+// The gRPC remote commands service exists only on ChromeOS.
+constexpr bool kHasGrpcServer = BUILDFLAG(IS_CHROMEOS);
 
 constexpr char kHelpSwitch[] = "help";
 constexpr char kHelpSwitchShort[] = "h";
 constexpr char kPolicyBlobPathSwitch[] = "policy-blob-path";
 constexpr char kPolicyPathSwitch[] = "policy-path";
 constexpr char kClientStatePathSwitch[] = "client-state-path";
+constexpr char kDataDirSwitch[] = "data-dir";
 constexpr char kGrpcUnixSocketUriSwitch[] = "grpc-unix-socket-uri";
 constexpr char kLogPathSwitch[] = "log-path";
-constexpr char kStartupPipeSwitch[] = "startup-pipe";
 constexpr char kMinLogLevelSwitch[] = "min-log-level";
 constexpr char kLogToConsoleSwitch[] = "log-to-console";
 constexpr char kPortSwitch[] = "port";
@@ -120,6 +124,7 @@ constexpr char kNoFcmSwitch[] = "no-fcm";
 
 constexpr auto kKnownSwitches = base::MakeFixedFlatSet<std::string_view>({
     kClientStatePathSwitch,
+    kDataDirSwitch,
     kFcmPortSwitch,
     kGrpcUnixSocketUriSwitch,
     kHelpSwitch,
@@ -131,20 +136,19 @@ constexpr auto kKnownSwitches = base::MakeFixedFlatSet<std::string_view>({
     kPolicyBlobPathSwitch,
     kPolicyPathSwitch,
     kPortSwitch,
-    kStartupPipeSwitch,
+#if BUILDFLAG(IS_POSIX)
+    internal::kStartupPipeSwitch,
+#endif
     "enable-logging",
     "v",
     "vmodule",
 });
 
-constexpr base::TimeDelta kRemoteCommandTimeoutSeconds = base::Seconds(10);
-constexpr int64_t kDefaultServerStopTimeoutMs = 100;
-
-// Maps policy type to its name in the policies.json config file.
+// Maps JSON config keys in policies.json to their target policy types.
 struct PolicyTypeEntry {
-  const char* policy_type;
   const char* config_key;
   const char* recommended_config_key;
+  std::initializer_list<const char*> policy_types;
 };
 
 const PolicyTypeEntry kPolicyTypeMapping[] = {
@@ -152,42 +156,42 @@ const PolicyTypeEntry kPolicyTypeMapping[] = {
     // interested. It uses ChromeDeviceSettingsProto, which is a completely
     // different schema. Use manual_device_policy_proto_map.yaml for this.
     //
-    // {policy::dm_protocol::kChromeDevicePolicyType, "device",
-    //  "recommended_device"},
-    {policy::dm_protocol::kChromeMachineLevelUserCloudPolicyType, "machine",
-     "recommended_machine"},
-    {policy::dm_protocol::GetChromeUserPolicyType(), "user",
-     "recommended_user"},
+    // {"device", "recommended_device",
+    //  {policy::dm_protocol::kChromeDevicePolicyType}},
+    {"machine",
+     "recommended_machine",
+     {policy::dm_protocol::kChromeMachineLevelUserCloudPolicyType,
+      policy::dm_protocol::kChromeMachineLevelUserCloudPolicyIosType,
+      policy::dm_protocol::kChromeMachineLevelUserCloudPolicyAndroidType}},
+    {"user",
+     "recommended_user",
+     {policy::dm_protocol::GetChromeUserPolicyType(),
+      policy::dm_protocol::kChromeUserPolicyIosType,
+      policy::dm_protocol::kChromeUserPolicyAndroidType}},
 };
 
-const PolicyTypeEntry kExtensionInstallPolicyTypeMapping[] = {
+struct ExtensionPolicyTypeEntry {
+  const char* policy_type;
+  const char* config_key;
+};
+
+constexpr ExtensionPolicyTypeEntry kExtensionInstallPolicyTypeMapping[] = {
     {policy::dm_protocol::kChromeExtensionInstallUserCloudPolicyType,
      "user-extension-install"},
     {policy::dm_protocol::kChromeExtensionInstallMachineLevelCloudPolicyType,
      "machine-extension-install"},
 };
 
-const PolicyTypeEntry kExtensionPolicyTypeMapping[] = {
+constexpr ExtensionPolicyTypeEntry kExtensionPolicyTypeMapping[] = {
     {policy::dm_protocol::kChromeMachineLevelExtensionCloudPolicyType,
      "machine-extensions"},
     {policy::dm_protocol::kChromeExtensionPolicyType, "user-extensions"},
 };
 
-static remote_commands::WaitRemoteCommandResultResponse
-BuildWaitRemoteCommandResultResponse(const em::RemoteCommandResult& result) {
-  remote_commands::WaitRemoteCommandResultResponse resp;
-  em::RemoteCommandResult* remote_command_result = resp.mutable_result();
-  remote_command_result->set_result(result.result());
-  remote_command_result->set_command_id(result.command_id());
-  remote_command_result->set_timestamp(result.timestamp());
-  remote_command_result->set_payload(result.payload());
-  return resp;
-}
-
 // Matches {desktop,profile}_report_YYYYMMDDHHMMSS_<n>[_<device_id>].pb.
 constexpr char kReportFileNameRegex[] =
-    R"((desktop|profile)_report_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2}))"
-    R"(_\d+(?:_(.+))?\.pb)";
+    R"(((desktop|profile)_report_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2}))"
+    R"(_\d+)(?:_(.+))?\.pb)";
 
 // Returns the local time as YYYYMMDDHHMMSS, for use in file names.
 std::string FileTimestamp() {
@@ -198,32 +202,21 @@ std::string FileTimestamp() {
                          exploded.minute, exploded.second);
 }
 
+base::FilePath ExistingPathOrEmpty(base::FilePath path) {
+  return base::PathExists(path) ? path : base::FilePath();
+}
+
 // Writes a textproto file by running protoc with the --decode flag.
 // Uses protoc from the build directory, or falls back to protoc in PATH.
 static void WriteTextprotoWithProtoc(const base::FilePath& output_path,
                                      std::string_view message_type,
                                      std::string_view proto_file_relative_path,
                                      std::string_view serialized_proto) {
-  base::File output_file(
-      output_path, base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
-  if (!output_file.IsValid()) {
-    LOG(ERROR) << "Failed to create textproto file: " << output_path;
-    return;
-  }
-
-  base::ScopedFD read_fd;
-  base::ScopedFD write_fd;
-  if (!base::CreatePipe(&read_fd, &write_fd)) {
-    LOG(ERROR) << "Failed to create pipe for protoc";
-    base::DeleteFile(output_path);
-    return;
-  }
-
   base::FilePath exe_dir;
   CHECK(base::PathService::Get(base::DIR_EXE, &exe_dir));
-  base::FilePath protoc_path = exe_dir.AppendASCII("protoc");
+  base::FilePath protoc_path = exe_dir.Append(internal::kProtocBinaryName);
   if (!base::PathExists(protoc_path)) {
-    protoc_path = base::FilePath("protoc");
+    protoc_path = base::FilePath(internal::kProtocBinaryName);
   }
 
   base::FilePath src_dir;
@@ -233,37 +226,18 @@ static void WriteTextprotoWithProtoc(const base::FilePath& output_path,
   }
 
   base::CommandLine cmd(protoc_path);
-  cmd.AppendArg("-I" + src_dir.value());
-  cmd.AppendArg("-I" + src_dir.AppendASCII("components/policy/proto").value());
-  cmd.AppendArg(
-      "-I" + src_dir.AppendASCII("third_party/private_membership/src").value());
-  cmd.AppendArg(
-      "-I" + src_dir.AppendASCII("third_party/shell-encryption/src").value());
+  cmd.AppendSwitchPath("proto_path", src_dir);
+  cmd.AppendSwitchPath("proto_path",
+                       src_dir.AppendASCII("components/policy/proto"));
+  cmd.AppendSwitchPath(
+      "proto_path", src_dir.AppendASCII("third_party/private_membership/src"));
+  cmd.AppendSwitchPath("proto_path",
+                       src_dir.AppendASCII("third_party/shell-encryption/src"));
   cmd.AppendArg(base::StrCat({"--decode=", message_type}));
   cmd.AppendArgPath(src_dir.AppendASCII(proto_file_relative_path));
 
-  base::LaunchOptions options;
-  options.fds_to_remap.emplace_back(read_fd.get(), STDIN_FILENO);
-  options.fds_to_remap.emplace_back(output_file.GetPlatformFile(),
-                                    STDOUT_FILENO);
-
-  base::Process process = base::LaunchProcess(cmd, options);
-  if (!process.IsValid()) {
-    LOG(ERROR) << "Failed to launch protoc";
-    base::DeleteFile(output_path);
-    return;
-  }
-
-  read_fd.reset();
-  if (!serialized_proto.empty() &&
-      !base::WriteFileDescriptor(write_fd.get(), serialized_proto)) {
-    LOG(ERROR) << "Failed to write serialized proto to protoc stdin";
-  }
-  write_fd.reset();
-
-  int exit_code = -1;
-  if (!process.WaitForExit(&exit_code) || exit_code != 0) {
-    LOG(ERROR) << "protoc failed with exit code " << exit_code;
+  if (!internal::RunCommandWithInputToFile(cmd, serialized_proto,
+                                           output_path)) {
     base::DeleteFile(output_path);
   }
 }
@@ -276,10 +250,13 @@ static void WriteTextprotoWithProtoc(const base::FilePath& output_path,
 // serialize to .textproto. As a workaround, use `protoc --decode=...` to write
 // the textproto file, while writing raw protobuf bytes directly to the .pb
 // file for fast deserialization on startup.
-static void WriteReportFile(const base::FilePath& data_dir,
-                            std::string_view report_prefix,
-                            std::string_view device_id,
-                            const em::DeviceManagementRequest& wrapper) {
+//
+// Returns the path of the textproto file, or an empty path if the write
+// failed.
+base::FilePath WriteReportFile(const base::FilePath& data_dir,
+                               std::string_view report_prefix,
+                               std::string_view device_id,
+                               const em::DeviceManagementRequest& wrapper) {
   static base::AtomicSequenceNumber file_count;
   const int seq = file_count.GetNext();
   const std::string time_str = FileTimestamp();
@@ -293,23 +270,27 @@ static void WriteReportFile(const base::FilePath& data_dir,
   std::string serialized = wrapper.SerializeAsString();
   base::WriteFile(data_dir.AppendASCII(pb_filename), serialized);
 
-  std::string filename =
-      absl::StrFormat("%s%s_%d.textproto", report_prefix, time_str, seq);
+  base::FilePath textproto_path = data_dir.AppendASCII(
+      absl::StrFormat("%s%s_%d.textproto", report_prefix, time_str, seq));
   WriteTextprotoWithProtoc(
-      data_dir.AppendASCII(filename),
-      "enterprise_management.DeviceManagementRequest",
+      textproto_path, "enterprise_management.DeviceManagementRequest",
       "components/policy/proto/device_management_backend.proto", serialized);
+  return ExistingPathOrEmpty(std::move(textproto_path));
 }
 
 // Writes each event of `request` to
 // realtime_<event_type>_YYYYMMDDHHMMSS_<n>.{pb,textproto} in `reports_dir`.
-static void WriteRealtimeReport(
+//
+// Returns the textproto path of each event, in order. A path is empty if the
+// write failed.
+std::vector<base::FilePath> WriteRealtimeReport(
     const base::FilePath& reports_dir,
     ::chrome::cros::reporting::proto::UploadEventsRequest request) {
   static base::AtomicSequenceNumber file_count;
   if (reports_dir.empty() || !base::CreateDirectory(reports_dir)) {
-    return;
+    return std::vector<base::FilePath>(request.events_size());
   }
+  std::vector<base::FilePath> textproto_paths;
   const std::string timestamp = FileTimestamp();
   const auto events = request.events();
   request.clear_events();
@@ -322,25 +303,30 @@ static void WriteRealtimeReport(
                         enterprise_connectors::GetEventName(event.event_case()),
                         timestamp, file_count.GetNext()));
     base::WriteFile(base_path.AddExtensionASCII("pb"), serialized);
+    base::FilePath textproto_path = base_path.AddExtensionASCII("textproto");
     WriteTextprotoWithProtoc(
-        base_path.AddExtensionASCII("textproto"),
-        "chrome.cros.reporting.proto.UploadEventsRequest",
+        textproto_path, "chrome.cros.reporting.proto.UploadEventsRequest",
         "components/enterprise/common/proto/upload_request_response.proto",
         serialized);
+    textproto_paths.push_back(ExistingPathOrEmpty(std::move(textproto_path)));
   }
+  return textproto_paths;
 }
 
-template <typename Entry, typename SetReport>
+// Writes the files of `reports` from `start_count`, and passes the index and
+// the textproto path of each report to `set_path`.
+template <typename Entry, typename SetReport, typename SetPath>
 void WriteNewReportFiles(const base::FilePath& reports_dir,
                          const char* prefix,
                          const std::vector<Entry>& reports,
                          size_t start_count,
-                         SetReport set_report) {
+                         SetReport set_report,
+                         SetPath set_path) {
   for (size_t i = start_count; i < reports.size(); ++i) {
     em::DeviceManagementRequest wrapper;
     set_report(wrapper, reports[i].report);
-    WriteReportFile(reports_dir, prefix, reports[i].device_id,
-                    std::move(wrapper));
+    set_path(i, WriteReportFile(reports_dir, prefix, reports[i].device_id,
+                                std::move(wrapper)));
   }
 }
 
@@ -358,6 +344,43 @@ void SendInnerResponse(
   net::test_server::HttpResponse* const response_ptr = response.get();
   delegate->AddResponse(std::move(response));
   response_ptr->SendResponse(delegate);
+}
+
+// Returns a policy file with no policies, in which all users are managed.
+std::string SkeletonPoliciesJson() {
+  base::DictValue dict;
+  dict.Set(kPolicyUserKey, policy::kDefaultUsername);
+  dict.Set(kManagedUsersKey, base::ListValue().Append("*"));
+  for (const auto& entry : kPolicyTypeMapping) {
+    dict.Set(entry.config_key, base::DictValue());
+    dict.Set(entry.recommended_config_key, base::DictValue());
+  }
+  return base::WriteJsonWithOptions(dict,
+                                    base::JSONWriter::OPTIONS_PRETTY_PRINT)
+      .value();
+}
+
+bool CreateParentDirectory(const base::FilePath& path) {
+  if (base::CreateDirectory(path.DirName())) {
+    return true;
+  }
+  LOG(ERROR) << "Failed to create directory " << path.DirName();
+  return false;
+}
+
+// Writes the skeleton to `path`, so that the user has a file to edit. Does not
+// change a file that exists.
+bool SeedPolicyBlobFile(const base::FilePath& path) {
+  if (base::PathExists(path)) {
+    return true;
+  }
+  if (!base::ImportantFileWriter::WriteFileAtomically(path,
+                                                      SkeletonPoliciesJson())) {
+    LOG(ERROR) << "Failed to write policy file " << path;
+    return false;
+  }
+  LOG(INFO) << "Created empty policy file at " << path;
+  return true;
 }
 
 }  // namespace
@@ -801,12 +824,12 @@ std::optional<std::string> ValidateAndSerializeExtensionInstallPolicyValue(
 
 }  // namespace
 
-void InitLogging(const std::optional<std::string>& log_path,
+void InitLogging(const std::optional<base::FilePath>& log_path,
                  bool log_to_console,
                  int min_log_level) {
   logging::LoggingSettings settings;
   if (log_path.has_value()) {
-    settings.log_file_path = log_path.value().c_str();
+    settings.log_file_path = log_path->value().c_str();
     settings.logging_dest = logging::LOG_TO_FILE;
   } else {
     settings.logging_dest = logging::LOG_TO_STDERR;
@@ -823,20 +846,31 @@ void InitLogging(const std::optional<std::string>& log_path,
 }
 
 void PrintHelp() {
-  std::cout << R"(Usage: fake_dmserver --policy-path=<path> [options]
+  std::cout << R"(Usage: fake_dmserver [options]
 
 Starts a fake version of the Device Management, for testing enterprise features.
 See components/policy/tools/fake_dmserver/README.md for detailed instructions.
 
 Options:
   --help, -h                   Show this help message.
-  --policy-path=<path>         Path to policy JSON file.
+  --data-dir=<dir>             Directory for policy.json, state.json and
+                               reports (default: ~/.fake-dmserver, or the dir
+                               of --policy-path). The server creates the
+                               directory and policy.json if they do not exist.
+  --policy-path=<path>         Path to policy JSON file (default: policy.json
+                               in --data-dir).
   --policy-blob-path=<path>    Alias for --policy-path.
-  --client-state-path=<path>   Path to client state JSON file (default: same dir
-                               as --policy-path).
-  --grpc-unix-socket-uri=<uri> Unix domain socket for gRPC.
-  --log-path=<path>            File path to write logs to.
-  --startup-pipe=<fd>          Pipe to write server URL to.
+  --client-state-path=<path>   Path to client state JSON file (default:
+                               state.json in --data-dir, or in the same dir as
+                               --policy-path). Reports are saved in this file's
+                               directory.
+  --grpc-unix-socket-uri=<uri> Unix domain socket for gRPC (ChromeOS only).
+  --log-path=<path>            File path to write logs to.)";
+#if BUILDFLAG(IS_POSIX)
+  std::cout << R"(
+  --startup-pipe=<fd>          Pipe to write server URL to.)";
+#endif
+  std::cout << R"(
   --min-log-level=<level>      Minimum log level (int).
   --log-to-console             Enable logging to console.
   --port=<port>                Port to listen on (default: 6112).
@@ -859,52 +893,54 @@ ParseFlagsResult ParseFlags(const base::CommandLine& command_line,
       return ParseFlagsResult::kError;
     }
   }
-  config.policy_blob_path = kDefaultPolicyBlobFilename;
-  config.client_state_path = kDefaultClientStateFilename;
   config.log_to_console = kDefaultLogToConsole;
   config.min_log_level = kDefaultMinLogLevel;
   config.port = kDefaultPort;
   config.fcm_port = kDefaultFcmPort;
 
   // kPolicyPathSwitch is an alias for kPolicyBlobPathSwitch.
-  if (command_line.HasSwitch(kPolicyBlobPathSwitch) ||
-      command_line.HasSwitch(kPolicyPathSwitch)) {
-    config.policy_blob_path =
-        command_line.GetSwitchValueASCII(kPolicyBlobPathSwitch);
-    if (config.policy_blob_path.empty()) {
-      config.policy_blob_path =
-          command_line.GetSwitchValueASCII(kPolicyPathSwitch);
-    }
-    // If not specified, set client_state_path to the same directory as the
-    // policy blob.
-    config.client_state_path = base::FilePath(config.policy_blob_path)
-                                   .DirName()
-                                   .Append(kDefaultClientStateFilename)
-                                   .AsUTF8Unsafe();
+  base::FilePath policy_path =
+      command_line.GetSwitchValuePath(kPolicyBlobPathSwitch);
+  if (policy_path.empty()) {
+    policy_path = command_line.GetSwitchValuePath(kPolicyPathSwitch);
   }
+  base::FilePath data_dir = command_line.GetSwitchValuePath(kDataDirSwitch);
+  if (data_dir.empty()) {
+    // Relative to the home directory.
+    static constexpr char kDefaultDataDirName[] = ".fake-dmserver";
+    data_dir = policy_path.empty()
+                   ? base::PathService::CheckedGet(base::DIR_HOME)
+                         .AppendASCII(kDefaultDataDirName)
+                   : policy_path.DirName();
+  }
+  config.policy_blob_path = policy_path.empty()
+                                ? data_dir.Append(kDefaultPolicyBlobFilename)
+                                : policy_path;
+  config.client_state_path = data_dir.Append(kDefaultClientStateFilename);
 
   if (command_line.HasSwitch(kLogPathSwitch)) {
-    config.log_path = command_line.GetSwitchValueASCII(kLogPathSwitch);
+    config.log_path = command_line.GetSwitchValuePath(kLogPathSwitch);
   }
 
   if (command_line.HasSwitch(kClientStatePathSwitch)) {
     config.client_state_path =
-        command_line.GetSwitchValueASCII(kClientStatePathSwitch);
+        command_line.GetSwitchValuePath(kClientStatePathSwitch);
   }
 
   if (command_line.HasSwitch(kGrpcUnixSocketUriSwitch)) {
+    if (!kHasGrpcServer) {
+      LOG(ERROR) << "--grpc-unix-socket-uri is available only on ChromeOS.";
+      return ParseFlagsResult::kError;
+    }
     config.grpc_unix_socket_uri =
         command_line.GetSwitchValueASCII(kGrpcUnixSocketUriSwitch);
   }
 
-  if (command_line.HasSwitch(kStartupPipeSwitch)) {
-    std::string pipe_str = command_line.GetSwitchValueASCII(kStartupPipeSwitch);
-    int pipe_val;
-    CHECK(base::StringToInt(pipe_str, &pipe_val))
-        << "Expected an int value for --startup-pipe switch, but got: "
-        << pipe_str;
-    config.startup_pipe = base::ScopedFD(pipe_val);
+#if BUILDFLAG(IS_POSIX)
+  if (command_line.HasSwitch(internal::kStartupPipeSwitch)) {
+    config.startup_pipe = internal::ParseStartupPipe(command_line);
   }
+#endif
 
   if (command_line.HasSwitch(kMinLogLevelSwitch)) {
     std::string log_str = command_line.GetSwitchValueASCII(kMinLogLevelSwitch);
@@ -941,99 +977,14 @@ ParseFlagsResult ParseFlags(const base::CommandLine& command_line,
   return ParseFlagsResult::kSuccess;
 }
 
-enum class RemoteCommandsWaitType { kAcknowledged, kResultAvailable };
-
-class RemoteCommandsWaitOperation
-    : public policy::RemoteCommandsState::Observer {
- public:
-  // Callback for a RemoteCommandsWaitOperation.
-  // `wait_operation` will refer to the RemoteCommandsWaitOperation object that
-  // invoked the callback. If `success` is true, the `RemoteCommandsWaitType`
-  // has happened, otherwise the wait timed out.
-  using RemoteCommandsWaitCallback =
-      base::OnceCallback<void(RemoteCommandsWaitOperation* wait_operation,
-                              bool success)>;
-
-  RemoteCommandsWaitOperation(
-      policy::RemoteCommandsState* remote_commands_state,
-      RemoteCommandsWaitType wait_type,
-      RemoteCommandsWaitOperation::RemoteCommandsWaitCallback wait_callback);
-
-  ~RemoteCommandsWaitOperation() override;
-
-  void OnRemoteCommandResultAvailable(int64_t command_id) override;
-  void OnRemoteCommandAcked(int64_t command_id) override;
-  void OnTimeout();
-
- private:
-  const raw_ptr<policy::RemoteCommandsState> remote_commands_state_;
-  const RemoteCommandsWaitType wait_type_;
-  RemoteCommandsWaitCallback wait_callback_;
-  base::ScopedObservation<policy::RemoteCommandsState,
-                          policy::RemoteCommandsState::Observer>
-      state_observation_{this};
-  // Timer that fires to prevent indefinite wait if the remote command result
-  // takes too long.
-  base::OneShotTimer result_timeout_timer_;
-  base::WeakPtrFactory<RemoteCommandsWaitOperation> weak_ptr_factory_{this};
-};
-
-RemoteCommandsWaitOperation::RemoteCommandsWaitOperation(
-    policy::RemoteCommandsState* remote_commands_state,
-    RemoteCommandsWaitType wait_type,
-    RemoteCommandsWaitOperation::RemoteCommandsWaitCallback wait_callback)
-    : remote_commands_state_(remote_commands_state),
-      wait_type_(wait_type),
-      wait_callback_(std::move(wait_callback)) {
-  state_observation_.Observe(remote_commands_state);
-  // Start a timer for 10 seconds to wait for the remote command result.
-  result_timeout_timer_.Start(
-      FROM_HERE, kRemoteCommandTimeoutSeconds,
-      base::BindOnce(&RemoteCommandsWaitOperation::OnTimeout,
-                     weak_ptr_factory_.GetWeakPtr()));
-}
-
-RemoteCommandsWaitOperation::~RemoteCommandsWaitOperation() = default;
-
-void RemoteCommandsWaitOperation::OnRemoteCommandResultAvailable(
-    int64_t command_id) {
-  if (wait_type_ != RemoteCommandsWaitType::kResultAvailable) {
-    return;
-  }
-  const bool result_available =
-      remote_commands_state_->IsRemoteCommandResultAvailable(command_id);
-  // The result must be available now.
-  CHECK(result_available);
-  // Invoke the wait callback OnWaitRemoteCommandResultDone to write the result
-  // to the reactor.
-  std::move(wait_callback_).Run(this, result_available);
-}
-
-void RemoteCommandsWaitOperation::OnRemoteCommandAcked(int64_t command_id) {
-  if (wait_type_ != RemoteCommandsWaitType::kAcknowledged) {
-    return;
-  }
-  const bool command_acked =
-      remote_commands_state_->IsRemoteCommandAcked(command_id);
-  // The command must be acknowledged now.
-  CHECK(command_acked);
-  // Invoke the wait callback OnWaitRemoteCommandAckDone to write the ack to the
-  // reactor.
-  std::move(wait_callback_).Run(this, command_acked);
-}
-
-void RemoteCommandsWaitOperation::OnTimeout() {
-  std::move(wait_callback_).Run(this, false);
-}
-
 FakeDMServer::FakeDMServer(
-    const std::string& policy_blob_path,
-    const std::string& client_state_path,
+    const base::FilePath& policy_blob_path,
+    const base::FilePath& client_state_path,
     const std::string& grpc_unix_socket_uri,
     scoped_refptr<base::SequencedTaskRunner> debounce_task_runner,
     base::OnceClosure shutdown_cb)
-    : policy_blob_path_(policy_blob_path),
-      client_state_path_(client_state_path),
+    : policy_blob_path_(ResolveAbsolutePath(policy_blob_path)),
+      client_state_path_(ResolveAbsolutePath(client_state_path)),
       grpc_unix_socket_uri_(grpc_unix_socket_uri),
       main_task_runner_(base::SequencedTaskRunner::GetCurrentDefault()),
       policy_invalidator_(
@@ -1056,50 +1007,13 @@ FakeDMServer::~FakeDMServer() {
   ShutdownAndWaitUntilComplete();
 }
 
-void FakeDMServer::EraseWaitOperation(RemoteCommandsWaitOperation* operation) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  auto it = waiters_.find(operation);
-  CHECK(it != waiters_.end());
-  waiters_.erase(it);
-}
-
-void FakeDMServer::StartGrpcServer() {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  LOG(INFO) << "Starting the gRPC server on endpoint " << grpc_unix_socket_uri_;
-  grpc_server_.emplace();
-  grpc_server_->SetHandler<
-      remote_commands::RemoteCommandsServiceHandler::SendRemoteCommand>(
-      base::BindPostTask(
-          base::SingleThreadTaskRunner::GetCurrentDefault(),
-          base::BindRepeating(&FakeDMServer::HandleSendRemoteCommand,
-                              weak_ptr_factory_.GetWeakPtr())));
-  grpc_server_->SetHandler<
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandResult>(
-      base::BindPostTask(
-          base::SingleThreadTaskRunner::GetCurrentDefault(),
-          base::BindRepeating(&FakeDMServer::HandleWaitRemoteCommandResult,
-                              weak_ptr_factory_.GetWeakPtr())));
-  grpc_server_->SetHandler<
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandAcked>(
-      base::BindPostTask(
-          base::SingleThreadTaskRunner::GetCurrentDefault(),
-          base::BindRepeating(&FakeDMServer::HandleWaitRemoteCommandAcked,
-                              weak_ptr_factory_.GetWeakPtr())));
-  auto status = grpc_server_->Start(grpc_unix_socket_uri_);
-  // Browser runtime must crash if the runtime service failed to start to avoid
-  // the process to dangle without any proper connection to the Cast Core.
-  CHECK(status.ok()) << "Failed to start DM gRPC server: status="
-                     << status.error_message();
-}
-
 std::optional<bool> FakeDMServer::TriggerPolicyInvalidation() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
   if (!ReadPolicyBlobFile()) {
     LOG(ERROR) << "Skipping policy invalidation due to invalid policy file.";
     return std::nullopt;
   }
-  policy_invalidator_.BroadcastPolicyInvalidation();
-  return policy_invalidator_.fcm_server()->HasLoggedInClients();
+  return policy_invalidator_.BroadcastPolicyInvalidation();
 }
 
 bool FakeDMServer::ReloadPoliciesFromFile() {
@@ -1108,11 +1022,16 @@ bool FakeDMServer::ReloadPoliciesFromFile() {
   return ReadPolicyBlobFile();
 }
 
+base::FilePath FakeDMServer::GetPoliciesFilePath() const {
+  return policy_blob_path_;
+}
+
 std::string FakeDMServer::GetPoliciesJson() const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
   std::string contents;
-  return base::ReadFileToString(policy_blob_path_, &contents) ? contents
-                                                              : "{\n}\n";
+  return base::ReadFileToString(policy_blob_path_, &contents)
+             ? contents
+             : SkeletonPoliciesJson();
 }
 
 bool FakeDMServer::UpdatePoliciesJson(const std::string& json_content) {
@@ -1138,146 +1057,41 @@ bool FakeDMServer::UpdatePoliciesJson(const std::string& json_content) {
   return true;
 }
 
-void FakeDMServer::HandleSendRemoteCommand(
-    remote_commands::SendRemoteCommandRequest request,
-    remote_commands::RemoteCommandsServiceHandler::SendRemoteCommand::Reactor*
-        reactor) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  LOG(INFO) << "Processing SendRemoteCommand grpc request.";
-  int64_t command_id = remote_commands_state()->AddPendingRemoteCommand(
-      request.remote_command());
-  remote_commands::SendRemoteCommandResponse resp;
-  resp.set_command_id(command_id);
-  reactor->Write(std::move(resp));
-}
-
-void FakeDMServer::OnWaitRemoteCommandResultDone(
-    remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandResult::
-        Reactor* reactor,
-    int64_t command_id,
-    RemoteCommandsWaitOperation* wait_operation,
-    bool wait_success) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  auto it = waiters_.find(wait_operation);
-  CHECK(it != waiters_.end());
-  waiters_.erase(it);
-
-  if (!wait_success) {
-    reactor->Write(grpc::Status(
-        grpc::StatusCode::CANCELLED,
-        "Timeout waiting for remote command result took more than 10 seconds"));
-    return;
-  }
-  em::RemoteCommandResult result;
-  bool result_available =
-      remote_commands_state()->GetRemoteCommandResult(command_id, &result);
-  CHECK(result_available);
-  auto resp = BuildWaitRemoteCommandResultResponse(result);
-  reactor->Write(std::move(resp));
-}
-
-void FakeDMServer::HandleWaitRemoteCommandResult(
-    remote_commands::WaitRemoteCommandResultRequest request,
-    remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandResult::
-        Reactor* reactor) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  LOG(INFO) << "Processing WaitRemoteCommandResult grpc request.";
-  int64_t command_id = request.command_id();
-  em::RemoteCommandResult result;
-  bool result_available =
-      remote_commands_state()->GetRemoteCommandResult(command_id, &result);
-  if (!result_available) {
-    LOG(INFO) << "Remote command result isn't available yet.";
-    // Insert the wait operation into the set and bind the erase function to
-    // erase it if the result is available.
-    waiters_.insert(std::make_unique<RemoteCommandsWaitOperation>(
-        remote_commands_state(), RemoteCommandsWaitType::kResultAvailable,
-        base::BindOnce(&FakeDMServer::OnWaitRemoteCommandResultDone,
-                       weak_ptr_factory_.GetWeakPtr(),
-                       base::Unretained(reactor), command_id)));
-    return;
-  }
-  LOG(INFO) << "Remote command result is available. Resolving the grpc call.";
-  auto resp = BuildWaitRemoteCommandResultResponse(result);
-  reactor->Write(std::move(resp));
-}
-
-void FakeDMServer::OnWaitRemoteCommandAckDone(
-    remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandAcked::
-        Reactor* reactor,
-    int64_t command_id,
-    RemoteCommandsWaitOperation* wait_operation,
-    bool wait_success) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  auto it = waiters_.find(wait_operation);
-  CHECK(it != waiters_.end());
-  waiters_.erase(it);
-
-  if (!wait_success) {
-    reactor->Write(grpc::Status(grpc::StatusCode::CANCELLED,
-                                "Timeout waiting for remote command "
-                                "acknowledgement took more than 10 seconds"));
-    return;
-  }
-  bool command_acked =
-      remote_commands_state()->IsRemoteCommandAcked(command_id);
-  CHECK(command_acked);
-  remote_commands::WaitRemoteCommandAckedResponse resp;
-  reactor->Write(std::move(resp));
-}
-
-void FakeDMServer::HandleWaitRemoteCommandAcked(
-    remote_commands::WaitRemoteCommandAckedRequest request,
-    remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandAcked::
-        Reactor* reactor) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  LOG(INFO) << "Processing WaitRemoteCommandAcked grpc request.";
-  int64_t command_id = request.command_id();
-  bool command_acked =
-      remote_commands_state()->IsRemoteCommandAcked(command_id);
-  if (!command_acked) {
-    LOG(INFO) << "Remote command isn't acknowledged yet.";
-    // Insert the wait operation into the set and bind the erase function to
-    // erase it if the command is acknowledged.
-    waiters_.insert(std::make_unique<RemoteCommandsWaitOperation>(
-        remote_commands_state(), RemoteCommandsWaitType::kAcknowledged,
-        base::BindOnce(&FakeDMServer::OnWaitRemoteCommandAckDone,
-                       weak_ptr_factory_.GetWeakPtr(),
-                       base::Unretained(reactor), command_id)));
-    return;
-  }
-  LOG(INFO) << "Remote command is acknowledged. Resolving the grpc call.";
-  remote_commands::WaitRemoteCommandAckedResponse resp;
-  reactor->Write(std::move(resp));
-}
-
 bool FakeDMServer::StartFakeServer(int port, std::optional<int> fcm_port) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
   LOG(INFO) << "Starting the FakeDMServer with args policy_blob_path="
             << policy_blob_path_ << " client_state_path=" << client_state_path_
             << " grpc_unix_socket_uri=" << grpc_unix_socket_uri_;
 
-  if (!policy_blob_path_.empty() && !base::PathExists(policy_blob_path_)) {
-    LOG(ERROR) << "Policy file " << policy_blob_path_
-               << " does not exist. The server will serve empty policies "
-                  "until it is created.";
+  if (!CreateParentDirectory(client_state_path_) ||
+      !CreateParentDirectory(policy_blob_path_) ||
+      !SeedPolicyBlobFile(policy_blob_path_)) {
+    return false;
   }
 
   LoadPersistedReports(client_state_path_.DirName());
   LoadPersistedRealtimeReports(client_state_path_.DirName());
 
+  policy_invalidator_.Start(fcm_port, http_server(),
+                            client_state_path_.empty()
+                                ? base::FilePath()
+                                : client_state_path_.DirName());
   if (!policy::EmbeddedPolicyTestServer::Start(port)) {
     LOG(ERROR) << "Failed to start the EmbeddedPolicyTestServer";
     return false;
   }
   LOG(INFO) << "Server started running on URL: "
             << EmbeddedPolicyTestServer::GetServiceURL();
-  policy_invalidator_.Start(fcm_port);
+#if BUILDFLAG(IS_CHROMEOS)
   if (grpc_unix_socket_uri_.empty()) {
     LOG(INFO) << "grpc_unix_socket_uri is empty the grpc server won't start";
     return true;
   }
-  StartGrpcServer();
+  grpc_server_ = RemoteCommandsGrpcServer::Start(grpc_unix_socket_uri_,
+                                                 remote_commands_state());
+#else
+  CHECK(grpc_unix_socket_uri_.empty());
+#endif
   return true;
 }
 
@@ -1300,11 +1114,11 @@ static std::vector<base::FilePath> EnumerateSortedReportFiles(
 void FakeDMServer::LoadPersistedReports(const base::FilePath& data_dir) {
   for (const auto& file : EnumerateSortedReportFiles(
            data_dir, FILE_PATH_LITERAL("*_report_*.pb"))) {
-    std::string kind, device_id, content;
+    std::string stem, kind, device_id, content;
     base::Time::Exploded exploded = {};
     em::DeviceManagementRequest req;
     if (!RE2::FullMatch(file.BaseName().MaybeAsASCII(), kReportFileNameRegex,
-                        &kind, &exploded.year, &exploded.month,
+                        &stem, &kind, &exploded.year, &exploded.month,
                         &exploded.day_of_month, &exploded.hour,
                         &exploded.minute, &exploded.second, &device_id) ||
         !base::ReadFileToString(file, &content) ||
@@ -1315,12 +1129,16 @@ void FakeDMServer::LoadPersistedReports(const base::FilePath& data_dir) {
     if (!base::Time::FromLocalExploded(exploded, &timestamp)) {
       timestamp = base::Time::Now();
     }
+    base::FilePath textproto_path =
+        ExistingPathOrEmpty(data_dir.AppendASCII(stem + ".textproto"));
     if (kind == "desktop" && req.has_chrome_desktop_report_request()) {
-      report_storage()->AddBrowserReport(
-          std::move(device_id), req.chrome_desktop_report_request(), timestamp);
+      report_storage()->AddBrowserReport(std::move(device_id),
+                                         req.chrome_desktop_report_request(),
+                                         timestamp, std::move(textproto_path));
     } else if (kind == "profile" && req.has_chrome_profile_report_request()) {
-      report_storage()->AddProfileReport(
-          std::move(device_id), req.chrome_profile_report_request(), timestamp);
+      report_storage()->AddProfileReport(std::move(device_id),
+                                         req.chrome_profile_report_request(),
+                                         timestamp, std::move(textproto_path));
     }
   }
 }
@@ -1336,17 +1154,11 @@ void FakeDMServer::LoadPersistedRealtimeReports(
 
     ::chrome::cros::reporting::proto::UploadEventsRequest request;
     if (request.ParseFromString(content)) {
-      report_storage()->AddRealtimeEvents(request);
+      report_storage()->AddRealtimeEvents(
+          request, ExistingPathOrEmpty(
+                       file.ReplaceExtension(FILE_PATH_LITERAL("textproto"))));
     }
   }
-}
-
-void FakeDMServer::ShutdownGrpcServer(
-    base::OnceClosure server_stopped_callback) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
-  CHECK(grpc_server_);
-  grpc_server_->Stop(kDefaultServerStopTimeoutMs,
-                     std::move(server_stopped_callback));
 }
 
 void FakeDMServer::OnShutdownGrpcServerDone(
@@ -1364,26 +1176,27 @@ void FakeDMServer::TriggerShutdown() {
   if (!grpc_server_) {
     return std::move(shut_down_server_).Run();
   }
-  ShutdownGrpcServer(std::move(shut_down_server_));
+  grpc_server_->Stop(std::move(shut_down_server_));
 }
 
-bool FakeDMServer::WriteURLToPipe(base::ScopedFD&& startup_pipe) {
+bool FakeDMServer::WriteURLsToPipe(base::File startup_pipe) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
   GURL server_url = EmbeddedPolicyTestServer::GetServiceURL();
   GURL realtime_reporting_url =
       EmbeddedPolicyTestServer::GetRealtimeReportingURL();
-  GURL gcm_checkin_url = EmbeddedPolicyTestServer::GetGcmCheckinURL();
-  GURL gcm_registration_url = EmbeddedPolicyTestServer::GetGcmRegistrationURL();
+  GURL gcm_checkin_url = http_server().GetURL(gcm::FakeGCMServer::kCheckinPath);
+  GURL gcm_registration_url =
+      http_server().GetURL(gcm::FakeGCMServer::kRegisterPath);
   std::string server_data = base::StringPrintf(
       "{\"host\": \"%s\", \"port\": %s, \"fcm_port\": %d, "
       "\"realtime_reporting_url\": \"%s\", "
       "\"gcm_checkin_url\": \"%s\", \"gcm_registration_url\": \"%s\"}",
-      server_url.GetHost().c_str(), server_url.GetPort().c_str(),
-      fcm_server()->port(), realtime_reporting_url.spec().c_str(),
-      gcm_checkin_url.spec().c_str(), gcm_registration_url.spec().c_str());
+      server_url.GetHost().c_str(), server_url.GetPort().c_str(), GetFcmPort(),
+      realtime_reporting_url.spec().c_str(), gcm_checkin_url.spec().c_str(),
+      gcm_registration_url.spec().c_str());
 
-  base::File pipe_writer(startup_pipe.release());
-  if (!pipe_writer.WriteAtCurrentPosAndCheck(base::as_byte_span(server_data))) {
+  if (!startup_pipe.WriteAtCurrentPosAndCheck(
+          base::as_byte_span(server_data))) {
     LOG(ERROR) << "Failed to write the server url data to the pipe, data: "
                << server_data;
     return false;
@@ -1459,16 +1272,23 @@ FakeDMServer::HandleRequestOnMainThread(
       prev_browser_count,
       [](em::DeviceManagementRequest& wrapper, const auto& report) {
         *wrapper.mutable_chrome_desktop_report_request() = report;
+      },
+      [this](size_t index, base::FilePath path) {
+        report_storage()->SetBrowserReportPath(index, std::move(path));
       });
   WriteNewReportFiles(
       reports_dir, "profile_report_", report_storage()->GetProfileReports(),
       prev_profile_count,
       [](em::DeviceManagementRequest& wrapper, const auto& report) {
         *wrapper.mutable_chrome_profile_report_request() = report;
+      },
+      [this](size_t index, base::FilePath path) {
+        report_storage()->SetProfileReportPath(index, std::move(path));
       });
   const auto realtime_reports = report_storage()->GetRealtimeReports();
   for (size_t i = prev_realtime_count; i < realtime_reports.size(); ++i) {
-    WriteRealtimeReport(reports_dir, realtime_reports[i]);
+    report_storage()->SetRealtimeReportEventPaths(
+        i, WriteRealtimeReport(reports_dir, realtime_reports[i]));
   }
 
   if (!WriteClientStateFile()) {
@@ -1553,7 +1373,9 @@ bool FakeDMServer::ParsePoliciesJson(const base::DictValue* dict) {
     if (any_policy_set_for_type) {
       std::string serialized_proto;
       CHECK(cloud_policy_settings.SerializeToString(&serialized_proto));
-      policy_storage()->SetPolicyPayload(entry.policy_type, serialized_proto);
+      for (const char* policy_type : entry.policy_types) {
+        policy_storage()->SetPolicyPayload(policy_type, serialized_proto);
+      }
     }
   }
 
@@ -1681,8 +1503,8 @@ bool FakeDMServer::ParsePolicyBlobs(const base::DictValue* dict) {
 bool FakeDMServer::ReadPolicyBlobFile() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(fake_dmserver_main_sequence_checker_);
   if (!base::PathExists(policy_blob_path_)) {
-    LOG(INFO) << "Policy blob file doesn't exist yet.";
-    return true;
+    LOG(INFO) << "Policy blob file doesn't exist.";
+    return ParsePolicyBlob(base::DictValue());
   }
   JSONFileValueDeserializer deserializer(policy_blob_path_);
   int error_code = 0;

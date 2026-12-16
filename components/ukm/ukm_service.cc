@@ -35,7 +35,6 @@
 #include "components/ukm/ukm_recorder_impl.h"
 #include "components/ukm/ukm_rotation_scheduler.h"
 #include "services/metrics/public/cpp/delegating_ukm_recorder.h"
-#include "services/metrics/public/cpp/ukm_recorder_client_interface_registry.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "third_party/metrics_proto/ukm/report.pb.h"
 #include "third_party/metrics_proto/ukm/web_features.pb.h"
@@ -238,13 +237,10 @@ UkmService::UkmService(PrefService* pref_service,
                        metrics::MetricsServiceClient* client,
                        std::unique_ptr<metrics::UkmDemographicMetricsProvider>
                            demographics_provider)
-    : recorder_client_registry_(
-          std::make_unique<metrics::UkmRecorderClientInterfaceRegistry>()),
-      pref_service_(pref_service),
+    : pref_service_(pref_service),
       client_(client),
       demographics_provider_(std::move(demographics_provider)),
-      reporting_service_(client, pref_service, &logs_event_manager_),
-      task_runner_(base::SequencedTaskRunner::GetCurrentDefault()) {
+      reporting_service_(client, pref_service, &logs_event_manager_) {
   DCHECK(pref_service_);
   DCHECK(client_);
 
@@ -316,8 +312,14 @@ void UkmService::RemoveLogsObserver(
   logs_event_manager_.RemoveObserver(observer);
 }
 
+base::CallbackListSubscription UkmService::RegisterLogsClearedCallback(
+    base::RepeatingClosure callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return logs_cleared_callbacks_.Add(std::move(callback));
+}
+
 bool UkmService::IsDebugDataAllowed() const {
-  return client_->IsUkmDebugDataAllowed();
+  return client_->IsMetricsDebugDataAllowed();
 }
 
 void UkmService::Initialize() {
@@ -327,7 +329,7 @@ void UkmService::Initialize() {
   initialize_started_ = true;
 
   DCHECK_EQ(0, report_count_);
-  if (client_->ShouldResetClientIdsOnClonedInstall()) {
+  if (client_->ShouldResetUkmClientIdOnClonedInstall()) {
     ResetClientState(ResetReason::kClonedInstall);
   } else {
     client_id_ = LoadOrGenerateAndStoreClientId(pref_service_);
@@ -417,13 +419,14 @@ void UkmService::Purge() {
   DVLOG(DebuggingLogLevel::Rare) << "UkmService::Purge";
   reporting_service_.ukm_log_store()->Purge();
   UkmRecorderImpl::Purge();
+  NotifyLogsCleared();
 }
 
 void UkmService::PurgeInMemoryRecordings() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DVLOG(DebuggingLogLevel::Rare) << "UkmService::PurgeInMemoryRecordings";
-  logs_event_manager_.NotifyLogsCleared();
   UkmRecorderImpl::Purge();
+  NotifyLogsCleared();
 }
 
 void UkmService::PurgeExtensionsData() {
@@ -449,6 +452,7 @@ void UkmService::PurgeExtensionsData() {
   // Purge data currently in the recordings intended for the next
   // ukm::Report.
   UkmRecorderImpl::PurgeRecordingsWithUrlScheme(kExtensionScheme);
+  NotifyLogsCleared();
 }
 
 void UkmService::PurgeAppsData() {
@@ -483,6 +487,7 @@ void UkmService::PurgeAppsData() {
   UkmRecorderImpl::PurgeRecordingsWithUrlScheme(kIsolatedAppScheme);
   UkmRecorderImpl::PurgeRecordingsWithSourceIdType(SourceIdType::APP_ID);
   UkmRecorderImpl::PurgeRecordingsWithSourceIdType(SourceIdType::IWA_BUNDLE_ID);
+  NotifyLogsCleared();
 }
 
 void UkmService::PurgeMsbbData() {
@@ -499,6 +504,7 @@ void UkmService::PurgeMsbbData() {
 
   // Purge data currently in the recordings intended for the next ukm::Report.
   UkmRecorderImpl::PurgeRecordingsWithMsbbSources();
+  NotifyLogsCleared();
 }
 
 void UkmService::ResetClientState(ResetReason reason) {
@@ -520,11 +526,26 @@ void UkmService::ResetClientState(ResetReason reason) {
 void UkmService::OnClonedInstallDetected() {
   DVLOG(DebuggingLogLevel::Rare)
       << "OnClonedInstallDetected. UKM logs will be purged.";
-  // Purge all logs, as they may come from a previous install. Unfortunately,
-  // since the cloned install detector works asynchronously, it is possible that
-  // this is called after logs were already sent. However, practically speaking,
-  // this should not happen, since logs are only sent late into the session.
-  reporting_service_.ukm_log_store()->Purge();
+  // Purge all logs and in-memory recordings, as they may come from a previous
+  // install. Unfortunately, since the cloned install detector works
+  // asynchronously, it is possible that this is called after logs were already
+  // sent. However, practically speaking, this should not happen, since logs are
+  // only sent late into the session.
+  Purge();
+  if (initialize_started_) {
+    // Consume the pending UKM reset pref and reset the UKM client ID
+    // immediately so post-detection recordings in this session do not reuse
+    // the cloned ID.
+    client_->ShouldResetUkmClientIdOnClonedInstall();
+    ResetClientState(ResetReason::kClonedInstall);
+  }
+}
+
+void UkmService::NotifyLogsCleared() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  ++purge_count_;
+  logs_event_manager_.NotifyLogsCleared();
+  logs_cleared_callbacks_.Notify();
 }
 
 void UkmService::RegisterMetricsProvider(
@@ -542,22 +563,6 @@ void UkmService::RegisterPrefs(PrefRegistrySimple* registry) {
 bool UkmService::ShouldUseMetricsConsentRestructure() const {
   return metrics::MetricsReportingChoiceService::
       ShouldUseMetricsConsentRestructure();
-}
-
-void UkmService::OnRecorderParametersChanged() {
-  task_runner_->PostTask(
-      FROM_HERE, base::BindOnce(&UkmService::OnRecorderParametersChangedImpl,
-                                self_ptr_factory_.GetWeakPtr()));
-}
-
-void UkmService::OnRecorderParametersChangedImpl() {
-  auto params = mojom::UkmRecorderParameters::New();
-  params->is_enabled = recording_enabled();
-
-  std::set<uint64_t> events = GetObservedEventHashes();
-  params->event_hash_bypass_list.insert(params->event_hash_bypass_list.end(),
-                                        events.begin(), events.end());
-  recorder_client_registry_->SetRecorderParameters(std::move(params));
 }
 
 void UkmService::StartInitTask() {

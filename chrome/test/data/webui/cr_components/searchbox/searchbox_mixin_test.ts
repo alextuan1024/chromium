@@ -158,11 +158,13 @@ async function showDeletableMatches(element: TestSearchboxMixinElement):
       supportsDeletion: true,
     }),
     ...['https://local', 'https://local.test/1', 'https://local.test/2'].map(
-        url => createUrlMatch({
-          fillIntoEdit: url,
-          destinationUrl: url,
-          supportsDeletion: true,
-        })),
+        url => {
+          return createUrlMatch({
+            fillIntoEdit: url,
+            destinationUrl: url,
+            supportsDeletion: true,
+          });
+        }),
   ];
   await simulateUserTextInput(element.getInputElement(), 'https://local');
   element.onAutocompleteResultChanged(createAutocompleteResult({
@@ -2735,7 +2737,6 @@ suite('SearchboxMixinTest', () => {
 
         assertFalse(shiftTabEvent.defaultPrevented);
         const lastInput = mockInput.lastInput();
-        assertTrue(!!lastInput);
         assertEquals('', lastInput.inline);
         assertEquals('you', lastInput.text);
       });
@@ -4308,7 +4309,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
             'ArrowDown');
         await microtasksFinished();
         assertEquals('test default', mockInput.inputElement.value);
-        assertEquals(' default', mockInput.lastInput()?.inline);
+        assertEquals(' default', mockInput.lastInput().inline);
 
         // Advancing focus to AIM button clears inline autocompletion highlight
         // while keeping the autocompleted text.
@@ -4327,7 +4328,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
             'Tab');
         await microtasksFinished();
         assertEquals('test default', mockInput.inputElement.value);
-        assertEquals('', mockInput.lastInput()?.inline);
+        assertEquals('', mockInput.lastInput().inline);
       });
 
   test(
@@ -4353,7 +4354,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
         await microtasksFinished();
 
         assertEquals('test default', mockInput.inputElement.value);
-        assertEquals(' default', mockInput.lastInput()?.inline);
+        assertEquals(' default', mockInput.lastInput().inline);
 
         // Pressing Tab moves virtual focus to the context entrypoint (+)
         // button (line -1) and restores the typed input text.
@@ -4368,7 +4369,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
             },
             element.selection);
         assertEquals('test', mockInput.inputElement.value);
-        assertEquals('', mockInput.lastInput()?.inline);
+        assertEquals('', mockInput.lastInput().inline);
       });
 
   test(
@@ -5147,7 +5148,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
             {line: 2, state: SelectionLineState.kNormal, actionIndex: 0},
             element.selection);
         assertEquals('https://local.test/2', mockInput.inputElement.value);
-        assertEquals('', mockInput.lastInput()?.inline);
+        assertEquals('', mockInput.lastInput().inline);
 
         // Deleting the last match selects the new last match.
         mockInput.inputElement.dispatchEvent(
@@ -5166,7 +5167,7 @@ suite('SearchboxMixinVirtualFocusTest', () => {
             {line: 0, state: SelectionLineState.kNormal, actionIndex: 0},
             element.selection);
         assertEquals('https://local.test', mockInput.inputElement.value);
-        assertEquals('.test', mockInput.lastInput()?.inline);
+        assertEquals('.test', mockInput.lastInput().inline);
       });
 
   test(

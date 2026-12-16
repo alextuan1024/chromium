@@ -9,7 +9,6 @@
 
 #import "base/ios/block_types.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_consumer.h"
-#import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_header_view_delegate.h"
 #import "ios/chrome/browser/shared/ui/util/ui_view_controller_with_display_tracing.h"
 
 @class ContentSuggestionsViewController;
@@ -33,7 +32,6 @@ typedef NS_ENUM(NSInteger, FeedLayoutUpdateType);
 @interface NewTabPageViewController
     : UIViewControllerWithDisplayTracing <NewTabPageConsumer,
                                           NewTabPageScrollConsumer,
-                                          NewTabPageHeaderViewDelegate,
                                           UIScrollViewDelegate>
 
 // View controller wrapping the feed.
@@ -95,9 +93,6 @@ typedef NS_ENUM(NSInteger, FeedLayoutUpdateType);
 // Handles the actions for the NTP shortcuts, like Lens or voice search.
 @property(nonatomic, weak) id<NewTabPageShortcutsHandler> NTPShortcutsHandler;
 
-// `YES` if the NTP is currently visible.
-@property(nonatomic, assign) BOOL NTPVisible;
-
 // The layout guide center for referencing views.
 @property(nonatomic, weak) LayoutGuideCenter* layoutGuideCenter;
 
@@ -107,9 +102,6 @@ typedef NS_ENUM(NSInteger, FeedLayoutUpdateType);
 - (instancetype)initWithNibName:(NSString*)name
                          bundle:(NSBundle*)bundle NS_UNAVAILABLE;
 - (instancetype)initWithCoder:(NSCoder*)coder NS_UNAVAILABLE;
-
-// Indicates to the receiver to update its state to focus the omnibox.
-- (void)focusOmnibox;
 
 // Called when a snapshot of the content will be taken.
 - (void)willUpdateSnapshot;
@@ -136,11 +128,6 @@ typedef NS_ENUM(NSInteger, FeedLayoutUpdateType);
 // Sets the feed collection contentOffset to the top of the page. Resets fake
 // omnibox back to initial state.
 - (void)setContentOffsetToTop;
-
-// Sets the NTP collection view's scroll position to `contentOffset`, unless it
-// is beyond the top of the feed. In that case, sets the scroll position to the
-// top of the feed.
-- (void)setContentOffsetToTopOfFeedOrLess:(CGFloat)contentOffset;
 
 // Updates the scroll position to account for the feed promo being removed.
 - (void)updateScrollPositionForFeedTopSectionClosed;

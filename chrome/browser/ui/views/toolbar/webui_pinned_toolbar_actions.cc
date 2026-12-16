@@ -13,6 +13,7 @@
 #include "base/memory/raw_ref.h"
 #include "base/notimplemented.h"
 #include "base/notreached.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/actions/chrome_action_properties.h"
 #include "chrome/browser/ui/browser_actions.h"
@@ -32,6 +33,7 @@
 #include "chrome/browser/ui/webui/webui_toolbar/utils/toolbar_button_utils.h"
 #include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"
 #include "chrome/grit/generated_resources.h"
+#include "components/contextual_tasks/public/features.h"
 #include "ui/actions/actions.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -225,7 +227,7 @@ void WebUIPinnedToolbarActions::OnActionsChanged() {
 
   auto& icon_table = delegate_->GetIconTable();
 
-  auto add_state = [&](actions::ActionId id) {
+  auto add_state = [&](actions::ActionId id, bool pinned) {
     // Don't add two copies of one button, e.g. if pinned and popped-out.
     if (processed_actions.contains(id)) {
       return;
@@ -246,10 +248,13 @@ void WebUIPinnedToolbarActions::OnActionsChanged() {
     CHECK(mojo_id) << "Unsupported pinned action type " << id;
     auto state = toolbar_ui_api::mojom::PinnedToolbarActionState::New();
     state->action = *mojo_id;
+    state->is_context_menu_visible = menu_runner_ &&
+                                     menu_runner_->IsRunning() &&
+                                     active_context_menu_action_ == id;
     state->highlighted =
-        IsActionHighlighted(id) || (menu_runner_ && menu_runner_->IsRunning() &&
-                                    active_context_menu_action_ == id);
+        IsActionHighlighted(id) || state->is_context_menu_visible;
     state->enabled = item->GetEnabled();
+    state->reorderable = pinned && CanReorderPinnedActions();
     state->activated = item->GetProperty(kActionItemUnderlineIndicatorKey);
     switch (item->GetProperty(kActionItemEngagedIndicatorStyleKey)) {
       case ActionItemEngagedIndicatorStyle::kUnderline:
@@ -262,7 +267,17 @@ void WebUIPinnedToolbarActions::OnActionsChanged() {
         break;
     }
     state->tooltip = item->GetTooltipText();
-    state->accessibility_text = item->GetAccessibleName();
+    // Like native PinnedActionToolbarButton, fall back to the tooltip when the
+    // action has no accessible name, and announce the pinned state to screen
+    // readers by wrapping the name of pinned (not popped-out) actions.
+    const std::u16string accessible_name(item->GetAccessibleName().empty()
+                                             ? item->GetTooltipText()
+                                             : item->GetAccessibleName());
+    state->accessibility_text =
+        pinned && !accessible_name.empty()
+            ? l10n_util::GetStringFUTF16(
+                  IDS_PINNED_ACTION_BUTTON_ACCESSIBLE_TITLE, accessible_name)
+            : accessible_name;
     if (auto element_id = webui_toolbar::ActionIdToElementIdentifier(id)) {
       state->element_id = element_id.GetName();
     }
@@ -311,7 +326,7 @@ void WebUIPinnedToolbarActions::OnActionsChanged() {
   };
 
   for (actions::ActionId id : model_->PinnedActionIds()) {
-    add_state(id);
+    add_state(id, /*pinned=*/true);
   }
 
   if (!states.empty()) {
@@ -323,7 +338,7 @@ void WebUIPinnedToolbarActions::OnActionsChanged() {
   }
 
   for (actions::ActionId id : active_actions_) {
-    add_state(id);
+    add_state(id, /*pinned=*/false);
   }
 
   if (!processed_actions.contains(kActionShowDownloads)) {
@@ -610,8 +625,16 @@ WebUIPinnedToolbarActions::GetVisiblePinnedActionIds() {
   return visible_pinned_actions;
 }
 
+bool WebUIPinnedToolbarActions::CanReorderPinnedActions() const {
+  return delegate_->GetBrowser()->GetProfile()->IsRegularProfile();
+}
+
 void WebUIPinnedToolbarActions::MovePinnedAction(actions::ActionId action_id,
                                                  int target_index) {
+  // The renderer is not trusted to respect `reorderable`, so check again here.
+  if (!CanReorderPinnedActions()) {
+    return;
+  }
   // `target_index` passed from WebUI is the index within the visible pinned
   // actions. Map it to the index in `model_->PinnedActionIds()`.
   std::vector<actions::ActionId> visible_pinned_actions =
@@ -630,7 +653,16 @@ void WebUIPinnedToolbarActions::MovePinnedAction(actions::ActionId action_id,
 
 void WebUIPinnedToolbarActions::MovePinnedActionBy(actions::ActionId action_id,
                                                    int delta) {
-  CHECK(IsActionPinned(action_id), base::NotFatalUntil::M162);
+  if (!CanReorderPinnedActions()) {
+    return;
+  }
+  // The renderer's view of which actions are pinned can lag behind the
+  // browser, e.g. if the action was unpinned while a keyboard reorder request
+  // was in flight. Popped-out (active but unpinned) actions can't be
+  // reordered, so ignore the request.
+  if (!IsActionPinned(action_id)) {
+    return;
+  }
   const auto& pinned_actions = GetVisiblePinnedActionIds();
   auto iter = std::ranges::find(pinned_actions, action_id);
   if (iter == pinned_actions.end()) {
@@ -651,13 +683,29 @@ void WebUIPinnedToolbarActions::Invoke(
   if (!id) {
     return;
   }
-  if (actions::ActionItem* action = GetActionItemFor(*id)) {
-    action->InvokeAction(
-        actions::ActionInvocationContext::Builder()
-            .SetProperty(kSidePanelOpenTriggerKey,
-                         SidePanelOpenTrigger::kPinnedEntryToolbarButton)
-            .Build());
+  actions::ActionItem* action = GetActionItemFor(*id);
+  // `InvokeAction()` is a no-op for a disabled action, so it must not be
+  // recorded as an activation. The WebUI may not have received the disabled
+  // state yet when the user clicks.
+  if (!action || !action->GetEnabled()) {
+    return;
   }
+  // Matches `EphemeralButtonActionViewInterface` in the Views toolbar: an
+  // unpinned Contextual Tasks button is the ephemeral button, whose presses
+  // are recorded by the action itself, so it does not count as a pinned
+  // toolbar button activation.
+  const bool is_unpinned_contextual_tasks_button =
+      *id == kActionSidePanelShowContextualTasks &&
+      contextual_tasks::IsContextualTasksEphemeralPinButtonRefactorEnabled() &&
+      !IsActionPinned(*id);
+  if (!is_unpinned_contextual_tasks_button) {
+    RecordPinnedToolbarButtonActivation(*id);
+  }
+  action->InvokeAction(
+      actions::ActionInvocationContext::Builder()
+          .SetProperty(kSidePanelOpenTriggerKey,
+                       SidePanelOpenTrigger::kPinnedEntryToolbarButton)
+          .Build());
 }
 
 void WebUIPinnedToolbarActions::HandleContextMenu(
@@ -763,10 +811,6 @@ void WebUIPinnedToolbarActions::HandleContextMenu(
       action_id = kActionSendSharedTabGroupFeedback;
       break;
     case toolbar_ui_api::mojom::ContextMenuType::
-        kPinnedActionSidePanelShowComments:
-      action_id = kActionSidePanelShowComments;
-      break;
-    case toolbar_ui_api::mojom::ContextMenuType::
         kPinnedActionShowAiOverlayDialog:
       action_id = kActionShowAiOverlayDialog;
       break;
@@ -776,10 +820,6 @@ void WebUIPinnedToolbarActions::HandleContextMenu(
     case toolbar_ui_api::mojom::ContextMenuType::
         kPinnedActionGlicSmartSelection:
       action_id = kActionGlicSmartSelectionToolbar;
-      break;
-    case toolbar_ui_api::mojom::ContextMenuType::
-        kPinnedActionSidePanelShowHistory:
-      action_id = kActionSidePanelShowHistory;
       break;
     case toolbar_ui_api::mojom::ContextMenuType::kPinnedActionShowChromeLabs:
       action_id = kActionShowChromeLabs;

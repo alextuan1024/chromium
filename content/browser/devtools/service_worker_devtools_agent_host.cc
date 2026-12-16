@@ -260,6 +260,9 @@ ServiceWorkerDevToolsAgentHost::~ServiceWorkerDevToolsAgentHost() {
 }
 
 bool ServiceWorkerDevToolsAgentHost::AttachSession(DevToolsSession* session) {
+  if (!session->GetClient()->MayAttachToWorker(this)) {
+    return false;
+  }
   session->CreateAndAddHandler<protocol::IOHandler>(GetIOContext());
   session->CreateAndAddHandler<protocol::InspectorHandler>();
   session->CreateAndAddHandler<protocol::NetworkHandler>(
@@ -351,8 +354,14 @@ void ServiceWorkerDevToolsAgentHost::UpdateClientSecurityState(
         dip_reporter) {
   CHECK(client_security_state, base::NotFatalUntil::M159);
   client_security_state_ = std::move(client_security_state);
-  coep_reporter_.Bind(std::move(coep_reporter));
-  dip_reporter_.Bind(std::move(dip_reporter));
+  coep_reporter_.reset();
+  if (coep_reporter) {
+    coep_reporter_.Bind(std::move(coep_reporter));
+  }
+  dip_reporter_.reset();
+  if (dip_reporter) {
+    dip_reporter_.Bind(std::move(dip_reporter));
+  }
 }
 
 void ServiceWorkerDevToolsAgentHost::WorkerStarted(
@@ -364,6 +373,17 @@ void ServiceWorkerDevToolsAgentHost::WorkerStarted(
   worker_process_id_ = worker_process_id;
   worker_route_id_ = worker_route_id;
   UpdateProcessHost();
+
+  scoped_refptr<ServiceWorkerDevToolsAgentHost> retain_this(this);
+  std::vector<DevToolsSession*> restricted_sessions;
+  for (DevToolsSession* session : sessions()) {
+    if (!session->GetClient()->MayAttachToWorker(this)) {
+      restricted_sessions.push_back(session);
+    }
+  }
+  if (!restricted_sessions.empty()) {
+    ForceDetachRestrictedSessions(restricted_sessions);
+  }
 }
 
 void ServiceWorkerDevToolsAgentHost::WorkerStopped() {
@@ -505,6 +525,10 @@ ServiceWorkerDevToolsAgentHost::CreateNetworkFactoryParamsForDevTools() {
 
 RenderProcessHost* ServiceWorkerDevToolsAgentHost::GetProcessHost() {
   return RenderProcessHost::FromID(worker_process_id_);
+}
+
+StoragePartition* ServiceWorkerDevToolsAgentHost::GetStoragePartition() {
+  return context_wrapper_ ? context_wrapper_->storage_partition() : nullptr;
 }
 
 std::optional<network::CrossOriginEmbedderPolicy>

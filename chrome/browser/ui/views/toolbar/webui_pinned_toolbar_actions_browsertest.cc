@@ -19,7 +19,9 @@
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
+#include "base/test/metrics/user_action_tester.h"
 #include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/app/vector_icons/vector_icons.h"
@@ -49,6 +51,7 @@
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/browser_apis/ui_controllers/toolbar/toolbar_ui_api_data_model.mojom.h"
+#include "components/contextual_tasks/public/features.h"
 #include "components/vector_icons/vector_icons.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
@@ -156,6 +159,17 @@ std::optional<ui::AXNodeData> FindAccessibilityNodeData(
   return *it;
 }
 
+constexpr char kPinnedActivationAction[] =
+    "Actions.PinnedToolbarButtonActivation";
+
+// Returns the per-action variant of `kPinnedActivationAction` for `action_id`.
+std::string GetPinnedActivationActionName(actions::ActionId action_id) {
+  std::optional<std::string> action_name =
+      actions::ActionIdMap::ActionIdToString(action_id);
+  CHECK(action_name.has_value());
+  return base::StrCat({kPinnedActivationAction, ".", *action_name});
+}
+
 }  // namespace
 
 class WebUIPinnedToolbarActionsBrowserTest
@@ -203,7 +217,14 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
   }
 }
 
-IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest, PinAllTogether) {
+// TODO(crbug.com/595432656): Flaky timeouts on Mac, Linux, and Windows CI.
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+#define MAYBE_PinAllTogether DISABLED_PinAllTogether
+#else
+#define MAYBE_PinAllTogether PinAllTogether
+#endif
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       MAYBE_PinAllTogether) {
   for (const auto& [action_id, mojom_action] : kActionMappings) {
     PinAction(action_id, mojom_action);
     EXPECT_NO_FATAL_FAILURE(VerifyPinnedToolbarWidth());
@@ -330,6 +351,65 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest, SidePanelToggle) {
   EXPECT_TRUE(ClickPinnedAction(mojom_action));
   ASSERT_TRUE(
       base::test::RunUntil([&]() { return !is_any_side_panel_showing(); }));
+}
+
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       PinnedClickRecordsActivationUserActions) {
+  constexpr actions::ActionId kActionId = kActionSidePanelShowCustomizeChrome;
+  constexpr auto kMojomAction =
+      toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowCustomizeChrome;
+  base::UserActionTester user_action_tester;
+
+  model_->UpdatePinnedState(kActionId, true);
+  ASSERT_TRUE(WaitForPinnedActionVisible(kMojomAction));
+
+  ASSERT_TRUE(ClickPinnedAction(kMojomAction));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return user_action_tester.GetActionCount(kPinnedActivationAction) == 1;
+  }));
+  EXPECT_EQ(1, user_action_tester.GetActionCount(
+                   GetPinnedActivationActionName(kActionId)));
+}
+
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       PoppedOutClickRecordsActivationUserActions) {
+  constexpr actions::ActionId kActionId = kActionSidePanelShowCustomizeChrome;
+  constexpr auto kMojomAction =
+      toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowCustomizeChrome;
+  base::UserActionTester user_action_tester;
+
+  ASSERT_FALSE(model_->Contains(kActionId));
+  GetPinnedToolbarActions()->ShowActionEphemerallyInToolbar(kActionId, true);
+  ASSERT_TRUE(WaitForPinnedActionVisible(kMojomAction));
+
+  ASSERT_TRUE(ClickPinnedAction(kMojomAction));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return user_action_tester.GetActionCount(kPinnedActivationAction) == 1;
+  }));
+  EXPECT_EQ(1, user_action_tester.GetActionCount(
+                   GetPinnedActivationActionName(kActionId)));
+}
+
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       DisabledActionDoesNotRecordActivationUserActions) {
+  constexpr actions::ActionId kActionId = kActionSidePanelShowCustomizeChrome;
+  constexpr auto kMojomAction =
+      toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowCustomizeChrome;
+  base::UserActionTester user_action_tester;
+  actions::ActionItem* action_item = actions::ActionManager::Get().FindAction(
+      kActionId, BrowserActions::From(browser())->root_action_item());
+  ASSERT_TRUE(action_item);
+
+  model_->UpdatePinnedState(kActionId, true);
+  ASSERT_TRUE(WaitForPinnedActionVisible(kMojomAction));
+
+  // Simulates a click that reaches the browser after the action was disabled
+  // but before the WebUI received the disabled state.
+  action_item->SetEnabled(false);
+  GetPinnedToolbarActions()->Invoke(kMojomAction);
+  EXPECT_EQ(0, user_action_tester.GetActionCount(kPinnedActivationAction));
+  EXPECT_EQ(0, user_action_tester.GetActionCount(
+                   GetPinnedActivationActionName(kActionId)));
 }
 
 IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest, InvokeActions) {
@@ -668,8 +748,8 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
       expected_highlight_rgb,
       EvalJsOnPinnedAction(
           mojom_action,
-          "return innerBtn ? getComputedStyle(innerBtn).backgroundColor : "
-          "'(null)';"));
+          "const bg = btn?.shadowRoot?.querySelector('#background'); "
+          "return bg ? getComputedStyle(bg).backgroundColor : '(null)';"));
 
   // While the action is highlighted (e.g. side panel open), the circle
   // highlight background is suppressed.
@@ -941,11 +1021,18 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
   model_->UpdatePinnedState(action_id, true);
   ASSERT_TRUE(WaitForPinnedActionVisible(mojom_action));
 
+  // Like native PinnedActionToolbarButton, a pinned action's accessible name
+  // has the pinned state appended for screen readers.
+  auto pinned_name = [](const std::u16string& name) {
+    return base::UTF16ToUTF8(l10n_util::GetStringFUTF16(
+        IDS_PINNED_ACTION_BUTTON_ACCESSIBLE_TITLE, name));
+  };
+
   // Test the default appropriate values are set for the tooltip and ax text.
   std::string default_name =
-      base::UTF16ToUTF8(action_item->GetAccessibleName().empty()
-                            ? action_item->GetTooltipText()
-                            : action_item->GetAccessibleName());
+      pinned_name(std::u16string(action_item->GetAccessibleName().empty()
+                                     ? action_item->GetTooltipText()
+                                     : action_item->GetAccessibleName()));
   // Like native PinnedActionToolbarButton, the accessible description is
   // explicitly empty; the tooltip is exposed separately.
   const std::string_view kEmptyDescription = "";
@@ -986,18 +1073,40 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
   // Test all values are provided.
   action_item->SetTooltipText(u"tooltip");
   action_item->SetAccessibleName(u"accessible_name");
-  ASSERT_TRUE(WaitForButtonAccessibleState(
-      web_contents, print_node_id, "accessible_name", kEmptyDescription));
+  ASSERT_TRUE(WaitForButtonAccessibleState(web_contents, print_node_id,
+                                           pinned_name(u"accessible_name"),
+                                           kEmptyDescription));
 
   // Test accessible_name is empty (Fallback to Tooltip).
   action_item->SetAccessibleName(u"");
-  ASSERT_TRUE(WaitForButtonAccessibleState(web_contents, print_node_id,
-                                           "tooltip", kEmptyDescription));
+  ASSERT_TRUE(WaitForButtonAccessibleState(
+      web_contents, print_node_id, pinned_name(u"tooltip"), kEmptyDescription));
 
-  // Test tooltip and accessible_name are empty.
+  // Test tooltip and accessible_name are empty. No pinned suffix is added to an
+  // empty name.
   action_item->SetTooltipText(u"");
   ASSERT_TRUE(WaitForButtonAccessibleState(web_contents, print_node_id, "",
                                            kEmptyDescription));
+
+  // A popped-out (unpinned) action uses the plain name, and the name updates
+  // when the pinned state changes.
+  action_item->SetAccessibleName(u"accessible_name");
+  ASSERT_TRUE(WaitForButtonAccessibleState(web_contents, print_node_id,
+                                           pinned_name(u"accessible_name"),
+                                           kEmptyDescription));
+  webui_toolbar_view->GetPinnedToolbarActions()->ShowActionEphemerallyInToolbar(
+      action_id, /*show=*/true);
+  model_->UpdatePinnedState(action_id, false);
+  std::optional<ui::AXNodeData> popped_out_node;
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    popped_out_node = FindAccessibilityNodeData(
+        web_contents, [&](const ui::AXNodeData& data) {
+          return data.role == ax::mojom::Role::kToggleButton &&
+                 data.GetStringAttribute(ax::mojom::StringAttribute::kName) ==
+                     "accessible_name";
+        });
+    return popped_out_node.has_value();
+  })) << "No popped-out toggle button named \"accessible_name\" found.";
 }
 
 IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest, ToolbarDivider) {
@@ -1352,6 +1461,160 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
   model_->UpdatePinnedState(action2, false);
 }
 
+// A popped-out (active but unpinned) action can't be reordered. A reorder
+// request for one, e.g. from a stale renderer, must be ignored rather than
+// crash.
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       MovePinnedActionBy_IgnoresPoppedOutAction) {
+  auto* pinned_actions = GetPinnedToolbarActions();
+
+  // Ensure nothing is pinned before testing.
+  while (!pinned_actions->PinnedActionIds().empty()) {
+    model_->UpdatePinnedState(pinned_actions->PinnedActionIds().front(),
+                              /*should_pin=*/false);
+  }
+
+  actions::ActionId pinned1 = kActionClearBrowsingData;
+  actions::ActionId pinned2 = kActionPrint;
+  actions::ActionId popped_out = kActionTaskManager;
+
+  model_->UpdatePinnedState(pinned1, /*should_pin=*/true);
+  model_->UpdatePinnedState(pinned2, /*should_pin=*/true);
+  pinned_actions->UpdateActionState(popped_out, /*is_active=*/true);
+  ASSERT_TRUE(pinned_actions->IsActionPoppedOut(popped_out));
+
+  const std::vector<actions::ActionId> expected_pinned = {pinned1, pinned2};
+  ASSERT_EQ(pinned_actions->PinnedActionIds(), expected_pinned);
+
+  pinned_actions->MovePinnedActionBy(popped_out, -1);
+
+  EXPECT_EQ(pinned_actions->PinnedActionIds(), expected_pinned);
+  EXPECT_TRUE(pinned_actions->IsActionPoppedOut(popped_out));
+
+  pinned_actions->MovePinnedActionBy(popped_out, 1);
+
+  EXPECT_EQ(pinned_actions->PinnedActionIds(), expected_pinned);
+  EXPECT_TRUE(pinned_actions->IsActionPoppedOut(popped_out));
+
+  // Cleanup.
+  pinned_actions->UpdateActionState(popped_out, /*is_active=*/false);
+  model_->UpdatePinnedState(pinned1, /*should_pin=*/false);
+  model_->UpdatePinnedState(pinned2, /*should_pin=*/false);
+}
+
+// Pinned actions are reorderable in regular windows, while popped-out actions
+// and the divider aren't.
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       ReorderableStateInRegularWindow) {
+  auto* pinned_actions = GetPinnedToolbarActions();
+
+  // Ensure nothing is pinned before testing.
+  while (!pinned_actions->PinnedActionIds().empty()) {
+    model_->UpdatePinnedState(pinned_actions->PinnedActionIds().front(),
+                              /*should_pin=*/false);
+  }
+
+  model_->UpdatePinnedState(kActionPrint, /*should_pin=*/true);
+  pinned_actions->UpdateActionState(kActionTaskManager, /*is_active=*/true);
+  ASSERT_TRUE(pinned_actions->IsActionPoppedOut(kActionTaskManager));
+
+  bool found_print = false;
+  bool found_task_manager = false;
+  const WebUIToolbarControlDelegate* delegate =
+      GetWebUIToolbarWebView(browser());
+  for (const auto& state : delegate->GetState().pinned_toolbar_actions_state) {
+    switch (state->action) {
+      case toolbar_ui_api::mojom::PinnedToolbarAction::kPrint:
+        found_print = true;
+        EXPECT_TRUE(state->reorderable);
+        break;
+      case toolbar_ui_api::mojom::PinnedToolbarAction::kTaskManager:
+        found_task_manager = true;
+        EXPECT_FALSE(state->reorderable);
+        break;
+      case toolbar_ui_api::mojom::PinnedToolbarAction::kDivider:
+        EXPECT_FALSE(state->reorderable);
+        break;
+      default:
+        break;
+    }
+  }
+  EXPECT_TRUE(found_print);
+  EXPECT_TRUE(found_task_manager);
+
+  // Cleanup.
+  pinned_actions->UpdateActionState(kActionTaskManager, /*is_active=*/false);
+  model_->UpdatePinnedState(kActionPrint, /*should_pin=*/false);
+}
+
+// Incognito windows share the original profile's pinned actions model. Like the
+// Views toolbar, they must not reorder its pinned actions, by drag and drop or
+// with the keyboard.
+IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsBrowserTest,
+                       DoesNotReorderPinnedActionsFromIncognito) {
+  auto* pinned_actions = GetPinnedToolbarActions();
+
+  // Ensure nothing is pinned before testing.
+  while (!pinned_actions->PinnedActionIds().empty()) {
+    model_->UpdatePinnedState(pinned_actions->PinnedActionIds().front(),
+                              /*should_pin=*/false);
+  }
+
+  actions::ActionId action1 = kActionTaskManager;
+  actions::ActionId action2 = kActionPrint;
+  model_->UpdatePinnedState(action1, /*should_pin=*/true);
+  model_->UpdatePinnedState(action2, /*should_pin=*/true);
+  const std::vector<actions::ActionId> expected_pinned = {action1, action2};
+  ASSERT_EQ(model_->PinnedActionIds(), expected_pinned);
+
+  BrowserWindowInterface* incognito_browser = CreateIncognitoBrowser();
+  ASSERT_TRUE(incognito_browser);
+  ASSERT_EQ(model_.get(),
+            PinnedToolbarActionsModel::Get(incognito_browser->GetProfile()));
+  WebUIToolbarWebView* incognito_toolbar =
+      GetWebUIToolbarWebView(incognito_browser);
+  ASSERT_TRUE(incognito_toolbar);
+
+  // Both actions are displayed, but the renderer is told that none of them is
+  // reorderable.
+  const WebUIToolbarControlDelegate* incognito_delegate = incognito_toolbar;
+  const auto& states =
+      incognito_delegate->GetState().pinned_toolbar_actions_state;
+  ASSERT_EQ(3u, states.size());
+  EXPECT_EQ(toolbar_ui_api::mojom::PinnedToolbarAction::kTaskManager,
+            states[0]->action);
+  EXPECT_EQ(toolbar_ui_api::mojom::PinnedToolbarAction::kPrint,
+            states[1]->action);
+  EXPECT_EQ(toolbar_ui_api::mojom::PinnedToolbarAction::kDivider,
+            states[2]->action);
+  for (const auto& state : states) {
+    EXPECT_FALSE(state->reorderable) << state->action;
+  }
+
+  // Reorder requests from the renderer are ignored.
+  incognito_toolbar->MovePinnedToolbarAction(
+      toolbar_ui_api::mojom::PinnedToolbarAction::kPrint, 0);
+  EXPECT_EQ(model_->PinnedActionIds(), expected_pinned);
+
+  incognito_toolbar->MovePinnedToolbarActionBy(
+      toolbar_ui_api::mojom::PinnedToolbarAction::kTaskManager, 1);
+  EXPECT_EQ(model_->PinnedActionIds(), expected_pinned);
+
+  incognito_toolbar->MovePinnedToolbarActionBy(
+      toolbar_ui_api::mojom::PinnedToolbarAction::kPrint, -1);
+  EXPECT_EQ(model_->PinnedActionIds(), expected_pinned);
+
+  // The same requests from the regular window still reorder the actions.
+  GetWebUIToolbarWebView(browser())->MovePinnedToolbarActionBy(
+      toolbar_ui_api::mojom::PinnedToolbarAction::kPrint, -1);
+  const std::vector<actions::ActionId> expected_reordered = {action2, action1};
+  EXPECT_EQ(model_->PinnedActionIds(), expected_reordered);
+
+  // Cleanup.
+  model_->UpdatePinnedState(action1, /*should_pin=*/false);
+  model_->UpdatePinnedState(action2, /*should_pin=*/false);
+}
+
 class WebUIPinnedToolbarActionsAiOverlayBrowserTest
     : public WebUIPinnedToolbarActionsBrowserTest {
  public:
@@ -1440,26 +1703,6 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsAiOverlayBrowserTest,
   EXPECT_TRUE(IsPinnedActionVisible(kMojomAction));
 }
 
-class WebUIPinnedToolbarActionsByDateHistoryBrowserTest
-    : public WebUIPinnedToolbarActionsBrowserTest {
- public:
-  WebUIPinnedToolbarActionsByDateHistoryBrowserTest() {
-    feature_list_.InitAndEnableFeature(features::kByDateHistoryInSidePanel);
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsByDateHistoryBrowserTest,
-                       PinUnpinHistory) {
-  PinAction(kActionSidePanelShowHistory,
-            toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowHistory);
-  UnpinAction(
-      kActionSidePanelShowHistory,
-      toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowHistory);
-}
-
 class WebUIPinnedToolbarActionsTtcBrowserTest
     : public WebUIPinnedToolbarActionsBrowserTest {
  public:
@@ -1537,4 +1780,56 @@ IN_PROC_BROWSER_TEST_F(WebUIPinnedToolbarActionsSmartSelectionBrowserTest,
   PinAction(
       kActionGlicSmartSelectionToolbar,
       toolbar_ui_api::mojom::PinnedToolbarAction::kGlicSmartSelectionToolbar);
+}
+
+class WebUIPinnedToolbarActionsContextualTasksEphemeralBrowserTest
+    : public WebUIPinnedToolbarActionsBrowserTest {
+ public:
+  WebUIPinnedToolbarActionsContextualTasksEphemeralBrowserTest() {
+    feature_list_.InitWithFeatures(
+        {contextual_tasks::kContextualTasksPinningV2,
+         contextual_tasks::kContextualTasksEphemeralPinButtonRefactor},
+        {});
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+// Matches the Views toolbar: presses on the unpinned (ephemeral) Contextual
+// Tasks button are not pinned toolbar button activations.
+IN_PROC_BROWSER_TEST_F(
+    WebUIPinnedToolbarActionsContextualTasksEphemeralBrowserTest,
+    UnpinnedButtonSkipsActivationUserActions) {
+  constexpr actions::ActionId kContextualTasksId =
+      kActionSidePanelShowContextualTasks;
+  constexpr auto kContextualTasksMojomAction =
+      toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowContextualTasks;
+  ASSERT_TRUE(
+      contextual_tasks::IsContextualTasksEphemeralPinButtonRefactorEnabled());
+
+  base::UserActionTester user_action_tester;
+  WebUIPinnedToolbarActions* pinned_actions = GetPinnedToolbarActions();
+  actions::ActionItem* contextual_tasks_action =
+      actions::ActionManager::Get().FindAction(
+          kContextualTasksId,
+          BrowserActions::From(browser())->root_action_item());
+  ASSERT_TRUE(contextual_tasks_action);
+
+  // Click the unpinned, popped-out Contextual Tasks button.
+  model_->UpdatePinnedState(kContextualTasksId, false);
+  pinned_actions->ShowActionEphemerallyInToolbar(kContextualTasksId, true);
+  ASSERT_TRUE(WaitForPinnedActionVisible(kContextualTasksMojomAction));
+  ASSERT_FALSE(pinned_actions->IsActionPinned(kContextualTasksId));
+  const int initial_invoke_count = contextual_tasks_action->GetInvokeCount();
+  ASSERT_TRUE(ClickPinnedAction(kContextualTasksMojomAction));
+
+  // Wait until the action runs, so that the click has been fully handled.
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return contextual_tasks_action->GetInvokeCount() ==
+           initial_invoke_count + 1;
+  }));
+  EXPECT_EQ(0, user_action_tester.GetActionCount(kPinnedActivationAction));
+  EXPECT_EQ(0, user_action_tester.GetActionCount(
+                   GetPinnedActivationActionName(kContextualTasksId)));
 }

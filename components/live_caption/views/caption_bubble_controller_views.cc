@@ -5,7 +5,6 @@
 #include "components/live_caption/views/caption_bubble_controller_views.h"
 
 #include <memory>
-#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -51,7 +50,10 @@ CaptionBubbleControllerViews::CaptionBubbleControllerViews(
       caption_bubble_settings, std::move(translation_view_wrapper),
       application_locale,
       base::BindOnce(&CaptionBubbleControllerViews::OnCaptionBubbleDestroyed,
-                     base::Unretained(this)));
+                     base::Unretained(this)),
+      base::BindRepeating(
+          &CaptionBubbleControllerViews::OnLiveCaptionLanguageChanged,
+          base::Unretained(this)));
   caption_widget_ =
       views::BubbleDialogDelegateView::CreateBubble(caption_bubble_);
   caption_bubble_->SetCaptionBubbleStyle();
@@ -99,6 +101,12 @@ CaptionBubbleControllerViews::~CaptionBubbleControllerViews() {
 void CaptionBubbleControllerViews::OnCaptionBubbleDestroyed() {
   caption_bubble_ = nullptr;
   caption_widget_ = nullptr;
+}
+
+void CaptionBubbleControllerViews::OnLiveCaptionLanguageChanged() {
+  for (const auto& [context, model] : caption_bubble_models_) {
+    model->ClearAutoDetectedLanguage();
+  }
 }
 
 bool CaptionBubbleControllerViews::OnTranscription(
@@ -160,6 +168,9 @@ void CaptionBubbleControllerViews::OnAudioStreamEnd(
 
 void CaptionBubbleControllerViews::UpdateCaptionStyle(
     std::optional<ui::CaptionStyle> caption_style) {
+  if (!caption_bubble_) {
+    return;
+  }
   caption_bubble_->UpdateCaptionStyle(caption_style);
 }
 
@@ -327,8 +338,8 @@ void CaptionBubbleControllerViews::OnLanguagePackInstallationChanged(
     const on_device_translation::LanguagePackKey lang_pack) {
   auto* installer =
       on_device_translation::OnDeviceTranslationInstaller::GetInstance();
-  if (installer && !installer->RegisteredLanguagePacks().contains(lang_pack) &&
-      !installer->InstalledLanguagePacks().contains(lang_pack)) {
+  if (installer && !installer->RegisteredLanguagePacks().Has(lang_pack) &&
+      !installer->InstalledLanguagePacks().Has(lang_pack)) {
     translation_progress_.erase(lang_pack);
     UpdateCombinedProgressText();
   }

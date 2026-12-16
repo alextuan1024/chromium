@@ -166,9 +166,16 @@ SkFontHinting FontRenderParamsHintingToSkFontHinting(
     case FontRenderParams::HINTING_SLIGHT:
       return SkFontHinting::kSlight;
     case FontRenderParams::HINTING_MEDIUM:
-      return SkFontHinting::kNormal;
     case FontRenderParams::HINTING_FULL:
-      return SkFontHinting::kFull;
+      // Skia's MakeCanonicalized() shapes glyphs without SkSurfaceProps
+      // (kUnknown_SkPixelGeometry), which downgrades kFull to kNormal, whereas
+      // opaque LCD surfaces keep kFull (FT_LOAD_TARGET_LCD / SmoothMode::Lcd)
+      // and non-opaque layers or SetSubpixelRenderingSuppressed(true) collapse
+      // back to kNormal. Map HINTING_FULL to kNormal (matching Qt 6's HintFull
+      // -> FT_LOAD_TARGET_NORMAL with LCD mask rasterization); HINTING_FULL
+      // still preserves integer glyph positioning via
+      // params.subpixel_positioning == false at 1x scale (crbug.com/472679086).
+      return SkFontHinting::kNormal;
   }
   return SkFontHinting::kNone;
 }
@@ -362,25 +369,38 @@ void SkiaTextRenderer::SetStrokeWidth(SkScalar stroke_width) {
   flags_.setStrokeWidth(stroke_width);
 }
 
-void SkiaTextRenderer::DrawPosText(const SkPoint* pos,
-                                   const uint16_t* glyphs,
-                                   size_t glyph_count) {
+void SkiaTextRenderer::DrawPosText(base::span<const SkPoint> pos,
+                                   base::span<const uint16_t> glyphs) {
+  CHECK_EQ(pos.size(), glyphs.size());
+
   SkTextBlobBuilder builder;
-  const auto& run_buffer = builder.allocRunPos(font_, glyph_count);
+  const auto& run_buffer =
+      builder.allocRunPos(font_, base::checked_cast<int>(glyphs.size()));
 
-  static_assert(sizeof(*glyphs) == sizeof(*run_buffer.glyphs), "");
-  // SAFETY: `allocRunPos(font_, glyph_count)` allocates storage for exactly
-  // `glyph_count` glyph IDs in `run_buffer.glyphs`.
-  UNSAFE_TODO(base::span(run_buffer.glyphs, glyph_count)
-                  .copy_from(base::span(glyphs, glyph_count)));
+  // SAFETY: `allocRunPos(font_, glyphs.size())` allocates storage for exactly
+  // `glyphs.size()` glyph IDs in `run_buffer.glyphs`.
+  UNSAFE_BUFFERS(base::span(run_buffer.glyphs, glyphs.size()))
+      .copy_from(glyphs);
 
-  static_assert(sizeof(*pos) == sizeof(*run_buffer.points()), "");
-  // SAFETY: `allocRunPos(font_, glyph_count)` allocates storage for exactly
-  // `glyph_count` `SkPoint`s in `run_buffer.pos`, exposed via `points()`.
-  UNSAFE_TODO(base::span(run_buffer.points(), glyph_count)
-                  .copy_from(base::span(pos, glyph_count)));
+  // SAFETY: `allocRunPos(font_, glyphs.size())` allocates storage for exactly
+  // `pos.size()` (equal to `glyphs.size()`) `SkPoint`s in `run_buffer.pos`,
+  // exposed via `points()`.
+  UNSAFE_BUFFERS(base::span(run_buffer.points(), pos.size())).copy_from(pos);
 
   canvas_skia_->drawTextBlob(builder.make(), 0, 0, flags_);
+}
+
+void SkiaTextRenderer::SaveAndClipHorizontally(std::optional<SkScalar> left,
+                                               std::optional<SkScalar> right) {
+  constexpr SkScalar kUnbounded = 1e9f;
+  canvas_skia_->save();
+  canvas_skia_->clipRect(
+      SkRect::MakeLTRB(left.value_or(-kUnbounded), -kUnbounded,
+                       right.value_or(kUnbounded), kUnbounded));
+}
+
+void SkiaTextRenderer::Restore() {
+  canvas_skia_->restore();
 }
 
 void SkiaTextRenderer::DrawUnderline(int x,
@@ -517,11 +537,9 @@ constexpr bool RenderText::kDragToEndIfOutsideVerticalBounds;
 constexpr int RenderText::kInvalidBaseline;
 constexpr SkScalar RenderText::kLineThicknessFactor;
 
-RenderText::~RenderText() = default;
-
 // static
 std::unique_ptr<RenderText> RenderText::CreateRenderText() {
-  return std::make_unique<RenderTextHarfBuzz>();
+  return std::make_unique<RenderText>();
 }
 
 std::unique_ptr<RenderText> RenderText::CreateInstanceOfSameStyle(
@@ -1521,8 +1539,6 @@ Range RenderText::GetLineRange(std::u16string_view text,
   return Range(min_index, max_index);
 }
 
-RenderText::RenderText() = default;
-
 internal::StyleIterator RenderText::GetTextStyleIterator() const {
   return internal::StyleIterator(&colors_, &baselines_, &font_size_overrides_,
                                  &weights_, &resolved_typefaces_, &fill_styles_,
@@ -1633,6 +1649,8 @@ size_t RenderText::DisplayIndexToTextIndex(size_t index) const {
 
 void RenderText::OnLayoutTextAttributeChanged() {
   layout_text_up_to_date_ = false;
+  update_layout_run_list_ = true;
+  OnDisplayTextAttributeChanged();
 }
 
 void RenderText::EnsureLayoutTextUpdated() const {
@@ -1676,7 +1694,6 @@ void RenderText::EnsureLayoutTextUpdated() const {
   // Iterates through graphemes from |text_| and rewrite its codepoints to
   // |layout_text_|.
   base::i18n::UTF16CharIterator text_iter(text_);
-  internal::StyleIterator styles = GetTextStyleIterator();
   bool text_truncated = false;
   std::vector<uint32_t> grapheme_codepoints;
   while (!text_iter.end() && !text_truncated) {
@@ -1749,7 +1766,6 @@ void RenderText::EnsureLayoutTextUpdated() const {
 
     for (uint32_t codepoint : grapheme_codepoints) {
       // Append the codepoint to the layout text.
-      const size_t current_layout_text_position = layout_text_.size();
       const size_t codepoint_length = U16_LENGTH(codepoint);
       if (codepoint_length == 1) {
         layout_text_ += codepoint;
@@ -1757,29 +1773,46 @@ void RenderText::EnsureLayoutTextUpdated() const {
         layout_text_ += U16_LEAD(codepoint);
         layout_text_ += U16_TRAIL(codepoint);
       }
+    }
+  }
 
-      // Apply the style at current grapheme position to the layout text.
-      styles.IncrementToPosition(text_grapheme_start_position);
+  // Apply the styles of |text_| to |layout_text_|. A grapheme takes the styles
+  // at its start in |text_|, so apply them once per run of graphemes that start
+  // in the same style range and that are either all inside or all outside the
+  // composition range.
+  const auto in_composition = [this](size_t text_index) {
+    return composition_range_.Contains(Range(text_index, text_index + 1));
+  };
+  internal::StyleIterator styles = GetTextStyleIterator();
+  const auto graphemes_end = text_to_display_indices_.end();
+  for (auto grapheme = text_to_display_indices_.begin();
+       grapheme != graphemes_end;) {
+    const auto first = grapheme;
+    styles.IncrementToPosition(first->text_index);
+    const size_t style_end = styles.GetRange().end();
+    const bool underline = in_composition(first->text_index);
+    do {
+      ++grapheme;
+    } while (grapheme != graphemes_end && grapheme->text_index < style_end &&
+             in_composition(grapheme->text_index) == underline);
 
-      Range range(current_layout_text_position, layout_text_.size());
-      layout_colors_.ApplyValue(styles.color(), range);
-      layout_baselines_.ApplyValue(styles.baseline(), range);
-      layout_font_size_overrides_.ApplyValue(styles.font_size_override(),
-                                             range);
-      layout_resolved_typefaces_.ApplyValue(styles.resolved_typeface(), range);
-      layout_fill_styles_.ApplyValue(styles.fill_style(), range);
-      layout_stroke_widths_.ApplyValue(styles.stroke_width(), range);
-      layout_weights_.ApplyValue(styles.weight(), range);
-      for (size_t i = 0; i < layout_styles_.size(); ++i) {
-        layout_styles_[i].ApplyValue(styles.style(static_cast<TextStyle>(i)),
-                                     range);
-      }
-
-      // Apply an underline to the composition range in |underlines|.
-      const Range grapheme_start_range(text_grapheme_start_position,
-                                       text_grapheme_start_position + 1);
-      if (composition_range_.Contains(grapheme_start_range))
-        layout_styles_[TEXT_STYLE_HEAVY_UNDERLINE].ApplyValue(true, range);
+    const Range range(first->display_index, grapheme == graphemes_end
+                                                ? layout_text_.size()
+                                                : grapheme->display_index);
+    layout_colors_.ApplyValue(styles.color(), range);
+    layout_baselines_.ApplyValue(styles.baseline(), range);
+    layout_font_size_overrides_.ApplyValue(styles.font_size_override(), range);
+    layout_resolved_typefaces_.ApplyValue(styles.resolved_typeface(), range);
+    layout_fill_styles_.ApplyValue(styles.fill_style(), range);
+    layout_stroke_widths_.ApplyValue(styles.stroke_width(), range);
+    layout_weights_.ApplyValue(styles.weight(), range);
+    for (size_t i = 0; i < layout_styles_.size(); ++i) {
+      layout_styles_[i].ApplyValue(styles.style(static_cast<TextStyle>(i)),
+                                   range);
+    }
+    // Apply an underline to the composition range.
+    if (underline) {
+      layout_styles_[TEXT_STYLE_HEAVY_UNDERLINE].ApplyValue(true, range);
     }
   }
 

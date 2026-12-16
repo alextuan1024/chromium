@@ -42,6 +42,8 @@ namespace search_engines {
 
 namespace {
 
+using TemplateURLPrepopulateData::PrepopulatedEngine;
+
 constexpr char kCountOnSettingsPageLoadHistogram[] =
     "Search.OseSplitYahooJapan.CountOnSettingsPageLoad";
 constexpr char kDseTypeOnSettingsPageLoadHistogram[] =
@@ -130,7 +132,20 @@ class SearchEngineSettingsDataProviderTestBase : public testing::Test {
 
     return template_url_service().Add(std::make_unique<TemplateURL>(
         data, TemplateURL::OMNIBOX_API_EXTENSION, base::UTF16ToASCII(keyword),
-        base::Time::Now(), false));
+        base::Time::Now(), false, /*is_agent_extension=*/false));
+  }
+
+  TemplateURL* AddRecommendedPolicyDefaultEngine(
+      std::u16string_view keyword,
+      std::u16string_view short_name = u"Recommended Policy Engine") {
+    TemplateURLData data;
+    data.SetShortName(short_name);
+    data.SetKeyword(keyword);
+    data.SetURL("https://policy.example/search?q={searchTerms}");
+    data.policy_origin = TemplateURLData::PolicyOrigin::kDefaultSearchProvider;
+    data.enforced_by_policy = false;
+    data.safe_for_autoreplace = false;
+    return template_url_service().Add(std::make_unique<TemplateURL>(data));
   }
 
  private:
@@ -365,23 +380,20 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   ASSERT_EQ(3u, prepop_engines.size());
 
   for (int i = static_cast<int>(prepop_engines.size()) - 1; i >= 0; --i) {
-    AddTemplateURL(prepop_engines.at(i)->short_name(),
-                   prepop_engines.at(i)->keyword(),
-                   prepop_engines.at(i)->prepopulate_id);
+    AddTemplateURL(prepop_engines.at(i)->name, prepop_engines.at(i)->keyword,
+                   prepop_engines.at(i)->id);
   }
 
   auto provider = CreateProvider();
   auto data = provider->GetCategorizedTemplateURLs();
 
-  EXPECT_THAT(data.active_site_shortcuts,
-              testing::ElementsAre(
-                  HasShortName(
-                      base::UTF16ToASCII((prepop_engines.at(0)->short_name()))),
-                  HasShortName(
-                      base::UTF16ToASCII((prepop_engines.at(1)->short_name()))),
-                  HasShortName(
-                      base::UTF16ToASCII((prepop_engines.at(2)->short_name()))),
-                  HasShortName("Custom Beta"), HasShortName("Custom Search")));
+  EXPECT_THAT(
+      data.active_site_shortcuts,
+      testing::ElementsAre(
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(0)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(1)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(2)->name))),
+          HasShortName("Custom Beta"), HasShortName("Custom Search")));
 }
 
 TEST_F(SearchEngineSettingsDataProviderTest,
@@ -549,7 +561,7 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   // Fetch a valid prepopulated engine ID from the test's resolver environment.
   auto prepop_engines = prepopulate_data_resolver().GetPrepopulatedEngines();
   ASSERT_FALSE(prepop_engines.empty());
-  int valid_prepopulate_id = prepop_engines.at(0)->prepopulate_id;
+  int valid_prepopulate_id = prepop_engines.at(0)->id;
 
   // Add a user-defined engine and the real prepopulated engine with matching
   // keywords.
@@ -631,9 +643,8 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   ASSERT_EQ(3u, prepop_engines.size());
 
   for (int i = static_cast<int>(prepop_engines.size()) - 1; i >= 0; --i) {
-    AddTemplateURL(prepop_engines.at(i)->short_name(),
-                   prepop_engines.at(i)->keyword(),
-                   prepop_engines.at(i)->prepopulate_id);
+    AddTemplateURL(prepop_engines.at(i)->name, prepop_engines.at(i)->keyword,
+                   prepop_engines.at(i)->id);
   }
 
   auto provider = CreateProvider();
@@ -641,13 +652,12 @@ TEST_F(SearchEngineSettingsDataProviderTest,
 
   // Prepopulated engine list matches
   // `internal::OrderTemplateUrlsByPrepopulatedAndManagedAndAlphabetically`.
-  EXPECT_THAT(data.prepopulated_urls,
-              testing::ElementsAre(HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(0)->short_name()))),
-                                   HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(1)->short_name()))),
-                                   HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(2)->short_name())))));
+  EXPECT_THAT(
+      data.prepopulated_urls,
+      testing::ElementsAre(
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(0)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(1)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(2)->name)))));
 }
 
 TEST_F(
@@ -671,6 +681,131 @@ TEST_F(
                                     HasShortName("Recent Site Search 2")));
 }
 
+// Default-list engines must not be dropped when a custom or site search policy
+// engine claims the same keyword. This notably guarantees that the active DSE
+// is always included.
+TEST_F(
+    SearchEngineSettingsDataProviderTest,
+    GetPrepopulatedAndRecentlyVisitedTemplateURLs_ShadowedByCustomOrSiteSearchIncluded) {
+  template_url_service().Load();
+
+  const TemplateURL* prepop_dse =
+      template_url_service().GetDefaultSearchProvider();
+  ASSERT_TRUE(prepop_dse);
+
+  auto prepop_engines = prepopulate_data_resolver().GetPrepopulatedEngines();
+  ASSERT_GE(prepop_engines.size(), 2u);
+  ASSERT_NE(prepop_engines.at(1)->id, prepop_dse->prepopulate_id());
+  TemplateURL* prepop_other = template_url_service().Add(
+      CreatePrepopulatedEngine(*prepop_engines.at(1)));
+
+  TemplateURL* custom = AddTemplateURL(u"Custom Engine", prepop_dse->keyword());
+  TemplateURL* site_search =
+      AddTemplateURL(u"Site Search Engine", prepop_other->keyword(),
+                     /*prepopulate_id=*/0, /*created_by_policy=*/true);
+  ASSERT_TRUE(template_url_service().HiddenFromLists(prepop_dse));
+  ASSERT_TRUE(template_url_service().HiddenFromLists(prepop_other));
+
+  auto provider = CreateProvider();
+  auto data = provider->GetPrepopulatedAndRecentlyVisitedTemplateURLs();
+
+  EXPECT_THAT(data.prepopulated_urls,
+              testing::ElementsAre(prepop_dse, prepop_other));
+  EXPECT_THAT(data.recently_visited_urls,
+              testing::UnorderedElementsAre(custom, site_search));
+}
+
+// A custom DSE must remain in `prepopulated_urls` even when a newer custom
+// engine with the same keyword wins `GetTemplateURLForKeyword()`.
+TEST_F(
+    SearchEngineSettingsDataProviderTest,
+    GetPrepopulatedAndRecentlyVisitedTemplateURLs_CustomDefaultShadowedByCustomIncluded) {
+  template_url_service().Load();
+  const TemplateURL* fallback_prepop =
+      template_url_service().GetDefaultSearchProvider();
+  ASSERT_TRUE(fallback_prepop);
+
+  auto add_custom = [&](std::u16string_view name, std::string_view url,
+                        base::Time last_modified) {
+    TemplateURLData data;
+    data.SetShortName(name);
+    data.SetKeyword(u"@custom_conflict");
+    data.SetURL(std::string(url));
+    data.safe_for_autoreplace = false;
+    data.last_modified = last_modified;
+    data.last_visited = base::Time::Now();
+    return template_url_service().Add(std::make_unique<TemplateURL>(data));
+  };
+
+  TemplateURL* custom_dse = add_custom(
+      u"Custom DSE", "https://custom-dse.example/search?q={searchTerms}",
+      base::Time::Now() - base::Minutes(5));
+  template_url_service().SetUserSelectedDefaultSearchProvider(custom_dse);
+  ASSERT_EQ(custom_dse, template_url_service().GetDefaultSearchProvider());
+
+  TemplateURL* shadowing_custom = add_custom(
+      u"Shadowing Custom", "https://shadow.example/search?q={searchTerms}",
+      base::Time::Now());
+  ASSERT_TRUE(template_url_service().HiddenFromLists(custom_dse));
+
+  auto provider = CreateProvider();
+  auto data = provider->GetPrepopulatedAndRecentlyVisitedTemplateURLs();
+
+  EXPECT_THAT(data.prepopulated_urls,
+              testing::ElementsAre(fallback_prepop, custom_dse));
+  EXPECT_THAT(data.recently_visited_urls,
+              testing::ElementsAre(shadowing_custom));
+}
+
+// When a non-DSE default-list engine loses its keyword to another default-list
+// engine (e.g. a recommended policy-provided default search engine reusing a
+// prepopulated keyword), only the winner is included to avoid duplicates.
+TEST_F(
+    SearchEngineSettingsDataProviderTest,
+    GetPrepopulatedAndRecentlyVisitedTemplateURLs_ShadowedByDefaultListEngineExcluded) {
+  auto prepop_engines = prepopulate_data_resolver().GetPrepopulatedEngines();
+  ASSERT_FALSE(prepop_engines.empty());
+
+  TemplateURL* prepop = template_url_service().Add(
+      CreatePrepopulatedEngine(*prepop_engines.at(0)));
+  TemplateURL* policy_engine =
+      AddRecommendedPolicyDefaultEngine(prepop->keyword());
+  ASSERT_TRUE(template_url_service().ShowInDefaultList(policy_engine));
+  ASSERT_TRUE(template_url_service().HiddenFromLists(prepop));
+
+  auto provider = CreateProvider();
+  auto data = provider->GetPrepopulatedAndRecentlyVisitedTemplateURLs();
+
+  EXPECT_THAT(data.prepopulated_urls, testing::ElementsAre(policy_engine));
+  EXPECT_THAT(data.recently_visited_urls, testing::IsEmpty());
+}
+
+// When the active DSE loses its keyword to another default-list engine (e.g. a
+// recommended policy or regulatory program engine), the active DSE is still
+// retained in `prepopulated_urls`.
+TEST_F(
+    SearchEngineSettingsDataProviderTest,
+    GetPrepopulatedAndRecentlyVisitedTemplateURLs_DefaultShadowedByDefaultListEngineIncluded) {
+  template_url_service().Load();
+
+  const TemplateURL* prepop_dse =
+      template_url_service().GetDefaultSearchProvider();
+  ASSERT_TRUE(prepop_dse);
+
+  TemplateURL* policy_engine =
+      AddRecommendedPolicyDefaultEngine(prepop_dse->keyword());
+  ASSERT_EQ(prepop_dse, template_url_service().GetDefaultSearchProvider());
+  ASSERT_TRUE(template_url_service().ShowInDefaultList(policy_engine));
+  ASSERT_TRUE(template_url_service().HiddenFromLists(prepop_dse));
+
+  auto provider = CreateProvider();
+  auto data = provider->GetPrepopulatedAndRecentlyVisitedTemplateURLs();
+
+  EXPECT_THAT(data.prepopulated_urls,
+              testing::ElementsAre(prepop_dse, policy_engine));
+  EXPECT_THAT(data.recently_visited_urls, testing::IsEmpty());
+}
+
 TEST_F(SearchEngineSettingsDataProviderTest,
        GetDefaultSearchEnginePickerData_Empty) {
   auto provider = CreateProvider();
@@ -683,7 +818,7 @@ TEST_F(SearchEngineSettingsDataProviderTest,
        GetDefaultSearchEnginePickerData_Filtering) {
   auto prepop_engines = prepopulate_data_resolver().GetPrepopulatedEngines();
   ASSERT_FALSE(prepop_engines.empty());
-  int valid_prepopulate_id = prepop_engines.at(0)->prepopulate_id;
+  int valid_prepopulate_id = prepop_engines.at(0)->id;
 
   // Prepopulated engines (both active and inactive) are included.
   AddTemplateURL(u"Active Prepop Engine", u"ape", /*prepopulate_id=*/1);
@@ -774,12 +909,14 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   ASSERT_TRUE(prepop_dse->safe_for_autoreplace());
 
   auto prepop_engines = prepopulate_data_resolver().GetPrepopulatedEngines();
-  auto other_it = std::ranges::find_if(prepop_engines, [&](const auto& data) {
-    return data->prepopulate_id != prepop_dse->prepopulate_id();
-  });
+  auto other_it = std::ranges::find_if(
+      prepop_engines, [&](const PrepopulatedEngine* engine) {
+        return engine->id != prepop_dse->prepopulate_id();
+      });
   ASSERT_NE(other_it, prepop_engines.end());
   TemplateURL* prepop_other =
-      template_url_service().Add(std::make_unique<TemplateURL>(**other_it));
+      template_url_service().Add(std::make_unique<TemplateURL>(
+          *TemplateURLDataFromPrepopulatedEngine(**other_it)));
   ASSERT_TRUE(prepop_other);
 
   TemplateURL* custom = AddTemplateURL(u"Custom Engine", prepop_dse->keyword());
@@ -810,23 +947,11 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   ASSERT_FALSE(prepop_engines.empty());
 
   TemplateURL* prepop = template_url_service().Add(
-      std::make_unique<TemplateURL>(*prepop_engines.at(0)));
-  ASSERT_TRUE(prepop);
-
-  TemplateURLData policy_data;
-  policy_data.SetShortName(u"Recommended Policy Engine");
-  policy_data.SetKeyword(prepop->keyword());
-  policy_data.SetURL("https://policy.example/search?q={searchTerms}");
-  policy_data.policy_origin =
-      TemplateURLData::PolicyOrigin::kDefaultSearchProvider;
-  policy_data.enforced_by_policy = false;
-  policy_data.safe_for_autoreplace = false;
+      CreatePrepopulatedEngine(*prepop_engines.at(0)));
   TemplateURL* policy_engine =
-      template_url_service().Add(std::make_unique<TemplateURL>(policy_data));
-  ASSERT_TRUE(policy_engine);
+      AddRecommendedPolicyDefaultEngine(prepop->keyword());
   ASSERT_TRUE(template_url_service().ShowInDefaultList(policy_engine));
-  ASSERT_EQ(policy_engine,
-            template_url_service().GetTemplateURLForKeyword(prepop->keyword()));
+  ASSERT_TRUE(template_url_service().HiddenFromLists(prepop));
 
   auto provider = CreateProvider();
   auto data = provider->GetDefaultSearchEnginePickerData();
@@ -842,21 +967,19 @@ TEST_F(SearchEngineSettingsDataProviderTest,
   ASSERT_EQ(3u, prepop_engines.size());
 
   for (int i = static_cast<int>(prepop_engines.size()) - 1; i >= 0; --i) {
-    AddTemplateURL(prepop_engines.at(i)->short_name(),
-                   prepop_engines.at(i)->keyword(),
-                   prepop_engines.at(i)->prepopulate_id);
+    AddTemplateURL(prepop_engines.at(i)->name, prepop_engines.at(i)->keyword,
+                   prepop_engines.at(i)->id);
   }
 
   auto provider = CreateProvider();
   auto data = provider->GetDefaultSearchEnginePickerData();
 
-  EXPECT_THAT(data.primary,
-              testing::ElementsAre(HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(0)->short_name()))),
-                                   HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(1)->short_name()))),
-                                   HasShortName(base::UTF16ToASCII(
-                                       (prepop_engines.at(2)->short_name())))));
+  EXPECT_THAT(
+      data.primary,
+      testing::ElementsAre(
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(0)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(1)->name))),
+          HasShortName(base::UTF16ToASCII((prepop_engines.at(2)->name)))));
 }
 
 TEST_F(SearchEngineSettingsDataProviderNonSplitRegionTest,
@@ -1005,9 +1128,8 @@ TEST_F(SearchEngineSettingsDataProviderNonSplitRegionTest,
   const auto engines_in_regional_lists =
       regional_capabilities::GetPrepopulatedEnginesInRegionalLists();
   const auto all_engines = regional_capabilities::GetAllPrepopulatedEngines();
-  auto unreferenced_it = std::ranges::find_if(
-      all_engines,
-      [&](const TemplateURLPrepopulateData::PrepopulatedEngine* engine) {
+  auto unreferenced_it =
+      std::ranges::find_if(all_engines, [&](const PrepopulatedEngine* engine) {
         return !std::ranges::contains(
             engines_in_regional_lists, engine->id,
             &TemplateURLPrepopulateData::PrepopulatedEngine::id);
@@ -1056,10 +1178,6 @@ TEST_F(SearchEngineSettingsDataProviderTest,
         disabled_ids.Has(template_url_starter_pack_data::StarterPackId::kPage));
     EXPECT_FALSE(disabled_ids.Has(
         template_url_starter_pack_data::StarterPackId::kGemini));
-
-    // @bookmarks is disabled by default.
-    EXPECT_TRUE(disabled_ids.Has(
-        template_url_starter_pack_data::StarterPackId::kBookmarks));
   }
 
   // Disable features
@@ -1077,10 +1195,6 @@ TEST_F(SearchEngineSettingsDataProviderTest,
         disabled_ids.Has(template_url_starter_pack_data::StarterPackId::kPage));
     EXPECT_TRUE(disabled_ids.Has(
         template_url_starter_pack_data::StarterPackId::kGemini));
-
-    // @bookmarks is disabled by default.
-    EXPECT_TRUE(disabled_ids.Has(
-        template_url_starter_pack_data::StarterPackId::kBookmarks));
   }
 }
 TEST_F(SearchEngineSettingsDataProviderSplitRegionTest,

@@ -13,7 +13,6 @@ and smoothness.
 import argparse
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -25,6 +24,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as ec
 
 import common
+import perf_config
 import test_results
 
 # Must follow common, which puts these modules on sys.path.
@@ -318,9 +318,7 @@ def _run_tests(reporter):
     args, _ = parser.parse_known_args()
     cv = args.chrome_version
 
-    if os.path.exists(common.RECORDINGS_DIR):
-        shutil.rmtree(common.RECORDINGS_DIR)
-    os.makedirs(common.RECORDINGS_DIR)
+    common.reset_output_dirs()
 
     driver = None
     tunnel_proc = None
@@ -374,5 +372,6 @@ def _run_tests(reporter):
 
 
 if __name__ == '__main__':
+    perf_config.reexec_with_crossbench_python(__file__)
     with common.StartProcess(common.server.start, [common.SERVER_PORT], True):
         sys.exit(main())

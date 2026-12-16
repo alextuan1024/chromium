@@ -96,11 +96,7 @@ source_set("constants") {
 # This target is used by mojom files, so it should have very few dependencies
 # (ideally none).
 source_set("types") {
-  sources = [ "window_open_disposition.h" ]
-
-  # TODO(crbug.com/373551504): Remove once the `WindowOpenDisposition` alias is
-  # removed.
-  public_deps = [ "//ui/base/mojom" ]
+  sources = []
   if (!is_ios) {
     sources += [ "ui_base_types.h" ]
   }
@@ -137,6 +133,8 @@ component("base") {
     "dragdrop/os_exchange_data.h",
     "dragdrop/os_exchange_data_provider_factory.cc",
     "dragdrop/os_exchange_data_provider_factory.h",
+    "l10n/app_locale.cc",
+    "l10n/app_locale.h",
     "l10n/chromium_language_matcher.cc",
     "l10n/chromium_language_matcher.h",
     "l10n/formatter.cc",
@@ -146,6 +144,8 @@ component("base") {
     "l10n/l10n_util.cc",
     "l10n/l10n_util.h",
     "l10n/l10n_util_collator.h",
+    "l10n/localized_strings.cc",
+    "l10n/localized_strings.h",
     "l10n/time_format.cc",
     "l10n/time_format.h",
     "layout.cc",
@@ -182,7 +182,6 @@ component("base") {
     "models/tree_model.cc",
     "models/tree_model.h",
     "models/tree_node_iterator.h",
-    "models/tree_node_model.h",
     "nine_image_painter_factory.cc",
     "nine_image_painter_factory.h",
     "page_transition_types.cc",
@@ -196,6 +195,8 @@ component("base") {
     "resource/resource_bundle.h",
     "resource/scoped_startup_resource_bundle.cc",
     "resource/scoped_startup_resource_bundle.h",
+    "scoped_time.cc",
+    "scoped_time.h",
     "scoped_visibility_tracker.cc",
     "scoped_visibility_tracker.h",
     "template_expressions.cc",
@@ -478,8 +479,11 @@ component("base") {
     ":ui_data_pack",
     ":webui_resource_path",
     "//base",
+    "//base/i18n:language_tag",
     "//skia",
     "//third_party/abseil-cpp:absl",
+    "//ui/base/identifier",
+    "//ui/base/mojom",
     "//ui/base/mojom:ui_base_types",
     "//ui/color",
     "//ui/color:color_headers",
@@ -492,6 +496,7 @@ component("base") {
     "//base",
     "//base:base_static",
     "//base:i18n",
+    "//base/i18n:language_tag",
     "//build:android_buildflags",
     "//build:blink_buildflags",
     "//build:branding_buildflags",
@@ -499,7 +504,6 @@ component("base") {
     "//net",
     "//third_party/brotli:dec",
     "//third_party/icu",
-    "//third_party/modp_b64",
     "//third_party/zlib",
     "//third_party/zlib/google:compression_utils",
     "//third_party/zstd:decompress",
@@ -605,6 +609,7 @@ component("base") {
       "AudioUnit.framework",
       "AVFAudio.framework",
       "Carbon.framework",
+      "CoreGraphics.framework",
       "CoreVideo.framework",
       "Foundation.framework",
       "IOKit.framework",
@@ -806,13 +811,6 @@ static_library("test_support") {
       "test/view_tree_validator.mm",
       "test/windowed_nsnotification_observer.h",
       "test/windowed_nsnotification_observer.mm",
-    ]
-  }
-
-  if (is_win) {
-    sources += [
-      "test/ui_controls_internal_win.cc",
-      "test/ui_controls_internal_win.h",
     ]
   }
 
@@ -1023,7 +1021,9 @@ test("ui_base_unittests") {
   sources = [
     "class_property_unittest.cc",
     "clipboard/file_info_unittest.cc",
+    "l10n/app_locale_unittest.cc",
     "l10n/l10n_util_unittest.cc",
+    "l10n/localized_strings_unittest.cc",
     "l10n/time_format_unittest.cc",
     "models/image_model_unittest.cc",
     "models/simple_combobox_model_unittest.cc",
@@ -1044,6 +1044,7 @@ test("ui_base_unittests") {
     "resource/data_pack_unittest.cc",
     "resource/resource_bundle_unittest.cc",
     "resource/resource_scale_factor_unittest.cc",
+    "scoped_time_unittest.cc",
     "scoped_visibility_tracker_unittest.cc",
     "template_expressions_unittest.cc",
     "test/page_transition_types_unittest.cc",
@@ -1121,6 +1122,7 @@ test("ui_base_unittests") {
       "cocoa/command_dispatcher_unittest.mm",
       "cocoa/constrained_window/constrained_window_animation_unittest.mm",
       "cocoa/defaults_utils_unittest.mm",
+      "cocoa/drag_coordinator_unittest.mm",
       "cocoa/menu_utils_unittest.mm",
       "cocoa/nsmenu_additions_unittest.mm",
       "cocoa/nsmenuitem_additions_unittest.mm",
@@ -1130,6 +1132,7 @@ test("ui_base_unittests") {
       "test/view_tree_validator_unittest.mm",
     ]
     frameworks = [
+      "AppKit.framework",
       "Foundation.framework",
       "UniformTypeIdentifiers.framework",
     ]
@@ -1153,7 +1156,7 @@ test("ui_base_unittests") {
       "models/dialog_model_unittest.cc",
       "models/list_model_unittest.cc",
       "models/list_selection_model_unittest.cc",
-      "models/tree_node_model_unittest.cc",
+      "models/tree_model_unittest.cc",
       "text/bytes_formatting_unittest.cc",
       "themed_vector_icon_unittest.cc",
       "webui/web_ui_util_unittest.cc",
@@ -1269,12 +1272,14 @@ test("ui_base_unittests") {
   if (is_win) {
     sources += [
       "dragdrop/os_exchange_data_win_unittest.cc",
+      "fullscreen_win_unittest.cc",
       "view_prop_unittest.cc",
       "win/hwnd_subclass_unittest.cc",
       "win/shell_unittest.cc",
       "win/win_cursor_factory_unittest.cc",
     ]
     deps += [
+      ":fullscreen_win",
       "//ui/base/cursor",
       "//ui/base/cursor/mojom:cursor_type_shared",
       "//ui/base/idle:unit_tests",
@@ -1406,6 +1411,7 @@ if (is_win) {
       "fullscreen_win.cc",
       "fullscreen_win.h",
     ]
+    deps = [ "//base" ]
   }
 }
 

@@ -4,7 +4,6 @@
 
 #include "chrome/browser/ui/omnibox/omnibox_pedal_implementations.h"
 
-#include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
@@ -22,7 +21,6 @@
 #include "components/prefs/pref_service.h"
 #include "components/search/search.h"
 #include "components/strings/grit/components_strings.h"
-#include "components/sync/base/features.h"
 #include "components/vector_icons/vector_icons.h"
 #include "ui/base/ui_base_features.h"
 
@@ -608,60 +606,35 @@ class OmniboxPedalManageAddresses : public OmniboxPedal {
 class OmniboxPedalManageSync : public OmniboxPedal {
  public:
   OmniboxPedalManageSync()
-      : OmniboxPedal(OmniboxPedalId::MANAGE_SYNC,
-                     GetLabelStrings(),
-                     GURL("chrome://settings/syncSetup/advanced")) {}
-
-  static LabelStrings GetLabelStrings() {
+      : OmniboxPedal(
+            OmniboxPedalId::MANAGE_SYNC,
 #if !BUILDFLAG(IS_CHROMEOS)
-    if (base::FeatureList::IsEnabled(syncer::kUnoPhase2FollowUp)) {
-      return LabelStrings(
-          IDS_OMNIBOX_PEDAL_MANAGE_SYNC_HINT_UPDATED,
-          IDS_OMNIBOX_PEDAL_MANAGE_SYNC_SUGGESTION_CONTENTS_UPDATED,
-          IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_SUFFIX_UPDATED,
-          IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_UPDATED);
-    }
+            LabelStrings(
+                IDS_OMNIBOX_PEDAL_MANAGE_SYNC_HINT_UPDATED,
+                IDS_OMNIBOX_PEDAL_MANAGE_SYNC_SUGGESTION_CONTENTS_UPDATED,
+                IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_SUFFIX_UPDATED,
+                IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_UPDATED),
+#else
+            LabelStrings(IDS_OMNIBOX_PEDAL_MANAGE_SYNC_HINT,
+                         IDS_OMNIBOX_PEDAL_MANAGE_SYNC_SUGGESTION_CONTENTS,
+                         IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_SUFFIX,
+                         IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC),
 #endif  // !BUILDFLAG(IS_CHROMEOS)
-    return LabelStrings(IDS_OMNIBOX_PEDAL_MANAGE_SYNC_HINT,
-                        IDS_OMNIBOX_PEDAL_MANAGE_SYNC_SUGGESTION_CONTENTS,
-                        IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC_SUFFIX,
-                        IDS_ACC_OMNIBOX_PEDAL_MANAGE_SYNC);
+            GURL("chrome://settings/syncSetup/advanced")) {
   }
 
   std::vector<SynonymGroupSpec> SpecifySynonymGroups(
       bool locale_is_english) const override {
-#if !BUILDFLAG(IS_CHROMEOS)
-    if (base::FeatureList::IsEnabled(syncer::kUnoPhase2FollowUp)) {
-      if (locale_is_english) {
-        return {
-            {
-                true,
-                true,
-                IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_ONE_REQUIRED_SYNC_SETTINGS_UPDATED,
-            },
-            {
-                true,
-                false,
-                IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_ANY_REQUIRED_GOOGLE_CHROME,
-            },
-        };
-      } else {
-        return {
-            {
-                true,
-                true,
-                IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_UPDATED,
-            },
-        };
-      }
-    }
-#endif  // !BUILDFLAG(IS_CHROMEOS)
     if (locale_is_english) {
       return {
           {
               true,
               true,
+#if !BUILDFLAG(IS_CHROMEOS)
+              IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_ONE_REQUIRED_SYNC_SETTINGS_UPDATED,
+#else
               IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_ONE_REQUIRED_SYNC_SETTINGS,
+#endif  // !BUILDFLAG(IS_CHROMEOS)
           },
           {
               true,
@@ -674,7 +647,11 @@ class OmniboxPedalManageSync : public OmniboxPedal {
           {
               true,
               true,
+#if !BUILDFLAG(IS_CHROMEOS)
+              IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_UPDATED,
+#else
               IDS_OMNIBOX_PEDAL_SYNONYMS_MANAGE_SYNC_ONE_REQUIRED_CHANGE_CHROME_BROWSER_SYNC_SETTINGS,
+#endif  // !BUILDFLAG(IS_CHROMEOS)
           },
       };
     }
@@ -1660,60 +1637,6 @@ class OmniboxPedalViewChromeHistory : public OmniboxPedal {
 
 // =============================================================================
 
-#if !BUILDFLAG(IS_ANDROID)
-class OmniboxPedalShareThisPage : public OmniboxPedal {
- public:
-  OmniboxPedalShareThisPage()
-      : OmniboxPedal(
-            OmniboxPedalId::SHARE_THIS_PAGE,
-            LabelStrings(IDS_OMNIBOX_PEDAL_SHARE_THIS_PAGE_HINT,
-                         IDS_OMNIBOX_PEDAL_SHARE_THIS_PAGE_SUGGESTION_CONTENTS,
-                         IDS_ACC_OMNIBOX_PEDAL_SHARE_THIS_PAGE_SUFFIX,
-                         IDS_ACC_OMNIBOX_PEDAL_SHARE_THIS_PAGE),
-            GURL()) {}
-
-  std::vector<SynonymGroupSpec> SpecifySynonymGroups(
-      bool locale_is_english) const override {
-    if (locale_is_english) {
-      return {
-          {
-              true,
-              true,
-              IDS_OMNIBOX_PEDAL_SYNONYMS_SHARE_THIS_PAGE_ONE_REQUIRED_SHARE_LINK_WITH_QR_CODE,
-          },
-      };
-    } else {
-      return {
-          {
-              true,
-              true,
-              IDS_OMNIBOX_PEDAL_SYNONYMS_SHARE_THIS_PAGE_ONE_REQUIRED_SHARE_THIS_PAGE,
-          },
-      };
-    }
-  }
-
-  const gfx::VectorIcon& GetVectorIcon() const override {
-    return GetSharingHubVectorIcon();
-  }
-
-  bool IsReadyToTrigger(
-      const AutocompleteInput& input,
-      const AutocompleteProviderClient& client) const override {
-    return client.IsSharingHubAvailable();
-  }
-
-  void Execute(ExecutionContext& context) const override {
-    context.client_->OpenSharingHub();
-  }
-
- protected:
-  ~OmniboxPedalShareThisPage() override = default;
-};
-#endif  // !BUILDFLAG(IS_ANDROID)
-
-// =============================================================================
-
 class OmniboxPedalManageChromeAccessibility : public OmniboxPedal {
  public:
   OmniboxPedalManageChromeAccessibility()
@@ -2018,26 +1941,6 @@ class OmniboxPedalSetChromeAsDefaultBrowser : public OmniboxPedal {
 
 // =============================================================================
 
-const gfx::VectorIcon& GetSharingHubVectorIcon() {
-#if BUILDFLAG(IS_MAC)
-  return features::IsRoundedIconsEnabled()
-             ? omnibox::kIosShareIcon
-             : omnibox::kShareMacChromeRefreshOldIcon;
-#elif BUILDFLAG(IS_WIN)
-  return features::IsRoundedIconsEnabled()
-             ? omnibox::kShareWindowsIcon
-             : omnibox::kShareWinChromeRefreshOldIcon;
-#elif BUILDFLAG(IS_LINUX)
-  return features::IsRoundedIconsEnabled()
-             ? omnibox::kSendIcon
-             : omnibox::kShareLinuxChromeRefreshOldIcon;
-#else
-  return features::IsRoundedIconsEnabled()
-             ? omnibox::kShareIcon
-             : omnibox::kShareChromeRefreshOldIcon;
-#endif
-}
-
 // NOTE: When `testing` is true, all platform-appropriate pedals should be
 // instantiated so that realbox icon checks can detect missing icons for
 // pedals that may or may not be instantiated according to flag states.
@@ -2115,10 +2018,6 @@ GetPedalImplementations(OmniboxPedalProfileType profile_type,
   add(new OmniboxPedalManageChromeDownloads());
   add(new OmniboxPedalViewChromeHistory());
 #if !BUILDFLAG(IS_CHROMEOS)
-  // The sharing hub pedal is intentionally excluded
-  // on ChromeOS because the sharing hub experience on that
-  // platform is different from other desktop platforms.
-  add(new OmniboxPedalShareThisPage());
   add(new OmniboxPedalManageChromeAccessibility());
   add(new OmniboxPedalSetChromeAsDefaultBrowser());
 #else   // !BUILDFLAG(IS_CHROMEOS)

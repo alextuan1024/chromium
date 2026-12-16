@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <array>
+
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/mock_callback.h"
 #include "cc/base/region.h"
@@ -14,13 +16,16 @@
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/input/event_handler.h"
+#include "third_party/blink/renderer/core/layout/hit_test_cache.h"
 #include "third_party/blink/renderer/core/layout/hit_test_location.h"
 #include "third_party/blink/renderer/core/layout/hit_test_request.h"
+#include "third_party/blink/renderer/core/layout/hit_test_result.h"
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/wtf/text/format.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 #include "ui/gfx/geometry/quad_f.h"
 
 namespace blink {
@@ -163,7 +168,7 @@ TEST_F(HitTestingTest, HitTestWithCallback) {
   const PhysicalRect& hit_rect =
       VisualRectInDocument(*target->GetLayoutObject());
   HitTestRequest::HitTestRequestType hit_type =
-      HitTestRequest::kIgnorePointerEventsNone | HitTestRequest::kReadOnly |
+      HitTestRequest::kIgnorePointerEvents | HitTestRequest::kReadOnly |
       HitTestRequest::kIgnoreClipping |
       HitTestRequest::kIgnoreZeroOpacityObjects |
       HitTestRequest::kHitTestVisualOverflow | HitTestRequest::kListBased |
@@ -247,6 +252,100 @@ TEST_F(HitTestingTest, OcclusionHitTestWithClipPath) {
   EXPECT_EQ(result.InnerNode(), occluder);
 }
 
+// Occlusion ignores SVG clip-path, so an SVG occluder counts by its unclipped
+// box, even with an empty or disjoint clip (unlike HTML clip-path bounds).
+TEST_F(HitTestingTest, OcclusionHitTestSVGClipPath) {
+  struct Case {
+    const char* name;
+    String occluder_markup;
+  };
+  // An evenodd path with more than 500 verbs (see CanUseRectHitTestForPath)
+  // covering the occluder except a small hole around the target's center.
+  StringBuilder many_verbs_path;
+  many_verbs_path.Append("M0 0");
+  for (int i = 0; i < 500; ++i) {
+    many_verbs_path.Append(" h0.2");
+  }
+  many_verbs_path.Append(" V100 H0 Z M19 19 h2 v2 h-2 Z");
+  const auto kCases = std::to_array<Case>({
+      {"rect with a clip away from target",
+       R"HTML(<rect id="occluder" width="100" height="100"
+                    clip-path="url(#clip)" />)HTML"},
+      {"g with a clip away from target",
+       R"HTML(<g clip-path="url(#clip)">
+                <rect id="occluder" width="100" height="100" />
+              </g>)HTML"},
+      {"image with a clip away from target",
+       R"HTML(<image id="occluder" width="100" height="100"
+                     clip-path="url(#clip)" />)HTML"},
+      {"text with a clip away from target",
+       R"HTML(<text id="occluder" y="50" font-size="80px"
+                    clip-path="url(#clip)">M</text>)HTML"},
+      {"empty clip-path",
+       R"HTML(<rect id="occluder" width="100" height="100"
+                    style="clip-path: circle(0 at 20px 20px)" />)HTML"},
+      {"many-verb clip-path with a hole at the target center",
+       Format(R"HTML(<rect id="occluder" width="100" height="100"
+                           style="clip-path: path(evenodd, '{}')" />)HTML",
+              many_verbs_path.ToString())},
+  });
+
+  for (const Case& test_case : kCases) {
+    SCOPED_TRACE(test_case.name);
+    // The <svg> root is hidden so that it does not occlude the target itself.
+    SetBodyInnerHTML(Format(R"HTML(
+          <style>
+            body {{ margin: 0; }}
+            svg * {{ visibility: visible; }}
+          </style>
+          <div id="target" style="width: 40px; height: 40px"></div>
+          <svg width="100" height="100"
+               style="position: absolute; top: 0; left: 0; visibility: hidden">
+            <clipPath id="clip">
+              <rect x="60" y="60" width="40" height="40" />
+            </clipPath>
+            {}
+          </svg>
+        )HTML",
+                            test_case.occluder_markup));
+
+    HitTestResult result = HitTestForOcclusion(*GetElementById("target"));
+    EXPECT_EQ(result.InnerElement(), GetElementById("occluder"));
+  }
+
+  // Regular pointer hit-testing must still respect SVG clip-path boundaries.
+  SetBodyInnerHTML(R"HTML(
+    <style>body { margin: 0; }</style>
+    <div id="target" style="width: 40px; height: 40px"></div>
+    <svg width="100" height="100"
+         style="position: absolute; top: 0; left: 0; visibility: hidden">
+      <rect id="occluder" width="100" height="100"
+            style="visibility: visible;
+                   clip-path: polygon(0 0, 50% 0, 0 50%)" />
+    </svg>
+  )HTML");
+  struct PointCase {
+    int x;
+    int y;
+    const char* expected_id;
+  };
+  // (10, 10) is inside the triangle, (35, 35) only inside its bounding box.
+  constexpr std::array<PointCase, 2> kPoints = {{
+      {10, 10, "occluder"},
+      {35, 35, "target"},
+  }};
+  for (const PointCase& point_case : kPoints) {
+    SCOPED_TRACE(point_case.expected_id);
+    HitTestLocation point(PhysicalOffset(point_case.x, point_case.y));
+    HitTestResult pointer_result(
+        HitTestRequest(HitTestRequest::kReadOnly | HitTestRequest::kActive),
+        point);
+    GetLayoutView().HitTest(point, pointer_result);
+    EXPECT_EQ(pointer_result.InnerNode(),
+              GetElementById(point_case.expected_id));
+  }
+}
+
 // Verify occlusion early-out for border-shape stroke mode. Per the spec,
 // a single <basic-shape> uses stroke mode; the default geometry box is the
 // half-border-box, and border widths affect the stroke.  We make the shape a
@@ -275,7 +374,7 @@ TEST_F(HitTestingTest, OcclusionHitTestWithBorderShapeStrokeMode) {
   auto normalHitTest = [&](const Element* el) {
     HitTestLocation location(VisualRectInDocument(*el->GetLayoutObject()));
     uint32_t hit_type =
-        HitTestRequest::kIgnorePointerEventsNone | HitTestRequest::kReadOnly |
+        HitTestRequest::kIgnorePointerEvents | HitTestRequest::kReadOnly |
         HitTestRequest::kIgnoreClipping |
         HitTestRequest::kIgnoreZeroOpacityObjects |
         HitTestRequest::kHitTestVisualOverflow | HitTestRequest::kListBased |
@@ -343,7 +442,7 @@ TEST_F(HitTestingTest, OcclusionHitTestWithBorderShapeFillMode) {
   auto normalHitTest = [&](const Element* el) {
     HitTestLocation location(VisualRectInDocument(*el->GetLayoutObject()));
     uint32_t hit_type =
-        HitTestRequest::kIgnorePointerEventsNone | HitTestRequest::kReadOnly |
+        HitTestRequest::kIgnorePointerEvents | HitTestRequest::kReadOnly |
         HitTestRequest::kIgnoreClipping |
         HitTestRequest::kIgnoreZeroOpacityObjects |
         HitTestRequest::kHitTestVisualOverflow | HitTestRequest::kListBased |
@@ -606,6 +705,64 @@ TEST_F(SVGChild3DTransformHitTest, ContainerUnderSVGRootPerspective) {
   EXPECT_EQ(rect, HitNode(65, 65));
   EXPECT_NE(rect, HitNode(55, 100));
   EXPECT_NE(rect, HitNode(144, 144));
+}
+
+TEST_F(HitTestingTest, SvgHitTestIgnorePointerEvents) {
+  SetBodyInnerHTML(R"HTML(
+    <svg>
+      <g pointer-events="bounding-box">
+        <rect width="100" height="100" visibility="hidden"
+              pointer-events="auto"/>
+        <rect width="100" height="100" fill="url(#nonexistent)"
+              pointer-events="auto"/>
+        <rect width="100" height="100" fill="url(#nonexistent) blue"
+              pointer-events="auto"/>
+        <rect width="100" height="100" pointer-events="stroke"/>
+      </g>
+      <text x="50" y="50" text-anchor="middle" font-size="25"
+            pointer-events="none">
+         <tspan pointer-events="bounding-box">MMMM</tspan>
+      </text>
+    </svg>
+  )HTML");
+
+  Element* svg_root = GetDocument().body()->firstElementChild();
+  ASSERT_TRUE(svg_root);
+  Element* group = svg_root->firstElementChild();
+  ASSERT_TRUE(group);
+  Element* hidden_rect = group->firstElementChild();
+  ASSERT_TRUE(hidden_rect);
+  Element* unpainted_rect = hidden_rect->nextElementSibling();
+  ASSERT_TRUE(unpainted_rect);
+  Element* fallback_paint_rect = unpainted_rect->nextElementSibling();
+  ASSERT_TRUE(fallback_paint_rect);
+  Element* rect = fallback_paint_rect->nextElementSibling();
+  ASSERT_TRUE(rect);
+  Element* text = group->nextElementSibling();
+  ASSERT_TRUE(text);
+  Element* tspan = text->firstElementChild();
+  ASSERT_TRUE(tspan->firstChild());
+
+  LocalFrame* frame = GetDocument().GetFrame();
+  ASSERT_FALSE(frame->View()->NeedsLayout());
+  const PhysicalRect& rect_bounds =
+      VisualRectInDocument(*rect->GetLayoutObject());
+  HitTestRequest::HitTestRequestType hit_type =
+      HitTestRequest::kIgnorePointerEvents | HitTestRequest::kReadOnly |
+      HitTestRequest::kListBased | HitTestRequest::kPenetratingList |
+      HitTestRequest::kAvoidCache;
+  HitTestLocation location(rect_bounds.Center());
+  HitTestResult result =
+      frame->GetEventHandler().HitTestResultAtLocation(location, hit_type);
+
+  EXPECT_FALSE(result.ListBasedTestResult().Contains(group));
+  EXPECT_FALSE(result.ListBasedTestResult().Contains(hidden_rect));
+  EXPECT_FALSE(result.ListBasedTestResult().Contains(unpainted_rect));
+  EXPECT_TRUE(result.ListBasedTestResult().Contains(fallback_paint_rect));
+  EXPECT_TRUE(result.ListBasedTestResult().Contains(rect));
+  EXPECT_FALSE(result.ListBasedTestResult().Contains(text));
+  EXPECT_FALSE(result.ListBasedTestResult().Contains(tspan));
+  EXPECT_TRUE(result.ListBasedTestResult().Contains(tspan->firstChild()));
 }
 
 TEST_F(HitTestingTest, FirstLineBoxDecorationOcclusion) {
@@ -1043,6 +1200,72 @@ TEST_F(HitTestingTest, DynamicFirstLineInvalidation) {
                       AtomicString("--outer-shadow: 0 -60px 0 30px #000000;"));
   UpdateAllLifecyclePhasesForTest();
   EXPECT_EQ(HitTestForOcclusion(*nested_target).InnerNode(), inner);
+}
+
+TEST_F(HitTestingTest, DisconnectedNodeCheckInHitTestResult) {
+  Element* disconnected = GetDocument().CreateRawElement(html_names::kDivTag);
+  ASSERT_FALSE(disconnected->isConnected());
+
+  HitTestLocation location(PhysicalOffset(10, 10));
+  HitTestResult result(
+      HitTestRequest(HitTestRequest::kReadOnly | HitTestRequest::kActive |
+                     HitTestRequest::kListBased),
+      location);
+
+  EXPECT_DEATH_IF_SUPPORTED(result.SetInnerNode(disconnected), "");
+  EXPECT_DEATH_IF_SUPPORTED(
+      result.AddNodeToListBasedTestResult(disconnected, location,
+                                          PhysicalRect(0, 0, 20, 20)),
+      "");
+}
+
+TEST_F(HitTestingTest, DisconnectedNodeCheckInHitTestCache) {
+  SetBodyInnerHTML("<div id='target'></div>");
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(target);
+  ASSERT_TRUE(target->isConnected());
+
+  HitTestLocation location(PhysicalOffset(10, 10));
+  HitTestRequest request(HitTestRequest::kReadOnly | HitTestRequest::kActive);
+  HitTestResult cached_result(request, location);
+  cached_result.SetInnerNode(target);
+
+  auto* cache = MakeGarbageCollected<HitTestCache>();
+  cache->AddCachedResult(location, cached_result, /*dom_tree_version=*/1);
+
+  target->remove();
+  ASSERT_FALSE(target->isConnected());
+
+  HitTestResult lookup_result(request, location);
+  EXPECT_DEATH_IF_SUPPORTED(cache->LookupCachedResult(location, lookup_result,
+                                                      /*dom_tree_version=*/1),
+                            "");
+}
+
+TEST_F(HitTestingTest, SetToShadowHostIfInUAShadowRootAfterDisconnect) {
+  SetBodyInnerHTML("<textarea id='target'>hello</textarea>");
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(target);
+  ShadowRoot* ua_shadow = target->UserAgentShadowRoot();
+  ASSERT_TRUE(ua_shadow);
+  Node* inner = ua_shadow->firstChild();
+  ASSERT_TRUE(inner);
+  ASSERT_TRUE(inner->isConnected());
+
+  HitTestLocation location(PhysicalOffset(10, 10));
+  HitTestResult result(
+      HitTestRequest(HitTestRequest::kReadOnly | HitTestRequest::kActive),
+      location);
+  result.SetInnerNode(inner);
+
+  target->remove();
+  ASSERT_FALSE(inner->isConnected());
+  ASSERT_FALSE(target->isConnected());
+
+  result.SetToShadowHostIfInUAShadowRoot();
+  EXPECT_EQ(result.InnerNode(), target);
+  EXPECT_EQ(result.InnerElement(), target);
+  EXPECT_EQ(result.InnerPossiblyPseudoNode(), target);
 }
 
 }  // namespace blink

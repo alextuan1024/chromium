@@ -88,7 +88,8 @@ class ClientSideDetectionHostIOS
   ChromeUserPopulation GetUserPopulation() override;
   bool IsAccountSignedIn() override;
   bool IsErrorDocument() override;
-  void GetInnerText(HostInnerTextCallback callback) override;
+  void GetInnerText(HostInnerTextCallback callback,
+                    InnerTextPurpose purpose) override;
   std::string GetPageTitle() const override;
   // Note: On iOS, the tab screenshot is captured alongside inner text in
   // `GetInnerText()` via `PageContextWrapper` and cached in
@@ -118,6 +119,7 @@ class ClientSideDetectionHostIOS
   void ShowBlockingPage(
       GURL phishing_url,
       ClientSideDetectionType request_type,
+      std::optional<ClientSideDetectionType> cached_request_type,
       std::optional<IntelligentScanVerdict> intelligent_scan_verdict,
       bool is_phishing,
       bool should_show_scam_warning) override;

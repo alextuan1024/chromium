@@ -20,8 +20,10 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import static org.chromium.chrome.browser.multiwindow.MultiWindowTestUtils.enableMultiInstance;
@@ -32,6 +34,7 @@ import android.graphics.RectF;
 import android.os.Build.VERSION_CODES;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewStructure;
 import android.view.ViewStub;
 
 import androidx.annotation.ColorInt;
@@ -51,6 +54,7 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.shadows.ShadowSystemClock;
 
 import org.chromium.base.CallbackUtils;
 import org.chromium.base.DeviceInfo;
@@ -104,6 +108,7 @@ import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabCreationState;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabObscuringHandler;
+import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncServiceFactory;
 import org.chromium.chrome.browser.tab_ui.ActionConfirmationManager;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
@@ -132,7 +137,6 @@ import org.chromium.components.collaboration.CollaborationService;
 import org.chromium.components.collaboration.ServiceStatus;
 import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.components.prefs.PrefChangeRegistrar;
-import org.chromium.components.prefs.PrefChangeRegistrarJni;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tabs.TabAlert;
@@ -148,6 +152,7 @@ import org.chromium.ui.dragdrop.DragAndDropDelegate;
 import org.chromium.ui.resources.ResourceManager;
 
 import java.lang.ref.WeakReference;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -207,12 +212,16 @@ public class StripLayoutHelperManagerTest {
     @Mock private ActivityResultTracker mActivityResultTracker;
     @Mock private ActorKeyedService mActorKeyedService;
     @Mock private PrefService mPrefService;
+    @Mock private PrefChangeRegistrar mPrefChangeRegistrar;
     @Mock private UserPrefs.Natives mUserPrefsJniMock;
-    @Mock private PrefChangeRegistrar.Natives mPrefChangeRegistrarJniMock;
     @Mock private NtbWebUiCoordinator.Natives mNtbWebUiCoordinatorJniMock;
     @Mock private WebContents mWebContents;
     @Mock private EventForwarder mEventForwarder;
     @Mock private MenuOrKeyboardActionController mMenuOrKeyboardActionController;
+    @Mock private StripLayoutHelper mNormalHelper;
+    @Mock private StripLayoutTrailingButtonsCoordinator mTrailingButtonsCoordinator;
+    @Mock private Tab mUndoTab;
+    @Mock private Tab mNewTab;
     private final OneshotSupplierImpl<SideUiStateProvider> mSideUiStateProviderSupplier =
             new OneshotSupplierImpl<>();
 
@@ -256,8 +265,7 @@ public class StripLayoutHelperManagerTest {
 
         UserPrefsJni.setInstanceForTesting(mUserPrefsJniMock);
         when(mUserPrefsJniMock.get(mProfile)).thenReturn(mPrefService);
-        PrefChangeRegistrarJni.setInstanceForTesting(mPrefChangeRegistrarJniMock);
-        when(mPrefChangeRegistrarJniMock.init(any(), any())).thenReturn(1L);
+        when(mPrefService.createPrefChangeRegistrar()).thenReturn(mPrefChangeRegistrar);
         mNtbWebUiNativePtr = JniUniquePtr.createForTesting(1L);
         NtbWebUiCoordinatorJni.setInstanceForTesting(mNtbWebUiCoordinatorJniMock);
         when(mNtbWebUiCoordinatorJniMock.init(any(), any(), anyLong()))
@@ -316,47 +324,50 @@ public class StripLayoutHelperManagerTest {
         when(mToolbarManager.getPrimaryColor()).thenReturn(mToolbarPrimaryColor);
         TrackerFactory.setTrackerForTests(mTracker);
 
-        mStripLayoutHelperManager =
-                new StripLayoutHelperManager(
-                        mActivity,
-                        mManagerHost,
-                        mUpdateHost,
-                        mRenderHost,
-                        mLayerTitleCacheSupplier,
-                        mTabModelStartupInfoSupplier,
-                        mLifecycleDispatcher,
-                        mMultiInstanceManager,
-                        mDragDropDelegate,
-                        mControlContainer,
-                        mTabHoverCardViewStub,
-                        mTabGroupHoverCardViewStub,
-                        mTabContentManagerSupplier,
-                        mBrowserControlStateProvider,
-                        mWindowAndroid,
-                        mToolbarManager,
-                        mDesktopWindowStateManager,
-                        mMultiWindowModeStateDispatcher,
-                        mActionConfirmationManager,
-                        mDataSharingTabManager,
-                        mBottomSheetController,
-                        ObservableSuppliers.createMonotonic(mShareDelegate),
-                        () -> mTabBookmarker,
-                        /* xrSpaceModeObservableSupplier= */ null,
-                        mBackPressManager,
-                        mSnackbarManager,
-                        mActivityResultTracker,
-                        (preventClose, invocationSource) -> {},
-                        mLeadingButtonDelegate,
-                        mSideUiStateProviderSupplier,
-                        mTabObscuringHandler,
-                        /* canActivateTabLayoutToggleMenuSupplier= */ null,
-                        mMenuOrKeyboardActionController,
-                        /* activityCreationUptimeMs= */ 0L,
-                        () -> mTabWindowManager);
+        mStripLayoutHelperManager = createStripLayoutHelperManager();
         ShadowLooper.idleMainLooper();
         mStripLayoutHelperManager.setTabStripTreeProviderForTesting(mTabStripTreeProvider);
         mStripLayoutHelperManager.setTabModelSelector(mTabModelSelector, mTabCreatorManager);
         mStripLayoutHelperManager.setIsTabStripHiddenByHeightTransition(false);
+    }
+
+    private StripLayoutHelperManager createStripLayoutHelperManager() {
+        return new StripLayoutHelperManager(
+                mActivity,
+                mManagerHost,
+                mUpdateHost,
+                mRenderHost,
+                mLayerTitleCacheSupplier,
+                mTabModelStartupInfoSupplier,
+                mLifecycleDispatcher,
+                mMultiInstanceManager,
+                mDragDropDelegate,
+                mControlContainer,
+                mTabHoverCardViewStub,
+                mTabGroupHoverCardViewStub,
+                mTabContentManagerSupplier,
+                mBrowserControlStateProvider,
+                mWindowAndroid,
+                mToolbarManager,
+                mDesktopWindowStateManager,
+                mMultiWindowModeStateDispatcher,
+                mActionConfirmationManager,
+                mDataSharingTabManager,
+                mBottomSheetController,
+                ObservableSuppliers.createMonotonic(mShareDelegate),
+                () -> mTabBookmarker,
+                /* xrSpaceModeObservableSupplier= */ null,
+                mBackPressManager,
+                mSnackbarManager,
+                mActivityResultTracker,
+                (preventClose, invocationSource) -> {},
+                mLeadingButtonDelegate,
+                mSideUiStateProviderSupplier,
+                mTabObscuringHandler,
+                /* canActivateTabLayoutToggleMenuSupplier= */ null,
+                mMenuOrKeyboardActionController,
+                /* activityCreationUptimeMs= */ 0L,
+                () -> mTabWindowManager);
     }
 
     @Test
@@ -531,13 +542,6 @@ public class StripLayoutHelperManagerTest {
     @SuppressWarnings("DirectInvocationOnMock")
     @Config(sdk = 30)
     public void testGetUpdatedSceneOverlayTree() {
-        // Setup and stub required mocks.
-        int selectedTabId = 2;
-
-        when(mStandardTabModel.index()).thenReturn(selectedTabId);
-        when(mStandardTabModel.getTabAt(selectedTabId)).thenReturn(mSelectedTab);
-        when(mSelectedTab.getId()).thenReturn(selectedTabId);
-
         // Update the paddings.
         int leftPadding = 10;
         int rightPadding = 20;
@@ -570,7 +574,6 @@ public class StripLayoutHelperManagerTest {
                         any(),
                         any(),
                         eq(0f),
-                        eq(selectedTabId),
                         anyInt(),
                         anyFloat(),
                         eq((float) leftPadding),
@@ -1227,7 +1230,6 @@ public class StripLayoutHelperManagerTest {
                         any(),
                         /* yOffset= */ eq(0f),
                         anyInt(),
-                        anyInt(),
                         /* scrimOpacity= */ scrimOpacityCaptor.capture(),
                         anyFloat(),
                         anyFloat(),
@@ -1251,7 +1253,6 @@ public class StripLayoutHelperManagerTest {
                         any(),
                         /* yOffset= */ eq(0f),
                         anyInt(),
-                        anyInt(),
                         /* scrimOpacity= */ scrimOpacityCaptor.capture(),
                         anyFloat(),
                         anyFloat(),
@@ -1261,6 +1262,81 @@ public class StripLayoutHelperManagerTest {
                 scrimOpacity,
                 scrimOpacityCaptor.getValue(),
                 0.01f);
+    }
+
+    @Test
+    public void testOnLayerYOffsetChanged_RequestsRenderWithoutDirectPush() {
+        mStripLayoutHelperManager.getUpdatedSceneOverlayTree(
+                new RectF(), new RectF(), mResourceManager);
+        clearInvocations(mRenderHost, mTabStripTreeProvider);
+        float density = mActivity.getResources().getDisplayMetrics().density;
+
+        // When showing and offset changes, requestRender() is called without pushing directly.
+        mStripLayoutHelperManager.onLayerYOffsetChanged(-10, TAB_STRIP_HEIGHT_PX);
+        verify(mRenderHost).requestRender();
+        verify(mTabStripTreeProvider, never())
+                .pushAndUpdateStrip(
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyFloat(),
+                        anyInt(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat());
+
+        // Subsequent getUpdatedSceneOverlayTree() pushes the recorded yOffset.
+        mStripLayoutHelperManager.getUpdatedSceneOverlayTree(
+                new RectF(), new RectF(), mResourceManager);
+        verify(mTabStripTreeProvider)
+                .pushAndUpdateStrip(
+                        any(),
+                        any(),
+                        any(),
+                        eq(mResourceManager),
+                        any(),
+                        any(),
+                        /* yOffset= */ eq(-10f / density),
+                        anyInt(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat());
+
+        // Same (yOffset, visibleHeight) does not request another render.
+        clearInvocations(mRenderHost, mTabStripTreeProvider);
+        mStripLayoutHelperManager.onLayerYOffsetChanged(-10, TAB_STRIP_HEIGHT_PX);
+        verify(mRenderHost, never()).requestRender();
+
+        // When obscured, offset changes record the offset without requesting render.
+        mStripLayoutHelperManager.setStripVisibilityState(
+                StripVisibilityState.OBSCURED, /* clear= */ false);
+        mStripLayoutHelperManager.onLayerYOffsetChanged(-20, TAB_STRIP_HEIGHT_PX);
+        verify(mRenderHost, never()).requestRender();
+
+        // After clearing OBSCURED, getUpdatedSceneOverlayTree() pushes the recorded offset.
+        mStripLayoutHelperManager.setStripVisibilityState(
+                StripVisibilityState.OBSCURED, /* clear= */ true);
+        mStripLayoutHelperManager.getUpdatedSceneOverlayTree(
+                new RectF(), new RectF(), mResourceManager);
+        verify(mTabStripTreeProvider)
+                .pushAndUpdateStrip(
+                        any(),
+                        any(),
+                        any(),
+                        eq(mResourceManager),
+                        any(),
+                        any(),
+                        /* yOffset= */ eq(-20f / density),
+                        anyInt(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat(),
+                        anyFloat());
     }
 
     @Test
@@ -1516,6 +1592,123 @@ public class StripLayoutHelperManagerTest {
     }
 
     @Test
+    public void testDidAddTab_ClosureCancelledForUndoClosure() {
+        mStripLayoutHelperManager.destroy();
+
+        MockTabModel tabModel = new MockTabModel(mProfile, /* delegate= */ null);
+        when(mTabModelSelector.getModels()).thenReturn(List.of(tabModel));
+        when(mTabModelSelector.getModel(anyBoolean())).thenReturn(tabModel);
+        when(mTabModelSelector.getCurrentModel()).thenReturn(tabModel);
+
+        mStripLayoutHelperManager = spy(createStripLayoutHelperManager());
+        doReturn(mNormalHelper).when(mStripLayoutHelperManager).getStripLayoutHelper(false);
+        mStripLayoutHelperManager.setTrailingButtonsCoordinatorForTesting(
+                mTrailingButtonsCoordinator);
+        ShadowLooper.idleMainLooper();
+        mStripLayoutHelperManager.setTabStripTreeProviderForTesting(mTabStripTreeProvider);
+        mStripLayoutHelperManager.setTabModelSelector(mTabModelSelector, mTabCreatorManager);
+        mStripLayoutHelperManager.setIsTabStripHiddenByHeightTransition(false);
+
+        when(mUndoTab.getId()).thenReturn(FIRST_TAB_ID);
+        when(mUndoTab.isIncognitoBranded()).thenReturn(false);
+        tabModel.addTab(
+                mUndoTab,
+                TabModel.INVALID_TAB_INDEX,
+                TabLaunchType.FROM_UNDO_CLOSURE,
+                TabCreationState.LIVE_IN_FOREGROUND);
+        verify(mNormalHelper)
+                .tabCreated(
+                        anyLong(),
+                        eq(FIRST_TAB_ID),
+                        /* selected= */ eq(false),
+                        /* closureCancelled= */ eq(true),
+                        /* onStartup= */ eq(false));
+
+        when(mNewTab.getId()).thenReturn(SECOND_TAB_ID);
+        when(mNewTab.isIncognitoBranded()).thenReturn(false);
+        tabModel.addTab(
+                mNewTab,
+                TabModel.INVALID_TAB_INDEX,
+                TabLaunchType.FROM_CHROME_UI,
+                TabCreationState.LIVE_IN_FOREGROUND);
+        verify(mNormalHelper)
+                .tabCreated(
+                        anyLong(),
+                        eq(SECOND_TAB_ID),
+                        /* selected= */ eq(false),
+                        /* closureCancelled= */ eq(false),
+                        /* onStartup= */ eq(false));
+    }
+
+    private MockTabModel setUpTabModelForSelectionTest(boolean tabStateInitialized) {
+        mStripLayoutHelperManager.destroy();
+
+        MockTabModel tabModel = new MockTabModel(mProfile, /* delegate= */ null);
+        when(mTabModelSelector.getModels()).thenReturn(List.of(tabModel));
+        when(mTabModelSelector.getModel(anyBoolean())).thenReturn(tabModel);
+        when(mTabModelSelector.getCurrentModel()).thenReturn(tabModel);
+        when(mTabModelSelector.isTabStateInitialized()).thenReturn(tabStateInitialized);
+
+        mStripLayoutHelperManager = spy(createStripLayoutHelperManager());
+        doReturn(mNormalHelper).when(mStripLayoutHelperManager).getStripLayoutHelper(false);
+        mStripLayoutHelperManager.setTrailingButtonsCoordinatorForTesting(
+                mTrailingButtonsCoordinator);
+        ShadowLooper.idleMainLooper();
+        mStripLayoutHelperManager.setTabStripTreeProviderForTesting(mTabStripTreeProvider);
+        mStripLayoutHelperManager.setTabModelSelector(mTabModelSelector, mTabCreatorManager);
+        mStripLayoutHelperManager.setIsTabStripHiddenByHeightTransition(false);
+
+        when(mUndoTab.getId()).thenReturn(FIRST_TAB_ID);
+        when(mUndoTab.isIncognitoBranded()).thenReturn(false);
+        when(mNewTab.getId()).thenReturn(SECOND_TAB_ID);
+        when(mNewTab.isIncognitoBranded()).thenReturn(false);
+        tabModel.addTab(
+                mUndoTab,
+                TabModel.INVALID_TAB_INDEX,
+                TabLaunchType.FROM_UNDO_CLOSURE,
+                TabCreationState.LIVE_IN_FOREGROUND);
+        tabModel.addTab(
+                mNewTab,
+                TabModel.INVALID_TAB_INDEX,
+                TabLaunchType.FROM_UNDO_CLOSURE,
+                TabCreationState.LIVE_IN_BACKGROUND);
+        clearInvocations(mTrailingButtonsCoordinator);
+        return tabModel;
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
+    public void testDidSelectTab_UpdatesTrailingButtonsWhenSelectedFromNoTab() {
+        MockTabModel tabModel = setUpTabModelForSelectionTest(/* tabStateInitialized= */ false);
+
+        // Before tab state initialization, selecting from no tab should not update trailing
+        // buttons (onTabStateInitialized handles startup).
+        tabModel.setIndex(0, TabSelectionType.FROM_UNDO);
+        verify(mTrailingButtonsCoordinator, never()).updateTrailingButtons();
+
+        // After tab state initialization, transitioning from no tab to a tab updates trailing
+        // buttons so buttons depending on getCurrentTab() (e.g. Glic) are restored.
+        tabModel.setIndex(TabModel.INVALID_TAB_INDEX, TabSelectionType.FROM_CLOSE);
+        when(mTabModelSelector.isTabStateInitialized()).thenReturn(true);
+        tabModel.setIndex(0, TabSelectionType.FROM_UNDO);
+        verify(mTrailingButtonsCoordinator).updateTrailingButtons();
+
+        // Switching between two valid tabs does not trigger an extra update.
+        clearInvocations(mTrailingButtonsCoordinator);
+        tabModel.setIndex(1, TabSelectionType.FROM_USER);
+        verify(mTrailingButtonsCoordinator, never()).updateTrailingButtons();
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
+    public void testDidSelectTab_DoesNotUpdateTrailingButtonsWhenReworkDisabled() {
+        MockTabModel tabModel = setUpTabModelForSelectionTest(/* tabStateInitialized= */ true);
+
+        tabModel.setIndex(0, TabSelectionType.FROM_UNDO);
+        verify(mTrailingButtonsCoordinator, never()).updateTrailingButtons();
+    }
+
+    @Test
     public void testHandleMenuOrKeyboardAction() {
         verify(mMenuOrKeyboardActionController)
                 .registerMenuOrKeyboardActionHandler(mStripLayoutHelperManager);
@@ -1586,7 +1779,7 @@ public class StripLayoutHelperManagerTest {
         IncognitoUtils.setShouldOpenIncognitoAsWindowForTesting(true);
 
         ActivityProfileProvider profileProviderSupplier =
-                new ActivityProfileProvider(mLifecycleDispatcher);
+                new ActivityProfileProvider(mLifecycleDispatcher, /* profileToken= */ null);
         WebUiPreloadManager.maybePreload(
                 mLifecycleDispatcher,
                 mWindowAndroid,
@@ -1615,6 +1808,21 @@ public class StripLayoutHelperManagerTest {
         assertEquals(mNtbWebUiNativePtr, mStripLayoutHelperManager.getNtbWebUiNativePtr());
         assertEquals(1, mControlContainer.getChildCount());
         assertTrue(AccessibilityState.getListeners().contains(coordinator));
+
+        // The input view suppresses accessibility and autofill virtual structures so framework
+        // scans do not touch `WebContents` or initialize `WebContentsAccessibilityImpl`.
+        clearInvocations(mWebContents);
+        View inputView = mControlContainer.getChildAt(0);
+        assertEquals(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                inputView.getImportantForAccessibility());
+        assertEquals(
+                View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
+                inputView.getImportantForAutofill());
+        assertNull(inputView.getAccessibilityNodeProvider());
+        inputView.onProvideVirtualStructure(mock(ViewStructure.class));
+        inputView.onProvideAutofillVirtualStructure(mock(ViewStructure.class), 0);
+        verifyNoInteractions(mWebContents);
 
         mStripLayoutHelperManager.destroy();
         assertNull(mStripLayoutHelperManager.getNtbWebUiNativePtr());
@@ -1757,28 +1965,89 @@ public class StripLayoutHelperManagerTest {
         TabCreator tabCreator = mock(TabCreator.class);
         when(mTabCreatorManager.getTabCreator(false)).thenReturn(tabCreator);
         initializeTest();
+        mStripLayoutHelperManager.onSizeChanged(
+                SCREEN_WIDTH, SCREEN_HEIGHT, VISIBLE_VIEWPORT_Y, ORIENTATION);
 
         ArgumentCaptor<TabModelObserver> observerCaptor =
                 ArgumentCaptor.forClass(TabModelObserver.class);
         verify(mTabModelSelector).addObserverToAllModels(observerCaptor.capture());
         TabModelObserver observer = observerCaptor.getValue();
 
-        mStripLayoutHelperManager
-                .getActiveStripLayoutHelper()
-                .onClick(
-                        TimeUtils.uptimeMillis(),
-                        mStripLayoutHelperManager.getNewTabButton(),
-                        /* motionEventButtonState= */ 0,
-                        /* modifiers= */ 0);
+        RectF ntbBounds = mStripLayoutHelperManager.getNewTabButton().getTouchTargetBounds();
+        float density = mActivity.getResources().getDisplayMetrics().density;
+        float xPx = ntbBounds.centerX() * density;
+        float yPx = ntbBounds.centerY() * density;
+
+        // Simulate input queueing delay between the MotionEvent timestamp and dispatch on the UI
+        // thread to verify the histogram measures from MotionEvent.getEventTime().
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100));
+        long eventTimeMs = TimeUtils.uptimeMillis();
+        ShadowSystemClock.advanceBy(Duration.ofMillis(42));
+        MotionEvent downEvent =
+                MotionEvent.obtain(
+                        eventTimeMs - 10L, eventTimeMs - 10L, MotionEvent.ACTION_DOWN, xPx, yPx, 0);
+        MotionEvent upEvent =
+                MotionEvent.obtain(
+                        eventTimeMs - 10L, eventTimeMs, MotionEvent.ACTION_UP, xPx, yPx, 0);
+        mStripLayoutHelperManager.getEventFilter().onTouchEvent(downEvent);
+        mStripLayoutHelperManager.getEventFilter().onTouchEvent(upEvent);
 
         try (HistogramWatcher watcher =
                 HistogramWatcher.newSingleRecordWatcher(
-                        "Android.TabStrip.NewTabButton.InteractionToNewTab")) {
+                        "Android.TabStrip.NewTabButton.InteractionToNewTab", 42)) {
             observer.didAddTab(
                     mSelectedTab,
                     TabLaunchType.FROM_CHROME_UI,
                     TabCreationState.LIVE_IN_FOREGROUND,
                     /* markedForSelection= */ true);
         }
+
+        // Press followed by onUpOrCancel also uses the provided event timestamp.
+        long upEventTimeMs = TimeUtils.uptimeMillis();
+        ShadowSystemClock.advanceBy(Duration.ofMillis(15));
+        StripLayoutHelper activeHelper = mStripLayoutHelperManager.getActiveStripLayoutHelper();
+        activeHelper.onDown(ntbBounds.centerX(), ntbBounds.centerY(), 0);
+        activeHelper.onUpOrCancel(upEventTimeMs);
+        try (HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.TabStrip.NewTabButton.InteractionToNewTab", 15)) {
+            observer.didAddTab(
+                    mSelectedTab,
+                    TabLaunchType.FROM_CHROME_UI,
+                    TabCreationState.LIVE_IN_FOREGROUND,
+                    /* markedForSelection= */ true);
+        }
+
+        // Activations without a valid event timestamp do not record the metric.
+        mStripLayoutHelperManager.simulateClick(ntbBounds.centerX(), ntbBounds.centerY(), 0, 0);
+        try (HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords("Android.TabStrip.NewTabButton.InteractionToNewTab")
+                        .build()) {
+            observer.didAddTab(
+                    mSelectedTab,
+                    TabLaunchType.FROM_CHROME_UI,
+                    TabCreationState.LIVE_IN_FOREGROUND,
+                    /* markedForSelection= */ true);
+        }
+    }
+
+    @Test
+    public void testOnTitleAndFaviconUpdated_DispatchesSplitCacheUpdates() {
+        Tab tab = mock(Tab.class);
+        when(tab.getId()).thenReturn(1);
+        when(tab.isIncognito()).thenReturn(false);
+        when(mLayerTitleCache.getUpdatedTitleOnly(eq(tab), any())).thenReturn("Updated Title");
+
+        TabModelSelectorTabObserver observer =
+                mStripLayoutHelperManager.getTabModelSelectorTabObserverForTesting();
+        observer.onTitleUpdated(tab);
+        verify(mLayerTitleCache).getUpdatedTitleOnly(eq(tab), any());
+        verify(mLayerTitleCache, never()).getUpdatedTitle(any(), any());
+        verify(mLayerTitleCache, never()).updateFavicon(any(), any());
+
+        observer.onFaviconUpdated(tab, null, null);
+        verify(mLayerTitleCache).updateFavicon(eq(tab), any());
+        verify(mLayerTitleCache, never()).getUpdatedTitle(any(), any());
     }
 }

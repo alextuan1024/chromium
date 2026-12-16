@@ -4,6 +4,8 @@
 
 #import "ios/web/js_messaging/web_frames_manager_impl.h"
 
+#import <vector>
+
 #import "base/strings/string_number_conversions.h"
 #import "ios/web/js_messaging/web_frame_impl.h"
 #import "ios/web/public/js_messaging/web_frame.h"
@@ -21,9 +23,15 @@ constexpr char kUppercaseFrameId[] = "ABBA1234BEEF1234CAFE1234DEED1234";
 
 class FakeWebFramesManagerObserver : public WebFramesManagerImpl::Observer {
  public:
-  // The current available frames as tracked by the WebFramesManage Observer
+  // The current available frames as tracked by the `WebFramesManager::Observer`
   // calls.
   const std::map<std::string, WebFrame*> frames() const { return frames_; }
+
+  // The values of `removing_all_frames` in the `WebFrameBecameUnavailable`
+  // calls, in order.
+  const std::vector<bool>& removing_all_frames_values() const {
+    return removing_all_frames_values_;
+  }
 
   // WebFramesManagerImpl::Observer
   void WebFrameBecameAvailable(WebFramesManager* web_frames_manager,
@@ -32,12 +40,15 @@ class FakeWebFramesManagerObserver : public WebFramesManagerImpl::Observer {
   }
 
   void WebFrameBecameUnavailable(WebFramesManager* web_frames_manager,
-                                 const std::string& frame_id) override {
+                                 const std::string& frame_id,
+                                 bool removing_all_frames) override {
     frames_.erase(frame_id);
+    removing_all_frames_values_.push_back(removing_all_frames);
   }
 
  private:
   std::map<std::string, WebFrame*> frames_;
+  std::vector<bool> removing_all_frames_values_;
 };
 
 }  // namespace
@@ -64,7 +75,8 @@ class WebFramesManagerImplTest : public WebTestWithWebState {
   // Notifies `web_state()` that the web frame with `frame_id` will become
   // unavailable.
   void SendFrameBecameUnavailableMessage(const std::string& frame_id) {
-    GetPageWorldWebFramesManager().RemoveFrameWithId(frame_id);
+    GetPageWorldWebFramesManager().RemoveFrameWithId(
+        frame_id, /*removing_all_frames=*/false);
   }
 
   WebFramesManagerImpl& GetPageWorldWebFramesManager() {
@@ -191,8 +203,31 @@ TEST_F(WebFramesManagerImplTest, RemoveAllWebFrames) {
   ASSERT_EQ(frame_2_it, observed_frames.end());
 }
 
+// Tests that `WebFrameBecameUnavailable()` tells the observers that a frame is
+// removed together with all the other frames during
+// `WebStateImpl::RemoveAllWebFrames()`, and not when a frame is removed on its
+// own.
+TEST_F(WebFramesManagerImplTest, RemovingAllFrames) {
+  SendFrameBecameAvailableMessage(FakeWebFrame::Create(
+      kMainFakeFrameId,
+      /*is_main_frame=*/true, GURL("https://www.main.test")));
+  SendFrameBecameAvailableMessage(FakeWebFrame::Create(
+      kChildFakeFrameId,
+      /*is_main_frame=*/false, GURL("https://www.frame1.test")));
+  SendFrameBecameAvailableMessage(FakeWebFrame::Create(
+      kChildFakeFrameId2,
+      /*is_main_frame=*/false, GURL("https://www.frame2.test")));
+
+  SendFrameBecameUnavailableMessage(kChildFakeFrameId2);
+  EXPECT_EQ(std::vector<bool>({false}), observer_.removing_all_frames_values());
+
+  WebStateImpl::FromWebState(web_state())->RemoveAllWebFrames();
+  EXPECT_EQ(std::vector<bool>({false, true, true}),
+            observer_.removing_all_frames_values());
+}
+
 // Tests removing a frame which doesn't exist.
-TEST_F(WebFramesManagerImplTest, RemoveNonexistantFrame) {
+TEST_F(WebFramesManagerImplTest, RemoveNonexistentFrame) {
   auto frame = FakeWebFrame::Create(kMainFakeFrameId,
                                     /*is_main_frame=*/true,
                                     GURL("https://www.main.test"));

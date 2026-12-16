@@ -253,6 +253,10 @@ void TtcWebSocketBackend::SendAudioChunk(base::span<const int16_t> audio_data) {
   [task_ sendMessage:message completionHandler:completion];
 }
 
+void TtcWebSocketBackend::SendAudioStreamEnd() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+}
+
 void TtcWebSocketBackend::SendTextInput(const std::string& text) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (state_ != WebSocketState::kConnected || text.empty() || !task_) {
@@ -281,9 +285,7 @@ void TtcWebSocketBackend::SendTextInput(const std::string& text) {
   [task_ sendMessage:message completionHandler:completion];
 }
 
-void TtcWebSocketBackend::SendContextUpdate(
-    const ttc::TabContextInfo& tab,
-    const optimization_guide::proto::AnnotatedPageContent& apc) {
+void TtcWebSocketBackend::SendContextUpdate(ttc::PageContextUpdate update) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // Context update streaming will be implemented in a subsequent change.
 }

@@ -6,6 +6,23 @@ The following tests are expected for writing code in this system:
 - Browser tests
 - Integration tests
 
+## What to Test
+
+Assert observable behavior and contracts, such as command result codes,
+registrar state, OS integration state, browser state, or UMA histograms.
+
+Avoid:
+
+- **Tautology tests:** Asserting a freshly set variable or a value returned
+  unchanged from a stubbed fake verifies test setup instead of production logic.
+  Instead, exercise the real code path and assert the resulting state or output.
+- **Change-detector tests:** Testing private helpers directly, or asserting
+  internal call sequences or command debug values
+  (`command_manager().ToDebugValue()`, `GetDebugValue()`, or
+  `command_manager().log()`) breaks valid refactors even when behavior stays
+  correct. Instead, test through public entry points (and fakes on
+  `FakeWebAppProvider` in unit tests).
+
 ## Testing Infrastructure
 
 The WebAppProvider system is architected in a way that attempts to allow tests
@@ -110,7 +127,7 @@ state, like logic in the `WebAppTabHelper`, toolbar, dialogs, etc.
 Notes:
 
 - Useful helpers for browser tests live in
-  [web_app_browsertest_util.h](chrome/browser/ui/web_applications/test/web_app_browsertest_util.h).
+  [web_app_browsertest_util.h](/chrome/browser/ui/web_applications/test/web_app_browsertest_util.h).
 - The `PRE_` test functionality generally works with the `WebAppProvider`
   functionality (e.g. installed web apps stay installed in the profile) but some
   OS integration bits might break, as currently the `OsIntegrationTestOverride`

@@ -660,57 +660,6 @@ TEST_F(HistoryQuickProviderTest, EncodingLimitMatch) {
     EXPECT_LT(diter->offset, page_title.length());
 }
 
-TEST_F(HistoryQuickProviderTest, Spans) {
-  // Test SpansFromTermMatch
-  TermMatches matches_a;
-  // Simulates matches: '.xx.xxx..xx...xxxxx..' which will test no match at
-  // either beginning or end as well as adjacent matches.
-  matches_a.push_back(TermMatch(1, 1, 2));
-  matches_a.push_back(TermMatch(2, 4, 3));
-  matches_a.push_back(TermMatch(3, 9, 1));
-  matches_a.push_back(TermMatch(3, 10, 1));
-  matches_a.push_back(TermMatch(4, 14, 5));
-  ACMatchClassifications spans_a =
-      HistoryQuickProvider::SpansFromTermMatch(matches_a, 20, false);
-  // ACMatch spans should be: 'NM-NM---N-M-N--M----N-'
-  ASSERT_EQ(9U, spans_a.size());
-  EXPECT_EQ(0U, spans_a[0].offset);
-  EXPECT_EQ(ACMatchClassification::NONE, spans_a[0].style);
-  EXPECT_EQ(1U, spans_a[1].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH, spans_a[1].style);
-  EXPECT_EQ(3U, spans_a[2].offset);
-  EXPECT_EQ(ACMatchClassification::NONE, spans_a[2].style);
-  EXPECT_EQ(4U, spans_a[3].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH, spans_a[3].style);
-  EXPECT_EQ(7U, spans_a[4].offset);
-  EXPECT_EQ(ACMatchClassification::NONE, spans_a[4].style);
-  EXPECT_EQ(9U, spans_a[5].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH, spans_a[5].style);
-  EXPECT_EQ(11U, spans_a[6].offset);
-  EXPECT_EQ(ACMatchClassification::NONE, spans_a[6].style);
-  EXPECT_EQ(14U, spans_a[7].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH, spans_a[7].style);
-  EXPECT_EQ(19U, spans_a[8].offset);
-  EXPECT_EQ(ACMatchClassification::NONE, spans_a[8].style);
-  // Simulates matches: 'xx.xx' which will test matches at both beginning and
-  // end.
-  TermMatches matches_b;
-  matches_b.push_back(TermMatch(1, 0, 2));
-  matches_b.push_back(TermMatch(2, 3, 2));
-  ACMatchClassifications spans_b =
-      HistoryQuickProvider::SpansFromTermMatch(matches_b, 5, true);
-  // ACMatch spans should be: 'M-NM-'
-  ASSERT_EQ(3U, spans_b.size());
-  EXPECT_EQ(0U, spans_b[0].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH | ACMatchClassification::URL,
-            spans_b[0].style);
-  EXPECT_EQ(2U, spans_b[1].offset);
-  EXPECT_EQ(ACMatchClassification::URL, spans_b[1].style);
-  EXPECT_EQ(3U, spans_b[2].offset);
-  EXPECT_EQ(ACMatchClassification::MATCH | ACMatchClassification::URL,
-            spans_b[2].style);
-}
-
 TEST_F(HistoryQuickProviderTest, DeleteMatch) {
   GURL test_url("http://slashdot.org/favorite_page.html");
   std::vector<std::string> expected_urls;
@@ -905,6 +854,70 @@ TEST_F(HistoryQuickProviderTest, DoTrimHttpsScheme) {
 
   AutocompleteMatch match = QuickMatchToACMatch(history_match, 100);
   EXPECT_EQ(u"facebook.com", match.contents);
+}
+
+// HQP matches the input against the URL with escapes like "%3A" unescaped, so
+// the contents are highlighted where it matched. https://crbug.com/544560852
+TEST_F(HistoryQuickProviderTest, ContentsClassWithPercentEscapes) {
+  const std::string url =
+      "https://github.com/search?q=org%3AAnyDSL+vectorize&type=code";
+  constexpr int kMatch =
+      ACMatchClassification::MATCH | ACMatchClassification::URL;
+  constexpr int kUrl = ACMatchClassification::URL;
+
+  // In the contents, "q" is at offset 18, "org" at 20, "%3A" at 23 and
+  // "AnyDSL" at 26.
+  const struct {
+    std::u16string input;
+    ACMatchClassifications contents_class;
+  } kTestCases[] = {
+      // "A" and "Any" match the start of "AnyDSL", not the "A" in "%3A".
+      {u"q=org A",
+       {{0, kUrl},
+        {18, kMatch},
+        {19, kUrl},
+        {20, kMatch},
+        {23, kUrl},
+        {26, kMatch},
+        {27, kUrl}}},
+      {u"q=org Any",
+       {{0, kUrl},
+        {18, kMatch},
+        {19, kUrl},
+        {20, kMatch},
+        {23, kUrl},
+        {26, kMatch},
+        {29, kUrl}}},
+      // A prefix match can span an escape.
+      {u"github.com/search?q=org:any", {{0, kMatch}, {29, kUrl}}},
+      // An input with a '%' may be typing an escape, so it can still match one.
+      {u"org%3AAny",
+       {{0, kUrl}, {20, kMatch}, {23, kUrl}, {24, kMatch}, {29, kUrl}}},
+  };
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.input);
+    AutocompleteInput input(test_case.input, metrics::OmniboxEventProto::OTHER,
+                            TestSchemeClassifier());
+    provider().Start(input, false);
+    AutocompleteMatch match =
+        QuickMatchToACMatch(BuildScoredHistoryMatch(url, test_case.input), 100);
+    ASSERT_EQ(u"github.com/search?q=org%3AAnyDSL+vectorize&type=code",
+              match.contents);
+    EXPECT_EQ(test_case.contents_class, match.contents_class);
+  }
+
+  // A trailing space doesn't extend the prefix match into "%3A". Only the end
+  // is checked, since platforms split "github.com" into words differently.
+  const std::u16string text = u"github.com/search?q=org ";
+  AutocompleteInput input(text, metrics::OmniboxEventProto::OTHER,
+                          TestSchemeClassifier());
+  provider().Start(input, false);
+  AutocompleteMatch match =
+      QuickMatchToACMatch(BuildScoredHistoryMatch(url, text), 100);
+  const ACMatchClassifications& classes = match.contents_class;
+  ASSERT_GE(classes.size(), 2u);
+  EXPECT_EQ(ACMatchClassification(20, kMatch), classes[classes.size() - 2]);
+  EXPECT_EQ(ACMatchClassification(23, kUrl), classes.back());
 }
 
 TEST_F(HistoryQuickProviderTest, CorrectAutocompleteWithTrailingSlash) {

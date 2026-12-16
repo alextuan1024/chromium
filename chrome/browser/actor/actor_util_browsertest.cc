@@ -5,17 +5,23 @@
 #include "chrome/browser/actor/actor_util.h"
 
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "base/values.h"
+#include "chrome/browser/actor/actor_enterprise_policy_checker.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
 #include "chrome/browser/actor/actor_task_metadata.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/tools/wait_tool_request.h"
 #include "chrome/browser/glic/actor/glic_actor_task_manager.h"
+#include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/host/glic.mojom.h"
+#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_instance.h"
 #include "chrome/browser/glic/public/glic_invoke_options.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
@@ -26,13 +32,18 @@
 #include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/platform_browser_test.h"
 #include "components/actor/core/task_source_info.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/message_pipe.h"
+#include "net/dns/mock_host_resolver.h"
+#include "pdf/buildflags.h"
+#include "url/gurl.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/android_info.h"
@@ -79,6 +90,7 @@ class ActorUtilBrowserTest : public PlatformBrowserTest {
     }
 #endif
     PlatformBrowserTest::SetUpOnMainThread();
+    host_resolver()->AddRule("*", "127.0.0.1");
     ASSERT_TRUE(embedded_test_server()->Start());
   }
 
@@ -194,7 +206,7 @@ IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest, NoTaskNoPrevention) {
 IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
                        GetGlicInstanceForTaskNoGlicInstance) {
   TaskId task_id = actor_keyed_service()->CreateTask(
-      TaskSourceInfo(TaskSourceInfo::Client::kBrowserActuator, "session-1"),
+      TaskSourceInfo(TaskSourceInfo::Client::kBrowserActuator),
       NoEnterprisePolicyChecker());
   ActorTask* task = actor_keyed_service()->GetTask(task_id);
   ASSERT_TRUE(task);
@@ -205,7 +217,7 @@ IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
-                       GetGlicInstanceForTaskByConversationId) {
+                       GetGlicInstanceForTaskByGeminiConversationId) {
   glic::GlicInvokeOptions options(
       glic::Target(*active_tab(), glic::ConversationId("conv-123")),
       glic::mojom::InvocationSource::kOsButton);
@@ -215,7 +227,33 @@ IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
   ASSERT_TRUE(instance);
 
   TaskId task_id = actor_keyed_service()->CreateTask(
-      TaskSourceInfo(TaskSourceInfo::Client::kBrowserActuator, "conv-123"),
+      TaskSourceInfo(
+          TaskSourceInfo::Client::kBrowserActuator,
+          TaskSourceInfo::Conversation{
+              TaskSourceInfo::Conversation::Provider::kGemini, "conv-123"}),
+      NoEnterprisePolicyChecker());
+  ActorTask* task = actor_keyed_service()->GetTask(task_id);
+  ASSERT_TRUE(task);
+
+  EXPECT_EQ(GetGlicInstanceForTask(*task), instance.get());
+  EXPECT_TRUE(HasGlicInstanceForTask(*task));
+}
+
+IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
+                       GetGlicInstanceForTaskByGlicConversationId) {
+  glic::GlicInvokeOptions options(
+      glic::Target(*active_tab(), glic::ConversationId("conv-123")),
+      glic::mojom::InvocationSource::kOsButton);
+  options.fre_completion_wait_mode = glic::FreCompletionWaitMode::kNever;
+  base::WeakPtr<glic::GlicInstance> instance =
+      glic_keyed_service()->Invoke(std::move(options)).instance();
+  ASSERT_TRUE(instance);
+
+  TaskId task_id = actor_keyed_service()->CreateTask(
+      TaskSourceInfo(
+          TaskSourceInfo::Client::kGlic,
+          TaskSourceInfo::Conversation{
+              TaskSourceInfo::Conversation::Provider::kGemini, "conv-123"}),
       NoEnterprisePolicyChecker());
   ActorTask* task = actor_keyed_service()->GetTask(task_id);
   ASSERT_TRUE(task);
@@ -235,7 +273,7 @@ IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest,
   ASSERT_TRUE(instance);
 
   TaskId task_id = actor_keyed_service()->CreateTask(
-      TaskSourceInfo(TaskSourceInfo::Client::kBrowserActuator, "other-conv"),
+      TaskSourceInfo(TaskSourceInfo::Client::kBrowserActuator),
       NoEnterprisePolicyChecker());
   ActorTask* task = actor_keyed_service()->GetTask(task_id);
   ASSERT_TRUE(task);
@@ -273,10 +311,101 @@ IN_PROC_BROWSER_TEST_F(ActorUtilBrowserTest, GetGlicInstanceForTaskByTaskId) {
   ActorTask* task =
       actor_keyed_service()->GetTask(TaskId(create_task_future.Get().value()));
   ASSERT_TRUE(task);
-  ASSERT_FALSE(task->source_info().id.has_value());
+  ASSERT_FALSE(task->source_info().conversation.has_value());
 
   EXPECT_EQ(GetGlicInstanceForTask(*task), instance.get());
   EXPECT_TRUE(HasGlicInstanceForTask(*task));
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ActorUtilBrowserTest,
+    IsWebContentsBlockedByEnterprisePolicy_DesktopPdfAndSchemePolicies) {
+  ActorEnterprisePolicyChecker policy_checker(GetProfile());
+  auto set_lists = [&](std::vector<const char*> block_patterns,
+                       std::vector<const char*> allow_patterns) {
+    base::test::TestFuture<void> on_url_lists_updated;
+    base::CallbackListSubscription subscription =
+        policy_checker.AddUrlListsUpdateObserver(
+            on_url_lists_updated.GetRepeatingCallback());
+
+    base::ListValue blocklist;
+    for (const char* p : block_patterns) {
+      blocklist.Append(p);
+    }
+    GetProfile()->GetPrefs()->SetList(
+        glic::prefs::kGlicActuationOnWebBlockedForURLs, std::move(blocklist));
+
+    base::ListValue allowlist;
+    for (const char* p : allow_patterns) {
+      allowlist.Append(p);
+    }
+    GetProfile()->GetPrefs()->SetList(
+        glic::prefs::kGlicActuationOnWebAllowedForURLs, std::move(allowlist));
+    ASSERT_TRUE(on_url_lists_updated.Wait());
+  };
+
+#if BUILDFLAG(ENABLE_PDF) && !BUILDFLAG(IS_ANDROID)
+  ASSERT_NO_FATAL_FAILURE(set_lists({"blocked.example.com"}, {}));
+
+  const GURL blocked_pdf =
+      embedded_test_server()->GetURL("blocked.example.com", "/pdf/test.pdf");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), blocked_pdf));
+  EXPECT_TRUE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
+
+  ASSERT_NO_FATAL_FAILURE(set_lists({"*"}, {"allowed.example.com"}));
+  const GURL allowed_pdf =
+      embedded_test_server()->GetURL("allowed.example.com", "/pdf/test.pdf");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), allowed_pdf));
+  EXPECT_FALSE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
+
+  // Real renderer-created `blob:` PDF URL on an allowlisted origin respects
+  // `blob:*` blocklist without being blocked by a bare `*` wildcard.
+  const GURL allowed_page_for_pdf_blob =
+      embedded_test_server()->GetURL("allowed.example.com", "/title1.html");
+  ASSERT_TRUE(
+      content::NavigateToURL(web_contents(), allowed_page_for_pdf_blob));
+  {
+    content::TestNavigationObserver navigation_observer(web_contents());
+    ASSERT_TRUE(content::ExecJs(
+        main_frame(),
+        "location.href = URL.createObjectURL("
+        "new Blob(['%PDF-1.4\\n'], {type: 'application/pdf'}));"));
+    navigation_observer.Wait();
+  }
+  ASSERT_TRUE(web_contents()->GetLastCommittedURL().SchemeIsBlob());
+
+  EXPECT_FALSE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
+
+  ASSERT_NO_FATAL_FAILURE(set_lists({"*", "blob:*"}, {"allowed.example.com"}));
+  EXPECT_TRUE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
+#endif  // BUILDFLAG(ENABLE_PDF) && !BUILDFLAG(IS_ANDROID)
+
+  // Cross-platform renderer-created `blob:` HTML URL on an allowlisted origin
+  // respects `blob:*` without being blocked by a bare `*` wildcard.
+  const GURL allowed_page =
+      embedded_test_server()->GetURL("allowed.example.com", "/title1.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), allowed_page));
+  {
+    content::TestNavigationObserver navigation_observer(web_contents());
+    ASSERT_TRUE(
+        content::ExecJs(main_frame(),
+                        "location.href = URL.createObjectURL("
+                        "new Blob(['<html></html>'], {type: 'text/html'}));"));
+    navigation_observer.Wait();
+  }
+  ASSERT_TRUE(web_contents()->GetLastCommittedURL().SchemeIsBlob());
+
+  ASSERT_NO_FATAL_FAILURE(set_lists({"*"}, {"allowed.example.com"}));
+  EXPECT_FALSE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
+
+  ASSERT_NO_FATAL_FAILURE(set_lists({"*", "blob:*"}, {"allowed.example.com"}));
+  EXPECT_TRUE(
+      IsWebContentsBlockedByEnterprisePolicy(policy_checker, *web_contents()));
 }
 
 }  // namespace actor

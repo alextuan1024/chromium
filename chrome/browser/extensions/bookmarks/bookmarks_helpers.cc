@@ -4,7 +4,6 @@
 
 #include "chrome/browser/extensions/bookmarks/bookmarks_helpers.h"
 
-#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -131,11 +130,11 @@ void PopulateBookmarkTreeNode(
   if (recurse && node->is_folder()) {
     std::vector<BookmarkTreeNode> children;
     size_t child_visible_index = 0;
-    for (const auto& child : node->children()) {
+    for (const BookmarkNode* child : node->children()) {
       // Check IsVisible() here to match the logic of GetAPIIndexOf().
       if (child->IsVisible()) {
         if (!only_folders || child->is_folder()) {
-          children.push_back(GetBookmarkTreeNode(model, managed, child.get(),
+          children.push_back(GetBookmarkTreeNode(model, managed, child,
                                                  /*recurse=*/true, only_folders,
                                                  child_visible_index));
         }
@@ -167,7 +166,7 @@ bool RemoveNode(BookmarkModel* model,
                 int64_t id,
                 bool recursive,
                 std::string* error) {
-  const BookmarkNode* node = bookmarks::GetBookmarkNodeByID(model, id);
+  const BookmarkNode* node = model->GetNodeById(id);
   if (!node) {
     *error = bookmarks_errors::kNoNodeError;
     return false;
@@ -207,7 +206,7 @@ void GetMetaInfo(const BookmarkNode& node,
   id_to_meta_info_map.Set(base::NumberToString(node.id()), std::move(value));
 
   if (node.is_folder()) {
-    for (const auto& child : node.children()) {
+    for (const BookmarkNode* child : node.children()) {
       GetMetaInfo(*child, id_to_meta_info_map);
     }
   }
@@ -217,8 +216,8 @@ size_t GetAPIIndexOf(const BookmarkNode& node) {
   CHECK(node.parent());
 
   size_t api_index = 0;
-  for (const auto& child : node.parent()->children()) {
-    if (child.get() == &node) {
+  for (const BookmarkNode* child : node.parent()->children()) {
+    if (child == &node) {
       return api_index;
     }
     if (child->IsVisible()) {

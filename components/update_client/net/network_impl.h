@@ -14,9 +14,13 @@
 #include "base/functional/callback_forward.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "components/update_client/net/network_chromium.h"
 #include "components/update_client/network.h"
 #include "services/network/public/mojom/url_response_head.mojom-forward.h"
+
+class GURL;
 
 namespace network {
 class SharedURLLoaderFactory;
@@ -27,6 +31,11 @@ namespace update_client {
 
 class NetworkFetcherImpl : public NetworkFetcher {
  public:
+  // Maximum time a download may go without receiving response headers or
+  // additional bytes before being aborted with `net::ERR_TIMED_OUT`.
+  static constexpr base::TimeDelta kDownloadNoProgressTimeout =
+      base::Minutes(15);
+
   explicit NetworkFetcherImpl(
       scoped_refptr<network::SharedURLLoaderFactory> shared_url_network_factory,
       SendCookiesPredicate cookie_predicate);
@@ -52,8 +61,17 @@ class NetworkFetcherImpl : public NetworkFetcher {
       ProgressCallback progress_callback,
       DownloadToFileCompleteCallback download_to_file_complete_callback)
       override;
+  base::OnceClosure DownloadToFileResumable(
+      const GURL& url,
+      const base::FilePath& file_path,
+      int64_t initial_offset,
+      ResponseStartedCallback response_started_callback,
+      ProgressCallback progress_callback,
+      DownloadToFileResumableCompleteCallback complete_callback) override;
 
  private:
+  class ResumableStreamDownloader;
+
   void OnResponseStartedCallback(
       ResponseStartedCallback response_started_callback,
       const GURL& final_url,
@@ -61,11 +79,21 @@ class NetworkFetcherImpl : public NetworkFetcher {
 
   void OnProgressCallback(ProgressCallback response_started_callback,
                           uint64_t current);
+  void OnDownloadResponseStartedCallback(
+      ResponseStartedCallback response_started_callback,
+      const GURL& final_url,
+      const network::mojom::URLResponseHead& response_head);
+  void OnDownloadProgressCallback(ProgressCallback progress_callback,
+                                  uint64_t current);
 
   static constexpr int kMaxRetriesOnNetworkChange = 3;
 
   void OnDownloadToFileComplete(base::FilePath file_path);
   void CancelDownloadToFile();
+  void OnDownloadNoProgressTimeout();
+  void OnResumableDownloadComplete(
+      DownloadToFileResumableCompleteCallback complete_callback,
+      ResumableDownloadResult result);
 
   scoped_refptr<network::SharedURLLoaderFactory> shared_url_network_factory_;
   SendCookiesPredicate cookie_predicate_;
@@ -73,6 +101,12 @@ class NetworkFetcherImpl : public NetworkFetcher {
   // any. Both are reset when the download completes or is cancelled.
   std::unique_ptr<network::SimpleURLLoader> simple_url_loader_;
   DownloadToFileCompleteCallback download_to_file_complete_callback_;
+  base::OneShotTimer download_no_progress_timer_;
+  uint64_t last_download_progress_bytes_ = 0;
+
+  // The resumable download in progress, if any. Cleared before its completion
+  // callback runs.
+  std::unique_ptr<ResumableStreamDownloader> resumable_downloader_;
   base::WeakPtrFactory<NetworkFetcherImpl> weak_ptr_factory_{this};
 };
 

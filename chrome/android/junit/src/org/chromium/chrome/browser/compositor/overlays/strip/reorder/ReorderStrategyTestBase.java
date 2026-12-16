@@ -24,7 +24,6 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 
 import org.chromium.base.ContextUtils;
-import org.chromium.base.Token;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.chrome.R;
@@ -62,9 +61,9 @@ public abstract class ReorderStrategyTestBase {
             (int) (StripLayoutUtils.PINNED_TAB_WIDTH_DP - StripLayoutUtils.TAB_OVERLAP_WIDTH_DP);
     protected static final PointF DRAG_START_POINT = new PointF(70f, 20f);
 
-    protected static final Token GROUP_ID1 = new Token(/* high= */ 1L, /* low= */ 1L);
-    protected static final Token GROUP_ID2 = new Token(/* high= */ 2L, /* low= */ 2L);
-    protected static final Token GROUP_ID3 = new Token(/* high= */ 3L, /* low= */ 3L);
+    protected static final TabGroupId GROUP_ID1 = TabGroupId.generateNew();
+    protected static final TabGroupId GROUP_ID2 = TabGroupId.generateNew();
+    protected static final TabGroupId GROUP_ID3 = TabGroupId.generateNew();
 
     protected static final int TAB_ID1 = 1;
     protected static final int TAB_ID2 = 2;
@@ -89,7 +88,7 @@ public abstract class ReorderStrategyTestBase {
     protected final View mContainerView = new View(ContextUtils.getApplicationContext());
 
     // Data
-    protected SettableNullableObservableSupplier<Token> mGroupIdToHideSupplier =
+    protected SettableNullableObservableSupplier<TabGroupId> mGroupIdToHideSupplier =
             ObservableSuppliers.createNullable();
     protected StripLayoutTab[] mStripTabs = new StripLayoutTab[0];
     protected StripLayoutGroupTitle[] mGroupTitles = new StripLayoutGroupTitle[0];
@@ -125,7 +124,7 @@ public abstract class ReorderStrategyTestBase {
 
     protected abstract void setupStripViews();
 
-    protected StripLayoutGroupTitle buildGroupTitle(Token groupId, int x) {
+    protected StripLayoutGroupTitle buildGroupTitle(TabGroupId groupId, int x) {
         StripLayoutGroupTitle title =
                 new StripLayoutGroupTitle(mActivity, null, null, null, null, null, false, groupId);
         setDrawProperties(title, x);
@@ -234,22 +233,21 @@ public abstract class ReorderStrategyTestBase {
         view.setVisible(true);
     }
 
-    protected void mockTabGroup(Token groupId, Tab... tabs) {
+    protected void mockTabGroup(TabGroupId groupId, Tab... tabs) {
         List<Tab> tabList = List.of(tabs);
         for (Tab tab : tabList) {
             when(mModel.isTabInTabGroup(tab)).thenReturn(true);
             tab.setTabGroupId(groupId);
         }
-        when(mModel.getTabsInGroup(TabGroupId.fromOptionalToken(groupId))).thenReturn(tabList);
-        when(mModel.getTabCountForGroup(TabGroupId.fromOptionalToken(groupId)))
-                .thenReturn(tabList.size());
+        when(mModel.getTabsInGroup(groupId)).thenReturn(tabList);
+        when(mModel.getTabCountForGroup(groupId)).thenReturn(tabList.size());
     }
 
     private static class TestAnimationHost implements AnimationHost {
 
         private final CompositorAnimationHandler mHandler =
                 new CompositorAnimationHandler(() -> {});
-        private final AnimatorSet mRunningAnimations = new AnimatorSet();
+        private AnimatorSet mRunningAnimations = new AnimatorSet();
 
         TestAnimationHost() {
             CompositorAnimationHandler.setTestingMode(true);
@@ -273,6 +271,9 @@ public abstract class ReorderStrategyTestBase {
         @Override
         public void startAnimations(List<Animator> animationList, AnimatorListener listener) {
             finishAnimations();
+            // Use a new set each time, since restarting a set with new children fails on SDK 29
+            // when targetSdk >= O.
+            mRunningAnimations = new AnimatorSet();
             mRunningAnimations.playTogether(animationList);
             if (listener != null) mRunningAnimations.addListener(listener);
             mRunningAnimations.start();

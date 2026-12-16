@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -26,7 +27,6 @@
 #include "storage/browser/blob/blob_data_snapshot.h"
 #include "storage/browser/blob/blob_entry.h"
 #include "storage/browser/blob/shareable_blob_data_item.h"
-#include "storage/browser/blob/shareable_file_reference.h"
 #include "storage/browser/file_system/file_system_context.h"
 
 namespace storage {
@@ -54,12 +54,13 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
   const std::string& uuid() const { return uuid_; }
 
   // Copies the given data into the blob.
-  void AppendData(std::string_view data) {
-    AppendData(base::as_byte_span(data));
+  void AppendDataForTesting(std::string_view data) {
+    AppendData(base::MakeRefCounted<base::RefCountedString>(std::string(data)));
   }
 
-  // Copies the given data into the blob.
-  void AppendData(base::span<const uint8_t> data);
+  // Appends the given data into the blob without copying. `data` must be
+  // non-null and must not be mutated after calling this method.
+  void AppendData(scoped_refptr<base::RefCountedMemory> data);
 
   // Represents a piece of unpopulated data.
   class COMPONENT_EXPORT(STORAGE_BROWSER) FutureData {
@@ -113,7 +114,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
     // Populates a part of an item previously allocated with AppendFutureFile.
     // Returns false if:
     // * The item has already been populated.
-    bool Populate(scoped_refptr<ShareableFileReference> file_reference,
+    bool Populate(scoped_refptr<ScopedBackingFile> backing_file,
                   const base::Time& expected_modification_time);
 
    private:
@@ -135,23 +136,25 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
                               uint64_t length,
                               uint64_t file_id);
 
-  // You must know the length of the file, you cannot use kuint64max to specify
-  // the whole file.  This method creates a ShareableFileReference to the given
-  // file, which is stored in this builder. The callback `file_access` is used
+  // A null length references the whole file, whose size is resolved when read.
+  // The callback `file_access` is used
   // to grant or deny access to files under dlp restrictions. Passing a
   // NullCallback will lead to default behaviour of
   // ScopedFileAccessDelegate::RequestDefaultFilesAccessIO.
+  // If provided, `backing_file` is kept alive for the lifetime of the file
+  // item.
   void AppendFile(
       const base::FilePath& file_path,
       uint64_t offset,
-      uint64_t length,
+      std::optional<uint64_t> length,
       const base::Time& expected_modification_time,
       file_access::ScopedFileAccessDelegate::RequestFilesAccessIOCallback
-          file_access = base::NullCallback());
+          file_access = base::NullCallback(),
+      ScopedFile backing_file = {});
 
   void AppendBlob(const std::string& uuid,
                   uint64_t offset,
-                  uint64_t length,
+                  std::optional<uint64_t> length,
                   const BlobStorageRegistry& blob_registry);
   void AppendBlob(const std::string& uuid,
                   const BlobStorageRegistry& blob_registry);
@@ -159,7 +162,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
   void AppendFileSystemFile(
       const FileSystemURL& url,
       uint64_t offset,
-      uint64_t length,
+      std::optional<uint64_t> length,
       const base::Time& expected_modification_time,
       scoped_refptr<FileSystemContext> file_system_context,
       file_access::ScopedFileAccessDelegate::RequestFilesAccessIOCallback
@@ -210,7 +213,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
 
   bool IsValid() const {
     return !(found_memory_transport_ && found_file_transport_) &&
-           !has_blob_errors_ && total_size_.IsValid() &&
+           !has_blob_errors_ && (!total_size_ || total_size_->IsValid()) &&
            transport_quota_needed_.IsValid() && copy_quota_needed_.IsValid();
   }
 
@@ -218,8 +221,12 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
 
   bool found_file_transport() const { return found_file_transport_; }
 
-  uint64_t total_size() const {
-    return IsValid() ? total_size_.ValueOrDie() : 0u;
+  std::optional<uint64_t> total_size() const {
+    if (!IsValid()) {
+      return 0u;
+    }
+    return total_size_ ? std::make_optional(total_size_->ValueOrDie())
+                       : std::nullopt;
   }
 
   uint64_t total_memory_size() const {
@@ -244,12 +251,14 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
   void SliceBlob(scoped_refptr<const BlobEntry> entry,
                  uint64_t slice_offset,
                  uint64_t slice_size);
+  void AddSize(uint64_t size);
 
   std::string uuid_;
   std::string content_type_;
   scoped_refptr<base::RefCountedString> creator_identity_;
 
-  base::CheckedNumeric<uint64_t> total_size_;
+  // This is set to null if the blob represents a single file of unknown size.
+  std::optional<base::CheckedNumeric<uint64_t>> total_size_{0};
   base::CheckedNumeric<uint64_t> total_memory_size_;
   base::CheckedNumeric<uint64_t> transport_quota_needed_;
   base::CheckedNumeric<uint64_t> copy_quota_needed_;

@@ -9,7 +9,6 @@
 #import "ios/chrome/browser/authentication/test/signin_earl_grey.h"
 #import "ios/chrome/browser/incognito_reauth/ui_bundled/incognito_reauth_util.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/grid/grid_constants.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/inactive_tabs/inactive_tabs_constants.h"
@@ -286,6 +285,32 @@ void TapTabGroupTitle() {
       performAction:grey_tap()];
 }
 
+// Verifies that the tab group view has exactly `expected_count` visible tabs.
+// Uses a lower visibility threshold than `TabGridCell()`'s 75%, as on short
+// screens (e.g. iPhone Duo folded) 3 cells in 2 rows cannot all be >=75%
+// visible at once.
+void VerifyGroupViewTabsCount(unsigned int expected_count) {
+  id<GREYMatcher> group_cell_matcher =
+      grey_allOf(grey_kindOfClassName(@"GridCell"),
+                 grey_ancestor(grey_accessibilityID(kTabGroupViewIdentifier)),
+                 grey_minimumVisiblePercent(0.1), nil);
+  // Verify that the cell # `expected_count` exists.
+  if (expected_count == 0) {
+    [[EarlGrey selectElementWithMatcher:group_cell_matcher]
+        assertWithMatcher:grey_nil()];
+  } else {
+    [[[EarlGrey selectElementWithMatcher:group_cell_matcher]
+        atIndex:expected_count - 1] assertWithMatcher:grey_notNil()];
+  }
+  // Then verify that there are no more cells after that.
+  [[EarlGrey
+      selectElementWithMatcher:grey_allOf(group_cell_matcher,
+                                          grey_accessibilityID(
+                                              IdentifierForGridCellAtIndex(
+                                                  expected_count)),
+                                          nil)] assertWithMatcher:grey_nil()];
+}
+
 }  // namespace
 
 // Test Tab Groups feature.
@@ -313,29 +338,7 @@ void TapTabGroupTitle() {
   AppLaunchConfiguration config = [super appConfigurationForTestCase];
   config.features_enabled.push_back(
       data_sharing::features::kDataSharingFeature);
-  if ([self isRunningTest:@selector(testCreateGroupFromTabInAnotherWindow)]) {
-    config.features_disabled.push_back(kChromeNextIa);
-  } else {
-    config.features_enabled.push_back(kChromeNextIa);
-  }
   return config;
-}
-
-// Verifies that the tab grid has exactly `expectedCount` tabs.
-- (void)verifyVisibleTabsCount:(NSUInteger)expectedCount {
-  // Verify that the cell # `expectedCount` exist.
-  if (expectedCount == 0) {
-    [[EarlGrey selectElementWithMatcher:TabGridCell()]
-        assertWithMatcher:grey_nil()];
-  } else {
-    [[[EarlGrey selectElementWithMatcher:TabGridCell()]
-        atIndex:expectedCount - 1] assertWithMatcher:grey_notNil()];
-  }
-  // Then verify that there is no more cells after that.
-  [[EarlGrey
-      selectElementWithMatcher:grey_allOf(TabGridCell(),
-                                          TabGridCellAtIndex(expectedCount),
-                                          nil)] assertWithMatcher:grey_nil()];
 }
 
 // Waits for the expected tab count.
@@ -914,7 +917,7 @@ TAG_SMOKE_TEST(TabGroupsTestCase, testCompleteTabGroupCreation);
                                           grey_sufficientlyVisible(), nil)]
       performAction:grey_tap()];
 
-  if ([ChromeEarlGrey isChromeNextEnabled] && ![ChromeEarlGrey isIPadIdiom]) {
+  if ([ChromeEarlGrey isAppBarLayout]) {
     [[EarlGrey
         selectElementWithMatcher:ContextMenuItemWithAccessibilityLabelId(
                                      IDS_IOS_CONTENT_CONTEXT_NEWTABINGROUP)]
@@ -1443,7 +1446,7 @@ TAG_SMOKE_TEST(TabGroupsTestCase, testCompleteTabGroupCreation);
   OpenTabGroupAtIndex(0);
 
   // Check the UI before backgrounding the app.
-  [self verifyVisibleTabsCount:3];
+  VerifyGroupViewTabsCount(3);
   [[EarlGrey
       selectElementWithMatcher:TabGroupViewTitle(l10n_util::GetPluralNSStringF(
                                    IDS_IOS_TAB_GROUP_TABS_NUMBER, 3))]
@@ -1451,7 +1454,7 @@ TAG_SMOKE_TEST(TabGroupsTestCase, testCompleteTabGroupCreation);
 
   // Background then foreground the app.
   [[AppLaunchManager sharedManager] backgroundAndForegroundApp];
-  [self verifyVisibleTabsCount:1];
+  VerifyGroupViewTabsCount(1);
   [[EarlGrey
       selectElementWithMatcher:TabGroupViewTitle(l10n_util::GetPluralNSStringF(
                                    IDS_IOS_TAB_GROUP_TABS_NUMBER, 1))]

@@ -13,11 +13,11 @@ import org.hamcrest.Matchers;
 import org.chromium.base.test.transit.ViewElement;
 import org.chromium.chrome.test.transit.page.BasePageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.transit.ui.ModalDialogFacility;
+import org.chromium.chrome.test.transit.ui.TabModalDialogFacility;
 import org.chromium.ui.test.util.ViewUtils;
 
 /** The Ask-before-HTTP (HTTPS-First Mode) fallback dialog. */
-public class AskBeforeHttpDialogFacility extends ModalDialogFacility {
+public class AskBeforeHttpDialogFacility extends TabModalDialogFacility {
     public ViewElement<TextView> descriptionElement;
 
     public AskBeforeHttpDialogFacility() {
@@ -47,39 +47,25 @@ public class AskBeforeHttpDialogFacility extends ModalDialogFacility {
     public WebPageStation clickLearnMore(BasePageStation<?> currentStation) {
         return descriptionElement
                 .performViewActionTo(ViewUtils.clickOnClickableSpan(0))
-                .arriveAt(
-                        WebPageStation.newBuilder()
-                                .initOpeningNewTab()
-                                .withExpectedUrlSubstring("p=first_mode")
-                                .build());
+                .reach(WebPageStation.at("p=first_mode").inNewTab());
     }
 
     /** Click the "Go back" button. */
     public WebPageStation clickGoBack(BasePageStation<?> currentStation, String destinationUrl) {
         return positiveButtonElement
                 .clickTo()
-                .arriveAt(
-                        WebPageStation.newBuilder()
-                                .initForLoadingUrlOnSameTab(destinationUrl, currentStation)
-                                .build());
+                .reach(WebPageStation.at(destinationUrl).inSameTab(currentStation));
     }
 
     /** Click the "Continue to site" button. */
     public WebPageStation clickContinue(BasePageStation<?> currentStation, String destinationUrl) {
         return negativeButtonElement
                 .clickTo()
-                .arriveAt(
-                        WebPageStation.newBuilder()
-                                .initForLoadingUrlOnSameTab(destinationUrl, currentStation)
-                                .build());
+                .reach(WebPageStation.at(destinationUrl).inSameTab(currentStation));
     }
 
     /** Press back to dismiss the dialog and go back. */
     public WebPageStation pressBack(BasePageStation<?> currentStation, String destinationUrl) {
-        return pressBackTo()
-                .arriveAt(
-                        WebPageStation.newBuilder()
-                                .initForLoadingUrlOnSameTab(destinationUrl, currentStation)
-                                .build());
+        return pressBackTo().reach(WebPageStation.at(destinationUrl).inSameTab(currentStation));
     }
 }

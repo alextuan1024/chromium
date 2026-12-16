@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "base/memory/raw_ptr.h"
 #include "base/values.h"
 #include "components/guest_view/browser/guest_view.h"
 #include "content/public/browser/javascript_dialog_manager.h"
@@ -26,7 +27,7 @@
 #include "extensions/browser/guest_view/web_view/web_view_permission_types.h"
 #include "extensions/browser/script_executor.h"
 #include "net/base/net_errors.h"
-#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
+#include "third_party/blink/public/mojom/frame/find_in_page.mojom-forward.h"
 #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 
 namespace content {
@@ -464,7 +465,8 @@ class WebViewGuest : public guest_view::GuestView<WebViewGuest> {
 
   class CreateWindowThrottle;
 
-  using PendingWindowMap = std::map<WebViewGuest*, NewWindowInfo>;
+  using PendingWindowMap =
+      std::map<raw_ptr<WebViewGuest, DanglingUntriaged>, NewWindowInfo>;
   PendingWindowMap pending_new_windows_;
 
   // Determines if this guest accepts pinch-zoom gestures.

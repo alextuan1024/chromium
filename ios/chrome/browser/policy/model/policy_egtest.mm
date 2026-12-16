@@ -210,6 +210,20 @@ void VerifyManagedSettingItem(NSString* accessibilityID,
       assertWithMatcher:grey_notVisible()];
 }
 
+// Scrolls the Autofill and passwords settings table view if needed and taps
+// `button_matcher`.
+void TapAutofillSettingsButton(id<GREYMatcher> button_matcher) {
+  ScopedDisableTimerTracking disabler;
+  id<GREYMatcher> interactable_button_matcher =
+      grey_allOf(button_matcher, grey_interactable(), nil);
+  [[[EarlGrey selectElementWithMatcher:interactable_button_matcher]
+         usingSearchAction:grey_scrollInDirection(kGREYDirectionDown, 150)
+      onElementWithMatcher:
+          grey_allOf(chrome_test_util::AutofillAndPasswordsTableViewMatcher(),
+                     grey_sufficientlyVisible(), nil)]
+      performAction:grey_tap()];
+}
+
 ElementSelector* VisibleElementSelector(NSString* element_id) {
   NSString* selector =
       [NSString stringWithFormat:
@@ -251,6 +265,7 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
 }
 
 - (void)tearDownHelper {
+  [ChromeEarlGrey clearUserPrefWithName:prefs::kWebInspectorEnabled];
   if (_settingsOpened) {
     [ChromeEarlGrey dismissSettings];
     [ChromeEarlGreyUI waitForAppToIdle];
@@ -269,6 +284,49 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
   [ChromeEarlGreyUI
       tapSettingsMenuButton:grey_accessibilityID(
                                 kSettingsAutofillAndPasswordsCellId)];
+  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
+                      chrome_test_util::AutofillAndPasswordsTableViewMatcher()];
+}
+
+// Opens "Bandwidth" settings and verifies that the "Preload webpages" row is
+// managed, displays `expectedStatusID`, and presents the enterprise popover.
+- (void)verifyNetworkPredictionManagedSettingsUIWithStatusID:
+    (int)expectedStatusID {
+  [self openSettingsMenu];
+  [ChromeEarlGreyUI
+      tapSettingsMenuButton:grey_accessibilityID(kSettingsBandwidthCellId)];
+  [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
+                                          kSettingsManagedPreloadCellId)]
+      assertWithMatcher:grey_accessibilityValue(
+                            l10n_util::GetNSString(expectedStatusID))];
+  VerifyManagedSettingItem(kSettingsManagedPreloadCellId,
+                           kBandwidthSettingsTableViewId);
+}
+
+// Turns the user's Web Inspector setting on, sets DeveloperToolsAvailability to
+// `developerToolsAvailability` and loads chrome://policy filtered to that
+// policy. Then opens Settings > Content Settings and waits for the Web
+// Inspector row to show `webInspectorStatus` (`IDS_IOS_SETTING_ON` or
+// `IDS_IOS_SETTING_OFF`).
+- (void)setDeveloperToolsAvailability:(int)developerToolsAvailability
+         andWaitForWebInspectorStatus:(int)webInspectorStatus {
+  [ChromeEarlGrey setBoolValue:YES forUserPref:prefs::kWebInspectorEnabled];
+  SetPolicy(developerToolsAvailability,
+            policy::key::kDeveloperToolsAvailability);
+  [ChromeEarlGrey loadURL:GURL(kChromeUIPolicyURL)
+                              .Resolve("?filter=DeveloperToolsAvailability")];
+  [ChromeEarlGrey waitForWebStateContainingText:l10n_util::GetStringUTF8(
+                                                    IDS_POLICY_HEADER_NAME)];
+
+  [self openSettingsMenu];
+  [ChromeEarlGreyUI
+      tapSettingsMenuButton:chrome_test_util::ContentSettingsButton()];
+  [ChromeEarlGrey
+      waitForSufficientlyVisibleElementWithMatcher:
+          grey_allOf(grey_accessibilityID(kSettingsWebInspectorCellId),
+                     grey_accessibilityValue(
+                         l10n_util::GetNSString(webInspectorStatus)),
+                     nil)];
 }
 
 - (AppLaunchConfiguration)appConfigurationForTestCase {
@@ -346,17 +404,17 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
       [ChromeEarlGrey
           userBooleanPref:password_manager::prefs::kCredentialsEnableService],
       @"Preference was unexpectedly true");
-  // Open settings menu and tap password manager.
-  [self openAutofillSettingsPage];
-
   // Mock successful reauth when opening the Password Manager.
   [ReauthenticationAppInterface mockReauthenticationModuleExpectedResult:
                                     ReauthenticationResult::kSuccess];
 
-  [ChromeEarlGreyUI
-      tapSettingsMenuButton:chrome_test_util::SettingsMenuPasswordsButton()];
+  // Open Autofill and passwords settings and tap Password Manager.
+  [self openAutofillSettingsPage];
+  TapAutofillSettingsButton(chrome_test_util::SettingsMenuPasswordsButton());
 
   // Open password settings.
+  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
+                      grey_accessibilityID(kSettingsToolbarSettingsButtonId)];
   [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
                                           kSettingsToolbarSettingsButtonId)]
       performAction:grey_tap()];
@@ -373,10 +431,10 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
   GREYAssertFalse(
       [ChromeEarlGrey userBooleanPref:autofill::prefs::kAutofillProfileEnabled],
       @"Preference was unexpectedly true");
-  // Open settings menu and tap Address and More setting.
+
+  // Open Autofill and passwords settings and tap Addresses and More.
   [self openAutofillSettingsPage];
-  [ChromeEarlGreyUI
-      tapSettingsMenuButton:chrome_test_util::AddressesAndMoreButton()];
+  TapAutofillSettingsButton(chrome_test_util::AddressesAndMoreButton());
 
   VerifyManagedSettingItem(kAutofillAddressManagedViewId,
                            kAutofillProfileTableViewID);
@@ -390,10 +448,10 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
       [ChromeEarlGrey
           userBooleanPref:autofill::prefs::kAutofillCreditCardEnabled],
       @"Preference was unexpectedly true");
-  // Open settings menu and tap Payment Method setting.
+
+  // Open Autofill and passwords settings and tap Payment Methods.
   [self openAutofillSettingsPage];
-  [ChromeEarlGreyUI
-      tapSettingsMenuButton:chrome_test_util::PaymentMethodsButton()];
+  TapAutofillSettingsButton(chrome_test_util::PaymentMethodsButton());
 
   VerifyManagedSettingItem(kAutofillCreditCardManagedViewId,
                            kAutofillCreditCardTableViewId);
@@ -1191,6 +1249,122 @@ constexpr base::TimeDelta kInitialPageLoadTimeout = base::Seconds(20);
       [DataProtectionAppInterface canGenerateFullPageScreenshotPDF],
       @"Full Page screenshot PDF should be generated when DisableScreenshots "
       @"is false.");
+}
+
+// Tests that the dinosaur game is playable on `chrome://dino/` when the
+// `AllowDinosaurEasterEgg` enterprise policy is set to `true`.
+- (void)testAllowDinosaurEasterEggEnabled {
+  SetPolicy(true, policy::key::kAllowDinosaurEasterEgg);
+  [ChromeEarlGrey loadURL:GURL(kChromeDinoGameURL)
+              withTimeout:kInitialPageLoadTimeout];
+  ElementSelector* containerSelector =
+      [ElementSelector selectorWithCSSSelector:".runner-container"];
+  [ChromeEarlGrey waitForWebStateContainingElement:containerSelector];
+  [ChromeEarlGrey
+      waitForWebStateContainingElement:
+          [ElementSelector selectorWithCSSSelector:".runner-canvas"]];
+  [ChromeEarlGrey waitForWebStateNotContainingElement:
+                      [ElementSelector selectorWithCSSSelector:".snackbar"]];
+  [ChromeEarlGrey
+      waitForWebStateNotContainingText:l10n_util::GetStringUTF8(
+                                           IDS_ERRORPAGE_FUN_DISABLED)];
+
+  // Tapping the runner container starts the game.
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::WebViewMatcher()]
+      performAction:chrome_test_util::TapWebElementUnverified(
+                        containerSelector)];
+  [ChromeEarlGrey waitForWebStateContainingElement:
+                      [ElementSelector selectorWithCSSSelector:".controller"]];
+}
+
+// Tests that `chrome://dino/` shows the disabled page instead of the dinosaur
+// game when the `AllowDinosaurEasterEgg` enterprise policy is set to `false`.
+- (void)testAllowDinosaurEasterEggDisabled {
+  SetPolicy(false, policy::key::kAllowDinosaurEasterEgg);
+  [ChromeEarlGrey loadURL:GURL(kChromeDinoGameURL)];
+  [ChromeEarlGrey
+      waitForWebStateContainingText:l10n_util::GetStringUTF8(
+                                        IDS_ERRORPAGE_FUN_DISABLED)];
+  [ChromeEarlGrey
+      waitForWebStateNotContainingElement:
+          [ElementSelector selectorWithCSSSelector:".runner-canvas"]];
+  // The page creates the snackbar and registers its keydown listener together.
+  [ChromeEarlGrey waitForWebStateContainingElement:
+                      [ElementSelector selectorWithCSSSelector:".snackbar"]];
+
+  // A Space keydown on the disabled page shows the disabled message and icon.
+  // The event is dispatched from JavaScript because a simulated hardware key
+  // press does not reach this page on physical devices.
+  [ChromeEarlGrey
+      evaluateJavaScriptForSideEffect:
+          @"document.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', "
+          @"code: 'Space', keyCode: 32, which: 32, bubbles: true, "
+          @"cancelable: true}));"];
+  [ChromeEarlGrey
+      waitForWebStateContainingElement:
+          [ElementSelector selectorWithCSSSelector:".snackbar.snackbar-show"]];
+  [ChromeEarlGrey
+      waitForWebStateContainingElement:
+          [ElementSelector selectorWithCSSSelector:".icon.icon-disabled"]];
+}
+
+// Tests that setting `NetworkPredictionOptions` to `0`
+// (`NetworkPredictionAlways`) locks the "Preload webpages" row to "Always" in
+// "Bandwidth" settings.
+- (void)testNetworkPredictionOptionsAlways {
+  SetPolicy(0, policy::key::kNetworkPredictionOptions);
+  [self verifyNetworkPredictionManagedSettingsUIWithStatusID:
+            IDS_IOS_OPTIONS_DATA_USAGE_ALWAYS];
+}
+
+// Tests that setting `NetworkPredictionOptions` to `1`
+// (`NetworkPredictionWifiOnly`) locks the "Preload webpages" row to
+// "Only on Wi-Fi" in "Bandwidth" settings.
+- (void)testNetworkPredictionOptionsWifiOnly {
+  SetPolicy(1, policy::key::kNetworkPredictionOptions);
+  [self verifyNetworkPredictionManagedSettingsUIWithStatusID:
+            IDS_IOS_OPTIONS_DATA_USAGE_ONLY_WIFI];
+}
+
+// Tests that setting `NetworkPredictionOptions` to `2`
+// (`NetworkPredictionNever`) locks the "Preload webpages" row to "Never" in
+// "Bandwidth" settings.
+- (void)testNetworkPredictionOptionsNever {
+  SetPolicy(2, policy::key::kNetworkPredictionOptions);
+  [self verifyNetworkPredictionManagedSettingsUIWithStatusID:
+            IDS_IOS_OPTIONS_DATA_USAGE_NEVER];
+}
+
+// Tests that DeveloperToolsAvailability = 1 (Allowed) keeps the user's Web
+// Inspector setting, shown as On in Content Settings, and lets the user toggle
+// it in Web Inspector settings.
+- (void)testDeveloperToolsAvailabilityAllowed {
+  [self setDeveloperToolsAvailability:1
+         andWaitForWebInspectorStatus:IDS_IOS_SETTING_ON];
+
+  [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
+                                          kSettingsWebInspectorCellId)]
+      performAction:grey_tap()];
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::TableViewSwitchCell(
+                                          kSettingsWebInspectorSwitchCellId,
+                                          /*is_toggled_on=*/YES)]
+      performAction:chrome_test_util::TurnTableViewSwitchOn(NO)];
+  GREYAssertFalse([ChromeEarlGrey userBooleanPref:prefs::kWebInspectorEnabled],
+                  @"kWebInspectorEnabled should be NO after toggling switch.");
+}
+
+// Tests that DeveloperToolsAvailability = 2 (Disallowed) forces Web Inspector
+// off, shown as Off in Content Settings, even when the user turned it on, and
+// shows the managed setting UI in Web Inspector settings.
+- (void)testDeveloperToolsAvailabilityDisallowed {
+  [self setDeveloperToolsAvailability:2
+         andWaitForWebInspectorStatus:IDS_IOS_SETTING_OFF];
+
+  [[EarlGrey selectElementWithMatcher:grey_accessibilityID(
+                                          kSettingsWebInspectorCellId)]
+      performAction:grey_tap()];
+  VerifyManagedSettingItem(kSettingsWebInspectorManagedCellId,
+                           kWebInspectorSettingsTableViewId);
 }
 
 @end

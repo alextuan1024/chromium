@@ -22,7 +22,6 @@
 <translation id="1049743911850919806">Inkognito</translation>
 <translation id="1053651653201045802">Utloggad. Logga in igen om du vill använda bokmärken, lösenord med mera i kontot.</translation>
 <translation id="1054745118061919935">Genom att fortsätta godkänner du <ph name="BEGIN_LINK" />användarvillkoren<ph name="END_LINK" />.</translation>
-<translation id="1056818261333183659">Vilken ska jag köpa?</translation>
 <translation id="10614374240317010">Aldrig sparad</translation>
 <translation id="1062138828266376352">Pinkoden ändrades inte. Kontrollera internetanslutningen och försök igen</translation>
 <translation id="1063070031224282617">Välj var du vill spara <ph name="BEGIN_BOLD" /><ph name="FILENAME" /><ph name="END_BOLD" /> (<ph name="FILE_SIZE" />)</translation>
@@ -58,7 +57,6 @@
 <translation id="1147031633655575115">Inloggad som <ph name="USER" /></translation>
 <translation id="1149401351239820326">Utgångsmånad</translation>
 <translation id="1150989369772528668">Kalender</translation>
-<translation id="1158134713295836892">Gemini i Chrome</translation>
 <translation id="1159484622358475170">{count,plural, =1{Du har kontrollerat 1 lösenord}other{Du har kontrollerat # lösenord}}</translation>
 <translation id="1161444134753003495">Logga in</translation>
 <translation id="1161663161838091892">Synkronisera flikar och historik för att fortsätta</translation>
@@ -79,7 +77,6 @@
 <translation id="1217294226280635614">Delad skärm</translation>
 <translation id="1218730690561976633">Aktivera eller inaktivera användarverifiering för förbättrad autofyll</translation>
 <translation id="1219674500290482172">Det går inte att ansluta till internet.</translation>
-<translation id="1223498995510244364">Sammanfatta</translation>
 <translation id="1227113644794103810">Inaktiva flikar</translation>
 <translation id="1231733316453485619">Vill du aktivera synkronisering?</translation>
 <translation id="1238794841176717085">Dela sidan</translation>
@@ -111,7 +108,6 @@
 <translation id="1312168552565502328">Cookies, webbplatsdata</translation>
 <translation id="1312721752506309252">Förbättrat skydd är aktiverat</translation>
 <translation id="1321993286294231467">Ett fel uppstod när bilden skulle sparas.</translation>
-<translation id="1322683976135389755">Prompt: Sammanfatta den här artikeln, 1 av 3</translation>
 <translation id="1322735045095424339">Organisationen kräver att du använder inkognitoläge</translation>
 <translation id="1323735185997015385">Radera</translation>
 <translation id="132683371494960526">Tryck snabbt två gånger om du vill ändra överordnad mapp.</translation>
@@ -150,6 +146,7 @@
 <translation id="1408847409015257906">Tryck på Integritet och säkerhet.</translation>
 <translation id="1411386976162024013">Visuell sökning med Lens</translation>
 <translation id="1414315029670184034">Tillåt inte att webbplatser använder kameran</translation>
+<translation id="141484693809490782"><ph name="WEBSITE" /> vill ladda ned en fil och öppna den i Wallet.</translation>
 <translation id="1426410128494586442">Ja</translation>
 <translation id="1430915738399379752">Skriv ut</translation>
 <translation id="1433478348197382180">Läsläge</translation>
@@ -168,7 +165,6 @@
 <ph name="BEGIN_LINK" />Läs mer<ph name="END_LINK" /></translation>
 <translation id="147259385261660284">sedan du slutförde Skapa en flikgrupp</translation>
 <translation id="147982357559798527">Ändrade</translation>
-<translation id="1481450969185702334">Hitta och fyll i</translation>
 <translation id="1483493594462132177">Skicka</translation>
 <translation id="1486096554574027028">Sök efter lösenord</translation>
 <translation id="1491277525950327607">Aktivera eller inaktivera inställningen genom att trycka snabbt två gånger</translation>
@@ -186,7 +182,6 @@
 <translation id="1513858653616922153">Radera lösenord</translation>
 <translation id="1517166097004694782">Dölj Fortsätt med den här fliken</translation>
 <translation id="1520027731907768768">Få aviseringar om prissänkningar för produkter du bevakar.</translation>
-<translation id="1521366073263497277">Öppna rutnätet med flikar</translation>
 <translation id="1523567067736644845">Lås upp för att visa lösenordet</translation>
 <translation id="1524563461097350801">Nej tack</translation>
 <translation id="1531038290222364269">Visa flikar</translation>
@@ -200,10 +195,12 @@
 <translation id="1547610699249301703">Dela lösenord</translation>
 <translation id="1554043146674176775">Inaktivera AI-läge</translation>
 <translation id="1554477036522844996">Nytt fönster</translation>
+<translation id="1555014818414775661">Lägg till bilder</translation>
 <translation id="1557806604681757705">datorn</translation>
 <translation id="1558391695376153246">Stäng inkognitoflikar</translation>
 <translation id="1560153516220021659">Knapp för komprimerat sekundärt verktygsfält</translation>
 <translation id="1562601408588733317">Hantera hur du hittar och fyller i information med Gemini</translation>
+<translation id="156345786953026804">Sidinnehållet och webbadresserna som Gemini använder för uppgiften delas med Google.</translation>
 <translation id="1565371473877914088">Ny inkognitoflik</translation>
 <translation id="1567960978791353852">Visa läsläget</translation>
 <translation id="1571780780926010134">Inkognitoflikar</translation>
@@ -226,6 +223,7 @@
 <translation id="1621729191093924223">Funktioner som kräver en mikrofon slutar fungera</translation>
 <translation id="1622717322707146952">Välj Lägg till i Google Kalender eller Lägg till i Apple Calendar.</translation>
 <translation id="1629162218487290695">Verifiera din identitet …</translation>
+<translation id="1633084385573994059">Använd inte den här webbplatsen</translation>
 <translation id="1634520742547161889">MM/ÅÅ</translation>
 <translation id="1636234353664774105">Få en detaljerad vägbeskrivning dit du ska med hjälp av navigeringsfunktionen</translation>
 <translation id="1641113438599504367">Säker webbsökning</translation>
@@ -250,6 +248,7 @@
 <translation id="1689333818294560261">Kortnamn</translation>
 <translation id="169048873465870056">Vill du ta bort fliken och radera gruppen?</translation>
 <translation id="1692115862433274081">Använd ett annat konto</translation>
+<translation id="1692775886887472370">Granska plan för automatisk webbsökning</translation>
 <translation id="1698090540708020240">Importera lösenord …</translation>
 <translation id="1700629756560807968"><ph name="NUMBER_OF_SELECTED_BOOKMARKS" /> valda</translation>
 <translation id="1702583479431863204">Webbplatsen har lossats</translation>
@@ -384,8 +383,8 @@
 <translation id="2096716221239095980">Radera all data</translation>
 <translation id="2097502812000646256">Behörigheterna för <ph name="SITE_DOMAIN" /> inaktiveras igen när du lämnar webbplatsen</translation>
 <translation id="2102396546234652240">Tillåt inte att webbplatser använder mikrofonen</translation>
-<translation id="2104436223719117661">Populära sökningar</translation>
 <translation id="21133533946938348">Fäst flik</translation>
+<translation id="2113761902638026426">Vill du låta Gemini öppna <ph name="SITE_DOMAIN" />?</translation>
 <translation id="2117650889962717098">Surfa privat genom att växla till inkognitoläge</translation>
 <translation id="2119636449201577317">Öppna i …</translation>
 <translation id="2119962645034852864">Vissa tjänster är inte tillgängliga för ditt konto</translation>
@@ -393,13 +392,13 @@
 <translation id="2122754583996902531">Din webbläsare hanteras. <ph name="BEGIN_LINK" />Läs mer<ph name="END_LINK" /></translation>
 <translation id="2139867232736819575">Sök efter kopierad text</translation>
 <translation id="2140913838150159519">Fäst en flik</translation>
-<translation id="2147127444698817042">Endast tillgängligt på iPhone</translation>
 <translation id="2148799636999124959">Logga snabbt in på webbplatser och i appar med dina sparade lösenord.</translation>
 <translation id="2149968176347646218">Anslutningen är inte säker</translation>
 <translation id="2149973817440762519">Redigera bokmärke</translation>
 <translation id="2155663190508912427">Radera om en månad</translation>
 <translation id="2161446265348023004">Byt till öppet fönster</translation>
 <translation id="2164946989711475905">Logga in …</translation>
+<translation id="2169879829959363619">Gemini väljer vilka webbplatser som ska användas för att slutföra uppgiften och kan dela dina personliga uppgifter. Du ansvarar för det Gemini gör när den utför uppgifter.</translation>
 <translation id="2175927920773552910">QR-kod</translation>
 <translation id="2180338296831857171">Radera adress</translation>
 <translation id="218350106843433823">Autofyll lösenord och nycklar</translation>
@@ -420,9 +419,7 @@
 <translation id="222798989929574238">Du använde över 20 foton för att söka</translation>
 <translation id="2230173723195178503">Webbsidan har lästs in</translation>
 <translation id="2236949375853147973">Min aktivitet</translation>
-<translation id="2237869114829007407">Få en översikt och viktiga insikter för alla sidor eller ämnen</translation>
 <translation id="2240256190924001613">Tillgänglig konfigurationsprofil</translation>
-<translation id="2244080985779413662">Den här webbplatsen vill ladda ned en fil och öppna den i Wallet.</translation>
 <translation id="2245007488813216650">Översättning pågår …</translation>
 <translation id="2246445006133863463">Detta låter dig chatta med Gemini med hjälp av rösten</translation>
 <translation id="2249119578464404734">Tryck på sökikonen högst upp på skärmen.</translation>
@@ -442,7 +439,6 @@
 <translation id="2273327106802955778">Mer-menyn</translation>
 <translation id="2274179746480077483">Autofyll information från appar som Gmail och Foto. Drivs av Personlig intelligens.</translation>
 <translation id="2287614783861766820">{count,plural, =1{Adressen raderas från enheten.}other{Dessa adresser raderas från enheten.}}</translation>
-<translation id="2295236662082735391">Tryck länge på en bild på webben för att redigera den med Gemini</translation>
 <translation id="2297989278479054870">När du har loggat ut tas bokmärken, lösenord med mera i Google-kontot bort från enheten.</translation>
 <translation id="2299218006564889602">Dina lösenord krypteras på enheten innan de sparas i Google Lösenordshantering.</translation>
 <translation id="2306265833370324042">Visa information om <ph name="SEARCH_ENGINE_NAME" /></translation>
@@ -470,7 +466,6 @@
 <translation id="2362083820973145409">Inloggad som <ph name="USER_NAME" />. <ph name="USER_EMAIL" />. Öppnar inställningarna.</translation>
 <translation id="2367025302166767427">Det gick inte att fylla i dina uppgifter</translation>
 <translation id="2371084566192454134">Flikar och flikgrupper</translation>
-<translation id="2371303771137626249">Ny</translation>
 <translation id="2375947780110007467">Google använder innehållet och webbadressen på delade flikar. Din aktuella flik delas i nya chattar. Du kan ändra den här inställningen när som helst.</translation>
 <translation id="2381405137052800939">Grunderna</translation>
 <translation id="2384692388811649784">Dölj inkognitoflikar</translation>
@@ -651,6 +646,7 @@
 <translation id="2965594942405840553">Det går inte att ångra åtgärden</translation>
 <translation id="2969979262385602596">Det gick inte att logga in. Försök igen senare.</translation>
 <translation id="2975761176769946178">En webbadress krävs</translation>
+<translation id="2976021065742004496">Shoppa, planera och fråga om vad som helst på sidan</translation>
 <translation id="297667759942911166">Samarbeta i flikgrupper</translation>
 <translation id="2986080119218811913">Tillbaka till <ph name="ACTOR_NAME" /></translation>
 <translation id="298696743524648170">Logga in i Chrome med ditt Google-konto om du vill använda Gemini i Chrome</translation>
@@ -741,6 +737,7 @@
 <translation id="3254806613790954367">Din senast öppna flik på alla dina enheter</translation>
 <translation id="325717987950204592">Tryck på Integritet och säkerhet</translation>
 <translation id="3259451381796379533">Det här kontot fungerar inte med Gemini. Logga in med ett annat Google-konto.</translation>
+<translation id="3265340268770723962">Godkänn planen</translation>
 <translation id="3265736395246760288">Logga in snabbare från alla dina synkroniserade enheter.</translation>
 <translation id="3268166994745151153">Det innebär att du förlorar dina nuvarande framsteg</translation>
 <translation id="3272527697863656322">Avbryt</translation>
@@ -767,12 +764,12 @@
 <translation id="3350976670663926380">Ändringarna har sparats</translation>
 <translation id="3353037916374303415"><ph name="EMAIL" />. Detta är ett hanterat konto.</translation>
 <translation id="3365529507898144230">Spara i Foto</translation>
+<translation id="3371168305258344914">Gemini är på väg att vidta åtgärder på en webbplats som kan innehålla dina känsliga uppgifter</translation>
 <translation id="3371831930909698441">Översättning finns. Alternativ visas nära skärmens nedre kant.</translation>
 <translation id="3377063233124932127">Nu visas dina sparade bokmärken, lösenord och annat högst upp.</translation>
 <translation id="3378214228000661758">Skapa en nyckel för</translation>
 <translation id="3380352560400387991">Den här webbplatsen försöker öppna en app. Du loggas ut från inkognitoläget.</translation>
 <translation id="3391765987934722383">Missa inte en prissänkning</translation>
-<translation id="3392923070107623576">Håll ordning genom att skapa flikgrupper</translation>
 <translation id="3404232721752787413">Spara i Google Foto</translation>
 <translation id="3406506285180498376">Dela sidan …</translation>
 <translation id="340669334496430859">Senast ändrad</translation>
@@ -787,7 +784,6 @@
 <translation id="3441673211568148613">Håll ditt surfande privat</translation>
 <translation id="3445288400492335833"><ph name="MINUTES" /> min</translation>
 <translation id="344589138074534176">Läs mer om Google Lens</translation>
-<translation id="3449029510150690417">Skapa en ny flikgrupp genom att ge den ett namn och en färg</translation>
 <translation id="345348365500626747">Adress hittades</translation>
 <translation id="3453878468834191501">Den aktuella fliken delas med Gemini när du startar en ny chatt. <ph name="BEGIN_LINK" />Läs mer om AI och integritet<ph name="END_LINK" /></translation>
 <translation id="3459644598174926977">Använd Gemini Live för att ställa frågor om en sida, brainstorma högt och diskutera fram och tillbaka.</translation>
@@ -830,6 +826,7 @@
 <translation id="3565012355885596568">Det gick inte att läsa in bilder</translation>
 <translation id="3565930036634619844">Flik. <ph name="TAB_INDEX" /> av <ph name="NUMBER_OF_TABS" />.</translation>
 <translation id="3567168891086460374">Spara på ett annat sätt</translation>
+<translation id="3570112771874223231">Sidinnehållet och webbadresserna som Gemini använder för uppgiften delas med Google och kan granskas i säkerhetssyfte.</translation>
 <translation id="3572607909481582402">I Google-kontot</translation>
 <translation id="3575234738189584619">Sök med Lens</translation>
 <translation id="3575426792457739946">Listan innehåller alla inlästa profiler.</translation>
@@ -847,6 +844,7 @@
 <translation id="3610866916973186448">Ja, radera</translation>
 <translation id="3616161326314492065">Ta foton och dela dem med Gemini för att skapa och remixa bilder.</translation>
 <translation id="3622175633937495219">Sökhistorik (<ph name="COUNT" /> hittades)</translation>
+<translation id="3622367523017909177">Gemini behöver din hjälp med det här steget</translation>
 <translation id="3625008969091706597">Du kan svepa från kanten för att gå tillbaka.</translation>
 <translation id="362709345066740529">Anpassa dina kort, ditt flöde och annat här</translation>
 <translation id="3630104167004786843">Få inga uppdateringar</translation>
@@ -913,7 +911,6 @@
 <translation id="3857113360369572832">Öppna <ph name="BEGIN_BOLD" />Safari-inställningarna<ph name="END_BOLD" /></translation>
 <translation id="3858860766373142691">Namn</translation>
 <translation id="386224966259596343">Du får möjlighet att spara dessa uppgifter i Wallet nästa gång du fyller i ett relevant formulär.</translation>
-<translation id="3868495844258915202">Visa fullständig webbadress</translation>
 <translation id="3870931306085184145">Det finns inga sparade lösenord för <ph name="DOMAIN" /></translation>
 <translation id="3875783148670536197">Visa hur man gör</translation>
 <translation id="3878657761594430423">Arkplockare</translation>
@@ -951,7 +948,6 @@
 <translation id="395377504920307820">Använd utan ett konto</translation>
 <translation id="3955740319737378355">Klar</translation>
 <translation id="3955822496205734389">Du har svaga lösenord.</translation>
-<translation id="3957016963627617921">Gör mer med Gemini i Chrome</translation>
 <translation id="3957737662589242353"><ph name="NAME" />, <ph name="EMAIL" />, Google-medlemskap.</translation>
 <translation id="3958312024468322930">Dra den till Dock längst ned på hemskärmen</translation>
 <translation id="3962326069546168954">Spara</translation>
@@ -972,7 +968,6 @@
 <translation id="4004204301268239848">Lösenorden sparas i Google-kontot så att du kan använda dem på vilken enhet som helst.</translation>
 <translation id="4007463141047732631">Redigera grupp</translation>
 <translation id="4011489366247192265">Från</translation>
-<translation id="4014099645251211155">Fråga om vad som helst på sidan med Gemini i Chrome</translation>
 <translation id="4017599800655151880">Miniatyr</translation>
 <translation id="4018440314314549819">Autofyll sparade lösenord</translation>
 <translation id="4021447724486050609">Uppdatera webbläsaren</translation>
@@ -1003,12 +998,10 @@
 <translation id="4133265950310064865">Förbättrat skydd</translation>
 <translation id="4145507240503767005"><ph name="SEARCH_ENGINE_NAME" />, <ph name="SEARCH_ENGINE_DOMAIN" /></translation>
 <translation id="4147897805161313378">Google Foto</translation>
-<translation id="4148023517926189160">Den här webbplatsen försöker ladda ned en fil och lägga till den i din kalender.</translation>
 <translation id="4152011295694446843">Du hittar dina bokmärken här</translation>
 <translation id="4154753961803534698">Sök med kameran</translation>
 <translation id="4158491215857439601">Lösenordshantering</translation>
 <translation id="4159430626587776301">Se recensioner för produkter som du har tittat på nyligen</translation>
-<translation id="4161488339191275792">Skapa flikgrupper för att ordna dina öppna flikar</translation>
 <translation id="4163699139741158298">{count,plural, =1{Bokmärket har sparats i {title}. Det är bara sparat på den här enheten.}other{{count} bokmärken har sparats i {title}. De är bara sparade på den här enheten.}}</translation>
 <translation id="4164514562270305824">Radera nedladdningar automatiskt</translation>
 <translation id="4165986682804962316">Webbplatsinställningar</translation>
@@ -1017,8 +1010,10 @@
 <translation id="417138788035229076">Hantera grupp</translation>
 <translation id="4172051516777682613">Visa alltid</translation>
 <translation id="417273154673973994">{count,plural, =1{1 flikgrupp har stängts och sparats}other{{count} flikgrupper har stängts och sparats}}</translation>
+<translation id="4173129130568053653">Gemini kan hjälpa dig att boka möten, skapa kundvagnar eller utföra andra uppgifter du ger den.</translation>
 <translation id="4180726336228139707">Bara på den här enheten</translation>
 <translation id="4181841719683918333">Språk</translation>
+<translation id="4182186201916145900">Om du stänger den här fliken avslutas uppgiften. Öppna en ny flik om du vill behålla uppgiften medan du besöker andra webbplatser.</translation>
 <translation id="4183350924949589798">Vill du ha bättre säkerhet?</translation>
 <translation id="4184063163998877398">{count,plural, =1{{count} svagt lösenord}other{{count} svaga lösenord}}</translation>
 <translation id="4196758674971560031">Flikgrupperna du har skapat sparas i avsnittet Flikgrupper och uppdateras på alla dina enheter.</translation>
@@ -1030,6 +1025,7 @@
 <translation id="422477017457571619">AI-baserat skydd i realtid mot farliga webbplatser, nedladdningar och tillägg baserat på webbinformation som skickas till Google</translation>
 <translation id="4231395118547300571">Aviseringar från säkerhetskontroll har aktiverats</translation>
 <translation id="4232817129213135694">Ställ in nycklar för den här enheten</translation>
+<translation id="4235373062340853035">Fråga om vad som helst på sidan</translation>
 <translation id="4237377247299956313">Tryck på <ph name="BEGIN_BOLD" />Standardwebbläsarapp<ph name="END_BOLD" /></translation>
 <translation id="424063167283213501">Spara ditt Known Traveler Number</translation>
 <translation id="4241893428331130998">Inga sparade lösenord eller nycklar</translation>
@@ -1074,6 +1070,7 @@
 <translation id="4338258232580025606">Det går inte att logga in</translation>
 <translation id="4338650699862464074">Skickar webbadresser till sidor du besöker till Google.</translation>
 <translation id="4342946437867096381">Du har redan sparat ett lösenord för den här webbplatsen i Google-kontot. Google kan välja det senaste lösenordet åt dig.</translation>
+<translation id="4352287748243729941">Vill du använda lösenordet för <ph name="PROVIDER" />?</translation>
 <translation id="4355702523442402731">Smidig surfning mellan olika appar</translation>
 <translation id="4365121137632832185">Flikgrupp. Utökad.</translation>
 <translation id="4365685757967464989">Låt Gemini använda kameran för att ta foton</translation>
@@ -1100,9 +1097,7 @@
 <translation id="4431928532022419942">Vill du ta bort från Chrome?</translation>
 <translation id="4432122368769493392">Inställningar …</translation>
 <translation id="443295142249850475">Sidrubriker och webbadresser för dina öppna flikar används för att ge dig relevanta förslag.</translation>
-<translation id="4439968635693513370">Planera helgen med</translation>
 <translation id="4442550905108052454">Öppna <ph name="BEGIN_BOLD" />Inställningar<ph name="END_BOLD" /></translation>
-<translation id="4444574452810111637">{count,plural, =1{{count} resultat är tillgängligt.}other{{count} resultat är tillgängliga.}}</translation>
 <translation id="4445840280797509738">Fler alternativ för <ph name="CELL_ACCESSIBILITY_LABEL" /></translation>
 <translation id="4455710003856931944">Du kan gå framåt eller bakåt genom att svepa längs kanten.</translation>
 <translation id="4460014764210899310">Ta bort grupp</translation>
@@ -1124,13 +1119,11 @@
 <translation id="4509345063551561634">Plats:</translation>
 <translation id="4517684186578051919">Enhetsinformation</translation>
 <translation id="4520798012560649652">Läs mer om inkognitoläget</translation>
-<translation id="4524737913322680818">Shoppa, planera och få mer gjort med Gemini i Chrome</translation>
 <translation id="452503091941773389">{count,plural, =1{{count} bokmärke}other{{count} bokmärken}}</translation>
 <translation id="4525629404718770519">Visa förhandsgranskning av länkar</translation>
 <translation id="452750746583162491">Granska din synkroniserade data</translation>
 <translation id="4532845899244822526">Välj mapp</translation>
 <translation id="454217142158335225">Du kan öppna stängda objekt igen från avsnitten Senaste flikarna eller Flikgrupper. Dina fästa flikar stängs inte.</translation>
-<translation id="4547181496285029457">Återgå till den senaste fliken</translation>
 <translation id="4552042254369397518">Kopierar …</translation>
 <translation id="4552089082226364758">Flash</translation>
 <translation id="4553044860350038560">Fler nycklar</translation>
@@ -1143,6 +1136,7 @@
 <translation id="4580716718466706433">Öppna Lösenordshantering</translation>
 <translation id="4585751637295612750">Öppna en ny flik för att lägga till den i din fråga</translation>
 <translation id="4587589328781138893">Webbplatser</translation>
+<translation id="4589197033939192905"><ph name="PASSWORD_DOMAIN" /> och <ph name="DOMAIN" /> verkar vara relaterade. Se till att du litar på <ph name="DOMAIN" /> innan du använder lösenordet.</translation>
 <translation id="4592672037257622855">{count,plural, =1{En sida har lagts till i läslistan}other{{count} sidor har lagts till i läslistan}}</translation>
 <translation id="459644946100970322">Vill du aktivera prisaviseringar?</translation>
 <translation id="4597892826846980979">Få flikaviseringar</translation>
@@ -1175,7 +1169,6 @@
 <translation id="4668929960204016307">,</translation>
 <translation id="4669618761237477717">Organisationen kräver att du surfar privat. Flikgrupper synkroniseras inte i inkognitoläget.
 <ph name="BEGIN_LINK" />Läs mer<ph name="END_LINK" /></translation>
-<translation id="4670422040696550256">Handla tryggt med</translation>
 <translation id="467189612236587057">Kontakta ett företag genom att ringa dem</translation>
 <translation id="4673565891421389203">Genom att logga in med det hanterade kontot kan du skilja på webbinformationen som är kopplad till organisationen, till exempel flikar, historik och lösenord, från annan webbinformation.
 
@@ -1233,7 +1226,6 @@
 <translation id="4840495572919996524">Bokmärken, historik, lösenord och annat synkroniseras inte längre med ditt Google-konto.</translation>
 <translation id="484280513275854557">Du har loggats ut och webbinformation har raderats</translation>
 <translation id="484462545196658690">Auto</translation>
-<translation id="4846662396507502151">Surfa snabbare med det nya verktygsfältet</translation>
 <translation id="4850669014075537160">Rullning</translation>
 <translation id="4850886885716139402">Visa</translation>
 <translation id="4854068532375923088">Tillåt att Gemini använder kameran</translation>
@@ -1286,7 +1278,6 @@
 <translation id="4985921635659180565">När en fil har schemalagts för radering kan den inte avbrytas.</translation>
 <translation id="4985969760619279130">{COUNT,plural, =1{1 delad flik}other{{COUNT} delade flikar}}</translation>
 <translation id="498624032394115435">Alla som har länken kan redigera alla flikar.</translation>
-<translation id="4986428648020277392">Prompt: Vilken borde jag köpa? 2 av 3</translation>
 <translation id="498768198683310172">Börja använda Gemini</translation>
 <translation id="4989163558385430922">Visa alla</translation>
 <translation id="499122600724363620"><ph name="NAME" />, <ph name="EMAIL" />, hanteras av organisationen.</translation>
@@ -1359,7 +1350,6 @@
 <translation id="518997337573684769">Skickar felrapport …</translation>
 <translation id="519528950056409240">Tillåt att Wallet delar data</translation>
 <translation id="519530786644929958">Nedladdningen misslyckades. Det går inte att försöka igen.</translation>
-<translation id="519620255540220054">Anpassa startsida</translation>
 <translation id="5197255632782567636">Internet</translation>
 <translation id="519726997675893421">Ordna flikar i grupper</translation>
 <translation id="5200894869889836319">Alternativ för att ställa in behörigheter</translation>
@@ -1395,11 +1385,9 @@
 <translation id="5282340693022193851">Om du vill få aviseringar om prisbevakning måste du aktivera aviseringar i iOS-inställningarna.</translation>
 <translation id="528857768909044842">Flikgrupper sparas här</translation>
 <translation id="5294624619177114121">Telefonaviseringar</translation>
-<translation id="5295239312320826323">Vill du ta bort kontot <ph name="USER_EMAIL" />?</translation>
 <translation id="5300589172476337783">Visa</translation>
 <translation id="5311061401280561833">Kamera- och mikrofonåtkomst har tillåtits</translation>
 <translation id="5313967007315987356">Lägg till webbplats</translation>
-<translation id="5315029634103634221">Gemini är AI och den kan göra misstag. <ph name="BEGIN_LINK" />Mer om relevant data som skickas till Google<ph name="END_LINK" /></translation>
 <translation id="5315870524563628285">Inget att importera</translation>
 <translation id="5316356981864168850"><ph name="INDEX" /> av <ph name="NUM_SUGGESTIONS" /></translation>
 <translation id="5316823130598991834">Logga in på <ph name="SITE_DOMAIN" /></translation>
@@ -1415,6 +1403,7 @@
 <translation id="5355191726083956201">Förbättrat skydd är aktiverat</translation>
 <translation id="5359436665022446585">Öppna länkar lättare</translation>
 <translation id="536067926684072644">Visa bokmärken</translation>
+<translation id="5363863932842622610">Inkluderar en webbplats som kan innehålla känsliga uppgifter</translation>
 <translation id="5364647308446127983">{count,plural, =1{Det gick inte att importera {count} nyckel}other{Det gick inte att importera {count} nycklar}}</translation>
 <translation id="5371112366564891538">Öka textstorleken</translation>
 <translation id="5376135254804080693">Avmarkera alla</translation>
@@ -1452,7 +1441,6 @@
 <translation id="5501346139932663133">Google-appar</translation>
 <translation id="5506763544823940561">Spara bild i …</translation>
 <translation id="5511959326926949696">Valfritt extremt högt skydd för webbläsaren. Det bör endast användas om du tror att du kan vara utsatt för en mycket avancerad cyberattack.</translation>
-<translation id="5513681519188741830">För <ph name="TIME" /> timmar sedan</translation>
 <translation id="5520668942302483373">Lämna grupp</translation>
 <translation id="5524590039848017563">Knapp för komprimerat primärt verktygsfält</translation>
 <translation id="553151287733286479">{COUNT,plural, =1{{COUNT} svagt lösenord}other{{COUNT} svaga lösenord}}</translation>
@@ -1487,6 +1475,7 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="5613297089029360427">Sortera efter senaste</translation>
 <translation id="561349411957324076">Klart</translation>
 <translation id="5614553682702429503">Vill du spara lösenordet?</translation>
+<translation id="5614666236296939157">Automatisk sökning</translation>
 <translation id="5617769621178348890">Öppna i appen Filer</translation>
 <translation id="5619871095170816857">På kortet visas din senast använda flik på alla dina synkroniserade enheter under de senaste 24 timmarna.</translation>
 <translation id="5624120631404540903">Hantera lösenord</translation>
@@ -1512,8 +1501,10 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="5669528293118408608">www</translation>
 <translation id="5676124785522323481">Hantera Anslutna appar</translation>
 <translation id="567881659373499783">Version <ph name="PRODUCT_VERSION" /></translation>
+<translation id="5681317534997853121">Använd Gemini försiktigt och <ph name="BEGIN_LINK" />på ett säkert sätt<ph name="END_LINK" />. Du ansvarar för åtgärderna som Gemini vidtar under en uppgift, inklusive misstag och <ph name="BEGIN_LINK" />oväntade resultat<ph name="END_LINK" />, till exempel köp.</translation>
 <translation id="5683499062697987550">Verifiera din identitet för att använda och spara lösenord i Google-kontot.</translation>
 <translation id="5684761169742812828">Det här lösenordet har läckt ut vid ett dataintrång på internet. Om du inte har tid att ändra det just nu rekommenderar Google att du behåller den här varningen som en påminnelse att göra det senare.</translation>
+<translation id="5691020463738411542">Synkronisera inställningar för Säker webbsökning på alla enheter</translation>
 <translation id="5694848685995373177">Har sparats i Drive för <ph name="USER_EMAIL" />.</translation>
 <translation id="570209299585559496">Du kan ändra till datorvyn som standardvy för webbplatsen under Inställningar och sedan under Innehållsinställningar</translation>
 <translation id="5702108177581350218">När du delar en kopia av ditt användarnamn och lösenord kan familjemedlemmen fylla i uppgifterna med Google Lösenordshantering.</translation>
@@ -1560,7 +1551,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="583281660410589416">Okänd</translation>
 <translation id="5838430324585198889">Få tillgång till fler funktioner på din iPad med Google-appar</translation>
 <translation id="583923961930319521">Använd lösenorden på alla dina enheter</translation>
-<translation id="5841763734702350465">Prompt: Lägg till detta i min kalender, 3 av 3</translation>
 <translation id="5843013299019689749">Svart bakgrundsfärg</translation>
 <translation id="5844284118433003733">När du är inloggad kopplas denna data till ditt Google-konto för att skydda dig i Googles tjänster, till exempel genom att öka skyddet i Gmail efter en säkerhetsincident.</translation>
 <translation id="5854790677617711513">Äldre än 30 dagar</translation>
@@ -1568,7 +1558,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="5859715514067755465">Framåt</translation>
 <translation id="5860491529813859533">Aktivera</translation>
 <translation id="5868644772996939262">Autofyll lösenord och nycklar</translation>
-<translation id="5873179562631407582">Tryck länge på en öppen flik</translation>
 <translation id="5887400589839399685">Kortet har sparats</translation>
 <translation id="5888889603768021126">Inloggad med</translation>
 <translation id="5889333064153755823">Radera webbinformation</translation>
@@ -1577,7 +1566,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="5898848375214731122">Vikt</translation>
 <translation id="5899314093904173337">Om du vill dela med personer i närheten ber du dem att skanna QR-koden med kameran eller en app för att skanna QR-koder</translation>
 <translation id="5902752768726620872">{count,plural, =1{{count} ny flik}other{{count} nya flikar}}</translation>
-<translation id="5906163261248594192">Dans födelsedag</translation>
 <translation id="5911030830365207728">Google Översätt</translation>
 <translation id="5912796581727968237">Öppna Google Wallet</translation>
 <translation id="5922999516621365983">Dra hit fliken för att fästa den.</translation>
@@ -1592,6 +1580,7 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="5948605885471592910">Se och hantera allt du har öppet</translation>
 <translation id="5952641243319721872">Vill du ignorera markeringen?</translation>
 <translation id="5956112131836209882">Flik i flikgrupp. <ph name="TAB_INDEX_IN_GROUP" /> av <ph name="NUMBER_OF_TABS_IN_GROUP" />.</translation>
+<translation id="595662449352471176">Starta uppgift</translation>
 <translation id="595769230373966252">Sök med <ph name="SEARCH_PROVIDER" /></translation>
 <translation id="5963694076845073027">Nästa gång kan du öppna länkar här</translation>
 <translation id="5963939892571022323">Det gick inte att skapa en länk till markeringen.</translation>
@@ -1624,7 +1613,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6052269326659653305">Byt profil</translation>
 <translation id="605721222689873409">ÅÅ</translation>
 <translation id="6059830886158432458">Styr dina berättelser och din aktivitet här</translation>
-<translation id="6063802271331271857">Remixa en bild</translation>
 <translation id="6066301408025741299">Avbryt genom att trycka här.</translation>
 <translation id="6074656473835429958">Få aviseringar</translation>
 <translation id="607620096698446287">Det gick inte att ladda upp <ph name="FILENAME" /> (<ph name="FILESIZE" />)</translation>
@@ -1640,7 +1628,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6099466082815574659">Denna iPad har konfigurerats för ett barn</translation>
 <translation id="6100617279104942061">Inloggad som <ph name="USER_EMAIL" />. Öppnar inställningarna.</translation>
 <translation id="6100676328067737810">Din data sparas i Google-kontot <ph name="USER_EMAIL" /></translation>
-<translation id="610083648014322104">Få relevanta svar baserat på innehållet på sidan du besöker</translation>
 <translation id="6103540626693881831">Kryptering på enheten</translation>
 <translation id="611361228753138223">Webbplatser som du har besökt nyligen på den här enheten</translation>
 <translation id="611705554202268369">Tryck länge för att lägga till i en flikgrupp</translation>
@@ -1670,7 +1657,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6187302354554850004">Synkroniserades senast: <ph name="LAST_USED_TIME" /></translation>
 <translation id="6188737759358894319">Skapades den <ph name="DATE" /></translation>
 <translation id="6189413832092199491">Olästa</translation>
-<translation id="6192388920090306326">Resa till Tokyo</translation>
 <translation id="6193448654517602979">Välj flikar</translation>
 <translation id="6196207969502475924">Röstsökning</translation>
 <translation id="6198252989419008588">Byt pinkod</translation>
@@ -1739,11 +1725,11 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6355820205320395730">Svaga lösenord är lätta att lista ut. Använd alltid starka lösenord. <ph name="BEGIN_LINK" />Här hittar du fler säkerhetstips.<ph name="END_LINK" /></translation>
 <translation id="6357455205205567365">Logga in om du vill få tillgång till dina grejer, till exempel lösenord, bokmärken med mera.</translation>
 <translation id="6364268785720100355">Logga in om du vill ha dina lösenord med mera på alla dina enheter.</translation>
+<translation id="6367853307713830174">Gemini visar vilka åtgärder den vidtar och försöker bekräfta innan den gör en känslig åtgärd. Du kan stoppa eller ta över när som helst.</translation>
 <translation id="6368038301482806847">Välj en sökmotor i listan.</translation>
 <translation id="6368102751067608420">Så här raderar du all lösenordshanteringsdata</translation>
 <translation id="6372558618707314581">Öppna valfri sida</translation>
 <translation id="6374469231428023295">Försök igen</translation>
-<translation id="6374514103145916800">Fråga</translation>
 <translation id="6381241974485088375">Anpassa sidan Ny flik härifrån när som helst</translation>
 <translation id="6383719166112032471">Öppna plats …</translation>
 <translation id="6387994324662817823">Lösenorden sparas med Google Lösenordshantering endast på den här enheten.</translation>
@@ -1788,6 +1774,7 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6504541289630702018">Kom enkelt åt dina flikgrupper på datorn</translation>
 <translation id="6505334220040167806">Komprimera flikgruppen.</translation>
 <translation id="6506996418997555004">Dela flikgruppen <ph name="GROUP_NAME" /></translation>
+<translation id="650770261448122895">Sök efter det du ser med Lens</translation>
 <translation id="6507973708545996744">Logga in om du vill ha läslistan på alla dina enheter.</translation>
 <translation id="6518133107902771759">Verifiera</translation>
 <translation id="6523575793810663688">Visa hur man gör</translation>
@@ -1811,6 +1798,7 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="656065428026159829">Visa fler</translation>
 <translation id="6565899972286925956">Skapa vad som helst</translation>
 <translation id="6571070086367343653">Redigera kreditkort</translation>
+<translation id="6571502147204686607">Skydda dig mot osäkra webbplatser</translation>
 <translation id="6574092468346088891">Aktivera aviseringar från säkerhetskontroll</translation>
 <translation id="6579867704846662339">Du kan välja att öppna inkommande webbadresser från andra appar i inkognitoläget.</translation>
 <translation id="6585618849026997638">Du kan återgå till en sida som är viktig för dig genom att lägga till ett bokmärke</translation>
@@ -1856,13 +1844,11 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="667999046851023355">Dokument</translation>
 <translation id="6681791404926413601">{count,plural, =1{{count} alternativ för betalningsmetod visas ovanför tangentbordet.}other{{count} alternativ för betalningsmetod visas ovanför tangentbordet.}}</translation>
 <translation id="6682680306647339111">Påminnelsen har tagits bort</translation>
-<translation id="6683022854667115063">Hörlurar</translation>
 <translation id="6684262542644248484">Logga in på en webbplats</translation>
 <translation id="668475086425500258">webbplatsinställningar</translation>
 <translation id="6685259053455152195">Genvägar till att snabbt ändra inställningar och använda funktioner från adressfältet.</translation>
 <translation id="6689342293888598653">Vit bakgrundsfärg</translation>
 <translation id="6689685206615181381">Endast inkognitoläget är tillgängligt</translation>
-<translation id="6705491067826837934">Dina kontroller, där du behöver dem</translation>
 <translation id="6708501134077648845">Lösenordsalternativ</translation>
 <translation id="6709964700841491574">Låsningsläge</translation>
 <translation id="6710079714193676716">Hanteras av organisationen. Vissa funktioner kanske inte är tillgängliga. <ph name="BEGIN_LINK" />Läs mer<ph name="END_LINK" /></translation>
@@ -1890,7 +1876,6 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6782311720357312958">Fråga Google</translation>
 <translation id="6782531425936234573">Exportera data</translation>
 <translation id="6789665473250283877">Ta bort <ph name="TOOL_NAME" /></translation>
-<translation id="6791425686608802741">Tryck på Lägg till fliken i en ny grupp</translation>
 <translation id="6794476726485507147">Välj ett datum och en tidpunkt då du vill få en påminnelse om att besöka den här sidan igen</translation>
 <translation id="6797543908718012274">Aktivera läsläget</translation>
 <translation id="6806550742467879742">Sidverktyg</translation>
@@ -1899,6 +1884,7 @@ Du måste även aktivera Handoff i avsnittet Allmänt i inställningarna och sam
 <translation id="6815692190508268848">Dina utseendeinställningar har tillämpats</translation>
 <translation id="681631578600400068">Spara körkortet</translation>
 <translation id="6825078212112407882">{count,plural, =1{Bokmärket har sparats i ditt Google-konto, {email}}other{{count} bokmärken har sparats i ditt Google-konto, {email}}}</translation>
+<translation id="6825385364789506352">Gemini kan inte slutföra uppgiften just nu. Försök igen senare.</translation>
 <translation id="6830728435402077660">Inte säkert</translation>
 <translation id="6831043979455480757">Översätt</translation>
 <translation id="6842136130964845393">Verifiera din identitet så att du alltid får åtkomst till dina sparade lösenord</translation>
@@ -1932,7 +1918,6 @@ Byt till <ph name="OTHER_EMAIL" /> om du vill fortsätta på datorn. Du får lö
 <translation id="6903282483217634857">Flytta åt höger</translation>
 <translation id="6903907808598579934">Aktivera synkronisering</translation>
 <translation id="6906448540340261898">Se till att du alltid kan använda lösenorden i Google-kontot</translation>
-<translation id="6906978870282539723">Få hjälp med flikar och uppgifter</translation>
 <translation id="6908734251759299256">Uppdatera webbläsaren</translation>
 <translation id="6913136913033237761"><ph name="FOLDER_NAME" />. Bara på den här enheten.</translation>
 <translation id="6914583639806229067">Sök efter kopierad bild</translation>
@@ -1958,7 +1943,6 @@ Byt till <ph name="OTHER_EMAIL" /> om du vill fortsätta på datorn. Du får lö
 <translation id="6979737339423435258">Sedan start</translation>
 <translation id="6980507581230208647">Rosa tema</translation>
 <translation id="6983306615164277634">Du kan också trycka länge på adressfältet om du vill ändra placeringen.</translation>
-<translation id="6989636517316575338">Fråga om valfri sida</translation>
 <translation id="6990519590575500580">FaceTime</translation>
 <translation id="6998236305642926573">Alla uppgifter</translation>
 <translation id="7004032350256606903">Organisationen kräver att du surfar privat.
@@ -2004,6 +1988,7 @@ Byt till <ph name="OTHER_EMAIL" /> om du vill fortsätta på datorn. Du får lö
 <translation id="7154417656353909837">Ta bort adresser</translation>
 <translation id="715826717368497238">Better Together</translation>
 <translation id="7161230316646448869">Synkronisera bokmärken, historik med mera på alla dina enheter</translation>
+<translation id="7164359352230417740">Jämför och sammanfatta flera flikar</translation>
 <translation id="7165323152084385463">VIN-kod</translation>
 <translation id="7171738306460065883"><ph name="SITE_DOMAIN" /> får använda kameran när du besöker den här webbplatsen</translation>
 <translation id="7173114856073700355">Inställningar</translation>
@@ -2077,6 +2062,7 @@ Du kan starta om när som helst.</translation>
 <translation id="741204030948306876">Ja</translation>
 <translation id="7419565702166471774">Använd alltid en säker anslutning</translation>
 <translation id="7423098979219808738">Fråga först</translation>
+<translation id="7424722281312397605">Avsluta den här uppgiften</translation>
 <translation id="7425053386765766120">Lägg till betalningsmetod …</translation>
 <translation id="7425346204213733349">Ändringar i bokmärken, historik, lösenord och andra inställningar synkroniseras inte längre med ditt Google-konto. Befintlig data fortsätter dock att lagras i Google-kontot.</translation>
 <translation id="742664698522525515">Vill du behålla gruppen?</translation>
@@ -2115,7 +2101,6 @@ Du kan starta om när som helst.</translation>
 <translation id="7506817096924591340"><ph name="FILENAME" /> (<ph name="FILESIZE" />).</translation>
 <translation id="7508728395076009983">Konfigurera Touch ID, Face ID eller ett lösenord om du vill låsa flikar i inkognitoläget.</translation>
 <translation id="750886945254958667">Behåll gruppen om du vill lägga till flikar senare eller lämna den om du inte längre vill ha åtkomst till den</translation>
-<translation id="7511099437872594216">Flikar</translation>
 <translation id="7511727374778217603">{COUNT,plural, =1{Lägg till upp till en flik}other{Lägg till upp till {COUNT} flikar}}</translation>
 <translation id="7512909159512473473">Ange lösenfras …</translation>
 <translation id="7514365320538308">Ladda ned</translation>
@@ -2129,7 +2114,6 @@ Du kan starta om när som helst.</translation>
 <translation id="754655535278952384">Kontrollerades <ph name="TIME" /></translation>
 <translation id="7554645225856321710">Stäng alla</translation>
 <translation id="7557508262441527045">Utloggad</translation>
-<translation id="7561196759112975576">Alltid</translation>
 <translation id="7561982940498449837">Stäng meny</translation>
 <translation id="7562347727679121642">Lägg till en bild i sökningen</translation>
 <translation id="7566349809380613217">Öppna <ph name="GROUP_TITLE" />, en delad grupp på <ph name="NUMBER_OF_TABS" />, <ph name="CREATION_TEXT" /></translation>
@@ -2147,7 +2131,6 @@ Du kan starta om när som helst.</translation>
 <translation id="7603852183842204213">Popup blockeras (<ph name="NUMBER_OF_BLOCKED_POPUPS" />)</translation>
 <translation id="7605594153474022051">Det går inte att synkronisera</translation>
 <translation id="760667371114328991">Inaktivera aviseringar från säkerhetskontroll</translation>
-<translation id="7612619742409846846">Inloggad i Google som</translation>
 <translation id="7612849887607288481">Öppna menyn för AI-prototyp</translation>
 <translation id="7618220760967055820">Välj vilken knapp som ska visas i verktygsfältet</translation>
 <translation id="7620522820075868385">Avbryt</translation>
@@ -2217,7 +2200,6 @@ Du kan starta om när som helst.</translation>
 <translation id="7812377703891978671">Du kommer åt all webbhistorik genom att välja <ph name="HISTORY_BUTTON_ACCESSIBILITY_LABEL" />.</translation>
 <translation id="78146569776629510">Nedladdningar</translation>
 <translation id="7815852444315004084">Dölj för tillfället</translation>
-<translation id="7825973332242257878">Flikgrupper</translation>
 <translation id="7828344837949522075">Visa förslag</translation>
 <translation id="7839994177130598711">Dina familjemedlemmar kan nu använda ditt användarnamn och lösenord när de loggar in på <ph name="BEGIN_BOLD" /><ph name="WEBSITE" /><ph name="END_BOLD" /> med Google Lösenordshantering.</translation>
 <translation id="7841180087127694526">Sök efter kopierad text</translation>
@@ -2227,6 +2209,7 @@ Du kan starta om när som helst.</translation>
 <translation id="7846161022626028328">Något gick fel. Försök igen.</translation>
 <translation id="784623644169604270">Ingen aktivitet nyligen</translation>
 <translation id="7846296061357476882">Googles tjänster</translation>
+<translation id="7848926355794727168">Aautomatisk webbsökning</translation>
 <translation id="784934925303690534">Tidsintervall</translation>
 <translation id="7851858861565204677">Andra enheter</translation>
 <translation id="7853202427316060426">Aktivitet</translation>
@@ -2252,6 +2235,7 @@ Du kan starta om när som helst.</translation>
 <translation id="7921559948846049514">Välj ett tema, en färg eller annat för bakgrunden</translation>
 <translation id="792357691529995513">Inga problem hittades</translation>
 <translation id="7925108652071887026">Fyll i uppgifter automatiskt</translation>
+<translation id="7926290435065552539">Skydda dina lösenord</translation>
 <translation id="7926975587469166629">Kortets namn</translation>
 <translation id="792762900715361006">Ta foto eller spela in video</translation>
 <translation id="7927711904086083099">Inte markerat</translation>
@@ -2360,8 +2344,8 @@ Du kan starta om när som helst.</translation>
 <translation id="8232956427053453090">Behåll data</translation>
 <translation id="8233237502828137700">Stäng bannerkampanj</translation>
 <translation id="823339794112333264">Slå på mikrofonen</translation>
-<translation id="8240217649914883113">Lägg till detta i min kalender</translation>
 <translation id="8244387390464017490">Anpassa sidan Ny flik</translation>
+<translation id="824542549449245880">Stäng Gemini</translation>
 <translation id="8250920743982581267">Dokument</translation>
 <translation id="8258734532103758067">Jag har exporterat min data</translation>
 <translation id="8258999165172757081">Tillagt</translation>
@@ -2430,6 +2414,7 @@ Du kan starta om när som helst.</translation>
 <translation id="8439758443371991593">Dölj Lägg till i läslistan</translation>
 <translation id="8443986842926457191">Webbadressen är längre än 2 048 tecken</translation>
 <translation id="8449869326050867919">Lösenordet har delats</translation>
+<translation id="8473367210869452063">Om du vill interagera med den här webbplatsen ska du stoppa den aktuella uppgiften eller vänta tills Gemini har slutfört arbetet</translation>
 <translation id="8473815223723723001">Redigera bild med Gemini</translation>
 <translation id="8473863474539038330">Adresser och annat</translation>
 <translation id="8474378002946546633">Tillåt meddelanden</translation>
@@ -2496,7 +2481,6 @@ Du kan starta om när som helst.</translation>
 <translation id="8639963783467694461">Inställningar för autofyll</translation>
 <translation id="8642417828095157370">Flikar delas för mer relevanta svar</translation>
 <translation id="8643403533759285912">Radera grupp</translation>
-<translation id="8646357898207744479">Lens</translation>
 <translation id="8654802032646794042">Avbryt</translation>
 <translation id="8655861111558401309">Välj Radera webbinformation</translation>
 <translation id="8659875081143553823">Ett ögonblick</translation>
@@ -2589,11 +2573,13 @@ Du kan starta om när som helst.</translation>
 <translation id="8900845556227858314">Webbläsarapp</translation>
 <translation id="8903042868629070803">Om du har fyllt 18 år använder Google även din historik för att <ph name="BEGIN_LINK" />träna generativa AI-modeller<ph name="END_LINK" />. Du kan <ph name="BEGIN_LINK" />inaktivera detta<ph name="END_LINK" /> för framtida chattar när som helst.</translation>
 <translation id="890565330728586731">Tillbaka</translation>
+<translation id="8907218563710492903">Alltid</translation>
 <translation id="8907722425137681851">Sök på sidan …</translation>
 <translation id="8909135823018751308">Dela …</translation>
 <translation id="8909459547399237818">Välj Lösenordshantering och tryck på Lägg till widget</translation>
 <translation id="891282356902782456">Lösenordet sparas endast på den här enheten. Om du vill använda det på dina andra enheter sparar du det i Google-kontot <ph name="EMAIL" />.</translation>
 <translation id="8915916167043355778">Stäng alla</translation>
+<translation id="8917404568798356367"><ph name="WEBSITE" /> vill ladda ned en fil och lägga till den i din kalender.</translation>
 <translation id="892185197271200809">Alla förlorar omedelbart åtkomst till flikgruppen <ph name="GROUP_NAME" /> och den raderas från alla enheter</translation>
 <translation id="8923178205567790913">Lösenord</translation>
 <translation id="8926498511977337209">Surfa i inkognitoläge</translation>
@@ -2628,7 +2614,6 @@ Du kan starta om när som helst.</translation>
 <translation id="9029650858822697271">Du loggades ut</translation>
 <translation id="9030785788945687215">Gmail</translation>
 <translation id="9032405509996909363">Bekräfta att du vill radera webbinformation</translation>
-<translation id="9038526468059454274">Sammanfatta med</translation>
 <translation id="9039373489628511875">Bandbredd</translation>
 <translation id="9042363670218758847">Byt till en layout utformad för snabbsökningar</translation>
 <translation id="9042893549633094279">Integritet och säkerhet</translation>
@@ -2650,12 +2635,10 @@ Du kan starta om när som helst.</translation>
 <translation id="9090979472668095374">Få svaren upplästa</translation>
 <translation id="9094033019050270033">Uppdatera lösenordet</translation>
 <translation id="9098541895599151034">Vill du radera <ph name="NUMBER_OF_ACCOUNTS" /> lösenord?</translation>
-<translation id="909874878420399003">Automatisk skickning</translation>
 <translation id="9099233023029360602">Fråga alltid vilket konto som ska användas</translation>
 <translation id="9099821309562615674">Se till att texten du översätter är tydlig och i bild.</translation>
 <translation id="9100610230175265781">Lösenfras krävs</translation>
 <translation id="91023216973987714">Betalningsmetoder</translation>
-<translation id="9106655997975673326">Från <ph name="SOURCE_DEVICE" /></translation>
 <translation id="9107664647686727385">Sök efter utsatta lösenord</translation>
 <translation id="9115035712231910133">Bifogad bild {title}</translation>
 <translation id="9119764377203471454">Det gick inte att lägga till bilagor</translation>
@@ -2680,7 +2663,6 @@ Du kan starta om när som helst.</translation>
 <translation id="9183733013282108610">Inkognitosökning</translation>
 <translation id="9186762474139509529">Starta loggning</translation>
 <translation id="9191031968346938109">Lägg till i …</translation>
-<translation id="9200875785104711666"><ph name="TIME" /> d sedan</translation>
 <translation id="9203093465376646297">Uppgiften fortsätter</translation>
 <translation id="9203116392574189331">Handoff</translation>
 <translation id="9203951165704618409">Du kan anpassa surfupplevelsen genom att flytta adressfältet nederst på skärmen.</translation>
@@ -2719,6 +2701,7 @@ Du kan starta om när som helst.</translation>
 <translation id="973788791897303708">Den här flikgruppen är full</translation>
 <translation id="981498610235328462">Organisationen tillåter inloggning med endast vissa konton. Konton som inte tillåts är dolda.</translation>
 <translation id="984275831282074731">Betalningsmetoder</translation>
+<translation id="98469283110283864">Vill du stänga fliken och avsluta uppgiften?</translation>
 <translation id="985379595344853742">Stäng alla inkognitoflikar</translation>
 <translation id="988141524645182168">Övriga enheter</translation>
 <translation id="994184244350700431">I Google Wallet för <ph name="USER_EMAIL" /></translation>

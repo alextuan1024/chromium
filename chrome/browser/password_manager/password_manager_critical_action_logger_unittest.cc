@@ -24,6 +24,7 @@
 #include "chrome/browser/password_manager/chrome_password_manager_client.h"
 #include "chrome/browser/ui/autofill/chrome_autofill_client.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/task_source_info.h"
 #include "components/critical_actions/core/browser/critical_action_service.h"
 #include "components/critical_actions/core/browser/critical_action_types.h"
@@ -147,17 +148,20 @@ class PasswordManagerCriticalActionLoggerTest
   }
 
   actor::TaskId StartActorTask(
-      const actor::TaskSourceInfo& source_info =
-          actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic,
-                                "conversation-123"),
+      const actor::TaskSourceInfo& source_info = actor::TaskSourceInfo(
+          actor::TaskSourceInfo::Client::kGlic,
+          actor::TaskSourceInfo::Conversation{
+              actor::TaskSourceInfo::Conversation::Provider::kGemini,
+              "conversation-123"}),
       actor::ActorTaskOptions options = {}) {
     auto* actor_service = static_cast<actor::ActorKeyedServiceFake*>(
         actor::ActorKeyedService::Get(profile()));
     actor_service->GetSurfaceRegistry().OnTabCreated(mock_tab_);
     actor::TaskId task_id =
         actor_service->CreateTaskForTesting(source_info, std::move(options));
-    actor_service->GetTask(task_id)->AddTab(
-        mock_tab_.GetHandle(), /*stop_task_on_detach=*/true, base::DoNothing());
+    actor_service->GetTask(task_id)->AddActorSurface(
+        actor::ActorSurfaceHandle::From(mock_tab_.GetHandle()),
+        /*stop_task_on_detach=*/true, base::DoNothing());
     return task_id;
   }
 
@@ -240,8 +244,8 @@ TEST_F(PasswordManagerCriticalActionLoggerTest,
 
 TEST_F(PasswordManagerCriticalActionLoggerTest,
        DoesNotLogCriticalActionForUnsupportedTaskSource) {
-  StartActorTask(actor::TaskSourceInfo(
-      actor::TaskSourceInfo::Client::kExperimentalActor, std::nullopt));
+  StartActorTask(
+      actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kExperimentalActor));
 
   EXPECT_CALL(*mock_service(), AddCriticalActionWithNavigationId).Times(0);
 
@@ -252,11 +256,50 @@ TEST_F(PasswordManagerCriticalActionLoggerTest,
 }
 
 TEST_F(PasswordManagerCriticalActionLoggerTest,
+       LogsConversationIdFromTaskSourceInfoConversation) {
+  StartActorTask(actor::TaskSourceInfo(
+      actor::TaskSourceInfo::Client::kGlic,
+      actor::TaskSourceInfo::Conversation{
+          actor::TaskSourceInfo::Conversation::Provider::kGemini,
+          "conversation-123"}));
+
+  critical_actions::CriticalActionEntry recorded_entry;
+  EXPECT_CALL(*mock_service(), AddCriticalActionWithNavigationId)
+      .WillOnce(SaveArg<0>(&recorded_entry));
+
+  logger()->MaybeLogCriticalAction(
+      critical_actions::ActionType::kGooglePasswordManager,
+      password_manager::ContentPasswordManagerDriver::GetForRenderFrameHost(
+          web_contents()->GetPrimaryMainFrame()));
+
+  EXPECT_EQ(recorded_entry.conversation_id, "conversation-123");
+}
+
+TEST_F(PasswordManagerCriticalActionLoggerTest,
+       LogsEmptyConversationIdWhenConversationIsUnset) {
+  StartActorTask(actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic));
+
+  critical_actions::CriticalActionEntry recorded_entry;
+  EXPECT_CALL(*mock_service(), AddCriticalActionWithNavigationId)
+      .WillOnce(SaveArg<0>(&recorded_entry));
+
+  logger()->MaybeLogCriticalAction(
+      critical_actions::ActionType::kGooglePasswordManager,
+      password_manager::ContentPasswordManagerDriver::GetForRenderFrameHost(
+          web_contents()->GetPrimaryMainFrame()));
+
+  EXPECT_TRUE(recorded_entry.conversation_id.empty());
+}
+
+TEST_F(PasswordManagerCriticalActionLoggerTest,
        DoesNotLogCriticalActionWhenSkipHistoryRecordingIsTrue) {
   actor::ActorTaskOptions options;
   options.skip_history_recording = true;
-  StartActorTask(actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic,
-                                       "conversation-123"),
+  StartActorTask(actor::TaskSourceInfo(
+                     actor::TaskSourceInfo::Client::kGlic,
+                     actor::TaskSourceInfo::Conversation{
+                         actor::TaskSourceInfo::Conversation::Provider::kGemini,
+                         "conversation-123"}),
                  std::move(options));
 
   EXPECT_CALL(*mock_service(), AddCriticalActionWithNavigationId).Times(0);
@@ -395,8 +438,6 @@ TEST_F(PasswordManagerCriticalActionLoggerTest,
   // Create a popup WebContents with web_contents as its opener.
   std::unique_ptr<content::WebContents> popup_web_contents =
       CreateWebContentsWithClient();
-  ChromePasswordManagerClient* popup_client =
-      ChromePasswordManagerClient::FromWebContents(popup_web_contents.get());
   content::WebContentsTester::For(popup_web_contents.get())
       ->SetOpener(web_contents.get());
 
@@ -406,7 +447,8 @@ TEST_F(PasswordManagerCriticalActionLoggerTest,
       .WillOnce(testing::DoAll(SaveArg<0>(&recorded_entry),
                                SaveArg<1>(&recorded_nav_id)));
 
-  popup_client->OnNonFedCmFederatedLogin();
+  ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin(
+      popup_web_contents.get());
 
   EXPECT_EQ(recorded_nav_id, expected_nav_id);
   EXPECT_EQ(recorded_entry.action_type,

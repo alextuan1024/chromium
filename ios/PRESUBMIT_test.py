@@ -507,6 +507,39 @@ class CheckNewColorIntroductionTest(unittest.TestCase):
         self.assertEqual(len(results), 0)
 
 
+class CheckUmbrellaHeaderUsageTest(unittest.TestCase):
+    """Test the _CheckUmbrellaHeaderUsage presubmit check."""
+
+    def testNonFrameworkHeadersExempted(self):
+        good_lines = [
+            '#import <Foundation/Foundation.h>',
+            '#import <objc/runtime.h>',
+            '#import <sys/sysctl.h>',
+            '#import <os/log.h>',
+            '#import <CommonCrypto/CommonDigest.h>',
+        ]
+        bad_lines = [
+            '#import <Foundation/NSString.h>',
+            '#import <UIKit/UIView.h>',
+        ]
+
+        mock_input = PRESUBMIT_test_mocks.MockInputApi()
+        mock_input.files = [
+            PRESUBMIT_test_mocks.MockFile(
+                'ios/path/foo.mm', good_lines + bad_lines
+            ),
+        ]
+
+        mock_output = PRESUBMIT_test_mocks.MockOutputApi()
+        errors = PRESUBMIT._CheckUmbrellaHeaderUsage(mock_input, mock_output)
+
+        self.assertEqual(len(errors), 1)
+        self.assertEqual('warning', errors[0].type)
+        self.assertEqual(len(errors[0].items), 2)
+        self.assertTrue(any('ios/path/foo.mm:6' in e for e in errors[0].items))
+        self.assertTrue(any('ios/path/foo.mm:7' in e for e in errors[0].items))
+
+
 def testUmbrellaHeaderUsage(self):
     good_lines = [
         '#import <Foundation/Foundation.h>',
@@ -1148,6 +1181,66 @@ class CheckSvgHasUpdatedPngTest(unittest.TestCase):
             self.mock_input, self.mock_output
         )
 
+        self.assertEqual(results, [])
+
+
+class CheckRemovedTestsInExpectationsTest(unittest.TestCase):
+    """Tests `_CheckRemovedTestsInExpectations`."""
+
+    def setUp(self):
+        self.mock_input = PRESUBMIT_test_mocks.MockInputApi()
+        self.mock_output = PRESUBMIT_test_mocks.MockOutputApi()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.mock_input.PresubmitLocalPath = lambda: os.path.dirname(
+            os.path.abspath(__file__)
+        )
+        self.mock_input.change.RepositoryRoot = lambda: self.temp_dir.name
+        self.mock_input.ReadFile = lambda p, mode='r': open(p, mode).read()
+
+        exp_path = os.path.join(
+            self.temp_dir.name, 'ios', 'testing', 'test_expectations.txt'
+        )
+        os.makedirs(os.path.dirname(exp_path), exist_ok=True)
+        with open(exp_path, 'w') as f:
+            f.write('crbug.com/1 FooTestCase/testAlpha [ Pass Failure ]\n')
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def testRemovedTestMethodWarns(self):
+        old = ['@implementation FooTestCase', '- (void)testAlpha {}', '@end']
+        new = ['@implementation FooTestCase', '@end']
+        self.mock_input.files = [
+            PRESUBMIT_test_mocks.MockFile(
+                'ios/chrome/foo_egtest.mm', new, old_contents=old, action='M'
+            )
+        ]
+        results = PRESUBMIT._CheckRemovedTestsInExpectations(
+            self.mock_input, self.mock_output
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual('warning', results[0].type)
+        self.assertIn('FooTestCase/testAlpha', results[0].message)
+
+    def testRemovedTestAndExpectationPasses(self):
+        old = ['@implementation FooTestCase', '- (void)testAlpha {}', '@end']
+        new = ['@implementation FooTestCase', '@end']
+        self.mock_input.files = [
+            PRESUBMIT_test_mocks.MockFile(
+                'ios/chrome/foo_egtest.mm', new, old_contents=old, action='M'
+            ),
+            PRESUBMIT_test_mocks.MockFile(
+                'ios/testing/test_expectations.txt',
+                [],
+                old_contents=[
+                    'crbug.com/1 FooTestCase/testAlpha [ Pass Failure ]'
+                ],
+                action='M',
+            ),
+        ]
+        results = PRESUBMIT._CheckRemovedTestsInExpectations(
+            self.mock_input, self.mock_output
+        )
         self.assertEqual(results, [])
 
 

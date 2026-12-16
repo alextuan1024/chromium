@@ -53,6 +53,7 @@
 #include "third_party/blink/renderer/core/svg/svg_string.h"
 #include "third_party/blink/renderer/core/xlink_names.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/wtf/hash_map.h"
 
 namespace blink {
@@ -233,7 +234,8 @@ bool SVGAnimateElement::IsSVGAnimationAttributeSettingJavaScriptURL(
     }
   }
 
-  return SVGSMILElement::IsSVGAnimationAttributeSettingJavaScriptURL(attribute);
+  return SVGAnimationElement::IsSVGAnimationAttributeSettingJavaScriptURL(
+      attribute);
 }
 
 Node::InsertionNotificationRequest SVGAnimateElement::InsertedInto(
@@ -604,7 +606,7 @@ static SVGPropertyBase* DiscreteSelectValue(AnimationMode animation_mode,
 void SVGAnimateElement::CalculateAnimationValue(
     SMILAnimationValue& animation_value,
     float percentage,
-    unsigned repeat_count) const {
+    wtf_size_t repeat_count) const {
   DCHECK(targetElement());
   DCHECK(percentage >= 0 && percentage <= 1);
   DCHECK_NE(type_, kAnimatedUnknown);
@@ -883,10 +885,13 @@ void SVGAnimateElement::SetAttributeName(const QualifiedName& attribute_name) {
 void SVGAnimateElement::SetAttributeType(
     const AtomicString& attribute_type_string) {
   AttributeType attribute_type = kAttributeTypeAuto;
-  if (attribute_type_string == "CSS")
-    attribute_type = kAttributeTypeCSS;
-  else if (attribute_type_string == "XML")
-    attribute_type = kAttributeTypeXML;
+  if (!RuntimeEnabledFeatures::SvgAnimationIgnoreAttributeTypeEnabled()) {
+    if (attribute_type_string == "CSS") {
+      attribute_type = kAttributeTypeCSS;
+    } else if (attribute_type_string == "XML") {
+      attribute_type = kAttributeTypeXML;
+    }
+  }
   if (attribute_type == attribute_type_)
     return;
   WillChangeAnimatedType();

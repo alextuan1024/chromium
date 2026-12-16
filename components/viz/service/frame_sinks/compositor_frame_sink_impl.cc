@@ -152,9 +152,6 @@ void CompositorFrameSinkImpl::SetParams(
   if (params->auto_needs_begin_frame) {
     support_->SetAutoNeedsBeginFrame();
   }
-  if (params->no_compositor_frame_acks) {
-    support_->SetNoCompositorFrameAcks();
-  }
 }
 
 void CompositorFrameSinkImpl::SubmitCompositorFrame(
@@ -207,6 +204,14 @@ void CompositorFrameSinkImpl::BindLayerContext(
 #if BUILDFLAG(IS_ANDROID)
 void CompositorFrameSinkImpl::SetThreads(const std::vector<Thread>& threads) {
   support_->SetThreads(/*from_untrusted_client=*/true, threads);
+}
+#endif
+
+#if BUILDFLAG(IS_MAC)
+void CompositorFrameSinkImpl::RequestWorkgroupPort(
+    RequestWorkgroupPortCallback callback) {
+  std::move(callback).Run(
+      support_->frame_sink_manager()->DuplicateWorkgroupPort());
 }
 #endif
 

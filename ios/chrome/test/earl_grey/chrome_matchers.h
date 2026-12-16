@@ -222,7 +222,8 @@ id<GREYMatcher> LocationViewEmpty();
 // Returns a matcher for Tools menu button.
 id<GREYMatcher> ToolsMenuButton();
 
-// Returns a matcher for the Tools menu button on the NTP.
+// Returns a matcher for the Tools menu button on the NTP, or the vertical
+// sidebar's in the iPhone Duo folded layout, where the NTP has none.
 id<GREYMatcher> ToolsMenuNTPButton();
 
 // Returns a matcher for the New Tab button, which can be long-pressed for a
@@ -231,9 +232,6 @@ id<GREYMatcher> NewTabButton();
 
 // Returns a matcher for the Share menu button.
 id<GREYMatcher> ShareButton();
-
-// Returns a matcher for a context menu button that contains `text`.
-id<GREYMatcher> ContextMenuButtonContainingText(NSString* text);
 
 // Returns a matcher for the tab Share button (either in the omnibox or
 // toolbar).

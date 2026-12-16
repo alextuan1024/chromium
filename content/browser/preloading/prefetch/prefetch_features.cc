@@ -155,4 +155,9 @@ BASE_FEATURE(kPrefetchMatchResolverUnblockAsync,
 
 BASE_FEATURE(kPrefetchRevampAcceptHeader, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kPrefetchStopDecoyOnNonUserStateIneligibleRedirect,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kPrefetchSetRequestInitiator, base::FEATURE_ENABLED_BY_DEFAULT);
+
 }  // namespace features

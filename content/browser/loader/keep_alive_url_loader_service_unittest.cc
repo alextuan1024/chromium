@@ -4,20 +4,29 @@
 
 #include "content/browser/loader/keep_alive_url_loader_service.h"
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
+#include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/unguessable_token.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/browsing_data_filter_builder.h"
+#include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/common/content_client.h"
 #include "content/public/test/test_utils.h"
 #include "content/test/navigation_simulator_impl.h"
 #include "content/test/test_render_view_host.h"
@@ -28,15 +37,22 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/functions.h"
+#include "net/base/net_errors.h"
+#include "net/base/network_isolation_key.h"
+#include "net/base/request_priority.h"
+#include "net/base/schemeful_site.h"
 #include "net/http/http_request_headers.h"
+#include "net/net_buildflags.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/data_decoder/public/cpp/test_support/in_process_data_decoder.h"
 #include "services/network/public/cpp/content_security_policy/content_security_policy.h"
 #include "services/network/public/cpp/parsed_headers.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/cpp/wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/content_security_policy.mojom.h"
 #include "services/network/public/mojom/early_hints.mojom.h"
+#include "services/network/public/mojom/fetch_api.mojom-shared.h"
 #include "services/network/public/mojom/ip_address_space.mojom.h"
 #include "services/network/public/mojom/referrer_policy.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
@@ -45,20 +61,38 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/loader/url_loader_throttle.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/loader/fetch_later.mojom.h"
+#include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 #if BUILDFLAG(IS_MAC)
 #include "base/mac/mac_util.h"
+#endif
+
+#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+#include "base/functional/callback.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/notreached.h"
+#include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "net/device_bound_sessions/deletion_reason.h"
+#include "net/device_bound_sessions/session_key.h"
+#include "services/network/public/mojom/device_bound_sessions.mojom-test-utils.h"
+#include "services/network/test/test_network_context.h"
 #endif
 
 namespace content {
 namespace {
 
 using testing::_;
+using testing::Contains;
 using testing::ElementsAre;
 using testing::Eq;
 using testing::IsEmpty;
+using testing::Not;
 using testing::SizeIs;
 using testing::WithArg;
 
@@ -144,6 +178,10 @@ class FakeRemoteURLLoaderFactory {
     return remote_url_loader.is_connected();
   }
   void reset_remote_url_loader() { remote_url_loader.reset(); }
+  void SetPriority(net::RequestPriority priority, int intra_priority_value) {
+    remote_url_loader->SetPriority(priority, intra_priority_value);
+    remote_url_loader.FlushForTesting();
+  }
   void Clone(mojo::PendingReceiver<network::mojom::URLLoaderFactory> receiver) {
     remote_url_loader_factory->Clone(std::move(receiver));
   }
@@ -194,6 +232,10 @@ class FakeRemoteFetchLaterLoaderFactory {
       mojo::PendingAssociatedReceiver<blink::mojom::FetchLaterLoaderFactory>
           receiver) {
     remote_fetch_later_loader_factory_->Clone(std::move(receiver));
+  }
+  void SendNow() {
+    remote_fetch_later_loader_->SendNow();
+    remote_fetch_later_loader_.FlushForTesting();
   }
   void FlushForTesting() {
     remote_fetch_later_loader_factory_.FlushForTesting();
@@ -383,10 +425,13 @@ class KeepAliveURLLoaderServiceTestBase : public RenderViewHostTestHarness {
   }
 
   // Asks KeepAliveURLLoaderService to bind a KeepAliveURLLoaderFactory to the
-  // given `remote_url_loader_factory`.
+  // given `remote_url_loader_factory`, and installs a `connect-src` CSP
+  // allowing `allowed_connect_src` on the main RFH.
   // More than one factory can be bound to the same service.
-  void BindKeepAliveURLLoaderFactory(
-      FakeRemoteURLLoaderFactory& remote_url_loader_factory) {
+  base::WeakPtr<KeepAliveURLLoaderService::FactoryContext>
+  BindKeepAliveURLLoaderFactory(
+      FakeRemoteURLLoaderFactory& remote_url_loader_factory,
+      std::string_view allowed_connect_src = kTestRedirectRequestUrl) {
     mojo::Remote<network::mojom::URLLoaderFactory> factory;
     network_url_loader_factory().Clone(factory.BindNewPipeAndPassReceiver());
     auto pending_factory =
@@ -412,7 +457,8 @@ class KeepAliveURLLoaderServiceTestBase : public RenderViewHostTestHarness {
         context);
     pending_navigation_->Commit();
 
-    AddConnectSrcCSPToRFH(kTestRedirectRequestUrl);
+    AddConnectSrcCSPToRFH(allowed_connect_src);
+    return context;
   }
 
   network::TestURLLoaderFactory::PendingRequest* GetLastPendingRequest() {
@@ -424,12 +470,12 @@ class KeepAliveURLLoaderServiceTestBase : public RenderViewHostTestHarness {
     return *network_url_loader_factory_->pending_requests();
   }
 
-  void AddConnectSrcCSPToRFH(const std::string& allowed_url) {
+  void AddConnectSrcCSPToRFH(std::string_view allowed_url) {
     static_cast<RenderFrameHostImpl*>(main_rfh())
         ->policy_container_host()
         ->AddContentSecurityPoliciesForTesting(
             network::ParseContentSecurityPolicies(
-                "connect-src " + allowed_url,
+                base::StrCat({"connect-src ", allowed_url}),
                 network::mojom::ContentSecurityPolicyType::kEnforce,
                 network::mojom::ContentSecurityPolicySource::kMeta,
                 GURL(kTestRequestUrl)));
@@ -446,6 +492,20 @@ class KeepAliveURLLoaderServiceTestBase : public RenderViewHostTestHarness {
     }
     return *loader_service_;
   }
+  void SetConfigurableThrottleForTesting(bool deferring,
+                                         bool canceling_before_start,
+                                         bool canceling_before_redirect) {
+    loader_service().SetURLLoaderThrottlesGetterForTesting(base::BindRepeating(
+        [](bool deferring, bool canceling_before_start,
+           bool canceling_before_redirect) {
+          std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+          ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
+              deferring, canceling_before_start, canceling_before_redirect));
+          return ret;
+        },
+        deferring, canceling_before_start, canceling_before_redirect));
+  }
+
   base::test::ScopedFeatureList& feature_list() { return scoped_feature_list_; }
 
   TestWebContents* test_web_contents() {
@@ -703,7 +763,6 @@ TEST_F(KeepAliveURLLoaderServiceTest, CloneFactoryAfterPageIsUnloaded) {
   EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
 }
 
-
 // This test initially provides an unbind factory to KeepAliveURLLoaderService.
 // After that, provides a bound factory via UpdateFactory.
 TEST_F(KeepAliveURLLoaderServiceTest, LoadRequestAfterUpdateFactory) {
@@ -933,6 +992,96 @@ TEST_F(KeepAliveURLLoaderServiceTest,
   EXPECT_TRUE(params[0].headers_update_params.modified_headers.IsEmpty());
   EXPECT_TRUE(
       params[0].headers_update_params.modified_cors_exempt_headers.IsEmpty());
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest, PingFromRedirectHeaderStripping) {
+  struct TestCase {
+    const char* name;
+    const char* initial_url;
+    const char* redirect_url;
+    std::optional<url::Origin> initiator;
+    const char* ping_from;
+    blink::mojom::ResourceType resource_type;
+    network::mojom::RequestMode mode;
+    bool expect_ping_from_removed;
+  } cases[] = {
+      {"https_same_origin", "https://example.test/ping",
+       "https://example.test/ping2", url::Origin::Create(GURL(kTestRequestUrl)),
+       "https://example.test/page.html", blink::mojom::ResourceType::kPing,
+       network::mojom::RequestMode::kNoCors, false},
+      {"https_cross_origin", "https://example.test/ping",
+       "https://redirect.test/ping", url::Origin::Create(GURL(kTestRequestUrl)),
+       "https://example.test/page.html", blink::mojom::ResourceType::kPing,
+       network::mojom::RequestMode::kNoCors, true},
+      {"blob_http_cross_origin", "http://example.test/ping",
+       "http://redirect.test/ping",
+       url::Origin::Create(GURL("http://example.test")),
+       "blob:http://example.test/01234567-89ab-cdef-0123-456789abcdef",
+       blink::mojom::ResourceType::kPing, network::mojom::RequestMode::kNoCors,
+       true},
+      {"http_cross_origin", "http://example.test/ping",
+       "http://redirect.test/ping",
+       url::Origin::Create(GURL("http://example.test")),
+       "http://example.test/page.html", blink::mojom::ResourceType::kPing,
+       network::mojom::RequestMode::kNoCors, false},
+      {"opaque_initiator", "http://example.test/ping",
+       "http://example.test/ping2", url::Origin(),
+       "http://example.test/page.html", blink::mojom::ResourceType::kPing,
+       network::mojom::RequestMode::kNoCors, true},
+      {"no_cors_xhr_cross_origin", "https://example.test/xhr",
+       "https://redirect.test/xhr", url::Origin::Create(GURL(kTestRequestUrl)),
+       "https://example.test/page.html", blink::mojom::ResourceType::kXhr,
+       network::mojom::RequestMode::kNoCors, true},
+      {"cors_xhr_cross_origin", "https://example.test/xhr",
+       "https://redirect.test/xhr", url::Origin::Create(GURL(kTestRequestUrl)),
+       "https://example.test/page.html", blink::mojom::ResourceType::kXhr,
+       network::mojom::RequestMode::kCors, false},
+  };
+
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  BindKeepAliveURLLoaderFactory(
+      renderer_loader_factory,
+      "https://example.test https://redirect.test http://example.test "
+      "http://redirect.test");
+  // Detach contents so MixedContentChecker does not block http:// subcases.
+  DeleteContents();
+  base::RunLoop().RunUntilIdle();
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    MockReceiverURLLoaderClient renderer_loader_client;
+    network::ResourceRequest request = CreateResourceRequest(
+        GURL(test_case.initial_url), /*keepalive=*/true, /*is_trusted=*/false,
+        network::mojom::RedirectMode::kFollow);
+    request.resource_type = static_cast<int>(test_case.resource_type);
+    request.mode = test_case.mode;
+    request.request_initiator = test_case.initiator;
+    request.headers.SetHeader(net::HttpRequestHeaders::kPingFrom,
+                              test_case.ping_from);
+
+    renderer_loader_factory.CreateLoaderAndStart(
+        request, renderer_loader_client.BindNewPipeAndPassRemote());
+    GetLastPendingRequest()->client->OnReceiveRedirect(
+        CreateRedirectInfo(GURL(test_case.redirect_url)), CreateResponseHead());
+    base::RunLoop().RunUntilIdle();
+
+    const auto& params =
+        GetLastPendingRequest()->test_url_loader->follow_redirect_params();
+    ASSERT_THAT(params, SizeIs(1));
+    if (test_case.expect_ping_from_removed) {
+      EXPECT_THAT(params[0].headers_update_params.removed_headers,
+                  Contains(net::HttpRequestHeaders::kPingFrom));
+    } else {
+      EXPECT_THAT(params[0].headers_update_params.removed_headers,
+                  Not(Contains(net::HttpRequestHeaders::kPingFrom)));
+    }
+
+    GetLastPendingRequest()->client->OnComplete(
+        network::URLLoaderCompletionStatus(net::OK));
+    base::RunLoop().RunUntilIdle();
+    renderer_loader_factory.reset_remote_url_loader();
+    renderer_loader_client.ResetReceiver();
+  }
 }
 
 TEST_F(KeepAliveURLLoaderServiceTest,
@@ -1280,14 +1429,9 @@ TEST_F(KeepAliveURLLoaderServiceTest,
   MockReceiverURLLoaderClient renderer_loader_client;
   BindKeepAliveURLLoaderFactory(renderer_loader_factory);
 
-  loader_service().SetURLLoaderThrottlesGetterForTesting(
-      base::BindRepeating([]() {
-        std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
-        ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
-            /*deferring=*/false, /*canceling_before_start=*/true,
-            /*canceling_before_redirect=*/false));
-        return ret;
-      }));
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
 
   // Loads keepalive request:
   renderer_loader_factory.CreateLoaderAndStart(
@@ -1309,14 +1453,9 @@ TEST_F(KeepAliveURLLoaderServiceTest,
   MockReceiverURLLoaderClient renderer_loader_client;
   BindKeepAliveURLLoaderFactory(renderer_loader_factory);
 
-  loader_service().SetURLLoaderThrottlesGetterForTesting(
-      base::BindRepeating([]() {
-        std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
-        ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
-            /*deferring=*/false, /*canceling_before_start=*/false,
-            /*canceling_before_redirect=*/true));
-        return ret;
-      }));
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/false,
+                                    /*canceling_before_redirect=*/true);
 
   // Loads keepalive request:
   renderer_loader_factory.CreateLoaderAndStart(
@@ -1352,14 +1491,9 @@ TEST_F(KeepAliveURLLoaderServiceTest,
   MockReceiverURLLoaderClient renderer_loader_client;
   BindKeepAliveURLLoaderFactory(renderer_loader_factory);
 
-  loader_service().SetURLLoaderThrottlesGetterForTesting(
-      base::BindRepeating([]() {
-        std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
-        ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
-            /*deferring=*/true, /*canceling_before_start=*/false,
-            /*canceling_before_redirect=*/false));
-        return ret;
-      }));
+  SetConfigurableThrottleForTesting(/*deferring=*/true,
+                                    /*canceling_before_start=*/false,
+                                    /*canceling_before_redirect=*/false);
 
   // Loads keepalive request:
   renderer_loader_factory.CreateLoaderAndStart(
@@ -1384,6 +1518,481 @@ TEST_F(KeepAliveURLLoaderServiceTest,
   // the beginning, there should be no requests to the network service.
   EXPECT_THAT(GetPendingRequests(), IsEmpty());
 }
+
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersAbortsInFlightAndDisconnectedLoaders) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory_1;
+  MockReceiverURLLoaderClient renderer_loader_client_1;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory_1);
+
+  FakeRemoteURLLoaderFactory renderer_loader_factory_2;
+  MockReceiverURLLoaderClient renderer_loader_client_2;
+  renderer_loader_factory_1.Clone(
+      renderer_loader_factory_2.BindNewPipeAndPassReceiver());
+  renderer_loader_factory_1.FlushForTesting();
+
+  // Create two in-flight keepalive requests (neither attempting retry).
+  renderer_loader_factory_1.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client_1.BindNewPipeAndPassRemote());
+  renderer_loader_factory_2.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client_2.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+  ASSERT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+
+  // Disconnect the second loader (simulating tab closure) while keeping the
+  // first loader connected. Flush pending disconnect tasks without advancing
+  // mock time past the disconnected loader timeout.
+  renderer_loader_client_2.ResetReceiver();
+  renderer_loader_factory_2.reset_remote_url_loader();
+  task_environment()->FastForwardBy(base::TimeDelta());
+  ASSERT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 1u);
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+
+  // Clear all keepalive loaders.
+  loader_service().ClearKeepAliveURLLoaders(base::NullCallback());
+
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest, ClearKeepAliveURLLoadersWithFilter) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory_1;
+  MockReceiverURLLoaderClient renderer_loader_client_1;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory_1);
+
+  // Start a loader from https://example.com to https://example.test.
+  auto request_1 = CreateResourceRequest(GURL(kTestRequestUrl));
+  request_1.request_initiator =
+      url::Origin::Create(GURL("https://example.com"));
+  renderer_loader_factory_1.CreateLoaderAndStart(
+      request_1, renderer_loader_client_1.BindNewPipeAndPassRemote());
+
+  // Navigate to https://other.com and bind a second factory.
+  pending_navigation_ = NavigationSimulatorImpl::CreateBrowserInitiated(
+      GURL("https://other.com"), web_contents());
+  pending_navigation_->Start();
+  FakeRemoteURLLoaderFactory renderer_loader_factory_2;
+  MockReceiverURLLoaderClient renderer_loader_client_2;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory_2);
+
+  // Start a cross-origin loader from https://other.com to https://other.test.
+  auto request_2 = CreateResourceRequest(GURL("https://other.test"));
+  request_2.request_initiator = url::Origin::Create(GURL("https://other.com"));
+  renderer_loader_factory_2.CreateLoaderAndStart(
+      request_2, renderer_loader_client_2.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+
+  // Clearing only example.test removes loader 1 (matching request URL) and
+  // leaves loader 2 intact.
+  auto delete_example_test = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kDelete);
+  delete_example_test->AddRegisterableDomain("example.test");
+  loader_service().ClearKeepAliveURLLoaders(
+      delete_example_test->BuildStorageKeyFilter());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Clearing other.com removes loader 2 (matching initiator / top-frame site).
+  auto delete_other_com = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kDelete);
+  delete_other_com->AddRegisterableDomain("other.com");
+  loader_service().ClearKeepAliveURLLoaders(
+      delete_other_com->BuildStorageKeyFilter());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersMatchesRedirectedUrl) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Simulate a redirect to kTestRedirectRequestUrl ("https://redirect.test").
+  GetLastPendingRequest()->client->OnReceiveRedirect(
+      CreateRedirectInfo(GURL(kTestRedirectRequestUrl)),
+      CreateResponseHead(
+          {{kTestResponseHeaderName, kTestResponseHeaderValue}}));
+  GetLastPendingRequest()->client.FlushForTesting();
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Filtering by an unrelated domain keeps the loader alive.
+  auto delete_unrelated = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kDelete);
+  delete_unrelated->AddRegisterableDomain("unrelated.test");
+  loader_service().ClearKeepAliveURLLoaders(
+      delete_unrelated->BuildStorageKeyFilter());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Filtering by the redirected target domain aborts the loader.
+  auto delete_redirect_target = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kDelete);
+  delete_redirect_target->AddRegisterableDomain("redirect.test");
+  loader_service().ClearKeepAliveURLLoaders(
+      delete_redirect_target->BuildStorageKeyFilter());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersMatchesInitialUrlAfterRedirect) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Simulate a redirect from https://example.test to https://redirect.test.
+  GetLastPendingRequest()->client->OnReceiveRedirect(
+      CreateRedirectInfo(GURL(kTestRedirectRequestUrl)),
+      CreateResponseHead(
+          {{kTestResponseHeaderName, kTestResponseHeaderValue}}));
+  GetLastPendingRequest()->client.FlushForTesting();
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Filtering by the initial URL's domain still aborts the redirected loader.
+  auto delete_initial = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kDelete);
+  delete_initial->AddRegisterableDomain("example.test");
+  loader_service().ClearKeepAliveURLLoaders(
+      delete_initial->BuildStorageKeyFilter());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersMatchesTopFrameSiteIndependently) {
+  const net::SchemefulSite top_site(GURL("https://top.com"));
+  const url::Origin iframe_origin =
+      url::Origin::Create(GURL("https://sub.net"));
+  const net::NetworkIsolationKey cross_site_nik(
+      top_site, net::SchemefulSite(iframe_origin));
+
+  // Case 1: Cross-site iframe (top_frame_site != request_initiator != url).
+  {
+    FakeRemoteURLLoaderFactory renderer_loader_factory;
+    MockReceiverURLLoaderClient renderer_loader_client;
+    base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+        BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+    ASSERT_TRUE(context);
+    context->network_isolation_key = cross_site_nik;
+
+    auto request = CreateResourceRequest(GURL(kTestRequestUrl));
+    request.request_initiator = iframe_origin;
+    renderer_loader_factory.CreateLoaderAndStart(
+        request, renderer_loader_client.BindNewPipeAndPassRemote());
+    ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+    // Unrelated domain does not match.
+    auto delete_unrelated = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_unrelated->AddRegisterableDomain("unrelated.test");
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_unrelated->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+    // A third-party StorageKey filter targeting the initiator frame matches.
+    auto delete_initiator_3p = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_initiator_3p->SetStorageKey(blink::StorageKey::Create(
+        iframe_origin, top_site, blink::mojom::AncestorChainBit::kCrossSite));
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_initiator_3p->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  }
+
+  // Case 2: Clearing top.com matches top_frame_site even with a cross-site
+  // initiator or an opaque initiator (e.g., sandboxed iframe).
+  for (const url::Origin& initiator : {iframe_origin, url::Origin()}) {
+    pending_navigation_ = NavigationSimulatorImpl::CreateBrowserInitiated(
+        GURL("https://example.com"), web_contents());
+    pending_navigation_->Start();
+    FakeRemoteURLLoaderFactory renderer_loader_factory;
+    MockReceiverURLLoaderClient renderer_loader_client;
+    base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+        BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+    ASSERT_TRUE(context);
+    context->network_isolation_key = cross_site_nik;
+
+    auto request = CreateResourceRequest(GURL(kTestRequestUrl));
+    request.request_initiator = initiator;
+    renderer_loader_factory.CreateLoaderAndStart(
+        request, renderer_loader_client.BindNewPipeAndPassRemote());
+    ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+    auto delete_top = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_top->AddRegisterableDomain("top.com");
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_top->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  }
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest, ClearKeepAliveURLLoadersWithNoncedNIK) {
+  const net::SchemefulSite top_site(GURL("https://top.com"));
+  const url::Origin iframe_origin =
+      url::Origin::Create(GURL("https://sub.net"));
+  const url::Origin request_origin = url::Origin::Create(GURL(kTestRequestUrl));
+  const base::UnguessableToken nonce = base::UnguessableToken::Create();
+  const base::UnguessableToken other_nonce = base::UnguessableToken::Create();
+  const net::NetworkIsolationKey nonced_nik(
+      top_site, net::SchemefulSite(iframe_origin), nonce);
+
+  auto create_nonced_loader = [&](FakeRemoteURLLoaderFactory& factory,
+                                  MockReceiverURLLoaderClient& client) {
+    base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+        BindKeepAliveURLLoaderFactory(factory);
+    ASSERT_TRUE(context);
+    context->network_isolation_key = nonced_nik;
+
+    auto request = CreateResourceRequest(GURL(kTestRequestUrl));
+    request.request_initiator = iframe_origin;
+    factory.CreateLoaderAndStart(request, client.BindNewPipeAndPassRemote());
+    ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+  };
+
+  // Case 1: Matching a nonce-bearing StorageKey filter for the request URL
+  // (and not matching a different nonce).
+  {
+    FakeRemoteURLLoaderFactory factory;
+    MockReceiverURLLoaderClient client;
+    create_nonced_loader(factory, client);
+
+    auto delete_other_nonce = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_other_nonce->SetStorageKey(
+        blink::StorageKey::CreateWithNonce(request_origin, other_nonce));
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_other_nonce->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+    auto delete_request_nonce = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_request_nonce->SetStorageKey(
+        blink::StorageKey::CreateWithNonce(request_origin, nonce));
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_request_nonce->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  }
+
+  // Case 2: Matching a nonce-bearing StorageKey filter for request_initiator.
+  {
+    pending_navigation_ = NavigationSimulatorImpl::CreateBrowserInitiated(
+        GURL("https://example.com"), web_contents());
+    pending_navigation_->Start();
+    FakeRemoteURLLoaderFactory factory;
+    MockReceiverURLLoaderClient client;
+    create_nonced_loader(factory, client);
+
+    auto delete_initiator_nonce = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_initiator_nonce->SetStorageKey(
+        blink::StorageKey::CreateWithNonce(iframe_origin, nonce));
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_initiator_nonce->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  }
+
+  // Case 3: Credentialless iframe (nonced NIK with a top_frame_site) is still
+  // aborted when clearing the top-level site.
+  {
+    pending_navigation_ = NavigationSimulatorImpl::CreateBrowserInitiated(
+        GURL("https://example.com"), web_contents());
+    pending_navigation_->Start();
+    FakeRemoteURLLoaderFactory factory;
+    MockReceiverURLLoaderClient client;
+    create_nonced_loader(factory, client);
+
+    auto delete_top = BrowsingDataFilterBuilder::Create(
+        BrowsingDataFilterBuilder::Mode::kDelete);
+    delete_top->AddRegisterableDomain("top.com");
+    loader_service().ClearKeepAliveURLLoaders(
+        delete_top->BuildStorageKeyFilter());
+    EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  }
+}
+
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersWithPreserveFilter) {
+  // Loader 1: first-party on https://example.com.
+  FakeRemoteURLLoaderFactory factory_1;
+  MockReceiverURLLoaderClient client_1;
+  BindKeepAliveURLLoaderFactory(factory_1);
+  auto request_1 = CreateResourceRequest(GURL("https://example.com/beacon"));
+  request_1.request_initiator =
+      url::Origin::Create(GURL("https://example.com"));
+  factory_1.CreateLoaderAndStart(request_1,
+                                 client_1.BindNewPipeAndPassRemote());
+
+  // Loader 2: first-party on https://other.com.
+  pending_navigation_ = NavigationSimulatorImpl::CreateBrowserInitiated(
+      GURL("https://other.com"), web_contents());
+  pending_navigation_->Start();
+  FakeRemoteURLLoaderFactory factory_2;
+  MockReceiverURLLoaderClient client_2;
+  BindKeepAliveURLLoaderFactory(factory_2);
+  auto request_2 = CreateResourceRequest(GURL("https://other.com/beacon"));
+  request_2.request_initiator = url::Origin::Create(GURL("https://other.com"));
+  factory_2.CreateLoaderAndStart(request_2,
+                                 client_2.BindNewPipeAndPassRemote());
+
+  // Loader 3: cross-site from https://other.com to https://example.com.
+  FakeRemoteURLLoaderFactory factory_3;
+  MockReceiverURLLoaderClient client_3;
+  factory_2.Clone(factory_3.BindNewPipeAndPassReceiver());
+  factory_2.FlushForTesting();
+  auto request_3 = CreateResourceRequest(GURL("https://example.com/beacon"));
+  request_3.request_initiator = url::Origin::Create(GURL("https://other.com"));
+  factory_3.CreateLoaderAndStart(request_3,
+                                 client_3.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 3u);
+
+  // Preserving example.com keeps loader 1 alive and aborts loaders 2 and 3.
+  auto preserve_example = BrowsingDataFilterBuilder::Create(
+      BrowsingDataFilterBuilder::Mode::kPreserve);
+  preserve_example->AddRegisterableDomain("example.com");
+  std::vector<base::UnguessableToken> cancelled_tokens =
+      loader_service().ClearKeepAliveURLLoaders(
+          preserve_example->BuildStorageKeyFilter());
+  EXPECT_EQ(cancelled_tokens.size(), 2u);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+}
+
+#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+TEST_F(KeepAliveURLLoaderServiceTest,
+       ClearDataWaitsForKeepAliveCancelBeforeDeletingDeviceBoundSessions) {
+  class CancelCapturingNetworkContext final
+      : public network::TestNetworkContext {
+   public:
+    explicit CancelCapturingNetworkContext(base::OnceClosure on_cancel)
+        : on_cancel_(std::move(on_cancel)) {}
+
+    void CancelKeepaliveRequests(
+        const std::vector<base::UnguessableToken>& tokens,
+        CancelKeepaliveRequestsCallback callback) override {
+      captured_tokens_ = tokens;
+      cancel_callback_ = std::move(callback);
+      std::move(on_cancel_).Run();
+    }
+
+    const std::vector<base::UnguessableToken>& captured_tokens() const {
+      return captured_tokens_;
+    }
+
+    CancelKeepaliveRequestsCallback TakeCancelCallback() {
+      return std::move(cancel_callback_);
+    }
+
+   private:
+    base::OnceClosure on_cancel_;
+    std::vector<base::UnguessableToken> captured_tokens_;
+    CancelKeepaliveRequestsCallback cancel_callback_;
+  };
+
+  class RecordingDeviceBoundSessionManager final
+      : public network::mojom::DeviceBoundSessionManagerInterceptorForTesting {
+   public:
+    explicit RecordingDeviceBoundSessionManager(
+        scoped_refptr<base::RefCountedData<bool>> delete_all_called)
+        : delete_all_called_(std::move(delete_all_called)) {}
+
+    network::mojom::DeviceBoundSessionManager* GetForwardingInterface()
+        override {
+      NOTREACHED();
+    }
+
+    void GetAllSessions(GetAllSessionsCallback callback) override {
+      std::move(callback).Run({});
+    }
+
+    void DeleteAllSessions(net::device_bound_sessions::DeletionReason reason,
+                           std::optional<base::Time> created_after_time,
+                           std::optional<base::Time> created_before_time,
+                           network::mojom::ClearDataFilterPtr filter,
+                           DeleteAllSessionsCallback callback) override {
+      delete_all_called_->data = true;
+      std::move(callback).Run();
+    }
+
+   private:
+    scoped_refptr<base::RefCountedData<bool>> delete_all_called_;
+  };
+
+  auto* storage_partition =
+      static_cast<StoragePartitionImpl*>(main_rfh()->GetStoragePartition());
+  KeepAliveURLLoaderService* partition_loader_service =
+      storage_partition->GetKeepAliveURLLoaderService();
+  ASSERT_TRUE(partition_loader_service);
+
+  base::test::TestFuture<void> cancel_received;
+  CancelCapturingNetworkContext fake_network_context(
+      cancel_received.GetCallback());
+  mojo::Receiver<network::mojom::NetworkContext> network_context_receiver(
+      &fake_network_context);
+  storage_partition->SetNetworkContextForTesting(
+      network_context_receiver.BindNewPipeAndPassRemote());
+
+  scoped_refptr<base::RefCountedData<bool>> delete_all_sessions_called =
+      base::MakeRefCounted<base::RefCountedData<bool>>(false);
+  storage_partition->OverrideDeviceBoundSessionManagerForTesting(
+      std::make_unique<RecordingDeviceBoundSessionManager>(
+          delete_all_sessions_called));
+
+  // Start an active keepalive request owned by `storage_partition`.
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  mojo::Remote<network::mojom::URLLoaderFactory> factory;
+  network_url_loader_factory().Clone(factory.BindNewPipeAndPassReceiver());
+  auto pending_factory =
+      std::make_unique<network::WrapperPendingSharedURLLoaderFactory>(
+          factory.Unbind());
+  base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+      partition_loader_service->BindFactory(
+          renderer_loader_factory.BindNewPipeAndPassReceiver(),
+          network::SharedURLLoaderFactory::Create(std::move(pending_factory)),
+          static_cast<RenderFrameHostImpl*>(main_rfh())
+              ->policy_container_host()
+              ->Clone());
+  GetNavigationRequest()->SetKeepAliveURLLoaderFactoryContextForTesting(
+      context);
+  pending_navigation_->Commit();
+  renderer_loader_factory.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(partition_loader_service->NumLoadersForTesting(), 1u);
+
+  // `DeviceBoundSessionManager::DeleteAllSessions()` must wait until the
+  // `NetworkContext::CancelKeepaliveRequests()` reply runs.
+  base::test::TestFuture<void> clear_future;
+  storage_partition->ClearData(
+      StoragePartition::REMOVE_DATA_MASK_KEEPALIVE_LOADS |
+          StoragePartition::REMOVE_DATA_MASK_DEVICE_BOUND_SESSIONS,
+      blink::StorageKey(), base::Time(), base::Time::Max(),
+      clear_future.GetCallback());
+  ASSERT_TRUE(cancel_received.Wait());
+  EXPECT_EQ(fake_network_context.captured_tokens().size(), 1u);
+
+  base::test::TestFuture<
+      const std::vector<net::device_bound_sessions::SessionKey>&>
+      flush_future;
+  storage_partition->GetDeviceBoundSessionManager()->GetAllSessions(
+      flush_future.GetCallback());
+  ASSERT_TRUE(flush_future.Wait());
+  EXPECT_FALSE(delete_all_sessions_called->data);
+  EXPECT_FALSE(clear_future.IsReady());
+
+  fake_network_context.TakeCancelCallback().Run();
+  EXPECT_TRUE(clear_future.Wait());
+  EXPECT_TRUE(delete_all_sessions_called->data);
+}
+#endif  // BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
 
 class FetchLaterKeepAliveURLLoaderServiceTest
     : public KeepAliveURLLoaderServiceTestBase {
@@ -1421,7 +2030,8 @@ class FetchLaterKeepAliveURLLoaderServiceTest
         network::SharedURLLoaderFactory::Create(std::move(pending_factory)),
         static_cast<RenderFrameHostImpl*>(main_rfh())
             ->policy_container_host()
-            ->Clone());
+            ->Clone(),
+        web_contents());
 
     GetNavigationRequest()->SetFetchLaterLoaderFactoryContextForTesting(
         context);
@@ -1665,6 +2275,599 @@ TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
   EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
 }
 
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersAbortsDeferredAndStartedLoaders) {
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory_1;
+  BindFetchLaterLoaderFactory(renderer_loader_factory_1);
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory_2;
+  renderer_loader_factory_1.Clone(
+      renderer_loader_factory_2.BindNewEndpointAndPassReceiver());
+  renderer_loader_factory_1.FlushForTesting();
+
+  // Create two deferred FetchLater loaders.
+  renderer_loader_factory_1.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  renderer_loader_factory_2.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 0);
+
+  // Disconnect loader 2 so it starts loading in the background.
+  base::RunLoop start_loop;
+  network_url_loader_factory().SetInterceptor(base::BindLambdaForTesting(
+      [&](const network::ResourceRequest&) { start_loop.Quit(); }));
+  renderer_loader_factory_2.reset_remote_fetch_later_loader();
+  start_loop.Run();
+  network_url_loader_factory().SetInterceptor(base::NullCallback());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+  ASSERT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 1u);
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+
+  // Clearing keepalive loaders aborts both the deferred and started loaders.
+  std::vector<base::UnguessableToken> cancelled_tokens =
+      loader_service().ClearKeepAliveURLLoaders(base::NullCallback());
+  EXPECT_EQ(cancelled_tokens.size(), 1u);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       ClearKeepAliveURLLoadersInactiveOnlyPreservesStartedLoaders) {
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory_1;
+  BindFetchLaterLoaderFactory(renderer_loader_factory_1);
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory_2;
+  renderer_loader_factory_1.Clone(
+      renderer_loader_factory_2.BindNewEndpointAndPassReceiver());
+  renderer_loader_factory_1.FlushForTesting();
+
+  // Create two deferred FetchLater loaders.
+  renderer_loader_factory_1.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  renderer_loader_factory_2.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+
+  // Disconnect loader 2 so it starts an active network load while loader 1
+  // stays deferred (no active network connection).
+  base::RunLoop start_loop;
+  network_url_loader_factory().SetInterceptor(base::BindLambdaForTesting(
+      [&](const network::ResourceRequest&) { start_loop.Quit(); }));
+  renderer_loader_factory_2.reset_remote_fetch_later_loader();
+  start_loop.Run();
+  network_url_loader_factory().SetInterceptor(base::NullCallback());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+
+  // Clearing only inactive loaders (e.g., with
+  // `DATA_TYPE_AVOID_CLOSING_CONNECTIONS`) aborts the unstarted deferred loader
+  // while leaving the active in-flight loader intact.
+  std::vector<base::UnguessableToken> cancelled_tokens =
+      loader_service().ClearKeepAliveURLLoaders(
+          base::NullCallback(), /*clear_active_loaders=*/false,
+          /*clear_inactive_loaders=*/true);
+  EXPECT_TRUE(cancelled_tokens.empty());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 1u);
+
+  // Clearing active loaders aborts the remaining started loader and returns its
+  // keepalive token.
+  cancelled_tokens =
+      loader_service().ClearKeepAliveURLLoaders(base::NullCallback());
+  EXPECT_EQ(cancelled_tokens.size(), 1u);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+}
+
+// Verifies that synchronous throttle cancellation during `SendNow()` safely
+// destroys the loader without use-after-free.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       SyncCancelFetchLaterBeforeStartRequestOnSendNow) {
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  renderer_loader_factory.SendNow();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that synchronous throttle cancellation when starting a deferred
+// `FetchLater` loader upon renderer disconnection safely removes the loader.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       SyncCancelFetchLaterBeforeStartRequestOnDisconnect) {
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  renderer_loader_factory.reset_remote_fetch_later_loader();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that synchronous throttle cancellation of multiple deferred
+// `FetchLater` loaders during `Shutdown()` does not invalidate map iterators.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       SyncCancelMultipleFetchLaterLoadersOnShutdown) {
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+
+  constexpr size_t kNumClonedFactories = 4;
+  std::array<FakeRemoteFetchLaterLoaderFactory, kNumClonedFactories>
+      cloned_factories;
+  for (auto& cloned_factory : cloned_factories) {
+    renderer_loader_factory.Clone(
+        cloned_factory.BindNewEndpointAndPassReceiver());
+    renderer_loader_factory.FlushForTesting();
+    cloned_factory.CreateLoader(
+        CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  }
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), kNumClonedFactories + 1);
+
+  loader_service().Shutdown();
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that synchronous throttle cancellation in
+// `KeepAliveURLLoaderFactories::CreateLoaderAndStart()` for an unloaded
+// document safely destroys the loader without triggering dangling pointer
+// detection on the unused local pointer.
+TEST_F(KeepAliveURLLoaderServiceTest,
+       SyncCancelKeepAliveBeforeStartForUnloadedDocument) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
+
+  DeleteContents();
+  renderer_loader_factory.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client.BindNewPipeAndPassRemote(),
+      /*expect_success=*/false);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+namespace {
+
+class HeaderModifyingURLLoaderThrottle final : public blink::URLLoaderThrottle {
+ public:
+  HeaderModifyingURLLoaderThrottle(std::string header_name,
+                                   std::string header_value)
+      : header_name_(std::move(header_name)),
+        header_value_(std::move(header_value)) {}
+  ~HeaderModifyingURLLoaderThrottle() override = default;
+
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    request->headers.SetHeader(header_name_, header_value_);
+    *defer = false;
+  }
+
+ private:
+  const std::string header_name_;
+  const std::string header_value_;
+};
+
+class RetryHeaderCancelingURLLoaderThrottle final
+    : public blink::URLLoaderThrottle {
+ public:
+  explicit RetryHeaderCancelingURLLoaderThrottle(bool* saw_retry_header)
+      : saw_retry_header_(saw_retry_header) {}
+  ~RetryHeaderCancelingURLLoaderThrottle() override = default;
+
+  void WillStartRequest(network::ResourceRequest* request,
+                        bool* defer) override {
+    if (request->headers.GetHeader(KeepAliveURLLoader::kRetryAttemptsHeader) ==
+        "1") {
+      *saw_retry_header_ = true;
+      delegate_->CancelWithError(net::ERR_ABORTED, "cancelled on retry");
+      return;
+    }
+    *defer = false;
+  }
+
+ private:
+  const raw_ptr<bool> saw_retry_header_;
+};
+
+class FetchLaterThrottleContentBrowserClient : public ContentBrowserClient {
+ public:
+  using FactoryProvider =
+      base::RepeatingCallback<FetchLaterURLLoaderThrottleFactory(WebContents*)>;
+
+  explicit FetchLaterThrottleContentBrowserClient(FactoryProvider provider)
+      : provider_(std::move(provider)),
+        previous_client_(SetBrowserClientForTesting(this)) {}
+  ~FetchLaterThrottleContentBrowserClient() override {
+    SetBrowserClientForTesting(previous_client_);
+  }
+
+  FetchLaterURLLoaderThrottleFactory CreateFetchLaterURLLoaderThrottleFactory(
+      WebContents* web_contents) override {
+    return provider_.Run(web_contents);
+  }
+
+ private:
+  FactoryProvider provider_;
+  raw_ptr<ContentBrowserClient> previous_client_;
+};
+
+class NavigationOnlyThrottleContentBrowserClient : public ContentBrowserClient {
+ public:
+  NavigationOnlyThrottleContentBrowserClient()
+      : previous_client_(SetBrowserClientForTesting(this)) {}
+  ~NavigationOnlyThrottleContentBrowserClient() override {
+    SetBrowserClientForTesting(previous_client_);
+  }
+
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
+  CreateURLLoaderThrottles(
+      const network::ResourceRequest& request,
+      BrowserContext* browser_context,
+      const base::RepeatingCallback<WebContents*()>& wc_getter,
+      NavigationUIData* navigation_ui_data,
+      FrameTreeNodeId frame_tree_node_id,
+      std::optional<int64_t> navigation_id) override {
+    navigation_throttles_called_ = true;
+    return {};
+  }
+
+  bool navigation_throttles_called() const {
+    return navigation_throttles_called_;
+  }
+
+ private:
+  bool navigation_throttles_called_ = false;
+  raw_ptr<ContentBrowserClient> previous_client_;
+};
+
+}  // namespace
+
+// Verifies that embedder `FetchLater` throttle factories receive the initiating
+// `WebContents` and can synchronously cancel a request started via `SendNow()`.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       FetchLaterThrottleCancelsOnSendNow) {
+  WebContents* const expected_web_contents = web_contents();
+  bool throttle_created = false;
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [&](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            EXPECT_EQ(wc, expected_web_contents);
+            return base::BindLambdaForTesting([&]() {
+              throttle_created = true;
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
+                  /*deferring=*/false, /*canceling_before_start=*/true,
+                  /*canceling_before_redirect=*/false));
+              return ret;
+            });
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  renderer_loader_factory.SendNow();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_TRUE(throttle_created);
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that embedder `FetchLater` throttle factories cancel a deferred
+// request started upon renderer disconnection after `WebContents` is destroyed.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       FetchLaterThrottleCancelsAfterWebContentsDestroyed) {
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            EXPECT_TRUE(wc);
+            return base::BindRepeating([]() {
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
+                  /*deferring=*/false, /*canceling_before_start=*/true,
+                  /*canceling_before_redirect=*/false));
+              return ret;
+            });
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  DeleteContents();
+  renderer_loader_factory.reset_remote_fetch_later_loader();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that a `FetchLater` request whose `CreateLoader()` IPC arrives after
+// `WebContents` destruction still enforces the factory-bound throttle.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       FetchLaterThrottleCancelsCreatedAfterWebContentsDestroyed) {
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            return base::BindRepeating([]() {
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
+                  /*deferring=*/false, /*canceling_before_start=*/true,
+                  /*canceling_before_redirect=*/false));
+              return ret;
+            });
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  DeleteContents();
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  renderer_loader_factory.reset_remote_fetch_later_loader();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that dynamic rule updates made after `CreateLoader()` are observed
+// even when `WebContents` is destroyed before the request starts.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       FetchLaterThrottleAppliesDynamicRuleUpdateAfterWebContentsDestroyed) {
+  auto should_block = base::MakeRefCounted<base::RefCountedData<bool>>(false);
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [should_block](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            return base::BindRepeating(
+                [](scoped_refptr<base::RefCountedData<bool>> block_flag) {
+                  std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+                  if (block_flag->data) {
+                    ret.emplace_back(
+                        std::make_unique<ConfigurableURLLoaderThrottle>(
+                            /*deferring=*/false,
+                            /*canceling_before_start=*/true,
+                            /*canceling_before_redirect=*/false));
+                  }
+                  return ret;
+                },
+                should_block);
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // Tighten the policy after the loader was created, then destroy WebContents.
+  should_block->data = true;
+  DeleteContents();
+  renderer_loader_factory.reset_remote_fetch_later_loader();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+  EXPECT_EQ(loader_service().NumDisconnectedLoadersForTesting(), 0u);
+}
+
+// Verifies that an allowed `FetchLater` request reaches the network service
+// with modifications applied by the browser-side `FetchLater` throttle.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       FetchLaterThrottleAllowsAndModifiesRequest) {
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            return base::BindRepeating([]() {
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(
+                  std::make_unique<HeaderModifyingURLLoaderThrottle>(
+                      kTestResponseHeaderName, kTestResponseHeaderValue));
+              return ret;
+            });
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  renderer_loader_factory.SendNow();
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+
+  EXPECT_EQ(GetLastPendingRequest()->request.headers.GetHeader(
+                kTestResponseHeaderName),
+            kTestResponseHeaderValue);
+}
+
+class FetchLaterKeepAliveURLLoaderServiceRetryTest
+    : public FetchLaterKeepAliveURLLoaderServiceTest {
+ protected:
+  void SetUp() override {
+    feature_list().InitWithFeaturesAndParameters(
+        {{blink::features::kFetchLaterAPI, {}},
+         {blink::features::kKeepAliveInBrowserMigration,
+          {{"disconnected_loader_timeout_seconds",
+            base::NumberToString(
+                kDisconnectedLoaderTimeoutForTesting.InSeconds())}}},
+         {blink::features::kFetchRetry,
+          {{"max_retry_count", "2"},
+           {"min_retry_delta", "1s"},
+           {"min_retry_backoff", "1.0"},
+           {"max_retry_age", "1d"}}}},
+        {});
+    KeepAliveURLLoaderServiceTestBase::SetUp();
+  }
+};
+
+// Verifies that a `FetchLater` retry scheduled after `WebContents` destruction
+// still invokes the throttle factory and applies throttles to the retry.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceRetryTest,
+       FetchLaterThrottleAppliesOnRetryAfterWebContentsDestroyed) {
+  int throttle_calls = 0;
+  bool saw_retry_header = false;
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [&](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            return base::BindLambdaForTesting([&]() {
+              throttle_calls++;
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(
+                  std::make_unique<RetryHeaderCancelingURLLoaderThrottle>(
+                      &saw_retry_header));
+              return ret;
+            });
+          }));
+
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  auto request = CreateFetchLaterResourceRequest(GURL(kTestRequestUrl));
+  network::FetchRetryOptions retry_options;
+  retry_options.max_attempts = 1;
+  retry_options.initial_delay = base::Seconds(1);
+  retry_options.retry_after_unload = true;
+  request.fetch_retry_options = retry_options;
+
+  renderer_loader_factory.CreateLoader(request);
+  base::WeakPtr<KeepAliveURLLoader> loader =
+      loader_service().GetLoaderWithRequestIdForTesting(/*request_id=*/1);
+  ASSERT_TRUE(loader);
+
+  // Destroy the initiating WebContents, then open a replacement WebContents
+  // with the same NetworkIsolationKey before starting the deferred request so
+  // retry eligibility is satisfied while the original WebContents is gone.
+  DeleteContents();
+  SetContents(CreateTestWebContents());
+  test_web_contents()->NavigateAndCommit(GURL("https://example.com"));
+
+  // Disconnect the renderer loader and drain immediate UI tasks via
+  // NumPending() (without advancing MOCK_TIME).
+  renderer_loader_factory.reset_remote_fetch_later_loader();
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+  EXPECT_EQ(throttle_calls, 1);
+  ASSERT_TRUE(loader);
+
+  // Fail attempt 1 with a retryable error to trigger retry scheduling.
+  GetLastPendingRequest()->client->OnComplete(
+      network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED));
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 0);
+  ASSERT_TRUE(loader);
+  ASSERT_TRUE(loader->IsAttemptingRetry(/*include_failed_retry=*/false));
+
+  // Advance MOCK_TIME to the retry delay; attempt 2 must invoke the throttle
+  // factory, see the Retry-Attempts header, and synchronously cancel.
+  task_environment()->FastForwardBy(base::Seconds(1));
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  EXPECT_FALSE(loader);
+  EXPECT_EQ(throttle_calls, 2);
+  EXPECT_TRUE(saw_retry_header);
+  EXPECT_EQ(network_url_loader_factory().NumPending(), 0);
+}
+
+// Verifies that the default `CreateFetchLaterURLLoaderThrottleFactory()` does
+// not delegate to `CreateURLLoaderThrottles()`.
+TEST_F(FetchLaterKeepAliveURLLoaderServiceTest,
+       DefaultFetchLaterThrottleFactoryDoesNotCallNavigationThrottles) {
+  NavigationOnlyThrottleContentBrowserClient browser_client;
+  FakeRemoteFetchLaterLoaderFactory renderer_loader_factory;
+  BindFetchLaterLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoader(
+      CreateFetchLaterResourceRequest(GURL(kTestRequestUrl)));
+  renderer_loader_factory.SendNow();
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+
+  EXPECT_FALSE(browser_client.navigation_throttles_called());
+}
+
+// Verifies that regular keepalive factories do not run throttles from
+// `CreateFetchLaterURLLoaderThrottleFactory()` because non-`fetchLater()`
+// keepalive requests already run renderer-side throttles.
+TEST_F(KeepAliveURLLoaderServiceTest,
+       RegularKeepAliveFactoryDoesNotRunFetchLaterThrottles) {
+  bool throttle_created = false;
+  FetchLaterThrottleContentBrowserClient browser_client(
+      base::BindLambdaForTesting(
+          [&](WebContents* wc)
+              -> ContentBrowserClient::FetchLaterURLLoaderThrottleFactory {
+            return base::BindLambdaForTesting([&]() {
+              throttle_created = true;
+              std::vector<std::unique_ptr<blink::URLLoaderThrottle>> ret;
+              ret.emplace_back(std::make_unique<ConfigurableURLLoaderThrottle>(
+                  /*deferring=*/false, /*canceling_before_start=*/true,
+                  /*canceling_before_redirect=*/false));
+              return ret;
+            });
+          }));
+
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  renderer_loader_factory.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 1);
+
+  EXPECT_FALSE(throttle_created);
+}
 
 class KeepAliveURLLoaderServiceRetryTest
     : public KeepAliveURLLoaderServiceTestBase {
@@ -2426,6 +3629,162 @@ TEST_F(KeepAliveURLLoaderServiceRetryTest, NoResultWillBeRetriedOnDisconnect) {
   if (loader) {
     EXPECT_TRUE(loader->IsAttemptingRetry(/*include_failed_retry=*/false));
   }
+}
+
+TEST_F(KeepAliveURLLoaderServiceRetryTest,
+       ClearKeepAliveURLLoadersInactiveOnlyAbortsScheduledRetry) {
+  FakeRemoteURLLoaderFactory renderer_loader_factory_1;
+  MockReceiverURLLoaderClient renderer_loader_client_1;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory_1);
+
+  FakeRemoteURLLoaderFactory renderer_loader_factory_2;
+  MockReceiverURLLoaderClient renderer_loader_client_2;
+  renderer_loader_factory_1.Clone(
+      renderer_loader_factory_2.BindNewPipeAndPassReceiver());
+  renderer_loader_factory_1.FlushForTesting();
+
+  // Loader 1: active in-flight request (no retry).
+  renderer_loader_factory_1.CreateLoaderAndStart(
+      CreateResourceRequest(GURL(kTestRequestUrl)),
+      renderer_loader_client_1.BindNewPipeAndPassRemote());
+
+  // Loader 2: request with retry options that fails and waits to retry (so its
+  // network URLLoader is reset).
+  auto retry_request = CreateResourceRequest(GURL(kTestRequestUrl));
+  network::FetchRetryOptions options;
+  options.max_attempts = 3;
+  retry_request.fetch_retry_options = options;
+  renderer_loader_factory_2.CreateLoaderAndStart(
+      retry_request, renderer_loader_client_2.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 2u);
+
+  GetLastPendingRequest()->client->OnComplete(
+      network::URLLoaderCompletionStatus(net::ERR_NAME_NOT_RESOLVED));
+  GetLastPendingRequest()->client.FlushForTesting();
+  ASSERT_EQ(loader_service().NumLoadersAttemptingRetryForTesting(
+                /*include_failed_retry=*/false),
+            1u);
+
+  // Clearing only inactive loaders (`DATA_TYPE_AVOID_CLOSING_CONNECTIONS`) must
+  // abort the waiting-to-retry loader without aborting the active in-flight
+  // loader.
+  std::vector<base::UnguessableToken> cancelled_tokens =
+      loader_service().ClearKeepAliveURLLoaders(
+          base::NullCallback(), /*clear_active_loaders=*/false,
+          /*clear_inactive_loaders=*/true);
+  EXPECT_TRUE(cancelled_tokens.empty());
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+  EXPECT_EQ(loader_service().NumLoadersAttemptingRetryForTesting(
+                /*include_failed_retry=*/false),
+            0u);
+}
+
+namespace {
+
+class TokenKeepAliveBrowserClient : public ContentBrowserClient {
+ public:
+  base::ScopedClosureRunner AcquireFetchKeepAliveRequestHold(
+      BrowserContext&) override {
+    ++created_count_;
+    return base::ScopedClosureRunner(
+        base::BindLambdaForTesting([this]() { ++released_count_; }));
+  }
+
+  int created_count() const { return created_count_; }
+  int released_count() const { return released_count_; }
+
+ private:
+  int created_count_ = 0;
+  int released_count_ = 0;
+};
+
+}  // namespace
+
+TEST_F(KeepAliveURLLoaderServiceRetryTest,
+       FetchRetryReleasesKeepAliveTokenOnDisconnectTimeout) {
+  TokenKeepAliveBrowserClient browser_client;
+  ScopedContentBrowserClientSetting client_setting(&browser_client);
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  auto resource_request = CreateResourceRequest(GURL(kTestRequestUrl));
+  network::FetchRetryOptions options;
+  options.max_attempts = 10;
+  options.max_age = base::Days(1);
+  options.retry_after_unload = true;
+  resource_request.fetch_retry_options = options;
+
+  renderer_loader_factory.CreateLoaderAndStart(
+      resource_request, renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+  EXPECT_EQ(browser_client.created_count(), 1);
+  EXPECT_EQ(browser_client.released_count(), 0);
+
+  // Disconnect and fast forward past the disconnect timeout so the loader
+  // enters FetchRetry wait and releases the token early.
+  renderer_loader_client.ResetReceiver();
+  renderer_loader_factory.reset_remote_url_loader();
+  task_environment()->FastForwardBy(kDisconnectedLoaderTimeoutForTesting);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+  EXPECT_EQ(browser_client.released_count(), 1);
+
+  // Later destroying the loader must not run the token a second time.
+  loader_service().ClearKeepAliveURLLoaders(base::NullCallback(),
+                                            /*clear_active_loaders=*/false,
+                                            /*clear_inactive_loaders=*/true);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 0u);
+  EXPECT_EQ(browser_client.released_count(), 1);
+}
+
+// Verifies that `SetPriority()` is a safe no-op after a throttle synchronously
+// cancels a retry-enabled request and resets `url_loader_` while the loader
+// remains alive to delay the error notification.
+TEST_F(KeepAliveURLLoaderServiceRetryTest,
+       SetPriorityAfterSynchronousThrottleCancellation) {
+  SetConfigurableThrottleForTesting(/*deferring=*/false,
+                                    /*canceling_before_start=*/true,
+                                    /*canceling_before_redirect=*/false);
+
+  FakeRemoteURLLoaderFactory renderer_loader_factory;
+  MockReceiverURLLoaderClient renderer_loader_client;
+  BindKeepAliveURLLoaderFactory(renderer_loader_factory);
+
+  auto resource_request = CreateResourceRequest(GURL(kTestRequestUrl));
+  network::FetchRetryOptions options;
+  options.max_attempts = 1;
+  options.max_age = base::Seconds(10);
+  resource_request.fetch_retry_options = options;
+
+  // Throttle synchronously cancels before start with net::ERR_ABORTED, which
+  // resets `url_loader_` while keeping the loader alive until `max_age`.
+  renderer_loader_factory.CreateLoaderAndStart(
+      resource_request, renderer_loader_client.BindNewPipeAndPassRemote());
+  ASSERT_EQ(network_url_loader_factory().NumPending(), 0);
+  ASSERT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  base::WeakPtr<KeepAliveURLLoader> loader =
+      loader_service().GetLoaderWithRequestIdForTesting(
+          FakeRemoteURLLoaderFactory::kRequestId);
+  ASSERT_TRUE(loader);
+
+  // Forwarding SetPriority() over Mojo after `url_loader_.reset()` must not
+  // crash.
+  renderer_loader_factory.SetPriority(net::RequestPriority::LOW,
+                                      /*intra_priority_value=*/0);
+  ASSERT_TRUE(loader);
+  EXPECT_EQ(loader_service().NumLoadersForTesting(), 1u);
+
+  // After max_age, CancelWithStatusInternal() starts forwarding and renderer
+  // disconnection cleans up the loader.
+  task_environment()->FastForwardBy(options.max_age.value());
+  ASSERT_TRUE(loader);
+
+  renderer_loader_client.ResetReceiver();
+  renderer_loader_factory.reset_remote_url_loader();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return loader_service().NumLoadersForTesting() == 0u; }));
+  EXPECT_FALSE(loader);
 }
 
 }  // namespace content

@@ -7,6 +7,7 @@
 #include <optional>
 #include <vector>
 
+#include "base/i18n/language_tag.h"
 #include "base/test/mock_callback.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/values_test_util.h"
@@ -53,21 +54,22 @@
 #include "chrome/browser/ui/android/autofill/mock_autofill_message_controller.h"
 #include "chrome/browser/ui/android/tab_model/tab_model_list.h"
 #include "chrome/browser/ui/android/tab_model/tab_model_test_helper.h"
+#include "chrome/browser/ui/autofill/payments/chrome_payments_autofill_client_android.h"
 #include "components/autofill/core/browser/data_model/payments/bnpl_issuer.h"
-#include "components/autofill/core/browser/payments/android_bnpl_strategy.h"
 #include "components/autofill/core/browser/payments/autofill_save_card_ui_info.h"
 #include "components/autofill/core/browser/payments/bnpl_util.h"
+#include "components/autofill/core/browser/ui/payments/autofill_error_dialog_controller_impl.h"
 #include "components/feature_engagement/public/feature_constants.h"
 #include "components/feature_engagement/test/mock_tracker.h"
 #include "ui/android/window_android.h"
 #else  // !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/actions/chrome_action_id.h"
+#include "chrome/browser/ui/autofill/payments/chrome_payments_autofill_client_desktop.h"
 #include "chrome/browser/ui/autofill/payments/omnibox_autofill_page_action_controller.h"
 #include "chrome/browser/ui/autofill/payments/save_card_bubble_controller_impl.h"
 #include "chrome/browser/ui/page_action/test_support/mock_page_action_controller.h"
 #include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/browser/ui/ui_features.h"  // nogncheck
-#include "components/autofill/core/browser/payments/desktop_bnpl_strategy.h"
 #include "components/tabs/public/mock_tab_interface.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
 #endif                                      // BUILDFLAG(IS_ANDROID)
@@ -79,6 +81,7 @@ using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
 using ::testing::Field;
+using ::testing::IsNull;
 using ::testing::Matcher;
 using ::testing::Ne;
 using ::testing::NotNull;
@@ -751,10 +754,11 @@ TEST_F(ChromePaymentsAutofillClientTest, ShowTouchToFillBnplIssuers) {
               ShowBnplIssuers(ElementsAre(EqualsBnplIssuerContext(
                                   issuer_context[0].issuer.issuer_id(),
                                   issuer_context[0].eligibility)),
-                              /*app_locale=*/"en-US", _, _));
+                              /*app_locale=*/
+                              base::i18n::GetKnownLanguageTag("en-US"), _, _));
 
   chrome_payments_client()->ShowTouchToFillBnplIssuers(
-      issuer_context, /*app_locale=*/"en-US",
+      issuer_context, /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
       /*selected_issuer_callback=*/base::DoNothing(),
       /*cancel_callback=*/base::DoNothing());
 }
@@ -763,7 +767,8 @@ TEST_F(ChromePaymentsAutofillClientTest, OnPurchaseAmountExtracted) {
   MockTouchToFillPaymentMethodController* ttf_payment_method_controller =
       InjectMockTouchToFillPaymentMethodController();
   std::optional<int64_t> extracted_amount = 12345;
-  std::optional<std::string> app_locale = "en-US";
+  std::optional<base::i18n::LanguageTag> app_locale =
+      base::i18n::GetKnownLanguageTag("en-US");
   const std::vector<payments::BnplIssuerContext> issuer_context = {
       payments::BnplIssuerContext(
           test::GetTestLinkedBnplIssuer(),
@@ -783,6 +788,57 @@ TEST_F(ChromePaymentsAutofillClientTest, OnPurchaseAmountExtracted) {
       /*is_amount_supported_by_any_issuer=*/true, app_locale,
       /*selected_issuer_callback=*/base::DoNothing(),
       /*cancel_callback=*/base::DoNothing());
+}
+
+TEST_F(ChromePaymentsAutofillClientTest, ShowTouchToFillBnplTos) {
+  MockTouchToFillPaymentMethodController* ttf_payment_method_controller =
+      InjectMockTouchToFillPaymentMethodController();
+  payments::BnplTosModel bnpl_tos_model;
+  bnpl_tos_model.issuer = test::GetTestUnlinkedBnplIssuer();
+
+  EXPECT_CALL(*ttf_payment_method_controller,
+              ShowBnplIssuerTos(bnpl_tos_model, _, _))
+      .WillOnce(Return(true));
+
+  EXPECT_TRUE(chrome_payments_client()->ShowTouchToFillBnplTos(
+      bnpl_tos_model, /*accept_callback=*/base::DoNothing(),
+      /*cancel_callback=*/base::DoNothing()));
+}
+
+TEST_F(ChromePaymentsAutofillClientTest, ShowTouchToFillProgress) {
+  MockTouchToFillPaymentMethodController* ttf_payment_method_controller =
+      InjectMockTouchToFillPaymentMethodController();
+
+  EXPECT_CALL(*ttf_payment_method_controller, ShowProgressScreen(IsNull(), _))
+      .WillOnce(Return(true));
+
+  EXPECT_TRUE(chrome_payments_client()->ShowTouchToFillProgress(
+      /*cancel_callback=*/base::DoNothing()));
+}
+
+TEST_F(ChromePaymentsAutofillClientTest, ShowTouchToFillError) {
+  MockTouchToFillPaymentMethodController* ttf_payment_method_controller =
+      InjectMockTouchToFillPaymentMethodController();
+  AutofillErrorDialogContext context =
+      AutofillErrorDialogContext::WithBnplPermanentOrTemporaryError(
+          /*is_permanent_error=*/true);
+  AutofillErrorDialogControllerImpl error_dialog_controller(context);
+
+  EXPECT_CALL(*ttf_payment_method_controller,
+              ShowErrorScreen(IsNull(), error_dialog_controller.GetTitle(),
+                              error_dialog_controller.GetDescription()))
+      .WillOnce(Return(true));
+
+  EXPECT_TRUE(chrome_payments_client()->ShowTouchToFillError(context));
+}
+
+TEST_F(ChromePaymentsAutofillClientTest, SetTouchToFillVisible) {
+  MockTouchToFillPaymentMethodController* ttf_payment_method_controller =
+      InjectMockTouchToFillPaymentMethodController();
+
+  EXPECT_CALL(*ttf_payment_method_controller, SetVisible(false));
+
+  chrome_payments_client()->SetTouchToFillVisible(false);
 }
 
 #else   // !BUILDFLAG(IS_ANDROID)
@@ -896,18 +952,6 @@ TEST_F(ChromePaymentsAutofillClientTest, GetWalletReminderNoticeManager) {
             chrome_payments_client()->GetWalletReminderNoticeManager());
 }
 
-// Test that Payments Churned Users UI delegate is created and returned
-// correctly.
-TEST_F(ChromePaymentsAutofillClientTest, GetPaymentsChurnedUsersUiDelegate) {
-  payments::PaymentsChurnedUsersUiDelegate* ui_delegate =
-      chrome_payments_client()->GetPaymentsChurnedUsersUiDelegate();
-  ASSERT_NE(ui_delegate, nullptr);
-
-  // Test that the same instance is returned on subsequent calls.
-  EXPECT_EQ(ui_delegate,
-            chrome_payments_client()->GetPaymentsChurnedUsersUiDelegate());
-}
-
 // Test that `DisablePaymentsAutofill` correctly disables the client's support
 // for autofill payment methods.
 TEST_F(ChromePaymentsAutofillClientTest, DisablePaymentsAutofill) {
@@ -935,44 +979,18 @@ TEST_F(ChromePaymentsAutofillClientTest,
 }
 
 #if BUILDFLAG(IS_ANDROID)
-class ChromePaymentsAutofillClientWalletBrandingTest
-    : public ChromePaymentsAutofillClientTest,
-      public testing::WithParamInterface<bool> {
- public:
-  ChromePaymentsAutofillClientWalletBrandingTest() {
-    if (IsWalletBrandingEnabled()) {
-      feature_list_.InitAndEnableFeature(
-          features::kAutofillEnableWalletBranding);
-    } else {
-      feature_list_.InitAndDisableFeature(
-          features::kAutofillEnableWalletBranding);
-    }
-  }
-
-  bool IsWalletBrandingEnabled() { return GetParam(); }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-INSTANTIATE_TEST_SUITE_P(,
-                         ChromePaymentsAutofillClientWalletBrandingTest,
-                         testing::Bool());
-
 // Verify that the prompt to upload save a user's card without CVC is shown in a
 // bottom sheet.
-TEST_P(ChromePaymentsAutofillClientWalletBrandingTest,
+TEST_F(ChromePaymentsAutofillClientTest,
        ShowSaveCreditCardToCloud_CardSaveTypeIsOnlyCard_RequestsBottomSheet) {
   MockAutofillSaveCardBottomSheetBridge* bottom_sheet_bridge =
       InjectMockAutofillSaveCardBottomSheetBridge();
 
   std::u16string expected_description;
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-  expected_description = IsWalletBrandingEnabled()
-                             ? u"To pay faster next time, save your card and "
-                               u"billing address in Google Wallet"
-                             : u"To pay faster next time, save your card and "
-                               u"billing address in your Google Account";
+  expected_description =
+      u"To pay faster next time, save your card and billing address in Google "
+      u"Wallet";
 #endif
 
   // Verify that `AutofillSaveCardUiInfo` has the correct attributes
@@ -995,18 +1013,16 @@ TEST_P(ChromePaymentsAutofillClientWalletBrandingTest,
 
 // Verify that the prompt to upload save a user's card with CVC is shown in a
 // bottom sheet.
-TEST_P(ChromePaymentsAutofillClientWalletBrandingTest,
+TEST_F(ChromePaymentsAutofillClientTest,
        ShowSaveCreditCardToCloud_CardSaveTypeIsWithCvc_RequestsBottomSheet) {
   MockAutofillSaveCardBottomSheetBridge* bottom_sheet_bridge =
       InjectMockAutofillSaveCardBottomSheetBridge();
 
   std::u16string expected_description;
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-  expected_description = IsWalletBrandingEnabled()
-                             ? u"Pay faster when your card is saved. Card "
-                               u"details are encrypted in Google Wallet."
-                             : u"Pay faster when your card is saved. Card "
-                               u"details are encrypted in your Google Account.";
+  expected_description =
+      u"Pay faster when your card is saved. Card details are encrypted in "
+      u"Google Wallet.";
 #endif
 
   // Verify that `AutofillSaveCardUiInfo` has the correct attributes
@@ -1125,12 +1141,20 @@ TEST_F(ChromePaymentsAutofillClientOmniboxTest, HideOmniboxAutofillChip) {
 
 #endif  // !BUILDFLAG(IS_ANDROID)
 
+#if BUILDFLAG(IS_ANDROID)
+using PlatformChromePaymentsAutofillClient =
+    payments::ChromePaymentsAutofillClientAndroid;
+#else
+using PlatformChromePaymentsAutofillClient =
+    payments::ChromePaymentsAutofillClientDesktop;
+#endif
+
 class TestPaymentsAutofillClientForWebContentsDestruction
-    : public payments::ChromePaymentsAutofillClient {
+    : public PlatformChromePaymentsAutofillClient {
  public:
   explicit TestPaymentsAutofillClientForWebContentsDestruction(
       ContentAutofillClient* client)
-      : payments::ChromePaymentsAutofillClient(client) {}
+      : PlatformChromePaymentsAutofillClient(client) {}
 
   void ClearWebContentsForTesting() { Observe(nullptr); }
 };

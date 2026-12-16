@@ -108,10 +108,11 @@ class GridLanesLayoutAlgorithmTest : public BaseLayoutAlgorithmTest {
     return VirtualItemData(index).resolved_span;
   }
 
-  Vector<LayoutUnit> GetMaxPositionsForAllTracks(
+  Vector<LayoutUnit> ComputeMaxPositionsForAllSpans(
       const GridLanesRunningPositions& running_positions,
       wtf_size_t span_size) {
-    return running_positions.GetMaxPositionsForAllTracks(span_size);
+    return Vector<LayoutUnit>(
+        running_positions.ComputeMaxPositionsForAllSpans(span_size));
   }
 
   GridLanesRunningPositions InitializeGridLanesRunningPositions(
@@ -229,6 +230,21 @@ class GridLanesLayoutAlgorithmTest : public BaseLayoutAlgorithmTest {
         grid_lanes->GetPhysicalFragment(0)->GetBreakToken();
     CHECK(break_token);
     return To<GridLanesBreakTokenData>(break_token->TokenData())->grid_lanes;
+  }
+
+  LayoutUnit OffsetInStitchedContainer(const BlockNode& node,
+                                       const BlockBreakToken* break_token) {
+    ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), kIndefiniteSize),
+        /*stretch_inline_size_if_auto=*/true,
+        /*is_new_formatting_context=*/true);
+    FragmentGeometry fragment_geometry =
+        CalculateInitialFragmentGeometry(space, node, break_token);
+    LayoutAlgorithmParams params(node, fragment_geometry, space);
+    params.fragmentation.break_token = break_token;
+    GridLanesLayoutAlgorithm algorithm(params);
+    return algorithm.OffsetInStitchedContainer();
   }
 
   const GridLayoutTrackCollection& TrackCollection() {
@@ -1531,18 +1547,17 @@ TEST_F(GridLanesLayoutAlgorithmTest, GetFirstEligibleLine) {
   EXPECT_EQ(max_position, LayoutUnit(3));
 }
 
-TEST_F(GridLanesLayoutAlgorithmTest, GetMaxPositionsForAllTracks) {
+TEST_F(GridLanesLayoutAlgorithmTest, ComputeMaxPositionsForAllSpans) {
   auto running_positions = InitializeGridLanesRunningPositions(
       {LayoutUnit(2.0), LayoutUnit(3.0), LayoutUnit(3.5), LayoutUnit(2.5)},
       /*tie_threshold=*/LayoutUnit());
 
-  EXPECT_EQ(GetMaxPositionsForAllTracks(running_positions, /*span_size=*/2),
-            Vector<LayoutUnit>({LayoutUnit(3), LayoutUnit(3.5), LayoutUnit(3.5),
-                                LayoutUnit(3.5)}));
-  EXPECT_EQ(GetMaxPositionsForAllTracks(running_positions, /*span_size=*/4),
-            Vector<LayoutUnit>({LayoutUnit(3.5), LayoutUnit(3.5),
-                                LayoutUnit(3.5), LayoutUnit(3.5)}));
-  EXPECT_EQ(GetMaxPositionsForAllTracks(running_positions, /*span_size=*/1),
+  EXPECT_EQ(
+      ComputeMaxPositionsForAllSpans(running_positions, /*span_size=*/2),
+      Vector<LayoutUnit>({LayoutUnit(3), LayoutUnit(3.5), LayoutUnit(3.5)}));
+  EXPECT_EQ(ComputeMaxPositionsForAllSpans(running_positions, /*span_size=*/4),
+            Vector<LayoutUnit>({LayoutUnit(3.5)}));
+  EXPECT_EQ(ComputeMaxPositionsForAllSpans(running_positions, /*span_size=*/1),
             Vector<LayoutUnit>({LayoutUnit(2.0), LayoutUnit(3.0),
                                 LayoutUnit(3.5), LayoutUnit(2.5)}));
 }
@@ -4461,6 +4476,36 @@ TEST_F(GridLanesLayoutAlgorithmTest,
             LogicalOffset());
   EXPECT_EQ(grid_lanes[1].item_data[1]->PlacementData().offset,
             (LogicalOffset{LayoutUnit(100), LayoutUnit(20)}));
+}
+
+TEST_F(GridLanesLayoutAlgorithmTest,
+       ClonedBoxDecorationSaturatedConsumedBlockSize) {
+  SetBodyInnerHTML(R"HTML(
+    <div style="columns: 3; column-fill: auto; column-gap: 0;
+        width: 300px; height: 20000000px;">
+      <div id="grid-lanes" style="display: grid-lanes;
+          grid-template-columns: 100px; border: 10px solid;
+          box-decoration-break: clone;">
+        <div style="height: 20000000px;"></div>
+        <div style="height: 20000000px;"></div>
+        <div style="height: 100px;"></div>
+      </div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  LayoutBox* box = GetLayoutBoxByElementId("grid-lanes");
+  ASSERT_GE(box->PhysicalFragmentCount(), 3u);
+  const BlockBreakToken* break_token =
+      box->GetPhysicalFragment(1)->GetBreakToken();
+  ASSERT_TRUE(break_token);
+  ASSERT_EQ(break_token->ConsumedBlockSize(), LayoutUnit::Max());
+
+  // When ConsumedBlockSize() has saturated to LayoutUnit::Max(),
+  // OffsetInStitchedContainer() must remain saturated rather than subtracting
+  // preceding cloned box decorations.
+  EXPECT_EQ(OffsetInStitchedContainer(BlockNode(box), break_token),
+            LayoutUnit::Max());
 }
 
 }  // namespace blink

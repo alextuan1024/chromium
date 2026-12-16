@@ -8,7 +8,6 @@
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_constants.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/grid/grid_constants.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/pinned_tabs/pinned_tabs_constants.h"
@@ -90,7 +89,7 @@ void DragDropCellInPinnedView(NSString* cell_identifier) {
       [src_element coordinateWithNormalizedOffset:CGVectorMake(0.5, 0.5)];
 
   XCUICoordinate* end_point = nil;
-  if ([ChromeEarlGrey isChromeNextEnabled] && ![ChromeEarlGrey isIPadIdiom]) {
+  if ([ChromeEarlGrey isAppBarLayout]) {
     XCUIElement* dst_element = GetElementMatchingIdentifier(
         app, kAppBarNewTabButtonIdentifier, XCUIElementTypeButton);
     end_point =
@@ -177,15 +176,6 @@ void AssertPinnedCellMovedToRegularGrid(unsigned int pinned_index,
 @end
 
 @implementation PinnedTabsDragDropTestCase
-
-- (AppLaunchConfiguration)appConfigurationForTestCase {
-  AppLaunchConfiguration config = [super appConfigurationForTestCase];
-  // TODO(crbug.com/514608938): Fix test for Chrome Next.
-  if ([self isRunningTest:@selector(testDragRegularTabInPinnedView)]) {
-    config.features_enabled.push_back(kChromeNextIa);
-  }
-  return config;
-}
 
 // Checks that the Pinned Tabs feature is disabled on iPad.
 - (void)testDragRegularTabOniPad {

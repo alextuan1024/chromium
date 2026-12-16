@@ -142,7 +142,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "swarming": {
           "dimensions": {
@@ -1828,6 +1830,12 @@
         "module_scheme": "single",
         "name": "blink_lint",
         "script": "blink_lint_expectations.py"
+      },
+      {
+        "module_name": "check_network_annotations",
+        "module_scheme": "single",
+        "name": "check_network_annotations",
+        "script": "check_network_annotations.py"
       },
       {
         "args": [

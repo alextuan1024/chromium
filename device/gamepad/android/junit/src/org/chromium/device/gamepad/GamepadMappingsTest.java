@@ -28,7 +28,10 @@ import java.util.BitSet;
 
 /** Verify no regressions in gamepad mappings. */
 @RunWith(BaseRobolectricTestRunner.class)
-@EnableFeatures(DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_AXES)
+@EnableFeatures({
+    DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_AXES,
+    DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_BUTTONS
+})
 public class GamepadMappingsTest {
     private static final float ERROR_TOLERANCE = 0.000001f;
 
@@ -799,6 +802,129 @@ public class GamepadMappingsTest {
 
     @Test
     @Feature({"Gamepad"})
+    public void testUnknownGamepadMappingsWithExtraButtonsC() {
+        // Harmonix Rock Band drum controller (VID:PID 1bad:0005) reports BUTTON_C for the red pad
+        // and BUTTON_R1 for the shared flag. Without the extra-buttons path, BUTTON_C would
+        // never reach the Gamepad API because no canonical mapping reads it.
+        int[] axes = new int[] {MotionEvent.AXIS_X, MotionEvent.AXIS_Y};
+        BitSet buttons = new BitSet();
+        buttons.set(KeyEvent.KEYCODE_BUTTON_A);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_B);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_C);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_X);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Y);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_R1);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_MODE);
+
+        GamepadMappings mappings = GamepadMappings.getUnknownGamepadMappings(axes, buttons);
+        Assert.assertEquals(CanonicalButtonIndex.COUNT + 1, mappings.getButtonsLength());
+
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                mRawButtons[KeyEvent.KEYCODE_BUTTON_C],
+                mMappedButtons[CanonicalButtonIndex.COUNT],
+                ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    public void testUnknownGamepadMappingsWithExtraButtonsCAndZ() {
+        int[] axes = new int[] {MotionEvent.AXIS_X, MotionEvent.AXIS_Y};
+        BitSet buttons = new BitSet();
+        buttons.set(KeyEvent.KEYCODE_BUTTON_A);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_B);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_C);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_X);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Y);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Z);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_MODE);
+
+        GamepadMappings mappings = GamepadMappings.getUnknownGamepadMappings(axes, buttons);
+        Assert.assertEquals(CanonicalButtonIndex.COUNT + 2, mappings.getButtonsLength());
+
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                mRawButtons[KeyEvent.KEYCODE_BUTTON_C],
+                mMappedButtons[CanonicalButtonIndex.COUNT],
+                ERROR_TOLERANCE);
+        Assert.assertEquals(
+                mRawButtons[KeyEvent.KEYCODE_BUTTON_Z],
+                mMappedButtons[CanonicalButtonIndex.COUNT + 1],
+                ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    public void testUnknownGamepadMappingsWithExtraButtonsNoMeta() {
+        // Without a META button but with extra buttons, the exposed length still reserves
+        // the META slot so extras occupy contiguous indices starting at
+        // CanonicalButtonIndex.COUNT.
+        int[] axes = new int[] {MotionEvent.AXIS_X, MotionEvent.AXIS_Y};
+        BitSet buttons = new BitSet();
+        buttons.set(KeyEvent.KEYCODE_BUTTON_A);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_B);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_C);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_X);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Y);
+
+        GamepadMappings mappings = GamepadMappings.getUnknownGamepadMappings(axes, buttons);
+        Assert.assertEquals(CanonicalButtonIndex.COUNT + 1, mappings.getButtonsLength());
+
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                mRawButtons[KeyEvent.KEYCODE_BUTTON_C],
+                mMappedButtons[CanonicalButtonIndex.COUNT],
+                ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    public void testUnknownGamepadMappingsWithExtraButtonsZOnly() {
+        // A device that reports BUTTON_Z but no BUTTON_C still exposes its extra button
+        // at CanonicalButtonIndex.COUNT (extras are compacted).
+        int[] axes = new int[] {MotionEvent.AXIS_X, MotionEvent.AXIS_Y};
+        BitSet buttons = new BitSet();
+        buttons.set(KeyEvent.KEYCODE_BUTTON_A);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_B);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_X);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Y);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Z);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_MODE);
+
+        GamepadMappings mappings = GamepadMappings.getUnknownGamepadMappings(axes, buttons);
+        Assert.assertEquals(CanonicalButtonIndex.COUNT + 1, mappings.getButtonsLength());
+
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                mRawButtons[KeyEvent.KEYCODE_BUTTON_Z],
+                mMappedButtons[CanonicalButtonIndex.COUNT],
+                ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    @DisableFeatures(DeviceFeatureList.ANDROID_UNKNOWN_GAMEPAD_EXTRA_BUTTONS)
+    public void testUnknownGamepadMappingsWithExtraButtonsLegacy() {
+        // With AndroidUnknownGamepadExtraButtons disabled, BUTTON_C and BUTTON_Z are
+        // collected but never surfaced to the Gamepad API. Pass a COUNT-sized output array
+        // matching GamepadDevice's dynamic sizing to verify no out-of-bounds writes.
+        int[] axes = new int[] {MotionEvent.AXIS_X, MotionEvent.AXIS_Y};
+        BitSet buttons = new BitSet();
+        buttons.set(KeyEvent.KEYCODE_BUTTON_A);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_B);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_C);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_Z);
+        buttons.set(KeyEvent.KEYCODE_BUTTON_MODE);
+
+        GamepadMappings mappings = GamepadMappings.getUnknownGamepadMappings(axes, buttons);
+        Assert.assertEquals(CanonicalButtonIndex.COUNT, mappings.getButtonsLength());
+
+        float[] tightMappedButtons = new float[CanonicalButtonIndex.COUNT];
+        mappings.mapToStandardGamepad(mMappedAxes, tightMappedButtons, mRawAxes, mRawButtons);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
     public void testStadiaControllerMappings() {
         int[] axes = {
             MotionEvent.AXIS_X,
@@ -1053,6 +1179,64 @@ public class GamepadMappingsTest {
                 mMappedAxes[CanonicalAxisIndex.LEFT_STICK_Y],
                 mRawAxes[MotionEvent.AXIS_Y],
                 ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    public void testXboxOneS2016FirmwareResetStateClearsTriggerLatches() {
+        GamepadMappings mappings =
+                GamepadMappings.getMappings(
+                        GamepadMappings.MICROSOFT_VENDOR_ID,
+                        GamepadMappings.XBOX_ONE_S_2016_FIRMWARE_PRODUCT_ID,
+                        new int[0]);
+        Assert.assertNotNull(mappings);
+
+        mRawAxes[MotionEvent.AXIS_Z] = 1.0f;
+        mRawAxes[MotionEvent.AXIS_RZ] = 1.0f;
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                1.0f, mMappedButtons[CanonicalButtonIndex.LEFT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(
+                1.0f, mMappedButtons[CanonicalButtonIndex.RIGHT_TRIGGER], ERROR_TOLERANCE);
+
+        Arrays.fill(mRawAxes, 0);
+        mappings.resetState(mRawAxes, mRawButtons);
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                0.0f, mMappedButtons[CanonicalButtonIndex.LEFT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(
+                0.0f, mMappedButtons[CanonicalButtonIndex.RIGHT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.LEFT_STICK_X], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.LEFT_STICK_Y], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.RIGHT_STICK_X], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.RIGHT_STICK_Y], ERROR_TOLERANCE);
+    }
+
+    @Test
+    @Feature({"Gamepad"})
+    public void testPs4Ps5ResetStateIdlesTriggersAtZero() {
+        GamepadMappings.Ps4Ps5GamepadMappings mappings =
+                new GamepadMappings.Ps4Ps5GamepadMappings();
+
+        mRawAxes[MotionEvent.AXIS_RX] = 1.0f;
+        mRawAxes[MotionEvent.AXIS_RY] = 1.0f;
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                1.0f, mMappedButtons[CanonicalButtonIndex.LEFT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(
+                1.0f, mMappedButtons[CanonicalButtonIndex.RIGHT_TRIGGER], ERROR_TOLERANCE);
+
+        Arrays.fill(mRawAxes, 0);
+        mappings.resetState(mRawAxes, mRawButtons);
+        mappings.mapToStandardGamepad(mMappedAxes, mMappedButtons, mRawAxes, mRawButtons);
+        Assert.assertEquals(
+                0.0f, mMappedButtons[CanonicalButtonIndex.LEFT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(
+                0.0f, mMappedButtons[CanonicalButtonIndex.RIGHT_TRIGGER], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.LEFT_STICK_X], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.LEFT_STICK_Y], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.RIGHT_STICK_X], ERROR_TOLERANCE);
+        Assert.assertEquals(0.0f, mMappedAxes[CanonicalAxisIndex.RIGHT_STICK_Y], ERROR_TOLERANCE);
     }
 
     private void assertMappedRXAndRYAxesToRightStick() {

@@ -5,19 +5,24 @@
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
+#include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "build/build_config.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/enterprise_policy_checker.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ttc/core/features.h"
 #include "chrome/browser/ttc/core/session_controller.h"
 #include "chrome/browser/ttc/core/session_controller_impl.h"
+#include "chrome/browser/ttc/core/session_journal_impl.h"
 #include "chrome/browser/ttc/core/states.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service_factory.h"
 #include "chrome/test/base/testing_profile.h"
@@ -25,12 +30,13 @@
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/ttc/app/public/conversation.h"
 #include "components/ttc/app/public/error_codes.h"
-#include "components/ttc/app/public/tab_context_info.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "components/ttc/app/public/tool_types.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/shell_dialogs/fake_select_file_dialog.h"
 
 namespace ttc {
 
@@ -51,12 +57,11 @@ class FakeConversation : public Conversation {
     }
   }
   void SendTextInput(const std::string& text) override {}
-  void SendContextUpdate(
-      const TabContextInfo& tab,
-      const optimization_guide::proto::AnnotatedPageContent& apc) override {}
+  void SendContextUpdate(PageContextUpdate update) override {}
   void OnPageContextInvalidated() override {}
   void SetMicMuted(bool muted) override {}
   void SetHotlAudioSink(HotlAudioSinkCallback sink) override {}
+  void SetAudioCaptureTap(AudioCaptureTapCallback tap) override {}
   SessionJournal& GetJournal() override {
     return session_controller_->GetJournal();
   }
@@ -130,13 +135,50 @@ TEST_F(TtcKeyedServiceUnitTest, MicMuteNeedsLiveSession) {
   EXPECT_FALSE(service_->IsMicMuted());
 }
 
+TEST_F(TtcKeyedServiceUnitTest, SavingDebugTraceNeedsInMemoryJournal) {
+  EXPECT_FALSE(service_->CanSaveActiveSessionDebugTrace());
+  // No-op without a session.
+  service_->SaveActiveSessionDebugTrace();
+
+  // Nor with a session that doesn't keep its journal in memory.
+  ASSERT_FALSE(SessionJournalImpl::IsInMemoryJournalEnabled());
+  service_->StartSession();
+  EXPECT_FALSE(service_->CanSaveActiveSessionDebugTrace());
+}
+
+// The in-memory journal can get enabled after the service is created, e.g. on
+// Android, where dogfood clients are only known once the accounts are.
+TEST_F(TtcKeyedServiceUnitTest, SavesDebugTraceOnceInMemoryJournalEnabled) {
+  bool dialog_opened = false;
+  ui::FakeSelectFileDialog::ScopedFactory factory;
+  factory.SetOpenCallback(
+      base::BindLambdaForTesting([&] { dialog_opened = true; }));
+  base::test::ScopedFeatureList in_memory_journal(kTtcInMemoryJournal);
+
+  service_->StartSession();
+  ASSERT_TRUE(service_->CanSaveActiveSessionDebugTrace());
+  service_->SaveActiveSessionDebugTrace();
+  EXPECT_TRUE(dialog_opened);
+
+  service_->EndSession();
+}
+
 TEST_F(TtcKeyedServiceUnitTest, StartSession) {
   EXPECT_FALSE(service_->is_session_active());
   service_->StartSession();
   EXPECT_TRUE(service_->is_session_active());
 }
 
-TEST_F(TtcKeyedServiceUnitTest, StartSessionFailsIfAlreadyStarted) {
+// TODO(crbug.com/584598112): Death tests under threaded BrowserTaskEnvironment
+// are flaky on Android.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_StartSessionFailsIfAlreadyStarted \
+  DISABLED_StartSessionFailsIfAlreadyStarted
+#else
+#define MAYBE_StartSessionFailsIfAlreadyStarted \
+  StartSessionFailsIfAlreadyStarted
+#endif
+TEST_F(TtcKeyedServiceUnitTest, MAYBE_StartSessionFailsIfAlreadyStarted) {
   service_->StartSession();
   EXPECT_DEATH_IF_SUPPORTED(service_->StartSession(), "");
   EXPECT_TRUE(service_->is_session_active());
@@ -184,7 +226,7 @@ TEST_F(TtcKeyedServiceUnitTest, EndSessionAsyncEndsSession) {
       [&]() { return service_->session_controller() == nullptr; }));
 }
 
-TEST_F(TtcKeyedServiceUnitTest, FatalErrorEndsSession) {
+TEST_F(TtcKeyedServiceUnitTest, ErrorEndsSession) {
   service_->StartSession();
   SessionController* controller = service_->session_controller();
   ASSERT_NE(controller, nullptr);
@@ -206,7 +248,9 @@ TEST_F(TtcKeyedServiceUnitTest, TabToolWithoutTrackedContentsFails) {
   base::test::TestFuture<ToolResponse> future;
   ToolRequest tool_request;
   tool_request.name = "reload_page";
-  controller->ProcessToolCall(tool_request, future.GetCallback());
+  std::vector<PendingToolCall> batch;
+  batch.emplace_back(std::move(tool_request), future.GetCallback());
+  controller->ProcessToolCallBatch(std::move(batch));
 
   ToolResponse response = future.Take();
   ASSERT_FALSE(response.Ok());

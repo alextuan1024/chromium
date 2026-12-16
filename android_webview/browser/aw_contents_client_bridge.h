@@ -18,6 +18,7 @@
 #include "content/public/browser/javascript_dialog_manager.h"
 #include "content/public/browser/web_contents.h"
 #include "net/http/http_response_headers.h"
+#include "services/device/public/mojom/screen_orientation_lock_types.mojom-shared.h"
 
 class GURL;
 
@@ -131,6 +132,12 @@ class AwContentsClientBridge {
   void OnReceivedHttpError(const AwWebResourceRequest& request,
                            std::unique_ptr<HttpErrorInfo> error_info);
 
+  // Screen orientation lock delegation to the embedder's AwContentsClient.
+  bool IsScreenOrientationLockSupported() const;
+  bool LockScreenOrientation(
+      device::mojom::ScreenOrientationLockType requested_orientation);
+  void UnlockScreenOrientation();
+
   // This should be called from IO thread.
   static std::unique_ptr<HttpErrorInfo> ExtractHttpErrorInfo(
       const net::HttpResponseHeaders* response_headers);
@@ -140,7 +147,7 @@ class AwContentsClientBridge {
   void ProvideClientCertificateResponse(
       JNIEnv* env,
       int32_t request_id,
-      const base::android::JavaRef<jobjectArray>& encoded_chain_ref,
+      const std::optional<std::vector<std::string>>& encoded_chain_strings,
       const base::android::JavaRef<jobject>& private_key_ref);
   void ConfirmJsResult(int id, std::optional<std::u16string> prompt);
   void CancelJsResult(int id);

@@ -346,6 +346,7 @@ if (_is_default_toolchain) {
       "java/src/org/chromium/android_webview/AwSettings.java",
       "java/src/org/chromium/android_webview/AwSupportLibIsomorphic.java",
       "java/src/org/chromium/android_webview/AwThreadUtils.java",
+      "java/src/org/chromium/android_webview/AwTopInsetsController.java",
       "java/src/org/chromium/android_webview/AwTracingController.java",
       "java/src/org/chromium/android_webview/AwViewAndroidDelegate.java",
       "java/src/org/chromium/android_webview/AwViewMethods.java",
@@ -421,16 +422,13 @@ if (_is_default_toolchain) {
       "java/src/org/chromium/android_webview/http_headers/AwHeaderInterceptorStore.java",
       "java/src/org/chromium/android_webview/media_integrity/AwMediaIntegrityServiceFactory.java",
       "java/src/org/chromium/android_webview/media_integrity/AwMediaIntegrityServiceImpl.java",
-      "java/src/org/chromium/android_webview/metrics/AndroidMetricsLogConsumer.java",
       "java/src/org/chromium/android_webview/metrics/AndroidMetricsLogUploader.java",
-      "java/src/org/chromium/android_webview/metrics/AwMetricsLogUploader.java",
+      "java/src/org/chromium/android_webview/metrics/AndroidXSyntheticTrials.java",
+      "java/src/org/chromium/android_webview/metrics/AwCacheQuotaMetrics.java",
       "java/src/org/chromium/android_webview/metrics/AwMetricsServiceClient.java",
-      "java/src/org/chromium/android_webview/metrics/AwMetricsUtils.java",
       "java/src/org/chromium/android_webview/metrics/AwNonembeddedUmaReplayer.java",
       "java/src/org/chromium/android_webview/metrics/AwOriginVisitLogger.java",
       "java/src/org/chromium/android_webview/metrics/AwSiteVisitLogger.java",
-      "java/src/org/chromium/android_webview/metrics/HistogramsAllowlist.java",
-      "java/src/org/chromium/android_webview/metrics/MetricsFilteringDecorator.java",
       "java/src/org/chromium/android_webview/metrics/NonembeddedMetricsCollector.java",
       "java/src/org/chromium/android_webview/metrics/TrackExitReasons.java",
       "java/src/org/chromium/android_webview/payments/AwPaymentRequestFactory.java",
@@ -464,7 +462,6 @@ if (_is_default_toolchain) {
       ":common_variations_java",
       ":crash_client_java",
       ":resources",
-      "//android_webview/proto:aw_variations_seed_proto_java",
       "//android_webview/proto:metrics_bridge_records_proto_java",
       "//base:base_java",
       "//base:content_uri_utils_java",
@@ -475,7 +472,6 @@ if (_is_default_toolchain) {
       "//cc/mojom:android_mojo_bindings_java",
       "//components/android_autofill/browser:java",
       "//components/autofill/android:autofill_java",
-      "//components/background_task_scheduler:background_task_scheduler_task_ids_java",
       "//components/content_capture/android:java",
       "//components/crash/android:java",
       "//components/embedder_support/android:application_java",
@@ -493,7 +489,6 @@ if (_is_default_toolchain) {
       "//components/payments/content/android:full_java",
       "//components/payments/content/android:minimal_java",
       "//components/payments/content/android:service_impl_java",
-      "//components/payments/content/android:service_java",
       "//components/payments/mojom:mojom_java",
       "//components/policy/android:policy_java",
       "//components/safe_browsing/android:safe_browsing_java",
@@ -504,19 +499,17 @@ if (_is_default_toolchain) {
       "//components/url_formatter/android:url_formatter_java",
       "//components/variations:variations_java",
       "//components/variations/android:variations_java",
-      "//components/viz:viz_java",
       "//components/viz/service:service_java",
       "//components/webauthn/android:java",
       "//components/zoom/android:java",
       "//content/public/android:content_java",
       "//content/public/android:content_java_resources",
-      "//content/public/common:common_java",
       "//device/gamepad:java",
       "//mojo/public/java:bindings_java",
       "//mojo/public/java:system_java",
       "//mojo/public/java/system:system_impl_java",
       "//net/android:net_java",
-      "//services/network/public/mojom:mojom_java",
+      "//services/device/public/mojom:mojom_java",
       "//services/network/public/mojom:url_loader_base_java",
       "//services/service_manager/public/java:service_manager_java",
       "//third_party/android_deps:com_google_code_findbugs_jsr305_java",
@@ -524,11 +517,9 @@ if (_is_default_toolchain) {
       "//third_party/androidx:androidx_activity_activity_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/androidx:androidx_core_core_java",
-      "//third_party/blink/public:blink_headers_java",
       "//third_party/blink/public/mojom:android_mojo_bindings_java",
       "//third_party/blink/public/mojom:authenticator_mojo_bindings_java",
       "//third_party/jni_zero:jni_zero_java",
-      "//third_party/metrics_proto:metrics_proto_java",
       "//ui/accessibility:ax_base_java",
       "//ui/android:ui_no_recycler_view_java",
       "//url:gurl_java",
@@ -676,7 +667,6 @@ if (_is_default_toolchain) {
       "//services/tracing/public:features_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/blink/public/common:common_java",
-      "//third_party/blink/renderer/platform/scheduler:blink_scheduler_java",
       "//third_party/jni_zero:jni_zero_java",
       "//ui/accessibility:accessibility_features_java",
       "//ui/android:ui_android_features_java",
@@ -700,7 +690,6 @@ if (_is_default_toolchain) {
       "java/src/org/chromium/android_webview/common/services/ICrashReceiverService.aidl",
       "java/src/org/chromium/android_webview/common/services/IDeveloperUiService.aidl",
       "java/src/org/chromium/android_webview/common/services/IMetricsBridgeService.aidl",
-      "java/src/org/chromium/android_webview/common/services/IMetricsUploadService.aidl",
       "java/src/org/chromium/android_webview/common/services/INetLogService.aidl",
       "java/src/org/chromium/android_webview/common/services/ISafeModeService.aidl",
       "java/src/org/chromium/android_webview/common/services/IVariationsSeedServer.aidl",
@@ -854,6 +843,7 @@ if (_is_default_toolchain) {
       "java/res/layout/aw_context_menu_fullscreen_container.xml",
       "java/res/layout/aw_context_menu_header.xml",
       "java/res/layout/aw_context_menu_row.xml",
+      "java/res/values/dimens.xml",
     ]
     deps = [ ":strings_grd" ]
   }
@@ -1124,10 +1114,10 @@ declare_args() {
         webview_orderfile_path = ""
       } else if (current_cpu == "arm64" || current_cpu == "x64") {
         webview_orderfile_path =
-            "//android_webview/tools/orderfiles/arm64/orderfile.arm64.out"
+            "//android_webview/orderfiles/arm64/orderfile.arm64.out"
       } else if (current_cpu == "arm" || current_cpu == "x86") {
         webview_orderfile_path =
-            "//android_webview/tools/orderfiles/arm/orderfile.arm.out"
+            "//android_webview/orderfiles/arm/orderfile.arm.out"
       }
     }
   }
@@ -1149,9 +1139,9 @@ config("webview_orderfile_config") {
     # GN-analyze recognizes them as dependencies when the version gets rolled.
     if (current_cpu == "arm64" || current_cpu == "x64") {
       inputs +=
-          [ "//android_webview/tools/android-webview-arm64.orderfile.txt" ]
+          [ "//android_webview/build/android-webview-arm64.orderfile.txt" ]
     } else if (current_cpu == "arm" || current_cpu == "x86") {
-      inputs += [ "//android_webview/tools/android-webview-arm.orderfile.txt" ]
+      inputs += [ "//android_webview/build/android-webview-arm.orderfile.txt" ]
     }
   }
 }

@@ -9,7 +9,7 @@
 #include "base/test/bind.h"
 #include "base/test/gtest_util.h"
 #include "base/test/metrics/histogram_tester.h"
-#include "build/branding_buildflags.h"
+#include "base/test/run_until.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/profiles/profile.h"
@@ -37,6 +37,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/side_panel/side_panel_coordinator.h"
 #include "chrome/browser/ui/views/side_panel/side_panel_resize_area.h"
+#include "chrome/browser/ui/views/side_panel/side_panel_zoom_helper.h"
 #include "chrome/browser/ui/views/toolbar/pinned_action_test_accessor.h"
 #include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
@@ -44,19 +45,23 @@
 #include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
 #include "chrome/common/read_anything/read_anything.mojom.h"
 #include "chrome/common/webui_url_constants.h"
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
-#include "chrome/test/base/scoped_channel_override.h"
-#endif
+#include "chrome/test/base/interactive_test_utils.h"
 #include "chrome/test/interaction/interaction_test_util_browser.h"
 #include "chrome/test/interaction/interactive_browser_test.h"
 #include "chrome/test/interaction/tracked_element_webcontents.h"
 #include "chrome/test/interaction/webcontents_interaction_test_util.h"
 #include "chrome/test/user_education/interactive_feature_promo_test.h"
-#include "components/enterprise/isolated_mode/isolated_mode_features.h"
+#include "components/enterprise/isolated_mode/scoped_isolated_mode_override_for_testing.h"
 #include "components/feature_engagement/public/feature_constants.h"
 #include "components/prefs/pref_service.h"
 #include "components/reading_list/core/reading_list_entry.h"
+#include "components/zoom/zoom_controller.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
+#include "content/public/test/browser_test_utils.h"
+#include "net/test/embedded_test_server/embedded_test_server.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/actions/actions.h"
@@ -82,6 +87,8 @@
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_tracker.h"
+#include "ui/views/view_utils.h"
 #include "url/gurl.h"
 
 class SidePanelInteractiveTest : public InteractiveBrowserTest {
@@ -338,8 +345,7 @@ class PinnedSidePanelInteractiveTest : public InteractiveFeaturePromoTest {
           browser()->GetProfile()->GetPrefs()->SetInteger(
               prefs::kAccessibilityReadAnythingLastOpenedPresentationState,
               static_cast<int>(
-                  read_anything::mojom::ReadAnythingPresentationState::
-                      kInSidePanel));
+                  read_anything::mojom::ReadAnythingWebUiOwner::kSidePanel));
           chrome::ExecuteCommandWithContext(
               browser(), IDC_SHOW_READING_MODE,
               actions::ActionInvocationContext::Builder()
@@ -498,19 +504,9 @@ IN_PROC_BROWSER_TEST_F(PinnedSidePanelInteractiveTest,
 
 class SidePanelEnterpriseIsolatedModeTest
     : public PinnedSidePanelInteractiveTest {
- public:
-  void SetUpCommandLine(base::CommandLine* command_line) override {
-    PinnedSidePanelInteractiveTest::SetUpCommandLine(command_line);
-    command_line->AppendSwitch(
-        enterprise_isolated_mode::switches::
-            kForceEnterpriseIsolatedModeReplacesIncognito);
-  }
-
  private:
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
-  chrome::ScopedChannelOverride channel_override_{
-      chrome::ScopedChannelOverride::Channel::kDev};
-#endif
+  enterprise_isolated_mode::ScopedIsolatedModeOverrideForTesting
+      scoped_isolated_mode_;
 };
 
 IN_PROC_BROWSER_TEST_F(SidePanelEnterpriseIsolatedModeTest,
@@ -925,4 +921,251 @@ IN_PROC_BROWSER_TEST_F(PinnedSidePanelInteractiveTest,
 
       // Verify it is no longer pinned and is removed from the toolbar.
       CheckActionPinnedToToolbar(kActionSidePanelShowReadingList, false));
+}
+
+IN_PROC_BROWSER_TEST_F(SidePanelInteractiveTest, GetAccessiblePanes) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSidePanelReadyIndicatorId);
+  SidePanel* side_panel =
+      BrowserView::GetBrowserViewForBrowser(browser())->side_panel();
+  ASSERT_NE(side_panel, nullptr);
+  ASSERT_FALSE(side_panel->GetVisible());
+
+  // When hidden/closed with an empty content parent, falls back to `this`.
+  std::vector<views::View*> panes;
+  side_panel->GetAccessiblePanes(&panes);
+  EXPECT_THAT(panes, testing::ElementsAre(side_panel));
+
+  views::View sub_pane_1;
+  views::View sub_pane_2;
+
+  RunTestSequence(
+      RegisterAndShowBasicSidePanel(kSidePanelReadyIndicatorId), Do([&]() {
+        ASSERT_TRUE(side_panel->GetVisible());
+        ASSERT_FALSE(side_panel->GetContentParentView()->children().empty());
+        views::View* content_view =
+            side_panel->GetContentParentView()->children()[0];
+
+        // Without an accessible-panes callback, falls back to `side_panel`.
+        panes.clear();
+        side_panel->GetAccessiblePanes(&panes);
+        EXPECT_THAT(panes, testing::ElementsAre(side_panel));
+
+        // Returning an empty sub-pane list also falls back to `side_panel`.
+        SidePanel::SetAccessiblePanesCallback(
+            content_view,
+            base::BindRepeating(
+                []() -> std::vector<views::View*> { return {}; }));
+        panes.clear();
+        side_panel->GetAccessiblePanes(&panes);
+        EXPECT_THAT(panes, testing::ElementsAre(side_panel));
+
+        // Custom sub-panes are only supported for headerless entries.
+        side_panel->RemoveHeaderView();
+
+        // With custom sub-panes, visible `resize_area_` precedes `sub_panes`.
+        SidePanel::SetAccessiblePanesCallback(
+            content_view,
+            base::BindLambdaForTesting([&]() -> std::vector<views::View*> {
+              return {&sub_pane_1, &sub_pane_2};
+            }));
+        panes.clear();
+        side_panel->GetAccessiblePanes(&panes);
+        EXPECT_THAT(panes,
+                    testing::ElementsAre(side_panel->resize_area_for_testing(),
+                                         &sub_pane_1, &sub_pane_2));
+
+        // Hidden `resize_area_` is omitted.
+        side_panel->resize_area_for_testing()->SetVisible(false);
+        panes.clear();
+        side_panel->GetAccessiblePanes(&panes);
+        EXPECT_THAT(panes, testing::ElementsAre(&sub_pane_1, &sub_pane_2));
+        side_panel->resize_area_for_testing()->SetVisible(true);
+
+        // Clearing the callback restores the default `side_panel` fallback and
+        // releases references to stack-local sub-panes.
+        SidePanel::SetAccessiblePanesCallback(content_view, {});
+        panes.clear();
+        side_panel->GetAccessiblePanes(&panes);
+        EXPECT_THAT(panes, testing::ElementsAre(side_panel));
+      }));
+}
+
+// Shows a side panel entry whose content is a `views::WebView` tagged with
+// `kSidePanelZoomableWebViewKey`, hosting `WebContents` owned by the test.
+class SidePanelZoomInteractiveTest : public SidePanelInteractiveTest {
+ public:
+  void SetUpOnMainThread() override {
+    SidePanelInteractiveTest::SetUpOnMainThread();
+    ASSERT_TRUE(embedded_test_server()->Start());
+    ASSERT_TRUE(ui_test_utils::BringBrowserWindowToFront(browser()));
+    panel_contents_ = CreateZoomableContents();
+
+    auto* const registry =
+        SidePanelRegistry::From(browser()->GetActiveTabInterface());
+    registry->Deregister(
+        SidePanelEntry::Key(SidePanelEntry::Id::kCustomizeChrome));
+    registry->Register(std::make_unique<SidePanelEntry>(
+        SidePanelEntry::Key(SidePanelEntry::Id::kCustomizeChrome),
+        base::BindRepeating(
+            &SidePanelZoomInteractiveTest::CreateZoomableContent,
+            base::Unretained(this)),
+        /*default_content_width_callback=*/base::NullCallback()));
+  }
+
+  void TearDownOnMainThread() override {
+    panel_contents_.reset();
+    SidePanelInteractiveTest::TearDownOnMainThread();
+  }
+
+  // Creates `WebContents` that the zoom commands can act on.
+  std::unique_ptr<content::WebContents> CreateZoomableContents() {
+    std::unique_ptr<content::WebContents> contents =
+        content::WebContents::Create(
+            content::WebContents::CreateParams(browser()->GetProfile()));
+    zoom::ZoomController::CreateForWebContents(contents.get());
+    EXPECT_TRUE(content::NavigateToURL(
+        contents.get(), embedded_test_server()->GetURL("/title1.html")));
+    return contents;
+  }
+
+  // Shows the zoomable entry and waits for the zoom commands to target its
+  // focused `WebContents`.
+  void ShowAndFocusZoomableEntry() {
+    side_panel_ui()->Show(SidePanelEntry::Id::kCustomizeChrome);
+    // The `views::WebView` can only take focus once the side panel hosts it.
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return side_panel_ui()->IsSidePanelEntryShowing(
+                 SidePanelEntry::Key(SidePanelEntry::Id::kCustomizeChrome)) &&
+             zoomable_web_view() && zoomable_web_view()->GetWidget();
+    }));
+    zoomable_web_view()->RequestFocus();
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return side_panel_ui()->GetFocusedZoomableContents() ==
+             zoomable_web_view()->web_contents();
+    }));
+  }
+
+  SidePanelUI* side_panel_ui() { return SidePanelUI::From(browser()); }
+
+  SidePanel* side_panel() {
+    return BrowserView::GetBrowserViewForBrowser(browser())->side_panel();
+  }
+
+  views::WebView* zoomable_web_view() {
+    return views::AsViewClass<views::WebView>(web_view_tracker_.view());
+  }
+
+  content::WebContents* panel_contents() { return panel_contents_.get(); }
+
+  content::WebContents* tab_contents() {
+    return browser()->tab_strip_model()->GetActiveWebContents();
+  }
+
+ private:
+  std::unique_ptr<views::View> CreateZoomableContent(SidePanelEntryScope&) {
+    auto web_view = std::make_unique<views::WebView>(browser()->GetProfile());
+    web_view->SetProperty(kSidePanelZoomableWebViewKey, true);
+    web_view->SetWebContents(panel_contents_.get());
+    web_view_tracker_.SetView(web_view.get());
+    return web_view;
+  }
+
+  std::unique_ptr<content::WebContents> panel_contents_;
+  views::ViewTracker web_view_tracker_;
+};
+
+// The zoom commands stop acting on a zoomable entry once another entry replaces
+// it or the side panel is closed, and act on the active tab again.
+IN_PROC_BROWSER_TEST_F(SidePanelZoomInteractiveTest,
+                       ZoomCommandsStopTargetingReplacedOrClosedEntry) {
+  auto* const panel_zoom =
+      zoom::ZoomController::FromWebContents(panel_contents());
+  auto* const tab_zoom = zoom::ZoomController::FromWebContents(tab_contents());
+  ASSERT_TRUE(panel_zoom);
+  ASSERT_TRUE(tab_zoom);
+  ASSERT_TRUE(tab_zoom->IsAtDefaultZoom());
+
+  ShowAndFocusZoomableEntry();
+  EXPECT_EQ(panel_contents(), chrome::GetZoomTargetWebContents(browser()));
+  double panel_zoom_level = panel_zoom->GetZoomLevel();
+  chrome::ExecuteCommand(browser(), IDC_ZOOM_PLUS);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return panel_zoom->GetZoomLevel() > panel_zoom_level; }));
+  EXPECT_TRUE(tab_zoom->IsAtDefaultZoom());
+  panel_zoom_level = panel_zoom->GetZoomLevel();
+
+  // An entry that is not zoomable replaces the zoomable entry.
+  side_panel_ui()->Show(SidePanelEntry::Id::kBookmarks);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return side_panel_ui()->IsSidePanelEntryShowing(
+        SidePanelEntry::Key(SidePanelEntry::Id::kBookmarks));
+  }));
+  EXPECT_FALSE(side_panel_ui()->GetFocusedZoomableContents());
+  EXPECT_EQ(tab_contents(), chrome::GetZoomTargetWebContents(browser()));
+  double tab_zoom_level = tab_zoom->GetZoomLevel();
+  chrome::ExecuteCommand(browser(), IDC_ZOOM_PLUS);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return tab_zoom->GetZoomLevel() > tab_zoom_level; }));
+  EXPECT_EQ(panel_zoom_level, panel_zoom->GetZoomLevel());
+  tab_zoom_level = tab_zoom->GetZoomLevel();
+
+  // The side panel is closed while the zoomable entry has focus.
+  ShowAndFocusZoomableEntry();
+  EXPECT_EQ(panel_contents(), chrome::GetZoomTargetWebContents(browser()));
+  side_panel_ui()->Close();
+  EXPECT_FALSE(side_panel_ui()->GetFocusedZoomableContents());
+  EXPECT_EQ(tab_contents(), chrome::GetZoomTargetWebContents(browser()));
+  chrome::ExecuteCommand(browser(), IDC_ZOOM_PLUS);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return tab_zoom->GetZoomLevel() > tab_zoom_level; }));
+  EXPECT_EQ(panel_zoom_level, panel_zoom->GetZoomLevel());
+}
+
+// The entry keeps showing while the side panel animates closed. The zoom
+// commands do not target it then, even if its `WebContents` have focus.
+IN_PROC_BROWSER_TEST_F(SidePanelZoomInteractiveTest,
+                       ZoomCommandsDoNotTargetClosingSidePanel) {
+  auto enable_rich_animation =
+      gfx::AnimationTestApi::SetRichAnimationRenderMode(
+          gfx::Animation::RichAnimationRenderMode::FORCE_ENABLED);
+  ShowAndFocusZoomableEntry();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return side_panel()->state() == SidePanel::State::kOpen; }));
+
+  side_panel_ui()->Close();
+  ASSERT_EQ(side_panel()->state(), SidePanel::State::kClosing);
+  // Closing may move focus out of the side panel, so move it back in.
+  zoomable_web_view()->RequestFocus();
+  ASSERT_TRUE(panel_contents()->GetRenderWidgetHostView()->HasFocus());
+  ASSERT_EQ(side_panel()->state(), SidePanel::State::kClosing);
+  EXPECT_FALSE(side_panel_ui()->GetFocusedZoomableContents());
+  EXPECT_EQ(tab_contents(), chrome::GetZoomTargetWebContents(browser()));
+
+  // Showing the entry again cancels the close, so the zoom commands target the
+  // side panel again.
+  side_panel_ui()->Show(SidePanelEntry::Id::kCustomizeChrome);
+  ASSERT_NE(side_panel()->state(), SidePanel::State::kClosing);
+  EXPECT_EQ(panel_contents(), side_panel_ui()->GetFocusedZoomableContents());
+}
+
+// The zoom commands follow the `WebContents` that the zoomable `views::WebView`
+// hosts when they are swapped or destroyed while the entry is showing.
+IN_PROC_BROWSER_TEST_F(SidePanelZoomInteractiveTest,
+                       ZoomCommandsFollowSwappedWebContents) {
+  ShowAndFocusZoomableEntry();
+  ASSERT_EQ(panel_contents(), side_panel_ui()->GetFocusedZoomableContents());
+
+  std::unique_ptr<content::WebContents> other_contents =
+      CreateZoomableContents();
+  zoomable_web_view()->SetWebContents(other_contents.get());
+  zoomable_web_view()->RequestFocus();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return side_panel_ui()->GetFocusedZoomableContents() ==
+           other_contents.get();
+  }));
+  EXPECT_EQ(other_contents.get(), chrome::GetZoomTargetWebContents(browser()));
+
+  other_contents.reset();
+  EXPECT_FALSE(side_panel_ui()->GetFocusedZoomableContents());
+  EXPECT_EQ(tab_contents(), chrome::GetZoomTargetWebContents(browser()));
 }

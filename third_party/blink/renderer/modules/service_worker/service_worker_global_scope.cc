@@ -44,6 +44,7 @@
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/time/default_tick_clock.h"
 #include "base/time/time.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "net/base/net_errors.h"
@@ -52,6 +53,7 @@
 #include "services/network/public/mojom/cross_origin_embedder_policy.mojom.h"
 #include "services/network/public/mojom/url_loader_factory.mojom-blink.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/service_worker/service_worker_types.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
 #include "third_party/blink/public/mojom/notifications/notification.mojom-blink.h"
 #include "third_party/blink/public/mojom/push_messaging/push_messaging.mojom-blink.h"
@@ -81,7 +83,6 @@
 #include "third_party/blink/renderer/core/inspector/console_message.h"
 #include "third_party/blink/renderer/core/inspector/request_debug_header_scope.h"
 #include "third_party/blink/renderer/core/inspector/worker_inspector_controller.h"
-#include "third_party/blink/renderer/core/inspector/worker_thread_debugger.h"
 #include "third_party/blink/renderer/core/loader/threadable_loader.h"
 #include "third_party/blink/renderer/core/loader/worker_resource_timing_notifier_impl.h"
 #include "third_party/blink/renderer/core/messaging/blink_transferable_message.h"
@@ -149,6 +150,7 @@
 #include "third_party/blink/renderer/platform/loader/fetch/resource_request.h"
 #include "third_party/blink/renderer/platform/loader/fetch/unique_identifier.h"
 #include "third_party/blink/renderer/platform/network/content_security_policy_response_headers.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
 #include "third_party/blink/renderer/platform/weborigin/security_policy.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
@@ -257,7 +259,8 @@ ServiceWorkerGlobalScope::ServiceWorkerGlobalScope(
       interface_registry_(interface_registry),
       installed_scripts_manager_(std::move(installed_scripts_manager)),
       cache_storage_remote_(std::move(cache_storage_remote)),
-      token_(service_worker_token) {
+      token_(service_worker_token),
+      popup_capability_tick_clock_(base::DefaultTickClock::GetInstance()) {
   // Create the event queue. At this point its timer is not started. It will be
   // started by DidEvaluateScript().
   //
@@ -395,8 +398,6 @@ void ServiceWorkerGlobalScope::DidEvaluateScript() {
   if (number_of_fetch_handlers > 1) {
     UseCounter::Count(this, WebFeature::kMultipleFetchHandlersInServiceWorker);
   }
-  base::UmaHistogramCounts1000("ServiceWorker.NumberOfRegisteredFetchHandlers",
-                               number_of_fetch_handlers);
   event_queue_->Start();
 }
 
@@ -882,15 +883,6 @@ ServiceWorkerGlobalScope::CreateWorkerScriptCachedMetadataHandler(
       this, script_url, std::move(meta_data), std::move(encoding));
 }
 
-void ServiceWorkerGlobalScope::ExceptionThrown(
-    ErrorEvent* event,
-    SanitizeScriptErrors sanitize_script_errors) {
-  WorkerGlobalScope::ExceptionThrown(event, sanitize_script_errors);
-  if (WorkerThreadDebugger* debugger =
-          WorkerThreadDebugger::From(GetThread()->GetIsolate())) {
-    debugger->ExceptionThrown(GetThread(), event);
-  }
-}
 void ServiceWorkerGlobalScope::CountCacheStorageInstalledScript(
     uint64_t script_size,
     uint64_t script_metadata_size) {
@@ -1522,6 +1514,20 @@ void ServiceWorkerGlobalScope::AbortCallbackForFetchEvent(
   fetch_event_callbacks_.erase(event_callback_iter);
 }
 
+template <typename MapType>
+void ServiceWorkerGlobalScope::AbortCallbackForWindowInteractionEvent(
+    MapType ServiceWorkerGlobalScope::* map_member,
+    int event_id,
+    mojom::blink::ServiceWorkerEventStatus status) {
+  MapType& map = this->*map_member;
+  auto iter = map.find(event_id);
+  CHECK(iter != map.end());
+  auto callback = std::move(iter->value);
+  map.erase(iter);
+  std::move(callback).Run(status);
+  RevokeWindowInteractionGrant(event_id);
+}
+
 void ServiceWorkerGlobalScope::StartFetchEvent(
     mojom::blink::DispatchFetchEventParamsPtr params,
     base::WeakPtr<CrossOriginResourcePolicyChecker> corp_checker,
@@ -1893,7 +1899,11 @@ void ServiceWorkerGlobalScope::DispatchBackgroundFetchClickEvent(
       event_id,
       BindOnce(&ServiceWorkerGlobalScope::StartBackgroundFetchClickEvent,
                WrapWeakPersistent(this), std::move(registration)),
-      CreateAbortCallback(&background_fetch_click_event_callbacks_),
+      blink::BindOnce(
+          &ServiceWorkerGlobalScope::AbortCallbackForWindowInteractionEvent<
+              decltype(background_fetch_click_event_callbacks_)>,
+          WrapWeakPersistent(this),
+          &ServiceWorkerGlobalScope::background_fetch_click_event_callbacks_),
       std::nullopt);
 }
 
@@ -2072,7 +2082,12 @@ void ServiceWorkerGlobalScope::DispatchNotificationClickEvent(
       BindOnce(&ServiceWorkerGlobalScope::StartNotificationClickEvent,
                WrapWeakPersistent(this), notification_id,
                std::move(notification_data), action_index, reply),
-      CreateAbortCallback(&notification_click_event_callbacks_), std::nullopt);
+      blink::BindOnce(
+          &ServiceWorkerGlobalScope::AbortCallbackForWindowInteractionEvent<
+              decltype(notification_click_event_callbacks_)>,
+          WrapWeakPersistent(this),
+          &ServiceWorkerGlobalScope::notification_click_event_callbacks_),
+      std::nullopt);
 }
 
 void ServiceWorkerGlobalScope::StartNotificationClickEvent(
@@ -2410,7 +2425,12 @@ void ServiceWorkerGlobalScope::DispatchPaymentRequestEvent(
       BindOnce(&ServiceWorkerGlobalScope::StartPaymentRequestEvent,
                WrapWeakPersistent(this), std::move(event_data),
                std::move(response_callback)),
-      CreateAbortCallback(&payment_request_event_callbacks_), std::nullopt);
+      blink::BindOnce(
+          &ServiceWorkerGlobalScope::AbortCallbackForWindowInteractionEvent<
+              decltype(payment_request_event_callbacks_)>,
+          WrapWeakPersistent(this),
+          &ServiceWorkerGlobalScope::payment_request_event_callbacks_),
+      std::nullopt);
 }
 
 void ServiceWorkerGlobalScope::StartPaymentRequestEvent(
@@ -2820,9 +2840,8 @@ bool ServiceWorkerGlobalScope::RaceNetworkRequestInfo::IsValid() const {
 
 void ServiceWorkerGlobalScope::RaceNetworkRequestInfo::HandleDisconnected() {
   is_disconnected_ = true;
-  if (url_loader_factory_remote_.is_bound()) {
-    url_loader_factory_remote_.reset();
-  }
+  pending_url_loader_factory_.reset();
+  url_loader_factory_remote_.reset();
 }
 
 std::optional<mojo::PendingRemote<network::mojom::blink::URLLoaderFactory>>
@@ -2927,11 +2946,16 @@ void ServiceWorkerGlobalScope::RemoveItemFromRaceNetworkRequests(
   // If `fetch_event_id` is still present in `fetch_event_ids_to_token_map_`,
   // `FindRaceNetworkRequestURLLoaderFactory` was never called for this fetch
   // event (i.e. `fetch(event.request)` was not initiated). Clean up the unused
-  // `kNotInitiated` entry to prevent memory leaks.
+  // `kNotInitiated` entry to prevent memory leaks, and explicitly reset its
+  // Mojo remote so the browser sees disconnection immediately without waiting
+  // for Oilpan GC.
   if (const String token_to_remove =
           fetch_event_ids_to_token_map_.Take(fetch_event_id);
       !token_to_remove.empty()) {
-    race_network_requests_.erase(token_to_remove);
+    if (RaceNetworkRequestInfo* info =
+            race_network_requests_.Take(token_to_remove)) {
+      info->HandleDisconnected();
+    }
     race_network_request_loader_states_.erase(token_to_remove);
   }
 }
@@ -2945,16 +2969,98 @@ void ServiceWorkerGlobalScope::OnRaceNetworkRequestDisconnected(
   }
 }
 
-void ServiceWorkerGlobalScope::AllowPopupCapabilityDelegation() {
-  popup_capability_token_.Activate();
+void ServiceWorkerGlobalScope::AllowWindowInteractionGrant(
+    int event_id,
+    WindowInteractionKind kind) {
+  if (!RuntimeEnabledFeatures::CapabilityDelegationPopupEnabled(this)) {
+    return;
+  }
+  const std::optional<base::TimeTicks> popup_expiry =
+      kind == WindowInteractionKind::kNotificationClick
+          ? std::make_optional(popup_capability_tick_clock_->NowTicks() +
+                               kPopupCapabilityDelegationLifespan)
+          : std::nullopt;
+  window_interaction_grants_.emplace_back(event_id, kind, popup_expiry);
+}
+
+void ServiceWorkerGlobalScope::RevokeWindowInteractionGrant(int event_id) {
+  EraseIf(window_interaction_grants_,
+          [event_id](const WindowInteractionGrant& grant) {
+            return grant.event_id == event_id;
+          });
+}
+
+void ServiceWorkerGlobalScope::MarkNotificationClickOpenWindowExpired(
+    int event_id) {
+  for (WindowInteractionGrant& grant : window_interaction_grants_) {
+    if (grant.event_id == event_id) {
+      grant.open_window_expired = true;
+    }
+  }
 }
 
 bool ServiceWorkerGlobalScope::ConsumePopupCapabilityDelegation() {
-  return popup_capability_token_.ConsumeIfActive();
+  const base::TimeTicks now = popup_capability_tick_clock_->NowTicks();
+  // Pooled FIFO consumption across overlapping `notificationclick` grants.
+  for (WindowInteractionGrant& grant : window_interaction_grants_) {
+    if (grant.kind == WindowInteractionKind::kNotificationClick &&
+        !grant.consumed && grant.popup_expiry && now <= *grant.popup_expiry) {
+      grant.consumed = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool ServiceWorkerGlobalScope::IsPopupCapabilityDelegationAllowed() const {
-  return popup_capability_token_.IsActive();
+  const base::TimeTicks now = popup_capability_tick_clock_->NowTicks();
+  return std::ranges::any_of(
+      window_interaction_grants_, [now](const WindowInteractionGrant& grant) {
+        return grant.kind == WindowInteractionKind::kNotificationClick &&
+               !grant.consumed && grant.popup_expiry &&
+               now <= *grant.popup_expiry;
+      });
+}
+
+bool ServiceWorkerGlobalScope::ConsumeEarliestWindowInteraction(
+    WindowInteractionKind kind) {
+  for (WindowInteractionGrant& grant : window_interaction_grants_) {
+    if (grant.kind == kind && !grant.consumed && !grant.open_window_expired) {
+      grant.consumed = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ServiceWorkerGlobalScope::ConsumeWindowInteractionForOpenWindow() {
+  if (!RuntimeEnabledFeatures::CapabilityDelegationPopupEnabled(this)) {
+    return true;
+  }
+  // Consume least-capable to most-specialized so `clients.openWindow()` avoids
+  // starving overlapping `paymentrequest` or `notificationclick` capabilities.
+  // Intentionally ignores the 5-second popup expiry so `clients.openWindow()`
+  // preserves its existing 10-second allowance on `notificationclick`.
+  return ConsumeEarliestWindowInteraction(
+             WindowInteractionKind::kBackgroundFetchClick) ||
+         ConsumeEarliestWindowInteraction(
+             WindowInteractionKind::kPaymentRequest) ||
+         ConsumeEarliestWindowInteraction(
+             WindowInteractionKind::kNotificationClick);
+}
+
+bool ServiceWorkerGlobalScope::ConsumePaymentRequestForOpenWindow() {
+  if (!RuntimeEnabledFeatures::CapabilityDelegationPopupEnabled(this)) {
+    return true;
+  }
+  return ConsumeEarliestWindowInteraction(
+      WindowInteractionKind::kPaymentRequest);
+}
+
+void ServiceWorkerGlobalScope::SetPopupCapabilityTickClockForTesting(
+    const base::TickClock* tick_clock) {
+  CHECK(tick_clock);
+  popup_capability_tick_clock_ = tick_clock;
 }
 
 }  // namespace blink

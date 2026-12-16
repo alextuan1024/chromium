@@ -59,8 +59,8 @@
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/wtf/atomic_operations.h"
-#include "third_party/blink/renderer/platform/wtf/math_extras.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
+#include "v8/include/v8-isolate.h"
 
 namespace blink {
 
@@ -80,16 +80,18 @@ static std::unique_ptr<IDBKey> CreateIDBKeyFromSimpleValue(
     ExceptionState& exception_state) {
   DCHECK(!value->IsArray());
 
-  if (value->IsNumber() && !std::isnan(value.As<v8::Number>()->Value()))
+  if (value->IsNumber()) {
     return IDBKey::CreateNumber(value.As<v8::Number>()->Value());
+  }
 
   if (value->IsString()) {
     SCOPED_CRASH_KEY_NUMBER("CreateIDBKey", "String",
                             value.As<v8::String>()->Length());
     return IDBKey::CreateString(ToCoreString(isolate, value.As<v8::String>()));
   }
-  if (value->IsDate() && !std::isnan(value.As<v8::Date>()->ValueOf()))
+  if (value->IsDate()) {
     return IDBKey::CreateDate(value.As<v8::Date>()->ValueOf());
+  }
 
   if (value->IsArrayBuffer()) {
     DOMArrayBuffer* buffer = NativeValueTraits<DOMArrayBuffer>::NativeValue(
@@ -602,7 +604,8 @@ bool InjectV8KeyIntoV8Value(v8::Isolate* isolate,
   // For an object o = {} which should have keypath 'a.b.c' and key k, this
   // populates o to be {a:{b:{}}}. This is only applied to deserialized
   // values, so we can assume that there are no getters/setters on the
-  // object itself (though there might be on the prototype chain).
+  // object itself (though there might be on the prototype chain, so Set() is
+  // avoided below).
   //
   // Previous versions of this code assumed that the deserialized value meets
   // the constraints checked by the serialization validation code. For example,
@@ -624,6 +627,11 @@ bool InjectV8KeyIntoV8Value(v8::Isolate* isolate,
   // injection required by the object store. The simplest example is writing
   // numbers or booleans to an object store with an auto-incrementing primary
   // keys.
+
+  // As explained above, JS cannot normally run; enforce that even under v8 heap
+  // corruption.
+  v8::Isolate::DisallowJavascriptExecutionScope disallow_js(
+      isolate, v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
   for (wtf_size_t i = 0; i < key_path_elements.size() - 1; ++i) {
     if (!value->IsObject())
       return false;

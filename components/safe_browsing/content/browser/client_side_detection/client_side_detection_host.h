@@ -77,7 +77,8 @@ class ClientSideDetectionHost
   bool IsAccountSignedIn() override;
   bool IsErrorDocument() override;
   std::optional<double> GetSiteEngagementScore(const GURL& url) const override;
-  void GetInnerText(HostInnerTextCallback callback) override;
+  void GetInnerText(HostInnerTextCallback callback,
+                    InnerTextPurpose purpose) override;
   std::string GetPageTitle() const override;
   void MaybeStartImageEmbedding(
       std::unique_ptr<ClientPhishingRequest> verdict,
@@ -177,8 +178,6 @@ class ClientSideDetectionHost
    public:
     virtual ~Delegate() = default;
 
-    // Returns whether there is a SafeBrowsingUserInteractionObserver available.
-    virtual bool HasSafeBrowsingUserInteractionObserver() = 0;
     virtual scoped_refptr<SafeBrowsingDatabaseManager>
     GetSafeBrowsingDBManager() = 0;
     virtual scoped_refptr<BaseUIManager> GetSafeBrowsingUIManager() = 0;
@@ -189,11 +188,12 @@ class ClientSideDetectionHost
     // Returns the management status for current profile.
     virtual ChromeUserPopulation GetUserPopulation() = 0;
     // Returns the inner text from the tab, which is combined inner-text of all
-    // suitable iframes . The callback is used to retrieve a string back from
-    // the delegate when the inner text function is completed. This string is
-    // then used to provide the intelligent scan delegate the information about
-    // the page.
-    virtual void GetInnerText(HostInnerTextCallback callback) = 0;
+    // suitable iframes. The callback is used to retrieve a string back from
+    // the delegate when the inner text function is completed. `purpose`
+    // indicates whether the extraction is for an intelligent scan or solely to
+    // compare page text for a delayed second FORCE_REQUEST ping.
+    virtual void GetInnerText(HostInnerTextCallback callback,
+                              InnerTextPurpose purpose) = 0;
     // Triggers Gemini Antiscam Protection if conditions are met.
     virtual void MaybeStartGeminiAntiscamProtection(
         GURL url,
@@ -441,6 +441,7 @@ class ClientSideDetectionHost
   void ShowBlockingPage(
       GURL phishing_url,
       ClientSideDetectionType request_type,
+      std::optional<ClientSideDetectionType> cached_request_type,
       std::optional<IntelligentScanVerdict> intelligent_scan_verdict,
       bool is_phishing,
       bool should_show_scam_warning) override;

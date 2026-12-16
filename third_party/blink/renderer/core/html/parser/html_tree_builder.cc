@@ -505,7 +505,7 @@ void HTMLTreeBuilder::UpdateTokenizerFlags() {
   bool in_foreign_content = false;
   if (!tree_.IsEmpty()) {
     HTMLStackItem* adjusted_current_node = AdjustedCurrentStackItem();
-    in_non_html_namespace = !adjusted_current_node->IsInHTMLNamespace();
+    in_non_html_namespace = !adjusted_current_node->IsInHTMLParserNamespace();
     in_foreign_content =
         in_non_html_namespace &&
         !HTMLElementStack::IsHTMLIntegrationPoint(adjusted_current_node) &&
@@ -601,6 +601,9 @@ void HTMLTreeBuilder::ProcessProcessingInstruction(AtomicHTMLToken* token) {
   }
   if (GetInsertionMode() == kInTableTextMode) {
     DefaultForInTableText();
+    if (parser_->IsFragmentParserAbortRequested()) {
+      return;
+    }
     ProcessProcessingInstruction(token);
     return;
   }
@@ -616,6 +619,9 @@ void HTMLTreeBuilder::ProcessDoctypeToken(AtomicHTMLToken* token) {
   }
   if (GetInsertionMode() == kInTableTextMode) {
     DefaultForInTableText();
+    if (parser_->IsFragmentParserAbortRequested()) {
+      return;
+    }
     ProcessDoctypeToken(token);
     return;
   }
@@ -1244,10 +1250,12 @@ void HTMLTreeBuilder::ProcessStartTagForInBody(AtomicHTMLToken* token) {
 }
 
 namespace {
-String DeclarativeShadowRootModeFromToken(AtomicHTMLToken* token,
-                                          Document& document,
-                                          bool include_shadow_roots,
-                                          bool is_fragment_context) {
+String DeclarativeShadowRootModeFromToken(
+    AtomicHTMLToken* token,
+    Document& document,
+    bool include_shadow_roots,
+    bool is_fragment_context,
+    bool parser_created_by_document_open) {
   Attribute* mode_attribute =
       token->GetAttributeItem(html_names::kShadowrootmodeAttr);
   if (!mode_attribute) {
@@ -1259,6 +1267,14 @@ String DeclarativeShadowRootModeFromToken(AtomicHTMLToken* token,
         is_fragment_context
             ? WebFeature::kDeclarativeShadowDomRejectedByFragmentParser
             : WebFeature::kDeclarativeShadowDomRejectedByNormalParser);
+    if (parser_created_by_document_open) {
+      // The document's "allow declarative shadow roots" is false, and this
+      // parser was created via document.open() or document.write(). This
+      // measures the compat impact of always allowing declarative shadow roots
+      // for document.open(): https://github.com/whatwg/html/issues/12652
+      UseCounter::Count(
+          document, WebFeature::kDeclarativeShadowDomRejectedByDocumentOpen);
+    }
 
     document.AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
         mojom::blink::ConsoleMessageSource::kOther,
@@ -1274,16 +1290,28 @@ String DeclarativeShadowRootModeFromToken(AtomicHTMLToken* token,
 
 void HTMLTreeBuilder::ProcessTemplateStartTag(AtomicHTMLToken* token) {
   tree_.ActiveFormattingElements()->AppendMarker();
+  const bool is_fragment_context = !!fragment_context_.FragmentTarget();
   tree_.InsertHTMLTemplateElement(
       token, DeclarativeShadowRootModeFromToken(
                  token, tree_.OwnerDocumentForCurrentNode(),
-                 include_shadow_roots_, !!fragment_context_.FragmentTarget()));
+                 include_shadow_roots_, is_fragment_context,
+                 !is_fragment_context && parser_ &&
+                     parser_->WasCreatedByDocumentOpen()));
   frameset_ok_ = false;
-  template_insertion_modes_.push_back(kTemplateContentsMode);
-  SetInsertionMode(kTemplateContentsMode);
+  // https://html.spec.whatwg.org/C/#push-a-template-insertion-mode
+  InsertionMode template_insertion_mode = kTemplateContentsMode;
+  if (auto* template_element =
+          DynamicTo<HTMLTemplateElement>(tree_.CurrentNode());
+      template_element && template_element->TemplateContentNamespace() !=
+                              html_names::xhtmlNamespaceURI) {
+    template_insertion_mode = kInBodyMode;
+  }
+  template_insertion_modes_.push_back(template_insertion_mode);
+  SetInsertionMode(template_insertion_mode);
 }
 
-bool HTMLTreeBuilder::ProcessTemplateEndTag(AtomicHTMLToken* token) {
+bool HTMLTreeBuilder::ProcessTemplateEndTag(AtomicHTMLToken* token,
+                                            bool is_eof) {
   DCHECK_EQ(token->GetName(), html_names::kTemplateTag.LocalName());
   if (!tree_.OpenElements()->HasTemplateInHTMLScope()) {
     DCHECK(template_insertion_modes_.empty() ||
@@ -1297,6 +1325,12 @@ bool HTMLTreeBuilder::ProcessTemplateEndTag(AtomicHTMLToken* token) {
     ParseError(token);
   tree_.OpenElements()->PopUntil(HTMLTag::kTemplate);
   HTMLStackItem* template_stack_item = tree_.OpenElements()->TopStackItem();
+  if (!is_eof && template_stack_item) {
+    if (auto* template_element =
+            DynamicTo<HTMLTemplateElement>(template_stack_item->GetElement())) {
+      template_element->SetClosedNormally();
+    }
+  }
   tree_.OpenElements()->Pop();
   tree_.ActiveFormattingElements()->ClearToLastMarker();
   template_insertion_modes_.pop_back();
@@ -1310,8 +1344,9 @@ bool HTMLTreeBuilder::ProcessTemplateEndTag(AtomicHTMLToken* token) {
 bool HTMLTreeBuilder::ProcessEndOfFileForInTemplateContents(
     AtomicHTMLToken* token) {
   AtomicHTMLToken end_template(HTMLToken::kEndTag, HTMLTag::kTemplate);
-  if (!ProcessTemplateEndTag(&end_template))
+  if (!ProcessTemplateEndTag(&end_template, /*is_eof=*/true)) {
     return false;
+  }
 
   ProcessEndOfFile(token);
   return true;
@@ -1699,6 +1734,9 @@ void HTMLTreeBuilder::ProcessStartTag(AtomicHTMLToken* token) {
       break;
     case kInTableTextMode:
       DefaultForInTableText();
+      if (parser_->IsFragmentParserAbortRequested()) {
+        return;
+      }
       ProcessStartTag(token);
       break;
     case kTextMode:
@@ -2001,7 +2039,8 @@ void HTMLTreeBuilder::CallTheAdoptionAgency(AtomicHTMLToken* token) {
     if (last_node) {
       tree_.InsertAlreadyParsedChild(common_ancestor, last_node);
     }
-    if (!tree_.OpenElements()->Contains(formatting_element) ||
+    if (parser_->IsFragmentParserAbortRequested() ||
+        !tree_.OpenElements()->Contains(formatting_element) ||
         !tree_.OpenElements()->Contains(furthest_block->GetElement())) {
       return;
     }
@@ -2013,6 +2052,9 @@ void HTMLTreeBuilder::CallTheAdoptionAgency(AtomicHTMLToken* token) {
       if (item && tree_.CheckSanitizerAction(item->GetElement()) ==
                       Sanitizer::Action::kReplaceWithChildren) {
         tree_.FosterParentReplacedElement(item);
+        if (parser_->IsFragmentParserAbortRequested()) {
+          return;
+        }
       }
     }
     // 4.15
@@ -2671,6 +2713,9 @@ void HTMLTreeBuilder::ProcessEndTag(AtomicHTMLToken* token) {
       break;
     case kInTableTextMode:
       DefaultForInTableText();
+      if (parser_->IsFragmentParserAbortRequested()) {
+        return;
+      }
       ProcessEndTag(token);
       break;
     case kTemplateContentsMode:
@@ -2697,6 +2742,9 @@ void HTMLTreeBuilder::ProcessComment(AtomicHTMLToken* token) {
   }
   if (GetInsertionMode() == kInTableTextMode) {
     DefaultForInTableText();
+    if (parser_->IsFragmentParserAbortRequested()) {
+      return;
+    }
     ProcessComment(token);
     return;
   }
@@ -2949,6 +2997,9 @@ void HTMLTreeBuilder::ProcessEndOfFile(AtomicHTMLToken* token) {
       break;
     case kInTableTextMode:
       DefaultForInTableText();
+      if (parser_->IsFragmentParserAbortRequested()) {
+        return;
+      }
       ProcessEndOfFile(token);
       return;
     case kTextMode: {
@@ -3125,8 +3176,9 @@ bool HTMLTreeBuilder::ShouldProcessTokenInForeignContent(
     return false;
   HTMLStackItem* adjusted_current_node = AdjustedCurrentStackItem();
 
-  if (adjusted_current_node->IsInHTMLNamespace())
+  if (adjusted_current_node->IsInHTMLParserNamespace()) {
     return false;
+  }
   if (HTMLElementStack::IsMathMLTextIntegrationPoint(adjusted_current_node)) {
     if (token->GetType() == HTMLToken::kStartTag &&
         token->GetName() != mathml_names::kMglyphTag &&
@@ -3148,6 +3200,15 @@ bool HTMLTreeBuilder::ShouldProcessTokenInForeignContent(
   if (token->GetType() == HTMLToken::kEndOfFile)
     return false;
   return true;
+}
+
+bool HTMLTreeBuilder::ShouldIgnoreForeignContentBreakout() const {
+  // https://html.spec.whatwg.org/C/#parsing-main-inforeign
+  const HTMLStackItem* target =
+      tree_.OpenElements()->ForeignContentScopeMarker();
+  CHECK(target);
+  return target->MatchesHTMLTag(HTMLTag::kTemplate) &&
+         target->ParserNamespace() != html_names::xhtmlNamespaceURI;
 }
 
 void HTMLTreeBuilder::ProcessTokenInForeignContent(AtomicHTMLToken* token) {
@@ -3175,6 +3236,9 @@ void HTMLTreeBuilder::ProcessTokenInForeignContent(AtomicHTMLToken* token) {
       const HTMLTag tag = token->GetHTMLTag();
       if (IsForeignContentBreakoutStartTag(tag, *token)) {
         ParseError(token);
+        if (ShouldIgnoreForeignContentBreakout()) {
+          return;
+        }
         tree_.OpenElements()->PopUntilForeignContentScopeMarker();
         ProcessStartTag(token);
         return;
@@ -3183,7 +3247,7 @@ void HTMLTreeBuilder::ProcessTokenInForeignContent(AtomicHTMLToken* token) {
         script_to_process_start_position_ = parser_->GetTextPosition();
       }
       const AtomicString& current_namespace =
-          adjusted_current_node->NamespaceURI();
+          adjusted_current_node->ParserNamespace();
       if (current_namespace == mathml_names::kNamespaceURI)
         AdjustMathMLAttributes(token);
       if (current_namespace == svg_names::kNamespaceURI) {
@@ -3205,8 +3269,10 @@ void HTMLTreeBuilder::ProcessTokenInForeignContent(AtomicHTMLToken* token) {
       break;
     }
     case HTMLToken::kEndTag: {
-      if (adjusted_current_node->NamespaceURI() == svg_names::kNamespaceURI)
+      if (adjusted_current_node->ParserNamespace() ==
+          svg_names::kNamespaceURI) {
         AdjustSVGTagNameCase(token);
+      }
 
       if (token->GetName() == svg_names::kScriptTag &&
           tree_.CurrentStackItem()->HasTagName(svg_names::kScriptTag)) {
@@ -3218,25 +3284,43 @@ void HTMLTreeBuilder::ProcessTokenInForeignContent(AtomicHTMLToken* token) {
       const HTMLTag tag = token->GetHTMLTag();
       if (tag == HTMLTag::kBr || tag == HTMLTag::kP) {
         ParseError(token);
+        if (ShouldIgnoreForeignContentBreakout()) {
+          return;
+        }
         tree_.OpenElements()->PopUntilForeignContentScopeMarker();
         ProcessEndTag(token);
         return;
       }
-      if (!tree_.CurrentStackItem()->IsInHTMLNamespace()) {
-        // FIXME: This code just wants an Element* iterator, instead of an
-        // HTMLStackItem*
-        HTMLStackItem* item = tree_.OpenElements()->TopStackItem();
-        if (!item->HasLocalName(token->GetName())) {
-          ParseError(token);
+      HTMLStackItem* item = tree_.OpenElements()->TopStackItem();
+      if (!item->HasLocalName(token->GetName())) {
+        ParseError(token);
+      }
+      // https://html.spec.whatwg.org/C/#parsing-main-inforeign
+      //
+      // Stop foreign end-tag recovery at <template> boundaries while still
+      // handling </template>.
+      if (item->MatchesHTMLTag(HTMLTag::kTemplate) &&
+          RuntimeEnabledFeatures::ForeignContentPatchingEnabled()) {
+        if (tag == HTMLTag::kTemplate) {
+          ProcessTemplateEndTag(token);
         }
+        return;
+      }
+      if (!item->IsInHTMLNamespace()) {
         while (true) {
           if (item->HasLocalName(token->GetName())) {
             tree_.OpenElements()->PopUntilPopped(item->GetElement());
             return;
           }
           item = item->NextItemInStack();
-
           if (item->IsInHTMLNamespace()) {
+            if (item->MatchesHTMLTag(HTMLTag::kTemplate) &&
+                RuntimeEnabledFeatures::ForeignContentPatchingEnabled()) {
+              if (tag == HTMLTag::kTemplate) {
+                ProcessTemplateEndTag(token);
+              }
+              return;
+            }
             break;
           }
         }

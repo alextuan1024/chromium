@@ -5,11 +5,12 @@
 #include "chrome/browser/web_applications/preinstalled_web_app_utils.h"
 
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <variant>
 
 #include "base/containers/span.h"
-#include "base/files/file_util.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -558,9 +559,7 @@ WebAppInstallInfoFactoryOrError ParseOfflineManifest(
                          kOfflineManifestName, " missing or invalid."});
   }
   std::u16string title_string;
-  if (!base::UTF8ToUTF16(name_string->data(), name_string->size(),
-                         &title_string) ||
-      title_string.empty()) {
+  if (!base::UTF8ToUTF16(*name_string, &title_string) || title_string.empty()) {
     return base::StrCat({file.AsUTF8Unsafe(), " ", kOfflineManifest, " ",
                          kOfflineManifestName, " invalid: ", *name_string});
   }

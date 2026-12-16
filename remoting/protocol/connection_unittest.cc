@@ -3,14 +3,19 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <numbers>
 #include <utility>
+#include <vector>
 
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/numerics/math_constants.h"
 #include "base/run_loop.h"
 #include "base/test/gmock_callback_support.h"
@@ -43,6 +48,11 @@
 #include "remoting/protocol/webrtc_connection_to_host.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/webrtc/api/environment/environment.h"
+#include "third_party/webrtc/api/video_codecs/builtin_video_decoder_factory.h"
+#include "third_party/webrtc/api/video_codecs/sdp_video_format.h"
+#include "third_party/webrtc/api/video_codecs/video_decoder.h"
+#include "third_party/webrtc/api/video_codecs/video_decoder_factory.h"
 #include "third_party/webrtc/modules/desktop_capture/desktop_capture_types.h"
 #include "third_party/webrtc/modules/desktop_capture/desktop_frame.h"
 
@@ -120,6 +130,18 @@ class TestScreenCapturer : public webrtc::DesktopCapturer {
 
   bool SelectSource(SourceId id) override { return true; }
 
+  void SetMaxFrameRate(uint32_t max_frame_rate) override {
+    uint32_t prev_max = max_seen_frame_rate_.load();
+    while (
+        max_frame_rate > prev_max &&
+        !max_seen_frame_rate_.compare_exchange_weak(prev_max, max_frame_rate)) {
+    }
+    last_max_frame_rate_.store(max_frame_rate);
+  }
+
+  uint32_t last_max_frame_rate() const { return last_max_frame_rate_.load(); }
+  uint32_t max_seen_frame_rate() const { return max_seen_frame_rate_.load(); }
+
   void FailNthFrame(int n) { capture_request_index_to_fail_ = n; }
 
  private:
@@ -127,6 +149,8 @@ class TestScreenCapturer : public webrtc::DesktopCapturer {
   int frame_index_ = 0;
 
   int capture_request_index_to_fail_ = -1;
+  std::atomic<uint32_t> last_max_frame_rate_{0};
+  std::atomic<uint32_t> max_seen_frame_rate_{0};
 };
 
 static const int kAudioSampleRate = AudioPacket::SAMPLING_RATE_48000;
@@ -311,6 +335,37 @@ class FakeAudioPlayer : public AudioStub {
   size_t samples_expected_ = 0;
 
   base::WeakPtrFactory<FakeAudioPlayer> weak_factory_{this};
+};
+
+class CountingVideoDecoderFactory : public webrtc::VideoDecoderFactory {
+ public:
+  struct SharedCount : public base::RefCountedThreadSafe<SharedCount> {
+    std::atomic<int> count{0};
+
+   private:
+    friend class base::RefCountedThreadSafe<SharedCount>;
+    ~SharedCount() = default;
+  };
+
+  explicit CountingVideoDecoderFactory(scoped_refptr<SharedCount> create_count)
+      : create_count_(std::move(create_count)),
+        inner_(webrtc::CreateBuiltinVideoDecoderFactory()) {}
+  ~CountingVideoDecoderFactory() override = default;
+
+  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+    return inner_->GetSupportedFormats();
+  }
+
+  std::unique_ptr<webrtc::VideoDecoder> Create(
+      const webrtc::Environment& env,
+      const webrtc::SdpVideoFormat& format) override {
+    create_count_->count.fetch_add(1, std::memory_order_relaxed);
+    return inner_->Create(env, format);
+  }
+
+ private:
+  scoped_refptr<SharedCount> create_count_;
+  std::unique_ptr<webrtc::VideoDecoderFactory> inner_;
 };
 
 }  // namespace
@@ -587,6 +642,23 @@ TEST_F(ConnectionTest, Video) {
   }
 }
 
+TEST_F(ConnectionTest, CustomVideoDecoderFactory) {
+  auto decoder_create_count =
+      base::MakeRefCounted<CountingVideoDecoderFactory::SharedCount>();
+  static_cast<WebrtcConnectionToHost*>(client_connection_.get())
+      ->SetVideoDecoderFactoryForTesting(
+          std::make_unique<CountingVideoDecoderFactory>(decoder_create_count));
+
+  Connect();
+
+  std::unique_ptr<VideoStream> video_stream =
+      host_connection_->StartVideoStream(webrtc::kFullDesktopScreenId,
+                                         CreateTestCapturer());
+
+  WaitNextVideoFrame();
+  EXPECT_GT(decoder_create_count->count.load(std::memory_order_relaxed), 0);
+}
+
 // Verifies that the VideoStream doesn't lose any video frames while the
 // connection is being established.
 TEST_F(ConnectionTest, VideoWithSlowSignaling) {
@@ -758,6 +830,36 @@ TEST_F(ConnectionTest, WebrtcAudioFifoPlayoutBinding) {
 
   // Verify that the track is safely unregistered.
   ASSERT_TRUE(source->sinks().empty());
+}
+
+TEST_F(ConnectionTest, TargetFramerate) {
+  Connect();
+
+  auto test_capturer = std::make_unique<TestScreenCapturer>();
+  TestScreenCapturer* capturer_ptr = test_capturer.get();
+  std::unique_ptr<VideoStream> video_stream =
+      host_connection_->StartVideoStream(
+          webrtc::kFullDesktopScreenId,
+          WrapTestCapturer(std::move(test_capturer)));
+
+  WaitNextVideoFrame();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return capturer_ptr->last_max_frame_rate() ==
+           static_cast<uint32_t>(kTargetFrameRate);
+  }));
+  // Initial unconfigured sink wants (INT_MAX) should be clamped to
+  // kTargetFrameRate.
+  EXPECT_EQ(capturer_ptr->max_seen_frame_rate(),
+            static_cast<uint32_t>(kTargetFrameRate));
+
+  video_stream->SetTargetFramerate(60);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return capturer_ptr->last_max_frame_rate() == 60u; }));
+  EXPECT_EQ(capturer_ptr->max_seen_frame_rate(), 60u);
+
+  video_stream->SetTargetFramerate(15);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return capturer_ptr->last_max_frame_rate() == 15u; }));
 }
 
 }  // namespace remoting::protocol

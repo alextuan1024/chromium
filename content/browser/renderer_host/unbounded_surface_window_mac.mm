@@ -7,7 +7,6 @@
 #import <Cocoa/Cocoa.h>
 
 #include "base/apple/foundation_util.h"
-#include "base/apple/owned_objc.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/memory/raw_ptr.h"
@@ -17,6 +16,7 @@
 #include "components/input/web_input_event_builders_mac.h"
 #include "components/viz/common/frame_sinks/copy_output_request.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "components/viz/common/surfaces/surface_info.h"
 #include "components/viz/host/host_frame_sink_manager.h"
 #import "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.h"
 #include "content/browser/compositor/surface_utils.h"
@@ -39,7 +39,7 @@
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
 #include "ui/events/blink/blink_event_util.h"
-#include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/apple/owned_objc.h"
 #include "ui/gfx/geometry/dip_util.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/gfx/mac/coordinate_conversion.h"
@@ -262,6 +262,22 @@
   }
   return kEventNotHandled;
 }
+
+// The unbounded surface is a visual compositor and input-routing overlay for
+// DOM content hosted in the owning RenderWidgetHostViewCocoa accessibility
+// tree. Exclude this view from macOS accessibility so assistive technologies
+// interact solely with the owning web contents tree.
+- (BOOL)isAccessibilityElement {
+  return NO;
+}
+
+- (BOOL)accessibilityIsIgnored {
+  return YES;
+}
+
+- (NSArray*)accessibilityChildren {
+  return @[];
+}
 @end
 
 @interface UnboundedNSWindow : NSWindow
@@ -274,6 +290,26 @@
 
 - (BOOL)canBecomeMainWindow {
   return NO;
+}
+
+// Exclude the unbounded surface window from macOS accessibility so ordering it
+// front does not expose a separate AXWindow or trigger VoiceOver's "has new
+// window" announcement. Accessible DOM nodes remain in the parent window's
+// RenderWidgetHostViewCocoa tree.
+- (BOOL)isAccessibilityElement {
+  return NO;
+}
+
+- (BOOL)accessibilityIsIgnored {
+  return YES;
+}
+
+- (NSAccessibilityRole)accessibilityRole {
+  return NSAccessibilityUnknownRole;
+}
+
+- (NSArray*)accessibilityChildren {
+  return @[];
 }
 
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen*)screen {
@@ -313,6 +349,26 @@ bool IsEditingAction(SEL action) {
          action == @selector(redo:) || action == @selector(delete:);
 }
 
+// TODO(crbug.com/567606684): Mirrors Chrome's zoom menu items in
+// chrome/browser/ui/cocoa/accelerators_cocoa.mm (and IsZoomShortcut() in
+// render_widget_host_impl.cc). Delegate to the embedder if non-Chrome
+// embedders adopt unbounded elements or if zoom shortcuts diverge.
+bool IsZoomCommand(NSMenuItem* item) {
+  if (item.action != @selector(commandDispatch:)) {
+    return false;
+  }
+  const NSEventModifierFlags modifiers =
+      item.keyEquivalentModifierMask &
+      (NSEventModifierFlagDeviceIndependentFlagsMask &
+       ~NSEventModifierFlagShift);
+  if (modifiers != NSEventModifierFlagCommand) {
+    return false;
+  }
+  NSString* key = item.keyEquivalent;
+  return [key isEqualToString:@"-"] || [key isEqualToString:@"+"] ||
+         [key isEqualToString:@"="] || [key isEqualToString:@"0"];
+}
+
 // Returns true if `event`, seen by the local event monitor, should dismiss
 // the unbounded surface shown in `surface_window` for `owner_view`.
 bool ShouldDismissForLocalEvent(NSEvent* event,
@@ -331,11 +387,12 @@ bool ShouldDismissForLocalEvent(NSEvent* event,
     // RenderWidgetHostViewCocoa or RenderWidgetHostImpl. When a menu item in
     // the main menu matches this event, dismiss the surface for browser
     // commands, but avoid dismissing on text editing commands (e.g. Cmd+C,
-    // Cmd+V, Cmd+X, Cmd+A, Cmd+Z) or unhandled shortcuts.
+    // Cmd+V, Cmd+X, Cmd+A, Cmd+Z), page zoom commands (Cmd+-, Cmd++, Cmd+0),
+    // or unhandled shortcuts.
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
       NSMenuItem* item =
           [[NSApp mainMenu] cr_menuItemForKeyEquivalentEvent:event];
-      if (item && !IsEditingAction(item.action)) {
+      if (item && !IsEditingAction(item.action) && !IsZoomCommand(item)) {
         return true;
       }
       return false;
@@ -482,7 +539,8 @@ void UnboundedSurfaceWindowMac::InitWindow(const gfx::Rect& bounds_in_screen) {
   [objc_storage_->window setContentView:content_view];
 
   GetHostFrameSinkManager()->RegisterFrameSinkId(
-      frame_sink_id_, this, viz::ReportFirstSurfaceActivation::kNo);
+      frame_sink_id_, this, viz::ReportFirstSurfaceActivation::kYes,
+      GetTargetViewFrameSinkId());
   GetHostFrameSinkManager()->SetFrameSinkDebugLabel(frame_sink_id_,
                                                     "UnboundedSurfaceWindow");
 
@@ -582,14 +640,12 @@ void UnboundedSurfaceWindowMac::SetBounds(const gfx::Rect& bounds_in_screen) {
   }
 
   DisplayInfo display_info = GetDisplayInfo();
-  if (bounds_in_screen.size() == last_surface_size_ &&
-      display_info.scale_factor == last_scale_factor_) {
+  const bool scale_changed = display_info.scale_factor != last_scale_factor_;
+  if (bounds_in_screen.size() == last_surface_size_ && !scale_changed) {
     return;
   }
   last_surface_size_ = bounds_in_screen.size();
   last_scale_factor_ = display_info.scale_factor;
-
-  local_surface_id_allocator_.GenerateId();
 
   if (root_layer_) {
     root_layer_->SetBounds(gfx::Rect(bounds_in_screen.size()));
@@ -605,11 +661,36 @@ void UnboundedSurfaceWindowMac::SetBounds(const gfx::Rect& bounds_in_screen) {
         display_info.display_frequency);
   }
 
-  if (root_layer_) {
-    root_layer_->SetShowSurface(
-        viz::SurfaceId(frame_sink_id_, GetLocalSurfaceId()),
-        bounds_in_screen.size(), cc::DeadlinePolicy::UseDefaultDeadline(),
-        /*stretch_content_to_fill_bounds=*/false);
+  if (scale_changed) {
+    local_surface_id_allocator_.GenerateId();
+    if (root_layer_) {
+      root_layer_->SetShowSurface(
+          viz::SurfaceId(frame_sink_id_, GetLocalSurfaceId()),
+          bounds_in_screen.size(), cc::DeadlinePolicy::UseDefaultDeadline(),
+          /*stretch_content_to_fill_bounds=*/false);
+    }
+  } else if (root_layer_) {
+    root_layer_->SetSurfaceSize(bounds_in_screen.size());
+  }
+}
+
+void UnboundedSurfaceWindowMac::OnFirstSurfaceActivation(
+    const viz::SurfaceInfo& surface_info) {
+  // Only called for `frame_sink_id_`, with a valid activated `SurfaceId`.
+  if (!root_layer_) {
+    return;
+  }
+  const ActivatedSurfaceId result = MergeActivatedSurfaceId(
+      local_surface_id_allocator_, surface_info.id().local_surface_id());
+  if (result == ActivatedSurfaceId::kNone) {
+    return;
+  }
+  root_layer_->SetShowSurface(
+      viz::SurfaceId(frame_sink_id_, GetLocalSurfaceId()),
+      cc::DeadlinePolicy::UseDefaultDeadline(),
+      /*stretch_content_to_fill_bounds=*/false);
+  if (result == ActivatedSurfaceId::kNewAllocationGroup) {
+    NotifyLocalSurfaceIdChanged();
   }
 }
 
@@ -690,16 +771,8 @@ void UnboundedSurfaceWindowMac::RouteMouseEvent(NSEvent* ns_event) {
 }
 
 void UnboundedSurfaceWindowMac::RouteWheelEvent(NSEvent* ns_event) {
-  blink::WebMouseWheelEvent web_event = input::WebMouseWheelEventBuilder::Build(
-      ns_event, objc_storage_->window.contentView);
-  RenderWidgetHostViewBase* target_view = GetTargetView();
-  if (!target_view || !target_view->host()) {
-    return;
-  }
-  if (!TransformEventCoordinatesToView(target_view, web_event)) {
-    return;
-  }
-  target_view->ProcessMouseWheelEvent(web_event, ui::LatencyInfo());
+  RouteMouseWheelEvent(input::WebMouseWheelEventBuilder::Build(
+      ns_event, objc_storage_->window.contentView));
 }
 
 void UnboundedSurfaceWindowMac::DisplayCursor(const ui::Cursor& cursor) {
@@ -712,15 +785,8 @@ void UnboundedSurfaceWindowMac::DisplayCursor(const ui::Cursor& cursor) {
 }
 
 void UnboundedSurfaceWindowMac::RouteKeyboardEvent(NSEvent* ns_event) {
-  base::apple::OwnedNSEvent owned_event(ns_event);
+  ui::OwnedNSEvent owned_event(ns_event);
   input::NativeWebKeyboardEvent web_event(owned_event);
-
-  if (web_event.GetType() == blink::WebInputEvent::Type::kKeyDown &&
-      web_event.windows_key_code == ui::VKEY_ESCAPE) {
-    Dismiss();
-    return;
-  }
-
   RenderWidgetHostViewBase* target_view = GetTargetView();
   if (target_view && target_view->host()) {
     target_view->host()->ForwardKeyboardEvent(web_event);

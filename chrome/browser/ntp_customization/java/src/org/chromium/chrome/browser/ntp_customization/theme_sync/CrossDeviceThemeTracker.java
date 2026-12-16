@@ -4,9 +4,6 @@
 
 package org.chromium.chrome.browser.ntp_customization.theme_sync;
 
-import android.app.Activity;
-import android.content.Context;
-
 import androidx.annotation.VisibleForTesting;
 
 import org.jni_zero.CalledByNative;
@@ -22,8 +19,7 @@ import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.NtpThemeColorInfo;
-import org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.NtpThemeColorUtils;
+import org.chromium.chrome.browser.ntp_customization.NtpCustomizationUtils;
 import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.CustomBackgroundInfo;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataBase;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataColor;
@@ -36,7 +32,6 @@ import org.chromium.components.sync_device_info.FormFactor;
 import org.chromium.components.sync_device_info.OsType;
 import org.chromium.url.GURL;
 
-import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.List;
 
@@ -74,8 +69,6 @@ public class CrossDeviceThemeTracker {
 
     private @Nullable JniRawPtr<NativeCrossDeviceThemeTrackerAndroid> mNativePtr;
     private final ObserverList<Observer> mObservers = new ObserverList<>();
-    private @Nullable WeakReference<Activity> mActivityRef;
-    private boolean mHasPendingSyncData;
 
     /**
      * Returns the {@link CrossDeviceThemeTracker} instance for the given {@link Profile}, or null
@@ -98,35 +91,6 @@ public class CrossDeviceThemeTracker {
 
     private CrossDeviceThemeTracker(JniRawPtr<NativeCrossDeviceThemeTrackerAndroid> nativePtr) {
         mNativePtr = nativePtr;
-        mHasPendingSyncData = true;
-    }
-
-    /**
-     * Sets the Activity used to resolve theme colors and drawables for synced themes. Uses a
-     * WeakReference internally to prevent leaking the Activity.
-     *
-     * @param activity The Activity, or null to clear.
-     */
-    public void setActivity(@Nullable Activity activity) {
-        if (activity == null) {
-            mActivityRef = null;
-            return;
-        }
-        mActivityRef = new WeakReference<>(activity);
-        if (mHasPendingSyncData) {
-            syncRemoteThemesToSharedPreference();
-        }
-    }
-
-    private @Nullable Activity getValidActivity() {
-        if (mActivityRef == null) return null;
-        Activity activity = mActivityRef.get();
-        if (activity == null) return null;
-        if (activity.isFinishing() || activity.isDestroyed()) {
-            mActivityRef = null;
-            return null;
-        }
-        return activity;
     }
 
     /** Called by C++ when it is being destroyed to invalidate the weak native pointer. */
@@ -137,7 +101,6 @@ public class CrossDeviceThemeTracker {
             mNativePtr.release();
             mNativePtr = null;
         }
-        mActivityRef = null;
     }
 
     /** Adds an observer to be notified of cross-device theme changes and status updates. */
@@ -151,31 +114,25 @@ public class CrossDeviceThemeTracker {
     }
 
     @CalledByNative
-    private void notifyThemesChanged() {
-        Activity activity = getValidActivity();
-        if (activity != null) {
-            syncRemoteThemesToSharedPreference();
-        } else {
-            mHasPendingSyncData = true;
-        }
+    @VisibleForTesting
+    void notifyThemesChanged() {
+        syncRemoteThemesToSharedPreference();
         for (Observer observer : mObservers) {
             observer.onThemesChanged();
         }
     }
 
     private void syncRemoteThemesToSharedPreference() {
-        Activity activity = getValidActivity();
-        if (activity == null) {
-            mHasPendingSyncData = true;
-            return;
-        }
-        List<NtpBackgroundDataBase> remoteThemes = getThemes(activity);
+        if (!NtpCustomizationUtils.isNtpThemeEditableByUser()) return;
+        List<NtpBackgroundDataBase> remoteThemes = getThemes();
         if (remoteThemes.isEmpty()) return;
-        NtpBackgroundDataManager dataManager = new NtpBackgroundDataManager(activity);
+        // TODO(crbug.com/595240120): Use the profile of this tracker.
+        NtpBackgroundDataManager dataManager =
+                new NtpBackgroundDataManager(
+                        NtpCustomizationUtils.getProfileBaseNameForThemeImages());
         for (NtpBackgroundDataBase theme : remoteThemes) {
             dataManager.saveRemoteSyncDataToSharedPreference(theme);
         }
-        mHasPendingSyncData = false;
     }
 
     @CalledByNative
@@ -186,9 +143,9 @@ public class CrossDeviceThemeTracker {
     }
 
     /** Returns the list of synced NTP background data from other devices. */
-    public List<NtpBackgroundDataBase> getThemes(Context context) {
+    public List<NtpBackgroundDataBase> getThemes() {
         if (mNativePtr == null) return Collections.emptyList();
-        return CrossDeviceThemeTrackerJni.get().getThemes(mNativePtr, context);
+        return CrossDeviceThemeTrackerJni.get().getThemes(mNativePtr);
     }
 
     /**
@@ -201,7 +158,6 @@ public class CrossDeviceThemeTracker {
      * specific platform is requested (i.e. no preferences are being imported) and candidate
      * selection across all available themes should be used.
      *
-     * @param context The {@link Context}.
      * @param osType The remote device {@link OsType} to retrieve a theme for, or null/{@link
      *     OsType#UNKNOWN} if no specific OS type is requested.
      * @param formFactor The remote device {@link FormFactor} to retrieve a theme for, or
@@ -209,14 +165,11 @@ public class CrossDeviceThemeTracker {
      * @return The matching or best candidate {@link NtpBackgroundDataBase}, or null if not found.
      */
     public @Nullable NtpBackgroundDataBase getThemeForOsTypeAndFormFactor(
-            Context context,
-            @Nullable @OsType Integer osType,
-            @Nullable @FormFactor Integer formFactor) {
+            @Nullable @OsType Integer osType, @Nullable @FormFactor Integer formFactor) {
         if (mNativePtr == null) return null;
         return CrossDeviceThemeTrackerJni.get()
                 .getThemeForOsTypeAndFormFactor(
                         mNativePtr,
-                        context,
                         osType == null ? OsType.UNKNOWN : osType,
                         formFactor == null ? FormFactor.UNKNOWN : formFactor);
     }
@@ -230,7 +183,6 @@ public class CrossDeviceThemeTracker {
     @CalledByNative
     @VisibleForTesting
     static NtpBackgroundDataThemeCollection createThemeCollectionData(
-            Context context,
             @PlatformType int platformType,
             @JniType("std::string") String url,
             @JniType("std::string") String collectionId,
@@ -238,8 +190,6 @@ public class CrossDeviceThemeTracker {
             @JniType("std::string") String attributionLine1,
             @JniType("std::string") String attributionLine2,
             @JniType("std::string") String attributionActionUrl,
-            boolean hasChromeColor,
-            int chromeColorId,
             boolean hasUserColor,
             int userPrimaryColor) {
         GURL gurl = new GURL(url);
@@ -253,45 +203,31 @@ public class CrossDeviceThemeTracker {
                         attributionLine2,
                         new GURL(attributionActionUrl));
 
-        Integer primaryColor = null;
-        if (hasChromeColor) {
-            NtpThemeColorInfo colorInfo =
-                    NtpThemeColorUtils.createNtpThemeColorInfo(context, chromeColorId);
-            if (colorInfo != null && colorInfo.primaryColorResId != 0) {
-                primaryColor = context.getColor(colorInfo.primaryColorResId);
-            }
-        } else if (hasUserColor) {
-            primaryColor = userPrimaryColor;
-        }
-
         return new NtpBackgroundDataThemeCollection(
                 platformType,
                 customBgInfo,
                 /* backgroundImageInfo= */ null,
                 /* bitmap= */ null,
-                primaryColor,
-                /* fileIdHash= */ null);
+                hasUserColor ? userPrimaryColor : null,
+                /* fileIdHash= */ null,
+                // TODO(crbug.com/595240120): Pass in the profile of the tracker from native.
+                NtpCustomizationUtils.getProfileBaseNameForThemeImages());
     }
 
     @CalledByNative
     private static NtpBackgroundDataColor createColorData(
-            Context context,
-            @PlatformType int platformType,
-            int themeColorId,
-            boolean isDailyRefresh) {
-        return new NtpBackgroundDataColor(context, platformType, themeColorId, isDailyRefresh);
+            @PlatformType int platformType, int themeColorId, boolean isDailyRefresh) {
+        return new NtpBackgroundDataColor(platformType, themeColorId, isDailyRefresh);
     }
 
     @CalledByNative
     private static NtpBackgroundDataCustomizedColor createCustomizedColorData(
-            Context context,
             @PlatformType int platformType,
             int primaryColorLight,
             int primaryColorDark,
             int backgroundColorLight,
             int backgroundColorDark) {
         return new NtpBackgroundDataCustomizedColor(
-                context,
                 platformType,
                 primaryColorLight,
                 primaryColorDark,
@@ -305,20 +241,14 @@ public class CrossDeviceThemeTracker {
                 () -> CrossDeviceThemeTrackerJni.setInstanceForTesting(null)); // IN-TEST
     }
 
-    boolean getHasPendingSyncDataForTesting() {
-        return mHasPendingSyncData;
-    }
-
     @NativeMethods
     public interface Natives {
         @Nullable CrossDeviceThemeTracker getForProfile(@JniType("Profile*") Profile profile);
 
-        List<NtpBackgroundDataBase> getThemes(
-                JniPtr<NativeCrossDeviceThemeTrackerAndroid> self, Context context);
+        List<NtpBackgroundDataBase> getThemes(JniPtr<NativeCrossDeviceThemeTrackerAndroid> self);
 
         @Nullable NtpBackgroundDataBase getThemeForOsTypeAndFormFactor(
                 JniPtr<NativeCrossDeviceThemeTrackerAndroid> self,
-                Context context,
                 @OsType int osType,
                 @FormFactor int formFactor);
 

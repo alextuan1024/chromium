@@ -4,13 +4,24 @@
 
 #include "components/zucchini/patch_reader.h"
 
-#include <type_traits>
-#include <utility>
+#include <stddef.h>
+#include <stdint.h>
 
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "base/logging.h"
+#include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
 #include "components/zucchini/algorithm.h"
+#include "components/zucchini/buffer_source.h"
+#include "components/zucchini/buffer_view.h"
 #include "components/zucchini/crc32.h"
 #include "components/zucchini/element_detection.h"
+#include "components/zucchini/image_utils.h"
+#include "components/zucchini/patch_utils.h"
 #include "components/zucchini/version_info.h"
 
 namespace zucchini {
@@ -30,6 +41,11 @@ bool ParseElementMatch(BufferSource* source, ElementMatch* element_match) {
     return false;
   }
   uint16_t element_version = DisassemblerVersionOfType(exe_type);
+  if (element_version == kInvalidVersion) {
+    LOG(ERROR) << "Unsupported ExecutableType found: "
+               << CastExecutableTypeToString(exe_type) << ".";
+    return false;
+  }
   if (element_version != unsafe_element_header.version) {
     LOG(ERROR) << "Element version doesn't match. Expected: " << element_version
                << ", Actual: " << unsafe_element_header.version << ".";
@@ -78,6 +94,8 @@ bool ParseBuffer(BufferSource* source, BufferSource* buffer) {
 
 EquivalenceSource::EquivalenceSource() = default;
 EquivalenceSource::EquivalenceSource(const EquivalenceSource&) = default;
+EquivalenceSource& EquivalenceSource::operator=(const EquivalenceSource&) =
+    default;
 EquivalenceSource::~EquivalenceSource() = default;
 
 bool EquivalenceSource::Initialize(BufferSource* source) {
@@ -87,41 +105,49 @@ bool EquivalenceSource::Initialize(BufferSource* source) {
 }
 
 std::optional<Equivalence> EquivalenceSource::GetNext() {
-  if (src_skip_.empty() || dst_skip_.empty() || copy_count_.empty())
+  if (src_skip_.empty() || dst_skip_.empty() || copy_count_.empty()) {
     return std::nullopt;
+  }
 
   Equivalence equivalence = {};
 
   uint32_t length = 0;
-  if (!patch::ParseVarUInt<uint32_t>(&copy_count_, &length))
+  if (!patch::ParseVarUInt<uint32_t>(&copy_count_, &length)) {
     return std::nullopt;
+  }
   equivalence.length = base::strict_cast<offset_t>(length);
 
   int32_t src_offset_diff = 0;  // Intentionally signed.
-  if (!patch::ParseVarInt<int32_t>(&src_skip_, &src_offset_diff))
+  if (!patch::ParseVarInt<int32_t>(&src_skip_, &src_offset_diff)) {
     return std::nullopt;
+  }
   base::CheckedNumeric<offset_t> src_offset =
       previous_src_offset_ + src_offset_diff;
-  if (!src_offset.IsValid())
+  if (!src_offset.IsValid()) {
     return std::nullopt;
+  }
 
   equivalence.src_offset = src_offset.ValueOrDie();
   previous_src_offset_ = src_offset + equivalence.length;
-  if (!previous_src_offset_.IsValid())
+  if (!previous_src_offset_.IsValid()) {
     return std::nullopt;
+  }
 
   uint32_t dst_offset_diff = 0;  // Intentionally unsigned.
-  if (!patch::ParseVarUInt<uint32_t>(&dst_skip_, &dst_offset_diff))
+  if (!patch::ParseVarUInt<uint32_t>(&dst_skip_, &dst_offset_diff)) {
     return std::nullopt;
+  }
   base::CheckedNumeric<offset_t> dst_offset =
       previous_dst_offset_ + dst_offset_diff;
-  if (!dst_offset.IsValid())
+  if (!dst_offset.IsValid()) {
     return std::nullopt;
+  }
 
   equivalence.dst_offset = dst_offset.ValueOrDie();
   previous_dst_offset_ = equivalence.dst_offset + equivalence.length;
-  if (!previous_dst_offset_.IsValid())
+  if (!previous_dst_offset_.IsValid()) {
     return std::nullopt;
+  }
 
   // Caveat: |equivalence| is assumed to be safe only once the
   // ValidateEquivalencesAndExtraData() method has returned true. Prior to this
@@ -133,6 +159,7 @@ std::optional<Equivalence> EquivalenceSource::GetNext() {
 
 ExtraDataSource::ExtraDataSource() = default;
 ExtraDataSource::ExtraDataSource(const ExtraDataSource&) = default;
+ExtraDataSource& ExtraDataSource::operator=(const ExtraDataSource&) = default;
 ExtraDataSource::~ExtraDataSource() = default;
 
 bool ExtraDataSource::Initialize(BufferSource* source) {
@@ -141,8 +168,9 @@ bool ExtraDataSource::Initialize(BufferSource* source) {
 
 std::optional<ConstBufferView> ExtraDataSource::GetNext(offset_t size) {
   ConstBufferView buffer;
-  if (!extra_data_.GetRegion(size, &buffer))
+  if (!extra_data_.GetRegion(size, &buffer)) {
     return std::nullopt;
+  }
   // |buffer| is assumed to always be safe/valid.
   return buffer;
 }
@@ -151,6 +179,7 @@ std::optional<ConstBufferView> ExtraDataSource::GetNext(offset_t size) {
 
 RawDeltaSource::RawDeltaSource() = default;
 RawDeltaSource::RawDeltaSource(const RawDeltaSource&) = default;
+RawDeltaSource& RawDeltaSource::operator=(const RawDeltaSource&) = default;
 RawDeltaSource::~RawDeltaSource() = default;
 
 bool RawDeltaSource::Initialize(BufferSource* source) {
@@ -159,31 +188,37 @@ bool RawDeltaSource::Initialize(BufferSource* source) {
 }
 
 std::optional<RawDeltaUnit> RawDeltaSource::GetNext() {
-  if (raw_delta_skip_.empty() || raw_delta_diff_.empty())
+  if (raw_delta_skip_.empty() || raw_delta_diff_.empty()) {
     return std::nullopt;
+  }
 
   RawDeltaUnit raw_delta = {};
   uint32_t copy_offset_diff = 0;
-  if (!patch::ParseVarUInt<uint32_t>(&raw_delta_skip_, &copy_offset_diff))
+  if (!patch::ParseVarUInt<uint32_t>(&raw_delta_skip_, &copy_offset_diff)) {
     return std::nullopt;
+  }
   base::CheckedNumeric<offset_t> copy_offset =
       copy_offset_diff + copy_offset_compensation_;
-  if (!copy_offset.IsValid())
+  if (!copy_offset.IsValid()) {
     return std::nullopt;
+  }
   raw_delta.copy_offset = copy_offset.ValueOrDie();
 
-  if (!raw_delta_diff_.GetValue<int8_t>(&raw_delta.diff))
+  if (!raw_delta_diff_.GetValue<int8_t>(&raw_delta.diff)) {
     return std::nullopt;
+  }
 
   // A 0 value for a delta.diff is considered invalid since it has no meaning.
-  if (!raw_delta.diff)
+  if (!raw_delta.diff) {
     return std::nullopt;
+  }
 
   // We keep track of the compensation needed for next offset, taking into
   // account delta encoding and bias of -1.
   copy_offset_compensation_ = copy_offset + 1;
-  if (!copy_offset_compensation_.IsValid())
+  if (!copy_offset_compensation_.IsValid()) {
     return std::nullopt;
+  }
   // |raw_delta| is assumed to always be safe/valid.
   return raw_delta;
 }
@@ -193,6 +228,8 @@ std::optional<RawDeltaUnit> RawDeltaSource::GetNext() {
 ReferenceDeltaSource::ReferenceDeltaSource() = default;
 ReferenceDeltaSource::ReferenceDeltaSource(const ReferenceDeltaSource&) =
     default;
+ReferenceDeltaSource& ReferenceDeltaSource::operator=(
+    const ReferenceDeltaSource&) = default;
 ReferenceDeltaSource::~ReferenceDeltaSource() = default;
 
 bool ReferenceDeltaSource::Initialize(BufferSource* source) {
@@ -200,11 +237,13 @@ bool ReferenceDeltaSource::Initialize(BufferSource* source) {
 }
 
 std::optional<int32_t> ReferenceDeltaSource::GetNext() {
-  if (source_.empty())
+  if (source_.empty()) {
     return std::nullopt;
+  }
   int32_t ref_delta = 0;
-  if (!patch::ParseVarInt<int32_t>(&source_, &ref_delta))
+  if (!patch::ParseVarInt<int32_t>(&source_, &ref_delta)) {
     return std::nullopt;
+  }
   // |ref_delta| is assumed to always be safe/valid.
   return ref_delta;
 }
@@ -213,6 +252,7 @@ std::optional<int32_t> ReferenceDeltaSource::GetNext() {
 
 TargetSource::TargetSource() = default;
 TargetSource::TargetSource(const TargetSource&) = default;
+TargetSource& TargetSource::operator=(const TargetSource&) = default;
 TargetSource::~TargetSource() = default;
 
 bool TargetSource::Initialize(BufferSource* source) {
@@ -220,30 +260,36 @@ bool TargetSource::Initialize(BufferSource* source) {
 }
 
 std::optional<offset_t> TargetSource::GetNext() {
-  if (extra_targets_.empty())
+  if (extra_targets_.empty()) {
     return std::nullopt;
+  }
 
   uint32_t target_diff = 0;
-  if (!patch::ParseVarUInt<uint32_t>(&extra_targets_, &target_diff))
+  if (!patch::ParseVarUInt<uint32_t>(&extra_targets_, &target_diff)) {
     return std::nullopt;
+  }
   base::CheckedNumeric<offset_t> target = target_diff + target_compensation_;
-  if (!target.IsValid())
+  if (!target.IsValid()) {
     return std::nullopt;
+  }
 
   // We keep track of the compensation needed for next target, taking into
   // account delta encoding and bias of -1.
   target_compensation_ = target + 1;
-  if (!target_compensation_.IsValid())
+  if (!target_compensation_.IsValid()) {
     return std::nullopt;
+  }
   // Caveat: |target| will be a valid offset_t, but it's up to the caller to
   // check whether it's a valid offset for an image.
-  return offset_t(target.ValueOrDie());
+  return target.ValueOrDie();
 }
 
 /******** PatchElementReader ********/
 
 PatchElementReader::PatchElementReader() = default;
-PatchElementReader::PatchElementReader(PatchElementReader&&) = default;
+PatchElementReader::PatchElementReader(PatchElementReader&&) noexcept = default;
+PatchElementReader& PatchElementReader::operator=(
+    PatchElementReader&&) noexcept = default;
 PatchElementReader::~PatchElementReader() = default;
 
 bool PatchElementReader::Initialize(BufferSource* source) {
@@ -252,8 +298,9 @@ bool PatchElementReader::Initialize(BufferSource* source) {
       equivalences_.Initialize(source) && extra_data_.Initialize(source) &&
       ValidateEquivalencesAndExtraData() && raw_delta_.Initialize(source) &&
       reference_delta_.Initialize(source);
-  if (!ok)
+  if (!ok) {
     return false;
+  }
   uint32_t pool_count = 0;
   if (!source->GetValue(&pool_count)) {
     LOG(ERROR) << "Impossible to read pool_count from source.";
@@ -275,8 +322,9 @@ bool PatchElementReader::Initialize(BufferSource* source) {
       LOG(ERROR) << "Multiple ExtraTargetList found for the same pool_tag.";
       return false;
     }
-    if (!insert_result.first->second.Initialize(source))
+    if (!insert_result.first->second.Initialize(source)) {
       return false;
+    }
   }
   return true;
 }
@@ -324,13 +372,17 @@ std::optional<EnsemblePatchReader> EnsemblePatchReader::Create(
     ConstBufferView buffer) {
   BufferSource source(buffer);
   EnsemblePatchReader patch;
-  if (!patch.Initialize(&source))
+  if (!patch.Initialize(&source)) {
     return std::nullopt;
+  }
   return patch;
 }
 
 EnsemblePatchReader::EnsemblePatchReader() = default;
-EnsemblePatchReader::EnsemblePatchReader(EnsemblePatchReader&&) = default;
+EnsemblePatchReader::EnsemblePatchReader(EnsemblePatchReader&&) noexcept =
+    default;
+EnsemblePatchReader& EnsemblePatchReader::operator=(
+    EnsemblePatchReader&&) noexcept = default;
 EnsemblePatchReader::~EnsemblePatchReader() = default;
 
 bool EnsemblePatchReader::Initialize(BufferSource* source) {
@@ -358,8 +410,9 @@ bool EnsemblePatchReader::Initialize(BufferSource* source) {
   offset_t current_dst_offset = 0;
   for (uint32_t i = 0; i < element_count; ++i) {
     PatchElementReader element_patch;
-    if (!element_patch.Initialize(source))
+    if (!element_patch.Initialize(source)) {
       return false;
+    }
 
     if (!element_patch.old_element().FitsIn(header_.old_size) ||
         !element_patch.new_element().FitsIn(header_.new_size)) {

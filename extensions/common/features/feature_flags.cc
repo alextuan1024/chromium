@@ -10,8 +10,13 @@
 #include "base/check.h"
 #include "base/compiler_specific.h"
 #include "base/feature_list.h"
+#include "components/bidi_mapper/buildflags.h"
 #include "extensions/common/extension_features.h"
 #include "third_party/blink/public/common/features_generated.h"
+
+#if BUILDFLAG(ENABLE_BIDI_MAPPER)
+#include "components/bidi_mapper/features.h"
+#endif
 
 namespace extensions {
 
@@ -21,12 +26,15 @@ namespace {
 // kill switches for extension features. Note any such feature flags must
 // generally be removed once the API has been stable for a few releases.
 const base::Feature* kFeatureFlags[] = {
+    &extensions_features::kApiAgent,
+    &extensions_features::kApiAgentProvider,
     &extensions_features::kApiContentSettingsClipboard,
     &extensions_features::kApiEnterpriseKioskInput,
     &extensions_features::kApiEnterpriseWebrtc,
     &extensions_features::kApiGlicAccessFromGoogleWebpage,
     &extensions_features::kApiMimeHandler,
     &extensions_features::kApiGlicPrivate,
+    &extensions_features::kApiGlicPrivateTabSharing,
     &extensions_features::kApiContextualTasksPrivate,
     &extensions_features::kApiContextualTasksPrivateAba,
     &extensions_features::kApiOdfsConfigPrivate,
@@ -43,6 +51,9 @@ const base::Feature* kFeatureFlags[] = {
     &extensions_features::
         kApiEnterpriseReportingPrivateReportForceSaveToCloudEventHandled,
     &extensions_features::kBackForwardCacheForComponentExtensionFrames,
+#if BUILDFLAG(ENABLE_BIDI_MAPPER)
+    &bidi_mapper::features::kChromeDriverExtensionApi,
+#endif
 #if BUILDFLAG(IS_CHROMEOS)
     &blink::features::kSmartCard,
 #endif

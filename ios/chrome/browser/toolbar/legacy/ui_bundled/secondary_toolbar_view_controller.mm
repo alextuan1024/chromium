@@ -6,11 +6,8 @@
 
 #import "base/check.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/fullscreen/ui_bundled/scoped_fullscreen_disabler.h"
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
@@ -63,8 +60,18 @@
 
 - (void)disconnect {
   [super disconnect];
-  _fullscreenController = nullptr;
   [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden {
+  [super setControlButtonsHiddenForVerticalSidebar:hidden];
+  if (self.view.buttonRowHidden == hidden) {
+    return;
+  }
+  // The whole button row goes away, so that the toolbar takes no height
+  // without the omnibox.
+  self.view.buttonRowHidden = hidden;
+  [self.toolbarHeightDelegate toolbarsHeightChanged];
 }
 
 #pragma mark - Setters
@@ -76,19 +83,8 @@
 
   _locationIndicatorActive = locationIndicatorActive;
 
-  if (IsFullscreenRefactoringEnabled()) {
-    [self.fullscreenCommands forceFullscreen:locationIndicatorActive
-                                     feature:ForceFullscreenFeature::kKeyboard];
-  } else if (_fullscreenController) {
-    FullscreenModeTransitionTrigger trigger =
-        FullscreenModeTransitionTrigger::kForcedByCode;
-    if (locationIndicatorActive) {
-      _fullscreenController->EnterForceFullscreenMode(
-          /* insets_update_enabled */ false, trigger);
-    } else {
-      _fullscreenController->ExitForceFullscreenMode(trigger);
-    }
-  }
+  [self.fullscreenCommands forceFullscreen:locationIndicatorActive
+                                   feature:ForceFullscreenFeature::kKeyboard];
 
   if (locationIndicatorActive) {
     self.view.locationBarTopConstraint.constant = 0;
@@ -117,7 +113,7 @@
     // omnibox on voice over. In this mode, logic to dismiss the keyboard is
     // handled here in `SecondaryToolbarViewController`.
     CHECK([self hasOmnibox]);
-    UIResponder* responder = GetFirstResponder();
+    UIResponder* responder = GetFirstResponderView();
     [responder resignFirstResponder];
   }
 }
@@ -219,7 +215,7 @@
     self.locationIndicatorActive = YES;
     [self.view layoutIfNeeded];
   } else if (hideLocationIndicator) {
-    [GetFirstResponder() resignFirstResponder];
+    [GetFirstResponderView() resignFirstResponder];
     self.locationIndicatorActive = NO;
   }
 
@@ -331,12 +327,12 @@
 
 - (void)showControlButtons {
   self.view.progressBar.alpha = 1;
-  self.view.buttonStackView.hidden = NO;
+  self.view.controlButtonsHidden = NO;
 }
 
 - (void)hideControlButtons {
   self.view.progressBar.alpha = 0;
-  self.view.buttonStackView.hidden = YES;
+  self.view.controlButtonsHidden = YES;
 }
 
 - (void)setLocationBarHeightToMatchFakeOmnibox {

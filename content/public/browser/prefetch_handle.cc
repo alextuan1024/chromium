@@ -11,9 +11,7 @@
 
 namespace content {
 
-PrefetchStalenessAtomicState::PrefetchStalenessAtomicState(
-    bool initial_is_stale)
-    : is_stale(initial_is_stale) {}
+PrefetchStalenessAtomicState::PrefetchStalenessAtomicState() = default;
 
 PrefetchStalenessAtomicState::~PrefetchStalenessAtomicState() = default;
 
@@ -25,7 +23,7 @@ CrossThreadPrefetchHandle::CreateOnUIThread(
   if (!prefetch_handle) {
     return nullptr;
   }
-  scoped_refptr<PrefetchStalenessAtomicState> is_stale =
+  scoped_refptr<const PrefetchStalenessAtomicState> is_stale =
       prefetch_handle->GetStalenessAtomicState();
   return base::WrapUnique(new CrossThreadPrefetchHandle(
       std::move(prefetch_handle), std::move(is_stale)));
@@ -33,7 +31,7 @@ CrossThreadPrefetchHandle::CreateOnUIThread(
 
 CrossThreadPrefetchHandle::CrossThreadPrefetchHandle(
     std::unique_ptr<content::PrefetchHandle> prefetch_handle,
-    scoped_refptr<PrefetchStalenessAtomicState> is_stale)
+    scoped_refptr<const PrefetchStalenessAtomicState> is_stale)
     : prefetch_handle_on_ui_thread_(std::move(prefetch_handle)),
       is_stale_(std::move(is_stale)) {
   CHECK(prefetch_handle_on_ui_thread_);
@@ -57,7 +55,7 @@ CrossThreadPrefetchHandle::~CrossThreadPrefetchHandle() {
 
 bool CrossThreadPrefetchHandle::IsPrefetchStale() const {
   if (is_stale_) {
-    return is_stale_->is_stale.load(std::memory_order_relaxed);
+    return is_stale_->IsStale();
   }
   return true;
 }

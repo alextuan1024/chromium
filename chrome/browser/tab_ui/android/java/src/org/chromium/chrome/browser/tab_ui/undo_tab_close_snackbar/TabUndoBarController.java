@@ -6,7 +6,6 @@ package org.chromium.chrome.browser.tab_ui.undo_tab_close_snackbar;
 
 import android.content.Context;
 
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
@@ -21,12 +20,13 @@ import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelObserver;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
+import org.chromium.chrome.browser.tabmodel.undo.UndoBarCallbackHost;
+import org.chromium.chrome.browser.tabmodel.undo.UndoBarCallbackHost.UndoBarCallback;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot;
-import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.ClosedTab;
-import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.GroupData;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshotFactory;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager.SnackbarManageable;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
+import org.chromium.components.tab_groups.TabGroupId;
 
 import java.util.HashSet;
 import java.util.List;
@@ -50,6 +50,7 @@ import java.util.function.Supplier;
  */
 @NullMarked
 public class TabUndoBarController extends UndoBarController {
+    private final UndoBarCallback mUndoBarCallback = this::onUndoableClosure;
     private final TabModelObserver mTabModelObserver;
     private final @Nullable Supplier<Boolean> mDialogVisibilitySupplier;
     private final Supplier<@Nullable TabGroupUiActionHandler> mTabGroupUiActionHandlerSupplier;
@@ -100,7 +101,7 @@ public class TabUndoBarController extends UndoBarController {
                         if (ChromeFeatureList.sUndoableTabClosureRework.isEnabled()) return;
                         if (disableUndo(false)) return;
                         onTabsResolvedExternally(List.of(tab.getId()), /* undone= */ true);
-                        Token groupId = tab.getTabGroupId();
+                        TabGroupId groupId = tab.getTabGroupId();
                         if (groupId != null) {
                             onTabGroupRestored(groupId);
                         }
@@ -148,7 +149,7 @@ public class TabUndoBarController extends UndoBarController {
                                         closingSource,
                                         /* entryId= */ TabRestoreEntryId
                                                 .INVALID_TAB_RESTORE_ENTRY_ID,
-                                        /* undoRunnable= */ null);
+                                        /* undoCallback= */ null);
                         mReselectableSnapshot =
                                 mTabModelSelector.isIncognitoSelected() ? null : snapshot;
                         queueUndoBar(snapshot);
@@ -157,11 +158,7 @@ public class TabUndoBarController extends UndoBarController {
                     @Override
                     public void allTabsClosureCommitted(boolean isIncognito) {
                         if (disableUndo(false)) return;
-                        mReselectableSnapshot = null;
-                        clearEventQueue();
-                        mSnackbarManageable
-                                .getSnackbarManager()
-                                .dismissSnackbars(TabUndoBarController.this);
+                        clearAndDismissUndoBars();
                     }
                 };
     }
@@ -170,7 +167,9 @@ public class TabUndoBarController extends UndoBarController {
      * Carry out native library dependent operations like registering observers and notifications.
      */
     public void initialize() {
-        mTabModelSelector.getModel(false).addObserver(mTabModelObserver);
+        TabModel regularModel = mTabModelSelector.getModel(/* incognito= */ false);
+        regularModel.addObserver(mTabModelObserver);
+        UndoBarCallbackHost.addCallback(regularModel, mUndoBarCallback);
     }
 
     /**
@@ -178,29 +177,29 @@ public class TabUndoBarController extends UndoBarController {
      * TabModelSelector}.
      */
     public void destroy() {
-        TabModel model = mTabModelSelector.getModel(false);
-        if (model != null) model.removeObserver(mTabModelObserver);
+        TabModel model = mTabModelSelector.getModel(/* incognito= */ false);
+        UndoBarCallbackHost.removeCallback(model, mUndoBarCallback);
+        model.removeObserver(mTabModelObserver);
+        clearAndDismissUndoBars();
     }
 
     /**
-     * Handles an undoable tab closure snapshot captured when saving closed tabs.
+     * Handles an undoable tab closure snapshot dispatched via {@link UndoBarCallbackHost} after tab
+     * removal observers have completed.
      *
      * @param snapshot The pre-captured {@link UndoClosureSnapshot} for the closure.
+     * @return {@code true} if this controller accepted the snapshot and queued an undo bar.
      */
-    public void onUndoableClosure(UndoClosureSnapshot snapshot) {
-        if (!ChromeFeatureList.sUndoableTabClosureRework.isEnabled()) return;
+    private boolean onUndoableClosure(UndoClosureSnapshot snapshot) {
+        if (!ChromeFeatureList.sUndoableTabClosureRework.isEnabled()) return false;
         mReselectableSnapshot = null;
-        // For finalized closures, onFinishingMultipleTabClosure runs before didRemoveTabForClosure
-        // where TabGridDialogMediator hides the dialog when its tab group becomes empty. If the
-        // closure closes an entire tab group while TabGridDialog is open, still queue the undo bar
-        // here; TabGridDialogCoordinator throttles showing it until the dialog's hide animation
-        // finishes.
-        if (disableUndo(/* showingUndoBar= */ true) && !isClosingEntireTabGroup(snapshot)) return;
+        if (disableUndo(/* showingUndoBar= */ true)) return false;
         mReselectableSnapshot =
-                (!mTabModelSelector.isIncognitoSelected() && hasSelectedTab(snapshot))
+                (!mTabModelSelector.isIncognitoSelected() && snapshot.hasSelectedTab())
                         ? snapshot
                         : null;
         queueUndoBar(snapshot);
+        return true;
     }
 
     /**
@@ -245,6 +244,12 @@ public class TabUndoBarController extends UndoBarController {
         }
     }
 
+    @Override
+    protected void clearAndDismissUndoBars() {
+        mReselectableSnapshot = null;
+        super.clearAndDismissUndoBars();
+    }
+
     /**
      * Decides whether we should disable an attempt to show/hide the undo bar.
      *
@@ -261,20 +266,5 @@ public class TabUndoBarController extends UndoBarController {
         return showingUndoBar
                 && mDialogVisibilitySupplier != null
                 && mDialogVisibilitySupplier.get();
-    }
-
-    private static boolean isClosingEntireTabGroup(UndoClosureSnapshot snapshot) {
-        if (snapshot.groups.isEmpty()) return false;
-        for (GroupData groupData : snapshot.groups.values()) {
-            if (groupData.survivesInModel) return false;
-        }
-        return true;
-    }
-
-    private static boolean hasSelectedTab(UndoClosureSnapshot snapshot) {
-        for (ClosedTab tab : snapshot.tabs) {
-            if (tab.wasSelected) return true;
-        }
-        return false;
     }
 }

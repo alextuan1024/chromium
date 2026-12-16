@@ -3,16 +3,15 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <utility>
 
 #include "base/callback_list.h"
 #include "base/command_line.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory_coordinator/memory_coordinator_features.h"
-#include "base/memory_coordinator/utils.h"
+#include "base/memory_coordinator/memory_limit.h"
 #include "base/test/metrics/histogram_tester.h"
-#include "base/test/scoped_amount_of_physical_memory_override.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_mock_time_task_runner.h"
 #include "base/test/test_timeouts.h"
@@ -24,6 +23,9 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_instance.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/common/child_process_id.h"
+#include "content/public/common/content_features.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
@@ -49,8 +51,8 @@ using testing::Contains;
 using testing::Not;
 using testing::Property;
 
-class SpareRenderProcessHostManagerTestBase : public ContentBrowserTest,
-                                              public RenderProcessHostObserver {
+class SpareRenderProcessHostManagerTest : public ContentBrowserTest,
+                                          public RenderProcessHostObserver {
  public:
   void SetUpOnMainThread() override {
     // Support multiple sites on the test server.
@@ -78,15 +80,6 @@ class SpareRenderProcessHostManagerTestBase : public ContentBrowserTest,
     observation_.Observe(rph);
   }
 
-  void CreateSpareRendererWithoutTimeout() {
-    SpareRenderProcessHostManagerImpl::Get().WarmupSpare(browser_context());
-  }
-
-  void CreateSpareRendererWithTimeout(base::TimeDelta timeout) {
-    SpareRenderProcessHostManagerImpl::Get().WarmupSpare(browser_context(),
-                                                         timeout);
-  }
-
   // RenderProcessHostObserver:
   void RenderProcessExited(RenderProcessHost* host,
                            const ChildProcessTerminationInfo& info) override {
@@ -103,22 +96,6 @@ class SpareRenderProcessHostManagerTestBase : public ContentBrowserTest,
   base::ScopedObservation<RenderProcessHost, RenderProcessHostObserver>
       observation_{this};
   base::OnceClosure process_exit_callback_;
-};
-
-class SpareRenderProcessHostManagerTest
-    : public SpareRenderProcessHostManagerTestBase {
- public:
-  SpareRenderProcessHostManagerTest() {
-    // The AndroidWarmUpSpareRendererWithTimeout will stop
-    // PrepareForFutureRequests from creating a delayed process. Disable so that
-    // we can test the defer behavior.
-    scoped_feature_list_.InitWithFeatureStates(
-        {{features::kAndroidWarmUpSpareRendererWithTimeout, false},
-         {features::kMultipleSpareRPHs, false}});
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 // The test verifies that no spare renderer is present when the manager
@@ -227,8 +204,8 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
       "BrowserRenderProcessHost.SpareProcessDelayTime", 1);
 }
 
-// The test verifies the deferred render process creation is only overridden
-// when WarmupSpare is called without a timeout
+// Verifies that calling WarmupSpare during a deferred spare render process
+// creation creates the spare immediately and records the delay time.
 IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
                        WarmupSpareDuringDefer) {
   constexpr base::TimeDelta kDelay = base::Seconds(1);
@@ -239,29 +216,14 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
   auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
   spare_manager.SetDeferTimerTaskRunnerForTesting(task_runner);
 
-  // Check that a delayed spare render host creation will be cancelled if
-  // WarmupSpare is called without a timeout.
   spare_manager.PrepareForFutureRequests(browser_context(), kDelay);
   spare_manager.WarmupSpare(browser_context());
   EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
   histogram_tester.ExpectTotalCount(
       "BrowserRenderProcessHost.SpareProcessDelayTime", 1);
-  // Reset the spare renderer manager.
-  spare_manager.CleanupSparesForTesting();
-  EXPECT_TRUE(spare_manager.GetSpares().empty());
-
-  // Check that a delayed spare render host creation will not be cancelled if
-  // WarmupSpare is called with a timeout.
-  constexpr base::TimeDelta kTimeout = base::Milliseconds(500);
-  spare_manager.PrepareForFutureRequests(browser_context(), kDelay);
-  spare_manager.WarmupSpare(browser_context(), kTimeout);
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
-  task_runner->FastForwardBy(kTimeout);
-  EXPECT_TRUE(spare_manager.GetSpares().empty());
-  task_runner->FastForwardBy(kDelay - kTimeout);
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
 
   spare_manager.CleanupSparesForTesting();
+  EXPECT_TRUE(spare_manager.GetSpares().empty());
 }
 
 IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
@@ -309,138 +271,83 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
   }
 }
 
-// Verifies that creating a spare renderer without a timeout
-// will create a spare renderer and destroy it after the timeout.
-IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
-                       CreateWithTimeoutDestroyedAfterTimeout) {
-  base::HistogramTester histogram_tester;
-  scoped_refptr<base::TestMockTimeTaskRunner> task_runner =
-      new base::TestMockTimeTaskRunner();
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  spare_manager.SetDeferTimerTaskRunnerForTesting(task_runner);
-  base::TimeDelta kTimeout = base::Seconds(1);
+class PrivilegedWebContentsSpareEnabledTest
+    : public SpareRenderProcessHostManagerTest {
+ public:
+  PrivilegedWebContentsSpareEnabledTest() {
+    scoped_feature_list_.InitAndEnableFeature(
+        features::kSpareRendererForPrivilegedWebContents);
+  }
 
-  // Setup a spare renderer with a timeout
-  CreateSpareRendererWithTimeout(kTimeout);
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
-  // After the timeout the spare renderer shall be destroyed
-  task_runner->FastForwardBy(kTimeout);
-  base::RunLoop().RunUntilIdle();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 0u);
-  histogram_tester.ExpectUniqueSample(
-      "BrowserRenderProcessHost.SpareRendererDispatchResult",
-      SpareRendererDispatchResult::kTimeout, 1);
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
 
-  BrowserContext* browser_context =
-      ShellContentBrowserClient::Get()->browser_context();
+// Verifies that with kSpareRendererForPrivilegedWebContents enabled, a
+// privileged WebContents adopts a warm generic spare renderer and locks it as
+// privileged.
+IN_PROC_BROWSER_TEST_F(PrivilegedWebContentsSpareEnabledTest,
+                       PrivilegedWebContentsAdoptsSpare) {
   ASSERT_TRUE(embedded_test_server()->Start());
+
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+  spare_manager.CleanupSparesForTesting();
+  spare_manager.WarmupSpare(browser_context());
+  ASSERT_EQ(1u, spare_manager.GetSpareIds().size());
+  const ChildProcessId spare_id = spare_manager.GetSpareIds()[0];
+
+  WebContents::CreateParams params(browser_context());
+  WebContents::PrivilegedParams privileged_params;
+  privileged_params.feature_id = 42;
+  params.privileged_params = privileged_params;
+  std::unique_ptr<WebContents> privileged = WebContents::Create(params);
+
   GURL test_url = embedded_test_server()->GetURL("/simple_page.html");
-  scoped_refptr<SiteInstance> test_site_instance =
-      SiteInstance::CreateForURL(browser_context, test_url);
-  // No spare renderer will be assigned for navigations
-  EXPECT_FALSE(spare_manager.MaybeTakeSpare(
-      browser_context, static_cast<SiteInstanceImpl*>(test_site_instance.get()),
-      ProcessAllocationContext{
-          ProcessAllocationSource::kNavigationRequest,
-          NavigationProcessAllocationContext{
-              ProcessAllocationNavigationStage::kBeforeNetworkRequest,
-              /*navigation_id=*/0, RequiresNewProcessForCoop(false),
-              IsOutermostMainFrame(true)}}));
-  histogram_tester.ExpectUniqueSample(
-      "BrowserRenderProcessHost.NoSparePresentReason2",
-      NoSpareRendererReason::kTimeout, 1);
-  histogram_tester.ExpectUniqueSample(
-      "BrowserRenderProcessHost.NoSpareRenderer.AllocationSource.Timeout",
-      ProcessAllocationSource::kNavigationRequest, 1);
-  histogram_tester.ExpectUniqueSample(
-      "BrowserRenderProcessHost.NoSpareRenderer.NavigationStage.Timeout",
-      ProcessAllocationNavigationStage::kBeforeNetworkRequest, 1);
-  histogram_tester.ExpectUniqueSample(
-      "BrowserRenderProcessHost.NoSpareRenderer.ForCOOP.Timeout", false, 1);
-  // The base::ElapsedTimer will record the wall time rather than the time
-  // elapsed in the TestMockTimeTaskRunner. We can only verify the sample
-  // count.
-  histogram_tester.ExpectTotalCount(
-      "BrowserRenderProcessHost.SpareProcessMaybeTakeTime", 1);
+  ASSERT_TRUE(NavigateToURL(privileged.get(), test_url));
+
+  RenderProcessHost* rph = privileged->GetPrimaryMainFrame()->GetProcess();
+  EXPECT_TRUE(rph->IsPrivileged());
+  EXPECT_EQ(spare_id, rph->GetID());
 }
 
-// Verifies that creating a spare renderer without a timeout
-// shall compare the timeout with the current renderer.
-IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
-                       MultipleCreateOverrideBehavior) {
+class PrivilegedWebContentsSpareDisabledTest
+    : public SpareRenderProcessHostManagerTest {
+ public:
+  PrivilegedWebContentsSpareDisabledTest() {
+    scoped_feature_list_.InitAndDisableFeature(
+        features::kSpareRendererForPrivilegedWebContents);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Verifies that disabling kSpareRendererForPrivilegedWebContents prevents a
+// privileged WebContents from adopting a warm spare renderer while keeping the
+// spare available.
+IN_PROC_BROWSER_TEST_F(PrivilegedWebContentsSpareDisabledTest,
+                       PrivilegedWebContentsDoesNotAdoptSpare) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
   auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  scoped_refptr<base::TestMockTimeTaskRunner> task_runner =
-      new base::TestMockTimeTaskRunner();
-  spare_manager.SetDeferTimerTaskRunnerForTesting(task_runner);
-  base::TimeDelta kTimeoutShort = base::Seconds(1);
-  base::TimeDelta kTimeoutLong = base::Seconds(2);
-
-  // Setup a spare renderer without a timeout
-  CreateSpareRendererWithoutTimeout();
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  RenderProcessHost* created_renderer = spare_manager.GetSpares()[0];
-  EXPECT_NE(nullptr, created_renderer);
-  // Creating a spare renderer with a timeout shall not override
-  // the timeout.
-  CreateSpareRendererWithTimeout(kTimeoutShort);
-  task_runner->FastForwardBy(kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  // Verify that the spare render process itself does not get recreated
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  EXPECT_EQ(created_renderer, spare_manager.GetSpares()[0]);
   spare_manager.CleanupSparesForTesting();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 0u);
+  spare_manager.WarmupSpare(browser_context());
+  ASSERT_EQ(1u, spare_manager.GetSpareIds().size());
+  const ChildProcessId spare_id = spare_manager.GetSpareIds()[0];
 
-  // Setup a spare renderer with a timeout
-  CreateSpareRendererWithTimeout(kTimeoutShort);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  created_renderer = spare_manager.GetSpares()[0];
-  EXPECT_NE(nullptr, created_renderer);
-  // Creating a spare renderer without a timeout cancels the timer.
-  CreateSpareRendererWithoutTimeout();
-  task_runner->FastForwardBy(kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  // Verify that the spare render process itself does not get recreated
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  EXPECT_EQ(created_renderer, spare_manager.GetSpares()[0]);
-  spare_manager.CleanupSparesForTesting();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 0u);
+  WebContents::CreateParams params(browser_context());
+  WebContents::PrivilegedParams privileged_params;
+  privileged_params.feature_id = 42;
+  params.privileged_params = privileged_params;
+  std::unique_ptr<WebContents> privileged = WebContents::Create(params);
 
-  // First create a spare renderer with a long timeout
-  CreateSpareRendererWithTimeout(kTimeoutLong);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  created_renderer = spare_manager.GetSpares()[0];
-  EXPECT_NE(nullptr, created_renderer);
-  // Creating a spare renderer with a short timeout shall not override
-  // the timeout.
-  CreateSpareRendererWithTimeout(kTimeoutShort);
-  task_runner->FastForwardBy(kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  // Verify that the spare render process itself does not get recreated
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  EXPECT_EQ(created_renderer, spare_manager.GetSpares()[0]);
-  // The spare renderer shall be destroyed after the long timeout.
-  task_runner->FastForwardBy(kTimeoutLong - kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 0u);
+  GURL test_url = embedded_test_server()->GetURL("/simple_page.html");
+  ASSERT_TRUE(NavigateToURL(privileged.get(), test_url));
 
-  // First create a spare renderer with a short timeout
-  CreateSpareRendererWithTimeout(kTimeoutShort);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  created_renderer = spare_manager.GetSpares()[0];
-  EXPECT_NE(nullptr, created_renderer);
-  // Creating a spare renderer with a long timeout shall override
-  // the timeout.
-  CreateSpareRendererWithTimeout(kTimeoutLong);
-  task_runner->FastForwardBy(kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  // Verify that the spare render process itself does not get recreated
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  EXPECT_EQ(created_renderer, spare_manager.GetSpares()[0]);
-  // The spare renderer shall be destroyed after the long timeout.
-  task_runner->FastForwardBy(kTimeoutLong - kTimeoutShort);
-  base::RunLoop().RunUntilIdle();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 0u);
+  RenderProcessHost* rph = privileged->GetPrimaryMainFrame()->GetProcess();
+  EXPECT_TRUE(rph->IsPrivileged());
+  EXPECT_NE(spare_id, rph->GetID());
+  EXPECT_THAT(spare_manager.GetSpareIds(), Contains(spare_id));
 }
 
 IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
@@ -666,8 +573,8 @@ class TopChromeWebUIContentBrowserClient
   explicit TopChromeWebUIContentBrowserClient(const GURL& top_chrome_url)
       : top_chrome_url_(top_chrome_url) {}
 
-  bool IsTopChromeWebUIURL(const GURL& url) override {
-    return url == top_chrome_url_;
+  bool ShouldUseTopChromeWebUIProcess(const GURL& site_url) override {
+    return site_url == top_chrome_url_;
   }
 
  private:
@@ -844,25 +751,6 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
   content::SpareRenderProcessHostManagerImpl::Get().WarmupSpare(
       shell()->web_contents()->GetBrowserContext());
   shell()->web_contents()->Close();
-
-  // The verification is that there are no DCHECKs or UaF anywhere during test
-  // tear down.
-}
-
-// Verifies that the destroy timeout triggered after closing
-// is correctly handled.
-IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
-                       DestroyTimeoutDuringClosing) {
-  base::TimeDelta kTimeout = base::Seconds(1);
-  scoped_refptr<base::TestMockTimeTaskRunner> task_runner =
-      new base::TestMockTimeTaskRunner();
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  spare_manager.SetDeferTimerTaskRunnerForTesting(task_runner);
-  spare_manager.WarmupSpare(shell()->web_contents()->GetBrowserContext(),
-                            kTimeout);
-  shell()->web_contents()->Close();
-  task_runner->FastForwardBy(kTimeout);
-  base::RunLoop().RunUntilIdle();
 
   // The verification is that there are no DCHECKs or UaF anywhere during test
   // tear down.
@@ -1097,290 +985,8 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerTest,
       true, 1);
 }
 
-#if BUILDFLAG(IS_ANDROID)
-
-class SpareRenderProcessHostManagerMemoryThresholdBrowserTest
-    : public SpareRenderProcessHostManagerTestBase {
- public:
-  SpareRenderProcessHostManagerMemoryThresholdBrowserTest() {
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        features::kAndroidWarmUpSpareRendererWithTimeout,
-        {{"spare_renderer_available_memory_threshold_enabled", "true"},
-         {"large_memory_device_threshold_mb", "4200"},
-         {"limited_memory_device_available_memory_threshold_mb", "100"},
-         {"large_memory_device_available_memory_threshold_mb", "150"}});
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerMemoryThresholdBrowserTest,
-                       CorrectThresholdLogic) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-
-  {
-    base::test::ScopedAmountOfPhysicalMemoryOverride memory_override(
-        base::MiB(2048));
-    EXPECT_FALSE(
-        spare_manager.ShouldCreateSpareRendererWithAvailableMemory(50));
-    EXPECT_TRUE(
-        spare_manager.ShouldCreateSpareRendererWithAvailableMemory(120));
-  }
-
-  {
-    base::test::ScopedAmountOfPhysicalMemoryOverride memory_override(
-        base::MiB(8192));
-    EXPECT_FALSE(
-        spare_manager.ShouldCreateSpareRendererWithAvailableMemory(120));
-    EXPECT_TRUE(
-        spare_manager.ShouldCreateSpareRendererWithAvailableMemory(180));
-  }
-}
-
-class AndroidSpareRendererProcessHostManagerTest
-    : public SpareRenderProcessHostManagerTest {
- public:
-  AndroidSpareRendererProcessHostManagerTest() {
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        features::kAndroidWarmUpSpareRendererWithTimeout,
-        {
-            {"spare_renderer_available_memory_threshold_enabled", "false"},
-            {features::kAndroidSpareRendererKillWhenBackgrounded.name, "true"},
-            {features::kAndroidSpareRendererOnlyForNavigation.name, "true"},
-            {features::kAndroidSpareRendererAddNavigationThrottle.name, "true"},
-        });
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(AndroidSpareRendererProcessHostManagerTest,
-                       KillSpareRendererWhenAppBackgrounded) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  // Notify a foreground state to start the test as foreground.
-  base::android::ApplicationStatusListener::NotifyApplicationStateChange(
-      base::android::ApplicationState::
-          APPLICATION_STATE_HAS_RUNNING_ACTIVITIES);
-  BrowserContext* browser_context =
-      ShellContentBrowserClient::Get()->browser_context();
-  spare_manager.WarmupSpare(browser_context);
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
-  RenderProcessHost* rph = spare_manager.GetSpares().back();
-
-  // Send backgrounded event
-  base::android::ApplicationStatusListener::NotifyApplicationStateChange(
-      base::android::ApplicationState::
-          APPLICATION_STATE_HAS_STOPPED_ACTIVITIES);
-  RenderProcessHostWatcher process_watcher(
-      rph, RenderProcessHostWatcher::WATCH_FOR_HOST_DESTRUCTION);
-  process_watcher.Wait();
-  EXPECT_TRUE(spare_manager.GetSpares().empty());
-}
-
-IN_PROC_BROWSER_TEST_F(AndroidSpareRendererProcessHostManagerTest,
-                       OnlyForNavigationWithThrottle) {
-  ASSERT_TRUE(embedded_test_server()->Start());
-
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  BrowserContext* browser_context =
-      ShellContentBrowserClient::Get()->browser_context();
-  spare_manager.WarmupSpare(browser_context);
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
-
-  GURL test_url = embedded_test_server()->GetURL("/simple_page.html");
-  scoped_refptr<SiteInstance> test_site_instance =
-      SiteInstance::CreateForURL(browser_context, test_url);
-  base::HistogramTester histogram_tester;
-
-  // Emulate a non-navigation process allocation. The
-  // kServiceWorkerProcessManager source is only used for testing.
-  // Since the feature AndroidSpareRendererOnlyForNavigation is enabled,
-  // the allocation will not get a spare renderer.
-  EXPECT_FALSE(spare_manager.MaybeTakeSpare(
-      browser_context, static_cast<SiteInstanceImpl*>(test_site_instance.get()),
-      ProcessAllocationContext{
-          ProcessAllocationSource::kServiceWorkerProcessManager}));
-  // Also verify that the SpareProcessMaybeTakeAction UMA correctly records the
-  // reason.
-  histogram_tester.ExpectBucketCount(
-      "BrowserRenderProcessHost.SpareProcessMaybeTakeAction",
-      content::RenderProcessHostImpl::SpareProcessMaybeTakeAction::
-          kRefusedNonNavigation,
-      1);
-
-  // Navigation request after network response cannot allocate a spare renderer.
-  EXPECT_FALSE(spare_manager.MaybeTakeSpare(
-      browser_context, static_cast<SiteInstanceImpl*>(test_site_instance.get()),
-      ProcessAllocationContext{
-          ProcessAllocationSource::kNavigationRequest,
-          NavigationProcessAllocationContext{
-              ProcessAllocationNavigationStage::kAfterResponse,
-              /*navigation_id=*/0, RequiresNewProcessForCoop(false),
-              IsOutermostMainFrame(true)}}));
-  histogram_tester.ExpectBucketCount(
-      "BrowserRenderProcessHost.SpareProcessMaybeTakeAction",
-      content::RenderProcessHostImpl::SpareProcessMaybeTakeAction::
-          kCannotAddThrottle,
-      1);
-
-  // Navigation request before network response can still allocate a spare
-  // renderer.
-  EXPECT_TRUE(spare_manager.MaybeTakeSpare(
-      browser_context, static_cast<SiteInstanceImpl*>(test_site_instance.get()),
-      ProcessAllocationContext{
-          ProcessAllocationSource::kNavigationRequest,
-          NavigationProcessAllocationContext{
-              ProcessAllocationNavigationStage::kBeforeNetworkRequest,
-              /*navigation_id=*/0, RequiresNewProcessForCoop(false),
-              IsOutermostMainFrame(true)}}));
-}
-#endif
-
-class ExtraSpareRenderProcessHostManagerTest
-    : public SpareRenderProcessHostManagerTest {
- public:
-  ExtraSpareRenderProcessHostManagerTest() {
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        features::kMultipleSpareRPHs,
-        {
-            {features::kMultipleSpareRPHsCount.name, "2"},
-        });
-  }
-
-  void WaitForNextSpareReady() {
-    auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-    auto& spares = spare_manager.GetSpares();
-    ASSERT_FALSE(spares.empty());
-    RenderProcessHost* next_spare_rph = spares.back();
-    ASSERT_FALSE(next_spare_rph->IsReady());
-
-    RenderProcessHostWatcher watcher(
-        next_spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
-    watcher.Wait();
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-
-  base::test::ScopedAmountOfPhysicalMemoryOverride
-      scoped_amount_of_physical_memory_override_{base::GiB(8)};
-};
-
-IN_PROC_BROWSER_TEST_F(ExtraSpareRenderProcessHostManagerTest, ExtraSpares) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-
-  // Initially zero spares.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 0u);
-
-  // Explicitly start a spare renderer.
-  spare_manager.WarmupSpare(browser_context());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  WaitForNextSpareReady();
-
-  // An extra spare is automatically started after the previous one is ready.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-  WaitForNextSpareReady();
-
-  // We've hit the limit, no extra spare is started.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-}
-
-IN_PROC_BROWSER_TEST_F(ExtraSpareRenderProcessHostManagerTest, BrowserNotIdle) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  spare_manager.SetIsBrowserIdleForTesting(false);
-
-  // Initially zero spares.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 0u);
-
-  // Explicitly start a spare renderer.
-  spare_manager.WarmupSpare(browser_context());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  WaitForNextSpareReady();
-
-  // An extra spare is *not* automatically started after the previous one is
-  // ready.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-
-  spare_manager.SetIsBrowserIdleForTesting(true);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-}
-
-IN_PROC_BROWSER_TEST_F(ExtraSpareRenderProcessHostManagerTest,
-                       CleanupExtraSpares) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-
-  // Initially zero spares.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 0u);
-
-  // Create the first spare manually. Keep the browser non-idle so the first
-  // spare becoming ready cannot trigger automatic extra-spare creation before
-  // the one-spare CleanupExtraSpares() check below.
-  spare_manager.SetIsBrowserIdleForTesting(false);
-  spare_manager.WarmupSpare(browser_context());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  RenderProcessHost* first_spare = spare_manager.GetSpares()[0];
-
-  // CleanupExtraSpares() should be a no-op when there are no extra spares.
-  spare_manager.CleanupExtraSpares(std::nullopt);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  ASSERT_EQ(spare_manager.GetSpares()[0], first_spare);
-
-  // A second spare is started automatically after the first one is ready, if
-  // the browser is idle.
-  spare_manager.SetIsBrowserIdleForTesting(true);
-  WaitForNextSpareReady();
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-  WaitForNextSpareReady();
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-
-  spare_manager.CleanupExtraSpares(std::nullopt);
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  ASSERT_EQ(spare_manager.GetSpares()[0], first_spare);
-  EXPECT_TRUE(spare_manager.GetSpares()[0]->IsReady());
-}
-
-class LowMemoryExtraSpareRenderProcessHostManagerTest
-    : public ExtraSpareRenderProcessHostManagerTest {
- public:
-  void WaitForNextSpareReady() {
-    auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-    auto& spares = spare_manager.GetSpares();
-    ASSERT_FALSE(spares.empty());
-    RenderProcessHost* next_spare_rph = spares.back();
-    ASSERT_FALSE(next_spare_rph->IsReady());
-
-    RenderProcessHostWatcher watcher(
-        next_spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
-    watcher.Wait();
-  }
-
- private:
-  base::test::ScopedAmountOfPhysicalMemoryOverride
-      scoped_amount_of_physical_memory_override_{base::GiB(2)};
-};
-
-IN_PROC_BROWSER_TEST_F(LowMemoryExtraSpareRenderProcessHostManagerTest,
-                       LowMemory) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-
-  // Initially zero spares.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 0u);
-
-  // Explicitly start a spare renderer.
-  spare_manager.WarmupSpare(browser_context());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  WaitForNextSpareReady();
-
-  // An extra spare is *not* automatically started after the previous one is
-  // ready.
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-}
-
 struct MemoryPressureTestParams {
-  bool enable_multiple_spares;
-  bool keep_one_alive;
+  bool kill_spare_on_memory_pressure;
   bool use_critical_memory_pressure_threshold;
   base::MemoryLimit memory_limit;
   size_t expected_spares_after_pressure;
@@ -1391,79 +997,74 @@ class SpareRenderProcessHostManagerMemoryPressureParamTest
       public testing::WithParamInterface<MemoryPressureTestParams> {
  public:
   SpareRenderProcessHostManagerMemoryPressureParamTest() {
-    std::vector<base::test::FeatureRefAndParams> enabled_features;
-    std::vector<base::test::FeatureRef> disabled_features;
+    std::vector<base::test::FeatureRef> enabled_features;
+    std::vector<base::test::FeatureRef> disabled_features = {
+        kKillSpareRenderOnCriticalMemoryPressure,
+    };
 
-    enabled_features.push_back({kKillSpareRenderOnMemoryPressure, {}});
-
-    if (GetParam().keep_one_alive) {
-      enabled_features.push_back({kSpareRPHKeepOneAliveOnMemoryPressure, {}});
+    if (GetParam().kill_spare_on_memory_pressure) {
+      enabled_features.push_back(kKillSpareRenderOnMemoryPressure);
     } else {
-      disabled_features.push_back(kSpareRPHKeepOneAliveOnMemoryPressure);
+      disabled_features.push_back(kKillSpareRenderOnMemoryPressure);
     }
 
     if (GetParam().use_critical_memory_pressure_threshold) {
-      enabled_features.push_back({kSpareRPHUseCriticalMemoryPressure, {}});
+      enabled_features.push_back(kSpareRPHUseCriticalMemoryPressure);
     } else {
       disabled_features.push_back(kSpareRPHUseCriticalMemoryPressure);
     }
 
-    if (GetParam().enable_multiple_spares) {
-      enabled_features.push_back(
-          {features::kMultipleSpareRPHs,
-           {{features::kMultipleSpareRPHsCount.name, "2"}}});
-      memory_override_.emplace(base::GiB(8));
-    } else {
-      disabled_features.push_back(features::kMultipleSpareRPHs);
-    }
-
-    scoped_feature_list_.InitWithFeaturesAndParameters(enabled_features,
-                                                       disabled_features);
+    scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
   }
 
-  void WaitForNextSpareReady() {
+  void WaitForSpareReady() {
     auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
     auto& spares = spare_manager.GetSpares();
     ASSERT_FALSE(spares.empty());
-    RenderProcessHost* next_spare_rph = spares.back();
-    ASSERT_FALSE(next_spare_rph->IsReady());
+    RenderProcessHost* spare_rph = spares.back();
+    if (spare_rph->IsReady()) {
+      return;
+    }
 
     RenderProcessHostWatcher watcher(
-        next_spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
+        spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
     watcher.Wait();
   }
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
-  // Simulates sufficient physical memory (8GB) to allow extra spares
-  // allocation.
-  std::optional<base::test::ScopedAmountOfPhysicalMemoryOverride>
-      memory_override_;
 };
 
-// Verifies that memory pressure destroys spare renderers based on parameters.
+// Verifies that memory pressure destroys the spare renderer based on feature
+// flags and thresholds.
 IN_PROC_BROWSER_TEST_P(SpareRenderProcessHostManagerMemoryPressureParamTest,
                        PressureResponse) {
   auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
   spare_manager.WarmupSpare(browser_context());
   ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
+  WaitForSpareReady();
 
-  if (GetParam().enable_multiple_spares) {
-    WaitForNextSpareReady();
-    ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-    WaitForNextSpareReady();
-  }
-
-  // Trigger memory pressure.
+  base::HistogramTester histogram_tester;
   content::test::ScopedMemoryLimitOverride memory_override(
       "SpareRenderProcessHostManagerImpl");
+
+  // OnUpdateMemoryLimit() must not evict an existing spare.
   memory_override.SetLimit(GetParam().memory_limit);
+  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
+
   memory_override.NotifyReleaseMemory();
 
   EXPECT_EQ(spare_manager.GetSpares().size(),
             GetParam().expected_spares_after_pressure);
   if (GetParam().expected_spares_after_pressure > 0) {
     EXPECT_TRUE(spare_manager.GetSpares()[0]->IsReady());
+    histogram_tester.ExpectBucketCount(
+        "BrowserRenderProcessHost.SpareRendererDispatchResult",
+        SpareRendererDispatchResult::kMemoryPressure, 0);
+  } else {
+    histogram_tester.ExpectUniqueSample(
+        "BrowserRenderProcessHost.SpareRendererDispatchResult",
+        SpareRendererDispatchResult::kMemoryPressure, 1);
   }
 }
 
@@ -1472,247 +1073,34 @@ INSTANTIATE_TEST_SUITE_P(
     SpareRenderProcessHostManagerMemoryPressureParamTest,
     testing::Values(
         MemoryPressureTestParams{
-            /*enable_multiple_spares=*/false,
-            /*keep_one_alive=*/false,
+            /*kill_spare_on_memory_pressure=*/true,
             /*use_critical_memory_pressure_threshold=*/false,
             /*memory_limit=*/base::MemoryLimit::ModeratePressureThreshold(),
             /*expected_spares_after_pressure=*/0u},
         MemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/false,
+            /*kill_spare_on_memory_pressure=*/true,
+            /*use_critical_memory_pressure_threshold=*/true,
             /*memory_limit=*/base::MemoryLimit::ModeratePressureThreshold(),
             /*expected_spares_after_pressure=*/1u},
         MemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/true,
-            /*memory_limit=*/base::MemoryLimit::ModeratePressureThreshold(),
-            /*expected_spares_after_pressure=*/2u},
-        MemoryPressureTestParams{
-            /*enable_multiple_spares=*/false,
-            /*keep_one_alive=*/false,
+            /*kill_spare_on_memory_pressure=*/true,
             /*use_critical_memory_pressure_threshold=*/true,
             /*memory_limit=*/base::MemoryLimit::CriticalPressureThreshold(),
-            /*expected_spares_after_pressure=*/0u}));
-
-struct StatefulMemoryPressureTestParams {
-  bool enable_multiple_spares;
-  bool keep_one_alive;
-  bool use_critical_memory_pressure_threshold;
-  bool kill_spare_on_memory_pressure;
-  base::MemoryLimit memory_limit;
-  size_t expected_spares_after_pressure;
-};
-
-class SpareRenderProcessHostManagerStatefulMemoryPressureParamTest
-    : public SpareRenderProcessHostManagerTest,
-      public testing::WithParamInterface<StatefulMemoryPressureTestParams> {
- public:
-  SpareRenderProcessHostManagerStatefulMemoryPressureParamTest() {
-    std::vector<base::test::FeatureRefAndParams> enabled_features;
-    std::vector<base::test::FeatureRef> disabled_features;
-
-    enabled_features.push_back({base::kStatefulMemoryPressure, {}});
-
-    if (GetParam().kill_spare_on_memory_pressure) {
-      enabled_features.push_back({kKillSpareRenderOnMemoryPressure, {}});
-    } else {
-      disabled_features.push_back(kKillSpareRenderOnMemoryPressure);
-    }
-
-    if (GetParam().keep_one_alive) {
-      enabled_features.push_back({kSpareRPHKeepOneAliveOnMemoryPressure, {}});
-    } else {
-      disabled_features.push_back(kSpareRPHKeepOneAliveOnMemoryPressure);
-    }
-
-    if (GetParam().use_critical_memory_pressure_threshold) {
-      enabled_features.push_back({kSpareRPHUseCriticalMemoryPressure, {}});
-    } else {
-      disabled_features.push_back(kSpareRPHUseCriticalMemoryPressure);
-    }
-
-    if (GetParam().enable_multiple_spares) {
-      enabled_features.push_back(
-          {features::kMultipleSpareRPHs,
-           {{features::kMultipleSpareRPHsCount.name, "2"}}});
-      memory_override_.emplace(base::GiB(8));
-    } else {
-      disabled_features.push_back(features::kMultipleSpareRPHs);
-    }
-
-    scoped_feature_list_.InitWithFeaturesAndParameters(enabled_features,
-                                                       disabled_features);
-  }
-
-  void WaitForNextSpareReady() {
-    auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-    auto& spares = spare_manager.GetSpares();
-    ASSERT_FALSE(spares.empty());
-    RenderProcessHost* next_spare_rph = spares.back();
-    ASSERT_FALSE(next_spare_rph->IsReady());
-
-    RenderProcessHostWatcher watcher(
-        next_spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
-    watcher.Wait();
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-  // Simulates sufficient physical memory (8GB) to allow extra spares
-  // allocation.
-  std::optional<base::test::ScopedAmountOfPhysicalMemoryOverride>
-      memory_override_;
-};
-
-IN_PROC_BROWSER_TEST_P(
-    SpareRenderProcessHostManagerStatefulMemoryPressureParamTest,
-    StatefulPressureResponse) {
-  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
-  spare_manager.WarmupSpare(browser_context());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  WaitForNextSpareReady();
-
-  if (GetParam().enable_multiple_spares) {
-    ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-    WaitForNextSpareReady();
-  }
-
-  const size_t initial_spares = GetParam().enable_multiple_spares ? 2u : 1u;
-  base::HistogramTester histogram_tester;
-
-  content::test::ScopedMemoryLimitOverride memory_override(
-      "SpareRenderProcessHostManagerImpl");
-
-  // Non-destructive update: OnUpdateMemoryLimit() must not evict spares.
-  memory_override.SetLimit(GetParam().memory_limit);
-  EXPECT_EQ(spare_manager.GetSpares().size(), initial_spares);
-  for (RenderProcessHost* spare : spare_manager.GetSpares()) {
-    EXPECT_TRUE(spare->IsReady());
-  }
-
-  // Release phase: OnReleaseMemory() trims down to the target limit.
-  memory_override.NotifyReleaseMemory();
-
-  EXPECT_EQ(spare_manager.GetSpares().size(),
-            GetParam().expected_spares_after_pressure);
-  if (GetParam().expected_spares_after_pressure > 0) {
-    EXPECT_TRUE(spare_manager.GetSpares()[0]->IsReady());
-  }
-
-  const size_t expected_trimmed =
-      initial_spares - GetParam().expected_spares_after_pressure;
-  if (expected_trimmed > 0) {
-    histogram_tester.ExpectBucketCount(
-        "BrowserRenderProcessHost.SpareRendererDispatchResult",
-        SpareRendererDispatchResult::kMemoryPressure, expected_trimmed);
-  }
-
-  // Step-up replenishment: Relieving memory pressure back to 100% allows the
-  // pool to recover back to `initial_spares`.
-  memory_override.SetLimit(base::MemoryLimit::Default());
-  if (spare_manager.GetSpares().empty()) {
-    spare_manager.WarmupSpare(browser_context());
-  }
-  while (spare_manager.GetSpares().size() < initial_spares ||
-         !spare_manager.GetSpares().back()->IsReady()) {
-    WaitForNextSpareReady();
-  }
-  EXPECT_EQ(spare_manager.GetSpares().size(), initial_spares);
-  for (RenderProcessHost* spare : spare_manager.GetSpares()) {
-    EXPECT_TRUE(spare->IsReady());
-  }
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    SpareRenderProcessHostManagerStatefulMemoryPressureParamTest,
-    testing::Values(
-        // Standard multi-spare with keep_one_alive: 50% limit keeps 1 spare.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(50),
-            /*expected_spares_after_pressure=*/1u},
-        // Standard multi-spare with keep_one_alive: 25% limit clamps to 1
-        // spare.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(25),
-            /*expected_spares_after_pressure=*/1u},
-        // Standard multi-spare with keep_one_alive: 0% limit trims all to 0.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(0),
             /*expected_spares_after_pressure=*/0u},
-        // Aggressive mode (keep_one_alive disabled): 25% limit scales to 0
-        // spares.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/false,
-            /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(25),
-            /*expected_spares_after_pressure=*/0u},
-        // Main toggle disabled: killing disabled keeps all 2 spares at 0%
-        // limit.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/false,
+        MemoryPressureTestParams{
             /*kill_spare_on_memory_pressure=*/false,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(0),
-            /*expected_spares_after_pressure=*/2u},
-        // Critical-only mode: moderate pressure (50%) does not trim.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/true,
-            /*use_critical_memory_pressure_threshold=*/true,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(50),
-            /*expected_spares_after_pressure=*/2u},
-        // Critical-only mode: critical pressure (0%) trims to 0.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/true,
-            /*keep_one_alive=*/false,
-            /*use_critical_memory_pressure_threshold=*/true,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(0),
-            /*expected_spares_after_pressure=*/0u},
-        // Single spare with keep_one_alive: 50% limit keeps 1 spare.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/false,
-            /*keep_one_alive=*/true,
             /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(50),
-            /*expected_spares_after_pressure=*/1u},
-        // Single spare without keep_one_alive: 50% limit trims to 0 spares.
-        StatefulMemoryPressureTestParams{
-            /*enable_multiple_spares=*/false,
-            /*keep_one_alive=*/false,
-            /*use_critical_memory_pressure_threshold=*/false,
-            /*kill_spare_on_memory_pressure=*/true,
-            /*memory_limit=*/base::MemoryLimit::FromPercent(50),
-            /*expected_spares_after_pressure=*/0u}));
+            /*memory_limit=*/base::MemoryLimit::CriticalPressureThreshold(),
+            /*expected_spares_after_pressure=*/1u}));
 
-class SpareRenderProcessHostManagerStatefulKillDisabledTest
-    : public ExtraSpareRenderProcessHostManagerTest {
+class SpareRenderProcessHostManagerKillDisabledTest
+    : public SpareRenderProcessHostManagerTest {
  public:
-  SpareRenderProcessHostManagerStatefulKillDisabledTest() {
+  SpareRenderProcessHostManagerKillDisabledTest() {
     scoped_feature_list_.InitWithFeatures(
-        /*enabled_features=*/{base::kStatefulMemoryPressure},
+        /*enabled_features=*/{},
         /*disabled_features=*/{kKillSpareRenderOnMemoryPressure,
-                               kSpareRPHKeepOneAliveOnMemoryPressure,
+                               kKillSpareRenderOnCriticalMemoryPressure,
                                kSpareRPHUseCriticalMemoryPressure});
   }
 
@@ -1720,10 +1108,9 @@ class SpareRenderProcessHostManagerStatefulKillDisabledTest
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-// Verifies that when kStatefulMemoryPressure is enabled and
-// kKillSpareRenderOnMemoryPressure is disabled, memory pressure still prevents
-// creating new spares.
-IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerStatefulKillDisabledTest,
+// Verifies that when kKillSpareRenderOnMemoryPressure is disabled, memory
+// pressure still prevents creating a new spare.
+IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerKillDisabledTest,
                        CreationGatedUnderMemoryPressure) {
   auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
   ASSERT_TRUE(spare_manager.GetSpares().empty());
@@ -1755,19 +1142,161 @@ IN_PROC_BROWSER_TEST_F(SpareRenderProcessHostManagerStatefulKillDisabledTest,
         NoSpareRendererReason::kMemoryPressure, 1);
   }
 
-  // At 75% (above moderate threshold, below no-pressure threshold), the first
-  // spare is created, but extra spares are not created.
+  // Above moderate pressure (75%), creating a spare is allowed.
   memory_override.SetLimit(base::MemoryLimit::FromPercent(75));
-  EXPECT_NE(spare_manager.WarmupSpare(browser_context()), nullptr);
+  RenderProcessHost* spare_rph = spare_manager.WarmupSpare(browser_context());
+  ASSERT_NE(spare_rph, nullptr);
   ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
-  WaitForNextSpareReady();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 1u);
-
-  // Restoring the limit to 100% allows the extra spare to be created.
-  memory_override.SetLimit(base::MemoryLimit::Default());
-  ASSERT_EQ(spare_manager.GetSpares().size(), 2u);
-  WaitForNextSpareReady();
-  EXPECT_EQ(spare_manager.GetSpares().size(), 2u);
+  if (!spare_rph->IsReady()) {
+    RenderProcessHostWatcher watcher(
+        spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
+    watcher.Wait();
+  }
+  EXPECT_TRUE(spare_rph->IsReady());
 }
+
+struct KillOnCriticalTestParams {
+  bool use_critical_creation_threshold;
+  base::MemoryLimit test_limit;
+  bool expect_evicted;
+  bool expect_creation_allowed;
+};
+
+class SpareRenderProcessHostManagerKillOnCriticalTest
+    : public SpareRenderProcessHostManagerTest,
+      public testing::WithParamInterface<KillOnCriticalTestParams> {
+ public:
+  SpareRenderProcessHostManagerKillOnCriticalTest() {
+    std::vector<base::test::FeatureRef> enabled_features = {
+        kKillSpareRenderOnCriticalMemoryPressure,
+    };
+    std::vector<base::test::FeatureRef> disabled_features = {
+        kKillSpareRenderOnMemoryPressure,
+    };
+    if (GetParam().use_critical_creation_threshold) {
+      enabled_features.push_back(kSpareRPHUseCriticalMemoryPressure);
+    } else {
+      disabled_features.push_back(kSpareRPHUseCriticalMemoryPressure);
+    }
+    scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
+  }
+
+  void WaitForSpareReady() {
+    auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+    auto& spares = spare_manager.GetSpares();
+    ASSERT_FALSE(spares.empty());
+    RenderProcessHost* spare_rph = spares.back();
+    if (spare_rph->IsReady()) {
+      return;
+    }
+
+    RenderProcessHostWatcher watcher(
+        spare_rph, RenderProcessHostWatcher::WATCH_FOR_PROCESS_READY);
+    watcher.Wait();
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Verifies that kKillSpareRenderOnCriticalMemoryPressure evicts an existing
+// spare only at critical pressure while keeping the moderate creation gate.
+IN_PROC_BROWSER_TEST_P(SpareRenderProcessHostManagerKillOnCriticalTest,
+                       CreationAndEvictionThresholds) {
+  auto& spare_manager = SpareRenderProcessHostManagerImpl::Get();
+  ASSERT_TRUE(spare_manager.GetSpares().empty());
+
+  ASSERT_NE(spare_manager.WarmupSpare(browser_context()), nullptr);
+  ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
+  WaitForSpareReady();
+
+  content::test::ScopedMemoryLimitOverride memory_override(
+      "SpareRenderProcessHostManagerImpl");
+
+  {
+    base::HistogramTester histogram_tester;
+    memory_override.SetLimit(GetParam().test_limit);
+    // OnUpdateMemoryLimit() must not evict an existing spare.
+    ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
+
+    memory_override.NotifyReleaseMemory();
+
+    if (GetParam().expect_evicted) {
+      EXPECT_TRUE(spare_manager.GetSpares().empty());
+      histogram_tester.ExpectUniqueSample(
+          "BrowserRenderProcessHost.SpareRendererDispatchResult",
+          SpareRendererDispatchResult::kMemoryPressure, 1);
+    } else {
+      ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
+      EXPECT_TRUE(spare_manager.GetSpares()[0]->IsReady());
+      histogram_tester.ExpectBucketCount(
+          "BrowserRenderProcessHost.SpareRendererDispatchResult",
+          SpareRendererDispatchResult::kMemoryPressure, 0);
+    }
+  }
+
+  // Clear any surviving spare to test creation gating at the same limit.
+  if (!spare_manager.GetSpares().empty()) {
+    spare_manager.CleanupSparesForTesting();
+    ASSERT_TRUE(spare_manager.GetSpares().empty());
+  }
+
+  if (GetParam().expect_creation_allowed) {
+    EXPECT_NE(spare_manager.WarmupSpare(browser_context()), nullptr);
+    ASSERT_EQ(spare_manager.GetSpares().size(), 1u);
+    WaitForSpareReady();
+  } else {
+    scoped_refptr<SiteInstance> test_site_instance = SiteInstance::CreateForURL(
+        browser_context(), GURL("http://example.com"));
+    base::HistogramTester histogram_tester;
+
+    EXPECT_EQ(spare_manager.WarmupSpare(browser_context()), nullptr);
+    EXPECT_TRUE(spare_manager.GetSpares().empty());
+    EXPECT_EQ(spare_manager.MaybeTakeSpare(
+                  browser_context(),
+                  static_cast<SiteInstanceImpl*>(test_site_instance.get()),
+                  ProcessAllocationContext{
+                      ProcessAllocationSource::kServiceWorkerProcessManager}),
+              nullptr);
+    histogram_tester.ExpectUniqueSample(
+        "BrowserRenderProcessHost.NoSparePresentReason2",
+        NoSpareRendererReason::kMemoryPressure, 1);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    SpareRenderProcessHostManagerKillOnCriticalTest,
+    testing::Values(
+        // Above moderate (75%): existing spare kept and creation allowed.
+        KillOnCriticalTestParams{
+            /*use_critical_creation_threshold=*/false,
+            /*test_limit=*/base::MemoryLimit::FromPercent(75),
+            /*expect_evicted=*/false,
+            /*expect_creation_allowed=*/true},
+        // Moderate (50%): existing spare kept, new spare creation blocked.
+        KillOnCriticalTestParams{
+            /*use_critical_creation_threshold=*/false,
+            /*test_limit=*/base::MemoryLimit::ModeratePressureThreshold(),
+            /*expect_evicted=*/false,
+            /*expect_creation_allowed=*/false},
+        // Critical (0%): existing spare evicted and new spare creation blocked.
+        KillOnCriticalTestParams{
+            /*use_critical_creation_threshold=*/false,
+            /*test_limit=*/base::MemoryLimit::CriticalPressureThreshold(),
+            /*expect_evicted=*/true,
+            /*expect_creation_allowed=*/false},
+        // Critical creation threshold + moderate (50%): kept and allowed.
+        KillOnCriticalTestParams{
+            /*use_critical_creation_threshold=*/true,
+            /*test_limit=*/base::MemoryLimit::ModeratePressureThreshold(),
+            /*expect_evicted=*/false,
+            /*expect_creation_allowed=*/true},
+        // Critical creation threshold + critical (0%): evicted and blocked.
+        KillOnCriticalTestParams{
+            /*use_critical_creation_threshold=*/true,
+            /*test_limit=*/base::MemoryLimit::CriticalPressureThreshold(),
+            /*expect_evicted=*/true,
+            /*expect_creation_allowed=*/false}));
 
 }  // namespace content

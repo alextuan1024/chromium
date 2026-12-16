@@ -8,6 +8,7 @@
 
 #include "base/check_deref.h"
 #include "base/feature_list.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/extensions/extensions_menu_view_model.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
@@ -18,6 +19,7 @@
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/layout/layout_provider.h"
 #include "ui/views/metadata/view_factory.h"
+#include "ui/views/view_class_properties.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
 
@@ -28,6 +30,7 @@ ExtensionsMenuCoordinator::ExtensionsMenuCoordinator(
       extensions_container_(CHECK_DEREF(extensions_container)) {}
 
 ExtensionsMenuCoordinator::~ExtensionsMenuCoordinator() {
+  dismissal_tracker_.Reset();
   if (views::View* const bubble_contents =
           bubble_view_observation_.GetSource()) {
     if (views::Widget* const menu = bubble_contents->GetWidget()) {
@@ -40,18 +43,22 @@ ExtensionsMenuCoordinator::~ExtensionsMenuCoordinator() {
 
 void ExtensionsMenuCoordinator::Show(
     views::BubbleAnchor anchor,
-    ExtensionsContainerViews* extensions_container_views) {
+    ExtensionsContainerViews* extensions_container_views,
+    base::RepeatingClosure on_back_button_clicked) {
   CHECK(base::FeatureList::IsEnabled(
             extensions_features::kExtensionsMenuAccessControl),
         base::NotFatalUntil::M162);
   std::unique_ptr<views::BubbleDialogDelegate> bubble_delegate =
-      CreateExtensionsMenuBubbleDialogDelegate(anchor,
-                                               extensions_container_views);
+      CreateExtensionsMenuBubbleDialogDelegate(
+          anchor, extensions_container_views,
+          std::move(on_back_button_clicked));
 
-  views::BubbleDialogDelegate::CreateBubbleDeprecated(
-      std::move(bubble_delegate),
-      views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
-      ->Show();
+  views::Widget* const widget =
+      views::BubbleDialogDelegate::CreateBubbleDeprecated(
+          std::move(bubble_delegate),
+          views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+  dismissal_tracker_.Observe(widget);
+  widget->Show();
 }
 
 void ExtensionsMenuCoordinator::Hide() {
@@ -89,7 +96,8 @@ ExtensionsMenuCoordinator::CreateExtensionsMenuBubbleDialogDelegateForTesting(
 std::unique_ptr<views::BubbleDialogDelegate>
 ExtensionsMenuCoordinator::CreateExtensionsMenuBubbleDialogDelegate(
     views::BubbleAnchor anchor,
-    ExtensionsContainerViews* extensions_container_views) {
+    ExtensionsContainerViews* extensions_container_views,
+    base::RepeatingClosure on_back_button_clicked) {
   CHECK(base::FeatureList::IsEnabled(
             extensions_features::kExtensionsMenuAccessControl),
         base::NotFatalUntil::M162);
@@ -126,13 +134,17 @@ ExtensionsMenuCoordinator::CreateExtensionsMenuBubbleDialogDelegate(
   bubble_delegate->SetEnableArrowKeyTraversal(true);
 
   auto* bubble_contents = bubble_delegate->SetContentsView(
-      views::Builder<views::View>().SetUseDefaultFillLayout(true).Build());
+      views::Builder<views::View>()
+          .SetProperty(views::kElementIdentifierKey,
+                       kExtensionsMenuBubbleElementId)
+          .SetUseDefaultFillLayout(true)
+          .Build());
   bubble_view_observation_.Observe(bubble_contents);
   bubble_tracker_.SetView(bubble_contents);
 
   menu_delegate_ = std::make_unique<ExtensionsMenuDelegateDesktop>(
       browser_, &extensions_container_.get(), extensions_container_views,
-      bubble_contents);
+      bubble_contents, std::move(on_back_button_clicked));
   menu_delegate_->OpenMainPage();
 
   return bubble_delegate;

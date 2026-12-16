@@ -10,10 +10,10 @@
 
 #include "base/android/jni_android.h"
 #include "base/android/scoped_java_ref.h"
-#include "base/android/token_android.h"
 #include "base/functional/bind.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
+#include "cc/input/android/offset_tag_android.h"
 #include "cc/slim/layer.h"
 #include "cc/slim/layer_tree.h"
 #include "cc/slim/nine_patch_layer.h"
@@ -25,11 +25,15 @@
 #include "chrome/browser/android/compositor/tab_strip_ntb_webui_host.h"
 #include "chrome/browser/android/compositor/tab_strip_window_tracker.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/tab/split_view_position.h"
+#include "components/tab_groups/android/tab_group_id_jni_conversion.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "components/viz/common/frame_timing_details.h"
+#include "components/viz/common/quads/offset_tag.h"
 #include "third_party/jni_zero/jni_zero.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "ui/android/resources/nine_patch_resource.h"
-#include "ui/android/resources/resource_manager_impl.h"
+#include "ui/android/resources/resource_manager.h"
 #include "ui/base/l10n/l10n_util_android.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/transform.h"
@@ -271,6 +275,7 @@ void TabStripSceneLayer::SetConstants(int32_t reorder_background_top_margin,
                                       float tab_underline_thickness,
                                       float tab_underline_corner_radius,
                                       float tab_underline_bottom_margin,
+                                      float split_seam_width,
                                       int64_t activity_creation_uptime_ms) {
   GroupIndicatorLayer::SetConstants(
       reorder_background_top_margin, reorder_background_bottom_margin,
@@ -279,7 +284,7 @@ void TabStripSceneLayer::SetConstants(int32_t reorder_background_top_margin,
 
   TabHandleLayer::SetConstants(tab_underline_thickness,
                                tab_underline_corner_radius,
-                               tab_underline_bottom_margin);
+                               tab_underline_bottom_margin, split_seam_width);
 
   if (activity_creation_uptime_ms > 0) {
     static_cast<TabStripRootLayer*>(layer().get())
@@ -293,9 +298,7 @@ void TabStripSceneLayer::SetProfile(Profile* profile) {
   static_cast<TabStripRootLayer*>(layer().get())->SetProfile(profile);
 }
 
-void TabStripSceneLayer::SetContentTree(JNIEnv* env,
-                                        const JavaRef<jobject>& jcontent_tree) {
-  SceneLayer* content_tree = FromJavaObject(env, jcontent_tree);
+void TabStripSceneLayer::SetContentTree(SceneLayer* content_tree) {
   if (content_tree_ &&
       (!content_tree_->layer()->parent() ||
        content_tree_->layer()->parent()->id() != layer()->id())) {
@@ -317,14 +320,13 @@ void TabStripSceneLayer::SetContentTree(JNIEnv* env,
 
 void TabStripSceneLayer::BeginBuildingFrame(
     bool visible,
-    const JavaRef<jobject>& jresource_manager,
-    const JavaRef<jobject>& jlayer_title_cache) {
+    ui::ResourceManager* resource_manager,
+    LayerTitleCache* layer_title_cache) {
   write_index_ = 0;
   group_write_index_ = 0;
   background_layer_->SetHideLayerAndSubtree(!visible);
-  resource_manager_ =
-      ui::ResourceManagerImpl::FromJavaObject(jresource_manager);
-  layer_title_cache_ = LayerTitleCache::FromJavaObject(jlayer_title_cache);
+  resource_manager_ = resource_manager;
+  layer_title_cache_ = layer_title_cache;
 }
 
 void TabStripSceneLayer::FinishBuildingFrame() {
@@ -347,10 +349,8 @@ void TabStripSceneLayer::FinishBuildingFrame() {
                             group_title_layers_.end());
 }
 
-void TabStripSceneLayer::UpdateOffsetTag(JNIEnv* env,
-                                         const JavaRef<jobject>& joffset_tag) {
-  viz::OffsetTag tag = cc::android::FromJavaOffsetTag(env, joffset_tag);
-  layer()->SetOffsetTag(tag);
+void TabStripSceneLayer::UpdateOffsetTag(const viz::OffsetTag& offset_tag) {
+  layer()->SetOffsetTag(offset_tag);
 }
 
 void TabStripSceneLayer::UpdateTabStripLayer(int32_t width,
@@ -425,23 +425,14 @@ void TabStripSceneLayer::UpdateNewTabButton(
     bool is_keyboard_focused,
     int32_t keyboard_focus_ring_resource_id,
     int32_t keyboard_focus_ring_color) {
-  CHECK(resource_manager_, base::NotFatalUntil::M161);
-  ui::Resource* button_resource =
-      resource_manager_->GetStaticResourceWithTint(resource_id, tint);
-  ui::Resource* background_resource =
-      resource_manager_->GetStaticResourceWithTint(bg_resource_id,
-                                                   background_tint, true);
-  ui::Resource* keyboard_focus_ring_drawable =
-      resource_manager_->GetStaticResourceWithTint(
-          keyboard_focus_ring_resource_id, keyboard_focus_ring_color, true);
-
   x += touch_target_offset;
 
   UpdateCompositorButton(new_tab_button_, new_tab_button_background_,
-                         button_resource, background_resource, x, y, visible,
-                         should_apply_hover_highlight, button_alpha,
+                         resource_id, tint, bg_resource_id, background_tint, x,
+                         y, visible, should_apply_hover_highlight, button_alpha,
                          new_tab_button_keyboard_focus_ring_,
-                         is_keyboard_focused, keyboard_focus_ring_drawable);
+                         is_keyboard_focused, keyboard_focus_ring_resource_id,
+                         keyboard_focus_ring_color);
 
   if (visible) {
     static_cast<TabStripRootLayer*>(layer().get())->OnNewTabButtonVisible();
@@ -529,8 +520,6 @@ void TabStripSceneLayer::UpdateGlicButton(
     bool dismiss_is_keyboard_focused,
     int32_t dismiss_keyboard_focus_ring_resource_id,
     int32_t dismiss_keyboard_focus_ring_color) {
-  CHECK(resource_manager_, base::NotFatalUntil::M161);
-
   // Glic button outer edge is left in LTR (matches base asset), right in RTL.
   bool should_flip_keyboard_focus_ring = l10n_util::IsLayoutRtl();
 
@@ -544,19 +533,13 @@ void TabStripSceneLayer::UpdateGlicButton(
       icon_text_padding, corner_radius_outer, corner_radius_inner);
 
   // Dismiss Button (positions are relative to the parent container coordinates
-  ui::Resource* dismiss_icon_resource =
-      resource_manager_->GetStaticResourceWithTint(dismiss_resource_id,
-                                                   dismiss_tint);
-  ui::Resource* dismiss_focus_ring_drawable =
-      resource_manager_->GetStaticResourceWithTint(
-          dismiss_keyboard_focus_ring_resource_id,
-          dismiss_keyboard_focus_ring_color, true);
-
   UpdateCompositorButton(
-      glic_dismiss_nudge_button_, nullptr, dismiss_icon_resource, nullptr,
-      dismiss_x - x, dismiss_y - y, dismiss_visible, false, button_alpha,
-      glic_dismiss_nudge_button_keyboard_focus_ring_,
-      dismiss_is_keyboard_focused, dismiss_focus_ring_drawable);
+      glic_dismiss_nudge_button_, nullptr, dismiss_resource_id, dismiss_tint,
+      /*bg_resource_id=*/0, /*background_tint=*/0, dismiss_x - x, dismiss_y - y,
+      visible && dismiss_visible, /*should_apply_hover_highlight=*/false,
+      button_alpha, glic_dismiss_nudge_button_keyboard_focus_ring_,
+      dismiss_is_keyboard_focused, dismiss_keyboard_focus_ring_resource_id,
+      dismiss_keyboard_focus_ring_color);
 }
 
 void TabStripSceneLayer::UpdateModelSelectorButton(
@@ -572,22 +555,12 @@ void TabStripSceneLayer::UpdateModelSelectorButton(
     bool is_keyboard_focused,
     int32_t keyboard_focus_ring_resource_id,
     int32_t keyboard_focus_ring_color) {
-  CHECK(resource_manager_, base::NotFatalUntil::M161);
-  ui::Resource* button_resource =
-      resource_manager_->GetStaticResourceWithTint(resource_id, tint);
-  ui::Resource* background_resource =
-      resource_manager_->GetStaticResourceWithTint(bg_resource_id,
-                                                   background_tint, true);
-  ui::Resource* keyboard_focus_ring_drawable =
-      resource_manager_->GetStaticResourceWithTint(
-          keyboard_focus_ring_resource_id, keyboard_focus_ring_color, true);
-
-  UpdateCompositorButton(model_selector_button_,
-                         model_selector_button_background_, button_resource,
-                         background_resource, x, y, visible,
-                         should_apply_hover_highlight, button_alpha,
-                         model_selector_button_keyboard_focus_ring_,
-                         is_keyboard_focused, keyboard_focus_ring_drawable);
+  UpdateCompositorButton(
+      model_selector_button_, model_selector_button_background_, resource_id,
+      tint, bg_resource_id, background_tint, x, y, visible,
+      should_apply_hover_highlight, button_alpha,
+      model_selector_button_keyboard_focus_ring_, is_keyboard_focused,
+      keyboard_focus_ring_resource_id, keyboard_focus_ring_color);
 }
 
 void TabStripSceneLayer::UpdateTabSearchButton(
@@ -603,21 +576,12 @@ void TabStripSceneLayer::UpdateTabSearchButton(
     bool is_keyboard_focused,
     int32_t keyboard_focus_ring_resource_id,
     int32_t keyboard_focus_ring_color) {
-  CHECK(resource_manager_, base::NotFatalUntil::M161);
-  ui::Resource* button_resource =
-      resource_manager_->GetStaticResourceWithTint(resource_id, tint);
-  ui::Resource* background_resource =
-      resource_manager_->GetStaticResourceWithTint(bg_resource_id,
-                                                   background_tint, true);
-  ui::Resource* keyboard_focus_ring_drawable =
-      resource_manager_->GetStaticResourceWithTint(
-          keyboard_focus_ring_resource_id, keyboard_focus_ring_color, true);
-
   UpdateCompositorButton(tab_search_button_, tab_search_button_background_,
-                         button_resource, background_resource, x, y, visible,
-                         should_apply_hover_highlight, button_alpha,
+                         resource_id, tint, bg_resource_id, background_tint, x,
+                         y, visible, should_apply_hover_highlight, button_alpha,
                          tab_search_button_keyboard_focus_ring_,
-                         is_keyboard_focused, keyboard_focus_ring_drawable);
+                         is_keyboard_focused, keyboard_focus_ring_resource_id,
+                         keyboard_focus_ring_color);
 }
 
 void TabStripSceneLayer::UpdateLinkDropIndicator(int32_t resource_id,
@@ -708,7 +672,17 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
     float icon_text_padding,
     float corner_radius_outer,
     float corner_radius_inner) {
+  if (!visible) {
+    container_layer->SetHideLayerAndSubtree(true);
+    focus_ring_layer->SetIsDrawable(false);
+    return;
+  }
+
   CHECK(resource_manager_, base::NotFatalUntil::M161);
+  if (!resource_manager_) {
+    return;
+  }
+
   ui::Resource* icon_resource;
   if (should_tint) {
     icon_resource =
@@ -725,7 +699,7 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
   // 0. Parent Nesting Container
   container_layer->SetPosition(gfx::PointF(std::round(x), std::round(y)));
   container_layer->SetBounds(background_size);
-  container_layer->SetHideLayerAndSubtree(!visible);
+  container_layer->SetHideLayerAndSubtree(false);
   container_layer->SetOpacity(button_alpha);
 
   // 1. Background
@@ -744,7 +718,7 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
 
   // 2. Icon
   float icon_x_pos;
-  float icon_y_offset = (background_size.height() - icon_size.height()) / 2;
+  float icon_y_offset = (background_size.height() - icon_size.height()) / 2.0f;
 
   ui::Resource* text_resource = nullptr;
   if (text_texture_id != 0 && text_layer) {
@@ -773,7 +747,8 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
       text_layer->SetUIResourceId(text_resource->ui_resource()->id());
       text_layer->SetBounds(text_size);
 
-      float text_y_offset = (background_size.height() - text_size.height()) / 2;
+      float text_y_offset =
+          (background_size.height() - text_size.height()) / 2.0f;
       float text_x_pos =
           l10n_util::IsLayoutRtl()
               ? (button_width - button_start_padding - icon_size.width() -
@@ -790,7 +765,7 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
   }
 
   // 4. Focus Ring
-  if (is_keyboard_focused && visible) {
+  if (is_keyboard_focused) {
     ui::NinePatchResource* keyboard_focus_ring_drawable =
         ui::NinePatchResource::From(
             resource_manager_->GetStaticResourceWithTint(
@@ -828,8 +803,10 @@ void TabStripSceneLayer::UpdateGlicButtonInternal(
 void TabStripSceneLayer::UpdateCompositorButton(
     scoped_refptr<cc::slim::UIResourceLayer> button,
     scoped_refptr<cc::slim::UIResourceLayer> background,
-    ui::Resource* button_resource,
-    ui::Resource* background_resource,
+    int32_t resource_id,
+    int32_t tint,
+    int32_t bg_resource_id,
+    int32_t background_tint,
     float x,
     float y,
     bool visible,
@@ -837,10 +814,35 @@ void TabStripSceneLayer::UpdateCompositorButton(
     float button_alpha,
     scoped_refptr<cc::slim::UIResourceLayer> keyboard_focus_ring_layer,
     bool is_keyboard_focused,
-    ui::Resource* keyboard_focus_ring_drawable) {
+    int32_t keyboard_focus_ring_resource_id,
+    int32_t keyboard_focus_ring_color) {
+  CHECK(keyboard_focus_ring_layer);
+  if (!visible) {
+    button->SetHideLayerAndSubtree(true);
+    if (background) {
+      background->SetHideLayerAndSubtree(true);
+    }
+    keyboard_focus_ring_layer->SetIsDrawable(false);
+    return;
+  }
+
+  CHECK(resource_manager_, base::NotFatalUntil::M161);
+  if (!resource_manager_) {
+    return;
+  }
+
+  ui::Resource* button_resource =
+      resource_manager_->GetStaticResourceWithTint(resource_id, tint);
+  // Look up regardless of tint alpha because background_resource->size() is
+  // needed to center the icon and focus ring.
+  ui::Resource* background_resource =
+      background ? resource_manager_->GetStaticResourceWithTint(
+                       bg_resource_id, background_tint, true)
+                 : nullptr;
+
   button->SetUIResourceId(button_resource->ui_resource()->id());
   button->SetBounds(button_resource->size());
-  button->SetHideLayerAndSubtree(!visible);
+  button->SetHideLayerAndSubtree(false);
   button->SetOpacity(button_alpha);
 
   gfx::Size button_size = button_resource->size();
@@ -862,12 +864,15 @@ void TabStripSceneLayer::UpdateCompositorButton(
       // to the rest of the button (see comment below).
       background->SetPosition(gfx::PointF(std::round(x), std::round(y)));
       background->SetBounds(background_resource->size());
-      background->SetHideLayerAndSubtree(!visible);
+      background->SetHideLayerAndSubtree(false);
       background->SetOpacity(button_alpha);
     }
   }
 
-  if (is_keyboard_focused && visible) {
+  if (is_keyboard_focused) {
+    ui::Resource* keyboard_focus_ring_drawable =
+        resource_manager_->GetStaticResourceWithTint(
+            keyboard_focus_ring_resource_id, keyboard_focus_ring_color, true);
     keyboard_focus_ring_layer->SetIsDrawable(true);
     keyboard_focus_ring_layer->SetUIResourceId(
         keyboard_focus_ring_drawable->ui_resource()->id());
@@ -970,7 +975,8 @@ void TabStripSceneLayer::PutStripTabLayer(
     float divider_offset_x,
     float bottom_margin,
     float top_margin,
-    float content_padding_x,
+    float content_padding_start,
+    float content_padding_end,
     float close_button_padding,
     float close_button_extra_offset,
     float close_button_alpha,
@@ -987,6 +993,8 @@ void TabStripSceneLayer::PutStripTabLayer(
     int32_t stroke_width,
     float folio_foot_length,
     bool is_pinned,
+    tabs::SplitViewPosition split_view_position,
+    int32_t split_seam_inset,
     float underline_opacity,
     float underline_shimmer_offset,
     int32_t underline_start_color,
@@ -1010,23 +1018,34 @@ void TabStripSceneLayer::PutStripTabLayer(
       ui::NinePatchResource::From(resource_manager_->GetStaticResourceWithTint(
           handle_resource_id, handle_tint, true));
   ui::NinePatchResource* tab_handle_outline_resource =
-      ui::NinePatchResource::From(resource_manager_->GetStaticResourceWithTint(
-          handle_outline_resource_id, handle_outline_tint));
+      shouldShowTabOutline
+          ? ui::NinePatchResource::From(
+                resource_manager_->GetStaticResourceWithTint(
+                    handle_outline_resource_id, handle_outline_tint))
+          : nullptr;
   ui::Resource* close_button_resource =
       resource_manager_->GetStaticResourceWithTint(close_resource_id,
                                                    close_tint);
   ui::Resource* close_button_hover_resource =
-      resource_manager_->GetStaticResourceWithTint(close_hover_bg_resource_id,
-                                                   close_hover_bg_tint, true);
+      close_button_alpha != 0.0f &&
+              SkColorGetA(static_cast<SkColor>(close_hover_bg_tint)) != 0
+          ? resource_manager_->GetStaticResourceWithTint(
+                close_hover_bg_resource_id, close_hover_bg_tint, true)
+          : nullptr;
   ui::Resource* close_button_keyboard_focus_ring_resource =
-      resource_manager_->GetStaticResourceWithTint(
-          close_keyboard_focus_ring_resource_id, keyboard_focus_ring_color,
-          true);
+      is_close_keyboard_focused && close_button_alpha != 0.0f
+          ? resource_manager_->GetStaticResourceWithTint(
+                close_keyboard_focus_ring_resource_id,
+                keyboard_focus_ring_color, true)
+          : nullptr;
   ui::Resource* divider_resource = resource_manager_->GetStaticResourceWithTint(
       divider_resource_id, divider_tint, true);
   ui::NinePatchResource* keyboard_focus_ring_drawable =
-      ui::NinePatchResource::From(resource_manager_->GetStaticResourceWithTint(
-          keyboard_focus_ring_resource_id, keyboard_focus_ring_color));
+      is_keyboard_focused
+          ? ui::NinePatchResource::From(
+                resource_manager_->GetStaticResourceWithTint(
+                    keyboard_focus_ring_resource_id, keyboard_focus_ring_color))
+          : nullptr;
   ui::Resource* alert_indicator_drawable = nullptr;
   if (should_show_alert_indicator) {
     alert_indicator_drawable = resource_manager_->GetStaticResourceWithTint(
@@ -1057,23 +1076,23 @@ void TabStripSceneLayer::PutStripTabLayer(
       alert_indicator_opacity, alert_indicator_overlay_drawable,
       alert_indicator_overlay_rotation, alert_indicator_overlay_width,
       toolbar_width, x, y, width, height, content_offset_y, divider_offset_x,
-      bottom_margin, top_margin, content_padding_x, close_button_padding,
-      close_button_extra_offset, close_button_alpha, is_start_divider_visible,
-      is_end_divider_visible, is_loading, spinner_rotation, opacity,
-      is_keyboard_focused, keyboard_focus_ring_drawable,
-      keyboard_focus_ring_offset, stroke_width, folio_foot_length,
-      desktop_min_tab_width, underline_opacity, underline_shimmer_offset,
-      static_cast<SkColor>(underline_start_color),
+      bottom_margin, top_margin, content_padding_start, content_padding_end,
+      close_button_padding, close_button_extra_offset, close_button_alpha,
+      is_start_divider_visible, is_end_divider_visible, is_loading,
+      spinner_rotation, opacity, is_keyboard_focused,
+      keyboard_focus_ring_drawable, keyboard_focus_ring_offset, stroke_width,
+      folio_foot_length, desktop_min_tab_width, split_view_position,
+      split_seam_inset, static_cast<SkColor>(divider_tint), underline_opacity,
+      underline_shimmer_offset, static_cast<SkColor>(underline_start_color),
       static_cast<SkColor>(underline_end_color), underline_width_threshold);
 }
 
 void TabStripSceneLayer::PutGroupIndicatorLayer(
-    JNIEnv* env,
     bool incognito,
     bool foreground,
     bool collapsed,
     bool show_bubble,
-    const base::android::JavaRef<jobject>& jgroup_token,
+    const tab_groups::TabGroupId& group_id,
     int32_t tint,
     int32_t reorder_background_tint,
     int32_t bubble_tint,
@@ -1100,8 +1119,11 @@ void TabStripSceneLayer::PutGroupIndicatorLayer(
       GetNextGroupIndicatorLayer(layer_title_cache_);
 
   ui::NinePatchResource* keyboard_focus_ring_drawable =
-      ui::NinePatchResource::From(resource_manager_->GetStaticResourceWithTint(
-          keyboard_focus_ring_resource_id, keyboard_focus_ring_color));
+      is_keyboard_focused
+          ? ui::NinePatchResource::From(
+                resource_manager_->GetStaticResourceWithTint(
+                    keyboard_focus_ring_resource_id, keyboard_focus_ring_color))
+          : nullptr;
 
   // Foreground if needed.
   if (foreground != layer->foreground()) {
@@ -1112,10 +1134,7 @@ void TabStripSceneLayer::PutGroupIndicatorLayer(
     }
   }
 
-  const tab_groups::TabGroupId& group_token =
-      tab_groups::TabGroupId::FromRawToken(
-          base::android::TokenAndroid::FromJavaToken(env, jgroup_token));
-  layer->SetProperties(group_token, tint, reorder_background_tint, bubble_tint,
+  layer->SetProperties(group_id, tint, reorder_background_tint, bubble_tint,
                        incognito, foreground, collapsed, show_bubble, x, y,
                        width, height, title_start_padding, title_end_padding,
                        corner_radius, bottom_indicator_width,

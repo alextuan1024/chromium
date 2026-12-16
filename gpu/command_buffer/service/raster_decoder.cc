@@ -31,7 +31,7 @@
 #include "base/memory/ref_counted.h"
 #include "base/memory/safety_checks.h"
 #include "base/memory/weak_ptr.h"
-#include "base/metrics/histogram_functions.h"
+#include "base/metrics/histogram_macros.h"
 #include "base/notimplemented.h"
 #include "base/numerics/checked_math.h"
 #include "base/strings/string_view_util.h"
@@ -121,6 +121,10 @@
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ui/gfx/linux/drm_util_linux.h"  // nogncheck
 #endif                                    // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_LINUX)
+#include "third_party/libdrm/src/include/drm/drm_fourcc.h"
+#endif
 
 // Local versions of the SET_GL_ERROR macros
 #define LOCAL_SET_GL_ERROR(error, function_name, msg) \
@@ -498,12 +502,10 @@ class RasterDecoderImpl final : public RasterDecoder,
   ServiceTransferCache* GetTransferCacheForTest() override;
   void SetUpForRasterCHROMIUMForTest() override;
   void SetOOMErrorForTest() override;
-  void DisableFlushWorkaroundForTest() override;
   cc::SharedImageProvider* GetSharedImageProviderForTest() const override;
   gles2::GLES2Util* GetGLES2Util() override { return &util_; }
 
   // DecoderContext implementation.
-  base::WeakPtr<DecoderContext> AsWeakPtr() override;
   void Destroy(bool have_context) override;
   bool MakeCurrent() override;
   gl::GLContext* GetGLContext() override;
@@ -513,26 +515,7 @@ class RasterDecoderImpl final : public RasterDecoder,
   }
   Capabilities GetCapabilities() override;
   GLCapabilities GetGLCapabilities() override;
-  const gles2::ContextState* GetContextState() override;
 
-  // TODO(penghuang): Remove unused context state related methods.
-  void RestoreGlobalState() const override;
-  void ClearAllAttributes() const override;
-  void RestoreAllAttributes() const override;
-  void RestoreState(const gles2::ContextState* prev_state) override;
-  void RestoreActiveTexture() const override;
-  void RestoreAllTextureUnitAndSamplerBindings(
-      const gles2::ContextState* prev_state) const override;
-  void RestoreActiveTextureUnitBinding(unsigned int target) const override;
-  void RestoreBufferBinding(unsigned int target) override;
-  void RestoreBufferBindings() const override;
-  void RestoreFramebufferBindings() const override;
-  void RestoreRenderbufferBindings() override;
-  void RestoreProgramBindings() const override;
-  void RestoreTextureState(unsigned service_id) override;
-  void RestoreTextureUnitBindings(unsigned unit) const override;
-  void RestoreVertexAttribArray(unsigned index) override;
-  void RestoreAllExternalTextureBindingsIfNeeded() override;
   QueryManager* GetQueryManager() override;
 
   void SetQueryCallback(unsigned int query_client_id,
@@ -545,16 +528,6 @@ class RasterDecoderImpl final : public RasterDecoder,
   void PerformIdleWork() override;
   bool HasPollingWork() const override;
   void PerformPollingWork() override;
-  TextureBase* GetTextureBase(uint32_t client_id) override;
-  void SetLevelInfo(uint32_t client_id,
-                    int level,
-                    unsigned internal_format,
-                    unsigned width,
-                    unsigned height,
-                    unsigned depth,
-                    unsigned format,
-                    unsigned type,
-                    const gfx::Rect& cleared_rect) override;
   bool WasContextLost() const override;
   bool WasContextLostByRobustnessExtension() const override;
   void MarkContextLost(error::ContextLostReason reason) override;
@@ -654,32 +627,6 @@ class RasterDecoderImpl final : public RasterDecoder,
   // and CheckResetStatus() are implemented above.
   const GpuDriverBugWorkarounds& workarounds() const override;
   void DoFinish() override;
-
-  void FlushToWorkAroundMacCrashes() {
-    // The workaround is not needed for arm based macs (because they don't have
-    // the bug).
-#if BUILDFLAG(IS_MAC) && !defined(ARCH_CPU_ARM64)
-    // The workaround is also not needed for Graphite, which always uses Metal
-    // drivers (via Dawn).
-    if (!shared_context_state_->GrContextIsGL()) {
-      return;
-    }
-    // This function does aggressive flushes to work around crashes in the
-    // macOS OpenGL driver.
-    // https://crbug.com/906453
-    if (!flush_workaround_disabled_for_test_) {
-      TRACE_EVENT0("gpu", "RasterDecoderImpl::FlushToWorkAroundMacCrashes");
-      if (gr_context())
-        gr_context()->flushAndSubmit(GrSyncCpu::kNo);
-
-      gl::GLApi* const api = gl::g_current_gl_context;
-      api->glFlushFn();
-
-      // Flushes can be expensive, yield to allow interruption after each flush.
-      ExitCommandProcessingEarly();
-    }
-#endif
-  }
 
   const gl::GLVersionInfo& gl_version_info() {
     return feature_info()->gl_version_info();
@@ -886,7 +833,6 @@ class RasterDecoderImpl final : public RasterDecoder,
   gles2::DebugMarkerManager debug_marker_manager_;
   gles2::Logger logger_;
   std::unique_ptr<gles2::ErrorState> error_state_;
-  bool context_lost_ = false;
 
   scoped_refptr<SharedContextState> shared_context_state_;
   std::unique_ptr<Validators> validators_;
@@ -910,6 +856,7 @@ class RasterDecoderImpl final : public RasterDecoder,
 
   raw_ptr<SkSurface> sk_surface_ = nullptr;
   float sk_surface_hdr_headroom_ = 1.f;
+  bool sk_surface_is_non_msaa_ganesh_ = false;
   std::unique_ptr<SharedImageProviderImpl> paint_op_shared_image_provider_;
 
   sk_sp<SkSurface> sk_surface_for_testing_;
@@ -923,15 +870,10 @@ class RasterDecoderImpl final : public RasterDecoder,
   // Tracing helpers.
   int raster_chromium_id_ = 0;
 
-  // Workaround for https://crbug.com/906453
-  bool flush_workaround_disabled_for_test_ = false;
-
   bool in_copy_sub_texture_ = false;
   bool reset_texture_state_ = false;
 
   bool is_privileged_ = false;
-
-  base::WeakPtrFactory<DecoderContext> weak_ptr_factory_{this};
 };
 
 constexpr std::array<RasterDecoderImpl::CommandInfo,
@@ -976,20 +918,6 @@ bool RasterDecoder::initialized() const {
   return initialized_;
 }
 
-TextureBase* RasterDecoder::GetTextureBase(uint32_t client_id) {
-  return nullptr;
-}
-
-void RasterDecoder::SetLevelInfo(uint32_t client_id,
-                                 int level,
-                                 unsigned internal_format,
-                                 unsigned width,
-                                 unsigned height,
-                                 unsigned depth,
-                                 unsigned format,
-                                 unsigned type,
-                                 const gfx::Rect& cleared_rect) {}
-
 void RasterDecoder::BeginDecoding() {}
 
 void RasterDecoder::EndDecoding() {}
@@ -1025,7 +953,9 @@ RasterDecoderImpl::RasterDecoderImpl(
                                   base::Unretained(client),
                                   0),
               gpu_preferences_.disable_gl_error_limit),
-      error_state_(gles2::ErrorState::Create(this, &logger_)),
+      error_state_(gles2::ErrorState::Create(this,
+                                             &logger_,
+                                             /*check_real_gl_errors=*/false)),
       shared_context_state_(std::move(shared_context_state)),
       validators_(new Validators),
       shared_image_representation_factory_(shared_image_manager,
@@ -1044,10 +974,6 @@ RasterDecoderImpl::RasterDecoderImpl(
 
 RasterDecoderImpl::~RasterDecoderImpl() {
   shared_context_state_->RemoveContextLostObserver(this);
-}
-
-base::WeakPtr<DecoderContext> RasterDecoderImpl::AsWeakPtr() {
-  return weak_ptr_factory_.GetWeakPtr();
 }
 
 ContextResult RasterDecoderImpl::Initialize() {
@@ -1104,26 +1030,17 @@ void RasterDecoderImpl::Destroy(bool have_context) {
 
 // Make this decoder's GL context current.
 bool RasterDecoderImpl::MakeCurrent() {
-  if (!shared_context_state_->IsUsingGL()) {
-    return true;
-  }
-
-  if (context_lost_) {
-    LOG(ERROR) << "  RasterDecoderImpl: Trying to make lost context current.";
-    return false;
-  }
-
   if (shared_context_state_->context_lost() ||
       !shared_context_state_->MakeCurrent(nullptr)) {
     LOG(ERROR) << "  RasterDecoderImpl: Context lost during MakeCurrent.";
     return false;
   }
 
-  // Rebind textures if the service ids may have changed.
-  RestoreAllExternalTextureBindingsIfNeeded();
-
-  // We're going to use skia, so make sure we reset context afterwards.
-  shared_context_state_->set_need_context_state_reset(true);
+  if (shared_context_state_->IsUsingGL()) {
+    shared_context_state_->PessimisticallyResetGrContext();
+    // We're going to use skia, so make sure we reset context afterwards.
+    shared_context_state_->set_need_context_state_reset(true);
+  }
 
   return true;
 }
@@ -1154,6 +1071,14 @@ Capabilities RasterDecoderImpl::GetCapabilities() {
       feature_info()->feature_flags().oes_compressed_etc1_rgb8_texture;
   caps.image_ar30 = feature_info()->feature_flags().chromium_image_ar30;
   caps.image_ab30 = feature_info()->feature_flags().chromium_image_ab30;
+#if BUILDFLAG(IS_LINUX)
+  // XB30 video frames are CPU-written LINEAR dma-bufs sampled as
+  // GL_TEXTURE_2D. Media falls back to YV12 if the driver can't do that.
+  if (caps.image_ab30 &&
+      gles2::LinearDmaBufRequiresExternalSampler(DRM_FORMAT_ABGR2101010)) {
+    caps.image_ab30 = false;
+  }
+#endif  // BUILDFLAG(IS_LINUX)
   caps.render_buffer_format_bgra8888 =
       feature_info()->feature_flags().ext_render_buffer_format_bgra8888;
 
@@ -1174,9 +1099,9 @@ Capabilities RasterDecoderImpl::GetCapabilities() {
     caps.context_supports_distance_field_text =
         gr_context()->supportsDistanceFieldText();
     caps.texture_norm16 =
-        gr_context()->colorTypeSupportedAsImage(kA16_unorm_SkColorType);
+        gr_context()->colorTypeSupportedAsImage(kR16_unorm_SkColorType);
     caps.texture_half_float_linear =
-        gr_context()->colorTypeSupportedAsImage(kA16_float_SkColorType);
+        gr_context()->colorTypeSupportedAsImage(kR16_float_SkColorType);
   } else if (graphite_shared_context()) {
     caps.context_supports_distance_field_text = true;
     caps.texture_half_float_linear = true;
@@ -1248,78 +1173,6 @@ GLCapabilities RasterDecoderImpl::GetGLCapabilities() {
   return GLCapabilities();
 }
 
-const gles2::ContextState* RasterDecoderImpl::GetContextState() {
-  NOTREACHED();
-}
-
-void RasterDecoderImpl::RestoreGlobalState() const {
-  // We mark the context state is dirty instead of restoring global
-  // state, and the global state will be restored by the next context.
-  shared_context_state_->set_need_context_state_reset(true);
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::ClearAllAttributes() const {}
-
-void RasterDecoderImpl::RestoreAllAttributes() const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreState(const gles2::ContextState* prev_state) {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreActiveTexture() const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreAllTextureUnitAndSamplerBindings(
-    const gles2::ContextState* prev_state) const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreActiveTextureUnitBinding(
-    unsigned int target) const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreBufferBinding(unsigned int target) {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreBufferBindings() const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreFramebufferBindings() const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreRenderbufferBindings() {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreProgramBindings() const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreTextureState(unsigned service_id) {
-  DCHECK(in_copy_sub_texture_);
-  reset_texture_state_ = true;
-}
-
-void RasterDecoderImpl::RestoreTextureUnitBindings(unsigned unit) const {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreVertexAttribArray(unsigned index) {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
-void RasterDecoderImpl::RestoreAllExternalTextureBindingsIfNeeded() {
-  shared_context_state_->PessimisticallyResetGrContext();
-}
-
 QueryManager* RasterDecoderImpl::GetQueryManager() {
   return query_manager_.get();
 }
@@ -1373,23 +1226,6 @@ bool RasterDecoderImpl::HasPollingWork() const {
 }
 
 void RasterDecoderImpl::PerformPollingWork() {}
-
-TextureBase* RasterDecoderImpl::GetTextureBase(uint32_t client_id) {
-  NOTIMPLEMENTED();
-  return nullptr;
-}
-
-void RasterDecoderImpl::SetLevelInfo(uint32_t client_id,
-                                     int level,
-                                     unsigned internal_format,
-                                     unsigned width,
-                                     unsigned height,
-                                     unsigned depth,
-                                     unsigned format,
-                                     unsigned type,
-                                     const gfx::Rect& cleared_rect) {
-  NOTIMPLEMENTED();
-}
 
 bool RasterDecoderImpl::WasContextLost() const {
   return shared_context_state_->context_lost();
@@ -1543,11 +1379,6 @@ error::Error RasterDecoderImpl::DoCommandsImpl(unsigned int num_commands,
       process_pos += size;
       UNSAFE_TODO(cmd_data += size);
     }
-
-    // Workaround for https://crbug.com/906453: Flush after every command that
-    // is not between a BeginRaster and EndRaster.
-    if (!sk_surface_)
-      FlushToWorkAroundMacCrashes();
   }
 
   *entries_processed = process_pos;
@@ -1660,10 +1491,6 @@ void RasterDecoderImpl::SetUpForRasterCHROMIUMForTest() {
 void RasterDecoderImpl::SetOOMErrorForTest() {
   LOCAL_SET_GL_ERROR(GL_OUT_OF_MEMORY, "SetOOMErrorForTest",
                      "synthetic out of memory");
-}
-
-void RasterDecoderImpl::DisableFlushWorkaroundForTest() {
-  flush_workaround_disabled_for_test_ = true;
 }
 
 cc::SharedImageProvider* RasterDecoderImpl::GetSharedImageProviderForTest() const {
@@ -2314,11 +2141,21 @@ bool RasterDecoderImpl::DoWritePixelsINTERNALDirectTextureUpload(
   SkPixmap pixmap(src_info, pixel_data, row_bytes);
   bool written = false;
   if (gr_context()) {
+    GrGpuFinishedProc finished_proc = nullptr;
+    GrGpuFinishedContext finished_context = nullptr;
+    if (auto ganesh_texture_ref =
+            dest_scoped_access->ganesh_texture_holder(/*plane_index=*/0)) {
+      finished_context = ganesh_texture_ref.release();
+      finished_proc = [](void* context) {
+        static_cast<SkiaImageRepresentation::GaneshTextureHolder*>(context)
+            ->Release();
+      };
+    }
     written = gr_context()->updateBackendTexture(
         dest_scoped_access->promise_image_texture(/*plane_index=*/0)
             ->backendTexture(),
         &pixmap, /*numLevels=*/1, dest_shared_image->surface_origin(),
-        /*finishedProc=*/nullptr, /*finishedContext=*/nullptr);
+        finished_proc, finished_context);
   } else {
     CHECK(graphite_shared_context());
     auto graphite_texture_ref =
@@ -2406,8 +2243,20 @@ void RasterDecoderImpl::DoReadbackARGBImagePixelsINTERNAL(
     return;
   }
 
+  // Legitimate clients (RasterImplementation) always send
+  // SkImageInfo::minRowBytes(). A pitch of >= kMaxReadbackRowBytes is forwarded
+  // by Skia Ganesh-GL as GL_PACK_ROW_LENGTH for a client-memory glReadPixels,
+  // causing known GLES drivers (ARM Mali, Imagination) to overflow signed
+  // 32-bit bit-stride math or crash. Reject it here so both ANGLE and
+  // non-ANGLE configurations are protected.
+  if (row_bytes >= CopySharedImageHelper::kMaxReadbackRowBytes) {
+    LOCAL_SET_GL_ERROR(GL_INVALID_VALUE, "glReadbackImagePixels",
+                       "row_bytes is too large");
+    return;
+  }
+
   size_t byte_size = dst_info.computeByteSize(row_bytes);
-  if (byte_size > UINT32_MAX) {
+  if (SkImageInfo::ByteSizeOverflowed(byte_size) || byte_size > UINT32_MAX) {
     LOCAL_SET_GL_ERROR(
         GL_INVALID_VALUE, "glReadbackImagePixels",
         "Cannot request a memory chunk larger than UINT32_MAX bytes");
@@ -2708,9 +2557,6 @@ void RasterDecoderImpl::DoBeginRasterCHROMIUM(GLfloat r,
                                               GLfloat hdr_headroom,
                                               const volatile GLbyte* key) {
   TRACE_EVENT0("gpu", "RasterDecoderImpl::DoBeginRasterCHROMIUM");
-  // Workaround for https://crbug.com/906453: Flush before BeginRaster (the
-  // commands between BeginRaster and EndRaster will not flush).
-  FlushToWorkAroundMacCrashes();
 
   performed_raster_ = true;
 
@@ -2787,6 +2633,8 @@ void RasterDecoderImpl::DoBeginRasterCHROMIUM(GLfloat r,
   scoped_shared_image_write_ = shared_image_->BeginScopedWriteAccess(
       final_msaa_count, surface_props, &begin_semaphores, &end_semaphores_,
       SharedImageRepresentation::AllowUnclearedAccess::kYes);
+  UMA_HISTOGRAM_BOOLEAN("GPU.RasterDecoder.BeginRasterWriteAccessSuccess",
+                        scoped_shared_image_write_ != nullptr);
   if (!scoped_shared_image_write_) {
     LOCAL_SET_GL_ERROR(GL_INVALID_OPERATION, "glBeginRasterCHROMIUM",
                        "failed to create surface");
@@ -2796,6 +2644,13 @@ void RasterDecoderImpl::DoBeginRasterCHROMIUM(GLfloat r,
 
   sk_surface_ = scoped_shared_image_write_->surface();
   sk_surface_hdr_headroom_ = hdr_headroom;
+  const bool surface_supports_msaa =
+      gr_context() != nullptr &&
+      gr_context()->maxSurfaceSampleCountForColorType(sk_color_type) > 1;
+  sk_surface_is_non_msaa_ganesh_ =
+      gr_context() != nullptr && final_msaa_count <= 1 &&
+      ((flags & SkSurfaceProps::kDynamicMSAA_Flag) == 0 ||
+       !surface_supports_msaa);
 
   if (!begin_semaphores.empty()) {
     bool result =
@@ -2927,6 +2782,7 @@ void RasterDecoderImpl::DoRasterCHROMIUM(GLuint raster_shm_id,
 
   cc::PlaybackParams playback_params(nullptr, SkM44());
   playback_params.destination_hdr_headroom = sk_surface_hdr_headroom_;
+  playback_params.avoid_draw_line_as_path = sk_surface_is_non_msaa_ganesh_;
   TransferCacheDeserializeHelperImpl impl(raster_decoder_id_, transfer_cache());
   cc::PaintOp::DeserializeOptions options{
       .transfer_cache = &impl,
@@ -2954,6 +2810,16 @@ void RasterDecoderImpl::DoRasterCHROMIUM(GLuint raster_shm_id,
       return;
     }
 
+    // Deserialized ops are flat and raise the save depth by at most one, so
+    // checking before each op keeps SkCanvas's int save counters far from
+    // overflow no matter how many saves the client sends across commands.
+    if (raster_canvas_->getSaveCount() >= kMaxRasterSaveCount) {
+      LOCAL_SET_GL_ERROR(GL_INVALID_OPERATION, "glRasterCHROMIUM",
+                         "RasterCHROMIUM: save depth limit exceeded");
+      deserialized_op->DestroyThis();
+      return;
+    }
+
     {
       std::optional<base::ScopedSafetyChecksExclusion> excluded;
       if (exclude_from_safety_checks) {
@@ -2976,6 +2842,7 @@ void RasterDecoderImpl::DoEndRasterCHROMIUM() {
   }
 
   raster_canvas_ = nullptr;
+  sk_surface_is_non_msaa_ganesh_ = false;
 
   {
     std::optional<base::ScopedSafetyChecksExclusion> excluded;

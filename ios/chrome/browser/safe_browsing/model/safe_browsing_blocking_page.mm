@@ -49,11 +49,12 @@ std::unique_ptr<IOSBlockingPageMetricsHelper> CreateMetricsHelper(
   reporting_info.metric_prefix = GetUnsafeResourceMetricPrefix(resource);
   reporting_info.extra_suffix = safe_browsing::GetExtraMetricsSuffix(resource);
   // Match `BaseBlockingPage::GetReportingInfo()`: client side detection
-  // interstitials additionally log histograms suffixed by the threat subtype.
+  // interstitials additionally log histograms suffixed by threat subtype and
+  // notification-prompt trigger category.
   if (resource.threat_source ==
       safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION) {
-    reporting_info.extra_extra_suffix =
-        safe_browsing::GetExtraExtraMetricsSuffix(resource);
+    reporting_info.extra_extra_suffixes =
+        safe_browsing::GetExtraExtraMetricsSuffixes(resource);
   }
   web::WebState* web_state = resource.weak_web_state.get();
   reporting_info.profile_mode_suffix =
@@ -88,7 +89,8 @@ BaseSafeBrowsingErrorUI::SBErrorDisplayOptions GetDefaultDisplayOptions(
       /*should_open_links_in_new_tab=*/false,
       /*always_show_back_to_safety=*/true,
       /*is_enhanced_protection_message_enabled=*/true,
-      /*is_safe_browsing_managed=*/false, "cpn_safe_browsing");
+      /*is_safe_browsing_managed=*/false, "cpn_safe_browsing",
+      /*use_webview_strings=*/false);
 }
 
 // Trigger event reporting for unsafe site visits when user chooses to proceed

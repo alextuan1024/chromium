@@ -148,6 +148,8 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
 
   const std::string& mime_type() const { return mime_type_; }
 
+  bool has_nosniff() const { return has_nosniff_; }
+
   // Are HTTP range requests supported?
   bool range_supported() const { return range_supported_; }
 
@@ -180,6 +182,10 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
   // Length of data associated with url or |kPositionNotSpecified|
   int64_t length() const { return length_; }
 
+  // Wire Content-Length reported by a content-encoded 200 OK response, or
+  // |kPositionNotSpecified| if none has been recorded.
+  int64_t encoded_content_length() const { return encoded_content_length_; }
+
   // Returns true if this UrlData has not yet had a length set, or if |length|
   // matches the existing length.
   bool HasCompatibleLength(int64_t length) const;
@@ -206,29 +212,69 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
     return has_opaque_service_worker_response_;
   }
 
+  // True if this UrlData received an opaque response whose URL was redirected
+  // or substituted by a service worker rather than reached from the requested
+  // URL. This is a strict subset of `HasOpaqueServiceWorkerResponse()`, but
+  // only includes cases where the service worker actually changed the URL from
+  // which data is served. Passthrough caching would not be considered a
+  // substitution, for example.
+  bool HasOpaqueServiceWorkerSubstitution() const {
+    return has_opaque_service_worker_substitution_;
+  }
+  void set_has_opaque_service_worker_substitution() {
+    has_opaque_service_worker_substitution_ = true;
+  }
+
+  // True if this UrlData received an opaque service worker response whose
+  // underlying request parameters could not be verified as an unmodified
+  // privileged-Range passthrough (e.g. `HasRangeRequested()` was false due to
+  // a tampered `RequestInit`/method/body/headers, or the response came from
+  // `CacheStorage`).
+  bool HasUnverifiedOpaqueServiceWorkerResponse() const {
+    return has_unverified_opaque_service_worker_response_;
+  }
+
   // Notifies the url index that this is currently used.
   // The url <-> URLData mapping will be eventually be invalidated if
   // this is not called regularly.
   void Use();
 
+  struct PLATFORM_EXPORT DataOriginInfo {
+    // Merges latched origin flags from `source` to match the state that
+    // `UrlData::RedirectTo()` transfers to a redirect destination UrlData.
+    void MergeRedirectFlagsFrom(const UrlData& source);
+
+    // Full response URL that establishes the resource's origin (or null
+    // `KURL()` for a synthetic service worker `new Response()`).
+    KURL origin;
+    // True if the response is CORS cross-origin (opaque) or tainted by an
+    // unindexed no-cors cross-origin redirect.
+    bool is_cors_cross_origin = false;
+    // True if loading traversed a cross-origin redirect.
+    bool has_cross_origin_redirect = false;
+    // True if the response (or a redirect hop leading to it) involved a
+    // service worker.
+    bool was_fetched_via_service_worker = false;
+    // True if an opaque service worker response could not be verified as an
+    // unmodified privileged-Range network/HTTP-cache passthrough.
+    bool is_unverified_opaque_service_worker_response = false;
+    // Whether the underlying request included credentials.
+    bool request_include_credentials = true;
+  };
+
   // Returns true if this UrlData has not yet had a data origin set, or if
-  // |origin|, |is_cors_cross_origin|, |has_cross_origin_redirect|, and
-  // |was_fetched_via_service_worker| are compatible with the existing state.
-  bool CanAcceptDataFrom(const KURL& origin,
-                         bool is_cors_cross_origin,
-                         bool has_cross_origin_redirect = false,
-                         bool was_fetched_via_service_worker = false) const;
+  // `info` is compatible with the existing origin, opacity, redirect, service
+  // worker provenance, and credential state.
+  bool CanAcceptDataFrom(const DataOriginInfo& info) const;
 
   // Sets the data origin, CORS cross-origin state, cross-origin redirect
-  // state, and service worker provenance. Must only be called when
-  // CanAcceptDataFrom() is true.
-  void SetDataOrigin(const KURL& origin,
-                     bool is_cors_cross_origin,
-                     bool has_cross_origin_redirect = false,
-                     bool was_fetched_via_service_worker = false);
+  // state, service worker provenance, and credential mode from `info`. Must
+  // only be called when CanAcceptDataFrom(info) is true.
+  void SetDataOrigin(const DataOriginInfo& info);
 
   // Setters.
   void set_length(int64_t length);
+  void set_encoded_content_length(int64_t length);
   void set_cacheable(bool cacheable);
   void set_valid_until(base::Time valid_until);
   void set_range_supported();
@@ -237,6 +283,7 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
   void set_has_access_control();
   void set_passed_timing_allow_origin_check(bool);
   void set_mime_type(std::string mime_type);
+  void set_has_nosniff(bool has_nosniff);
 
   // A redirect has occurred (or we've found a better UrlData for the same
   // resource).
@@ -323,13 +370,21 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
   // response fails TAO, latched to false).
   std::optional<bool> passed_timing_allow_origin_check_;
 
-  // Mime type category (stashed for UMA / metrics).
+  // Mime type category (stashed for UMA / metrics and HLS manifest checks).
   std::string mime_type_;
+
+  // True if the response included `X-Content-Type-Options: nosniff`.
+  bool has_nosniff_ = false;
 
   const base::WeakPtr<UrlIndex> url_index_;
 
   // Length of resource this url points to. (in bytes)
   int64_t length_;
+
+  // Wire Content-Length reported by a content-encoded 200 OK response, kept
+  // separate from `length_` because `DidFinishLoading()` updates `length_` to
+  // the decoded byte count.
+  int64_t encoded_content_length_ = kPositionNotSpecified;
 
   // Number of bytes read from this resource.
   int64_t bytes_read_from_cache_ = 0;
@@ -365,6 +420,21 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
   // True if any response establishing or merged into this UrlData was an
   // opaque response fetched via a service worker.
   bool has_opaque_service_worker_response_ = false;
+
+  // True if any opaque response on this UrlData came from a service worker
+  // redirect or a service worker response whose initial URL did not match the
+  // requested URL.
+  bool has_opaque_service_worker_substitution_ = false;
+
+  // True if any response establishing this UrlData was an opaque service worker
+  // response without an unmodified privileged-Range network/HTTP-cache fetch
+  // (e.g. `!HasRangeRequested()` or `FetchResponseSource::kCacheStorage`).
+  bool has_unverified_opaque_service_worker_response_ = false;
+
+  // For opaque responses, records whether the request included credentials
+  // (`request_include_credentials`) so credentialed and uncredentialed opaque
+  // responses cannot be mixed onto the same UrlData.
+  std::optional<bool> opaque_request_include_credentials_;
 
   // True once Fail() has been called on this UrlData.
   bool has_failed_ = false;

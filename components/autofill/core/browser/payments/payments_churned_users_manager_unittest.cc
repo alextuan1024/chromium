@@ -22,25 +22,26 @@
 #include "components/autofill/core/browser/strike_databases/payments/test_strike_database.h"
 #include "components/autofill/core/browser/test_utils/autofill_form_test_util.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
-#include "components/autofill/core/browser/ui/payments/payments_churned_users_ui_delegate.h"
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/autofill/core/common/autofill_prefs.h"
 #include "components/autofill/core/common/autofill_test_util.h"
+#include "components/autofill/core/common/unique_ids.h"
 #include "components/prefs/pref_service.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/strike_database/strike_database.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace autofill::payments {
 namespace {
 
-class MockPaymentsChurnedUsersUiDelegate
-    : public PaymentsChurnedUsersUiDelegate {
+class MockPaymentsAutofillClient : public TestPaymentsAutofillClient {
  public:
-  MockPaymentsChurnedUsersUiDelegate() = default;
-  ~MockPaymentsChurnedUsersUiDelegate() override = default;
+  using TestPaymentsAutofillClient::TestPaymentsAutofillClient;
+  ~MockPaymentsAutofillClient() override = default;
 
   MOCK_METHOD(void,
               ShowPaymentsChurnedUsersUI,
@@ -51,11 +52,8 @@ class MockPaymentsChurnedUsersUiDelegate
 class MockAutofillClient : public TestAutofillClient {
  public:
   MockAutofillClient() {
-    auto payments_client = std::make_unique<TestPaymentsAutofillClient>(this);
-    payments_client->set_payments_churned_users_ui_delegate(
-        std::make_unique<
-            testing::NiceMock<MockPaymentsChurnedUsersUiDelegate>>());
-    set_payments_autofill_client(std::move(payments_client));
+    set_payments_autofill_client(
+        std::make_unique<testing::NiceMock<MockPaymentsAutofillClient>>(this));
     set_test_strike_database(std::make_unique<TestStrikeDatabase>());
   }
 };
@@ -68,29 +66,25 @@ class PaymentsChurnedUsersManagerTest
  public:
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
     AccountInfo account_info =
         autofill_client()
             .identity_test_environment()
             .MakePrimaryAccountAvailable("test@example.com",
                                          signin::ConsentLevel::kSignin);
     static_cast<TestPaymentsDataManager&>(
-        payments_client()->GetPaymentsDataManager())
+        payments_client().GetPaymentsDataManager())
         .SetAccountInfoForPayments(account_info.GetCoreAccountInfo());
   }
 
-  TestPaymentsAutofillClient* payments_client() {
-    return static_cast<TestPaymentsAutofillClient*>(
+  MockPaymentsAutofillClient& payments_client() {
+    return *static_cast<MockPaymentsAutofillClient*>(
         autofill_client().GetPaymentsAutofillClient());
   }
 
-  MockPaymentsChurnedUsersUiDelegate& ui_delegate() {
-    return *static_cast<MockPaymentsChurnedUsersUiDelegate*>(
-        payments_client()->GetPaymentsChurnedUsersUiDelegate());
-  }
-
   void SimulateOnFieldTypesDetermined(bool is_credit_card_form,
-                                      bool is_visible = true) {
+                                      bool is_visible = true,
+                                      size_t driver_index = 0) {
     FormData form_data = test::GetFormData(
         is_credit_card_form
             ? std::vector<FieldType>{CREDIT_CARD_NAME_FULL, CREDIT_CARD_NUMBER,
@@ -106,8 +100,8 @@ class PaymentsChurnedUsersManagerTest
     }
     form_data.set_fields(std::move(fields));
 
-    autofill_manager().OnFormsSeen({form_data}, {},
-                                   AutofillManagerTestApi::pass_key());
+    autofill_manager(driver_index)
+        .OnFormsSeen({form_data}, {}, AutofillManagerTestApi::pass_key());
     task_environment_.RunUntilIdle();
   }
 
@@ -129,7 +123,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, ShowUiTriggered) {
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            false);
 
-  EXPECT_CALL(ui_delegate(),
+  EXPECT_CALL(payments_client(),
               ShowPaymentsChurnedUsersUI(
                   testing::Property(&AccountInfo::GetEmail, "test@example.com"),
                   testing::_));
@@ -147,7 +141,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, AcceptCallbackTurnsOnPref) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -173,7 +167,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, OffTheRecord_ShowUiNotTriggered) {
                                            false);
   autofill_client().set_is_off_the_record(true);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -187,7 +181,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, FeatureFlagOff_ShowUiNotTriggered) {
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            false);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -202,7 +196,7 @@ TEST_F(PaymentsChurnedUsersManagerTest,
 
   autofill_client().GetPrefs()->ClearPref(prefs::kAutofillCreditCardEnabled);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -216,7 +210,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, NotCreditCardForm_ShowUiNotTriggered) {
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            false);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/false);
 }
 
@@ -231,7 +225,7 @@ TEST_F(PaymentsChurnedUsersManagerTest,
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            false);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true,
                                  /*is_visible=*/false);
 }
@@ -246,7 +240,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, PrefAlreadyEnabled_ShowUiNotTriggered) {
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            true);
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -264,7 +258,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, ShowUiNotTriggered_MaxStrikesReached) {
       autofill_client().GetStrikeDatabase());
   strike_database.AddStrikes(strike_database.GetMaxStrikesLimit());
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -283,7 +277,7 @@ TEST_F(PaymentsChurnedUsersManagerTest,
       autofill_client().GetStrikeDatabase());
   strike_database.AddStrikes(strike_database.GetMaxStrikesLimit());
 
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 }
 
@@ -298,7 +292,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, CancelCallbackAddsStrikes) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -325,7 +319,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, ClosedCallbackAddsStrike) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -352,7 +346,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, UnknownCallbackAddsNoStrikes) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -379,7 +373,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, NotInteractedCallbackAddsStrike) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -406,7 +400,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, LostFocusCallbackAddsStrike) {
                                            false);
 
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -435,7 +429,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, AcceptCallbackAddsMaxStrikes) {
   PaymentsChurnedUsersStrikeDatabase strike_database(
       autofill_client().GetStrikeDatabase());
   base::OnceCallback<void(PaymentsUiClosedReason)> closed_callback;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI)
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI)
       .WillOnce([&](AccountInfo,
                     base::OnceCallback<void(PaymentsUiClosedReason)> callback) {
         closed_callback = std::move(callback);
@@ -475,7 +469,7 @@ TEST_F(PaymentsChurnedUsersManagerTest, Metrics_NotShownReason_NoCachedForm) {
   // Trigger OnFieldTypesDetermined with an invalid form id that doesn't exist.
   manager_->OnFieldTypesDetermined(
       autofill_manager(), FormGlobalId(),
-      AutofillManager::Observer::FieldTypeSource::kAutofillServer, false);
+      AutofillManager::Observer::FieldTypeSource::kAutofillServer);
 
   histogram_tester.ExpectUniqueSample(
       "Autofill.PaymentsChurnedUsersUi.ShowResult",
@@ -604,11 +598,11 @@ TEST_F(PaymentsChurnedUsersManagerTest,
   autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
                                            false);
   static_cast<TestPaymentsDataManager&>(
-      payments_client()->GetPaymentsDataManager())
+      payments_client().GetPaymentsDataManager())
       .SetAccountInfoForPayments(CoreAccountInfo());
 
   base::HistogramTester histogram_tester;
-  EXPECT_CALL(ui_delegate(), ShowPaymentsChurnedUsersUI).Times(0);
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
   SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
 
   histogram_tester.ExpectUniqueSample(
@@ -616,6 +610,108 @@ TEST_F(PaymentsChurnedUsersManagerTest,
       /*sample=*/
       autofill_metrics::PaymentsChurnedUsersUiShowResult::kNoAccountInfoPresent,
       /*expected_bucket_count=*/1);
+}
+
+// Tests that the Payments Churned Users UI is not shown when notified by a
+// subframe driver.
+TEST_F(PaymentsChurnedUsersManagerTest, SubframeDriver_ShowUiNotTriggered) {
+  feature_list_.InitAndEnableFeature(
+      features::kAutofillEnableResurrectingPaymentsUsers);
+  manager_ = std::make_unique<PaymentsChurnedUsersManager>(&autofill_client());
+
+  autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
+                                           false);
+  CreateAndActivateAutofillDriver({.parent = &autofill_driver(0)});
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
+  SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true,
+                                 /*is_visible=*/true,
+                                 /*driver_index=*/1);
+
+  histogram_tester.ExpectTotalCount(
+      "Autofill.PaymentsChurnedUsersUi.ShowResult", 0);
+}
+
+// Tests that the Payments Churned Users UI is not shown when notified by an
+// embedded frame driver.
+TEST_F(PaymentsChurnedUsersManagerTest, EmbeddedDriver_ShowUiNotTriggered) {
+  feature_list_.InitAndEnableFeature(
+      features::kAutofillEnableResurrectingPaymentsUsers);
+  manager_ = std::make_unique<PaymentsChurnedUsersManager>(&autofill_client());
+
+  autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
+                                           false);
+  CreateAndActivateAutofillDriver({.is_embedded = true});
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
+  SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true,
+                                 /*is_visible=*/true,
+                                 /*driver_index=*/1);
+
+  histogram_tester.ExpectTotalCount(
+      "Autofill.PaymentsChurnedUsersUi.ShowResult", 0);
+}
+
+// Tests that the Payments Churned Users UI is not shown when notified by an
+// inactive frame driver.
+TEST_F(PaymentsChurnedUsersManagerTest, InactiveDriver_ShowUiNotTriggered) {
+  feature_list_.InitAndEnableFeature(
+      features::kAutofillEnableResurrectingPaymentsUsers);
+  manager_ = std::make_unique<PaymentsChurnedUsersManager>(&autofill_client());
+
+  autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
+                                           false);
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(payments_client(), ShowPaymentsChurnedUsersUI).Times(0);
+  SimulateOnFieldTypesDetermined(/*is_credit_card_form=*/true);
+
+  histogram_tester.ExpectTotalCount(
+      "Autofill.PaymentsChurnedUsersUi.ShowResult", 0);
+}
+
+// Tests that the Payments Churned Users UI is shown if the credit card fields
+// of a form in the primary main frame are hosted in a child frame (e.g., a
+// payment iframe that FormForest flattened into the main frame's form).
+TEST_F(PaymentsChurnedUsersManagerTest,
+       SubframeCreditCardFieldsInMainFrameForm_ShowUiTriggered) {
+  feature_list_.InitAndEnableFeature(
+      features::kAutofillEnableResurrectingPaymentsUsers);
+  manager_ = std::make_unique<PaymentsChurnedUsersManager>(&autofill_client());
+
+  autofill_client().GetPrefs()->SetBoolean(prefs::kAutofillCreditCardEnabled,
+                                           false);
+
+  FormData form_data = test::GetFormData(
+      {CREDIT_CARD_NAME_FULL, CREDIT_CARD_NUMBER, CREDIT_CARD_EXP_MONTH,
+       CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR, CREDIT_CARD_VERIFICATION_CODE});
+  // Simulate fields hosted in a cross-origin child frame.
+  const LocalFrameToken subframe_token = test::MakeLocalFrameToken();
+  const url::Origin subframe_origin =
+      url::Origin::Create(GURL("https://payments.example"));
+  std::vector<FormFieldData> fields = form_data.ExtractFields();
+  for (FormFieldData& field : fields) {
+    field.set_is_visible(true);
+    field.set_host_frame(subframe_token);
+    field.set_origin(subframe_origin);
+  }
+  form_data.set_fields(std::move(fields));
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(payments_client(),
+              ShowPaymentsChurnedUsersUI(
+                  testing::Property(&AccountInfo::GetEmail, "test@example.com"),
+                  testing::_));
+  autofill_manager().OnFormsSeen({form_data}, {},
+                                 AutofillManagerTestApi::pass_key());
+
+  // No failure reason (e.g., kNoVisibleCreditCardForm) is logged.
+  histogram_tester.ExpectTotalCount(
+      "Autofill.PaymentsChurnedUsersUi.ShowResult", 0);
 }
 
 }  // namespace

@@ -77,9 +77,6 @@ BASE_DECLARE_FEATURE(kLensOverlayCustomBottomSheet);
 // Variations of Composebox.
 extern const char kComposeboxParam[];
 extern const char kComposeboxParamAllOmniboxEntrypoints[];
-// Feature flag to enable UITraitCollection workaround for fixing incorrect
-// trait propagation.
-BASE_DECLARE_FEATURE(kEnableTraitCollectionWorkAround);
 
 // Feature flag to enable duplicate NTP cleanup.
 BASE_DECLARE_FEATURE(kRemoveExcessNTPs);
@@ -375,28 +372,6 @@ bool IsIOSExpandedTipsEnabled();
 
 // Returns whether `kIOSReactivationNotifications` is enabled.
 
-extern const char kFullscreenTransitionSlower[];
-extern const char kFullscreenTransitionDefaultSpeed[];
-extern const char kFullscreenTransitionFaster[];
-extern const char kFullscreenTransitionSpeedParam[];
-
-enum class FullscreenTransitionSpeed {
-  kSlower = 0,
-  kFaster = 1,
-};
-
-FullscreenTransitionSpeed FullscreenTransitionSpeedParam();
-
-bool IsFullscreenTransitionSpeedSet();
-
-// Feature flag to changes the speed of the transition to fullscreen.
-BASE_DECLARE_FEATURE(kFullscreenTransitionSpeed);
-
-// Feature flag for switching the toolbar UI to an observer-based architecture.
-BASE_DECLARE_FEATURE(kRefactorToolbarsSize);
-
-bool IsRefactorToolbarsSize();
-
 // Feature that disables all IPH messages.
 BASE_DECLARE_FEATURE(kIPHAblation);
 
@@ -425,42 +400,9 @@ bool ShouldCancelTouchesInViewForIPH();
 // Returns true if the IPH gesture recognition improvements are enabled.
 bool IsIPHGestureRecognitionImprovementEnabled();
 
-// Feature flags for enhanced One Tap Minimap experiment
-// The main feature that controls of these restrictions. Different parameters
-// control the different available restrictions.
-BASE_DECLARE_FEATURE(kIOSOneTapMiniMapRestrictions);
-// A parameter that requires revalidating the address using NSDataDetector.
-extern const char kIOSOneTapMiniMapRestrictionCrossValidateParamName[];
-extern const base::FeatureParam<bool>
-    kIOSOneTapMiniMapRestrictionCrossValidateParam;
-// A parameter that requires a higher confidence.
-extern const char kIOSOneTapMiniMapRestrictionThreshholdParamName[];
-extern const base::FeatureParam<double>
-    kIOSOneTapMiniMapRestrictionThreshholdParam;
-// A parameter that requires a minimum length for the address.
-extern const char kIOSOneTapMiniMapRestrictionMinCharsParamName[];
-extern const base::FeatureParam<int> kIOSOneTapMiniMapRestrictionMinCharsParam;
-// A parameter that requires a maximum number of sections for the address.
-extern const char kIOSOneTapMiniMapRestrictionMaxSectionsParamName[];
-extern const base::FeatureParam<int>
-    kIOSOneTapMiniMapRestrictionMaxSectionsParam;
-// A parameter that the address contains a word (separated by spaces) of at
-// least that number of characters.
-extern const char kIOSOneTapMiniMapRestrictionLongestWordMinCharsParamName[];
-extern const base::FeatureParam<int>
-    kIOSOneTapMiniMapRestrictionLongestWordMinCharsParam;
-// A parameter that requires having a higher proportion of alphanumerical
-// characters.
-extern const char kIOSOneTapMiniMapRestrictionMinAlphanumProportionParamName[];
-extern const base::FeatureParam<double>
-    kIOSOneTapMiniMapRestrictionMinAlphanumProportionParam;
-
 // Returns true if Maps Universal links are enabled (i.e. the current country
 // is not in the excluded list).
 bool IsMiniMapUniversalLinkEnabled();
-
-// Feature flag to open linkified address in Maps native preview.
-BASE_DECLARE_FEATURE(kIOSMiniMapLinkifiedAddress);
 
 // Returns whether notification collision management is enabled.
 bool IsNotificationCollisionManagementEnabled();
@@ -594,9 +536,6 @@ BASE_DECLARE_FEATURE(kLocationBarBadgeMigration);
 // Returns true if the LocationBarBadgeMigration feature is enabled.
 bool IsLocationBarBadgeMigrationEnabled();
 
-// Returns true if the Composebox feature is enabled.
-bool IsComposeboxIOSEnabled();
-
 // Feature flag to enable downsampling images in context menu preview to reduce
 // memory. When disabled, images are decoded at full resolution.
 BASE_DECLARE_FEATURE(kContextMenuPreviewDownsampleImage);
@@ -606,36 +545,6 @@ BASE_DECLARE_FEATURE(kOmniboxCrashFixKillSwitch);
 
 // Returns true if the OmniboxCrashFixKillSwitch feature is enabled.
 bool IsOmniboxCrashFixKillSwitchEnabled();
-
-// Enables the AIMEligibilityServiceStartWithProfile feature.
-BASE_DECLARE_FEATURE(kAIMEligibilityServiceStartWithProfile);
-
-// Returns true if the AIMEligibilityServiceStartWithProfile feature is enabled.
-bool IsAIMEligibilityServiceStartWithProfileEnabled();
-
-// Enables the AIMNTPEntrypointTablet feature.
-BASE_DECLARE_FEATURE(kAIMNTPEntrypointTablet);
-
-// Returns true if the AIMNTPEntrypointTablet feature is enabled.
-bool IsAIMNTPEntrypointTabletEnabled();
-
-// Enables the AIMEligibilityRefreshNTPModules feature.
-BASE_DECLARE_FEATURE(kAIMEligibilityRefreshNTPModules);
-
-// Returns true if the AIMEligibilityRefreshNTPModules feature is enabled.
-bool IsAIMEligibilityRefreshNTPModulesEnabled();
-
-// Enables the IOSWebContextMenuNewTitle feature.
-BASE_DECLARE_FEATURE(kIOSWebContextMenuNewTitle);
-
-// Returns true if the IOSWebContextMenuNewTitle feature is enabled.
-bool IsIOSWebContextMenuNewTitleEnabled();
-
-// Enables the AtMemoryContextMenuEntryPoint feature.
-BASE_DECLARE_FEATURE(kAtMemoryContextMenuEntryPoint);
-
-// Returns true if the AtMemoryContextMenuEntryPoint feature is enabled.
-bool IsAtMemoryContextMenuEntryPointEnabled();
 
 // Feature flag to enable the Assistant Container.
 BASE_DECLARE_FEATURE(kAssistantContainer);
@@ -685,21 +594,10 @@ void SaveEnableNewStartupFlowForNextStart();
 // Resets the cached value for IsEnableNewStartupFlowEnabled, needed for tests.
 void ResetEnableNewStartupFlowEnabledForTesting();
 
-BASE_DECLARE_FEATURE(kUseSceneViewController);
-
-// Returns true if the UseSceneViewController feature is enabled.
-bool IsUseSceneViewControllerEnabled();
-
 BASE_DECLARE_FEATURE(kDisplayTracing);
 
 // Returns true if the DisplayTracing feature is enabled.
 bool IsDisplayTracingEnabled();
-
-// Enables the DisableComposeboxFromAIMNTP feature.
-BASE_DECLARE_FEATURE(kDisableComposeboxFromAIMNTP);
-
-// Returns true if the DisableComposeboxFromAIMNTP feature is enabled.
-bool IsDisableComposeboxFromAIMNTPEnabled();
 
 // Enables recording the number of recent days with active sessions.
 BASE_DECLARE_FEATURE(kRecordRecentActiveDays);
@@ -767,12 +665,6 @@ BASE_DECLARE_FEATURE(kIncludeSystemLogInFeedback);
 // Returns true if system log should be included in user feedback reports.
 bool IsIncludeSystemLogInFeedbackEnabled();
 
-// Enables the FullscreenRefactoring feature.
-BASE_DECLARE_FEATURE(kFullscreenRefactoring);
-
-// Returns true if the FullscreenRefactoring feature or ChromeNext is enabled.
-bool IsFullscreenRefactoringEnabled();
-
 // Enables the FullscreenEasedTransitions feature.
 BASE_DECLARE_FEATURE(kFullscreenEasedTransitions);
 
@@ -784,12 +676,6 @@ BASE_DECLARE_FEATURE(kAskAboutThisPage);
 
 // Returns true if the AskAboutThisPage feature is enabled.
 bool IsAskAboutThisPageEnabled();
-
-// Enables the PageToolsFeatureUnavailability feature.
-BASE_DECLARE_FEATURE(kPageToolsFeatureUnavailability);
-
-// Returns true if the PageToolsFeatureUnavailability feature is enabled.
-bool IsPageToolsFeatureUnavailabilityEnabled();
 
 // Feature flag to guard against snapshot updates in the grid mediator during
 // batch operations.
@@ -843,18 +729,6 @@ BASE_DECLARE_FEATURE(kAssistantAimMinimizedState);
 // Returns true if the `AssistantAimMinimizedState` feature is enabled.
 bool IsAssistantAimMinimizedStateEnabled();
 
-// Feature flag to enable Backend Promo Service integration.
-BASE_DECLARE_FEATURE(kIOSBackendPromoServiceIntegration);
-
-// Returns true if kIOSBackendPromoServiceIntegration is enabled.
-bool IsIOSBackendPromoServiceIntegrationEnabled();
-
-// Feature flag to enable Backend Promo Custom UI presentation.
-BASE_DECLARE_FEATURE(kIOSBackendPromoCustomUI);
-
-// Returns true if kIOSBackendPromoCustomUI is enabled.
-bool IsIOSBackendPromoCustomUIEnabled();
-
 // Feature flag to enable the use of UIGraphicsImageRenderer for fallback icons.
 BASE_DECLARE_FEATURE(kUseUIGraphicsImageRendererForFallbackIcons);
 
@@ -875,7 +749,9 @@ BASE_DECLARE_FEATURE(kAiSubscriptionAvatarRingFollowupIOS);
 // Returns true if the AiSubscriptionAvatarRingIOS feature is enabled.
 bool IsAiSubscriptionAvatarRingIOSEnabled();
 
-// Returns true if the AiSubscriptionAvatarRingFollowupIOS feature is enabled.
+// Returns true if both `kAiSubscriptionAvatarRingIOS` and
+// `kAiSubscriptionAvatarRingFollowupIOS` features are enabled. This way, the
+// follow-up enabled group is a subset of the original group.
 bool IsAiSubscriptionAvatarRingFollowupIOSEnabled();
 
 // Feature flag to enable the Infobar Banner Revamp (UI Refactor of the
@@ -890,12 +766,6 @@ BASE_DECLARE_FEATURE(kIOSPhishGuardPasteShortcutDetection);
 
 // Returns true if kIOSPhishGuardPasteShortcutDetection is enabled.
 bool IsIOSPhishGuardPasteShortcutDetectionEnabled();
-
-// Enables Google One deep link support on startup.
-BASE_DECLARE_FEATURE(kSupportGoogleOneDeepLink);
-
-// Returns true if SupportGoogleOneDeepLink is enabled.
-bool IsGoogleOneDeepLinkEnabled();
 
 // Feature to enable Discover feed background refresh.
 BASE_DECLARE_FEATURE(kEnableDiscoverBackgroundRefresh);
@@ -926,12 +796,6 @@ BASE_DECLARE_FEATURE(kGlassToolbar);
 
 // Returns true if the GlassToolbar feature is enabled.
 bool IsGlassToolbarEnabled();
-
-// Enables the NextOldDesign feature.
-BASE_DECLARE_FEATURE(kNextOldDesign);
-
-// Returns true if the NextOldDesign feature is enabled.
-bool IsNextOldDesignEnabled();
 
 // Feature to control whether the application should try to restore the tabs
 // of the last closed window on startup when possible.
@@ -964,24 +828,11 @@ BASE_DECLARE_FEATURE(kAimCobrowseWebSelectionSearch);
 // Returns true if the AimCobrowseWebSelectionSearch feature is enabled.
 bool IsAimCobrowseWebSelectionSearchEnabled();
 
-// Enables a long-press menu on the AppBar assistant button letting the user
-// choose which entry point the button shows.
-BASE_DECLARE_FEATURE(kAppBarAssistantCustomization);
-
-// Returns true if the AppBarAssistantCustomization feature is enabled.
-bool IsAppBarAssistantCustomizationEnabled();
-
 // Feature flag to enable using CIFilter for grayscale image rendering.
 BASE_DECLARE_FEATURE(kGreyImageCIFilter);
 
 // Returns true if the `kGreyImageCIFilter` feature flag is enabled.
 bool IsGreyImageCIFilterEnabled();
-
-// Enables the LightAppBar feature.
-BASE_DECLARE_FEATURE(kLightAppBar);
-
-// Returns true if the LightAppBar feature is enabled.
-bool IsLightAppBarEnabled();
 
 // Enables the AssistantAimThreads feature.
 BASE_DECLARE_FEATURE(kAssistantAimThreads);
@@ -995,11 +846,33 @@ BASE_DECLARE_FEATURE(kVoiceSearchEvolutionPhase1);
 // Returns true if the `kVoiceSearchEvolutionPhase1` feature is enabled.
 bool IsVoiceSearchEvolutionPhase1Enabled();
 
-// Enables the FiveButtonAppBarLayout feature.
-BASE_DECLARE_FEATURE(kFiveButtonAppBarLayout);
+// Removes the voice search Text-To-Speech (spoken answers) setting and
+// playback.
+BASE_DECLARE_FEATURE(kVoiceSearchRemoveTextToSpeech);
 
-// Returns true if the FiveButtonAppBarLayout feature is enabled.
-bool IsFiveButtonAppBarLayoutEnabled();
+// Returns true if the `kVoiceSearchRemoveTextToSpeech` feature is enabled.
+bool IsVoiceSearchTextToSpeechRemoved();
+
+// Client-side endpointing grace period added on top of the speech recognizer's
+// acoustic endpointer window in auto-submit mode when server-side endpointing
+// is not active. A zero duration disables the extra grace buffer.
+extern const base::FeatureParam<base::TimeDelta>
+    kVoiceSearchAutoSubmitEndpointingGracePeriod;
+
+// Returns the finite non-negative auto-submit endpointing grace period (falling
+// back to the 750ms default if negative, infinite, or exceeding 30 seconds).
+base::TimeDelta GetVoiceSearchAutoSubmitEndpointingGracePeriod();
+
+// Enables server-side shortform endpointing for auto-submit Voice Search
+// sessions. Separate feature from `kVoiceSearchEvolutionPhase1` so the
+// follow-up server endpointing Finch study does not `#feature-overlap`
+// VoiceSearchEvolutionPhase1; only effective when `kVoiceSearchEvolutionPhase1`
+// is enabled.
+BASE_DECLARE_FEATURE(kVoiceSearchServerSideEndpointing);
+
+// Returns true if `kVoiceSearchEvolutionPhase1` and
+// `kVoiceSearchServerSideEndpointing` are both enabled.
+bool IsVoiceSearchServerSideEndpointingEnabled();
 
 // Feature flag (acting as kill switch) to clear window rootViewController after
 // disconnecting scene state to avoid UIKit focus system exceptions.
@@ -1052,5 +925,63 @@ BASE_DECLARE_FEATURE(kIOSSupportMediaCapturePolicies);
 
 // Returns true if the IOSSupportMediaCapturePolicies feature is enabled.
 bool IsIOSSupportMediaCapturePoliciesEnabled();
+
+// Enables the AssistantAimLargeState feature.
+BASE_DECLARE_FEATURE(kAssistantAimLargeState);
+
+// Returns true if the AssistantAimLargeState feature is enabled.
+bool IsAssistantAimLargeStateEnabled();
+
+// Enables site-level geolocation permissions and Site Settings on iOS 27+.
+BASE_DECLARE_FEATURE(kIOSGeolocationSitePermissions);
+
+// Returns true if running on iOS 27.0+ and both
+// `kIOSGeolocationSitePermissions` and
+// `web::features::kNewGeolocationPermissionDelegate` are enabled.
+bool IsIOSGeolocationSitePermissionsEnabled();
+
+// Enables client-side surface-aware score adjustments for Magic Stack permanent
+// cards (Start surface vs. NTP). Offsets are additive (rather than
+// multiplicative) on `IosModuleRanker`'s unnormalized linear score scale, where
+// raw scores can be strongly negative.
+BASE_DECLARE_FEATURE(kMagicStackSurfaceAwareRanking);
+
+// Additive score boost applied to Resume-intent cards (`TabResumption`) on the
+// Start surface.
+BASE_DECLARE_FEATURE_PARAM(double, kMagicStackStartSurfaceResumeBoost);
+
+// Optional extra additive score boost applied to cross-device synced
+// `TabResumption` cards (`kLastSyncedTab`) on the Start surface, added on top
+// of `kMagicStackStartSurfaceResumeBoost`.
+BASE_DECLARE_FEATURE_PARAM(double, kMagicStackStartSurfaceCrossDeviceBoost);
+
+// Additive score boost applied to Accelerate-intent cards (`Shortcuts`) on the
+// mid-session NTP surface (non-Start).
+BASE_DECLARE_FEATURE_PARAM(double, kMagicStackNTPAccelerateBoost);
+
+// Returns true if `kMagicStackSurfaceAwareRanking` is enabled.
+bool IsMagicStackSurfaceAwareRankingEnabled();
+
+// Enables the BackToOpener feature.
+BASE_DECLARE_FEATURE(kBackToOpener);
+
+// Returns true if the BackToOpener feature is enabled.
+bool IsBackToOpenerEnabled();
+
+// Enables presenting the consistency sign-in sheet using a native form sheet
+// presentation instead of a custom presentation controller.
+BASE_DECLARE_FEATURE(kConsistencySigninFormSheet);
+
+// Parameter name for `kConsistencySigninFormSheet` controlling whether
+// interactive dismissal (swipe-to-dismiss and outside tap) is allowed.
+inline constexpr char kConsistencySigninFormSheetAllowSwipeToDismissParam[] =
+    "consistency_signin_form_sheet_allow_swipe_to_dismiss";
+
+// Returns true if `kConsistencySigninFormSheet` is enabled.
+bool IsConsistencySigninFormSheetEnabled();
+
+// Returns true only when `kConsistencySigninFormSheet` is enabled and
+// `kConsistencySigninFormSheetAllowSwipeToDismissParam` is true.
+bool IsConsistencySigninFormSheetSwipeToDismissAllowed();
 
 #endif  // IOS_CHROME_BROWSER_SHARED_PUBLIC_FEATURES_FEATURES_H_

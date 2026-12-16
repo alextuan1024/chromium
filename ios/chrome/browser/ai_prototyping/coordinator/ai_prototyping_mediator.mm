@@ -8,6 +8,7 @@
 #import <string>
 
 #import "base/base64.h"
+#import "base/check.h"
 #import "base/functional/bind.h"
 #import "base/json/json_reader.h"
 #import "base/json/json_writer.h"
@@ -17,6 +18,7 @@
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
 #import "base/task/thread_pool.h"
+#import "base/types/expected.h"
 #import "base/values.h"
 #import "components/actor/core/aggregated_journal.h"
 #import "components/actor/core/task_source_info.h"
@@ -38,7 +40,9 @@
 #import "ios/chrome/browser/intelligence/actor/model/actor_service.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_service_factory.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_task_intervention_delegate.h"
+#import "ios/chrome/browser/intelligence/actor/public/actor_task_options.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_types.h"
+#import "ios/chrome/browser/intelligence/actor/public/enterprise_policy_checker.h"
 #import "ios/chrome/browser/intelligence/actor/tools/model/actor_tool_request.h"
 #import "ios/chrome/browser/intelligence/actor/tools/public/actor_tool_types.h"
 #import "ios/chrome/browser/intelligence/actor/tools/utils/actor_tool_utils.h"
@@ -144,6 +148,9 @@ std::string GetJournalLogsAsJson(actor::AggregatedJournal* journal) {
   // Instatiated to pipe virtual remote calls to overriden functions in
   // 'SmartTabGroupingServiceImpl'.
   std::unique_ptr<ai::SmartTabGroupingServiceImpl> _smartTabGroupingServiceImpl;
+
+  // Explicit opt-out policy checker for prototyping actor tasks.
+  actor::NullEnterprisePolicyChecker _policyChecker;
 
   // The freeform feature's PageContext wrapper.
   PageContextWrapper* _pageContextWrapper;
@@ -606,11 +613,10 @@ std::string GetJournalLogsAsJson(actor::AggregatedJournal* journal) {
 
   __weak __typeof(self) weakSelf = self;
 
-  actor::ActorTaskId task_id = actorService->CreateTask(
+  actor::ActorTaskId task_id = actorService->CreateTask(actor::ActorTaskOptions(
       "AI Prototyping Test Task",
-      actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kUnknown,
-                            /*id=*/std::nullopt),
-      /*allow_incognito_web_states=*/false);
+      actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kUnknown),
+      _policyChecker.GetWeakPtr()));
   actorService->AddControlledWebState(task_id,
                                       _webStateList->GetActiveWebState());
   actorService->SetTaskInterventionDelegate(task_id, self);
@@ -934,10 +940,9 @@ std::string GetJournalLogsAsJson(actor::AggregatedJournal* journal) {
 
 - (void)actorTask:(actor::ActorTaskId)taskID
     selectFromSuggestions:(NSArray<ActorFormSuggestion*>*)suggestions
-        completionHandler:
-            (void (^)(ActorFormSuggestion* selectedSuggestion,
-                      BOOL shouldStorePermission))completionHandler {
-  completionHandler(suggestions.firstObject, NO);
+                 callback:(ActorSuggestionSelectionCallback)callback {
+  CHECK(callback);
+  callback(actor::SuggestionSelection{.suggestion = suggestions.firstObject});
 }
 
 - (void)actorTaskDidCancelSuggestionSelection:(actor::ActorTaskId)taskID {
@@ -945,13 +950,36 @@ std::string GetJournalLogsAsJson(actor::AggregatedJournal* journal) {
 }
 
 - (void)actorTask:(actor::ActorTaskId)taskID
-    requestUserInterventionWithTitle:(NSString*)title
-                            subtitle:(NSString*)subtitle
-                          buttonText:(NSString*)buttonText
-                   completionHandler:(void (^)(void))completionHandler {
-  if (completionHandler) {
-    completionHandler();
-  }
+    requestConfirmationWithMessage:(NSString*)message
+                 suggestedResponse:(NSString*)suggestedResponse
+                          callback:(ActorConfirmationCallback)callback {
+  CHECK(callback);
+  callback(base::unexpected(actor::InterventionDelegateError::kUnsupported));
+}
+
+- (void)actorTask:(actor::ActorTaskId)taskID
+    requestNavigationConfirmationForDomain:(NSString*)domain
+                                  callback:(ActorNavigationConfirmationCallback)
+                                               callback {
+  CHECK(callback);
+  callback(base::unexpected(actor::InterventionDelegateError::kUnsupported));
+}
+
+- (void)actorTask:(actor::ActorTaskId)taskID
+    requestClarificationWithMessage:(NSString*)message
+                           callback:(ActorClarificationCallback)callback {
+  CHECK(callback);
+  callback(base::unexpected(actor::InterventionDelegateError::kUnsupported));
+}
+
+- (void)actorTask:(actor::ActorTaskId)taskID
+    requestUserTakeoverWithMessage:(NSString*)message
+                     startCallback:(ProceduralBlock)startCallback
+                completionCallback:(ActorTakeoverCallback)completionCallback {
+  CHECK(startCallback);
+  CHECK(completionCallback);
+  completionCallback(
+      base::unexpected(actor::InterventionDelegateError::kUnsupported));
 }
 
 @end

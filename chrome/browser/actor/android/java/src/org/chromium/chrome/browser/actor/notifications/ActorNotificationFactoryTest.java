@@ -10,7 +10,10 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.robolectric.Shadows.shadowOf;
@@ -38,12 +41,14 @@ import org.robolectric.shadows.ShadowNotification;
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.test.BaseRobolectricTestRunner;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.actor.ActorTask;
 import org.chromium.chrome.browser.actor.ActorTaskState;
 import org.chromium.chrome.browser.actor.ActorUtils;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.TaskSnapshot;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.Trigger;
 import org.chromium.chrome.browser.actor.ui.R;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.notifications.NotificationConstants;
@@ -83,7 +88,8 @@ public class ActorNotificationFactoryTest {
         when(mTask.getId()).thenReturn(1);
         when(mTask.getTitle()).thenReturn(TASK_TITLE);
         when(mTask.getProfile()).thenReturn(mProfile);
-        when(mServiceController.createTrustedBringTabToFrontIntent(mTask))
+        when(mServiceController.createTrustedBringTabToFrontIntent(
+                        anyInt(), anyInt(), any(), anyInt(), anyInt()))
                 .thenReturn(new Intent("DEFAULT_ACTION"));
     }
 
@@ -92,10 +98,39 @@ public class ActorNotificationFactoryTest {
         ApplicationStatus.destroyForJUnitTests();
     }
 
+    private NotificationWrapper buildTaskNotification(
+            ActorTask task, @ActorTaskState int state, boolean isSilent, boolean isWarning) {
+        return buildTaskNotification(
+                task, state, isSilent, isWarning, /* isLive= */ true, /* stepText= */ null);
+    }
+
+    // A first state update is silent exactly when one of the task's tabs is visible.
+    private NotificationWrapper buildTaskNotification(
+            ActorTask task,
+            @ActorTaskState int state,
+            boolean isSilent,
+            boolean isWarning,
+            boolean isLive,
+            @Nullable String stepText) {
+        TaskSnapshot snapshot =
+                TaskSnapshot.of(
+                        task, state, stepText, /* isExperimentalTriggeringSilenceEnabled= */ false);
+        ActorNotificationConfig config =
+                ActorNotificationConfig.forTask(
+                        mContext,
+                        /* previous= */ null,
+                        snapshot,
+                        isWarning ? Trigger.TIMEOUT_WARNING : Trigger.TASK_STATE_CHANGED,
+                        isLive,
+                        ActorUtils.isLiveNotificationEnabled(),
+                        /* isTabVisible= */ isSilent);
+        return ActorNotificationFactory.buildNotification(config);
+    }
+
     @Test
     public void testBuildNotification_Running() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.ACTING,
                         /* isSilent= */ false,
@@ -129,7 +164,7 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_Paused() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.PAUSED_BY_USER,
                         /* isSilent= */ false,
@@ -163,7 +198,7 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_WaitingOnUser() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.WAITING_ON_USER,
                         /* isSilent= */ false,
@@ -198,38 +233,67 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_UsesControllerForTabRouting() {
         Intent mockIntent = new Intent("MOCK_ACTION");
-        when(mServiceController.createTrustedBringTabToFrontIntent(mTask)).thenReturn(mockIntent);
+        when(mTask.getTargetTabId()).thenReturn(42);
+        when(mTask.getGlicConversationId()).thenReturn("conv");
+        when(mServiceController.createTrustedBringTabToFrontIntent(
+                        anyInt(), anyInt(), any(), anyInt(), anyInt()))
+                .thenReturn(mockIntent);
 
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.WAITING_ON_USER,
                         /* isSilent= */ false,
                         /* isWarning= */ false);
 
-        verify(mServiceController, atLeastOnce()).createTrustedBringTabToFrontIntent(mTask);
+        verify(mServiceController, times(1))
+                .createTrustedBringTabToFrontIntent(
+                        eq(1),
+                        eq(42),
+                        eq("conv"),
+                        eq(ActorTaskState.WAITING_ON_USER),
+                        eq(ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION));
         Notification notification = wrapper.getNotification();
         assertNotNull("Content intent should not be null", notification.contentIntent);
+        assertAction(notification);
+        assertNotNull("Action intent should not be null", notification.actions[0].actionIntent);
 
-        Intent intent = shadowOf(notification.contentIntent).getSavedIntent();
-        if (NotificationIntentInterceptor.INTENT_ACTION.equals(intent.getAction())) {
-            PendingIntent wrappedPendingIntent =
-                    NotificationIntentInterceptor.getPendingIntentForTesting(intent);
-            intent = shadowOf(wrappedPendingIntent).getSavedIntent();
-        }
+        Intent intent = unwrapNotificationIntent(notification.contentIntent);
+        Intent actionIntent = unwrapNotificationIntent(notification.actions[0].actionIntent);
         assertEquals("MOCK_ACTION", intent.getAction());
+        assertTrue(intent.filterEquals(actionIntent));
         assertSmallIcon(notification);
+    }
+
+    @Test
+    public void testBuildNotification_RoutingReportsConfigTaskState() {
+        when(mTask.getState()).thenReturn(ActorTaskState.ACTING);
+
+        buildTaskNotification(
+                mTask,
+                ActorTaskState.PAUSED_BY_USER,
+                /* isSilent= */ false,
+                /* isWarning= */ false);
+
+        verify(mServiceController, times(1))
+                .createTrustedBringTabToFrontIntent(
+                        eq(1),
+                        anyInt(),
+                        any(),
+                        eq(ActorTaskState.PAUSED_BY_USER),
+                        eq(ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION));
     }
 
     @Test
     public void testBuildNotification_GoToChromeActionRoutesLikeContentIntent() {
         Intent routingIntent = new Intent("MOCK_ACTION");
         routingIntent.putExtra("mock_extra", 7);
-        when(mServiceController.createTrustedBringTabToFrontIntent(mTask))
+        when(mServiceController.createTrustedBringTabToFrontIntent(
+                        anyInt(), anyInt(), any(), anyInt(), anyInt()))
                 .thenReturn(routingIntent);
 
         Notification notification =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                                 mTask,
                                 ActorTaskState.ACTING,
                                 /* isSilent= */ false,
@@ -250,7 +314,7 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_Complete() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FINISHED,
                         /* isSilent= */ false,
@@ -288,12 +352,13 @@ public class ActorNotificationFactoryTest {
 
         // Test non-live completed notification (after demotion).
         NotificationWrapper nonLiveWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FINISHED,
                         /* isSilent= */ true,
                         /* isWarning= */ false,
-                        /* isLive= */ false);
+                        /* isLive= */ false,
+                        /* stepText= */ null);
         assertNotNull(nonLiveWrapper);
         Notification nonLiveNotification = nonLiveWrapper.getNotification();
         assertFalse(
@@ -318,7 +383,7 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_Reflecting() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.REFLECTING,
                         /* isSilent= */ false,
@@ -352,7 +417,7 @@ public class ActorNotificationFactoryTest {
     @Test
     public void testBuildNotification_PausedByActor() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.PAUSED_BY_ACTOR,
                         /* isSilent= */ false,
@@ -382,8 +447,7 @@ public class ActorNotificationFactoryTest {
 
     private void assertStoppedNotification(@ActorTaskState int state) {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
-                        mTask, state, /* isSilent= */ false, /* isWarning= */ false);
+                buildTaskNotification(mTask, state, /* isSilent= */ false, /* isWarning= */ false);
 
         assertNotNull("Notification wrapper should not be null", wrapper);
         Notification notification = wrapper.getNotification();
@@ -428,12 +492,13 @@ public class ActorNotificationFactoryTest {
 
         // Test non-live stopped notification (after demotion).
         NotificationWrapper nonLiveWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         state,
                         /* isSilent= */ true,
                         /* isWarning= */ false,
-                        /* isLive= */ false);
+                        /* isLive= */ false,
+                        /* stepText= */ null);
         assertNotNull(nonLiveWrapper);
         Notification nonLiveNotification = nonLiveWrapper.getNotification();
         assertEquals(
@@ -464,7 +529,7 @@ public class ActorNotificationFactoryTest {
         ApplicationStatus.onStateChangeForTesting(mActivity, ActivityState.STOPPED);
 
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask, ActorTaskState.ACTING, /* isSilent= */ true, /* isWarning= */ false);
 
         assertNotNull("Notification wrapper should not be null", wrapper);
@@ -484,8 +549,7 @@ public class ActorNotificationFactoryTest {
 
     private void assertLongRunningWarningNotification(@ActorTaskState int state) {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
-                        mTask, state, /* isSilent= */ false, /* isWarning= */ true);
+                buildTaskNotification(mTask, state, /* isSilent= */ false, /* isWarning= */ true);
 
         assertNotNull("Notification wrapper should not be null", wrapper);
         Notification notification = wrapper.getNotification();
@@ -528,7 +592,7 @@ public class ActorNotificationFactoryTest {
     public void testBuildNotification_Warning_NoResponse() {
         // Other idle states use the 'no response' string.
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.WAITING_ON_USER,
                         /* isSilent= */ false,
@@ -562,36 +626,15 @@ public class ActorNotificationFactoryTest {
     }
 
     @Test
-    public void testShouldUpdateNotification() {
-        // State change same category
-        assertFalse(
-                ActorNotificationFactory.shouldUpdateNotification(
-                        ActorTaskState.ACTING, ActorTaskState.REFLECTING));
-
-        // Transition out of CREATED must update even though both map to RUNNING category.
-        assertTrue(
-                ActorNotificationFactory.shouldUpdateNotification(
-                        ActorTaskState.CREATED, ActorTaskState.ACTING));
-        assertFalse(
-                ActorNotificationFactory.shouldUpdateNotification(
-                        ActorTaskState.CREATED, ActorTaskState.CREATED));
-
-        // State change different category
-        assertTrue(
-                ActorNotificationFactory.shouldUpdateNotification(
-                        ActorTaskState.ACTING, ActorTaskState.PAUSED_BY_USER));
-    }
-
-    @Test
-    @EnableFeatures(ChromeFeatureList.ACTOR_STEP_PROGRESS_NOTIFICATION)
-    public void testBuildNotification_WithStepText_FlagEnabled() {
-        when(mTask.getCurrentActionName()).thenReturn("Navigating to site");
+    public void testBuildNotification_WithStepText() {
         NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.ACTING,
                         /* isSilent= */ false,
-                        /* isWarning= */ false);
+                        /* isWarning= */ false,
+                        /* isLive= */ true,
+                        "Navigating to site");
 
         assertNotNull("Notification wrapper should not be null", wrapper);
         Notification notification = wrapper.getNotification();
@@ -611,30 +654,6 @@ public class ActorNotificationFactoryTest {
                 "Big text should match task title and step text",
                 expectedBody,
                 notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
-    }
-
-    @Test
-    @DisableFeatures(ChromeFeatureList.ACTOR_STEP_PROGRESS_NOTIFICATION)
-    public void testBuildNotification_WithStepText_FlagDisabled() {
-        when(mTask.getCurrentActionName()).thenReturn("Navigating to site");
-        NotificationWrapper wrapper =
-                ActorNotificationFactory.buildNotification(
-                        mTask,
-                        ActorTaskState.ACTING,
-                        /* isSilent= */ false,
-                        /* isWarning= */ false);
-
-        assertNotNull("Notification wrapper should not be null", wrapper);
-        Notification notification = wrapper.getNotification();
-        assertNotNull("Notification should not be null", notification);
-        ShadowNotification shadowNotification = shadowOf(notification);
-
-        String expectedBody =
-                mContext.getString(R.string.actor_notification_body_working, TASK_TITLE);
-        assertEquals(
-                "Content text should use default working body when flag is disabled",
-                expectedBody,
-                shadowNotification.getContentText());
     }
 
     @Test
@@ -673,7 +692,7 @@ public class ActorNotificationFactoryTest {
     public void testBuildNotification_LiveNotificationProperties() {
         // Active acting task: requested promoted ongoing, null shortCriticalText (icon only chip).
         NotificationWrapper actingWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.ACTING,
                         /* isSilent= */ false,
@@ -694,7 +713,7 @@ public class ActorNotificationFactoryTest {
 
         // Waiting on user task: requested promoted ongoing, shortCriticalText = "Review".
         NotificationWrapper waitingWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.WAITING_ON_USER,
                         /* isSilent= */ false,
@@ -709,7 +728,7 @@ public class ActorNotificationFactoryTest {
 
         // Paused task: requested promoted ongoing, shortCriticalText = "Paused".
         NotificationWrapper pausedWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.PAUSED_BY_USER,
                         /* isSilent= */ false,
@@ -725,7 +744,7 @@ public class ActorNotificationFactoryTest {
         // Warning state (running task in warning): requested promoted ongoing,
         // shortCriticalText = "Review".
         NotificationWrapper warningWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask, ActorTaskState.ACTING, /* isSilent= */ false, /* isWarning= */ true);
         assertNotNull(warningWrapper);
         Notification warningNotif = warningWrapper.getNotification();
@@ -742,7 +761,7 @@ public class ActorNotificationFactoryTest {
         // Warning state (waiting on user task in warning): requested promoted ongoing,
         // shortCriticalText = "Review".
         NotificationWrapper waitingWarningWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.WAITING_ON_USER,
                         /* isSilent= */ false,
@@ -757,7 +776,7 @@ public class ActorNotificationFactoryTest {
 
         // Finished task: requested promoted ongoing, shortCriticalText = "Done".
         NotificationWrapper finishedWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FINISHED,
                         /* isSilent= */ false,
@@ -780,7 +799,7 @@ public class ActorNotificationFactoryTest {
         // Stopped / Cancelled terminal task: should request promoted ongoing,
         // shortCriticalText = "Stopped", ongoing when live.
         NotificationWrapper stoppedWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FAILED,
                         /* isSilent= */ false,
@@ -809,7 +828,7 @@ public class ActorNotificationFactoryTest {
                 ActorUtils.isOngoingNotification(/* isLive= */ true));
 
         NotificationWrapper actingWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.ACTING,
                         /* isSilent= */ false,
@@ -829,7 +848,7 @@ public class ActorNotificationFactoryTest {
                                 ActorNotificationFactory.EXTRA_SHORT_CRITICAL_TEXT));
 
         NotificationWrapper finishedWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FINISHED,
                         /* isSilent= */ false,
@@ -852,7 +871,7 @@ public class ActorNotificationFactoryTest {
                                 ActorNotificationFactory.EXTRA_SHORT_CRITICAL_TEXT));
 
         NotificationWrapper stoppedWrapper =
-                ActorNotificationFactory.buildNotification(
+                buildTaskNotification(
                         mTask,
                         ActorTaskState.FAILED,
                         /* isSilent= */ false,

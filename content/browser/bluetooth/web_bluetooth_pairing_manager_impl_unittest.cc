@@ -46,29 +46,6 @@ struct TestData {
   const std::string pincode;
 };
 
-// Test instance data that are valid and are the ID's of the fake objects
-// managed by these tests.
-const TestData kValidTestData = {
-    .characteristic_instance_id = "valid-test-characteristic-id",
-    .descriptor_instance_id = "valid-test-descriptor-id",
-    .device_id = WebBluetoothDeviceId("000000000000000000000A=="),
-    .device_address = "00:11:22:33:44:55",
-    .device_name = "test device",
-    .pincode = "123456",
-};
-
-// All valid data, but does not represent any object managed by these tests.
-const TestData kValidNonTestData = {
-    .characteristic_instance_id = "valid-non-test-characteristic-id",
-    .descriptor_instance_id = "valid-non-test-descriptor-id",
-    .device_id = WebBluetoothDeviceId("111111111111111111111A=="),
-    .device_address = "66:77:88:99:00:11",
-    .device_name = "non test device",
-    .pincode = "789012",
-};
-
-const TestData kInvalidTestData;
-
 }  // namespace
 
 class BluetoothPairingManagerTest : public testing::Test,
@@ -163,7 +140,10 @@ class BluetoothPairingManagerTest : public testing::Test,
   void CancelPairing(const WebBluetoothDeviceId& device_id) override {
     ASSERT_TRUE(device_id.IsValid());
     EXPECT_EQ(device_id, kValidTestData.device_id);
-    std::move(pair_callback_).Run(BluetoothDevice::ERROR_AUTH_CANCELED);
+    num_cancel_pairing_calls_++;
+    if (pair_callback_) {
+      std::move(pair_callback_).Run(BluetoothDevice::ERROR_AUTH_CANCELED);
+    }
   }
 
   void SetPinCode(const blink::WebBluetoothDeviceId& device_id,
@@ -286,6 +266,10 @@ class BluetoothPairingManagerTest : public testing::Test,
       BluetoothDelegate::PairingKind pairing_kind,
       const std::optional<std::u16string>& pin) override {
     last_device_identifier_ = device_identifier;
+    if (defer_prompt_callback_) {
+      deferred_prompt_callback_ = std::move(callback);
+      return;
+    }
     std::move(callback).Run(prompt_result_);
   }
 
@@ -294,6 +278,12 @@ class BluetoothPairingManagerTest : public testing::Test,
   }
 
   int num_pair_attempts() const { return num_pair_attempts_; }
+  int num_cancel_pairing_calls() const { return num_cancel_pairing_calls_; }
+
+  void set_defer_prompt_callback(bool defer) { defer_prompt_callback_ = defer; }
+  BluetoothDelegate::PairPromptCallback TakeDeferredPromptCallback() {
+    return std::move(deferred_prompt_callback_);
+  }
 
   void SetPromptResult(PairPromptResult result) {
     prompt_result_ = result;
@@ -318,12 +308,38 @@ class BluetoothPairingManagerTest : public testing::Test,
   }
 
  protected:
+  // Test instance data that are valid and are the ID's of the fake objects
+  // managed by these tests.
+  const TestData kValidTestData = {
+      .characteristic_instance_id = "valid-test-characteristic-id",
+      .descriptor_instance_id = "valid-test-descriptor-id",
+      .device_id = WebBluetoothDeviceId("000000000000000000000A=="),
+      .device_address = "00:11:22:33:44:55",
+      .device_name = "test device",
+      .pincode = "123456",
+  };
+
+  // All valid data, but does not represent any object managed by these tests.
+  const TestData kValidNonTestData = {
+      .characteristic_instance_id = "valid-non-test-characteristic-id",
+      .descriptor_instance_id = "valid-non-test-descriptor-id",
+      .device_id = WebBluetoothDeviceId("111111111111111111111A=="),
+      .device_address = "66:77:88:99:00:11",
+      .device_name = "non test device",
+      .pincode = "789012",
+  };
+
+  const TestData kInvalidTestData;
+
   BluetoothDevice::ConnectCallback pair_callback_;
 
  private:
   std::vector<uint8_t> characteristic_value_;
   std::vector<uint8_t> descriptor_value_;
   int num_pair_attempts_ = 0;
+  int num_cancel_pairing_calls_ = 0;
+  bool defer_prompt_callback_ = false;
+  BluetoothDelegate::PairPromptCallback deferred_prompt_callback_;
   bool device_paired_ = false;
   AuthBehavior auth_behavior_ = AuthBehavior::kUnspecified;
   PairPromptResult prompt_result_;
@@ -1109,6 +1125,56 @@ TEST_F(BluetoothPairingManagerTest, StartNotificationsAllAuthsFail) {
   loop.Run();
   EXPECT_EQ(WebBluetoothPairingManagerImpl::kMaxPairAttempts,
             num_pair_attempts());
+}
+
+TEST_F(BluetoothPairingManagerTest,
+       CancelPendingPairingsIgnoresStalePromptCallbacks) {
+  SetAuthBehavior(AuthBehavior::kSuspend);
+  set_defer_prompt_callback(true);
+
+  TestFuture<WebBluetoothResult> write_future;
+  pairing_manager()->PairForCharacteristicWriteValue(
+      kValidTestData.characteristic_instance_id, {1, 2, 3},
+      WebBluetoothWriteType::kWriteWithResponse, write_future.GetCallback());
+
+  testing::NiceMock<MockBluetoothDevice> mock_device(
+      /*adapter=*/nullptr, /*bluetooth_class=*/0,
+      kValidTestData.device_name.c_str(), kValidTestData.device_address,
+      /*paired=*/false, /*connected=*/true);
+  static_cast<BluetoothDevice::PairingDelegate*>(pairing_manager())
+      ->RequestPinCode(&mock_device);
+  BluetoothDelegate::PairPromptCallback pin_callback =
+      TakeDeferredPromptCallback();
+  ASSERT_TRUE(pin_callback);
+
+  // Simulate kPendingDeletion canceling pending pairings before the modal
+  // dialog manager closes the open prompt.
+  pairing_manager()->CancelPendingPairings();
+  EXPECT_EQ(1, num_cancel_pairing_calls());
+  EXPECT_EQ(WebBluetoothResult::CONNECT_AUTH_CANCELED, write_future.Get());
+
+  // Closing the modal dialog synchronously invokes the stale prompt callback,
+  // which must be ignored instead of calling CancelPairing() a second time.
+  std::move(pin_callback)
+      .Run(PairPromptResult(BluetoothDelegate::PairPromptStatus::kCancelled));
+  EXPECT_EQ(1, num_cancel_pairing_calls());
+}
+
+TEST_F(BluetoothPairingManagerTest,
+       InvalidDeviceIdInPairingDelegateCancelsDirectly) {
+  testing::NiceMock<MockBluetoothDevice> unknown_device(
+      /*adapter=*/nullptr, /*bluetooth_class=*/0, "unknown",
+      "99:88:77:66:55:44", /*paired=*/false, /*connected=*/true);
+  auto* pairing_delegate =
+      static_cast<BluetoothDevice::PairingDelegate*>(pairing_manager());
+
+  EXPECT_CALL(unknown_device, CancelPairing()).Times(3);
+  pairing_delegate->RequestPinCode(&unknown_device);
+  pairing_delegate->ConfirmPasskey(&unknown_device, /*passkey=*/123456);
+  pairing_delegate->AuthorizePairing(&unknown_device);
+
+  EXPECT_TRUE(last_device_identifier().empty());
+  EXPECT_EQ(0, num_cancel_pairing_calls());
 }
 
 }  // namespace content

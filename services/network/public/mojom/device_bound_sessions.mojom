@@ -208,13 +208,16 @@ enum DeviceBoundSessionError {
   kTransientSigningError = 82,
   kCrossOriginRegistrationSiteNotIncluded = 83,
   kAttestationKeyGenerationError = 84,
-  kInvalidPreProvisionedKeyInitiatorMissing = 85,
+  // Deprecated: kInvalidPreProvisionedKeyInitiatorMissing = 85,
   kPreProvisionedKeyAccessNotGranted = 86,
   kPreProvisionedKeyNotFound = 87,
   kAttestationCertificationError = 88,
   kAttestationSigningError = 89,
   kFederatedRegistrationRedirected = 90,
   kCrossSiteRefreshSessionConfig = 91,
+  kPreProvisionedKeyInUse = 92,
+  kPreProvisionedKeyDeletedDuringRegistration = 93,
+  kCrossSiteRegistrationSessionConfig = 94,
 };
 
 // LINT.ThenChange(//net/device_bound_sessions/session_error.h:DeviceBoundSessionError)

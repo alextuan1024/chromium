@@ -4,6 +4,9 @@
 
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_web_contents_listener.h"
 
+#include <optional>
+
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
@@ -26,6 +29,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/restore_type.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
@@ -176,7 +180,8 @@ void SavedTabGroupWebContentsListener::PerformNavigation(const GURL& url) {
   // Start loading the URL. Mark the navigation as sync initiated to avoid ping
   // pong issues.
   content::NavigationController::LoadURLParams params(url);
-  auto navigation_ui_data = std::make_unique<ChromeNavigationUIData>();
+  auto navigation_ui_data = std::make_unique<ChromeNavigationUIData>(
+      /*navigation_initiator=*/std::nullopt);
   navigation_ui_data->set_navigation_initiated_from_sync(true);
   params.navigation_ui_data = std::move(navigation_ui_data);
 
@@ -232,13 +237,24 @@ void SavedTabGroupWebContentsListener::DidFinishNavigation(
   bool is_extension_navigation_allowed = !group->collaboration_id().has_value();
   if (!TabGroupSyncUtils::IsSaveableNavigation(is_extension_navigation_allowed,
                                                navigation_handle)) {
+    if (base::FeatureList::IsEnabled(kSkipSavingRestoreAndReloadNavigations) &&
+        navigation_handle->IsInPrimaryMainFrame() &&
+        navigation_handle->GetRestoreType() !=
+            content::RestoreType::kNotRestored &&
+        !(navigation_handle->GetPageTransition() &
+          ui::PAGE_TRANSITION_FORWARD_BACK) &&
+        navigation_handle->HasCommitted() &&
+        !navigation_handle->IsErrorPage() &&
+        !navigation_handle->IsSameDocument()) {
+      UpdateTabRedirectChain(navigation_handle);
+    }
     return;
   }
 
-  // Only update the redirect chain for navigations that are sent to sync so
-  // that the redirect chain will match the entry stored in sync db. This will
-  // prevent the case that if a renderer initiated navigation changes the tab
-  // URL, a sync update will not reload the page.
+  // Only update the redirect chain for navigations that are sent to sync (and
+  // committed non-back/forward restores above) so that the redirect chain
+  // matches the entry stored in sync db. This prevents renderer-initiated
+  // navigations from causing sync updates to reload the page.
   UpdateTabRedirectChain(navigation_handle);
 
   SavedTabGroupTab* tab = group->GetTab(local_tab_id());

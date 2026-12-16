@@ -18,11 +18,10 @@
 #import "base/files/file_path.h"
 #import "base/files/file_util.h"
 #import "base/logging.h"
+#import "base/memory/scoped_refptr.h"
 #import "base/strings/string_number_conversions.h"
 #import "base/strings/string_split.h"
 #import "base/strings/sys_string_conversions.h"
-#import "base/task/sequenced_task_runner.h"
-#import "base/task/thread_pool.h"
 #import "base/test/allow_check_is_test_for_testing.h"
 #import "base/time/time.h"
 #import "components/commerce/core/mock_shopping_service.h"
@@ -30,8 +29,6 @@
 #import "components/data_sharing/public/data_sharing_service.h"
 #import "components/data_sharing/test_support/mock_preview_server_proxy.h"
 #import "components/feature_engagement/public/feature_activation.h"
-#import "components/gcm_driver/gcm_profile_service.h"
-#import "components/gcm_driver/instance_id/fake_gcm_driver_for_instance_id.h"
 #import "components/password_manager/core/browser/sharing/fake_recipients_fetcher.h"
 #import "components/password_manager/ios/fake_bulk_leak_check_service.h"
 #import "components/saved_tab_groups/delegate/tab_group_sync_delegate.h"
@@ -41,11 +38,13 @@
 #import "components/saved_tab_groups/internal/tab_group_sync_service_test_utils.h"
 #import "components/saved_tab_groups/public/features.h"
 #import "components/saved_tab_groups/public/tab_group_sync_service.h"
+#import "components/signin/core/browser/account_preview_data_service.h"
 #import "components/signin/core/browser/test_account_preview_data_service.h"
 #import "components/signin/internal/identity_manager/fake_profile_oauth2_token_service.h"
 #import "components/signin/internal/identity_manager/profile_oauth2_token_service.h"
 #import "components/signin/internal/identity_manager/profile_oauth2_token_service_delegate.h"
 #import "components/sync_device_info/device_info_sync_service.h"
+#import "google_apis/gaia/gaia_id.h"
 #import "ios/chrome/browser/aim/model/mock_ios_chrome_aim_eligibility_service.h"
 #import "ios/chrome/browser/composebox/model/mock_ios_contextual_search_service.h"
 #import "ios/chrome/browser/drive/model/test_drive_service.h"
@@ -75,11 +74,13 @@
 #import "ios/chrome/common/ui/reauthentication/fake_reauthentication_module.h"
 #import "ios/chrome/test/app/chrome_test_util.h"
 #import "ios/chrome/test/app/signin_test_util.h"
+#import "ios/chrome/test/app/sync_test_util.h"
 #import "ios/chrome/test/earl_grey/duo_simulator_util.h"
 #import "ios/chrome/test/earl_grey/test_switches.h"
 #import "ios/chrome/test/providers/signin/fake_trusted_vault_client_backend.h"
 #import "ios/public/provider/chrome/browser/lens/lens_api.h"
 #import "ios/testing/open_url_context.h"
+#import "services/network/public/cpp/shared_url_loader_factory.h"
 #import "testing/gmock/include/gmock/gmock.h"
 #import "ui/base/test/ios/ui_image_test_utils.h"
 
@@ -119,17 +120,6 @@
   return self.mockInteraction;
 }
 @end
-
-namespace {
-
-class FakeGCMProfileService : public gcm::GCMProfileService {
- public:
-  explicit FakeGCMProfileService(std::unique_ptr<gcm::GCMDriver> driver)
-      : gcm::GCMProfileService(std::move(driver)) {}
-  ~FakeGCMProfileService() override = default;
-};
-
-}  // namespace
 
 namespace tests_hook {
 
@@ -201,6 +191,16 @@ std::unique_ptr<ProfileOAuth2TokenService> GetOverriddenTokenService(
   // explicit `IssueTokenForScope` call.
   token_service->set_auto_post_fetch_response_on_message_loop(true);
   return token_service;
+}
+
+std::unique_ptr<GaiaAuthFetcher> CreateGaiaAuthFetcher(
+    GaiaAuthConsumer* consumer,
+    const gaia::GaiaSource& source,
+    scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
+    ProfileIOS& profile) {
+  // TODO(crbug.com/589899904): Return a `FakeGaiaAuthFetcher` via
+  // `FakeCookieMintingController`.
+  return nullptr;
 }
 
 bool DisableFullscreenSigninPromo() {
@@ -370,19 +370,6 @@ std::unique_ptr<commerce::ShoppingService> CreateShoppingService(
   return service;
 }
 
-std::unique_ptr<gcm::GCMProfileService> CreateGCMProfileService(
-    ProfileIOS& profile) {
-  scoped_refptr<base::SequencedTaskRunner> blocking_task_runner(
-      base::ThreadPool::CreateSequencedTaskRunner(
-          {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
-           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN}));
-  auto fake_gcm_driver =
-      std::make_unique<instance_id::FakeGCMDriverForInstanceID>(
-          profile.GetStatePath().Append(FILE_PATH_LITERAL("gcm_test_store")),
-          blocking_task_runner);
-  return std::make_unique<FakeGCMProfileService>(std::move(fake_gcm_driver));
-}
-
 std::unique_ptr<ExtensionService> CreateExtensionService(ProfileIOS& profile) {
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
   if (!command_line->HasSwitch(test_switches::kEnableFakeExtensionService)) {
@@ -435,6 +422,7 @@ GetOverriddenRecipientsFetcher() {
 
 void SetUpTestsIfPresent() {
   base::test::AllowCheckIsTestForTesting();
+  chrome_test_util::SetUpFakeGCMServer();
 }
 
 void RunTestsIfPresent() {
@@ -456,7 +444,18 @@ std::unique_ptr<drive::DriveService> GetOverriddenDriveService() {
 
 std::unique_ptr<signin::AccountPreviewDataService>
 GetOverriddenAccountPreviewDataService() {
-  return std::make_unique<signin::TestAccountPreviewDataService>();
+  auto service = std::make_unique<signin::TestAccountPreviewDataService>();
+  const base::CommandLine* command_line =
+      base::CommandLine::ForCurrentProcess();
+  if (command_line->HasSwitch(
+          test_switches::kPreferredAccountForSwitchingGaiaId)) {
+    service->SetPreferredAccountForSwitching(
+        signin::AccountPreviewDataService::AccountPreviewPreference{
+            .gaia_id = GaiaId(command_line->GetSwitchValueASCII(
+                test_switches::kPreferredAccountForSwitchingGaiaId)),
+        });
+  }
+  return service;
 }
 
 feature_engagement::FeatureActivation FETDemoModeOverride() {

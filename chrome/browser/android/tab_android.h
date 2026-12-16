@@ -84,6 +84,10 @@ class TabAndroid : public tabs::TabInterface,
   static const TabAndroid* FromWebContents(
       const content::WebContents* web_contents);
 
+  // Returns true if `web_contents` or its outermost tab is closing or being
+  // destroyed.
+  static bool IsWebContentsClosing(content::WebContents* web_contents);
+
   // Returns the native TabAndroid associated with the given `tab_interface`.
   // Can return nullptr.
   static TabAndroid* FromTabInterface(tabs::TabInterface* tab_interface);
@@ -185,6 +189,7 @@ class TabAndroid : public tabs::TabInterface,
   void SetWindowSessionID(SessionID window_id);
 
   bool IsClosing() const;
+  bool IsDestroyed() const;
   bool IsCustomTab() const;
   bool IsHidden() const;
 
@@ -218,8 +223,11 @@ class TabAndroid : public tabs::TabInterface,
       JNIEnv* env,
       const base::android::JavaRef<jobject>& jweb_contents_delegate,
       const base::android::JavaRef<jobject>& jcontext_menu_populator_factory);
+  void UpdateColorProviderSource();
   void SendDidActivateUpdate();
   void SendWillDeactivateUpdate();
+  void SendDidBecomeVisibleUpdate();
+  void SendWillBecomeHiddenUpdate();
   void SendWillDetachUpdate(int32_t detach_reason);
   void SendDidInsertUpdate();
   tabs::TabDestroyStatus DestroyWebContents();
@@ -240,7 +248,10 @@ class TabAndroid : public tabs::TabInterface,
                                            std::u16string jtitle);
   void OnShow();
   void NotifyPinnedStateChanged(bool is_pinned);
-  void NotifyTabGroupChanged(std::optional<base::Token> tab_group_id);
+  void NotifyTabGroupChanged(
+      std::optional<tab_groups::TabGroupId> tab_group_id);
+  void NotifySplitTabChanged(
+      std::optional<split_tabs::SplitTabId> split_tab_id);
   bool IsDragging() const;
   void OnDraggingStateChanged(bool is_dragging);
   using DraggingChangedCallback =
@@ -290,6 +301,8 @@ class TabAndroid : public tabs::TabInterface,
       PinnedStateChangedCallback callback) override;
   base::CallbackListSubscription RegisterGroupChanged(
       GroupChangedCallback callback) override;
+  base::CallbackListSubscription RegisterSplitChanged(
+      SplitChangedCallback callback) override;
   base::CallbackListSubscription RegisterBlockedStateChanged(
       BlockedStateChangedCallback callback) override;
   bool CanShowModalUI() const override;
@@ -365,6 +378,9 @@ class TabAndroid : public tabs::TabInterface,
   base::RepeatingCallbackList<void(TabInterface*,
                                    std::optional<tab_groups::TabGroupId>)>
       group_changed_callback_list_;
+  base::RepeatingCallbackList<void(TabInterface*,
+                                   std::optional<split_tabs::SplitTabId>)>
+      split_changed_callback_list_;
   base::RepeatingCallbackList<void(TabInterface*, bool)>
       dragging_changed_callback_list_;
   base::RepeatingCallbackList<void(TabInterface*)> did_activate_callback_list_;
@@ -391,6 +407,12 @@ template <>
 inline TabAndroid* FromJniType<TabAndroid*>(JNIEnv* env,
                                             const JavaRef<jobject>& j_object) {
   return j_object.is_null() ? nullptr : TabAndroid::GetNativeTab(env, j_object);
+}
+template <>
+inline tabs::TabInterface* FromJniType<tabs::TabInterface*>(
+    JNIEnv* env,
+    const JavaRef<jobject>& j_object) {
+  return FromJniType<TabAndroid*>(env, j_object);
 }
 template <>
 inline ScopedJavaLocalRef<jobject> ToJniType<TabAndroid>(

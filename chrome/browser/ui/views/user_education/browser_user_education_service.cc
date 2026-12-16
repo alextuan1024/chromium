@@ -5,10 +5,14 @@
 #include "chrome/browser/ui/views/user_education/browser_user_education_service.h"
 
 #include <algorithm>
+#include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/user_metrics.h"
 #include "base/notreached.h"
 #include "base/time/time.h"
@@ -27,6 +31,7 @@
 #include "chrome/browser/glic/host/glic.mojom.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/indigo/indigo_page_action_controller.h"
 #include "chrome/browser/indigo/resources/grit/indigo_strings.h"
 #include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
@@ -39,20 +44,25 @@
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/page_action/page_action_icon_type.h"
 #include "chrome/browser/ui/performance_controls/performance_controls_metrics.h"
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_iph_controller.h"
 #include "chrome/browser/ui/singleton_tabs.h"
-#include "chrome/browser/ui/tabs/features.h"
+#include "chrome/browser/ui/tab_ui_helper.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/most_recent_shared_tab_update_store.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
 #include "chrome/browser/ui/tabs/split_tab_menu_model.h"
 #include "chrome/browser/ui/tabs/split_view_iph_controller.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_enablement_utils.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_metrics.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/toasts/toast_view.h"
 #include "chrome/browser/ui/toolbar/app_menu_model.h"
 #include "chrome/browser/ui/toolbar/bookmark_sub_menu_model.h"
@@ -68,10 +78,12 @@
 #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
 #include "chrome/browser/ui/views/global_media_controls/media_dialog_view.h"
 #include "chrome/browser/ui/views/page_action/page_action_view.h"
+#include "chrome/browser/ui/views/tabs/common/tab_group_header_view.h"
 #include "chrome/browser/ui/views/tabs/common/tab_view.h"
 #include "chrome/browser/ui/views/tabs/horizontal/tab_scroll_button_container.h"
 #include "chrome/browser/ui/views/tabs/tab.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
+#include "chrome/browser/ui/views/tabs/tab_group_header.h"
 #include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.h"
 #include "chrome/browser/ui/views/translate/translate_bubble_view.h"
 #include "chrome/browser/ui/views/user_education/autofill_help_bubble_factory.h"
@@ -82,7 +94,7 @@
 #include "chrome/browser/ui/views/user_education/impl/browser_feature_promo_preconditions.h"
 #include "chrome/browser/ui/views/user_education/impl/browser_user_education_context.h"
 #include "chrome/browser/ui/views/user_education/ios_promo_bubble_view.h"
-#include "chrome/browser/ui/views/web_apps/web_app_install_dialog_delegate.h"
+#include "chrome/browser/ui/views/web_apps/web_app_install_flow_dialog_delegate.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/webui/customize_buttons/customize_buttons_handler.h"
 #include "chrome/browser/ui/webui/history/history_ui.h"
@@ -105,6 +117,7 @@
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/bookmarks/common/bookmark_bar_visibility_state.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
+#include "components/browser_apis/tab_strip/types/node_id.h"
 #include "components/compose/buildflags.h"
 #include "components/compose/core/browser/compose_features.h"
 #include "components/contextual_tasks/public/features.h"
@@ -116,6 +129,8 @@
 #include "components/lens/lens_features.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/pdf/browser/pdf_document_helper.h"
+#include "components/performance_manager/public/user_tuning/prefs.h"
+#include "components/prefs/pref_service.h"
 #include "components/safe_browsing/core/common/safebrowsing_referral_methods.h"
 #include "components/saved_tab_groups/public/features.h"
 #include "components/send_tab_to_self/features.h"
@@ -125,6 +140,8 @@
 #include "components/strings/grit/privacy_sandbox_strings.h"
 #include "components/supervised_user/core/common/supervised_user_constants.h"
 #include "components/sync/base/features.h"
+#include "components/tabs/public/split_tab_data.h"
+#include "components/tabs/public/tab_interface.h"
 #include "components/user_education/common/feature_promo/feature_promo_controller.h"
 #include "components/user_education/common/feature_promo/feature_promo_handle.h"
 #include "components/user_education/common/feature_promo/feature_promo_precondition.h"
@@ -144,6 +161,7 @@
 #include "components/user_education/webui/help_bubble_handler.h"
 #include "components/user_education/webui/help_bubble_webui.h"
 #include "components/vector_icons/vector_icons.h"
+#include "content/public/browser/web_contents.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/extension_urls.h"
 #include "pdf/buildflags.h"
@@ -157,7 +175,12 @@
 #include "ui/gfx/vector_icon_types.h"
 #include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/vector_icons.h"
+#include "ui/views/view.h"
 #include "ui/views/view_utils.h"
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#include "chrome/browser/dino/dino_features.h"
+#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "ash/user_education/views/help_bubble_factory_views_ash.h"
@@ -173,7 +196,14 @@
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/ui/views/controls/hover_button.h"
+#include "chrome/browser/ui/views/extensions/extensions_menu_entry_view.h"
+#include "chrome/browser/ui/views/extensions/extensions_menu_main_page_view.h"
+#include "chrome/browser/ui/views/extensions/extensions_menu_site_permissions_page_view.h"
+#include "chrome/browser/ui/views/extensions/extensions_toolbar_button.h"
+#include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
 #include "chrome/browser/ui/webui/extensions_zero_state_promo/zero_state_promo_ui.h"
+#include "extensions/common/extension_id.h"
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 #if BUILDFLAG(ENABLE_PDF_INK2)
@@ -191,6 +221,34 @@ constexpr char kChromeThemeBackElementName[] = "ChromeThemeBackElement";
 constexpr char kLastInactiveTabElementName[] = "LastInactiveTab";
 constexpr char kSendTabToSelfPromoTabElementName[] =
     "SendTabToSelfPromoTabElement";
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+constexpr char kTargetExtensionMenuEntryElementName[] =
+    "TargetExtensionMenuEntry";
+
+class ManageSiteAccessTutorialState
+    : public user_education::ScopedTutorialState {
+ public:
+  explicit ManageSiteAccessTutorialState(ui::ElementContext context)
+      : ScopedTutorialState(context) {
+    if (auto* const toolbar =
+            views::ElementTrackerViews::GetInstance()
+                ->GetFirstMatchingViewAs<ExtensionsToolbarDesktop>(
+                    kToolbarExtensionsContainerElementId, context)) {
+      toolbar_ = toolbar->GetWeakPtr();
+      toolbar->OnManageSiteAccessTutorialStarted();
+    }
+  }
+
+  ~ManageSiteAccessTutorialState() override {
+    if (toolbar_) {
+      toolbar_->OnManageSiteAccessTutorialEnded();
+    }
+  }
+
+ private:
+  base::WeakPtr<ExtensionsToolbarDesktop> toolbar_;
+};
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 class IfView : public user_education::TutorialDescription::If {
  public:
@@ -201,33 +259,62 @@ class IfView : public user_education::TutorialDescription::If {
            base::BindRepeating(
                [](base::RepeatingCallback<bool(const V*)> if_condition,
                   const ui::TrackedElement* el) {
-                 return if_condition.Run(views::AsViewClass<V>(
-                     el->AsA<views::TrackedElementViews>()->view()));
+                 return if_condition.Run(
+                     el ? views::AsViewClass<V>(
+                              el->AsA<views::TrackedElementViews>()->view())
+                        : nullptr);
                },
                std::move(if_condition))) {}
 };
 
-// Helper class to simplify writing
-// ```
-//   IfView(element, if_condition)
-//       .Then(ThenSteps)
-//       .Else(ElseSteps)
-// ```
-//
-// If ThenSteps and ElseSteps are very similar and only differ slightly, it may
-// be simpler to supply a single function that builds ThenSteps if passed true
-// and ElseSteps if passed false:
+// Resolves the BrowserWindowInterface associated with `element`, supporting
+// Views, subregion, and WebUI tracked elements.
+BrowserWindowInterface* GetBrowserFromElement(
+    const ui::TrackedElement* element) {
+  if (!element) {
+    return nullptr;
+  }
+  if (auto* const browser =
+          BrowserFeaturePromoController::GetBrowserForElement(element)) {
+    return browser;
+  }
+  if (auto* const browser_view = views::AsViewClass<BrowserView>(
+          views::ElementTrackerViews::GetInstance()->GetFirstMatchingView(
+              kBrowserViewElementId, element->context()))) {
+    return browser_view->browser();
+  }
+  if (g_browser_process && g_browser_process->GetFeatures() &&
+      g_browser_process->GetFeatures()->global_browser_collection()) {
+    BrowserWindowInterface* matched = nullptr;
+    GlobalBrowserCollection::GetInstance()->ForEach(
+        [&matched,
+         context = element->context()](BrowserWindowInterface* browser) {
+          if (auto* const elements = BrowserElements::From(browser);
+              elements && elements->GetContext() == context) {
+            matched = browser;
+            return false;
+          }
+          return true;
+        });
+    return matched;
+  }
+  return nullptr;
+}
+
+// Helper class to simplify writing conditional tutorial steps where ThenSteps
+// and ElseSteps differ only slightly based on a predicate over the matched
+// `ui::TrackedElement`:
 // ```
 //   ConditionalStep(element, if_condition, build_step)
 // ```
 using Step = user_education::TutorialDescription::Step;
-class ConditionalStep : public IfView {
+class ConditionalStep : public user_education::TutorialDescription::If {
  public:
-  template <typename V>
-  ConditionalStep(user_education::TutorialDescription::ElementSpecifier element,
-                  base::RepeatingCallback<bool(const V*)> if_condition,
-                  base::RepeatingCallback<Step(bool)> build_step)
-      : IfView(element, std::move(if_condition)) {
+  ConditionalStep(
+      user_education::TutorialDescription::ElementSpecifier element,
+      base::RepeatingCallback<bool(const ui::TrackedElement*)> if_condition,
+      base::RepeatingCallback<Step(bool)> build_step)
+      : If(element, std::move(if_condition)) {
     Then(build_step.Run(true));
     Else(build_step.Run(false));
   }
@@ -236,9 +323,9 @@ class ConditionalStep : public IfView {
   // ```
   // ConditionalStep(
   //     kElement1Id, base::BindRepeating(&Predicate1),
-  //     ConditionalStep::AddCondition<Element2View, bool>(
+  //     ConditionalStep::AddCondition<bool>(
   //         kElement2Id, base::BindRepeating(&Predicate2),
-  //         ConditionalStep::AddCondition<Element3View, bool, bool>(
+  //         ConditionalStep::AddCondition<bool, bool>(
   //             kElement3Id,
   //             base::BindRepeating(&Predicate3),
   //             base::BindRepeating([](bool if_result_1,
@@ -247,11 +334,12 @@ class ConditionalStep : public IfView {
   //               return Step(...);
   //             })))),
   // ```
-  template <typename V, typename... Args>
+  template <typename... Args>
   static auto AddCondition(auto element, auto if_condition, auto build_step) {
     return base::BindRepeating(
         [](user_education::TutorialDescription::ElementSpecifier element,
-           base::RepeatingCallback<bool(const V*)> if_condition,
+           base::RepeatingCallback<bool(const ui::TrackedElement*)>
+               if_condition,
            base::RepeatingCallback<Step(Args..., bool)> build_step,
            Args... prev_if_results) -> Step {
           return ConditionalStep(
@@ -262,53 +350,101 @@ class ConditionalStep : public IfView {
   }
 };
 
-bool HasTabGroups(const BrowserView* browser_view) {
-  return !browser_view->browser()
-              ->GetTabStripModel()
-              ->group_model()
-              ->ListTabGroups()
-              .empty();
+bool HasTabGroups(const ui::TrackedElement* element) {
+  BrowserWindowInterface* const browser = GetBrowserFromElement(element);
+  if (!browser) {
+    return false;
+  }
+  auto* const group_model = browser->GetTabStripModel()->group_model();
+  return group_model && !group_model->ListTabGroups().empty();
 }
 
-bool IsInVerticalTabsMode(const BrowserView* browser_view) {
-  return browser_view->ShouldDrawVerticalTabStrip();
+bool IsInVerticalTabsMode(const ui::TrackedElement* element) {
+  BrowserWindowInterface* const browser = GetBrowserFromElement(element);
+  if (!browser) {
+    return false;
+  }
+  if (const BrowserView* const browser_view =
+          BrowserView::GetBrowserViewForBrowser(browser)) {
+    return browser_view->ShouldDrawVerticalTabStrip();
+  }
+  auto* const controller = tabs::VerticalTabStripStateController::From(browser);
+  return controller && controller->ShouldDisplayVerticalTabs() &&
+         browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL;
 }
 
 user_education::HelpBubbleArrow GetTabStripRegionBubbleArrow(
     const ui::TrackedElement* anchor_element) {
-  const BrowserView* const browser_view =
-      views::ElementTrackerViews::GetInstance()
-          ->GetFirstMatchingViewAs<BrowserView>(kBrowserViewElementId,
-                                                anchor_element->context());
-  return browser_view && IsInVerticalTabsMode(browser_view)
+  return IsInVerticalTabsMode(anchor_element)
              ? user_education::HelpBubbleArrow::kLeftCenter
              : user_education::HelpBubbleArrow::kNone;
 }
 
 user_education::HelpBubbleArrow GetTabGroupBubbleArrow(
     const ui::TrackedElement* anchor_element) {
-  const BrowserView* const browser_view =
-      views::ElementTrackerViews::GetInstance()
-          ->GetFirstMatchingViewAs<BrowserView>(kBrowserViewElementId,
-                                                anchor_element->context());
-  return browser_view && IsInVerticalTabsMode(browser_view)
+  return IsInVerticalTabsMode(anchor_element)
              ? user_education::HelpBubbleArrow::kLeftTop
              : user_education::HelpBubbleArrow::kTopCenter;
+}
+
+// Anchors to the focused tab group's header once laid out, so focus-mode promos
+// neither attach to an outgoing group's header nor to a zero-width ephemeral
+// header that is hidden on the first animation frame.
+ui::TrackedElement* GetFocusedTabGroupHeaderAnchor(
+    const ui::ElementTracker::ElementList& elements) {
+  for (ui::TrackedElement* const element : elements) {
+    const auto* const tracked_view = element->AsA<views::TrackedElementViews>();
+    const views::View* const view =
+        tracked_view ? tracked_view->view() : nullptr;
+    if (!view || view->bounds().IsEmpty()) {
+      continue;
+    }
+    if (const auto* const header = views::AsViewClass<TabGroupHeader>(view);
+        header && header->IsGroupFocused()) {
+      return element;
+    }
+    if (const auto* const header_view =
+            views::AsViewClass<TabGroupHeaderView>(view);
+        header_view && header_view->IsGroupFocused()) {
+      return element;
+    }
+  }
+  return nullptr;
 }
 
 // Returns the handle of the tab represented by `element`, or a null handle.
 // `Tab` is the legacy horizontal tab strip's tab view. `TabView` is used by the
 // vertical tab strip, and by the horizontal one when kTabStripUnification is
-// enabled.
+// enabled. Non-Views elements (such as TrackedElementWebUI in WebUIBrowser)
+// carry the tab's NodeId in their secondary identifier.
 tabs::TabHandle GetTabHandle(const ui::TrackedElement* const element) {
-  const auto* const tracked_view = element->AsA<views::TrackedElementViews>();
-  const views::View* const view = tracked_view ? tracked_view->view() : nullptr;
-  if (const auto* const tab = views::AsViewClass<Tab>(view)) {
-    return tab->tab_handle();
+  if (!element) {
+    return tabs::TabHandle::Null();
   }
-  if (const auto* const tab_view = views::AsViewClass<TabView>(view)) {
-    if (const tabs::TabInterface* const tab = tab_view->GetTabInterface()) {
-      return tab->GetHandle();
+  if (const auto* const tracked_view =
+          element->AsA<views::TrackedElementViews>()) {
+    const views::View* const view = tracked_view->view();
+    if (const auto* const tab = views::AsViewClass<Tab>(view)) {
+      return tab->tab_handle();
+    }
+    if (const auto* const tab_view = views::AsViewClass<TabView>(view)) {
+      if (const tabs::TabInterface* const tab = tab_view->GetTabInterface()) {
+        return tab->GetHandle();
+      }
+    }
+    return tabs::TabHandle::Null();
+  }
+  const std::string secondary_id = element->GetSecondaryIdentifier();
+  if (!secondary_id.empty()) {
+    const tabs_api::NodeId node_id(tabs_api::NodeId::Type::kContent,
+                                   secondary_id);
+    if (const std::optional<tabs::TabHandle> handle = node_id.ToTabHandle()) {
+      const tabs::TabInterface* const tab = handle->Get();
+      const BrowserWindowInterface* const browser =
+          GetBrowserFromElement(element);
+      if (tab && browser && tab->GetBrowserWindowInterface() == browser) {
+        return *handle;
+      }
     }
   }
   return tabs::TabHandle::Null();
@@ -374,16 +510,11 @@ ui::TrackedElement* FindSendTabToSelfPromoTab(
 
 using ContextPtr = const user_education::UserEducationContextPtr&;
 
-// Convenience method to get the browser view from the context.
-BrowserView& GetBrowserView(ContextPtr context) {
-  auto* const browser_context = context->AsA<BrowserUserEducationContext>();
-  CHECK(browser_context);
-  return browser_context->GetBrowserView();
-}
-
 // Convenience method to get the browser from the context.
 BrowserWindowInterface* GetBrowser(ContextPtr context) {
-  return GetBrowserView(context).browser();
+  auto* const browser_context = context->AsA<BrowserUserEducationContext>();
+  CHECK(browser_context);
+  return browser_context->GetBrowser();
 }
 
 // Returns a `CustomActionCallback` that navigates to `target` in a new tab.
@@ -833,6 +964,21 @@ void MaybeRegisterChromeFeaturePromos(
                        "Realbox contextual entrypoint button is displayed.")));
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  // kIPHExtensionsManageSiteAccessTutorial:
+  registry.RegisterFeature(std::move(
+      FeaturePromoSpecification::CreateForTutorialPromo(
+          feature_engagement::kIPHExtensionsManageSiteAccessTutorial,
+          kExtensionsMenuButtonElementId,
+          IDS_EXTENSIONS_MANAGE_SITE_ACCESS_IPH_BODY,
+          kExtensionsManageSiteAccessTutorialId)
+          .SetBubbleTitleText(IDS_EXTENSIONS_MANAGE_SITE_ACCESS_IPH_TITLE)
+          .SetBubbleArrow(HelpBubbleArrow::kTopRight)
+          .SetMetadata(
+              160, "evasu@google.com",
+              "Triggered when the user visits an eligible site within 48 hours "
+              "of installing a Chrome Web Store extension with withheld host "
+              "permissions.")));
+
   // kIPHExtensionsMenuFeature:
   registry.RegisterFeature(std::move(
       FeaturePromoSpecification::CreateForSnoozePromo(
@@ -1043,6 +1189,19 @@ void MaybeRegisterChromeFeaturePromos(
                        "Triggered after the Glic side panel is closed or the "
                        "user navigates to a new tab.")));
 
+  // kIPHGlicAskGeminiWayfindingFeature:
+  registry.RegisterFeature(std::move(
+      FeaturePromoSpecification::CreateForToastPromo(
+          feature_engagement::kIPHGlicAskGeminiWayfindingFeature,
+          kGlicButtonElementId, IDS_GLIC_WAYFINDING_TIP_TEMPLATE,
+          IDS_GLIC_WAYFINDING_TIP_SCREENREADER_TEMPLATE,
+          FeaturePromoSpecification::AcceleratorInfo())
+          .SetBubbleArrow(HelpBubbleArrow::kTopRight)
+          .SetMetadata(161, "parkstella@google.com",
+                       "Triggered when a user who first opened Glic from the "
+                       "right-click menu and has sent a prompt closes the "
+                       "Glic panel or its tab, or opens a new tab page.")));
+
   // kIPHGMCCastStartStopFeature:
   registry.RegisterFeature(FeaturePromoSpecification::CreateForLegacyPromo(
       &feature_engagement::kIPHGMCCastStartStopFeature,
@@ -1064,6 +1223,12 @@ void MaybeRegisterChromeFeaturePromos(
           kSaveVideoFrameTutorialId)
           .SetBubbleIcon(kLightbulbOutlineIcon)
           .SetBubbleArrow(HelpBubbleArrow::kTopRight)
+          // This promo triggers when pausing video, while keyboard focus is in
+          // the player and Spacebar resumes playback. Auto-focusing the bubble
+          // causes Spacebar to accidentally activate "Show me how" on Windows
+          // (where PlatformStyle::kIsOkButtonLeading places it first) or
+          // "Remind me later" on Linux. See b/538596050.
+          .OverrideFocusOnShow(false)
           .SetMetadata(153, "vpasupathy@chromium.org",
                        "Triggered when Save Video Frame IPH timer fires.")));
 
@@ -1218,18 +1383,54 @@ void MaybeRegisterChromeFeaturePromos(
                   return nullptr;
                 }
                 // Ensure a searchified PDF is visible before showing the IPH.
-                auto* const browser_view =
-                    views::ElementTrackerViews::GetInstance()
-                        ->GetFirstMatchingViewAs<BrowserView>(
-                            kBrowserViewElementId, elements[0]->context());
-                std::vector<ContentsWebView*> contents_web_views =
-                    browser_view->GetAllVisibleContentsWebViews();
-                for (auto* contents_web_view : contents_web_views) {
-                  auto* pdf_doc_helper =
-                      pdf::PDFDocumentHelper::MaybeGetForWebContents(
-                          *contents_web_view->GetWebContents());
-                  if (pdf_doc_helper && pdf_doc_helper->SearchifyStarted()) {
-                    return elements[0];
+                if (auto* const browser_view = views::AsViewClass<BrowserView>(
+                        views::ElementTrackerViews::GetInstance()
+                            ->GetFirstMatchingView(kBrowserViewElementId,
+                                                   elements[0]->context()))) {
+                  std::vector<ContentsWebView*> contents_web_views =
+                      browser_view->GetAllVisibleContentsWebViews();
+                  for (auto* contents_web_view : contents_web_views) {
+                    auto* pdf_doc_helper =
+                        pdf::PDFDocumentHelper::MaybeGetForWebContents(
+                            *contents_web_view->GetWebContents());
+                    if (pdf_doc_helper && pdf_doc_helper->SearchifyStarted()) {
+                      return elements[0];
+                    }
+                  }
+                  return nullptr;
+                }
+                if (auto* const browser = GetBrowserFromElement(elements[0])) {
+                  const TabStripModel* const tab_strip_model =
+                      browser->GetTabStripModel();
+                  const tabs::TabInterface* const active_tab =
+                      tab_strip_model ? tab_strip_model->GetActiveTab()
+                                      : nullptr;
+                  if (active_tab) {
+                    auto is_searchified = [](content::WebContents* contents) {
+                      if (!contents) {
+                        return false;
+                      }
+                      auto* pdf_doc_helper =
+                          pdf::PDFDocumentHelper::MaybeGetForWebContents(
+                              *contents);
+                      return pdf_doc_helper &&
+                             pdf_doc_helper->SearchifyStarted();
+                    };
+                    if (const std::optional<split_tabs::SplitTabId> split =
+                            active_tab->GetSplit()) {
+                      if (const auto* const split_data =
+                              tab_strip_model->GetSplitData(*split)) {
+                        for (const tabs::TabInterface* const split_tab :
+                             split_data->ListTabs()) {
+                          if (split_tab &&
+                              is_searchified(split_tab->GetContents())) {
+                            return elements[0];
+                          }
+                        }
+                      }
+                    } else if (is_searchified(active_tab->GetContents())) {
+                      return elements[0];
+                    }
                   }
                 }
                 return nullptr;
@@ -1384,6 +1585,25 @@ void MaybeRegisterChromeFeaturePromos(
   registry.RegisterFeature(FeaturePromoSpecification::CreateForSnoozePromo(
       feature_engagement::kIPHReadingListEntryPointFeature,
       kBookmarkStarViewElementId, IDS_READING_LIST_ENTRY_POINT_PROMO));
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+  // kIPHDelightDinoBookmarkFeature:
+  if (base::FeatureList::IsEnabled(dino::kDinoDelight)) {
+    registry.RegisterFeature(std::move(
+        FeaturePromoSpecification::CreateForToastPromo(
+            feature_engagement::kIPHDelightDinoBookmarkFeature,
+            kBookmarkStarViewElementId, IDS_DELIGHT_DINO_BOOKMARK_IPH_BODY,
+            IDS_DELIGHT_DINO_BOOKMARK_IPH_SCREENREADER,
+            FeaturePromoSpecification::AcceleratorInfo())
+            .SetBubbleTitleText(IDS_DELIGHT_DINO_BOOKMARK_IPH_TITLE)
+            .SetBubbleArrow(HelpBubbleArrow::kTopCenter)
+            .SetMetadata(
+                160, "musalmaan@chromium.org",
+                "Triggered when the user hits Game Over in the offline Chrome "
+                "Dino game and does not already have chrome://dino "
+                "bookmarked.")));
+  }
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 
   // kIPHReadingListInSidePanelFeature:
   registry.RegisterFeature(std::move(
@@ -1580,9 +1800,10 @@ void MaybeRegisterChromeFeaturePromos(
                     return nullptr;
                   }
                   BrowserView* const browser_view =
-                      views::ElementTrackerViews::GetInstance()
-                          ->GetFirstMatchingViewAs<BrowserView>(
-                              kBrowserViewElementId, elements[0]->context());
+                      views::AsViewClass<BrowserView>(
+                          views::ElementTrackerViews::GetInstance()
+                              ->GetFirstMatchingView(kBrowserViewElementId,
+                                                     elements[0]->context()));
                   if (!browser_view) {
                     // The browser_view may be null in tests.
                     return nullptr;
@@ -1657,23 +1878,26 @@ void MaybeRegisterChromeFeaturePromos(
                   if (elements.empty()) {
                     return nullptr;
                   }
-                  BrowserView* const browser_view =
-                      views::ElementTrackerViews::GetInstance()
-                          ->GetFirstMatchingViewAs<BrowserView>(
-                              kBrowserViewElementId, elements[0]->context());
-
+                  BrowserWindowInterface* const browser =
+                      GetBrowserFromElement(elements[0]);
+                  if (!browser) {
+                    return nullptr;
+                  }
                   tab_groups::MostRecentSharedTabUpdateStore*
                       most_recent_shared_tab_update_store =
                           tab_groups::MostRecentSharedTabUpdateStore::From(
-                              browser_view->browser());
+                              browser);
 
                   if (!most_recent_shared_tab_update_store ||
                       !most_recent_shared_tab_update_store->HasUpdate()) {
                     return nullptr;
                   }
 
-                  return most_recent_shared_tab_update_store->GetIPHAnchor(
-                      browser_view);
+                  BrowserView* const browser_view =
+                      BrowserView::GetBrowserViewForBrowser(browser);
+                  return browser_view ? most_recent_shared_tab_update_store
+                                            ->GetIPHAnchor(browser_view)
+                                      : nullptr;
                 }))
             .SetMetadata(
                 134, "mickeyburks@google.org",
@@ -1919,11 +2143,37 @@ void MaybeRegisterChromeFeaturePromos(
           .SetAnchorElementFilter(base::BindRepeating(
               [](const ui::ElementTracker::ElementList& elements)
                   -> ui::TrackedElement* {
+                const PrefService* const local_state =
+                    g_browser_process ? g_browser_process->local_state()
+                                      : nullptr;
+                const PrefService::Preference* const discard_ring_pref =
+                    local_state ? local_state->FindPreference(
+                                      performance_manager::user_tuning::prefs::
+                                          kDiscardRingTreatmentEnabled)
+                                : nullptr;
+                const bool discard_ring_enabled =
+                    discard_ring_pref &&
+                    discard_ring_pref->GetValue()->GetBool();
                 for (auto* element : elements) {
-                  auto* tab_icon = views::AsViewClass<TabIcon>(
-                      element->AsA<views::TrackedElementViews>()->view());
-                  if (tab_icon->GetShowingDiscardIndicator()) {
-                    return element;
+                  if (auto* const tracked_view =
+                          element->AsA<views::TrackedElementViews>()) {
+                    auto* tab_icon =
+                        views::AsViewClass<TabIcon>(tracked_view->view());
+                    if (tab_icon && tab_icon->GetShowingDiscardIndicator()) {
+                      return element;
+                    }
+                    continue;
+                  }
+                  if (!discard_ring_enabled) {
+                    continue;
+                  }
+                  const tabs::TabHandle handle = GetTabHandle(element);
+                  if (tabs::TabInterface* const tab = handle.Get()) {
+                    auto* const tab_ui_helper = TabUIHelper::From(tab);
+                    if (tab_ui_helper &&
+                        tab_ui_helper->ShouldShowDiscardStatus()) {
+                      return element;
+                    }
                   }
                 }
                 return nullptr;
@@ -2143,19 +2393,80 @@ void MaybeRegisterChromeFeaturePromos(
 #endif  // BUILDFLAG(ENABLE_COMPOSE)
 
   // kIPHVerticalTabstripTutorialFeature:
+  if (feature_engagement::kIPHVerticalTabstripTutorialVariantParam.Get() ==
+      feature_engagement::IPHVerticalTabstripTutorialVariant::kControl) {
+    registry.RegisterFeature(std::move(
+        FeaturePromoSpecification::CreateForTutorialPromo(
+            feature_engagement::kIPHVerticalTabstripTutorialFeature,
+            kBrowserDialogAnchorElementId, IDS_VERTICAL_TABS_IPH_BODY,
+            kVerticalTabsTutorialId)
+            .SetBubbleArrow(HelpBubbleArrow::kNone)
+            .SetBubbleIcon(kLightbulbOutlineIcon)
+            .SetBubbleTitleText(IDS_VERTICAL_TABS_IPH_TITLE)
+            .SetMetadata(
+                147, "charlesmeng@google.com",
+                "Triggered when there are enough tabs in the tabstrip and "
+                "the size of the tabs are shrunk significantly compared to "
+                "their ideal width.")));
+  } else {
+    int direct_entry_title_id = 0;
+    switch (
+        feature_engagement::kIPHVerticalTabstripTutorialVariantParam.Get()) {
+      case feature_engagement::IPHVerticalTabstripTutorialVariant::kControl:
+        NOTREACHED();
+      case feature_engagement::IPHVerticalTabstripTutorialVariant::kTryMoving:
+        direct_entry_title_id = IDS_VERTICAL_TABS_IPH_TRY_MOVING_TITLE;
+        break;
+      case feature_engagement::IPHVerticalTabstripTutorialVariant::
+          kSeeMoreTitles:
+        direct_entry_title_id = IDS_VERTICAL_TABS_IPH_SEE_MORE_TITLES_TITLE;
+        break;
+      case feature_engagement::IPHVerticalTabstripTutorialVariant::kCrowdedTabs:
+        direct_entry_title_id = IDS_VERTICAL_TABS_IPH_CROWDED_TABS_TITLE;
+        break;
+    }
+
+    registry.RegisterFeature(std::move(
+        FeaturePromoSpecification::CreateForCustomAction(
+            feature_engagement::kIPHVerticalTabstripTutorialFeature,
+            kBrowserDialogAnchorElementId, IDS_VERTICAL_TABS_IPH_SWITCH_BODY,
+            IDS_VERTICAL_TABS_IPH_TRY_IT_NOW_BUTTON,
+            base::BindRepeating(
+                [](ContextPtr ctx,
+                   user_education::FeaturePromoHandle promo_handle) {
+                  BrowserWindowInterface* const browser = GetBrowser(ctx);
+                  if (!browser) {
+                    return;
+                  }
+                  tabs::EnableVerticalTabsFromAsymmetricalEntryPoint(
+                      browser->GetProfile(),
+                      tabs::VerticalTabStripStateController::From(browser),
+                      tabs::VerticalTabStripEntryPoint::kIph);
+                }))
+            .SetBubbleArrow(HelpBubbleArrow::kNone)
+            .SetBubbleIcon(kLightbulbOutlineIcon)
+            .SetBubbleTitleText(direct_entry_title_id)
+            .SetCustomActionDismissText(IDS_NO_THANKS)
+            .SetCustomActionIsDefault(true)
+            .SetMetadata(
+                161, "agale@chromium.org",
+                "Triggered when there are enough tabs in the tabstrip and "
+                "the size of the tabs are shrunk significantly compared to "
+                "their ideal width.")));
+  }
+
+  // kIPH_VerticalTabsPostUndoFeature:
   registry.RegisterFeature(std::move(
-      FeaturePromoSpecification::CreateForTutorialPromo(
-          feature_engagement::kIPHVerticalTabstripTutorialFeature,
-          kBrowserDialogAnchorElementId, IDS_VERTICAL_TABS_IPH_BODY,
-          kVerticalTabsTutorialId)
-          .SetBubbleArrow(HelpBubbleArrow::kNone)
+      FeaturePromoSpecification::CreateForToastPromo(
+          feature_engagement::kIPH_VerticalTabsPostUndoFeature,
+          kTabStripFrameDialogAnchorId, IDS_VERTICAL_TABS_POST_UNDO_IPH_BODY,
+          IDS_VERTICAL_TABS_POST_UNDO_IPH_SCREENREADER,
+          FeaturePromoSpecification::AcceleratorInfo())
+          .SetBubbleArrow(HelpBubbleArrow::kTopCenter)
           .SetBubbleIcon(kLightbulbOutlineIcon)
-          .SetBubbleTitleText(IDS_VERTICAL_TABS_IPH_TITLE)
-          .SetMetadata(
-              147, "charlesmeng@google.com",
-              "Triggered when there are enough tabs in the tabstrip and"
-              "the size of the tabs are shrunk significantly compared to their "
-              "ideal width.")));
+          .SetMetadata(161, "agale@chromium.org",
+                       "Triggered when the user clicks Undo on the vertical "
+                       "tabs undo infobar.")));
 
   // kIPHTabGroupsFocusingFeature:
   registry.RegisterFeature(std::move(
@@ -2189,6 +2500,8 @@ void MaybeRegisterChromeFeaturePromos(
           kTabGroupHeaderElementId, IDS_TAB_GROUPS_NON_GROUP_FOCUSING_IPH_BODY,
           IDS_TAB_GROUPS_NON_GROUP_FOCUSING_IPH_BODY_SCREENREADER,
           FeaturePromoSpecification::AcceleratorInfo())
+          .SetAnchorElementFilter(
+              base::BindRepeating(&GetFocusedTabGroupHeaderAnchor))
           .SetBubbleArrowCallback(base::BindRepeating(&GetTabGroupBubbleArrow))
           .SetMetadata(
               159, "kunaldaftari@google.com",
@@ -2219,10 +2532,10 @@ void MaybeRegisterChromeFeaturePromos(
                   tutorial_service->LogIPHLinkClicked(
                       kContextualTasksTutorialId, true);
                 }
-                if (auto* model = PinnedToolbarActionsModel::Get(
-                        browser->GetProfile())) {
-                  model->UpdatePinnedState(
-                      kActionSidePanelShowContextualTasks, true);
+                if (auto* model =
+                        PinnedToolbarActionsModel::Get(browser->GetProfile())) {
+                  model->UpdatePinnedState(kActionSidePanelShowContextualTasks,
+                                           true);
                 }
               }))
           .SetBubbleTitleText(
@@ -2450,7 +2763,7 @@ void MaybeRegisterChromeTutorials(
         // whether there is an existing group.
         ConditionalStep(
             kBrowserViewElementId, base::BindRepeating(&HasTabGroups),
-            ConditionalStep::AddCondition<BrowserView, bool>(
+            ConditionalStep::AddCondition<bool>(
                 kBrowserViewElementId,
                 base::BindRepeating(&IsInVerticalTabsMode),
                 base::BindRepeating([](bool has_tab_groups,
@@ -2624,14 +2937,13 @@ void MaybeRegisterChromeTutorials(
                 .InSameContext(),
 
             // Bubble step - "Install" row
-            BubbleStep(web_app::WebAppInstallDialogDelegate::
-                           kPwaInstallDialogInstallButton)
+            BubbleStep(web_app::WebAppInstallFlowDialogDelegate::kInstallButton)
                 .SetBubbleBodyText(IDS_TUTORIAL_PASSWORD_MANAGER_CLICK_INSTALL)
                 .SetBubbleArrow(HelpBubbleArrow::kTopRight),
 
             // Event step - Click on "Install"
             EventStep(
-                web_app::WebAppInstallDialogDelegate::kInstalledPWAEventId)
+                web_app::WebAppInstallFlowDialogDelegate::kInstalledPWAEventId)
                 .InSameContext(),
 
             // Completion of the tutorial.
@@ -2691,16 +3003,23 @@ void MaybeRegisterChromeTutorials(
             .NameElements(
                 base::BindRepeating([](ui::InteractionSequence* sequence,
                                        ui::TrackedElement* element) {
-                  BrowserView* const browser_view =
-                      views::AsViewClass<BrowserView>(
-                          element->AsA<views::TrackedElementViews>()->view());
+                  BrowserWindowInterface* const browser =
+                      GetBrowserFromElement(element);
+                  if (!browser) {
+                    return false;
+                  }
 
                   SplitViewIphController* split_view_iph_controller =
-                      SplitViewIphController::From(browser_view->browser());
+                      SplitViewIphController::From(browser);
+                  if (!split_view_iph_controller) {
+                    return false;
+                  }
 
                   ui::TrackedElement* last_inactive_tab_element =
-                      split_view_iph_controller->GetTabSwitchIPHAnchor(
-                          browser_view);
+                      split_view_iph_controller->GetTabSwitchIPHAnchor();
+                  if (!last_inactive_tab_element) {
+                    return false;
+                  }
 
                   sequence->NameElement(
                       last_inactive_tab_element,
@@ -2790,31 +3109,26 @@ void MaybeRegisterChromeTutorials(
   {  // Save Video Frame tutorial
     auto save_video_frame_tutorial =
         TutorialDescription::Create<kSaveVideoFrameTutorialMetricPrefix>(
-            // Step 1 (IPH-2): BubbleStep pointing to GMC toolbar icon.
+            // BubbleStep pointing to GMC toolbar icon.
             BubbleStep(kToolbarMediaButtonElementId)
                 .SetBubbleBodyText(IDS_GMC_SAVE_VIDEO_FRAME_TUTORIAL_STEP_1)
                 .SetBubbleArrow(HelpBubbleArrow::kTopRight),
 
-            // Step 2: HiddenStep observing
-            // MediaDialogView::kMediaItemUIUpdatedViewElementId becoming
-            // visible.
-            HiddenStep::WaitForShown(
-                MediaDialogView::kMediaItemUIUpdatedViewElementId)
-                .InAnyContext(),
-
-            // Step 3 (IPH-3): BubbleStep pointing to Save Video Frame button
-            // in GMC panel.
+            // BubbleStep pointing to Save Video Frame button in GMC panel.
+            // Keep the tutorial alive if the dialog closes before the download
+            // completes.
             BubbleStep(MediaDialogView::kSaveVideoFrameButtonElementId)
                 .SetBubbleBodyText(IDS_GMC_SAVE_VIDEO_FRAME_TUTORIAL_STEP_2)
                 .SetBubbleArrow(HelpBubbleArrow::kTopLeft)
-                .InAnyContext(),
+                .InAnyContext()
+                .AbortIfVisibilityLost(false),
 
-            // Step 4: EventStep waiting for the video frame image file to
-            // finish downloading/saving.
+            // EventStep waiting for the video frame image file to finish
+            // downloading/saving.
             EventStep(kDownloadEndedCustomEventId).InAnyContext(),
 
-            // Step 5 (IPH-4): Final step with celebration icon explaining
-            // right-click shortcut (unanchored, without caret).
+            // Final step with celebration icon explaining right-click shortcut
+            // (unanchored, without caret).
             BubbleStep(kToolbarMediaButtonElementId)
                 .SetBubbleTitleText(IDS_TUTORIAL_GENERIC_SUCCESS_TITLE)
                 .SetBubbleBodyText(IDS_GMC_SAVE_VIDEO_FRAME_TUTORIAL_SUCCESS)
@@ -2876,6 +3190,113 @@ void MaybeRegisterChromeTutorials(
     tutorial_registry.AddTutorial(kSendTabToSelfTutorialId,
                                   std::move(send_tab_to_self_tutorial));
   }
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  {  // Extensions Manage Site Access tutorial
+    auto manage_site_access_tutorial = TutorialDescription::Create<
+        kExtensionsManageSiteAccessTutorialMetricPrefix>(
+        // Show the "Open the extensions menu" step unless the user already
+        // clicked the extensions button directly to open the menu.
+        IfView(kToolbarExtensionsContainerElementId,
+               base::BindRepeating([](const ExtensionsToolbarDesktop* toolbar) {
+                 return toolbar &&
+                        !toolbar->GetExtensionsButton()
+                             ->GetExtensionsMenuShowing() &&
+                        !toolbar->IsExtensionsMenuShowing();
+               }))
+            .Then(
+                BubbleStep(kExtensionsMenuButtonElementId)
+                    .SetBubbleTitleText(
+                        IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_OPEN_MENU_TITLE)
+                    .SetBubbleBodyText(
+                        IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_OPEN_MENU_BODY)
+                    .SetBubbleArrow(HelpBubbleArrow::kTopRight)),
+
+        // Wait for the extensions menu main page to appear, scroll to the
+        // target extension's entry, and name it for the next bubble step.
+        HiddenStep::WaitForShown(kExtensionsMenuMainPageElementId)
+            .NameElements(base::BindRepeating([](ui::InteractionSequence*
+                                                     sequence,
+                                                 ui::TrackedElement* element) {
+              ui::TrackedElement* entry_element = nullptr;
+              auto* const tracked_view =
+                  element->AsA<views::TrackedElementViews>();
+              if (auto* const main_page =
+                      tracked_view
+                          ? views::AsViewClass<ExtensionsMenuMainPageView>(
+                                tracked_view->view())
+                          : nullptr) {
+                ExtensionsMenuEntryView* target_entry = nullptr;
+                auto* const toolbar =
+                    views::ElementTrackerViews::GetInstance()
+                        ->GetFirstMatchingViewAs<ExtensionsToolbarDesktop>(
+                            kToolbarExtensionsContainerElementId,
+                            element->context());
+                if (const auto ext_id =
+                        toolbar
+                            ? toolbar
+                                  ->manage_site_access_tutorial_extension_id()
+                            : std::nullopt) {
+                  target_entry = main_page->GetMenuEntry(*ext_id);
+                } else {
+                  // Fallback for manual demo launches (e.g.
+                  // chrome://user-education-internals) where no specific
+                  // extension triggered the promo.
+                  for (auto* entry : main_page->GetMenuEntries()) {
+                    if (entry->site_permissions_button()->GetVisible()) {
+                      target_entry = entry;
+                      break;
+                    }
+                  }
+                }
+                if (target_entry &&
+                    target_entry->site_permissions_button()->GetVisible()) {
+                  main_page->ScrollToMenuEntry(target_entry->extension_id());
+                  entry_element =
+                      views::ElementTrackerViews::GetInstance()
+                          ->GetElementForView(target_entry,
+                                              /*assign_temporary_id=*/true);
+                }
+              }
+              sequence->NameElement(entry_element,
+                                    kTargetExtensionMenuEntryElementName);
+              return entry_element != nullptr;
+            })),
+
+        // Highlight the target extension row and instruct the user to click its
+        // site permissions row.
+        BubbleStep(kTargetExtensionMenuEntryElementName)
+            .SetBubbleTitleText(
+                IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_SELECT_EXTENSION_TITLE)
+            .SetBubbleBodyText(
+                IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_SELECT_EXTENSION_BODY)
+            .SetBubbleArrow(HelpBubbleArrow::kRightCenter)
+            .AbortIfVisibilityLost(false),
+
+        // Final step anchored to the site access options section.
+        BubbleStep(kExtensionsMenuSiteAccessSectionElementId)
+            .SetBubbleTitleText(
+                IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_CHOOSE_ACCESS_TITLE)
+            .SetBubbleBodyText(
+                IDS_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL_CHOOSE_ACCESS_BODY)
+            .SetBubbleArrow(HelpBubbleArrow::kRightCenter));
+
+    manage_site_access_tutorial.temporary_state_callback = base::BindRepeating(
+        [](ui::ElementContext context)
+            -> std::unique_ptr<user_education::ScopedTutorialState> {
+          return std::make_unique<ManageSiteAccessTutorialState>(context);
+        });
+    manage_site_access_tutorial.complete_button_text_id = IDS_DONE;
+    manage_site_access_tutorial.metadata.additional_description =
+        "Tutorial educating users on how to manage site data access for a "
+        "newly installed extension.";
+    manage_site_access_tutorial.metadata.launch_milestone = 160;
+    manage_site_access_tutorial.metadata.owners = "evasu@google.com";
+
+    tutorial_registry.AddTutorial(kExtensionsManageSiteAccessTutorialId,
+                                  std::move(manage_site_access_tutorial));
+  }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 }
 
 // NOTES FOR FEATURE TEAMS:
@@ -2951,13 +3372,6 @@ void MaybeRegisterChromeNewBadges(user_education::NewBadgeRegistry& registry) {
       user_education::Metadata(
           159, "liuwilliam@google.com",
           "Shown on the glic smart suggestion context menu item.")));
-
-  registry.RegisterFeature(user_education::NewBadgeSpecification(
-      tabs::kVerticalTabsNewBadge,
-      user_education::Metadata(147, "stluong@chromium.org",
-                               "Show the new badge in the system context menu "
-                               "to toggle the horizontal tab strip "
-                               "to be a vertical tab strip")));
 
   registry.RegisterFeature(user_education::NewBadgeSpecification(
       send_tab_to_self::kSendTabToSelfEnhancedDesktopUIv2,

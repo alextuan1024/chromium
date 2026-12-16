@@ -113,7 +113,6 @@
 #include "third_party/blink/renderer/core/resize_observer/resize_observer_utilities.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/fonts/plain_text_painter.h"
-#include "third_party/blink/renderer/platform/graphics/canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/canvas_resource_dispatcher.h"
 #include "third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.h"
 #include "third_party/blink/renderer/platform/graphics/exported_canvas_resource.h"
@@ -648,7 +647,7 @@ void HTMLCanvasElement::configureHighDynamicRange(
 }
 
 bool HTMLCanvasElement::ShouldSkipPaintInvalidation() const {
-  if (IsInCanvasSubtree()) {
+  if (GetLayoutObject() && GetLayoutObject()->IsInCanvasSubtree()) {
     // Canvases in a canvas subtree must invalidate paint so that ancestor
     // canvases fire paint events when they change.
     return false;
@@ -728,6 +727,19 @@ void HTMLCanvasElement::PostFinalizeFrame(FlushReason reason) {
     context_->ClearMarkedCanvasDirty();
   }
 
+  // If the canvas is visible and not low-latency, notifying listeners is taken
+  // care of in DoDeferredPaintInvalidation(), which allows the frame to be
+  // grabbed prior to compositing, which is critically important because
+  // compositing may clear the canvas's image (e.g. WebGL context with
+  // preserveDrawingBuffer=false). If the canvas is not visible or is
+  // low-latency, DoDeferredPaintInvalidation() will not notify listeners, so
+  // we need to take care of business here before dispatching a low-latency
+  // frame below.
+  if (!did_notify_listeners_for_current_frame_) {
+    NotifyListenersCanvasChanged();
+  }
+  did_notify_listeners_for_current_frame_ = false;
+
   // Note: LowLatencyEnabled() could be true for any context type as it just
   // checks whether the `desynchronized` attribute is set on the context, but
   // only WebGL and Canvas2D have specific flows for low latency (for other
@@ -745,16 +757,6 @@ void HTMLCanvasElement::PostFinalizeFrame(FlushReason reason) {
     }
   }
 
-  // If the canvas is visible, notifying listeners is taken care of in
-  // DoDeferredPaintInvalidation(), which allows the frame to be grabbed prior
-  // to compositing, which is critically important because compositing may clear
-  // the canvas's image. (e.g. WebGL context with preserveDrawingBuffer=false).
-  // If the canvas is not visible, DoDeferredPaintInvalidation will not get
-  // called, so we need to take care of business here.
-  if (!did_notify_listeners_for_current_frame_)
-    NotifyListenersCanvasChanged();
-  did_notify_listeners_for_current_frame_ = false;
-
   if (accessibility_manager_ &&
       accessibility_manager_->ShouldCaptureRenderedText()) {
     accessibility_manager_->UpdateAnnotation();
@@ -770,12 +772,13 @@ void HTMLCanvasElement::OnAccelerationDisabled() {
 }
 
 void HTMLCanvasElement::SetNeedsCompositingUpdate() {
-  if (IsInCanvasSubtree() && IsContentDrawable()) {
+  if (GetLayoutObject() && GetLayoutObject()->IsInCanvasSubtree() &&
+      IsContentDrawable()) {
     // Nested content=drawable canvases cannot be composited and do not need
     // repainting when their resource provider or context updates.
     return;
   }
-  Element::SetNeedsCompositingUpdate();
+  HTMLElement::SetNeedsCompositingUpdate();
 }
 
 void HTMLCanvasElement::UpdateDrawnElementGeometry(
@@ -907,6 +910,7 @@ void HTMLCanvasElement::OnWidthOrHeightAssigned() {
     frame_dispatcher_->Reshape(new_size);
   }
 
+  const bool was_origin_clean = OriginClean();
   if (context_) {
     context_->Reshape(old_size, new_size);
   } else {
@@ -915,7 +919,9 @@ void HTMLCanvasElement::OnWidthOrHeightAssigned() {
 
   if (IsRenderingContext2D()) {
     origin_clean_ = true;
-    if (old_size == new_size) {
+    // When a tainted 2D canvas is reshaped to the same size, Reshape() drops
+    // the backing and CcLayer, so fall through to invalidate paint.
+    if (old_size == new_size && was_origin_clean) {
       return;
     }
   }
@@ -1160,9 +1166,9 @@ bool HTMLCanvasElement::PaintsIntoCanvasBuffer() const {
   DCHECK(context_);
   if (!context_->IsComposited())
     return true;
-  auto* settings = GetDocument().GetSettings();
-  if (settings && settings->GetAcceleratedCompositingEnabled())
+  if (auto* page = GetDocument().GetPage(); page && page->DoesComposite()) {
     return false;
+  }
 
   return true;
 }
@@ -1389,7 +1395,12 @@ void HTMLCanvasElement::PaintInternal(GraphicsContext& context,
         !context_ || context_->CreationAttributes().alpha
             ? SkBlendMode::kSrcOver
             : SkBlendMode::kSrc;
-    gfx::RectF src_rect((gfx::SizeF(Size())));
+    // For `bitmaprenderer`, `transferFromImageBitmap()` replaces the output
+    // bitmap without changing `Size()`, and `DrawImage()` expects `src_rect`
+    // in raw coded pixel coordinates when applying `snapshot`'s orientation.
+    gfx::RectF src_rect(IsImageBitmapRenderingContext()
+                            ? gfx::SizeF(snapshot->Size())
+                            : gfx::SizeF(Size()));
 
     // GraphicsContext cannot handle gpu resource serialization.
     snapshot = snapshot->MakeUnaccelerated();
@@ -1693,9 +1704,9 @@ bool HTMLCanvasElement::ShouldAccelerate() const {
   // The following is necessary for handling the special case of canvases in
   // the dev tools overlay, which run in a process that supports accelerated
   // 2d canvas but in a special compositing context that does not.
-  auto* settings = GetDocument().GetSettings();
-  if (settings && !settings->GetAcceleratedCompositingEnabled())
+  if (auto* page = GetDocument().GetPage(); page && !page->DoesComposite()) {
     return false;
+  }
 
   if (context_ &&
       context_->CreationAttributes().will_read_frequently ==
@@ -1752,10 +1763,8 @@ void HTMLCanvasElement::UpdatePreferred2DRasterMode() {
       context_ &&
       context_->CreationAttributes().will_read_frequently ==
           CanvasContextCreationAttributesCore::WillReadFrequently::kTrue;
-  UMA_HISTOGRAM_BOOLEAN("Blink.Canvas.2DLayerBridge.WillReadFrequently",
-                        will_read_frequently);
 
-  RasterModeHint hint = ShouldAccelerate() && !will_read_frequently
+  RasterModeHint hint = !will_read_frequently && ShouldAccelerate()
                             ? RasterModeHint::kPreferGPU
                             : RasterModeHint::kPreferCPU;
   SetPreferred2DRasterMode(hint);
@@ -1839,6 +1848,11 @@ void HTMLCanvasElement::DiscardResources() {
 
 std::optional<CanvasDrawablePaintRecord>
 HTMLCanvasElement::GetCanvasDrawablePaintRecord(DOMNodeId drawable_id) const {
+  // Do not expose cached canvas drawable paint records while privacy-sensitive
+  // state clearing was deferred (e.g. during an outer ScriptForbiddenScope).
+  if (GetDocument().HasScheduledSensitiveStateClearForCanvas()) {
+    return std::nullopt;
+  }
   if (auto* view = GetDocument().View()) {
     if (auto* pac = view->GetPaintArtifactCompositor()) {
       return pac->GetCanvasDrawablePaintRecord(drawable_id);
@@ -2073,7 +2087,7 @@ gfx::SizeF HTMLCanvasElement::ElementSize(
   if (IsImageBitmapRenderingContext()) {
     scoped_refptr<Image> image = RenderingContext()->GetImage();
     if (image) {
-      return gfx::SizeF(image->width(), image->height());
+      return gfx::SizeF(image->PreferredDisplaySize());
     }
     return gfx::SizeF(0, 0);
   }
@@ -2112,11 +2126,10 @@ void HTMLCanvasElement::SetOffscreenCanvasResource(
   // into its ancestor canvas's drawable paint record, so each new frame must
   // invalidate paint, as DidDraw() does for other contexts, so that ancestor
   // canvases fire paint events.
-  if (IsInCanvasSubtree()) {
-    if (LayoutObject* layout_object = GetLayoutObject()) {
-      layout_object->SetShouldDoFullPaintInvalidationWithoutLayoutChange(
-          PaintInvalidationReason::kImage);
-    }
+  if (LayoutObject* layout_object = GetLayoutObject();
+      layout_object && layout_object->IsInCanvasSubtree()) {
+    layout_object->SetShouldDoFullPaintInvalidationWithoutLayoutChange(
+        PaintInvalidationReason::kImage);
   }
 
   if (accessibility_manager_) {
@@ -2266,6 +2279,12 @@ void HTMLCanvasElement::OnAxObjectIgnoredStateChanged(bool is_ignored) {
       this);
 }
 
+void HTMLCanvasElement::UpdateAccessibilityHeuristicIfNeeded() {
+  if (accessibility_manager_) {
+    accessibility_manager_->OnUpdate();
+  }
+}
+
 // TODO(crbug.com/475512055): Remove this function once UKM collection is
 // not needed anymore.
 bool HTMLCanvasElement::GetNeedsAccessibilitySupportHeuristic() {
@@ -2337,13 +2356,14 @@ String HTMLCanvasElement::CanvasAnnotation() const {
   return String();
 }
 
-bool HTMLCanvasElement::HasRequestedOCR() const {
-  return accessibility_manager_ && accessibility_manager_->HasRequestedOCR();
+bool HTMLCanvasElement::HasRequestedAnnotation() const {
+  return accessibility_manager_ &&
+         accessibility_manager_->HasRequestedAnnotation();
 }
 
-void HTMLCanvasElement::ClearHasRequestedOCR() {
+void HTMLCanvasElement::ClearHasRequestedAnnotation() {
   if (accessibility_manager_) {
-    accessibility_manager_->ClearHasRequestedOCR();
+    accessibility_manager_->ClearHasRequestedAnnotation();
   }
 }
 

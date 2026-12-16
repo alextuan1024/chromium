@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_AI_AI_MANAGER_H_
 #define CHROME_BROWSER_AI_AI_MANAGER_H_
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -246,14 +247,14 @@ class AIManager : public base::SupportsUserData::Data,
       DecisionModelBackend backend,
       mojo::PendingRemote<blink::mojom::AIManagerCreateDecisionModelClient>
           client,
-      blink::mojom::AIDecisionModelCreateOptionsPtr options,
+      DecisionModelSchemaCompiler::CompiledSchema schema,
       mojo::PendingRemote<on_device_model::mojom::DownloadObserver> monitor);
   // Creates the Laya model on `model_client`, or replies with an error if the
   // model isn't available.
   void OnDecisionModelLayaReady(
       mojo::PendingRemote<blink::mojom::AIManagerCreateDecisionModelClient>
           client,
-      blink::mojom::AIDecisionModelCreateOptionsPtr options,
+      DecisionModelSchemaCompiler::CompiledSchema schema,
       base::WeakPtr<optimization_guide::ModelClient> model_client);
 #endif
 
@@ -265,10 +266,6 @@ class AIManager : public base::SupportsUserData::Data,
       blink::mojom::AILanguageModelCreateOptionsPtr options,
       base::WeakPtr<optimization_guide::ModelClient> model_client);
 
-  // Return the default and max sampling params for the LanguageModel API.
-  blink::mojom::AILanguageModelParamsPtr GetLanguageModelParams(
-      optimization_guide::ModelClient* model_client);
-
   // content::RenderWidgetHostObserver:
   void RenderWidgetHostVisibilityChanged(content::RenderWidgetHost* widget_host,
                                          bool became_visible) override;
@@ -277,15 +274,15 @@ class AIManager : public base::SupportsUserData::Data,
 
   void FinishCanCreateSession(
       CanCreateLanguageModelCallback callback,
-      std::optional<optimization_guide::mojom::ModelUnavailableReason> reason,
-      std::optional<optimization_guide::mojom::ModelNotSupportedDetailedReason>
-          detailed_reason);
+      optimization_guide::mojom::ModelUnavailableInfoPtr unavailable_info);
 
   void FinishCanCreateSessionWithConfig(
       on_device_model::Capabilities capabilities,
       CanCreateLanguageModelCallback callback,
       UseCaseResolver resolver,
       std::optional<mojo_base::ProtoWrapper> wrapper);
+
+  class PrefillingSession;
 
   template <typename ContextBoundObjectType,
             typename ContextBoundObjectReceiverInterface,
@@ -308,8 +305,8 @@ class AIManager : public base::SupportsUserData::Data,
       CreateOptionsPtrType options,
       optimization_guide::MultimodalMessage initial_request,
       mojo::Remote<ClientRemoteInterface> client_remote,
-      std::unique_ptr<optimization_guide::OnDeviceSession> session,
-      std::optional<optimization_guide::InputSizeInTokens> initial_input_size);
+      base::WeakPtr<PrefillingSession> prefilling_session,
+      std::optional<uint32_t> initial_input_size);
 
   template <typename ContextBoundObjectType,
             typename ContextBoundObjectReceiverInterface,
@@ -318,7 +315,7 @@ class AIManager : public base::SupportsUserData::Data,
   void OnInitialInputSet(
       CreateOptionsPtrType options,
       mojo::Remote<ClientRemoteInterface> client_remote,
-      std::unique_ptr<optimization_guide::OnDeviceSession> session,
+      base::WeakPtr<PrefillingSession> prefilling_session,
       base::expected<size_t, optimization_guide::OnDeviceError> result);
 
   // May show user education UI when an on-device model session is created.

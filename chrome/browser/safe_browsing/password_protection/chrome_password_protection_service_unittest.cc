@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -15,11 +16,14 @@
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/cancelable_task_tracker.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/mock_callback.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/enterprise/connectors/reporting/realtime_reporting_client.h"
 #include "chrome/browser/enterprise/connectors/reporting/realtime_reporting_client_factory.h"
@@ -70,6 +74,7 @@
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/test/mock_navigation_handle.h"
 #include "google_apis/gaia/gaia_id.h"
 #include "net/http/http_util.h"
@@ -235,11 +240,6 @@ class MockChromePasswordProtectionService
   AccountInfo GetAccountInfoForUsername(
       const std::string& username) const override {
     return account_info_;
-  }
-
-  safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment
-  GetUrlDisplayExperiment() const override {
-    return safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment();
   }
 
   void ShowModalWarning(PasswordProtectionRequest* request,
@@ -513,6 +513,11 @@ class ChromePasswordProtectionServiceTest
     return identity_test_env_profile_adaptor_->identity_test_env();
   }
 
+  base::CancelableTaskTracker* GetBaseTaskTracker() {
+    PasswordProtectionServiceBase* base_service = service_.get();
+    return &base_service->tracker_;
+  }
+
  protected:
   sync_preferences::TestingPrefServiceSyncable test_pref_service_;
   scoped_refptr<HostContentSettingsMap> content_setting_map_;
@@ -691,6 +696,29 @@ TEST_F(ChromePasswordProtectionServiceTest,
   profile()->GetPrefs()->SetInteger(prefs::kPasswordProtectionWarningTrigger,
                                     PASSWORD_REUSE);
   EXPECT_TRUE(service_->IsPingingEnabled(
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      reused_password_type));
+}
+
+TEST_F(ChromePasswordProtectionServiceTest,
+       VerifyUserPopulationForEnterprisePasswordEntryPing) {
+  ReusedPasswordAccountType reused_password_type;
+  reused_password_type.set_account_type(
+      ReusedPasswordAccountType::NON_GAIA_ENTERPRISE);
+  profile()->GetPrefs()->SetInteger(prefs::kPasswordProtectionWarningTrigger,
+                                    PHISHING_REUSE);
+
+  // Enterprise password reuse pings do not need extended reporting, because
+  // a phishy verdict shows a warning.
+  service_->ConfigService(/*is_incognito=*/false,
+                          /*is_extended_reporting=*/false);
+  EXPECT_TRUE(service_->IsPingingEnabled(
+      LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+      reused_password_type));
+
+  profile()->GetPrefs()->SetInteger(prefs::kPasswordProtectionWarningTrigger,
+                                    PASSWORD_PROTECTION_OFF);
+  EXPECT_FALSE(service_->IsPingingEnabled(
       LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
       reused_password_type));
 }
@@ -1873,6 +1901,112 @@ TEST_F(ChromePasswordProtectionServiceTest, VerifyPageLoadToken) {
   ASSERT_EQ(1, request->population().page_load_tokens_size());
 }
 
+TEST_F(ChromePasswordProtectionServiceTest,
+       ShutdownInvalidatesWeakPtrsAndStopsTimerAndTasks) {
+  service_->SetLogPasswordCaptureTimer(base::Minutes(5));
+  EXPECT_TRUE(service_->log_password_capture_timer_.IsRunning());
+
+  service_->task_tracker_.PostTask(
+      base::SequencedTaskRunner::GetCurrentDefault().get(), FROM_HERE,
+      base::DoNothing());
+  GetBaseTaskTracker()->PostTask(
+      base::SequencedTaskRunner::GetCurrentDefault().get(), FROM_HERE,
+      base::DoNothing());
+  EXPECT_TRUE(service_->task_tracker_.HasTrackedTasks());
+  EXPECT_TRUE(GetBaseTaskTracker()->HasTrackedTasks());
+
+  base::WeakPtr<ChromePasswordProtectionService> weak_chrome =
+      service_->weak_ptr_factory_.GetWeakPtr();
+  base::WeakPtr<PasswordProtectionService> weak_content =
+      service_->PasswordProtectionService::weak_ptr_factory_.GetWeakPtr();
+  base::WeakPtr<PasswordProtectionServiceBase> weak_base =
+      service_->GetWeakPtr();
+  ASSERT_TRUE(weak_chrome);
+  ASSERT_TRUE(weak_content);
+  ASSERT_TRUE(weak_base);
+
+  PrepareRequest(LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+                 PasswordType::SAVED_PASSWORD, /*is_warning_showing=*/false);
+
+  service_->Shutdown();
+
+  EXPECT_FALSE(weak_chrome);
+  EXPECT_FALSE(weak_content);
+  EXPECT_FALSE(weak_base);
+  EXPECT_FALSE(service_->log_password_capture_timer_.IsRunning());
+  EXPECT_FALSE(service_->task_tracker_.HasTrackedTasks());
+  EXPECT_FALSE(GetBaseTaskTracker()->HasTrackedTasks());
+  EXPECT_TRUE(service_->get_pending_requests_for_testing().empty());
+  EXPECT_TRUE(service_->get_warning_requests_for_testing().empty());
+}
+
+TEST_F(ChromePasswordProtectionServiceTest,
+       OnUserActionEnterpriseChangePasswordErasesBeforeOpenUrl) {
+  class EnterpriseOpenUrlDestroyingDelegate
+      : public content::WebContentsDelegate {
+   public:
+    EnterpriseOpenUrlDestroyingDelegate(
+        content::WebContents* web_contents,
+        base::OnceCallback<void(content::WebContents*)> on_open_url)
+        : web_contents_(web_contents->GetWeakPtr()),
+          on_open_url_(std::move(on_open_url)) {
+      web_contents->SetDelegate(this);
+    }
+
+    ~EnterpriseOpenUrlDestroyingDelegate() override {
+      if (web_contents_ && web_contents_->GetDelegate() == this) {
+        web_contents_->SetDelegate(nullptr);
+      }
+    }
+
+    // content::WebContentsDelegate:
+    content::WebContents* OpenURLFromTab(
+        content::WebContents* source,
+        const content::OpenURLParams& params,
+        base::OnceCallback<void(content::NavigationHandle&)>
+            navigation_handle_callback) override {
+      if (on_open_url_) {
+        std::move(on_open_url_).Run(source);
+      }
+      return nullptr;
+    }
+
+   private:
+    base::WeakPtr<content::WebContents> web_contents_;
+    base::OnceCallback<void(content::WebContents*)> on_open_url_;
+  };
+
+  service_->web_contents_with_unhandled_enterprise_reuses_.insert(
+      web_contents());
+  ASSERT_TRUE(service_->HasUnhandledEnterprisePasswordReuse(web_contents()));
+
+  bool open_url_called = false;
+  bool erased_before_open_url = false;
+  EnterpriseOpenUrlDestroyingDelegate delegate(
+      web_contents(),
+      base::BindLambdaForTesting([&](content::WebContents* source) {
+        open_url_called = true;
+        erased_before_open_url =
+            !service_->HasUnhandledEnterprisePasswordReuse(source);
+        DeleteContents();
+        service_.reset();
+      }));
+
+  ReusedPasswordAccountType password_account_type;
+  password_account_type.set_account_type(
+      ReusedPasswordAccountType::NON_GAIA_ENTERPRISE);
+  EXPECT_CALL(*security_event_recorder_, RecordGaiaPasswordReuse(_)).Times(1);
+  service_->OnUserAction(
+      web_contents()->GetWeakPtr(), password_account_type,
+      RequestOutcome::SUCCEEDED, LoginReputationClientResponse::PHISHING,
+      "token", WarningUIType::MODAL_DIALOG, WarningAction::CHANGE_PASSWORD);
+
+  EXPECT_TRUE(open_url_called);
+  EXPECT_TRUE(erased_before_open_url);
+  EXPECT_EQ(nullptr, web_contents());
+  EXPECT_EQ(nullptr, service_);
+}
+
 namespace {
 
 TEST_F(ChromePasswordProtectionServiceTest,
@@ -2119,6 +2253,43 @@ TEST_F(ChromePasswordProtectionServiceTest,
   histograms.ExpectTotalCount(
       "PasswordProtection.Verdict.PasswordReuseEvent.SiteEngagementScore.Safe",
       0);
+}
+
+TEST_F(ChromePasswordProtectionServiceTest,
+       OnUserActionModalWarningHandlesReEntrantWebContentsAndServiceTeardown) {
+  InitializeRequest(LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
+                    PasswordType::SAVED_PASSWORD);
+  request_->set_is_modal_warning_showing(true);
+  service_->get_warning_requests_for_testing().insert(request_);
+
+  content::MockNavigationHandle mock_handle(
+      GURL("https://redirect.example/"), web_contents()->GetPrimaryMainFrame());
+  mock_handle.set_is_renderer_initiated(true);
+  std::unique_ptr<PasswordProtectionCommitDeferringCondition> condition =
+      service_->MaybeCreateCommitDeferringCondition(mock_handle);
+  ASSERT_NE(nullptr, condition);
+
+  bool navigation_resumed = false;
+  EXPECT_EQ(content::CommitDeferringCondition::Result::kDefer,
+            condition->WillCommitNavigation(base::BindLambdaForTesting([&]() {
+              navigation_resumed = true;
+              condition.reset();
+              request_ = nullptr;
+              DeleteContents();
+              service_.reset();
+            })));
+
+  ReusedPasswordAccountType password_account_type;
+  password_account_type.set_account_type(
+      ReusedPasswordAccountType::SAVED_PASSWORD);
+  service_->OnUserAction(
+      web_contents()->GetWeakPtr(), password_account_type,
+      RequestOutcome::SUCCEEDED, LoginReputationClientResponse::PHISHING,
+      "token", WarningUIType::MODAL_DIALOG, WarningAction::IGNORE_WARNING);
+
+  EXPECT_TRUE(navigation_resumed);
+  EXPECT_EQ(nullptr, web_contents());
+  EXPECT_EQ(nullptr, service_);
 }
 
 }  // namespace

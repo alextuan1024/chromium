@@ -18,10 +18,6 @@
 #include "components/viz/service/viz_service_export.h"
 #include "ui/gfx/geometry/size.h"
 
-namespace base {
-class SharedMemory;
-}
-
 namespace viz {
 
 // Allocates and owns a SharedMemory backing for multiple SoftwareOutputDevices.
@@ -77,7 +73,7 @@ class VIZ_SERVICE_EXPORT OutputDeviceBacking {
   gfx::Size GetMaxViewportSize() const;
 
  private:
-  std::vector<raw_ptr<Client, VectorExperimental>> clients_;
+  std::vector<raw_ptr<Client>> clients_;
   base::UnsafeSharedMemoryRegion region_;
   size_t created_shm_bytes_ = 0;
 

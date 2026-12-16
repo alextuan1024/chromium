@@ -2,16 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import '//resources/cr_elements/cr_button/cr_button.js';
 import '//resources/cr_elements/cr_icon/cr_icon.js';
 import '//resources/cr_elements/cr_menu_selector/cr_menu_selector.js';
+import '//resources/cr_elements/cr_toggle/cr_toggle.js';
 import '//resources/cr_elements/icons.html.js';
 import '/strings.m.js';
 import './icons.html.js';
 import './memory_banks/memory_banks.js';
+import './project_resume/project_resume.js';
 import './record_replay/record_replay.js';
+import './record_replay/record_replay_side_panel.js';
 import './smart_search/smart_search.js';
 import './tab_groups/tab_groups.js';
+// <if expr="not is_android">
 import './taskbox/ai_taskbox.js';
+// </if>
 import './topics/topics_view.js';
 
 import {loadTimeData} from '//resources/js/load_time_data.js';
@@ -21,8 +27,11 @@ import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import {getCss} from './app.css.js';
 import {getHtml} from './app.html.js';
 
+// TODO(crbug.com/597105882): Pass in via config.
+const GENERAL_FEEDBACK_FORM_URL = 'https://forms.gle/sfEC2J7QBuz6zmbD7';
+
 export type ViewType = 'launchpad'|'memory-banks'|'tab-groups'|'topics'|
-    'jumpstart'|'record-replay';
+    'jumpstart'|'record-replay'|'project-resume';
 
 const VALID_VIEWS: Set<ViewType> = new Set([
   'launchpad',
@@ -31,14 +40,24 @@ const VALID_VIEWS: Set<ViewType> = new Set([
   'topics',
   'jumpstart',
   'record-replay',
+  'project-resume',
 ]);
 const STORAGE_KEY = 'context_hub_current_view';
+const RECORD_REPLAY_SIDE_PANEL_HTML =
+    getTrustedHTML`<record-replay-side-panel></record-replay-side-panel>`;
 
 function isLaunchpadEnabled(): boolean {
-  return (loadTimeData.valueExists('kAutoTodos') &&
-          loadTimeData.getBoolean('kAutoTodos')) ||
-      (loadTimeData.valueExists('kLaunchpad') &&
-       loadTimeData.getBoolean('kLaunchpad'));
+  return loadTimeData.valueExists('kLaunchpad') &&
+      loadTimeData.getBoolean('kLaunchpad');
+}
+
+function isSidePanelMode(): boolean {
+  return new URLSearchParams(window.location.search).get('side_panel') === '1';
+}
+
+function isProjectResumeEnabled(): boolean {
+  return loadTimeData.valueExists('kProjectResume') &&
+      loadTimeData.getBoolean('kProjectResume');
 }
 
 function normalizeView(view: string|null): ViewType|null {
@@ -55,6 +74,9 @@ function normalizeView(view: string|null): ViewType|null {
   if (view === 'launchpad' && !isLaunchpadEnabled()) {
     return null;
   }
+  if (view === 'project-resume' && !isProjectResumeEnabled()) {
+    return null;
+  }
   if (view && VALID_VIEWS.has(view as ViewType)) {
     return view as ViewType;
   }
@@ -62,7 +84,10 @@ function normalizeView(view: string|null): ViewType|null {
 }
 
 // Page refresh should restore the current view.
-function getInitialView(): ViewType {
+function getInitialView(isSidePanel: boolean): ViewType {
+  if (isSidePanel) {
+    return 'record-replay';
+  }
   const hashView = normalizeView(window.location.hash.slice(1));
   if (hashView) {
     return hashView;
@@ -90,20 +115,29 @@ export class ContextHubAppElement extends CrLitElement {
   static override get properties() {
     return {
       currentView_: {type: String},
+      feedbackModeEnabled_: {type: Boolean},
     };
   }
 
+  protected accessor currentView_: ViewType = getInitialView(isSidePanelMode());
+  protected accessor feedbackModeEnabled_: boolean = true;
+
+  protected readonly isSidePanel_: boolean = isSidePanelMode();
   protected readonly launchpadEnabled_: boolean = isLaunchpadEnabled();
-  protected accessor currentView_: ViewType = getInitialView();
+  protected readonly projectResumeEnabled_: boolean = isProjectResumeEnabled();
 
   override connectedCallback() {
     super.connectedCallback();
-    window.addEventListener('hashchange', this.onHashChange_);
+    if (!this.isSidePanel_) {
+      window.addEventListener('hashchange', this.onHashChange_);
+    }
   }
 
   override disconnectedCallback() {
     super.disconnectedCallback();
-    window.removeEventListener('hashchange', this.onHashChange_);
+    if (!this.isSidePanel_) {
+      window.removeEventListener('hashchange', this.onHashChange_);
+    }
   }
 
   private onHashChange_ = () => {
@@ -126,10 +160,18 @@ export class ContextHubAppElement extends CrLitElement {
     e.preventDefault();
   }
 
+  protected onFeedbackModeToggleChange_(e: CustomEvent<boolean>) {
+    this.feedbackModeEnabled_ = e.detail;
+  }
+
+  protected onGiveFeedbackClick_() {
+    window.open(GENERAL_FEEDBACK_FORM_URL, '_blank');
+  }
+
   protected getCurrentViewElement_() {
     switch (this.currentView_) {
-      case 'launchpad':
-        return getTrustedHTML`<ai-taskbox></ai-taskbox>`;
+      case 'project-resume':
+        return getTrustedHTML`<project-resume></project-resume>`;
       case 'memory-banks':
         return getTrustedHTML`<memory-banks></memory-banks>`;
       case 'tab-groups':
@@ -139,7 +181,9 @@ export class ContextHubAppElement extends CrLitElement {
       case 'jumpstart':
         return getTrustedHTML`<smart-search></smart-search>`;
       case 'record-replay':
-        return getTrustedHTML`<record-replay></record-replay>`;
+        return this.isSidePanel_ ?
+            RECORD_REPLAY_SIDE_PANEL_HTML :
+            getTrustedHTML`<record-replay></record-replay>`;
       default:
         return '';
     }

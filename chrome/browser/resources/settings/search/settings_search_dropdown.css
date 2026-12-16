@@ -6,6 +6,7 @@
  * #type=style-lit
  * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
  * #import=chrome://resources/cr_elements/cr_shared_vars.css.js
+ * #import=../settings_vars.css.js
  * #include=cr-shared-style-lit
  * #css_wrapper_metadata_end */
 
@@ -22,12 +23,6 @@
   padding: 8px 0 16px;
 }
 
-@media (forced-colors: active) {
-  #dropdown {
-    border: var(--cr-border-hcm);
-  }
-}
-
 .result {
   align-items: center;
   cursor: pointer;
@@ -36,7 +31,7 @@
   padding: 16px var(--cr-section-padding);
 }
 
-.result:hover {
+.result[aria-selected='true'] {
   background-color: var(--cr-hover-background-color);
 }
 
@@ -59,11 +54,29 @@
 
 .result-title {
   color: var(--cr-primary-text-color);
-  font-size: 14px;
-  line-height: 20px;
 }
 
 .result-breadcrumbs {
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--settings-supporting-font-size);
+  line-height: var(--settings-supporting-line-height);
+}
+
+@media (forced-colors: active) {
+  #dropdown {
+    border: var(--cr-border-hcm);
+  }
+
+  .result[aria-selected='true'] {
+    background-color: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .result[aria-selected='true'] :is(.result-title, .result-breadcrumbs) {
+    color: inherit;
+  }
+
+  .result[aria-selected='true'] .result-icon {
+    --iron-icon-fill-color: currentColor;
+  }
 }

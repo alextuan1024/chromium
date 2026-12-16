@@ -134,7 +134,7 @@ static String ImageTitle(const String& filename, const gfx::Size& size) {
   result.Append(static_cast<UChar>(0xD7));  // U+00D7 (multiplication sign)
   result.AppendNumber(size.height());
   result.Append(')');
-  return result.ToString();
+  return result.ReleaseString();
 }
 
 void ImageDocumentParser::AppendBytes(base::span<const uint8_t> data) {
@@ -433,10 +433,14 @@ void ImageDocument::ImageLoaded() {
 }
 
 ImageDocument::MouseCursorMode ImageDocument::ComputeMouseCursorMode() const {
-  if (!image_is_loaded_)
-    return kDefault;
   if (shrink_to_fit_mode_ != kDesktop || !ShouldShrinkToFit())
     return kDefault;
+  // Clicking toggles zoom as soon as the image size is known, even if the image
+  // hasn't finished loading yet (see ImageClicked()), so the cursor reflects
+  // that from the same point.
+  if (!image_size_is_known_) {
+    return kDefault;
+  }
   if (ImageFitsInWindow())
     return kDefault;
   return should_shrink_image_ ? kZoomIn : kZoomOut;

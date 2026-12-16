@@ -63,6 +63,7 @@ constexpr char kExtensions[] = "extensions";
 // Event keys and types.
 constexpr char kEvent[] = "event";
 constexpr char kCancelRequest[] = "cancelRequest";
+constexpr char kCleanupRequest[] = "cleanupRequest";
 constexpr char kHandleGetRequest[] = "handleGetRequest";
 constexpr char kHandleCreateRequest[] = "handleCreateRequest";
 constexpr char kLogGetRequest[] = "logGetRequest";
@@ -477,6 +478,30 @@ TEST_F(PasskeyRequestParserTest, MalformedUserId) {
   params.VerifyRegistrationError(PasskeysParsingError::kMalformedUserId);
 }
 
+// Tests that a `user.id` at the 64-byte WebAuthn maximum is accepted, while a
+// `user.id` exceeding 64 bytes returns `kUserIdTooLarge`.
+TEST_F(PasskeyRequestParserTest, UserIdLengthBounds) {
+  {
+    const std::vector<uint8_t> max_user_id(
+        passkey_model_utils::kUserIdMaxLength, 0x01);
+    TestRequestParams params;
+    params.user_id = Base64UrlEncode(max_user_id);
+
+    auto registration_request_params =
+        BuildRegistrationRequestParams(ValidRequestInfo(), params.BuildDict());
+    ASSERT_TRUE(registration_request_params.has_value());
+    EXPECT_EQ(registration_request_params->UserEntity().id, max_user_id);
+  }
+
+  {
+    TestRequestParams params;
+    params.user_id = Base64UrlEncode(
+        std::vector<uint8_t>(passkey_model_utils::kUserIdMaxLength + 1, 0x01));
+
+    params.VerifyRegistrationError(PasskeysParsingError::kUserIdTooLarge);
+  }
+}
+
 // Tests that an error is returned on a missing credential type.
 TEST_F(PasskeyRequestParserTest, MissingCredentialType) {
   TestRequestParams params;
@@ -777,6 +802,62 @@ TEST_F(PasskeyRequestParserTest, ParseSimpleEventTypes) {
         ParsePasskeyScriptEvent(dict, GetDefaultOrigin(), &IsGpmPasskey);
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(*result, PasskeyScriptEvent::kCancelRequest);
+  }
+  // Test case 6: Cleanup Request.
+  {
+    base::DictValue dict;
+    dict.Set(kEvent, kCleanupRequest);
+    auto result =
+        ParsePasskeyScriptEvent(dict, GetDefaultOrigin(), &IsGpmPasskey);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, PasskeyScriptEvent::kCleanupRequest);
+  }
+}
+
+// Tests ParsePasskeyRequestMediation extracts mediation mode from both
+// top-level and nested "request" dictionaries.
+TEST_F(PasskeyRequestParserTest, ParsePasskeyRequestMediation) {
+  // Missing key returns std::nullopt (e.g. Signal API events).
+  {
+    base::DictValue dict;
+    dict.Set(kEvent, "signalUnknownCredential");
+    EXPECT_EQ(ParsePasskeyRequestMediation(dict), std::nullopt);
+  }
+
+  // Top-level isConditional = false (e.g. logGetRequest, cancelRequest).
+  {
+    base::DictValue dict;
+    dict.Set(kIsConditional, false);
+    EXPECT_EQ(ParsePasskeyRequestMediation(dict),
+              PasskeyRequestMediation::kModal);
+  }
+
+  // Top-level isConditional = true.
+  {
+    base::DictValue dict;
+    dict.Set(kIsConditional, true);
+    EXPECT_EQ(ParsePasskeyRequestMediation(dict),
+              PasskeyRequestMediation::kConditional);
+  }
+
+  // Nested request.isConditional = false (e.g. handleGetRequest).
+  {
+    base::DictValue dict;
+    base::DictValue request_dict;
+    request_dict.Set(kIsConditional, false);
+    dict.Set(kRequest, std::move(request_dict));
+    EXPECT_EQ(ParsePasskeyRequestMediation(dict),
+              PasskeyRequestMediation::kModal);
+  }
+
+  // Nested request.isConditional = true.
+  {
+    base::DictValue dict;
+    base::DictValue request_dict;
+    request_dict.Set(kIsConditional, true);
+    dict.Set(kRequest, std::move(request_dict));
+    EXPECT_EQ(ParsePasskeyRequestMediation(dict),
+              PasskeyRequestMediation::kConditional);
   }
 }
 

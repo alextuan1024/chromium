@@ -8,9 +8,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
-#include "components/enterprise/isolated_mode/isolated_mode_features.h"
-#include "components/enterprise/isolated_mode/prefs.h"
-#include "components/prefs/pref_service.h"
+#include "components/enterprise/isolated_mode/scoped_isolated_mode_override_for_testing.h"
 #include "components/variations/scoped_variations_ids_provider.h"
 #include "content/public/browser/navigation_throttle.h"
 #include "content/public/browser/render_frame_host.h"
@@ -27,12 +25,18 @@
 
 namespace {
 
-// An option struct to simplify setting up a specific navigation throttle.
+url::Origin SettingsOrigin() {
+  return url::Origin::Create(GURL("chrome://settings/passwords/check"));
+}
+
+// An option struct to simplify setting up a specific navigation throttle. By
+// default, the navigation is a link click in Chrome settings.
 struct NavigationThrottleOptions {
   GURL url;
   raw_ptr<content::RenderFrameHost> rfh = nullptr;
-  ui::PageTransition page_transition = ui::PAGE_TRANSITION_FROM_API;
-  std::optional<url::Origin> initiator_origin;
+  ui::PageTransition page_transition = ui::PAGE_TRANSITION_LINK;
+  std::optional<url::Origin> initiator_origin = SettingsOrigin();
+  bool is_renderer_initiated = false;
 };
 
 }  // namespace
@@ -50,6 +54,7 @@ class WellKnownChangePasswordNavigationThrottleTest
     content::MockNavigationHandle handle(
         opts.url, opts.rfh ? opts.rfh.get() : main_rfh());
     handle.set_page_transition(opts.page_transition);
+    handle.set_is_renderer_initiated(opts.is_renderer_initiated);
     if (opts.initiator_origin) {
       handle.set_initiator_origin(*opts.initiator_origin);
     }
@@ -81,8 +86,7 @@ TEST_F(WellKnownChangePasswordNavigationThrottleTest,
   EXPECT_TRUE(CreateNavigationThrottle({
       .url = GURL("https://google.com/.well-known/change-password"),
       .page_transition = ui::PAGE_TRANSITION_LINK,
-      .initiator_origin =
-          url::Origin::Create(GURL("chrome://settings/passwords/check")),
+      .initiator_origin = SettingsOrigin(),
   }));
 
   EXPECT_TRUE(CreateNavigationThrottle({
@@ -104,6 +108,48 @@ TEST_F(WellKnownChangePasswordNavigationThrottleTest,
   EXPECT_FALSE(CreateNavigationThrottle({
       .url = GURL("https://google.com/.well-known/change-password/"),
       .page_transition = ui::PAGE_TRANSITION_LINK,
+      .initiator_origin = url::Origin::Create(GURL("https://example.com")),
+  }));
+}
+
+// `PAGE_TRANSITION_FROM_API` alone is only trusted on Android, and these tests
+// don't run there. E.g. `chrome.tabs.update()` navigations carry it. They are
+// renderer-initiated and can be triggered by untrusted content, e.g. by a link
+// in a PDF.
+TEST_F(WellKnownChangePasswordNavigationThrottleTest,
+       NeverCreateNavigationThrottle_FromApi) {
+  const GURL url("https://google.com/.well-known/change-password");
+  EXPECT_FALSE(CreateNavigationThrottle({
+      .url = url,
+      .page_transition = ui::PAGE_TRANSITION_FROM_API,
+      .initiator_origin = url::Origin::Create(
+          GURL("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai")),
+      .is_renderer_initiated = true,
+  }));
+
+  EXPECT_FALSE(CreateNavigationThrottle({
+      .url = url,
+      .page_transition = ui::PAGE_TRANSITION_FROM_API,
+      .initiator_origin = std::nullopt,
+  }));
+}
+
+// The `PAGE_TRANSITION_FROM_API` qualifier doesn't affect the initiator check
+// for link clicks.
+TEST_F(WellKnownChangePasswordNavigationThrottleTest,
+       FromApiLinkChecksInitiator) {
+  const GURL url("https://google.com/.well-known/change-password");
+  const ui::PageTransition transition = ui::PageTransitionFromInt(
+      ui::PAGE_TRANSITION_LINK | ui::PAGE_TRANSITION_FROM_API);
+  EXPECT_TRUE(CreateNavigationThrottle({
+      .url = url,
+      .page_transition = transition,
+      .initiator_origin = SettingsOrigin(),
+  }));
+
+  EXPECT_FALSE(CreateNavigationThrottle({
+      .url = url,
+      .page_transition = transition,
       .initiator_origin = url::Origin::Create(GURL("https://example.com")),
   }));
 }
@@ -175,7 +221,8 @@ TEST_F(WellKnownChangePasswordNavigationThrottleTest,
   GURL url("https://google.com/.well-known/change-password");
   content::MockNavigationHandle handle(
       url, incognito_web_contents->GetPrimaryMainFrame());
-  handle.set_page_transition(ui::PAGE_TRANSITION_FROM_API);
+  handle.set_page_transition(ui::PAGE_TRANSITION_LINK);
+  handle.set_initiator_origin(SettingsOrigin());
   content::MockNavigationThrottleRegistry registry(
       &handle,
       content::MockNavigationThrottleRegistry::RegistrationMode::kHold);
@@ -183,15 +230,15 @@ TEST_F(WellKnownChangePasswordNavigationThrottleTest,
   EXPECT_FALSE(registry.throttles().empty());
 }
 
-TEST_F(WellKnownChangePasswordNavigationThrottleTest,
+class WellKnownChangePasswordNavigationThrottleIsolatedModeTest
+    : public WellKnownChangePasswordNavigationThrottleTest {
+ private:
+  enterprise_isolated_mode::ScopedIsolatedModeOverrideForTesting
+      scoped_isolated_mode_;
+};
+
+TEST_F(WellKnownChangePasswordNavigationThrottleIsolatedModeTest,
        CreateNavigationThrottle_EnterpriseIsolatedModeProfile) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
-      enterprise_isolated_mode::kEnableEnterpriseIsolatedMode);
-  profile()->GetPrefs()->SetInteger(
-      enterprise_isolated_mode::kEnterpriseIsolatedModeSettings,
-      static_cast<int>(
-          enterprise_isolated_mode::IsolatedModeSetting::kEnabled));
   Profile* isolated_profile = profile()->GetPrimaryOTRProfile(true);
   ASSERT_TRUE(isolated_profile->IsEnterpriseIsolatedModeProfile());
 
@@ -202,7 +249,8 @@ TEST_F(WellKnownChangePasswordNavigationThrottleTest,
   GURL url("https://google.com/.well-known/change-password");
   content::MockNavigationHandle handle(
       url, isolated_web_contents->GetPrimaryMainFrame());
-  handle.set_page_transition(ui::PAGE_TRANSITION_FROM_API);
+  handle.set_page_transition(ui::PAGE_TRANSITION_LINK);
+  handle.set_initiator_origin(SettingsOrigin());
   content::MockNavigationThrottleRegistry registry(
       &handle,
       content::MockNavigationThrottleRegistry::RegistrationMode::kHold);

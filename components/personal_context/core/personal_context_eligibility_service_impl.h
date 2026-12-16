@@ -5,13 +5,20 @@
 #ifndef COMPONENTS_PERSONAL_CONTEXT_CORE_PERSONAL_CONTEXT_ELIGIBILITY_SERVICE_IMPL_H_
 #define COMPONENTS_PERSONAL_CONTEXT_CORE_PERSONAL_CONTEXT_ELIGIBILITY_SERVICE_IMPL_H_
 
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/scoped_observation.h"
 #include "components/account_settings/account_setting_service.h"
 #include "components/personal_context/core/country_type.h"
+#include "components/personal_context/core/gemini_consent_provider.h"
 #include "components/personal_context/core/personal_context_eligibility_service.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
@@ -23,7 +30,8 @@ namespace personal_context {
 class PersonalContextEligibilityServiceImpl
     : public PersonalContextEligibilityService,
       public signin::IdentityManager::Observer,
-      public account_settings::AccountSettingService::Observer {
+      public account_settings::AccountSettingService::Observer,
+      public GeminiConsentProvider::Observer {
  public:
   // `is_supported_glic_provider` is true if the profile's Gemini in Chrome
   // provider supports Personal Context (false for Gemini Enterprise). When
@@ -34,7 +42,8 @@ class PersonalContextEligibilityServiceImpl
       signin::IdentityManager* identity_manager,
       PrefService* pref_service,
       GeoIpCountryCode country_code,
-      std::string locale,
+      base::i18n::LanguageTag locale,
+      std::unique_ptr<GeminiConsentProvider> gemini_consent_provider,
       bool is_supported_glic_provider = true);
   PersonalContextEligibilityServiceImpl(
       const PersonalContextEligibilityServiceImpl&) = delete;
@@ -65,6 +74,9 @@ class PersonalContextEligibilityServiceImpl
   void OnAccountSettingDataUpdated(const std::string& setting_name) override;
   void OnAccountSettingsLoaded() override;
 
+  // GeminiConsentProvider::Observer:
+  void OnGeminiConsentChanged() override;
+
  private:
   friend class PersonalContextEligibilityServiceImplTestApi;
 
@@ -82,7 +94,8 @@ class PersonalContextEligibilityServiceImpl
   const raw_ptr<signin::IdentityManager> identity_manager_;
   const raw_ptr<PrefService> pref_service_;
   const GeoIpCountryCode country_code_;
-  const std::string locale_;
+  const base::i18n::LanguageTag locale_;
+  const std::unique_ptr<GeminiConsentProvider> gemini_consent_provider_;
   const bool is_supported_glic_provider_;
   base::ObserverList<PersonalContextEligibilityService::Observer> observers_;
   base::ScopedObservation<signin::IdentityManager,
@@ -91,6 +104,9 @@ class PersonalContextEligibilityServiceImpl
   base::ScopedObservation<account_settings::AccountSettingService,
                           account_settings::AccountSettingService::Observer>
       account_settings_observation_{this};
+  base::ScopedObservation<GeminiConsentProvider,
+                          GeminiConsentProvider::Observer>
+      gemini_consent_provider_observation_{this};
   PrefChangeRegistrar pref_registrar_;
   bool is_initialized_ = false;
   // Cached last eligibility state.

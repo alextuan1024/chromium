@@ -348,11 +348,26 @@ void CameraDeviceDelegate::AllocateAndStart(
         FROM_HERE, "Camera is missing required sensor orientation info");
     return;
   }
+  // The sensor orientation is provided by the camera HAL process, which is
+  // not trusted. The frame rotation logic (e.g. rotation at source in
+  // StreamBufferManager::AcquireBufferForClientById()) only supports
+  // multiples of 90 degrees, so reject any other value in all build
+  // configurations.
+  const int32_t orientation = sensor_orientation[0];
+  if (orientation < 0 || orientation >= 360 || orientation % 90 != 0) {
+    device_context_->SetErrorState(
+        media::VideoCaptureError::
+            kCrosHalV3DeviceDelegateMissingSensorOrientationInfo,
+        FROM_HERE,
+        base::StrCat({"Camera reported an invalid sensor orientation: ",
+                      base::NumberToString(orientation)}));
+    return;
+  }
   auto rect = GetMetadataEntryAsSpan<int32_t>(
       static_metadata_,
       cros::mojom::CameraMetadataTag::ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
   active_array_size_ = gfx::Rect(rect[0], rect[1], rect[2], rect[3]);
-  device_context_->SetSensorOrientation(sensor_orientation[0]);
+  device_context_->SetSensorOrientation(orientation);
 
   // |device_ops_| is bound after the BindNewPipeAndPassReceiver call.
   camera_hal_delegate_->OpenDevice(
@@ -372,6 +387,16 @@ void CameraDeviceDelegate::StopAndDeAllocate(
   CameraAppDeviceBridgeImpl::GetInstance()->SetDeviceInUse(
       device_descriptor_.device_id, false);
 
+  // Clear the CameraAppDevice's pointer to `device_context_` on every stop
+  // path, including the early returns below. The context may be destroyed by
+  // its owner once this returns.
+  auto camera_app_device =
+      CameraAppDeviceBridgeImpl::GetInstance()->GetWeakCameraAppDevice(
+          device_descriptor_.device_id);
+  if (camera_app_device) {
+    camera_app_device->SetCameraDeviceContext(nullptr);
+  }
+
   if (!device_context_ ||
       device_context_->GetState() == CameraDeviceContext::State::kStopped ||
       (device_context_->GetState() == CameraDeviceContext::State::kError &&
@@ -386,13 +411,6 @@ void CameraDeviceDelegate::StopAndDeAllocate(
   // StopAndDeAllocate may be called at any state except
   // CameraDeviceContext::State::kStopping.
   DCHECK_NE(device_context_->GetState(), CameraDeviceContext::State::kStopping);
-
-  auto camera_app_device =
-      CameraAppDeviceBridgeImpl::GetInstance()->GetWeakCameraAppDevice(
-          device_descriptor_.device_id);
-  if (camera_app_device) {
-    camera_app_device->SetCameraDeviceContext(nullptr);
-  }
 
   device_close_callback_ = std::move(device_close_callback);
   device_context_->SetState(CameraDeviceContext::State::kStopping);

@@ -19,7 +19,9 @@ import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.app.tabmodel.AsyncTabParamsManagerSingleton;
 import org.chromium.chrome.browser.crash.ChromePureJavaExceptionReporter;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tabmodel.AsyncTabParams;
 import org.chromium.chrome.browser.tabmodel.MultiTabMetadata;
 import org.chromium.chrome.browser.tabmodel.TabReparentingParams;
 import org.chromium.ui.base.WindowAndroid;
@@ -127,7 +129,8 @@ public class ReparentingTabsTask {
                                     tab,
                                     /* sourceSelector= */ null,
                                     /* shouldReload= */ false,
-                                    finalizeCallback));
+                                    finalizeCallback,
+                                    /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN));
             ReparentingTask.from(tab).detach();
         }
 
@@ -135,7 +138,7 @@ public class ReparentingTabsTask {
             intent.putExtra(
                     Browser.EXTRA_APPLICATION_ID,
                     ContextUtils.getApplicationContext().getPackageName());
-            intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
+            intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
         }
 
         IntentHandler.setMultiTabMetadata(intent, MultiTabMetadata.create(mTabs));

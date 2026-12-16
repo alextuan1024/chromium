@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "base/callback_list.h"
+#include "base/containers/circular_deque.h"
 #include "base/containers/flat_map.h"
 #include "base/containers/flat_set.h"
 #include "base/functional/callback.h"
@@ -29,7 +30,6 @@
 #include "base/process/kill.h"
 #include "base/scoped_observation_traits.h"
 #include "base/time/time.h"
-#include "base/timer/timer.h"
 #include "base/types/pass_key.h"
 #include "build/build_config.h"
 #include "cc/mojom/render_frame_metadata.mojom.h"
@@ -77,6 +77,7 @@
 #include "ui/base/ime/text_input_type.h"
 #include "ui/base/mojom/menu_source_type.mojom-forward.h"
 #include "ui/gfx/geometry/point_f.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/latency/latency_info.h"
 #include "url/origin.h"
@@ -252,6 +253,16 @@ class CONTENT_EXPORT RenderWidgetHostImpl
       std::optional<GlobalRenderFrameHostId> id) {
     popup_creator_frame_id_ = id;
   }
+  const std::optional<gfx::Rect>& popup_anchor_rect() const {
+    return popup_anchor_rect_;
+  }
+  void set_popup_anchor_rect(const gfx::Rect& anchor_rect) {
+    popup_anchor_rect_ = anchor_rect;
+  }
+  bool is_self_owned() const { return self_owned_; }
+  bool is_waiting_for_screen_rects_ack_for_testing() const {
+    return waiting_for_screen_rects_ack_;
+  }
   void UpdateTextDirection(base::i18n::TextDirection direction) override;
   void NotifyTextDirection() override;
   void SetExternallySourcedComposition(
@@ -350,6 +361,7 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   void DragSourceSystemDragEnded() override;
   void FilterDropData(DropData* drop_data) override;
   void SetCursor(const ui::Cursor& cursor) override;
+  void SetBrowserCursor(const ui::Cursor& cursor) override;
   void ShowContextMenuAtPoint(
       const gfx::Point& point,
       const ui::mojom::MenuSourceType source_type) override;
@@ -838,7 +850,8 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   // Called from a RenderFrameHost when the text selection has changed.
   void SelectionChanged(const std::u16string& text,
                         uint32_t offset,
-                        const gfx::Range& range);
+                        const gfx::Range& range,
+                        bool set_by_script);
 
   bool renderer_initialized() const { return renderer_widget_created_; }
 
@@ -892,6 +905,9 @@ class CONTENT_EXPORT RenderWidgetHostImpl
       ) override;
   bool IsAutoscrollInProgress() override;
   void OnAutoscrollTargetResolved(bool success);
+  // Ends the autoscroll of this widget and tells its renderer to leave middle
+  // click autoscroll. For an autoscroll that the browser ends itself.
+  void CancelAutoscroll();
   void SetMouseCapture(bool capture) override;
   void SetAutoscrollSelectionActiveInMainFrame(
       bool autoscroll_selection) override;
@@ -972,6 +988,11 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   // true; otherwise, it returns false. See
   // `AddExpectedUserActivationNotification()`.
   bool RemoveExpectedUserActivationNotificationIfAvailable();
+
+  // Adds an expected user activation notification for tests that inject
+  // synthetic input directly into the renderer, bypassing browser-side input
+  // routing (e.g., `EventSender` in web tests).
+  void AddExpectedUserActivationNotificationForTesting();
 
   const mojo::AssociatedRemote<blink::mojom::FrameWidget>&
   GetAssociatedFrameWidget();
@@ -1185,6 +1206,8 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
                            DoNotAcceptPopupBoundsUntilScreenRectsAcked);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                           DoNotAcceptPopupBoundsWhileWaitingForInit);
+  FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
                            DontPostponeInputEventAckTimeout);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest, PopupBoundsAreClamped);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest, RendererExitedNoDrag);
@@ -1205,7 +1228,11 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest, EventDispatchPostDetach);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest, InputEventRWHLatencyComponent);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
-                           ExpectedUserActivationNotification);
+                           ExpectedUserActivationNotificationExpiry);
+  FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                           ExpectedUserActivationNotificationQueueLimit);
+  FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                           ExpectedUserActivationNotificationHistograms);
   FRIEND_TEST_ALL_PREFIXES(DevToolsAgentHostImplTest,
                            NoUnresponsiveDialogInInspectedContents);
   FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostViewMacTest,
@@ -1276,6 +1303,23 @@ class CONTENT_EXPORT RenderWidgetHostImpl
       blink::mojom::IntrinsicSizingInfoPtr sizing_info) override;
   void AutoscrollStart(const gfx::PointF& position) override;
   void AutoscrollFling(const gfx::Vector2dF& velocity) override;
+
+  // Tells the renderer to leave middle click autoscroll. The renderer does not
+  // know otherwise that the browser ended its autoscroll or did not accept it,
+  // and it would stay in autoscroll until its next mouse press.
+  void StopMiddleClickAutoscrollInRenderer();
+
+  // Stops autoscroll on the input event router (tab-wide when `tab_wide` is
+  // true, or scoped to `GetView()` otherwise) and cancels any active or
+  // pending autoscroll on `this` (for the unlocked root-view fallback). Returns
+  // false if `this` was synchronously destroyed.
+  [[nodiscard]] bool StopAutoscrollAndCancelIfNeeded(bool tab_wide);
+
+  // Stops autoscroll when `is_key_down` is true. When
+  // `cancel_unlocked_fallback` is true (e.g., when the keydown is consumed by
+  // the browser instead of forwarded), also cancels any unlocked root-view
+  // fallback on `this`.
+  void StopAutoscrollOnKeyDown(bool is_key_down, bool cancel_unlocked_fallback);
 
   // When the RenderWidget is destroyed and recreated, this resets states in the
   // browser to match the clean start for the renderer side.
@@ -1393,17 +1437,19 @@ class CONTENT_EXPORT RenderWidgetHostImpl
 
   void UpdateFullscreenGrantCount();
 
-  // Adds one to `expected_user_activation_notifications_` when forwarding
-  // selected input events, and also sets a timer that allows a renderer to
-  // "claim" the expected activation notification within a limited time
-  // (`kUserActivationVerificationTimeout`).
+  // Adds an expected user activation notification to
+  // `expected_user_activation_notifications_` when forwarding selected input
+  // events, allowing a renderer to "claim" the expected activation notification
+  // within a limited time
+  // (`ExpectedUserActivationNotificationQueue::kVerificationTimeout`).
   //
   // This deliberately tracks the earliest event in a touch sequence (to be
   // precise, touch start instead of touch end as per the user activation spec)
   // to support long-press and also a legacy notification call from a
   // gesture-tap-down handler. This would cause a false notification rejection
   // after a very-long press lasting beyond
-  // `kUserActivationVerificationTimeout`, which is a corner case we can ignore.
+  // `ExpectedUserActivationNotificationQueue::kVerificationTimeout`, which is a
+  // corner case we can ignore.
   //
   // Because of the above, we need to call this even for the events that are not
   // dispatched to the renderer. The browser may not dispatch the earliest event
@@ -1418,9 +1464,10 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   // are included there, this is incompatible with the web exposed user
   // activation state here.
   void AddExpectedUserActivationNotification(const blink::WebInputEvent& event);
+  void AddExpectedUserActivationNotificationInternal();
 
   // Clears `expected_user_activation_notifications_`. This is called after
-  // navigations or timeouts.
+  // navigations.
   void ClearExpectedUserActivationNotifications();
 
   raw_ptr<FrameTree> frame_tree_;
@@ -1622,6 +1669,10 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   // This is true if the renderer is currently unresponsive.
   bool is_unresponsive_ = false;
 
+  // True while an Escape keydown sent with an active unbounded surface waits
+  // for its ack (see `OnKeyboardEventAck()` and `RendererIsUnresponsive()`).
+  bool unbounded_surface_escape_ack_pending_ = false;
+
   // Set when we update the text direction of the selected input element.
   bool text_direction_updated_ = false;
   base::i18n::TextDirection text_direction_ = base::i18n::LEFT_TO_RIGHT;
@@ -1802,20 +1853,56 @@ class CONTENT_EXPORT RenderWidgetHostImpl
   std::optional<InitialFrameSinkPipes> initial_frame_sink_pipes_;
 
   std::optional<GlobalRenderFrameHostId> popup_creator_frame_id_;
+  // Constrained screen-space anchor rect captured in `ShowCreatedWidget()`,
+  // matching `RenderWidgetHostViewAura::popup_anchor_rect_`.
+  std::optional<gfx::Rect> popup_anchor_rect_;
 
-  // The time limit for browser verification of user activation notification
-  // signal from the renderer, counting from the latest dispatch of a relevant
-  // input event to the renderer.
-  static constexpr base::TimeDelta kUserActivationVerificationTimeout =
-      base::Seconds(30);
+  // Queue for expected user activation notification calls. Encapsulates
+  // per-entry expiry times and max capacity using a bounded circular queue.
+  class ExpectedUserActivationNotificationQueue {
+   public:
+    ExpectedUserActivationNotificationQueue();
+    ExpectedUserActivationNotificationQueue(
+        const ExpectedUserActivationNotificationQueue&) = delete;
+    ExpectedUserActivationNotificationQueue& operator=(
+        const ExpectedUserActivationNotificationQueue&) = delete;
+    ~ExpectedUserActivationNotificationQueue();
 
-  // Counter for expected user activation notification calls.
-  //
-  // TODO(https://crbug.com/577959346): Prevent unlimited accumulation of this.
-  int expected_user_activation_notifications_ = 0;
+    // Queues the expiry time for a new expected notification, evicting the
+    // oldest entry if the queue is already full.
+    void Add();
 
-  // Timer to reset `expected_user_activation_notifications_` after a delay.
-  base::OneShotTimer expected_user_activation_notification_timer_;
+    // Clears all queued expiry times.
+    void Clear();
+
+    // Removes all expired entries, then removes the oldest remaining entry and
+    // returns true if any; otherwise returns false.
+    bool RemoveIfAvailable();
+
+   private:
+    FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                             ExpectedUserActivationNotificationExpiry);
+    FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                             ExpectedUserActivationNotificationQueueLimit);
+    FRIEND_TEST_ALL_PREFIXES(RenderWidgetHostTest,
+                             ExpectedUserActivationNotificationHistograms);
+
+    // Removes all entries whose expiry time is strictly before `time`.
+    void PruneOlderEntries(base::TimeTicks time);
+
+    // The time limit for browser verification of a user activation notification
+    // signal from the renderer, counting from the dispatch of the corresponding
+    // input event to the renderer.
+    static constexpr base::TimeDelta kVerificationTimeout = base::Seconds(30);
+
+    // Maximum number of expected user activation notification expiry times kept
+    // in the queue.
+    static constexpr size_t kMaxSize = 60;
+
+    base::circular_deque<base::TimeTicks> expiry_times_;
+  };
+  ExpectedUserActivationNotificationQueue
+      expected_user_activation_notifications_;
 
   base::WeakPtrFactory<RenderWidgetHostImpl> weak_factory_{this};
 };

@@ -72,8 +72,16 @@ import java.util.Set;
  */
 @NullMarked
 public class WebappRegistry {
-    /** Observer for changes in the list of installed or pending web apps. */
+    /**
+     * Observer for changes in the list of installed or pending web apps, and for the end of the
+     * first full load of the storages.
+     */
     public interface Observer {
+        /**
+         * Called when the installed web apps (WebAPKs, or TWAs in InstalledWebappPermissionStore)
+         * or their stored data can have changed. Also called at the end of the first full load of
+         * the storages ({@link WebappRegistry#areStoragesLoaded}), even if it loaded no storage.
+         */
         void onOriginsWithInstalledAppChanged();
 
         default void onPendingAppInstallStatusChanged() {}
@@ -128,7 +136,17 @@ public class WebappRegistry {
         private static volatile WebappRegistry sInstance = new WebappRegistry();
     }
 
+    /**
+     * Whether the first full load started. Set on the thread that calls {@link #initStorages},
+     * before {@link #mStorages} is filled. Per-id warm-ups do not set it.
+     */
     private boolean mIsInitialized;
+
+    /**
+     * Whether the first full load ended. Set on the UI thread after {@link #mStorages} is filled,
+     * before observers are notified.
+     */
+    private boolean mAreStoragesLoaded;
 
     /** Maps webapp ids to storages. */
     private final Map<String, WebappDataStorage> mStorages;
@@ -194,6 +212,23 @@ public class WebappRegistry {
         Holder.sInstance = new WebappRegistry();
         getInstance().clearStoragesForTesting();
         getInstance().initStorages(null);
+    }
+
+    /** Replaces the instance with a new one that has not loaded its storages yet. */
+    static void resetWithoutLoadingForTesting() {
+        setInstanceForTests(new WebappRegistry());
+    }
+
+    /**
+     * Returns whether the first full load of the web app storages ended (see {@link
+     * #warmUpSharedPrefs}). It usually runs in deferred startup. Before it, {@link
+     * #getAppInstallStateKeyForUrl} and {@link #queryIsAppInstalledForUrl} can miss registered
+     * WebAPKs. Its end calls {@link Observer#onOriginsWithInstalledAppChanged}, also if no storage
+     * loaded.
+     */
+    public boolean areStoragesLoaded() {
+        ThreadUtils.assertOnUiThread();
+        return mAreStoragesLoaded;
     }
 
     public static void setInstanceForTests(WebappRegistry registry) {
@@ -478,15 +513,16 @@ public class WebappRegistry {
     /**
      * Returns a cache key for whether an app (WebAPK or TWA) is installed for {@code url}. It is
      * meant for callers, such as the omnibox install button, that cache the result of {@link
-     * #queryIsAppInstalledForUrl} and reuse it for URLs with the same key. It is about installed
+     * #queryIsAppInstalledForUrl} and keep it while the key stays the same. It is about installed
      * apps, not about whether the page is installable.
      *
-     * <p>URLs with equal keys get the same {@link #isAppInstalledForUrl} result, unless an app is
-     * installed or removed in a way only PackageManager knows about. The key is the origin (TWAs
-     * are verified per origin), the number of TWAs verified for the origin, and the sorted package
-     * names of registered WebAPKs whose scope contains the URL. So a registry change that can make
-     * an app installed for the URL changes its key. Makes no IPC calls. Must be called on the UI
-     * thread.
+     * <p>URLs with equal keys usually get the same {@link #isAppInstalledForUrl} result. There are
+     * two exceptions: an app that is installed or removed in a way only PackageManager knows about,
+     * and a TWA whose intent filters cover only some paths of the origin. So callers query again
+     * when the URL changes. The key is the origin (TWAs are verified per origin), the number of
+     * TWAs verified for the origin, and the sorted package names of registered WebAPKs whose scope
+     * contains the URL. So a registry change that can make an app installed for the URL changes its
+     * key. Makes no IPC calls. Must be called on the UI thread.
      *
      * <p>The TWA count is the number of delegate apps that {@link TwaValidator} checks. The key
      * does not use {@code mPermissionStore.hasOrigin()}, because WebAPK permission updates also add
@@ -564,26 +600,6 @@ public class WebappRegistry {
         Set<String> origins = WebappRegistry.getInstance().getOriginsWithInstalledApp();
         String[] originsArray = new String[origins.size()];
         return origins.toArray(originsArray);
-    }
-
-    /**
-     * Sets an Android Shared Preference bit to indicate that there are WebAPKs that need to be
-     * restored from Sync on Chrome's 2nd run.
-     */
-    @CalledByNative
-    public static void setNeedsPwaRestore(boolean needs) {
-        ChromeSharedPreferences.getInstance()
-                .writeBoolean(ChromePreferenceKeys.PWA_RESTORE_APPS_AVAILABLE, needs);
-    }
-
-    /**
-     * Gets the value of an Android Shared Preference bit which indicates whether or not there are
-     * WebAPKs that need to be restored from Sync on Chrome's 2nd run.
-     */
-    @CalledByNative
-    public static boolean getNeedsPwaRestore() {
-        return ChromeSharedPreferences.getInstance()
-                .readBoolean(ChromePreferenceKeys.PWA_RESTORE_APPS_AVAILABLE, false);
     }
 
     /**
@@ -717,9 +733,9 @@ public class WebappRegistry {
 
     /**
      * Deletes the data for all "old" web apps, as well as all WebAPKs that have been uninstalled in
-     * the last month, and removes all WebAPKs from Sync which haven't been used in the last month.
-     * "Old" web apps have not been opened by the user in the last 3 months, or have had their last
-     * used time set to 0 by the user clearing their history. Cleanup is run, at most, once a month.
+     * the last month. "Old" web apps have not been opened by the user in the last 3 months, or have
+     * had their last used time set to 0 by the user clearing their history. Cleanup is run, at
+     * most, once a month.
      *
      * @param currentTime The current time which will be checked to decide if the task should be run
      *     and if a web app should be cleaned up.
@@ -902,8 +918,10 @@ public class WebappRegistry {
         }
         if (isInitalizing) {
             WebApkUmaRecorder.recordWebApksCount(getOriginsWithWebApk().size());
+            mAreStoragesLoaded = true;
         }
-        if (!initedStorages.isEmpty()) {
+        // On the first full load, notify also if nothing loaded: observers wait for it.
+        if (!initedStorages.isEmpty() || isInitalizing) {
             notifyOriginsWithInstalledAppChanged();
         }
     }

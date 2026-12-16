@@ -348,8 +348,13 @@ class FeedNetworkImpl::NetworkFetch {
     DVLOG(1) << "Feed Request url=" << url;
     DVLOG(1) << "Feed Request headers=" << resource_request->headers.ToString();
 
-    auto simple_loader = network::SimpleURLLoader::Create(
-        std::move(resource_request), traffic_annotation);
+    const variations::SignedIn signed_in_status =
+        access_token_.empty() ? variations::SignedIn::kNo
+                              : variations::SignedIn::kYes;
+    // Feed is only enabled for regular (non-OTR) profiles.
+    auto simple_loader = variations::CreateSimpleURLLoaderWithVariationsHeader(
+        std::move(resource_request), variations::InIncognito::kNo,
+        signed_in_status, traffic_annotation);
     simple_loader->SetAllowHttpErrorResults(true);
     simple_loader->SetTimeoutDuration(kNetworkTimeout);
 
@@ -373,7 +378,6 @@ class FeedNetworkImpl::NetworkFetch {
 
     request.headers.MergeFrom(headers_);
 
-    variations::SignedIn signed_in_status = variations::SignedIn::kNo;
     if (!access_token_.empty()) {
       std::string_view token = access_token_;
       std::string token_override =
@@ -384,12 +388,7 @@ class FeedNetworkImpl::NetworkFetch {
       }
       request.headers.SetHeader(net::HttpRequestHeaders::kAuthorization,
                                 base::StrCat({"Bearer ", token}));
-      signed_in_status = variations::SignedIn::kYes;
     }
-
-    // Add X-Client-Data header with experiment IDs from field trials.
-    variations::AppendVariationsHeader(url_, variations::InIncognito::kNo,
-                                       signed_in_status, &request);
   }
 
   void OnSimpleLoaderComplete(std::optional<std::string> response) {
@@ -526,14 +525,15 @@ void FeedNetworkImpl::SendQueryRequest(
     const feedwire::Request& request,
     const AccountInfo& account_info,
     base::OnceCallback<void(QueryRequestResult)> callback) {
+  GURL url = GetFeedQueryURL(request.feed_request().feed_query().reason());
+  if (url.is_empty()) {
+    return std::move(callback).Run({});
+  }
+
   std::string binary_proto;
   request.SerializeToString(&binary_proto);
   std::string base64proto = base::Base64UrlEncode(
       binary_proto, base::Base64UrlEncodePolicy::INCLUDE_PADDING);
-
-  GURL url = GetFeedQueryURL(request.feed_request().feed_query().reason());
-  if (url.is_empty())
-    return std::move(callback).Run({});
 
   // Override url if requested from internals page.
   bool host_overridden = false;

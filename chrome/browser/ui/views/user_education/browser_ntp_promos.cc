@@ -10,10 +10,6 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/search/background/ntp_custom_background_service.h"
 #include "chrome/browser/search/background/ntp_custom_background_service_factory.h"
-#include "chrome/browser/signin/identity_manager_factory.h"
-#include "chrome/browser/signin/signin_promo_util.h"
-#include "chrome/browser/signin/signin_ui_util.h"
-#include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
@@ -26,17 +22,13 @@
 #include "chrome/browser/ui/omnibox/omnibox_everywhere_service_factory.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/side_panel/side_panel_action_callback.h"
-#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/user_education/impl/browser_user_education_context.h"
 #include "chrome/browser/user_education/ntp_promo_identifiers.h"
 #include "chrome/grit/branded_strings.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/prefs/pref_service.h"
-#include "components/signin/public/base/signin_pref_names.h"
-#include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/user_education/common/ntp_promo/ntp_promo_registry.h"
 #include "components/user_education/common/ntp_promo/ntp_promo_specification.h"
-#include "components/user_education/common/user_education_features.h"
 #include "components/user_education/common/user_education_metadata.h"
 #include "extensions/browser/extension_util.h"
 #include "extensions/common/extension_urls.h"
@@ -55,8 +47,8 @@ using ContextPtr = const user_education::UserEducationContextPtr&;
 
 Profile* GetProfile(ContextPtr context) {
   return context->AsA<BrowserUserEducationContext>()
-      ->GetBrowserView()
-      .GetProfile();
+      ->GetBrowser()
+      ->GetProfile();
 }
 
 NtpPromoSpecification::Eligibility CheckExtensionsPromoEligibility(
@@ -68,23 +60,13 @@ NtpPromoSpecification::Eligibility CheckExtensionsPromoEligibility(
 }
 
 void InvokeExtensionsPromo(ContextPtr context) {
-  std::string_view utm_source;
-  switch (user_education::features::GetNtpBrowserPromoType()) {
-    case user_education::features::NtpBrowserPromoType::kSimple:
-      utm_source = extension_urls::kNtpPromo1pUtmSource;
-      break;
-    default:
-      NOTREACHED();
-  }
+  GURL url_with_utm =
+      extension_urls::AppendUtmSource(extension_urls::GetWebstoreLaunchURL(),
+                                      extension_urls::kNtpPromo1pUtmSource);
 
-  GURL url_with_utm = extension_urls::AppendUtmSource(
-      extension_urls::GetWebstoreLaunchURL(), utm_source);
-
-  // TODO(crbug.com/443062679): Use the BrowserWindowInterface version when
-  // it becomes available.
   NavigateParams params(
-      context->AsA<BrowserUserEducationContext>()->GetBrowserView().browser(),
-      url_with_utm, ui::PAGE_TRANSITION_LINK);
+      context->AsA<BrowserUserEducationContext>()->GetBrowser(), url_with_utm,
+      ui::PAGE_TRANSITION_LINK);
   params.disposition = ui::mojom::WindowOpenDisposition::kCurrentTab;
   Navigate(&params);
 }

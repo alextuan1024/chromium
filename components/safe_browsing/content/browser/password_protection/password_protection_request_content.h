@@ -100,8 +100,7 @@ class PasswordProtectionRequestContent final
   // associated modal warning dialog.
   void ResumeDeferredNavigations();
 
-  std::set<
-      raw_ptr<PasswordProtectionCommitDeferringCondition, SetExperimental>>&
+  std::set<raw_ptr<PasswordProtectionCommitDeferringCondition>>&
   get_deferred_navigations_for_testing() {
     return deferred_navigations_;
   }
@@ -156,15 +155,16 @@ class PasswordProtectionRequestContent final
   void SetReferringAppInfo() override;
 #endif  // BUILDFLAG(IS_ANDROID)
 
-  // WebContents of the password protection event.
-  raw_ptr<content::WebContents, DanglingUntriaged> web_contents_;
+  // WebContents of the password protection event. Reset on WebContents
+  // destruction or non-timeout cancellation.
+  raw_ptr<content::WebContents> web_contents_;
 
   // Cancels the request when it is no longer valid.
   std::unique_ptr<RequestCanceler> request_canceler_;
 
   // Tracks navigations that are deferred on this request and any associated
   // modal dialog.
-  std::set<raw_ptr<PasswordProtectionCommitDeferringCondition, SetExperimental>>
+  std::set<raw_ptr<PasswordProtectionCommitDeferringCondition>>
       deferred_navigations_;
 
   // If a request is sent, this is the token returned by the WebUI.

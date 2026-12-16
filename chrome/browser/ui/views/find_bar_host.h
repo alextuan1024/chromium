@@ -7,12 +7,14 @@
 
 #include <memory>
 
+#include "base/containers/flat_set.h"
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
 #include "chrome/browser/ui/find_bar/find_bar.h"
 #include "chrome/browser/ui/find_bar/find_bar_controller.h"
 #include "chrome/browser/ui/views/find_bar_owner.h"
 #include "chrome/browser/ui/views/find_bar_view.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/views/controls/textfield/textfield.h"
@@ -118,6 +120,7 @@ class FindBarHost : public FindBar,
 
   // views::WidgetDelegate:
   std::u16string GetAccessibleWindowTitle() const override;
+  void WindowClosing() override;
 
   FindBarView* GetFindBarViewForTesting();
 
@@ -196,15 +199,17 @@ class FindBarHost : public FindBar,
   void AnimationProgressed(const gfx::Animation* animation) override;
   void AnimationEnded(const gfx::Animation* animation) override;
 
+  // Host is the Widget implementation that is created and maintained by the
+  // find bar. It contains the find bar view. Declared before `view_` and
+  // `animation_` so `view_` is cleared before `host_` destroys its view
+  // hierarchy.
+  std::unique_ptr<views::Widget> host_;
+
   // Our view, which is responsible for drawing the UI.
-  raw_ptr<FindBarView, DanglingUntriaged> view_ = nullptr;
+  raw_ptr<FindBarView> view_ = nullptr;
 
   // The animation class to use when opening the FindBar widget.
   std::unique_ptr<gfx::SlideAnimation> animation_;
-
-  // Host is the Widget implementation that is created and maintained by the
-  // find bar. It contains the find bar view.
-  std::unique_ptr<views::Widget> host_;
 
   // A pointer back to the owning controller.
   raw_ptr<FindBarController> find_bar_controller_ = nullptr;
@@ -217,10 +222,10 @@ class FindBarHost : public FindBar,
   bool is_visible_ = false;
 
   // The FindBarOwner that created us.
-  const raw_ptr<FindBarOwner, DanglingUntriaged> find_bar_owner_;
+  const raw_ptr<FindBarOwner> find_bar_owner_;
 
   // The focus manager we register with to keep track of focus changes.
-  raw_ptr<views::FocusManager, DanglingUntriaged> focus_manager_ = nullptr;
+  raw_ptr<views::FocusManager> focus_manager_ = nullptr;
 
   // True if the accelerator target for Esc key is registered.
   bool esc_accel_target_registered_ = false;
@@ -229,6 +234,9 @@ class FindBarHost : public FindBar,
   // or any of its children. Used to restore focus once the FindBarHost's view
   // is closed.
   std::unique_ptr<views::ExternalFocusTracker> focus_tracker_;
+
+  // Keys whose presses were forwarded to the renderer and not yet released.
+  base::flat_set<ui::KeyboardCode> forwarded_key_presses_;
 
   // Observation over the host's FocusManager.
   base::ScopedObservation<views::FocusManager, views::FocusChangeListener>

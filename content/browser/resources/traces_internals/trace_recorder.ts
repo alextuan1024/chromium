@@ -12,7 +12,7 @@ import '//resources/cr_elements/cr_slider/cr_slider.js';
 
 import type {CrSliderElement} from '//resources/cr_elements/cr_slider/cr_slider.js';
 import type {CrToastElement} from '//resources/cr_elements/cr_toast/cr_toast.js';
-import {assert} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import {CrRouter} from '//resources/js/cr_router.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {BigBuffer} from '//resources/mojo/mojo/public/mojom/base/big_buffer.mojom-webui.js';
@@ -28,7 +28,7 @@ import type {EtwConfig} from './perfetto_config.js';
 import {getCss} from './trace_recorder.css.js';
 import {getHtml} from './trace_recorder.html.js';
 import {downloadTraceData} from './trace_util.js';
-import {browserProxyFactory} from './traces_internals.mojom-webui.js';
+import {getTracesBrowserProxy, isRemoteDevToolsConnected} from './traces_browser_proxy.js';
 import type {BrowserProxy, TraceCategory} from './traces_internals.mojom-webui.js';
 
 enum TracingState {
@@ -78,11 +78,10 @@ const HEAP_SAMPLING_INTERVAL_TICKS: number[] = [
 ];
 
 function findClosestTickIndex(ticks: number[], value: number): number {
-  return ticks.reduce(
-      (bestIdx, tick, i) =>
-          Math.abs(tick - value) < Math.abs(ticks[bestIdx]! - value) ? i :
-                                                                       bestIdx,
-      0);
+  return ticks.reduce((bestIdx, tick, i) => {
+    return Math.abs(tick - value) < Math.abs(ticks[bestIdx]! - value) ? i :
+                                                                        bestIdx;
+  }, 0);
 }
 
 export class TraceRecorderElement extends CrLitElement {
@@ -137,7 +136,7 @@ export class TraceRecorderElement extends CrLitElement {
     };
   }
 
-  private browserProxy_: BrowserProxy = browserProxyFactory.getInstance();
+  private browserProxy_: BrowserProxy = getTracesBrowserProxy();
 
   // Bound method for router events
   private boundLoadConfigFromUrl_ = this.loadConfigFromUrl_.bind(this);
@@ -252,6 +251,10 @@ export class TraceRecorderElement extends CrLitElement {
     return this.tracingState === TracingState.RECORDING;
   }
 
+  protected isCloneEnabled(): boolean {
+    return this.isRecording() && !isRemoteDevToolsConnected();
+  }
+
   protected getStatusClass(): string {
     switch (this.tracingState) {
       case TracingState.IDLE:
@@ -263,7 +266,7 @@ export class TraceRecorderElement extends CrLitElement {
       case TracingState.STOPPING:
         return 'status-stopping';
       default:
-        return '';
+        assertNotReachedCase(this.tracingState);
     }
   }
 
@@ -655,9 +658,10 @@ export class TraceRecorderElement extends CrLitElement {
 
     // Sort the unique categories and assign them.
     const disabledPrefix = 'disabled-by-default-';
-    this.trackEventCategories = categories.sort(
-        (a, b) => a.name.replace(disabledPrefix, '')
-                      .localeCompare(b.name.replace(disabledPrefix, '')));
+    this.trackEventCategories = categories.sort((a, b) => {
+      return a.name.replace(disabledPrefix, '')
+          .localeCompare(b.name.replace(disabledPrefix, ''));
+    });
 
     // Extract unique tags using flatMap and a Set.
     this.trackEventTags =
@@ -697,26 +701,6 @@ export class TraceRecorderElement extends CrLitElement {
       },
     ];
     // </if>
-  }
-
-  // Decodes a Base64 string into a Uint8Array.
-  private base64ToUint8Array_(base64String: string): Uint8Array {
-    const binaryString = atob(base64String);
-    const len = binaryString.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    return bytes;
-  }
-
-  // Encode from Uint8Array into a Base64 string.
-  private uint8ArrayToBase64_(bytes: Uint8Array): string {
-    let binary = '';
-    for (const byte of bytes) {
-      binary += String.fromCharCode(byte);
-    }
-    return btoa(binary);
   }
 
   private serializeTraceConfigToBigBuffer_(): BigBuffer|undefined {
@@ -766,7 +750,7 @@ export class TraceRecorderElement extends CrLitElement {
     }
 
     this.encodedConfigString = newConfig;
-    const serializedConfig = this.base64ToUint8Array_(newConfig);
+    const serializedConfig = Uint8Array.fromBase64(newConfig);
 
     if (serializedConfig.length === 0) {
       this.initializeDefaultConfig_();
@@ -821,7 +805,7 @@ export class TraceRecorderElement extends CrLitElement {
       const writer = TraceConfig.encode(this.traceConfig);
 
       // Convert to Base64 and update the URL
-      const newEncodedConfigString = this.uint8ArrayToBase64_(writer.finish());
+      const newEncodedConfigString = writer.finish().toBase64();
       if (this.encodedConfigString === newEncodedConfigString) {
         return;
       }
@@ -899,9 +883,10 @@ export class TraceRecorderElement extends CrLitElement {
     if (!this.traceConfig?.dataSources) {
       return;
     }
-    this.traceConfig.dataSources = this.traceConfig.dataSources.filter(
-        ds => ds.config?.name !== name &&
-            (!fieldKey || ds.config?.[fieldKey] === undefined));
+    this.traceConfig.dataSources = this.traceConfig.dataSources.filter(ds => {
+      return ds.config?.name !== name &&
+          (!fieldKey || ds.config?.[fieldKey] === undefined);
+    });
   }
 
   private getOrInitDataSourceConfig_<K extends keyof DataSourceConfig>(

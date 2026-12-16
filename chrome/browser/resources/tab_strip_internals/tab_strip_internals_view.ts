@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import {assert} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 
 import type {ModelNode} from './tab_strip_internals_adapter.js';
 import type {TabStripInternalsViewModel, ViewModelObserver} from './tab_strip_internals_viewmodel.js';
@@ -64,8 +64,7 @@ export class TabStripInternalsView implements ViewModelObserver {
         return;
 
       default:
-        console.warn('Unhandled ViewModelChange:', change);
-        return;
+        assertNotReachedCase(change);
     }
   }
 
@@ -341,7 +340,7 @@ export class TabStripInternalsView implements ViewModelObserver {
           this.safeStringify_(node.value ?? null));
       this.showToast_('JSON copied');
     } catch (e) {
-      const msg = `Failed to copy JSON to clipboard`;
+      const msg = 'Failed to copy JSON to clipboard';
       console.error(`${msg}:`, e);
       this.showToast_(msg);
     }

@@ -250,18 +250,33 @@ CredentialProviderService::CredentialProviderService(
 CredentialProviderService::~CredentialProviderService() {}
 
 void CredentialProviderService::Shutdown() {
-  profile_password_store_->RemoveObserver(this);
+  saving_passwords_enabled_.Destroy();
+  saving_passkeys_enabled_.Destroy();
+  automatic_passkey_upgrades_enabled_.Destroy();
+  affiliated_helper_.reset();
+  if (profile_password_store_) {
+    profile_password_store_->RemoveObserver(this);
+    profile_password_store_.reset();
+  }
   if (account_password_store_) {
     account_password_store_->RemoveObserver(this);
+    account_password_store_.reset();
   }
   if (passkey_model_) {
     passkey_model_->RemoveObserver(this);
+    passkey_model_ = nullptr;
   }
-  identity_manager_->RemoveObserver(this);
+  if (identity_manager_) {
+    identity_manager_->RemoveObserver(this);
+    identity_manager_ = nullptr;
+  }
   if (sync_service_) {
     sync_service_->RemoveObserver(this);
     sync_service_ = nullptr;
   }
+  favicon_loader_ = nullptr;
+  local_state_ = nullptr;
+  weak_ptr_factory_.InvalidateWeakPtrs();
 }
 
 void CredentialProviderService::OnLoginsChanged(
@@ -373,6 +388,8 @@ void CredentialProviderService::SyncStore() {
       base::BindOnce(&CredentialProviderService::CompleteSync,
                      weak_ptr_factory_.GetWeakPtr()));
 
+  // Pass `account_credential_store_` first so account credentials take
+  // precedence over duplicate `profile_credential_store_` entries.
   credential_store_util::ReadFromMultipleCredentialStoresAsync(
       @[ account_credential_store_, profile_credential_store_ ],
       std::move(update_store_on_current_thread));
@@ -386,7 +403,7 @@ void CredentialProviderService::CompleteSync(
 
   [dual_credential_store_ removeAllCredentials];
   for (id<Credential> credential in credentials) {
-    [dual_credential_store_ addCredential:credential];
+    [dual_credential_store_ addOrUpdateCredential:credential];
   }
   [dual_credential_store_ saveDataWithCompletion:nil];
   SyncASIdentityStore(credentials);
@@ -444,7 +461,7 @@ void CredentialProviderService::AddCredentialsLegacy(
                        favicon:favicon_key
                           gaia:gaia];
       DCHECK(credential);
-      [store addCredential:credential];
+      [store addOrUpdateCredential:credential];
     }
   }
 
@@ -473,7 +490,7 @@ void CredentialProviderService::AddCredentialsRefactored(
                        favicon:favicon_key
                           gaia:gaia];
       DCHECK(credential);
-      [store addCredential:credential];
+      [store addOrUpdateCredential:credential];
     }
   }
 
@@ -551,7 +568,7 @@ void CredentialProviderService::AddCredentials(
                                                  gaia:gaia
                                               passkey:passkey];
     DCHECK(credential);
-    [store addCredential:credential];
+    [store addOrUpdateCredential:credential];
   }
 }
 
@@ -651,7 +668,8 @@ void CredentialProviderService::UpdatePasskeyLargeBlobSetting() {
       base::FeatureList::IsEnabled(kCredentialProviderPasskeyLargeBlob);
   [app_group::GetGroupUserDefaults()
       setObject:[NSNumber numberWithBool:is_enabled]
-         forKey:AppGroupUserDefaulsCredentialProviderPasskeyLargeBlobEnabled()];
+         forKey:
+             AppGroupUserDefaultsCredentialProviderPasskeyLargeBlobEnabled()];
 }
 
 void CredentialProviderService::OnGetPasswordStoreResultsOrErrorFrom(

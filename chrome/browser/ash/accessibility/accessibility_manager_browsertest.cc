@@ -24,6 +24,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "chrome/browser/ash/accessibility/accessibility_test_utils.h"
+#include "chrome/browser/ash/accessibility/chromevox_panel.h"
 #include "chrome/browser/ash/accessibility/dictation_test_utils.h"
 #include "chrome/browser/ash/accessibility/magnification_manager.h"
 #include "chrome/browser/ash/login/session/user_session_manager.h"
@@ -75,6 +76,7 @@
 #include "ui/gfx/scoped_animation_duration_scale_mode.h"
 #include "ui/message_center/message_center.h"
 #include "ui/views/controls/webview/webview.h"
+#include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_utils.h"
 
 namespace ash {
@@ -979,9 +981,20 @@ IN_PROC_BROWSER_TEST_F(AccessibilityManagerTest, ChromeVoxPanel) {
 
   ASSERT_TRUE(IsSpokenFeedbackEnabled());
   ASSERT_TRUE(IsChromeVoxPanelActive());
-  // Switch profiles. The panel should not be recreated.
+  // Switch profiles. The panel should be recreated.
   PostSwitchChromeVoxProfile();
   ASSERT_TRUE(IsChromeVoxPanelActive());
+
+  // Destroying the panel's widget externally must drop the manager's reference
+  // to the panel.
+  GetChromeVoxPanel()->GetWidget()->CloseNow();
+  EXPECT_FALSE(IsChromeVoxPanelActive());
+
+  // Recreate the panel so disabling spoken feedback also exercises the async
+  // close path.
+  PostSwitchChromeVoxProfile();
+  ASSERT_TRUE(IsChromeVoxPanelActive());
+
   SetSpokenFeedbackEnabled(false);
   ASSERT_FALSE(IsSpokenFeedbackEnabled());
   ASSERT_FALSE(IsChromeVoxPanelActive());

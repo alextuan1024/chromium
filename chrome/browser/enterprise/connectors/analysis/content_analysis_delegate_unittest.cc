@@ -54,6 +54,7 @@
 #include "components/safe_browsing/core/common/features.h"
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "content/public/browser/clipboard_types.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/browser_test_utils.h"
@@ -64,6 +65,9 @@
 #include "services/network/public/mojom/referrer_policy.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/mojom/loader/referrer.mojom.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "ui/base/clipboard/clipboard_format_type.h"
 
 #if BUILDFLAG(ENTERPRISE_LOCAL_CONTENT_ANALYSIS)
 #include "chrome/browser/enterprise/connectors/test/fake_content_analysis_sdk_manager.h"  // nogncheck
@@ -174,17 +178,21 @@ class ScopedSetDMToken {
 class BaseTest : public testing::Test {
  public:
   BaseTest() : profile_manager_(TestingBrowserProcess::GetGlobal()) {
-    EXPECT_TRUE(profile_manager_.SetUp());
-    profile_ = profile_manager_.CreateTestingProfile("test-user");
-    ContentAnalysisDelegate::DisableUIForTesting();
     scoped_feature_list_.InitWithFeatures(
         /*enabled_features=*/
         {
             safe_browsing::kEnhancedFieldsForSecOps,
             kEnterpriseIframeDlpRulesSupport,
             kDlpScanPastedImages,
+#if BUILDFLAG(IS_ANDROID)
+            kEnableBulkDataEntryAndroid,
+            kEnableFileAttachedEnterpriseScanOnClank,
+#endif
         },
         /*disabled_features=*/{});
+    EXPECT_TRUE(profile_manager_.SetUp());
+    profile_ = profile_manager_.CreateTestingProfile("test-user");
+    ContentAnalysisDelegate::DisableUIForTesting();
   }
 
   void ScanUpload(
@@ -690,7 +698,8 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringDataAndReportSuccess) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -724,7 +733,8 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringDataAndReportSuccess_Actor) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   bool called = false;
   ScanUpload(
@@ -746,14 +756,54 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringDataAndReportSuccess_Actor) {
   EXPECT_TRUE(called);
 }
 
+#if !BUILDFLAG(IS_ANDROID)
+TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringDataAndReportSuccess_Copy) {
+  base::HistogramTester histogram_tester;
+
+  enterprise_connectors::test::SetAnalysisConnector(
+      profile_->GetPrefs(), DATA_COPIED, kBlockingScansForDlp);
+
+  GURL url(kTestUrl);
+  ContentAnalysisDelegate::Data data;
+  ASSERT_TRUE(
+      ContentAnalysisDelegate::IsEnabled(profile(), url, &data, DATA_COPIED));
+
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+
+  bool called = false;
+  ScanUpload(contents(), std::move(data),
+             base::BindOnce(
+                 [](bool* called, const ContentAnalysisDelegate::Data& data,
+                    ContentAnalysisDelegate::Result& result) {
+                   ASSERT_EQ(1u, result.text_results.size());
+                   EXPECT_TRUE(result.text_results[0]);
+                   *called = true;
+                 },
+                 &called),
+             DeepScanAccessPoint::COPY);
+  RunUntilDone();
+  EXPECT_EQ(1,
+            test::FakeContentAnalysisDelegate::GetTotalAnalysisRequestsCount());
+
+  histogram_tester.ExpectTotalCount("Enterprise.DataCopied.DataSize", 1);
+  histogram_tester.ExpectTotalCount("Enterprise.OnBulkDataEntry.DataSize", 0);
+  histogram_tester.ExpectTotalCount(
+      "Enterprise.ContentAnalysis.Copy.Success.Duration", 1);
+  EXPECT_TRUE(called);
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
+
 TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringData2) {
   GURL url(kTestUrl);
   ContentAnalysisDelegate::Data data;
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -783,8 +833,10 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringData3) {
 
   // Because the strings are small, they are exempt from scanning and will be
   // allowed even when a negative verdict is mocked.
-  data.text.emplace_back(small_text());
-  data.text.emplace_back(small_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         small_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         small_text());
 
   SetDLPResponse(test::FakeContentAnalysisDelegate::DlpResponse(
       ContentAnalysisResponse::Result::SUCCESS, "rule", TriggeredRule::BLOCK));
@@ -1209,7 +1261,8 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringFileData) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
   CreateFilesForTest(
       {FILE_PATH_LITERAL("foo.doc"), FILE_PATH_LITERAL("bar.doc")}, &data);
 
@@ -1242,8 +1295,10 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringFileDataNoDLP) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
   CreateFilesForTest(
       {FILE_PATH_LITERAL("foo.doc"), FILE_PATH_LITERAL("bar.doc")}, &data);
 
@@ -1278,7 +1333,7 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, ImageDataCloudScan) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.image = large_text();
+  data.image.emplace(ui::ClipboardFormatType::PngType(), large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -1307,8 +1362,10 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest,
   ContentAnalysisDelegate::Data data;
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
-  data.image = std::string(
-      data.settings.cloud_or_local_settings.max_file_size() + 1, 'a');
+  data.image.emplace(
+      ui::ClipboardFormatType::PngType(),
+      std::string(data.settings.cloud_or_local_settings.max_file_size() + 1,
+                  'a'));
 
   ScanUpload(contents(), std::move(data), base::DoNothing(),
              DeepScanAccessPoint::COPY);
@@ -1329,7 +1386,7 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, ImageDataLocalScan) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.image = large_text();
+  data.image.emplace(ui::ClipboardFormatType::PngType(), large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -1358,8 +1415,9 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, TextAndImageDataCloudScan) {
   ContentAnalysisDelegate::Data data;
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
-  data.text.emplace_back(large_text());
-  data.image = large_text();
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+  data.image.emplace(ui::ClipboardFormatType::PngType(), large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -1390,8 +1448,9 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, TextAndImageDataLocalScan) {
   ContentAnalysisDelegate::Data data;
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
-  data.text.emplace_back(large_text());
-  data.image = large_text();
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+  data.image.emplace(ui::ClipboardFormatType::PngType(), large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -1418,8 +1477,10 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringFileDataFailedDLP) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   SetDLPResponse(test::FakeContentAnalysisDelegate::DlpResponse(
       ContentAnalysisResponse::Result::SUCCESS, "rule", TriggeredRule::BLOCK));
@@ -1450,7 +1511,8 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, StringFileDataPartialSuccess) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
   CreateFilesForTest({FILE_PATH_LITERAL("foo.doc"),
                       FILE_PATH_LITERAL("foo_fail_malware_1.doc"),
                       FILE_PATH_LITERAL("foo_fail_malware_2.doc"),
@@ -1516,7 +1578,7 @@ TEST_F(ContentAnalysisDelegateAuditOnlyTest, NoDelay) {
   ASSERT_TRUE(
       ContentAnalysisDelegate::IsEnabled(profile(), url, &data, FILE_ATTACHED));
 
-  data.text.emplace_back("dlp_text");
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(), "dlp_text");
   CreateFilesForTest({FILE_PATH_LITERAL("foo_fail_malware_0.doc"),
                       FILE_PATH_LITERAL("foo_fail_malware_1.doc"),
                       FILE_PATH_LITERAL("foo_fail_malware_2.doc"),
@@ -1787,7 +1849,8 @@ TEST_F(ContentAnalysisDelegateWithLocalClient, StringDataWithValidClient) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
   sdk_manager_.SetCreateClientAbility(true);
 
   bool called = false;
@@ -1819,7 +1882,8 @@ TEST_F(ContentAnalysisDelegateWithLocalClient, FailOpen) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -1851,7 +1915,8 @@ TEST_F(ContentAnalysisDelegateWithLocalClient, FailClosed) {
   ASSERT_TRUE(ContentAnalysisDelegate::IsEnabled(profile(), url, &data,
                                                  BULK_DATA_ENTRY));
 
-  data.text.emplace_back(large_text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                         large_text());
 
   bool called = false;
   ScanUpload(contents(), std::move(data),
@@ -2157,5 +2222,64 @@ TEST_F(ContentAnalysisDelegateFrameUrlChainTest,
   EXPECT_EQ(untrusted_frame_url.spec(), frame_urls[0]);
 }
 #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS)
+
+TEST(ContentAnalysisDelegateDataTest, AddClipboardDataTagsTextFormats) {
+  content::ClipboardPasteData clipboard_paste_data;
+  clipboard_paste_data.text = u"text";
+  clipboard_paste_data.html = u"<b>html</b>";
+  clipboard_paste_data.rtf = "{\\rtf1 rtf}";
+  clipboard_paste_data.custom_data[u"custom/type"] = u"custom";
+
+  ContentAnalysisDelegate::Data data;
+  data.AddClipboardData(clipboard_paste_data);
+
+  EXPECT_EQ(data.text,
+            (std::vector<ContentAnalysisData::FormattedData>{
+                {ui::ClipboardFormatType::PlainTextType(), "text"},
+                {ui::ClipboardFormatType::HtmlType(), "<b>html</b>"},
+                {ui::ClipboardFormatType::RtfType(), "{\\rtf1 rtf}"},
+                {ui::ClipboardFormatType::DataTransferCustomType(), "custom"},
+            }));
+  EXPECT_FALSE(data.image);
+}
+
+TEST(ContentAnalysisDelegateDataTest, AddClipboardDataTagsSvgImage) {
+  content::ClipboardPasteData clipboard_paste_data;
+  clipboard_paste_data.svg = u"<svg></svg>";
+
+  ContentAnalysisDelegate::Data data;
+  data.AddClipboardData(clipboard_paste_data);
+
+  EXPECT_TRUE(data.text.empty());
+  ASSERT_TRUE(data.image);
+  EXPECT_EQ(data.image->format_type, ui::ClipboardFormatType::SvgType());
+  EXPECT_EQ(data.image->data, "<svg></svg>");
+}
+
+TEST(ContentAnalysisDelegateDataTest, AddClipboardDataTagsPngImage) {
+  content::ClipboardPasteData clipboard_paste_data;
+  clipboard_paste_data.png = {0x89, 'P', 'N', 'G'};
+
+  ContentAnalysisDelegate::Data data;
+  data.AddClipboardData(clipboard_paste_data);
+
+  EXPECT_TRUE(data.text.empty());
+  ASSERT_TRUE(data.image);
+  EXPECT_EQ(data.image->format_type, ui::ClipboardFormatType::PngType());
+  EXPECT_EQ(data.image->data, "\x89PNG");
+}
+
+TEST(ContentAnalysisDelegateDataTest, AddClipboardDataEncodesBitmapAsPng) {
+  content::ClipboardPasteData clipboard_paste_data;
+  clipboard_paste_data.bitmap.allocN32Pixels(1, 1);
+  clipboard_paste_data.bitmap.eraseColor(SK_ColorRED);
+
+  ContentAnalysisDelegate::Data data;
+  data.AddClipboardData(clipboard_paste_data);
+
+  ASSERT_TRUE(data.image);
+  EXPECT_EQ(data.image->format_type, ui::ClipboardFormatType::PngType());
+  EXPECT_FALSE(data.image->data.empty());
+}
 
 }  // namespace enterprise_connectors

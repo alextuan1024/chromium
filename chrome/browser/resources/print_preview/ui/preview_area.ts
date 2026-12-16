@@ -7,19 +7,20 @@ import './margin_control_container.js';
 
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from 'chrome://resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {hasKeyModifiers} from 'chrome://resources/js/util.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import {DarkModeMixin} from '../dark_mode_mixin.js';
+import type {MediaSizeOption} from '../data/cdd.js';
 import {Coordinate2d} from '../data/coordinate2d.js';
 import type {Destination} from '../data/destination.js';
 import type {Margins, MarginsSetting} from '../data/margins.js';
 import {CustomMarginsOrientation, MarginsType} from '../data/margins.js';
 import type {MeasurementSystem} from '../data/measurement_system.js';
-import type {MediaSizeValue, Settings, Ticket} from '../data/model.js';
+import type {Ticket} from '../data/model.js';
 import {DuplexMode} from '../data/model.js';
 import {ScalingType} from '../data/scaling.js';
 import {Size} from '../data/size.js';
@@ -226,17 +227,20 @@ export class PrintPreviewPreviewAreaElement extends
         return this.i18nAdvanced('loading');
       case PreviewAreaState.DISPLAY_PREVIEW:
         return window.trustedTypes!.emptyHTML;
-      // <if expr="is_macosx">
       case PreviewAreaState.OPEN_IN_PREVIEW_LOADING:
       case PreviewAreaState.OPEN_IN_PREVIEW_LOADED:
+        // <if expr="is_macosx">
         return this.i18nAdvanced('openingPDFInPreview');
-      // </if>
+        // </if>
+        // <if expr="not is_macosx">
+        return window.trustedTypes!.emptyHTML;
+        // </if>
       case PreviewAreaState.ERROR:
         // The preview area is responsible for displaying all errors except
         // print failed.
         return this.getErrorMessage_();
       default:
-        return window.trustedTypes!.emptyHTML;
+        assertNotReachedCase(this.previewState);
     }
   }
 
@@ -506,8 +510,7 @@ export class PrintPreviewPreviewAreaElement extends
       return true;
     }
 
-    const customMargins =
-        this.getSettingValue('customMargins') as MarginsSetting;
+    const customMargins = this.getSettingValue('customMargins');
     return customMargins.marginTop !== undefined &&
         customMargins.marginLeft !== undefined &&
         customMargins.marginBottom !== undefined &&
@@ -535,8 +538,7 @@ export class PrintPreviewPreviewAreaElement extends
     }
 
     if (newMarginsType === MarginsType.CUSTOM) {
-      const customMargins =
-          this.getSettingValue('customMargins') as MarginsSetting;
+      const customMargins = this.getSettingValue('customMargins');
 
       // Change in custom margins values.
       if (!!lastTicket.marginsCustom &&
@@ -587,7 +589,7 @@ export class PrintPreviewPreviewAreaElement extends
     }
 
     // Media size
-    const newValue = this.getSettingValue('mediaSize') as MediaSizeValue;
+    const newValue = this.getSettingValue('mediaSize');
     if (newValue.height_microns !== lastTicket.mediaSize.height_microns ||
         newValue.width_microns !== lastTicket.mediaSize.width_microns ||
         newValue.imageable_area_left_microns !==
@@ -630,7 +632,7 @@ export class PrintPreviewPreviewAreaElement extends
   }
 
   /** @return Appropriate key for the scaling type setting. */
-  private getScalingSettingKey_(): keyof Settings {
+  private getScalingSettingKey_(): 'scalingType'|'scalingTypePdf' {
     return this.isScalingPdf_() ? 'scalingTypePdf' : 'scalingType';
   }
 
@@ -693,10 +695,9 @@ export class PrintPreviewPreviewAreaElement extends
    * @param dpiField The field in dpi to retrieve.
    * @return Field value.
    */
-  private getDpiForTicket_(dpiField: string): number {
-    const dpi = this.getSettingValue('dpi') as {[key: string]: number};
-    const value = (dpi && dpiField in dpi) ? dpi[dpiField]! : 0;
-    return value;
+  private getDpiForTicket_(dpiField: 'horizontal_dpi'|'vertical_dpi'): number {
+    const dpi = this.getSettingValue('dpi');
+    return dpi[dpiField] ?? 0;
   }
 
   /**
@@ -709,7 +710,7 @@ export class PrintPreviewPreviewAreaElement extends
     this.inFlightRequestId_++;
     const ticket: PreviewTicket = {
       pageRange: this.getSettingValue('ranges'),
-      mediaSize: this.getSettingValue('mediaSize'),
+      mediaSize: this.getSettingValue('mediaSize') as MediaSizeOption,
       landscape: this.getSettingValue('layout'),
       color: this.getColorForTicket_(),
       headerFooterEnabled: this.getSettingValue('headerFooter'),
@@ -737,7 +738,8 @@ export class PrintPreviewPreviewAreaElement extends
     };
 
     if (this.getSettingValue('margins') === MarginsType.CUSTOM) {
-      ticket.marginsCustom = this.getSettingValue('customMargins');
+      ticket.marginsCustom =
+          this.getSettingValue('customMargins') as MarginsSetting;
     }
     this.lastTicket_ = ticket;
 
@@ -762,8 +764,15 @@ export class PrintPreviewPreviewAreaElement extends
         });
       case Error.PREVIEW_FAILED:
         return this.i18nAdvanced('previewFailed');
-      default:
+      case Error.NONE:
+      case Error.INVALID_TICKET:
+      case Error.NO_DESTINATIONS:
+      case Error.PRINT_FAILED:
+      case Error.MAX_BUCKET:
+      case null:
         return window.trustedTypes!.emptyHTML;
+      default:
+        assertNotReachedCase(this.error);
     }
   }
 }

@@ -25,6 +25,8 @@
 #include "chrome/browser/ui/webui/searchbox/searchbox_interactive_test_mixin.h"
 #include "chrome/browser/ui/webui/searchbox/searchbox_test_utils.h"
 #include "chrome/browser/ui/webui/test_support/webui_interactive_test_mixin.h"
+#include "chrome/browser/user_education/user_education_service.h"
+#include "chrome/browser/user_education/user_education_service_factory.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/webui_url_constants.h"
@@ -39,7 +41,7 @@
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/prefs/pref_service.h"
 #include "components/search/ntp_features.h"
-#include "components/user_education/common/user_education_features.h"
+#include "components/user_education/common/ntp_promo/ntp_promo_registry.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/fake_speech_recognition_manager.h"
 #include "content/public/test/file_system_chooser_test_helpers.h"
@@ -204,6 +206,11 @@ std::unique_ptr<KeyedService> BuildMockAimServiceEligibilityServiceInstance(
           /*url_loader_factory=*/nullptr, /*identity_manager=*/nullptr,
           AimEligibilityService::Configuration{});
 
+  // The mock treats every URL as an AI Mode URL by default, and AI Mode pages
+  // cannot be picked in the tab picker.
+  ON_CALL(*mock_aim_eligibility_service, IsAimUrl(testing::_, testing::_))
+      .WillByDefault(testing::Return(false));
+
   auto* config = &mock_aim_eligibility_service->config();
 
   auto* image_input_config = config->add_input_type_configs();
@@ -264,7 +271,6 @@ class NtpRealboxUiTestBase
   ~NtpRealboxUiTestBase() override = default;
 
   void TearDownOnMainThread() override {
-    ui::SelectFileDialog::SetFactory(nullptr);
     SearchboxInteractiveTestMixin<
         WebUiInteractiveTestMixin<InteractiveBrowserTest>>::TearDownOnMainThread();
   }
@@ -333,8 +339,6 @@ class NtpRealboxUiTestBase
                                   base::FieldTrialParams());
     enabled_features.emplace_back(omnibox::kAimServerEligibilityEnabled,
                                   base::FieldTrialParams());
-    enabled_features.emplace_back(omnibox::kAimUsePecApi,
-                                  base::FieldTrialParams());
 
     if (compose_button_enabled) {
       enabled_features.emplace_back(ntp_composebox::kNtpComposebox,
@@ -369,7 +373,6 @@ class NtpRealboxUiScreenshotTest
     // TODO(crbug.com/452928336): Wait for a signal that the NTP's layout is
     // complete instead.
     std::vector<base::test::FeatureRef> disabled_features = {
-        user_education::features::kEnableNtpBrowserPromos,
         ntp_features::kNtpFooter,
         ntp_features::kNtpMiddleSlotPromo,
         ntp_features::kNtpLogo,
@@ -386,6 +389,15 @@ class NtpRealboxUiScreenshotTest
                                                 disabled_features);
 
     NtpRealboxUiTestBase::SetUp();
+  }
+
+  void SetUpOnMainThread() override {
+    NtpRealboxUiTestBase::SetUpOnMainThread();
+    // Clear registered NTP promos so they do not load asynchronously and
+    // cause layout shifts during screenshots.
+    UserEducationServiceFactory::GetForBrowserContext(browser()->GetProfile())
+        ->ntp_promo_registry()
+        ->ClearPromosForTesting();
   }
 
   void SetUpBrowserContextKeyedServices(
@@ -522,8 +534,12 @@ IN_PROC_BROWSER_TEST_F(NtpRealboxInteractiveTest, RealboxMultilineInputTest) {
       AddInstrumentedTab(kNtpElementId, chrome::ChromeUINewTabURLAsGURL()),
       // Wait for Realbox to render.
       WaitForElementToRender(kNtpElementId, kRealboxInput),
-      // Click on Realbox input.
+      // Click on Realbox input and wait for it to gain focus: the click may be
+      // hit tested asynchronously, so key presses could otherwise reach the
+      // page before it.
       ClickElement(kNtpElementId, kRealboxInput),
+      WaitForJsConditionAt(kNtpElementId, kRealboxInput,
+                           "(el) => el.matches(':focus')"),
       // Type 'a' into Realbox input.
       SendKeyPress(kNtpElementId, ui::VKEY_A),
       // Press Shift + Enter to add a newline.
@@ -625,9 +641,8 @@ IN_PROC_BROWSER_TEST_P(NtpRealboxUploadInteractiveTest,
   base::PathService::Get(chrome::DIR_TEST_DATA, &test_data_dir);
   base::FilePath file_path = test_data_dir.AppendASCII(GetParam().file_name);
 
-  ui::SelectFileDialog::SetFactory(
-      std::make_unique<content::FakeSelectFileDialogFactory>(
-          std::vector<base::FilePath>{file_path}));
+  content::ScopedSelectFileDialogFactory dialog_factory(
+      std::vector<base::FilePath>{file_path});
 
   RunTestSequence(
       // Open NTP.
@@ -709,8 +724,12 @@ IN_PROC_BROWSER_TEST_P(NtpRealboxSubmitInteractiveTest,
       // multiline mode and to prevent flakiness.
       // The most recently seeded result appears first in the dropdown.
       SeedSearchboxResult("aimode"), SeedSearchboxResult("a"),
-      // Type into the realbox and wait for a verbatim match to appear.
+      // Type into the realbox and wait for a verbatim match to appear. Wait
+      // for the click to focus the realbox first: the click may be hit tested
+      // asynchronously, so the key press could otherwise reach the page first.
       ClickElement(kNtpElementId, kRealboxInput),
+      WaitForJsConditionAt(kNtpElementId, kRealboxInput,
+                           "(el) => el.matches(':focus')"),
       SendKeyPress(kNtpElementId, ui::VKEY_A),
       WaitForVerbatimMatch(kNtpElementId, kRealboxMatch, "a"),
       // Click the match or press enter depending on the test parameter.
@@ -1206,8 +1225,12 @@ IN_PROC_BROWSER_TEST_F(NtpRealboxDefaultExperienceInteractiveTest,
       // Check focus is lost
       CheckJsResultAt(kNtpElementId, kRealboxInput,
                       "(el) => !el.matches(':focus')"),
-      // Click on realbox and press ‘ESC’ button
+      // Click on realbox and press ‘ESC’ button. Wait for the click to focus
+      // the realbox first: the click may be hit tested asynchronously, so
+      // the key press could otherwise reach the page before it.
       ClickElement(kNtpElementId, kRealboxInput),
+      WaitForJsConditionAt(kNtpElementId, kRealboxInput,
+                           "(el) => el.matches(':focus')"),
       SendKeyPress(kNtpElementId, ui::VKEY_ESCAPE),
       // Verify: Text inside realbox is cleared, but the focus remains.
       // Also verify that the dropdown is closed.
@@ -1264,9 +1287,8 @@ IN_PROC_BROWSER_TEST_F(NtpRealboxDefaultExperienceInteractiveTest,
   base::PathService::Get(chrome::DIR_TEST_DATA, &test_data_dir);
   base::FilePath file_path = test_data_dir.AppendASCII(kImageFileName);
 
-  ui::SelectFileDialog::SetFactory(
-      std::make_unique<content::FakeSelectFileDialogFactory>(
-          std::vector<base::FilePath>{file_path}));
+  content::ScopedSelectFileDialogFactory dialog_factory(
+      std::vector<base::FilePath>{file_path});
 
   RunTestSequence(
       // Open the New Tab Page (NTP).

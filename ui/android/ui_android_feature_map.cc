@@ -17,6 +17,7 @@ namespace {
 
 // Array of features exposed through the Java UiAndroidFeatureMap API.
 const base::Feature* const kFeaturesExposedToJava[] = {
+    &ui::kAndroidBookmarkDragExternalTargets,
     &ui::kAndroidPreserveStatusBarInsetsWhenUnfocused,
     &ui::kAndroidUnifiedKeyboardShortcuts,
     &ui::kAndroidUseCorrectDisplayWorkArea,
@@ -28,6 +29,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &ui::kCachedGestureNavMetrics,
     &ui::kCheckIntentCallerPermission,
     &ui::kCheckLocalNetworkPermissionRevokedCompat,
+    &ui::kClankStartupOptimizationsUiAndroid,
     &ui::kClipboardConfusedDeputyDefenseText,
     &ui::kClipboardConfusedDeputyDefenseImages,
     &ui::kClipboardConfusedDeputyDefenseFiles,
@@ -35,6 +37,7 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &ui::kConnectedDisplayDensityDebugLogs,
     &ui::kDisablePhotoPickerForVideoCapture,
     &ui::kDragDropRequiresUriPermissions,
+    &ui::kDropDataProviderOwnershipCheck,
     &ui::kHasContentUri,
     &ui::kMaximumWindowForGestureNavDetection,
     &ui::kPointerLockMouseDensityCompensation,

@@ -16,29 +16,32 @@
 
 #include "base/check.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/trace_event/trace_event.h"
 #include "chrome/browser/favicon/favicon_utils.h"
+#include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_browser_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/search/search.h"
 #include "chrome/browser/sessions/tab_restore_service_factory.h"
-#include "chrome/browser/signin/identity_manager_factory.h"
-#include "chrome/browser/signin/signin_ui_util.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_live_tab_context.h"
+#include "chrome/browser/ui/browser_tabrestore.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 #include "chrome/browser/ui/color/chrome_color_id.h"
-#include "chrome/browser/ui/interaction/browser_elements.h"
+#include "chrome/browser/ui/fullscreen/browser_window_fullscreen_controller.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/tab_ui_helper.h"
 #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
 #include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
 #include "chrome/browser/ui/tabs/tab_data.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_api/tab_strip_model_impl/browser_tab_strip_service_tracker.h"
@@ -49,12 +52,10 @@
 #include "chrome/browser/ui/webui/metrics_reporter/metrics_reporter.h"
 #include "chrome/browser/ui/webui/tab_search/tab_search.mojom.h"
 #include "chrome/browser/ui/webui/tab_search/tab_search_prefs.h"
+#include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
 #include "chrome/browser/ui/webui/top_chrome/webui_contents_preload_manager.h"
 #include "chrome/browser/ui/webui/util/image_util.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
-#include "chrome/browser/user_education/tutorial_identifiers.h"
-#include "chrome/browser/user_education/user_education_service.h"
-#include "chrome/browser/user_education/user_education_service_factory.h"
 #include "chrome/common/url_constants.h"
 #include "chrome/common/webui_url_constants.h"
 #include "components/browser_apis/tab_strip/aggregation/tab_strip_service_aggregator.h"
@@ -62,16 +63,12 @@
 #include "components/browser_apis/tab_strip/types/node_id.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/core/session_id.h"
-#include "components/signin/public/base/signin_metrics.h"
-#include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "components/tabs/public/split_tab_data.h"
 #include "components/tabs/public/tab_alert.h"
 #include "components/tabs/public/tab_group_tab_collection.h"
 #include "components/tabs/public/tab_interface.h"
-#include "components/user_education/common/tutorial/tutorial_identifier.h"
-#include "components/user_education/common/tutorial/tutorial_service.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
@@ -183,7 +180,7 @@ TabSearchPageHandler::TabSearchPageHandler(
       receiver_(this, std::move(receiver)),
       page_(std::move(page)),
       web_ui_(web_ui),
-      profile_(Profile::FromWebUI(web_ui_)),
+      profile_(webui::GetUserProfile(web_ui->GetWebContents())),
       webui_controller_(webui_controller),
       metrics_reporter_(metrics_reporter),
       debounce_timer_(std::make_unique<base::RetainingOneShotTimer>(
@@ -214,7 +211,11 @@ TabSearchPageHandler::TabSearchPageHandler(
   if (IsWebContentsVisible()) {
     bubble_showing_ = true;
   }
-  BrowserWindowInterfaceChanged();
+  if (tabs::TabInterface* tab =
+          webui::GetTabInterface(web_ui_->GetWebContents())) {
+    split_changed_subscription_ = tab->RegisterSplitChanged(base::BindRepeating(
+        &TabSearchPageHandler::OnSplitChanged, base::Unretained(this)));
+  }
 }
 
 TabSearchPageHandler::~TabSearchPageHandler() {
@@ -226,7 +227,7 @@ TabSearchPageHandler::~TabSearchPageHandler() {
 
 void TabSearchPageHandler::CloseTab(int32_t tab_id) {
   tabs::TabInterface* const tab = GetTabInterface(tab_id);
-  if (!tab) {
+  if (!tab || IsLockedFullscreen(tab)) {
     return;
   }
 
@@ -260,13 +261,16 @@ void TabSearchPageHandler::CloseTab(int32_t tab_id) {
 }
 
 void TabSearchPageHandler::CloseTabs(const std::vector<int32_t>& tab_ids) {
+  if (IsLockedFullscreen()) {
+    return;
+  }
   std::vector<tabs_api::NodeId> nodes;
   std::optional<split_tabs::SplitTabId> split_id;
   tabs::TabInterface* valid_tab = nullptr;
 
   for (int32_t tab_id : tab_ids) {
     tabs::TabInterface* const tab = GetTabInterface(tab_id);
-    if (!tab) {
+    if (!tab || IsLockedFullscreen(tab)) {
       continue;
     }
 
@@ -296,25 +300,27 @@ void TabSearchPageHandler::CloseTabs(const std::vector<int32_t>& tab_ids) {
     organizer_controller->IncrementNumTabsClosed(nodes.size());
   }
 
+  BrowserWindowInterface* const browser =
+      valid_tab->GetBrowserWindowInterface();
   if (split_id.has_value()) {
-    BrowserWindowInterface* browser = valid_tab->GetBrowserWindowInterface();
-    TabStripModel* tab_strip_model =
-        browser ? browser->GetTabStripModel() : nullptr;
+    TabStripModel* const tab_strip_model = browser->GetTabStripModel();
     if (tab_strip_model && tab_strip_model->delegate()) {
       tab_strip_model->delegate()->WillCloseSplit(split_id.value());
     }
   }
 
-  tabs_api::TabStripService* const service =
-      GetTabStripService(valid_tab->GetBrowserWindowInterface());
+  tabs_api::TabStripService* const service = GetTabStripService(browser);
   CHECK(service);
   const auto result = service->CloseNodes(nodes);
   CHECK(result.has_value(), base::NotFatalUntil::M162);
 }
 
 void TabSearchPageHandler::CloseWebUiTab() {
+  if (IsLockedFullscreen()) {
+    return;
+  }
   tabs::TabInterface* const tab =
-      tabs::TabInterface::GetFromContents(web_ui_->GetWebContents());
+      webui::GetTabInterface(web_ui_->GetWebContents());
   if (tab) {
     CloseTab(tab->GetHandle().raw_value());
   }
@@ -324,14 +330,17 @@ void TabSearchPageHandler::CloseWebUiTab() {
 // Tab Search UI can also hosted inside a tab and so we still need to
 // be able to handle browser window changes.
 void TabSearchPageHandler::BrowserWindowInterfaceChanged() {
-  browser_ = webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
   page_->HostWindowChanged();
 }
 
 OrganizerPanelController* TabSearchPageHandler::GetOrganizerPanelController()
     const {
-  return !log_metrics_ && browser_ ? OrganizerPanelController::From(browser_)
-                                   : nullptr;
+  if (log_metrics_) {
+    return nullptr;
+  }
+  BrowserWindowInterface* const browser =
+      webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
+  return browser ? OrganizerPanelController::From(browser) : nullptr;
 }
 
 void TabSearchPageHandler::GetProfileData(GetProfileDataCallback callback) {
@@ -373,20 +382,29 @@ tabs::TabInterface* TabSearchPageHandler::GetTabInterface(int32_t tab_id) {
   return tab;
 }
 
+bool TabSearchPageHandler::IsLockedFullscreen(tabs::TabInterface* tab) const {
+  return BrowserWindowFullscreenController::IsLockedFullscreen(
+             webui::GetBrowserWindowInterface(web_ui_->GetWebContents())) ||
+         (tab && BrowserWindowFullscreenController::IsLockedFullscreen(
+                     tab->GetBrowserWindowInterface()));
+}
+
 void TabSearchPageHandler::GetIsSplit(GetIsSplitCallback callback) {
   bool is_split = false;
-  GURL url = web_ui_->GetWebContents()->GetURL();
+  const GURL& url = web_ui_->GetWebContents()->GetLastCommittedURL();
   if (search::IsSplitViewNewTabPage(url)) {
-    is_split = tabs::TabInterface::GetFromContents(web_ui_->GetWebContents())
-                   ->IsSplit();
+    tabs::TabInterface* tab = webui::GetTabInterface(web_ui_->GetWebContents());
+    is_split = tab && tab->IsSplit();
   }
   std::move(callback).Run(is_split);
 }
 
 void TabSearchPageHandler::SwitchToTab(
-    tab_search::mojom::SwitchToTabInfoPtr switch_to_tab_info) {
+    tab_search::mojom::SwitchToTabInfoPtr switch_to_tab_info,
+    SwitchToTabCallback callback) {
+  base::ScopedClosureRunner callback_runner(std::move(callback));
   tabs::TabInterface* const tab = GetTabInterface(switch_to_tab_info->tab_id);
-  if (!tab) {
+  if (!tab || IsLockedFullscreen(tab)) {
     return;
   }
 
@@ -399,17 +417,33 @@ void TabSearchPageHandler::SwitchToTab(
         OrganizerPanelCloseAction::kSwitchToTab);
   }
 
+  // Activating the target tab or window can synchronously hide or destroy the
+  // Tab Search bubble (running `LogCloseMetrics()`), so `action_` must be
+  // updated beforehand and `weak_this` checked before touching `this` after.
+  base::WeakPtr<TabSearchPageHandler> weak_this = weak_factory_.GetWeakPtr();
+  const tabs::TabHandle tab_handle = tab->GetHandle();
   tabs_api::TabStripService* const service =
       GetTabStripService(tab->GetBrowserWindowInterface());
   const auto result =
-      service->ActivateTab(tabs_api::NodeId::FromTabHandle(tab->GetHandle()));
+      service->ActivateTab(tabs_api::NodeId::FromTabHandle(tab_handle));
   CHECK(result.has_value(), base::NotFatalUntil::M162);
 
   // Tab search shows tabs from other windows in the profile. So if a user
   // selects a tab in another window, we need to manually activate it so
   // that we can bring that window to the foreground.
-  tab->GetBrowserWindowInterface()->GetWindow()->Activate();
-  if (log_metrics_) {
+  if (tabs::TabInterface* const activated_tab = tab_handle.Get()) {
+    activated_tab->GetBrowserWindowInterface()->GetWindow()->Activate();
+    if (tabs::TabInterface* const active_tab = tab_handle.Get()) {
+      PickUpCujController::NotifyRevisit(
+          PickUpCujController::EntryPoint::kTabSearch,
+          active_tab->GetContents());
+    }
+  }
+  if (!weak_this) {
+    return;
+  }
+  RecordTabSearchCujActionTaken();
+  if (weak_this && log_metrics_) {
     metrics_reporter_->Measure(
         "SwitchToTab",
         base::BindOnce(
@@ -422,13 +456,26 @@ void TabSearchPageHandler::SwitchToTab(
   }
 }
 
-void TabSearchPageHandler::OpenRecentlyClosedEntry(int32_t session_id) {
+void TabSearchPageHandler::OpenRecentlyClosedEntry(
+    int32_t session_id,
+    OpenRecentlyClosedEntryCallback callback) {
+  base::ScopedClosureRunner callback_runner(std::move(callback));
+  BrowserWindowInterface* const browser =
+      webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+      IsLockedFullscreen()) {
+    return;
+  }
   sessions::TabRestoreService* tab_restore_service =
       TabRestoreServiceFactory::GetForProfile(profile_);
   if (!tab_restore_service) {
     return;
   }
 
+  // Update `action_` optimistically before `RestoreEntryById()` because
+  // opening a foreground tab can synchronously hide or destroy the bubble and
+  // trigger `LogCloseMetrics()`. Roll back if the entry fails to restore.
+  const TabSearchCloseAction previous_action = action_;
   action_ = action_ == TabSearchCloseAction::kCloseTab
                 ? TabSearchCloseAction::kOpenRecentTabAndCloseTab
                 : TabSearchCloseAction::kOpenRecentTab;
@@ -438,21 +485,44 @@ void TabSearchPageHandler::OpenRecentlyClosedEntry(int32_t session_id) {
         OrganizerPanelCloseAction::kOpenRecentlyClosed);
   }
 
-  tab_restore_service->RestoreEntryById(
-      BrowserLiveTabContext::FindContextForWebContents(
-          browser_->GetActiveTabInterface()->GetContents()),
-      SessionID::FromSerializedValue(session_id),
+  sessions::LiveTabContext* const live_tab_context =
+      BrowserLiveTabContext::From(browser);
+  CHECK(live_tab_context);
+  base::WeakPtr<TabSearchPageHandler> weak_this = weak_factory_.GetWeakPtr();
+  using RestoreResult = sessions::TabRestoreService::RestoreResult;
+  RestoreResult result = tab_restore_service->RestoreEntryById(
+      live_tab_context, SessionID::FromSerializedValue(session_id),
       ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+  if (result.status == RestoreResult::Status::kRestored) {
+    chrome::NotifyRestoredPickUpRevisit(
+        PickUpCujController::EntryPoint::kTabSearch, std::move(result));
+    if (weak_this) {
+      RecordTabSearchCujActionTaken();
+    }
+  } else if (weak_this) {
+    action_ = previous_action;
+  }
 }
 
 void TabSearchPageHandler::ReplaceActiveSplitTab(int32_t replacement_tab_id) {
-  tabs::TabInterface* const active_tab = browser_->GetActiveTabInterface();
-  if (active_tab->GetSplit().has_value()) {
-    const auto result = GetTabStripService(browser_)->ReplaceTabInSplit(
-        tabs_api::NodeId::FromTabHandle(active_tab->GetHandle()),
-        tabs_api::NodeId::FromTabHandle(tabs::TabHandle(replacement_tab_id)));
-    CHECK(result.has_value(), base::NotFatalUntil::M162);
+  BrowserWindowInterface* const browser =
+      webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+      IsLockedFullscreen()) {
+    return;
   }
+  tabs::TabInterface* const active_tab = browser->GetActiveTabInterface();
+  tabs::TabInterface* const replacement_tab =
+      GetTabInterface(replacement_tab_id);
+  if (!active_tab || !active_tab->GetSplit().has_value() || !replacement_tab ||
+      replacement_tab->IsSplit() ||
+      replacement_tab->GetBrowserWindowInterface() != browser) {
+    return;
+  }
+  const auto result = GetTabStripService(browser)->ReplaceTabInSplit(
+      tabs_api::NodeId::FromTabHandle(active_tab->GetHandle()),
+      tabs_api::NodeId::FromTabHandle(replacement_tab->GetHandle()));
+  CHECK(result.has_value(), base::NotFatalUntil::M162);
 }
 
 void TabSearchPageHandler::SaveRecentlyClosedExpandedPref(bool expanded) {
@@ -467,29 +537,10 @@ void TabSearchPageHandler::SaveRecentlyClosedExpandedPref(bool expanded) {
   }
 }
 
-void TabSearchPageHandler::StartTabGroupTutorial() {
-  // Close the tab search bubble if showing.
-  auto embedder = webui_controller_->embedder();
-  if (embedder) {
-    embedder->CloseUI();
-  }
-
-  auto* const user_education_service =
-      UserEducationServiceFactory::GetForBrowserContext(browser_->GetProfile());
-  user_education::TutorialService* const tutorial_service =
-      user_education_service ? user_education_service->tutorial_service()
-                             : nullptr;
-  CHECK(tutorial_service);
-
-  const ui::ElementContext context =
-      BrowserElements::From(browser_)->GetContext();
-  CHECK(context);
-
-  user_education::TutorialIdentifier tutorial_id = kTabGroupTutorialId;
-  tutorial_service->StartTutorial(tutorial_id, context);
-}
-
 void TabSearchPageHandler::MaybeShowUI() {
+  if (IsLockedFullscreen()) {
+    return;
+  }
   auto embedder = webui_controller_->embedder();
   if (embedder) {
     embedder->ShowUI();
@@ -498,11 +549,13 @@ void TabSearchPageHandler::MaybeShowUI() {
 
 tab_search::mojom::ProfileDataPtr TabSearchPageHandler::CreateProfileData() {
   auto profile_data = tab_search::mojom::ProfileData::New();
+  BrowserWindowInterface* const host_browser =
+      webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
 
   std::set<DedupKey> tab_dedup_keys;
   std::set<tab_groups::TabGroupId> tab_group_ids;
   ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
-      [this, &profile_data, &tab_dedup_keys,
+      [this, host_browser, &profile_data, &tab_dedup_keys,
        &tab_group_ids](BrowserWindowInterface* browser) {
         if (!ShouldTrackBrowser(profile_, browser)) {
           return true;
@@ -518,7 +571,7 @@ tab_search::mojom::ProfileDataPtr TabSearchPageHandler::CreateProfileData() {
 
         auto window = tab_search::mojom::Window::New();
         window->active = browser->IsActive();
-        window->is_host_window = browser == browser_;
+        window->is_host_window = browser == host_browser;
         window->height =
             BrowserWindow::FromBrowser(browser)->GetContentsSize().height();
 
@@ -931,24 +984,8 @@ void TabSearchPageHandler::OnTabEvents(
     const std::vector<tabs_api::mojom::TabsEventPtr>& events) {
   const auto* preload_state =
       WebUIContentsPreloadState::FromWebContents(web_ui_->GetWebContents());
-  if (preload_state && preload_state->pending_request) {
-    return;
-  }
-  if (!IsWebContentsVisible()) {
-    // TODO(crbug.com/587492900): Remove this workaround once
-    // TabSearchPageHandler listens directly to split events.
-    if (search::IsSplitViewNewTabPage(web_ui_->GetWebContents()->GetURL())) {
-      for (const auto& event : events) {
-        if (!event->is_nodes_closed_event()) {
-          continue;
-        }
-        for (const auto& node_id : event->get_nodes_closed_event()->node_ids) {
-          if (node_id.Type() == tabs_api::NodeId::Type::kCollection) {
-            OnSplitTabRemoved();
-          }
-        }
-      }
-    }
+  if (!IsWebContentsVisible() ||
+      (preload_state && preload_state->pending_request)) {
     return;
   }
 
@@ -976,10 +1013,16 @@ void TabSearchPageHandler::TabRestoreServiceChanged(
 
   for (const auto& entry : service->entries()) {
     current_ids.insert(entry->id);
-    if (should_record && entry->type == sessions::tab_restore::Type::TAB &&
-        !entry->original_id.is_valid() &&
-        !existing_tab_restore_ids_.contains(entry->id)) {
+    if (!should_record || entry->original_id.is_valid() ||
+        existing_tab_restore_ids_.contains(entry->id)) {
+      continue;
+    }
+    if (entry->type == sessions::tab_restore::Type::TAB) {
       recently_closed_tab_restore_ids_.insert(entry->id);
+    } else {
+      // `TabsRemoved()` only carries recently closed tabs, so send the full
+      // profile data for other new entries such as tab groups and split views.
+      ScheduleDebounce();
     }
   }
   existing_tab_restore_ids_ = std::move(current_ids);
@@ -1000,8 +1043,6 @@ void TabSearchPageHandler::OnNodesRemoved(
       if (base::StringToInt(node_id.Id(), &tab_id)) {
         tab_ids.push_back(tab_id);
       }
-    } else if (node_id.Type() == tabs_api::NodeId::Type::kCollection) {
-      OnSplitTabRemoved();
     }
   }
 
@@ -1047,7 +1088,9 @@ void TabSearchPageHandler::OnTabDataChanged(
   }
 
   tabs::TabInterface* const tab = event.data.ToTabHandle().Get();
-  if (!tab) {
+  BrowserWindowInterface* const browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (!browser || !ShouldTrackBrowser(profile_, browser)) {
     return;
   }
 
@@ -1061,20 +1104,21 @@ void TabSearchPageHandler::OnTabDataChanged(
     }
   }
   auto tab_update_info = tab_search::mojom::TabUpdateInfo::New();
-  BrowserWindowInterface* browser = tab->GetBrowserWindowInterface();
   tab_update_info->in_active_window = browser->IsActive();
-  tab_update_info->in_host_window = browser == browser_;
+  tab_update_info->in_host_window =
+      browser == webui::GetBrowserWindowInterface(web_ui_->GetWebContents());
   tab_update_info->tab = GetTab(tab);
   page_->TabUpdated(std::move(tab_update_info));
 }
 
-void TabSearchPageHandler::OnSplitTabRemoved() {
-  GURL url = web_ui_->GetWebContents()->GetURL();
-  if (!search::IsSplitViewNewTabPage(url)) {
+void TabSearchPageHandler::OnSplitChanged(
+    tabs::TabInterface* /*tab*/,
+    std::optional<split_tabs::SplitTabId> new_split) {
+  if (new_split.has_value()) {
     return;
   }
-  if (!tabs::TabInterface::GetFromContents(web_ui_->GetWebContents())
-           ->IsSplit()) {
+  const GURL& url = web_ui_->GetWebContents()->GetLastCommittedURL();
+  if (search::IsSplitViewNewTabPage(url)) {
     page_->TabUnsplit();
   }
 }
@@ -1099,6 +1143,12 @@ void TabSearchPageHandler::OnVisibilityChanged(content::Visibility visibility) {
     if (bubble_showing_) {
       LogCloseMetrics();
     }
+  } else if (visibility == content::Visibility::VISIBLE && !bubble_showing_ &&
+             ShouldEmitTabSearchCujEvents()) {
+    // Re-arm the CUJ session when the bubble is shown again without
+    // `BeforeBubbleWidgetShowed()`. Tab-hosted UIs keep one session per
+    // instance so `Tabs.TabSearch.*` sampling is unchanged for them.
+    StartBubbleSession();
   }
 }
 
@@ -1110,18 +1160,49 @@ bool TabSearchPageHandler::IsWebContentsVisible() {
 
 void TabSearchPageHandler::BeforeBubbleWidgetShowed() {
   NotifyTabsChanged();
+  StartBubbleSession();
+}
+
+void TabSearchPageHandler::StartBubbleSession() {
   bubble_showing_ = true;
   action_ = TabSearchCloseAction::kNoAction;
+  tab_search_cuj_action_emitted_ = false;
   num_tabs_closed_ = 0;
 }
 
 void TabSearchPageHandler::LogCloseMetrics() {
+  bubble_showing_ = false;
   if (log_metrics_) {
     base::UmaHistogramCounts1000("Tabs.TabSearch.NumTabsClosedPerInstance",
                                  num_tabs_closed_);
     base::UmaHistogramEnumeration("Tabs.TabSearch.CloseAction2", action_);
   }
-  bubble_showing_ = false;
+  // Switching to a tab or restoring a recently closed entry emits the CUJ
+  // action immediately. Closing tabs keeps the bubble open, so that action is
+  // credited when the session ends.
+  if (ShouldEmitTabSearchCujEvents() && !tab_search_cuj_action_emitted_) {
+    tab_search_cuj_action_emitted_ = true;
+    metrics::EmitBrowserCujEvent(
+        webui::GetBrowserWindowInterface(web_ui_->GetWebContents()),
+        action_ == TabSearchCloseAction::kNoAction
+            ? kTabSearchClosedNoActionEventId
+            : kTabSearchActionTakenEventId);
+  }
+}
+
+bool TabSearchPageHandler::ShouldEmitTabSearchCujEvents() const {
+  return log_metrics_ && !webui::GetTabInterface(web_ui_->GetWebContents());
+}
+
+void TabSearchPageHandler::RecordTabSearchCujActionTaken() {
+  if (!bubble_showing_ || !ShouldEmitTabSearchCujEvents() ||
+      tab_search_cuj_action_emitted_) {
+    return;
+  }
+  tab_search_cuj_action_emitted_ = true;
+  metrics::EmitBrowserCujEvent(
+      webui::GetBrowserWindowInterface(web_ui_->GetWebContents()),
+      kTabSearchActionTakenEventId);
 }
 
 void TabSearchPageHandler::SetTimerForTesting(

@@ -19,7 +19,7 @@ import {combineSearchResults, getSearchManager, showBubble} from '../search_sett
 import type {SearchResult} from '../search_settings.js';
 import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
 
-import type {SettingsViewMixinInterface} from './settings_view_mixin.js';
+import type {SettingsViewMixinLitInterface} from './settings_view_mixin_lit.js';
 
 // Attribute added to a view when it should be hidden due to not having any
 // search hits.
@@ -66,6 +66,15 @@ export const SearchableViewContainerMixinLit = dedupingMixin(
           this.currentRoute = route;
         }
 
+        focusBackButton() {
+          const activeView =
+              this.getCrViewManager_()
+                  .querySelector<HTMLElement&SettingsViewMixinLitInterface>(
+                      '.active[slot=view]');
+          assert(activeView);
+          activeView.focusBackButton();
+        }
+
         async searchContents(query: string): Promise<SearchResult> {
           // Firstly search all parent views to detect any search hits and
           // update their visibility.
@@ -108,7 +117,7 @@ export const SearchableViewContainerMixinLit = dedupingMixin(
               // Find and reveal parent view even if it was hidden earlier.
               const parentView =
                   this.getCrViewManager_()
-                      .querySelector<HTMLElement&SettingsViewMixinInterface>(
+                      .querySelector<HTMLElement&SettingsViewMixinLitInterface>(
                           `#${view.dataset['parentViewId']}`);
               assert(parentView);
               parentView.removeAttribute(HIDDEN_BY_SEARCH);
@@ -137,4 +146,5 @@ export interface SearchableViewContainerMixinLitInterface extends
   inSearchMode: boolean;
   shouldShowAll: boolean;
   currentRoute: Route|null;
+  focusBackButton(): void;
 }

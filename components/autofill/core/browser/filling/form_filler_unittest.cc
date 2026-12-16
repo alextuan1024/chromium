@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "components/autofill/core/browser/filling/form_filler.h"
+
 #include <stddef.h>
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
 #include "base/feature_list.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/run_loop.h"
 #include "base/scoped_observation.h"
@@ -37,6 +40,7 @@
 #include "components/autofill/core/browser/data_manager/test_personal_data_manager.h"
 #include "components/autofill/core/browser/data_model/addresses/autofill_i18n_api.h"
 #include "components/autofill/core/browser/data_model/addresses/autofill_profile.h"
+#include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/data_model/payments/credit_card.h"
 #include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/filling/autofill_ai/field_filling_entity_util.h"
@@ -78,10 +82,12 @@
 #include "components/autofill/core/common/form_data_test_api.h"
 #include "components/autofill/core/common/form_field_data.h"
 #include "components/autofill/core/common/mojom/autofill_types.mojom-shared.h"
+#include "components/autofill/core/common/unique_ids.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
+#include "url/origin.h"
 
 namespace autofill {
 namespace {
@@ -111,7 +117,8 @@ using ::testing::Values;
 using ::testing::ValuesIn;
 using ::testing::VariantWith;
 
-constexpr char kAppLocale[] = "en-US";
+constexpr base::i18n::LanguageTag kAppLocale =
+    base::i18n::GetKnownLanguageTag("en-US");
 
 // Action `SaveArgElementsTo<k>(pointer)` saves the value pointed to by the
 // `k`th (0-based) argument of the mock function by moving it to `*pointer`.
@@ -258,7 +265,7 @@ class FormFillerTest
             autofill_client().GetURLLoaderFactory(),
             autofill_client().GetIdentityManager(),
             &autofill_client().GetPersonalDataManager()));
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
 
     // Mandatory re-auth is required for credit card autofill on automotive, so
     // the authenticator response needs to be properly mocked.
@@ -429,6 +436,33 @@ class FormFillerTest
     return filled_fields;
   }
 
+  // Previews `otp_fill_data` on `form` starting at `trigger_field` and returns
+  // only the subset of fields sent to `ApplyFormAction()`.
+  std::vector<FormFieldData> PreviewOtpForm(const FormData& form,
+                                            const FormFieldData& trigger_field,
+                                            const OtpFillData& otp_fill_data) {
+    std::vector<FormFieldData> previewed_fields;
+    EXPECT_CALL(
+        autofill_driver(),
+        ApplyFormAction(mojom::FormActionType::kFill,
+                        mojom::ActionPersistence::kPreview, _, _, _, _, _))
+        .WillOnce([&previewed_fields](
+                      mojom::FormActionType, mojom::ActionPersistence,
+                      base::span<const FormFieldData> data, const FillId&, bool,
+                      const url::Origin&,
+                      const absl::flat_hash_map<FieldGlobalId, FieldType>&) {
+          previewed_fields = base::ToVector(data);
+          return base::ToVector(previewed_fields, &FormFieldData::global_id);
+        });
+    form_filler().FillOrPreviewForm(
+        mojom::ActionPersistence::kPreview, FillingProduct::kOneTimePassword,
+        &otp_fill_data, *GetFormStructure(form),
+        *GetAutofillField(form.global_id(), trigger_field.global_id()),
+        AutofillTriggerSource::kPopup, /*blocked_fields=*/{}, FillId::Create(),
+        /*forced_fill_values=*/{}, FormFiller::RefillOptions::NotRefill());
+    return previewed_fields;
+  }
+
   // Convenience method to cast the FullCardRequest into a CardUnmaskDelegate.
   CardUnmaskDelegate* full_card_unmask_delegate() {
     payments::FullCardRequest* full_card_request =
@@ -553,23 +587,68 @@ TEST_F(FormFillerTest, UndoSavesFormFillingDataForAutofillAi) {
            {.server_type = IBAN_VALUE, .heuristic_type = IBAN_VALUE},
            {.server_type = UNKNOWN_TYPE, .heuristic_type = UNKNOWN_TYPE}}});
 
-  base::flat_set<FieldGlobalId> safe_filled_fields{
-      form.fields()[0].global_id(), form.fields()[1].global_id(),
-      form.fields()[2].global_id()};
-  EXPECT_CALL(autofill_driver(), ApplyFormAction)
-      .Times(2)
-      .WillRepeatedly(Return(safe_filled_fields));
+  const FormStructure* form_structure = GetFormStructure(form);
+  ASSERT_TRUE(form_structure);
+  auto field_record_types = [&] {
+    return base::ToVector(form_structure->fields(),
+                          &AutofillField::filled_entity_record_type);
+  };
+  ASSERT_THAT(field_record_types(), Each(std::nullopt));
 
-  EntityInstance passport = test::GetPassportEntityInstance();
-  autofill_manager().FillOrPreviewForm(
-      mojom::ActionPersistence::kFill, form.global_id(),
-      form.fields().front().global_id(), FillingProduct::kAutofillAi, &passport,
-      AutofillTriggerSource::kPopup, /*require_user_confirmation=*/false,
-      /*blocked_fields=*/{});
-  test_api(autofill_manager()).RunPendingPostFillTasks();
-  autofill_manager().UndoAutofill(mojom::ActionPersistence::kFill,
-                                  form.global_id(),
-                                  form.fields().front().global_id());
+  EntityInstance passport = test::GetPassportEntityInstance(
+      {.record_type = EntityInstance::RecordType::kServerWallet});
+  form = AutofillForm(form, form.fields().front(), &passport);
+
+  EXPECT_THAT(field_record_types(),
+              ElementsAre(EntityInstance::RecordType::kServerWallet,
+                          EntityInstance::RecordType::kServerWallet,
+                          EntityInstance::RecordType::kServerWallet,
+                          std::nullopt, std::nullopt));
+
+  form = UndoAutofill(form, form.fields().front());
+  EXPECT_THAT(field_record_types(), Each(std::nullopt));
+}
+
+TEST_F(FormFillerTest,
+       FilledEntityRecordTypeUpdatedOnOverwriteAndRestoredOnUndo) {
+  FormData form = FormSeen(
+      {.fields = {{.server_type = PASSPORT_NUMBER},
+                  {.server_type = NO_SERVER_DATA, .heuristic_type = NAME_FULL},
+                  {.server_type = PASSPORT_ISSUING_COUNTRY,
+                   .heuristic_type = ADDRESS_HOME_COUNTRY}}});
+
+  const FormStructure* form_structure = GetFormStructure(form);
+  ASSERT_TRUE(form_structure);
+
+  EntityInstance local_passport = test::GetPassportEntityInstance(
+      {.record_type = EntityInstance::RecordType::kLocal});
+  form = AutofillForm(form, form.fields().front(), &local_passport);
+  ASSERT_EQ(form_structure->field(0)->filled_entity_record_type(),
+            EntityInstance::RecordType::kLocal);
+
+  // Overwriting the trigger field with an entity of a different record type
+  // updates `filled_entity_record_type()`, and Undo restores the prior one.
+  EntityInstance personal_context_passport = test::GetPassportEntityInstance(
+      {.number = u"999999",
+       .record_type = EntityInstance::RecordType::kPersonalContext});
+  form = AutofillForm(form, form.fields().front(), &personal_context_passport);
+  EXPECT_EQ(form_structure->field(0)->filled_entity_record_type(),
+            EntityInstance::RecordType::kPersonalContext);
+
+  form = UndoAutofill(form, form.fields().front());
+  EXPECT_EQ(form_structure->field(0)->filled_entity_record_type(),
+            EntityInstance::RecordType::kLocal);
+
+  // Overwriting the field with a non-Autofill-AI single-field fill clears
+  // `filled_entity_record_type()`, and Undo restores it.
+  form = FillField(form, form.fields().front(), FillingProduct::kAddress,
+                   u"Some Address");
+  EXPECT_EQ(form_structure->field(0)->filled_entity_record_type(),
+            std::nullopt);
+
+  form = UndoAutofill(form, form.fields().front());
+  EXPECT_EQ(form_structure->field(0)->filled_entity_record_type(),
+            EntityInstance::RecordType::kLocal);
 }
 
 TEST_F(FormFillerTest, UndoPreviewDoesNotChangeTheCache) {
@@ -1745,7 +1824,7 @@ TEST_F(FormFillerTest, FillFirstPhoneNumber_FillPartsOnceOnly) {
 
 // Verify when extension is misclassified, and there is a complete
 // phone field, we do not fill anything to extension field.
-TEST_F(FormFillerTest, FillFirstPhoneNumber_NotFillMisclassifiedExtention) {
+TEST_F(FormFillerTest, FillFirstPhoneNumber_NotFillMisclassifiedExtension) {
   // Create a field with a misclassified phone extension field.
   FormData form = test::GetFormData(
       {.fields = {
@@ -2318,16 +2397,17 @@ TEST_F(FormFillerTest,
 // Tests that refills respect the blocked field set from the initial fill.
 TEST_F(FormFillerTest, Refill_UsesBlockedFields) {
   FormData form = test::GetFormData(
-      {.fields = {
-           {.role = NAME_FIRST, .autocomplete_attribute = "given-name"},
-           {.role = NAME_LAST, .autocomplete_attribute = "family-name"}}});
+      {.fields = {{.role = ADDRESS_HOME_LINE1,
+                   .autocomplete_attribute = "address-line1"},
+                  {.role = ADDRESS_HOME_LINE2,
+                   .autocomplete_attribute = "address-line2"}}});
   FormsSeen({form});
   FormStructure* form_structure = GetFormStructure(form);
 
   AutofillProfile profile = test::GetFullProfile();
   base::flat_set<FieldGlobalId> blocked_fields = {form.fields()[1].global_id()};
 
-  // Initial fill. This will block the 'family-name' field.
+  // Initial fill. This will block the 'address-line2' field.
   EXPECT_CALL(autofill_driver(), ApplyFormAction)
       .WillOnce(
           Return(std::vector<FieldGlobalId>{form.fields()[0].global_id()}));
@@ -2342,7 +2422,7 @@ TEST_F(FormFillerTest, Refill_UsesBlockedFields) {
   // is re-parsed.
   {
     FormFieldData field = test::CreateTestFormField(
-        "Full Name", "full name", "", FormControlType::kInputText, "name");
+        "City", "city", "", FormControlType::kInputText, "address-level2");
     field.set_origin(form.main_frame_origin());
     test_api(form).Append(std::move(field));
   }
@@ -2517,6 +2597,380 @@ TEST_F(FormFillerTest, RefillSkipsSensitiveFieldsIfNotFilledInitially) {
   FormsSeen({form});
 }
 
+// Tests that filling a cardholder name and CVC does not allow refilling a
+// dynamically added credit card number field.
+TEST_F(FormFillerTest, RefillCreditCard_CvcDoesNotAllowCardNumber) {
+  CreditCard credit_card = test::GetCreditCard();
+  credit_card.set_cvc(u"123");
+  FormData form =
+      test::GetFormData({.fields = {{.role = CREDIT_CARD_NAME_FULL,
+                                     .autocomplete_attribute = "cc-name"},
+                                    {.role = CREDIT_CARD_VERIFICATION_CODE,
+                                     .autocomplete_attribute = "cc-csc"},
+                                    {.role = CREDIT_CARD_NUMBER,
+                                     .autocomplete_attribute = "cc-number"}}});
+  FormFieldData number_field = form.fields().back();
+  test_api(form).fields().pop_back();
+  FormsSeen({form});
+
+  form = AutofillForm(form, form.fields().front(), &credit_card);
+  ASSERT_THAT(form.fields()[1], AutofilledWith(u"123"));
+
+  test_api(form).fields().push_back(std::move(number_field));
+  EXPECT_CALL(autofill_driver(),
+              ApplyFormAction(_, _, testing::IsEmpty(), _, _, _, _))
+      .WillOnce(Return(std::vector<FieldGlobalId>{}));
+
+  FormsSeen({form});
+}
+
+// Tests that filling a credit card number allows refilling a dynamically added
+// CVC field.
+TEST_F(FormFillerTest, RefillCreditCard_CardNumberAllowsCvc) {
+  CreditCard credit_card = test::GetCreditCard();
+  credit_card.set_cvc(u"123");
+  FormData form = test::GetFormData(
+      {.fields = {
+           {.role = CREDIT_CARD_NAME_FULL, .autocomplete_attribute = "cc-name"},
+           {.role = CREDIT_CARD_NUMBER, .autocomplete_attribute = "cc-number"},
+           {.role = CREDIT_CARD_VERIFICATION_CODE,
+            .autocomplete_attribute = "cc-csc"}}});
+  FormFieldData cvc_field = form.fields().back();
+  const FieldGlobalId cvc_field_id = cvc_field.global_id();
+  test_api(form).fields().pop_back();
+  FormsSeen({form});
+
+  form = AutofillForm(form, form.fields().front(), &credit_card);
+
+  test_api(form).fields().push_back(std::move(cvc_field));
+  EXPECT_CALL(
+      autofill_driver(),
+      ApplyFormAction(_, _, ElementsAre(HasFieldId(cvc_field_id)), _, _, _, _))
+      .WillOnce(Return(std::vector<FieldGlobalId>{cvc_field_id}));
+
+  FormsSeen({form});
+}
+
+// Tests that a sensitive field cleared (set to empty) during payments field
+// swapping is not recorded as initially filled in the refill context and
+// therefore does not allow refilling sensitive credit card fields.
+TEST_F(FormFillerTest,
+       RefillCreditCard_ClearedFieldFromSwappingDoesNotAllowSensitiveRefill) {
+  base::test::ScopedFeatureList scoped_feature_list{
+      features::kAutofillPaymentsFieldSwapping};
+
+  CreditCard card_with_number;
+  test::SetCreditCardInfo(&card_with_number, "Elvis Presley",
+                          "4234 5678 9012 3456", "04", "2999", "1");
+
+  CreditCard card_without_number;
+  test::SetCreditCardInfo(&card_without_number, "Jane Smith", "", "06", "2998",
+                          "1");
+  card_without_number.set_cvc(u"123");
+
+  FormData form = test::GetFormData(
+      {.fields = {
+           {.role = CREDIT_CARD_NAME_FULL, .autocomplete_attribute = "cc-name"},
+           {.role = CREDIT_CARD_NUMBER, .autocomplete_attribute = "cc-number"},
+           {.role = CREDIT_CARD_VERIFICATION_CODE,
+            .autocomplete_attribute = "cc-csc"}}});
+  FormFieldData cvc_field = form.fields().back();
+  test_api(form).fields().pop_back();
+  FormsSeen({form});
+
+  // Initial fill populates both name and card number.
+  form = AutofillForm(form, form.fields().front(), &card_with_number);
+  ASSERT_THAT(form.fields()[1], AutofilledWith(u"4234567890123456"));
+
+  // Swapping to a card without a number fills the name and clears the number
+  // field. The cleared number field must not satisfy sensitive refill checks.
+  form = AutofillForm(form, form.fields().front(), &card_without_number);
+  ASSERT_THAT(form.fields()[0], AutofilledWith(u"Jane Smith"));
+  ASSERT_EQ(form.fields()[1].value(), u"");
+
+  test_api(form).fields().push_back(std::move(cvc_field));
+  EXPECT_CALL(autofill_driver(),
+              ApplyFormAction(_, _, testing::IsEmpty(), _, _, _, _))
+      .WillOnce(Return(std::vector<FieldGlobalId>{}));
+
+  FormsSeen({form});
+}
+
+// Tests that filling only a broad geographic address field (e.g. country)
+// allows refilling other broad geographic fields (city, state), but skips
+// specific address fields (street address, zip).
+TEST_F(FormFillerTest, RefillAddress_GenericDoesNotAllowSensitive) {
+  AutofillProfile profile = test::GetFullProfile();
+  FormData form = test::GetFormData(
+      {.fields = {
+           {.role = ADDRESS_HOME_COUNTRY, .autocomplete_attribute = "country"},
+           {.role = ADDRESS_HOME_STREET_ADDRESS,
+            .autocomplete_attribute = "street-address"},
+           {.role = ADDRESS_HOME_ZIP, .autocomplete_attribute = "postal-code"},
+           {.role = ADDRESS_HOME_CITY,
+            .autocomplete_attribute = "address-level2"},
+           {.role = ADDRESS_HOME_STATE,
+            .autocomplete_attribute = "address-level1"}}});
+  std::vector<FormFieldData> dynamic_fields(form.fields().begin() + 1,
+                                            form.fields().end());
+  test_api(form).Resize(1);
+  FormsSeen({form});
+
+  form = AutofillForm(form, form.fields().front(), &profile);
+
+  const FieldGlobalId city_id = dynamic_fields[2].global_id();
+  const FieldGlobalId state_id = dynamic_fields[3].global_id();
+  for (FormFieldData& field : dynamic_fields) {
+    test_api(form).Append(std::move(field));
+  }
+
+  EXPECT_CALL(autofill_driver(),
+              ApplyFormAction(
+                  _, _, ElementsAre(HasFieldId(city_id), HasFieldId(state_id)),
+                  _, _, _, _))
+      .WillOnce(Return(std::vector<FieldGlobalId>{city_id, state_id}));
+
+  FormsSeen({form});
+}
+
+// Tests that changing a filled generic address field's autocomplete attribute
+// to a specific address type does not refill it.
+TEST_F(FormFillerTest, RefillAddress_MutatingGenericToSensitiveIsSkipped) {
+  AutofillProfile profile = test::GetFullProfile();
+  FormData form =
+      test::GetFormData({.fields = {{.role = ADDRESS_HOME_COUNTRY,
+                                     .autocomplete_attribute = "country"}}});
+  FormsSeen({form});
+
+  form = AutofillForm(form, form.fields().front(), &profile);
+
+  // Change the field's autocomplete attribute to a specific address type and
+  // reset its value so a refill would otherwise attempt to fill it.
+  test_api(form).field(0).set_autocomplete_attribute("street-address");
+  test_api(form).field(0).set_parsed_autocomplete(
+      AutocompleteParsingResult{.field_type = HtmlFieldType::kStreetAddress});
+  test_api(form).field(0).set_value(u"");
+  test_api(form).field(0).set_is_autofilled_according_to_renderer(false);
+
+  EXPECT_CALL(autofill_driver(),
+              ApplyFormAction(_, _, testing::IsEmpty(), _, _, _, _))
+      .WillOnce(Return(std::vector<FieldGlobalId>{}));
+
+  FormsSeen({form});
+}
+
+// Tests that filling an Autofill AI entity does not initialize a refill
+// context or trigger a refill when new fields are dynamically added.
+TEST_F(FormFillerTest, RefillAutofillAi_DoesNotRefill) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillAiWithDataSchema};
+  EntityInstance passport = test::GetPassportEntityInstance();
+  FormData form = FormSeen({.fields = {{.server_type = PASSPORT_NUMBER}}});
+
+  form = AutofillForm(form, form.fields().front(), &passport);
+  ASSERT_TRUE(form.fields()[0].is_autofilled_according_to_renderer());
+
+  FormFieldData passport_name = test::CreateTestFormField(
+      "Name", "name", "", FormControlType::kInputText, "name");
+  passport_name.set_origin(form.main_frame_origin());
+  test_api(form).Append(std::move(passport_name));
+
+  EXPECT_CALL(autofill_driver(), ApplyFormAction).Times(0);
+  FormsSeen({form});
+}
+
+struct RefillOptionsMayRefillTestCase {
+  std::string_view name;
+  FieldTypeSet originally_filled;
+  std::vector<FieldTypeSet> allowed;
+  std::vector<FieldTypeSet> disallowed;
+  bool restrict_profile_refills = true;
+};
+
+class RefillOptionsMayRefillTest
+    : public testing::TestWithParam<RefillOptionsMayRefillTestCase> {};
+
+// Tests `FormFiller::RefillOptions::may_refill()` per-group sensitivity rules
+// for credit card, address, phone, and name fields, non-refillable groups,
+// cross-group isolation, multi-type fields, empty type sets, and the
+// `kAutofillRestrictRefillFieldTypes` kill switch.
+TEST_P(RefillOptionsMayRefillTest, MayRefill) {
+  const RefillOptionsMayRefillTestCase& test_case = GetParam();
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatureState(features::kAutofillRestrictRefillFieldTypes,
+                                    test_case.restrict_profile_refills);
+  const FormFiller::RefillOptions options = FormFiller::RefillOptions::Refill(
+      test_case.originally_filled, RefillTriggerReason::kFormChanged);
+  for (const FieldTypeSet& types : test_case.allowed) {
+    EXPECT_TRUE(options.may_refill(types)) << FieldTypeSetToString(types);
+  }
+  for (const FieldTypeSet& types : test_case.disallowed) {
+    EXPECT_FALSE(options.may_refill(types)) << FieldTypeSetToString(types);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FormFillerTest,
+    RefillOptionsMayRefillTest,
+    ValuesIn<RefillOptionsMayRefillTestCase>({
+        {.name = "GenericAddress",
+         .originally_filled = {ADDRESS_HOME_COUNTRY},
+         .allowed = {{ADDRESS_HOME_COUNTRY},
+                     {ADDRESS_HOME_STATE},
+                     {ADDRESS_HOME_ADMIN_LEVEL2},
+                     {ADDRESS_HOME_CITY}},
+         .disallowed = {{},
+                        {ADDRESS_HOME_ZIP},
+                        {ADDRESS_HOME_ZIP_PREFIX},
+                        {ADDRESS_HOME_ZIP_SUFFIX},
+                        {ADDRESS_HOME_ZIP_AND_CITY},
+                        {ADDRESS_HOME_LINE1},
+                        {ADDRESS_HOME_STREET_ADDRESS},
+                        {ADDRESS_HOME_DEPENDENT_LOCALITY},
+                        {ADDRESS_HOME_DEPENDENT_SUB_LOCALITY}}},
+        {.name = "SpecificAddress",
+         .originally_filled = {ADDRESS_HOME_ZIP},
+         .allowed = {{ADDRESS_HOME_LINE1},
+                     {ADDRESS_HOME_CITY},
+                     {ADDRESS_HOME_STATE}}},
+        {.name = "CrossGroupIsolation",
+         .originally_filled = {PHONE_HOME_WHOLE_NUMBER, ADDRESS_HOME_COUNTRY},
+         .allowed = {{PHONE_HOME_CITY_AND_NUMBER}, {ADDRESS_HOME_STATE}},
+         .disallowed = {{ADDRESS_HOME_LINE1}}},
+        {.name = "MultiTypeField",
+         .originally_filled = {CREDIT_CARD_NAME_FULL, ADDRESS_HOME_COUNTRY},
+         .allowed = {{CREDIT_CARD_EXP_MONTH, ADDRESS_HOME_STATE}},
+         .disallowed = {{CREDIT_CARD_EXP_MONTH, ADDRESS_HOME_LINE1},
+                        {CREDIT_CARD_NUMBER, ADDRESS_HOME_STATE}}},
+        {.name = "GenericPhone",
+         .originally_filled = {PHONE_HOME_COUNTRY_CODE},
+         .allowed = {{PHONE_HOME_COUNTRY_CODE},
+                     {PHONE_HOME_CITY_CODE},
+                     {PHONE_HOME_CITY_CODE_WITH_TRUNK_PREFIX}},
+         .disallowed = {{PHONE_HOME_NUMBER},
+                        {PHONE_HOME_NUMBER_PREFIX},
+                        {PHONE_HOME_NUMBER_SUFFIX},
+                        {PHONE_HOME_CITY_AND_NUMBER},
+                        {PHONE_HOME_CITY_AND_NUMBER_WITHOUT_TRUNK_PREFIX},
+                        {PHONE_HOME_WHOLE_NUMBER}}},
+        {.name = "SpecificPhone",
+         .originally_filled = {PHONE_HOME_WHOLE_NUMBER},
+         .allowed = {{PHONE_HOME_COUNTRY_CODE},
+                     {PHONE_HOME_CITY_AND_NUMBER},
+                     {PHONE_HOME_NUMBER}}},
+        {.name = "GenericName",
+         .originally_filled = {NAME_HONORIFIC_PREFIX},
+         .allowed = {{NAME_HONORIFIC_PREFIX},
+                     {NAME_SUFFIX},
+                     {NAME_MIDDLE_INITIAL},
+                     {NAME_FIRST},
+                     {NAME_LAST_CONJUNCTION},
+                     {ALTERNATIVE_GIVEN_NAME}},
+         .disallowed = {{NAME_MIDDLE},
+                        {NAME_LAST},
+                        {NAME_FULL},
+                        {ALTERNATIVE_FAMILY_NAME},
+                        {ALTERNATIVE_FULL_NAME}}},
+        {.name = "AlternativeGivenName",
+         .originally_filled = {ALTERNATIVE_GIVEN_NAME},
+         .allowed = {{NAME_FIRST}, {ALTERNATIVE_GIVEN_NAME}},
+         .disallowed = {{NAME_LAST},
+                        {NAME_FULL},
+                        {ALTERNATIVE_FAMILY_NAME},
+                        {ALTERNATIVE_FULL_NAME}}},
+        {.name = "SpecificName",
+         .originally_filled = {NAME_FULL},
+         .allowed = {{NAME_HONORIFIC_PREFIX},
+                     {NAME_FIRST},
+                     {NAME_MIDDLE},
+                     {NAME_LAST},
+                     {NAME_FULL},
+                     {ALTERNATIVE_GIVEN_NAME},
+                     {ALTERNATIVE_FAMILY_NAME},
+                     {ALTERNATIVE_FULL_NAME}}},
+        {.name = "GenericCreditCard",
+         .originally_filled = {CREDIT_CARD_NAME_FULL},
+         .allowed = {{CREDIT_CARD_NAME_FULL},
+                     {CREDIT_CARD_EXP_MONTH},
+                     {CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR},
+                     {CREDIT_CARD_TYPE}},
+         .disallowed = {{CREDIT_CARD_NUMBER},
+                        {CREDIT_CARD_VERIFICATION_CODE},
+                        {CREDIT_CARD_STANDALONE_VERIFICATION_CODE}}},
+        {.name = "CreditCardCvc",
+         .originally_filled = {CREDIT_CARD_NAME_FULL,
+                               CREDIT_CARD_VERIFICATION_CODE},
+         .allowed = {{CREDIT_CARD_NAME_FULL},
+                     {CREDIT_CARD_EXP_MONTH},
+                     {CREDIT_CARD_VERIFICATION_CODE}},
+         .disallowed = {{CREDIT_CARD_NUMBER},
+                        {CREDIT_CARD_STANDALONE_VERIFICATION_CODE}}},
+        {.name = "CreditCardNumber",
+         .originally_filled = {CREDIT_CARD_NUMBER},
+         .allowed = {{CREDIT_CARD_NAME_FULL},
+                     {CREDIT_CARD_EXP_MONTH},
+                     {CREDIT_CARD_NUMBER},
+                     {CREDIT_CARD_VERIFICATION_CODE}},
+         .disallowed = {{CREDIT_CARD_STANDALONE_VERIFICATION_CODE}}},
+        {.name = "StandaloneCvc",
+         .originally_filled = {CREDIT_CARD_NAME_FULL,
+                               CREDIT_CARD_STANDALONE_VERIFICATION_CODE},
+         .allowed = {{CREDIT_CARD_NAME_FULL},
+                     {CREDIT_CARD_STANDALONE_VERIFICATION_CODE}},
+         .disallowed = {{CREDIT_CARD_NUMBER}, {CREDIT_CARD_VERIFICATION_CODE}}},
+        {.name = "AutofillAi",
+         .originally_filled = {PASSPORT_ISSUING_COUNTRY, PASSPORT_NUMBER,
+                               VEHICLE_MAKE, ADDRESS_HOME_COUNTRY},
+         .allowed = {{ADDRESS_HOME_COUNTRY}},
+         .disallowed = {{PASSPORT_ISSUING_COUNTRY},
+                        {PASSPORT_NUMBER},
+                        {PASSPORT_EXPIRATION_DATE},
+                        {VEHICLE_MAKE},
+                        {VEHICLE_VIN},
+                        {DRIVERS_LICENSE_NUMBER},
+                        {ADDRESS_HOME_COUNTRY, PASSPORT_ISSUING_COUNTRY}}},
+        {.name = "NonRefillableGroups",
+         .originally_filled = {EMAIL_ADDRESS, COMPANY_NAME, IBAN_VALUE,
+                               PASSWORD, USERNAME, ONE_TIME_CODE,
+                               LOYALTY_MEMBERSHIP_ID, UNKNOWN_TYPE, PRICE},
+         .allowed = {{EMAIL_ADDRESS}, {COMPANY_NAME}},
+         .disallowed = {{IBAN_VALUE},
+                        {PASSWORD},
+                        {USERNAME},
+                        {ONE_TIME_CODE},
+                        {LOYALTY_MEMBERSHIP_ID},
+                        {UNKNOWN_TYPE},
+                        {PRICE}}},
+        {.name = "KillSwitchDisabled",
+         .originally_filled = {ADDRESS_HOME_COUNTRY, PHONE_HOME_COUNTRY_CODE,
+                               NAME_FIRST, CREDIT_CARD_NAME_FULL},
+         .allowed = {{ADDRESS_HOME_LINE1},
+                     {PHONE_HOME_WHOLE_NUMBER},
+                     {NAME_FULL}},
+         .disallowed = {{CREDIT_CARD_NUMBER}},
+         .restrict_profile_refills = false},
+        {.name = "KillSwitchDisabled_CreditCardCvc",
+         .originally_filled = {CREDIT_CARD_VERIFICATION_CODE},
+         .allowed = {{CREDIT_CARD_NAME_FULL}, {CREDIT_CARD_VERIFICATION_CODE}},
+         .disallowed = {{CREDIT_CARD_NUMBER}},
+         .restrict_profile_refills = false},
+        {.name = "KillSwitchDisabled_NonRefillableGroups",
+         .originally_filled = {PASSPORT_ISSUING_COUNTRY, PASSPORT_NUMBER,
+                               IBAN_VALUE, PASSWORD, ONE_TIME_CODE,
+                               LOYALTY_MEMBERSHIP_ID},
+         .disallowed = {{PASSPORT_ISSUING_COUNTRY},
+                        {PASSPORT_NUMBER},
+                        {PASSPORT_EXPIRATION_DATE},
+                        {IBAN_VALUE},
+                        {PASSWORD},
+                        {ONE_TIME_CODE},
+                        {LOYALTY_MEMBERSHIP_ID}},
+         .restrict_profile_refills = false},
+    }),
+    [](const testing::TestParamInfo<RefillOptionsMayRefillTestCase>& info) {
+      return std::string(info.param.name);
+    });
+
 // Tests that a programmatic refill can be triggered within the timeout.
 // Also tests that a second refill within the timeout is a no-op.
 TEST_F(FormFillerTest, ProgrammaticRefillBeforeTimeout) {
@@ -2675,6 +3129,44 @@ TEST_F(RefillTest, SelectOptionsChanged_IrrelevantSelectField) {
   FormsSeen({form});
   AutofillForm(form, form.fields().front(), &profile);
   EXPECT_CALL(mock_form_filler(), StartRefillTimer).Times(0);
+  autofill_manager().OnSelectFieldOptionsDidChange(
+      form, form.fields().back().global_id(),
+      AutofillManagerTestApi::pass_key());
+}
+
+// Tests that changing options on a sensitive `<select>` field does not schedule
+// a refill when only a broad geographic address field was filled initially.
+TEST_F(RefillTest, SelectOptionsChanged_SkipsIneligibleSensitiveSelectField) {
+  AutofillProfile profile = test::GetFullProfile();
+
+  FormData form = test::GetFormData(
+      {.fields = {
+           {.role = ADDRESS_HOME_COUNTRY, .autocomplete_attribute = "country"},
+           {.role = ADDRESS_HOME_ZIP,
+            .autocomplete_attribute = "postal-code",
+            .form_control_type = mojom::FormControlType::kSelectOne}}});
+  FormsSeen({form});
+  AutofillForm(form, form.fields().front(), &profile);
+  EXPECT_CALL(mock_form_filler(), StartRefillTimer).Times(0);
+  autofill_manager().OnSelectFieldOptionsDidChange(
+      form, form.fields().back().global_id(),
+      AutofillManagerTestApi::pass_key());
+}
+
+// Tests that changing options on a broad geographic `<select>` field schedules
+// a refill when another broad geographic address field was filled initially.
+TEST_F(RefillTest, SelectOptionsChanged_TriggersForEligibleGenericSelectField) {
+  AutofillProfile profile = test::GetFullProfile();
+
+  FormData form = test::GetFormData(
+      {.fields = {
+           {.role = ADDRESS_HOME_COUNTRY, .autocomplete_attribute = "country"},
+           {.role = ADDRESS_HOME_STATE,
+            .autocomplete_attribute = "address-level1",
+            .form_control_type = mojom::FormControlType::kSelectOne}}});
+  FormsSeen({form});
+  AutofillForm(form, form.fields().front(), &profile);
+  EXPECT_CALL(mock_form_filler(), StartRefillTimer).Times(1);
   autofill_manager().OnSelectFieldOptionsDidChange(
       form, form.fields().back().global_id(),
       AutofillManagerTestApi::pass_key());
@@ -3198,7 +3690,7 @@ TEST_F(FormFillerTest, FillOtp_MultiField) {
 }
 
 // Tests previewing an OTP value on a single-field form. The renderer receives
-// the previewed value, but the browser cache is not modified.
+// the masked preview value, and the browser cache is not modified.
 TEST_F(FormFillerTest, PreviewOtp_SingleField) {
   FormData form =
       FormSeen({.fields = {{.role = ONE_TIME_CODE,
@@ -3210,28 +3702,13 @@ TEST_F(FormFillerTest, PreviewOtp_SingleField) {
 
   const OtpFillData otp_fill_data = {{form.fields()[0].global_id(), u"123456"}};
 
-  std::vector<FormFieldData> previewed_fields;
-  EXPECT_CALL(
-      autofill_driver(),
-      ApplyFormAction(mojom::FormActionType::kFill,
-                      mojom::ActionPersistence::kPreview, _, _, _, _, _))
-      .WillOnce([&previewed_fields](
-                    mojom::FormActionType, mojom::ActionPersistence,
-                    base::span<const FormFieldData> data, const FillId&, bool,
-                    const url::Origin&,
-                    const absl::flat_hash_map<FieldGlobalId, FieldType>&) {
-        previewed_fields = base::ToVector(data);
-        return base::ToVector(previewed_fields, &FormFieldData::global_id);
-      });
-
-  form_filler().FillOrPreviewForm(
-      mojom::ActionPersistence::kPreview, FillingProduct::kOneTimePassword,
-      &otp_fill_data, *form_structure, *form_structure->field(0),
-      AutofillTriggerSource::kPopup, /*blocked_fields=*/{}, FillId::Create(),
-      /*forced_fill_values=*/{}, FormFiller::RefillOptions::NotRefill());
+  std::vector<FormFieldData> previewed_fields =
+      PreviewOtpForm(form, form.fields()[0], otp_fill_data);
 
   ASSERT_EQ(previewed_fields.size(), 1u);
-  EXPECT_THAT(previewed_fields[0], AutofilledWith(u"123456"));
+  EXPECT_EQ(previewed_fields[0].global_id(), form.fields()[0].global_id());
+  EXPECT_THAT(previewed_fields[0],
+              AutofilledWith(std::u16string(6, kMidlineEllipsisPlainDot)));
 
   // Browser cache must remain untouched on preview.
   EXPECT_NE(form_structure->field(0)->last_modifier(),
@@ -3240,7 +3717,7 @@ TEST_F(FormFillerTest, PreviewOtp_SingleField) {
   EXPECT_FALSE(form_structure->field(0)->autofilled_type());
 }
 
-// Tests previewing OTP values on a multi-field form.
+// Tests previewing OTP values on a multi-field form masks each character.
 TEST_F(FormFillerTest, PreviewOtp_MultiField) {
   FormData form = FormSeen(
       {.fields = {
@@ -3257,29 +3734,14 @@ TEST_F(FormFillerTest, PreviewOtp_MultiField) {
   OtpFillData otp_fill_data = CreateFillDataForOtpSuggestion(
       *form_structure, *form_structure->field(0), u"4321");
 
-  std::vector<FormFieldData> previewed_fields;
-  EXPECT_CALL(
-      autofill_driver(),
-      ApplyFormAction(mojom::FormActionType::kFill,
-                      mojom::ActionPersistence::kPreview, _, _, _, _, _))
-      .WillOnce([&previewed_fields](
-                    mojom::FormActionType, mojom::ActionPersistence,
-                    base::span<const FormFieldData> data, const FillId&, bool,
-                    const url::Origin&,
-                    const absl::flat_hash_map<FieldGlobalId, FieldType>&) {
-        previewed_fields = base::ToVector(data);
-        return base::ToVector(previewed_fields, &FormFieldData::global_id);
-      });
+  std::vector<FormFieldData> previewed_fields =
+      PreviewOtpForm(form, form.fields()[0], otp_fill_data);
 
-  form_filler().FillOrPreviewForm(
-      mojom::ActionPersistence::kPreview, FillingProduct::kOneTimePassword,
-      &otp_fill_data, *form_structure, *form_structure->field(0),
-      AutofillTriggerSource::kPopup, /*blocked_fields=*/{}, FillId::Create(),
-      /*forced_fill_values=*/{}, FormFiller::RefillOptions::NotRefill());
-
-  EXPECT_THAT(previewed_fields,
-              ElementsAre(AutofilledWith(u"4"), AutofilledWith(u"3"),
-                          AutofilledWith(u"2"), AutofilledWith(u"1")));
+  const std::u16string expected_dot(1, kMidlineEllipsisPlainDot);
+  EXPECT_THAT(
+      previewed_fields,
+      ElementsAre(AutofilledWith(expected_dot), AutofilledWith(expected_dot),
+                  AutofilledWith(expected_dot), AutofilledWith(expected_dot)));
 
   for (size_t i = 0; i < 4; ++i) {
     EXPECT_NE(form_structure->field(i)->last_modifier(),
@@ -3288,6 +3750,38 @@ TEST_F(FormFillerTest, PreviewOtp_MultiField) {
               FillingProduct::kNone);
     EXPECT_FALSE(form_structure->field(i)->autofilled_type());
   }
+}
+
+// Tests that `<select>` elements are skipped rather than masked on OTP preview.
+TEST_F(FormFillerTest, PreviewOtp_SkipsSelectElement) {
+  FormData form = FormSeen(
+      {.fields = {
+           {.role = ONE_TIME_CODE, .autocomplete_attribute = "one-time-code"},
+           {.role = ONE_TIME_CODE,
+            .autocomplete_attribute = "one-time-code",
+            .form_control_type = FormControlType::kSelectOne,
+            .select_options = {{{.value = u"123456", .text = u"123456"}}}}}});
+
+  FormStructure* form_structure = GetFormStructure(form);
+  ASSERT_TRUE(form_structure);
+  ASSERT_EQ(form_structure->fields().size(), 2u);
+
+  const OtpFillData otp_fill_data = {{form.fields()[0].global_id(), u"123456"},
+                                     {form.fields()[1].global_id(), u"123456"}};
+
+  std::vector<FormFieldData> previewed_fields =
+      PreviewOtpForm(form, form.fields()[0], otp_fill_data);
+
+  ASSERT_EQ(previewed_fields.size(), 1u);
+  EXPECT_EQ(previewed_fields[0].global_id(), form.fields()[0].global_id());
+  EXPECT_THAT(previewed_fields[0],
+              AutofilledWith(std::u16string(6, kMidlineEllipsisPlainDot)));
+
+  // Filling after preview must still fill both the text field and the select
+  // element with the unmasked OTP value.
+  FormData filled_form = AutofillForm(form, form.fields()[0], &otp_fill_data);
+  EXPECT_THAT(filled_form.fields(), ElementsAre(AutofilledWith(u"123456"),
+                                                AutofilledWith(u"123456")));
 }
 
 // Tests skip reasons determined for OTP filling using

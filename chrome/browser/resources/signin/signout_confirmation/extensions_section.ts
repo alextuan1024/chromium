@@ -7,7 +7,6 @@ import 'chrome://resources/cr_elements/cr_collapse/cr_collapse.js';
 import 'chrome://resources/cr_elements/cr_tooltip/cr_tooltip.js';
 import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import 'chrome://resources/cr_elements/cr_expand_button/cr_expand_button.js';
-import '/strings.m.js';
 
 import type {CrCollapseElement} from '//resources/cr_elements/cr_collapse/cr_collapse.js';
 import type {CrExpandButtonElement} from '//resources/cr_elements/cr_expand_button/cr_expand_button.js';
@@ -80,11 +79,13 @@ export class ExtensionsSectionElement extends CrLitElement {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     // Compute the animation duration/intervals once on startup.
     this.collapseAnimationDuration_ =
-        parseInt(getComputedStyle(this).getPropertyValue(
-            '--iron-collapse-transition-duration'));
+        (parseFloat(getComputedStyle(this.$.collapse).transitionDuration) ||
+         0) *
+        1000;
     this.updateHeightInterval_ =
         this.collapseAnimationDuration_ / UPDATE_REQUEST_COUNT;
   }

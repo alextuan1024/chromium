@@ -91,6 +91,11 @@ bool IsGoogleRobotAccountEmail(std::string_view email);
 // a GAIA origin and will in that case return false.
 COMPONENT_EXPORT(GOOGLE_APIS) bool HasGaiaSchemeHostPort(const GURL& url);
 
+// Compares the host of the |url| against the host of the GAIA url in GaiaUrls.
+// The scheme and port are ignored, and trailing dots are ignored on both hosts,
+// as in URLPattern::MatchesHost().
+COMPONENT_EXPORT(GOOGLE_APIS) bool HasGaiaHost(const GURL& url);
+
 // Parses binary proto data returned by /ListAccounts call into the given
 // ListedAccounts. An email addresses is considered valid if a passive login
 // would succeed (i.e. the user does not need to reauthenticate).
@@ -104,6 +109,9 @@ bool ParseBinaryListAccountsData(const std::string& data,
 // Parses base64url encoded protobuf message returned by the remote consent
 // flow, returning whether the consent was approved and the gaia id of the user
 // that was shown the consent page.
+// Intentionally ignores `encrypted_approval_data` because Chrome treats it as
+// an opaque pass-through token; the server-side IssueToken endpoint decrypts it
+// and verifies that the approved user matches the bearer credential.
 // Returns false if the method failed to decode the protobuf.
 // |approved| and |gaia_id| must not be null.
 COMPONENT_EXPORT(GOOGLE_APIS)

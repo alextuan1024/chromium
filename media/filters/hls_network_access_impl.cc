@@ -63,72 +63,56 @@ class HlsNetworkAccessImpl::ParallelFetchState
 
   void OnKeyLoaded(HlsDataSourceProvider::ReadResult result) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (aborted_) {
-      return;
-    }
     key_pending_ = false;
     key_result_ = std::move(result);
-    if (!key_result_->has_value()) {
-      OnError(std::move(*key_result_).error());
-      return;
-    }
     CheckCompleted();
   }
 
   void OnInitLoaded(HlsDataSourceProvider::ReadResult result) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (aborted_) {
-      return;
-    }
     init_pending_ = false;
     init_result_ = std::move(result);
-    if (!init_result_->has_value()) {
-      OnError(std::move(*init_result_).error());
-      return;
-    }
     CheckCompleted();
   }
 
   void OnSegmentLoaded(HlsDataSourceProvider::ReadResult result) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (aborted_) {
-      return;
-    }
     segment_pending_ = false;
     segment_result_ = std::move(result);
-    if (!segment_result_->has_value()) {
-      OnError(std::move(*segment_result_).error());
-      return;
-    }
     CheckCompleted();
   }
 
   void OnError(HlsDemuxerStatus status) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (aborted_) {
-      DCHECK(!completion_cb_);
-      return;
-    }
-    aborted_ = true;
-    if (completion_cb_) {
-      std::move(completion_cb_).Run(base::unexpected(std::move(status)));
-    }
+    CHECK(completion_cb_);
+    std::move(completion_cb_).Run(base::unexpected(std::move(status)));
   }
 
   void CheckCompleted() {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (aborted_) {
-      return;
-    }
+    CHECK(completion_cb_);
+
     if (key_pending_ || init_pending_ || segment_pending_) {
       return;
     }
-    CHECK(completion_cb_);
 
     if (!network_access_) {
-      std::move(completion_cb_)
-          .Run(base::unexpected(HlsDemuxerStatus::Codes::kNetworkReadAborted));
-      aborted_ = true;
+      OnError(HlsDemuxerStatus::Codes::kNetworkReadAborted);
+      return;
+    }
+
+    if (key_result_.has_value() && !key_result_->has_value()) {
+      OnError(std::move(*key_result_).error());
+      return;
+    }
+
+    if (init_result_.has_value() && !init_result_->has_value()) {
+      OnError(std::move(*init_result_).error());
+      return;
+    }
+
+    if (segment_result_.has_value() && !segment_result_->has_value()) {
+      OnError(std::move(*segment_result_).error());
       return;
     }
 
@@ -180,7 +164,6 @@ class HlsNetworkAccessImpl::ParallelFetchState
   bool key_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
   bool init_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
   bool segment_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
-  bool aborted_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
 };
 
 HlsNetworkAccessImpl::~HlsNetworkAccessImpl() = default;
@@ -208,12 +191,13 @@ void HlsNetworkAccessImpl::ReadAllInternal(
     const GURL& uri,
     HlsDataSourceProvider::ReadCb cb,
     DataSource::CacheMode cache_mode,
-    DataSource::EncodingMode encoding_mode) {
+    DataSource::EncodingMode encoding_mode,
+    bool is_manifest) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(media_sequence_checker_);
   // Callers of `ReadAllInternal` should enforce this.
   CHECK(data_source_provider_);
   HlsDataSourceProvider::UrlDataSegment segment(uri, std::nullopt, cache_mode,
-                                                encoding_mode);
+                                                encoding_mode, is_manifest);
   ReadSegmentInternal(
       std::move(segment),
       base::BindOnce(&HlsNetworkAccessImpl::ReadUntilExhaustedHelper,
@@ -229,7 +213,7 @@ void HlsNetworkAccessImpl::ReadManifest(const GURL& uri,
     return;
   }
   ReadAllInternal(uri, std::move(cb), DataSource::CacheMode::kBypassCache,
-                  DataSource::EncodingMode::kAllowGzip);
+                  DataSource::EncodingMode::kAllowGzip, /*is_manifest=*/true);
 }
 
 void HlsNetworkAccessImpl::MediaSegmentSecurityChecks(

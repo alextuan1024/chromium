@@ -9,7 +9,7 @@
 #include "base/dcheck_is_on.h"
 #include "base/synchronization/lock_impl.h"
 #include "base/synchronization/lock_subtle.h"
-#include "base/thread_annotations.h"
+#include "base/thread_annotations.h"  // IWYU pragma: export
 #include "build/build_config.h"
 #include "third_party/crubit/support/annotations.h"
 
@@ -20,7 +20,6 @@
 
 namespace base {
 
-class LockMetricTag;
 class LockMetricTagList;
 
 // A convenient wrapper for an OS specific critical section.  The only real
@@ -32,7 +31,6 @@ class LockMetricTagList;
 // the `Lock` that it uses.
 class CRUBIT_NEVER_BITWISE_RELOCATABLE LOCKABLE BASE_EXPORT Lock {
  public:
-  static const LockMetricTag& GetBaseLockMetricTag();
   static const LockMetricTagList& GetBaseLockMetricTagList();
 
   Lock() = default;

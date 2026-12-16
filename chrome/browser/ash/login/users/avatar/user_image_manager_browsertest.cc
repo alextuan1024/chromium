@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ash/constants/ash_switches.h"
+#include "base/auto_reset.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/files/file_path.h"
@@ -46,6 +47,7 @@
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chromeos/ash/components/cryptohome/cryptohome_parameters.h"
 #include "chromeos/ash/components/dbus/cryptohome/rpc.pb.h"
+#include "chromeos/ash/components/dbus/login_manager/policy_descriptor.pb.h"
 #include "chromeos/ash/components/dbus/session_manager/fake_session_manager_client.h"
 #include "chromeos/ash/components/dbus/session_manager/session_manager_client.h"
 #include "chromeos/ash/components/dbus/userdataauth/userdataauth_client.h"
@@ -213,11 +215,11 @@ class UserImageManagerTestBase : public LoginManagerTest,
     ASSERT_TRUE(image_properties);
     std::optional<int> actual_image_index =
         image_properties->FindInt(UserImageManagerImpl::kImageIndexNodeName);
-    const std::string* actual_image_path =
-        image_properties->FindString(UserImageManagerImpl::kImagePathNodeName);
-    ASSERT_TRUE(actual_image_index.has_value() && actual_image_path);
+    ASSERT_TRUE(actual_image_index.has_value());
     EXPECT_EQ(image_index, actual_image_index.value());
-    EXPECT_EQ(image_path.value(), *actual_image_path);
+    EXPECT_EQ(
+        image_path.value(),
+        image_properties->FindStr(UserImageManagerImpl::kImagePathNodeName));
   }
 
   // Returns the image path for user `account_id` with specified `extension`.
@@ -380,7 +382,8 @@ IN_PROC_BROWSER_TEST_F(UserImageManagerTest, SaveUserDefaultImageIndex) {
       user_manager::UserManager::Get()->FindUser(test_account_id1_);
   ASSERT_TRUE(user);
 
-  UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
+  base::AutoReset<bool> skip_default_image_download =
+      UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
 
   UserImageManagerImpl* user_image_manager =
       UserImageManagerRegistry::Get()->GetManager(test_account_id1_);
@@ -685,7 +688,8 @@ IN_PROC_BROWSER_TEST_F(UserImageManagerPolicyTest, SetAndClear) {
   EXPECT_EQ(policy_image_.width(), saved_image.width());
   EXPECT_EQ(policy_image_.height(), saved_image.height());
 
-  UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
+  base::AutoReset<bool> skip_default_image_download =
+      UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
 
   // Clear policy. Verify that the user image switches to a random default
   // image.
@@ -739,7 +743,8 @@ IN_PROC_BROWSER_TEST_F(UserImageManagerPolicyTest, PolicyOverridesUser) {
   policy::CloudPolicyStore* store = GetStoreForUser(user);
   ASSERT_TRUE(store);
 
-  UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
+  base::AutoReset<bool> skip_default_image_download =
+      UserImageManagerImpl::SkipDefaultUserImageDownloadForTesting();
 
   // Choose a user image. Verify that the chosen user image is set and
   // persisted.

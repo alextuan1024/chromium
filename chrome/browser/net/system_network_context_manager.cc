@@ -10,6 +10,7 @@
 
 #include "base/auto_reset.h"
 #include "base/build_time.h"
+#include "base/check.h"
 #include "base/check_is_test.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
@@ -37,7 +38,6 @@
 #include "chrome/browser/safe_browsing/safe_browsing_service.h"
 #include "chrome/browser/ssl/sct_reporting_service.h"
 #include "chrome/browser/ssl/ssl_config_service_manager.h"
-#include "chrome/browser/task_manager/sampling/task_manager_impl.h"
 #include "chrome/common/channel_info.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_switches.h"
@@ -56,6 +56,7 @@
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
+#include "components/task_manager/sampling/task_manager_impl.h"
 #include "components/variations/net/variations_http_headers.h"
 #include "components/variations/variations_associated_data.h"
 #include "components/variations/variations_ids_provider.h"
@@ -107,6 +108,7 @@
 #elif BUILDFLAG(IS_MAC)
 #include "chrome/browser/net/chrome_mojo_proxy_resolver_mac.h"
 #elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+#include "base/nix/xdg_util.h"
 #include "chrome/browser/net/chrome_mojo_proxy_resolver_linux.h"
 #endif
 
@@ -186,16 +188,10 @@ network::mojom::HttpAuthDynamicParamsPtr CreateHttpAuthDynamicParams(
     auth_dynamic_params->patterns_allowed_to_use_all_schemes.push_back(
         item.GetString());
   }
-  if (local_state->HasPrefPath(prefs::kAllHttpAuthSchemesAllowedForProxies)) {
-    for (const base::Value& item :
-         local_state->GetList(prefs::kAllHttpAuthSchemesAllowedForProxies)) {
-      auth_dynamic_params->patterns_allowed_to_use_all_schemes_for_proxies
-          .push_back(item.GetString());
-    }
-  // TODO(crbug.com/568728957): Remove once all users are on M161+.
-  } else if (CHROME_VERSION_MAJOR < 161) {
-    auth_dynamic_params->patterns_allowed_to_use_all_schemes_for_proxies =
-        auth_dynamic_params->patterns_allowed_to_use_all_schemes;
+  for (const base::Value& item :
+       local_state->GetList(prefs::kAllHttpAuthSchemesAllowedForProxies)) {
+    auth_dynamic_params->patterns_allowed_to_use_all_schemes_for_proxies
+        .push_back(item.GetString());
   }
   auth_dynamic_params->server_allowlist =
       local_state->GetString(prefs::kAuthServerAllowlist);
@@ -375,6 +371,13 @@ namespace features {
 // will still result in sandbox being disabled for the lifetime of the running
 // browser.
 BASE_FEATURE(kPersistFailedLaunchState, base::FEATURE_ENABLED_BY_DEFAULT);
+
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+// Enables using the XDG ProxyResolver desktop portal for system proxy
+// resolution by default when running inside a Flatpak sandbox.
+BASE_FEATURE(kPortalProxyResolverWhenSandboxed,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif
 }  // namespace features
 
 class SystemNetworkContextManager::NetworkProcessLaunchWatcher
@@ -1029,12 +1032,9 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
     }
   }
 
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || \
-    (BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS))
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   // --winhttp-proxy-resolver takes precedence over the SystemProxyResolver
   // feature to preserve the legacy platform PAC resolver on Windows and macOS.
-  // Linux has no legacy platform PAC resolver.
-  // TODO(crbug.com/40111093): Skip the legacy-switch check on Linux.
   if (base::FeatureList::IsEnabled(features::kSystemProxyResolver) &&
       !command_line.HasSwitch(switches::kWinHttpProxyResolver)) {
 #if BUILDFLAG(IS_WIN)
@@ -1043,10 +1043,23 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
 #elif BUILDFLAG(IS_MAC)
     network_context_params->system_proxy_resolver =
         ChromeMojoProxyResolverMac::CreateWithSelfOwnedReceiver();
-#else  // BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+#endif
+  }
+#elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+  // Flatpak and Snap are Linux app packaging formats that run the whole
+  // browser inside an app sandbox (unrelated to the network service sandbox).
+  // Inside Flatpak, GSettings uses the app sandbox's isolated backend and host
+  // proxy config files are inaccessible, so use the XDG desktop ProxyResolver
+  // portal (which resolves proxies using the host's settings) by default.
+  // Snap connects its gsettings plug to host dconf and keeps using
+  // ProxyConfigServiceLinux directly (avoiding regressing to DIRECT when the
+  // portal interface is unavailable).
+  if (base::FeatureList::IsEnabled(features::kSystemProxyResolver) ||
+      (base::nix::GetAppSandbox() == base::nix::AppSandbox::kFlatpak &&
+       base::FeatureList::IsEnabled(
+           features::kPortalProxyResolverWhenSandboxed))) {
     network_context_params->system_proxy_resolver =
         ChromeMojoProxyResolverLinux::CreateWithSelfOwnedReceiver();
-#endif
   }
 #endif
 
@@ -1204,6 +1217,27 @@ SystemNetworkContextManager::CreateNetworkContextParams() {
 
   proxy_config_monitor_.AddToNetworkContextParams(network_context_params.get());
 
+#if BUILDFLAG(IS_CHROMEOS)
+  // Queue receivers until `ChromeBrowserMainPartsAsh::PreProfileInit()` creates
+  // `SystemClientCertNetworkObserver` (after `UserManager` and
+  // `DevicePolicyCertificateProvider` are initialized), since the System
+  // `NetworkContext` may already be created earlier during startup.
+  if (default_url_loader_network_observer_enabled_) {
+    mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
+        observer_remote;
+    auto observer_receiver = observer_remote.InitWithNewPipeAndPassReceiver();
+    if (default_url_loader_network_observer_binder_) {
+      default_url_loader_network_observer_binder_.Run(
+          std::move(observer_receiver));
+    } else {
+      pending_default_url_loader_network_observer_receivers_.push_back(
+          std::move(observer_receiver));
+    }
+    network_context_params->default_url_loader_network_observer =
+        std::move(observer_remote);
+  }
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
   return network_context_params;
 }
 
@@ -1239,6 +1273,38 @@ void SystemNetworkContextManager::UpdateTLS13EarlyDataEnabled() {
           : base::FeatureList::IsEnabled(net::features::kEnableTLS13EarlyData);
   content::GetNetworkService()->SetTLS13EarlyDataEnabled(value);
 }
+
+#if BUILDFLAG(IS_CHROMEOS)
+void SystemNetworkContextManager::EnableDefaultURLLoaderNetworkObserver() {
+  CHECK(!network_service_network_context_.is_bound());
+  default_url_loader_network_observer_enabled_ = true;
+}
+
+void SystemNetworkContextManager::SetDefaultURLLoaderNetworkObserverBinder(
+    URLLoaderNetworkObserverBinder binder) {
+  default_url_loader_network_observer_binder_ = std::move(binder);
+  if (default_url_loader_network_observer_binder_) {
+    for (auto& receiver :
+         pending_default_url_loader_network_observer_receivers_) {
+      default_url_loader_network_observer_binder_.Run(std::move(receiver));
+    }
+  } else {
+    default_url_loader_network_observer_enabled_ = false;
+  }
+  pending_default_url_loader_network_observer_receivers_.clear();
+}
+
+void SystemNetworkContextManager::FlushClientCertCache() {
+  if (network_service_network_context_ &&
+      network_service_network_context_.is_connected()) {
+    network_service_network_context_->FlushClientCertCache();
+  }
+  // Reset `url_loader_factory_` so subsequent requests via
+  // `URLLoaderFactoryForSystem` call `CreateURLLoaderFactory()` on
+  // `network_service_network_context_` strictly after `FlushClientCertCache()`.
+  url_loader_factory_.reset();
+}
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 bool SystemNetworkContextManager::HasFailedPreviousRecentLaunch() {
   return network_process_launch_watcher_ &&

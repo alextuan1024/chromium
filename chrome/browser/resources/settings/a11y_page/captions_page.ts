@@ -13,6 +13,7 @@ import '../settings_page/settings_subpage.js';
 import './live_caption.js';
 
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import type {FontsData} from '/shared/settings/appearance_page/fonts_browser_proxy.js';
 import {FontsBrowserProxyImpl} from '/shared/settings/appearance_page/fonts_browser_proxy.js';
 import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
@@ -50,7 +51,6 @@ export class SettingsCaptionsPageElement extends
       textOpacityOptions_: {type: Array},
       textShadowOptions_: {type: Array},
       textSizeOptions_: {type: Array},
-      enableLiveCaption_: {type: Boolean},
       backgroundColorPref_: {type: Object},
       backgroundOpacityPref_: {type: Object},
       textColorPref_: {type: Object},
@@ -185,7 +185,7 @@ export class SettingsCaptionsPageElement extends
     {value: '200%', name: loadTimeData.getString('veryLarge')},
   ];
 
-  protected accessor enableLiveCaption_: boolean =
+  protected readonly enableLiveCaption_: boolean =
       loadTimeData.getBoolean('enableLiveCaption');
 
   private accessor backgroundColorPref_:
@@ -216,7 +216,8 @@ export class SettingsCaptionsPageElement extends
     });
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     FontsBrowserProxyImpl.getInstance().fetchFontsData().then(
         (response: FontsData) => this.setFontsData_(response));
   }

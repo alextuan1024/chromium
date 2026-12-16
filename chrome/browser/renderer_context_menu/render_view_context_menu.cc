@@ -57,6 +57,7 @@
 #include "chrome/browser/contextual_tasks/search_journey_tracker.h"
 #include "chrome/browser/contextual_tasks/search_journey_tracker_factory.h"
 #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
+#include "chrome/browser/devtools/devtools_availability_checker.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/dictation/features.h"
 #include "chrome/browser/download/download_prefs.h"
@@ -119,6 +120,7 @@
 #include "chrome/browser/translate/chrome_translate_client.h"
 #include "chrome/browser/translate/translate_service.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -196,6 +198,7 @@
 #include "components/lens/lens_metadata.mojom.h"
 #include "components/lens/lens_metrics.h"
 #include "components/lens/lens_overlay_invocation_source.h"
+#include "components/lens/lens_url_utils.h"
 #include "components/live_caption/caption_util.h"
 #include "components/live_caption/pref_names.h"
 #include "components/media_router/browser/media_router_dialog_controller.h"
@@ -342,11 +345,14 @@
 #include "extensions/common/extension.h"
 #endif
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "extensions/browser/extension_util.h"
+#endif
+
 #if BUILDFLAG(ENABLE_PDF)
 #include "chrome/browser/pdf/pdf_extension_util.h"
 #include "components/pdf/browser/pdf_frame_util.h"
 #include "components/pdf/common/constants.h"
-#include "pdf/pdf_features.h"
 #endif
 
 #if BUILDFLAG(ENABLE_PLUGINS)
@@ -379,10 +385,10 @@
 #include "chrome/browser/ash/arc/intent_helper/arc_intent_helper_mojo_ash.h"
 #include "chrome/browser/ash/boca/on_task/on_task_locked_controller.h"
 #include "chrome/browser/ash/input_method/editor_mediator.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager_factory.h"
 #include "chrome/browser/chromeos/arc/open_with_menu.h"
 #include "chrome/browser/chromeos/arc/start_smart_selection_action_menu.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_factory.h"
 #include "chrome/browser/renderer_context_menu/read_write_card_observer.h"
 #include "chrome/browser/ui/ash/system_web_apps/system_web_app_ui_utils.h"
 #include "chrome/browser/ui/chromeos/locked_state/locked_state_controller.h"
@@ -401,7 +407,6 @@
 #include "chrome/browser/enterprise/data_protection/clipboard_toast_tracker.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
-#include "chrome/browser/ui/toasts/toast_features.h"
 #include "chrome/browser/ui/views/context_hub/memory_banks_palette_bubble_controller.h"
 #include "chrome/browser/ui/views/context_hub/save_to_memory_bank_bubble_controller.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
@@ -453,6 +458,11 @@ constexpr int IDC_SPELLCHECK_LANGUAGES_LAST =
     IDC_SPELLCHECK_LANGUAGES_FIRST + kMaxLanguages - 1;
 
 constexpr int kTabMenuIconSize = 16;
+
+// If enabled, editing commands and "Reload frame" from the context menu only
+// act on the frame the menu was opened on.
+BASE_FEATURE(kContextMenuCommandsTargetSourceFrame,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 base::OnceCallback<void(RenderViewContextMenu*)>* GetMenuShownCallback() {
   static base::NoDestructor<base::OnceCallback<void(RenderViewContextMenu*)>>
@@ -984,8 +994,7 @@ BrowserWindowInterface* FindNormalBrowser(const Profile* profile) {
 #if BUILDFLAG(ENABLE_PDF)
 // Returns true if the PDF viewer is handling the save, false otherwise.
 bool MaybePdfViewerHandlesSave(RenderFrameHost* frame_host) {
-  if (!chrome_pdf::features::IsOopifPdfEnabled() ||
-      !IsFrameInPdfViewer(frame_host)) {
+  if (!IsFrameInPdfViewer(frame_host)) {
     return false;
   }
 
@@ -1177,7 +1186,12 @@ RenderViewContextMenu::RenderViewContextMenu(
       autofill_context_menu_manager_(this, &menu_model_),
       is_paste_enabled_(is_paste_enabled),
       is_paste_and_match_style_enabled_(is_paste_and_match_style_enabled),
-      source_document_at_menu_open_(render_frame_host.GetWeakDocumentPtr()) {
+      source_document_at_menu_open_(render_frame_host.GetWeakDocumentPtr())
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+      ,
+      is_source_pdf_process_(render_frame_host.GetProcess()->IsPdf())
+#endif
+{
   if (!g_custom_id_ranges_initialized) {
     g_custom_id_ranges_initialized = true;
     SetContentCustomCommandIdRange(IDC_CONTENT_CONTEXT_CUSTOM_FIRST,
@@ -1287,8 +1301,7 @@ void RenderViewContextMenu::WriteURLToClipboard(const GURL& url, int id) {
   scw.WriteText(FormatURLForClipboard(url));
 
 #if !BUILDFLAG(IS_ANDROID)
-  if (id == IDC_CONTENT_CONTEXT_COPYLINKLOCATION &&
-      toast_features::IsEnabled(toast_features::kLinkCopiedToast)) {
+  if (id == IDC_CONTENT_CONTEXT_COPYLINKLOCATION) {
     auto* const toast_controller = GetToastController();
     if (toast_controller) {
       ToastParams params(ToastId::kLinkCopied);
@@ -1676,11 +1689,9 @@ Profile* RenderViewContextMenu::GetProfile() const {
 }
 
 int RenderViewContextMenu::GetSearchForImageIdc() const {
-  if (base::FeatureList::IsEnabled(lens::features::kLensStandalone) &&
-      lens::IsDefaultSearchProviderGoogleForLens(GetProfile())) {
-    return IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE;
-  }
-  return IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE;
+  return lens::IsDefaultSearchProviderGoogleForLens(GetProfile())
+             ? IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE
+             : IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE;
 }
 
 int RenderViewContextMenu::GetRegionSearchIdc() const {
@@ -1715,8 +1726,7 @@ const TemplateURL* RenderViewContextMenu::GetImageSearchProvider() const {
     return nullptr;
   }
 
-  if (provider->image_url().empty() ||
-      !provider->image_url_ref().IsValid(service->search_terms_data())) {
+  if (!provider->IsImageURLValid(service->search_terms_data())) {
     return nullptr;
   }
 
@@ -1958,9 +1968,8 @@ void RenderViewContextMenu::AppendDeveloperItems() {
                                     IDS_CONTENT_CONTEXT_VIEWFRAMESOURCE);
     bool should_add_reload_frame_item = true;
 #if BUILDFLAG(ENABLE_PDF)
-    // Do not add the "reload frame" item for OOPIF PDF frames.
-    should_add_reload_frame_item = !chrome_pdf::features::IsOopifPdfEnabled() ||
-                                   !IsFrameInPdfViewer(GetRenderFrameHost());
+    // Do not add the "reload frame" item for PDF frames.
+    should_add_reload_frame_item = !IsFrameInPdfViewer(GetRenderFrameHost());
 #endif  // BUILDFLAG(ENABLE_PDF)
     if (should_add_reload_frame_item) {
       menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_RELOADFRAME,
@@ -2298,7 +2307,12 @@ void RenderViewContextMenu::AppendReadWriteCardItems() {
 #if BUILDFLAG(IS_CHROMEOS)
   if (!read_write_card_observer_) {
     read_write_card_observer_ =
-        std::make_unique<ReadWriteCardObserver>(this, GetProfile());
+        ReadWriteCardObserver::MaybeCreate(this, GetProfile());
+  }
+
+  // The browser context has no user behind it, so there are no cards.
+  if (!read_write_card_observer_) {
+    return;
   }
 
   observers_.AddObserver(read_write_card_observer_.get());
@@ -2471,7 +2485,7 @@ void RenderViewContextMenu::AppendGlicShareImageItem() {
   if (tab) {
     menu_model_.AddItemWithIcon(
         IDC_CONTENT_CONTEXT_GLICSHAREIMAGE,
-        l10n_util::GetStringUTF16(IDS_GLIC_BUTTON_ENTRYPOINT_ASK_GEMINI_LABEL),
+        l10n_util::GetStringUTF16(IDS_GLIC_CONTEXT_MENU_ASK_GEMINI_ABOUT_IMAGE),
         ui::ImageModel::FromVectorIcon(
             glic::GlicVectorIconManager::GetVectorIcon(
                 IDR_GLIC_BUTTON_VECTOR_ICON),
@@ -2664,15 +2678,15 @@ void RenderViewContextMenu::AppendPluginItems() {
 }
 
 bool RenderViewContextMenu::IsFullPagePlugin() const {
-  bool is_full_page_oopif_pdf_viewer = false;
+  bool is_full_page_pdf_viewer = false;
 #if BUILDFLAG(ENABLE_PDF)
-  is_full_page_oopif_pdf_viewer =
-      chrome_pdf::features::IsOopifPdfEnabled() && embedder_web_contents_ &&
+  is_full_page_pdf_viewer =
+      embedder_web_contents_ &&
       embedder_web_contents_->GetContentsMimeType() == pdf::kPDFMimeType;
 #endif  // BUILDFLAG(ENABLE_PDF)
 
   return params_.page_url == params_.src_url ||
-         ((is_full_page_oopif_pdf_viewer ||
+         ((is_full_page_pdf_viewer ||
            guest_view::GuestViewBase::IsGuest(GetRenderFrameHost())) &&
           (!embedder_web_contents_ || !embedder_web_contents_->IsSavable()));
 }
@@ -3021,6 +3035,9 @@ void RenderViewContextMenu::AppendReadAnythingItem() {
           GetBrowser())) {
     menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
                                     IDS_CONTENT_CONTEXT_READING_MODE);
+    menu_model_.SetElementIdentifierAt(
+        menu_model_.GetItemCount() - 1,
+        kReadAnythingEntryPointContextMenuElementId);
 
     if (is_menu_simplification_enabled) {
       menu_model_.SetIconForCommandId(
@@ -3287,6 +3304,8 @@ void RenderViewContextMenu::AppendOtherEditableItems() {
       CreateClipboardHistorySubmenuModel(
           chromeos::clipboard_history::ShowSource::kRenderViewContextSubmenu,
           base::BindRepeating(&RenderViewContextMenu::ShowClipboardHistoryMenu,
+                              base::Unretained(this)),
+          base::BindRepeating(&RenderViewContextMenu::PasteClipboardHistoryItem,
                               base::Unretained(this)));
   menu_model_.AddSubMenuWithStringId(IDC_CONTENT_PASTE_FROM_CLIPBOARD,
                                      IDS_CONTEXT_MENU_PASTE_FROM_CLIPBOARD,
@@ -3766,8 +3785,9 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
     case IDC_CONTENT_CONTEXT_OPENAVNEWTAB:
       // Currently, a media element can be opened in a new tab iff it can
       // be saved. So rather than duplicating the MediaCanSave flag, we rely
-      // on that here.
-      return navigation_allowed &&
+      // on that here. `src_url` may be empty, e.g. for a data: URL too long to
+      // be sent over Mojo.
+      return navigation_allowed && params_.src_url.is_valid() &&
              !!(params_.media_flags & ContextMenuData::kMediaCanSave);
 
     case IDC_SAVE_PAGE:
@@ -4038,7 +4058,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
       }
 
       OpenURLParams params = GetOpenURLParamsWithExtraHeaders(
-          params_.link_url, params_.frame_url, params_.frame_origin,
+          params_.link_url, params_.frame_url, GetInitiatorOrigin(),
           new_tab_disposition, ui::PAGE_TRANSITION_LINK,
           /*extra_headers=*/std::string(), /*started_from_context_menu=*/true);
 
@@ -4059,7 +4079,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
     case IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW:
       CHECK(!IsInProgressiveWebApp(), base::NotFatalUntil::M163);
       OpenURLWithExtraHeaders(
-          params_.link_url, params_.frame_url, params_.frame_origin,
+          params_.link_url, params_.frame_url, GetInitiatorOrigin(),
           ui::mojom::WindowOpenDisposition::kNewWindow,
           ui::PAGE_TRANSITION_LINK,
           /*extra_headers=*/std::string(),
@@ -4075,7 +4095,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
       // Note that PWA app windows are never incognito, we always open an
       // incognito browser tab.
       OpenURLWithExtraHeaders(
-          params_.link_url, params_.frame_url, params_.frame_origin,
+          params_.link_url, params_.frame_url, GetInitiatorOrigin(),
           ui::mojom::WindowOpenDisposition::kOffTheRecord,
           ui::PAGE_TRANSITION_LINK,
           /*extra_headers=*/std::string(),
@@ -4241,7 +4261,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
 
     case IDC_CONTENT_CONTEXT_OPEN_ORIGINAL_IMAGE_NEW_TAB:
       OpenURLWithExtraHeaders(
-          params_.src_url, params_.frame_url, params_.frame_origin,
+          params_.src_url, params_.frame_url, GetInitiatorOrigin(),
           ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
           ui::PAGE_TRANSITION_LINK,
           /*extra_headers=*/std::string(), /*started_from_context_menu=*/false,
@@ -4254,7 +4274,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
 
     case IDC_CONTENT_CONTEXT_OPENIMAGENEWTAB:
     case IDC_CONTENT_CONTEXT_OPENAVNEWTAB:
-      OpenURL(params_.src_url, params_.frame_url, params_.frame_origin,
+      OpenURL(params_.src_url, params_.frame_url, GetInitiatorOrigin(),
               ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
               ui::PAGE_TRANSITION_LINK);
       break;
@@ -4354,14 +4374,15 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
       break;
 
     case IDC_VIEW_SOURCE:
-    case IDC_CONTENT_CONTEXT_VIEWFRAMESOURCE:
+    case IDC_CONTENT_CONTEXT_VIEWFRAMESOURCE: {
       // The policy on the source_web_contents_ applies; when performing the
       // action, do it on the appropriate target (the embedder_web_contents_ or
       // the RenderFrameHost, respectively).
-      if (!DevToolsWindow::AllowDevToolsFor(GetProfile(),
-                                            source_web_contents_)) {
+      const DevToolsBlockReason block_reason =
+          DevToolsWindow::GetBlockReasonFor(GetProfile(), source_web_contents_);
+      if (block_reason != DevToolsBlockReason::kNotBlocked) {
 #if !BUILDFLAG(IS_ANDROID)
-        DevToolsPolicyDialog::Show(source_web_contents_);
+        DevToolsPolicyDialog::Show(source_web_contents_, block_reason);
 #endif
       } else {
         if (id == IDC_VIEW_SOURCE) {
@@ -4371,6 +4392,7 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
         }
       }
       break;
+    }
 
     case IDC_CONTENT_CONTEXT_INSPECTELEMENT:
       ExecInspectElement();
@@ -4393,39 +4415,55 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
       break;
 
     case IDC_CONTENT_CONTEXT_RELOADFRAME:
-      source_web_contents_->ReloadFocusedFrame();
+      ExecReloadFrame();
       break;
 
     case IDC_CONTENT_CONTEXT_UNDO:
-      source_web_contents_->Undo();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Undo();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_REDO:
-      source_web_contents_->Redo();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Redo();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_CUT:
-      source_web_contents_->Cut();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Cut();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_COPY:
-      source_web_contents_->Copy();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Copy();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_PASTE:
-      source_web_contents_->Paste();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Paste();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_PASTE_AND_MATCH_STYLE:
-      source_web_contents_->PasteAndMatchStyle();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->PasteAndMatchStyle();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_DELETE:
-      source_web_contents_->Delete();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->Delete();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_SELECTALL:
-      source_web_contents_->SelectAll();
+      if (CanSendEditCommandToSourceFrame()) {
+        source_web_contents_->SelectAll();
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_SEARCHWEBFOR: {
@@ -4503,10 +4541,12 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
       break;
 
     case IDC_CONTENT_CONTEXT_GENERATEPASSWORD:
-      password_manager_util::UserTriggeredManualGenerationFromContextMenu(
-          ChromePasswordManagerClient::FromWebContents(source_web_contents_),
-          autofill::ContentAutofillClient::FromWebContents(
-              source_web_contents_));
+      if (CanSendEditCommandToSourceFrame()) {
+        password_manager_util::UserTriggeredManualGenerationFromContextMenu(
+            ChromePasswordManagerClient::FromWebContents(source_web_contents_),
+            autofill::ContentAutofillClient::FromWebContents(
+                source_web_contents_));
+      }
       break;
 
     case IDC_CONTENT_CONTEXT_SHOWALLSAVEDPASSWORDS:
@@ -4877,6 +4917,18 @@ bool RenderViewContextMenu::IsPasteAndMatchStyleEnabled() const {
   return is_paste_and_match_style_enabled_;
 }
 
+bool RenderViewContextMenu::CanSendEditCommandToSourceFrame() const {
+  if (!base::FeatureList::IsEnabled(kContextMenuCommandsTargetSourceFrame)) {
+    return true;
+  }
+
+  content::RenderFrameHost* source_frame =
+      source_document_at_menu_open_.AsRenderFrameHostIfValid();
+  // Ensure the target frame is the same frame the menu was opened on.
+  return source_frame && source_frame->IsActive() &&
+         source_web_contents_->GetFocusedFrame() == source_frame;
+}
+
 bool RenderViewContextMenu::IsPrintPreviewEnabled() const {
   if (IsAnyGlicWebContents(this)) {
     return GetPrefs(browser_context_)->GetBoolean(prefs::kPrintingEnabled) &&
@@ -4898,8 +4950,7 @@ bool RenderViewContextMenu::IsQRCodeGeneratorEnabled() const {
   }
 
   if (sharing_hub::SharingIsDisabledByPolicy(GetProfile())) {
-    // If the sharing hub is disabled, clicking the QR code item (which tries to
-    // show the sharing hub) won't work.
+    // Hide the QR code item when sharing is disabled by enterprise policy.
     return false;
   }
 
@@ -4934,8 +4985,7 @@ bool RenderViewContextMenu::IsRegionSearchEnabled() const {
   }
 #endif  // BUILDFLAG(IS_MAC)
 
-  return base::FeatureList::IsEnabled(lens::features::kLensStandalone) &&
-         GetImageSearchProvider() &&
+  return GetImageSearchProvider() &&
          !params_.frame_url.SchemeIs(content::kChromeUIScheme) &&
          GetPrefs(browser_context_)
              ->GetBoolean(prefs::kLensRegionSearchEnabled);
@@ -5108,6 +5158,21 @@ bool RenderViewContextMenu::IsRouteMediaEnabled() const {
   return !manager || !manager->IsDialogActive();
 }
 
+void RenderViewContextMenu::ExecReloadFrame() {
+  if (!base::FeatureList::IsEnabled(kContextMenuCommandsTargetSourceFrame)) {
+    source_web_contents_->ReloadFocusedFrame();
+    return;
+  }
+
+  // Reload the frame the menu was opened on, as focus can move while the menu
+  // is open.
+  content::RenderFrameHost* source_frame =
+      source_document_at_menu_open_.AsRenderFrameHostIfValid();
+  if (source_frame && source_frame->IsActive()) {
+    source_frame->Reload();
+  }
+}
+
 void RenderViewContextMenu::ExecOpenWebApp() {
   std::optional<webapps::AppId> app_id =
       web_app::FindInstalledAppWithUrlInScope(
@@ -5137,11 +5202,11 @@ void RenderViewContextMenu::ExecOpenWebApp() {
       *app_id, apps::LaunchContainer::kLaunchContainerWindow, disposition,
       apps::LaunchSource::kFromMenu);
   launch_params.override_url = params_.link_url;
-  // Forwarding `params_.frame_origin`, `params_.frame_url.GetAsReferrer()`, and
+  // Forwarding `GetInitiatorOrigin()`, `params_.frame_url.GetAsReferrer()`, and
   // `params_.referrer_policy` directly mirrors
   // `GetOpenURLParamsWithExtraHeaders()` for other link context menu items
   // (e.g. `IDC_CONTENT_CONTEXT_OPENLINKNEWTAB`).
-  launch_params.initiator_origin = params_.frame_origin;
+  launch_params.initiator_origin = GetInitiatorOrigin();
   launch_params.referrer_url = params_.frame_url.GetAsReferrer();
   launch_params.referrer_policy = params_.referrer_policy;
   apps::AppServiceProxyFactory::GetForProfile(GetProfile())
@@ -5168,7 +5233,7 @@ void RenderViewContextMenu::ExecProtocolHandler(int event_flags,
   ui::mojom::WindowOpenDisposition disposition = ui::DispositionFromEventFlags(
       event_flags, ui::mojom::WindowOpenDisposition::kNewForegroundTab);
   OpenURL(handlers[handler_index].TranslateUrl(params_.link_url),
-          params_.frame_url, params_.frame_origin, disposition,
+          params_.frame_url, GetInitiatorOrigin(), disposition,
           ui::PAGE_TRANSITION_LINK);
 }
 
@@ -5180,7 +5245,7 @@ void RenderViewContextMenu::ExecOpenLinkInProfile(int profile_index) {
   base::FilePath profile_path = profile_link_paths_[profile_index];
   profiles::SwitchToProfile(
       profile_path, false,
-      base::BindOnce(OnBrowserCreated, params_.link_url, params_.frame_origin));
+      base::BindOnce(OnBrowserCreated, params_.link_url, GetInitiatorOrigin()));
 }
 
 #if BUILDFLAG(ENABLE_COMPOSE)
@@ -5366,14 +5431,15 @@ void RenderViewContextMenu::ExecSaveLinkAs() {
 
 void RenderViewContextMenu::ExecSaveAs() {
   RenderFrameHost* frame_host = GetRenderFrameHost();
+  if (!frame_host) {
+    return;
+  }
   bool is_large_data_url =
       params_.has_image_contents && params_.src_url.is_empty();
   if (params_.media_type == ContextMenuDataMediaType::kCanvas ||
       (params_.media_type == ContextMenuDataMediaType::kImage &&
        is_large_data_url)) {
-    if (frame_host) {
-      frame_host->SaveImageAt(params_.x, params_.y);
-    }
+    frame_host->SaveImageAt(params_.x, params_.y);
     return;
   }
 
@@ -5385,12 +5451,9 @@ void RenderViewContextMenu::ExecSaveAs() {
       url = replacement_url;
     }
   }
-  const bool is_plugin =
-      params_.media_type == ContextMenuDataMediaType::kPlugin;
-  RenderFrameHost* target_frame_host = nullptr;
 
 #if BUILDFLAG(ENABLE_PDF)
-  if (chrome_pdf::features::IsOopifPdfEnabled() && is_plugin &&
+  if (params_.media_type == ContextMenuDataMediaType::kPlugin &&
       IsFrameInPdfViewer(frame_host)) {
     // Give the PDF viewer a chance to handle the save.
     if (MaybePdfViewerHandlesSave(frame_host)) {
@@ -5398,22 +5461,11 @@ void RenderViewContextMenu::ExecSaveAs() {
     }
 
     // Handle the save here.
-    target_frame_host = pdf_frame_util::GetEmbedderHost(frame_host);
-    CHECK(target_frame_host);
-    url = target_frame_host->GetLastCommittedURL();
+    frame_host = pdf_frame_util::GetEmbedderHost(frame_host);
+    CHECK(frame_host);
+    url = frame_host->GetLastCommittedURL();
   }
 #endif  // BUILDFLAG(ENABLE_PDF)
-
-  if (!target_frame_host) {
-    target_frame_host =
-        is_plugin && extensions::MimeHandlerViewGuest::FromRenderFrameHost(
-                         frame_host)
-            ? source_web_contents_->GetOuterWebContentsFrame()
-            : frame_host;
-    if (!target_frame_host) {
-      return;
-    }
-  }
 
   net::HttpRequestHeaders headers;
 
@@ -5426,7 +5478,7 @@ void RenderViewContextMenu::ExecSaveAs() {
                         !params_.is_image_media_plugin_document;
   source_web_contents_->SaveFrameWithHeaders(url, referrer, headers.ToString(),
                                              params_.suggested_filename,
-                                             target_frame_host, is_subresource);
+                                             frame_host, is_subresource);
 }
 
 void RenderViewContextMenu::ExecGlic() {
@@ -5565,8 +5617,7 @@ void RenderViewContextMenu::ExecCopyImageAt() {
 
 #if !BUILDFLAG(IS_ANDROID)
   if (enterprise_data_protection::IsClipboardCopyAllowedByPolicyForUI(
-          GetWebContentsForDataControls()) &&
-      toast_features::IsEnabled(toast_features::kImageCopiedToast)) {
+          GetWebContentsForDataControls())) {
     auto* const toast_controller = GetToastController();
     if (toast_controller) {
       toast_controller->MaybeShowToast(ToastParams(ToastId::kImageCopied));
@@ -5766,8 +5817,7 @@ void RenderViewContextMenu::ExecCopyVideoFrame() {
   bool copy_allowed_by_policy =
       enterprise_data_protection::IsClipboardCopyAllowedByPolicyForUI(
           GetWebContentsForDataControls());
-  if (copy_allowed_by_policy &&
-      toast_features::IsEnabled(toast_features::kVideoFrameCopiedToast)) {
+  if (copy_allowed_by_policy) {
     auto* const toast_controller = GetToastController();
     if (toast_controller) {
       toast_controller->MaybeShowToast(ToastParams(ToastId::kVideoFrameCopied));
@@ -6169,27 +6219,17 @@ void RenderViewContextMenu::SearchForVideoFrame(
 void RenderViewContextMenu::PluginActionAt(
     const gfx::Point& location,
     blink::mojom::PluginActionType plugin_action) {
-  content::RenderFrameHost* plugin_rfh = nullptr;
+  content::RenderFrameHost* plugin_rfh =
+      source_web_contents_->GetPrimaryMainFrame();
 #if BUILDFLAG(ENABLE_PDF)
-  // A PDF plugin exists in a child frame embedded inside the PDF extension's
-  // frame. To trigger any plugin action, detect this child frame and trigger
-  // the actions from there.
   content::RenderFrameHost* rfh = GetRenderFrameHost();
-  if (chrome_pdf::features::IsOopifPdfEnabled() && IsFrameInPdfViewer(rfh)) {
-    // For OOPIF PDF viewer, the current frame should be the PDF plugin frame.
-    // The PDF extension frame shouldn't be performing any plugin actions.
+  if (IsFrameInPdfViewer(rfh)) {
+    // The current frame should be the PDF plugin frame. The PDF extension
+    // frame shouldn't be performing any plugin actions.
     CHECK(rfh->GetProcess()->IsPdf());
     plugin_rfh = rfh;
-  } else {
-    // For GuestView PDF viewer, find the plugin frame by using the PDF
-    // extension frame.
-    plugin_rfh = pdf_frame_util::FindPdfChildFrame(
-        source_web_contents_->GetPrimaryMainFrame());
   }
 #endif
-  if (!plugin_rfh) {
-    plugin_rfh = source_web_contents_->GetPrimaryMainFrame();
-  }
 
   plugin_rfh->ExecutePluginActionAtLocalLocation(location, plugin_action);
 
@@ -6226,6 +6266,17 @@ content::WebContents* RenderViewContextMenu::GetWebContentsForDataControls()
     }
   }
   return source_web_contents_;
+}
+
+url::Origin RenderViewContextMenu::GetInitiatorOrigin() const {
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (is_source_pdf_process_) {
+    return extensions::util::SanitizeInitiatorOriginForPdfProcess(
+               params_.frame_origin)
+        .value_or(url::Origin());
+  }
+#endif
+  return params_.frame_origin;
 }
 
 BrowserWindowInterface* RenderViewContextMenu::GetBrowser() const {
@@ -6275,12 +6326,9 @@ void RenderViewContextMenu::MaybePrepareForLensQuery() {
   }
 
   // Lens preparation
-  if (lens::features::GetShouldIssuePreconnectForLens()) {
-    IssuePreconnectionToUrl(lens::features::GetPreconnectKeyForLens(),
-                            lens::features::GetHomepageURLForLens());
-  }
-  if (lens::features::GetShouldIssueProcessPrewarmingForLens() &&
-      !base::SysInfo::IsLowEndDevice()) {
+  IssuePreconnectionToUrl(/*anonymization_key_url=*/"https://google.com",
+                          lens::kHomepageURLForLens);
+  if (!base::SysInfo::IsLowEndDevice()) {
     content::SpareRenderProcessHostManager::Get().WarmupSpare(browser_context_);
   }
 }
@@ -6304,7 +6352,40 @@ void RenderViewContextMenu::ShowClipboardHistoryMenu(int event_flags) {
 
   ash::ClipboardHistoryController::Get()->ShowMenu(
       gfx::Rect(anchor_point_in_screen, gfx::Size()), source_type,
-      chromeos::clipboard_history::ShowSource::kRenderViewContextMenu);
+      chromeos::clipboard_history::ShowSource::kRenderViewContextMenu,
+      ash::ClipboardHistoryController::OnMenuClosingCallback(),
+      CreateCanPasteCallback());
+}
+
+void RenderViewContextMenu::PasteClipboardHistoryItem(
+    const base::UnguessableToken& item_id,
+    int event_flags) {
+  ash::ClipboardHistoryController::Get()->PasteClipboardItemById(
+      item_id.ToString(), event_flags,
+      chromeos::clipboard_history::ShowSource::kRenderViewContextSubmenu,
+      CreateCanPasteCallback());
+}
+
+base::RepeatingCallback<bool()>
+RenderViewContextMenu::CreateCanPasteCallback() {
+  // Without a check, Ash pastes into whichever frame is focused.
+  if (!base::FeatureList::IsEnabled(kContextMenuCommandsTargetSourceFrame)) {
+    return base::RepeatingCallback<bool()>();
+  }
+
+  // Ash delivers the paste from a task that it posts after an item is chosen,
+  // possibly after this menu has been destroyed. Ash pastes into whichever view
+  // has focus, so the source frame's view must have focus too.
+  return base::BindRepeating(
+      [](base::WeakPtr<RenderViewContextMenu> menu) {
+        if (!menu || !menu->CanSendEditCommandToSourceFrame()) {
+          return false;
+        }
+        content::RenderFrameHost* source_frame =
+            menu->source_document_at_menu_open_.AsRenderFrameHostIfValid();
+        return source_frame->GetView() && source_frame->GetView()->HasFocus();
+      },
+      weak_pointer_factory_.GetWeakPtr());
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -6324,12 +6405,23 @@ void RenderViewContextMenu::OpenLinkInSplitView() {
          tab_strip_model->GetSplitData(split_id)->ListTabs()) {
       if (tab != source_tab) {
         // Navigate the tab that wasn't the source of the context menu to the
-        // URL
-        content::NavigationController::LoadURLParams params(params_.link_url);
-        params.initiator_origin = params_.frame_origin;
-        params.started_from_context_menu = true;
-        params.transition_type = ui::PAGE_TRANSITION_LINK;
-        params.referrer = CreateReferrer(params_.link_url, params_);
+        // URL. Preserve source attribution and mark as renderer-initiated so
+        // pending cross-origin navigations cannot spoof the partner tab's
+        // omnibox while still allowing link-click context-menu attribution.
+        OpenURLParams open_params = GetOpenURLParamsWithExtraHeaders(
+            params_.link_url, params_.frame_url, GetInitiatorOrigin(),
+            ui::mojom::WindowOpenDisposition::kCurrentTab,
+            ui::PAGE_TRANSITION_LINK,
+            /*extra_headers=*/std::string(),
+            /*started_from_context_menu=*/true);
+        open_params.is_renderer_initiated = true;
+        open_params.user_gesture = true;
+        if (content::RenderFrameHost* source_rfh =
+                source_document_at_menu_open_.AsRenderFrameHostIfValid()) {
+          open_params.initiator_navigation_state =
+              source_rfh->GetCurrentInitiatorNavigationState();
+        }
+        content::NavigationController::LoadURLParams params(open_params);
         auto navigation_handle =
             tab->GetContents()->GetController().LoadURLWithParams(params);
         if (navigation_handle) {
@@ -6344,7 +6436,7 @@ void RenderViewContextMenu::OpenLinkInSplitView() {
   } else {
     // Create new background tab.
     OpenURLParams params = GetOpenURLParamsWithExtraHeaders(
-        params_.link_url, params_.frame_url, params_.frame_origin,
+        params_.link_url, params_.frame_url, GetInitiatorOrigin(),
         ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
         ui::PAGE_TRANSITION_LINK,
         /*extra_headers=*/std::string(), /*started_from_context_menu=*/true);

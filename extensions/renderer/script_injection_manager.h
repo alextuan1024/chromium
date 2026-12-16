@@ -82,7 +82,8 @@ class ScriptInjectionManager : public UserScriptSetManager::Observer {
   // document load states and IPCs.
   class RFOHelper;
 
-  using FrameStatusMap = std::map<content::RenderFrame*, mojom::RunLocation>;
+  using FrameStatusMap =
+      std::map<raw_ptr<content::RenderFrame>, mojom::RunLocation>;
 
   using ScriptInjectionVector = std::vector<std::unique_ptr<ScriptInjection>>;
 
@@ -124,8 +125,7 @@ class ScriptInjectionManager : public UserScriptSetManager::Observer {
   FrameStatusMap frame_statuses_;
 
   // The frames currently being injected into, so long as that frame is valid.
-  std::set<raw_ptr<content::RenderFrame, SetExperimental>>
-      active_injection_frames_;
+  std::set<raw_ptr<content::RenderFrame>> active_injection_frames_;
 
   // The collection of RFOHelpers.
   std::vector<std::unique_ptr<RFOHelper>> rfo_helpers_;

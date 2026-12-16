@@ -6,13 +6,17 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "base/base64.h"
 #include "base/containers/extend.h"
 #include "base/feature_list.h"
 #include "base/i18n/case_conversion.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "components/affiliations/core/browser/affiliation_utils.h"
@@ -27,6 +31,7 @@
 #include "components/password_manager/core/browser/password_manager_client.h"
 #include "components/password_manager/core/browser/password_manager_driver.h"
 #include "components/password_manager/core/browser/password_manager_util.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/password_sync_util.h"
 #include "components/password_manager/core/browser/password_ui_utils.h"
 #include "components/password_manager/core/browser/ui/credential_ui_entry.h"
@@ -36,6 +41,7 @@
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/strings/grit/components_strings.h"
 #include "components/sync/base/features.h"
 #include "components/sync/service/sync_service.h"
 #include "components/sync/service/sync_user_settings.h"
@@ -98,12 +104,11 @@ Suggestion::PasswordSuggestionDetails GetSuggestionDetailsForRecoveryFlow(
   CHECK(credential.backup_password_value);
 
   return Suggestion::PasswordSuggestionDetails(
-      credential.username_value, credential.password_value,
-      credential.backup_password_value.value(), credential.realm,
-      credential.is_grouped_affiliation);
+      credential.username_value,
+      PasswordString(std::u16string(credential.password_value)),
+      PasswordString(std::u16string(credential.backup_password_value.value())),
+      credential.realm, credential.is_grouped_affiliation);
 }
-
-
 
 void AppendBackupSuggestion(const autofill::PasswordAndMetadata& credential,
                             std::vector<Suggestion>* suggestions) {
@@ -132,7 +137,13 @@ void AppendSuggestionIfMatching(
   std::u16string lower_suggestion =
       base::i18n::ToLower(credential.username_value);
   std::u16string lower_contents = base::i18n::ToLower(field_contents);
-  if (base::StartsWith(lower_suggestion, lower_contents,
+  // Grouped credentials are intentionally omitted from the renderer, so do not
+  // filter them against the renderer-supplied `field_contents`. Otherwise a
+  // compromised renderer could probe username prefixes via
+  // `SetSuggestionAvailability()` or `HideSuggestions()` /
+  // `ClearPreviewedForm()` IPCs.
+  if (credential.is_grouped_affiliation ||
+      base::StartsWith(lower_suggestion, lower_contents,
                        base::CompareCase::SENSITIVE)) {
     bool replaced_username;
     Suggestion suggestion(
@@ -255,7 +266,7 @@ Suggestion CreateFillPasswordChildSuggestion(
           IDS_PASSWORD_MANAGER_MANUAL_FALLBACK_FILL_PASSWORD_ENTRY),
       SuggestionType::kFillPassword);
   fill_password.payload = Suggestion::PasswordSuggestionDetails(
-      credential.username, credential.password.value(),
+      credential.username, credential.password,
       credential.GetFirstSignonRealm(),
       password_manager_util::GetHumanReadableRealm(
           credential.GetFirstSignonRealm()),
@@ -315,8 +326,7 @@ void AppendManualFallbackSuggestions(
         ReplaceEmptyUsername(credential.username, &replaced);
     suggestion.labels = {{autofill::Suggestion::Text(maybe_username)}};
     Suggestion::PasswordSuggestionDetails payload(
-        credential.username, credential.password.value(),
-        domain_info.signon_realm,
+        credential.username, credential.password, domain_info.signon_realm,
         /*display_signon_realm=*/base::UTF8ToUTF16(domain_info.name),
         is_cross_origin.value());
     suggestion.payload = payload;
@@ -392,6 +402,39 @@ void RecordPendingStatePromoHistogram(FillingReauthPromoShown sample) {
 
 #endif
 
+void RecordTrustedVaultPromoHistogram(
+    [[maybe_unused]] FillingReauthPromoShown sample) {
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+  if (base::FeatureList::IsEnabled(
+          password_manager::features::
+              kPasswordSignInInContextErrorResolution)) {
+    base::UmaHistogramEnumeration(kTrustedVaultPromoHistogramName, sample);
+  }
+#endif
+}
+
+Suggestion CreateTrustedVaultUnlockEntry() {
+  Suggestion suggestion(SuggestionType::kPendingStateTrustedVaultError);
+  suggestion.main_text =
+      Suggestion::Text(l10n_util::GetStringUTF16(
+                           IDS_PASSWORD_MANAGER_UNLOCK_TRUSTED_VAULT_PROMO),
+                       Suggestion::Text::IsPrimary(true),
+                       Suggestion::Text::ShouldTruncate(false));
+  suggestion.icon = Suggestion::Icon::kGooglePasswordManager;
+  suggestion.filtration_policy = Suggestion::FiltrationPolicy::kStatic;
+  return suggestion;
+}
+
+void CreateEntryForTrustedVaultUnlock(std::vector<Suggestion>& suggestions) {
+  if (!suggestions.empty()) {
+    Suggestion separator(SuggestionType::kSeparator);
+    separator.filtration_policy = Suggestion::FiltrationPolicy::kStatic;
+    suggestions.push_back(std::move(separator));
+  }
+
+  suggestions.emplace_back(CreateTrustedVaultUnlockEntry());
+}
 }  // namespace
 
 PasswordSuggestionGenerator::PasswordSuggestionGenerator(
@@ -528,18 +571,23 @@ std::vector<Suggestion> PasswordSuggestionGenerator::GetSuggestionsForDomain(
           .has_value();
 #endif
 
-  // Don't return early if there is a QR code suggestion. It still needs to be
-  // appended later in the footer section.
+  const bool has_trusted_vault_error = ShouldShowTrustedVaultUnlock();
+  const bool is_signup_form = offers_generation && !fill_data.has_value();
+  const bool show_trusted_vault_error =
+      has_trusted_vault_error && !is_signup_form;
+
+  // Don't return early if there is a QR code suggestion or trusted vault error.
+  // They still need to be appended later in the footer section.
   if (!fill_data.has_value() && !uses_passkeys && !has_qr &&
-      suggestions.empty()) {
+      suggestions.empty() && !show_trusted_vault_error) {
     // Probably the credential was deleted in the mean time.
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
     if (CanShowPendingStatePromo(*password_client_)) {
       RecordPendingStatePromoHistogram(FillingReauthPromoShown::kShownAlone);
+      RecordTrustedVaultPromoHistogram(FillingReauthPromoShown::kNotShown);
       CreateEntryForPendingStateSignin(suggestions);
     }
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
-
     return suggestions;
   }
 
@@ -550,7 +598,7 @@ std::vector<Suggestion> PasswordSuggestionGenerator::GetSuggestionsForDomain(
   }
 
   // Add password generation entry, if available.
-  if (offers_generation) {
+  if (offers_generation && !has_trusted_vault_error) {
     suggestions.emplace_back(CreateGenerationEntry());
   }
 
@@ -567,6 +615,15 @@ std::vector<Suggestion> PasswordSuggestionGenerator::GetSuggestionsForDomain(
   }
 #endif
 
+  if (show_trusted_vault_error) {
+    RecordTrustedVaultPromoHistogram(
+        suggestions.empty()
+            ? FillingReauthPromoShown::kShownAlone
+            : FillingReauthPromoShown::kShownWithOtherSuggestions);
+    CreateEntryForTrustedVaultUnlock(suggestions);
+  } else if (!suggestions.empty()) {
+    RecordTrustedVaultPromoHistogram(FillingReauthPromoShown::kNotShown);
+  }
   // Add "Manage all passwords" link to settings.
   AppendOptionalFooterSection(&suggestions);
 
@@ -754,4 +811,24 @@ PasswordSuggestionGenerator::GetWebauthnInlineQrCodeSuggestion() const {
   return std::nullopt;
 }
 
+bool PasswordSuggestionGenerator::ShouldShowTrustedVaultUnlock() const {
+  if (!password_manager_util::ShouldShowTrustedVaultErrorInAutofill(
+          password_client_, password_manager_driver_)) {
+    return false;
+  }
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  if (CanShowPendingStatePromo(*password_client_)) {
+    return false;
+  }
+#endif
+  return true;
+}
+
+std::optional<autofill::Suggestion>
+PasswordSuggestionGenerator::GetTrustedVaultUnlockSuggestion() const {
+  if (ShouldShowTrustedVaultUnlock()) {
+    return CreateTrustedVaultUnlockEntry();
+  }
+  return std::nullopt;
+}
 }  // namespace password_manager

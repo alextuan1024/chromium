@@ -87,10 +87,6 @@
 #include "chrome/browser/ash/arc/session/arc_session_manager.h"
 #include "chrome/browser/ash/arc/tracing/arc_app_performance_tracing.h"
 #include "chrome/browser/ash/arc/tracing/arc_app_performance_tracing_session.h"
-#include "chrome/browser/ash/borealis/borealis_installer.h"
-#include "chrome/browser/ash/borealis/borealis_service.h"
-#include "chrome/browser/ash/borealis/borealis_service_factory.h"
-#include "chrome/browser/ash/borealis/borealis_types.mojom.h"
 #include "chrome/browser/ash/bruschetta/bruschetta_installer.h"
 #include "chrome/browser/ash/bruschetta/bruschetta_service.h"
 #include "chrome/browser/ash/bruschetta/bruschetta_service_factory.h"
@@ -147,6 +143,7 @@
 #include "chrome/browser/ui/webui/ash/crostini_installer/crostini_installer_ui.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chromeos/ash/components/browser_context_helper/annotated_account_id.h"
+#include "chromeos/ash/components/browser_delegate/browser_controller.h"
 #include "chromeos/ash/components/browser_delegate/browser_delegate.h"
 #include "chromeos/ash/components/dbus/dbus_thread_manager.h"
 #include "chromeos/ash/components/dbus/session_manager/session_manager_client.h"
@@ -204,6 +201,9 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
+#include "extensions/browser/app_window/app_window.h"
+#include "extensions/browser/app_window/app_window_registry.h"
+#include "extensions/browser/app_window/native_app_window.h"
 #include "extensions/browser/event_router.h"
 #include "extensions/browser/extension_action.h"
 #include "extensions/browser/extension_action_manager.h"
@@ -253,7 +253,9 @@
 #include "ui/ozone/public/ozone_platform.h"
 #include "ui/ozone/public/system_input_injector.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
 #include "ui/views/window/caption_button_types.h"
+#include "ui/views/window/dialog_delegate.h"
 #include "ui/wm/core/coordinate_conversion.h"
 #include "ui/wm/core/cursor_manager.h"
 #include "ui/wm/core/window_properties.h"
@@ -851,6 +853,39 @@ bool IsFrameVisible(views::Widget* widget) {
                                      ? widget->non_client_view()->frame_view()
                                      : nullptr;
   return frame_view && frame_view->GetEnabled() && frame_view->GetVisible();
+}
+
+// Returns true if `widget` is for an app window that may have no frame header.
+bool IsFramelessAppWindowAllowed(views::Widget* widget,
+                                 content::BrowserContext* browser_context) {
+  aura::Window* window = widget->GetNativeWindow();
+  if (window->GetProperty(chromeos::kWindowStateTypeKey) ==
+      chromeos::WindowStateType::kPip) {
+    return true;
+  }
+  // Top-level dialogs without a parent are system app windows, and use the
+  // bubble frame unless they opt out of the custom frame.
+  views::DialogDelegate* dialog = widget->widget_delegate()->AsDialogDelegate();
+  if (dialog && dialog->use_custom_frame()) {
+    return true;
+  }
+  // Floating browser windows (TYPE_FLOATING, exposed as BrowserType::kOther),
+  // such as Document PiP when kPipAutoLayoutToggle is disabled and
+  // always-on-top popups, use PictureInPictureBrowserFrameViewAsh and have no
+  // FrameHeader.
+  ash::BrowserDelegate* browser =
+      ash::BrowserController::GetInstance()->GetBrowserForWindow(window);
+  if (browser && browser->GetType() == ash::BrowserType::kOther) {
+    return true;
+  }
+  // Chrome Apps created with `frame: 'none'` use NativeAppWindowFrameView and
+  // have no FrameHeader.
+  if (auto* registry = extensions::AppWindowRegistry::Get(browser_context)) {
+    if (auto* app_window = registry->GetAppWindowForNativeWindow(window)) {
+      return app_window->GetBaseWindow()->IsFrameless();
+    }
+  }
+  return false;
 }
 
 void ConvertPointToHost(aura::Window* root_window, gfx::PointF* location) {
@@ -1854,7 +1889,8 @@ ExtensionFunction::ResponseAction AutotestPrivateGetArcStateFunction::Run() {
   const base::TimeTicks start_time = arc_session_manager->start_time();
 
   arc_state.provisioned = arc::IsArcProvisioned(profile);
-  arc_state.tos_needed = arc::IsArcTermsOfServiceNegotiationNeeded(profile);
+  arc_state.tos_needed = arc::IsArcTermsOfServiceNegotiationNeeded(
+      CHECK_DEREF(g_browser_process->local_state()), profile);
   arc_state.pre_start_time = pre_start_time.is_null()
                                  ? 0
                                  : (now_time - (now_ticks - pre_start_time))
@@ -2673,77 +2709,6 @@ void AutotestPrivateImportCrostiniFunction::CrostiniImported(
     Respond(NoArguments());
   } else {
     Respond(Error("Error importing crostini"));
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// AutotestPrivateInstallBorealisFunction
-///////////////////////////////////////////////////////////////////////////////
-
-class AutotestPrivateInstallBorealisFunction::InstallationObserver
-    : public borealis::BorealisInstaller::Observer {
- public:
-  InstallationObserver(
-      Profile* profile,
-      base::OnceCallback<void(std::string)> completion_callback)
-      : observation_(this),
-        completion_callback_(std::move(completion_callback)) {
-    observation_.Observe(
-        &borealis::BorealisServiceFactory::GetForProfile(profile)->Installer());
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](Profile* profile) {
-              borealis::BorealisServiceFactory::GetForProfile(profile)
-                  ->Installer()
-                  .Start();
-            },
-            profile));
-  }
-
-  void OnProgressUpdated(double fraction_complete) override {}
-
-  void OnStateUpdated(
-      borealis::BorealisInstaller::InstallingState new_state) override {}
-
-  void OnInstallationEnded(borealis::mojom::InstallResult result,
-                           const std::string& error_description) override {
-    std::move(completion_callback_)
-        .Run(result == borealis::mojom::InstallResult::kSuccess
-                 ? ""
-                 : "Failed to install Borealis: " + error_description);
-  }
-
-  void OnCancelInitiated() override {}
-
- private:
-  base::ScopedObservation<borealis::BorealisInstaller,
-                          borealis::BorealisInstaller::Observer>
-      observation_;
-  base::OnceCallback<void(std::string)> completion_callback_;
-};
-
-AutotestPrivateInstallBorealisFunction::
-    AutotestPrivateInstallBorealisFunction() = default;
-
-AutotestPrivateInstallBorealisFunction::
-    ~AutotestPrivateInstallBorealisFunction() = default;
-
-ExtensionFunction::ResponseAction
-AutotestPrivateInstallBorealisFunction::Run() {
-  Profile* profile = Profile::FromBrowserContext(browser_context());
-  installation_observer_ = std::make_unique<InstallationObserver>(
-      profile,
-      base::BindOnce(&AutotestPrivateInstallBorealisFunction::Complete, this));
-  return RespondLater();
-}
-
-void AutotestPrivateInstallBorealisFunction::Complete(
-    std::string error_or_empty) {
-  if (error_or_empty.empty()) {
-    Respond(NoArguments());
-  } else {
-    Respond(Error(error_or_empty));
   }
 }
 
@@ -4048,13 +4013,15 @@ AutotestPrivateGetAppWindowListFunction::Run() {
     } else {
       auto* no_frame_header_widget =
           views::Widget::GetWidgetForNativeWindow(window);
-      // All widgets for app windows in chromeos should have a frame. Non app
-      // windows may not have a frame and frame mode will be NONE.
-      // TODO(b/585323198): CHECK-exclusion: Restore to CHECK once frameless
-      // PiP and Live Caption window handling is fixed.
-      DCHECK(!no_frame_header_widget ||
-             no_frame_header_widget->GetNativeWindow()->GetType() !=
-                 aura::client::WINDOW_TYPE_NORMAL);
+      // All widgets for app windows in chromeos should have a frame, except
+      // for PiP windows, bubble frame dialogs, and frameless Chrome Apps. Non
+      // app windows may not have a frame. `frameMode` is 'undefined' if the
+      // window is frameless.
+      CHECK(!no_frame_header_widget ||
+            no_frame_header_widget->GetNativeWindow()->GetType() !=
+                aura::client::WINDOW_TYPE_NORMAL ||
+            IsFramelessAppWindowAllowed(no_frame_header_widget,
+                                        browser_context()));
       window_info.frame_mode = api::autotest_private::FrameMode::kNone;
       window_info.is_frame_visible = false;
     }
@@ -5878,8 +5845,21 @@ ExtensionFunction::ResponseAction
 AutotestPrivateIsInputMethodReadyForTestingFunction::Run() {
   ash::TextInputMethod* engine =
       ash::IMEBridge::Get()->GetCurrentEngineHandler();
-  return RespondNow(
-      WithArguments(engine && engine->IsReadyForTesting()));  // IN-TEST
+  if (!engine) {
+    return RespondNow(WithArguments(false));
+  }
+  engine->IsReadyForTesting(base::BindOnce(  // IN-TEST
+      &AutotestPrivateIsInputMethodReadyForTestingFunction::
+          OnIsInputMethodReady,
+      this));
+  // `IsReadyForTesting()` responds synchronously for extension-backed or
+  // disconnected engines and asynchronously over Mojo for native engines.
+  return did_respond() ? AlreadyResponded() : RespondLater();
+}
+
+void AutotestPrivateIsInputMethodReadyForTestingFunction::OnIsInputMethodReady(
+    bool is_ready) {
+  Respond(WithArguments(is_ready));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -5980,8 +5960,10 @@ AutotestPrivateMakeFuseboxTempDirFunction::Run() {
   if (!server) {
     return RespondNow(Error("Fusebox server instance not available"));
   }
-  server->MakeTempDir(base::BindOnce(
-      &AutotestPrivateMakeFuseboxTempDirFunction::OnMakeTempDir, this));
+  server->MakeTempDir(
+      browser_context(),
+      base::BindOnce(&AutotestPrivateMakeFuseboxTempDirFunction::OnMakeTempDir,
+                     this));
   return RespondLater();
 }
 

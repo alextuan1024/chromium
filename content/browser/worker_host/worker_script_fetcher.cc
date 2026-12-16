@@ -6,7 +6,10 @@
 
 #include <variant>
 
+#include "base/auto_reset.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/task/single_thread_task_runner.h"
 #include "content/browser/connection_allowlist_utils.h"
 #include "content/browser/data_url_loader_factory.h"
@@ -31,6 +34,7 @@
 #include "content/browser/worker_host/network_restrictions_worker_throttle.h"
 #include "content/browser/worker_host/worker_script_loader.h"
 #include "content/browser/worker_host/worker_script_loader_factory.h"
+#include "content/common/features.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/child_process_host.h"
@@ -45,10 +49,12 @@
 #include "content/public/common/content_features.h"
 #include "content/public/common/referrer.h"
 #include "content/public/common/url_constants.h"
+#include "content/public/common/url_utils.h"
 #include "ipc/constants.mojom.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/isolation_info.h"
+#include "net/base/net_errors.h"
 #include "net/http/http_request_headers.h"
 #include "net/storage_access_api/status.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -280,7 +286,6 @@ void WorkerScriptFetcher::CreateAndStart(
     scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory_override,
     StoragePartitionImpl* storage_partition,
     const std::string& storage_domain,
-    DevToolsAgentHostImpl* devtools_agent_host,
     const base::UnguessableToken& devtools_worker_token,
     bool require_cross_site_request_for_cookies,
     net::StorageAccessApiStatus storage_access_api_status,
@@ -291,7 +296,6 @@ void WorkerScriptFetcher::CreateAndStart(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(client_security_state, base::NotFatalUntil::M160);
   CHECK(storage_partition, base::NotFatalUntil::M160);
-  CHECK(devtools_agent_host, base::NotFatalUntil::M160);
   DCHECK(request_destination == network::mojom::RequestDestination::kWorker ||
          request_destination ==
              network::mojom::RequestDestination::kSharedWorker)
@@ -348,7 +352,7 @@ void WorkerScriptFetcher::CreateAndStart(
   // we should use its token for throttling.
   if (creator_worker) {  // a nested dedicated worker
     resource_request->throttling_profile_id =
-        creator_worker->GetToken().value();
+        creator_worker->GetDevToolsToken().value();
   } else {
     RenderFrameHostImpl* local_root_rfh = creator_render_frame_host;
     while (!local_root_rfh->is_local_root()) {
@@ -427,16 +431,16 @@ void WorkerScriptFetcher::CreateAndStart(
   WorkerScriptFetcher::CreateScriptLoader(
       worker_process_id, worker_token, request_initiator_storage_key,
       initial_request_url, ancestor_render_frame_host,
-      creator_render_frame_host, trusted_isolation_info,
+      creator_render_frame_host, creator_worker, trusted_isolation_info,
       std::move(client_security_state), std::move(resource_request),
       std::move(factory_bundle_for_browser),
       std::move(subresource_loader_factories),
       std::move(service_worker_context), service_worker_handle,
       std::move(blob_url_loader_factory),
-      std::move(url_loader_factory_override), devtools_agent_host,
-      devtools_worker_token, require_cross_site_request_for_cookies,
-      worker_network_restrictions_id, creator_network_restrictions_id,
-      std::move(creator_policies), std::move(callback));
+      std::move(url_loader_factory_override), devtools_worker_token,
+      require_cross_site_request_for_cookies, worker_network_restrictions_id,
+      creator_network_restrictions_id, std::move(creator_policies),
+      std::move(callback));
 }
 
 void WorkerScriptFetcher::CreateScriptLoader(
@@ -446,6 +450,7 @@ void WorkerScriptFetcher::CreateScriptLoader(
     const GURL& initial_request_url,
     RenderFrameHostImpl& ancestor_render_frame_host,
     RenderFrameHostImpl* creator_render_frame_host,
+    const DedicatedWorkerHost* creator_worker,
     const net::IsolationInfo& trusted_isolation_info,
     network::mojom::ClientSecurityStatePtr client_security_state,
     std::unique_ptr<network::ResourceRequest> resource_request,
@@ -457,7 +462,6 @@ void WorkerScriptFetcher::CreateScriptLoader(
     ServiceWorkerMainResourceHandle* service_worker_handle,
     scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
     scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory_override,
-    DevToolsAgentHostImpl* devtools_agent_host,
     const base::UnguessableToken& devtools_worker_token,
     bool require_cross_site_request_for_cookies,
     const base::UnguessableToken& worker_network_restrictions_id,
@@ -465,7 +469,6 @@ void WorkerScriptFetcher::CreateScriptLoader(
     std::optional<PolicyContainerPolicies> creator_policies,
     WorkerScriptFetcher::CompletionCallback callback) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
-  CHECK(devtools_agent_host, base::NotFatalUntil::M160);
   CHECK(client_security_state, base::NotFatalUntil::M160);
   TRACE_EVENT("loading", "WorkerScriptFetcher::CreateScriptLoader");
 
@@ -556,7 +559,8 @@ void WorkerScriptFetcher::CreateScriptLoader(
             factory_process->GetDeprecatedID(), request_initiator,
             net::IsolationInfo(), source_id, &bypass_redirect_checks),
         devtools_instrumentation::WillCreateURLLoaderFactoryParams::
-            ForWorkerMainScript(devtools_agent_host, devtools_worker_token,
+            ForWorkerMainScript(resource_request->destination, creator_worker,
+                                devtools_worker_token,
                                 ancestor_render_frame_host));
 
     factory_bundle_for_browser_info->set_bypass_redirect_checks(
@@ -710,11 +714,15 @@ WorkerScriptFetcher::CreateFactoryBundle(
   return factory_bundle;
 }
 
+// LINT.IfChange(DetermineFinalResponseUrl)
 GURL WorkerScriptFetcher::DetermineFinalResponseUrl(
     const GURL& initial_request_url,
     blink::mojom::WorkerMainScriptLoadParams* main_script_load_params) {
   CHECK(main_script_load_params, base::NotFatalUntil::M160);
 
+  // Local-scheme requests never produce redirects or service worker responses
+  // (enforced in `WorkerScriptLoader` and
+  // `WorkerScriptFetcher::OnReceiveRedirect`).
   if (initial_request_url.SchemeIsLocal()) {
     return initial_request_url;
   }
@@ -737,6 +745,7 @@ GURL WorkerScriptFetcher::DetermineFinalResponseUrl(
   // No redirection happened. The initial request URL was used for the response.
   return initial_request_url;
 }
+// LINT.ThenChange(//third_party/blink/renderer/core/workers/dedicated_worker.cc:DetermineFinalResponseUrl)
 
 // static
 PolicyContainerPolicies
@@ -771,11 +780,20 @@ void WorkerScriptFetcher::Start(
       base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
           script_loader_factory_.get());
 
-  url_loader_ = blink::ThrottlingURLLoader::CreateLoaderAndStart(
-      std::move(shared_url_loader_factory), std::move(throttles), request_id_,
-      network::mojom::kURLLoadOptionNone, resource_request_.get(), this,
-      kWorkerScriptLoadTrafficAnnotation,
-      base::SingleThreadTaskRunner::GetCurrentDefault());
+  url_loader_ = blink::ThrottlingURLLoader::CreateLoader(
+      std::move(throttles), this, kWorkerScriptLoadTrafficAnnotation,
+      /*client_receiver_delegate=*/nullptr);
+  // A throttle can cancel the request synchronously inside Start(), which
+  // invokes OnComplete() before Start() returns. Defer completion while
+  // `is_starting_` is set so this fetcher outlives Start() and callers of
+  // CreateAndStart() (such as SharedWorkerServiceImpl::CreateWorker()) never
+  // see their callback run re-entrantly.
+  base::AutoReset<bool> is_starting(&is_starting_, true);
+  url_loader_->Start(std::move(shared_url_loader_factory), request_id_,
+                     network::mojom::kURLLoadOptionNone,
+                     resource_request_.get(),
+                     base::SingleThreadTaskRunner::GetCurrentDefault(),
+                     /*cors_exempt_header_list=*/std::nullopt);
 }
 
 void WorkerScriptFetcher::OnReceiveEarlyHints(
@@ -789,6 +807,8 @@ void WorkerScriptFetcher::OnReceiveResponse(
     std::optional<mojo_base::BigBuffer> cached_metadata) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(!cached_metadata, base::NotFatalUntil::M160);
+  // Responses arrive over mojo, never synchronously inside Start().
+  CHECK(!is_starting_);
   if (!body) {
     return;
   }
@@ -810,7 +830,10 @@ void WorkerScriptFetcher::OnReceiveResponse(
   if (main_script_load_params_->response_head->parsed_headers) {
     std::move(callback_).Run(std::move(main_script_load_params_),
                              nullptr /* completion_status */);
-    script_loader_factory_->GetScriptLoader()->OnFetcherCallbackCalled();
+    if (base::WeakPtr<WorkerScriptLoader> script_loader =
+            script_loader_factory_->GetScriptLoader()) {
+      script_loader->OnFetcherCallbackCalled();
+    }
     delete this;
     return;
   }
@@ -825,6 +848,24 @@ void WorkerScriptFetcher::OnReceiveRedirect(
     const net::RedirectInfo& redirect_info,
     network::mojom::URLResponseHeadPtr response_head) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+  // Redirects arrive asynchronously, never synchronously inside Start().
+  CHECK(!is_starting_);
+
+  const GURL& current_url = redirect_infos_.empty()
+                                ? resource_request_->url
+                                : redirect_infos_.back().new_url;
+  if ((current_url.SchemeIsLocal() ||
+       !IsSafeRedirectTarget(current_url, redirect_info.new_url)) &&
+      base::FeatureList::IsEnabled(
+          features::kWorkerScriptLocalSchemeRedirectCheck)) {
+    // Reset `url_loader_` before `OnComplete()` deletes `this` so that
+    // `ThrottlingURLLoader`'s `WeakWrapperSharedURLLoaderFactory` does not
+    // outlive `script_loader_factory_`.
+    url_loader_.reset();
+    OnComplete(network::URLLoaderCompletionStatus(net::ERR_UNSAFE_REDIRECT));
+    return;
+  }
+
   redirect_infos_.push_back(redirect_info);
   redirect_response_heads_.push_back(std::move(response_head));
   url_loader_->FollowRedirect(/*headers_update_params=*/{});
@@ -853,8 +894,21 @@ void WorkerScriptFetcher::OnComplete(
   // `WorkerScriptFetcher`.
   CHECK_NE(status.error_code, net::OK);
 
+  if (is_starting_) {
+    // A throttle canceled the request synchronously inside Start(). Report it
+    // from a separate task so `this` is not deleted mid-Start() and callers of
+    // CreateAndStart() are not re-entered while still on the stack.
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&WorkerScriptFetcher::OnComplete,
+                                  weak_factory_.GetWeakPtr(), status));
+    return;
+  }
+
   std::move(callback_).Run(/*main_script_load_params=*/nullptr, &status);
-  script_loader_factory_->GetScriptLoader()->OnFetcherCallbackCalled();
+  if (base::WeakPtr<WorkerScriptLoader> script_loader =
+          script_loader_factory_->GetScriptLoader()) {
+    script_loader->OnFetcherCallbackCalled();
+  }
   delete this;
 }
 
@@ -868,7 +922,10 @@ void WorkerScriptFetcher::DidParseHeaders(
 
   std::move(callback_).Run(std::move(main_script_load_params_),
                            nullptr /* completion_status */);
-  script_loader_factory_->GetScriptLoader()->OnFetcherCallbackCalled();
+  if (base::WeakPtr<WorkerScriptLoader> script_loader =
+          script_loader_factory_->GetScriptLoader()) {
+    script_loader->OnFetcherCallbackCalled();
+  }
   delete this;
 }
 

@@ -44,6 +44,8 @@
 #include "chrome/browser/prefs/browser_prefs.h"
 #include "chrome/browser/prefs/pref_service_syncable_util.h"
 #include "chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.h"
+#include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_key.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_observer.h"
@@ -159,6 +161,16 @@ using content::BrowserThread;
 using content::DownloadManagerDelegate;
 using testing::NiceMock;
 using testing::Return;
+
+// Returns `path`, or a new unique temporary profile directory if `path` is
+// empty.
+base::FilePath PathOrNewTempProfilePath(const base::FilePath& path) {
+  if (!path.empty()) {
+    return path;
+  }
+  return base::CreateUniqueTempDirectoryScopedToTestInDir(
+      base::PathService::CheckedGet(chrome::DIR_USER_DATA));
+}
 }  // namespace
 
 TestingProfile::TestingFactory::TestingFactory(
@@ -264,7 +276,7 @@ TestingProfile::TestingProfile(
     bool profile_load_tracker_enabled
 #endif
     )
-    : Profile(otr_profile_id),
+    : Profile(PathOrNewTempProfilePath(path), otr_profile_id),
       prefs_(std::move(prefs)),
       original_profile_(parent),
       guest_session_(guest_session),
@@ -272,7 +284,6 @@ TestingProfile::TestingProfile(
 #if BUILDFLAG(ENABLE_EXTENSIONS)
       extension_special_storage_policy_(extension_policy),
 #endif
-      profile_path_(path),
       delegate_(delegate),
       profile_name_(profile_name),
       override_policy_connector_is_managed_(
@@ -317,11 +328,6 @@ TestingProfile::TestingProfile(
   // Only OffTheRecord profiles have an OTRProfileID.
   DCHECK(!parent || otr_profile_id_.has_value());
 
-  // If no profile path was supplied, create one.
-  if (profile_path_.empty()) {
-    profile_path_ = base::CreateUniqueTempDirectoryScopedToTestInDir(
-        base::PathService::CheckedGet(chrome::DIR_USER_DATA));
-  }
 
   // Set any testing factories prior to initializing the services.
   for (auto& f : testing_factories) {
@@ -380,7 +386,7 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
     key_ = std::make_unique<TestingProfileKey>(
         this, original_profile_->GetPath(), original_profile_->GetProfileKey());
   } else {
-    key_ = std::make_unique<TestingProfileKey>(this, profile_path_);
+    key_ = std::make_unique<TestingProfileKey>(this, GetPath());
   }
 
 #if BUILDFLAG(IS_ANDROID)
@@ -412,17 +418,18 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
   key_->SetPrefs(prefs_.get());
   SimpleKeyMap::GetInstance()->Associate(this, key_.get());
 
-  if (!base::PathExists(profile_path_))
-    base::CreateDirectory(profile_path_);
+  if (!base::PathExists(GetPath())) {
+    base::CreateDirectory(GetPath());
+  }
 
 #if BUILDFLAG(IS_CHROMEOS)
   // Initialize |account_manager::AccountManager|.
-  auto* account_manager = ash::AccountManagerFactory::Get()->GetAccountManager(
-      profile_path_.value());
+  auto* account_manager =
+      ash::AccountManagerFactory::Get()->GetAccountManager(GetPath().value());
   account_manager::AccountManager::DelayNetworkCallRunner
       immediate_callback_runner = base::BindRepeating(
           [](base::OnceClosure closure) -> void { std::move(closure).Run(); });
-  account_manager->Initialize(profile_path_, GetURLLoaderFactory(),
+  account_manager->Initialize(GetPath(), GetURLLoaderFactory(),
                               immediate_callback_runner);
   account_manager->SetPrefService(GetPrefs());
   if (!ash::CrosSettings::IsInitialized()) {
@@ -444,7 +451,7 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
     if (!IsOffTheRecord())
       CreateProfilePolicyConnector();
 
-    extensions_path_ = profile_path_.AppendASCII("Extensions");
+    extensions_path_ = GetPath().AppendASCII("Extensions");
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
     // Note that the GetPrefs() creates a TestingPrefService, therefore
@@ -498,6 +505,11 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
     browser_context_dependency_manager_->RegisterProfilePrefsForServices(
         pref_registry);
     MigrateObsoleteProfilePrefs(prefs_.get(), GetPath());
+    pref_change_registrar_.Init(prefs_.get());
+    pref_change_registrar_.Add(
+        prefs::kSupervisedUserId,
+        base::BindRepeating(&TestingProfile::UpdateSupervisedUserIdInStorage,
+                            base::Unretained(this)));
   }
 
   FullBrowserTransitionManager::Get()->OnProfileCreated(this);
@@ -521,7 +533,7 @@ void TestingProfile::InitializeProfileType() {
   } else {
     ProfileManager* profile_manager = g_browser_process->profile_manager();
     if (profile_manager) {
-      is_system = (profile_path_ == profile_manager->GetSystemProfilePath());
+      is_system = (GetPath() == profile_manager->GetSystemProfilePath());
     }
   }
   if (is_system) {
@@ -561,10 +573,29 @@ void TestingProfile::FinishInit(CreateMode create_mode) {
     return;
   }
 
+  UpdateSupervisedUserIdInStorage();
+
   if (delegate_) {
     delegate_->OnProfileCreationFinished(this, create_mode,
                                          /*success=*/true,
                                          /*is_new_profile=*/false);
+    // `OnProfileCreationFinished()` may synchronously destroy `this`, so do
+    // not execute code touching `this` after it.
+  }
+}
+
+void TestingProfile::UpdateSupervisedUserIdInStorage() {
+  if (!GetPrefs()->FindPreference(prefs::kSupervisedUserId)) {
+    return;
+  }
+  ProfileManager* profile_manager = g_browser_process->profile_manager();
+  if (!profile_manager) {
+    return;
+  }
+  ProfileAttributesEntry* entry = profile_manager->GetProfileAttributesStorage()
+                                      .GetProfileAttributesWithPath(GetPath());
+  if (entry) {
+    entry->SetSupervisedUserId(GetPrefs()->GetString(prefs::kSupervisedUserId));
   }
 }
 
@@ -629,10 +660,6 @@ void TestingProfile::SetGuestSession(bool guest) {
 
 void TestingProfile::SetIsNewProfile(bool is_new_profile) {
   is_new_profile_ = is_new_profile;
-}
-
-base::FilePath TestingProfile::GetPath() const {
-  return profile_path_;
 }
 
 base::Time TestingProfile::GetCreationTime() const {
@@ -915,6 +942,10 @@ TestingProfile::GetProfileCloudPolicyManager() {
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 policy::CloudPolicyManager* TestingProfile::GetCloudPolicyManager() {
+  // OffTheRecordProfileImpl delegates to the original profile.
+  if (IsOffTheRecord()) {
+    return original_profile_->GetCloudPolicyManager();
+  }
 #if BUILDFLAG(IS_CHROMEOS)
   return GetUserCloudPolicyManagerAsh();
 #else

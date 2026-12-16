@@ -2,19 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <memory>
-
+#include "base/test/scoped_feature_list.h"
+#include "build/build_config.h"
 #include "chrome/browser/default_browser/default_browser_features.h"
-#include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/webui/default_browser/default_browser_modal_dialog_delegate.h"
 #include "chrome/test/interaction/interactive_browser_test.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
-#include "ui/views/controls/webview/web_dialog_view.h"
-#include "ui/views/controls/webview/webview.h"
-#include "ui/views/widget/widget.h"
+#include "ui/views/widget/scoped_widget.h"
 
 #if BUILDFLAG(IS_WIN)
 #include "base/test/scoped_os_info_override_win.h"
@@ -39,7 +36,7 @@ class DefaultBrowserModalPixelTest : public InteractiveBrowserTest {
   }
 
   void TearDownOnMainThread() override {
-    dialog_widget_.reset();
+    dialog_widget_ = views::ScopedWidget();
     InteractiveBrowserTest::TearDownOnMainThread();
   }
 
@@ -61,7 +58,7 @@ class DefaultBrowserModalPixelTest : public InteractiveBrowserTest {
 #endif
   base::test::ScopedFeatureList feature_list_;
 
-  std::unique_ptr<views::Widget> dialog_widget_;
+  views::ScopedWidget dialog_widget_;
 };
 
 IN_PROC_BROWSER_TEST_F(DefaultBrowserModalPixelTest,

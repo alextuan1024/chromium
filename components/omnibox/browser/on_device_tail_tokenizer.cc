@@ -8,11 +8,13 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
+#include "base/containers/fixed_flat_set.h"
 #include "base/containers/flat_map.h"
-#include "base/containers/flat_set.h"
 #include "base/files/file_util.h"
 #include "base/logging.h"
 #include "base/strings/string_util.h"
@@ -34,21 +36,9 @@ static constexpr char kEndQueryToken[] = "</Q>";
 static constexpr char kEmptyPreviousQueryToken[] = "<NPQ>";
 static constexpr char kUnknownToken[] = "<UNK>";
 
-std::ostream& operator<<(std::ostream& os,
-                         const base::flat_set<std::string>& tokens) {
-  if (tokens.empty()) {
-    return os;
-  }
-
-  auto iter = tokens.begin();
-  os << *iter;
-  ++iter;
-
-  for (; iter != tokens.end(); iter++) {
-    os << ", " << *iter;
-  }
-  return os;
-}
+constexpr auto kControlTokens = base::MakeFixedFlatSet<std::string_view>(
+    {kBeginQueryToken, kEndQueryToken, kEmptyPreviousQueryToken,
+     kUnknownToken});
 
 }  // namespace
 
@@ -70,10 +60,6 @@ bool OnDeviceTailTokenizer::Init(const base::FilePath& vocabulary_filepath) {
     return false;
   }
 
-  base::flat_set<std::string> control_tokens = {
-      kBeginQueryToken, kEndQueryToken, kEmptyPreviousQueryToken,
-      kUnknownToken};
-
   std::string token;
   max_token_length_ = 0;
 
@@ -83,6 +69,7 @@ bool OnDeviceTailTokenizer::Init(const base::FilePath& vocabulary_filepath) {
     InsertTokenToMaps(token);
   }
 
+  size_t found_control_tokens = 0;
   std::stringstream vocabulary(vocabulary_content);
   while (std::getline(vocabulary, token)) {
     if (token.empty()) {
@@ -90,28 +77,33 @@ bool OnDeviceTailTokenizer::Init(const base::FilePath& vocabulary_filepath) {
     }
 
     // Duplicate tokens are not allowed.
-    if (token_to_id_.find(token) != token_to_id_.end()) {
+    if (!InsertTokenToMaps(token)) {
       Reset();
       DVLOG(1) << "Duplicate token found: " << token;
       return false;
     }
 
-    InsertTokenToMaps(token);
-    if (control_tokens.find(token) != control_tokens.end()) {
-      control_tokens.erase(token);
+    if (kControlTokens.contains(token)) {
+      ++found_control_tokens;
     } else {
       max_token_length_ = std::max<size_t>(max_token_length_, token.size());
     }
   }
 
   // A valid vocabulary should include all control tokens.
-  if (!control_tokens.empty()) {
+  if (found_control_tokens != kControlTokens.size()) {
+    DVLOG(1) << "Missing following control tokens: " << [&] {
+      std::vector<std::string_view> missing_tokens;
+      for (std::string_view control_token : kControlTokens) {
+        if (!token_to_id_.contains(control_token)) {
+          missing_tokens.push_back(control_token);
+        }
+      }
+      return base::JoinString(missing_tokens, ", ");
+    }();
     Reset();
-    DVLOG(1) << "Missing following control tokens: " << control_tokens;
     return false;
   }
-
-  InitAmbiguousMap();
 
   return IsReady();
 }
@@ -123,7 +115,6 @@ bool OnDeviceTailTokenizer::IsReady() const {
 void OnDeviceTailTokenizer::Reset() {
   token_to_id_.clear();
   id_to_token_.clear();
-  ambiguous_tokens_.clear();
 }
 
 std::string OnDeviceTailTokenizer::IdToToken(const TokenId token_id) const {
@@ -143,27 +134,6 @@ OnDeviceTailTokenizer::TokenId OnDeviceTailTokenizer::TokenToId(
   return match->second;
 }
 
-void OnDeviceTailTokenizer::InitAmbiguousMap() {
-  base::flat_map<std::string, size_t> prefix_count;
-  for (const std::string& token : id_to_token_) {
-    // Skip special tokens.
-    if (token[0] == '<') {
-      continue;
-    }
-
-    for (size_t len = 1; len <= token.size(); len++) {
-      prefix_count[token.substr(0, len)] += 1;
-    }
-  }
-
-  // Marks tokens as ambiguous if corresponding prefixes occur multiple times.
-  for (const auto& iter : prefix_count) {
-    if (iter.second > 1) {
-      ambiguous_tokens_.insert(iter.first);
-    }
-  }
-}
-
 bool OnDeviceTailTokenizer::IsBeginQueryTokenId(TokenId token_id) const {
   return token_id == TokenToId(kBeginQueryToken);
 }
@@ -177,8 +147,17 @@ OnDeviceTailTokenizer::TokenId OnDeviceTailTokenizer::GetEndQueryTokenId()
   return TokenToId(kEndQueryToken);
 }
 
-bool OnDeviceTailTokenizer::IsAmbiguousToken(const std::string& token) const {
-  return ambiguous_tokens_.find(token) != ambiguous_tokens_.end();
+bool OnDeviceTailTokenizer::IsAmbiguousToken(std::string_view token) const {
+  // Special tokens starting with '<' are never considered ambiguous.
+  if (token.empty() || token[0] == '<') {
+    return false;
+  }
+  // Since `token_to_id_` is sorted lexicographically and `token` is in the
+  // vocabulary, it is a prefix of another vocabulary token iff the immediately
+  // following entry starts with `token`.
+  base::flat_map<std::string, TokenId>::const_iterator next =
+      token_to_id_.upper_bound(token);
+  return next != token_to_id_.end() && next->first.starts_with(token);
 }
 
 bool OnDeviceTailTokenizer::IsTokenPrintable(TokenId token_id) const {
@@ -189,17 +168,14 @@ bool OnDeviceTailTokenizer::IsTokenPrintable(TokenId token_id) const {
   // control token. Note other multi-char tokens which are extracted from
   // queries are always printable.
   if (static_cast<size_t>(token_id) >= kNumSingleChar) {
-    return token_id != TokenToId(kBeginQueryToken) &&
-           token_id != TokenToId(kEndQueryToken) &&
-           token_id != TokenToId(kEmptyPreviousQueryToken) &&
-           token_id != TokenToId(kUnknownToken);
+    return !kControlTokens.contains(id_to_token_[token_id]);
   }
   return base::IsAsciiPrintable(static_cast<char>(token_id));
 }
 
-void OnDeviceTailTokenizer::EncodeRawString(
-    const std::string& raw_string,
-    std::vector<std::pair<std::string, TokenId>>* token_and_ids) const {
+OnDeviceTailTokenizer::TokenIds OnDeviceTailTokenizer::EncodeRawString(
+    std::string_view raw_string) const {
+  TokenIds token_ids;
   size_t i = 0;
   while (i < raw_string.size()) {
     // Tries longest possible matches first and reduces the length gradually
@@ -208,7 +184,7 @@ void OnDeviceTailTokenizer::EncodeRawString(
     while (len >= 1) {
       auto iter = token_to_id_.find(raw_string.substr(i, len));
       if (iter != token_to_id_.end()) {
-        token_and_ids->push_back({iter->first, iter->second});
+        token_ids.push_back(iter->second);
         i += len;
         break;
       }
@@ -218,14 +194,14 @@ void OnDeviceTailTokenizer::EncodeRawString(
     // Unknown token is found.
     if (len == 0) {
       DVLOG(1) << "Invalid token found for raw string: " << raw_string;
-      token_and_ids->clear();
-      return;
+      return {};
     }
   }
+  return token_ids;
 }
 
 void OnDeviceTailTokenizer::TokenizePrevQuery(
-    const std::string& prev_query,
+    std::string_view prev_query,
     TokenIds* prev_query_token_ids) const {
   prev_query_token_ids->clear();
 
@@ -235,52 +211,59 @@ void OnDeviceTailTokenizer::TokenizePrevQuery(
     return;
   }
 
-  std::vector<std::pair<std::string, TokenId>> token_and_ids;
-  EncodeRawString(prev_query, &token_and_ids);
+  TokenIds token_ids = EncodeRawString(prev_query);
 
   if (OmniboxFieldTrial::ShouldEncodeLeadingSpaceForOnDeviceTailSuggest()) {
+    prev_query_token_ids->reserve(token_ids.size() + 1);
     prev_query_token_ids->push_back(TokenToId(" "));
-  }
-
-  for (const auto& pair : token_and_ids) {
-    prev_query_token_ids->push_back(pair.second);
+    prev_query_token_ids->insert(prev_query_token_ids->end(), token_ids.begin(),
+                                 token_ids.end());
+  } else {
+    *prev_query_token_ids = std::move(token_ids);
   }
 }
 
 void OnDeviceTailTokenizer::CreatePrefixTokenization(
-    const std::string& prefix,
+    std::string_view prefix,
     Tokenization* tokenization) const {
-  std::vector<std::pair<std::string, TokenId>> token_and_ids;
-
-  EncodeRawString(prefix, &token_and_ids);
-  if (token_and_ids.empty()) {
+  TokenIds token_ids = EncodeRawString(prefix);
+  if (token_ids.empty()) {
     return;
   }
 
   // Checks if the last token is ambiguous.
-  size_t num_unambiguous = token_and_ids.size();
-  if (IsAmbiguousToken(token_and_ids[token_and_ids.size() - 1].first)) {
-    num_unambiguous--;
-    tokenization->constraint_prefix =
-        token_and_ids[token_and_ids.size() - 1].first;
+  std::string_view unambiguous_prefix = prefix;
+  std::string_view last_token = id_to_token_[token_ids.back()];
+  if (IsAmbiguousToken(last_token)) {
+    DCHECK(unambiguous_prefix.ends_with(last_token));
+    unambiguous_prefix.remove_suffix(last_token.size());
+    tokenization->constraint_prefix = last_token;
+    token_ids.pop_back();
   }
 
+  const bool encode_leading_space =
+      OmniboxFieldTrial::ShouldEncodeLeadingSpaceForOnDeviceTailSuggest();
+  tokenization->unambiguous_ids.reserve(tokenization->unambiguous_ids.size() +
+                                        token_ids.size() + 1 +
+                                        encode_leading_space);
   // Always add begin query token at the front of the prefix.
   tokenization->unambiguous_ids.push_back(TokenToId(kBeginQueryToken));
 
-  if (OmniboxFieldTrial::ShouldEncodeLeadingSpaceForOnDeviceTailSuggest()) {
+  if (encode_leading_space) {
     tokenization->unambiguous_ids.push_back(TokenToId(" "));
   }
 
-  for (size_t i = 0; i < num_unambiguous; ++i) {
-    tokenization->unambiguous_prefix += token_and_ids[i].first;
-    tokenization->unambiguous_ids.push_back(token_and_ids[i].second);
-  }
+  tokenization->unambiguous_prefix += unambiguous_prefix;
+  tokenization->unambiguous_ids.insert(tokenization->unambiguous_ids.end(),
+                                       token_ids.begin(), token_ids.end());
 }
 
-void OnDeviceTailTokenizer::InsertTokenToMaps(const std::string& token) {
+bool OnDeviceTailTokenizer::InsertTokenToMaps(const std::string& token) {
   DCHECK(!token.empty());
-  token_to_id_.insert({token, id_to_token_.size()});
-  id_to_token_.push_back(std::move(token));
+  if (!token_to_id_.try_emplace(token, id_to_token_.size()).second) {
+    return false;
+  }
+  id_to_token_.push_back(token);
   DCHECK_EQ(token_to_id_.size(), id_to_token_.size());
+  return true;
 }

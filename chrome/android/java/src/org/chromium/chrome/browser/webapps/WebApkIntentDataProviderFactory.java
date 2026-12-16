@@ -113,14 +113,7 @@ public class WebApkIntentDataProviderFactory {
         if (!TextUtils.isEmpty(shareDataActivityClassName)) {
             String subject = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_SUBJECT);
             String text = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_TEXT);
-            List<Uri> files = IntentUtils.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM);
-            if (files == null) {
-                Uri file = IntentUtils.safeGetParcelableExtra(intent, Intent.EXTRA_STREAM);
-                if (file != null) {
-                    files = new ArrayList<>();
-                    files.add(file);
-                }
-            }
+            List<Uri> files = WebappIntentUtils.safeGetStreamUris(intent);
             shareData = new ShareData(subject, text, files);
         }
 
@@ -171,6 +164,26 @@ public class WebApkIntentDataProviderFactory {
                 : WebApkDistributor.OTHER;
     }
 
+    // Fall back to a null namespace for locally built WebAPKs, where Chromium's build strips XML
+    // namespaces via `aapt2 --no-xml-namespaces` (server-minted WebAPKs preserve `android:`).
+    private static int getShortcutAttributeResourceValue(
+            XmlResourceParser parser, String attribute) {
+        int val = parser.getAttributeResourceValue(SHORTCUT_ATTRIBUTE_NAMESPACE, attribute, 0);
+        if (val == 0) {
+            val = parser.getAttributeResourceValue(null, attribute, 0);
+        }
+        return val;
+    }
+
+    private static @Nullable String getShortcutAttributeValue(
+            XmlResourceParser parser, String attribute) {
+        String val = parser.getAttributeValue(SHORTCUT_ATTRIBUTE_NAMESPACE, attribute);
+        if (val == null) {
+            val = parser.getAttributeValue(null, attribute);
+        }
+        return val;
+    }
+
     /** Returns a list of shortcut items derived from the parser. */
     // looking up resources from other apps requires the use of getIdentifier()
     @SuppressWarnings("DiscouragedApi")
@@ -189,16 +202,13 @@ public class WebApkIntentDataProviderFactory {
                 if (eventType == XmlPullParser.START_TAG
                         && TextUtils.equals(parser.getName(), SHORTCUT_TAG_NAME)) {
                     int nameResId =
-                            parser.getAttributeResourceValue(
-                                    SHORTCUT_ATTRIBUTE_NAMESPACE, SHORTCUT_NAME_ATTRIBUTE, 0);
+                            getShortcutAttributeResourceValue(parser, SHORTCUT_NAME_ATTRIBUTE);
                     int shortNameResId =
-                            parser.getAttributeResourceValue(
-                                    SHORTCUT_ATTRIBUTE_NAMESPACE, SHORTCUT_SHORT_NAME_ATTRIBUTE, 0);
+                            getShortcutAttributeResourceValue(
+                                    parser, SHORTCUT_SHORT_NAME_ATTRIBUTE);
                     String iconUrl = parser.getAttributeValue(null, SHORTCUT_ICON_URL_ATTRIBUTE);
                     String iconHash = parser.getAttributeValue(null, SHORTCUT_ICON_HASH_ATTRIBUTE);
-                    int iconId =
-                            parser.getAttributeResourceValue(
-                                    SHORTCUT_ATTRIBUTE_NAMESPACE, SHORTCUT_ICON_ATTRIBUTE, 0);
+                    int iconId = getShortcutAttributeResourceValue(parser, SHORTCUT_ICON_ATTRIBUTE);
 
                     eventType = parser.next();
                     if (eventType != XmlPullParser.START_TAG
@@ -208,17 +218,15 @@ public class WebApkIntentDataProviderFactory {
                     }
 
                     String launchUrl =
-                            parser.getAttributeValue(
-                                    SHORTCUT_ATTRIBUTE_NAMESPACE,
-                                    SHORTCUT_INTENT_LAUNCH_URL_ATTRIBUTE);
+                            getShortcutAttributeValue(parser, SHORTCUT_INTENT_LAUNCH_URL_ATTRIBUTE);
 
                     shortcuts.add(
                             new ShortcutItem(
                                     nameResId != 0 ? res.getString(nameResId) : "",
                                     shortNameResId != 0 ? res.getString(shortNameResId) : "",
-                                    launchUrl,
-                                    iconUrl,
-                                    iconHash,
+                                    launchUrl != null ? launchUrl : "",
+                                    iconUrl != null ? iconUrl : "",
+                                    iconHash != null ? iconHash : "",
                                     new WebappIcon(webApkPackageName, iconId)));
                 }
                 eventType = parser.next();

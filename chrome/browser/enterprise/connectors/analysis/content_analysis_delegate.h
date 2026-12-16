@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
@@ -31,15 +32,11 @@ class WebContents;
 struct ClipboardPasteData;
 }  // namespace content
 
-namespace safe_browsing {
-class SafeBrowsingNavigationObserverManager;
-}  // namespace safe_browsing
-
 namespace enterprise_connectors {
 
 class BinaryUploadService;
 class ClipboardRequestHandler;
-class ContentAnalysisDialogControllerBase;
+class ContentAnalysisDialogController;
 class FilesRequestHandlerBase;
 #if !BUILDFLAG(IS_ANDROID)
 class PagePrintRequestHandler;
@@ -68,7 +65,7 @@ class PagePrintRequestHandler;
 //   safe_browsing::ContentAnalysisDelegate::Data data;
 //   if (safe_browsing::ContentAnalysisDelegate::IsEnabled(
 //           profile, contents->GetLastCommittedURL(), &data)) {
-//     data.text.push_back(...);  // As needed.
+//     data.text.emplace_back(format_type, ...);  // As needed.
 //     data.paths.push_back(...);  // As needed.
 //     safe_browsing::ContentAnalysisDelegate::CreateForWebContents(
 //         contents, std::move(data), base::BindOnce(...));
@@ -94,6 +91,11 @@ class ContentAnalysisDelegate : public ContentAnalysisDelegateBase,
     // ID of the frame initiating the action. If provided, frame URL chain
     // collection starts from this frame instead of the currently focused frame.
     std::optional<content::GlobalRenderFrameHostId> initiating_frame_id;
+
+    // Files in `paths` that are stored obfuscated on disk with
+    // `enterprise_obfuscation::DownloadObfuscator` (cloud analysis only);
+    // absent entries are plaintext.
+    base::flat_map<base::FilePath, ObfuscatedFileMetadata> obfuscated_files;
 
     // Optional cleanup action run when the scan finishes and this Data is
     // destroyed, e.g. to delete temporary files created for the scan.
@@ -397,9 +399,6 @@ class ContentAnalysisDelegate : public ContentAnalysisDelegateBase,
   // Virtual to override in tests.
   virtual BinaryUploadService* GetBinaryUploadService();
 
-  safe_browsing::SafeBrowsingNavigationObserverManager*
-  GetNavigationObserverManager() const;
-
   // Returns the content transfer method for the action. This is only used for
   // reporting and can be empty if the exact transfer method isn't supported in
   // reporting.
@@ -460,7 +459,7 @@ class ContentAnalysisDelegate : public ContentAnalysisDelegateBase,
   CompletionCallback callback_;
 
   // Pointer to UI when enabled.
-  raw_ptr<ContentAnalysisDialogControllerBase> dialog_ = nullptr;
+  raw_ptr<ContentAnalysisDialogController> dialog_ = nullptr;
 
   // Access point to use to record UMA metrics.
   DeepScanAccessPoint access_point_;

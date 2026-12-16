@@ -168,6 +168,7 @@ source_set("mock_credential_response_handler") {
   deps = [
     ":credential_response_handler",
     "//base",
+    "//components/trusted_vault:trusted_vault_key_and_version",
     "//ios/chrome/credential_provider_extension:passkey_request_details",
   ]
 }
@@ -185,6 +186,7 @@ source_set("unit_tests") {
     "new_password_coordinator_unittest.mm",
     "new_password_mediator_unittest.mm",
     "passkey_error_alert_view_controller_unittest.mm",
+    "password_note_cell_unittest.mm",
   ]
   deps = [
     ":credential_list_ui_handler",
@@ -204,6 +206,7 @@ source_set("unit_tests") {
     "//ios/chrome/common/ui/colors",
     "//ios/chrome/common/ui/favicon",
     "//ios/chrome/common/ui/reauthentication:fake_reauthentication_module",
+    "//ios/chrome/common/ui/table_view",
     "//ios/chrome/credential_provider_extension:favicon_util",
     "//ios/chrome/credential_provider_extension:font_provider_header",
     "//ios/chrome/credential_provider_extension:generated_strings",

@@ -56,6 +56,7 @@ inline constexpr char kFormRemovalRemovedUnownedFieldsHistogram[] =
 
 class AutofillDriverIOSFactory;
 class AutofillDriverRouter;
+struct EmailVerificationParams;
 
 // AutofillDriverIOS drives the Autofill flow in the browser process based
 // on communication from JavaScript and from the external world.
@@ -99,6 +100,7 @@ class AutofillDriverIOS final : public AutofillDriver,
   LocalFrameToken GetFrameToken() const override;
   std::optional<LocalFrameToken> Resolve(FrameToken query) override;
   AutofillDriverIOS* GetParent() override;
+  bool IsMain() const override;
   bool IsActive() const override;
   bool IsEmbedded() const override;
   AutofillClient& GetAutofillClient() override;
@@ -107,7 +109,6 @@ class AutofillDriverIOS final : public AutofillDriver,
   bool IsPolicyControlledFeatureAutofillEnabled() const override;
   bool IsPolicyControlledFeatureManualTextEnabled() const override;
   bool CanShowAutofillUi() const override;
-  bool DocumentUsedWebOtp() const override;
   base::flat_set<FieldGlobalId> ApplyFormAction(
       mojom::FormActionType action_type,
       mojom::ActionPersistence action_persistence,
@@ -153,10 +154,10 @@ class AutofillDriverIOS final : public AutofillDriver,
       uint32_t number_of_ancestor_levels_to_search,
       base::OnceCallback<void(const std::string& amount)> response_callback)
       override;
-  void GetNonceForEmailVerification(
+  void GetEmailVerificationParams(
       FieldGlobalId email_field_id,
-      base::OnceCallback<void(const std::optional<std::string>&)> callback)
-      override;
+      base::OnceCallback<void(const std::optional<EmailVerificationParams>&)>
+          callback) override;
   void SendEmailVerificationToken(FieldGlobalId email_field_id,
                                   const std::string& email,
                                   const std::string& token) override;
@@ -170,7 +171,10 @@ class AutofillDriverIOS final : public AutofillDriver,
       mojom::AutofillSuggestionAvailability suggestion_availability) override;
   std::optional<net::IsolationInfo> GetIsolationInfo() override;
   void ScrollFieldIntoView(FieldGlobalId field_id) override;
-  void LoadCustomFormControlScript(const std::string& script) override;
+  void LoadCustomFormControlScript(
+      const std::string& script,
+      base::OnceCallback<void(mojom::CustomFormControlOperationResult)>
+          callback) override;
 
   bool is_processed() const { return processed_; }
   void set_processed(bool processed) { processed_ = processed; }
@@ -201,6 +205,8 @@ class AutofillDriverIOS final : public AutofillDriver,
   void TextFieldValueChanged(const FormData& form,
                              const FieldGlobalId& field_id,
                              base::TimeTicks timestamp);
+  void SelectControlSelectionChanged(const FormData& form,
+                                     const FieldGlobalId& field_id);
 
   // AutofillDriverIOS:
 
@@ -208,8 +214,37 @@ class AutofillDriverIOS final : public AutofillDriver,
   // renderer does not have API's to detect async form submissions, we use he
   // removal last interacted form or formless field as an indication that the
   // form was submitted asynchronously.
-  void FormsRemoved(const std::set<FormRendererId>& removed_forms,
-                    const std::set<FieldRendererId>& removed_unowned_fields);
+  //
+  // `hidden_forms` and `hidden_unowned_fields` are the forms and formless
+  // fields that the user edited and that became hidden. Many pages hide a form
+  // after sending it with XHR instead of removing it, so with
+  // `kAutofillSubmissionDetectionHiddenFormsIos`, they are treated like removed
+  // ones. They are still in the DOM though, so they stay known to Autofill.
+  void FormsRemoved(
+      const std::set<FormRendererId>& removed_forms,
+      const std::set<FieldRendererId>& removed_unowned_fields,
+      const std::set<FormRendererId>& hidden_forms = {},
+      const std::set<FieldRendererId>& hidden_unowned_fields = {});
+
+  // Submits the last interacted form with `submission_source`, after updating
+  // it with the field values in `FieldDataManager`. Does nothing if there is no
+  // last interacted form.
+  void SubmitLastInteractedForm(mojom::SubmissionSource submission_source);
+
+  // Returns whether there is a last interacted form, i.e. whether
+  // `SubmitLastInteractedForm()` submits a form.
+  bool HasLastInteractedForm() const {
+    return last_interacted_form_.has_value();
+  }
+
+  // Called when the frame finishes a same-document navigation, e.g. when a
+  // single-page app shows the next step of a checkout with
+  // `history.pushState()`. iOS reports these navigations only for the main
+  // frame. If the page then removes or hides the last interacted form, the
+  // inferred submission has `SubmissionSource::SAME_DOCUMENT_NAVIGATION`
+  // instead of `SubmissionSource::XHR_SUCCEEDED`, unless the user edited or
+  // autofilled a form of the frame in between.
+  void DidFinishSameDocumentNavigation();
 
   // Unregisters the driver as a standalone node which means that the
   // corresponding frame is now invalid. It is possible to unregister without
@@ -246,13 +281,19 @@ class AutofillDriverIOS final : public AutofillDriver,
     // if the last interaction was not with a single formless field.
     // TODO(crbug.com/585077444): Convert to FieldGlobalId.
     FieldRendererId formless_field;
+
+    // Whether the frame finished a same-document navigation after the last edit
+    // or autofill. Part of the last interacted form so that every edit,
+    // autofill and submission resets it, like desktop resets its submission
+    // triggering events. iOS processes edits asynchronously, so an edit made
+    // just before the navigation can still reset it.
+    bool finished_same_document_navigation = false;
   };
 
   void SetParent(base::WeakPtr<AutofillDriverIOS> parent);
 
-  // Sets `this` as the parent of the frame identified by `token` and with
-  // `form` as parent.
-  void SetSelfAsParent(const FormData& form, LocalFrameToken token);
+  // Sets `this` as the parent of the frame identified by `token`.
+  void SetSelfAsParent(LocalFrameToken token);
 
   // Updates the saved information about the last interacted form or formless
   // field.
@@ -268,12 +309,17 @@ class AutofillDriverIOS final : public AutofillDriver,
   // field.
   void ClearLastInteractedForm();
 
+  // Replaces the existing snapshot of the last interacted form with the scanned
+  // form that has the same ID, so that it has the fields the page added later.
+  void RefreshLastInteractedForm(base::span<const FormData> scanned_forms);
+
   // Updates the snapshot of the last interacted form or formless form with
   // field data in `FieldDataManager`. Called before sending a submitted form to
   // `AutofillManager`.
   void UpdateLastInteractedFormFromFieldDataManager();
 
-  // Whether a form submission can be inferred after a form removal event.
+  // Whether a form submission can be inferred after a form removal event. Also
+  // used for the hidden forms and formless fields, which follow the same rule.
   bool DetectFormSubmissionAfterFormRemoval(
       const std::set<FormRendererId>& removed_forms,
       const std::set<FieldRendererId>& removed_unowned_fields) const;
@@ -301,6 +347,9 @@ class AutofillDriverIOS final : public AutofillDriver,
   // The id of the WebFrame with which this object is associated.
   // "" if frame messaging is disabled.
   std::string web_frame_id_;
+
+  // Whether the associated `WebFrame` is the main frame.
+  const bool is_main_frame_;
 
   // A LocalFrameToken containing a value equivalent to `web_frame_id_` if that
   // string is populated with a valid 128-bit hex value, or empty otherwise.

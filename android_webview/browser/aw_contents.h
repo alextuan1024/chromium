@@ -58,6 +58,7 @@ namespace android_webview {
 
 class AwContentsClientBridge;
 class AwPdfExporter;
+class AwPicture;
 class AwWebDownload;
 class AwWebContentsDelegate;
 class PermissionRequestHandler;
@@ -134,6 +135,13 @@ class AwContents : public FindHelper::Listener,
       const base::android::JavaRef<jobject>& io_thread_client,
       const base::android::JavaRef<jobject>& intercept_navigation_delegate,
       const base::android::JavaRef<jobject>& navigation_client);
+  // Moves the registered header interceptors from this native AwContents to
+  // `new_aw_contents` when the Java AwContents is adopting a new native
+  // instance (e.g., for popup windows or profile changes).
+  // Note: `new_aw_contents` has not yet been bound to Java peers via
+  // SetJavaPeers(), so this method must only touch self-contained native state.
+  void MoveHeaderInterceptorsToNewAwContents(JNIEnv* env,
+                                             AwContents* new_aw_contents);
   void InitializeAndroidAutofill(JNIEnv* env);
   void InitSensitiveContentClient(JNIEnv* env);
   base::android::ScopedJavaLocalRef<jobject> GetWebContents(JNIEnv* env);
@@ -165,6 +173,8 @@ class AwContents : public FindHelper::Listener,
   base::android::ScopedJavaLocalRef<jbyteArray> GetCertificate(JNIEnv* env);
   void UpdateLastHitTestData(JNIEnv* env);
   void OnSizeChanged(JNIEnv* env, int w, int h, int ow, int oh);
+  void OnTopControlsLayoutChanged(JNIEnv* env);
+  void SetTopControlsVisibleHeight(JNIEnv* env, int visible_height);
   void SetViewVisibility(JNIEnv* env, bool visible);
   void SetWindowVisibility(JNIEnv* env, bool visible);
   void SetIsPaused(JNIEnv* env, bool paused);
@@ -192,7 +202,7 @@ class AwContents : public FindHelper::Listener,
               bool force_auxiliary_bitmap_rendering);
   float GetVelocityInPixelsPerSecond(JNIEnv* env);
   bool NeedToDrawBackgroundColor(JNIEnv* env);
-  int64_t CapturePicture(JNIEnv* env, int width, int height);
+  jni_zero::JniUniquePtr<AwPicture> CapturePicture(int width, int height);
   void EnableOnNewPicture(JNIEnv* env, bool enabled);
   void InsertVisualStateCallback(
       JNIEnv* env,
@@ -295,9 +305,6 @@ class AwContents : public FindHelper::Listener,
   // Per WebView Javascript Policy
   bool IsJavaScriptAllowed();
 
-  // Per WebView Cookie Policy
-  bool AllowThirdPartyCookies();
-
   // FindHelper::Listener implementation.
   void OnFindResultReceived(int active_ordinal,
                             int match_count,
@@ -337,6 +344,7 @@ class AwContents : public FindHelper::Listener,
   void ClearCache(JNIEnv* env, bool include_disk_files);
   // See //android_webview/docs/how-does-on-create-window-work.md for more
   // details.
+  bool HasPendingWebContentsForPopup() const;
   void SetPendingWebContentsForPopup(
       std::unique_ptr<content::WebContents> pending);
   jni_zero::JniUniquePtr<AwContents> ReleasePopupAwContents(JNIEnv* env);
@@ -363,11 +371,14 @@ class AwContents : public FindHelper::Listener,
                            const GURL& url,
                            const std::string& mime_type,
                            int64_t content_length,
-                           const std::string& suggested_filename);
+                           const std::string& suggested_filename,
+                           bool is_explicit_download,
+                           bool is_for_main_frame,
+                           bool has_gesture);
 
   void TrimMemory(JNIEnv* env, int32_t level, bool visible);
 
-  void GrantFileSchemeAccesstoChildProcess(JNIEnv* env);
+  void GrantLocalSchemeAccessToChildProcess(JNIEnv* env);
 
   void ResumeLoadingCreatedPopupWebContents(JNIEnv* env);
 
@@ -375,6 +386,9 @@ class AwContents : public FindHelper::Listener,
   void RendererResponsive(content::RenderProcessHost* render_process_host);
 
   // content::WebContentsObserver overrides
+  // TODO(b/597054870): Remove once the //content fix lands.
+  void RenderFrameHostChanged(content::RenderFrameHost* old_host,
+                              content::RenderFrameHost* new_host) override;
   void PrimaryPageChanged(content::Page& page) override;
   void DidFinishNavigation(
       content::NavigationHandle* navigation_handle) override;
@@ -406,6 +420,9 @@ class AwContents : public FindHelper::Listener,
   void SetDipScaleInternal(float dip_scale);
 
   void UpdateAwRenderProcessAssociation();
+
+  // The height that the page is laid out for in a view of `view_height`.
+  int GetLayoutHeight(int view_height) const;
 
   JavaObjectWeakGlobalRef java_ref_;
   BrowserViewRenderer browser_view_renderer_;  // Must outlive |web_contents_|.

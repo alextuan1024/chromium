@@ -107,6 +107,7 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotationTag =
           data: "Only file data that is explicitly uploaded by the user will "
             "be sent."
           destination: GOOGLE_OWNED_SERVICE
+          api_service_name: "lensfrontend-pa.googleapis.com"
           internal {
             contacts {
               email: "hujasonx@google.com"
@@ -569,9 +570,7 @@ ComposeboxQueryController::ComposeboxQueryController(
 }
 
 ComposeboxQueryController::~ComposeboxQueryController() {
-  for (auto& observer : observers_) {
-    observer.OnControllerDestroyed();
-  }
+  observers_.Notify(&ContextUploadStatusObserver::OnControllerDestroyed);
 }
 
 // static
@@ -754,11 +753,14 @@ void ComposeboxQueryController::CreateSearchUrl(
     // clears the stashed request (callback) and calls this function:
     // the stashed request should always be empty here.
     assert(!has_stashed_search_url_request());
-    // Pause the url creation until all pending uploads are complete.
-    pending_search_url_request_ =
-        base::BindOnce(&ComposeboxQueryController::BeforeCreateSearchUrl,
-                       weak_ptr_factory_.GetWeakPtr(),
-                       std::move(search_url_request_info), std::move(callback));
+    // Pause the url creation until all pending uploads are complete. Wrap the
+    // callback with `base::BindPostTaskToCurrentDefault()` so resuming or
+    // failing a stashed request never synchronously re-enters callers (e.g.,
+    // destroying the controller mid-`StartFileUploadFlow()`).
+    pending_search_url_request_ = base::BindOnce(
+        &ComposeboxQueryController::BeforeCreateSearchUrl,
+        weak_ptr_factory_.GetWeakPtr(), std::move(search_url_request_info),
+        base::BindPostTaskToCurrentDefault(std::move(callback)));
     return;
   }
 
@@ -1705,16 +1707,18 @@ lens::LensOverlayClientContext ComposeboxQueryController::CreateClientContext()
 
 bool ComposeboxQueryController::DeleteFile(
     const base::UnguessableToken& file_token) {
-  MarkContextUploadAsInTerminalState(file_token);
-  auto it = active_files_.find(file_token);
+  const base::UnguessableToken token_copy = file_token;
+  bool deleted = false;
+  auto it = active_files_.find(token_copy);
   if (it != active_files_.end()) {
     if (it->second) {
       it->second->MarkAsCancelled();
     }
     active_files_.erase(it);
-    return true;
+    deleted = true;
   }
-  return false;
+  MarkContextUploadAsInTerminalState(token_copy);
+  return deleted;
 }
 
 void ComposeboxQueryController::ClearFiles() {
@@ -2712,6 +2716,12 @@ void ComposeboxQueryController::OnUploadRequestBodyReady(
         file_token, contextual_search::ContextUploadStatus::kValidationFailed,
         error_type);
     return;
+  }
+
+  if (file_info->input_data && file_info->input_data->process_image_async &&
+      request.has_objects_request() &&
+      request.objects_request().has_image_data()) {
+    request.mutable_objects_request()->set_process_image_async(true);
   }
 
   // Create the upload requests if they haven't been created yet.

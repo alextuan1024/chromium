@@ -117,7 +117,7 @@ source_set("xr_browser_tests_common") {
 
   data = [
     "//chrome/test/data/xr/e2e_test_files/",
-    "//third_party/blink/web_tests/resources/testharness.js",
+    "//third_party/blink/web_tests/external/wpt/resources/testharness.js",
   ]
 
   if (enable_vr) {
@@ -573,7 +573,6 @@ if (enable_vr) {
           ":vr_common",
           "//chrome/browser/content_settings:content_settings_factory",
           "//components/content_settings/core/browser",
-          "//device/vr:openxr_data",
         ]
         if (is_win) {
           deps += [ "//device/vr:directx_helpers" ]
@@ -582,6 +581,7 @@ if (enable_vr) {
 
       if (enable_openxr) {
         deps += [
+          "//device/vr:openxr_data",
           "//device/vr:openxr_test_helper",
           "//third_party/openxr",
         ]

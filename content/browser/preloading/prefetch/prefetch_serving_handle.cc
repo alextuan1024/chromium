@@ -118,10 +118,6 @@ bool PrefetchServingHandle::IsIsolatedCookieCopyInProgressForTesting() const {
   return GetCurrentSingleRedirectHopToServe().IsIsolatedCookieCopyInProgress();
 }
 
-void PrefetchServingHandle::OnInterceptorCheckCookieCopyForTesting() {
-  GetCurrentSingleRedirectHopToServe().OnInterceptorCheckCookieCopy();
-}
-
 void PrefetchServingHandle::
     SetOnCookieCopyCompleteCallbackForTesting(  // IN-TEST
         base::OnceClosure callback) {
@@ -140,6 +136,14 @@ PrefetchServingHandle::CreateRequestHandler() {
 
   // Advance the current `PrefetchSingleRedirectHop` position.
   AdvanceCurrentURLToServe();
+
+  // `PrefetchContainer::OnStale()` is normally triggered on `LoadState`
+  // transitions or destruction. For single-consumer `PrefetchResponseReader`s,
+  // handing off the response body above inside `CreateRequestHandler()` can
+  // transition the container to stale without changing `LoadState`, so update
+  // staleness immediately here.
+  GetPrefetchContainer()->UpdateStalenessIfNeeded(
+      base::PassKey<PrefetchServingHandle>());
 
   return handler;
 }
@@ -344,8 +348,6 @@ void PrefetchServingHandle::ContinueOnGotPrefetchToServe(
 
       // Start the cookie copy for the next redirect hop if needed.
       current_redirect_hop.CopyIsolatedCookies();
-
-      current_redirect_hop.OnInterceptorCheckCookieCopy();
 
       if (current_redirect_hop.IsIsolatedCookieCopyInProgress()) {
         // Cookie copy is happening and this function will continue later.

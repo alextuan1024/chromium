@@ -12,9 +12,13 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/logging.h"
 #include "base/numerics/safe_conversions.h"
+#include "components/zucchini/buffer_view.h"
 #include "components/zucchini/disassembler.h"
 #include "components/zucchini/element_detection.h"
 #include "components/zucchini/encoded_view.h"
@@ -22,6 +26,7 @@
 #include "components/zucchini/equivalence_map.h"
 #include "components/zucchini/heuristic_ensemble_matcher.h"
 #include "components/zucchini/image_index.h"
+#include "components/zucchini/image_utils.h"
 #include "components/zucchini/imposed_ensemble_matcher.h"
 #include "components/zucchini/patch_writer.h"
 #include "components/zucchini/suffix_array.h"
@@ -99,8 +104,9 @@ bool GenerateEquivalencesAndExtraData(ConstBufferView new_image,
   // Make 2 passes through |equivalence_map| to reduce write churn.
   // Pass 1: Write all equivalences.
   EquivalenceSink equivalences_sink;
-  for (const EquivalenceCandidate& candidate : equivalence_map)
+  for (const EquivalenceCandidate& candidate : equivalence_map) {
     equivalences_sink.PutNext(candidate.eq);
+  }
   patch_writer->SetEquivalenceSink(std::move(equivalences_sink));
 
   // Pass 2: Write data in gaps in |new_image| before / between  after
@@ -153,8 +159,9 @@ bool GenerateRawDelta(
           for (offset_t j = 0; j < width; ++j) {
             int8_t diff =
                 mixed_reference[j] - old_image[equivalence.src_offset + i + j];
-            if (diff != 0)
+            if (diff != 0) {
               raw_delta_sink.PutNext({base_copy_offset + i + j, diff});
+            }
           }
         }
         i += width;
@@ -162,8 +169,9 @@ bool GenerateRawDelta(
       } else {
         int8_t diff = new_image[equivalence.dst_offset + i] -
                       old_image[equivalence.src_offset + i];
-        if (diff)
+        if (diff) {
           raw_delta_sink.PutNext({base_copy_offset + i, diff});
+        }
         ++i;
       }
     }
@@ -190,12 +198,15 @@ bool GenerateReferencesDelta(const ReferenceSet& src_refs,
   for (const auto& candidate : equivalence_map) {
     const Equivalence equiv = candidate.eq;
     // Increment |dst_ref| until it catches up to |equiv|.
-    while (dst_ref != dst_refs.end() && dst_ref->location < equiv.dst_offset)
+    while (dst_ref != dst_refs.end() && dst_ref->location < equiv.dst_offset) {
       ++dst_ref;
-    if (dst_ref == dst_refs.end())
+    }
+    if (dst_ref == dst_refs.end()) {
       break;
-    if (dst_ref->location >= equiv.dst_end())
+    }
+    if (dst_ref->location >= equiv.dst_end()) {
       continue;
+    }
     // Straddle check.
     DCHECK_LE(dst_ref->location + ref_width, equiv.dst_end());
 
@@ -221,8 +232,9 @@ bool GenerateReferencesDelta(const ReferenceSet& src_refs,
       reference_delta_sink->PutNext(
           static_cast<int32_t>(new_key - new_estimated_key));
     }
-    if (dst_ref == dst_refs.end())
+    if (dst_ref == dst_refs.end()) {
       break;  // Done.
+    }
     // Straddle check.
     DCHECK_GE(dst_ref->location, equiv.dst_end());
   }
@@ -233,8 +245,9 @@ bool GenerateExtraTargets(const std::vector<offset_t>& extra_targets,
                           PoolTag pool_tag,
                           PatchElementWriter* patch_writer) {
   TargetSink target_sink;
-  for (offset_t target : extra_targets)
+  for (offset_t target : extra_targets) {
     target_sink.PutNext(target);
+  }
   patch_writer->SetTargetSink(pool_tag, std::move(target_sink));
   return true;
 }
@@ -301,8 +314,9 @@ bool GenerateExecutableElement(ExecutableType exe_type,
         FindExtraTargets(projected_old_targets, new_image_index.pool(pool_tag));
     projected_old_targets.InsertTargets(extra_target);
 
-    if (!GenerateExtraTargets(extra_target, pool_tag, patch_writer))
+    if (!GenerateExtraTargets(extra_target, pool_tag, patch_writer)) {
       return false;
+    }
     for (TypeTag type_tag : old_targets.second.types()) {
       if (!GenerateReferencesDelta(old_image_index.refs(type_tag),
                                    new_image_index.refs(type_tag),
@@ -392,7 +406,7 @@ status::Code GenerateBufferCommon(ConstBufferView old_image,
     ImageIndex old_image_index(old_image);
     EncodedView old_view_raw(old_image_index);
     std::vector<offset_t> old_sa_raw =
-        MakeSuffixArray<InducedSuffixSort>(old_view_raw, size_t(256));
+        MakeSuffixArray<InducedSuffixSort>(old_view_raw, size_t{256});
 
     offset_t gap_lo = 0;
     // Add sentinel that points to end of "new" file, to simplify gap iteration.
@@ -422,8 +436,9 @@ status::Code GenerateBufferCommon(ConstBufferView old_image,
   }
 
   // Write all PatchElementWriter sorted by "new" offset.
-  for (auto& new_lo_and_patch_element : patch_element_map)
+  for (auto& new_lo_and_patch_element : patch_element_map) {
     patch_writer->AddElement(std::move(new_lo_and_patch_element.second));
+  }
 
   return status::kStatusSuccess;
 }

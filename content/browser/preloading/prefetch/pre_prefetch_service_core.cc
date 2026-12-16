@@ -1,0 +1,215 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "content/browser/preloading/prefetch/pre_prefetch_service_core.h"
+
+#include <atomic>
+
+#include "base/check_is_test.h"
+#include "base/functional/bind.h"
+#include "base/metrics/histogram_functions.h"
+#include "base/trace_event/trace_event.h"
+#include "content/browser/preloading/prefetch/pre_prefetch_container.h"
+#include "content/browser/preloading/prefetch/pre_prefetch_handle_impl.h"
+#include "content/browser/preloading/prefetch/prefetch_request.h"
+#include "content/browser/preloading/prefetch/prefetch_url_loader_factory_utils.h"
+#include "content/public/browser/browser_context.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/pre_prefetch_handle.h"
+#include "content/public/common/content_features.h"
+#include "url/origin.h"
+
+namespace content {
+
+namespace {
+static std::atomic<bool>
+    g_should_prohibit_url_loader_factory_refresh_for_testing{false};
+
+void RecordPrePrefetchStartResultHistogram(PrePrefetchStartResult result) {
+  base::UmaHistogramEnumeration("Preloading.Prefetch.PrePrefetch.StartResult",
+                                result);
+}
+
+}  // namespace
+
+PrePrefetchServiceCore::PrePrefetchServiceCore(
+    base::WeakPtr<BrowserContext> browser_context,
+    mojo::PendingRemote<network::mojom::URLLoaderFactory> pending_factory,
+    PrePrefetchHeadersCache pre_prefetch_headers_cache,
+    std::vector<PrePrefetchUpdateHeadersCallback>
+        non_ui_thread_update_headers_callbacks)
+    : browser_context_weak_on_ui_thread_(std::move(browser_context)),
+      pre_prefetch_headers_cache_(std::move(pre_prefetch_headers_cache)),
+      non_ui_thread_update_headers_callbacks_(
+          std::move(non_ui_thread_update_headers_callbacks)) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(base::FeatureList::IsEnabled(features::kPrefetchOffTheMainThread));
+  TRACE_EVENT("loading", "PrePrefetchServiceCore::PrePrefetchServiceCore");
+
+  UpdateURLLoaderFactory(std::move(pending_factory));
+}
+
+PrePrefetchServiceCore::~PrePrefetchServiceCore() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+}
+
+void PrePrefetchServiceCore::StartPrePrefetchRequest(
+    base::PassKey<PrePrefetchServiceImpl> pass_key,
+    std::unique_ptr<const PrefetchRequest> prefetch_request,
+    std::unique_ptr<PrePrefetchHandle>* out_handle,
+    base::ScopedClosureRunner on_done_runner) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(prefetch_request);
+
+  TRACE_EVENT("loading", "PrePrefetchServiceCore::StartPrePrefetchRequest",
+              "url", prefetch_request->key().url());
+
+  // Handle cases where `factory_` is unexpectedly disconnected, including
+  // associated `NetworkContext` crash/restart.
+  if (!factory_.is_connected()) {
+    // Refreshing it requires a thread hop to the UI thread, which would
+    // delay this request and nullify the benefit of PrePrefetch. Instead,
+    // we fail the current request quickly. Refresh is handled by the
+    // disconnect handler of `factory_`.
+    RecordPrePrefetchStartResultHistogram(
+        PrePrefetchStartResult::kFailedURLLoaderFactoryDisconnected);
+    *out_handle = nullptr;
+    return;
+  }
+
+  const network::HttpRequestHeadersUpdateParams*
+      pre_prefetch_headers_cache_entry = nullptr;
+  PrePrefetchHeadersCacheKey key;
+  key.origin = url::Origin::Create(prefetch_request->key().url());
+  key.javascript_enabled = prefetch_request->is_javascript_enabled();
+  key.should_append_variations_header =
+      prefetch_request->should_append_variations_header();
+  if (auto it = pre_prefetch_headers_cache_.find(key);
+      it != pre_prefetch_headers_cache_.end()) {
+    pre_prefetch_headers_cache_entry = &it->second;
+  } else {
+    if (features::kPrefetchOffTheMainThreadUpdateMissingHeaderCache.Get()) {
+      // Refreshing the headers requires a thread hop to the UI thread, which
+      // would delay this request and nullify the benefit of PrePrefetch.
+      // Instead, we fail the current request quickly and asynchronously
+      // trigger cache computation for future requests.
+      PostComputePrePrefetchHeadersCacheEntryToUIThread(key);
+    }
+    RecordPrePrefetchStartResultHistogram(
+        PrePrefetchStartResult::kFailedPrePrefetchHeadersCacheMissed);
+    *out_handle = nullptr;
+    return;
+  }
+
+  // This `Clone()` doesn't interact with the UI thread and thus isn't
+  // blocked by the UI thread. This is because `factory_` represents a
+  // `URLLoaderFactory` that is directly connected to the network service, and
+  // thus the counterpart of this `Clone()` call is entirely processed by the
+  // network service.
+  mojo::PendingRemote<network::mojom::URLLoaderFactory> new_factory;
+  factory_->Clone(new_factory.InitWithNewPipeAndPassReceiver());
+
+  auto pre_prefetch_container = PrePrefetchContainer::CreateAndStart(
+      pass_key, std::move(prefetch_request), std::move(new_factory),
+      *pre_prefetch_headers_cache_entry,
+      non_ui_thread_update_headers_callbacks_);
+  RecordPrePrefetchStartResultHistogram(PrePrefetchStartResult::kStarted);
+
+  // ----------------------------------------------------------------------
+  // Epilogue
+  //
+  // This is called via `AsyncCall()` to be run on the `core_task_runner_`.
+  // Thus, we set `out_handle` here, which is a substantial return value of
+  // this function. `on_done_runner` will automatically signal the event
+  // upon destruction.
+  *out_handle = std::make_unique<PrePrefetchHandleImpl>(
+      std::move(pre_prefetch_container));
+}
+
+// static
+void PrePrefetchServiceCore::
+    SetShouldProhibitURLLoaderFactoryRefreshForTesting(  // IN-TEST
+        bool should_prohibit) {
+  g_should_prohibit_url_loader_factory_refresh_for_testing.store(
+      should_prohibit);
+}
+
+void PrePrefetchServiceCore::PostGetNewURLLoaderFactoryToUIThread() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (g_should_prohibit_url_loader_factory_refresh_for_testing.load()) {
+    CHECK_IS_TEST();
+    return;
+  }
+  content::GetUIThreadTaskRunner()->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::WeakPtr<BrowserContext> browser_context) {
+            CHECK_CURRENTLY_ON(BrowserThread::UI);
+            return (browser_context && !browser_context->ShutdownStarted())
+                       ? CreatePrePrefetchURLLoaderFactoryOnUIThread(
+                             browser_context.get())
+                       : mojo::PendingRemote<
+                             network::mojom::URLLoaderFactory>();
+          },
+          browser_context_weak_on_ui_thread_),
+      base::BindOnce(&PrePrefetchServiceCore::UpdateURLLoaderFactory,
+                     weak_ptr_factory_.GetWeakPtr()));
+}
+
+void PrePrefetchServiceCore::UpdateURLLoaderFactory(
+    mojo::PendingRemote<network::mojom::URLLoaderFactory> factory) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!factory) {
+    return;
+  }
+
+  factory_.reset();
+  factory_.Bind(std::move(factory));
+  factory_.set_disconnect_handler(base::BindRepeating(
+      &PrePrefetchServiceCore::PostGetNewURLLoaderFactoryToUIThread,
+      weak_ptr_factory_.GetWeakPtr()));
+}
+
+void PrePrefetchServiceCore::PostComputePrePrefetchHeadersCacheEntryToUIThread(
+    const PrePrefetchHeadersCacheKey& key) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  // Avoid posting multiple tasks before the previous one has completed by
+  // `OnPrePrefetchHeadersCacheEntryComputed()` for the same key.
+  if (!pending_pre_prefetch_headers_cache_keys_.insert(key).second) {
+    return;
+  }
+  content::GetUIThreadTaskRunner()->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::WeakPtr<BrowserContext> browser_context,
+             PrePrefetchHeadersCacheKey key)
+              -> std::optional<network::HttpRequestHeadersUpdateParams> {
+            CHECK_CURRENTLY_ON(BrowserThread::UI);
+            return (browser_context && !browser_context->ShutdownStarted())
+                       ? std::make_optional(
+                             ComputePrePrefetchHeadersCacheEntryOnUIThread(
+                                 browser_context.get(), key))
+                       : std::nullopt;
+          },
+          browser_context_weak_on_ui_thread_, key),
+      base::BindOnce(
+          &PrePrefetchServiceCore::OnPrePrefetchHeadersCacheEntryComputed,
+          weak_ptr_factory_.GetWeakPtr(), key));
+}
+
+void PrePrefetchServiceCore::OnPrePrefetchHeadersCacheEntryComputed(
+    PrePrefetchHeadersCacheKey key,
+    std::optional<network::HttpRequestHeadersUpdateParams>
+        pre_prefetch_headers_cache_entry) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(pending_pre_prefetch_headers_cache_keys_.contains(key));
+  pending_pre_prefetch_headers_cache_keys_.erase(key);
+  if (!pre_prefetch_headers_cache_entry) {
+    return;
+  }
+  pre_prefetch_headers_cache_[std::move(key)] =
+      std::move(*pre_prefetch_headers_cache_entry);
+}
+
+}  // namespace content

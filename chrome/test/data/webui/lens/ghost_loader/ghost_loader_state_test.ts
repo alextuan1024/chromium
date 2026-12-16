@@ -7,8 +7,9 @@ import 'chrome-untrusted://lens/lens/shared/searchbox_ghost_loader.js';
 import type {SearchboxGhostLoaderElement} from 'chrome-untrusted://lens/lens/shared/searchbox_ghost_loader.js';
 import {BrowserProxyImpl} from 'chrome-untrusted://lens/lens/shared/searchbox_ghost_loader_browser_proxy.js';
 import {assertFalse, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
-import {waitAfterNextRender} from 'chrome-untrusted://webui-test/polymer_test_util.js';
 import {isVisible} from 'chrome-untrusted://webui-test/test_util.js';
+
+import {waitAfterNextRender} from '../utils/render_utils.js';
 
 import {TestLensGhostLoaderBrowserProxy} from './test_ghost_loader_browser_proxy.js';
 
@@ -36,7 +37,7 @@ suite('SearchboxGhostLoader', () => {
     searchboxGhostLoaderElement =
         document.createElement('cr-searchbox-ghost-loader');
     document.body.appendChild(searchboxGhostLoaderElement);
-    return waitAfterNextRender(searchboxGhostLoaderElement);
+    return waitAfterNextRender();
   });
 
   test('verify autocomplete timeout shows error state', async () => {
@@ -47,7 +48,7 @@ suite('SearchboxGhostLoader', () => {
             '#errorState')));
     assertTrue(isVisible(getSearchboxGhostLoaderElement()));
     testBrowserProxy.page.showErrorState();
-    await waitAfterNextRender(searchboxGhostLoaderElement);
+    await waitAfterNextRender();
     // After autocomplete stop timer has been triggered, the ghost loader
     // should switch to showing the error state.
     assertFalse(isVisible(getSearchboxGhostLoaderElement()));

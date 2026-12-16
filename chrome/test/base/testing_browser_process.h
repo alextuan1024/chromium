@@ -23,6 +23,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/browser_process_platform_part.h"
 #include "chrome/common/buildflags.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/signin/core/browser/active_primary_accounts_metrics_recorder.h"
 #include "extensions/buildflags/buildflags.h"
 #include "media/media_buildflags.h"
@@ -42,6 +43,10 @@ class SystemNotificationHelper;
 class TestingBrowserProcessPlatformPart;
 class TestingPrefServiceSimple;
 class TestingProfileManager;
+
+namespace component_updater {
+class ComponentUpdateService;
+}  // namespace component_updater
 
 #if !BUILDFLAG(IS_CHROMEOS)
 namespace activity_reporter {
@@ -157,7 +162,9 @@ class TestingBrowserProcess
       std::unique_ptr<BackgroundModeManager> manager) override;
 #endif
   StatusTray* status_tray() override;
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   safe_browsing::SafeBrowsingService* safe_browsing_service() override;
+#endif
   subresource_filter::RulesetService* subresource_filter_ruleset_service()
       override;
   BrowserProcessPlatformPart* platform_part() override;
@@ -230,7 +237,9 @@ class TestingBrowserProcess
 
   void SetMetricsService(metrics::MetricsService* metrics_service);
   void SetProfileManager(std::unique_ptr<ProfileManager> profile_manager);
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   void SetSafeBrowsingService(safe_browsing::SafeBrowsingService* sb_service);
+#endif
   void SetVariationsService(variations::VariationsService* variations_service);
   // `startup_data` is not owned and must be reset with nullptr before it is
   // destroyed.
@@ -244,15 +253,17 @@ class TestingBrowserProcess
   void SetNotificationUIManager(
       std::unique_ptr<NotificationUIManager> notification_ui_manager);
 #endif
+  void SetNotificationPlatformBridge(
+      std::unique_ptr<NotificationPlatformBridge> notification_platform_bridge);
   void SetSystemNotificationHelper(
       std::unique_ptr<SystemNotificationHelper> system_notification_helper);
   void SetShuttingDown(bool is_shutting_down);
   TestingBrowserProcessPlatformPart* GetTestPlatformPart();
   void SetStatusTray(std::unique_ptr<StatusTray> status_tray);
-#if !BUILDFLAG(IS_ANDROID)
   void SetComponentUpdater(
       std::unique_ptr<component_updater::ComponentUpdateService>
           component_updater);
+#if !BUILDFLAG(IS_ANDROID)
   void SetSpeechRecognitionSmallExpertModelInstaller(
       std::unique_ptr<speech::SpeechRecognitionSmallExpertModelInstaller>
           installer);
@@ -367,7 +378,9 @@ class TestingBrowserProcess
       device_parental_controls_;
 #endif
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   scoped_refptr<safe_browsing::SafeBrowsingService> sb_service_;
+#endif
   std::unique_ptr<subresource_filter::RulesetService>
       subresource_filter_ruleset_service_;
   std::unique_ptr<WebRtcLogUploader> webrtc_log_uploader_;
@@ -397,10 +410,10 @@ class TestingBrowserProcess
 #if !BUILDFLAG(IS_CHROMEOS)
   std::unique_ptr<activity_reporter::ActivityReporter> activity_reporter_;
 #endif  // !BUILDFLAG(IS_CHROMEOS)
+  std::unique_ptr<component_updater::ComponentUpdateService> component_updater_;
 #if !BUILDFLAG(IS_ANDROID)
   std::unique_ptr<HidSystemTrayIcon> hid_system_tray_icon_;
   std::unique_ptr<UsbSystemTrayIcon> usb_system_tray_icon_;
-  std::unique_ptr<component_updater::ComponentUpdateService> component_updater_;
   std::unique_ptr<speech::SpeechRecognitionSmallExpertModelInstaller>
       speech_recognition_small_expert_model_installer_;
   BuildState build_state_;

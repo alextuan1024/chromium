@@ -15,33 +15,25 @@
 #include "base/metrics/histogram_samples.h"
 #include "base/metrics/statistics_recorder.h"
 #include "base/path_service.h"
-#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/timer/elapsed_timer.h"
-#include "build/android_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/glic/glic_enums.h"
 #include "chrome/browser/glic/glic_pref_names.h"
-#include "chrome/browser/glic/host/auth_controller.h"
-#include "chrome/browser/glic/host/glic_cookie_synchronizer.h"
-#include "chrome/browser/glic/host/glic_web_client_manager.h"
+#include "chrome/browser/glic/host/glic_guest_contents_manager.h"
 #include "chrome/browser/glic/host/glic_web_contents_warming_pool.h"
 #include "chrome/browser/glic/host/guest_util.h"
-#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/service/glic_instance_impl.h"
 #include "chrome/browser/glic/test_support/glic_browser_test.h"
-#include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/common/chrome_switches.h"
 #include "components/signin/public/identity_manager/test_accounts.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/spare_render_process_host_manager.h"
-#include "content/public/common/content_features.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "net/dns/mock_host_resolver.h"
@@ -283,7 +275,6 @@ void LogSummaryStats(const std::string& config_str, const BenchmarkMetrics& m) {
 }  // namespace
 
 struct BenchmarkParams {
-  bool is_no_webview;
   bool is_warmed;
 };
 
@@ -319,30 +310,10 @@ class GlicInitializationBenchmark
     // multiplexed H2 connection, so that cost is a harness artifact.
     set_glic_https_test_server(&h2_server_);
 
-    std::vector<base::test::FeatureRef> enabled;
-    std::vector<base::test::FeatureRef> disabled;
-
-    if (IsNoWebview()) {
-      enabled.push_back(features::kGlicNoWebview);
-    } else {
-      disabled.push_back(features::kGlicNoWebview);
-    }
-
-#if BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_DESKTOP_ANDROID)
-    // Mobile Android does not warm a spare renderer by default in production
-    // (neither kSitePerProcess nor kAndroidWarmUpSpareRendererWithTimeout is
-    // enabled by default). Disable the fieldtrial_testing_config.json study so
-    // the benchmark measures Mobile Android's real no-spare behavior rather
-    // than warming a one-off spare after the warmup tab loads.
-    disabled.push_back(::features::kAndroidWarmUpSpareRendererWithTimeout);
-#endif
-
     if (IsProdMode()) {
       // Use real Gaia sign-in with the OTA rather than fake IdentityManager.
       glic_test_environment().SetForceSigninAndModelExecutionCapability(false);
     }
-
-    feature_list_.InitWithFeatures(enabled, disabled);
   }
 
   void SetUpInProcessBrowserTestFixture() override {
@@ -365,13 +336,9 @@ class GlicInitializationBenchmark
     }
   }
 
-  bool IsNoWebview() const { return GetParam().is_no_webview; }
   bool IsWarmed() const { return GetParam().is_warmed; }
 
-  std::string GetConfigName() const {
-    return base::StrCat({IsNoWebview() ? "NoWebview" : "Webview", "_",
-                         IsWarmed() ? "Warmed" : "Cold"});
-  }
+  std::string GetConfigName() const { return IsWarmed() ? "Warmed" : "Cold"; }
 
   void SignInForProdModeIfNeeded() {
 #if !BUILDFLAG(IS_ANDROID)
@@ -389,15 +356,6 @@ class GlicInitializationBenchmark
         test_accounts.GetAccount("GLIC_ACCOUNT");
     ASSERT_TRUE(test_account.has_value());
     LOG(INFO) << "Signing in with OTA account: " << test_account->user;
-
-    auto* service = GlicKeyedService::Get(GetProfile());
-    ASSERT_TRUE(service);
-    if (auto* auth_controller = service->GetAuthController()) {
-      auth_controller->SetCookieSynchronizerForTesting(
-          std::make_unique<GlicCookieSynchronizer>(
-              GetProfile(),
-              IdentityManagerFactory::GetForProfile(GetProfile())));
-    }
 
     signin::test::SignInFunctions sign_in_functions(
         base::BindLambdaForTesting(
@@ -458,12 +416,12 @@ class GlicInitializationBenchmark
     warming_pool.MaybeStartWarming(GlicWarmingTrigger::kStartup);
     ASSERT_TRUE(base::test::RunUntil([&]() {
       auto* container = warming_pool.GetWarmedContainerForTesting();
-      return container && container->web_client_manager()
+      return container && container->guest_contents_manager()
                               .has_pending_web_client_receiver_for_testing();
     }));
     auto* container = warming_pool.GetWarmedContainerForTesting();
     content::WebContents* guest_wc =
-        container ? container->web_client_manager().web_client_contents()
+        container ? container->guest_contents_manager().web_client_contents()
                   : nullptr;
     if (!guest_wc) {
       return;
@@ -473,27 +431,32 @@ class GlicInitializationBenchmark
       // Wait for deferred Gemini Web islands (e.g. islands-B4mbu8EI.js) to
       // finish loading and hydrating in the warming pool so we measure a
       // genuinely warmed container rather than racing async script load.
-      (void)content::EvalJs(
-          guest_wc,
-          "new Promise(resolve => {"
-          "  let lastCount = 0;"
-          "  let stableTicks = 0;"
-          "  const start = performance.now();"
-          "  const check = () => {"
-          "    const count = document.querySelectorAll('*').length;"
-          "    if (count >= 220 && count === lastCount) {"
-          "      stableTicks++;"
-          "      if (stableTicks >= 3) { resolve(count); return; }"
-          "    } else {"
-          "      stableTicks = 0;"
-          "      lastCount = count;"
-          "    }"
-          "    if (performance.now() - start > 3000) { resolve(count); "
-          "return; }"
-          "    setTimeout(check, 150);"
-          "  };"
-          "  setTimeout(check, 150);"
-          "})");
+      (void)content::EvalJs(guest_wc, R"js(
+        new Promise(resolve => {
+          let lastCount = 0;
+          let stableTicks = 0;
+          const start = performance.now();
+          const check = () => {
+            const count = document.querySelectorAll('*').length;
+            if (count >= 220 && count === lastCount) {
+              stableTicks++;
+              if (stableTicks >= 3) {
+                resolve(count);
+                return;
+              }
+            } else {
+              stableTicks = 0;
+              lastCount = count;
+            }
+            if (performance.now() - start > 3000) {
+              resolve(count);
+              return;
+            }
+            setTimeout(check, 150);
+          };
+          setTimeout(check, 150);
+        })
+      )js");
     }
     *warmed_viewport = QueryViewportAndDomInfo(guest_wc);
   }
@@ -514,9 +477,6 @@ class GlicInitializationBenchmark
           });
     }));
   }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
 };
 
 IN_PROC_BROWSER_TEST_P(GlicInitializationBenchmark, MeasureInitializationTime) {
@@ -620,13 +580,10 @@ IN_PROC_BROWSER_TEST_P(GlicInitializationBenchmark, MeasureInitializationTime) {
 INSTANTIATE_TEST_SUITE_P(
     All,
     GlicInitializationBenchmark,
-    testing::Values(BenchmarkParams{.is_no_webview = false, .is_warmed = false},
-                    BenchmarkParams{.is_no_webview = false, .is_warmed = true},
-                    BenchmarkParams{.is_no_webview = true, .is_warmed = false},
-                    BenchmarkParams{.is_no_webview = true, .is_warmed = true}),
+    testing::Values(BenchmarkParams{.is_warmed = false},
+                    BenchmarkParams{.is_warmed = true}),
     [](const testing::TestParamInfo<BenchmarkParams>& info) {
-      return base::StrCat({info.param.is_no_webview ? "NoWebview" : "Webview",
-                           "_", info.param.is_warmed ? "Warmed" : "Cold"});
+      return info.param.is_warmed ? "Warmed" : "Cold";
     });
 
 }  // namespace glic

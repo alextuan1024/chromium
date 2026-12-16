@@ -242,13 +242,13 @@ bool StructTraits<
     if (!destination_type.has_value()) {
       return false;
     }
-    const base::Value::BlobStorage* page_format =
+    std::optional<base::span<const uint8_t>> page_format =
         system_print_dialog_data.FindBlob(
             printing::kMacSystemPrintDialogDataPageFormat);
     if (!page_format || page_format->empty()) {
       return false;
     }
-    const base::Value::BlobStorage* print_settings =
+    std::optional<base::span<const uint8_t>> print_settings =
         system_print_dialog_data.FindBlob(
             printing::kMacSystemPrintDialogDataPrintSettings);
     if (!print_settings || print_settings->empty()) {
@@ -289,15 +289,15 @@ bool StructTraits<
     // portal print dialog data, but not a mix of both.
     if (system_print_dialog_data.size() == 3) {
       // GTK print dialog data.
-      if (!system_print_dialog_data.FindString(
+      if (!system_print_dialog_data.FindStr(
               printing::kLinuxSystemPrintDialogDataPrinter)) {
         return false;
       }
-      if (!system_print_dialog_data.FindString(
+      if (!system_print_dialog_data.FindStr(
               printing::kLinuxSystemPrintDialogDataPrintSettings)) {
         return false;
       }
-      if (!system_print_dialog_data.FindString(
+      if (!system_print_dialog_data.FindStr(
               printing::kLinuxSystemPrintDialogDataPageSetup)) {
         return false;
       }
@@ -311,11 +311,11 @@ bool StructTraits<
               printing::kLinuxSystemPrintDialogDataPageSetupBin)) {
         return false;
       }
-      if (!system_print_dialog_data.FindString(
+      if (!system_print_dialog_data.FindStr(
               printing::kLinuxSystemPrintDialogDataPrintToken)) {
         return false;
       }
-      if (!system_print_dialog_data.FindString(
+      if (!system_print_dialog_data.FindStr(
               printing::kLinuxSystemPrintDialogDataParentHandle)) {
         return false;
       }

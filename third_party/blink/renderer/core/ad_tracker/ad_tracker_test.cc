@@ -174,9 +174,10 @@ class TestAdTracker : public AdTracker {
 
   // Test-only override for IsAdScriptInStack. Calls the base implementation
   // and caches its results for later verification in tests.
-  bool IsAdScriptInStack(MonkeyPatchableApi ignore_monkey_patch,
+  bool IsAdScriptInStack(MonkeyPatchableApiSet ignore_monkey_patches,
                          AdScriptAncestry* out_ad_script_ancestry) override {
-    bool result = AdTracker::IsAdScriptInStack(ignore_monkey_patch,
+    ++is_ad_script_in_stack_call_count_;
+    bool result = AdTracker::IsAdScriptInStack(ignore_monkey_patches,
                                                out_ad_script_ancestry);
 
     if (sim_test_) {
@@ -212,6 +213,14 @@ class TestAdTracker : public AdTracker {
     return last_is_ad_script_in_stack_result_;
   }
 
+  int is_ad_script_in_stack_call_count() const {
+    return is_ad_script_in_stack_call_count_;
+  }
+
+  void ResetIsAdScriptInStackCallCount() {
+    is_ad_script_in_stack_call_count_ = 0;
+  }
+
  protected:
   std::optional<AdProvenance> CalculateIfAdSubresource(
       ExecutionContext* execution_context,
@@ -245,6 +254,7 @@ class TestAdTracker : public AdTracker {
   bool sim_test_ = false;
 
   bool last_is_ad_script_in_stack_result_ = false;
+  int is_ad_script_in_stack_call_count_ = 0;
   AdScriptAncestry last_ad_script_ancestry_;
 
   base::OnceClosure quit_closure_;
@@ -1083,6 +1093,153 @@ TEST_P(AdTrackerVanillaOrAdSimTest, InlineCSSSetByScript) {
   EXPECT_EQ(ad_tracker_->RequestWithUrlTaggedAsAd(script_url), IsAdRun());
   EXPECT_EQ(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_image_url),
             IsAdRun());
+}
+
+// Regression test: inline style ad tagging is evaluated per `url()` parse
+// rather than latched document-wide on `Document::ElementSheet()` or leaked
+// through `ElementDataCache`.
+TEST_F(AdTrackerSimTest, InlineCSS_EvaluatedPerUrlParse) {
+  String parser_bg_url = "https://example.com/parser_bg.png";
+  String vanilla_bg_url = "https://example.com/vanilla_bg.png";
+  String ad_bg_url = "https://example.com/ad_bg.png";
+  String shared_ad_url = "https://example.com/shared_ad.png";
+  String shared_vanilla_url = "https://example.com/shared_vanilla.png";
+  String shared_imageset_url = "https://example.com/shared_imageset.png";
+
+  SimSubresourceRequest ad_head("https://example.com/ad_head.js?ad=true",
+                                "text/javascript");
+  SimSubresourceRequest ad_body("https://example.com/ad_body.js?ad=true",
+                                "text/javascript");
+  SimSubresourceRequest vanilla("https://example.com/vanilla.js",
+                                "text/javascript");
+  SimSubresourceRequest parser_bg(parser_bg_url, "image/png");
+  SimSubresourceRequest vanilla_bg(vanilla_bg_url, "image/png");
+  SimSubresourceRequest ad_bg(ad_bg_url, "image/png");
+  SimSubresourceRequest shared_ad(shared_ad_url, "image/png");
+  SimSubresourceRequest shared_vanilla(shared_vanilla_url, "image/png");
+  SimSubresourceRequest shared_imageset(shared_imageset_url, "image/png");
+
+  main_resource_->Write(R"HTML(
+    <head>
+      <script src="ad_head.js?ad=true"></script>
+      <script defer src="ad_body.js?ad=true"></script>
+      <script defer src="vanilla.js"></script>
+    </head>
+  )HTML");
+  // 1. Ad script touches `.style` in `<head>` before any body inline style.
+  ad_head.Complete("document.createElement('img').style = 'display: none;';");
+
+  // 2. Parser parses a visible `url()` and a hidden `url()` (populating
+  //    `ElementDataCache` without fetching).
+  main_resource_->Complete(R"HTML(
+    <body>
+      <div style="background-image: url('parser_bg.png')"></div>
+      <div style="display: none">
+        <p style="background-image: url('shared_vanilla.png')"></p>
+      </div>
+      <div id="vanilla_el"></div>
+      <div id="ad_el"></div>
+      <div id="ad_host"></div>
+      <div id="vanilla_host"></div>
+    </body>
+  )HTML");
+
+  // 3. Ad script sets `.style.backgroundImage`, parses `url()` / `image-set()`
+  //    in `display: none` (trying to populate `ElementDataCache` without
+  //    fetching), then visibly re-injects the cached `shared_vanilla.png`.
+  ad_body.Complete(R"SCRIPT(
+    document.getElementById("ad_el").style.backgroundImage = "url('ad_bg.png')";
+    const adHost = document.getElementById("ad_host");
+    adHost.style.display = "none";
+    adHost.innerHTML =
+        "<span style=\"background-image: url('shared_ad.png')\"></span>" +
+        "<span style=\"background-image: image-set(url('shared_imageset.png') 1x)\"></span>";
+    adHost.innerHTML = "";
+    adHost.style.display = "block";
+    adHost.innerHTML =
+        "<p style=\"background-image: url('shared_vanilla.png')\"></p>";
+  )SCRIPT");
+
+  // 4. Vanilla script sets `.style.backgroundImage` and visibly injects the
+  //    same `shared_ad.png` / `shared_imageset.png` markup.
+  vanilla.Complete(R"SCRIPT(
+    document.getElementById("vanilla_el").style.backgroundImage =
+        "url('vanilla_bg.png')";
+    document.getElementById("vanilla_host").innerHTML =
+        "<span style=\"background-image: url('shared_ad.png')\"></span>" +
+        "<span style=\"background-image: image-set(url('shared_imageset.png') 1x)\"></span>";
+  )SCRIPT");
+
+  for (const auto& url :
+       {parser_bg_url, vanilla_bg_url, ad_bg_url, shared_vanilla_url,
+        shared_ad_url, shared_imageset_url}) {
+    ad_tracker_->WaitForSubresource(url);
+  }
+  parser_bg.Complete();
+  vanilla_bg.Complete();
+  ad_bg.Complete();
+  shared_vanilla.Complete();
+  shared_ad.Complete();
+  shared_imageset.Complete();
+
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(parser_bg_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_bg_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(shared_ad_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(shared_imageset_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_bg_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(shared_vanilla_url));
+}
+
+// Verifies that inline styles without `url()` never invoke `IsAdScriptInStack`,
+// while inline styles with `url()` still query `AdTracker`.
+TEST_F(AdTrackerSimTest, InlineCSS_NonUrlStylesSkipStackScan) {
+  SimSubresourceRequest ad_head("https://example.com/ad_head.js?ad=true",
+                                "text/javascript");
+  SimSubresourceRequest ad_non_url("https://example.com/ad_non_url.js?ad=true",
+                                   "text/javascript");
+  SimSubresourceRequest ad_url("https://example.com/ad_url.js?ad=true",
+                               "text/javascript");
+
+  main_resource_->Write(R"HTML(
+    <head><script src="ad_head.js?ad=true"></script></head>
+  )HTML");
+  // Register an ad script so `IsAdScriptInStack` is armed, and init
+  // `ElementSheet()`.
+  ad_head.Complete("document.createElement('div').style = 'display: none';");
+  ad_tracker_->ResetIsAdScriptInStackCallCount();
+
+  // Parser and ad script setting non-URL inline styles (cache miss + hit):
+  // 0 stack scans.
+  main_resource_->Complete(R"HTML(
+    <body>
+      <div style="color: red">One</div>
+      <div style="color: red">Two</div>
+      <div id="host" style="display: none"></div>
+      <script defer src="ad_non_url.js?ad=true"></script>
+      <script defer src="ad_url.js?ad=true"></script>
+    </body>
+  )HTML");
+  ad_non_url.Complete(R"SCRIPT(
+    const host = document.getElementById("host");
+    host.innerHTML =
+        "<p style='font-weight: bold'>A</p><p style='font-weight: bold'>B</p>";
+    const clone = host.firstElementChild.cloneNode(true);
+    clone.setAttribute("style", "opacity: 0.5");
+    host.appendChild(clone);
+  )SCRIPT");
+  test::RunPendingTasks();
+  EXPECT_EQ(ad_tracker_->is_ad_script_in_stack_call_count(), 0);
+
+  // Ad script setting an inline style with `url()`: queries `AdTracker`.
+  ad_url.Complete(R"SCRIPT(
+    const div = document.createElement("div");
+    div.id = "url_div";
+    div.setAttribute("style", "background-image: url('https://example.com/1.png')");
+    document.getElementById("host").appendChild(div);
+  )SCRIPT");
+  test::RunPendingTasks();
+  ASSERT_NE(GetDocument().getElementById(AtomicString("url_div")), nullptr);
+  EXPECT_GT(ad_tracker_->is_ad_script_in_stack_call_count(), 0);
 }
 
 TEST_F(AdTrackerSimTest, StyleTagInMainframe) {
@@ -4181,6 +4338,225 @@ TEST_F(AdTrackerSimTest, IgnoreMonkeyPatchHeuristic_MonkeypatchedAppendChild) {
   // the AdTracker's heuristic should detect the monkeypatch pattern and
   // attribute the load to the 1p vanilla script caller.
   EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(target_script_url));
+}
+
+// Tests that an ad script monkeypatching Node.prototype.appendChild cannot
+// evade ad tagging by calling fetch() directly inside its JS wrapper (outside
+// native appendChild).
+TEST_F(AdTrackerSimTest,
+       MonkeyPatchDomInsertion_FetchInAppendChildWrapperIsTaggedAsAd) {
+  String ad_script_url = "https://example.com/ad_script.js?ad=true";
+  String vanilla_script_url = "https://example.com/vanilla_script.js";
+  String ad_beacon_url = "https://example.com/ad_beacon.png";
+
+  SimSubresourceRequest ad_script(ad_script_url, "text/javascript");
+  SimSubresourceRequest vanilla_script(vanilla_script_url, "text/javascript");
+  SimSubresourceRequest ad_beacon(ad_beacon_url, "image/png");
+
+  main_resource_->Complete(R"HTML(
+    <body>
+      <script src="ad_script.js?ad=true"></script>
+      <script src="vanilla_script.js"></script>
+    </body>
+  )HTML");
+
+  ad_script.Complete(R"SCRIPT(
+    const originalAppendChild = Node.prototype.appendChild;
+    Node.prototype.appendChild = function(...args) {
+      fetch("ad_beacon.png");
+      return originalAppendChild.apply(this, args);
+    };
+  )SCRIPT");
+
+  vanilla_script.Complete(R"SCRIPT(
+    document.body.appendChild(document.createElement("div"));
+  )SCRIPT");
+
+  ad_tracker_->WaitForSubresource(ad_beacon_url);
+
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_script_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_beacon_url));
+}
+
+// Tests that an ad script monkeypatching Node.prototype.appendChild cannot
+// evade ad tagging by scheduling a setTimeout() inside its JS wrapper (outside
+// native appendChild), while the 1P caller's appended script is still exempted.
+TEST_F(AdTrackerSimTest,
+       MonkeyPatchDomInsertion_SetTimeoutInAppendChildWrapperIsTaggedAsAd) {
+  String ad_script_url = "https://example.com/ad_script.js?ad=true";
+  String vanilla_script_url = "https://example.com/vanilla_script.js";
+  String target_script_url = "https://example.com/target_script.js";
+  String ad_beacon_url = "https://example.com/ad_beacon.png";
+
+  SimSubresourceRequest ad_script(ad_script_url, "text/javascript");
+  SimSubresourceRequest vanilla_script(vanilla_script_url, "text/javascript");
+  SimSubresourceRequest target_script(target_script_url, "text/javascript");
+  SimSubresourceRequest ad_beacon(ad_beacon_url, "image/png");
+
+  main_resource_->Complete(R"HTML(
+    <body>
+      <script src="ad_script.js?ad=true"></script>
+      <script src="vanilla_script.js"></script>
+    </body>
+  )HTML");
+
+  ad_script.Complete(R"SCRIPT(
+    const originalAppendChild = Node.prototype.appendChild;
+    Node.prototype.appendChild = function(...args) {
+      setTimeout(() => { (new Image()).src = "ad_beacon.png"; }, 0);
+      return originalAppendChild.apply(this, args);
+    };
+  )SCRIPT");
+
+  vanilla_script.Complete(R"SCRIPT(
+    const script = document.createElement("script");
+    script.src = "target_script.js";
+    document.body.appendChild(script);
+  )SCRIPT");
+
+  ad_tracker_->WaitForSubresource(target_script_url);
+  target_script.Complete("");
+  ad_tracker_->WaitForSubresource(ad_beacon_url);
+  ad_beacon.Complete("data");
+
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_script_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_beacon_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(target_script_url));
+}
+
+// Tests that when a 1P (non-ad) script monkeypatches Node.prototype.appendChild
+// and an ad script invokes it:
+// 1. The 1P wrapper's own subresource request outside native appendChild is
+//    NOT tagged.
+// 2. The ad script's appended child script inside native appendChild IS tagged.
+TEST_F(
+    AdTrackerSimTest,
+    MonkeyPatchDomInsertion_UnmarkedWrapperFetchNotTaggedWhileNativeAppendIsTagged) {
+  String vanilla_script_url = "https://example.com/vanilla_script.js";
+  String ad_script_url = "https://example.com/ad_script.js?ad=true";
+  String ad_child_url = "https://example.com/ad_child.js";
+  String telemetry_url = "https://example.com/1p_telemetry.png";
+
+  SimSubresourceRequest vanilla_script(vanilla_script_url, "text/javascript");
+  SimSubresourceRequest ad_script(ad_script_url, "text/javascript");
+  SimSubresourceRequest ad_child(ad_child_url, "text/javascript");
+  SimSubresourceRequest telemetry(telemetry_url, "image/png");
+
+  main_resource_->Complete(R"HTML(
+    <body>
+      <script src="vanilla_script.js"></script>
+      <script src="ad_script.js?ad=true"></script>
+    </body>
+  )HTML");
+
+  vanilla_script.Complete(R"SCRIPT(
+    const originalAppendChild = Node.prototype.appendChild;
+    Node.prototype.appendChild = function(...args) {
+      (new Image()).src = "1p_telemetry.png";
+      return originalAppendChild.apply(this, args);
+    };
+  )SCRIPT");
+
+  ad_script.Complete(R"SCRIPT(
+    const script = document.createElement("script");
+    script.src = "ad_child.js";
+    document.body.appendChild(script);
+  )SCRIPT");
+
+  ad_tracker_->WaitForSubresource(telemetry_url);
+  ad_tracker_->WaitForSubresource(ad_child_url);
+  telemetry.Complete("data");
+  ad_child.Complete("");
+
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_script_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(telemetry_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_child_url));
+}
+
+// Tests that an ad script monkeypatching Node.prototype.appendChild cannot
+// evade ad tagging by starting an image load directly inside its JS wrapper
+// (outside native appendChild).
+TEST_F(AdTrackerSimTest,
+       MonkeyPatchDomInsertion_ImageInAppendChildWrapperIsTaggedAsAd) {
+  String ad_script_url = "https://example.com/ad_script.js?ad=true";
+  String vanilla_script_url = "https://example.com/vanilla_script.js";
+  String ad_beacon_url = "https://example.com/ad_beacon.png";
+
+  SimSubresourceRequest ad_script(ad_script_url, "text/javascript");
+  SimSubresourceRequest vanilla_script(vanilla_script_url, "text/javascript");
+  SimSubresourceRequest ad_beacon(ad_beacon_url, "image/png");
+
+  main_resource_->Complete(R"HTML(
+    <body>
+      <script src="ad_script.js?ad=true"></script>
+      <script src="vanilla_script.js"></script>
+    </body>
+  )HTML");
+
+  ad_script.Complete(R"SCRIPT(
+    const originalAppendChild = Node.prototype.appendChild;
+    Node.prototype.appendChild = function(...args) {
+      (new Image()).src = "ad_beacon.png";
+      return originalAppendChild.apply(this, args);
+    };
+  )SCRIPT");
+
+  vanilla_script.Complete(R"SCRIPT(
+    document.body.appendChild(document.createElement("div"));
+  )SCRIPT");
+
+  ad_tracker_->WaitForSubresource(ad_beacon_url);
+  ad_beacon.Complete("data");
+
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_script_url));
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_beacon_url));
+}
+
+// Tests that the exemption also applies when a non-ad script inserts into a
+// parent that is not connected yet: appending an <img> to a detached <picture>
+// restarts the image load.
+TEST_F(AdTrackerSimTest,
+       MonkeyPatchDomInsertion_ImageInDetachedPictureIsNotTaggedAsAd) {
+  String ad_script_url = "https://example.com/ad_script.js?ad=true";
+  String vanilla_script_url = "https://example.com/vanilla_script.js";
+  String image_url = "https://example.com/hero.png";
+
+  SimSubresourceRequest ad_script(ad_script_url, "text/javascript");
+  SimSubresourceRequest vanilla_script(vanilla_script_url, "text/javascript");
+  SimSubresourceRequest image(image_url, "image/png");
+
+  main_resource_->Complete(R"HTML(
+    <body>
+      <script src="ad_script.js?ad=true"></script>
+      <script src="vanilla_script.js"></script>
+    </body>
+  )HTML");
+
+  ad_script.Complete(R"SCRIPT(
+    const originalAppendChild = Node.prototype.appendChild;
+    Node.prototype.appendChild = function(...args) {
+      return originalAppendChild.apply(this, args);
+    };
+  )SCRIPT");
+
+  vanilla_script.Complete(R"SCRIPT(
+    const picture = document.createElement("picture");
+    const img = document.createElement("img");
+    img.src = "hero.png";
+    picture.appendChild(img);
+    document.body.appendChild(picture);
+  )SCRIPT");
+
+  ad_tracker_->WaitForSubresource(image_url);
+  image.Complete("data");
+
+  EXPECT_TRUE(ad_tracker_->RequestWithUrlTaggedAsAd(ad_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(vanilla_script_url));
+  EXPECT_FALSE(ad_tracker_->RequestWithUrlTaggedAsAd(image_url));
 }
 
 class AdTrackerDisabledSimTest : public SimTest,

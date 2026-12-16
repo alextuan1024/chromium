@@ -4,6 +4,7 @@
 
 package org.chromium.content_public.browser.test.transit;
 
+import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.graphics.Rect;
@@ -16,11 +17,15 @@ import org.chromium.base.test.transit.TravelException;
 import org.chromium.base.test.transit.TripBuilder;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.content_public.browser.GlobalRenderFrameHostId;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.test.transit.HtmlConditions.DisplayedCondition;
 import org.chromium.content_public.browser.test.transit.HtmlConditions.NotDisplayedCondition;
+import org.chromium.content_public.browser.test.transit.HtmlConditions.StringPropertyCondition;
 import org.chromium.content_public.browser.test.util.DOMUtils;
+import org.chromium.content_public.browser.test.util.WebContentsUtils;
 
+import java.util.Objects;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
@@ -33,6 +38,9 @@ public class HtmlElement extends Element<Rect> {
     protected final HtmlElementSpec mHtmlElementSpec;
     protected final Supplier<@Nullable WebContents> mWebContentsSupplier;
     protected final Options mOptions;
+    // Accessed on the UI thread by the enter/exit conditions.
+    private @Nullable WebContents mMatchedWebContents;
+    private @Nullable GlobalRenderFrameHostId mMatchedFrameId;
 
     public HtmlElement(
             HtmlElementSpec htmlElementSpec, Supplier<@Nullable WebContents> webContentsSupplier) {
@@ -54,20 +62,34 @@ public class HtmlElement extends Element<Rect> {
         return new Options().new Builder();
     }
 
+    void setMatchedFrame(
+            @Nullable WebContents webContents, @Nullable GlobalRenderFrameHostId frameId) {
+        mMatchedWebContents = webContents;
+        mMatchedFrameId = frameId;
+    }
+
+    boolean didMainFrameChange(WebContents webContents, @Nullable GlobalRenderFrameHostId frameId) {
+        return mMatchedWebContents != null
+                && (webContents != mMatchedWebContents
+                        || !Objects.equals(frameId, mMatchedFrameId));
+    }
+
     @Override
     public @Nullable ConditionWithResult<Rect> createEnterCondition() {
-        return new DisplayedCondition(mWebContentsSupplier, mHtmlElementSpec, mOptions.mInViewport);
+        return new DisplayedCondition(
+                mWebContentsSupplier, mHtmlElementSpec, mOptions.mInViewport, this);
     }
 
     @Override
     public Condition createExitCondition() {
         return new NotDisplayedCondition(
-                mWebContentsSupplier, mHtmlElementSpec, mOptions.mInViewport);
+                mWebContentsSupplier, mHtmlElementSpec, mOptions.mInViewport, this);
     }
 
-    /** Returns a trigger to click the HTML element to trigger a Transition. */
-    // TODO(crbug.com/428032441): After scrolling, check that the element is in the viewport before
-    // clicking or long pressing. On Desktop Android this needs the visual viewport offset.
+    /**
+     * Returns a trigger to click the HTML element to trigger a Transition. It scrolls the element
+     * into view first and fails if its center is still outside the visual viewport.
+     */
     public Transition.Trigger getClickTrigger() {
         return () -> {
             try {
@@ -81,14 +103,16 @@ public class HtmlElement extends Element<Rect> {
         };
     }
 
-    /** Returns a trigger to long press the HTML element to trigger a Transition. */
+    /**
+     * Returns a trigger to long press the HTML element to trigger a Transition. It scrolls the
+     * element into view first and fails if its center is still outside the visual viewport.
+     */
     public Transition.Trigger getLongPressTrigger() {
         return () -> {
             try {
-                WebContents webContents = assumeNonNull(mWebContentsSupplier.get());
-                String selectorJs = mHtmlElementSpec.getSelectorJs();
-                DOMUtils.scrollNodeIntoViewByJs(webContents, selectorJs);
-                DOMUtils.longPressNodeByJs(webContents, selectorJs);
+                DOMUtils.longPressNodeInViewByJs(
+                        assumeNonNull(mWebContentsSupplier.get()),
+                        mHtmlElementSpec.getSelectorJs());
             } catch (TimeoutException e) {
                 throw TravelException.newTravelException(
                         "Timed out trying to long press DOM element", e);
@@ -101,9 +125,51 @@ public class HtmlElement extends Element<Rect> {
         return new TripBuilder().withContext(this).withTrigger(getClickTrigger());
     }
 
+    /**
+     * Returns a TripBuilder with clicking the HTML element via JavaScript ({@code node.click()}
+     * with a user gesture) as trigger.
+     */
+    public TripBuilder jsClickTo() {
+        return new TripBuilder()
+                .withContext(this)
+                .withTrigger(
+                        () ->
+                                WebContentsUtils.evaluateJavaScriptWithUserGesture(
+                                        assertNonNull(mWebContentsSupplier.get()),
+                                        "(" + mHtmlElementSpec.getSelectorJs() + ").click();",
+                                        /* callback= */ null));
+    }
+
     /** Returns a TripBuilder with long pressing the HTML element as trigger. */
     public TripBuilder longPressTo() {
         return new TripBuilder().withContext(this).withTrigger(getLongPressTrigger());
+    }
+
+    /**
+     * Returns a {@link Condition} fulfilled when this element's {@code textContent} property equals
+     * {@code expectedText}.
+     */
+    public Condition textIs(String expectedText) {
+        return new StringPropertyCondition(
+                mWebContentsSupplier, mHtmlElementSpec, "textContent", expectedText);
+    }
+
+    /**
+     * Returns a {@link Condition} fulfilled when this element's {@code value} property equals
+     * {@code expectedValue}.
+     */
+    public Condition valueIs(String expectedValue) {
+        return new StringPropertyCondition(
+                mWebContentsSupplier, mHtmlElementSpec, "value", expectedValue);
+    }
+
+    /**
+     * Returns a {@link Condition} fulfilled when this element's {@code attributeName} attribute
+     * equals {@code expectedValue}.
+     */
+    public Condition attributeIs(String attributeName, String expectedValue) {
+        return StringPropertyCondition.forAttribute(
+                mWebContentsSupplier, mHtmlElementSpec, attributeName, expectedValue);
     }
 
     /**

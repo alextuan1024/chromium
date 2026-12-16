@@ -4,6 +4,7 @@
 
 #include "media/filters/symphonia_demuxer.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <string>
@@ -19,6 +20,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
@@ -43,9 +45,6 @@
 #include "media/base/test_data_util.h"
 #include "media/base/timestamp_constants.h"
 #include "media/filters/demuxer_manager.h"
-#if BUILDFLAG(ENABLE_FFMPEG)
-#include "media/filters/ffmpeg_demuxer.h"
-#endif  // BUILDFLAG(ENABLE_FFMPEG)
 #include "media/filters/file_data_source.h"
 #include "media/filters/mock_demuxer_manager_client.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -72,6 +71,16 @@ constexpr base::TimeDelta kSeekTolerance = base::Milliseconds(50);
 class UnknownSizeFileDataSource : public FileDataSource {
  public:
   bool GetSize(int64_t* size_out) override { return false; }
+};
+
+// A `FileDataSource` that records the bitrate the demuxer reports.
+class BitrateRecordingFileDataSource : public FileDataSource {
+ public:
+  void SetBitrate(int bitrate) override { bitrate_ = bitrate; }
+  int bitrate() const { return bitrate_; }
+
+ private:
+  int bitrate_ = 0;
 };
 
 // A `FileDataSource` that can hold reads until `Abort()` or `Stop()`, like a
@@ -225,11 +234,12 @@ class SymphoniaDemuxerTest : public testing::Test, public ScopedFeatureState {
         base::DoNothing(),
         base::BindRepeating(&SymphoniaDemuxerTest::OnMediaTracksUpdated,
                             base::Unretained(this)),
-        media_log_.Clone(), allow_fallback_);
+        media_log_.Clone(), allow_fallback_, is_local_file_);
   }
 
   void InitializeDemuxer(PipelineStatus expected_status = PIPELINE_OK) {
     EXPECT_CALL(host_, SetDuration(_)).Times(AnyNumber());
+    EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_)).Times(AnyNumber());
     base::test::TestFuture<PipelineStatus> status;
     demuxer_->Initialize(&host_, status.GetCallback());
     EXPECT_EQ(status.Get(), expected_status) << status.Get().message();
@@ -311,16 +321,27 @@ class SymphoniaDemuxerTest : public testing::Test, public ScopedFeatureState {
                        const std::vector<base::test::FeatureRef>& disabled)
       : ScopedFeatureState(enabled, disabled) {}
 
-  // Expects that initialization recorded `outcome` to UMA, and `container`
-  // as the fallback container if set.
+  // Expects that initialization recorded `outcome` to both the aggregate and
+  // per-container UMA histograms, and recorded `container` as the fallback
+  // container iff `outcome` is a fallback.
   void ExpectInitOutcome(SymphoniaDemuxer::InitOutcome outcome,
-                         std::optional<container_names::MediaContainerName>
-                             container = std::nullopt) {
+                         container_names::MediaContainerName container,
+                         std::string_view container_suffix) {
     histogram_tester_.ExpectUniqueSample(
         "Media.Audio.Symphonia.DemuxerInitResult", outcome, 1);
-    if (container) {
+    histogram_tester_.ExpectUniqueSample(
+        base::StrCat(
+            {"Media.Audio.Symphonia.DemuxerInitResult.", container_suffix}),
+        outcome, 1);
+    const bool is_fallback =
+        outcome ==
+            SymphoniaDemuxer::InitOutcome::kFallbackSniffedContainerDisabled ||
+        outcome ==
+            SymphoniaDemuxer::InitOutcome::kFallbackProbedContainerDisabled ||
+        outcome == SymphoniaDemuxer::InitOutcome::kFallbackVideoTrack;
+    if (is_fallback) {
       histogram_tester_.ExpectUniqueSample(
-          "Media.Audio.Symphonia.DemuxerFallbackContainer", *container, 1);
+          "Media.Audio.Symphonia.DemuxerFallbackContainer", container, 1);
     } else {
       histogram_tester_.ExpectTotalCount(
           "Media.Audio.Symphonia.DemuxerFallbackContainer", 0);
@@ -339,6 +360,7 @@ class SymphoniaDemuxerTest : public testing::Test, public ScopedFeatureState {
   std::unique_ptr<MediaTracks> media_tracks_;
   // Passed to the demuxer created by `CreateDemuxer*()`.
   bool allow_fallback_ = true;
+  bool is_local_file_ = false;
   // Run when the demuxer publishes its tracks, which happens on the media
   // sequence after probing and before the first packet read is posted.
   base::OnceClosure on_media_tracks_updated_;
@@ -365,13 +387,26 @@ TEST_F(SymphoniaDemuxerTest, InitializeWav) {
   EXPECT_EQ(demuxer_->GetContainerForMetrics(),
             container_names::MediaContainerName::kContainerWAV);
   EXPECT_GE(demuxer_->GetMemoryUsage(), 0);
-  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess);
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess,
+                    container_names::MediaContainerName::kContainerWAV, "WAV");
+  histogram_tester_.ExpectUniqueSample(
+      "Media.DetectedContainer",
+      std::to_underlying(container_names::MediaContainerName::kContainerWAV),
+      1);
+  histogram_tester_.ExpectTotalCount("Media.DetectedContainer.Local", 0);
+  histogram_tester_.ExpectUniqueSample("Media.AudioCodec", AudioCodec::kPCM, 1);
+  if (base::TimeTicks::IsHighResolution()) {
+    histogram_tester_.ExpectTotalCount("Media.Symphonia.Demuxer.ProbeTime.WAV",
+                                       1);
+  }
 }
 
 TEST_F(SymphoniaDemuxerTest, ReadsAllPacketsWav) {
   CreateDemuxer("sfx_s16le.wav");
   InitializeDemuxer();
   ExpectReadsAllPackets();
+  histogram_tester_.ExpectUniqueSample("Media.Symphonia.Demuxer.ReadStatus.WAV",
+                                       SymphoniaDemuxer::ReadOutcome::kEos, 1);
 }
 
 TEST_F(SymphoniaDemuxerTest, ReadsAllPacketsFlac) {
@@ -445,44 +480,6 @@ TEST_F(SymphoniaDemuxerTest, FlacSampleFormatFollowsBitDepth) {
   }
 }
 
-#if BUILDFLAG(ENABLE_FFMPEG)
-// SymphoniaDemuxer must report the same FLAC sample format as FFmpegDemuxer.
-TEST_F(SymphoniaDemuxerTest, FlacSampleFormatMatchesFFmpegDemuxer) {
-  for (const char* filename :
-       {"bear.flac", "sfx.flac", "sine-s32-stereo.flac"}) {
-    SCOPED_TRACE(filename);
-    FileDataSource data_source;
-    ASSERT_TRUE(data_source.Initialize(GetTestDataFilePath(filename)));
-    FFmpegDemuxer ffmpeg_demuxer(
-        base::SingleThreadTaskRunner::GetCurrentDefault(), &data_source,
-        base::DoNothing(), base::DoNothing(), &media_log_,
-        /*is_local_file=*/true);
-    EXPECT_CALL(host_, SetDuration(_)).Times(AnyNumber());
-    base::test::TestFuture<PipelineStatus> status;
-    ffmpeg_demuxer.Initialize(&host_, status.GetCallback());
-    ASSERT_EQ(status.Get(), PIPELINE_OK);
-    DemuxerStream* ffmpeg_stream = nullptr;
-    for (DemuxerStream* stream : ffmpeg_demuxer.GetAllStreams()) {
-      if (stream->type() == DemuxerStream::AUDIO) {
-        ffmpeg_stream = stream;
-      }
-    }
-    ASSERT_NE(ffmpeg_stream, nullptr);
-    ffmpeg_demuxer.Stop();
-
-    CreateDemuxer(filename);
-    InitializeDemuxer();
-    SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
-    ASSERT_NE(stream, nullptr);
-    EXPECT_EQ(stream->audio_decoder_config().sample_format(),
-              ffmpeg_stream->audio_decoder_config().sample_format());
-    demuxer_->Stop();
-    demuxer_.reset();
-    testing::Mock::VerifyAndClearExpectations(&host_);
-  }
-}
-#endif  // BUILDFLAG(ENABLE_FFMPEG)
-
 TEST_F(SymphoniaDemuxerTest, InitializeMp3) {
   CreateDemuxer("sfx.mp3");
   InitializeDemuxer();
@@ -501,12 +498,116 @@ TEST_F(SymphoniaDemuxerTest, InitializeMp3) {
             container_names::MediaContainerName::kContainerMP3);
 }
 
+TEST_F(SymphoniaDemuxerTest, ReadsAllPacketsChainedOgg) {
+  // double-sfx.ogg is two chained copies of sfx.ogg. The second stream's
+  // timestamps restart from zero inside the file, but must keep increasing,
+  // and `DemuxerHost::SetDuration()` must grow past the first link's ~350 ms
+  // probed length.
+  CreateDemuxer("double-sfx.ogg");
+  base::TimeDelta latest_duration;
+  EXPECT_CALL(host_, SetDuration(_))
+      .WillRepeatedly(testing::SaveArg<0>(&latest_duration));
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_)).Times(AnyNumber());
+  base::test::TestFuture<PipelineStatus> init_status;
+  demuxer_->Initialize(&host_, init_status.GetCallback());
+  ASSERT_EQ(init_status.Get(), PIPELINE_OK);
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_TRUE(stream->SupportsConfigChanges());
+
+  base::TimeDelta last_pts = base::TimeDelta::Min();
+  while (true) {
+    ReadFuture future;
+    stream->Read(1, future.GetCallback());
+    auto [status, buffers] = future.Take();
+    if (status == DemuxerStream::kConfigChanged) {
+      continue;
+    }
+    ASSERT_EQ(status, DemuxerStream::kOk);
+    ASSERT_EQ(buffers.size(), 1u);
+    if (buffers[0]->end_of_stream()) {
+      break;
+    }
+    EXPECT_GE(buffers[0]->timestamp(), last_pts);
+    last_pts = buffers[0]->timestamp();
+  }
+
+  // Each copy of sfx.ogg is about 350 ms long.
+  constexpr base::TimeDelta kMinChainedDuration = base::Milliseconds(500);
+  EXPECT_GT(last_pts, kMinChainedDuration);
+  EXPECT_GT(latest_duration, kMinChainedDuration);
+}
+
+TEST_F(SymphoniaDemuxerTest, ChainedOggSwitchesAudioDecoderConfig) {
+  std::string vorbis;
+  std::string opus;
+  ASSERT_TRUE(base::ReadFileToString(GetTestDataFilePath("sfx.ogg"), &vorbis));
+  ASSERT_TRUE(
+      base::ReadFileToString(GetTestDataFilePath("sfx-opus.ogg"), &opus));
+  CreateDemuxerWithContents(vorbis + opus);
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(stream->audio_decoder_config().codec(), AudioCodec::kVorbis);
+
+  bool saw_config_change = false;
+  int packets_after_config_change = 0;
+  while (true) {
+    ReadFuture future;
+    stream->Read(1, future.GetCallback());
+    auto [status, buffers] = future.Take();
+    if (status == DemuxerStream::kConfigChanged) {
+      saw_config_change = true;
+      EXPECT_EQ(stream->audio_decoder_config().codec(), AudioCodec::kOpus);
+      continue;
+    }
+    ASSERT_EQ(status, DemuxerStream::kOk);
+    ASSERT_EQ(buffers.size(), 1u);
+    if (buffers[0]->end_of_stream()) {
+      break;
+    }
+    if (saw_config_change) {
+      ++packets_after_config_change;
+    }
+  }
+  EXPECT_TRUE(saw_config_change);
+  EXPECT_GT(packets_after_config_change, 0);
+}
+
+TEST_F(SymphoniaDemuxerTest, ChainedOggRejectsMidStreamVideoTrack) {
+  std::string audio;
+  std::string video;
+  ASSERT_TRUE(base::ReadFileToString(GetTestDataFilePath("sfx.ogg"), &audio));
+  ASSERT_TRUE(base::ReadFileToString(GetTestDataFilePath("bear.ogv"), &video));
+  CreateDemuxerWithContents(audio + video);
+
+  // Hitting the multi-track audio+video link triggers `PIPELINE_ERROR_DECODE`
+  // and stops further packet reads.
+  EXPECT_CALL(host_, OnDemuxerError(_)).WillOnce([&](PipelineStatus status) {
+    EXPECT_EQ(status, PIPELINE_ERROR_DECODE);
+    demuxer_->AbortPendingReads();
+  });
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  while (scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream)) {
+    ASSERT_FALSE(buffer->end_of_stream());
+  }
+  histogram_tester_.ExpectBucketCount(
+      "Media.Symphonia.Demuxer.ReadStatus.Ogg",
+      SymphoniaDemuxer::ReadOutcome::kFatalParseError, 1);
+}
+
 TEST_F(SymphoniaDemuxerTest, InitializeFailsWithTruncatedHeader) {
   // A WAVE file header with no chunks after it. Symphonia recognizes the
   // container but can't read it, which is an error rather than a fallback.
   CreateDemuxerWithContents(std::string_view("RIFF\x04\0\0\0WAVE", 12));
   InitializeDemuxer(DEMUXER_ERROR_COULD_NOT_OPEN);
-  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kError);
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kErrorProbe,
+                    container_names::MediaContainerName::kContainerWAV, "WAV");
 }
 
 TEST_F(SymphoniaDemuxerTest, UnrecognizedContainerFallsBack) {
@@ -515,7 +616,7 @@ TEST_F(SymphoniaDemuxerTest, UnrecognizedContainerFallsBack) {
   EXPECT_EQ(media_tracks_, nullptr);
   ExpectInitOutcome(
       SymphoniaDemuxer::InitOutcome::kFallbackSniffedContainerDisabled,
-      container_names::MediaContainerName::kContainerUnknown);
+      container_names::MediaContainerName::kContainerUnknown, "Unknown");
 
   demuxer_->Stop();
   ExpectDataSourceNotStopped();
@@ -526,7 +627,8 @@ TEST_F(SymphoniaDemuxerTest, VideoTrackFallsBack) {
   InitializeDemuxer(DEMUXER_ERROR_SYMPHONIA_UNSUPPORTED);
   EXPECT_EQ(media_tracks_, nullptr);
   ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kFallbackVideoTrack,
-                    container_names::MediaContainerName::kContainerWEBM);
+                    container_names::MediaContainerName::kContainerWEBM,
+                    "WebM");
 
   demuxer_->Stop();
   ExpectDataSourceNotStopped();
@@ -545,7 +647,7 @@ TEST_F(SymphoniaDemuxerRiffDisabledTest, DisabledContainerFallsBack) {
   EXPECT_EQ(media_tracks_, nullptr);
   ExpectInitOutcome(
       SymphoniaDemuxer::InitOutcome::kFallbackSniffedContainerDisabled,
-      container_names::MediaContainerName::kContainerWAV);
+      container_names::MediaContainerName::kContainerWAV, "WAV");
 
   demuxer_->Stop();
   ExpectDataSourceNotStopped();
@@ -586,7 +688,7 @@ TEST_F(SymphoniaDemuxerMp3OnlyTest, FallsBackForId3TaggedAdts) {
   InitializeDemuxer(DEMUXER_ERROR_SYMPHONIA_UNSUPPORTED);
   ExpectInitOutcome(
       SymphoniaDemuxer::InitOutcome::kFallbackSniffedContainerDisabled,
-      container_names::MediaContainerName::kContainerAAC);
+      container_names::MediaContainerName::kContainerAAC, "ADTS");
 }
 
 TEST_F(SymphoniaDemuxerMp3OnlyTest, FallsBackWhenProbedContainerIsDisabled) {
@@ -603,7 +705,7 @@ TEST_F(SymphoniaDemuxerMp3OnlyTest, FallsBackWhenProbedContainerIsDisabled) {
   EXPECT_EQ(media_tracks_, nullptr);
   ExpectInitOutcome(
       SymphoniaDemuxer::InitOutcome::kFallbackProbedContainerDisabled,
-      container_names::MediaContainerName::kContainerFLAC);
+      container_names::MediaContainerName::kContainerFLAC, "FLAC");
 }
 
 class SymphoniaDemuxerFlacOnlyTest : public SymphoniaDemuxerTest {
@@ -616,7 +718,9 @@ class SymphoniaDemuxerFlacOnlyTest : public SymphoniaDemuxerTest {
 TEST_F(SymphoniaDemuxerFlacOnlyTest, PlaysId3TaggedFlac) {
   CreateDemuxerWithContents(EmptyId3v2Tag() + ReadTestFile("sfx.flac"));
   InitializeDemuxer();
-  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess);
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess,
+                    container_names::MediaContainerName::kContainerFLAC,
+                    "FLAC");
 }
 
 TEST_F(SymphoniaDemuxerRiffDisabledTest,
@@ -625,7 +729,8 @@ TEST_F(SymphoniaDemuxerRiffDisabledTest,
   CreateDemuxer("sfx_s16le.wav");
   InitializeDemuxer();
   ExpectReadsAllPackets();
-  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess);
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess,
+                    container_names::MediaContainerName::kContainerWAV, "WAV");
 }
 
 TEST_F(SymphoniaDemuxerTest, PlaysAudioOfVideoFileWithoutFallback) {
@@ -641,7 +746,9 @@ TEST_F(SymphoniaDemuxerTest, UnrecognizedContainerFailsWithoutFallback) {
   allow_fallback_ = false;
   CreateDemuxerWithContents("GARBAGE NOT MEDIA DATA");
   InitializeDemuxer(DEMUXER_ERROR_COULD_NOT_OPEN);
-  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kError);
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kErrorProbe,
+                    container_names::MediaContainerName::kContainerUnknown,
+                    "Unknown");
 
   // Without a fallback, stopping the demuxer stops the data source as usual.
   demuxer_->Stop();
@@ -685,6 +792,9 @@ TEST_F(SymphoniaDemuxerTest, TruncatedFileEndsStreamAtReadError) {
   // `host_` is a `StrictMock`, so this also checks that no demuxer error is
   // reported.
   ExpectReadsAllPackets();
+  histogram_tester_.ExpectUniqueSample(
+      "Media.Symphonia.Demuxer.ReadStatus.WAV",
+      SymphoniaDemuxer::ReadOutcome::kTruncatedParseError, 1);
 }
 
 // A `DataSource::kReadError` during active packet demuxing must report
@@ -728,6 +838,9 @@ TEST_F(SymphoniaDemuxerTest, MidStreamDataSourceReadErrorReportsDemuxerError) {
   }
   EXPECT_TRUE(saw_eos);
   EXPECT_LT(last_pts, base::Seconds(5));
+  histogram_tester_.ExpectUniqueSample(
+      "Media.Symphonia.Demuxer.ReadStatus.MP3",
+      SymphoniaDemuxer::ReadOutcome::kReadError, 1);
 }
 
 // `Stop()` while the container is still being probed must abort
@@ -789,6 +902,12 @@ TEST_F(SymphoniaDemuxerTest, AbortPendingReadsDuringSeekCompletesSeek) {
   demuxer_->AbortPendingReads();
   EXPECT_TRUE(seek_status.IsReady());
   EXPECT_EQ(seek_status.Get(), PIPELINE_OK);
+  histogram_tester_.ExpectUniqueSample("Media.Symphonia.Demuxer.SeekStatus.MP3",
+                                       SymphoniaDemuxer::SeekOutcome::kAborted,
+                                       1);
+  histogram_tester_.ExpectUniqueSample("Media.Symphonia.Demuxer.ReadStatus.MP3",
+                                       SymphoniaDemuxer::ReadOutcome::kAborted,
+                                       1);
 
   // A new seek and read must still work. The new seek runs on the blocking
   // sequence after the aborted read and the stale seek, so their replies, which
@@ -825,6 +944,163 @@ TEST_F(SymphoniaDemuxerTest, OnTracksChangedDisablesAndReenables) {
                             enable_future.GetCallback());
   EXPECT_EQ(enable_future.Get(), stream);
   EXPECT_TRUE(stream->is_enabled());
+}
+
+TEST_F(SymphoniaDemuxerTest, ReenabledTrackResumesAtCurrentTime) {
+  CreateDemuxer("sfx_s16le.wav");
+  InitializeDemuxer();
+  ASSERT_NE(media_tracks_, nullptr);
+  MediaTrack::Id track_id = media_tracks_->tracks()[0]->track_id();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+
+  base::test::TestFuture<DemuxerStream*> disable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, std::nullopt,
+                            base::TimeDelta(), disable_future.GetCallback());
+  ASSERT_EQ(disable_future.Get(), nullptr);
+
+  // Like `FFmpegDemuxer`, re-enabling a track seeks to the current playback
+  // time, so the stream's first packet covers `kCurrentTime` rather than
+  // continuing from wherever demuxing had reached.
+  constexpr base::TimeDelta kCurrentTime = base::Milliseconds(200);
+  base::test::TestFuture<DemuxerStream*> enable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, track_id, kCurrentTime,
+                            enable_future.GetCallback());
+  ASSERT_EQ(enable_future.Get(), stream);
+
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream);
+  ASSERT_NE(buffer, nullptr);
+  ASSERT_FALSE(buffer->end_of_stream());
+  EXPECT_LE(buffer->timestamp(), kCurrentTime);
+  EXPECT_GT(buffer->timestamp() + buffer->duration(), kCurrentTime);
+}
+
+TEST_F(SymphoniaDemuxerTest, StopCompletesPendingTrackChange) {
+  CreateDemuxer("sfx_s16le.wav");
+  InitializeDemuxer();
+  ASSERT_NE(media_tracks_, nullptr);
+  MediaTrack::Id track_id = media_tracks_->tracks()[0]->track_id();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+
+  base::test::TestFuture<DemuxerStream*> disable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, std::nullopt,
+                            base::TimeDelta(), disable_future.GetCallback());
+  ASSERT_EQ(disable_future.Get(), nullptr);
+
+  // Stop before the track change seek replies; the change must still finish.
+  base::test::TestFuture<DemuxerStream*> enable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, track_id,
+                            base::Milliseconds(200),
+                            enable_future.GetCallback());
+  EXPECT_FALSE(enable_future.IsReady());
+  demuxer_->Stop();
+  EXPECT_TRUE(enable_future.IsReady());
+  EXPECT_EQ(enable_future.Get(), stream);
+}
+
+TEST_F(SymphoniaDemuxerTest,
+       SwitchingMultitrackAudioSeeksSecondTrackToCurrentTime) {
+  CreateDemuxer("multitrack-2audio.webm");
+  InitializeDemuxer();
+
+  ASSERT_NE(media_tracks_, nullptr);
+  ASSERT_EQ(media_tracks_->tracks().size(), 2u);
+  std::vector<raw_ptr<DemuxerStream>> streams = demuxer_->GetAllStreams();
+  ASSERT_EQ(streams.size(), 2u);
+  auto* first_stream = static_cast<SymphoniaDemuxerStream*>(streams[0].get());
+  auto* second_stream = static_cast<SymphoniaDemuxerStream*>(streams[1].get());
+
+  // Advance demuxing on the first track past 1s before switching to the second
+  // track at an earlier playback position.
+  base::TimeDelta last_first_pts;
+  while (last_first_pts < base::Seconds(1)) {
+    scoped_refptr<DecoderBuffer> buffer = ReadBuffer(first_stream);
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_FALSE(buffer->end_of_stream());
+    last_first_pts = buffer->timestamp();
+  }
+
+  constexpr base::TimeDelta kSwitchTime = base::Milliseconds(200);
+  MediaTrack::Id second_track_id = media_tracks_->tracks()[1]->track_id();
+  base::test::TestFuture<DemuxerStream*> switch_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, second_track_id, kSwitchTime,
+                            switch_future.GetCallback());
+  ASSERT_EQ(switch_future.Get(), second_stream);
+  EXPECT_FALSE(first_stream->is_enabled());
+  EXPECT_TRUE(second_stream->is_enabled());
+
+  // WebM `SimpleBlock`s carry zero duration, so `MkvReader` lands on the
+  // nearest packet around `kSwitchTime` (~215 ms) rather than continuing past
+  // `last_first_pts` (>1 s).
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(second_stream);
+  ASSERT_NE(buffer, nullptr);
+  ASSERT_FALSE(buffer->end_of_stream());
+  EXPECT_GE(buffer->timestamp(), kSwitchTime - base::Milliseconds(50));
+  EXPECT_LT(buffer->timestamp(), base::Milliseconds(300));
+}
+
+TEST_F(SymphoniaDemuxerTest, ReenablingTrackAtEndOfStreamEndsStream) {
+  CreateDemuxer("sfx_s16le.wav");
+  InitializeDemuxer();
+  ASSERT_NE(media_tracks_, nullptr);
+  MediaTrack::Id track_id = media_tracks_->tracks()[0]->track_id();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+
+  ExpectReadsAllPackets();
+
+  base::test::TestFuture<DemuxerStream*> disable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, std::nullopt,
+                            stream->duration(), disable_future.GetCallback());
+  ASSERT_EQ(disable_future.Get(), nullptr);
+
+  // Re-enabling past the last packet hits `OutOfRange` and must immediately
+  // mark the stream at end of stream rather than stalling or logging an error.
+  base::test::TestFuture<DemuxerStream*> enable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, track_id,
+                            stream->duration() + base::Seconds(1),
+                            enable_future.GetCallback());
+  ASSERT_EQ(enable_future.Get(), stream);
+
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream);
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_TRUE(buffer->end_of_stream());
+}
+
+TEST_F(SymphoniaDemuxerTest, AbortPendingReadsCompletesHeldTrackChange) {
+  CreateDemuxer("multitrack-2audio.webm");
+  InitializeDemuxer();
+  ASSERT_NE(media_tracks_, nullptr);
+  MediaTrack::Id track_id = media_tracks_->tracks()[0]->track_id();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+
+  base::test::TestFuture<DemuxerStream*> disable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, std::nullopt,
+                            base::TimeDelta(), disable_future.GetCallback());
+  ASSERT_EQ(disable_future.Get(), nullptr);
+  base::ThreadPoolInstance::Get()->FlushForTesting();
+
+  base::test::TestFuture<void> read_held;
+  file_data_source_->BlockReads(read_held.GetSequenceBoundCallback());
+
+  base::test::TestFuture<DemuxerStream*> enable_future;
+  demuxer_->OnTracksChanged(DemuxerStream::AUDIO, track_id,
+                            base::Milliseconds(500),
+                            enable_future.GetCallback());
+  ASSERT_TRUE(read_held.Wait());
+  EXPECT_FALSE(enable_future.IsReady());
+
+  demuxer_->AbortPendingReads();
+  EXPECT_TRUE(enable_future.IsReady());
+  EXPECT_EQ(enable_future.Get(), stream);
+
+  // Subsequent seeks and reads must still work after aborting a track change.
+  Seek(kSeekTarget);
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream);
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_FALSE(buffer->end_of_stream());
 }
 
 TEST_F(SymphoniaDemuxerTest, CancelPendingSeekAbortsReads) {
@@ -922,6 +1198,7 @@ TEST_F(SymphoniaDemuxerTest, UnknownDurationIsSetAtEndOfStream) {
   ASSERT_TRUE(
       data_source->Initialize(GetTestDataFilePath("silent-section.mp3")));
   CreateDemuxerForDataSource(std::move(data_source));
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_)).Times(AnyNumber());
   {
     testing::InSequence sequence;
     EXPECT_CALL(host_, SetDuration(kInfiniteDuration));
@@ -937,6 +1214,69 @@ TEST_F(SymphoniaDemuxerTest, UnknownDurationIsSetAtEndOfStream) {
   ExpectReadsAllPackets();
 }
 
+TEST_F(SymphoniaDemuxerTest, ShortKnownDurationIsRaisedAsPacketsArrive) {
+  std::string flac;
+  ASSERT_TRUE(base::ReadFileToString(GetTestDataFilePath("sfx.flac"), &flac));
+  ASSERT_GT(flac.size(), 26u);
+  ASSERT_EQ(flac.substr(0, 4), "fLaC");
+
+  // Patch the 36-bit `total_samples` field at the end of bytes [18..26] in the
+  // STREAMINFO block down from 12,719 (~288 ms) to 100 (~2.27 ms), so
+  // `Initialize()` reports a short finite duration that reading packets raises.
+  flac[21] &= 0xF0;
+  flac[22] = 0;
+  flac[23] = 0;
+  flac[24] = 0;
+  flac[25] = 100;
+  CreateDemuxerWithContents(flac);
+
+  std::vector<base::TimeDelta> reported_durations;
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_)).Times(AnyNumber());
+  EXPECT_CALL(host_, SetDuration(_))
+      .WillRepeatedly([&](base::TimeDelta duration) {
+        reported_durations.push_back(duration);
+      });
+
+  base::test::TestFuture<PipelineStatus> status;
+  demuxer_->Initialize(&host_, status.GetCallback());
+  EXPECT_EQ(status.Get(), PIPELINE_OK);
+
+  ExpectReadsAllPackets();
+
+  // Initial duration is ~2.27 ms (100 / 44,100 s), then packets at 4,608 and
+  // 9,216 samples raise it past 200 ms monotonically.
+  ASSERT_GE(reported_durations.size(), 2u);
+  EXPECT_LT(reported_durations.front(), base::Milliseconds(5));
+  EXPECT_GT(reported_durations.back(), base::Milliseconds(200));
+  EXPECT_TRUE(std::ranges::is_sorted(reported_durations));
+}
+
+TEST_F(SymphoniaDemuxerTest, UnknownDurationHasUnknownLiveness) {
+  auto data_source = std::make_unique<UnknownSizeFileDataSource>();
+  ASSERT_TRUE(
+      data_source->Initialize(GetTestDataFilePath("silent-section.mp3")));
+  CreateDemuxerForDataSource(std::move(data_source));
+  InitializeDemuxer();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(stream->liveness(), StreamLiveness::kUnknown);
+}
+
+TEST_F(SymphoniaDemuxerTest, KnownDurationIsRecordedAndSetsBitrate) {
+  auto data_source = std::make_unique<BitrateRecordingFileDataSource>();
+  ASSERT_TRUE(data_source->Initialize(GetTestDataFilePath("sfx_s16le.wav")));
+  BitrateRecordingFileDataSource* data_source_ptr = data_source.get();
+  CreateDemuxerForDataSource(std::move(data_source));
+  InitializeDemuxer();
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(stream->liveness(), StreamLiveness::kRecorded);
+
+  // sfx_s16le.wav is 44.1 kHz mono 16-bit PCM, so about 705.6 kbps.
+  EXPECT_GT(data_source_ptr->bitrate(), 700'000);
+  EXPECT_LT(data_source_ptr->bitrate(), 720'000);
+}
+
 TEST_F(SymphoniaDemuxerTest, ConstructedOnMainThreadAndUsedOnMediaSequence) {
   data_source_ = std::make_unique<FileDataSource>();
   ASSERT_TRUE(data_source_->Initialize(GetTestDataFilePath("sfx_s16le.wav")));
@@ -950,6 +1290,7 @@ TEST_F(SymphoniaDemuxerTest, ConstructedOnMainThreadAndUsedOnMediaSequence) {
       base::DoNothing(), media_log_.Clone(), /*allow_fallback=*/true);
 
   EXPECT_CALL(host_, SetDuration(_));
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_)).Times(AnyNumber());
   base::test::TestFuture<PipelineStatus> init_status;
   media_task_runner->PostTask(
       FROM_HERE, base::BindOnce(&SymphoniaDemuxer::Initialize,
@@ -964,6 +1305,212 @@ TEST_F(SymphoniaDemuxerTest, ConstructedOnMainThreadAndUsedOnMediaSequence) {
   ASSERT_TRUE(stopped.Wait());
 
   demuxer_.reset();
+}
+
+TEST_F(SymphoniaDemuxerTest, PopulatesOpusCodecDelayAndSeekPreroll) {
+  CreateDemuxer("bear-opus.ogg");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  AudioDecoderConfig config = stream->audio_decoder_config();
+  EXPECT_EQ(config.codec(), AudioCodec::kOpus);
+  EXPECT_GT(config.codec_delay(), 0);
+  EXPECT_EQ(config.seek_preroll(), base::Milliseconds(80));
+}
+
+TEST_F(SymphoniaDemuxerTest, PopulatesOpusWebmCodecDelayAndSeekPreroll) {
+  CreateDemuxer("bear-opus.webm");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  AudioDecoderConfig config = stream->audio_decoder_config();
+  EXPECT_EQ(config.codec(), AudioCodec::kOpus);
+  EXPECT_GT(config.codec_delay(), 0);
+  EXPECT_EQ(config.seek_preroll(), base::Milliseconds(80));
+}
+
+TEST_F(SymphoniaDemuxerTest, OpusAlwaysUses48kHz) {
+  // The file's OpusHead reports a 44.1 kHz input sample rate, but Opus always
+  // decodes at 48 kHz.
+  CreateDemuxer("sfx-opus-441.webm");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(stream->audio_decoder_config().codec(), AudioCodec::kOpus);
+  EXPECT_EQ(stream->audio_decoder_config().samples_per_second(), 48000);
+}
+
+TEST_F(SymphoniaDemuxerTest, OpusSeekAppliesSeekPreroll) {
+  CreateDemuxer("bear-opus.ogg");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  ASSERT_EQ(stream->audio_decoder_config().seek_preroll(),
+            base::Milliseconds(80));
+
+  constexpr base::TimeDelta kOpusSeekTarget = base::Milliseconds(500);
+  Seek(kOpusSeekTarget);
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream);
+  ASSERT_NE(buffer, nullptr);
+  ASSERT_FALSE(buffer->end_of_stream());
+  EXPECT_LE(buffer->timestamp(),
+            kOpusSeekTarget - stream->audio_decoder_config().seek_preroll());
+}
+
+TEST_F(SymphoniaDemuxerTest, UnmaskedFourChannelWavUsesQuadLayout) {
+  CreateDemuxer("4ch.wav");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  AudioDecoderConfig config = stream->audio_decoder_config();
+  EXPECT_EQ(config.channels(), 4);
+  EXPECT_EQ(config.channel_layout(), CHANNEL_LAYOUT_QUAD);
+}
+
+TEST_F(SymphoniaDemuxerTest, SupportsDiscreteMultichannelAudio) {
+  CreateDemuxer("9ch.wav");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  AudioDecoderConfig config = stream->audio_decoder_config();
+  EXPECT_EQ(config.channels(), 9);
+  EXPECT_EQ(config.channel_layout(), CHANNEL_LAYOUT_DISCRETE);
+}
+
+TEST_F(SymphoniaDemuxerTest, ReportsBufferedTimeRanges) {
+  CreateDemuxer("sfx_s16le.wav");
+  InitializeDemuxer();
+
+  Ranges<base::TimeDelta> last_ranges;
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_))
+      .WillRepeatedly(
+          [&](const Ranges<base::TimeDelta>& ranges) { last_ranges = ranges; });
+
+  ExpectReadsAllPackets();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  ASSERT_EQ(last_ranges.size(), 1u);
+  EXPECT_EQ(last_ranges.start(0), base::TimeDelta());
+  EXPECT_GE(last_ranges.end(0), stream->duration());
+}
+
+TEST_F(SymphoniaDemuxerTest, SeekLeavesSkippedMiddleUnbuffered) {
+  CreateDemuxer("silent-section.mp3");
+  Ranges<base::TimeDelta> last_ranges;
+  EXPECT_CALL(host_, SetDuration(_)).Times(AnyNumber());
+  EXPECT_CALL(host_, OnBufferedTimeRangesChanged(_))
+      .WillRepeatedly(
+          [&](const Ranges<base::TimeDelta>& ranges) { last_ranges = ranges; });
+  base::test::TestFuture<PipelineStatus> status;
+  demuxer_->Initialize(&host_, status.GetCallback());
+  ASSERT_EQ(status.Get(), PIPELINE_OK);
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  scoped_refptr<DecoderBuffer> first = ReadBuffer(stream);
+  ASSERT_NE(first, nullptr);
+  ASSERT_FALSE(first->end_of_stream());
+
+  // Jump near the end of the ~14.4s file and read to EOS; the skipped middle
+  // must not be reported as buffered.
+  Seek(base::Seconds(13));
+  ExpectReadsAllPackets();
+
+  ASSERT_EQ(last_ranges.size(), 2u);
+  EXPECT_LT(last_ranges.end(0), base::Seconds(5));
+  EXPECT_GT(last_ranges.start(1), base::Seconds(12));
+}
+
+TEST_F(SymphoniaDemuxerTest, RecordsOggCodecAndLocalContainerMetrics) {
+  is_local_file_ = true;
+  CreateDemuxer("sfx.ogg");
+  InitializeDemuxer();
+
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kSuccess,
+                    container_names::MediaContainerName::kContainerOgg, "Ogg");
+  histogram_tester_.ExpectUniqueSample(
+      "Media.DetectedContainer",
+      std::to_underlying(container_names::MediaContainerName::kContainerOgg),
+      1);
+  histogram_tester_.ExpectUniqueSample(
+      "Media.DetectedContainer.Local",
+      std::to_underlying(container_names::MediaContainerName::kContainerOgg),
+      1);
+  histogram_tester_.ExpectUniqueSample("Media.AudioCodec", AudioCodec::kVorbis,
+                                       1);
+  histogram_tester_.ExpectUniqueSample("Media.SRC.AudioCodec.Ogg",
+                                       AudioCodec::kVorbis, 1);
+}
+
+TEST_F(SymphoniaDemuxerTest, RecordsInitErrorRead) {
+  CreateDemuxer("sfx_s16le.wav");
+  file_data_source_->FailReads();
+  EXPECT_CALL(host_, OnDemuxerError(PipelineStatus(PIPELINE_ERROR_READ)));
+  InitializeDemuxer(DEMUXER_ERROR_COULD_NOT_OPEN);
+
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kErrorRead,
+                    container_names::MediaContainerName::kContainerUnknown,
+                    "Unknown");
+  histogram_tester_.ExpectTotalCount("Media.DetectedContainer", 0);
+  histogram_tester_.ExpectTotalCount("Media.Symphonia.Demuxer.ProbeTime.WAV",
+                                     0);
+}
+
+TEST_F(SymphoniaDemuxerTest, RecordsInitErrorNoStreams) {
+  allow_fallback_ = false;
+  CreateDemuxer("bear-320x240-video-only.webm");
+  InitializeDemuxer(DEMUXER_ERROR_NO_SUPPORTED_STREAMS);
+
+  ExpectInitOutcome(SymphoniaDemuxer::InitOutcome::kErrorNoStreams,
+                    container_names::MediaContainerName::kContainerWEBM,
+                    "WebM");
+  histogram_tester_.ExpectUniqueSample(
+      "Media.DetectedContainer",
+      std::to_underlying(container_names::MediaContainerName::kContainerWEBM),
+      1);
+  demuxer_->Stop();
+  histogram_tester_.ExpectTotalCount("Media.Symphonia.Demuxer.ReadStatus.WebM",
+                                     0);
+}
+
+TEST_F(SymphoniaDemuxerTest, RecordsSeekStatusAndTime) {
+  CreateDemuxer("sfx_s16le.wav");
+  InitializeDemuxer();
+
+  Seek(kSeekTarget);
+  Seek(base::Seconds(100));
+
+  histogram_tester_.ExpectBucketCount("Media.Symphonia.Demuxer.SeekStatus.WAV",
+                                      SymphoniaDemuxer::SeekOutcome::kOk, 1);
+  histogram_tester_.ExpectBucketCount(
+      "Media.Symphonia.Demuxer.SeekStatus.WAV",
+      SymphoniaDemuxer::SeekOutcome::kOutOfRange, 1);
+  if (base::TimeTicks::IsHighResolution()) {
+    histogram_tester_.ExpectTotalCount("Media.Symphonia.Demuxer.SeekTime.WAV",
+                                       2);
+  }
+}
+
+TEST_F(SymphoniaDemuxerTest, RecordsReadStatusOkOnEarlyStop) {
+  CreateDemuxer("silent-section.mp3");
+  InitializeDemuxer();
+
+  SymphoniaDemuxerStream* stream = GetStream(DemuxerStream::AUDIO);
+  ASSERT_NE(stream, nullptr);
+  scoped_refptr<DecoderBuffer> buffer = ReadBuffer(stream);
+  ASSERT_NE(buffer, nullptr);
+  ASSERT_FALSE(buffer->end_of_stream());
+
+  demuxer_->Stop();
+  histogram_tester_.ExpectUniqueSample("Media.Symphonia.Demuxer.ReadStatus.MP3",
+                                       SymphoniaDemuxer::ReadOutcome::kOk, 1);
 }
 
 namespace {

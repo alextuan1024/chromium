@@ -140,6 +140,15 @@ bool HasGaiaSchemeHostPort(const GURL& url) {
   return url::SchemeHostPort(url) == gaia_scheme_host_port;
 }
 
+bool HasGaiaHost(const GURL& url) {
+  if (!url.has_host()) {
+    return false;
+  }
+  return base::TrimString(url.host(), ".", base::TRIM_TRAILING) ==
+         base::TrimString(GaiaUrls::GetInstance()->gaia_url().host(), ".",
+                          base::TRIM_TRAILING);
+}
+
 bool ParseBinaryListAccountsData(const std::string& data,
                                  std::vector<ListedAccount>* accounts) {
   // Clear and rebuild our accounts list if one is given.
@@ -229,10 +238,8 @@ std::string CreateBoundOAuthToken(const GaiaId& gaia_id,
     return std::string();
   }
 
-  std::string base64_encoded;
-  base::Base64UrlEncode(serialized, base::Base64UrlEncodePolicy::OMIT_PADDING,
-                        &base64_encoded);
-  return base64_encoded;
+  return base::Base64UrlEncode(serialized,
+                               base::Base64UrlEncodePolicy::OMIT_PADDING);
 }
 
 std::string CreateMultiOAuthHeader(
@@ -248,11 +255,8 @@ std::string CreateMultiOAuthHeader(
     header.mutable_account_requests()->Add(std::move(request));
   }
 
-  std::string base64_encoded_header;
-  base::Base64UrlEncode(header.SerializeAsString(),
-                        base::Base64UrlEncodePolicy::OMIT_PADDING,
-                        &base64_encoded_header);
-  return base64_encoded_header;
+  return base::Base64UrlEncode(header.SerializeAsString(),
+                               base::Base64UrlEncodePolicy::OMIT_PADDING);
 }
 
 GoogleServiceAuthError::InvalidGaiaCredentialsReason

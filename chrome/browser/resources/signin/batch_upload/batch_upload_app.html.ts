@@ -8,7 +8,7 @@ import type {BatchUploadAppElement} from './batch_upload_app.js';
 
 export function getHtml(this: BatchUploadAppElement) {
   return html`
-<div id="batchUploadDialog">
+<div id="batchUploadDialog" ?hidden="${!this.hasData_()}">
   <div id="header">
     <h1 id="title">${this.i18n('batchUploadTitle')}</h1>
     <div id="subtitle">${this.dialogSubtitle_}</div>
@@ -21,8 +21,8 @@ export function getHtml(this: BatchUploadAppElement) {
 
   <div id="dataContainer" class="custom-scrollbar">
     <div id="dataSections">
-      ${this.dataSections_.map((section, sectionIndex) => html`
-        <data-section .dataContainer="${section}" data-index="${sectionIndex}"
+      ${this.dataSections_.map((item, index) => html`
+        <data-section .dataContainer="${item}" data-index="${index}"
             @update-view-height="${this.onUpdateViewHeight_}"
             @toggle-changed="${this.onSectionToggleChanged_}">
         </data-section>

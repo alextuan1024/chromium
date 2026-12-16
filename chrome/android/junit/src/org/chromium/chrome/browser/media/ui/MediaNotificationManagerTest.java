@@ -13,20 +13,26 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import android.app.Notification;
 import android.content.Context;
+import android.support.v4.media.MediaMetadataCompat;
+import android.support.v4.media.session.PlaybackStateCompat;
 import android.util.SparseArray;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
@@ -38,13 +44,20 @@ import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.notifications.channels.ChromeChannelDefinitions;
+import org.chromium.components.browser_ui.media.MediaFeatureList;
 import org.chromium.components.browser_ui.media.MediaNotificationController;
 import org.chromium.components.browser_ui.media.MediaNotificationInfo;
 import org.chromium.components.browser_ui.media.MediaNotificationManager;
+import org.chromium.components.browser_ui.notifications.BaseNotificationManagerProxy;
+import org.chromium.components.browser_ui.notifications.BaseNotificationManagerProxyFactory;
+import org.chromium.components.browser_ui.notifications.MockNotificationManagerProxy;
 import org.chromium.components.browser_ui.notifications.NotificationProxyUtils;
 import org.chromium.components.browser_ui.notifications.PendingIntentProvider;
+import org.chromium.services.media_session.MediaMetadata;
+import org.chromium.services.media_session.MediaPosition;
 
 import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.Map;
 
 /** JUnit tests for {@link MediaNotificationManager} to verify multiple notifications support. */
@@ -847,6 +860,848 @@ public class MediaNotificationManagerTest extends MediaNotificationTestBase {
         assertNotNull(shadowNM.getNotification(liveMediaNotificationId));
         assertNotNull(shadowNM.getNotification(browserNotificationId));
         assertNotNull(shadowNM.getNotification(uniqueId1));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideBeforePendingIntentInitCancelsThrottledStart_MultipleNotifications() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        int uniqueId1 = MediaNotificationManager.getUniqueId(1, getNotificationId());
+        MediaNotificationController controller1 =
+                MediaNotificationManager.getControllerByNotificationId(uniqueId1);
+        assertNotNull(controller1);
+        assertNull(controller1.mMediaNotificationInfo);
+        assertNotNull(controller1.mThrottler.mThrottleTask);
+        assertNotNull(controller1.mPendingIntentInitializer);
+        assertNotNull(controller1.mPendingIntentInitializer.mSwipeInitTask);
+        assertNotNull(controller1.mPendingIntentInitializer.mIdleHandler);
+
+        MediaNotificationManager.hide(1, getNotificationId());
+
+        assertNull(MediaNotificationManager.getControllerByNotificationId(uniqueId1));
+        assertNull(controller1.mThrottler.mThrottleTask);
+        assertNull(controller1.mThrottler.mLastPendingInfo);
+        assertNull(controller1.mPendingIntentInitializer.mSwipeInitTask);
+        assertNull(controller1.mPendingIntentInitializer.mIdleHandler);
+
+        flushMainLooperIdleHandlers();
+        advanceTimeByMillis(
+                MediaNotificationController.PendingIntentInitializer.MAX_INIT_WAIT_TIME_MILLIS
+                        + MediaNotificationController.Throttler.THROTTLE_MILLIS);
+
+        assertNull(controller1.mMediaNotificationInfo);
+        assertNull(controller1.mPendingIntentActionSwipe);
+        verify(mMockForegroundServiceUtils, never()).startForegroundService(any());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideBeforePendingIntentInitCancelsThrottledStart_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        assertNull(controller.mMediaNotificationInfo);
+        assertNotNull(controller.mThrottler.mThrottleTask);
+        assertNotNull(controller.mPendingIntentInitializer);
+        assertNotNull(controller.mPendingIntentInitializer.mSwipeInitTask);
+        assertNotNull(controller.mPendingIntentInitializer.mIdleHandler);
+
+        MediaNotificationManager.hide(1, getNotificationId());
+
+        assertNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertNull(controller.mThrottler.mThrottleTask);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+        assertNull(controller.mPendingIntentInitializer.mSwipeInitTask);
+        assertNull(controller.mPendingIntentInitializer.mIdleHandler);
+
+        flushMainLooperIdleHandlers();
+        advanceTimeByMillis(
+                MediaNotificationController.PendingIntentInitializer.MAX_INIT_WAIT_TIME_MILLIS
+                        + MediaNotificationController.Throttler.THROTTLE_MILLIS);
+
+        assertNull(controller.mMediaNotificationInfo);
+        assertNull(controller.mPendingIntentActionSwipe);
+        verify(mMockForegroundServiceUtils, never()).startForegroundService(any());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideOtherTabDoesNotCancelPendingNotification_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        assertNull(controller.mMediaNotificationInfo);
+        assertNotNull(controller.mThrottler.mLastPendingInfo);
+
+        // Hiding an unrelated tab should not evict or cancel Tab 1's pending notification.
+        MediaNotificationManager.hide(2, getNotificationId());
+
+        assertNotNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertNotNull(controller.mThrottler.mThrottleTask);
+        assertNotNull(controller.mThrottler.mLastPendingInfo);
+
+        advanceTimeByMillis(
+                MediaNotificationController.PendingIntentInitializer.MAX_INIT_WAIT_TIME_MILLIS
+                        + MediaNotificationController.Throttler.THROTTLE_MILLIS);
+
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        verify(mMockForegroundServiceUtils, times(1)).startForegroundService(any());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideQueuedReplacementTabLeavesActiveNotification_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+
+        // Transition Tab 1 to paused so its pause timestamp is recorded and the throttler re-enters
+        // the throttle window.
+        MediaNotificationInfo info1Paused =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build();
+        ChromeMediaNotificationManager.show(info1Paused);
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertTrue(controller.mMediaNotificationInfo.isPaused);
+        assertTrue(controller.mTimeOfLastPauseMs >= 0);
+        assertNotNull(controller.mThrottler.mThrottleTask);
+        clearInvocations(mMockForegroundServiceUtils);
+
+        // Queue Tab 2 playing while the throttler is still in the throttle window.
+        MediaNotificationInfo info2 =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info2);
+        assertNotNull(controller.mThrottler.mLastPendingInfo);
+        assertEquals(2, controller.mThrottler.mLastPendingInfo.instanceId);
+        assertEquals(-1, controller.mTimeOfLastPauseMs);
+
+        // Closing Tab 2 drops its queued replacement without clearing Tab 1's notification and
+        // re-syncs the pause timestamp for Tab 1.
+        MediaNotificationManager.hide(2, getNotificationId());
+        assertNotNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+        assertTrue(controller.mTimeOfLastPauseMs >= 0);
+
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertTrue(controller.mMediaNotificationInfo.isPaused);
+        verify(mMockForegroundServiceUtils, never()).startForegroundService(any());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideOtherTabPreservesActiveAndQueuedUpdates_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+
+        // Hiding an unrelated tab when no update is queued should not throw or clear Tab 1.
+        MediaNotificationManager.hide(2, getNotificationId());
+        assertNotNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+
+        // Queue a throttled update for Tab 1 and verify hiding Tab 2 preserves it.
+        MediaNotificationInfo info1Paused =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build();
+        ChromeMediaNotificationManager.show(info1Paused);
+        assertEquals(info1Paused, controller.mThrottler.mLastPendingInfo);
+
+        MediaNotificationManager.hide(2, getNotificationId());
+        assertEquals(info1Paused, controller.mThrottler.mLastPendingInfo);
+
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertTrue(controller.mMediaNotificationInfo.isPaused);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideAfterIgnoredEmptyActionsShowClearsPendingIntentInit() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setMediaSessionActions(Collections.emptySet())
+                        .build();
+        ChromeMediaNotificationManager.show(info1);
+
+        int uniqueId1 = MediaNotificationManager.getUniqueId(1, getNotificationId());
+        MediaNotificationController controller1 =
+                MediaNotificationManager.getControllerByNotificationId(uniqueId1);
+        assertNotNull(controller1);
+        assertNull(controller1.mMediaNotificationInfo);
+        assertNull(controller1.mThrottler.mLastPendingInfo);
+        assertNotNull(controller1.mPendingIntentInitializer);
+        assertNotNull(controller1.mPendingIntentInitializer.mSwipeInitTask);
+        assertNotNull(controller1.mPendingIntentInitializer.mIdleHandler);
+
+        MediaNotificationManager.hide(1, getNotificationId());
+
+        assertNull(MediaNotificationManager.getControllerByNotificationId(uniqueId1));
+        assertNull(controller1.mPendingIntentInitializer.mSwipeInitTask);
+        assertNull(controller1.mPendingIntentInitializer.mIdleHandler);
+
+        flushMainLooperIdleHandlers();
+        advanceTimeByMillis(
+                MediaNotificationController.PendingIntentInitializer.MAX_INIT_WAIT_TIME_MILLIS
+                        + MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNull(controller1.mPendingIntentActionSwipe);
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideShownTabHandsOffToQueuedPlayingTab_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertNotNull(controller.mThrottler.mThrottleTask);
+
+        // Queue Tab 2 playing during the throttle window.
+        MediaNotificationInfo info2 =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info2);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertNotNull(controller.mThrottler.mLastPendingInfo);
+        assertEquals(2, controller.mThrottler.mLastPendingInfo.instanceId);
+
+        // Closing Tab 1 immediately hands off the notification to Tab 2 without evicting the
+        // controller.
+        MediaNotificationManager.hide(1, getNotificationId());
+        assertNotNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(2, controller.mMediaNotificationInfo.instanceId);
+        assertFalse(controller.mMediaNotificationInfo.isPaused);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    public void testHideShownTabClearsWhenQueuedOtherTabIsPaused_SingleNotification() {
+        MediaNotificationInfo info1 =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info1);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(MediaNotificationController.Throttler.THROTTLE_MILLIS);
+        assertNotNull(controller.mMediaNotificationInfo);
+        assertEquals(1, controller.mMediaNotificationInfo.instanceId);
+        assertNotNull(controller.mThrottler.mThrottleTask);
+
+        // Tab 2 starts playing and pauses within the same throttle window.
+        MediaNotificationInfo info2Playing =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(false).build();
+        ChromeMediaNotificationManager.show(info2Playing);
+        MediaNotificationInfo info2Paused =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(true).build();
+        ChromeMediaNotificationManager.show(info2Paused);
+        assertNotNull(controller.mThrottler.mLastPendingInfo);
+        assertEquals(2, controller.mThrottler.mLastPendingInfo.instanceId);
+        assertTrue(controller.mThrottler.mLastPendingInfo.isPaused);
+
+        // Closing Tab 1 clears the controller rather than trying to hand off to a paused tab.
+        MediaNotificationManager.hide(1, getNotificationId());
+        assertNull(MediaNotificationManager.getControllerByNotificationId(getNotificationId()));
+        assertNull(controller.mMediaNotificationInfo);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+        assertNull(controller.mThrottler.mThrottleTask);
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPauseActiveTab_Optimized_DemotesAndNotifiesOnce() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaNotificationInfo playingInfo =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(playingInfo);
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNull(controller.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        MediaNotificationInfo pausedInfo =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build();
+        ChromeMediaNotificationManager.show(pausedInfo);
+        advanceTimeByMillis(500);
+
+        assertFalse(controller.isForeground());
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(proxy, times(1)).notify(any(), any());
+    }
+
+    @Test
+    @DisableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPauseActiveTab_Disabled_NotifiesTwice() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaNotificationInfo playingInfo =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(playingInfo);
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNull(controller.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        MediaNotificationInfo pausedInfo =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build();
+        ChromeMediaNotificationManager.show(pausedInfo);
+        advanceTimeByMillis(500);
+
+        assertFalse(controller.isForeground());
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(proxy, times(2)).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testIgnoredPausedUpdate_Optimized_DoesNotDemoteActiveFgs() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaNotificationInfo playingInfo =
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build();
+        ChromeMediaNotificationManager.show(playingInfo);
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        // In single-notification mode, a paused update from another tab is ignored by
+        // shouldIgnoreMediaNotificationInfo() and must not demote the active playing tab.
+        MediaNotificationInfo otherTabPaused =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(true).build();
+        ChromeMediaNotificationManager.show(otherTabPaused);
+
+        assertTrue(controller.isForeground());
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+        verify(proxy, never()).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionOnlyUpdate_FgsMode_Optimized_SkipsStartForegroundAndNotify() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        MediaNotificationInfo playingInfo =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build();
+        ChromeMediaNotificationManager.show(playingInfo);
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNotNull(controller.mMediaSession);
+        controller.mMediaSession = spy(controller.mMediaSession);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils, controller.mMediaSession);
+
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 1.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        ArgumentCaptor<PlaybackStateCompat> stateCaptor =
+                ArgumentCaptor.forClass(PlaybackStateCompat.class);
+        verify(controller.mMediaSession).setPlaybackState(stateCaptor.capture());
+        assertEquals(500L, stateCaptor.getValue().getPosition());
+        verify(controller.mMediaSession, never()).setMetadata(any(MediaMetadataCompat.class));
+        verify(mMockForegroundServiceUtils, never())
+                .startForeground(any(), anyInt(), any(), anyInt());
+        verify(proxy, never()).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionAndMetadataChange_FgsMode_Optimized_RebuildsNotification() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 1.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setMetadata(new MediaMetadata("new title", "artist", "album"))
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        verify(mMockForegroundServiceUtils, times(1))
+                .startForeground(any(), eq(getNotificationId()), any(), anyInt());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testThrottledPauseActiveTab_Optimized_StillDemotesImmediately() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNotNull(controller.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build());
+
+        assertFalse(controller.isForeground());
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(proxy, times(1)).notify(any(), any());
+
+        advanceTimeByMillis(500);
+        verify(proxy, times(2)).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPauseNonSwipeableActiveTab_Optimized_RePromotesToForeground() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaNotificationInfo playingInfo =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setActions(MediaNotificationInfo.ACTION_PLAY_PAUSE)
+                        .build();
+        ChromeMediaNotificationManager.show(playingInfo);
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNull(controller.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        MediaNotificationInfo pausedInfo =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(true)
+                        .setActions(MediaNotificationInfo.ACTION_PLAY_PAUSE)
+                        .build();
+        ChromeMediaNotificationManager.show(pausedInfo);
+        advanceTimeByMillis(500);
+
+        assertTrue(controller.isForeground());
+        assertTrue(MediaNotificationManager.isNotificationActive(getNotificationId()));
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(mMockForegroundServiceUtils, times(2))
+                .startForeground(any(), eq(getNotificationId()), any(), anyInt());
+    }
+
+    @Test
+    @EnableFeatures({
+        ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS,
+        MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID
+    })
+    public void testPauseActiveTab_MultiNotificationFallback_Optimized_DemotesWithoutExtraNotify() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        // Start Tab 1 playing as active FGS, then Tab 2 playing sharing the service.
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build());
+        int uniqueId1 = MediaNotificationManager.getUniqueId(1, getNotificationId());
+        MediaNotificationController controller1 =
+                MediaNotificationManager.getControllerByNotificationId(uniqueId1);
+        assertNotNull(controller1);
+        controller1.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(false).build());
+        int uniqueId2 = MediaNotificationManager.getUniqueId(2, getNotificationId());
+        MediaNotificationController controller2 =
+                MediaNotificationManager.getControllerByNotificationId(uniqueId2);
+        assertNotNull(controller2);
+        controller2.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+
+        assertTrue(controller2.isForeground());
+        assertFalse(controller1.isForeground());
+        assertNull(controller2.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        // Pausing Tab 2 while unthrottled demotes without an extra notify(), promotes Tab 1 as
+        // fallback FGS, and posts Tab 2's paused notification once.
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(true).build());
+        advanceTimeByMillis(500);
+
+        assertFalse(controller2.isForeground());
+        assertTrue(controller1.isForeground());
+        assertTrue(MediaNotificationManager.isNotificationActive(uniqueId1));
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(mMockForegroundServiceUtils, times(1))
+                .startForeground(any(), eq(uniqueId1), any(), anyInt());
+        verify(proxy, times(1)).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionUpdateOnAlreadyPausedFgsController_Optimized_DoesNotSkipDemoteNotify() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+
+        // Simulate a paused controller that still holds the active FGS slot.
+        MediaNotificationInfo pausedInitial =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(true)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build();
+        controller.showNotification(pausedInitial);
+        assertTrue(controller.isPaused());
+        assertTrue(controller.isForeground());
+        assertTrue(MediaNotificationManager.isNotificationActive(getNotificationId()));
+        assertNull(controller.mThrottler.mThrottleTask);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        // Because wasPaused is already true, skipDemoteNotify must be false so demote() still
+        // posts notify() even though queueNotification() hits the position-only fast path.
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 1.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(true)
+                        .setPrivate(false)
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        assertFalse(controller.isForeground());
+        verify(mMockForegroundServiceUtils, times(1))
+                .stopForeground(any(), eq(android.app.Service.STOP_FOREGROUND_DETACH));
+        verify(proxy, times(1)).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionUpdateAfterStartForegroundFailure_Optimized_RetriesPromote() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        doThrow(new RuntimeException("FGS blocked"))
+                .when(mMockForegroundServiceUtils)
+                .startForeground(any(), anyInt(), any(), anyInt());
+
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertNotNull(controller.mService);
+        assertFalse(controller.isForeground());
+
+        doNothing()
+                .when(mMockForegroundServiceUtils)
+                .startForeground(any(), anyInt(), any(), anyInt());
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 1.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        assertTrue(controller.isForeground());
+        verify(mMockForegroundServiceUtils, times(1))
+                .startForeground(any(), eq(getNotificationId()), any(), anyInt());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionUpdateWhileServiceNull_Optimized_RetriesStartForegroundService() {
+        // Do not register a running service so mService remains null.
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertNull(controller.mService);
+        verify(mMockForegroundServiceUtils, times(1)).startForegroundService(any());
+
+        clearInvocations(mMockForegroundServiceUtils);
+
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 1.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        verify(mMockForegroundServiceUtils, times(1)).startForegroundService(any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testPositionOnlyUpdate_PausedShownNotification_FgsMode_Optimized_UsesFastPath() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        MediaPosition initialPosition = new MediaPosition(1000L, 100L, 1.0f, 1000L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+
+        // Pause the notification and let the throttle window expire.
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(true)
+                        .setPrivate(false)
+                        .setMediaPosition(initialPosition)
+                        .build());
+        advanceTimeByMillis(500);
+        assertFalse(controller.isForeground());
+        assertNotNull(controller.mMediaSession);
+        controller.mMediaSession = spy(controller.mMediaSession);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils, controller.mMediaSession);
+
+        MediaPosition updatedPosition = new MediaPosition(1000L, 500L, 0.0f, 1400L);
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(true)
+                        .setPrivate(false)
+                        .setMediaPosition(updatedPosition)
+                        .build());
+
+        ArgumentCaptor<PlaybackStateCompat> stateCaptor =
+                ArgumentCaptor.forClass(PlaybackStateCompat.class);
+        verify(controller.mMediaSession).setPlaybackState(stateCaptor.capture());
+        assertEquals(500L, stateCaptor.getValue().getPosition());
+        verify(controller.mMediaSession, never()).setMetadata(any(MediaMetadataCompat.class));
+        verify(mMockForegroundServiceUtils, never())
+                .startForeground(any(), anyInt(), any(), anyInt());
+        verify(proxy, never()).notify(any(), any());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ALLOW_MULTIPLE_MEDIA_NOTIFICATIONS)
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testIgnoredPausedUpdateWithPendingReplacement_Optimized_DoesNotDemoteActiveFgs() {
+        startAndRegisterService();
+        BaseNotificationManagerProxy proxy = spy(new MockNotificationManagerProxy());
+        BaseNotificationManagerProxyFactory.setInstanceForTesting(proxy);
+
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(false).build());
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        controller.mPendingIntentActionSwipe = mock(PendingIntentProvider.class);
+        advanceTimeByMillis(500);
+        assertTrue(controller.isForeground());
+        assertNotNull(controller.mThrottler.mThrottleTask);
+
+        // Queue Tab 2 playing into mLastPendingInfo while still throttled.
+        MediaNotificationInfo tab2Playing =
+                mMediaNotificationInfoBuilder.setInstanceId(2).setPaused(false).build();
+        ChromeMediaNotificationManager.show(tab2Playing);
+        assertEquals(tab2Playing, controller.mThrottler.mLastPendingInfo);
+
+        clearInvocations(proxy, mMockForegroundServiceUtils);
+
+        // Tab 1 pausing disagrees with mLastPendingInfo (Tab 2), so
+        // shouldIgnoreMediaNotificationInfo() returns true and leaves active FGS and pending Tab 2
+        // update untouched.
+        ChromeMediaNotificationManager.show(
+                mMediaNotificationInfoBuilder.setInstanceId(1).setPaused(true).build());
+
+        assertTrue(controller.isForeground());
+        assertEquals(tab2Playing, controller.mThrottler.mLastPendingInfo);
+        verify(mMockForegroundServiceUtils, never()).stopForeground(any(), anyInt());
+        verify(proxy, never()).notify(any(), any());
+    }
+
+    @Test
+    @EnableFeatures(MediaFeatureList.OPTIMIZE_MEDIA_NOTIFICATION_UPDATES_ANDROID)
+    public void testIgnoredEmptyActionsShow_Optimized_SchedulesPendingIntentInitializer() {
+        MediaNotificationInfo emptyActionsInfo =
+                mMediaNotificationInfoBuilder
+                        .setInstanceId(1)
+                        .setPaused(false)
+                        .setMediaSessionActions(Collections.emptySet())
+                        .build();
+        ChromeMediaNotificationManager.show(emptyActionsInfo);
+
+        MediaNotificationController controller =
+                MediaNotificationManager.getControllerByNotificationId(getNotificationId());
+        assertNotNull(controller);
+        assertNull(controller.mMediaNotificationInfo);
+        assertNull(controller.mThrottler.mLastPendingInfo);
+        assertNotNull(controller.mPendingIntentInitializer);
+        assertNotNull(controller.mPendingIntentInitializer.mSwipeInitTask);
+        assertNotNull(controller.mPendingIntentInitializer.mIdleHandler);
     }
 
     private void startAndRegisterService() {

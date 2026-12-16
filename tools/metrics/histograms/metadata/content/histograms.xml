@@ -129,7 +129,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Content.SharedWorker.WebSocket.DoesRequireCrossSiteRequestForCookies"
-    enum="Boolean" expires_after="2027-04-10">
+    enum="Boolean" expires_after="2027-06-13">
   <owner>yyanagisawa@chromium.org</owner>
   <owner>wanderview@chromium.org</owner>
   <summary>
@@ -154,7 +154,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContentCapture.CaptureContentTime2" units="microseconds"
-    expires_after="2026-12-01">
+    expires_after="2027-05-30">
   <owner>elabadysayed@chromium.org</owner>
   <owner>src/third_party/blink/renderer/core/content_capture/OWNERS</owner>
   <summary>
@@ -166,7 +166,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContentCapture.SentContentCount2" units="count"
-    expires_after="2026-12-01">
+    expires_after="2027-05-30">
   <owner>elabadysayed@chromium.org</owner>
   <owner>src/third_party/blink/renderer/core/content_capture/OWNERS</owner>
   <summary>The total number of content captures sent for a document.</summary>
@@ -578,14 +578,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="ContentSuggestions.Feed.SendFeedback"
-    enum="FeedSendFeedbackType" expires_after="2024-01-23">
-  <owner>carlosk@chromium.org</owner>
-  <owner>petewil@chromium.org</owner>
-  <owner>feed@chromium.org</owner>
-  <summary>Number of each type of feedback sent about the feed.</summary>
-</histogram>
-
 <histogram name="ContentSuggestions.Feed.TimeSpentInFeed" units="ms"
     expires_after="never">
 <!-- expires-never: key feature metric.  We will need the Engagement
@@ -611,34 +603,6 @@ chromium-metrics-reviews@google.com.
   <summary>
     Records the value of Discover uniformity flag each time on app start up,
     when the Feed is initialized. iOS only.
-  </summary>
-</histogram>
-
-<histogram
-    name="ContentSuggestions.Feed.UnsignedUserPersonalization.CountValuesDuringStoreInitialization"
-    units="count" expires_after="2023-03-01">
-  <owner>tbansal@chromium.org</owner>
-  <owner>harringtond@chromium.org</owner>
-  <owner>feed@chromium.org</owner>
-  <summary>
-    Records count of entries in the pref store after the store is initialized
-    (which happens during the feed service intiialization). The metric is
-    recorded after the store is cleaned up and conpacted (as part of store
-    initialization).
-  </summary>
-</histogram>
-
-<histogram
-    name="ContentSuggestions.Feed.UnsignedUserPersonalization.LinkClicked"
-    units="count" expires_after="2023-03-01">
-  <owner>tbansal@chromium.org</owner>
-  <owner>harringtond@chromium.org</owner>
-  <owner>feed@chromium.org</owner>
-  <summary>
-    Recorded everytime when the user clicks a feed link article and an entry is
-    recorded to the user actions collector. The entry may not be recorded in
-    certain cases (not a complete list): the URL of the clicked link was not
-    valid, the MIDs was missing etc.
   </summary>
 </histogram>
 
@@ -859,24 +823,9 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
-<histogram name="ContentSuggestions.{FeedType}.LoadMoreTrigger.TotalCards"
-    units="cards" expires_after="2024-09-01">
-  <owner>dewittj@chromium.org</owner>
-  <owner>feed@chromium.org</owner>
-  <summary>
-    The total number of cards in the feed stream at the moment the Feed decides
-    to load more content.
-  </summary>
-  <token key="FeedType">
-    <variant name="Feed" summary="For-You Feed"/>
-    <variant name="Feed.SupervisedFeed" summary="Supervised Feed"/>
-    <variant name="Feed.WebFeed" summary="Web Feed"/>
-  </token>
-</histogram>
-
 <histogram
     name="ContentSuggestions.{FeedType}.LoadStreamStatus.BackgroundRefresh"
-    enum="FeedLoadStreamStatus" expires_after="2027-04-11">
+    enum="FeedLoadStreamStatus" expires_after="2027-06-13">
   <owner>jianli@chromium.org</owner>
   <owner>feed@chromium.org</owner>
   <summary>
@@ -891,7 +840,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContentSuggestions.{FeedType}.LoadStreamStatus.Initial"
-    enum="FeedLoadStreamStatus" expires_after="2027-04-04">
+    enum="FeedLoadStreamStatus" expires_after="2027-06-06">
   <owner>jianli@chromium.org</owner>
   <owner>feed@chromium.org</owner>
   <summary>

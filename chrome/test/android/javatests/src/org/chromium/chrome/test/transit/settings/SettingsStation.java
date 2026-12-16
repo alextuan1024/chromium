@@ -4,72 +4,98 @@
 
 package org.chromium.chrome.test.transit.settings;
 
-import static androidx.test.espresso.matcher.ViewMatchers.withId;
+import static org.chromium.base.test.transit.Condition.awaiting;
+import static org.chromium.base.test.transit.Condition.fulfilled;
+import static org.chromium.base.test.transit.Condition.whether;
 
-import android.view.View;
-
-import org.chromium.base.test.transit.FragmentElement;
+import org.chromium.base.TriState;
+import org.chromium.base.test.transit.Element;
+import org.chromium.base.test.transit.SimpleConditions;
 import org.chromium.base.test.transit.Station;
-import org.chromium.base.test.transit.ViewElement;
-import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeBaseAppCompatActivity;
-import org.chromium.chrome.browser.settings.ChromeBaseSettingsFragment;
-import org.chromium.chrome.browser.settings.MainSettings;
+import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.chrome.browser.settings.SettingsActivity;
-import org.chromium.chrome.browser.settings.SettingsHostFragment;
 import org.chromium.chrome.browser.settings.SettingsInTab;
+import org.chromium.chrome.browser.settings.SettingsPage;
+import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.test.transit.page.PageLoadedCondition;
+import org.chromium.components.embedder_support.util.UrlConstants;
+import org.chromium.components.embedder_support.util.UrlUtilities;
+import org.chromium.content_public.browser.WebContents;
+import org.chromium.url.GURL;
 
 /**
- * A Settings screen.
+ * The Activity hosting a Settings screen.
  *
- * @param <FragmentT> type of ChromeBaseSettingsFragment shown in this screen
+ * <p>The Settings contents are modeled by a {@link SettingsFacility}; prefer {@link
+ * SettingsFacility#showing(Class)} to enter both together.
  */
-public class SettingsStation<FragmentT extends ChromeBaseSettingsFragment>
-        extends Station<ChromeBaseAppCompatActivity> {
-    public final FragmentElement<FragmentT, ChromeBaseAppCompatActivity> fragmentElement;
-    public @Nullable ViewElement<View> searchBoxElement;
-
+public class SettingsStation extends Station<ChromeBaseAppCompatActivity> {
     @SuppressWarnings("unchecked")
-    public SettingsStation(Class<FragmentT> fragmentClass) {
+    public SettingsStation() {
         super(
                 (Class<ChromeBaseAppCompatActivity>)
                         (SettingsInTab.shouldOpenSettingsInTab()
                                 ? ChromeBaseAppCompatActivity.class
                                 : SettingsActivity.class));
         if (SettingsInTab.shouldOpenSettingsInTab()) {
+            // TODO(crbug.com/521895796): Model Settings in a tab as a page Station.
             mActivityElement.allowSubclasses();
+            // Wait for the settings tab navigation to commit and finish loading. TabImpl attaches
+            // SettingsPage synchronously in loadUrl(), and handleDidFinishNavigation() later calls
+            // SettingsPage.updateForUrl(), which exits search if opened before commit.
+            declareElementFactory(
+                    mActivityElement,
+                    delayedElements -> {
+                        if (!(mActivityElement.value() instanceof ChromeActivity)) {
+                            return;
+                        }
+                        Element<Tab> settingsTab =
+                                delayedElements.declareEnterConditionAsElement(
+                                        SimpleConditions.uiThreadConditionWithResult(
+                                                "Activity tab showing SettingsPage",
+                                                mActivityElement,
+                                                activity -> {
+                                                    ChromeActivity chromeActivity =
+                                                            (ChromeActivity) activity;
+                                                    Tab tab =
+                                                            chromeActivity.areTabModelsInitialized()
+                                                                    ? chromeActivity
+                                                                            .getTabModelSelector()
+                                                                            .getCurrentTab()
+                                                                    : null;
+                                                    return tab != null
+                                                                    && tab.getNativePage()
+                                                                            instanceof SettingsPage
+                                                            ? fulfilled().withResult(tab)
+                                                            : awaiting(
+                                                                            "Waiting for"
+                                                                                + " SettingsPage"
+                                                                                + " tab")
+                                                                    .withoutResult();
+                                                }));
+                        Element<Tab> loadedTab =
+                                delayedElements.declareEnterConditionAsElement(
+                                        new PageLoadedCondition(settingsTab, TriState.NOT_SET));
+                        delayedElements.declareEnterCondition(
+                                SimpleConditions.uiThreadCondition(
+                                        "Committed Settings URL",
+                                        loadedTab,
+                                        tab -> {
+                                            WebContents webContents = tab.getWebContents();
+                                            GURL url =
+                                                    webContents != null
+                                                            ? webContents.getLastCommittedUrl()
+                                                            : null;
+                                            return whether(
+                                                    url != null
+                                                            && UrlUtilities.isChromeScheme(url)
+                                                            && UrlConstants.SETTINGS_HOST.equals(
+                                                                    url.getHost()),
+                                                    "Committed URL: \"%s\"",
+                                                    url != null ? url.getSpec() : "null");
+                                        }));
+                    });
         }
-        fragmentElement = declareElement(new FragmentElement<>(fragmentClass, mActivityElement));
-
-        // SettingsSearchCoordinator shows the search box in the app bar in a posted task, which
-        // resizes the settings list. Declare the search box ViewElement (or NoView) so that the
-        // station is only entered after the search box visibility and layout have settled.
-        declareElementFactory(
-                fragmentElement,
-                delayedElements -> {
-                    SettingsHostFragment hostFragment =
-                            SettingsHostFragment.get(fragmentElement.value());
-                    boolean isTwoColumn =
-                            hostFragment != null
-                                    ? hostFragment.isTwoColumnSettingsVisible()
-                                    : (mActivityElement.value()
-                                                    instanceof SettingsActivity settingsActivity
-                                            && settingsActivity.isTwoColumnSettingsVisible());
-                    if (fragmentClass == MainSettings.class || isTwoColumn) {
-                        searchBoxElement = delayedElements.declareView(withId(R.id.search_box));
-                    } else {
-                        delayedElements.declareNoView(withId(R.id.search_box));
-                    }
-                });
-    }
-
-    public PreferenceFacility scrollToPref(String prefKey) {
-        assertInPhase(Phase.ACTIVE);
-        FragmentT fragment = fragmentElement.value();
-        String title = fragment.findPreference(prefKey).getTitle().toString();
-        return runOnUiThreadTo(() -> fragment.scrollToPreference(prefKey))
-                .withPossiblyAlreadyFulfilled()
-                .enterFacility(new PreferenceFacility(title));
     }
 }

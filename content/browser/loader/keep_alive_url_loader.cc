@@ -5,6 +5,8 @@
 #include "content/browser/loader/keep_alive_url_loader.h"
 
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "content/public/common/url_utils.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
+#include "net/base/schemeful_site.h"
 #include "net/http/http_request_headers.h"
 #include "net/http/http_response_headers.h"
 #include "net/url_request/redirect_util.h"
@@ -49,6 +52,9 @@
 #include "services/network/public/mojom/url_request.mojom.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/loader/network_utils.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 #include "url/origin.h"
 
 namespace features {
@@ -452,11 +458,10 @@ KeepAliveURLLoader::KeepAliveURLLoader(
                                   // `this` owns `request_trackers_`, so it is
                                   // safe to use.
                                   base::Unretained(this)))),
-      browser_context_(CHECK_DEREF(storage_partition->browser_context())),
       storage_partition_(storage_partition),
       initial_url_(resource_request.url),
       last_url_(resource_request.url),
-      throttles_getter_(throttles_getter) {
+      throttles_getter_(std::move(throttles_getter)) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(network_loader_factory_);
   CHECK(policy_container_host_);
@@ -467,6 +472,9 @@ KeepAliveURLLoader::KeepAliveURLLoader(
   TRACE_EVENT_BEGIN("loading", "KeepAliveURLLoader",
                     perfetto::Track(request_id_), "url", last_url_);
 
+  if (!resource_request_.keepalive_token.has_value()) {
+    resource_request_.keepalive_token = base::UnguessableToken::Create();
+  }
   original_resource_request_ = resource_request_;
 
   LogFetchKeepAliveRequestMetric("Total");
@@ -474,8 +482,9 @@ KeepAliveURLLoader::KeepAliveURLLoader(
     base::UmaHistogramBoolean("FetchLater.Browser.Total", true);
   }
 
-  GetContentClient()->browser()->OnFetchKeepAliveRequestCreated(
-      *browser_context_);
+  keep_alive_request_token_ =
+      GetContentClient()->browser()->AcquireFetchKeepAliveRequestHold(
+          CHECK_DEREF(storage_partition_->browser_context()));
 }
 
 void KeepAliveURLLoader::Start() {
@@ -512,22 +521,21 @@ void KeepAliveURLLoader::StartInternal(bool is_retry) {
   GetContentClient()->browser()->OnKeepaliveRequestStarted(
       storage_partition_->browser_context());
 
-  // Asks the network service to create a URL loader with passed in params.
-  url_loader_ = blink::ThrottlingURLLoader::CreateLoaderAndStart(
-      network_loader_factory_, throttles_getter_.Run(), request_id_, options_,
-      &resource_request_, forwarding_client_.get(),
+  // Separate `CreateLoader()` and `Start()` so `url_loader_` is already owned
+  // by `this` if a throttle synchronously cancels the request in
+  // `WillStartRequest()` (triggering `CancelWithStatus()` -> `DeleteSelf()` or
+  // `url_loader_.reset()`).
+  url_loader_ = blink::ThrottlingURLLoader::CreateLoader(
+      throttles_getter_.Run(), forwarding_client_.get(),
       is_retry ? kKeepAliveRetryAnnotationTag : traffic_annotation_,
-      base::SingleThreadTaskRunner::GetCurrentDefault(),
-      /*cors_exempt_header_list=*/std::nullopt,
       // `this`'s lifetime is at least the same as `url_loader_`.
       /*client_receiver_delegate=*/this);
-
-  // `url_loader_` now re-runs a subset of throttles that have been run
-  // in renderer, which is necessary to handle in-browser redirects.
-  // There is already a similar use case that also runs throttles in browser in
-  // `SearchPrefetchRequest::StartPrefetchRequest()`. The review discussion in
-  // https://crrev.com/c/2552723/3 suggests that running them again in browser
-  // is fine.
+  url_loader_->Start(network_loader_factory_, request_id_, options_,
+                     &resource_request_,
+                     base::SingleThreadTaskRunner::GetCurrentDefault(),
+                     /*cors_exempt_header_list=*/std::nullopt);
+  // DO NOT touch any members after this line. `this` may be deleted if a
+  // throttle synchronously cancels the request in `Start()`.
 }
 
 KeepAliveURLLoader::~KeepAliveURLLoader() {
@@ -542,8 +550,7 @@ KeepAliveURLLoader::~KeepAliveURLLoader() {
   if (IsStarted()) {
     GetContentClient()->browser()->OnKeepaliveRequestFinished();
   }
-  GetContentClient()->browser()->OnFetchKeepAliveRequestDestroyed(
-      *browser_context_);
+  keep_alive_request_token_.RunAndReset();
 }
 
 void KeepAliveURLLoader::set_on_delete_callback(
@@ -573,6 +580,62 @@ bool KeepAliveURLLoader::IsStarted() const {
 bool KeepAliveURLLoader::IsAttemptingRetry(bool include_failed_retry) const {
   return retry_state_ != RetryState::kNotAttemptingRetry &&
          (include_failed_retry || retry_state_ != RetryState::kRetryFailed);
+}
+
+bool KeepAliveURLLoader::HasActiveURLLoader() const {
+  return url_loader_ != nullptr;
+}
+
+const base::UnguessableToken& KeepAliveURLLoader::GetKeepAliveToken() const {
+  CHECK(resource_request_.keepalive_token.has_value());
+  return *resource_request_.keepalive_token;
+}
+
+bool KeepAliveURLLoader::MatchesStorageKeyFilter(
+    const StoragePartition::StorageKeyMatcherFunction& storage_key_matcher)
+    const {
+  if (!storage_key_matcher) {
+    return true;
+  }
+
+  auto matches_origin = [&](const url::Origin& origin) {
+    if (origin.opaque()) {
+      return false;
+    }
+    if (storage_key_matcher.Run(blink::StorageKey::CreateFirstParty(origin))) {
+      return true;
+    }
+    if (const std::optional<base::UnguessableToken>& nonce =
+            network_isolation_key_.GetNonce();
+        nonce.has_value() &&
+        storage_key_matcher.Run(
+            blink::StorageKey::CreateWithNonce(origin, *nonce))) {
+      return true;
+    }
+    if (const std::optional<net::SchemefulSite>& top_frame_site =
+            network_isolation_key_.GetTopFrameSite();
+        top_frame_site.has_value() && !top_frame_site->opaque() &&
+        !top_frame_site->IsSameSiteWith(origin) &&
+        storage_key_matcher.Run(blink::StorageKey::Create(
+            origin, *top_frame_site,
+            blink::mojom::AncestorChainBit::kCrossSite))) {
+      return true;
+    }
+    return false;
+  };
+
+  if (matches_origin(url::Origin::Create(last_url_))) {
+    return true;
+  }
+  if (initial_url_ != last_url_ &&
+      matches_origin(url::Origin::Create(initial_url_))) {
+    return true;
+  }
+  if (resource_request_.request_initiator.has_value() &&
+      matches_origin(*resource_request_.request_initiator)) {
+    return true;
+  }
+  return false;
 }
 
 RenderFrameHostImpl* KeepAliveURLLoader::GetInitiator() const {
@@ -617,8 +680,10 @@ void KeepAliveURLLoader::SetPriority(net::RequestPriority priority,
   TRACE_EVENT("loading", "KeepAliveURLLoader::SetPriority", "request_id",
               request_id_);
 
-  // Let `url_loader_` handles how to forward the action to the network service.
-  url_loader_->SetPriority(priority, intra_priority_value);
+  // Let `url_loader_` handle how to forward the action to the network service.
+  if (url_loader_) {
+    url_loader_->SetPriority(priority, intra_priority_value);
+  }
 }
 
 void KeepAliveURLLoader::EndReceiveRedirect(
@@ -689,6 +754,30 @@ void KeepAliveURLLoader::EndReceiveRedirect(
   if (is_cross_origin) {
     headers_update_params.removed_headers.push_back(
         net::HttpRequestHeaders::kAuthorization);
+  }
+
+  // Hyperlink auditing:
+  // https://html.spec.whatwg.org/multipage/links.html#hyperlink-auditing
+  // Strip Ping-From on missing/opaque initiators or cross-origin redirects
+  // unless Ping-From is a valid http: URL. Checking kNoCors mirrors
+  // ResourceLoader (which handles Service Worker pass-through
+  // fetch(event.request) redirects), while leaving explicit CORS requests with
+  // custom Ping-From headers untouched.
+  if (resource_request_.resource_type ==
+          static_cast<int>(blink::mojom::ResourceType::kPing) ||
+      resource_request_.mode == network::mojom::RequestMode::kNoCors) {
+    if (std::optional<std::string_view> ping_from =
+            resource_request_.headers.GetHeaderView(
+                net::HttpRequestHeaders::kPingFrom);
+        ping_from.has_value() &&
+        blink::network_utils::ShouldStripPingFromOnRedirect(
+            *ping_from, resource_request_.request_initiator,
+            redirect_info.new_url)) {
+      headers_update_params.removed_headers.push_back(
+          net::HttpRequestHeaders::kPingFrom);
+      resource_request_.headers.RemoveHeader(
+          net::HttpRequestHeaders::kPingFrom);
+    }
   }
 
   if (observer_for_testing_) {
@@ -1274,6 +1363,10 @@ void KeepAliveURLLoader::CancelWithStatus(
     request_tracker->AdvanceToNextStage(
         KeepAliveRequestTracker::RequestStageType::kRequestFailed, status);
   }
+  if (observer_for_testing_) {
+    CHECK_IS_TEST();
+    observer_for_testing_->OnCancelWithStatus(this, status);
+  }
 
   if (RetryOrDelayErrorIfNeeded(
           status, base::BindOnce(&KeepAliveURLLoader::CancelWithStatusInternal,
@@ -1344,16 +1437,8 @@ void KeepAliveURLLoader::OnURLLoaderDisconnected() {
             kLoaderDisconnectedFromRenderer);
   }
 
-  if (!IsStarted()) {
-    // May be the last chance to start a deferred loader.
-    LogFetchLaterMetric(
-        FetchLaterBrowserMetricType::kStartedAfterInitiatorDisconnected);
-    Start();
-  }
-  // For other types of keepalive requests, this loader does not care about
-  // whether messages can be received from renderer or not.
-
-  // Prevents this loader from staying alive indefinitely.
+  // Prevents this loader from staying alive indefinitely. Start the timer
+  // before `Start()`, since `Start()` may synchronously delete `this`.
   if (!disconnected_loader_timer_.IsRunning()) {
     disconnected_loader_timer_.Start(
         FROM_HERE, GetDisconnectedKeepAliveURLLoaderTimeout(),
@@ -1361,6 +1446,17 @@ void KeepAliveURLLoader::OnURLLoaderDisconnected() {
                        // `this` owns `disconnected_loader_timer_`.
                        base::Unretained(this)));
   }
+
+  if (!IsStarted()) {
+    // May be the last chance to start a deferred loader.
+    LogFetchLaterMetric(
+        FetchLaterBrowserMetricType::kStartedAfterInitiatorDisconnected);
+    Start();
+    // DO NOT touch any members after this line. `this` may be deleted if a
+    // throttle synchronously cancels the request in `Start()`.
+  }
+  // For other types of keepalive requests, this loader does not care about
+  // whether messages can be received from renderer or not.
 }
 
 void KeepAliveURLLoader::OnDisconnectedLoaderTimerFired() {
@@ -1372,7 +1468,9 @@ void KeepAliveURLLoader::OnDisconnectedLoaderTimerFired() {
       (IsAttemptingRetry(/*include_failed_retry=*/false) ||
        MaybeScheduleRetry(last_attempt_completion_status_))) {
     // A retry is already pending or we just scheduled a retry. Don't delete
-    // the loader, and instead keep it around for the retry.
+    // the loader, and instead keep it around for the retry, but release the
+    // completion token so a long retry window cannot pin resources.
+    keep_alive_request_token_.RunAndReset();
     return;
   }
 

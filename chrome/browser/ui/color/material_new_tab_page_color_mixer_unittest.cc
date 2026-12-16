@@ -12,6 +12,8 @@
 #include "ui/color/color_mixers.h"
 #include "ui/color/color_provider.h"
 #include "ui/color/color_provider_key.h"
+#include "ui/gfx/color_palette.h"
+#include "ui/gfx/color_utils.h"
 
 namespace {
 
@@ -89,12 +91,17 @@ TEST_F(MaterialNewTabPageColorMixerTest, ThreadsRailColors) {
               provider.GetColor(ui::kColorSysNeutralOutline));
     EXPECT_EQ(provider.GetColor(kColorNewTabPageThreadsRailScrim),
               provider.GetColor(ui::kColorSysStateScrim));
-    EXPECT_EQ(provider.GetColor(kColorNewTabPageThreadsRailLoaderBase),
-              provider.GetColor(dark_mode ? ui::kColorSysSurface2
-                                          : ui::kColorSysSurfaceVariant));
+    const SkColor rail_background =
+        provider.GetColor(kColorNewTabPageThreadsRailBackground);
+    EXPECT_EQ(
+        provider.GetColor(kColorNewTabPageThreadsRailLoaderBase),
+        color_utils::GetResultingPaintColor(
+            provider.GetColor(ui::kColorSysStateHoverBrightBlendProtection),
+            rail_background));
     EXPECT_EQ(provider.GetColor(kColorNewTabPageThreadsRailLoaderHighlight),
-              provider.GetColor(dark_mode ? ui::kColorSysSurfaceVariant
-                                          : ui::kColorSysSurface2));
+              color_utils::GetResultingPaintColor(
+                  provider.GetColor(ui::kColorSysStateRippleNeutralOnProminent),
+                  rail_background));
     EXPECT_EQ(provider.GetColor(kColorNewTabPageThreadsRailScrollbarThumb),
               provider.GetColor(ui::kColorOverlayScrollbarFill));
     EXPECT_EQ(provider.GetColor(kColorNewTabPageThreadsRailUpdateDot),
@@ -122,6 +129,136 @@ TEST_F(MaterialNewTabPageColorMixerTest, IsolatedTabPageColors) {
               SkColorSetRGB(0xA8, 0xC7, 0xFA));
     EXPECT_EQ(provider.GetColor(kColorIsolatedTabPageNoticeIcon),
               SK_ColorBLACK);
+  }
+}
+
+TEST_F(MaterialNewTabPageColorMixerTest, LaunchpadSuccessColors) {
+  for (bool dark_mode : {false, true}) {
+    ui::ColorProvider provider;
+    ui::ColorProviderKey key;
+    if (dark_mode) {
+      key.color_mode = ui::ColorProviderKey::ColorMode::kDark;
+    }
+    AddColorMixers(&provider, key);
+    AddChromeColorMixers(&provider, key);
+
+    const SkColor module_bg =
+        provider.GetColor(kColorNewTabPageModuleBackground);
+    const SkColor item_bg =
+        provider.GetColor(kColorNewTabPageModuleItemBackground);
+    const SkColor success_bg =
+        provider.GetColor(kColorNewTabPageModuleLaunchpadSuccessBackground);
+    const SkColor success_fg =
+        provider.GetColor(kColorNewTabPageModuleLaunchpadSuccessForeground);
+
+    if (dark_mode) {
+      EXPECT_EQ(success_bg,
+                color_utils::AlphaBlend(gfx::kGoogleGreen300, item_bg,
+                                        static_cast<SkAlpha>(0.16f * 255)));
+    } else {
+      EXPECT_EQ(success_bg, gfx::kGoogleGreen050);
+    }
+    EXPECT_GE(color_utils::GetContrastRatio(success_fg, module_bg),
+              color_utils::kMinimumReadableContrastRatio);
+    EXPECT_GE(color_utils::GetContrastRatio(success_fg, success_bg),
+              color_utils::kMinimumReadableContrastRatio);
+  }
+}
+
+TEST_F(MaterialNewTabPageColorMixerTest, OnboardingBannerColors) {
+  for (bool dark_mode : {false, true}) {
+    ui::ColorProvider provider;
+    ui::ColorProviderKey key;
+    if (dark_mode) {
+      key.color_mode = ui::ColorProviderKey::ColorMode::kDark;
+    }
+    AddColorMixers(&provider, key);
+    AddChromeColorMixers(&provider, key);
+
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageOnboardingBannerBackground),
+              provider.GetColor(ui::kColorSysBaseContainer));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageOnboardingBannerCardBackground),
+              provider.GetColor(ui::kColorSysSurface));
+    EXPECT_EQ(
+        provider.GetColor(kColorNewTabPageOnboardingBannerPrimaryForeground),
+        provider.GetColor(ui::kColorSysOnSurface));
+    EXPECT_EQ(
+        provider.GetColor(kColorNewTabPageOnboardingBannerSecondaryForeground),
+        provider.GetColor(ui::kColorSysOnSurfaceSubtle));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageOnboardingBannerAccent),
+              provider.GetColor(ui::kColorSysPrimary));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageOnboardingBannerOutline),
+              provider.GetColor(ui::kColorSysTonalOutline));
+    EXPECT_EQ(provider.GetColor(
+                  kColorNewTabPageOnboardingBannerPrimaryButtonForeground),
+              provider.GetColor(ui::kColorSysOnPrimary));
+    EXPECT_EQ(provider.GetColor(
+                  kColorNewTabPageOnboardingBannerPrimaryButtonHoverBackground),
+              provider.GetColor(ui::kColorSysStateHoverOnProminent));
+  }
+}
+
+TEST_F(MaterialNewTabPageColorMixerTest, LaunchpadErrorColors) {
+  for (bool dark_mode : {false, true}) {
+    ui::ColorProvider provider;
+    ui::ColorProviderKey key;
+    if (dark_mode) {
+      key.color_mode = ui::ColorProviderKey::ColorMode::kDark;
+    }
+    AddColorMixers(&provider, key);
+    AddChromeColorMixers(&provider, key);
+
+    const SkColor module_bg =
+        provider.GetColor(kColorNewTabPageModuleBackground);
+    const SkColor error_fg =
+        provider.GetColor(kColorNewTabPageModuleLaunchpadErrorForeground);
+    EXPECT_EQ(error_fg, provider.GetColor(ui::kColorSysError));
+    EXPECT_GE(color_utils::GetContrastRatio(error_fg, module_bg),
+              color_utils::kMinimumReadableContrastRatio);
+  }
+}
+
+TEST_F(MaterialNewTabPageColorMixerTest, DriveHeroColors) {
+  for (bool dark_mode : {false, true}) {
+    ui::ColorProvider provider;
+    ui::ColorProviderKey key;
+    if (dark_mode) {
+      key.color_mode = ui::ColorProviderKey::ColorMode::kDark;
+    }
+    AddColorMixers(&provider, key);
+    AddChromeColorMixers(&provider, key);
+
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageModuleDriveHeroSheetBackground),
+              dark_mode ? SkColorSetRGB(0x18, 0x4A, 0x27)
+                        : SkColorSetRGB(0xC4, 0xEE, 0xD0));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageModuleDriveHeroSheetForeground),
+              dark_mode ? provider.GetColor(ui::kColorSysOnSurface)
+                        : SkColorSetRGB(0x07, 0x27, 0x11));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageModuleDriveHeroOtherBackground),
+              provider.GetColor(ui::kColorSysTonalContainer));
+    EXPECT_EQ(provider.GetColor(kColorNewTabPageModuleDriveHeroOtherForeground),
+              provider.GetColor(ui::kColorSysOnTonalContainer));
+
+    constexpr struct {
+      ui::ColorId bg;
+      ui::ColorId fg;
+    } kPairs[] = {
+        {kColorNewTabPageModuleDriveHeroSheetBackground,
+         kColorNewTabPageModuleDriveHeroSheetForeground},
+        {kColorNewTabPageModuleDriveHeroDocBackground,
+         kColorNewTabPageModuleDriveHeroDocForeground},
+        {kColorNewTabPageModuleDriveHeroSlideBackground,
+         kColorNewTabPageModuleDriveHeroSlideForeground},
+        {kColorNewTabPageModuleDriveHeroPdfBackground,
+         kColorNewTabPageModuleDriveHeroPdfForeground},
+        {kColorNewTabPageModuleDriveHeroOtherBackground,
+         kColorNewTabPageModuleDriveHeroOtherForeground},
+    };
+    for (const auto& pair : kPairs) {
+      EXPECT_GE(color_utils::GetContrastRatio(provider.GetColor(pair.fg),
+                                              provider.GetColor(pair.bg)),
+                color_utils::kMinimumReadableContrastRatio);
+    }
   }
 }
 

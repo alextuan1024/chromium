@@ -8,6 +8,7 @@
 
 #import "base/base64.h"
 #import "base/functional/bind.h"
+#import "base/memory/raw_ptr.h"
 #import "base/notreached.h"
 #import "base/scoped_observation.h"
 #import "base/strings/sys_string_conversions.h"
@@ -78,6 +79,9 @@
 
   // Vector of credentials related to the current page.
   std::vector<password_manager::CredentialUIEntry> _credentials;
+
+  // The WebStateList observed by this mediator.
+  raw_ptr<WebStateList> _webStateList;
 }
 
 - (instancetype)
@@ -134,6 +138,10 @@
     }
   }
   return self;
+}
+
+- (WebStateList*)webStateList {
+  return _webStateList.get();
 }
 
 - (void)setConsumer:(id<CredentialSuggestionBottomSheetConsumer>)consumer {
@@ -277,6 +285,16 @@
 }
 
 - (void)logExitReason:(PasswordSuggestionBottomSheetExitReason)exitReason {
+}
+
+- (void)logSecondaryAction {
+}
+
+- (void)logSuggestionAccepted:(FormSuggestion*)suggestion
+                      atIndex:(NSInteger)index {
+}
+
+- (void)logDetailsValidCredential:(BOOL)isValid {
 }
 
 - (void)onDismissWithoutAnyCredentialAction {

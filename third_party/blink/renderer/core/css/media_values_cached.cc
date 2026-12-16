@@ -69,6 +69,7 @@ MediaValuesCached::MediaValuesCachedData::MediaValuesCachedData(
     three_d_enabled = MediaValues::CalculateThreeDEnabled(frame);
     strict_mode = MediaValues::CalculateStrictMode(frame);
     display_mode = MediaValues::CalculateDisplayMode(frame);
+    application_context = MediaValues::CalculateApplicationContext(frame);
     window_show_state = MediaValues::CalculateWindowShowState(frame);
     resizable = MediaValues::CalculateResizable(frame);
     media_type = MediaValues::CalculateMediaType(frame);
@@ -79,6 +80,7 @@ MediaValuesCached::MediaValuesCachedData::MediaValuesCachedData(
     prefers_reduced_data = MediaValues::CalculatePrefersReducedData(frame);
     prefers_reduced_transparency =
         MediaValues::CalculatePrefersReducedTransparency(frame);
+    prefers_bold_text = MediaValues::CalculatePrefersBoldText(frame);
     forced_colors = MediaValues::CalculateForcedColors(frame);
     navigation_controls = MediaValues::CalculateNavigationControls(frame);
     horizontal_viewport_segments =
@@ -282,6 +284,10 @@ blink::mojom::DisplayMode MediaValuesCached::DisplayMode() const {
   return data_.display_mode;
 }
 
+mojom::blink::ApplicationContext MediaValuesCached::ApplicationContext() const {
+  return data_.application_context;
+}
+
 ui::mojom::blink::WindowShowState MediaValuesCached::WindowShowState() const {
   return data_.window_show_state;
 }
@@ -328,6 +334,10 @@ bool MediaValuesCached::PrefersReducedData() const {
 
 bool MediaValuesCached::PrefersReducedTransparency() const {
   return data_.prefers_reduced_transparency;
+}
+
+bool MediaValuesCached::PrefersBoldText() const {
+  return data_.prefers_bold_text;
 }
 
 ForcedColors MediaValuesCached::GetForcedColors() const {

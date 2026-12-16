@@ -4,6 +4,11 @@
 
 #import "ios/chrome/browser/intelligence/proto_wrappers/annotated_page_content_extraction_utils.h"
 
+#import <CoreGraphics/CoreGraphics.h>
+
+#import <limits>
+#import <utility>
+
 #import "base/functional/bind.h"
 #import "base/functional/callback.h"
 #import "base/functional/callback_helpers.h"
@@ -78,7 +83,8 @@ void RegisterCommittedChildFrame(web::FakeWebFramesManager* frames_manager,
 }  // namespace
 
 // Tests that PopulateAPCNodeFromContentTree does not populate a rectangle
-// if one of its components is missing.
+// if one of its components is missing, and falls back to `visibleBoundingBox`
+// when `outerBoundingBox` is incomplete.
 TEST_F(AnnotatedPageContentExtractionUtilsTest, IncompleteRectangleIgnored) {
   optimization_guide::proto::ContentNode node;
   url::Origin origin = url::Origin::Create(GURL("https://example.com"));
@@ -86,9 +92,10 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest, IncompleteRectangleIgnored) {
   // Dummy grafter.
   FrameGrafter grafter;
 
-  // 1. Missing 'height' in outerBoundingBox.
-  // 2. Complete visibleBoundingBox.
-  // Note: 'attributeType' is mandatory for population to proceed.
+  // Root has complete `outerBoundingBox` and incomplete `visibleBoundingBox`
+  // (missing `height`). Child 0 has incomplete `outerBoundingBox` and complete
+  // `visibleBoundingBox` (falls back to visible). Child 1 has incomplete
+  // `outerBoundingBox` and no `visibleBoundingBox`.
   base::Value node_content = base::test::ParseJson(R"(
     {
       "contentAttributes": {
@@ -97,16 +104,48 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest, IncompleteRectangleIgnored) {
           "outerBoundingBox": {
             "x": 10,
             "y": 20,
-            "width": 100
+            "width": 100,
+            "height": 80
           },
           "visibleBoundingBox": {
             "x": 15,
             "y": 25,
-            "width": 50,
-            "height": 60
+            "width": 50
           }
         }
-      }
+      },
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "attributeType": 4,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 10,
+                "y": 20,
+                "width": 100
+              },
+              "visibleBoundingBox": {
+                "x": 15,
+                "y": 25,
+                "width": 50,
+                "height": 60
+              }
+            }
+          }
+        },
+        {
+          "contentAttributes": {
+            "attributeType": 4,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 10,
+                "y": 20,
+                "width": 100
+              }
+            }
+          }
+        }
+      ]
     }
   )");
 
@@ -121,16 +160,20 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest, IncompleteRectangleIgnored) {
 
   ASSERT_TRUE(node.has_content_attributes());
   ASSERT_TRUE(node.content_attributes().has_geometry());
-
-  // Outer box should NOT be set because it's missing height.
-  EXPECT_FALSE(node.content_attributes().geometry().has_outer_bounding_box());
-
-  // Visible box SHOULD be set because it's complete.
-  EXPECT_TRUE(node.content_attributes().geometry().has_visible_bounding_box());
-  EXPECT_EQ(node.content_attributes().geometry().visible_bounding_box().x(),
-            15);
   EXPECT_EQ(
-      node.content_attributes().geometry().visible_bounding_box().height(), 60);
+      ToGfxRect(node.content_attributes().geometry().outer_bounding_box()),
+      gfx::Rect(10, 20, 100, 80));
+  EXPECT_FALSE(node.content_attributes().geometry().has_visible_bounding_box());
+
+  ASSERT_EQ(node.children_nodes_size(), 2);
+  const optimization_guide::proto::Geometry& fallback_geometry =
+      node.children_nodes(0).content_attributes().geometry();
+  EXPECT_EQ(ToGfxRect(fallback_geometry.outer_bounding_box()),
+            gfx::Rect(15, 25, 50, 60));
+  EXPECT_EQ(ToGfxRect(fallback_geometry.visible_bounding_box()),
+            gfx::Rect(15, 25, 50, 60));
+
+  EXPECT_FALSE(node.children_nodes(1).content_attributes().has_geometry());
 }
 
 // Tests that PopulateAPCNodeFromContentTree handles redactedFrameMetadata.
@@ -323,6 +366,8 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
   ResolveCrossSiteFrameContent(
       grafter, registrar, /*include_same_site_only=*/true, &apc,
       web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  // Releases any record so no `raw_ptr` into `apc` outlives it.
+  grafter.PopulateScreenshotInfo(&apc);
 
   // Same-origin placeholder should not be redacted.
   EXPECT_TRUE(same_origin_placeholder->content_attributes()
@@ -367,8 +412,10 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
                 IframeData_RedactedFrameMetadata_Reason_REASON_CROSS_SITE);
 }
 
-// Tests that when include_same_site_only is false, unresolved placeholders are
-// NOT stamped with REASON_CROSS_SITE redaction metadata.
+// Tests that when `include_same_site_only` is false, unresolved placeholders
+// without a committed `WebFrame` are NOT stamped with `REASON_CROSS_SITE`
+// redaction metadata, but still lose any DOM-derived `url` and
+// `security_origin`.
 TEST_F(AnnotatedPageContentExtractionUtilsTest,
        ResolveCrossSiteFrameContent_NoRedactionWhenSameSiteDisabled) {
   web::FakeWebState web_state;
@@ -386,33 +433,208 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
   optimization_guide::proto::AnnotatedPageContent apc;
   apc.mutable_main_frame_data()->set_url("https://example.com");
 
+  // A visible box lets the placeholder be recorded for `screenshot_info`.
   optimization_guide::proto::ContentNode* cross_site_placeholder =
-      apc.mutable_root_node()->add_children_nodes();
-  cross_site_placeholder->mutable_content_attributes()->set_attribute_type(
-      optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
+      AddChildWithGeometry(apc.mutable_root_node(),
+                           optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME,
+                           /*outer=*/gfx::Rect(0, 0, 100, 50),
+                           /*visible=*/gfx::Rect(0, 0, 100, 50));
   auto* cross_site_frame_data =
       cross_site_placeholder->mutable_content_attributes()
           ->mutable_iframe_data()
           ->mutable_frame_data();
-  cross_site_frame_data->set_url("https://different-domain.com/cross-site");
+  // A stale same-site DOM value must not survive, even though it would make
+  // the frame look same-site.
+  cross_site_frame_data->set_url("https://example.com/initial-same-site");
   auto* cross_site_security_origin =
       cross_site_frame_data->mutable_security_origin();
   cross_site_security_origin->set_opaque(false);
-  cross_site_security_origin->set_value(
-      "https://different-domain.com/cross-site");
+  cross_site_security_origin->set_value("https://example.com");
   grafter.RegisterPlaceholder(cross_site_token, cross_site_placeholder);
 
   ResolveCrossSiteFrameContent(
       grafter, registrar, /*include_same_site_only=*/false, &apc,
       web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  TranslateIframeNodeGeometries(&apc);
+  grafter.PopulateScreenshotInfo(&apc);
 
   // Cross-site placeholder should NOT be redacted when same-site gating is off.
-  EXPECT_TRUE(cross_site_placeholder->content_attributes()
+  ASSERT_TRUE(cross_site_placeholder->content_attributes()
                   .iframe_data()
                   .has_frame_data());
   EXPECT_FALSE(cross_site_placeholder->content_attributes()
                    .iframe_data()
                    .has_redacted_frame_metadata());
+  const optimization_guide::proto::FrameData& frame_data =
+      cross_site_placeholder->content_attributes().iframe_data().frame_data();
+  EXPECT_FALSE(frame_data.has_url());
+  EXPECT_FALSE(frame_data.has_security_origin());
+  EXPECT_FALSE(apc.gemini_in_chrome_page_metadata().has_screenshot_info());
+}
+
+// Tests that when `include_same_site_only` is false, an unresolved placeholder
+// backed by a committed child `WebFrame` carries that frame's `url` and
+// `security_origin` instead of its DOM-derived values, and is not redacted.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       ResolveCrossSiteFrameContent_SameSiteDisabledUsesCommittedFrameOrigin) {
+  auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+  web::FakeWebFramesManager* frames_manager_ptr = frames_manager.get();
+  web::FakeWebState web_state;
+  web_state.SetWebFramesManager(web::ContentWorld::kPageContentWorld,
+                                std::move(frames_manager));
+  web_state.SetWebFramesManager(web::ContentWorld::kIsolatedWorld,
+                                std::make_unique<web::FakeWebFramesManager>());
+  autofill::ChildFrameRegistrar::CreateForWebState(&web_state);
+  autofill::ChildFrameRegistrar* registrar =
+      autofill::ChildFrameRegistrar::FromWebState(&web_state);
+  FrameGrafter grafter;
+  autofill::RemoteFrameToken remote_token(base::UnguessableToken::Create());
+  RegisterCommittedChildFrame(frames_manager_ptr, registrar, remote_token,
+                              GURL("https://different-domain.com/navigated"));
+
+  optimization_guide::proto::AnnotatedPageContent apc;
+  apc.mutable_main_frame_data()->set_url("https://example.com");
+
+  // A visible box lets the placeholder be recorded for `screenshot_info`.
+  optimization_guide::proto::ContentNode* placeholder = AddChildWithGeometry(
+      apc.mutable_root_node(),
+      optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME,
+      /*outer=*/gfx::Rect(0, 0, 100, 50), /*visible=*/gfx::Rect(0, 0, 100, 50));
+  auto* placeholder_frame_data = placeholder->mutable_content_attributes()
+                                     ->mutable_iframe_data()
+                                     ->mutable_frame_data();
+  placeholder_frame_data->set_url("https://example.com/initial");
+  placeholder_frame_data->mutable_security_origin()->set_opaque(false);
+  placeholder_frame_data->mutable_security_origin()->set_value(
+      "https://example.com");
+  grafter.RegisterPlaceholder(remote_token, placeholder);
+
+  ResolveCrossSiteFrameContent(
+      grafter, registrar, /*include_same_site_only=*/false, &apc,
+      web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  TranslateIframeNodeGeometries(&apc);
+  grafter.PopulateScreenshotInfo(&apc);
+
+  const optimization_guide::proto::IframeData& iframe_data =
+      placeholder->content_attributes().iframe_data();
+  EXPECT_FALSE(iframe_data.has_redacted_frame_metadata());
+  ASSERT_TRUE(iframe_data.has_frame_data());
+  EXPECT_EQ(iframe_data.frame_data().url(),
+            "https://different-domain.com/navigated");
+  EXPECT_FALSE(iframe_data.frame_data().security_origin().opaque());
+  EXPECT_EQ(iframe_data.frame_data().security_origin().value(),
+            "https://different-domain.com");
+  EXPECT_FALSE(apc.gemini_in_chrome_page_metadata().has_screenshot_info());
+}
+
+// Tests that `PopulateAPCNodeFromContentTree` registers a remote iframe
+// placeholder without the `url` or `security_origin` derived from its
+// page-controlled DOM `sourceUrl`, while keeping other frame metadata.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       PopulateAPCNodeFromContentTree_RemotePlaceholderHasNoDomUrlOrOrigin) {
+  base::Value root_json = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {},
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "iframeData": {
+              "remoteFrameToken": {"value": "00112233445566778899aabbccddeeff"},
+              "content": {
+                "localFrameData": {
+                  "sourceUrl": "https://example.com/stale",
+                  "title": "Stale"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  )");
+  ASSERT_TRUE(root_json.is_dict());
+  root_json.GetDict().SetByDottedPath(
+      "contentAttributes.attributeType",
+      static_cast<int>(optimization_guide::proto::CONTENT_ATTRIBUTE_ROOT));
+  root_json.GetDict()
+      .FindList("childrenNodes")
+      ->front()
+      .GetDict()
+      .SetByDottedPath(
+          "contentAttributes.attributeType",
+          static_cast<int>(
+              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME));
+
+  // `root` must outlive `grafter`, which keeps a `raw_ptr` to the
+  // heap-allocated placeholder child of `root`.
+  optimization_guide::proto::ContentNode root;
+  FrameGrafter grafter;
+  PopulateAPCNodeFromContentTree(
+      root_json.GetDict(), url::Origin::Create(GURL("https://example.com")),
+      grafter, /*autofill_context=*/nullptr, &root, base::NullCallback());
+
+  ASSERT_EQ(root.children_nodes_size(), 1);
+  const optimization_guide::proto::IframeData& iframe_data =
+      root.children_nodes(0).content_attributes().iframe_data();
+  ASSERT_TRUE(iframe_data.has_frame_data());
+  EXPECT_FALSE(iframe_data.frame_data().has_url());
+  EXPECT_FALSE(iframe_data.frame_data().has_security_origin());
+  EXPECT_EQ(iframe_data.frame_data().title(), "Stale");
+  EXPECT_EQ(grafter.GetRemoteFrames().size(), 1u);
+}
+
+// Tests that `PopulateAPCNodeFromContentTree` keeps the parsed
+// `redacted_frame_metadata` of a remote iframe placeholder instead of flipping
+// the `IframeData.data` oneof to an empty `frame_data`.
+TEST_F(
+    AnnotatedPageContentExtractionUtilsTest,
+    PopulateAPCNodeFromContentTree_RemotePlaceholderKeepsRedactedFrameMetadata) {
+  base::Value root_json = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {},
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "iframeData": {
+              "remoteFrameToken": {"value": "00112233445566778899aabbccddeeff"},
+              "content": {
+                "redactedFrameMetadata": {"reason": 1}
+              }
+            }
+          }
+        }
+      ]
+    }
+  )");
+  ASSERT_TRUE(root_json.is_dict());
+  root_json.GetDict().SetByDottedPath(
+      "contentAttributes.attributeType",
+      static_cast<int>(optimization_guide::proto::CONTENT_ATTRIBUTE_ROOT));
+  root_json.GetDict()
+      .FindList("childrenNodes")
+      ->front()
+      .GetDict()
+      .SetByDottedPath(
+          "contentAttributes.attributeType",
+          static_cast<int>(
+              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME));
+
+  // `root` must outlive `grafter`, which keeps a `raw_ptr` to the
+  // heap-allocated placeholder child of `root`.
+  optimization_guide::proto::ContentNode root;
+  FrameGrafter grafter;
+  PopulateAPCNodeFromContentTree(
+      root_json.GetDict(), url::Origin::Create(GURL("https://example.com")),
+      grafter, /*autofill_context=*/nullptr, &root, base::NullCallback());
+
+  ASSERT_EQ(root.children_nodes_size(), 1);
+  const optimization_guide::proto::IframeData& iframe_data =
+      root.children_nodes(0).content_attributes().iframe_data();
+  ASSERT_TRUE(iframe_data.has_redacted_frame_metadata());
+  EXPECT_FALSE(iframe_data.has_frame_data());
+  EXPECT_EQ(iframe_data.redacted_frame_metadata().reason(),
+            optimization_guide::proto::
+                IframeData_RedactedFrameMetadata_Reason_REASON_CROSS_SITE);
 }
 
 TEST_F(AnnotatedPageContentExtractionUtilsTest,
@@ -584,6 +806,8 @@ TEST_F(
   ResolveCrossSiteFrameContent(
       grafter, registrar, /*include_same_site_only=*/true, &apc,
       web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  TranslateIframeNodeGeometries(&apc);
+  grafter.PopulateScreenshotInfo(&apc);
 
   EXPECT_EQ(apc.root_node().children_nodes_size(), 0);
   EXPECT_FALSE(apc.has_gemini_in_chrome_page_metadata());
@@ -681,10 +905,11 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest, ModalDialogPopulated) {
             optimization_guide::proto::CONTENT_ATTRIBUTE_DIALOG_MODAL);
 }
 
-// Test that ResolveCrossSiteFrameContent populates
-// gemini_in_chrome_page_metadata.screenshot_info (screenshot_size and
-// iframe_info with root-relative bounding boxes, URLs, and security origins)
-// before redacting cross-site iframe nodes in the APC tree.
+// Tests that `ResolveCrossSiteFrameContent` records cross-site iframes before
+// redacting them in the APC tree, so that
+// `FrameGrafter::PopulateScreenshotInfo` populates
+// `gemini_in_chrome_page_metadata.screenshot_info` (`screenshot_size` and
+// `iframe_info` with root-relative bounding boxes, URLs, and security origins).
 TEST_F(AnnotatedPageContentExtractionUtilsTest,
        ResolveCrossSiteFrameContentPopulatesScreenshotIframeInfo) {
   optimization_guide::proto::AnnotatedPageContent apc;
@@ -773,6 +998,8 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
       grafter, registrar,
       /*include_same_site_only=*/true, &apc,
       web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  TranslateIframeNodeGeometries(&apc);
+  grafter.PopulateScreenshotInfo(&apc);
 
   // 1. The cross-site iframe node in `root_node` must be redacted with
   // REASON_CROSS_SITE and have its `frame_data` stripped.
@@ -950,6 +1177,8 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
         grafter, registrar,
         /*include_same_site_only=*/true, &apc,
         web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+    TranslateIframeNodeGeometries(&apc);
+    grafter.PopulateScreenshotInfo(&apc);
 
     ASSERT_EQ(apc.root_node().children_nodes_size(), 1);
     const auto& iframe_node = apc.root_node().children_nodes(0);
@@ -1194,6 +1423,216 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
             gfx::Rect(38, 312, 120, 40));
 }
 
+// Tests that `FrameGrafter` reads the translated geometry of a partially
+// scrolled same-site iframe for both the `iframe_info` of nested cross-site
+// placeholders and the redaction boxes of nested password fields. The boxes use
+// the iframe's outer box origin once, are clipped to the iframe's visible area,
+// and are dropped when fully clipped.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       TranslatedNestedIframeGeometryFeedsScreenshotInfoAndRedactionBoxes) {
+  constexpr char kIframeAToken[] = "00112233445566778899aabbccddeeff";
+  optimization_guide::proto::AnnotatedPageContent apc;
+  apc.mutable_main_frame_data()->set_url("https://example.com/main");
+  apc.mutable_viewport_geometry()->set_width(400);
+  apc.mutable_viewport_geometry()->set_height(800);
+  FrameGrafter grafter;
+
+  // Same-site iframe A, scrolled 100px above the top of the viewport.
+  base::Value root_json = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {
+        "attributeType": 1,
+        "geometry": {
+          "outerBoundingBox": {"x": 0, "y": 0, "width": 400, "height": 800},
+          "visibleBoundingBox": {"x": 0, "y": 0, "width": 400, "height": 800}
+        }
+      },
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 30, "y": -100, "width": 300, "height": 300
+              },
+              "visibleBoundingBox": {
+                "x": 30, "y": 0, "width": 300, "height": 200
+              }
+            },
+            "iframeData": {
+              "remoteFrameToken": {
+                "value": "00112233445566778899aabbccddeeff"
+              },
+              "content": {"localFrameData": {}}
+            }
+          }
+        }
+      ]
+    }
+  )");
+  ASSERT_TRUE(root_json.is_dict());
+  PopulateAPCNodeFromContentTree(
+      root_json.GetDict(), url::Origin::Create(GURL("https://example.com")),
+      grafter, /*autofill_context=*/nullptr, apc.mutable_root_node(),
+      base::NullCallback());
+
+  // A's content holds unresolved cross-site placeholders B, C and D, then
+  // password fields, all in A-local coordinates. C and the second password
+  // field straddle A's visible top edge; D and the third password field are
+  // fully scrolled out.
+  auto local_token_a =
+      autofill::LocalFrameToken(base::UnguessableToken::Create());
+  FrameGrafter::FrameContent* content_a = grafter.DeclareContent(local_token_a);
+  ASSERT_TRUE(content_a);
+  base::Value content_a_json = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {
+        "attributeType": 1,
+        "geometry": {
+          "outerBoundingBox": {"x": 0, "y": 0, "width": 300, "height": 300},
+          "visibleBoundingBox": {"x": 0, "y": 0, "width": 300, "height": 300}
+        }
+      },
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 20, "y": 150, "width": 100, "height": 80
+              },
+              "visibleBoundingBox": {
+                "x": 20, "y": 150, "width": 100, "height": 80
+              }
+            },
+            "iframeData": {
+              "remoteFrameToken": {
+                "value": "ffeeddccbbaa99887766554433221100"
+              },
+              "content": {"localFrameData": {}}
+            }
+          }
+        },
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 150, "y": 60, "width": 100, "height": 80
+              },
+              "visibleBoundingBox": {
+                "x": 150, "y": 60, "width": 100, "height": 80
+              }
+            },
+            "iframeData": {
+              "remoteFrameToken": {
+                "value": "0123456789abcdef0123456789abcdef"
+              },
+              "content": {"localFrameData": {}}
+            }
+          }
+        },
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 150, "y": 10, "width": 100, "height": 60
+              },
+              "visibleBoundingBox": {
+                "x": 150, "y": 10, "width": 100, "height": 60
+              }
+            },
+            "iframeData": {
+              "remoteFrameToken": {
+                "value": "aabbccddeeff00112233445566778899"
+              },
+              "content": {"localFrameData": {}}
+            }
+          }
+        }
+      ]
+    }
+  )");
+  ASSERT_TRUE(content_a_json.is_dict());
+  PopulateAPCNodeFromContentTree(
+      content_a_json.GetDict(),
+      url::Origin::Create(GURL("https://sub.example.com")), grafter,
+      /*autofill_context=*/nullptr, &content_a->content, base::NullCallback());
+  AddChildWithGeometry(
+      &content_a->content,
+      optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL,
+      /*outer=*/gfx::Rect(10, 120, 40, 20),
+      /*visible=*/gfx::Rect(10, 120, 40, 20))
+      ->mutable_content_attributes()
+      ->mutable_form_control_data()
+      ->set_redaction_decision(
+          optimization_guide::proto::
+              REDACTION_DECISION_REDACTED_HAS_BEEN_PASSWORD);
+  AddChildWithGeometry(
+      &content_a->content,
+      optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL,
+      /*outer=*/gfx::Rect(100, 90, 40, 20),
+      /*visible=*/gfx::Rect(100, 90, 40, 20))
+      ->mutable_content_attributes()
+      ->mutable_form_control_data()
+      ->set_redaction_decision(
+          optimization_guide::proto::
+              REDACTION_DECISION_REDACTED_HAS_BEEN_PASSWORD);
+  AddChildWithGeometry(
+      &content_a->content,
+      optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL,
+      /*outer=*/gfx::Rect(100, 20, 40, 20),
+      /*visible=*/gfx::Rect(100, 20, 40, 20))
+      ->mutable_content_attributes()
+      ->mutable_form_control_data()
+      ->set_redaction_decision(
+          optimization_guide::proto::
+              REDACTION_DECISION_REDACTED_HAS_BEEN_PASSWORD);
+
+  web::FakeWebState web_state;
+  web_state.SetWebFramesManager(web::ContentWorld::kPageContentWorld,
+                                std::make_unique<web::FakeWebFramesManager>());
+  web_state.SetWebFramesManager(web::ContentWorld::kIsolatedWorld,
+                                std::make_unique<web::FakeWebFramesManager>());
+  autofill::ChildFrameRegistrar::CreateForWebState(&web_state);
+  autofill::ChildFrameRegistrar* registrar =
+      autofill::ChildFrameRegistrar::FromWebState(&web_state);
+  std::optional<autofill::RemoteFrameToken> remote_token_a =
+      DeserializeFrameIdAsRemoteFrameToken(kIframeAToken);
+  ASSERT_TRUE(remote_token_a.has_value());
+  registrar->RegisterMapping(*remote_token_a, local_token_a);
+
+  ResolveCrossSiteFrameContent(
+      grafter, registrar, /*include_same_site_only=*/true, &apc,
+      web_state.GetWebFramesManager(web::ContentWorld::kPageContentWorld));
+  TranslateIframeNodeGeometries(&apc);
+  grafter.PopulateScreenshotInfo(&apc);
+  grafter.set_has_sensitive_fields_to_redact(true);
+  grafter.CollectFormControlRedactionBoxesFromTree(apc.root_node());
+
+  // Boxes are offset by A's outer box origin (30, -100). B stays inside A's
+  // visible area (30, 0, 300, 200); C at (180, -40) is clipped to it. D at
+  // (180, -90, 100, 60) is fully clipped, so it has no entry.
+  const optimization_guide::proto::ScreenshotInfo& screenshot_info =
+      apc.gemini_in_chrome_page_metadata().screenshot_info();
+  ASSERT_EQ(screenshot_info.iframe_info_size(), 2);
+  EXPECT_EQ(ToGfxRect(screenshot_info.iframe_info(0).bounding_box()),
+            gfx::Rect(50, 50, 100, 80));
+  EXPECT_EQ(ToGfxRect(screenshot_info.iframe_info(1).bounding_box()),
+            gfx::Rect(180, 0, 100, 40));
+
+  // The second field at (130, -10) is clipped; the third field at (130, -80)
+  // is fully clipped, so it has no redaction box.
+  const std::vector<RedactionBoxEntry>& boxes =
+      grafter.universal_bounding_boxes_for_redaction();
+  ASSERT_EQ(boxes.size(), 2u);
+  EXPECT_TRUE(
+      CGRectEqualToRect(boxes[0].visible_box, CGRectMake(40, 20, 40, 20)));
+  EXPECT_TRUE(
+      CGRectEqualToRect(boxes[1].visible_box, CGRectMake(130, 0, 40, 10)));
+}
+
 // Test that `TranslateIframeNodeGeometries` positions the content of an iframe
 // partially scrolled above the viewport using the iframe's outer box, rather
 // than its clipped visible box, and removes the visible box of content that is
@@ -1383,4 +1822,684 @@ TEST_F(AnnotatedPageContentExtractionUtilsTest,
             gfx::Rect(140, 370, 60, 20));
   EXPECT_EQ(ToGfxRect(clipped_by_outer_geometry.visible_bounding_box()),
             gfx::Rect(140, 370, 60, 10));
+}
+
+// Tests that `PopulateAPCNodeFromContentTree` ignores out-of-range JS doubles,
+// falls back to `visibleBoundingBox` when `outerBoundingBox` overflows, and
+// accepts exact `int32` boundaries while truncating Retina sub-pixel
+// dimensions.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       OutOfRangeNodeNumbersIgnoredAndBoundariesAccepted) {
+  optimization_guide::proto::ContentNode node;
+  url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+  FrameGrafter grafter;
+
+  base::Value node_content = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {
+        "attributeType": 26,
+        "domNodeId": 2147483648,
+        "labelForDomNodeId": -2147483649,
+        "annotatedRoles": [1e20, "invalid"],
+        "ariaRole": "button",
+        "canvasData": {
+          "layoutSize": {
+            "width": 1e20,
+            "height": 125.75
+          }
+        },
+        "geometry": {
+          "outerBoundingBox": {
+            "x": 2147483648,
+            "y": 10,
+            "width": 100,
+            "height": 50
+          },
+          "visibleBoundingBox": {
+            "x": -2147483648,
+            "y": 2147483647,
+            "width": 100,
+            "height": 50
+          }
+        },
+        "nodeInteractionInfo": {
+          "documentScopedZOrder": 2147483648,
+          "scrollerInfo": {
+            "scrollingBounds": {
+              "width": 2147483648,
+              "height": 500
+            },
+            "visibleArea": {
+              "x": -2147483649,
+              "y": 10.5,
+              "width": 100,
+              "height": 100
+            }
+          }
+        }
+      },
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "attributeType": 4,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 2147483648,
+                "y": 10,
+                "width": 100,
+                "height": 50
+              },
+              "visibleBoundingBox": {
+                "x": 10,
+                "y": 20,
+                "width": 1e20,
+                "height": 50
+              }
+            }
+          }
+        }
+      ]
+    }
+  )");
+
+  ASSERT_TRUE(node_content.is_dict());
+  base::flat_map<std::string, uint32_t> section_numbers;
+  AutofillExtractionContext context(nullptr, std::nullopt, false, false,
+                                    &section_numbers);
+  PopulateAPCNodeFromContentTree(node_content.GetDict(), origin, grafter,
+                                 &context, &node, base::DoNothing());
+
+  const optimization_guide::proto::ContentAttributes& attributes =
+      node.content_attributes();
+  EXPECT_FALSE(attributes.has_common_ancestor_dom_node_id());
+  EXPECT_FALSE(attributes.has_label_for_dom_node_id());
+  EXPECT_EQ(attributes.annotated_roles_size(), 0);
+  EXPECT_FALSE(attributes.has_aria_role());
+
+  ASSERT_TRUE(attributes.has_canvas_data());
+  EXPECT_FALSE(attributes.canvas_data().has_layout_width());
+  EXPECT_EQ(attributes.canvas_data().layout_height(), 125);
+
+  ASSERT_TRUE(attributes.has_geometry());
+  ASSERT_TRUE(attributes.geometry().has_outer_bounding_box());
+  EXPECT_EQ(attributes.geometry().outer_bounding_box().x(), -2147483648);
+  EXPECT_EQ(attributes.geometry().outer_bounding_box().y(), 2147483647);
+  EXPECT_EQ(attributes.geometry().outer_bounding_box().width(), 100);
+  EXPECT_EQ(attributes.geometry().outer_bounding_box().height(), 50);
+  ASSERT_TRUE(attributes.geometry().has_visible_bounding_box());
+  EXPECT_EQ(attributes.geometry().visible_bounding_box().x(), -2147483648);
+  EXPECT_EQ(attributes.geometry().visible_bounding_box().y(), 2147483647);
+
+  ASSERT_EQ(node.children_nodes_size(), 1);
+  EXPECT_FALSE(node.children_nodes(0).content_attributes().has_geometry());
+
+  ASSERT_TRUE(attributes.has_interaction_info());
+  EXPECT_FALSE(attributes.interaction_info().has_document_scoped_z_order());
+  ASSERT_TRUE(attributes.interaction_info().has_scroller_info());
+  EXPECT_FALSE(attributes.interaction_info()
+                   .scroller_info()
+                   .scrolling_bounds()
+                   .has_width());
+  EXPECT_EQ(
+      attributes.interaction_info().scroller_info().scrolling_bounds().height(),
+      500);
+  EXPECT_FALSE(
+      attributes.interaction_info().scroller_info().visible_area().has_x());
+  EXPECT_EQ(attributes.interaction_info().scroller_info().visible_area().y(),
+            10);
+}
+
+// Tests that `PopulateFrameDataNode` preserves `int64` media timestamps above
+// `INT32_MAX` and ignores timestamps exceeding `int64` range.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       MediaDataSupportsInt64TimestampsAndIgnoresOverflow) {
+  url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+
+  base::Value valid_int64_frame = base::test::ParseJson(R"(
+    {
+      "mediaData": {
+        "mediaDataType": 1,
+        "durationMilliseconds": 3000000000,
+        "currentPositionMilliseconds": 2500000000,
+        "isPlaying": true
+      }
+    }
+  )");
+  ASSERT_TRUE(valid_int64_frame.is_dict());
+
+  optimization_guide::proto::FrameData frame_data;
+  PopulateFrameDataNode(valid_int64_frame.GetDict(), origin, &frame_data);
+
+  ASSERT_TRUE(frame_data.has_media_data());
+  EXPECT_EQ(frame_data.media_data().duration_milliseconds(), 3000000000LL);
+  EXPECT_EQ(frame_data.media_data().current_position_milliseconds(),
+            2500000000LL);
+
+  base::Value boundary_int64_frame = base::test::ParseJson(R"(
+    {
+      "mediaData": {
+        "durationMilliseconds": 9223372036854774784.0,
+        "currentPositionMilliseconds": -9223372036854775808.0
+      }
+    }
+  )");
+  ASSERT_TRUE(boundary_int64_frame.is_dict());
+
+  optimization_guide::proto::FrameData boundary_frame_data;
+  PopulateFrameDataNode(boundary_int64_frame.GetDict(), origin,
+                        &boundary_frame_data);
+
+  ASSERT_TRUE(boundary_frame_data.has_media_data());
+  EXPECT_EQ(boundary_frame_data.media_data().duration_milliseconds(),
+            9223372036854774784LL);
+  EXPECT_EQ(boundary_frame_data.media_data().current_position_milliseconds(),
+            std::numeric_limits<int64_t>::min());
+
+  base::Value overflowing_frame = base::test::ParseJson(R"(
+    {
+      "frameInteractionInfo": {
+        "focusedDomNodeId": 2147483648
+      },
+      "mediaData": {
+        "durationMilliseconds": 9223372036854775808.0,
+        "currentPositionMilliseconds": -9223372036854777856.0
+      }
+    }
+  )");
+  ASSERT_TRUE(overflowing_frame.is_dict());
+
+  optimization_guide::proto::FrameData overflowing_frame_data;
+  PopulateFrameDataNode(overflowing_frame.GetDict(), origin,
+                        &overflowing_frame_data);
+
+  EXPECT_FALSE(
+      overflowing_frame_data.frame_interaction_info().has_focused_node_id());
+  ASSERT_TRUE(overflowing_frame_data.has_media_data());
+  EXPECT_FALSE(overflowing_frame_data.media_data().has_duration_milliseconds());
+  EXPECT_FALSE(
+      overflowing_frame_data.media_data().has_current_position_milliseconds());
+}
+
+// Tests that `PopulatePageInteractionInfoNode` and
+// `PopulateViewportGeometryNode` ignore out-of-range numeric values.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       OutOfRangeInteractionAndViewportNumbersIgnored) {
+  base::Value interaction_json = base::test::ParseJson(R"(
+    {
+      "focusedDomNodeId": 2147483648
+    }
+  )");
+  ASSERT_TRUE(interaction_json.is_dict());
+
+  optimization_guide::proto::PageInteractionInfo interaction_info;
+  PopulatePageInteractionInfoNode(interaction_json.GetDict(),
+                                  &interaction_info);
+  EXPECT_FALSE(interaction_info.has_focused_node_id());
+
+  base::Value viewport_json = base::test::ParseJson(R"(
+    {
+      "x": -2147483649,
+      "y": 2147483648,
+      "width": 1e20,
+      "height": 844
+    }
+  )");
+  ASSERT_TRUE(viewport_json.is_dict());
+
+  optimization_guide::proto::BoundingRect viewport_rect;
+  PopulateViewportGeometryNode(viewport_json.GetDict(), &viewport_rect);
+  EXPECT_FALSE(viewport_rect.has_x());
+  EXPECT_FALSE(viewport_rect.has_y());
+  EXPECT_FALSE(viewport_rect.has_width());
+  EXPECT_EQ(viewport_rect.height(), 844);
+}
+
+// Tests that `PopulateAPCNodeFromContentTree` and
+// `TranslateIframeNodeGeometries` translate and clip children of a visible
+// iframe whose `outerBoundingBox` overflows `int32`, and clear frame-local
+// bounding boxes from children of an offscreen overflowing iframe.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       TranslateIframeNodeGeometriesHandlesOutOfRangeIframeOuterBoxes) {
+  optimization_guide::proto::AnnotatedPageContent apc;
+  url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+  FrameGrafter grafter;
+
+  base::Value root_json = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {
+        "attributeType": 1,
+        "geometry": {
+          "outerBoundingBox": {"x": 0, "y": 0, "width": 400, "height": 800},
+          "visibleBoundingBox": {"x": 0, "y": 0, "width": 400, "height": 800}
+        }
+      },
+      "childrenNodes": [
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "outerBoundingBox": {
+                "x": 20, "y": 40, "width": 1e20, "height": 200
+              },
+              "visibleBoundingBox": {
+                "x": 20, "y": 40, "width": 380, "height": 200
+              }
+            }
+          },
+          "childrenNodes": [
+            {
+              "contentAttributes": {
+                "attributeType": 4,
+                "geometry": {
+                  "outerBoundingBox": {
+                    "x": 10, "y": 15, "width": 100, "height": 30
+                  },
+                  "visibleBoundingBox": {
+                    "x": 10, "y": 15, "width": 100, "height": 30
+                  }
+                }
+              }
+            },
+            {
+              "contentAttributes": {
+                "attributeType": 4,
+                "geometry": {
+                  "outerBoundingBox": {
+                    "x": 350, "y": 15, "width": 100, "height": 30
+                  },
+                  "visibleBoundingBox": {
+                    "x": 350, "y": 15, "width": 100, "height": 30
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "contentAttributes": {
+            "attributeType": 3,
+            "geometry": {
+              "cssPosition": 2,
+              "outerBoundingBox": {
+                "x": 1e20, "y": 0, "width": 300, "height": 200
+              }
+            }
+          },
+          "childrenNodes": [
+            {
+              "contentAttributes": {
+                "attributeType": 4,
+                "geometry": {
+                  "cssPosition": 1,
+                  "outerBoundingBox": {
+                    "x": 10, "y": 15, "width": 80, "height": 30
+                  },
+                  "visibleBoundingBox": {
+                    "x": 10, "y": 15, "width": 80, "height": 30
+                  },
+                  "fragmentVisibleBoundingBoxes": [
+                    {"x": 10, "y": 15, "width": 40, "height": 30}
+                  ]
+                }
+              }
+            },
+            {
+              "contentAttributes": {
+                "attributeType": 4,
+                "geometry": {
+                  "outerBoundingBox": {
+                    "x": 5, "y": 5, "width": 20, "height": 20
+                  },
+                  "visibleBoundingBox": {
+                    "x": 5, "y": 5, "width": 20, "height": 20
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  )");
+  ASSERT_TRUE(root_json.is_dict());
+  PopulateAPCNodeFromContentTree(root_json.GetDict(), origin, grafter,
+                                 /*context=*/nullptr, apc.mutable_root_node(),
+                                 base::DoNothing());
+
+  TranslateIframeNodeGeometries(&apc);
+
+  ASSERT_EQ(apc.root_node().children_nodes_size(), 2);
+  const optimization_guide::proto::ContentNode& visible_iframe =
+      apc.root_node().children_nodes(0);
+  EXPECT_EQ(
+      ToGfxRect(
+          visible_iframe.content_attributes().geometry().outer_bounding_box()),
+      gfx::Rect(20, 40, 380, 200));
+  ASSERT_EQ(visible_iframe.children_nodes_size(), 2);
+
+  const optimization_guide::proto::Geometry& unclipped_child_geometry =
+      visible_iframe.children_nodes(0).content_attributes().geometry();
+  EXPECT_EQ(ToGfxRect(unclipped_child_geometry.outer_bounding_box()),
+            gfx::Rect(30, 55, 100, 30));
+  EXPECT_EQ(ToGfxRect(unclipped_child_geometry.visible_bounding_box()),
+            gfx::Rect(30, 55, 100, 30));
+
+  const optimization_guide::proto::Geometry& clipped_child_geometry =
+      visible_iframe.children_nodes(1).content_attributes().geometry();
+  EXPECT_EQ(ToGfxRect(clipped_child_geometry.outer_bounding_box()),
+            gfx::Rect(370, 55, 100, 30));
+  EXPECT_EQ(ToGfxRect(clipped_child_geometry.visible_bounding_box()),
+            gfx::Rect(370, 55, 30, 30));
+
+  const optimization_guide::proto::ContentNode& offscreen_iframe =
+      apc.root_node().children_nodes(1);
+  EXPECT_FALSE(offscreen_iframe.content_attributes()
+                   .geometry()
+                   .has_outer_bounding_box());
+  EXPECT_FALSE(offscreen_iframe.content_attributes()
+                   .geometry()
+                   .has_visible_bounding_box());
+  ASSERT_EQ(offscreen_iframe.children_nodes_size(), 2);
+
+  const optimization_guide::proto::Geometry& styled_offscreen_child_geometry =
+      offscreen_iframe.children_nodes(0).content_attributes().geometry();
+  EXPECT_TRUE(styled_offscreen_child_geometry.has_css_position());
+  EXPECT_FALSE(styled_offscreen_child_geometry.has_outer_bounding_box());
+  EXPECT_FALSE(styled_offscreen_child_geometry.has_visible_bounding_box());
+  EXPECT_EQ(
+      styled_offscreen_child_geometry.fragment_visible_bounding_boxes_size(),
+      0);
+
+  EXPECT_FALSE(
+      offscreen_iframe.children_nodes(1).content_attributes().has_geometry());
+}
+
+// Tests that `PopulateAPCNodeFromContentTree` and
+// `TranslateIframeNodeGeometries` safely ignore null output pointers.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       NullDestinationAndApcPointersIgnored) {
+  base::Value node_content = base::test::ParseJson(R"(
+    {
+      "contentAttributes": {
+        "attributeType": 1,
+        "geometry": {
+          "outerBoundingBox": {"x": 0, "y": 0, "width": 100, "height": 100}
+        }
+      }
+    }
+  )");
+  ASSERT_TRUE(node_content.is_dict());
+
+  FrameGrafter grafter;
+  PopulateAPCNodeFromContentTree(
+      node_content.GetDict(), url::Origin::Create(GURL("https://example.com")),
+      grafter, /*context=*/nullptr, /*destination_node=*/nullptr,
+      base::DoNothing());
+  TranslateIframeNodeGeometries(/*apc=*/nullptr);
+  EXPECT_TRUE(grafter.GetRemoteFrames().empty());
+}
+
+// Tests JSON-to-proto conversion for FormControlData's `hasDatalist` and
+// `ariaAutocomplete` fields, including valid enum values, UNSPECIFIED,
+// out-of-range ints, wrong JSON types, and missing fields.
+TEST_F(AnnotatedPageContentExtractionUtilsTest,
+       FormControlAutocompleteSignals) {
+  struct TestCase {
+    const char* name;
+    const char* form_control_json;
+    bool expected_has_datalist;
+    bool expected_has_aria_autocomplete;
+    optimization_guide::proto::AriaAutocomplete expected_aria_autocomplete;
+  };
+  static constexpr TestCase kTestCases[] = {
+      {"missing_fields", R"({})", false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"datalist_true", R"({"hasDatalist": true})", true, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"datalist_wrong_type", R"({"hasDatalist": "true"})", false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"aria_none", R"({"ariaAutocomplete": 1})", false, true,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_NONE},
+      {"aria_inline", R"({"ariaAutocomplete": 2})", false, true,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_INLINE},
+      {"aria_list", R"({"hasDatalist": true, "ariaAutocomplete": 3})", true,
+       true, optimization_guide::proto::ARIA_AUTOCOMPLETE_LIST},
+      {"aria_both", R"({"ariaAutocomplete": 4})", false, true,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_BOTH},
+      {"aria_unspecified_zero", R"({"ariaAutocomplete": 0})", false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"aria_negative_out_of_range", R"({"ariaAutocomplete": -1})", false,
+       false, optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"aria_high_out_of_range", R"({"ariaAutocomplete": 99})", false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+      {"aria_wrong_type", R"({"ariaAutocomplete": "list"})", false, false,
+       optimization_guide::proto::ARIA_AUTOCOMPLETE_UNSPECIFIED},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.name);
+    base::Value form_control_value =
+        base::test::ParseJson(test_case.form_control_json);
+    ASSERT_TRUE(form_control_value.is_dict());
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL));
+    content_attributes.Set("formControlData",
+                           std::move(form_control_value).TakeDict());
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(
+        node_dict, url::Origin::Create(GURL("https://example.com")), grafter,
+        /*context=*/nullptr, &destination_node, base::DoNothing());
+
+    ASSERT_TRUE(destination_node.content_attributes().has_form_control_data());
+    const auto& data =
+        destination_node.content_attributes().form_control_data();
+    EXPECT_TRUE(data.has_has_datalist());
+    EXPECT_EQ(data.has_datalist(), test_case.expected_has_datalist);
+    EXPECT_EQ(data.has_aria_autocomplete(),
+              test_case.expected_has_aria_autocomplete);
+    EXPECT_EQ(data.aria_autocomplete(), test_case.expected_aria_autocomplete);
+  }
+}
+
+// Verifies `PopulateRangeData` redacts `current_value` for password decisions
+// even when `autofill_context` is null, redacts `current_value` for Autofill
+// payment decisions when enabled, and clears empty `range_data`.
+TEST_F(AnnotatedPageContentExtractionUtilsTest, RangeDataRedaction) {
+  const url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+
+  // 1. Password redaction with null `autofill_context` preserves bounds/step
+  // while omitting `current_value`.
+  {
+    base::DictValue form_control;
+    form_control.Set(
+        "redactionDecision",
+        static_cast<int>(optimization_guide::proto::
+                             REDACTION_DECISION_REDACTED_CUSTOM_PASSWORD_CSS));
+
+    base::DictValue range_data;
+    range_data.Set("minValue", 0.0);
+    range_data.Set("maxValue", 9999.0);
+    range_data.Set("step", 1.0);
+    range_data.Set("currentValue", 1234.0);
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL));
+    content_attributes.Set("formControlData", std::move(form_control));
+    content_attributes.Set("rangeData", std::move(range_data));
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(node_dict, origin, grafter,
+                                   /*context=*/nullptr, &destination_node,
+                                   base::DoNothing());
+
+    ASSERT_TRUE(destination_node.content_attributes().has_range_data());
+    const auto& proto_range =
+        destination_node.content_attributes().range_data();
+    EXPECT_TRUE(proto_range.has_min_value());
+    EXPECT_EQ(proto_range.min_value(), 0.0);
+    EXPECT_EQ(proto_range.max_value(), 9999.0);
+    EXPECT_EQ(proto_range.step(), 1.0);
+    EXPECT_FALSE(proto_range.has_current_value());
+  }
+
+  // 2. Redacting the only populated field (`current_value`) clears
+  // `range_data`.
+  {
+    base::DictValue form_control;
+    form_control.Set(
+        "redactionDecision",
+        static_cast<int>(optimization_guide::proto::
+                             REDACTION_DECISION_REDACTED_HAS_BEEN_PASSWORD));
+
+    base::DictValue range_data;
+    range_data.Set("currentValue", 1234.0);
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL));
+    content_attributes.Set("formControlData", std::move(form_control));
+    content_attributes.Set("rangeData", std::move(range_data));
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(node_dict, origin, grafter,
+                                   /*context=*/nullptr, &destination_node,
+                                   base::DoNothing());
+
+    EXPECT_FALSE(destination_node.content_attributes().has_range_data());
+  }
+
+  // 3. Autofill redaction decisions — including empty payment/OTP fields —
+  // omit `current_value` while preserving structural bounds.
+  for (const auto decision : {
+           optimization_guide::proto::
+               REDACTION_DECISION_REDACTED_IS_SENSITIVE_PAYMENT_FIELD,
+           optimization_guide::proto::
+               REDACTION_DECISION_UNREDACTED_EMPTY_PAYMENT_FIELD,
+           optimization_guide::proto::
+               REDACTION_DECISION_UNREDACTED_EMPTY_OTP_FIELD,
+       }) {
+    base::DictValue form_control;
+    form_control.Set("redactionDecision", static_cast<int>(decision));
+
+    base::DictValue range_data;
+    range_data.Set("minValue", 1.0);
+    range_data.Set("maxValue", 12.0);
+    range_data.Set("currentValue", 6.0);
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL));
+    content_attributes.Set("formControlData", std::move(form_control));
+    content_attributes.Set("rangeData", std::move(range_data));
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    base::flat_map<std::string, uint32_t> section_numbers;
+    AutofillExtractionContext context(
+        /*web_state=*/nullptr, /*frame_token=*/std::nullopt,
+        /*extract_autofill_credit_card_redactions=*/true,
+        /*extract_autofill_otp_redactions=*/true, &section_numbers);
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(node_dict, origin, grafter, &context,
+                                   &destination_node, base::DoNothing());
+
+    ASSERT_TRUE(destination_node.content_attributes().has_range_data());
+    const auto& proto_range =
+        destination_node.content_attributes().range_data();
+    EXPECT_EQ(proto_range.min_value(), 1.0);
+    EXPECT_EQ(proto_range.max_value(), 12.0);
+    EXPECT_FALSE(proto_range.has_current_value());
+  }
+}
+
+// Verifies `PopulateRangeData` rejects inverted bounds (`maxValue < minValue`),
+// non-positive `step`, and empty `rangeData`, while allowing equal bounds.
+TEST_F(AnnotatedPageContentExtractionUtilsTest, RangeDataValidation) {
+  const url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+
+  const char* kInvalidCases[] = {
+      R"({"minValue": 10.0, "maxValue": 5.0})",
+      R"({"minValue": 0.0, "step": 0.0})",
+      R"({"minValue": 0.0, "step": -1.0})",
+      R"({})",
+  };
+  for (const char* range_json : kInvalidCases) {
+    SCOPED_TRACE(range_json);
+    base::Value range_value = base::test::ParseJson(range_json);
+    ASSERT_TRUE(range_value.is_dict());
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER));
+    content_attributes.Set("rangeData", std::move(range_value).TakeDict());
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(node_dict, origin, grafter,
+                                   /*context=*/nullptr, &destination_node,
+                                   base::DoNothing());
+    EXPECT_FALSE(destination_node.content_attributes().has_range_data());
+  }
+
+  // Equal bounds (`minValue == maxValue`) are valid.
+  {
+    base::DictValue range_data;
+    range_data.Set("minValue", 10.0);
+    range_data.Set("maxValue", 10.0);
+    range_data.Set("currentValue", 10.0);
+
+    base::DictValue content_attributes;
+    content_attributes.Set(
+        "attributeType",
+        static_cast<int>(
+            optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER));
+    content_attributes.Set("rangeData", std::move(range_data));
+
+    base::DictValue node_dict;
+    node_dict.Set("contentAttributes", std::move(content_attributes));
+
+    optimization_guide::proto::ContentNode destination_node;
+    FrameGrafter grafter;
+    PopulateAPCNodeFromContentTree(node_dict, origin, grafter,
+                                   /*context=*/nullptr, &destination_node,
+                                   base::DoNothing());
+    ASSERT_TRUE(destination_node.content_attributes().has_range_data());
+    const auto& proto_range =
+        destination_node.content_attributes().range_data();
+    EXPECT_EQ(proto_range.min_value(), 10.0);
+    EXPECT_EQ(proto_range.max_value(), 10.0);
+    EXPECT_EQ(proto_range.current_value(), 10.0);
+  }
 }

@@ -31,8 +31,10 @@
 #include "components/policy/core/common/cloud/device_management_service.h"
 #include "components/policy/core/common/cloud/dm_auth.h"
 #include "components/policy/core/common/cloud/dmserver_job_configurations.h"
+#include "components/policy/core/common/cloud/network_name_cache.h"
 #include "components/policy/core/common/cloud/realtime_reporting_job_configuration.h"
 #include "components/policy/core/common/cloud/signing_service.h"
+#include "components/policy/core/common/features.h"
 #include "components/policy/core/common/policy_logger.h"
 #include "components/policy/core/common/policy_proto_decoders.h"
 #include "components/policy/core/common/policy_types.h"
@@ -165,6 +167,10 @@ em::DevicePolicyRequest::Reason TranslateFetchReason(PolicyFetchReason reason) {
       return Request::EXTENSION_INSTALL;
     case PolicyFetchReason::kExtensionInstallInitialization:
       return Request::EXTENSION_INSTALL_INITIALIZATION;
+    case PolicyFetchReason::kDmTokenRenewal:
+      return Request::DM_TOKEN_RENEWAL;
+    case PolicyFetchReason::kRemoteCommandBadSignature:
+      return Request::REMOTE_COMMAND_BAD_SIGNATURE;
   }
   NOTREACHED();
 }
@@ -183,6 +189,8 @@ em::DeviceRemoteCommandRequest::Reason TranslateFetchReason(
       return Request::REASON_USER_REQUEST;
     case RemoteCommandsFetchReason::kInvalidation:
       return Request::REASON_INVALIDATION;
+    case RemoteCommandsFetchReason::kPolicyKeyChanged:
+      return Request::REASON_POLICY_KEY_CHANGED;
   }
 }
 
@@ -717,6 +725,8 @@ void CloudPolicyClient::RegisterDeviceWithEnrollmentToken(
   params.callback =
       base::BindOnce(&CloudPolicyClient::OnTokenBasedRegisterDeviceCompleted,
                      weak_ptr_factory_.GetWeakPtr());
+  params.retryable_http_status_codes = {
+      DeviceManagementService::kTooManyRequests};
   std::unique_ptr<RegistrationJobConfiguration> config =
       std::make_unique<RegistrationJobConfiguration>(std::move(params));
 
@@ -795,6 +805,8 @@ void CloudPolicyClient::OnRegisterWithCertificateRequestSigned(
       this);
   params.callback = base::BindOnce(&CloudPolicyClient::OnRegisterCompleted,
                                    weak_ptr_factory_.GetWeakPtr());
+  params.retryable_http_status_codes = {
+      DeviceManagementService::kTooManyRequests};
 
   std::unique_ptr<RegistrationJobConfiguration> config =
       std::make_unique<RegistrationJobConfiguration>(std::move(params));
@@ -932,11 +944,14 @@ void CloudPolicyClient::FetchPolicyInternal(
   for (const auto& type_to_fetch : types_to_fetch) {
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
     fetch_request = AddPolicyFetchRequest(policy_request, type_to_fetch);
-    // Only set browser device identifier for CBCM Chrome cloud policy on
-    // desktop.
+    // Only set browser device identifier for CBCM Chrome cloud policy and
+    // Enterprise Companion policy fetches on desktop.
     if (type_to_fetch.policy_type() ==
-        dm_protocol::kChromeMachineLevelUserCloudPolicyType) {
+            dm_protocol::kChromeMachineLevelUserCloudPolicyType ||
+        type_to_fetch.policy_type() ==
+            dm_protocol::kGoogleUpdateMachineLevelAppsPolicyType) {
 #if BUILDFLAG(IS_WIN)
+      CHECK(!cbcm_policy_fetch_request);
       cbcm_policy_fetch_request = fetch_request;
 #else
       fetch_request->set_allocated_browser_device_identifier(
@@ -969,8 +984,8 @@ void CloudPolicyClient::FetchPolicyInternal(
   // since it is now the invalidation version used for the latest fetch.
   fetched_invalidation_version_ = invalidation_version_;
 
-  // CBCM policy fetch request on Windows needs to get device identifier on a
-  // background COM thread.
+  // CBCM and Enterprise Companion policy fetch requests on Windows need to get
+  // device identifier on a background COM thread.
 #if BUILDFLAG(IS_WIN)
   if (cbcm_policy_fetch_request) {
     GetBrowserDeviceIdentifierAsync(
@@ -1306,6 +1321,41 @@ void CloudPolicyClient::UploadChromeProfileReport(
 }
 
 void CloudPolicyClient::UploadSecurityEvent(
+    bool include_device_info,
+    ::chrome::cros::reporting::proto::UploadEventsRequest request,
+    ResultCallback callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  if (!is_registered() || !service() || !service()->configuration()) {
+    std::move(callback).Run(CloudPolicyClient::Result::CreateForRealtimeUpload(
+        NotRegistered(), std::move(request)));
+    return;
+  }
+
+  NetworkNameCache* cache = service()->network_name_cache();
+  if (include_device_info && cache &&
+      base::FeatureList::IsEnabled(kUseCachedNetworkName) &&
+      base::FeatureList::IsEnabled(features::kEnhancedSecurityEventFields) &&
+      base::FeatureList::IsEnabled(
+          features::kWaitForNetworkNameRefreshOnUpload)) {
+    // Wait briefly for the initial (or post-network-change) background network
+    // name query to finish so the first reporting event in a session includes
+    // the network name without blocking on hanging WLAN API calls.
+    cache->WaitForRefresh(
+        features::kWaitForNetworkNameRefreshTimeout.Get(),
+        base::BindOnce(&CloudPolicyClient::UploadSecurityEventWithNetworkName,
+                       weak_ptr_factory_.GetWeakPtr(), include_device_info,
+                       std::move(request), std::move(callback)));
+    return;
+  }
+
+  CreateNewRealtimeReportingJob(
+      std::move(request),
+      service()->configuration()->GetRealtimeReportingServerUrl(),
+      include_device_info, std::move(callback));
+}
+
+void CloudPolicyClient::UploadSecurityEventWithNetworkName(
     bool include_device_info,
     ::chrome::cros::reporting::proto::UploadEventsRequest request,
     ResultCallback callback) {

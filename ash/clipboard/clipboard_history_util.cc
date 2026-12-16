@@ -26,6 +26,7 @@
 #include "chromeos/ui/clipboard_history/clipboard_history_types.h"
 #include "components/prefs/pref_service.h"
 #include "ui/base/clipboard/clipboard_data.h"
+#include "ui/base/clipboard/clipboard_url_info.h"
 #include "ui/base/clipboard/custom_data_helper.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/models/image_model.h"
@@ -277,6 +278,20 @@ ui::ImageModel GetIconForItemCount(size_t count) {
       *kIcons[std::min(count - 2, kIcons.size() - 1)], ui::kColorSysSecondary);
 }
 
+std::u16string GetBookmarkDisplayText(const ui::ClipboardUrlInfo& url_info) {
+  return !url_info.title.empty()
+             ? url_info.title
+             : base::UTF8ToUTF16(url_info.url.possibly_invalid_spec());
+}
+
+std::u16string GetMoreLinksText(size_t link_count) {
+  if (link_count <= 1u) {
+    return std::u16string();
+  }
+  return l10n_util::GetPluralStringFUTF16(IDS_ASH_CLIPBOARD_HISTORY_MORE_LINKS,
+                                          link_count - 1);
+}
+
 ui::ImageModel GetHtmlPreviewPlaceholder() {
   static base::NoDestructor<ui::ImageModel> model(
       ui::ImageModel::FromVectorIcon(
@@ -287,8 +302,12 @@ ui::ImageModel GetHtmlPreviewPlaceholder() {
 
 chromeos::clipboard_history::ItemDescriptor ItemToDescriptor(
     const ClipboardHistoryItem& item) {
-  return chromeos::clipboard_history::ItemDescriptor(
-      item.id(), item.display_format(), item.display_text(), item.file_count());
+  return {.item_id = item.id(),
+          .display_format = item.display_format(),
+          .display_text = item.display_text(),
+          .file_count = item.file_count(),
+          .link_count = item.link_count(),
+          .secondary_label = GetMoreLinksText(item.link_count())};
 }
 
 int GetPreferredItemViewWidth() {

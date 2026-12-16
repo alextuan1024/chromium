@@ -16,6 +16,7 @@ interface Element {
   setHTML(html: string, options?: SetHtmlOptions): void;
 }
 
+// LINT.IfChange(AxTreeAnchorMetadata)
 interface AxTreeAnchorMetadata {
   axId: number;
   htmlId?: string;
@@ -25,6 +26,7 @@ interface AxTreeAnchorMetadata {
   textBefore?: string;
   textAfter?: string;
 }
+// LINT.ThenChange(//chrome/renderer/accessibility/read_anything/read_anything_app_controller.cc:AxTreeAnchorMetadata)
 
 // Information about content on the original page, used for capturing
 // differences in types of content on the original page and on the distilled
@@ -78,27 +80,6 @@ declare namespace chrome {
     // Whether line focus is currently on. i.e. it is in a mode other than off.
     let isLineFocusOn: boolean;
 
-    // Enum values for various visual theme changes.
-    let standardLineSpacing: number;
-    let looseLineSpacing: number;
-    let veryLooseLineSpacing: number;
-    let standardLetterSpacing: number;
-    let wideLetterSpacing: number;
-    let veryWideLetterSpacing: number;
-    let defaultTheme: number;
-    let lightTheme: number;
-    let darkTheme: number;
-    let yellowTheme: number;
-    let blueTheme: number;
-    let highContrastTheme: number;
-    let lowContrastLightTheme: number;
-    let lowContrastDarkTheme: number;
-    let autoHighlighting: number;
-    let wordHighlighting: number;
-    let phraseHighlighting: number;
-    let sentenceHighlighting: number;
-    let noHighlighting: number;
-
     // Enum values for speech stop sources.
     let pauseButtonStopSource: number;
     let keyboardShortcutStopSource: number;
@@ -107,25 +88,14 @@ declare namespace chrome {
     let contentFinishedStopSource: number;
     let unexpectedUpdateContentStopSource: number;
 
-    // Enum values for line focus modes.
-    let lineFocusOff: number;
-    let lineFocusSmallStaticWindow: number;
-    let lineFocusMediumStaticWindow: number;
-    let lineFocusLargeStaticWindow: number;
-    let lineFocusSmallCursorWindow: number;
-    let lineFocusMediumCursorWindow: number;
-    let lineFocusLargeCursorWindow: number;
-    let lineFocusStaticLine: number;
-    let lineFocusCursorLine: number;
-
     // Whether the Improved Read Aloud feature flag is enabled.
     let isImprovedReadAloudEnabled: boolean;
 
     // Whether the Read Anything Improved UI feature flag is enabled.
     let isReadAnythingImprovedUiEnabled: boolean;
 
-    // Whether the Read Anything Translate Entry Point feature flag is enabled.
-    let isReadAnythingTranslateEntryPointEnabled: boolean;
+    // Whether the Read Anything Translation feature flag is enabled.
+    let isReadAnythingTranslationEnabled: boolean;
 
     // Whether the Read Anything Send Feedback feature flag is enabled.
     let isReadAnythingSendFeedbackEnabled: boolean;
@@ -202,11 +172,8 @@ declare namespace chrome {
     // distillation method.
     let distillationTypeReadability: number;
 
-    // The active presentation state of Reading mode.
-    let activePresentationState: number;
-    let inHiddenPresentationState: number;
-    let inSidePanelPresentationState: number;
-    let inImmersiveOverlayPresentationState: number;
+    // The current ReadAnythingWebUiOwner enum value (0 if unset).
+    let webUiOwner: number;
 
     // Returns the AXTree mapping segments for the distilled block at the given
     // index. A segment links a character range within the block to its AXnode.
@@ -319,6 +286,10 @@ declare namespace chrome {
 
     // Called when a user requests translation via the webui toolbar.
     function onTranslationRequested(): void;
+
+    // Requests whether the active tab can currently be manually translated.
+    // The result is returned via onCanTranslateChanged().
+    function requestCanTranslate(): void;
 
     // Called when a user requests to send feedback via the webui toolbar.
     function onSendFeedback(): void;
@@ -440,8 +411,11 @@ declare namespace chrome {
     // Display a loading screen to tell the user we are distilling the page.
     function showLoading(): void;
 
-    // Sets the current presentation state.
-    function onPresentationStateReceived(presentationState: number): void;
+    // Updates the WebUI with the current ReadAnythingWebUiOwner enum value.
+    function onWebUiOwnerReceived(webUiOwner: number): void;
+
+    // Updates the WebUI on whether Reading Mode is currently shown.
+    function setIsShown(isShown: boolean): void;
 
     function onPinStateReceived(pinState: boolean): void;
 
@@ -464,6 +438,10 @@ declare namespace chrome {
     // Called when the translation state of the content changes. The new state
     // can be read from isContentTranslated and translationState.
     function onTranslationStateChanged(): void;
+
+    // Called with the response of requestCanTranslate() indicating whether the
+    // active tab can currently be manually translated.
+    function onCanTranslateChanged(canTranslate: boolean): void;
 
     // Read Aloud state should be updated if the lock screen state changes.
     function onLockScreen(): void;

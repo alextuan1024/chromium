@@ -21,27 +21,24 @@ class FakeOpenTabsUIDelegate : public OpenTabsUIDelegate {
   ~FakeOpenTabsUIDelegate() override;
 
   // OpenTabsUIDelegate overrides.
-  bool GetAllForeignSessions(
-      std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>>* sessions,
+  std::vector<const SyncedSession*> GetAllForeignSessions(
       ForeignSessionFilter filter) override;
 
   base::flat_map<std::string, base::Time>
   GetAllForeignSessionLastModifiedTimes() const override;
 
-  bool GetForeignTab(const std::string& tag,
-                     const SessionID tab_id,
-                     const sessions::SessionTab** tab) override;
+  const sessions::SessionTab* GetForeignTab(const std::string& tag,
+                                            const SessionID tab_id) override;
 
   void DeleteForeignSession(const std::string& tag) override;
 
   std::vector<const sessions::SessionWindow*> GetForeignSession(
       const std::string& tag) override;
 
-  bool GetForeignSessionTabs(
-      const std::string& tag,
-      std::vector<const sessions::SessionTab*>* tabs) override;
+  std::vector<const sessions::SessionTab*> GetForeignSessionTabs(
+      const std::string& tag) override;
 
-  bool GetLocalSession(const SyncedSession** local) override;
+  const SyncedSession* GetLocalSession() override;
 
   SyncedSession* local_session() { return local_session_.get(); }
 
@@ -57,9 +54,6 @@ class FakeOpenTabsUIDelegate : public OpenTabsUIDelegate {
   // the added session.
   SyncedSession* AddForeignSession(std::unique_ptr<SyncedSession> session);
 
-  sessions::SessionTab* AddTabToLocalSession(
-      const GURL& url = GURL(),
-      const SessionID& tab_id = SessionID::NewUnique());
   sessions::SessionTab* AddTabToForeignSession(
       const std::string& session_tag,
       const GURL& url = GURL(),

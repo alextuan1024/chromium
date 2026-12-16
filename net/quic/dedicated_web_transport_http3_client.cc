@@ -20,6 +20,7 @@
 #include "base/strings/string_view_util.h"
 #include "base/task/single_thread_task_runner.h"
 #include "net/base/address_list.h"
+#include "net/base/features.h"
 #include "net/base/port_util.h"
 #include "net/base/request_priority.h"
 #include "net/base/url_util.h"
@@ -261,13 +262,8 @@ class DedicatedWebTransportHttp3ClientSession
 
   quic::WebTransportHttp3VersionSet LocallySupportedWebTransportVersions()
       const override {
-    quic::WebTransportHttp3VersionSet versions =
-        quic::WebTransportHttp3VersionSet(
-            {quic::WebTransportHttp3Version::kDraft02});
-    if (base::FeatureList::IsEnabled(features::kEnableWebTransportDraft07)) {
-      versions.Set(quic::WebTransportHttp3Version::kDraft07);
-    }
-    return versions;
+    return quic::WebTransportHttp3VersionSet(
+        {quic::WebTransportHttp3Version::kDraft02});
   }
 
   quic::HttpDatagramSupport LocalHttpDatagramSupport() override {
@@ -427,14 +423,22 @@ const char* WebTransportHttp3VersionString(
       return "draft-02";
     case quic::WebTransportHttp3Version::kDraft07:
       return "draft-07";
+    case quic::WebTransportHttp3Version::kDraft17:
+      return "draft-17";
   }
 }
 
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+//
+// LINT.IfChange(NegotiatedWebTransportVersion)
 enum class NegotiatedWebTransportVersion {
   kDraft02 = 0,
   kDraft07 = 1,
-  kMaxValue = kDraft07,
+  kDraft17 = 2,
+  kMaxValue = kDraft17,
 };
+// LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:NegotiatedWebTransportVersion)
 
 void RecordNegotiatedWebTransportVersion(
     quic::WebTransportHttp3Version version) {
@@ -445,6 +449,9 @@ void RecordNegotiatedWebTransportVersion(
       break;
     case quic::WebTransportHttp3Version::kDraft07:
       negotiated = NegotiatedWebTransportVersion::kDraft07;
+      break;
+    case quic::WebTransportHttp3Version::kDraft17:
+      negotiated = NegotiatedWebTransportVersion::kDraft17;
       break;
   }
   base::UmaHistogramEnumeration(
@@ -463,7 +470,13 @@ void AdjustSendAlgorithm(quic::QuicConnection& connection,
   // Otherwise, apply the per-connection hint from the application.
   switch (hint) {
     case WebTransportParameters::CongestionControlHint::kDefault:
-      // Keep the default algorithm (Cubic); no change needed.
+      // Keep the default algorithm (Cubic or Prague-Cubic).
+      if (base::FeatureList::IsEnabled(features::kQuicDefaultPragueCubic) &&
+          connection.sent_packet_manager()
+                  .GetSendAlgorithm()
+                  ->GetCongestionControlType() == quic::kCubicBytes) {
+        connection.sent_packet_manager().SetSendAlgorithm(quic::kPragueCubic);
+      }
       break;
     case WebTransportParameters::CongestionControlHint::kThroughput:
       // BBRv2 provides improved bandwidth estimation and better coexistence
@@ -846,6 +859,9 @@ void DedicatedWebTransportHttp3Client::CreateConnection() {
       connection_id_generator_);
   connection_ = connection.get();
   connection->SetMaxPacketLength(quic_context_->params()->max_packet_length);
+  connection->set_keep_alive_ping_timeout(
+      quic::QuicTime::Delta::FromMicroseconds(
+          quic_context_->params()->ping_timeout.InMicroseconds()));
 
   // Configure initial stream limits before constructing `session_` so that
   // `QuicSession` adds `kHttp3StaticUnidirectionalStreamCount` for HTTP/3

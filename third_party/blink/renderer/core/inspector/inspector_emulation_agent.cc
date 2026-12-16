@@ -4,7 +4,7 @@
 
 #include "third_party/blink/renderer/core/inspector/inspector_emulation_agent.h"
 
-#include <cmath>
+#include <optional>
 
 #include "base/feature_list.h"
 #include "third_party/blink/public/common/buildflags.h"
@@ -19,12 +19,14 @@
 #include "third_party/blink/renderer/core/css/vision_deficiency.h"
 #include "third_party/blink/renderer/core/exported/web_view_impl.h"
 #include "third_party/blink/renderer/core/frame/browser_controls.h"
+#include "third_party/blink/renderer/core/frame/display_cutout_client_impl.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
 #include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/inspector/dev_tools_emulator.h"
+#include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
 #include "third_party/blink/renderer/core/inspector/locale_controller.h"
 #include "third_party/blink/renderer/core/inspector/protocol/dom.h"
 #include "third_party/blink/renderer/core/inspector/protocol/emulation.h"
@@ -91,50 +93,6 @@ void ApplySafeAreaInsetOverride(
   }
 }
 
-constexpr double kMaxVirtualKeyboardGeometryValue = 10'000'000;
-
-protocol::Response ParseVirtualKeyboardRect(protocol::DOM::Rect* keyboard_rect,
-                                            gfx::Rect* parsed_rect) {
-  if (!keyboard_rect) {
-    *parsed_rect = gfx::Rect();
-    return protocol::Response::Success();
-  }
-
-  const double x = keyboard_rect->getX();
-  const double y = keyboard_rect->getY();
-  const double width = keyboard_rect->getWidth();
-  const double height = keyboard_rect->getHeight();
-  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) ||
-      !std::isfinite(height) || x < 0 || y < 0 || width < 0 || height < 0 ||
-      x + width > kMaxVirtualKeyboardGeometryValue ||
-      y + height > kMaxVirtualKeyboardGeometryValue) {
-    return protocol::Response::InvalidParams(
-        "Virtual keyboard geometry must contain finite, non-negative values "
-        "within 10000000 CSS pixels");
-  }
-
-  *parsed_rect = gfx::Rect(static_cast<int>(std::lround(x)),
-                           static_cast<int>(std::lround(y)),
-                           static_cast<int>(std::lround(width)),
-                           static_cast<int>(std::lround(height)));
-  return protocol::Response::Success();
-}
-
-void ApplyVirtualKeyboardGeometryOverride(LocalFrame* frame,
-                                          const gfx::Rect& rect) {
-  if (!frame) {
-    return;
-  }
-
-  // Setting the geometry invalidates styles that use keyboard-inset-*.
-  // Do not force a lifecycle update here because a protocol command can arrive
-  // while the inspector frame overlay is painting.
-  frame->SetVirtualKeyboardOverlayGeometry(rect);
-  if (LocalFrameView* view = frame->LocalFrameRoot().View()) {
-    view->ScheduleAnimation();
-  }
-}
-
 perfetto::NamedTrack GetTracingTrack(InspectorEmulationAgent* ptr) {
   return perfetto::NamedTrack::FromPointer("blink::InspectorEmulationAgent",
                                            ptr);
@@ -187,9 +145,6 @@ InspectorEmulationAgent::InspectorEmulationAgent(
       automation_override_(&agent_state_, /*default_value=*/false),
       safe_area_insets_override_(&agent_state_,
                                  /*default_value=*/std::vector<uint8_t>()),
-      virtual_keyboard_geometry_override_(
-          &agent_state_,
-          /*default_value=*/std::vector<uint8_t>()),
       small_viewport_height_difference_override_(&agent_state_,
                                                  /*default_value=*/0.0) {}
 
@@ -271,17 +226,6 @@ void InspectorEmulationAgent::Restore() {
   if (status_or_insets.ok()) {
     setSafeAreaInsetsOverride(std::move(status_or_insets).value());
   }
-  auto status_or_keyboard_rect =
-      protocol::DOM::Rect::ReadFrom(virtual_keyboard_geometry_override_.Get());
-  if (status_or_keyboard_rect.ok()) {
-    gfx::Rect keyboard_rect;
-    if (ParseVirtualKeyboardRect(status_or_keyboard_rect.value().get(),
-                                 &keyboard_rect)
-            .IsSuccess()) {
-      ApplyVirtualKeyboardGeometryOverride(web_local_frame_->GetFrame(),
-                                           keyboard_rect);
-    }
-  }
   if (double difference = small_viewport_height_difference_override_.Get()) {
     web_local_frame_->FrameWidgetImpl()->SetBrowserControlsTopHeightOverride(
         difference);
@@ -354,9 +298,6 @@ protocol::Response InspectorEmulationAgent::disable() {
   }
   timezone_override_.reset();
   setDefaultBackgroundColorOverride(nullptr);
-  if (!virtual_keyboard_geometry_override_.Get().empty()) {
-    setVirtualKeyboardGeometryOverride(nullptr);
-  }
   disabled_image_types_.Clear();
   return protocol::Response::Success();
 }
@@ -366,18 +307,6 @@ void InspectorEmulationAgent::DidCommitLoadForLocalFrame(LocalFrame* frame) {
       safe_area_insets_override_.Get());
   if (status_or_insets.ok()) {
     ApplySafeAreaInsetOverride(frame, *std::move(status_or_insets).value());
-  }
-  if (frame == web_local_frame_->GetFrame()) {
-    auto status_or_keyboard_rect = protocol::DOM::Rect::ReadFrom(
-        virtual_keyboard_geometry_override_.Get());
-    if (status_or_keyboard_rect.ok()) {
-      gfx::Rect keyboard_rect;
-      if (ParseVirtualKeyboardRect(status_or_keyboard_rect.value().get(),
-                                   &keyboard_rect)
-              .IsSuccess()) {
-        ApplyVirtualKeyboardGeometryOverride(frame, keyboard_rect);
-      }
-    }
   }
 }
 
@@ -394,6 +323,12 @@ protocol::Response InspectorEmulationAgent::setPageScaleFactor(
   protocol::Response response = AssertPage();
   if (!response.IsSuccess())
     return response;
+  // The page scale factor lives on the main frame, which is not this frame for
+  // subframes and is remote in the renderer of an out-of-process iframe.
+  if (web_local_frame_ != GetWebViewImpl()->MainFrameImpl()) {
+    return protocol::Response::ServerError(
+        "Operation is only supported for the main frame");
+  }
   GetWebViewImpl()->SetPageScaleFactor(static_cast<float>(page_scale_factor));
   return response;
 }
@@ -406,6 +341,15 @@ protocol::Response InspectorEmulationAgent::setScriptExecutionDisabled(
   if (script_execution_disabled_.Get() == value)
     return response;
   script_execution_disabled_.Set(value);
+  std::optional<Page::ScopedDeferMediaQueryInvalidation> defer_scope;
+  if (InspectorTaskRunner::IsInterruptingOnCurrentThread()) {
+    // Defer `kMediaQuery` settings invalidation while executing inside a V8 API
+    // interrupt so `SetScriptEnabled()` updates `Settings::script_enabled_`
+    // synchronously (keeping subsequent script execution blocked immediately)
+    // without mutating `StyleEngine` or inspector state mid-recalc or during an
+    // active-stylesheet update.
+    defer_scope.emplace(*GetWebViewImpl()->GetPage());
+  }
   GetWebViewImpl()->GetDevToolsEmulator()->SetScriptExecutionDisabled(value);
   return response;
 }
@@ -632,6 +576,11 @@ protocol::Response InspectorEmulationAgent::setVirtualTimePolicy(
     std::optional<int> max_virtual_time_task_starvation_count,
     std::optional<double> initial_virtual_time,
     double* virtual_time_ticks_base_ms) {
+  // `Restore()` expects the stored budget to be non-negative.
+  if (virtual_time_budget_ms.value_or(0) < 0) {
+    return protocol::Response::InvalidParams("budget must be non-negative");
+  }
+
   VirtualTimeController::VirtualTimePolicy scheduler_policy =
       VirtualTimeController::VirtualTimePolicy::kPause;
   if (protocol::Emulation::VirtualTimePolicyEnum::Advance == policy) {
@@ -749,6 +698,16 @@ void InspectorEmulationAgent::PrepareRequest(DocumentLoader* loader,
   request.SetCacheMode(mojom::blink::FetchCacheMode::kBypassCache);
 }
 
+void InspectorEmulationAgent::ShouldUpgradeResourceRequestForLoader(
+    bool* should_upgrade) const {
+  if (!accept_language_override_.Get().empty() ||
+      !disabled_image_types_.IsEmpty() ||
+      data_saver_override_.Get() != DataSaverOverride::Unset ||
+      ua_metadata_override_.has_value()) {
+    *should_upgrade = true;
+  }
+}
+
 protocol::Response InspectorEmulationAgent::setNavigatorOverrides(
     const String& platform) {
   protocol::Response response = AssertPage();
@@ -819,40 +778,16 @@ protocol::Response InspectorEmulationAgent::setSafeAreaInsetsOverride(
         widget->UpdateLifecycle(WebLifecycleUpdate::kAll,
                                 DocumentUpdateReason::kInspector);
       }
+
+      // Occlusion heuristic needs a fresh layout.
+      const int top = static_cast<int>(insets->getTop(0));
+      if (top > 0) {
+        DisplayCutoutClientImpl::MaybeReportMissingSafeAreaInsetTopIssue(
+            local_frame, gfx::Insets().set_top(top),
+            DisplayCutoutClientImpl::SafeAreaSource::kEmulation);
+      }
     }
   }
-  return protocol::Response::Success();
-}
-
-protocol::Response InspectorEmulationAgent::setVirtualKeyboardGeometryOverride(
-    std::unique_ptr<protocol::DOM::Rect> keyboard_rect) {
-  protocol::Response response = AssertPage();
-  if (!response.IsSuccess()) {
-    return response;
-  }
-
-  gfx::Rect parsed_rect;
-  response = ParseVirtualKeyboardRect(keyboard_rect.get(), &parsed_rect);
-  if (!response.IsSuccess()) {
-    return response;
-  }
-
-  if (keyboard_rect) {
-    InnerEnable();
-    std::vector<uint8_t> serialized_rect = keyboard_rect->Serialize();
-    if (virtual_keyboard_geometry_override_.Get() == serialized_rect) {
-      return protocol::Response::Success();
-    }
-    virtual_keyboard_geometry_override_.Set(std::move(serialized_rect));
-  } else {
-    if (virtual_keyboard_geometry_override_.Get().empty()) {
-      return protocol::Response::Success();
-    }
-    virtual_keyboard_geometry_override_.Clear();
-  }
-
-  ApplyVirtualKeyboardGeometryOverride(web_local_frame_->GetFrame(),
-                                       parsed_rect);
   return protocol::Response::Success();
 }
 
@@ -1049,10 +984,6 @@ protocol::Response InspectorEmulationAgent::setUserAgentOverride(
 
 protocol::Response InspectorEmulationAgent::setLocaleOverride(
     std::optional<String> maybe_locale) {
-  if (!IsTrustedClient()) {
-    return protocol::Response::ServerError(
-        "Locale override is only available to trusted clients");
-  }
   String locale = maybe_locale.value_or(String());
   String error = LocaleController::instance().SetLocaleOverride(
       locale, locale_override_.Get().empty());
@@ -1064,10 +995,6 @@ protocol::Response InspectorEmulationAgent::setLocaleOverride(
 
 protocol::Response InspectorEmulationAgent::setTimezoneOverride(
     const String& timezone_id) {
-  if (!IsTrustedClient()) {
-    return protocol::Response::ServerError(
-        "Timezone override is only available to trusted clients");
-  }
   if (timezone_id.empty()) {
     timezone_override_.reset();
   } else {
@@ -1237,6 +1164,11 @@ protocol::Response InspectorEmulationAgent::setAutomationOverride(
 protocol::Response
 InspectorEmulationAgent::setSmallViewportHeightDifferenceOverride(
     int difference) {
+  // The browser rejects negative browser controls heights.
+  if (difference < 0) {
+    return protocol::Response::InvalidParams("difference must be non-negative");
+  }
+
   protocol::Response response = AssertPage();
   if (!response.IsSuccess()) {
     return response;

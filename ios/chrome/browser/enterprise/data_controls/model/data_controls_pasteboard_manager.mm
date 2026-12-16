@@ -14,12 +14,14 @@
 #import "base/not_fatal_until.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/task/thread_pool.h"
+#import "base/time/time.h"
 #import "components/enterprise/connectors/core/cloud_content_scanning/binary_upload_service.h"
 #import "components/open_from_clipboard/clipboard_async_wrapper_ios.h"
 #import "components/strings/grit/components_strings.h"
 #import "ios/chrome/browser/enterprise/data_controls/model/data_controls_pasteboard_manager_observer.h"
 #import "ios/chrome/browser/enterprise/data_controls/model/pasteboard_observer.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
+#import "ios/chrome/browser/shared/model/pasteboard/pasteboard_writer.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/profile_manager_ios.h"
 #import "ios/web/public/thread/web_thread.h"
@@ -27,23 +29,9 @@
 
 namespace {
 
-void WriteItemsToPasteboard(NSArray<NSDictionary<NSString*, id>*>* items,
-                            UIPasteboard* pasteboard) {
-  CHECK(items);
-  CHECK(pasteboard);
-
-  // Make the items expire after some time. Fallback for the case where the web
-  // page tries to paste the items but never do it.
-  NSDate* now = [NSDate date];
-  NSTimeInterval expiration_in_seconds = 10.0;
-  NSDate* expiration_date =
-      [now dateByAddingTimeInterval:expiration_in_seconds];
-  [pasteboard setItems:items
-               options:@{
-                 UIPasteboardOptionLocalOnly : @YES,
-                 UIPasteboardOptionExpirationDate : expiration_date
-               }];
-}
+// Expiration applied when temporarily restoring protected items for an allowed
+// paste, as a fallback in case the page never completes the paste.
+constexpr base::TimeDelta kRestoredItemsExpiration = base::Seconds(10);
 
 void ReplacePasteboardItemsWithPlaceholder(UIPasteboard* pasteboard) {
   pasteboard.string = l10n_util::GetNSString(
@@ -165,19 +153,27 @@ DataControlsPasteboardManager* DataControlsPasteboardManager::GetInstance() {
   return instance.get();
 }
 
-DataControlsPasteboardManager::DataControlsPasteboardManager() {
-  Initialize();
-}
+DataControlsPasteboardManager::DataControlsPasteboardManager() = default;
 
 DataControlsPasteboardManager::~DataControlsPasteboardManager() = default;
 
-void DataControlsPasteboardManager::Initialize() {
-  pasteboard_state_ = {};
-  stage_ = Stage::kUnknownSource;
-  pasteboard_observer_ = [[PasteboardObserver alloc]
-      initWithCallback:base::BindRepeating(
-                           &DataControlsPasteboardManager::OnPasteboardChanged,
-                           base::Unretained(this))];
+void DataControlsPasteboardManager::StartObservingIfNeeded() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!pasteboard_observer_) {
+    pasteboard_observer_ = [[PasteboardObserver alloc]
+        initWithCallback:base::BindRepeating(&DataControlsPasteboardManager::
+                                                 OnPasteboardChanged,
+                                             base::Unretained(this))];
+  }
+}
+
+void DataControlsPasteboardManager::StopObservingIfIdle() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (observers_.empty() && stage_ == Stage::kUnknownSource) {
+    [pasteboard_observer_ stopObserving];
+    pasteboard_observer_ = nil;
+    DETACH_FROM_SEQUENCE(sequence_checker_);
+  }
 }
 
 void DataControlsPasteboardManager::SetNextPasteboardItemsSource(
@@ -192,6 +188,7 @@ void DataControlsPasteboardManager::SetNextPasteboardItemsSource(
   pasteboard_state_ = {std::move(source_url),
                        source_profile->GetOriginalProfile()->GetProfileName(),
                        source_profile->IsOffTheRecord(), os_clipboard_allowed};
+  StartObservingIfNeeded();
 }
 
 PasteboardSource
@@ -216,6 +213,7 @@ DataControlsPasteboardManager::GetCurrentPasteboardItemsSource() {
   // Invalidate source if the profile is gone.
   pasteboard_state_ = {};
   stage_ = Stage::kUnknownSource;
+  StopObservingIfIdle();
 
   return PasteboardSource();
 }
@@ -237,7 +235,11 @@ void DataControlsPasteboardManager::RestoreItemsToGeneralPasteboardIfNeeded(
                                 UIPasteboard* pasteboard) {
                                if (manager->stage_ == Stage::kKnownSource) {
                                  manager->stage_ = Stage::kReplacingItems;
-                                 WriteItemsToPasteboard(items, pasteboard);
+                                 WriteItemsToPasteboard(
+                                     items,
+                                     {.local_only = true,
+                                      .expiration = kRestoredItemsExpiration},
+                                     pasteboard);
                                }
                              },
                              base::Unretained(this), pasteboard_state_.items)
@@ -280,6 +282,8 @@ void DataControlsPasteboardManager::OnPasteboardChanged(
   for (auto& observer : observers_) {
     observer.OnPasteboardContentChanged();
   }
+
+  StopObservingIfIdle();
 }
 
 void DataControlsPasteboardManager::
@@ -314,16 +318,22 @@ void DataControlsPasteboardManager::AddObserver(
     DataControlsPasteboardManagerObserver* observer) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   observers_.AddObserver(observer);
+  StartObservingIfNeeded();
 }
 
 void DataControlsPasteboardManager::RemoveObserver(
     DataControlsPasteboardManagerObserver* observer) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   observers_.RemoveObserver(observer);
+  StopObservingIfIdle();
 }
 
 void DataControlsPasteboardManager::ResetForTesting() {
-  Initialize();
+  pasteboard_state_ = {};
+  stage_ = Stage::kUnknownSource;
+  [pasteboard_observer_ stopObserving];
+  pasteboard_observer_ = nil;
+  DETACH_FROM_SEQUENCE(sequence_checker_);
 }
 
 }  // namespace data_controls

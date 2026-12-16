@@ -21,10 +21,12 @@ component("interaction") {
     "safe_castable.h",
   ]
 
-  public_deps = [ "//ui/base/identifier" ]
+  public_deps = [
+    "//base",
+    "//ui/base/identifier",
+  ]
 
   deps = [
-    "//base",
     "//ui/gfx:native_ui_types",
     "//ui/gfx/geometry",
   ]
@@ -39,6 +41,17 @@ component("interaction") {
     "interaction_sequence.cc",
     "safe_castable.cc",
   ]
+
+  if (is_android) {
+    public += [
+      "element_tracker_android.h",
+      "tracked_element_android.h",
+    ]
+    sources += [
+      "element_tracker_android.cc",
+      "tracked_element_android.cc",
+    ]
+  }
 
   if (is_mac) {
     public += [ "element_tracker_mac.h" ]
@@ -69,6 +82,13 @@ static_library("test_support") {
     "polling_state_observer.h",
     "state_observer.h",
   ]
+
+  if (is_android) {
+    sources += [
+      "element_tracker_android_test_proxy.cc",
+      "element_tracker_android_test_proxy.h",
+    ]
+  }
 
   if (is_mac) {
     sources += [
@@ -117,6 +137,10 @@ source_set("unit_tests") {
     "interactive_test_unittest.cc",
     "safe_castable_unittest.cc",
   ]
+
+  if (is_android) {
+    sources += [ "element_tracker_android_unittest.cc" ]
+  }
 
   if (is_mac) {
     sources += [ "element_tracker_mac_unittest.mm" ]

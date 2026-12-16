@@ -8,6 +8,8 @@ import android.util.SparseArray;
 
 import org.chromium.build.annotations.NullMarked;
 
+import java.util.List;
+
 /** A map associating a tab id to an {@link AsyncTabParams}. */
 @NullMarked
 public interface AsyncTabParamsManager {
@@ -42,4 +44,13 @@ public interface AsyncTabParamsManager {
 
     /** Retrieves and removes the {@link AsyncTabParams} for the given tab ID. */
     AsyncTabParams remove(int tabId);
+
+    /**
+     * Removes every {@link AsyncTabParams} parked for the activity recreation with the given token.
+     * Does nothing for {@link AsyncTabParams#NO_RECREATION_TOKEN}. The caller owns the removed
+     * params and is responsible for destroying them.
+     *
+     * @return The removed params.
+     */
+    List<AsyncTabParams> removeParamsForRecreation(long recreationToken);
 }

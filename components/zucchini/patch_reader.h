@@ -88,6 +88,7 @@ class EquivalenceSource {
  public:
   EquivalenceSource();
   EquivalenceSource(const EquivalenceSource&);
+  EquivalenceSource& operator=(const EquivalenceSource&);
   ~EquivalenceSource();
 
   // Core functions.
@@ -116,6 +117,7 @@ class ExtraDataSource {
  public:
   ExtraDataSource();
   ExtraDataSource(const ExtraDataSource&);
+  ExtraDataSource& operator=(const ExtraDataSource&);
   ~ExtraDataSource();
 
   // Core functions.
@@ -136,6 +138,7 @@ class RawDeltaSource {
  public:
   RawDeltaSource();
   RawDeltaSource(const RawDeltaSource&);
+  RawDeltaSource& operator=(const RawDeltaSource&);
   ~RawDeltaSource();
 
   // Core functions.
@@ -161,6 +164,7 @@ class ReferenceDeltaSource {
  public:
   ReferenceDeltaSource();
   ReferenceDeltaSource(const ReferenceDeltaSource&);
+  ReferenceDeltaSource& operator=(const ReferenceDeltaSource&);
   ~ReferenceDeltaSource();
 
   // Core functions.
@@ -180,6 +184,7 @@ class TargetSource {
  public:
   TargetSource();
   TargetSource(const TargetSource&);
+  TargetSource& operator=(const TargetSource&);
   ~TargetSource();
 
   // Core functions.
@@ -205,7 +210,8 @@ class TargetSource {
 class PatchElementReader {
  public:
   PatchElementReader();
-  PatchElementReader(PatchElementReader&&);
+  PatchElementReader(PatchElementReader&&) noexcept;
+  PatchElementReader& operator=(PatchElementReader&&) noexcept;
   ~PatchElementReader();
 
   // If data read from |source| is well-formed, initialize cached sources to
@@ -258,7 +264,8 @@ class EnsemblePatchReader {
   static std::optional<EnsemblePatchReader> Create(ConstBufferView buffer);
 
   EnsemblePatchReader();
-  EnsemblePatchReader(EnsemblePatchReader&&);
+  EnsemblePatchReader(EnsemblePatchReader&&) noexcept;
+  EnsemblePatchReader& operator=(EnsemblePatchReader&&) noexcept;
   ~EnsemblePatchReader();
 
   // If data read from |source| is well-formed, initialize internal state to

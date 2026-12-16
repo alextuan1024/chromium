@@ -328,7 +328,7 @@ class GestureScrollInProgressChangeWaiter : public TestControllerObserver {
 
 class TopControlsSlideControllerTest : public InProcessBrowserTest {
  public:
-  TopControlsSlideControllerTest() = default;
+  TopControlsSlideControllerTest() { set_exit_when_last_browser_closes(false); }
 
   TopControlsSlideControllerTest(const TopControlsSlideControllerTest&) =
       delete;
@@ -372,6 +372,13 @@ class TopControlsSlideControllerTest : public InProcessBrowserTest {
 
     InjectTestController();
   }
+
+  void TearDownOnMainThread() override {
+    ResetTestController();
+    InProcessBrowserTest::TearDownOnMainThread();
+  }
+
+  void ResetTestController() { test_controller_ = nullptr; }
 
   void InjectTestController() {
     browser_view()->top_controls_slide_controller_ = CreateTestController(
@@ -573,19 +580,20 @@ class TopControlsSlideControllerTest : public InProcessBrowserTest {
     return std::move(controller);
   }
 
-  raw_ptr<TestController, DanglingUntriaged> test_controller_ =
-      nullptr;  // Not owned.
+  raw_ptr<TestController> test_controller_ = nullptr;  // Not owned.
 };
 
 namespace {
 
 IN_PROC_BROWSER_TEST_F(TopControlsSlideControllerTest, DisabledForHostedApps) {
-  browser()->GetWindow()->Close();
+  Profile* profile = browser()->GetProfile();
+  ResetTestController();
+  CloseBrowserSynchronously(browser());
 
   // Open a new app window.
   BrowserWindowCreateParams params = BrowserWindowCreateParams::CreateForApp(
-      "test_browser_app", /*trusted_source=*/true, gfx::Rect(),
-      browser()->GetProfile(), /*user_gesture=*/true);
+      "test_browser_app", /*trusted_source=*/true, gfx::Rect(), profile,
+      /*user_gesture=*/true);
   params.initial_show_state = ui::mojom::WindowShowState::kDefault;
   BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
   AddBlankTabAndShow(browser);

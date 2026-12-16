@@ -4,6 +4,8 @@
 
 #include "third_party/blink/renderer/core/typed_arrays/dom_array_buffer_util.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
 #include "base/check.h"

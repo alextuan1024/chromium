@@ -32,9 +32,9 @@
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"  // nogncheck https://crbug.com/40279225
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"  // nogncheck https://crbug.com/40279225
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/web_applications/navigation_capturing_process.h"  // nogncheck https://crbug.com/377760841
 #include "chrome/browser/web_applications/chromeos_web_app_experiments.h"
-#include "chrome/browser/web_applications/link_capturing_features.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_tab_helper.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
@@ -52,7 +52,6 @@
 #include "content/public/browser/frame_type.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
-#include "content/public/common/content_features.h"
 #include "net/base/schemeful_site.h"
 #include "services/network/public/mojom/referrer_policy.mojom-shared.h"
 #include "third_party/blink/public/mojom/loader/referrer.mojom.h"
@@ -340,10 +339,6 @@ bool ShouldThrottleCaptureNavigation(
 // static
 bool ChromeOsReimplNavigationCapturingThrottle::MaybeCreateAndAdd(
     content::NavigationThrottleRegistry& registry) {
-  if (!base::FeatureList::IsEnabled(::features::kPwaNavigationCapturing)) {
-    return false;
-  }
-
   auto& handle = registry.GetNavigationHandle();
   content::WebContents* contents = handle.GetWebContents();
   Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
@@ -450,6 +445,21 @@ ThrottleCheckResult ChromeOsReimplNavigationCapturingThrottle::HandleRequest() {
   // Exclude #ref navigations, pushState/replaceState, etc. This doesn't exclude
   // target="_self".
   if (handle->IsSameDocument()) {
+    return content::NavigationThrottle::PROCEED;
+  }
+
+  // Do not move a navigation out of a frame that inherits sandbox flags, for
+  // example a popup from a sandboxed iframe. An app launch would load the URL
+  // in an unsandboxed app container and close the sandboxed contents.
+  // `NavigationCapturingProcess` does not capture these navigations either.
+  if (web_app::HasInheritedSandboxFlags(*handle)) {
+    return content::NavigationThrottle::PROCEED;
+  }
+
+  // Do not launch an app window via link capturing while any browser is
+  // blocked by locked state. `NavigationCapturingProcess` does not capture
+  // these navigations either.
+  if (IsAnyBrowserNavigationBlockedByLockedState()) {
     return content::NavigationThrottle::PROCEED;
   }
 

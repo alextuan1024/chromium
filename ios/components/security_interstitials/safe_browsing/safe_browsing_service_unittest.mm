@@ -14,6 +14,7 @@
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
+#import "base/values.h"
 #import "components/content_settings/core/browser/host_content_settings_map.h"
 #import "components/prefs/pref_service.h"
 #import "components/prefs/testing_pref_service.h"
@@ -229,6 +230,21 @@ class TestRealtimeUrlLookupService
  private:
   bool can_check_safe_browsing_db_ = true;
   bool can_check_hc_allow_list_ = true;
+};
+
+class DummyDatabaseManagerClient
+    : public safe_browsing::SafeBrowsingDatabaseManager::Client {
+ public:
+  DummyDatabaseManagerClient()
+      : safe_browsing::SafeBrowsingDatabaseManager::Client(
+            GetPassKeyForTesting()) {}
+
+  ~DummyDatabaseManagerClient() override = default;
+
+  base::WeakPtr<safe_browsing::V5GetHashProtocolManager>
+  GetV5GetHashProtocolManager() override {
+    return nullptr;
+  }
 };
 
 }  // namespace
@@ -563,6 +579,94 @@ TEST_P(SafeBrowsingServiceTest, SafeAndUnsafePagesWithAsyncChecker) {
   client.CheckUrlWithAsyncChecker(unsafe_url);
   EXPECT_FALSE(client.result_pending());
   EXPECT_FALSE(client.url_is_unsafe());
+}
+
+// Tests that URLs belonging to domains configured in the
+// `SafeBrowsingAllowlistDomains` pref bypass Safe Browsing checks across sync
+// and async checkers.
+TEST_P(SafeBrowsingServiceTest, AllowlistDomainsBypassesChecks) {
+  // Check a safe URL first to wait for the background database initialization
+  // to complete before calling `MarkUrlAsMalware()`.
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrl(GURL(kSafePage));
+    client.WaitForResult();
+    ASSERT_FALSE(client.url_is_unsafe());
+  }
+
+  GURL unsafe_url = GURL(kMalwarePage);
+  MarkUrlAsMalware(unsafe_url);
+
+  // Without allowlist, unsafe URL is flagged.
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrl(unsafe_url);
+    ASSERT_TRUE(client.result_pending());
+    client.WaitForResult();
+    ASSERT_FALSE(client.result_pending());
+    ASSERT_TRUE(client.url_is_unsafe());
+  }
+
+  // Set allowlist pref to include the host of `unsafe_url`.
+  pref_service_.SetList(prefs::kSafeBrowsingAllowlistDomains,
+                        base::ListValue().Append(unsafe_url.host()));
+
+  // `CheckUrl()` should now skip the check for the allowlisted domain.
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrl(unsafe_url);
+    EXPECT_FALSE(client.result_pending());
+    EXPECT_FALSE(client.url_is_unsafe());
+    EXPECT_EQ(safe_browsing::SafeBrowsingUrlCheckerImpl::PerformedCheck::
+                  kCheckSkipped,
+              client.performed_check());
+  }
+
+  // `CheckUrlWithSyncChecker()` should also skip the check.
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrlWithSyncChecker(unsafe_url);
+    EXPECT_FALSE(client.result_pending());
+    EXPECT_FALSE(client.url_is_unsafe());
+    EXPECT_EQ(safe_browsing::SafeBrowsingUrlCheckerImpl::PerformedCheck::
+                  kCheckSkipped,
+              client.performed_check());
+  }
+
+  // `CheckUrlWithAsyncChecker()` should also skip the check.
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrlWithAsyncChecker(unsafe_url);
+    EXPECT_FALSE(client.result_pending());
+    EXPECT_FALSE(client.url_is_unsafe());
+    EXPECT_EQ(safe_browsing::SafeBrowsingUrlCheckerImpl::PerformedCheck::
+                  kCheckSkipped,
+              client.performed_check());
+  }
+
+  // Clearing the allowlist pref should reinstate unsafe URL flagging.
+  pref_service_.SetList(prefs::kSafeBrowsingAllowlistDomains,
+                        base::ListValue());
+  {
+    TestUrlCheckerClient client(safe_browsing_service_.get(),
+                                browser_state_.get(),
+                                safe_browsing_client_.get());
+    client.CheckUrl(unsafe_url);
+    EXPECT_TRUE(client.result_pending());
+    client.WaitForResult();
+    EXPECT_FALSE(client.result_pending());
+    EXPECT_TRUE(client.url_is_unsafe());
+  }
 }
 
 // Verifies that safe and unsafe URLs are identified correctly when real-time
@@ -1117,6 +1221,70 @@ TEST_P(SafeBrowsingServiceTest, TestShouldCreateAsyncChecker) {
       &web_state_, safe_browsing_client_.get()));
 
   safe_browsing_service_->ShutDown();
+}
+
+// Verifies that SafeBrowsingService stays enabled while at least one browser
+// state remains, disables the database while keeping its network context and
+// cookie store usable after the last browser state is destroyed, and
+// transitions the database manager into its shutdown state on ShutDown().
+TEST_P(SafeBrowsingServiceTest, OnBrowserStateDestroyedBeforeShutDown) {
+  scoped_refptr<safe_browsing::SafeBrowsingDatabaseManager> db_manager =
+      safe_browsing_service_->GetDatabaseManager();
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return db_manager->IsDatabaseReady(); }));
+
+  auto second_prefs =
+      std::make_unique<sync_preferences::TestingPrefServiceSyncable>();
+  safe_browsing::RegisterProfilePrefs(second_prefs->registry());
+  second_prefs->SetBoolean(prefs::kSafeBrowsingEnabled, true);
+  safe_browsing_service_->OnBrowserStateCreated(second_prefs.get(), nullptr);
+
+  // Destroying one browser state keeps Safe Browsing enabled for the remaining
+  // browser state.
+  safe_browsing_service_->OnBrowserStateDestroyed(second_prefs.get());
+  second_prefs.reset();
+  EXPECT_TRUE(db_manager->IsDatabaseReady());
+
+  // Destroying the last browser state disables the database (and iterates
+  // `pref_change_registrars_`), while keeping the network context and cookie
+  // store usable until ShutDown().
+  safe_browsing_service_->OnBrowserStateDestroyed(&pref_service_);
+  EXPECT_FALSE(db_manager->IsDatabaseReady());
+  EXPECT_TRUE(safe_browsing_service_->GetNetworkContext());
+
+  base::RunLoop clear_cookies_run_loop;
+  safe_browsing_service_->ClearCookies(
+      net::CookieDeletionInfo::TimeRange(base::Time(), base::Time::Max()),
+      clear_cookies_run_loop.QuitClosure());
+  clear_cookies_run_loop.Run();
+
+  safe_browsing_service_->ShutDown();
+  task_environment_.RunUntilIdle();
+
+  // ShutDown() must still mark the database manager as shut down even though
+  // Safe Browsing was already disabled.
+  DummyDatabaseManagerClient dummy_client;
+  db_manager->CancelCheck(&dummy_client);
+}
+
+// Verifies that OnBrowserStateDestroyed() is a safe no-op after ShutDown() and
+// that ShutDown() detaches preference observers.
+TEST_P(SafeBrowsingServiceTest, OnBrowserStateDestroyedAfterShutDown) {
+  scoped_refptr<safe_browsing::SafeBrowsingDatabaseManager> db_manager =
+      safe_browsing_service_->GetDatabaseManager();
+  ASSERT_TRUE(
+      base::test::RunUntil([&] { return db_manager->IsDatabaseReady(); }));
+
+  safe_browsing_service_->ShutDown();
+  EXPECT_FALSE(db_manager->IsDatabaseReady());
+
+  // Pref changes and late browser-state teardown after ShutDown() must not
+  // crash or re-enable Safe Browsing.
+  pref_service_.SetBoolean(prefs::kSafeBrowsingEnabled, false);
+  pref_service_.SetBoolean(prefs::kSafeBrowsingEnabled, true);
+  safe_browsing_service_->OnBrowserStateDestroyed(&pref_service_);
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(db_manager->IsDatabaseReady());
 }
 
 INSTANTIATE_TEST_SUITE_P(All, SafeBrowsingServiceTest, ::testing::Bool());

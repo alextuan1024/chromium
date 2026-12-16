@@ -10,13 +10,16 @@
 #include <optional>
 #include <vector>
 
+#include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/types/optional_ref.h"
+#include "components/trusted_vault/trusted_vault_key_and_version.h"
 #include "components/webauthn/core/browser/device_authorization/device_authorization_types.h"
 #include "components/webauthn/core/browser/passkey_model.h"
 #include "device/fido/attestation_object.h"
 #include "device/fido/authenticator_data.h"
 #include "device/fido/prf_input.h"
+#include "device/fido/public/fido_constants.h"
 
 namespace sync_pb {
 class WebauthnCredentialSpecifics;
@@ -50,7 +53,8 @@ inline constexpr size_t kHmacSecretSize = 32u;
 inline constexpr size_t kLargeBlobMaxCompressedSize = 2048u;
 
 // The maximum allowed uncompressed size (in bytes) of a large blob in GPM.
-inline constexpr size_t kLargeBlobMaxUncompressedSize = 1024u * 1024u;
+inline constexpr size_t kLargeBlobMaxUncompressedSize =
+    device::kMaxLargeBlobReadSize;
 
 // Extension output data for passkey creation and assertion.
 struct ExtensionOutputData {
@@ -114,13 +118,13 @@ bool IsPasskeyValid(const sync_pb::WebauthnCredentialSpecifics& passkey);
 // Credential Exchange Protocol).
 bool IsGpmPasskeyValid(const sync_pb::WebauthnCredentialSpecifics& passkey);
 
-// Generates a passkey for the given RP ID and user. `trusted_vault_key` must be
-// the security domain secret of the `hw_protected` domain.
-// `device_authorization_key` must have the most recent version. Returns a
-// passkey sync entity with the sealed `encrypted` or
-// `security_domain_encrypted` member set, and the unsealed private key. If
-// `extension_input_data` has PRF enabled, the hmac_secret will be created as
-// part of the sealed `encrypted` member. If PRF is enabled and
+// Generates a passkey for the given RP ID and user using `algorithm` (must be
+// `kEs256` or `kEs384`). `trusted_vault_key` must be the security domain secret
+// and version of the `hw_protected` domain. `device_authorization_key` must
+// have the most recent version. Returns a passkey sync entity with the sealed
+// `encrypted` or `security_domain_encrypted` member set, and the SPKI DER
+// public key. If `extension_input_data` has PRF enabled, the hmac_secret will
+// be created as part of the sealed `encrypted` member. If PRF is enabled and
 // `extension_output_data` is non null, `extension_output_data` will be written
 // to.
 // TODO(crbug.com/570578262): Pass `device_authorization_key` using
@@ -129,11 +133,11 @@ std::pair<sync_pb::WebauthnCredentialSpecifics, std::vector<uint8_t>>
 GeneratePasskeyAndEncryptSecrets(
     std::string_view rp_id,
     const PasskeyModel::UserEntity& user_entity,
-    base::span<const uint8_t> trusted_vault_key,
-    int32_t trusted_vault_key_version,
+    const trusted_vault::TrustedVaultKeyAndVersion& trusted_vault_key,
     base::optional_ref<const DeviceAuthorizationKey> device_authorization_key,
     const ExtensionInputData& extension_input_data,
-    ExtensionOutputData* extension_output_data);
+    ExtensionOutputData* extension_output_data,
+    device::CoseAlgorithmIdentifier algorithm);
 
 // Attempts to decrypt data from the `encrypted_data` field of `in` and
 // deserialize it into `out`. The return value indicates whether decryption and
@@ -149,16 +153,40 @@ bool DecryptWebauthnCredentialSpecificsData(
     const sync_pb::WebauthnCredentialSpecifics& in,
     sync_pb::WebauthnCredentialSpecifics_Encrypted* out);
 
+// Attempts to decrypt `in` into `out` (which must be non-null) using a matching
+// key from `trusted_vault_keys` (assumed to be ordered from oldest to newest).
+// If `in.has_key_version()` is `true` and `in.key_version() > 0`, only keys
+// matching `in.key_version()` are tried; otherwise keys are tried from newest
+// to oldest until decryption succeeds.
+bool DecryptWebauthnCredentialSpecificsData(
+    base::span<const trusted_vault::TrustedVaultKeyAndVersion>
+        trusted_vault_keys,
+    base::span<const uint8_t> device_authorization_key,
+    const sync_pb::WebauthnCredentialSpecifics& in,
+    sync_pb::WebauthnCredentialSpecifics_Encrypted* out);
+
+// Returns whether any matching key in `trusted_vault_keys` (assumed to be
+// ordered from oldest to newest) can decrypt the outer Trusted Vault encryption
+// layer of `specifics`, without requiring a device authorization key for
+// `security_domain_encrypted` passkeys. If `specifics.has_key_version()` is
+// `true` and `specifics.key_version() > 0`, only keys matching
+// `specifics.key_version()` are tried; otherwise keys are tried from newest to
+// oldest.
+bool HasValidTrustedVaultKeyForPasskey(
+    base::span<const trusted_vault::TrustedVaultKeyAndVersion>
+        trusted_vault_keys,
+    const sync_pb::WebauthnCredentialSpecifics& specifics);
+
 // Attempts to encrypt data from a `WebauthnCredentialSpecifics_Encrypted`
-// entity and writes it to the `encrypted_data` field of `out`, which must be
-// non-null. `trusted_vault_key` must be the security domain secret of the
-// `hw_protected` domain. `device_authorization_key` must have the most recent
-// version. The return value indicates whether serialization and encryption
-// succeeded.
+// entity and writes it to the `encrypted_data` and `key_version` fields of
+// `out`, which must be non-null. `trusted_vault_key` must be the security
+// domain secret and version of the `hw_protected` domain.
+// `device_authorization_key` must have the most recent version. The return
+// value indicates whether serialization and encryption succeeded.
 // TODO(crbug.com/570578262): Pass `device_authorization_key` using
 // `crypto::ProcessBound`.
 bool EncryptWebauthnCredentialSpecificsData(
-    base::span<const uint8_t> trusted_vault_key,
+    const trusted_vault::TrustedVaultKeyAndVersion& trusted_vault_key,
     base::optional_ref<const DeviceAuthorizationKey> device_authorization_key,
     const sync_pb::WebauthnCredentialSpecifics_Encrypted& in,
     sync_pb::WebauthnCredentialSpecifics* out);
@@ -195,6 +223,18 @@ std::optional<std::vector<uint8_t>> GenerateEcSignature(
 
 // Returns whether the provided algorithm is supported.
 bool IsSupportedAlgorithm(int32_t algorithm);
+
+// Returns the key in `keys` with the highest version, or `std::nullopt` if
+// `keys` is empty.
+base::optional_ref<const DeviceAuthorizationKey>
+FindLatestDeviceAuthorizationKey(
+    const DeviceAuthorizationKeys& keys LIFETIME_BOUND);
+
+// Returns the bytes of the key in `keys` with `version`, or `std::nullopt` if
+// there is no such key.
+std::optional<base::span<const uint8_t>> FindDeviceAuthorizationKeyWithVersion(
+    const DeviceAuthorizationKeys& keys LIFETIME_BOUND,
+    int32_t version);
 
 }  // namespace webauthn::passkey_model_utils
 

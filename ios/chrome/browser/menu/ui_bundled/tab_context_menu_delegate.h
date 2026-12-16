@@ -22,15 +22,19 @@ class WebStateID;
 }  // namespace web
 
 // Methods used to create context menu actions for tabs.
+// TODO(crbug.com/596874254): Split TabContextMenuDelegate into focused
+// protocols.
 @protocol TabContextMenuDelegate <NSObject>
 
 // Tells the delegate to trigger the URL sharing flow for the given `URL` and
 // `title`, with the origin `view` representing the UI component for that URL.
+// `incognito` indicates whether the tab belongs to the incognito browser.
 // TODO(crbug.com/40759896): Investigate removing `view` as a parameter.
 - (void)shareURL:(const GURL&)URL
            title:(NSString*)title
         scenario:(SharingScenario)scenario
-        fromView:(UIView*)view;
+        fromView:(UIView*)view
+       incognito:(BOOL)incognito;
 
 // Tells the delegate to remove Sessions corresponding to the given the table
 // view's `sectionIdentifier`.
@@ -80,32 +84,10 @@ class WebStateID;
 - (void)closeTabsExceptIdentifier:(web::WebStateID)identifier
                         incognito:(BOOL)incognito;
 
-// Tells the delegate to delete the group. `sourceView` is the view that the
-// delete action originated from.
-- (void)deleteTabGroup:(base::WeakPtr<const TabGroup>)group
-            sourceView:(UIView*)sourceView;
-
-// Tells the delegate to leave the shared group. `sourceView` is the view that
-// the leave action originated from.
-- (void)leaveSharedTabGroup:(base::WeakPtr<const TabGroup>)group
-                 sourceView:(UIView*)sourceView;
-
-// Tells the delegate to delete the shared group. `sourceView` is the view that
-// the leave action originated from.
-- (void)deleteSharedTabGroup:(base::WeakPtr<const TabGroup>)group
-                  sourceView:(UIView*)sourceView;
-
 // Tells the delegate to close the group. `incognito` tracks the incognito state
 // of the group.
 - (void)closeTabGroup:(base::WeakPtr<const TabGroup>)group
             incognito:(BOOL)incognito;
-
-// Tells the delegate to ungroup the `group`. `incognito` tracks the incognito
-// state of the group. `sourceView` is the view that the delete action
-// originated from.
-- (void)ungroupTabGroup:(base::WeakPtr<const TabGroup>)group
-              incognito:(BOOL)incognito
-             sourceView:(UIView*)sourceView;
 
 // Tells the delegate to manage the shared group.
 - (void)manageTabGroup:(base::WeakPtr<const TabGroup>)group;

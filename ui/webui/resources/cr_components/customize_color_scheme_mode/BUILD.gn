@@ -35,16 +35,8 @@ build_webui("build") {
   ts_files = [
     "customize_color_scheme_mode.html.ts",
     "customize_color_scheme_mode.ts",
-    "segmented_button.html.ts",
-    "segmented_button.ts",
-    "segmented_button_option.html.ts",
-    "segmented_button_option.ts",
   ]
-  css_files = [
-    "customize_color_scheme_mode.css",
-    "segmented_button.css",
-    "segmented_button_option.css",
-  ]
+  css_files = [ "customize_color_scheme_mode.css" ]
 
   mojo_files_deps = [ ":mojom_ts__generator" ]
   mojo_files = [ "$target_gen_dir/customize_color_scheme_mode.mojom-webui.ts" ]
@@ -60,5 +52,6 @@ build_webui("build") {
   webui_context_type = "relative"
   generate_grdp = true
   grd_resource_path_prefix = rebase_path(".", "//ui/webui/resources")
+  import_map_serve_prefix = "//resources/${grd_resource_path_prefix}/"
   generate_code_cache = enable_webui_generate_code_cache
 }

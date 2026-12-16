@@ -10,13 +10,9 @@
 
 namespace actor {
 
-// This object is used when creating an ActorTask to identify the source of the
-// task. This is identifying the client type that created the task and, if the
-// client supports it, an opaque identifier identifying the creating object in
-// the client.
+// Identifies the source of an ActorTask: the client type that created the task
+// and, when started from a conversation, the conversation that initiated it.
 struct TaskSourceInfo {
-  using SourceDefinedId = std::string;
-
   // These values will be persisted so can be added to but existing values must
   // not be renumbered.
   enum class Client {
@@ -35,7 +31,25 @@ struct TaskSourceInfo {
     kBrowserActuator = 6,
   };
 
-  TaskSourceInfo(Client type, std::optional<SourceDefinedId> id);
+  // A conversation that started a task.
+  // TODO(crbug.com/587917726): Code that changes behavior based on this
+  // should read options from the task's ActorFlowDelegate instead.
+  struct Conversation {
+    // Who hosts the conversation.
+    enum class Provider {
+      kGemini,
+    };
+
+    bool operator==(const Conversation&) const = default;
+
+    Provider provider;
+    // Identifies the conversation to `provider`.
+    std::string id;
+  };
+
+  explicit TaskSourceInfo(
+      Client type,
+      std::optional<Conversation> conversation = std::nullopt);
   ~TaskSourceInfo();
   TaskSourceInfo(const TaskSourceInfo&);
   TaskSourceInfo& operator=(const TaskSourceInfo&);
@@ -43,13 +57,12 @@ struct TaskSourceInfo {
   TaskSourceInfo& operator=(TaskSourceInfo&&);
 
   Client type;
-  std::optional<SourceDefinedId> id;
+  // The conversation that started the task, if any.
+  std::optional<Conversation> conversation;
 
-  // Equality could mean different things in different cases. For clients that
-  // support SourceDefinedId callers probably expect the ids to match indicating
-  // a task-level equality but for clients without id equality is used only to
-  // compare clients. To avoid potential confusion callers should just compare
-  // subobjects which makes it clearer what is intended.
+  // Equality could mean different things depending on whether callers want to
+  // compare clients or conversations. Callers should compare subobjects
+  // directly to make intent explicit.
   bool operator==(const TaskSourceInfo& other) const = delete;
   bool operator!=(const TaskSourceInfo& other) const = delete;
 };

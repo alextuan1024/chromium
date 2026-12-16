@@ -28,6 +28,15 @@ const float kShadowOpacity = 0.1;
 const CGFloat kShadowRadius = 8.0;
 const CGSize kShadowOffset = {0.0, 2.0};
 
+// Width of the plate's border, which outlines the plate in dark mode where the
+// shadow is invisible.
+const CGFloat kBorderWidth = 1.0;
+
+// Returns the default localized placeholder for the input plate.
+NSString* DefaultPlaceholder() {
+  return l10n_util::GetNSString(IDS_IOS_ACTOR_INPUT_PLATE_PLACEHOLDER);
+}
+
 // Returns `text` without leading and trailing whitespace.
 NSString* TrimmedText(NSString* text) {
   return [text
@@ -50,6 +59,9 @@ NSString* TrimmedText(NSString* text) {
     [self setupSubviews];
     [self setupConstraints];
     [self updateSendButtonState];
+    [self updateBorderColor];
+    [self registerForTraitChanges:@[ [UITraitUserInterfaceStyle class] ]
+                       withAction:@selector(updateBorderColor)];
   }
   return self;
 }
@@ -58,6 +70,23 @@ NSString* TrimmedText(NSString* text) {
 
 - (NSString*)text {
   return _textField.text;
+}
+
+- (void)setPlaceholder:(NSString*)placeholder {
+  NSString* trimmed = TrimmedText(placeholder);
+  _textField.placeholder = trimmed.length > 0 ? trimmed : DefaultPlaceholder();
+}
+
+- (NSString*)placeholder {
+  return _textField.placeholder;
+}
+
+#pragma mark - Public
+
+- (void)clear {
+  _textField.text = nil;
+  self.placeholder = nil;
+  [self updateSendButtonState];
 }
 
 #pragma mark - UIResponder
@@ -89,13 +118,21 @@ NSString* TrimmedText(NSString* text) {
 
 #pragma mark - Private
 
-// Configures the plate's background and shadow.
+// Configures the plate's background, shadow and border width.
 - (void)setupAppearance {
   self.backgroundColor = [UIColor colorNamed:kPrimaryBackgroundColor];
   self.layer.shadowColor = UIColor.blackColor.CGColor;
   self.layer.shadowOpacity = kShadowOpacity;
   self.layer.shadowRadius = kShadowRadius;
   self.layer.shadowOffset = kShadowOffset;
+  self.layer.borderWidth = kBorderWidth;
+}
+
+// Updates the border color, as `CGColor` does not adapt to trait changes.
+- (void)updateBorderColor {
+  UIColor* borderColor = [[UIColor colorNamed:kSeparatorColor]
+      resolvedColorWithTraitCollection:self.traitCollection];
+  self.layer.borderColor = borderColor.CGColor;
 }
 
 // Creates and adds the text field and send button.
@@ -109,8 +146,7 @@ NSString* TrimmedText(NSString* text) {
       UIContentSizeCategoryAccessibilityLarge;
   _textField.textColor = [UIColor colorNamed:kTextPrimaryColor];
   _textField.textAlignment = NSTextAlignmentNatural;
-  _textField.placeholder =
-      l10n_util::GetNSString(IDS_IOS_ACTOR_INPUT_PLATE_PLACEHOLDER);
+  _textField.placeholder = DefaultPlaceholder();
   _textField.returnKeyType = UIReturnKeySend;
   [_textField addTarget:self
                  action:@selector(updateSendButtonState)
@@ -149,10 +185,17 @@ NSString* TrimmedText(NSString* text) {
 // Configures internal layout constraints.
 - (void)setupConstraints {
   AddSquareConstraints(_sendButton, kSendButtonSize);
-  AddSameConstraintsWithInsets(
+  AddSameConstraintsToSidesWithInsets(
       _contentStack, self,
-      NSDirectionalEdgeInsetsMake(kSpacingSmall, kSpacingLarge, kSpacingSmall,
+      LayoutSides::kTop | LayoutSides::kLeading | LayoutSides::kTrailing,
+      NSDirectionalEdgeInsetsMake(kSpacingSmall, kSpacingLarge, 0,
                                   kSpacingSmall));
+  // Below required, so that the plate can collapse when hidden in a stack view.
+  NSLayoutConstraint* bottomConstraint =
+      [_contentStack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor
+                                                 constant:-kSpacingSmall];
+  bottomConstraint.priority = UILayoutPriorityRequired - 1;
+  bottomConstraint.active = YES;
 }
 
 // Enables the send button only when there is sendable text.
@@ -166,8 +209,7 @@ NSString* TrimmedText(NSString* text) {
   if (text.length == 0) {
     return;
   }
-  _textField.text = nil;
-  [self updateSendButtonState];
+  [self clear];
   // Notify the delegate last, as it may release the plate.
   [self.delegate actorInputPlateView:self didSendText:text];
 }

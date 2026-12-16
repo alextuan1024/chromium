@@ -8,14 +8,27 @@
 #include <string>
 #include <string_view>
 
-#include "base/i18n/transliterator_buildflags.h"
+#include "base/i18n/icubridge/features.h"
 #include "base/test/gtest_util.h"
+#include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace base::i18n {
 
-TEST(TransliteratorTest, LowerCorrect) {
+class TransliteratorTest : public testing::TestWithParam<bool> {
+ public:
+  void SetUp() override {
+    feature_list_.InitWithFeatureState(kUseIcu4xTransliterator, use_icu4x());
+  }
+
+  bool use_icu4x() const { return GetParam(); }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+TEST_P(TransliteratorTest, LowerCorrect) {
   std::unique_ptr<Transliterator> transliterator(CreateTransliterator("Lower"));
   ASSERT_TRUE(transliterator);
   std::u16string text(u"ÎÑŢÉRÑÅŢÎÖÑÅĻÎŽÅŢÎÖÑ");
@@ -23,7 +36,7 @@ TEST(TransliteratorTest, LowerCorrect) {
   EXPECT_EQ(result, u"îñţérñåţîöñåļîžåţîöñ");
 }
 
-TEST(TransliteratorTest, LatinASCIICorrect) {
+TEST_P(TransliteratorTest, LatinASCIICorrect) {
   std::unique_ptr<Transliterator> transliterator(
       CreateTransliterator("Latin-ASCII"));
   ASSERT_TRUE(transliterator);
@@ -32,7 +45,7 @@ TEST(TransliteratorTest, LatinASCIICorrect) {
   EXPECT_EQ(result, u"INTERNATIONALIZATION");
 }
 
-TEST(TransliteratorTest, LowerLatinASCIICorrect) {
+TEST_P(TransliteratorTest, LowerLatinASCIICorrect) {
   std::unique_ptr<Transliterator> transliterator(
       CreateTransliterator("Lower;Latin-ASCII"));
   ASSERT_TRUE(transliterator);
@@ -42,7 +55,7 @@ TEST(TransliteratorTest, LowerLatinASCIICorrect) {
 }
 
 // Used in components/autofill/core/browser/data_model/transliterator.cc
-TEST(TransliteratorTest, KatakanaHiraganaCorrect) {
+TEST_P(TransliteratorTest, KatakanaHiraganaCorrect) {
   for (std::string_view id : {"Katakana-Hiragana", "Kana-Hira"}) {
     std::unique_ptr<Transliterator> transliterator(CreateTransliterator(id));
     ASSERT_TRUE(transliterator) << id;
@@ -56,7 +69,7 @@ TEST(TransliteratorTest, KatakanaHiraganaCorrect) {
 }
 
 // Used in components/autofill/core/browser/data_model/transliterator.cc
-TEST(TransliteratorTest, HiraganaKatakanaCorrect) {
+TEST_P(TransliteratorTest, HiraganaKatakanaCorrect) {
   for (std::string_view id : {"Hiragana-Katakana", "Hira-Kana"}) {
     std::unique_ptr<Transliterator> transliterator(CreateTransliterator(id));
     ASSERT_TRUE(transliterator) << id;
@@ -70,7 +83,7 @@ TEST(TransliteratorTest, HiraganaKatakanaCorrect) {
 }
 
 // Used in components/autofill/core/browser/data_model/transliterator.cc
-TEST(TransliteratorTest, NFCCorrect) {
+TEST_P(TransliteratorTest, NFCCorrect) {
   std::unique_ptr<Transliterator> transliterator(CreateTransliterator("NFC"));
   ASSERT_TRUE(transliterator);
   std::u16string text(u"Ää Öö Üü éàçñ Ẁẃ ff fi ffl Dj dz ṡ ᴯ");
@@ -79,7 +92,7 @@ TEST(TransliteratorTest, NFCCorrect) {
 }
 
 // Used in components/autofill/core/browser/data_model/transliterator.cc
-TEST(TransliteratorTest, NFDCorrect) {
+TEST_P(TransliteratorTest, NFDCorrect) {
   std::unique_ptr<Transliterator> transliterator(CreateTransliterator("NFD"));
   ASSERT_TRUE(transliterator);
   std::u16string text(u"Ää Öö Üü éàçñ Ẁẃ ﬀ ﬁ ﬄ ǅǆ ẛ ᴯ");
@@ -87,7 +100,7 @@ TEST(TransliteratorTest, NFDCorrect) {
   EXPECT_EQ(result, u"Ää Öö Üü éàçñ Ẁẃ ﬀ ﬁ ﬄ ǅǆ ẛ ᴯ");
 }
 
-TEST(TransliteratorTest, NonNullTerminatedStringViewSlices) {
+TEST_P(TransliteratorTest, NonNullTerminatedStringViewSlices) {
   constexpr std::string_view kIdWithGarbage = "Katakana-Hiragana_TRAILING";
   std::unique_ptr<Transliterator> kana_translit =
       CreateTransliterator(kIdWithGarbage.substr(0, 17));
@@ -108,7 +121,7 @@ TEST(TransliteratorTest, NonNullTerminatedStringViewSlices) {
   EXPECT_EQ(custom_translit->Transliterate(u"Straße"), u"strasse");
 }
 
-TEST(TransliteratorTest, CustomBcp47RuleSets) {
+TEST_P(TransliteratorTest, CustomBcp47RuleSets) {
   std::unique_ptr<Transliterator> autofill_default =
       CreateTransliterator("und-t-und-x0-afill");
   ASSERT_TRUE(autofill_default);
@@ -140,30 +153,102 @@ TEST(TransliteratorTest, CustomBcp47RuleSets) {
   ASSERT_TRUE(diacritic_stripper);
   EXPECT_EQ(diacritic_stripper->Transliterate(u"Français École cœur København"),
             u"Francais Ecole coeur Kobenhavn");
+
+  std::unique_ptr<Transliterator> width_folder =
+      CreateTransliterator("und-t-und-x0-wfold");
+  ASSERT_TRUE(width_folder);
+  EXPECT_EQ(width_folder->Transliterate(u"\uFF28\uFF45\uFF4C\uFF4C\uFF4F"),
+            u"Hello");
+  EXPECT_EQ(width_folder->Transliterate(u"a\u3000b"), u"a b");
+  EXPECT_EQ(width_folder->Transliterate(u"\uFF5F\uFF60"), u"\u2985\u2986");
+  EXPECT_EQ(width_folder->Transliterate(u"\uFF76\uFF9E"), u"\u30AB\u3099");
+  EXPECT_EQ(width_folder->Transliterate(u"\uFFE3"), u"\u00AF");
+  EXPECT_EQ(width_folder->Transliterate(u"\uFFA1\uFFC2"), u"\u3131\u314F");
+  EXPECT_EQ(width_folder->Transliterate(u"\u20A9"), u"\u20A9");
 }
 
-TEST(TransliteratorTest, UnpairedSurrogatesHandledSafely) {
+TEST_P(TransliteratorTest, EmptyAndAsciiInputs) {
   std::unique_ptr<Transliterator> transliterator(
       CreateTransliterator("Lower;Latin-ASCII"));
   ASSERT_TRUE(transliterator);
-  const std::u16string unpaired = {u'Ä', 0xd800, u'Ö'};
-  std::u16string result = transliterator->Transliterate(unpaired);
-#if BUILDFLAG(BUILD_RUST_TRANSLIT)
-  EXPECT_EQ(result, (std::u16string{u'a', 0xfffd, u'o'}));
-#else
-  EXPECT_EQ(result, (std::u16string{u'a', 0xd800, u'o'}));
-#endif
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string_view()), u"");
+  EXPECT_EQ(transliterator->Transliterate(u""), u"");
+
+  const std::u16string long_ascii(100, u'A');
+  EXPECT_EQ(transliterator->Transliterate(long_ascii),
+            std::u16string(100, u'a'));
+
+  const std::u16string long_ascii_with_non_ascii_tail =
+      std::u16string(80, u'B') + u"ÄÖÜ";
+  EXPECT_EQ(transliterator->Transliterate(long_ascii_with_non_ascii_tail),
+            std::u16string(80, u'b') + u"aou");
 }
 
-TEST(TransliteratorTest, InvalidIdDeath) {
+TEST_P(TransliteratorTest, SupplementaryPlaneSurrogatePairs) {
+  std::unique_ptr<Transliterator> transliterator(CreateTransliterator("Lower"));
+  ASSERT_TRUE(transliterator);
+
+  // Deseret Capital Letter Long I (U+10400) -> Small Letter Long I (U+10428).
+  EXPECT_EQ(transliterator->Transliterate(u"\U00010400"), u"\U00010428");
+  EXPECT_EQ(transliterator->Transliterate(u"ABC\U00010400XYZ\U00010401"),
+            u"abc\U00010428xyz\U00010429");
+}
+
+TEST_P(TransliteratorTest, UnpairedSurrogatesHandledSafely) {
+  std::unique_ptr<Transliterator> transliterator(
+      CreateTransliterator("Lower;Latin-ASCII"));
+  ASSERT_TRUE(transliterator);
+
+  const char16_t kExpectedSurrogate = use_icu4x() ? u'\uFFFD' : 0xd800;
+  const char16_t kExpectedTrail = use_icu4x() ? u'\uFFFD' : 0xdc00;
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{0xd800}),
+            (std::u16string{kExpectedSurrogate}));
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{0xdc00}),
+            (std::u16string{kExpectedTrail}));
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{0xd800, u'Ä'}),
+            (std::u16string{kExpectedSurrogate, u'a'}));
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{0xdc00, u'Ä'}),
+            (std::u16string{kExpectedTrail, u'a'}));
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{u'Ä', 0xd800, u'Ö'}),
+            (std::u16string{u'a', kExpectedSurrogate, u'o'}));
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{u'Ä', 0xdc00, u'Ö'}),
+            (std::u16string{u'a', kExpectedTrail, u'o'}));
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{u'Ä', 0xd800}),
+            (std::u16string{u'a', kExpectedSurrogate}));
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{u'Ä', 0xdc00}),
+            (std::u16string{u'a', kExpectedTrail}));
+
+  EXPECT_EQ(transliterator->Transliterate(std::u16string{0xdc00, 0xd800}),
+            (std::u16string{kExpectedTrail, kExpectedSurrogate}));
+
+  // Unpaired lead surrogate followed by a valid Deseret surrogate pair
+  // (U+10400 = 0xD801 0xDC00 -> U+10428 = 0xD801 0xDC28).
+  EXPECT_EQ(
+      transliterator->Transliterate(std::u16string{0xd800, 0xd801, 0xdc00}),
+      (std::u16string{kExpectedSurrogate, 0xd801, 0xdc28}));
+}
+
+TEST_P(TransliteratorTest, InvalidIdDeath) {
   EXPECT_DCHECK_DEATH(CreateTransliterator(""));
   EXPECT_DCHECK_DEATH(CreateTransliterator("Unknown-Translit"));
   EXPECT_DCHECK_DEATH(CreateTransliterator("und-t-und-x0-unknown"));
   EXPECT_DCHECK_DEATH(CreateTransliterator("und_t_und_x0_afill"));
   EXPECT_DCHECK_DEATH(CreateTransliterator("de-t-de-d0-ascii"));
-#if BUILDFLAG(BUILD_RUST_TRANSLIT)
-  EXPECT_DCHECK_DEATH(CreateTransliterator(";;;"));
-#endif
+  if (use_icu4x()) {
+    EXPECT_DCHECK_DEATH(CreateTransliterator(";;;"));
+  }
 }
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         TransliteratorTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ICU4X" : "ICU4C";
+                         });
 
 }  // namespace base::i18n

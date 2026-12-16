@@ -185,6 +185,7 @@ const char kIOSSafariImportRemindMeLater[] =
 const char kIOSPageActionMenuIPHTrigger[] = "page_action_menu_iph_trigger";
 const char kIOSPageActionMenuIPHUsed[] = "page_action_menu_iph_used";
 const char kIOSFirstRunComplete[] = "ios_first_run_complete";
+const char kIOSDeferredFirstRunComplete[] = "ios_deferred_first_run_complete";
 const char kIOSFREBadgeHoldbackPeriodElapsed[] =
     "ios_fre_badge_holdback_period_elapsed";
 const char kIOSReaderModeUsed[] = "ios_reader_mode_used";
@@ -199,8 +200,6 @@ const char kIOSGeminiContextualCueChipTriggered[] =
     "ios_gemini_contextual_cue_chip_triggered";
 const char kIOSGeminiContextualCueChipUsed[] =
     "ios_gemini_contextual_cue_chip_used";
-const char kIOSGeminiPromoFirstCompletion[] =
-    "ios_gemini_promo_first_completion";
 const char kIOSGeminiEligiblity[] = "ios_gemini_eligiblity";
 const char kIOSIPHReaderModeOptionsUsed[] = "ios_iph_reader_mode_options_used";
 const char kIOSIPHReaderModeOptionsTriggered[] =
@@ -243,6 +242,8 @@ const char kAccountSwitchingPrimaryAccountChanged[] =
     "account_switching_primary_account_changed";
 
 #if BUILDFLAG(IS_ANDROID)
+const char kExtensionsManageSiteAccessUsed[] =
+    "extensions_manage_site_access_tutorial_used";
 const char kPwaInstallMenuSelected[] = "pwa_install_menu_clicked";
 #endif  // BUILDFLAG(IS_ANDROID)
 

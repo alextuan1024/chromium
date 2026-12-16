@@ -1,20 +1,44 @@
 // Copyright 2024 The Chromium Authors
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+import '../icons.html.js';
 import './calendar_event.js';
+import './calendar_timeline.js';
 
 import {assert} from 'chrome://resources/js/assert.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import type {CalendarEvent} from '../../calendar_data.mojom-webui.js';
-import {I18nMixinLit} from '../../i18n_setup.js';
+import {I18nMixinLit, loadTimeData} from '../../i18n_setup.js';
 import {recordSmallCount} from '../../metrics_utils.js';
 import {WindowProxy} from '../../window_proxy.js';
 
 import {getCss} from './calendar.css.js';
 import {getHtml} from './calendar.html.js';
+import type {CalendarEventElement} from './calendar_event.js';
 import {CalendarAction, recordCalendarAction, toJsTimestamp} from './common.js';
+
+interface VisibleCalendarEvent {
+  event: CalendarEvent;
+  index: number;
+  additionalEventsCount: number;
+}
+
+interface ZeroStateContent {
+  title: string;
+  description: string;
+}
+
+function formatZeroStateStartTime(date: Date): string {
+  return Intl.DateTimeFormat(undefined, {timeStyle: 'short'})
+      .formatToParts(date)
+      .filter(part => part.type !== 'dayPeriod')
+      .map(part => part.value)
+      .join('')
+      .trim();
+}
 
 export interface CalendarElement {
   $: {
@@ -47,6 +71,7 @@ export class CalendarElement extends CalendarElementBase {
       moduleName: {type: String},
       doubleBookedIndices_: {type: Array},
       expandedEventIndex_: {type: Number},
+      zeroState_: {type: Object},
     };
   }
 
@@ -54,19 +79,132 @@ export class CalendarElement extends CalendarElementBase {
   accessor events: CalendarEvent[] = [];
   accessor moduleName: string = '';
 
-  private accessor doubleBookedIndices_: number[] = [];
-  private accessor expandedEventIndex_: number = -1;
+  protected readonly widgetPlatformEnabled_: boolean =
+      loadTimeData.getBoolean('widgetPlatformEnabled');
+  protected accessor doubleBookedIndices_: number[] = [];
+  protected accessor expandedEventIndex_: number = -1;
+  private lastUpdatedMs_: number = 0;
+  private observedEventsList_: HTMLElement|null = null;
+  private resizeObserver_: ResizeObserver|null = null;
+  protected accessor zeroState_: ZeroStateContent|null = null;
+
+  override connectedCallback() {
+    super.connectedCallback();
+    this.observeEventsList_();
+    if (this.widgetPlatformEnabled_ && this.hasUpdated) {
+      void this.updateVisibleRowsAfterRender_();
+    }
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    this.resizeObserver_?.disconnect();
+    this.resizeObserver_ = null;
+    this.observedEventsList_ = null;
+  }
 
   override willUpdate(changedProperties: PropertyValues<this>) {
     super.willUpdate(changedProperties);
 
+    if (this.widgetPlatformEnabled_ &&
+        (!this.hasUpdated || changedProperties.has('events'))) {
+      this.zeroState_ = this.computeZeroState_();
+    }
+
     if (changedProperties.has('events')) {
-      recordSmallCount(
-          `NewTabPage.${this.moduleName}.ShownEvents`, this.events.length);
-      this.expandedEventIndex_ = this.computeExpandedEventIndex_();
-      if (this.expandedEventIndex_ !== -1) {
-        this.sortEvents_();
-        this.doubleBookedIndices_ = this.computeDoubleBookedIndices_();
+      this.lastUpdatedMs_ = WindowProxy.getInstance().currentTimeMs();
+      if (this.zeroState_) {
+        this.expandedEventIndex_ = -1;
+        this.doubleBookedIndices_ = [];
+      } else {
+        recordSmallCount(
+            `NewTabPage.${this.moduleName}.ShownEvents`, this.events.length);
+        this.expandedEventIndex_ = this.computeExpandedEventIndex_();
+        if (this.expandedEventIndex_ !== -1) {
+          this.sortEvents_();
+          this.doubleBookedIndices_ = this.computeDoubleBookedIndices_();
+        } else {
+          this.doubleBookedIndices_ = [];
+        }
+      }
+    }
+  }
+
+  override updated(changedProperties: PropertyValues<this>) {
+    super.updated(changedProperties);
+    if (this.widgetPlatformEnabled_) {
+      this.observeEventsList_();
+      void this.updateVisibleRowsAfterRender_();
+    }
+  }
+
+  private observeEventsList_() {
+    if (!this.isConnected || !this.widgetPlatformEnabled_) {
+      return;
+    }
+    const list = this.shadowRoot.querySelector<HTMLElement>('#eventsList');
+    if (list === this.observedEventsList_) {
+      return;
+    }
+    this.resizeObserver_?.disconnect();
+    this.resizeObserver_ = null;
+    this.observedEventsList_ = list;
+    if (list) {
+      this.resizeObserver_ = new ResizeObserver(() => {
+        this.updateVisibleRows_();
+      });
+      this.resizeObserver_.observe(list);
+    }
+  }
+
+  private async updateVisibleRowsAfterRender_() {
+    if (!this.isConnected || !this.widgetPlatformEnabled_) {
+      return;
+    }
+    const list = this.shadowRoot.querySelector<HTMLElement>('#eventsList');
+    if (!list) {
+      return;
+    }
+    const rows = Array.from(
+        list.querySelectorAll<CalendarEventElement>('ntp-calendar-event'));
+    await Promise.all(rows.map(row => row.updateComplete));
+    if (this.isConnected) {
+      this.updateVisibleRows_();
+    }
+  }
+
+  private updateVisibleRows_() {
+    const list = this.shadowRoot.querySelector<HTMLElement>('#eventsList');
+    if (!list) {
+      return;
+    }
+    const rows =
+        Array.from(list.querySelectorAll<HTMLElement>(':scope > .row'));
+    if (rows.length === 0) {
+      return;
+    }
+
+    // Unhide all candidate rows before measuring so growing the widget reveals
+    // previously hidden events.
+    for (const row of rows) {
+      row.hidden = false;
+    }
+
+    const listRect = list.getBoundingClientRect();
+    if (listRect.height <= 0) {
+      return;
+    }
+
+    // Hide any row extending past the list bottom so events are never clipped
+    // mid-row, while always keeping the first row visible.
+    const maxBottom = listRect.bottom + 0.5;
+    let overflowed = false;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (i > 0 &&
+          (overflowed || row.getBoundingClientRect().bottom > maxBottom)) {
+        row.hidden = true;
+        overflowed = true;
       }
     }
   }
@@ -78,7 +216,10 @@ export class CalendarElement extends CalendarElementBase {
     for (let i = this.expandedEventIndex_ + 1; i < this.events.length; i++) {
       if (this.events[i]!.startTime.internalValue ===
           expandedEvent.startTime.internalValue) {
-        results.push(i);
+        if (!this.widgetPlatformEnabled_ ||
+            toJsTimestamp(this.events[i]!.endTime) > this.lastUpdatedMs_) {
+          results.push(i);
+        }
       } else {
         break;
       }
@@ -133,24 +274,66 @@ export class CalendarElement extends CalendarElementBase {
   }
 
   private computeExpandedEventIndex_(): number {
-    const now = WindowProxy.getInstance().currentTimeMs();
-
     // Find the indices of all meetings that are not over.
     let expandableEventIndices: number[] = this.events.map((_, i) => i);
     expandableEventIndices = expandableEventIndices.filter((eventIndex) => {
       const expandableEvent = this.events[eventIndex]!;
-      return toJsTimestamp(expandableEvent.endTime) > now;
+      return toJsTimestamp(expandableEvent.endTime) > this.lastUpdatedMs_;
     });
 
     if (expandableEventIndices.length === 0) {
       return -1;
     }
 
-    const in5Minutes = now + (5 * 60 * 1000);
+    const in5Minutes = this.lastUpdatedMs_ + (5 * 60 * 1000);
     expandableEventIndices.sort(
         (a, b) => this.compareEventPriority_(a, b, in5Minutes));
 
     return expandableEventIndices[0]!;
+  }
+
+  private computeZeroState_(): ZeroStateContent|null {
+    const now = new Date(WindowProxy.getInstance().currentTimeMs());
+    const startOfTodayMs =
+        new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfTomorrowMs =
+        new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+            .getTime();
+    let nextFutureStartMs = Infinity;
+    for (const event of this.events) {
+      const startMs = toJsTimestamp(event.startTime);
+      const endMs = toJsTimestamp(event.endTime);
+      if (startMs < startOfTomorrowMs &&
+          (endMs > startOfTodayMs || startMs >= startOfTodayMs)) {
+        return null;
+      }
+      if (startMs >= startOfTomorrowMs && startMs < nextFutureStartMs) {
+        nextFutureStartMs = startMs;
+      }
+    }
+
+    if (nextFutureStartMs === Infinity) {
+      return {
+        title: this.i18n('modulesCalendarZeroStateTitle'),
+        description: this.i18n('modulesCalendarZeroStateText'),
+      };
+    }
+
+    const startDate = new Date(nextFutureStartMs);
+    const formattedTime = formatZeroStateStartTime(startDate);
+    const startOfDayAfterTomorrowMs =
+        new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2)
+            .getTime();
+    const description = nextFutureStartMs < startOfDayAfterTomorrowMs ?
+        this.i18n('modulesCalendarZeroStateNextTomorrowText', formattedTime) :
+        this.i18n(
+            'modulesCalendarZeroStateNextDayText',
+            Intl.DateTimeFormat(undefined, {weekday: 'long'}).format(startDate),
+            formattedTime);
+    return {
+      title: this.i18n('modulesCalendarZeroStateTodayTitle'),
+      description,
+    };
   }
 
   protected hasDoubleBooked_() {
@@ -163,6 +346,40 @@ export class CalendarElement extends CalendarElementBase {
 
   protected isExpanded_(index: number) {
     return index === this.expandedEventIndex_;
+  }
+
+  protected getVisibleEvents_(): VisibleCalendarEvent[] {
+    if (!this.widgetPlatformEnabled_) {
+      return this.events.map(
+          (event, index) => ({event, index, additionalEventsCount: 0}));
+    }
+
+    const visible: VisibleCalendarEvent[] = [];
+    const upcomingByStartTime = new Map<bigint, VisibleCalendarEvent>();
+    for (let index = 0; index < this.events.length; index++) {
+      const event = this.events[index]!;
+      if (toJsTimestamp(event.endTime) <= this.lastUpdatedMs_) {
+        continue;
+      }
+      if (this.isExpanded_(index) || this.isDoubleBooked_(index)) {
+        visible.push({event, index, additionalEventsCount: 0});
+        continue;
+      }
+      const startKey = event.startTime.internalValue;
+      const existing = upcomingByStartTime.get(startKey);
+      if (existing) {
+        existing.additionalEventsCount++;
+      } else {
+        const entry: VisibleCalendarEvent = {
+          event,
+          index,
+          additionalEventsCount: 0,
+        };
+        upcomingByStartTime.set(startKey, entry);
+        visible.push(entry);
+      }
+    }
+    return visible;
   }
 
   protected onSeeMoreClick_() {

@@ -6,19 +6,27 @@
 #define CHROME_BROWSER_SHELL_INTEGRATION_WIN_H_
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback_forward.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/time/time.h"
+#include "base/win/windows_types.h"
 
 namespace base::win {
 struct ShortcutProperties;
 enum class ShortcutOperation;
 }  // namespace base::win
+
+namespace shell_integration {
+enum class LocalOnlyAppProtocolState;
+}  // namespace shell_integration
 
 namespace shell_integration::win {
 
@@ -31,18 +39,68 @@ BASE_DECLARE_FEATURE(kMigrateTaskbarShortcutLocation);
 BASE_DECLARE_FEATURE_PARAM(base::TimeDelta,
                            kTaskbarShortcutMigrationInterval);
 
+// Controls whether system-settings default-client monitoring watches the
+// `UrlAssociations` root key with a trailing-edge quiet period instead of
+// legacy per-scheme `UrlAssociations\<scheme>\UserChoice` keys.
+BASE_DECLARE_FEATURE(kOpenSystemSettingsWatchUrlAssociations);
+
+// Quiet period after the last `UrlAssociations` subtree write before
+// system-settings monitoring evaluates the resulting protocol associations.
+BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kOpenSystemSettingsQuietPeriod);
+
+// Returns whether the effective Windows registration for `scheme` contains a
+// LocalOnly value. `scheme` must be non-empty ASCII without a trailing colon.
+// Missing registrations and markers return kNotLocalOnly; invalid schemes and
+// lookup failures return kUnknown. Must be called on a blocking COM STA
+// sequence.
+LocalOnlyAppProtocolState GetLocalOnlyAppProtocolState(std::string_view scheme);
+
+// Maps an IQueryAssociations::GetData result to the LocalOnly state.
+LocalOnlyAppProtocolState ClassifyLocalOnlyAppProtocolQueryResult(
+    HRESULT result);
+
 // Initiates the interaction with the system settings for the default browser.
-// The function takes care of making sure |on_finished_callback| will get called
-// exactly once when the interaction is finished.
+// `on_finished_callback` must be non-null and will be run on the calling
+// sequence when the interaction with the system settings app concludes. Must be
+// called on a blocking COM STA sequence.
 void SetAsDefaultBrowserUsingSystemSettings(
     base::OnceClosure on_finished_callback);
 
 // Initiates the interaction with the system settings for the default handler of
-// |scheme|. The function takes care of making sure |on_finished_callback|
-// will get called exactly once when the interaction is finished.
+// `scheme`. `on_finished_callback` must be non-null and will be run on the
+// calling sequence when the interaction with the system settings app concludes.
+// Must be called on a blocking COM STA sequence.
 void SetAsDefaultClientForSchemeUsingSystemSettings(
     const std::string& scheme,
     base::OnceClosure on_finished_callback);
+
+// Callback used in tests to arm a registry watch on `key_path`. Returns true if
+// the watch was armed, or false if the key is unavailable. May invoke
+// `on_change_callback` asynchronously on the calling sequence only when
+// returning true, and must not invoke it synchronously or after the monitor has
+// concluded.
+using SystemSettingsRegistryWatchCallback =
+    base::RepeatingCallback<bool(std::wstring_view key_path,
+                                 base::OnceClosure on_change_callback)>;
+
+// Callback used in tests to return the effective ProgId for `scheme`, or
+// `std::nullopt` on query failure / unset association.
+using SystemSettingsSchemeProgIdCallback =
+    base::RepeatingCallback<std::optional<std::wstring>(
+        std::wstring_view scheme)>;
+
+// Starts monitoring `schemes` (must be non-empty) without launching Windows
+// Settings. `on_finished_callback` must be non-null and will be run on the
+// calling sequence when the interaction concludes. Uses `prog_id_callback` (if
+// non-null) instead of COM `UserChoice` queries, and `watch_callback` (if
+// non-null) instead of real registry watches. Must be called on a sequence that
+// allows blocking (and with COM initialized for all tasks on the sequence when
+// `prog_id_callback` is null).
+void BeginSystemSettingsMonitorForTesting(
+    base::span<const std::wstring_view> schemes,
+    base::OnceClosure on_finished_callback,
+    SystemSettingsSchemeProgIdCallback prog_id_callback,
+    SystemSettingsRegistryWatchCallback watch_callback);
 
 // App windows on Windows have an App User Model Id (AUMI) property. This is set
 // in BrowserWindowPropertyManager::UpdateWindowProperties(), when a window is

@@ -4,6 +4,7 @@
 
 #import "ios/web/web_state/ui/crw_web_controller.h"
 
+#import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 
 #import <optional>
@@ -16,12 +17,14 @@
 #import "base/ios/block_types.h"
 #import "base/ios/ios_util.h"
 #import "base/json/string_escape.h"
+#import "base/location.h"
 #import "base/memory/weak_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "base/notreached.h"
 #import "base/strings/sys_string_conversions.h"
+#import "base/task/sequenced_task_runner.h"
 #import "base/trace_event/trace_event.h"
 #import "build/branding_buildflags.h"
 #import "build/config/ios/buildflags.h"
@@ -209,7 +212,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
   // YES if the current URL load was triggered in Web Controller. NO by default
   // and after web usage was disabled. Used by `-loadCurrentURLIfNecessary` to
   // prevent extra loads.
-  BOOL _currentURLLoadWasTrigerred;
+  BOOL _currentURLLoadWasTriggered;
   BOOL _isBeingDestroyed;  // YES if in the process of closing.
   // The actual URL of the document object (i.e., the last committed URL).
   // TODO(crbug.com/41213672): Remove this in favor of just updating the
@@ -399,7 +402,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
         _touchTrackingRecognizer.touchTrackingDelegate = nil;
         _touchTrackingRecognizer = nil;
       }
-      _currentURLLoadWasTrigerred = NO;
+      _currentURLLoadWasTriggered = NO;
     }
   }
 }
@@ -506,6 +509,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
 
     [_webView stopLoading];
     [_webView removeFromSuperview];
+    [self.navigationHandler resetErrorPageState];
 
     // Since the WKWebView is about to be released, the kvo for the `loading`
     // state will not be received. Without manually setting loading to false,
@@ -621,6 +625,8 @@ JavaScriptCompletionBlock WrapCompletionBlock(
   [self.jsNavigationHandler close];
   [self.requestController close];
   [self.webViewNavigationObserver close];
+  [self.contextMenuController close];
+  self.contextMenuController = nil;
 
   // Mark the destruction sequence has started, in case someone else holds a
   // strong reference and tries to continue using the tab.
@@ -725,7 +731,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
     return;
   }
 
-  _currentURLLoadWasTrigerred = YES;
+  _currentURLLoadWasTriggered = YES;
 
   [_requestController
       loadCurrentURLWithRendererInitiatedNavigation:rendererInitiated];
@@ -737,7 +743,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
     base::RecordAction(
         base::UserMetricsAction("IOSMobileReloadCrashedRenderer"));
     [self loadCurrentURLWithRendererInitiatedNavigation:NO];
-  } else if (!_currentURLLoadWasTrigerred) {
+  } else if (!_currentURLLoadWasTriggered) {
     [self ensureContainerViewCreated];
 
     // TODO(crbug.com/41361784): end the practice of calling `loadCurrentURL`
@@ -820,6 +826,13 @@ JavaScriptCompletionBlock WrapCompletionBlock(
       backForwardNavigationType:(web::BackForwardNavigationType)navigationType
        navigationInitiationType:(web::NavigationInitiationType)initiationType
                  hasUserGesture:(BOOL)hasUserGesture {
+  // Following an Universal Link does not insert an entry in the back/forward
+  // stack so navigating in the back/forward stack should not follow Universal
+  // links either (even if there is now an application that handle this link).
+  // This ensures that using the back/forward stack does not switch app which
+  // could be surprising for the user.
+  self.navigationHandler.blockUniversalLinksOnNextDecidePolicy = YES;
+
   // Save the URL of the target item.
   const GURL URL = net::GURLWithNSURL(wk_item.URL);
 
@@ -993,7 +1006,7 @@ JavaScriptCompletionBlock WrapCompletionBlock(
   self.navigationHandler.blockUniversalLinksOnNextDecidePolicy = true;
   [self.webView setInteractionState:interactionState];
   if (!base::FeatureList::IsEnabled(kIOSSessionRestoreLoadTriggerKillSwitch)) {
-    _currentURLLoadWasTrigerred = YES;
+    _currentURLLoadWasTriggered = YES;
   }
   return YES;
 }
@@ -1603,6 +1616,7 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
                                      fullscreenState:fullScreenState];
 
   if (web::GetWebClient()->EnableLongPressUIContextMenu()) {
+    [self.contextMenuController close];
     self.contextMenuController =
         [[CRWContextMenuController alloc] initWithWebView:self.webView
                                                  webState:self.webStateImpl
@@ -1617,6 +1631,8 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
     return;
   }
 
+  [self.contextMenuController close];
+  self.contextMenuController = nil;
   self.webStateImpl->CancelDialogs();
   self.navigationManagerImpl->DetachFromWebView();
 
@@ -1722,6 +1738,33 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
 // Called when WKWebView certificateChain or hasOnlySecureContent property has
 // changed.
 - (void)webViewSecurityFeaturesDidChange {
+  if (!base::FeatureList::IsEnabled(
+          web::features::kDeferSSLStatusUpdateOnSecurityFeaturesChange)) {
+    [self updateSSLStatusAfterSecurityFeaturesChangeForWebView:self.webView];
+    return;
+  }
+
+  // WebKit notifies these changes for a new main frame document before calling
+  // `webView:didCommitNavigation:`, while the last committed item and
+  // `_documentURL` still belong to the previous document. Updating on the next
+  // run loop iteration applies the new security state to the item committed
+  // for that document. The update is dropped if the web view changed in the
+  // meantime, as the notification was about the previous web view.
+  __weak CRWWebController* weakSelf = self;
+  __weak WKWebView* webView = self.webView;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(^{
+        [weakSelf updateSSLStatusAfterSecurityFeaturesChangeForWebView:webView];
+      }));
+}
+
+// Updates the SSL status of the last committed item after a change of the
+// WKWebView security features, if `webView` is still the current web view.
+- (void)updateSSLStatusAfterSecurityFeaturesChangeForWebView:
+    (WKWebView*)webView {
+  if (!webView || self.webView != webView) {
+    return;
+  }
   if (self.navigationHandler.navigationState ==
       web::WKNavigationState::REQUESTED) {
     // Do not update SSL Status for pending load. It will be updated in
@@ -1852,7 +1895,7 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
   // It is OK, but very brittle, to call `didFinishNavigation:` here because the
   // gating condition is mutually exclusive with the condition below. A planned
   // refactoring was abandoned. See crbug.com/41359661 for context.
-  if (newContext->GetWKNavigationType() == WKNavigationTypeBackForward) {
+  if (newContext->GetNavigationType() == web::NavigationType::kBackForward) {
     [self didFinishNavigation:newContext.get()];
   }
 }
@@ -2116,7 +2159,7 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
 #pragma mark - Testing-Only Methods
 
 - (void)injectWebViewContentView:(CRWWebViewContentView*)webViewContentView {
-  _currentURLLoadWasTrigerred = NO;
+  _currentURLLoadWasTriggered = NO;
   [self removeWebView];
 
   [_containerView displayWebViewContentView:webViewContentView];
@@ -2124,7 +2167,7 @@ CrFullscreenState CrFullscreenStateFromWKFullscreenState(
 }
 
 - (void)resetInjectedWebViewContentView {
-  _currentURLLoadWasTrigerred = NO;
+  _currentURLLoadWasTriggered = NO;
   [self setWebView:nil];
   [_containerView removeFromSuperview];
   _containerView = nil;

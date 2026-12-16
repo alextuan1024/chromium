@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.page_info;
 
 import static androidx.test.espresso.Espresso.onView;
 import static androidx.test.espresso.action.ViewActions.click;
+import static androidx.test.espresso.assertion.ViewAssertions.doesNotExist;
 import static androidx.test.espresso.assertion.ViewAssertions.matches;
 import static androidx.test.espresso.matcher.RootMatchers.isDialog;
 import static androidx.test.espresso.matcher.ViewMatchers.Visibility.GONE;
@@ -85,7 +86,6 @@ import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider
 import org.chromium.chrome.browser.browsing_data.BrowsingDataBridge;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataType;
 import org.chromium.chrome.browser.browsing_data.TimePeriod;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManagerSupplier;
@@ -93,7 +93,6 @@ import org.chromium.chrome.browser.history.HistoryContentManager;
 import org.chromium.chrome.browser.history.StubbedHistoryProvider;
 import org.chromium.chrome.browser.notifications.channels.SiteChannelsManager;
 import org.chromium.chrome.browser.offlinepages.OfflinePageUtils;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.safe_browsing.SafeBrowsingSuspiciousSiteDialogBridge;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
@@ -349,6 +348,9 @@ public class PageInfoViewTest {
                     return !container.isPageChangeInProgress() && !container.isLayoutRequested();
                 });
         RecyclerView recyclerView = getPageInfoView().findViewById(R.id.recycler_view);
+        if (recyclerView == null) {
+            recyclerView = getPageInfoView().findViewById(R.id.history_page_recycler_view);
+        }
         if (recyclerView != null) {
             // Subpages populate their RecyclerView asynchronously after the transition animation,
             // which grows the Gravity.CENTER dialog and shifts its top coordinate upward.
@@ -360,7 +362,7 @@ public class PageInfoViewTest {
     private void setThirdPartyCookieBlocking(@CookieControlsMode int value) {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
+                    UserPrefs.get(mActivityTestRule.getProfile(/* incognito= */ false))
                             .setInteger(COOKIE_CONTROLS_MODE, value);
                 });
     }
@@ -390,7 +392,7 @@ public class PageInfoViewTest {
                             PermissionsAndroidFeatureList.APPROXIMATE_GEOLOCATION_PERMISSION)) {
                         WebsitePreferenceBridgeJni.get()
                                 .setGeolocationSettingForOrigin(
-                                        ProfileManager.getLastUsedRegularProfile(),
+                                        mActivityTestRule.getProfile(/* incognito= */ false),
                                         ContentSettingsType.GEOLOCATION_WITH_OPTIONS,
                                         urlString,
                                         urlString,
@@ -398,14 +400,14 @@ public class PageInfoViewTest {
                                         ContentSetting.ALLOW);
                     } else {
                         WebsitePreferenceBridge.setContentSettingDefaultScope(
-                                ProfileManager.getLastUsedRegularProfile(),
+                                mActivityTestRule.getProfile(/* incognito= */ false),
                                 ContentSettingsType.GEOLOCATION,
                                 url,
                                 url,
                                 ContentSetting.ALLOW);
                     }
                     WebsitePreferenceBridge.setContentSettingDefaultScope(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mActivityTestRule.getProfile(/* incognito= */ false),
                             ContentSettingsType.NOTIFICATIONS,
                             url,
                             url,
@@ -424,7 +426,7 @@ public class PageInfoViewTest {
                     assertEquals(
                             expectBlock,
                             WebsitePreferenceBridge.getContentSettingWithEmbargo(
-                                    ProfileManager.getLastUsedRegularProfile(),
+                                    mActivityTestRule.getProfile(/* incognito= */ false),
                                     ContentSettingsType.NOTIFICATIONS,
                                     url,
                                     url));
@@ -433,12 +435,14 @@ public class PageInfoViewTest {
                         assertEquals(
                                 new GeolocationSetting(expectAllow, expectAllow),
                                 WebsitePreferenceBridge.getGeolocationSettingForOrigin(
-                                        ProfileManager.getLastUsedRegularProfile(), url, "*"));
+                                        mActivityTestRule.getProfile(/* incognito= */ false),
+                                        url,
+                                        "*"));
                     } else {
                         assertEquals(
                                 expectAllow,
                                 WebsitePreferenceBridge.getContentSettingWithEmbargo(
-                                        ProfileManager.getLastUsedRegularProfile(),
+                                        mActivityTestRule.getProfile(/* incognito= */ false),
                                         ContentSettingsType.GEOLOCATION,
                                         url,
                                         "*"));
@@ -451,13 +455,13 @@ public class PageInfoViewTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     WebsitePreferenceBridge.setContentSettingDefaultScope(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mActivityTestRule.getProfile(/* incognito= */ false),
                             ContentSettingsType.MEDIASTREAM_MIC,
                             url,
                             url,
                             ContentSetting.DEFAULT);
                     WebsitePreferenceBridge.setContentSettingDefaultScope(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mActivityTestRule.getProfile(/* incognito= */ false),
                             ContentSettingsType.MEDIASTREAM_CAMERA,
                             url,
                             url,
@@ -469,7 +473,8 @@ public class PageInfoViewTest {
         CallbackHelper helper = new CallbackHelper();
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    BrowsingDataBridge.getForProfile(ProfileManager.getLastUsedRegularProfile())
+                    BrowsingDataBridge.getForProfile(
+                                    mActivityTestRule.getProfile(/* incognito= */ false))
                             .clearBrowsingData(
                                     helper::notifyCalled,
                                     new int[] {BrowsingDataType.SITE_SETTINGS},
@@ -485,7 +490,9 @@ public class PageInfoViewTest {
                     List<ContentSettingException> exceptions = new ArrayList<>();
                     WebsitePreferenceBridgeJni.get()
                             .getContentSettingsExceptions(
-                                    ProfileManager.getLastUsedRegularProfile(), type, exceptions);
+                                    mActivityTestRule.getProfile(/* incognito= */ false),
+                                    type,
+                                    exceptions);
                     Iterator<ContentSettingException> exceptionIt = exceptions.iterator();
                     while (exceptionIt.hasNext()) {
                         ContentSettingException exception = exceptionIt.next();
@@ -559,12 +566,7 @@ public class PageInfoViewTest {
     public void testShowOnInsecureHttpWebsite() throws IOException {
         mTestServerRule.setServerUsesHttps(false);
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        if (ChromeFeatureList.isEnabled(ChromeFeatureList.VERIFY_QWACS)) {
-            waitForView(
-                    withId(R.id.security_description_details), ViewElement.allowDisabledOption());
-        } else {
-            waitForView(withId(R.id.page_info_connection_row), ViewElement.allowDisabledOption());
-        }
+        waitForView(withId(R.id.security_description_details), ViewElement.allowDisabledOption());
         onView(withText("Connection is not secure")).check(matches(isDisplayed()));
     }
 
@@ -586,11 +588,10 @@ public class PageInfoViewTest {
                 () -> {
                     PageInfoController controller = PageInfoController.getLastPageInfoController();
                     assertNotNull(controller);
-                    controller.setSecurityDescription(
+                    controller.setSuspiciousSiteUi(
                             "Be careful on this site",
                             "Chrome has detected details that are common on sites associated"
-                                    + " with phishing, malware, or scams. <link>Learn more</link>",
-                            true);
+                                    + " with phishing, malware, or scams. <link>Learn more</link>");
                 });
         waitForView(
                 withId(R.id.page_info_back_to_safety_button), ViewElement.allowDisabledOption());
@@ -614,11 +615,10 @@ public class PageInfoViewTest {
                 () -> {
                     PageInfoController controller = PageInfoController.getLastPageInfoController();
                     assertNotNull(controller);
-                    controller.setSecurityDescription(
+                    controller.setSuspiciousSiteUi(
                             "Be careful on this site",
                             "Chrome has detected details that are common on sites associated"
-                                    + " with phishing, malware, or scams. <link>Learn more</link>",
-                            true);
+                                    + " with phishing, malware, or scams. <link>Learn more</link>");
 
                     Callback<Drawable> faviconCallback = delegate.getCapturedFaviconCallback();
                     assertNotNull(faviconCallback);
@@ -631,7 +631,7 @@ public class PageInfoViewTest {
                     Drawable fakeFavicon = new ColorDrawable(Color.RED);
 
                     // Simulate the internal favicon fetch callback resolving after
-                    // setSecurityDescription has put PageInfo in the suspicious site warning state.
+                    // setSuspiciousSiteUi has put PageInfo in the suspicious site warning state.
                     faviconCallback.onResult(fakeFavicon);
 
                     // The internal callback should return early without replacing the warning icon.
@@ -659,11 +659,10 @@ public class PageInfoViewTest {
                 () -> {
                     PageInfoController controller = PageInfoController.getLastPageInfoController();
                     assertNotNull(controller);
-                    controller.setSecurityDescription(
+                    controller.setSuspiciousSiteUi(
                             "Be careful on this site",
                             "Chrome has detected details that are common on sites associated"
-                                    + " with phishing, malware, or scams.",
-                            true);
+                                    + " with phishing, malware, or scams.");
                     SafeBrowsingSuspiciousSiteDialogBridge.createControllerForTesting(
                             mActivityTestRule.getActivityTab().getWebContents());
                 });
@@ -698,11 +697,10 @@ public class PageInfoViewTest {
                 () -> {
                     PageInfoController controller = PageInfoController.getLastPageInfoController();
                     assertNotNull(controller);
-                    controller.setSecurityDescription(
+                    controller.setSuspiciousSiteUi(
                             "Be careful on this site",
                             "Chrome has detected details that are common on sites associated"
-                                    + " with phishing, malware, or scams.",
-                            true);
+                                    + " with phishing, malware, or scams.");
                     SafeBrowsingSuspiciousSiteDialogBridge.createControllerForTesting(
                             mActivityTestRule.getActivityTab().getWebContents());
                 });
@@ -740,11 +738,10 @@ public class PageInfoViewTest {
                 () -> {
                     PageInfoController controller = PageInfoController.getLastPageInfoController();
                     assertNotNull(controller);
-                    controller.setSecurityDescription(
+                    controller.setSuspiciousSiteUi(
                             "Be careful on this site",
                             "Chrome has detected details that are common on sites associated"
-                                    + " with phishing, malware, or scams.",
-                            true);
+                                    + " with phishing, malware, or scams.");
                 });
         waitForView(
                 withId(R.id.page_info_back_to_safety_button), ViewElement.allowDisabledOption());
@@ -769,12 +766,7 @@ public class PageInfoViewTest {
     public void testShowOnExpiredCertificateWebsite() throws IOException {
         mTestServerRule.setCertificateType(ServerCertificate.CERT_EXPIRED);
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        if (ChromeFeatureList.isEnabled(ChromeFeatureList.VERIFY_QWACS)) {
-            waitForView(
-                    withId(R.id.security_description_details), ViewElement.allowDisabledOption());
-        } else {
-            waitForView(withId(R.id.page_info_connection_row), ViewElement.allowDisabledOption());
-        }
+        waitForView(withId(R.id.security_description_details), ViewElement.allowDisabledOption());
         onView(withText("Connection is not secure")).check(matches(isDisplayed()));
     }
 
@@ -785,6 +777,18 @@ public class PageInfoViewTest {
     public void testChromePage() throws IOException {
         loadUrlAndOpenPageInfo("chrome://version/");
         mRenderTestRule.render(getPageInfoView(), "PageInfo_InternalSite");
+    }
+
+    /** Tests PageInfo on a devtools:// page. */
+    @Test
+    @MediumTest
+    public void testDevToolsPage() {
+        loadUrlAndOpenPageInfo("devtools://devtools/bundled/devtools_app.html");
+        waitForView(withId(R.id.security_description_details), ViewElement.allowDisabledOption());
+        onView(withId(R.id.security_description_summary))
+                .check(matches(withEffectiveVisibility(GONE)));
+        onView(withText("You're viewing a developer tools page")).check(matches(isDisplayed()));
+        onView(withText("Connection is not secure")).check(doesNotExist());
     }
 
     /**
@@ -880,7 +884,7 @@ public class PageInfoViewTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     WebsitePreferenceBridge.setContentSettingDefaultScope(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mActivityTestRule.getProfile(/* incognito= */ false),
                             ContentSettingsType.SOUND,
                             url,
                             url,
@@ -908,13 +912,13 @@ public class PageInfoViewTest {
                 () -> {
                     WebsitePreferenceBridgeJni.get()
                             .setGeolocationEphemeralGrantForTesting(
-                                    ProfileManager.getLastUsedRegularProfile(),
+                                    mActivityTestRule.getProfile(/* incognito= */ false),
                                     url,
                                     new GeolocationSetting(
                                             /* approximate= */ ContentSetting.ALLOW,
                                             /* precise= */ ContentSetting.ALLOW));
                     WebsitePreferenceBridge.setContentSettingDefaultScope(
-                            ProfileManager.getLastUsedRegularProfile(),
+                            mActivityTestRule.getProfile(/* incognito= */ false),
                             ContentSettingsType.MEDIASTREAM_CAMERA,
                             url,
                             url,
@@ -946,7 +950,7 @@ public class PageInfoViewTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     assertTrue(
-                            UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
+                            UserPrefs.get(mActivityTestRule.getProfile(/* incognito= */ false))
                                     .getBoolean(IN_CONTEXT_COOKIE_CONTROLS_OPENED));
                 });
         mRenderTestRule.render(getPageInfoView(), "PageInfo_CookiesSubpage_Toggle_Off");
@@ -1228,19 +1232,23 @@ public class PageInfoViewTest {
     @Test
     @MediumTest
     public void testCloseButton() {
+        mActivityTestRule.loadUrl(mTestServerRule.getServer().getURL(sSimpleHtml));
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     AccessibilityStateTestHelper.setAccessibilityEnabledForTesting(true);
                 });
-        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        PageInfoController controller = PageInfoController.getLastPageInfoController();
-        assertTrue(controller.isDialogShowing());
-        onView(withId(R.id.page_info_close)).perform(click());
-        assertFalse(controller.isDialogShowing());
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AccessibilityStateTestHelper.uninitializeForTesting();
-                });
+        try {
+            openPageInfo(PageInfoController.NO_HIGHLIGHTED_PERMISSION);
+            PageInfoController controller = PageInfoController.getLastPageInfoController();
+            assertTrue(controller.isDialogShowing());
+            onView(withId(R.id.page_info_close)).perform(click());
+            assertFalse(controller.isDialogShowing());
+        } finally {
+            ThreadUtils.runOnUiThreadBlocking(
+                    () -> {
+                        AccessibilityStateTestHelper.uninitializeForTesting();
+                    });
+        }
     }
 
     /** Tests that navigation between nested subpages works as expected. */
@@ -1324,6 +1332,7 @@ public class PageInfoViewTest {
         waitForView(withText(containsString("Last visited")));
         onView(withId(PageInfoHistoryController.HISTORY_ROW_ID)).perform(click());
         waitForView(withText(containsString("Jun 4, 2021")));
+        waitForPageChangeFinished();
         int callCount = onDidStartNavigationHelper.getCallCount();
         onView(
                         allOf(

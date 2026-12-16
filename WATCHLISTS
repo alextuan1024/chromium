@@ -94,9 +94,6 @@
                   'chrome/browser/page_content_annotations/|' \
                   'components/optimization_guide/content/'
     },
-    'ai_settings_page_desktop': {
-      'filepath': 'chrome/browser/resources/settings/ai_page/',
-    },
     'android_accessibility_ui': {
       'filepath': 'AccessibilityState' \
                   '|AccessibilitySettings' \
@@ -987,11 +984,11 @@
     'chromeos_diagnostics': {
       'filepath': 'ash/webui/diagnostics_ui/|'\
                   'ash/system/diagnostics/|'\
-                  'chrome/common/chromeos/extensions/|'\
                   'chrome/browser/ash/diagnostics/|'\
                   'chrome/browser/chromeos/extensions/telemetry/|'\
                   'chrome/browser/resources/chromeos/healthd_internals/|'\
                   'chrome/browser/ui/webui/ash/healthd_internals/|'\
+                  'chromeos/ash/experiences/extensions/common/telemetry/|'\
                   'chromeos/ash/services/cros_healthd/|'\
                   'chromeos/ash/components/telemetry_extension/|'\
                   'chromeos/ash/services/cros_healthd/public/mojom/|'\
@@ -1398,9 +1395,6 @@
                   'ash/webui/file_manager|' \
                   'ui/file_manager'
     },
-    'fingerprinting_protection': {
-      'filepath': 'fingerprinting_protection',
-    },
     'firmware_update': {
       'filepath': 'ash/webui/firmware_update_ui/|' \
                   'chromeos/ash/components/dbus/fwupd/|' \
@@ -1487,6 +1481,13 @@
     },
     'gpu_passthrough_cmd_decoder': {
       'filepath': 'gpu/command_buffer/service/.*passthrough',
+    },
+    'gpu_shared_image': {
+      'filepath': 'components/viz/common/resources/shared_image_format|'\
+                  'components/viz/service/.*shared_image|'\
+                  'gpu/command_buffer/(client|common|service)/.*shared_image|'\
+                  'gpu/command_buffer/service/shared_image/|'\
+                  'gpu/ipc/(client|common|service)/.*shared_image',
     },
     'guest_view': {
       'filepath': 'chrome/browser/apps/guest_view|'\
@@ -1945,6 +1946,10 @@
         'third_party/blink/public/platform/modules/notifications|'\
         'ui/message_center/'
     },
+    'notifications_win': {
+      'filepath': '^chrome/browser/notifications/(win/|.*_win[._])'\
+                  '|^chrome/notification_helper/',
+    },
     'nqe': {
       'filepath': 'nqe',
     },
@@ -2083,6 +2088,9 @@
       'filepath': 'third_party/blink/renderer/core/permissions_policy/|' \
                   'third_party/blink/public/(common|mojom)/permissions_policy/'
     },
+    'pgo_generate_profile': {
+      'filepath': '^tools/pgo/generate_profile\\.py$'
+    },
     'phonehub': {
       'filepath': 'ash/system/phonehub/'\
                   '|chrome/browser/ash/phonehub/'\
@@ -2126,10 +2134,6 @@
       'filepath': 'chrome/browser/resources/print_preview/' \
                   '|chrome/browser/ui/webui/print_preview/'
     },
-    'privacy_guide_desktop': {
-      'filepath': 'chrome/browser/resources/settings/privacy_page/privacy_guide/' \
-                  '|chrome/test/data/webui/settings/privacy_guide*',
-    },
     'private_aggregation': {
       'filepath': 'private.?aggregation|aggregation.?service',
     },
@@ -2151,11 +2155,6 @@
       'filepath': 'ash/quick_answers/'\
                   '|chrome/browser/renderer_context_menu/quick_answers'\
                   '|chromeos/components/quick_answers/'
-    },
-    'related_website_sets': {
-      'filepath': 'first_party_sets|' \
-                  'storage_access_api|' \
-                  'storage-access-api'
     },
     'relaunch_notification': {
       'filepath': 'chrome/browser/ui/views/relaunch_notification'
@@ -2229,7 +2228,7 @@
                   '|chrome/android/modules/stack_unwinder/',
     },
     'screen_ai': {
-      'filepath': 'screen_ai',
+      'filepath': 'screen_ai|components/accessibility/(main_content_extraction|ocr)/',
     },
     'search_engine_choice_screen': {
       'filepath': 'chrome/browser/ui/search_engine_choice/'\
@@ -2545,6 +2544,10 @@
     'ui_views': {
       'filepath': '^ui/views',
     },
+    'ui_win': {
+      'filepath': '^ui/(base|views)/win/'\
+                  '|^ui/views/widget/desktop_aura/.*_win[._]',
+    },
     'unified_consent': {
       'filepath': 'components/unified_consent/'\
                   '|chrome/browser/unified_consent/',
@@ -2717,8 +2720,7 @@
                     'jmedley+watch@chromium.org'],
     'accelerators': ['jimmyxgong+watch-accelerators@chromium.org',
                      'longbowei+watch-accelerators@google.com'],
-    'accessibility': ['abigailbklein+watch@google.com',
-                      'akihiroota@chromium.org',
+    'accessibility': ['akihiroota@chromium.org',
                       'dtseng+watch@chromium.org',
                       'je_julie.kim@chromium.org',
                       'josiahk+watch@chromium.org',
@@ -2747,7 +2749,6 @@
     'agent_scheduling_group': ['blink-isolation-reviews@chromium.org',
                                'chikamune+watch@chromium.org'],
     'ai_page_content': ['mfoltz+watch-actor@chromium.org'],
-    'ai_settings_page_desktop': ['rainhard+watch@chromium.org'],
     'android_accessibility_ui': ['mschillaci+watcha11y@google.com'],
     'android_accessibility_web': ['yongshun+watcha11y@google.com'],
     'android_bookmark_bar': ['eleanorlee@google.com',
@@ -2771,12 +2772,13 @@
     'android_popup_windows': ['jthiesen+watch@chromium.org',
                               'linyuh+watch@google.com'],
     'android_search_widget': ['yusufo+watch@chromium.org'],
-    'android_side_panel': ['clhager@google.com',
+    'android_side_panel': ['clhager+watch@google.com',
                            'linyuh+watch@google.com',
                            'nemco+watch@google.com',
                            'shuyng+watch-android-side-panel@google.com'],
     'android_split_view': ['aishwaryarj+watch-android-split-view@google.com',
                            'linyuh+watch-android-split-view@google.com',
+                           'nemco+watch-android-split-view@google.com',
                            'shuyng+watch-android-split-view@google.com'],
     'android_startup_metrics': ['pasko+watch@chromium.org'],
     'android_studio': ['wnwen+watch@chromium.org',
@@ -2862,11 +2864,11 @@
                          'jessemckenna+watch@google.com',
                          'robliao+watch@chromium.org'],
     'base_win': ['grt+watch@chromium.org',
+                 'jackmil+watch@google.com',
                  'jessemckenna+watch@google.com',
                  'robliao+watch@chromium.org',
                  'wfh+watch@chromium.org'],
-    'battery_status': ['mattreynolds+watch@chromium.org',
-                       'robpitkin+watch@chromium.org'],
+    'battery_status': [],
     'bfcache': ['bfcache-bugs@chromium.org',
                 'chikamune+watch@chromium.org'],
     'binary_size': ['agrieve+watch@chromium.org'],
@@ -2877,13 +2879,11 @@
                         'gerchiko@microsoft.com',
                         'blink-reviews-animation@chromium.org'],
     'blink_audio': ['hongchan@chromium.org', 'mjwilson@chromium.org'],
-    'blink_battery_status': ['mattreynolds+watch@chromium.org',
-                             'robpitkin+watch@chromium.org'],
+    'blink_battery_status': [],
     'blink_bindings': ['blink-reviews-bindings@chromium.org',
                        'haraken@chromium.org'],
     'blink_bindings_serialization': ['jbroman+watch@chromium.org'],
     'blink_bluetooth': ['mattreynolds+watch@chromium.org',
-                        'robpitkin+watch@chromium.org',
                         'odejesush+watch@chromium.org'],
     'blink_clipboard': ['dcheng+clipboard@chromium.org'],
     'blink_common': ['kinuko+watch@chromium.org'],
@@ -2898,9 +2898,7 @@
     'blink_css_fragmentation_tests': ['mstensho@chromium.org'],
     'blink_css_grid_layout': ['jfernandez@igalia.com'],
     'blink_custom_elements': ['dominicc+watchlist@chromium.org'],
-    'blink_device_orientation': ['kubo@igalia.com',
-                                 'mattreynolds+watch@chromium.org',
-                                 'robpitkin+watch@chromium.org'],
+    'blink_device_orientation': ['kubo@igalia.com'],
     'blink_devtools': ['devtools-reviews+blink@chromium.org'],
     'blink_dom': ['blink-reviews-dom@chromium.org'],
     'blink_dom_storage': ['dmurph+watching-domstorage@chromium.org',
@@ -2912,8 +2910,7 @@
                     'loading-reviews+fetch@chromium.org'],
     'blink_fileapi': ['kinuko+fileapi@chromium.org'],
     'blink_frames': ['blink-reviews-frames@chromium.org'],
-    'blink_geolocation': ['mattreynolds+watch@chromium.org',
-                          'robpitkin+watch@chromium.org'],
+    'blink_geolocation': [],
     'blink_heap': ['haraken@chromium.org',
                    'kouhei+heap@chromium.org',
                    'oilpan-reviews+blink@chromium.org'],
@@ -3108,7 +3105,8 @@
                      'ukai+watch@chromium.org'],
     'client_hints': ['victortan@chromium.org',
                      'miketaylr@chromium.org'],
-    'clipboard': ['dcheng+clipboard@chromium.org'],
+    'clipboard': ['dcheng+clipboard@chromium.org',
+                  'jackmil+watch@google.com'],
     'code_health_agents': ['agazal@google.com'],
     'commerce': ['ayman+watch@chromium.org',
                 'mdjones+watch@chromium.org',
@@ -3119,11 +3117,8 @@
     'compositor_animator': ['mdjones+watch@chromium.org'],
     'compute_pressure': ['arnaud.mandy@intel.com',
                          'wei4.wang@intel.com',
-                         'kenneth.r.christiansen@intel.com',
-                         'mattreynolds+watch@chromium.org',
-                         'robpitkin+watch@chromium.org'],
-    'content_bluetooth': ['mattreynolds+watch@chromium.org',
-                          'robpitkin+watch@chromium.org'],
+                         'kenneth.r.christiansen@intel.com'],
+    'content_bluetooth': ['mattreynolds+watch@chromium.org'],
     'content_index': ['rayankans+watch@chromium.org'],
     'content_loader': ['loading-reviews@chromium.org'],
     'content_security_policy':['antoniosartori+watch-csp@chromium.org',
@@ -3163,8 +3158,7 @@
                      'wdzierzanowski@opera.com'],
     'custom_tabs': ['lizeb+watch-custom-tabs@chromium.org',
                     'peter@chromium.org'],
-    'dark_mode' : ['prashant@chromium.org',
-                   'pnevase@microsoft.com'],
+    'dark_mode' : ['prashant@chromium.org'],
     'data_decoder': ['mbarowsky+watch-data-decoder@chromium.org'],
     'dbus': ['hashimoto+watch@chromium.org'],
     'default_browser': ['alsan+watch@chromium.org',
@@ -3188,10 +3182,8 @@
                           'orinj+watch@chromium.org',
                           'pauladedeji+watch@google.com'],
     'desktop_whats_new': ['mickeyburks+watch@chromium.org'],
-    'device_bluetooth': ['mattreynolds+watch@chromium.org',
-                         'robpitkin+watch@chromium.org'],
+    'device_bluetooth': ['mattreynolds+watch@chromium.org'],
     'device_chooser': ['mattreynolds+watch@chromium.org',
-                       'robpitkin+watch@chromium.org',
                        'odejesush+watch@chromium.org'],
     'devtools': ['devtools-reviews@chromium.org'],
     'discardable_memory': ['thiabaud+watch-discardable-memory@google.com'],
@@ -3226,10 +3218,6 @@
     'fileapi': ['kinuko+fileapi@chromium.org'],
     'filebrowse': ['rginda+watch@chromium.org'],
     'filesapp': ['filesapp-reviews@chromium.org'],
-    'fingerprinting_protection': ['johnykim+watch@google.com',
-                                  'ortuno+watch@chromium.org',
-                                  'rizvis+watch@google.com',
-                                  'thesalsa+watch@google.com'],
     'firmware_update': ['jimmyxgong+firmware-watch@chromium.org'],
     'float': ['toshikikikuchi+watch-float@chromium.org'],
     'freetype_update': ['thestig@chromium.org'],
@@ -3240,18 +3228,15 @@
                 'titouan+watch@chromium.org'],
     'fuzzing_core': ['aakallam+watch@chromium.org',
                      'ortuno+watch-core@chromium.org'],
-    'gamepad': ['mattreynolds+watch@chromium.org',
-                'robpitkin+watch@chromium.org'],
+    'gamepad': ['mattreynolds+watch@chromium.org'],
     'gcm': ['peter@chromium.org', 'dibyapal+watch-webapps@chromium.org'],
     'gemini_app': ['dmblack+watch@google.com',
                    'xiaohuic+watch@chromium.org'],
     'generic_sensor': ['kubo@igalia.com',
                        'mattreynolds+watch@chromium.org',
-                       'robpitkin+watch@chromium.org',
                        'rijubrata.bhaumik@intel.com',
                        'wanming.lin@intel.com'],
-    'geolocation': ['mattreynolds+watch@chromium.org',
-                    'robpitkin+watch@chromium.org'],
+    'geolocation': ['mattreynolds+watch@chromium.org'],
     'gfx_geometry': ['cc-bugs@chromium.org'],
     'gfx_image': ['rsesek+watch@chromium.org'],
     'glic_api': ['zewenli@google.com', 'anuragsimgeker@google.com',
@@ -3261,6 +3246,7 @@
            'dpranke@chromium.org'],
     'google_bottom_bar': ['gbb-cct-eng+cls@google.com'],
     'gpu_passthrough_cmd_decoder': ['geofflang+watch@chromium.org'],
+    'gpu_shared_image': ['hitawala+watch@chromium.org'],
     'guest_view': ['mcnee@chromium.org',
                    'wjmaclean@chromium.org'],
     'gwp_asan': ['mpdenton+watch@chromium.org',
@@ -3286,6 +3272,7 @@
                              'koretadaniel+watch@chromium.org'],
     'installer_linux': ['kubo@igalia.com'],
     'installer_win': ['grt+watch@chromium.org',
+                      'jackmil+watch@google.com',
                       'wfh+watch@chromium.org'],
     'ios': ['ios-reviews@chromium.org'],
     'ios_chrome': ['ios-reviews+chrome@chromium.org',
@@ -3400,10 +3387,10 @@
     'network_context': ['fenced-frames-reviews@chromium.org'],
     'network_service': ['network-service-reviews@chromium.org'],
     'nfc': ['mattreynolds+watch@chromium.org',
-            'robpitkin+watch@chromium.org',
             'rijubrata.bhaumik@intel.com'],
     'notification_content_detection': ['skrakowi@chromium.org'],
     'notifications': ['peter@chromium.org', 'dibyapal+watch-webapps@chromium.org'],
+    'notifications_win': ['jackmil+watch@google.com'],
     'nqe': ['tbansal+watch-nqe@chromium.org'],
     'ntp_snippets': ['ntp-dev+reviews@chromium.org'],
     'ntp_tiles': ['ntp-dev+reviews@chromium.org'],
@@ -3447,6 +3434,7 @@
     'permissions_policy': ['loonybear@chromium.org',
                            'iclelland+watch@chromium.org',
                            'jmedley+watch@chromium.org'],
+    'pgo_generate_profile': ['victorvianna+watchlists@google.com'],
     'phonehub': ['ajayramamurthy+watch-phonehub@google.com',
                  'crisrael+watch-phonehub@google.com',
                  'hansberry+watch-phonehub@chromium.org',
@@ -3466,14 +3454,12 @@
     'presentation': ['mfoltz+watch-media@chromium.org'],
     'preview_features': ['chrome-lite-pages+watch@google.com'],
     'print_preview': ['print-reviews+preview@chromium.org'],
-    'privacy_guide_desktop': ['rainhard+watch@chromium.org'],
     'private_aggregation': ['alexmt+watch@chromium.org'],
     'private_ai': ['heronyang@google.com', 'mghiware@google.com'],
     'profile_keyed_service': ['rsult@google.com'],
     'psm_libs': ['amraboelkher+watch@chromium.org'],
     'push_messaging': ['peter@chromium.org', 'dibyapal+watch-webapps@chromium.org'],
     'quick_answers': ['croissant-eng+reviews@chromium.org'],
-    'related_website_sets': ['cfredric+watch@chromium.org'],
     'relaunch_notification': ['grt+watch@chromium.org'],
     'remoteplayback': ['mfoltz+watch-media@chromium.org'],
     'remoting': ['chromoting-reviews@chromium.org'],
@@ -3611,16 +3597,17 @@
 			   'crmullins+watch@chromium.org'],
     'translate': ['translate-reviews@chromium.org'],
     'ui_compositor': ['cc-bugs@chromium.org'],
-    'ui_display_win': ['robliao+watch@chromium.org'],
+    'ui_display_win': ['jackmil+watch@google.com',
+                       'robliao+watch@chromium.org'],
     'ui_resources': ['oshima+watch@chromium.org'],
     'ui_strings': ['srahim+watch@chromium.org'],
     'ui_views': ['chromium-views-reviews-monitor@chromium.org',
                  'robliao+watch@chromium.org',
                  'sky+watch@chromium.org'],
+    'ui_win': ['jackmil+watch@google.com'],
     'unified_consent': ['wfh+watch@chromuium.org'],
     'url_constant_resolver': ['mfiaz+watch@google.com'],
     'usb': ['mattreynolds+watch@chromium.org',
-            'robpitkin+watch@chromium.org',
             'odejesush+watch@chromium.org'],
     'user_education': ['cros-system-ui-productivity-eng+reviews@google.com'],
     'version_assembly': ['caitkp+watch@chromium.org',
@@ -3635,8 +3622,7 @@
     'vulkan': ['cblume+vulkan@chromium.org',
                'penghuang+vulkan@chromium.org'],
     'wake_lock': ['kubo@igalia.com',
-                  'mattreynolds+watch@chromium.org',
-                  'robpitkin+watch@chromium.org'],
+                  'mattreynolds+watch@chromium.org'],
     'wallpapers': ['croissant-eng+reviews@chromium.org'],
     'wayland': ['max+watch-wayland@igalia.com',
                 'nickdiego+watch-chromium@igalia.com'],
@@ -3668,7 +3654,8 @@
     'webrtc_browser_tests': ['phoglund+watch@chromium.org'],
     'website_settings': ['dullweber+watch@chromium.org',
                          'msramek+watch@chromium.org'],
-    'windows_sandboxing': ['wfh+watch@chromium.org'],
+    'windows_sandboxing': ['jackmil+watch@google.com',
+                           'wfh+watch@chromium.org'],
     'wm_state': ['toshikikikuchi+watch-state@chromium.org'],
     'wpt_tools': ['lpz+watch@chromium.org'],
     'wpt_webdriver': ['sadym@chromium.org'],

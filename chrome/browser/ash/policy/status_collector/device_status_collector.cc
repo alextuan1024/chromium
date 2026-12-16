@@ -99,6 +99,7 @@
 #include "chromeos/ash/services/cros_healthd/public/cpp/service_connection.h"
 #include "chromeos/ash/services/cros_healthd/public/mojom/cros_healthd_probe.mojom.h"
 #include "chromeos/dbus/power/power_manager_client.h"
+#include "chromeos/dbus/power_manager/power_supply_properties.pb.h"
 #include "chromeos/dbus/tpm_manager/tpm_manager.pb.h"
 #include "chromeos/dbus/tpm_manager/tpm_manager_client.h"
 #include "chromeos/version/version_loader.h"
@@ -2255,7 +2256,7 @@ void DeviceStatusCollector::ReportingUsersChanged() {
   std::vector<std::string> reporting_users;
   for (auto& value : local_state_->GetList(ash::prefs::kReportingUsers)) {
     if (value.is_string()) {
-      reporting_users.push_back(value.GetString());
+      reporting_users.emplace_back(value.GetStr());
     }
   }
 
@@ -2782,6 +2783,19 @@ bool DeviceStatusCollector::GetDemoModeDimensions(
   return anything_reported;
 }
 
+bool DeviceStatusCollector::GetOsMigrationStatus(
+    em::DeviceStatusReportRequest* status) {
+  if (!ash::features::IsDeviceOsMigrationEnabled()) {
+    return false;
+  }
+
+  // TODO(b/581274429): Query OS migration service for eligibility and state,
+  // and combine with kDeviceOsMigrationTargetDate.
+  status->mutable_os_migration_status()->set_eligibility(
+      em::OsMigrationStatus::ELIGIBILITY_UNSPECIFIED);
+  return true;
+}
+
 void DeviceStatusCollector::GetStorageStatus(
     scoped_refptr<DeviceStatusCollectorState> state) {
   state->FetchStatefulPartitionInfo(stateful_partition_info_fetcher_);
@@ -2920,6 +2934,9 @@ void DeviceStatusCollector::GetDeviceStatus(
 
   // Demo Mode dimensions are only reported when the device is in Demo Mode.
   anything_reported |= GetDemoModeDimensions(status);
+
+  // OS migration status is only reported when OS migration is enabled.
+  anything_reported |= GetOsMigrationStatus(status);
 
   // Mark if any of the above functions reported data so that the response is
   // sent.

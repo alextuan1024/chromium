@@ -10,6 +10,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/language_tag.h"
 #include "base/strings/strcat.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
@@ -43,7 +44,9 @@
 #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/webui/cr_components/searchbox/contextual_searchbox_handler.h"
+#include "chrome/browser/ui/webui/omnibox_popup/mojom/omnibox_popup.mojom.h"
 #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
+#include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_web_contents_helper.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
@@ -69,8 +72,10 @@
 #include "content/public/test/test_utils.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/omnibox_proto/input_type.pb.h"
 #include "third_party/omnibox_proto/model_mode.pb.h"
 #include "third_party/omnibox_proto/searchbox_config.pb.h"
+#include "third_party/omnibox_proto/tool_mode.pb.h"
 #include "ui/actions/actions.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/compositor/compositor.h"
@@ -92,7 +97,8 @@ std::unique_ptr<KeyedService> BuildMockAimEligibilityService(
       /*url_loader_factory=*/nullptr, /*identity_manager=*/nullptr,
       AimEligibilityService::Configuration{});
   ON_CALL(*service, IsAimEligible()).WillByDefault(testing::Return(true));
-  ON_CALL(*service, GetLocaleImpl()).WillByDefault(testing::Return("en-US"));
+  ON_CALL(*service, GetLocaleImpl())
+      .WillByDefault(testing::Return(base::i18n::GetKnownLanguageTag("en-US")));
   return service;
 }
 
@@ -116,10 +122,6 @@ class OmniboxAimPopupBrowserTest : public InProcessBrowserTest {
         "us");
   }
 
-  void TearDownOnMainThread() override {
-    ui::SelectFileDialog::SetFactory(nullptr);
-    InProcessBrowserTest::TearDownOnMainThread();
-  }
 
   void SetUpInProcessBrowserTestFixture() override {
     create_services_subscription_ =
@@ -152,6 +154,10 @@ class OmniboxAimPopupBrowserTest : public InProcessBrowserTest {
       return nullptr;
     }
     presenter->Show();
+    // Parallel `browser_tests` processes can take OS activation, which would
+    // close the popup. Stop observing the widget so only the test's synthetic
+    // activation changes reach the presenter.
+    presenter->ResetWidgetObservationForTesting();
     auto* content =
         static_cast<OmniboxAimPopupWebUIContent*>(presenter->GetWebUIContent());
     EXPECT_TRUE(content);
@@ -266,8 +272,8 @@ IN_PROC_BROWSER_TEST_F(OmniboxAimPopupBrowserTest,
   auto* state = static_cast<OmniboxState*>(
       original_tab->GetUserData(OmniboxTabHelper::kOmniboxStateKey));
   ASSERT_TRUE(state);
-  EXPECT_EQ(base::UTF8ToUTF16(draft_text), state->model_state.user_text);
-  EXPECT_TRUE(state->model_state.user_input_in_progress);
+  EXPECT_EQ(base::UTF8ToUTF16(draft_text), state->model_state->user_text);
+  EXPECT_TRUE(state->model_state->user_input_in_progress);
 
   // 5. Verify the NEW tab's Omnibox DOES NOT contain the draft text.
   EXPECT_NE(base::UTF8ToUTF16(draft_text),
@@ -527,10 +533,9 @@ IN_PROC_BROWSER_TEST_P(OmniboxAimPopupKeepOpenBrowserTest,
   ASSERT_TRUE(base::test::RunUntil(
       [&]() { return !location_bar()->in_popup_state_transition(); }));
   // Register FakeSelectFileDialog factory so OmniboxPopupFileSelector uses it.
-  ui::FakeSelectFileDialog::Factory* factory =
-      ui::FakeSelectFileDialog::RegisterFactory();
+  ui::FakeSelectFileDialog::ScopedFactory factory;
   bool dialog_opened = false;
-  factory->SetOpenCallback(
+  factory.SetOpenCallback(
       base::BindLambdaForTesting([&]() { dialog_opened = true; }));
 
   OmniboxPopupFileSelector* file_selector =
@@ -567,7 +572,7 @@ IN_PROC_BROWSER_TEST_P(OmniboxAimPopupKeepOpenBrowserTest,
               OmniboxPopupState::kAim);
 
     // Simulate cancelling the file chooser dialog.
-    ui::FakeSelectFileDialog* dialog = factory->GetLastDialog();
+    ui::FakeSelectFileDialog* dialog = factory.GetLastDialog();
     ASSERT_TRUE(dialog);
     dialog->CallFileSelectionCanceled();
 
@@ -632,7 +637,7 @@ IN_PROC_BROWSER_TEST_P(OmniboxAimPopupKeepOpenBrowserTest,
               OmniboxPopupState::kNone);
 
     // Simulate cancelling the file chooser dialog.
-    ui::FakeSelectFileDialog* dialog = factory->GetLastDialog();
+    ui::FakeSelectFileDialog* dialog = factory.GetLastDialog();
     ASSERT_TRUE(dialog);
     dialog->CallFileSelectionCanceled();
 
@@ -656,10 +661,9 @@ IN_PROC_BROWSER_TEST_P(OmniboxAimPopupKeepOpenBrowserTest,
       [&]() { return !location_bar()->in_popup_state_transition(); }));
 
   // Register FakeSelectFileDialog factory so OmniboxPopupFileSelector uses it.
-  ui::FakeSelectFileDialog::Factory* factory =
-      ui::FakeSelectFileDialog::RegisterFactory();
+  ui::FakeSelectFileDialog::ScopedFactory factory;
   bool dialog_opened = false;
-  factory->SetOpenCallback(
+  factory.SetOpenCallback(
       base::BindLambdaForTesting([&]() { dialog_opened = true; }));
 
   OmniboxPopupFileSelector* file_selector =
@@ -714,7 +718,7 @@ IN_PROC_BROWSER_TEST_P(OmniboxAimPopupKeepOpenBrowserTest,
   // multi-file dialog with `include_all_files = true` and leaves
   // `file_types.extensions` empty when `kLensSendRawFileMediaTypes` is enabled,
   // so `CallMultiFilesSelected` works regardless of that feature state.
-  ui::FakeSelectFileDialog* dialog = factory->GetLastDialog();
+  ui::FakeSelectFileDialog* dialog = factory.GetLastDialog();
   ASSERT_TRUE(dialog);
   dialog->CallMultiFilesSelected({file_path});
 
@@ -1190,7 +1194,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxAimPopupNoDeferCreationBrowserTest,
                        CreatesContentWithPresenterWithoutDeferCreation) {
   ASSERT_FALSE(
       base::FeatureList::IsEnabled(omnibox::kOmniboxAimPopupDeferCreation));
-  BrowserWindowInterface* new_browser = CreateBrowserWindow(
+  BrowserWindowInterface* new_browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(browser()->GetProfile(),
                                 /*from_user_gesture=*/true));
   OmniboxPopupAimPresenter* presenter =
@@ -1249,7 +1253,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxAimPopupDeferCreationBrowserTest,
 // content is created only after the window presents its first frame.
 IN_PROC_BROWSER_TEST_F(OmniboxAimPopupDeferCreationBrowserTest,
                        NewWindowCreatesContentAfterFirstPresentation) {
-  BrowserWindowInterface* new_browser = CreateBrowserWindow(
+  BrowserWindowInterface* new_browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(browser()->GetProfile(),
                                 /*from_user_gesture=*/true));
   BrowserView* browser_view =
@@ -1359,7 +1363,9 @@ class OmniboxAimPopupDeferCreationLateEligibilityBrowserTest
     ON_CALL(*service, IsAimEligible()).WillByDefault([this]() {
       return eligible_;
     });
-    ON_CALL(*service, GetLocaleImpl()).WillByDefault(testing::Return("en-US"));
+    ON_CALL(*service, GetLocaleImpl())
+        .WillByDefault(
+            testing::Return(base::i18n::GetKnownLanguageTag("en-US")));
     ON_CALL(*service, RegisterEligibilityChangedCallback(testing::_))
         .WillByDefault([this](base::RepeatingClosure callback) {
           return eligibility_changed_callbacks_.Add(std::move(callback));
@@ -1406,17 +1412,6 @@ class OmniboxAimPopupOnDemandCreationBrowserTest
   OmniboxAimPopupOnDemandCreationBrowserTest() {
     defer_creation_feature_.InitAndEnableFeature(
         omnibox::kOmniboxAimPopupDeferCreation);
-  }
-
- protected:
-  void SetUpOnMainThread() override {
-    OmniboxAimPopupBrowserTest::SetUpOnMainThread();
-    // No permission prompt shows here. `browser_tests` runs multiple browser
-    // processes at once, so another test window can take OS activation while
-    // the AIM page loads. Marking a prompt as showing keeps the popup open
-    // through that deactivation, as it does for a real prompt.
-    location_bar()->GetOmniboxPopupAimPresenter()->SetPermissionPromptShowing(
-        true);
   }
 
  private:
@@ -1471,6 +1466,137 @@ IN_PROC_BROWSER_TEST_F(OmniboxAimPopupOnDemandCreationBrowserTest,
   auto* menu_controller = views::MenuController::GetActiveInstance();
   ASSERT_TRUE(menu_controller);
   menu_controller->Cancel(views::MenuController::ExitType::kAll);
+}
+
+// Picking a tool in the WebUI "+" menu before the AIM popup exists creates the
+// AIM content on demand and runs the action once its composebox handler binds.
+IN_PROC_BROWSER_TEST_F(OmniboxAimPopupOnDemandCreationBrowserTest,
+                       WebUIContextMenuActionCreatesAimAndRunsDeferred) {
+  omnibox::SearchboxConfig& config =
+      static_cast<MockAimEligibilityService*>(
+          AimEligibilityServiceFactory::GetForProfile(browser()->GetProfile()))
+          ->config();
+  config.mutable_rule_set();
+  auto* tool_config = config.add_tool_configs();
+  tool_config->set_tool(omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH);
+  tool_config->mutable_rule()->set_allow_all_input_types(true);
+
+  auto* aim_presenter = location_bar()->GetOmniboxPopupAimPresenter();
+  ASSERT_TRUE(aim_presenter);
+  ASSERT_FALSE(aim_presenter->GetWebUIContent());
+
+  auto* popup_view = location_bar()->GetOmniboxPopupView();
+  ASSERT_TRUE(popup_view);
+  ASSERT_TRUE(popup_view->popup_host());
+  location_bar()->GetOmniboxController()->popup_state_manager()->SetPopupState(
+      OmniboxPopupState::kClassic);
+  popup_view->popup_host()->Show();
+  OmniboxPopupWebUIBaseContent* classic_content =
+      popup_view->popup_host()->GetWebUIContent();
+  ASSERT_TRUE(classic_content);
+  ASSERT_FALSE(aim_presenter->GetWebUIContent());
+
+  OmniboxPopupWebContentsHelper::FromWebContents(
+      classic_content->GetWrappedWebContents())
+      ->ExecuteContextMenuAction(
+          omnibox_popup::mojom::ContextMenuAction::NewTool(
+              omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH));
+
+  // The action creates the AIM content on demand and defers until the page
+  // binds its composebox handler.
+  OmniboxPopupWebUIBaseContent* aim_content = aim_presenter->GetWebUIContent();
+  ASSERT_TRUE(aim_content);
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    auto* popup_ui = aim_content->contents_wrapper()->GetWebUIController();
+    auto* handler =
+        popup_ui ? popup_ui->GetContextualSearchboxHandler() : nullptr;
+    auto* model = handler ? handler->input_state_model() : nullptr;
+    return model && model->GetInputState().active_tool ==
+                        omnibox::ToolMode::TOOL_MODE_DEEP_SEARCH;
+  }));
+  EXPECT_EQ(location_bar()
+                ->GetOmniboxController()
+                ->popup_state_manager()
+                ->popup_state(),
+            OmniboxPopupState::kAim);
+}
+
+// When the AIM popup is already loaded, `ExecuteContextMenuAction()` unpacks
+// model and input-type actions through `BindContentsToWindow()` immediately.
+IN_PROC_BROWSER_TEST_F(OmniboxAimPopupOnDemandCreationBrowserTest,
+                       WebUIContextMenuActionRunsWithLoadedAim) {
+  omnibox::SearchboxConfig& config =
+      static_cast<MockAimEligibilityService*>(
+          AimEligibilityServiceFactory::GetForProfile(browser()->GetProfile()))
+          ->config();
+  config.mutable_rule_set();
+  config.add_input_type_configs()->set_input_type(
+      omnibox::InputType::INPUT_TYPE_LENS_IMAGE);
+  auto* regular_model = config.add_model_configs();
+  regular_model->set_model(omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR);
+  regular_model->mutable_rule()->set_allow_all_input_types(true);
+  regular_model->mutable_rule()->set_allow_all_tools(true);
+  auto* pro_model = config.add_model_configs();
+  pro_model->set_model(omnibox::ModelMode::MODEL_MODE_GEMINI_PRO);
+  pro_model->mutable_rule()->set_allow_all_input_types(true);
+  pro_model->mutable_rule()->set_allow_all_tools(true);
+
+  auto* aim_presenter = location_bar()->GetOmniboxPopupAimPresenter();
+  ASSERT_TRUE(aim_presenter);
+  OmniboxPopupWebUIBaseContent* aim_content =
+      aim_presenter->GetOrCreateWebUIContent(
+          OmniboxPopupPresenterBase::CreationReason::kContextMenu);
+  ASSERT_TRUE(aim_content);
+  ASSERT_TRUE(content::WaitForLoadStop(aim_content->GetWrappedWebContents()));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    auto* popup_ui = aim_content->contents_wrapper()->GetWebUIController();
+    return popup_ui && popup_ui->GetContextualSearchboxHandler() != nullptr;
+  }));
+
+  auto* popup_view = location_bar()->GetOmniboxPopupView();
+  ASSERT_TRUE(popup_view);
+  ASSERT_TRUE(popup_view->popup_host());
+  location_bar()->GetOmniboxController()->popup_state_manager()->SetPopupState(
+      OmniboxPopupState::kClassic);
+  popup_view->popup_host()->Show();
+  OmniboxPopupWebUIBaseContent* classic_content =
+      popup_view->popup_host()->GetWebUIContent();
+  ASSERT_TRUE(classic_content);
+  auto* classic_helper = OmniboxPopupWebContentsHelper::FromWebContents(
+      classic_content->GetWrappedWebContents());
+  ASSERT_TRUE(classic_helper);
+
+  // Model action sets the active model and opens AI Mode.
+  auto* handler = aim_content->contents_wrapper()
+                      ->GetWebUIController()
+                      ->GetContextualSearchboxHandler();
+  ASSERT_TRUE(handler);
+  ASSERT_NE(handler->GetValidInputState().active_model,
+            omnibox::ModelMode::MODEL_MODE_GEMINI_PRO);
+  classic_helper->ExecuteContextMenuAction(
+      omnibox_popup::mojom::ContextMenuAction::NewModel(
+          omnibox::ModelMode::MODEL_MODE_GEMINI_PRO));
+  ASSERT_TRUE(handler->input_state_model());
+  EXPECT_EQ(handler->input_state_model()->GetInputState().active_model,
+            omnibox::ModelMode::MODEL_MODE_GEMINI_PRO);
+  EXPECT_EQ(location_bar()
+                ->GetOmniboxController()
+                ->popup_state_manager()
+                ->popup_state(),
+            OmniboxPopupState::kAim);
+
+  // Input-type action opens the file picker via `OmniboxPopupFileSelector`.
+  ui::FakeSelectFileDialog::ScopedFactory factory;
+  bool dialog_opened = false;
+  factory.SetOpenCallback(
+      base::BindLambdaForTesting([&]() { dialog_opened = true; }));
+  classic_helper->ExecuteContextMenuAction(
+      omnibox_popup::mojom::ContextMenuAction::NewInputType(
+          omnibox::InputType::INPUT_TYPE_LENS_IMAGE));
+  EXPECT_TRUE(dialog_opened);
+  if (ui::FakeSelectFileDialog* dialog = factory.GetLastDialog()) {
+    dialog->CallFileSelectionCanceled();
+  }
 }
 
 namespace {
@@ -1590,11 +1716,6 @@ class OmniboxAimPopupAiModeButtonBrowserTest
         omnibox::ModelMode::MODEL_MODE_GEMINI_REGULAR);
     config.add_model_configs()->set_model(
         omnibox::ModelMode::MODEL_MODE_GEMINI_PRO);
-    // Closing the compose box leaves AI Mode. Keep it open if another test
-    // window takes OS activation, as
-    // `OmniboxAimPopupOnDemandCreationBrowserTest` does.
-    location_bar()->GetOmniboxPopupAimPresenter()->SetPermissionPromptShowing(
-        true);
   }
 
  protected:
@@ -1607,6 +1728,10 @@ class OmniboxAimPopupAiModeButtonBrowserTest
     if (!presenter->IsShown()) {
       presenter->Show();
     }
+    // Parallel `browser_tests` processes can take OS activation, which would
+    // close the popup. Stop observing the widget so only the test's synthetic
+    // activation changes reach the presenter.
+    presenter->ResetWidgetObservationForTesting();
     content::WebContents* contents =
         presenter->GetWebUIContent()->GetWrappedWebContents();
     ASSERT_TRUE(content::WaitForLoadStop(contents));

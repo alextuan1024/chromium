@@ -8,9 +8,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/containers/to_vector.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -20,6 +22,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
+#include "base/types/optional_ref.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "components/affiliations/core/browser/affiliation_utils.h"
@@ -44,8 +47,10 @@
 #include "components/password_manager/core/browser/password_store/actionable_error.h"
 #include "components/password_manager/core/browser/password_store/mock_password_store_interface.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
+#include "components/password_manager/core/browser/password_store/stored_credential.h"
 #include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/stub_password_manager_client.h"
+#include "components/password_manager/core/browser/stub_password_manager_driver.h"
 #include "components/password_manager/core/common/password_manager_pref_names.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/testing_pref_service.h"
@@ -55,6 +60,8 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/scheme_host_port.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/device_info.h"
@@ -118,6 +125,20 @@ class MockPasswordManagerClient
   MOCK_METHOD(bool, IsOffTheRecord, (), (const, override));
 };
 
+class TestPasswordManagerDriver
+    : public password_manager::StubPasswordManagerDriver {
+ public:
+  TestPasswordManagerDriver(const GURL& url, const url::Origin& origin)
+      : url_(url), origin_(origin) {}
+
+  const GURL& GetLastCommittedURL() const override { return url_; }
+  const url::Origin& GetLastCommittedOrigin() const override { return origin_; }
+
+ private:
+  GURL url_;
+  url::Origin origin_;
+};
+
 PasswordForm GetTestAndroidCredential() {
   PasswordForm form;
   form.scheme = PasswordForm::Scheme::kHtml;
@@ -148,6 +169,49 @@ PasswordForm GetTestProxyCredential() {
   form.password_value = PasswordString(kTestPassword);
   return form;
 }
+
+StoredCredential MakeStoredCredential(
+    std::u16string username,
+    std::u16string password,
+    PasswordForm::Store store,
+    affiliations::MatchType match_type = affiliations::MatchType::kExact) {
+  StoredCredential credential;
+  credential.username_value = std::move(username);
+  credential.password_value = PasswordString(std::move(password));
+  credential.in_store = store;
+  credential.match_type = match_type;
+  return credential;
+}
+
+template <typename... Args>
+std::vector<StoredCredential> MakeMatches(Args&&... args) {
+  std::vector<StoredCredential> matches;
+  matches.reserve(sizeof...(args));
+  (matches.push_back(std::forward<Args>(args)), ...);
+  return matches;
+}
+
+struct SameOriginFrameUrlTestCase {
+  std::string_view name;
+  std::string_view frame_url;
+  // When set, the frame's origin is derived from `inherited_origin_url`
+  // instead of `frame_url` (e.g., `about:blank` / `about:srcdoc` inheriting an
+  // origin).
+  std::optional<std::string_view> inherited_origin_url = std::nullopt;
+  bool expect_opaque_origin = false;
+  std::string_view expected_effective_url;
+};
+
+class MockFillingPasswordManagerClient
+    : public password_manager::StubPasswordManagerClient {
+ public:
+  using password_manager::StubPasswordManagerClient::IsFillingEnabled;
+  MOCK_METHOD(bool,
+              IsFillingEnabled,
+              (const url::Origin&, base::optional_ref<const GURL>),
+              (const, override));
+  MOCK_METHOD(url::Origin, GetLastCommittedOrigin, (), (const, override));
+};
 
 }  // namespace
 
@@ -1235,6 +1299,39 @@ TEST_F(ShouldShowTrustedVaultErrorInAutofillTest, ExcludedUrls) {
   }
 }
 
+TEST_F(ShouldShowTrustedVaultErrorInAutofillTest,
+       SuppressedOnEmbeddedGoogleSubframe) {
+  EXPECT_CALL(*mock_account_store_, GetError())
+      .WillRepeatedly(
+          Return(password_manager::ActionableError::kTrustedVaultKeyNeeded));
+
+  TestPasswordManagerDriver driver(
+      GURL("https://accounts.google.com/signin"),
+      url::Origin::Create(GURL("https://accounts.google.com")));
+  EXPECT_FALSE(ShouldShowTrustedVaultErrorInAutofill(&client_, &driver));
+}
+
+TEST_F(ShouldShowTrustedVaultErrorInAutofillTest,
+       SuppressedOnOpaqueSubframeOrigin) {
+  EXPECT_CALL(*mock_account_store_, GetError())
+      .WillRepeatedly(
+          Return(password_manager::ActionableError::kTrustedVaultKeyNeeded));
+
+  TestPasswordManagerDriver driver(GURL("about:blank"), url::Origin());
+  EXPECT_FALSE(ShouldShowTrustedVaultErrorInAutofill(&client_, &driver));
+}
+
+TEST_F(ShouldShowTrustedVaultErrorInAutofillTest,
+       AllowedOnSameOriginAboutBlankSubframe) {
+  EXPECT_CALL(*mock_account_store_, GetError())
+      .WillRepeatedly(
+          Return(password_manager::ActionableError::kTrustedVaultKeyNeeded));
+
+  TestPasswordManagerDriver driver(
+      GURL("about:blank"), url::Origin::Create(GURL("https://example.com")));
+  EXPECT_TRUE(ShouldShowTrustedVaultErrorInAutofill(&client_, &driver));
+}
+
 TEST_F(ShouldShowTrustedVaultErrorInAutofillTest, AccountStoreError) {
   EXPECT_CALL(*mock_account_store_, GetError())
       .WillRepeatedly(
@@ -1285,8 +1382,7 @@ TEST_F(ShouldShowTrustedVaultErrorInAutofillTest, PasswordSyncDisabled) {
 
 #if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_LINUX) && \
     !BUILDFLAG(IS_CHROMEOS)
-TEST(ShouldShowTrustedVaultErrorInAutofillTest,
-     DisabledOnNonDesktopPlatforms) {
+TEST(ShouldShowTrustedVaultErrorInAutofillTest, DisabledOnNonDesktopPlatforms) {
   MockPasswordManagerClient client;
   EXPECT_FALSE(ShouldShowTrustedVaultErrorInAutofill(&client));
 }
@@ -1424,6 +1520,53 @@ TEST_F(PasswordManagerUtilTrustedVaultErrorTest,
       GetRecoverableErrorBlockingPasswordSaving(&mock_client_, &form_manager),
       std::nullopt);
 }
+
+TEST_F(PasswordManagerUtilTrustedVaultErrorTest,
+       IsSavingBlockedByTrustedVaultErrorForMatchingPasswordLocalEdit) {
+  EnableSyncForTestAccount();
+  auto account_store =
+      base::MakeRefCounted<password_manager::MockPasswordStoreInterface>();
+  EXPECT_CALL(mock_client_, GetAccountPasswordStore)
+      .WillRepeatedly(Return(account_store.get()));
+  EXPECT_CALL(*account_store, GetError)
+      .WillRepeatedly(Return(ActionableError::kTrustedVaultKeyNeeded));
+
+  PasswordForm pending;
+  pending.username_value = kTestUsername;
+  pending.password_value = PasswordString(kTestPassword);
+  pending.match_type = affiliations::MatchType::kExact;
+
+  std::vector<StoredCredential> matches = MakeMatches(MakeStoredCredential(
+      kTestUsername, kTestPassword, PasswordForm::Store::kProfileStore));
+
+  testing::NiceMock<password_manager::MockPasswordFormManagerForUI>
+      form_manager;
+  ON_CALL(form_manager, GetPendingCredentials())
+      .WillByDefault(testing::ReturnRef(pending));
+  ON_CALL(form_manager, GetBestMatches()).WillByDefault([&matches]() {
+    return base::span<const StoredCredential>(matches);
+  });
+
+  EXPECT_FALSE(
+      IsSavingBlockedByTrustedVaultError(&mock_client_, &form_manager));
+  EXPECT_EQ(
+      GetRecoverableErrorBlockingPasswordSaving(&mock_client_, &form_manager),
+      std::nullopt);
+
+  // Adding an account-store credential with the same password blocks saving
+  // even when the username is cleared.
+  pending.username_value.clear();
+  matches =
+      MakeMatches(MakeStoredCredential(u"", kTestPassword,
+                                       PasswordForm::Store::kProfileStore),
+                  MakeStoredCredential(kTestUsername, kTestPassword,
+                                       PasswordForm::Store::kAccountStore));
+
+  EXPECT_TRUE(IsSavingBlockedByTrustedVaultError(&mock_client_, &form_manager));
+  EXPECT_EQ(
+      GetRecoverableErrorBlockingPasswordSaving(&mock_client_, &form_manager),
+      ActionableError::kTrustedVaultKeyNeeded);
+}
 #endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 
 #if BUILDFLAG(IS_IOS)
@@ -1517,5 +1660,240 @@ TEST(PasswordManagerUtilBiometricPromoTest,
   EXPECT_TRUE(ShouldShowBiometricAuthenticationBeforeFillingPromo(&client));
 }
 #endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+
+class IsLocalPasswordUpdateTest : public testing::Test {
+ protected:
+  IsLocalPasswordUpdateTest() {
+    pending_.username_value = kTestUsername;
+    pending_.password_value = PasswordString(kTestPassword);
+    ON_CALL(form_manager_, GetPendingCredentials())
+        .WillByDefault(testing::ReturnRef(pending_));
+    ON_CALL(form_manager_, GetBestMatches()).WillByDefault([this]() {
+      return base::span<const StoredCredential>(matches_);
+    });
+  }
+
+  PasswordForm pending_;
+  std::vector<StoredCredential> matches_;
+  testing::NiceMock<password_manager::MockPasswordFormManagerForUI>
+      form_manager_;
+};
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsFalseForNullFormManager) {
+  EXPECT_FALSE(IsLocalPasswordUpdate(nullptr));
+}
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsTrueForLocalPasswordUpdate) {
+  EXPECT_CALL(form_manager_, IsPasswordUpdate()).WillOnce(Return(true));
+  EXPECT_CALL(form_manager_,
+              IsUpdateAffectingPasswordsStoredInTheGoogleAccount())
+      .WillOnce(Return(false));
+
+  EXPECT_TRUE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsFalseForAccountPasswordUpdate) {
+  EXPECT_CALL(form_manager_, IsPasswordUpdate()).WillOnce(Return(true));
+  EXPECT_CALL(form_manager_,
+              IsUpdateAffectingPasswordsStoredInTheGoogleAccount())
+      .WillOnce(Return(true));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsFalseWhenNoBestMatches) {
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsTrueForExactLocalMatchWithSamePassword) {
+  matches_ = MakeMatches(MakeStoredCredential(
+      kTestUsername, kTestPassword, PasswordForm::Store::kProfileStore));
+
+  EXPECT_TRUE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsFalseForDualStoreMatchWithSamePassword) {
+  matches_ = MakeMatches(MakeStoredCredential(
+      kTestUsername, kTestPassword,
+      PasswordForm::Store::kProfileStore | PasswordForm::Store::kAccountStore));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsFalseWhenExactAccountMatchHasDifferentPassword) {
+  matches_ =
+      MakeMatches(MakeStoredCredential(kTestUsername, kTestPassword,
+                                       PasswordForm::Store::kProfileStore),
+                  MakeStoredCredential(kTestUsername, u"old_password",
+                                       PasswordForm::Store::kAccountStore));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsFalseForLocalPslMatchWithDifferentPassword) {
+  matches_ = MakeMatches(MakeStoredCredential(
+      kTestUsername, u"old_password", PasswordForm::Store::kProfileStore,
+      affiliations::MatchType::kPSL));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsFalseWhenEmptyUsernameMatchesAccountCredentialByPassword) {
+  pending_.username_value.clear();
+  matches_ =
+      MakeMatches(MakeStoredCredential(u"", kTestPassword,
+                                       PasswordForm::Store::kProfileStore),
+                  MakeStoredCredential(kTestUsername, kTestPassword,
+                                       PasswordForm::Store::kAccountStore));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest,
+       ReturnsFalseForChangeSubmissionWithPslAccountMatch) {
+  pending_.type = PasswordForm::Type::kChangeSubmission;
+  matches_ =
+      MakeMatches(MakeStoredCredential(kTestUsername, kTestPassword,
+                                       PasswordForm::Store::kProfileStore),
+                  MakeStoredCredential(kTestUsername, u"old_password",
+                                       PasswordForm::Store::kAccountStore,
+                                       affiliations::MatchType::kPSL));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsFalseForFederatedCredential) {
+  pending_.federation_origin = url::SchemeHostPort(GURL(kTestFederationURL));
+  matches_ = MakeMatches(MakeStoredCredential(
+      kTestUsername, kTestPassword, PasswordForm::Store::kProfileStore));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+TEST_F(IsLocalPasswordUpdateTest, ReturnsFalseForGeneratedPassword) {
+  pending_.type = PasswordForm::Type::kGenerated;
+  matches_ = MakeMatches(MakeStoredCredential(
+      kTestUsername, kTestPassword, PasswordForm::Store::kProfileStore));
+
+  EXPECT_FALSE(IsLocalPasswordUpdate(&form_manager_));
+}
+
+class IsFillingEnabledForFrameUrlTest
+    : public testing::TestWithParam<SameOriginFrameUrlTestCase> {};
+
+TEST_P(IsFillingEnabledForFrameUrlTest, ChecksEffectiveUrlOnce) {
+  const SameOriginFrameUrlTestCase& test_case = GetParam();
+  const GURL frame_url(test_case.frame_url);
+  const url::Origin origin =
+      test_case.inherited_origin_url.has_value()
+          ? url::Origin::Create(GURL(*test_case.inherited_origin_url))
+          : url::Origin::Create(frame_url);
+  ASSERT_EQ(origin.opaque(), test_case.expect_opaque_origin);
+
+  TestPasswordManagerDriver driver(frame_url, origin);
+  testing::NiceMock<MockFillingPasswordManagerClient> client;
+  ON_CALL(client, GetLastCommittedOrigin()).WillByDefault(Return(origin));
+  EXPECT_CALL(
+      client,
+      IsFillingEnabled(
+          origin, testing::Optional(GURL(test_case.expected_effective_url))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(client, IsFillingEnabled(origin, testing::Eq(std::nullopt)))
+      .Times(0);
+
+  EXPECT_TRUE(IsFillingEnabledForFrame(client, driver));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    IsFillingEnabledForFrameUrlTest,
+    testing::Values(
+        SameOriginFrameUrlTestCase{
+            .name = "StandardHttps",
+            .frame_url = "https://example.com/change-password",
+            .expected_effective_url = "https://example.com/change-password",
+        },
+        SameOriginFrameUrlTestCase{
+            .name = "AboutBlankInheritedOrigin",
+            .frame_url = "about:blank",
+            .inherited_origin_url = "https://example.com",
+            .expected_effective_url = "https://example.com/",
+        },
+        SameOriginFrameUrlTestCase{
+            .name = "AboutSrcdocInheritedOrigin",
+            .frame_url = "about:srcdoc",
+            .inherited_origin_url = "https://example.com",
+            .expected_effective_url = "https://example.com/",
+        },
+        SameOriginFrameUrlTestCase{
+            .name = "AboutBlankOpaqueOrigin",
+            .frame_url = "about:blank",
+            .expect_opaque_origin = true,
+            .expected_effective_url = "",
+        },
+        SameOriginFrameUrlTestCase{
+            .name = "DataUrl",
+            .frame_url = "data:text/html,<input type=password>",
+            .expect_opaque_origin = true,
+            .expected_effective_url = "data:text/html,<input type=password>",
+        }),
+    [](const testing::TestParamInfo<SameOriginFrameUrlTestCase>& info) {
+      return std::string(info.param.name);
+    });
+
+class CheckFillingEnabledForFrameTest : public testing::Test {
+ protected:
+  CheckFillingEnabledForFrameTest()
+      : main_origin_(url::Origin::Create(GURL("https://example.com"))),
+        subframe_url_("https://accounts.example.com/change"),
+        subframe_origin_(url::Origin::Create(subframe_url_)),
+        driver_(subframe_url_, subframe_origin_) {
+    ON_CALL(client_, GetLastCommittedOrigin())
+        .WillByDefault(Return(main_origin_));
+  }
+
+  testing::NiceMock<MockFillingPasswordManagerClient> client_;
+  url::Origin main_origin_;
+  GURL subframe_url_;
+  url::Origin subframe_origin_;
+  TestPasswordManagerDriver driver_;
+};
+
+TEST_F(CheckFillingEnabledForFrameTest, CrossOriginSubframe_BothEnabled) {
+  EXPECT_CALL(client_, IsFillingEnabled(subframe_origin_,
+                                        testing::Optional(subframe_url_)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(client_,
+              IsFillingEnabled(main_origin_, testing::Eq(std::nullopt)))
+      .WillOnce(Return(true));
+  EXPECT_EQ(CheckFillingEnabledForFrame(client_, driver_),
+            FrameFillingStatus::kAllowed);
+}
+
+TEST_F(CheckFillingEnabledForFrameTest, CrossOriginSubframe_MainFrameDisabled) {
+  EXPECT_CALL(client_, IsFillingEnabled(subframe_origin_,
+                                        testing::Optional(subframe_url_)))
+      .WillOnce(Return(true));
+  EXPECT_CALL(client_,
+              IsFillingEnabled(main_origin_, testing::Eq(std::nullopt)))
+      .WillOnce(Return(false));
+  EXPECT_EQ(CheckFillingEnabledForFrame(client_, driver_),
+            FrameFillingStatus::kMainFrameDisabled);
+}
+
+TEST_F(CheckFillingEnabledForFrameTest,
+       CrossOriginSubframe_SubframeDisabledShortCircuits) {
+  EXPECT_CALL(client_, IsFillingEnabled(subframe_origin_,
+                                        testing::Optional(subframe_url_)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(client_, IsFillingEnabled(main_origin_, _)).Times(0);
+  EXPECT_EQ(CheckFillingEnabledForFrame(client_, driver_),
+            FrameFillingStatus::kTargetFrameDisabled);
+}
 
 }  // namespace password_manager_util

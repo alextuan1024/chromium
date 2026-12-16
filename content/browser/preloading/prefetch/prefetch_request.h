@@ -10,6 +10,7 @@
 
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
+#include "base/unguessable_token.h"
 #include "content/browser/preloading/prefetch/prefetch_key.h"
 #include "content/browser/preloading/prefetch/prefetch_params.h"
 #include "content/browser/preloading/prefetch/prefetch_type.h"
@@ -23,6 +24,7 @@
 #include "net/http/http_no_vary_search_data.h"
 #include "net/http/http_request_headers.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
+#include "services/network/public/mojom/client_security_state.mojom.h"
 #include "third_party/blink/public/mojom/loader/referrer.mojom.h"
 #include "url/origin.h"
 
@@ -67,11 +69,13 @@ class CONTENT_EXPORT PrefetchRendererInitiatorInfo final {
   PrefetchDocumentManager* prefetch_document_manager() const {
     return prefetch_document_manager_.get();
   }
-  const std::optional<base::UnguessableToken>& devtools_navigation_token()
-      const {
+  const base::UnguessableToken& devtools_navigation_token() const {
     return devtools_navigation_token_;
   }
   ukm::SourceId ukm_source_id() const { return ukm_source_id_; }
+  const network::mojom::ClientSecurityStatePtr& GetClientSecurityState() const {
+    return client_security_state_;
+  }
 
  private:
   // The RenderFrameHostId/PrefetchDocumentManager of the Document that
@@ -81,9 +85,10 @@ class CONTENT_EXPORT PrefetchRendererInitiatorInfo final {
   base::WeakPtr<PrefetchDocumentManager> prefetch_document_manager_;
 
   // A DevTools token used to identify initiator document.
-  std::optional<base::UnguessableToken> devtools_navigation_token_;
+  base::UnguessableToken devtools_navigation_token_;
 
   ukm::SourceId ukm_source_id_;
+  network::mojom::ClientSecurityStatePtr client_security_state_;
 };
 
 // For browser-initiated prefetches.
@@ -436,9 +441,9 @@ class CONTENT_EXPORT PrefetchRequest final {
   const PreloadingHoldbackStatus holdback_status_override_;
 
   // Whether to add the X-Client-Data header with experiment IDs from field
-  // trials. This will not be applied to redirects. Currently, this is
-  // configured for browser-initiated prefetch that doesn't depend on web
-  // content. Default value is `true`.
+  // trials on initial requests (and strip it on ineligible redirects).
+  // Currently, this is configured for browser-initiated prefetch that doesn't
+  // depend on web content. Default value is `true`.
   const bool should_append_variations_header_;
 
   // Whether the caller of prefetches requests to disable

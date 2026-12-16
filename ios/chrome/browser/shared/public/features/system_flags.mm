@@ -18,7 +18,6 @@
 #import "build/branding_buildflags.h"
 #import "components/autofill/core/common/autofill_switches.h"
 #import "components/password_manager/core/common/password_manager_features.h"
-#import "components/segmentation_platform/public/constants.h"
 #import "components/variations/variations_associated_data.h"
 #import "components/version_info/channel.h"
 #import "ios/chrome/browser/flags/chrome_switches.h"
@@ -52,8 +51,6 @@ NSString* const kForceExperienceForDeviceSwitcherExperimentalSettings =
 // transitive `//ios/web` dependencies are disallowed.
 constexpr std::string_view kForcedDeviceSwitcherAndroidPhoneSegment =
     "AndroidPhone";
-NSString* const kForceExperienceForShopperExperimentalSettings =
-    @"ForceExperienceForShopper";
 NSString* const kSafetyCheckUpdateChromeStateOverride =
     @"SafetyCheckUpdateChromeStateOverride";
 NSString* const kSafetyCheckPasswordStateOverride =
@@ -94,6 +91,20 @@ NSString* const kForcedPushNotificationType = @"ForcedPushNotificationType";
 NSString* const kForcedPushNotificationDelay = @"ForcedPushNotificationDelay";
 NSString* const kEnableAppSwitcherAISummarizationTestingExternalURL =
     @"EnableAppSwitcherAISummarizationTestingExternalURL";
+
+// Returns whether the GWS URL overrides are honored on `channel`.
+bool AreGwsURLOverridesAllowedForChannel(version_info::Channel channel) {
+  switch (channel) {
+    case version_info::Channel::UNKNOWN:
+    case version_info::Channel::CANARY:
+    case version_info::Channel::DEV:
+      return true;
+    case version_info::Channel::BETA:
+    case version_info::Channel::STABLE:
+      return false;
+  }
+}
+
 }  // namespace
 
 namespace experimental_flags {
@@ -304,24 +315,6 @@ std::optional<bool> IsForcedDeviceSwitcherAndroidPhone() {
   return forced_segment == kForcedDeviceSwitcherAndroidPhoneSegment;
 }
 
-std::string GetSegmentForForcedShopperExperience() {
-  // Checks iOS Experimental Settings.
-  std::string segment =
-      [[NSUserDefaults standardUserDefaults]
-          boolForKey:kForceExperienceForShopperExperimentalSettings]
-          ? segmentation_platform::kShoppingUserUmaName
-          : segmentation_platform::kLegacyNegativeLabel;
-  if (segment.empty()) {
-    // Checks command line flag.
-    base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-    if (command_line->HasSwitch(switches::kForceShopperExperience)) {
-      segment =
-          command_line->GetSwitchValueNative(switches::kForceShopperExperience);
-    }
-  }
-  return segment;
-}
-
 bool SimulatePostDeviceRestore() {
   return [[NSUserDefaults standardUserDefaults]
       boolForKey:kSimulatePostDeviceRestore];
@@ -400,11 +393,17 @@ bool EnableAIPrototypingMenu() {
 }
 
 NSString* GetLensResultPanelGwsURL() {
+  if (!AreGwsURLOverridesAllowedForChannel(GetChannel())) {
+    return nil;
+  }
   return [[NSUserDefaults standardUserDefaults]
       stringForKey:kLensResultPanelGwsURL];
 }
 
 NSString* GetCobrowseGwsURL() {
+  if (!AreGwsURLOverridesAllowedForChannel(GetChannel())) {
+    return nil;
+  }
   return [[NSUserDefaults standardUserDefaults] stringForKey:kCobrowseGwsURL];
 }
 

@@ -8,10 +8,10 @@
 #include "chrome/browser/chrome_browser_interface_binders_webui_parts.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_ui.h"
 #include "chrome/browser/glic/experimental_opt_in/glic_experimental_opt_in_ui.h"
-#include "chrome/browser/glic/host/glic_internals_ui.h"
 #include "chrome/browser/glic/host/glic_overlay_ui.h"
-#include "chrome/browser/glic/host/glic_ui.h"
+#include "chrome/browser/glic/internals/glic_internals_ui.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/ttc/core/buildflags.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/webui/private_ai_internals/private_ai_internals_ui.h"
 #include "chrome/common/buildflags.h"
@@ -31,7 +31,6 @@
 #include "mojo/public/cpp/bindings/binder_map.h"
 
 #if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_DESKTOP_ANDROID)
-#include "chrome/browser/ttc/core/buildflags.h"
 #if BUILDFLAG(ENABLE_TTC_WEBUI)
 #include "chrome/browser/ttc/core/eval_harness.mojom.h"
 #include "chrome/browser/ttc/core/switches.h"
@@ -39,6 +38,11 @@
 #include "chrome/browser/ui/webui/ai_overlay_dialog/ai_overlay_dialog.mojom.h"
 #include "chrome/browser/ui/webui/ai_overlay_dialog/ai_overlay_dialog_untrusted_ui.h"
 #endif  // !BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_DESKTOP_ANDROID)
+
+#if BUILDFLAG(ENABLE_TTC_DEBUG_TOOLS)
+#include "chrome/browser/ttc/debug/ttc_debug.mojom.h"
+#include "chrome/browser/ttc/debug/ttc_internals_ui.h"
+#endif  // BUILDFLAG(ENABLE_TTC_DEBUG_TOOLS)
 
 #if BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
 #include "chrome/browser/resources/certificate_manager/certificate_manager.mojom.h"
@@ -70,6 +74,12 @@
 #include "chrome/browser/ui/webui/signin/signout_confirmation/signout_confirmation_ui.h"
 #endif
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/glic/tab_picker/glic_tab_picker.mojom.h"
+#include "chrome/browser/glic/tab_picker/glic_tab_picker_ui.h"
+#include "extensions/common/extension_features.h"
+#endif
+
 #if BUILDFLAG(ENABLE_EXTENSIONS)
 #include "chrome/browser/ui/webui/extensions_zero_state_promo/zero_state_promo_ui.h"
 #endif
@@ -78,6 +88,10 @@
 #include "components/guest_view/browser/slim_web_view/slim_web_view.mojom.h"  // nogncheck
 #endif
 
+#if BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION) && !BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/ui/webui/on_device_translation_internals/on_device_translation_internals.mojom.h"
+#include "chrome/browser/ui/webui/on_device_translation_internals/on_device_translation_internals_ui.h"
+#endif  // BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION) && !BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_SESSION_SERVICE)
 #include "chrome/browser/ui/webui/tab_strip_internals/tab_strip_internals_ui.h"
@@ -87,10 +101,10 @@
 #include "chrome/browser/ui/webui/watermark/watermark_ui.h"
 #endif
 
-#if BUILDFLAG(FULL_SAFE_BROWSING)
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 #include "chrome/browser/ui/webui/reset_password/reset_password.mojom.h"
 #include "chrome/browser/ui/webui/reset_password/reset_password_ui.h"
-#endif  // BUILDFLAG(FULL_SAFE_BROWSING)
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 namespace chrome::internal {
 
@@ -153,38 +167,43 @@ void PopulateChromeWebUIFrameBindersPartsFeatures(
   if (glic::GlicEnabling::IsProfileEligible(Profile::FromBrowserContext(
           render_frame_host->GetProcess()->GetBrowserContext()))) {
     // Register binders for all eligible profiles.
-
-    // For GlicUI, the WebUI page will check whether Glic is policy-enabled and
-    // restrict access if needed.
-    RegisterWebUIControllerInterfaceBinder<glic::mojom::PageHandlerFactory,
-                                           glic::GlicUI>(map);
     RegisterWebUIControllerInterfaceBinder<
         glic::mojom::GlicOverlayPageHandlerFactory, glic::GlicOverlayUI>(map);
     RegisterWebUIControllerInterfaceBinder<
-        glic::mojom::GlicPreloadHandlerFactory, glic::GlicUI>(map);
-    RegisterWebUIControllerInterfaceBinder<
         glic::mojom::ExperimentalOptInPageHandler,
         glic::GlicExperimentalOptInUI>(map);
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    if (base::FeatureList::IsEnabled(
+            extensions_features::kApiGlicPrivateTabSharing)) {
+      RegisterWebUIControllerInterfaceBinder<
+          glic::tab_picker::mojom::PageHandlerFactory, glic::GlicTabPickerUI>(
+          map);
+    }
+#endif
   }
 
   if (glic::GlicEnabling::IsInternalsWebUIEnabled(Profile::FromBrowserContext(
           render_frame_host->GetProcess()->GetBrowserContext()))) {
     RegisterWebUIControllerInterfaceBinder<
-        glic::mojom::InternalsPageHandlerFactory, glic::GlicUI,
-        glic::GlicInternalsUI>(map);
+        glic::mojom::InternalsPageHandlerFactory, glic::GlicInternalsUI>(map);
   }
 #if !BUILDFLAG(ENABLE_EXTENSIONS_CORE)
   if (base::FeatureList::IsEnabled(contextual_tasks::kContextualTasks)) {
     RegisterWebUIControllerInterfaceBinder<
-        guest_view::mojom::PageHandlerFactory, glic::GlicUI,
-        glic::GlicExperimentalOptInUI, ContextualTasksUI>(map);
+        guest_view::mojom::PageHandlerFactory, glic::GlicExperimentalOptInUI,
+        ContextualTasksUI>(map);
   } else {
     RegisterWebUIControllerInterfaceBinder<
-        guest_view::mojom::PageHandlerFactory, glic::GlicUI,
-        glic::GlicExperimentalOptInUI>(map);
+        guest_view::mojom::PageHandlerFactory, glic::GlicExperimentalOptInUI>(
+        map);
   }
 #endif
 
+#if BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION) && !BUILDFLAG(IS_CHROMEOS)
+  RegisterWebUIControllerInterfaceBinder<
+      on_device_translation_internals::mojom::PageHandlerFactory,
+      OnDeviceTranslationInternalsUI>(map);
+#endif  // BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION) && !BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_SESSION_SERVICE)
   RegisterWebUIControllerInterfaceBinder<
@@ -202,10 +221,15 @@ void PopulateChromeWebUIFrameBindersPartsFeatures(
         private_ai::PrivateAiInternalsUI>(map);
   }
 
-#if BUILDFLAG(FULL_SAFE_BROWSING)
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   RegisterWebUIControllerInterfaceBinder<::mojom::ResetPasswordHandler,
                                          ResetPasswordUI>(map);
 #endif
+
+#if BUILDFLAG(ENABLE_TTC_DEBUG_TOOLS)
+  RegisterWebUIControllerInterfaceBinder<ttc_debug::mojom::PageHandlerFactory,
+                                         ttc::TtcInternalsUI>(map);
+#endif  // BUILDFLAG(ENABLE_TTC_DEBUG_TOOLS)
 }
 
 void PopulateChromeWebUIFrameInterfaceBrokersUntrustedPartsFeatures(

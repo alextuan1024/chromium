@@ -142,6 +142,21 @@ MediaQueryEvaluatorTestCase g_display_state_test_cases[] = {
     {"(display-state: @junk normal)", false},
 };
 
+// Evaluated with an application context whose applied display mode is
+// `browser`. `application` and `browser` match concurrently.
+MediaQueryEvaluatorTestCase g_display_mode_application_match_cases[] = {
+    {"(display-mode: application)", true},
+    {"(display-mode: browser)", true},
+    {"(display-mode: application) and (display-mode: browser)", true},
+    {"(display-mode: standalone)", false},
+};
+
+// Evaluated when the top-level context is not an application context.
+MediaQueryEvaluatorTestCase g_display_mode_application_no_match_cases[] = {
+    {"(display-mode: application)", false},
+    {"(display-mode: browser)", true},
+};
+
 MediaQueryEvaluatorTestCase g_resizable_test_cases[] = {
     {"(resizable)", true},
     {"not (resizable)", false},
@@ -313,6 +328,49 @@ MediaQueryEvaluatorTestCase g_prefersreducedtransparency_reduce_cases[] = {
     {"(prefers-reduced-transparency)", true},
     {"(prefers-reduced-transparency: reduce)", true},
     {"(prefers-reduced-transparency: no-preference)", false},
+};
+
+MediaQueryEvaluatorTestCase g_prefersboldtext_nopreference_cases[] = {
+    {"(prefers-bold-text)", false},
+    {"(prefers-bold-text: bold)", false},
+    {"(prefers-bold-text: no-preference)", true},
+    {"(PREFERS-BOLD-TEXT: NO-PREFERENCE)", true},
+    {"(PREFERS-BOLD-TEXT: BOLD)", false},
+    {"not (prefers-bold-text)", true},
+    {"not (prefers-bold-text: bold)", true},
+    {"not (prefers-bold-text: no-preference)", false},
+    {"(prefers-bold-text = bold)", false},
+    {"(prefers-bold-text >= bold)", false},
+    {"(prefers-bold-text: 0)", false},
+    {"(prefers-bold-text: none)", false},
+    {"(prefers-bold-text: bolder)", false},
+    {"(prefers-bold-text: 10px)", false},
+};
+
+MediaQueryEvaluatorTestCase g_prefersboldtext_bold_cases[] = {
+    {"(prefers-bold-text)", true},
+    {"(prefers-bold-text: bold)", true},
+    {"(prefers-bold-text: no-preference)", false},
+    {"(PREFERS-BOLD-TEXT: BOLD)", true},
+    {"(PREFERS-BOLD-TEXT: NO-PREFERENCE)", false},
+    {"not (prefers-bold-text)", false},
+    {"not (prefers-bold-text: bold)", false},
+    {"not (prefers-bold-text: no-preference)", true},
+    {"(prefers-bold-text = bold)", false},
+    {"(prefers-bold-text >= bold)", false},
+    {"(prefers-bold-text: 0)", false},
+    {"(prefers-bold-text: none)", false},
+    {"(prefers-bold-text: bolder)", false},
+    {"(prefers-bold-text: 10px)", false},
+};
+
+MediaQueryEvaluatorTestCase g_prefersboldtext_disabled_cases[] = {
+    {"(prefers-bold-text)", false},
+    {"(prefers-bold-text: bold)", false},
+    {"(prefers-bold-text: no-preference)", false},
+    {"not (prefers-bold-text)", false},
+    {"not (prefers-bold-text: bold)", false},
+    {"not (prefers-bold-text: no-preference)", false},
 };
 
 MediaQueryEvaluatorTestCase g_navigationcontrols_back_button_cases[] = {
@@ -638,6 +696,34 @@ TEST(MediaQueryEvaluatorTest, Cached) {
   }
 }
 
+TEST(MediaQueryEvaluatorTest, CachedDisplayModeApplication) {
+  ScopedDisplayModeApplicationForTest scoped_feature(true);
+
+  MediaValuesCached::MediaValuesCachedData data;
+  data.display_mode = blink::mojom::DisplayMode::kBrowser;
+
+  // Application context whose applied display mode is `browser`: both
+  // `application` and `browser` match (they are not mutually exclusive).
+  {
+    data.application_context = blink::mojom::ApplicationContext::kApplication;
+    MediaValues* media_values = MakeGarbageCollected<MediaValuesCached>(data);
+    MediaQueryEvaluator* media_query_evaluator =
+        MakeGarbageCollected<MediaQueryEvaluator>(media_values);
+    TestMQEvaluator(g_display_mode_application_match_cases,
+                    media_query_evaluator);
+  }
+
+  // Not an application context: `application` does not match.
+  {
+    data.application_context = blink::mojom::ApplicationContext::kNone;
+    MediaValues* media_values = MakeGarbageCollected<MediaValuesCached>(data);
+    MediaQueryEvaluator* media_query_evaluator =
+        MakeGarbageCollected<MediaQueryEvaluator>(media_values);
+    TestMQEvaluator(g_display_mode_application_no_match_cases,
+                    media_query_evaluator);
+  }
+}
+
 TEST(MediaQueryEvaluatorTest, Dynamic) {
   test::TaskEnvironment task_environment;
   auto page_holder = std::make_unique<DummyPageHolder>(gfx::Size(500, 500));
@@ -783,6 +869,43 @@ TEST(MediaQueryEvaluatorTest, CachedPrefersReducedTransparency) {
         MakeGarbageCollected<MediaQueryEvaluator>(media_values);
     TestMQEvaluator(g_prefersreducedtransparency_reduce_cases,
                     media_query_evaluator);
+  }
+}
+
+TEST(MediaQueryEvaluatorTest, CachedPrefersBoldText) {
+  MediaValuesCached::MediaValuesCachedData data;
+
+  {
+    ScopedPrefersBoldTextForTest scoped_feature(true);
+
+    // prefers-bold-text - no-preference.
+    {
+      data.prefers_bold_text = false;
+      MediaValues* media_values = MakeGarbageCollected<MediaValuesCached>(data);
+      MediaQueryEvaluator* media_query_evaluator =
+          MakeGarbageCollected<MediaQueryEvaluator>(media_values);
+      TestMQEvaluator(g_prefersboldtext_nopreference_cases,
+                      media_query_evaluator);
+    }
+
+    // prefers-bold-text - bold.
+    {
+      data.prefers_bold_text = true;
+      MediaValues* media_values = MakeGarbageCollected<MediaValuesCached>(data);
+      MediaQueryEvaluator* media_query_evaluator =
+          MakeGarbageCollected<MediaQueryEvaluator>(media_values);
+      TestMQEvaluator(g_prefersboldtext_bold_cases, media_query_evaluator);
+    }
+  }
+
+  // Flag disabled: all queries parse as unknown and evaluate to false.
+  {
+    ScopedPrefersBoldTextForTest scoped_feature(false);
+    data.prefers_bold_text = true;
+    MediaValues* media_values = MakeGarbageCollected<MediaValuesCached>(data);
+    MediaQueryEvaluator* media_query_evaluator =
+        MakeGarbageCollected<MediaQueryEvaluator>(media_values);
+    TestMQEvaluator(g_prefersboldtext_disabled_cases, media_query_evaluator);
   }
 }
 

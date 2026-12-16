@@ -277,9 +277,9 @@ export class SettingsCupsPrintersElement extends
     // This request is made in the constructor to fetch the # of saved
     // printers for determining whether the nearby printers section should
     // start open or closed.
-    this.browserProxy_.getCupsSavedPrintersList().then(
-        savedPrinters => this.nearbyPrintersExpanded_ =
-            savedPrinters.printerList.length === 0);
+    this.browserProxy_.getCupsSavedPrintersList().then(savedPrinters => {
+      this.nearbyPrintersExpanded_ = savedPrinters.printerList.length === 0;
+    });
   }
 
   override connectedCallback(): void {
@@ -386,21 +386,18 @@ export class SettingsCupsPrintersElement extends
           CustomEvent<{resultCode: PrinterSetupResult, printerName: string}>):
       void {
     const printerName = event.detail.printerName;
-    switch (event.detail.resultCode) {
-      case PrinterSetupResult.SUCCESS:
-        this.addPrinterResultText_ = loadTimeData.getStringF(
-            'printerAddedSuccessfulMessage', printerName);
-        break;
-      case PrinterSetupResult.EDIT_SUCCESS:
-        this.addPrinterResultText_ = loadTimeData.getStringF(
-            'printerEditedSuccessfulMessage', printerName);
-        break;
-      case PrinterSetupResult.PRINTER_UNREACHABLE:
-        this.addPrinterResultText_ =
-            loadTimeData.getStringF('printerUnavailableMessage', printerName);
-        break;
-      default:
-        assertNotReached();
+    if (event.detail.resultCode === PrinterSetupResult.SUCCESS) {
+      this.addPrinterResultText_ =
+          loadTimeData.getStringF('printerAddedSuccessfulMessage', printerName);
+    } else if (event.detail.resultCode === PrinterSetupResult.EDIT_SUCCESS) {
+      this.addPrinterResultText_ = loadTimeData.getStringF(
+          'printerEditedSuccessfulMessage', printerName);
+    } else if (
+        event.detail.resultCode === PrinterSetupResult.PRINTER_UNREACHABLE) {
+      this.addPrinterResultText_ =
+          loadTimeData.getStringF('printerUnavailableMessage', printerName);
+    } else {
+      assertNotReached();
     }
 
     this.$.errorToast.show();

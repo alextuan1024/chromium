@@ -177,6 +177,18 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrefetchMatchResolverUnblockAsync);
 // - "Accept" request header is added on non-UI thread.
 CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrefetchRevampAcceptHeader);
 
+// Kill switch for stopping an already-decoy prefetch when a redirect is
+// ineligible for a reason unrelated to user state (e.g.
+// `kBlockedByConnectionAllowlist` or `kSchemeIsNotHttps`).
+// TODO(crbug.com/568991236): Remove after confirming stability.
+CONTENT_EXPORT BASE_DECLARE_FEATURE(
+    kPrefetchStopDecoyOnNonUserStateIneligibleRedirect);
+
+// Kill switch for setting `request_initiator` and `is_outermost_main_frame` on
+// prefetch requests, as navigations do.
+// TODO(crbug.com/497335365): Remove it after confirming stability.
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrefetchSetRequestInitiator);
+
 }  // namespace features
 
 #endif  // CONTENT_BROWSER_PRELOADING_PREFETCH_PREFETCH_FEATURES_H_

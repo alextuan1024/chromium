@@ -93,6 +93,7 @@ Ni ellir cadw nodau tudalen newydd yn eich cyfrif nes i chi ddileu rhai. Os bydd
 <translation id="2640367368802736659">Awgrym Chromium: Chwilio'r hyn a welwch gyda Google Lens</translation>
 <translation id="2650312721222849884">I weld eich tabiau o ble bynnag rydych yn defnyddio Chromium, trowch gysoni ymlaen</translation>
 <translation id="2684230048001240293">Gosodwch Chromium fel eich porwr diofyn i gysoni'ch tabiau, eich cyfrineiriau, a'ch gwybodaeth talu ar eich holl ddyfeisiau</translation>
+<translation id="2718579559592158649">Cyflawnwch bethau gydag awto-bori Chromium</translation>
 <translation id="2730884209570016437">Ni all Chromium ddefnyddio'ch camera oherwydd ei fod yn cael ei ddefnyddio gan ap arall</translation>
 <translation id="2798503587425057129">Yn agor y Rhestr Ddarllen Chromium.</translation>
 <translation id="28276745681323897">Gallwch <ph name="BEGIN_LINK" />reoli pa ddata Chromium sy'n cael eu cadw<ph name="END_LINK" /> yn eich Cyfrif Google.
@@ -121,6 +122,7 @@ Am ragor o osodiadau sy'n defnyddio data i wella'ch profiad Chromium, ewch i <ph
 Arhoswch ychydig funudau cyn newid cyfrif. Os byddwch yn newid cyfrif nawr, bydd y data hyn yn cael eu dileu.</translation>
 <translation id="3440830787838130530">Rhannu copi o gyfrinair yn hawdd ac yn ddiogel gyda'ch grŵp teulu yn Rheolwr Cyfrineiriau Google</translation>
 <translation id="3445351634096573377">Agor dolenni o negeseuon a dogfennau yn uniongyrchol yn Chromium.</translation>
+<translation id="3452692166512968448">Mae Gemini yn Chromium yn defnyddio awto-bori i weithio yn eich tabiau a chwblhau tasgau rydych yn eu rhoi iddo. <ph name="BEGIN_LINK" />Dysgu rhagor<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Ni chefnogir ar Chromium Canary</translation>
 <translation id="347967311580159871">Am ragor o osodiadau sy'n defnyddio data i wella'ch profiad Chromium, ewch i <ph name="BEGIN_LINK" />Gwasanaethau Google<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">Ni rannwyd eich cyfrinair. Gwiriwch eich cysylltiad rhyngrwyd a gwnewch yn siŵr eich bod wedi mewngofnodi i Chromium. Ac yna rhowch gynnig arall arni.</translation>
@@ -286,11 +288,11 @@ Pethau i'w hystyried:
 <translation id="6680609900732453726">Cadwch eich pori yn breifat gyda dilysiad dyfais pan fyddwch yn cau Chromium</translation>
 <translation id="6696512128741076907">Gosod Chromium fel eich porwr diofyn i agor dolenni ar unwaith o apiau eraill.</translation>
 <translation id="6752854822223394465">Mae'ch sefydliad wrthi'n gosod Chromium…</translation>
-<translation id="6777348401413221846">Fideo sgrîn lawn o sut i osod Chromium fel y porwr diofyn: Agorwch y gosodiadau Chromium yn iOS, tapiwch 'Default Browser App' a dewiswch Chromium.</translation>
 <translation id="6794054469102824109">Yn Agor Gêm Dino Chromium.</translation>
 <translation id="6820823224820483452">Nid oedd modd i Chromium wirio'r holl gyfrineiriau. Rhowch gynnig arall arni yfory.</translation>
 <translation id="6830782797004194206">Mewngofnodwch yn gyflymach gydag awtolenwi Chromium</translation>
 <translation id="6831043979455480757">Cyfieithu</translation>
+<translation id="6832746847700888936">Rhowch gynnig ar Gemini yn Chromium</translation>
 <translation id="6852419005633611413">Cael mynediad at Chromium yn gyflymach o'ch doc sgrîn hafan</translation>
 <translation id="6852799557929001644">Gallwch gael mynediad at eich cyfrineiriau Chromium a rhagor ar draws apiau eraill ar y ddyfais hon.</translation>
 <translation id="6911341667534646387">Parhewch i ddefnyddio'r data Chromium yn eich Cyfrif Google</translation>
@@ -321,6 +323,7 @@ Dim ond rhywun sydd â'ch cyfrinymadrodd all ddarllen eich data sydd wedi'u hamg
 <translation id="7531461704633548377">O Chromium</translation>
 <translation id="7554983317097061001">Awgrym Chromium: Symudwch Chromium i'r doc</translation>
 <translation id="7576863740961052505">Rheoli gosodiadau Chromium</translation>
+<translation id="7656340475565475526">Gadewch i Chromium bori i chi</translation>
 <translation id="7674213385180944843">Agorwch Gosodiadau &gt; Preifatrwydd &gt; Camera &gt; Chromium a throwch y camera ymlaen.</translation>
 <translation id="7733418656985455268">Awgrym Chromium: Chwilio â Google Lens</translation>
 <translation id="7747820849741499258">Chwilio yn Chromium</translation>
@@ -364,6 +367,7 @@ Dim ond rhywun sydd â'ch cyfrinymadrodd all ddarllen eich data sydd wedi'u hamg
 <translation id="8663480472502753423">Cadwch Chromium yn gyfredol</translation>
 <translation id="8671588626059602995">Sicrhewch fod pob dolen bob amser yn agor yn Chromium.</translation>
 <translation id="8685813584220679697">Mewngofnodi i'r wefan hon a Chromium.</translation>
+<translation id="86879825373524322">Mae Gemini yn Chromium yn defnyddio awto-bori i weithio yn eich tabiau a'ch helpu i gyflawni pethau, megis trefnu apwyntiadau, creu basgedi siopa, a rhagor. Mae'n dangos ei gamau ac yn ceisio cadarnhau cyn cymryd rhai sensitif. Gallwch stopio neu gymryd drosodd unrhyw bryd.</translation>
 <translation id="8697693743327341604">Os byddwch yn dewis neu'n anwybyddu awgrym, bydd Chromium yn addasu i helpu i ddangos awgrymiadau mwy perthnasol i chi yn y dyfodol.</translation>
 <translation id="869832267508702259">Gwnewch Chromium yn borwr diofyn i gael mewnwelediadau Gemini unrhyw le rydych chi'n pori</translation>
 <translation id="8698780336333802489">Mewnforio i Chromium</translation>

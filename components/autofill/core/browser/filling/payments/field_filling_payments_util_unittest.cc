@@ -13,6 +13,7 @@
 
 #include "base/base_paths.h"
 #include "base/files/file_path.h"
+#include "base/i18n/language_tag.h"
 #include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/stl_util.h"
@@ -27,6 +28,7 @@
 #include "components/autofill/core/browser/data_model/payments/credit_card.h"
 #include "components/autofill/core/browser/data_model/payments/credit_card_test_api.h"
 #include "components/autofill/core/browser/field_types.h"
+#include "components/autofill/core/browser/filling/field_filling_util.h"
 #include "components/autofill/core/browser/form_parsing/credit_card_field_parser.h"
 #include "components/autofill/core/browser/form_structure_test_api.h"
 #include "components/autofill/core/browser/heuristic_source.h"
@@ -60,7 +62,8 @@ const std::u16string kMidlineEllipsis3DotsWithoutPadding =
 const std::u16string kMidlineEllipsis4DotsWithoutPadding =
     CreditCard::GetMidlineEllipsisPlainDots(/*num_dots=*/4);
 
-constexpr char kAppLocale[] = "en-US";
+constexpr base::i18n::LanguageTag kAppLocale =
+    base::i18n::GetKnownLanguageTag("en-US");
 
 const std::vector<const char*> NotNumericMonthsContentsNoPlaceholder() {
   const std::vector<const char*> result = {"Jan", "Feb", "Mar", "Apr",
@@ -159,7 +162,7 @@ class FieldFillingPaymentsUtilTest : public testing::Test {
 
   std::u16string GetFillingValueForCreditCard(
       const CreditCard& credit_card,
-      const std::string& app_locale,
+      const base::i18n::LanguageTag& app_locale,
       mojom::ActionPersistence action_persistence,
       const AutofillField& field,
       bool is_cvc_filling_supported) {
@@ -906,15 +909,19 @@ TEST_F(FieldFillingPaymentsUtilTest,
       CREDIT_CARD_EXP_MONTH);
   CreditCard credit_card = test::GetCreditCard();
   credit_card.SetExpirationMonth(8);
-  EXPECT_EQ(GetFillingValueForCreditCard(credit_card, /*app_locale=*/"fr-FR",
-                                         mojom::ActionPersistence::kFill, field,
-                                         /*is_cvc_filling_supported=*/true),
-            u"08 - AOÛT");
+  EXPECT_EQ(
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("fr-FR"),
+          mojom::ActionPersistence::kFill, field,
+          /*is_cvc_filling_supported=*/true),
+      u"08 - AOÛT");
   credit_card.SetExpirationMonth(12);
-  EXPECT_EQ(GetFillingValueForCreditCard(credit_card, /*app_locale=*/"fr-FR",
-                                         mojom::ActionPersistence::kFill, field,
-                                         /*is_cvc_filling_supported=*/true),
-            u"12 - DECEMBRE");
+  EXPECT_EQ(
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("fr-FR"),
+          mojom::ActionPersistence::kFill, field,
+          /*is_cvc_filling_supported=*/true),
+      u"12 - DECEMBRE");
 }
 
 TEST_F(FieldFillingPaymentsUtilTest, FillSelectControlWithMonthName_French) {
@@ -922,22 +929,28 @@ TEST_F(FieldFillingPaymentsUtilTest, FillSelectControlWithMonthName_French) {
       {"JANV", "FÉVR.", "MARS", "décembre"}, CREDIT_CARD_EXP_MONTH);
   CreditCard credit_card = test::GetCreditCard();
   credit_card.SetExpirationMonth(2);
-  EXPECT_EQ(GetFillingValueForCreditCard(credit_card, /*app_locale=*/"fr-FR",
-                                         mojom::ActionPersistence::kFill, field,
-                                         /*is_cvc_filling_supported=*/true),
-            u"FÉVR.");
+  EXPECT_EQ(
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("fr-FR"),
+          mojom::ActionPersistence::kFill, field,
+          /*is_cvc_filling_supported=*/true),
+      u"FÉVR.");
 
   credit_card.SetExpirationMonth(1);
-  EXPECT_EQ(GetFillingValueForCreditCard(credit_card, /*app_locale=*/"fr-FR",
-                                         mojom::ActionPersistence::kFill, field,
-                                         /*is_cvc_filling_supported=*/true),
-            u"JANV");
+  EXPECT_EQ(
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("fr-FR"),
+          mojom::ActionPersistence::kFill, field,
+          /*is_cvc_filling_supported=*/true),
+      u"JANV");
 
   credit_card.SetExpirationMonth(12);
-  EXPECT_EQ(GetFillingValueForCreditCard(credit_card, /*app_locale=*/"fr-FR",
-                                         mojom::ActionPersistence::kFill, field,
-                                         /*is_cvc_filling_supported=*/true),
-            u"décembre");
+  EXPECT_EQ(
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("fr-FR"),
+          mojom::ActionPersistence::kFill, field,
+          /*is_cvc_filling_supported=*/true),
+      u"décembre");
 }
 
 TEST_F(FieldFillingPaymentsUtilTest,
@@ -956,9 +969,10 @@ TEST_F(FieldFillingPaymentsUtilTest,
   ja_field.set_heuristic_type(GetActiveHeuristicSource(),
                               CREDIT_CARD_EXP_MONTH);
   EXPECT_EQ(
-      GetFillingValueForCreditCard(credit_card, /*app_locale=*/"ja",
-                                   mojom::ActionPersistence::kFill, ja_field,
-                                   /*is_cvc_filling_supported=*/true),
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("ja"),
+          mojom::ActionPersistence::kFill, ja_field,
+          /*is_cvc_filling_supported=*/true),
       u"m5");
 
   credit_card.SetExpirationMonth(11);
@@ -967,9 +981,10 @@ TEST_F(FieldFillingPaymentsUtilTest,
        "07 - Jul", "08 - Aug", "09 - Sep", "10 - Oct", "11 - Nov", "12 - Dec"},
       CREDIT_CARD_EXP_MONTH);
   EXPECT_EQ(
-      GetFillingValueForCreditCard(credit_card, /*app_locale=*/"ja",
-                                   mojom::ActionPersistence::kFill, en_field,
-                                   /*is_cvc_filling_supported=*/true),
+      GetFillingValueForCreditCard(
+          credit_card, /*app_locale=*/base::i18n::GetKnownLanguageTag("ja"),
+          mojom::ActionPersistence::kFill, en_field,
+          /*is_cvc_filling_supported=*/true),
       u"11 - Nov");
 }
 
@@ -1057,6 +1072,48 @@ TEST_F(FieldFillingPaymentsUtilTest, FillMonthControl) {
                                          mojom::ActionPersistence::kFill, field,
                                          /*is_cvc_filling_supported=*/true),
             u"2050-03");
+}
+
+// Tests that `<input type="month">` returns an empty value and `UNKNOWN_TYPE`
+// for non-expiration credit card types, and `<input type="date">` does the same
+// for any credit card type, on both fill and preview.
+TEST_F(FieldFillingPaymentsUtilTest,
+       FillIncompatibleControlTypes_ReturnsEmpty) {
+  CreditCard credit_card = test::WithCvc(test::GetCreditCard());
+  credit_card.SetExpirationDateFromString(u"12/2050");
+  CreditCard virtual_card = test::WithCvc(test::GetVirtualCard());
+  virtual_card.SetExpirationDateFromString(u"12/2050");
+
+  auto expect_empty_unknown = [&](FormControlType control_type,
+                                  FieldType field_type) {
+    AutofillField field;
+    field.set_form_control_type(control_type);
+    field.set_heuristic_type(GetActiveHeuristicSource(), field_type);
+
+    for (const mojom::ActionPersistence persistence :
+         {mojom::ActionPersistence::kFill,
+          mojom::ActionPersistence::kPreview}) {
+      for (const CreditCard* card : {&credit_card, &virtual_card}) {
+        const FillingValueAndType result = GetFillingValueAndTypeForCreditCard(
+            *card, kAppLocale, persistence, field,
+            /*is_cvc_filling_supported=*/true);
+        EXPECT_TRUE(result.value.empty());
+        EXPECT_EQ(result.filling_type, UNKNOWN_TYPE);
+      }
+    }
+  };
+
+  for (const FieldType field_type :
+       {CREDIT_CARD_NUMBER, CREDIT_CARD_VERIFICATION_CODE,
+        CREDIT_CARD_STANDALONE_VERIFICATION_CODE, CREDIT_CARD_NAME_FULL}) {
+    expect_empty_unknown(FormControlType::kInputMonth, field_type);
+  }
+  for (const FieldType field_type :
+       {CREDIT_CARD_NUMBER, CREDIT_CARD_VERIFICATION_CODE,
+        CREDIT_CARD_STANDALONE_VERIFICATION_CODE,
+        CREDIT_CARD_EXP_DATE_4_DIGIT_YEAR}) {
+    expect_empty_unknown(FormControlType::kInputDate, field_type);
+  }
 }
 
 TEST_F(FieldFillingPaymentsUtilTest, FillCreditCardNumberWithoutSplits) {
@@ -1522,8 +1579,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_FALSE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns false on a form where
@@ -1544,8 +1600,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_FALSE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns false on a form where
@@ -1567,8 +1622,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_FALSE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` return true on a form where the
@@ -1588,8 +1642,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_TRUE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns true on a form with only
@@ -1606,8 +1659,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_TRUE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns true on a form with only
@@ -1623,8 +1675,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_TRUE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns false on a form where
@@ -1648,8 +1699,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_FALSE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns true on a form where
@@ -1669,8 +1719,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_TRUE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/true));
 }
 
 // Verify that `WillFillCreditCardNumberOrCvc` returns false on a form where
@@ -1690,8 +1739,7 @@ TEST_F(FieldFillingPaymentsUtilTest,
 
   EXPECT_FALSE(WillFillCreditCardNumberOrCvc(
       form_structure.fields(), *form_structure.fields()[0],
-      AutofillTriggerSource::kPopup, /*card_has_cvc=*/false,
-      AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed));
+      AutofillTriggerSource::kPopup, /*card_has_cvc=*/false));
 }
 
 // Returns a field of `types` whose current (non-empty) value was autofilled

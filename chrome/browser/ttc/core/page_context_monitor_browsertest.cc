@@ -6,31 +6,30 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include "base/functional/bind.h"
-#include "base/run_loop.h"
-#include "base/task/sequenced_task_runner.h"
-#include "base/test/bind.h"
-#include "base/test/gmock_callback_support.h"
+#include "base/check.h"
 #include "base/test/run_until.h"
 #include "base/test/test_future.h"
 #include "build/build_config.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/enterprise_policy_checker.h"
-#include "chrome/browser/page_content_annotations/page_content_extraction_service_factory.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ttc/core/page_context_util.h"
 #include "chrome/browser/ttc/core/session_controller.h"
+#include "chrome/browser/ttc/core/session_controller_impl.h"
+#include "chrome/browser/ttc/core/states.h"
 #include "chrome/browser/ttc/core/test_utils.h"
 #include "chrome/browser/ttc/core/ttc_core_browser_test_base.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
+#include "chrome/browser/ttc/core/ttc_page_context_monitor.h"
 #include "components/actor/core/safety_list_manager.h"
+#include "components/optimization_guide/content/browser/no_response_ai_page_content_agent.h"
 #include "components/optimization_guide/proto/features/common_quality_data.pb.h"
-#include "components/page_content_annotations/content/page_content_extraction_service.h"
-#include "components/page_content_annotations/core/page_content_extraction_types.h"
 #include "components/tabs/public/tab_interface.h"
-#include "components/ttc/app/public/tab_context_info.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "components/ttc/app/public/test_utils.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/render_frame_host.h"
@@ -43,6 +42,7 @@
 #include "pdf/buildflags.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/mojom/content_extraction/ai_page_content_metadata.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -114,13 +114,6 @@ std::vector<std::string> CollectText(
   return text;
 }
 
-// Matches an AnnotatedPageContent without any content.
-auto IsEmptyPageContent() {
-  return testing::Property(
-      "ByteSizeLong",
-      &optimization_guide::proto::AnnotatedPageContent::ByteSizeLong, 0u);
-}
-
 class PageContextMonitorBrowserTest : public TtcCoreBrowserTestBase {
  public:
   PageContextMonitorBrowserTest() = default;
@@ -150,32 +143,18 @@ class PageContextMonitorBrowserTest : public TtcCoreBrowserTestBase {
   }
 
  protected:
-  tabs::TabInterface* active_tab() {
-    return tabs::TabInterface::GetFromContents(web_contents());
-  }
-
-  TabListInterface* tab_list() {
-    return TabListInterface::From(active_tab()->GetBrowserWindowInterface());
-  }
-
-  void OpenForegroundTab(const GURL& url) {
-    // Open in the background and activate explicitly: on Android, a foreground
-    // open runs the new-tab animation, which can re-select the new tab
-    // asynchronously after a subsequent tab switch.
-    tabs::TabInterface* tab =
-        tab_list()->OpenTab(url, /*index=*/-1, /*foreground=*/false);
-    ASSERT_TRUE(tab);
-    ASSERT_TRUE(content::WaitForLoadStop(tab->GetContents()));
-    tab_list()->ActivateTab(tab->GetHandle());
-    ASSERT_TRUE(base::test::RunUntil([tab]() { return tab->IsActivated(); }));
-  }
-
-  // Starts a session and waits for the initial notification, leaving no
-  // expectations set on the conversation.
+  // Starts a session and waits for the initial notification, verifying no
+  // context update or fetch starts on startup and leaving no expectations set
+  // on the conversation.
   void StartSession() {
     ttc_service().StartSession();
     ASSERT_TRUE(conversation());
+    EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
     EXPECT_TRUE(ExpectPageChange().Wait());
+    ASSERT_TRUE(page_context_monitor());
+    EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+    FlushMessageLoop();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
   }
 
   // Expects the conversation to be notified of a page change exactly once.
@@ -187,11 +166,65 @@ class PageContextMonitorBrowserTest : public TtcCoreBrowserTestBase {
     return future;
   }
 
-  void FlushMessageLoop() {
-    base::RunLoop run_loop;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, run_loop.QuitClosure());
-    run_loop.Run();
+  // Expects the conversation to receive only a `RestrictedPageContext` update
+  // with `reason` (never a `SharedPageContext`).
+  base::test::TestFuture<void> ExpectRestrictedUpdate(
+      PageRestrictionReason reason) {
+    base::test::TestFuture<void> future;
+    EXPECT_CALL(*conversation(), SendContextUpdate(RestrictedContextIs(reason)))
+        .WillOnce(base::test::InvokeFuture(future));
+    return future;
+  }
+
+  // Triggers a user speech turn and waits for a restricted context update with
+  // `reason` (never a `SharedPageContext`), then ends the user turn (`kIdle`).
+  // `expect_fetch` verifies whether an APC extraction starts before the
+  // restriction is delivered.
+  void SpeakExpectingRestricted(PageRestrictionReason reason,
+                                bool expect_fetch = false) {
+    auto restricted = ExpectRestrictedUpdate(reason);
+    TriggerUserSpeech();
+    EXPECT_EQ(page_context_monitor()->IsFetchingForTesting(), expect_fetch);
+    EXPECT_TRUE(restricted.Wait());
+    EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+    FlushMessageLoop();
+    ttc_service().session_controller()->OnSpeakerChanged(Speaker::kIdle);
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  }
+
+  // Navigates the active tab to `url`, verifying that context is invalidated
+  // without starting an automatic fetch or sending a context update.
+  void NavigateExpectingInvalidation(const GURL& url) {
+    auto navigated = ExpectPageChange();
+    EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+    ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
+    EXPECT_TRUE(navigated.Wait());
+    EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+    FlushMessageLoop();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  }
+
+  TtcPageContextMonitor* page_context_monitor() {
+    auto* session_controller =
+        static_cast<SessionControllerImpl*>(ttc_service().session_controller());
+    return session_controller
+               ? session_controller->page_context_monitor_for_testing()
+               : nullptr;
+  }
+
+  // Simulates a user speech turn and verifies that no refresh is started and no
+  // context update is sent.
+  void SpeakExpectingNoUpdate() {
+    EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+    TriggerUserSpeech();
+    TtcPageContextMonitor* monitor = page_context_monitor();
+    EXPECT_TRUE(monitor);
+    if (monitor) {
+      EXPECT_FALSE(monitor->IsFetchingForTesting());
+    }
+    FlushMessageLoop();
+    ttc_service().session_controller()->OnSpeakerChanged(Speaker::kIdle);
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
   }
 
   // Navigates to an arbitrary page but blocks it from firing the load event.
@@ -214,19 +247,23 @@ class PageContextMonitorBrowserTest : public TtcCoreBrowserTestBase {
     ASSERT_TRUE(subframe_manager_->WaitForResponse());
   }
 
-  // Unblocks the load in the navigation started from NavigateButBlockLoad.
+  // Unblocks the load in the navigation started from NavigateButBlockLoad and
+  // waits for load completion (`onload` and `DidStopLoading()`).
   void UnblockLoad() {
     CHECK(subframe_manager_);
     ASSERT_TRUE(subframe_manager_->WaitForNavigationFinished());
+    ASSERT_TRUE(content::WaitForLoadStop(web_contents()));
+    ASSERT_TRUE(web_contents()->IsDocumentOnLoadCompletedInPrimaryMainFrame());
   }
 
   bool IsUrlSupported(const GURL& url,
                       const actor::EnterprisePolicyChecker*
                           enterprise_policy_checker = nullptr) {
-    base::test::TestFuture<bool> supported;
-    IsUrlSupportedForPageContext(url, enterprise_policy_checker,
-                                 supported.GetCallback());
-    return supported.Get();
+    base::test::TestFuture<std::optional<PageRestrictionReason>> restriction;
+    GetPageRestrictionForUrl(url, enterprise_policy_checker,
+                             /*page_metadata=*/nullptr,
+                             restriction.GetCallback());
+    return !restriction.Get().has_value();
   }
 
  private:
@@ -242,25 +279,38 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, InitialPageChange) {
 }
 
 // Navigating the monitored page must notify the conversation that the page
-// context it has is stale before the load event is fired.
+// context it has is stale before the load event is fired, must not fetch
+// automatically on navigation or load completion, and must deliver fresh page
+// context when the user starts speaking.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, PrimaryPageNavigated) {
   // Start from a fully loaded page. On Android the initial about:blank load
   // can still be committing when the test body starts, and its commit would
   // otherwise be reported as an additional page change below.
-  ASSERT_TRUE(content::NavigateToURL(
-      web_contents(), embedded_test_server()->GetURL("/simple.html")));
+  const GURL initial_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), initial_url));
   StartSession();
+  SpeakExpectingContext(TabContextIs(initial_url, "OK"));
 
   auto navigated = ExpectPageChange();
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
   NavigateButBlockLoad();
   EXPECT_TRUE(navigated.Wait());
 
   ASSERT_FALSE(web_contents()->IsDocumentOnLoadCompletedInPrimaryMainFrame());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  ASSERT_NO_FATAL_FAILURE(UnblockLoad());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  const GURL loaded_url = embedded_test_server()->GetURL("/iframe.html");
+  SpeakExpectingContext(TabContextIs(loaded_url, "iframe test"));
 }
 
 // Switching the window to a different tab must notify the conversation that
 // the page context it has is stale, switch observation to the newly active
-// tab's WebContents, and fetch fresh page context for it.
+// tab's WebContents, and fetch fresh page context when the user starts
+// speaking.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, ActiveTabChanged) {
   const GURL first_url = embedded_test_server()->GetURL("/title2.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), first_url));
@@ -277,26 +327,18 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, ActiveTabChanged) {
   ASSERT_EQ(tab_list()->GetActiveIndex(), 1);
 
   StartSession();
-  {
-    base::test::TestFuture<void> initial_sent;
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(TabContextIs(second_url, "OK"), testing::_))
-        .WillOnce(base::test::RunOnceClosure(initial_sent.GetCallback()));
-    EXPECT_TRUE(initial_sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(second_url, "OK"));
 
   auto tab_changed = ExpectPageChange();
-  base::test::TestFuture<void> first_tab_sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(first_url, "Title Of Awesomeness"),
-                                testing::_))
-      .WillOnce(base::test::RunOnceClosure(first_tab_sent.GetCallback()));
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
   tab_list()->ActivateTab(first_tab->GetHandle());
   EXPECT_TRUE(tab_changed.Wait());
-  EXPECT_TRUE(first_tab_sent.Wait());
   ASSERT_EQ(web_contents(), first_tab->GetContents());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
   EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  SpeakExpectingContext(TabContextIs(first_url, "Title Of Awesomeness"));
 
   // Navigating the newly active tab must also trigger a page change
   // notification.
@@ -306,13 +348,14 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, ActiveTabChanged) {
   EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
 
   auto switched_back = ExpectPageChange();
-  base::test::TestFuture<void> second_tab_sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(second_url, "OK"), testing::_))
-      .WillOnce(base::test::RunOnceClosure(second_tab_sent.GetCallback()));
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
   tab_list()->ActivateTab(second_tab->GetHandle());
   EXPECT_TRUE(switched_back.Wait());
-  EXPECT_TRUE(second_tab_sent.Wait());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  SpeakExpectingContext(TabContextIs(second_url, "OK"));
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -375,41 +418,11 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 // A session on a page whose URL is not supported (e.g. non-NTP chrome:// pages,
-// data: and about: URLs) must never send the page's content or title to the
-// conversation, whether PCES extracts the page's content or not, and must
-// resume sending context once the page navigates to a supported URL.
+// data: and about: URLs) must never fetch or send the page's content or title
+// to the conversation, and must resume sending context once the page navigates
+// to a supported URL.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
                        UnsupportedUrlsAreNotFetchedOrEmitted) {
-  page_content_annotations::PageContentExtractionService* extraction_service =
-      page_content_annotations::PageContentExtractionServiceFactory::
-          GetForProfile(profile());
-  ASSERT_TRUE(extraction_service);
-
-  // Starts a session on `url` and waits for the initial invalidation (and, if
-  // `wait_for_context_update` is true, for the origin-only context update).
-  auto start_session_expecting_no_context = [&](const GURL& url,
-                                                bool wait_for_context_update) {
-    ttc_service().StartSession();
-    ASSERT_TRUE(conversation());
-    base::test::TestFuture<void> context_updated;
-    // Only the page's origin may be sent, without its title or content.
-    auto& expectation = EXPECT_CALL(
-        *conversation(),
-        SendContextUpdate(TabContextIs(url::Origin::Create(url).GetURL(),
-                                       std::string(), std::string()),
-                          IsEmptyPageContent()));
-    if (wait_for_context_update) {
-      expectation.WillOnce(
-          base::test::RunOnceClosure(context_updated.GetCallback()));
-    } else {
-      expectation.Times(testing::AnyNumber());
-    }
-    EXPECT_TRUE(ExpectPageChange().Wait());
-    if (wait_for_context_update) {
-      EXPECT_TRUE(context_updated.Wait());
-    }
-  };
-
   for (const GURL& url :
        {GURL("chrome://version/"), GURL("data:text/html,<title>Data</title>"),
         GURL("about:blank")}) {
@@ -417,113 +430,70 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
     ASSERT_FALSE(IsUrlSupported(url));
     ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
 
-    // Starting a session must not send anything for the page.
-    ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context(
-        url, /*wait_for_context_update=*/false));
+    // Speaking on an unsupported page must emit only `kUnsupportedScheme`
+    // without starting an APC extraction.
+    StartSession();
+    SpeakExpectingRestricted(PageRestrictionReason::kUnsupportedScheme);
 
-    // Having an active session makes PCES extract every page in the profile.
-    // Wait for that extraction (triggering it if it has not started), to make
-    // sure its result is not sent either. PCES never extracts about:blank, so
-    // there is nothing to wait for there.
-    if (!url.IsAboutBlank()) {
-      base::test::TestFuture<
-          std::optional<page_content_annotations::ExtractedPageContentResult>>
-          extracted;
-      extraction_service->GetExtractedPageContentAndEligibilityForPageAsync(
-          web_contents()->GetPrimaryPage(), extracted.GetCallback(),
-          /*trigger_if_not_cached=*/true);
-      ASSERT_TRUE(extracted.Wait());
-    }
-    base::RunLoop().RunUntilIdle();
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+    // The user speaking again on an already-restricted page does not re-fetch
+    // or resend the restricted status before navigation.
+    SpeakExpectingNoUpdate();
 
-    // Neither must a new session, which finds the extracted content cached.
+    // Starting a new session on the same unsupported page must still emit only
+    // `kUnsupportedScheme` when the user speaks.
     ttc_service().EndSession();
-    ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context(
-        url, /*wait_for_context_update=*/false));
-    base::RunLoop().RunUntilIdle();
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+    StartSession();
+    SpeakExpectingRestricted(PageRestrictionReason::kUnsupportedScheme);
 
     ttc_service().EndSession();
   }
 
   // Navigating from an unsupported page to a supported one during a session
-  // must invalidate the context and send context for the new page.
+  // must invalidate the context and send context when the user speaks.
   const GURL unsupported_url("chrome://version/");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), unsupported_url));
-  ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context(
-      unsupported_url, /*wait_for_context_update=*/true));
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kUnsupportedScheme);
 
   const GURL supported_url = embedded_test_server()->GetURL("/simple.html");
-  auto navigated = ExpectPageChange();
-  base::test::TestFuture<void> sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(supported_url, "OK"), testing::_))
-      .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-  ASSERT_TRUE(content::NavigateToURL(web_contents(), supported_url));
-  EXPECT_TRUE(navigated.Wait());
-  EXPECT_TRUE(sent.Wait());
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(supported_url));
+  SpeakExpectingContext(TabContextIs(supported_url, "OK"));
+
+  // Navigating back to an unsupported page (such as `about:blank`) must
+  // invalidate the previous page's context and emit `kUnsupportedScheme` when
+  // the user speaks.
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(GURL("about:blank")));
+  SpeakExpectingRestricted(PageRestrictionReason::kUnsupportedScheme);
 }
 
-// Page context fetched for the voice-focused tab must be sent to the
-// conversation.
+// Page context fetched for the voice-focused tab when the user speaks must be
+// sent to the conversation.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
                        SendsContextToConversation) {
   const GURL url = embedded_test_server()->GetURL("/simple.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
 
-  // 1) Starting a session sends the initial page context to the conversation.
+  // 1) Starting a session does not send context until the user starts speaking.
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(
-        *conversation(),
-        SendContextUpdate(TabContextIs(url, "OK", "text/html"), testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(url, "OK", "text/html"));
 
-  // 2) Navigating the monitored page invalidates context and sends fresh
-  // context once extracted.
+  // 2) Navigating the monitored page invalidates context; speaking sends fresh
+  // context for the new page.
   const GURL second_url = embedded_test_server()->GetURL("/title2.html");
-  {
-    auto navigated = ExpectPageChange();
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(
-        *conversation(),
-        SendContextUpdate(TabContextIs(second_url, "Title Of Awesomeness"),
-                          testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(second_url));
+  SpeakExpectingContext(TabContextIs(second_url, "Title Of Awesomeness"));
 
-    ASSERT_TRUE(content::NavigateToURL(web_contents(), second_url));
-    EXPECT_TRUE(navigated.Wait());
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
-
-  // 3) Ending the session and starting a new one delivers cached context
-  // asynchronously.
+  // 3) Ending the session and starting a new one fetches and delivers context
+  // when the user speaks.
   ttc_service().EndSession();
 
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(
-        *conversation(),
-        SendContextUpdate(TabContextIs(second_url, "Title Of Awesomeness"),
-                          testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(second_url, "Title Of Awesomeness"));
 }
 
 // A session on a page for which the actor safety lists block a navigation from
 // the page's URL to itself must never send the page's content or title to the
-// conversation, whether the page's content is extracted during the session or
-// already cached, and must resume sending context once the page navigates to an
+// conversation, and must resume sending context once the page navigates to an
 // allowed URL.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
                        SafetyListBlockedUrlsAreNotFetchedOrEmitted) {
@@ -536,37 +506,13 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
     }
   )json");
 
-  page_content_annotations::PageContentExtractionService* extraction_service =
-      page_content_annotations::PageContentExtractionServiceFactory::
-          GetForProfile(profile());
-  ASSERT_TRUE(extraction_service);
-
-  auto start_session_expecting_no_context = [&]() {
-    ttc_service().StartSession();
-    ASSERT_TRUE(conversation());
-    // Only the page's origin may be sent, without its title or content.
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(
-                    TabContextIs(testing::_, std::string(), std::string()),
-                    IsEmptyPageContent()))
-        .Times(testing::AnyNumber());
-    EXPECT_TRUE(ExpectPageChange().Wait());
-  };
-
-  // Pages the safety lists do not block send context to the conversation as
-  // usual.
+  // Pages the safety lists do not block send context to the conversation when
+  // the user speaks.
   const GURL allowed_url =
       embedded_test_server()->GetURL("allowed.com", "/simple.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), allowed_url));
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(TabContextIs(allowed_url, "OK"), testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(allowed_url, "OK"));
   ttc_service().EndSession();
 
   const GURL blocked_url =
@@ -574,71 +520,62 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
   ASSERT_FALSE(IsUrlSupported(blocked_url));
   ASSERT_TRUE(content::NavigateToURL(web_contents(), blocked_url));
 
-  // Starting a session on a blocked page must not send context even once PCES
-  // extracts the page's content.
-  ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context());
-  base::test::TestFuture<
-      std::optional<page_content_annotations::ExtractedPageContentResult>>
-      extracted;
-  extraction_service->GetExtractedPageContentAndEligibilityForPageAsync(
-      web_contents()->GetPrimaryPage(), extracted.GetCallback(),
-      /*trigger_if_not_cached=*/true);
-  ASSERT_TRUE(extracted.Wait());
-  FlushMessageLoop();
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  // Speaking on a blocked page must emit only `kSafetyPolicy`.
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
 
-  // Neither must a new session, which finds the extracted content cached.
-  // Delivering cached content takes two task hops: `FetchPageContext` posts
-  // `MaybeNotifyPageContextFetched`, which posts the `SafetyListManager::Find`
-  // callback (`NotifyPageContextFetched`).
+  // The user speaking again on an already-restricted page skips re-fetching and
+  // does not resend `kSafetyPolicy`.
+  SpeakExpectingNoUpdate();
+
+  // Starting a new session on the same blocked page must also emit
+  // `kSafetyPolicy` when the user speaks.
   ttc_service().EndSession();
-  ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context());
-  FlushMessageLoop();
-  FlushMessageLoop();
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
 
   // Navigating from a blocked page to an allowed one during a session must
-  // invalidate the context and send context for the new page.
-  auto navigated = ExpectPageChange();
-  base::test::TestFuture<void> sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(allowed_url, "OK"), testing::_))
-      .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-  ASSERT_TRUE(content::NavigateToURL(web_contents(), allowed_url));
-  EXPECT_TRUE(navigated.Wait());
-  EXPECT_TRUE(sent.Wait());
+  // invalidate the context and send context when the user speaks.
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(allowed_url));
+  SpeakExpectingContext(TabContextIs(allowed_url, "OK"));
+
+  // Navigating back to a blocked page during an active session invalidates
+  // context and emits `kSafetyPolicy` when the user speaks.
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(blocked_url));
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
 }
 
 // A renderer crash must replace the conversation's context for the page with
-// just the page's origin, since the page's content is gone.
+// a restricted context update, since the page's content is gone.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
-                       RendererCrashSendsContextWithoutContent) {
+                       RendererCrashSendsRendererUnavailable) {
   const GURL url = embedded_test_server()->GetURL("/simple.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
 
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(TabContextIs(url, "OK"), testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(url, "OK"));
 
-  base::test::TestFuture<void> sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(url::Origin::Create(url).GetURL(),
-                                             std::string(), std::string()),
-                                IsEmptyPageContent()))
-      .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
+  auto sent =
+      ExpectRestrictedUpdate(PageRestrictionReason::kRendererUnavailable);
   content::CrashTab(web_contents());
   EXPECT_TRUE(sent.Wait());
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  // The user speaking on a crashed tab skips refreshing `kRendererUnavailable`.
+  SpeakExpectingNoUpdate();
+
+  // Starting a new session on an already-crashed tab emits
+  // `kRendererUnavailable` when the user speaks.
+  ttc_service().EndSession();
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kRendererUnavailable);
 }
 
 // Enterprise policy explicitly blocking URLs must prevent page context from
-// being fetched or emitted to the conversation, whether the page's content is
-// extracted during the session or already cached, and must resume sending
+// being fetched or emitted to the conversation, and must resume sending
 // context once the page navigates to an allowed URL.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
                        EnterprisePolicyBlockedUrlsAreNotFetchedOrEmitted) {
@@ -647,23 +584,6 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
   actor::MockPolicyChecker* raw_checker = mock_checker.get();
   ttc_service().SetEnterprisePolicyCheckerForTesting(std::move(mock_checker));
 
-  page_content_annotations::PageContentExtractionService* extraction_service =
-      page_content_annotations::PageContentExtractionServiceFactory::
-          GetForProfile(profile());
-  ASSERT_TRUE(extraction_service);
-
-  auto start_session_expecting_no_context = [&]() {
-    ttc_service().StartSession();
-    ASSERT_TRUE(conversation());
-    // Only the page's origin may be sent, without its title or content.
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(
-                    TabContextIs(testing::_, std::string(), std::string()),
-                    IsEmptyPageContent()))
-        .Times(testing::AnyNumber());
-    EXPECT_TRUE(ExpectPageChange().Wait());
-  };
-
   const GURL blocked_url =
       embedded_test_server()->GetURL("blocked.com", "/simple.html");
   const GURL allowed_url =
@@ -672,72 +592,184 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
   ASSERT_FALSE(IsUrlSupported(blocked_url, raw_checker));
   ASSERT_TRUE(content::NavigateToURL(web_contents(), blocked_url));
 
-  // Starting a session on a blocked page must not send context even once PCES
-  // extracts the page's content.
-  ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context());
-  base::test::TestFuture<
-      std::optional<page_content_annotations::ExtractedPageContentResult>>
-      extracted;
-  extraction_service->GetExtractedPageContentAndEligibilityForPageAsync(
-      web_contents()->GetPrimaryPage(), extracted.GetCallback(),
-      /*trigger_if_not_cached=*/true);
-  ASSERT_TRUE(extracted.Wait());
-  FlushMessageLoop();
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  // Speaking on a blocked page must emit `kEnterprisePolicy` without starting
+  // an APC extraction.
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kEnterprisePolicy);
 
-  // Neither must a new session, which finds the extracted content cached.
+  // The user speaking again on an enterprise-blocked page skips refreshing
+  // `kEnterprisePolicy`.
+  SpeakExpectingNoUpdate();
+
+  // Starting a new session on the same blocked page must also emit
+  // `kEnterprisePolicy` when the user speaks.
   ttc_service().EndSession();
-  ASSERT_NO_FATAL_FAILURE(start_session_expecting_no_context());
-  FlushMessageLoop();
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kEnterprisePolicy);
 
-  // If the policy unblocks or allows the page, navigating to it sends context.
+  // If the policy unblocks or allows the page, navigating to it invalidates
+  // context and speaking sends context.
   raw_checker->set_reason(
       actor::EnterprisePolicyChecker::UrlBlockReason::kExplicitlyAllowed);
   ASSERT_TRUE(IsUrlSupported(allowed_url, raw_checker));
 
-  auto navigated = ExpectPageChange();
-  base::test::TestFuture<void> sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(allowed_url, "OK"), testing::_))
-      .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-  ASSERT_TRUE(content::NavigateToURL(web_contents(), allowed_url));
-  EXPECT_TRUE(navigated.Wait());
-  EXPECT_TRUE(sent.Wait());
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(allowed_url));
+  SpeakExpectingContext(TabContextIs(allowed_url, "OK"));
 
   // Navigating back to a blocked page during an active session invalidates old
-  // context and suppresses sending new page context.
+  // context and emits `kEnterprisePolicy` without starting an APC extraction
+  // when the user speaks.
   raw_checker->set_reason(
       actor::EnterprisePolicyChecker::UrlBlockReason::kExplicitlyBlocked);
   ASSERT_FALSE(IsUrlSupported(blocked_url, raw_checker));
 
-  EXPECT_CALL(
-      *conversation(),
-      SendContextUpdate(TabContextIs(testing::_, std::string(), std::string()),
-                        IsEmptyPageContent()))
-      .Times(testing::AnyNumber());
-  navigated = ExpectPageChange();
-  ASSERT_TRUE(content::NavigateToURL(web_contents(), blocked_url));
-  EXPECT_TRUE(navigated.Wait());
-
-  base::test::TestFuture<
-      std::optional<page_content_annotations::ExtractedPageContentResult>>
-      extracted_blocked;
-  extraction_service->GetExtractedPageContentAndEligibilityForPageAsync(
-      web_contents()->GetPrimaryPage(), extracted_blocked.GetCallback(),
-      /*trigger_if_not_cached=*/true);
-  ASSERT_TRUE(extracted_blocked.Wait());
-  FlushMessageLoop();
-  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(blocked_url));
+  SpeakExpectingRestricted(PageRestrictionReason::kEnterprisePolicy);
 }
+
+class PageContextMonitorEligibilityBrowserTest
+    : public PageContextMonitorBrowserTest {
+ public:
+  void SetUpInProcessBrowserTestFixture() override {
+    PageContextMonitorBrowserTest::SetUpInProcessBrowserTestFixture();
+    test_eligibility_.emplace();
+  }
+
+  void TearDownInProcessBrowserTestFixture() override {
+    test_eligibility_.reset();
+    PageContextMonitorBrowserTest::TearDownInProcessBrowserTestFixture();
+  }
+
+ private:
+  std::optional<ScopedTestPageContextEligibility> test_eligibility_;
+};
+
+// Pages marked ineligible for server upload by `PageContextEligibility` must
+// emit `kSafetyPolicy` when the user speaks, skip further speech refreshes
+// while restricted, and resume sending context on eligible pages.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorEligibilityBrowserTest,
+                       ServerUploadIneligiblePagesSendSafetyPolicyRestriction) {
+  const GURL ineligible_url =
+      embedded_test_server()->GetURL("ineligible.com", "/simple.html");
+  const GURL allowed_url =
+      embedded_test_server()->GetURL("allowed.com", "/simple.html");
+  ASSERT_FALSE(IsUrlSupported(ineligible_url));
+  ASSERT_TRUE(IsUrlSupported(allowed_url));
+
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), ineligible_url));
+
+  // Speaking on an ineligible host emits `kSafetyPolicy`.
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
+
+  // Restarting a session on the same ineligible page also emits
+  // `kSafetyPolicy` when the user speaks.
+  ttc_service().EndSession();
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
+
+  // Speaking again on an already-ineligible page skips actionable APC
+  // extraction and does not resend `kSafetyPolicy`.
+  SpeakExpectingNoUpdate();
+
+  // Navigating to an eligible page invalidates context and resumes sending
+  // normal page context when the user speaks.
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(allowed_url));
+  SpeakExpectingContext(TabContextIs(allowed_url, "OK"));
+
+  // Speaking again on an eligible page triggers another actionable APC refresh
+  // under `PageContextEligibility`.
+  SpeakExpectingContext(TabContextIs(allowed_url, "OK"));
+}
+
+// An eligible main frame containing an ineligible subframe must emit
+// `kSafetyPolicy` when extracted metadata is evaluated by
+// `GetPageRestrictionForUrl()`.
+IN_PROC_BROWSER_TEST_F(
+    PageContextMonitorEligibilityBrowserTest,
+    ServerUploadIneligibleSubframeSendsSafetyPolicyRestriction) {
+  const GURL main_url =
+      embedded_test_server()->GetURL("allowed.com", "/iframe.html");
+  const GURL subframe_url =
+      embedded_test_server()->GetURL("ineligible.com", "/simple.html");
+  ASSERT_TRUE(IsUrlSupported(main_url));
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), main_url));
+  ASSERT_TRUE(
+      content::NavigateIframeToURL(web_contents(), "test", subframe_url));
+
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/true);
+  SpeakExpectingNoUpdate();
+}
+
+// A failed APC extraction on a live ineligible page must still emit
+// `kSafetyPolicy` via `GetPageRestrictionForUrl()` instead of sharing tab
+// metadata.
+IN_PROC_BROWSER_TEST_F(
+    PageContextMonitorEligibilityBrowserTest,
+    ServerUploadIneligibleFailedFetchSendsSafetyPolicyRestriction) {
+  const GURL ineligible_url =
+      embedded_test_server()->GetURL("ineligible.com", "/simple.html");
+  ASSERT_FALSE(IsUrlSupported(ineligible_url));
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), ineligible_url));
+
+  optimization_guide::NoResponseAIPageContentAgent agent(
+      web_contents()->GetPrimaryMainFrame());
+
+  StartSession();
+
+  auto restricted =
+      ExpectRestrictedUpdate(PageRestrictionReason::kSafetyPolicy);
+  TriggerUserSpeech();
+  ASSERT_TRUE(page_context_monitor()->IsFetchingForTesting());
+  agent.WaitForRequest();
+  agent.Disconnect();
+  EXPECT_TRUE(restricted.Wait());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+  ttc_service().session_controller()->OnSpeakerChanged(Speaker::kIdle);
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  SpeakExpectingNoUpdate();
+}
+
+#if BUILDFLAG(ENABLE_PDF)
+// PDFs on a server-upload-ineligible host must emit `kSafetyPolicy` via
+// `GetPageRestrictionForUrl()` instead of sharing tab metadata, while eligible
+// PDFs continue to share tab metadata and MIME type.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorEligibilityBrowserTest,
+                       ServerUploadIneligiblePdfSendsSafetyPolicyRestriction) {
+  const GURL ineligible_pdf_url =
+      embedded_test_server()->GetURL("ineligible.com", "/pdf/test.pdf");
+  ASSERT_FALSE(IsUrlSupported(ineligible_pdf_url));
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), ineligible_pdf_url));
+
+  StartSession();
+  SpeakExpectingRestricted(PageRestrictionReason::kSafetyPolicy,
+                           /*expect_fetch=*/false);
+  SpeakExpectingNoUpdate();
+
+  const GURL allowed_pdf_url =
+      embedded_test_server()->GetURL("allowed.com", "/pdf/test.pdf");
+  ASSERT_TRUE(IsUrlSupported(allowed_pdf_url));
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(allowed_pdf_url));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return web_contents()->GetTitle() == u"test.pdf"; }));
+
+  const auto empty_apc = testing::Property(
+      "ByteSizeLong",
+      &optimization_guide::proto::AnnotatedPageContent::ByteSizeLong, 0u);
+  SpeakExpectingContext(
+      TabContextIs(allowed_pdf_url, "test.pdf", "application/pdf"), empty_apc);
+}
+#endif  // BUILDFLAG(ENABLE_PDF)
 
 // Extracted page context includes the content of a cross-site iframe.
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
                        ExtractedPageContentIncludesIframe) {
-  // The iframe must be cross-site when the page loads: PCES may extract (and
-  // cache) the page's content once it loads, and does not re-extract it when a
-  // subframe navigates.
   const GURL url =
       embedded_test_server()->GetURL("a.com", "/iframe_cross_site.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
@@ -750,19 +782,8 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
 
   StartSession();
 
-  optimization_guide::proto::AnnotatedPageContent page_content;
-  base::test::TestFuture<void> sent;
-  EXPECT_CALL(*conversation(),
-              SendContextUpdate(TabContextIs(url, "cross-site iframe test"),
-                                testing::_))
-      .WillOnce(
-          [&](const TabContextInfo&,
-              const optimization_guide::proto::AnnotatedPageContent& apc) {
-            page_content = apc;
-            sent.SetValue();
-          });
-
-  EXPECT_TRUE(sent.Wait());
+  optimization_guide::proto::AnnotatedPageContent page_content =
+      SpeakExpectingContext(TabContextIs(url, "cross-site iframe test"));
 
   EXPECT_EQ(page_content.main_frame_data().title(), "cross-site iframe test");
   ASSERT_TRUE(page_content.has_root_node());
@@ -789,31 +810,11 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
 
   StartSession();
 
-  {
-    base::test::TestFuture<void> initial_sent;
-    EXPECT_CALL(
-        *conversation(),
-        SendContextUpdate(TabContextIs(url, "Icon Button Test"), testing::_))
-        .WillOnce(base::test::RunOnceClosure(initial_sent.GetCallback()));
-    EXPECT_TRUE(initial_sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
-
-  optimization_guide::proto::AnnotatedPageContent page_content;
-  base::test::TestFuture<void> refreshed_sent;
-  EXPECT_CALL(
-      *conversation(),
-      SendContextUpdate(TabContextIs(url, "Icon Button Test"), testing::_))
-      .WillOnce(
-          [&](const TabContextInfo&,
-              const optimization_guide::proto::AnnotatedPageContent& apc) {
-            page_content = apc;
-            refreshed_sent.SetValue();
-          });
-
-  ttc_service().session_controller()->OnSpeakerChanged(Speaker::kUser);
-
-  EXPECT_TRUE(refreshed_sent.Wait());
+  optimization_guide::proto::AnnotatedPageContent page_content =
+      SpeakExpectingContext(TabContextIs(url, "Icon Button Test"));
+  EXPECT_EQ(page_content.mode(),
+            optimization_guide::proto::
+                ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS);
   ASSERT_TRUE(page_content.has_root_node());
 
   std::optional<int> button_id = content::GetDOMNodeId(
@@ -832,70 +833,326 @@ IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
   EXPECT_EQ(button->content_attributes().label(), "Search");
 }
 
+// History-updating same-document navigations invalidate context (without
+// triggering an automatic fetch), while non-history same-document navigations
+// are ignored.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
+                       SameDocumentNavigationInvalidatesPageContext) {
+  const GURL url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
+
+  StartSession();
+  SpeakExpectingContext(TabContextIs(url, "OK"));
+
+  // `history.replaceState` to the same URL without a user gesture does not
+  // update history, so it must not invalidate or fetch page context.
+  EXPECT_CALL(*conversation(), OnPageContextInvalidated()).Times(0);
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+  ASSERT_TRUE(content::ExecJs(web_contents(), "history.replaceState({}, '');",
+                              content::EXECUTE_SCRIPT_NO_USER_GESTURE));
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  // A history-updating same-document navigation invalidates context without
+  // fetching automatically; the next user speech turn fetches fresh actionable
+  // APC for the updated SPA view.
+  const GURL pushed_url =
+      embedded_test_server()->GetURL("/simple.html#section");
+  auto invalidated = ExpectPageChange();
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+  ASSERT_TRUE(
+      content::ExecJs(web_contents(),
+                      "document.body.textContent = 'Updated SPA view';"
+                      "history.pushState({}, '', '/simple.html#section');"));
+  EXPECT_TRUE(invalidated.Wait());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
+
+  optimization_guide::proto::AnnotatedPageContent page_content =
+      SpeakExpectingContext(TabContextIs(pushed_url, "OK"));
+  EXPECT_EQ(page_content.mode(),
+            optimization_guide::proto::
+                ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS);
+  EXPECT_THAT(CollectText(page_content.root_node()),
+              testing::Contains(testing::HasSubstr("Updated SPA view")));
+}
+
 #if BUILDFLAG(ENABLE_PDF)
-// A PDF, for which PCES provides no APC, must send its URL, title and MIME
-// type without any content: when navigated to during a session, when the user
-// speaks, and when a session starts on it.
+// A PDF, for which APC is not extracted, must send its URL, title, and MIME
+// type without any content when the user speaks (both after navigating to it
+// and in a new session started on it).
 IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest, PdfSendsMimeType) {
   const GURL html_url = embedded_test_server()->GetURL("/simple.html");
   ASSERT_TRUE(content::NavigateToURL(web_contents(), html_url));
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(TabContextIs(html_url, "OK", "text/html"),
-                                  testing::_))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  SpeakExpectingContext(TabContextIs(html_url, "OK", "text/html"));
 
   const GURL pdf_url = embedded_test_server()->GetURL("/pdf/test.pdf");
   // test.pdf has no title in its metadata, so the PDF viewer titles the page
   // with its file name.
   constexpr char kPdfTitle[] = "test.pdf";
-  auto expect_pdf_context = [&](base::test::TestFuture<void>& sent,
-                                auto title_matcher) {
-    EXPECT_CALL(*conversation(),
-                SendContextUpdate(
-                    TabContextIs(pdf_url, title_matcher, "application/pdf"),
-                    IsEmptyPageContent()))
-        .WillOnce(base::test::RunOnceClosure(sent.GetCallback()));
-  };
+  const auto empty_apc = testing::Property(
+      "ByteSizeLong",
+      &optimization_guide::proto::AnnotatedPageContent::ByteSizeLong, 0u);
 
-  // Navigating to a PDF invalidates the context and sends the PDF's. This is
-  // sent at commit, before the PDF viewer may have set the page's title.
-  {
-    auto navigated = ExpectPageChange();
-    base::test::TestFuture<void> sent;
-    expect_pdf_context(sent, testing::_);
-    ASSERT_TRUE(content::NavigateToURL(web_contents(), pdf_url));
-    EXPECT_TRUE(navigated.Wait());
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  // Navigating to a PDF invalidates context without sending an automatic
+  // update.
+  ASSERT_NO_FATAL_FAILURE(NavigateExpectingInvalidation(pdf_url));
   ASSERT_TRUE(base::test::RunUntil(
       [&]() { return web_contents()->GetTitle() == u"test.pdf"; }));
 
-  // The user speaking refreshes it.
-  {
-    base::test::TestFuture<void> sent;
-    expect_pdf_context(sent, kPdfTitle);
-    ttc_service().session_controller()->OnSpeakerChanged(Speaker::kUser);
-    EXPECT_TRUE(sent.Wait());
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(conversation()));
-  }
+  // The user speaking sends the PDF tab metadata and MIME type without APC.
+  SpeakExpectingContext(TabContextIs(pdf_url, kPdfTitle, "application/pdf"),
+                        empty_apc);
 
-  // A new session started on the PDF sends it.
+  // A new session started on the PDF sends it when the user speaks.
   ttc_service().EndSession();
   StartSession();
-  {
-    base::test::TestFuture<void> sent;
-    expect_pdf_context(sent, kPdfTitle);
-    EXPECT_TRUE(sent.Wait());
-  }
+  SpeakExpectingContext(TabContextIs(pdf_url, kPdfTitle, "application/pdf"),
+                        empty_apc);
 }
 #endif  // BUILDFLAG(ENABLE_PDF)
+
+// Navigating while the user is actively speaking invalidates stale context at
+// commit without starting a fresh extraction or deferring until load completes.
+IN_PROC_BROWSER_TEST_F(
+    PageContextMonitorBrowserTest,
+    CrossDocumentNavigationWhileSpeakingInvalidatesWithoutFetching) {
+  const GURL initial_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), initial_url));
+
+  StartSession();
+  StartSpeakingExpectingContext(TabContextIs(initial_url, "OK"));
+  ASSERT_EQ(ttc_service().GetSpeaker(), Speaker::kUser);
+
+  auto navigated = ExpectPageChange();
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+  NavigateButBlockLoad();
+  EXPECT_TRUE(navigated.Wait());
+  ASSERT_TRUE(web_contents()->ShouldShowLoadingUI());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+
+  ASSERT_NO_FATAL_FAILURE(UnblockLoad());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+}
+
+// Switching to a tab that is still loading while the user is actively speaking
+// invalidates stale context and skips extraction without deferring until load
+// completes.
+IN_PROC_BROWSER_TEST_F(
+    PageContextMonitorBrowserTest,
+    SwitchingToLoadingTabWhileSpeakingInvalidatesWithoutFetching) {
+  const GURL initial_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), initial_url));
+  NavigateButBlockLoad();
+  ASSERT_TRUE(web_contents()->ShouldShowLoadingUI());
+  tabs::TabInterface* loading_tab = active_tab();
+  ASSERT_TRUE(loading_tab);
+
+  const GURL loaded_url = embedded_test_server()->GetURL("/title2.html");
+  ASSERT_NO_FATAL_FAILURE(OpenForegroundTab(loaded_url));
+
+  StartSession();
+  StartSpeakingExpectingContext(
+      TabContextIs(loaded_url, "Title Of Awesomeness"));
+  ASSERT_EQ(ttc_service().GetSpeaker(), Speaker::kUser);
+
+  auto tab_changed = ExpectPageChange();
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+  tab_list()->ActivateTab(loading_tab->GetHandle());
+  EXPECT_TRUE(tab_changed.Wait());
+  ASSERT_TRUE(web_contents()->ShouldShowLoadingUI());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+
+  ASSERT_NO_FATAL_FAILURE(UnblockLoad());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+}
+
+struct PendingRefreshTabSwitchParam {
+  const char* name;
+  // When true, the initial tab is a synchronously restricted URL whose refresh
+  // queues a posted restriction task on `weak_ptr_factory_` rather than an APC
+  // extraction on `fetch_weak_ptr_factory_`.
+  bool restricted_initial_tab;
+};
+
+class SwitchingTabsDuringPendingRefreshBrowserTest
+    : public PageContextMonitorBrowserTest,
+      public testing::WithParamInterface<PendingRefreshTabSwitchParam> {};
+
+// Switching tabs while a refresh (either an in-flight APC extraction or a
+// posted immediate-restriction task) is pending — even after the speaker
+// returns to idle — cancels the previous tab's work, invalidates context, and
+// fetches context for the newly active tab.
+IN_PROC_BROWSER_TEST_P(SwitchingTabsDuringPendingRefreshBrowserTest,
+                       CancelsPendingWorkAndRefetchesNewTab) {
+  const GURL first_url = embedded_test_server()->GetURL("/title2.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), first_url));
+  tabs::TabInterface* first_tab = active_tab();
+  ASSERT_TRUE(first_tab);
+
+  const GURL second_url = GetParam().restricted_initial_tab
+                              ? GURL("chrome://version/")
+                              : embedded_test_server()->GetURL("/simple.html");
+  ASSERT_NO_FATAL_FAILURE(OpenForegroundTab(second_url));
+  ASSERT_EQ(tab_list()->GetActiveIndex(), 1);
+
+  StartSession();
+
+  // Start a refresh on `second_url`, immediately return to `kIdle`, and
+  // synchronously switch to `first_tab` before delivery completes.
+  TriggerUserSpeech();
+  ASSERT_EQ(page_context_monitor()->IsFetchingForTesting(),
+            !GetParam().restricted_initial_tab);
+  ttc_service().session_controller()->OnSpeakerChanged(Speaker::kIdle);
+
+  testing::InSequence sequence;
+  auto tab_changed = ExpectPageChange();
+  auto first_tab_sent =
+      ExpectSharedContext(TabContextIs(first_url, "Title Of Awesomeness"));
+  tab_list()->ActivateTab(first_tab->GetHandle());
+  EXPECT_TRUE(tab_changed.Wait());
+  EXPECT_TRUE(first_tab_sent.Wait());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    SwitchingTabsDuringPendingRefreshBrowserTest,
+    testing::Values(
+        PendingRefreshTabSwitchParam{"InFlightFetch",
+                                     /*restricted_initial_tab=*/false},
+        PendingRefreshTabSwitchParam{"PendingRestrictionTask",
+                                     /*restricted_initial_tab=*/true}),
+    [](const testing::TestParamInfo<PendingRefreshTabSwitchParam>& info) {
+      return info.param.name;
+    });
+
+// Switching tabs while the user is actively speaking invalidates context and
+// immediately fetches context for the newly active tab without requiring a new
+// `Speaker::kUser` transition.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
+                       SwitchingTabsWhileSpeakingRefetchesNewTabContext) {
+  const GURL first_url = embedded_test_server()->GetURL("/title2.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), first_url));
+  tabs::TabInterface* first_tab = active_tab();
+  ASSERT_TRUE(first_tab);
+
+  const GURL second_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_NO_FATAL_FAILURE(OpenForegroundTab(second_url));
+
+  StartSession();
+  StartSpeakingExpectingContext(TabContextIs(second_url, "OK"));
+  ASSERT_EQ(ttc_service().GetSpeaker(), Speaker::kUser);
+
+  testing::InSequence sequence;
+  auto tab_changed = ExpectPageChange();
+  auto first_tab_sent =
+      ExpectSharedContext(TabContextIs(first_url, "Title Of Awesomeness"));
+  tab_list()->ActivateTab(first_tab->GetHandle());
+  EXPECT_TRUE(tab_changed.Wait());
+  EXPECT_TRUE(first_tab_sent.Wait());
+}
+
+// Aborting an uncommitted navigation while the user is speaking must not
+// invalidate existing page context or trigger a fetch.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
+                       AbortedNavigationDoesNotInvalidateOrFetch) {
+  const GURL initial_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), initial_url));
+
+  StartSession();
+  StartSpeakingExpectingContext(TabContextIs(initial_url, "OK"));
+  ASSERT_EQ(ttc_service().GetSpeaker(), Speaker::kUser);
+
+  const GURL aborted_url = embedded_test_server()->GetURL("/title2.html");
+  content::TestNavigationManager nav_manager(web_contents(), aborted_url);
+  EXPECT_CALL(*conversation(), OnPageContextInvalidated()).Times(0);
+  EXPECT_CALL(*conversation(), SendContextUpdate(testing::_)).Times(0);
+
+  web_contents()->GetController().LoadURL(aborted_url, content::Referrer(),
+                                          ui::PAGE_TRANSITION_TYPED,
+                                          std::string());
+  ASSERT_TRUE(nav_manager.WaitForRequestStart());
+  web_contents()->Stop();
+  ASSERT_TRUE(nav_manager.WaitForNavigationFinished());
+  ASSERT_FALSE(nav_manager.was_committed());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+  FlushMessageLoop();
+}
+
+// Crashing the renderer while an extraction is in flight cancels the pending
+// fetch and delivers `kRendererUnavailable`.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
+                       RendererCrashDuringInFlightFetchCancelsPendingFetch) {
+  const GURL url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), url));
+
+  StartSession();
+
+  // Hold the APC request in the browser process so `CrashTab()` does not race
+  // renderer-side Mojo pipe teardown against
+  // `PrimaryMainFrameRenderProcessGone`.
+  std::optional<optimization_guide::NoResponseAIPageContentAgent>
+      no_response_agent;
+  no_response_agent.emplace(web_contents()->GetPrimaryMainFrame());
+
+  TriggerUserSpeech();
+  no_response_agent->WaitForRequest();
+  ASSERT_TRUE(page_context_monitor()->IsFetchingForTesting());
+
+  auto restricted =
+      ExpectRestrictedUpdate(PageRestrictionReason::kRendererUnavailable);
+  content::CrashTab(web_contents());
+  EXPECT_TRUE(restricted.Wait());
+  EXPECT_FALSE(page_context_monitor()->IsFetchingForTesting());
+
+  // Closing the fake receiver after the crash confirms the cancelled fetch
+  // drops its late disconnect without delivering a stray `FetchFailed` update.
+  no_response_agent.reset();
+  FlushMessageLoop();
+}
+
+// Transitioning to `SessionLifecycle::kFinished` immediately resets the
+// monitor, cancelling pending fetches and ignoring subsequent navigations and
+// tab switches before async session destruction runs.
+IN_PROC_BROWSER_TEST_F(PageContextMonitorBrowserTest,
+                       FinishedSessionCancelsFetchAndIgnoresChanges) {
+  const GURL first_url = embedded_test_server()->GetURL("/title2.html");
+  ASSERT_TRUE(content::NavigateToURL(web_contents(), first_url));
+  tabs::TabInterface* first_tab = active_tab();
+  ASSERT_TRUE(first_tab);
+
+  const GURL second_url = embedded_test_server()->GetURL("/simple.html");
+  ASSERT_NO_FATAL_FAILURE(OpenForegroundTab(second_url));
+  content::WebContents* second_contents = web_contents();
+
+  StartSession();
+  TriggerUserSpeech();
+  ASSERT_TRUE(page_context_monitor()->IsFetchingForTesting());
+
+  MockConversation* conv = conversation();
+  EXPECT_CALL(*conv, OnPageContextInvalidated()).Times(0);
+  EXPECT_CALL(*conv, SendContextUpdate(testing::_)).Times(0);
+
+  auto* controller =
+      static_cast<SessionControllerImpl*>(ttc_service().session_controller());
+  controller->EndSessionAsync();
+  ASSERT_TRUE(ttc_service().session_controller());
+  EXPECT_FALSE(page_context_monitor());
+
+  // Switch tabs synchronously before async teardown destroys the controller,
+  // then navigate the previously monitored tab as teardown completes.
+  tab_list()->ActivateTab(first_tab->GetHandle());
+  EXPECT_FALSE(page_context_monitor());
+  ASSERT_TRUE(content::NavigateToURL(second_contents, first_url));
+  FlushMessageLoop();
+}
 
 }  // namespace
 }  // namespace ttc

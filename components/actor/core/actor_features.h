@@ -14,8 +14,6 @@
 
 namespace actor {
 
-BASE_DECLARE_FEATURE(kActorBypassTOUValidationForGuestView);
-
 // Temporary migration flag: when enabled, a tab-backed ActorSurface uses its
 // TabHandle value as its ActorSurfaceHandle (> 0), and headless surfaces
 // allocate negative handles (< 0) so the two ranges never collide. When
@@ -107,6 +105,10 @@ BASE_DECLARE_FEATURE(kActorBindCreatedTabToTask);
 // is completed.
 BASE_DECLARE_FEATURE(kGlicActorSkipScreenshot);
 
+// Kill switch for withholding actor observations and context on URLs blocked by
+// enterprise policy. Remove after M163 if no issues are reported.
+BASE_DECLARE_FEATURE(kGlicActorWithholdEnterpriseBlockedObservations);
+
 BASE_DECLARE_FEATURE(kActorRestartObservationDelayControllerOnNavigate);
 
 BASE_DECLARE_FEATURE(kActorLoginObservationStartDelay);
@@ -125,6 +127,43 @@ BASE_DECLARE_FEATURE(kGlicActorLoadAndExtractContentTool);
 extern const base::FeatureParam<base::TimeDelta>
     kGlicActorLoadAndExtractContentToolTimeout;
 
+// Enables the get_pointer tool, which tells the model what the user pointed at
+// in a tab, so that it can answer "what is this?". If they are not pointing,
+// it tells what they have selected, e.g. on a tablet, where there is no
+// pointer. The tool's client, TTC
+// (chrome/browser/ttc), tracks the pointer, builds the tool's request and
+// marks the spot, so the client reads the params below, not the tool.
+// Design: go/ttc-get-pointer.
+BASE_DECLARE_FEATURE(kActorGetPointerTool);
+// How the client decides where the user pointed during their turn. Pointer
+// positions within this distance of each other, in DIPs, are one spot.
+extern const base::FeatureParam<double> kActorGetPointerToolDwellRadiusDip;
+// The pointer must rest on a spot for at least this long to count as pointing
+// at it.
+extern const base::FeatureParam<base::TimeDelta>
+    kActorGetPointerToolMinDwellDuration;
+// People often point just before they speak, so the window in which pointing
+// counts opens this long before the user's turn.
+extern const base::FeatureParam<base::TimeDelta>
+    kActorGetPointerToolPreTurnLookback;
+// A pointer that had not moved for this long when that window opened is
+// parked, not pointing.
+extern const base::FeatureParam<base::TimeDelta> kActorGetPointerToolIdleLimit;
+// The most locations get_pointer reports; more than one serves "compare this
+// with that".
+extern const base::FeatureParam<int> kActorGetPointerToolMaxResults;
+// How long get_pointer waits for the page to be captured before it gives up.
+extern const base::FeatureParam<base::TimeDelta>
+    kActorGetPointerToolCaptureTimeout;
+// Whether the client listens on-device for deictic words ("this", "that", etc.)
+// and captures where the user pointed when each word was spoken.
+extern const base::FeatureParam<bool> kActorGetPointerToolSpeechCapture;
+// Look-back subtracted from a hypothesis's arrival time when the speech source
+// does not report audio timing (for example, Android's recognizer).
+extern const base::FeatureParam<base::TimeDelta> kActorGetPointerToolSpeechLag;
+// Maximum number of speech-triggered snapshots kept per turn.
+extern const base::FeatureParam<int> kActorGetPointerToolMaxSnapshots;
+
 // Enables the file upload tool, which lets the actor fulfill a page's file
 // chooser request with files downloaded from model-provided URLs instead of
 // showing the native file picker.
@@ -137,10 +176,24 @@ extern const base::FeatureParam<base::TimeDelta>
     kGlicActorFileUploadToolTimeout;
 // Comma-separated list of hosts whose files are downloaded with the user's
 // credentials (cookies). These hosts only serve a file to the user who uploaded
-// it, so an anonymous request is rejected. Files on any other host are
-// downloaded without credentials.
+// it, so an anonymous request is rejected. Files on any other host are only
+// accepted if kGlicActorFileUploadToolCredentialedHostsOnly is disabled, and
+// are then downloaded without credentials.
+// TODO(b/591338666): Move the hardcoded list of hosts to a service that can be
+// updated without Finch.
 extern const base::FeatureParam<std::string>
     kGlicActorFileUploadToolCredentialedHosts;
+// Restricts the file upload tool to files on the hosts listed in
+// kGlicActorFileUploadToolCredentialedHosts. Enabled by default; disabling it
+// also lets files on any other host be uploaded.
+BASE_DECLARE_FEATURE(kGlicActorFileUploadToolCredentialedHostsOnly);
+
+// Suppresses file choosers opened by a page while an actor task controls its
+// tab, e.g. because the actor clicked an `<input type=file>`, instead of
+// showing the native file picker. The action that opened the chooser fails
+// with `kFilePickerBlocked`. Choosers answered by the file upload tool are not
+// affected.
+BASE_DECLARE_FEATURE(kGlicActorBlockFilePicker);
 
 BASE_DECLARE_FEATURE(kGlicActorTransientTasks);
 extern const base::FeatureParam<bool> kGlicActorTransientTasksForceTransient;
@@ -171,6 +224,21 @@ BASE_DECLARE_FEATURE(kActorExecuteJsTool);
 // on the action result.
 BASE_DECLARE_FEATURE(kActorInterceptJavaScriptDialogs);
 
+// When enabled, the isolated world that `ExecuteJsTool` runs scripts in gets a
+// restrictive Content Security Policy. Checked in the renderer.
+BASE_DECLARE_FEATURE(kActorExecuteJsIsolatedWorldCsp);
+
+// When enabled, the isolated world that `ExecuteJsTool` runs scripts in
+// enforces Trusted Types (`require-trusted-types-for 'script';
+// trusted-types 'none';`), blocking raw string assignments to HTML/script DOM
+// sinks (such as `innerHTML` and `iframe.srcdoc`). Checked in the renderer.
+// Independent of `kActorExecuteJsIsolatedWorldCsp` for separate rollout and
+// rollback. Note: enabling `kActorExecuteJsIsolatedWorldCsp` without this flag
+// registers an isolated-world CSP that omits `require-trusted-types-for`, so
+// Blink bypasses host-page Trusted Types in the actor world instead of
+// inheriting them (unlike when both flags are disabled).
+BASE_DECLARE_FEATURE(kActorExecuteJsIsolatedWorldTrustedTypes);
+
 // Guards the new Actor Task invocation source completion metrics.
 BASE_DECLARE_FEATURE(kActorRecordInvocationSourceCompletionMetrics);
 
@@ -196,10 +264,14 @@ extern const base::FeatureParam<base::TimeDelta>
 BASE_DECLARE_FEATURE(kActorStabilizeOncePerBundle);
 extern const base::FeatureParam<bool>
     kActorBundleSameDocumentNavigationIsBoundary;
+extern const base::FeatureParam<base::TimeDelta> kActorBundleInterActionDelay;
 
 // Tool execution delay and timeout parameters for Actor.
 BASE_DECLARE_FEATURE(kActorPageToolTimeout);
 extern const base::FeatureParam<base::TimeDelta> kActorPageToolTimeoutParam;
+
+BASE_DECLARE_FEATURE(kActorNavigateToolTimeout);
+extern const base::FeatureParam<base::TimeDelta> kActorNavigateToolTimeoutParam;
 
 BASE_DECLARE_FEATURE(kActorClickDelay);
 extern const base::FeatureParam<base::TimeDelta> kActorClickDelayParam;
@@ -211,6 +283,15 @@ extern const base::FeatureParam<base::TimeDelta> kActorTypeToolEnterDelayParam;
 // `kActorOffscreenFrameInterval`.
 BASE_DECLARE_FEATURE(kActorThrottleOffscreenFrameRate);
 BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kActorOffscreenFrameInterval);
+
+// Enables the chrome://actor-internals/tasks-viewer debug page for inspecting
+// actor tasks. For developers only.
+BASE_DECLARE_FEATURE(kActorTaskViewerDebugUI);
+
+// Killswitch for yielding credential selection dialogs over actuation transport
+// via encrypted TabContext storage (also requires `kSyncEncryptedTabContext`
+// and `kActorTabContextUpload`).
+BASE_DECLARE_FEATURE(kActorTransportCredentialSelectionYield);
 
 }  // namespace actor
 

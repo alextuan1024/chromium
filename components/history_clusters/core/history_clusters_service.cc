@@ -9,7 +9,6 @@
 #include <string>
 #include <utility>
 
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/i18n/case_conversion.h"
 #include "base/json/values_util.h"
@@ -18,14 +17,9 @@
 #include "base/system/sys_info.h"
 #include "base/time/time.h"
 #include "base/timer/elapsed_timer.h"
-#include "base/timer/timer.h"
 #include "base/values.h"
-#include "components/history/core/browser/history_backend.h"
-#include "components/history/core/browser/history_database.h"
-#include "components/history/core/browser/history_db_task.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/history_clusters/core/config.h"
-#include "components/history_clusters/core/features.h"
 #include "components/history_clusters/core/file_clustering_backend.h"
 #include "components/history_clusters/core/history_clusters_debug_jsons.h"
 #include "components/history_clusters/core/history_clusters_prefs.h"
@@ -318,20 +312,6 @@ void HistoryClustersService::ClearKeywordCache() {
   WriteAllCacheToPrefs();
 }
 
-void HistoryClustersService::PrintKeywordBagStateToLogMessage() const {
-  NotifyDebugMessage("-- Printing Short-Time Keyword Bag --");
-  NotifyDebugMessage("Timestamp: " +
-                     GetDebugTime(short_keyword_cache_timestamp_));
-  NotifyDebugMessage(GetDebugJSONForKeywordMap(short_keyword_cache_));
-
-  NotifyDebugMessage("-- Printing All-Time Keyword Bag --");
-  NotifyDebugMessage("Timestamp: " +
-                     GetDebugTime(all_keywords_cache_timestamp_));
-  NotifyDebugMessage(GetDebugJSONForKeywordMap(all_keywords_cache_));
-
-  NotifyDebugMessage("-- Printing Keyword Bags Done --");
-}
-
 void HistoryClustersService::OnURLVisited(
     history::HistoryService* history_service,
     const history::VisitedURLInfo& visited_url_info) {
@@ -512,7 +492,6 @@ void HistoryClustersService::LoadCachesFromPrefs() {
     return;
   }
 
-  base::ElapsedTimer load_caches_timer;
   const base::DictValue& short_cache_dict =
       pref_service_->GetDict(prefs::kShortCache);
   const base::DictValue* short_keywords_dict =
@@ -535,11 +514,6 @@ void HistoryClustersService::LoadCachesFromPrefs() {
       base::ValueToTime(all_cache_dict.Find("all_timestamp"))
           .value_or(all_keywords_cache_timestamp_),
       base::Time::Now() - kAllKeywordsCacheRefreshAge + base::Seconds(15));
-
-  base::UmaHistogramCustomTimes(
-      "History.Clusters.KeywordCache.LoadCachesFromPrefs.Latency",
-      load_caches_timer.Elapsed(), base::Microseconds(50), base::Seconds(2),
-      50);
 }
 
 void HistoryClustersService::WriteShortCacheToPrefs() {
@@ -547,17 +521,12 @@ void HistoryClustersService::WriteShortCacheToPrefs() {
     return;
   }
 
-  base::ElapsedTimer write_short_cache_timer;
   base::DictValue short_cache_dict;
   short_cache_dict.Set("short_keywords",
                        KeywordsCacheToDict(&short_keyword_cache_));
   short_cache_dict.Set("short_timestamp",
                        base::TimeToValue(short_keyword_cache_timestamp_));
   pref_service_->SetDict(prefs::kShortCache, std::move(short_cache_dict));
-  base::UmaHistogramCustomTimes(
-      "History.Clusters.KeywordCache.WriteCache.Short.Latency",
-      write_short_cache_timer.Elapsed(), base::Microseconds(50),
-      base::Seconds(2), 50);
 }
 
 void HistoryClustersService::WriteAllCacheToPrefs() {
@@ -565,16 +534,11 @@ void HistoryClustersService::WriteAllCacheToPrefs() {
     return;
   }
 
-  base::ElapsedTimer write_all_cache_timer;
   base::DictValue all_cache_dict;
   all_cache_dict.Set("all_keywords", KeywordsCacheToDict(&all_keywords_cache_));
   all_cache_dict.Set("all_timestamp",
                      base::TimeToValue(all_keywords_cache_timestamp_));
   pref_service_->SetDict(prefs::kAllCache, std::move(all_cache_dict));
-  base::UmaHistogramCustomTimes(
-      "History.Clusters.KeywordCache.WriteCache.All.Latency",
-      write_all_cache_timer.Elapsed(), base::Microseconds(50), base::Seconds(2),
-      50);
 }
 
 }  // namespace history_clusters

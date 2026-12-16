@@ -28,6 +28,7 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
     loadTimeData.overrideValues({
       isAutofillRegionalizedPrivatePassesUxRefineEnabled: false,
+      mustShowEquallyWeightedButtonsForPrivatePasses: false,
     });
 
     entityDataManager = new TestEntityDataManagerProxy();
@@ -159,120 +160,121 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
     {confirmed: false, add: false, title: 'EditEntityInstanceCancelled'},
   ];
 
-  addOrEditEntityInstanceParams.forEach(
-      (params) => test(params.title, async function() {
-        loadTimeData.overrideValues({
-          enableWalletDisclosureNoticePublicPass:
-              !!params.enableWalletDisclosureNotice,
-        });
-        entityDataManager.setGetDetailsForUpsertPassResponse(
-            params.upsertPassDetails ?? null);
+  addOrEditEntityInstanceParams.forEach((params) => {
+    test(params.title, async function() {
+      loadTimeData.overrideValues({
+        enableWalletDisclosureNoticePublicPass:
+            !!params.enableWalletDisclosureNotice,
+      });
+      entityDataManager.setGetDetailsForUpsertPassResponse(
+          params.upsertPassDetails ?? null);
 
-        const newAttributeInstanceValue = 'BMW';
-        let expectedEntityInstance: chrome.autofillPrivate.EntityInstance;
+      const newAttributeInstanceValue = 'BMW';
+      let expectedEntityInstance: chrome.autofillPrivate.EntityInstance;
 
-        // Populate the dialog's entity instance and title and set expectations.
-        if (params.add) {
-          expectedEntityInstance = {
-            type: testEntityInstance.type,
-            attributeInstances: [
-              {
-                type: {
-                  typeName: 10,
-                  typeNameAsString: 'Make',
-                  dataType: AttributeTypeDataType.STRING,
-                },
-                value: newAttributeInstanceValue,
+      // Populate the dialog's entity instance and title and set expectations.
+      if (params.add) {
+        expectedEntityInstance = {
+          type: testEntityInstance.type,
+          attributeInstances: [
+            {
+              type: {
+                typeName: 10,
+                typeNameAsString: 'Make',
+                dataType: AttributeTypeDataType.STRING,
               },
-            ],
-            guid: '',
-            nickname: '',
-          };
+              value: newAttributeInstanceValue,
+            },
+          ],
+          guid: '',
+          nickname: '',
+        };
 
-          dialog.entityInstance = {
-            type: testEntityInstance.type,
-            attributeInstances: [],
-            guid: '',
-            nickname: '',
-          };
-          dialog.dialogTitle = testEntityInstance.type.addEntityTypeString;
-        } else {
-          expectedEntityInstance = structuredClone(testEntityInstance);
-          expectedEntityInstance.attributeInstances[0]!.value =
-              newAttributeInstanceValue;
+        dialog.entityInstance = {
+          type: testEntityInstance.type,
+          attributeInstances: [],
+          guid: '',
+          nickname: '',
+        };
+        dialog.dialogTitle = testEntityInstance.type.addEntityTypeString;
+      } else {
+        expectedEntityInstance = structuredClone(testEntityInstance);
+        expectedEntityInstance.attributeInstances[0]!.value =
+            newAttributeInstanceValue;
 
-          dialog.entityInstance = structuredClone(testEntityInstance);
-          dialog.dialogTitle = testEntityInstance.type.editEntityTypeString;
-        }
-        document.body.appendChild(dialog);
-        await Promise.all([
-          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled(
-              'getRequiredAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled('getAccountInfo'),
-        ]);
-        await microtasksFinished();
+        dialog.entityInstance = structuredClone(testEntityInstance);
+        dialog.dialogTitle = testEntityInstance.type.editEntityTypeString;
+      }
+      document.body.appendChild(dialog);
+      await Promise.all([
+        entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled(
+            'getRequiredAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled('getAccountInfo'),
+      ]);
+      await microtasksFinished();
 
-        // Verify that the dialog title is correct.
-        const dialogTitle =
-            dialog.shadowRoot.querySelector<HTMLElement>('div[slot="title"]');
-        assertTrue(
-            dialogTitle!.textContent.includes(
-                params.add ? 'Add vehicle' : 'Edit vehicle'));
+      // Verify that the dialog title is correct.
+      const dialogTitle =
+          dialog.shadowRoot.querySelector<HTMLElement>('div[slot="title"]');
+      assertTrue(
+          dialogTitle!.textContent.includes(
+              params.add ? 'Add vehicle' : 'Edit vehicle'));
 
-        // Edit first field.
-        const firstAttributeInstanceField =
-            dialog.shadowRoot.querySelector<CrInputElement>(
-                '#attribute-instance-field');
-        assertTrue(!!firstAttributeInstanceField);
-        firstAttributeInstanceField.value = newAttributeInstanceValue;
-        await microtasksFinished();
+      // Edit first field.
+      const firstAttributeInstanceField =
+          dialog.shadowRoot.querySelector<CrInputElement>(
+              '#attribute-instance-field');
+      assertTrue(!!firstAttributeInstanceField);
+      firstAttributeInstanceField.value = newAttributeInstanceValue;
+      await microtasksFinished();
 
-        if (params.confirmed) {
-          // Verify that the entity instance was changed.
-          const saveButton =
-              dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
-          assertTrue(!!saveButton);
+      if (params.confirmed) {
+        // Verify that the entity instance was changed.
+        const saveButton =
+            dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
+        assertTrue(!!saveButton);
 
-          // Expect storedInWallet to be set if supportsWalletStorage is true
-          // and only when new entities.
-          if (params.add && testEntityInstance.type.supportsWalletStorage) {
-            if (params.enableWalletDisclosureNotice) {
-              if (params.upsertPassDetails) {
-                expectedEntityInstance.storedInWallet = true;
-                expectedEntityInstance.contextToken =
-                    params.upsertPassDetails.contextToken;
-              } else {
-                expectedEntityInstance.storedInWallet = false;
-              }
-            } else {
+        // Expect storedInWallet to be set if supportsWalletStorage is true
+        // and only when new entities.
+        if (params.add && testEntityInstance.type.supportsWalletStorage) {
+          if (params.enableWalletDisclosureNotice) {
+            if (params.upsertPassDetails) {
               expectedEntityInstance.storedInWallet = true;
+              expectedEntityInstance.contextToken =
+                  params.upsertPassDetails.contextToken;
+            } else {
+              expectedEntityInstance.storedInWallet = false;
             }
+          } else {
+            expectedEntityInstance.storedInWallet = true;
           }
-
-          const dialogConfirmedPromise = eventToPromise<
-              CustomEvent<chrome.autofillPrivate.EntityInstance>>(
-              'autofill-ai-add-or-edit-done', dialog);
-          saveButton.click();
-
-          const dialogConfirmedEvent = await dialogConfirmedPromise;
-          await microtasksFinished();
-
-          assertFalse(dialog.$.dialog.getNative().open);
-          assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
-        } else {
-          // Verify that the entity instance was not changed.
-          const cancelButton =
-              dialog.shadowRoot.querySelector<HTMLElement>('.cancel-button');
-          assertTrue(!!cancelButton);
-          const dialogCancelledPromise =
-              eventToPromise('cancel', dialog.$.dialog);
-          cancelButton.click();
-
-          await dialogCancelledPromise;
-          assertFalse(dialog.$.dialog.getNative().open);
         }
-      }));
+
+        const dialogConfirmedPromise =
+            eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
+                'autofill-ai-add-or-edit-done', dialog);
+        saveButton.click();
+
+        const dialogConfirmedEvent = await dialogConfirmedPromise;
+        await microtasksFinished();
+
+        assertFalse(dialog.$.dialog.getNative().open);
+        assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
+      } else {
+        // Verify that the entity instance was not changed.
+        const cancelButton =
+            dialog.shadowRoot.querySelector<HTMLElement>('.cancel-button');
+        assertTrue(!!cancelButton);
+        const dialogCancelledPromise =
+            eventToPromise('cancel', dialog.$.dialog);
+        cancelButton.click();
+
+        await dialogCancelledPromise;
+        assertFalse(dialog.$.dialog.getNative().open);
+      }
+    });
+  });
 
   test('AddOrEditEntityInstanceValidationError', async function() {
     dialog.entityInstance = testEntityInstance;
@@ -427,7 +429,10 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
         chrome.autofillPrivate.EntityPassType.PRIVATE_PASS;
     dialog.entityInstance = newEntity;
     loadTimeData.overrideValues({
-      saveInfoToWalletAccountNotice: 'Save to $1 using $2',
+      saveInfoToWalletSettingsAccountNotice:
+          'Save to $1. You can $2 in $3 for $4.',
+      autofillAiManageYourInfo: 'manage your info',
+      managePrivatePassesUrl: 'https://support.google.com/wallet',
       googleWalletTitle: 'Google Wallet',
     });
 
@@ -574,6 +579,9 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
 
     // The proxy should hold the promise in pending state.
     assertTrue(isVisible(spinner));
+    assertEquals(
+        getComputedStyle(saveButton).color,
+        getComputedStyle(spinner).backgroundColor);
 
     entityDataManager.resolveSave();
 
@@ -760,7 +768,8 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
       title: 'ConsentStringNames_NewPrivatePass_UxRefineEnabled',
     },
     // Tests that saving a new private pass to Wallet records the settings
-    // account notice strings when `enableAutofillAiWalletPrivatePasses` is on.
+    // account notice strings regardless of
+    // `enableAutofillAiWalletPrivatePasses`.
     {
       enableAutofillAiWalletPrivatePasses: true,
       passType: chrome.autofillPrivate.EntityPassType.PRIVATE_PASS,
@@ -772,15 +781,14 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
       ],
       title: 'ConsentStringNames_NewPrivatePass_WalletPrivatePassesEnabled',
     },
-    // Tests that saving a new private pass to Wallet records the legacy account
-    // notice strings when `enableAutofillAiWalletPrivatePasses` is off.
     {
       enableAutofillAiWalletPrivatePasses: false,
       passType: chrome.autofillPrivate.EntityPassType.PRIVATE_PASS,
       supportsWalletStorage: true,
       expectedConsentStringNames: [
         'googleWalletTitle',
-        'saveInfoToWalletAccountNotice',
+        'autofillAiManageYourInfo',
+        'saveInfoToWalletSettingsAccountNotice',
       ],
       title: 'ConsentStringNames_NewPrivatePass_WalletPrivatePassesDisabled',
     },
@@ -801,57 +809,58 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
     },
   ];
 
-  consentStringNamesParams.forEach(
-      (params) => test(params.title, async function() {
-        loadTimeData.overrideValues({
-          enableAutofillAiWalletPrivatePasses:
-              params.enableAutofillAiWalletPrivatePasses,
-          enableWalletDisclosureNoticePublicPass: false,
-          isAutofillRegionalizedPrivatePassesUxRefineEnabled:
-              !!params.isAutofillRegionalizedPrivatePassesUxRefineEnabled,
-        });
+  consentStringNamesParams.forEach((params) => {
+    test(params.title, async function() {
+      loadTimeData.overrideValues({
+        enableAutofillAiWalletPrivatePasses:
+            params.enableAutofillAiWalletPrivatePasses,
+        enableWalletDisclosureNoticePublicPass: false,
+        isAutofillRegionalizedPrivatePassesUxRefineEnabled:
+            !!params.isAutofillRegionalizedPrivatePassesUxRefineEnabled,
+      });
 
-        // Recreate the dialog after overriding `loadTimeData` since
-        // `enableSavePrivatePassesToWallet_` is read on construction.
-        dialog =
-            document.createElement('settings-autofill-ai-add-or-edit-dialog');
-        const newEntity = structuredClone(testEntityInstance);
-        newEntity.guid = '';
-        newEntity.type.passType = params.passType;
-        newEntity.type.supportsWalletStorage = params.supportsWalletStorage;
-        dialog.entityInstance = newEntity;
-        document.body.appendChild(dialog);
+      // Recreate the dialog after overriding `loadTimeData` since
+      // `enableSavePrivatePassesToWallet_` is read on construction.
+      dialog =
+          document.createElement('settings-autofill-ai-add-or-edit-dialog');
+      const newEntity = structuredClone(testEntityInstance);
+      newEntity.guid = '';
+      newEntity.type.passType = params.passType;
+      newEntity.type.supportsWalletStorage = params.supportsWalletStorage;
+      dialog.entityInstance = newEntity;
+      document.body.appendChild(dialog);
 
-        await Promise.all([
-          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled(
-              'getRequiredAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled('getAccountInfo'),
-        ]);
-        await microtasksFinished();
+      await Promise.all([
+        entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled(
+            'getRequiredAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled('getAccountInfo'),
+      ]);
+      await microtasksFinished();
 
-        const footer = dialog.shadowRoot.querySelector<HTMLElement>('#footer');
-        assertTrue(!!footer);
-        assertFalse(footer.hidden);
+      const footer = dialog.shadowRoot.querySelector<HTMLElement>('#footer');
+      assertTrue(!!footer);
+      assertFalse(footer.hidden);
 
-        const saveButton =
-            dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
-        assertTrue(!!saveButton);
-        const dialogConfirmedPromise =
-            eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
-                'autofill-ai-add-or-edit-done', dialog);
-        saveButton.click();
+      const saveButton =
+          dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
+      assertTrue(!!saveButton);
+      const dialogConfirmedPromise =
+          eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
+              'autofill-ai-add-or-edit-done', dialog);
+      saveButton.click();
 
-        const dialogConfirmedEvent = await dialogConfirmedPromise;
-        await microtasksFinished();
+      const dialogConfirmedEvent = await dialogConfirmedPromise;
+      await microtasksFinished();
 
-        assertEquals(
-            params.supportsWalletStorage,
-            dialogConfirmedEvent.detail.storedInWallet);
-        assertDeepEquals(
-            params.expectedConsentStringNames,
-            dialogConfirmedEvent.detail.consentStringNames);
-      }));
+      assertEquals(
+          params.supportsWalletStorage,
+          dialogConfirmedEvent.detail.storedInWallet);
+      assertDeepEquals(
+          params.expectedConsentStringNames,
+          dialogConfirmedEvent.detail.consentStringNames);
+    });
+  });
 
   // Tests that a Wallet-eligible private pass falls back to a local save
   // without `consentStringNames` when no account email is available.
@@ -895,6 +904,113 @@ suite('AutofillAiAddOrEditDialogUiTest', function() {
 
     assertFalse(dialogConfirmedEvent.detail.storedInWallet!);
     assertEquals(undefined, dialogConfirmedEvent.detail.consentStringNames);
+  });
+
+  // Tests that both the cancel and save buttons are styled as tonal for a
+  // private pass when `mustShowEquallyWeightedButtonsForPrivatePasses` is
+  // `true`.
+  test('EquallyWeightedButtonsForPrivatePassWhenEnabled', async function() {
+    loadTimeData.overrideValues({
+      mustShowEquallyWeightedButtonsForPrivatePasses: true,
+    });
+
+    const privatePass = structuredClone(testEntityInstance);
+    privatePass.type.passType =
+        chrome.autofillPrivate.EntityPassType.PRIVATE_PASS;
+    dialog.entityInstance = privatePass;
+    document.body.appendChild(dialog);
+
+    await Promise.all([
+      entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+      entityDataManager.whenCalled(
+          'getRequiredAttributeTypesForEntityTypeName'),
+      entityDataManager.whenCalled('getAccountInfo'),
+    ]);
+    await microtasksFinished();
+
+    const cancelButton =
+        dialog.shadowRoot.querySelector<CrButtonElement>('.cancel-button');
+    const saveButton =
+        dialog.shadowRoot.querySelector<CrButtonElement>('.action-button');
+    assertTrue(!!cancelButton);
+    assertTrue(!!saveButton);
+    assertTrue(cancelButton.classList.contains('tonal-button'));
+    assertTrue(saveButton.classList.contains('tonal-button'));
+    assertEquals(
+        getComputedStyle(saveButton).backgroundColor,
+        getComputedStyle(cancelButton).backgroundColor);
+    assertEquals(
+        getComputedStyle(saveButton).color,
+        getComputedStyle(cancelButton).color);
+  });
+
+  // Tests that the cancel and save buttons are not styled as tonal for a
+  // private pass when `mustShowEquallyWeightedButtonsForPrivatePasses` is
+  // `false`.
+  test(
+      'EquallyWeightedButtonsNotShownForPrivatePassWhenDisabled',
+      async function() {
+        loadTimeData.overrideValues({
+          mustShowEquallyWeightedButtonsForPrivatePasses: false,
+        });
+
+        const privatePass = structuredClone(testEntityInstance);
+        privatePass.type.passType =
+            chrome.autofillPrivate.EntityPassType.PRIVATE_PASS;
+        dialog.entityInstance = privatePass;
+        document.body.appendChild(dialog);
+
+        await Promise.all([
+          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+          entityDataManager.whenCalled(
+              'getRequiredAttributeTypesForEntityTypeName'),
+          entityDataManager.whenCalled('getAccountInfo'),
+        ]);
+        await microtasksFinished();
+
+        const cancelButton =
+            dialog.shadowRoot.querySelector<CrButtonElement>('.cancel-button');
+        const saveButton =
+            dialog.shadowRoot.querySelector<CrButtonElement>('.action-button');
+        assertTrue(!!cancelButton);
+        assertTrue(!!saveButton);
+        assertFalse(cancelButton.classList.contains('tonal-button'));
+        assertFalse(saveButton.classList.contains('tonal-button'));
+        assertNotEquals(
+            getComputedStyle(saveButton).backgroundColor,
+            getComputedStyle(cancelButton).backgroundColor);
+      });
+
+  // Tests that the cancel and save buttons are not styled as tonal for a
+  // public pass even when `mustShowEquallyWeightedButtonsForPrivatePasses`
+  // is `true`.
+  test('EquallyWeightedButtonsNotShownForPublicPass', async function() {
+    loadTimeData.overrideValues({
+      mustShowEquallyWeightedButtonsForPrivatePasses: true,
+    });
+
+    const publicPass = structuredClone(testEntityInstance);
+    publicPass.type.passType =
+        chrome.autofillPrivate.EntityPassType.PUBLIC_PASS;
+    dialog.entityInstance = publicPass;
+    document.body.appendChild(dialog);
+
+    await Promise.all([
+      entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+      entityDataManager.whenCalled(
+          'getRequiredAttributeTypesForEntityTypeName'),
+      entityDataManager.whenCalled('getAccountInfo'),
+    ]);
+    await microtasksFinished();
+
+    const cancelButton =
+        dialog.shadowRoot.querySelector<CrButtonElement>('.cancel-button');
+    const saveButton =
+        dialog.shadowRoot.querySelector<CrButtonElement>('.action-button');
+    assertTrue(!!cancelButton);
+    assertTrue(!!saveButton);
+    assertFalse(cancelButton.classList.contains('tonal-button'));
+    assertFalse(saveButton.classList.contains('tonal-button'));
   });
 });
 
@@ -1020,67 +1136,67 @@ suite('AutofillAiAddOrEditDialogSelectElementUiTest', function() {
         },
       ];
 
-  addOrEditEntityInstanceCountryParams.forEach(
-      (params) => test(params.title, async function() {
-        // Set up the test.
-        const oldCountryCode = 'DE';
-        const newCountryCode = 'CH';
-        if (!params.add) {
-          testEntityInstance.attributeInstances.push(
-              testCountryAttributeInstance);
-        }
-        dialog.entityInstance = structuredClone(testEntityInstance);
-        document.body.appendChild(dialog);
-        await Promise.all([
-          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled(
-              'getRequiredAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled('getAccountInfo'),
-        ]);
-        await microtasksFinished();
+  addOrEditEntityInstanceCountryParams.forEach((params) => {
+    test(params.title, async function() {
+      // Set up the test.
+      const oldCountryCode = 'DE';
+      const newCountryCode = 'CH';
+      if (!params.add) {
+        testEntityInstance.attributeInstances.push(
+            testCountryAttributeInstance);
+      }
+      dialog.entityInstance = structuredClone(testEntityInstance);
+      document.body.appendChild(dialog);
+      await Promise.all([
+        entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled(
+            'getRequiredAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled('getAccountInfo'),
+      ]);
+      await microtasksFinished();
 
-        // Retrieve the country selector.
-        const countrySelect =
-            dialog.shadowRoot.querySelector<HTMLSelectElement>(
-                '#country-select');
-        assertTrue(!!countrySelect);
-        if (params.add) {
-          assertEquals('', countrySelect.value);
-          assertTrue(countrySelect.textContent.includes('Select'));
-        } else {
-          assertEquals(oldCountryCode, countrySelect.value);
-          assertTrue(countrySelect.textContent.includes('Germany'));
-        }
+      // Retrieve the country selector.
+      const countrySelect =
+          dialog.shadowRoot.querySelector<HTMLSelectElement>('#country-select');
+      assertTrue(!!countrySelect);
+      if (params.add) {
+        assertEquals('', countrySelect.value);
+        assertTrue(countrySelect.textContent.includes('Select'));
+      } else {
+        assertEquals(oldCountryCode, countrySelect.value);
+        assertTrue(countrySelect.textContent.includes('Germany'));
+      }
 
-        if (params.changeCountry) {
-          await simulateCountryChange(countrySelect, newCountryCode);
-        }
+      if (params.changeCountry) {
+        await simulateCountryChange(countrySelect, newCountryCode);
+      }
 
-        // Confirm the dialog and verify that the new country code is saved.
-        const saveButton =
-            dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
-        assertTrue(!!saveButton);
+      // Confirm the dialog and verify that the new country code is saved.
+      const saveButton =
+          dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
+      assertTrue(!!saveButton);
 
-        const dialogConfirmedPromise =
-            eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
-                'autofill-ai-add-or-edit-done', dialog);
-        saveButton.click();
+      const dialogConfirmedPromise =
+          eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
+              'autofill-ai-add-or-edit-done', dialog);
+      saveButton.click();
 
-        const dialogConfirmedEvent = await dialogConfirmedPromise;
-        await microtasksFinished();
+      const dialogConfirmedEvent = await dialogConfirmedPromise;
+      await microtasksFinished();
 
-        const expectedEntityInstance = structuredClone(testEntityInstance);
-        expectedEntityInstance.attributeInstances = [{
-          type: {
-            typeName: 1,
-            typeNameAsString: 'Country',
-            dataType: AttributeTypeDataType.COUNTRY,
-          },
-          value: params.changeCountry ? newCountryCode : oldCountryCode,
-        }];
+      const expectedEntityInstance = structuredClone(testEntityInstance);
+      expectedEntityInstance.attributeInstances = [{
+        type: {
+          typeName: 1,
+          typeNameAsString: 'Country',
+          dataType: AttributeTypeDataType.COUNTRY,
+        },
+        value: params.changeCountry ? newCountryCode : oldCountryCode,
+      }];
 
-        assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
-      }));
+      assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
+    });
+  });
 
   interface AddOrEditEntityInstanceDateParamsInterface {
     // True if the user is adding an entity instance, false if the user is
@@ -1108,84 +1224,85 @@ suite('AutofillAiAddOrEditDialogSelectElementUiTest', function() {
         },
       ];
 
-  addOrEditEntityInstanceDateParams.forEach(
-      (params) => test(params.title, async function() {
-        // Set up the test.
-        const oldDate: DateValue = testDateAttributeInstance.value as DateValue;
-        const newDate: DateValue = {
-          month: '3',
-          day: '25',
-          year: '2024',
-        };
-        if (!params.add) {
-          testEntityInstance.attributeInstances.push(testDateAttributeInstance);
-        }
-        dialog.entityInstance = structuredClone(testEntityInstance);
-        document.body.appendChild(dialog);
-        await Promise.all([
-          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled(
-              'getRequiredAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled('getAccountInfo'),
-        ]);
-        await microtasksFinished();
+  addOrEditEntityInstanceDateParams.forEach((params) => {
+    test(params.title, async function() {
+      // Set up the test.
+      const oldDate: DateValue = testDateAttributeInstance.value as DateValue;
+      const newDate: DateValue = {
+        month: '3',
+        day: '25',
+        year: '2024',
+      };
+      if (!params.add) {
+        testEntityInstance.attributeInstances.push(testDateAttributeInstance);
+      }
+      dialog.entityInstance = structuredClone(testEntityInstance);
+      document.body.appendChild(dialog);
+      await Promise.all([
+        entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled(
+            'getRequiredAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled('getAccountInfo'),
+      ]);
+      await microtasksFinished();
 
-        // Retrieve the date selectors.
-        const monthSelect =
-            dialog.shadowRoot.querySelector<HTMLSelectElement>('#month-select');
-        const daySelect =
-            dialog.shadowRoot.querySelector<HTMLSelectElement>('#day-select');
-        const yearSelect =
-            dialog.shadowRoot.querySelector<HTMLSelectElement>('#year-select');
-        assertTrue(!!monthSelect);
-        assertTrue(!!daySelect);
-        assertTrue(!!yearSelect);
+      // Retrieve the date selectors.
+      const monthSelect =
+          dialog.shadowRoot.querySelector<HTMLSelectElement>('#month-select');
+      const daySelect =
+          dialog.shadowRoot.querySelector<HTMLSelectElement>('#day-select');
+      const yearSelect =
+          dialog.shadowRoot.querySelector<HTMLSelectElement>('#year-select');
+      assertTrue(!!monthSelect);
+      assertTrue(!!daySelect);
+      assertTrue(!!yearSelect);
 
-        if (params.add) {
-          assertEquals('', monthSelect.value);
-          assertEquals('', daySelect.value);
-          assertEquals('', yearSelect.value);
-          assertTrue(monthSelect.textContent.includes('MM'));
-          assertTrue(daySelect.textContent.includes('DD'));
-          assertTrue(yearSelect.textContent.includes('YYYY'));
-        } else {
-          assertEquals(oldDate.month, monthSelect.value);
-          assertEquals(oldDate.day, daySelect.value);
-          assertEquals(oldDate.year, yearSelect.value);
-          assertTrue(monthSelect.textContent.includes('Mar'));
-          assertTrue(daySelect.textContent.includes(oldDate.day));
-          assertTrue(yearSelect.textContent.includes(oldDate.year));
-        }
+      if (params.add) {
+        assertEquals('', monthSelect.value);
+        assertEquals('', daySelect.value);
+        assertEquals('', yearSelect.value);
+        assertTrue(monthSelect.textContent.includes('MM'));
+        assertTrue(daySelect.textContent.includes('DD'));
+        assertTrue(yearSelect.textContent.includes('YYYY'));
+      } else {
+        assertEquals(oldDate.month, monthSelect.value);
+        assertEquals(oldDate.day, daySelect.value);
+        assertEquals(oldDate.year, yearSelect.value);
+        assertTrue(monthSelect.textContent.includes('Mar'));
+        assertTrue(daySelect.textContent.includes(oldDate.day));
+        assertTrue(yearSelect.textContent.includes(oldDate.year));
+      }
 
-        if (params.changeDate) {
-          await simulateDateChange(monthSelect, daySelect, yearSelect, newDate);
-        }
+      if (params.changeDate) {
+        await simulateDateChange(monthSelect, daySelect, yearSelect, newDate);
+      }
 
-        // Confirm the dialog and verify that the new date is saved.
-        const saveButton =
-            dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
-        assertTrue(!!saveButton);
+      // Confirm the dialog and verify that the new date is saved.
+      const saveButton =
+          dialog.shadowRoot.querySelector<HTMLElement>('.action-button');
+      assertTrue(!!saveButton);
 
-        const dialogConfirmedPromise =
-            eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
-                'autofill-ai-add-or-edit-done', dialog);
-        saveButton.click();
+      const dialogConfirmedPromise =
+          eventToPromise<CustomEvent<chrome.autofillPrivate.EntityInstance>>(
+              'autofill-ai-add-or-edit-done', dialog);
+      saveButton.click();
 
-        const dialogConfirmedEvent = await dialogConfirmedPromise;
-        await microtasksFinished();
+      const dialogConfirmedEvent = await dialogConfirmedPromise;
+      await microtasksFinished();
 
-        const expectedEntityInstance = structuredClone(testEntityInstance);
-        expectedEntityInstance.attributeInstances = [{
-          type: {
-            typeName: 2,
-            typeNameAsString: 'Issue date',
-            dataType: AttributeTypeDataType.DATE,
-          },
-          value: params.changeDate ? newDate : oldDate,
-        }];
+      const expectedEntityInstance = structuredClone(testEntityInstance);
+      expectedEntityInstance.attributeInstances = [{
+        type: {
+          typeName: 2,
+          typeNameAsString: 'Issue date',
+          dataType: AttributeTypeDataType.DATE,
+        },
+        value: params.changeDate ? newDate : oldDate,
+      }];
 
-        assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
-      }));
+      assertDeepEquals(expectedEntityInstance, dialogConfirmedEvent.detail);
+    });
+  });
 
   test('EditEntityInstanceExistingYearOutOfBounds', async function() {
     // Set up the test.
@@ -1481,35 +1598,35 @@ suite('AutofillAiAddOrEditDialogSelectElementUiTest', function() {
         },
       ];
 
-  monthPickerHasCorrectMonthsParams.forEach(
-      (params) => test(params.title, async function() {
-        testEntityInstance.attributeInstances.push(testDateAttributeInstance);
-        dialog.entityInstance = testEntityInstance;
-        document.documentElement.lang = params.locale;
-        document.body.appendChild(dialog);
-        await Promise.all([
-          entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled(
-              'getRequiredAttributeTypesForEntityTypeName'),
-          entityDataManager.whenCalled('getAccountInfo'),
-        ]);
-        await microtasksFinished();
+  monthPickerHasCorrectMonthsParams.forEach((params) => {
+    test(params.title, async function() {
+      testEntityInstance.attributeInstances.push(testDateAttributeInstance);
+      dialog.entityInstance = testEntityInstance;
+      document.documentElement.lang = params.locale;
+      document.body.appendChild(dialog);
+      await Promise.all([
+        entityDataManager.whenCalled('getAllAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled(
+            'getRequiredAttributeTypesForEntityTypeName'),
+        entityDataManager.whenCalled('getAccountInfo'),
+      ]);
+      await microtasksFinished();
 
-        const allSelectorOptions =
-            dialog.shadowRoot.querySelectorAll<HTMLElement>('option');
-        const firstOptionInTheMonthSelectorIndex =
-            Array.from(allSelectorOptions)
-                .findIndex(
-                    option => option.textContent.includes(
-                        params.monthsAbbreviations[0]!));
-        assertNotEquals(firstOptionInTheMonthSelectorIndex, -1);
+      const allSelectorOptions =
+          dialog.shadowRoot.querySelectorAll<HTMLElement>('option');
+      const firstOptionInTheMonthSelectorIndex =
+          Array.from(allSelectorOptions).findIndex(option => {
+            return option.textContent.includes(params.monthsAbbreviations[0]!);
+          });
+      assertNotEquals(firstOptionInTheMonthSelectorIndex, -1);
 
-        for (let i = 0, j = firstOptionInTheMonthSelectorIndex;
-             i < params.monthsAbbreviations.length; i++, j++) {
-          assertTrue(allSelectorOptions.item(j).textContent.includes(
-              params.monthsAbbreviations[i]!));
-        }
-      }));
+      for (let i = 0, j = firstOptionInTheMonthSelectorIndex;
+           i < params.monthsAbbreviations.length; i++, j++) {
+        assertTrue(allSelectorOptions.item(j).textContent.includes(
+            params.monthsAbbreviations[i]!));
+      }
+    });
+  });
 });
 
 suite('AutofillAiAddOrEditDialogVehiclePublicPassTest', function() {

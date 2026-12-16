@@ -66,7 +66,6 @@
 #include "ash/display/display_configuration_observer.h"
 #include "ash/display/display_error_observer.h"
 #include "ash/display/display_highlight_controller.h"
-#include "ash/display/display_performance_mode_controller.h"
 #include "ash/display/display_prefs.h"
 #include "ash/display/display_shutdown_observer.h"
 #include "ash/display/event_transformation_handler.h"
@@ -114,6 +113,7 @@
 #include "ash/projector/projector_controller_impl.h"
 #include "ash/public/cpp/accelerator_keycode_lookup_cache.h"
 #include "ash/public/cpp/ash_prefs.h"
+#include "ash/public/cpp/auth/active_session_auth_controller.h"
 #include "ash/public/cpp/clipboard_image_model_factory.h"
 #include "ash/public/cpp/coral_delegate.h"
 #include "ash/public/cpp/holding_space/holding_space_controller.h"
@@ -125,6 +125,7 @@
 #include "ash/public/cpp/shelf_model.h"
 #include "ash/public/cpp/shell_window_ids.h"
 #include "ash/public/cpp/tab_cluster/tab_cluster_ui_controller.h"
+#include "ash/public/cpp/tab_strip_delegate.h"
 #include "ash/public/cpp/views_text_services_context_menu_ash.h"
 #include "ash/quick_insert/quick_insert_controller.h"
 #include "ash/quick_pair/keyed_service/quick_pair_mediator.h"
@@ -309,6 +310,7 @@
 #include "ui/wm/core/accelerator_filter.h"
 #include "ui/wm/core/capture_controller.h"
 #include "ui/wm/core/compound_event_filter.h"
+#include "ui/wm/core/cursor_manager.h"
 #include "ui/wm/core/decoration_controller.h"
 #include "ui/wm/core/focus_controller.h"
 #include "ui/wm/core/visibility_controller.h"
@@ -599,10 +601,12 @@ void Shell::DoInitialWorkspaceAnimation() {
 
 void Shell::ShowContextMenu(const gfx::Point& location_in_screen,
                             ui::mojom::MenuSourceType source_type) {
-  // Bail with no active user session, in the lock screen, or in app/kiosk mode.
+  // Bail with no active user session, in the lock screen, in app/kiosk mode,
+  // or while a window is pinned.
   if (session_controller_->NumberOfLoggedInUsers() < 1 ||
       session_controller_->IsScreenLocked() ||
-      session_controller_->IsRunningInAppMode()) {
+      session_controller_->IsRunningInAppMode() ||
+      screen_pinning_controller_->IsPinned()) {
     return;
   }
 
@@ -651,6 +655,13 @@ void Shell::NotifyFullscreenStateChanged(bool is_fullscreen,
 void Shell::NotifyPinnedStateChanged(aura::Window* pinned_window) {
   if (shutting_down_) {
     return;
+  }
+  if (screen_pinning_controller_->IsPinned()) {
+    // Close any pre-existing desktop context menus across all displays so they
+    // do not stay interactive above a pinned window.
+    for (RootWindowController* controller : GetAllRootWindowControllers()) {
+      controller->CloseContextMenu();
+    }
   }
   for (auto& observer : shell_observers_) {
     observer.OnPinnedStateChanged(pinned_window);
@@ -1195,8 +1206,6 @@ Shell::~Shell() {
   laser_pointer_controller_.reset();
 
   refresh_rate_controller_.reset();
-
-  display_performance_mode_controller_.reset();
 
   if (display_change_observer_) {
     display_manager_->configurator()->RemoveObserver(
@@ -1966,12 +1975,8 @@ void Shell::InitializeDisplayManager() {
     display_manager_->InitDefaultDisplay();
   }
 
-  display_performance_mode_controller_ =
-      std::make_unique<DisplayPerformanceModeController>();
-
   refresh_rate_controller_ = std::make_unique<RefreshRateController>(
-      display_configurator(), PowerStatus::Get(),
-      display_performance_mode_controller());
+      display_configurator(), PowerStatus::Get());
 }
 
 void Shell::InitRootWindow(aura::Window* root_window) {

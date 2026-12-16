@@ -5,6 +5,7 @@
 #include "chrome/browser/ash/input_method/native_input_method_engine_observer.h"
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -64,15 +65,26 @@ struct InputFieldContext {
   bool multiword_allowed = false;
 };
 
-bool ShouldRouteToFirstPartyVietnameseInput(std::string_view engine_id) {
+bool IsFirstPartyVietnameseEngine(std::string_view engine_id) {
   return engine_id == "vkd_vi_vni" || engine_id == "vkd_vi_telex";
 }
 
-bool IsRuleBasedEngine(std::string_view engine_id) {
-  return base::StartsWith(engine_id, "vkd_", base::CompareCase::SENSITIVE);
+bool IsDirectXkbEngineWithoutXkbPrefix(std::string_view engine_id) {
+  return (engine_id == "vkd_th_tis" &&
+          base::FeatureList::IsEnabled(
+              features::kUseDirectXkbLayoutForThaiTisInputMethod)) ||
+         (engine_id == "vkd_th" &&
+          base::FeatureList::IsEnabled(
+              features::kUseDirectXkbLayoutForThaiKedmaneeInputMethod));
 }
 
-bool IsFstEngine(std::string_view engine_id) {
+bool IsRuleBasedEngine(std::string_view engine_id) {
+  return base::StartsWith(engine_id, "vkd_", base::CompareCase::SENSITIVE) &&
+         !IsFirstPartyVietnameseEngine(engine_id) &&
+         !IsDirectXkbEngineWithoutXkbPrefix(engine_id);
+}
+
+bool HasXkbPrefix(std::string_view engine_id) {
   return base::StartsWith(engine_id, "xkb:", base::CompareCase::SENSITIVE);
 }
 
@@ -111,10 +123,6 @@ bool IsTransliterationEngine(std::string_view engine_id) {
 
 bool IsPhysicalKeyboardAutocorrectEnabled(PrefService* prefs,
                                           std::string_view engine_id) {
-  if (base::FeatureList::IsEnabled(features::kAutocorrectParamsTuning)) {
-    return true;
-  }
-
   AutocorrectPreference preference =
       GetPhysicalKeyboardAutocorrectPref(*(prefs), engine_id);
   return preference == AutocorrectPreference::kEnabled ||
@@ -495,14 +503,17 @@ mojom::PhysicalKeyEventPtr CreatePhysicalKeyEventFromKeyEvent(
       ModifierStateFromEvent(event));
 }
 
-uint32_t Utf16ToCodepoint(std::u16string_view str) {
+// Returns the codepoint if `str` consists of exactly one valid codepoint.
+// Otherwise (e.g. empty, multiple codepoints or invalid UTF-16), returns
+// std::nullopt.
+std::optional<uint32_t> ToSingleCodepoint(std::u16string_view str) {
   size_t index = 0;
   base_icu::UChar32 codepoint = 0;
-  base::ReadUnicodeCharacter(str, &index, &codepoint);
-
-  // Should only contain a single codepoint.
-  CHECK_EQ(index, str.length() - 1, base::NotFatalUntil::M160);
-  return codepoint;
+  if (!base::ReadUnicodeCharacter(str, &index, &codepoint) ||
+      index + 1 != str.length()) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(codepoint);
 }
 
 ui::ImeTextSpan::Thickness GetCompositionSpanThickness(
@@ -537,10 +548,6 @@ MultiWordSuggestionType ToUmaSuggestionType(
     default:
       return MultiWordSuggestionType::kUnknown;
   }
-}
-
-void OnError() {
-  LOG(ERROR) << "IME Service connection error";
 }
 
 InputFieldContext CreateInputFieldContext(
@@ -687,7 +694,12 @@ ime::mojom::InputMethodSettingsPtr WithAutocorrectOverride(
 
 }  // namespace
 
-bool CanRouteToNativeMojoEngine(std::string_view engine_id) {
+bool ShouldHandleWithoutExtension(bool use_ime_service,
+                                  std::string_view engine_id) {
+  if (!use_ime_service) {
+    return false;
+  }
+
   // To avoid handling tricky cases where the user types with both the virtual
   // and the physical keyboard, only run the native code path if the virtual
   // keyboard is disabled. Otherwise, just let the extension handle any physical
@@ -696,8 +708,9 @@ bool CanRouteToNativeMojoEngine(std::string_view engine_id) {
     return false;
   }
 
-  return IsJapaneseEngine(engine_id) || IsTransliterationEngine(engine_id) ||
-         IsKoreanEngine(engine_id) || IsFstEngine(engine_id) ||
+  return IsDirectXkbEngineWithoutXkbPrefix(engine_id) ||
+         IsJapaneseEngine(engine_id) || IsTransliterationEngine(engine_id) ||
+         IsKoreanEngine(engine_id) || HasXkbPrefix(engine_id) ||
          IsChineseEngine(engine_id);
 }
 
@@ -724,16 +737,6 @@ NativeInputMethodEngineObserver::NativeInputMethodEngineObserver(
 
 NativeInputMethodEngineObserver::~NativeInputMethodEngineObserver() = default;
 
-bool NativeInputMethodEngineObserver::ShouldRouteToRuleBasedEngine(
-    std::string_view engine_id) const {
-  return use_ime_service_ && IsRuleBasedEngine(engine_id);
-}
-
-bool NativeInputMethodEngineObserver::ShouldRouteToNativeMojoEngine(
-    std::string_view engine_id) const {
-  return use_ime_service_ && CanRouteToNativeMojoEngine(engine_id);
-}
-
 void NativeInputMethodEngineObserver::OnConnectionFactoryBound(bool bound) {
   if (bound) {
     return;
@@ -749,13 +752,13 @@ void NativeInputMethodEngineObserver::ConnectToImeService(
     auto* ime_manager = InputMethodManager::Get();
     ime_manager->ConnectInputEngineManager(
         remote_manager_.BindNewPipeAndPassReceiver());
-    remote_manager_.set_disconnect_handler(base::BindOnce(&OnError));
+    remote_manager_.set_disconnect_handler(base::BindOnce(
+        &NativeInputMethodEngineObserver::OnInputEngineManagerDisconnected,
+        base::Unretained(this)));
   }
 
   // Deactivate any existing engine.
-  connection_factory_.reset();
-  input_method_.reset();
-  host_receiver_.reset();
+  ResetEngineConnection();
 
   remote_manager_->InitializeConnectionFactory(
       connection_factory_.BindNewPipeAndPassReceiver(),
@@ -775,6 +778,24 @@ void NativeInputMethodEngineObserver::ConnectToImeService(
       engine_id, input_method_.BindNewEndpointAndPassReceiver(),
       std::move(input_method_host), std::move(settings),
       base::BindOnce([](bool) {}));
+}
+
+void NativeInputMethodEngineObserver::ResetEngineConnection() {
+  // Release active engine connections while keeping remote_manager_ bound so
+  // InitializeConnectionFactory() calls stay FIFO-ordered on a single pipe.
+  // remote_manager_ is reset in OnInputEngineManagerDisconnected() on service
+  // teardown or crash.
+  connection_factory_.reset();
+  input_method_.reset();
+  host_receiver_.reset();
+}
+
+void NativeInputMethodEngineObserver::OnInputEngineManagerDisconnected() {
+  if (IsInputMethodBound()) {
+    LOG(ERROR) << "IME Service connection error";
+  }
+  ResetEngineConnection();
+  remote_manager_.reset();
 }
 
 void NativeInputMethodEngineObserver::OnFocusAck(
@@ -802,48 +823,47 @@ void NativeInputMethodEngineObserver::OnActivate(const std::string& engine_id) {
     editor_mediator_->OnActivateIme(engine_id);
   }
 
-  // TODO(b/181077907): Always launch the IME service and let IME service
-  // decide whether it should shutdown or not.
-  if (IsFstEngine(engine_id) && ShouldRouteToNativeMojoEngine(engine_id) &&
-      // The FST Mojo engine is only needed if autocorrect is enabled ...
-      !IsPhysicalKeyboardAutocorrectEnabled(prefs_, engine_id) &&
-      // ... or if predictive writing is enabled.
-      !IsPredictiveWritingEnabled(prefs_, engine_id)) {
-    connection_factory_.reset();
-    remote_manager_.reset();
-    input_method_.reset();
-    host_receiver_.reset();
-    return;
-  }
-
-  if (ShouldRouteToFirstPartyVietnameseInput(engine_id)) {
-    // TODO(b/251679480): Make this part of ShouldRouteToNativeMojoEngine
-    // logic once flag is baked in.
+  if (IsFirstPartyVietnameseEngine(engine_id)) {
     ConnectToImeService(engine_id);
     // Notify the virtual keyboard extension that the IME has changed.
     ime_base_observer_->OnActivate(engine_id);
-  } else if (ShouldRouteToRuleBasedEngine(engine_id)) {
+    return;
+  }
+
+  if (use_ime_service_ && IsRuleBasedEngine(engine_id)) {
     const auto new_engine_id = NormalizeRuleBasedEngineId(engine_id);
     ConnectToImeService(new_engine_id);
     // Notify the virtual keyboard extension that the IME has changed.
     ime_base_observer_->OnActivate(engine_id);
-  } else if (ShouldRouteToNativeMojoEngine(engine_id)) {
-    ConnectToImeService(engine_id);
-  } else {
-    // Release the IME service.
-    // TODO(b/147709499): A better way to cleanup all.
-    connection_factory_.reset();
-    remote_manager_.reset();
-    input_method_.reset();
-    host_receiver_.reset();
-
-    // It is possible that the extension has missed changes to the input
-    // method options because the options were changed while it was sleeping.
-    // Trigger an input method option changed event to ensure the extension
-    // has the latest options.
-    ime_base_observer_->OnInputMethodOptionsChanged(engine_id);
-    ime_base_observer_->OnActivate(engine_id);
+    return;
   }
+
+  if (ShouldHandleWithoutExtension(use_ime_service_, engine_id)) {
+    const auto ui_style =
+        InputMethodManager::Get()->GetActiveIMEState()->GetUIStyle();
+    const bool is_login_screen =
+        ui_style == InputMethodManager::UIStyle::kLogin ||
+        ui_style == InputMethodManager::UIStyle::kSecondaryLogin;
+    if (IsDirectXkbEngineWithoutXkbPrefix(engine_id) ||
+        (HasXkbPrefix(engine_id) &&
+         (is_login_screen ||
+          (!IsPhysicalKeyboardAutocorrectEnabled(prefs_, engine_id) &&
+           !IsPredictiveWritingEnabled(prefs_, engine_id))))) {
+      ResetEngineConnection();
+    } else {
+      ConnectToImeService(engine_id);
+    }
+    return;
+  }
+
+  ResetEngineConnection();
+
+  // It is possible that the extension has missed changes to the input
+  // method options because the options were changed while it was sleeping.
+  // Trigger an input method option changed event to ensure the extension
+  // has the latest options.
+  ime_base_observer_->OnInputMethodOptionsChanged(engine_id);
+  ime_base_observer_->OnActivate(engine_id);
 }
 
 void NativeInputMethodEngineObserver::OnFocus(
@@ -865,7 +885,7 @@ void NativeInputMethodEngineObserver::OnFocus(
   if (grammar_manager_->IsOnDeviceGrammarEnabled()) {
     grammar_manager_->OnFocus(context_id, context.spellcheck_mode);
   }
-  if (ShouldRouteToNativeMojoEngine(engine_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, engine_id)) {
     if (IsInputMethodBound()) {
       if (assistive_suggester_.get()) {
         assistive_suggester_->FetchEnabledSuggestionsFromBrowserContextThen(
@@ -954,7 +974,7 @@ void NativeInputMethodEngineObserver::OnBlur(const std::string& engine_id,
   }
   autocorrect_manager_->OnBlur();
 
-  if (ShouldRouteToNativeMojoEngine(engine_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, engine_id)) {
     if (IsInputMethodBound()) {
       input_method_->OnBlur();
     }
@@ -997,8 +1017,9 @@ void NativeInputMethodEngineObserver::OnKeyEvent(
     return;
   }
 
-  if (ShouldRouteToRuleBasedEngine(engine_id) ||
-      ShouldRouteToNativeMojoEngine(engine_id)) {
+  if ((use_ime_service_ && (IsRuleBasedEngine(engine_id) ||
+                            IsFirstPartyVietnameseEngine(engine_id))) ||
+      ShouldHandleWithoutExtension(use_ime_service_, engine_id)) {
     if (IsInputMethodBound() && IsInputMethodConnected()) {
       // CharacterComposer only takes KEY_PRESSED events.
       const bool filtered = event.type() == ui::EventType::kKeyPressed &&
@@ -1019,16 +1040,26 @@ void NativeInputMethodEngineObserver::OnKeyEvent(
       }
 
       // Hot switches to turn on/off certain IME features.
-      if (IsFstEngine(engine_id) && autocorrect_manager_->DisabledByRule()) {
+      if (HasXkbPrefix(engine_id) && autocorrect_manager_->DisabledByRule()) {
         std::move(callback).Run(ui::ime::KeyEventHandledState::kNotHandled);
         return;
       }
 
       if (filtered) {
+        const std::optional<uint32_t> codepoint =
+            ToSingleCodepoint(character_composer_.composed_character());
+        if (!codepoint) {
+          // The key is consumed by the character composer as a part of an
+          // ongoing or cancelled sequence (e.g. Ctrl+Shift+U hex input, or a
+          // dead key followed by a non-composable key), and there is no
+          // single character to send. Do not send an invalid key to the IME,
+          // and let the system handle it.
+          std::move(callback).Run(ui::ime::KeyEventHandledState::kNotHandled);
+          return;
+        }
         // TODO(b/174612548): Transform the corresponding KEY_RELEASED event
         // to use the composed character as well.
-        key_event->key = mojom::DomKey::NewCodepoint(
-            Utf16ToCodepoint(character_composer_.composed_character()));
+        key_event->key = mojom::DomKey::NewCodepoint(*codepoint);
       }
       auto process_key_event_callback =
           mojo::WrapCallbackWithDefaultInvokeIfNotRun(
@@ -1049,8 +1080,9 @@ void NativeInputMethodEngineObserver::OnKeyEvent(
 }
 
 void NativeInputMethodEngineObserver::OnReset(const std::string& engine_id) {
-  if (ShouldRouteToNativeMojoEngine(engine_id) ||
-      ShouldRouteToRuleBasedEngine(engine_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, engine_id) ||
+      (use_ime_service_ && (IsRuleBasedEngine(engine_id) ||
+                            IsFirstPartyVietnameseEngine(engine_id)))) {
     if (IsInputMethodBound()) {
       input_method_->OnCompositionCanceledBySystem();
     }
@@ -1061,11 +1093,7 @@ void NativeInputMethodEngineObserver::OnReset(const std::string& engine_id) {
 
 void NativeInputMethodEngineObserver::OnDeactivated(
     const std::string& engine_id) {
-  // Release all Mojo connections to the ImeService process when deactivated.
-  connection_factory_.reset();
-  remote_manager_.reset();
-  input_method_.reset();
-  host_receiver_.reset();
+  ResetEngineConnection();
   ime_base_observer_->OnDeactivated(engine_id);
 }
 
@@ -1088,7 +1116,7 @@ void NativeInputMethodEngineObserver::OnSurroundingTextChanged(
   if (grammar_manager_->IsOnDeviceGrammarEnabled()) {
     grammar_manager_->OnSurroundingTextChanged(text, selection_range);
   }
-  if (ShouldRouteToNativeMojoEngine(engine_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, engine_id)) {
     if (IsInputMethodBound()) {
       SendSurroundingTextToNativeMojoEngine(last_surrounding_text_);
     }
@@ -1105,7 +1133,7 @@ void NativeInputMethodEngineObserver::OnCandidateClicked(
     const std::string& component_id,
     int candidate_id,
     MouseButtonEvent button) {
-  if (ShouldRouteToNativeMojoEngine(component_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, component_id)) {
     if (IsInputMethodBound()) {
       input_method_->OnCandidateSelected(candidate_id);
     }
@@ -1204,7 +1232,7 @@ void NativeInputMethodEngineObserver::OnAssistiveWindowChanged(
 void NativeInputMethodEngineObserver::OnMenuItemActivated(
     const std::string& component_id,
     const std::string& menu_id) {
-  if (ShouldRouteToNativeMojoEngine(component_id)) {
+  if (ShouldHandleWithoutExtension(use_ime_service_, component_id)) {
     if (input_method_.is_bound()) {
       mojom::InputMethodQuickSettingsPtr settings = GetQuickSettingsAfterToggle(
           ui::ime::InputMethodMenuManager::GetInstance()
@@ -1230,14 +1258,16 @@ void NativeInputMethodEngineObserver::OnSuggestionsGathered(
   std::move(callback).Run(std::move(response));
 }
 
-bool NativeInputMethodEngineObserver::IsReadyForTesting() {
-  if (input_method_.is_bound() && input_method_.is_connected()) {
-    bool is_ready = false;
-    const bool successful =
-        input_method_->IsReadyForTesting(&is_ready);  // IN-TEST
-    return successful && is_ready;
+void NativeInputMethodEngineObserver::IsReadyForTesting(
+    TextInputMethod::IsReadyForTestingCallback callback) {
+  if (!IsInputMethodConnected()) {
+    std::move(callback).Run(false);
+    return;
   }
-  return false;
+  // Resolve to `false` if the Mojo pipe disconnects before replying so callers
+  // such as `ExtensionFunction` always receive a response.
+  input_method_->IsReadyForTesting(  // IN-TEST
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback), false));
 }
 
 void NativeInputMethodEngineObserver::OnSuggestionsChanged(

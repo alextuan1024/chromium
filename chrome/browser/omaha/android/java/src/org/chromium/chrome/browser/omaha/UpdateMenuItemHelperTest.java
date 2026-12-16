@@ -30,7 +30,9 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.ResettersForTesting;
+import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
@@ -45,7 +47,6 @@ import org.chromium.components.prefs.PrefService;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.components.variations.VariationsAssociatedData;
 import org.chromium.components.variations.VariationsAssociatedDataJni;
-import org.chromium.gms.ChromiumPlayServicesAvailability;
 
 /** Unit tests for {@link UpdateMenuItemHelper}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -64,14 +65,13 @@ public class UpdateMenuItemHelperTest {
     public void setUp() {
         mActivityController = Robolectric.buildActivity(Activity.class).setup();
         mActivity = mActivityController.get();
-        ChromiumPlayServicesAvailability.setIsAvailableForTesting(true);
         InAppUpdatePolicy.setIsOfficialBuildForTesting(true);
 
         VariationsAssociatedDataJni.setInstanceForTesting(mMockVariations);
         ResettersForTesting.register(() -> VariationsAssociatedDataJni.setInstanceForTesting(null));
         lenient().when(mMockVariations.getVariationParamValue(any(), any())).thenReturn("");
 
-        UserPrefs.setPrefServiceForTesting(mPrefService);
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
     }
 
     @After
@@ -86,7 +86,12 @@ public class UpdateMenuItemHelperTest {
         mFakeAppUpdateManager = new FakeAppUpdateManager(mActivity);
         mFakeAppUpdateManager.setUpdateAvailable(2);
         InAppUpdateController.setAppUpdateManagerForTesting(mFakeAppUpdateManager);
-        return new InAppUpdateController(mActivity, () -> null);
+        return new InAppUpdateController(
+                mActivity,
+                /* messageDispatcherSupplier= */ () -> null,
+                new OneshotSupplierImpl<>(),
+                /* discoveryUiBlockerSupplier= */ () -> null,
+                /* snackbarManagerSupplier= */ () -> null);
     }
 
     private UpdateMenuItemHelper setAvailableUpdateStatus(String updateUrl) {
@@ -126,7 +131,7 @@ public class UpdateMenuItemHelperTest {
                         InAppUpdateController.AppMenuAction.TRIGGER_DOWNLOAD);
 
         helper.onMenuItemClicked(mActivity, controller);
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         watcher.assertExpected();
         assertEquals(
@@ -185,7 +190,7 @@ public class UpdateMenuItemHelperTest {
                         "https://play.google.com/store/apps/details?id=com.android.chrome");
 
         helper.onMenuItemClicked(mActivity, controller);
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         Mockito.verifyNoInteractions(controller);
         verify(mPrefService)

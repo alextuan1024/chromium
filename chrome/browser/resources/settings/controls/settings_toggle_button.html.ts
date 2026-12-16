@@ -15,8 +15,10 @@ export function getHtml(this: SettingsToggleButtonElement) {
     </span>
   ` : ''}
   <div class="flex" id="labelWrapper" ?hidden="${!this.label}">
-    <div class="label" aria-hidden="${!this.ariaShowLabel}">${this.label}</div>
-    <div class="cr-secondary-text label" id="sub-label">
+    <div class="label" part="label" aria-hidden="${!this.ariaShowLabel}">
+      ${this.label}
+    </div>
+    <div class="cr-secondary-text label" id="sub-label" part="sub-label">
       ${this.subLabelIcon ? html`
         <span id="sub-label-icon" aria-hidden="true">
           <cr-icon slot="icon" icon="${this.subLabelIcon}"></cr-icon>
@@ -47,7 +49,7 @@ export function getHtml(this: SettingsToggleButtonElement) {
   <slot name="more-actions"></slot>
   ${this.hasPrefPolicyIndicator() ? html`
     <cr-policy-pref-indicator .pref="${this.pref}"
-        icon-aria-label="${this.label}">
+        icon-aria-label="${this.getAriaLabel_()}">
     </cr-policy-pref-indicator>
   ` : ''}
   <cr-toggle id="control" ?checked="${this.checked}" @change="${this.onChange_}"

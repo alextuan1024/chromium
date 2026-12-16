@@ -7,6 +7,7 @@
 #import <memory>
 #import <tuple>
 #import <utility>
+#import <vector>
 
 #import "base/functional/bind.h"
 #import "base/memory/raw_ptr.h"
@@ -23,6 +24,8 @@
 #import "components/password_manager/core/browser/password_manager_test_utils.h"
 #import "components/password_manager/core/browser/password_store/test_password_store.h"
 #import "components/password_manager/core/browser/ui/saved_passwords_presenter.h"
+#import "components/sync/protocol/webauthn_credential_specifics.pb.h"
+#import "components/trusted_vault/trusted_vault_key_and_version.h"
 #import "components/webauthn/core/browser/import/imported_passkey_checker.h"
 #import "components/webauthn/core/browser/passkey_model_change.h"
 #import "components/webauthn/core/browser/passkey_model_utils.h"
@@ -56,6 +59,11 @@ using ::testing::SizeIs;
 
 std::vector<uint8_t> TestTrustedVaultKey() {
   return std::vector<uint8_t>(32, 0);
+}
+
+trusted_vault::TrustedVaultKeyAndVersion TestTrustedVaultKeyAndVersion() {
+  return trusted_vault::TrustedVaultKeyAndVersion(TestTrustedVaultKey(),
+                                                  /*version=*/1);
 }
 
 NSData* ToNSData(const std::string& str) {
@@ -198,8 +206,8 @@ TEST_F(CredentialImporterTest, ImportsValidPasskey) {
 
   FakePasskeyModelObserver observer(passkey_model_.get());
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   ASSERT_TRUE(observer.WaitForPasskeysChanged());
   ASSERT_FALSE(passkey_model_->IsEmpty());
@@ -224,8 +232,8 @@ TEST_F(CredentialImporterTest, ImportsPasskeyWithHmacSecret) {
 
   FakePasskeyModelObserver observer(passkey_model_.get());
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   ASSERT_TRUE(observer.WaitForPasskeysChanged());
   ASSERT_FALSE(passkey_model_->IsEmpty());
@@ -253,8 +261,8 @@ TEST_F(CredentialImporterTest, ImportsPasskeyWithLargeBlob) {
 
   FakePasskeyModelObserver observer(passkey_model_.get());
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   ASSERT_TRUE(observer.WaitForPasskeysChanged());
   ASSERT_FALSE(passkey_model_->IsEmpty());
@@ -283,8 +291,8 @@ TEST_F(CredentialImporterTest, ImportsPasskeyWithEmptyLargeBlob) {
 
   FakePasskeyModelObserver observer(passkey_model_.get());
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   ASSERT_TRUE(observer.WaitForPasskeysChanged());
   ASSERT_FALSE(passkey_model_->IsEmpty());
@@ -331,8 +339,8 @@ TEST_F(CredentialImporterTest, ConflictPasskeyPassesCreationDateToUI) {
         future.SetValue(items);
       });
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   NSArray<PasskeyImportItem*>* items = future.Get();
   ASSERT_EQ(items.count, 1u);
@@ -469,7 +477,7 @@ TEST_F(CredentialImporterTest, PropagatesImportError) {
 
   [importer_ onImportError];
 
-  [importer_delegate_ verify];
+  EXPECT_OCMOCK_VERIFY(importer_delegate_);
 }
 
 TEST_F(CredentialImporterTest, RecordsCredentialsReceivedMetrics) {
@@ -550,8 +558,8 @@ TEST_F(CredentialImporterTest, TestImportPasskeyWithInvalidPrivateKey) {
       });
 
   base::HistogramTester histogram_tester;
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
   run_loop.Run();
 
   EXPECT_OCMOCK_VERIFY(importer_delegate_);
@@ -590,8 +598,8 @@ TEST_F(CredentialImporterTest, TestImportPasskeyWithUnsupportedAlgorithm) {
       });
 
   base::HistogramTester histogram_tester;
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
   run_loop.Run();
 
   EXPECT_OCMOCK_VERIFY(importer_delegate_);
@@ -623,8 +631,8 @@ TEST_F(CredentialImporterFidoExtensionsDisabledTest,
 
   FakePasskeyModelObserver observer(passkey_model_.get());
 
-  [importer_
-      startImportingCredentialsWithTrustedVaultKeys:{TestTrustedVaultKey()}];
+  [importer_ startImportingCredentialsWithTrustedVaultKeys:
+                 {TestTrustedVaultKeyAndVersion()}];
 
   ASSERT_TRUE(observer.WaitForPasskeysChanged());
   ASSERT_FALSE(passkey_model_->IsEmpty());
@@ -640,6 +648,39 @@ TEST_F(CredentialImporterFidoExtensionsDisabledTest,
   EXPECT_FALSE(decrypted.has_hmac_secret());
   EXPECT_FALSE(decrypted.has_large_blob());
   EXPECT_FALSE(decrypted.has_large_blob_uncompressed_size());
+}
+
+// Tests that importing a passkey with multiple trusted vault keys encrypts it
+// with the newest key and records its `key_version`.
+TEST_F(CredentialImporterTest, ImportsPasskeyWithNewestTrustedVaultKeyVersion) {
+  CredentialExchangePasskey* passkey = CreateTestPasskey();
+  [importer_ onCredentialsTranslatedWithPasswords:@[]
+                                         passkeys:@[ passkey ]
+                              exporterDisplayName:@""
+                                            stats:[[ImportStats alloc] init]];
+
+  FakePasskeyModelObserver observer(passkey_model_.get());
+  const trusted_vault::TrustedVaultKeyAndVersion older_key(
+      std::vector<uint8_t>(32, 1), /*version=*/1);
+  const trusted_vault::TrustedVaultKeyAndVersion newest_key(
+      std::vector<uint8_t>(32, 2), /*version=*/5);
+
+  [importer_
+      startImportingCredentialsWithTrustedVaultKeys:{older_key, newest_key}];
+
+  ASSERT_TRUE(observer.WaitForPasskeysChanged());
+  std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(
+          webauthn::PasskeyModel::AnyRp(),
+          webauthn::PasskeyModel::ShadowedCredentials::kExclude);
+  ASSERT_THAT(passkeys, SizeIs(1));
+  EXPECT_TRUE(passkeys[0].has_key_version());
+  EXPECT_EQ(passkeys[0].key_version(), 5);
+  sync_pb::WebauthnCredentialSpecifics_Encrypted decrypted;
+  EXPECT_TRUE(
+      webauthn::passkey_model_utils::DecryptWebauthnCredentialSpecificsData(
+          newest_key.key, /*device_authorization_key=*/{}, passkeys[0],
+          &decrypted));
 }
 
 }  // namespace

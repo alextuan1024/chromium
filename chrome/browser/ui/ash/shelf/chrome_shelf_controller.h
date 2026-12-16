@@ -22,11 +22,11 @@
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ash/app_list/app_list_syncable_service.h"
 #include "chrome/browser/ui/ash/shelf/shelf_app_updater.h"
-#include "components/account_id/account_id.h"
 #include "components/app_icon_loader/app_icon_loader_delegate.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/sync_preferences/pref_service_syncable_observer.h"
 
+class AccountId;
 class AppIconLoader;
 class AppServiceAppWindowShelfController;
 class AppWindowShelfController;
@@ -311,7 +311,8 @@ class ChromeShelfController
   FRIEND_TEST_ALL_PREFIXES(ash::SpokenFeedbackTest,
                            SpeakingTextUnderMouseForShelfItem);
 
-  using WebContentsToAppIDMap = std::map<content::WebContents*, std::string>;
+  using WebContentsToAppIDMap =
+      std::map<raw_ptr<content::WebContents, DanglingUntriaged>, std::string>;
 
   // Updates images of shelf items representing the app.
   void UpdateAppImage(const std::string& app_id,
@@ -452,7 +453,7 @@ class ChromeShelfController
   std::unique_ptr<ShelfControllerHelper> shelf_controller_helper_;
 
   // Used to load the images for app items.
-  std::map<Profile*, std::vector<std::unique_ptr<AppIconLoader>>>
+  std::map<raw_ptr<Profile>, std::vector<std::unique_ptr<AppIconLoader>>>
       app_icon_loaders_;
 
   // Direct access to app_id for a web contents.
@@ -464,7 +465,7 @@ class ChromeShelfController
       app_window_controllers_;
 
   // Used to handle app load/unload events.
-  std::map<Profile*, std::vector<std::unique_ptr<ShelfAppUpdater>>>
+  std::map<raw_ptr<Profile>, std::vector<std::unique_ptr<ShelfAppUpdater>>>
       app_updaters_;
 
   PrefChangeRegistrar pref_change_registrar_;

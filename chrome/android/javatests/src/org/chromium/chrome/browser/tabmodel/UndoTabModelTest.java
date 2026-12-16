@@ -11,13 +11,12 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import static org.chromium.chrome.browser.tasks.tab_management.TabUiTestHelper.enterTabSwitcher;
 import static org.chromium.chrome.test.util.ChromeTabUtils.getTabCountOnUiThread;
 
 import android.os.Build.VERSION_CODES;
+import android.util.SparseIntArray;
 
 import androidx.test.filters.MediumTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.hamcrest.Matchers;
 import org.junit.After;
@@ -35,12 +34,13 @@ import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
+import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.RequiresRestart;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.base.test.util.UrlUtils;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
-import org.chromium.chrome.browser.ChromeTabbedActivity2;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.layouts.LayoutTestUtils;
 import org.chromium.chrome.browser.layouts.LayoutType;
@@ -48,9 +48,12 @@ import org.chromium.chrome.browser.multiwindow.MultiWindowTestHelper;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
+import org.chromium.chrome.browser.tabmodel.undo.UndoClosureCallback;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.hub.RegularTabSwitcherStation;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
 import org.chromium.chrome.test.util.ChromeTabUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.ui.base.DeviceFormFactor;
@@ -60,6 +63,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tests undo and restoring of tabs in a {@link TabModel}. These tests require native initialization
@@ -72,32 +76,16 @@ public class UndoTabModelTest {
     public AutoResetCtaTransitTestRule mActivityTestRule =
             ChromeTransitTestRules.fastAutoResetCtaActivityRule();
 
+    private RegularTabSwitcherStation mTabSwitcher;
+
     @Before
     public void setUp() throws InterruptedException {
-        mActivityTestRule.startOnBlankPage();
-        CriteriaHelper.pollUiThread(
-                () ->
-                        mActivityTestRule
-                                .getActivity()
-                                .getTabModelSelector()
-                                .isTabStateInitialized());
         // When closing the last tab we enter the tab switcher. Just start there to ensure
         // determinism.
-        enterTabSwitcher(mActivityTestRule.getActivity());
-
-        // Ensure the 0th tab in the regular tab model is selected.
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    TabModelSelector selector =
-                            mActivityTestRule.getActivity().getTabModelSelector();
-                    selector.selectModel(false);
-                    selector.getModel(false).setIndex(0, TabSelectionType.FROM_USER);
-                    assertEquals(1, selector.getModel(false).getCount());
-                    assertTrue(selector.getModel(false).isActiveModel());
-                });
+        mTabSwitcher = mActivityTestRule.startOnBlankPage().openRegularTabSwitcher();
 
         // Disable snackbars from the {@link UndoBarController} which can break this test.
-        mActivityTestRule.getActivity().getSnackbarManager().disableForTesting();
+        mTabSwitcher.getActivity().getSnackbarManager().disableForTesting();
     }
 
     @After
@@ -310,6 +298,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // See crbug.com/40478864
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testSaveStateCommitsUndos() throws TimeoutException, ExecutionException {
         TabModelOrchestrator orchestrator =
                 ThreadUtils.runOnUiThreadBlocking(
@@ -355,11 +344,7 @@ public class UndoTabModelTest {
         // Create new tab and wait until it's loaded.
         // Native can only successfully recover the tab after a page load has finished and
         // it has navigation history.
-        ChromeTabUtils.fullyLoadUrlInNewTab(
-                InstrumentationRegistry.getInstrumentation(),
-                mActivityTestRule.getActivity(),
-                TEST_URL_0,
-                false);
+        mTabSwitcher.openNewTabFast().loadWebPageProgrammatically(TEST_URL_0);
 
         // Close the tab, and commit pending closure.
         assertEquals(getTabCountOnUiThread(model), 2);
@@ -395,15 +380,12 @@ public class UndoTabModelTest {
     public void testOpenRecentlyClosedTabMultiWindow() throws TimeoutException {
         // Open the first window's tab while it is in front. Once the second window covers it, the
         // first window stops drawing and its page would never get hit test data.
-        ChromeTabUtils.fullyLoadUrlInNewTab(
-                InstrumentationRegistry.getInstrumentation(),
-                mActivityTestRule.getActivity(),
-                TEST_URL_0,
-                false);
+        mTabSwitcher.openNewTabFast().loadWebPageProgrammatically(TEST_URL_0);
 
-        final ChromeTabbedActivity2 secondActivity =
-                MultiWindowTestHelper.createSecondChromeTabbedActivity(
+        CtaPageStation secondPage =
+                MultiWindowTestHelper.createSecondChromeTabbedActivityWindow(
                         mActivityTestRule.getActivity());
+        final ChromeTabbedActivity secondActivity = secondPage.getActivity();
 
         // First window context.
         final TabModelSelector firstSelector =
@@ -414,8 +396,7 @@ public class UndoTabModelTest {
         final TabModelSelector secondSelector = secondActivity.getTabModelSelector();
         final TabModel secondModel = secondSelector.getModel(false);
 
-        ChromeTabUtils.fullyLoadUrlInNewTab(
-                InstrumentationRegistry.getInstrumentation(), secondActivity, TEST_URL_1, false);
+        secondPage.openWebPageInNewTab(TEST_URL_1);
 
         assertEquals(
                 "Unexpected number of tabs in first window.", 2, getTabCountOnUiThread(firstModel));
@@ -496,9 +477,10 @@ public class UndoTabModelTest {
     @DisableIf.Build(sdk_is_greater_than = VERSION_CODES.R) // https://crbug.com/40215137
     @CommandLineFlags.Add(ChromeSwitches.DISABLE_TAB_MERGING_FOR_TESTING)
     public void testOpenRecentlyClosedTabMultiWindowFallback() throws TimeoutException {
-        final ChromeTabbedActivity2 secondActivity =
-                MultiWindowTestHelper.createSecondChromeTabbedActivity(
+        CtaPageStation secondPage =
+                MultiWindowTestHelper.createSecondChromeTabbedActivityWindow(
                         mActivityTestRule.getActivity());
+        final ChromeTabbedActivity secondActivity = secondPage.getActivity();
 
         // First window context.
         final TabModelSelector firstSelector =
@@ -509,8 +491,7 @@ public class UndoTabModelTest {
         final TabModel secondModel = secondActivity.getTabModelSelector().getModel(false);
 
         // Create tab on second window.
-        ChromeTabUtils.fullyLoadUrlInNewTab(
-                InstrumentationRegistry.getInstrumentation(), secondActivity, TEST_URL_1, false);
+        secondPage.openWebPageInNewTab(TEST_URL_1);
         assertEquals("Window 2 should have 2 tab.", 2, getTabCountOnUiThread(secondModel));
 
         // Close tab in second window, wait until tab restore service history is created.
@@ -800,6 +781,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testSingleTab() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -858,6 +840,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testTwoTabs() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -975,6 +958,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testTwoTabsOneNonUndoableOperation() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -997,6 +981,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testInOrderRestore() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1108,6 +1093,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testReverseOrderRestore() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1219,6 +1205,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testOutOfOrder1() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1305,6 +1292,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testOutOfOrder2() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1378,6 +1366,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testCloseAll_UndoSupported() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1440,6 +1429,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testCloseAll_UndoNotSupported() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1526,6 +1516,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testCloseTab() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1562,6 +1553,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testMoveTab() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1598,6 +1590,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testAddTab() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1766,6 +1759,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testOpenRecentlyClosedTab() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1786,6 +1780,7 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testActiveModelCloseAndUndoForTabSupplier() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1835,6 +1830,7 @@ public class UndoTabModelTest {
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
     @RequiresRestart // This test causes cascading batch failures.
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
     public void testInactiveModelCloseAndUndoForTabSupplier() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
@@ -1881,7 +1877,8 @@ public class UndoTabModelTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.PHONE) // Closing all tabs closes the window on tablets.
-    public void testUndoRunnable() throws TimeoutException {
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
+    public void testUndoCallback() throws TimeoutException {
         final boolean isIncognito = false;
         final TabModel model =
                 mActivityTestRule.getActivity().getTabModelSelector().getModel(isIncognito);
@@ -1889,8 +1886,13 @@ public class UndoTabModelTest {
         Tab tab0 = ThreadUtils.runOnUiThreadBlocking(() -> model.getTabAt(0));
         Tab tab1 = createTab(isIncognito);
 
-        final CallbackHelper undoRunnableHelper = new CallbackHelper();
-        Runnable undoRunnable = () -> undoRunnableHelper.notifyCalled();
+        final CallbackHelper undoCallbackHelper = new CallbackHelper();
+        final AtomicReference<SparseIntArray> capturedTabIds = new AtomicReference<>();
+        UndoClosureCallback undoCallback =
+                oldToNewTabIds -> {
+                    capturedTabIds.set(oldToNewTabIds);
+                    undoCallbackHelper.notifyCalled();
+                };
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1898,12 +1900,16 @@ public class UndoTabModelTest {
                             .closeTabs(
                                     TabClosureParams.closeTab(tab0)
                                             .allowUndo(true)
-                                            .withUndoRunnable(undoRunnable)
+                                            .withUndoCallback(undoCallback)
                                             .build(),
                                     /* allowDialog= */ false);
                 });
         cancelTabClosure(model, tab0);
-        assertEquals(1, undoRunnableHelper.getCallCount());
+        assertEquals(1, undoCallbackHelper.getCallCount());
+        SparseIntArray singleTabIds = capturedTabIds.getAndSet(null);
+        assertNotNull(singleTabIds);
+        assertEquals(1, singleTabIds.size());
+        assertEquals(tab0.getId(), singleTabIds.get(tab0.getId(), Tab.INVALID_TAB_ID));
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1912,15 +1918,20 @@ public class UndoTabModelTest {
                                     TabClosureParams.closeTabs(List.of(tab0, tab1))
                                             .allowUndo(true)
                                             .tabClosingSource(TabClosingSource.GRID_TAB_SWITCHER)
-                                            .withUndoRunnable(undoRunnable)
+                                            .withUndoCallback(undoCallback)
                                             .build(),
                                     /* allowDialog= */ false);
                 });
         cancelTabClosure(model, tab0);
         // Should not increment yet.
-        assertEquals(1, undoRunnableHelper.getCallCount());
+        assertEquals(1, undoCallbackHelper.getCallCount());
         cancelTabClosure(model, tab1);
-        assertEquals(2, undoRunnableHelper.getCallCount());
+        assertEquals(2, undoCallbackHelper.getCallCount());
+        SparseIntArray multiTabIds = capturedTabIds.getAndSet(null);
+        assertNotNull(multiTabIds);
+        assertEquals(2, multiTabIds.size());
+        assertEquals(tab0.getId(), multiTabIds.get(tab0.getId(), Tab.INVALID_TAB_ID));
+        assertEquals(tab1.getId(), multiTabIds.get(tab1.getId(), Tab.INVALID_TAB_ID));
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1929,14 +1940,19 @@ public class UndoTabModelTest {
                                     TabClosureParams.closeAllTabs()
                                             .allowUndo(true)
                                             .tabClosingSource(TabClosingSource.GRID_TAB_SWITCHER)
-                                            .withUndoRunnable(undoRunnable)
+                                            .withUndoCallback(undoCallback)
                                             .build(),
                                     /* allowDialog= */ false);
                 });
         cancelTabClosure(model, tab0);
         // Should not increment yet.
-        assertEquals(2, undoRunnableHelper.getCallCount());
+        assertEquals(2, undoCallbackHelper.getCallCount());
         cancelTabClosure(model, tab1);
-        assertEquals(3, undoRunnableHelper.getCallCount());
+        assertEquals(3, undoCallbackHelper.getCallCount());
+        SparseIntArray closeAllTabIds = capturedTabIds.getAndSet(null);
+        assertNotNull(closeAllTabIds);
+        assertEquals(2, closeAllTabIds.size());
+        assertEquals(tab0.getId(), closeAllTabIds.get(tab0.getId(), Tab.INVALID_TAB_ID));
+        assertEquals(tab1.getId(), closeAllTabIds.get(tab1.getId(), Tab.INVALID_TAB_ID));
     }
 }

@@ -20,8 +20,7 @@ export function getHtml(this: OmniboxEverywhereAppElement) {
         @composebox-submit="${this.onComposeboxSubmit_}"
         @open-voice-search="${this.onOpenVoiceSearch_}"
         .inVoiceSearchMode="${this.showVoiceSearchOverlay_}"
-        .showVoiceSearch="${true}" .usePecApi="${this.usePecApi_}"
-        .isOblongShape="${this.isOblongShape_}"
+        .showVoiceSearch="${true}" .isOblongShape="${this.isOblongShape_}"
         .contextManagementInComposeboxEnabled="${
             this.contextManagementInComposeboxEnabled_}">
     </omnibox-everywhere-composebox>
@@ -31,7 +30,9 @@ export function getHtml(this: OmniboxEverywhereAppElement) {
         @open-voice-search="${this.onOpenVoiceSearch_}"
         .inVoiceSearchMode="${this.showVoiceSearchOverlay_}"
         .contextManagementInComposeboxEnabled="${
-            this.contextManagementInComposeboxEnabled_}">
+            this.contextManagementInComposeboxEnabled_}"
+        .isDarkMode="${this.isDarkMode_}"
+        .searchEngineInfo="${this.searchEngineInfo_}">
     </omnibox-everywhere-omnibox>
   `}
   ${this.mostVisitedEnabled_ ? html`
@@ -48,12 +49,19 @@ export function getHtml(this: OmniboxEverywhereAppElement) {
   ` : ''}
   ${this.isFreIntroModal_() ? html`
     <fre-modal ?small-loomnibox="${this.smallLoomnibox_}"
+        .isFuseboxEnabled="${this.isFuseboxEnabled_}"
+        .isGoogleDse="${this.isGoogleDse_}"
+        .hotkeyTokens="${this.hotkeyTokens_}"
+        .dropdownOpen="${this.isHotkeyDropdownOpen_}"
+        @show-hotkey-dropdown="${this.onFreShowHotkeyDropdown_}"
+        @open-settings="${this.onFreOpenSettings_}"
         @close="${this.onFreClose_}">
     </fre-modal>
   ` : ''}
   ${this.isFreShortcutSetupChin_() ? html`
     <fre-chin id="freShortcutSetupChin"
         ?small-loomnibox="${this.smallLoomnibox_}"
+        .isGoogleDse="${this.isGoogleDse_}"
         .mode="${FreChinMode.SHORTCUT_SETUP}"
         .hotkeyTokens="${this.hotkeyTokens_}"
         .dropdownOpen="${this.isHotkeyDropdownOpen_}"
@@ -65,6 +73,7 @@ export function getHtml(this: OmniboxEverywhereAppElement) {
   ${this.isFreShortcutReminderChin_() ? html`
     <fre-chin id="freShortcutReminderChin"
         ?small-loomnibox="${this.smallLoomnibox_}"
+        .isGoogleDse="${this.isGoogleDse_}"
         .mode="${FreChinMode.SHORTCUT_REMINDER}"
         .hotkeyTokens="${this.hotkeyTokens_}"
         .dropdownOpen="${this.isHotkeyDropdownOpen_}"
@@ -77,11 +86,13 @@ export function getHtml(this: OmniboxEverywhereAppElement) {
 <div id="dialogAnchor"></div>
 ${this.showVoiceSearchOverlay_ ? html`
   <dialog id="voiceSearchDialog" tabindex="-1" autofocus
-      @close="${this.onVoiceSearchOverlayClose_}"
+      @close="${this.onVoiceSearchDialogClose_}"
       @click="${this.onVoiceSearchDialogClick_}">
     <div id="voiceSearchCardContainer">
       ${!this.hasVoiceSearchError_ ? html`
-        <div id="voiceSearchGIcon" aria-hidden="true"></div>
+        <cr-searchbox-icon id="voiceSearchIcon" in-searchbox
+            default-icon="${this.voiceSearchIcon_()}" aria-hidden="true">
+        </cr-searchbox-icon>
         <search-animated-glow id="voiceSearchGlow"
             .coloredTicTacVoiceAnimationEnabled="${true}"
             .isListening="${this.voiceSearchListening_}"

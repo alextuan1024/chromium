@@ -106,14 +106,17 @@ struct NET_EXPORT SessionError {
     kTransientSigningError = 82,
     kCrossOriginRegistrationSiteNotIncluded = 83,
     kAttestationKeyGenerationError = 84,
-    kInvalidPreProvisionedKeyInitiatorMissing = 85,
+    // Deprecated: kInvalidPreProvisionedKeyInitiatorMissing = 85,
     kPreProvisionedKeyAccessNotGranted = 86,
     kPreProvisionedKeyNotFound = 87,
     kAttestationCertificationError = 88,
     kAttestationSigningError = 89,
     kFederatedRegistrationRedirected = 90,
     kCrossSiteRefreshSessionConfig = 91,
-    kMaxValue = kCrossSiteRefreshSessionConfig,
+    kPreProvisionedKeyInUse = 92,
+    kPreProvisionedKeyDeletedDuringRegistration = 93,
+    kCrossSiteRegistrationSessionConfig = 94,
+    kMaxValue = kCrossSiteRegistrationSessionConfig,
   };
   // LINT.ThenChange(//tools/metrics/histograms/enums.xml:DeviceBoundSessionError,//services/network/public/mojom/device_bound_sessions.mojom:DeviceBoundSessionError)
 

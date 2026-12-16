@@ -203,27 +203,7 @@
     "args": [
       "--enable-features=BackfaceVisibilityInterop"
     ],
-    "expires": "Nov 15, 2026"
-  },
-  {
-    "prefix": "background-fetch-service-worker-allowed",
-    "owners": [
-      "sisidovski@chromium.org"
-    ],
-    "platforms": [
-      "Android",
-      "Linux",
-      "Mac",
-      "Win"
-    ],
-    "bases": [
-      "wpt_internal/background-fetch/fetch-succeeds-with-allowlist.https.html"
-    ],
-    "exclusive_tests": "ALL",
-    "args": [
-      "--enable-features=RestrictBackgroundFetchFromServiceWorker:allowlist/https%3A%2F%2Fweb-platform.test%3A8444%2Chttps%3A%2F%2Fwww1.web-platform.test%3A8444%2Chttps%3A%2F%2F127.0.0.1%3A8444%2Chttps%3A%2F%2F127.0.0.1%3A8443%2Chttps%3A%2F%2Fweb-platform.test%3A8443"
-    ],
-    "expires": "Dec 1, 2026"
+    "expires": "Nov 15, 2027"
   },
   {
     "prefix": "blur-on-remove",
@@ -255,6 +235,16 @@
       "wpt_internal/webgl/draw-element-image/webgl-video-worker-reftest.html"
     ],
     "args": ["--use-gpu-in-tests", "--enable-threaded-compositing"],
+    "expires": "never"
+  },
+  {
+    "prefix": "canvas-draw-element-no-read-back-mitigation",
+    "owners": ["paint-dev@chromium.org"],
+    "platforms": ["Linux"],
+    "bases": [
+      "external/wpt/html/canvas/element/manual/draw-element-image/privacy"
+    ],
+    "args": ["--disable-blink-features=ReadBackDisallowedMitigation"],
     "expires": "never"
   },
   {
@@ -481,7 +471,7 @@
     "prefix": "controls-refresh-hc",
     "owners": [
       "masonf@chromium.org",
-      "almaher@microsoft.com"
+      "mhochk@microsoft.com"
     ],
     "platforms": [
       "Linux",
@@ -632,7 +622,7 @@
       "--disable-blink-features=CSSFlowStartAndEndSerialization"
     ],
     "owners": [
-      "celestepan@microsoft.com"
+      "mhochk@microsoft.com"
     ],
     "expires": "Sep 1, 2027"
   },
@@ -681,7 +671,6 @@
   {
     "prefix": "dark-mode-default",
     "owners": [
-      "pnevase@microsoft.com",
       "peconn@chromium.org",
       "pdr@chromium.org"
     ],
@@ -728,28 +717,7 @@
     ],
     "exclusive_tests": "ALL",
     "args": ["--enable-features=DeclarativePerformanceObserver"],
-    "expires": "Nov 27, 2026"
-  },
-  {
-    "prefix": "delay-async-when-lcp-in-html",
-    "platforms": [
-      "Linux",
-      "Mac",
-      "Win"
-    ],
-    "bases": [
-      "http/tests/delay-async-when-lcp-in-html"
-    ],
-    "exclusive_tests": "ALL",
-    "args": [
-      "--enable-features=LCPCriticalPathPredictor:lcpp_recorded_lcp_element_types/all",
-      "--enable-features=DelayAsyncScriptExecution:delay_async_exec_delay_type/till_first_lcp_candidate/delay_async_exec_when_lcp_found_in_html/true"
-    ],
-    "expires": "Sep 10, 2026",
-    "owners": [
-      "alexnj@google.com",
-      "chikamune@chromium.org"
-    ]
+    "expires": "May 27, 2027"
   },
   {
     "prefix": "devtools-improved-network-error",
@@ -849,7 +817,7 @@
       "--disable-blink-features=CSSGridLanesLayout"
     ],
     "owners": [
-      "almaher@microsoft.com"
+      "mhochk@microsoft.com"
     ]
   },
   {
@@ -992,36 +960,6 @@
       "--disable-features=FrequencyCappingForOverlayPopupDetection"
     ],
     "expires": "Jul 1, 2025"
-  },
-  "Exclusive tests due to crbug.com/349939555",
-  {
-    "prefix": "disable-raster-inducing-scroll",
-    "platforms": [
-      "Linux",
-      "Mac",
-      "Win"
-    ],
-    "bases": [
-      "compositing",
-      "paint",
-      "scrollbars",
-      "external/wpt/acid/acid2/reftest.html",
-      "fast/scroll-behavior",
-      "fast/events/touch/compositor-touch-hit-rects-iframes.html",
-      "fast/events/touch/compositor-touch-hit-rects-non-composited-scroll-overflow-with-handler.html",
-      "fast/events/touch/compositor-touch-hit-rects-non-composited-scroll.html"
-    ],
-    "exclusive_tests": [
-      "scrollbars/auto-scrollbar-fades-out.html",
-      "scrollbars/hidden-scrollbars-invisible.html"
-    ],
-    "args": [
-      "--disable-features=RasterInducingScroll"
-    ],
-    "owners": [
-      "wangxianzhu@chromium.org"
-    ],
-    "expires": "Dev 31, 2024"
   },
   {
     "prefix": "disable-single-axis-scroll-containers",
@@ -1201,7 +1139,7 @@
       "--enable-features=SystemCursorSizeSupported",
       "--disable-headless-mode"
     ],
-    "expires": "Dec 1, 2026"
+    "expires": "Dec 1, 2027"
   },
   {
     "prefix": "event-timing-navigation-events",
@@ -1211,7 +1149,7 @@
       "wpt_internal/event-timing/navigation"
     ],
     "args": ["--enable-blink-features=NavigationEventTiming"],
-    "expires": "Dec 1, 2026"
+    "expires": "Jul 1, 2027"
   },
   {
     "prefix": "exotic-color-space",
@@ -1292,7 +1230,7 @@
     ],
     "exclusive_tests": "ALL",
     "args": [
-      "--enable-features=EmailVerificationProtocol,AutofillEmailVerificationOnTyping",
+      "--enable-features=EmailVerificationProtocol",
       "--dns-txt-resolver-url-prefix=https://web-platform.test:8444/fedcm/support/delegation-dns.py?name="
     ],
     "expires": "Feb 1, 2027"
@@ -1312,10 +1250,11 @@
       "--enable-features=FedCmNavigationInterception"
     ],
     "owners": [
+      "yigu@chromium.org",
       "cbiesinger@chromium.org",
       "goto@chromium.org"
     ],
-    "expires": "Dec 1, 2026"
+    "expires": "Dec 1, 2027"
   },
   {
     "prefix": "fedcm-register",
@@ -1521,7 +1460,7 @@
   {
     "prefix": "forced-high-contrast-colors",
     "owners": [
-      "almaher@microsoft.com"
+      "mhochk@microsoft.com"
     ],
     "platforms": [
       "Linux",
@@ -1531,10 +1470,12 @@
     "bases": [
       "external/wpt/forced-colors-mode",
       "html/details_summary/color-scheme-validation",
-      "wpt_internal/css/css-pseudo/spelling-error-007-crash.html"
+      "wpt_internal/css/css-pseudo/spelling-error-007-crash.html",
+      "wpt_internal/html/rendering/widgets/input-checkbox-switch-forced-colors.tentative.html"
     ],
     "exclusive_tests": [
-      "external/wpt/forced-colors-mode"
+      "external/wpt/forced-colors-mode",
+      "wpt_internal/html/rendering/widgets/input-checkbox-switch-forced-colors.tentative.html"
     ],
     "args": [
       "--force-high-contrast",
@@ -1543,7 +1484,7 @@
     "expires": "Jul 1, 2027"
   },
   {
-    "prefix": "fractional-scroll-offsets-disabled",
+    "prefix": "fractional-scroll-offsets",
     "owners": [
       "bokan@chromium.org",
       "skobes@chromium.org"
@@ -1569,9 +1510,9 @@
       "paint/invalidation/scroll/repaint-during-scroll-with-zoom.html"
     ],
     "args": [
-      "--disable-blink-features=FractionalScrollOffsets"
+      "--enable-blink-features=FractionalScrollOffsets"
     ],
-    "expires": "Jan 1, 2027"
+    "expires": "Jun 1, 2025"
   },
   {
     "prefix": "fragmented-oof-in-cb",
@@ -2055,6 +1996,26 @@
     "expires": "Jun 1, 2027"
   },
   {
+    "prefix": "lcp-evaluate-candidates-at-paint-time-disabled",
+    "platforms": [
+      "Linux",
+      "Mac",
+      "Win"
+    ],
+    "bases": [
+      "external/wpt/largest-contentful-paint",
+      "external/wpt/soft-navigation-heuristics"
+    ],
+    "args": [
+      "--disable-blink-features=EvaluateLcpCandidatesAtPaintTime"
+    ],
+    "expires": "Apr 1, 2027",
+    "owners": [
+      "shaseley@chromium.org",
+      "mmocny@chromium.org"
+    ]
+  },
+  {
     "prefix": "lcp-script-observer",
     "platforms": [
       "Linux",
@@ -2073,26 +2034,6 @@
       "alexnj@google.com",
       "kouhei@chromium.org",
       "yoichio@chromium.org"
-    ]
-  },
-  {
-    "prefix": "lcpp",
-    "platforms": [
-      "Linux",
-      "Mac",
-      "Win"
-    ],
-    "bases": [
-      "http/tests/lcp_critical_path_predictor"
-    ],
-    "exclusive_tests": "ALL",
-    "args": [
-      "--enable-features=LCPCriticalPathPredictor:lcpp_adjust_image_load_priority/true"
-    ],
-    "expires": "Jun 5, 2026",
-    "owners": [
-      "chikamune@chromium.org",
-      "kouhei@chromium.org"
     ]
   },
   {
@@ -2298,7 +2239,8 @@
     "bases": [
       "http/tests/inspector-protocol/browser/add-mock-camera-device-list.js",
       "http/tests/inspector-protocol/browser/add-mock-camera-multiple-sessions.js",
-      "http/tests/inspector-protocol/browser/add-mock-camera-open.js"
+      "http/tests/inspector-protocol/browser/add-mock-camera-open.js",
+      "http/tests/inspector-protocol/browser/add-mock-camera-repeated-add.js"
     ],
     "exclusive_tests": "ALL",
     "args": [
@@ -2364,7 +2306,25 @@
       "Mac",
       "Win"
     ],
-    "bases": [],
+    "bases": [
+      "external/wpt/css/css-contain/contain-size-flexbox-002.html",
+      "external/wpt/css/css-contain/contain-size-grid-003.html",
+      "external/wpt/css/css-inline/baseline-source/baseline-source-first-textarea-002.tentative.html",
+      "external/wpt/css/css-inline/baseline-source/baseline-source-last-textarea-002.tentative.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-001.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-dynamic-001.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-propagation-001.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-propagation-002.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-propagation-003.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-propagation-007.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-root-both-edges.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-rtl-001.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-vertical-lr-001.html",
+      "external/wpt/css/css-overflow/scrollbar-gutter-vertical-rl-001.html",
+      "external/wpt/css/cssom/getComputedStyle-width-scroll.tentative.html",
+      "external/wpt/resize-observer/scrollbars.html"
+    ],
+    "exclusive_tests": "ALL",
     "args": [
       "--enable-features=OverlayScrollbar:mode/classic"
     ],
@@ -2427,7 +2387,8 @@
       "external/wpt/longtask-timing/longtask-in-sibling-iframe-crossorigin.html",
       "http/tests/security/drag-drop-same-unique-origin.html",
       "fast/dom/raf-throttling-out-of-view-cross-origin-page.html",
-      "external/wpt/svg/styling/svg-filter-render-swap-content-visibility.tentative.https.html"
+      "external/wpt/svg/styling/svg-filter-render-swap-content-visibility.tentative.https.html",
+      "external/wpt/svg/styling/svg-filter-render-feimage-cross-origin-frame.tentative.sub.https.html"
     ],
     "exclusive_tests": "ALL",
     "args": [
@@ -2495,6 +2456,7 @@
     "bases": [
       "editing/execCommand/insertHTML-aborted.html",
       "external/wpt/dom/nodes/insertion-removing-steps/insertion-removing-steps-iframe.window.js",
+      "external/wpt/html/dom/partial-updates/tentative/template-for-mutation-observer.html",
       "external/wpt/html/semantics/scripting-1/the-template-element/template-for/template-for-invokes-pagehide-with-end.html",
       "external/wpt/html/semantics/scripting-1/the-template-element/template-for/template-for-invokes-pagehide-without-end.html",
       "external/wpt/html/semantics/scripting-1/the-template-element/template-for/template-for-pagehide-dynamic-markup-insertion.html",
@@ -2656,11 +2618,13 @@
     "prefix": "overlay-scrollbar",
     "platforms": [
       "Linux",
+      "Mac",
       "Win"
     ],
     "bases": [
       "external/wpt/css/css-ui/pointer-events-no-scrollbars-001.html",
-      "external/wpt/css/css-ui/pointer-events-no-scrollbars-002.html"
+      "external/wpt/css/css-ui/pointer-events-no-scrollbars-002.html",
+      "inspector-protocol/emulation/set-device-metrics-override-scrollbar-type.js"
     ],
     "args": [
       "--enable-features=OverlayScrollbar:mode/overlay"
@@ -2775,8 +2739,7 @@
     ],
     "expires": "Feb 1, 2027",
     "owners": [
-      "evelynn.kaplan@microsoft.com",
-      "almaher@microsoft.com"
+      "gastonr@microsoft.com"
     ]
   },
   {
@@ -2809,7 +2772,7 @@
       "external/wpt/speculation-rules/prefetch/"
     ],
     "args": [
-      "--enable-features=PrefetchOffTheMainThread,PrefetchOffTheMainThreadForceForTesting"
+      "--enable-features=PrefetchOffTheMainThread:check_will_create_url_loader_factory/false,PrefetchOffTheMainThreadForceForTesting"
     ],
     "expires": "Dec 31, 2026"
   },
@@ -2990,8 +2953,8 @@
     ],
     "expires": "never"
   },
-  "Runs the remoteClientDataJSON Permissions Policy tests with its runtime",
-  "feature enabled. Requests use invalid client data so policy behavior is",
+  "Runs the remoteClientDataJSON web tests with its runtime feature enabled.",
+  "Permissions Policy requests use invalid client data so policy behavior is",
   "tested without invoking an authenticator.",
   {
     "prefix": "remote-client-data-json-policy",
@@ -3004,10 +2967,12 @@
       "Win"
     ],
     "bases": [
+      "external/wpt/webauthn/remote-client-data-json-permission.tentative.https.html",
       "webexposed/feature-policy-features.html",
       "wpt_internal/permissions-policy/remote-client-data-json/"
     ],
     "exclusive_tests": [
+      "external/wpt/webauthn/remote-client-data-json-permission.tentative.https.html",
       "wpt_internal/permissions-policy/remote-client-data-json/"
     ],
     "args": [
@@ -3033,26 +2998,6 @@
       "--enable-features=RendererSideContentDecoding"
     ],
     "expires": "Apr 30, 2025"
-  },
-  {
-    "prefix": "restrict-own-audio",
-    "platforms": [
-      "Win11",
-      "Mac14",
-      "Mac15"
-    ],
-    "bases": [
-      "external/wpt/screen-capture/getdisplaymedia-restrictOwnAudio.https.html"
-    ],
-    "exclusive_tests": "ALL",
-    "args": [
-      "--enable-features=RestrictOwnAudio"
-    ],
-    "owners": [
-      "guidou@chromium.org",
-      "olka@chromium.org"
-    ],
-    "expires": "Nov 29, 2025"
   },
   {
     "prefix": "rust-xml",
@@ -3205,26 +3150,6 @@
     ]
   },
   {
-    "prefix": "script-src-hashes-v1-enabled",
-    "owners": [
-      "carlosil@chromium.org",
-      "meacer@chromium.org"
-    ],
-    "platforms": [
-      "Linux",
-      "Mac",
-      "Win"
-    ],
-    "bases": [
-      "external/wpt/content-security-policy/unsafe-eval/tentative",
-      "external/wpt/content-security-policy/script-src/tentative"
-    ],
-    "args": [
-      "--enable-features=ScriptSrcHashesV1"
-    ],
-    "expires": "Jul 1, 2026"
-  },
-  {
     "prefix": "select-audio-output",
     "platforms": [
       "Linux",
@@ -3250,7 +3175,7 @@
       "agpalak@chromium.org",
       "guidou@chromium.org"
     ],
-    "expires": "Nov 11, 2026"
+    "expires": "May 24, 2027"
   },
   {
     "prefix": "select-parsing-filtering-disabled",
@@ -3462,6 +3387,18 @@
       "--autoplay-policy=document-user-activation-required"
     ],
     "expires": "Jul 1, 2023"
+  },
+  {
+    "prefix": "spellcheck-unsupported",
+    "platforms": ["Linux"],
+    "bases": [
+      "editing/spellcheck_custom_dictionary_unsupported.html"
+    ],
+    "exclusive_tests": "ALL",
+    "args": ["--enable-blink-features=SpellCheckCustomDictionaryAPI",
+             "--disable-blink-features=SpellCheckSupported"],
+    "owners": ["zsun@igalia.com"],
+    "expires": "never"
   },
   {
     "prefix": "split-cache-by-include-credentials",
@@ -3832,6 +3769,7 @@
       "input-dev@chromium.org"
     ],
     "bases": [
+      "animations/resizing-animation-before-start-time-synced.html",
       "animations/stability",
       "compositing/visibility",
       "compositing/webgl",
@@ -3881,6 +3819,7 @@
       "inspector-protocol/css/css-get-styles-for-view-transition.js",
       "inspector-protocol/css/css-view-transition-set-style-text.js",
       "inspector-protocol/dom/dom-breakpoint-skip-view-transition-during-recalc.js",
+      "inspector-protocol/dom/dom-breakpoint-view-transition-unbind.js",
       "inspector-protocol/dom/dom-get-dom-for-view-transition.js",
       "inspector-protocol/log/console-node-ids.js",
       "printing",
@@ -3929,6 +3868,7 @@
       "inspector-protocol/css/css-view-transition-set-style-text.js",
       "inspector-protocol/css/css-get-keyframes-for-view-transitions.js",
       "inspector-protocol/dom/dom-breakpoint-skip-view-transition-during-recalc.js",
+      "inspector-protocol/dom/dom-breakpoint-view-transition-unbind.js",
       "inspector-protocol/dom/dom-get-dom-for-view-transition.js",
       "inspector-protocol/log/console-node-ids.js",
       "external/wpt/soft-navigation-heuristics/navigation-api-view-transition.tentative.html",
@@ -4117,7 +4057,6 @@
       "http/tests/security/window-events-clear-port.html",
       "http/tests/security/window-events-pass.html",
       "http/tests/sendbeacon/beacon-detached-no-crash.html",
-      "external/wpt/battery-status/no-leak-on-detached-use.https.html",
       "external/wpt/document-picture-in-picture/clears-session-on-close.https.html",
       "external/wpt/fetch/api/basic/keepalive.any.js",
       "external/wpt/fetch/api/cors/cors-keepalive.any.js",
@@ -4393,16 +4332,6 @@
     "args": ["--disable-features=WebAudioRemoveAudioDestinationResampler"],
     "owners": ["kmaheshb@google.com"],
     "expires": "Nov 1, 2027"
-  },
-  {
-    "prefix": "webaudio-playback-stats",
-    "platforms": ["Linux", "Mac", "Win"],
-    "bases": [
-      "external/wpt/webaudio/the-audio-api/the-audiocontext-interface/audiocontext-playbackstats.html"
-    ],
-    "args": ["--enable-blink-features=AudioContextPlaybackStats"],
-    "owners": ["hongchan@chromium.org"],
-    "expires": "Jan 1, 2027"
   },
   "--webauthn-remote-desktop-support can be toggled with enterprise policies, ",
   "so we need to support this long term.",

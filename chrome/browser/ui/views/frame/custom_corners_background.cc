@@ -20,8 +20,10 @@
 #include "chrome/browser/ui/views/frame/custom_floating_corner.h"
 #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
 #include "chrome/browser/ui/views/frame/themed_background.h"
+#include "third_party/skia/include/core/SkMatrix.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkRRect.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_variant.h"
@@ -400,27 +402,47 @@ void CustomCornersBackground::Paint(gfx::Canvas* canvas,
     PaintPath(canvas, corner_path, corner_color_, /*anti_alias=*/false);
   }
 
-  // Draw solid rect/rrect background. When the corner radii fit within `rect`,
-  // anti-alias only the rounded corner cutouts and draw `rect` without
-  // anti-aliasing so straight edges snap to integer pixels instead of leaving a
-  // semi-transparent subpixel seam at fractional scale factors.
+  // Draw solid rect/rrect background. On non-pixel canvases (the recording
+  // matrix is a pure translation and raster applies `image_scale()`), a
+  // fractional scale factor can put the straight edges between pixels, so
+  // anti-aliasing them leaves a semi-transparent seam next to adjacent views
+  // that snap to integer pixels. In that case, round the rrect bounds to device
+  // pixels and map them back to view coordinates: the straight edges then land
+  // on pixel boundaries while the corners stay anti-aliased, the draw remains
+  // a single rrect, and theme images keep their view-space tiling. Pixel
+  // canvases already snap view bounds to pixels.
   CornerRadii radii;
-  const SkPath background_path = GetBackgroundPath(rect, &radii);
-  const bool corners_fit = radii[0].x() + radii[1].x() <= rect.width() &&
-                           radii[3].x() + radii[2].x() <= rect.width() &&
-                           radii[0].y() + radii[3].y() <= rect.height() &&
-                           radii[1].y() + radii[2].y() <= rect.height();
-  if (corners_fit) {
-    gfx::ScopedCanvas primary_scope(canvas);
-    for (const SkPath& corner_path : GetCornerPaths(rect)) {
-      canvas->ClipPath(corner_path, /*do_anti_alias=*/true,
-                       SkClipOp::kDifference);
+  SkPath background_path = GetBackgroundPath(rect, &radii);
+  const float scale = canvas->image_scale();
+  const SkMatrix recording_matrix =
+      canvas->sk_canvas()->getLocalToDevice().asM33();
+  if (recording_matrix.isTranslate() && scale > 0) {
+    // Find the offset of `view` in the layer it paints into. The recording is
+    // replayed at this offset, and the layer origin is snapped to a device
+    // pixel, so pixel boundaries are only known in layer space.
+    const views::View* layer_view = view;
+    while (!layer_view->layer() && layer_view->parent()) {
+      layer_view = layer_view->parent();
     }
-    PaintPath(canvas, SkPath::Rect(gfx::RectToSkRect(rect)), primary_color_,
-              /*anti_alias=*/false);
-  } else {
-    PaintPath(canvas, background_path, primary_color_, /*anti_alias=*/true);
+    gfx::Point offset;
+    views::View::ConvertPointToTarget(view, layer_view, &offset);
+
+    // Map `rect` to layer device pixels (recording translation, then the
+    // view's layer offset, then the raster scale), round it so each straight
+    // edge lands on a pixel boundary, and map it back to view coordinates.
+    SkMatrix layer_matrix = SkMatrix::Scale(scale, scale);
+    layer_matrix.preTranslate(offset.x(), offset.y());
+    layer_matrix.preConcat(recording_matrix);
+    if (SkMatrix inverse; layer_matrix.invert(&inverse)) {
+      SkRRect rrect;
+      rrect.setRectRadii(
+          inverse.mapRect(SkRect::Make(
+              layer_matrix.mapRect(gfx::RectToSkRect(rect)).round())),
+          radii.data());
+      background_path = SkPath::RRect(rrect);
+    }
   }
+  PaintPath(canvas, background_path, primary_color_, /*anti_alias=*/true);
 
   // Paint strokes around the outside. Corners get strokes if they are between
   // two sides with strokes and have a radius. Multiple paths may be drawn if

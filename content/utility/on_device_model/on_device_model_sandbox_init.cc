@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
+#include "base/environment.h"
 #include "base/files/file_enumerator.h"
 #include "base/strings/stringprintf.h"
 #include "content/common/gpu_pre_sandbox_hook_linux.h"
@@ -235,7 +236,8 @@ void AddSandboxLinuxOptions(sandbox::policy::SandboxLinux::Options& options) {
   }
 }
 
-bool PreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
+bool PreSandboxHook(bool run_pre_sandbox_init,
+                    sandbox::policy::SandboxLinux::Options options) {
   std::vector<sandbox::syscall_broker::BrokerFilePermission> file_permissions =
       content::FilePermissionsForGpu(options);
   file_permissions.push_back(
@@ -254,17 +256,26 @@ bool PreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
   sandbox::policy::SandboxLinux::GetInstance()->StartBrokerProcess(
       command_set, file_permissions, options);
 
-  // Now that the broker process has been forked from a single-threaded process,
-  // warm drivers and load internal libraries. Any threads spawned here will be
-  // synchronized and covered when StartSeccompBPF() applies the Seccomp-BPF
-  // filter via TSYNC immediately following this hook.
-  //
-  // Must run before content::LoadLibrariesForGpu(), whose
-  // dlopen("libvulkan.so.1") would otherwise load a loader other than Dawn's
-  // (e.g. the system one in non-component builds). Dawn would then load
-  // "<module_dir>/libvulkan.so.1" as a second copy.
-  if (!PreSandboxInit()) {
-    return false;
+  // Disable Mesa's on-disk shader cache before driver init: the sandbox blocks
+  // flock() and ~/.cache access. Setting MESA_SHADER_CACHE_DISABLE (Mesa >=
+  // 22.1) suppresses the deprecation warning for MESA_GLSL_CACHE_DISABLE.
+  base::Environment env;
+  env.SetVar("MESA_SHADER_CACHE_DISABLE", "true");
+  env.SetVar("MESA_GLSL_CACHE_DISABLE", "true");
+
+  if (run_pre_sandbox_init) {
+    // Now that the broker process has been forked from a single-threaded
+    // process, warm drivers and load internal libraries. Any threads spawned
+    // here will be synchronized and covered when StartSeccompBPF() applies the
+    // Seccomp-BPF filter via TSYNC immediately following this hook.
+    //
+    // Must run before content::LoadLibrariesForGpu(), whose
+    // dlopen("libvulkan.so.1") would otherwise load a loader other than Dawn's
+    // (e.g. the system one in non-component builds). Dawn would then load
+    // "<module_dir>/libvulkan.so.1" as a second copy.
+    if (!PreSandboxInit()) {
+      return false;
+    }
   }
 
   if (!content::LoadLibrariesForGpu(options)) {

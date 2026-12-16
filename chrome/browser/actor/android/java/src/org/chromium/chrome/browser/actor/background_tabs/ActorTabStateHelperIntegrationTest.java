@@ -17,15 +17,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
-import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.chrome.browser.actor.ActorKeyedServiceFactory;
 import org.chromium.chrome.browser.actor.BackgroundSessionTabRestorer;
 import org.chromium.chrome.browser.actor.BackgroundTabPool;
 import org.chromium.chrome.browser.actor.BackgroundTabPoolManager;
 import org.chromium.chrome.browser.actor.LiveBackgroundTab;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabDelegateFactory;
@@ -35,8 +32,8 @@ import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
-import org.chromium.chrome.test.ChromeTabbedActivityTestRule;
-import org.chromium.chrome.test.util.ChromeTabUtils;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.base.WindowAndroid;
 
@@ -44,19 +41,17 @@ import java.util.Arrays;
 import java.util.List;
 
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 @DoNotBatch(reason = "Tests tab model state which changes during activity lifecycle.")
 public class ActorTabStateHelperIntegrationTest {
     @Rule
-    public ChromeTabbedActivityTestRule mActivityTestRule = new ChromeTabbedActivityTestRule();
+    public FreshCtaTransitTestRule mActivityTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
     private Tab mTab;
 
     @Before
     public void setUp() throws Exception {
-        mActivityTestRule.startMainActivityOnBlankPage();
-        mTab = mActivityTestRule.getActivityTab();
-        ChromeTabUtils.waitForTabPageLoaded(mTab, (String) null);
+        mTab = mActivityTestRule.startOnBlankPage().getTab();
     }
 
     @After
@@ -139,10 +134,9 @@ public class ActorTabStateHelperIntegrationTest {
                     TabModel tabModel =
                             mActivityTestRule.getActivity().getTabModelSelector().getCurrentModel();
 
-                    Token tabGroupId = Token.createRandom();
+                    TabGroupId tabGroupId = TabGroupId.generateNew();
                     List<Tab> groupTabs = Arrays.asList(mTab, tab1, tab2);
-                    tabModel.createTabGroupForTabGroupSync(
-                            groupTabs, TabGroupId.fromRawToken(tabGroupId));
+                    tabModel.createTabGroupForTabGroupSync(groupTabs, tabGroupId);
 
                     Tab placeholder1 =
                             ActorTabStateHelper.createAndInsertPlaceholder(tab1, tabModel);

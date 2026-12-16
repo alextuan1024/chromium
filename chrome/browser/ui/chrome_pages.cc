@@ -13,6 +13,7 @@
 #include "base/containers/map_util.h"
 #include "base/feature_list.h"
 #include "base/logging.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/user_metrics.h"
 #include "base/strings/escape.h"
 #include "base/strings/strcat.h"
@@ -44,6 +45,7 @@
 #include "chrome/browser/ui/waap/window_creation.h"
 #include "chrome/browser/ui/webui/bookmarks/bookmarks_ui.h"
 #include "chrome/browser/ui/webui/settings/site_settings_helper.h"
+#include "chrome/browser/ui/webui/signin/signin_url_utils.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
 #include "chrome/browser/user_education/tutorial_identifiers.h"
 #include "chrome/browser/user_education/user_education_service.h"
@@ -63,6 +65,8 @@
 #include "components/safe_browsing/core/common/safebrowsing_referral_methods.h"
 #include "components/search_engines/search_engines_switches.h"
 #include "components/signin/public/base/consent_level.h"
+#include "components/signin/public/base/signin_switches.h"
+#include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_prefs.h"
@@ -76,7 +80,6 @@
 #include "url/url_util.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
-#include "ash/constants/webui_url_constants.h"
 #include "ash/webui/settings/public/constants/routes_util.h"
 #include "chrome/browser/ui/ash/system_web_apps/system_web_app_ui_utils.h"
 #include "chrome/browser/ui/settings_window_manager_chromeos.h"
@@ -311,15 +314,17 @@ void ShowSiteSettingsFileSystemImpl(BrowserWindowInterface* browser,
   Navigate(&params);
 }
 
+// Returns an existing tabbed browser or creates one. Returns nullptr if none
+// exists and browser window creation is disallowed.
 BrowserWindowInterface* GetOrCreateBrowserForProfile(Profile* profile) {
   BrowserWindowInterface* browser =
       ProfileBrowserCollection::GetForProfile(profile)->FindTabbedBrowser();
-  if (!browser) {
-    return waap::CreateBrowserWindowAndRecordCreationSource(
-        BrowserWindowCreateParams(profile, true),
-        waap::NewWindowCreationSource::kNewEmptyWindow);
+  if (browser) {
+    return browser;
   }
-  return browser;
+  return waap::CreateBrowserWindowAndRecordCreationSource(
+      BrowserWindowCreateParams(profile, true),
+      waap::NewWindowCreationSource::kNewEmptyWindow);
 }
 
 }  // namespace
@@ -432,12 +437,6 @@ void ShowBetaForum(BrowserWindowInterface* browser) {
   ShowSingletonTab(browser, GURL(kChromeBetaForumURL));
 }
 
-void ShowSlow(BrowserWindowInterface* browser) {
-#if BUILDFLAG(IS_CHROMEOS)
-  ShowSingletonTab(browser, GURL(ash::kChromeUISlowURL));
-#endif
-}
-
 GURL GetSettingsUrl(std::string_view sub_page) {
   return GURL(base::StrCat({kChromeUISettingsURL, sub_page}));
 }
@@ -485,7 +484,9 @@ void ShowSettingsSubPageForProfile(Profile* profile,
   DCHECK(!chromeos::settings::IsOSSettingsSubPage(sub_page)) << sub_page;
 #endif
   BrowserWindowInterface* browser = GetOrCreateBrowserForProfile(profile);
-  ShowSettingsSubPageInTabbedBrowser(browser, sub_page);
+  if (browser) {
+    ShowSettingsSubPageInTabbedBrowser(browser, sub_page);
+  }
 }
 
 void ShowSettingsSubPageInTabbedBrowser(BrowserWindowInterface* browser,
@@ -502,7 +503,9 @@ void ShowSettingsSubPageInTabbedBrowser(BrowserWindowInterface* browser,
 void ShowPageWithPromoForProfile(Profile* profile,
                                  ShowPromoInPage::Params promo_params) {
   BrowserWindowInterface* browser = GetOrCreateBrowserForProfile(profile);
-  ShowPromoInPage::Start(browser, std::move(promo_params));
+  if (browser) {
+    ShowPromoInPage::Start(browser, std::move(promo_params));
+  }
 }
 
 void ShowContentSettingsExceptions(BrowserWindowInterface* browser,
@@ -679,6 +682,57 @@ void ShowOffersAndLoyaltyCards(BrowserWindowInterface* bwi) {
   ShowSettingsSubPage(bwi, kOffersAndLoyaltyCardsSubPage);
 }
 
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+void ShowEditProfile(BrowserWindowInterface* browser) {
+  // Editing the profile is not supported for non-regular profiles.
+  if (!browser->GetProfile()->IsRegularProfile()) {
+    return;
+  }
+  if (switches::IsManageProfileDialogEnabled()) {
+    SigninViewController::From(browser)->ShowModalProfileCustomizationDialog(
+        ProfileCustomizationStyle::kEditProfile);
+    return;
+  }
+  ShowSettingsSubPage(browser, kManageProfileSubPage);
+}
+
+void ShowEditProfileForProfile(Profile* profile) {
+  if (switches::IsManageProfileDialogEnabled()) {
+    base::WeakPtr<BrowserWindowInterface> browser;
+    {
+      // `ScopedTabbedBrowserDisplayer` ensures minimized windows are restored.
+      ScopedTabbedBrowserDisplayer displayer(profile);
+      if (!displayer.browser_window_interface()) {
+        return;
+      }
+      browser = displayer.browser_window_interface()->GetWeakPtr();
+      if (browser->GetTabStripModel()->empty()) {
+        // A new browser has no tab yet, but the dialog needs an active tab.
+        ShowSingletonTab(browser.get(), GURL(kChromeUINewTabURL));
+      }
+    }
+    // The browser is restored and shown when `displayer` is destroyed, before
+    // the dialog is shown.
+    if (browser) {
+      ShowEditProfile(browser.get());
+    }
+    return;
+  }
+  ShowSettingsSubPageForProfile(profile, kManageProfileSubPage);
+}
+
+void ShowEditProfileForWebContents(content::WebContents& web_contents) {
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(&web_contents);
+  BrowserWindowInterface* browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (!browser) {
+    return;
+  }
+  ShowEditProfile(browser);
+}
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
 void ShowEnterpriseManagementPageInTabbedBrowser(
     BrowserWindowInterface* browser) {
   // Management shows in a tab because it has a "back" arrow that takes the
@@ -688,8 +742,10 @@ void ShowEnterpriseManagementPageInTabbedBrowser(
 
 void ShowSharedTabGroupActivity(Profile* profile) {
   auto* browser = GetOrCreateBrowserForProfile(profile);
-  ShowSingletonTab(browser,
-                   GURL(data_sharing::features::kActivityLogsURL.Get()));
+  if (browser) {
+    ShowSingletonTab(browser,
+                     GURL(data_sharing::features::kActivityLogsURL.Get()));
+  }
 }
 
 #if !BUILDFLAG(IS_ANDROID)

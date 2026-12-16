@@ -9,13 +9,9 @@
 
 #include <vector>
 
-#include "base/compiler_specific.h"
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
-#include "base/time/time.h"
-#include "components/infobars/core/infobar_delegate.h"
 #include "components/infobars/core/infobar_manager.h"
-#include "third_party/skia/include/core/SkColor.h"
 
 namespace infobars {
 
@@ -67,7 +63,7 @@ class InfoBarContainer : public InfoBarManager::Observer {
   void OnInfoBarStateChanged(bool is_animating);
 
  protected:
-  typedef std::vector<raw_ptr<InfoBar, VectorExperimental>> InfoBars;
+  typedef std::vector<raw_ptr<InfoBar>> InfoBars;
 
   // InfoBarManager::Observer:
   void OnInfoBarAdded(InfoBar* infobar) override;

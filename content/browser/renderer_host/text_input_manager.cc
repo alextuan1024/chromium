@@ -267,6 +267,22 @@ void TextInputManager::UpdateTextInputState(
   // Since |view| is registered, we already have a previous value for its
   // TextInputState.
   ViewState& view_state = view_map_.at(view);
+  // Track password-likeness from |view|'s own updates, before the early return
+  // below and apart from the |active_view_| bookkeeping.
+  view_state.is_password_like = IsPasswordLike(text_input_state);
+  bool notify_masked_selection = false;
+  if (view_state.is_password_like && !view_state.text_selection.is_masked()) {
+    view_state.text_selection.MaskText();
+    notify_masked_selection = view_state.text_selection.is_masked();
+  }
+
+  // Observers may synchronously destroy the WebContents, and with it |this|,
+  // or unregister |view| (e.g. via native window, focus, or input-method
+  // callbacks reached from InputMethod::OnTextInputTypeChanged(); see
+  // content/browser/SECURITY.md). Re-validate both after every notification
+  // below before touching any state.
+  base::WeakPtr<TextInputManager> weak_this = weak_ptr_factory_.GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostViewBase> weak_view = view->GetWeakPtr();
 
   if (text_input_state.type == ui::TEXT_INPUT_TYPE_NONE &&
       active_view_ != view) {
@@ -284,6 +300,11 @@ void TextInputManager::UpdateTextInputState(
       view_state.text_input_state = text_input_state.Clone();
       view_state.edit_context_selection_region.reset();
       NotifyObserversAboutInputStateUpdate(view, false);
+    }
+    if (notify_masked_selection && weak_this && weak_view &&
+        IsRegistered(view)) {
+      // Covers a NONE-type state that still carries password flags.
+      NotifyTextSelectionChanged(view);
     }
     return;
 #endif
@@ -335,13 +356,6 @@ void TextInputManager::UpdateTextInputState(
       new_edit_context_region != view_state.edit_context_selection_region;
   view_state.edit_context_selection_region = std::move(new_edit_context_region);
 
-  // Observers can run nested message loops (e.g. a third-party IME pumping
-  // messages inside InputMethod::OnTextInputTypeChanged()). Those can destroy
-  // the WebContents, and with it |this|, or unregister |view|. Re-validate
-  // both after every notification below before touching any state.
-  base::WeakPtr<TextInputManager> weak_this = weak_ptr_factory_.GetWeakPtr();
-  base::WeakPtr<RenderWidgetHostViewBase> weak_view = view->GetWeakPtr();
-
   // If |view| is different from |active_view| and its |TextInputState.type| is
   // not NONE, |active_view_| should change to |view| only if |view| has focus.
   if (text_input_state.type != ui::TEXT_INPUT_TYPE_NONE &&
@@ -382,6 +396,14 @@ void TextInputManager::UpdateTextInputState(
   NotifyObserversAboutInputStateUpdate(view, changed);
   if (!weak_this || !weak_view) {
     return;
+  }
+  if (notify_masked_selection && IsRegistered(view)) {
+    // Push the masked selection after the input state update so observers
+    // scrub cached copies with consistent state.
+    NotifyTextSelectionChanged(view);
+    if (!weak_this || !weak_view) {
+      return;
+    }
   }
   if (edit_context_bounds_changed && active_view_ == view) {
     NotifySelectionBoundsChanged(view);
@@ -533,11 +555,15 @@ void TextInputManager::ImeCompositionRangeChanged(
 void TextInputManager::SelectionChanged(RenderWidgetHostViewBase* view,
                                         const std::u16string& text,
                                         size_t offset,
-                                        const gfx::Range& range) {
+                                        const gfx::Range& range,
+                                        bool set_by_script) {
   CHECK(IsRegistered(view), base::NotFatalUntil::M153);
-  view_map_.at(view).text_selection.SetSelection(text, offset, range);
-  for (auto& observer : observer_list_)
-    observer.OnTextSelectionChanged(this, view);
+  ViewState& view_state = view_map_.at(view);
+  view_state.text_selection.SetSelection(text, offset, range, set_by_script);
+  if (view_state.is_password_like) {
+    view_state.text_selection.MaskText();
+  }
+  NotifyTextSelectionChanged(view);
 }
 
 void TextInputManager::Register(RenderWidgetHostViewBase* view) {
@@ -585,8 +611,8 @@ void TextInputManager::SyncActiveViewWithFocus(
   }
 
   // Re-verify IsViewFocused(focused_view) in case the observer notification
-  // above ran a nested message loop that changed focus again, or focused_view
-  // is not connected to a focused root widget.
+  // above synchronously changed focus again, or focused_view is not connected
+  // to a focused root widget.
   if (active_view_ || !weak_focused_view || !IsRegistered(focused_view) ||
       !IsViewFocused(focused_view)) {
     return;
@@ -623,7 +649,20 @@ bool TextInputManager::IsRegistered(RenderWidgetHostViewBase* view) const {
   return view_map_.count(view) == 1;
 }
 
-bool TextInputManager::IsViewFocused(RenderWidgetHostViewBase* view) const {
+bool TextInputManager::IsViewPasswordLike(
+    RenderWidgetHostViewBase* view) const {
+  const auto found = view_map_.find(view);
+  return found != view_map_.end() && found->second.is_password_like;
+}
+
+bool TextInputManager::IsViewSelectionMasked(
+    RenderWidgetHostViewBase* view) const {
+  const auto found = view_map_.find(view);
+  return found != view_map_.end() && found->second.text_selection.is_masked();
+}
+
+// static
+bool TextInputManager::IsViewFocused(RenderWidgetHostViewBase* view) {
   if (!view || !view->host()) {
     return false;
   }
@@ -656,7 +695,18 @@ bool TextInputManager::IsViewFocused(RenderWidgetHostViewBase* view) const {
     return false;
   }
   RenderWidgetHostViewBase* root_view = view->GetRootView();
-  if (!root_view) {
+  if (!root_view || !root_view->host()) {
+    return false;
+  }
+  // Only the primary main frame's widget (and widgets embedded under it) can
+  // be focused. RenderWidgetHostViewBase::GetFocusedWidget() echoes back any
+  // widget that is not the primary main frame's widget (a routing rule for
+  // popups), so without this check the main-frame widget of a non-primary
+  // page (e.g. in the back-forward cache, prerendering, or pending deletion)
+  // would always report itself as focused.
+  RenderWidgetHostImpl* root_host = root_view->host();
+  if (!root_host->delegate() ||
+      !root_host->delegate()->IsWidgetForPrimaryMainFrame(root_host)) {
     return false;
   }
   RenderWidgetHostImpl* focused_widget = root_view->GetFocusedWidget();
@@ -701,6 +751,18 @@ void TextInputManager::NotifyObserversAboutInputStateUpdate(
     observer.OnUpdateTextInputStateCalled(this, updated_view, did_update_state);
 }
 
+void TextInputManager::NotifyTextSelectionChanged(
+    RenderWidgetHostViewBase* view) {
+  base::WeakPtr<TextInputManager> weak_this = weak_ptr_factory_.GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostViewBase> weak_view = view->GetWeakPtr();
+  for (auto& observer : observer_list_) {
+    observer.OnTextSelectionChanged(this, view);
+    if (!weak_this || !weak_view || !IsRegistered(view)) {
+      return;
+    }
+  }
+}
+
 TextInputManager::ViewState::ViewState() = default;
 
 TextInputManager::ViewState::~ViewState() = default;
@@ -733,8 +795,11 @@ TextInputManager::TextSelection::~TextSelection() = default;
 
 void TextInputManager::TextSelection::SetSelection(const std::u16string& text,
                                                    size_t offset,
-                                                   const gfx::Range& range) {
+                                                   const gfx::Range& range,
+                                                   bool set_by_script) {
+  is_masked_ = false;
   text_ = text;
+  set_by_script_ = set_by_script;
   range_.set_start(range.start());
   range_.set_end(range.end());
   offset_ = offset;
@@ -757,6 +822,17 @@ void TextInputManager::TextSelection::SetSelection(const std::u16string& text,
       selected_text_.append(text.substr(pos, n));
     }
   }
+}
+
+void TextInputManager::TextSelection::MaskText() {
+  if (text_.empty()) {
+    return;
+  }
+  // U+2022 BULLET, as used for password fields.
+  constexpr char16_t kMaskCharacter = u'\u2022';
+  std::ranges::fill(text_, kMaskCharacter);
+  std::ranges::fill(selected_text_, kMaskCharacter);
+  is_masked_ = true;
 }
 
 }  // namespace content

@@ -126,6 +126,7 @@
 <translation id="1276975447697633661">Selectează fișierul, apoi apasă <ph name="KEY" /></translation>
 <translation id="1279938420744323401"><ph name="DISPLAY_NAME" /> (<ph name="ANNOTATION" />)</translation>
 <translation id="1281746473742296584">{NUM_OF_FILES,plural, =1{Fișierul nu se poate deschide}few{Fișierele nu se pot deschide}other{Fișierele nu se pot deschide}}</translation>
+<translation id="1282910319809323663">{NUM_LINKS,plural, =1{+ încă unul}few{+ încă #}other{+ încă #}}</translation>
 <translation id="1283126956823499975">A apărut o eroare la configurarea dispozitivului</translation>
 <translation id="1285992161347843613">Găsește telefonul</translation>
 <translation id="1287002645302686982">Există deja un desktop salvat denumit <ph name="DESK_TEMPLATE_NAME" /></translation>
@@ -419,7 +420,6 @@
 <translation id="2001444736072756133">Caută în <ph name="CATEGORY" />, fișiere, aplicații și altele.</translation>
 <translation id="2003130567827682533">Pentru a activa datele „<ph name="NAME" />”, conectează-te mai întâi la o rețea Wi-Fi.</translation>
 <translation id="2011174342667534258">Versiunea SDK:</translation>
-<translation id="2017334798163366053">Dezactivați culegerea datelor privind performanța</translation>
 <translation id="2017770349934140286">Google Play și aplicațiile pe care le-ai descărcat de pe Google Play se vor șterge de pe acest Chromebook.
     <ph name="LINE_BREAKS1" />
     Este posibil să se șteargă și conținutul achiziționat prin Google Play, cum ar fi filme, seriale, cărți, muzică, precum și achizițiile din alte aplicații.
@@ -447,6 +447,7 @@ Poți gestiona setările contului dacă instalezi aplicația Family Link pe disp
 <translation id="2053312383184521053">Date pentru starea inactivă</translation>
 <translation id="2058456167109518507">S-a detectat un dispozitiv</translation>
 <translation id="2064048859448024834">Previzualizarea camerei este activată</translation>
+<translation id="2065569506469674977">{NUM_LINKS,plural, =1{Un link}few{# linkuri}other{# de linkuri}}</translation>
 <translation id="2067220651560163985">Afișează temperatura în grade Celsius</translation>
 <translation id="206960706005837784"><ph name="APP_NAME" /> a finalizat printarea pe <ph name="PRINTER_NAME" /></translation>
 <translation id="2075520525463668108">Activează / dezactivează <ph name="CAPTURE_MEDIUM" />. <ph name="CAPTURE_MEDIUM" /> este <ph name="CAPTURE_STATE" /></translation>
@@ -1154,7 +1155,6 @@ Conectează dispozitivul la o sursă de alimentare.</translation>
 <translation id="3796648294839530037">Rețele preferate:</translation>
 <translation id="3798670284305777884">Difuzor (intern)</translation>
 <translation id="3799080171973636491">Ai accesat comanda rapidă de la tastatură pentru lupa de ecran complet. Vrei să o activezi?</translation>
-<translation id="380408572480438692">Activarea culegerii datelor privind performanța va permite Google să îmbunătățească sistemul în timp. Nu sunt trimise date decât după ce completați un raport de feedback (Alt-Shift-I) și includeți date privind performanța. Puteți să reveniți oricând la acest ecran pentru a dezactiva culegerea datelor.</translation>
 <translation id="3804737937830804242">Restrânge camera</translation>
 <translation id="3807249107536149332">Extensia <ph name="EXTENSION_NAME" /> (cu ID-ul „<ph name="EXTENSION_ID" />”) nu este permisă într-un ecran de conectare.</translation>
 <translation id="3808558065322073119">{NUM_RESULTS,plural, =1{Un emoji. Nu există alte rezultate.}few{# emojiuri. Nu există alte rezultate.}other{# de emojiuri. Nu există alte rezultate.}}</translation>
@@ -2190,6 +2190,7 @@ Niciun dispozitiv conectat.</translation>
 <translation id="6249795363855770621">Nu a putut fi marcată ca finalizată. Încearcă din nou când ești online.</translation>
 <translation id="625369703868467034">Starea rețelei</translation>
 <translation id="6254629735336163724">Blocată pe orizontală</translation>
+<translation id="6259567134396197679">{NUM_LINKS,plural, =1{+ încă un link}few{+ încă # linkuri}other{+ încă # de linkuri}}</translation>
 <translation id="6259776178973198997">Actualizează informațiile despre proprietarii Wi-Fi Direct</translation>
 <translation id="6260038345397266744"><ph name="TITLE" />. <ph name="DESCRIPTION" /></translation>
 <translation id="6267036997247669271"><ph name="NAME" />: se activează...</translation>
@@ -2302,7 +2303,6 @@ Niciun dispozitiv conectat.</translation>
 <translation id="6537924328260219877">Puterea semnalului: <ph name="SIGNAL_STRENGTH" />, bateria telefonului: <ph name="BATTERY_STATUS" /></translation>
 <translation id="6538098297809675636">Eroare la detectarea codului</translation>
 <translation id="6539852571005954999">Se scanează <ph name="FILENAME" /> pentru descărcare</translation>
-<translation id="654039047105555694"><ph name="BEGIN_BOLD" />Notă:<ph name="END_BOLD" /> activează culegerea datelor numai dacă înțelegi consecințele acțiunii sau dacă ți s-a solicitat să o activezi, deoarece aceasta ar putea reduce performanța.</translation>
 <translation id="6542521951477560771">Se proiectează conținut la <ph name="RECEIVER_NAME" /></translation>
 <translation id="6542891623636520977">Emojiuri, GIF-uri și altele</translation>
 <translation id="6543942526104794893">Sigur dorești să dezactivezi expresiile faciale?</translation>
@@ -2398,7 +2398,6 @@ Instalare nouă</translation>
 <translation id="6745592621698551453">Actualizați acum</translation>
 <translation id="6747985245839783873">Nivelul bateriei este <ph name="PERCENTAGE" /> %. Economisirea bateriei este activată.</translation>
 <translation id="6751052314767925245">Impusă de administrator</translation>
-<translation id="6751826523481687655">Urmărirea performanțelor este activată</translation>
 <translation id="6752912906630585008">Desktopul <ph name="REMOVED_DESK" /> a fost eliminat și îmbinat cu desktopul <ph name="RECEIVE_DESK" /></translation>
 <translation id="6753390234084146956">file</translation>
 <translation id="6754918760968695779">Inserare rapidă</translation>
@@ -2925,7 +2924,6 @@ Pentru a închide dispozitivul, apasă lung pe butonul de pornire al dispozitivu
 <translation id="7963689218131240420">Funcția Nu deranja este dezactivată.</translation>
 <translation id="7963992254934562106">De la <ph name="PHONE_NAME" /></translation>
 <translation id="7968693143708939792">Selectează dosarul...</translation>
-<translation id="7968833647796919681">Activați culegerea datelor privind performanța</translation>
 <translation id="7973756967040444713">Închide bara de instrumente</translation>
 <translation id="797512352675305461">Activează sau dezactivează lupa de ecran complet</translation>
 <translation id="7977927628060636163">Se caută rețele mobile…</translation>
@@ -3209,7 +3207,6 @@ Pentru a închide dispozitivul, apasă lung pe butonul de pornire al dispozitivu
 <translation id="8679054765393461130">Lista pentru selectarea rețelei de redare va declanșa rețeaua Wi-Fi pentru căutare frecventă. Acest lucru poate afecta performanța rețelei Wi-Fi.</translation>
 <translation id="8679158879996532670">Afișează setările pentru Focus. Modul Focus este activat, timp rămas: <ph name="REMAINING_TIME" />.</translation>
 <translation id="8682730193597992579"><ph name="PRINTER_NAME" /> este conectată și pregătită</translation>
-<translation id="8683506306463609433">Urmărirea performanțelor este activă</translation>
 <translation id="8698432579173128320">Fă backup în Google Drive. Restabilește datele sau schimbă dispozitivul cu ușurință, în orice moment. Backupul include datele aplicațiilor. Backupurile sunt încărcate pe serverele Google și sunt criptate folosind parola Contului Google. <ph name="BEGIN_LINK1" />Află mai multe despre backup<ph name="BEGIN_LINK1_END" />Află mai multe<ph name="END_LINK1" /></translation>
 <translation id="8700087567921985940">Folosește locația. Permite aplicațiilor și serviciilor cu permisiune pentru locație să folosească locația dispozitivului tău. Google poate colecta periodic date privind locațiile și le poate folosi în mod anonim pentru a îmbunătăți precizia locației și serviciile bazate pe locație. <ph name="BEGIN_LINK1" />Află mai multe despre locație<ph name="BEGIN_LINK1_END" />Află mai multe<ph name="END_LINK1" /></translation>
 <translation id="8702825062053163569">Dispozitivul <ph name="DEVICE_TYPE" /> a fost blocat.</translation>

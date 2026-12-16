@@ -4,7 +4,6 @@
 
 #import "ios/chrome/browser/settings/manage_accounts/coordinator/manage_accounts_coordinator.h"
 
-#import "base/apple/foundation_util.h"
 #import "base/metrics/user_metrics.h"
 #import "components/signin/public/base/signin_metrics.h"
 #import "components/strings/grit/components_strings.h"
@@ -27,7 +26,6 @@
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
@@ -100,7 +98,7 @@ using signin_metrics::PromoAction;
 }
 
 - (void)dealloc {
-  CHECK(!_mediator, base::NotFatalUntil::M152);
+  CHECK(!_mediator);
 }
 
 - (void)start {
@@ -261,7 +259,7 @@ using signin_metrics::PromoAction;
 
 - (void)manageAccountsMediatorWantsToBeStopped:
     (ManageAccountsMediator*)manageAccountsMediator {
-  CHECK_EQ(_mediator, manageAccountsMediator, base::NotFatalUntil::M152);
+  CHECK_EQ(_mediator, manageAccountsMediator);
   [self closeSettings];
 }
 

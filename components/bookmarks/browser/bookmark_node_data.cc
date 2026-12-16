@@ -5,23 +5,29 @@
 #include "components/bookmarks/browser/bookmark_node_data.h"
 
 #include <algorithm>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/pickle.h"
+#include "base/strings/string_split.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
-#include "components/bookmarks/browser/bookmark_utils.h"
+#include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/common/bookmark_features.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_url_info.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/base/data_transfer_policy/data_transfer_endpoint.h"
+#include "url/gurl.h"
 
 namespace bookmarks {
 
@@ -90,8 +96,8 @@ BookmarkNodeData::Element::Element(const BookmarkNode* node)
   if (node->GetMetaInfoMap()) {
     meta_info_map = *node->GetMetaInfoMap();
   }
-  for (const auto& child : node->children()) {
-    children.emplace_back(child.get());
+  for (const BookmarkNode* child : node->children()) {
+    children.emplace_back(child);
   }
 }
 
@@ -333,6 +339,51 @@ bool BookmarkNodeData::ReadFromTuple(const GURL& url,
   return true;
 }
 
+// static
+std::unique_ptr<BookmarkNodeData> BookmarkNodeData::FromText(
+    std::u16string_view text) {
+  std::vector<std::u16string_view> lines = base::SplitStringPiece(
+      text, u"\r\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+  if (lines.empty()) {
+    return nullptr;
+  }
+
+  auto data = std::make_unique<BookmarkNodeData>();
+  for (std::u16string_view line : lines) {
+    GURL url(line);
+    if (!url.is_valid()) {
+      return nullptr;
+    }
+
+    Element element;
+    element.is_url = true;
+    element.url = std::move(url);
+    element.title = base::UTF8ToUTF16(element.url.spec());
+    data->elements.push_back(std::move(element));
+  }
+
+  return data;
+}
+
+// static
+void BookmarkNodeData::ReadFromTextClipboard(
+    ui::ClipboardBuffer buffer,
+    bool notify_if_restricted,
+    base::OnceCallback<void(std::unique_ptr<BookmarkNodeData>)> callback) {
+  ui::DataTransferEndpoint data_dst(
+      ui::EndpointType::kDefault,
+      {.notify_if_restricted = notify_if_restricted});
+  ui::Clipboard::GetForCurrentThread()->ReadText(
+      buffer, std::move(data_dst),
+      base::BindOnce(
+          [](base::OnceCallback<void(std::unique_ptr<BookmarkNodeData>)>
+                 callback,
+             std::u16string text) {
+            std::move(callback).Run(BookmarkNodeData::FromText(text));
+          },
+          std::move(callback)));
+}
+
 #if !BUILDFLAG(IS_APPLE)
 void BookmarkNodeData::WriteToClipboard(bool is_off_the_record) {
   ui::ScopedClipboardWriter scw(ui::ClipboardBuffer::kCopyPaste);
@@ -342,38 +393,16 @@ void BookmarkNodeData::WriteToClipboard(bool is_off_the_record) {
     scw.MarkAsOffTheRecord();
   }
 
-#if BUILDFLAG(IS_WIN)
-  const std::u16string kEOL(u"\r\n");
-#else
-  const std::u16string kEOL = u"\n";
-#endif
-
-  // If there is only one element and it is a URL, write the URL to the
-  // clipboard.
+  // If there is only one element and it is a URL, also write it as a URL and
+  // as a hyperlink.
   if (has_single_url()) {
     const std::u16string& title = elements[0].title;
     const std::string url = elements[0].url.spec();
 
     scw.WriteURL(ui::ClipboardUrlInfo{.url = GURL(url), .title = title});
     scw.WriteHyperlink(title, url);
-    scw.WriteText(base::UTF8ToUTF16(url));
-  } else {
-    // We have either more than one URL, a folder, or a combination of URLs
-    // and folders.
-    std::u16string text;
-    for (size_t i = 0; i < size(); i++) {
-      text += i == 0 ? u"" : kEOL;
-      if (!elements[i].is_url) {
-        // Then it's a folder. Only copy the name of the folder.
-        const std::u16string title = elements[i].title;
-        text += title;
-      } else {
-        const std::u16string url = base::UTF8ToUTF16(elements[i].url.spec());
-        text += url;
-      }
-    }
-    scw.WriteText(text);
   }
+  scw.WriteText(GetText());
 
   base::Pickle pickle;
   WriteToPickle(base::FilePath(), &pickle);
@@ -467,7 +496,29 @@ bool BookmarkNodeData::ReadFromPickle(base::PickleIterator data_iterator) {
   // trigger a CHECK. See http://crbug.com/472245783 for details.
   return is_valid();
 }
-#endif  // BUILDFLAG(IS_APPLE)
+
+std::u16string BookmarkNodeData::GetText() const {
+#if BUILDFLAG(IS_WIN)
+  const std::u16string kEOL(u"\r\n");
+#else
+  const std::u16string kEOL = u"\n";
+#endif
+
+  std::u16string text;
+  for (size_t i = 0; i < size(); i++) {
+    text += i == 0 ? u"" : kEOL;
+    if (!elements[i].is_url) {
+      // Then it's a folder. Only copy the name of the folder.
+      const std::u16string title = elements[i].title;
+      text += title;
+    } else {
+      const std::u16string url = base::UTF8ToUTF16(elements[i].url.spec());
+      text += url;
+    }
+  }
+  return text;
+}
+#endif  // !BUILDFLAG(IS_APPLE)
 
 std::vector<raw_ptr<const BookmarkNode, DanglingUntriaged>>
 BookmarkNodeData::GetNodes(BookmarkModel* model,
@@ -479,7 +530,7 @@ BookmarkNodeData::GetNodes(BookmarkModel* model,
   }
 
   for (size_t i = 0; i < size(); ++i) {
-    const BookmarkNode* node = GetBookmarkNodeByID(model, elements[i].id_);
+    const BookmarkNode* node = model->GetNodeById(elements[i].id_);
     if (!node) {
       nodes.clear();
       return nodes;

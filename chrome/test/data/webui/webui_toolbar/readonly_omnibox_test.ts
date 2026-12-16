@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
-import {assertEquals, assertFalse, assertGE, assertLE, assertTrue} from 'chrome://webui-test/chai_assert.js';
-import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import type {ReadonlyOmniboxElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {BrowserProxyImpl, OmniboxTextColor} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {assertDeepEquals, assertEquals, assertFalse, assertGE, assertLE, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {eventToPromise, microtasksFinished} from 'chrome://webui-test/test_util.js';
+import {BrowserProxyImpl, OmniboxTextColor, TrackedElementManager} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {ReadonlyOmniboxElement} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {TestToolbarBrowserProxy} from './test_toolbar_browser_proxy.js';
 import type {TestToolbarUiHandler} from './test_toolbar_browser_proxy.js';
@@ -19,6 +19,7 @@ suite('ReadonlyOmnibox', function() {
   const initialState = {
     browserVersion: 0,
     uiVersion: 0,
+    tabSwitchVersion: 0,
     textPieces: [],
     placeholder: null,
     inlineAutocompletion: '',
@@ -54,26 +55,7 @@ suite('ReadonlyOmnibox', function() {
 
   function getStringSelection(): string {
     const inp = getTextInput();
-    // Verify that both copies of selected text are in sync; modulo the
-    // special case for inline autocompletion.
-    const inputSelection =
-        inp.value.substring(inp.selectionStart || 0, inp.selectionEnd || 0);
-    let start = omnibox.omniboxViewState.selection?.start || 0;
-    let end = omnibox.omniboxViewState.selection?.end || 0;
-    if (start > end) {
-      [start, end] = [end, start];
-    }
-    if (omnibox.omniboxViewState.inlineAutocompletion.length === 0) {
-      const stateSelection = inp.value.substring(start, end);
-      assertEquals(stateSelection, inputSelection);
-    } else {
-      // If we're displaying inline autocompletion as selection, state's
-      // selection will be of caret at end of the user input portion, and
-      // match the <input> selection's start.
-      assertEquals(start, inp.selectionStart);
-      assertEquals(end, inp.selectionStart);
-    }
-    return inputSelection;
+    return inp.value.substring(inp.selectionStart || 0, inp.selectionEnd || 0);
   }
 
   function fakeKeyDown(key: string, shiftDown: boolean = false) {
@@ -797,9 +779,16 @@ suite('ReadonlyOmnibox', function() {
     }
   });
 
+  // A matching-uiVersion browser update arriving before selectionchange must
+  // neither clobber the input's unsynced caret nor record it as already
+  // synced, so the subsequent selectionchange still forwards it to the browser.
   test(
       'Disregarding browser selection when ui-controlled properly',
       async () => {
+        const input = getTextInput();
+        input.focus();
+        const initialSelectionChange =
+            eventToPromise('selectionchange', document);
         omnibox.browserOmniboxState = {
           ...initialState,
           textPieces: [
@@ -812,17 +801,23 @@ suite('ReadonlyOmnibox', function() {
           selection: {start: 0, end: 3},
           textIsUrl: true,
         };
-        await microtasksFinished();
+        await omnibox.updateComplete;
+        await initialSelectionChange;
 
         // Pretend we typed in ftp
-        const input = getTextInput();
+        const typingSelectionChange =
+            eventToPromise('selectionchange', document);
         input.value = 'ftp.example.';
         input.dispatchEvent(new InputEvent('input'));
-        await microtasksFinished();
+        await typingSelectionChange;
         assertEquals(1, omnibox.omniboxViewState.uiVersion);
 
+        uiHandler.reset();
+
         // and that we changed the caret on mouse down or arrow, etc., which
-        // didn't get synced yet.
+        // didn't get synced yet before the browser update runs Lit's microtask.
+        const caretSelectionChange =
+            eventToPromise('selectionchange', document);
         input.setSelectionRange(4, 4);
 
         // Browser sends out-of-dated selection for some reason.
@@ -838,11 +833,93 @@ suite('ReadonlyOmnibox', function() {
           selection: {start: 3, end: 3},
           textIsUrl: true,
           uiVersion: 1,
+          userInputInProgress: true,
         };
-        await microtasksFinished();
+        await omnibox.updateComplete;
 
-        // input's selection isn't restored to wrong value.
+        // input's selection isn't restored to wrong value, and selectionchange
+        // hasn't fired yet.
         assertEquals(4, input.selectionStart);
+        assertEquals(4, input.selectionEnd);
+        assertEquals(0, uiHandler.getCallCount('onOmniboxAction'));
+
+        // Once selectionchange fires, the local caret move is still sent.
+        await caretSelectionChange;
+        assertEquals(1, uiHandler.getCallCount('onOmniboxAction'));
+        const args = uiHandler.getArgs('onOmniboxAction');
+        assertTrue(!!args[0].textInput);
+        assertEquals('ftp.example.', args[0].textInput.text);
+        assertFalse(args[0].textInput.unelision);
+        assertEquals(4, args[0].textInput.selection.start);
+        assertEquals(4, args[0].textInput.selection.end);
+        assertEquals(2, args[0].textInput.uiVersion);
+      });
+
+  // Mouse drag-selection sends the updated range via sendInputToBrowser() and
+  // updates the tracked synced selection, so selectionchange does not resend it
+  // and a later move back to the pre-drag caret is still forwarded.
+  test(
+      'Mouse selection updates synced selection across matching browser echo',
+      async () => {
+        const baseState = {
+          ...initialState,
+          textPieces: [
+            {
+              text: 'hello',
+              strikethrough: false,
+              color: OmniboxTextColor.kOmniboxText,
+            },
+          ],
+          formattedFullUrl: 'hello',
+          selection: {start: 5, end: 5},
+        };
+        const input = getTextInput();
+        input.focus();
+        const initialSelectionChange =
+            eventToPromise('selectionchange', document);
+        omnibox.browserOmniboxState = baseState;
+        await omnibox.updateComplete;
+        await initialSelectionChange;
+
+        uiHandler.reset();
+
+        // Drag-select (2, 5) so mouseup sends it without select-all/unelision.
+        const dragSelectionChange = eventToPromise('selectionchange', document);
+        fakeLeftMouseDown();
+        input.dispatchEvent(new MouseEvent('mousemove', {clientX: 10}));
+        input.setSelectionRange(2, 5);
+        fakeLeftMouseUp();
+
+        omnibox.browserOmniboxState = {
+          ...baseState,
+          selection: {start: 2, end: 5},
+          uiVersion: 1,
+        };
+        await omnibox.updateComplete;
+        await dragSelectionChange;
+
+        // Only pointerdown, mouseup textInput, and pointerup should be sent;
+        // selectionchange must not send a duplicate textInput.
+        assertEquals(3, uiHandler.getCallCount('onOmniboxAction'));
+        const dragArgs = uiHandler.getArgs('onOmniboxAction');
+        assertTrue(!!dragArgs[1].textInput);
+        assertEquals(2, dragArgs[1].textInput.selection.start);
+        assertEquals(5, dragArgs[1].textInput.selection.end);
+
+        // Moving the caret back to the pre-drag position (5, 5) must still be
+        // detected and sent.
+        uiHandler.reset();
+        const moveBackSelectionChange =
+            eventToPromise('selectionchange', document);
+        input.setSelectionRange(5, 5);
+        await moveBackSelectionChange;
+
+        assertEquals(1, uiHandler.getCallCount('onOmniboxAction'));
+        const moveBackArgs = uiHandler.getArgs('onOmniboxAction');
+        assertTrue(!!moveBackArgs[0].textInput);
+        assertEquals(5, moveBackArgs[0].textInput.selection.start);
+        assertEquals(5, moveBackArgs[0].textInput.selection.end);
+        assertEquals(2, moveBackArgs[0].textInput.uiVersion);
       });
 
   test('Unelision on home', async () => {
@@ -1572,9 +1649,8 @@ suite('ReadonlyOmnibox', function() {
   });
 
   // Like the native omnibox, a drop within the omnibox puts the caret after the
-  // dropped text. The caret is sent to the browser right away, since a browser
-  // update arriving before the selectionchange event would store it as the
-  // synced selection, and the event would not send it.
+  // dropped text and sends it to the browser right away rather than waiting for
+  // selectionchange.
   test('Dropping on self sends the caret after the dropped text', async () => {
     const input = getTextInput();
     input.focus();
@@ -1759,4 +1835,176 @@ suite('ReadonlyOmnibox', function() {
 
         assertEquals(0, uiHandler.getCallCount('onOmniboxAction'));
       });
+
+  test('Copying all text notifies browser with copyOrCutAll', async () => {
+    omnibox.browserOmniboxState = {
+      ...initialState,
+      browserVersion: 3,
+      textPieces: [{
+        text: 'example.com/path',
+        strikethrough: false,
+        color: OmniboxTextColor.kOmniboxText,
+      }],
+      formattedFullUrl: 'https://example.com/path',
+      selection: null,
+    };
+    await microtasksFinished();
+
+    const input = getTextInput();
+    input.focus();
+    input.setSelectionRange(0, input.value.length);
+    await uiHandler.whenCalled('adjustOmniboxTextForCopy');
+    await microtasksFinished();
+    // Even if the asynchronous adjusted copy result has not resolved yet,
+    // copying all text still notifies the browser with the current version.
+    omnibox.adjustedCopyResult = null;
+    await microtasksFinished();
+
+    uiHandler.reset();
+    input.dispatchEvent(new ClipboardEvent('copy', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: new DataTransfer(),
+    }));
+    await microtasksFinished();
+
+    assertEquals(1, uiHandler.getCallCount('onOmniboxAction'));
+    const [action] = uiHandler.getArgs('onOmniboxAction');
+    assertDeepEquals({copyOrCutAll: 3}, action);
+  });
+
+  test('Copying partial selection does not send copyOrCutAll', async () => {
+    omnibox.browserOmniboxState = {
+      ...initialState,
+      textPieces: [{
+        text: 'example.com/path',
+        strikethrough: false,
+        color: OmniboxTextColor.kOmniboxText,
+      }],
+      formattedFullUrl: 'https://example.com/path',
+      selection: null,
+    };
+    await microtasksFinished();
+
+    const input = getTextInput();
+    input.focus();
+    input.setSelectionRange(2, 7);
+    await uiHandler.whenCalled('adjustOmniboxTextForCopy');
+    await microtasksFinished();
+
+    uiHandler.reset();
+    input.dispatchEvent(new ClipboardEvent('copy', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: new DataTransfer(),
+    }));
+    await microtasksFinished();
+
+    assertEquals(0, uiHandler.getCallCount('onOmniboxAction'));
+  });
+
+  test('Copying empty omnibox does not send copyOrCutAll', async () => {
+    const input = getTextInput();
+    input.focus();
+    input.setSelectionRange(0, 0);
+    await microtasksFinished();
+
+    uiHandler.reset();
+    input.dispatchEvent(new ClipboardEvent('copy', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: new DataTransfer(),
+    }));
+    await microtasksFinished();
+
+    assertEquals(0, uiHandler.getCallCount('onOmniboxAction'));
+  });
+
+  test(
+      'Cutting all text notifies browser with copyOrCutAll before textInput',
+      async () => {
+        omnibox.browserOmniboxState = {
+          ...initialState,
+          browserVersion: 5,
+          textPieces: [{
+            text: 'example.com/path',
+            strikethrough: false,
+            color: OmniboxTextColor.kOmniboxText,
+          }],
+          formattedFullUrl: 'https://example.com/path',
+          selection: null,
+        };
+        await microtasksFinished();
+
+        const input = getTextInput();
+        input.focus();
+        input.setSelectionRange(0, input.value.length);
+        await uiHandler.whenCalled('adjustOmniboxTextForCopy');
+        await microtasksFinished();
+        omnibox.adjustedCopyResult = {
+          adjustedText: 'https://example.com/path',
+          adjustedUrl: 'https://example.com/path',
+          pageTitle: 'Example',
+        };
+        await microtasksFinished();
+
+        uiHandler.reset();
+        input.dispatchEvent(new ClipboardEvent('cut', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: new DataTransfer(),
+        }));
+        await microtasksFinished();
+
+        const actions = uiHandler.getArgs('onOmniboxAction');
+        assertEquals(2, actions.length);
+        assertDeepEquals({copyOrCutAll: 5}, actions[0]);
+        assertTrue('textInput' in actions[1]);
+        assertEquals('', actions[1].textInput.text);
+      });
+
+  test('RetracksElementOnReconnect', async () => {
+    omnibox.remove();
+    const startTrackingCalls: Array<[HTMLElement, string]> = [];
+    const stopTrackingCalls: HTMLElement[] = [];
+    TrackedElementManager.setInstance({
+      startTracking: (element: HTMLElement, nativeId: string) => {
+        startTrackingCalls.push([element, nativeId]);
+      },
+      stopTracking: (element: HTMLElement) => {
+        stopTrackingCalls.push(element);
+      },
+      notifyElementActivated: () => {},
+    } as unknown as TrackedElementManager);
+
+    let el: HTMLElement|null = null;
+    try {
+      const created = document.createElement('readonly-omnibox');
+      el = created;
+      document.body.appendChild(created);
+      await created.updateComplete;
+
+      assertEquals(1, startTrackingCalls.length);
+      assertEquals(created.$.textInput, startTrackingCalls[0]![0]);
+      assertEquals('kOmniboxElementId', startTrackingCalls[0]![1]);
+      assertEquals(0, stopTrackingCalls.length);
+
+      created.remove();
+      assertEquals(1, stopTrackingCalls.length);
+      assertEquals(created.$.textInput, stopTrackingCalls[0]);
+
+      document.body.appendChild(created);
+      await created.updateComplete;
+
+      assertEquals(2, startTrackingCalls.length);
+      assertEquals(created.$.textInput, startTrackingCalls[1]![0]);
+      assertEquals('kOmniboxElementId', startTrackingCalls[1]![1]);
+
+      created.remove();
+      assertEquals(2, stopTrackingCalls.length);
+    } finally {
+      el?.remove();
+      TrackedElementManager.setInstance(undefined);
+    }
+  });
 });

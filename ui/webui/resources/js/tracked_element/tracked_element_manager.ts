@@ -124,7 +124,7 @@ import type {InsetsF, RectF} from '//resources/mojo/ui/gfx/geometry/mojom/geomet
 import {InputType, TextEntryMode} from '//resources/mojo/ui/webui/resources/js/tracked_element/tracked_element.mojom-webui.js';
 import type {TrackedElementHandlerInterface, TrackedElementIdentifier} from '//resources/mojo/ui/webui/resources/js/tracked_element/tracked_element.mojom-webui.js';
 
-import {assert} from '../assert.js';
+import {assert, assertNotReachedCase} from '../assert.js';
 import {isMac} from '../platform.js';
 import {debounceEnd, getDeepActiveElement} from '../util.js';
 
@@ -333,22 +333,23 @@ export class TrackedElementManager {
     this.debouncedUpdateAllBoundsCallback_ =
         debounceEnd(this.updateAllBounds_.bind(this), 50);
 
-    this.resizeObserver_ =
-        new ResizeObserver(entries => entries.forEach(({target}) => {
-          // A resize of any element can potentially cause layout shifts in any
-          // other elements. Send an update to the resized element immediately
-          // and use debounced updates for all other elements.
-          if (target !== document.body) {
-            this.onElementVisibilityChanged_(
-                target as HTMLElement, computeIsVisible(target));
-          }
-          this.debouncedUpdateAllBoundsCallback_();
-        }));
-    this.fixedElementObserver_ = new IntersectionObserver(
-        entries => entries.forEach(
-            ({target, isIntersecting}) => this.onElementVisibilityChanged_(
-                target as HTMLElement, isIntersecting)),
-        {root: null});
+    this.resizeObserver_ = new ResizeObserver(entries => {
+      entries.forEach(({target}) => {
+        // A resize of any element can potentially cause layout shifts in any
+        // other elements. Send an update to the resized element immediately
+        // and use debounced updates for all other elements.
+        if (target !== document.body) {
+          this.onElementVisibilityChanged_(
+              target as HTMLElement, computeIsVisible(target));
+        }
+        this.debouncedUpdateAllBoundsCallback_();
+      });
+    });
+    this.fixedElementObserver_ = new IntersectionObserver(entries => {
+      entries.forEach(({target, isIntersecting}) => {
+        this.onElementVisibilityChanged_(target as HTMLElement, isIntersecting);
+      });
+    }, {root: null});
 
     // Observer for attribute changes on tracked elements.
     this.attributeMutationObserver_ = new MutationObserver(mutations => {
@@ -783,8 +784,14 @@ export class TrackedElementManager {
   private removeDialogSentinel_(trackedElement: TrackedElementData) {
     if (trackedElement.dialogSentinel) {
       this.leaveDialogSentinel_(trackedElement);
-      trackedElement.dialogSentinel.remove();
+      const sentinel = trackedElement.dialogSentinel;
       trackedElement.dialogSentinel = undefined;
+      sentinel.removeAttribute('tabindex');
+      // Delay the actual deletion since Lit may be walking over the DOM.
+      // See crbug.com/589776998
+      queueMicrotask(() => {
+        sentinel.remove();
+      });
     }
   }
 
@@ -808,8 +815,8 @@ export class TrackedElementManager {
                 TrackedElementManager.idToString_(
                     TrackedElementManager.elementToIdentifier_(
                         trackedElement))} was no longer right after the ` +
-            `element. See "Anchored dialogs and focus traversal" in ` +
-            `tracked_element_manager.ts.`);
+            'element. See "Anchored dialogs and focus traversal" in ' +
+            'tracked_element_manager.ts.');
         element.after(dialogSentinel);
       }
     }
@@ -879,7 +886,7 @@ export class TrackedElementManager {
     console.info(
         `TrackedElementManager: Element ${
             TrackedElementManager.idToString_(id)} is disabled, ` +
-        `waiting...`);
+        'waiting...');
 
     return new Promise((resolve) => {
       const observer = new MutationObserver(() => {
@@ -888,7 +895,7 @@ export class TrackedElementManager {
           console.info(
               `TrackedElementManager: Element ${
                   TrackedElementManager.idToString_(id)} is no ` +
-              `longer disabled.`);
+              'longer disabled.');
           resolve();
         }
       });
@@ -955,8 +962,7 @@ export class TrackedElementManager {
 
       case InputType.kTouch:
       case InputType.kMouse:
-      case InputType.kDontCare:
-      default: {
+      case InputType.kDontCare: {
         // For kMouse, kTouch, and kDontCare:
         // kDontCare explicitly defaults to mouse input simulation. Simulating
         // pointer events (pointerdown, pointerup, click) is the most reliable
@@ -1025,6 +1031,9 @@ export class TrackedElementManager {
         target.releasePointerCapture = oldPointerCapture.releasePointerCapture;
         return {success: true};
       }
+
+      default:
+        assertNotReachedCase(inputType);
     }
   }
 
@@ -1173,8 +1182,8 @@ export class TrackedElementManager {
         input.selectionStart = input.selectionEnd = start + text.length;
         break;
       default:
-        console.error(`TrackedElementManager: Invalid TextEntryMode: ${mode}`);
-        return {success: false};
+        assertNotReachedCase(
+            mode, `TrackedElementManager: Invalid TextEntryMode: ${mode}`);
     }
     input.dispatchEvent(new Event('input', {bubbles: true}));
     input.dispatchEvent(new Event('change', {bubbles: true}));

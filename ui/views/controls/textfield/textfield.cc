@@ -52,6 +52,7 @@
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/gesture_event_details.h"
+#include "ui/events/keycodes/dom/dom_key.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/insets.h"
@@ -350,6 +351,9 @@ void Textfield::SetTextInputFlags(int flags) {
   }
 
   text_input_flags_ = flags;
+  if (GetInputMethod()) {
+    GetInputMethod()->OnTextInputTypeChanged(this);
+  }
   OnPropertyChanged(&text_input_flags_, PropertyEffects::kNone);
 }
 
@@ -1068,7 +1072,9 @@ bool Textfield::CanDrop(const OSExchangeData& data) {
 }
 
 int Textfield::OnDragUpdated(const ui::DropTargetEvent& event) {
-  CHECK(CanDrop(event.data()), base::NotFatalUntil::M163);
+  // TODO(crbug.com/592035859): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(CanDrop(event.data()));
   gfx::RenderText* render_text = GetRenderText();
   const gfx::Range& selection = render_text->selection();
   drop_cursor_position_ = render_text->FindCursorPosition(event.location());
@@ -1102,7 +1108,9 @@ void Textfield::OnDragExited() {
 
 views::View::DropCallback Textfield::GetDropCallback(
     const ui::DropTargetEvent& event) {
-  CHECK(CanDrop(event.data()), base::NotFatalUntil::M163);
+  // TODO(crbug.com/596620226): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(CanDrop(event.data()));
 
   drop_cursor_visible_ = false;
 
@@ -1264,6 +1272,19 @@ void Textfield::OnBlur() {
     wm::RestoreWindowBoundsOnClientFocusLost(
         GetNativeView()->GetToplevelWindow());
 #endif  // BUILDFLAG(IS_CHROMEOS)
+  }
+  // Some input methods (e.g. Linux, Mac) end the IME session on blur without
+  // committing the composition, which would leave it stale until the next
+  // edit. Others commit it during the detach above, making this a no-op. A
+  // blur during a user action comes from that action's own callbacks, so the
+  // composition is left for the action to finish.
+  if (!performing_user_action_ && HasCompositionText()) {
+    // Confirming runs controller callbacks, which may destroy `this`.
+    base::WeakPtr<Textfield> weak_this = weak_ptr_factory_.GetWeakPtr();
+    ConfirmCompositionText(/*keep_selection=*/false);
+    if (!weak_this) {
+      return;
+    }
   }
   StopBlinkingCursor();
   cursor_view_->SetVisible(false);
@@ -2176,6 +2197,9 @@ bool Textfield::ShouldDoLearning() {
 bool Textfield::SetCompositionFromExistingText(
     const gfx::Range& range,
     const std::vector<ui::ImeTextSpan>& ui_ime_text_spans) {
+  if (!ImeEditingAllowed()) {
+    return false;
+  }
   // TODO(crbug.com/41452689): Support custom text spans.
   CHECK(!model_->HasCompositionText(), base::NotFatalUntil::M163);
   OnBeforeUserAction();
@@ -2596,6 +2620,20 @@ ui::TextEditCommand Textfield::GetCommandForKeyEvent(
 #endif
   const bool control = event.IsControlDown() || event.IsCommandDown();
   const bool alt = event.IsAltDown() || event.IsAltGrDown();
+
+  // Dedicated Cut, Copy and Paste keys (e.g. XF86Cut, XF86Copy and XF86Paste
+  // on Linux) have no KeyboardCode, so match them by DomKey.
+  switch (event.GetDomKey()) {
+    case ui::DomKey::CUT:
+      return ui::TextEditCommand::CUT;
+    case ui::DomKey::COPY:
+      return ui::TextEditCommand::COPY;
+    case ui::DomKey::PASTE:
+      return ui::TextEditCommand::PASTE;
+    default:
+      break;
+  }
+
   switch (event.key_code()) {
     case ui::VKEY_Z:
       if (control && !shift && !alt) {
@@ -3243,7 +3281,8 @@ void Textfield::UpdateContextMenu() {
 bool Textfield::ImeEditingAllowed() const {
   // Disallow input method editing of password fields.
   ui::TextInputType t = GetTextInputType();
-  return (t != ui::TEXT_INPUT_TYPE_NONE && t != ui::TEXT_INPUT_TYPE_PASSWORD);
+  return t != ui::TEXT_INPUT_TYPE_NONE && t != ui::TEXT_INPUT_TYPE_PASSWORD &&
+         !(text_input_flags_ & ui::TEXT_INPUT_FLAG_HAS_BEEN_PASSWORD);
 }
 
 void Textfield::RevealPasswordChar(std::optional<size_t> index,

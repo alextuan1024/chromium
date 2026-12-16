@@ -730,6 +730,23 @@ bool SourceBufferStream::UpdateMaxInterbufferDtsDistance(
 }
 
 void SourceBufferStream::SetConfigIds(const BufferQueue& buffers) {
+  // When a midstream config change is requested by HLS splicing media from two
+  // origins, it will update `reuse_config_minimum_`. This tells us to always
+  // inject a new config for the latest set of buffers as they are being
+  // appended. This will cause the decoder to ensure that no mixing of the data
+  // from separate origins can happen.
+  if (static_cast<size_t>(append_config_index_) < reuse_config_minimum_) {
+    if (!audio_configs_.empty()) {
+      const AudioDecoderConfig copy = audio_configs_[append_config_index_];
+      append_config_index_ = audio_configs_.size();
+      audio_configs_.push_back(copy);
+    } else {
+      DCHECK(!video_configs_.empty());
+      const VideoDecoderConfig copy = video_configs_[append_config_index_];
+      append_config_index_ = video_configs_.size();
+      video_configs_.push_back(copy);
+    }
+  }
   for (BufferQueue::const_iterator itr = buffers.begin();
        itr != buffers.end(); ++itr) {
     (*itr)->SetConfigId(append_config_index_);
@@ -1258,7 +1275,7 @@ void SourceBufferStream::PrepareRangesForNextAppend(
   // splitting) will occur.
   if (buffers_start_timestamp >= buffers_end_timestamp) {
     DCHECK(highest_timestamp_in_append_sequence_ != kNoTimestamp);
-    DCHECK(range_for_next_append_ != ranges_.end());
+    CHECK(range_for_next_append_ != ranges_.end());
     DCHECK((*range_for_next_append_)->BelongsToRange(buffers_start_timestamp));
 
     // Split the range at |buffers_start_timestamp|, if necessary, then return
@@ -1283,6 +1300,8 @@ void SourceBufferStream::PrepareRangesForNextAppend(
   // Exclude the start from removal to avoid deleting the highest appended
   // buffer in cases where the first buffer in |new_buffers| has same timestamp
   // as the highest appended buffer (even in out-of-order DTS vs PTS sequence).
+  // Only do this if |buffers_start_timestamp| was not already shifted past
+  // |highest_timestamp_in_append_sequence_| above.
   // Only do this when :
   //   A. Type is video. This may occur in cases of VP9 alt-ref frames or frames
   //      with incorrect timestamps. Removing a frame may break decode
@@ -1295,6 +1314,7 @@ void SourceBufferStream::PrepareRangesForNextAppend(
   //      buffers are zero-duration, they are duplicates and we want to
   //      overwrite them to prevent infinite accumulation.
   const bool exclude_start =
+      buffers_start_timestamp == highest_timestamp_in_append_sequence_ &&
       highest_timestamp_in_append_sequence_ ==
           new_buffers.front()->timestamp() &&
       (GetType() == SourceBufferStreamType::kVideo ||
@@ -1313,6 +1333,7 @@ void SourceBufferStream::PrepareRangesForNextAppend(
                << ": Resetting range_for_next_append_ since it cannot accept "
                   "new buffers after overlap removal.";
       range_for_next_append_ = ranges_.end();
+      ResetLastAppendedState();
     }
   }
 }
@@ -1793,7 +1814,7 @@ bool SourceBufferStream::UpdateAudioConfig(const AudioDecoderConfig& config,
   }
 
   // Check to see if the new config matches an existing one.
-  for (size_t i = 0; i < audio_configs_.size(); ++i) {
+  for (size_t i = reuse_config_minimum_; i < audio_configs_.size(); ++i) {
     if (config.Matches(audio_configs_[i])) {
       append_config_index_ = i;
       return true;
@@ -1843,7 +1864,7 @@ bool SourceBufferStream::UpdateVideoConfig(const VideoDecoderConfig& config,
   }
 
   // Check to see if the new config matches an existing one.
-  for (size_t i = 0; i < video_configs_.size(); ++i) {
+  for (size_t i = reuse_config_minimum_; i < video_configs_.size(); ++i) {
     if (config.Matches(video_configs_[i])) {
       append_config_index_ = i;
       return true;
@@ -1873,6 +1894,11 @@ bool SourceBufferStream::UpdateVideoConfig(const VideoDecoderConfig& config,
   }
 
   return true;
+}
+
+void SourceBufferStream::ForceConfigChange() {
+  reuse_config_minimum_ =
+      !audio_configs_.empty() ? audio_configs_.size() : video_configs_.size();
 }
 
 void SourceBufferStream::CompleteConfigChange() {

@@ -75,8 +75,6 @@ std::string InvocationSourceToString(
       return "OmniboxEverywhereComposebox";
     case LensOverlayInvocationSource::kOmniboxPopupButton:
       return "OmniboxPopupButton";
-    case LensOverlayInvocationSource::kContextualCue:
-      return "ContextualCue";
     case LensOverlayInvocationSource::kSelectionSuggestion:
       return "SelectionSuggestion";
   }
@@ -523,7 +521,6 @@ void RecordTimeToFirstInteraction(
     case lens::LensOverlayInvocationSource::kCobrowseToolbarButton:
     case lens::LensOverlayInvocationSource::kCobrowsePinnedToolbarButton:
     case lens::LensOverlayInvocationSource::kAppBarAimButton:
-    case lens::LensOverlayInvocationSource::kContextualCue:
     case lens::LensOverlayInvocationSource::kAppMenuAskGoogle:
     case lens::LensOverlayInvocationSource::
         kContentAreaContextMenuPageAskGoogle:
@@ -676,29 +673,6 @@ void RecordTimeToScreenshot(base::TimeDelta duration) {
   base::UmaHistogramCustomTimes("Lens.Overlay.TimeToScreenshot", duration,
                                 /*min=*/base::Milliseconds(1),
                                 /*max=*/base::Minutes(10), /*buckets=*/50);
-}
-
-void RecordTimeToFetchBoundingBoxes(base::TimeDelta duration) {
-  // UMA unsliced TimeToFirstInteraction.
-  base::UmaHistogramCustomTimes("Lens.Overlay.TimeToFetchBoundingBoxes",
-                                duration,
-                                /*min=*/base::Milliseconds(1),
-                                /*max=*/base::Minutes(10), /*buckets=*/50);
-}
-
-void RecordTimeToFetchPdfPage(base::TimeDelta duration) {
-  // UMA unsliced TimeToFirstInteraction.
-  base::UmaHistogramCustomTimes("Lens.Overlay.TimeToFetchPdfPage", duration,
-                                /*min=*/base::Milliseconds(1),
-                                /*max=*/base::Minutes(10), /*buckets=*/50);
-}
-
-void RecordTimeToCheckPageContextEligibility(base::TimeDelta duration) {
-  // UMA unsliced TimeToFirstInteraction.
-  base::UmaHistogramCustomTimes(
-      "Lens.Overlay.TimeToCheckPageContextEligibility", duration,
-      /*min=*/base::Milliseconds(1),
-      /*max=*/base::Minutes(10), /*buckets=*/50);
 }
 
 void RecordTimeToCreateScreenshotBitmap(base::TimeDelta duration) {

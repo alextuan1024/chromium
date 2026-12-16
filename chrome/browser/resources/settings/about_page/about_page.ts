@@ -20,23 +20,36 @@ import 'chrome://resources/cr_elements/icons.html.js';
 import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from 'chrome://resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert} from 'chrome://resources/js/assert.js';
+// <if expr="not is_chromeos">
+import {assert, assertNotReachedCase} from 'chrome://resources/js/assert.js';
+// </if>
 // <if expr="_google_chrome">
 import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
 // </if>
+// <if expr="not is_chromeos">
 import {sanitizeInnerHtml} from 'chrome://resources/js/parse_html_subset.js';
-import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+// </if>
+import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import {loadTimeData} from '../i18n_setup.js';
-import {RelaunchMixinLit, RestartType} from '../relaunch_mixin_lit.js';
+// clang-format off
+// <if expr="not is_chromeos">
+import {RestartType} from '../relaunch_mixin_lit.js';
+// </if>
+// clang-format on
+import {RelaunchMixinLit} from '../relaunch_mixin_lit.js';
 import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
 
 import {getCss} from './about_page.css.js';
 import {getHtml} from './about_page.html.js';
-import type {AboutPageBrowserProxy, UpdateStatusChangedEvent} from './about_page_browser_proxy.js';
-import {AboutPageBrowserProxyImpl, UpdateStatus} from './about_page_browser_proxy.js';
+import type {AboutPageBrowserProxy} from './about_page_browser_proxy.js';
+import {AboutPageBrowserProxyImpl} from './about_page_browser_proxy.js';
 // clang-format off
+// <if expr="not is_chromeos">
+import type {UpdateStatusChangedEvent} from './about_page_browser_proxy.js';
+import {UpdateStatus} from './about_page_browser_proxy.js';
+// </if>
 // <if expr="_google_chrome and is_macosx">
 import type {PromoteUpdaterStatus} from './about_page_browser_proxy.js';
 // </if>
@@ -76,8 +89,6 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
 
   static override get properties() {
     return {
-      currentUpdateStatusEvent_: {type: Object},
-      isManaged_: {type: Boolean},
       managedByIcon_: {type: String},
 
       // <if expr="_google_chrome and is_macosx">
@@ -85,6 +96,7 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
       // </if>
 
       // <if expr="not is_chromeos">
+      currentUpdateStatusEvent_: {type: Object},
       obsoleteSystemInfo_: {type: Object},
       showUpdateStatus_: {type: Boolean},
       showButtonContainer_: {type: Boolean},
@@ -99,12 +111,7 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
     };
   }
 
-  private accessor currentUpdateStatusEvent_: UpdateStatusChangedEvent|null = {
-    message: '',
-    progress: 0,
-    status: UpdateStatus.DISABLED,
-  };
-  protected accessor isManaged_: boolean = loadTimeData.getBoolean('isManaged');
+  protected readonly isManaged_: boolean = loadTimeData.getBoolean('isManaged');
   protected accessor managedByIcon_: string =
       loadTimeData.getString('managedByIcon');
 
@@ -118,6 +125,11 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
   // </if>
 
   // <if expr="not is_chromeos">
+  private accessor currentUpdateStatusEvent_: UpdateStatusChangedEvent|null = {
+    message: '',
+    progress: 0,
+    status: UpdateStatus.DISABLED,
+  };
   protected accessor obsoleteSystemInfo_:
       {obsolete: boolean, endOfLine: boolean} = {
         obsolete: loadTimeData.getBoolean('aboutObsoleteNowOrSoon'),
@@ -132,8 +144,10 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
       loadTimeData.getString('settingsRefresh2026') !== '';
 
   // <if expr="_google_chrome">
-  protected accessor feedbackAllowedPref_:
+  private accessor feedbackAllowedPref_:
       chrome.settingsPrivate.PrefObject<boolean>|undefined;
+  private feedbackDisabledDialogEnabled_: boolean =
+      loadTimeData.getBoolean('feedbackDisabledDialogEnabled');
   // </if>
 
   private aboutBrowserProxy_: AboutPageBrowserProxy =
@@ -149,7 +163,9 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
     // </if>
 
     // <if expr="_google_chrome">
-    this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
+    if (!this.feedbackDisabledDialogEnabled_) {
+      this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
+    }
     // </if>
   }
 
@@ -274,7 +290,11 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
           });
         }
         return this.i18nAdvanced('aboutUpgradeUpdating');
-      default:
+      case UpdateStatus.DISABLED:
+      case UpdateStatus.DISABLED_BY_ADMIN:
+      case UpdateStatus.FAILED:
+      case UpdateStatus.FAILED_DOWNLOAD:
+      case UpdateStatus.FAILED_HTTP:
         let result = '';
         const message = this.currentUpdateStatusEvent_!.message;
         if (message) {
@@ -286,6 +306,8 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
         }
 
         return sanitizeInnerHtml(result, {tags: ['br', 'pre']});
+      default:
+        assertNotReachedCase(this.currentUpdateStatusEvent_!.status);
     }
   }
 
@@ -304,8 +326,15 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
       case UpdateStatus.UPDATED:
       case UpdateStatus.NEARLY_UPDATED:
         return 'cr:check-circle';
-      default:
+      case UpdateStatus.CHECKING:
+      case UpdateStatus.DISABLED:
+      case UpdateStatus.FAILED_DOWNLOAD:
+      case UpdateStatus.FAILED_HTTP:
+      case UpdateStatus.NEED_PERMISSION_TO_UPDATE:
+      case UpdateStatus.UPDATING:
         return '';
+      default:
+        assertNotReachedCase(this.currentUpdateStatusEvent_!.status);
     }
   }
 
@@ -321,8 +350,17 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
       case UpdateStatus.CHECKING:
       case UpdateStatus.UPDATING:
         return true;
-      default:
+      case UpdateStatus.DISABLED:
+      case UpdateStatus.DISABLED_BY_ADMIN:
+      case UpdateStatus.FAILED:
+      case UpdateStatus.FAILED_DOWNLOAD:
+      case UpdateStatus.FAILED_HTTP:
+      case UpdateStatus.NEARLY_UPDATED:
+      case UpdateStatus.NEED_PERMISSION_TO_UPDATE:
+      case UpdateStatus.UPDATED:
         return false;
+      default:
+        assertNotReachedCase(this.currentUpdateStatusEvent_!.status);
     }
     // </if>
     // <if expr="is_chromeos">
@@ -330,9 +368,11 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
     // </if>
   }
 
+  // <if expr="not is_chromeos">
   private checkStatus_(status: UpdateStatus): boolean {
     return this.currentUpdateStatusEvent_!.status === status;
   }
+  // </if>
 
   protected onManagementPageClick_() {
     window.location.href = loadTimeData.getString('managementPageUrl');
@@ -355,6 +395,11 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
   }
 
   // <if expr="_google_chrome">
+  protected shouldShowReportIssue_(): boolean {
+    return this.feedbackDisabledDialogEnabled_ ||
+        Boolean(this.feedbackAllowedPref_?.value);
+  }
+
   protected onReportIssueClick_() {
     this.aboutBrowserProxy_.openFeedbackDialog();
   }

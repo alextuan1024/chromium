@@ -43,25 +43,11 @@ using DelegationType = HttpAuth::DelegationType;
 
 namespace {
 
-// On x86 macOS, Apple's gssapi.h wraps gss_OID_desc in `#pragma pack(2)`,
-// which places `elements` at a 4-byte-aligned address. A statically
-// initialized pointer that isn't 8-byte aligned can straddle a page boundary,
-// which Mach-O chained fixups can't represent. Pad the descriptor so that
-// `gss_OID_desc::elements` is 8-byte aligned on all platforms.
-struct alignas(8) PaddedOidDesc {
-  uint32_t padding;
-  gss_OID_desc desc;
-};
-static_assert(
-    (offsetof(PaddedOidDesc, desc) + offsetof(gss_OID_desc, elements)) % 8 ==
-    0);
-
 // Exported mechanism for GSSAPI. We always use SPNEGO:
 
 // iso.org.dod.internet.security.mechanism.snego (1.3.6.1.5.5.2)
 PaddedOidDesc CHROME_GSS_SPNEGO_MECH_OID_DESC_VAL = {
-    0,
-    {6, const_cast<char*>("\x2b\x06\x01\x05\x05\x02")}};
+    .desc = {6, const_cast<char*>("\x2b\x06\x01\x05\x05\x02")}};
 
 base::span<const uint8_t> GssBufferToSpan(const gss_buffer_desc& buffer) {
   if (!buffer.value) {
@@ -939,8 +925,7 @@ int HttpAuthGSSAPI::GenerateAuthToken(const AuthCredentials* credentials,
                           : nullptr;
   gss_buffer_desc output_token = GSS_C_EMPTY_BUFFER;
   ScopedBuffer scoped_output_token(&output_token, library_.get());
-  int rv = GetNextSecurityToken(spn, channel_bindings, &input_token,
-                                &output_token, net_log);
+  int rv = GetNextSecurityToken(spn, &input_token, &output_token, net_log);
   if (rv != OK)
     return rv;
 
@@ -1066,8 +1051,7 @@ base::DictValue InitSecContextErrorParams(GSSAPILibrary* library,
 
 }  // anonymous namespace
 
-int HttpAuthGSSAPI::GetNextSecurityToken(const std::string& spn,
-                                         const std::string& channel_bindings,
+int HttpAuthGSSAPI::GetNextSecurityToken(std::string_view spn,
                                          gss_buffer_t in_token,
                                          gss_buffer_t out_token,
                                          const NetLogWithSource& net_log) {
@@ -1076,24 +1060,24 @@ int HttpAuthGSSAPI::GetNextSecurityToken(const std::string& spn,
   // Even if the OID pointer is const, the inner |elements| pointer is still
   // non-const.
   //
-  // This is deliberately not static: a static gss_OID_desc would be statically
-  // initialized data with a 4-byte-aligned pointer on x86 macOS (see the
-  // comment on PaddedOidDesc), while a local is built on the stack by code.
-  gss_OID_desc kGSS_C_NT_HOSTBASED_SERVICE = {
-      10, const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x04")};
+  // Wrap in `PaddedOidDesc` because Clang lowers even a non-static
+  // `gss_OID_desc` aggregate initializer into `__DATA,__const` with a
+  // 4-byte-aligned `elements` pointer on x86 macOS.
+  PaddedOidDesc hostbased_service_oid = {
+      .desc = {10,
+               const_cast<char*>("\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x04")}};
 
-  // Create a name for the principal
-  // TODO(cbentzel): Just do this on the first pass?
-  std::string spn_principal = spn;
   gss_buffer_desc spn_buffer = GSS_C_EMPTY_BUFFER;
-  spn_buffer.value = const_cast<char*>(spn_principal.c_str());
-  spn_buffer.length = spn_principal.size() + 1;
+  spn_buffer.value = const_cast<char*>(spn.data());
+  // Per RFC 2744 Section 3.2.2, don't count a trailing NUL in length. Some
+  // implementations (e.g. macOS GSS.framework) keep all length bytes in the
+  // display name.
+  spn_buffer.length = spn.size();
   OM_uint32 minor_status = 0;
   gss_name_t principal_name = GSS_C_NO_NAME;
 
-  OM_uint32 major_status =
-      library_->import_name(&minor_status, &spn_buffer,
-                            &kGSS_C_NT_HOSTBASED_SERVICE, &principal_name);
+  OM_uint32 major_status = library_->import_name(
+      &minor_status, &spn_buffer, &hostbased_service_oid.desc, &principal_name);
   net_log.AddEvent(NetLogEventType::AUTH_LIBRARY_IMPORT_NAME, [&] {
     return ImportNameErrorParams(library_.get(), spn, major_status,
                                  minor_status);

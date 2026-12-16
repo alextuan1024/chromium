@@ -10,22 +10,24 @@
 #include <optional>
 
 #include "base/containers/flat_map.h"
-#include "base/functional/callback_forward.h"
+#include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
 #include "media/base/callback_registry.h"
 #include "media/base/cdm_context.h"
 #include "media/base/cdm_factory.h"
 #include "media/base/cdm_promise_adapter.h"
 #include "media/base/content_decryption_module.h"
+#include "media/base/media_export.h"
 #include "media/cdm/fuchsia/fuchsia_cdm_context.h"
 #include "media/cdm/fuchsia/fuchsia_decryptor.h"
 
 namespace media {
 
-class FuchsiaCdm : public ContentDecryptionModule,
-                   public CdmContext,
-                   public FuchsiaCdmContext {
+class MEDIA_EXPORT FuchsiaCdm : public ContentDecryptionModule,
+                                public CdmContext,
+                                public FuchsiaCdmContext {
  public:
-  struct SessionCallbacks {
+  struct MEDIA_EXPORT SessionCallbacks {
     SessionCallbacks();
     SessionCallbacks(SessionCallbacks&&);
 
@@ -88,6 +90,9 @@ class FuchsiaCdm : public ContentDecryptionModule,
 
   ~FuchsiaCdm() override;
 
+  void CreateDecryptorOnCdmThread(
+      fuchsia::media::drm::DecryptorParams params,
+      fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request);
   void OnProvisioned();
   void OnCreateSession(std::unique_ptr<CdmSession> session,
                        uint32_t promise_id,
@@ -100,8 +105,8 @@ class FuchsiaCdm : public ContentDecryptionModule,
       const std::string& session_id,
       uint32_t promise_id,
       std::optional<CdmPromise::Exception> exception);
-  void OnSessionLoaded(std::unique_ptr<CdmSession> session,
-                       uint32_t promise_id,
+  void OnSessionLoaded(uint32_t promise_id,
+                       const std::string& session_id,
                        bool loaded);
 
   void OnGenerateLicenseReleaseStatus(
@@ -109,9 +114,11 @@ class FuchsiaCdm : public ContentDecryptionModule,
       uint32_t promise_id,
       std::optional<CdmPromise::Exception> exception);
 
-  void OnNewKey();
+  void OnSessionKeysChange(const std::string& session_id,
+                           bool has_additional_usable_key,
+                           CdmKeysInfo keys_info);
+  void EraseSession(const std::string& session_id);
 
-  fuchsia::media::drm::ContentDecryptionModulePtr cdm_;
   ReadyCB ready_cb_;
   SessionCallbacks session_callbacks_;
 
@@ -126,8 +133,23 @@ class FuchsiaCdm : public ContentDecryptionModule,
   // CdmSession instances reference `session_callbacks_`, so they must be
   // deleted before the callbacks.
   base::flat_map<std::string, std::unique_ptr<CdmSession>> session_map_;
+  base::flat_map<uint32_t, std::unique_ptr<CdmSession>> pending_load_sessions_;
 
   CallbackRegistry<EventCB::RunType> event_callbacks_;
+
+  // Pending FIDL callbacks on `cdm_` may own `CdmSession` instances that
+  // reference `session_callbacks_`, so `cdm_` must be destroyed before
+  // `session_callbacks_`.
+  fuchsia::media::drm::ContentDecryptionModulePtr cdm_;
+
+  // Decoders call `CreateStreamDecryptor()` on the media thread, while `cdm_`
+  // is bound to the CDM thread.
+  base::RepeatingCallback<void(
+      fuchsia::media::drm::DecryptorParams,
+      fidl::InterfaceRequest<fuchsia::media::StreamProcessor>)>
+      create_decryptor_cb_;
+
+  base::WeakPtrFactory<FuchsiaCdm> weak_factory_{this};
 };
 
 }  // namespace media

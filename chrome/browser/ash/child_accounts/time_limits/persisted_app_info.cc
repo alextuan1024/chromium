@@ -4,8 +4,12 @@
 
 #include "chrome/browser/ash/child_accounts/time_limits/persisted_app_info.h"
 
+#include <optional>
+#include <string_view>
+
 #include "base/logging.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/types/expected_macros.h"
 #include "chrome/browser/ash/child_accounts/time_limits/app_time_policy_helpers.h"
 
 namespace ash::app_time {
@@ -23,22 +27,21 @@ constexpr char kActiveToKey[] = "active_to";
 
 std::optional<AppActivity::ActiveTime> AppActivityFromDict(
     const base::DictValue& dict) {
-  const std::string* active_from = dict.FindString(kActiveFromKey);
-  if (!active_from) {
-    VLOG(1) << "Invalid |active_from| entry in dictionary";
-    return std::nullopt;
-  }
+  ASSIGN_OR_RETURN(std::string_view active_from, dict.FindStr(kActiveFromKey),
+                   [] {
+                     VLOG(1) << "Invalid |active_from| entry in dictionary";
+                     return std::nullopt;
+                   });
 
-  const std::string* active_to = dict.FindString(kActiveToKey);
-  if (!active_to) {
+  ASSIGN_OR_RETURN(std::string_view active_to, dict.FindStr(kActiveToKey), [] {
     VLOG(1) << "Invalid |active_to| entry in dictionary.";
     return std::nullopt;
-  }
+  });
 
   int64_t active_from_microseconds;
   int64_t active_to_microseconds;
-  if (!base::StringToInt64(*active_from, &active_from_microseconds) ||
-      !base::StringToInt64(*active_to, &active_to_microseconds)) {
+  if (!base::StringToInt64(active_from, &active_from_microseconds) ||
+      !base::StringToInt64(active_to, &active_to_microseconds)) {
     return std::nullopt;
   }
 
@@ -46,6 +49,10 @@ std::optional<AppActivity::ActiveTime> AppActivityFromDict(
       base::Microseconds(active_from_microseconds));
   base::Time active_to_time = base::Time::FromDeltaSinceWindowsEpoch(
       base::Microseconds(active_to_microseconds));
+  if (active_to_time <= active_from_time) {
+    VLOG(1) << "Invalid active time range.";
+    return std::nullopt;
+  }
 
   return AppActivity::ActiveTime(active_from_time, active_to_time);
 }
@@ -111,15 +118,14 @@ std::optional<PersistedAppInfo> PersistedAppInfo::PersistedAppInfoFromDict(
     return std::nullopt;
   }
 
-  const std::string* running_active_time =
-      dict->FindString(kRunningActiveTimeKey);
-  if (!running_active_time) {
-    VLOG(1) << "Invalid running active time.";
-    return std::nullopt;
-  }
+  ASSIGN_OR_RETURN(std::string_view running_active_time,
+                   dict->FindStr(kRunningActiveTimeKey), [] {
+                     VLOG(1) << "Invalid running active time.";
+                     return std::nullopt;
+                   });
 
   int64_t running_active_time_int;
-  if (!base::StringToInt64(*running_active_time, &running_active_time_int)) {
+  if (!base::StringToInt64(running_active_time, &running_active_time_int)) {
     VLOG(1) << "Invalid running active time.";
     return std::nullopt;
   }
@@ -242,15 +248,16 @@ void PersistedAppInfo::UpdateAppActivityPreference(
   // If the last entry in |list| can be merged with the first entry in
   // |active_times_| merge them.
   base::ListValue& list_view = *list;
-  if (list_view.size() > 0) {
-    base::Value& mergeable_entry = list_view[list_view.size() - 1];
-    CHECK(mergeable_entry.is_dict());
+  if (list_view.size() > 0 && list_view.back().is_dict()) {
+    base::Value& mergeable_entry = list_view.back();
     std::optional<AppActivity::ActiveTime> active_time =
         AppActivityFromDict(mergeable_entry.GetDict());
-    CHECK(active_time.has_value());
 
-    std::optional<AppActivity::ActiveTime> merged =
-        AppActivity::ActiveTime::Merge(active_time.value(), active_times_[0]);
+    std::optional<AppActivity::ActiveTime> merged;
+    if (active_time.has_value()) {
+      merged =
+          AppActivity::ActiveTime::Merge(active_time.value(), active_times_[0]);
+    }
     if (merged.has_value()) {
       mergeable_entry = base::Value(AppActivityToDict(merged.value()));
       start_index = 1;

@@ -7,6 +7,7 @@
 #import <string>
 
 #import "base/apple/foundation_util.h"
+#import "base/check.h"
 #import "base/feature_list.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/numerics/safe_conversions.h"
@@ -22,6 +23,7 @@
 #import "components/grit/components_scaled_resources.h"
 #import "components/strings/grit/components_strings.h"
 #import "ios/chrome/browser/autofill/model/message/autofill_legal_message_line.h"
+#import "ios/chrome/browser/autofill/public/scan_card_metrics.h"
 #import "ios/chrome/browser/autofill/scan_save_and_fill/ui/scan_card_expiration_date_formatter.h"
 #import "ios/chrome/browser/autofill/ui_bundled/autofill_credit_card_ui_type.h"
 #import "ios/chrome/browser/autofill/ui_bundled/bottom_sheet/save_card_bottom_sheet_delegate.h"
@@ -344,7 +346,7 @@ NSString* ScannedExpirationMonthForDisplay(NSString* month) {
   if (_actionLogged) {
     return;
   }
-  base::UmaHistogramEnumeration("IOS.ScanCardOfferToSave", action);
+  base::UmaHistogramEnumeration(kScanCardOfferToSaveHistogram, action);
 
   if (action == ScanCardOfferToSaveAction::kAccept) {
     if (_scannedCardNumber.length > 0) {
@@ -406,6 +408,9 @@ NSString* ScannedExpirationMonthForDisplay(NSString* month) {
   _scannedCardNumber = cardNumber;
   _scannedExpirationMonth = displayMonth;
   _scannedExpirationYear = expirationYear;
+  [self.mutator didScanCardNumber:_scannedCardNumber
+                  expirationMonth:_scannedExpirationMonth
+                   expirationYear:_scannedExpirationYear];
 
   _cardNumber = cardNumber;
   if (expirationMonth.length > 0 && expirationYear.length > 0) {
@@ -414,10 +419,8 @@ NSString* ScannedExpirationMonthForDisplay(NSString* month) {
                                    expirationYear];
   }
 
-  std::string appLocale(GetApplicationContext()
-                            ->GetApplicationLocaleStorage()
-                            ->GetTag()
-                            .tag_string());
+  const base::i18n::LanguageTag& appLocale =
+      GetApplicationContext()->GetApplicationLocaleStorage()->GetTag();
 
   base::UmaHistogramBoolean(
       "IOS.ScanCardOfferToSave.ValidNumber",
@@ -490,6 +493,29 @@ NSString* ScannedExpirationMonthForDisplay(NSString* month) {
 
 - (void)setSaveButtonEnabled:(BOOL)enabled {
   _saveButton.enabled = enabled;
+}
+
+- (void)restoreCardNumber:(NSString*)cardNumber
+            expirationDate:(NSString*)expirationDate
+            cardholderName:(NSString*)cardholderName
+                       CVC:(NSString*)CVC
+                  nickname:(NSString*)nickname
+         scannedCardNumber:(NSString*)scannedCardNumber
+    scannedExpirationMonth:(NSString*)scannedExpirationMonth
+     scannedExpirationYear:(NSString*)scannedExpirationYear {
+  CHECK(!self.viewLoaded);
+  _cardNumber = [cardNumber copy];
+  _expirationDate = [expirationDate copy];
+  _cardholderName = [cardholderName copy];
+  _cardCVC = [CVC copy];
+  _nickname = [nickname copy];
+  _scannedCardNumber = [scannedCardNumber copy];
+  _scannedExpirationMonth = [scannedExpirationMonth copy];
+  _scannedExpirationYear = [scannedExpirationYear copy];
+}
+
+- (void)skipOfferResultLogging {
+  _actionLogged = YES;
 }
 
 - (void)setCardNameAndLastFourDigits:(NSString*)cardNameAndLastFourDigits

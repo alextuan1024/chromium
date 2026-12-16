@@ -46,7 +46,6 @@ import org.chromium.chrome.browser.tabmodel.IncognitoTabModelObserver;
 import org.chromium.chrome.browser.tabmodel.SupportedProfileType;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
-import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTask.NativeBrowserWindowInterface;
 import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTaskFeature.InitInfo;
 import org.chromium.chrome.browser.ui.browser_window.PendingActionManager.PendingAction;
 import org.chromium.chrome.browser.ui.browser_window.WindowStateManager.WindowState;
@@ -435,8 +434,7 @@ final class ChromeAndroidTaskImpl
                                     .mActivityScopedObjects
                                     .mActivityWindowAndroid);
             mInternalActivityScopedObjects.addBrowserWindow(browserWindow);
-            long ptr = browserWindow.getOrCreateLegacyNativePtr();
-            incognitoModel.associateWithBrowserWindow(ptr);
+            incognitoModel.associateWithBrowserWindow(browserWindow.getOrCreateNativePtr());
             mChromeAndroidTaskImpl.mAndroidBrowserWindowObserverNotifier.notifyBrowserWindowAdded(
                     browserWindow);
             mChromeAndroidTaskImpl.mAndroidBrowserWindowObserverNotifier.updateActiveBrowserWindow(
@@ -1474,7 +1472,7 @@ final class ChromeAndroidTaskImpl
             }
 
             // Associate the new AndroidBrowserWindow with TabModel.
-            tabModel.associateWithBrowserWindow(newBrowserWindow.getOrCreateLegacyNativePtr());
+            tabModel.associateWithBrowserWindow(newBrowserWindow.getOrCreateNativePtr());
 
             // Create a new InternalActivityScopedObjects instance, and
             // add it to the top of the deque.
@@ -1507,7 +1505,7 @@ final class ChromeAndroidTaskImpl
                                         activityWindowAndroid);
                         internalActivityScopedObjects.addBrowserWindow(regularBrowserWindow);
                         regularModel.associateWithBrowserWindow(
-                                regularBrowserWindow.getOrCreateLegacyNativePtr());
+                                regularBrowserWindow.getOrCreateNativePtr());
                         mAndroidBrowserWindowObserverNotifier.notifyBrowserWindowAdded(
                                 regularBrowserWindow);
                     }
@@ -1564,6 +1562,10 @@ final class ChromeAndroidTaskImpl
                 .getCurrentTabModelSupplier()
                 .addSyncObserverAndPostIfNonNull(mOnTabModelSelectedCallback);
         onTabModelSelected(tabModelSelector.getCurrentModel());
+
+        // Track window focus and top-resumed state for metrics.
+        TopActivityFocusAndTopResumedMonitorCollection.getInstance()
+                .startMonitoring(topActivityScopedObjects, lifecycleDispatcher);
     }
 
     private void unregisterListenersForTopActivity() {
@@ -1576,6 +1578,8 @@ final class ChromeAndroidTaskImpl
 
         // Unregister Activity LifecycleObservers.
         getActivityLifecycleDispatcher(topActivityWindowAndroid).unregister(this);
+        TopActivityFocusAndTopResumedMonitorCollection.getInstance()
+                .stopMonitoring(topActivityWindowAndroid);
 
         // Unregister OnLayoutChangeListener for the decor View.
         var window = getActivity(topActivityWindowAndroid).getWindow();

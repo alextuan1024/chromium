@@ -19,12 +19,14 @@
 #import "ios/chrome/browser/ai_prototyping/ttc/model/ttc_keyed_service_factory.h"
 #import "ios/chrome/browser/ai_prototyping/ttc/model/ttc_session_controller.h"
 #import "ios/chrome/browser/ai_prototyping/ttc/model/ttc_states.h"
+#import "ios/chrome/browser/intelligence/actor/model/actor_service_factory.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/web/public/test/web_task_environment.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/platform_test.h"
+#import "ui/base/device_form_factor.h"
 
 // Test fixture for `TTCKeyedService` and `TTCKeyedServiceFactory`.
 class TTCKeyedServiceTest : public PlatformTest {
@@ -44,16 +46,20 @@ class TTCKeyedServiceTest : public PlatformTest {
 
   void InitProfile(bool enable_ttc) {
     profile_.reset();
+    TestProfileIOS::Builder builder;
     if (enable_ttc) {
       scoped_feature_list_.Reset();
       scoped_feature_list_.InitWithFeatures(
           {kTTCEnabled, kPageActionMenu, kActorTools, kGeminiActor}, {});
       TTCKeyedServiceFactory::GetInstance();
+      builder.AddTestingFactory(
+          actor::ActorServiceFactory::GetInstance(),
+          actor::ActorServiceFactory::GetDefaultFactory());
     } else {
       scoped_feature_list_.Reset();
       scoped_feature_list_.InitAndDisableFeature(kTTCEnabled);
     }
-    profile_ = TestProfileIOS::Builder().Build();
+    profile_ = std::move(builder).Build();
   }
 
  protected:
@@ -260,6 +266,13 @@ TEST_F(TTCKeyedServiceTest,
 // Tests that `StartSession` wires a `TtcActuationHandler` into the active
 // `TtcSessionController`.
 TEST_F(TTCKeyedServiceTest, TestStartSessionWiresActuationHandler) {
+  const bool is_unsupported_form_factor =
+      ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET ||
+      IsDuoDevice();
+  if (is_unsupported_form_factor) {
+    GTEST_SKIP() << "Requires a non-Duo iPhone simulator.";
+  }
+
   TTCKeyedService* service =
       TTCKeyedServiceFactory::GetForProfile(profile_.get());
   ASSERT_NE(service, nullptr);

@@ -18,7 +18,6 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -28,6 +27,8 @@ import static org.mockito.Mockito.when;
 
 import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.ui.test.util.MockitoHelper.clearInvocations;
+import static org.chromium.ui.test.util.MockitoHelper.doRunnable;
+import static org.chromium.ui.test.util.MockitoHelper.runWithValue;
 
 import android.Manifest;
 import android.app.Activity;
@@ -62,6 +63,7 @@ import org.robolectric.shadows.ShadowLooper;
 import org.chromium.base.Callback;
 import org.chromium.base.FeatureOverrides;
 import org.chromium.base.Promise;
+import org.chromium.base.TimeUtils;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
@@ -75,6 +77,7 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.omnibox.FulfillmentMode;
 import org.chromium.chrome.browser.omnibox.FuseboxSessionState;
 import org.chromium.chrome.browser.omnibox.R;
 import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.FuseboxLayoutMode;
@@ -82,6 +85,7 @@ import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.FuseboxState;
 import org.chromium.chrome.browser.omnibox.fusebox.Fusebox.PopupState;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxAttachmentRecyclerViewAdapter.FuseboxAttachmentType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AiModeActivationSource;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AttachmentsPopupSource;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.DrivePermissionDeniedReason;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.MobileFuseboxPickerAttachmentType;
@@ -91,7 +95,6 @@ import org.chromium.chrome.browser.omnibox.fusebox.FuseboxProperties.AnchoringMo
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxProperties.BackgroundStyle;
 import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
 import org.chromium.chrome.browser.omnibox.suggestions.AutocompleteController;
-import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileResolver;
 import org.chromium.chrome.browser.profiles.ProfileResolverJni;
@@ -133,8 +136,7 @@ import org.chromium.components.omnibox.OmniboxFocusReason;
 import org.chromium.components.omnibox.SectionConfigProto.SectionConfig;
 import org.chromium.components.omnibox.ToolConfigProto.ToolConfig;
 import org.chromium.components.omnibox.ToolModeProtoIntDef.ToolMode;
-import org.chromium.components.prefs.PrefService;
-import org.chromium.components.user_prefs.UserPrefs;
+import org.chromium.components.omnibox.ToolModeUtils;
 import org.chromium.content_public.browser.RenderWidgetHostView;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.MimeTypeUtils;
@@ -160,6 +162,14 @@ import java.util.function.Function;
 public class FuseboxMediatorUnitTest {
     private static final String HISTOGRAM_PICKER_OUTCOME_TABS =
             FuseboxMetrics.getPickerOutcomeHistogram(MobileFuseboxPickerAttachmentType.TABS);
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED =
+            FuseboxMetrics.ATTACHMENTS_POPUP_ITEM_SELECTED_HISTOGRAM;
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON =
+            FuseboxMetrics.getAttachmentsPopupItemSelectedHistogram(
+                    AttachmentsPopupSource.NTP_PLUS_BUTTON);
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON =
+            FuseboxMetrics.getAttachmentsPopupItemSelectedHistogram(
+                    AttachmentsPopupSource.OMNIBOX_PLUS_BUTTON);
     private static final String ITEM_PICKER_ERROR_MESSAGE = "error message";
     private static final String SERVER_SUBTEXT = "Server subtext";
     private static final Bitmap BITMAP = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
@@ -299,7 +309,6 @@ public class FuseboxMediatorUnitTest {
     @Mock private TabLoadingService mTabLoadingService;
     @Mock private SimpleRecyclerViewAdapter mMockAdapter;
     @Mock private Callback<Integer> mPopupStateObserver;
-    @Mock private PrefService mPrefService;
 
     @Captor private ArgumentCaptor<Intent> mIntentCaptor;
     @Captor private ArgumentCaptor<WindowAndroid.IntentCallback> mIntentCallbackCaptor;
@@ -327,6 +336,11 @@ public class FuseboxMediatorUnitTest {
             ObservableSuppliers.createNonNull(false);
     private final SettableNonNullObservableSupplier<Boolean> mUrlTextWrappingSupplier =
             ObservableSuppliers.createNonNull(false);
+    private final SettableNonNullObservableSupplier<@FulfillmentMode Integer>
+            mFulfillmentModeSupplier = ObservableSuppliers.createNonNull(FulfillmentMode.SRP);
+    private final Callback<@AutocompleteRequestType Integer> mSessionFulfillmentSyncObserver =
+            type -> updateTestFulfillmentMode(type);
+    private boolean mIsFuseboxGuidedTourModeActive;
     private final AutocompleteInput mInput = new AutocompleteInput();
 
     @Before
@@ -342,7 +356,6 @@ public class FuseboxMediatorUnitTest {
                 .when(mProfileResolverNatives.tokenizeProfileToBytes(any()))
                 .thenReturn(new byte[] {1, 2, 3});
         TrackerFactory.setTrackerForTests(mTracker);
-        UserPrefs.setPrefServiceForTesting(mPrefService);
 
         mContext =
                 new ContextThemeWrapper(
@@ -370,7 +383,7 @@ public class FuseboxMediatorUnitTest {
                 .doAnswer(i -> new ArrayList<>(mTabMap.values()).get(i.getArgument(0)))
                 .when(mTabModel)
                 .getTabAt(anyInt());
-        lenient().doAnswer(i -> mTabMap.size()).when(mTabModel).getCount();
+        lenient().doAnswer(_ -> mTabMap.size()).when(mTabModel).getCount();
         lenient()
                 .doAnswer(i -> mTabMap.get(i.getArgument(0)))
                 .when(mTabModelSelector)
@@ -380,13 +393,16 @@ public class FuseboxMediatorUnitTest {
 
         lenient().doReturn(mAutocompleteController).when(mSession).getAutocompleteController();
         lenient().doReturn(mProfile).when(mSession).getProfile();
-        lenient().doAnswer(i -> mInput).when(mSession).getAutocompleteInput();
+        lenient().doReturn(mInput).when(mSession).getAutocompleteInput();
         lenient()
                 .doReturn(mComposeboxQueryControllerBridge)
                 .when(mSession)
                 .getComposeboxQueryControllerBridge();
-        lenient().doAnswer(i -> mAttachments).when(mSession).getFuseboxAttachmentModelList();
-        lenient().doAnswer(i -> new FuseboxMetrics()).when(mSession).getMetrics();
+        lenient().doReturn(mAttachments).when(mSession).getFuseboxAttachmentModelList();
+        lenient().doAnswer(_ -> new FuseboxMetrics()).when(mSession).getMetrics();
+        lenient().doReturn(mFulfillmentModeSupplier).when(mSession).getFulfillmentModeSupplier();
+        mInput.getRequestTypeSupplier()
+                .addSyncObserverAndCallIfNonNull(mSessionFulfillmentSyncObserver);
         lenient()
                 .when(mComposeboxQueryControllerBridge.addTabContext(any(), anyBoolean()))
                 .thenAnswer(i -> "token-" + ((Tab) i.getArgument(0)).getId());
@@ -450,7 +466,30 @@ public class FuseboxMediatorUnitTest {
                         mBackPressManager,
                         mOnInteractionCompletedCallback,
                         mHasAttachmentsSupplier,
-                        mUrlTextWrappingSupplier);
+                        mUrlTextWrappingSupplier,
+                        () -> mIsFuseboxGuidedTourModeActive);
+    }
+
+    /**
+     * Configures the popup to use a collapsible "More options" accordion, placing AI Mode either
+     * outside (pinned above) or inside the accordion section (via scrollable carousel).
+     */
+    private void setUpAccordionPopup(boolean aiModePinnedAbove) {
+        OmniboxFeatures.setUseScrollableCarouselForTesting(!aiModePinnedAbove);
+        OmniboxFeatures.setShowBottomSheetPopupForTesting(true);
+        OmniboxFeatures.setUseAccordionForTesting(true);
+        recreateMediator();
+    }
+
+    private boolean isAiModeHighlighted() {
+        for (PopupButtonData data :
+                mModel.get(FuseboxProperties.POPUP_PINNED_TOOL_BUTTON_DATA_LIST)) {
+            if (data.protoId == ToolMode.TOOL_MODE_UNSPECIFIED) return data.highlighted;
+        }
+        for (PopupButtonData data : mModel.get(FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST)) {
+            if (data.protoId == ToolMode.TOOL_MODE_UNSPECIFIED) return data.highlighted;
+        }
+        throw new IllegalArgumentException("AI Mode tool button not found");
     }
 
     private static HistogramWatcher expectTabPickerOutcome(
@@ -499,16 +538,21 @@ public class FuseboxMediatorUnitTest {
         mMediator.beginInput(mSession);
     }
 
-    private void clickToolButton(int protoId) {
-        List<PopupButtonData> toolButtons =
-                mModel.get(FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST);
-        for (PopupButtonData data : toolButtons) {
-            if (data.protoId == protoId) {
-                data.onClicked.run();
-                return;
-            }
-        }
-        throw new IllegalArgumentException("Tool button not found for protoId: " + protoId);
+    private void setUpSearchInput(
+            @FuseboxLayoutMode int layoutMode, @DisplayState int displayState) {
+        mModel.set(FuseboxProperties.FUSEBOX_LAYOUT_MODE, layoutMode);
+        mInput.setRequestType(AutocompleteRequestType.SEARCH);
+        mInput.setDisplayState(displayState);
+        recreateMediator();
+    }
+
+    private void recreateMobileMediator() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(false);
+        recreateMediator();
+    }
+
+    private void clickToolButton(@ToolMode int protoId) {
+        getToolButton(protoId).onClicked.run();
     }
 
     private boolean isToolVisible(int protoId) {
@@ -530,6 +574,38 @@ public class FuseboxMediatorUnitTest {
         for (PopupButtonData data : toolButtons) {
             if (data.protoId == protoId) {
                 return data.enabled;
+            }
+        }
+        return false;
+    }
+
+    private void updateTestFulfillmentMode(@AutocompleteRequestType int type) {
+        if (!ToolModeUtils.isAimRequest(type)) {
+            mFulfillmentModeSupplier.set(FulfillmentMode.SRP);
+        } else if (!OmniboxFeatures.isDynamicAimFulfillmentEnabled()) {
+            mFulfillmentModeSupplier.set(FulfillmentMode.AIM);
+        }
+    }
+
+    private PopupButtonData getToolButton(@ToolMode int protoId) {
+        for (PopupButtonData data :
+                mModel.get(FuseboxProperties.POPUP_PINNED_TOOL_BUTTON_DATA_LIST)) {
+            if (data.protoId == protoId) {
+                return data;
+            }
+        }
+        for (PopupButtonData data : mModel.get(FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST)) {
+            if (data.protoId == protoId) {
+                return data;
+            }
+        }
+        throw new IllegalArgumentException("Tool button not found for protoId: " + protoId);
+    }
+
+    private boolean hasSelectedModelButton() {
+        for (PopupButtonData data : mModel.get(FuseboxProperties.POPUP_MODEL_BUTTON_DATA_LIST)) {
+            if (data.selected) {
+                return true;
             }
         }
         return false;
@@ -568,10 +644,8 @@ public class FuseboxMediatorUnitTest {
                         .addFile(eq(title), any(), any());
                 attachment =
                         FuseboxAttachment.forFile(
-                                null,
                                 title,
                                 "image/",
-                                new byte[0],
                                 SystemClock.elapsedRealtime(),
                                 FuseboxAttachmentButtonType.FILES);
             }
@@ -584,7 +658,6 @@ public class FuseboxMediatorUnitTest {
                                 /* thumbnail= */ null,
                                 title,
                                 "image/",
-                                new byte[0],
                                 SystemClock.elapsedRealtime(),
                                 FuseboxAttachmentButtonType.CAMERA);
             }
@@ -596,7 +669,6 @@ public class FuseboxMediatorUnitTest {
                         FuseboxAttachment.forImageNoThumbnail(
                                 title,
                                 "image/",
-                                new byte[0],
                                 SystemClock.elapsedRealtime(),
                                 FuseboxAttachmentButtonType.CAMERA);
             }
@@ -606,17 +678,19 @@ public class FuseboxMediatorUnitTest {
                         .addFile(eq(title), any(), any());
                 attachment =
                         FuseboxAttachment.forPdf(
-                                /* thumbnail= */ null,
                                 title,
                                 "application/pdf",
-                                new byte[0],
                                 SystemClock.elapsedRealtime(),
                                 FuseboxAttachmentButtonType.FILES);
             }
             default -> throw new UnsupportedOperationException();
         }
 
-        mMediator.uploadAndAddAttachment(attachment);
+        if (attachmentType == FuseboxAttachmentType.ATTACHMENT_TAB) {
+            mMediator.uploadAndAddAttachment(attachment);
+        } else {
+            mMediator.uploadAndAddFile(attachment, new byte[0]);
+        }
         RobolectricUtil.runAllBackgroundAndUi();
         assertTrue(mHasAttachmentsSupplier.get());
         return attachment;
@@ -651,21 +725,18 @@ public class FuseboxMediatorUnitTest {
     }
 
     private void setDriveConsentStatus(@DisclaimerStatus int status) {
-        doAnswer(
-                        invocation -> {
-                            Callback<Integer> callback = invocation.getArgument(1);
-                            callback.onResult(status);
-                            return null;
-                        })
+        runWithValue(/* index= */ 1, status)
                 .when(mDriveDisclaimerBridgeNatives)
                 .checkConsentStatus(any(), any());
     }
 
     private void recreateMediatorWithDriveAndPdfAllowed() {
-        doReturn(true).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
         recreateMediator();
         setInputState(
-                new InputStateBuilder().withAllowedInputTypes(InputType.INPUT_TYPE_DRIVE).build());
+                new InputStateBuilder()
+                        .withAllowedInputTypes(
+                                InputType.INPUT_TYPE_LENS_FILE, InputType.INPUT_TYPE_DRIVE)
+                        .build());
     }
 
     private static InputTypeConfig createLabelConfig(@InputSource int source, String label) {
@@ -675,7 +746,8 @@ public class FuseboxMediatorUnitTest {
     private void setCustomAttachmentLabelsInputState() {
         setInputState(
                 new InputStateBuilder()
-                        .withAllowedInputTypes(InputType.INPUT_TYPE_DRIVE)
+                        .withAllowedInputTypes(
+                                InputType.INPUT_TYPE_LENS_FILE, InputType.INPUT_TYPE_DRIVE)
                         .withInputTypeConfigs(
                                 createLabelConfig(InputSource.INPUT_SOURCE_CAMERA, "Snap photo"),
                                 createLabelConfig(InputSource.INPUT_SOURCE_GALLERY, "Photos"),
@@ -760,33 +832,30 @@ public class FuseboxMediatorUnitTest {
                         mMediator.onPopupDismissed();
                     }
                 });
-        doAnswer(
-                        i -> {
-                            mMediator.endInput();
-                            return null;
-                        })
+        doRunnable(() -> mMediator.endInput())
                 .when(mOnInteractionCompletedCallback)
                 .onResult(anyBoolean());
     }
 
     @Test
     public void testDestroy() {
-        mAttachments = mFuseboxAttachmentModelList;
+        mInput.getRequestTypeSupplier().removeObserver(mSessionFulfillmentSyncObserver);
+        doReturn(mFuseboxAttachmentModelList).when(mSession).getFuseboxAttachmentModelList();
         recreateMediator();
 
         assertTrue(mInput.getRequestTypeSupplier().hasObservers());
-        verify(mAttachments).addObserver(any());
+        verify(mFuseboxAttachmentModelList).addObserver(any());
 
         mMediator.destroy();
 
         assertFalse(mInput.getRequestTypeSupplier().hasObservers());
-        verify(mAttachments).removeObserver(any());
+        verify(mFuseboxAttachmentModelList).removeObserver(any());
     }
 
     @Test
     public void endInput_destroysPreviousAdapter() {
         when(mFuseboxAttachmentModelList.createAdapter(any())).thenReturn(mMockAdapter);
-        mAttachments = mFuseboxAttachmentModelList;
+        doReturn(mFuseboxAttachmentModelList).when(mSession).getFuseboxAttachmentModelList();
         recreateMediator();
         assertEquals(mMockAdapter, mModel.get(FuseboxProperties.ADAPTER));
 
@@ -939,6 +1008,62 @@ public class FuseboxMediatorUnitTest {
         mUrlTextWrappingSupplier.set(true);
 
         assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void updateFuseboxState_dynamicAim_popoverSearch_followsPopoverVisibility() {
+        setUpSearchInput(FuseboxLayoutMode.SUGGESTIONS_POPOVER, DisplayState.WEBSITE);
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+
+        mInput.setDisplayState(DisplayState.DRAFTING);
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+
+        mInput.setDisplayState(DisplayState.SUGGESTIONS);
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertTrue(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+
+        mInput.setDisplayState(DisplayState.DRAFTING);
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+
+        mInput.setDisplayState(DisplayState.DRAFTING_NO_FOCUS);
+        assertEquals(FuseboxState.DISABLED, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+    }
+
+    @Test
+    @DisableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void updateFuseboxState_dynamicAimDisabled_popoverSuggestions_search_hidesPlusButton() {
+        setUpSearchInput(FuseboxLayoutMode.SUGGESTIONS_POPOVER, DisplayState.SUGGESTIONS);
+
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void updateFuseboxState_dynamicAim_toolbarSuggestions_search_hidesPlusButton() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(/* isDesktopPlatform= */ false);
+        setUpSearchInput(FuseboxLayoutMode.TOOLBAR, DisplayState.SUGGESTIONS);
+
+        assertEquals(FuseboxState.COMPACT, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.PLUS_BUTTON_VISIBLE));
+        assertEquals(
+                AnchoringMode.TOOLBAR_SINGLE_LINE, mModel.get(FuseboxProperties.ANCHORING_MODE));
     }
 
     @Test
@@ -1212,9 +1337,10 @@ public class FuseboxMediatorUnitTest {
     public void ntpPlusButtonTap_recordsPopupShownMetricsAndIphEvent() {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.GALLERY)
                         .allowExtraRecordsForHistogramsAbove()
                         .build();
@@ -1231,8 +1357,10 @@ public class FuseboxMediatorUnitTest {
     public void plusButtonToggle_recordsShownOnceAndHiddenOnce() {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", false)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, false)
                         .build();
 
         mMediator.onPlusButtonClicked();
@@ -1305,7 +1433,7 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void handleHidePopup_popupShowing_hidesAndReturnsTrue() {
-        mModel.set(FuseboxProperties.POPUP_STATE, PopupState.FLOATING);
+        mMediator.onPlusButtonClicked();
 
         assertTrue(mMediator.handleHidePopup());
         assertEquals(PopupState.HIDDEN, (int) mModel.get(FuseboxProperties.POPUP_STATE));
@@ -1321,7 +1449,7 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void testOnPopupDismissed_noItemSelected_notifiesInteractionCompletedFalse() {
-        mModel.set(FuseboxProperties.POPUP_STATE, PopupState.FLOATING);
+        mMediator.onPlusButtonClicked();
         mMediator.onPopupDismissed();
 
         assertEquals(PopupState.HIDDEN, mModel.get(FuseboxProperties.POPUP_STATE));
@@ -1363,7 +1491,8 @@ public class FuseboxMediatorUnitTest {
         endInputWhenPopupDismissed();
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", false)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, false)
                         .build();
 
         // Toolbar plus button tapped while the NTP plus menu is open.
@@ -1444,8 +1573,11 @@ public class FuseboxMediatorUnitTest {
     @Test
     public void popupItemSelectedMetric_closedWithoutSelection_recordsFalse() {
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", false);
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, false)
+                        .build();
 
         // Opens the popup.
         mMediator.onPlusButtonClicked();
@@ -1462,8 +1594,11 @@ public class FuseboxMediatorUnitTest {
         mMediator.onPlusButtonClicked();
 
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", true);
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, true)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, true)
+                        .build();
         mModel.get(FuseboxProperties.POPUP_ATTACH_CAMERA_CLICKED).run();
 
         histogramWatcher.assertExpected();
@@ -1476,8 +1611,11 @@ public class FuseboxMediatorUnitTest {
         mMediator.onPlusButtonClicked();
 
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", false);
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, false)
+                        .build();
         mModel.get(FuseboxProperties.POPUP_MORE_OPTIONS_CLICKED).run();
         assertEquals(BackPressResult.SUCCESS, mMediator.handleBackPress());
 
@@ -1489,10 +1627,12 @@ public class FuseboxMediatorUnitTest {
         doReturn(true).when(mWindowAndroid).hasPermission(any());
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, true)
                         .expectBooleanRecord(
-                                "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", true)
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, true)
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
                         .expectBooleanRecord(
-                                "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", false)
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, false)
                         .build();
 
         // First open: select an item.
@@ -1504,6 +1644,42 @@ public class FuseboxMediatorUnitTest {
 
         histogramWatcher.assertExpected();
         assertFalse(mMediator.wasPopupItemSelected());
+    }
+
+    @Test
+    public void popupItemSelectedMetric_ntpFocus_omniboxPlusButtonTap_recordsOmniboxSlice() {
+        mInput.setFocusReason(OmniboxFocusReason.FAKE_BOX_TAP);
+        recreateMediator();
+        mMediator.onPlusButtonClicked();
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, false)
+                        .expectNoRecords(HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON)
+                        .build();
+
+        // Dismiss popup.
+        mMediator.onPlusButtonClicked();
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void popupItemSelectedMetric_ntpPlusButtonTap_recordsNtpPlusButtonSlice() {
+        mInput.setFocusReason(OmniboxFocusReason.FAKE_BOX_PLUS_BUTTON_TAP);
+        recreateMediator();
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON, false)
+                        .expectNoRecords(HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON)
+                        .build();
+
+        // Dismiss popup.
+        mMediator.endInput();
+
+        histogramWatcher.assertExpected();
     }
 
     @Test
@@ -1647,13 +1823,11 @@ public class FuseboxMediatorUnitTest {
         byte[] byteArray = new byte[] {1, 2, 3};
         FuseboxAttachment attachment =
                 FuseboxAttachment.forFile(
-                        /* thumbnail= */ null,
                         "title",
                         "image",
-                        byteArray,
                         SystemClock.elapsedRealtime(),
                         FuseboxAttachmentButtonType.FILES);
-        mMediator.uploadAndAddAttachment(attachment);
+        mMediator.uploadAndAddFile(attachment, byteArray);
         assertTrue(mModel.get(FuseboxProperties.ATTACHMENTS_VISIBLE));
         assertTrue(mHasAttachmentsSupplier.get());
         verify(mComposeboxQueryControllerBridge).addFile("title", "image", byteArray);
@@ -1666,13 +1840,11 @@ public class FuseboxMediatorUnitTest {
         byte[] byteArray = new byte[] {1, 2, 3};
         FuseboxAttachment attachment =
                 FuseboxAttachment.forFile(
-                        /* thumbnail= */ null,
                         "title",
                         "image",
-                        byteArray,
                         SystemClock.elapsedRealtime(),
                         FuseboxAttachmentButtonType.FILES);
-        mMediator.uploadAndAddAttachment(attachment);
+        mMediator.uploadAndAddFile(attachment, byteArray);
         assertFalse(mModel.get(FuseboxProperties.ATTACHMENTS_VISIBLE));
         assertFalse(mHasAttachmentsSupplier.get());
     }
@@ -1775,16 +1947,20 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
-    public void onPlusButtonClicked_pdfUploadEligible_showsFileButton() {
-        doReturn(true).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
-        recreateMediator();
+    public void onPlusButtonClicked_fileInputAllowed_showsFileButton() {
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withAllowedInputTypes(InputType.INPUT_TYPE_LENS_FILE));
+        mMediator.onPlusButtonClicked();
         assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
     }
 
     @Test
-    public void onPlusButtonClicked_pdfUploadNotEligible_hidesFileButton() {
-        doReturn(false).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
-        recreateMediator();
+    public void onPlusButtonClicked_fileInputNotAllowed_hidesFileButton() {
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withAllowedInputTypes(InputType.INPUT_TYPE_LENS_IMAGE));
+        mMediator.onPlusButtonClicked();
         assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
     }
 
@@ -2243,15 +2419,13 @@ public class FuseboxMediatorUnitTest {
         // Create attachment without token
         FuseboxAttachment attachment =
                 FuseboxAttachment.forFile(
-                        null,
                         "integration-test.txt",
                         "text/plain",
-                        "integration content".getBytes(),
                         SystemClock.elapsedRealtime(),
                         FuseboxAttachmentButtonType.FILES);
 
-        // Action: Use mediator's uploadAndAddAttachment method
-        mMediator.uploadAndAddAttachment(attachment);
+        // Action: Use mediator's uploadAndAddFile method.
+        mMediator.uploadAndAddFile(attachment, "integration content".getBytes());
 
         // Verification: Should work without any casting
         assertEquals(1, mAttachments.size());
@@ -2344,6 +2518,35 @@ public class FuseboxMediatorUnitTest {
         var watcher = watchEffectiveDuration(".SingleTab", ".MultipleTabs");
 
         notifyUploadSuccessful(102);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void updateCurrentlyAttachedTabs_recordsNewlyAttachedTabCount() {
+        // Verifies only the 2 newly attached tabs are counted, excluding the pre-attached tab.
+        addTabAttachment(mockTab(101, /* webContentsReady= */ true));
+        mockTab(102, /* webContentsReady= */ true);
+        mockTab(103, /* webContentsReady= */ true);
+        var watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        FuseboxMetrics.TAB_PICKER_TABS_ATTACHED_HISTOGRAM, 2);
+
+        mMediator.updateCurrentlyAttachedTabs(Set.of(101, 102, 103));
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void updateCurrentlyAttachedTabs_noNewTabs_doesNotRecordTabsAttached() {
+        // Verifies TabPickerTabsAttached is not recorded when no new tabs are attached.
+        addTabAttachment(mockTab(101, /* webContentsReady= */ true));
+        var watcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords(FuseboxMetrics.TAB_PICKER_TABS_ATTACHED_HISTOGRAM)
+                        .build();
+
+        mMediator.updateCurrentlyAttachedTabs(Set.of());
 
         watcher.assertExpected();
     }
@@ -2495,6 +2698,13 @@ public class FuseboxMediatorUnitTest {
     public void testOnTabPickerResult_notifiesTabAttachedEvent() {
         mMediator.onTabPickerResult(Activity.RESULT_OK, createTabPickerResultIntent(List.of(101)));
         verify(mTracker).notifyEvent(EventConstants.FUSEBOX_TAB_PICKER_TAB_ATTACHED);
+    }
+
+    @Test
+    public void testOnTabPickerResult_otrProfile_doesNotNotifyTabAttachedEvent() {
+        doReturn(true).when(mProfile).isOffTheRecord();
+        mMediator.onTabPickerResult(Activity.RESULT_OK, createTabPickerResultIntent(List.of(101)));
+        verify(mTracker, never()).notifyEvent(EventConstants.FUSEBOX_TAB_PICKER_TAB_ATTACHED);
     }
 
     @Test
@@ -2935,6 +3145,40 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
+    public void onInputStateChange_updatesFileButton() {
+        setInputState(new InputStateBuilder().build());
+        mMediator.onPlusButtonClicked();
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withAllowedInputTypes(InputType.INPUT_TYPE_LENS_FILE)
+                        .withDisabledInputTypes(InputType.INPUT_TYPE_LENS_FILE));
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_ENABLED));
+
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withAllowedInputTypes(InputType.INPUT_TYPE_LENS_IMAGE));
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_ENABLED));
+    }
+
+    @Test
+    public void onInputStateChange_beforePopupOpen_updatesFileButtonVisibility() {
+        setInputState(new InputStateBuilder().build());
+        recreateMediator();
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withAllowedInputTypes(InputType.INPUT_TYPE_LENS_FILE));
+        mMediator.onPlusButtonClicked();
+
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+    }
+
+    @Test
     public void onInputStateChange_updatesDriveButton() {
         setInputState(
                 createDefaultInputStateBuilder()
@@ -2959,10 +3203,7 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
-    public void onInputStateChange_canvasDisablesTabs_whenFlagEnabled() {
-        FeatureOverrides.overrideFlag(OmniboxFeatureList.OMNIBOX_DISABLE_TABS_FOR_CANVAS, true);
-        recreateMediator();
-
+    public void onInputStateChange_canvasDisablesTabs() {
         mInput.setRequestType(AutocompleteRequestType.CANVAS);
         mMediator.onPlusButtonClicked();
 
@@ -2979,36 +3220,30 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
-    public void onInputStateChange_noTabModelSelector_disablesTabs() {
+    public void onInputStateChange_noTabModelSelector_hidesTabPickerAndDisablesTabs() {
         mTabModelSelectorSupplier = ObservableSuppliers.createMonotonic();
         recreateMediator();
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_VISIBLE));
 
         mMediator.onPlusButtonClicked();
 
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_VISIBLE));
         assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_CURRENT_TAB_ENABLED));
         assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_ENABLED));
         assertFalse(mModel.get(FuseboxProperties.POPUP_RECENT_TABS_ENABLED));
         assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_GALLERY_ENABLED));
-    }
 
-    @Test
-    public void onInputStateChange_canvasDoesNotDisableTabs_whenFlagDisabled() {
-        FeatureOverrides.overrideFlag(OmniboxFeatureList.OMNIBOX_DISABLE_TABS_FOR_CANVAS, false);
-        recreateMediator();
-
-        mInput.setRequestType(AutocompleteRequestType.CANVAS);
+        // Close and reopen the popup once TabModelSelector becomes available.
+        mMediator.onPlusButtonClicked();
+        mTabModelSelectorSupplier.set(mTabModelSelector);
         mMediator.onPlusButtonClicked();
 
-        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_CURRENT_TAB_ENABLED));
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_VISIBLE));
         assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_ENABLED));
-        assertTrue(mModel.get(FuseboxProperties.POPUP_RECENT_TABS_ENABLED));
     }
 
     @Test
-    public void onInputStateChange_tabsDisableCanvas_whenFlagEnabled() {
-        FeatureOverrides.overrideFlag(OmniboxFeatureList.OMNIBOX_DISABLE_TABS_FOR_CANVAS, true);
-        recreateMediator();
-
+    public void onInputStateChange_tabsDisableCanvas() {
         FuseboxAttachment attachment =
                 addAttachment("Tab Title", "token", FuseboxAttachmentType.ATTACHMENT_TAB);
         mMediator.onPlusButtonClicked();
@@ -3017,17 +3252,6 @@ public class FuseboxMediatorUnitTest {
 
         mMediator.onPlusButtonClicked();
         mAttachments.remove(attachment, /* isFailure= */ false);
-        mMediator.onPlusButtonClicked();
-
-        assertTrue(isToolEnabled(ToolMode.TOOL_MODE_CANVAS));
-    }
-
-    @Test
-    public void onInputStateChange_tabsDoNotDisableCanvas_whenFlagDisabled() {
-        FeatureOverrides.overrideFlag(OmniboxFeatureList.OMNIBOX_DISABLE_TABS_FOR_CANVAS, false);
-        recreateMediator();
-
-        addAttachment("Tab Title", "token", FuseboxAttachmentType.ATTACHMENT_TAB);
         mMediator.onPlusButtonClicked();
 
         assertTrue(isToolEnabled(ToolMode.TOOL_MODE_CANVAS));
@@ -3081,32 +3305,6 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
-    public void onAutocompleteRequestTypeChanged_resetsActiveModel() {
-        setInputState(
-                createDefaultInputStateBuilder()
-                        .withActiveModel(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .withDefaultModel(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .withModelConfigs(PRO_MODEL_CONFIG, AUTO_MODEL_CONFIG));
-        mMediator.onPlusButtonClicked();
-
-        List<PopupButtonData> models = mModel.get(FuseboxProperties.POPUP_MODEL_BUTTON_DATA_LIST);
-        assertEquals(2, models.size());
-        assertEquals("Pro", models.get(0).text);
-        assertEquals("Auto", models.get(1).text);
-        models.get(1).onClicked.run();
-
-        verify(mComposeboxQueryControllerBridge)
-                .setActiveModel(ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE);
-        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
-        clearInvocations(mComposeboxQueryControllerBridge);
-
-        // The active model should be reset to the default (Pro).
-        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
-        verify(mComposeboxQueryControllerBridge).setActiveModel(ModelMode.MODEL_MODE_GEMINI_PRO);
-        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
-    }
-
-    @Test
     public void testReconcileSuggestedTabs() {
         mMediator.beginInput(mSession);
 
@@ -3121,7 +3319,7 @@ public class FuseboxMediatorUnitTest {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.SUGGESTED_TAB)
                         .build();
 
@@ -3160,7 +3358,7 @@ public class FuseboxMediatorUnitTest {
                 .thenReturn(null);
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectNoRecords("Omnibox.MobileFusebox.AttachmentButtonShown")
+                        .expectNoRecords(FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM)
                         .build();
 
         mSuggestedTabsSupplier.set(List.of(info));
@@ -3394,33 +3592,6 @@ public class FuseboxMediatorUnitTest {
         List<PopupButtonData> models = mModel.get(FuseboxProperties.POPUP_MODEL_BUTTON_DATA_LIST);
         assertEquals(unknownIconId, tools.get(1).iconId);
         assertEquals(unknownIconId, models.get(0).iconId);
-    }
-
-    @Test
-    public void testActivateSearchMode_deduplicatesSetActiveModel() {
-        setInputState(
-                createDefaultInputStateBuilder()
-                        .withActiveModel(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .withDefaultModel(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .withAllowedModels(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .withModelConfigs(PRO_MODEL_CONFIG));
-
-        // Switch to AI mode via request type button.
-        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
-        assertEquals(AutocompleteRequestType.AI_MODE, mModel.get(FuseboxProperties.REQUEST_TYPE));
-        clearInvocations(mComposeboxQueryControllerBridge);
-
-        HistogramWatcher histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        FuseboxMetrics.SET_ACTIVE_MODEL_SOURCE_HISTOGRAM,
-                        SetActiveModelSource.SKIPPED_FROM_ACTIVATE_SEARCH);
-
-        // Switch back to search mode. Since active model is already default, setActiveModel is
-        // skipped.
-        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
-        assertEquals(AutocompleteRequestType.SEARCH, mModel.get(FuseboxProperties.REQUEST_TYPE));
-        verify(mComposeboxQueryControllerBridge, never()).setActiveModel(anyInt());
-        histogramWatcher.assertExpected();
     }
 
     @Test
@@ -3806,7 +3977,9 @@ public class FuseboxMediatorUnitTest {
         HistogramWatcher watcher =
                 HistogramWatcher.newSingleRecordWatcher(
                         "Omnibox.MobileFusebox.ToolButtonSelected", ToolMode.TOOL_MODE_GEMINI_PRO);
-        mModel.get(FuseboxProperties.POPUP_PINNED_TOOL_BUTTON_DATA_LIST).get(1).onClicked.run();
+        PopupButtonData ptmButton =
+                mModel.get(FuseboxProperties.POPUP_PINNED_TOOL_BUTTON_DATA_LIST).get(1);
+        ptmButton.onClicked.run();
 
         watcher.assertExpected();
         assertEquals(AutocompleteRequestType.PTM, mInput.getRequestType());
@@ -3867,7 +4040,6 @@ public class FuseboxMediatorUnitTest {
                 IconResourceIds.TRAVEL_EXPLORE,
                 mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_ICON_ID));
         assertEquals("Deep Search Chip", mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_TEXT));
-        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_SHOULD_TINT_ICON));
     }
 
     @Test
@@ -3893,7 +4065,6 @@ public class FuseboxMediatorUnitTest {
         assertEquals(
                 IconResourceIds.BANANA, mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_ICON_ID));
         assertEquals("Create Image Chip", mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_TEXT));
-        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_SHOULD_TINT_ICON));
     }
 
     @Test
@@ -3920,25 +4091,6 @@ public class FuseboxMediatorUnitTest {
                 IconResourceIds.IMAGE_CREATE,
                 mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_ICON_ID));
         assertEquals("Create Image Chip", mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_TEXT));
-        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_SHOULD_TINT_ICON));
-    }
-
-    @Test
-    @DisableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
-    public void testPopupToolButton_hasColor() {
-        setInputState(
-                createDefaultInputStateBuilder()
-                        .withAllowedTools(
-                                ToolMode.TOOL_MODE_IMAGE_GEN, ToolMode.TOOL_MODE_IMAGE_GEN_UPLOAD));
-        mMediator.onPlusButtonClicked();
-
-        List<PopupButtonData> tools = mModel.get(FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST);
-        assertEquals(3, tools.size());
-        assertFalse(tools.get(0).hasColor);
-        assertTrue(tools.get(1).hasColor);
-        assertEquals(IconResourceIds.BANANA, tools.get(1).iconId);
-        assertFalse(tools.get(2).hasColor);
-        assertEquals(IconResourceIds.IMAGE_CREATE, tools.get(2).iconId);
     }
 
     @Test
@@ -3956,7 +4108,6 @@ public class FuseboxMediatorUnitTest {
                 IconResourceIds.SEARCH_LOUPE_WITH_SPARKLE,
                 mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_ICON_ID));
         assertEquals("AI Mode", mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_TEXT));
-        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_SHOULD_TINT_ICON));
     }
 
     @Test
@@ -3987,7 +4138,6 @@ public class FuseboxMediatorUnitTest {
         assertEquals(
                 IconResourceIds.SEARCH_LOUPE_WITH_SPARKLE,
                 mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_ICON_ID));
-        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_SHOULD_TINT_ICON));
     }
 
     @Test
@@ -3999,7 +4149,7 @@ public class FuseboxMediatorUnitTest {
                         .setIcon(
                                 Icon.newBuilder()
                                         .setIconIdValue(
-                                                FuseboxMediator.UNSPECIFIED_ICON_RESOURCE_ID))
+                                                FuseboxIconUtils.UNSPECIFIED_ICON_RESOURCE_ID))
                         .build();
         setInputState(
                 createDefaultInputStateBuilder()
@@ -4046,8 +4196,6 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void attachmentLabels_usesInputStateConfigs() {
-        doReturn(true).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
-        recreateMediator();
         setInputState(
                 createDefaultInputStateBuilder()
                         .withAllowedInputTypes(
@@ -4094,8 +4242,13 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void attachmentLabels_sessionSwapUpdatesFileVisibilityBeforeFallback() {
-        recreateMediatorWithDriveAndPdfAllowed();
-        setInputState(
+        setCustomAttachmentLabelsInputState();
+        mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
+
+        SettableMonotonicObservableSupplier<InputState> newInputStateSupplier =
+                ObservableSuppliers.createMonotonic();
+        newInputStateSupplier.set(
                 new InputStateBuilder()
                         .withAllowedInputTypes(InputType.INPUT_TYPE_DRIVE)
                         .withInputTypeConfigs(
@@ -4103,9 +4256,9 @@ public class FuseboxMediatorUnitTest {
                                 createLabelConfig(InputSource.INPUT_SOURCE_GALLERY, "Photos"),
                                 createLabelConfig(InputSource.INPUT_SOURCE_DRIVE, "Cloud Drive"))
                         .build());
-        mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
-
-        doReturn(false).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
+        doReturn(newInputStateSupplier)
+                .when(mComposeboxQueryControllerBridge)
+                .getInputStateSupplier();
         HistogramWatcher watcher =
                 HistogramWatcher.newBuilder()
                         .expectNoRecords(FuseboxMetrics.ATTACHMENT_LABEL_FALLBACK_HISTOGRAM)
@@ -4149,7 +4302,6 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void attachmentLabels_nullInputStateAfterSessionSwapResetsToDefaults() {
-        recreateMediatorWithDriveAndPdfAllowed();
         setCustomAttachmentLabelsInputState();
         mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
         swapToFreshSessionWithNullInputState();
@@ -4158,12 +4310,12 @@ public class FuseboxMediatorUnitTest {
                         .expectIntRecords(
                                 FuseboxMetrics.ATTACHMENT_LABEL_FALLBACK_HISTOGRAM,
                                 InputSource.INPUT_SOURCE_CAMERA,
-                                InputSource.INPUT_SOURCE_GALLERY,
-                                InputSource.INPUT_SOURCE_FILE_PICKER)
+                                InputSource.INPUT_SOURCE_GALLERY)
                         .build();
 
         mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
 
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
         assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_DRIVE_VISIBLE));
         assertTrue(mModel.get(FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST).isEmpty());
         assertDefaultPhoneAttachmentLabels();
@@ -4208,8 +4360,6 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void attachmentIcons_usesInputStateConfigs() {
-        doReturn(true).when(mComposeboxQueryControllerBridge).isPdfUploadEligible();
-        recreateMediator();
         setCustomAttachmentIconsInputState();
         HistogramWatcher watcher =
                 HistogramWatcher.newBuilder()
@@ -4264,7 +4414,6 @@ public class FuseboxMediatorUnitTest {
 
     @Test
     public void attachmentIcons_nullInputStateAfterSessionSwapResetsToDefaults() {
-        recreateMediatorWithDriveAndPdfAllowed();
         setCustomAttachmentIconsInputState();
         mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
         swapToFreshSessionWithNullInputState();
@@ -4273,12 +4422,12 @@ public class FuseboxMediatorUnitTest {
                         .expectIntRecords(
                                 FuseboxMetrics.ATTACHMENT_ICON_FALLBACK_HISTOGRAM,
                                 InputSource.INPUT_SOURCE_CAMERA,
-                                InputSource.INPUT_SOURCE_GALLERY,
-                                InputSource.INPUT_SOURCE_FILE_PICKER)
+                                InputSource.INPUT_SOURCE_GALLERY)
                         .build();
 
         mModel.get(FuseboxProperties.PLUS_BUTTON_CLICKED).run();
 
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE));
         assertFalse(mModel.get(FuseboxProperties.POPUP_ATTACH_DRIVE_VISIBLE));
         assertDefaultAttachmentIcons();
         watcher.assertExpected();
@@ -4321,45 +4470,448 @@ public class FuseboxMediatorUnitTest {
     }
 
     @Test
-    public void onUserNavigated_aimWithPopup_recordsPref() {
+    public void onPlusButtonClicked_showPopup_recordsShownButtons() {
+        HistogramWatcher histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.TAB_PICKER)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.CAMERA)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.GALLERY)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.FILES)
+                        .expectIntRecord(
+                                FuseboxMetrics.MODEL_BUTTON_SHOWN_HISTOGRAM,
+                                ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE)
+                        .expectIntRecord(
+                                FuseboxMetrics.MODEL_BUTTON_SHOWN_HISTOGRAM,
+                                ModelMode.MODEL_MODE_GEMINI_PRO)
+                        .build();
+
         mMediator.onPlusButtonClicked();
-        mInput.setRequestType(AutocompleteRequestType.AI_MODE);
 
-        mMediator.onUserNavigated();
-
-        verify(mPrefService).setBoolean(Pref.FUSEBOX_AIM_QUERY_SUBMITTED, true);
+        histogramWatcher.assertExpected();
     }
 
     @Test
-    public void onUserNavigated_popupNotUsed_doesNotRecordPref() {
-        mInput.setRequestType(AutocompleteRequestType.AI_MODE);
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void fuseboxGuidedTourMode_unpinnedAccordion_highlightsAiModeAndExpandsAccordion() {
+        mIsFuseboxGuidedTourModeActive = true;
+        setUpAccordionPopup(/* aiModePinnedAbove= */ false);
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ACCORDION_EXPANDED));
 
-        mMediator.onUserNavigated();
+        mMediator.onPlusButtonClicked();
 
-        verify(mPrefService, never())
-                .setBoolean(eq(Pref.FUSEBOX_AIM_QUERY_SUBMITTED), anyBoolean());
+        assertTrue(mModel.get(FuseboxProperties.POPUP_ACCORDION_EXPANDED));
+        assertTrue(isAiModeHighlighted());
     }
 
     @Test
-    public void onUserNavigated_conventionalSearch_doesNotRecordPref() {
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void fuseboxGuidedTourMode_pinnedAccordion_highlightsAiModeWithoutExpandingAccordion() {
+        mIsFuseboxGuidedTourModeActive = true;
+        setUpAccordionPopup(/* aiModePinnedAbove= */ true);
+
         mMediator.onPlusButtonClicked();
-        mInput.setRequestType(AutocompleteRequestType.SEARCH);
 
-        mMediator.onUserNavigated();
-
-        verify(mPrefService, never())
-                .setBoolean(eq(Pref.FUSEBOX_AIM_QUERY_SUBMITTED), anyBoolean());
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ACCORDION_EXPANDED));
+        assertTrue(isAiModeHighlighted());
     }
 
     @Test
-    public void onUserNavigated_offTheRecord_doesNotRecordPref() {
-        doReturn(true).when(mProfile).isOffTheRecord();
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void fuseboxGuidedTourMode_inactive_doesNotHighlightAiModeOrExpandAccordion() {
+        setUpAccordionPopup(/* aiModePinnedAbove= */ false);
+
         mMediator.onPlusButtonClicked();
-        mInput.setRequestType(AutocompleteRequestType.AI_MODE);
 
-        mMediator.onUserNavigated();
+        assertFalse(mModel.get(FuseboxProperties.POPUP_ACCORDION_EXPANDED));
+        assertFalse(isAiModeHighlighted());
+    }
 
-        verify(mPrefService, never())
-                .setBoolean(eq(Pref.FUSEBOX_AIM_QUERY_SUBMITTED), anyBoolean());
+    @Test
+    @DisableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void fuseboxGuidedTourMode_variationsDisabled_highlightsUnpinnedAiMode() {
+        mIsFuseboxGuidedTourModeActive = true;
+        recreateMediator();
+
+        mMediator.onPlusButtonClicked();
+
+        assertTrue(isAiModeHighlighted());
+    }
+
+    @Test
+    @DisableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void fuseboxGuidedTourMode_variationsDisabled_inactive_doesNotHighlightAiMode() {
+        recreateMediator();
+
+        mMediator.onPlusButtonClicked();
+
+        assertFalse(isAiModeHighlighted());
+    }
+
+    @Test
+    public void testToolChipRemoved_viaRequestTypeButton_recordsToolChipRemovedByUser() {
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+        var watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        FuseboxMetrics.CHIP_REMOVED_BY_USER_HISTOGRAM,
+                        FuseboxMetrics.MobileFuseboxChipType.TOOL);
+
+        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_FUSEBOX_POPUP_VARIATIONS)
+    public void onPlusButtonClicked_showPopup_recordsPinnedToolButtonsShown() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(false);
+        OmniboxFeatures.setUseScrollableCarouselForTesting(false);
+        recreateMediator();
+        mInputStateSupplier.set(createPtmAndImageInputState());
+        HistogramWatcher histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
+                        .expectIntRecord(
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
+                                ToolMode.TOOL_MODE_UNSPECIFIED)
+                        .expectIntRecord(
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
+                                ToolMode.TOOL_MODE_GEMINI_PRO)
+                        .expectIntRecord(
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
+                                ToolMode.TOOL_MODE_IMAGE_GEN)
+                        .build();
+
+        mMediator.onPlusButtonClicked();
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void onAiModeToolClicked_entersExplicitAimModeBeforeRequestType() {
+        doRunnable(() -> assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType()))
+                .when(mComposeboxQueryControllerBridge)
+                .enterExplicitAimMode();
+        mMediator.onPlusButtonClicked();
+
+        clickToolButton(ToolMode.TOOL_MODE_UNSPECIFIED);
+
+        verify(mComposeboxQueryControllerBridge).enterExplicitAimMode();
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+    }
+
+    @Test
+    public void onImageGenToolClicked_doesNotEnterExplicitAimMode() {
+        mMediator.onPlusButtonClicked();
+
+        clickToolButton(ToolMode.TOOL_MODE_IMAGE_GEN);
+
+        verify(mComposeboxQueryControllerBridge, never()).enterExplicitAimMode();
+    }
+
+    @Test
+    public void onRequestTypeButtonClicked_desktopToolRemoval_doesNotEnterExplicitAimMode() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(/* isDesktopPlatform= */ true);
+        recreateMediator();
+        mFulfillmentModeSupplier.set(FulfillmentMode.AIM);
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+
+        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
+
+        verify(mComposeboxQueryControllerBridge, never()).enterExplicitAimMode();
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+    }
+
+    @Test
+    @DisableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_dynamicDisabled_aiModeShowsChipAndPopupCheckmarks() {
+        recreateMobileMediator();
+        addAttachment("img1", "token1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        mMediator.onPlusButtonClicked();
+
+        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertTrue(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertTrue(hasSelectedModelButton());
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_implicitAiModeSrp_hidesMobileChipAndPopupCheckmarks() {
+        recreateMobileMediator();
+        addAttachment("img1", "token1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        mMediator.onPlusButtonClicked();
+
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+        assertEquals(FuseboxState.EXPANDED, mModel.get(FuseboxProperties.FUSEBOX_STATE));
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertFalse(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertFalse(hasSelectedModelButton());
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_midSessionFlip_updatesMobileChipAndOpenPopupCheckmarks() {
+        recreateMobileMediator();
+        addAttachment("img1", "token1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+
+        mMediator.onPlusButtonClicked();
+        assertFalse(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertFalse(hasSelectedModelButton());
+
+        mFulfillmentModeSupplier.set(FulfillmentMode.AIM);
+
+        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertTrue(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertTrue(hasSelectedModelButton());
+
+        mFulfillmentModeSupplier.set(FulfillmentMode.SRP);
+
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertFalse(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertFalse(hasSelectedModelButton());
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_midSessionFlipWithClosedPopup_updatesMobileChip() {
+        recreateMobileMediator();
+        addAttachment("img1", "token1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        assertEquals(PopupState.HIDDEN, (int) mModel.get(FuseboxProperties.POPUP_STATE));
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+
+        mFulfillmentModeSupplier.set(FulfillmentMode.AIM);
+        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+
+        mFulfillmentModeSupplier.set(FulfillmentMode.SRP);
+        assertFalse(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_specializedToolOnSrp_keepsChipVisible() {
+        recreateMobileMediator();
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+        mMediator.onPlusButtonClicked();
+
+        assertTrue(mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_VISIBLE));
+        assertTrue(getToolButton(ToolMode.TOOL_MODE_IMAGE_GEN).selected);
+        assertFalse(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+        assertFalse(hasSelectedModelButton());
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void fulfillmentMode_clickUnselectedAiModeInImplicitAiMode_entersExplicitAimMode() {
+        recreateMobileMediator();
+        addAttachment("img1", "token1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        mMediator.onPlusButtonClicked();
+        assertFalse(getToolButton(ToolMode.TOOL_MODE_UNSPECIFIED).selected);
+
+        clickToolButton(ToolMode.TOOL_MODE_UNSPECIFIED);
+
+        assertEquals(PopupState.HIDDEN, (int) mModel.get(FuseboxProperties.POPUP_STATE));
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+        verify(mComposeboxQueryControllerBridge).enterExplicitAimMode();
+    }
+
+    @Test
+    public void fulfillmentMode_observerRemovedOnEndInputDestroyAndSessionSwitch() {
+        assertTrue(mFulfillmentModeSupplier.hasObservers());
+
+        mMediator.endInput();
+        assertFalse(mFulfillmentModeSupplier.hasObservers());
+
+        mMediator.beginInput(mSession);
+        assertTrue(mFulfillmentModeSupplier.hasObservers());
+        mMediator.beginInput(mSession);
+        assertTrue(mFulfillmentModeSupplier.hasObservers());
+
+        SettableNonNullObservableSupplier<@FulfillmentMode Integer> nextSupplier =
+                ObservableSuppliers.createNonNull(FulfillmentMode.SRP);
+        doReturn(nextSupplier).when(mSession).getFulfillmentModeSupplier();
+        mMediator.beginInput(mSession);
+        assertFalse(mFulfillmentModeSupplier.hasObservers());
+        assertTrue(nextSupplier.hasObservers());
+
+        mMediator.destroy();
+        assertFalse(nextSupplier.hasObservers());
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void onRequestTypeButtonClicked_desktopSrpTool_returnsToSearchWithoutModelReset() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(/* isDesktopPlatform= */ true);
+        recreateMediator();
+        setInputState(
+                createDefaultInputStateBuilder()
+                        .withActiveModel(ModelMode.MODEL_MODE_UNSPECIFIED)
+                        .withDefaultModel(ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE)
+                        .withWillFulfillInAim(false));
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+        mFulfillmentModeSupplier.set(FulfillmentMode.SRP);
+        clearInvocations(mComposeboxQueryControllerBridge);
+
+        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
+
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+        verify(mComposeboxQueryControllerBridge, never()).setActiveModel(anyInt());
+        verify(mComposeboxQueryControllerBridge, never()).enterExplicitAimMode();
+    }
+
+    @Test
+    @EnableFeatures({
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT,
+        OmniboxFeatureList.DYNAMIC_AIM_FULFILLMENT_ANDROID_OMNIBOX
+    })
+    public void onRequestTypeButtonClicked_desktopSrpToolWithAttachments_preservesAttachments() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(/* isDesktopPlatform= */ true);
+        recreateMediator();
+        addAttachment("photo.png", "token-1", FuseboxAttachmentType.ATTACHMENT_IMAGE);
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+        mFulfillmentModeSupplier.set(FulfillmentMode.SRP);
+        clearInvocations(mComposeboxQueryControllerBridge);
+
+        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
+
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+        assertEquals(1, mAttachments.size());
+        verify(mComposeboxQueryControllerBridge, never()).enterExplicitAimMode();
+    }
+
+    @Test
+    public void onRequestTypeButtonClicked_mobileAimTool_activatesSearchMode() {
+        OmniboxCapabilities.setIsDesktopPlatformForTesting(/* isDesktopPlatform= */ false);
+        recreateMediator();
+        mInput.setRequestType(AutocompleteRequestType.IMAGE_GENERATION);
+        mFulfillmentModeSupplier.set(FulfillmentMode.AIM);
+
+        mModel.get(FuseboxProperties.REQUEST_TYPE_BUTTON_CLICKED).run();
+
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+    }
+
+    @Test
+    public void attachCurrentTab_attachesEligibleTabWithoutPopupMetrics() {
+        doReturn(mTab1).when(mTabModelSelector).getCurrentTab();
+        doReturn(1).when(mTab1).getId();
+        doReturn("Title1").when(mTab1).getTitle();
+        doReturn(new GURL("https://www.google.com")).when(mTab1).getUrl();
+        doReturn(true).when(mTab1).isInitialized();
+        doReturn(mWebContents).when(mTab1).getWebContents();
+        doReturn(mRenderWidgetHostView).when(mWebContents).getRenderWidgetHostView();
+
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords("Omnibox.MobileFusebox.AttachmentButtonUsed")
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.AiModeActivationSource",
+                                AiModeActivationSource.CONTEXTUAL_ASK_SHORTCUT)
+                        .build();
+
+        assertTrue(
+                mMediator.attachCurrentTab(
+                        FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT,
+                        AiModeActivationSource.CONTEXTUAL_ASK_SHORTCUT));
+        assertEquals(AutocompleteRequestType.AI_MODE, mInput.getRequestType());
+        assertTrue(mAttachments.getAttachedTabIds().contains(1));
+        assertEquals(
+                FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT,
+                mAttachments.get(0).buttonType);
+        assertFalse(mMediator.wasPopupItemSelected());
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void attachCurrentTab_ineligibleTabReturnsFalse() {
+        doReturn(mTab1).when(mTabModelSelector).getCurrentTab();
+        doReturn(JUnitTestGURLs.NTP_URL).when(mTab1).getUrl();
+
+        assertFalse(
+                mMediator.attachCurrentTab(
+                        FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT,
+                        AiModeActivationSource.CONTEXTUAL_ASK_SHORTCUT));
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+        assertTrue(mAttachments.isEmpty());
+    }
+
+    @Test
+    public void attachCurrentTab_noInputSessionReturnsFalse() {
+        mMediator.endInput();
+
+        assertFalse(
+                mMediator.attachCurrentTab(
+                        FuseboxAttachmentButtonType.CONTEXTUAL_SUGGESTION,
+                        AiModeActivationSource.CONTEXTUAL_SUGGESTION));
+    }
+
+    @Test
+    public void attachCurrentTab_attachmentLimitReachedDoesNotActivateAiMode() {
+        doReturn("token").when(mComposeboxQueryControllerBridge).addFile(any(), any(), any());
+        for (int i = 0; i < FuseboxAttachmentModelList.MAX_ATTACHMENTS; i++) {
+            assertTrue(
+                    mAttachments.addFile(
+                            FuseboxAttachment.forImage(
+                                    /* thumbnail= */ null,
+                                    "image_" + i,
+                                    "image/png",
+                                    TimeUtils.elapsedRealtimeMillis(),
+                                    FuseboxAttachmentButtonType.CAMERA),
+                            new byte[] {1}));
+        }
+        assertEquals(0, mAttachments.getRemainingAttachments());
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+
+        doReturn(mTab1).when(mTabModelSelector).getCurrentTab();
+        doReturn(1).when(mTab1).getId();
+        doReturn("Title1").when(mTab1).getTitle();
+        doReturn(new GURL("https://www.google.com")).when(mTab1).getUrl();
+        doReturn(true).when(mTab1).isInitialized();
+        doReturn(mWebContents).when(mTab1).getWebContents();
+        doReturn(mRenderWidgetHostView).when(mWebContents).getRenderWidgetHostView();
+
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords("Omnibox.MobileFusebox.AiModeActivationSource")
+                        .build();
+
+        assertFalse(
+                mMediator.attachCurrentTab(
+                        FuseboxAttachmentButtonType.CONTEXTUAL_SUGGESTION,
+                        AiModeActivationSource.CONTEXTUAL_SUGGESTION));
+        assertEquals(AutocompleteRequestType.SEARCH, mInput.getRequestType());
+        assertFalse(mAttachments.getAttachedTabIds().contains(1));
+        histogramWatcher.assertExpected();
     }
 }

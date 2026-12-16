@@ -13,13 +13,13 @@ import androidx.annotation.CallSuper;
 import androidx.annotation.VisibleForTesting;
 
 import org.jni_zero.CalledByNative;
+import org.jni_zero.CalledByNativeForTesting;
 import org.jni_zero.JniPtr;
 import org.jni_zero.JniType;
 import org.jni_zero.JniTypeToken;
 import org.jni_zero.JniUniquePtr;
 import org.jni_zero.NativeMethods;
 
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.WarmupManager;
@@ -37,7 +37,7 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabState;
 import org.chromium.chrome.browser.tab.TabUtils;
 import org.chromium.chrome.browser.tab.WebContentsState;
-import org.chromium.chrome.browser.ui.browser_window.ChromeAndroidTask.NativeBrowserWindowInterface;
+import org.chromium.chrome.browser.ui.browser_window.NativeBrowserWindowInterface;
 import org.chromium.chrome.browser.url_constants.UrlConstantResolverFactory;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.content_settings.ContentSetting;
@@ -77,8 +77,7 @@ public abstract class TabModelJniBridge implements TabModelInternal {
     /** Native TabModelJniBridge pointer, which will be set by {@link #initializeNative()}. */
     private @Nullable JniUniquePtr<NativeTabModelJniBridge> mNativeTabModelJniBridge;
 
-    /** Native AndroidBrowserWindow pointer. */
-    private long mNativeAndroidBrowserWindow;
+    private boolean mIsAssociatedWithBrowserWindow;
 
     /**
      * @param profile The profile this TabModel belongs to.
@@ -169,18 +168,23 @@ public abstract class TabModelJniBridge implements TabModelInternal {
         return getTabById(tab.getId()) == tab;
     }
 
+    @CalledByNative
+    private boolean hasForegroundTab(@JniType("TabAndroid*") Tab tab) {
+        return getForegroundTabsSupplier().get().contains(tab);
+    }
+
     @Override
     public Profile getProfile() {
         return mProfile;
     }
 
     @Override
-    public void associateWithBrowserWindow(long nativeAndroidBrowserWindow) {
+    public void associateWithBrowserWindow(
+            JniPtr<NativeBrowserWindowInterface> nativeAndroidBrowserWindow) {
         // Ensure this isn't set multiple times.
-        assert mNativeAndroidBrowserWindow == 0;
-        assert nativeAndroidBrowserWindow != 0;
+        assert !mIsAssociatedWithBrowserWindow;
 
-        mNativeAndroidBrowserWindow = nativeAndroidBrowserWindow;
+        mIsAssociatedWithBrowserWindow = true;
         TabModelJniBridgeJni.get()
                 .associateWithBrowserWindow(
                         assertNonNull(mNativeTabModelJniBridge), nativeAndroidBrowserWindow);
@@ -188,11 +192,11 @@ public abstract class TabModelJniBridge implements TabModelInternal {
 
     @Override
     public void dissociateWithBrowserWindow() {
-        assert mNativeAndroidBrowserWindow != 0;
+        assert mIsAssociatedWithBrowserWindow;
 
         TabModelJniBridgeJni.get()
                 .dissociateWithBrowserWindow(assertNonNull(mNativeTabModelJniBridge));
-        mNativeAndroidBrowserWindow = 0;
+        mIsAssociatedWithBrowserWindow = false;
     }
 
     @CalledByNative
@@ -409,7 +413,7 @@ public abstract class TabModelJniBridge implements TabModelInternal {
             int index,
             @JniType("content::WebContents*") WebContents webContents,
             boolean shouldPin,
-            @JniType("std::optional<base::Token>") @Nullable Token tabGroupId) {
+            @JniType("std::optional<tab_groups::TabGroupId>") @Nullable TabGroupId tabGroupId) {
         Tab tab =
                 createTabWithWebContents(
                         null,
@@ -654,8 +658,8 @@ public abstract class TabModelJniBridge implements TabModelInternal {
     @CalledByNative
     protected abstract void moveTabToIndex(@JniType("TabAndroid*") Tab tab, int newIndex);
 
-    @CalledByNative
     @Override
+    @CalledByNative
     public abstract void moveGroupToIndex(
             @JniType("tab_groups::TabGroupId") TabGroupId tabGroupId, int newIndex);
 
@@ -673,7 +677,8 @@ public abstract class TabModelJniBridge implements TabModelInternal {
 
     /** Returns a list of tab groups in this tab model. Order is not guaranteed. */
     @CalledByNative
-    protected abstract @JniType("std::vector<base::Token>") List<Token> listTabGroups();
+    protected abstract @JniType("std::vector<tab_groups::TabGroupId>") List<TabGroupId>
+            listTabGroups();
 
     @Override
     @CalledByNative
@@ -695,11 +700,11 @@ public abstract class TabModelJniBridge implements TabModelInternal {
      */
     @CalledByNative
     protected abstract @JniType("std::vector<int32_t>") int[] getTabGroupTabIndices(
-            @JniType("base::Token") Token tabGroupId);
+            @JniType("tab_groups::TabGroupId") TabGroupId tabGroupId);
 
     @CalledByNative
-    protected abstract @JniType("std::optional<base::Token>") @Nullable Token createTabGroup(
-            @JniType("std::vector<TabAndroid*>") List<Tab> tabs);
+    protected abstract @JniType("std::optional<tab_groups::TabGroupId>") @Nullable TabGroupId
+            createTabGroup(@JniType("std::vector<TabAndroid*>") List<Tab> tabs);
 
     /**
      * Sets the visual data for the specified tab group.
@@ -711,15 +716,17 @@ public abstract class TabModelJniBridge implements TabModelInternal {
      */
     @CalledByNative
     protected abstract void setTabGroupVisualData(
-            @JniType("base::Token") Token tabGroupId,
+            @JniType("tab_groups::TabGroupId") TabGroupId tabGroupId,
             @JniType("std::u16string") String title,
             @TabGroupColorId int colorId,
             boolean isCollapsed);
 
     @CalledByNative
-    protected abstract @JniType("std::optional<base::Token>") @Nullable Token addTabsToGroup(
-            @JniType("std::optional<base::Token>") @Nullable Token tabGroupId,
-            @JniType("std::vector<TabAndroid*>") List<Tab> tabs);
+    protected abstract @JniType("std::optional<tab_groups::TabGroupId>") @Nullable TabGroupId
+            addTabsToGroup(
+                    @JniType("std::optional<tab_groups::TabGroupId>")
+                            @Nullable TabGroupId tabGroupId,
+                    @JniType("std::vector<TabAndroid*>") List<Tab> tabs);
 
     @CalledByNative
     protected void ungroup(@JniType("std::vector<TabAndroid*>") List<Tab> tabs) {
@@ -838,6 +845,18 @@ public abstract class TabModelJniBridge implements TabModelInternal {
                     @JniType("std::vector<TabAndroid*>") List<Tab> tabs,
                     @JniType("split_tabs::SplitTabVisualData") SplitTabVisualData visualData);
 
+    @Override
+    @CalledByNative
+    public abstract void unsplit(@JniType("split_tabs::SplitTabId") SplitTabId splitTabId);
+
+    // TODO(crbug.com/585322789): Remove once TabListInterface::SetSplitTabVisualData() is added.
+    @CalledByNativeForTesting
+    private void setSplitTabVisualDataForTesting(
+            @JniType("split_tabs::SplitTabId") SplitTabId splitTabId,
+            @JniType("split_tabs::SplitTabVisualData") SplitTabVisualData visualData) {
+        setSplitTabVisualData(splitTabId, visualData);
+    }
+
     @CalledByNative
     private @JniType("std::optional<split_tabs::SplitTabVisualData>") @Nullable SplitTabVisualData
             getSplitTabVisualData(@JniType("split_tabs::SplitTabId") SplitTabId splitTabId) {
@@ -865,7 +884,8 @@ public abstract class TabModelJniBridge implements TabModelInternal {
         void tabAddedToModel(JniPtr<NativeTabModelJniBridge> self, @JniType("TabAndroid*") Tab tab);
 
         void associateWithBrowserWindow(
-                JniPtr<NativeTabModelJniBridge> self, long nativeAndroidBrowserWindow);
+                JniPtr<NativeTabModelJniBridge> self,
+                JniPtr<NativeBrowserWindowInterface> browserWindow);
 
         void dissociateWithBrowserWindow(JniPtr<NativeTabModelJniBridge> self);
 

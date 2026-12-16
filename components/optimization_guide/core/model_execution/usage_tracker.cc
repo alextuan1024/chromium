@@ -13,9 +13,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
-#include "components/optimization_guide/core/model_execution/on_device_features.h"
 #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
-#include "components/optimization_guide/public/mojom/model_broker.mojom-shared.h"
 #include "components/prefs/pref_service.h"
 #include "services/preferences/public/cpp/dictionary_value_update.h"
 #include "services/preferences/public/cpp/scoped_pref_update.h"
@@ -46,10 +44,17 @@ const base::FeatureParam<base::TimeDelta> kRecentUsePeriod{
     &kOnDeviceModelUsageTracking, "recent_use_period", base::Days(1)};
 
 const base::FeatureParam<base::TimeDelta> kRetentionPeriod{
-    &kOnDeviceModelUsageTracking, "retention_period", base::Days(30)};
+    &kOnDeviceModelUsageTracking, "retention_period", base::Days(45)};
 
 const base::FeatureParam<base::TimeDelta> kTrackingPeriod{
     &kOnDeviceModelUsageTracking, "tracking_period", base::Days(180)};
+
+void UsageTracker::Observer::OnPriorityIncrease(
+    const std::string& use_case_name,
+    Priority previous_priority) {}
+
+void UsageTracker::Observer::OnUserBlockingUsageRequested(
+    const std::string& use_case_name) {}
 
 UsageTracker::UsageTracker(PrefService* local_state)
     : local_state_(local_state) {
@@ -62,11 +67,6 @@ UsageTracker::~UsageTracker() = default;
 void UsageTracker::RaisePriority(const std::string& use_case_name,
                                  Priority priority) {
   DCHECK_GE(priority, Priority::kBestEffort);
-  // TODO(crbug.com/548711885): Bandaid fix to avoid downloading scam detection
-  // model at foreground priority.
-  if (use_case_name == ToUseCaseName(mojom::OnDeviceFeature::kScamDetection)) {
-    priority = Priority::kBestEffort;
-  }
 
   TRACE_EVENT("optimization_guide", "UsageTracker::RaisePriority", "use_case",
               use_case_name, "priority", static_cast<int>(priority));
@@ -83,6 +83,11 @@ void UsageTracker::RaisePriority(const std::string& use_case_name,
   if (priority > previous_priority) {
     for (auto& o : observers_) {
       o.OnPriorityIncrease(use_case_name, previous_priority);
+    }
+  }
+  if (priority == Priority::kUserBlocking) {
+    for (auto& o : observers_) {
+      o.OnUserBlockingUsageRequested(use_case_name);
     }
   }
 }

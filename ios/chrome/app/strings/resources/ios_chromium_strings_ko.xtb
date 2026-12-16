@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">Chromium 도움말: Google 렌즈로 눈앞의 사물을 검색하세요</translation>
 <translation id="2650312721222849884">Chromium을 사용하는 어느 곳에서나 탭을 확인하려면 동기화를 사용 설정하세요.</translation>
 <translation id="2684230048001240293">Chromium을 모든 기기에서 탭, 비밀번호, 결제 정보를 동기화할 기본값으로 설정합니다.</translation>
+<translation id="2718579559592158649">Chromium 자동 탐색으로 작업을 처리하세요</translation>
 <translation id="2730884209570016437">다른 애플리케이션에서 카메라를 사용하고 있으므로 Chromium에서 카메라를 사용할 수 없습니다.</translation>
 <translation id="2798503587425057129">Chromium 읽기 목록을 엽니다.</translation>
 <translation id="28276745681323897">Google 계정에 <ph name="BEGIN_LINK" />저장되는 Chromium 데이터를 관리<ph name="END_LINK" />할 수 있습니다.
@@ -121,6 +122,7 @@ Chromium 환경을 개선하는 데 데이터를 사용하는 설정을 더 보�
 잠시 기다렸다가 계정을 전환하세요. 지금 계정을 전환하면 이 데이터가 삭제됩니다.</translation>
 <translation id="3440830787838130530">Google 비밀번호 관리자에서 가족 그룹과 비밀번호 사본을 간편하고 안전하게 공유하세요</translation>
 <translation id="3445351634096573377">메시지 및 문서의 링크를 Chromium에서 바로 열 수 있습니다.</translation>
+<translation id="3452692166512968448">Chromium의 Gemini는 자동 탐색을 사용하여 탭에서 작동하고 사용자가 지정한 작업을 완료합니다. <ph name="BEGIN_LINK" />자세히 알아보기<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Chromium Canary에서 지원되지 않습니다.</translation>
 <translation id="347967311580159871">Chromium 환경을 개선하는 데 데이터를 사용하는 설정을 더 보려면 <ph name="BEGIN_LINK" />Google 서비스<ph name="END_LINK" />로 이동하세요.</translation>
 <translation id="3512168799938877162">비밀번호가 공유되지 않았습니다. 인터넷 연결을 확인하고 Chromium에 로그인되어 있는지 확인하세요. 다시 시도해 보세요.</translation>
@@ -286,11 +288,11 @@ Chromium 환경을 개선하는 데 데이터를 사용하는 설정을 더 보�
 <translation id="6680609900732453726">기기 인증을 통해 Chromium 종료 시 인터넷 사용 기록을 비공개로 유지하세요</translation>
 <translation id="6696512128741076907">Chromium을 기본 브라우저로 설정하여 다른 앱에서 링크를 즉시 여세요.</translation>
 <translation id="6752854822223394465">조직에서 Chromium을 설정하는 중...</translation>
-<translation id="6777348401413221846">Chromium을 기본 브라우저로 설정하는 방법을 보여주는 전체 화면 동영상: iOS에서 Chromium 설정을 열고 '기본 브라우저 앱'을 탭한 다음 Chromium을 선택합니다.</translation>
 <translation id="6794054469102824109">Chromium 공룡 게임을 엽니다.</translation>
 <translation id="6820823224820483452">Chromium에서 일부 비밀번호를 확인할 수 없습니다. 내일 다시 시도해 보세요.</translation>
 <translation id="6830782797004194206">Chromium 자동 완성으로 더 빠르게 로그인하세요</translation>
 <translation id="6831043979455480757">번역</translation>
+<translation id="6832746847700888936">Chromium의 Gemini 사용해 보기</translation>
 <translation id="6852419005633611413">홈 화면 도크에서 Chromium에 더 빠르게 액세스하세요</translation>
 <translation id="6852799557929001644">이 기기의 다른 앱에서 Chromium 비밀번호 등에 액세스합니다.</translation>
 <translation id="6911341667534646387">Google 계정의 Chromium 데이터를 계속 사용하세요.</translation>
@@ -321,6 +323,7 @@ Chromium 환경을 개선하는 데 데이터를 사용하는 설정을 더 보�
 <translation id="7531461704633548377">Chromium에서</translation>
 <translation id="7554983317097061001">Chromium 도움말: Chromium을 도크로 이동</translation>
 <translation id="7576863740961052505">Chromium 설정 관리</translation>
+<translation id="7656340475565475526">Chromium이 대신 탐색하도록 허용</translation>
 <translation id="7674213385180944843">설정 &gt; 개인 정보 보호 &gt; 카메라 &gt; Chromium을 열고 카메라를 사용 설정하세요.</translation>
 <translation id="7733418656985455268">Chromium 도움말: 렌즈로 검색하세요</translation>
 <translation id="7747820849741499258">Chromium에서 검색</translation>
@@ -364,6 +367,7 @@ Chromium 환경을 개선하는 데 데이터를 사용하는 설정을 더 보�
 <translation id="8663480472502753423">Chromium을 최신 상태로 유지합니다.</translation>
 <translation id="8671588626059602995">모든 링크가 항상 Chromium에서 열리는지 확인합니다.</translation>
 <translation id="8685813584220679697">이 사이트 및 Chromium에 로그인하세요.</translation>
+<translation id="86879825373524322">Chromium의 Gemini는 자동 탐색을 사용하여 탭에서 작동하며 약속 예약, 장바구니 만들기 등 다양한 작업의 처리를 지원합니다. 작업 단계가 표시되며 민감한 작업은 수행하기 전에 확인을 시도합니다. 사용자가 언제든지 중지하거나 직접 작업을 수행할 수 있습니다.</translation>
 <translation id="8697693743327341604">추천을 선택하거나 무시하면 Chromium에서 향후 더 관련성 높은 추천이 표시되도록 조정합니다.</translation>
 <translation id="869832267508702259">Chromium을 기본 브라우저로 설정하여 어디서나 Gemini 인사이트를 확인하세요</translation>
 <translation id="8698780336333802489">Chromium으로 가져오기</translation>

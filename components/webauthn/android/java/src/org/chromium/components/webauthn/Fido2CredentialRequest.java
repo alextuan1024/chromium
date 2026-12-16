@@ -4,6 +4,7 @@
 
 package org.chromium.components.webauthn;
 
+import static org.chromium.blink.mojom.AuthenticatorConstants.MAX_LARGE_BLOB_WRITE_SIZE;
 import static org.chromium.build.NullUtil.assertNonNull;
 import static org.chromium.build.NullUtil.assumeNonNull;
 import static org.chromium.components.webauthn.WebauthnFeatures.WEBAUTHN_ANDROID_DISALLOW_INCOGNITO_CONDITIONAL_CREATE;
@@ -56,7 +57,9 @@ import org.chromium.components.webauthn.cred_man.CredManHelper;
 import org.chromium.components.webauthn.cred_man.CredManSupportProvider;
 import org.chromium.content_public.browser.ClientDataJson;
 import org.chromium.content_public.browser.ClientDataRequestType;
+import org.chromium.content_public.browser.LifecycleState;
 import org.chromium.content_public.browser.RenderFrameHost;
+import org.chromium.content_public.browser.RenderFrameHost.WebAuthSecurityChecksResults;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.net.GURLUtils;
 import org.chromium.ui.util.RunnableTimer;
@@ -70,6 +73,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /** Uses the Google Play Services Fido2 APIs. Holds the logic of each request. */
 @JNINamespace("webauthn")
@@ -491,21 +495,8 @@ public class Fido2CredentialRequest implements WebauthnBrowserBridge.Provider {
     }
 
     @SuppressWarnings("NewApi")
-    private void handlePasswordOnlyImmediateRequest(GetCredentialOptions options, Origin origin) {
+    private void continuePasswordOnlyImmediateRequest(GetCredentialOptions options, Origin origin) {
         assert options.password && options.mediation == Mediation.IMMEDIATE;
-
-        RenderFrameHost frameHost = mAuthenticationContextProvider.getRenderFrameHost();
-        if (frameHost == null || frameHost.getMainFrame() != frameHost) {
-            logError(
-                    TAG,
-                    "Password-only immediate mediation requests can only be issued from the main"
-                            + " frame");
-            returnErrorAndResetCallback(
-                    AuthenticatorStatus.NOT_ALLOWED_ERROR,
-                    /* response= */ null,
-                    /* credentialRequestResult= */ null);
-            return;
-        }
 
         final String originString = convertOriginToString(origin);
         if (!isChrome(mAuthenticationContextProvider.getWebContents())) {
@@ -577,90 +568,168 @@ public class Fido2CredentialRequest implements WebauthnBrowserBridge.Provider {
         RenderFrameHost frameHost = mAuthenticationContextProvider.getRenderFrameHost();
         assert frameHost != null;
         assert mAuthenticationContextProvider.getRequestCallback() != null;
+        assert options.publicKey != null
+                || (options.password && options.mediation == Mediation.IMMEDIATE);
         mAuthenticationContextProvider
                 .getRequestCallback()
                 .addCompletionCallback(this::cleanupRequest);
 
-        if (options.publicKey == null) {
-            handlePasswordOnlyImmediateRequest(options, origin);
-            return;
-        }
+        WebContents webContents = mAuthenticationContextProvider.getWebContents();
+        Origin remoteDesktopOrigin = null;
+        String relyingPartyId;
+        String appId = null;
 
-        PublicKeyCredentialRequestOptions publicKeyOptions = options.publicKey;
+        if (options.publicKey != null) {
+            PublicKeyCredentialRequestOptions publicKeyOptions = options.publicKey;
 
-        // TODO(https://crbug.com/381219428): Handle challenge_url.
-        if (publicKeyOptions.challenge == null) {
-            returnErrorAndResetCallback(
-                    AuthenticatorStatus.NOT_IMPLEMENTED,
-                    /* response= */ null,
-                    /* credentialRequestResult= */ null);
-            return;
-        }
-
-        if (options.mediation == Mediation.IMMEDIATE) {
-            WebContents webContents = mAuthenticationContextProvider.getWebContents();
-            if (publicKeyOptions.allowCredentials != null
-                    && publicKeyOptions.allowCredentials.length != 0) {
-                log(TAG, "Immediate Get called with non-empty allowCredentials");
+            // TODO(https://crbug.com/381219428): Handle challenge_url.
+            if (publicKeyOptions.challenge == null) {
                 returnErrorAndResetCallback(
-                        AuthenticatorStatus.NOT_ALLOWED_ERROR,
-                        GetAssertionOutcome.SECURITY_ERROR,
+                        AuthenticatorStatus.NOT_IMPLEMENTED,
+                        /* response= */ null,
                         /* credentialRequestResult= */ null);
                 return;
             }
-            if (webContents != null && webContents.isIncognito()) {
-                log(TAG, "Immediate Get called in Incognito mode");
-                mBarrier.setImmediateIncognito();
+
+            if (publicKeyOptions.extensions.largeBlobWrite != null
+                    && publicKeyOptions.extensions.largeBlobWrite.length
+                            > MAX_LARGE_BLOB_WRITE_SIZE) {
+                log(TAG, "largeBlobWrite exceeds maximum size");
+                returnErrorAndResetCallback(
+                        AuthenticatorStatus.NOT_ALLOWED_ERROR,
+                        GetAssertionOutcome.OTHER_FAILURE,
+                        /* credentialRequestResult= */ null);
+                return;
             }
-            if (frameHost.getMainFrame() != frameHost && options.password) {
+
+            if (options.mediation == Mediation.IMMEDIATE) {
+                if (publicKeyOptions.allowCredentials != null
+                        && publicKeyOptions.allowCredentials.length != 0) {
+                    log(TAG, "Immediate Get called with non-empty allowCredentials");
+                    returnErrorAndResetCallback(
+                            AuthenticatorStatus.NOT_ALLOWED_ERROR,
+                            GetAssertionOutcome.SECURITY_ERROR,
+                            /* credentialRequestResult= */ null);
+                    return;
+                }
+                if (webContents != null && webContents.isIncognito()) {
+                    log(TAG, "Immediate Get called in Incognito mode");
+                    mBarrier.setImmediateIncognito();
+                }
+            }
+
+            if (publicKeyOptions.extensions.remoteDesktopClientOverride != null
+                    && isChrome(webContents)) {
+                // SECURITY: remoteDesktopClientOverride comes from the renderer process and is
+                // untrusted. We only use the override origin if the "caller origin" is explicitly
+                // allowlisted with an enterprise policy.
+                // This validation happens in the security checker's ValidateDomainAndRelyingPartyID
+                // method.
+                remoteDesktopOrigin =
+                        new Origin(publicKeyOptions.extensions.remoteDesktopClientOverride.origin);
+            }
+            relyingPartyId = publicKeyOptions.relyingPartyId;
+            appId = publicKeyOptions.extensions.appid;
+        } else {
+            relyingPartyId = origin.getHost();
+        }
+
+        if (options.mediation == Mediation.IMMEDIATE && options.password) {
+            // In app mode, Credential Manager returns passwords saved for the embedding app rather
+            // than for the calling origin, so they must not be exposed to arbitrary web content.
+            if (!frameHost.isOutermostMainFrame() || is(webContents, WebauthnMode.APP)) {
                 log(
                         TAG,
-                        "Immediate Get request in an iframe cannot access passwords. Only passkeys"
-                                + " will be available.");
+                        "Immediate Get request cannot access passwords in this frame or WebAuthn"
+                                + " mode.");
+                if (options.publicKey == null) {
+                    returnErrorAndResetCallback(
+                            AuthenticatorStatus.NOT_ALLOWED_ERROR,
+                            /* response= */ null,
+                            /* credentialRequestResult= */ null);
+                    return;
+                }
                 options.password = false;
             }
         }
 
-        @Nullable Origin remoteDesktopOrigin = null;
-        if (publicKeyOptions.extensions.remoteDesktopClientOverride != null
-                && isChrome(mAuthenticationContextProvider.getWebContents())) {
-            // SECURITY: remoteDesktopClientOverride comes from the renderer process and is
-            // untrusted. We only use the override origin if the "caller origin" is explicitly
-            // allowlisted with an enterprise policy.
-            // This validation happens in the security checker's ValidateDomainAndRelyingPartyID
-            // method.
-            remoteDesktopOrigin =
-                    new Origin(publicKeyOptions.extensions.remoteDesktopClientOverride.origin);
-        }
         mCancellableUiState = CancellableUiState.WAITING_FOR_RP_ID_VALIDATION;
         frameHost.performGetAssertionWebAuthSecurityChecks(
-                publicKeyOptions.relyingPartyId,
+                relyingPartyId,
                 origin,
                 payment != null,
                 remoteDesktopOrigin,
-                publicKeyOptions.extensions.appid,
-                (results) -> {
-                    if (mCancellableUiState
-                            == CancellableUiState.CANCEL_PENDING_RP_ID_VALIDATION_COMPLETE) {
-                        // This request was canceled while waiting for RP ID validation to
-                        // complete.
-                        returnErrorAndResetCallback(
-                                AuthenticatorStatus.ABORT_ERROR,
-                                /* response= */ null,
-                                /* credentialRequestResult= */ null);
-                        return;
-                    }
-                    mCancellableUiState = CancellableUiState.NONE;
-                    if (results.securityCheckResult != AuthenticatorStatus.SUCCESS) {
-                        returnErrorAndResetCallback(
-                                results.securityCheckResult,
-                                GetAssertionOutcome.SECURITY_ERROR,
-                                /* credentialRequestResult= */ null);
-                        return;
-                    }
-                    continueGetCredentialRequestAfterRpIdValidation(
-                            options, origin, topOrigin, payment, results.isCrossOrigin);
-                });
+                appId,
+                (results) ->
+                        onGetAssertionWebAuthSecurityChecksCompleted(
+                                options, origin, topOrigin, payment, results));
+    }
+
+    private void onGetAssertionWebAuthSecurityChecksCompleted(
+            GetCredentialOptions options,
+            Origin origin,
+            @Nullable Origin topOrigin,
+            @Nullable PaymentOptions payment,
+            WebAuthSecurityChecksResults results) {
+        if (mCancellableUiState == CancellableUiState.CANCEL_PENDING_RP_ID_VALIDATION_COMPLETE) {
+            // This request was canceled while waiting for RP ID validation to complete.
+            returnErrorAndResetCallback(
+                    AuthenticatorStatus.ABORT_ERROR,
+                    /* response= */ null,
+                    /* credentialRequestResult= */ null);
+            return;
+        }
+        mCancellableUiState = CancellableUiState.NONE;
+        if (mAuthenticationContextProvider.getRequestCallback() == null) {
+            return;
+        }
+        if (results.securityCheckResult != AuthenticatorStatus.SUCCESS) {
+            returnErrorAndResetCallback(
+                    results.securityCheckResult,
+                    GetAssertionOutcome.SECURITY_ERROR,
+                    /* credentialRequestResult= */ null);
+            return;
+        }
+        WebContents webContents = mAuthenticationContextProvider.getWebContents();
+        if (options.mediation == Mediation.IMMEDIATE
+                && options.publicKey == null
+                && webContents != null
+                && webContents.isIncognito()) {
+            log(TAG, "Immediate Get called in Incognito mode");
+            returnErrorAndResetCallback(
+                    AuthenticatorStatus.NOT_ALLOWED_ERROR,
+                    /* response= */ null,
+                    /* credentialRequestResult= */ null);
+            return;
+        }
+        if (options.mediation == Mediation.IMMEDIATE && options.password) {
+            RenderFrameHost frameHost = mAuthenticationContextProvider.getRenderFrameHost();
+            boolean isAllowed =
+                    frameHost != null
+                            && frameHost.getLifecycleState() == LifecycleState.ACTIVE
+                            && Objects.equals(origin, frameHost.getLastCommittedOrigin());
+            if (isAllowed && is(webContents, WebauthnMode.CHROME)) {
+                WebauthnBrowserBridge bridge = getBridge();
+                isAllowed = bridge != null && bridge.isPasswordFillingEnabled(frameHost);
+            }
+            if (!isAllowed) {
+                log(TAG, "Password filling is disabled for the current page");
+                if (options.publicKey == null) {
+                    returnErrorAndResetCallback(
+                            AuthenticatorStatus.NOT_ALLOWED_ERROR,
+                            GetAssertionOutcome.SECURITY_ERROR,
+                            /* credentialRequestResult= */ null);
+                    return;
+                }
+                options.password = false;
+            }
+        }
+        if (options.publicKey == null) {
+            continuePasswordOnlyImmediateRequest(options, origin);
+        } else {
+            continueGetCredentialRequestAfterRpIdValidation(
+                    options, origin, topOrigin, payment, results.isCrossOrigin);
+        }
     }
 
     @SuppressWarnings("NewApi")
@@ -1781,7 +1850,8 @@ public class Fido2CredentialRequest implements WebauthnBrowserBridge.Provider {
                                 requestType, /* success= */ true, /* ukmOutcome= */ null);
                 RequestMetrics.Builder builder =
                         new RequestMetrics.Builder()
-                                .setMakeCredentialOutcome(MakeCredentialOutcome.SUCCESS);
+                                .setMakeCredentialOutcome(MakeCredentialOutcome.SUCCESS)
+                                .setMakeCredentialAlgorithm(creationResponse.publicKeyAlgo);
                 if (makeCredentialResult != null) {
                     builder.setMakeCredentialResult(makeCredentialResult);
                 }

@@ -4,15 +4,18 @@
 
 #include "chrome/browser/preloading/search_preload/search_preload_pipeline.h"
 
+#include "chrome/browser/page_load_metrics/chrome_navigation_initiator.h"
 #include "chrome/browser/preloading/chrome_preloading.h"
 #include "chrome/browser/preloading/prefetch/search_prefetch/search_prefetch_service.h"
 #include "chrome/browser/preloading/prerender/prerender_utils.h"
 #include "chrome/browser/preloading/search_preload/search_preload_features.h"
 #include "chrome/browser/preloading/search_preload/search_preload_service.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "content/public/browser/prefetch_priority.h"
 #include "content/public/browser/preloading_data.h"
 #include "content/public/browser/preloading_trigger_type.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/content_features.h"
 #include "net/http/http_no_vary_search_data.h"
 #include "third_party/blink/public/mojom/loader/referrer.mojom.h"
 #include "ui/base/page_transition_types.h"
@@ -185,14 +188,25 @@ SearchPreloadSignalResult SearchPreloadPipeline::StartPrerender(
       /*should_prepare_paint_tree=*/true,
       content::PreloadingHoldbackStatus::kUnspecified, pipeline_info_, attempt,
       std::move(url_match_predicate),
-      /*prerender_navigation_handle_callback=*/{},
-      /*allow_reuse=*/false,
+      /*prerender_navigation_handle_callback=*/
+      page_load_metrics::NavigationInitiatorHolder::AttacherCallback(
+          chrome_navigation_initiator::kOmniboxDefaultSearchEngine),
+      // TODO(crbug.com/594444108): Scope
+      // `PrerenderHostRegistry::FindAndTakePrerenderHostToReuse()` to
+      // compatible triggers, same-origin URLs, and matching prerender action
+      // types.
+      /*allow_reuse=*/features::kPrerender2ReuseSearchResultHost.Get(),
       /*navigation_ui_data=*/nullptr);
   return SearchPreloadSignalResult::kPrerenderTriggered;
 }
 
 void SearchPreloadPipeline::CancelPrerender() {
   prerender_handle_.reset();
+}
+
+std::unique_ptr<content::PrerenderHandle>
+SearchPreloadPipeline::TakePrerenderHandle() {
+  return std::move(prerender_handle_);
 }
 
 bool SearchPreloadPipeline::IsPrefetchAlive() const {

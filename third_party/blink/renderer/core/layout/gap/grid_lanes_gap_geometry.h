@@ -25,11 +25,11 @@ using GridLanesEmptyOpenings = Vector<Vector<TrackOpeningCoordinates>>;
 // Records the start or end of an item's final border box in a lane.
 // Offsets are relative to the container fragment along the stacking axis.
 struct GridLanesOccupancyEvent {
-  // Orders item events at coincident offsets.
+  // Orders item events at coincident offsets so starts precede ends.
   enum class Kind : uint8_t {
     kItemStart,
-    kItemEnd,
     kOccupiedStart,
+    kItemEnd,
     kOccupiedEnd,
   };
 
@@ -180,11 +180,6 @@ class CORE_EXPORT GridLanesGapGeometry final : public GapGeometry {
   // order. Artificial boundaries do not consume slots.
   void AddCrossGapDecorationSlots(wtf_size_t gap_count);
 
-  // Returns the empty openings of a lane, as offsets along the stacking axis.
-  // `lane_index` counts only non-collapsed lanes.
-  const Vector<TrackOpeningCoordinates>& EmptyOpeningsForLane(
-      wtf_size_t lane_index) const;
-
   // A lane boundary separates adjacent non-collapsed tracks. Maps a lane
   // boundary to its grid-axis offset:
   //   lane boundary 0            -> grid-axis content start
@@ -245,12 +240,6 @@ class CORE_EXPORT GridLanesGapGeometry final : public GapGeometry {
       std::optional<wtf_size_t> cross_gap_owner_index,
       GapSegmentStateCursor& cursor,
       Vector<GapIntersection>& intersections) const override;
-
-  // Resolves cross-direction rule widths by geometric gap index, resetting
-  // stacking-axis sequences per lane and skipping artificial cross gaps.
-  Vector<int> ResolveCrossDecorationWidthsForDirection(
-      GridTrackSizingDirection cross_direction,
-      const GapDataList<int>& cross_rule_widths) const override;
 
   // Returns the widest decoration among the cross gaps of both adjacent lanes
   // that fall within the intersection, or within its whole overlap window.

@@ -22,7 +22,6 @@
 #include "ui/aura/window_occlusion_tracker.h"
 #include "ui/aura/window_tree_host_observer.h"
 #include "ui/base/ime/ime_key_event_dispatcher.h"
-#include "ui/base/ime/input_method.h"
 #include "ui/display/manager/content_protection_manager.h"
 #include "ui/display/manager/display_manager.h"
 #include "ui/gfx/geometry/point.h"
@@ -33,6 +32,10 @@ class WindowTreeHost;
 
 namespace gfx {
 class Insets;
+}
+
+namespace ui {
+class InputMethod;
 }
 
 namespace ash {
@@ -187,8 +190,7 @@ class ASH_EXPORT WindowTreeHostManager
   // are rendered on the correct display.
   void UpdateHostOfDisplayProviders();
 
-  typedef std::map<int64_t, raw_ptr<AshWindowTreeHost, DanglingUntriaged>>
-      WindowTreeHostMap;
+  typedef std::map<int64_t, raw_ptr<AshWindowTreeHost>> WindowTreeHostMap;
   // The mapping from display ID to its window tree host.
   WindowTreeHostMap window_tree_hosts_;
 

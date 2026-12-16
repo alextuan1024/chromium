@@ -159,10 +159,7 @@ public class NtpChromeColorsCoordinator implements ThemeBottomSheetObserver {
         mPropertyModel.set(NtpChromeColorsProperties.HIGHLIGHTED_ITEM_INDEX, primaryColorIndex);
     }
 
-    /**
-     * Called when the daily refresh switch changes state, either by the user or when {@link
-     * #prepareToShow()} or {@link #onBackgroundTypeChanged()} set it programmatically.
-     */
+    /** Called when the user toggles the daily refresh switch. */
     @VisibleForTesting
     void onDailyRefreshSwitchToggled(CompoundButton buttonView, boolean isChecked) {
         mIsDailyRefreshToggled = true;
@@ -181,8 +178,7 @@ public class NtpChromeColorsCoordinator implements ThemeBottomSheetObserver {
             return;
         }
 
-        // Nothing to do if the current color already has this setting. Showing the bottom sheet
-        // gets here, because checking the switch from code notifies this listener too.
+        // Nothing to do if the current color already has this setting.
         if (colorData.isChromeColorDailyRefreshEnabled() == isChecked) return;
 
         // Saves the current color again with the new setting, so that the setting is stored with
@@ -193,7 +189,7 @@ public class NtpChromeColorsCoordinator implements ThemeBottomSheetObserver {
                         PlatformType.ANDROID, isChecked, colorData.getNtpThemeColorInfo()));
         // The color with and without daily refresh are different entries in the theme history. The
         // bottom sheet only saves to the history on close when the color changed, so save it here.
-        configManager.maybeSaveUserSelectedBackgroundTypeToSharedPreference(mContext);
+        configManager.maybeSaveUserSelectedBackgroundTypeToSharedPreference();
     }
 
     /**
@@ -313,7 +309,7 @@ public class NtpChromeColorsCoordinator implements ThemeBottomSheetObserver {
 
         NtpThemeColorInfo colorInfo =
                 new NtpThemeColorFromHexInfo(
-                        mContext, mTypedBackgroundColor.intValue(), mTypedPrimaryColor.intValue());
+                        mTypedBackgroundColor.intValue(), mTypedPrimaryColor.intValue());
         onItemClicked(colorInfo);
     }
 

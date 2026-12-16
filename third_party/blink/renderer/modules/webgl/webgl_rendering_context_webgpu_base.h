@@ -7,6 +7,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_value.h"
@@ -26,9 +27,13 @@
 
 namespace blink {
 
+enum class ExternalImageError;
+
+struct ExternalImageSource;
+
+class CanvasToneMapping;
 class ExceptionState;
 class HTMLCanvasElement;
-class CanvasToneMapping;
 class HTMLImageElement;
 class HTMLVideoElement;
 class ImageBitmap;
@@ -40,10 +45,10 @@ class V8UnionElementOrElementImage;
 class V8UnionHTMLCanvasElementOrOffscreenCanvas;
 class VideoFrame;
 class WebGLActiveInfo;
-class WebGLObject;
 class WebGLBuffer;
 class WebGLCopyElementImageConfig;
 class WebGLFramebuffer;
+class WebGLObject;
 class WebGLProgram;
 class WebGLQuery;
 class WebGLRenderbuffer;
@@ -1285,6 +1290,7 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   bool IsOpaque() const override;
   base::ByteSize AllocatedBufferSize() const override;
   bool isContextLost() const override;
+  void LoseContext(LostContextMode) override;
   scoped_refptr<StaticBitmapImage> GetImage() override;
   void SetHdrMetadata(const gfx::HDRMetadata& hdr_metadata) override;
 
@@ -1302,6 +1308,7 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   cc::Layer* CcLayer() const override;
   void Reshape(gfx::Size old_size, gfx::Size new_size) override;
   void Stop() override;
+  void Dispose() override;
   void FinalizeFrame(FlushReason) override;
   scoped_refptr<ExportedCanvasResource> GetResourceForPushFrame(
       bool& should_call_push_frame) override;
@@ -1332,8 +1339,40 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   // Drawing Buffer.
   void EnsureDefaultFramebuffer();
 
-  void InitializeContext();
+  bool InitializeContext(String* error_msg);
+  void UpdateDynamicBindings();
   void Destroy();
+
+  struct TexImageSourceParams;
+
+  template <typename Source>
+  void TexImageFromSource(const TexImageSourceParams& params,
+                          Source* source,
+                          ExceptionState& exception_state);
+  void HandleExternalImageError(const char* function_name,
+                                ExternalImageError error,
+                                bool report_unexpected_error,
+                                ExceptionState& exception_state);
+
+  // Returns the bound texture, or null after generating an error.
+  WebGLTexture* ValidateTexImageSourceParams(
+      const TexImageSourceParams& params);
+
+  // Returns true if parameter validation succeeds, false after generating a GL
+  // error.
+  bool TexImageFromExternalImage(const TexImageSourceParams& params,
+                                 const ExternalImageSource& source,
+                                 bool flip_y,
+                                 bool premultiply_alpha);
+  void CopyExternalImageToTexture(const TexImageSourceParams& params,
+                                  WebGLTexture* texture,
+                                  const ExternalImageSource& source,
+                                  GLint skip_pixels,
+                                  GLint skip_rows,
+                                  GLsizei width,
+                                  GLsizei height,
+                                  bool flip_y,
+                                  bool premultiply_alpha);
 
   // Validates that the value fits in the positive value of a int32_t to ensure
   // that no clamping occurs when narrowing to GL integer parameters that may be
@@ -1384,6 +1423,11 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   bool ValidateProgramOrShader(const char* function_name,
                                const WebGLObject* object);
 
+  // Returns the WebGLTexture bound to `target` (TEXTURE_2D or a cube map face);
+  // otherwise generates INVALID_ENUM or INVALID_OPERATION and returns nullptr.
+  WebGLTexture* ValidateTexImage2DBinding(const char* function_name,
+                                          GLenum target);
+
   // Helper function for delete* (deleteBuffer, deleteProgram, etc) functions.
   // Return false if caller should return without further processing.
   bool DeleteObject(WebGLObject* object);
@@ -1407,6 +1451,15 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   void PrintWarningToConsole(const String& message);
 
   WebGLFramebuffer* GetBoundFramebuffer(GLenum target) const;
+
+  // Removes non-null `attachment` from any currently bound framebuffers.
+  void RemoveAttachmentFromBoundFramebuffers(WebGLObject* attachment);
+
+  void RenderbufferStorage(GLenum target,
+                           GLenum internalformat,
+                           GLsizei width,
+                           GLsizei height,
+                           std::optional<GLsizei> samples = std::nullopt);
 
   String GetGLString(GLenum name) const;
   // Helpers for getParameter.
@@ -1479,6 +1532,7 @@ class MODULES_EXPORT WebGLRenderingContextWebGPUBase
   Member<WebGLBuffer> uniform_buffer_binding_;
 
   Member<WebGLProgram> program_binding_;
+  Member<WebGLRenderbuffer> renderbuffer_binding_;
 
   // WebGL-specific pixel store parameters, set with pixelStorei. The standard
   // pixel store parameters are kept by ANGLE.

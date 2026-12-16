@@ -41,7 +41,6 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
-#include "chrome/browser/ui/toasts/toast_features.h"
 #include "chrome/browser/ui/toasts/toast_view.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -451,9 +450,8 @@ class TranslateManagerBrowserTest : public InProcessBrowserTest {
   void SetTranslateScript(const std::string& script) { script_ = script; }
 
   virtual void InitFeatures() {
-    scoped_feature_list_.InitWithFeatures(
-        {toast_features::kTranslateToast, features::kReadAnythingImprovedUi},
-        {});
+    scoped_feature_list_.InitAndEnableFeature(
+        features::kReadAnythingImprovedUi);
   }
 
  protected:
@@ -1177,8 +1175,9 @@ IN_PROC_BROWSER_TEST_F(TranslateManagerBrowserTest,
 
   // Set target language manually
   manager->SetPredefinedTargetLanguage(base::i18n::GetKnownLanguageTag("ru"));
-  EXPECT_EQ("ru", chrome_translate_client->GetLanguageState()
-                      .GetPredefinedTargetLanguage());
+  EXPECT_EQ(base::i18n::GetKnownLanguageTag("ru"),
+            chrome_translate_client->GetLanguageState()
+                .GetPredefinedTargetLanguage());
 
   SetTranslateScript(kTestValidScript);
 
@@ -1220,9 +1219,7 @@ class TranslateManagerPrerenderBrowserTest
             &TranslateManagerPrerenderBrowserTest::web_contents,
             base::Unretained(this))) {}
 
-  void InitFeatures() override {
-    scoped_feature_list_.InitAndEnableFeature(toast_features::kTranslateToast);
-  }
+  void InitFeatures() override {}
 
   content::WebContents* web_contents() {
     return browser()->tab_strip_model()->GetActiveWebContents();
@@ -1230,7 +1227,6 @@ class TranslateManagerPrerenderBrowserTest
 
  protected:
   content::test::PrerenderTestHelper prerender_helper_;
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 // TODO(crbug.com/520628534): Flaky.
@@ -1316,8 +1312,7 @@ class TranslateManagerBackForwardCacheBrowserTest
 
   void SetupFeaturesAndParameters() {
     scoped_feature_list_.InitWithFeaturesAndParameters(
-        content::GetDefaultEnabledBackForwardCacheFeaturesForTesting(
-            {{toast_features::kTranslateToast, {}}}),
+        content::GetDefaultEnabledBackForwardCacheFeaturesForTesting(),
         content::GetDefaultDisabledBackForwardCacheFeaturesForTesting(
             {// Entry to the cache can be slow during testing and cause
              // flakiness.
@@ -1740,8 +1735,8 @@ IN_PROC_BROWSER_TEST_F(TranslateManagerReadingModeBrowserTest,
   ToggleReadingMode();
   EXPECT_TRUE(base::test::RunUntil(
       [&]() { return chrome_translate_client->IsReadingModeOpen(); }));
-  ASSERT_EQ(controller->GetPresentationState(),
-            ReadAnythingController::PresentationState::kInImmersiveOverlay);
+  ASSERT_EQ(controller->GetWebUiOwner(),
+            ReadAnythingController::WebUiOwner::kImmersiveOverlay);
 
   ToggleReadingMode();
   EXPECT_TRUE(base::test::RunUntil(
@@ -1782,8 +1777,8 @@ IN_PROC_BROWSER_TEST_F(
   ASSERT_TRUE(WaitForReadingModeSidePanel());
   TogglePresentationFromSidePanel();
   ASSERT_TRUE(base::test::RunUntil([&]() {
-    return controller->GetPresentationState() ==
-           ReadAnythingController::PresentationState::kInImmersiveOverlay;
+    return controller->GetWebUiOwner() ==
+           ReadAnythingController::WebUiOwner::kImmersiveOverlay;
   }));
 
   // Reading Mode was opened for the translation, so reverting the translation
@@ -2155,8 +2150,8 @@ IN_PROC_BROWSER_TEST_F(TranslateManagerReadingModeBrowserTest,
   ASSERT_TRUE(controller);
   TogglePresentationFromSidePanel();
   EXPECT_TRUE(base::test::RunUntil([&]() -> bool {
-    return controller->GetPresentationState() ==
-           ReadAnythingController::PresentationState::kInImmersiveOverlay;
+    return controller->GetWebUiOwner() ==
+           ReadAnythingController::WebUiOwner::kImmersiveOverlay;
   }));
   EXPECT_TRUE(language_state->translation_pending());
   EXPECT_TRUE(language_state->pending_source_language().has_value());
@@ -2188,8 +2183,8 @@ IN_PROC_BROWSER_TEST_F(TranslateManagerReadingModeBrowserTest,
   ASSERT_TRUE(controller);
   TogglePresentationFromSidePanel();
   EXPECT_TRUE(base::test::RunUntil([&]() -> bool {
-    return controller->GetPresentationState() ==
-           ReadAnythingController::PresentationState::kInImmersiveOverlay;
+    return controller->GetWebUiOwner() ==
+           ReadAnythingController::WebUiOwner::kImmersiveOverlay;
   }));
   EXPECT_TRUE(chrome_translate_client->IsReadingModeOpen());
   EXPECT_TRUE(manager->GetLanguageState()->IsPageTranslated());
@@ -2232,8 +2227,8 @@ IN_PROC_BROWSER_TEST_F(
   // translation opens it in the side panel, next to the PDF.
   GetChromeTranslateClient()->OnPdfTranslationRequested();
   EXPECT_TRUE(base::test::RunUntil([&]() {
-    return controller->GetPresentationState() ==
-           ReadAnythingController::PresentationState::kInSidePanel;
+    return controller->GetWebUiOwner() ==
+           ReadAnythingController::WebUiOwner::kSidePanel;
   }));
 }
 
@@ -2276,7 +2271,7 @@ class TranslateManagerPdfBrowserTest : public TranslateManagerBrowserTest {
  protected:
   void InitFeatures() override {
     scoped_feature_list_.InitWithFeatures(
-        {kEnableTranslatePdf, features::kReadAnythingTranslateEntryPoint}, {});
+        {kEnableTranslatePdf, features::kReadAnythingTranslation}, {});
   }
 };
 

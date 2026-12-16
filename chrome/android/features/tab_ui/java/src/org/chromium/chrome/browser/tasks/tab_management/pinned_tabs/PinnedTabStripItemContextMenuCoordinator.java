@@ -13,7 +13,6 @@ import androidx.annotation.IdRes;
 import androidx.annotation.StringRes;
 import androidx.annotation.VisibleForTesting;
 
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -36,6 +35,7 @@ import org.chromium.chrome.tab_ui.R;
 import org.chromium.components.browser_ui.widget.ListItemBuilder;
 import org.chromium.components.collaboration.CollaborationService;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.widget.AnchoredPopupWindow.HorizontalOrientation;
@@ -104,7 +104,7 @@ public class PinnedTabStripItemContextMenuCoordinator
      * @param tabId The tab id of the interacting tab.
      */
     public void showMenu(RectProvider anchorViewRectProvider, int tabId) {
-        boolean isIncognito = mTabModelSupplier.get().isIncognitoBranded();
+        boolean isIncognito = getTabModel().isIncognitoBranded();
         createAndShowMenu(
                 anchorViewRectProvider,
                 tabId,
@@ -114,6 +114,9 @@ public class PinnedTabStripItemContextMenuCoordinator
                 HorizontalOrientation.LAYOUT_DIRECTION,
                 mActivity,
                 isIncognito);
+        if (isMenuShowing()) {
+            recordUserActionWithPrefix("Shown");
+        }
     }
 
     @Override
@@ -219,8 +222,8 @@ public class PinnedTabStripItemContextMenuCoordinator
 
             if (menuId == R.id.add_to_new_tab_group) {
                 tabModel.createSingleTabGroup(tab);
-                Token groupId = assumeNonNull(tab.getTabGroupId());
-                dialogManager.showDialog(groupId, tabModel);
+                TabGroupId groupId = assumeNonNull(tab.getTabGroupId());
+                dialogManager.showDialog(groupId.getToken(), tabModel);
                 recordUserActionWithPrefix("AddToNewGroup");
             } else if (menuId == R.id.add_to_tab_group) {
                 coordinator.showBottomSheet(List.of(tab));

@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/views/tabs/tab_group_header.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
 #include "chrome/app/vector_icons/vector_icons.h"
@@ -29,13 +31,13 @@
 #include "chrome/browser/ui/tabs/tab_group_attention_indicator.h"
 #include "chrome/browser/ui/tabs/tab_group_data.h"
 #include "chrome/browser/ui/tabs/tab_group_features.h"
+#include "chrome/browser/ui/tabs/tab_group_strings.h"
 #include "chrome/browser/ui/tabs/tab_style.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.h"
 #include "chrome/browser/ui/views/tabs/common/tab_group_style.h"
 #include "chrome/browser/ui/views/tabs/common/tab_group_unfocus_button.h"
-#include "chrome/browser/ui/views/tabs/groups/tab_group_accessibility.h"
 #include "chrome/browser/ui/views/tabs/groups/tab_group_editor_bubble_tracker.h"
 #include "chrome/browser/ui/views/tabs/groups/tab_group_editor_bubble_view.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
@@ -64,6 +66,7 @@
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/insets.h"
+#include "ui/gfx/geometry/rrect_f.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/geometry/skia_conversions.h"
 #include "ui/gfx/range/range.h"
@@ -152,24 +155,19 @@ int GetTitleVisualCenteringOffset(std::u16string_view title) {
 
 class TabGroupHighlightPathGenerator : public views::HighlightPathGenerator {
  public:
-  TabGroupHighlightPathGenerator(const views::View* title,
-                                 const TabGroupStyleViews& style)
-      : title_(title), style_(style) {}
+  explicit TabGroupHighlightPathGenerator(const TabGroupStyleViews& style)
+      : style_(style) {}
   TabGroupHighlightPathGenerator(const TabGroupHighlightPathGenerator&) =
       delete;
   TabGroupHighlightPathGenerator& operator=(
       const TabGroupHighlightPathGenerator&) = delete;
 
   // views::HighlightPathGenerator:
-  SkPath GetHighlightPath(const views::View* view) override {
-    return SkPath::RRect(SkRRect::MakeRectXY(
-        gfx::RectToSkRect(view->GetLocalBounds()),
-        style_->GetHighlightPathGeneratorCornerRadius(title_),
-        style_->GetHighlightPathGeneratorCornerRadius(title_)));
+  std::optional<gfx::RRectF> GetRoundRect(const gfx::RectF& rect) override {
+    return gfx::RRectF(rect, style_->GetHighlightPathGeneratorCornerRadii());
   }
 
  private:
-  const raw_ptr<const views::View, AcrossTasksDanglingUntriaged> title_;
   const raw_ref<const TabGroupStyleViews> style_;
 };
 
@@ -214,6 +212,7 @@ TabGroupHeader::TabGroupHeader(TabSlotController& tab_slot_controller,
   if (tab_group) {
     tab_group_data_observer_ =
         std::make_unique<tabs::TabGroupDataObserver>(tab_group);
+    agent_icon_ = tab_group_data_observer_->tab_group_data().agent_icon;
     SetHoverCardDataFrom(tab_group_data_observer_->tab_group_data());
     tab_group_data_observer_subscription_ =
         tab_group_data_observer_->RegisterTabGroupDataChangedCallback(
@@ -249,7 +248,7 @@ void TabGroupHeader::Init(const tab_groups::TabGroupId& group) {
   views::FocusRing::Install(title_chip_);
   views::HighlightPathGenerator::Install(
       title_chip_,
-      std::make_unique<TabGroupHighlightPathGenerator>(title_, *group_style_));
+      std::make_unique<TabGroupHighlightPathGenerator>(*group_style_));
   // The tab group gets painted with a solid color that may not contrast well
   // with the focus indicator, so draw an outline around the focus ring for it
   // to contrast with the solid color.
@@ -591,8 +590,13 @@ void TabGroupHeader::VisualsChanged() {
     }
   } else {
     group_title_ = tab_slot_controller_->GetGroupTitle(tab_group_id);
-    color_ = tab_slot_controller_->GetPaintedGroupColor(
-        tab_slot_controller_->GetGroupColorId(tab_group_id));
+    if (HasAgentIcon() && GetColorProvider()) {
+      color_ = GetColorProvider()->GetColor(
+          kColorTabGroupAgentHeaderBackgroundGradientStart);
+    } else {
+      color_ = tab_slot_controller_->GetPaintedGroupColor(
+          tab_slot_controller_->GetGroupColorId(tab_group_id));
+    }
   }
   should_show_header_icon_ = ShouldShowHeaderIcon();
 
@@ -604,16 +608,17 @@ void TabGroupHeader::VisualsChanged() {
   if (unfocus_chip_) {
     unfocus_chip_->SetVisible(is_focused);
     unfocus_chip_->SetGroupColorData(
-        tab_slot_controller_->GetGroupColorId(tab_group_id), is_ephemeral_);
+        tab_slot_controller_->GetGroupColorId(tab_group_id), is_ephemeral_,
+        HasAgentIcon());
     unfocus_chip_->UpdateAccessibleName();
     if (is_focused) {
-      const gfx::Point origin = TabGroupStyle::GetTitleChipOffset(std::nullopt);
-      const int chip_height = GetChipHeight();
+      const gfx::Point origin = TabGroupStyle::GetHeaderOffset(std::nullopt);
+      const int unfocus_height = TabGroupStyle::GetUnfocusButtonHeight();
       const int unfocus_width =
-          unfocus_chip_->GetPreferredSize(views::SizeBounds({}, chip_height))
+          unfocus_chip_->GetPreferredSize(views::SizeBounds({}, unfocus_height))
               .width();
       unfocus_chip_->SetBounds(origin.x(), GetChipY(), unfocus_width,
-                               chip_height);
+                               unfocus_height);
     }
   }
 
@@ -656,6 +661,11 @@ bool TabGroupHeader::ShouldShowAttentionIndicator() const {
   return is_collapsed_ && tab_group->GetTabGroupFeatures()
                               ->attention_indicator()
                               ->GetHasAttention();
+}
+
+bool TabGroupHeader::IsGroupFocused() const {
+  return group().has_value() &&
+         tab_slot_controller_->GetFocusedGroup() == group();
 }
 
 TabStyle::SeparatorOpacities TabGroupHeader::GetSeparatorOpacitiesForTesting()
@@ -713,6 +723,11 @@ std::u16string_view TabGroupHeader::GetTitleTextForTesting() const {
   return title_->GetText();
 }
 
+void TabGroupHeader::ApplyTabGroupDataForTesting(
+    const tabs::TabGroupData& tab_group_data) {
+  ApplyTabGroupData(tab_group_data);
+}
+
 int TabGroupHeader::GetDesiredWidth() const {
   const int overlap_margin = group_style_->GetTabGroupViewOverlap() * 2;
   return overlap_margin + GetUnfocusChipWidthWithGap() + title_chip_->width();
@@ -722,15 +737,22 @@ int TabGroupHeader::GetChipHeight() const {
   const bool is_focused =
       is_ephemeral_ ||
       tab_slot_controller_->GetFocusedGroup() == group().value();
-  return is_focused ? TabGroupStyle::GetFocusedChipHeight()
-                    : TabGroupStyle::GetEmptyChipSize();
+  return TabGroupStyle::GetHeaderHeight(is_focused);
 }
 
 int TabGroupHeader::GetChipY() const {
-  return TabGroupStyle::GetTitleChipOffset(GetChipHeight()).y();
+  return TabGroupStyle::GetHeaderOffset(GetChipHeight()).y();
+}
+
+bool TabGroupHeader::HasAgentIcon() const {
+  return !is_ephemeral_ && !agent_icon_.IsEmpty();
 }
 
 bool TabGroupHeader::ShouldShowHeaderIcon() const {
+  if (HasAgentIcon()) {
+    return true;
+  }
+
   const bool supports_shared_groups = SupportsDataSharing();
   if (!supports_shared_groups) {
     return false;
@@ -768,34 +790,62 @@ void TabGroupHeader::SetCollapsedState() {
   }
 }
 
+SkColor TabGroupHeader::GetForegroundColor() const {
+  if (is_ephemeral_ && GetColorProvider()) {
+    const bool frame_active = GetWidget() && GetWidget()->ShouldPaintAsActive();
+    return GetColorProvider()->GetColor(
+        frame_active ? kColorTabGroupEphemeralHeaderForegroundFrameActive
+                     : kColorTabGroupEphemeralHeaderForegroundFrameInactive);
+  }
+  if (HasAgentIcon() && GetColorProvider()) {
+    return GetColorProvider()->GetColor(kColorTabGroupAgentHeaderForeground);
+  }
+  return color_utils::GetColorWithMaxContrast(color_);
+}
+
+std::unique_ptr<views::Background> TabGroupHeader::CreateHeaderChipBackground(
+    bool is_titled,
+    bool is_focused,
+    const gfx::RoundedCornersF& radii) const {
+  if (HasAgentIcon()) {
+    return TabGroupStyle::CreateAgentHeaderBackground(
+        kColorTabGroupAgentHeaderBackgroundGradientStart,
+        kColorTabGroupAgentHeaderBackgroundGradientEnd, radii);
+  }
+  if (!is_titled && !is_focused) {
+    return group_style_->GetEmptyTitleChipBackground(color_);
+  }
+  return views::CreateRoundedRectBackground(color_, radii);
+}
+
 void TabGroupHeader::UpdateTitleView() {
   title_->SetText(group_title_);
 
   if (!group_title_.empty()) {
-    if (is_ephemeral_ && GetColorProvider()) {
-      const bool frame_active =
-          GetWidget() && GetWidget()->ShouldPaintAsActive();
-      title_->SetEnabledColor(GetColorProvider()->GetColor(
-          frame_active ? kColorTabGroupEphemeralHeaderForegroundFrameActive
-                       : kColorTabGroupEphemeralHeaderForegroundFrameInactive));
-    } else {
-      title_->SetEnabledColor(color_utils::GetColorWithMaxContrast(color_));
-    }
+    title_->SetEnabledColor(GetForegroundColor());
   }
 }
 
 void TabGroupHeader::UpdateSyncIconView() {
   sync_icon_->SetVisible(should_show_header_icon_);
-  if (should_show_header_icon_) {
-    bool use_share_icon = SupportsDataSharing();
-    sync_icon_->SetImage(ui::ImageModel::FromVectorIcon(
-        use_share_icon ? features::IsRoundedIconsEnabled() ? kGroupCustomIcon
-                                                           : kPeopleGroupOldIcon
-        : features::IsRoundedIconsEnabled() ? vector_icons::kSyncIcon
-                                            : kTabGroupsSyncOldIcon,
-        color_utils::GetColorWithMaxContrast(color_),
-        group_style_->GetSyncIconWidth()));
+  if (!should_show_header_icon_) {
+    return;
   }
+  const int icon_size = base::ClampRound(group_style_->GetSyncIconWidth());
+  sync_icon_->SetImageSize(gfx::Size(icon_size, icon_size));
+  const SkColor fg_color = GetForegroundColor();
+  if (HasAgentIcon()) {
+    sync_icon_->SetImage(TabGroupStyle::ResolveAgentHeaderIcon(
+        agent_icon_, fg_color, icon_size, GetColorProvider()));
+    return;
+  }
+  bool use_share_icon = SupportsDataSharing();
+  sync_icon_->SetImage(ui::ImageModel::FromVectorIcon(
+      use_share_icon ? features::IsRoundedIconsEnabled() ? kGroupCustomIcon
+                                                         : kPeopleGroupOldIcon
+      : features::IsRoundedIconsEnabled() ? vector_icons::kSyncIcon
+                                          : kTabGroupsSyncOldIcon,
+      fg_color, icon_size));
 }
 
 void TabGroupHeader::UpdateAttentionIndicatorView() {
@@ -809,8 +859,7 @@ void TabGroupHeader::UpdateAttentionIndicatorView() {
   attention_indicator_->SetVisible(should_show_attention_indicator);
   if (should_show_attention_indicator) {
     attention_indicator_->SetImage(ui::ImageModel::FromVectorIcon(
-        kDefaultTouchFaviconMaskCustomIcon,
-        color_utils::GetColorWithMaxContrast(color_),
+        kDefaultTouchFaviconMaskCustomIcon, GetForegroundColor(),
         group_style_->GetAttentionIndicatorWidth()));
   }
 }
@@ -829,32 +878,26 @@ void TabGroupHeader::CreateHeaderWithoutTitle() {
   const int chip_height = GetChipHeight();
   const int chip_y = GetChipY();
   const int empty_width = chip_height;
-  const gfx::Point empty_origin =
-      TabGroupStyle::GetTitleChipOffset(std::nullopt);
+  const gfx::Point empty_origin = TabGroupStyle::GetHeaderOffset(std::nullopt);
 
   const bool is_focused =
       is_ephemeral_ ||
       tab_slot_controller_->GetFocusedGroup() == group().value();
-  const float radius = is_focused ? TabGroupStyle::GetFocusedChipCornerRadius()
-                                  : TabGroupStyle::GetChipCornerRadius();
-  const gfx::RoundedCornersF radii =
-      is_focused ? gfx::RoundedCornersF(2.0f, radius, radius, 2.0f)
-                 : gfx::RoundedCornersF(radius);
 
+  const gfx::RoundedCornersF radii = TabGroupStyle::GetHeaderCornerRadii(
+      TabStripOrientation::kHorizontal, is_focused ? 1.0f : 0.0f);
   title_chip_->SetBounds(empty_origin.x() + GetUnfocusChipWidthWithGap(),
                          chip_y, empty_width, chip_height);
   title_chip_->SetBackground(
-      is_focused ? views::CreateRoundedRectBackground(color_, radii)
-                 : group_style_->GetEmptyTitleChipBackground(color_));
+      CreateHeaderChipBackground(/*is_titled=*/false, is_focused, radii));
 
   const int sync_icon_width = group_style_->GetSyncIconWidth();
 
   if (should_show_header_icon_) {
     const bool should_show_attention_indicator = ShouldShowAttentionIndicator();
     if (should_show_attention_indicator) {
-      const gfx::Insets title_chip_insets =
-          is_focused ? TabGroupStyle::GetInsetsForFocusedHeaderChip()
-                     : TabGroupStyle::GetInsetsForHeaderChip();
+      const gfx::Insets title_chip_insets = TabGroupStyle::GetHeaderInsets(
+          TabStripOrientation::kHorizontal, is_focused);
       const int title_chip_vertical_inset = 0;
       gfx::Rect title_chip_bounds = title_chip_->GetLocalBounds();
       const int attention_indicator_width =
@@ -926,27 +969,21 @@ void TabGroupHeader::CreateHeaderWithTitle() {
   const bool is_focused =
       is_ephemeral_ ||
       tab_slot_controller_->GetFocusedGroup() == group().value();
-  const gfx::Insets title_chip_insets =
-      is_focused ? TabGroupStyle::GetInsetsForFocusedHeaderChip()
-                 : TabGroupStyle::GetInsetsForHeaderChip();
+  const gfx::Insets title_chip_insets = TabGroupStyle::GetHeaderInsets(
+      TabStripOrientation::kHorizontal, is_focused);
   const int chip_height = GetChipHeight();
   const int title_chip_width =
       std::max(chip_height, total_content_width + title_chip_insets.width());
 
   const int chip_y = GetChipY();
-  const gfx::Point named_origin =
-      TabGroupStyle::GetTitleChipOffset(std::nullopt);
+  const gfx::Point named_origin = TabGroupStyle::GetHeaderOffset(std::nullopt);
 
-  const int corner_radius = is_focused
-                                ? TabGroupStyle::GetFocusedChipCornerRadius()
-                                : TabGroupStyle::GetChipCornerRadius();
-  const gfx::RoundedCornersF radii =
-      is_focused
-          ? gfx::RoundedCornersF(2.0f, corner_radius, corner_radius, 2.0f)
-          : gfx::RoundedCornersF(corner_radius);
+  const gfx::RoundedCornersF radii = TabGroupStyle::GetHeaderCornerRadii(
+      TabStripOrientation::kHorizontal, is_focused ? 1.0f : 0.0f);
   title_chip_->SetBounds(named_origin.x() + GetUnfocusChipWidthWithGap(),
                          chip_y, title_chip_width, chip_height);
-  title_chip_->SetBackground(views::CreateRoundedRectBackground(color_, radii));
+  title_chip_->SetBackground(
+      CreateHeaderChipBackground(/*is_titled=*/true, is_focused, radii));
 
   // Set the bounds of the sync icon first, followed by the title.
   const int start_of_sync_icon = title_chip_insets.left();
@@ -1001,9 +1038,25 @@ void TabGroupHeader::UpdateAccessibleName() {
 }
 
 void TabGroupHeader::OnTabGroupDataChanged() {
-  const tabs::TabGroupData& tab_group_data =
-      tab_group_data_observer_->tab_group_data();
+  ApplyTabGroupData(tab_group_data_observer_->tab_group_data());
+}
+
+void TabGroupHeader::ApplyTabGroupData(
+    const tabs::TabGroupData& tab_group_data) {
   SetHoverCardDataFrom(tab_group_data);
+  if (!IsValid()) {
+    return;
+  }
+  if (agent_icon_ != tab_group_data.agent_icon) {
+    const bool had_agent_icon = HasAgentIcon();
+    const int old_width = GetDesiredWidth();
+    agent_icon_ = tab_group_data.agent_icon;
+    VisualsChanged();
+    if (had_agent_icon != HasAgentIcon() || GetDesiredWidth() != old_width) {
+      tab_slot_controller_->OnGroupContentsChanged(group().value());
+    }
+    return;
+  }
   UpdateAttentionIndicatorView();
   UpdateAccessibleName();
 }

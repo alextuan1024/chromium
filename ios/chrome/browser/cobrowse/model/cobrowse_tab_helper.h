@@ -11,11 +11,11 @@
 #import "ios/web/public/web_state_observer.h"
 #import "ios/web/public/web_state_user_data.h"
 
-class TemplateURLService;
-
+enum class AssistantAimDismissalReason;
+enum class AssistantAimEphemeralPreservedEvent;
 @class CobrowseContext;
-
 @protocol SceneCommands;
+class TemplateURLService;
 
 // Tab helper that listens for new tabs to triggers or not the cobrowse view.
 class CobrowseTabHelper : public web::WebStateObserver,
@@ -43,8 +43,13 @@ class CobrowseTabHelper : public web::WebStateObserver,
     // Sets the context directly.
     virtual void SetCobrowseContext(CobrowseContext* context) = 0;
 
-    // Terminates the cobrowse session and hides the assistant.
-    virtual void TerminateSession() = 0;
+    // Terminates the cobrowse session and hides the assistant for `reason`.
+    virtual void TerminateSession(AssistantAimDismissalReason reason) = 0;
+
+    // Records an event that preserved the active ephemeral bottom sheet session
+    // (logged at most once per event type per session).
+    virtual void RecordEphemeralPreservedEvent(
+        AssistantAimEphemeralPreservedEvent event) = 0;
   };
 
   CobrowseTabHelper(const CobrowseTabHelper&) = delete;
@@ -63,6 +68,8 @@ class CobrowseTabHelper : public web::WebStateObserver,
   void WasHidden(web::WebState* web_state) override;
   void DidStartNavigation(web::WebState* web_state,
                           web::NavigationContext* navigation_context) override;
+  void DidFinishNavigation(web::WebState* web_state,
+                           web::NavigationContext* navigation_context) override;
   void WebStateDestroyed(web::WebState* web_state) override;
 
  private:

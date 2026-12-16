@@ -27,7 +27,7 @@ import type {Token} from 'chrome://resources/mojo/mojo/public/mojom/base/token.m
 
 import type {SelectableLazyListElement} from './selectable_lazy_list.js';
 import {NO_SELECTION, selectorNavigationKeys} from './selectable_lazy_list.js';
-import {ariaLabel, getDisplayHostnameForUrl, getHostname, getTabGroupTitle, getTitle, normalizeURL, SplitViewData, TabData, TabGroupData, TabItemType, tokenEquals, tokenToString} from './tab_data.js';
+import {ariaLabel, getDisplayHostnameForUrl, getHostname, getTabGroupTitle, getTitle, SplitViewData, TabData, TabGroupData, TabItemType, tokenEquals, tokenToString} from './tab_data.js';
 import type {ItemData} from './tab_data.js';
 import type {BrowserProxy, ProfileData, RecentlyClosedTab, Tab, TabGroup, TabsRemovedInfo, TabUpdateInfo} from './tab_search.mojom-webui.js';
 import {browserProxyFactory} from './tab_search.mojom-webui.js';
@@ -127,7 +127,6 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
       searchOptions_: {type: Object},
       recentlyClosedDefaultItemDisplayCount_: {type: Number},
       activeSelectionId_: {type: String},
-      webuiRoundedIconsEnabled_: {type: Boolean},
     };
   }
 
@@ -166,7 +165,7 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
   protected accessor searchResultText_: string = '';
   private accessor activeSelectionId_: string|undefined;
   protected accessor shortcut_: string = loadTimeData.getString('shortcutText');
-  protected accessor webuiRoundedIconsEnabled_: boolean =
+  protected readonly webuiRoundedIconsEnabled_: boolean =
       loadTimeData.getBoolean('webuiRoundedIconsEnabled');
   override autofocus: boolean = false;
 
@@ -331,9 +330,10 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
 
     this.apiProxy_.handler.getProfileData().then(({profileData}) => {
       this.metricsReporter.measure('TabListDataReceived')
-          .then(
-              e => this.metricsReporter.umaReportTime(
-                  'Tabs.TabSearch.WebUI.TabListDataReceived2', e))
+          .then(e => {
+            this.metricsReporter.umaReportTime(
+                'Tabs.TabSearch.WebUI.TabListDataReceived2', e);
+          })
           .then(() => this.metricsReporter.clearMark('TabListDataReceived'))
           // Ignore silently if mark 'TabListDataReceived' is missing.
           .catch(() => {});
@@ -418,9 +418,10 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
     }
 
     this.metricsReporter.measure('TabUpdated')
-        .then(
-            e => this.metricsReporter.umaReportTime(
-                'Tabs.TabSearch.Mojo.TabUpdated', e))
+        .then(e => {
+          this.metricsReporter.umaReportTime(
+              'Tabs.TabSearch.Mojo.TabUpdated', e);
+        })
         .then(() => this.metricsReporter.clearMark('TabUpdated'))
         // Ignore silently if mark 'TabUpdated' is missing.
         .catch(() => {});
@@ -595,17 +596,14 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
         this.recordMetricsForAction(
             itemData.inActiveWindow ? 'SwitchTab' : 'SwitchTabOtherWindow',
             tabIndex);
-        this.apiProxy_.handler.switchToTab(
-            {tabId: (itemData as TabData).tab.tabId});
+        this.switchToTab_((itemData as TabData).tab.tabId);
         action = 'SwitchTab';
         break;
       case TabItemType.OPEN_SPLIT:
         this.recordMetricsForAction(
             itemData.inActiveWindow ? 'SwitchTab' : 'SwitchTabOtherWindow',
             tabIndex);
-        this.apiProxy_.handler.switchToTab({
-          tabId: (itemData as SplitViewData).tabs![0].tabId,
-        });
+        this.switchToTab_((itemData as SplitViewData).tabs![0].tabId);
         action = 'SwitchTab';
         break;
       case TabItemType.RECENTLY_CLOSED_TAB:
@@ -629,17 +627,23 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
         action = 'OpenRecentlyClosedEntry';
         break;
       default:
-        throw new Error('ItemData is of invalid type.');
+        assertNotReachedCase(itemData.type, 'ItemData is of invalid type.');
     }
     chrome.metricsPrivate.recordTime(
         `Tabs.TabSearch.WebUI.TimeTo${action}In${state}List`,
         Math.round(Date.now() - this.windowShownTimestamp_));
   }
 
+  private switchToTab_(tabId: number) {
+    // Ignore rejections if the pipe closes before the reply arrives.
+    this.apiProxy_.handler.switchToTab({tabId}).catch(() => {});
+  }
+
   private openRecentlyClosedEntry_(id: number, isTab: boolean) {
     this.tabSearchApiProxy_.recordRecentlyClosedItemOpenAction(
         !!this.searchText_, isTab);
-    this.apiProxy_.handler.openRecentlyClosedEntry(id);
+    // Ignore rejections if the pipe closes before the reply arrives.
+    this.apiProxy_.handler.openRecentlyClosedEntry(id).catch(() => {});
   }
 
   protected onItemClose_(e: Event) {
@@ -733,9 +737,10 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
         profileData.recentlyClosedTabs.filter(tab => !tab.splitId);
 
     this.recentlyClosedTabs_ = [
-      ...recentlyClosedTabsFiltered.map(
-          tab => this.tabData_(
-              tab, false, TabItemType.RECENTLY_CLOSED_TAB, this.tabGroupsMap_)),
+      ...recentlyClosedTabsFiltered.map(tab => {
+        return this.tabData_(
+            tab, false, TabItemType.RECENTLY_CLOSED_TAB, this.tabGroupsMap_);
+      }),
       ...recentlyClosedSplitViews,
     ];
 
@@ -865,11 +870,11 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
       e.preventDefault();
 
     } else if (e.key === 'Enter') {
-      if (this.$.tabsList.selectedItem) {
-        const itemData = (this.$.tabsList.selectedItem as TabSearchItemElement |
-                          TabSearchGroupItemElement)
-                             .data;
-        this.tabItemAction_(itemData, this.getSelectedTabIndex());
+      const selectedItem =
+          this.$.tabsList.selectedItem as TabSearchItemElement |
+          TabSearchGroupItemElement | TabSearchSplitItemElement | null;
+      if (selectedItem?.data) {
+        this.tabItemAction_(selectedItem.data, this.getSelectedTabIndex());
       }
       e.stopPropagation();
     }
@@ -886,8 +891,7 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
   private tabData_(
       tab: Tab|RecentlyClosedTab, inActiveWindow: boolean, type: TabItemType,
       tabGroupsMap: Map<string, TabGroup>): TabData {
-    const tabData = new TabData(
-        tab, type, getDisplayHostnameForUrl(new URL(normalizeURL(tab.url))));
+    const tabData = new TabData(tab, type, getDisplayHostnameForUrl(tab.url));
 
     if (tab.groupId) {
       tabData.tabGroup = tabGroupsMap.get(tokenToString(tab.groupId));
@@ -993,6 +997,8 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
           (isMedia || filteredMediaTabs.length === 0) ?
           1 :
           filteredMediaTabs.length + 2;
+    } else {
+      this.initiallySelectedIndex_ = 1;
     }
 
     if (this.searchText_.length === 0) {
@@ -1098,7 +1104,6 @@ export class TabSearchPageElement extends TabSearchSearchFieldBase {
     tabsList.setSelected(
         Math.min(Math.max(selectedIndex, 0), this.lastSelectableIndex_()));
   }
-
 
   protected onSelectedChange_(
       e: CustomEvent<

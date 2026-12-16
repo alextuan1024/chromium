@@ -653,6 +653,92 @@ public class BottomControlsStackerUnitTest {
     }
 
     @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void reposition_ScrollOff_OneLayer_RequestNewFrame_controlsInBrowser() {
+        TestLayer layer =
+                new TestLayer(
+                        BOTTOM_LAYER,
+                        100,
+                        LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        mBottomControlsStacker.addLayer(layer);
+
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(mBrowserControlsSizer).setBottomControlsHeight(100, 0);
+
+        // With CIB, requestNewFrame is true while scrolling. Without a height animation running,
+        // the scroll offset should move the layer rather than being clamped as a height change.
+        onBottomControlsOffsetChanged(0, 0, true);
+        assertLayerYOffset(layer, 0);
+
+        // Scroll down.
+        onBottomControlsOffsetChanged(60, 0, true);
+        assertLayerYOffset(layer, 60);
+
+        // Controls Full scroll off.
+        onBottomControlsOffsetChanged(100, 0, true);
+        assertLayerYOffset(layer, 100);
+
+        // Scroll up.
+        onBottomControlsOffsetChanged(30, 0, true);
+        assertLayerYOffset(layer, 30);
+
+        // Controls fully visible.
+        onBottomControlsOffsetChanged(0, 0, true);
+        assertLayerYOffset(layer, 0);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void reposition_Mixed_BottomLayerNoScroll_OffsetOverridden_controlsInBrowser() {
+        // With CIB, the offsets are always overridden, and the browser moves the controls by
+        // scrolling them, so the layers should follow the offsets rather than staying at rest.
+        doReturn(true).when(mBrowserControlsSizer).offsetOverridden();
+        TestLayer top =
+                new TestLayer(
+                        TOP_LAYER,
+                        100,
+                        LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        TestLayer bottom =
+                new TestLayer(
+                        BOTTOM_LAYER,
+                        10,
+                        LayerScrollBehavior.NEVER_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        mBottomControlsStacker.addLayer(top);
+        mBottomControlsStacker.addLayer(bottom);
+
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(mBrowserControlsSizer).setBottomControlsHeight(110, 10);
+
+        // Controls fully visible.
+        onBottomControlsOffsetChanged(0, 10, false);
+        assertLayerYOffset(top, -10);
+        assertLayerYOffset(bottom, 0);
+
+        // Scroll down.
+        onBottomControlsOffsetChanged(50, 10, false);
+        assertLayerYOffset(top, 40);
+        assertLayerYOffset(bottom, 0);
+
+        // Top layer fully scrolled off, the bottom layer stays.
+        onBottomControlsOffsetChanged(100, 10, false);
+        assertLayerYOffset(top, 90);
+        assertLayerYOffset(bottom, 0);
+
+        // Scroll up.
+        onBottomControlsOffsetChanged(5, 10, false);
+        assertLayerYOffset(top, -5);
+        assertLayerYOffset(bottom, 0);
+
+        // Controls fully visible.
+        onBottomControlsOffsetChanged(0, 10, false);
+        assertLayerYOffset(top, -10);
+        assertLayerYOffset(bottom, 0);
+    }
+
+    @Test
     public void reposition_ScrollOff_TwoLayers_AppliedByBrowser() {
         TestLayer top =
                 new TestLayer(
@@ -1165,6 +1251,50 @@ public class BottomControlsStackerUnitTest {
         // When animation finished, the hidden layer has its yOffset is set to its height.
         onBottomControlsOffsetChanged(0, 0, true);
         assertLayerYOffset(top, 100);
+        assertLayerYOffset(bottom, 0);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void reposition_RemoveLayer_RemoveTop_Animated_controlsInBrowser() {
+        TestLayer top =
+                new TestLayer(
+                        TOP_LAYER,
+                        100,
+                        LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        TestLayer bottom =
+                new TestLayer(
+                        BOTTOM_LAYER,
+                        10,
+                        LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        mBottomControlsStacker.addLayer(top);
+        mBottomControlsStacker.addLayer(bottom);
+
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(mBrowserControlsSizer).setBottomControlsHeight(110, 0);
+
+        onBottomControlsOffsetChanged(0, 0, false);
+        assertLayerYOffset(top, -10);
+        assertLayerYOffset(bottom, 0);
+
+        // With CIB, the height-animation clamp still applies while a real height animation runs.
+        top.setVisibility(LayerVisibility.HIDING);
+        mBottomControlsStacker.requestLayerUpdate(true);
+        verify(mBrowserControlsSizer).setBottomControlsHeight(10, 0);
+        mBottomControlsStacker.onBottomControlsHeightAnimationStarted();
+
+        onBottomControlsOffsetChanged(-100, 0, true);
+        assertLayerYOffset(top, -10);
+        assertLayerYOffset(bottom, 0);
+
+        onBottomControlsOffsetChanged(-60, 0, true);
+        assertLayerYOffset(top, 30);
+        assertLayerYOffset(bottom, 0);
+
+        onBottomControlsOffsetChanged(-20, 0, true);
+        assertLayerYOffset(top, 70);
         assertLayerYOffset(bottom, 0);
     }
 
@@ -1916,6 +2046,36 @@ public class BottomControlsStackerUnitTest {
     }
 
     @Test
+    @EnableFeatures(ChromeFeatureList.CONTROLS_IN_BROWSER)
+    public void testOnControlsConstraintsChanged_controlsInBrowser_noBottomConstraints() {
+        TestLayer top =
+                new TestLayer(
+                        TOP_LAYER,
+                        150,
+                        LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        TestLayer bottom =
+                new TestLayer(
+                        BOTTOM_LAYER,
+                        20,
+                        LayerScrollBehavior.NEVER_SCROLL_OFF,
+                        LayerVisibility.VISIBLE);
+        mBottomControlsStacker.addLayer(top);
+        mBottomControlsStacker.addLayer(bottom);
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(mBrowserControlsSizer).setBottomControlsHeight(170, 20);
+
+        BrowserControlsOffsetTagsInfo tagsInfo = new BrowserControlsOffsetTagsInfo();
+        mBottomControlsStacker.onOffsetTagsInfoChanged(null, tagsInfo, 0, false);
+
+        // The additional height is still reported, but with CIB the browser moves the controls,
+        // so no OffsetTag constraints are set for the bottom controls.
+        verify(mBrowserControlsSizer)
+                .setBottomControlsAdditionalHeight(TestLayer.ADDITIONAL_HEIGHT);
+        assertNull(tagsInfo.mBottomControlsConstraints);
+    }
+
+    @Test
     public void testOnControlsConstraintsChanged_clearOffsetTag() {
         TestLayer topLayer =
                 new TestLayer(
@@ -2309,6 +2469,44 @@ public class BottomControlsStackerUnitTest {
         // onBrowserControlsOffsetUpdate again.
         onBottomControlsOffsetChanged(0, 0, false);
         verify(layer, times(2)).onBrowserControlsOffsetUpdate(anyInt());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.BOTTOM_CONTROLS_JANK_IMPROVEMENT)
+    public void repositionLayers_clearsHiddenCacheWhenVisibleBeforeReposition() {
+        doReturn(true).when(mBrowserControlsSizer).offsetOverridden();
+        TestLayer layer =
+                spy(
+                        new TestLayer(
+                                BOTTOM_LAYER,
+                                50,
+                                LayerScrollBehavior.DEFAULT_SCROLL_OFF,
+                                LayerVisibility.VISIBLE));
+        mBottomControlsStacker.addLayer(layer);
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(layer, times(1)).onBrowserControlsOffsetUpdate(anyInt());
+
+        // Hide the layer so mDispatchedHiddenYOffsets records the hidden offset.
+        layer.setVisibility(LayerVisibility.HIDDEN);
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(layer, times(2)).onBrowserControlsOffsetUpdate(anyInt());
+        verify(layer, times(1)).onBrowserControlsOffsetUpdate(50);
+
+        // Flip back to VISIBLE during a deferred visibility update without repositioning yet.
+        layer.setVisibility(LayerVisibility.VISIBLE);
+        mBottomControlsStacker.updateLayerVisibilitiesAndSizes();
+        assertTrue(mBottomControlsStacker.isLayerVisible(BOTTOM_LAYER));
+
+        // Flip back to HIDDEN before any reposition runs; the hidden offset should be dispatched
+        // again because updateLayerVisibilities() cleared mDispatchedHiddenYOffsets.
+        layer.setVisibility(LayerVisibility.HIDDEN);
+        mBottomControlsStacker.requestLayerUpdate(false);
+        verify(layer, times(2)).onBrowserControlsOffsetUpdate(50);
+        verify(layer, times(3)).onBrowserControlsOffsetUpdate(anyInt());
+
+        // Subsequent repositionings while still HIDDEN remain deduplicated.
+        onBottomControlsOffsetChanged(0, 0, false);
+        verify(layer, times(3)).onBrowserControlsOffsetUpdate(anyInt());
     }
 
     @Test

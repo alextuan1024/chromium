@@ -1246,20 +1246,6 @@ Unknown properties are collapsed to zero. -->
 
 <!-- LINT.ThenChange(//ash/public/cpp/accessibility_controller_enums.h:AutoclickEventType) -->
 
-<!-- LINT.IfChange(AXTreeFixingClientScreenAIRequestType) -->
-
-<enum name="AXTreeFixingClientScreenAIRequestType">
-  <summary>
-    The various types of requests that an AXTreeFixing client can make to
-    ScreenAI.
-  </summary>
-  <int value="0" label="Invalid tree (contains kMain)"/>
-  <int value="1" label="Request before service initialized"/>
-  <int value="2" label="Valid"/>
-</enum>
-
-<!-- LINT.ThenChange(//chrome/browser/accessibility/tree_fixing/internal/ax_tree_fixing_screen_ai_service.cc:AXTreeFixingClientScreenAIRequestType) -->
-
 <!-- LINT.IfChange(AXTreeSnapshotErrorReason) -->
 
 <enum name="AXTreeSnapshotErrorReason">
@@ -1285,6 +1271,7 @@ Unknown properties are collapsed to zero. -->
   <int value="5" label="HasFallbackContent"/>
   <int value="6" label="HasAriaAttributes"/>
   <int value="7" label="NeedsA11ySupport"/>
+  <int value="8" label="ManagedByApplication"/>
 </enum>
 
 <!-- LINT.ThenChange(//third_party/blink/renderer/core/html/canvas/html_canvas_accessibility_manager.h:CanvasAccessibilityHeuristicResult) -->
@@ -1293,7 +1280,7 @@ Unknown properties are collapsed to zero. -->
 
 <enum name="CaptionBubbleErrorType">
   <int value="0" label="Generic"/>
-  <int value="1" label="Media foundation renderer unsupported"/>
+  <int value="1" label="External audio renderer unsupported"/>
 </enum>
 
 <!-- LINT.ThenChange(//components/live_caption/views/caption_bubble_model.h:CaptionBubbleErrorType) -->
@@ -1686,7 +1673,7 @@ Unknown properties are collapsed to zero. -->
              desktop version of the site."/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeManager.java:DistillationResult) -->
+<!-- LINT.ThenChange(//chrome/browser/reader_mode/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeManager.java:DistillationResult) -->
 
 <!-- LINT.IfChange(ReaderModeEntryPoint)-->
 
@@ -1699,7 +1686,7 @@ Unknown properties are collapsed to zero. -->
   <int value="4" label="Through the context menu"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeManager.java:ReaderModeEntryPoint) -->
+<!-- LINT.ThenChange(//chrome/browser/reader_mode/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeManager.java:ReaderModeEntryPoint) -->
 
 <!-- LINT.IfChange(JAWSMajorVersion)-->
 
@@ -1781,7 +1768,7 @@ Unknown properties are collapsed to zero. -->
   <int value="33" label="Bookmark page"/>
   <int value="34" label="Bookmark all tabs"/>
   <int value="35" label="Show or hide the bookmarks bar"/>
-  <int value="36" label="Toggle immersive mode (not implemented)"/>
+  <int value="36" label="Toggle immersive mode"/>
   <int value="37" label="Exit immersive mode (not implemented)"/>
   <int value="38" label="Open developer tools"/>
   <int value="39" label="Open developer tools console"/>
@@ -1816,6 +1803,7 @@ Unknown properties are collapsed to zero. -->
   <int value="67" label="Keyboard focus switch row of top elements reverse"/>
   <int value="68" label="Open file"/>
   <int value="69" label="Toggle vertical tabs collapse state"/>
+  <int value="70" label="Duplicate tab"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/KeyboardShortcuts.java:KeyboardShortcutsSemanticMeaning) -->
@@ -2085,6 +2073,16 @@ Unknown properties are collapsed to zero. -->
   <int value="1" label="Bubble expanded"/>
 </enum>
 
+<!-- LINT.IfChange(LiveCaptionScrollInteraction) -->
+
+<enum name="LiveCaptionScrollInteraction">
+  <int value="0" label="Scrolled away from bottom"/>
+  <int value="1" label="Returned to bottom by scroll"/>
+  <int value="2" label="Jump to bottom clicked"/>
+</enum>
+
+<!-- LINT.ThenChange(//components/live_caption/views/caption_bubble.h:LiveCaptionScrollInteraction) -->
+
 <!-- LINT.IfChange(LiveCaptionSessionEvent) -->
 
 <enum name="LiveCaptionSessionEvent">
@@ -2107,16 +2105,6 @@ Unknown properties are collapsed to zero. -->
 </enum>
 
 <!-- LINT.ThenChange(//chrome/services/speech/soda/soda_client.h:LoadSodaResult) -->
-
-<!-- LINT.IfChange(MainNodeAnnotationResult) -->
-
-<enum name="MainNodeAnnotationResult">
-  <int value="0" label="Main node successfully identified"/>
-  <int value="1" label="Invalid node returned"/>
-  <int value="2" label="Main node was already set"/>
-</enum>
-
-<!-- LINT.ThenChange(//content/renderer/accessibility/annotations/ax_main_node_annotator.cc:MainNodeAnnotationResult) -->
 
 <!-- LINT.IfChange(NVDAMajorVersion)-->
 
@@ -2188,9 +2176,28 @@ Unknown properties are collapsed to zero. -->
   <int value="14" label="CreateTranslator: Library install failed"/>
   <int value="15" label="CreateTranslator: Language pack download failed"/>
   <int value="16" label="CreateTranslator: Not enough disk space"/>
+  <int value="17" label="CreateTranslator: Offline"/>
+  <int value="18" label="CanTranslate: Unsupported device"/>
+  <int value="19" label="CreateTranslator: Unsupported device"/>
+  <int value="20" label="CreateTranslator: Data Saver enabled"/>
+  <int value="21"
+      label="CreateTranslator: Exceeded language pack count limitation"/>
+  <int value="22" label="CreateTranslator: Metered connection blocked"/>
+  <int value="23" label="CanTranslate: Not enough disk space"/>
+  <int value="24" label="CanTranslate: Data Saver enabled"/>
+  <int value="25" label="CanTranslate: Metered connection blocked"/>
 </enum>
 
 <!-- LINT.ThenChange(//components/live_caption/translation_dispatcher_on_device.h:OnDeviceTranslationErrorReason) -->
+
+<!-- LINT.IfChange(ReadAnythingAiPlaybackFeedbackDialogOutcome) -->
+
+<enum name="ReadAnythingAiPlaybackFeedbackDialogOutcome">
+  <int value="0" label="Submitted"/>
+  <int value="1" label="Cancelled"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/resources/side_panel/read_anything/shared/metrics_browser_proxy.ts:ReadAnythingAiPlaybackFeedbackDialogOutcome) -->
 
 <!-- LINT.IfChange(ReadAnythingAiPlaybackFeedbackSentiment) -->
 
@@ -2229,7 +2236,7 @@ Unknown properties are collapsed to zero. -->
   <int value="8" label="Low contrast dark"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything.mojom:Colors) -->
+<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything_webui_enums.mojom:Colors) -->
 
 <!-- LINT.IfChange(ReadAnythingDistillationQualityEvaluationStatus) -->
 
@@ -2330,7 +2337,7 @@ Unknown properties are collapsed to zero. -->
   <int value="4" label="Hihglight sentence"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/browser/resources/side_panel/read_anything/shared/metrics_browser_proxy.ts:ReadAloudHighlightGranularity) -->
+<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything_webui_enums.mojom:HighlightGranularity) -->
 
 <!-- LINT.IfChange(ReadAnythingLetterSpacing) -->
 
@@ -2341,7 +2348,7 @@ Unknown properties are collapsed to zero. -->
   <int value="3" label="Very Wide"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything.mojom:LetterSpacing) -->
+<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything_webui_enums.mojom:LetterSpacing) -->
 
 <!-- LINT.IfChange(ReadAnythingLineFocus) -->
 
@@ -2360,7 +2367,7 @@ Unknown properties are collapsed to zero. -->
   <int value="11" label="Large Cursor Window"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything.mojom:LineFocus) -->
+<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything_webui_enums.mojom:LineFocus) -->
 
 <!-- LINT.IfChange(ReadAnythingLineSpacing) -->
 
@@ -2371,7 +2378,7 @@ Unknown properties are collapsed to zero. -->
   <int value="3" label="Very Loose"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything.mojom:LineSpacing) -->
+<!-- LINT.ThenChange(//chrome/common/read_anything/read_anything_webui_enums.mojom:LineSpacing) -->
 
 <!-- LINT.IfChange(ReadAnythingMathMlDistillationStatus) -->
 
@@ -2407,6 +2414,7 @@ Unknown properties are collapsed to zero. -->
   <int value="7" label="Not shown on a short PDF"/>
   <int value="8"
       label="Not shown on a PDF with too many non-alphabetic characters"/>
+  <int value="9" label="Not shown because optimization guide was unknown"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/read_anything/read_anything_enums.h:ReadAnythingOmniboxChipDecision) -->
@@ -2454,9 +2462,10 @@ Unknown properties are collapsed to zero. -->
   <int value="0" label="Allowed"/>
   <int value="1" label="Failed: Not from observed tree"/>
   <int value="2" label="Failed: Disallowed on page type"/>
+  <int value="3" label="Failed: Disallowed on node"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h:ReadAnythingRendererRequestResult) -->
+<!-- LINT.ThenChange(//chrome/browser/ui/webui/side_panel/read_anything/read_anything_accessibility_bridge.h:ReadAnythingRendererRequestResult) -->
 
 <!-- LINT.IfChange(ReadAnythingScrollEvent) -->
 
@@ -2541,15 +2550,14 @@ Unknown properties are collapsed to zero. -->
   <int value="0" label="Unknown action"/>
   <int value="1" label="The page was not eligible for Reader Mode"/>
   <int value="2" label="The page was eligible for Reader Mode"/>
-  <int value="3"
-      label="The action was suppressed from showing due to inactivity"/>
+  <int value="3" label="The action was suppressed from showing"/>
   <int value="4" label="The action was shown"/>
   <int value="5"
       label="The action timed out and reverted back to the default action"/>
   <int value="6" label="The action was clicked"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeMetrics.java:ReaderModeContextualPageActionEvent) -->
+<!-- LINT.ThenChange(//chrome/browser/reader_mode/android/java/src/org/chromium/chrome/browser/reader_mode/ReaderModeMetrics.java:ReaderModeContextualPageActionEvent) -->
 
 <!-- LINT.IfChange(ReaderModePrefsFontFamily) -->
 
@@ -2797,6 +2805,9 @@ Unknown properties are collapsed to zero. -->
   <int value="-1274156918" label="feishu-uaes.exe"/>
   <int value="-1269415642" label="magnify.exe">Windows Magnifier</int>
   <int value="-1255218607" label="qmaiservice64.exe"/>
+  <int value="-1245416053" label="bingwallpaper.exe">
+    Microsoft Bing Wallpaper
+  </int>
   <int value="-1227327270" label="nanovault_service.exe"/>
   <int value="-1205497923" label="myzenv2s.exe"/>
   <int value="-1185400973" label="opera.exe">Opera and Opera GX</int>

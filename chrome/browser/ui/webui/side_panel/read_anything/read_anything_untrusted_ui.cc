@@ -30,6 +30,7 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "content/public/browser/web_ui_data_source.h"
+#include "ui/accessibility/accessibility_features.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/webui/web_ui_util.h"
 #include "ui/strings/grit/ui_strings.h"
@@ -217,12 +218,22 @@ ReadAnythingUntrustedUI::ReadAnythingUntrustedUI(content::WebUI* web_ui)
       {"linksLabel", IDS_READING_MODE_LINKS_LABEL},
       {"aiPlaybackTurnOn", IDS_READING_MODE_AI_PLAYBACK_TURN_ON},
       {"aiPlaybackTurnOff", IDS_READING_MODE_AI_PLAYBACK_TURN_OFF},
+      {"aiPlaybackHeaderTitle", IDS_READING_MODE_AI_PLAYBACK_HEADER_TITLE},
+      {"aiPlaybackFeedbackUseful",
+       IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_USEFUL},
+      {"aiPlaybackFeedbackNotUseful",
+       IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_NOT_USEFUL},
       {"aiPlaybackFeedbackDialogTitle",
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_DIALOG_TITLE},
       {"aiPlaybackFeedbackDialogSubtitle",
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_DIALOG_SUBTITLE},
+      {"aiPlaybackFeedbackOtherSubtitle",
+       IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_OTHER_SUBTITLE},
+      {"aiPlaybackFeedbackOtherPlaceholder",
+       IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_OTHER_PLACEHOLDER},
       {"aiPlaybackFeedbackSubmit",
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_SUBMIT},
+      {"aiPlaybackFeedbackBack", IDS_ACCNAME_BACK},
       {"aiPlaybackFeedbackReasonNotFactuallyCorrect",
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_REASON_NOT_FACTUALLY_CORRECT},
       {"aiPlaybackFeedbackReasonBadVoice",
@@ -233,6 +244,8 @@ ReadAnythingUntrustedUI::ReadAnythingUntrustedUI(content::WebUI* web_ui)
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_REASON_OFFENSIVE},
       {"aiPlaybackFeedbackReasonTechnicalIssue",
        IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_REASON_TECHNICAL_ISSUE},
+      {"aiPlaybackFeedbackReasonOther",
+       IDS_READING_MODE_AI_PLAYBACK_FEEDBACK_REASON_OTHER},
       {"voiceLabel", IDS_READING_MODE_VOICE_LABEL},
       {"accentMenuLabel", IDS_READING_MODE_ACCENT_MENU_LABEL},
       {"accentMenuClose", IDS_READING_MODE_ACCENT_MENU_CLOSE},
@@ -297,6 +310,16 @@ ReadAnythingUntrustedUI::ReadAnythingUntrustedUI(content::WebUI* web_ui)
       "polymer-template-event-attribute-policy;");
   raw_ptr<Profile> profile = Profile::FromWebUI(web_ui);
   source->AddBoolean("canShowFeedback", chrome::CanShowFeedback(profile));
+
+  // Inline AI feedback submits silently and rejects OTR profiles. Evaluated at
+  // load time like `canShowFeedback`; the page handler enforces live changes.
+  source->AddBoolean(
+      "aiPlaybackFeedbackAllowed",
+      !profile->IsOffTheRecord() && chrome::CanSubmitFeedback(profile));
+  source->AddBoolean("aiPlaybackFeedbackOtherEnabled",
+                     features::IsReadAnythingAiPlaybackFeedbackOtherEnabled());
+  source->AddBoolean("smartSpacingMetricsEnabled",
+                     features::IsReadAnythingSmartSpacingMetricsEnabled());
 
   // If the ThemeSource isn't added here, since Read Anything is
   // chrome-untrusted, it will be unable to load stylesheets until a new tab

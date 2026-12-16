@@ -534,23 +534,6 @@ class AutotestPrivateCouldAllowCrostiniFunction : public ExtensionFunction {
   ResponseAction Run() override;
 };
 
-class AutotestPrivateInstallBorealisFunction : public ExtensionFunction {
- public:
-  DECLARE_EXTENSION_FUNCTION("autotestPrivate.installBorealis",
-                             AUTOTESTPRIVATE_INSTALLBOREALIS)
-  AutotestPrivateInstallBorealisFunction();
-
- private:
-  class InstallationObserver;
-
-  ~AutotestPrivateInstallBorealisFunction() override;
-  ResponseAction Run() override;
-
-  void Complete(std::string error_or_empty);
-
-  std::unique_ptr<InstallationObserver> installation_observer_;
-};
-
 class AutotestPrivateRegisterComponentFunction : public ExtensionFunction {
  public:
   DECLARE_EXTENSION_FUNCTION("autotestPrivate.registerComponent",
@@ -1583,6 +1566,8 @@ class AutotestPrivateIsInputMethodReadyForTestingFunction
  private:
   ~AutotestPrivateIsInputMethodReadyForTestingFunction() override;
   ResponseAction Run() override;
+
+  void OnIsInputMethodReady(bool is_ready);
 };
 
 class AutotestPrivateOverrideLobsterResponseForTestingFunction

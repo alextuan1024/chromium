@@ -8,8 +8,10 @@
 
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/core/css/css_default_style_sheets.h"
+#include "third_party/blink/renderer/core/css/css_property_names.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/css_value_keywords.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/scroll_marker_group_data.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
@@ -30,6 +32,7 @@
 #include "third_party/blink/renderer/core/layout/layout_box.h"
 #include "third_party/blink/renderer/core/layout/layout_theme.h"
 #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
+#include "third_party/blink/renderer/core/svg_names.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_compositor.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
@@ -110,6 +113,57 @@ TEST_F(HTMLSelectElementTest, SetAutofillValuePreservesEditedState) {
   EXPECT_EQ(select->UserHasEditedTheField(), true);
 }
 
+// A non-HTML element or a nested <select> that ends an <optgroup> must not
+// leave the optgroup "open", or later sibling <optgroup>s are treated as
+// nested and their <option>s are dropped from the list items. A nested
+// <optgroup> that follows such an element must still be ignored.
+TEST_F(HTMLSelectElementTest,
+       ListItemsAfterOptGroupsEndingWithSvgAndNestedSelect) {
+  SetHtmlInnerHTML(
+      "<!DOCTYPE HTML><select id='sel'>"
+      "<optgroup id='g1'><option id='a'>a</option></optgroup>"
+      "<optgroup id='g2'><option id='b'>b</option></optgroup>"
+      "<optgroup id='g3'><option id='c'>c</option></optgroup>"
+      "<optgroup id='g4'><option id='d'>d</option></optgroup>"
+      "<optgroup id='g5'><option id='e'>e</option></optgroup>"
+      "</select>");
+  auto* select = To<HTMLSelectElement>(GetElementById("sel"));
+  auto create_svg = [&]() {
+    return GetDocument().createElementNS(
+        svg_names::kNamespaceURI, AtomicString("g"), ASSERT_NO_EXCEPTION);
+  };
+  auto create_select = [&]() {
+    return GetDocument().CreateElementForBinding(AtomicString("select"));
+  };
+  auto create_nested_optgroup = [&]() {
+    Element* optgroup =
+        GetDocument().CreateElementForBinding(AtomicString("optgroup"));
+    optgroup->AppendChild(
+        GetDocument().CreateElementForBinding(AtomicString("option")));
+    return optgroup;
+  };
+  // The foreign element is the last child of the <optgroup>.
+  GetElementById("g1")->AppendChild(create_svg());
+  GetElementById("g2")->AppendChild(create_select());
+  // The foreign element is followed by a nested <optgroup>.
+  GetElementById("g4")->AppendChild(create_svg());
+  GetElementById("g4")->AppendChild(create_nested_optgroup());
+  GetElementById("g5")->AppendChild(create_select());
+  GetElementById("g5")->AppendChild(create_nested_optgroup());
+
+  const auto& items = select->GetListItems();
+  ASSERT_EQ(10u, items.size());
+  EXPECT_EQ(GetElementById("g1"), items[0]);
+  EXPECT_EQ(GetElementById("a"), items[1]);
+  EXPECT_EQ(GetElementById("g2"), items[2]);
+  EXPECT_EQ(GetElementById("b"), items[3]);
+  EXPECT_EQ(GetElementById("g3"), items[4]);
+  EXPECT_EQ(GetElementById("c"), items[5]);
+  EXPECT_EQ(GetElementById("g4"), items[6]);
+  EXPECT_EQ(GetElementById("d"), items[7]);
+  EXPECT_EQ(GetElementById("g5"), items[8]);
+  EXPECT_EQ(GetElementById("e"), items[9]);
+}
 
 TEST_F(HTMLSelectElementTest, ListBoxSuggestedOptionScrollTargetGroup) {
   StringBuilder html;
@@ -280,6 +334,105 @@ TEST_F(HTMLSelectElementTest,
   EXPECT_FALSE(select->IsPreviewed());
   EXPECT_EQ("", select->SuggestedValue());
   EXPECT_FALSE(select->matches(AtomicString(":autofill"), ASSERT_NO_EXCEPTION));
+}
+
+// Tests that removing an option also ends a preview without a suggested
+// option, e.g. if the previewed value matches none of the options. Otherwise,
+// page scripts could learn whether the previewed value is one of the options by
+// removing an option and observing whether `:autofill` stops matching.
+TEST_F(HTMLSelectElementTest,
+       OptionRemovalClearsPreviewWithoutSuggestedOption) {
+  SetHtmlInnerHTML(R"HTML(
+    <!DOCTYPE HTML>
+    <select id='sel'>
+      <option id='o0' value='v0' selected>o0</option>
+      <option id='o1' value='v1'>o1</option>
+    </select>
+  )HTML");
+  test::RunPendingTasks();
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* select = To<HTMLSelectElement>(GetElementById("sel"));
+  auto* opt1 = To<HTMLOptionElement>(GetElementById("o1"));
+  auto* preview = select->GetAutofillPreviewElement();
+  ASSERT_TRUE(preview);
+
+  // This is what Autofill does when the previewed value matches no option.
+  select->SetSuggestedValue("not-an-option");
+  select->SetAutofillState(WebAutofillState::kPreviewed);
+  ASSERT_TRUE(select->IsPreviewed());
+  ASSERT_TRUE(select->SuggestedValue().empty());
+  ASSERT_TRUE(select->matches(AtomicString(":autofill"), ASSERT_NO_EXCEPTION));
+  // No option matches, so no preview popover is shown.
+  ASSERT_FALSE(preview->popoverOpen());
+
+  // Remove an option that isn't selected, since removing the selected option
+  // ends the preview anyway.
+  ASSERT_FALSE(opt1->Selected());
+  opt1->remove();
+  EXPECT_FALSE(select->IsPreviewed());
+  EXPECT_FALSE(select->matches(AtomicString(":autofill"), ASSERT_NO_EXCEPTION));
+  EXPECT_FALSE(preview->popoverOpen());
+}
+
+TEST_F(HTMLSelectElementTest,
+       ListBoxAutofillPreviewClearedWithoutLayoutObject) {
+  ScopedSelectAutofillPreviewAlwaysHideForTest scoped_feature(true);
+  SetHtmlInnerHTML(R"HTML(
+    <!DOCTYPE HTML>
+    <select id='sel' size='4'>
+      <option value='v0' selected>Option Zero</option>
+      <option value='v1'>Option One</option>
+    </select>
+  )HTML");
+  test::RunPendingTasks();
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* select = To<HTMLSelectElement>(GetElementById("sel"));
+  auto* preview = select->GetAutofillPreviewElement();
+  ASSERT_TRUE(preview);
+
+  select->SetSuggestedValue("v1");
+  ASSERT_TRUE(select->IsPreviewed());
+  EXPECT_TRUE(preview->popoverOpen());
+  EXPECT_EQ("Option One", preview->textContent());
+
+  // Clearing the preview while the listbox has no layout object must still
+  // hide the preview popover. Otherwise the popover keeps showing the
+  // previewed label after the autofill state was reset.
+  select->SetInlineStyleProperty(CSSPropertyID::kDisplay, CSSValueID::kNone);
+  UpdateAllLifecyclePhasesForTest();
+  ASSERT_FALSE(select->GetLayoutObject());
+
+  select->setSelectedIndex(select->selectedIndex());
+  EXPECT_FALSE(select->IsPreviewed());
+  EXPECT_EQ("", select->SuggestedValue());
+  EXPECT_FALSE(preview->popoverOpen());
+  EXPECT_EQ("", preview->textContent());
+
+  select->RemoveInlineStyleProperty(CSSPropertyID::kDisplay);
+  UpdateAllLifecyclePhasesForTest();
+  ASSERT_TRUE(select->GetLayoutObject());
+  EXPECT_FALSE(select->IsPreviewed());
+  EXPECT_FALSE(preview->popoverOpen());
+  EXPECT_EQ("", preview->textContent());
+
+  // Previewing while the listbox has no layout object keeps state and popover
+  // in sync, and the preview is shown once the listbox is displayed again.
+  select->SetInlineStyleProperty(CSSPropertyID::kDisplay, CSSValueID::kNone);
+  UpdateAllLifecyclePhasesForTest();
+  ASSERT_FALSE(select->GetLayoutObject());
+
+  select->SetSuggestedValue("v1");
+  EXPECT_TRUE(select->IsPreviewed());
+  EXPECT_TRUE(preview->popoverOpen());
+  EXPECT_EQ("Option One", preview->textContent());
+
+  select->RemoveInlineStyleProperty(CSSPropertyID::kDisplay);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(select->IsPreviewed());
+  EXPECT_TRUE(preview->popoverOpen());
+  EXPECT_EQ("Option One", preview->textContent());
 }
 
 TEST_F(HTMLSelectElementTest, SaveRestoreSelectSingleFormControlState) {

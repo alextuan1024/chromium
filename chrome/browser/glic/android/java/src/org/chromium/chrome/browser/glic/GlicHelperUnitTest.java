@@ -7,9 +7,11 @@ package org.chromium.chrome.browser.glic;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalMatchers.aryEq;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -23,7 +25,10 @@ import android.app.PictureInPictureParams;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.net.Uri;
+import android.os.Bundle;
 import android.provider.Settings;
 
 import org.junit.After;
@@ -33,27 +38,48 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
 
 import org.chromium.base.ActivityState;
+import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ContextUtils;
+import org.chromium.base.DeviceInfo;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.Features.DisableFeatures;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.actor.ActorKeyedService;
 import org.chromium.chrome.browser.actor.ActorKeyedServiceFactory;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.glic.settings.GlicNavigationUtils;
+import org.chromium.chrome.browser.glic.settings.GlicSettings;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
+import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
+import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.browser.ui.messages.snackbar.Snackbar;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager.SnackbarController;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager.SnackbarManageable;
+import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.prefs.PrefService;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.components.user_prefs.UserPrefsJni;
+import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.base.WindowAndroid;
+import org.chromium.ui.modaldialog.DialogDismissalCause;
+import org.chromium.ui.modaldialog.ModalDialogManager;
+import org.chromium.ui.modaldialog.ModalDialogManager.ModalDialogType;
+import org.chromium.ui.modaldialog.ModalDialogProperties;
+import org.chromium.ui.modaldialog.ModalDialogProperties.ButtonType;
+import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.ui.permissions.PermissionCallback;
 
 import java.lang.ref.WeakReference;
@@ -70,9 +96,11 @@ public class GlicHelperUnitTest {
     @Mock private Profile mProfileMock;
     @Mock private Context mContextMock;
     @Mock private ActorKeyedService mActorServiceMock;
-    @Mock private PrefService mPrefServiceMock;
     @Mock private UserPrefs.Natives mUserPrefsJniMock;
     @Mock private WindowAndroid mWindowAndroidMock;
+    @Mock private ModalDialogManager.Presenter mPresenterMock;
+
+    @Spy private PrefService mPrefServiceMock = AdaptiveToolbarPrefs.createPrefServiceForTesting();
 
     private UserActionTester mUserActionTester;
 
@@ -86,12 +114,23 @@ public class GlicHelperUnitTest {
         }
     }
 
+    /** Activity whose resources come from a custom configuration context. */
+    private static class ConfiguredResourcesActivity extends Activity {
+        private Resources mOverrideResources;
+
+        @Override
+        public Resources getResources() {
+            return mOverrideResources != null ? mOverrideResources : super.getResources();
+        }
+    }
+
     @Before
     public void setUp() {
         mUserActionTester = new UserActionTester();
         when(mSnackbarManageableMock.getSnackbarManager()).thenReturn(mSnackbarManagerMock);
         ActorKeyedServiceFactory.setForTesting(mActorServiceMock);
         UserPrefsJni.setInstanceForTesting(mUserPrefsJniMock);
+        when(mProfileMock.getOriginalProfile()).thenReturn(mProfileMock);
         when(mUserPrefsJniMock.get(mProfileMock)).thenReturn(mPrefServiceMock);
     }
 
@@ -318,6 +357,262 @@ public class GlicHelperUnitTest {
     }
 
     @Test
+    public void testShowCameraDisabledSnackbar_OpensAppSettings() {
+        SnackbarManageableActivity activity =
+                Robolectric.buildActivity(SnackbarManageableActivity.class).get();
+        activity.mSnackbarManager = mSnackbarManagerMock;
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        ContextUtils.initApplicationContextForTests(mContextMock);
+        when(mContextMock.getPackageName()).thenReturn("org.chromium.chrome");
+
+        GlicHelper.showCameraDisabledSnackbar(mWindowAndroidMock, /* openGlicSettings= */ false);
+
+        ArgumentCaptor<Snackbar> captor = ArgumentCaptor.forClass(Snackbar.class);
+        verify(mSnackbarManagerMock).showSnackbar(captor.capture());
+        Snackbar snackbar = captor.getValue();
+        assertEquals(Snackbar.UMA_GLIC, snackbar.getIdentifierForTesting());
+        assertEquals(
+                activity.getString(R.string.glic_camera_disabled_snackbar),
+                snackbar.getTextForTesting());
+        assertEquals(
+                activity.getString(R.string.glic_camera_disabled_snackbar_action),
+                snackbar.getActionText());
+
+        SnackbarController controller = snackbar.getController();
+        assertNotNull(controller);
+        controller.onAction(null);
+
+        ArgumentCaptor<Intent> intentCaptor = ArgumentCaptor.forClass(Intent.class);
+        verify(mContextMock).startActivity(intentCaptor.capture(), isNull());
+        Intent intent = intentCaptor.getValue();
+        assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, intent.getAction());
+        assertEquals(Uri.parse("package:org.chromium.chrome"), intent.getData());
+        assertEquals(
+                Intent.FLAG_ACTIVITY_NEW_TASK, intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    @Test
+    public void testShowCameraDisabledSnackbar_OpensGlicSettings() {
+        SnackbarManageableActivity activity =
+                Robolectric.buildActivity(SnackbarManageableActivity.class).get();
+        activity.mSnackbarManager = mSnackbarManagerMock;
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        SettingsNavigation settingsNavigation = mock(SettingsNavigation.class);
+        SettingsNavigationFactory.setInstanceForTesting(settingsNavigation);
+
+        GlicHelper.showCameraDisabledSnackbar(mWindowAndroidMock, /* openGlicSettings= */ true);
+
+        ArgumentCaptor<Snackbar> captor = ArgumentCaptor.forClass(Snackbar.class);
+        verify(mSnackbarManagerMock).showSnackbar(captor.capture());
+        Snackbar snackbar = captor.getValue();
+        assertEquals(
+                activity.getString(R.string.glic_camera_disabled_snackbar),
+                snackbar.getTextForTesting());
+        snackbar.getController().onAction(null);
+
+        ArgumentCaptor<Bundle> argsCaptor = ArgumentCaptor.forClass(Bundle.class);
+        verify(settingsNavigation)
+                .startSettings(eq(activity), eq(GlicSettings.class), argsCaptor.capture());
+        assertEquals(
+                GlicNavigationUtils.FIELD_CAMERA_PERMISSION,
+                argsCaptor.getValue().getString(GlicNavigationUtils.EXTRA_HIGHLIGHT_FIELD));
+    }
+
+    @Test
+    public void testRequestCameraOsPermission_Granted() {
+        assertEquals(
+                List.of(true),
+                requestCameraOsPermissionWithResult(new int[] {PackageManager.PERMISSION_GRANTED}));
+    }
+
+    @Test
+    public void testRequestCameraOsPermission_Denied() {
+        assertEquals(
+                List.of(false),
+                requestCameraOsPermissionWithResult(new int[] {PackageManager.PERMISSION_DENIED}));
+    }
+
+    @Test
+    public void testRequestCameraOsPermission_AlreadyGranted() {
+        when(mWindowAndroidMock.hasPermission(Manifest.permission.CAMERA)).thenReturn(true);
+        List<Boolean> results = new ArrayList<>();
+
+        GlicHelper.requestCameraOsPermission(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(true), results);
+        verify(mWindowAndroidMock, never()).requestPermissions(any(), any());
+    }
+
+    @Test
+    public void testRequestCameraOsPermission_ActivityAlreadyDestroyed() {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        controller.pause().stop().destroy();
+        when(mWindowAndroidMock.hasPermission(Manifest.permission.CAMERA)).thenReturn(false);
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(controller.get()));
+        List<Boolean> results = new ArrayList<>();
+
+        GlicHelper.requestCameraOsPermission(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(false), results);
+        verify(mWindowAndroidMock, never()).requestPermissions(any(), any());
+    }
+
+    @Test
+    public void testRequestCameraOsPermission_ActivityFinishing() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        activity.finish();
+        when(mWindowAndroidMock.hasPermission(Manifest.permission.CAMERA)).thenReturn(false);
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        List<Boolean> results = new ArrayList<>();
+
+        GlicHelper.requestCameraOsPermission(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(false), results);
+        verify(mWindowAndroidMock, never()).requestPermissions(any(), any());
+    }
+
+    @Test
+    public void testShowCameraDisabledSnackbar_ActivityFinishing() {
+        SnackbarManageableActivity activity =
+                Robolectric.buildActivity(SnackbarManageableActivity.class).get();
+        activity.mSnackbarManager = mSnackbarManagerMock;
+        activity.finish();
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+
+        GlicHelper.showCameraDisabledSnackbar(mWindowAndroidMock, /* openGlicSettings= */ false);
+
+        verify(mSnackbarManagerMock, never()).showSnackbar(any());
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_NoActivity() {
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(null));
+        List<Integer> results = new ArrayList<>();
+
+        GlicHelper.showCameraPermissionDialog(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(CameraDialogResult.DISMISSED), results);
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_NoModalDialogManager() {
+        when(mWindowAndroidMock.getActivity())
+                .thenReturn(
+                        new WeakReference<>(
+                                Robolectric.buildActivity(Activity.class).setup().get()));
+        when(mWindowAndroidMock.getModalDialogManager()).thenReturn(null);
+        List<Integer> results = new ArrayList<>();
+
+        GlicHelper.showCameraPermissionDialog(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(CameraDialogResult.DISMISSED), results);
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_ActivityAlreadyDestroyed() {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        controller.pause().stop().destroy();
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(controller.get()));
+        ModalDialogManager modalDialogManager =
+                new ModalDialogManager(mPresenterMock, ModalDialogType.APP);
+        when(mWindowAndroidMock.getModalDialogManager()).thenReturn(modalDialogManager);
+        List<Integer> results = new ArrayList<>();
+
+        GlicHelper.showCameraPermissionDialog(mWindowAndroidMock, results::add);
+
+        assertEquals(List.of(CameraDialogResult.DISMISSED), results);
+        assertNull(modalDialogManager.getCurrentDialogForTest());
+    }
+
+    private PropertyModel showCameraPermissionDialog(
+            ModalDialogManager modalDialogManager, List<Integer> results) {
+        TestActivity activity = Robolectric.buildActivity(TestActivity.class).setup().get();
+        activity.setTheme(R.style.Theme_BrowserUI_DayNight);
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        when(mWindowAndroidMock.getModalDialogManager()).thenReturn(modalDialogManager);
+
+        GlicHelper.showCameraPermissionDialog(mWindowAndroidMock, results::add);
+
+        PropertyModel model = modalDialogManager.getCurrentDialogForTest();
+        assertNotNull("The dialog should be showing.", model);
+        assertTrue("No result before the dialog closes.", results.isEmpty());
+        return model;
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_Allow() {
+        ModalDialogManager modalDialogManager =
+                new ModalDialogManager(mPresenterMock, ModalDialogType.APP);
+        List<Integer> results = new ArrayList<>();
+        PropertyModel model = showCameraPermissionDialog(modalDialogManager, results);
+
+        model.get(ModalDialogProperties.CONTROLLER).onClick(model, ButtonType.POSITIVE);
+
+        assertEquals(List.of(CameraDialogResult.ALLOWED), results);
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_DontAllow() {
+        ModalDialogManager modalDialogManager =
+                new ModalDialogManager(mPresenterMock, ModalDialogType.APP);
+        List<Integer> results = new ArrayList<>();
+        PropertyModel model = showCameraPermissionDialog(modalDialogManager, results);
+
+        model.get(ModalDialogProperties.CONTROLLER).onClick(model, ButtonType.NEGATIVE);
+
+        assertEquals(List.of(CameraDialogResult.DECLINED), results);
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_BackOrTouchOutside() {
+        ModalDialogManager modalDialogManager =
+                new ModalDialogManager(mPresenterMock, ModalDialogType.APP);
+        List<Integer> results = new ArrayList<>();
+        PropertyModel model = showCameraPermissionDialog(modalDialogManager, results);
+
+        modalDialogManager.dismissDialog(
+                model, DialogDismissalCause.NAVIGATE_BACK_OR_TOUCH_OUTSIDE);
+
+        assertEquals(List.of(CameraDialogResult.DISMISSED), results);
+    }
+
+    @Test
+    public void testShowCameraPermissionDialog_SettingsLink() {
+        ModalDialogManager modalDialogManager =
+                new ModalDialogManager(mPresenterMock, ModalDialogType.APP);
+        List<Integer> results = new ArrayList<>();
+        PropertyModel model = showCameraPermissionDialog(modalDialogManager, results);
+
+        // The settings link closes the dialog with ACTION_ON_CONTENT.
+        modalDialogManager.dismissDialog(model, DialogDismissalCause.ACTION_ON_CONTENT);
+
+        assertEquals(List.of(CameraDialogResult.DISMISSED), results);
+    }
+
+    private List<Boolean> requestCameraOsPermissionWithResult(int[] grantResults) {
+        when(mWindowAndroidMock.hasPermission(Manifest.permission.CAMERA)).thenReturn(false);
+        when(mWindowAndroidMock.getActivity())
+                .thenReturn(
+                        new WeakReference<>(
+                                Robolectric.buildActivity(Activity.class).setup().get()));
+        List<Boolean> results = new ArrayList<>();
+
+        GlicHelper.requestCameraOsPermission(mWindowAndroidMock, results::add);
+
+        ArgumentCaptor<PermissionCallback> callbackCaptor =
+                ArgumentCaptor.forClass(PermissionCallback.class);
+        verify(mWindowAndroidMock)
+                .requestPermissions(
+                        aryEq(new String[] {Manifest.permission.CAMERA}), callbackCaptor.capture());
+        assertTrue(results.isEmpty());
+        callbackCaptor
+                .getValue()
+                .onRequestPermissionsResult(
+                        new String[] {Manifest.permission.CAMERA}, grantResults);
+        return results;
+    }
+
+    @Test
     public void testRequestMicOsPermission_AlreadyGranted() {
         when(mWindowAndroidMock.hasPermission(Manifest.permission.RECORD_AUDIO)).thenReturn(true);
         List<Boolean> results = new ArrayList<>();
@@ -455,5 +750,121 @@ public class GlicHelperUnitTest {
 
         when(mWindowAndroidMock.getActivityState()).thenReturn(ActivityState.DESTROYED);
         assertFalse(GlicHelper.isWindowVisible(mWindowAndroidMock));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR + ":show_glic_setting_toggle/true")
+    public void testGetAndroidEntryPoint_BottomBar() {
+        GlicEnabling.setEnabledForTesting(true);
+        // Even with adaptive toolbar set to GLIC, bottom bar takes precedence.
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.GLIC);
+
+        when(mPrefServiceMock.getBoolean(Pref.BOTTOM_BAR_GLIC_BUTTON_ENABLED)).thenReturn(true);
+        assertEquals(AndroidEntryPoint.BOTTOM_BAR, GlicHelper.getAndroidEntryPoint(mProfileMock));
+
+        when(mPrefServiceMock.getBoolean(Pref.BOTTOM_BAR_GLIC_BUTTON_ENABLED)).thenReturn(false);
+        assertEquals(
+                AndroidEntryPoint.THREE_DOT_ONLY, GlicHelper.getAndroidEntryPoint(mProfileMock));
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void testGetAndroidEntryPoint_SidePanelTabstrip() {
+        GlicEnabling.setEnabledForTesting(true);
+        GlicUtils.setIsSidePanelFormFactorForTesting(true);
+        // Even with adaptive toolbar set to GLIC, side-panel form factor takes precedence.
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.GLIC);
+
+        when(mPrefServiceMock.getBoolean(GlicPrefNames.GLIC_PINNED_TO_TABSTRIP)).thenReturn(true);
+        assertEquals(AndroidEntryPoint.TABSTRIP, GlicHelper.getAndroidEntryPoint(mProfileMock));
+
+        when(mPrefServiceMock.getBoolean(GlicPrefNames.GLIC_PINNED_TO_TABSTRIP)).thenReturn(false);
+        assertEquals(
+                AndroidEntryPoint.THREE_DOT_ONLY, GlicHelper.getAndroidEntryPoint(mProfileMock));
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void testGetAndroidEntryPoint_AdaptiveToolbarSelection() {
+        GlicEnabling.setEnabledForTesting(true);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.GLIC);
+        assertEquals(
+                AndroidEntryPoint.ADAPTIVE_TOOLBAR, GlicHelper.getAndroidEntryPoint(mProfileMock));
+
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.NEW_TAB);
+        assertEquals(
+                AndroidEntryPoint.THREE_DOT_ONLY, GlicHelper.getAndroidEntryPoint(mProfileMock));
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void testGetAndroidEntryPoint_ThreeDotOnlyWhenCustomizationDisabled() {
+        GlicEnabling.setEnabledForTesting(true);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.GLIC);
+        AdaptiveToolbarPrefs.saveToolbarSettingsToggleState(mProfileMock, false);
+        assertEquals(
+                AndroidEntryPoint.THREE_DOT_ONLY, GlicHelper.getAndroidEntryPoint(mProfileMock));
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @DisableFeatures({
+        ChromeFeatureList.ANDROID_BOTTOM_BAR,
+        ChromeFeatureList.ENABLE_ANDROID_SIDE_PANEL,
+    })
+    public void testGetAndroidEntryPoint_NonFoldableTabletExcludesAdaptiveToolbar() {
+        GlicEnabling.setEnabledForTesting(true);
+        DeviceInfo.setIsDesktopForTesting(false);
+        AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                mProfileMock, AdaptiveToolbarButtonVariant.GLIC);
+
+        // Non-foldable tablets do not show Glic in the adaptive toolbar.
+        assertEquals(
+                AndroidEntryPoint.THREE_DOT_ONLY, GlicHelper.getAndroidEntryPoint(mProfileMock));
+
+        // Unfolded foldables still support the adaptive toolbar shortcut.
+        DeviceInfo.setIsFoldableForTesting(true);
+        assertEquals(
+                AndroidEntryPoint.ADAPTIVE_TOOLBAR, GlicHelper.getAndroidEntryPoint(mProfileMock));
+    }
+
+    @Test
+    @EnableFeatures({
+        ChromeFeatureList.ANDROID_BOTTOM_BAR + ":show_glic_setting_toggle/true",
+        ChromeFeatureList.ENABLE_ANDROID_SIDE_PANEL,
+        ChromeFeatureList.GLIC_ANDROID_TABLET,
+    })
+    public void testGetAndroidEntryPoint_UsesLastTrackedFocusedActivityContext() {
+        GlicEnabling.setEnabledForTesting(true);
+        DeviceInfo.setIsDesktopForTesting(false);
+        when(mPrefServiceMock.getBoolean(Pref.BOTTOM_BAR_GLIC_BUTTON_ENABLED)).thenReturn(true);
+        when(mPrefServiceMock.getBoolean(GlicPrefNames.GLIC_PINNED_TO_TABSTRIP)).thenReturn(true);
+
+        // Without a focused Activity, falls back to phone ApplicationContext -> BOTTOM_BAR.
+        assertEquals(AndroidEntryPoint.BOTTOM_BAR, GlicHelper.getAndroidEntryPoint(mProfileMock));
+
+        // Register a focused Activity with a tablet configuration (bottom bar ineligible, side
+        // panel form factor enabled) and verify form-factor detection uses the Activity context.
+        Configuration tabletConfig =
+                new Configuration(
+                        ContextUtils.getApplicationContext().getResources().getConfiguration());
+        tabletConfig.smallestScreenWidthDp = 600;
+        Context tabletContext =
+                ContextUtils.getApplicationContext().createConfigurationContext(tabletConfig);
+        ActivityController<ConfiguredResourcesActivity> controller =
+                Robolectric.buildActivity(ConfiguredResourcesActivity.class).setup();
+        ConfiguredResourcesActivity tabletActivity = controller.get();
+        tabletActivity.mOverrideResources = tabletContext.getResources();
+        try {
+            assertEquals(tabletActivity, ApplicationStatus.getLastTrackedFocusedActivity());
+            assertEquals(AndroidEntryPoint.TABSTRIP, GlicHelper.getAndroidEntryPoint(mProfileMock));
+        } finally {
+            controller.pause().stop().destroy();
+        }
     }
 }

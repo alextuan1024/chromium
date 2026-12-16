@@ -33,22 +33,23 @@ import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.transit.Triggers;
 import org.chromium.base.test.util.ApplicationTestUtils;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DoNotBatch;
-import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.MinAndroidSdkLevel;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.IntentHandler;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.CloseWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.SessionStartupPolicy;
 import org.chromium.chrome.browser.preferences.Pref;
-import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
@@ -57,6 +58,7 @@ import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
 import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.prefs.PrefService;
@@ -64,6 +66,7 @@ import org.chromium.components.signin.test.util.TestAccounts;
 import org.chromium.components.sync.SyncService;
 import org.chromium.components.sync.UserSelectableType;
 import org.chromium.components.user_prefs.UserPrefs;
+import org.chromium.ui.base.DeviceFormFactor;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -75,7 +78,6 @@ import java.util.Set;
 @RunWith(ChromeJUnit4ClassRunner.class)
 @CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 @MinAndroidSdkLevel(VERSION_CODES.S)
-@EnableFeatures(ChromeFeatureList.SYNC_RESTORE_ON_STARTUP_PREF)
 public class TabbedStartupWindowPolicyDelegateTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
@@ -101,11 +103,11 @@ public class TabbedStartupWindowPolicyDelegateTest {
 
         DeviceInfo.setIsDesktopForTesting(/* isDesktop= */ true);
         mActivityTestRule.startOnBlankPage();
+        Profile profile = mActivityTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     TabbedStartupWindowPolicyDelegate.getInstance().resetForTesting();
-                    TabbedStartupWindowPolicyDelegate.getInstance()
-                            .onNativeInitialized(ProfileManager.getLastUsedRegularProfile());
+                    TabbedStartupWindowPolicyDelegate.getInstance().onNativeInitialized(profile);
                 });
     }
 
@@ -123,12 +125,12 @@ public class TabbedStartupWindowPolicyDelegateTest {
                     });
             ApplicationTestUtils.waitForActivityState(activity, Stage.DESTROYED);
         }
+        Profile profile = mActivityTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     ((MultiInstanceOrchestratorImpl) MultiInstanceOrchestratorImpl.getInstance())
                             .clearAssignmentsForTesting();
-                    PrefService prefService =
-                            UserPrefs.get(ProfileManager.getLastUsedRegularProfile());
+                    PrefService prefService = UserPrefs.get(profile);
                     prefService.clearPref(Pref.RESTORE_ON_STARTUP);
                     prefService.clearPref(Pref.URLS_TO_RESTORE_ON_STARTUP);
                     when(mSyncService.getAccountInfo()).thenReturn(null);
@@ -171,6 +173,7 @@ public class TabbedStartupWindowPolicyDelegateTest {
 
     @Test
     @MediumTest
+    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // https://crbug.com/592684926
     public void testStandardStartup_RestoreOnStartup_UrlsPref_OpensUrls() throws Exception {
         // Setup.
         setRestoreOnStartupUrlsPref(STARTUP_URLS);
@@ -185,6 +188,7 @@ public class TabbedStartupWindowPolicyDelegateTest {
 
     @Test
     @MediumTest
+    @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // https://crbug.com/592684926
     public void testStandardStartup_RestoreOnStartup_UrlsPref_FiltersUnsafeUrls() throws Exception {
         // Setup: Configure startup URLs with a mix of web-safe and privileged/disallowed schemes.
         setRestoreOnStartupUrlsPref(
@@ -294,6 +298,7 @@ public class TabbedStartupWindowPolicyDelegateTest {
     }
 
     private void setRestoreOnStartupPref(int pref) {
+        Profile profile = mActivityTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     TabbedStartupWindowPolicyDelegate.getInstance().resetState();
@@ -301,17 +306,16 @@ public class TabbedStartupWindowPolicyDelegateTest {
                     // PrefChangeRegistrar observer (updateCachedRestoreOnStartupPref), which
                     // verifies that History sync is active and persists the pref value to
                     // ChromeMultiInstancePersistentStore.
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                            .setInteger(Pref.RESTORE_ON_STARTUP, pref);
+                    UserPrefs.get(profile).setInteger(Pref.RESTORE_ON_STARTUP, pref);
                 });
     }
 
     private void setRestoreOnStartupUrlsPref(List<String> startupUrls) {
         setRestoreOnStartupPref(SessionStartupPref.URLS);
+        Profile profile = mActivityTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    PrefService prefService =
-                            UserPrefs.get(ProfileManager.getLastUsedRegularProfile());
+                    PrefService prefService = UserPrefs.get(profile);
                     // Updating the startup URLs via setSessionStartupUrls() validates and persists
                     // the URLs to native prefs (falling back to NEW_TAB if no valid URLs remain),
                     // synchronously firing TabbedStartupWindowPolicyDelegate's PrefChangeRegistrar
@@ -339,20 +343,16 @@ public class TabbedStartupWindowPolicyDelegateTest {
                         /* openAdjacently= */ false,
                         NewWindowAppSource.UNKNOWN);
         if (addIncognitoExtras) {
-            intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
-            intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_WINDOW, true);
+            intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
+            intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_WINDOW, true);
         }
         ChromeTabbedActivity activity =
-                ApplicationTestUtils.waitForActivityWithClass(
-                        ChromeTabbedActivity.class,
-                        Stage.RESUMED,
-                        () -> ContextUtils.getApplicationContext().startActivity(intent));
-        CriteriaHelper.pollUiThread(
-                () ->
-                        Criteria.checkThat(
-                                "Activity tab should be non-null.",
-                                activity.getActivityTab(),
-                                notNullValue()));
+                Triggers.startActivityTo(intent)
+                        .reach(
+                                CtaPageStation.newGenericBuilder()
+                                        .withIncognito(addIncognitoExtras)
+                                        .inNewWindow())
+                        .getActivity();
         mExtraActivities.add(activity);
         return activity;
     }

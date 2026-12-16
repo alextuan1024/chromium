@@ -251,13 +251,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   // Returns whether an active row and column have been set.
   bool GetHasFocusIndicator() const;
 
-  // These functions are deprecated. Favor calling the equivalent functions
-  // below.
-  void set_observer(TableViewObserver* observer) { observer_ = observer; }
-  TableViewObserver* observer() const { return observer_; }
-
-  // The following are equivalent to the above, but are named for compatibility
-  // with metadata properties and view builder.
   void SetObserver(TableViewObserver* observer);
   TableViewObserver* GetObserver() const;
 
@@ -391,7 +384,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
 
  private:
   friend class TableViewTestHelper;
-  friend class TaskManagerView;
 
   class HighlightPathGenerator;
   struct GroupSortHelper;
@@ -413,8 +405,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
 
   // Sets the model for the table view. `model` must not be null
   void SetModel(ui::TableModel* model);
-
-  void OnPaintImpl(gfx::Canvas* canvas);
 
   // Draws a string with the desired parameters in an efficient way by reusing
   // RenderTexts for each cell.
@@ -463,12 +453,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   // Returns the bounds of the active cell.
   gfx::Rect GetActiveCellBounds() const;
 
-  // Adjusts |bounds| based on where the text should be painted. |bounds| comes
-  // from GetCellBounds() and |visible_column_index| is the corresponding column
-  // (in terms of |visible_columns_|).
-  void AdjustCellBoundsForText(size_t visible_column_index,
-                               gfx::Rect* bounds) const;
-
   // Creates |header_| if necessary.
   void CreateHeaderIfNecessary(ScrollView* scroll_view);
 
@@ -494,10 +478,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
 
   // Invokes SchedulePaint() for the selected rows.
   void SchedulePaintForSelection();
-
-  // Invokes SchedulePaintForRect() on the old and new hovered rows.
-  // If either parameter is nullopt, paint is not scheduled for that parameter.
-  void OnHoverChanged(std::optional<size_t> new_hovered_row);
 
   // Returns the TableColumn matching the specified id.
   ui::TableColumn FindColumnByID(int id) const;
@@ -560,14 +540,9 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
       size_t visible_column_index) const;
 
   // Helper functions used in UpdateVirtualAccessibilityChildrenBounds() for
-  // calculating the accessibility bounds for the header and table rows and
-  // cell's.
+  // calculating the accessibility bounds for the header row and cells.
   gfx::Rect CalculateHeaderRowAccessibilityBounds() const;
   gfx::Rect CalculateHeaderCellAccessibilityBounds(
-      const size_t visible_column_index) const;
-  gfx::Rect CalculateTableRowAccessibilityBounds(const size_t row_index) const;
-  gfx::Rect CalculateTableCellAccessibilityBounds(
-      const size_t row_index,
       const size_t visible_column_index) const;
 
   // Schedule a future call UpdateAccessibilityFocus if not already pending.
@@ -625,12 +600,6 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   // about this header to assistive software.
   std::unique_ptr<AXVirtualView> CreateHeaderAccessibilityView();
 
-  // Updates the accessibility data for |ax_row| to match the data in the view
-  // at |view_index| in the table. Returns false if row data not changed.
-  bool UpdateVirtualAccessibilityRowData(AXVirtualView* ax_row,
-                                         int view_index,
-                                         int model_index);
-
   // Installs a focus ring on the TableView.
   void InstallFocusRing();
 
@@ -663,9 +632,7 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   // Updates the transform of `hover_layer_` using `hovered_rows_`.
   void UpdateHoverLayer();
 
-  // TODO(327473315): Only one of raw_ptr in this class is dangling. Find which
-  // one.
-  raw_ptr<ui::TableModel, LeakedDanglingUntriaged> model_ = nullptr;
+  raw_ptr<ui::TableModel> model_ = nullptr;
 
   std::vector<ui::TableColumn> columns_;
 
@@ -679,9 +646,7 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
 
   // The header. This is only created if more than one column is specified or
   // the first column has a non-empty title.
-  // TODO(327473315): Only one of raw_ptr in this class is dangling. Find which
-  // one.
-  raw_ptr<TableHeader, LeakedDanglingUntriaged> header_ = nullptr;
+  raw_ptr<TableHeader> header_ = nullptr;
 
   // TableView allows using the keyboard to activate a cell or row, including
   // optionally the header row. This bool keeps track of whether the active row
@@ -716,9 +681,7 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   // the entire table itself will be focused.
   bool select_on_focus_ = false;
 
-  // TODO(327473315): Only one of raw_ptr in this class is dangling. Find which
-  // one.
-  raw_ptr<TableViewObserver, LeakedDanglingUntriaged> observer_ = nullptr;
+  raw_ptr<TableViewObserver> observer_ = nullptr;
   // If |sort_on_paint_| is true, table will sort before painting.
   bool sort_on_paint_ = false;
 
@@ -743,9 +706,7 @@ class VIEWS_EXPORT TableView : public View, public ui::TableModelObserver {
   std::vector<size_t> view_to_model_;
   std::vector<size_t> model_to_view_;
 
-  // TODO(327473315): Only one of raw_ptr in this class is dangling. Find which
-  // one.
-  raw_ptr<TableGrouper, LeakedDanglingUntriaged> grouper_ = nullptr;
+  raw_ptr<TableGrouper> grouper_ = nullptr;
 
   // True if in SetVisibleColumnWidth().
   bool in_set_visible_column_width_ = false;

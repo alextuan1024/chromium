@@ -39,11 +39,11 @@ import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.IntentUtils;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -1233,16 +1233,16 @@ public class ChromeAndroidTaskIntegrationTest {
         TabModel sourceModel = sourceActivity.getTabModelSelector().getModel(/* incognito= */ true);
         Tab tab = ThreadUtils.runOnUiThreadBlocking(() -> assumeNonNull(sourceModel.getTabAt(0)));
         int tabId = tab.getId();
-        Token tabGroupId =
+        TabGroupId tabGroupId =
                 ThreadUtils.runOnUiThreadBlocking(
                         () -> {
                             assertEquals(1, sourceModel.getCount());
                             sourceModel.createSingleTabGroup(tab);
-                            Token groupId = assumeNonNull(tab.getTabGroupId());
+                            TabGroupId groupId = assumeNonNull(tab.getTabGroupId());
                             assertTrue(
                                     ((TabModelSelectorImpl) sourceActivity.getTabModelSelector())
                                             .moveTabGroupToWindow(
-                                                    TabGroupId.fromRawToken(groupId),
+                                                    groupId,
                                                     destActivity,
                                                     /* newIndex= */ 0,
                                                     /* isIncognito= */ true));
@@ -1254,8 +1254,7 @@ public class ChromeAndroidTaskIntegrationTest {
         CriteriaHelper.pollUiThread(sourceActivity::isFinishing);
         TabModel destModel = destActivity.getTabModelSelector().getModel(/* incognito= */ true);
         CriteriaHelper.pollUiThread(() -> destModel.getTabById(tabId) != null);
-        CriteriaHelper.pollUiThread(
-                () -> destModel.containsTabGroup(TabGroupId.fromOptionalToken(tabGroupId)));
+        CriteriaHelper.pollUiThread(() -> destModel.containsTabGroup(tabGroupId));
         destActivity.finish();
     }
 
@@ -1704,6 +1703,7 @@ public class ChromeAndroidTaskIntegrationTest {
     @MinAndroidSdkLevel(Build.VERSION_CODES.CINNAMON_BUN)
     @RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)
     @Restriction(DeviceFormFactor.DESKTOP_FREEFORM)
+    @DisabledTest(message = "https://crbug.com/595569774")
     public void createPendingTask_withInitialShowStateAsMaximized_createsTaskWithMaximizedBounds() {
         assumeBrowserRole();
         // Arrange.

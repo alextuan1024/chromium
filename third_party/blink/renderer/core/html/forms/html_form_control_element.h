@@ -59,7 +59,7 @@ class CORE_EXPORT HTMLFormControlElement : public HTMLElement,
   void Reset();
 
   void AttachLayoutTree(AttachContext& context) override;
-  void DetachLayoutTree(bool performing_reattach) override;
+  void DetachLayoutTree(DetachReason reason) override;
 
   HTMLFormElement* formOwner() const final;
   HTMLElement* formForBinding() const final;
@@ -122,6 +122,7 @@ class CORE_EXPORT HTMLFormControlElement : public HTMLElement,
 
   bool IsReadOnly() const;
   virtual bool SupportsReadOnly() const { return false; }
+  virtual bool SupportsRequired() const { return false; }
   bool IsDisabledOrReadOnly() const;
 
   bool MayTriggerVirtualKeyboard() const override;

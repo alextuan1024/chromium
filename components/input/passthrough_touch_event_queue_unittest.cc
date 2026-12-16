@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -828,7 +829,7 @@ TEST_F(PassthroughTouchEventQueueTest, SynchronousAcksInOrder) {
                                ui::EventTimeForNow());
   followup_event.touches_length = 1;
   followup_event.touches[0].id = 0;
-  followup_event.unique_touch_event_id = ui::GetNextTouchEventId();
+  followup_event.unique_touch_event_id = ui::GetNextEventId();
   followup_event.touches[0].state = WebTouchPoint::State::kStateMoved;
   SetFollowupEvent(followup_event);
   SetSyncAckResult(blink::mojom::InputEventResultState::kConsumed);
@@ -2079,6 +2080,73 @@ TEST_F(PassthroughTouchEventQueueTest, SynchronousDestructionDuringAck) {
   SendTouchEventAck(blink::mojom::InputEventResultState::kConsumed);
 
   EXPECT_EQ(nullptr, queue_);
+}
+
+TEST_F(PassthroughTouchEventQueueTest,
+       SynchronousDestructionDuringFilteredDispatchCallback) {
+  PassthroughTouchEventQueue::Config config;
+  config.skip_touch_filter = false;
+  queue_ = std::make_unique<PassthroughTouchEventQueue>(this, config);
+  queue_->OnHasTouchEventHandlers(false);
+
+  blink::SyntheticWebTouchEvent touch;
+  touch.PressPoint(1, 1);
+
+  ScopedDispatchToRendererCallback dispatch_callback(base::BindOnce(
+      [](std::unique_ptr<PassthroughTouchEventQueue>* queue,
+         const blink::WebInputEvent&, DispatchToRendererResult result) {
+        EXPECT_EQ(DispatchToRendererResult::kNotDispatched, result);
+        queue->reset();
+      },
+      base::Unretained(&queue_)));
+  queue_->QueueEvent(TouchEventWithLatencyInfo(touch),
+                     dispatch_callback.callback);
+
+  EXPECT_EQ(nullptr, queue_);
+}
+
+TEST_F(PassthroughTouchEventQueueTest,
+       StationaryTouchMoveWithNaNForceFiltered) {
+  OnHasTouchEventHandlers(true);
+
+  SyntheticWebTouchEvent start;
+  int id = start.PressPoint(10, 20, radius_x_, radius_y_);
+  start.touches[id].force = std::numeric_limits<float>::quiet_NaN();
+  SendTouchEvent(start);
+  EXPECT_EQ(1U, GetAndResetSentEventCount());
+  EXPECT_EQ(0U, GetAndResetAckedEventCount());
+  SendTouchEventAck(blink::mojom::InputEventResultState::kNotConsumed);
+  EXPECT_EQ(1U, GetAndResetAckedEventCount());
+
+  // A touchmove at the exact same location with NaN force (used on platforms
+  // where touch hardware does not report force, such as macOS) must be treated
+  // as stationary and filtered rather than forwarded to the renderer.
+  SyntheticWebTouchEvent stationary_move = start;
+  stationary_move.MovePoint(id, 10, 20, radius_x_, radius_y_);
+  stationary_move.touches[id].force = std::numeric_limits<float>::quiet_NaN();
+  SendTouchEvent(stationary_move);
+  EXPECT_EQ(0U, GetAndResetSentEventCount());
+  EXPECT_EQ(1U, GetAndResetAckedEventCount());
+  EXPECT_EQ(blink::mojom::InputEventResultState::kNoConsumerExists,
+            acked_event_state());
+
+  // Moving position while force remains NaN must be forwarded.
+  SyntheticWebTouchEvent moved = start;
+  moved.MovePoint(id, 15, 20, radius_x_, radius_y_);
+  moved.touches[id].force = std::numeric_limits<float>::quiet_NaN();
+  SendTouchEvent(moved);
+  EXPECT_EQ(1U, GetAndResetSentEventCount());
+  EXPECT_EQ(0U, GetAndResetAckedEventCount());
+  SendTouchEventAck(blink::mojom::InputEventResultState::kNotConsumed);
+  EXPECT_EQ(1U, GetAndResetAckedEventCount());
+
+  // Transitioning from NaN force to a concrete force value is a real change.
+  SyntheticWebTouchEvent force_changed_move = moved;
+  force_changed_move.MovePoint(id, 15, 20, radius_x_, radius_y_);
+  force_changed_move.touches[id].force = 0.5f;
+  SendTouchEvent(force_changed_move);
+  EXPECT_EQ(1U, GetAndResetSentEventCount());
+  EXPECT_EQ(0U, GetAndResetAckedEventCount());
 }
 
 }  // namespace input

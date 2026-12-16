@@ -16,11 +16,14 @@
 
 #include "base/allocator/partition_alloc_support.h"
 #include "base/at_exit.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/debug/crash_logging.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/functional/function_ref.h"
 #include "base/lazy_instance.h"
 #include "base/logging.h"
 #include "base/memory/discardable_memory_allocator.h"
@@ -39,6 +42,7 @@
 #include "base/process/process.h"
 #include "base/process/process_metrics.h"
 #include "base/run_loop.h"
+#include "base/sequence_checker.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/sys_string_conversions.h"
@@ -69,13 +73,13 @@
 #include "components/metrics/single_sample_metrics.h"
 #include "components/viz/common/features.h"
 #include "components/viz/common/frame_sinks/copy_output_request.h"
+#include "components/viz/common/gpu/raster_context_provider.h"
 #include "components/viz/common/switches.h"
 #include "content/child/runtime_features.h"
 #include "content/common/buildflags.h"
 #include "content/common/content_constants_internal.h"
 #include "content/common/content_switches_internal.h"
 #include "content/common/features.h"
-#include "content/common/main_frame_counter.h"
 #include "content/common/process_priority_tracker.h"
 #include "content/common/pseudonymization_salt.h"
 #include "content/public/common/buildflags.h"
@@ -104,11 +108,11 @@
 #include "content/renderer/worker/embedded_shared_worker_stub.h"
 #include "content/renderer/worker/worker_thread_registry.h"
 #include "device/gamepad/public/cpp/gamepads.h"
-#include "gin/public/debug.h"
 #include "gpu/GLES2/gl2extchromium.h"
 #include "gpu/command_buffer/client/context_support.h"
 #include "gpu/command_buffer/client/gles2_interface.h"
 #include "gpu/command_buffer/client/raster_interface.h"
+#include "gpu/command_buffer/client/shared_image_interface.h"
 #include "gpu/command_buffer/client/shared_memory_limits.h"
 #include "gpu/config/gpu_driver_bug_workarounds.h"
 #include "gpu/config/gpu_finch_features.h"
@@ -140,7 +144,6 @@
 #include "services/viz/public/cpp/gpu/gpu.h"
 #include "skia/ext/font_utils.h"
 #include "skia/ext/skia_memory_dump_provider.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/origin_trials/origin_trials_settings_provider.h"
 #include "third_party/blink/public/common/page/launching_process_state.h"
 #include "third_party/blink/public/common/scheme_registry.h"
@@ -184,6 +187,7 @@
 
 #if BUILDFLAG(IS_MAC)
 #include "base/mac/mac_util.h"
+#include "base/mac/workgroup.h"
 #include "content/renderer/theme_helper_mac.h"
 #include "third_party/blink/public/platform/mac/web_scrollbar_theme.h"
 #endif
@@ -198,10 +202,6 @@
 
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
 #include "content/child/sandboxed_process_thread_type_handler.h"
-#endif
-
-#ifdef ENABLE_VTUNE_JIT_INTERFACE
-#include "v8/third_party/vtune/v8-vtune.h"
 #endif
 
 #if defined(ENABLE_IPC_FUZZER)
@@ -669,13 +669,6 @@ RenderThreadImpl::~RenderThreadImpl() {
   CHECK(IsSingleProcess());
 
   g_main_task_runner.Get() = nullptr;
-
-  // Need to make sure this reference is removed on the correct task runner;
-  if (video_frame_compositor_thread_ &&
-      video_frame_compositor_context_provider_) {
-    video_frame_compositor_thread_->task_runner()->ReleaseSoon(
-        FROM_HERE, std::move(video_frame_compositor_context_provider_));
-  }
 }
 
 void RenderThreadImpl::Shutdown() {
@@ -739,6 +732,7 @@ bool RenderThreadImpl::GenerateFrameRoutingID(
     blink::LocalFrameToken& frame_token,
     base::UnguessableToken& devtools_frame_token,
     blink::DocumentToken& document_token,
+    base::UnguessableToken& devtools_navigation_token,
     std::unique_ptr<base::UnguessableToken>& sandbox_origin_token) {
   if (!use_cached_routing_table_) {
     mojom::FrameRoutingInfoPtr info;
@@ -749,6 +743,7 @@ bool RenderThreadImpl::GenerateFrameRoutingID(
     frame_token = info->frame_token;
     devtools_frame_token = info->devtools_frame_token;
     document_token = info->document_token;
+    devtools_navigation_token = info->devtools_navigation_token;
     sandbox_origin_token =
         std::make_unique<base::UnguessableToken>(info->sandbox_origin_token);
     return true;
@@ -770,6 +765,7 @@ bool RenderThreadImpl::GenerateFrameRoutingID(
   frame_token = front->frame_token;
   devtools_frame_token = front->devtools_frame_token;
   document_token = front->document_token;
+  devtools_navigation_token = front->devtools_navigation_token;
   sandbox_origin_token =
       std::make_unique<base::UnguessableToken>(front->sandbox_origin_token);
   cached_frame_routing_.pop_front();
@@ -836,11 +832,6 @@ void RenderThreadImpl::InitializeWebKit(
   }
   blink::WebRuntimeFeatures::InitializeRendererProcessSecurityState(
       std::move(renderer_process_security_state));
-
-#ifdef ENABLE_VTUNE_JIT_INTERFACE
-  if (command_line.HasSwitch(switches::kEnableVtune))
-    gin::Debug::SetJitCodeEventHandler(vTune::GetVtuneCodeEventHandler());
-#endif
 
   blink_platform_impl_ = std::make_unique<RendererBlinkPlatformImpl>(
       main_thread_scheduler_.get(), GetIOTaskRunner());
@@ -1067,60 +1058,194 @@ media::GpuVideoAcceleratorFactories* RenderThreadImpl::GetGpuFactories() {
   return gpu_factories_.back().get();
 }
 
+namespace {
+
 scoped_refptr<viz::RasterContextProvider>
-RenderThreadImpl::GetVideoFrameCompositorContextProvider(
-    scoped_refptr<viz::RasterContextProvider> unwanted_context_provider) {
-  auto video_frame_compositor_task_runner =
-      blink_platform_impl_->VideoFrameCompositorTaskRunner();
-  DCHECK(video_frame_compositor_task_runner);
-  if (video_frame_compositor_context_provider_ &&
-      video_frame_compositor_context_provider_ != unwanted_context_provider) {
-    return video_frame_compositor_context_provider_;
-  }
+CreateVideoFrameCompositorContextProvider(
+    scoped_refptr<gpu::GpuChannelHost> gpu_channel_host,
+    scoped_refptr<base::SingleThreadTaskRunner> compositor_task_runner) {
+  CHECK(compositor_task_runner);
+  // This context is only used to create textures and mailbox them, so
+  // use lower limits than the default.
+  auto context_provider = viz::ContextProviderCommandBuffer::CreateForRaster(
+      std::move(gpu_channel_host), kGpuStreamIdMedia, kGpuStreamPriorityMedia,
+      GURL("chrome://gpu/RenderThreadImpl::CreateOffscreenContext/"
+           "RenderCompositor"),
+      /*automatic_flushes=*/false, /*support_locking=*/false,
+      gpu::SharedMemoryLimits::ForMailboxContext(),
+      viz::command_buffer_metrics::ContextType::RENDERER_COMPOSITOR);
+  // Ensure final destruction always runs on the video frame compositor thread,
+  // even if the last reference drops on the renderer main thread before
+  // BindToCurrentSequence() runs.
+  context_provider->SetDefaultTaskRunner(std::move(compositor_task_runner));
+  return context_provider;
+}
 
-  // Need to make sure these references are removed on the correct task runner;
-  if (video_frame_compositor_context_provider_) {
-    video_frame_compositor_task_runner->ReleaseSoon(
-        FROM_HERE, std::move(video_frame_compositor_context_provider_));
-  }
+}  // namespace
 
+RenderThreadImpl::VideoFrameCompositorContextCache::
+    VideoFrameCompositorContextCache(
+        base::RepeatingCallback<void(EstablishGpuChannelCallback)>
+            establish_gpu_channel_cb,
+        base::RepeatingCallback<bool()> is_gpu_compositing_disabled_cb,
+        base::RepeatingCallback<scoped_refptr<base::SingleThreadTaskRunner>()>
+            compositor_task_runner_cb)
+    : establish_gpu_channel_cb_(std::move(establish_gpu_channel_cb)),
+      is_gpu_compositing_disabled_cb_(
+          std::move(is_gpu_compositing_disabled_cb)),
+      compositor_task_runner_cb_(std::move(compositor_task_runner_cb)) {}
+
+RenderThreadImpl::VideoFrameCompositorContextCache::
+    ~VideoFrameCompositorContextCache() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+}
+
+scoped_refptr<viz::RasterContextProvider>
+RenderThreadImpl::VideoFrameCompositorContextCache::GetContextProviderSync(
+    scoped_refptr<viz::RasterContextProvider> unwanted_context_provider,
+    base::FunctionRef<scoped_refptr<gpu::GpuChannelHost>()>
+        establish_gpu_channel_sync_cb) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  scoped_refptr<base::SingleThreadTaskRunner> compositor_task_runner =
+      compositor_task_runner_cb_.Run();
+  CHECK(compositor_task_runner);
+  if (context_provider_ && context_provider_ != unwanted_context_provider) {
+    return context_provider_;
+  }
+  context_provider_.reset();
   scoped_refptr<gpu::GpuChannelHost> gpu_channel_host =
-      EstablishGpuChannelSync();
+      establish_gpu_channel_sync_cb();
   if (!gpu_channel_host) {
     return nullptr;
   }
+  context_provider_ = CreateVideoFrameCompositorContextProvider(
+      std::move(gpu_channel_host), std::move(compositor_task_runner));
+  return context_provider_;
+}
 
-  // This context is only used to create textures and mailbox them, so
-  // use lower limits than the default.
-  gpu::SharedMemoryLimits limits = gpu::SharedMemoryLimits::ForMailboxContext();
-  video_frame_compositor_context_provider_ =
-      viz::ContextProviderCommandBuffer::CreateForRaster(
-          gpu_channel_host, kGpuStreamIdMedia, kGpuStreamPriorityMedia,
-          GURL("chrome://gpu/RenderThreadImpl::CreateOffscreenContext/"
-               "RenderCompositor"),
-          /*automatic_flushes=*/false, /*support_locking=*/false, limits,
-          viz::command_buffer_metrics::ContextType::RENDERER_COMPOSITOR);
-  return video_frame_compositor_context_provider_;
+scoped_refptr<gpu::SharedImageInterface>
+RenderThreadImpl::VideoFrameCompositorContextCache::GetSharedImageInterfaceSync(
+    base::FunctionRef<scoped_refptr<gpu::GpuChannelHost>()>
+        establish_gpu_channel_sync_cb) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (shared_image_interface_ && !shared_image_interface_->IsLost()) {
+    return shared_image_interface_;
+  }
+  shared_image_interface_.reset();
+  scoped_refptr<gpu::GpuChannelHost> gpu_channel_host =
+      establish_gpu_channel_sync_cb();
+  if (!gpu_channel_host) {
+    return nullptr;
+  }
+  shared_image_interface_ =
+      gpu_channel_host->CreateClientSharedImageInterface();
+  return shared_image_interface_;
+}
+
+void RenderThreadImpl::VideoFrameCompositorContextCache::RequestAsync(
+    scoped_refptr<viz::RasterContextProvider> unwanted_context_provider,
+    VideoFrameCompositorContextCallback callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_gpu_compositing_disabled_cb_.Run()) {
+    context_provider_.reset();
+    if (shared_image_interface_ && !shared_image_interface_->IsLost()) {
+      std::move(callback).Run(/*use_gpu_compositing=*/false, nullptr,
+                              shared_image_interface_);
+      return;
+    }
+    shared_image_interface_.reset();
+  } else {
+    if (context_provider_ && context_provider_ != unwanted_context_provider) {
+      std::move(callback).Run(/*use_gpu_compositing=*/true, context_provider_,
+                              nullptr);
+      return;
+    }
+    context_provider_.reset();
+  }
+
+  establish_gpu_channel_cb_.Run(base::BindOnce(
+      &VideoFrameCompositorContextCache::OnGpuChannelEstablished,
+      weak_factory_.GetWeakPtr(), std::move(unwanted_context_provider),
+      std::move(callback)));
+}
+
+void RenderThreadImpl::VideoFrameCompositorContextCache::
+    OnGpuChannelEstablished(
+        scoped_refptr<viz::RasterContextProvider> unwanted_context_provider,
+        VideoFrameCompositorContextCallback callback,
+        scoped_refptr<gpu::GpuChannelHost> gpu_channel_host) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (is_gpu_compositing_disabled_cb_.Run()) {
+    context_provider_.reset();
+    if (!shared_image_interface_ || shared_image_interface_->IsLost()) {
+      shared_image_interface_ =
+          gpu_channel_host
+              ? gpu_channel_host->CreateClientSharedImageInterface()
+              : nullptr;
+    }
+    std::move(callback).Run(/*use_gpu_compositing=*/false, nullptr,
+                            shared_image_interface_);
+    return;
+  }
+
+  // Another concurrent request may have created a valid provider while
+  // EstablishGpuChannel() was in flight.
+  if (context_provider_ && context_provider_ != unwanted_context_provider) {
+    std::move(callback).Run(/*use_gpu_compositing=*/true, context_provider_,
+                            nullptr);
+    return;
+  }
+
+  if (!gpu_channel_host) {
+    std::move(callback).Run(/*use_gpu_compositing=*/true, nullptr, nullptr);
+    return;
+  }
+
+  context_provider_ = CreateVideoFrameCompositorContextProvider(
+      std::move(gpu_channel_host), compositor_task_runner_cb_.Run());
+  std::move(callback).Run(/*use_gpu_compositing=*/true, context_provider_,
+                          nullptr);
+}
+
+RenderThreadImpl::VideoFrameCompositorContextCache&
+RenderThreadImpl::EnsureVideoFrameCompositorContextCache() {
+  CHECK(IsMainThread());
+  if (!video_frame_compositor_context_cache_) {
+    video_frame_compositor_context_cache_.emplace(
+        base::BindRepeating(&RenderThreadImpl::EstablishGpuChannel,
+                            base::Unretained(this)),
+        base::BindRepeating(&RenderThreadImpl::IsGpuCompositingDisabled,
+                            base::Unretained(this)),
+        base::BindRepeating(
+            [](RenderThreadImpl* self)
+                -> scoped_refptr<base::SingleThreadTaskRunner> {
+              return self->blink_platform_impl_
+                  ->VideoFrameCompositorTaskRunner();
+            },
+            base::Unretained(this)));
+  }
+  return *video_frame_compositor_context_cache_;
+}
+
+scoped_refptr<viz::RasterContextProvider>
+RenderThreadImpl::GetVideoFrameCompositorContextProvider(
+    scoped_refptr<viz::RasterContextProvider> unwanted_context_provider) {
+  return EnsureVideoFrameCompositorContextCache().GetContextProviderSync(
+      std::move(unwanted_context_provider),
+      [this]() { return EstablishGpuChannelSync(); });
+}
+
+void RenderThreadImpl::RequestVideoFrameCompositorContextProviderAsync(
+    scoped_refptr<viz::RasterContextProvider> unwanted_context_provider,
+    VideoFrameCompositorContextCallback callback) {
+  EnsureVideoFrameCompositorContextCache().RequestAsync(
+      std::move(unwanted_context_provider), std::move(callback));
 }
 
 scoped_refptr<gpu::SharedImageInterface>
 RenderThreadImpl::GetRenderThreadSharedImageInterface() {
-  if (shared_image_interface_ && !shared_image_interface_->IsLost()) {
-    return shared_image_interface_;
-  }
-
-  shared_image_interface_.reset();
-
-  scoped_refptr<gpu::GpuChannelHost> gpu_channel_host =
-      EstablishGpuChannelSync();
-  if (!gpu_channel_host) {
-    return nullptr;
-  }
-
-  shared_image_interface_ =
-      gpu_channel_host->CreateClientSharedImageInterface();
-
-  return shared_image_interface_;
+  return EnsureVideoFrameCompositorContextCache().GetSharedImageInterfaceSync(
+      [this]() { return EstablishGpuChannelSync(); });
 }
 
 scoped_refptr<viz::ContextProviderCommandBuffer>
@@ -1297,18 +1422,18 @@ void RenderThreadImpl::SetProcessState(
     }
   }
   if (base::FeatureList::IsEnabled(
-          features::kIsolatesPriorityUseProcessPriority)) {
-    if (visible_state == mojom::RenderProcessVisibleState::kHidden &&
+          features::kIsolatesPriorityUseProcessPriority) &&
+      (!process_priority_.has_value() ||
+       *process_priority_ != process_priority)) {
+    base::Process::Priority isolate_priority = process_priority;
+    // v8's user-visible and best-effort isolate priorities only differ in
+    // memory-saving GC behaviour (memory-optimized GC and memory reducer).
+    if (process_priority == base::Process::Priority::kUserVisible &&
         base::FeatureList::IsEnabled(
-            features::kIsolatesPriorityBestEffortWhenHidden)) {
-      blink::WebV8Features::SetIsolatePriority(
-          base::Process::Priority::kBestEffort);
-    } else if (!process_priority_.has_value() ||
-               *process_priority_ != process_priority ||
-               base::FeatureList::IsEnabled(
-                   features::kIsolatesPriorityBestEffortWhenHidden)) {
-      blink::WebV8Features::SetIsolatePriority(process_priority);
+            features::kIsolatesPriorityUserVisibleAsBestEffort)) {
+      isolate_priority = base::Process::Priority::kBestEffort;
     }
+    blink::WebV8Features::SetIsolatePriority(isolate_priority);
   }
 
   if (!process_priority_.has_value() || is_backgrounded != was_backgrounded) {
@@ -1366,11 +1491,6 @@ void RenderThreadImpl::SetIsWebSecurityDisabled(bool value) {
 
 void RenderThreadImpl::SetIsIsolatedContext(bool value) {
   blink::SetIsIsolatedContext(value);
-}
-
-void RenderThreadImpl::SetWebUIResourceUrlToCodeCacheMap(
-    const base::flat_map<GURL, int>& resource_map) {
-  blink_platform_impl_->set_webui_resource_to_code_cache_id_map(resource_map);
 }
 
 void RenderThreadImpl::CompositingModeFallbackToSoftware() {
@@ -1570,19 +1690,20 @@ RenderThreadImpl::GetMediaSequencedTaskRunner() {
 #if BUILDFLAG(IS_FUCHSIA)
     // Start IO thread on Fuchsia to make that thread usable for FIDL.
     base::Thread::Options options(base::MessagePumpType::IO, 0);
-    // TODO(crbug.com/40250424): Use kDisplayCritical to address media latency
-    // on Fuchsia until alignment on new media thread types is achieved.
-    options.thread_type = base::ThreadType::kPresentation;
 #else
     base::Thread::Options options;
-    if (base::FeatureList::IsEnabled(
-            blink::features::kWebRtcUseMediaThreadTypes)) {
-      options.thread_type = base::ThreadType::kPresentation;
-    }
 #endif
+    options.thread_type = base::ThreadType::kPresentation;
     media_thread_->StartWithOptions(std::move(options));
   }
   return media_thread_->task_runner();
+}
+
+// static
+gpu::SchedulingPriority RenderThreadImpl::GetGpuWorkerStreamPriority() {
+  return base::FeatureList::IsEnabled(features::kLowPriorityGpuWorkerStream)
+             ? gpu::SchedulingPriority::kLow
+             : kGpuStreamPriorityWorker;
 }
 
 scoped_refptr<viz::RasterContextProvider>
@@ -1616,13 +1737,10 @@ RenderThreadImpl::SharedCompositorWorkerContextProvider(
       support_gpu_rasterization ? gpu::SharedMemoryLimits::ForGPURasterContext()
                                 : gpu::SharedMemoryLimits();
   base::TimeTicks create_start_time = base::TimeTicks::Now();
-  const gpu::SchedulingPriority stream_priority =
-      base::FeatureList::IsEnabled(features::kLowPriorityGpuWorkerStream)
-          ? gpu::SchedulingPriority::kLow
-          : kGpuStreamPriorityWorker;
   shared_worker_context_provider_ =
       viz::ContextProviderCommandBuffer::CreateForRaster(
-          std::move(gpu_channel_host), kGpuStreamIdWorker, stream_priority,
+          std::move(gpu_channel_host), kGpuStreamIdWorker,
+          GetGpuWorkerStreamPriority(),
           GURL("chrome://gpu/RenderThreadImpl::CreateOffscreenContext/"
                "RenderWorker"),
           /*automatic_flushes=*/false, /*support_locking=*/true,
@@ -1668,12 +1786,9 @@ void RenderThreadImpl::SharedMediaContextProvider(
 
   auto shared_memory_limits = gpu::SharedMemoryLimits::ForGPURasterContext();
 
-  const gpu::SchedulingPriority stream_priority =
-      base::FeatureList::IsEnabled(features::kLowPriorityGpuWorkerStream)
-          ? gpu::SchedulingPriority::kLow
-          : kGpuStreamPriorityWorker;
   auto context_provider = viz::ContextProviderCommandBuffer::CreateForRaster(
-      std::move(gpu_channel_host), kGpuStreamIdWorker, stream_priority,
+      std::move(gpu_channel_host), kGpuStreamIdWorker,
+      GetGpuWorkerStreamPriority(),
       GURL("chrome://gpu/RenderThreadImpl::CreateOffscreenContext/"
            "MediaWorker"),
       /*automatic_flushes=*/false, /*support_locking=*/true,
@@ -1716,6 +1831,12 @@ void RenderThreadImpl::OnRendererHidden() {
         base::Process::Priority::kBestEffort);
   }
 
+#if BUILDFLAG(IS_MAC)
+  if (!IsInBrowserProcess()) {
+    base::mac::SetProcessForegroundWorkgroupEnabled(false);
+  }
+#endif
+
   blink_isolates_pressure_listener_.OnRendererHidden();
 #if BUILDFLAG(IS_ANDROID)
   blink::WebMemoryFeatures::SetRendererVisible(false);
@@ -1728,6 +1849,13 @@ void RenderThreadImpl::OnRendererVisible() {
     blink::WebV8Features::SetIsolatePriority(
         base::Process::Priority::kUserBlocking);
   }
+
+#if BUILDFLAG(IS_MAC)
+  if (!IsInBrowserProcess()) {
+    base::mac::SetProcessForegroundWorkgroupEnabled(true);
+  }
+#endif
+
   blink_isolates_pressure_listener_.OnRendererVisible();
 #if BUILDFLAG(IS_ANDROID)
   blink::WebMemoryFeatures::SetRendererVisible(true);
@@ -1748,8 +1876,7 @@ void RenderThreadImpl::OnRendererBackgrounded() {
 void RenderThreadImpl::OnRendererForegrounded() {
   UpdateForegroundCrashKey(/*foreground=*/true);
   main_thread_scheduler_->SetRendererBackgrounded(false);
-  base::allocator::PartitionAllocSupport::Get()->OnForegrounded(
-      MainFrameCounter::has_main_frame());
+  base::allocator::PartitionAllocSupport::Get()->OnForegrounded();
   blink::OnProcessForegrounded();
   process_foregrounded_count_++;
 }

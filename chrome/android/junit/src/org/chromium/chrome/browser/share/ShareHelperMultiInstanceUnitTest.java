@@ -22,8 +22,12 @@ import androidx.annotation.Nullable;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.Mock;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
@@ -34,11 +38,13 @@ import org.robolectric.shadows.ShadowPendingIntent;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.TaskIdActivity;
+import org.chromium.chrome.browser.profiles.TestProfile;
 import org.chromium.components.browser_ui.share.ShareHelper.TargetChosenReceiver;
 import org.chromium.components.browser_ui.share.ShareParams;
 import org.chromium.components.browser_ui.share.ShareParams.TargetChosenCallback;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.IntentRequestTracker;
 import org.chromium.ui.base.WindowAndroid;
@@ -54,13 +60,21 @@ public class ShareHelperMultiInstanceUnitTest {
     private static final ComponentName COMPONENT_NAME_1 = new ComponentName("package", "one");
     private static final ComponentName COMPONENT_NAME_2 = new ComponentName("package", "two");
 
+    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
+
+    @Mock private ShareHistoryBridge.Natives mShareHistoryBridgeJni;
+
+    private TestProfile mProfile;
     private SingleWindowTestInstance mWindowFoo;
     private SingleWindowTestInstance mWindowBar;
 
     @Before
     public void setup() {
-        mWindowFoo = new SingleWindowTestInstance(1);
-        mWindowBar = new SingleWindowTestInstance(2);
+        ShareHistoryBridgeJni.setInstanceForTesting(mShareHistoryBridgeJni);
+        mProfile = TestProfile.createRegular();
+        UserPrefs.setPrefServiceForTesting(mProfile, PrefService.createForTesting());
+        mWindowFoo = new SingleWindowTestInstance(1, mProfile);
+        mWindowBar = new SingleWindowTestInstance(2, mProfile);
     }
 
     @After
@@ -68,8 +82,6 @@ public class ShareHelperMultiInstanceUnitTest {
         RobolectricUtil.runAllBackgroundAndUi();
         mWindowBar.closeWindow();
         mWindowFoo.closeWindow();
-        ChromeSharedPreferences.getInstance()
-                .removeKey(ChromePreferenceKeys.SHARING_LAST_SHARED_COMPONENT_NAME);
     }
 
     @Test
@@ -156,7 +168,7 @@ public class ShareHelperMultiInstanceUnitTest {
         assertEquals(
                 "Last saved component name is different.",
                 expected,
-                ShareHelper.getLastShareComponentName());
+                ShareHelper.getLastShareComponentName(mProfile));
     }
 
     private static class TestTargetChosenCallback implements TargetChosenCallback {
@@ -179,31 +191,23 @@ public class ShareHelperMultiInstanceUnitTest {
         }
     }
 
-    /** Robolectric always returns 0 from getTaskId(), so allow each window to have its own. */
-    private static class TestSubActivity extends Activity {
-        private int mTaskId;
-
-        @Override
-        public int getTaskId() {
-            return mTaskId;
-        }
-    }
-
     /** Class that simulate the share journey. */
     private static class SingleWindowTestInstance {
-        private final ActivityController<TestSubActivity> mActivityController;
+        private final ActivityController<TaskIdActivity> mActivityController;
         private final WindowAndroid mWindow;
         private final IntentRequestTracker mIntentRequestTracker;
         private final TestTargetChosenCallback mCallback = new TestTargetChosenCallback();
-        private final TestSubActivity mActivity;
+        private final TaskIdActivity mActivity;
+        private final TestProfile mProfile;
 
         @Nullable private IntentForResult mShareIntent;
         private boolean mClosed;
 
-        public SingleWindowTestInstance(int taskId) {
-            mActivityController = Robolectric.buildActivity(TestSubActivity.class);
+        public SingleWindowTestInstance(int taskId, TestProfile profile) {
+            mProfile = profile;
+            mActivityController = Robolectric.buildActivity(TaskIdActivity.class);
             mActivity = mActivityController.get();
-            mActivity.mTaskId = taskId;
+            mActivity.setTaskId(taskId);
             mActivityController.create().start();
             mIntentRequestTracker = IntentRequestTracker.createFromActivity(mActivity);
             mWindow =
@@ -216,7 +220,7 @@ public class ShareHelperMultiInstanceUnitTest {
         }
 
         public SingleWindowTestInstance startShare() {
-            ShareHelper.shareWithSystemShareSheetUi(getTextParams(), null, true);
+            ShareHelper.shareWithSystemShareSheetUi(getTextParams(), mProfile, true);
             RobolectricUtil.runAllBackgroundAndUi();
 
             mShareIntent = Shadows.shadowOf(mActivity).peekNextStartedActivityForResult();
@@ -304,7 +308,7 @@ public class ShareHelperMultiInstanceUnitTest {
             return new ShareParams.Builder(mWindow, "title", "")
                     .setText("text")
                     .setCallback(mCallback)
-                    .setBypassFixingDomDistillerUrl(true)
+                    .setBypassFixingWebDistillerUrl(true)
                     .build();
         }
     }

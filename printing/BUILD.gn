@@ -307,8 +307,6 @@ component("printing") {
       "print_settings_conversion_chromeos.cc",
       "print_settings_conversion_chromeos.h",
     ]
-
-    deps += [ "//third_party/re2" ]
   }
 
   if (use_cups) {
@@ -409,6 +407,7 @@ test("printing_unittests") {
 
   if (is_apple) {
     sources += [ "pdf_metafile_cg_mac_unittest.cc" ]
+    deps += [ "//crypto" ]
   }
 
   if (is_mac) {

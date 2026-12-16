@@ -22,11 +22,15 @@ class MEDIA_EXPORT CrossOriginDataSource : public DataSource {
         const GURL& uri,
         CacheMode cache_mode,
         EncodingMode encoding_mode,
+        CorsMode cors_mode,
         base::OnceCallback<void(std::unique_ptr<CrossOriginDataSource>)>
             cb) = 0;
   };
 
   virtual const std::string& GetMimeType() const = 0;
+
+  // Returns true if the response included `X-Content-Type-Options: nosniff`.
+  virtual bool HasNoSniff() const = 0;
 
   // Allows the data source to perform any additional initialization steps.
   // This should always be called after constructing, and before other use.

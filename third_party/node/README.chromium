@@ -127,6 +127,27 @@ https://github.com/chaijs/chai/issues/1554.
 
 -------------------- DEPENDENCY DIVIDER --------------------
 
+Name: d3
+Short Name: d3
+URL: https://www.npmjs.com/package/d3
+Version: 7.8.4
+CPEPrefix: Unknown
+Update Mechanism: Manual
+License: ISC
+License File: node_modules/d3/LICENSE
+Security Critical: yes
+Shipped: yes
+License Android Compatible: yes
+
+Description:
+A JavaScript library for manipulating documents based on data. Only
+dist/d3.min.js is kept, and it is shipped through //third_party/d3:build_grdp.
+
+Local Modifications:
+(none)
+
+-------------------- DEPENDENCY DIVIDER --------------------
+
 Name: Type Definition for D3 library
 Short Name: @types/d3
 URL: https://www.npmjs.com/package/@types/d3
@@ -464,11 +485,11 @@ Local Modifications:
 
 Name: Lit
 Short Name: lit
-URL: https://lit.dev
-Version: 3.2.1
+URL: https://www.npmjs.com/package/lit
+Version: 3.3.0
 Update Mechanism: Manual
 License: BSD-3-Clause
-License File: node_modules/lit/LICENSE
+License File: //third_party/lit/LICENSE
 Security Critical: no
 Shipped: yes
 License Android Compatible: yes

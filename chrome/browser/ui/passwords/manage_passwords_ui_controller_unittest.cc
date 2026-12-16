@@ -15,6 +15,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
@@ -25,12 +26,14 @@
 #include "base/test/with_feature_override.h"
 #include "build/build_config.h"
 #include "chrome/browser/optimization_guide/mock_optimization_guide_keyed_service.h"
-#include "chrome/browser/password_manager/chrome_password_change_service.h"
+#include "chrome/browser/password_manager/mock_chrome_password_change_service.h"
 #include "chrome/browser/password_manager/password_change_delegate.h"
 #include "chrome/browser/password_manager/password_change_delegate_mock.h"
 #include "chrome/browser/password_manager/password_change_service_factory.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
+#include "chrome/browser/ui/autofill/bubble_manager.h"
 #include "chrome/browser/ui/autofill/bubble_manager_impl.h"
+#include "chrome/browser/ui/autofill/mock_bubble_manager.h"
 #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
 #include "chrome/browser/ui/hats/mock_trust_safety_sentiment_service.h"
 #include "chrome/browser/ui/hats/trust_safety_sentiment_service_factory.h"
@@ -76,6 +79,8 @@
 #include "components/tabs/public/tab_interface.h"
 #include "components/trusted_vault/trusted_vault_client.h"
 #include "components/ukm/test_ukm_recorder.h"
+#include "content/public/browser/web_contents_delegate.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_utils.h"
 #include "google_apis/gaia/gaia_id.h"
@@ -84,6 +89,7 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/actions/actions.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
 
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
 #include "components/device_reauth/mock_device_authenticator.h"
@@ -148,7 +154,7 @@ class CredentialManagementDialogPromptMock : public AccountChooserPrompt,
 
 class PasswordLeakDialogMock : public CredentialLeakPrompt {
  public:
-  MOCK_METHOD(void, ShowCredentialLeakPrompt, (), (override));
+  MOCK_METHOD(bool, ShowCredentialLeakPrompt, (), (override));
   MOCK_METHOD(views::Widget*, GetWidgetForTesting, (), (override));
 };
 
@@ -316,7 +322,6 @@ std::unique_ptr<MockPasswordFormManagerForUI> CreateFormManagerWithBestMatches(
   auto form_manager = std::make_unique<TestMockPasswordFormManagerForUI>();
   form_manager->stored_best = password_manager::FromPasswordForms(best_matches);
   EXPECT_CALL(*form_manager, GetBestMatches())
-      .Times(AtMost(3))
       .WillRepeatedly(Return(
           base::span<const StoredCredential>(form_manager->stored_best)));
   EXPECT_CALL(*form_manager, GetFederatedMatches())
@@ -344,26 +349,6 @@ std::unique_ptr<MockPasswordFormManagerForUI> CreateFormManagerWithBestMatches(
       .WillRepeatedly(Return(nullptr));
   return form_manager;
 }
-
-class MockPasswordChangeService : public ChromePasswordChangeService {
- public:
-  MockPasswordChangeService()
-      : ChromePasswordChangeService(/*pref_service*/ nullptr,
-                                    /*affiliation_service=*/nullptr,
-                                    /*optimization_keyed_service=*/nullptr,
-                                    /*settings_service=*/nullptr,
-                                    /*feature_manager=*/nullptr,
-                                    /*log_router*/ nullptr) {}
-
-  MOCK_METHOD(void,
-              OfferPasswordChangeUi,
-              (password_manager::LeakedPasswordDetails, content::WebContents*),
-              (override));
-  MOCK_METHOD(PasswordChangeDelegate*,
-              GetPasswordChangeDelegate,
-              (content::WebContents*),
-              (override));
-};
 
 password_manager::PasswordForm CreatePasswordForm(
     const std::string& url,
@@ -400,6 +385,8 @@ class ManagePasswordsUIControllerTest : public ChromeRenderViewHostTestHarness {
     return static_cast<TestManagePasswordsUIController*>(
         ManagePasswordsUIController::FromWebContents(web_contents()));
   }
+  void ResetController() { controller_.reset(); }
+  tabs::MockTabInterface& mock_tab() { return mock_tab_; }
 
   void WaitForPasswordStore();
 
@@ -2318,6 +2305,87 @@ TEST_F(ManagePasswordsUIControllerTest, PasswordDetails_IsntShownIfAuthFailed) {
       std::nullopt);
   EXPECT_EQ(controller()->GetState(), password_manager::ui::INACTIVE_STATE);
 }
+
+// Verifies that completing device authentication after
+// `ManagePasswordsUIController` is destroyed is a no-op.
+TEST_F(ManagePasswordsUIControllerTest,
+       PasswordDetails_CallbackIgnoredAfterControllerDestroyed) {
+  auto mock_authenticator =
+      std::make_unique<device_reauth::MockDeviceAuthenticator>();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  EXPECT_CALL(*mock_authenticator, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(testing::ByMove(std::move(mock_authenticator))));
+
+  controller()->OnOpenPasswordDetailsBubble(test_local_form());
+  ResetController();
+  DeleteContents();
+
+  ASSERT_TRUE(auth_callback);
+  std::move(auth_callback).Run(/*auth_succeeded=*/true);
+}
+
+// Verifies that `Cleanup()` invalidates the pending password-details auth
+// callback so a late completion is ignored.
+TEST_F(ManagePasswordsUIControllerTest,
+       PasswordDetails_CleanupIgnoresLateCallback) {
+  auto mock_authenticator =
+      std::make_unique<device_reauth::MockDeviceAuthenticator>();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  EXPECT_CALL(*mock_authenticator, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(testing::ByMove(std::move(mock_authenticator))));
+
+  TestManagePasswordsUIController* const ui_controller = controller();
+  ui_controller->OnOpenPasswordDetailsBubble(test_local_form());
+
+  EXPECT_CALL(*ui_controller, OnUpdateBubbleAndIconVisibility()).Times(0);
+  DeleteContents();
+
+  ASSERT_TRUE(auth_callback);
+  std::move(auth_callback).Run(/*auth_succeeded=*/true);
+  EXPECT_EQ(
+      ui_controller->GetManagePasswordsSingleCredentialDetailsModeCredential(),
+      std::nullopt);
+}
+
+// Verifies that bubble detachment (`weak_ptr_factory_.InvalidateWeakPtrs()`)
+// neither drops a pending password-details auth callback nor prevents
+// `OnReauthCompleted()` from resetting `biometric_authenticator_`.
+TEST_F(ManagePasswordsUIControllerTest,
+       PasswordDetails_AuthCallbackAndResetSurviveBubbleDetachment) {
+  auto mock_authenticator =
+      std::make_unique<device_reauth::MockDeviceAuthenticator>();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  EXPECT_CALL(*mock_authenticator, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(*mock_authenticator, Cancel()).Times(0);
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(testing::ByMove(std::move(mock_authenticator))));
+
+  controller()->OnOpenPasswordDetailsBubble(test_local_form());
+
+  base::WeakPtr<PasswordsModelDelegate> bubble_delegate =
+      controller()->GetModelDelegateProxy();
+  ASSERT_TRUE(bubble_delegate);
+  EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility()).Times(2);
+  controller()->OnPasskeySaved(/*gpm_pin_created=*/false, kExampleRpId);
+  EXPECT_FALSE(bubble_delegate);
+
+  ASSERT_TRUE(auth_callback);
+  std::move(auth_callback).Run(/*auth_succeeded=*/true);
+  EXPECT_EQ(
+      controller()->GetManagePasswordsSingleCredentialDetailsModeCredential(),
+      test_local_form());
+  EXPECT_EQ(controller()->GetState(), password_manager::ui::MANAGE_STATE);
+
+  // If `OnReauthCompleted()` had been dropped, `PrimaryPageChanged()` would
+  // cancel the still-retained `biometric_authenticator_`.
+  static_cast<content::WebContentsObserver*>(controller())
+      ->PrimaryPageChanged(web_contents()->GetPrimaryPage());
+}
 #endif
 
 TEST_F(ManagePasswordsUIControllerTest, AutofillDuringSignInPromo) {
@@ -2357,7 +2425,7 @@ TEST_F(ManagePasswordsUIControllerTest, SaveBubbleAfterLeakCheck) {
   // Leak detection dialog hides the bubble.
   auto dialog_prompt = std::make_unique<PasswordLeakDialogMock>();
   CredentialLeakDialogController* dialog_controller = nullptr;
-  EXPECT_CALL(*dialog_prompt, ShowCredentialLeakPrompt);
+  EXPECT_CALL(*dialog_prompt, ShowCredentialLeakPrompt).WillOnce(Return(true));
   EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
       .WillOnce(DoAll(SaveArg<0>(&dialog_controller),
                       Return(std::move(dialog_prompt))));
@@ -2400,7 +2468,7 @@ TEST_F(ManagePasswordsUIControllerTest,
   // Leak detection dialog hides the bubble.
   auto dialog_prompt = std::make_unique<PasswordLeakDialogMock>();
   CredentialLeakDialogController* dialog_controller = nullptr;
-  EXPECT_CALL(*dialog_prompt, ShowCredentialLeakPrompt);
+  EXPECT_CALL(*dialog_prompt, ShowCredentialLeakPrompt).WillOnce(Return(true));
   EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
       .WillOnce(DoAll(SaveArg<0>(&dialog_controller),
                       Return(std::move(dialog_prompt))));
@@ -2442,7 +2510,8 @@ TEST_F(ManagePasswordsUIControllerTest, UpdateBubbleAfterLeakCheck) {
   EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
       .WillOnce(DoAll(SaveArg<0>(&dialog_controller),
                       Return(std::move(dialog_prompt))));
-  EXPECT_CALL(*dialog_prompt_ptr, ShowCredentialLeakPrompt);
+  EXPECT_CALL(*dialog_prompt_ptr, ShowCredentialLeakPrompt)
+      .WillOnce(Return(true));
   controller()->OnCredentialLeak(password_manager::LeakedPasswordDetails(
       password_manager::CreateLeakType(password_manager::IsSaved(true),
                                        password_manager::IsReused(false),
@@ -2481,7 +2550,8 @@ TEST_F(ManagePasswordsUIControllerTest,
   EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
       .WillOnce(DoAll(SaveArg<0>(&dialog_controller),
                       Return(std::move(dialog_prompt))));
-  EXPECT_CALL(*dialog_prompt_ptr, ShowCredentialLeakPrompt);
+  EXPECT_CALL(*dialog_prompt_ptr, ShowCredentialLeakPrompt)
+      .WillOnce(Return(true));
   controller()->OnCredentialLeak(password_manager::LeakedPasswordDetails(
       password_manager::CreateLeakType(
           password_manager::IsSaved(true), password_manager::IsReused(false),
@@ -2501,6 +2571,50 @@ TEST_F(ManagePasswordsUIControllerTest,
   EXPECT_TRUE(controller()->opened_automatic_bubble());
   EXPECT_EQ(password_manager::ui::PENDING_PASSWORD_UPDATE_STATE,
             controller()->GetState());
+}
+
+// Verifies that if `ShowCredentialLeakPrompt()` returns false (e.g. another
+// tab-modal UI is blocking the tab), `ManagePasswordsUIController` clears
+// `dialog_controller_` without calling `OnLeakDialogHidden()` (so it neither
+// re-triggers `UpdateBubbleAndIconVisibility()` nor wedges subsequent prompts).
+TEST_F(ManagePasswordsUIControllerTest,
+       SuppressedLeakPromptClearsDialogControllerWithoutUpdatingBubble) {
+  std::vector<PasswordForm> matches = {test_local_form()};
+  auto test_form_manager =
+      CreateFormManagerWithBestMatches(matches, &submitted_form());
+  EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility());
+  controller()->OnUpdatePasswordSubmitted(std::move(test_form_manager));
+  EXPECT_TRUE(controller()->opened_automatic_bubble());
+
+  // First leak prompt is suppressed when `ShowCredentialLeakPrompt()` returns
+  // false; the bubble was hidden before showing and must not be re-triggered by
+  // `OnLeakDialogHidden()`.
+  auto suppressed_prompt = std::make_unique<PasswordLeakDialogMock>();
+  EXPECT_CALL(*suppressed_prompt, ShowCredentialLeakPrompt)
+      .WillOnce(Return(false));
+  EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
+      .WillOnce(Return(std::move(suppressed_prompt)));
+  EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility()).Times(0);
+  controller()->OnCredentialLeak(password_manager::LeakedPasswordDetails(
+      password_manager::CreateLeakType(password_manager::IsSaved(true),
+                                       password_manager::IsReused(false),
+                                       password_manager::IsSyncing(false)),
+      CreatePasswordForm(kExampleUrl, kExampleUsername, kExamplePassword),
+      /*in_account_store=*/false));
+  EXPECT_FALSE(controller()->opened_automatic_bubble());
+
+  // Because `dialog_controller_` was cleared on suppression, a subsequent leak
+  // prompt can be created and shown normally.
+  auto shown_prompt = std::make_unique<PasswordLeakDialogMock>();
+  EXPECT_CALL(*shown_prompt, ShowCredentialLeakPrompt).WillOnce(Return(true));
+  EXPECT_CALL(*controller(), CreateCredentialLeakPrompt)
+      .WillOnce(Return(std::move(shown_prompt)));
+  controller()->OnCredentialLeak(password_manager::LeakedPasswordDetails(
+      password_manager::CreateLeakType(password_manager::IsSaved(true),
+                                       password_manager::IsReused(false),
+                                       password_manager::IsSyncing(false)),
+      CreatePasswordForm(kExampleUrl, kExampleUsername, kExamplePassword),
+      /*in_account_store=*/false));
 }
 
 TEST_F(ManagePasswordsUIControllerTest, OpenBubbleForMovableForm) {
@@ -2803,10 +2917,10 @@ TEST_F(ManagePasswordsUIControllerTest, PasswordChangeFinishedSuccessfully) {
       profile(),
       base::BindLambdaForTesting([](content::BrowserContext* context)
                                      -> std::unique_ptr<KeyedService> {
-        return std::make_unique<MockPasswordChangeService>();
+        return std::make_unique<MockChromePasswordChangeService>();
       }));
 
-  auto* password_change_service = static_cast<MockPasswordChangeService*>(
+  auto* password_change_service = static_cast<MockChromePasswordChangeService*>(
       PasswordChangeServiceFactory::GetForProfile(profile()));
 
   // Assuming, the password form was just submitted and this is a new password.
@@ -3144,9 +3258,9 @@ TEST_F(ManagePasswordsUIControllerTest,
       profile(),
       base::BindLambdaForTesting([](content::BrowserContext* context)
                                      -> std::unique_ptr<KeyedService> {
-        return std::make_unique<MockPasswordChangeService>();
+        return std::make_unique<MockChromePasswordChangeService>();
       }));
-  auto* password_change_service = static_cast<MockPasswordChangeService*>(
+  auto* password_change_service = static_cast<MockChromePasswordChangeService*>(
       PasswordChangeServiceFactory::GetForProfile(profile()));
 
   // Emulate password change flow has started.
@@ -3170,7 +3284,7 @@ TEST_F(ManagePasswordsUIControllerTest, AutomatedPasswordChangeOffered) {
       profile(),
       base::BindLambdaForTesting([](content::BrowserContext* context)
                                      -> std::unique_ptr<KeyedService> {
-        return std::make_unique<MockPasswordChangeService>();
+        return std::make_unique<MockChromePasswordChangeService>();
       }));
 
   std::vector<PasswordForm> matches = {test_local_form()};
@@ -3179,7 +3293,7 @@ TEST_F(ManagePasswordsUIControllerTest, AutomatedPasswordChangeOffered) {
   EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility());
   controller()->OnUpdatePasswordSubmitted(std::move(test_form_manager));
 
-  auto* password_change_service = static_cast<MockPasswordChangeService*>(
+  auto* password_change_service = static_cast<MockChromePasswordChangeService*>(
       PasswordChangeServiceFactory::GetForProfile(profile()));
   EXPECT_CALL(*password_change_service, GetPasswordChangeDelegate)
       .WillRepeatedly(Return(nullptr));
@@ -3423,4 +3537,122 @@ TEST_F(ManagePasswordsUIControllerTest,
   ON_CALL(inactive_browser, IsActive()).WillByDefault(Return(true));
   controller_b.QueueOrShowBubble(/*user_action=*/false);
   EXPECT_EQ(nullptr, PasswordBubbleViewBase::manage_password_bubble());
+}
+
+namespace {
+
+class ScopedFullscreenDelegate : public content::WebContentsDelegate {
+ public:
+  explicit ScopedFullscreenDelegate(content::WebContents* web_contents)
+      : web_contents_(web_contents) {
+    web_contents_->SetDelegate(this);
+  }
+  ~ScopedFullscreenDelegate() override { web_contents_->SetDelegate(nullptr); }
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+  void set_is_fullscreen(bool is_fullscreen) { is_fullscreen_ = is_fullscreen; }
+#endif
+
+  bool IsFullscreenForTabOrPending(const content::WebContents*) override {
+    return is_fullscreen_;
+  }
+
+ private:
+  raw_ptr<content::WebContents> web_contents_;
+  bool is_fullscreen_ = true;
+};
+
+}  // namespace
+
+TEST_F(ManagePasswordsUIControllerTest, FullscreenSuppressionAndBubbleManager) {
+  ScopedFullscreenDelegate delegate(web_contents());
+  testing::NiceMock<autofill::MockBubbleManager> manager;
+  ui::ScopedUnownedUserData<autofill::BubbleManager> scoped(
+      mock_tab().GetUnownedUserDataHost(), manager);
+  TestManagePasswordsUIController& ctrl = *controller();
+  EXPECT_CALL(manager, RequestShowController).Times(0);
+  ctrl.OnPasswordSubmitted(
+      CreateFormManagerWithBestMatches({}, &submitted_form()));
+  EXPECT_EQ(password_manager::ui::PENDING_PASSWORD_STATE, ctrl.GetState());
+  EXPECT_FALSE(ctrl.opened_automatic_bubble());
+  ctrl.QueueOrShowBubble(true);
+  EXPECT_CALL(manager, OnBubbleHiddenByController(_, true)).Times(2);
+  ctrl.ShowBubble();
+  ctrl.OnBubbleHidden();
+}
+
+TEST_F(ManagePasswordsUIControllerTest,
+       FullscreenSuppressesOpenPasswordDetailsBubble) {
+  ScopedFullscreenDelegate delegate(web_contents());
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+  EXPECT_CALL(client(), GetDeviceAuthenticator).Times(0);
+#endif
+  EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility()).Times(0);
+  controller()->OnOpenPasswordDetailsBubble(test_local_form());
+  EXPECT_EQ(
+      controller()->GetManagePasswordsSingleCredentialDetailsModeCredential(),
+      std::nullopt);
+  EXPECT_EQ(controller()->GetState(), password_manager::ui::INACTIVE_STATE);
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+  // Entering fullscreen while auth is in flight also suppresses the transition.
+  testing::Mock::VerifyAndClearExpectations(&client());
+  delegate.set_is_fullscreen(false);
+  auto authenticator =
+      std::make_unique<device_reauth::MockDeviceAuthenticator>();
+  EXPECT_CALL(*authenticator, AuthenticateWithMessage)
+      .WillOnce(
+          [&delegate](const std::u16string&,
+                      device_reauth::DeviceAuthenticator::AuthenticateCallback
+                          callback) {
+            delegate.set_is_fullscreen(true);
+            std::move(callback).Run(true);
+          });
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(testing::ByMove(std::move(authenticator))));
+  controller()->OnOpenPasswordDetailsBubble(test_local_form());
+  EXPECT_EQ(
+      controller()->GetManagePasswordsSingleCredentialDetailsModeCredential(),
+      std::nullopt);
+  EXPECT_EQ(controller()->GetState(), password_manager::ui::INACTIVE_STATE);
+#endif
+}
+
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+TEST_F(ManagePasswordsUIControllerTest,
+       FullscreenSuppressesBiometricAuthenticationForFilling) {
+  ScopedFullscreenDelegate delegate(web_contents());
+  controller()->OnPasswordSubmitted(
+      CreateFormManagerWithBestMatches({}, &submitted_form()));
+  EXPECT_CALL(*controller(), OnUpdateBubbleAndIconVisibility()).Times(0);
+  controller()->OnBiometricAuthenticationForFilling(profile()->GetPrefs());
+  EXPECT_EQ(0, profile()->GetPrefs()->GetInteger(
+                   password_manager::prefs::
+                       kBiometricAuthBeforeFillingPromoShownCounter));
+  EXPECT_EQ(password_manager::ui::PENDING_PASSWORD_STATE,
+            controller()->GetState());
+}
+#endif
+
+class ManagePasswordsUIControllerFullscreenSuppressionDisabledTest
+    : public ManagePasswordsUIControllerTest {
+ public:
+  ManagePasswordsUIControllerFullscreenSuppressionDisabledTest() {
+    feature_list_.InitAndDisableFeature(
+        password_manager::features::kPasswordBubbleSuppressInFullscreen);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+TEST_F(ManagePasswordsUIControllerFullscreenSuppressionDisabledTest,
+       AllowsBubbleInFullscreenWhenKillSwitchDisabled) {
+  ScopedFullscreenDelegate delegate(web_contents());
+  testing::NiceMock<autofill::MockBubbleManager> manager;
+  ui::ScopedUnownedUserData<autofill::BubbleManager> scoped(
+      mock_tab().GetUnownedUserDataHost(), manager);
+  EXPECT_CALL(manager, RequestShowController(_, false));
+  controller()->OnPasswordSubmitted(
+      CreateFormManagerWithBestMatches({}, &submitted_form()));
 }

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#import "base/strings/sys_string_conversions.h"
 #import "components/feature_engagement/public/feature_constants.h"
 #import "components/signin/internal/identity_manager/account_capabilities_constants.h"
 #import "components/signin/public/base/signin_metrics.h"
@@ -15,6 +16,8 @@
 #import "ios/chrome/browser/popup_menu/public/popup_menu_constants.h"
 #import "ios/chrome/browser/settings/manage_sync/public/manage_sync_settings_constants.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
+#import "ios/chrome/browser/shared/public/features/features.h"
+#import "ios/chrome/browser/signin/model/constants.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
 #import "ios/chrome/browser/whats_new/public/constants.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -23,6 +26,7 @@
 #import "ios/chrome/test/earl_grey/chrome_matchers.h"
 #import "ios/chrome/test/earl_grey/chrome_test_case.h"
 #import "ios/chrome/test/earl_grey/test_switches.h"
+#import "ios/testing/earl_grey/app_launch_configuration.h"
 #import "ios/testing/earl_grey/app_launch_manager.h"
 #import "ios/testing/earl_grey/earl_grey_test.h"
 #import "ui/base/l10n/l10n_util.h"
@@ -64,6 +68,24 @@ id<GREYMatcher> GetWhatsNewDestinationWithNewBadgeMatcher() {
       GetDestinationIdWithNewBadge(kToolsMenuWhatsNewId));
 }
 
+// Returns a matcher for the Default Browser row in Settings, with or without
+// the blue dot notification badge.
+id<GREYMatcher> DefaultBrowserSettingsRowMatcher(bool has_blue_dot) {
+  NSString* label =
+      l10n_util::GetNSString(IDS_IOS_SETTINGS_SET_DEFAULT_BROWSER);
+  if (has_blue_dot) {
+    // `TableViewDetailIconItem` appends an inline image attachment for the
+    // notification dot before adding the "new item" accessibility hint.
+    label =
+        [NSString stringWithFormat:@"%@ %C, %@", label,
+                                   static_cast<unichar>(NSAttachmentCharacter),
+                                   l10n_util::GetNSString(
+                                       IDS_IOS_NEW_ITEM_ACCESSIBILITY_HINT)];
+  }
+  return grey_allOf(grey_accessibilityLabel(label),
+                    grey_accessibilityTrait(UIAccessibilityTraitButton), nil);
+}
+
 // Cleans up the data related to the destination badge highlight features, e.g.,
 // to highlight What's New with a badge.
 void CleanupDestinationsHighlightFeaturesData() {
@@ -72,6 +94,8 @@ void CleanupDestinationsHighlightFeaturesData() {
       resetDataForLocalStatePref:prefs::kOverflowMenuDestinationUsageHistory];
   [ChromeEarlGrey
       resetDataForLocalStatePref:prefs::kOverflowMenuNewDestinations];
+  [ChromeEarlGrey resetDataForLocalStatePref:
+                      prefs::kIosDefaultBrowserBlueDotPromoFirstDisplay];
 
   // Clean up What's New destination promo data.
   [ChromeEarlGrey removeUserDefaultsObjectForKey:kWhatsNewM116UsageEntryKey];
@@ -104,6 +128,20 @@ void ResolvePassphraseErrorFromOverflowMenu() {
 @implementation OverflowMenuTestCase
 
 #pragma mark - ChromeTestCase overrides
+
+- (AppLaunchConfiguration)appConfigurationForTestCase {
+  AppLaunchConfiguration config = [super appConfigurationForTestCase];
+  if ([self.name containsString:@"AITierRing"]) {
+    config.features_enabled.push_back(kAiSubscriptionAvatarRingIOS);
+    config.features_enabled.push_back(kAiSubscriptionAvatarRingFollowupIOS);
+  } else if ([self isRunningTest:
+                       @selector(testDefaultBrowserBlueDotHandoffToSettings)]) {
+    config.relaunch_policy = ForceRelaunchByCleanShutdown;
+    config.iph_feature_enabled =
+        feature_engagement::kIPHiOSDefaultBrowserOverflowMenuBadgeFeature.name;
+  }
+  return config;
+}
 
 - (void)setUp {
   [super setUp];
@@ -199,6 +237,37 @@ void ResolvePassphraseErrorFromOverflowMenu() {
       assertWithMatcher:grey_notNil()];
 }
 
+// Tests that opening Settings from a blue-dot-badged overflow menu carries the
+// blue dot to the Default Browser row even after opening the overflow menu
+// exhausts the Feature Engagement Tracker, and clears the dot once tapped.
+- (void)testDefaultBrowserBlueDotHandoffToSettings {
+  // The blue dot is computed when the relaunched app becomes active. Don't
+  // background and foreground the app: the demo mode Feature Engagement Tracker
+  // only triggers the promo once per session, so recomputing would hide it.
+  [ChromeEarlGreyUI openToolsMenu];
+  [ChromeEarlGreyUI
+      tapToolsMenuButton:GetSettingsDestinationWithPromoBadgeMatcher()];
+
+  // Tapping the badged Default Browser row verifies the blue dot was handed off
+  // to Settings and dismisses the badge.
+  [ChromeEarlGreyUI tapSettingsMenuButton:DefaultBrowserSettingsRowMatcher(
+                                              /*has_blue_dot=*/true)];
+
+  [[EarlGrey
+      selectElementWithMatcher:chrome_test_util::SettingsMenuBackButton()]
+      performAction:grey_tap()];
+
+  // Verify the blue dot has been cleared on the Default Browser row.
+  [[[EarlGrey selectElementWithMatcher:DefaultBrowserSettingsRowMatcher(
+                                           /*has_blue_dot=*/false)]
+         usingSearchAction:grey_scrollInDirection(kGREYDirectionDown, 200)
+      onElementWithMatcher:chrome_test_util::SettingsCollectionView()]
+      assertWithMatcher:grey_sufficientlyVisible()];
+
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::SettingsDoneButton()]
+      performAction:grey_tap()];
+}
+
 // Tests that the overflow menu footer displays Family Link disclaimer with a
 // link to more information about family accounts.
 - (void)testOverflowMenuFooterFamilyLink {
@@ -223,9 +292,9 @@ void ResolvePassphraseErrorFromOverflowMenu() {
 }
 
 - (void)testOverflowMenuCustomizationIPH {
-  if ([ChromeEarlGrey isOverflowMenuNTPRefactorEnabled]) {
+  if ([ChromeEarlGrey isChromeNextEnabled]) {
     EARL_GREY_TEST_SKIPPED(
-        @"Customization IPH is disabled on NTP when OverflowMenuNTPRefactor is "
+        @"Customization IPH is disabled on NTP when Chrome Next IA is "
         @"enabled.");
   }
 
@@ -283,6 +352,87 @@ void ResolvePassphraseErrorFromOverflowMenu() {
 
   chrome_test_util::GREYAssertErrorNil(
       [MetricsAppInterface releaseHistogramTester]);
+}
+
+// Tests that the AI tier ring and membership accessibility label on the
+// overflow menu identity row appear only when the user has an AI tier and no
+// identity error, and update dynamically when the tier or error state changes.
+- (void)testAITierRingOnIdentityRow {
+  FakeSystemIdentity* fakeIdentity = [FakeSystemIdentity fakeIdentity1];
+  [SigninEarlGrey signinWithFakeIdentity:fakeIdentity];
+
+  [ChromeEarlGrey setIntegerValue:0 forUserPref:"sync.ai_subscription_tier"];
+  [self addTeardownBlock:^{
+    [ChromeEarlGrey setIntegerValue:0 forUserPref:"sync.ai_subscription_tier"];
+  }];
+
+  [ChromeEarlGreyUI openToolsMenu];
+
+  id<GREYMatcher> identityButton =
+      grey_allOf(grey_accessibilityID(kToolsMenuIdentityId),
+                 grey_sufficientlyVisible(), nil);
+  id<GREYMatcher> ringMatcher = grey_allOf(
+      grey_accessibilityID(kPremiumAvatarRingAccessibilityIdentifier),
+      grey_ancestor(grey_accessibilityID(kPopupMenuToolsMenuActionListId)),
+      grey_sufficientlyVisible(), nil);
+  NSString* membershipLabel = l10n_util::GetNSStringF(
+      IDS_IOS_ACCOUNT_TABLE_VIEW_ITEM_WITH_NAME_AND_EMAIL_GOOGLE_MEMBERSHIP,
+      base::SysNSStringToUTF16(fakeIdentity.userFullName),
+      base::SysNSStringToUTF16(fakeIdentity.userEmail));
+
+  [[EarlGrey selectElementWithMatcher:identityButton]
+      assertWithMatcher:grey_sufficientlyVisible()];
+  [[EarlGrey selectElementWithMatcher:ringMatcher]
+      assertWithMatcher:grey_nil()];
+
+  // Grant AI tier and verify the ring and membership accessibility label show.
+  [ChromeEarlGrey setIntegerValue:1 forUserPref:"sync.ai_subscription_tier"];
+  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:ringMatcher];
+  [[EarlGrey selectElementWithMatcher:grey_allOf(identityButton,
+                                                 grey_accessibilityLabel(
+                                                     membershipLabel),
+                                                 nil)]
+      assertWithMatcher:grey_sufficientlyVisible()];
+
+  // Revoke AI tier and verify the ring disappears and label resets.
+  [ChromeEarlGrey setIntegerValue:0 forUserPref:"sync.ai_subscription_tier"];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:ringMatcher];
+  [[EarlGrey
+      selectElementWithMatcher:grey_allOf(
+                                   identityButton,
+                                   grey_accessibilityLabel(membershipLabel),
+                                   nil)] assertWithMatcher:grey_nil()];
+
+  // Add a passphrase error before signing in (matching how FakeSyncServer
+  // requires Nigori passphrase setup before sign-in), restore the AI tier, and
+  // verify the ring and membership label are hidden while the error is active,
+  // then reappear after resolving it.
+  [ChromeEarlGreyUI closeToolsMenu];
+  [SigninEarlGrey signOut];
+  [ChromeEarlGrey addSyncPassphrase:kPassphrase];
+  [SigninEarlGrey signinWithFakeIdentity:fakeIdentity];
+  [ChromeEarlGrey setIntegerValue:1 forUserPref:"sync.ai_subscription_tier"];
+
+  [ChromeEarlGreyUI openToolsMenu];
+  [[EarlGrey
+      selectElementWithMatcher:GetSettingsDestinationWithErrorBadgeMatcher()]
+      assertWithMatcher:grey_notNil()];
+  [[EarlGrey selectElementWithMatcher:ringMatcher]
+      assertWithMatcher:grey_nil()];
+  [[EarlGrey
+      selectElementWithMatcher:grey_allOf(
+                                   identityButton,
+                                   grey_accessibilityLabel(membershipLabel),
+                                   nil)] assertWithMatcher:grey_nil()];
+
+  ResolvePassphraseErrorFromOverflowMenu();
+  [ChromeEarlGreyUI openToolsMenu];
+  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:ringMatcher];
+  [[EarlGrey selectElementWithMatcher:grey_allOf(identityButton,
+                                                 grey_accessibilityLabel(
+                                                     membershipLabel),
+                                                 nil)]
+      assertWithMatcher:grey_sufficientlyVisible()];
 }
 
 @end

@@ -12,6 +12,7 @@
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted_memory.h"
 #include "base/notreached.h"
 #include "base/task/sequenced_task_runner.h"
 #include "mojo/public/cpp/system/data_pipe.h"
@@ -35,9 +36,11 @@ class NoneNeededTransportStrategy : public BlobTransportStrategy {
   void AddBytesElement(
       blink::mojom::DataElementBytes* bytes,
       const mojo::Remote<blink::mojom::BytesProvider>& data) override {
-    DCHECK(bytes->embedded_data);
-    DCHECK_EQ(bytes->length, bytes->embedded_data->size());
-    builder_->AppendData(base::span(*bytes->embedded_data));
+    CHECK(bytes->embedded_data);
+    CHECK_EQ(bytes->length, bytes->embedded_data->size());
+    builder_->AppendData(base::MakeRefCounted<base::RefCountedBytes>(
+        std::move(*bytes->embedded_data)));
+    bytes->embedded_data.reset();
   }
 
   void BeginTransport(
@@ -318,7 +321,7 @@ class FileTransportStrategy : public BlobTransportStrategy {
             base::BindOnce(&FileTransportStrategy::OnReply,
                            base::Unretained(this),
                            std::move(request.future_file),
-                           file_infos[file_index].file_reference));
+                           file_infos[file_index].backing_file));
         file_offset += request.source_size;
       }
     }
@@ -326,7 +329,7 @@ class FileTransportStrategy : public BlobTransportStrategy {
 
  private:
   void OnReply(BlobDataBuilder::FutureFile future_file,
-               scoped_refptr<ShareableFileReference> file_reference,
+               scoped_refptr<ScopedBackingFile> backing_file,
                std::optional<base::Time> time_file_modified) {
     if (!time_file_modified || time_file_modified->is_null()) {
       // Writing to the file failed in the renderer.
@@ -335,7 +338,7 @@ class FileTransportStrategy : public BlobTransportStrategy {
     }
 
     bool populate_result =
-        future_file.Populate(std::move(file_reference), *time_file_modified);
+        future_file.Populate(std::move(backing_file), *time_file_modified);
     DCHECK(populate_result);
 
     if (--num_unresolved_requests_ == 0) {

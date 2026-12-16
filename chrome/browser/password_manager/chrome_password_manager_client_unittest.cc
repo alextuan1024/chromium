@@ -19,6 +19,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
@@ -28,41 +29,63 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "build/build_config.h"
+#include "chrome/browser/actor/actor_keyed_service.h"
+#include "chrome/browser/actor/actor_keyed_service_factory.h"
+#include "chrome/browser/actor/actor_keyed_service_fake.h"
+#include "chrome/browser/actor/actor_surface_registry.h"
+#include "chrome/browser/actor/actor_task.h"
+#include "chrome/browser/actor/actor_test_util.h"
+#include "chrome/browser/actor/enterprise_policy_checker.h"
+#include "chrome/browser/actor/ui/test_support/mock_event_dispatcher.h"
 #include "chrome/browser/autofill/mock_manual_filling_view.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/keyboard_accessory/test_utils/android/mock_address_accessory_controller.h"
-#include "chrome/browser/keyboard_accessory/test_utils/android/mock_at_memory_accessory_controller.h"
-#include "chrome/browser/password_manager/chrome_password_change_service.h"
 #include "chrome/browser/password_manager/factories/password_manager_settings_service_factory.h"
 #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+#include "chrome/browser/password_manager/mock_chrome_password_change_service.h"
 #include "chrome/browser/password_manager/password_change_delegate_mock.h"
 #include "chrome/browser/password_manager/password_change_service_factory.h"
-#include "chrome/browser/safe_browsing/interstitials/user_interaction_observer.h"
-#include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
+#include "chrome/browser/ssl/stateful_ssl_host_state_delegate_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/autofill/chrome_autofill_client.h"
 #include "chrome/browser/ui/passwords/password_cross_domain_confirmation_popup_controller_impl.h"
+#include "chrome/common/actor_webui.mojom.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile.h"
+#include "components/actor/core/actor_surface_handle.h"
+#include "components/actor/core/task_id.h"
+#include "components/actor/core/task_source_info.h"
 #include "components/affiliations/core/browser/match_type.h"
 #include "components/autofill/content/browser/autofill_test_util.h"
 #include "components/autofill/content/browser/content_autofill_client.h"
 #include "components/autofill/content/browser/content_autofill_driver.h"
 #include "components/autofill/content/common/mojom/autofill_agent.mojom.h"
+#include "components/autofill/content/common/mojom/autofill_driver.mojom.h"
 #include "components/autofill/core/browser/foundations/test_autofill_manager_waiter.h"
 #include "components/autofill/core/browser/logging/log_manager.h"
 #include "components/autofill/core/browser/logging/log_receiver.h"
 #include "components/autofill/core/browser/logging/log_router.h"
+#include "components/autofill/core/browser/suggestions/suggestion.h"
+#include "components/autofill/core/browser/suggestions/suggestion_type.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_test_util.h"
 #include "components/autofill/core/common/form_data.h"
+#include "components/autofill/core/common/form_data_test_api.h"
+#include "components/autofill/core/common/password_generation_util.h"
 #include "components/autofill/core/common/signatures.h"
 #include "components/autofill/core/common/unique_ids.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_pattern.h"
+#include "components/content_settings/core/common/content_settings_types.h"
+#include "components/content_settings/core/common/pref_names.h"
 #include "components/device_reauth/device_authenticator.h"
 #include "components/device_reauth/mock_device_auth_availability_checker.h"
 #include "components/device_reauth/mock_device_authenticator.h"
 #include "components/enterprise/buildflags/buildflags.h"
+#include "components/password_manager/content/browser/bad_message.h"
 #include "components/password_manager/content/browser/content_password_manager_driver.h"
 #include "components/password_manager/content/browser/password_manager_log_router_factory.h"
 #include "components/password_manager/core/browser/credential_cache.h"
@@ -75,31 +98,44 @@
 #include "components/password_manager/core/browser/password_store/mock_password_store_interface.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/password_store_consumer.h"
+#include "components/password_manager/core/browser/password_string.h"
+#include "components/password_manager/core/browser/password_suggestion_generator.h"
+#include "components/password_manager/core/common/browser_assisted_login_type.h"
 #include "components/password_manager/core/common/password_manager_pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/safe_browsing/buildflags.h"
-#include "components/safe_browsing/core/common/features.h"
+#include "components/security_interstitials/content/stateful_ssl_host_state_delegate.h"
 #include "components/sessions/content/content_record_password_state.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "components/sync/test/test_sync_service.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
+#include "components/tabs/public/mock_tab_interface.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/ssl_host_state_delegate.h"
+#include "content/public/browser/ssl_status.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/url_constants.h"
 #include "content/public/test/mock_navigation_handle.h"
+#include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/public/test/prerender_test_util.h"
 #include "content/public/test/web_contents_tester.h"
 #include "extensions/buildflags/buildflags.h"
 #include "mojo/public/cpp/bindings/associated_receiver.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "net/base/net_errors.h"
+#include "net/cert/x509_certificate.h"
+#include "net/test/cert_test_util.h"
+#include "net/test/test_data_directory.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
@@ -113,24 +149,12 @@
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "extensions/common/constants.h"
 #endif
+
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/actor/actor_keyed_service.h"
-#include "chrome/browser/actor/actor_keyed_service_factory.h"
-#include "chrome/browser/actor/actor_keyed_service_fake.h"
-#include "chrome/browser/actor/actor_surface_registry.h"
-#include "chrome/browser/actor/actor_task.h"
-#include "chrome/browser/actor/actor_test_util.h"
-#include "chrome/browser/actor/enterprise_policy_checker.h"
-#include "chrome/browser/actor/ui/test_support/mock_event_dispatcher.h"
 #include "chrome/browser/enterprise/connectors/reporting/reporting_event_router_factory.h"
-#include "chrome/common/actor_webui.mojom.h"
-#include "components/actor/core/task_id.h"
-#include "components/actor/core/task_source_info.h"
 #include "components/enterprise/common/proto/synced/browser_events.pb.h"
 #include "components/enterprise/connectors/core/features.h"
 #include "components/enterprise/connectors/core/reporting_event_router.h"
-#include "components/tabs/public/mock_tab_interface.h"
-#include "components/tabs/public/tab_interface.h"
 #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(FULL_SAFE_BROWSING)
@@ -155,9 +179,14 @@
 #include "chrome/browser/touch_to_fill/password_manager/touch_to_fill_password_manager_controller.h"
 #include "chrome/browser/touch_to_fill/password_manager/touch_to_fill_password_manager_delegate.h"
 #include "components/password_manager/content/browser/mock_keyboard_replacing_surface_visibility_controller.h"
+#include "components/password_manager/core/browser/leak_detection_dialog_utils.h"
 #include "components/password_manager/core/browser/passkey_credential.h"
+#include "components/ukm/test_ukm_recorder.h"
 #include "components/webauthn/android/cred_man_support.h"
 #include "components/webauthn/android/webauthn_cred_man_delegate.h"
+#include "content/public/browser/visibility.h"
+#include "services/metrics/public/cpp/ukm_builders.h"
+#include "ui/android/view_android.h"
 #else
 #include "chrome/browser/ui/hats/hats_service_factory.h"
 #include "chrome/browser/ui/hats/mock_hats_service.h"
@@ -399,34 +428,18 @@ class MockPasswordAccessoryControllerImpl
 
 #endif
 
-class MockPasswordChangeService : public ChromePasswordChangeService {
- public:
-  MockPasswordChangeService()
-      : ChromePasswordChangeService(/*pref_service*/ nullptr,
-                                    /*affiliation_service=*/nullptr,
-                                    /*optimization_keyed_service=*/nullptr,
-                                    /*settings_service=*/nullptr,
-                                    /*feature_manager=*/nullptr,
-                                    /*log_router*/ nullptr) {}
-
-  MOCK_METHOD(void,
-              OfferPasswordChangeUi,
-              (password_manager::LeakedPasswordDetails, content::WebContents*),
-              (override));
-  MOCK_METHOD(PasswordChangeDelegate*,
-              GetPasswordChangeDelegate,
-              (content::WebContents*),
-              (override));
-};
-
 std::unique_ptr<KeyedService> CreateTestSyncService(
     content::BrowserContext* context) {
   return std::make_unique<syncer::TestSyncService>();
 }
 
-std::unique_ptr<KeyedService> CreateMockPasswordChangeService(
+scoped_refptr<net::X509Certificate> LoadTestCert() {
+  return net::ImportCertFromFile(net::GetTestCertsDirectory(), "ok_cert.pem");
+}
+
+std::unique_ptr<KeyedService> CreateMockChromePasswordChangeService(
     content::BrowserContext* context) {
-  return std::make_unique<MockPasswordChangeService>();
+  return std::make_unique<MockChromePasswordChangeService>();
 }
 
 #if BUILDFLAG(IS_ANDROID)
@@ -462,9 +475,7 @@ class ChromePasswordManagerClientTest : public ChromeRenderViewHostTestHarness {
  public:
   ChromePasswordManagerClientTest()
       : ChromeRenderViewHostTestHarness(
-            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {
-    scoped_feature_list_.InitAndEnableFeature(safe_browsing::kDelayedWarnings);
-  }
+            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
   ~ChromePasswordManagerClientTest() override = default;
 
   void SetUp() override;
@@ -484,9 +495,9 @@ class ChromePasswordManagerClientTest : public ChromeRenderViewHostTestHarness {
         }));
   }
 
-  void SetupMockPasswordChangeService() {
+  void SetupMockChromePasswordChangeService() {
     PasswordChangeServiceFactory::GetInstance()->SetTestingFactoryAndUse(
-        profile(), base::BindRepeating(&CreateMockPasswordChangeService));
+        profile(), base::BindRepeating(&CreateMockChromePasswordChangeService));
   }
 
  protected:
@@ -503,8 +514,8 @@ class ChromePasswordManagerClientTest : public ChromeRenderViewHostTestHarness {
     return static_cast<syncer::TestSyncService*>(
         SyncServiceFactory::GetInstance()->GetForProfile(profile()));
   }
-  MockPasswordChangeService* password_change_service() {
-    return static_cast<MockPasswordChangeService*>(
+  MockChromePasswordChangeService* password_change_service() {
+    return static_cast<MockChromePasswordChangeService*>(
         PasswordChangeServiceFactory::GetInstance()->GetForProfile(profile()));
   }
 
@@ -515,13 +526,13 @@ class ChromePasswordManagerClientTest : public ChromeRenderViewHostTestHarness {
 
   FormData CreateLoginFormData();
   FormData CreateLoginFormDataForFrame(content::RenderFrameHost* rfh);
+  void AllowCertErrorForHost(const std::string& host);
 
   FakePasswordAutofillAgent fake_agent_;
 
  private:
   autofill::test::AutofillUnitTestEnvironment autofill_environment_{
       {.disable_server_communication = true}};
-  base::test::ScopedFeatureList scoped_feature_list_;
 #if BUILDFLAG(IS_ANDROID)
   std::unique_ptr<ui::WindowAndroid::ScopedWindowAndroidForTesting>
       window_android_ = ui::WindowAndroid::CreateForTesting();
@@ -556,7 +567,7 @@ void ChromePasswordManagerClientTest::SetUp() {
   ChromePasswordManagerClient::CreateForWebContents(web_contents());
 
   SetupSettingsServiceFactory();
-  SetupMockPasswordChangeService();
+  SetupMockChromePasswordChangeService();
 }
 
 void ChromePasswordManagerClientTest::TearDown() {
@@ -590,6 +601,17 @@ bool ChromePasswordManagerClientTest::WasLoggingActivationMessageSent(
 
 FormData ChromePasswordManagerClientTest::CreateLoginFormData() {
   return CreateLoginFormDataForFrame(main_rfh());
+}
+
+void ChromePasswordManagerClientTest::AllowCertErrorForHost(
+    const std::string& host) {
+  content::SSLHostStateDelegate* ssl_delegate =
+      profile()->GetSSLHostStateDelegate();
+  ASSERT_TRUE(ssl_delegate);
+  scoped_refptr<net::X509Certificate> cert = LoadTestCert();
+  ASSERT_TRUE(cert);
+  ssl_delegate->AllowCert(host, *cert, net::ERR_CERT_AUTHORITY_INVALID,
+                          main_rfh()->GetStoragePartition());
 }
 
 FormData ChromePasswordManagerClientTest::CreateLoginFormDataForFrame(
@@ -764,20 +786,48 @@ TEST_F(ChromePasswordManagerClientTest, OnNonPasswordLoginDetectedDelegation) {
   autofill::ChromeAutofillClient::CreateForWebContents(
       popup_web_contents.get());
   ChromePasswordManagerClient::CreateForWebContents(popup_web_contents.get());
-  ChromePasswordManagerClient* popup_client =
-      ChromePasswordManagerClient::FromWebContents(popup_web_contents.get());
 
   // Set the main WebContents as the opener of the popup.
   content::WebContentsTester::For(popup_web_contents.get())
       ->SetOpener(web_contents());
 
   // Trigger non-password login detection on the popup.
-  popup_client->OnNonFedCmFederatedLogin();
+  ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin(
+      popup_web_contents.get());
 
   // The notification should have been delegated to the main WebContents'
   // PasswordManager, which records the histogram.
   histogram_tester.ExpectUniqueSample(
       "PasswordManager.FederatedLogin.SavePromptPrevented", false, 1);
+}
+
+TEST_F(ChromePasswordManagerClientTest,
+       NotifyNonFedCmFederatedLoginRecordsMetricAndDelegates) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      password_manager::features::kPreventPasswordManagerOnFederatedLogin);
+
+  base::HistogramTester histogram_tester;
+  ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin(web_contents());
+
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.BrowserAssistedLogin.Type",
+      password_manager::metrics_util::BrowserAssistedLoginType::kNonFedCmOAuth,
+      1);
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.FederatedLogin.SavePromptPrevented", false, 1);
+
+  // Also verify null-safe behavior when no ChromePasswordManagerClient is
+  // attached to the WebContents.
+  std::unique_ptr<content::WebContents> bare_web_contents(
+      content::WebContentsTester::CreateTestWebContents(
+          web_contents()->GetBrowserContext(), nullptr));
+  ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin(
+      bare_web_contents.get());
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.BrowserAssistedLogin.Type",
+      password_manager::metrics_util::BrowserAssistedLoginType::kNonFedCmOAuth,
+      2);
 }
 
 TEST_F(ChromePasswordManagerClientTest, OnNonPasswordLoginDetectedOpenerCycle) {
@@ -793,8 +843,6 @@ TEST_F(ChromePasswordManagerClientTest, OnNonPasswordLoginDetectedOpenerCycle) {
           web_contents()->GetBrowserContext(), nullptr));
   autofill::ChromeAutofillClient::CreateForWebContents(web_contents_a.get());
   ChromePasswordManagerClient::CreateForWebContents(web_contents_a.get());
-  ChromePasswordManagerClient* client_a =
-      ChromePasswordManagerClient::FromWebContents(web_contents_a.get());
 
   std::unique_ptr<content::WebContents> web_contents_b(
       content::WebContentsTester::CreateTestWebContents(
@@ -811,7 +859,8 @@ TEST_F(ChromePasswordManagerClientTest, OnNonPasswordLoginDetectedOpenerCycle) {
   // Trigger non-password login detection on A.
   // With the recursion removed, this will directly invoke the PasswordManager
   // on B and return immediately, without causing infinite recursion or hanging.
-  client_a->OnNonFedCmFederatedLogin();
+  ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin(
+      web_contents_a.get());
 
   // B's PasswordManager should have handled the notification and recorded the
   // histogram. A's PasswordManager is not called.
@@ -889,8 +938,7 @@ TEST_F(ChromePasswordManagerClientTest,
   using Observer = autofill::AutofillManager::Observer;
   autofill_driver->GetAutofillManager().NotifyObservers(
       &Observer::OnFieldTypesDetermined, form.global_id(),
-      Observer::FieldTypeSource::kAutofillServer,
-      /*small_forms_were_parsed=*/false);
+      Observer::FieldTypeSource::kAutofillServer);
 
   ContentPasswordManagerDriver* password_driver =
       ContentPasswordManagerDriver::GetForRenderFrameHost(main_rfh());
@@ -936,8 +984,7 @@ TEST_F(ChromePasswordManagerClientTest,
   using Observer = autofill::AutofillManager::Observer;
   autofill_driver->GetAutofillManager().NotifyObservers(
       &Observer::OnFieldTypesDetermined, form.global_id(),
-      Observer::FieldTypeSource::kHeuristicsOrAutocomplete,
-      /*small_forms_were_parsed=*/false);
+      Observer::FieldTypeSource::kHeuristicsOrAutocomplete);
 
   auto received_predictions =
       static_cast<const password_manager::PasswordManager*>(
@@ -1005,8 +1052,7 @@ TEST_F(ChromePasswordManagerClientTest,
   using Observer = autofill::AutofillManager::Observer;
   main_driver->GetAutofillManager().NotifyObservers(
       &Observer::OnFieldTypesDetermined, main_form.global_id(),
-      Observer::FieldTypeSource::kAutofillServer,
-      /*small_forms_were_parsed=*/false);
+      Observer::FieldTypeSource::kAutofillServer);
 
   // Even though `OnFieldTypesDetermined` was only called for a single form (the
   // browser form that is the result of merging both forms), password manager
@@ -1078,8 +1124,7 @@ TEST_F(ChromePasswordManagerClientTest,
   using Observer = autofill::AutofillManager::Observer;
   main_driver->GetAutofillManager().NotifyObservers(
       &Observer::OnFieldTypesDetermined, main_form.global_id(),
-      Observer::FieldTypeSource::kAutofillServer,
-      /*small_forms_were_parsed=*/false);
+      Observer::FieldTypeSource::kAutofillServer);
 
   ContentPasswordManagerDriver* main_password_driver =
       ContentPasswordManagerDriver::GetForRenderFrameHost(main_rfh());
@@ -1235,6 +1280,265 @@ TEST_F(ChromePasswordManagerClientTest, OpaqueOriginFillingFeatureGated) {
   EXPECT_TRUE(
       GetClient()->IsFillingEnabled(GetClient()->GetLastCommittedOrigin(),
                                     GetClient()->GetLastCommittedURL()));
+}
+
+// Tests that filling and saving are blocked on HTTPS pages (and same-origin
+// blob: documents) after running content with certificate errors.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingBlockedAfterContentWithCertErrors) {
+  ON_CALL(settings_service(),
+          IsSettingEnabled(PasswordManagerSetting::kOfferToSavePasswords))
+      .WillByDefault(Return(true));
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  NavigateAndCommit(kUrl);
+
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_TRUE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+
+  controller().GetLastCommittedEntry()->GetSSL().content_status |=
+      content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS;
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_FALSE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+
+  profile()->GetSSLHostStateDelegate()->HostRanInsecureContent(
+      "example.com", content::SSLHostStateDelegate::CERT_ERRORS_CONTENT);
+  NavigateAndCommit(GURL("blob:https://example.com/123"));
+  ASSERT_EQ(0, controller().GetLastCommittedEntry()->GetSSL().content_status);
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+}
+
+// Tests that filling and saving are blocked on same-origin `blob:` documents
+// (and subframes embedded in them) when the main-frame host had a TLS
+// certificate allow exception granted in this session, and remain blocked in
+// the same session even after the exception is revoked.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingBlockedOnBlobWithCertAllowException) {
+  ON_CALL(settings_service(),
+          IsSettingEnabled(PasswordManagerSetting::kOfferToSavePasswords))
+      .WillByDefault(Return(true));
+
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  const url::Origin kOtherOrigin =
+      url::Origin::Create(GURL("https://other.com"));
+  NavigateAndCommit(kUrl);
+
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_TRUE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+
+  AllowCertErrorForHost("example.com");
+
+  NavigateAndCommit(GURL("blob:https://example.com/123"));
+  ASSERT_EQ(0u, controller().GetLastCommittedEntry()->GetSSL().cert_status);
+  ASSERT_EQ(0, controller().GetLastCommittedEntry()->GetSSL().content_status);
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_FALSE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOtherOrigin));
+
+  content::SSLHostStateDelegate* ssl_delegate =
+      profile()->GetSSLHostStateDelegate();
+  ASSERT_TRUE(ssl_delegate);
+  ssl_delegate->RevokeUserAllowExceptions("example.com");
+  ASSERT_FALSE(ssl_delegate->HasAllowException(
+      "example.com", main_rfh()->GetStoragePartition()));
+
+  // Filling and saving must remain blocked for the rest of the session on both
+  // the `blob:` document and clean HTTPS entries for that host.
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_FALSE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+
+  NavigateAndCommit(kUrl);
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+  EXPECT_FALSE(GetClient()->IsSavingAndFillingEnabled(kOrigin));
+}
+
+// Tests that filling is blocked for a cryptographic subframe origin whose host
+// had a TLS certificate allow exception (even on a clean main frame and after
+// the exception is revoked in the same session).
+TEST_F(ChromePasswordManagerClientTest,
+       FillingBlockedForSubframeOriginWithCertAllowException) {
+  const GURL kMainUrl("https://good.com");
+  const url::Origin kMainOrigin = url::Origin::Create(kMainUrl);
+  const url::Origin kBadSubframeOrigin =
+      url::Origin::Create(GURL("https://bad.com"));
+  NavigateAndCommit(kMainUrl);
+
+  AllowCertErrorForHost("bad.com");
+
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kMainOrigin));
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kBadSubframeOrigin));
+
+  content::SSLHostStateDelegate* ssl_delegate =
+      profile()->GetSSLHostStateDelegate();
+  ASSERT_TRUE(ssl_delegate);
+  ssl_delegate->RevokeUserAllowExceptions("bad.com");
+  ASSERT_FALSE(ssl_delegate->HasAllowException(
+      "bad.com", main_rfh()->GetStoragePartition()));
+
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kMainOrigin));
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kBadSubframeOrigin));
+}
+
+// Tests that HTTPS-First Mode HTTP allowlist entries do not block filling.
+TEST_F(ChromePasswordManagerClientTest, FillingUnaffectedByHttpAllowlist) {
+  const GURL kHttpsUrl("https://example.com");
+  const url::Origin kHttpsOrigin = url::Origin::Create(kHttpsUrl);
+  NavigateAndCommit(kHttpsUrl);
+
+  content::SSLHostStateDelegate* ssl_delegate =
+      profile()->GetSSLHostStateDelegate();
+  ASSERT_TRUE(ssl_delegate);
+  ssl_delegate->AllowHttpForHost("example.com",
+                                 main_rfh()->GetStoragePartition());
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kHttpsOrigin));
+}
+
+// Tests that plain-HTTP pages are unaffected by an HTTPS certificate allow
+// exception, while HTTPS subframes on those pages are still blocked.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingUnaffectedOnPlainHttpWithCertAllowException) {
+  const GURL kHttpsUrl("https://example.com");
+  const url::Origin kHttpsOrigin = url::Origin::Create(kHttpsUrl);
+  const GURL kHttpUrl("http://example.com");
+  const url::Origin kHttpOrigin = url::Origin::Create(kHttpUrl);
+  NavigateAndCommit(kHttpUrl);
+
+  AllowCertErrorForHost("example.com");
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kHttpOrigin));
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kHttpsOrigin));
+}
+
+// Tests that a denied certificate policy query (e.g. a certificate error where
+// the user does not proceed) does not block filling on subsequent valid HTTPS
+// navigations.
+TEST_F(ChromePasswordManagerClientTest, FillingNotBlockedAfterDeniedCertQuery) {
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  NavigateAndCommit(kUrl);
+
+  content::SSLHostStateDelegate* ssl_delegate =
+      profile()->GetSSLHostStateDelegate();
+  ASSERT_TRUE(ssl_delegate);
+  scoped_refptr<net::X509Certificate> cert = LoadTestCert();
+  ASSERT_TRUE(cert);
+  ASSERT_EQ(content::SSLHostStateDelegate::DENIED,
+            ssl_delegate->QueryPolicy("example.com", *cert,
+                                      net::ERR_CERT_AUTHORITY_INVALID,
+                                      main_rfh()->GetStoragePartition()));
+
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+}
+
+// Tests that a persisted certificate allow exception blocks filling even when
+// the in-memory session record is empty (e.g. after a browser restart), and
+// that revoking an unhonored persisted exception re-enables filling.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingBlockedWithPersistedCertAllowException) {
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  NavigateAndCommit(kUrl);
+
+  // Persist an exception via a separate delegate sharing the profile's
+  // HostContentSettingsMap, simulating a browser restart where the persisted
+  // exception remains but the profile delegate's session record is empty.
+  scoped_refptr<net::X509Certificate> cert = LoadTestCert();
+  ASSERT_TRUE(cert);
+  StatefulSSLHostStateDelegate(
+      profile(), HostContentSettingsMapFactory::GetForProfile(profile()))
+      .AllowCert("example.com", *cert, net::ERR_CERT_AUTHORITY_INVALID,
+                 main_rfh()->GetStoragePartition());
+
+  StatefulSSLHostStateDelegate* ssl_delegate =
+      StatefulSSLHostStateDelegateFactory::GetForProfile(profile());
+  ASSERT_TRUE(ssl_delegate);
+  ASSERT_FALSE(ssl_delegate->HadCertAllowExceptionInSession(
+      "example.com", main_rfh()->GetStoragePartition()));
+  ASSERT_TRUE(ssl_delegate->HasCertAllowException(
+      "example.com", main_rfh()->GetStoragePartition()));
+
+  NavigateAndCommit(GURL("blob:https://example.com/123"));
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+
+  // Revoking an unhonored persisted exception re-enables filling.
+  ssl_delegate->RevokeUserAllowExceptions("example.com");
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+}
+
+// Tests that filling remains enabled on a `blob:` document with a certificate
+// allow exception when `kPasswordBlockCertErrorExceptions` is disabled.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingAllowedWithCertAllowExceptionWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      password_manager::features::kPasswordBlockCertErrorExceptions);
+
+  const GURL kUrl("https://example.com");
+  NavigateAndCommit(kUrl);
+  AllowCertErrorForHost("example.com");
+
+  NavigateAndCommit(GURL("blob:https://example.com/123"));
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(url::Origin::Create(kUrl)));
+}
+
+// Tests that filling remains enabled after running content with certificate
+// errors when `kPasswordBlockInsecureContent` is disabled.
+TEST_F(ChromePasswordManagerClientTest,
+       FillingAllowedAfterCertErrorsWhenBlockInsecureContentDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      password_manager::features::kPasswordBlockInsecureContent);
+
+  const GURL kUrl("https://example.com");
+  NavigateAndCommit(kUrl);
+  controller().GetLastCommittedEntry()->GetSSL().content_status |=
+      content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS;
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(url::Origin::Create(kUrl)));
+}
+
+// Tests that mixed content blocks filling on HTTPS origins only when allowed by
+// a user site setting (not plain-HTTP pages, policy, or unset mixed content).
+TEST_F(ChromePasswordManagerClientTest,
+       FillingBlockedAfterUserAllowedMixedContent) {
+  const GURL kUrl("https://example.com");
+  const url::Origin kOrigin = url::Origin::Create(kUrl);
+  NavigateAndCommit(kUrl);
+
+  // Mixed content without a site setting (e.g. local-network WebSockets) keeps
+  // filling enabled.
+  controller().GetLastCommittedEntry()->GetSSL().content_status |=
+      content::SSLStatus::RAN_INSECURE_CONTENT;
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+
+  // User site setting allowing insecure content blocks filling on HTTPS.
+  HostContentSettingsMapFactory::GetForProfile(profile())
+      ->SetContentSettingCustomScope(
+          ContentSettingsPattern::FromString("[*.]example.com"),
+          ContentSettingsPattern::Wildcard(), ContentSettingsType::MIXEDSCRIPT,
+          CONTENT_SETTING_ALLOW);
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
+
+  // `SSLManager` also sets `RAN_INSECURE_CONTENT` on plain-HTTP pages for a
+  // host that previously ran mixed content; plain-HTTP pages remain unaffected.
+  const GURL kHttpUrl("http://example.com");
+  NavigateAndCommit(kHttpUrl);
+  controller().GetLastCommittedEntry()->GetSSL().content_status |=
+      content::SSLStatus::RAN_INSECURE_CONTENT;
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(url::Origin::Create(kHttpUrl)));
+
+  // Enterprise policy overrides the user site setting and keeps filling on.
+  NavigateAndCommit(kUrl);
+  int& content_status =
+      controller().GetLastCommittedEntry()->GetSSL().content_status;
+  content_status |= content::SSLStatus::RAN_INSECURE_CONTENT;
+  profile()->GetTestingPrefService()->SetManagedPref(
+      prefs::kManagedInsecureContentAllowedForUrls,
+      base::ListValue().Append(kUrl.spec()));
+  EXPECT_TRUE(GetClient()->IsFillingEnabled(kOrigin));
+
+  // Content with certificate errors is still blocked even under policy.
+  content_status |= content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS;
+  EXPECT_FALSE(GetClient()->IsFillingEnabled(kOrigin));
 }
 
 TEST_F(ChromePasswordManagerClientTest, NoFillingOnInvalidUrls) {
@@ -1795,35 +2099,6 @@ TEST_F(ChromePasswordManagerClientTest,
   mojom_client->CheckSafeBrowsingReputation(GURL("http://foo.com/submit"),
                                             GURL("http://foo.com/iframe.html"));
 }
-
-// SafeBrowsing Delayed Warnings experiment can delay certain SafeBrowsing
-// warnings until user interaction. This test checks that when a SafeBrowsing
-// warning is delayed, password saving and filling is disabled on the page.
-TEST_F(ChromePasswordManagerClientTest,
-       SavingAndFillingDisabledConditionsDelayedWarnings) {
-  std::unique_ptr<WebContents> test_web_contents(
-      content::WebContentsTester::CreateTestWebContents(
-          web_contents()->GetBrowserContext(), nullptr));
-
-  // Warnings are delayed until the user interacts with the page. This is
-  // achieved by attaching an observer (SafeBrowsingUserInteractionObserver) to
-  // the current WebContents. Create an observer and attach it to simulate a
-  // delayed warning.
-  auto ui_manager =
-      base::MakeRefCounted<safe_browsing::TestSafeBrowsingUIManager>();
-  security_interstitials::UnsafeResource resource;
-  safe_browsing::SafeBrowsingUserInteractionObserver::CreateForWebContents(
-      test_web_contents.get(), resource, ui_manager);
-  autofill::ChromeAutofillClient::CreateForWebContents(test_web_contents.get());
-  MockChromePasswordManagerClient* client =
-      MockChromePasswordManagerClient::CreateForWebContentsAndGet(
-          test_web_contents.get());
-  ON_CALL(*client, GetMainFrameCertStatus()).WillByDefault(Return(0));
-  // Saving is disabled when the page has a delayed SafeBrowsing warning.
-  const GURL kUrlOn("https://accounts.google.com");
-  EXPECT_FALSE(client->IsSavingAndFillingEnabled(url::Origin::Create(kUrlOn)));
-  EXPECT_FALSE(client->IsFillingEnabled(url::Origin::Create(kUrlOn)));
-}
 #endif
 
 TEST_F(ChromePasswordManagerClientTest, MissingUIDelegate) {
@@ -1858,7 +2133,7 @@ TEST_F(ChromePasswordManagerClientTest,
   base::HistogramTester histogram_tester;
   GetClient()->StartTrustedVaultKeyRetrieval(
       trusted_vault::TrustedVaultUserActionTriggerForUMA::
-          kPasswordManagerSettings);
+          kPasswordAutofillDropdown);
   histogram_tester.ExpectTotalCount("Sync.TrustedVaultKeyRetrievalTrigger", 0);
 }
 
@@ -1879,7 +2154,7 @@ TEST_F(ChromePasswordManagerClientTest,
   base::HistogramTester histogram_tester;
   client->StartTrustedVaultKeyRetrieval(
       trusted_vault::TrustedVaultUserActionTriggerForUMA::
-          kPasswordManagerSettings);
+          kPasswordAutofillDropdown);
   histogram_tester.ExpectTotalCount("Sync.TrustedVaultKeyRetrievalTrigger", 0);
 }
 
@@ -1888,6 +2163,93 @@ TEST_F(ChromePasswordManagerClientTest,
   GetClient()->StartSyncPassphraseDecryption();
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+// Tests that `OnSuggestionsShown()` logs `kShownAlone` for an unlock-only
+// popup.
+TEST_F(ChromePasswordManagerClientTest,
+       OnSuggestionsShown_TrustedVaultPromoShownAlone) {
+  NavigateAndCommit(GURL("https://www.foo.com/login.html"));
+  ContentAutofillDriver* autofill_driver =
+      ContentAutofillDriver::GetForRenderFrameHost(main_rfh());
+  ASSERT_TRUE(autofill_driver);
+
+  base::HistogramTester histogram_tester;
+  autofill_driver->GetAutofillManager().NotifyObservers(
+      &autofill::AutofillManager::Observer::OnSuggestionsShown,
+      std::vector<autofill::Suggestion>{autofill::Suggestion(
+          autofill::SuggestionType::kPendingStateTrustedVaultError)});
+  histogram_tester.ExpectUniqueSample(
+      password_manager::kTrustedVaultPromoHistogramName,
+      password_manager::FillingReauthPromoShown::kShownAlone, 1);
+}
+
+// Tests that `OnSuggestionsShown()` ignores structural and footer items when
+// logging `TrustedVaultPromo`.
+TEST_F(ChromePasswordManagerClientTest,
+       OnSuggestionsShown_TrustedVaultPromoIgnoresNonBodyItems) {
+  NavigateAndCommit(GURL("https://www.foo.com/login.html"));
+  ContentAutofillDriver* autofill_driver =
+      ContentAutofillDriver::GetForRenderFrameHost(main_rfh());
+  ASSERT_TRUE(autofill_driver);
+
+  base::HistogramTester histogram_tester;
+  autofill_driver->GetAutofillManager().NotifyObservers(
+      &autofill::AutofillManager::Observer::OnSuggestionsShown,
+      std::vector<autofill::Suggestion>{
+          autofill::Suggestion(autofill::SuggestionType::kTitle),
+          autofill::Suggestion(autofill::SuggestionType::kSeparator),
+          autofill::Suggestion(
+              autofill::SuggestionType::kPendingStateTrustedVaultError),
+          autofill::Suggestion(autofill::SuggestionType::kManageAddress)});
+  histogram_tester.ExpectUniqueSample(
+      password_manager::kTrustedVaultPromoHistogramName,
+      password_manager::FillingReauthPromoShown::kShownAlone, 1);
+}
+
+// Tests that `OnSuggestionsShown()` logs `kShownWithOtherSuggestions` when
+// paired with a body suggestion.
+TEST_F(ChromePasswordManagerClientTest,
+       OnSuggestionsShown_TrustedVaultPromoShownWithOtherSuggestions) {
+  NavigateAndCommit(GURL("https://www.foo.com/login.html"));
+  ContentAutofillDriver* autofill_driver =
+      ContentAutofillDriver::GetForRenderFrameHost(main_rfh());
+  ASSERT_TRUE(autofill_driver);
+
+  base::HistogramTester histogram_tester;
+  autofill_driver->GetAutofillManager().NotifyObservers(
+      &autofill::AutofillManager::Observer::OnSuggestionsShown,
+      std::vector<autofill::Suggestion>{
+          autofill::Suggestion(autofill::SuggestionType::kAddressEntry),
+          autofill::Suggestion(autofill::SuggestionType::kSeparator),
+          autofill::Suggestion(
+              autofill::SuggestionType::kPendingStateTrustedVaultError),
+          autofill::Suggestion(autofill::SuggestionType::kManageAddress)});
+  histogram_tester.ExpectUniqueSample(
+      password_manager::kTrustedVaultPromoHistogramName,
+      password_manager::FillingReauthPromoShown::kShownWithOtherSuggestions, 1);
+}
+
+// Tests that `OnSuggestionsShown()` does not log `TrustedVaultPromo` when the
+// unlock suggestion is absent.
+TEST_F(ChromePasswordManagerClientTest,
+       OnSuggestionsShown_TrustedVaultPromoNotRecordedWithoutUnlockItem) {
+  NavigateAndCommit(GURL("https://www.foo.com/login.html"));
+  ContentAutofillDriver* autofill_driver =
+      ContentAutofillDriver::GetForRenderFrameHost(main_rfh());
+  ASSERT_TRUE(autofill_driver);
+
+  base::HistogramTester histogram_tester;
+  autofill_driver->GetAutofillManager().NotifyObservers(
+      &autofill::AutofillManager::Observer::OnSuggestionsShown,
+      std::vector<autofill::Suggestion>{
+          autofill::Suggestion(autofill::SuggestionType::kAddressEntry)});
+  histogram_tester.ExpectTotalCount(
+      password_manager::kTrustedVaultPromoHistogramName, 0);
+}
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 TEST_F(ChromePasswordManagerClientTest, IsPageEligibleForInlineQrCodeSignin) {
@@ -1987,7 +2349,6 @@ class ChromePasswordManagerClientAndroidTest
   NiceMock<MockAddressAccessoryController> mock_address_controller_;
   NiceMock<MockPaymentMethodAccessoryController>
       mock_payment_method_controller_;
-  NiceMock<MockAtMemoryAccessoryController> mock_at_memory_controller_;
   std::unique_ptr<
       password_manager::MockKeyboardReplacingSurfaceVisibilityController>
       visibility_controller_;
@@ -2020,7 +2381,6 @@ void ChromePasswordManagerClientAndroidTest::CreateManualFillingController(
       web_contents, mock_pwd_controller_.AsWeakPtr(),
       mock_address_controller_.AsWeakPtr(),
       mock_payment_method_controller_.AsWeakPtr(),
-      mock_at_memory_controller_.AsWeakPtr(),
       std::make_unique<NiceMock<MockManualFillingView>>());
 }
 
@@ -2627,6 +2987,228 @@ TEST_F(ChromePasswordManagerClientTest,
 }
 #endif  //  !BUILDFLAG(IS_ANDROID)
 
+// Verifies that binding `PasswordGenerationDriver` from a PDF renderer process
+// closes the pipe, keeping `CHECK(driver)` in generation handlers safe.
+TEST_F(ChromePasswordManagerClientTest,
+       BindPasswordGenerationDriverIgnoredInPdfProcess) {
+  auto simulator = content::NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://www.example.com/test.pdf"), web_contents());
+  simulator->ReadyToCommit();
+  static_cast<content::MockRenderProcessHost*>(
+      simulator->GetFinalRenderFrameHost()->GetProcess())
+      ->SetIsPdf(true);
+  simulator->Commit();
+
+  mojo::AssociatedRemote<autofill::mojom::PasswordGenerationDriver>
+      generation_driver;
+  ChromePasswordManagerClient::BindPasswordGenerationDriver(
+      generation_driver.BindNewEndpointAndPassDedicatedReceiver(), main_rfh());
+  generation_driver.FlushForTesting();
+
+  EXPECT_FALSE(generation_driver.is_connected());
+}
+
+class ChromePasswordManagerClientPresaveTest
+    : public ChromePasswordManagerClientTest {
+ protected:
+  void SetUp() override {
+    ChromePasswordManagerClientTest::SetUp();
+    ON_CALL(settings_service(),
+            IsSettingEnabled(PasswordManagerSetting::kOfferToSavePasswords))
+        .WillByDefault(Return(true));
+  }
+
+  password_manager::MockPasswordStoreInterface& profile_store() {
+    return *static_cast<password_manager::MockPasswordStoreInterface*>(
+        GetClient()->GetProfilePasswordStore());
+  }
+
+  FormData ParseSignUpForm(content::RenderFrameHost* rfh,
+                           std::u16string username) {
+    return ParseSignUpForm(rfh, CreateLoginFormDataForFrame(rfh),
+                           std::move(username));
+  }
+
+  FormData ParseSignUpForm(content::RenderFrameHost* rfh,
+                           std::u16string username,
+                           autofill::FormRendererId id) {
+    FormData form = CreateLoginFormDataForFrame(rfh);
+    form.set_renderer_id(id);
+    return ParseSignUpForm(rfh, std::move(form), std::move(username));
+  }
+
+  mojo::AssociatedRemote<autofill::mojom::PasswordGenerationDriver>
+  BindGenerationDriver(content::RenderFrameHost* rfh) {
+    mojo::AssociatedRemote<autofill::mojom::PasswordGenerationDriver> remote;
+    ChromePasswordManagerClient::BindPasswordGenerationDriver(
+        remote.BindNewEndpointAndPassDedicatedReceiver(), rfh);
+    return remote;
+  }
+
+  void AcceptGeneration(content::RenderFrameHost* rfh,
+                        const FormData& form,
+                        std::u16string password) {
+    ContentPasswordManagerDriver::GetForRenderFrameHost(rfh)
+        ->GeneratedPasswordAccepted(
+            form, form.fields()[1].renderer_id(),
+            password_manager::PasswordString(std::move(password)));
+  }
+
+ private:
+  FormData ParseSignUpForm(content::RenderFrameHost* rfh,
+                           FormData form,
+                           std::u16string username) {
+    test_api(form).field(0).set_value(std::move(username));
+    test_api(form).field(1).set_autocomplete_attribute("new-password");
+    GetClient()->GetPasswordManager()->OnPasswordFormsParsed(
+        ContentPasswordManagerDriver::GetForRenderFrameHost(rfh), {form});
+    return form;
+  }
+};
+
+TEST_F(ChromePasswordManagerClientPresaveTest, RejectedWithoutAcceptance) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  FormData form = ParseSignUpForm(main_rfh(), u"mallory");
+  auto generation_driver = BindGenerationDriver(main_rfh());
+
+  // Offering generation alone does not authorize presaving.
+  GetClient()->GetPasswordManager()->SetGenerationElementAndTypeForForm(
+      ContentPasswordManagerDriver::GetForRenderFrameHost(main_rfh()),
+      form.renderer_id(), form.fields()[1].renderer_id(),
+      autofill::password_generation::PasswordGenerationType::kAutomatic);
+
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  generation_driver->PresaveGeneratedPassword(form, u"AttackerPassword!123");
+  generation_driver.FlushForTesting();
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest, AcceptedEditedAndRevoked) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  FormData form = ParseSignUpForm(main_rfh(), u"alice");
+  auto generation_driver = BindGenerationDriver(main_rfh());
+
+  AcceptGeneration(main_rfh(), form, u"GeneratedPass!123");
+
+  EXPECT_CALL(profile_store(), AddLogin);
+  generation_driver->PresaveGeneratedPassword(form, u"GeneratedPass!123");
+  generation_driver.FlushForTesting();
+  testing::Mock::VerifyAndClearExpectations(&profile_store());
+
+  EXPECT_CALL(profile_store(), UpdateLoginWithPrimaryKey);
+  generation_driver->PresaveGeneratedPassword(form, u"EditedPass!456");
+  generation_driver.FlushForTesting();
+  testing::Mock::VerifyAndClearExpectations(&profile_store());
+
+  EXPECT_CALL(profile_store(), RemoveLogin);
+  generation_driver->PasswordNoLongerGenerated(form);
+  generation_driver.FlushForTesting();
+  testing::Mock::VerifyAndClearExpectations(&profile_store());
+
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  generation_driver->PresaveGeneratedPassword(form, u"AfterRollback!789");
+  generation_driver.FlushForTesting();
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest, EmptyPasswordReportsBadMessage) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  FormData form = ParseSignUpForm(main_rfh(), u"alice");
+  auto generation_driver = BindGenerationDriver(main_rfh());
+  AcceptGeneration(main_rfh(), form, u"GeneratedPass!123");
+
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  generation_driver->PresaveGeneratedPassword(form, u"");
+  generation_driver.FlushForTesting();
+
+  histogram_tester.ExpectUniqueSample(
+      "Stability.BadMessageTerminated.PasswordManager",
+      password_manager::BadMessageReason::
+          CPMD_BAD_ORIGIN_NO_GENERATED_PASSWORD_TO_PRESAVE,
+      1);
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest,
+       RejectedForUnacceptedSiblingForm) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  FormData accepted_form = ParseSignUpForm(main_rfh(), u"alice");
+  FormData sibling_form = ParseSignUpForm(main_rfh(), u"mallory");
+  auto generation_driver = BindGenerationDriver(main_rfh());
+
+  AcceptGeneration(main_rfh(), accepted_form, u"GeneratedPass!123");
+
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  generation_driver->PresaveGeneratedPassword(sibling_form,
+                                              u"AttackerOtherForm!123");
+  generation_driver.FlushForTesting();
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest, RevokedAfterNavigation) {
+  NavigateAndCommit(GURL("https://www.example.com/signup"));
+  FormData form = ParseSignUpForm(main_rfh(), u"alice");
+  AcceptGeneration(main_rfh(), form, u"GeneratedPass!123");
+
+  // Navigate and parse a form with the same FormRendererId.
+  NavigateAndCommit(GURL("https://www.example.com/other"));
+  FormData after_nav =
+      ParseSignUpForm(main_rfh(), u"alice", form.renderer_id());
+  auto generation_driver = BindGenerationDriver(main_rfh());
+
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  generation_driver->PresaveGeneratedPassword(after_nav, u"AfterNavPass!123");
+  generation_driver.FlushForTesting();
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest, CrossFrameRejected) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  content::RenderFrameHost* subframe =
+      content::NavigationSimulator::NavigateAndCommitFromDocument(
+          GURL("https://www.example.com/subframe.html"),
+          content::RenderFrameHostTester::For(main_rfh())
+              ->AppendChild("subframe"));
+
+  FormData subframe_form = ParseSignUpForm(subframe, u"alice");
+  FormData main_form =
+      ParseSignUpForm(main_rfh(), u"mallory", subframe_form.renderer_id());
+  AcceptGeneration(subframe, subframe_form, u"GeneratedPass!123");
+
+  // Presaving from the main frame with the same FormRendererId is rejected.
+  auto main_remote = BindGenerationDriver(main_rfh());
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  main_remote->PresaveGeneratedPassword(main_form, u"CrossFramePass!123");
+  main_remote.FlushForTesting();
+}
+
+TEST_F(ChromePasswordManagerClientPresaveTest, RevokedAfterSubframeNavigation) {
+  NavigateAndCommit(GURL("https://www.example.com/"));
+  content::RenderFrameHost* subframe =
+      content::NavigationSimulator::NavigateAndCommitFromDocument(
+          GURL("https://www.example.com/subframe1.html"),
+          content::RenderFrameHostTester::For(main_rfh())
+              ->AppendChild("subframe"));
+
+  FormData subframe_form = ParseSignUpForm(subframe, u"alice");
+  AcceptGeneration(subframe, subframe_form, u"GeneratedPass!123");
+
+  // Positive control: presaving in the accepted subframe succeeds before nav.
+  auto subframe_remote = BindGenerationDriver(subframe);
+  EXPECT_CALL(profile_store(), AddLogin);
+  subframe_remote->PresaveGeneratedPassword(subframe_form,
+                                            u"GeneratedPass!123");
+  subframe_remote.FlushForTesting();
+  testing::Mock::VerifyAndClearExpectations(&profile_store());
+
+  // Cross-document navigation in the subframe invalidates its authorization.
+  subframe = content::NavigationSimulator::NavigateAndCommitFromDocument(
+      GURL("https://www.example.com/subframe2.html"), subframe);
+  FormData after_nav =
+      ParseSignUpForm(subframe, u"alice", subframe_form.renderer_id());
+  auto after_nav_remote = BindGenerationDriver(subframe);
+  EXPECT_CALL(profile_store(), AddLogin).Times(0);
+  after_nav_remote->PresaveGeneratedPassword(after_nav,
+                                             u"AfterSubframeNav!123");
+  after_nav_remote.FlushForTesting();
+}
+
 #if BUILDFLAG(IS_ANDROID)
 TEST_F(ChromePasswordManagerClientTest,
        ShowAndAcceptCrossDomainConfirmationPopup) {
@@ -3013,6 +3595,35 @@ TEST_F(ChromePasswordManagerClientAndroidTest,
               true));
 }
 
+TEST_F(ChromePasswordManagerClientAndroidTest,
+       NotifyUserCredentialsWereLeakedWithNullWindowDoesNotCrash) {
+  base::HistogramTester histogram_tester;
+  ukm::TestAutoSetUkmRecorder test_ukm_recorder;
+
+  web_contents()->WasShown();
+  ASSERT_EQ(web_contents()->GetVisibility(), content::Visibility::VISIBLE);
+  // Detach from the parent view so there is no top-level WindowAndroid.
+  web_contents()->GetNativeView()->RemoveFromParent();
+  ASSERT_EQ(web_contents()->GetTopLevelNativeWindow(), nullptr);
+
+  PasswordForm form = MakePasswordForm();
+  password_manager::CredentialLeakType leak_type =
+      password_manager::CreateLeakType(password_manager::IsSaved(true),
+                                       password_manager::IsReused(true),
+                                       password_manager::IsSyncing(true));
+  GetClient()->NotifyUserCredentialsWereLeaked(
+      password_manager::LeakedPasswordDetails(leak_type, std::move(form),
+                                              /*in_account_store=*/false));
+
+  histogram_tester.ExpectTotalCount(
+      "PasswordManager.LeakDetection.DialogDismissalReason", 0);
+  EXPECT_TRUE(
+      test_ukm_recorder
+          .GetEntriesByName(
+              ukm::builders::PasswordManager_LeakWarningDialog::kEntryName)
+          .empty());
+}
+
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
@@ -3093,11 +3704,15 @@ class ChromePasswordManagerClientEnterpriseLoginTest
         actor::ActorKeyedService::Get(profile());
     actor::TaskId task_id = actor_service->CreateTaskForTesting(
         actor::ui::NewMockUiEventDispatcher(),
-        actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic,
-                              kConversationId),
+        actor::TaskSourceInfo(
+            actor::TaskSourceInfo::Client::kGlic,
+            actor::TaskSourceInfo::Conversation{
+                actor::TaskSourceInfo::Conversation::Provider::kGemini,
+                kConversationId}),
         &policy_checker_);
-    actor_service->GetTask(task_id)->AddTab(
-        mock_tab_.GetHandle(), /*stop_task_on_detach=*/true, base::DoNothing());
+    actor_service->GetTask(task_id)->AddActorSurface(
+        actor::ActorSurfaceHandle::From(mock_tab_.GetHandle()),
+        /*stop_task_on_detach=*/true, base::DoNothing());
     return task_id;
   }
 
@@ -3155,3 +3770,72 @@ TEST_F(ChromePasswordManagerClientEnterpriseLoginTest,
   ReportLogin();
 }
 #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+
+class ChromePasswordManagerClientActorTaskTest
+    : public ChromePasswordManagerClientTest {
+ public:
+  void SetUp() override {
+    ChromePasswordManagerClientTest::SetUp();
+
+    actor::ActorKeyedServiceFactory::GetInstance()->SetTestingFactory(
+        profile(), base::BindRepeating([](content::BrowserContext* context)
+                                           -> std::unique_ptr<KeyedService> {
+          return std::make_unique<actor::ActorKeyedServiceFake>(
+              Profile::FromBrowserContext(context));
+        }));
+
+    ON_CALL(mock_tab_, GetProfile).WillByDefault(Return(profile()));
+    tabs::TabLookupFromWebContents::CreateForWebContents(web_contents(),
+                                                         &mock_tab_);
+    actor::ActorKeyedService::Get(profile())->GetSurfaceRegistry().OnTabCreated(
+        mock_tab_);
+  }
+
+  actor::TaskId StartActorTask() {
+    actor::ActorKeyedService* actor_service =
+        actor::ActorKeyedService::Get(profile());
+    actor::TaskId task_id = actor_service->CreateTaskForTesting(
+        actor::ui::NewMockUiEventDispatcher(),
+        actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic),
+        &policy_checker_);
+    actor_service->GetTask(task_id)->AddActorSurface(
+        actor::ActorSurfaceHandle::From(mock_tab_.GetHandle()),
+        /*stop_task_on_detach=*/true, base::DoNothing());
+    return task_id;
+  }
+
+ private:
+  actor::MockPolicyChecker policy_checker_{
+      actor::EnterprisePolicyChecker::UrlBlockReason::kNotBlocked};
+  tabs::MockTabInterface mock_tab_;
+};
+
+// Tests that `HasActorTaskOnTab()` remains true while an actor task is
+// interrupted or paused, and returns false once the task is stopped.
+TEST_F(ChromePasswordManagerClientActorTaskTest,
+       HasActorTaskOnTabPersistsWhileInterruptedOrPaused) {
+  EXPECT_FALSE(GetClient()->IsActorTaskActive());
+  EXPECT_FALSE(GetClient()->HasActorTaskOnTab());
+
+  actor::TaskId task_id = StartActorTask();
+  actor::ActorKeyedService* actor_service =
+      actor::ActorKeyedService::Get(profile());
+  actor::ActorTask* task = actor_service->GetTask(task_id);
+  ASSERT_TRUE(task);
+
+  EXPECT_TRUE(GetClient()->IsActorTaskActive());
+  EXPECT_TRUE(GetClient()->HasActorTaskOnTab());
+
+  task->Interrupt(/*retain_user_control=*/true);
+  EXPECT_FALSE(GetClient()->IsActorTaskActive());
+  EXPECT_TRUE(GetClient()->HasActorTaskOnTab());
+
+  task->Pause(/*from_actor=*/false);
+  EXPECT_FALSE(GetClient()->IsActorTaskActive());
+  EXPECT_TRUE(GetClient()->HasActorTaskOnTab());
+
+  actor_service->StopTask(task_id,
+                          actor::ActorTask::StoppedReason::kTaskComplete);
+  EXPECT_FALSE(GetClient()->IsActorTaskActive());
+  EXPECT_FALSE(GetClient()->HasActorTaskOnTab());
+}

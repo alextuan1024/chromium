@@ -10,8 +10,9 @@
 
 #include "base/android/jni_android.h"
 #include "base/android/scoped_java_ref.h"
+#include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
-#include "cc/input/android/offset_tag_android.h"
+#include "chrome/browser/tab/split_view_position.h"
 #include "chrome/browser/ui/android/layouts/scene_layer.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "ui/android/resources/resource_manager.h"
@@ -24,6 +25,10 @@ class NinePatchLayer;
 class SolidColorLayer;
 class UIResourceLayer;
 }  // namespace cc::slim
+
+namespace viz {
+class OffsetTag;
+}  // namespace viz
 
 namespace android {
 
@@ -51,6 +56,7 @@ class TabStripSceneLayer : public SceneLayer {
                     float tab_underline_thickness,
                     float tab_underline_corner_radius,
                     float tab_underline_bottom_margin,
+                    float split_seam_width,
                     int64_t activity_creation_uptime_ms);
 
   // Registers this window with the per-profile window count used to partition
@@ -58,18 +64,15 @@ class TabStripSceneLayer : public SceneLayer {
   // button is used.
   void SetProfile(Profile* profile);
 
-  void SetContentTree(JNIEnv* env,
-                      const base::android::JavaRef<jobject>& jcontent_tree);
+  void SetContentTree(SceneLayer* content_tree);
 
-  void BeginBuildingFrame(
-      bool visible,
-      const base::android::JavaRef<jobject>& jresource_manager,
-      const base::android::JavaRef<jobject>& jlayer_title_cache);
+  void BeginBuildingFrame(bool visible,
+                          ui::ResourceManager* resource_manager,
+                          LayerTitleCache* layer_title_cache);
 
   void FinishBuildingFrame();
 
-  void UpdateOffsetTag(JNIEnv* env,
-                       const base::android::JavaRef<jobject>& joffset_tag);
+  void UpdateOffsetTag(const viz::OffsetTag& offset_tag);
 
   void UpdateTabStripLayer(int32_t width,
                            int32_t height,
@@ -229,7 +232,8 @@ class TabStripSceneLayer : public SceneLayer {
                         float divider_offset_x,
                         float bottom_margin,
                         float top_margin,
-                        float content_padding_x,
+                        float content_padding_start,
+                        float content_padding_end,
                         float close_button_padding,
                         float close_button_extra_offset,
                         float close_button_alpha,
@@ -246,43 +250,48 @@ class TabStripSceneLayer : public SceneLayer {
                         int32_t stroke_width,
                         float folio_foot_length,
                         bool is_pinned,
+                        tabs::SplitViewPosition split_view_position,
+                        int32_t split_seam_inset,
                         float underline_opacity,
                         float underline_shimmer_offset,
                         int32_t underline_start_color,
                         int32_t underline_end_color,
                         int32_t underline_width_threshold);
 
-  void PutGroupIndicatorLayer(
-      JNIEnv* env,
-      bool incognito,
-      bool foreground,
-      bool collapsed,
-      bool show_bubble,
-      const base::android::JavaRef<jobject>& jgroup_token,
-      int32_t tint,
-      int32_t reorder_background_tint,
-      int32_t bubble_tint,
-      float x,
-      float y,
-      float width,
-      float height,
-      float title_start_padding,
-      float title_end_padding,
-      float corner_radius,
-      float bottom_indicator_width,
-      float bottom_indicator_height,
-      float bubble_padding,
-      float bubble_size,
-      bool is_keyboard_focused,
-      int32_t keyboard_focus_ring_resource_id,
-      int32_t keyboard_focus_ring_color,
-      int32_t keyboard_focus_ring_offset,
-      int32_t keyboard_focus_ring_width);
+  void PutGroupIndicatorLayer(bool incognito,
+                              bool foreground,
+                              bool collapsed,
+                              bool show_bubble,
+                              const tab_groups::TabGroupId& group_id,
+                              int32_t tint,
+                              int32_t reorder_background_tint,
+                              int32_t bubble_tint,
+                              float x,
+                              float y,
+                              float width,
+                              float height,
+                              float title_start_padding,
+                              float title_end_padding,
+                              float corner_radius,
+                              float bottom_indicator_width,
+                              float bottom_indicator_height,
+                              float bubble_padding,
+                              float bubble_size,
+                              bool is_keyboard_focused,
+                              int32_t keyboard_focus_ring_resource_id,
+                              int32_t keyboard_focus_ring_color,
+                              int32_t keyboard_focus_ring_offset,
+                              int32_t keyboard_focus_ring_width);
 
   bool ShouldShowBackground() override;
   SkColor GetBackgroundColor() override;
 
  private:
+  FRIEND_TEST_ALL_PREFIXES(TabStripSceneLayerTest,
+                           HiddenButtonsSkipResourceLookupsAndHideLayers);
+  FRIEND_TEST_ALL_PREFIXES(TabStripSceneLayerTest,
+                           UnshownTabAndGroupResourcesSkippedSafely);
+
   scoped_refptr<TabHandleLayer> GetNextTabLayer(
       LayerTitleCache* layer_title_cache);
 
@@ -292,8 +301,10 @@ class TabStripSceneLayer : public SceneLayer {
   void UpdateCompositorButton(
       scoped_refptr<cc::slim::UIResourceLayer> button,
       scoped_refptr<cc::slim::UIResourceLayer> background,
-      ui::Resource* button_resource,
-      ui::Resource* background_resource,
+      int32_t resource_id,
+      int32_t tint,
+      int32_t bg_resource_id,
+      int32_t background_tint,
       float x,
       float y,
       bool visible,
@@ -301,7 +312,8 @@ class TabStripSceneLayer : public SceneLayer {
       float button_alpha,
       scoped_refptr<cc::slim::UIResourceLayer> keyboard_focus_ring_layer,
       bool is_keyboard_focused,
-      ui::Resource* keyboard_focus_ring_drawable);
+      int32_t keyboard_focus_ring_resource_id,
+      int32_t keyboard_focus_ring_color);
 
   void UpdateGlicButtonInternal(
       scoped_refptr<cc::slim::Layer> container_layer,

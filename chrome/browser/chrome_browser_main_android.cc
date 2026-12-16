@@ -8,7 +8,6 @@
 
 #include "base/android/application_status_listener.h"
 #include "base/android/jni_android.h"
-#include "base/android/scudo_features.h"
 #include "base/android/scudo_purge_coordinator.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
@@ -90,9 +89,8 @@ void ChromeBrowserMainPartsAndroid::PostProfileInit(Profile* profile,
                                                     bool is_initial_profile) {
   // Only the initial profile is loaded unless profile startup supports
   // multiple profiles.
-  CHECK(
-      is_initial_profile || profiles::IsAndroidMultiprofileStartupDataEnabled(),
-      base::NotFatalUntil::M162);
+  CHECK(is_initial_profile || profiles::IsMultipleProfilesEnabled(),
+        base::NotFatalUntil::M162);
   ChromeBrowserMainParts::PostProfileInit(profile, is_initial_profile);
 
   // The Android-specific work below is process-wide, or only for the initial
@@ -173,22 +171,20 @@ void ChromeBrowserMainPartsAndroid::PostBrowserStart() {
   RegisterChromeJavaMojoInterfaces();
 
   scudo_purge_coordinator_ =
-      base::android::ScudoPurgeCoordinator::CreateIfEnabled();
+      std::make_unique<base::android::ScudoPurgeCoordinator>(
+          base::android::ScudoPurgeCoordinator::Configuration());
+  scudo_purge_coordinator_->Start();
 
-  if (scudo_purge_coordinator_) {
-    scudo_purge_coordinator_->Start();
+  // `base::Unretained(this)` is safe because `app_status_listener_` is owned
+  // by `this` and unregisters the listener upon destruction, ensuring the
+  // callback cannot be invoked after `this` is destroyed.
+  app_status_listener_ =
+      base::android::ApplicationStatusListener::New(base::BindRepeating(
+          &ChromeBrowserMainPartsAndroid::OnApplicationStateChange,
+          base::Unretained(this)));
 
-    // `base::Unretained(this)` is safe because `app_status_listener_` is owned
-    // by `this` and unregisters the listener upon destruction, ensuring the
-    // callback cannot be invoked after `this` is destroyed.
-    app_status_listener_ =
-        base::android::ApplicationStatusListener::New(base::BindRepeating(
-            &ChromeBrowserMainPartsAndroid::OnApplicationStateChange,
-            base::Unretained(this)));
-
-    OnApplicationStateChange(
-        base::android::ApplicationStatusListener::GetState());
-  }
+  OnApplicationStateChange(
+      base::android::ApplicationStatusListener::GetState());
 }
 
 void ChromeBrowserMainPartsAndroid::ShowMissingLocaleMessageBox() {

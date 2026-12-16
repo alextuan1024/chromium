@@ -11,6 +11,7 @@
 #include "third_party/blink/public/mojom/css/preferred_color_scheme.mojom-blink.h"
 #include "third_party/blink/public/mojom/css/preferred_contrast.mojom-blink.h"
 #include "third_party/blink/public/mojom/device_posture/device_posture_provider.mojom-blink.h"
+#include "third_party/blink/public/mojom/manifest/application_context.mojom-shared.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom-blink.h"
 #include "third_party/blink/public/mojom/webpreferences/web_preferences.mojom-blink.h"
 #include "third_party/blink/renderer/core/core_export.h"
@@ -65,6 +66,8 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
     String media_type;
     mojom::blink::DisplayMode display_mode =
         mojom::blink::DisplayMode::kBrowser;
+    mojom::blink::ApplicationContext application_context =
+        mojom::blink::ApplicationContext::kNone;
     ui::mojom::blink::WindowShowState window_show_state =
         ui::mojom::blink::WindowShowState::kDefault;
     bool resizable = true;
@@ -76,6 +79,7 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
     bool prefers_reduced_motion = false;
     bool prefers_reduced_data = false;
     bool prefers_reduced_transparency = false;
+    bool prefers_bold_text = false;
     ForcedColors forced_colors = ForcedColors::kNone;
     NavigationControls navigation_controls = NavigationControls::kNone;
     int horizontal_viewport_segments = 0;
@@ -113,6 +117,7 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
   bool HasValues() const override;
   const String MediaType() const override;
   blink::mojom::DisplayMode DisplayMode() const override;
+  mojom::blink::ApplicationContext ApplicationContext() const override;
   ui::mojom::blink::WindowShowState WindowShowState() const override;
   bool Resizable() const override;
   ColorSpaceGamut ColorGamut() const override;
@@ -121,6 +126,7 @@ class CORE_EXPORT MediaValuesCached final : public MediaValues {
   bool PrefersReducedMotion() const override;
   bool PrefersReducedData() const override;
   bool PrefersReducedTransparency() const override;
+  bool PrefersBoldText() const override;
   ForcedColors GetForcedColors() const override;
   NavigationControls GetNavigationControls() const override;
   int GetHorizontalViewportSegments() const override;

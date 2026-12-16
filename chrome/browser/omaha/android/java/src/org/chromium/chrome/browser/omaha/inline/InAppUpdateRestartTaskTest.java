@@ -23,9 +23,9 @@ import android.os.PersistableBundle;
 
 import com.google.android.gms.tasks.TaskCompletionSource;
 import com.google.android.gms.tasks.Tasks;
-import com.google.android.play.core.appupdate.AppUpdateInfo;
 import com.google.android.play.core.appupdate.AppUpdateManager;
-import com.google.android.play.core.install.model.InstallStatus;
+import com.google.android.play.core.install.InstallException;
+import com.google.android.play.core.install.model.InstallErrorCode;
 
 import org.junit.After;
 import org.junit.Before;
@@ -38,12 +38,12 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
-import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -70,7 +70,6 @@ public class InAppUpdateRestartTaskTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Mock private AppUpdateManager mMockAppUpdateManager;
-    @Mock private AppUpdateInfo mMockAppUpdateInfo;
     @Mock private BackgroundTaskScheduler mMockScheduler;
     @Mock private TaskFinishedCallback mMockCallback;
 
@@ -92,8 +91,6 @@ public class InAppUpdateRestartTaskTest {
         BackgroundTaskSchedulerFactory.setSchedulerForTesting(mMockScheduler);
         InAppUpdateRestartTask.setAppUpdateManagerForTesting(mMockAppUpdateManager);
 
-        when(mMockAppUpdateManager.getAppUpdateInfo())
-                .thenReturn(Tasks.forResult(mMockAppUpdateInfo));
         when(mMockAppUpdateManager.completeUpdate()).thenReturn(Tasks.forResult(null));
 
         mTask = new InAppUpdateRestartTask();
@@ -111,16 +108,6 @@ public class InAppUpdateRestartTaskTest {
 
     private boolean startTask() {
         return mTask.onStartTask(mContext, mTaskParameters, mMockCallback);
-    }
-
-    private boolean startTask(int retryCount) {
-        PersistableBundle extras = new PersistableBundle();
-        extras.putInt(InAppUpdateRestartScheduler.EXTRA_RETRY_COUNT, retryCount);
-        TaskParameters params =
-                TaskParameters.create(TaskIds.IN_APP_UPDATE_RESTART_JOB_ID)
-                        .addExtras(extras)
-                        .build();
-        return mTask.onStartTask(mContext, params, mMockCallback);
     }
 
     private void showActivity() {
@@ -160,33 +147,44 @@ public class InAppUpdateRestartTaskTest {
         return builder.build();
     }
 
+    // The task must not query getAppUpdateInfo() before installing: while offline that query
+    // cannot report a downloaded update, which would stop a staged update from being installed.
     @Test
-    public void testOnStartTask_downloaded_callsCompleteUpdateAndFinishesTask() {
+    public void testOnStartTask_downloaded_callsCompleteUpdateWithoutQueryingUpdateInfo() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
 
         var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_CALLED);
 
         assertTrue(startTask());
-        ShadowLooper.idleMainLooper();
+        // Play Core must run off the JobService main thread rather than inside onStartTask().
+        verify(mMockAppUpdateManager, never()).completeUpdate();
+        RobolectricUtil.runAllBackgroundAndUi();
 
+        verify(mMockAppUpdateManager, never()).getAppUpdateInfo();
         verify(mMockAppUpdateManager).completeUpdate();
         assertFalse(InAppUpdatePolicy.isUpdateDownloaded());
         verify(mMockCallback).taskFinished(false);
         watcher.assertExpected();
     }
 
+    // When Play reports that it holds no download, the flag stays cleared and the run gets its own
+    // bucket, apart from both failures and skips where Play was not called.
     @Test
-    public void testOnStartTask_notDownloaded_clearsFlagAndFinishesTask() {
+    public void testOnStartTask_playHoldsNoDownload_keepsFlagClearedAndRecordsDownloadNotPresent() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.CANCELED);
+        when(mMockAppUpdateManager.completeUpdate())
+                .thenReturn(
+                        Tasks.forException(
+                                new InstallException(InstallErrorCode.ERROR_DOWNLOAD_NOT_PRESENT)));
 
-        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_NOT_DOWNLOADED);
+        var watcher =
+                expectEvents(
+                        InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_CALLED,
+                        InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_DOWNLOAD_NOT_PRESENT);
 
         assertTrue(startTask());
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
-        verify(mMockAppUpdateManager, never()).completeUpdate();
         verify(mMockCallback).taskFinished(false);
         assertFalse(InAppUpdatePolicy.isUpdateDownloaded());
         watcher.assertExpected();
@@ -216,33 +214,10 @@ public class InAppUpdateRestartTaskTest {
     }
 
     @Test
-    public void testOnStartTask_activityBecomesVisibleBeforeCallback_skipsWithVisibleAtRun() {
-        InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
-
-        TaskCompletionSource<AppUpdateInfo> tcs = new TaskCompletionSource<>();
-        when(mMockAppUpdateManager.getAppUpdateInfo()).thenReturn(tcs.getTask());
-
-        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_VISIBLE_AT_RUN);
-
-        assertTrue(startTask());
-
-        // Activity becomes visible before the callback runs.
-        showActivity();
-
-        tcs.setResult(mMockAppUpdateInfo);
-        ShadowLooper.idleMainLooper();
-
-        verify(mMockAppUpdateManager, never()).completeUpdate();
-        verify(mMockCallback).taskFinished(false);
-        watcher.assertExpected();
-    }
-
-    @Test
     public void testOnStartTask_incognitoTabsOpen_finishesWithoutInstall() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
         IncognitoTabHost host = mock(IncognitoTabHost.class);
-        when(host.hasIncognitoTabs()).thenReturn(true);
+        when(host.hasIncognitoTabs(/* otrProfile= */ null)).thenReturn(true);
         IncognitoTabHostRegistry.getInstance().register(host);
 
         var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_INCOGNITO);
@@ -252,42 +227,12 @@ public class InAppUpdateRestartTaskTest {
         watcher.assertExpected();
     }
 
-    @Test
-    public void
-            testOnStartTask_getAppUpdateInfoThrowsSynchronously_returnsFalseAndNeverCallsTaskFinished() {
-        InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateManager.getAppUpdateInfo())
-                .thenThrow(new RuntimeException("Synchronous failure"));
-
-        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.GET_APP_UPDATE_INFO_FAILED);
-
-        assertFalse(startTask());
-        verify(mMockCallback, never()).taskFinished(anyBoolean());
-        assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
-        watcher.assertExpected();
-    }
-
-    @Test
-    public void testOnStartTask_getAppUpdateInfoFailsAsynchronously_finishesJobAndRecordsEvent() {
-        InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateManager.getAppUpdateInfo())
-                .thenReturn(Tasks.forException(new RuntimeException("Async failure")));
-
-        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.GET_APP_UPDATE_INFO_FAILED);
-
-        assertTrue(startTask());
-        ShadowLooper.idleMainLooper();
-
-        verify(mMockAppUpdateManager, never()).completeUpdate();
-        verify(mMockCallback).taskFinished(false);
-        assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
-        watcher.assertExpected();
-    }
-
+    // Play Core runs on a background worker thread after onStartTask() returns true, so a
+    // synchronous failure from completeUpdate() finishes the job via taskFinished(false) and keeps
+    // the downloaded flag set.
     @Test
     public void testOnStartTask_completeUpdateThrowsSynchronously_finishesJobAndKeepsFlag() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
         when(mMockAppUpdateManager.completeUpdate())
                 .thenThrow(new RuntimeException("Synchronous completeUpdate failure"));
 
@@ -297,10 +242,92 @@ public class InAppUpdateRestartTaskTest {
                         InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_FAILED);
 
         assertTrue(startTask());
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         verify(mMockCallback).taskFinished(false);
         assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
+        watcher.assertExpected();
+    }
+
+    // If JobScheduler stops the task before the background worker runs, Play Core is never invoked
+    // and the staged downloaded flag stays set for a later attempt.
+    @Test
+    public void testOnStopTask_beforeBackgroundExecution_skipsPlayCoreAndKeepsFlag() {
+        InAppUpdatePolicy.setUpdateDownloaded(true);
+
+        assertTrue(startTask());
+        mTask.onStopTask(mContext, mTaskParameters);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertSkippedWithoutCallingPlay();
+        assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
+    }
+
+    // If the user opens Chrome while the background worker is queued (after onStartTask() cleared
+    // the scheduled flag), the worker must skip completeUpdate() and finish the job cleanly so
+    // Chrome is not killed mid-launch.
+    @Test
+    public void testOnStartTask_activityBecomesVisibleBeforeBackgroundRuns_skipsCompleteUpdate() {
+        InAppUpdatePolicy.setUpdateDownloaded(true);
+
+        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_VISIBLE_AT_RUN);
+
+        assertTrue(startTask());
+        showActivity();
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mMockAppUpdateManager, never()).completeUpdate();
+        verify(mMockCallback).taskFinished(false);
+        assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
+        watcher.assertExpected();
+    }
+
+    // If the downloaded flag is cleared before the worker invokes Play Core, the worker skips
+    // completeUpdate() and finishes the job cleanly.
+    @Test
+    public void testOnStartTask_downloadedClearedBeforeBackgroundRuns_skipsCompleteUpdate() {
+        InAppUpdatePolicy.setUpdateDownloaded(true);
+
+        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_NOT_DOWNLOADED);
+
+        assertTrue(startTask());
+        InAppUpdatePolicy.setUpdateDownloaded(false);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mMockAppUpdateManager, never()).completeUpdate();
+        verify(mMockCallback).taskFinished(false);
+        watcher.assertExpected();
+    }
+
+    // If a foreground service starts while the worker is queued, the worker skips completeUpdate(),
+    // finishes the current job first so BackgroundTaskJobService clears the job ID, and then
+    // schedules a bounded retry.
+    @Test
+    public void
+            testOnStartTask_foregroundServiceStartsBeforeBackgroundRuns_finishesThenSchedulesRetry() {
+        InAppUpdatePolicy.setUpdateDownloaded(true);
+        when(mMockScheduler.schedule(any(), any())).thenReturn(true);
+
+        var watcher =
+                expectEvents(
+                        InAppUpdateBackgroundRestartEvent.SKIPPED_FOREGROUND_SERVICE,
+                        InAppUpdateBackgroundRestartEvent.RETRY_SCHEDULED);
+
+        assertTrue(startTask());
+        InAppUpdatePolicy.setProcessImportanceForTesting(
+                ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mMockAppUpdateManager, never()).completeUpdate();
+        assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
+        ArgumentCaptor<TaskInfo> captor = ArgumentCaptor.forClass(TaskInfo.class);
+        InOrder order = inOrder(mMockCallback, mMockScheduler);
+        order.verify(mMockCallback).taskFinished(false);
+        order.verify(mMockScheduler).schedule(eq(mContext), captor.capture());
+        assertScheduledRetry(
+                captor.getValue(),
+                InAppUpdateRestartScheduler.FOREGROUND_SERVICE_RETRY_INITIAL_DELAY_MINUTES,
+                1);
         watcher.assertExpected();
     }
 
@@ -323,31 +350,12 @@ public class InAppUpdateRestartTaskTest {
     }
 
     @Test
-    public void testOnStopTask_whileGetAppUpdateInfoInFlight_doesNotCompleteUpdateOrFinishTask() {
-        InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
-
-        TaskCompletionSource<AppUpdateInfo> tcs = new TaskCompletionSource<>();
-        when(mMockAppUpdateManager.getAppUpdateInfo()).thenReturn(tcs.getTask());
-
-        assertTrue(startTask());
-
-        // Task is stopped while getAppUpdateInfo is in flight.
-        mTask.onStopTask(mContext, mTaskParameters);
-
-        // Complete the async getAppUpdateInfo task.
-        tcs.setResult(mMockAppUpdateInfo);
-        ShadowLooper.idleMainLooper();
-
-        verify(mMockAppUpdateManager, never()).completeUpdate();
-        verify(mMockCallback, never()).taskFinished(anyBoolean());
-    }
-
-    @Test
     public void testOnStopTask_returnsFalse() {
         assertFalse(mTask.onStopTask(mContext, mTaskParameters));
     }
 
+    // A Play error other than download-not-present does not say the download is gone, so it counts
+    // as a failure and the flag is restored for a later attempt.
     @Test
     public void testOnStartTask_completeUpdate_clearsFlagEagerlyAndRestoresOnFailure() {
         var watcher =
@@ -356,11 +364,27 @@ public class InAppUpdateRestartTaskTest {
                         InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_FAILED);
         TaskCompletionSource<Void> source = startTaskWithPendingCompleteUpdate();
 
-        source.setException(new RuntimeException("Install failure"));
-        ShadowLooper.idleMainLooper();
+        source.setException(new InstallException(InstallErrorCode.ERROR_INSTALL_NOT_ALLOWED));
+        RobolectricUtil.runAllBackgroundAndUi();
 
         assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
         verify(mMockCallback).taskFinished(false);
+        watcher.assertExpected();
+    }
+
+    // A stopped task reports nothing further, and the flag still follows Play's answer: it stays
+    // cleared when Play holds no download.
+    @Test
+    public void testOnStopTask_duringCompleteUpdate_keepsFlagClearedWhenPlayHoldsNoDownload() {
+        var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.COMPLETE_UPDATE_CALLED);
+        TaskCompletionSource<Void> source = startTaskWithPendingCompleteUpdate();
+
+        mTask.onStopTask(mContext, mTaskParameters);
+        source.setException(new InstallException(InstallErrorCode.ERROR_DOWNLOAD_NOT_PRESENT));
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertFalse(InAppUpdatePolicy.isUpdateDownloaded());
+        verify(mMockCallback, never()).taskFinished(anyBoolean());
         watcher.assertExpected();
     }
 
@@ -370,7 +394,7 @@ public class InAppUpdateRestartTaskTest {
 
         mTask.onStopTask(mContext, mTaskParameters);
         source.setException(new RuntimeException("Install failure"));
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         // Flag restored even though the task was stopped; taskFinished() must not be called.
         assertTrue(InAppUpdatePolicy.isUpdateDownloaded());
@@ -394,7 +418,7 @@ public class InAppUpdateRestartTaskTest {
         // finishes cleaning up before the same job ID is rescheduled.
         verify(mMockScheduler, never()).schedule(any(), any());
 
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         assertSkippedWithoutCallingPlay();
         ArgumentCaptor<TaskInfo> captor = ArgumentCaptor.forClass(TaskInfo.class);
@@ -406,34 +430,28 @@ public class InAppUpdateRestartTaskTest {
         watcher.assertExpected();
     }
 
+    // The retry count carried in the task extras must feed the backoff, so a later retry waits
+    // longer than the first one.
     @Test
-    public void testOnStartTask_foregroundServiceStartsDuringAsyncCheck_finishesBeforeRetry() {
+    public void testOnStartTask_foregroundServiceActiveOnRetry_usesRetryCountForBackoff() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
-        when(mMockScheduler.schedule(any(), any())).thenReturn(true);
-
-        TaskCompletionSource<AppUpdateInfo> tcs = new TaskCompletionSource<>();
-        when(mMockAppUpdateManager.getAppUpdateInfo()).thenReturn(tcs.getTask());
-
-        var watcher =
-                expectEvents(
-                        InAppUpdateBackgroundRestartEvent.SKIPPED_FOREGROUND_SERVICE,
-                        InAppUpdateBackgroundRestartEvent.RETRY_SCHEDULED);
-
-        assertTrue(startTask(2));
-
         InAppUpdatePolicy.setProcessImportanceForTesting(
                 ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE);
-        tcs.setResult(mMockAppUpdateInfo);
-        ShadowLooper.idleMainLooper();
+        when(mMockScheduler.schedule(any(), any())).thenReturn(true);
+        PersistableBundle extras = new PersistableBundle();
+        extras.putInt(InAppUpdateRestartScheduler.EXTRA_RETRY_COUNT, 2);
+        TaskParameters params =
+                TaskParameters.create(TaskIds.IN_APP_UPDATE_RESTART_JOB_ID)
+                        .addExtras(extras)
+                        .build();
 
-        verify(mMockAppUpdateManager, never()).completeUpdate();
+        assertFalse(mTask.onStartTask(mContext, params, mMockCallback));
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertSkippedWithoutCallingPlay();
         ArgumentCaptor<TaskInfo> captor = ArgumentCaptor.forClass(TaskInfo.class);
-        InOrder order = inOrder(mMockCallback, mMockScheduler);
-        order.verify(mMockCallback).taskFinished(false);
-        order.verify(mMockScheduler).schedule(eq(mContext), captor.capture());
+        verify(mMockScheduler).schedule(eq(mContext), captor.capture());
         assertScheduledRetry(captor.getValue(), 60, 3);
-        watcher.assertExpected();
     }
 
     /**
@@ -442,12 +460,11 @@ public class InAppUpdateRestartTaskTest {
      */
     private TaskCompletionSource<Void> startTaskWithPendingCompleteUpdate() {
         InAppUpdatePolicy.setUpdateDownloaded(true);
-        when(mMockAppUpdateInfo.installStatus()).thenReturn(InstallStatus.DOWNLOADED);
         TaskCompletionSource<Void> source = new TaskCompletionSource<>();
         when(mMockAppUpdateManager.completeUpdate()).thenReturn(source.getTask());
 
         assertTrue(startTask());
-        ShadowLooper.idleMainLooper();
+        RobolectricUtil.runAllBackgroundAndUi();
 
         verify(mMockAppUpdateManager).completeUpdate();
         assertFalse(InAppUpdatePolicy.isUpdateDownloaded());

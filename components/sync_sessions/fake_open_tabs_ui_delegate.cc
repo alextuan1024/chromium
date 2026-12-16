@@ -31,19 +31,20 @@ FakeOpenTabsUIDelegate::FakeOpenTabsUIDelegate()
 
 FakeOpenTabsUIDelegate::~FakeOpenTabsUIDelegate() = default;
 
-bool FakeOpenTabsUIDelegate::GetAllForeignSessions(
-    std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>>* sessions,
+std::vector<const SyncedSession*> FakeOpenTabsUIDelegate::GetAllForeignSessions(
     ForeignSessionFilter /*filter*/) {
   // `filter` is intentionally ignored here because several unit tests populate
   // stub sessions via `AddForeignSession()` without adding tabs while testing
   // `ForeignSessionFilter::kPresentable` callers.
+  std::vector<const SyncedSession*> sessions;
+  sessions.reserve(foreign_sessions_.size());
   for (const auto& session : foreign_sessions_) {
-    sessions->push_back(session.get());
+    sessions.push_back(session.get());
   }
-  std::ranges::sort(
-      *sessions, std::greater(),
-      [](const SyncedSession* session) { return session->GetModifiedTime(); });
-  return !foreign_sessions_.empty();
+  std::ranges::sort(sessions, std::greater(), [](const SyncedSession* session) {
+    return session->GetModifiedTime();
+  });
+  return sessions;
 }
 
 base::flat_map<std::string, base::Time>
@@ -55,33 +56,23 @@ FakeOpenTabsUIDelegate::GetAllForeignSessionLastModifiedTimes() const {
       });
 }
 
-bool FakeOpenTabsUIDelegate::GetForeignTab(const std::string& tag,
-                                           const SessionID tab_id,
-                                           const sessions::SessionTab** tab) {
-  // TODO(crbug.com/512514751): This is a workaround because some tests rely on
-  // the ability to access the local session from this function.
+const sessions::SessionTab* FakeOpenTabsUIDelegate::GetForeignTab(
+    const std::string& tag,
+    const SessionID tab_id) {
   if (local_session_ && local_session_->GetSessionTag() == tag) {
-    for (const auto& [window_id, window] : local_session_->windows) {
-      for (const auto& t : window->wrapped_window.tabs) {
-        if (t->tab_id == tab_id) {
-          *tab = t.get();
-          return true;
-        }
-      }
-    }
+    return nullptr;
   }
 
   if (SyncedSession* session = FindForeignSession(tag)) {
     for (const auto& [window_id, window] : session->windows) {
       for (const auto& t : window->wrapped_window.tabs) {
         if (t->tab_id == tab_id) {
-          *tab = t.get();
-          return true;
+          return t.get();
         }
       }
     }
   }
-  return false;
+  return nullptr;
 }
 
 void FakeOpenTabsUIDelegate::DeleteForeignSession(const std::string& tag) {
@@ -93,7 +84,7 @@ void FakeOpenTabsUIDelegate::DeleteForeignSession(const std::string& tag) {
 std::vector<const sessions::SessionWindow*>
 FakeOpenTabsUIDelegate::GetForeignSession(const std::string& tag) {
   if (local_session_ && local_session_->GetSessionTag() == tag) {
-    return GetSessionWindows(*local_session_);
+    return {};
   }
   if (SyncedSession* session = FindForeignSession(tag)) {
     return GetSessionWindows(*session);
@@ -101,24 +92,19 @@ FakeOpenTabsUIDelegate::GetForeignSession(const std::string& tag) {
   return {};
 }
 
-bool FakeOpenTabsUIDelegate::GetForeignSessionTabs(
-    const std::string& tag,
-    std::vector<const sessions::SessionTab*>* tabs) {
-  std::vector<const sessions::SessionWindow*> windows = GetForeignSession(tag);
-  if (windows.empty()) {
-    return false;
-  }
-  for (const sessions::SessionWindow* window : windows) {
+std::vector<const sessions::SessionTab*>
+FakeOpenTabsUIDelegate::GetForeignSessionTabs(const std::string& tag) {
+  std::vector<const sessions::SessionTab*> tabs;
+  for (const sessions::SessionWindow* window : GetForeignSession(tag)) {
     for (const std::unique_ptr<sessions::SessionTab>& tab : window->tabs) {
-      tabs->push_back(tab.get());
+      tabs.push_back(tab.get());
     }
   }
-  return true;
+  return tabs;
 }
 
-bool FakeOpenTabsUIDelegate::GetLocalSession(const SyncedSession** local) {
-  *local = local_session_.get();
-  return *local != nullptr;
+const SyncedSession* FakeOpenTabsUIDelegate::GetLocalSession() {
+  return local_session_.get();
 }
 
 SyncedSession* FakeOpenTabsUIDelegate::SetLocalSession(

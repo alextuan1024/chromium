@@ -7,15 +7,17 @@
 #include <string>
 
 #include "base/check.h"
+#include "base/i18n/language_tag.h"
 #include "base/notreached.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/types/optional_ref.h"
 #include "base/values.h"
 #include "components/grit/components_resources.h"
 #include "components/security_interstitials/core/utils.h"
 #include "components/signin/public/base/avatar_icon_util.h"
 #include "components/strings/grit/components_strings.h"
-#include "components/supervised_user/core/browser/supervised_user_service.h"
+#include "components/supervised_user/core/browser/custodian.h"
 #include "components/supervised_user/core/common/features.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -32,8 +34,9 @@ static const int kAvatarSize2x = 72;
 
 std::string BuildAvatarImageUrl(const std::string& url, int size) {
   GURL gurl(url);
-  if (!gurl.is_valid())
+  if (!gurl.is_valid()) {
     return url;
+  }
 
   GURL to_return =
       signin::GetAvatarImageURLWithOptions(gurl, size, /*no_silhouette=*/false);
@@ -58,8 +61,9 @@ int GetInterstitialMessageID(FilteringBehaviorReason reason) {
 }
 
 #if BUILDFLAG(IS_ANDROID)
-std::string BuildErrorPageHtmlWithoutApprovals(const GURL& url,
-                                               const std::string& app_locale) {
+std::string BuildErrorPageHtmlWithoutApprovals(
+    const GURL& url,
+    const base::i18n::LanguageTag& app_locale) {
   base::DictValue load_time_data;
   load_time_data.Set("blockPageTitle",
                      l10n_util::GetStringUTF8(IDS_BLOCK_INTERSTITIAL_TITLE));
@@ -86,28 +90,25 @@ std::string BuildErrorPageHtmlWithoutApprovals(const GURL& url,
 #endif  // BUILDFLAG(IS_ANDROID)
 
 std::string BuildErrorPageHtmlWithApprovals(
-    bool allow_access_requests,
-    std::optional<Custodian> custodian,
-    std::optional<Custodian> second_custodian,
-    FilteringBehaviorReason reason,
-    const std::string& app_locale,
-    bool already_sent_remote_request,
-    bool is_main_frame,
-    std::optional<float> ios_font_size_multiplier) {
+    AllowAccessRequests allow_access_requests,
+    base::optional_ref<const Custodian> custodian,
+    base::optional_ref<const Custodian> second_custodian,
+    const base::i18n::LanguageTag& app_locale,
+    const ErrorPageOptions& options) {
   base::DictValue load_time_data;
   load_time_data.Set("blockPageTitle",
                      l10n_util::GetStringUTF8(IDS_BLOCK_INTERSTITIAL_TITLE));
-  load_time_data.Set("allowAccessRequests", allow_access_requests);
+  load_time_data.Set("allowAccessRequests", allow_access_requests.value());
 
   if (custodian.has_value()) {
-    load_time_data.Set("custodianName", custodian->GetName());
-    load_time_data.Set("custodianEmail", custodian->GetEmailAddress());
+    load_time_data.Set("custodianName", custodian->name());
+    load_time_data.Set("custodianEmail", custodian->email_address());
     load_time_data.Set(
         "avatarURL1x",
-        BuildAvatarImageUrl(custodian->GetProfileImageUrl(), kAvatarSize1x));
+        BuildAvatarImageUrl(custodian->profile_image_url(), kAvatarSize1x));
     load_time_data.Set(
         "avatarURL2x",
-        BuildAvatarImageUrl(custodian->GetProfileImageUrl(), kAvatarSize2x));
+        BuildAvatarImageUrl(custodian->profile_image_url(), kAvatarSize2x));
   } else {
     // empty custodianName denotes no custodian, see:
     // components/supervised_user/core/browser/resources/supervised_user_block_interstitial_v3.js
@@ -115,16 +116,16 @@ std::string BuildErrorPageHtmlWithApprovals(
   }
 
   if (second_custodian.has_value()) {
-    load_time_data.Set("secondCustodianName", second_custodian->GetName());
+    load_time_data.Set("secondCustodianName", second_custodian->name());
     load_time_data.Set("secondCustodianEmail",
-                       second_custodian->GetEmailAddress());
+                       second_custodian->email_address());
     load_time_data.Set(
         "secondAvatarURL1x",
-        BuildAvatarImageUrl(second_custodian->GetProfileImageUrl(),
+        BuildAvatarImageUrl(second_custodian->profile_image_url(),
                             kAvatarSize1x));
     load_time_data.Set(
         "secondAvatarURL2x",
-        BuildAvatarImageUrl(second_custodian->GetProfileImageUrl(),
+        BuildAvatarImageUrl(second_custodian->profile_image_url(),
                             kAvatarSize2x));
   } else {
     // empty secondCustodianName denotes no second custodian, see:
@@ -132,22 +133,25 @@ std::string BuildErrorPageHtmlWithApprovals(
     load_time_data.Set("secondCustodianName", "");
   }
 
-  load_time_data.Set("alreadySentRemoteRequest", already_sent_remote_request);
-  load_time_data.Set("isMainFrame", is_main_frame);
+  load_time_data.Set("alreadySentRemoteRequest",
+                     options.already_sent_remote_request);
+  load_time_data.Set("isMainFrame", options.is_main_frame);
 
   bool local_web_approvals_enabled =
-      (is_main_frame && supervised_user::IsLocalWebApprovalsEnabled()) ||
-      (!is_main_frame &&
-       supervised_user::IsLocalWebApprovalsEnabledForSubframes());
+      options.is_local_web_approvals_supported &&
+      ((options.is_main_frame &&
+        supervised_user::IsLocalWebApprovalsEnabled()) ||
+       (!options.is_main_frame &&
+        supervised_user::IsLocalWebApprovalsEnabledForSubframes()));
   load_time_data.Set("isLocalWebApprovalsEnabled", local_web_approvals_enabled);
 
   std::string block_page_header;
   std::string block_page_message;
-  if (allow_access_requests) {
+  if (allow_access_requests.value()) {
     block_page_header =
         l10n_util::GetStringUTF8(IDS_CHILD_BLOCK_INTERSTITIAL_HEADER);
     block_page_message =
-        l10n_util::GetStringUTF8(GetInterstitialMessageID(reason));
+        l10n_util::GetStringUTF8(GetInterstitialMessageID(options.reason));
   } else {
     block_page_header = l10n_util::GetStringUTF8(
         IDS_BLOCK_INTERSTITIAL_HEADER_ACCESS_REQUESTS_DISABLED);
@@ -189,9 +193,9 @@ std::string BuildErrorPageHtmlWithApprovals(
   load_time_data.Set("requestFailedMessage", std::move(request_failed_message));
   webui::SetLoadTimeDataDefaults(app_locale, &load_time_data);
 
-  if (ios_font_size_multiplier) {
-    security_interstitials::AdjustFontSize(load_time_data,
-                                           ios_font_size_multiplier.value());
+  if (options.ios_font_size_multiplier) {
+    security_interstitials::AdjustFontSize(
+        load_time_data, options.ios_font_size_multiplier.value());
   }
 
   std::string html =

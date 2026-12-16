@@ -10,6 +10,8 @@
 
 #include "base/feature_list.h"
 #include "base/functional/callback_forward.h"
+#include "base/memory/weak_ptr.h"
+#include "components/unexportable_keys/unexportable_key_id.h"
 #include "components/unexportable_keys/unexportable_key_service.h"
 #include "crypto/sign.h"
 #include "net/base/isolation_info.h"
@@ -39,6 +41,22 @@ namespace net::device_bound_sessions {
 // site different from the session being refreshed.
 // TODO(crbug.com/516490575): Remove once this has shipped to stable.
 NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsRequireSameSiteRefresh);
+
+// Kill switch for enforcing the subdomain .well-known check when a DBSC
+// session refresh widens `scope.include_site` to true.
+// TODO(crbug.com/589696009): Remove once this has shipped to stable.
+NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsCheckSubdomainOnRefresh);
+
+// Kill switch for rejecting DBSC session registration configurations served by
+// a site different from the registration endpoint's.
+// TODO(crbug.com/594765967): Remove once this has shipped to stable.
+NET_EXPORT BASE_DECLARE_FEATURE(
+    kDeviceBoundSessionsRequireSameSiteRegistration);
+
+// Kill switch for ignoring URL-embedded credentials on DBSC registration
+// and refresh fetches.
+// TODO(crbug.com/596884325): Remove once this has shipped to stable.
+NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsIgnoreUrlCredentials);
 
 class SessionService;
 class RegistrationRequestParam;
@@ -91,6 +109,17 @@ class NET_EXPORT RegistrationFetcher {
       unexportable_keys::UnexportableSigningKeyId key_id,
       RegistrationCompleteCallback callback) = 0;
 
+  // Starts a refresh request before the session binding key is restored.
+  // Unsigned requests are sent right away; signing a challenge waits until
+  // `ProvideSessionKey()` is called, and a refresh that finishes before then
+  // reports the refreshed session without a key (`ServiceError::kKeyNotReady`).
+  // If the key cannot be restored, the caller must destroy the fetcher.
+  // Requires `kDeviceBoundSessionsRequireSameSiteRefresh` to be enabled,
+  // because the refreshed session gets its key by site and session ID.
+  virtual void StartFetchWithPendingKey(
+      RegistrationRequestParam& request_params,
+      RegistrationCompleteCallback callback) = 0;
+
   // Starts the network request to the DBSC registration endpoint for a
   // federated session. `callback` is called with the fetch results upon
   // completion.
@@ -99,6 +128,25 @@ class NET_EXPORT RegistrationFetcher {
       unexportable_keys::UnexportableSigningKeyId key_id,
       const GURL& provider_url,
       RegistrationCompleteCallback callback) = 0;
+
+  // Supplies the session binding key to a refresh started with
+  // `StartFetchWithPendingKey()`. This may run the completion callback, which
+  // may destroy `this`.
+  virtual void ProvideSessionKey(
+      unexportable_keys::UnexportableSigningKeyId key_id) = 0;
+
+  virtual base::WeakPtr<RegistrationFetcher> AsWeakPtr() = 0;
+
+  // Raises the priority of this fetcher to `priority` if it is higher. Never
+  // lowers it. Later key operations and network requests use the new priority.
+  // Raising it to `kUserBlocking` also raises the in-flight network request (if
+  // any) to `net::HIGHEST` and makes it time out no later than the interactive
+  // timeout from now.
+  // TODO(crbug.com/591070725): Also reprioritize key operations already queued
+  // in the unexportable key service, once BackgroundLongTaskScheduler supports
+  // dynamic priorities.
+  virtual void MaybeRaisePriority(
+      unexportable_keys::BackgroundTaskPriority priority) = 0;
 
   // Helper function for generating a new binding key and a registration token
   // to bind the key on the server. unexportable_key_service must outlive the

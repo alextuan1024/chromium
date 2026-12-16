@@ -4,10 +4,19 @@
 
 #include "components/pdf/browser/pdf_document_helper.h"
 
+#include <stdint.h>
+
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/weak_ptr.h"
 #include "base/test/metrics/user_action_tester.h"
 #include "base/test/test_future.h"
 #include "build/build_config.h"
 #include "components/pdf/browser/pdf_document_helper_client.h"
+#include "components/pdf/common/pdf_accessibility.mojom.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/touch_selection_controller_client_manager.h"
 #include "content/public/browser/web_contents.h"
@@ -15,10 +24,19 @@
 #include "content/public/test/content_browser_test.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/shell/browser/shell.h"
+#include "mojo/public/cpp/bindings/associated_receiver.h"
+#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/receiver.h"
+#include "mojo/public/cpp/bindings/scoped_interface_endpoint_handle.h"
 #include "pdf/mojom/pdf.mojom.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/gfx/geometry/point_f.h"
+#include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/geometry/size_f.h"
+#include "ui/gfx/geometry/vector2d_f.h"
 #include "ui/gfx/selection_bound.h"
 #include "ui/touch_selection/touch_editing_controller.h"
 
@@ -71,6 +89,51 @@ class FakePdfListener : public pdf::mojom::PdfListener {
 #endif  // BUILDFLAG(ENABLE_PDF_SAVE_TO_DRIVE)
 };
 
+class FakePdfAccessibility : public pdf::mojom::PdfAccessibility {
+ public:
+  FakePdfAccessibility() = default;
+  FakePdfAccessibility(const FakePdfAccessibility&) = delete;
+  FakePdfAccessibility& operator=(const FakePdfAccessibility&) = delete;
+  ~FakePdfAccessibility() override = default;
+
+  void BindReceiver(mojo::ScopedInterfaceEndpointHandle handle) {
+    receiver_.reset();
+    receiver_.Bind(mojo::PendingAssociatedReceiver<
+                   pdf::mojom::PdfAccessibility>(std::move(handle)));
+    if (!bound_future_.IsReady()) {
+      bound_future_.SetValue();
+    }
+  }
+
+  void ResetReceiver() { receiver_.reset(); }
+
+  void WaitUntilBoundAndFlush() {
+    if (!receiver_.is_bound()) {
+      ASSERT_TRUE(bound_future_.Wait());
+    }
+    receiver_.FlushForTesting();
+  }
+
+  base::WeakPtr<FakePdfAccessibility> GetWeakPtr() {
+    return weak_ptr_factory_.GetWeakPtr();
+  }
+
+  MOCK_METHOD(void,
+              GetImageForNode,
+              (int32_t, GetImageForNodeCallback callback),
+              (override));
+  MOCK_METHOD(void,
+              SetBlockHighlight,
+              (int32_t, uint32_t, int32_t, uint32_t),
+              (override));
+  MOCK_METHOD(void, ClearBlockHighlight, (), (override));
+
+ private:
+  mojo::AssociatedReceiver<pdf::mojom::PdfAccessibility> receiver_{this};
+  base::test::TestFuture<void> bound_future_;
+  base::WeakPtrFactory<FakePdfAccessibility> weak_ptr_factory_{this};
+};
+
 class TestPDFDocumentHelperClient : public PDFDocumentHelperClient {
  public:
   TestPDFDocumentHelperClient() = default;
@@ -112,9 +175,12 @@ class PDFDocumentHelperTest : public content::ContentBrowserTest {
                                             right_height);
   }
 
+  content::RenderFrameHost* GetPrimaryMainFrame() {
+    return shell()->web_contents()->GetPrimaryMainFrame();
+  }
+
   PDFDocumentHelper* pdf_document_helper() {
-    return PDFDocumentHelper::GetForCurrentDocument(
-        shell()->web_contents()->GetPrimaryMainFrame());
+    return PDFDocumentHelper::GetForCurrentDocument(GetPrimaryMainFrame());
   }
 
   content::RenderWidgetHostView* GetRenderWidgetHostView() {
@@ -123,6 +189,15 @@ class PDFDocumentHelperTest : public content::ContentBrowserTest {
 
   TestPDFDocumentHelperClient* client() { return client_; }
 
+  void SetAccessibility(FakePdfAccessibility& accessibility) {
+    GetPrimaryMainFrame()
+        ->GetRemoteAssociatedInterfaces()
+        ->OverrideBinderForTesting(
+            pdf::mojom::PdfAccessibility::Name_,
+            base::BindRepeating(&FakePdfAccessibility::BindReceiver,
+                                accessibility.GetWeakPtr()));
+  }
+
   // content::ContentBrowserTest:
   void SetUpOnMainThread() override {
     content::ContentBrowserTest::SetUpOnMainThread();
@@ -130,11 +205,15 @@ class PDFDocumentHelperTest : public content::ContentBrowserTest {
     ASSERT_TRUE(content::NavigateToURL(shell(), GURL("about:blank")));
     auto client = std::make_unique<TestPDFDocumentHelperClient>();
     client_ = client.get();
-    PDFDocumentHelper::CreateForCurrentDocument(
-        shell()->web_contents()->GetPrimaryMainFrame(), std::move(client));
+    PDFDocumentHelper::CreateForCurrentDocument(GetPrimaryMainFrame(),
+                                                std::move(client));
   }
 
   void TearDownOnMainThread() override {
+    GetPrimaryMainFrame()
+        ->GetRemoteAssociatedInterfaces()
+        ->OverrideBinderForTesting(pdf::mojom::PdfAccessibility::Name_,
+                                   base::NullCallback());
     client_ = nullptr;
     content::ContentBrowserTest::TearDownOnMainThread();
   }
@@ -230,6 +309,107 @@ IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, SelectionChanged) {
 #endif  // BUILDFLAG(IS_MAC)
 }
 
+// macOS has no TouchSelectionControllerClientManager, so DidScroll() does not
+// update selection bounds there.
+#if !BUILDFLAG(IS_MAC)
+// Selection bounds reported by the PDF renderer are clamped to the PDF view's
+// local bounds before being transformed to root coordinates.
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, SelectionChangedClampedToView) {
+  content::RenderWidgetHostView* view = GetRenderWidgetHostView();
+  ASSERT_TRUE(view);
+  const gfx::SizeF view_size(view->GetViewBounds().size());
+  ASSERT_FALSE(view_size.IsEmpty());
+
+  // Partially visible start edge and horizontally offscreen end edge.
+  SelectionChanged(
+      gfx::PointF(10.0f, -20.0f), 30,
+      gfx::PointF(view_size.width() + 100.0f, view_size.height() - 10.0f), 100);
+
+  const gfx::SelectionBound start = client()->GetSelectionBoundStart();
+  const gfx::PointF expected_start_top =
+      view->TransformPointToRootCoordSpaceF(gfx::PointF(10.0f, 0.0f));
+  const gfx::PointF expected_start_bottom =
+      view->TransformPointToRootCoordSpaceF(gfx::PointF(10.0f, 10.0f));
+
+  EXPECT_EQ(gfx::SelectionBound::LEFT, start.type());
+  EXPECT_TRUE(start.visible());
+  EXPECT_EQ(expected_start_top, start.edge_start());
+  EXPECT_EQ(expected_start_bottom, start.edge_end());
+  EXPECT_EQ(expected_start_top, start.visible_edge_start());
+  EXPECT_EQ(expected_start_bottom, start.visible_edge_end());
+
+  const gfx::SelectionBound end = client()->GetSelectionBoundEnd();
+  const gfx::PointF expected_end_top = view->TransformPointToRootCoordSpaceF(
+      gfx::PointF(view_size.width(), view_size.height() - 10.0f));
+  const gfx::PointF expected_end_bottom = view->TransformPointToRootCoordSpaceF(
+      gfx::PointF(view_size.width(), view_size.height()));
+
+  EXPECT_EQ(gfx::SelectionBound::RIGHT, end.type());
+  EXPECT_FALSE(end.visible());
+  EXPECT_EQ(expected_end_top, end.edge_start());
+  EXPECT_EQ(expected_end_bottom, end.edge_end());
+  EXPECT_EQ(expected_end_top, end.visible_edge_start());
+  EXPECT_EQ(expected_end_bottom, end.visible_edge_end());
+}
+
+// Scrolling the entire selection offscreen resets bounds to empty so neither
+// handles nor the quick menu appear, while keeping Copy enabled.
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
+                       SelectionChangedOffscreenResetsBounds) {
+  content::RenderWidgetHostView* view = GetRenderWidgetHostView();
+  ASSERT_TRUE(view);
+  const gfx::SizeF view_size(view->GetViewBounds().size());
+  ASSERT_FALSE(view_size.IsEmpty());
+
+  // Start with an active in-bounds selection so the test verifies resetting it.
+  SelectionChanged(gfx::PointF(10.0f, 10.0f), 10, gfx::PointF(20.0f, 10.0f),
+                   10);
+  ASSERT_TRUE(client()->GetSelectionBoundStart().visible());
+
+  SelectionChanged(gfx::PointF(10.0f, -30.0f), 10,
+                   gfx::PointF(20.0f, view_size.height() + 10.0f), 10);
+  EXPECT_EQ(gfx::SelectionBound::EMPTY,
+            client()->GetSelectionBoundStart().type());
+  EXPECT_FALSE(client()->GetSelectionBoundStart().visible());
+  EXPECT_EQ(gfx::SelectionBound::EMPTY,
+            client()->GetSelectionBoundEnd().type());
+  EXPECT_FALSE(client()->GetSelectionBoundEnd().visible());
+  EXPECT_TRUE(pdf_document_helper()->IsCommandIdEnabled(
+      std::to_underlying(ui::TouchEditable::MenuCommands::kCopy),
+      /*can_paste=*/false));
+}
+#endif  // !BUILDFLAG(IS_MAC)
+
+// Root-space touch drag coordinates outside the PDF view are clamped to the
+// view's local bounds before being forwarded to the PDF listener.
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
+                       MoveRangeSelectionExtentClampedToView) {
+  content::RenderWidgetHostView* view = GetRenderWidgetHostView();
+  ASSERT_TRUE(view);
+  const gfx::SizeF view_size(view->GetViewBounds().size());
+  ASSERT_FALSE(view_size.IsEmpty());
+
+  constexpr gfx::PointF kLocalOrigin;
+  const gfx::PointF local_bottom_right(view_size.width(), view_size.height());
+  const gfx::PointF root_origin =
+      view->TransformPointToRootCoordSpaceF(kLocalOrigin);
+  const gfx::PointF root_bottom_right =
+      view->TransformPointToRootCoordSpaceF(local_bottom_right);
+
+  NiceMock<FakePdfListener> listener;
+  mojo::Receiver<pdf::mojom::PdfListener> receiver(&listener);
+  pdf_document_helper()->SetListener(receiver.BindNewPipeAndPassRemote());
+
+  testing::InSequence s;
+  EXPECT_CALL(listener, MoveRangeSelectionExtent(kLocalOrigin));
+  EXPECT_CALL(listener, MoveRangeSelectionExtent(local_bottom_right));
+  pdf_document_helper()->MoveRangeSelectionExtent(root_origin -
+                                                  gfx::Vector2dF(50.0f, 50.0f));
+  pdf_document_helper()->MoveRangeSelectionExtent(
+      root_bottom_right + gfx::Vector2dF(100.0f, 200.0f));
+  receiver.FlushForTesting();
+}
+
 // When selecting something, only the copy command id should be enabled.
 IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, IsCommandIdEnabledCopyEnabled) {
   EXPECT_FALSE(pdf_document_helper()->IsCommandIdEnabled(
@@ -293,6 +473,63 @@ IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, DocumentLoadComplete) {
   pdf_document_helper()->RegisterForDocumentLoadComplete(
       load_complete_future.GetCallback());
   EXPECT_TRUE(load_complete_future.WaitAndClear());
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, SetBlockHighlight) {
+  NiceMock<FakePdfAccessibility> accessibility;
+  SetAccessibility(accessibility);
+  pdf_document_helper()->OnDocumentLoadComplete();
+
+  EXPECT_CALL(accessibility, SetBlockHighlight(10, 2, 20, 3));
+  pdf_document_helper()->SetBlockHighlight(/*anchor_node_id=*/10,
+                                           /*anchor_offset=*/2,
+                                           /*focus_node_id=*/20,
+                                           /*focus_offset=*/3);
+  accessibility.WaitUntilBoundAndFlush();
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, ClearBlockHighlight) {
+  NiceMock<FakePdfAccessibility> accessibility;
+  SetAccessibility(accessibility);
+  pdf_document_helper()->OnDocumentLoadComplete();
+
+  // Clearing before the remote is bound is ignored; `InSequence` ensures no
+  // leaked `ClearBlockHighlight()` arrives before `SetBlockHighlight()`.
+  testing::InSequence seq;
+  EXPECT_CALL(accessibility, SetBlockHighlight(10, 2, 20, 3));
+  EXPECT_CALL(accessibility, ClearBlockHighlight);
+
+  pdf_document_helper()->ClearBlockHighlight();
+  pdf_document_helper()->SetBlockHighlight(/*anchor_node_id=*/10,
+                                           /*anchor_offset=*/2,
+                                           /*focus_node_id=*/20,
+                                           /*focus_offset=*/3);
+  pdf_document_helper()->ClearBlockHighlight();
+  accessibility.WaitUntilBoundAndFlush();
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
+                       BlockHighlightIgnoredBeforeLoad) {
+  NiceMock<FakePdfAccessibility> accessibility;
+  SetAccessibility(accessibility);
+
+  EXPECT_CALL(accessibility, SetBlockHighlight(10, 2, 20, 3)).Times(0);
+  EXPECT_CALL(accessibility, ClearBlockHighlight).Times(0);
+  pdf_document_helper()->SetBlockHighlight(/*anchor_node_id=*/10,
+                                           /*anchor_offset=*/2,
+                                           /*focus_node_id=*/20,
+                                           /*focus_offset=*/3);
+  pdf_document_helper()->ClearBlockHighlight();
+
+  // A subsequent post-load call binds and flushes the interface, so any leaked
+  // pre-load calls would arrive first and fail the expectations above.
+  EXPECT_CALL(accessibility, SetBlockHighlight(30, 4, 40, 5));
+  pdf_document_helper()->OnDocumentLoadComplete();
+  pdf_document_helper()->SetBlockHighlight(/*anchor_node_id=*/30,
+                                           /*anchor_offset=*/4,
+                                           /*focus_node_id=*/40,
+                                           /*focus_offset=*/5);
+  accessibility.WaitUntilBoundAndFlush();
 }
 
 IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
@@ -386,6 +623,57 @@ IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
   base::test::TestFuture<bool> future;
   pdf_document_helper()->IsPasswordProtected(future.GetCallback());
   EXPECT_TRUE(future.Get());
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
+                       GetImageForNodeReturnsEmptyBeforeLoad) {
+  base::test::TestFuture<const SkBitmap&> future;
+  pdf_document_helper()->GetImageForNode(/*ax_node_id=*/42,
+                                         future.GetCallback());
+  EXPECT_TRUE(future.Get().drawsNothing());
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest, GetImageForNodeAfterLoad) {
+  NiceMock<FakePdfAccessibility> accessibility;
+  SetAccessibility(accessibility);
+
+  EXPECT_CALL(accessibility, GetImageForNode(42, testing::_))
+      .WillOnce([](int32_t ax_node_id,
+                   FakePdfAccessibility::GetImageForNodeCallback callback) {
+        SkBitmap bitmap;
+        bitmap.allocN32Pixels(10, 20);
+        std::move(callback).Run(bitmap);
+      });
+
+  pdf_document_helper()->OnDocumentLoadComplete();
+
+  base::test::TestFuture<const SkBitmap&> future;
+  pdf_document_helper()->GetImageForNode(/*ax_node_id=*/42,
+                                         future.GetCallback());
+  const SkBitmap& result = future.Get();
+  EXPECT_FALSE(result.drawsNothing());
+  EXPECT_EQ(10, result.width());
+  EXPECT_EQ(20, result.height());
+}
+
+IN_PROC_BROWSER_TEST_F(PDFDocumentHelperTest,
+                       GetImageForNodeReturnsEmptyWhenDisconnected) {
+  NiceMock<FakePdfAccessibility> accessibility;
+  SetAccessibility(accessibility);
+
+  EXPECT_CALL(accessibility, GetImageForNode(42, testing::_))
+      .WillOnce([&accessibility](
+                    int32_t ax_node_id,
+                    FakePdfAccessibility::GetImageForNodeCallback callback) {
+        accessibility.ResetReceiver();
+      });
+
+  pdf_document_helper()->OnDocumentLoadComplete();
+
+  base::test::TestFuture<const SkBitmap&> future;
+  pdf_document_helper()->GetImageForNode(/*ax_node_id=*/42,
+                                         future.GetCallback());
+  EXPECT_TRUE(future.Get().drawsNothing());
 }
 
 }  // namespace pdf

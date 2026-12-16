@@ -5,6 +5,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
 #define THIRD_PARTY_BLINK_RENDERER_MODULES_ACCESSIBILITY_INSPECTOR_ACCESSIBILITY_AGENT_H_
 
+#include "base/time/time.h"
 #include "third_party/blink/renderer/core/accessibility/ax_context.h"
 #include "third_party/blink/renderer/core/inspector/inspector_base_agent.h"
 #include "third_party/blink/renderer/core/inspector/protocol/accessibility.h"
@@ -38,6 +39,12 @@ class MODULES_EXPORT InspectorAccessibilityAgent
       delete;
 
   static void ProvideTo(LocalFrame* frame);
+
+  // Walks `cache` (which must be clean and frozen via `ScopedFreezeAXCache`)
+  // up to `max_depth` (-1 for unbounded) and serializes each visited
+  // `AXObject` into protocol `AXNode` entries.
+  static std::unique_ptr<protocol::Array<protocol::Accessibility::AXNode>>
+  WalkAXNodesToDepth(AXObjectCacheImpl& cache, int max_depth);
 
   // Base agent methods.
   void Trace(Visitor*) const override;
@@ -169,7 +176,7 @@ class MODULES_EXPORT InspectorAccessibilityAgent
               Member<GCedHeapHashSet<WeakMember<AXObject>>>>
       dirty_nodes_;
   // Time when every document was synced.
-  HeapHashMap<WeakMember<Document>, base::Time> last_sync_times_;
+  HeapHashMap<WeakMember<Document>, base::TimeTicks> last_sync_times_;
   // The agent needs to keep AXContext because it enables caching of a11y nodes.
   HeapHashMap<WeakMember<Document>, std::unique_ptr<AXContext>>
       document_to_context_map_;

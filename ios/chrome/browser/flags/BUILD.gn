@@ -20,7 +20,6 @@ source_set("flags") {
     "//components/autofill/ios/common",
     "//components/bookmarks/common",
     "//components/browser_sync:switches",
-    "//components/collaboration/public:features",
     "//components/commerce/core:feature_list",
     "//components/contextual_tasks/public",
     "//components/data_sharing/public",
@@ -100,6 +99,7 @@ source_set("flags") {
     "//ios/chrome/browser/drag_and_drop/model",
     "//ios/chrome/browser/enterprise/connectors/device_trust:features",
     "//ios/chrome/browser/enterprise/data_protection/public:features",
+    "//ios/chrome/browser/first_run/live_activity/public:features",
     "//ios/chrome/browser/first_run/public:features",
     "//ios/chrome/browser/intelligence/contextual_cueing:features",
     "//ios/chrome/browser/intelligence/features",
@@ -113,7 +113,6 @@ source_set("flags") {
     "//ios/chrome/browser/policy/model",
     "//ios/chrome/browser/policy/model:constants",
     "//ios/chrome/browser/policy/model:policy_util",
-    "//ios/chrome/browser/popup_menu/overflow_menu/public:features",
     "//ios/chrome/browser/settings/password/public:features",
     "//ios/chrome/browser/shared/public/features",
     "//ios/chrome/browser/shared/public/features:system_flags",
@@ -148,6 +147,7 @@ source_set("client_side") {
   ]
   deps = [
     "//base",
+    "//components/enterprise/connectors/core",
     "//components/metrics",
     "//components/variations",
     "//ios/chrome/app:tests_hook",

@@ -14,6 +14,7 @@
 #include "base/check.h"
 #include "base/check_deref.h"
 #include "base/check_op.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/metrics/histogram_functions.h"
@@ -31,6 +32,7 @@
 #include "components/autofill/core/browser/payments/payments_util.h"
 #include "components/autofill/core/browser/payments/virtual_card_enrollment_flow.h"
 #include "components/autofill/core/browser/strike_databases/payments/virtual_card_enrollment_strike_database.h"
+#include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/strike_database/strike_database.h"
 #include "components/strike_database/strike_database_base.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -51,7 +53,16 @@ VirtualCardEnrollmentFields& VirtualCardEnrollmentFields::operator=(
     const VirtualCardEnrollmentFields&) = default;
 VirtualCardEnrollmentFields::~VirtualCardEnrollmentFields() = default;
 bool VirtualCardEnrollmentFields::operator==(
-    const VirtualCardEnrollmentFields&) const = default;
+    const VirtualCardEnrollmentFields& other) const {
+  return credit_card == other.credit_card &&
+         card_art_image.BackedBySameObjectAs(other.card_art_image) &&
+         google_legal_message == other.google_legal_message &&
+         issuer_legal_message == other.issuer_legal_message &&
+         virtual_card_enrollment_source ==
+             other.virtual_card_enrollment_source &&
+         last_show == other.last_show &&
+         previously_declined == other.previously_declined;
+}
 
 VirtualCardEnrollmentProcessState::VirtualCardEnrollmentProcessState() =
     default;
@@ -84,15 +95,24 @@ VirtualCardEnrollmentManager::~VirtualCardEnrollmentManager() = default;
 
 bool VirtualCardEnrollmentManager::ShouldOfferVirtualCardEnrollment(
     const CreditCard& credit_card,
-    std::optional<int64_t> fetched_card_instrument_id,
-    std::optional<bool> card_unmasked_from_cache) {
+    std::optional<int64_t> card_instrument_id,
+    std::optional<bool> card_unmasked_from_cache,
+    VirtualCardEnrollmentSource virtual_card_enrollment_source) {
   if (credit_card.virtual_card_enrollment_state() !=
       CreditCard::VirtualCardEnrollmentState::kUnenrolledAndEligible) {
     return false;
   }
 
-  if (!fetched_card_instrument_id.has_value() ||
-      credit_card.instrument_id() != fetched_card_instrument_id.value()) {
+  if (!card_instrument_id.has_value() ||
+      credit_card.instrument_id() != card_instrument_id.value()) {
+    return false;
+  }
+
+  if (base::FeatureList::IsEnabled(
+          features::kAutofillFixVcnStrikeDatabaseFallback) &&
+      EnrollmentBlockedByStrikeDatabase(
+          base::NumberToString(credit_card.instrument_id()),
+          virtual_card_enrollment_source)) {
     return false;
   }
 
@@ -140,8 +160,9 @@ void VirtualCardEnrollmentManager::InitVirtualCardEnroll(
   // Reset ongoing enrollment if there is any.
   Reset();
 
-  // If at strike limit, exit enrollment flow.
-  if (ShouldBlockVirtualCardEnrollment(
+  if (!base::FeatureList::IsEnabled(
+          features::kAutofillFixVcnStrikeDatabaseFallback) &&
+      EnrollmentBlockedByStrikeDatabase(
           base::NumberToString(credit_card.instrument_id()),
           virtual_card_enrollment_source)) {
     return;
@@ -241,7 +262,7 @@ void VirtualCardEnrollmentManager::Unenroll(
                      VirtualCardEnrollmentRequestType::kUnenroll));
 }
 
-bool VirtualCardEnrollmentManager::ShouldBlockVirtualCardEnrollment(
+bool VirtualCardEnrollmentManager::EnrollmentBlockedByStrikeDatabase(
     const std::string& instrument_id,
     VirtualCardEnrollmentSource virtual_card_enrollment_source) const {
   if (virtual_card_enrollment_source ==
@@ -459,8 +480,7 @@ void VirtualCardEnrollmentManager::OnRiskDataLoadedForVirtualCard(
 
 void VirtualCardEnrollmentManager::GetDetailsForEnroll() {
   payments::GetDetailsForEnrollmentRequestDetails request_details;
-  request_details.app_locale =
-      payments_data_manager_->app_locale().tag_string();
+  request_details.app_locale = payments_data_manager_->app_locale();
   request_details.risk_data = state_.risk_data.value_or("");
   request_details.billing_customer_number =
       payments::GetBillingCustomerId(*payments_data_manager_);
@@ -541,8 +561,9 @@ void VirtualCardEnrollmentManager::SetGetDetailsForEnrollmentResponseDetails(
 }
 
 void VirtualCardEnrollmentManager::EnsureCardArtImageIsSetBeforeShowingUI() {
-  if (state_.virtual_card_enrollment_fields.card_art_image)
+  if (!state_.virtual_card_enrollment_fields.card_art_image.isNull()) {
     return;
+  }
 
   // Tries to get the card art image from the local cache. If the card art
   // image is not available, then we fall back to the network image instead.
@@ -556,15 +577,16 @@ void VirtualCardEnrollmentManager::EnsureCardArtImageIsSetBeforeShowingUI() {
     // We found a card art image in the cache, so set |state_|'s
     // |virtual_card_enrollment_fields|'s |card_art_image| to it.
     state_.virtual_card_enrollment_fields.card_art_image =
-        cached_card_art_image->ToImageSkia();
+        cached_card_art_image->AsImageSkia();
   } else {
     // We did not find a card art image in the cache, so set |state_|'s
     // |virtual_card_enrollment_fields|'s |card_art_image| to the network
     // image instead.
     state_.virtual_card_enrollment_fields.card_art_image =
-        ui::ResourceBundle::GetSharedInstance().GetImageSkiaNamed(
-            CreditCard::IconResourceId(
-                state_.virtual_card_enrollment_fields.credit_card.network()));
+        ui::ResourceBundle::GetSharedInstance()
+            .GetImageNamed(CreditCard::IconResourceId(
+                state_.virtual_card_enrollment_fields.credit_card.network()))
+            .AsImageSkia();
   }
 }
 
@@ -593,7 +615,7 @@ void VirtualCardEnrollmentManager::SetInitialVirtualCardEnrollFields(
           credit_card.card_art_url());
   if (card_art_image && !card_art_image->IsEmpty()) {
     state_.virtual_card_enrollment_fields.card_art_image =
-        card_art_image->ToImageSkia();
+        card_art_image->AsImageSkia();
   }
 
   state_.virtual_card_enrollment_fields.virtual_card_enrollment_source =

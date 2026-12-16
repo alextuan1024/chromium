@@ -7,10 +7,13 @@
 #import <WebKit/WebKit.h>
 
 #import <memory>
+#import <string_view>
 #import <utility>
 
+#import "base/apple/bridging.h"
 #import "base/apple/bundle_locations.h"
 #import "base/apple/foundation_util.h"
+#import "base/apple/scoped_cftyperef.h"
 #import "base/scoped_observation.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
@@ -28,6 +31,7 @@
 #import "ios/web/navigation/crw_web_view_navigation_observer.h"
 #import "ios/web/navigation/crw_wk_navigation_handler.h"
 #import "ios/web/navigation/crw_wk_navigation_states.h"
+#import "ios/web/navigation/navigation_context_impl.h"
 #import "ios/web/navigation/navigation_item_impl.h"
 #import "ios/web/navigation/navigation_manager_impl.h"
 #import "ios/web/navigation/wk_navigation_action_policy_util.h"
@@ -48,6 +52,7 @@
 #import "ios/web/public/webui/web_ui_ios_controller.h"
 #import "ios/web/public/webui/web_ui_ios_controller_factory.h"
 #import "ios/web/security/wk_web_view_security_util.h"
+#import "ios/web/test/cert_test_util.h"
 #import "ios/web/test/fakes/crw_fake_back_forward_list.h"
 #import "ios/web/test/fakes/crw_fake_web_view_content_view.h"
 #import "ios/web/test/fakes/crw_fake_wk_navigation_action.h"
@@ -73,10 +78,12 @@
 #import "third_party/ocmock/gtest_support.h"
 #import "third_party/ocmock/ocmock_extensions.h"
 #import "url/scheme_host_port.h"
+#import "url/url_constants.h"
 
 @interface CRWWebController (Testing)
 @property(nonatomic, readonly) CRWWKNavigationHandler* navigationHandler;
 - (void)setWebView:(WKWebView*)webView;
+- (void)webViewSecurityFeaturesDidChange;
 @end
 
 @interface CRWWKNavigationHandler (Testing)
@@ -219,6 +226,49 @@ class CRWWebControllerTest : public WebTestWithWebController {
     test_url_ = [NSURL URLWithString:url_string];
   }
 
+  // Sets the server trust of the web view to a trust for the test certificate
+  // `cert_file_name` and `host`, and returns the certificate. If
+  // `trust_test_root` is true, the trust is anchored to the test root
+  // certificate so that its evaluation succeeds.
+  scoped_refptr<net::X509Certificate> SetWebViewServerTrust(
+      std::string_view cert_file_name,
+      NSString* host,
+      bool trust_test_root) {
+    scoped_refptr<net::X509Certificate> cert =
+        net::ImportCertFromFile(net::GetTestCertsDirectory(), cert_file_name);
+    base::apple::ScopedCFTypeRef<CFMutableArrayRef> chain(
+        net::x509_util::CreateSecCertificateArrayForX509Certificate(
+            cert.get()));
+    server_trust_ = CreateServerTrustFromChain(
+        base::apple::CFToNSPtrCast(chain.get()), host);
+    if (trust_test_root) {
+      scoped_refptr<net::X509Certificate> root = net::ImportCertFromFile(
+          net::GetTestCertsDirectory(), "root_ca_cert.pem");
+      base::apple::ScopedCFTypeRef<CFMutableArrayRef> anchors(
+          net::x509_util::CreateSecCertificateArrayForX509Certificate(
+              root.get()));
+      SecTrustSetAnchorCertificates(server_trust_.get(), anchors.get());
+    }
+    return cert;
+  }
+
+  // Commits a navigation to `url` and waits until the SSL status of its item
+  // is computed.
+  NavigationItem* CommitNavigationAndWaitForSSLStatus(NSString* url) {
+    SetWebViewURL(url);
+    [navigation_delegate_ webView:mock_web_view_
+        didStartProvisionalNavigation:nil];
+    [fake_wk_list_ setCurrentURL:url];
+    [navigation_delegate_ webView:mock_web_view_ didCommitNavigation:nil];
+    NavigationItem* item =
+        web_state()->GetNavigationManager()->GetLastCommittedItem();
+    EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForActionTimeout, ^{
+          return item->GetSSL().security_style != SECURITY_STYLE_UNKNOWN;
+        }));
+    return item;
+  }
+
   // Creates WebView mock.
   UIView* CreateMockWebView(CRWFakeBackForwardList* wk_list) {
     CRWWebView* result = [OCMockObject mockForClass:[CRWWebView class]];
@@ -231,7 +281,10 @@ class CRWWebControllerTest : public WebTestWithWebController {
     });
     OCMStub([result
         setNavigationDelegate:AssignValueToVariable(navigation_delegate_)]);
-    OCMStub([result serverTrust]);
+    OCMStub([result serverTrust]).andDo(^(NSInvocation* invocation) {
+      SecTrustRef trust = server_trust_.get();
+      [invocation setReturnValue:&trust];
+    });
     OCMStub([result setUIDelegate:AssignValueToVariable(ui_delegate_)]);
     OCMStub([result UIDelegate]).andDo(^(NSInvocation* invocation) {
       id<WKUIDelegate> ui_delegate = ui_delegate_;
@@ -282,6 +335,7 @@ class CRWWebControllerTest : public WebTestWithWebController {
 
   __weak id<WKNavigationDelegate> navigation_delegate_;
   __weak id<WKUIDelegate> ui_delegate_;
+  base::apple::ScopedCFTypeRef<SecTrustRef> server_trust_;
   NSString* custom_user_agent_;
   UIEdgeInsets mock_web_view_obscured_content_insets_ = UIEdgeInsetsZero;
   UIScrollView* scroll_view_;
@@ -311,6 +365,101 @@ TEST_F(CRWWebControllerTest, CancelCommittedNavigation) {
                       withError:error];
 }
 
+// Tests that a server trust change notified before the commit of a new
+// document, as WebKit does, does not update the SSL status of the previous
+// document's item.
+TEST_F(CRWWebControllerTest, ServerTrustChangeBeforeCommitIgnoresPreviousItem) {
+  [static_cast<WKWebView*>([[mock_web_view_ stub] andReturn:@""]) title];
+  scoped_refptr<net::X509Certificate> cert_a = SetWebViewServerTrust(
+      "ok_cert.pem", @"127.0.0.1", /*trust_test_root=*/true);
+  NavigationItem* item_a =
+      CommitNavigationAndWaitForSSLStatus(@"https://127.0.0.1/");
+  ASSERT_TRUE(item_a);
+  ASSERT_EQ(SECURITY_STYLE_AUTHENTICATED, item_a->GetSSL().security_style);
+  ASSERT_TRUE(item_a->GetSSL().certificate);
+  ASSERT_TRUE(item_a->GetSSL().certificate->EqualsExcludingChain(cert_a.get()));
+
+  // Renderer-initiated navigation to b.test, with WebKit's ordering of the
+  // server trust KVO before `webView:didCommitNavigation:`.
+  SetWebViewURL(@"https://b.test/");
+  [navigation_delegate_ webView:mock_web_view_
+      didStartProvisionalNavigation:nil];
+  scoped_refptr<net::X509Certificate> cert_b = SetWebViewServerTrust(
+      "expired_cert.pem", @"b.test", /*trust_test_root=*/false);
+  [web_controller() webViewSecurityFeaturesDidChange];
+  [fake_wk_list_ setCurrentURL:@"https://b.test/"];
+  [navigation_delegate_ webView:mock_web_view_ didCommitNavigation:nil];
+  NavigationItem* item_b =
+      web_state()->GetNavigationManager()->GetLastCommittedItem();
+  ASSERT_NE(item_a, item_b);
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForActionTimeout, /*run_message_loop=*/true, ^{
+        return item_b->GetSSL().security_style != SECURITY_STYLE_UNKNOWN;
+      }));
+  EXPECT_EQ("b.test", item_b->GetURL().GetHost());
+  ASSERT_TRUE(item_b->GetSSL().certificate);
+  EXPECT_TRUE(item_b->GetSSL().certificate->EqualsExcludingChain(cert_b.get()));
+  ASSERT_TRUE(item_a->GetSSL().certificate);
+  EXPECT_TRUE(item_a->GetSSL().certificate->EqualsExcludingChain(cert_a.get()));
+}
+
+// Tests that a server trust change for the current document updates the SSL
+// status of the last committed item on the next run loop iteration when
+// `kDeferSSLStatusUpdateOnSecurityFeaturesChange` is enabled.
+TEST_F(CRWWebControllerTest, ServerTrustChangeUpdatesCurrentItem) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      web::features::kDeferSSLStatusUpdateOnSecurityFeaturesChange);
+  [static_cast<WKWebView*>([[mock_web_view_ stub] andReturn:@""]) title];
+  scoped_refptr<net::X509Certificate> initial_cert = SetWebViewServerTrust(
+      "ok_cert.pem", @"127.0.0.1", /*trust_test_root=*/true);
+  NavigationItem* item =
+      CommitNavigationAndWaitForSSLStatus(@"https://127.0.0.1/");
+  ASSERT_TRUE(item);
+  ASSERT_EQ(SECURITY_STYLE_AUTHENTICATED, item->GetSSL().security_style);
+  ASSERT_TRUE(item->GetSSL().certificate);
+  ASSERT_TRUE(
+      item->GetSSL().certificate->EqualsExcludingChain(initial_cert.get()));
+
+  scoped_refptr<net::X509Certificate> new_cert = SetWebViewServerTrust(
+      "expired_cert.pem", @"127.0.0.1", /*trust_test_root=*/false);
+  [web_controller() webViewSecurityFeaturesDidChange];
+  EXPECT_TRUE(
+      item->GetSSL().certificate->EqualsExcludingChain(initial_cert.get()));
+
+  EXPECT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForActionTimeout, /*run_message_loop=*/true, ^{
+        return item->GetSSL().certificate &&
+               item->GetSSL().certificate->EqualsExcludingChain(new_cert.get());
+      }));
+}
+
+// Tests that a server trust change for the current document synchronously
+// updates the SSL status of the last committed item when
+// `kDeferSSLStatusUpdateOnSecurityFeaturesChange` is disabled.
+TEST_F(CRWWebControllerTest,
+       ServerTrustChangeUpdatesCurrentItemSynchronouslyWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      web::features::kDeferSSLStatusUpdateOnSecurityFeaturesChange);
+  [static_cast<WKWebView*>([[mock_web_view_ stub] andReturn:@""]) title];
+  scoped_refptr<net::X509Certificate> initial_cert = SetWebViewServerTrust(
+      "ok_cert.pem", @"127.0.0.1", /*trust_test_root=*/true);
+  NavigationItem* item =
+      CommitNavigationAndWaitForSSLStatus(@"https://127.0.0.1/");
+  ASSERT_TRUE(item);
+  ASSERT_EQ(SECURITY_STYLE_AUTHENTICATED, item->GetSSL().security_style);
+  ASSERT_TRUE(item->GetSSL().certificate);
+  ASSERT_TRUE(
+      item->GetSSL().certificate->EqualsExcludingChain(initial_cert.get()));
+
+  scoped_refptr<net::X509Certificate> new_cert = SetWebViewServerTrust(
+      "expired_cert.pem", @"127.0.0.1", /*trust_test_root=*/false);
+  [web_controller() webViewSecurityFeaturesDidChange];
+  ASSERT_TRUE(item->GetSSL().certificate);
+  EXPECT_TRUE(item->GetSSL().certificate->EqualsExcludingChain(new_cert.get()));
+}
+
 // Tests returning pending item stored in navigation context.
 TEST_F(CRWWebControllerTest, TestPendingItem) {
   ASSERT_FALSE([web_controller() lastPendingItemForNewNavigation]);
@@ -323,6 +472,38 @@ TEST_F(CRWWebControllerTest, TestPendingItem) {
 
   ASSERT_TRUE(item);
   EXPECT_EQ(kTestURLString, item->GetURL());
+}
+
+// Tests that loading a `javascript:` URL leaves `about:blank`, not the
+// `javascript:` URL, on the pending item.
+TEST_F(CRWWebControllerTest, LoadCurrentURLWithJavaScriptURLLoadsAboutBlank) {
+  NavigationManager::WebLoadParams params(GURL("javascript:alert(1)"));
+  params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  web_state()->GetNavigationManager()->LoadURLWithParams(params);
+
+  EXPECT_FALSE(web_state()->GetVisibleURL().SchemeIs(url::kJavaScriptScheme));
+  NavigationItem* pending_item =
+      web_state()->GetNavigationManager()->GetPendingItem();
+  ASSERT_TRUE(pending_item);
+  EXPECT_EQ(GURL(url::kAboutBlankURL), pending_item->GetURL());
+  EXPECT_EQ(GURL(url::kAboutBlankURL), pending_item->GetVirtualURL());
+}
+
+// Tests that loading a `view-source:javascript:` URL does not unwrap it into a
+// `javascript:` URL on the pending item.
+TEST_F(CRWWebControllerTest,
+       LoadCurrentURLWithViewSourceJavaScriptURLDoesNotUnwrapJavaScript) {
+  const GURL view_source_js_url("view-source:javascript:alert(1)");
+  NavigationManager::WebLoadParams params(view_source_js_url);
+  params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  web_state()->GetNavigationManager()->LoadURLWithParams(params);
+
+  EXPECT_FALSE(web_state()->GetVisibleURL().SchemeIs(url::kJavaScriptScheme));
+  NavigationItem* pending_item =
+      web_state()->GetNavigationManager()->GetPendingItem();
+  ASSERT_TRUE(pending_item);
+  EXPECT_EQ(view_source_js_url, pending_item->GetURL());
+  EXPECT_EQ(view_source_js_url, pending_item->GetVirtualURL());
 }
 
 // Tests allowsBackForwardNavigationGestures default value and negating this
@@ -1359,6 +1540,112 @@ class CRWWebControllerPolicyDeciderTest : public CRWWebControllerTest {
     return policy_match;
   }
 
+  // Evaluates `decidePolicyForNavigationAction:` for `target_url` with the
+  // given `nav_type` and `main_frame`, returning the resulting policy.
+  WKNavigationActionPolicy DecidePolicyForNavigationAction(
+      NSURL* target_url,
+      WKNavigationType nav_type,
+      bool main_frame) {
+    NSMutableURLRequest* request =
+        [NSMutableURLRequest requestWithURL:target_url];
+    request.mainDocumentURL = target_url;
+    FakeWKFrameInfo* fake_frame = [[FakeWKFrameInfo alloc] init];
+    fake_frame.mainFrame = main_frame ? YES : NO;
+    CRWFakeWKNavigationAction* action =
+        [[CRWFakeWKNavigationAction alloc] init];
+    action.request = request;
+    action.targetFrame = static_cast<WKFrameInfo*>(static_cast<id>(fake_frame));
+    action.navigationType = nav_type;
+
+    __block WKNavigationActionPolicy result = WKNavigationActionPolicyCancel;
+    __block bool done = false;
+    [navigation_delegate_ webView:mock_web_view_
+        decidePolicyForNavigationAction:action
+                            preferences:[[WKWebpagePreferences alloc] init]
+                        decisionHandler:^(WKNavigationActionPolicy policy,
+                                          WKWebpagePreferences* ignored) {
+                          result = policy;
+                          done = true;
+                        }];
+    EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForPageLoadTimeout, ^{
+      return done;
+    }));
+    return result;
+  }
+
+  // Simulates start, commit, and finish delegate callbacks for `url_string`
+  // using `navigation` (or a newly allocated `WKNavigation` if `navigation` is
+  // nil).
+  void SimulateCommittedNavigation(NSString* url_string,
+                                   WKNavigation* navigation = nil) {
+    WKNavigation* nav =
+        navigation ?: static_cast<WKNavigation*>([[NSObject alloc] init]);
+    SetWebViewURL(url_string);
+    [navigation_delegate_ webView:mock_web_view_
+        didStartProvisionalNavigation:nav];
+    [navigation_delegate_ webView:mock_web_view_ didCommitNavigation:nav];
+    [navigation_delegate_ webView:mock_web_view_ didFinishNavigation:nav];
+  }
+
+  // Commits `kTestURLString` on a fresh `WKBackForwardListItem` with a
+  // matching `NavigationItemImpl` so `currentItem.URL` holds the web URL.
+  void CommitInitialWebPage() {
+    NSString* web_url_string = @(kTestURLString);
+    GURL web_url(kTestURLString);
+    [fake_wk_list_ setCurrentURL:web_url_string];
+    auto initial_item = std::make_unique<NavigationItemImpl>();
+    initial_item->SetURL(web_url);
+    initial_item->SetVirtualURL(web_url);
+    [[CRWNavigationItemHolder
+        holderForBackForwardListItem:fake_wk_list_.currentItem]
+        setNavigationItem:std::move(initial_item)];
+    SimulateCommittedNavigation(web_url_string);
+  }
+
+  // Fails a reload of `kTestURLString` and commits the resulting
+  // `loadHTMLString:baseURL:` error page while `currentItem.URL` stays at the
+  // web URL. Returns the committed error page URL, or `nil` if the error page
+  // token was not set.
+  NSURL* CommitLoadHTMLStringErrorPage() {
+    NSString* web_url_string = @(kTestURLString);
+    NSError* error = [NSError errorWithDomain:NSURLErrorDomain
+                                         code:NSURLErrorNetworkConnectionLost
+                                     userInfo:@{
+                                       NSURLErrorFailingURLErrorKey :
+                                           [NSURL URLWithString:web_url_string],
+                                     }];
+    WKNavigation* error_nav =
+        static_cast<WKNavigation*>([[NSObject alloc] init]);
+    OCMExpect([static_cast<WKWebView*>(mock_web_view_)
+                  loadHTMLString:@""
+                         baseURL:OCMOCK_ANY])
+        .andReturn(error_nav);
+
+    SetWebViewURL(web_url_string);
+    WKNavigation* failed_nav =
+        static_cast<WKNavigation*>([[NSObject alloc] init]);
+    [navigation_delegate_ webView:mock_web_view_
+        didStartProvisionalNavigation:failed_nav];
+    [navigation_delegate_ webView:mock_web_view_
+        didFailProvisionalNavigation:failed_nav
+                           withError:error];
+
+    CRWWKNavigationHandler* navigation_handler =
+        web_controller().navigationHandler;
+    NSURL* url = navigation_handler.allowedErrorPageFileURL;
+    EXPECT_TRUE(url);
+    if (!url) {
+      return nil;
+    }
+    EXPECT_EQ(WKNavigationActionPolicyAllow,
+              DecidePolicyForNavigationAction(url, WKNavigationTypeOther,
+                                              /*main_frame=*/true));
+    EXPECT_FALSE(navigation_handler.allowedErrorPageFileURL);
+
+    SimulateCommittedNavigation(url.absoluteString, error_nav);
+    return url;
+  }
+
   std::unique_ptr<BrowserState> CreateBrowserState() override {
     return std::make_unique<FakeBrowserState>();
   }
@@ -1412,6 +1699,29 @@ TEST_F(CRWWebControllerPolicyDeciderTest,
   NSMutableURLRequest* url_request = [NSMutableURLRequest requestWithURL:url];
   url_request.mainDocumentURL = url;
 
+  WKNavigationActionPolicy expected_policy = WKNavigationActionPolicyAllow;
+#if BUILDFLAG(BLOCK_UNIVERSAL_LINKS_IN_OFF_THE_RECORD_MODE)
+  expected_policy = kNavigationActionPolicyAllowAndBlockUniversalLinks;
+#endif  // BUILDFLAG(BLOCK_UNIVERSAL_LINKS_IN_OFF_THE_RECORD_MODE)
+
+  EXPECT_TRUE(
+      VerifyDecidePolicyForNavigationAction(url_request, expected_policy));
+}
+
+// Tests that Universal Links are blocked on a regular (non-OffTheRecord)
+// `WebState` when `WebClient::ShouldBlockUniversalLinksForURL` returns true,
+// and allowed when it returns false.
+TEST_F(CRWWebControllerPolicyDeciderTest,
+       BlockUniversalLinksWhenWebClientRequestsIt) {
+  NSURL* url = [NSURL URLWithString:@(kTestURLString)];
+  NSMutableURLRequest* url_request = [NSMutableURLRequest requestWithURL:url];
+  url_request.mainDocumentURL = url;
+
+  GetWebClient()->SetBlockUniversalLinks(false);
+  EXPECT_TRUE(VerifyDecidePolicyForNavigationAction(
+      url_request, WKNavigationActionPolicyAllow));
+
+  GetWebClient()->SetBlockUniversalLinks(true);
   WKNavigationActionPolicy expected_policy = WKNavigationActionPolicyAllow;
 #if BUILDFLAG(BLOCK_UNIVERSAL_LINKS_IN_OFF_THE_RECORD_MODE)
   expected_policy = kNavigationActionPolicyAllowAndBlockUniversalLinks;
@@ -1973,6 +2283,212 @@ TEST_F(CRWWebControllerPolicyDeciderTest,
   EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForPageLoadTimeout, ^{
     return callback_called;
   }));
+}
+
+// Tests that reloading an error page committed via `loadHTMLString:baseURL:`
+// over an existing web history item is allowed even though `currentItem.URL`
+// remains the web URL, preserves the failed URL as the virtual URL on
+// renderer-initiated reload, and clears reload authorization across item
+// switches, non-error commits, BFCache restores, WebContent crashes, and
+// WebView removal.
+TEST_F(CRWWebControllerPolicyDeciderTest,
+       AllowReloadForCommittedLoadHTMLStringErrorPageOverWebItem) {
+  NSString* web_url_string = @(kTestURLString);
+  GURL web_url(kTestURLString);
+  CRWWKNavigationHandler* navigation_handler =
+      web_controller().navigationHandler;
+
+  CommitInitialWebPage();
+
+  NSURL* error_url = CommitLoadHTMLStringErrorPage();
+  ASSERT_TRUE(error_url);
+
+  // Browser reload delegates directly to `[WKWebView reload]` when enabled.
+  WKNavigation* browser_reload_nav =
+      static_cast<WKNavigation*>([[NSObject alloc] init]);
+  OCMExpect([static_cast<WKWebView*>(mock_web_view_) reload])
+      .andReturn(browser_reload_nav);
+  [web_controller() reloadWithRendererInitiatedNavigation:NO];
+
+  // Reloading the committed `loadHTMLString:` error page in the main frame
+  // must be allowed.
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Renderer-initiated reload of the error page over a web item must preserve
+  // `web_url` as the virtual URL rather than exposing the `file:` URL.
+  SimulateCommittedNavigation(error_url.absoluteString);
+  NavigationItem* committed_item =
+      web_state()->GetNavigationManager()->GetLastCommittedItem();
+  ASSERT_TRUE(committed_item);
+  EXPECT_EQ(web_url, committed_item->GetVirtualURL());
+  // Reload authorization remains intact on the same item if the redirect is
+  // cancelled before committing.
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Subframe reload and forged error URL reload must still be cancelled.
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/false));
+  NSURL* forged_error_url =
+      [NSURL URLWithString:[NSString stringWithFormat:@"file://%@?url=%@",
+                                                      error_url.path,
+                                                      @(kTestAppSpecificURL)]];
+  EXPECT_EQ(
+      WKNavigationActionPolicyCancel,
+      DecidePolicyForNavigationAction(forged_error_url, WKNavigationTypeReload,
+                                      /*main_frame=*/true));
+
+  // Back/forward to `error_url` while `currentItem.URL` is the web URL must
+  // still be cancelled.
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(
+                error_url, WKNavigationTypeBackForward, /*main_frame=*/true));
+
+  // Switching to a different `WKBackForwardListItem` with the same web URL
+  // (e.g. a BFCache restore of an earlier live visit) must not reuse reload
+  // authorization from the error page item, and committing the same error URL
+  // on that other item must clear the prior item's reload binding.
+  WKBackForwardListItem* original_item = fake_wk_list_.currentItem;
+  [fake_wk_list_ setCurrentURL:web_url_string];
+  ASSERT_NE(original_item, fake_wk_list_.currentItem);
+  auto bf_live_item = std::make_unique<NavigationItemImpl>();
+  bf_live_item->SetURL(web_url);
+  bf_live_item->SetVirtualURL(web_url);
+  [[CRWNavigationItemHolder
+      holderForBackForwardListItem:fake_wk_list_.currentItem]
+      setNavigationItem:std::move(bf_live_item)];
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  SimulateCommittedNavigation(error_url.absoluteString);
+  // Restore `original_item` as `currentItem` to prove that committing the
+  // error URL on the other item actually cleared `_committedErrorPageItem`.
+  WKBackForwardListItem* second_item = fake_wk_list_.currentItem;
+  fake_wk_list_.currentItem = original_item;
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  fake_wk_list_.currentItem = second_item;
+
+  // Re-commit the error page on the new item, then verify that committing a
+  // subsequent non-error page clears reload authorization (even if
+  // `webView.URL` were later set back to `error_url`).
+  ASSERT_TRUE(CommitLoadHTMLStringErrorPage());
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  SimulateCommittedNavigation(web_url_string);
+  SetWebViewURL(error_url.absoluteString);
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Re-commit the error page, then verify that a quiet `webView.URL` change to
+  // a non-error URL (e.g. a KVO-only BFCache restore that skips both
+  // `didCommitNavigation:` and `webPageChangedWithContext:`) immediately blocks
+  // reload authorization even when `currentItem` is unchanged.
+  ASSERT_TRUE(CommitLoadHTMLStringErrorPage());
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  SetWebViewURL(web_url_string);
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Verify that a non-error fast page change
+  // (`webPageChangedWithContext:webView:`) also clears tracked reload
+  // authorization even when `currentItem` is unchanged.
+  std::unique_ptr<NavigationContextImpl> bf_context =
+      NavigationContextImpl::CreateNavigationContext(
+          web_state(), web_url, /*has_user_gesture=*/true,
+          ui::PAGE_TRANSITION_FORWARD_BACK, /*is_renderer_initiated=*/false);
+  [navigation_handler webPageChangedWithContext:bf_context.get()
+                                        webView:mock_web_view_];
+  SetWebViewURL(error_url.absoluteString);
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Re-commit the error page, verify reload is allowed, then arm a pending
+  // `allowedErrorPageFileURL` and verify WebContent termination clears both.
+  ASSERT_TRUE(CommitLoadHTMLStringErrorPage());
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  navigation_handler.allowedErrorPageFileURL = error_url;
+  ASSERT_TRUE(navigation_handler.allowedErrorPageFileURL);
+  StopObservingWebStatesForRenderProcessGone();
+  [navigation_delegate_ webViewWebContentProcessDidTerminate:mock_web_view_];
+  EXPECT_FALSE(navigation_handler.allowedErrorPageFileURL);
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+
+  // Re-commit the error page, verify reload is allowed, then arm a pending
+  // `allowedErrorPageFileURL` and verify `removeWebView` (via
+  // `setWebView:nil`) clears both.
+  ASSERT_TRUE(CommitLoadHTMLStringErrorPage());
+  EXPECT_EQ(WKNavigationActionPolicyAllow,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+  navigation_handler.allowedErrorPageFileURL = error_url;
+  ASSERT_TRUE(navigation_handler.allowedErrorPageFileURL);
+  [web_controller() removeWebView];
+  EXPECT_FALSE(navigation_handler.allowedErrorPageFileURL);
+  // Re-inject the mock web view so `navigation_delegate_` is restored for the
+  // policy check and `TearDown()`.
+  CRWFakeWebViewContentView* reinjected_content_view =
+      [[CRWFakeWebViewContentView alloc] initWithMockWebView:mock_web_view_
+                                                  scrollView:scroll_view_];
+  [web_controller() injectWebViewContentView:reinjected_content_view];
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
+}
+
+// Helper base class that disables `kUseWebViewReloadForErrorPages` before
+// `WebTest` constructs `WebTaskEnvironment`, avoiding FeatureList data races.
+class ScopedDisableUseWebViewReloadForErrorPages {
+ protected:
+  ScopedDisableUseWebViewReloadForErrorPages() {
+    scoped_feature_list_.InitAndDisableFeature(
+        web::features::kUseWebViewReloadForErrorPages);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+class CRWWebControllerPolicyDeciderErrorReloadDisabledTest
+    : private ScopedDisableUseWebViewReloadForErrorPages,
+      public CRWWebControllerPolicyDeciderTest {};
+
+// Tests that disabling `kUseWebViewReloadForErrorPages` restores pre-fix
+// behavior: `reloadWithRendererInitiatedNavigation:` falls back to
+// `loadCurrentURLWithRendererInitiatedNavigation:` instead of calling
+// `[WKWebView reload]`, and reloads of `loadHTMLString:baseURL:` error pages
+// over web history items are not authorized.
+TEST_F(CRWWebControllerPolicyDeciderErrorReloadDisabledTest,
+       FallbackAndCancelReloadWhenFeatureDisabled) {
+  CommitInitialWebPage();
+  NSURL* error_url = CommitLoadHTMLStringErrorPage();
+  ASSERT_TRUE(error_url);
+
+  // When disabled, reloading an error page must bypass `[WKWebView reload]`
+  // and navigate to the current back/forward item instead.
+  OCMReject([static_cast<WKWebView*>(mock_web_view_) reload]);
+  OCMExpect([static_cast<WKWebView*>(mock_web_view_)
+      goToBackForwardListItem:fake_wk_list_.currentItem]);
+  [web_controller() reloadWithRendererInitiatedNavigation:NO];
+
+  EXPECT_EQ(WKNavigationActionPolicyCancel,
+            DecidePolicyForNavigationAction(error_url, WKNavigationTypeReload,
+                                            /*main_frame=*/true));
 }
 
 // Tests that when a provisional navigation fails with an NSError reporting a

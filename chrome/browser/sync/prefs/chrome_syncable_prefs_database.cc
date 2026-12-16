@@ -81,7 +81,7 @@ enum {
   // kLiveCaptionBubblePinned = 100018,  // deprecated
   kLiveCaptionEnabled = 100019,
   kLiveCaptionLanguageCode = 100020,
-  kLiveCaptionMediaFoundationRendererErrorSilenced = 100021,
+  kLiveCaptionUnsupportedRendererErrorSilenced = 100021,
   kShowHomeButton = 100022,
   kPinnedExtensions = 100023,
   kSupervisedUserApprovedExtensions = 100024,
@@ -224,7 +224,7 @@ enum {
   kNetworkQualities = 100160,
   // kNtpAppPageNames = 100161, (deprecated)
   // kPageColors = 100162, (deprecated)
-  kPerformanceTracingEnabled = 100163,
+  // kPerformanceTracingEnabled = 100163, (deprecated)
   kPluginsAlwaysOpenPdfExternally = 100164,
   // kPrivacySandboxApisEnabled = 100165, (deprecated)
   // kPrivacySandboxRelatedWebsiteSetsEnabled = 100166, (deprecated)
@@ -346,7 +346,7 @@ enum {
   kAccessibilityReadAnythingLanguagesEnabled = 100278,
   kKeyboardDefaultSplitModifierSettings = 100279,
   kDisplayAmbientLightSensorLastEnabled = 100280,
-  kAccessibilityMainNodeAnnotationsEnabled = 100281,
+  // kAccessibilityMainNodeAnnotationsEnabled = 100281, (deprecated)
   // kSyncableVersionedWallpaperInfo = 100282, (deprecated)
   kFocusModeSelectedTask = 100283,
   kFocusModeSoundSection = 100284,
@@ -456,6 +456,10 @@ enum {
   kGlicSmartSelectionAutoPinnedMigration = 100388,
   kArticlesListVisibleOnPhone = 100389,
   kArticlesListVisibleOnTablet = 100390,
+  kDesktopToiOSSafetyPromoLastImpressionTimestamp = 100391,
+  kDesktopToiOSSafetyPromoImpressionsCounter = 100392,
+  kDesktopToiOSSafetyPromoOptOut = 100393,
+  kReadAloudOptedIn = 100394,
   // See components/sync_preferences/README.md about adding new entries here.
   // vvvvv IMPORTANT! vvvvv
   // Note to the reviewer: IT IS YOUR RESPONSIBILITY to ensure that new syncable
@@ -533,6 +537,11 @@ constexpr auto kChromeSyncablePrefsAllowlist = base::MakeFixedFlatMap<
       sync_preferences::WriteBehavior::kWriteToBoth}},
     {prefs::kReadAloudHighlightingEnabled,
      {syncable_prefs_ids::kReadAloudHighlightingEnabled, syncer::PREFERENCES,
+      sync_preferences::PrefSensitivity::kNone,
+      sync_preferences::MergeBehavior::kNone,
+      sync_preferences::WriteBehavior::kWriteToBoth}},
+    {prefs::kReadAloudOptedIn,
+     {syncable_prefs_ids::kReadAloudOptedIn, syncer::PREFERENCES,
       sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
@@ -652,8 +661,8 @@ constexpr auto kChromeSyncablePrefsAllowlist = base::MakeFixedFlatMap<
       sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
-    {prefs::kLiveCaptionMediaFoundationRendererErrorSilenced,
-     {syncable_prefs_ids::kLiveCaptionMediaFoundationRendererErrorSilenced,
+    {prefs::kLiveCaptionUnsupportedRendererErrorSilenced,
+     {syncable_prefs_ids::kLiveCaptionUnsupportedRendererErrorSilenced,
       syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
@@ -1797,11 +1806,6 @@ constexpr auto kChromeSyncablePrefsAllowlist = base::MakeFixedFlatMap<
       syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
-    {prefs::kAccessibilityMainNodeAnnotationsEnabled,
-     {syncable_prefs_ids::kAccessibilityMainNodeAnnotationsEnabled,
-      syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
-      sync_preferences::MergeBehavior::kNone,
-      sync_preferences::WriteBehavior::kWriteToBoth}},
     {prefs::kDefaultCharset,
      {syncable_prefs_ids::kDefaultCharset, syncer::PREFERENCES,
       sync_preferences::PrefSensitivity::kNone,
@@ -1867,13 +1871,6 @@ constexpr auto kChromeSyncablePrefsAllowlist = base::MakeFixedFlatMap<
       sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
-#if BUILDFLAG(IS_CHROMEOS)
-    {ash::prefs::kPerformanceTracingEnabled,
-     {syncable_prefs_ids::kPerformanceTracingEnabled, syncer::PREFERENCES,
-      sync_preferences::PrefSensitivity::kNone,
-      sync_preferences::MergeBehavior::kNone,
-      sync_preferences::WriteBehavior::kWriteToBoth}},
-#endif
     {prefs::kPluginsAlwaysOpenPdfExternally,
      {syncable_prefs_ids::kPluginsAlwaysOpenPdfExternally, syncer::PREFERENCES,
       sync_preferences::PrefSensitivity::kNone,
@@ -2239,6 +2236,21 @@ constexpr auto kChromeSyncablePrefsAllowlist = base::MakeFixedFlatMap<
     {promos_prefs::kDesktopToiOSPriceTrackingPromoOptOut,
      {syncable_prefs_ids::kDesktopToiOSPriceTrackingPromoOptOut,
       syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
+      sync_preferences::MergeBehavior::kNone,
+      sync_preferences::WriteBehavior::kWriteToBoth}},
+    {promos_prefs::kDesktopToiOSSafetyPromoLastImpressionTimestamp,
+     {syncable_prefs_ids::kDesktopToiOSSafetyPromoLastImpressionTimestamp,
+      syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
+      sync_preferences::MergeBehavior::kNone,
+      sync_preferences::WriteBehavior::kWriteToBoth}},
+    {promos_prefs::kDesktopToiOSSafetyPromoImpressionsCounter,
+     {syncable_prefs_ids::kDesktopToiOSSafetyPromoImpressionsCounter,
+      syncer::PREFERENCES, sync_preferences::PrefSensitivity::kNone,
+      sync_preferences::MergeBehavior::kNone,
+      sync_preferences::WriteBehavior::kWriteToBoth}},
+    {promos_prefs::kDesktopToiOSSafetyPromoOptOut,
+     {syncable_prefs_ids::kDesktopToiOSSafetyPromoOptOut, syncer::PREFERENCES,
+      sync_preferences::PrefSensitivity::kNone,
       sync_preferences::MergeBehavior::kNone,
       sync_preferences::WriteBehavior::kWriteToBoth}},
     {glic::prefs::kGlicRolloutEligibility,

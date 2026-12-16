@@ -55,6 +55,12 @@ std::string_view ArrayItemTypeToString(
 
 }  // namespace
 
+ToolSchemaBuilder::Result::Result() = default;
+ToolSchemaBuilder::Result::~Result() = default;
+ToolSchemaBuilder::Result::Result(Result&&) = default;
+ToolSchemaBuilder::Result& ToolSchemaBuilder::Result::operator=(Result&&) =
+    default;
+
 ToolSchemaBuilder::ToolSchemaBuilder() = default;
 ToolSchemaBuilder::~ToolSchemaBuilder() = default;
 
@@ -74,15 +80,15 @@ ToolSchemaBuilder& ToolSchemaBuilder::AddStringEnumProperty(
     std::string_view name,
     std::string_view description,
     base::span<const std::string_view> enum_values) {
-  CHECK(!enum_values.empty()) << "Empty enum_values for parameter: " << name;
-  base::ListValue enum_list;
-  enum_list.reserve(enum_values.size());
-  for (std::string_view value : enum_values) {
-    enum_list.Append(value);
-  }
-  base::DictValue prop = CreateProperty(kTypeString, description);
-  prop.Set(kKeyEnum, std::move(enum_list));
-  AddPropertyImpl(name, std::move(prop));
+  AddStringEnumPropertyImpl(name, description, enum_values, /*required=*/true);
+  return *this;
+}
+
+ToolSchemaBuilder& ToolSchemaBuilder::AddOptionalStringEnumProperty(
+    std::string_view name,
+    std::string_view description,
+    base::span<const std::string_view> enum_values) {
+  AddStringEnumPropertyImpl(name, description, enum_values, /*required=*/false);
   return *this;
 }
 
@@ -90,6 +96,14 @@ ToolSchemaBuilder& ToolSchemaBuilder::AddIntegerProperty(
     std::string_view name,
     std::string_view description) {
   AddPropertyImpl(name, CreateProperty(kTypeInteger, description));
+  return *this;
+}
+
+ToolSchemaBuilder& ToolSchemaBuilder::AddDomNodeIdProperty(
+    std::string_view name,
+    std::string_view description) {
+  AddPropertyImpl(name, CreateProperty(kTypeInteger, description),
+                  ArgumentResolution::kDomNode);
   return *this;
 }
 
@@ -118,22 +132,47 @@ ToolSchemaBuilder& ToolSchemaBuilder::AddArrayProperty(
   return *this;
 }
 
-base::DictValue ToolSchemaBuilder::Build() {
-  base::DictValue schema;
-  schema.Set(kKeyType, kTypeObject);
-  schema.Set(kKeyProperties, std::move(properties_));
+ToolSchemaBuilder::Result ToolSchemaBuilder::Build() {
+  Result result;
+  result.parameters_json_schema.Set(kKeyType, kTypeObject);
+  result.parameters_json_schema.Set(kKeyProperties, std::move(properties_));
   if (!required_.empty()) {
-    schema.Set(kKeyRequired, std::move(required_));
+    result.parameters_json_schema.Set(kKeyRequired, std::move(required_));
   }
-  schema.Set(kKeyAdditionalProperties, false);
-  return schema;
+  result.parameters_json_schema.Set(kKeyAdditionalProperties, false);
+  result.resolved_arguments = std::move(resolved_arguments_);
+  return result;
 }
 
-void ToolSchemaBuilder::AddPropertyImpl(std::string_view name,
-                                        base::DictValue prop_schema) {
+void ToolSchemaBuilder::AddStringEnumPropertyImpl(
+    std::string_view name,
+    std::string_view description,
+    base::span<const std::string_view> enum_values,
+    bool required) {
+  CHECK(!enum_values.empty()) << "Empty enum_values for parameter: " << name;
+  base::ListValue enum_list;
+  enum_list.reserve(enum_values.size());
+  for (std::string_view value : enum_values) {
+    enum_list.Append(value);
+  }
+  base::DictValue prop = CreateProperty(kTypeString, description);
+  prop.Set(kKeyEnum, std::move(enum_list));
+  AddPropertyImpl(name, std::move(prop), std::nullopt, required);
+}
+
+void ToolSchemaBuilder::AddPropertyImpl(
+    std::string_view name,
+    base::DictValue prop_schema,
+    std::optional<ArgumentResolution> resolution,
+    bool required) {
   CHECK(!properties_.contains(name)) << "Duplicate parameter: " << name;
   properties_.Set(name, std::move(prop_schema));
-  required_.Append(name);
+  if (required) {
+    required_.Append(name);
+  }
+  if (resolution.has_value()) {
+    resolved_arguments_.emplace(name, *resolution);
+  }
 }
 
 }  // namespace actor

@@ -3,11 +3,14 @@
 // found in the LICENSE file.
 
 #include <tuple>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/functional/bind.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
@@ -16,6 +19,7 @@
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/test/test_browser_dialog.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -39,8 +43,14 @@
 #include "content/public/test/browser_test.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/gfx/image/image_unittest_util.h"
+#include "ui/views/bubble/bubble_anchor.h"
+#include "ui/views/bubble/bubble_border.h"
 #include "ui/views/layout/animating_layout_manager_test_util.h"
 #include "ui/views/view_class_properties.h"
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#include "components/signin/public/base/signin_switches.h"
+#endif
 
 namespace send_tab_to_self {
 
@@ -184,6 +194,10 @@ class SendTabToSelfBubbleTest : public DialogBrowserTest {
     if (!controller_->IsBubbleShown()) {
       PinnedActionTestAccessor::WaitForAnimation(browser());
     }
+    if (!controller_->IsBubbleShown()) {
+      ASSERT_TRUE(
+          base::test::RunUntil([&]() { return controller_->IsBubbleShown(); }));
+    }
   }
 
  protected:
@@ -224,8 +238,20 @@ class SendTabToSelfBubbleParameterizedTest
       public WithParamInterface<std::tuple<EntryPointDisplayReason, bool>> {
  public:
   SendTabToSelfBubbleParameterizedTest() {
-    scoped_feature_list_.InitWithFeatureState(
-        kSendTabToSelfAnchorPromosToProfilePill, AnchorPromosToAvatarPill());
+    std::vector<base::test::FeatureRef> enabled_features;
+    std::vector<base::test::FeatureRef> disabled_features;
+    if (AnchorPromosToAvatarPill()) {
+      enabled_features.push_back(kSendTabToSelfAnchorPromosToProfilePill);
+    } else {
+      disabled_features.push_back(kSendTabToSelfAnchorPromosToProfilePill);
+    }
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+    // Disable the cross-device QR code promo so `kInformNoTargetDevice`
+    // deterministically exercises `SendTabToSelfNoTargetDeviceBubbleView`.
+    disabled_features.push_back(
+        switches::kCrossDeviceSigninFromDesktopFollowup);
+#endif
+    scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
   }
 
   void SetUpOnMainThread() override {
@@ -241,8 +267,17 @@ class SendTabToSelfBubbleParameterizedTest
 
   bool ShouldAnchorToAvatarPill() const {
     return AnchorPromosToAvatarPill() &&
-           (DisplayReason() == EntryPointDisplayReason::kOfferSignIn ||
-            DisplayReason() == EntryPointDisplayReason::kOfferReauth);
+           DisplayReason() != EntryPointDisplayReason::kOfferFeature;
+  }
+
+  views::BubbleAnchor ExpectedAvatarPillAnchor() const {
+    if (AvatarToolbarButtonInterface::CanShowForProfile(
+            browser()->GetProfile())) {
+      return views::BubbleAnchor(BrowserElements::From(browser())->GetElement(
+          kToolbarAvatarButtonElementId));
+    }
+    return views::BubbleAnchor(
+        BrowserView::GetBrowserViewForBrowser(browser()));
   }
 
  private:
@@ -260,6 +295,9 @@ INSTANTIATE_TEST_SUITE_P(
                    EntryPointDisplayReason::kInformNoTargetDevice),
             Bool()));
 
+// Verifies that clicking the pinned Send Tab to Self toolbar button opens the
+// bubble anchored to the expected target (avatar pill/fallback for promos when
+// enabled, or the toolbar button otherwise) and ignores clicks while open.
 IN_PROC_BROWSER_TEST_P(SendTabToSelfBubbleParameterizedTest,
                        BubbleTriggersCorrectlyWhenPinned) {
   // Pin send tab to self to the toolbar.
@@ -286,14 +324,21 @@ IN_PROC_BROWSER_TEST_P(SendTabToSelfBubbleParameterizedTest,
   // Clicking the button triggers the bubble and confirm it is shown.
   EXPECT_EQ(action_item->GetInvokeCount(), 0);
   accessor.Click();
+  if (!controller_->IsBubbleShown()) {
+    ASSERT_TRUE(
+        base::test::RunUntil([&]() { return controller_->IsBubbleShown(); }));
+  }
   ASSERT_TRUE(controller_->IsBubbleShown());
   LocationBarBubbleDelegateView* bubble_delegate =
       controller_->send_tab_to_self_bubble_view();
   ASSERT_TRUE(bubble_delegate);
   bubble_delegate->set_close_on_deactivate(false);
   if (ShouldAnchorToAvatarPill()) {
-    EXPECT_TRUE(bubble_delegate->IsSameAnchor(
-        AvatarToolbarButtonInterface::GetBubbleAnchor(*browser())));
+    EXPECT_TRUE(bubble_delegate->IsSameAnchor(ExpectedAvatarPillAnchor()));
+    if (!AvatarToolbarButtonInterface::CanShowForProfile(
+            browser()->GetProfile())) {
+      EXPECT_EQ(bubble_delegate->arrow(), views::BubbleBorder::FLOAT);
+    }
   } else {
     EXPECT_TRUE(bubble_delegate->IsSameAnchor(accessor.GetBubbleAnchor()));
   }
@@ -307,6 +352,10 @@ IN_PROC_BROWSER_TEST_P(SendTabToSelfBubbleParameterizedTest,
   EXPECT_TRUE(controller_->IsBubbleShown());
 }
 
+// Verifies that triggering the bubble when the Send Tab to Self action is
+// unpinned anchors promos to the avatar pill (or floats in `BrowserView` when
+// no avatar button is shown, such as on ChromeOS) without popping out the
+// action button, while toolbar-anchored bubbles pop out and clean up on close.
 IN_PROC_BROWSER_TEST_P(SendTabToSelfBubbleParameterizedTest,
                        BubbleTriggersCorrectlyWhenNotPinned) {
   PinnedActionTestAccessor accessor(browser(), kActionSendTabToSelf);
@@ -324,8 +373,11 @@ IN_PROC_BROWSER_TEST_P(SendTabToSelfBubbleParameterizedTest,
   if (ShouldAnchorToAvatarPill()) {
     EXPECT_FALSE(accessor.IsPoppedOut());
     EXPECT_FALSE(accessor.GetVisible());
-    EXPECT_TRUE(bubble_delegate->IsSameAnchor(
-        AvatarToolbarButtonInterface::GetBubbleAnchor(*browser())));
+    EXPECT_TRUE(bubble_delegate->IsSameAnchor(ExpectedAvatarPillAnchor()));
+    if (!AvatarToolbarButtonInterface::CanShowForProfile(
+            browser()->GetProfile())) {
+      EXPECT_EQ(bubble_delegate->arrow(), views::BubbleBorder::FLOAT);
+    }
   } else {
     // Confirm it is now popped out and anchored to the button.
     EXPECT_TRUE(accessor.IsPoppedOut());

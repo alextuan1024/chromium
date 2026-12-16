@@ -60,6 +60,7 @@
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
 #include "content/browser/scoped_active_url.h"
 #include "content/common/agent_scheduling_group.mojom.h"
+#include "content/common/content_navigation_policy.h"
 #include "content/common/content_switches_internal.h"
 #include "content/common/features.h"
 #include "content/common/render_message_filter.mojom.h"
@@ -182,7 +183,7 @@ class PerProcessRenderViewHostSet : public base::SupportsUserData::Data {
 
   static const int kUserDataKey = 0;
 
-  std::unordered_set<raw_ptr<const RenderViewHostImpl, CtnExperimental>>
+  std::unordered_set<raw_ptr<const RenderViewHostImpl>>
       render_view_host_instances_;
 };
 
@@ -281,7 +282,7 @@ void RenderViewHostImpl::GetPlatformSpecificPrefs(
   // TODO(crbug.com/40124608): Consider exposing this as a FIDL parameter.
   prefs->focus_ring_color = SK_AlphaTRANSPARENT;
 #endif
-#if BUILDFLAG(IS_OZONE)
+#if BUILDFLAG(IS_OZONE) && !BUILDFLAG(IS_CHROMEOS)
   prefs->selection_clipboard_buffer_available =
       ui::Clipboard::IsSupportedClipboardBuffer(
           ui::ClipboardBuffer::kSelection);
@@ -496,6 +497,8 @@ bool RenderViewHostImpl::CreateRenderView(
     // to create the corresponding renderer-side objects.
     local_frame_params->document_token =
         main_rfh->GetDocumentTokenIgnoringSafetyRestrictions();
+    local_frame_params->devtools_navigation_token =
+        main_rfh->document_associated_data().devtools_navigation_token();
 
     // If this is a new RenderFrameHost for a frame that has already committed a
     // document, we don't have a PolicyContainerHost yet. Indeed, in that case,
@@ -536,11 +539,15 @@ bool RenderViewHostImpl::CreateRenderView(
               mojom::CreateProvisionalLocalMainFrameParams::New(
                   std::move(local_frame_params),
                   frame_tree_node->current_frame_host()->GetFrameToken()));
-    } else if (frame_tree_->is_prerendering() &&
-               (!base::FeatureList::IsEnabled(
-                    features::kPrerenderMoreCorrectSpeculativeRFHCreation) ||
-                main_rfh->lifecycle_state() ==
-                    RenderFrameHostLifecycleStateImpl::kSpeculative)) {
+    } else if ((frame_tree_->is_prerendering() &&
+                (!base::FeatureList::IsEnabled(
+                     features::kPrerenderMoreCorrectSpeculativeRFHCreation) ||
+                 main_rfh->lifecycle_state() ==
+                     RenderFrameHostLifecycleStateImpl::kSpeculative)) ||
+               (ShouldSkipEarlyCommitPendingForCrashedFrame() &&
+                is_speculative_ &&
+                frame_tree_node->current_frame_host()
+                    ->must_be_replaced_for_crash())) {
       // During prerender, the browser may need to create new speculative local
       // main frames. Normally, creating a speculative local main frame is a
       // two step process: the browser first creates a RenderViewHost with a
@@ -552,6 +559,15 @@ bool RenderViewHostImpl::CreateRenderView(
       // renderer. Otherwise, discarding a speculative RFH during prerender
       // navigation causes the browser and the renderer to go out of sync. See
       // https://crbug.com/40076091 for more background and details.
+      //
+      // The same applies when a main frame recovers from a crash without the
+      // early commit optimization (see
+      // ShouldSkipEarlyCommitPendingForCrashedFrame()): the speculative main
+      // RenderFrameHost gets its own speculative RenderViewHost, and since the
+      // current RenderFrameHost isn't live, there is no previous RenderFrame
+      // to swap with.  In both cases, the renderer creates a placeholder
+      // RemoteFrame as the main frame of the new blink::WebView, which the
+      // provisional main frame replaces if the navigation commits.
       params->main_frame =
           mojom::CreateMainFrameUnion::NewProvisionalLocalParams(
               mojom::CreateProvisionalLocalMainFrameParams::New(
@@ -576,7 +592,10 @@ bool RenderViewHostImpl::CreateRenderView(
   params->never_composited = delegate_->IsNeverComposited();
   params->window_was_opened_by_another_window =
       window_was_opened_by_another_window;
-  params->base_background_color = delegate_->GetBaseBackgroundColor();
+  params->base_background_color =
+      GetWidget()->delegate()
+          ? GetWidget()->delegate()->GetBaseBackgroundColor()
+          : std::nullopt;
   if (auto* parent_rfh = frame_tree_node->GetParentOrOuterDocument()) {
     url::Origin outermost_origin =
         parent_rfh->GetOutermostMainFrame()->GetLastCommittedOrigin();
@@ -769,6 +788,28 @@ bool RenderViewHostImpl::IsMainFrameActive() {
   return is_active();
 }
 
+bool RenderViewHostImpl::EvictIfInBackForwardCache(uint64_t reason) {
+  if (!is_in_back_forward_cache_) {
+    return false;
+  }
+  // Query the WebContents-level BackForwardCache via `render_frame_delegate()`
+  // rather than `frame_tree_->controller().GetBackForwardCache()` (which
+  // CHECKs `frame_tree_->is_primary()`) so inner FrameTrees stored in a
+  // BFCached page (such as fenced frames) as well as OOPIF RenderViewHosts
+  // also evict the owning BFCache entry.
+  if (!frame_tree_->render_frame_delegate()) {
+    return false;
+  }
+  for (auto* entry : frame_tree_->render_frame_delegate()
+                         ->GetBackForwardCache()
+                         .GetEntriesForRenderViewHostImpl(this)) {
+    if (RenderFrameHostImpl* rfh = entry->render_frame_host()) {
+      rfh->IsInactiveAndDisallowActivation(reason);
+    }
+  }
+  return true;
+}
+
 blink::web_pref::WebPreferences
 RenderViewHostImpl::GetWebkitPreferencesForWidget() {
   if (!delegate_)
@@ -779,6 +820,7 @@ RenderViewHostImpl::GetWebkitPreferencesForWidget() {
 void RenderViewHostImpl::RenderViewCreated(
     RenderFrameHostImpl* local_main_frame) {
   renderer_view_created_ = true;
+  reported_renderer_exit_ = false;
   if (local_main_frame) {
     // If there is a main frame in this RenderViewHost, then the renderer-side
     // main frame will be created along with the `blink::WebView`. The
@@ -809,6 +851,32 @@ void RenderViewHostImpl::RenderProcessExited(
     const ChildProcessTerminationInfo& info) {
   renderer_view_created_ = false;
   GetWidget()->RendererExited();
+
+  // If this RenderViewHost has already reported an exit and hasn't had a
+  // `blink::WebView` created since, it has no view in this process. This can
+  // happen when navigating away from a crashed main frame: the crashed
+  // RenderViewHost stays current until the navigation commits, while a
+  // speculative RenderFrameHost and RenderViewHost relaunch the same process.
+  //
+  // Don't report the exit if the browser ended the process because nothing
+  // live was left in it, e.g., after that navigation was canceled and only
+  // the crashed frame remained. Nothing has changed for this RenderViewHost,
+  // which already reported the crash, and reporting it again would reset the
+  // crashed status and notify observers that the primary main frame's
+  // renderer went away a second time. RenderProcessHostImpl ends such
+  // processes via FastShutdown(), so check for that here, since by the time
+  // observers run, frames in the process can no longer be checked for
+  // liveness.
+  //
+  // Report any other exit (e.g., the process crashed or was killed by the
+  // OS). In that case the process may still have been hosting the navigation
+  // away from the crashed frame, and since only the current RenderViewHost's
+  // exit is reported to WebContents observers, this is how they find out
+  // (e.g., to show a sad tab or to reload later).
+  if (reported_renderer_exit_ && host->FastShutdownStarted()) {
+    return;
+  }
+  reported_renderer_exit_ = true;
   delegate_->RenderViewTerminated(this, info.status, info.exit_code);
   // |this| might have been deleted. Do not add code here.
 }

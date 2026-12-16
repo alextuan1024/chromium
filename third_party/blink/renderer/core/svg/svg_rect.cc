@@ -60,20 +60,14 @@ SVGParsingError SVGRect::Parse(base::span<const CharType> span) {
 }
 
 SVGParsingError SVGRect::SetValueAsString(const String& string) {
+  return VisitCharacters(string, [&](auto chars) { return Parse(chars); });
+}
+
+void SVGRect::SetInitial() {
   // In case the string is invalid, the rect will be treated as invalid.
   is_valid_ = false;
   // Also clear the existing values.
   Set(0, 0, 0, 0);
-
-  // We have to allow null Strings here, because it corresponds to an attribute
-  // removal. We should hoist this into the attribute parsing driver instead.
-  if (string.IsNull())
-    return SVGParseStatus::kNoError;
-
-  if (string.empty())
-    return SVGParsingError(SVGParseStatus::kExpectedNumber, 0);
-
-  return VisitCharacters(string, [&](auto chars) { return Parse(chars); });
 }
 
 String SVGRect::ValueAsString() const {
@@ -85,7 +79,7 @@ String SVGRect::ValueAsString() const {
   builder.AppendNumber(Width());
   builder.Append(' ');
   builder.AppendNumber(Height());
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 bool SVGRect::Add(const SVGPropertyBase* other, const SVGElement*) {
@@ -111,7 +105,7 @@ void SVGRect::Add(float x, float y, float width, float height) {
 void SVGRect::CalculateAnimatedValue(
     const SMILAnimationEffectParameters& parameters,
     float percentage,
-    unsigned repeat_count,
+    wtf_size_t repeat_count,
     const SVGPropertyBase* from_value,
     const SVGPropertyBase* to_value,
     const SVGPropertyBase* to_at_end_of_duration_value,

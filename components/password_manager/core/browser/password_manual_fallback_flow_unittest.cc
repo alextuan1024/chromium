@@ -4,6 +4,7 @@
 
 #include "components/password_manager/core/browser/password_manual_fallback_flow.h"
 
+#include <optional>
 #include <vector>
 
 #include "base/strings/strcat.h"
@@ -31,10 +32,12 @@
 #include "components/password_manager/core/browser/form_parsing/form_data_parser.h"
 #include "components/password_manager/core/browser/mock_password_form_cache.h"
 #include "components/password_manager/core/browser/password_form_digest.h"
+#include "components/password_manager/core/browser/password_manager_constants.h"
 #include "components/password_manager/core/browser/password_manager_test_utils.h"
 #include "components/password_manager/core/browser/password_manual_fallback_metrics_recorder.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/test_password_store.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/stub_password_manager_client.h"
 #include "components/password_manager/core/browser/stub_password_manager_driver.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -62,6 +65,7 @@ using testing::_;
 using testing::AllOf;
 using testing::ByMove;
 using testing::ElementsAre;
+using testing::Eq;
 using testing::Field;
 using testing::Matcher;
 using testing::NiceMock;
@@ -93,7 +97,8 @@ Matcher<Suggestion> EqualsManualFallbackSuggestion(SuggestionType type,
 
 Suggestion::PasswordSuggestionDetails CreateTestPasswordDetails() {
   return Suggestion::PasswordSuggestionDetails(
-      u"username", u"password", "https://google.com/", u"google.com",
+      u"username", PasswordString(u"password"), "https://google.com/",
+      u"google.com",
       /*is_cross_domain=*/false);
 }
 
@@ -106,6 +111,10 @@ class MockAutofillClient : public TestAutofillClient {
               (const AutofillClient::PopupOpenArgs&,
                base::WeakPtr<AutofillSuggestionDelegate>),
               (override));
+  MOCK_METHOD(std::optional<AutofillClient::SuggestionUiSessionId>,
+              GetSessionIdForCurrentAutofillSuggestions,
+              (),
+              (const, override));
   MOCK_METHOD(void,
               HideSuggestions,
               (SuggestionHidingReason, std::optional<autofill::FillingProduct>),
@@ -127,7 +136,7 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
   MOCK_METHOD(void,
               FillSuggestion,
               (const std::u16string&,
-               const std::u16string&,
+               const PasswordString&,
                base::OnceCallback<void(bool)>),
               (override));
   MOCK_METHOD(void,
@@ -135,7 +144,7 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
               (FieldRendererId,
                FieldRendererId,
                const std::u16string&,
-               const std::u16string&,
+               const PasswordString&,
                autofill::AutofillSuggestionTriggerSource),
               (override));
   MOCK_METHOD(void,
@@ -693,8 +702,8 @@ TEST_F(PasswordManualFallbackFlowTest, SelectUsernameFieldByFieldSuggestion) {
       autofill::test::CreateAutofillSuggestion(
           SuggestionType::kPasswordFieldByFieldFilling, u"username@example.com",
           Suggestion::PasswordSuggestionDetails(
-              u"username@example.com", u"password", "https://cross-domain.com/",
-              u"same-domain.com",
+              u"username@example.com", PasswordString(u"password"),
+              "https://cross-domain.com/", u"same-domain.com",
               /*is_cross_domain=*/false)),
       MakeFormGlobalId(), field_id);
 }
@@ -722,8 +731,8 @@ TEST_F(PasswordManualFallbackFlowTest, AcceptUsernameFieldByFieldSuggestion) {
       autofill::test::CreateAutofillSuggestion(
           SuggestionType::kPasswordFieldByFieldFilling, u"username@example.com",
           Suggestion::PasswordSuggestionDetails(
-              u"username@example.com", u"password", "https://cross-domain.com/",
-              u"same-domain.com",
+              u"username@example.com", PasswordString(u"password"),
+              "https://cross-domain.com/", u"same-domain.com",
               /*is_cross_domain=*/false)),
       AutofillSuggestionDelegate::SuggestionMetadata{.multi_index = {0, 0}},
       MakeFormGlobalId(), field_id);
@@ -766,6 +775,44 @@ TEST_F(PasswordManualFallbackFlowTest,
                              username_element_global_id);
 }
 
+TEST_F(PasswordManualFallbackFlowTest,
+       SelectFillFullFormSuggestionUsesFixedLengthMask) {
+  InitializeFlow();
+  ProcessPasswordStoreUpdates();
+
+  FieldGlobalId username_element_global_id = MakeFieldGlobalId();
+  FieldGlobalId password_element_global_id = MakeFieldGlobalId();
+
+  PasswordForm form;
+  form.username_element_renderer_id = username_element_global_id.renderer_id;
+  form.password_element_renderer_id = password_element_global_id.renderer_id;
+  EXPECT_CALL(password_form_cache(),
+              GetPasswordForm(_, form.username_element_renderer_id))
+      .WillRepeatedly(Return(&form));
+
+  flow().RunFlow(username_element_global_id, gfx::RectF{},
+                 TextDirection::LEFT_TO_RIGHT);
+
+  Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
+      SuggestionType::kPasswordEntry, u"google.com",
+      Suggestion::PasswordSuggestionDetails(
+          u"username", PasswordString(u"thirteenchars"), "https://google.com/",
+          u"google.com",
+          /*is_cross_domain=*/false));
+  suggestion.labels = {{Suggestion::Text(u"username")}};
+  suggestion.acceptability =
+      Suggestion::Acceptability::kSelectableAndAcceptable;
+
+  EXPECT_CALL(driver(),
+              PreviewSuggestionById(form.username_element_renderer_id,
+                                    form.password_element_renderer_id,
+                                    std::u16string(u"username"),
+                                    std::u16string(kPasswordPreviewMask)));
+
+  flow().DidSelectSuggestion(suggestion, form.form_data.global_id(),
+                             username_element_global_id);
+}
+
 // Test that password manual fallback suggestion is not previewed if the
 // suggestion is cross-domain.
 TEST_F(PasswordManualFallbackFlowTest,
@@ -792,10 +839,10 @@ TEST_F(PasswordManualFallbackFlowTest,
   EXPECT_CALL(driver(), PreviewSuggestionById).Times(0);
   Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       SuggestionType::kPasswordEntry, u"google.com",
-      Suggestion::PasswordSuggestionDetails(u"username", u"this_password",
-                                            "https://cross-domain.com/",
-                                            u"cross-domain.com",
-                                            /*is_cross_domain=*/true));
+      Suggestion::PasswordSuggestionDetails(
+          u"username", PasswordString(u"this_password"),
+          "https://cross-domain.com/", u"cross-domain.com",
+          /*is_cross_domain=*/true));
   suggestion.labels = {{Suggestion::Text(u"username")}};
   suggestion.acceptability =
       Suggestion::Acceptability::kSelectableAndAcceptable;
@@ -829,10 +876,10 @@ TEST_F(PasswordManualFallbackFlowTest,
   EXPECT_CALL(driver(), PreviewField).Times(0);
   Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       SuggestionType::kPasswordFieldByFieldFilling, u"google.com",
-      Suggestion::PasswordSuggestionDetails(u"username", u"this_password",
-                                            "https://cross-domain.com/",
-                                            u"cross-domain.com",
-                                            /*is_cross_domain=*/true));
+      Suggestion::PasswordSuggestionDetails(
+          u"username", PasswordString(u"this_password"),
+          "https://cross-domain.com/", u"cross-domain.com",
+          /*is_cross_domain=*/true));
   suggestion.labels = {{Suggestion::Text(u"username")}};
   suggestion.acceptability =
       Suggestion::Acceptability::kSelectableAndAcceptable;
@@ -1026,7 +1073,7 @@ TEST_P(PasswordManualFallbackFlowReauthTest,
       driver(),
       FillSuggestionById(
           form.username_element_renderer_id, form.password_element_renderer_id,
-          std::u16string(u"username"), std::u16string(u"password"),
+          std::u16string(u"username"), PasswordString(u"password"),
           autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords));
   Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       SuggestionType::kPasswordEntry, u"google.com",
@@ -1145,7 +1192,7 @@ TEST_P(PasswordManualFallbackFlowReauthTest,
       driver(),
       FillSuggestionById(
           form.username_element_renderer_id, form.password_element_renderer_id,
-          std::u16string(u"username"), std::u16string(u"password"),
+          std::u16string(u"username"), PasswordString(u"password"),
           autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords));
 
   base::HistogramTester histograms;
@@ -1194,7 +1241,7 @@ TEST_F(PasswordManualFallbackFlowTest,
       driver(),
       FillSuggestionById(
           FieldRendererId(), form.password_element_renderer_id,
-          std::u16string(), std::u16string(u"password"),
+          std::u16string(), PasswordString(u"password"),
           autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords));
   Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       SuggestionType::kPasswordEntry, u"google.com",
@@ -1409,7 +1456,7 @@ TEST_P(PasswordManualFallbackFlowCrossDomainConfirmationTest,
       Suggestion(/*main_text=*/u"Password", u"label", Suggestion::Icon::kKey,
                  /*type=*/GetParam());
   suggestion.payload = Suggestion::PasswordSuggestionDetails(
-      u"username", u"password", password_hostname,
+      u"username", PasswordString(u"password"), password_hostname,
       base::UTF8ToUTF16(password_hostname),
       /*is_cross_domain=*/true);
 
@@ -1456,7 +1503,8 @@ TEST_P(PasswordManualFallbackFlowCrossDomainConfirmationTest,
                         GetParam());
   suggestion.labels = {{Suggestion::Text(u"username")}};
   suggestion.payload = Suggestion::PasswordSuggestionDetails(
-      u"username", u"password", "password_hostname", u"password_hostname",
+      u"username", PasswordString(u"password"), "password_hostname",
+      u"password_hostname",
       /*is_cross_domain=*/true);
 
   ShowAndAcceptSuggestion(
@@ -1487,7 +1535,8 @@ TEST_P(PasswordManualFallbackFlowCrossDomainConfirmationTest,
   Suggestion field_by_field_suggestion(
       u"username", SuggestionType::kPasswordFieldByFieldFilling);
   field_by_field_suggestion.payload = Suggestion::PasswordSuggestionDetails(
-      u"username", u"password", "password_hostname", u"password_hostname",
+      u"username", PasswordString(u"password"), "password_hostname",
+      u"password_hostname",
       /*is_cross_domain=*/false);
   flow().DidSelectSuggestion(field_by_field_suggestion,
                              form.form_data.global_id(),
@@ -1795,8 +1844,8 @@ TEST_F(PasswordManualFallbackFlowTest, ShowPasswordDetails) {
       autofill::test::CreateAutofillSuggestion(
           SuggestionType::kViewPasswordDetails, u"View details",
           Suggestion::PasswordSuggestionDetails(
-              u"username@google.com", u"password", "https://google.de/",
-              u"google.de", false)),
+              u"username@google.com", PasswordString(u"password"),
+              "https://google.de/", u"google.de", false)),
       AutofillSuggestionDelegate::SuggestionMetadata{.multi_index = {0, 0}},
       MakeFormGlobalId(), field_id);
 }
@@ -1976,10 +2025,10 @@ TEST_P(PasswordManualFallbackFlowFillAfterSuggestionMetricsTest,
   base::HistogramTester histograms;
   autofill::Suggestion suggestion = autofill::test::CreateAutofillSuggestion(
       SuggestionType::kPasswordFieldByFieldFilling, u"password",
-      Suggestion::PasswordSuggestionDetails(u"username", u"password",
-                                            "https://cross-domain.com/",
-                                            u"same-domain.com",
-                                            /*is_cross_domain=*/false));
+      Suggestion::PasswordSuggestionDetails(
+          u"username", PasswordString(u"password"), "https://cross-domain.com/",
+          u"same-domain.com",
+          /*is_cross_domain=*/false));
   if (SuggestionAccepted()) {
     ShowAndAcceptSuggestion(
         suggestion,
@@ -2027,6 +2076,78 @@ INSTANTIATE_TEST_SUITE_P(
            std::get<2>(info.param) ? "_WithSearchInput" : "_NoSearchInput",
            std::get<3>(info.param) ? "_FromRootPopup" : "_FromRootpopup"});
     });
+
+TEST_F(PasswordManualFallbackFlowTest,
+       HidesPopupOnDestructionWhenSessionIdMatches) {
+  InitializeFlow();
+  ProcessPasswordStoreUpdates();
+
+  const AutofillClient::SuggestionUiSessionId kSessionId(1);
+  base::WeakPtr<AutofillSuggestionDelegate> popup_delegate;
+  EXPECT_CALL(autofill_client(), ShowAutofillSuggestions)
+      .WillOnce([&](const AutofillClient::PopupOpenArgs&,
+                    base::WeakPtr<AutofillSuggestionDelegate> delegate) {
+        popup_delegate = delegate;
+        return kSessionId;
+      });
+  flow().RunFlow(MakeFieldGlobalId(), gfx::RectF{},
+                 TextDirection::LEFT_TO_RIGHT);
+  ASSERT_TRUE(popup_delegate);
+
+  ON_CALL(autofill_client(), GetSessionIdForCurrentAutofillSuggestions)
+      .WillByDefault(Return(kSessionId));
+  // Hiding the popup must not call back into the flow that is being destroyed.
+  EXPECT_CALL(
+      autofill_client(),
+      HideSuggestions(SuggestionHidingReason::kStaleData, Eq(std::nullopt)))
+      .WillOnce([&] { EXPECT_FALSE(popup_delegate); });
+  ResetFlowAndMetricsRecorder();
+}
+
+TEST_F(PasswordManualFallbackFlowTest,
+       DoesNotHidePopupOnDestructionWhenSessionIdDiffers) {
+  InitializeFlow();
+  ProcessPasswordStoreUpdates();
+
+  const AutofillClient::SuggestionUiSessionId kSessionId(1);
+  const AutofillClient::SuggestionUiSessionId kOtherSessionId(2);
+  EXPECT_CALL(autofill_client(), ShowAutofillSuggestions)
+      .WillOnce(Return(kSessionId));
+  flow().RunFlow(MakeFieldGlobalId(), gfx::RectF{},
+                 TextDirection::LEFT_TO_RIGHT);
+
+  ON_CALL(autofill_client(), GetSessionIdForCurrentAutofillSuggestions)
+      .WillByDefault(Return(kOtherSessionId));
+  EXPECT_CALL(autofill_client(), HideSuggestions).Times(0);
+  ResetFlowAndMetricsRecorder();
+}
+
+TEST_F(PasswordManualFallbackFlowTest,
+       DoesNotHidePopupOnDestructionIfFlowWasNeverRun) {
+  InitializeFlow();
+  ProcessPasswordStoreUpdates();
+
+  EXPECT_CALL(autofill_client(), GetSessionIdForCurrentAutofillSuggestions)
+      .Times(0);
+  EXPECT_CALL(autofill_client(), HideSuggestions).Times(0);
+  ResetFlowAndMetricsRecorder();
+}
+
+TEST_F(PasswordManualFallbackFlowTest,
+       DoesNotHidePopupOnDestructionWhenNoPopupIsShown) {
+  InitializeFlow();
+  ProcessPasswordStoreUpdates();
+
+  EXPECT_CALL(autofill_client(), ShowAutofillSuggestions)
+      .WillOnce(Return(AutofillClient::SuggestionUiSessionId(1)));
+  flow().RunFlow(MakeFieldGlobalId(), gfx::RectF{},
+                 TextDirection::LEFT_TO_RIGHT);
+
+  ON_CALL(autofill_client(), GetSessionIdForCurrentAutofillSuggestions)
+      .WillByDefault(Return(std::nullopt));
+  EXPECT_CALL(autofill_client(), HideSuggestions).Times(0);
+  ResetFlowAndMetricsRecorder();
+}
 
 }  // namespace
 

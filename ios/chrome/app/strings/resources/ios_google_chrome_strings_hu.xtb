@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="hu">
+<translation id="1074351264807130949">A Gemini a Chrome-ban az automatikus böngészés funkciót használja a lapokon való munkavégzéshez, és hogy segítsen a különféle dolgok elintézésében, például időpontok foglalásában, bevásárlókosarak létrehozásában és egyebekben. Megmutatja az elvégzendő lépéseit, és megpróbál megerősítést kérni az érzékeny lépésekhez, mielőtt végrehajtaná őket. Bármikor leállíthatja, vagy átveheti az irányítást.</translation>
 <translation id="1076643793026027628">A Chrome automatikusan inkognitó módban nyitja meg a YouTube inkognitó linkjeit.</translation>
 <translation id="1081114897601629648">A következő jelszavakat nem importálta a rendszer a Google Jelszókezelőbe, mert nem felelnek meg a követelményeknek.</translation>
 <translation id="1086486568852410168">Keresés a Google Lens segítségével</translation>
@@ -138,9 +139,11 @@ Megjegyzések:
 <translation id="384394811301901750">A Google Chrome jelenleg nem tudja használni a kamerát</translation>
 <translation id="3863841106411295595">A bevitt URL-eket felveszi a Chrome-ban használt olvasólistájára.</translation>
 <translation id="3878515067127964393">Kerülje el a másolást. Állítsa be a Chrome-ot alapértelmezett iOS-es böngészőként.</translation>
+<translation id="3894841891831283994">A Gemini kipróbálása a Chrome-ban</translation>
 <translation id="3901001113120561395">Hozza ki a legtöbbet a Chrome-ból.</translation>
 <translation id="3913386780052199712">Bejelentkezve: Chrome</translation>
 <translation id="3913747277937572860">Állítsa be a Chrome-ot alapértelmezett böngészőként, és nyissa meg automatikusan a webes tartalmakat.</translation>
+<translation id="3921132130819999051">A Chrome böngészhet Ön helyett</translation>
 <translation id="3984746313391923992">Szervezete nem engedélyezi, hogy bejelentkezzen a Chrome-ba.</translation>
 <translation id="3988789688219830639">A Google Chrome nem fér hozzá az Ön képeihez és videóihoz. Engedélyezés iOS-en: Beállítások &gt; Adatvédelem &gt; Fényképek.</translation>
 <translation id="4064699917955374540">Ha Chrome-adatokat szeretne használni és tárolni Google-fiókjában, igazolja személyazonosságát.</translation>
@@ -243,6 +246,7 @@ A fiókváltás előtt várjon néhány percet. Ha most vált fiókot, akkor eze
 <translation id="6373751563207403289">A biztonsági ellenőrzés megvédi Önt az adatvédelmi incidensektől, a nem biztonságos webhelyektől és még sok minden mástól. Értesítéseket kaphat a Chrome által észlelt adatvédelmi és biztonsági problémákról.</translation>
 <translation id="6389317667633680932">Fedezze fel az új funkciókat, amelyek segítségével a legtöbbet hozhatja ki a Chrome-ból.</translation>
 <translation id="6427126399757991875">A szervezete beállítja a Chrome-ot…</translation>
+<translation id="6453685805545451386">Intézze el dolgait a Chrome automatikus böngészés funkciójával</translation>
 <translation id="6481963882741794338">A Chrome és más Google-szolgáltatások összekapcsolása személyre szabási és egyéb célokból</translation>
 <translation id="6484712497741564393">Bejelentkezve a következőként: <ph name="EMAIL" />.
 
@@ -372,7 +376,6 @@ Adatai titkosítva lettek összetett jelszavával a következő időpontban: <ph
 <translation id="8610372330814566250">Használhatja a Safari jelszavait, előzményeit, könyvjelzőit és bankkártyáit a Chrome-ban</translation>
 <translation id="8630122478628016441">Kapcsolja be az „Inkognitó lapok zárolása a Chrome bezárásakor” beállítást.</translation>
 <translation id="8673726683583791503">Vásárlás a Google Lens segítségével</translation>
-<translation id="869525545193934083">Teljes képernyős videó arról, hogyan állítható be a Chrome alapértelmezettként: Nyissa meg a Chrome beállításait iOS rendszeren, koppintson az „Alapértelmezett böngésző” elemre, és válassza ki a Chrome-ot.</translation>
 <translation id="8765470054473112089">Amikor Ön beír valamit a címsávba vagy a keresőmezőbe, a Chrome a beírt szöveget elküldi az alapértelmezett keresőmotornak, hogy jobb javaslatokat biztosítson. Inkognitóban ki van kapcsolva ez a funkció.</translation>
 <translation id="8772179140489533211">Értesítéseket jelenít meg a Chrome-ba való bejelentkezéshez</translation>
 <translation id="8788269841521769222">Nem kell emlékeznie erre a jelszóra. Elmenti a rendszer a fiókhoz (<ph name="EMAIL" />) kapcsolt Google Jelszókezelőbe.</translation>

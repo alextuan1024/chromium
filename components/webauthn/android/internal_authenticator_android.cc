@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "base/android/jni_android.h"
-#include "base/android/jni_array.h"
 #include "base/android/jni_bytebuffer.h"
 #include "base/android/jni_string.h"
 #include "base/android/scoped_java_ref.h"
@@ -29,10 +28,8 @@
 
 using base::android::AttachCurrentThread;
 using base::android::ConvertUTF8ToJavaString;
-using base::android::JavaArrayOfByteArrayToBytesVector;
 using base::android::JavaRef;
 using base::android::ScopedJavaLocalRef;
-using base::android::ToJavaArrayOfByteArray;
 
 namespace webauthn {
 
@@ -62,7 +59,7 @@ InternalAuthenticatorAndroid::~InternalAuthenticatorAndroid() {
 void InternalAuthenticatorAndroid::SetEffectiveOrigin(
     const url::Origin& origin) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   Java_InternalAuthenticator_setEffectiveOrigin(env, obj,
@@ -72,7 +69,7 @@ void InternalAuthenticatorAndroid::SetEffectiveOrigin(
 void InternalAuthenticatorAndroid::SetPaymentOptions(
     blink::mojom::PaymentOptionsPtr payment) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   std::vector<uint8_t> byte_vector =
@@ -88,7 +85,7 @@ void InternalAuthenticatorAndroid::MakeCredential(
     blink::mojom::PublicKeyCredentialCreationOptionsPtr options,
     blink::mojom::Authenticator::MakeCredentialCallback callback) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   make_credential_response_callback_ = std::move(callback);
@@ -106,7 +103,7 @@ void InternalAuthenticatorAndroid::GetAssertion(
     blink::mojom::PublicKeyCredentialRequestOptionsPtr options,
     GetAssertionCallback callback) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   get_assertion_response_callback_ = std::move(callback);
@@ -125,7 +122,7 @@ void InternalAuthenticatorAndroid::
         blink::mojom::Authenticator::
             IsUserVerifyingPlatformAuthenticatorAvailableCallback callback) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   is_uvpaa_callback_ = std::move(callback);
@@ -135,7 +132,7 @@ void InternalAuthenticatorAndroid::
 
 bool InternalAuthenticatorAndroid::IsGetMatchingCredentialIdsSupported() {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   return Java_InternalAuthenticator_isGetMatchingCredentialIdsSupported(env,
@@ -148,19 +145,18 @@ void InternalAuthenticatorAndroid::GetMatchingCredentialIds(
     bool require_third_party_payment_bit,
     webauthn::GetMatchingCredentialIdsCallback callback) {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   get_matching_credential_ids_callback_ = std::move(callback);
   Java_InternalAuthenticator_getMatchingCredentialIds(
-      env, obj, ConvertUTF8ToJavaString(env, relying_party_id),
-      ToJavaArrayOfByteArray(env, credential_ids),
+      env, obj, ConvertUTF8ToJavaString(env, relying_party_id), credential_ids,
       require_third_party_payment_bit);
 }
 
 void InternalAuthenticatorAndroid::Cancel() {
   JNIEnv* env = AttachCurrentThread();
-  JavaRef<jobject>& obj = GetJavaObject();
+  const JavaRef<jobject>& obj = GetJavaObject();
   DCHECK(!obj.is_null());
 
   Java_InternalAuthenticator_cancel(env, obj);
@@ -222,14 +218,12 @@ void InternalAuthenticatorAndroid::
 
 void InternalAuthenticatorAndroid::InvokeGetMatchingCredentialIdsResponse(
     JNIEnv* env,
-    const base::android::JavaRef<jobjectArray>& credential_ids_array) {
-  std::vector<std::vector<uint8_t>> credential_ids;
-  JavaArrayOfByteArrayToBytesVector(env, credential_ids_array, &credential_ids);
+    std::vector<std::vector<uint8_t>>&& credential_ids) {
   std::move(get_matching_credential_ids_callback_)
       .Run(std::move(credential_ids));
 }
 
-JavaRef<jobject>& InternalAuthenticatorAndroid::GetJavaObject() {
+const JavaRef<jobject>& InternalAuthenticatorAndroid::GetJavaObject() {
   CHECK(java_internal_authenticator_ref_);
   return java_internal_authenticator_ref_;
 }

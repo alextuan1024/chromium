@@ -71,8 +71,8 @@ bool IsSuccessfulEndReason(ActorBackgroundTaskEndReason reason) {
 int WaitingOnUserTitleMessageId(ActorTaskState task_state) {
   switch (task_state) {
     case ActorTaskState::kWaitingOnUser:
-      return IDS_IOS_ACTOR_BACKGROUND_TASK_INPUT_NEEDED;
     case ActorTaskState::kPausedByActor:
+      return IDS_IOS_ACTOR_BACKGROUND_TASK_INPUT_NEEDED;
     case ActorTaskState::kPausedByUser:
       return IDS_IOS_ACTOR_BACKGROUND_TASK_STOPPED;
     case ActorTaskState::kInit:
@@ -155,6 +155,14 @@ void ActorTaskBackgroundWorker::OnWebStateAdded(web::WebState* web_state) {
   UpdateHeartbeatTimer();
 }
 
+void ActorTaskBackgroundWorker::OnWebStateRemoved(web::WebState* web_state) {
+  CHECK(web_state);
+  if (web_state_observations_.IsObservingSource(web_state)) {
+    web_state_observations_.RemoveObservation(web_state);
+  }
+  UpdateHeartbeatTimer();
+}
+
 void ActorTaskBackgroundWorker::SetAllScenesForegroundActive(
     bool all_scenes_foreground_active) {
   all_scenes_foreground_active_ = all_scenes_foreground_active;
@@ -179,6 +187,7 @@ void ActorTaskBackgroundWorker::OnWillExecuteTool() {
 
 void ActorTaskBackgroundWorker::OnStopped(bool success) {
   weak_ptr_factory_.InvalidateWeakPtrs();
+  web_state_observations_.RemoveAllObservations();
   heartbeat_timer_.Stop();
   FinalizeBackgroundTask(success ? ActorBackgroundTaskEndReason::kSucceeded
                                  : ActorBackgroundTaskEndReason::kFailed);

@@ -22,12 +22,10 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.transit.TransitAsserts;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DisabledTest;
-import org.chromium.base.test.util.Features;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.ImportantFormFactors;
@@ -55,9 +53,6 @@ import org.chromium.ui.test.util.DeviceRestriction;
  * TabListCoordinator}.
  */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@Features.DisableFeatures({
-    ChromeFeatureList.ANDROID_THEME_MODULE,
-})
 @Batch(Batch.PER_CLASS)
 @DisableIf.Device(DeviceFormFactor.DESKTOP_FREEFORM) // crbug.com/511288348
 public class TabGroupListBottomSheetTest {
@@ -330,7 +325,7 @@ public class TabGroupListBottomSheetTest {
         TabSwitcherGroupCardFacility groupCard = Journeys.mergeAllTabsToNewGroup(tabSwitcher);
 
         WebPageStation groupedWebPage = groupCard.clickCard().openNewRegularTab().loadAboutBlank();
-        Token originalGroupId = groupedWebPage.getTab().getTabGroupId();
+        TabGroupId originalGroupId = groupedWebPage.getTab().getTabGroupId();
 
         groupedWebPage
                 .openRegularTabAppMenu()
@@ -369,14 +364,9 @@ public class TabGroupListBottomSheetTest {
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    Token mergedGroupId = activePage.getTab().getTabGroupId();
+                    TabGroupId mergedGroupId = activePage.getTab().getTabGroupId();
                     assertNotNull(mergedGroupId);
-                    assertEquals(
-                            3,
-                            activePage
-                                    .getTabModel()
-                                    .getTabsInGroup(TabGroupId.fromOptionalToken(mergedGroupId))
-                                    .size());
+                    assertEquals(3, activePage.getTabModel().getTabsInGroup(mergedGroupId).size());
                 });
         assertFinalDestination(activePage);
     }
@@ -392,7 +382,7 @@ public class TabGroupListBottomSheetTest {
         TabSwitcherGroupCardFacility groupCard = Journeys.mergeAllTabsToNewGroup(tabSwitcher);
         Tab firstGroupedTab =
                 ThreadUtils.runOnUiThreadBlocking(() -> tabSwitcher.getTabModel().getTabAt(0));
-        Token originalGroupId = firstGroupedTab.getTabGroupId();
+        TabGroupId originalGroupId = firstGroupedTab.getTabGroupId();
 
         var groupDialog = groupCard.clickCard();
         groupDialog

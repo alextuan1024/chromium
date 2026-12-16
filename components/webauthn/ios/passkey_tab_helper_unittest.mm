@@ -6,6 +6,7 @@
 
 #import <cstdint>
 #import <string_view>
+#import <vector>
 
 #import "base/base64.h"
 #import "base/containers/span.h"
@@ -15,6 +16,7 @@
 #import "base/strings/string_number_conversions.h"
 #import "base/strings/string_view_util.h"
 #import "base/strings/utf_string_conversions.h"
+#import "base/test/bind.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
@@ -29,6 +31,7 @@
 #import "components/password_manager/ios/ios_password_manager_driver_factory.h"
 #import "components/password_manager/ios/shared_password_controller.h"
 #import "components/sync/protocol/webauthn_credential_specifics.pb.h"
+#import "components/trusted_vault/trusted_vault_key_and_version.h"
 #import "components/webauthn/core/browser/device_authorization/device_authorization_features.h"
 #import "components/webauthn/core/browser/device_authorization/device_authorization_types.h"
 #import "components/webauthn/core/browser/passkey_change_quota_tracker.h"
@@ -36,10 +39,17 @@
 #import "components/webauthn/core/browser/passkey_model_utils.h"
 #import "components/webauthn/core/browser/test_passkey_model.h"
 #import "components/webauthn/ios/fake_ios_passkey_client.h"
+#import "components/webauthn/ios/features.h"
 #import "components/webauthn/ios/ios_webauthn_credentials_delegate.h"
 #import "components/webauthn/ios/ios_webauthn_credentials_delegate_factory.h"
 #import "components/webauthn/ios/passkey_java_script_feature.h"
 #import "components/webauthn/ios/passkey_test_util.h"
+#import "device/fido/public/fido_constants.h"
+#import "ios/web/public/js_messaging/script_message.h"
+#import "ios/web/public/navigation/navigation_item.h"
+#import "ios/web/public/navigation/navigation_manager.h"
+#import "ios/web/public/security/security_style.h"
+#import "ios/web/public/security/ssl_status.h"
 #import "ios/web/public/test/fakes/fake_browser_state.h"
 #import "ios/web/public/test/fakes/fake_web_client.h"
 #import "ios/web/public/test/fakes/fake_web_frame.h"
@@ -48,6 +58,7 @@
 #import "ios/web/public/test/js_test_util.h"
 #import "ios/web/public/test/scoped_testing_web_client.h"
 #import "ios/web/public/test/web_task_environment.h"
+#import "net/cert/cert_status_flags.h"
 #import "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #import "services/network/test/test_url_loader_factory.h"
 #import "testing/platform_test.h"
@@ -56,6 +67,7 @@
 
 namespace webauthn {
 
+using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::kCancelRequested;
 using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::kCreateRequested;
 using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::
     kCreateResolvedGpm;
@@ -67,6 +79,8 @@ using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::
     kGetResolvedNonGpm;
 using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::
     kIncognitoInterstitialShown;
+using PasskeyTabHelper::WebAuthenticationIOSContentAreaEvent::
+    kSignalUnknownCredentialRequested;
 
 namespace {
 
@@ -83,9 +97,15 @@ constexpr char kSubdomainOriginURL[] = "https://sub.example.com";
 constexpr char16_t kDeferToRendererJsCall[] = u"deferToRenderer";
 constexpr char16_t kResolveAssertionRequestJsCall[] =
     u"resolveAssertionRequest";
+constexpr char16_t kResolveAttestationRequestJsCall[] =
+    u"resolveAttestationRequest";
 
 constexpr char kWebAuthenticationIOSContentAreaEventHistogram[] =
     "WebAuthentication.IOS.ContentAreaEvent";
+constexpr char kWebAuthenticationIOSContentAreaEventModalHistogram[] =
+    "WebAuthentication.IOS.ContentAreaEvent.Modal";
+constexpr char kWebAuthenticationIOSContentAreaEventConditionalHistogram[] =
+    "WebAuthentication.IOS.ContentAreaEvent.Conditional";
 
 constexpr char kMainRemoteFrameId[] = "1effd8f52a067c8d3a01762d3c41dfda";
 constexpr char kChildRemoteFrameId[] = "2effd8f52a067c8d3a01762d3c41dfdb";
@@ -114,7 +134,9 @@ AssertionRequestParams BuildTestAssertionRequestParams(
         device::UserVerificationRequirement::kPreferred,
     std::string request_id = kFakeRequestId,
     std::string frame_id = web::kMainFakeFrameId,
-    std::optional<std::string> remote_frame_token = std::nullopt) {
+    std::optional<std::string> remote_frame_token = std::nullopt,
+    PasskeyRequestParams::RequestType request_type =
+        PasskeyRequestParams::RequestType::kModal) {
   std::optional<autofill::RemoteFrameToken> remote_token;
   if (remote_frame_token && !remote_frame_token->empty()) {
     std::optional<base::UnguessableToken> deserialized =
@@ -128,8 +150,6 @@ AssertionRequestParams BuildTestAssertionRequestParams(
                                              remote_token);
   device::PublicKeyCredentialRpEntity rp_entity(kRpId);
   std::vector<uint8_t> challenge;
-  PasskeyRequestParams::RequestType request_type =
-      PasskeyRequestParams::RequestType::kModal;
   PasskeyExtensionData extension_data;
   PasskeyRequestParams request_params(
       std::move(request_info), std::move(rp_entity), std::move(challenge),
@@ -180,6 +200,7 @@ class PasskeyTabHelperTest : public PlatformTest {
     test_password_store_->Init();
     auto client = std::make_unique<FakeIOSPasskeyClient>();
     client_ = client.get();
+    SetUpNavigationStateForWebState(&fake_web_state_, GURL(kOriginURL));
     PasskeyTabHelper::CreateForWebState(&fake_web_state_, passkey_model_.get(),
                                         test_password_store_,
                                         std::move(client));
@@ -223,20 +244,30 @@ class PasskeyTabHelperTest : public PlatformTest {
   // Creates and adds a valid passkey to the model with an encrypted EC private
   // key, suitable for testing cryptographic assertions.
   sync_pb::WebauthnCredentialSpecifics AddValidPasskey(
-      std::string_view rp_id = kRpId) {
+      std::string_view rp_id = kRpId,
+      const trusted_vault::TrustedVaultKeyAndVersion& trusted_vault_key =
+          trusted_vault::TrustedVaultKeyAndVersion(std::vector<uint8_t>(32u, 0),
+                                                   /*version=*/0)) {
     auto [specifics, public_key_spki_der] =
         passkey_model_utils::GeneratePasskeyAndEncryptSecrets(
-            rp_id, {{1, 2, 3}, "test_user", "Test User"},
-            std::vector<uint8_t>(32u, 0),
-            /*trusted_vault_key_version=*/0,
+            rp_id, {{1, 2, 3}, "test_user", "Test User"}, trusted_vault_key,
             /*device_authorization_key=*/std::nullopt,
-            /*extension_input_data=*/{}, /*extension_output_data=*/nullptr);
+            /*extension_input_data=*/{}, /*extension_output_data=*/nullptr,
+            device::CoseAlgorithmIdentifier::kEs256);
     passkey_model_->CreatePasskey(specifics);
     return specifics;
   }
 
   void MaybeShowInterstitialAndRegister(RegistrationRequestParams params) {
     passkey_tab_helper()->MaybeShowInterstitialAndRegister(std::move(params));
+  }
+
+  void SetCertError(net::CertStatus cert_status) {
+    web::NavigationItem* item =
+        fake_web_state_.GetNavigationManager()->GetVisibleItem();
+    CHECK(item);
+    item->GetSSL().cert_status = cert_status;
+    item->GetSSL().security_style = web::SECURITY_STYLE_AUTHENTICATION_BROKEN;
   }
 
   bool HasExcludedPasskey(const RegistrationRequestParams& params) {
@@ -258,6 +289,7 @@ class PasskeyTabHelperTest : public PlatformTest {
 
   // Sets up a web frame manager with a web frame.
   void SetUpWebFramesManagerAndWebFrame(const GURL& origin) {
+    SetUpNavigationStateForWebState(&fake_web_state_, origin);
     web::ContentWorld passkey_world =
         PasskeyJavaScriptFeature::GetInstance()->GetSupportedContentWorld();
     auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
@@ -353,6 +385,16 @@ class PasskeyTabHelperTest : public PlatformTest {
               std::optional<bool>(expected_without_biometrics));
   }
 
+  // Handles a create request from the main frame, then starts the creation.
+  void HandleCreateRequestAndStartCreation() {
+    SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+    SetUpIOSPasswordManagerDriver();
+    passkey_tab_helper()->HandleCreateRequestedEvent(
+        BuildRegistrationRequestParams({}));
+    passkey_tab_helper()->StartPasskeyCreation(kFakeRequestId,
+                                               /*did_complete_uv=*/false);
+  }
+
   // Handles a get request from the main frame, then starts the assertion with
   // the passkey with `credential_id`.
   void HandleGetRequestAndStartAssertion(const std::string& credential_id) {
@@ -367,6 +409,18 @@ class PasskeyTabHelperTest : public PlatformTest {
             web::kMainFakeFrameId, kMainRemoteFrameId));
     passkey_tab_helper()->StartPasskeyAssertion(kFakeRequestId, credential_id,
                                                 /*did_complete_uv=*/false);
+  }
+
+  // Delivers a script message directly to PasskeyJavaScriptFeature.
+  void DispatchScriptMessage(base::DictValue body,
+                             const GURL& origin_url = GURL(kOriginURL),
+                             bool is_user_interacting = true) {
+    auto body_value = std::make_unique<base::Value>(std::move(body));
+    web::ScriptMessage message(std::move(body_value), is_user_interacting,
+                               /*is_main_frame=*/true, origin_url,
+                               url::Origin::Create(origin_url));
+    PasskeyJavaScriptFeature::GetInstance()->ScriptMessageReceived(
+        &fake_web_state_, message);
   }
 
   // Returns the last JavaScript call made in the main frame.
@@ -449,6 +503,34 @@ TEST_F(PasskeyTabHelperTest, LogsEventFromCreateResolvedNonGpm) {
       /*count=*/1);
 }
 
+TEST_F(PasskeyTabHelperTest, LogsEventWithMediationVariants) {
+  passkey_tab_helper()->LogEvent(kGetRequested,
+                                 PasskeyRequestMediation::kModal);
+  passkey_tab_helper()->LogEvent(kCreateRequested,
+                                 PasskeyRequestMediation::kConditional);
+  passkey_tab_helper()->LogEvent(kSignalUnknownCredentialRequested,
+                                 std::nullopt);
+
+  histogram_tester_.ExpectBucketCount(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kGetRequested), 1);
+  histogram_tester_.ExpectBucketCount(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kCreateRequested), 1);
+  histogram_tester_.ExpectBucketCount(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kSignalUnknownCredentialRequested), 1);
+  histogram_tester_.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventHistogram, 3);
+
+  histogram_tester_.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kGetRequested), 1);
+  histogram_tester_.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram,
+      static_cast<int>(kCreateRequested), 1);
+}
+
 TEST_F(PasskeyTabHelperTest, HasExcludedPasskey) {
   // Empty exclude credentials list, expecting no match.
   std::vector<device::PublicKeyCredentialDescriptor> exclude_credentials;
@@ -515,6 +597,51 @@ TEST_F(PasskeyTabHelperTest, FilterPasskeys) {
   filtered_passkeys =
       GetFilteredPasskeys(BuildAssertionRequestParams(allow_credentials));
   EXPECT_EQ(filtered_passkeys.size(), 2u);
+}
+
+// Tests that `HasCredential` ignores hidden passkeys.
+TEST_F(PasskeyTabHelperTest, HasCredentialIgnoresHiddenPasskey) {
+  sync_pb::WebauthnCredentialSpecifics passkey = GetTestPasskey(kCredentialId);
+  passkey_model_->AddNewPasskeyForTesting(std::move(passkey));
+  EXPECT_TRUE(passkey_tab_helper()->HasCredential(kRpId, kCredentialId));
+
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->HidePasskey(kCredentialId, base::Time::Now());
+  EXPECT_FALSE(passkey_tab_helper()->HasCredential(kRpId, kCredentialId));
+}
+
+// Tests that `HasExcludedPasskey` ignores hidden passkeys.
+TEST_F(PasskeyTabHelperTest, HasExcludedPasskeyIgnoresHiddenPasskey) {
+  sync_pb::WebauthnCredentialSpecifics passkey = GetTestPasskey(kCredentialId);
+  passkey_model_->AddNewPasskeyForTesting(std::move(passkey));
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->HidePasskey(kCredentialId, base::Time::Now());
+
+  std::vector<device::PublicKeyCredentialDescriptor> exclude_credentials = {
+      {device::CredentialType::kPublicKey, AsByteVector(kCredentialId)}};
+  EXPECT_FALSE(
+      HasExcludedPasskey(BuildRegistrationRequestParams(exclude_credentials)));
+}
+
+// Tests that `GetFilteredPasskeys` excludes hidden credentials both when
+// `allow_credentials` is empty and when it explicitly includes the hidden
+// credential ID.
+TEST_F(PasskeyTabHelperTest, FilterPasskeysExcludesHiddenCredentials) {
+  passkey_model_->AddNewPasskeyForTesting(GetTestPasskey(kCredentialId));
+  passkey_model_->AddNewPasskeyForTesting(GetTestPasskey(kCredentialId2));
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->HidePasskey(kCredentialId, base::Time::Now());
+
+  std::vector<sync_pb::WebauthnCredentialSpecifics> filtered_passkeys =
+      GetFilteredPasskeys(
+          BuildAssertionRequestParams(/*allow_credentials=*/{}));
+  ASSERT_EQ(filtered_passkeys.size(), 1u);
+  EXPECT_EQ(filtered_passkeys[0].credential_id(), kCredentialId2);
+
+  std::vector<device::PublicKeyCredentialDescriptor> allow_hidden = {
+      {device::CredentialType::kPublicKey, AsByteVector(kCredentialId)}};
+  EXPECT_TRUE(
+      GetFilteredPasskeys(BuildAssertionRequestParams(allow_hidden)).empty());
 }
 
 // Tests that the IOSWebAuthnCredentialsDelegate receives the available passkeys
@@ -774,6 +901,28 @@ TEST_F(PasskeyTabHelperTest, ShouldPerformUserVerification) {
   }
 }
 
+// Tests that conditional create requests never require user verification, even
+// when biometric authentication is enabled and the RP requests `kRequired`.
+TEST_F(PasskeyTabHelperTest, ConditionalCreateDoesNotPerformUserVerification) {
+  for (device::UserVerificationRequirement requirement :
+       {device::UserVerificationRequirement::kPreferred,
+        device::UserVerificationRequirement::kRequired,
+        device::UserVerificationRequirement::kDiscouraged}) {
+    PasskeyRequestParams request_params(
+        IOSPasskeyClient::RequestInfo(web::kMainFakeFrameId, kFakeRequestId),
+        device::PublicKeyCredentialRpEntity(kRpId), /*challenge=*/{},
+        requirement, PasskeyRequestParams::RequestType::kConditionalCreate,
+        PasskeyExtensionData());
+    RegistrationRequestParams params(std::move(request_params),
+                                     device::PublicKeyCredentialUserEntity(),
+                                     /*exclude_credentials=*/{});
+    EXPECT_FALSE(params.ShouldPerformUserVerification(
+        /*is_biometric_authentication_enabled=*/true));
+    EXPECT_FALSE(params.ShouldPerformUserVerification(
+        /*is_biometric_authentication_enabled=*/false));
+  }
+}
+
 TEST_F(PasskeyTabHelperTest, MaybeShowInterstitialAndRegisterAndContinue) {
   fake_browser_state_.SetOffTheRecord(true);
   SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
@@ -787,6 +936,12 @@ TEST_F(PasskeyTabHelperTest, MaybeShowInterstitialAndRegisterAndContinue) {
       kWebAuthenticationIOSContentAreaEventHistogram,
       static_cast<int>(kIncognitoInterstitialShown),
       /*count=*/1);
+  histogram_tester_.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kIncognitoInterstitialShown),
+      /*count=*/1);
+  histogram_tester_.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
 }
 
 TEST_F(PasskeyTabHelperTest, MaybeShowInterstitialAndRegisterAndCancel) {
@@ -802,6 +957,12 @@ TEST_F(PasskeyTabHelperTest, MaybeShowInterstitialAndRegisterAndCancel) {
       kWebAuthenticationIOSContentAreaEventHistogram,
       static_cast<int>(kIncognitoInterstitialShown),
       /*count=*/1);
+  histogram_tester_.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kIncognitoInterstitialShown),
+      /*count=*/1);
+  histogram_tester_.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
 }
 
 TEST_F(PasskeyTabHelperTest, NoInterstitial) {
@@ -1209,6 +1370,57 @@ TEST_F(PasskeyTabHelperTest,
   EXPECT_EQ(kUsername, client_->last_infobar_passkey()->user_name());
   EXPECT_FALSE(client_->DidShowCreationBottomSheet());
   EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(false));
+  EXPECT_EQ(client_->last_user_verification_status(),
+            PasskeyUserVerificationStatus::kNotRequired);
+}
+
+// Tests that a conditional create request defers to the renderer without
+// creating a passkey when silent trusted vault key fetching returns no keys.
+TEST_F(PasskeyTabHelperTest,
+       ConditionalCreateWithEmptyTrustedVaultKeysDefersToRenderer) {
+  client_->SetTrustedVaultKeys({});
+  passkey_tab_helper()->RecordPasswordLogin(
+      kUsername, url::Origin::Create(GURL(kOriginURL)));
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+
+  password_manager::PasswordForm form;
+  form.username_value = kUsername16;
+  form.url = GURL(kOriginURL);
+  form.date_last_used = base::Time::Now();
+  base::test::TestFuture<void> add_login_future;
+  test_password_store_->AddLogin(password_manager::FromPasswordForm(form),
+                                 add_login_future.GetCallback());
+  ASSERT_TRUE(add_login_future.Wait());
+
+  IOSPasskeyClient::RequestInfo request_info(web::kMainFakeFrameId,
+                                             kFakeRequestId);
+  device::PublicKeyCredentialRpEntity rp_entity(kRpId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), std::move(rp_entity), /*challenge=*/{},
+      device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kConditionalCreate,
+      PasskeyExtensionData());
+  device::PublicKeyCredentialUserEntity user_entity({1, 2, 3}, kUsername,
+                                                    kUserDisplayName);
+  RegistrationRequestParams params(std::move(request_params),
+                                   std::move(user_entity),
+                                   /*exclude_credentials=*/{});
+
+  passkey_tab_helper()->HandleCreateRequestedEvent(std::move(params));
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return client_->DidFetchTrustedVaultKeys(); }));
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(false));
+  EXPECT_EQ(client_->last_user_verification_status(),
+            PasskeyUserVerificationStatus::kNotRequired);
+  EXPECT_FALSE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_FALSE(client_->DidShowCreationBottomSheet());
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_TRUE(passkey_model_->IsEmpty());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
 }
 
 // Tests that a conditional create request in off-the-record mode defers to the
@@ -1338,6 +1550,7 @@ TEST_F(PasskeyTabHelperTest, StartPasskeyCreationFromCrossOriginIframe) {
   passkey_tab_helper()->StartPasskeyCreation(kFakeRequestId,
                                              /*did_complete_uv=*/false);
   EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(true));
   ASSERT_TRUE(client_->DidShowPasskeyCreationInfobar());
   EXPECT_EQ(1u, client_->show_passkey_creation_infobar_count());
   ASSERT_TRUE(client_->last_infobar_passkey());
@@ -1934,6 +2147,7 @@ TEST_F(PasskeyTabHelperTest,
                                               passkey.credential_id(),
                                               /*did_complete_uv=*/false);
   EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(true));
 
   // Verify that resolveAssertionRequest was called on the frame.
   web::FakeWebFramesManager* frames_manager =
@@ -1952,6 +2166,14 @@ TEST_F(PasskeyTabHelperTest,
       password_manager::metrics_util::BrowserAssistedLoginType::
           kPasskeyStoredInGPM,
       1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kGetResolvedGpm), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kGetResolvedGpm), 1);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
 }
 
 // Tests that a successful passkey assertion updates the passkey's last used
@@ -2008,6 +2230,12 @@ TEST_F(PasskeyTabHelperTest,
   // Verify that PasswordManager.BrowserAssistedLogin.Type was NOT logged.
   histogram_tester.ExpectTotalCount("PasswordManager.BrowserAssistedLogin.Type",
                                     0);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventHistogram, 0);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventModalHistogram, 0);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
 }
 
 // Tests that device authorization keys aren't fetched, and that the request is
@@ -2029,12 +2257,332 @@ TEST_F(PasskeyTabHelperTest,
             std::u16string::npos);
 }
 
-// Test fixture with `kDeviceAuthorizationPasskeyDecryption` enabled.
+// Tests that device authorization keys aren't fetched, and the created passkey
+// is encrypted in the `encrypted` format, if
+// `kDeviceAuthorizationPasskeyEncryption` is disabled.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyCreationDoesNotFetchDeviceAuthorizationKeysWithFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDeviceAuthorizationPasskeyEncryption);
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_FALSE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_TRUE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_TRUE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAttestationRequestJsCall),
+            std::u16string::npos);
+
+  const std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(PasskeyModel::AnyRp(),
+                                  PasskeyModel::ShadowedCredentials::kInclude);
+  ASSERT_EQ(passkeys.size(), 1u);
+  EXPECT_TRUE(passkeys[0].has_encrypted());
+  EXPECT_FALSE(passkeys[0].has_security_domain_encrypted());
+  EXPECT_FALSE(passkeys[0].has_device_authorization_key_version());
+}
+
+// Tests that the trusted vault key version returned by `IOSPasskeyClient` is
+// recorded on the created passkey.
+TEST_F(PasskeyTabHelperTest, TrustedVaultKeyVersionIsStoredOnPasskeyCreation) {
+  client_->SetTrustedVaultKeys({trusted_vault::TrustedVaultKeyAndVersion(
+      std::vector<uint8_t>(32u, 1), /*version=*/7)});
+
+  HandleCreateRequestAndStartCreation();
+
+  const std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(PasskeyModel::AnyRp(),
+                                  PasskeyModel::ShadowedCredentials::kInclude);
+  ASSERT_EQ(passkeys.size(), 1u);
+  EXPECT_EQ(passkeys[0].key_version(), 7);
+}
+
+// Tests that passkey creation picks the highest-version trusted vault key
+// (`back()`) when multiple keys are returned.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyCreationWithMultipleTrustedVaultKeysUsesHighestVersion) {
+  const std::vector<uint8_t> older_key(32u, 1);
+  const std::vector<uint8_t> newest_key(32u, 2);
+  client_->SetTrustedVaultKeys({
+      trusted_vault::TrustedVaultKeyAndVersion(older_key, /*version=*/5),
+      trusted_vault::TrustedVaultKeyAndVersion(newest_key, /*version=*/7),
+  });
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAttestationRequestJsCall),
+            std::u16string::npos);
+  const std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(PasskeyModel::AnyRp(),
+                                  PasskeyModel::ShadowedCredentials::kInclude);
+  ASSERT_EQ(passkeys.size(), 1u);
+  EXPECT_EQ(passkeys[0].key_version(), 7);
+  sync_pb::WebauthnCredentialSpecifics_Encrypted decrypted;
+  EXPECT_TRUE(passkey_model_utils::DecryptWebauthnCredentialSpecificsData(
+      newest_key, /*device_authorization_key=*/{}, passkeys[0], &decrypted));
+}
+
+// Tests that passkey creation defers to the renderer when no trusted vault
+// keys are returned.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyCreationWithEmptyTrustedVaultKeysDefersToRenderer) {
+  client_->SetTrustedVaultKeys({});
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_FALSE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+  EXPECT_TRUE(passkey_model_->IsEmpty());
+}
+
+// Tests that passkey assertion selects the matching `key_version` when
+// multiple trusted vault keys are returned.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyAssertionWithMultipleKeysMatchesKeyVersion) {
+  const trusted_vault::TrustedVaultKeyAndVersion key_v2(
+      std::vector<uint8_t>(32u, 2), /*version=*/2);
+  const std::vector<uint8_t> wrong_key(32u, 9);
+  sync_pb::WebauthnCredentialSpecifics passkey = AddValidPasskey(kRpId, key_v2);
+  client_->SetTrustedVaultKeys({
+      trusted_vault::TrustedVaultKeyAndVersion(wrong_key, /*version=*/1),
+      key_v2,
+      trusted_vault::TrustedVaultKeyAndVersion(wrong_key, /*version=*/3),
+  });
+
+  HandleGetRequestAndStartAssertion(passkey.credential_id());
+
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAssertionRequestJsCall),
+            std::u16string::npos);
+}
+
+// Tests that passkey assertion defers to the renderer instead of trial
+// decrypting mismatched key versions when `key_version` is present.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyAssertionWithMismatchedKeyVersionDefersToRenderer) {
+  const std::vector<uint8_t> key_v1(32u, 1);
+  const std::vector<uint8_t> wrong_key(32u, 9);
+  sync_pb::WebauthnCredentialSpecifics passkey = AddValidPasskey(
+      kRpId, trusted_vault::TrustedVaultKeyAndVersion(key_v1, /*version=*/2));
+  client_->SetTrustedVaultKeys({
+      trusted_vault::TrustedVaultKeyAndVersion(key_v1, /*version=*/1),
+      trusted_vault::TrustedVaultKeyAndVersion(wrong_key, /*version=*/2),
+  });
+
+  HandleGetRequestAndStartAssertion(passkey.credential_id());
+
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that passkey assertion falls back to trial decryption across multiple
+// keys when `key_version` is unset.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyAssertionWithoutKeyVersionFallsBackWithMultipleKeys) {
+  const trusted_vault::TrustedVaultKeyAndVersion key_v1(
+      std::vector<uint8_t>(32u, 1), /*version=*/1);
+  const trusted_vault::TrustedVaultKeyAndVersion wrong_key(
+      std::vector<uint8_t>(32u, 9), /*version=*/2);
+  auto [passkey, public_key_spki_der] =
+      passkey_model_utils::GeneratePasskeyAndEncryptSecrets(
+          kRpId, {{1, 2, 3}, "test_user", "Test User"}, key_v1,
+          /*device_authorization_key=*/std::nullopt,
+          /*extension_input_data=*/{}, /*extension_output_data=*/nullptr,
+          device::CoseAlgorithmIdentifier::kEs256);
+  passkey.clear_key_version();
+  passkey_model_->CreatePasskey(passkey);
+
+  client_->SetTrustedVaultKeys({key_v1, wrong_key});
+
+  HandleGetRequestAndStartAssertion(passkey.credential_id());
+
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAssertionRequestJsCall),
+            std::u16string::npos);
+}
+
+// Tests that passkey assertion defers to the renderer when no trusted vault
+// keys are returned.
+TEST_F(PasskeyTabHelperTest,
+       PasskeyAssertionWithEmptyTrustedVaultKeysDefersToRenderer) {
+  sync_pb::WebauthnCredentialSpecifics passkey = AddValidPasskey();
+  client_->SetTrustedVaultKeys({});
+
+  HandleGetRequestAndStartAssertion(passkey.credential_id());
+
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Test fixture with `kDeviceAuthorizationPasskeyDecryption` and
+// `kDeviceAuthorizationPasskeyEncryption` enabled.
 class PasskeyTabHelperDeviceAuthorizationTest : public PasskeyTabHelperTest {
+ public:
+  PasskeyTabHelperDeviceAuthorizationTest() {
+    feature_list_.InitWithFeatures(
+        {features::kDeviceAuthorizationPasskeyDecryption,
+         features::kDeviceAuthorizationPasskeyEncryption},
+        {});
+  }
+
  private:
-  base::test::ScopedFeatureList feature_list_{
-      features::kDeviceAuthorizationPasskeyDecryption};
+  base::test::ScopedFeatureList feature_list_;
 };
+
+// Tests that passkey creation fetches device authorization keys with ReAuth
+// disallowed (pending creation bottom sheet dismissal support) and encrypts
+// the passkey in the `security_domain_encrypted` format using the key with the
+// highest version.
+TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+       SecurityDomainEncryptedPasskeyCreation) {
+  DeviceAuthorizationKeys keys;
+  DeviceAuthorizationKey* key1 = keys.add_keys();
+  key1->set_version(kDeviceAuthorizationKeyVersion);
+  key1->set_key("older_device_auth_key_0123456789");
+  DeviceAuthorizationKey* key2 = keys.add_keys();
+  key2->set_version(kOtherDeviceAuthorizationKeyVersion);
+  key2->set_key(kDeviceAuthorizationKey);
+  client_->SetDeviceAuthFetchResult(DeviceAuthFetchResult{std::move(keys)});
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_EQ(client_->last_device_auth_allow_reauth(),
+            std::optional<bool>(false));
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(true));
+  EXPECT_TRUE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_TRUE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAttestationRequestJsCall),
+            std::u16string::npos);
+
+  const std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(PasskeyModel::AnyRp(),
+                                  PasskeyModel::ShadowedCredentials::kInclude);
+  ASSERT_EQ(passkeys.size(), 1u);
+  EXPECT_TRUE(passkeys[0].has_security_domain_encrypted());
+  EXPECT_EQ(passkeys[0].device_authorization_key_version(),
+            kOtherDeviceAuthorizationKeyVersion);
+}
+
+// Tests that passkey creation is deferred to the renderer, without fetching the
+// trusted vault keys, if fetching device authorization keys fails.
+TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+       SecurityDomainEncryptedPasskeyCreationWithFetchError) {
+  client_->SetDeviceAuthFetchResult(DeviceAuthFetchResult());
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_FALSE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_FALSE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+  EXPECT_TRUE(passkey_model_->IsEmpty());
+}
+
+// Tests that passkey creation is deferred to the renderer, without fetching the
+// trusted vault keys, if the fetched device authorization keys list is empty.
+TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+       SecurityDomainEncryptedPasskeyCreationWithEmptyKeys) {
+  client_->SetDeviceAuthFetchResult(
+      DeviceAuthFetchResult{DeviceAuthorizationKeys()});
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_FALSE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_FALSE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+  EXPECT_TRUE(passkey_model_->IsEmpty());
+}
+
+// Tests that passkey creation is deferred to the renderer, without fetching the
+// trusted vault keys, if ReAuth is required to fetch device authorization
+// keys.
+TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+       SecurityDomainEncryptedPasskeyCreationWithReAuthRequired) {
+  client_->SetDeviceAuthFetchResult(
+      DeviceAuthFetchResult{DeviceAuthorizationReAuthParams()});
+
+  HandleCreateRequestAndStartCreation();
+
+  EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_FALSE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_FALSE(client_->DidShowPasskeyCreationInfobar());
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+  EXPECT_TRUE(passkey_model_->IsEmpty());
+}
+
+// Tests that conditional create (automatic passkey upgrade) fetches device
+// authorization keys with ReAuth disallowed and trusted vault keys silently,
+// and encrypts the passkey in the `security_domain_encrypted` format.
+TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+       SecurityDomainEncryptedConditionalCreateDisallowsReAuth) {
+  client_->SetDeviceAuthFetchResult(
+      CreateDeviceAuthFetchResult(kDeviceAuthorizationKeyVersion));
+
+  passkey_tab_helper()->RecordPasswordLogin(
+      kUsername, url::Origin::Create(GURL(kOriginURL)));
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+
+  password_manager::PasswordForm form;
+  form.username_value = kUsername16;
+  form.url = GURL(kOriginURL);
+  form.date_last_used = base::Time::Now();
+  base::test::TestFuture<void> add_login_future;
+  test_password_store_->AddLogin(password_manager::FromPasswordForm(form),
+                                 add_login_future.GetCallback());
+  ASSERT_TRUE(add_login_future.Wait());
+
+  IOSPasskeyClient::RequestInfo request_info(web::kMainFakeFrameId,
+                                             kFakeRequestId);
+  device::PublicKeyCredentialRpEntity rp_entity(kRpId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), std::move(rp_entity), /*challenge=*/{},
+      device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kConditionalCreate,
+      PasskeyExtensionData());
+  device::PublicKeyCredentialUserEntity user_entity({1, 2, 3}, kUsername,
+                                                    kUserDisplayName);
+  RegistrationRequestParams params(std::move(request_params),
+                                   std::move(user_entity),
+                                   /*exclude_credentials=*/{});
+
+  passkey_tab_helper()->HandleCreateRequestedEvent(std::move(params));
+
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return client_->DidShowPasskeyCreationInfobar(); }));
+  EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_EQ(client_->last_device_auth_allow_reauth(),
+            std::optional<bool>(false));
+  EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
+  EXPECT_EQ(client_->last_allow_trusted_vault_ui(), std::optional<bool>(false));
+  EXPECT_EQ(client_->last_user_verification_status(),
+            PasskeyUserVerificationStatus::kNotRequired);
+  EXPECT_FALSE(client_->DidOnPasskeyCreated());
+  EXPECT_NE(GetLastJavaScriptCall().find(kResolveAttestationRequestJsCall),
+            std::u16string::npos);
+
+  const std::vector<sync_pb::WebauthnCredentialSpecifics> passkeys =
+      passkey_model_->GetPasskeys(PasskeyModel::AnyRp(),
+                                  PasskeyModel::ShadowedCredentials::kInclude);
+  ASSERT_EQ(passkeys.size(), 1u);
+  EXPECT_TRUE(passkeys[0].has_security_domain_encrypted());
+  EXPECT_EQ(passkeys[0].device_authorization_key_version(),
+            kDeviceAuthorizationKeyVersion);
+}
 
 // Tests that a passkey in the `security_domain_encrypted` format is used for
 // assertion with the fetched device authorization and trusted vault keys.
@@ -2048,6 +2596,8 @@ TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
   HandleGetRequestAndStartAssertion(kCredentialId);
 
   EXPECT_TRUE(client_->DidFetchDeviceAuthorizationKeys());
+  EXPECT_EQ(client_->last_device_auth_allow_reauth(),
+            std::optional<bool>(true));
   EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
   EXPECT_NE(GetLastJavaScriptCall().find(kResolveAssertionRequestJsCall),
             std::u16string::npos);
@@ -2325,11 +2875,118 @@ TEST_F(PasskeyTabHelperTest,
                    .has_value());
 }
 
+// Tests that `HandleCancelRequestEvent()` removes pending request state before
+// notifying `IOSPasskeyClient::CancelPasskeyRequest()`, so reentrant
+// `RejectPendingRequest()` calls from synchronous UI dismissal are no-ops.
+TEST_F(PasskeyTabHelperTest,
+       HandleCancelRequestEventErasesRequestBeforeNotifyingClient) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+
+  RegistrationRequestParams params = BuildRegistrationRequestParams({});
+  std::string request_id = params.RequestId();
+  passkey_tab_helper()->HandleCreateRequestedEvent(std::move(params));
+  ASSERT_TRUE(passkey_tab_helper()
+                  ->ShouldPerformUserVerification(request_id)
+                  .has_value());
+
+  bool cancel_callback_called = false;
+  client_->SetCancelPasskeyRequestCallback(base::BindLambdaForTesting(
+      [this, &cancel_callback_called,
+       request_id](IOSPasskeyClient::RequestInfo request_info) {
+        cancel_callback_called = true;
+        EXPECT_FALSE(passkey_tab_helper()
+                         ->ShouldPerformUserVerification(request_id)
+                         .has_value());
+        // Simulate synchronous coordinator `-stop` calling
+        // `RejectPendingRequest()` inside `CancelPasskeyRequest()`.
+        passkey_tab_helper()->RejectPendingRequest(request_info.request_id);
+      }));
+
+  passkey_tab_helper()->HandleCancelRequestEvent(
+      {web::kMainFakeFrameId, request_id});
+  client_->SetCancelPasskeyRequestCallback({});
+
+  EXPECT_TRUE(cancel_callback_called);
+  EXPECT_TRUE(GetLastJavaScriptCall().empty());
+}
+
+// Tests that conditional passkeys arriving before autofill display record false
+// for `PasswordManager.PasskeysArrivedAfterAutofillDisplay`.
+TEST_F(PasskeyTabHelperTest,
+       ConditionalPasskeysArrivedBeforeAutofillDisplayLogsFalse) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+  AddValidPasskey();
+
+  AssertionRequestParams params = BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId,
+      PasskeyRequestParams::RequestType::kConditionalGet);
+  passkey_tab_helper()->HandleGetRequestedEvent(std::move(params));
+
+  histogram_tester_.ExpectUniqueSample(
+      "PasswordManager.PasskeysArrivedAfterAutofillDisplay", false, 1);
+}
+
+// Tests that conditional passkeys arriving after autofill display record true
+// for `PasswordManager.PasskeysArrivedAfterAutofillDisplay`.
+TEST_F(PasskeyTabHelperTest,
+       ConditionalPasskeysArrivedAfterAutofillDisplayLogsTrue) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+  AddValidPasskey();
+
+  IOSWebAuthnCredentialsDelegate* delegate =
+      IOSWebAuthnCredentialsDelegateFactory::GetFactory(&fake_web_state_)
+          ->GetDelegateForFrameId(web::kMainFakeFrameId);
+  delegate->NotifyForPasskeysDisplay();
+
+  AssertionRequestParams params = BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId,
+      PasskeyRequestParams::RequestType::kConditionalGet);
+  passkey_tab_helper()->HandleGetRequestedEvent(std::move(params));
+
+  histogram_tester_.ExpectUniqueSample(
+      "PasswordManager.PasskeysArrivedAfterAutofillDisplay", true, 1);
+}
+
+// Tests that modal passkey requests do not record
+// `PasswordManager.PasskeysArrivedAfterAutofillDisplay`.
+TEST_F(PasskeyTabHelperTest,
+       ModalPasskeyRequestDoesNotLogPasskeysArrivedAfterAutofillDisplay) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+  AddValidPasskey();
+
+  IOSWebAuthnCredentialsDelegate* delegate =
+      IOSWebAuthnCredentialsDelegateFactory::GetFactory(&fake_web_state_)
+          ->GetDelegateForFrameId(web::kMainFakeFrameId);
+  delegate->NotifyForPasskeysDisplay();
+
+  AssertionRequestParams params = BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId,
+      PasskeyRequestParams::RequestType::kModal);
+  passkey_tab_helper()->HandleGetRequestedEvent(std::move(params));
+
+  histogram_tester_.ExpectTotalCount(
+      "PasswordManager.PasskeysArrivedAfterAutofillDisplay", 0);
+}
+
 // Tests that device authorization keys aren't fetched for passkeys in the
 // `encrypted` format.
-TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
+TEST_F(PasskeyTabHelperTest,
        EncryptedPasskeyAssertionDoesNotFetchDeviceAuthorizationKeys) {
   sync_pb::WebauthnCredentialSpecifics passkey = AddValidPasskey();
+  base::test::ScopedFeatureList feature_list{
+      features::kDeviceAuthorizationPasskeyDecryption};
 
   HandleGetRequestAndStartAssertion(passkey.credential_id());
 
@@ -2337,6 +2994,505 @@ TEST_F(PasskeyTabHelperDeviceAuthorizationTest,
   EXPECT_TRUE(client_->DidFetchTrustedVaultKeys());
   EXPECT_NE(GetLastJavaScriptCall().find(kResolveAssertionRequestJsCall),
             std::u16string::npos);
+}
+
+// Tests that in-browser modal passkey creation logs kCreateResolvedGpm to both
+// the base and .Modal ContentAreaEvent histograms.
+TEST_F(PasskeyTabHelperTest, ModalPasskeyCreationLogsCreateResolvedGpm) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+
+  IOSPasskeyClient::RequestInfo request_info(web::kMainFakeFrameId,
+                                             kFakeRequestId);
+  device::PublicKeyCredentialRpEntity rp_entity(kRpId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), std::move(rp_entity), /*challenge=*/{},
+      device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kModal, PasskeyExtensionData());
+  device::PublicKeyCredentialUserEntity user_entity({1, 2, 3}, kUsername,
+                                                    kUserDisplayName);
+  RegistrationRequestParams params(std::move(request_params),
+                                   std::move(user_entity),
+                                   /*exclude_credentials=*/{});
+  passkey_tab_helper()->HandleCreateRequestedEvent(std::move(params));
+  ASSERT_TRUE(client_->DidShowCreationBottomSheet());
+
+  base::HistogramTester histogram_tester;
+  passkey_tab_helper()->StartPasskeyCreation(kFakeRequestId,
+                                             /*did_complete_uv=*/true);
+
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kCreateResolvedGpm), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kCreateResolvedGpm), 1);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
+}
+
+// Tests that in-browser conditional passkey creation logs kCreateResolvedGpm
+// to both the base and .Conditional ContentAreaEvent histograms.
+TEST_F(PasskeyTabHelperTest, ConditionalPasskeyCreationLogsCreateResolvedGpm) {
+  passkey_tab_helper()->RecordPasswordLogin(
+      kUsername, url::Origin::Create(GURL(kOriginURL)));
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+
+  password_manager::PasswordForm form;
+  form.username_value = kUsername16;
+  form.url = GURL(kOriginURL);
+  form.date_last_used = base::Time::Now();
+  base::test::TestFuture<void> add_login_future;
+  test_password_store_->AddLogin(password_manager::FromPasswordForm(form),
+                                 add_login_future.GetCallback());
+  ASSERT_TRUE(add_login_future.Wait());
+
+  IOSPasskeyClient::RequestInfo request_info(web::kMainFakeFrameId,
+                                             kFakeRequestId);
+  device::PublicKeyCredentialRpEntity rp_entity(kRpId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), std::move(rp_entity), /*challenge=*/{},
+      device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kConditionalCreate,
+      PasskeyExtensionData());
+  device::PublicKeyCredentialUserEntity user_entity({1, 2, 3}, kUsername,
+                                                    kUserDisplayName);
+  RegistrationRequestParams params(std::move(request_params),
+                                   std::move(user_entity),
+                                   /*exclude_credentials=*/{});
+
+  base::HistogramTester histogram_tester;
+  passkey_tab_helper()->HandleCreateRequestedEvent(std::move(params));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return GetLastJavaScriptCall().find(u"resolveAttestationRequest") !=
+           std::u16string::npos;
+  }));
+
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kCreateResolvedGpm), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram,
+      static_cast<int>(kCreateResolvedGpm), 1);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventModalHistogram, 0);
+}
+
+// Tests that in-browser conditional passkey assertion logs kGetResolvedGpm to
+// both the base and .Conditional ContentAreaEvent histograms.
+TEST_F(PasskeyTabHelperTest, ConditionalPasskeyAssertionLogsGetResolvedGpm) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+  sync_pb::WebauthnCredentialSpecifics passkey = AddValidPasskey();
+
+  std::optional<base::UnguessableToken> deserialized =
+      autofill::DeserializeJavaScriptFrameId(kMainRemoteFrameId);
+  ASSERT_TRUE(deserialized.has_value());
+  IOSPasskeyClient::RequestInfo request_info(
+      web::kMainFakeFrameId, kFakeRequestId,
+      autofill::RemoteFrameToken(*deserialized));
+  PasskeyRequestParams request_params(
+      std::move(request_info), device::PublicKeyCredentialRpEntity(kRpId),
+      /*challenge=*/{}, device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kConditionalGet,
+      PasskeyExtensionData());
+  passkey_tab_helper()->HandleGetRequestedEvent(
+      AssertionRequestParams(std::move(request_params),
+                             /*allow_credentials=*/{}));
+
+  base::HistogramTester histogram_tester;
+  passkey_tab_helper()->StartPasskeyAssertion(kFakeRequestId,
+                                              passkey.credential_id(),
+                                              /*did_complete_uv=*/false);
+
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kGetResolvedGpm), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram,
+      static_cast<int>(kGetResolvedGpm), 1);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventModalHistogram, 0);
+}
+
+// Tests that ScriptMessageReceived routes cleanupRequest to request cleanup
+// without logging kCancelRequested, while cancelRequest logs kCancelRequested
+// to both the base histogram and the matching mediation variant.
+TEST_F(PasskeyTabHelperTest,
+       ScriptMessageCleanupRequestDoesNotLogCancelRequested) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      {kIOSPasskeyModalLoginWithShim, kIOSPasskeyConditionalLoginWithShim}, {});
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+  AddValidPasskey();
+
+  AssertionRequestParams params = BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId);
+  passkey_tab_helper()->HandleGetRequestedEvent(std::move(params));
+  ASSERT_TRUE(passkey_tab_helper()
+                  ->ShouldPerformUserVerification(kFakeRequestId)
+                  .has_value());
+
+  base::HistogramTester histogram_tester;
+  base::DictValue cleanup_body;
+  cleanup_body.Set("event", "cleanupRequest");
+  cleanup_body.Set("frameId", web::kMainFakeFrameId);
+  cleanup_body.Set("requestId", kFakeRequestId);
+  cleanup_body.Set("isConditional", true);
+  DispatchScriptMessage(std::move(cleanup_body));
+
+  // Pending request should be cleaned up without logging kCancelRequested.
+  EXPECT_FALSE(passkey_tab_helper()
+                   ->ShouldPerformUserVerification(kFakeRequestId)
+                   .has_value());
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventHistogram, 0);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventModalHistogram, 0);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram, 0);
+
+  // Now dispatch a real cancelRequest (from AbortSignal) with isConditional.
+  base::DictValue cancel_body;
+  cancel_body.Set("event", "cancelRequest");
+  cancel_body.Set("frameId", web::kMainFakeFrameId);
+  cancel_body.Set("requestId", "other_request_id");
+  cancel_body.Set("isConditional", true);
+  DispatchScriptMessage(std::move(cancel_body));
+
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventHistogram,
+      static_cast<int>(kCancelRequested), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram,
+      static_cast<int>(kCancelRequested), 1);
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventModalHistogram, 0);
+}
+
+// Tests that ScriptMessageReceived logs mediation-less Signal API events only
+// to the base histogram and passthrough log*Request events to the matching
+// mediation variant.
+TEST_F(PasskeyTabHelperTest, ScriptMessageLogsMediationVariantsCorrectly) {
+  base::HistogramTester histogram_tester;
+
+  base::DictValue modal_get_body;
+  modal_get_body.Set("event", "logGetRequest");
+  modal_get_body.Set("isConditional", false);
+  DispatchScriptMessage(std::move(modal_get_body));
+
+  base::DictValue conditional_create_body;
+  conditional_create_body.Set("event", "logCreateRequest");
+  conditional_create_body.Set("isConditional", true);
+  DispatchScriptMessage(std::move(conditional_create_body));
+
+  base::DictValue signal_body;
+  signal_body.Set("event", "signalUnknownCredential");
+  DispatchScriptMessage(std::move(signal_body));
+
+  histogram_tester.ExpectTotalCount(
+      kWebAuthenticationIOSContentAreaEventHistogram, 3);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventModalHistogram,
+      static_cast<int>(kGetRequested), 1);
+  histogram_tester.ExpectUniqueSample(
+      kWebAuthenticationIOSContentAreaEventConditionalHistogram,
+      static_cast<int>(kCreateRequested), 1);
+}
+
+// Tests that a passkey assertion request defers to the renderer when the page
+// has a TLS certificate error.
+TEST_F(PasskeyTabHelperTest, HandleGetRequestedEventDefersOnCertError) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+
+  passkey_tab_helper()->HandleGetRequestedEvent(BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId));
+
+  EXPECT_FALSE(client_->DidShowSuggestionBottomSheet());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that a passkey registration request defers to the renderer when the
+// page has a TLS certificate error.
+TEST_F(PasskeyTabHelperTest, HandleCreateRequestedEventDefersOnCertError) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+  SetUpIOSPasswordManagerDriver();
+
+  passkey_tab_helper()->HandleCreateRequestedEvent(
+      BuildRegistrationRequestParams({}));
+
+  EXPECT_FALSE(client_->DidShowCreationBottomSheet());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that `HandleSignalUnknownCredentialEvent` ignores requests when the
+// page has a TLS certificate error.
+TEST_F(PasskeyTabHelperTest,
+       HandleSignalUnknownCredentialEventIgnoresCertError) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+
+  sync_pb::WebauthnCredentialSpecifics passkey = GetTestPasskey(kCredentialId);
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->AddNewPasskeyForTesting(passkey);
+
+  SignalUnknownCredentialParams params{kRpId, AsByteVector(kCredentialId)};
+  passkey_tab_helper()->HandleSignalUnknownCredentialEvent(
+      url::Origin::Create(GURL(kOriginURL)), std::move(params));
+
+  EXPECT_FALSE(GetPasskey(kCredentialId).hidden());
+}
+
+// Tests that `HandleSignalCurrentUserDetailsEvent` ignores requests when the
+// page has a TLS certificate error.
+TEST_F(PasskeyTabHelperTest,
+       HandleSignalCurrentUserDetailsEventIgnoresCertError) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+
+  sync_pb::WebauthnCredentialSpecifics passkey = GetTestPasskey(kCredentialId);
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->AddNewPasskeyForTesting(passkey);
+
+  const std::vector<uint8_t> user_id(passkey.user_id().begin(),
+                                     passkey.user_id().end());
+  SignalCurrentUserDetailsParams params{kRpId, user_id, "newname@example.com",
+                                        "New Display Name"};
+  passkey_tab_helper()->HandleSignalCurrentUserDetailsEvent(
+      url::Origin::Create(GURL(kOriginURL)), std::move(params));
+
+  sync_pb::WebauthnCredentialSpecifics unchanged_passkey =
+      GetPasskey(kCredentialId);
+  EXPECT_NE(unchanged_passkey.user_name(), "newname@example.com");
+  EXPECT_NE(unchanged_passkey.user_display_name(), "New Display Name");
+}
+
+// Tests that `HandleSignalAllAcceptedCredentialsEvent` ignores requests when
+// the page has a TLS certificate error.
+TEST_F(PasskeyTabHelperTest,
+       HandleSignalAllAcceptedCredentialsEventIgnoresCertError) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+
+  sync_pb::WebauthnCredentialSpecifics passkey = GetTestPasskey(kCredentialId);
+  static_cast<TestPasskeyModel*>(passkey_model_.get())
+      ->AddNewPasskeyForTesting(passkey);
+
+  const std::vector<uint8_t> user_id(passkey.user_id().begin(),
+                                     passkey.user_id().end());
+  SignalAllAcceptedCredentialsParams params{kRpId, user_id, {}};
+  passkey_tab_helper()->HandleSignalAllAcceptedCredentialsEvent(
+      url::Origin::Create(GURL(kOriginURL)), std::move(params));
+
+  EXPECT_FALSE(GetPasskey(kCredentialId).hidden());
+}
+
+// Tests that a passkey assertion request defers to the renderer when the
+// visible navigation item has `SECURITY_STYLE_UNKNOWN`.
+TEST_F(PasskeyTabHelperTest,
+       HandleGetRequestedEventDefersOnUnknownSecurityStyle) {
+  SetUpWebFramesManagerAndWebFrame(GURL(kOriginURL));
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+
+  web::NavigationItem* item =
+      fake_web_state_.GetNavigationManager()->GetVisibleItem();
+  ASSERT_TRUE(item);
+  item->GetSSL().security_style = web::SECURITY_STYLE_UNKNOWN;
+
+  passkey_tab_helper()->HandleGetRequestedEvent(BuildTestAssertionRequestParams(
+      /*allow_credentials=*/{}, device::UserVerificationRequirement::kPreferred,
+      kFakeRequestId, web::kMainFakeFrameId, kMainRemoteFrameId));
+
+  EXPECT_FALSE(client_->DidShowSuggestionBottomSheet());
+  EXPECT_NE(GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that non-cryptographic `http://localhost` is allowed to make WebAuthn
+// requests.
+TEST_F(PasskeyTabHelperTest, LocalhostHttpAllowed) {
+  const GURL http_localhost_url("http://localhost:8080");
+  SetUpWebFramesManagerAndWebFrame(http_localhost_url);
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+
+  IOSPasskeyClient::RequestInfo request_info(
+      web::kMainFakeFrameId, kFakeRequestId,
+      autofill::RemoteFrameToken(
+          *autofill::DeserializeJavaScriptFrameId(kMainRemoteFrameId)));
+  PasskeyRequestParams request_params(
+      std::move(request_info), device::PublicKeyCredentialRpEntity("localhost"),
+      /*challenge=*/{}, device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kModal, PasskeyExtensionData());
+  passkey_tab_helper()->HandleGetRequestedEvent(AssertionRequestParams(
+      std::move(request_params), /*allow_credentials=*/{}));
+  EXPECT_TRUE(client_->DidShowSuggestionBottomSheet());
+}
+
+// Tests that `https://localhost` is allowed even with a self-signed certificate
+// error.
+TEST_F(PasskeyTabHelperTest, LocalhostHttpsAllowedWithCertError) {
+  const GURL https_localhost_url("https://localhost:8443");
+  SetUpWebFramesManagerAndWebFrame(https_localhost_url);
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+  SetUpIOSPasswordManagerDriver();
+  SetUpChildFrameRegistrarAndRegisterFrame(web::kMainFakeFrameId,
+                                           kMainRemoteFrameId);
+
+  IOSPasskeyClient::RequestInfo request_info(
+      web::kMainFakeFrameId, kFakeRequestId,
+      autofill::RemoteFrameToken(
+          *autofill::DeserializeJavaScriptFrameId(kMainRemoteFrameId)));
+  PasskeyRequestParams request_params(
+      std::move(request_info), device::PublicKeyCredentialRpEntity("localhost"),
+      /*challenge=*/{}, device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kModal, PasskeyExtensionData());
+  passkey_tab_helper()->HandleGetRequestedEvent(AssertionRequestParams(
+      std::move(request_params), /*allow_credentials=*/{}));
+  EXPECT_TRUE(client_->DidShowSuggestionBottomSheet());
+}
+
+// Tests that a localhost iframe embedded in a top-level page with a TLS
+// certificate error defers to the renderer.
+TEST_F(PasskeyTabHelperTest, LocalhostIframeInsideBrokenCertTopLevelDefers) {
+  SetUpNavigationStateForWebState(&fake_web_state_, GURL(kOriginURL));
+  SetCertError(net::CERT_STATUS_AUTHORITY_INVALID);
+  web::ContentWorld passkey_world =
+      PasskeyJavaScriptFeature::GetInstance()->GetSupportedContentWorld();
+  auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+
+  auto main_frame = web::FakeWebFrame::Create(
+      web::kMainFakeFrameId, /*is_main_frame=*/true, GURL(kOriginURL));
+  main_frame->set_browser_state(&fake_browser_state_);
+  frames_manager->AddWebFrame(std::move(main_frame));
+
+  auto sub_frame =
+      web::FakeWebFrame::Create(web::kChildFakeFrameId, /*is_main_frame=*/false,
+                                GURL("http://localhost:8080"));
+  sub_frame->set_browser_state(&fake_browser_state_);
+  web::FakeWebFrame* sub_frame_ptr = sub_frame.get();
+  frames_manager->AddWebFrame(std::move(sub_frame));
+
+  fake_web_state_.SetWebFramesManager(passkey_world, std::move(frames_manager));
+  SetUpIOSPasswordManagerDriver();
+
+  IOSPasskeyClient::RequestInfo request_info(web::kChildFakeFrameId,
+                                             kFakeRequestId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), device::PublicKeyCredentialRpEntity("localhost"),
+      /*challenge=*/{}, device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kModal, PasskeyExtensionData());
+  passkey_tab_helper()->HandleCreateRequestedEvent(RegistrationRequestParams(
+      std::move(request_params), device::PublicKeyCredentialUserEntity(), {}));
+
+  EXPECT_FALSE(client_->DidShowCreationBottomSheet());
+  EXPECT_NE(sub_frame_ptr->GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that a localhost iframe embedded in a disallowed top-level IP origin
+// (`http://127.0.0.1`) defers to the renderer.
+TEST_F(PasskeyTabHelperTest, LocalhostIframeInsideDisallowedTopLevelDefers) {
+  const GURL top_level_ip_url("http://127.0.0.1:8080");
+  SetUpNavigationStateForWebState(&fake_web_state_, top_level_ip_url);
+  web::ContentWorld passkey_world =
+      PasskeyJavaScriptFeature::GetInstance()->GetSupportedContentWorld();
+  auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+
+  auto main_frame = web::FakeWebFrame::Create(
+      web::kMainFakeFrameId, /*is_main_frame=*/true, top_level_ip_url);
+  main_frame->set_browser_state(&fake_browser_state_);
+  frames_manager->AddWebFrame(std::move(main_frame));
+
+  auto sub_frame =
+      web::FakeWebFrame::Create(web::kChildFakeFrameId, /*is_main_frame=*/false,
+                                GURL("http://localhost:8080"));
+  sub_frame->set_browser_state(&fake_browser_state_);
+  web::FakeWebFrame* sub_frame_ptr = sub_frame.get();
+  frames_manager->AddWebFrame(std::move(sub_frame));
+
+  fake_web_state_.SetWebFramesManager(passkey_world, std::move(frames_manager));
+  SetUpIOSPasswordManagerDriver();
+
+  IOSPasskeyClient::RequestInfo request_info(web::kChildFakeFrameId,
+                                             kFakeRequestId);
+  PasskeyRequestParams request_params(
+      std::move(request_info), device::PublicKeyCredentialRpEntity("localhost"),
+      /*challenge=*/{}, device::UserVerificationRequirement::kPreferred,
+      PasskeyRequestParams::RequestType::kModal, PasskeyExtensionData());
+  passkey_tab_helper()->HandleCreateRequestedEvent(RegistrationRequestParams(
+      std::move(request_params), device::PublicKeyCredentialUserEntity(), {}));
+
+  EXPECT_FALSE(client_->DidShowCreationBottomSheet());
+  EXPECT_NE(sub_frame_ptr->GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that a subframe request defers to the renderer when the main frame has
+// an opaque security origin, even if the WebState's committed URL is valid
+// HTTPS.
+TEST_F(PasskeyTabHelperTest, SubframeInsideOpaqueMainFrameDefers) {
+  SetUpNavigationStateForWebState(&fake_web_state_, GURL(kOriginURL));
+  web::ContentWorld passkey_world =
+      PasskeyJavaScriptFeature::GetInstance()->GetSupportedContentWorld();
+  auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+
+  auto main_frame = web::FakeWebFrame::Create(
+      web::kMainFakeFrameId, /*is_main_frame=*/true, url::Origin());
+  main_frame->set_browser_state(&fake_browser_state_);
+  frames_manager->AddWebFrame(std::move(main_frame));
+
+  auto sub_frame = web::FakeWebFrame::Create(
+      web::kChildFakeFrameId, /*is_main_frame=*/false, GURL(kOriginURL));
+  sub_frame->set_browser_state(&fake_browser_state_);
+  web::FakeWebFrame* sub_frame_ptr = sub_frame.get();
+  frames_manager->AddWebFrame(std::move(sub_frame));
+
+  fake_web_state_.SetWebFramesManager(passkey_world, std::move(frames_manager));
+
+  passkey_tab_helper()->HandleCreateRequestedEvent(
+      BuildRegistrationRequestParams(
+          /*exclude_credentials=*/{},
+          device::UserVerificationRequirement::kPreferred, kFakeRequestId,
+          web::kChildFakeFrameId));
+
+  EXPECT_FALSE(client_->DidShowCreationBottomSheet());
+  EXPECT_NE(sub_frame_ptr->GetLastJavaScriptCall().find(kDeferToRendererJsCall),
+            std::u16string::npos);
+}
+
+// Tests that `HandleSignalUnknownCredentialEvent` ignores requests when no main
+// frame is available, even if the WebState's committed URL is valid HTTPS.
+TEST_F(PasskeyTabHelperTest,
+       HandleSignalUnknownCredentialEventIgnoresMissingMainFrame) {
+  SetUpNavigationStateForWebState(&fake_web_state_, GURL(kOriginURL));
+  SetUpWebFramesManagerWithoutFrame();
+
+  passkey_model_->AddNewPasskeyForTesting(GetTestPasskey(kCredentialId));
+
+  SignalUnknownCredentialParams params{kRpId, AsByteVector(kCredentialId)};
+  passkey_tab_helper()->HandleSignalUnknownCredentialEvent(
+      url::Origin::Create(GURL(kOriginURL)), std::move(params));
+
+  EXPECT_FALSE(GetPasskey(kCredentialId).hidden());
 }
 
 }  // namespace webauthn

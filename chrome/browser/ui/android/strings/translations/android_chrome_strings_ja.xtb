@@ -59,6 +59,7 @@
 <translation id="1183189057400844278">Google アカウントのパスワードを常に使用できるようにするには、本人確認を行ってください</translation>
 <translation id="1187810343066461819">この車のブックマーク、履歴、その他の設定も削除する</translation>
 <translation id="1191987227666124897">オプトアウト リクエスト</translation>
+<translation id="119220636935771414">アクティブでないタブ、他のデバイスのグループ</translation>
 <translation id="1193729455103054076">安全なパスワードを使用しますか？</translation>
 <translation id="11947597112837849">メールアドレス</translation>
 <translation id="1197267115302279827">ブックマークを移動</translation>
@@ -115,6 +116,7 @@
 Chrome を使いやすくするためにデータを使用するその他の設定については、<ph name="BEGIN_LINK2" />Google サービス<ph name="END_LINK2" />をご覧ください。</translation>
 <translation id="1407069428457324124">ダークモード</translation>
 <translation id="1407135791313364759">すべて開く</translation>
+<translation id="1408135466133328510">デフォルトのズーム、字幕</translation>
 <translation id="1409879593029778104"><ph name="FILE_NAME" /> は既に存在しているためダウンロードできませんでした。</translation>
 <translation id="1413446866325418126">Google アカウントにデータを保存する</translation>
 <translation id="1414919006379339073">現在のウィンドウを閉じる</translation>
@@ -144,13 +146,13 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="1515901671075971249">タブ ナビゲーションのショートカット</translation>
 <translation id="1516966594427080024">新しいウィンドウをシークレット モードで開く</translation>
 <translation id="152204906462707884">閲覧履歴をすばやく削除し、プライバシーをより細かく管理できます</translation>
+<translation id="1531038290222364269">タブを表示</translation>
 <translation id="153446405401665083">Chrome の新しいバージョンをご利用いただけます</translation>
 <translation id="1537160738459068682">デベロッパー ツールの要素を開く</translation>
 <translation id="1540012742443808215">現在アドレスバーは上部にあります</translation>
 <translation id="1543035591122163372">ログインすると、<ph name="DEVICE_TYPE" /> で保存したパスワードなどを使用できます</translation>
 <translation id="1544084554881119930">お支払い方法と住所は暗号化されません。また、Chrome の閲覧履歴は同期されません。
 パスフレーズを知っているユーザーだけが暗号化されたデータを見ることができます。パスフレーズは Google には送信されず、保存されることもありません。パスフレーズを忘れた場合や、この設定を変更する場合は、<ph name="BEGIN_LINK" />アカウントの Chrome データを消去<ph name="END_LINK" />してください。</translation>
-<translation id="1544826120773021464">Google アカウントを管理するには、[アカウントを管理] をタップします。</translation>
 <translation id="1549000191223877751">他のウィンドウに移動</translation>
 <translation id="1553358976309200471">Chrome を更新</translation>
 <translation id="1554352084785952638">「<ph name="SEARCH_TERMS" />」を <ph name="SEARCH_ENGINE" /></translation>
@@ -167,18 +169,20 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="1600756129506222718"><ph name="TAB_TITLE" />、共有タブ</translation>
 <translation id="1601378265092360672">閲覧データには、閲覧履歴、Cookie やその他のサイトデータ、キャッシュされた画像とファイル、開いているタブが含まれます</translation>
 <translation id="160275202205869636">オンにすると、Google アカウントのデータが使用、保存されます。オフにすると、データはこのデバイスのみに保存されます。</translation>
-<translation id="160403827062749147">世界で最も安全なブラウザ、Google Chrome へようこそ</translation>
+<translation id="1620510694547887537">カメラ</translation>
 <translation id="1628019612362412531">{NUM_SELECTED,plural, =1{選択された 1 件のアイテムを削除します}other{選択された # 件のアイテムを削除します}}</translation>
 <translation id="1639239467298939599">読み込んでいます</translation>
 <translation id="1641113438599504367">セーフ ブラウジング</translation>
 <translation id="164269334534774161">このページの <ph name="CREATION_TIME" /> のオフライン コピーを表示しています</translation>
 <translation id="1644574205037202324">履歴</translation>
 <translation id="1645262572857218659"><ph name="IDENTITY_PROVIDER_ETLD_PLUS_ONE" /> でログイン</translation>
+<translation id="1649481188309591322">写真を撮影して Gemini と共有するには、Chrome にカメラの使用を許可する必要があります。これは [<ph name="BEGIN_LINK" />設定<ph name="END_LINK" />] でも管理できます。</translation>
 <translation id="1650979352027263879">デザインの設定を削除しました</translation>
 <translation id="1671236975893690980">ダウンロードを待機しています...</translation>
 <translation id="1672586136351118594">次回から表示しない</translation>
 <translation id="1683774088349393383">。その後 <ph name="MONTHS_ARCHIVED" /> か月後に閉じられます</translation>
 <translation id="1689333818294560261">ニックネーム</translation>
+<translation id="1692712537475336402">閲覧データ、安全チェック</translation>
 <translation id="1696555181932908973"><ph name="SITE_ETLD_PLUS_ONE" /> で続行するには、別の方法をお試しください。</translation>
 <translation id="1702543251015153180">ダークモードの設定を変更しますか？</translation>
 <translation id="1702907158640575240">管理対象ブラウザ</translation>
@@ -198,7 +202,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="1779766957982586368">ウィンドウを閉じる</translation>
 <translation id="1780023393214832643">パスワードを <ph name="USERNAME" /> に保存しました</translation>
 <translation id="1789543093145556097">常に非表示</translation>
-<translation id="1791662854739702043">インストール先</translation>
 <translation id="1792959175193046959">デフォルトのダウンロード保存先はいつでも変更できます</translation>
 <translation id="1796666869097395659">後で戻るにはタブを最小化します</translation>
 <translation id="1799920918471566157">Chrome のおすすめの使い方</translation>
@@ -212,6 +215,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="1820408774134375111">ログインのボトムシート</translation>
 <translation id="1824902652744048041">[閲覧履歴データの削除] をタップ</translation>
 <translation id="1829244130665387512">ページ内検索</translation>
+<translation id="1831587114257679402">安全性を追求した設計で、安心してブラウジング</translation>
 <translation id="1832459821645506983">ON にする</translation>
 <translation id="1845958458910716240">データ保護のため、最近アクセスしていないサイトから権限を自動的に削除します</translation>
 <translation id="1851551847729706116"><ph name="TAB_NAME" /> をこのタブに共有しています</translation>
@@ -283,6 +287,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2122601567107267586">アプリを開けませんでした</translation>
 <translation id="2128579426409352593"><ph name="TAB_TITLE" />、複数選択された固定の共有タブ</translation>
 <translation id="213279576345780926"><ph name="TAB_TITLE" /> を閉じました</translation>
+<translation id="2133857665503360653"><ph name="FILE_NAME" /> を再試行</translation>
 <translation id="2138283760993967204">管理アイコン</translation>
 <translation id="2138632817776076519"><ph name="TAB_TITLE" />、選択された録画中のタブ</translation>
 <translation id="2141396931810938595">使用状況を基に決定</translation>
@@ -292,6 +297,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2158475082070321257">選択箇所へのリンクをコピー</translation>
 <translation id="2163089732491971196">Google アカウントで Chrome のデータを使用、保存するには、パスフレーズを入力してください</translation>
 <translation id="2164015935042801524">ここを右クリックするとタブを縦方向に表示できます</translation>
+<translation id="216428714472334158">ツールバーから Gemini に何でも相談できます</translation>
 <translation id="2166228530126694506">バージョン <ph name="VERSION_NUMBER" /></translation>
 <translation id="2172688499998841696">画像の説明をオフにしました</translation>
 <translation id="2172905120685242547">ウィンドウを閉じますか？</translation>
@@ -386,6 +392,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2496180316473517155">閲覧履歴</translation>
 <translation id="250020030759455918">Chrome での <ph name="SITE_NAME" /> のログイン ステータス、閲覧データ、サイトデータが表示されます。</translation>
 <translation id="2501278716633472235">戻る</translation>
+<translation id="2505742559092758182">{COUNT,plural, =1{# 件のダウンロードが進行中です}other{# 件のダウンロードが進行中です}}</translation>
 <translation id="2510106555128151389">「<ph name="WEBAPK_NAME" />」をインストールしています...</translation>
 <translation id="2512234228327349533">購入オプションを検索</translation>
 <translation id="2513403576141822879">プライバシー、セキュリティ、データ収集に関連するその他の設定については、<ph name="BEGIN_LINK" />同期と Google サービス<ph name="END_LINK" />をご覧ください</translation>
@@ -415,7 +422,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2577981599306533385"><ph name="MEMBER_FULL_NAME" />（<ph name="EMAIL" />）さんは直ちに「<ph name="GROUP_NAME" />」タブグループにアクセスできなくなり、Google サービスであなたとやり取りできなくなります。</translation>
 <translation id="2581165646603367611">Chrome で重要度が低いと判断されるサイトの Cookie やキャッシュなどのデータを削除します。</translation>
 <translation id="2587052924345400782">新しいバージョンをご利用いただけます</translation>
-<translation id="2593272815202181319">等幅</translation>
 <translation id="2604138917550693049">Google レンズで画像を検索</translation>
 <translation id="2604446170045642109">このサイトのダークモードを設定でオフにできます。</translation>
 <translation id="2605017215201958293">AI でこのページを読み上げます</translation>
@@ -449,13 +455,13 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2762000892062317888">たった今</translation>
 <translation id="276378135349383280">下部のツールバーに Gemini を表示</translation>
 <translation id="276969039800130567"><ph name="USER_EMAIL_ADDRESS" /> としてログインしています。</translation>
+<translation id="2770082596325051055"><ph name="FILE_NAME" /> を一時停止</translation>
 <translation id="2777555524387840389">残り <ph name="SECONDS" /> 秒</translation>
 <translation id="2779651927720337254">失敗</translation>
 <translation id="2781151931089541271">残り 1 秒</translation>
 <translation id="2789486458103222910">OK</translation>
 <translation id="2791129728587938169">{NUM_PASSWORDS,plural, =1{改善できる使い回しのパスワードが 1 個あります}other{改善できる使い回しのパスワードが # 個あります}}</translation>
 <translation id="2794551654724114396">Chrome を最大限に活用するためのヒントを受け取るには、通知をオンにしてください</translation>
-<translation id="2798977804328097977">複数のデバイスでシームレスに作業を引き継げる</translation>
 <translation id="2805210243313393104">すべてのデバイスで同じブックマークやその他の設定を使用できます</translation>
 <translation id="2820047235535485532">Google アカウント（<ph name="ACCOUNT_EMAIL" />）に保存するデータを選択できます。\nこれらのデータは、ブックマーク、リーディング リスト、パスワード マネージャーで表示、管理することもできます。</translation>
 <translation id="2826576843404243001">サイトで安全な接続がサポートされていない場合は、サイトにアクセスする前に警告が表示されます。高度な保護機能が有効になっているため、この設定は変更できません。</translation>
@@ -491,6 +497,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2909615210195135082">Google 通知プラットフォーム</translation>
 <translation id="2912247081180973411">ウィンドウを閉じる</translation>
 <translation id="2912345083818861431">画面ロックを使用して、開いているシークレット タブを表示します</translation>
+<translation id="2916900049900975670"><ph name="FIRST_PART" />、<ph name="SECOND_PART" /></translation>
 <translation id="2918484639460781603">設定に移動</translation>
 <translation id="2920713489113095380"><ph name="TAB_TITLE" />、ミュート中のタブ</translation>
 <translation id="2923908459366352541">名前が無効です</translation>
@@ -508,7 +515,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="2977350910003566746">最終閲覧日で並べ替え</translation>
 <translation id="297771753501244313">最後に開いた日付で並べ替え</translation>
 <translation id="2979639724566107830">新しいウィンドウで開く</translation>
-<translation id="2980545254049127870">メッセージ、ドキュメント、他のアプリから簡単にリンクを開ける</translation>
 <translation id="2983398917942897288">非アクティブ（<ph name="ITEM_COUNT" />）</translation>
 <translation id="2983835398644161987">ピクチャー イン ピクチャーを終了</translation>
 <translation id="2984978667043170458">Google 検索に周辺のテキストを含める</translation>
@@ -574,6 +580,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="3232754137068452469">ウェブアプリ</translation>
 <translation id="3236059992281584593">残り 1 分</translation>
 <translation id="3237087289225714896">標準プリロード:</translation>
+<translation id="3242123554343253302">Chrome プロファイルを追加</translation>
 <translation id="3243650379537999343">描画</translation>
 <translation id="3244271242291266297">MM</translation>
 <translation id="3245429137663807393">Chrome の使用状況レポートを送信する場合は、アクセスした URL がこのレポートに含められます</translation>
@@ -583,7 +590,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="3265093782546847662"><ph name="DOMAIN" /> のすべてのページ</translation>
 <translation id="3268048651973962414">上にドラッグすると検索結果を確認できます</translation>
 <translation id="3268205181992599708">音声を使用するにはマイクを有効にしてください</translation>
-<translation id="3269093882174072735">画像を読み込む</translation>
 <translation id="3280562213547448728">音声検索</translation>
 <translation id="3282801380074962248">セクションを展開</translation>
 <translation id="3285065882678541460">{TAB_COUNT,plural, =1{<ph name="TAB_GROUPS_PART" />、<ph name="TAB_COUNT_ONE" /> 個のタブ}other{<ph name="TAB_GROUPS_PART" />、<ph name="TAB_COUNT_MANY" /> 個のタブ}}</translation>
@@ -697,6 +703,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="3740290940447881599">このサイトを信頼できるかどうかをご確認ください</translation>
 <translation id="3740525748616366977">音声検索はこのデバイスではご利用いただけません</translation>
 <translation id="3749289110408117711">ファイル名</translation>
+<translation id="3751708358601675711">価格トラッキングを編集</translation>
 <translation id="3756823472711156529">グループを復元</translation>
 <translation id="3759306015475526475">使用状況とクラッシュに関するデータの設定を管理する</translation>
 <translation id="3763110477555836428">このカードでご購入手続きを行う際に仮想カード番号が入力され、実際のカード情報が保護されます。管理は Google ウォレットで行います。<ph name="BEGIN_LINK1" />仮想カードの詳細<ph name="END_LINK1" /></translation>
@@ -709,11 +716,11 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="3791957072666773229">{TAB_COUNT,plural, =1{1 個のタブ}other{# 個のタブ}}</translation>
 <translation id="3792938779249970121">アカウントの選択</translation>
 <translation id="3795154175078851242">リンク付きで画像をコピー</translation>
+<translation id="3795436270513738622">分割ビューでリンクを開く</translation>
 <translation id="3807999512799921804"><ph name="TAB_TITLE" />、選択された音声ありの固定のシークレット タブ</translation>
 <translation id="3810973564298564668">管理</translation>
 <translation id="3819178904835489326"><ph name="NUMBER_OF_DOWNLOADS" /> 件のダウンロードを削除しました</translation>
 <translation id="3823019343150397277">IBAN</translation>
-<translation id="3824259034819781947">ファイルを添付</translation>
 <translation id="38243391581572867">このアカウントではレンズをご利用いただけません。</translation>
 <translation id="38258275871320156">小さなウィンドウでのみ使用できます</translation>
 <translation id="3826529618131025925">ヒントの通知のオプトイン メッセージに関するヘルプとガイダンスのボトムシート</translation>
@@ -738,7 +745,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="3908347685661140825"><ph name="TAB_TITLE" />、選択されたミュート中のタブ</translation>
 <translation id="3911609878849982353">降順で並べ替え</translation>
 <translation id="3924911262913579434"><ph name="SAFE_BROWSING_MODE" />: オン</translation>
-<translation id="3927692899758076493">Sans Serif</translation>
 <translation id="3931947361983910192">過去 4 週間</translation>
 <translation id="393697183122708255">有効な音声検索がありません</translation>
 <translation id="3941718885865495207">Chrome Finds のオプトイン メッセージのボトムシート</translation>
@@ -763,6 +769,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4024768890073681126">お使いのブラウザは保護者によって管理されています</translation>
 <translation id="4027569221211770437">「<ph name="FOLDER_TITLE" />」フォルダ</translation>
 <translation id="4034817413553209278">{HOURS,plural, =1{# 時間}other{# 時間}}</translation>
+<translation id="4035877632587724847">許可しない</translation>
 <translation id="4042941173059740150">引き続き <ph name="IDENTITY_PROVIDER_ETLD_PLUS_ONE" /> を使用して <ph name="SITE_ETLD_PLUS_ONE" /> を利用</translation>
 <translation id="4044708993631234325">ボトムシート</translation>
 <translation id="4045441967987592849">再度開く</translation>
@@ -772,7 +779,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4052419222954753986">{NUMBER_OF_TABS,plural, =1{新しいアクティビティがある共有タブグループの <ph name="TABS_COUNT_ONE" /> 個の標準のタブ}other{新しいアクティビティがある共有タブグループの <ph name="TABS_COUNT_MANY" /> 個の標準のタブ}}</translation>
 <translation id="405365679581583349">Google Play 開発者サービスの更新</translation>
 <translation id="405399507749852140">値下げしたサイトがある場合に通知します</translation>
-<translation id="4056223980640387499">セピア</translation>
 <translation id="4062305924942672200">法的情報</translation>
 <translation id="4072805772816336153">しばらくしてからもう一度お試しください</translation>
 <translation id="4084682180776658562">ブックマーク</translation>
@@ -781,7 +787,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4095146165863963773">アプリデータを削除しますか？</translation>
 <translation id="4095483462103784441">新しいタブグループを作成</translation>
 <translation id="4098552968111329864">Chrome での作業を保護するため、ユーザーが Chrome にログインしているとき、組織は特定の情報を表示または管理できます</translation>
-<translation id="4105527135143631701">Google パスワード マネージャーの更新メッセージが表示されました</translation>
 <translation id="4107207375883769436">組織で必要に応じて仕事用プロファイルの閲覧データ（閲覧履歴やパスワードなど）を確認、管理する場合があります</translation>
 <translation id="4112868928070921050">Google Workspace と検索サービスの接続に関する同意</translation>
 <translation id="4113030288477039509">管理者により管理されています</translation>
@@ -789,15 +794,14 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4121654769234887259">このパスワードを覚えておく必要はありません。パスワードは、<ph name="USERNAME" /> の Google パスワード マネージャーに保存されます。</translation>
 <translation id="4128312955780560730">シークレット タブをロックする</translation>
 <translation id="4132137475637520539">リンクを使って他のユーザーが参加できるようにする</translation>
+<translation id="4132969033912447558"><ph name="FILE_NAME" /> を再開</translation>
 <translation id="4136632885151622181"><ph name="TAB_TITLE" />、複数選択された録画中の固定のタブ</translation>
 <translation id="4137746084635924146">現在のデバイスの言語</translation>
 <translation id="414128724510021958">PC 版サイトをデフォルトでリクエスト</translation>
 <translation id="4150837143272125910">アップデートがダウンロードされました</translation>
 <translation id="4150903149492129817">より便利になった Chrome の新しいデザインをお試しください</translation>
 <translation id="4162867837470729563">共有オプションのリストが画面全体に表示されています。</translation>
-<translation id="4164642020717536140">高速で安全なウェブ ブラウジング</translation>
 <translation id="4165077084524712774">その他のツール</translation>
-<translation id="4169156312706405526">ドライブからファイルを添付</translation>
 <translation id="4170577491341606575">データを取得しています\u2026</translation>
 <translation id="4172051516777682613">常に表示</translation>
 <translation id="4176838562184310003">Chrome が正常にシャットダウンしませんでした。開いていたウィンドウとタブを復元できる場合があります。復元時に一部のウィンドウが最小化されることがあります。</translation>
@@ -853,6 +857,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4326079409704643112">Google アカウントで Chrome のデータを使用、保存するには、本人確認を行ってください</translation>
 <translation id="4335835283689002019">セーフ ブラウジングはオフになっています</translation>
 <translation id="4343250402091037179">特定のサイトや Chrome のセクションを検索するには、アドレスバーにそれらのショートカットを入力して、設定したキーボード ショートカットを押します。</translation>
+<translation id="4349691813584114052">タブを再度開けません</translation>
 <translation id="4351244548802238354">ダイアログを閉じる</translation>
 <translation id="4352287748243729941"><ph name="PROVIDER" /> のパスワードを使用しますか？</translation>
 <translation id="4355272626458588338">重要なページは、ブックマークに追加しておくとすぐにアクセスできます</translation>
@@ -864,7 +869,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4374192654218566997">\n\nこのデバイスから次のデータも削除できます。</translation>
 <translation id="4378154925671717803">電話</translation>
 <translation id="4380055775103003110">問題が解消しない場合は、<ph name="SITE_ETLD_PLUS_ONE" /> で続行するための別の方法をお試しください。</translation>
-<translation id="4381351546374507910">ログインすると、すべてのデバイスで同じブックマーク、パスワード、自動入力情報を使用できます。</translation>
 <translation id="4384468725000734951">検索に Sogou を使用します</translation>
 <translation id="4387647248986092471">車のプロフィールのロックを作成</translation>
 <translation id="4387817230000841154">ダウンロードを開く</translation>
@@ -893,7 +897,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4460861538906892109">{ITEMS_COUNT,plural, =1{1 件のブックマーク}other{# 件のブックマーク}}</translation>
 <translation id="4464892890754749268">ワンタップで閲覧履歴を削除できます</translation>
 <translation id="4478161224666880173">このサイトでは <ph name="IDENTITY_PROVIDER_ETLD_PLUS_ONE" /> アカウントを使用できます。続行するには、<ph name="IDENTITY_PROVIDER_ETLD_PLUS_ONE" /> にログインしてください。</translation>
-<translation id="4479972344484327217">Chrome 用の <ph name="MODULE" /> をインストールしています…</translation>
 <translation id="4487967297491345095">Chrome のすべてのアプリデータを完全に削除します。削除されるデータには、すべてのファイル、設定、アカウント、データベースなどが含まれます。</translation>
 <translation id="4494806687727322324">パスワードの保存は管理者によって有効にされています</translation>
 <translation id="4508528996305412043">フィードカード メニューが開いています</translation>
@@ -922,7 +925,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4592634244097223647">Google でこの画像について質問する</translation>
 <translation id="4594952190837476234">このオフライン ページは <ph name="CREATION_TIME" /> 時点のものであり、オンライン版とは異なる可能性があります。</translation>
 <translation id="4595237294768457124">新しいタブページを開く</translation>
-<translation id="4595276580892809760">ギャラリーの画像を添付</translation>
 <translation id="4595805675102978678">Google アカウントのエラー</translation>
 <translation id="4599585406846903742">1 ページ表示</translation>
 <translation id="4601095002996233687">不審なダウンロードを詳しくスキャンします。</translation>
@@ -933,6 +935,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4628972300801601502">360° 立体画像</translation>
 <translation id="4634124774493850572">パスワードを使用</translation>
 <translation id="463471994228293091">{PASSWORDS_COUNT,plural, =1{1 件のパスワードとその他の項目がこのデバイスのみに保存されています。他のデバイスで使用するには、Google アカウントに保存してください。}other{# 件のパスワードとその他の項目がこのデバイスのみに保存されています。他のデバイスで使用するには、Google アカウントに保存してください。}}</translation>
+<translation id="4634967805680719927">Gemini と Chrome にカメラの使用を許可する必要があります</translation>
 <translation id="4640331037679501949">{NUM_PASSWORDS,plural, =1{不正使用されたパスワード: 1 件}other{不正使用されたパスワード: # 件}}</translation>
 <translation id="4641919525231168205">次のページに移動</translation>
 <translation id="4642472735733036929">価格のトラッキングを停止しました</translation>
@@ -979,7 +982,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4777866634702576038">タブグループを削除しますか？</translation>
 <translation id="4778653490315793244">コンテンツはまだありません</translation>
 <translation id="4782929588435725897"><ph name="SEARCH_ENGINE" /> が既定の検索エンジンです</translation>
-<translation id="4784349455504343791"><ph name="WEBSITE_ORIGIN" /> は、デジタル ウォレットの個人情報の使用を求めています。</translation>
 <translation id="4787736314074622408"><ph name="ITEM_TITLE" />を削除しますか？</translation>
 <translation id="4793679854893018356">Chrome のユーザー保護の仕組みについて</translation>
 <translation id="4794291718671962615">（<ph name="MEGABYTES" />）<ph name="URL" /></translation>
@@ -997,7 +999,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4850886885716139402">表示</translation>
 <translation id="4860895144060829044">通話</translation>
 <translation id="4864369630010738180">ログインしています...</translation>
-<translation id="4866368707455379617">Chrome 用の <ph name="MODULE" /> をインストールできません</translation>
 <translation id="4875775213178255010">おすすめのコンテンツ</translation>
 <translation id="4876880121961092787">ブックマーク バーを非表示</translation>
 <translation id="4877678010818027629">シークレット モードを開始</translation>
@@ -1036,6 +1037,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="4996042648402406470">取得</translation>
 <translation id="4996095658297597226">提案されたパスワードを使用しますか？</translation>
 <translation id="4996275162531289114">Google の最も安全なブラウジング エクスペリエンス</translation>
+<translation id="4999530514893182271">プロフィール画像を変更</translation>
 <translation id="5007392906805964215">内容を確認</translation>
 <translation id="5010886807652684893">ビジュアル表示</translation>
 <translation id="5011311129201317034"><ph name="SITE" /> が接続を要求しています</translation>
@@ -1056,6 +1058,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="5075939510584558547">暗号化せずに保存</translation>
 <translation id="5078638979202084724">すべてのタブをブックマークに追加する</translation>
 <translation id="5085038751173179818">このサイトと Chrome にログインすると、すべてのデバイスで同じブックマークやその他の設定を使用できます</translation>
+<translation id="5086082738160935172">HID</translation>
 <translation id="509429900233858213">エラーが発生しました。</translation>
 <translation id="5096775069898886423">サイトで安全な接続がサポートされていない場合は、サイトにアクセスする前に警告が表示されます</translation>
 <translation id="510275257476243843">残り 1 時間</translation>
@@ -1123,6 +1126,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="5342314432463739672">権限のリクエスト</translation>
 <translation id="534580735623577507"><ph name="TIME_PERIOD" />に閲覧したサイトなし</translation>
 <translation id="5355191726083956201">保護強化機能がオンになっています</translation>
+<translation id="536615642738399091">Gemini がカメラの使用許可を求めています</translation>
 <translation id="5370504953185181057"><ph name="TAB_TITLE" />、固定の共有シークレット タブ</translation>
 <translation id="5375374982898812658">「<ph name="GROUP_NAME" />」タブグループに直ちにアクセスできなくなり、すべてのデバイスから削除されます</translation>
 <translation id="537865165090710757">保存して共有</translation>
@@ -1249,7 +1253,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="5865733239029070421">使用統計情報や障害レポートを Google に自動送信します</translation>
 <translation id="5869522115854928033">保存したパスワード</translation>
 <translation id="5870416898561279542">重複しているタブとグループや <ph name="DAYS_INACTIVE" /> 日間使用していないタブとグループはここに移動され、<ph name="AUTODELETE_SECTION" />。これは [<ph name="DECLUTTER_SETTINGS_TITLE" />] でいつでも変更できます。</translation>
-<translation id="5882488054564514114">ログインすると、デバイス間でデータを共有したり、エクスペリエンスをカスタマイズしたりできます。</translation>
 <translation id="5885378508678660271">通知 <ph name="SEPARATOR" /> このサイトは危険なため、権限を削除しました</translation>
 <translation id="5895138241574237353">再起動</translation>
 <translation id="5896944002928653773">Enterprise シグナルに関する免責事項のボトムシートは閉じています</translation>
@@ -1279,7 +1282,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6022659036123304283">Chrome を自分用にカスタマイズ</translation>
 <translation id="6023820583797130428">戻るにはメニューを開きます</translation>
 <translation id="6026538407078977628">フルスクリーンで拡大表示</translation>
-<translation id="6027619584715411062">ログインすると、すべてのデバイスで同じブックマーク、パスワード、その他の設定を使用できます。</translation>
 <translation id="6039379616847168523">次のタブに移動する</translation>
 <translation id="6040143037577758943">閉じる</translation>
 <translation id="604124094241169006">自動設定</translation>
@@ -1399,6 +1401,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6411219469806822692">上に移動できません。ページの上のほうから始めてみてください。</translation>
 <translation id="6412215853589222273"><ph name="TAB_TITLE" />、複数選択されたタブ</translation>
 <translation id="641643625718530986">印刷...</translation>
+<translation id="6421842534761702437">このメニューの <ph name="EXTENSION_NAME" /> で [クリックしたときのみ] を選択すると、サイトがデータにアクセスする方法を変更できます。</translation>
 <translation id="6433501201775827830">検索サービスの選択</translation>
 <translation id="6434309073475700221">破棄</translation>
 <translation id="6435307030888827407">ログアウト状態を保持</translation>
@@ -1422,6 +1425,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6481963882741794338">パーソナライズなどの目的で、Chrome と他の Google サービスをリンクします</translation>
 <translation id="6482749332252372425">ストレージの空き容量が不足しているため、<ph name="FILE_NAME" /> をダウンロードできませんでした。</translation>
 <translation id="6486420406192123355">この PDF ファイルは、安全でない接続を使用しているサイトから取得されたものです</translation>
+<translation id="6492860247065516547">カメラを使って写真を撮影し、Gemini と共有します。Gemini で写真を撮影すると、Gemini の履歴が有効になっている場合は、その写真が履歴に保存されます。ユーザーのデータが生成 AI モデルの改善に使用されることはありません。</translation>
 <translation id="650224091954855786">{FILE_COUNT,plural, =1{ファイルをダウンロードしました}other{# 件のダウンロードが完了しました}}</translation>
 <translation id="6502991525169604759">変更前のバージョン</translation>
 <translation id="6508722015517270189">Chrome を再起動する</translation>
@@ -1461,7 +1465,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6636623428211296678">下で他の設定を確認するか、ここで終了できます</translation>
 <translation id="6637100877383020115">アプリを改善するため、Chrome では使用状況とクラッシュに関するデータが Google に送信されます。<ph name="BEGIN_UMA_LINK" />管理<ph name="END_UMA_LINK" /></translation>
 <translation id="6640259500074236510">よく使う機能に下部のツールバーからすばやくアクセス。[<ph name="BEGIN_LINK" />設定<ph name="END_LINK" />] でいつでも元に戻せます。</translation>
-<translation id="6642299196749785472">タブを添付</translation>
 <translation id="6647441008198474441">アクセスした URL が Google に送信され、次にアクセスするサイトの予測が行われます</translation>
 <translation id="6648977384226967773">{CONTACT,plural, =1{<ph name="CONTACT_PREVIEW" />\u2026 他 <ph name="NUMBER_OF_ADDITIONAL_CONTACTS" /> 件}other{<ph name="CONTACT_PREVIEW" />\u2026 他 <ph name="NUMBER_OF_ADDITIONAL_CONTACTS" /> 件}}</translation>
 <translation id="6659594942844771486">タブ</translation>
@@ -1508,7 +1511,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6815692190508268848">デザインの設定を適用しました</translation>
 <translation id="6817747507826986771">このページをすばやく共有します。このショートカットを編集するには、長押ししてください。</translation>
 <translation id="6820686453637990663">CVC</translation>
-<translation id="6820942662346226299">Google パスワード マネージャーの更新メッセージを閉じました</translation>
 <translation id="6824933543577433709">最近のアクティビティのボトムシートが閉じられました</translation>
 <translation id="6828070228333235514">価格のトラッキングを停止する</translation>
 <translation id="6830728435402077660">保護されていません</translation>
@@ -1556,12 +1558,14 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="6944854424004126054">ウィンドウを元のサイズに戻す</translation>
 <translation id="6945221475159498467">選択</translation>
 <translation id="6955535239952325894">この設定は管理対象のブラウザでは無効です</translation>
+<translation id="6958021969402497717">組織がアカウントの追加を許可していません</translation>
 <translation id="6963766334940102469">ブックマークを削除</translation>
 <translation id="6964300328304469089"><ph name="NAME" />、<ph name="EMAIL" /> が現在選択されています。アカウントを選択してください。</translation>
 <translation id="696447261358045621">シークレット モードを終了</translation>
 <translation id="6965382102122355670">OK</translation>
 <translation id="6965978654500191972">デバイス</translation>
 <translation id="6968350777423863208">{NUMBER_OF_TABS,plural, =1{新しいアクティビティがある共有タブグループの <ph name="TABS_COUNT_ONE" /> 個のタブを表示}other{新しいアクティビティがある共有タブグループの <ph name="TABS_COUNT_MANY" /> 個のタブを表示}}</translation>
+<translation id="6970220839340059505">タブを再度開けません</translation>
 <translation id="6971555615916967190">リーディング モードの設定が画面の下半分に表示されています</translation>
 <translation id="6971862865055170158">承認しない</translation>
 <translation id="6976223255612495095"><ph name="TAB_TITLE" />、新しいタブまたは更新されたタブ</translation>
@@ -1891,6 +1895,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8152331954420209374">レンズに移動</translation>
 <translation id="8153206878708357851">カーソル ブラウジングを切り替える</translation>
 <translation id="8154784523622173959">このページの背景をカスタマイズ</translation>
+<translation id="8161480780962562636">パスワードを安全に保管し、不正使用の有無を確認し、オンラインでご自身を守るためのアドバイスを得ることができます</translation>
 <translation id="8163820386638255770">Google アカウントでパスワードを使用、保存するには、本人確認を行ってください</translation>
 <translation id="8174047975335711832">デバイス情報</translation>
 <translation id="8175940240143658258">{ARCHIVED_TAB_COUNT,plural, =1{（1 個）非アクティブ アイテム}other{（# 個）非アクティブ アイテム}}</translation>
@@ -1905,7 +1910,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8210770465353466621">ここにタブが表示されます</translation>
 <translation id="8212799748012101103">タブ検索を開く</translation>
 <translation id="8215740705341534369">サイドシート</translation>
-<translation id="8218622182176210845">アカウントを管理</translation>
 <translation id="8221985041778490865">閲覧履歴データを削除しています</translation>
 <translation id="8223642481677794647">フィードカード メニュー</translation>
 <translation id="82296173028782770">検索語句「<ph name="SEARCH_QUERY" />」を編集します</translation>
@@ -1913,7 +1917,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8236917170563564587">代わりにこのタブを共有</translation>
 <translation id="8243077599929149377">ユーザー名の追加</translation>
 <translation id="8244387390464017490">新しいタブページを編集</translation>
-<translation id="8244444485683708655">カメラの写真を添付</translation>
 <translation id="8250920743982581267">ドキュメント</translation>
 <translation id="8254205582828322729">[保存] をタップすると、次回ログイン時にこのパスワードを簡単に使用できます</translation>
 <translation id="8257429805444572809"><ph name="DOMAIN" /> の登録を解除しました</translation>
@@ -2010,7 +2013,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8570677896027847510">ファイルを安全にダウンロードできません</translation>
 <translation id="8571213806525832805">過去 4 週間</translation>
 <translation id="8580435650274205305">有効期限、必須です</translation>
-<translation id="8584698523080138290">どこでも Chrome と一緒に</translation>
 <translation id="8585103689515290060">自動入力サービス</translation>
 <translation id="8586116786993312006">タップすると、Chrome の閲覧データを削除できます</translation>
 <translation id="859046281437143747">[その他のオプション] から価格をトラッキングできます</translation>
@@ -2036,6 +2038,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8676789164135894283">ログイン認証</translation>
 <translation id="867914734596684889">ブックマーク バーの表示と非表示を切り替える</translation>
 <translation id="8683039184091909753">画像</translation>
+<translation id="8687103160920393343"><ph name="FILE_NAME" /> をキャンセル</translation>
 <translation id="8688183792442786085"><ph name="TAB_TITLE" />、選択したタブ</translation>
 <translation id="8694622119922491927">このサイトを利用するには、<ph name="APP_NAME" /> でヒューマン インターフェース デバイス（HID）の使用を許可する必要があります。この設定は、[設定] &gt; [アプリ] &gt; [特別なアプリアクセス] でいつでも変更できます。</translation>
 <translation id="8696297579102085705">デバイスに送信</translation>
@@ -2082,6 +2085,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="8863714995118816041"><ph name="SITE_NAME" /> にもう一度権限を許可しました</translation>
 <translation id="8864055848767439877"><ph name="TAB_NAME" /> を <ph name="APP_NAME" /> に共有しています</translation>
 <translation id="8865415417596392024">アカウント内の Chrome のデータ</translation>
+<translation id="8866771569205959287">優先言語、翻訳</translation>
 <translation id="886968456388055613">閲覧したユーザーでフィルタ</translation>
 <translation id="8872506776304248286">アプリで開く</translation>
 <translation id="8880275451109933094">2 ページ表示</translation>
@@ -2122,10 +2126,10 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="9015111999662965458">デバイスを安全に使用できるようにするため、組織で必要に応じてオペレーティング システム、ブラウザ、設定、デバイスにインストールされているソフトウェアに関する情報を確認する場合があります。</translation>
 <translation id="9019199799064251516">車のプロフィールをロックせずに続行しますか？</translation>
 <translation id="9022774213089566801">よく使用するサイト</translation>
-<translation id="9024318700713112071">Chrome をデフォルトにする</translation>
 <translation id="9027728231343310283"><ph name="SITE" /> を取消</translation>
 <translation id="9035378196785279980">\u2026 に移動</translation>
 <translation id="9038316201889095704">保存されていない変更があるため、ページ内検索は無効になっています。</translation>
+<translation id="9038940927403120310">全画面表示を開始または終了する</translation>
 <translation id="904146253922032365">長押しするとタブを縦方向に表示できます</translation>
 <translation id="9042893549633094279">プライバシーとセキュリティ</translation>
 <translation id="9047347135558855162">Chrome ですばやく検索を開始</translation>
@@ -2155,6 +2159,7 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="9106148373857059373">ブックマーク保存フローは閉じています</translation>
 <translation id="9108808586816295166">セキュア DNS は使用できない場合があります</translation>
 <translation id="9112483451228487295">閲覧データをすばやく削除</translation>
+<translation id="9114157328827328761">テーマ、ホームページ、ツールバーのショートカット</translation>
 <translation id="9124978074365039456">カメラやフォト ギャラリーを使って、写っているものを購入、翻訳、特定できます</translation>
 <translation id="9130135798965366513">続行すると、<ph name="IDENTITY_PROVIDER_ETLD_PLUS_ONE" /> からこのサイトに<ph name="FIELDS_STRING" />が共有されます。このサイトの<ph name="BEGIN_LINK1" />プライバシー ポリシー<ph name="END_LINK1" />と<ph name="BEGIN_LINK2" />利用規約<ph name="END_LINK2" />をご確認ください。</translation>
 <translation id="9133397713400217035">オフライン コンテンツ</translation>
@@ -2164,7 +2169,6 @@ Chrome を使いやすくするためにデータを使用するその他の設�
 <translation id="9153056436992761257">表示する位置を選択</translation>
 <translation id="9157212632995922070"><ph name="SITE_ETLD_PLUS_ONE" /> で続行するアカウントを選択してください</translation>
 <translation id="9158770349521403363">コンテンツのみ共有</translation>
-<translation id="9161172953291434881">このサイトを信頼してデータの使用を許可しますか？</translation>
 <translation id="916607977885256133">ピクチャー イン ピクチャー</translation>
 <translation id="9168847423516963845">アドレスバーを下部に移動</translation>
 <translation id="9169507124922466868">ナビゲーション履歴が半分開いています</translation>

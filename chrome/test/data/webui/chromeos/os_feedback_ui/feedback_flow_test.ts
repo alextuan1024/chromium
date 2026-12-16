@@ -25,7 +25,7 @@ import {strictQuery} from 'chrome://resources/ash/common/typescript_utils/strict
 import {getDeepActiveElement} from 'chrome://resources/ash/common/util.js';
 import {PromiseResolver} from 'chrome://resources/js/promise_resolver.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
-import {flushTasks} from 'chrome://webui-test/polymer_test_util.js';
+import {flushTasks} from 'chrome://webui-test/chromeos/polymer_test_util.js';
 import {eventToPromise, isVisible} from 'chrome://webui-test/test_util.js';
 
 suite('FeedbackFlowTestSuite', () => {
@@ -204,6 +204,18 @@ suite('FeedbackFlowTestSuite', () => {
     assertEquals('Send', buttonSend.textContent.trim());
   });
 
+  // Test that the screenshot checkbox label mentions the tab domains.
+  test('ScreenshotCheckboxLabelMentionsTabDomains', async () => {
+    await initializePage();
+    page.setCurrentStateForTesting(FeedbackFlowState.SHARE_DATA);
+
+    const activePage = getActivePage<ShareDataPageElement>();
+    assertEquals('shareDataPage', activePage.id);
+    assertEquals(
+        'Screenshot and domains of Chrome tabs',
+        strictQuery('#screenshotCheckLabel', activePage.shadowRoot, HTMLElement)
+            .textContent.trim());
+  });
 
   // Test that the confirmation page is shown.
   test('ConfirmationPageIsShown', async () => {
@@ -298,6 +310,53 @@ suite('FeedbackFlowTestSuite', () => {
         true, FeedbackAppHelpContentOutcome.kContinueHelpContentClicked);
     verifyHelpContentOutcomeMetricCalled(
         false, FeedbackAppHelpContentOutcome.kContinueNoHelpContentClicked);
+  });
+
+  // Test that open-tab info is only previewed when the screenshot is attached.
+  test('SystemInfoPreviewFollowsScreenshotCheckbox', async () => {
+    await initializePage();
+    feedbackServiceProvider.setFakeScreenshotPng(fakePngData);
+    await fillDescriptionAndClickContinue();
+
+    const activePage = getActivePage<ShareDataPageElement>();
+    assertEquals('shareDataPage', activePage.id);
+    assertTrue(activePage.hasScreenshot());
+    const screenshotCheckbox = strictQuery(
+        '#screenshotCheckbox', activePage.shadowRoot, CrCheckboxElement);
+    const sysInfoLink =
+        strictQuery('#sysInfoLink', activePage.shadowRoot, HTMLAnchorElement);
+
+    screenshotCheckbox.checked = false;
+    sysInfoLink.click();
+    assertEquals(
+        false,
+        feedbackServiceProvider.getLastOpenSystemInfoDialogIncludeTabInfo());
+
+    screenshotCheckbox.checked = true;
+    sysInfoLink.click();
+    assertEquals(
+        true,
+        feedbackServiceProvider.getLastOpenSystemInfoDialogIncludeTabInfo());
+  });
+
+  // Test that without a screenshot the checkbox is disabled, so open-tab info
+  // is never previewed.
+  test('SystemInfoPreviewWithoutScreenshotExcludesTabInfo', async () => {
+    await initializePage();
+    await fillDescriptionAndClickContinue();
+
+    const activePage = getActivePage<ShareDataPageElement>();
+    assertEquals('shareDataPage', activePage.id);
+    assertFalse(activePage.hasScreenshot());
+
+    // Without a screenshot, tab info isn't sent even if the box is checked.
+    strictQuery('#screenshotCheckbox', activePage.shadowRoot, CrCheckboxElement)
+        .checked = true;
+    strictQuery('#sysInfoLink', activePage.shadowRoot, HTMLAnchorElement)
+        .click();
+    assertEquals(
+        false,
+        feedbackServiceProvider.getLastOpenSystemInfoDialogIncludeTabInfo());
   });
 
   // Test the navigation from share data page back to search page when click

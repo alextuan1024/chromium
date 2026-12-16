@@ -78,6 +78,9 @@ BASE_FEATURE(kClearUndecryptablePasswordsOnSync,
 BASE_FEATURE(kCredentialManagementUnifiedUi, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_ANDROID)
 
+BASE_FEATURE(kDestroyPasswordStoreOnProfileShutdown,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 #if BUILDFLAG(IS_WIN)
 BASE_FEATURE(kDeviceAuthenticatorWinCancel, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN)
@@ -124,7 +127,15 @@ BASE_FEATURE(kMarkAllCredentialsAsLeaked, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kOtpPhishGuard, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kPasswordBlockCertErrorExceptions,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kPasswordBlockInsecureContent, base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kPasswordBlockOpaqueOrigins, base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kPasswordCheckFillingEnabledBeforeFill,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kPassDeletionOriginToAndroidBackend,
@@ -135,6 +146,12 @@ const base::FeatureParam<int> kPassDeletionOriginMinGmsVersion = {
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+BASE_FEATURE(kManagePasswordsBubbleScrollableList,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kPasswordBubbleSuppressInFullscreen,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kPasswordCompromiseWarningInDetailsCard,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
@@ -142,8 +159,8 @@ BASE_FEATURE(kPasswordCompromiseWarningInDetailsCard,
 // Enables the actor PasswordChangeTool.
 BASE_FEATURE(kChangePasswordTool, base::FEATURE_DISABLED_BY_DEFAULT);
 
-// Temporarily disabled as mitigation for crbug.com/485895402.
-BASE_FEATURE(kPasswordDateLastFilled, base::FEATURE_DISABLED_BY_DEFAULT);
+// Enabled by default in M161. Remove in or after M164.
+BASE_FEATURE(kPasswordDateLastFilled, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPasswordFormClientsideClassifier,
 #if BUILDFLAG(IS_IOS)
@@ -156,16 +173,26 @@ BASE_FEATURE(kPasswordFormClientsideClassifier,
 BASE_FEATURE(kPasswordGenerationDropFullscreenAndCheckPointerLock,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kPasswordGenerationIgnoreEarlyAccepts,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kPasswordManagerLogToTerminal, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPasswordManagerOnDeviceEncryptionMetricsReporter,
-             base::FEATURE_ENABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_ANDROID)
+             // TODO(crbug.com/540854648): Re-enable on Android once empty
+             // passkey security domains no longer trigger backend requests.
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 BASE_FEATURE(kPasswordManagerOnDeviceEncryptionTimeToUnlockMetrics,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPasswordManualFallbackSecurityChecks,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kPasswordManualFallbackSkipOpaqueOrigins,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -194,6 +221,11 @@ BASE_FEATURE(kPasswordSignInInContextErrorResolution,
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
         // BUILDFLAG(IS_CHROMEOS)
 
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kPasswordStoreAndroidBackendPagedReads,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 BASE_FEATURE(kPreventNonHttpSuggestionsInHttpManualFallbackFlows,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -202,6 +234,11 @@ BASE_FEATURE(kPreventPasswordManagerOnFederatedLogin,
 
 // Remove in or after M155.
 BASE_FEATURE(kRecordPasswordReadiness, base::FEATURE_ENABLED_BY_DEFAULT);
+
+#if !BUILDFLAG(IS_IOS)
+BASE_FEATURE(kRequireAcceptedGenerationForPresave,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // !BUILDFLAG(IS_IOS)
 
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 BASE_FEATURE(kRestartToGainAccessToKeychain,
@@ -215,6 +252,9 @@ BASE_FEATURE(kRestartToGainAccessToKeychain,
 BASE_FEATURE(kShowTabWithPasswordChangeOnSuccess,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kSkipBiometricReauthCancelOnUnchangedFillData,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 #if BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kSkipChromeReauthForCredMan, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
@@ -227,9 +267,19 @@ BASE_FEATURE(kSkipUndecryptablePasswords,
 #endif
 );
 
+#if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kTouchToFillPasswordInputProtection,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kTouchToFillSheetShowsFrameOrigin,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 BASE_FEATURE(kTriggerPasswordResyncWhenUndecryptablePasswordsDetected,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kUseProcessBoundPasswordString, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kUseRustCsvPasswordParser, base::FEATURE_DISABLED_BY_DEFAULT);
 
 }  // namespace password_manager::features

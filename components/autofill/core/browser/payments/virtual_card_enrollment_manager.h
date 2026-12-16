@@ -25,7 +25,7 @@
 #include "components/autofill/core/browser/payments/virtual_card_enrollment_flow.h"
 #include "components/autofill/core/browser/strike_databases/payments/virtual_card_enrollment_strike_database.h"
 #include "ui/gfx/geometry/rect.h"
-#include "ui/gfx/image/image.h"
+#include "ui/gfx/image/image_skia.h"
 
 namespace content {
 class WebContents;
@@ -51,12 +51,10 @@ struct VirtualCardEnrollmentFields {
 
   // The credit card to enroll.
   CreditCard credit_card;
-  // Raw pointer to the image skia for the card art. If the card art is not yet
-  // available, this pointer will be set to the network image after we receive a
-  // GetDetailsForEnrollResponse. The |card_art_image| object is owned by
-  // PersonalDataManager if it is the card art, or by the resource bundle if it
-  // is the network icon.
-  raw_ptr<const gfx::ImageSkia> card_art_image = nullptr;
+  // Image skia for the card art. If the card art is not yet available, this
+  // will be set to the network image after we receive a
+  // GetDetailsForEnrollResponse.
+  gfx::ImageSkia card_art_image;
   // The Google-specific legal messages that the user must accept before
   // opting-in to virtual card enrollment.
   LegalMessageLines google_legal_message;
@@ -128,15 +126,18 @@ class VirtualCardEnrollmentManager {
   using VirtualCardEnrollmentUpdateResponseCallback = base::OnceCallback<void(
       payments::PaymentsAutofillClient::PaymentsRpcResult result)>;
 
-  // `fetched_card_instrument_id` refers to the instrument id of the
+  // `card_instrument_id` refers to the instrument id of the
   // most recently unmasked credit card. It should match `credit_card` to offer
   // virtual card enrollment. `card_unmasked_from_cache` indicates whether the
   // most recently unmasked card is retrieved from in-memory cache (or from the
-  // payments server).
+  // payments server). `virtual_card_enrollment_source` is the flow that is
+  // attempting to offer enrollment, and is used for logging metrics.
+  // TODO(crbug.com/587402006): Remove the `card_instrument_id` parameter.
   bool ShouldOfferVirtualCardEnrollment(
       const CreditCard& credit_card,
-      std::optional<int64_t> fetched_card_instrument_id,
-      std::optional<bool> card_unmasked_from_cache);
+      std::optional<int64_t> card_instrument_id,
+      std::optional<bool> card_unmasked_from_cache,
+      VirtualCardEnrollmentSource virtual_card_enrollment_source);
 
   // Starting point for the VCN enroll flow. The fields in `credit_card` will
   // be used throughout the flow, such as for request fields as well as credit
@@ -190,7 +191,7 @@ class VirtualCardEnrollmentManager {
   // reached the limit of strikes or if the required delay time since last
   // strike has not passed yet. Does nothing if the strike database is not
   // available.
-  virtual bool ShouldBlockVirtualCardEnrollment(
+  virtual bool EnrollmentBlockedByStrikeDatabase(
       const std::string& instrument_id,
       VirtualCardEnrollmentSource virtual_card_enrollment_source) const;
 

@@ -5,16 +5,17 @@
 #ifndef CHROME_BROWSER_ACTOR_TOOLS_PERFORM_SEARCH_TOOL_REQUEST_H_
 #define CHROME_BROWSER_ACTOR_TOOLS_PERFORM_SEARCH_TOOL_REQUEST_H_
 
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
-#include "chrome/browser/actor/actor_surface_handle.h"
+#include "chrome/browser/actor/tools/registry/tool_definition.h"
 #include "chrome/browser/actor/tools/tool_request.h"
-#include "url/origin.h"
+#include "components/actor/core/actor_surface_handle.h"
+#include "components/actor/core/task_id.h"
 
 namespace actor {
+class ToolDelegate;
 class ToolRequestVisitorFunctor;
 
 // Navigates a specified tab to a search url constructed using a provided
@@ -35,13 +36,13 @@ class PerformSearchToolRequest : public TabToolRequest {
   // Returns the `ToolId::kPerformSearch` tool schema definition.
   static std::optional<ToolDefinition> GetToolDefinition();
 
+  bool ActsOnWebContents() const override;
   bool RequiresUrlCheckInCurrentTab() const override;
   void Apply(ToolRequestVisitorFunctor& f) const override;
 
   // ToolRequest:
   CreateToolResult CreateTool(TaskId task_id,
                               ToolDelegate& tool_delegate) const override;
-  std::optional<url::Origin> AssociatedOriginGrant() const override;
   std::string_view Name() const override;
 
   const std::string& query() const { return query_; }

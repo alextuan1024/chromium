@@ -46,6 +46,8 @@ source_set("service_sources") {
     "command_buffer_service.h",
     "common_decoder.cc",
     "common_decoder.h",
+    "context_lost_exit_handler.cc",
+    "context_lost_exit_handler.h",
     "decoder_client.h",
     "gpu_command_buffer_service_export.h",
     "gpu_switches.cc",
@@ -305,6 +307,8 @@ target(link_target_type, "gles2_sources") {
     "shared_memory_region_wrapper.cc",
     "shared_memory_region_wrapper.h",
     "single_task_sequence.h",
+    "skia_readback_source.cc",
+    "skia_readback_source.h",
     "skia_utils.cc",
     "skia_utils.h",
     "texture_manager.cc",
@@ -367,6 +371,7 @@ target(link_target_type, "gles2_sources") {
   public_deps = [
     "//base",
     "//cc/paint",
+    "//crypto",
     "//gpu/command_buffer/common",
     "//gpu/command_buffer/common:gles2_sources",
     "//gpu/command_buffer/common:raster_sources",
@@ -461,11 +466,16 @@ target(link_target_type, "gles2_sources") {
         "shared_image/external_vk_image_backing_factory.h",
         "shared_image/external_vk_image_gl_representation.cc",
         "shared_image/external_vk_image_gl_representation.h",
-        "shared_image/external_vk_image_overlay_representation.cc",
-        "shared_image/external_vk_image_overlay_representation.h",
         "shared_image/external_vk_image_skia_representation.cc",
         "shared_image/external_vk_image_skia_representation.h",
       ]
+
+      if (is_fuchsia) {
+        sources += [
+          "shared_image/external_vk_image_overlay_representation.cc",
+          "shared_image/external_vk_image_overlay_representation.h",
+        ]
+      }
     }
 
     if (use_ozone) {

@@ -26,6 +26,7 @@ import androidx.appcompat.widget.Toolbar;
 import androidx.core.content.ContextCompat;
 
 import org.chromium.base.CallbackController;
+import org.chromium.base.task.DebouncedTask;
 import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.Initializer;
 import org.chromium.build.annotations.NullMarked;
@@ -49,9 +50,7 @@ import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRowCoordinator;
 import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRowProperties;
 import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRowProperties.ImageVisibility;
 import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRowViewBinder;
-import org.chromium.chrome.browser.bookmarks.PendingRunnable;
 import org.chromium.chrome.browser.commerce.ShoppingServiceFactory;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeControllerFactory;
 import org.chromium.components.bookmarks.BookmarkId;
@@ -59,6 +58,7 @@ import org.chromium.components.bookmarks.BookmarkItem;
 import org.chromium.components.image_fetcher.ImageFetcherConfig;
 import org.chromium.components.image_fetcher.ImageFetcherFactory;
 import org.chromium.components.url_formatter.UrlFormatter;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.UiUtils;
 import org.chromium.ui.edge_to_edge.EdgeToEdgePadAdjuster;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -121,9 +121,11 @@ public class BookmarkEditActivity extends SnackbarActivity {
     private @Nullable BookmarkImageFetcher mBookmarkImageFetcher;
 
     private final CallbackController mCallbackController = new CallbackController();
-    private final PendingRunnable mPendingRefresh =
-            new PendingRunnable(
-                    TaskTraits.UI_DEFAULT, mCallbackController.makeCancelable(this::refresh));
+    private final DebouncedTask mPendingRefresh =
+            new DebouncedTask(
+                    TaskTraits.UI_DEFAULT,
+                    /* delayMs= */ 0,
+                    mCallbackController.makeCancelable(this::refresh));
 
     private final BookmarkUiPrefs.Observer mBookmarkUiPrefsObserver =
             new BookmarkUiPrefs.Observer() {
@@ -140,7 +142,7 @@ public class BookmarkEditActivity extends SnackbarActivity {
                 public void bookmarkModelChanged() {
                     // We often see/cause multiple bookmark changes at once. Route through
                     // mPendingRefresh to group the updates.
-                    mPendingRefresh.post();
+                    mPendingRefresh.trigger();
                 }
             };
 
@@ -209,7 +211,7 @@ public class BookmarkEditActivity extends SnackbarActivity {
                             scrollView, getEdgeToEdgeSupplier());
         }
 
-        mBookmarkUiPrefs = new BookmarkUiPrefs(ChromeSharedPreferences.getInstance());
+        mBookmarkUiPrefs = new BookmarkUiPrefs(UserPrefs.get(profile.getOriginalProfile()));
         mBookmarkUiPrefs.addObserver(mBookmarkUiPrefsObserver);
 
         mBookmarkImageFetcher =

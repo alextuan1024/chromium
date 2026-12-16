@@ -170,7 +170,7 @@ class CORE_EXPORT HTMLInputElement
 
   String Value() const override;
   void SetValue(
-      const String&,
+      const String,
       TextFieldEventBehavior = TextFieldEventBehavior::kDispatchNoEvent,
       TextControlSetValueSelection =
           TextControlSetValueSelection::kSetSelectionToEnd,
@@ -217,7 +217,7 @@ class CORE_EXPORT HTMLInputElement
   // This function dispatches 'input' event for non-textfield types. Callers
   // need to handle any DOM structure changes by event handlers, or need to
   // delay the 'input' event with EventQueueScope.
-  void SetValueFromRenderer(const String&);
+  void SetValueFromRenderer(const String);
 
   std::optional<uint32_t> selectionStartForBinding(ExceptionState&) const;
   std::optional<uint32_t> selectionEndForBinding(ExceptionState&) const;
@@ -241,7 +241,7 @@ class CORE_EXPORT HTMLInputElement
 
   bool LayoutObjectIsNeeded(const DisplayStyle&) const final;
   LayoutObject* CreateLayoutObject(const ComputedStyle&) override;
-  void DetachLayoutTree(bool performing_reattach) final;
+  void DetachLayoutTree(DetachReason reason) final;
   void UpdateSelectionOnFocus(SelectionBehaviorOnFocus,
                               const FocusOptions*) final;
 
@@ -391,6 +391,7 @@ class CORE_EXPORT HTMLInputElement
   mojom::blink::FormControlType FormControlType() const final;
 
   bool SupportsReadOnly() const override;
+  bool SupportsRequired() const override;
   bool isMutable();
   void showPicker(ExceptionState&);
   bool IsPickerVisible() const;
@@ -534,6 +535,7 @@ class CORE_EXPORT HTMLInputElement
 
   void InitializeTypeInParsing();
   void UpdateType(const AtomicString&);
+  void CountSwitchUsageIfNeeded();
 
   void UpdateHasBeenPasswordField(const AtomicString& new_type_name);
 
@@ -547,8 +549,6 @@ class CORE_EXPORT HTMLInputElement
   void AddToRadioButtonGroup();
   void RemoveFromRadioButtonGroup();
   void AdjustStyle(ComputedStyleBuilder&) override;
-
-  void DidChangeIsInCanvasSubtree(CanvasSubtreePropagation) final;
 
   static constexpr int kDefaultSize = 20;
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "third_party/skia/include/core/SkRRect.h"
@@ -28,6 +29,7 @@
 #include "ui/views/views_delegate.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "ui/views/window/caption_button_layout_constants.h"
 #include "ui/views/window/caption_button_types.h"
 #include "ui/views/window/client_view.h"
 #include "ui/views/window/frame_background.h"
@@ -79,7 +81,11 @@ void FrameViewLinux::CreateCaptionButtons() {
              int accessibility_string_id) -> FrameCaptionButton* {
     auto* button = AddChildView(std::make_unique<FrameCaptionButton>(
         std::move(callback), icon, hit_test_type));
-    button->SetImage(icon, FrameCaptionButton::Animate::kNo, image);
+    button->SetImage(
+        icon, FrameCaptionButton::Animate::kNo, image,
+        features::IsRoundedIconsEnabled()
+            ? std::make_optional<int>(kRoundedCaptionButtonIconSize)
+            : std::nullopt);
     button->GetViewAccessibility().SetName(
         l10n_util::GetStringUTF16(accessibility_string_id));
     return button;
@@ -220,6 +226,18 @@ void FrameViewLinux::SizeConstraintsChanged() {
   InvalidateLayout();
 }
 
+void FrameViewLinux::UpdateWindowRoundedCorners() {
+  auto* const widget = GetWidget();
+  if (!widget || !widget->client_view() ||
+      !widget->client_view()->GetWidget()) {
+    return;
+  }
+  const gfx::RoundedCornersF radii =
+      (widget->IsMaximized() || widget->IsFullscreen()) ? gfx::RoundedCornersF()
+                                                        : GetCornerRadii();
+  widget->client_view()->UpdateWindowRoundedCorners(radii);
+}
+
 void FrameViewLinux::OnPaint(gfx::Canvas* canvas) {
   if (!layout_->ShouldShowTitlebarAndBorder()) {
     return;
@@ -251,6 +269,7 @@ void FrameViewLinux::OnPaint(gfx::Canvas* canvas) {
 
 void FrameViewLinux::Layout(PassKey) {
   LayoutSuperclass<FrameView>(this);
+  UpdateWindowRoundedCorners();
 }
 
 gfx::Size FrameViewLinux::GetMaximumSize() const {
@@ -340,6 +359,7 @@ bool FrameViewLinux::IsTiled() const {
 }
 
 void FrameViewLinux::OnThemeOrButtonOrderChanged() {
+  UpdateWindowRoundedCorners();
   InvalidateLayout();
   SchedulePaint();
 }

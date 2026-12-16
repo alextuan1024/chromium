@@ -139,6 +139,8 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
   bool CanGoBack() override;
   bool CanGoForward() override;
   bool CanGoToOffset(int offset) override;
+  std::optional<int> GetIndexForGoBack() override;
+  std::optional<int> GetIndexForGoForward() override;
   bool ShouldEnableBackButton() override;
   bool ShouldEnableForwardButton() override;
   WeakNavigationHandleVector GoBack() override;
@@ -311,22 +313,6 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
 
   // Return the index of the entry with the given unique id, or -1 if not found.
   int GetEntryIndexWithUniqueID(int nav_entry_id) const;
-
-  // Returns the index that would be used by `GoBack`. This respects skippable
-  // entries. Returns nullopt if no unskippable back entry exists.
-  //
-  // `performing_navigation` indicates if this calculation is part of an active
-  // navigation attempt, rather than a capability check. Most callers should
-  // leave it as false.
-  std::optional<int> GetIndexForGoBack(bool performing_navigation = false);
-
-  // Returns the index that would be used by `GoForward`. This respects
-  // skippable entries. Returns nullopt if no forward entry exists.
-  //
-  // `performing_navigation` indicates if this calculation is part of an active
-  // navigation attempt, rather than a capability check. Most callers should
-  // leave it as false.
-  std::optional<int> GetIndexForGoForward(bool performing_navigation = false);
 
   // Return the entry with the given unique id, or null if not found.
   NavigationEntryImpl* GetEntryWithUniqueID(int nav_entry_id) const;
@@ -526,6 +512,16 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
     return in_navigate_to_pending_entry_;
   }
 
+  // This flag is set from
+  // RenderFrameHostImpl::ContinueNavigationAfterBeforeUnloadCheck() to
+  // investigate whether kAvoidUnnecessaryBeforeUnloadCheckSync feature is safe
+  // to enable or not (see: https://crbug.com/40361673,
+  // https://crbug.com/396998476, b/512745436).
+  void set_can_be_in_navigate_to_pending_entry(
+      const bool can_be_in_navigate_to_pending_entry) {
+    can_be_in_navigate_to_pending_entry_ = can_be_in_navigate_to_pending_entry;
+  }
+
   // Whether to maintain a session history with just one entry.
   //
   // This returns true for a prerendering page and for fenced frames.
@@ -658,6 +654,8 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
     void RequestDeferredNotification(
         InvalidateTypes changed_flags = INVALIDATE_TYPE_ALL);
 
+    bool has_pending_notification() const { return changed_flags_ != 0; }
+
     const GURL& previous_virtual_url() const { return previous_virtual_url_; }
 
    private:
@@ -688,8 +686,7 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
     // Preprocessed maps used in PopulateKeySet(), mapping frame names
     // to their respective FrameTreeNodes, and FrameTreeNode ids to their
     // current document sequences numbers.
-    std::map<std::string, raw_ptr<FrameTreeNode, CtnExperimental>>
-        names_to_nodes_;
+    std::map<std::string, raw_ptr<FrameTreeNode>> names_to_nodes_;
     std::map<FrameTreeNodeId, int64_t> frame_tree_node_id_to_doc_seq_nos_;
 
     // The output of PopulateKeySet(), which maps FrameTreeNode ids to the keys
@@ -1172,6 +1169,16 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
       FrameNavigationEntry* target_entry,
       const std::string& navigation_api_key);
 
+  // When navigation starts, the `can_be_in_navigate_to_pending_entry_` flag has
+  // to be false. This is because kAvoidUnnecessaryBeforeUnloadCheckSync feature
+  // skips PostTask when continuing navigation without blocking beforeunload
+  // handlers. When kAvoidUnnecessaryBeforeUnloadCheckSync is enabled in
+  // synchronous mode, `RenderFrameHostImpl::ProcessBeforeUnloadCompleted()` and
+  // `Navigator::BeforeUnloadCompleted()` can run in the scope of
+  // `in_navigate_to_pending_entry_` == true, and it might end up crashing on
+  // CHECK(!in_navigate_to_pending_entry_).
+  void CheckPotentialNavigationReentrancy();
+
   // Creates a NavigationRequest to use for browser-initiated error page
   // navigations. When the request is started, it will navigate the
   // FrameTreeNode corresponding to |render_frame_host_impl| to an error page,
@@ -1196,6 +1203,9 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
   // This happens when a reload occurs before the first noninitial navigation
   // commits and replaces the initial entry.
   bool ShouldReplaceInitialEntryForReload(ReloadType reload_type);
+
+  // Runs LoadIfNecessary(). Posted by SetActive().
+  void RunPostedLoadIfNecessary();
 
   // ---------------------------------------------------------------------------
 
@@ -1224,7 +1234,7 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
   //
   // This is meant to avoid a class of URL spoofs where the navigation is
   // canceled, but the stale pending NavigationEntry is left in place.
-  std::set<raw_ptr<PendingEntryRef, SetExperimental>> pending_entry_refs_;
+  std::set<raw_ptr<PendingEntryRef>> pending_entry_refs_;
 
   // If a new entry fails loading, details about it are temporarily held here
   // until the error page is shown (or 0 otherwise).
@@ -1253,6 +1263,10 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
   // Whether we need to be reloaded when made active.
   bool needs_reload_ = false;
 
+  // Whether SetActive() has posted a task to run LoadIfNecessary() that hasn't
+  // run yet.
+  bool load_if_necessary_posted_ = false;
+
   // Source of when |needs_reload_| is set. Only valid when |needs_reload_|
   // is set.
   NeedsReloadType needs_reload_type_ = NeedsReloadType::kRequestedByClient;
@@ -1263,6 +1277,18 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
 
   // Prevent unsafe re-entrant calls to NavigateToPendingEntry.
   bool in_navigate_to_pending_entry_ = false;
+
+  // A flag to investigate whether kAvoidUnnecessaryBeforeUnloadCheckSync
+  // feature is safe to enable or not (see: https://crbug.com/40361673,
+  // https://crbug.com/396998476, b/512745436).
+  //
+  // This flag is only set when kAvoidUnnecessaryBeforeUnloadCheckSync is
+  // enabled in kDumpWithoutCrashing mode. It is set to true while running the
+  // posted task that continues navigation, if `in_navigate_to_pending_entry_`
+  // was true when the task was posted. If another navigation starts while this
+  // flag is true, continuing navigation synchronously without posting a task
+  // would have hit the reentrancy CHECK.
+  bool can_be_in_navigate_to_pending_entry_ = false;
 
   // Used to find the appropriate SessionStorageNamespaceHandle for the storage
   // partition of a NavigationEntry.
@@ -1292,7 +1318,6 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
   // the timer resolution, leading to things sometimes showing up in
   // the wrong order in the history view.
   TimeSmoother time_smoother_;
-
 
 #if BUILDFLAG(IS_ANDROID)
   // Stores captured screenshots for this `NavigationController`. The

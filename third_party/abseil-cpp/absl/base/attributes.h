@@ -203,6 +203,86 @@
 #define ABSL_INTERNAL_MUSTTAIL
 #endif
 
+// ABSL_INTERNAL_VISIBILITY_HIDDEN
+// ABSL_INTERNAL_VISIBILITY_PROTECTED
+//
+// Applies ELF/Mach-O symbol visibility (hidden or protected) when supported by
+// the compiler and target object format.
+//
+// Because these macros expand to C++11 standard-style attributes, place them
+// before GNU-style attribute macros and decl-specifiers (such as constinit,
+// ABSL_CONST_INIT, or static).
+//
+// Note: protected visibility is only supported on ELF targets and expands to
+// nothing on Mach-O (Apple) and Windows platforms.
+//
+// These macros are strictly for internal Abseil use and must not be exposed as
+// public Abseil APIs.
+#if defined(ABSL_INTERNAL_VISIBILITY_HIDDEN) || \
+    defined(ABSL_INTERNAL_VISIBILITY_PROTECTED)
+#error "ABSL_INTERNAL_VISIBILITY_* macros cannot be directly set."
+#endif
+#if ABSL_HAVE_CPP_ATTRIBUTE(gnu::visibility) && !defined(_WIN32)
+#define ABSL_INTERNAL_VISIBILITY_HIDDEN [[gnu::visibility("hidden")]]
+#if defined(__ELF__)
+#define ABSL_INTERNAL_VISIBILITY_PROTECTED [[gnu::visibility("protected")]]
+#else
+#define ABSL_INTERNAL_VISIBILITY_PROTECTED
+#endif
+#else
+#define ABSL_INTERNAL_VISIBILITY_HIDDEN
+#define ABSL_INTERNAL_VISIBILITY_PROTECTED
+#endif
+
+// ABSL_INTERNAL_PRESERVE_MOST
+//
+// Tells the compiler to use the `preserve_most` calling convention for a
+// function, which preserves all general-purpose registers (except R11 on
+// x86-64) across the call. This shifts the burden of saving and restoring
+// registers from the caller to the callee, reducing register spills and code
+// size at call sites that invoke cold out-of-line slow paths.
+//
+// MANDATORY USAGE REQUIREMENTS:
+// * Out-of-line slow paths: Apply to cold or rarely executed out-of-line
+//   functions called from hot inline fast paths, where shrinking caller
+//   register-spill code outweighs any extra callee save/restore instructions.
+// * Hot functions: May also be used on small, self-contained functions
+//   that use minimal registers, benefiting callers without degrading
+//   performance of the function itself.
+// * Benchmark justification: The performance or code-size impact of using
+//   `ABSL_INTERNAL_PRESERVE_MOST` MUST be clearly demonstrated by benchmarks.
+// * Attribute ordering: Because this macro expands to a C++11 standard-style
+//   attribute, place it before GNU-style attribute macros on declarations.
+// * Tail calls: Because parameter registers are also preserved for the caller,
+//   a function using this convention may only force a tail call when forwarding
+//   all incoming parameter registers unchanged.
+// * ABI compatibility: `[[clang::preserve_most]]` alters the calling convention
+//   without changing C++ name mangling. Linking callers and callees built
+//   with mismatched conventions (for example, Clang >= 17 against GCC or
+//   Clang <= 16) links silently and corrupts registers at runtime.
+// * Dynamic linking: On ELF targets, also apply
+//   `ABSL_INTERNAL_VISIBILITY_PROTECTED` on external-linkage out-of-line
+//   function definitions (while keeping header declarations at default
+//   visibility). Protected visibility binds intra-DSO calls directly without a
+//   PLT stub, even when a GRTE-built shared library is loaded with lazy
+//   binding by a non-GRTE host process whose dynamic linker clobbers R10 on
+//   x86-64. Keeping protected visibility off header declarations allows
+//   dynamic-linking builds where callers and callees reside in separate shared
+//   libraries (ELF linkers reject undefined protected symbols). Cross-DSO
+//   calls into another shared library still require eager binding or a GRTE
+//   dynamic linker.
+// * This macro is strictly for internal Abseil use and must not be exposed as a
+//   public Abseil API.
+//
+// See: https://clang.llvm.org/docs/AttributeReference.html#preserve-most
+#if defined(ABSL_INTERNAL_PRESERVE_MOST)
+#error "ABSL_INTERNAL_PRESERVE_MOST cannot be directly set."
+#endif
+// Currently disabled in open-source builds: cross-TU ABI breakages (mixing
+// compilers or older dynamic linkers whose lazy PLT resolver clobbers R10)
+// are hard to prevent and debug.
+#define ABSL_INTERNAL_PRESERVE_MOST
+
 // ABSL_ATTRIBUTE_WEAK
 //
 // Tags a function as weak for the purposes of compilation and linking.
@@ -274,13 +354,10 @@
 //
 // Deprecated: Prefer the `[[noreturn]]` attribute standardized by C++11 over
 // this macro.
-#if ABSL_HAVE_ATTRIBUTE(noreturn) || (defined(__GNUC__) && !defined(__clang__))
-#define ABSL_ATTRIBUTE_NORETURN __attribute__((noreturn))
-#elif defined(_MSC_VER)
-#define ABSL_ATTRIBUTE_NORETURN __declspec(noreturn)
-#else
-#define ABSL_ATTRIBUTE_NORETURN
+#ifdef ABSL_ATTRIBUTE_NORETURN
+#error "ABSL_ATTRIBUTE_NORETURN should not be defined."
 #endif
+#define ABSL_ATTRIBUTE_NORETURN [[noreturn]]
 
 // ABSL_ATTRIBUTE_NO_SANITIZE_ADDRESS
 //
@@ -434,8 +511,13 @@
 // whatever section its caller is placed into.
 //
 #ifndef ABSL_ATTRIBUTE_SECTION
+#if ABSL_HAVE_CPP_ATTRIBUTE(gnu::section) && \
+    ABSL_HAVE_CPP_ATTRIBUTE(gnu::noinline)
+#define ABSL_ATTRIBUTE_SECTION(name) [[gnu::section(#name)]] [[gnu::noinline]]
+#else
 #define ABSL_ATTRIBUTE_SECTION(name) \
   __attribute__((section(#name))) __attribute__((noinline))
+#endif
 #endif
 
 // ABSL_ATTRIBUTE_SECTION_VARIABLE
@@ -1251,6 +1333,43 @@ struct AbslInternal_YouForgotToExplicitlyInitializeAField {
       __VA_ARGS__ _Pragma("clang unsafe_buffer_usage end")
 #else
 #define ABSL_UNSAFE_BUFFERS(...) __VA_ARGS__
+#endif
+
+// ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
+//
+// Marks a two-parameter constructor or factory function of a container or view
+// type that takes a (pointer, size) or (begin, end) pair, such as
+// `absl::Span<T>(T* ptr, size_t size)`. When Clang's
+// `-Wunsafe-buffer-usage-in-container` diagnostic is enabled, calls to an
+// annotated function emit a warning unless the arguments are provably safe,
+// e.g. `c.data(), c.size()` or `c.begin(), c.end()` on the same container `c`,
+// a constant-size array and its size, or when the size evaluates to zero.
+//
+// Example:
+//
+//   template <typename T>
+//   class MySpan {
+//    public:
+//     ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
+//     MySpan(T* ptr, size_t size);
+//   };
+//
+//   void F(int* p, size_t n, std::vector<int>& v) {
+//     MySpan<int> s1(p, n);                // Warning
+//     MySpan<int> s2(v.data(), v.size());  // OK
+//   }
+//
+// Unavoidable unsafe calls can be suppressed with `ABSL_UNSAFE_BUFFERS()`.
+// Note that, as with `[[clang::unsafe_buffer_usage]]`, Clang does not check the
+// body of an annotated function for unsafe buffer usage.
+//
+// See the upstream documentation:
+// https://clang.llvm.org/docs/AttributeReference.html#unsafe-buffer-usage
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::unsafe_buffer_usage_in_container)
+#define ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR \
+  [[clang::unsafe_buffer_usage_in_container]]
+#else
+#define ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
 #endif
 
 #endif  // ABSL_BASE_ATTRIBUTES_H_

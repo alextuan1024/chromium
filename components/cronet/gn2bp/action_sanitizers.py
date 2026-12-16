@@ -183,6 +183,26 @@ class WriteGenerateAllowlistFromHistogramsFileSanitizer(BaseActionSanitizer):
         super()._sanitize_args()
 
 
+class GenerateExpiredHistogramsArraySanitizer(BaseActionSanitizer):
+    def _sanitize_arg(self, arg: str) -> str:
+        if len(arg) > 2 and arg.startswith('-o'):
+            return '-o$(genDir)'
+        if len(arg) > 2 and arg[:2] in ('-d', '-m'):
+            return arg[:2] + self._sanitize_filepath_with_location_tag(arg[2:])
+        return self._sanitize_filepath_with_location_tag(arg)
+
+    def _sanitize_args(self):
+        # generate_expired_histograms_array.gni emits attached short flags
+        # (-o<dir>, -d<path>, -m<path>) without '=', so also rewrite via
+        # update_all_args in addition to separated -o / --output_dir forms.
+        self.args.set_flag_value('-o', '$(genDir)', throw_if_absent=False)
+        self.args.set_flag_value(
+            '--output_dir', '$(genDir)', throw_if_absent=False
+        )
+        self.args.update_all_args(self._sanitize_arg)
+        super()._sanitize_args()
+
+
 class WriteBuildFlagHeaderSanitizer(BaseActionSanitizer):
     def _sanitize_args(self):
         self.args.set_flag_value('--gen-dir', '.')
@@ -197,34 +217,99 @@ class PerfettoWriteBuildFlagHeaderSanitizer(BaseActionSanitizer):
 
 
 class GnRunBinarySanitizer(BaseActionSanitizer):
-    def __init__(self, target, arch, context):
+    def __init__(self, target, arch, gn, context):
         super().__init__(target, arch, context)
-        self.binary_to_target = {
-            "clang_x64/transport_security_state_generator": f"{context.module_prefix}net_tools_transport_security_state_generator_transport_security_state_generator__toolchain_clang__testing",
-        }
-        self.binary = self.binary_to_target[self.args.get_args()[0]]
+        self._gn = gn
+        self._arch = arch
+        self._extra_tool_files = set()
+        # Operate on the raw GN args rather than CommandLineUtility's
+        # normalized args so `--flag=value` switches (required by Chromium's
+        # C++ base::CommandLine) are preserved verbatim.
+        raw_args = [
+            arg
+            for arg in (self.target.common.args or [])
+            if "python3" not in arg
+        ]
+        self._binary_arg = raw_args[0]
+        binary_target = self._find_binary_target(self._binary_arg)
+        self.binary = soong_ast.label_to_module_name(
+            binary_target.name, context
+        )
+        self._copy_outputs = self._collect_copy_outputs(binary_target)
+        self._sanitized_args = raw_args
 
-    def _replace_gen_with_location_tag(self, arg):
-        if arg.startswith("gen/"):
-            return "$(location %s)" % arg.replace("gen/", "")
-        return arg
-
-    def _replace_binary(self, arg):
-        if arg in self.binary_to_target:
-            return '$(location %s)' % self.binary
-        return arg
-
-    def _remove_python_args(self):
-        self.args.set_args(
-            [arg for arg in self.args.get_args() if "python3" not in arg]
+    def _find_binary_target(self, binary_arg):
+        binary_basename = os.path.basename(binary_arg)
+        deps = set(self.target.common.deps)
+        if self._arch:
+            deps |= self._arch.deps
+        for dep in sorted(deps):
+            dep_target = self._gn.get_target(dep)
+            if dep_target.type != 'executable':
+                continue
+            expected_name = dep_target.output_name
+            if expected_name is None:
+                expected_name = dep_target.get_target_name().removesuffix(
+                    gn_utils.TESTING_SUFFIX
+                )
+                if gn_utils.TOOLCHAIN_SUFFIX in expected_name:
+                    expected_name = expected_name.split(
+                        gn_utils.TOOLCHAIN_SUFFIX, 1
+                    )[0]
+            if expected_name == binary_basename:
+                return dep_target
+        raise ValueError(
+            f'Failed to resolve host executable {binary_arg!r} from deps '
+            f'{sorted(deps)} of {self.target.name}'
         )
 
+    def _collect_copy_outputs(self, binary_target):
+        copy_outputs = {}
+        visited = set()
+        queue = [self.target, binary_target]
+        while queue:
+            curr = queue.pop()
+            if curr.name in visited:
+                continue
+            visited.add(curr.name)
+            if curr.type == 'copy':
+                copy_outputs.update(curr.copy_outputs)
+            dep_names = set(curr.common.deps)
+            for arch_obj in curr.arch.values():
+                dep_names.update(arch_obj.direct_deps)
+                dep_names.update(arch_obj.deps)
+            for dep_name in dep_names:
+                dep_target = self._gn.all_targets.get(dep_name)
+                if dep_target is not None and dep_target.name not in visited:
+                    queue.append(dep_target)
+        return copy_outputs
+
+    def _sanitize_value(self, val):
+        if val.startswith('../../'):
+            return self._sanitize_filepath_with_location_tag(val)
+        if val.startswith('gen/'):
+            return self._add_location_tag(val.removeprefix('gen/'))
+        if val in self._copy_outputs:
+            src_path = self._copy_outputs[val]
+            self._extra_tool_files.add(src_path)
+            return self._add_location_tag(src_path)
+        return val
+
     def _sanitize_args(self):
-        self.args.update_all_args(self._sanitize_filepath_with_location_tag)
-        self.args.update_all_args(self._replace_gen_with_location_tag)
-        self.args.update_all_args(self._replace_binary)
-        self._remove_python_args()
+        sanitized = []
+        for arg in self._sanitized_args:
+            if arg == self._binary_arg:
+                sanitized.append(self._add_location_tag(self.binary))
+            elif arg.startswith('-') and '=' in arg:
+                flag, val = arg.split('=', 1)
+                sanitized.append(f'{flag}={self._sanitize_value(val)}')
+            else:
+                sanitized.append(self._sanitize_value(arg))
+        self._sanitized_args = sanitized
         super()._sanitize_args()
+
+    def get_tool_files(self):
+        return super().get_tool_files() | self._extra_tool_files
 
     def get_tools(self):
         tools = super().get_tools()
@@ -234,7 +319,7 @@ class GnRunBinarySanitizer(BaseActionSanitizer):
     def get_cmd(self):
         # Remove the script and use the binary right away
         return self.get_pre_cmd() + [
-            shlex.quote(arg) for arg in self.args.get_args()
+            shlex.quote(arg) for arg in self._sanitized_args
         ]
 
 
@@ -282,31 +367,26 @@ class JniGeneratorSanitizer(BaseActionSanitizer):
             '--input-file', self._add_location_tag_to_filepath
         )
 
-        # Strip jni_zero's GN metadata type catalog plumbing. The catalog lets a
-        # safe JNI pointer resolve a @JniType token that is declared in another
-        # target; it has no Soong equivalent and each of these flags would break
-        # the genrule at build time:
-        # * --type-catalogs-file points at a `*__type_catalogs.json` file that
-        #   GN's generated_file() writes at `gn gen` time (with no Ninja rule).
-        #   That file does not exist in the Android checkout, and jni_zero reads
-        #   it unconditionally, so it would raise FileNotFoundError.
-        # * --output-type-catalog writes the catalog this target publishes for
-        #   its dependents. Nothing consumes it once the above is gone, and we
-        #   drop it from the declared outputs (see get_outputs), so generating
-        #   it would leave an undeclared file behind in $(genDir).
-        # * --depfile makes jni_zero write a depfile keyed on --srcjar-path,
-        #   which we rewrite to $(genDir)/... . Soong expands $(genDir) to an
-        #   absolute sandbox path, tripping the "Found abs path in depfile"
-        #   assertion. JniRegistrationGeneratorSanitizer drops it for the same
-        #   reason.
+        # Strip jni_zero's GN metadata .jni.pickle plumbing. Pickles let a
+        # safe JNI pointer resolve a @JniType token declared in another target
+        # and let generate-final avoid re-parsing sources, but Soong genrules
+        # cannot consume each other's .jni.pickle outputs:
+        # * --dep-jni-pickles-file points at a `*__dep.jni_pickles.json` file
+        #   that GN's generated_file() writes at `gn gen` time (with no Ninja
+        #   rule). That file does not exist in the Android checkout, and
+        #   jni_zero reads it unconditionally, so it would raise
+        #   FileNotFoundError.
+        # * --jni-pickle writes the .jni.pickle output for downstream
+        #   generate_jni() and generate_final_jni() targets. We drop it from the
+        #   declared outputs (see get_outputs), and
+        #   JniRegistrationGeneratorSanitizer creates its own .jni.pickle.
         # Note --enable-safe-pointers is deliberately kept: safe pointers whose
-        # token is annotated in the same .java file resolve without a catalog.
+        # token is annotated in the same .java file resolve without dep pickles.
         # Cross-target tokens will fail loudly at Soong build time with
         # "does not resolve to a C++ type", at which point we need to teach
-        # gn2bp to propagate catalogs between generate_jni targets.
-        self.args.remove_flag('--type-catalogs-file', throw_if_absent=False)
-        self.args.remove_flag('--output-type-catalog', throw_if_absent=False)
-        self.args.remove_flag('--depfile', throw_if_absent=False)
+        # gn2bp to propagate pickles between generate_jni targets.
+        self.args.remove_flag('--dep-jni-pickles-file', throw_if_absent=False)
+        self.args.remove_flag('--jni-pickle', throw_if_absent=False)
 
         self.args.remove_flag('--package-prefix', throw_if_absent=False)
         self.args.remove_flag('--package-prefix-filter', throw_if_absent=False)
@@ -323,13 +403,12 @@ class JniGeneratorSanitizer(BaseActionSanitizer):
     def get_outputs(self):
         outputs = set()
         for out in super().get_outputs():
-            if out.endswith('.type_catalog.json'):
-                # jni_zero's generate_jni() declares a
-                # `<target>.type_catalog.json` output holding the target's
-                # class-level @JniType annotations, so that dependents can
-                # resolve safe JNI pointer tokens across target boundaries. We
-                # don't generate it in Soong (see _sanitize_args), so declaring
-                # it would make the genrule fail its output verification.
+            if out.endswith('.jni.pickle'):
+                # jni_zero's generate_jni() declares a `.jni.pickle` output for
+                # cross-target @JniType resolution and generate-final
+                # registration. We don't generate it in Soong (see
+                # _sanitize_args), so declaring it would make the genrule fail
+                # its output verification.
                 continue
             # fix target.output directory to match #include statements.
             outputs.add(re.sub('^jni_headers/', '', out))
@@ -433,7 +512,6 @@ class JniRegistrationGeneratorSanitizer(BaseActionSanitizer):
         return out.endswith(".srcjar")
 
     def _sanitize_args(self):
-        self.args.update_flag_value('--depfile', self._sanitize_filepath)
         self.args.update_flag_value('--srcjar-path', self._sanitize_filepath)
         self.args.update_flag_value(
             '--header-path', self._sanitize_filepath, throw_if_absent=False
@@ -444,7 +522,6 @@ class JniRegistrationGeneratorSanitizer(BaseActionSanitizer):
         self.args.update_flag_value(
             '--placeholder-srcjar-path', self._sanitize_filepath, False
         )
-        self.args.remove_flag('--depfile', False)
         self.args.set_flag_value(
             '--java-sources-file', '$(genDir)/java_sources.json'
         )
@@ -460,46 +537,38 @@ class JniRegistrationGeneratorSanitizer(BaseActionSanitizer):
 
     def get_cmd(self):
         base_cmd = super().get_base_cmd()
-        # Path in the original sources file does not work in genrule.
-        # So creating sources file in cmd based on the srcs of this target.
-        # Adding ../$(current_dir)/ to the head because jni_registration_generator.py uses the files
-        # whose path startswith(..)
-        module_name = ''
-        if self.args.has_arg('--module-name'):
-            module_name = self.args.get_flag_value('--module-name')
 
-        # This script is used to generate a `java_sources.json` file which is
-        # required by the `jni_registration_generator.py` script.
-        # It takes the current directory name as the first argument, and the list
-        # of java source files as the remaining arguments.
-        # It outputs a JSON structure representing the input sources, prepending
-        # '../<current_dir>/' to each file path because the generator expects
-        # paths relative to the build directory.
-        jni_registration_helper_script = """
-import json
-import sys
-d = {"java_files": [f"../{sys.argv[1]}/{f}" for f in sys.argv[2:]]}
-"""
-        if module_name:
-            jni_registration_helper_script += (
-                f'd["module_name"] = "{module_name}"\n'
-            )
-        jni_registration_helper_script += "print(json.dumps([d]))"
-
-        # Convert the multi-line script into a single semicolon-separated line.
-        # This is necessary because Soong's `cmd` field format doesn't support
-        # literal newlines inside string literals without breaking.
-        python_script = '; '.join(
-            line.strip()
-            for line in jni_registration_helper_script.strip().split('\n')
-            if line.strip()
+        # generate-final reads the parsed form of sources from a .jni.pickle,
+        # which in GN is written by each generate_jni() action. Soong genrules
+        # cannot consume each other's .jni.pickle outputs, so this creates one
+        # by running from-source on all sources (with the same parsing flags as
+        # generate_jni()).
+        from_source_cmd = [
+            f'python3 {base_cmd[0]}',
+            'from-source',
+            '--jni-pickle',
+            '$(genDir)/sources.jni.pickle',
+            '--allow-private-called-by-natives',
+            '--enable-safe-pointers',
+        ]
+        for flag in ('--module-name', '--package-prefix'):
+            if self.args.has_arg(flag):
+                val = self.args.get_flag_value(flag)
+                if val:
+                    from_source_cmd += [flag, shlex.quote(val)]
+        from_source_cmd.append(
+            '`for f in $(in); do echo --input-file=$$f; done` &&'
         )
 
-        base_cmd = [
-            "current_dir=`basename \\`pwd\\``;",
-            f"python3 -c '{python_script}' $$current_dir $(in) > $(genDir)/java_sources.json;",
-            f"python3 {base_cmd[0]}",
-        ] + base_cmd[1:]
+        base_cmd = (
+            from_source_cmd
+            + [
+                'echo \'["$(genDir)/sources.jni.pickle"]\' > '
+                '$(genDir)/java_sources.json &&',
+                f'python3 {base_cmd[0]}',
+            ]
+            + base_cmd[1:]
+        )
 
         return self.get_pre_cmd() + base_cmd
 
@@ -539,15 +608,45 @@ class JavaCppCodegenSanitizer(BaseActionSanitizer):
 
 
 class MakeDafsaSanitizer(BaseActionSanitizer):
+    def __init__(self, target, arch, gn, context):
+        super().__init__(target, arch, context)
+        self._dep_srcs = set()
+        self._gen_input_to_module = {}
+        deps = set(self.target.common.deps)
+        if arch:
+            deps |= arch.deps
+        for dep in sorted(deps):
+            dep_target = gn.get_target(dep)
+            if dep_target.type != 'action':
+                continue
+            dep_mod = soong_ast.label_to_module_name(dep_target.name, context)
+            dep_outputs = set(dep_target.common.outputs)
+            for dep_arch in dep_target.arch.values():
+                dep_outputs.update(dep_arch.outputs)
+            for out in dep_outputs:
+                self._gen_input_to_module[f'gen/{out}'] = dep_mod
+
     def is_header_generated(self):
         # This script generates .cc files but they are #included by other sources
         # (e.g. registry_controlled_domain.cc)
         return True
 
+    def _replace_gen_dep_input(self, arg):
+        dep_mod = self._gen_input_to_module.get(arg)
+        if dep_mod is not None:
+            dep_ref = f':{dep_mod}'
+            self._dep_srcs.add(dep_ref)
+            return self._add_location_tag(dep_ref)
+        return arg
+
     def _sanitize_args(self):
+        self.args.update_all_args(self._replace_gen_dep_input)
         self.args.update_all_args(self._sanitize_filepath_with_location_tag)
         self.args.update_all_args(self._sanitize_filepath)
         super()._sanitize_args()
+
+    def get_srcs(self):
+        return super().get_srcs() | self._dep_srcs
 
 
 class WriteNativeLibrariesJavaSanitizer(BaseActionSanitizer):
@@ -670,6 +769,11 @@ def get_action_sanitizer(
         return WriteGenerateAllowlistFromHistogramsFileSanitizer(
             target, arch, context
         )
+    if (
+        target.script
+        == "//tools/metrics/histograms/generate_expired_histograms_array.py"
+    ):
+        return GenerateExpiredHistogramsArraySanitizer(target, arch, context)
     if target.script == "//build/util/version.py":
         return VersionSanitizer(target, arch, context)
     if target.script in (
@@ -679,13 +783,13 @@ def get_action_sanitizer(
     ):
         return JavaCppCodegenSanitizer(target, arch, context)
     if target.script == "//net/tools/dafsa/make_dafsa.py":
-        return MakeDafsaSanitizer(target, arch, context)
+        return MakeDafsaSanitizer(target, arch, gn, context)
     if target.script == '//build/android/gyp/write_native_libraries_java.py':
         return WriteNativeLibrariesJavaSanitizer(target, arch, context)
     if target.script == '//cp':
         return CopyActionSanitizer(target, arch, context)
     if target.script == '//build/gn_run_binary.py':
-        return GnRunBinarySanitizer(target, arch, context)
+        return GnRunBinarySanitizer(target, arch, gn, context)
     if target.script == '//build/protoc_java.py':
         return ProtocJavaSanitizer(target, arch, gn, context)
     if jni_zero_target_type := soong_ast.get_jni_zero_target_type(target):

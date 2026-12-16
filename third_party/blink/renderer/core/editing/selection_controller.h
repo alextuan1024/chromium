@@ -27,6 +27,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_EDITING_SELECTION_CONTROLLER_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_EDITING_SELECTION_CONTROLLER_H_
 
+#include "base/auto_reset.h"
 #include "third_party/blink/public/platform/web_input_event_result.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/dom/document.h"
@@ -76,6 +77,12 @@ class CORE_EXPORT SelectionController final
   bool MouseDownMayStartSelect() const;
   bool MouseDownWasSingleClickInSelection() const;
   void NotifySelectionChanged();
+  [[nodiscard]] base::AutoReset<bool> ScopedMouseReleaseEventDispatch() {
+    return base::AutoReset<bool>(&is_dispatching_mouse_release_events_, true);
+  }
+  bool IsDispatchingMouseReleaseEvents() const {
+    return is_dispatching_mouse_release_events_;
+  }
   bool HasExtendedSelection() const {
     return selection_state_ == SelectionState::kExtendedSelection;
   }
@@ -95,10 +102,19 @@ class CORE_EXPORT SelectionController final
   WebInputEventResult UpdateSelectionForMouseDrag(const HitTestResult&,
                                                   const PhysicalOffset&);
 
-  // Returns |true| if a word was selected.
-  bool SelectClosestWordFromHitTestResult(const HitTestResult&,
-                                          AppendTrailingWhitespace,
-                                          SelectInputEventType);
+  enum class SelectWordResult {
+    // No selectable word was found at the hit-test location (`selectstart` was
+    // not dispatched).
+    kNoWord,
+    // A word was found and `selectstart` was dispatched, but selection was
+    // canceled by JS (`preventDefault()`) or aborted due to DOM/frame mutation.
+    kCanceled,
+    // A word was selected.
+    kSelected,
+  };
+  SelectWordResult SelectClosestWordFromHitTestResult(const HitTestResult&,
+                                                      AppendTrailingWhitespace,
+                                                      SelectInputEventType);
   void SelectClosestMisspellingFromHitTestResult(const HitTestResult&,
                                                  AppendTrailingWhitespace);
   // Returns |true| if a word was selected.
@@ -144,6 +160,7 @@ class CORE_EXPORT SelectionController final
   bool mouse_down_may_start_select_;
   bool mouse_down_was_single_click_on_caret_ = false;
   bool mouse_down_was_single_click_in_selection_;
+  bool is_dispatching_mouse_release_events_ = false;
   bool mouse_down_allows_multi_click_;
   enum class SelectionState {
     kHaveNotStartedSelection,

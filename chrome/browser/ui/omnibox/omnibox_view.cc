@@ -147,7 +147,8 @@ ui::ImageModel OmniboxView::GetIcon(int dip_size,
     // code. In order to apply custom styling to the icon (e.g. colors), we
     // ignore this favicon in favor of using a vector icon which has better
     // styling support.
-    if (!AutocompleteMatch::IsStarterPackType(match.type)) {
+    if (!AutocompleteMatch::IsStarterPackType(match.type) &&
+        !AutocompleteMatch::IsFeaturedAgentExtensionSearchType(match.type)) {
       // For site suggestions, display site's favicon.
       favicon = controller()->client()->GetFaviconForPageUrl(
           match.destination_url, std::move(on_icon_fetched));
@@ -209,7 +210,17 @@ void OmniboxView::SetUserText(const std::u16string& text) {
 
 void OmniboxView::SetUserText(const std::u16string& text, bool update_popup) {
   controller()->edit_model()->SetUserText(text);
-  SetWindowTextAndCaretPos(text, text.size(), update_popup, true);
+  // If an observer notified during `SetUserText()` reverted the model (e.g.
+  // via `RevertAll()`), `Revert()` has already restored the permanent display
+  // text in the view and cleared `user_text()`; avoid overwriting it with an
+  // empty string.
+  if (!controller()->edit_model()->user_input_in_progress()) {
+    return;
+  }
+  // Use `user_text()` instead of `text`, as observer notifications during
+  // `SetUserText()` may have freed or mutated the caller's string.
+  const std::u16string& user_text = controller()->edit_model()->user_text();
+  SetWindowTextAndCaretPos(user_text, user_text.size(), update_popup, true);
 }
 
 void OmniboxView::RevertAll() {

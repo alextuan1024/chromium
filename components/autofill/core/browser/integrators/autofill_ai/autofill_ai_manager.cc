@@ -23,13 +23,13 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/location.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
-#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
@@ -37,6 +37,7 @@
 #include "components/autofill/core/browser/autofill_ai_form_rationalization.h"
 #include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/data_manager/autofill_ai/entity_data_manager.h"
+#include "components/autofill/core/browser/data_manager/autofill_ai/personal_context_entity_metadata_manager.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_type.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_type_names.h"
@@ -86,8 +87,9 @@ namespace {
 
 // Given an `entity`, returns the string to use as a strike key for each entry
 // in `entity.type().strike_keys()`.
-std::vector<std::string> GetAttributeStrikeKeys(const EntityInstance& entity,
-                                                const std::string& app_locale) {
+std::vector<std::string> GetAttributeStrikeKeys(
+    const EntityInstance& entity,
+    const base::i18n::LanguageTag& app_locale) {
   auto value_for_strike_key = [&](DenseSet<AttributeType> types) {
     // A list of (attribute_type_name, attribute_value) pairs.
     std::vector<std::pair<std::string, std::string>> key_value_pairs =
@@ -167,6 +169,105 @@ EntityInstance GetMergedEntity(
                         /*frecency_override=*/"");
 }
 
+// Returns true if `entity` is a masked personal context entity that the user
+// has explicitly confirmed during verification.
+bool IsConfirmedPersonalContextEntity(
+    const PersonalContextEntityMetadataManager& metadata_manager,
+    const EntityInstance& entity) {
+  return entity.record_type() == EntityInstance::RecordType::kPersonalContext &&
+         entity.IsMaskedEntity() && metadata_manager.IsConfirmed(entity);
+}
+
+// Returns true if `observed_entity` is already covered by an existing entity in
+// `saved_entities` (with identical or additional fields) and should not trigger
+// a save prompt:
+// - Don't save if a local or Wallet entity already has all submitted fields.
+// - Don't save if an unconfirmed personal context entity already has all
+//   submitted fields (unless another personal context entity with all submitted
+//   fields was confirmed).
+bool IsAlreadyCoveredBySavedEntity(
+    base::span<const EntityInstance> saved_entities,
+    base::span<const std::optional<EntityInstance::EntityMergeability>>
+        mergeabilities,
+    bool has_confirmed_pcontext_superset) {
+  for (const auto [mergeability, saved_entity] :
+       std::views::zip(mergeabilities, saved_entities)) {
+    if (!mergeability || !mergeability->is_subset) {
+      continue;
+    }
+    switch (saved_entity.record_type()) {
+      case EntityInstance::RecordType::kLocal:
+      case EntityInstance::RecordType::kServerWallet:
+        return true;
+      case EntityInstance::RecordType::kPersonalContext:
+        if (!has_confirmed_pcontext_superset) {
+          return true;
+        }
+        break;
+    }
+  }
+  return false;
+}
+
+// Returns the first confirmed personal context entity in `saved_entities` whose
+// corresponding entry in `mergeabilities` indicates that the observed entity is
+// an unedited subset of it, or `std::nullopt` if none exists (or if saving
+// confirmed personal context entities is disabled).
+base::optional_ref<const EntityInstance>
+FindSupersetConfirmedPersonalContextEntity(
+    const AutofillClient& client,
+    base::span<const EntityInstance> saved_entities,
+    base::span<const std::optional<EntityInstance::EntityMergeability>>
+        mergeabilities) {
+  if (!base::FeatureList::IsEnabled(
+          features::kAutofillAiSaveConfirmedPersonalContextEntities)) {
+    return std::nullopt;
+  }
+  const PersonalContextEntityMetadataManager* metadata_manager =
+      client.GetPersonalContextEntityMetadataManager();
+  if (!metadata_manager) {
+    return std::nullopt;
+  }
+  for (const auto [mergeability, saved_entity] :
+       std::views::zip(mergeabilities, saved_entities)) {
+    // Only match unedited subsets (`mergeability->is_subset`); if the user
+    // edited the form, only the filled form values should be offered for
+    // saving.
+    if (mergeability && mergeability->is_subset &&
+        IsConfirmedPersonalContextEntity(*metadata_manager, saved_entity)) {
+      return saved_entity;
+    }
+  }
+  return std::nullopt;
+}
+
+// Constructs a save candidate from `observed_entity` and `pcontext_entity`,
+// keeping the unmasked values submitted in `observed_entity`, backfilling
+// unsubmitted unmasked attributes from `pcontext_entity`, and omitting any
+// remaining masked attributes.
+EntityInstance GetMergedPersonalContextEntity(
+    const EntityInstance& observed_entity,
+    const EntityInstance& pcontext_entity) {
+  base::flat_set<AttributeInstance, AttributeInstance::CompareByType>
+      new_attributes(observed_entity.attributes().begin(),
+                     observed_entity.attributes().end());
+  // Seed `new_attributes` from `observed_entity` first so unmasked form values
+  // take precedence over `pcontext_entity`, and skip any remaining `masked()`
+  // attributes since truncated masks cannot be saved as a user-owned entity.
+  for (const AttributeInstance& attribute : pcontext_entity.attributes()) {
+    if (!attribute.masked()) {
+      new_attributes.insert(attribute);
+    }
+  }
+  return EntityInstance(observed_entity.type(), std::move(new_attributes),
+                        observed_entity.guid(), observed_entity.nickname(),
+                        observed_entity.date_modified(),
+                        observed_entity.use_count(), observed_entity.use_date(),
+                        observed_entity.record_type_data(),
+                        observed_entity.are_attributes_read_only(),
+                        /*frecency_override=*/"");
+}
+
 // Returns whether saving an entity with the given (`type`, `record_type`)
 // combination is asynchronous. If saving an entity of the given
 // (`type`, `record_type`) is not supported, the function returns false.
@@ -239,11 +340,9 @@ AutofillAiManager::AutofillAiManager(
     update_strike_db_ =
         std::make_unique<AutofillAiUpdateStrikeDatabase>(strike_database);
   }
-  if (base::FeatureList::IsEnabled(features::kAutofillAmbientAutofill)) {
-    autofill_managers_observation_.Observe(
-        client, ScopedAutofillManagersObservation::InitializationPolicy::
-                    kObservePreexistingManagers);
-  }
+  autofill_managers_observation_.Observe(
+      client, ScopedAutofillManagersObservation::InitializationPolicy::
+                  kObservePreexistingManagers);
   if (AutofillAiPersonalContextAccessManager* access_manager =
           client_->GetAutofillAiPersonalContextAccessManager()) {
     autofill_ai_personal_context_access_manager_observation_.Observe(
@@ -313,10 +412,6 @@ void AutofillAiManager::OnAutofillAiSuggestionsShown(
                      base::Time::Now());
     }
   }
-}
-
-void AutofillAiManager::OnFormSeen(const FormStructure& form) {
-  UpdateLoggerReadinessData(form);
 }
 
 void AutofillAiManager::OnFormInteracted(const FormStructure& form,
@@ -401,10 +496,19 @@ void AutofillAiManager::OnEditedAutofilledField(const FormStructure& form,
   logger_.OnEditedAutofilledField(form, field, ukm_source_id);
 }
 
+void AutofillAiManager::OnFieldTypesDetermined(AutofillManager& manager,
+                                               FormGlobalId form_id,
+                                               FieldTypeSource source) {
+  if (const FormStructure* form = manager.FindCachedFormById(form_id)) {
+    UpdateLoggerReadinessData(*form);
+  }
+}
+
 void AutofillAiManager::OnAfterLoadedServerPredictions(
     AutofillManager& manager,
     base::span<const FormGlobalId> forms) {
-  if (MayPerformAutofillAiAction(*client_,
+  if (base::FeatureList::IsEnabled(features::kAutofillAmbientAutofill) &&
+      MayPerformAutofillAiAction(*client_,
                                  AutofillAiAction::kAmbientAutofill)) {
     PrefetchAmbientAutofillContext(*client_, manager);
   }
@@ -446,7 +550,8 @@ AutofillAiManager::GetRecentUserInteractionForHats(FormGlobalId form_id) const {
 }
 
 bool AutofillAiManager::OnFormSubmitted(const FormStructure& form,
-                                        ukm::SourceId ukm_source_id) {
+                                        ukm::SourceId ukm_source_id,
+                                        bool allow_prompt) {
   logger_.RecordFormMetrics(form, ukm_source_id, /*submission_state=*/true,
                             GetAutofillAiOptInStatus(*client_));
   // There are a few prompt/import scenarios a user can find, depending on
@@ -464,64 +569,64 @@ bool AutofillAiManager::OnFormSubmitted(const FormStructure& form,
   //    entity. If the user has Wallet enabled and the resulting entity is not a
   //    duplicate of data saved in Wallet, a save prompt to Wallet is shown. On
   //    acceptance, the local entity is removed.
-  // 4. The user submits a form where no save, update, or migration prompt is
-  //    shown, and the last accepted suggestion on the form was for an eligible
-  //    saved Wallet pass. In this case, a Wallet reminder notice is shown.
-  bool prompt_or_notice_shown = MaybeImportForm(form, ukm_source_id);
-  if (!prompt_or_notice_shown) {
-    prompt_or_notice_shown = MaybeShowWalletReminderNotice(form);
-  }
-  return prompt_or_notice_shown;
+  return MaybeImportForm(form, ukm_source_id, allow_prompt);
 }
 
 bool AutofillAiManager::MaybeImportForm(const FormStructure& form,
-                                        ukm::SourceId ukm_source_id) {
+                                        ukm::SourceId ukm_source_id,
+                                        bool allow_prompt) {
   std::vector<EntityImportPromptCandidate> prompt_candidates =
       GetEntityPromptCandidates(form);
-
-  bool prompt_shown = false;
-  for (auto& [prompt_type, candidate_entity] : prompt_candidates) {
-    base::UmaHistogramBoolean(
-        base::StringPrintf("Autofill.Ai.PromptSuppression.%s.%s",
-                           EntityPromptTypeToMetricsString(prompt_type),
-                           EntityTypeToMetricsString(candidate_entity.type())),
-        prompt_shown);
-
-    if (prompt_shown) {
-      continue;
-    }
-
-    prompt_shown = true;
-    std::optional<EntityInstance> old_entity;
-    if (prompt_type == AutofillClient::AutofillAiImportPromptType::kUpdate) {
-      old_entity = *client_->GetEntityDataManager()->GetEntityInstance(
-          candidate_entity.guid());
-    }
-    const bool is_save_synchronous = !IsSaveAsynchronous(
-        candidate_entity.type(), candidate_entity.record_type());
-    const bool is_save_prompt =
-        prompt_type == AutofillClient::AutofillAiImportPromptType::kSave;
-    WalletPassAccessManager* const wallet_pass_access_manager =
-        client_->GetWalletPassAccessManager();
-    if (wallet_pass_access_manager &&
-        IsEligibleForWalletPassDisclosure(is_save_prompt, candidate_entity)) {
-      LogWalletNoticeFunnelEvent(
-          AutofillAiWalletNoticeFunnelEvents::kFetchingUpsertDetails);
-      const EntityType entity_type = candidate_entity.type();
-      wallet_pass_access_manager->GetDetailsForUpsertPass(
-          entity_type,
-          base::BindOnce(&AutofillAiManager::OnGetDetailsForUpsertPassResponse,
-                         GetWeakPtr(), form.ToFormData(), ukm_source_id,
-                         prompt_type, std::move(candidate_entity),
-                         std::move(old_entity), is_save_synchronous));
-    } else {
-      ShowEntityImportBubble(form.ToFormData(), ukm_source_id, prompt_type,
-                             std::move(candidate_entity), std::move(old_entity),
-                             is_save_synchronous, /*public_passes_notice=*/{},
-                             /*legal_message_token=*/std::nullopt);
-    }
+  if (prompt_candidates.empty()) {
+    return false;
   }
-  return prompt_shown;
+
+  auto& [prompt_type, candidate_entity] = prompt_candidates[0];
+  LogPromptSuppressionMetrics(
+      prompt_type, candidate_entity.type(),
+      allow_prompt ? AutofillAiPromptSuppressionCause::kNotSuppressed
+                   : AutofillAiPromptSuppressionCause::
+                         kSuppressedByHigherPriorityPrompt);
+  for (const auto& [suppressed_prompt_type, suppressed_entity] :
+       base::span(prompt_candidates).subspan<1>()) {
+    LogPromptSuppressionMetrics(
+        suppressed_prompt_type, suppressed_entity.type(),
+        AutofillAiPromptSuppressionCause::kSuppressedByAutofillAiPrompt);
+  }
+
+  if (!allow_prompt) {
+    return false;
+  }
+
+  std::optional<EntityInstance> old_entity;
+  if (prompt_type == AutofillClient::AutofillAiImportPromptType::kUpdate) {
+    old_entity = *client_->GetEntityDataManager()->GetEntityInstance(
+        candidate_entity.guid());
+  }
+  const bool is_save_synchronous = !IsSaveAsynchronous(
+      candidate_entity.type(), candidate_entity.record_type());
+  const bool is_save_prompt =
+      prompt_type == AutofillClient::AutofillAiImportPromptType::kSave;
+  WalletPassAccessManager* const wallet_pass_access_manager =
+      client_->GetWalletPassAccessManager();
+  if (wallet_pass_access_manager &&
+      IsEligibleForWalletPassDisclosure(is_save_prompt, candidate_entity)) {
+    LogWalletNoticeFunnelEvent(
+        AutofillAiWalletNoticeFunnelEvents::kFetchingUpsertDetails);
+    const EntityType entity_type = candidate_entity.type();
+    wallet_pass_access_manager->GetDetailsForUpsertPass(
+        entity_type,
+        base::BindOnce(&AutofillAiManager::OnGetDetailsForUpsertPassResponse,
+                       GetWeakPtr(), form.ToFormData(), ukm_source_id,
+                       prompt_type, std::move(candidate_entity),
+                       std::move(old_entity), is_save_synchronous));
+  } else {
+    ShowEntityImportBubble(form.ToFormData(), ukm_source_id, prompt_type,
+                           std::move(candidate_entity), std::move(old_entity),
+                           is_save_synchronous, /*public_passes_notice=*/{},
+                           /*legal_message_token=*/std::nullopt);
+  }
+  return true;
 }
 
 bool AutofillAiManager::MaybeShowWalletReminderNotice(
@@ -801,8 +906,8 @@ void AutofillAiManager::AddStrikeForSaveAttempt(const GURL& url,
             entity.type().name_as_string(), url.GetHost()));
   }
   if (save_strike_db_by_attribute_) {
-    for (const std::string& key : GetAttributeStrikeKeys(
-             entity, std::string(client_->GetAppLocale().tag_string()))) {
+    for (const std::string& key :
+         GetAttributeStrikeKeys(entity, client_->GetAppLocale())) {
       save_strike_db_by_attribute_->AddStrike(key);
     }
   }
@@ -823,8 +928,8 @@ void AutofillAiManager::ClearStrikesForSave(const GURL& url,
             entity.type().name_as_string(), url.GetHost()));
   }
   if (save_strike_db_by_attribute_) {
-    for (const std::string& key : GetAttributeStrikeKeys(
-             entity, std::string(client_->GetAppLocale().tag_string()))) {
+    for (const std::string& key :
+         GetAttributeStrikeKeys(entity, client_->GetAppLocale())) {
       save_strike_db_by_attribute_->ClearStrikes(key);
     }
   }
@@ -849,8 +954,7 @@ bool AutofillAiManager::IsSaveBlockedByStrikeDatabase(
 
   if (!save_strike_db_by_attribute_ ||
       std::ranges::any_of(
-          GetAttributeStrikeKeys(
-              entity, std::string(client_->GetAppLocale().tag_string())),
+          GetAttributeStrikeKeys(entity, client_->GetAppLocale()),
           [&](const std::string& key) {
             return save_strike_db_by_attribute_->ShouldBlockFeature(key);
           })) {
@@ -929,13 +1033,12 @@ AutofillAiManager::GetSavePromptCandidates(
   std::vector<EntityImportPromptCandidate> save_candidates;
   for (const auto [observed_entity, mergeabilities] :
        std::views::zip(observed_entities, entities_mergeabilities)) {
-    // Discard `observed_entity` if it is a subset of some saved entity.
-    if (std::ranges::any_of(
-            mergeabilities,
-            [](const std::optional<EntityInstance::EntityMergeability>&
-                   mergeability) {
-              return mergeability && mergeability->is_subset;
-            })) {
+    base::optional_ref<const EntityInstance> confirmed_pcontext_entity =
+        FindSupersetConfirmedPersonalContextEntity(*client_, saved_entities,
+                                                   mergeabilities);
+    if (IsAlreadyCoveredBySavedEntity(saved_entities, mergeabilities,
+                                      /*has_confirmed_pcontext_superset=*/
+                                      confirmed_pcontext_entity.has_value())) {
       continue;
     }
     // If `observed_entity` is not mergeable with any non-readonly saved entity,
@@ -959,10 +1062,17 @@ AutofillAiManager::GetSavePromptCandidates(
         }
       }
     }
-    if (!has_non_readonly_mergeable_entity &&
-        !IsSaveBlockedByStrikeDatabase(form.source_url(), observed_entity)) {
-      save_candidates.emplace_back(
-          AutofillClient::AutofillAiImportPromptType::kSave, observed_entity);
+    if (!has_non_readonly_mergeable_entity) {
+      EntityInstance candidate_entity =
+          confirmed_pcontext_entity
+              ? GetMergedPersonalContextEntity(observed_entity,
+                                               *confirmed_pcontext_entity)
+              : observed_entity;
+      if (!IsSaveBlockedByStrikeDatabase(form.source_url(), candidate_entity)) {
+        save_candidates.emplace_back(
+            AutofillClient::AutofillAiImportPromptType::kSave,
+            std::move(candidate_entity));
+      }
     }
   }
   return save_candidates;

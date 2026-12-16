@@ -53,6 +53,7 @@
 #include "third_party/blink/renderer/core/css/pending_sheet_type.h"
 #include "third_party/blink/renderer/core/css/random_caching_key.h"
 #include "third_party/blink/renderer/core/css/resolver/match_request.h"
+#include "third_party/blink/renderer/core/css/resolver/media_query_result.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver_utils.h"
 #include "third_party/blink/renderer/core/css/rule_feature_set.h"
 #include "third_party/blink/renderer/core/css/style_image_cache.h"
@@ -63,6 +64,7 @@
 #include "third_party/blink/renderer/core/css/vision_deficiency.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
 #include "third_party/blink/renderer/core/layout/geometry/axis.h"
 #include "third_party/blink/renderer/core/style/position_try_fallbacks.h"
 #include "third_party/blink/renderer/platform/bindings/name_client.h"
@@ -70,6 +72,7 @@
 #include "third_party/blink/renderer/platform/graphics/color.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/loader/fetch/render_blocking_behavior.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
@@ -164,6 +167,10 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
         : in_removal_(&engine.in_dom_removal_, true) {}
 
    private:
+    // Recalculating slot assignment during DOM/flat-tree removal can reassign
+    // nodes mid-detach and leave them with stale/undetached layout objects
+    // (rule R5 in slot_assignment.h).
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc_;
     base::AutoReset<bool> in_removal_;
   };
 
@@ -263,8 +270,12 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
     return inspector_style_sheet_list_;
   }
 
-  void AddTextTrack(TextTrack*);
-  void RemoveTextTrack(TextTrack*);
+  // Registers a TextTrack owned by a connected node in this active document so
+  // embedded WebVTT @media rules are invalidated when media values change.
+  // Returns true if the track was not already registered.
+  bool AddTextTrack(TextTrack&);
+  // Idempotently unregisters a TextTrack from this StyleEngine.
+  void RemoveTextTrack(TextTrack&);
 
   // An Element with no tag name, IDs, classes (etc), as described by the
   // WebVTT spec:
@@ -288,6 +299,7 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
     return active_tree_scopes_;
   }
 
+  bool InActiveStyleUpdate() const { return in_active_style_update_; }
   bool NeedsActiveStyleUpdate() const;
   void SetNeedsActiveStyleUpdate(TreeScope&);
   void AddStyleSheetCandidateNode(Node&);
@@ -297,10 +309,22 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
   void AdoptedStyleSheetAdded(TreeScope& tree_scope, CSSStyleSheet* sheet);
   void AdoptedStyleSheetRemoved(TreeScope& tree_scope, CSSStyleSheet* sheet);
 
+  // Selects between the author stylesheet cache and the isolated user-agent
+  // shadow tree stylesheet cache.
+  enum class StyleSheetCache {
+    // Non-UA-shadow-root <style> elements and constructed CSSStyleSheets.
+    kAuthor,
+    // <style> elements inside a user-agent shadow root.
+    kUAShadowTree,
+  };
+
   StyleSheetContents* FindStyleSheetContents(
       const String& text,
-      const CSSParserContext* parser_context);
-  void AddStyleSheetContents(const String& text, StyleSheetContents* contents);
+      const CSSParserContext* parser_context,
+      StyleSheetCache cache);
+  void AddStyleSheetContents(const String& text,
+                             StyleSheetContents* contents,
+                             StyleSheetCache cache);
 
   void WatchedSelectorsChanged();
   void DocumentRulesSelectorsChanged();
@@ -488,14 +512,33 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
     STACK_ALLOCATED();
 
    public:
-    explicit InApplyAnimationUpdateScope(StyleEngine& engine)
-        : auto_reset_(&engine.in_apply_animation_update_, true) {}
+    InApplyAnimationUpdateScope(StyleEngine& engine, const Element* element)
+        : engine_(engine),
+          auto_reset_(&engine.in_apply_animation_update_, true),
+          previous_element_(engine.applying_animation_update_element_.Get()) {
+      engine_.applying_animation_update_element_ = element;
+    }
+    ~InApplyAnimationUpdateScope() {
+      engine_.applying_animation_update_element_ = previous_element_;
+    }
 
    private:
+    StyleEngine& engine_;
     base::AutoReset<bool> auto_reset_;
+    const Element* previous_element_;
   };
 
   bool InApplyAnimationUpdate() const { return in_apply_animation_update_; }
+  bool IsApplyingAnimationUpdateFor(const Element& element) const {
+    return applying_animation_update_element_ == &element;
+  }
+
+  void AddPendingAnimationStyleRecalc(Element& element);
+  bool HasPendingAnimationStyleRecalc(const Element& element) const;
+  bool HasPendingAnimationStyleRecalcs() const {
+    return !pending_animation_style_recalc_elements_.empty();
+  }
+  void ApplyPendingAnimationStyleRecalcs();
 
   class InEnsureComputedStyleScope {
     STACK_ALLOCATED();
@@ -623,6 +666,9 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
   }
   bool HasFlatTreeMovedNodes() const { return !flat_tree_moved_nodes_.empty(); }
   void DetachDisplayLockedFlatTreeMovedNodesIfNeeded();
+  // Repairs `style_recalc_root_` if DetachLayoutTree() cleared dirty bits on
+  // the current recalc root while ancestors still have ChildNeedsStyleRecalc().
+  void UpdateStyleRecalcRootAfterDetach();
   void PseudoElementRemoved(Element& originating_element) {
     layout_tree_rebuild_root_.SubtreeModified(originating_element);
   }
@@ -895,10 +941,20 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
   bool ShouldUpdateShadowTreeStyleSheetCollection() const;
 
   void MarkDocumentDirty();
+  // Used by ApplyUserRuleSetChanges() before author-sheet preparation begins to
+  // force document author-sheet re-collection when user font rules change.
+  void MarkDocumentDirtyForUserStyleChange();
+  void MarkDocumentDirtyInternal();
   void MarkTreeScopeDirty(TreeScope&);
   void MarkUserStyleDirty();
 
   Document& GetDocument() const { return *document_; }
+
+  template <typename Cache, typename Key>
+  static StyleSheetContents* LookupCachedStyleSheetContents(
+      Cache& cache,
+      const Key& key,
+      const CSSParserContext* parser_context);
 
   bool MediaQueryAffectingValueChanged(const ActiveStyleSheetVector&,
                                        MediaValueChange);
@@ -928,9 +984,10 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
     return *document_style_sheet_collection_;
   }
 
-  void PrepareUpdateActiveStyleSheetsInShadow(
-      TreeScope*,
-      UnorderedTreeScopeSet& tree_scopes_removed);
+  void PrepareActiveStyleSheetsAndUpdateMixins(
+      TreeScope&,
+      const MediaQueryEvaluator&,
+      UnorderedTreeScopeSet& scopes_with_changed_mixins);
 
   bool ShouldSkipInvalidationFor(const Element&) const;
   bool IsSubtreeAndSiblingsStyleDirty(const Element&) const;
@@ -1003,6 +1060,10 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
   void ViewportDefiningElementDidChange();
   void PropagateWritingModeAndDirectionToHTMLRoot();
 
+  void RecalcStyleAndRebuildLayoutTree(
+      Element* interleaving_root,
+      StyleRecalcChange change,
+      const StyleRecalcContext* style_recalc_context);
   void RecalcStyle(StyleRecalcChange, const StyleRecalcContext&);
   void RecalcStyleForSizeContainer(Element& container,
                                    StyleRecalcChange change);
@@ -1021,6 +1082,13 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
 
   void RebuildLayoutTreeForTraversalRootAncestors(Element* parent,
                                                   Element* container_parent);
+
+  void RecalcStyleAndRebuildLayoutTreeForDocument();
+  void RecalcStyleForOutOfFlow(Element& element,
+                               StyleRecalcChange change,
+                               const StyleRecalcContext& style_recalc_context);
+  void RecalcStyleForInterleavedValidationRetry(Element& interleaving_root);
+  void RebuildLayoutTreeForInterleavingRoot(Element& interleaving_root);
 
   // Separate path for layout tree rebuild for re-attaching children of a
   // fieldset size query container, or a size query container which must use
@@ -1134,8 +1202,10 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
   bool in_apply_animated_style_{false};
   bool in_apply_animation_update_{false};
   bool in_ensure_computed_style_{false};
+  bool in_active_style_update_{false};
   bool viewport_style_dirty_{false};
   bool fonts_need_update_{false};
+  bool needs_font_face_invalidation_{false};
   bool counter_styles_need_update_{false};
   bool position_try_styles_dirty_{false};
   bool needs_style_update_on_navigation_{false};
@@ -1193,6 +1263,7 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
 
   HeapHashMap<AtomicString, WeakMember<StyleSheetContents>>
       text_to_sheet_cache_;
+  HeapHashMap<String, WeakMember<StyleSheetContents>> ua_text_to_sheet_cache_;
 
   std::unique_ptr<StyleResolverStats> style_resolver_stats_;
   unsigned style_for_element_count_{0};
@@ -1284,6 +1355,26 @@ class CORE_EXPORT StyleEngine final : public GarbageCollected<StyleEngine>,
 
   HeapHashSet<Member<TextTrack>> text_tracks_;
   Member<Element> vtt_originating_element_;
+
+  // The root element of the active interleaved
+  // `RecalcStyleAndRebuildLayoutTree()` call (size container or out-of-flow),
+  // used to bound traversal root fallback so updates stay within the
+  // interleaving subtree.
+  Member<Element> interleaving_root_;
+
+  // The element whose pending CSSAnimationUpdate is currently being applied in
+  // PostStyleUpdateScope::ApplyAnimations(), used to suppress redundant
+  // animation style invalidation on that element while deferring invalidations
+  // for retargeted animations affecting other elements.
+  Member<const Element> applying_animation_update_element_;
+
+  // Elements invalidated via SetNeedsAnimationStyleRecalc() during
+  // PostStyleUpdateScope::ApplyAnimations() (e.g. targets of retargeted CSS
+  // animations or transitions). Drained at the start of the next
+  // UpdateStyleAndLayoutTreeForThisDocument() so PostStyleUpdateScope does not
+  // dirty style or loop, while ensuring ComputedStyle is synchronized with
+  // EffectStack before any subsequent layout or interleaved style recalc.
+  HeapHashSet<WeakMember<Element>> pending_animation_style_recalc_elements_;
 
   // When removing subtrees from the flat tree DOM, whitespace siblings of the
   // root may need to be updated. The LayoutObject parent of the detached

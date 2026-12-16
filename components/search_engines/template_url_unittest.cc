@@ -22,6 +22,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/with_feature_override.h"
 #include "build/branding_buildflags.h"
+#include "build/build_config.h"
 #include "components/google/core/common/google_util.h"
 #include "components/omnibox/common/omnibox_feature_configs.h"
 #include "components/omnibox/common/omnibox_features.h"
@@ -37,7 +38,14 @@
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/metrics_proto/omnibox_input_type.pb.h"
 #include "third_party/omnibox_proto/chrome_searchbox_stats.pb.h"
+#include "third_party/search_engines_data/resources/definitions/prepopulated_engines.h"
 #include "ui/base/device_form_factor.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "base/android/device_info.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#endif  // BUILDFLAG(IS_ANDROID)
 
 using base::ASCIIToUTF16;
 using PolicyOrigin = TemplateURLData::PolicyOrigin;
@@ -144,6 +152,11 @@ TEST_F(TemplateURLTest, IsTrustedGoogleEngineInvalidatedByCopyFrom) {
 
   turl.CopyFrom(TemplateURL(google_data));
   EXPECT_TRUE(turl.IsTrustedGoogleEngine(search_terms_data_));
+
+  TemplateURLData spoofed_image_data(google_data);
+  spoofed_image_data.image_url = "https://attacker.com/exfil";
+  turl.CopyFrom(TemplateURL(spoofed_image_data));
+  EXPECT_FALSE(turl.IsTrustedGoogleEngine(search_terms_data_));
 }
 
 TEST_F(TemplateURLTest, IsTrustedGoogleEngineInvalidatedBySetURL) {
@@ -154,6 +167,74 @@ TEST_F(TemplateURLTest, IsTrustedGoogleEngineInvalidatedBySetURL) {
 
   turl.SetURL("http://www.google.com/search?q={searchTerms}");
   EXPECT_FALSE(turl.IsTrustedGoogleEngine(search_terms_data_));
+}
+
+TEST_F(TemplateURLTest, IsImageURLValid) {
+  // Empty image_url is invalid.
+  TemplateURLData empty_data;
+  empty_data.SetURL("https://www.google.com/search?q={searchTerms}");
+  EXPECT_FALSE(TemplateURL(empty_data).IsImageURLValid(search_terms_data_));
+
+  // Google engine with valid Google/Lens image_url is allowed.
+  TemplateURLData google_data;
+  google_data.SetURL("https://www.google.com/search?q={searchTerms}");
+  google_data.image_url = "{google:baseSearchByImageURL}upload";
+  EXPECT_TRUE(TemplateURL(google_data).IsImageURLValid(search_terms_data_));
+
+  google_data.image_url = "https://www.google.com/searchbyimage/upload";
+  EXPECT_TRUE(TemplateURL(google_data).IsImageURLValid(search_terms_data_));
+
+  google_data.image_url = "https://lens.google.com/v3/upload";
+  EXPECT_TRUE(TemplateURL(google_data).IsImageURLValid(search_terms_data_));
+
+  // Prepopulated Google engine is allowed.
+  TemplateURLData prepopulated_google_data(google_data);
+  prepopulated_google_data.prepopulate_id =
+      TemplateURLPrepopulateData::google.id;
+  EXPECT_TRUE(TemplateURL(prepopulated_google_data)
+                  .IsImageURLValid(search_terms_data_));
+
+  // Google engine with attacker, subdomain, HTTP, or invalid post params is
+  // rejected.
+  TemplateURLData spoofed_google_data;
+  spoofed_google_data.SetURL("https://www.google.com/search?q={searchTerms}");
+  spoofed_google_data.image_url = "https://attacker.com/exfil";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  spoofed_google_data.image_url = "https://attacker.google.com/exfil";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  spoofed_google_data.image_url = "http://www.google.com/searchbyimage/upload";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  spoofed_google_data.image_url = "http://lens.google.com/v3/upload";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  spoofed_google_data.image_url = "wss://lens.google.com/v3/upload";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  spoofed_google_data.image_url =
+      "{google:imageURL}https://lens.google.com/upload";
+  EXPECT_FALSE(
+      TemplateURL(spoofed_google_data).IsImageURLValid(search_terms_data_));
+
+  TemplateURLData invalid_post_params_data(google_data);
+  invalid_post_params_data.image_url_post_params = "bad_post_params";
+  EXPECT_FALSE(TemplateURL(invalid_post_params_data)
+                   .IsImageURLValid(search_terms_data_));
+
+  // Non-Google engine (e.g. Bing) with its own image_url remains allowed.
+  TemplateURLData bing_data;
+  bing_data.SetURL("https://www.bing.com/search?q={searchTerms}");
+  bing_data.image_url =
+      "https://www.bing.com/images/detail/search?iss=sbiupload";
+  bing_data.prepopulate_id = TemplateURLPrepopulateData::bing.id;
+  EXPECT_TRUE(TemplateURL(bing_data).IsImageURLValid(search_terms_data_));
 }
 
 TEST_F(TemplateURLTest, URLRefTestSearchTerms) {
@@ -1576,6 +1657,13 @@ TEST_F(TemplateURLTest, SuggestClient) {
 
 TEST_F(TemplateURLTest, ComposeboxSuggestClient) {
   base::test::ScopedFeatureList features;
+#if BUILDFLAG(IS_ANDROID)
+  // Desktop Android uses the Desktop client, see
+  // `ComposeboxSuggestClientOnDesktopAndroid`.
+  base::android::device_info::set_is_desktop_for_testing(false);
+  base::ScopedClosureRunner reset_is_desktop(base::BindOnce(
+      &base::android::device_info::reset_is_desktop_for_testing));
+#endif  // BUILDFLAG(IS_ANDROID)
   const std::string base_url_str("http://google.com/?");
   const std::string query_params_str("client={google:suggestClient}");
   const std::string full_url_str = base_url_str + query_params_str;
@@ -1601,9 +1689,19 @@ TEST_F(TemplateURLTest, ComposeboxSuggestClient) {
 }
 
 #if BUILDFLAG(IS_ANDROID)
-// On Android, the WebUI NTP composebox uses the Desktop client, while the other
-// composeboxes use the mobile one.
-TEST_F(TemplateURLTest, ComposeboxSuggestClientForNtpComposeboxOnAndroid) {
+// On Desktop Android, the composeboxes use the Desktop client.
+TEST_F(TemplateURLTest, ComposeboxSuggestClientOnDesktopAndroid) {
+  if (base::android::device_info::is_tv() ||
+      base::android::device_info::is_automotive()) {
+    // TV and automotive take precedence over desktop in
+    // `ui::GetDeviceFormFactor()`.
+    GTEST_SKIP() << "This test is not applicable to TV and automotive.";
+  }
+  base::android::device_info::set_is_desktop_for_testing(true);
+  base::ScopedClosureRunner reset_is_desktop(base::BindOnce(
+      &base::android::device_info::reset_is_desktop_for_testing));
+  ASSERT_EQ(ui::DEVICE_FORM_FACTOR_DESKTOP, ui::GetDeviceFormFactor());
+
   base::test::ScopedFeatureList features(
       omnibox::kComposeboxUsesChromeComposeClient);
   const std::string base_url_str("http://google.com/?");
@@ -1626,15 +1724,61 @@ TEST_F(TemplateURLTest, ComposeboxSuggestClientForNtpComposeboxOnAndroid) {
             .spec();
       };
 
-  EXPECT_EQ("http://google.com/?client=chrome-compose",
-            get_suggest_url(metrics::OmniboxEventProto::NTP_COMPOSEBOX, ""));
-  // Other composeboxes keep the mobile client.
-  EXPECT_EQ(
-      "http://google.com/?client=chrome-mobile-aim",
-      get_suggest_url(metrics::OmniboxEventProto::NTP_OMNIBOX_COMPOSEBOX, ""));
-  EXPECT_EQ(
-      "http://google.com/?client=chrome-mobile-aim",
-      get_suggest_url(metrics::OmniboxEventProto::NTP_COMPOSEBOX_PREFETCH, ""));
+  for (const auto page_classification :
+       {metrics::OmniboxEventProto::NTP_COMPOSEBOX,
+        metrics::OmniboxEventProto::NTP_COMPOSEBOX_PREFETCH,
+        metrics::OmniboxEventProto::NTP_OMNIBOX_COMPOSEBOX,
+        metrics::OmniboxEventProto::SRP_OMNIBOX_COMPOSEBOX,
+        metrics::OmniboxEventProto::OTHER_OMNIBOX_COMPOSEBOX}) {
+    EXPECT_EQ("http://google.com/?client=chrome-compose",
+              get_suggest_url(page_classification, ""))
+        << "page_classification: " << page_classification;
+  }
+  // Delayed context uploads from the NTP composebox still use "chrome-omni".
+  EXPECT_EQ("http://google.com/?client=chrome-omni",
+            get_suggest_url(metrics::OmniboxEventProto::NTP_COMPOSEBOX,
+                            "https://example.com/"));
+}
+
+// On the other Android devices, the composeboxes use the mobile client.
+TEST_F(TemplateURLTest, ComposeboxSuggestClientOnMobileAndroid) {
+  base::android::device_info::set_is_desktop_for_testing(false);
+  base::ScopedClosureRunner reset_is_desktop(base::BindOnce(
+      &base::android::device_info::reset_is_desktop_for_testing));
+  ASSERT_NE(ui::DEVICE_FORM_FACTOR_DESKTOP, ui::GetDeviceFormFactor());
+
+  base::test::ScopedFeatureList features(
+      omnibox::kComposeboxUsesChromeComposeClient);
+  const std::string base_url_str("http://google.com/?");
+  search_terms_data_.set_google_base_url(base_url_str);
+
+  TemplateURLData data;
+  data.SetURL(base_url_str + "client={google:suggestClient}");
+  TemplateURL url(data);
+  ASSERT_TRUE(url.url_ref().IsValid(search_terms_data_));
+
+  auto get_suggest_url =
+      [&](metrics::OmniboxEventProto::PageClassification page_classification,
+          const std::string& current_page_url) {
+        TemplateURLRef::SearchTermsArgs search_terms_args;
+        search_terms_args.request_source = RequestSource::COMPOSEBOX;
+        search_terms_args.page_classification = page_classification;
+        search_terms_args.current_page_url = current_page_url;
+        return GURL(url.url_ref().ReplaceSearchTerms(search_terms_args,
+                                                     search_terms_data_))
+            .spec();
+      };
+
+  for (const auto page_classification :
+       {metrics::OmniboxEventProto::NTP_COMPOSEBOX,
+        metrics::OmniboxEventProto::NTP_COMPOSEBOX_PREFETCH,
+        metrics::OmniboxEventProto::NTP_OMNIBOX_COMPOSEBOX,
+        metrics::OmniboxEventProto::SRP_OMNIBOX_COMPOSEBOX,
+        metrics::OmniboxEventProto::OTHER_OMNIBOX_COMPOSEBOX}) {
+    EXPECT_EQ("http://google.com/?client=chrome-mobile-aim",
+              get_suggest_url(page_classification, ""))
+        << "page_classification: " << page_classification;
+  }
   // Delayed context uploads from the NTP composebox still use "chrome-omni".
   EXPECT_EQ("http://google.com/?client=chrome-omni",
             get_suggest_url(metrics::OmniboxEventProto::NTP_COMPOSEBOX,
@@ -1943,6 +2087,97 @@ TEST_F(TemplateURLTest, ExtractSearchTermsFromUTF8URL) {
            "%D0%B8%20A"),
       search_terms_data_, &result));
   EXPECT_EQ(u"\x0431\x0443\x043A\x0432\x044B \x0410 \x0438 A", result);
+}
+
+// Checks that percent-encoded whitespace in search terms, like U+3000
+// (IDEOGRAPHIC SPACE), is extracted as a regular space, while other characters
+// that are unsafe to unescape stay escaped. https://crbug.com/40845587
+TEST_F(TemplateURLTest, ExtractSearchTermsWithEscapedWhitespace) {
+  TemplateURLData data;
+  data.SetURL("http://www.example.com/?q={searchTerms}");
+  data.alternate_urls.push_back("http://www.example.com/path/{searchTerms}");
+  TemplateURL url(data);
+  std::u16string result;
+
+  // U+3000 (IDEOGRAPHIC SPACE), with uppercase and lowercase hex digits.
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=a%E3%80%80b"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"a b", result);
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=a%e3%80%80b"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"a b", result);
+
+  // Japanese text with U+3000, as in the bug report.
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=%E3%82%B0%E3%83%BC%E3%82%B0%E3%83%AB"
+           "%E3%80%80%E6%A4%9C%E7%B4%A2"),
+      search_terms_data_, &result));
+  EXPECT_EQ(u"\x30B0\x30FC\x30B0\x30EB \x691C\x7D22", result);
+
+  // U+00A0 (NO-BREAK SPACE) in the path.
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/path/a%C2%A0b"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"a b", result);
+
+  // An escaped tab.
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=a%09b"), search_terms_data_, &result));
+  EXPECT_EQ(u"a b", result);
+
+  // Characters that aren't whitespace stay escaped, like U+202E
+  // (RIGHT-TO-LEFT OVERRIDE).
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=a%E2%80%AEb"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"a%E2%80%AEb", result);
+
+  // A literal "%E3%80%80" in the search terms is kept.
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=%25E3%2580%2580"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"%E3%80%80", result);
+
+  // The same with UTF-8 listed in the input encodings, in any case.
+  for (const char* encoding : {"UTF-8", "utf-8"}) {
+    SCOPED_TRACE(encoding);
+    TemplateURLData utf8_data;
+    utf8_data.SetURL("http://www.example.com/?q={searchTerms}");
+    utf8_data.input_encodings.push_back(encoding);
+    TemplateURL utf8_url(utf8_data);
+    EXPECT_TRUE(utf8_url.ExtractSearchTermsFromURL(
+        GURL("http://www.example.com/?q=a%E3%80%80b"), search_terms_data_,
+        &result));
+    EXPECT_EQ(u"a b", result);
+  }
+
+  // Other encodings can use the same bytes for other characters: in
+  // windows-1251, "%C2%A0" is U+0412 followed by U+00A0. These aren't replaced.
+  TemplateURLData windows_1251_data;
+  windows_1251_data.SetURL("http://windows-1251.ru/?q={searchTerms}");
+  windows_1251_data.input_encodings.push_back("windows-1251");
+  TemplateURL windows_1251_url(windows_1251_data);
+  EXPECT_TRUE(windows_1251_url.ExtractSearchTermsFromURL(
+      GURL("http://windows-1251.ru/?q=%C2%A0%E4%E0"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"%C2%A0\x0434\x0430", result);
+}
+
+// Escaped whitespace stays escaped when the kill switch is disabled.
+TEST_F(TemplateURLTest, ExtractSearchTermsWithEscapedWhitespaceDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      switches::kReplaceEscapedWhitespaceInSearchTerms);
+  TemplateURLData data;
+  data.SetURL("http://www.example.com/?q={searchTerms}");
+  TemplateURL url(data);
+  std::u16string result;
+  EXPECT_TRUE(url.ExtractSearchTermsFromURL(
+      GURL("http://www.example.com/?q=a%E3%80%80b"), search_terms_data_,
+      &result));
+  EXPECT_EQ(u"a%E3%80%80b", result);
 }
 
 // Checks that the ExtractSearchTermsFromURL function works correctly
@@ -2264,25 +2499,27 @@ TEST_F(TemplateURLTest, TruncateSearchUrlOq) {
   search_terms.original_query = long_query;
   search_terms.accepted_suggestion = 0;
 
-  // 1. By default, feature is disabled and the full original query is preserved
-  // in oq.
-  EXPECT_EQ("http://www.google.com/search?q=" + std::string(2500, 'a') +
-                "&oq=" + std::string(2500, 'a') + "&",
-            url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
-  EXPECT_FALSE(search_terms.is_oq_truncated.has_value());
-
-  // 2. When feature is enabled with default param (2048), oq is truncated to
-  // 2048 chars.
+  // 1. When feature is disabled, the full original query is preserved in oq.
   {
     base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(omnibox::kTruncateSearchUrlOq);
+    feature_list.InitAndDisableFeature(omnibox::kTruncateSearchUrlOq);
     EXPECT_EQ(
         "http://www.google.com/search?q=" + std::string(2500, 'a') +
-            "&oq=" + std::string(2048, 'a') + "&",
+            "&oq=" + std::string(2500, 'a') + "&",
+        url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
+    EXPECT_FALSE(search_terms.is_oq_truncated.has_value());
+  }
+
+  // 2. By default, feature is enabled with default param (1024), and oq is
+  // truncated to 1024 chars.
+  {
+    EXPECT_EQ(
+        "http://www.google.com/search?q=" + std::string(2500, 'a') +
+            "&oq=" + std::string(1024, 'a') + "&",
         url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
     EXPECT_EQ(search_terms.is_oq_truncated, std::optional<bool>(true));
 
-    // A query shorter than 2048 chars is not truncated.
+    // A query shorter than 1024 chars is not truncated.
     std::u16string short_query = u"short";
     search_terms.search_terms = short_query;
     search_terms.original_query = short_query;
@@ -2519,30 +2756,32 @@ TEST_F(TemplateURLTest, TruncateSearchUrlQ) {
       "{google:originalQueryForSuggestion}");
   TemplateURL url(data);
 
-  std::u16string long_query(2500, u'a');
+  std::u16string long_query(55000, u'a');
   TemplateURLRef::SearchTermsArgs search_terms(long_query);
   search_terms.original_query = long_query;
   search_terms.accepted_suggestion = 0;
 
-  // 1. By default, feature is disabled and the full search terms are preserved
-  // in q.
-  EXPECT_EQ("http://www.google.com/search?q=" + std::string(2500, 'a') +
-                "&oq=" + std::string(2500, 'a') + "&",
-            url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
-  EXPECT_FALSE(search_terms.is_q_truncated.has_value());
-
-  // 2. When feature is enabled with default param (2048), q is truncated to
-  // 2048 chars.
+  // 1. When feature is disabled, the full search terms are preserved in q.
   {
     base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(omnibox::kTruncateSearchUrlQ);
+    feature_list.InitAndDisableFeature(omnibox::kTruncateSearchUrlQ);
     EXPECT_EQ(
-        "http://www.google.com/search?q=" + std::string(2048, 'a') +
-            "&oq=" + std::string(2500, 'a') + "&",
+        "http://www.google.com/search?q=" + std::string(55000, 'a') +
+            "&oq=" + std::string(1024, 'a') + "&",
+        url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
+    EXPECT_FALSE(search_terms.is_q_truncated.has_value());
+  }
+
+  // 2. By default, feature is enabled with default param (52224), and q is
+  // truncated to 52224 chars.
+  {
+    EXPECT_EQ(
+        "http://www.google.com/search?q=" + std::string(52224, 'a') +
+            "&oq=" + std::string(1024, 'a') + "&",
         url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
     EXPECT_EQ(search_terms.is_q_truncated, std::optional<bool>(true));
 
-    // A query shorter than 2048 chars is not truncated.
+    // A query shorter than 52224 chars is not truncated.
     std::u16string short_query = u"short";
     search_terms.search_terms = short_query;
     search_terms.original_query = short_query;
@@ -2755,16 +2994,13 @@ TEST_F(TemplateURLTest, TruncateSearchUrlQ) {
 
   // 7. Truncation is limited to Google search URLs only.
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(omnibox::kTruncateSearchUrlQ);
-
     TemplateURLData non_google_data;
     non_google_data.SetURL("http://www.bing.com/search?q={searchTerms}");
     TemplateURL non_google_url(non_google_data);
 
     search_terms.search_terms = long_query;
     search_terms.original_query = long_query;
-    EXPECT_EQ("http://www.bing.com/search?q=" + std::string(2500, 'a'),
+    EXPECT_EQ("http://www.bing.com/search?q=" + std::string(55000, 'a'),
               non_google_url.url_ref().ReplaceSearchTerms(search_terms,
                                                           search_terms_data_));
     EXPECT_FALSE(search_terms.is_q_truncated.has_value());
@@ -2772,9 +3008,6 @@ TEST_F(TemplateURLTest, TruncateSearchUrlQ) {
 
   // 8. Google search URL with hardcoded google domain is also truncated.
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(omnibox::kTruncateSearchUrlQ);
-
     TemplateURLData hardcoded_google_data;
     hardcoded_google_data.SetURL(
         "https://www.google.com/search?q={searchTerms}");
@@ -2782,7 +3015,7 @@ TEST_F(TemplateURLTest, TruncateSearchUrlQ) {
 
     search_terms.search_terms = long_query;
     search_terms.original_query = long_query;
-    EXPECT_EQ("https://www.google.com/search?q=" + std::string(2048, 'a'),
+    EXPECT_EQ("https://www.google.com/search?q=" + std::string(52224, 'a'),
               hardcoded_google_url.url_ref().ReplaceSearchTerms(
                   search_terms, search_terms_data_));
     EXPECT_EQ(search_terms.is_q_truncated, std::optional<bool>(true));
@@ -2798,24 +3031,21 @@ TEST_F(TemplateURLTest, TruncateSearchUrlQ) {
     search_terms.search_terms = long_query;
     search_terms.original_query = long_query;
     EXPECT_EQ(
-        "http://www.google.com/search?q=" + std::string(2500, 'a') +
-            "&oq=" + std::string(2500, 'a') + "&",
+        "http://www.google.com/search?q=" + std::string(55000, 'a') +
+            "&oq=" + std::string(1024, 'a') + "&",
         url.url_ref().ReplaceSearchTerms(search_terms, search_terms_data_));
     EXPECT_EQ(search_terms.is_q_truncated, std::optional<bool>(false));
   }
 
   // 10. Google search URL with country-code TLD is also truncated.
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(omnibox::kTruncateSearchUrlQ);
-
     TemplateURLData cctld_data;
     cctld_data.SetURL("https://www.google.co.uk/search?q={searchTerms}");
     TemplateURL cctld_url(cctld_data);
 
     search_terms.search_terms = long_query;
     search_terms.original_query = long_query;
-    EXPECT_EQ("https://www.google.co.uk/search?q=" + std::string(2048, 'a'),
+    EXPECT_EQ("https://www.google.co.uk/search?q=" + std::string(52224, 'a'),
               cctld_url.url_ref().ReplaceSearchTerms(search_terms,
                                                      search_terms_data_));
     EXPECT_EQ(search_terms.is_q_truncated, std::optional<bool>(true));
@@ -4310,4 +4540,22 @@ TEST_F(TemplateURLTest, CanBeUsedForKeywordMatching) {
   // eligible.
   EXPECT_FALSE(create_turl(TemplateURLData::ActiveStatus::kFalse)
                    .CanBeUsedForKeywordMatching());
+}
+
+TEST_F(TemplateURLTest, ExtensionAskType) {
+  TemplateURLData data;
+  data.SetShortName(u"Agent");
+  data.SetKeyword(u"agent");
+  data.SetURL("chrome-extension://ext_id/?q={searchTerms}");
+
+  const base::Time install_time = base::Time::FromSecondsSinceUnixEpoch(100);
+  TemplateURL non_ask_turl(data, TemplateURL::OMNIBOX_API_EXTENSION, "ext_id",
+                           install_time, false, /*is_agent_extension=*/false);
+  EXPECT_FALSE(non_ask_turl.is_ask_type());
+  EXPECT_EQ(non_ask_turl.GetFullName(), u"Agent");
+
+  TemplateURL ask_turl(data, TemplateURL::OMNIBOX_API_EXTENSION, "ext_id",
+                       install_time, false, /*is_agent_extension=*/true);
+  EXPECT_TRUE(ask_turl.is_ask_type());
+  EXPECT_EQ(ask_turl.GetFullName(), u"Ask Agent");
 }

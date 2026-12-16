@@ -15,12 +15,14 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/sequence_checker.h"
 #include "base/version_info/channel.h"
+#include "build/branding_buildflags.h"
 #include "components/update_client/configurator.h"
 
 class GURL;
 class PrefService;
 
 namespace base {
+class FilePath;
 class TimeDelta;
 class Version;
 }  // namespace base
@@ -80,7 +82,12 @@ class ActivityReporterConfigurator final : public update_client::Configurator {
   std::optional<bool> IsMachineExternallyManaged() const override;
   update_client::UpdaterStateProvider GetUpdaterStateProvider() const override;
   scoped_refptr<update_client::CrxCache> GetCrxCache() const override;
+  std::optional<base::FilePath> GetDownloadCacheRoot() const override;
+#if BUILDFLAG(CHROME_FOR_TESTING)
+  std::vector<std::string> GetRequiredComponents() const override;
+#endif
   bool IsConnectionMetered() const override;
+  bool IsVisiblePageLoading() const override;
 
  private:
   friend class base::RefCountedThreadSafe<ActivityReporterConfigurator>;

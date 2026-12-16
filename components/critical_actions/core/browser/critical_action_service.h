@@ -12,10 +12,12 @@
 #include <string_view>
 #include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/containers/lru_cache.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
+#include "base/observer_list.h"
 #include "base/scoped_observation.h"
 #include "base/sequence_checker.h"
 #include "base/task/sequenced_task_runner.h"
@@ -32,6 +34,7 @@
 namespace critical_actions {
 
 class CriticalActionBackend;
+class CriticalActionServiceObserver;
 
 // UI thread service for recording and retrieving critical action history.
 class CriticalActionService : public KeyedService,
@@ -45,6 +48,10 @@ class CriticalActionService : public KeyedService,
   CriticalActionService(const CriticalActionService&) = delete;
   CriticalActionService& operator=(const CriticalActionService&) = delete;
   ~CriticalActionService() override;
+
+  // Observers must be removed before this service is destroyed.
+  void AddObserver(CriticalActionServiceObserver* observer);
+  void RemoveObserver(CriticalActionServiceObserver* observer);
 
   // KeyedService:
   void Shutdown() override;
@@ -60,7 +67,9 @@ class CriticalActionService : public KeyedService,
   void HistoryServiceBeingDeleted(
       history::HistoryService* history_service) override;
 
-  // UI thread entry point to add a new critical action.
+  // UI thread entry point to add a new critical action. Invalid or oversized
+  // `entry.metadata` (failing `IsValidMetadata()`) and oversized
+  // `entry.conversation_anchor_id` are dropped before persisting.
   virtual void AddCriticalAction(const CriticalActionEntry& entry);
 
   // UI thread entry point to associate conversation_id with tasks.
@@ -95,7 +104,9 @@ class CriticalActionService : public KeyedService,
       std::string_view conversation_anchor_id);
 
   // UI thread entry point to log or queue a critical action linked by
-  // navigation ID.
+  // navigation ID. Invalid or oversized `entry.metadata` (failing
+  // `IsValidMetadata()`) and oversized `entry.conversation_anchor_id` are
+  // dropped before queuing or persisting.
   virtual void AddCriticalActionWithNavigationId(
       const CriticalActionEntry& entry,
       int64_t navigation_id);
@@ -125,9 +136,14 @@ class CriticalActionService : public KeyedService,
 
   // UI thread entry point to delete all critical action records associated with
   // the given visit IDs.
-  void DeleteCriticalActionsByVisitIds(const std::vector<int64_t>& visit_ids);
+  void DeleteCriticalActionsByVisitIds(base::flat_set<int64_t> visit_ids);
+
+  // UI thread entry point to delete all critical action records.
+  void DeleteAllCriticalActions();
 
  private:
+  friend class CriticalActionServiceTest;
+
   struct NavigationState {
     std::optional<int64_t> visit_id;
     std::vector<CriticalActionEntry> pending_actions;
@@ -139,6 +155,9 @@ class CriticalActionService : public KeyedService,
     std::string anchor_id;
     bool was_dropped_too_long = false;
   };
+
+  // Clears all UI-thread in-memory caches without recording eviction metrics.
+  void ClearAllCaches();
 
   void DropPendingActions(NavigationState& state,
                           VisitIdResolutionOutcome reason);
@@ -154,8 +173,8 @@ class CriticalActionService : public KeyedService,
       CriticalActionEntry& entry);
 
   // Resolves `conversation_id`, records persistence metrics, and forwards
-  // `entry` (whose `conversation_anchor_id` has already been resolved) to
-  // `backend_`.
+  // `entry` (whose `conversation_anchor_id` has already been resolved and
+  // whose `metadata` has already been validated) to `backend_`.
   void PersistCriticalAction(CriticalActionEntry entry);
 
   // TODO(b/561944228): Temporary solution while b/494212836 is in place; remove
@@ -190,6 +209,8 @@ class CriticalActionService : public KeyedService,
   struct PendingCriticalAction {
     std::string critical_action_id;
     ActionSource action_source;
+    base::Time timestamp;
+    int64_t visit_id = 0;
   };
 
   // Capacity-limited LRU cache mapping actor_task_id to pending critical
@@ -201,8 +222,12 @@ class CriticalActionService : public KeyedService,
 
   // Capacity-limited LRU cache mapping actor_task_id to its current
   // conversation anchor state. Only populated when action-level chat linkouts
-  // are enabled. Cleared on Shutdown().
+  // are enabled. Cleared on full deletion and `Shutdown()`.
   base::LRUCache<std::string, CachedAnchor, std::less<>> task_to_anchor_cache_;
+
+  // Checks on destruction that all observers were removed.
+  base::ObserverList<CriticalActionServiceObserver, /*check_empty=*/true>
+      observers_;
 
   base::WeakPtrFactory<CriticalActionService> weak_ptr_factory_{this};
 };

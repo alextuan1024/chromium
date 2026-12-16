@@ -255,6 +255,16 @@ void BackgroundFetchJobController::DidCompleteRequest(
   CHECK(request, base::NotFatalUntil::M158);
 
   request->SetResult(std::move(result));
+  if (!request->GetURLChain().empty()) {
+    BackgroundFetchCrossOriginFilter filter(
+        registration_id_.storage_key().origin(), *request);
+    request->set_can_populate_body(filter.CanPopulateBody());
+  } else {
+    request->set_can_populate_body(false);
+  }
+  if (!request->can_populate_body()) {
+    has_failed_cors_request_ = true;
+  }
 
   if (request->can_populate_body())
     complete_requests_downloaded_bytes_cache_ += request->GetResponseSize();
@@ -421,7 +431,8 @@ void BackgroundFetchJobController::InitializeUrlLoaderFactory(
               ->CreateURLLoaderNetworkObserverForServiceOrSharedWorker(
                   network::OriginatingProcessId::renderer(
                       network::RendererProcessId(process_id)),
-                  registration_id_.storage_key().origin());
+                  registration_id_.storage_key().origin(),
+                  registration_id_.storage_key());
 
   network::mojom::URLLoaderFactoryParamsPtr factory_params =
       storage_partition->CreateURLLoaderFactoryParams();

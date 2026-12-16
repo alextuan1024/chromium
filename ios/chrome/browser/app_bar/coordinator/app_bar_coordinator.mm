@@ -19,9 +19,9 @@
 #import "ios/chrome/browser/authentication/ui_bundled/signin/signin_coordinator.h"
 #import "ios/chrome/browser/bubble/model/tab_based_iph_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_browser_agent.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
+#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/menu/ui_bundled/browser_action_factory.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
@@ -30,7 +30,7 @@
 #import "ios/chrome/browser/shared/coordinator/scene/state/tab_grid_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
-#import "ios/chrome/browser/shared/public/commands/app_bar_commands.h"
+#import "ios/chrome/browser/shared/public/commands/actor_overlay_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
@@ -51,7 +51,6 @@
 #import "ui/base/l10n/l10n_util.h"
 
 @interface AppBarCoordinator () <AccountMenuCoordinatorDelegate,
-                                 AppBarCommands,
                                  AppBarMediatorDelegate,
                                  GuidedTourCommands>
 @end
@@ -95,27 +94,17 @@
 
   SceneState* sceneState = _regularBrowser->GetSceneState();
 
-  [regularDispatcher startDispatchingToTarget:self
-                                  forProtocol:@protocol(AppBarCommands)];
-  [incognitoDispatcher startDispatchingToTarget:self
-                                    forProtocol:@protocol(AppBarCommands)];
-
   _viewController = [[AppBarViewController alloc] init];
   _viewController.sceneHandler = sceneHandler;
   _viewController.tabGridHandler = tabGridHandler;
   _viewController.geminiHandler = geminiHandler;
+  if (IsActorEnabled()) {
+    _viewController.actorOverlayHandler =
+        HandlerForProtocol(regularDispatcher, ActorOverlayCommands);
+  }
   _viewController.layoutGuideCenter = LayoutGuideCenterForScene(sceneState);
   _viewController.layoutState = sceneState.layoutState;
   ProfileIOS* profile = _regularBrowser->GetProfile();
-
-  FullscreenController* regularFullscreenController = nullptr;
-  FullscreenController* incognitoFullscreenController = nullptr;
-  if (!IsFullscreenRefactoringEnabled()) {
-    regularFullscreenController =
-        FullscreenController::FromBrowser(_regularBrowser);
-    incognitoFullscreenController =
-        FullscreenController::FromBrowser(_incognitoBrowser);
-  }
 
   BrowserActionFactory* regularActionFactory = [[BrowserActionFactory alloc]
       initWithBrowser:_regularBrowser
@@ -124,33 +113,23 @@
       initWithBrowser:_incognitoBrowser
              scenario:kMenuScenarioHistogramToolbarMenu];
 
-  FullscreenBrowserAgent* regularAgent = nullptr;
-  FullscreenBrowserAgent* incognitoAgent = nullptr;
-  if (IsFullscreenRefactoringEnabled()) {
-    regularAgent = FullscreenBrowserAgent::FromBrowser(_regularBrowser);
-    incognitoAgent = FullscreenBrowserAgent::FromBrowser(_incognitoBrowser);
-  }
+  FullscreenBrowserAgent* regularAgent =
+      FullscreenBrowserAgent::FromBrowser(_regularBrowser);
+  FullscreenBrowserAgent* incognitoAgent =
+      FullscreenBrowserAgent::FromBrowser(_incognitoBrowser);
 
-  WebNavigationBrowserAgent* regularNavigationAgent = nullptr;
-  WebNavigationBrowserAgent* incognitoNavigationAgent = nullptr;
-  TabBasedIPHBrowserAgent* regularTabBasedIPHAgent = nullptr;
-  TabBasedIPHBrowserAgent* incognitoTabBasedIPHAgent = nullptr;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    regularNavigationAgent =
-        WebNavigationBrowserAgent::FromBrowser(_regularBrowser);
-    incognitoNavigationAgent =
-        WebNavigationBrowserAgent::FromBrowser(_incognitoBrowser);
-    regularTabBasedIPHAgent =
-        TabBasedIPHBrowserAgent::FromBrowser(_regularBrowser);
-    incognitoTabBasedIPHAgent =
-        TabBasedIPHBrowserAgent::FromBrowser(_incognitoBrowser);
-  }
+  WebNavigationBrowserAgent* regularNavigationAgent =
+      WebNavigationBrowserAgent::FromBrowser(_regularBrowser);
+  WebNavigationBrowserAgent* incognitoNavigationAgent =
+      WebNavigationBrowserAgent::FromBrowser(_incognitoBrowser);
+  TabBasedIPHBrowserAgent* regularTabBasedIPHAgent =
+      TabBasedIPHBrowserAgent::FromBrowser(_regularBrowser);
+  TabBasedIPHBrowserAgent* incognitoTabBasedIPHAgent =
+      TabBasedIPHBrowserAgent::FromBrowser(_incognitoBrowser);
 
   _mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:_regularBrowser->GetWebStateList()
                    incognitoWebStateList:_incognitoBrowser->GetWebStateList()
-             regularFullscreenController:regularFullscreenController
-           incognitoFullscreenController:incognitoFullscreenController
            regularFullscreenBrowserAgent:regularAgent
          incognitoFullscreenBrowserAgent:incognitoAgent
         regularWebNavigationBrowserAgent:regularNavigationAgent
@@ -179,7 +158,6 @@
                             tabGridState:sceneState.tabGridState
                           incognitoState:sceneState.incognitoState
                 lensOverlayStateNotifier:sceneState.lensOverlayStateNotifier];
-  _mediator.layoutState = sceneState.layoutState;
   _mediator.sceneState = sceneState;
   _mediator.sceneHandler = sceneHandler;
   _mediator.lensOverlayHandler =
@@ -189,12 +167,10 @@
   _mediator.settingsHandler =
       HandlerForProtocol(regularDispatcher, SettingsCommands);
   _mediator.geminiHandler = geminiHandler;
-  if (IsFullscreenRefactoringEnabled()) {
-    _mediator.regularFullscreenHandler =
-        HandlerForProtocol(regularDispatcher, FullscreenCommands);
-    _mediator.incognitoFullscreenHandler =
-        HandlerForProtocol(incognitoDispatcher, FullscreenCommands);
-  }
+  _mediator.regularFullscreenHandler =
+      HandlerForProtocol(regularDispatcher, FullscreenCommands);
+  _mediator.incognitoFullscreenHandler =
+      HandlerForProtocol(incognitoDispatcher, FullscreenCommands);
   _mediator.baseViewController = _viewController;
   _mediator.regularTabGroupsCommands =
       HandlerForProtocol(regularDispatcher, TabGroupsCommands);
@@ -215,10 +191,8 @@
       _regularBrowser->GetSceneState().layoutState;
 
   _containerMediator = [[AppBarContainerMediator alloc]
-      initWithRegularFullscreenController:regularFullscreenController
-            incognitoFullscreenController:incognitoFullscreenController
-            regularFullscreenBrowserAgent:regularAgent
-          incognitoFullscreenBrowserAgent:incognitoAgent];
+      initWithRegularFullscreenBrowserAgent:regularAgent
+            incognitoFullscreenBrowserAgent:incognitoAgent];
   _containerMediator.consumer = _containerViewController;
 
   if (IsBestOfAppGuidedTourEnabled()) {
@@ -348,16 +322,14 @@
                            initWithBrowser:incognitoBrowser
                                   scenario:kMenuScenarioHistogramToolbarMenu]
                      : nil];
-  if (IsFiveButtonAppBarLayoutEnabled()) {
-    [_mediator setIncognitoNavigationBrowserAgent:
-                   incognitoBrowser ? WebNavigationBrowserAgent::FromBrowser(
-                                          incognitoBrowser)
-                                    : nullptr];
-    [_mediator setIncognitoTabBasedIPHBrowserAgent:
-                   incognitoBrowser
-                       ? TabBasedIPHBrowserAgent::FromBrowser(incognitoBrowser)
-                       : nullptr];
-  }
+  [_mediator setIncognitoNavigationBrowserAgent:
+                 incognitoBrowser
+                     ? WebNavigationBrowserAgent::FromBrowser(incognitoBrowser)
+                     : nullptr];
+  [_mediator setIncognitoTabBasedIPHBrowserAgent:
+                 incognitoBrowser
+                     ? TabBasedIPHBrowserAgent::FromBrowser(incognitoBrowser)
+                     : nullptr];
   CommandDispatcher* incognitoDispatcher =
       incognitoBrowser ? _incognitoBrowser->GetCommandDispatcher() : nil;
   _mediator.incognitoTabGroupsCommands =
@@ -365,29 +337,15 @@
           ? HandlerForProtocol(incognitoDispatcher, TabGroupsCommands)
           : nil;
 
-  if (incognitoDispatcher) {
-    [incognitoDispatcher startDispatchingToTarget:self
-                                      forProtocol:@protocol(AppBarCommands)];
-  }
-
-  if (IsFullscreenRefactoringEnabled()) {
-    FullscreenBrowserAgent* incognitoAgent =
-        incognitoBrowser ? FullscreenBrowserAgent::FromBrowser(incognitoBrowser)
-                         : nullptr;
-    [_mediator setIncognitoFullscreenBrowserAgent:incognitoAgent];
-    [_containerMediator setIncognitoFullscreenBrowserAgent:incognitoAgent];
-    _mediator.incognitoFullscreenHandler =
-        incognitoDispatcher
-            ? HandlerForProtocol(incognitoDispatcher, FullscreenCommands)
-            : nil;
-  } else {
-    FullscreenController* incognitoFullscreenController =
-        incognitoBrowser ? FullscreenController::FromBrowser(incognitoBrowser)
-                         : nullptr;
-    [_mediator setIncognitoFullscreenController:incognitoFullscreenController];
-    [_containerMediator
-        setIncognitoFullscreenController:incognitoFullscreenController];
-  }
+  FullscreenBrowserAgent* incognitoAgent =
+      incognitoBrowser ? FullscreenBrowserAgent::FromBrowser(incognitoBrowser)
+                       : nullptr;
+  [_mediator setIncognitoFullscreenBrowserAgent:incognitoAgent];
+  [_containerMediator setIncognitoFullscreenBrowserAgent:incognitoAgent];
+  _mediator.incognitoFullscreenHandler =
+      incognitoDispatcher
+          ? HandlerForProtocol(incognitoDispatcher, FullscreenCommands)
+          : nil;
 }
 
 #pragma mark - GuidedTourCommands
@@ -408,16 +366,6 @@
   [_accountMenuCoordinator stop];
   _accountMenuCoordinator.delegate = nil;
   _accountMenuCoordinator = nil;
-}
-
-#pragma mark - AppBarCommands
-
-- (void)showIPHBackgroundWithCentering:(BOOL)centered {
-  [_viewController showIPHBackgroundWithCentering:centered];
-}
-
-- (void)hideIPHBackground {
-  [_viewController hideIPHBackground];
 }
 
 @end

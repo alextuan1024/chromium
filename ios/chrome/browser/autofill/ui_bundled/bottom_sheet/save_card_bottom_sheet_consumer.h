@@ -73,6 +73,21 @@ typedef NS_ENUM(NSInteger, AboveTitleImageLogoType) {
 // Sets whether the save button should be enabled.
 - (void)setSaveButtonEnabled:(BOOL)enabled;
 
+// Restores previously entered card details and scan baselines on tab return.
+// Must be called before the view loads.
+- (void)restoreCardNumber:(NSString*)cardNumber
+            expirationDate:(NSString*)expirationDate
+            cardholderName:(NSString*)cardholderName
+                       CVC:(NSString*)CVC
+                  nickname:(NSString*)nickname
+         scannedCardNumber:(NSString*)scannedCardNumber
+    scannedExpirationMonth:(NSString*)scannedExpirationMonth
+     scannedExpirationYear:(NSString*)scannedExpirationYear;
+
+// Stops the sheet from logging its offer result, which is logged after the
+// prompt is reshown or expires instead.
+- (void)skipOfferResultLogging;
+
 @end
 
 // Data source protocol to provide data on demand.

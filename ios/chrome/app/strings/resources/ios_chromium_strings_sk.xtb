@@ -93,6 +93,7 @@ Nové záložky sa nebudú môcť ukladať do vášho účtu, kým niektoré neo
 <translation id="2640367368802736659">Tip pre Chromium: vyhľadávajte, čo vidíte, pomocou funkcie Google Lens</translation>
 <translation id="2650312721222849884">Ak chcete vidieť svoje karty vo všetkých zariadeniach, v ktorých používate Chromium, zapnite synchronizáciu</translation>
 <translation id="2684230048001240293">Nastavte si Chromium ako predvolený prehliadač na synchronizovanie kariet, hesiel a platobných údajov vo všetkých zariadeniach</translation>
+<translation id="2718579559592158649">Plňte úlohy pomocou automatickej navigácie v prehliadači Chromium</translation>
 <translation id="2730884209570016437">Chromium nemôže použiť váš fotoaparát, pretože ho práve používa iná aplikácia</translation>
 <translation id="2798503587425057129">Otvorí čitateľský zoznam v prehliadači Chromium.</translation>
 <translation id="28276745681323897">Vo svojom účte Google môžete <ph name="BEGIN_LINK" />spravovať, ktoré údaje prehliadača Chromium sa majú ukladať<ph name="END_LINK" />.
@@ -121,6 +122,7 @@ Nové záložky sa nebudú môcť ukladať do vášho účtu, kým niektoré neo
 Pred prepnutím účtov skúste počkať niekoľko minút. Ak ich prepnete teraz, tieto údaje budú odstránené.</translation>
 <translation id="3440830787838130530">Jednoducho a zabezpečene zdieľajte kópiu hesla so svojou rodinnou skupinou v Správcovi hesiel Google</translation>
 <translation id="3445351634096573377">Otvárajte odkazy zo správ a dokumentov priamo v prehliadači Chromium.</translation>
+<translation id="3452692166512968448">Gemini v prehliadači Chromium používa automatickú navigáciu, aby mohol pracovať vo vašich kartách a plniť zadané úlohy. <ph name="BEGIN_LINK" />Ďalšie informácie<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Nepodporované vo verzii Chromium Canary</translation>
 <translation id="347967311580159871">Ďalšie nastavenia, ktoré zlepšujú prostredie prehliadača Chromium pomocou údajov, nájdete v <ph name="BEGIN_LINK" />službách Googlu<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">Vaše heslo nebolo zdieľané. Skontrolujte internetové pripojenie a uistite sa, že ste sa prihlásili do prehliadača Chromium. Potom to skúste znova.</translation>
@@ -286,11 +288,11 @@ Ak chcete toto nastavenie zmeniť, <ph name="BEGIN_LINK" />odstráňte údaje pr
 <translation id="6680609900732453726">Uchovávajte svoje prehliadanie súkromné pomocou overenia zariadenia pri zavretí prehliadača Chromium</translation>
 <translation id="6696512128741076907">Nastavte Chromium ako predvolený prehliadač, aby ste mohli okamžite otvárať odkazy z iných aplikácií.</translation>
 <translation id="6752854822223394465">Vaša organizácia nastavuje Chromium…</translation>
-<translation id="6777348401413221846">Video v režime celej obrazovky s pokynmi, ako nastaviť Chromium ako predvolený prehliadač: otvorte nastavenia prehliadača Chromium v systéme iOS, klepnite na Predvolený prehliadač a vyberte Chromium.</translation>
 <translation id="6794054469102824109">Otvorí hru Chromium Dino.</translation>
 <translation id="6820823224820483452">Prehliadaču Chromium sa nepodarilo skontrolovať všetky heslá. Skúste to znova zajtra.</translation>
 <translation id="6830782797004194206">Prihlasujte sa rýchlejšie pomocou automatického dopĺňania v prehliadači Chromium</translation>
 <translation id="6831043979455480757">Preložiť</translation>
+<translation id="6832746847700888936">Vyskúšajte Gemini cez Chromium</translation>
 <translation id="6852419005633611413">Získajte prístup k prehliadaču Chromium rýchlejšie z Docku na ploche</translation>
 <translation id="6852799557929001644">Majte prístup k heslám a ďalším údajom prehliadača Chromium v iných aplikáciách v tomto zariadení.</translation>
 <translation id="6911341667534646387">Naďalej používajte údaje prehliadača Chromium vo svojom účte Google</translation>
@@ -321,6 +323,7 @@ Ak chcete toto nastavenie zmeniť, <ph name="BEGIN_LINK" />odstráňte údaje pr
 <translation id="7531461704633548377">Z prehliadača Chromium</translation>
 <translation id="7554983317097061001">Tip pre Chromium: presuňte Chromium do Docku</translation>
 <translation id="7576863740961052505">Správa nastavení prehliadača Chromium</translation>
+<translation id="7656340475565475526">Nechajte Chromium prehliadať za vás</translation>
 <translation id="7674213385180944843">Otvorte Nastavenia &gt; Súkromie &gt; Fotoaparát &gt; Chromium a zapnite fotoaparát.</translation>
 <translation id="7733418656985455268">Tip pre prehliadač Chromium: vyhľadávajte pomocou funkcie Lens</translation>
 <translation id="7747820849741499258">Hľadať v prehliadači Chromium</translation>
@@ -364,6 +367,7 @@ Ak chcete toto nastavenie zmeniť, <ph name="BEGIN_LINK" />odstráňte údaje pr
 <translation id="8663480472502753423">Udržujte prehliadač Chromium aktuálny</translation>
 <translation id="8671588626059602995">Zaistite, aby sa všetky odkazy vždy otvárali v prehliadači Chromium.</translation>
 <translation id="8685813584220679697">Prihláste sa na tomto webe a v prehliadači Chromium.</translation>
+<translation id="86879825373524322">Služba Gemini v prehliadači Chromium môže automaticky pracovať s otvorenými kartami a pomáhať vám vybavovať rôzne úlohy, napríklad rezervovať termíny či vytvárať nákupné košíky. Zobrazuje svoje kroky a pred vykonaním každej citlivej akcie sa snaží získať vaše potvrdenie. Kedykoľvek ju môžete zastaviť alebo prevziať kontrolu.</translation>
 <translation id="8697693743327341604">Ak určitý návrh vyberiete alebo odignorujete, Chromium sa prispôsobí, aby sa vám v budúcnosti zobrazovali relevantnejšie návrhy.</translation>
 <translation id="869832267508702259">Nastavte si Chromium ako predvolený prehliadač a získavajte štatistiky od Gemini, nech prehliadate kdekoľvek</translation>
 <translation id="8698780336333802489">Importovať do prehliadača Chromium</translation>

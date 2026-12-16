@@ -35,13 +35,13 @@
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/system/data_pipe.h"
-#include "net/base/net_errors.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/default_handlers.h"
 #include "services/network/public/cpp/resource_request_body.h"
 #include "services/network/public/mojom/chunked_data_pipe_getter.mojom.h"
 #include "services/network/test/test_data_pipe_getter.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/clipboard/clipboard_format_type.h"
 
 namespace enterprise_connectors {
 namespace {
@@ -63,7 +63,7 @@ class FakeChunkedDataPipeGetter : public network::mojom::ChunkedDataPipeGetter {
 
   // network::mojom::ChunkedDataPipeGetter:
   void GetSize(GetSizeCallback callback) override {
-    std::move(callback).Run(net::OK, data_.size());
+    std::move(callback).Run(data_.size());
   }
   void StartReading(mojo::ScopedDataPipeProducerHandle pipe) override {
     was_read_ = true;
@@ -224,7 +224,7 @@ IN_PROC_BROWSER_TEST_F(ContentAnalysisBrowserTest, PasteAllowed) {
   EnableScanning(BULK_DATA_ENTRY, /*machine_scope=*/true);
 
   ContentAnalysisDelegate::Data data;
-  data.text.emplace_back(text());
+  data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(), text());
   data.reason = ContentAnalysisRequest::CLIPBOARD_PASTE;
   data.clipboard_source.set_url("https://source.com/");
 

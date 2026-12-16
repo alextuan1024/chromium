@@ -51,7 +51,7 @@ public class OtrProfileIdTest {
     public void testOtrProfileIdForRegularProfile() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    Profile profile = ProfileManager.getLastUsedRegularProfile();
+                    Profile profile = mActivityTestRule.getProfile(/* incognito= */ false);
 
                     assertSame(profile, mPage.loadedTabElement.value().getProfile());
 
@@ -66,7 +66,8 @@ public class OtrProfileIdTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     Profile profile =
-                            ProfileManager.getLastUsedRegularProfile()
+                            mActivityTestRule
+                                    .getProfile(/* incognito= */ false)
                                     .getPrimaryOtrProfile(/* createIfNeeded= */ true);
 
                     // OtrProfileId should not be null for primary OTR profile and it should be the
@@ -83,7 +84,8 @@ public class OtrProfileIdTest {
                 () -> {
                     OtrProfileId otrProfileId = new OtrProfileId(TEST_OTR_PROFILE_ID_ONE);
                     Profile profile =
-                            ProfileManager.getLastUsedRegularProfile()
+                            mActivityTestRule
+                                    .getProfile(/* incognito= */ false)
                                     .getOffTheRecordProfile(
                                             otrProfileId, /* createIfNeeded= */ true);
 
@@ -99,17 +101,20 @@ public class OtrProfileIdTest {
     public void testSerializationAndDeserialization_success() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
                     OtrProfileId otrProfileId = new OtrProfileId(TEST_OTR_PROFILE_ID_ONE);
                     Profile profile =
-                            ProfileManager.getLastUsedRegularProfile()
-                                    .getOffTheRecordProfile(
-                                            otrProfileId, /* createIfNeeded= */ true);
+                            regularProfile.getOffTheRecordProfile(
+                                    otrProfileId, /* createIfNeeded= */ true);
                     String serializedId = OtrProfileId.serialize(profile.getOtrProfileId());
 
                     // Check whether deserialized version from serialized version equals with the
                     // original OtrProfileId.
-                    OtrProfileId deserializedId = OtrProfileId.deserialize(serializedId);
+                    OtrProfileId deserializedId =
+                            OtrProfileId.deserializeAndVerify(serializedId, regularProfile);
                     assertThat(deserializedId).isEqualTo(profile.getOtrProfileId());
+                    assertThat(OtrProfileId.deserializeAndVerify(serializedId, profile))
+                            .isEqualTo(profile.getOtrProfileId());
                 });
     }
 
@@ -118,11 +123,11 @@ public class OtrProfileIdTest {
     public void testSerializationAndDeserialization_fail() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
                     OtrProfileId otrProfileId = new OtrProfileId(TEST_OTR_PROFILE_ID_ONE);
                     Profile profile =
-                            ProfileManager.getLastUsedRegularProfile()
-                                    .getOffTheRecordProfile(
-                                            otrProfileId, /* createIfNeeded= */ true);
+                            regularProfile.getOffTheRecordProfile(
+                                    otrProfileId, /* createIfNeeded= */ true);
                     String serializedId = OtrProfileId.serialize(profile.getOtrProfileId());
 
                     // Break serialized id by adding a char to test failure scenario.
@@ -130,7 +135,7 @@ public class OtrProfileIdTest {
                     // Try to deserialize from the broken serialized version. This should throw
                     // exception.
                     try {
-                        OtrProfileId.deserialize(brokenSerializedId);
+                        OtrProfileId.deserializeAndVerify(brokenSerializedId, regularProfile);
                         Assert.fail(
                                 "The exception should be thrown since given OtrProfileId is not"
                                         + " valid.");
@@ -145,25 +150,26 @@ public class OtrProfileIdTest {
     public void testSerializationAndDeserializationForTwoIdComparision() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
                     // Create first OtrProfileId and profile for TEST_OTR_PROFILE_ID_ONE
                     OtrProfileId otrProfileIdOne = new OtrProfileId(TEST_OTR_PROFILE_ID_ONE);
                     Profile profileOne =
-                            ProfileManager.getLastUsedRegularProfile()
-                                    .getOffTheRecordProfile(
-                                            otrProfileIdOne, /* createIfNeeded= */ true);
+                            regularProfile.getOffTheRecordProfile(
+                                    otrProfileIdOne, /* createIfNeeded= */ true);
                     String serializedIdOne = OtrProfileId.serialize(profileOne.getOtrProfileId());
 
                     // Create second OtrProfileId and profile for TEST_OTR_PROFILE_ID_TWO
                     OtrProfileId otrProfileIdTwo = new OtrProfileId(TEST_OTR_PROFILE_ID_TWO);
                     Profile profileTwo =
-                            ProfileManager.getLastUsedRegularProfile()
-                                    .getOffTheRecordProfile(
-                                            otrProfileIdTwo, /* createIfNeeded= */ true);
+                            regularProfile.getOffTheRecordProfile(
+                                    otrProfileIdTwo, /* createIfNeeded= */ true);
                     String serializedIdTwo = OtrProfileId.serialize(profileTwo.getOtrProfileId());
 
                     // Deserialize the profile ids from serialized version.
-                    OtrProfileId deserializedIdOne = OtrProfileId.deserialize(serializedIdOne);
-                    OtrProfileId deserializedIdTwo = OtrProfileId.deserialize(serializedIdTwo);
+                    OtrProfileId deserializedIdOne =
+                            OtrProfileId.deserializeAndVerify(serializedIdOne, regularProfile);
+                    OtrProfileId deserializedIdTwo =
+                            OtrProfileId.deserializeAndVerify(serializedIdTwo, regularProfile);
                     // Check whether deserialized version of TEST_OTR_PROFILE_ID_ONE and
                     // TEST_OTR_PROFILE_ID_TWO are not equal.
                     assertThat(deserializedIdOne).isNotEqualTo(deserializedIdTwo);
@@ -175,11 +181,14 @@ public class OtrProfileIdTest {
     public void testSerializationForRegularProfile() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
                     // Deserialize the profile ids from serialized version.
-                    OtrProfileId deserializedNullValue = OtrProfileId.deserialize(null);
+                    OtrProfileId deserializedNullValue =
+                            OtrProfileId.deserializeAndVerify(null, regularProfile);
                     assertThat(deserializedNullValue).isNull();
 
-                    OtrProfileId deserializedEmptyValue = OtrProfileId.deserialize("");
+                    OtrProfileId deserializedEmptyValue =
+                            OtrProfileId.deserializeAndVerify("", regularProfile);
                     assertThat(deserializedEmptyValue).isNull();
                 });
     }
@@ -194,11 +203,13 @@ public class OtrProfileIdTest {
                     assertThat(otrProfileIdJava).isEqualTo(otrProfileIdNative);
 
                     Profile profileJava =
-                            ProfileManager.getLastUsedRegularProfile()
+                            mActivityTestRule
+                                    .getProfile(/* incognito= */ false)
                                     .getOffTheRecordProfile(
                                             otrProfileIdJava, /* createIfNeeded= */ true);
                     Profile profileNative =
-                            ProfileManager.getLastUsedRegularProfile()
+                            mActivityTestRule
+                                    .getProfile(/* incognito= */ false)
                                     .getOffTheRecordProfile(
                                             otrProfileIdNative, /* createIfNeeded= */ true);
                     assertThat(profileJava).isEqualTo(profileNative);

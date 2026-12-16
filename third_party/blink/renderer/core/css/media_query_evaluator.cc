@@ -35,6 +35,7 @@
 #include "third_party/blink/public/common/css/navigation_controls.h"
 #include "third_party/blink/public/common/css/scripting.h"
 #include "third_party/blink/public/mojom/device_posture/device_posture_provider.mojom-blink.h"
+#include "third_party/blink/public/mojom/manifest/application_context.mojom-blink.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom-blink.h"
 #include "third_party/blink/public/mojom/webpreferences/web_preferences.mojom-blink.h"
 #include "third_party/blink/renderer/core/css/auto_registration.h"
@@ -230,9 +231,10 @@ KleeneValue MediaQueryEvaluator::Eval(
 }
 
 bool MediaQueryEvaluator::DidResultsChange(
-    const HeapVector<MediaQuerySetResult>& result_flags) const {
-  for (const auto& result : result_flags) {
-    if (result.Result() != Eval(result.MediaQueries())) {
+    base::span<const MediaQuerySetResult> results,
+    MediaQueryResultFlags* flags) const {
+  for (const auto& result : results) {
+    if (result.Result() != Eval(result.MediaQueries(), flags)) {
       return true;
     }
   }
@@ -393,6 +395,12 @@ static bool DisplayModeMediaFeatureEval(const MediaQueryExpValue& value,
   mojom::blink::DisplayMode mode = media_values.DisplayMode();
 
   switch (value.Id()) {
+    case CSSValueID::kApplication:
+      // `application` is orthogonal to the applied display mode: it reports
+      // whether the top-level browsing context is an application context and
+      // can match alongside the applied mode (e.g. `browser`).
+      return media_values.ApplicationContext() ==
+             mojom::blink::ApplicationContext::kApplication;
     case CSSValueID::kFullscreen:
       return mode == mojom::blink::DisplayMode::kFullscreen;
     case CSSValueID::kStandalone:
@@ -1058,6 +1066,24 @@ static bool PrefersReducedTransparencyMediaFeatureEval(
 
   return (value.Id() == CSSValueID::kNoPreference) ^
          media_values.PrefersReducedTransparency();
+}
+
+static bool PrefersBoldTextMediaFeatureEval(const MediaQueryExpValue& value,
+                                            MediaQueryOperator,
+                                            const MediaValues& media_values) {
+  UseCounter::Count(media_values.GetDocument(),
+                    WebFeature::kPrefersBoldTextMediaFeature);
+
+  if (!value.IsValid()) {
+    return media_values.PrefersBoldText();
+  }
+
+  if (!value.IsId()) {
+    return false;
+  }
+
+  return (value.Id() == CSSValueID::kNoPreference) ^
+         media_values.PrefersBoldText();
 }
 
 static bool AnyPointerMediaFeatureEval(const MediaQueryExpValue& value,
@@ -1756,6 +1782,9 @@ unsigned ConversionFlagsToUnitFlags(
                           static_cast<Flags>(Flag::kGlyphRelative))) {
     unit_flags |= UnitFlags::kFontRelative;
   }
+  if (conversion_flags & static_cast<Flags>(Flag::kGlyphRelative)) {
+    unit_flags |= UnitFlags::kGlyphRelative;
+  }
   if (conversion_flags & (static_cast<Flags>(Flag::kRootFontRelative) |
                           static_cast<Flags>(Flag::kRlhRelative))) {
     unit_flags |= UnitFlags::kRootRelative;
@@ -1773,8 +1802,13 @@ unsigned ConversionFlagsToUnitFlags(
   if (conversion_flags & static_cast<Flags>(Flag::kSiblingRelative)) {
     unit_flags |= UnitFlags::kTreeCounting;
   }
-  if (conversion_flags & static_cast<Flags>(Flag::kLhRelative)) {
+  if (conversion_flags & (static_cast<Flags>(Flag::kLhRelative) |
+                          static_cast<Flags>(Flag::kRlhRelative))) {
     unit_flags |= UnitFlags::kLineHeightRelative;
+  }
+  if (conversion_flags &
+      static_cast<Flags>(Flag::kLogicalDirectionRelative)) {
+    unit_flags |= UnitFlags::kLogicalDirectionRelative;
   }
 
   return unit_flags;

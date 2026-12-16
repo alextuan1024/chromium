@@ -49,6 +49,7 @@
 #include "ui/base/window_open_disposition_utils.h"
 
 #if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
 #include "chrome/browser/web_applications/preinstalled_web_app_manager.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #endif
@@ -123,7 +124,8 @@ base::DictValue MostVisitedHandler::GetWebUIDataSourceDict() {
       {"linkDone", IDS_NTP_CUSTOM_LINKS_DONE},
       {"linkEditedMsg", IDS_NTP_CONFIRM_MSG_SHORTCUT_EDITED},
       {"linkRemove", IDS_NTP_CUSTOM_LINKS_REMOVE},
-      {"shortcutReorder", IDS_NTP_CUSTOM_LINKS_REORDER},
+      {"shortcutReorder", IDS_NTP_CUSTOM_LINKS_REARRANGE},
+      {"shortcutReorderTooltip", IDS_NTP_CUSTOM_LINKS_REARRANGE_TOOLTIP},
       {"shortcutReorderA11y", IDS_NTP_SHORTCUT_REORDER_A11Y},
       {"shortcutMovedA11y", IDS_NTP_SHORTCUT_MOVED_A11Y},
       {"linkRemoveA11y", IDS_NTP_MOST_VISITED_SITES_REMOVE},
@@ -247,11 +249,14 @@ void MostVisitedHandler::ReorderMostVisitedTile(
 }
 
 void MostVisitedHandler::UndoMostVisitedAutoRemoval() {
-  DisableShortcutsAutoRemoval(profile_);
-  // Set the pref to true to show the shortcuts.
-  profile_->GetPrefs()->SetBoolean(ntp_prefs::kNtpShortcutsVisible, true);
+  // Log before mutating preferences and avoid touching `this` afterwards in
+  // case a synchronous pref observer destroys this handler's WebContents.
   logger_->LogEvent(NTP_SHORTCUTS_AUTO_REMOVE_UNDO,
                     base::TimeDelta() /* unused */);
+  PrefService* prefs = profile_->GetPrefs();
+  DisableShortcutsAutoRemoval(profile_);
+  // Set the pref to true to show the shortcuts.
+  prefs->SetBoolean(ntp_prefs::kNtpShortcutsVisible, true);
 }
 
 void MostVisitedHandler::UndoMostVisitedTileAction(
@@ -357,12 +362,19 @@ void MostVisitedHandler::OnMostVisitedTileNavigation(
       navigation_handle_callback =
           page_load_metrics::NavigationInitiatorHolder::AttacherCallback(
               chrome_navigation_initiator::kNewTabPage);
-  web_contents_->OpenURL(
-      content::OpenURLParams::CreateBrowserInitiated(
-          tile->url, disposition,
-          tile->is_query_tile ? ui::PAGE_TRANSITION_LINK
-                              : ui::PAGE_TRANSITION_AUTO_BOOKMARK),
-      std::move(navigation_handle_callback));
+  [[maybe_unused]] content::WebContents* const navigated_contents =
+      web_contents_->OpenURL(
+          content::OpenURLParams::CreateBrowserInitiated(
+              tile->url, disposition,
+              tile->is_query_tile ? ui::PAGE_TRANSITION_LINK
+                                  : ui::PAGE_TRANSITION_AUTO_BOOKMARK),
+          std::move(navigation_handle_callback));
+#if !BUILDFLAG(IS_ANDROID)
+  if (!tile->is_query_tile && tile->url.is_valid()) {
+    PickUpCujController::NotifyRevisit(
+        PickUpCujController::EntryPoint::kNtpShortcut, navigated_contents);
+  }
+#endif
 }
 
 void MostVisitedHandler::GetMostVisitedExpandedState(
@@ -552,6 +564,9 @@ bool MostVisitedHandler::MaybeRemoveStaleShortcuts() {
             prefs->SetBoolean(ntp_prefs::kNtpShortcutsVisible, false);
             prefs->SetBoolean(ntp_prefs::kNtpShortcutsAutoRemovalDisabled,
                               true);
+            if (!handler) {
+              return;
+            }
             handler->page_->OnMostVisitedTilesAutoRemoval();
             handler->logger_->LogEvent(NTP_SHORTCUTS_AUTO_REMOVE,
                                        base::TimeDelta());

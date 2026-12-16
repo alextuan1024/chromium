@@ -860,4 +860,479 @@ describe('ActionDispatcher', () => {
     await dispatchPromise;
     assert.deepEqual(events, ['rAF', 'elementCenter', 'elementCenter']);
   });
+
+  it('shifts single-character key values while Shift is held and restores unshifted keyUp after Shift release', async () => {
+    inputState.getOrCreate('keyboard', SourceType.Key);
+    getOrCreateHiddenSandbox.resolves({
+      callFunction: sinon.stub().resolves({
+        type: 'success',
+        result: {type: 'boolean', value: false},
+      }),
+    });
+
+    // Case 1: keyUp('b') while Shift is still depressed (e.g. reversed releaseActions order).
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '\uE008'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: 'b'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: 'b'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '\uE008'}}],
+    ]);
+
+    // Case 2: Shift released before keyUp('b') still matches normalized 'b' in pressed set.
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '\uE008'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: 'b'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '\uE008'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: 'b'}}],
+    ]);
+
+    // Case 3: Characters whose uppercase expands to multiple code points (e.g. 'ß' -> 'SS') keep single-char key and text.
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '\uE008'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: 'ß'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: 'ß'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '\uE008'}}],
+    ]);
+
+    // Case 4: Complex/supplementary graphemes (isGrapheme === true) remain unchanged when Shift is held.
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '\uE008'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: '😄'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '😄'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '\uE008'}}],
+    ]);
+
+    const keyEvents = sendCommand.args
+      .filter(([method]) => method === 'Input.dispatchKeyEvent')
+      .map(([, params]) => {
+        const {type, key, code, text, unmodifiedText, modifiers} = params as {
+          type: string;
+          key: string;
+          code?: string;
+          text?: string;
+          unmodifiedText?: string;
+          modifiers: number;
+        };
+        return {type, key, code, text, unmodifiedText, modifiers};
+      });
+
+    assert.deepEqual(keyEvents, [
+      // Case 1
+      {
+        type: 'rawKeyDown',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 8,
+      },
+      {
+        type: 'keyDown',
+        key: 'B',
+        code: 'KeyB',
+        text: 'B',
+        unmodifiedText: 'B',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'B',
+        code: 'KeyB',
+        text: 'B',
+        unmodifiedText: 'B',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 0,
+      },
+      // Case 2
+      {
+        type: 'rawKeyDown',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 8,
+      },
+      {
+        type: 'keyDown',
+        key: 'B',
+        code: 'KeyB',
+        text: 'B',
+        unmodifiedText: 'B',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 0,
+      },
+      {
+        type: 'keyUp',
+        key: 'b',
+        code: 'KeyB',
+        text: 'b',
+        unmodifiedText: 'b',
+        modifiers: 0,
+      },
+      // Case 3
+      {
+        type: 'rawKeyDown',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 8,
+      },
+      {
+        type: 'keyDown',
+        key: 'ß',
+        code: undefined,
+        text: 'ß',
+        unmodifiedText: 'ß',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'ß',
+        code: undefined,
+        text: 'ß',
+        unmodifiedText: 'ß',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 0,
+      },
+      // Case 4
+      {
+        type: 'rawKeyDown',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 8,
+      },
+      {
+        type: 'keyDown',
+        key: '😄',
+        code: undefined,
+        text: '😄',
+        unmodifiedText: '😄',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: '😄',
+        code: undefined,
+        text: '😄',
+        unmodifiedText: '😄',
+        modifiers: 8,
+      },
+      {
+        type: 'keyUp',
+        key: 'Shift',
+        code: 'ShiftLeft',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 0,
+      },
+    ]);
+  });
+
+  it('defaults mouse force to 0.5 when pressed and 0 when unpressed', async () => {
+    await dispatcher.dispatchActions([
+      [{id: 'mouse', action: {type: 'pointerMove', x: 10, y: 10}}],
+      [{id: 'mouse', action: {type: 'pointerDown', button: 0}}],
+      [{id: 'mouse', action: {type: 'pointerMove', x: 20, y: 20}}],
+      [{id: 'mouse', action: {type: 'pointerDown', button: 2}}],
+      [{id: 'mouse', action: {type: 'pointerUp', button: 2}}],
+      [{id: 'mouse', action: {type: 'pointerUp', button: 0}}],
+      [{id: 'mouse', action: {type: 'pointerMove', x: 30, y: 30}}],
+    ]);
+
+    const dispatched = sendCommand.args
+      .filter(([method]) => method === 'Input.dispatchMouseEvent')
+      .map(([, params]) => {
+        const event = params as {type: string; force?: number};
+        return [event.type, event.force];
+      });
+
+    assert.deepEqual(dispatched, [
+      ['mouseMoved', 0],
+      ['mousePressed', 0.5],
+      ['mouseMoved', 0.5],
+      ['mousePressed', 0.5],
+      ['mouseReleased', 0.5],
+      ['mouseReleased', 0],
+      ['mouseMoved', 0],
+    ]);
+  });
+
+  it('preserves explicit pressure on pointer actions', async () => {
+    await dispatcher.dispatchActions([
+      [
+        {
+          id: 'mouse',
+          action: {type: 'pointerMove', x: 10, y: 10, pressure: 0.25},
+        },
+      ],
+      [
+        {
+          id: 'mouse',
+          action: {type: 'pointerDown', button: 0, pressure: 0.75},
+        },
+      ],
+      [
+        {
+          id: 'mouse',
+          action: {type: 'pointerMove', x: 20, y: 20, pressure: 0.35},
+        },
+      ],
+    ]);
+
+    const dispatched = sendCommand.args
+      .filter(([method]) => method === 'Input.dispatchMouseEvent')
+      .map(([, params]) => {
+        const event = params as {type: string; force?: number};
+        return [event.type, event.force];
+      });
+
+    assert.deepEqual(dispatched, [
+      ['mouseMoved', 0.25],
+      ['mousePressed', 0.75],
+      ['mouseMoved', 0.35],
+    ]);
+  });
+
+  it('falls back to rawKeyDown + Input.insertText for graphemes exceeding CDP kTextLengthCap', async () => {
+    inputState.getOrCreate('keyboard', SourceType.Key);
+    getOrCreateHiddenSandbox.resolves({
+      callFunction: sinon.stub().resolves({
+        type: 'success',
+        result: {type: 'boolean', value: false},
+      }),
+    });
+
+    const rawKeyDownDeferred = new Deferred<unknown>();
+    let deferredUsed = false;
+    sendCommand.callsFake((method, params) => {
+      if (
+        !deferredUsed &&
+        method === 'Input.dispatchKeyEvent' &&
+        (params as {type: string}).type === 'rawKeyDown'
+      ) {
+        deferredUsed = true;
+        return rawKeyDownDeferred;
+      }
+      return Promise.resolve({});
+    });
+
+    // '🤷🏽‍♀️' is 7 UTF-16 code units (> 3); '🇺🇸' is 4 UTF-16 code units (> 3).
+    const dispatchPromise = dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '🤷🏽‍♀️'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: '🤷🏽‍♀️'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '🤷🏽‍♀️'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: '🇺🇸'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '🇺🇸'}}],
+    ]);
+
+    // Verify `Input.insertText` waits for `rawKeyDown` to complete first.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(
+      sendCommand.args.map(([method]) => method),
+      ['Input.dispatchKeyEvent'],
+    );
+
+    rawKeyDownDeferred.resolve({});
+    await dispatchPromise;
+
+    const commands = sendCommand.args.map(([method, params]) => {
+      if (method === 'Input.insertText') {
+        return {method, text: (params as {text: string}).text};
+      }
+      const {type, key, text, unmodifiedText, autoRepeat} = params as {
+        type: string;
+        key: string;
+        text?: string;
+        unmodifiedText?: string;
+        autoRepeat?: boolean;
+      };
+      return {method, type, key, text, unmodifiedText, autoRepeat};
+    });
+
+    assert.deepEqual(commands, [
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'rawKeyDown',
+        key: '🤷🏽‍♀️',
+        text: undefined,
+        unmodifiedText: undefined,
+        autoRepeat: false,
+      },
+      {
+        method: 'Input.insertText',
+        text: '🤷🏽‍♀️',
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'rawKeyDown',
+        key: '🤷🏽‍♀️',
+        text: undefined,
+        unmodifiedText: undefined,
+        autoRepeat: true,
+      },
+      {
+        method: 'Input.insertText',
+        text: '🤷🏽‍♀️',
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyUp',
+        key: '🤷🏽‍♀️',
+        text: undefined,
+        unmodifiedText: undefined,
+        autoRepeat: undefined,
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'rawKeyDown',
+        key: '🇺🇸',
+        text: undefined,
+        unmodifiedText: undefined,
+        autoRepeat: false,
+      },
+      {
+        method: 'Input.insertText',
+        text: '🇺🇸',
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyUp',
+        key: '🇺🇸',
+        text: undefined,
+        unmodifiedText: undefined,
+        autoRepeat: undefined,
+      },
+    ]);
+  });
+
+  it('keeps Input.dispatchKeyEvent directly for graphemes up to 3 UTF-16 code units', async () => {
+    inputState.getOrCreate('keyboard', SourceType.Key);
+    getOrCreateHiddenSandbox.resolves({
+      callFunction: sinon.stub().resolves({
+        type: 'success',
+        result: {type: 'boolean', value: false},
+      }),
+    });
+
+    // '\u1100\u1161\u11A8' ("각") is exactly 3 UTF-16 code units.
+    const value = '\u1100\u1161\u11A8';
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value}}],
+    ]);
+
+    const commands = sendCommand.args.map(([method, params]) => {
+      const {type, key, text, unmodifiedText} = params as {
+        type: string;
+        key: string;
+        text?: string;
+        unmodifiedText?: string;
+      };
+      return {method, type, key, text, unmodifiedText};
+    });
+
+    assert.deepEqual(commands, [
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyDown',
+        key: value,
+        text: value,
+        unmodifiedText: value,
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyUp',
+        key: value,
+        text: value,
+        unmodifiedText: value,
+      },
+    ]);
+  });
+
+  it('omits oversized unmodifiedText and skips Input.insertText when Ctrl or Alt suppresses text', async () => {
+    inputState.getOrCreate('keyboard', SourceType.Key);
+    getOrCreateHiddenSandbox.resolves({
+      callFunction: sinon.stub().resolves({
+        type: 'success',
+        result: {type: 'boolean', value: false},
+      }),
+    });
+
+    await dispatcher.dispatchActions([
+      [{id: 'keyboard', action: {type: 'keyDown', value: '\uE009'}}],
+      [{id: 'keyboard', action: {type: 'keyDown', value: '🤷🏽‍♀️'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '🤷🏽‍♀️'}}],
+      [{id: 'keyboard', action: {type: 'keyUp', value: '\uE009'}}],
+    ]);
+
+    const commands = sendCommand.args.map(([method, params]) => {
+      const {type, key, text, unmodifiedText, modifiers} = params as {
+        type: string;
+        key: string;
+        text?: string;
+        unmodifiedText?: string;
+        modifiers?: number;
+      };
+      return {method, type, key, text, unmodifiedText, modifiers};
+    });
+
+    assert.deepEqual(commands, [
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'rawKeyDown',
+        key: 'Control',
+        text: '',
+        unmodifiedText: undefined,
+        modifiers: 2,
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'rawKeyDown',
+        key: '🤷🏽‍♀️',
+        text: '',
+        unmodifiedText: undefined,
+        modifiers: 2,
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyUp',
+        key: '🤷🏽‍♀️',
+        text: '',
+        unmodifiedText: undefined,
+        modifiers: 2,
+      },
+      {
+        method: 'Input.dispatchKeyEvent',
+        type: 'keyUp',
+        key: 'Control',
+        text: undefined,
+        unmodifiedText: undefined,
+        modifiers: 0,
+      },
+    ]);
+  });
 });

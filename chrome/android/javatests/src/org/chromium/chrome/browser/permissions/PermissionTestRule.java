@@ -5,20 +5,27 @@
 package org.chromium.chrome.browser.permissions;
 
 import static androidx.test.espresso.action.ViewActions.click;
-import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
 import static androidx.test.espresso.matcher.ViewMatchers.withContentDescription;
+import static androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility;
 import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static androidx.test.espresso.matcher.ViewMatchers.withTagValue;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
+import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.is;
 
 import static org.chromium.base.test.transit.ViewFinder.waitForView;
 
+import android.graphics.Rect;
+import android.view.View;
+
 import androidx.annotation.IdRes;
 import androidx.annotation.IntDef;
+import androidx.test.espresso.UiController;
 import androidx.test.espresso.ViewAction;
+import androidx.test.espresso.matcher.ViewMatchers.Visibility;
 
+import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 import org.junit.Assert;
 import org.junit.rules.TestRule;
@@ -37,7 +44,7 @@ import org.chromium.base.test.util.ForgivingClickAction;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.chrome.browser.omnibox.LocationBarCoordinator;
-import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.test.transit.BaseCtaTransitTestRule;
@@ -380,11 +387,11 @@ public class PermissionTestRule implements TestRule {
      * @param enable_quiet_ui Whether to enable Quiet UI.
      */
     public void resetNotificationsSettingsForTest(boolean enableQuietUi) {
+        Profile profile = mCtaTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    WebsitePreferenceBridge.resetNotificationsSettingsForTest(
-                            ProfileManager.getLastUsedRegularProfile());
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
+                    WebsitePreferenceBridge.resetNotificationsSettingsForTest(profile);
+                    UserPrefs.get(profile)
                             .setBoolean(
                                     "profile.content_settings.enable_quiet_permission_ui.notifications",
                                     enableQuietUi);
@@ -402,10 +409,11 @@ public class PermissionTestRule implements TestRule {
             String url,
             @ContentSetting int setting,
             @ContentSettingsType.EnumType int contentSettingsType) {
+        Profile profile = mCtaTestRule.getProfile(false);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     WebsitePreferenceBridge.setPermissionSettingForOrigin(
-                            /* browserContextHandle= */ ProfileManager.getLastUsedRegularProfile(),
+                            /* browserContextHandle= */ profile,
                             contentSettingsType,
                             /* origin= */ url,
                             /* embedder= */ url,
@@ -422,10 +430,11 @@ public class PermissionTestRule implements TestRule {
     public @ContentSetting int getPermissionSettingWithEmbargo(
             @ContentSettingsType.EnumType int contentSettingsType, String pageUrl) {
         String url = getURL(pageUrl);
+        Profile profile = mCtaTestRule.getProfile(false);
         return ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     return WebsitePreferenceBridge.getContentSettingWithEmbargo(
-                            /* browserContextHandle= */ ProfileManager.getLastUsedRegularProfile(),
+                            /* browserContextHandle= */ profile,
                             /* contentSettingsType= */ contentSettingsType,
                             /* origin= */ url,
                             /* embedder= */ url);
@@ -439,10 +448,11 @@ public class PermissionTestRule implements TestRule {
      */
     public GeolocationSetting getGeolocationSettingForOrigin(String pageUrl) {
         String url = getURL(pageUrl);
+        Profile profile = mCtaTestRule.getProfile(false);
         return ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     return WebsitePreferenceBridge.getGeolocationSettingForOrigin(
-                            /* browserContextHandle= */ ProfileManager.getLastUsedRegularProfile(),
+                            /* browserContextHandle= */ profile,
                             /* origin= */ url,
                             /* embedder= */ url);
                 });
@@ -681,9 +691,41 @@ public class PermissionTestRule implements TestRule {
         ViewAction clickAction =
                 useForgivingClick ? ForgivingClickAction.forgivingClick() : click();
 
-        // isDisplayed() disambiguates from a GONE button with the same tag in the dialog.
-        waitForView(withTagValue(is(ModalDialogView.getTagForButtonType(buttonId))), isDisplayed())
-                .performViewAction(clickAction);
+        // withEffectiveVisibility(VISIBLE) disambiguates from a GONE button with the same tag in
+        // the dialog, while still matching buttons scrolled below the viewport on short screens.
+        var button =
+                waitForView(
+                        allOf(
+                                withTagValue(is(ModalDialogView.getTagForButtonType(buttonId))),
+                                withEffectiveVisibility(Visibility.VISIBLE)),
+                        ViewElement.newOptions().displayingAtLeast(0).build());
+        button.performViewAction(scrollIntoView());
+        button.performViewAction(clickAction);
+    }
+
+    /**
+     * Scrolls the view into the visible viewport if it is inside a scrollable container. Unlike
+     * {@code ViewActions.scrollTo()}, this is a no-op when the view is not inside a ScrollView.
+     */
+    public static ViewAction scrollIntoView() {
+        return new ViewAction() {
+            @Override
+            public Matcher<View> getConstraints() {
+                return withEffectiveVisibility(Visibility.VISIBLE);
+            }
+
+            @Override
+            public String getDescription() {
+                return "scroll view into visible viewport";
+            }
+
+            @Override
+            public void perform(UiController uiController, View view) {
+                view.requestRectangleOnScreen(
+                        new Rect(0, 0, view.getWidth(), view.getHeight()), /* immediate= */ true);
+                uiController.loopMainThreadUntilIdle();
+            }
+        };
     }
 
     /** Wait for the permission dialog to be in the expected shown state. */

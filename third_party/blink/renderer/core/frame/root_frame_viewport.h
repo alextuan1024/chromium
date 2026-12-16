@@ -54,6 +54,7 @@ class CORE_EXPORT RootFrameViewport final
 
   // ScrollableArea Implementation
   void DidUpdateVisualViewport() override;
+  void UpdateScrollbarProportions() override;
   PhysicalOffset LocalToScrollOriginOffset() const final;
   bool IsRootFrameViewport() const override { return true; }
   PhysicalRect ScrollIntoView(
@@ -113,7 +114,6 @@ class CORE_EXPORT RootFrameViewport final
   void CancelProgrammaticScrollAnimation() override;
   mojom::blink::ScrollBehavior ScrollBehaviorStyle() const override;
   mojom::blink::ColorScheme UsedColorSchemeScrollbars() const override;
-  void ClearScrollableArea() override;
   LayoutBox* GetLayoutBox() const override;
   gfx::QuadF LocalToVisibleContentQuad(const gfx::QuadF&,
                                        const LayoutObject*,

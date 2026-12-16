@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/run_loop.h"
 #include "base/strings/stringprintf.h"
@@ -23,10 +24,14 @@
 #include "build/build_config.h"
 #include "mojo/public/cpp/base/big_buffer.h"
 #include "mojo/public/cpp/test_support/test_utils.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/frame/frame_ad_evidence.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom-blink.h"
+#include "third_party/blink/public/mojom/forms/form_control_type.mojom-blink.h"
+#include "third_party/blink/public/web/web_autofill_client.h"
 #include "third_party/blink/public/web/web_document.h"
 #include "third_party/blink/public/web/web_script_source.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
@@ -38,6 +43,7 @@
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+#include "third_party/blink/renderer/core/dom/focus_params.h"
 #include "third_party/blink/renderer/core/editing/editing_utilities.h"
 #include "third_party/blink/renderer/core/exported/web_page_popup_impl.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
@@ -289,6 +295,19 @@ class AIPageContentAgentTest : public testing::Test {
     const auto& attributes = *node.content_attributes;
     EXPECT_EQ(attributes.attribute_type,
               mojom::blink::AIPageContentAttributeType::kDialogModeless);
+  }
+
+  void CheckLabelNode(const mojom::blink::AIPageContentNode& node) {
+    const auto& attributes = *node.content_attributes;
+    EXPECT_EQ(attributes.attribute_type,
+              mojom::blink::AIPageContentAttributeType::kLabel);
+  }
+
+  void CheckLabelWithText(const mojom::blink::AIPageContentNode& node,
+                          const String& expected_text) {
+    CheckLabelNode(node);
+    ASSERT_EQ(node.children_nodes.size(), 1u);
+    CheckTextNode(*node.children_nodes[0], expected_text);
   }
 
   void CheckMathNode(const mojom::blink::AIPageContentNode& node,
@@ -1866,8 +1885,8 @@ TEST_F(AIPageContentAgentTest, Table) {
   CheckTableNode(table, "Table caption");
   ASSERT_EQ(table.children_nodes.size(), 5u);
 
-  const auto& caption_text = *table.children_nodes[0];
-  CheckTextNode(caption_text, "Table caption");
+  const auto& caption = *table.children_nodes[0];
+  CheckLabelWithText(caption, "Table caption");
 
   const auto& header1 = *table.children_nodes[1];
   CheckTableRowNode(header1, mojom::blink::AIPageContentTableRowType::kHeader);
@@ -2076,7 +2095,7 @@ TEST_F(AIPageContentAgentTest, FigureCaptionDisplayAsTableCaption) {
   const auto& fig_caption = *figure.children_nodes.at(0);
   ASSERT_TRUE(fig_caption.content_attributes->node_interaction_info);
   EXPECT_EQ(fig_caption.content_attributes->attribute_type,
-            mojom::blink::AIPageContentAttributeType::kContainer);
+            mojom::blink::AIPageContentAttributeType::kLabel);
 
   ASSERT_EQ(fig_caption.children_nodes.size(), 1u);
   const auto& anchor = *fig_caption.children_nodes.at(0);
@@ -2920,8 +2939,8 @@ TEST_F(AIPageContentAgentTest, MathML_InsideHtmlTable) {
   CheckTableNode(table, "Matrix Operations");
   ASSERT_EQ(table.children_nodes.size(), 2u);
 
-  const auto& caption_text = *table.children_nodes[0];
-  CheckTextNode(caption_text, "Matrix Operations");
+  const auto& caption = *table.children_nodes[0];
+  CheckLabelWithText(caption, "Matrix Operations");
 
   const auto& row = *table.children_nodes[1];
   CheckTableRowNode(row, mojom::blink::AIPageContentTableRowType::kBody);
@@ -4317,7 +4336,7 @@ TEST_F(AIPageContentAgentTest, FormWithTextInput) {
             url_test_helpers::ToKURL("https://example.com/submit"));
   EXPECT_EQ(form.children_nodes.size(), 4u);
 
-  CheckTextNode(*form.children_nodes[0], "Lorem Ipsum");
+  CheckLabelWithText(*form.children_nodes[0], "Lorem Ipsum");
 
   const auto& text_input1 = *form.children_nodes[1];
   CheckFormControlNode(text_input1, mojom::blink::FormControlType::kInputText);
@@ -4333,7 +4352,7 @@ TEST_F(AIPageContentAgentTest, FormWithTextInput) {
   EXPECT_EQ(text_input1.children_nodes[0]->children_nodes.size(), 1u);
   CheckTextNode(*text_input1.children_nodes[0]->children_nodes[0], "Lorem");
 
-  CheckTextNode(*form.children_nodes[2], "Ipsum Dolor");
+  CheckLabelWithText(*form.children_nodes[2], "Ipsum Dolor");
 
   const auto& text_input2 = *form.children_nodes[3];
   CheckFormControlNode(text_input2, mojom::blink::FormControlType::kInputText);
@@ -4471,6 +4490,134 @@ TEST_F(AIPageContentAgentTest, NativeReadOnlyTextInput) {
   EXPECT_TRUE(input->content_attributes->form_control_data->is_readonly);
 }
 
+TEST_F(AIPageContentAgentTest, ExplicitAutocompleteSignals) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <datalist id="fruits">
+          <option value="Apple"></option>
+        </datalist>
+        <div id="not-a-datalist"></div>
+        <input id="datalist-input" type="text" list="fruits">
+        <input id="missing-datalist" type="text" list="does-not-exist">
+        <input id="non-datalist-list" type="text" list="not-a-datalist">
+        <input id="password-datalist" type="password" list="fruits">
+        <input id="range-datalist" type="range" list="fruits"
+               aria-autocomplete="list">
+        <input id="number-autocomplete" type="number" aria-autocomplete="list">
+        <input id="aria-inline" type="text" aria-autocomplete="inline">
+        <input id="aria-list" type="text" aria-autocomplete=" LIST ">
+        <input id="aria-both" type="text" role="combobox" aria-autocomplete="Both">
+        <input id="aria-none" type="text" aria-autocomplete="none">
+        <input id="aria-invalid" type="text" aria-autocomplete="invalid">
+        <input id="aria-whitespace" type="text" aria-autocomplete="   ">
+        <input id="button-autocomplete" type="button" value="Click"
+               aria-autocomplete="list">
+        <textarea id="textarea-both" aria-autocomplete="both"></textarea>
+        <div id="aria-textbox" role="textbox" aria-autocomplete="list">Text</div>
+        <div id="aria-searchbox" role="searchbox"
+             aria-autocomplete="inline">Search</div>
+        <div id="aria-combobox" role="combobox"
+             aria-autocomplete="list">Combo</div>
+        <div id="aria-checkbox" role="checkbox"
+             aria-autocomplete="list">Check</div>
+        <input id="key-listener" type="text" onkeydown="return true;">
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+
+  using AriaAutocomplete = mojom::blink::AIPageContentAriaAutocomplete;
+
+  auto expect_form_control =
+      [&](const char* selector, mojom::blink::FormControlType expected_type,
+          bool expected_has_datalist,
+          std::optional<AriaAutocomplete> expected_aria_autocomplete) {
+        SCOPED_TRACE(selector);
+        const auto* node = FindNodeBySelector(selector);
+        ASSERT_TRUE(node);
+        ASSERT_TRUE(node->content_attributes->form_control_data);
+        CheckFormControlNode(*node, expected_type);
+        EXPECT_EQ(node->content_attributes->form_control_data->has_datalist,
+                  expected_has_datalist);
+        EXPECT_EQ(
+            node->content_attributes->form_control_data->aria_autocomplete,
+            expected_aria_autocomplete);
+      };
+
+  expect_form_control("#datalist-input",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/true, std::nullopt);
+  expect_form_control("#missing-datalist",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#non-datalist-list",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#password-datalist",
+                      mojom::blink::FormControlType::kInputPassword,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#range-datalist",
+                      mojom::blink::FormControlType::kInputRange,
+                      /*expected_has_datalist=*/true, std::nullopt);
+  expect_form_control("#number-autocomplete",
+                      mojom::blink::FormControlType::kInputNumber,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kList);
+  expect_form_control("#aria-inline", mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false,
+                      AriaAutocomplete::kInline);
+  expect_form_control("#aria-list", mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kList);
+  expect_form_control("#aria-both", mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kBoth);
+  expect_form_control("#aria-none", mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kNone);
+  expect_form_control("#aria-invalid",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#aria-whitespace",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#button-autocomplete",
+                      mojom::blink::FormControlType::kInputButton,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  expect_form_control("#textarea-both",
+                      mojom::blink::FormControlType::kTextArea,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kBoth);
+  expect_form_control("#aria-textbox",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, AriaAutocomplete::kList);
+  expect_form_control(
+      "#aria-searchbox", mojom::blink::FormControlType::kInputSearch,
+      /*expected_has_datalist=*/false, AriaAutocomplete::kInline);
+  // Non-native role="combobox" maps to kComboBoxGrouping and is emitted as a
+  // container rather than a form control in Blink.
+  const auto* aria_combobox = FindNodeBySelector("#aria-combobox");
+  ASSERT_TRUE(aria_combobox);
+  CheckContainerNode(*aria_combobox);
+  EXPECT_EQ(aria_combobox->content_attributes->aria_role,
+            ax::mojom::blink::Role::kComboBoxGrouping);
+  EXPECT_FALSE(aria_combobox->content_attributes->form_control_data);
+  expect_form_control("#aria-checkbox",
+                      mojom::blink::FormControlType::kInputCheckbox,
+                      /*expected_has_datalist=*/false, std::nullopt);
+
+  // Key-event listeners must remain distinct from explicit datalist/ARIA
+  // autocomplete metadata.
+  expect_form_control("#key-listener",
+                      mojom::blink::FormControlType::kInputText,
+                      /*expected_has_datalist=*/false, std::nullopt);
+  const auto* key_listener = FindNodeBySelector("#key-listener");
+  ASSERT_TRUE(key_listener);
+  ASSERT_TRUE(key_listener->content_attributes->node_interaction_info);
+  EXPECT_THAT(key_listener->content_attributes->node_interaction_info
+                  ->clickability_reasons,
+              testing::Contains(
+                  mojom::blink::AIPageContentClickabilityReason::kKeyEvents));
+}
+
 TEST_F(AIPageContentAgentTest, FrameDefaultLineHeightUsesCssPixels) {
   frame_test_helpers::LoadHTMLString(
       helper_.LocalMainFrame(),
@@ -4531,6 +4678,67 @@ TEST_F(AIPageContentAgentTest,
 
   ASSERT_TRUE(Content()->frame_data);
   EXPECT_EQ(Content()->frame_data->default_line_height_px, 12u);
+}
+
+TEST_F(AIPageContentAgentTest,
+       FrameDefaultLineHeightAvoidsColdFontLoadForNormalLineHeight) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<html style='font-family: Ahem; font-size: 10px; zoom: 2'>"
+      "<body style='font-family: sans-serif'>hello</body></html>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  LoadAhem();
+
+  GetAIPageContent();
+
+  ASSERT_TRUE(Content()->frame_data);
+  EXPECT_EQ(Content()->frame_data->default_line_height_px, 12u);
+}
+
+TEST_F(AIPageContentAgentTest,
+       FrameDefaultLineHeightLoadsPrimaryFontWhenFeatureDisabled) {
+  ScopedAIPageContentAvoidColdFontLoadForLineHeightForTest disable_feature(
+      false);
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<html style='font-family: Ahem; font-size: 10px'>"
+      "<body style='font-family: sans-serif'>hello</body></html>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  LoadAhem();
+
+  GetAIPageContent();
+
+  ASSERT_TRUE(Content()->frame_data);
+  EXPECT_EQ(Content()->frame_data->default_line_height_px, 10u);
+}
+
+TEST_F(AIPageContentAgentTest,
+       FrameDefaultLineHeightUsesCachedPrimaryFontWhenLoaded) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<html style='font-family: Ahem; font-size: 10px'><body>hello</body>"
+      "</html>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  LoadAhem();
+
+  GetAIPageContent();
+
+  ASSERT_TRUE(Content()->frame_data);
+  EXPECT_EQ(Content()->frame_data->default_line_height_px, 10u);
+}
+
+TEST_F(AIPageContentAgentTest,
+       FrameDefaultLineHeightPreservesExplicitLineHeightWithFeatureEnabled) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<html style='font-size: 10px; line-height: 150%; zoom: 2'>"
+      "<body>hello</body></html>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContent();
+
+  ASSERT_TRUE(Content()->frame_data);
+  EXPECT_EQ(Content()->frame_data->default_line_height_px, 15u);
 }
 
 TEST_F(AIPageContentAgentTest, AriaCheckedDoesNotOverrideNativeCheckbox) {
@@ -4640,7 +4848,7 @@ TEST_F(AIPageContentAgentTest, FormWithCheckbox) {
   EXPECT_FALSE(checkbox1.content_attributes->form_control_data->is_checked);
   EXPECT_EQ(checkbox1.children_nodes.size(), 0u);
 
-  CheckTextNode(*form.children_nodes[1], "I have a bike");
+  CheckLabelWithText(*form.children_nodes[1], "I have a bike");
 
   const auto& checkbox2 = *form.children_nodes[2];
   CheckFormControlNode(checkbox2,
@@ -4652,7 +4860,7 @@ TEST_F(AIPageContentAgentTest, FormWithCheckbox) {
   EXPECT_TRUE(checkbox2.content_attributes->form_control_data->is_checked);
   EXPECT_EQ(checkbox2.children_nodes.size(), 0u);
 
-  CheckTextNode(*form.children_nodes[3], "I have a car");
+  CheckLabelWithText(*form.children_nodes[3], "I have a car");
 }
 
 TEST_F(AIPageContentAgentTest, FormWithRadio) {
@@ -4693,7 +4901,7 @@ TEST_F(AIPageContentAgentTest, FormWithRadio) {
   EXPECT_FALSE(radio1.content_attributes->form_control_data->is_checked);
   EXPECT_EQ(radio1.children_nodes.size(), 0u);
 
-  CheckTextNode(*form.children_nodes[1], "I have a bike");
+  CheckLabelWithText(*form.children_nodes[1], "I have a bike");
 
   const auto& radio2 = *form.children_nodes[2];
   CheckFormControlNode(radio2, mojom::blink::FormControlType::kInputRadio);
@@ -4703,7 +4911,7 @@ TEST_F(AIPageContentAgentTest, FormWithRadio) {
   EXPECT_TRUE(radio2.content_attributes->form_control_data->is_checked);
   EXPECT_EQ(radio2.children_nodes.size(), 0u);
 
-  CheckTextNode(*form.children_nodes[3], "I have a car");
+  CheckLabelWithText(*form.children_nodes[3], "I have a car");
 }
 
 TEST_F(AIPageContentAgentTest, FormWithPassword) {
@@ -5469,6 +5677,230 @@ TEST_F(AIPageContentAgentTest, SelectionFromEditContext) {
   EXPECT_EQ(selection.end_dom_node_id, editor_id);
   EXPECT_EQ(selection.start_offset, 6);
   EXPECT_EQ(selection.end_offset, 11);
+}
+
+TEST_F(AIPageContentAgentTest, SelectionFromInvalidatedEditContext) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body data-requests="0">
+          <div id="editor"></div>
+          <script>
+            const editor = document.getElementById('editor');
+            const ec = new EditContext({
+              text: '_',
+              selectionStart: 1,
+              selectionEnd: 1,
+            });
+            editor.editContext = ec;
+            ec.addEventListener('contextrequest', () => {
+              document.body.dataset.requests =
+                  String(Number(document.body.dataset.requests) + 1);
+              ec.updateText(0, ec.text.length, 'Hello world');
+              ec.updateSelection(6, 11);
+            });
+            editor.focus();
+            ec.invalidate();
+          </script>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  Document* doc = helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  {
+    ScopedEditContextOnDemandForTest disabled(false);
+    GetAIPageContent();
+    EXPECT_FALSE(Content()->frame_data->frame_interaction_info->selection);
+    EXPECT_EQ("0", doc->body()->getAttribute(AtomicString("data-requests")));
+  }
+
+  GetAIPageContent();
+  EXPECT_EQ("1", doc->body()->getAttribute(AtomicString("data-requests")));
+
+  const auto& frame_interaction_info =
+      Content()->frame_data->frame_interaction_info;
+  ASSERT_TRUE(frame_interaction_info->selection);
+  const auto& selection = *frame_interaction_info->selection;
+  EXPECT_EQ(selection.selected_text, "world");
+  const DOMNodeId editor_id =
+      DOMNodeIds::IdForNode(doc->getElementById(AtomicString("editor")));
+  EXPECT_EQ(selection.start_dom_node_id, editor_id);
+  EXPECT_EQ(selection.end_dom_node_id, editor_id);
+  EXPECT_EQ(selection.start_offset, 6);
+  EXPECT_EQ(selection.end_offset, 11);
+}
+
+TEST_F(AIPageContentAgentTest,
+       ContextRequestDetachingChildIframePreservesSiblingAndNestedExtraction) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body>
+          <iframe id="f1" srcdoc="<div id='ed1'></div>"></iframe>
+          <iframe id="f2" srcdoc="<p>Sibling frame text</p><iframe id='nested' srcdoc='<div id=&quot;ed2&quot;></div>'></iframe>"></iframe>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  test::RunPendingTasks();
+  test::RunPendingTasks();
+
+  helper_.LocalMainFrame()->ExecuteScript(WebScriptSource(R"JS(
+    const f2 = document.getElementById('f2');
+    const nested = f2.contentDocument.getElementById('nested');
+    const ed2 = nested.contentDocument.getElementById('ed2');
+    const ec2 = new nested.contentWindow.EditContext({
+      text: '_',
+      selectionStart: 1,
+      selectionEnd: 1,
+    });
+    ed2.editContext = ec2;
+    ec2.addEventListener('contextrequest', () => {
+      ec2.updateText(0, ec2.text.length, 'Nested text');
+      ec2.updateSelection(0, 6);
+    });
+    ec2.invalidate();
+
+    const f1 = document.getElementById('f1');
+    const ed1 = f1.contentDocument.getElementById('ed1');
+    const ec1 = new f1.contentWindow.EditContext({text: '_'});
+    ed1.editContext = ec1;
+    ec1.addEventListener('contextrequest', () => {
+      f1.remove();
+      nested.focus();
+      ed2.focus();
+    });
+    f1.focus();
+    ed1.focus();
+    ec1.invalidate();
+  )JS"));
+
+  GetAIPageContent();
+  EXPECT_TRUE(
+      TreeContainsTextSubstring(ContentRootNode(), "Sibling frame text"));
+  ASSERT_EQ(ContentRootNode().children_nodes.size(), 1u);
+  const auto& f2_node = *ContentRootNode().children_nodes[0];
+  CheckIframeNode(f2_node);
+  ASSERT_EQ(f2_node.children_nodes.size(), 1u);
+  ASSERT_EQ(f2_node.children_nodes[0]->children_nodes.size(), 2u);
+  const auto& nested_node = *f2_node.children_nodes[0]->children_nodes[1];
+  CheckIframeNode(nested_node);
+  ASSERT_TRUE(nested_node.content_attributes->iframe_data->content);
+  const auto& nested_frame_data = *nested_node.content_attributes->iframe_data
+                                       ->content->get_local_frame_data();
+  ASSERT_TRUE(nested_frame_data.frame_interaction_info->selection);
+  EXPECT_EQ(nested_frame_data.frame_interaction_info->selection->selected_text,
+            "Nested");
+}
+
+TEST_F(AIPageContentAgentTest,
+       ContextRequestInCrossSiteIframeRespectsSameSiteFilter) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body>
+          <iframe id="cross" sandbox="allow-scripts" srcdoc="<body data-requests='0'><div id='ed'></div><script>
+            const ed = document.getElementById('ed');
+            const ec = new EditContext({
+              text: '_',
+              selectionStart: 1,
+              selectionEnd: 1,
+            });
+            ed.editContext = ec;
+            ec.addEventListener('contextrequest', () => {
+              document.body.dataset.requests =
+                  String(Number(document.body.dataset.requests) + 1);
+              ec.updateText(0, ec.text.length, 'Cross-site text');
+              ec.updateSelection(0, 10);
+            });
+            ec.invalidate();
+          </script></body>"></iframe>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  test::RunPendingTasks();
+
+  auto* iframe = To<HTMLIFrameElement>(
+      helper_.LocalMainFrame()->GetFrame()->GetDocument()->getElementById(
+          AtomicString("cross")));
+  ASSERT_TRUE(iframe);
+  auto* cross_frame = To<LocalFrame>(iframe->ContentFrame());
+  ASSERT_TRUE(cross_frame);
+  Document* cross_doc = cross_frame->GetDocument();
+  ASSERT_TRUE(cross_doc);
+  Element* cross_ed = cross_doc->getElementById(AtomicString("ed"));
+  ASSERT_TRUE(cross_ed);
+  cross_ed->Focus(FocusParams(FocusTrigger::kUserGesture));
+  ASSERT_EQ(cross_doc->FocusedElement(), cross_ed);
+
+  // When `include_same_site_only` is true, the sandboxed opaque-origin iframe
+  // is redacted as cross-site, so `contextrequest` must not be fired.
+  auto same_site_options = GetAIPageContentOptionsForTest();
+  same_site_options->include_same_site_only = true;
+  GetAIPageContent(std::move(same_site_options));
+  EXPECT_EQ("0",
+            cross_doc->body()->getAttribute(AtomicString("data-requests")));
+  ASSERT_EQ(ContentRootNode().children_nodes.size(), 1u);
+  const auto& redacted_node = *ContentRootNode().children_nodes[0];
+  CheckIframeNode(redacted_node);
+  ASSERT_TRUE(redacted_node.content_attributes->iframe_data->content
+                  ->is_redacted_frame_metadata());
+
+  // When `include_same_site_only` is false, the iframe is extracted and its
+  // active EditContext receives `contextrequest`.
+  auto all_frames_options = GetAIPageContentOptionsForTest();
+  all_frames_options->include_same_site_only = false;
+  GetAIPageContent(std::move(all_frames_options));
+  EXPECT_EQ("1",
+            cross_doc->body()->getAttribute(AtomicString("data-requests")));
+  ASSERT_EQ(ContentRootNode().children_nodes.size(), 1u);
+  const auto& extracted_node = *ContentRootNode().children_nodes[0];
+  CheckIframeNode(extracted_node);
+  const auto& cross_frame_data = *extracted_node.content_attributes->iframe_data
+                                      ->content->get_local_frame_data();
+  ASSERT_TRUE(cross_frame_data.frame_interaction_info->selection);
+  EXPECT_EQ(cross_frame_data.frame_interaction_info->selection->selected_text,
+            "Cross-site");
+}
+
+TEST_F(AIPageContentAgentTest, ContextRequestDetachingRootFrameReturnsNullptr) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body>
+          <iframe id="f1" srcdoc="<div id='ed'></div>"></iframe>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+  test::RunPendingTasks();
+
+  helper_.LocalMainFrame()->ExecuteScript(WebScriptSource(R"JS(
+    const f1 = document.getElementById('f1');
+    const ed = f1.contentDocument.getElementById('ed');
+    const ec = new f1.contentWindow.EditContext({text: '_'});
+    ed.editContext = ec;
+    ec.addEventListener('contextrequest', () => {
+      f1.remove();
+    });
+    f1.focus();
+    ed.focus();
+    ec.invalidate();
+  )JS"));
+
+  auto* iframe = To<HTMLIFrameElement>(
+      helper_.LocalMainFrame()->GetFrame()->GetDocument()->getElementById(
+          AtomicString("f1")));
+  ASSERT_TRUE(iframe);
+  Document* child_document = iframe->contentDocument();
+  ASSERT_TRUE(child_document);
+  auto* agent = AIPageContentAgent::GetOrCreateForTesting(*child_document);
+  ASSERT_TRUE(agent);
+
+  // Removing `f1` synchronously detaches `child_document` during
+  // `CleanContextIfNeeded()`, so `ContentBuilder::Build()` bails out with
+  // `nullptr` instead of extracting a detached `Document`.
+  mojom::blink::AIPageContentPtr content =
+      agent->GetAIPageContentInternal(*GetAIPageContentOptionsForTest());
+  EXPECT_FALSE(content);
 }
 
 TEST_F(AIPageContentAgentTest, EditContextSelectionPreferredOverDOMSelection) {
@@ -6955,7 +7387,7 @@ TEST_F(AIPageContentAgentTest, LabelWithForSibling) {
             mojom::AIPageContentRedactionDecision::kNoRedactionNecessary);
 
   const auto& label = *root.children_nodes[1];
-  CheckContainerNode(label);
+  CheckLabelNode(label);
   ASSERT_TRUE(label.content_attributes->node_interaction_info);
   EXPECT_TRUE(label.content_attributes->node_interaction_info
                   ->clickability_reasons.empty());
@@ -6982,7 +7414,7 @@ TEST_F(AIPageContentAgentTest, LabelGeometry) {
   EXPECT_EQ(root.children_nodes.size(), 2u);
 
   const auto& label = *root.children_nodes[0];
-  CheckContainerNode(label);
+  CheckLabelNode(label);
   ASSERT_TRUE(label.content_attributes->node_interaction_info);
   EXPECT_TRUE(label.content_attributes->node_interaction_info
                   ->clickability_reasons.empty());
@@ -7025,7 +7457,7 @@ TEST_F(AIPageContentAgentTest, LabelWithForDescendant) {
 
   const auto& label = *root.children_nodes[0];
   EXPECT_EQ(label.children_nodes.size(), 2u);
-  CheckContainerNode(label);
+  CheckLabelNode(label);
   ASSERT_TRUE(label.content_attributes->node_interaction_info);
   CheckHitTestableButNotInteractive(label);
 
@@ -8299,6 +8731,233 @@ TEST_F(AIPageContentAgentTest, Fieldset) {
 
   const auto& fieldset = *form.children_nodes.at(0);
   CheckHitTestableButNotInteractive(fieldset);
+}
+
+TEST_F(AIPageContentAgentTest, FieldsetLegend) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <fieldset>
+          <legend><span>Shipping</span> address</legend>
+          <legend>Second legend</legend>
+          <input type="text">
+        </fieldset>
+        <fieldset>
+          <legend><h3>Heading inside legend</h3></legend>
+        </fieldset>
+        <fieldset>
+          <legend style="display: none">Display none</legend>
+          <legend style="visibility: hidden">Visibility hidden</legend>
+        </fieldset>
+        <legend>Orphan legend</legend>
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+  const auto& root = ContentRootNode();
+  ASSERT_EQ(root.children_nodes.size(), 4u);
+
+  const auto& fieldset1 = *root.children_nodes.at(0);
+  CheckFormControlNode(fieldset1, mojom::blink::FormControlType::kFieldset);
+  ASSERT_EQ(fieldset1.children_nodes.size(), 3u);
+  const auto& legend1 = *fieldset1.children_nodes.at(0);
+  CheckLabelNode(legend1);
+  ASSERT_EQ(legend1.children_nodes.size(), 2u);
+  CheckContainerNode(*legend1.children_nodes.at(0));
+  ASSERT_EQ(legend1.children_nodes.at(0)->children_nodes.size(), 1u);
+  CheckTextNode(*legend1.children_nodes.at(0)->children_nodes.at(0),
+                "Shipping");
+  CheckTextNode(*legend1.children_nodes.at(1), " address");
+
+  const auto& second_legend = *fieldset1.children_nodes.at(1);
+  CheckLabelWithText(second_legend, "Second legend");
+
+  CheckFormControlNode(*fieldset1.children_nodes.at(2),
+                       mojom::blink::FormControlType::kInputText);
+
+  const auto& fieldset2 = *root.children_nodes.at(1);
+  ASSERT_EQ(fieldset2.children_nodes.size(), 1u);
+  const auto& legend2 = *fieldset2.children_nodes.at(0);
+  CheckLabelNode(legend2);
+  EXPECT_FALSE(legend2.content_attributes->aria_role.has_value());
+  ASSERT_EQ(legend2.children_nodes.size(), 1u);
+  CheckHeadingNode(*legend2.children_nodes.at(0));
+  ASSERT_EQ(legend2.children_nodes.at(0)->children_nodes.size(), 1u);
+  CheckTextNode(*legend2.children_nodes.at(0)->children_nodes.at(0),
+                "Heading inside legend");
+
+  // Invisible <legend> elements are omitted.
+  const auto& fieldset3 = *root.children_nodes.at(2);
+  EXPECT_TRUE(fieldset3.children_nodes.empty());
+
+  const auto& orphan_legend = *root.children_nodes.at(3);
+  CheckLabelWithText(orphan_legend, "Orphan legend");
+  EXPECT_FALSE(orphan_legend.content_attributes->aria_role.has_value());
+}
+
+TEST_F(AIPageContentAgentTest, LabelAndCaptionUseLabelAttributeType) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <label for="name">Name</label>
+        <input id="name" type="text">
+        <table>
+          <caption>Users</caption>
+          <tr><td>Ada</td></tr>
+        </table>
+        <figure>
+          <figcaption>Figure caption</figcaption>
+        </figure>
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+  const auto& root = ContentRootNode();
+  ASSERT_EQ(root.children_nodes.size(), 4u);
+
+  const auto& label = *root.children_nodes.at(0);
+  CheckLabelWithText(label, "Name");
+  EXPECT_FALSE(label.content_attributes->aria_role.has_value());
+
+  const auto& table = *root.children_nodes.at(2);
+  ASSERT_EQ(table.children_nodes.size(), 2u);
+  const auto& caption = *table.children_nodes.at(0);
+  CheckLabelWithText(caption, "Users");
+  EXPECT_FALSE(caption.content_attributes->aria_role.has_value());
+
+  const auto& figure = *root.children_nodes.at(3);
+  ASSERT_EQ(figure.children_nodes.size(), 1u);
+  const auto& figcaption = *figure.children_nodes.at(0);
+  CheckLabelWithText(figcaption, "Figure caption");
+  EXPECT_FALSE(figcaption.content_attributes->aria_role.has_value());
+}
+
+TEST_F(AIPageContentAgentTest, LabelTagsWithExplicitAriaRoles) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <label role="checkbox">Agree</label>
+        <legend role="heading">Section</legend>
+        <figcaption role="region">Summary</figcaption>
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+  const auto& root = ContentRootNode();
+  ASSERT_EQ(root.children_nodes.size(), 3u);
+
+  // ARIA control roles take precedence as kFormControl.
+  const auto& aria_checkbox = *root.children_nodes.at(0);
+  CheckFormControlNode(aria_checkbox,
+                       mojom::blink::FormControlType::kInputCheckbox);
+  EXPECT_EQ(aria_checkbox.content_attributes->aria_role,
+            ax::mojom::blink::Role::kCheckBox);
+
+  // Non-control ARIA roles keep kLabel alongside explicit aria_role.
+  const auto& aria_heading = *root.children_nodes.at(1);
+  CheckLabelWithText(aria_heading, "Section");
+  EXPECT_EQ(aria_heading.content_attributes->aria_role,
+            ax::mojom::blink::Role::kHeading);
+
+  const auto& aria_region = *root.children_nodes.at(2);
+  CheckLabelWithText(aria_region, "Summary");
+  EXPECT_EQ(aria_region.content_attributes->aria_role,
+            ax::mojom::blink::Role::kRegion);
+}
+
+TEST_F(AIPageContentAgentTest, FieldsetLegendOffscreenAndDisabled) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <fieldset disabled style="position: absolute; top: 2000px">
+          <legend>Enabled section <input type="text"></legend>
+          <input type="text">
+        </fieldset>
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+  const auto& root = ContentRootNode();
+  ASSERT_EQ(root.children_nodes.size(), 1u);
+
+  const auto& fieldset = *root.children_nodes.at(0);
+  CheckFormControlNode(fieldset, mojom::blink::FormControlType::kFieldset);
+  ASSERT_EQ(fieldset.children_nodes.size(), 2u);
+
+  const auto& legend = *fieldset.children_nodes.at(0);
+  CheckLabelNode(legend);
+  ASSERT_TRUE(legend.content_attributes->geometry);
+  EXPECT_TRUE(
+      legend.content_attributes->geometry->visible_bounding_box.IsEmpty());
+  ASSERT_EQ(legend.children_nodes.size(), 2u);
+  CheckTextNode(*legend.children_nodes.at(0), "Enabled section ");
+
+  // Per HTML spec, controls inside a disabled <fieldset>'s first <legend> are
+  // not disabled, while controls outside it are disabled.
+  const auto& legend_input = *legend.children_nodes.at(1);
+  CheckFormControlNode(legend_input, mojom::blink::FormControlType::kInputText);
+  ASSERT_TRUE(legend_input.content_attributes->node_interaction_info);
+  EXPECT_FALSE(
+      legend_input.content_attributes->node_interaction_info->is_disabled);
+
+  const auto& disabled_input = *fieldset.children_nodes.at(1);
+  CheckFormControlNode(disabled_input,
+                       mojom::blink::FormControlType::kInputText);
+  ASSERT_TRUE(disabled_input.content_attributes->node_interaction_info);
+  EXPECT_TRUE(
+      disabled_input.content_attributes->node_interaction_info->is_disabled);
+}
+
+TEST_F(AIPageContentAgentTest, FieldsetLegendDefaultModeAndKillswitch) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <body>
+        <fieldset>
+          <legend>Contact info</legend>
+        </fieldset>
+      </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContent();
+  {
+    const auto& root = ContentRootNode();
+    ASSERT_EQ(root.children_nodes.size(), 1u);
+    const auto& fieldset = *root.children_nodes.at(0);
+    ASSERT_EQ(fieldset.children_nodes.size(), 1u);
+    CheckLabelWithText(*fieldset.children_nodes.at(0), "Contact info");
+  }
+
+  ScopedAIPageContentIncludeLabelForTest disable_label(false);
+  GetAIPageContent();
+  {
+    const auto& root = ContentRootNode();
+    ASSERT_EQ(root.children_nodes.size(), 1u);
+    const auto& fieldset = *root.children_nodes.at(0);
+    ASSERT_EQ(fieldset.children_nodes.size(), 1u);
+    CheckTextNode(*fieldset.children_nodes.at(0), "Contact info");
+  }
+
+  GetAIPageContentWithActionableElements();
+  {
+    const auto& root = ContentRootNode();
+    ASSERT_EQ(root.children_nodes.size(), 1u);
+    const auto& fieldset = *root.children_nodes.at(0);
+    ASSERT_EQ(fieldset.children_nodes.size(), 1u);
+    const auto& legend = *fieldset.children_nodes.at(0);
+    CheckContainerNode(legend);
+    ASSERT_EQ(legend.children_nodes.size(), 1u);
+    CheckTextNode(*legend.children_nodes.at(0), "Contact info");
+  }
 }
 
 TEST_F(AIPageContentAgentTest, ShadowDOMInInput) {
@@ -11346,7 +12005,7 @@ TEST_F(AIPageContentAgentTestZOrder, LabelWithText) {
             mojom::blink::AIPageContentAttributeType::kContainer);
   const auto& label = *body.children_nodes.at(0);
   ASSERT_EQ(label.content_attributes->attribute_type,
-            mojom::blink::AIPageContentAttributeType::kContainer);
+            mojom::blink::AIPageContentAttributeType::kLabel);
   const auto& text = *label.children_nodes.at(0);
   ASSERT_EQ(text.content_attributes->attribute_type,
             mojom::blink::AIPageContentAttributeType::kText);
@@ -13056,6 +13715,734 @@ TEST_F(AIPageContentAgentTest, ActionableModeEmitsElementsWithInterestingAria) {
     const auto* kept_idl_p = FindNodeBySelector("#kept-idl-p");
     ASSERT_TRUE(kept_idl_p);
     EXPECT_EQ(kept_idl_p->content_attributes->label, "Specifications");
+  }
+}
+
+// Tests that native `<input type="range">` and `<input type="number">`
+// controls populate `range_data` with HTML bounds, step, and unredacted
+// numeric values, and respect `aria-valuetext` and redaction.
+TEST_F(AIPageContentAgentTest, NativeRangeAndNumberInputsPopulateRangeData) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body>
+          <input id='range-default' type='range'>
+          <input id='range-custom' type='range' min='-10' max='20' step='2.5'
+                 value='5' aria-valuetext='5 units'>
+          <input id='range-step-any' type='range' min='0' max='1' step='any'
+                 value='0.25'>
+          <input id='number-bounded' type='number' min='1' max='10' step='0.5'
+                 value='3.5'>
+          <input id='number-unbounded' type='number'>
+          <input id='number-step-any' type='number' step='any' value='42'>
+          <input id='number-tiny-step' type='number' step='1e-400' value='5'>
+          <input id='number-masked' type='number' min='0' max='9999' step='1'
+                 value='1234' aria-valuetext='secret'
+                 style='-webkit-text-security: disc'>
+          <input id='number-masked-step-any' type='number' step='any'
+                 value='1234' style='-webkit-text-security: disc'>
+          <input id='number-step-any-aria' type='number' step='any'
+                 role='spinbutton' aria-valuenow='99'>
+          <input id='number-inverted' type='number' min='10' max='5' value='7'>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContent();
+
+  // <input type='range'> gets HTML spec defaults (0..100, step 1, value 50).
+  const auto* range_default = FindNodeBySelector("#range-default");
+  ASSERT_TRUE(range_default);
+  CheckFormControlNode(*range_default,
+                       mojom::blink::FormControlType::kInputRange);
+  ASSERT_TRUE(range_default->content_attributes->range_data);
+  EXPECT_EQ(range_default->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(range_default->content_attributes->range_data->max_value, 100.0);
+  EXPECT_EQ(range_default->content_attributes->range_data->current_value, 50.0);
+  EXPECT_EQ(range_default->content_attributes->range_data->step, 1.0);
+  EXPECT_EQ(range_default->content_attributes->form_control_data->field_value,
+            "50");
+
+  const auto* range_custom = FindNodeBySelector("#range-custom");
+  ASSERT_TRUE(range_custom);
+  ASSERT_TRUE(range_custom->content_attributes->range_data);
+  EXPECT_EQ(range_custom->content_attributes->range_data->min_value, -10.0);
+  EXPECT_EQ(range_custom->content_attributes->range_data->max_value, 20.0);
+  EXPECT_EQ(range_custom->content_attributes->range_data->current_value, 5.0);
+  EXPECT_EQ(range_custom->content_attributes->range_data->step, 2.5);
+  EXPECT_EQ(range_custom->content_attributes->form_control_data->field_value,
+            "5 units");
+
+  const auto* range_step_any = FindNodeBySelector("#range-step-any");
+  ASSERT_TRUE(range_step_any);
+  ASSERT_TRUE(range_step_any->content_attributes->range_data);
+  EXPECT_EQ(range_step_any->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(range_step_any->content_attributes->range_data->max_value, 1.0);
+  EXPECT_EQ(range_step_any->content_attributes->range_data->current_value,
+            0.25);
+  EXPECT_FALSE(
+      range_step_any->content_attributes->range_data->step.has_value());
+
+  const auto* number_bounded = FindNodeBySelector("#number-bounded");
+  ASSERT_TRUE(number_bounded);
+  CheckFormControlNode(*number_bounded,
+                       mojom::blink::FormControlType::kInputNumber);
+  ASSERT_TRUE(number_bounded->content_attributes->range_data);
+  EXPECT_EQ(number_bounded->content_attributes->range_data->min_value, 1.0);
+  EXPECT_EQ(number_bounded->content_attributes->range_data->max_value, 10.0);
+  EXPECT_EQ(number_bounded->content_attributes->range_data->current_value, 3.5);
+  EXPECT_EQ(number_bounded->content_attributes->range_data->step, 0.5);
+
+  // <input type='number'> without min/max has no bounds and no current value,
+  // while keeping HTML's effective step of 1.
+  const auto* number_unbounded = FindNodeBySelector("#number-unbounded");
+  ASSERT_TRUE(number_unbounded);
+  ASSERT_TRUE(number_unbounded->content_attributes->range_data);
+  EXPECT_FALSE(
+      number_unbounded->content_attributes->range_data->min_value.has_value());
+  EXPECT_FALSE(
+      number_unbounded->content_attributes->range_data->max_value.has_value());
+  EXPECT_FALSE(number_unbounded->content_attributes->range_data->current_value
+                   .has_value());
+  EXPECT_EQ(number_unbounded->content_attributes->range_data->step, 1.0);
+
+  const auto* number_step_any = FindNodeBySelector("#number-step-any");
+  ASSERT_TRUE(number_step_any);
+  ASSERT_TRUE(number_step_any->content_attributes->range_data);
+  EXPECT_FALSE(
+      number_step_any->content_attributes->range_data->min_value.has_value());
+  EXPECT_FALSE(
+      number_step_any->content_attributes->range_data->max_value.has_value());
+  EXPECT_EQ(number_step_any->content_attributes->range_data->current_value,
+            42.0);
+  EXPECT_FALSE(
+      number_step_any->content_attributes->range_data->step.has_value());
+
+  // Extreme `blink::Decimal` steps that underflow `double` to `0.0` fall back
+  // to the HTML default step of `1.0` rather than omitting `step`.
+  const auto* number_tiny_step = FindNodeBySelector("#number-tiny-step");
+  ASSERT_TRUE(number_tiny_step);
+  ASSERT_TRUE(number_tiny_step->content_attributes->range_data);
+  EXPECT_EQ(number_tiny_step->content_attributes->range_data->step, 1.0);
+  EXPECT_EQ(number_tiny_step->content_attributes->range_data->current_value,
+            5.0);
+
+  // Redacted inputs keep structural bounds/step but redact `current_value` and
+  // `field_value`.
+  const auto* number_masked = FindNodeBySelector("#number-masked");
+  ASSERT_TRUE(number_masked);
+  ASSERT_TRUE(number_masked->content_attributes->range_data);
+  EXPECT_EQ(number_masked->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(number_masked->content_attributes->range_data->max_value, 9999.0);
+  EXPECT_EQ(number_masked->content_attributes->range_data->step, 1.0);
+  EXPECT_FALSE(
+      number_masked->content_attributes->range_data->current_value.has_value());
+  EXPECT_TRUE(number_masked->content_attributes->form_control_data->field_value
+                  .IsNull());
+
+  // Redacting the only populated field (`current_value`) omits `range_data`.
+  const auto* number_masked_step_any =
+      FindNodeBySelector("#number-masked-step-any");
+  ASSERT_TRUE(number_masked_step_any);
+  EXPECT_FALSE(number_masked_step_any->content_attributes->range_data);
+
+  // Native range/number inputs with empty `range_data` do not fall back to
+  // ARIA range extraction even when annotated with an ARIA range role.
+  const auto* number_step_any_aria =
+      FindNodeBySelector("#number-step-any-aria");
+  ASSERT_TRUE(number_step_any_aria);
+  EXPECT_FALSE(number_step_any_aria->content_attributes->range_data);
+
+  // Inverted bounds (`max < min`) clamp `max_value` to `min_value`.
+  const auto* number_inverted = FindNodeBySelector("#number-inverted");
+  ASSERT_TRUE(number_inverted);
+  ASSERT_TRUE(number_inverted->content_attributes->range_data);
+  EXPECT_EQ(number_inverted->content_attributes->range_data->min_value, 10.0);
+  EXPECT_EQ(number_inverted->content_attributes->range_data->max_value, 10.0);
+
+  // Clearing a previously masked input transitions `redaction_decision` to
+  // `kUnredacted_EmptyCustomPassword`, which must still suppress
+  // `aria-valuetext`.
+  Document* document = helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  auto* masked_input = To<HTMLInputElement>(
+      document->getElementById(AtomicString("number-masked")));
+  ASSERT_TRUE(masked_input);
+  masked_input->SetValue(g_empty_string);
+  document->UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+
+  GetAIPageContent();
+  const auto* number_masked_cleared = FindNodeBySelector("#number-masked");
+  ASSERT_TRUE(number_masked_cleared);
+  EXPECT_EQ(number_masked_cleared->content_attributes->redaction_decision,
+            mojom::blink::AIPageContentRedactionDecision::
+                kUnredacted_EmptyCustomPassword);
+  EXPECT_EQ(
+      number_masked_cleared->content_attributes->form_control_data->field_value,
+      "");
+}
+
+// Tests that ARIA range widgets (`slider`, `spinbutton`, `progressbar`,
+// `meter`, `scrollbar`) populate `range_data` from explicit ARIA numeric
+// attributes (including `<input type="text" role="spinbutton">`), respect
+// redaction on password inputs, and omit non-numeric or empty range metadata.
+TEST_F(AIPageContentAgentTest, AriaRangeWidgetsPopulateRangeData) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+        <body>
+          <div id='slider' role='slider' tabindex='0' aria-valuemin='0'
+               aria-valuemax='10' aria-valuenow='4.5'
+               aria-valuetext='4.5 stars'></div>
+          <div id='spinbutton' role='spinbutton' tabindex='0'
+               aria-valuemin='-5' aria-valuemax='5' aria-valuenow='-2'></div>
+          <input id='text-spinbutton' type='text' role='spinbutton'
+                 aria-valuemin='1' aria-valuemax='12' aria-valuenow='6'
+                 value='6'>
+          <input id='password-slider' type='password' role='slider'
+                 aria-valuemin='0' aria-valuemax='10' aria-valuenow='5'
+                 value='secret'>
+          <div id='progressbar' role='progressbar' aria-valuemin='0'
+               aria-valuemax='100' aria-valuenow='75'></div>
+          <div id='meter' role='meter' aria-valuemin='0' aria-valuemax='1'
+               aria-valuenow='0.8'></div>
+          <div id='scrollbar' role='scrollbar' aria-controls='target'
+               aria-valuemin='0' aria-valuemax='200' aria-valuenow='40'></div>
+          <div id='invalid-num' role='slider' aria-valuenow='abc'
+               aria-valuetext='high'></div>
+          <div id='unannotated-progressbar' role='progressbar'></div>
+          <div id='button-valuenow' role='button' aria-valuenow='5'>Click</div>
+          <div id='overflow-slider' role='slider' aria-valuemin='0'
+               aria-valuemax='1e400' aria-valuenow='5'></div>
+          <div id='inverted-slider' role='slider' aria-valuemin='10'
+               aria-valuemax='5' aria-valuenow='7'></div>
+          <div id='target'></div>
+        </body>
+      )HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  GetAIPageContentWithActionableElements();
+
+  const auto* slider = FindNodeBySelector("#slider");
+  ASSERT_TRUE(slider);
+  CheckContainerNode(*slider);
+  EXPECT_EQ(slider->content_attributes->aria_role,
+            ax::mojom::blink::Role::kSlider);
+  ASSERT_TRUE(slider->content_attributes->range_data);
+  EXPECT_EQ(slider->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(slider->content_attributes->range_data->max_value, 10.0);
+  EXPECT_EQ(slider->content_attributes->range_data->current_value, 4.5);
+  EXPECT_FALSE(slider->content_attributes->range_data->step.has_value());
+
+  const auto* spinbutton = FindNodeBySelector("#spinbutton");
+  ASSERT_TRUE(spinbutton);
+  CheckContainerNode(*spinbutton);
+  EXPECT_EQ(spinbutton->content_attributes->aria_role,
+            ax::mojom::blink::Role::kSpinButton);
+  ASSERT_TRUE(spinbutton->content_attributes->range_data);
+  EXPECT_EQ(spinbutton->content_attributes->range_data->min_value, -5.0);
+  EXPECT_EQ(spinbutton->content_attributes->range_data->max_value, 5.0);
+  EXPECT_EQ(spinbutton->content_attributes->range_data->current_value, -2.0);
+
+  // `<input type="text" role="spinbutton">` gets ARIA `range_data`, while
+  // `<input type="password" role="slider">` stays redacted.
+  const auto* text_spinbutton = FindNodeBySelector("#text-spinbutton");
+  ASSERT_TRUE(text_spinbutton);
+  CheckFormControlNode(*text_spinbutton,
+                       mojom::blink::FormControlType::kInputText);
+  ASSERT_TRUE(text_spinbutton->content_attributes->range_data);
+  EXPECT_EQ(text_spinbutton->content_attributes->range_data->min_value, 1.0);
+  EXPECT_EQ(text_spinbutton->content_attributes->range_data->max_value, 12.0);
+  EXPECT_EQ(text_spinbutton->content_attributes->range_data->current_value,
+            6.0);
+
+  const auto* password_slider = FindNodeBySelector("#password-slider");
+  ASSERT_TRUE(password_slider);
+  EXPECT_FALSE(password_slider->content_attributes->range_data);
+
+  const auto* progressbar = FindNodeBySelector("#progressbar");
+  ASSERT_TRUE(progressbar);
+  CheckContainerNode(*progressbar);
+  ASSERT_TRUE(progressbar->content_attributes->range_data);
+  EXPECT_EQ(progressbar->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(progressbar->content_attributes->range_data->max_value, 100.0);
+  EXPECT_EQ(progressbar->content_attributes->range_data->current_value, 75.0);
+
+  const auto* meter = FindNodeBySelector("#meter");
+  ASSERT_TRUE(meter);
+  CheckContainerNode(*meter);
+  ASSERT_TRUE(meter->content_attributes->range_data);
+  EXPECT_EQ(meter->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(meter->content_attributes->range_data->max_value, 1.0);
+  EXPECT_EQ(meter->content_attributes->range_data->current_value, 0.8);
+
+  const auto* scrollbar = FindNodeBySelector("#scrollbar");
+  ASSERT_TRUE(scrollbar);
+  CheckContainerNode(*scrollbar);
+  ASSERT_TRUE(scrollbar->content_attributes->range_data);
+  EXPECT_EQ(scrollbar->content_attributes->range_data->min_value, 0.0);
+  EXPECT_EQ(scrollbar->content_attributes->range_data->max_value, 200.0);
+  EXPECT_EQ(scrollbar->content_attributes->range_data->current_value, 40.0);
+
+  // Non-numeric `aria-valuenow` is ignored rather than coerced to 0.
+  const auto* invalid_num = FindNodeBySelector("#invalid-num");
+  ASSERT_TRUE(invalid_num);
+  CheckContainerNode(*invalid_num);
+  EXPECT_FALSE(invalid_num->content_attributes->range_data);
+
+  // Unannotated ARIA range widgets do not emit empty `range_data`.
+  const auto* unannotated = FindNodeBySelector("#unannotated-progressbar");
+  ASSERT_TRUE(unannotated);
+  EXPECT_FALSE(unannotated->content_attributes->range_data);
+
+  // Non-range roles ignore `aria-valuenow`.
+  const auto* button_valuenow = FindNodeBySelector("#button-valuenow");
+  ASSERT_TRUE(button_valuenow);
+  EXPECT_FALSE(button_valuenow->content_attributes->range_data);
+
+  // Overflowing ARIA numeric attributes are dropped as non-finite.
+  const auto* overflow_slider = FindNodeBySelector("#overflow-slider");
+  ASSERT_TRUE(overflow_slider);
+  ASSERT_TRUE(overflow_slider->content_attributes->range_data);
+  EXPECT_EQ(overflow_slider->content_attributes->range_data->min_value, 0.0);
+  EXPECT_FALSE(
+      overflow_slider->content_attributes->range_data->max_value.has_value());
+  EXPECT_EQ(overflow_slider->content_attributes->range_data->current_value,
+            5.0);
+
+  // Inverted ARIA bounds (`aria-valuemax < aria-valuemin`) clamp `max_value`
+  // to `min_value`.
+  const auto* inverted_slider = FindNodeBySelector("#inverted-slider");
+  ASSERT_TRUE(inverted_slider);
+  ASSERT_TRUE(inverted_slider->content_attributes->range_data);
+  EXPECT_EQ(inverted_slider->content_attributes->range_data->min_value, 10.0);
+  EXPECT_EQ(inverted_slider->content_attributes->range_data->max_value, 10.0);
+  EXPECT_EQ(inverted_slider->content_attributes->range_data->current_value,
+            7.0);
+}
+
+class ScopedTestAutofillClient final : public WebAutofillClient {
+  STACK_ALLOCATED();
+
+ public:
+  explicit ScopedTestAutofillClient(WebLocalFrame& frame)
+      : frame_(frame), previous_client_(frame.AutofillClient()) {
+    frame_.SetAutofillClient(this);
+  }
+  ~ScopedTestAutofillClient() override {
+    frame_.SetAutofillClient(previous_client_);
+  }
+
+  bool IsAutofillableElement(const WebFormControlElement&) const override {
+    return true;
+  }
+
+ private:
+  WebLocalFrame& frame_;
+  WebAutofillClient* previous_client_;
+};
+
+// Regression test for crbug.com/593895757. Verifies default-mode redaction
+// geometry falls back to layout-based mapping when LayoutObjects are
+// re-attached without PrePaint running.
+TEST_F(AIPageContentAgentTest,
+       DefaultModeRedactionGeometryAfterLayoutReattach) {
+  ScopedTestAutofillClient autofill_client(*helper_.LocalMainFrame());
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      R"HTML(
+      <style>
+        html, body { margin: 0; }
+        input, #masked {
+          position: absolute; box-sizing: border-box; border: 0; padding: 0;
+          margin: 0;
+        }
+        #otp { left: 200px; top: 150px; width: 320px; height: 80px; }
+        #pwd { left: 240px; top: 350px; width: 280px; height: 50px; }
+        #masked {
+          left: 260px; top: 430px; width: 200px; height: 40px;
+          -webkit-text-security: disc;
+        }
+      </style>
+      <body>
+        <form>
+          <input id="otp" autocomplete="one-time-code" value="123456">
+          <input id="pwd" type="password" value="sample_text">
+        </form>
+        <div id="masked">sample_text</div>
+        <p id="plain">plain</p>
+      </body>)HTML",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  Document* document = helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  ASSERT_TRUE(document);
+
+  auto reattach_elements = [&]() {
+    document->View()->UpdateAllLifecyclePhasesForTest();
+    ASSERT_TRUE(document->GetLayoutView()
+                    ->FirstFragment()
+                    .HasLocalBorderBoxProperties());
+    helper_.LocalMainFrame()->ExecuteScript(WebScriptSource(R"JS(
+      for (const id of ['otp', 'pwd', 'masked']) {
+        const el = document.getElementById(id);
+        el.style.display = 'none';
+        el.offsetTop;
+        el.style.display = 'block';
+      }
+    )JS"));
+    ASSERT_LT(document->Lifecycle().GetState(),
+              DocumentLifecycle::kPrePaintClean);
+  };
+  auto expect_rect = [&](const char* selector, const gfx::Rect& rect) {
+    SCOPED_TRACE(selector);
+    const auto* node = FindNodeByDomNodeId(*Content()->root_node,
+                                           GetDomNodeIdForSelector(selector));
+    ASSERT_TRUE(node);
+    ASSERT_TRUE(node->content_attributes->geometry);
+    CheckGeometry(*node, rect, rect);
+  };
+  auto expect_no_geometry = [&](const char* selector) {
+    SCOPED_TRACE(selector);
+    const auto* node = FindNodeBySelector(selector);
+    ASSERT_TRUE(node);
+    EXPECT_FALSE(node->content_attributes->geometry);
+  };
+
+  // 1. OTP redaction stays layout-clean and maps accurately (not (0, 0)).
+  ASSERT_NO_FATAL_FAILURE(reattach_elements());
+  {
+    SCOPED_TRACE("1. OTP redaction");
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_otps_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    EXPECT_EQ(document->Lifecycle().GetState(),
+              DocumentLifecycle::kLayoutClean);
+    ASSERT_NO_FATAL_FAILURE(expect_rect("#otp", gfx::Rect(200, 150, 320, 80)));
+    ASSERT_NO_FATAL_FAILURE(expect_no_geometry("#plain"));
+  }
+
+  // 2. Password & CSS-masked redaction (CollectGeometryForRedactedNodes).
+  ASSERT_NO_FATAL_FAILURE(reattach_elements());
+  {
+    SCOPED_TRACE("2. Password and CSS-masked redaction");
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_passwords_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    EXPECT_EQ(document->Lifecycle().GetState(),
+              DocumentLifecycle::kLayoutClean);
+    ASSERT_NO_FATAL_FAILURE(expect_no_geometry("#pwd"));
+    ASSERT_NO_FATAL_FAILURE(expect_no_geometry("#plain"));
+    EXPECT_THAT(Content()->visible_bounding_boxes_for_password_redaction,
+                testing::UnorderedElementsAre(gfx::Rect(240, 350, 280, 50),
+                                              gfx::Rect(260, 430, 200, 40)));
+  }
+
+  // 3. Actionable mode with postponed lifecycle transitions at kLayoutClean
+  // falls back to layout-based geometry when
+  // UpdateAllLifecyclePhasesExceptPaint() returns false.
+  ASSERT_NO_FATAL_FAILURE(reattach_elements());
+  document->View()->UpdateLifecycleToLayoutClean(DocumentUpdateReason::kTest);
+  {
+    SCOPED_TRACE("3. Actionable mode with postponed lifecycle transitions");
+    DocumentLifecycle::PostponeTransitionScope postpone(document->Lifecycle());
+    GetAIPageContentWithActionableElements();
+    EXPECT_EQ(document->Lifecycle().GetState(),
+              DocumentLifecycle::kLayoutClean);
+    ASSERT_NO_FATAL_FAILURE(expect_rect("#otp", gfx::Rect(200, 150, 320, 80)));
+  }
+
+  // 4. Killswitch disabled reverts to GeometryMapper at kLayoutClean ((0, 0)).
+  ASSERT_NO_FATAL_FAILURE(reattach_elements());
+  {
+    SCOPED_TRACE("4. Killswitch disabled");
+    ScopedAIPageContentRequirePrePaintCleanForGeometryMapperForTest
+        disable_feature(false);
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_otps_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    ASSERT_NO_FATAL_FAILURE(expect_rect("#otp", gfx::Rect(0, 0, 320, 80)));
+  }
+}
+
+TEST_F(AIPageContentAgentTest,
+       DefaultModeMainFrameAccessibilityFocusAfterLayoutChange) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<style>html,body{margin:0}#target{position:absolute;left:180px;"
+      "top:120px;width:150px;height:40px;box-sizing:border-box;border:0;"
+      "padding:0;margin:0}</style>"
+      "<body><button id='target'>button</button><p id='other'>other</p></body>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  Document* main_doc = helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  ASSERT_TRUE(main_doc);
+  main_doc->View()->UpdateAllLifecyclePhasesForTest();
+
+  auto context = std::make_unique<AXContext>(*main_doc, ui::kAXModeComplete);
+  auto* ax_cache = To<AXObjectCacheImpl>(main_doc->ExistingAXObjectCache());
+  ASSERT_TRUE(ax_cache);
+  ax_cache->UpdateAXForAllDocuments();
+
+  Element* button = main_doc->getElementById(AtomicString("target"));
+  ASSERT_TRUE(button);
+  ui::AXActionData action_data;
+  action_data.action = ax::mojom::blink::Action::kSetAccessibilityFocus;
+  auto* button_ax_object = ax_cache->Get(button);
+  ASSERT_TRUE(button_ax_object);
+  button_ax_object->PerformAction(action_data);
+  ASSERT_EQ(ax_cache->GetAccessibilityFocus(), button);
+
+  button->setAttribute(html_names::kStyleAttr,
+                       AtomicString("left: 240px; top: 160px;"));
+  main_doc->View()->UpdateLifecycleToLayoutClean(DocumentUpdateReason::kTest);
+  ASSERT_EQ(main_doc->Lifecycle().GetState(), DocumentLifecycle::kLayoutClean);
+
+  GetAIPageContent();
+
+  EXPECT_EQ(main_doc->Lifecycle().GetState(), DocumentLifecycle::kLayoutClean);
+  const auto* button_node = FindNodeByDomNodeId(DOMNodeIds::IdForNode(button));
+  ASSERT_TRUE(button_node);
+  ASSERT_TRUE(button_node->content_attributes->geometry);
+  CheckGeometry(*button_node, gfx::Rect(240, 160, 150, 40),
+                gfx::Rect(240, 160, 150, 40));
+  const auto* other_node = FindNodeBySelector("#other");
+  ASSERT_TRUE(other_node);
+  EXPECT_FALSE(other_node->content_attributes->geometry);
+}
+
+#if !BUILDFLAG(IS_ANDROID)
+TEST_F(AIPageContentAgentTest, PopupRedactionGeometryAfterLayoutReattach) {
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<select id='opener'><option>Option</option></select>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  Document& document = *helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  auto* opener =
+      To<HTMLSelectElement>(document.getElementById(AtomicString("opener")));
+  auto* menu = MakeGarbageCollected<InternalPopupMenu>(
+      MakeGarbageCollected<EmptyChromeClient>(), *opener);
+  WebPagePopupImpl* popup =
+      document.GetPage()->GetChromeClient().GetWebView()->OpenPagePopup(menu);
+  ASSERT_TRUE(popup);
+  base::ScopedClosureRunner close_popup(
+      base::BindLambdaForTesting([&]() { popup->ClosePopup(); }));
+  popup->DidShowPopup();
+  popup->Resize(gfx::Size(200, 200));
+
+  Document& popup_document = *popup->GetDocument().Unwrap<Document>();
+  popup_document.body()->setAttribute(html_names::kStyleAttr,
+                                      AtomicString("margin: 0;"));
+  popup_document.body()->SetInnerHTMLWithoutTrustedTypes(
+      "<button id='popup-btn' style='position:absolute;left:10px;top:20px;"
+      "width:80px;height:30px;box-sizing:border-box;border:0;padding:0;"
+      "margin:0'>Pick</button>"
+      "<input id='popup-pwd' type='password' value='secret' style='"
+      "position:absolute;left:30px;top:70px;width:90px;height:25px;"
+      "box-sizing:border-box;border:0;padding:0;margin:0'>");
+
+  popup_document.View()->UpdateAllLifecyclePhasesForTest();
+  const DOMNodeId btn_id =
+      popup_document.getElementById(AtomicString("popup-btn"))->GetDomNodeId();
+  Element* popup_pwd = popup_document.getElementById(AtomicString("popup-pwd"));
+  ASSERT_TRUE(popup_pwd);
+
+  // Re-attach the popup password input so its fragment paint offset resets to
+  // (0, 0).
+  popup_pwd->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString("display:none;position:absolute;left:30px;top:70px;"
+                   "width:90px;height:25px;box-sizing:border-box;border:0;"
+                   "padding:0;margin:0"));
+  popup_document.UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+  popup_pwd->setAttribute(
+      html_names::kStyleAttr,
+      AtomicString("display:block;position:absolute;left:30px;top:70px;"
+                   "width:90px;height:25px;box-sizing:border-box;border:0;"
+                   "padding:0;margin:0"));
+
+  // 1. Default mode updates the popup only to kLayoutClean and maps the
+  // re-attached password input accurately via the layout slow path.
+  {
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_passwords_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    EXPECT_EQ(popup_document.Lifecycle().GetState(),
+              DocumentLifecycle::kLayoutClean);
+    ASSERT_TRUE(Content()->frame_data->popup);
+    EXPECT_TRUE(
+        FindNodeByDomNodeId(*Content()->frame_data->popup->root_node, btn_id));
+    EXPECT_THAT(Content()->visible_bounding_boxes_for_password_redaction,
+                testing::UnorderedElementsAre(gfx::Rect(30, 70, 90, 25)));
+  }
+
+  // 2. Actionable mode when popup lifecycle is postponed: opener updates to
+  // kPrePaintClean, while popup independently falls back to layout-based
+  // geometry for a moved button.
+  {
+    Element* popup_btn =
+        popup_document.getElementById(AtomicString("popup-btn"));
+    ASSERT_TRUE(popup_btn);
+    popup_btn->setAttribute(
+        html_names::kStyleAttr,
+        AtomicString("position:absolute;left:40px;top:50px;width:80px;"
+                     "height:30px;box-sizing:border-box;border:0;padding:0;"
+                     "margin:0"));
+    popup_document.View()->UpdateLifecycleToLayoutClean(
+        DocumentUpdateReason::kTest);
+    DocumentLifecycle::PostponeTransitionScope postpone(
+        popup_document.Lifecycle());
+    GetAIPageContentWithActionableElements();
+    EXPECT_EQ(document.Lifecycle().GetState(),
+              DocumentLifecycle::kPrePaintClean);
+    EXPECT_EQ(popup_document.Lifecycle().GetState(),
+              DocumentLifecycle::kLayoutClean);
+    ASSERT_TRUE(Content()->frame_data->popup);
+    const auto* btn =
+        FindNodeByDomNodeId(*Content()->frame_data->popup->root_node, btn_id);
+    ASSERT_TRUE(btn && btn->content_attributes->geometry);
+    gfx::Rect expected_rect(40, 50, 80, 30);
+    expected_rect.Offset(
+        Content()->frame_data->popup->visible_bounding_box.OffsetFromOrigin());
+    CheckGeometry(*btn, expected_rect, expected_rect);
+  }
+}
+#endif
+
+TEST_F(AIPageContentAgentTest,
+       DefaultModeRedactionGeometryFallsBackOnDirtyPaintProperties) {
+  ScopedTestAutofillClient autofill_client(*helper_.LocalMainFrame());
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<style>html,body{margin:0}#scroller{position:absolute;left:20px;"
+      "top:30px;width:300px;height:200px;overflow:scroll}#spacer{height:600px}"
+      "#otp{position:absolute;left:40px;top:60px;width:100px;height:40px;"
+      "box-sizing:border-box;border:0;padding:0;margin:0}</style>"
+      "<body><div id='scroller'><div id='spacer'></div><form>"
+      "<input id='otp' autocomplete='one-time-code' value='123456'>"
+      "</form></div></body>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  Document* document = helper_.LocalMainFrame()->GetFrame()->GetDocument();
+  ASSERT_TRUE(document);
+  document->View()->UpdateAllLifecyclePhasesForTest();
+
+  // 1. Dirty scroll paint properties while Lifecycle() stays at kPaintClean.
+  document->getElementById(AtomicString("scroller"))->setScrollTop(50);
+  ASSERT_EQ(document->Lifecycle().GetState(), DocumentLifecycle::kPaintClean);
+  ASSERT_TRUE(document->GetLayoutView()->DescendantNeedsPaintPropertyUpdate());
+  {
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_otps_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    const auto* otp = FindNodeBySelector("#otp");
+    ASSERT_TRUE(otp && otp->content_attributes->geometry);
+    CheckGeometry(*otp, gfx::Rect(60, 40, 100, 40), gfx::Rect(60, 40, 100, 40));
+  }
+
+  // 2. Dirty VisualViewport paint properties while LayoutView stays clean.
+  VisualViewport& visual_viewport = document->GetPage()->GetVisualViewport();
+  ASSERT_TRUE(visual_viewport.IsActiveViewport());
+  visual_viewport.SetScaleAndLocation(2.0f, /*is_pinch_gesture_active=*/false,
+                                      gfx::PointF(0, 0));
+  document->View()->UpdateAllLifecyclePhasesForTest();
+  visual_viewport.SetLocation(gfx::PointF(10, 10));
+  ASSERT_EQ(document->Lifecycle().GetState(), DocumentLifecycle::kPaintClean);
+  ASSERT_FALSE(document->GetLayoutView()->NeedsPaintPropertyUpdate());
+  ASSERT_FALSE(document->GetLayoutView()->DescendantNeedsPaintPropertyUpdate());
+  ASSERT_TRUE(visual_viewport.NeedsPaintPropertyUpdate());
+  {
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_otps_for_redaction = true;
+    GetAIPageContent(std::move(options));
+    const auto* otp = FindNodeBySelector("#otp");
+    ASSERT_TRUE(otp && otp->content_attributes->geometry);
+    CheckGeometry(*otp, gfx::Rect(100, 60, 200, 80),
+                  gfx::Rect(100, 60, 200, 80));
+  }
+}
+
+TEST_F(AIPageContentAgentTest,
+       DefaultModeSkipsOffscreenReachabilityForScrollers) {
+  // Install a WebAutofillClient so IsAutofillable() returns true and
+  // `include_otps_for_redaction` populates geometry on both `<textarea>`
+  // scrollers in default mode. Without geometry,
+  // AddInteractionDisabledReasons() would not reach IsAnchoredOffscreen() in
+  // default mode even without this change.
+  ScopedTestAutofillClient autofill_client(*helper_.LocalMainFrame());
+  frame_test_helpers::LoadHTMLString(
+      helper_.LocalMainFrame(),
+      "<style>html,body{margin:0}"
+      "#offscreen{position:fixed;left:-500px;top:0;width:200px;height:80px;"
+      "overflow:scroll}"
+      "#modal{position:fixed;left:0;top:0;width:300px;height:200px;"
+      "overflow:auto}#spacer{height:1200px}"
+      "#modal-notes{width:200px;height:80px;overflow:scroll}</style>"
+      "<body><form>"
+      "<textarea id='offscreen'>1\n2\n3\n4\n5\n6\n7\n8</textarea>"
+      "</form><div id='modal'><div id='spacer'></div><form>"
+      "<textarea id='modal-notes'>1\n2\n3\n4\n5\n6\n7\n8</textarea>"
+      "</form></div></body>",
+      url_test_helpers::ToKURL("http://foobar.com"));
+
+  // Search from Content()->root_node rather than FindNodeBySelector(), whose
+  // ContentRootNode() helper assumes a single child under root_node in
+  // actionable mode (violated by position: fixed siblings).
+  auto find_node =
+      [&](const char* selector) -> const mojom::blink::AIPageContentNode* {
+    const DOMNodeId id = GetDomNodeIdForSelector(selector);
+    if (id == kInvalidDOMNodeId) {
+      return nullptr;
+    }
+    return FindNodeByDomNodeId(*Content()->root_node, id);
+  };
+
+  // Default mode skips offscreen reachability, keeping scroller_info even when
+  // redaction populates geometry on offscreen textareas.
+  {
+    auto options = GetAIPageContentOptionsForTest();
+    options->include_otps_for_redaction = true;
+    GetAIPageContent(std::move(options));
+
+    for (const char* selector : {"#offscreen", "#modal-notes"}) {
+      SCOPED_TRACE(selector);
+      const auto* textarea = find_node(selector);
+      ASSERT_TRUE(textarea && textarea->content_attributes->geometry);
+      EXPECT_TRUE(textarea->content_attributes->geometry->visible_bounding_box
+                      .IsEmpty());
+      EXPECT_FALSE(
+          textarea->content_attributes->geometry->outer_bounding_box.IsEmpty());
+      EXPECT_FALSE(
+          textarea->content_attributes->geometry->outer_bounding_box.Intersects(
+              gfx::Rect(kWindowSize)));
+      ASSERT_TRUE(textarea->content_attributes->node_interaction_info);
+      EXPECT_TRUE(
+          textarea->content_attributes->node_interaction_info->scroller_info);
+    }
+  }
+
+  // Actionable mode still evaluates offscreen reachability and overflow
+  // containers: #offscreen drops scroller_info with kVisuallyUnreachable while
+  // #modal-notes remains reachable through #modal.
+  {
+    GetAIPageContentWithActionableElements();
+
+    const auto* offscreen = find_node("#offscreen");
+    ASSERT_TRUE(offscreen &&
+                offscreen->content_attributes->node_interaction_info);
+    EXPECT_FALSE(
+        offscreen->content_attributes->node_interaction_info->scroller_info);
+    EXPECT_THAT(
+        offscreen->content_attributes->node_interaction_info
+            ->interaction_disabled_reasons,
+        testing::ElementsAre(InteractionDisabledReason::kVisuallyUnreachable));
+
+    const auto* modal_notes = find_node("#modal-notes");
+    ASSERT_TRUE(modal_notes &&
+                modal_notes->content_attributes->node_interaction_info);
+    EXPECT_TRUE(
+        modal_notes->content_attributes->node_interaction_info->scroller_info);
+    EXPECT_TRUE(modal_notes->content_attributes->node_interaction_info
+                    ->interaction_disabled_reasons.empty());
   }
 }
 

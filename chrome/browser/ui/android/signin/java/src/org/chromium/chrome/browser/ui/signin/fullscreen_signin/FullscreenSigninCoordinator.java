@@ -22,7 +22,6 @@ import org.chromium.chrome.browser.signin.services.BadgeConfig;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
 import org.chromium.chrome.browser.ui.signin.ConfirmManagedSyncDataDialogCoordinator;
 import org.chromium.components.signin.SigninFeatureMap;
-import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.signin.identitymanager.PrimaryAccountChangeEvent;
 import org.chromium.components.signin.metrics.AccountConsistencyPromoAction;
@@ -135,12 +134,22 @@ public class FullscreenSigninCoordinator implements IdentityManager.Observer {
         }
 
         /**
-         * Called to display the management notice for {@code account}, when {@code
-         * ChromeFeatureList.ANDROID_NEW_MANAGEMENT_NOTICE} is enabled. The host is responsible for
-         * dismissing the notice and must report the user's decision via {@code listener}.
+         * Returns {@code true} if the screen should show its welcome version without sign-in when
+         * the device has no accounts and doesn't allow adding one. Otherwise the screen doesn't
+         * change in that case.
+         */
+        default boolean shouldShowWelcomeScreenWhenNoAccountCanBeAdded() {
+            return false;
+        }
+
+        /**
+         * Called to display the management notice for the account identified by {@code accountId},
+         * when {@code ChromeFeatureList.ANDROID_NEW_MANAGEMENT_NOTICE} is enabled. The host is
+         * responsible for dismissing the notice and must report the user's decision via {@code
+         * listener}.
          */
         default void displayManagementNotice(
-                CoreAccountInfo account,
+                CoreAccountId accountId,
                 ConfirmManagedSyncDataDialogCoordinator.Listener listener) {}
     }
 

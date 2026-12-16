@@ -64,8 +64,11 @@ import org.chromium.chrome.browser.actor.ActorMetrics.ActorFetchTabIdStatus;
 import org.chromium.chrome.browser.actor.ActorTask;
 import org.chromium.chrome.browser.actor.ActorTaskJni;
 import org.chromium.chrome.browser.actor.ActorTaskState;
+import org.chromium.chrome.browser.actor.ActorUtils;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController;
 import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceManager;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.TaskSnapshot;
+import org.chromium.chrome.browser.actor.notifications.ActorNotificationConfig.Trigger;
 import org.chromium.chrome.browser.app.metrics.LaunchCauseMetrics;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
@@ -85,6 +88,9 @@ import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.ChromeTabbedActivityTestRule;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.components.browser_ui.notifications.BaseNotificationManagerProxyFactory;
 import org.chromium.components.browser_ui.notifications.MockNotificationManagerProxy;
 import org.chromium.components.browser_ui.notifications.MockNotificationManagerProxy.NotificationEntry;
@@ -106,7 +112,11 @@ public class ActorNotificationClickIntegrationTest {
     private static final String GLIC_CONVERSATION_ID = "notification-conversation";
 
     @Rule
-    public ChromeTabbedActivityTestRule mActivityTestRule = new ChromeTabbedActivityTestRule();
+    public FreshCtaTransitTestRule mCtaTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
+
+    private final ChromeTabbedActivityTestRule mActivityTestRule =
+            mCtaTestRule.getActivityTestRule();
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
@@ -114,10 +124,10 @@ public class ActorNotificationClickIntegrationTest {
 
     @Mock private ActorKeyedService mActorKeyedService;
     @Mock private ActorTask.Natives mActorTaskJni;
-    @Mock private ActorTask mRoutedTask;
     @Mock private GlicKeyedService mGlicKeyedService;
 
     private Context mContext;
+    private WebPageStation mPage;
 
     @Before
     public void setUp() {
@@ -146,6 +156,9 @@ public class ActorNotificationClickIntegrationTest {
         intent.putExtra(ActorNotificationFactory.EXTRA_SHOW_ACTOR_CONTROL, true);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         var watcher =
@@ -167,6 +180,9 @@ public class ActorNotificationClickIntegrationTest {
         Intent intent = new Intent(mContext, ChromeTabbedActivity.class);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         var watcher =
@@ -259,11 +275,33 @@ public class ActorNotificationClickIntegrationTest {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
-        when(controller.createTrustedBringTabToFrontIntent(task)).thenReturn(intent);
+        when(controller.createTrustedBringTabToFrontIntent(
+                        taskId,
+                        Tab.INVALID_TAB_ID,
+                        /* glicConversationId= */ null,
+                        state,
+                        ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION))
+                .thenReturn(intent);
 
         // Verify that building a notification for this task produces a PendingIntent.
-        var wrapper = ActorNotificationFactory.buildNotification(task, state, false, false);
+        var config =
+                ActorNotificationConfig.forTask(
+                        mContext,
+                        /* previous= */ null,
+                        TaskSnapshot.of(
+                                task,
+                                state,
+                                /* stepProgressText= */ null,
+                                /* isExperimentalTriggeringSilenceEnabled= */ false),
+                        Trigger.TASK_STATE_CHANGED,
+                        /* isLive= */ true,
+                        ActorUtils.isLiveNotificationEnabled(),
+                        /* isTabVisible= */ false);
+        var wrapper = ActorNotificationFactory.buildNotification(config);
 
         var watcher =
                 HistogramWatcher.newSingleRecordWatcher("Actor.Notification.ClickTaskState", state);
@@ -293,6 +331,9 @@ public class ActorNotificationClickIntegrationTest {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, intentState);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         var watcher =
@@ -322,6 +363,9 @@ public class ActorNotificationClickIntegrationTest {
         intent.putExtra(ActorNotificationFactory.EXTRA_SHOW_ACTOR_CONTROL, true);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         mActivityTestRule.startMainActivityFromIntent(intent, null);
@@ -348,18 +392,19 @@ public class ActorNotificationClickIntegrationTest {
         intent.putExtra(ActorNotificationFactory.EXTRA_SHOW_ACTOR_CONTROL, true);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> mActivityTestRule.getActivity().onNewIntent(intent));
 
         CriteriaHelper.pollUiThread(() -> notificationManager.getNotifications().isEmpty());
-        // A warm click reaches both onNewIntentWithNative() and maybeHandleSingleUrlIntent(), and
-        // each dismisses the notification. The routing migration dismisses it once.
-        CriteriaHelper.pollUiThread(() -> notificationManager.getCancelCount(taskId) >= 2);
+        CriteriaHelper.pollUiThread(() -> notificationManager.getCancelCount(taskId) >= 1);
         ThreadUtils.runOnUiThreadBlocking(() -> {});
         assertEquals(
-                2,
+                1,
                 (int)
                         ThreadUtils.runOnUiThreadBlocking(
                                 () -> notificationManager.getCancelCount(taskId)));
@@ -409,6 +454,9 @@ public class ActorNotificationClickIntegrationTest {
         intent.putExtra(ActorNotificationFactory.EXTRA_SHOW_ACTOR_CONTROL, true);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_ID, taskId);
         intent.putExtra(NotificationConstants.EXTRA_ACTOR_TASK_STATE, state);
+        intent.putExtra(
+                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION);
         IntentUtils.addTrustedIntentExtras(intent);
 
         mActivityTestRule.startMainActivityFromIntent(intent, null);
@@ -451,7 +499,7 @@ public class ActorNotificationClickIntegrationTest {
                         service.updateNotificationForTask(
                                 taskId,
                                 ActorTaskState.FINISHED,
-                                /* isSilent= */ false,
+                                /* isTabVisible= */ false,
                                 /* isWarning= */ false));
 
         // Native task is gone now, so the task object can only report a stale default.
@@ -461,7 +509,7 @@ public class ActorNotificationClickIntegrationTest {
                 () -> {
                     Notification notification =
                             service.getCachedNotification(
-                                    taskId, /* isSilent= */ false, /* isWarning= */ false);
+                                    taskId, /* isTabVisible= */ false, /* isWarning= */ false);
                     return notification != null
                             && (notification.flags & Notification.FLAG_ONGOING_EVENT) == 0;
                 },
@@ -509,7 +557,7 @@ public class ActorNotificationClickIntegrationTest {
                             return intent;
                         })
                 .when(controller)
-                .createTrustedBringTabToFrontIntent(any());
+                .createTrustedBringTabToFrontIntent(anyInt(), anyInt(), any(), anyInt(), anyInt());
         ActorForegroundServiceController.setInstanceForTesting(controller);
 
         Profile profile =
@@ -534,7 +582,7 @@ public class ActorNotificationClickIntegrationTest {
                     service.updateNotificationForTask(
                             taskId,
                             ActorTaskState.FINISHED,
-                            /* isSilent= */ false,
+                            /* isTabVisible= */ false,
                             /* isWarning= */ false);
                     // The native task is destroyed and removed from ActorKeyedService before the
                     // demotion timer fires, so the tap path must fall back to the intent's state.
@@ -547,7 +595,7 @@ public class ActorNotificationClickIntegrationTest {
                 () -> {
                     Notification notification =
                             service.getCachedNotification(
-                                    taskId, /* isSilent= */ false, /* isWarning= */ false);
+                                    taskId, /* isTabVisible= */ false, /* isWarning= */ false);
                     return notification != null
                             && (notification.flags & Notification.FLAG_ONGOING_EVENT) == 0;
                 },
@@ -633,12 +681,12 @@ public class ActorNotificationClickIntegrationTest {
         MockNotificationManagerProxy notificationManager =
                 postRoutedTaskNotification(taskId, ActorTaskState.FINISHED, actingTab);
         Tab selectedTab = mActivityTestRule.getActivityTab();
-        // Spoofed intents with actor extras still record the click.
+        // Spoofed intents with actor extras must not record notification metrics either.
         var watcher =
                 HistogramWatcher.newBuilder()
-                        .expectIntRecord(
-                                "Actor.Notification.ClickTaskState", ActorTaskState.FINISHED)
+                        .expectNoRecords("Actor.Notification.ClickTaskState")
                         .expectNoRecords("Actor.Notification.FetchTabId.Status")
+                        .expectNoRecords("Actor.Notification.FetchConversationId.Status")
                         .expectNoRecords("Android.Intent.BringTabToFront.Result")
                         .build();
 
@@ -656,17 +704,64 @@ public class ActorNotificationClickIntegrationTest {
                                 NotificationConstants.EXTRA_ACTOR_TASK_STATE,
                                 ActorTaskState.FINISHED)
                         .putExtra(
+                                NotificationConstants.EXTRA_ACTOR_ROUTING_SOURCE,
+                                ActorForegroundServiceController.ActorRoutingSource.NOTIFICATION)
+                        .putExtra(
                                 GlicIntentConstants.EXTRA_CONVERSATION_ID, ROUTED_CONVERSATION_ID);
         mContext.startActivity(intent);
 
-        // The rest of the intent is handled synchronously after the click is recorded.
-        watcher.pollInstrumentationThreadUntilSatisfied();
-        ThreadUtils.runOnUiThreadBlocking(() -> {});
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    Intent activityIntent = mActivityTestRule.getActivity().getIntent();
+                    return activityIntent != null
+                            && activityIntent.getIntExtra(
+                                            NotificationConstants.EXTRA_ACTOR_TASK_ID,
+                                            ActorTask.INVALID_TASK_ID)
+                                    == taskId;
+                });
         watcher.assertExpected();
         assertEquals(selectedTab, mActivityTestRule.getActivityTab());
         verify(mGlicKeyedService, never()).invokeWithConversation(any(), anyString(), anyInt());
         assertNotNull(
                 "Spoofed intent must not dismiss the notification",
+                findPostedNotification(notificationManager, taskId));
+    }
+
+    @Test
+    @MediumTest
+    @EnableFeatures(ChromeFeatureList.ACTOR_NOTIFICATION_INTENT_ROUTING)
+    public void testExternalTriggerRoute_SelectsTabAndOpensGlicWithoutDismissalOrMetrics()
+            throws Exception {
+        int taskId = 307;
+        Tab actingTab = startWithActingTabInBackground();
+        MockNotificationManagerProxy notificationManager =
+                postRoutedTaskNotification(taskId, ActorTaskState.FINISHED, actingTab);
+        var watcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords("Actor.Notification.ClickTaskState")
+                        .expectNoRecords("Actor.Notification.FetchTabId.Status")
+                        .expectNoRecords("Actor.Notification.FetchConversationId.Status")
+                        .build();
+
+        Intent intent =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () ->
+                                new ActorForegroundServiceControllerImpl()
+                                        .createTrustedBringTabToFrontIntent(
+                                                taskId,
+                                                actingTab.getId(),
+                                                ROUTED_CONVERSATION_ID,
+                                                ActorTaskState.FINISHED,
+                                                ActorForegroundServiceController.ActorRoutingSource
+                                                        .EXTERNAL_TRIGGER));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        mContext.startActivity(intent);
+
+        waitForSelectedTab(actingTab);
+        verifyGlicOpenedOn(actingTab);
+        watcher.assertExpected();
+        assertNotNull(
+                "External trigger routing must not dismiss the notification",
                 findPostedNotification(notificationManager, taskId));
     }
 
@@ -788,7 +883,7 @@ public class ActorNotificationClickIntegrationTest {
         Tab actingTab = startWithActingTabInBackground();
         MockNotificationManagerProxy notificationManager =
                 postRoutedTaskNotification(taskId, ActorTaskState.ACTING, actingTab);
-        mActivityTestRule.newIncognitoTabFromMenu();
+        mPage.openNewIncognitoTabFast();
 
         getPostedNotification(notificationManager, taskId).contentIntent.send();
 
@@ -818,7 +913,7 @@ public class ActorNotificationClickIntegrationTest {
                                                 .allowUndo(false)
                                                 .build(),
                                         /* allowDialog= */ false));
-        mActivityTestRule.newIncognitoTabFromMenu();
+        mPage.openNewIncognitoTabFast();
         var watcher =
                 HistogramWatcher.newSingleRecordWatcher(
                         "Actor.Notification.FetchTabId.Status",
@@ -857,9 +952,10 @@ public class ActorNotificationClickIntegrationTest {
      * so a tap that changes nothing is caught.
      */
     private Tab startWithActingTabInBackground() {
-        mActivityTestRule.startMainActivityOnBlankPage();
-        Tab actingTab = mActivityTestRule.loadUrlInNewTab("about:blank");
-        mActivityTestRule.loadUrlInNewTab("about:blank");
+        WebPageStation actingPage =
+                mCtaTestRule.startOnBlankPage().openFakeLinkToWebPage("about:blank");
+        Tab actingTab = actingPage.getTab();
+        mPage = actingPage.openFakeLinkToWebPage("about:blank");
         return actingTab;
     }
 
@@ -901,7 +997,7 @@ public class ActorNotificationClickIntegrationTest {
                                 .updateNotificationForTask(
                                         taskId,
                                         state,
-                                        /* isSilent= */ true,
+                                        /* isTabVisible= */ true,
                                         /* isWarning= */ false));
         return notificationManager;
     }
@@ -964,14 +1060,16 @@ public class ActorNotificationClickIntegrationTest {
 
     /** Builds the intent a notification tap delivers, via the production intent factory. */
     private Intent createNotificationIntentForTab(int taskId, int tabId) {
-        when(mRoutedTask.getId()).thenReturn(taskId);
-        when(mRoutedTask.getState()).thenReturn(ActorTaskState.WAITING_ON_USER);
-        when(mRoutedTask.getTargetTabId()).thenReturn(tabId);
-        when(mRoutedTask.getGlicConversationId()).thenReturn(GLIC_CONVERSATION_ID);
         return ThreadUtils.runOnUiThreadBlocking(
                 () ->
                         new ActorForegroundServiceControllerImpl()
-                                .createTrustedBringTabToFrontIntent(mRoutedTask));
+                                .createTrustedBringTabToFrontIntent(
+                                        taskId,
+                                        tabId,
+                                        GLIC_CONVERSATION_ID,
+                                        ActorTaskState.WAITING_ON_USER,
+                                        ActorForegroundServiceController.ActorRoutingSource
+                                                .NOTIFICATION));
     }
 
     private static void waitForTabFocusedInBrowsingLayout(

@@ -9,6 +9,8 @@
 #include <sys/utsname.h>
 
 #include <optional>
+#include <string>
+#include <string_view>
 
 #include "base/android/application_status_listener.h"
 #include "base/android/self_compaction_manager.h"
@@ -16,8 +18,11 @@
 #include "base/compiler_specific.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_file.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/page_size.h"
 #include "base/memory/raw_ptr.h"
+#include "base/rand_util.h"
 #include "base/strings/strcat.h"
 #include "base/task/thread_pool.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -175,6 +180,11 @@ class PreFreezeSelfCompactionTest : public testing::Test {
     return SelfCompactionManager::CompactRegion(region);
   }
 
+  void StartCompaction(
+      std::unique_ptr<SelfCompactionManager::CompactionState> state) {
+    SelfCompactionManager::Instance().StartCompaction(std::move(state));
+  }
+
   // |size| is in bytes.
   void* Map(size_t size) {
     DCHECK_EQ(size % base::GetPageSize(), 0u);
@@ -212,6 +222,39 @@ class PreFreezeSelfCompactionTest : public testing::Test {
   void GetMappedMemoryRegions(
       std::vector<debug::MappedMemoryRegion>* regions) const {
     *regions = mapped_regions_;
+  }
+
+  // 25 absolute + 20 diff smaps_rollup histograms + 2 timing histograms.
+  static constexpr size_t kExpectedCompactionMetricCount = 47u;
+
+  void RunCompactionToCompletion(
+      std::unique_ptr<SelfCompactionManager::CompactionState> state,
+      base::TimeDelta* delayed_elapsed = nullptr) {
+    std::array<void*, 5> addrs;
+    for (size_t i = 1; i < 5; ++i) {
+      addrs[i] = Map(i * base::GetPageSize());
+      ASSERT_NE(addrs[i], MAP_FAILED);
+    }
+    GetMappedMemoryRegions(&state->regions_);
+    ASSERT_EQ(state->regions_.size(), 4u);
+
+    SelfCompactionManager::Instance().StartCompaction(std::move(state));
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 1u);
+      task_environment_.FastForwardBy(
+          task_environment_.NextMainThreadPendingTaskDelay());
+    }
+    EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 0u);
+
+    const base::TimeTicks finished_at = task_environment_.NowTicks();
+    task_environment_.FastForwardUntilNoTasksRemain();
+    if (delayed_elapsed) {
+      *delayed_elapsed = task_environment_.NowTicks() - finished_at;
+    }
+
+    for (size_t i = 1; i < 5; ++i) {
+      Unmap(addrs[i], i * base::GetPageSize());
+    }
   }
 
   test::TaskEnvironment task_environment_{
@@ -979,7 +1022,7 @@ TEST_P(PreFreezeSelfCompactionTestWithParam, Cancel) {
   ASSERT_EQ(state->regions_.size(), 4u);
 
   {
-    base::AutoLock locker(PreFreezeBackgroundMemoryTrimmer::lock());
+    base::AutoLock locker(SelfCompactionManager::lock());
     SelfCompactionManager::Instance().compaction_last_triggered_ = triggered_at;
   }
   SelfCompactionManager::Instance().StartCompaction(std::move(state));
@@ -1049,7 +1092,7 @@ TEST_P(PreFreezeSelfCompactionTestWithParam, TimeoutCancel) {
   ASSERT_EQ(state->regions_.size(), 4u);
 
   {
-    base::AutoLock locker(PreFreezeBackgroundMemoryTrimmer::lock());
+    base::AutoLock locker(SelfCompactionManager::lock());
     SelfCompactionManager::Instance().compaction_last_triggered_ = triggered_at;
   }
   SelfCompactionManager::Instance().StartCompaction(std::move(state));
@@ -1113,6 +1156,7 @@ TEST_F(PreFreezeSelfCompactionTest, NotCanceled) {
     ASSERT_NE(addrs[i], MAP_FAILED);
   }
 
+  base::MetricsSubSampler::ScopedAlwaysSampleForTesting always_sample;
   base::HistogramTester histograms;
 
   const auto triggered_at = base::TimeTicks::Now();
@@ -1161,20 +1205,21 @@ TEST_F(PreFreezeSelfCompactionTest, NotCanceled) {
   // were recorded.
   EXPECT_EQ(histograms.GetTotalCountsForPrefix(GetMetricName("")).size(), 47);
 
+  // Do not assert CountResidentPagesInRange() == 0 here: madvise(MADV_PAGEOUT)
+  // only drains the current CPU's per-CPU LRU folio_batch (lru_add_drain()), so
+  // CPU migration between Map() and CompactionTask can leave freshly faulted
+  // pages non-LRU and silently skipped. The loop above already verifies that
+  // CompactRegion() processed each of the 4 regions (one per task), and
+  // MADV_PAGEOUT itself is tested in Simple, File, and Locked.
   for (size_t i = 1; i < 5; i++) {
-    size_t len = i * base::GetPageSize();
-    EXPECT_EQ(CountResidentPagesInRange(addrs[i], len), 0);
-    Unmap(addrs[i], len);
+    Unmap(addrs[i], i * base::GetPageSize());
   }
 }
 
 TEST_F(PreFreezeSelfCompactionTest, OnSelfFreezeCancel) {
   auto state = SelfCompactionManager::GetSelfCompactionStateForTesting(
       task_environment_.GetMainThreadTaskRunner(), TimeTicks::Now());
-  {
-    base::AutoLock locker(SelfCompactionManager::lock());
-    SelfCompactionManager::Instance().OnTriggerCompact(std::move(state));
-  }
+  SelfCompactionManager::Instance().OnTriggerCompact(std::move(state));
   EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 1u);
 
   // We advance here because |MaybeCancelCompaction| relies on the current
@@ -1190,6 +1235,54 @@ TEST_F(PreFreezeSelfCompactionTest, OnSelfFreezeCancel) {
       task_environment_.NextMainThreadPendingTaskDelay());
 
   EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 0u);
+}
+
+TEST_P(PreFreezeSelfCompactionTestWithParam, OnStartSelfCompactionCallback) {
+  std::string recorded_prefix;
+  SelfCompactionManager::SetOnStartSelfCompactionCallback(base::BindRepeating(
+      [](std::string* out, std::string_view prefix) { *out = prefix; },
+      base::Unretained(&recorded_prefix)));
+
+  const auto triggered_at = base::TimeTicks::Now();
+  auto state = GetState(triggered_at);
+  StartCompaction(std::move(state));
+
+  EXPECT_EQ(recorded_prefix, GetMetricName(""));
+
+  SelfCompactionManager::SetOnStartSelfCompactionCallback(base::NullCallback());
+}
+
+TEST_P(PreFreezeSelfCompactionTestWithParam, SubsampleMetricsSkipped) {
+  if (!CompactionIsSupported()) {
+    GTEST_SKIP() << "No kernel support";
+  }
+  base::MetricsSubSampler::ScopedNeverSampleForTesting never_sample;
+  std::unique_ptr<SelfCompactionManager::CompactionState> state =
+      GetState(base::TimeTicks::Now());
+  base::TimeDelta delayed_elapsed;
+
+  RunCompactionToCompletion(std::move(state), &delayed_elapsed);
+
+  EXPECT_EQ(delayed_elapsed, base::TimeDelta());
+  EXPECT_EQ(histograms_.GetTotalCountsForPrefix(GetMetricName("")).size(), 2u);
+  ExpectTotalCount("SelfCompactionTime", 1);
+  ExpectTotalCount("TimeSinceLastCancel", 1);
+}
+
+TEST_P(PreFreezeSelfCompactionTestWithParam, SubsampleMetricsSampled) {
+  if (!CompactionIsSupported()) {
+    GTEST_SKIP() << "No kernel support";
+  }
+  base::MetricsSubSampler::ScopedAlwaysSampleForTesting always_sample;
+  std::unique_ptr<SelfCompactionManager::CompactionState> state =
+      GetState(base::TimeTicks::Now());
+  base::TimeDelta delayed_elapsed;
+
+  RunCompactionToCompletion(std::move(state), &delayed_elapsed);
+
+  EXPECT_EQ(delayed_elapsed, base::Seconds(60));
+  EXPECT_EQ(histograms_.GetTotalCountsForPrefix(GetMetricName("")).size(),
+            kExpectedCompactionMetricCount);
 }
 
 TEST_F(PreFreezeBackgroundMemoryTrimmerTest,

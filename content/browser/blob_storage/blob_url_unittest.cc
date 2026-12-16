@@ -254,7 +254,7 @@ class BlobURLTest : public testing::Test {
 
   std::string BuildComplicatedData() {
     std::string expected_result(kTestData1.substr(1, 2));
-    blob_data_->AppendData(expected_result);
+    blob_data_->AppendDataForTesting(expected_result);
 
     blob_data_->AppendFile(temp_file1_, 2, 3, temp_file_modification_time1_);
     expected_result += kTestFileData1.substr(2, 3);
@@ -270,7 +270,7 @@ class BlobURLTest : public testing::Test {
     expected_result += kTestFileSystemFileData1.substr(3, 4);
 
     auto str2 = kTestData2.substr(4, 5);
-    blob_data_->AppendData(str2);
+    blob_data_->AppendDataForTesting(str2);
     expected_result += str2;
 
     blob_data_->AppendFile(temp_file2_, 5, 6, temp_file_modification_time2_);
@@ -299,7 +299,7 @@ class BlobURLTest : public testing::Test {
         GetHandleFromBuilder()->CreateSnapshot();
     const auto& items = data->items();
     for (const auto& item : items) {
-      int64_t length = base::checked_cast<int64_t>(item->length());
+      int64_t length = base::checked_cast<int64_t>(item->length().value());
       CHECK(length <= std::numeric_limits<int64_t>::max() - total);
       total += length;
     }
@@ -343,13 +343,12 @@ class BlobURLTest : public testing::Test {
 };
 
 TEST_F(BlobURLTest, TestGetSimpleDataRequest) {
-  blob_data_->AppendData(kTestData1);
+  blob_data_->AppendDataForTesting(kTestData1);
   TestSuccessNonrangeRequest(kTestData1);
 }
 
 TEST_F(BlobURLTest, TestGetSimpleFileRequest) {
-  blob_data_->AppendFile(temp_file1_, 0, std::numeric_limits<uint64_t>::max(),
-                         base::Time());
+  blob_data_->AppendFile(temp_file1_, 0, std::nullopt, base::Time());
   TestSuccessNonrangeRequest(kTestFileData1);
 }
 
@@ -362,16 +361,14 @@ TEST_F(BlobURLTest, TestGetLargeFileRequest) {
     large_data.append(1, static_cast<char>(i % 256));
   }
   ASSERT_TRUE(base::WriteFile(large_temp_file, large_data));
-  blob_data_->AppendFile(large_temp_file, 0,
-                         std::numeric_limits<uint64_t>::max(), base::Time());
+  blob_data_->AppendFile(large_temp_file, 0, std::nullopt, base::Time());
   TestSuccessNonrangeRequest(large_data);
 }
 
 TEST_F(BlobURLTest, TestGetNonExistentFileRequest) {
   base::FilePath non_existent_file =
       temp_file1_.InsertBeforeExtension(FILE_PATH_LITERAL("-na"));
-  blob_data_->AppendFile(non_existent_file, 0,
-                         std::numeric_limits<uint64_t>::max(), base::Time());
+  blob_data_->AppendFile(non_existent_file, 0, std::nullopt, base::Time());
   TestErrorRequest(net::ERR_FILE_NOT_FOUND);
 }
 
@@ -391,8 +388,7 @@ TEST_F(BlobURLTest, TestGetSimpleFileSystemFileRequest) {
   blob_data_->AppendFileSystemFile(
       file_system_context_->CrackURLInFirstPartyContext(
           temp_file_system_file1_),
-      0, std::numeric_limits<uint64_t>::max(), base::Time(),
-      file_system_context_);
+      0, kTestFileSystemFileData1.size(), base::Time(), file_system_context_);
   TestSuccessNonrangeRequest(kTestFileSystemFileData1);
 }
 
@@ -410,8 +406,7 @@ TEST_F(BlobURLTest, TestGetLargeFileSystemFileRequest) {
   blob_data_->AppendFileSystemFile(
       file_system_context_->CrackURLInFirstPartyContext(
           GetFileSystemURL(kFilename)),
-      0, std::numeric_limits<uint64_t>::max(), base::Time(),
-      file_system_context_);
+      0, large_data.size(), base::Time(), file_system_context_);
   TestSuccessNonrangeRequest(large_data);
 }
 
@@ -420,7 +415,7 @@ TEST_F(BlobURLTest, TestGetNonExistentFileSystemFileRequest) {
   GURL non_existent_file = GetFileSystemURL("non-existent.dat");
   blob_data_->AppendFileSystemFile(
       file_system_context_->CrackURLInFirstPartyContext(non_existent_file), 0,
-      std::numeric_limits<uint64_t>::max(), base::Time(), file_system_context_);
+      1, base::Time(), file_system_context_);
   TestErrorRequest(net::ERR_FILE_NOT_FOUND);
 }
 
@@ -428,8 +423,8 @@ TEST_F(BlobURLTest, TestGetInvalidFileSystemFileRequest) {
   SetUpFileSystem();
   GURL invalid_file;
   blob_data_->AppendFileSystemFile(
-      file_system_context_->CrackURLInFirstPartyContext(invalid_file), 0,
-      std::numeric_limits<uint64_t>::max(), base::Time(), file_system_context_);
+      file_system_context_->CrackURLInFirstPartyContext(invalid_file), 0, 1,
+      base::Time(), file_system_context_);
   TestErrorRequest(net::ERR_FILE_NOT_FOUND);
 }
 
@@ -524,7 +519,7 @@ TEST_F(BlobURLTest, TestGetRangeRequest3) {
 
 TEST_F(BlobURLTest, TestExtraHeaders) {
   blob_data_->set_content_type(kTestContentType);
-  blob_data_->AppendData(kTestData1);
+  blob_data_->AppendDataForTesting(kTestData1);
   expected_status_code_ = 200;
   expected_response_ = kTestData1;
   TestRequest("GET", net::HttpRequestHeaders());
@@ -537,7 +532,7 @@ TEST_F(BlobURLTest, TestExtraHeaders) {
 TEST_F(BlobURLTest, BrokenBlob) {
   blob_handle_ = blob_context_.AddBrokenBlob(
       "uuid", "", storage::BlobStatus::ERR_INVALID_CONSTRUCTION_ARGUMENTS);
-  TestErrorRequest(net::ERR_BLOB_INVALID_CONSTRUCTION_ARGUMENTS);
+  TestErrorRequest(net::ERR_FILE_NOT_FOUND);
 }
 
 // Verifies that invalid Fetch Range header values are reported as
@@ -546,7 +541,7 @@ TEST_F(BlobURLTest, BrokenBlob) {
 TEST_F(BlobURLTest, InvalidRangeHeaderReturnsNetworkError) {
   base::test::ScopedFeatureList feature_list(
       features::kBlobURLFetchRangeHeaderValidation);
-  blob_data_->AppendData(kTestData1);
+  blob_data_->AppendDataForTesting(kTestData1);
   static constexpr const char* kInvalidRanges[] = {
       "", "bytes", "bytes=-", "bytes=10-5", "bytes=0-5,15-", "bytes=-0",
   };
@@ -566,7 +561,7 @@ TEST_F(BlobURLTest, InvalidRangeHeaderReturnsNetworkError) {
 TEST_F(BlobURLTest, ValidRangeHeaderWithWhitespace) {
   base::test::ScopedFeatureList feature_list(
       features::kBlobURLFetchRangeHeaderValidation);
-  blob_data_->AppendData(std::string("0123456789ABCDEF"));
+  blob_data_->AppendDataForTesting(std::string("0123456789ABCDEF"));
   net::HttpRequestHeaders extra_headers;
   extra_headers.SetHeader(net::HttpRequestHeaders::kRange, "bytes=5 - 10");
   expected_error_code_ = net::OK;
@@ -588,7 +583,7 @@ TEST_F(BlobURLTest, InvalidRangeHeaderServesFullBlobWhenValidationDisabled) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndDisableFeature(
       features::kBlobURLFetchRangeHeaderValidation);
-  blob_data_->AppendData(kTestData1);
+  blob_data_->AppendDataForTesting(kTestData1);
   net::HttpRequestHeaders extra_headers;
   extra_headers.SetHeader(net::HttpRequestHeaders::kRange, "bytes=abc");
   expected_error_code_ = net::OK;

@@ -4,9 +4,10 @@
 
 #include "components/segmentation_platform/embedder/tab_fetcher.h"
 
-#include "base/memory/raw_ptr.h"
 #include "base/notimplemented.h"
 #include "base/time/time.h"
+#include "components/sessions/core/session_id.h"
+#include "components/sessions/core/session_types.h"
 #include "components/sync_sessions/open_tabs_ui_delegate.h"
 #include "components/sync_sessions/synced_session.h"
 
@@ -14,8 +15,7 @@ namespace segmentation_platform {
 namespace {
 
 void FillTabsFromSessionsAfterTime(
-    const std::vector<raw_ptr<const sync_sessions::SyncedSession,
-                              DanglingUntriaged>> sessions,
+    const std::vector<const sync_sessions::SyncedSession*>& sessions,
     std::vector<TabFetcher::TabEntry>& tabs,
     base::Time tabs_loaded_after_timestamp) {
   for (const sync_sessions::SyncedSession* session : sessions) {
@@ -28,6 +28,33 @@ void FillTabsFromSessionsAfterTime(
       }
     }
   }
+}
+
+const sessions::SessionTab* FindTabInSession(
+    const sync_sessions::SyncedSession& session,
+    SessionID tab_id) {
+  if (!tab_id.is_valid()) {
+    return nullptr;
+  }
+  for (const auto& [window_id, window] : session.windows) {
+    for (const auto& tab : window->wrapped_window.tabs) {
+      if (tab->tab_id == tab_id) {
+        return tab.get();
+      }
+    }
+  }
+  return nullptr;
+}
+
+const sessions::SessionTab* LookupTabInOpenTabs(
+    sync_sessions::OpenTabsUIDelegate& open_ui_delegate,
+    const TabFetcher::TabEntry& entry) {
+  const sync_sessions::SyncedSession* local_session =
+      open_ui_delegate.GetLocalSession();
+  if (local_session && local_session->GetSessionTag() == entry.session_tag) {
+    return FindTabInSession(*local_session, entry.tab_id);
+  }
+  return open_ui_delegate.GetForeignTab(entry.session_tag, entry.tab_id);
 }
 
 }  // namespace
@@ -50,11 +77,10 @@ bool TabFetcher::FillAllRemoteTabs(std::vector<TabEntry>& tabs) {
   if (!open_ui_delegate) {
     return false;
   }
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  open_ui_delegate->GetAllForeignSessions(
-      &sessions,
-      sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::kPresentable);
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      open_ui_delegate->GetAllForeignSessions(
+          sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
+              kPresentable);
   FillTabsFromSessionsAfterTime(sessions, tabs, base::Time());
   return true;
 }
@@ -66,11 +92,10 @@ bool TabFetcher::FillAllRemoteTabsAfterTime(
   if (!open_ui_delegate) {
     return false;
   }
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  open_ui_delegate->GetAllForeignSessions(
-      &sessions,
-      sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::kPresentable);
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      open_ui_delegate->GetAllForeignSessions(
+          sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
+              kPresentable);
   FillTabsFromSessionsAfterTime(sessions, tabs, tabs_loaded_after_timestamp);
   return true;
 }
@@ -87,8 +112,11 @@ TabFetcher::Tab TabFetcher::FindTab(const TabEntry& entry) {
   if (!open_ui_delegate || entry.session_tag.empty()) {
     return FindLocalTab(entry);
   }
-  const sessions::SessionTab* tab;
-  open_ui_delegate->GetForeignTab(entry.session_tag, entry.tab_id, &tab);
+  const sessions::SessionTab* tab =
+      LookupTabInOpenTabs(*open_ui_delegate, entry);
+  if (!tab) {
+    return Tab{.time_since_modified = base::TimeDelta::Max()};
+  }
   GURL url =
       tab->navigations.size() ? tab->navigations.back().virtual_url() : GURL();
   return Tab{.session_tab = tab,
@@ -102,9 +130,12 @@ bool TabFetcher::FillAllLocalTabsFromTabModel(std::vector<TabEntry>& tabs) {
 }
 
 bool TabFetcher::FillAllLocalTabsFromSyncSessions(std::vector<TabEntry>& tabs) {
-  const sync_sessions::SyncedSession* local_session = nullptr;
   auto* open_ui_delegate = session_sync_service_->GetOpenTabsUIDelegate();
-  open_ui_delegate->GetLocalSession(&local_session);
+  if (!open_ui_delegate) {
+    return false;
+  }
+  const sync_sessions::SyncedSession* local_session =
+      open_ui_delegate->GetLocalSession();
   if (!local_session) {
     return false;
   }
@@ -129,11 +160,10 @@ std::optional<base::Time> TabFetcher::GetLatestRemoteSessionModifiedTime() {
   if (!open_ui_delegate) {
     return std::nullopt;
   }
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  open_ui_delegate->GetAllForeignSessions(
-      &sessions,
-      sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::kPresentable);
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      open_ui_delegate->GetAllForeignSessions(
+          sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
+              kPresentable);
   if (sessions.empty()) {
     return std::nullopt;
   }

@@ -32,7 +32,6 @@
 #import "components/signin/public/identity_manager/account_info.h"
 #import "components/signin/public/identity_manager/identity_manager.h"
 #import "components/url_formatter/url_formatter.h"
-#import "components/version_info/version_info.h"
 #import "components/web_resource/web_resource_pref_names.h"
 #import "google_apis/gaia/gaia_id.h"
 #import "ios/chrome/app/actor_request.h"
@@ -49,15 +48,11 @@
 #import "ios/chrome/app/tests_hook.h"
 #import "ios/chrome/browser/app_store_rating/model/app_store_rating_scene_agent.h"
 #import "ios/chrome/browser/app_store_rating/model/features.h"
-#import "ios/chrome/browser/authentication/account_switching_promo/model/account_switching_promo_scene_agent.h"
 #import "ios/chrome/browser/authentication/age_mismatch_signout/coordinator/signin_account_capabilities_scene_agent.h"
 #import "ios/chrome/browser/authentication/signin/fullscreen_promo/model/fullscreen_signin_promo_scene_agent.h"
 #import "ios/chrome/browser/authentication/ui_bundled/change_profile/change_profile_authentication_continuation.h"
 #import "ios/chrome/browser/authentication/ui_bundled/change_profile/change_profile_signout_continuation.h"
 #import "ios/chrome/browser/authentication/ui_bundled/signin/deeplink_signin/cross_device_signin_scene_agent.h"
-#import "ios/chrome/browser/authentication/ui_bundled/signin/features.h"
-#import "ios/chrome/browser/authentication/ui_bundled/signin/signin_constants.h"
-#import "ios/chrome/browser/authentication/ui_bundled/signin/signin_utils.h"
 #import "ios/chrome/browser/browser_view/ui_bundled/browser_view_controller.h"
 #import "ios/chrome/browser/browsing_data/model/browsing_data_remove_mask.h"
 #import "ios/chrome/browser/browsing_data/model/browsing_data_remover.h"
@@ -67,6 +62,8 @@
 #import "ios/chrome/browser/data_sharing/model/data_sharing_service_factory.h"
 #import "ios/chrome/browser/default_browser/model/default_browser_interest_signals.h"
 #import "ios/chrome/browser/default_browser/model/promo_source.h"
+#import "ios/chrome/browser/default_browser/promo/model/default_browser_promo_scene_agent.h"
+#import "ios/chrome/browser/default_browser/promo/non_modal/model/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/enterprise/data_protection/coordinator/data_protection_scene_agent.h"
 #import "ios/chrome/browser/enterprise/model/idle/idle_service.h"
 #import "ios/chrome/browser/enterprise/model/idle/idle_service_factory.h"
@@ -86,7 +83,6 @@
 #import "ios/chrome/browser/lens_overlay/model/lens_overlay_tab_helper.h"
 #import "ios/chrome/browser/level_up/model/level_up_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/browser_lifecycle_manager.h"
-#import "ios/chrome/browser/main/ui_bundled/default_browser_promo_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/incognito_blocker_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/ui_blocker_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/wrangled_browser.h"
@@ -111,7 +107,6 @@
 #import "ios/chrome/browser/screenshot/model/screenshot_delegate.h"
 #import "ios/chrome/browser/sessions/model/session_saving_scene_agent.h"
 #import "ios/chrome/browser/share_extension/model/share_extension_scene_agent.h"
-#import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/scene/chrome_connection_options.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller+OTRProfileDeletion.h"
@@ -154,6 +149,7 @@
 #import "ios/chrome/browser/shared/public/commands/search_image_with_lens_command.h"
 #import "ios/chrome/browser/shared/public/commands/show_signin_command.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
@@ -173,6 +169,7 @@
 #import "ios/chrome/browser/url_loading/model/scene_url_loading_service.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/browser/web_extension/ui_bundled/web_extension_error_scene_agent.h"
 #import "ios/chrome/browser/web_state_list/model/web_usage_enabler/web_usage_enabler_browser_agent.h"
 #import "ios/chrome/browser/whats_new/coordinator/promo/whats_new_scene_agent.h"
@@ -312,6 +309,62 @@ GeminiAppSwitcherAccountStatus GetAppSwitcherAccountStatus(
   return GeminiAppSwitcherAccountStatus::kBothSignedOut;
 }
 
+// Sheet to present when opening a tab from an external request.
+enum class ExternalTabSheet {
+  kNone,
+  kIncognitoInterstitial,
+  kYoutubeIncognito,
+  kYoutubeIncognitoDisabled,
+};
+
+// Resolved concrete tab mode and optional sheet for an external tab request.
+struct ResolvedTabOpeningMode {
+  // Concrete mode (`NORMAL`, `INCOGNITO`, or `CURRENT`) used for reauth,
+  // omnibox/Gemini dismissal, and `openSelectedTabInMode:`.
+  ApplicationModeForTabOpening tab_mode;
+  ExternalTabSheet sheet = ExternalTabSheet::kNone;
+};
+
+// Resolves a requested `ApplicationModeForTabOpening` against incognito policy
+// and the incognito interstitial preference.
+ResolvedTabOpeningMode ResolveTabOpeningMode(
+    ApplicationModeForTabOpening requested_mode,
+    bool incognito_forced,
+    bool incognito_disabled,
+    bool interstitial_enabled) {
+  if (incognito_forced) {
+    return {ApplicationModeForTabOpening::INCOGNITO, ExternalTabSheet::kNone};
+  }
+  if (incognito_disabled) {
+    // Show the disabled-Incognito enterprise warning sheet only for explicit
+    // App Switcher incognito requests, never for fetch errors or timeouts.
+    if (requested_mode ==
+        ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO) {
+      return {ApplicationModeForTabOpening::NORMAL,
+              ExternalTabSheet::kYoutubeIncognitoDisabled};
+    }
+    return {ApplicationModeForTabOpening::NORMAL, ExternalTabSheet::kNone};
+  }
+  switch (requested_mode) {
+    case ApplicationModeForTabOpening::NORMAL:
+    case ApplicationModeForTabOpening::INCOGNITO:
+    case ApplicationModeForTabOpening::CURRENT:
+      return {requested_mode, ExternalTabSheet::kNone};
+    case ApplicationModeForTabOpening::UNDETERMINED:
+      return {ApplicationModeForTabOpening::NORMAL,
+              interstitial_enabled ? ExternalTabSheet::kIncognitoInterstitial
+                                   : ExternalTabSheet::kNone};
+    case ApplicationModeForTabOpening::APP_SWITCHER_UNDETERMINED:
+      return {ApplicationModeForTabOpening::NORMAL,
+              ExternalTabSheet::kIncognitoInterstitial};
+    case ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO:
+      return {ApplicationModeForTabOpening::INCOGNITO,
+              interstitial_enabled ? ExternalTabSheet::kIncognitoInterstitial
+                                   : ExternalTabSheet::kYoutubeIncognito};
+  }
+  NOTREACHED();
+}
+
 }  // namespace
 
 // If `params` is for a Dino game URL, update transition type to allow opening.
@@ -430,6 +483,85 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   return self.mainCoordinator.isTabGridActive;
 }
 
+#pragma mark - Public Methods
+
+- (void)setProfileState:(ProfileState*)profileState {
+  DCHECK(!_sceneState.profileState);
+  DCHECK(!_sceneState.sceneSessionID.empty());
+  DCHECK(profileState);
+
+  // Connect the ProfileState with the SceneState.
+  _sceneState.profileState = profileState;
+  [profileState sceneStateConnected:_sceneState];
+
+  // Add agents. They may depend on the ProfileState, so they need to be
+  // created after it has been connected to the SceneState.
+  [self addProfileStateDependentAgents];
+
+  // Start observing the ProfileState. This needs to happen after the agents
+  // as this may result in creation of the UI which can access to the agents.
+  [profileState addObserver:self];
+}
+
+- (void)performActionForShortcutItem:(UIApplicationShortcutItem*)shortcutItem
+                   completionHandler:
+                       (void (^)(BOOL succeeded))completionHandler {
+  if (self.sceneState.profileState.initStage <= ProfileInitStage::kUIReady ||
+      !self.currentInterface.profile) {
+    // Don't handle the intent if the browser UI objects aren't yet initialized.
+    // This is the case when the app is in safe mode or may be the case when the
+    // app is going through an odd sequence of lifecyle events (shouldn't happen
+    // but happens somehow), see crbug.com/1211006 for more details.
+    return;
+  }
+
+  // Update `unexpectedMode` when only incognito mode is available.
+  if ([self isIncognitoForced]) {
+    [self.startupParameters updateUnexpectedModeForIncognitoForced:YES
+                                                 incognitoDisabled:NO];
+  }
+  UserActivityBrowserAgent* userActivityBrowserAgent =
+      UserActivityBrowserAgent::FromBrowser(self.currentInterface.browser);
+  BOOL handledShortcutItem =
+      userActivityBrowserAgent->Handle3DTouchApplicationShortcuts(shortcutItem);
+  if (completionHandler) {
+    completionHandler(handledShortcutItem);
+  }
+}
+
+- (void)teardownUI {
+  // Prepare command dispatchers across all browsers for shutdown right at the
+  // start. This ensures that any command targets (like SceneCoordinator) that
+  // unregister during `-stop` are recorded in CommandDispatcher's silently
+  // failing targets.
+  [self.browserLifecycleManager prepareForShutdown];
+
+  // The UI should be stopped before the models they observe are stopped.
+  [_mainCoordinator stop];
+
+  _incognitoWebStateObserver.reset();
+  _mainWebStateObserver.reset();
+
+  // TODO(crbug.com/40778288): Consider moving this at the beginning of
+  // teardownUI to indicate that the UI is about to be torn down and that the
+  // dependencies depending on the browser UI models has to be cleaned up
+  // agent).
+  self.sceneState.UIEnabled = NO;
+
+  [self.browserLifecycleManager shutdown];
+  self.browserLifecycleManager = nil;
+
+  // Keep _mainCoordinator alive until shutdown completes so that any late
+  // command invocations during UI teardown do not hit a deallocated target.
+  _mainCoordinator = nil;
+
+  [self.sceneState.profileState removeObserver:self];
+  [_sceneState.uiBlockerState removeObserver:self];
+  _sceneURLLoadingService.reset();
+
+  _imageTranscoder = nullptr;
+}
+
 #pragma mark - Private Properties
 
 - (WrangledBrowser*)currentInterface {
@@ -504,7 +636,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 #pragma mark - NSObject
 
 - (void)dealloc {
-  CHECK(!self.browserLifecycleManager, base::NotFatalUntil::M152);
+  CHECK(!self.browserLifecycleManager);
 }
 
 #pragma mark - SceneStateObserver
@@ -563,18 +695,29 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 }
 
+- (void)sceneState:(SceneState*)sceneState
+    hasPendingURLs:(NSSet<UIOpenURLContext*>*)URLContexts {
+  // Only process the event if the profile is ready.
+  if (sceneState.profileState.initStage >= ProfileInitStage::kFinal) {
+    [self handleURLContextsToOpen];
+  }
+}
+
 #pragma mark - TabOpening Implementation
 
 - (ProceduralBlock)completionBlockForTriggeringAction:
     (TabOpeningPostOpeningAction)action {
   __weak __typeof(self) weakSelf = self;
   switch (action) {
-    case START_VOICE_SEARCH:
+    case START_VOICE_SEARCH_FROM_EXTERNAL:
       return ^{
-        id<BrowserCoordinatorCommands> handler = HandlerForProtocol(
-            weakSelf.currentInterface.browser->GetCommandDispatcher(),
-            BrowserCoordinatorCommands);
-        [handler startVoiceSearch];
+        [weakSelf
+            startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kExternal];
+      };
+    case START_VOICE_SEARCH_FROM_WIDGET:
+      return ^{
+        [weakSelf
+            startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kWidget];
       };
     case START_QR_CODE_SCANNER:
       return ^{
@@ -764,6 +907,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     }
   }
 
+  // TODO(crbug.com/493816082): Adapt for the new startup flow, where
+  // `self.startupParameters` is always nil.
   BOOL forceNewTabForIntentSearch =
       base::FeatureList::IsEnabled(kForceNewTabForIntentSearch) &&
       (self.startupParameters.postOpeningAction == FOCUS_OMNIBOX);
@@ -855,6 +1000,16 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 }
 
+// Returns whether the scene was opened with an external intent. In the new
+// startup flow, `self.startupParameters` is never set, so `SceneState` tells
+// it.
+- (BOOL)hasExternalIntent {
+  if (IsEnableNewStartupFlowEnabled()) {
+    return self.sceneState.startupHadExternalIntent;
+  }
+  return self.startupParameters != nil;
+}
+
 - (BOOL)shouldOpenNTPTabOnActivationOfBrowser:(Browser*)browser {
   // Check if there are pending actions that would result in opening a new tab.
   // In that case, it is not useful to open another tab.
@@ -865,7 +1020,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     }
   }
 
-  if (self.startupParameters) {
+  if ([self hasExternalIntent]) {
     return NO;
   }
 
@@ -897,6 +1052,108 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 
   return browser->GetWebStateList()->empty();
+}
+
+- (void)dismissModalsAndMaybeOpenSelectedTabInMode:
+            (ApplicationModeForTabOpening)requestedMode
+                                 withUrlLoadParams:(UrlLoadParams)urlLoadParams
+                                    dismissOmnibox:(BOOL)dismissOmnibox
+                                        completion:(ProceduralBlock)completion {
+  ResolvedTabOpeningMode resolved = [self resolveTabOpeningMode:requestedMode];
+
+  urlLoadParams = UpdateParamsForDinoGame(urlLoadParams);
+
+  __weak SceneController* weakSelf = self;
+  void (^dismissModalsCompletion)() = ^{
+    [weakSelf handleModalsDismissalWithMode:requestedMode
+                              urlLoadParams:urlLoadParams
+                                 completion:completion];
+  };
+
+  ApplicationModeForTabOpening targetMode = resolved.tab_mode;
+
+  // Wrap the post-dismiss-modals action with the incognito auth check.
+  if (targetMode == ApplicationModeForTabOpening::INCOGNITO) {
+    SceneState* scene = self.sceneState;
+    if (scene.incognitoState.authenticationRequired) {
+      IncognitoReauthSceneAgent* reauthAgent =
+          [IncognitoReauthSceneAgent agentFromScene:scene];
+      void (^wrappedDismissModalCompletion)() = dismissModalsCompletion;
+      dismissModalsCompletion = ^{
+        [weakSelf
+            handleModelsDismissalWithReauthAgent:reauthAgent
+                         dismissModalsCompletion:wrappedDismissModalCompletion
+                                      completion:completion];
+      };
+    }
+  }
+
+  // TODO(crbug.com/471130344): This branch addresses a privacy leak where
+  // Composebox UI interactions were exposed from incognito to non-incognito
+  // sessions.
+  //
+  // While the legacy Omnibox UI was also affected by this bug, it was
+  // incidentally dismissed because it was presented as a BVC subview.
+  // Since the Composebox is presented independently on top of the view stack,
+  // the dismissal logic must be explicitly addressed here.
+  //
+  // Refer to crbug.com/470968439 for additional context.
+  BOOL alreadyInIncognito = self.currentInterface.profile->IsOffTheRecord();
+  BOOL targetModeIncognito =
+      targetMode == ApplicationModeForTabOpening::INCOGNITO;
+  // The composebox UI and its dependencies are browser-scoped and
+  // instantiated upon creation.
+  //
+  // When the context changes (e.g., transitioning to Incognito mode), any
+  // preexisting Composebox UI must be dismissed and recreated to ensure its
+  // underlying dependencies remain synchronized with the new environment.
+  if (alreadyInIncognito != targetModeIncognito) {
+    dismissOmnibox = YES;
+  }
+
+  GeminiDismissalBehavior geminiDismissalBehavior =
+      GeminiDismissalBehavior::kDefault;
+  if (targetMode != ApplicationModeForTabOpening::INCOGNITO) {
+    // TODO(crbug.com/493816082): Avoid reading `self.startupParameters` when
+    // `kEnableNewStartupFlow` is enabled.
+    TabOpeningPostOpeningAction postOpeningAction =
+        self.startupParameters.postOpeningAction;
+    if (postOpeningAction == START_GEMINI_AI_SUMMARIZATION ||
+        postOpeningAction == TRIGGER_GEMINI_PROMO) {
+      geminiDismissalBehavior = GeminiDismissalBehavior::kNone;
+    }
+  }
+  [self dismissModalDialogsWithCompletion:dismissModalsCompletion
+                           dismissOmnibox:dismissOmnibox
+                  geminiDismissalBehavior:geminiDismissalBehavior];
+}
+
+- (void)dismissModalsAndOpenMultipleTabsWithURLs:(const std::vector<GURL>&)URLs
+                                 inIncognitoMode:(BOOL)incognitoMode
+                                  dismissOmnibox:(BOOL)dismissOmnibox
+                                      completion:(ProceduralBlock)completion {
+  __weak SceneController* weakSelf = self;
+  std::vector<GURL> copyURLs = URLs;
+
+  BOOL alreadyInIncognito = self.currentInterface.profile->IsOffTheRecord();
+  // The composebox UI and its dependencies are browser-scoped and
+  // instantiated upon creation.
+  //
+  // When the context changes (e.g., transitioning to Incognito mode), any
+  // preexisting Composebox UI must be dismissed and recreated to ensure its
+  // underlying dependencies remain synchronized with the new environment.
+  if (alreadyInIncognito != incognitoMode) {
+    dismissOmnibox = YES;
+  }
+
+  [self
+      dismissModalDialogsWithCompletion:^{
+        [weakSelf openMultipleTabsWithURLs:copyURLs
+                           inIncognitoMode:incognitoMode
+                                completion:completion];
+      }
+                         dismissOmnibox:dismissOmnibox
+                geminiDismissalBehavior:GeminiDismissalBehavior::kDefault];
 }
 
 #pragma mark - ProfileStateObserver
@@ -978,16 +1235,21 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   WrangledBrowser* targetInterface = targetMode == ApplicationMode::NORMAL
                                          ? self.mainInterface
                                          : self.incognitoInterface;
-  AppStartupParameters* startupParameters = self.startupParameters;
-  _imageSearchData = [startupParameters imageSearchData];
-  if (startupParameters && startupParameters.remoteActorRequest) {
-    _remoteActorRequest = startupParameters.remoteActorRequest;
-  } else {
-    _remoteActorRequest.reset();
+  ProceduralBlock startupCompletion = nil;
+  // Only the legacy startup flow sets `self.startupParameters`. The new startup
+  // flow handles image searches, Remote Actor requests and post-opening actions
+  // in its task requests, which pass them in `completion`.
+  if (!IsEnableNewStartupFlowEnabled()) {
+    AppStartupParameters* startupParameters = self.startupParameters;
+    _imageSearchData = [startupParameters imageSearchData];
+    if (startupParameters && startupParameters.remoteActorRequest) {
+      _remoteActorRequest = startupParameters.remoteActorRequest;
+    } else {
+      _remoteActorRequest.reset();
+    }
+    startupCompletion = [self
+        completionBlockForTriggeringAction:startupParameters.postOpeningAction];
   }
-  ProceduralBlock startupCompletion =
-      [self completionBlockForTriggeringAction:[self.startupParameters
-                                                       postOpeningAction]];
 
   ProceduralBlock tabOpenedCompletion = nil;
   if (startupCompletion && completion) {
@@ -1022,6 +1284,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       // Voice search, QRScanner, Lens, and the omnibox are presented by the
       // BVC. They must be started after the BVC view is added in the
       // hierarchy.
+      // TODO(crbug.com/493816082): Adapt for the new startup flow, where
+      // `self.startupParameters` is always nil.
       self.NTPActionAfterTabSwitcherDismissal =
           [self.startupParameters postOpeningAction];
       [self setStartupParameters:nil];
@@ -1065,6 +1329,52 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
              withUrlLoadParams:urlLoadParams
            tabOpenedCompletion:tabOpenedCompletion];
   }
+}
+
+- (void)openMultipleTabsWithURLs:(const std::vector<GURL>&)URLs
+                 inIncognitoMode:(BOOL)openInIncognito
+                      completion:(ProceduralBlock)completion {
+  [self recursiveOpenURLs:URLs
+          inIncognitoMode:openInIncognito
+             currentIndex:0
+               totalCount:URLs.size()
+               completion:completion];
+}
+
+- (UrlLoadingBrowserAgent*)browserAgentForIncognito:(BOOL)incognito {
+  if (incognito) {
+    return UrlLoadingBrowserAgent::FromBrowser(self.incognitoInterface.browser);
+  }
+  return UrlLoadingBrowserAgent::FromBrowser(self.mainInterface.browser);
+}
+
+// Note that the current tab of `browserCoordinator`'s BVC will normally be
+// reloaded by this method. If a new tab is about to be added, call
+// expectNewForegroundTab on the BVC first to avoid extra work and possible page
+// load side-effects for the tab being replaced.
+- (void)setCurrentInterfaceForMode:(ApplicationMode)mode {
+  DCHECK(self.browserLifecycleManager);
+  BOOL incognito = mode == ApplicationMode::INCOGNITO;
+  WrangledBrowser* currentInterface = self.currentInterface;
+  WrangledBrowser* newInterface =
+      incognito ? self.incognitoInterface : self.mainInterface;
+  if (currentInterface && currentInterface == newInterface) {
+    return;
+  }
+
+  // Update the snapshot before switching another application mode.  This
+  // ensures that the snapshot is correct when links are opened in a different
+  // application mode.
+  [self updateActiveWebStateSnapshot];
+
+  self.browserLifecycleManager.currentInterface = newInterface;
+
+  if (!self.activatingBrowser) {
+    [self displayCurrentBVCAndFocusOmnibox:NO];
+  }
+
+  // Tell the BVC that was made current that it can use the web.
+  [self activateBVCAndMakeCurrentBVCPrimary];
 }
 
 #pragma mark - TabGridCoordinatorDelegate
@@ -1124,6 +1434,10 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   if ([self changeProfileForContext:firstContextForAccountChange
                            contexts:contexts
                             openURL:NO]) {
+    // The launch URL contexts have been consumed by the account or profile
+    // change. Clear the connection options so that they are not replayed on
+    // later activations.
+    self.sceneState.connectionOptions = nil;
     return YES;
   }
 
@@ -1185,15 +1499,9 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   self.sceneState.connectionOptions = nil;
 
   if (self.startupParameters) {
-    if ([self isIncognitoForced]) {
-      [self.startupParameters
-            setApplicationMode:ApplicationModeForTabOpening::INCOGNITO
-          forceApplicationMode:YES];
-    } else if ([self isIncognitoDisabled]) {
-      [self.startupParameters
-            setApplicationMode:ApplicationModeForTabOpening::NORMAL
-          forceApplicationMode:YES];
-    }
+    [self.startupParameters
+        updateUnexpectedModeForIncognitoForced:[self isIncognitoForced]
+                             incognitoDisabled:[self isIncognitoDisabled]];
 
     userActivityBrowserAgent->RouteToCorrectTab();
 
@@ -1273,41 +1581,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                                 sceneState.currentOrigin);
 }
 
-- (void)sceneState:(SceneState*)sceneState
-    hasPendingURLs:(NSSet<UIOpenURLContext*>*)URLContexts {
-  // Only process the event if the profile is ready.
-  if (sceneState.profileState.initStage >= ProfileInitStage::kFinal) {
-    [self handleURLContextsToOpen];
-  }
-}
-
-- (void)performActionForShortcutItem:(UIApplicationShortcutItem*)shortcutItem
-                   completionHandler:
-                       (void (^)(BOOL succeeded))completionHandler {
-  if (self.sceneState.profileState.initStage <= ProfileInitStage::kUIReady ||
-      !self.currentInterface.profile) {
-    // Don't handle the intent if the browser UI objects aren't yet initialized.
-    // This is the case when the app is in safe mode or may be the case when the
-    // app is going through an odd sequence of lifecyle events (shouldn't happen
-    // but happens somehow), see crbug.com/1211006 for more details.
-    return;
-  }
-
-  // Perform the action in incognito when only incognito mode is available.
-  if ([self isIncognitoForced]) {
-    [self.startupParameters
-          setApplicationMode:ApplicationModeForTabOpening::INCOGNITO
-        forceApplicationMode:YES];
-  }
-  UserActivityBrowserAgent* userActivityBrowserAgent =
-      UserActivityBrowserAgent::FromBrowser(self.currentInterface.browser);
-  BOOL handledShortcutItem =
-      userActivityBrowserAgent->Handle3DTouchApplicationShortcuts(shortcutItem);
-  if (completionHandler) {
-    completionHandler(handledShortcutItem);
-  }
-}
-
 // Changes profile to handle `context` if needed.
 // `context.context` must belong to `contexts`.
 // `openURL`: Whether the URLs in `contexts` should be scheduled to open in the
@@ -1355,7 +1628,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   ChangeProfileReason reason;
   if (IsGoogleOneDeepLinkURL(net::GURLWithNSURL(context.context.URL),
                              nullptr)) {
-    CHECK(IsGoogleOneDeepLinkEnabled());
     reason = ChangeProfileReason::kForGoogleOneSettings;
   } else if ([self shareExtensionURLEligibleForAccountChange:context.context
                                                                  .URL]) {
@@ -1387,8 +1659,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       accountChanges++;
     } else {
       GURL googleOneGURL;
-      if (IsGoogleOneDeepLinkEnabled() &&
-          IsGoogleOneDeepLinkURL(net::GURLWithNSURL(context.URL),
+      if (IsGoogleOneDeepLinkURL(net::GURLWithNSURL(context.URL),
                                  &googleOneGURL)) {
         if (GoogleOneAccountFromURL(googleOneGURL).length > 0) {
           accountChanges++;
@@ -1419,8 +1690,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
         [self shareExtensionURLEligibleForAccountChange:context.URL];
     GURL contextGURL = net::GURLWithNSURL(context.URL);
     GURL googleOneGURL;
-    BOOL isGoogleOne = IsGoogleOneDeepLinkEnabled() &&
-                       IsGoogleOneDeepLinkURL(contextGURL, &googleOneGURL);
+    BOOL isGoogleOne = IsGoogleOneDeepLinkURL(contextGURL, &googleOneGURL);
     if (!(isWidgetOrShare || isGoogleOne)) {
       continue;
     }
@@ -1515,10 +1785,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
   if (level == SceneActivationLevelForegroundActive &&
       profileInitStage == ProfileInitStage::kFinal) {
-    if (!IsFullscreenSigninPromoManagerMigrationEnabled()) {
-      [self tryPresentFullscreenSigninPromo];
-    }
-
     if ([self handleExternalIntents]) {
       // handleExternalIntents may change profile, don't execute code below if
       // profile was changed.
@@ -1736,57 +2002,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 }
 
-- (void)setProfileState:(ProfileState*)profileState {
-  DCHECK(!_sceneState.profileState);
-  DCHECK(!_sceneState.sceneSessionID.empty());
-  DCHECK(profileState);
-
-  // Connect the ProfileState with the SceneState.
-  _sceneState.profileState = profileState;
-  [profileState sceneStateConnected:_sceneState];
-
-  // Add agents. They may depend on the ProfileState, so they need to be
-  // created after it has been connected to the SceneState.
-  [self addProfileStateDependentAgents];
-
-  // Start observing the ProfileState. This needs to happen after the agents
-  // as this may result in creation of the UI which can access to the agents.
-  [profileState addObserver:self];
-}
-
-- (void)teardownUI {
-  // Prepare command dispatchers across all browsers for shutdown right at the
-  // start. This ensures that any command targets (like SceneCoordinator) that
-  // unregister during `-stop` are recorded in CommandDispatcher's silently
-  // failing targets.
-  [self.browserLifecycleManager prepareForShutdown];
-
-  // The UI should be stopped before the models they observe are stopped.
-  [_mainCoordinator stop];
-
-  _incognitoWebStateObserver.reset();
-  _mainWebStateObserver.reset();
-
-  // TODO(crbug.com/40778288): Consider moving this at the beginning of
-  // teardownUI to indicate that the UI is about to be torn down and that the
-  // dependencies depending on the browser UI models has to be cleaned up
-  // agent).
-  self.sceneState.UIEnabled = NO;
-
-  [self.browserLifecycleManager shutdown];
-  self.browserLifecycleManager = nil;
-
-  // Keep _mainCoordinator alive until shutdown completes so that any late
-  // command invocations during UI teardown do not hit a deallocated target.
-  _mainCoordinator = nil;
-
-  [self.sceneState.profileState removeObserver:self];
-  [_sceneState.uiBlockerState removeObserver:self];
-  _sceneURLLoadingService.reset();
-
-  _imageTranscoder = nullptr;
-}
-
 // Formats string for display on iPadOS application switcher with the
 // domain of the foreground tab and the tab count. Assumes the scene is
 // visible. Will return nil if there are no tabs.
@@ -1842,50 +2057,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   });
 }
 
-// Returns YES if the fullscreen sign-in promo should be presented.
-- (BOOL)shouldPresentFullscreenSigninPromo {
-  if (![self.mainCoordinator isTabAvailableToPresentViewController]) {
-    return NO;
-  }
-  if (!signin::ShouldPresentUserSigninUpgrade(self.profile,
-                                              version_info::GetVersion())) {
-    return NO;
-  }
-  // Don't show the promo in Incognito mode.
-  if (self.currentInterface == self.incognitoInterface) {
-    return NO;
-  }
-  // Don't show promos if the app was launched from a URL.
-  if (self.startupParameters) {
-    return NO;
-  }
-  // Don't show the promo if the window is not active.
-  if (self.sceneState.activationLevel < SceneActivationLevelForegroundActive) {
-    return NO;
-  }
-  // Don't show the promo if already presented.
-  if (self.sceneState.profileState.appState
-          .fullscreenSigninPromoPresentedOnce) {
-    return NO;
-  }
-  return YES;
-}
-
-// Presents the fullscreen sign-in  promo.
-- (void)tryPresentFullscreenSigninPromo {
-  // It is possible during a slow asynchronous call that the user changes their
-  // state so as to no longer be eligible for sign-in promos. Return early in
-  // this case.
-  if (![self shouldPresentFullscreenSigninPromo]) {
-    return;
-  }
-  self.sceneState.profileState.appState.fullscreenSigninPromoPresentedOnce =
-      YES;
-  id<SceneSignInCommands> sceneSignInHandler = HandlerForProtocol(
-      self.mainInterface.browser->GetCommandDispatcher(), SceneSignInCommands);
-  [sceneSignInHandler showFullscreenSigninPromoWithCompletion:nil];
-}
-
 - (BOOL)canHandleIntents {
   if (self.sceneState.activationLevel < SceneActivationLevelForegroundActive) {
     return NO;
@@ -1934,7 +2105,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   return identityManager->HasPrimaryAccount(signin::ConsentLevel::kSignin);
 }
 
-- (void)handleModalsDismissalWithMode:(ApplicationModeForTabOpening)targetMode
+- (void)handleModalsDismissalWithMode:
+            (ApplicationModeForTabOpening)requestedMode
                         urlLoadParams:(const UrlLoadParams&)urlLoadParams
                            completion:(ProceduralBlock)completion {
   // Disconnected scenes should no-op, since browser objects may not exist.
@@ -1946,34 +2118,34 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     return;
   }
 
-  BOOL incognitoDisabled = [self isIncognitoDisabled];
-
-  if ([self canShowIncognitoInterstitialForTargetMode:targetMode]) {
-    [self.mainCoordinator
-        showIncognitoInterstitialWithUrlLoadParams:urlLoadParams];
-    completion();
-  } else {
-    if (incognitoDisabled &&
-        targetMode == ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO) {
+  ResolvedTabOpeningMode resolved = [self resolveTabOpeningMode:requestedMode];
+  switch (resolved.sheet) {
+    case ExternalTabSheet::kYoutubeIncognitoDisabled: {
       UrlLoadParams params = UrlLoadParams::InNewTab(GURL(kChromeUINewTabURL));
-      [self openSelectedTabInMode:ApplicationModeForTabOpening::NORMAL
+      [self openSelectedTabInMode:resolved.tab_mode
                 withUrlLoadParams:params
                        completion:completion];
       [self.mainCoordinator
           showYoutubeIncognitoWithUrlLoadParams:urlLoadParams];
-    } else {
-      ApplicationModeForTabOpening tabOpeningMode =
-          (targetMode == ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO)
-              ? ApplicationModeForTabOpening::INCOGNITO
-              : targetMode;
-      [self openSelectedTabInMode:tabOpeningMode
+      break;
+    }
+    case ExternalTabSheet::kIncognitoInterstitial:
+      [self.mainCoordinator
+          showIncognitoInterstitialWithUrlLoadParams:urlLoadParams];
+      completion();
+      break;
+    case ExternalTabSheet::kYoutubeIncognito:
+      [self openSelectedTabInMode:resolved.tab_mode
                 withUrlLoadParams:urlLoadParams
                        completion:completion];
-      if (targetMode == ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO) {
-        [self.mainCoordinator
-            showYoutubeIncognitoWithUrlLoadParams:urlLoadParams];
-      }
-    }
+      [self.mainCoordinator
+          showYoutubeIncognitoWithUrlLoadParams:urlLoadParams];
+      break;
+    case ExternalTabSheet::kNone:
+      [self openSelectedTabInMode:resolved.tab_mode
+                withUrlLoadParams:urlLoadParams
+                       completion:completion];
+      break;
   }
 }
 
@@ -2045,11 +2217,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       PolicyWatcherBrowserAgent::FromBrowser(self.mainInterface.browser);
   policyWatcherAgent->Initialize(policyChangeCommandsHandler);
 
-  if (AccountSwitchingPromoSceneAgent* accountSwitchingPromoAgent =
-          [AccountSwitchingPromoSceneAgent agentWithProfile:profile]) {
-    [sceneState addAgent:accountSwitchingPromoAgent];
-  }
-
   if (ShouldPromoManagerDisplayPromos()) {
     [sceneState addAgent:[[PromosManagerSceneAgent alloc]
                              initWithCommandDispatcher:mainCommandDispatcher]];
@@ -2076,20 +2243,18 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   [sceneState addAgent:[[CredentialProviderPromoSceneAgent alloc]
                            initWithPromosManager:promosManager]];
 
-  if (IsFullscreenSigninPromoManagerMigrationEnabled()) {
-    AuthenticationService* authService =
-        AuthenticationServiceFactory::GetForProfile(profile);
-    PrefService* prefService = profile->GetPrefs();
-    [sceneState
-        addAgent:
-            [[FullscreenSigninPromoSceneAgent alloc]
-                initWithPromosManager:promosManager
-                          authService:authService
-                      identityManager:IdentityManagerFactory::GetForProfile(
-                                          profile)
-                          syncService:SyncServiceFactory::GetForProfile(profile)
-                          prefService:prefService]];
-  }
+  AuthenticationService* authService =
+      AuthenticationServiceFactory::GetForProfile(profile);
+  PrefService* prefService = profile->GetPrefs();
+  [sceneState
+      addAgent:[[FullscreenSigninPromoSceneAgent alloc]
+                   initWithPromosManager:promosManager
+                             authService:authService
+                         identityManager:IdentityManagerFactory::GetForProfile(
+                                             profile)
+                             syncService:SyncServiceFactory::GetForProfile(
+                                             profile)
+                             prefService:prefService]];
 
   if (base::FeatureList::IsEnabled(switches::kCrossDeviceSignin)) {
     id<SceneSignInCommands> sceneSignInHandler =
@@ -2143,25 +2308,17 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 }
 
 // Dismisses modal dialogs via the scene handler and optionally dismisses the
-// omnibox and Gemini.
+// omnibox and controls Gemini dismissal.
 - (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
                            dismissOmnibox:(BOOL)dismissOmnibox
-                            dismissGemini:(BOOL)dismissGemini {
+                  geminiDismissalBehavior:
+                      (GeminiDismissalBehavior)geminiDismissalBehavior {
   id<SceneCommands> sceneHandler = HandlerForProtocol(
       self.currentBrowserForURLLoading->GetCommandDispatcher(), SceneCommands);
   [sceneHandler dismissModalDialogsWithCompletion:completion
                                    dismissOmnibox:dismissOmnibox
                                  dismissSnackbars:YES
-                                    dismissGemini:dismissGemini];
-}
-
-// Dismisses modal dialogs via the scene handler and optionally dismisses the
-// omnibox.
-- (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
-                           dismissOmnibox:(BOOL)dismissOmnibox {
-  [self dismissModalDialogsWithCompletion:completion
-                           dismissOmnibox:dismissOmnibox
-                            dismissGemini:YES];
+                          geminiDismissalBehavior:geminiDismissalBehavior];
 }
 
 // Begins the process of activating the given current model, switching which BVC
@@ -2224,6 +2381,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 }
 
+// LINT.IfChange(ShareExtensionLensImageSearch)
 // Starts a lens search for share extension.
 - (void)searchShareExtensionImageWithLens {
   CHECK(_imageSearchData);
@@ -2262,6 +2420,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
          entryPoint:LensEntrypoint::ContextMenu];
   [lensHandler searchImageWithLens:command];
 }
+// LINT.ThenChange(//ios/chrome/app/task_request_for_xcallback_url_context.mm:ShareExtensionLensImageSearch)
 
 - (void)startQRCodeScanner {
   if (!self.currentInterface.browser) {
@@ -2270,6 +2429,17 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   id<QRScannerCommands> QRHandler = HandlerForProtocol(
       self.currentInterface.browser->GetCommandDispatcher(), QRScannerCommands);
   [QRHandler showQRScanner];
+}
+
+// Starts Voice Search on the active browser, attributed to `entryPoint`.
+- (void)startVoiceSearchFromEntryPoint:(VoiceSearchEntryPoint)entryPoint {
+  Browser* browser = self.currentInterface.browser;
+  if (!browser) {
+    return;
+  }
+  id<VoiceSearchCommands> handler =
+      HandlerForProtocol(browser->GetCommandDispatcher(), VoiceSearchCommands);
+  [handler startVoiceSearchFromEntryPoint:entryPoint];
 }
 
 - (void)startLensWithEntryPoint:(LensEntrypoint)entryPoint {
@@ -2419,161 +2589,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                                                  .credentialExchangeImportUUID];
 }
 
-- (void)dismissModalsAndMaybeOpenSelectedTabInMode:
-            (ApplicationModeForTabOpening)targetMode
-                                 withUrlLoadParams:(UrlLoadParams)urlLoadParams
-                                    dismissOmnibox:(BOOL)dismissOmnibox
-                                        completion:(ProceduralBlock)completion {
-  PrefService* prefs = GetApplicationContext()->GetLocalState();
-  BOOL canShowIncognitoInterstitial =
-      prefs->GetBoolean(prefs::kIncognitoInterstitialEnabled);
-
-  if ([self isIncognitoForced]) {
-    targetMode = ApplicationModeForTabOpening::INCOGNITO;
-  } else if ([self isIncognitoDisabled]) {
-    targetMode = ApplicationModeForTabOpening::NORMAL;
-  } else if (!canShowIncognitoInterstitial &&
-             targetMode == ApplicationModeForTabOpening::UNDETERMINED) {
-    // Fallback to NORMAL mode if the Incognito interstitial is not
-    // available.
-    targetMode = ApplicationModeForTabOpening::NORMAL;
-  }
-
-  urlLoadParams = UpdateParamsForDinoGame(urlLoadParams);
-
-  __weak SceneController* weakSelf = self;
-  void (^dismissModalsCompletion)() = ^{
-    [weakSelf handleModalsDismissalWithMode:targetMode
-                              urlLoadParams:urlLoadParams
-                                 completion:completion];
-  };
-
-  if (targetMode == ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO) {
-    targetMode = ApplicationModeForTabOpening::INCOGNITO;
-  }
-
-  // Wrap the post-dismiss-modals action with the incognito auth check.
-  if (targetMode == ApplicationModeForTabOpening::INCOGNITO) {
-    SceneState* scene = self.sceneState;
-    if (scene.incognitoState.authenticationRequired) {
-      IncognitoReauthSceneAgent* reauthAgent =
-          [IncognitoReauthSceneAgent agentFromScene:scene];
-      void (^wrappedDismissModalCompletion)() = dismissModalsCompletion;
-      dismissModalsCompletion = ^{
-        [weakSelf
-            handleModelsDismissalWithReauthAgent:reauthAgent
-                         dismissModalsCompletion:wrappedDismissModalCompletion
-                                      completion:completion];
-      };
-    }
-  }
-
-  // TODO(crbug.com/471130344): This branch addresses a privacy leak where
-  // Composebox UI interactions were exposed from incognito to non-incognito
-  // sessions.
-  //
-  // While the legacy Omnibox UI was also affected by this bug, it was
-  // incidentally dismissed because it was presented as a BVC subview.
-  // Since the Composebox is presented independently on top of the view stack,
-  // the dismissal logic must be explicitly addressed here.
-  //
-  // Refer to crbug.com/470968439 for additional context.
-  BOOL alreadyInIncognito = self.currentInterface.profile->IsOffTheRecord();
-  BOOL targetModeIncognito =
-      targetMode == ApplicationModeForTabOpening::INCOGNITO;
-  // The composebox UI and its dependencies are browser-scoped and
-  // instantiated upon creation.
-  //
-  // When the context changes (e.g., transitioning to Incognito mode), any
-  // preexisting Composebox UI must be dismissed and recreated to ensure its
-  // underlying dependencies remain synchronized with the new environment.
-  if (alreadyInIncognito != targetModeIncognito) {
-    dismissOmnibox = YES;
-  }
-
-  BOOL dismissGemini = YES;
-  if (targetMode != ApplicationModeForTabOpening::INCOGNITO) {
-    // TODO(crbug.com/493816082): Avoid reading `self.startupParameters` when
-    // `kEnableNewStartupFlow` is enabled.
-    TabOpeningPostOpeningAction postOpeningAction =
-        self.startupParameters.postOpeningAction;
-    if (postOpeningAction == START_GEMINI_AI_SUMMARIZATION ||
-        postOpeningAction == TRIGGER_GEMINI_PROMO) {
-      dismissGemini = NO;
-    }
-  }
-
-  [self dismissModalDialogsWithCompletion:dismissModalsCompletion
-                           dismissOmnibox:dismissOmnibox
-                            dismissGemini:dismissGemini];
-}
-
-- (void)dismissModalsAndOpenMultipleTabsWithURLs:(const std::vector<GURL>&)URLs
-                                 inIncognitoMode:(BOOL)incognitoMode
-                                  dismissOmnibox:(BOOL)dismissOmnibox
-                                      completion:(ProceduralBlock)completion {
-  __weak SceneController* weakSelf = self;
-  std::vector<GURL> copyURLs = URLs;
-
-  BOOL alreadyInIncognito = self.currentInterface.profile->IsOffTheRecord();
-  // The composebox UI and its dependencies are browser-scoped and
-  // instantiated upon creation.
-  //
-  // When the context changes (e.g., transitioning to Incognito mode), any
-  // preexisting Composebox UI must be dismissed and recreated to ensure its
-  // underlying dependencies remain synchronized with the new environment.
-  if (alreadyInIncognito != incognitoMode) {
-    dismissOmnibox = YES;
-  }
-
-  [self
-      dismissModalDialogsWithCompletion:^{
-        [weakSelf openMultipleTabsWithURLs:copyURLs
-                           inIncognitoMode:incognitoMode
-                                completion:completion];
-      }
-                         dismissOmnibox:dismissOmnibox];
-}
-
-// Note that the current tab of `browserCoordinator`'s BVC will normally be
-// reloaded by this method. If a new tab is about to be added, call
-// expectNewForegroundTab on the BVC first to avoid extra work and possible page
-// load side-effects for the tab being replaced.
-- (void)setCurrentInterfaceForMode:(ApplicationMode)mode {
-  DCHECK(self.browserLifecycleManager);
-  BOOL incognito = mode == ApplicationMode::INCOGNITO;
-  WrangledBrowser* currentInterface = self.currentInterface;
-  WrangledBrowser* newInterface =
-      incognito ? self.incognitoInterface : self.mainInterface;
-  if (currentInterface && currentInterface == newInterface) {
-    return;
-  }
-
-  // Update the snapshot before switching another application mode.  This
-  // ensures that the snapshot is correct when links are opened in a different
-  // application mode.
-  [self updateActiveWebStateSnapshot];
-
-  self.browserLifecycleManager.currentInterface = newInterface;
-
-  if (!self.activatingBrowser) {
-    [self displayCurrentBVCAndFocusOmnibox:NO];
-  }
-
-  // Tell the BVC that was made current that it can use the web.
-  [self activateBVCAndMakeCurrentBVCPrimary];
-}
-
-- (void)openMultipleTabsWithURLs:(const std::vector<GURL>&)URLs
-                 inIncognitoMode:(BOOL)openInIncognito
-                      completion:(ProceduralBlock)completion {
-  [self recursiveOpenURLs:URLs
-          inIncognitoMode:openInIncognito
-             currentIndex:0
-               totalCount:URLs.size()
-               completion:completion];
-}
-
 // Call `dismissModalsAndMaybeOpenSelectedTabInMode` recursively to open the
 // list of URLs contained in `URLs`. Achieved through chaining
 // `dismissModalsAndMaybeOpenSelectedTabInMode` in its completion handler.
@@ -2620,14 +2635,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                                                    totalCount:totalCount
                                                    completion:completion];
                                       }];
-}
-
-
-- (UrlLoadingBrowserAgent*)browserAgentForIncognito:(BOOL)incognito {
-  if (incognito) {
-    return UrlLoadingBrowserAgent::FromBrowser(self.incognitoInterface.browser);
-  }
-  return UrlLoadingBrowserAgent::FromBrowser(self.mainInterface.browser);
 }
 
 // Asks the respective Snapshot helper to update the snapshot for the active
@@ -2748,21 +2755,15 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                                             std::move(remoteActorRequest));
 }
 
-// Returns the condition to check in order to show the `IncognitoIntertitial`
-// for a given `ApplicationModeForTabOpening`.
-- (BOOL)canShowIncognitoInterstitialForTargetMode:
-    (ApplicationModeForTabOpening)targetMode {
-  // The incognito intertitial can be shown in two cases:
-  //    1- The incognito interstitial is enabled and the target mode is either
-  //    `UNDETERMINED` or `APP_SWITCHER_INCOGNITO`.
-  //    2- The mode is `APP_SWITCHER_UNDETERMINED`.
-  PrefService* prefs = GetApplicationContext()->GetLocalState();
-  BOOL shouldShowIncognitoInterstitial =
-      prefs->GetBoolean(prefs::kIncognitoInterstitialEnabled) &&
-      (targetMode == ApplicationModeForTabOpening::UNDETERMINED ||
-       targetMode == ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO);
-  return shouldShowIncognitoInterstitial ||
-         targetMode == ApplicationModeForTabOpening::APP_SWITCHER_UNDETERMINED;
+// Resolves `requestedMode` using the scene's current incognito policy and the
+// local incognito interstitial preference.
+- (ResolvedTabOpeningMode)resolveTabOpeningMode:
+    (ApplicationModeForTabOpening)requestedMode {
+  BOOL interstitialEnabled =
+      GetApplicationContext()->GetLocalState()->GetBoolean(
+          prefs::kIncognitoInterstitialEnabled);
+  return ResolveTabOpeningMode(requestedMode, [self isIncognitoForced],
+                               [self isIncognitoDisabled], interstitialEnabled);
 }
 
 #pragma mark - SceneUIHandler

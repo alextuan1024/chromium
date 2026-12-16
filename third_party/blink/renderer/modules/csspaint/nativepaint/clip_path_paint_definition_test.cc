@@ -4,6 +4,9 @@
 
 #include "third_party/blink/renderer/modules/csspaint/nativepaint/clip_path_paint_definition.h"
 
+#include "cc/paint/paint_op.h"
+#include "cc/paint/paint_op_buffer_iterator.h"
+#include "cc/paint/paint_recorder.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/renderer/core/animation/document_animations.h"
 #include "third_party/blink/renderer/core/animation/document_timeline.h"
@@ -15,9 +18,12 @@
 #include "third_party/blink/renderer/core/css/clip_path_paint_image_generator.h"
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/execution_context/security_context.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/loader/empty_clients.h"
 #include "third_party/blink/renderer/core/page/page_animator.h"
 #include "third_party/blink/renderer/core/paint/clip_path_clipper.h"
@@ -454,9 +460,9 @@ class ClipPathPaintDefinitionTest : public PageTestBase {
     chrome_client_ = MakeGarbageCollected<MockChromeClientWithAnimationHost>();
     chrome_client_->SetCompositorAnimationHost(layer_tree_->animation_host());
 
+    EnableCompositing();
     PageTestBase::SetupPageWithClients(chrome_client_);
 
-    GetDocument().GetSettings()->SetAcceleratedCompositingEnabled(true);
     GetDocument().Timeline().ResetForTesting();
   }
 
@@ -2311,6 +2317,291 @@ TEST_F(ClipPathPaintDefinitionTest, AnimationOnTableCol) {
   EnsureCCClipPathInvariantsHoldThroughoutLifecycle(
       CompositedPaintStatus::kNotComposited, element, animation,
       UpdatesNeededForNextFrame::kScheduledAnimationUpdate);
+}
+
+TEST_F(ClipPathPaintDefinitionTest,
+       DirtySlotDefersCompositedClipPathAndRecovers) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      @keyframes clippath {
+        0% { clip-path: circle(50% at 50% 50%); }
+        100% { clip-path: circle(30% at 30% 30%); }
+      }
+      .animation {
+        animation: clippath 4s steps(4, jump-end);
+      }
+    </style>
+    <div id="host"></div>
+    <div id="target" style="width: 100px; height: 100px"></div>
+  )HTML");
+
+  Element* host = GetElementById("host");
+  ShadowRoot& shadow_root =
+      host->AttachShadowRootForTesting(ShadowRootMode::kOpen);
+  shadow_root.SetInnerHTMLWithoutTrustedTypes("<slot name='a'></slot>");
+  host->SetInnerHTMLWithoutTrustedTypes("<div id='slotted' slot='a'></div>");
+
+  Element* element = GetElementById("target");
+  Element* slotted = GetElementById("slotted");
+  element->setAttribute(html_names::kClassAttr, AtomicString("animation"));
+
+  Animation* animation = StartAndVerifyEligibleClipPathAnimation(element, 1000);
+  ElementAnimations* element_animations = element->GetElementAnimations();
+
+  // Dirty an unrelated slot assignment while the clip-path animation is
+  // already composited. GetAnimationIfCompositable must return nullptr without
+  // triggering lazy slot recalc, downgrade status to kNotComposited for the
+  // current lifecycle, and schedule a microtask to reset to kNeedsRepaint.
+  slotted->setAttribute(html_names::kSlotAttr, AtomicString("b"));
+
+  EXPECT_FALSE(ClipPathPaintDefinition::GetAnimationIfCompositable(element));
+  EXPECT_TRUE(GetDocument().IsSlotAssignmentDirty());
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kNotComposited);
+  EXPECT_TRUE(animation->CompositorPendingCancel());
+
+  GetDocument().GetPendingAnimations().Update(
+      GetDocument().View()->GetPaintArtifactCompositor(),
+      /*start_on_compositor=*/true);
+  EXPECT_FALSE(animation->HasActiveAnimationsOnCompositor());
+
+  // Microtask resets to kNeedsRepaint and invalidates paint/paint properties,
+  // re-compositing the animation once slot assignments are clean.
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kNeedsRepaint);
+  EXPECT_TRUE(element->GetLayoutObject()->ShouldDoFullPaintInvalidation());
+  EXPECT_TRUE(element->GetLayoutObject()->NeedsPaintPropertyUpdate());
+
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kComposited);
+  EXPECT_TRUE(animation->HasActiveAnimationsOnCompositor());
+}
+
+TEST_F(ClipPathPaintDefinitionTest,
+       DirtySlotInPrePaintResolvesToNotCompositedAndRecoversAfterMicrotask) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      @keyframes clippath {
+        0% { clip-path: circle(50% at 50% 50%); }
+        100% { clip-path: circle(30% at 30% 30%); }
+      }
+      .animation {
+        animation: clippath 4s steps(4, jump-end);
+      }
+    </style>
+    <div id="host"></div>
+    <div id="target" style="width: 100px; height: 100px"></div>
+  )HTML");
+
+  Element* host = GetElementById("host");
+  ShadowRoot& shadow_root =
+      host->AttachShadowRootForTesting(ShadowRootMode::kOpen);
+  shadow_root.SetInnerHTMLWithoutTrustedTypes("<slot name='a'></slot>");
+  host->SetInnerHTMLWithoutTrustedTypes("<div id='slotted' slot='a'></div>");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* element = GetElementById("target");
+  Element* slotted = GetElementById("slotted");
+  InitPaintArtifactCompositor();
+  element->setAttribute(html_names::kClassAttr, AtomicString("animation"));
+  UpdateAndAdvanceTimeTo(0);
+  GetDocument().View()->UpdateLifecycleToCompositingInputsClean(
+      DocumentUpdateReason::kTest);
+
+  ElementAnimations* element_animations = element->GetElementAnimations();
+  ASSERT_TRUE(element_animations);
+  Animation* animation = GetFirstAnimation(element);
+  ASSERT_TRUE(animation);
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kNeedsRepaint);
+
+  // Dirty an unrelated slot before PrePaint/Paint. GetAnimationIfCompositable
+  // must return nullptr, resolving status to kNotComposited for the current
+  // lifecycle and scheduling a microtask to reset to kNeedsRepaint.
+  slotted->setAttribute(html_names::kSlotAttr, AtomicString("b"));
+
+  EXPECT_FALSE(ClipPathPaintDefinition::GetAnimationIfCompositable(element));
+  EXPECT_TRUE(GetDocument().IsSlotAssignmentDirty());
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kNotComposited);
+
+  GetDocument().GetPendingAnimations().Update(
+      GetDocument().View()->GetPaintArtifactCompositor(),
+      /*start_on_compositor=*/true);
+  EXPECT_FALSE(animation->HasActiveAnimationsOnCompositor());
+
+  // Microtask resets to kNeedsRepaint and invalidates paint/paint properties.
+  GetDocument().GetAgent().event_loop()->PerformMicrotaskCheckpoint();
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kNeedsRepaint);
+  EXPECT_TRUE(element->GetLayoutObject()->ShouldDoFullPaintInvalidation());
+  EXPECT_TRUE(element->GetLayoutObject()->NeedsPaintPropertyUpdate());
+
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_EQ(element_animations->CompositedClipPathStatus(),
+            CompositedPaintStatus::kComposited);
+  EXPECT_TRUE(animation->HasActiveAnimationsOnCompositor());
+}
+
+namespace {
+
+scoped_refptr<cc::PaintWorkletInput> ExtractPaintWorkletInput(
+    Image& image,
+    const gfx::RectF& box) {
+  cc::InspectablePaintRecorder recorder;
+  cc::PaintCanvas* canvas = recorder.beginRecording(
+      gfx::Size(static_cast<int>(box.width()), static_cast<int>(box.height())));
+  cc::PaintFlags flags;
+  image.Draw(canvas, flags, box, box, ImageDrawOptions());
+  PaintRecord record = recorder.finishRecordingAsPicture();
+  for (const cc::PaintOp& op : record) {
+    if (op.GetType() == cc::PaintOpType::kDrawImageRect) {
+      return static_cast<const cc::DrawImageRectOp&>(op)
+          .image.GetPaintWorkletInput();
+    }
+  }
+  ADD_FAILURE() << "Expected kDrawImageRect op in PaintRecord";
+  return nullptr;
+}
+
+SkRect ExtractPaintedClipRect(const PaintRecord& record) {
+  for (const cc::PaintOp& op : record) {
+    if (op.GetType() == cc::PaintOpType::kDrawRRect) {
+      return static_cast<const cc::DrawRRectOp&>(op).rrect.rect();
+    }
+    if (op.GetType() == cc::PaintOpType::kDrawPath) {
+      return static_cast<const cc::DrawPathOp&>(op).path.getBounds();
+    }
+  }
+  ADD_FAILURE() << "Expected kDrawRRect or kDrawPath op in PaintRecord";
+  return SkRect::MakeEmpty();
+}
+
+}  // namespace
+
+TEST_F(ClipPathPaintDefinitionTest, DuplicateInteriorKeyframeOffset) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      body { margin: 0; }
+      @keyframes clippath {
+        0% { clip-path: inset(0px); }
+        50% {
+          clip-path: inset(40px);
+          /* Distinct timing function prevents CSS @keyframes deduplication. */
+          animation-timing-function: ease-in;
+        }
+        50% {
+          clip-path: inset(10px);
+          animation-timing-function: linear;
+        }
+        100% { clip-path: inset(20px); }
+      }
+      .animation {
+        animation: clippath 4s linear;
+      }
+    </style>
+    <div id="target" style="width: 100px; height: 100px"></div>
+  )HTML");
+
+  Element* element = GetElementById("target");
+  element->setAttribute(html_names::kClassAttr, AtomicString("animation"));
+  Animation* animation = StartAndVerifyEligibleClipPathAnimation(element, 1000);
+  const auto* frames = To<KeyframeEffect>(animation->effect())
+                           ->Model()
+                           ->GetPropertySpecificKeyframes(
+                               PropertyHandle(GetCSSPropertyClipPath()));
+  ASSERT_TRUE(frames);
+  ASSERT_EQ(frames->size(), 4u);
+
+  gfx::RectF box(0, 0, 100, 100);
+  scoped_refptr<Image> image = ClipPathPaintDefinition::Paint(
+      1.0f, box, box, *element, /*worklet_id=*/1);
+  ASSERT_TRUE(image);
+  scoped_refptr<cc::PaintWorkletInput> input =
+      ExtractPaintWorkletInput(*image, box);
+  ASSERT_TRUE(input);
+  ASSERT_EQ(input->GetPropertyKeys().size(), 1u);
+
+  auto* definition = ClipPathPaintDefinition::Create(GetFrame());
+  auto paint_at = [&](float progress) {
+    CompositorPaintWorkletJob::AnimatedPropertyValues values;
+    values.emplace(input->GetPropertyKeys()[0],
+                   CompositorPaintWorkletInput::PropertyValue(progress));
+    return ExtractPaintedClipRect(definition->Paint(input.get(), values));
+  };
+
+  EXPECT_EQ(paint_at(0.0f), SkRect::MakeLTRB(0, 0, 100, 100));
+  EXPECT_EQ(paint_at(0.25f), SkRect::MakeLTRB(20, 20, 80, 80));
+  // At the exact interior duplicate offset 0.5, match InterpolationEffect by
+  // selecting the second 50% keyframe (inset(10px)), not inset(40px).
+  EXPECT_EQ(paint_at(0.5f), SkRect::MakeLTRB(10, 10, 90, 90));
+  EXPECT_EQ(paint_at(0.75f), SkRect::MakeLTRB(15, 15, 85, 85));
+  EXPECT_EQ(paint_at(1.0f), SkRect::MakeLTRB(20, 20, 80, 80));
+}
+
+TEST_F(ClipPathPaintDefinitionTest, DuplicateEndpointKeyframeOffsets) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      body { margin: 0; }
+      @keyframes clippath {
+        0% {
+          clip-path: inset(40px);
+          animation-timing-function: steps(1, jump-start);
+        }
+        0% {
+          clip-path: inset(10px);
+          animation-timing-function: linear;
+        }
+        100% {
+          clip-path: inset(30px);
+          animation-timing-function: linear(0, 0);
+        }
+        100% {
+          clip-path: inset(0px);
+        }
+      }
+      .animation {
+        animation: clippath 4s linear;
+      }
+    </style>
+    <div id="target" style="width: 100px; height: 100px"></div>
+  )HTML");
+
+  Element* element = GetElementById("target");
+  element->setAttribute(html_names::kClassAttr, AtomicString("animation"));
+  Animation* animation = StartAndVerifyEligibleClipPathAnimation(element, 1000);
+  const auto* frames = To<KeyframeEffect>(animation->effect())
+                           ->Model()
+                           ->GetPropertySpecificKeyframes(
+                               PropertyHandle(GetCSSPropertyClipPath()));
+  ASSERT_TRUE(frames);
+  ASSERT_EQ(frames->size(), 4u);
+
+  gfx::RectF box(0, 0, 100, 100);
+  scoped_refptr<Image> image = ClipPathPaintDefinition::Paint(
+      1.0f, box, box, *element, /*worklet_id=*/1);
+  ASSERT_TRUE(image);
+  scoped_refptr<cc::PaintWorkletInput> input =
+      ExtractPaintWorkletInput(*image, box);
+  ASSERT_TRUE(input);
+  ASSERT_EQ(input->GetPropertyKeys().size(), 1u);
+
+  auto* definition = ClipPathPaintDefinition::Create(GetFrame());
+  auto paint_at = [&](float progress) {
+    CompositorPaintWorkletJob::AnimatedPropertyValues values;
+    values.emplace(input->GetPropertyKeys()[0],
+                   CompositorPaintWorkletInput::PropertyValue(progress));
+    return ExtractPaintedClipRect(definition->Paint(input.get(), values));
+  };
+
+  // Zero-length endpoint intervals hold the outer keyframe without easing.
+  EXPECT_EQ(paint_at(-0.1f), SkRect::MakeLTRB(40, 40, 60, 60));
+  EXPECT_EQ(paint_at(0.0f), SkRect::MakeLTRB(10, 10, 90, 90));
+  EXPECT_EQ(paint_at(0.5f), SkRect::MakeLTRB(20, 20, 80, 80));
+  EXPECT_EQ(paint_at(1.0f), SkRect::MakeLTRB(0, 0, 100, 100));
+  EXPECT_EQ(paint_at(1.1f), SkRect::MakeLTRB(0, 0, 100, 100));
 }
 
 }  // namespace blink

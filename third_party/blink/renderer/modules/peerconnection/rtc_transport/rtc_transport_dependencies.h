@@ -15,7 +15,6 @@
 #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
 #include "third_party/blink/renderer/modules/modules_export.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
-#include "third_party/blink/renderer/platform/heap/member.h"
 #include "third_party/blink/renderer/platform/heap/visitor.h"
 #include "third_party/blink/renderer/platform/p2p/port_allocator.h"
 #include "third_party/blink/renderer/platform/supplementable.h"
@@ -26,7 +25,6 @@ namespace blink {
 
 class IpcNetworkManager;
 class IpcPacketSocketFactory;
-class P2PSocketDispatcher;
 
 class MODULES_EXPORT RtcTransportDependencies
     : public GarbageCollected<RtcTransportDependencies>,
@@ -58,16 +56,22 @@ class MODULES_EXPORT RtcTransportDependencies
   void Trace(Visitor*) const override;
 
  private:
-  void OnInitialized(std::unique_ptr<IpcNetworkManager> network_manager,
-                     std::unique_ptr<IpcPacketSocketFactory> socket_factory);
+  struct NetworkThreadDeleter {
+    void operator()(IpcNetworkManager* ptr) const;
+    void operator()(IpcPacketSocketFactory* ptr) const;
+  };
+
+  void OnInitialized(
+      std::unique_ptr<IpcNetworkManager, NetworkThreadDeleter> network_manager,
+      std::unique_ptr<IpcPacketSocketFactory, NetworkThreadDeleter>
+          socket_factory);
   // Whether async initialization has finished.
   bool initialized_ = false;
   Vector<base::OnceClosure> initialized_callback_list_;
   void RunOnceInitialized(base::OnceClosure initialized_callback);
 
-  Member<P2PSocketDispatcher> p2p_socket_dispatcher_;
-  std::unique_ptr<IpcNetworkManager> network_manager_;
-  std::unique_ptr<IpcPacketSocketFactory> socket_factory_;
+  std::unique_ptr<IpcNetworkManager, NetworkThreadDeleter> network_manager_;
+  std::unique_ptr<IpcPacketSocketFactory, NetworkThreadDeleter> socket_factory_;
 
   webrtc::Environment webrtc_environment_;
 

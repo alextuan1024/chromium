@@ -6,6 +6,7 @@
 
 #include "base/test/scoped_feature_list.h"
 #include "components/optimization_guide/core/model_execution/configs/manifest_builder.h"
+#include "components/optimization_guide/proto/manifest.pb.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -13,6 +14,7 @@ namespace optimization_guide {
 
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::UnorderedElementsAre;
 
 using ManifestTest = testing::Test;
@@ -252,6 +254,187 @@ TEST_F(ManifestTest, GetAssetByIdAndUseCasesRequiringAsset) {
   EXPECT_TRUE(result->GetUseCasesRequiringAsset("unknown_asset").empty());
 }
 
+TEST_F(ManifestTest, BaseModelRecipeModelInterfaces) {
+  auto result = CreateCpuManifest(
+      ValidManifest()
+          .Add("multi_interface_base",
+               BaseModelRecipe(
+                   FileReference("valid_component", "multi.bin"),
+                   BaseModelRecipeArgs(
+                       proto::BaseModelRecipe::BACKEND_TYPE_CPU,
+                       proto::BaseModelRecipe::
+                           PERFORMANCE_HINT_FASTEST_INFERENCE,
+                       {}, 1024,
+                       {proto::BaseModelRecipe::MODEL_INTERFACE_LANGUAGE,
+                        proto::BaseModelRecipe::MODEL_INTERFACE_DECISION})))
+          .Add({DeviceCategory::kCpu, "multi_feature"},
+               SolutionRecipe(
+                   "multi_interface_base",
+                   FileReference(kManifestAssetName, "cpu_config.pb"))));
+  ASSERT_TRUE(result.has_value());
+
+  EXPECT_TRUE(result->GetRecipes()
+                  .base_models()
+                  .at("valid_base")
+                  .model_interfaces()
+                  .empty());
+  EXPECT_THAT(result->GetRecipes()
+                  .base_models()
+                  .at("multi_interface_base")
+                  .model_interfaces(),
+              ElementsAre(proto::BaseModelRecipe::MODEL_INTERFACE_LANGUAGE,
+                          proto::BaseModelRecipe::MODEL_INTERFACE_DECISION));
+}
+
+TEST_F(ManifestTest, GetRequiredAssetsForSolution) {
+  auto manifest = CreateCpuManifest(
+      ValidManifest()
+          .Add("adapt_component", OnDemandComponent("adapt_key", "1.0"))
+          .Add("config_component", OnDemandComponent("config_key", "1.0"))
+          .Add("gpu_component", OnDemandComponent("gpu_key", "1.0"))
+          .Add("multi_asset_adaptation",
+               AdaptationRecipe("valid_base",
+                                FileReference("adapt_component", "adapt.bin")))
+          .Add("cpu_solution",
+               SolutionRecipe("multi_asset_adaptation",
+                              FileReference("config_component", "config.pb")))
+          .Add({DeviceCategory::kCpu, "multi_asset_feature"}, "cpu_solution")
+          .Add("gpu_only_solution",
+               SolutionRecipe("valid_base",
+                              FileReference("gpu_component", "gpu_config.pb")))
+          .Add({DeviceCategory::kGpuHighTier, "gpu_feature"},
+               "gpu_only_solution"));
+  ASSERT_TRUE(manifest.has_value());
+
+  base::optional_ref<const absl::flat_hash_set<Manifest::AssetId>> cpu_assets =
+      manifest->GetRequiredAssetsForSolution("cpu_solution");
+  ASSERT_TRUE(cpu_assets.has_value());
+  EXPECT_THAT(*cpu_assets,
+              UnorderedElementsAre("config_component", "adapt_component",
+                                   "valid_component"));
+
+  EXPECT_FALSE(
+      manifest->GetRequiredAssetsForSolution("unknown_solution").has_value());
+  EXPECT_FALSE(
+      manifest->GetRequiredAssetsForSolution("gpu_only_solution").has_value());
+}
+
+TEST_F(ManifestTest, InvalidWithUiMetadataCategoryMissingDisplayName) {
+  auto result = CreateCpuManifest(ValidManifest().Add(
+      "missing_name",
+      OnDemandComponent(
+          "missing_name_key", "1.0", proto::MODEL_ID_SUMMARIZER_SMALL_EXPERT,
+          ModelUiMetadata(proto::MODEL_CATEGORY_SUMMARIZING, ""))));
+  EXPECT_EQ(result, base::unexpected(Manifest::ParseError::kInvalidUiMetadata));
+}
+
+TEST_F(ManifestTest, PatchesLegacyUiMetadata) {
+  auto result = CreateCpuManifest(
+      ValidManifest()
+          .Add("nano_v3_gpu_component", OnDemandComponent("nano_key", "1.0"))
+          .Add("classifier_component",
+               OnDemandComponent("classifier_key", "1.0"))
+          .Add("explicit_hidden",
+               OnDemandComponent("hidden_key", "1.0", proto::MODEL_ID_GEMMA_4))
+          .Add("future_category",
+               OnDemandComponent(
+                   "future_key", "1.0", proto::MODEL_ID_V3_NANO_CPU,
+                   ModelUiMetadata(static_cast<proto::ModelCategory>(99),
+                                   "Future")))
+          .Add({DeviceCategory::kCpu, "nano_feature"},
+               SolutionRecipe("valid_base",
+                              FileReference("nano_v3_gpu_component", "c.pb")))
+          .Add({DeviceCategory::kCpu, "classifier_feature"},
+               SolutionRecipe("valid_base",
+                              FileReference("classifier_component", "c.pb")))
+          .Add({DeviceCategory::kCpu, "hidden_feature"},
+               SolutionRecipe("valid_base",
+                              FileReference("explicit_hidden", "c.pb")))
+          .Add({DeviceCategory::kCpu, "future_feature"},
+               SolutionRecipe("valid_base",
+                              FileReference("future_category", "c.pb"))));
+  ASSERT_TRUE(result.has_value());
+
+  const proto::OnDemandComponent* nano =
+      result->GetAssetById("nano_v3_gpu_component");
+  ASSERT_NE(nano, nullptr);
+  EXPECT_EQ(nano->ui_metadata().category(),
+            proto::MODEL_CATEGORY_GENERAL_PURPOSE);
+  EXPECT_EQ(nano->ui_metadata().display_name(), "Gemini Nano");
+  auto nano_ui = GetManifestUiMetadata(*nano);
+  ASSERT_TRUE(nano_ui.has_value());
+  EXPECT_EQ(nano_ui->category, OnDeviceModelCategory::kGeneralPurpose);
+  EXPECT_EQ(nano_ui->display_name, "Gemini Nano");
+
+  const proto::OnDemandComponent* classifier =
+      result->GetAssetById("classifier_component");
+  ASSERT_NE(classifier, nullptr);
+  EXPECT_FALSE(GetManifestUiMetadata(*classifier).has_value());
+
+  const proto::OnDemandComponent* hidden =
+      result->GetAssetById("explicit_hidden");
+  ASSERT_NE(hidden, nullptr);
+  EXPECT_FALSE(GetManifestUiMetadata(*hidden).has_value());
+
+  const proto::OnDemandComponent* future =
+      result->GetAssetById("future_category");
+  ASSERT_NE(future, nullptr);
+  EXPECT_FALSE(GetManifestUiMetadata(*future).has_value());
+}
+
+TEST_F(ManifestTest, QuarantineByManifestPolicyAndFinchParam) {
+  auto make_manifest = []() {
+    return CreateCpuManifest(
+        ValidManifest()
+            .Add("manifest_quarantined_solution",
+                 SolutionRecipe(
+                     "valid_base",
+                     FileReference(kManifestAssetName, "q_config.pb"),
+                     proto::SolutionRecipe::SERVING_POLICY_QUARANTINED))
+            .Add({DeviceCategory::kCpu, "quarantined_feature"},
+                 "manifest_quarantined_solution")
+            .Add(
+                "allowed_solution",
+                SolutionRecipe("valid_base",
+                               FileReference(kManifestAssetName, "a_config.pb"),
+                               proto::SolutionRecipe::SERVING_POLICY_ALLOWED))
+            .Add({DeviceCategory::kCpu, "allowed_feature"}, "allowed_solution")
+            .Add(
+                "other_solution",
+                SolutionRecipe("valid_base",
+                               FileReference(kManifestAssetName, "o_config.pb"),
+                               proto::SolutionRecipe::SERVING_POLICY_ALLOWED))
+            .Add({DeviceCategory::kCpu, "other_feature"}, "other_solution")
+            .Add("gpu_only_solution",
+                 SolutionRecipe("valid_base", FileReference(kManifestAssetName,
+                                                            "gpu_config.pb")))
+            .Add({DeviceCategory::kGpuHighTier, "gpu_feature"},
+                 "gpu_only_solution"));
+  };
+
+  auto manifest = make_manifest();
+  ASSERT_TRUE(manifest.has_value());
+  EXPECT_TRUE(manifest->IsSolutionQuarantined("manifest_quarantined_solution"));
+  EXPECT_FALSE(manifest->IsSolutionQuarantined("cpu_feature_solution"));
+  EXPECT_FALSE(manifest->IsSolutionQuarantined("allowed_solution"));
+  EXPECT_FALSE(manifest->IsSolutionQuarantined("other_solution"));
+  EXPECT_FALSE(manifest->IsSolutionQuarantined("gpu_only_solution"));
+
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kOnDeviceModelQuarantine,
+      {{"solution_recipe_ids",
+        " unknown_id , cpu_feature_solution , allowed_solution , "
+        "gpu_only_solution , other_unknown"}});
+  auto finch_quarantined = make_manifest();
+  ASSERT_TRUE(finch_quarantined.has_value());
+  EXPECT_TRUE(finch_quarantined->IsSolutionQuarantined(
+      "manifest_quarantined_solution"));
+  EXPECT_TRUE(finch_quarantined->IsSolutionQuarantined("cpu_feature_solution"));
+  EXPECT_TRUE(finch_quarantined->IsSolutionQuarantined("allowed_solution"));
+  EXPECT_FALSE(finch_quarantined->IsSolutionQuarantined("gpu_only_solution"));
+  EXPECT_FALSE(finch_quarantined->IsSolutionQuarantined("other_solution"));
+}
 }  // namespace
 
 }  // namespace optimization_guide

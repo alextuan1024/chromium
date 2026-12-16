@@ -13,6 +13,7 @@ import static org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.LayerDrawable;
+import android.os.Build;
 
 import androidx.annotation.ColorInt;
 import androidx.annotation.ColorRes;
@@ -24,15 +25,23 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.annotation.Config;
 
+import org.chromium.base.DeviceInfo;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.Features.DisableFeatures;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.ntp_customization.NtpCustomizationUtils;
 import org.chromium.chrome.browser.ntp_customization.R;
+import org.chromium.chrome.browser.ntp_customization.policy.NtpCustomizationPolicyManager;
 import org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.NtpThemeColorInfo.NtpThemeColorId;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataColor;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataCustomizedColor;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.PlatformType;
+import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
+import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarConfigUtils;
 import org.chromium.chrome.browser.ui.theme.ChromeSemanticColorUtils;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
@@ -56,23 +65,22 @@ public class NtpThemeColorUtilsUnitTest {
     @After
     public void tearDown() {
         NtpCustomizationUtils.resetSharedPreferenceForTesting();
+        ColorUtils.setInNightModeForTesting(false);
     }
 
     @Test
     public void testCreateNtpThemeColorInfo() {
         NtpThemeColorInfo lightBlueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
         assertNotNull(lightBlueInfo);
         assertEquals(NtpThemeColorId.NTP_COLORS_AQUA, lightBlueInfo.id);
 
         NtpThemeColorInfo blueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_BLUE);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_BLUE);
         assertNotNull(blueInfo);
         assertEquals(NtpThemeColorId.NTP_COLORS_BLUE, blueInfo.id);
 
-        NtpThemeColorInfo invalidInfo = NtpThemeColorUtils.createNtpThemeColorInfo(mContext, -1);
+        NtpThemeColorInfo invalidInfo = NtpThemeColorUtils.createNtpThemeColorInfo(-1);
         assertNull(invalidInfo);
     }
 
@@ -87,8 +95,7 @@ public class NtpThemeColorUtilsUnitTest {
     @Test
     public void testInitColorsListAndFindPrimaryColorIndex_primaryColorExist() {
         verifyInitColorsListAndFindPrimaryColorIndexReturnCorrectIndex(
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA),
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA),
                 /* expectedIndex= */ 1,
                 /* expectedSize= */ COLOR_LIST_SIZE);
     }
@@ -96,11 +103,11 @@ public class NtpThemeColorUtilsUnitTest {
     @Test
     public void testInitColorsListAndFindPrimaryColorIndex_customPrimaryColorWithBackgroundColor() {
         @ColorInt int primaryColor = ContextCompat.getColor(mContext, R.color.default_red);
-        @ColorInt int backgroundColor = ContextCompat.getColor(mContext, R.color.green_50);
+        @ColorInt int backgroundColor = Color.GREEN;
         NtpCustomizationUtils.setBackgroundColorToSharedPreference(backgroundColor);
 
         verifyInitColorsListAndFindPrimaryColorIndexReturnCorrectIndex(
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor),
+                new NtpThemeColorFromHexInfo(backgroundColor, primaryColor),
                 /* expectedIndex= */ COLOR_LIST_SIZE,
                 /* expectedSize= */ COLOR_LIST_SIZE + 1);
     }
@@ -109,7 +116,7 @@ public class NtpThemeColorUtilsUnitTest {
     public void testInitColorsListAndFindPrimaryColorIndex_customColorWithWhiteBackgroundColor() {
         @ColorInt int primaryColor = ContextCompat.getColor(mContext, R.color.default_red);
         verifyInitColorsListAndFindPrimaryColorIndexReturnCorrectIndex(
-                new NtpThemeColorFromHexInfo(mContext, Color.WHITE, primaryColor),
+                new NtpThemeColorFromHexInfo(Color.WHITE, primaryColor),
                 /* expectedIndex= */ COLOR_LIST_SIZE,
                 /* expectedSize= */ COLOR_LIST_SIZE + 1);
     }
@@ -121,8 +128,7 @@ public class NtpThemeColorUtilsUnitTest {
         int originalSize = NtpThemeColorId.NUM_ENTRIES - 1;
         assertEquals(originalSize, colorList.size());
         NtpThemeColorInfo primaryColor =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
 
         // Verifies the colorList remains unchanged, and the index of the matched info is returned.
         int index =
@@ -178,11 +184,10 @@ public class NtpThemeColorUtilsUnitTest {
         int primaryColor = ContextCompat.getColor(mContext, R.color.ntp_color_aqua_primary);
         @ColorInt int backgroundColor = ContextCompat.getColor(mContext, R.color.default_red);
         NtpThemeColorFromHexInfo primaryColorInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+                new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
 
         NtpThemeColorInfo lightBlueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
 
         assertEquals(
                 false, NtpThemeColorUtils.isPrimaryColorMatched(mContext, primaryColorInfo, null));
@@ -200,7 +205,7 @@ public class NtpThemeColorUtilsUnitTest {
         int anotherBackgroundColor =
                 ContextCompat.getColor(mContext, R.color.default_bg_color_blue);
         NtpThemeColorFromHexInfo samePrimaryHexInfo =
-                new NtpThemeColorFromHexInfo(mContext, anotherBackgroundColor, primaryColor);
+                new NtpThemeColorFromHexInfo(anotherBackgroundColor, primaryColor);
         assertEquals(
                 true,
                 NtpThemeColorUtils.isPrimaryColorMatched(
@@ -209,7 +214,7 @@ public class NtpThemeColorUtilsUnitTest {
         // Test with another hex info with a different primary color.
         @ColorInt int anotherPrimaryColor = ContextCompat.getColor(mContext, R.color.default_green);
         NtpThemeColorFromHexInfo differentPrimaryHexInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, anotherPrimaryColor);
+                new NtpThemeColorFromHexInfo(backgroundColor, anotherPrimaryColor);
         assertEquals(
                 false,
                 NtpThemeColorUtils.isPrimaryColorMatched(
@@ -219,14 +224,11 @@ public class NtpThemeColorUtilsUnitTest {
     @Test
     public void testIsPrimaryColorMatched_primaryColorFromPreBuildColors() {
         NtpThemeColorInfo primaryColorInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
         NtpThemeColorInfo lightBlueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
         NtpThemeColorInfo blueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_BLUE);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_BLUE);
 
         assertEquals(
                 false, NtpThemeColorUtils.isPrimaryColorMatched(mContext, primaryColorInfo, null));
@@ -240,9 +242,9 @@ public class NtpThemeColorUtilsUnitTest {
 
         @ColorInt
         int primaryColor = ContextCompat.getColor(mContext, R.color.ntp_color_aqua_primary);
-        @ColorInt int backgroundColor = ContextCompat.getColor(mContext, R.color.green_50);
+        @ColorInt int backgroundColor = Color.GREEN;
         NtpThemeColorFromHexInfo anotherHexColorInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+                new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
         assertEquals(
                 true,
                 NtpThemeColorUtils.isPrimaryColorMatched(
@@ -260,8 +262,7 @@ public class NtpThemeColorUtilsUnitTest {
                 NtpThemeColorUtils.getBackgroundColorFromNtpBackgroundData(mContext, null));
 
         NtpThemeColorInfo blueInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorId.NTP_COLORS_BLUE);
+                NtpThemeColorUtils.createNtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_BLUE);
         NtpBackgroundDataColor dataColor =
                 new NtpBackgroundDataColor(
                         PlatformType.ANDROID,
@@ -278,9 +279,9 @@ public class NtpThemeColorUtilsUnitTest {
                 expectedColor,
                 NtpThemeColorUtils.getBackgroundColorFromNtpBackgroundData(mContext, dataColor));
 
-        @ColorInt int backgroundColor = ContextCompat.getColor(mContext, R.color.green_50);
+        @ColorInt int backgroundColor = Color.GREEN;
         NtpThemeColorFromHexInfo customInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, Color.TRANSPARENT);
+                new NtpThemeColorFromHexInfo(backgroundColor, Color.TRANSPARENT);
         NtpBackgroundDataCustomizedColor dataCustomizedColor =
                 new NtpBackgroundDataCustomizedColor(PlatformType.ANDROID, customInfo);
         assertEquals(
@@ -295,7 +296,6 @@ public class NtpThemeColorUtilsUnitTest {
         @ColorInt int backgroundColorDark = Color.BLACK;
         NtpThemeColorFromHexInfo customInfo =
                 new NtpThemeColorFromHexInfo(
-                        mContext,
                         backgroundColorLight,
                         backgroundColorDark,
                         /* primaryColorLight= */ Color.BLUE,
@@ -314,6 +314,50 @@ public class NtpThemeColorUtilsUnitTest {
                 backgroundColorDark,
                 NtpThemeColorUtils.getBackgroundColorFromNtpBackgroundData(
                         mContext, dataCustomizedColor));
+    }
+
+    @Test
+    @Config(sdk = Build.VERSION_CODES.S)
+    public void testGetBackgroundColorFromNtpBackgroundData_policyThemeColor() {
+        testGetBackgroundColorFromNtpBackgroundData_policyThemeColorImpl(
+                /* expectDefaultBackground= */ true);
+    }
+
+    @Test
+    @Config(sdk = Build.VERSION_CODES.R)
+    public void testGetBackgroundColorFromNtpBackgroundData_policyThemeColorWithoutDynamicColors() {
+        testGetBackgroundColorFromNtpBackgroundData_policyThemeColorImpl(
+                /* expectDefaultBackground= */ false);
+    }
+
+    @Test
+    @Config(sdk = Build.VERSION_CODES.S)
+    @EnableFeatures(ChromeFeatureList.USE_WEB_UI_NTP_ANDROID)
+    @DisableFeatures(ChromeFeatureList.USE_WEB_UI_NTP_3P_DSE)
+    public void testGetBackgroundColorFromNtpBackgroundData_policyThemeColor_webUiNtpEnabled() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.IS_DSE_GOOGLE, true);
+        testGetBackgroundColorFromNtpBackgroundData_policyThemeColorImpl(
+                /* expectDefaultBackground= */ false);
+    }
+
+    @Test
+    public void testGetPrimaryColorFromColorInfo_HexInfoLightAndDark() {
+        NtpThemeColorFromHexInfo customInfo =
+                new NtpThemeColorFromHexInfo(
+                        /* backgroundColorLight= */ Color.WHITE,
+                        /* backgroundColorDark= */ Color.BLACK,
+                        /* primaryColorLight= */ Color.BLUE,
+                        /* primaryColorDark= */ Color.CYAN);
+
+        ColorUtils.setInNightModeForTesting(false);
+        assertEquals(
+                Color.BLUE, NtpThemeColorUtils.getPrimaryColorFromColorInfo(mContext, customInfo));
+
+        ColorUtils.setInNightModeForTesting(true);
+        assertEquals(
+                Color.CYAN, NtpThemeColorUtils.getPrimaryColorFromColorInfo(mContext, customInfo));
     }
 
     @Test
@@ -365,5 +409,32 @@ public class NtpThemeColorUtilsUnitTest {
                         mContext, colorList, primaryColorInfo);
         assertEquals(expectedSize, colorList.size());
         assertEquals(expectedIndex, index);
+    }
+
+    private void testGetBackgroundColorFromNtpBackgroundData_policyThemeColorImpl(
+            boolean expectDefaultBackground) {
+        int seedColor = Color.RED;
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, seedColor);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+
+        NtpBackgroundDataCustomizedColor policyData =
+                new NtpBackgroundDataCustomizedColor(
+                        PlatformType.ANDROID,
+                        NtpCustomizationPolicyManager.createPolicyThemeColorInfo(seedColor));
+
+        ColorUtils.setInNightModeForTesting(false);
+        assertEquals(
+                expectDefaultBackground
+                        ? NtpThemeColorUtils.getDefaultBackgroundColor(mContext)
+                        : policyData.getNtpBackgroundColorLight(),
+                NtpThemeColorUtils.getBackgroundColorFromNtpBackgroundData(mContext, policyData));
+
+        ColorUtils.setInNightModeForTesting(true);
+        assertEquals(
+                expectDefaultBackground
+                        ? NtpThemeColorUtils.getDefaultBackgroundColor(mContext)
+                        : policyData.getNtpBackgroundColorDark(),
+                NtpThemeColorUtils.getBackgroundColorFromNtpBackgroundData(mContext, policyData));
     }
 }

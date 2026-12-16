@@ -4,19 +4,24 @@
 
 #include "components/optimization_guide/core/model_execution/manifest_broker/manifest_solution_factory.h"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
 #include "base/barrier_closure.h"
 #include "base/byte_size.h"
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/containers/flat_map.h"
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/rand_util.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/task/thread_pool.h"
@@ -29,6 +34,8 @@
 #include "components/optimization_guide/core/optimization_guide_logger.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
 #include "components/optimization_guide/proto/model_execution.pb.h"
+#include "mojo/public/cpp/bindings/message.h"
+#include "services/on_device_model/public/cpp/capabilities.h"
 #include "services/on_device_model/public/cpp/features.h"
 #include "services/on_device_model/public/cpp/model_assets.h"
 
@@ -37,7 +44,7 @@ namespace optimization_guide {
 // Feature and parameter controlling the idle timeout before loaded on-device
 // models (base models and adaptations) disconnect and unload.
 // NOTE: This feature and parameter are actively used by automated benchmarks
-// and tests (e.g. Web-Workloads blink-ai, see crbug.com/562517320) via
+// and tests (e.g. Web-Workloads ChiaPerf, see crbug.com/562517320) via
 // `--enable-features=OnDeviceModelIdleTimeout:on_device_model_idle_timeout/10s`
 // to lower model offload latency between test runs. Do not remove as a dead
 // feature.
@@ -210,19 +217,28 @@ mojo_base::ProtoWrapper MakeModelVersions(
 // A Solution for backed by a ManifestSolutionFactory.
 class ManifestSolutionFactory::Solution : public ModelBrokerImpl::Solution {
  public:
-  // Constructs a Solution for the given use case using solution_id.
+  // Constructs a Solution for the given solution_id.
   // Constructing this implies all of the required assets are available.
   Solution(base::WeakPtr<ManifestSolutionFactory> factory,
-           const std::string use_case,
            const std::string solution_id)
-      : factory_(factory),
-        use_case_(std::move(use_case)),
-        solution_id_(std::move(solution_id)) {}
+      : ModelBrokerImpl::Solution(factory->solutions_.at(solution_id).id_),
+        factory_(std::move(factory)),
+        solution_id_(std::move(solution_id)) {
+    CHECK(!id().is_null());
+    ++factory_->solutions_.at(solution_id_).active_count;
+  }
 
-  ~Solution() override = default;
+  ~Solution() override {
+    if (factory_) {
+      int& active_count = factory_->solutions_.at(solution_id_).active_count;
+      CHECK_GT(active_count, 0);
+      --active_count;
+      // TODO(crbug.com/582837652): Trigger cleanups when active_count hits 0.
+    }
+  }
 
   const proto::SolutionRecipe& recipe() const {
-    return factory_->manifest_.GetRecipes().solutions().at(solution_id_);
+    return factory_->manifest_->GetRecipes().solutions().at(solution_id_);
   }
 
   const ManifestSolutionFactory::SolutionState& state() const {
@@ -235,7 +251,7 @@ class ManifestSolutionFactory::Solution : public ModelBrokerImpl::Solution {
       return false;
     }
     for (const auto& asset :
-         *factory_->manifest_.GetRequiredAssets(use_case_)) {
+         *factory_->manifest_->GetRequiredAssetsForSolution(solution_id_)) {
       if (!factory_->assets_.at(asset).has_value()) {
         // A required asset was uninstalled.
         return false;
@@ -252,25 +268,34 @@ class ManifestSolutionFactory::Solution : public ModelBrokerImpl::Solution {
     auto config = mojom::ModelSolutionConfig::New();
     config->feature_config = mojo_base::ProtoWrapper(state().config_.feature());
     config->model_versions =
-        MakeModelVersions(state().config_, factory_->manifest_,
+        MakeModelVersions(state().config_, *factory_->manifest_,
                           factory_->GetBaseModelRecipeId(solution_id_));
+    config->model_capabilities = GetCapabilities();
+    config->supports_decision_sessions = SupportsModelInterface(
+        proto::BaseModelRecipe::MODEL_INTERFACE_DECISION);
+    return config;
+  }
+
+  on_device_model::Capabilities GetCapabilities() const override {
+    if (!IsValid()) {
+      return {};
+    }
+    on_device_model::Capabilities capabilities;
     for (int c : state().config_.capabilities()) {
       switch (c) {
         case proto::OnDeviceModelCapability::
             ON_DEVICE_MODEL_CAPABILITY_IMAGE_INPUT:
-          config->model_capabilities.Put(
-              on_device_model::CapabilityFlags::kImageInput);
+          capabilities.Put(on_device_model::CapabilityFlags::kImageInput);
           break;
         case proto::OnDeviceModelCapability::
             ON_DEVICE_MODEL_CAPABILITY_AUDIO_INPUT:
-          config->model_capabilities.Put(
-              on_device_model::CapabilityFlags::kAudioInput);
+          capabilities.Put(on_device_model::CapabilityFlags::kAudioInput);
           break;
         default:
           break;
       }
     }
-    return config;
+    return capabilities;
   }
 
   void CreateSession(
@@ -279,8 +304,33 @@ class ManifestSolutionFactory::Solution : public ModelBrokerImpl::Solution {
     if (!IsValid()) {
       return;
     }
+    if (!SupportsModelInterface(
+            proto::BaseModelRecipe::MODEL_INTERFACE_LANGUAGE)) {
+      mojo::ReportBadMessage(base::StrCat(
+          {"Model recipe ", factory_->GetBaseModelRecipeId(solution_id_),
+           " does not support the language interface"}));
+      return;
+    }
     factory_->GetOrLoadModel(recipe().model_recipe_id())
         ->StartSession(std::move(pending), std::move(params));
+  }
+
+  void CreateDecisionSession(
+      on_device_model::mojom::DecisionQueryPtr query,
+      mojo::PendingReceiver<on_device_model::mojom::DecisionSession> pending)
+      override {
+    if (!IsValid()) {
+      return;
+    }
+    if (!SupportsModelInterface(
+            proto::BaseModelRecipe::MODEL_INTERFACE_DECISION)) {
+      mojo::ReportBadMessage(base::StrCat(
+          {"Model recipe ", factory_->GetBaseModelRecipeId(solution_id_),
+           " does not support the decision interface"}));
+      return;
+    }
+    factory_->GetOrLoadDecisionModel(recipe().model_recipe_id())
+        ->StartSession(std::move(query), std::move(pending));
   }
 
   void ReportHealthyCompletion() override {
@@ -292,9 +342,29 @@ class ManifestSolutionFactory::Solution : public ModelBrokerImpl::Solution {
     factory_->access_controller_->OnResponseCompleted();
   }
 
+  bool SupportsModelInterface(
+      proto::BaseModelRecipe::ModelInterface required_interface) const {
+    // `GetOrLoadDecisionModel()` only loads base models, not adaptations or
+    // postprocessed models of a base model with the decision interface.
+    if (required_interface ==
+            proto::BaseModelRecipe::MODEL_INTERFACE_DECISION &&
+        !factory_->base_models_.contains(recipe().model_recipe_id())) {
+      return false;
+    }
+    const std::string& base_model_id =
+        factory_->GetBaseModelRecipeId(solution_id_);
+    const auto& base_model_recipe =
+        factory_->manifest_->GetRecipes().base_models().at(base_model_id);
+    if (base_model_recipe.model_interfaces().empty()) {
+      return required_interface ==
+             proto::BaseModelRecipe::MODEL_INTERFACE_LANGUAGE;
+    }
+    return std::ranges::contains(base_model_recipe.model_interfaces(),
+                                 static_cast<int>(required_interface));
+  }
+
  private:
   base::WeakPtr<ManifestSolutionFactory> factory_;
-  std::string use_case_;
   std::string solution_id_;
 };
 
@@ -333,7 +403,7 @@ ManifestSolutionFactory::SolutionState::operator=(SolutionState&& other) =
     default;
 
 ManifestSolutionFactory::ManifestSolutionFactory(
-    Manifest manifest,
+    const Manifest& manifest,
     ModelBrokerImpl& broker_impl,
     UsageTracker& usage_tracker,
     on_device_model::ServiceClient& service_client,
@@ -341,17 +411,18 @@ ManifestSolutionFactory::ManifestSolutionFactory(
     PerformanceClassifier& performance_classifier,
     base::OnceClosure on_init_complete,
     base::RepeatingClosure on_solutions_updated)
-    : broker_impl_(broker_impl),
+    : manifest_(manifest),
+      broker_impl_(broker_impl),
       service_client_(service_client),
       usage_tracker_(usage_tracker),
       access_controller_(access_controller),
       performance_classifier_(performance_classifier),
-      manifest_(std::move(manifest)),
-      assets_(MakeAssetsMap(manifest_.GetAssets())),
-      base_models_(MakeBaseModelsMap(manifest_.GetRecipes())),
-      adaptations_(MakeAdaptationsMap(manifest_.GetRecipes())),
-      postprocessed_models_(MakePostprocessedModelsMap(manifest_.GetRecipes())),
-      solutions_(MakeSolutionsMap(manifest_.GetRecipes())),
+      assets_(MakeAssetsMap(manifest_->GetAssets())),
+      base_models_(MakeBaseModelsMap(manifest_->GetRecipes())),
+      adaptations_(MakeAdaptationsMap(manifest_->GetRecipes())),
+      postprocessed_models_(
+          MakePostprocessedModelsMap(manifest_->GetRecipes())),
+      solutions_(MakeSolutionsMap(manifest_->GetRecipes())),
       on_asset_init_(
           base::BarrierClosure(assets_.size(), std::move(on_init_complete))),
       on_solutions_updated_(std::move(on_solutions_updated)) {}
@@ -403,20 +474,28 @@ void ManifestSolutionFactory::OnAssetStateUpdated(bool is_initial_state) {
   }
 }
 
+bool ManifestSolutionFactory::IsAssetInitialized(
+    const std::string& asset_id) const {
+  auto it = assets_.find(asset_id);
+  return it != assets_.end() &&
+         it->second != base::unexpected(AssetUnavailableReason::kUninitialized);
+}
+
 void ManifestSolutionFactory::UnloadAsset(const std::string& asset_id) {
   // Reset all objects that depend on the asset.
-  for (const auto& [model_id, recipe] : manifest_.GetRecipes().base_models()) {
+  for (const auto& [model_id, recipe] : manifest_->GetRecipes().base_models()) {
     if (recipe.weights_file().asset_id() == asset_id) {
       base_models_.at(model_id).remote_.reset();
+      base_models_.at(model_id).decision_remote_.reset();
       base_models_.at(model_id).has_caches = false;
       for (const auto& [adaptation_id, adaptation_recipe] :
-           manifest_.GetRecipes().adaptations()) {
+           manifest_->GetRecipes().adaptations()) {
         if (adaptation_recipe.base_model_recipe_id() == model_id) {
           adaptations_.at(adaptation_id).remote_.reset();
         }
       }
       for (const auto& [postprocessed_id, postprocessed_recipe] :
-           manifest_.GetRecipes().postprocessed_models()) {
+           manifest_->GetRecipes().postprocessed_models()) {
         if (postprocessed_recipe.base_model_recipe_id() == model_id ||
             postprocessed_recipe.postprocessor_model_recipe_id() == model_id) {
           postprocessed_models_.at(postprocessed_id).remote_.reset();
@@ -425,12 +504,13 @@ void ManifestSolutionFactory::UnloadAsset(const std::string& asset_id) {
     }
   }
   for (const auto& [adaptation_id, recipe] :
-       manifest_.GetRecipes().adaptations()) {
+       manifest_->GetRecipes().adaptations()) {
     if (recipe.weights_file().asset_id() == asset_id) {
       adaptations_.at(adaptation_id).remote_.reset();
     }
   }
-  for (const auto& [solution_id, recipe] : manifest_.GetRecipes().solutions()) {
+  for (const auto& [solution_id, recipe] :
+       manifest_->GetRecipes().solutions()) {
     if (recipe.config_file().asset_id() == asset_id) {
       solutions_.at(solution_id).status_ = SolutionState::kNotLoaded;
       solutions_.at(solution_id).config_.Clear();
@@ -485,7 +565,7 @@ void ManifestSolutionFactory::CheckCachesExist(const std::string& asset_id,
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(assets_.at(asset_id).has_value());
   std::vector<std::string> matching_model_ids;
-  for (const auto& [model_id, recipe] : manifest_.GetRecipes().base_models()) {
+  for (const auto& [model_id, recipe] : manifest_->GetRecipes().base_models()) {
     if (recipe.weights_file().asset_id() == asset_id) {
       matching_model_ids.push_back(model_id);
     }
@@ -495,7 +575,7 @@ void ManifestSolutionFactory::CheckCachesExist(const std::string& asset_id,
       base::BarrierClosure(matching_model_ids.size(), std::move(on_complete));
 
   for (const std::string& model_id : matching_model_ids) {
-    const auto& recipe = manifest_.GetRecipes().base_models().at(model_id);
+    const auto& recipe = manifest_->GetRecipes().base_models().at(model_id);
     on_device_model::ModelAssetPaths paths = GetModelAssetPaths(recipe);
     base::ThreadPool::PostTaskAndReplyWithResult(
         FROM_HERE, {base::MayBlock()},
@@ -511,7 +591,7 @@ void ManifestSolutionFactory::OnCachesExistChecked(
     bool caches_exist) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(base_models_.contains(model_id));
-  const auto& recipe = manifest_.GetRecipes().base_models().at(model_id);
+  const auto& recipe = manifest_->GetRecipes().base_models().at(model_id);
   if (assets_.at(recipe.weights_file().asset_id()).has_value()) {
     // Only update cache status if the model was not uninstalled while checking.
     base_models_.at(model_id).has_caches = caches_exist;
@@ -521,7 +601,7 @@ void ManifestSolutionFactory::OnCachesExistChecked(
 
 void ManifestSolutionFactory::UpdateSolutions() {
   TRACE_EVENT("optimization_guide", "ManifestSolutionFactory::UpdateSolutions");
-  const auto& use_cases = manifest_.GetDeviceCategoryConfig().use_cases();
+  const auto& use_cases = manifest_->GetDeviceCategoryConfig().use_cases();
   for (const auto& [use_case_name, _] : use_cases) {
     broker_impl_->GetSolutionProvider(use_case_name)
         .Update(CreateSolutionForUseCase(use_case_name));
@@ -543,7 +623,7 @@ std::vector<std::pair<mojom::BrokerModelInfoPtr, base::FilePath>>
 ManifestSolutionFactory::GetBrokerModels() const {
   std::vector<std::pair<mojom::BrokerModelInfoPtr, base::FilePath>> result;
   for (const auto& [model_id, state] : base_models_) {
-    const auto& recipe = manifest_.GetRecipes().base_models().at(model_id);
+    const auto& recipe = manifest_->GetRecipes().base_models().at(model_id);
     auto info = mojom::BrokerModelInfo::New();
     info->name = model_id;
     auto it = assets_.find(recipe.weights_file().asset_id());
@@ -579,6 +659,24 @@ ManifestSolutionFactory::GetBrokerModels() const {
   return result;
 }
 
+bool ManifestSolutionFactory::HasLoadedModel() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto is_remote_loaded = [](const auto& remote) {
+    return remote.is_bound() && remote.is_connected();
+  };
+  const auto is_model_loaded = [&](const auto& entry) {
+    return is_remote_loaded(entry.second.remote_);
+  };
+  return std::ranges::any_of(
+             base_models_,
+             [&](const auto& entry) {
+               return is_remote_loaded(entry.second.remote_) ||
+                      is_remote_loaded(entry.second.decision_remote_);
+             }) ||
+         std::ranges::any_of(adaptations_, is_model_loaded) ||
+         std::ranges::any_of(postprocessed_models_, is_model_loaded);
+}
+
 std::optional<base::FilePath> ManifestSolutionFactory::ResolveFile(
     const proto::FileReference& file) const {
   auto it = assets_.find(file.asset_id());
@@ -595,14 +693,16 @@ void ManifestSolutionFactory::LoadSolutionConfigsFrom(
               "ManifestSolutionFactory::LoadSolutionConfigsFrom", "asset_id",
               asset_id);
   int count = 0;
-  for (const auto& [solution_id, recipe] : manifest_.GetRecipes().solutions()) {
+  for (const auto& [solution_id, recipe] :
+       manifest_->GetRecipes().solutions()) {
     if (recipe.config_file().asset_id() == asset_id) {
       ++count;
     }
   }
   base::RepeatingClosure barrier_closure =
       base::BarrierClosure(count, std::move(on_complete));
-  for (const auto& [solution_id, recipe] : manifest_.GetRecipes().solutions()) {
+  for (const auto& [solution_id, recipe] :
+       manifest_->GetRecipes().solutions()) {
     if (recipe.config_file().asset_id() == asset_id) {
       LoadSolutionConfig(solution_id, *ResolveFile(recipe.config_file()),
                          barrier_closure);
@@ -647,7 +747,7 @@ void ManifestSolutionFactory::LoadSolutionConfig(
               return;
             }
             const auto& recipe =
-                factory->manifest_.GetRecipes().solutions().at(solution_id);
+                factory->manifest_->GetRecipes().solutions().at(solution_id);
             if (!factory->assets_.at(recipe.config_file().asset_id())
                      .has_value()) {
               // Handle the case where the model was uninstalled while loading
@@ -658,6 +758,7 @@ void ManifestSolutionFactory::LoadSolutionConfig(
             if (config) {
               state.config_ = std::move(*config);
               state.status_ = SolutionState::kReady;
+              state.id_ = factory->broker_impl_->GenerateSolutionId();
             } else {
               state.status_ = SolutionState::kFailed;
             }
@@ -675,14 +776,23 @@ ManifestSolutionFactory::CreateSolutionForUseCase(
   if (reason != OnDeviceModelEligibilityReason::kSuccess) {
     return base::unexpected(reason);
   }
-  auto required_assets = manifest_.GetRequiredAssets(use_case_name);
+  auto required_assets = manifest_->GetRequiredAssets(use_case_name);
   if (!required_assets) {
     // Use case not found in manifest.
     return base::unexpected(
         OnDeviceModelEligibilityReason::kFeatureExecutionNotEnabled);
   }
+  const proto::UseCaseConfig& use_case =
+      manifest_->GetDeviceCategoryConfig().use_cases().at(use_case_name);
+  const std::string& solution_id = use_case.solution_recipe_id();
+  if (manifest_->IsSolutionQuarantined(solution_id)) {
+    return base::unexpected(
+        OnDeviceModelEligibilityReason::kFeatureExecutionNotEnabled);
+  }
   // Check that all assets are available.
   bool has_unavailable_asset = false;
+  bool has_insufficient_disk_space_asset = false;
+  bool has_metered_network_asset = false;
   for (const auto& asset : *required_assets) {
     const AssetState& state = assets_.at(asset);
     if (state.has_value()) {
@@ -692,12 +802,23 @@ ManifestSolutionFactory::CreateSolutionForUseCase(
       return base::unexpected(
           OnDeviceModelEligibilityReason::kModelAdaptationNotAvailable);
     }
+    if (state.error() == AssetUnavailableReason::kInsufficientDiskSpace) {
+      has_insufficient_disk_space_asset = true;
+    }
+    if (state.error() == AssetUnavailableReason::kMeteredNetwork) {
+      has_metered_network_asset = true;
+    }
     has_unavailable_asset = true;
   }
-  const proto::UseCaseConfig& use_case =
-      manifest_.GetDeviceCategoryConfig().use_cases().at(use_case_name);
 
   if (has_unavailable_asset) {
+    if (has_insufficient_disk_space_asset) {
+      return base::unexpected(
+          OnDeviceModelEligibilityReason::kInsufficientDiskSpace);
+    }
+    if (has_metered_network_asset) {
+      return base::unexpected(OnDeviceModelEligibilityReason::kMeteredNetwork);
+    }
     if (usage_tracker_->GetPriority(use_case_name) <
         UsageTracker::Priority::kBestEffort) {
       return base::unexpected(
@@ -706,7 +827,6 @@ ManifestSolutionFactory::CreateSolutionForUseCase(
     return base::unexpected(
         OnDeviceModelEligibilityReason::kModelToBeInstalled);
   }
-  const std::string& solution_id = use_case.solution_recipe_id();
   switch (solutions_.at(solution_id).status_) {
     case SolutionState::kNotLoaded:
     case SolutionState::kLoading:
@@ -730,22 +850,22 @@ ManifestSolutionFactory::CreateSolutionForUseCase(
 
   // Everything is available, create the solution.
   return std::make_unique<Solution>(weak_ptr_factory_.GetWeakPtr(),
-                                    use_case_name, solution_id);
+                                    solution_id);
 }
 
 const std::string& ManifestSolutionFactory::GetBaseModelRecipeId(
     const std::string& solution_id) const {
   const auto& solution_recipe =
-      manifest_.GetRecipes().solutions().at(solution_id);
+      manifest_->GetRecipes().solutions().at(solution_id);
   const std::string* model_recipe_id = &solution_recipe.model_recipe_id();
-  if (auto it = manifest_.GetRecipes().adaptations().find(*model_recipe_id);
-      it != manifest_.GetRecipes().adaptations().end()) {
+  if (auto it = manifest_->GetRecipes().adaptations().find(*model_recipe_id);
+      it != manifest_->GetRecipes().adaptations().end()) {
     model_recipe_id = &it->second.base_model_recipe_id();
   } else if (auto postprocessed_it =
-                 manifest_.GetRecipes().postprocessed_models().find(
+                 manifest_->GetRecipes().postprocessed_models().find(
                      *model_recipe_id);
              postprocessed_it !=
-             manifest_.GetRecipes().postprocessed_models().end()) {
+             manifest_->GetRecipes().postprocessed_models().end()) {
     model_recipe_id = &postprocessed_it->second.base_model_recipe_id();
   }
   return *model_recipe_id;
@@ -808,11 +928,22 @@ ManifestSolutionFactory::GetOrLoadModel(const std::string& model_id) {
   NOTREACHED();
 }
 
+mojo::Remote<on_device_model::mojom::DecisionModel>&
+ManifestSolutionFactory::GetOrLoadDecisionModel(const std::string& model_id) {
+  auto it = base_models_.find(model_id);
+  CHECK(it != base_models_.end());
+  auto& state = it->second;
+  if (!state.decision_remote_) {
+    LoadDecisionModel(model_id, state);
+  }
+  return state.decision_remote_;
+}
+
 void ManifestSolutionFactory::LoadBaseModel(const std::string& model_id,
                                             BaseModelState& state) {
   TRACE_EVENT("optimization_guide", "ManifestSolutionFactory::LoadBaseModel",
               "model_id", model_id);
-  const auto& recipe = manifest_.GetRecipes().base_models().at(model_id);
+  const auto& recipe = manifest_->GetRecipes().base_models().at(model_id);
   on_device_model::ModelAssetPaths paths = GetModelAssetPaths(recipe);
 
   LogBaseModelInitialization(model_id, recipe, state);
@@ -834,7 +965,7 @@ void ManifestSolutionFactory::LoadBaseModel(const std::string& model_id,
               return;
             }
             const auto& recipe =
-                factory->manifest_.GetRecipes().base_models().at(model_id);
+                factory->manifest_->GetRecipes().base_models().at(model_id);
             if (!factory->assets_.at(recipe.weights_file().asset_id())
                      .has_value() ||
                 !factory->base_models_.at(model_id).remote_.is_bound()) {
@@ -876,7 +1007,7 @@ void ManifestSolutionFactory::LoadAdaptation(const std::string& model_id,
                                              AdaptationState& state) {
   TRACE_EVENT("optimization_guide", "ManifestSolutionFactory::LoadAdaptation",
               "model_id", model_id);
-  const auto& recipe = manifest_.GetRecipes().adaptations().at(model_id);
+  const auto& recipe = manifest_->GetRecipes().adaptations().at(model_id);
   on_device_model::AdaptationAssetPaths paths;
   // We should not get here unless the asset is available.
   paths.weights = *ResolveFile(recipe.weights_file());
@@ -899,7 +1030,7 @@ void ManifestSolutionFactory::LoadAdaptation(const std::string& model_id,
               return;
             }
             const auto& recipe =
-                factory->manifest_.GetRecipes().adaptations().at(model_id);
+                factory->manifest_->GetRecipes().adaptations().at(model_id);
             if (!factory->assets_.at(recipe.weights_file().asset_id())
                      .has_value() ||
                 !factory->adaptations_.at(model_id).remote_.is_bound()) {
@@ -928,10 +1059,10 @@ void ManifestSolutionFactory::LoadPostProcessor(
               "ManifestSolutionFactory::LoadPostProcessor", "model_id",
               model_id);
   const auto& recipe =
-      manifest_.GetRecipes().postprocessed_models().at(model_id);
+      manifest_->GetRecipes().postprocessed_models().at(model_id);
   const std::string& postprocessor_id = recipe.postprocessor_model_recipe_id();
   const auto& postprocessor_recipe =
-      manifest_.GetRecipes().base_models().at(postprocessor_id);
+      manifest_->GetRecipes().base_models().at(postprocessor_id);
   on_device_model::ModelAssetPaths full_paths =
       GetModelAssetPaths(postprocessor_recipe);
   // Only populate `weights` and `cache` so `LoadModelAssets` does not create
@@ -967,10 +1098,10 @@ void ManifestSolutionFactory::LoadPostProcessor(
               return;
             }
             const auto& recipe =
-                factory->manifest_.GetRecipes().postprocessed_models().at(
+                factory->manifest_->GetRecipes().postprocessed_models().at(
                     model_id);
             const auto& postprocessor_recipe =
-                factory->manifest_.GetRecipes().base_models().at(
+                factory->manifest_->GetRecipes().base_models().at(
                     recipe.postprocessor_model_recipe_id());
             if (!factory->assets_
                      .at(postprocessor_recipe.weights_file().asset_id())
@@ -1003,6 +1134,65 @@ void ManifestSolutionFactory::LoadPostProcessor(
   state.remote_.reset_on_idle_timeout(kOnDeviceModelIdleTimeoutParam.Get());
 }
 
+void ManifestSolutionFactory::LoadDecisionModel(const std::string& model_id,
+                                                BaseModelState& state) {
+  TRACE_EVENT("optimization_guide",
+              "ManifestSolutionFactory::LoadDecisionModel", "model_id",
+              model_id);
+  const auto& recipe = manifest_->GetRecipes().base_models().at(model_id);
+  on_device_model::ModelAssetPaths full_paths = GetModelAssetPaths(recipe);
+  // Only populate `weights` and `cache` so `LoadModelAssets` does not create
+  // or open unused `encoder_cache`, `adapter_cache`, or `program_cache` files.
+  on_device_model::ModelAssetPaths paths;
+  paths.weights = std::move(full_paths.weights);
+  paths.cache = std::move(full_paths.cache);
+
+  LogBaseModelInitialization(model_id, recipe, state);
+
+  service_client_->AddPendingUsage();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock()},
+      base::BindOnce(&on_device_model::LoadModelAssets, std::move(paths)),
+      base::BindOnce(
+          [](base::WeakPtr<ManifestSolutionFactory> factory,
+             const std::string& model_id,
+             mojo::PendingReceiver<on_device_model::mojom::DecisionModel> model,
+             on_device_model::ModelAssets assets) {
+            TRACE_EVENT("optimization_guide",
+                        "ManifestSolutionFactory::OnDecisionModelAssetsLoaded",
+                        "model_id", model_id);
+            if (!factory) {
+              CloseAssetsInBackground(std::move(assets));
+              return;
+            }
+            const auto& recipe =
+                factory->manifest_->GetRecipes().base_models().at(model_id);
+            if (!factory->assets_.at(recipe.weights_file().asset_id())
+                     .has_value() ||
+                !factory->base_models_.at(model_id)
+                     .decision_remote_.is_bound()) {
+              // Handle the case where the model was uninstalled while loading
+              // assets.
+              CloseAssetsInBackground(std::move(assets));
+              factory->service_client_->RemovePendingUsage();
+              return;
+            }
+            auto params = on_device_model::mojom::DecisionModelParams::New();
+            params->backend_type = ConvertBackendType(recipe.backend_type());
+            params->assets = std::move(assets);
+            factory->service_client_->Get()->LoadDecisionModel(
+                std::move(params), std::move(model), base::DoNothing());
+            factory->service_client_->RemovePendingUsage();
+          },
+          weak_ptr_factory_.GetWeakPtr(), model_id,
+          state.decision_remote_.BindNewPipeAndPassReceiver()));
+  state.decision_remote_.set_disconnect_with_reason_handler(
+      base::BindOnce(&ManifestSolutionFactory::OnBaseModelDisconnect,
+                     base::Unretained(this), model_id));
+  state.decision_remote_.reset_on_idle_timeout(
+      kOnDeviceModelIdleTimeoutParam.Get());
+}
+
 void ManifestSolutionFactory::OnBaseModelDisconnect(
     const std::string& model_id,
     uint32_t reason,
@@ -1013,6 +1203,7 @@ void ManifestSolutionFactory::OnBaseModelDisconnect(
   CHECK(it != base_models_.end())
       << "Base model disconnect for unknown model id: " << model_id;
   it->second.remote_.reset();
+  it->second.decision_remote_.reset();
   const bool is_idle =
       reason == static_cast<uint32_t>(
                     on_device_model::ModelDisconnectReason::kIdleShutdown);

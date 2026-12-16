@@ -98,13 +98,16 @@ class HTMLElementStack {
   // "clear the stack back to a table row context" in the spec.
   void PopUntilTableRowScopeMarker();
 
+  const HTMLStackItem* ForeignContentScopeMarker() const;
   void PopUntilForeignContentScopeMarker();
   void PopHTMLHeadElement();
   void PopHTMLBodyElement();
   void PopAll();
 
-  static bool IsMathMLTextIntegrationPoint(HTMLStackItem*);
-  static bool IsHTMLIntegrationPoint(HTMLStackItem*);
+  static bool IsMathMLTextIntegrationPoint(const HTMLStackItem*);
+  static bool IsMathMLTextIntegrationPoint(const Element&);
+  static bool IsHTMLIntegrationPoint(const HTMLStackItem*);
+  static bool IsHTMLIntegrationPoint(const Element&);
 
   void Remove(Element*);
   void RemoveHTMLHeadElement(Element*);
@@ -123,6 +126,9 @@ class HTMLElementStack {
   bool HasOnlyOneElement() const;
   bool SecondElementIsHTMLBodyElement() const;
   bool HasTemplateInHTMLScope() const;
+  const HeapVector<Member<HTMLStackItem>>& OpenTemplates() const {
+    return open_templates_;
+  }
   Element* HtmlElement() const;
   Element* BodyElement() const;
 
@@ -152,7 +158,8 @@ class HTMLElementStack {
   Member<ContainerNode> root_node_;
   Member<Element> head_element_;
   Member<Element> body_element_;
-  unsigned stack_depth_;
+  HeapVector<Member<HTMLStackItem>> open_templates_;
+  unsigned stack_depth_ = 0;
 };
 
 }  // namespace blink

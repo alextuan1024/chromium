@@ -59,10 +59,6 @@ class UI_CHROMEOS_EXPORT SuggestionWindowView
                                       AssistiveDelegate* delegate,
                                       Orientation orientation);
 
-  // views::BubbleDialogDelegateView:
-  std::unique_ptr<views::FrameView> CreateFrameView(
-      views::Widget* widget) override;
-
   void Show(const SuggestionDetails& details);
 
   void ShowMultipleCandidates(
@@ -129,7 +125,8 @@ class UI_CHROMEOS_EXPORT SuggestionWindowView
   raw_ptr<views::ImageButton> learn_more_button_;
 
   // TODO(crbug.com/40137305): Add tests for mouse hovered and pressed.
-  base::flat_map<views::View*, base::CallbackListSubscription> subscriptions_;
+  base::flat_map<raw_ptr<views::View>, base::CallbackListSubscription>
+      subscriptions_;
 
   std::unique_ptr<base::OneShotTimer> delay_timer_;
   ash::ime::AssistiveWindowType type_ = ash::ime::AssistiveWindowType::kNone;

@@ -6,6 +6,7 @@
 
 #import <utility>
 
+#import "base/check.h"
 #import "components/actor/public/mojom/actor_types.mojom.h"
 #import "ios/chrome/browser/intelligence/actor/tools/public/actor_tool_types.h"
 
@@ -61,23 +62,39 @@ PerformActionsResult::PerformActionsResult(PerformActionsResult&&) = default;
 PerformActionsResult& PerformActionsResult::operator=(PerformActionsResult&&) =
     default;
 
-// ConfirmationInterrupt.
-ConfirmationInterrupt::ConfirmationInterrupt() = default;
-ConfirmationInterrupt::ConfirmationInterrupt(const ConfirmationInterrupt&) =
-    default;
-ConfirmationInterrupt& ConfirmationInterrupt::operator=(
-    const ConfirmationInterrupt&) = default;
-ConfirmationInterrupt::ConfirmationInterrupt(ConfirmationInterrupt&&) noexcept =
-    default;
-ConfirmationInterrupt& ConfirmationInterrupt::operator=(
-    ConfirmationInterrupt&&) noexcept = default;
-ConfirmationInterrupt::~ConfirmationInterrupt() = default;
+PerformActionsResult MakePerformActionsResult(mojom::ActionResultCode code) {
+  PerformActionsResult result;
+  result.action_results = MakeActionResults(code);
+  return result;
+}
+
+// InterruptReply.
+InterruptReply InterruptReply::Answered(std::string answer) {
+  CHECK(!answer.empty());
+  return InterruptReply(InterruptResponse::kAnswered, std::move(answer));
+}
+
+InterruptReply InterruptReply::TakeoverCompleted() {
+  return InterruptReply(InterruptResponse::kTakeoverCompleted, std::string());
+}
+
+InterruptReply InterruptReply::PausedAndResumed() {
+  return InterruptReply(InterruptResponse::kPausedAndResumed, std::string());
+}
+
+InterruptReply::InterruptReply(InterruptResponse response, std::string answer)
+    : response_(response), answer_(std::move(answer)) {}
+InterruptReply::InterruptReply(const InterruptReply&) = default;
+InterruptReply& InterruptReply::operator=(const InterruptReply&) = default;
+InterruptReply::InterruptReply(InterruptReply&&) noexcept = default;
+InterruptReply& InterruptReply::operator=(InterruptReply&&) noexcept = default;
+InterruptReply::~InterruptReply() = default;
 
 // InterruptTaskResult.
 InterruptTaskResult::InterruptTaskResult(
-    InterruptResponse response,
+    InterruptReply reply,
     std::unique_ptr<TabObservationResponse> observation)
-    : response(response), observation(std::move(observation)) {}
+    : reply(std::move(reply)), observation(std::move(observation)) {}
 InterruptTaskResult::~InterruptTaskResult() = default;
 InterruptTaskResult::InterruptTaskResult(InterruptTaskResult&&) noexcept =
     default;

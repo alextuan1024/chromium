@@ -16,15 +16,23 @@
 #include "base/memory/raw_ref.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/sequence_checker.h"
+#include "components/fcm/engine/chrome_build_info.h"
 #include "components/gcm_driver/gcm_client.h"
 #include "components/gcm_driver/gcm_registration_manager.h"
 #include "google_apis/gcm/engine/gcm_store.h"
 #include "google_apis/gcm/engine/registration_request.h"
+#include "google_apis/gcm/engine/unregistration_request.h"
 
 namespace base {
 class Clock;
+class SequencedTaskRunner;
 }  // namespace base
+
+namespace network {
+class SharedURLLoaderFactory;
+}  // namespace network
 
 namespace gcm {
 
@@ -32,14 +40,14 @@ namespace gcm {
 // and Instance ID data in `GCMStore`.
 class GCMRegistrationManagerImpl : public GCMRegistrationManager {
  public:
-  using InstanceIDDataMap =
-      std::map<std::string, std::pair<std::string, std::string>>;
-  using RegisterCallback =
-      base::OnceCallback<void(const std::string& registration_id,
-                              GCMClient::Result result)>;
-
-  // `gcm_store` and `clock` must outlive this instance.
-  GCMRegistrationManagerImpl(GCMStore& gcm_store, base::Clock& clock);
+  // `gcm_client` and `clock` must outlive this instance, and `gcm_client` must
+  // already be initialized (so `GetGCMStore()` is non-null).
+  GCMRegistrationManagerImpl(
+      GCMClient& gcm_client,
+      base::Clock& clock,
+      fcm::ChromeBuildInfo chrome_build_info,
+      scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
+      scoped_refptr<base::SequencedTaskRunner> io_task_runner);
 
   GCMRegistrationManagerImpl(const GCMRegistrationManagerImpl&) = delete;
   GCMRegistrationManagerImpl& operator=(const GCMRegistrationManagerImpl&) =
@@ -47,40 +55,32 @@ class GCMRegistrationManagerImpl : public GCMRegistrationManager {
 
   ~GCMRegistrationManagerImpl() override;
 
-  // Populates cached registration and Instance ID data from `load_result`.
-  void OnRegistrationDataLoaded(const GCMStore::LoadResult& load_result);
-
-  // Returns true if at least one standalone app is registered for GCM.
-  bool HasStandaloneRegisteredApp() const;
-
-  // Cancels all pending registration requests.
-  void CancelPendingRequests();
-
   // Returns the cached registration ID if a matching, non-stale registration
   // exists in `registrations_`, or `std::nullopt` otherwise.
   std::optional<std::string> GetCachedRegistrationId(
       scoped_refptr<RegistrationInfo> registration_info) const;
 
-  // TODO(b/545115204): Make private once request creation
-  // (`StartRegistrationRequest`) is migrated from `GCMClientImpl`.
   // Tracks an in-flight `request` for `registration_info`.
   void AddPendingRegistrationRequest(
       scoped_refptr<RegistrationInfo> registration_info,
       std::unique_ptr<RegistrationRequest> request);
 
   // Completes a pending registration request, updating the cache and persistent
-  // store on success and invoking `callback` with the result.
+  // store on success and invoking `callback` upon completion.
   void OnRegisterCompleted(scoped_refptr<RegistrationInfo> registration_info,
                            RegisterCallback callback,
                            RegistrationRequest::Status status,
                            const std::string& registration_id);
 
-  // Returns a `WeakPtr` invalidated by `CancelPendingRequests()`.
-  base::WeakPtr<GCMRegistrationManagerImpl> GetPendingRequestWeakPtr() {
-    return pending_requests_weak_ptr_factory_.GetWeakPtr();
-  }
-
   // GCMRegistrationManager implementation:
+  void Register(scoped_refptr<GCMRegistrationInfo> registration_info,
+                RegisterCallback callback) override;
+  void Unregister(scoped_refptr<GCMRegistrationInfo> registration_info,
+                  UnregisterCallback callback) override;
+  void GetToken(scoped_refptr<InstanceIDTokenInfo> token_info,
+                GetTokenCallback callback) override;
+  void DeleteToken(scoped_refptr<InstanceIDTokenInfo> token_info,
+                   DeleteTokenCallback callback) override;
   bool ValidateRegistration(scoped_refptr<RegistrationInfo> registration_info,
                             const std::string& registration_id) override;
   std::vector<std::string> GetRegisteredAppIds() const override;
@@ -91,15 +91,14 @@ class GCMRegistrationManagerImpl : public GCMRegistrationManager {
   std::pair<std::string, std::string> GetInstanceIDData(
       const std::string& app_id) const override;
 
-  // TODO(b/545115204): Remove temporary accessors once all registration and
-  // Instance ID methods and tests are migrated from `GCMClientImpl`.
-  const RegistrationInfoMap& registrations() const { return registrations_; }
-  RegistrationInfoMap& mutable_registrations() { return registrations_; }
-  const InstanceIDDataMap& instance_id_data() const {
-    return instance_id_data_;
-  }
+  // GCMClient::Observer implementation:
+  void OnStoreLoaded(const GCMStore::LoadResult& load_result) override;
+  void OnClientStopped() override;
 
  private:
+  using InstanceIDDataMap =
+      std::map<std::string, std::pair<std::string, std::string>>;
+
   // Collection of pending registration requests. Keys are registration info
   // instances, while values are pending registration requests to obtain a
   // registration ID for requesting application, or for InstanceID tokens, the
@@ -109,15 +108,77 @@ class GCMRegistrationManagerImpl : public GCMRegistrationManager {
                std::unique_ptr<RegistrationRequest>,
                RegistrationInfoComparer>;
 
+  // Collection of pending unregistration requests. Keys are RegistrationInfo
+  // instances, while values are pending unregistration requests to disable the
+  // registration ID currently assigned to the application.
+  using PendingUnregistrationRequests =
+      std::map<scoped_refptr<RegistrationInfo>,
+               std::unique_ptr<UnregistrationRequest>,
+               RegistrationInfoComparer>;
+
+  // Starts a registration request for `registration_info` and tracks it as
+  // pending, invoking `callback` upon completion.
+  void StartRegistrationRequest(
+      scoped_refptr<RegistrationInfo> registration_info,
+      const std::string& category,
+      const std::string& subtype,
+      std::unique_ptr<RegistrationRequest::CustomRequestHandler>
+          request_handler,
+      const std::string& source_to_record,
+      RegisterCallback callback);
+
+  // Removes a single matching registration or token from the cache and
+  // persistent store, returning true if found.
+  bool RemoveCachedRegistration(
+      const scoped_refptr<RegistrationInfo>& registration_info);
+
+  // Removes all cached Instance ID tokens for `app_id` from the cache and
+  // persistent store, returning true if at least one token was removed.
+  bool RemoveAllCachedInstanceIDTokens(const std::string& app_id);
+
+  // Starts an unregistration request for `registration_info` and tracks it as
+  // pending, invoking `callback` upon completion.
+  void StartUnregistrationRequest(
+      scoped_refptr<RegistrationInfo> registration_info,
+      const std::string& category,
+      const std::string& subtype,
+      std::unique_ptr<UnregistrationRequest::CustomRequestHandler>
+          request_handler,
+      const std::string& source_to_record,
+      UnregisterCallback callback);
+
+  // Completes a pending `UnregistrationRequest`, invoking `callback` with the
+  // mapped result.
+  void OnUnregistrationRequestCompleted(
+      scoped_refptr<RegistrationInfo> registration_info,
+      UnregisterCallback callback,
+      UnregistrationRequest::Status status);
+
+  // Cancels all pending registration and unregistration requests.
+  void CancelPendingRequests();
+
   // Removes deprecated data (such as obsolete registrations) from the cache and
   // persistent store.
   void RemoveDeprecatedData();
 
-  // Callback for persisting registration info in `gcm_store_`.
+  // Callback for persisting registration info in `GCMStore`.
   void UpdateRegistrationCallback(bool success);
 
-  const raw_ref<GCMStore> gcm_store_;
+  const raw_ref<GCMClient> gcm_client_;
   const raw_ref<base::Clock> clock_;
+  const fcm::ChromeBuildInfo chrome_build_info_;
+  const scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory_;
+  const scoped_refptr<base::SequencedTaskRunner> io_task_runner_;
+
+  base::ScopedObservation<GCMClient, GCMClient::Observer>
+      gcm_client_observation_{this};
+
+  // True once registration and Instance ID data has been loaded from
+  // `GCMStore` and until the store is closed.
+  // TODO(crbug.com/589587357): Upgrade `DCHECK(is_store_loaded_)` calls to
+  // `CHECK` once `GCMDriverDesktop::OnStoreReset()` re-gates
+  // `delayed_task_controller_`.
+  bool is_store_loaded_ = false;
 
   // Cached registration info.
   RegistrationInfoMap registrations_;
@@ -129,6 +190,10 @@ class GCMRegistrationManagerImpl : public GCMRegistrationManager {
   // Currently pending registration requests. GCMRegistrationManagerImpl owns
   // the RegistrationRequests.
   PendingRegistrationRequests pending_registration_requests_;
+
+  // Currently pending unregistration requests. GCMRegistrationManagerImpl owns
+  // the UnregistrationRequests.
+  PendingUnregistrationRequests pending_unregistration_requests_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 

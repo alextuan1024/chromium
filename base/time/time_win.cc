@@ -40,19 +40,30 @@
 #include <windows.foundation.h>
 
 #include <atomic>
+#include <limits>
 #include <ostream>
 
-#include "base/base_switches.h"
 #include "base/bit_cast.h"
+#include "base/check.h"
 #include "base/check_op.h"
-#include "base/command_line.h"
 #include "base/cpu.h"
 #include "base/notreached.h"
-#include "base/rand_util.h"
 #include "base/synchronization/lock.h"
 #include "base/threading/platform_thread.h"
 #include "base/time/time_override.h"
 #include "build/build_config.h"
+
+#if !defined(ARCH_CPU_ARM64)
+#include <cmath>
+#include <optional>
+#include <utility>
+
+#include "base/containers/flat_map.h"
+#include "base/memory/raw_ptr.h"
+#include "base/no_destructor.h"
+#include "base/thread_annotations.h"
+#include "base/types/expected.h"
+#endif
 
 namespace base {
 
@@ -170,10 +181,11 @@ int64_t QPCNowRaw() {
 // Returns the performance frequency.
 int64_t QPFRaw() {
   LARGE_INTEGER perf_counter_frequency = {};
-  // According to the MSDN documentation for QueryPerformanceFrequency(), this
-  // will never fail on systems that run XP or later.
+  // `QueryPerformanceFrequency` always succeeds and sets its out parameter to a
+  // nonzero value on Windows versions more recent than Windows XP:
   // https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency
-  ::QueryPerformanceFrequency(&perf_counter_frequency);
+  CHECK(::QueryPerformanceFrequency(&perf_counter_frequency));
+  CHECK_GT(perf_counter_frequency.QuadPart, 0);
   return perf_counter_frequency.QuadPart;
 }
 #endif
@@ -524,8 +536,6 @@ TimeTicks QPCNow() {
   return TimeTicks() + QPCValueToTimeDelta(QPCNowRaw());
 }
 
-std::atomic<bool> g_opted_out_of_qpc_trial_because_no_command_line = false;
-
 void InitializeNowFunctionPointer() {
   LARGE_INTEGER ticks_per_sec = {};
   // `QueryPerformanceFrequency` always succeeds and sets its out parameter to a
@@ -533,49 +543,6 @@ void InitializeNowFunctionPointer() {
   // https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency
   CHECK(QueryPerformanceFrequency(&ticks_per_sec));
   CHECK_GT(ticks_per_sec.QuadPart, 0);
-
-  // To debug an issue where in the field, all clients are in the Control group.
-  // We suspect it might be due to the command line not being ready before this
-  // function is called in some build configurations.
-  bool opted_out_because_no_command_line = false;
-
-  // QPC is enabled for all devices with invariant TSCs.
-  // On devices where the CPU doesn't report having an invariant TSC, we would
-  // previously have considered the QPC overhead to be unacceptable. For this
-  // field trial, try enabling the high-res, QPC-based implementation of
-  // TimeTicks on 50% of such devices.
-  bool force_high_res_time_ticks = false;
-  // There is an explicit check for
-  // `base::CommandLine::InitializedForCurrentProcess()` not being null here,
-  // because some targets (like `generate_colors_info`) use `TimeTicks` during
-  // the build without initializing this command line object. In those cases,
-  // it's also not necessary to roll the dice to force high res timer since
-  // we're not running a browser.
-  if (base::CommandLine::InitializedForCurrentProcess()) {
-    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
-            switches::kForceHighResTimeTicks)) {
-      // If `switches::kForceHighResTimeTicks` is present, it's because this
-      // is a child process that is being instructed to use the same clock as
-      // its parent browser process. In this case, force the use of high
-      // resolution TimeTicks iff `switches::kForceHighResTimeTicks` is set to
-      // "enabled". It can also take the value of "disabled" when the browser
-      // is in either the "Control" or "ExcludedBecauseNoCommandLine" groups.
-      auto switch_value =
-          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
-              switches::kForceHighResTimeTicks);
-      if (switch_value == "enabled") {
-        force_high_res_time_ticks = true;
-      }
-    } else {
-      // If `switches::kForceHighResTimeTicks` isn't present, this is either
-      // the browser process so we should roll a dice to determine if we're in
-      // the field trial, or this device already uses high resolution
-      // TimeTicks so the dice roll will not be used.
-      force_high_res_time_ticks = base::RandDouble() < 0.5;
-    }
-  } else {
-    opted_out_because_no_command_line = true;
-  }
 
   // If the QPC implementation is expensive and/or unreliable, TimeTicks::Now()
   // will still use the low-resolution clock. A CPU lacking a non-stop time
@@ -585,11 +552,8 @@ void InitializeNowFunctionPointer() {
   // Otherwise, Now uses the high-resolution QPC clock. As of November 2026,
   // ~99.4% of updateable users (excluding clients stuck on M109 or older due to
   // unsupported OS versions) fall within this category.
-  const bool eligible_for_high_res_time_ticks =
-      force_high_res_time_ticks || CPU().has_non_stop_time_stamp_counter();
-
   const TimeTicksNowFunction now_function =
-      eligible_for_high_res_time_ticks ? &QPCNow : &RolloverProtectedNow;
+      CPU().has_non_stop_time_stamp_counter() ? &QPCNow : &RolloverProtectedNow;
 
   // Threading note 1: In an unlikely race condition, it's possible for two or
   // more threads to enter InitializeNowFunctionPointer() in parallel. This is
@@ -597,83 +561,28 @@ void InitializeNowFunctionPointer() {
   // to the global variables, and those variable being atomic are safe to read
   // from other threads.
   //
-  // Under the high resolution field trial for low resolution devices, multiple
-  // threads racing could roll a different dice roll and attempt to set the
-  // functions to different values. To avoid having thread A set the "now"
-  // function to something, and thread B set the "now without override" function
-  // to something else, only the thread where the first compare_exchange
-  // succeeds is allowed to proceed with setting the remainder of the global
-  // state.
-  //
   // Threading note 2: A release fence is placed here to ensure, from the
   // perspective of other threads using the function pointers, that the
   // assignment to |g_qpc_ticks_per_second| happens before the function pointers
   // are changed.
   g_qpc_ticks_per_second = ticks_per_sec.QuadPart;
   std::atomic_thread_fence(std::memory_order_release);
-  // memory_order_relaxed is sufficient since an explicit fence was inserted
-  // above.
+  // Also set g_time_ticks_now_function to avoid the additional indirection via
+  // TimeTicksNowIgnoringOverride() for future calls to TimeTicks::Now(), only
+  // if it wasn't already overridden to a different value. memory_order_relaxed
+  // is sufficient since an explicit fence was inserted above.
   base::TimeTicksNowFunction initial_time_ticks_now_function =
-      &InitialNowFunction;
-
-  if (g_time_ticks_now_ignoring_override_function.compare_exchange_strong(
-          initial_time_ticks_now_function, now_function,
-          std::memory_order_relaxed)) {
-    // Also set g_time_ticks_now_function to avoid the additional indirection
-    // via TimeTicksNowIgnoringOverride() for future calls to TimeTicks::Now().
-    internal::g_time_ticks_now_function.store(now_function,
-                                              std::memory_order_relaxed);
-
-    // Only the thread setting the functions should report whether its command
-    // line was ready.
-    g_opted_out_of_qpc_trial_because_no_command_line.store(
-        opted_out_because_no_command_line, std::memory_order_relaxed);
-  }
+      &subtle::TimeTicksNowIgnoringOverride;
+  internal::g_time_ticks_now_function.compare_exchange_strong(
+      initial_time_ticks_now_function, now_function, std::memory_order_relaxed);
+  g_time_ticks_now_ignoring_override_function.store(now_function,
+                                                    std::memory_order_relaxed);
 }
 
 TimeTicks InitialNowFunction() {
   InitializeNowFunctionPointer();
   return g_time_ticks_now_ignoring_override_function.load(
       std::memory_order_relaxed)();
-}
-
-enum class HighResolutionTrialState {
-  kAlreadyHighResolution,
-  kDontUseHighResolution,
-  kUseHighResolution,
-  kExcludedBecauseNoCommandLine,
-};
-
-HighResolutionTrialState GetHighResolutionTrialState() {
-  // This is a copy of the conditions in `InitializeNowFunctionPointer`, minus
-  // the work around global atomics. The return value of this function shouldn't
-  // vary on the same device.
-  // TODO(crbug.com/410560675): Remove this function once experimentation with
-  // QPC is concluded.
-
-  // IsHighResolution() initializes the clock if it hasn't been done.
-  bool is_high_res = TimeTicks::IsHighResolution();
-
-  if (!CPU().has_non_stop_time_stamp_counter()) {
-    if (g_opted_out_of_qpc_trial_because_no_command_line.load(
-            std::memory_order_relaxed)) {
-      // If there was no command line ready when initializing the time
-      // functions, put the client in a separate group.
-      return HighResolutionTrialState::kExcludedBecauseNoCommandLine;
-    } else if (is_high_res) {
-      // If the device isn't considered eligible for QPC-based TimeTicks but is
-      // using it regardless, it means that it's part of the experimental QPC
-      // group.
-      return HighResolutionTrialState::kUseHighResolution;
-    } else {
-      // Otherwise, the device is expectedly using low-res TimeTicks, add it to
-      // the control group.
-      return HighResolutionTrialState::kDontUseHighResolution;
-    }
-  }
-
-  // Don't add clients with ideal QPC implementations to the trial at all.
-  return HighResolutionTrialState::kAlreadyHighResolution;
 }
 
 }  // namespace
@@ -837,57 +746,6 @@ TimeTicks TimeTicks::FromQPCValue(LONGLONG qpc_value) {
   return TimeTicks() + QPCValueToTimeDelta(qpc_value);
 }
 
-// static
-bool TimeTicks::GetHighResolutionTimeTicksFieldTrial(std::string* trial_name,
-                                                     std::string* group_name) {
-  auto state = GetHighResolutionTrialState();
-
-  switch (state) {
-    case HighResolutionTrialState::kAlreadyHighResolution:
-      return false;
-    case HighResolutionTrialState::kDontUseHighResolution:
-      *group_name = "Control";
-      break;
-    case HighResolutionTrialState::kUseHighResolution:
-      *group_name = "Enabled";
-      break;
-    case HighResolutionTrialState::kExcludedBecauseNoCommandLine:
-      *group_name = "ExcludedBecauseNoCommandLine";
-      break;
-  }
-
-  *trial_name = "HighResolutionTimeTicks";
-  return true;
-}
-
-// static
-void TimeTicks::MaybeAddHighResolutionTimeTicksSwitch(
-    base::CommandLine* command_line) {
-  auto state = GetHighResolutionTrialState();
-
-  switch (state) {
-    case HighResolutionTrialState::kAlreadyHighResolution:
-      // If the device is already using an ideal QPC implementation for
-      // TimeTicks, don't pass any command line flag.
-      break;
-    case HighResolutionTrialState::kExcludedBecauseNoCommandLine:
-    case HighResolutionTrialState::kDontUseHighResolution:
-      // In the cases of "Control" and "ExcludedBecauseNoCommandLine", tell the
-      // child process not to use QPC for TimeTicks to match the browser
-      // process.
-      command_line->AppendSwitchASCII(switches::kForceHighResTimeTicks,
-                                      "disabled");
-      break;
-    case HighResolutionTrialState::kUseHighResolution:
-      // If the device doesn't report having an invariant TSC, but the browser
-      // process has rolled a dice and is being included in the high-resolution
-      // trial's "enabled" group, pass this information to the child process.
-      command_line->AppendSwitchASCII(switches::kForceHighResTimeTicks,
-                                      "enabled");
-      break;
-  }
-}
-
 // TimeDelta ------------------------------------------------------------------
 
 // static
@@ -927,6 +785,338 @@ ABI::Windows::Foundation::TimeSpan TimeDelta::ToWinrtTimeSpan() const {
 #if !defined(ARCH_CPU_ARM64)
 namespace time_internal {
 
+namespace {
+
+using ProcessorId = TSCCalibrationClock::ProcessorId;
+
+struct TSCSample {
+  uint64_t tsc = 0;
+  int64_t perf_counter = 0;
+  ProcessorId processor;
+};
+
+ProcessorId GetCurrentProcessorId(TSCCalibrationClock* clock) {
+  if (clock) {
+    return clock->GetProcessor();
+  }
+  PROCESSOR_NUMBER proc_num = {};
+  ::GetCurrentProcessorNumberEx(&proc_num);
+  return {.group = proc_num.Group, .number = proc_num.Number};
+}
+
+// Reads the CPU's Time Stamp Counter (TSC). Returns an unsigned 64-bit tick
+// count that is per-core and may have different offsets across logical
+// processors, or stall / jump backwards (e.g., after suspend/resume or VM
+// migration).
+uint64_t ReadTSC(TSCCalibrationClock* clock) {
+  return clock ? clock->ReadTSC() : __rdtsc();
+}
+
+// Reads Windows' QueryPerformanceCounter (QPC) raw tick count. Normally
+// monotonic and non-negative, but negative or backwards readings have been
+// observed in the wild on buggy hardware/firmware and must be handled by
+// callers.
+int64_t ReadQPC(TSCCalibrationClock* clock) {
+  return clock ? clock->ReadQPC() : QPCNowRaw();
+}
+
+// Reads Windows' QueryPerformanceFrequency (QPF) in ticks per second. Always
+// returns a strictly positive value in production (enforced by `CHECK`s in
+// `QPFRaw()`).
+int64_t ReadQPF(TSCCalibrationClock* clock) {
+  return clock ? clock->ReadQPF() : QPFRaw();
+}
+
+// Temporarily raises the current thread's priority to
+// `THREAD_PRIORITY_HIGHEST`, restoring the previous priority on destruction.
+class ScopedHighestThreadPriority {
+ public:
+  ScopedHighestThreadPriority() {
+    const int previous = ::GetThreadPriority(::GetCurrentThread());
+    // Leave priority untouched on failure (`THREAD_PRIORITY_ERROR_RETURN`).
+    if (previous == THREAD_PRIORITY_ERROR_RETURN) {
+      return;
+    }
+    // Only boost from standard priorities that can be restored via
+    // `::SetThreadPriority()`. Threads already at or above
+    // `THREAD_PRIORITY_HIGHEST` (e.g., realtime audio or display threads) do
+    // not need a boost, and threads in `THREAD_MODE_BACKGROUND_BEGIN` report
+    // negative values such as -3, -4, or -6 that `::SetThreadPriority()`
+    // rejects with `ERROR_INVALID_PARAMETER` on restore -- boosting them would
+    // leave them stuck at `THREAD_PRIORITY_HIGHEST`.
+    const bool is_restorable_lower_priority =
+        previous == THREAD_PRIORITY_IDLE ||
+        (previous >= THREAD_PRIORITY_LOWEST &&
+         previous < THREAD_PRIORITY_HIGHEST);
+    if (!is_restorable_lower_priority) {
+      return;
+    }
+    // If boosting fails, leave `previous_priority_` unset so the destructor
+    // skips the unnecessary restore call.
+    if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST)) {
+      previous_priority_ = previous;
+    }
+  }
+
+  ScopedHighestThreadPriority(const ScopedHighestThreadPriority&) = delete;
+  ScopedHighestThreadPriority& operator=(const ScopedHighestThreadPriority&) =
+      delete;
+
+  ~ScopedHighestThreadPriority() {
+    if (previous_priority_.has_value()) {
+      // Ignore restore errors -- there is no recovery path.
+      ::SetThreadPriority(::GetCurrentThread(), *previous_priority_);
+    }
+  }
+
+ private:
+  std::optional<int> previous_priority_;
+};
+
+// Reads the TSC and QPC together on a single logical processor so that both
+// timestamps reflect the same core. Retries briefly if the thread migrates
+// mid-read.
+std::optional<TSCSample> TakeTSCSample(TSCCalibrationClock* clock) {
+  // Increase the thread priority to reduce the chances of having a context
+  // switch during a reading of the TSC and the performance counter.
+  ScopedHighestThreadPriority priority_boost;
+
+  constexpr int kMaxAttempts = 3;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    const ProcessorId proc_before = GetCurrentProcessorId(clock);
+    const uint64_t tsc = ReadTSC(clock);
+    const int64_t perf_counter = ReadQPC(clock);
+    const ProcessorId proc_after = GetCurrentProcessorId(clock);
+    // Reject samples if the thread migrated mid-read or if QPC returned a bogus
+    // negative value (observed in the wild on buggy hardware/firmware); keeping
+    // all stored baselines non-negative also avoids signed subtraction
+    // overflow.
+    if (proc_before == proc_after && perf_counter >= 0) {
+      return TSCSample{
+          .tsc = tsc,
+          .perf_counter = perf_counter,
+          .processor = proc_before,
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+// Thread-safe singleton that calibrates and caches the constant-rate TSC
+// frequency in ticks per second by comparing two `(TSC, QPC)` samples taken at
+// least 50 ms apart on the same logical processor.
+class TSCCalibrator {
+ public:
+  static TSCCalibrator& GetInstance() {
+    static NoDestructor<TSCCalibrator> instance;
+    return *instance;
+  }
+
+  // Returns the calibrated TSC frequency in ticks per second, or 0.0 if
+  // calibration has not yet completed (for example, when fewer than 50 ms have
+  // elapsed since a baseline was recorded on the current logical processor, or
+  // when a sampling attempt had to be discarded and retried on a subsequent
+  // call). Safe to call concurrently from any thread; callers should guard with
+  // `HasConstantRateTSC()` and retry later while 0.0 is returned.
+  double GetTicksPerSecond() {
+    // The value returned by QueryPerformanceFrequency() cannot be used as the
+    // TSC frequency, because there is no guarantee that the TSC frequency is
+    // equal to the performance counter frequency.
+    // The TSC frequency is cached in an atomic variable because it takes some
+    // time to compute it. Relaxed ordering suffices: `tsc_ticks_per_second_` is
+    // a standalone scalar that guards no other memory; observing a non-zero
+    // rate returns it directly, while observing 0.0 falls through to `lock_`.
+    if (const double cached =
+            tsc_ticks_per_second_.load(std::memory_order_relaxed);
+        cached != 0.0) {
+      return cached;
+    }
+
+    // Calibrate passively using per-processor baselines to avoid altering
+    // thread affinity (which on Windows 11+ with >64 logical processors would
+    // permanently confine the thread to a single processor group).
+    AutoLock lock(lock_);
+    // All writes to `tsc_ticks_per_second_` happen under `lock_`, so relaxed
+    // ordering suffices while holding `lock_`.
+    if (const double cached =
+            tsc_ticks_per_second_.load(std::memory_order_relaxed);
+        cached != 0.0) {
+      return cached;
+    }
+    if (perf_counter_frequency_ == 0) {
+      perf_counter_frequency_ = ReadQPF(test_clock_);
+      CHECK_GT(perf_counter_frequency_, 0);
+    }
+
+    // Early return if the current processor already has a baseline younger than
+    // 50 ms (or QPC returned a bogus negative value), avoiding the
+    // priority-boost syscall overhead of `TakeTSCSample()` for a needless
+    // measurement. The thread may still migrate before sampling, so
+    // `RecordSampleLocked()` re-checks the actual sampled processor.
+    if (!baselines_.empty() &&
+        EvaluateBaselineLocked(GetCurrentProcessorId(test_clock_),
+                               /*new_sample=*/nullptr) ==
+            unexpected(BaselineNotReady::kWait)) {
+      return 0.0;
+    }
+
+    std::optional<TSCSample> sample = TakeTSCSample(test_clock_);
+    return sample ? RecordSampleLocked(*sample) : 0.0;
+  }
+
+  void InstallTestClock(TSCCalibrationClock& clock,
+                        double& previous_rate,
+                        int64_t& previous_qpf) {
+    AutoLock lock(lock_);
+    CHECK(!test_clock_);
+    // Relaxed ordering suffices: all writers and locked readers synchronize via
+    // `lock_`, and lock-free readers only read this standalone scalar.
+    previous_rate =
+        tsc_ticks_per_second_.exchange(0.0, std::memory_order_relaxed);
+    previous_qpf = std::exchange(perf_counter_frequency_, 0);
+    baselines_ = {};
+    test_clock_ = &clock;
+  }
+
+  void UninstallTestClock(double previous_rate, int64_t previous_qpf) {
+    AutoLock lock(lock_);
+    CHECK(test_clock_);
+    test_clock_ = nullptr;
+    baselines_ = {};
+    perf_counter_frequency_ = previous_qpf;
+    // Relaxed ordering suffices: synchronized via `lock_` for locked readers,
+    // and lock-free readers only consume this standalone scalar.
+    tsc_ticks_per_second_.store(previous_rate, std::memory_order_relaxed);
+  }
+
+ private:
+  friend class NoDestructor<TSCCalibrator>;
+  TSCCalibrator() = default;
+
+  // Returned by `EvaluateBaselineLocked()` when at least 50 ms have elapsed
+  // since `it->second`.
+  struct ReadyBaseline {
+    double elapsed_seconds = 0.0;
+    flat_map<ProcessorId, TSCSample>::iterator it;
+  };
+
+  enum class BaselineNotReady {
+    // No valid baseline exists (missing, or a backward-QPC baseline was erased
+    // or replaced).
+    kReset,
+    // QPC is negative (bogus) or fewer than 50 ms have elapsed.
+    kWait,
+  };
+
+  // Make sure that at least 50 ms elapsed between the 2 readings.
+  // Note: The longer the elapsed time between the 2 readings is, the more
+  //   accurate the computed TSC frequency will be. The 50 ms value was chosen
+  //   because local benchmarks show that it yields a stddev of less than 1
+  //   tick/us between multiple runs.
+  static constexpr double kMinimumEvaluationPeriodSeconds = 0.05;
+
+  // Checks `processor`'s stored baseline against `new_sample`'s QPC, or a fresh
+  // `ReadQPC()` when `new_sample` is null. Inserts `new_sample` if no baseline
+  // exists, and replaces (or erases, when `new_sample` is null) a baseline
+  // whose QPC is ahead of the current reading. Returns the ready baseline and
+  // elapsed seconds if at least 50 ms have elapsed, or a `BaselineNotReady`
+  // reason otherwise.
+  expected<ReadyBaseline, BaselineNotReady> EvaluateBaselineLocked(
+      ProcessorId processor,
+      const TSCSample* new_sample) EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    auto it = baselines_.find(processor);
+    if (it == baselines_.end()) {
+      if (new_sample) {
+        baselines_.emplace(processor, *new_sample);
+      }
+      return unexpected(BaselineNotReady::kReset);
+    }
+
+    const int64_t qpc_now =
+        new_sample ? new_sample->perf_counter : ReadQPC(test_clock_);
+    // Ignore bogus negative QPC readings (observed in the wild on buggy
+    // hardware/firmware) rather than discarding valid baselines or causing
+    // signed subtraction overflow.
+    if (qpc_now < 0) {
+      return unexpected(BaselineNotReady::kWait);
+    }
+
+    if (qpc_now < it->second.perf_counter) {
+      // QPC went backwards; clear or replace this processor's baseline.
+      if (new_sample) {
+        it->second = *new_sample;
+      } else {
+        baselines_.erase(it);
+      }
+      return unexpected(BaselineNotReady::kReset);
+    }
+
+    const double elapsed_seconds =
+        static_cast<double>(qpc_now - it->second.perf_counter) /
+        static_cast<double>(perf_counter_frequency_);
+    if (elapsed_seconds < kMinimumEvaluationPeriodSeconds) {
+      return unexpected(BaselineNotReady::kWait);
+    }
+
+    return ReadyBaseline{
+        .elapsed_seconds = elapsed_seconds,
+        .it = it,
+    };
+  }
+
+  // Records `sample` as the baseline for its logical processor if none exists;
+  // otherwise compares it against that processor's baseline. Resets the
+  // baseline and returns 0.0 if QPC/TSC fails to advance or yields a
+  // non-positive/non-finite rate, returns 0.0 if fewer than 50 ms have elapsed,
+  // and caches the calibrated rate (clearing `baselines_`) once valid.
+  double RecordSampleLocked(const TSCSample& sample)
+      EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    const expected<ReadyBaseline, BaselineNotReady> check =
+        EvaluateBaselineLocked(sample.processor, &sample);
+    if (!check.has_value()) {
+      return 0.0;
+    }
+
+    const ReadyBaseline& baseline = *check;
+    if (sample.tsc <= baseline.it->second.tsc) {
+      // TSC did not advance or went backwards (e.g., after suspend/resume or VM
+      // migration); reset this processor's baseline instead of underflowing.
+      baseline.it->second = sample;
+      return 0.0;
+    }
+
+    const uint64_t tsc_ticks = sample.tsc - baseline.it->second.tsc;
+    const double rate =
+        static_cast<double>(tsc_ticks) / baseline.elapsed_seconds;
+    if (!(rate > 0.0) || !std::isfinite(rate)) {
+      baseline.it->second = sample;
+      return 0.0;
+    }
+
+    // Relaxed ordering suffices: serialized under `lock_` for locked readers,
+    // and lock-free readers return this standalone scalar without reading any
+    // other state (such as `baselines_`).
+    tsc_ticks_per_second_.store(rate, std::memory_order_relaxed);
+    baselines_ = {};
+    return rate;
+  }
+
+  // Cached frequency in ticks/s (0.0 until calibrated). All writes happen under
+  // `lock_`; lock-free reads only consume this standalone value, so all
+  // accesses use `memory_order_relaxed`.
+  std::atomic<double> tsc_ticks_per_second_{0.0};
+  Lock lock_;
+  int64_t perf_counter_frequency_ GUARDED_BY(lock_) = 0;
+  // Typically holds only a handful of entries (at most one per logical
+  // processor touched during the one-time >= 50 ms calibration window) and is
+  // cleared once calibrated. `flat_map` avoids SwissTable code-size and
+  // hashing overhead while keeping storage compact and cache-friendly.
+  flat_map<ProcessorId, TSCSample> baselines_ GUARDED_BY(lock_);
+  raw_ptr<TSCCalibrationClock> test_clock_ GUARDED_BY(lock_) = nullptr;
+};
+
+}  // namespace
+
 bool HasConstantRateTSC() {
   static bool is_supported = CPU().has_non_stop_time_stamp_counter();
   return is_supported;
@@ -934,61 +1124,22 @@ bool HasConstantRateTSC() {
 
 double TSCTicksPerSecond() {
   DCHECK(HasConstantRateTSC());
-  // The value returned by QueryPerformanceFrequency() cannot be used as the TSC
-  // frequency, because there is no guarantee that the TSC frequency is equal to
-  // the performance counter frequency.
-  // The TSC frequency is cached in a static variable because it takes some time
-  // to compute it.
-  static double tsc_ticks_per_second = 0;
-  if (tsc_ticks_per_second != 0) {
-    return tsc_ticks_per_second;
-  }
+  return TSCCalibrator::GetInstance().GetTicksPerSecond();
+}
 
-  // Increase the thread priority to reduces the chances of having a context
-  // switch during a reading of the TSC and the performance counter.
-  const int previous_priority = ::GetThreadPriority(::GetCurrentThread());
-  ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+ScopedTSCCalibrationClockForTesting::
+    ScopedTSCCalibrationClockForTesting(  // IN-TEST
+        TSCCalibrationClock& clock) {
+  TSCCalibrator::GetInstance().InstallTestClock(clock, previous_rate_,
+                                                previous_qpf_);
+}
 
-  // The first time that this function is called, make an initial reading of the
-  // TSC and the performance counter.
-
-  static const uint64_t tsc_initial = __rdtsc();
-  static const int64_t perf_counter_initial = QPCNowRaw();
-  static const int64_t perf_counter_frequency = QPFRaw();
-
-  // Make a another reading of the TSC and the performance counter every time
-  // that this function is called.
-  const uint64_t tsc_now = __rdtsc();
-  const int64_t perf_counter_now = QPCNowRaw();
-
-  // Reset the thread priority.
-  ::SetThreadPriority(::GetCurrentThread(), previous_priority);
-
-  // Make sure that at least 50 ms elapsed between the 2 readings. The first
-  // time that this function is called, we don't expect this to be the case.
-  // Note: The longer the elapsed time between the 2 readings is, the more
-  //   accurate the computed TSC frequency will be. The 50 ms value was
-  //   chosen because local benchmarks show that it allows us to get a
-  //   stddev of less than 1 tick/us between multiple runs.
-  DCHECK_GE(perf_counter_now, perf_counter_initial);
-  const int64_t perf_counter_ticks = perf_counter_now - perf_counter_initial;
-  const double elapsed_time_seconds =
-      perf_counter_ticks / static_cast<double>(perf_counter_frequency);
-
-  constexpr double kMinimumEvaluationPeriodSeconds = 0.05;
-  if (elapsed_time_seconds < kMinimumEvaluationPeriodSeconds) {
-    return 0;
-  }
-
-  // Compute the frequency of the TSC.
-  DCHECK_GE(tsc_now, tsc_initial);
-  const uint64_t tsc_ticks = tsc_now - tsc_initial;
-  tsc_ticks_per_second = tsc_ticks / elapsed_time_seconds;
-
-  return tsc_ticks_per_second;
+ScopedTSCCalibrationClockForTesting::~ScopedTSCCalibrationClockForTesting() {
+  TSCCalibrator::GetInstance().UninstallTestClock(previous_rate_,
+                                                  previous_qpf_);
 }
 
 }  // namespace time_internal
-#endif  // defined(ARCH_CPU_ARM64)
+#endif  // !defined(ARCH_CPU_ARM64)
 
 }  // namespace base

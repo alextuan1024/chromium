@@ -57,11 +57,14 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowBuild;
+import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.ContextUtils;
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.UserDataHost;
 import org.chromium.base.supplier.ObservableSuppliers;
+import org.chromium.base.supplier.OneshotSupplier;
+import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
@@ -69,6 +72,7 @@ import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.blink.mojom.ViewportFit;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
@@ -89,6 +93,15 @@ import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeUtils.Ineligibility
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeUtils.SupportedConfigurationSwitch;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeUtils.TopScalpPageLoadState;
 import org.chromium.chrome.browser.ui.native_page.NativePage;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.AnchorSide;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.HeightType;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.SideUiSpecs;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.SideUiSpecs.SideUiSize;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.UiUpdateRequest;
+import org.chromium.chrome.browser.ui.side_ui.SideUiCoordinator.UiUpdateRequest.UpdateReason;
+import org.chromium.chrome.browser.ui.side_ui.SideUiObserver;
+import org.chromium.chrome.browser.ui.side_ui.SideUiStateProvider;
+import org.chromium.components.browser_ui.display_cutout.DisplayCutoutController;
 import org.chromium.content_public.browser.WebContentsObserver;
 import org.chromium.content_public.browser.test.mock.MockWebContents;
 import org.chromium.ui.base.DeviceFormFactor;
@@ -103,6 +116,8 @@ import org.chromium.ui.insets.InsetObserver.WindowInsetsConsumer;
 import org.chromium.ui.insets.InsetObserver.WindowInsetsConsumer.InsetConsumerSource;
 import org.chromium.url.GURL;
 import org.chromium.url.JUnitTestGURLs;
+
+import java.util.Map;
 
 /**
  * Tests the EdgeToEdgeController code. Ideally this would include {@link EdgeToEdgeController},
@@ -135,6 +150,8 @@ public class EdgeToEdgeControllerTest {
             ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET + ":enable_top_edge_to_edge/false";
     private static final String EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E =
             ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET + ":enable_top_edge_to_edge/true";
+    private static final Insets SIDE_DISPLAY_CUTOUT = Insets.of(40, 0, 50, 0);
+    private static final int SIDE_UI_WIDTH = 300;
 
     private static final WindowInsetsCompat SYSTEM_BARS_WINDOW_INSETS =
             new WindowInsetsCompat.Builder()
@@ -270,6 +287,10 @@ public class EdgeToEdgeControllerTest {
     @Mock private LayoutManager mLayoutManager;
     @Mock private FullscreenManager mFullscreenManager;
     @Mock private TopInsetProvider.Observer mTopInsetObserver;
+    @Mock private SideUiStateProvider mSideUiStateProvider;
+    @Mock private DisplayCutoutController.Delegate mDisplayCutoutDelegate;
+
+    @Captor private ArgumentCaptor<SideUiObserver> mSideUiObserverCaptor;
 
     private final View mView = new View(ContextUtils.getApplicationContext());
 
@@ -315,7 +336,8 @@ public class EdgeToEdgeControllerTest {
                         mEdgeToEdgeManager,
                         mBrowserControlsStateProvider,
                         mLayoutManagerSupplier,
-                        mFullscreenManager);
+                        mFullscreenManager,
+                        /* sideUiStateProviderSupplier= */ null);
         verify(mEdgeToEdgeStateProvider, times(1)).acquireEdgeToEdgeToken();
         verify(mInsetObserver, times(1))
                 .addInsetsConsumer(any(), eq(InsetConsumerSource.EDGE_TO_EDGE_CONTROLLER_IMPL));
@@ -508,7 +530,8 @@ public class EdgeToEdgeControllerTest {
                                 mEdgeToEdgeManager,
                                 mBrowserControlsStateProvider,
                                 mLayoutManagerSupplier,
-                                mFullscreenManager);
+                                mFullscreenManager,
+                                /* sideUiStateProviderSupplier= */ null);
         assertNotNull(liveController);
         liveController.setIsOptedIntoBottomEdgeToEdgeForTesting(true);
         liveController.setIsDrawingToBottomEdgeForTesting(true);
@@ -780,16 +803,26 @@ public class EdgeToEdgeControllerTest {
 
     @Test
     @Config(qualifiers = "sw600dp")
-    @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TABLET)
     public void testShouldShowBottomChinByDefaultOnTablet() {
-        DisplayUtil.setCurrentSmallestScreenWidthForTesting(600);
         assertTrue(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
-        assertFalse(EdgeToEdgeUtils.shouldShowBottomChinByDefaultOnTablet(mActivity));
 
-        ChromeFeatureList.sEdgeToEdgeTabletInvisibleBottomChinMinWidth.setForTesting(800);
+        DisplayUtil.setCurrentSmallestScreenWidthForTesting(600);
         assertTrue(EdgeToEdgeUtils.shouldShowBottomChinByDefaultOnTablet(mActivity));
 
-        ChromeFeatureList.sEdgeToEdgeTabletInvisibleBottomChinMinWidth.setForTesting(600);
+        DisplayUtil.setCurrentSmallestScreenWidthForTesting(768);
+        assertFalse(EdgeToEdgeUtils.shouldShowBottomChinByDefaultOnTablet(mActivity));
+
+        DisplayUtil.setCurrentSmallestScreenWidthForTesting(800);
+        assertFalse(EdgeToEdgeUtils.shouldShowBottomChinByDefaultOnTablet(mActivity));
+    }
+
+    @Test
+    @Config(qualifiers = "sw600dp")
+    @DisableFeatures(ChromeFeatureList.SHOW_BOTTOM_CHIN_ON_SMALL_TABLETS)
+    public void testShouldShowBottomChinByDefaultOnTablet_featureDisabled() {
+        assertTrue(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
+
+        DisplayUtil.setCurrentSmallestScreenWidthForTesting(600);
         assertFalse(EdgeToEdgeUtils.shouldShowBottomChinByDefaultOnTablet(mActivity));
     }
 
@@ -1118,7 +1151,8 @@ public class EdgeToEdgeControllerTest {
                         mEdgeToEdgeManager,
                         mBrowserControlsStateProvider,
                         mLayoutManagerSupplier,
-                        mFullscreenManager);
+                        mFullscreenManager,
+                        /* sideUiStateProviderSupplier= */ null);
         // The controller pads the root view itself when edge-to-edge everywhere is disabled.
         verify(mOsWrapper, times(1))
                 .setPadding(
@@ -1267,6 +1301,7 @@ public class EdgeToEdgeControllerTest {
     @Test
     @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_MONITOR_CONFIGURATIONS)
     public void handleWindowInsets_useTappableElementForBackupInsets() {
+        EdgeToEdgeUtils.setHas3ButtonNavBarForTesting(null);
         TestChangeObserver changeObserver = new TestChangeObserver();
         mEdgeToEdgeControllerImpl.registerObserver(changeObserver);
 
@@ -1784,7 +1819,7 @@ public class EdgeToEdgeControllerTest {
 
     @Test
     @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET)
-    public void testOnApplyWindowInsets_Top_TabSwitcher_ReturnEarly() {
+    public void testOnApplyWindowInsets_Top_TabSwitcher_NotifiesObservers() {
         clearInvocations(mTopInsetObserver);
 
         when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.HUB);
@@ -1793,9 +1828,9 @@ public class EdgeToEdgeControllerTest {
         mEdgeToEdgeControllerImpl.handleWindowInsets(mView, SYSTEM_BARS_WINDOW_INSETS);
 
         assertFalse(mEdgeToEdgeControllerImpl.isDrawingToTopEdge());
-        // Verify that notifyObservers() is NOT called when the tab switcher is showing with null
-        // tab.
-        verify(mTopInsetObserver, never()).onToEdgeChange(anyInt(), anyBoolean(), anyInt());
+        // Verify that notifyTopInsetObservers() notifies observers in the Hub even with a null tab
+        // so the toolbar can clear stale NTP top padding when entering the Hub.
+        verify(mTopInsetObserver).onToEdgeChange(eq(TOP_INSET), eq(false), eq(LayoutType.HUB));
     }
 
     @Test
@@ -2576,6 +2611,242 @@ public class EdgeToEdgeControllerTest {
         verify(mInsetObserver).retriggerOnApplyWindowInsets();
     }
 
+    private Tab createCustomNtpTab() {
+        Tab tab =
+                createMockTab(
+                        JUnitTestGURLs.NTP_URL,
+                        /* isNativePage= */ true,
+                        /* supportsTopEdgeToEdge= */ true);
+        when(tab.getNativePage().supportsEdgeToEdgeOnBottom()).thenReturn(true);
+        return tab;
+    }
+
+    private void showHub() {
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.HUB);
+        mEdgeToEdgeControllerImpl.onStartedShowing(LayoutType.HUB);
+        mEdgeToEdgeControllerImpl.onFinishedShowing(LayoutType.HUB);
+    }
+
+    private EdgeToEdgeControllerImpl createControllerWithLayoutManagerSupplier(
+            SettableMonotonicObservableSupplier<LayoutManager> layoutManagerSupplier) {
+        return new EdgeToEdgeControllerImpl(
+                mActivity,
+                mWindowAndroid,
+                mTabProvider,
+                mOsWrapper,
+                mEdgeToEdgeManager,
+                mBrowserControlsStateProvider,
+                layoutManagerSupplier,
+                mFullscreenManager,
+                /* sideUiStateProviderSupplier= */ null);
+    }
+
+    private void assertTopEdgeState(boolean isDrawingToTopEdge, MockPadAdjuster padAdjuster) {
+        assertEquals(isDrawingToTopEdge, mEdgeToEdgeControllerImpl.isDrawingToTopEdge());
+        assertEquals(
+                isDrawingToTopEdge, mEdgeToEdgeControllerImpl.tabShouldDrawFullTopEdgeToEdge());
+        padAdjuster.checkInsets(
+                /* expectedTop= */ isDrawingToTopEdge ? TOP_INSET : 0,
+                /* expectedBottom= */ BOTTOM_INSET);
+        assertEquals(
+                isDrawingToTopEdge ? 0 : TOP_INSET,
+                mEdgeToEdgeControllerImpl.getAppliedContentViewPaddingForTesting().top);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_REFACTOR_ONLY)
+    public void testTopInset_HubToNtpTransition_defersTopEdgeUntilHubHidden() {
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+        showHub();
+
+        Tab customNtpTab = createCustomNtpTab();
+        clearInvocations(mInsetObserver, mTopInsetObserver);
+
+        // Switching to customized NTP while Hub is showing defers top edge-to-edge.
+        mTabProvider.set(customNtpTab);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+
+        // Mid-animation inset dispatches also leave status bars unconsumed.
+        WindowInsetsCompat midResult =
+                mEdgeToEdgeControllerImpl.handleWindowInsets(mView, SYSTEM_BARS_WINDOW_INSETS);
+        assertEquals(TOP_INSET, midResult.getInsets(WindowInsetsCompat.Type.statusBars()).top);
+
+        // Finishing Hub hide clears Hub state and applies top edge-to-edge atomically.
+        clearInvocations(mInsetObserver, mTopInsetObserver);
+        mEdgeToEdgeControllerImpl.onFinishedHiding(LayoutType.HUB);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+        verify(mTopInsetObserver, atLeastOnce()).onToEdgeChange(eq(TOP_INSET), eq(true), anyInt());
+        assertEquals(
+                Insets.NONE,
+                mEdgeToEdgeControllerImpl
+                        .handleWindowInsets(mView, SYSTEM_BARS_WINDOW_INSETS)
+                        .getInsets(WindowInsetsCompat.Type.statusBars()));
+
+        // Subsequent tab switches before onFinishedShowing(BROWSING) update top edge immediately.
+        Tab webTab =
+                createMockTab(
+                        JUnitTestGURLs.URL_1,
+                        /* isNativePage= */ false,
+                        /* supportsTopEdgeToEdge= */ false);
+        mTabProvider.set(webTab);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+        mTabProvider.set(customNtpTab);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_REFACTOR_ONLY)
+    public void testTopInset_NtpToHubTransition_suppressesOnStartedShowingAndInterruptedShrink() {
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.BROWSING);
+        Tab customNtpTab = createCustomNtpTab();
+        mTabProvider.set(customNtpTab);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+
+        // Entering Hub suppresses top edge-to-edge on onStartedShowing before tab clears to null.
+        clearInvocations(mInsetObserver, mTopInsetObserver);
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.HUB);
+        mEdgeToEdgeControllerImpl.onStartedShowing(LayoutType.HUB);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        verify(mTopInsetObserver, atLeastOnce())
+                .onToEdgeChange(eq(TOP_INSET), eq(false), eq(LayoutType.HUB));
+
+        // Clearing active tab to null and immediately re-selecting NTP (interrupted shrink before
+        // onFinishedShowing(HUB)) must neither retrigger nor prematurely re-enable top E2E.
+        clearInvocations(mInsetObserver);
+        mTabProvider.set(null);
+        mTabProvider.set(customNtpTab);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+
+        // Finishing Hub hide restores top edge-to-edge.
+        mEdgeToEdgeControllerImpl.onFinishedHiding(LayoutType.HUB);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_REFACTOR_ONLY)
+    public void testTopInset_HubStartedShowingBrowsing_activatesTopEdgeWithoutFinishedHiding() {
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+        showHub();
+        mTabProvider.set(createCustomNtpTab());
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+
+        clearInvocations(mInsetObserver, mTopInsetObserver);
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.BROWSING);
+        mEdgeToEdgeControllerImpl.onStartedShowing(LayoutType.BROWSING);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+        verify(mTopInsetObserver, atLeastOnce())
+                .onToEdgeChange(eq(TOP_INSET), eq(true), eq(LayoutType.BROWSING));
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_REFACTOR_ONLY)
+    public void testTopInset_ConstructorInitializedInHub_suppressesTopEdgeAndIgnoresDuplicate() {
+        mEdgeToEdgeControllerImpl.destroy();
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.HUB);
+        SettableMonotonicObservableSupplier<LayoutManager> hubLayoutManagerSupplier =
+                ObservableSuppliers.createMonotonic();
+        hubLayoutManagerSupplier.set(mLayoutManager);
+        clearInvocations(mLayoutManager, mInsetObserver);
+
+        mEdgeToEdgeControllerImpl =
+                createControllerWithLayoutManagerSupplier(hubLayoutManagerSupplier);
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+
+        clearInvocations(mInsetObserver);
+        mTabProvider.set(createCustomNtpTab());
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+
+        // Exiting Hub before the posted supplier callback runs must not double-register the
+        // observer or re-set Hub suppression when the looper drains.
+        mEdgeToEdgeControllerImpl.onFinishedHiding(LayoutType.HUB);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+        ShadowLooper.idleMainLooper();
+        verify(mLayoutManager, times(1)).addObserver(mEdgeToEdgeControllerImpl);
+        mEdgeToEdgeControllerImpl.handleWindowInsets(mView, SYSTEM_BARS_WINDOW_INSETS);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_REFACTOR_ONLY)
+    public void testTopInset_DelayedLayoutManagerInHub_suppressesTopEdgeUntilHubHidden() {
+        mEdgeToEdgeControllerImpl.destroy();
+        SettableMonotonicObservableSupplier<LayoutManager> delayedLayoutManagerSupplier =
+                ObservableSuppliers.createMonotonic();
+        mEdgeToEdgeControllerImpl =
+                createControllerWithLayoutManagerSupplier(delayedLayoutManagerSupplier);
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+
+        mTabProvider.set(createCustomNtpTab());
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+
+        // Delivering a LayoutManager already in HUB suppresses top edge-to-edge immediately.
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.HUB);
+        clearInvocations(mInsetObserver);
+        delayedLayoutManagerSupplier.set(mLayoutManager);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        assertTopEdgeState(/* isDrawingToTopEdge= */ false, hubPadAdjuster);
+
+        mEdgeToEdgeControllerImpl.onFinishedHiding(LayoutType.HUB);
+        assertTopEdgeState(/* isDrawingToTopEdge= */ true, hubPadAdjuster);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testTopInset_HubShowing_topEdgeToEdge_updatesPadAdjustersAndDefersFullTopEdge() {
+        MockPadAdjuster hubPadAdjuster = new MockPadAdjuster();
+        mEdgeToEdgeControllerImpl.registerAdjuster(hubPadAdjuster);
+        mTabProvider.set(null);
+        showHub();
+        hubPadAdjuster.checkInsets(
+                /* expectedTop= */ TOP_INSET, /* expectedBottom= */ BOTTOM_INSET);
+
+        // Inset changes while Hub has a null active tab still update pad adjusters.
+        WindowInsetsCompat landscapeInsets =
+                new WindowInsetsCompat.Builder()
+                        .setInsets(
+                                WindowInsetsCompat.Type.statusBars(),
+                                Insets.of(0, TOP_INSET_LANDSCAPE, 0, 0))
+                        .setInsets(
+                                WindowInsetsCompat.Type.navigationBars(),
+                                Insets.of(0, 0, 0, BOTTOM_INSET_LANDSCAPE))
+                        .setInsets(WindowInsetsCompat.Type.systemBars(), SYSTEM_INSETS_LANDSCAPE)
+                        .build();
+        WindowInsetsCompat hubResult =
+                mEdgeToEdgeControllerImpl.handleWindowInsets(mView, landscapeInsets);
+        assertEquals(Insets.NONE, hubResult.getInsets(WindowInsetsCompat.Type.statusBars()));
+        hubPadAdjuster.checkInsets(
+                /* expectedTop= */ TOP_INSET_LANDSCAPE,
+                /* expectedBottom= */ BOTTOM_INSET_LANDSCAPE);
+
+        // Switching to a customized NTP in Hub defers full top edge-to-edge until Hub finishes
+        // hiding.
+        clearInvocations(mInsetObserver);
+        mTabProvider.set(createCustomNtpTab());
+        assertFalse(mEdgeToEdgeControllerImpl.isDrawingToTopEdge());
+        assertFalse(mEdgeToEdgeControllerImpl.tabShouldDrawFullTopEdgeToEdge());
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+
+        clearInvocations(mChangeObserver, mInsetObserver);
+        mEdgeToEdgeControllerImpl.onFinishedHiding(LayoutType.HUB);
+        verify(mInsetObserver).retriggerOnApplyWindowInsets();
+        assertTrue(mEdgeToEdgeControllerImpl.isDrawingToTopEdge());
+        assertTrue(mEdgeToEdgeControllerImpl.tabShouldDrawFullTopEdgeToEdge());
+        verify(mChangeObserver, atLeastOnce()).onToEdgeChange(anyInt(), anyBoolean(), anyBoolean());
+    }
+
     @Test
     @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET)
     public void testOnBackgroundChanged_fromInitialization() {
@@ -2611,7 +2882,7 @@ public class EdgeToEdgeControllerTest {
         NtpBackgroundDataCustomizedColor dataColor =
                 new NtpBackgroundDataCustomizedColor(
                         PlatformType.ANDROID,
-                        new NtpThemeColorFromHexInfo(mActivity, Color.RED, Color.TRANSPARENT));
+                        new NtpThemeColorFromHexInfo(Color.RED, Color.TRANSPARENT));
 
         NtpCustomizationConfigManager configManager = NtpCustomizationConfigManager.getInstance();
         configManager.setNtpBackgroundDataForTesting(dataColor);
@@ -2969,7 +3240,8 @@ public class EdgeToEdgeControllerTest {
                 mEdgeToEdgeManager,
                 mBrowserControlsStateProvider,
                 mLayoutManagerSupplier,
-                mFullscreenManager);
+                mFullscreenManager,
+                /* sideUiStateProviderSupplier= */ null);
         verify(mInsetObserver, atLeastOnce()).retriggerOnApplyWindowInsets();
     }
 
@@ -3399,6 +3671,283 @@ public class EdgeToEdgeControllerTest {
 
     @Test
     @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_PreservedWhileSideUiReservesWidth() {
+        recreateControllerWithSideUiProvider(SIDE_UI_WIDTH);
+
+        assertTrue(mEdgeToEdgeControllerImpl.isDrawingToTopEdge());
+        assertLeftInsetForSafeArea(0);
+        assertRightInsetForSafeArea(0);
+        assertSideDisplayCutoutConsumed(false);
+
+        // The posted onAvailable() callback does not add the observer a second time.
+        ShadowLooper.idleMainLooper();
+        verify(mSideUiStateProvider).addObserver(any());
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_SideUiOpen_StopsConsumingOnStarted() {
+        SideUiObserver sideUiObserver = recreateControllerWithSideUiProvider(/* sideUiWidth= */ 0);
+        assertSideDisplayCutoutConsumed(true);
+
+        // The pillarbox comes back before the SideUI slides in.
+        UiUpdateRequest request = UiUpdateRequest.getRequestForTesting(false);
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeStarted(createSideUiSpecs(SIDE_UI_WIDTH), request);
+        verify(mInsetObserver, times(1)).retriggerOnApplyWindowInsets();
+        assertLeftInsetForSafeArea(0);
+        assertRightInsetForSafeArea(0);
+        assertSideDisplayCutoutConsumed(false);
+
+        // Completing the change does not retrigger again.
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeCompleted(createSideUiSpecs(SIDE_UI_WIDTH), request);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+        assertSideDisplayCutoutConsumed(false);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_SideUiClose_ResumesOnCompleted() {
+        SideUiObserver sideUiObserver = recreateControllerWithSideUiProvider(SIDE_UI_WIDTH);
+        assertSideDisplayCutoutConsumed(false);
+
+        // The closing SideUI is still on screen, so the pillarbox stays.
+        UiUpdateRequest request = UiUpdateRequest.getRequestForTesting(false);
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeStarted(createSideUiSpecs(/* rightWidth= */ 0), request);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+        verify(mInsetObserver, never()).updateSafeAreaInsetsForEdgeToEdge(any());
+        assertSideDisplayCutoutConsumed(false);
+
+        // The pillarbox goes away after the SideUI is gone.
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeCompleted(
+                createSideUiSpecs(/* rightWidth= */ 0), request);
+        verify(mInsetObserver, times(1)).retriggerOnApplyWindowInsets();
+        assertLeftInsetForSafeArea(SIDE_DISPLAY_CUTOUT.left);
+        assertRightInsetForSafeArea(SIDE_DISPLAY_CUTOUT.right);
+        assertSideDisplayCutoutConsumed(true);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_PreservedWhileLeftSideUiReservesWidth() {
+        // Today only Vertical Tabs anchors left, and it is tablet-only. This test guards the
+        // any-side contract.
+        recreateControllerWithSideUiProvider(/* leftWidth= */ SIDE_UI_WIDTH, /* rightWidth= */ 0);
+
+        assertLeftInsetForSafeArea(0);
+        assertRightInsetForSafeArea(0);
+        assertSideDisplayCutoutConsumed(false);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_SideUiClose_PreservedWhileOtherSideReservesWidth() {
+        SideUiObserver sideUiObserver =
+                recreateControllerWithSideUiProvider(
+                        /* leftWidth= */ SIDE_UI_WIDTH, /* rightWidth= */ SIDE_UI_WIDTH);
+        assertSideDisplayCutoutConsumed(false);
+
+        // The right SideUI closes, but the left SideUI still reserves width.
+        UiUpdateRequest request = UiUpdateRequest.getRequestForTesting(false);
+        SideUiSpecs leftOnlySpecs =
+                createSideUiSpecs(/* leftWidth= */ SIDE_UI_WIDTH, /* rightWidth= */ 0);
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeStarted(leftOnlySpecs, request);
+        sideUiObserver.onSideUiSpecsChangeCompleted(leftOnlySpecs, request);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+        verify(mInsetObserver, never()).updateSafeAreaInsetsForEdgeToEdge(any());
+        assertSideDisplayCutoutConsumed(false);
+
+        // The pillarbox goes away after both SideUIs are gone.
+        SideUiSpecs noSideUiSpecs = createSideUiSpecs(/* leftWidth= */ 0, /* rightWidth= */ 0);
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeStarted(noSideUiSpecs, request);
+        sideUiObserver.onSideUiSpecsChangeCompleted(noSideUiSpecs, request);
+        verify(mInsetObserver, times(1)).retriggerOnApplyWindowInsets();
+        assertLeftInsetForSafeArea(SIDE_DISPLAY_CUTOUT.left);
+        assertRightInsetForSafeArea(SIDE_DISPLAY_CUTOUT.right);
+        assertSideDisplayCutoutConsumed(true);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_SideUiResize_NoRetriggerWhenUnchanged() {
+        SideUiObserver sideUiObserver = recreateControllerWithSideUiProvider(SIDE_UI_WIDTH);
+
+        UiUpdateRequest liveRequest =
+                UiUpdateRequest.getRequestForTesting(false, UpdateReason.RESIZE_LIVE);
+        UiUpdateRequest committedRequest =
+                UiUpdateRequest.getRequestForTesting(false, UpdateReason.RESIZE_COMMITTED);
+        SideUiSpecs liveSpecs = createSideUiSpecs(SIDE_UI_WIDTH + 50);
+        SideUiSpecs committedSpecs = createSideUiSpecs(SIDE_UI_WIDTH + 100);
+        clearInvocations(mInsetObserver);
+        sideUiObserver.onSideUiSpecsChangeStarted(liveSpecs, liveRequest);
+        sideUiObserver.onSideUiSpecsChangeCompleted(liveSpecs, liveRequest);
+        sideUiObserver.onSideUiSpecsChangeStarted(committedSpecs, committedRequest);
+        sideUiObserver.onSideUiSpecsChangeCompleted(committedSpecs, committedRequest);
+        verify(mInsetObserver, never()).retriggerOnApplyWindowInsets();
+        verify(mInsetObserver, never()).updateSafeAreaInsetsForEdgeToEdge(any());
+        assertSideDisplayCutoutConsumed(false);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_SideUiProviderArrivesLate() {
+        OneshotSupplierImpl<SideUiStateProvider> sideUiStateProviderSupplier =
+                new OneshotSupplierImpl<>();
+        recreateControllerForSideUi(sideUiStateProviderSupplier);
+        assertSideDisplayCutoutConsumed(true);
+
+        when(mSideUiStateProvider.getCurrentSideUiSpecs())
+                .thenReturn(createSideUiSpecs(SIDE_UI_WIDTH));
+        clearInvocations(mInsetObserver);
+        sideUiStateProviderSupplier.set(mSideUiStateProvider);
+        ShadowLooper.idleMainLooper();
+
+        verify(mSideUiStateProvider).addObserver(any());
+        verify(mInsetObserver, times(1)).retriggerOnApplyWindowInsets();
+        assertLeftInsetForSafeArea(0);
+        assertRightInsetForSafeArea(0);
+        assertSideDisplayCutoutConsumed(false);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testSideDisplayCutout_NullSideUiSupplier() {
+        recreateControllerForSideUi(/* sideUiStateProviderSupplier= */ null);
+
+        assertLeftInsetForSafeArea(SIDE_DISPLAY_CUTOUT.left);
+        assertRightInsetForSafeArea(SIDE_DISPLAY_CUTOUT.right);
+        assertSideDisplayCutoutConsumed(true);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testDestroy_RemovesSideUiObserver() {
+        SideUiObserver sideUiObserver = recreateControllerWithSideUiProvider(/* sideUiWidth= */ 0);
+
+        mEdgeToEdgeControllerImpl.destroy();
+        mEdgeToEdgeControllerImpl = null;
+        verify(mSideUiStateProvider).removeObserver(sideUiObserver);
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
+    public void testDestroy_IgnoresLateSideUiProvider() {
+        OneshotSupplierImpl<SideUiStateProvider> sideUiStateProviderSupplier =
+                new OneshotSupplierImpl<>();
+        recreateControllerForSideUi(sideUiStateProviderSupplier);
+
+        mEdgeToEdgeControllerImpl.destroy();
+        mEdgeToEdgeControllerImpl = null;
+        sideUiStateProviderSupplier.set(mSideUiStateProvider);
+        ShadowLooper.idleMainLooper();
+        verify(mSideUiStateProvider, never()).addObserver(any());
+    }
+
+    /** Returns specs with no SideUI on the left and a SideUI of {@code rightWidth} on the right. */
+    private static SideUiSpecs createSideUiSpecs(int rightWidth) {
+        return createSideUiSpecs(/* leftWidth= */ 0, rightWidth);
+    }
+
+    /**
+     * Returns specs with a left SideUI of {@code leftWidth} and a right SideUI of {@code
+     * rightWidth}. A width of 0 means that no SideUI shows on that side.
+     */
+    private static SideUiSpecs createSideUiSpecs(int leftWidth, int rightWidth) {
+        return new SideUiSpecs(
+                Map.of(
+                        AnchorSide.LEFT,
+                        createSideUiSize(leftWidth),
+                        AnchorSide.RIGHT,
+                        createSideUiSize(rightWidth)));
+    }
+
+    private static SideUiSize createSideUiSize(int width) {
+        return new SideUiSize(width, width > 0 ? HeightType.TOOLBAR : HeightType.NOT_APPLICABLE);
+    }
+
+    private static WindowInsetsCompat createInsetsWithSideDisplayCutout() {
+        return new WindowInsetsCompat.Builder(SYSTEM_BARS_WINDOW_INSETS)
+                .setInsets(WindowInsetsCompat.Type.displayCutout(), SIDE_DISPLAY_CUTOUT)
+                .build();
+    }
+
+    /**
+     * Recreates the controller with {@code sideUiStateProviderSupplier}. The window has {@link
+     * #SIDE_DISPLAY_CUTOUT}, and the current tab is a web page with viewport-fit=cover.
+     */
+    private void recreateControllerForSideUi(
+            @Nullable OneshotSupplier<SideUiStateProvider> sideUiStateProviderSupplier) {
+        WindowInsetsCompat insetsWithSideCutout = createInsetsWithSideDisplayCutout();
+        doAnswer(
+                        (inv) -> {
+                            mWindowInsetsListenerCaptor
+                                    .getValue()
+                                    .onApplyWindowInsets(mView, insetsWithSideCutout);
+                            return null;
+                        })
+                .when(mInsetObserver)
+                .retriggerOnApplyWindowInsets();
+        when(mLayoutManager.getActiveLayoutType()).thenReturn(LayoutType.BROWSING);
+        when(mTab.isNativePage()).thenReturn(false);
+
+        mEdgeToEdgeControllerImpl.destroy();
+        mEdgeToEdgeControllerImpl =
+                new EdgeToEdgeControllerImpl(
+                        mActivity,
+                        mWindowAndroid,
+                        mTabProvider,
+                        mOsWrapper,
+                        mEdgeToEdgeManager,
+                        mBrowserControlsStateProvider,
+                        mLayoutManagerSupplier,
+                        mFullscreenManager,
+                        sideUiStateProviderSupplier);
+        mTabProvider.set(mTab);
+        mEdgeToEdgeControllerImpl.getWebContentsObserver().viewportFitChanged(ViewportFit.COVER);
+    }
+
+    /**
+     * Recreates the controller with a {@link SideUiStateProvider} that is available at creation and
+     * has a SideUI of {@code sideUiWidth} on the right. Returns the observer that the controller
+     * added.
+     */
+    private SideUiObserver recreateControllerWithSideUiProvider(int sideUiWidth) {
+        return recreateControllerWithSideUiProvider(/* leftWidth= */ 0, sideUiWidth);
+    }
+
+    /**
+     * Recreates the controller with a {@link SideUiStateProvider} that is available at creation and
+     * has a left SideUI of {@code leftWidth} and a right SideUI of {@code rightWidth}. Returns the
+     * observer that the controller added.
+     */
+    private SideUiObserver recreateControllerWithSideUiProvider(int leftWidth, int rightWidth) {
+        when(mSideUiStateProvider.getCurrentSideUiSpecs())
+                .thenReturn(createSideUiSpecs(leftWidth, rightWidth));
+        OneshotSupplierImpl<SideUiStateProvider> sideUiStateProviderSupplier =
+                new OneshotSupplierImpl<>();
+        sideUiStateProviderSupplier.set(mSideUiStateProvider);
+        recreateControllerForSideUi(sideUiStateProviderSupplier);
+        verify(mSideUiStateProvider).addObserver(mSideUiObserverCaptor.capture());
+        return mSideUiObserverCaptor.getValue();
+    }
+
+    /** Checks whether the controller consumes the left and right display cutout. */
+    private void assertSideDisplayCutoutConsumed(boolean consumed) {
+        WindowInsetsCompat result =
+                mEdgeToEdgeControllerImpl.handleWindowInsets(
+                        mView, createInsetsWithSideDisplayCutout());
+        assertEquals(
+                consumed ? Insets.NONE : SIDE_DISPLAY_CUTOUT,
+                result.getInsets(WindowInsetsCompat.Type.displayCutout()));
+    }
+
+    @Test
+    @EnableFeatures(EDGE_TO_EDGE_TOP_INSET_WITH_TOP_E2E)
     public void testBottomDisplayCutout_PreservedOnAutoPageWithTopScalpAndBottomChin() {
         Insets bottomCutout = Insets.of(0, 0, 0, BOTTOM_INSET + 30);
         WindowInsetsCompat insetsWithBottomCutout =
@@ -3626,11 +4175,15 @@ public class EdgeToEdgeControllerTest {
 
     @Test
     @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET)
-    @DisableFeatures(ChromeFeatureList.EDGE_TO_EDGE_EVERYWHERE)
     public void testIsTopEdgeToEdgeEnabled_RequiresEdgeToEdgeEverywhere() {
+        ShadowBuild.setManufacturer("fake_oem");
+        EdgeToEdgeFieldTrialImpl.setEverywhereOverridesForTesting(
+                "fake_oem", String.valueOf(VERSION_CODES.VANILLA_ICE_CREAM));
+        assertFalse(EdgeToEdgeUtils.isEdgeToEdgeEverywhereEnabled());
+
         ChromeFeatureList.sEdgeToEdgeTopInsetEnableTopEdgeToEdge.setForTesting(true);
         assertFalse(
-                "isTopEdgeToEdgeEnabled() should be false when EDGE_TO_EDGE_EVERYWHERE is"
+                "isTopEdgeToEdgeEnabled() should be false when edge-to-edge everywhere is"
                         + " disabled.",
                 EdgeToEdgeUtils.isTopEdgeToEdgeEnabled());
     }
@@ -3910,6 +4463,100 @@ public class EdgeToEdgeControllerTest {
                     .getTabObserverForTesting()
                     .onPageLoadFinished(customNtpTab, JUnitTestGURLs.NTP_URL);
         }
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET + ":enable_top_edge_to_edge/true")
+    public void testGetViewportFit_NullNativeAndDefaultWebTab() {
+        assertNull(EdgeToEdgeUtils.getViewportFit(null));
+
+        // Destroyed non-native HTTP tab should return null rather than falling through to AUTO.
+        Tab destroyedTab =
+                createMockTab(
+                        JUnitTestGURLs.HTTP_URL,
+                        /* isNativePage= */ false,
+                        /* supportsTopEdgeToEdge= */ false);
+        when(destroyedTab.isDestroyed()).thenReturn(true);
+        assertNull(EdgeToEdgeUtils.getViewportFit(destroyedTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(destroyedTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(destroyedTab));
+
+        Tab defaultNtpTab =
+                createMockTab(
+                        JUnitTestGURLs.NTP_URL,
+                        /* isNativePage= */ true,
+                        /* supportsTopEdgeToEdge= */ false);
+        assertNull(EdgeToEdgeUtils.getViewportFit(defaultNtpTab));
+
+        Tab customNtpTab =
+                createMockTab(
+                        JUnitTestGURLs.NTP_URL,
+                        /* isNativePage= */ true,
+                        /* supportsTopEdgeToEdge= */ true);
+        assertNull(EdgeToEdgeUtils.getViewportFit(customNtpTab));
+
+        // Standard web tab with no SafeAreaInsetsTracker attached defaults to ViewportFit.AUTO.
+        Tab webTab =
+                createMockTab(
+                        JUnitTestGURLs.HTTP_URL,
+                        /* isNativePage= */ false,
+                        /* supportsTopEdgeToEdge= */ false);
+        assertNull(DisplayCutoutController.getSafeAreaInsetsTracker(webTab));
+        assertEquals(ViewportFit.AUTO, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        // setAlwaysDrawWebEdgeToEdgeForTesting forces edge-to-edge opt-in without altering
+        // getViewportFit().
+        EdgeToEdgeUtils.setAlwaysDrawWebEdgeToEdgeForTesting(true);
+        assertEquals(ViewportFit.AUTO, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertTrue(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertTrue(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        EdgeToEdgeUtils.setAlwaysDrawWebEdgeToEdgeForTesting(false);
+        assertEquals(ViewportFit.AUTO, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.EDGE_TO_EDGE_TOP_INSET + ":enable_top_edge_to_edge/true")
+    public void testGetViewportFit_WithSafeAreaInsetsTracker() {
+        Tab webTab =
+                createMockTab(
+                        JUnitTestGURLs.HTTP_URL,
+                        /* isNativePage= */ false,
+                        /* supportsTopEdgeToEdge= */ false);
+        when(mDisplayCutoutDelegate.isDrawEdgeToEdgeEnabled()).thenReturn(true);
+        DisplayCutoutController cutoutController =
+                DisplayCutoutController.createForTab(webTab, mDisplayCutoutDelegate);
+        assertNotNull(DisplayCutoutController.getSafeAreaInsetsTracker(webTab));
+
+        // Before setViewportFit is ever called, tracker defaults to ViewportFit.AUTO.
+        assertEquals(ViewportFit.AUTO, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        cutoutController.setViewportFit(ViewportFit.CONTAIN);
+        assertEquals(ViewportFit.CONTAIN, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        cutoutController.setViewportFit(ViewportFit.COVER);
+        assertEquals(ViewportFit.COVER, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertTrue(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertTrue(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        // COVER_FORCED_BY_USER_AGENT is normalized to COVER.
+        cutoutController.setViewportFit(ViewportFit.COVER_FORCED_BY_USER_AGENT);
+        assertEquals(ViewportFit.COVER, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertTrue(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertTrue(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
+
+        cutoutController.setViewportFit(ViewportFit.AUTO);
+        assertEquals(ViewportFit.AUTO, (int) EdgeToEdgeUtils.getViewportFit(webTab));
+        assertFalse(EdgeToEdgeUtils.isPageOptedIntoBottomEdgeToEdge(webTab));
+        assertFalse(EdgeToEdgeUtils.tabSupportsTopEdgeToEdge(webTab));
     }
 
     // TODO: Verify that the value of the updated insets returned from the

@@ -132,6 +132,7 @@
   _tabContextMenuHelper = [[TabContextMenuHelper alloc]
              initWithProfile:self.profile
       tabContextMenuDelegate:self.tabContextMenuDelegate];
+  _tabContextMenuHelper.tabGroupRemovalHandler = self;
 
   if (_incognitoEnabled) {
     self.gridViewController = [self createGridViewController];
@@ -160,6 +161,7 @@
 
 - (void)setIncognitoBrowser:(Browser*)incognitoBrowser {
   if (_browser) {
+    [self stopBrowserDependentChildren];
     [_browser->GetCommandDispatcher() stopDispatchingToTarget:self];
   }
   _mediator.browser = incognitoBrowser;

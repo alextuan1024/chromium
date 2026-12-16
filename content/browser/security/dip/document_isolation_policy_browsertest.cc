@@ -18,6 +18,7 @@
 #include "content/browser/renderer_host/render_process_host_impl.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/common/content_navigation_policy.h"
+#include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_isolation_mode.h"
 #include "content/public/browser/site_isolation_policy.h"
 #include "content/public/common/content_features.h"
@@ -101,19 +102,10 @@ class DocumentIsolationPolicyBrowserTest
             base::Unretained(this))),
         https_server_(net::EmbeddedTestServer::TYPE_HTTPS),
         site_isolation_status_(std::get<3>(GetParam())) {
-    // Enable DIP and disable speculative RFH creation deferral. Currently,
-    // speculative RFH creation deferral makes it impossible to check that a
-    // speculative RFH is not created at the start of the navigation. This is
-    // needed to check that we do not create an extra process when navigating
-    // between two same-origin documents with DIP. Once RenderDocument ships, a
-    // speculative RFH will always be created, we'll then check that it is in
-    // the same SiteInstance as the current one. Then, we'll be able to
-    // re-enable the deferred speculative RFH creation, and just wait for the
-    // deferred creation of the speculative RenderDocument.
     feature_list_.InitWithFeatures(
         {network::features::kDocumentIsolationPolicy,
          features::kDocumentIsolationPolicyWithoutSiteIsolation},
-        {features::kDeferSpeculativeRFHCreation, features::kSharedArrayBuffer});
+        {features::kSharedArrayBuffer});
 
     // If we do not have full SiteIsolation, disable origin-keyed processes by
     // default.
@@ -2314,7 +2306,8 @@ IN_PROC_BROWSER_TEST_P(DocumentIsolationPolicyBrowserTest,
       current_frame_host()->child_at(0)->current_frame_host();
   EXPECT_EQ(main_document->GetSiteInstance()->GetProcess(),
             sub_document->GetSiteInstance()->GetProcess());
-  EXPECT_FALSE(sub_document->GetSiteInstance()->GetSiteInfo().is_error_page());
+  EXPECT_FALSE(
+      sub_document->GetSiteInstance()->GetSecurityPrincipal().IsErrorPage());
 }
 
 // Check that logical cross-origin isolation set by the content embedder works

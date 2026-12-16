@@ -9,12 +9,23 @@
 
 #include "base/containers/flat_map.h"
 #include "base/containers/span.h"
+#include "base/dcheck_is_on.h"
 #include "base/memory/raw_ptr.h"
 #include "components/signin/core/browser/account_preview_data.h"
 #include "components/signin/core/browser/account_preview_data_service.h"
+#include "components/sync/base/data_type.h"
 #include "google_apis/gaia/gaia_id.h"
 
+#if DCHECK_IS_ON()
+#include <string>
+#endif
+
 namespace signin {
+
+// Returns the supported sync data types in default priority order (used for
+// tie-breaking in preferred data type computation and fallback ordering in UI
+// count summaries).
+base::span<const syncer::DataType> GetPreferredDataTypePriorityOrder();
 
 // Computes the preview preference (preferred data types and device form factor)
 // for a single account preview data.
@@ -25,6 +36,11 @@ ComputeAccountPreviewPreference(const GaiaId& gaia_id,
 // Input context needed by the heuristic to evaluate an account.
 struct AccountPreviewHeuristicContext {
   GaiaId gaia_id;
+#if DCHECK_IS_ON()
+  // Stored when `DCHECK_IS_ON()` is enabled to identify the account in a
+  // debugger.
+  std::string email;
+#endif
   raw_ptr<const AccountPreviewData> preview_data = nullptr;
   bool is_primary = false;
   bool is_managed = false;

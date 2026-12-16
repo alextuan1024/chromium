@@ -138,6 +138,7 @@ namespace http://www.w3.org/1999/xhtml
     property firstElementChild
     property focus
     property focusGroup
+    property focusGroupRow
     property focusGroupStart
     property getAnimations
     property getAttribute
@@ -1087,6 +1088,15 @@ html element progress
     property value
 html element q
     property cite
+html element rangegroup
+    property disabled
+    property form
+    property max
+    property min
+    property name
+    property stepBetween
+    property type
+    property willValidate
 html element rb
 html element rp
 html element rt

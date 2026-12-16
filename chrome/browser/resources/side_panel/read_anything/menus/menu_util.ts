@@ -59,6 +59,8 @@ export interface MenuStateItem<T> {
   itemType?: SettingsItemType;
   // Optional event name override. If omitted, falls back to group.eventName.
   eventName?: string;
+  // Whether this menu item is disabled.
+  disabled?: boolean;
   // Set when activating this item opens a dialog instead of taking immediate
   // action. grouped-action-menu surfaces this as aria-haspopup="dialog" so
   // assistive technology announces that the item opens another surface, and
@@ -75,7 +77,7 @@ export interface MenuHeader {
 }
 
 export interface MenuGroup<T> {
-  header: MenuHeader;
+  header?: MenuHeader;
   items: Array<MenuStateItem<T>>;
   eventName?: string;
   // Data of the item that shows the checkmark.

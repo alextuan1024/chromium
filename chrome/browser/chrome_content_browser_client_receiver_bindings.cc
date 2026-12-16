@@ -8,6 +8,7 @@
 #include "base/functional/bind.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/chrome_browser_interface_binders.h"
@@ -25,7 +26,7 @@
 #include "chrome/browser/safe_browsing/extension_telemetry/extension_web_request_reporter_impl.h"
 #include "chrome/browser/signin/google_accounts_private_api_host.h"
 #include "chrome/browser/supervised_user/supervised_user_navigation_observer.h"
-#include "chrome/browser/sync_tab_context/tab_context_decryption_token_tab_helper.h"
+#include "chrome/browser/sync_tab_context/tab_context_decryption_token_binder.h"
 #include "chrome/browser/trusted_vault/trusted_vault_encryption_keys_tab_helper.h"
 #include "chrome/common/buildflags.h"
 #include "chrome/common/chrome_features.h"
@@ -48,11 +49,12 @@
 #include "components/surface_embed/common/features.h"
 #include "components/sync/base/features.h"
 #include "content/public/browser/browser_child_process_host.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
-#include "content/public/browser/security_principal.h"
 #include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/common/buildflags.h"
 #include "extensions/buildflags/buildflags.h"
@@ -78,11 +80,17 @@
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "chrome/browser/extensions/chrome_extensions_browser_interface_binders.h"
-#include "content/public/browser/site_instance.h"
 #include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_util.h"
 #include "extensions/browser/extension_web_contents_observer.h"
 #include "extensions/browser/extensions_browser_client.h"
 #endif
+
+#if !BUILDFLAG(IS_ANDROID) && BUILDFLAG(ENABLE_EXTENSIONS)
+#include "chrome/browser/agents/permissions/chrome_permission_host_impl.h"
+#include "chrome/common/extensions/api/agent/agent_info.h"
+#include "extensions/common/constants.h"
+#endif  // !BUILDFLAG(IS_ANDROID) && BUILDFLAG(ENABLE_EXTENSIONS)
 
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN)
 #include "chrome/browser/media/cdm_document_service_impl.h"
@@ -109,10 +117,8 @@
 #include "chrome/browser/badging/badge_manager.h"
 #include "chrome/browser/indigo/onboarding/indigo_onboarding_dialog.h"
 #include "chrome/browser/password_manager/remote_actor/remote_actor_credential_sharing_impl.h"
-#include "chrome/browser/record_replay/chrome_record_replay_client.h"
 #include "chrome/browser/ui/webui_browser/webui_browser_ui.h"
 #include "chrome/common/indigo/indigo.mojom.h"
-#include "components/record_replay/core/common/record_replay.mojom.h"
 #endif
 
 #if BUILDFLAG(ENABLE_REQUEST_HEADER_INTEGRITY)
@@ -276,8 +282,15 @@ void ChromeContentBrowserClient::BindMediaServiceReceiver(
   }
 
   if (auto r = receiver.As<ukm::mojom::UkmRecorderFactory>()) {
-    metrics::UkmRecorderFactoryImpl::Create(ukm::UkmRecorder::Get(),
-                                            std::move(r));
+    // Do not bind `UkmRecorderFactory` for off-the-record frames.
+    // `MojoCdmHelper` eagerly binds a self-owned `UkmRecorderInterface` that
+    // outlives `RenderFrameHost`, so `~CdmAdapter()` can emit allowlisted
+    // `CDM_ID` UKM events after the last OTR window closes and `UkmService`
+    // re-enables recording.
+    if (!render_frame_host->GetBrowserContext()->IsOffTheRecord()) {
+      metrics::UkmRecorderFactoryImpl::Create(ukm::UkmRecorder::Get(),
+                                              std::move(r));
+    }
     return;
   }
 #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
@@ -304,19 +317,17 @@ void ChromeContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
   chrome::internal::PopulateChromeWebUIFrameBinders(map, render_frame_host);
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
-  if (!render_frame_host->GetSiteInstance()->GetSecurityPrincipal().SchemeIs(
-          extensions::kExtensionScheme)) {
+  const extensions::ExtensionId extension_id =
+      extensions::util::GetExtensionIdFromFrame(render_frame_host);
+  if (extension_id.empty()) {
     return;
   }
 
   content::BrowserContext* browser_context =
       render_frame_host->GetProcess()->GetBrowserContext();
-  auto* extension =
-      extensions::ExtensionRegistry::Get(browser_context)
-          ->enabled_extensions()
-          .GetByID(extensions::ExtensionId(render_frame_host->GetSiteInstance()
-                                               ->GetSecurityPrincipal()
-                                               .GetHost()));
+  auto* extension = extensions::ExtensionRegistry::Get(browser_context)
+                        ->enabled_extensions()
+                        .GetByID(extension_id);
   if (!extension)
     return;
   extensions::ExtensionsBrowserClient::Get()
@@ -402,12 +413,52 @@ void ChromeContentBrowserClient::
                mojo::PendingAssociatedReceiver<
                    surface_embed::mojom::SurfaceEmbedHost> receiver) {
               auto* web_ui = render_frame_host->GetWebUI();
-              if (!web_ui ||
-                  !web_ui->GetController()->GetAs<WebUIBrowserUI>()) {
+              if (web_ui && web_ui->GetController()->GetAs<WebUIBrowserUI>()) {
+                surface_embed::SurfaceEmbedHost::Create(render_frame_host,
+                                                        std::move(receiver));
                 return;
               }
-              surface_embed::SurfaceEmbedHost::Create(render_frame_host,
-                                                      std::move(receiver));
+#if BUILDFLAG(ENABLE_EXTENSIONS)
+              if (base::FeatureList::IsEnabled(features::kAgents) &&
+                  base::FeatureList::IsEnabled(
+                      features::kAgentsPermissionElement) &&
+                  !render_frame_host->GetParentOrOuterDocument() &&
+                  !render_frame_host->IsErrorDocument() &&
+                  render_frame_host->GetLastCommittedOrigin().scheme() ==
+                      extensions::kExtensionScheme) {
+                Profile* profile = Profile::FromBrowserContext(
+                    render_frame_host->GetBrowserContext());
+                const extensions::ExtensionId extension_id =
+                    extensions::util::GetExtensionIdFromFrame(
+                        render_frame_host);
+                const extensions::Extension* extension =
+                    profile && profile->IsRegularProfile() &&
+                            !extension_id.empty()
+                        ? extensions::ExtensionRegistry::Get(profile)
+                              ->enabled_extensions()
+                              .GetByID(extension_id)
+                        : nullptr;
+                if (extension && extensions::AgentInfo::IsAgent(*extension)) {
+                  // Safe to bind raw `render_frame_host`: SurfaceEmbedHost is
+                  // owned by SurfaceEmbedHostCollection, a DocumentUserData
+                  // attached to `render_frame_host`, so this callback is
+                  // destroyed before `render_frame_host`.
+                  surface_embed::SurfaceEmbedHost::Create(
+                      render_frame_host, std::move(receiver),
+                      base::BindRepeating(
+                          [](content::RenderFrameHost* rfh,
+                             const base::UnguessableToken& content_id) {
+                            auto* prompt_host =
+                                agents::ChromePermissionHostImpl::
+                                    GetForCurrentDocument(rfh);
+                            return prompt_host &&
+                                   prompt_host->HasPrompt(content_id);
+                          },
+                          render_frame_host),
+                      /*validate_renderer_messages=*/true);
+                }
+              }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS)
             },
             &render_frame_host));
   }
@@ -442,11 +493,6 @@ void ChromeContentBrowserClient::
         },
         &render_frame_host));
   }
-#endif
-#if !BUILDFLAG(IS_ANDROID)
-  associated_registry.AddInterface<record_replay::mojom::RecordReplayDriver>(
-      base::BindRepeating(&ChromeRecordReplayClient::BindRecordReplayDriver,
-                          &render_frame_host));
 #endif
   associated_registry.AddInterface<chrome::mojom::NetworkDiagnostics>(
       base::BindRepeating(
@@ -518,9 +564,8 @@ void ChromeContentBrowserClient::
         [](content::RenderFrameHost* render_frame_host,
            mojo::PendingAssociatedReceiver<
                chrome::mojom::TabContextDecryptionTokenExtension> receiver) {
-          TabContextDecryptionTokenTabHelper::
-              BindTabContextDecryptionTokenExtension(std::move(receiver),
-                                                     render_frame_host);
+          sync_tab_context::BindTabContextDecryptionTokenExtension(
+              std::move(receiver), render_frame_host);
         },
         &render_frame_host));
   }
@@ -707,8 +752,8 @@ void ChromeContentBrowserClient::BindHostReceiverForRenderer(
 #if BUILDFLAG(ENABLE_SPELLCHECK)
   if (auto host_receiver =
           receiver.As<spellcheck::mojom::SpellCheckInitializationHost>()) {
-    SpellCheckInitializationHostImpl::Create(
-        render_process_host->GetDeprecatedID(), std::move(host_receiver));
+    SpellCheckInitializationHostImpl::Create(render_process_host->GetID(),
+                                             std::move(host_receiver));
     return;
   }
 

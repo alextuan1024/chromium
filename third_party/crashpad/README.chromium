@@ -2,7 +2,7 @@ Name: Crashpad
 Short Name: crashpad
 URL: https://chromium.googlesource.com/crashpad/crashpad
 Version: N/A
-Revision: 9979621d6e98b3b9f319f6c417d11dbf9116c3b2
+Revision: 8b86195625751edf0beec035e877f1e7a42a7df0
 Update Mechanism: Manual
 License: Apache-2.0
 License File: crashpad/LICENSE
@@ -63,3 +63,5 @@ Local Modifications:
  - The program counter "nearby" check in CaptureContext.CaptureContext is
    skipped on arm64 non-optimized (!NDEBUG) builds. https://crbug.com/574131848
    (crashpad/util/misc/capture_context_test.cc)
+ - Migrated base::UTF8ToUTF16 and base::UTF16ToUTF8 callers to string_view
+   overloads. https://crbug.com/581500971

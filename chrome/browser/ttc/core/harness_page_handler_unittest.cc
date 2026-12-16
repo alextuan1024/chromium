@@ -23,11 +23,13 @@
 #include "chrome/browser/ttc/core/session_controller.h"
 #include "chrome/browser/ttc/core/session_controller_impl.h"
 #include "chrome/browser/ttc/core/switches.h"
+#include "chrome/browser/ttc/core/test_utils.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service.h"
 #include "chrome/browser/ttc/core/ttc_keyed_service_factory.h"
 #include "chrome/test/base/testing_profile.h"
+#include "components/actor/core/actor_features.h"
 #include "components/ttc/app/public/conversation.h"
-#include "components/ttc/app/public/tab_context_info.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "content/public/test/browser_task_environment.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
@@ -49,12 +51,11 @@ class FakeConversation : public Conversation {
   void Start() override {}
   void Stop() override {}
   void SendTextInput(const std::string& text) override {}
-  void SendContextUpdate(
-      const TabContextInfo& tab,
-      const optimization_guide::proto::AnnotatedPageContent& apc) override {}
+  void SendContextUpdate(PageContextUpdate update) override {}
   void OnPageContextInvalidated() override {}
   void SetMicMuted(bool muted) override {}
   void SetHotlAudioSink(HotlAudioSinkCallback sink) override {}
+  void SetAudioCaptureTap(AudioCaptureTapCallback tap) override {}
   SessionJournal& GetJournal() override {
     return session_controller_->GetJournal();
   }
@@ -67,7 +68,8 @@ class FakeConversation : public Conversation {
 class HarnessPageHandlerTest : public testing::Test {
  public:
   HarnessPageHandlerTest() {
-    scoped_feature_list_.InitWithFeatures({kTtc, kTtcGetPointer}, {});
+    scoped_feature_list_.InitWithFeatures({kTtc, actor::kActorGetPointerTool},
+                                          {});
     scoped_command_line_.GetProcessCommandLine()->AppendSwitch(
         switches::kEnableTtcTestApi);
     service_ = static_cast<TtcKeyedService*>(
@@ -93,6 +95,7 @@ class HarnessPageHandlerTest : public testing::Test {
   TestingProfile profile_;
   base::test::ScopedFeatureList scoped_feature_list_;
   base::test::ScopedCommandLine scoped_command_line_;
+  ScopedNullOutputVolumeMonitor null_volume_monitor_;
   raw_ptr<TtcKeyedService> service_ = nullptr;
   mojo::Remote<mojom::HarnessPageHandler> handler_remote_;
   std::unique_ptr<HarnessPageHandler> handler_;
@@ -288,7 +291,7 @@ TEST_F(HarnessPageHandlerTest, SessionEndedDuringTurnResolvesWithError) {
   turn_loop.Run();
 }
 
-TEST_F(HarnessPageHandlerTest, FatalErrorDuringTurnResolvesWithErrorCode) {
+TEST_F(HarnessPageHandlerTest, ErrorDuringTurnResolvesWithErrorCode) {
   base::RunLoop start_loop;
   handler_remote_->StartSession(base::BindLambdaForTesting([&](bool success) {
     EXPECT_TRUE(success);
@@ -311,7 +314,7 @@ TEST_F(HarnessPageHandlerTest, FatalErrorDuringTurnResolvesWithErrorCode) {
       }));
   handler_remote_.FlushForTesting();
 
-  // Trigger a fatal error on the SessionController while the turn is in flight.
+  // Trigger an error on the SessionController while the turn is in flight.
   service_->session_controller()->OnError(ErrorCode::kInternalBackendError);
   turn_loop.Run();
 }

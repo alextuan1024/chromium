@@ -73,7 +73,6 @@
 #include "chrome/browser/media/webrtc/webrtc_log_uploader.h"
 #include "chrome/browser/metrics/chrome_feature_list_creator.h"
 #include "chrome/browser/metrics/chrome_metrics_service_accessor.h"
-#include "chrome/browser/metrics/chrome_metrics_services_manager_client.h"
 #include "chrome/browser/metrics/metrics_reporting_state.h"
 #include "chrome/browser/net/system_network_context_manager.h"
 #include "chrome/browser/notifications/notification_platform_bridge.h"
@@ -195,6 +194,7 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/flags/android/chrome_feature_list.h"
+#include "chrome/browser/flags/android/chrome_session_state.h"
 #include "chrome/browser/ssl/chrome_security_state_client.h"
 #include "chrome/browser/webapps/webapps_client_android.h"
 #include "chrome/browser/webauthn/android/chrome_webauthn_client_android.h"
@@ -320,9 +320,9 @@ static constexpr base::TimeDelta kEndSessionTimeout = base::Seconds(10);
 #endif
 // LINT.ThenChange(//chrome/browser/shutdown_watchdog_mac.cc:EndSessionTimeout)
 
-#if BUILDFLAG(IS_MAC)
 namespace {
 
+#if BUILDFLAG(IS_MAC)
 // A KeyProvider that always reports `kTemporarilyUnavailable` for a given tag
 // and is never used for encryption. Used when running with a non-default user
 // data directory so that default user data directory ("v10") encrypted data
@@ -343,28 +343,58 @@ class UnavailableKeyProvider : public os_crypt_async::KeyProvider {
  private:
   const std::string tag_;
 };
+#endif  // BUILDFLAG(IS_MAC)
+
+#if BUILDFLAG(IS_ANDROID)
+// Returns whether a custom tab is in the foreground: a Custom Tab (including
+// ones Chrome opens itself, such as info pages and the media viewer), a Trusted
+// Web Activity, or an Auth Tab. Every other activity type counts as the
+// browser.
+bool IsCustomTabInForeground() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  switch (chrome::android::GetActivityType()) {
+    case chrome::android::ActivityType::kCustomTab:
+    case chrome::android::ActivityType::kTrustedWebActivity:
+    case chrome::android::ActivityType::kAuthTab:
+      return true;
+    case chrome::android::ActivityType::kTabbed:
+    case chrome::android::ActivityType::kWebapp:
+    case chrome::android::ActivityType::kWebApk:
+    case chrome::android::ActivityType::kPreFirstTab:
+    case chrome::android::ActivityType::kDevTools:
+      return false;
+  }
+  NOTREACHED();
+}
+#endif  // BUILDFLAG(IS_ANDROID)
+
+#if !BUILDFLAG(IS_CHROMEOS)
+// Returns the callback that tells the activity reporter whether a custom tab is
+// in the foreground, or a null callback on platforms without custom tabs.
+base::RepeatingCallback<bool()> GetCustomTabInForegroundProvider() {
+#if BUILDFLAG(IS_ANDROID)
+  return base::BindRepeating(&IsCustomTabInForeground);
+#else
+  return base::NullCallback();
+#endif
+}
+#endif  // !BUILDFLAG(IS_CHROMEOS)
 
 }  // namespace
-#endif  // BUILDFLAG(IS_MAC)
 
 using content::BrowserThread;
 using content::ChildProcessSecurityPolicy;
 
 BrowserProcessImpl::BrowserProcessImpl(StartupData* startup_data)
     : startup_data_(startup_data),
-      browser_policy_connector_(startup_data->chrome_feature_list_creator()
+      browser_policy_connector_(ChromeFeatureListCreator::GetInstance()
                                     ->TakeChromeBrowserPolicyConnector()),
-      local_state_(
-          startup_data->chrome_feature_list_creator()->TakePrefService()),
+      local_state_(ChromeFeatureListCreator::GetInstance()->TakePrefService()),
       active_primary_accounts_metrics_recorder_(
           std::make_unique<signin::ActivePrimaryAccountsMetricsRecorder>(
               *local_state_)),
-      metrics_services_manager_(startup_data->chrome_feature_list_creator()
+      metrics_services_manager_(ChromeFeatureListCreator::GetInstance()
                                     ->TakeMetricsServicesManager()),
-      metrics_services_manager_client_(
-          static_cast<ChromeMetricsServicesManagerClient*>(
-              startup_data->chrome_feature_list_creator()
-                  ->GetMetricsServicesManagerClient())),
 #if BUILDFLAG(IS_ANDROID)
       device_parental_controls_(
           std::make_unique<supervised_user::AndroidParentalControls>()),
@@ -373,14 +403,13 @@ BrowserProcessImpl::BrowserProcessImpl(StartupData* startup_data)
           std::make_unique<supervised_user::DeviceParentalControlsNoOpImpl>()),
 #endif
       platform_part_(std::make_unique<BrowserProcessPlatformPart>()),
-      network_time_tracker_(startup_data->chrome_feature_list_creator()
-                                ->TakeNetworkTimeTracker()),
+      network_time_tracker_(
+          ChromeFeatureListCreator::GetInstance()->TakeNetworkTimeTracker()),
       features_(GlobalFeatures::CreateGlobalFeatures()) {
   CHECK(!g_browser_process);
   g_browser_process = this;
 
   CHECK(metrics_services_manager_);
-  CHECK(metrics_services_manager_client_);
 
   features_->Init();
 
@@ -407,11 +436,6 @@ const ui::UnownedUserDataHost& BrowserProcessImpl::GetUnownedUserDataHost()
 void BrowserProcessImpl::Init() {
 #if BUILDFLAG(IS_ANDROID)
   device_parental_controls_->Init();
-#endif
-
-#if BUILDFLAG(IS_CHROMEOS)
-  CHECK(metrics_services_manager_client_);
-  metrics_services_manager_client_->OnCrosSettingsCreated();
 #endif
 
   download_status_updater_ = std::make_unique<DownloadStatusUpdater>();
@@ -589,8 +613,7 @@ void BrowserProcessImpl::Init() {
                               base::Unretained(this)));
 
   // Initialize the locale.
-  const std::string& locale =
-      startup_data_->chrome_feature_list_creator()->actual_locale();
+  const std::string& locale = startup_data_->actual_locale();
   CHECK(!locale.empty());
   if (std::optional<base::i18n::LanguageTag> locale_tag =
           base::i18n::GetLanguageTagFromString(locale)) {
@@ -642,7 +665,6 @@ void BrowserProcessImpl::StartTearDown() {
   CHECK(IsShuttingDown(), base::NotFatalUntil::M162);
 
   features_->PostMainMessageLoopRun();
-  metrics_services_manager_client_ = nullptr;
   metrics_services_manager_.reset();
   intranet_redirect_detector_.reset();
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
@@ -1251,7 +1273,7 @@ const std::string& BrowserProcessImpl::GetApplicationLocale() {
   // TODO(crbug.com/407681800): Replace this with CHECK(features_) once we've
   // confirmed no such code path exists.
   if (!features_) {
-    return startup_data_->chrome_feature_list_creator()->actual_locale();
+    return startup_data_->actual_locale();
   }
 
   CHECK(features_->application_locale_storage());
@@ -1409,6 +1431,7 @@ void BrowserProcessImpl::RegisterPrefs(PrefRegistrySimple* registry) {
 
 #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
   os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
+  os_crypt_async::FreedesktopSecretKeyProvider::RegisterLocalPrefs(registry);
 #endif
 }
 
@@ -1507,6 +1530,7 @@ activity_reporter::ActivityReporter* BrowserProcessImpl::activity_reporter() {
           google_brand::GetBrand(&brand);
           return brand;
         }),
+        GetCustomTabInForegroundProvider(),
         base::BindRepeating(&updater::SetActive),
 #if BUILDFLAG(IS_WIN)
         InstallUtil::IsPerUserInstall()
@@ -1564,8 +1588,9 @@ void BrowserProcessImpl::CreateNetworkQualityObserver() {
 void BrowserProcessImpl::OnKeepAliveRestartStateChanged(bool can_restart) {}
 
 void BrowserProcessImpl::CreateProfileManager() {
-  CHECK(!created_profile_manager_ && !profile_manager_,
-        base::NotFatalUntil::M162);
+  // TODO(crbug.com/592176425): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!created_profile_manager_ && !profile_manager_);
   created_profile_manager_ = true;
 
   base::FilePath user_data_dir;
@@ -1696,7 +1721,8 @@ void BrowserProcessImpl::PreMainMessageLoopRun() {
   providers.emplace_back(
       /*precedence=*/10u,
       std::make_unique<os_crypt_async::FreedesktopSecretKeyProvider>(
-          password_store, l10n_util::GetStringUTF8(IDS_PRODUCT_NAME), nullptr));
+          password_store, l10n_util::GetStringUTF8(IDS_PRODUCT_NAME),
+          local_state(), nullptr));
 #endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
@@ -2064,7 +2090,8 @@ bool BrowserProcessImpl::IsRunningInBackground() const {
 
 void BrowserProcessImpl::RestartBackgroundInstance() {
   DLOG(WARNING) << "Detected update. Restarting background browser instance.";
-  chrome::AttemptRestartWithMode(chrome::RelaunchMode::kBackground);
+  chrome::AttemptRestartWithMode(chrome::RelaunchMode::kBackground,
+                                 chrome::RestartReason::kBackgroundAutoUpdate);
 }
 
 void BrowserProcessImpl::OnAutoupdateTimer() {

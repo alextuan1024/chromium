@@ -29,6 +29,7 @@
 
 #if !BUILDFLAG(IS_IOS) || !BUILDFLAG(USE_BLINK)
 #include "base/message_loop/message_pump_kqueue.h"
+#include "base/synchronization/waitable_event.h"
 #endif
 
 #endif
@@ -54,6 +55,9 @@ std::atomic_bool g_i18n_optimizations{true};
 }  // namespace
 
 // Alphabetical:
+
+// Use Rust base64 (simd) for base::Base64Decode().
+BASE_FEATURE(kBase64SimdBase64Decode, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Use Rust base64 (simd) for base::Base64Encode() and
 // base::Base64EncodeAppend().
@@ -118,10 +122,11 @@ BASE_FEATURE(kScopedBestEffortExecutionFenceForTaskQueue,
 // This feature is only in effect when BUILDFLAG(CAN_UNWIND_WITH_FRAME_POINTERS)
 // is on and `TraceStackFramePointers` would run stack scanning. Default gap
 // threshold is an absurdly large 100MB.
-// The feature is enabled by default on ChromeOS where crashes caused by
-// unreliable stack end are found. See https://crbug.com/402542102
+// The feature is enabled by default on ChromeOS and Linux where crashes caused
+// by unreliable stack end are found. See https://crbug.com/402542102 and
+// https://crbug.com/558415432.
 BASE_FEATURE(kStackScanMaxFramePointerToStackEndGap,
-#if BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
              FEATURE_ENABLED_BY_DEFAULT
 #else
              FEATURE_DISABLED_BY_DEFAULT
@@ -280,7 +285,7 @@ void Init() {
   MessagePumpEpoll::InitializeFeatures();
 #endif
 
-#if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
   PlatformThread::InitializeFeatures();
 #endif
 
@@ -290,6 +295,7 @@ void Init() {
 // Kqueue is not used for ios blink.
 #if !BUILDFLAG(IS_IOS) || !BUILDFLAG(USE_BLINK)
   MessagePumpKqueue::InitializeFeatures();
+  WaitableEvent::InitializeFeatures();
 #endif
 
 #endif

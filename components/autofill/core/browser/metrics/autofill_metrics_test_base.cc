@@ -87,8 +87,10 @@ MockCreditCardAccessManager::MockCreditCardAccessManager(
 
 MockCreditCardAccessManager::~MockCreditCardAccessManager() = default;
 
-MockAutofillDriver::MockAutofillDriver(TestAutofillClient* client)
-    : TestAutofillDriver(client) {
+MockAutofillDriver::MockAutofillDriver(
+    TestAutofillClient* client,
+    base::PassKey<TestAutofillDriverFactory> pass_key)
+    : TestAutofillDriver(client, pass_key) {
   ON_CALL(*this, ApplyFormAction)
       .WillByDefault(
           [this](mojom::FormActionType action_type,
@@ -103,12 +105,7 @@ MockAutofillDriver::MockAutofillDriver(TestAutofillClient* client)
           });
 }
 
-MockAutofillDriver::~MockAutofillDriver() {
-  // Normally, ~AutofillManager() would be run by ~TestAutofillDriver().
-  // That's too late because ~AutofillManager() calls a virtual function of
-  // MockAutofillDriver.
-  set_autofill_manager(nullptr);
-}
+MockAutofillDriver::~MockAutofillDriver() = default;
 
 TestBrowserAutofillManager::TestBrowserAutofillManager(AutofillDriver* driver)
     : autofill::TestBrowserAutofillManager(driver) {
@@ -176,9 +173,7 @@ void AutofillMetricsBaseTest::SetUpHelper() {
   payments_autofill_client().set_autofill_offer_manager(
       std::make_unique<AutofillOfferManager>(&paydm()));
 
-  CreateAutofillDriver();
-  ActivateAutofillDriver(autofill_driver());
-  autofill_driver().set_frame_token(test::MakeLocalFrameToken());
+  CreateAndActivateAutofillDriver();
 
 #if !BUILDFLAG(IS_IOS)
   test_api(*autofill_manager().GetCreditCardAccessManager())

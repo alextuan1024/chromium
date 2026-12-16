@@ -93,23 +93,65 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
+<histogram name="History.BrowsingHistory.CombineDuration" units="microseconds"
+    expires_after="2027-11-01">
+  <owner>kutylbeky@google.com</owner>
+  <owner>polonium@google.com</owner>
+  <component>1456716</component>
+  <summary>
+    Records the time BrowsingHistoryService takes to combine the fetched local
+    and remote results of a browsing history query pass into History entries, by
+    merging or grouping same-day visits to the same or similar pages. Recorded
+    once per page of results returned to the BrowsingHistoryDriver (initial
+    load, search, or continuation). Not recorded for passes that end in a Web
+    History retry, or that are superseded by a new query before they return.
+    Logged across Desktop, Android, and iOS. Only recorded on clients with
+    high-resolution clocks.
+  </summary>
+</histogram>
+
+<histogram name="History.BrowsingHistory.FetchDuration" units="ms"
+    expires_after="2027-11-01">
+  <owner>kutylbeky@google.com</owner>
+  <owner>polonium@google.com</owner>
+  <component>1456716</component>
+  <summary>
+    Records the time a browsing history query pass in BrowsingHistoryService
+    (initial load, search, or continuation) spends fetching results, until the
+    queried history sources (the local history database and Web History) have
+    replied or timed out. When a pass uses up local history, the timer restarts
+    before Web History is queried, so the local query time isn't included for
+    that pass (if Web History isn't queried, the recorded time is close to 0).
+    Recorded once per page of results returned to the BrowsingHistoryDriver. Not
+    recorded for passes that end in a Web History retry, or that are superseded
+    by a new query before they return. Logged across Desktop, Android, and iOS.
+  </summary>
+</histogram>
+
 <histogram name="History.BrowsingHistory.QueryDuration" units="ms"
     expires_after="2027-09-01">
   <owner>wylieb@chromium.org</owner>
   <owner>chrome-collections@google.com</owner>
   <summary>
-    Records the roundtrip duration (in milliseconds) from initiating a browsing
-    history query pass in BrowsingHistoryService (on initial load, search, or
-    continuation pagination) to delivering the assembled results to the
-    BrowsingHistoryDriver. Logged across Desktop, Android, and iOS.
+    Records the time (in milliseconds) a browsing history query pass in
+    BrowsingHistoryService (on initial load, search, or continuation pagination)
+    spends fetching results plus the time it spends combining them into History
+    entries, i.e. History.BrowsingHistory.FetchDuration +
+    History.BrowsingHistory.CombineDuration. The critical actions lookup, which
+    runs between the two, is not included (it's recorded separately in
+    HistoryPage.CriticalActionsQueryTime). Recorded once per page of results
+    returned to the BrowsingHistoryDriver. Not recorded for passes that end in a
+    Web History retry, or that are superseded by a new query before they return.
+    Before M161, it was also recorded for passes superseded during the critical
+    actions lookup. Logged across Desktop, Android, and iOS.
   </summary>
 </histogram>
 
 <histogram name="History.BrowsingHistoryResult.DuplicateVisitsCount"
-    units="visits" expires_after="2027-04-04">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+    units="visits" expires_after="2027-06-06">
+  <owner>aisulu@google.com</owner>
   <owner>azamatmz@google.com</owner>
+  <owner>chrome-browser-privacy-team@google.com</owner>
   <component>1456716</component>
   <summary>
     Recorded whenever history data is queried for display on chrome://history
@@ -122,25 +164,28 @@ chromium-metrics-reviews@google.com.
     are not merged together (except on iOS). Unlike
     History.BrowsingHistoryResult.DuplicateVisitsCount2, the query removes some
     duplicates in the database (QueryOptions::REMOVE_*), and those are not
-    counted. Recorded on Android and iOS only since M159; see
-    History.BrowsingHistoryResult.DuplicateVisitsCount2 for Desktop.
+    counted. Recorded on Android and iOS only from M159, and on iOS only since
+    M161; see History.BrowsingHistoryResult.DuplicateVisitsCount2 for Desktop
+    and Android.
   </summary>
 </histogram>
 
 <histogram name="History.BrowsingHistoryResult.DuplicateVisitsCount2"
-    units="visits" expires_after="2027-04-04">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+    units="visits" expires_after="2027-06-06">
+  <owner>aisulu@google.com</owner>
   <owner>azamatmz@google.com</owner>
+  <owner>chrome-browser-privacy-team@google.com</owner>
   <component>1456716</component>
   <summary>
-    Recorded on Desktop each time BrowsingHistoryService returns a batch of
-    results to chrome://history (on open, when scrolling to the end of the list
-    or when the list doesn't fill the window, or on a new search). Records the
-    number of visits merged into other entries, counted in C++ after the
-    database query. Visits are merged if they have the same URL on the same day,
-    or the same host and title if kBrowsingHistorySimilarVisitsGrouping is
-    enabled. Actor and user visits are not merged together.
+    Recorded on Desktop, and on Android since M161, each time
+    BrowsingHistoryService returns a batch of results to chrome://history (on
+    open, when scrolling to the end of the list or when the list doesn't fill
+    the window, or on a new search). Records the number of visits merged into
+    other entries, counted in C++ after the database query. Visits are merged if
+    they have the same URL (and app, on Android) on the same day, or the same
+    host and title (and app, on Android) if
+    kBrowsingHistorySimilarVisitsGrouping is enabled. Actor and user visits are
+    not merged together.
   </summary>
 </histogram>
 
@@ -155,10 +200,10 @@ chromium-metrics-reviews@google.com.
     available list, and when the user changes the search terms). Records the
     number of {LocalOrRemote} visits from {VisitAge}.
 
-    Counts entries after BrowsingHistoryService merges visits. Since M159,
-    chrome://history queries with QueryOptions::KEEP_ALL_DUPLICATES, so a batch
-    holds a fixed number of visits rather than entries, and Desktop values
-    decrease from M159.
+    Counts entries after BrowsingHistoryService merges visits. Since M159 on
+    Desktop and M161 on Android, chrome://history queries with
+    QueryOptions::KEEP_ALL_DUPLICATES, so a batch holds a fixed number of visits
+    rather than entries, and values decrease from those milestones.
   </summary>
   <token key="LocalOrRemote">
     <variant name="Combined" summary="combined (local and remote)"/>
@@ -172,7 +217,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ClearBrowsingData.Duration.ChromeTask.{Task}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>dullweber@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <component>1456716</component>
@@ -299,7 +344,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ClearBrowsingData.Duration.Task.{Task}" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>dullweber@chromium.org</owner>
   <owner>msramek@chromium.org</owner>
   <component>1456716</component>
@@ -311,6 +356,7 @@ chromium-metrics-reviews@google.com.
   <token key="Task">
     <variant name="AuthCache" summary="AuthCache"/>
     <variant name="ChannelIds" summary="ChannelIds"/>
+    <variant name="ClientCertCache" summary="ClientCertCache"/>
     <variant name="CodeCaches" summary="CodeCaches"/>
     <variant name="Downloads" summary="Downloads"/>
     <variant name="EmbedderData" summary="EmbedderData"/>
@@ -445,18 +491,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="History.Clusters.Actions.DidMakeQuery" enum="BooleanQueried"
-    expires_after="2025-06-08">
-  <owner>mcrouse@chromium.org</owner>
-  <owner>chrome-journeys@google.com</owner>
-  <component>1457319</component>
-  <summary>
-    Logged when the user closes the chrome://history/journeys page (e.g. closed
-    tab, navigated in the same tab, or closed browser). Logs whether the user
-    made a query on their history from the journeys page.
-  </summary>
-</histogram>
-
 <histogram name="History.Clusters.Actions.FinalState.Number{Event}"
     units="count" expires_after="never">
 <!-- expires-never: part of vital metric ChromeSearch.Actions -->
@@ -480,19 +514,6 @@ chromium-metrics-reviews@google.com.
         summary="Toggles to from basic history UI"/>
     <variant name="VisibilityToggles" summary="Journeys UI toggles on/off"/>
   </token>
-</histogram>
-
-<histogram name="History.Clusters.Actions.FinalState.WasSuccessful"
-    enum="BooleanSuccess" expires_after="2025-09-14">
-  <owner>mcrouse@chromium.org</owner>
-  <owner>chrome-journeys@google.com</owner>
-  <component>1457319</component>
-  <summary>
-    Logged when the user closes the chrome://history/journeys page (e.g., closed
-    tab, navigated in the same tab, or closed browser). Logs whether the users
-    interaction with the UI was deemed successful or not. Success is defined as
-    a link was clicked, a cluster was opened, or a deletion event occurred.
-  </summary>
 </histogram>
 
 <histogram name="History.Clusters.Actions.InitialState"
@@ -681,18 +702,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="History.Clusters.KeywordCache.LoadCachesFromPrefs.Latency"
-    units="ms" expires_after="2025-06-08">
-  <owner>pnoland@chromium.org</owner>
-  <owner>chrome-journeys@google.com</owner>
-  <component>1457319</component>
-  <summary>
-    Records the amount of time spent reading all caches from the pref service
-    and deserializing them. Recorded when these caches are read from prefs,
-    which is once at startup. This is not recorded if the pref service is null.
-  </summary>
-</histogram>
-
 <histogram name="History.Clusters.KeywordCache.ThreadTime" units="ms"
     expires_after="2025-07-06">
   <owner>manukh@chromium.org</owner>
@@ -704,24 +713,6 @@ chromium-metrics-reviews@google.com.
 
     See History.Clusters.KeywordCache.Latency for the full wall clock time.
   </summary>
-</histogram>
-
-<histogram name="History.Clusters.KeywordCache.WriteCache.{CacheType}.Latency"
-    units="ms" expires_after="2024-10-06">
-  <owner>pnoland@chromium.org</owner>
-  <owner>chrome-journeys@google.com</owner>
-  <component>1457319</component>
-  <summary>
-    Records the amount of time spent serializing and writing a keyword cache to
-    the pref service. Recorded every time a cache is written to prefs, which is
-    every time one is updated. This is not recorded if the pref service is null.
-  </summary>
-  <token key="CacheType">
-    <variant name="All"
-        summary="Records time spent writing the 'all keywords' cache."/>
-    <variant name="Short"
-        summary="Records time spent writing the short keyword cache."/>
-  </token>
 </histogram>
 
 <histogram name="History.Clusters.MaxClusterLabelDuplicates" units="clusters"
@@ -821,18 +812,6 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
-<histogram name="History.Clusters.UIActions.ToggledVisibility"
-    enum="BooleanVisible" expires_after="2024-04-28">
-  <owner>mahmadi@chromium.org</owner>
-  <owner>chrome-journeys@google.com</owner>
-  <component>1457319</component>
-  <summary>
-    Recorded every time the user toggles the visibility of the history clusters
-    Web UI shown at chrome://history/journeys from the history Web UI sidebar.
-    The value represents the visibility of the history clusters Web UI.
-  </summary>
-</histogram>
-
 <histogram name="History.Clusters.UIActions.{VisitType}Visit.{VisitAction}"
     units="index" expires_after="2025-06-22">
   <owner>mahmadi@chromium.org</owner>
@@ -888,7 +867,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DatabaseSqliteError" enum="SqliteLoggedResultCode"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>chrome-journeys@google.com</owner>
   <component>1456716</component>
@@ -899,7 +878,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DatabaseTooOld" enum="HistoryDatabaseVersion"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>jpgravel@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <component>1456716</component>
@@ -910,7 +889,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DatabaseVersion" enum="HistoryDatabaseVersion"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>jpgravel@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <component>1456716</component>
@@ -922,7 +901,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount1Day_V3" units="domains"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -963,7 +942,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount1Day_V4" units="domains"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -1000,7 +979,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount28Day_V3" units="domains"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -1041,7 +1020,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount28Day_V4" units="domains"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -1078,7 +1057,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount7Day_V3" units="domains"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -1119,7 +1098,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.DomainCount7Day_V4" units="domains"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>mjzhang@chromium.org</owner>
   <owner>chrome-analysis-team@google.com</owner>
@@ -1156,7 +1135,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.CacheHit" enum="Boolean"
-    expires_after="2026-05-03">
+    expires_after="2027-12-01">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1168,7 +1147,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.CpuUsage2" units="1/100 %"
-    expires_after="2027-03-14">
+    expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1282,7 +1261,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="History.Embeddings.Embedder.PassageEmbeddingsGenerationDuration"
-    units="ms" expires_after="2027-03-21">
+    units="ms" expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1293,7 +1272,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="History.Embeddings.Embedder.PassageEmbeddingsGenerationThreadDuration"
-    units="ms" expires_after="2027-03-21">
+    units="ms" expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1304,7 +1283,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.PassageTokenCount" units="tokens"
-    expires_after="2026-07-05">
+    expires_after="2027-12-01">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1314,7 +1293,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.QueryEmbeddingsGenerationDuration"
-    units="ms" expires_after="2026-11-22">
+    units="ms" expires_after="2027-12-01">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1337,7 +1316,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.SentencePieceModelLoadDuration"
-    units="ms" expires_after="2026-05-03">
+    units="ms" expires_after="2027-12-01">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1357,7 +1336,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.Embeddings.Embedder.TokenizationDuration" units="ms"
-    expires_after="2026-09-06">
+    expires_after="2027-12-01">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -1479,7 +1458,8 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="History.FaviconDatabaseSizeMB" units="MB" expires_after="M160">
+<histogram name="History.FaviconDatabaseSizeMB" units="MB"
+    expires_after="2027-05-23">
   <owner>pkotwicz@chromium.org</owner>
   <owner>mastiz@chromium.org</owner>
   <component>1456716</component>
@@ -1491,7 +1471,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ForeignVisitsLegacy" units="visits"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>treib@chromium.org</owner>
   <component>1456716</component>
   <summary>
@@ -1504,7 +1484,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ForeignVisitsNotRemapped" units="visits"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>treib@chromium.org</owner>
   <component>1456716</component>
   <summary>
@@ -1517,7 +1497,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ForeignVisitsRemappableFrom" units="visits"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>treib@chromium.org</owner>
   <component>1456716</component>
   <summary>
@@ -1530,7 +1510,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.ForeignVisitsRemappableOpener" units="visits"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>treib@chromium.org</owner>
   <component>1456716</component>
   <summary>
@@ -1554,7 +1534,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.HistoryPageView" enum="HistoryPageView"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>calamity@chromium.org</owner>
   <owner>src/chrome/browser/resources/history/OWNERS</owner>
   <component>1456716</component>
@@ -1692,9 +1672,10 @@ chromium-metrics-reviews@google.com.
     HistoryBackend::QueryHistoryBasic to scan visits, look up URL rows, and
     attach visit content annotations.
 
-    Since M159, chrome://history queries with QueryOptions::KEEP_ALL_DUPLICATES,
-    so the database no longer skips earlier same-day visits to a URL for that
-    query, and Desktop values may change from M159.
+    Since M159 on Desktop and M161 on Android, chrome://history queries with
+    QueryOptions::KEEP_ALL_DUPLICATES, so the database no longer skips earlier
+    same-day visits to a URL for that query, and values may change from those
+    milestones.
   </summary>
 </histogram>
 
@@ -1706,9 +1687,9 @@ chromium-metrics-reviews@google.com.
     Records the number of URLResult items assembled and returned by
     HistoryBackend::QueryHistoryBasic.
 
-    Since M159, chrome://history queries with QueryOptions::KEEP_ALL_DUPLICATES,
-    so results include earlier same-day visits to a URL, and Desktop values
-    increase from M159.
+    Since M159 on Desktop and M161 on Android, chrome://history queries with
+    QueryOptions::KEEP_ALL_DUPLICATES, so results include earlier same-day
+    visits to a URL, and values increase from those milestones.
   </summary>
 </histogram>
 
@@ -1741,7 +1722,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.QueryMostVisitedURLsTime" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mahmadi@chromium.org</owner>
   <owner>chrome-desktop-search@google.com</owner>
   <summary>
@@ -1819,7 +1800,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="History.SyncedJourneys.DatabaseOperationSuccess.{JourneysDbOperation}"
-    enum="BooleanSuccess" expires_after="2027-01-05">
+    enum="BooleanSuccess" expires_after="2027-11-24">
   <owner>hempjudith@google.com</owner>
   <owner>chrome-sequel-dev@google.com</owner>
   <summary>
@@ -1842,7 +1823,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.SyncedJourneys.Resolution.Result"
-    enum="SyncedJourneyResolutionResult" expires_after="2027-01-05">
+    enum="SyncedJourneyResolutionResult" expires_after="2027-11-24">
   <owner>hempjudith@google.com</owner>
   <owner>chrome-sequel-dev@google.com</owner>
   <summary>
@@ -1859,20 +1840,7 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="History.TopSites.QueryFromHistoryTime" units="ms"
-    expires_after="2025-06-08">
-  <owner>mahmadi@chromium.org</owner>
-  <owner>chrome-omnibox-team@google.com</owner>
-  <summary>
-    The amount of time it takes to asynchronously query the most visited URLs
-    and the most repeated queries, if applicable, from the history service.
-    Excludes the case where local HistoryDatabase db_ is unavailable, i.e. where
-    the query doesn't really happen. Emitted on NTP load and on omnibox popup
-    shown on Android where the Most Visited tiles are shown.
-  </summary>
-</histogram>
-
-<histogram name="History.URLTableCount" units="URLs" expires_after="2027-03-21">
+<histogram name="History.URLTableCount" units="URLs" expires_after="2027-05-23">
   <owner>mpearson@chromium.org</owner>
   <owner>sky@chromium.org</owner>
   <component>1456716</component>
@@ -1991,7 +1959,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.VisitTableCount" units="visits"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>mpearson@chromium.org</owner>
   <owner>sky@chromium.org</owner>
   <component>1456716</component>
@@ -2025,7 +1993,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.WebHistoryRequestOutcome.{RequestType}"
-    enum="WebHistoryRequestOutcome" expires_after="2027-04-11">
+    enum="WebHistoryRequestOutcome" expires_after="2027-06-13">
   <owner>treib@chromium.org</owner>
   <owner>src/components/history/OWNERS</owner>
   <component>1456716</component>
@@ -2041,7 +2009,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="History.WeeklyHostCount" units="hosts"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>mpearson@chromium.org</owner>
   <owner>sky@chromium.org</owner>
   <component>1456716</component>
@@ -2065,8 +2033,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="HistoryPage.ActorContextMenuActions"
-    enum="VisitContextMenuAction" expires_after="2027-04-04">
-  <owner>zalmashni@google.com</owner>
+    enum="VisitContextMenuAction" expires_after="2027-06-06">
+  <owner>aisulu@google.com</owner>
+  <owner>azamatmz@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Recorded for each context menu action click on an actor-annotated visit in
@@ -2075,8 +2044,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="HistoryPage.ActorItemsShown" enum="BooleanVisible"
-    expires_after="2027-04-04">
-  <owner>zalmashni@google.com</owner>
+    expires_after="2027-06-06">
+  <owner>aisulu@google.com</owner>
+  <owner>azamatmz@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Records if actor-annotated visits are contained in the history items shown
@@ -2091,9 +2061,29 @@ chromium-metrics-reviews@google.com.
   <owner>polonium@google.com</owner>
   <summary>
     Records the category of critical action (e.g. form fill, password manager
-    login, federated login, download, or OTP) opened from the chrome://history
-    page. Recorded in WebUI when the user clicks an action linkout row under a
-    history visit to navigate to its external management surface.
+    login, federated login, download, or OTP) opened from the history page: in
+    the chrome://history WebUI (when the user activates via click, Enter, or
+    Space the service linkout button on an expanded critical action row), and in
+    the native history UI on Android. Prior to November 2026, the
+    chrome://history WebUI recorded this on a click anywhere in the critical
+    action row. Not recorded for the chat linkout (Open chat) button; see
+    HistoryPage.CriticalAction.OpenChatClick.
+  </summary>
+</histogram>
+
+<histogram name="HistoryPage.CriticalAction.OpenChatClick"
+    enum="CriticalActionType" expires_after="2027-11-01">
+  <owner>heychirag@google.com</owner>
+  <owner>kalinino@google.com</owner>
+  <owner>polonium@google.com</owner>
+  <summary>
+    Records the category of critical action whose Open chat button was clicked
+    on an expanded critical action row on chrome://history. Only recorded when
+    action-level chat linkouts are enabled, since the button isn't shown
+    otherwise. Recorded on click, before and regardless of whether the
+    conversation is successfully opened. The outcome of the resulting open
+    attempt is recorded in
+    CriticalActions.OpenConversationResult.CriticalActionRow.
   </summary>
 </histogram>
 
@@ -2116,14 +2106,17 @@ chromium-metrics-reviews@google.com.
   <summary>
     Records the time (in milliseconds) taken to query and retrieve critical
     actions from the local database for history visits. Recorded each time
-    BrowsingHistoryService assembles a batch of history results with local visit
-    IDs and completes fetching their corresponding critical actions.
+    BrowsingHistoryService fetches a batch of history results with local visit
+    IDs and completes fetching their corresponding critical actions. The lookup
+    runs on the batch's local visits before they're combined into History
+    entries.
   </summary>
 </histogram>
 
 <histogram name="HistoryPage.NonActorContextMenuActions"
-    enum="VisitContextMenuAction" expires_after="2027-04-04">
-  <owner>zalmashni@google.com</owner>
+    enum="VisitContextMenuAction" expires_after="2027-06-06">
+  <owner>aisulu@google.com</owner>
+  <owner>azamatmz@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Recorded for each context menu action click on a regular (non-actor
@@ -2165,8 +2158,8 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="HistoryPage.TimePeriodFilterSelected"
     enum="HistoryTimePeriodOptionId" expires_after="2027-05-06">
-  <owner>zalmashni@google.com</owner>
-  <owner>rainhard@chromium.org</owner>
+  <owner>aisulu@google.com</owner>
+  <owner>azamatmz@google.com</owner>
   <owner>chrome-browser-privacy-team@google.com</owner>
   <summary>
     Records the time period option the user selected in the time period filter

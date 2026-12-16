@@ -7,9 +7,11 @@
 
 #include <memory>
 #include <optional>
+#include <string_view>
 
 #include "base/containers/flat_set.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/scoped_observation.h"
 #include "base/supports_user_data.h"
 #include "build/build_config.h"
@@ -26,6 +28,7 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_process_host_observer.h"
 #include "content/public/browser/weak_document_ptr.h"
+#include "mojo/public/cpp/bindings/generic_pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver.h"
@@ -34,14 +37,19 @@
 #include "net/base/isolation_info.h"
 #include "net/storage_access_api/status.h"
 #include "services/device/public/cpp/compute_pressure/buildflags.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/mojom/client_security_state.mojom.h"
+#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-forward.h"
 #include "third_party/blink/public/common/scheduler/web_scheduler_tracked_feature.h"
 #include "third_party/blink/public/common/service_worker/service_worker_status_code.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
+#include "third_party/blink/public/mojom/background_sync/background_sync.mojom-forward.h"
 #include "third_party/blink/public/mojom/blob/blob_url_store.mojom-forward.h"
 #include "third_party/blink/public/mojom/broadcastchannel/broadcast_channel.mojom.h"
+#include "third_party/blink/public/mojom/browser_interface_broker.mojom.h"
 #include "third_party/blink/public/mojom/frame/back_forward_cache_controller.mojom.h"
 #include "third_party/blink/public/mojom/hid/hid.mojom-forward.h"
 #include "third_party/blink/public/mojom/idle/idle_manager.mojom-forward.h"
@@ -124,7 +132,9 @@ class CONTENT_EXPORT DedicatedWorkerHost final
       base::WeakPtr<CrossOriginEmbedderPolicyReporter> creator_coep_reporter,
       const base::UnguessableToken& creator_network_restrictions_id,
       mojo::PendingReceiver<blink::mojom::DedicatedWorkerHost> host,
-      net::StorageAccessApiStatus storage_access_api_status);
+      net::StorageAccessApiStatus storage_access_api_status,
+      const network::PermissionsPolicy* creator_permissions_policy,
+      network::ParsedPermissionsPolicy allow_parameter);
 
   DedicatedWorkerHost(const DedicatedWorkerHost&) = delete;
   DedicatedWorkerHost& operator=(const DedicatedWorkerHost&) = delete;
@@ -135,10 +145,18 @@ class CONTENT_EXPORT DedicatedWorkerHost final
       mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker> receiver);
 
   const blink::DedicatedWorkerToken& GetToken() const { return token_; }
+  // Returns the token that identifies this worker to DevTools. It is the ID of
+  // the DevTools agent host of this worker. The browser makes this token and
+  // sends it to the renderer in OnWorkerHostCreated(). Use this token, and not
+  // GetToken(), for DevTools, because the renderer chooses GetToken().
+  const blink::DevToolsWorkerToken& GetDevToolsToken() const {
+    return devtools_token_;
+  }
   RenderProcessHost* GetProcessHost() const { return worker_process_host_; }
   const blink::StorageKey& GetWorkerStorageKey() const {
     return worker_storage_key_;
   }
+  const url::Origin& renderer_origin() const { return renderer_origin_; }
   net::StorageAccessApiStatus storage_access_api_status() const {
     return storage_access_api_status_;
   }
@@ -168,6 +186,12 @@ class CONTENT_EXPORT DedicatedWorkerHost final
   }
   WeakDocumentPtr creator_document() const { return ancestor_document_; }
 
+  const network::PermissionsPolicy* GetPermissionsPolicy() const {
+    return permissions_policy_.get();
+  }
+
+  bool IsFeatureEnabled(network::mojom::PermissionsPolicyFeature feature) const;
+
   void CreateContentSecurityNotifier(
       mojo::PendingReceiver<blink::mojom::ContentSecurityNotifier> receiver);
   void CreateIdleManager(
@@ -180,6 +204,12 @@ class CONTENT_EXPORT DedicatedWorkerHost final
 #endif
   void CreateWebUsbService(
       mojo::PendingReceiver<blink::mojom::WebUsbService> receiver);
+  void CreateOneShotSyncService(
+      mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
+          receiver);
+  void CreatePeriodicSyncService(
+      mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
+          receiver);
   void CreateWebSocketConnector(
       mojo::PendingReceiver<blink::mojom::WebSocketConnector> receiver);
   void CreateWebTransportConnector(
@@ -225,6 +255,12 @@ class CONTENT_EXPORT DedicatedWorkerHost final
 
   void ReportNoBinderForInterface(const std::string& error);
 
+  // Marks script load as started for unit tests that construct
+  // `DedicatedWorkerHost` directly without running `DidStartScriptLoad()`;
+  // `policy_container_host_` and `worker_client_security_state_` remain
+  // unpopulated.
+  void MarkScriptLoadStartedForTesting() { script_load_started_ = true; }
+
   const net::NetworkIsolationKey& GetNetworkIsolationKey() const {
     return isolation_info_.network_isolation_key();
   }
@@ -263,6 +299,10 @@ class CONTENT_EXPORT DedicatedWorkerHost final
     return broker_receiver_;
   }
 
+  // blink::mojom::DedicatedWorkerHost:
+  void SetPermissionsPolicyHeader(const network::ParsedPermissionsPolicy&
+                                      permissions_policy_header) override;
+
   // blink::mojom::BackForwardCacheControllerHost:
   void EvictFromBackForwardCache(
       blink::mojom::RendererEvictionReason reason,
@@ -293,9 +333,14 @@ class CONTENT_EXPORT DedicatedWorkerHost final
   const BackForwardCacheBlockingDetails& GetBackForwardCacheBlockingDetails()
       const;
 
-  // This is called when out-of-process Network Service crashes,
-  // or when DevTools updates its network interception.
+  // This is called when out-of-process Network Service crashes, when an
+  // in-process URLLoaderFactory disconnect is observed (see
+  // `url_loader_factory::ShouldObserveURLLoaderFactoryDisconnect()`), or when
+  // DevTools updates its network interception.
   void UpdateSubresourceLoaderFactories();
+
+  void FlushNetworkAndSubresourceLoaderInterfacesForTesting(
+      bool do_nothing_if_no_network_service_connection);
 
   base::WeakPtr<ServiceWorkerClient> GetServiceWorkerClient();
 
@@ -308,6 +353,31 @@ class CONTENT_EXPORT DedicatedWorkerHost final
 
  private:
   friend class DedicatedWorkerServiceImplTest;
+
+  // BrowserInterfaceBroker wrapper that gates all interface binding requests on
+  // `VerifyScriptLoadStarted()` before delegating to
+  // `BrowserInterfaceBrokerImpl`.
+  class DedicatedWorkerInterfaceBroker final
+      : public blink::mojom::BrowserInterfaceBroker {
+   public:
+    explicit DedicatedWorkerInterfaceBroker(DedicatedWorkerHost& host);
+    ~DedicatedWorkerInterfaceBroker() override;
+
+    void GetInterface(mojo::GenericPendingReceiver receiver) override;
+
+   private:
+    const raw_ref<DedicatedWorkerHost> host_;
+    BrowserInterfaceBrokerImpl<DedicatedWorkerHost, const url::Origin&> impl_;
+  };
+
+  // Verifies that `DidStartScriptLoad()` has succeeded before binding
+  // worker-scoped interfaces over `BrowserInterfaceBroker`. Returns true when
+  // `script_load_started_` is true, or when `bypass_killswitch` is false and
+  // `features::kVerifyScriptLoadStartedForDedicatedWorkerBinders` is disabled.
+  // Otherwise returns false, reporting a bad Mojo message when
+  // `broker_receiver_.is_bound()` and `mojo::IsInMessageDispatch()`.
+  bool VerifyScriptLoadStarted(std::string_view interface_name,
+                               bool bypass_killswitch);
 
   // RenderProcessHostObserver:
   void RenderProcessExited(RenderProcessHost* render_process_host,
@@ -363,6 +433,9 @@ class CONTENT_EXPORT DedicatedWorkerHost final
 
   // The renderer generated ID of this worker, unique across all processes.
   const blink::DedicatedWorkerToken token_;
+
+  // The browser generated token that identifies this worker to DevTools.
+  const blink::DevToolsWorkerToken devtools_token_;
 
   // The RenderProcessHost that hosts this worker. This outlives `this`.
   const raw_ptr<RenderProcessHost> worker_process_host_;
@@ -448,16 +521,24 @@ class CONTENT_EXPORT DedicatedWorkerHost final
   // The interfaces that can be requested from this broker are defined in the
   // content/browser/browser_interface_binders.cc file, in the functions which
   // take a `DedicatedWorkerHost*` parameter.
-  BrowserInterfaceBrokerImpl<DedicatedWorkerHost, const url::Origin&> broker_{
-      this};
+  DedicatedWorkerInterfaceBroker broker_{*this};
   mojo::Receiver<blink::mojom::BrowserInterfaceBroker> broker_receiver_{
       &broker_};
+  // Held until `SetPermissionsPolicyHeader()` initializes `permissions_policy_`
+  // when `kPermissionsPolicyForDedicatedWorkers` is enabled.
+  mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker>
+      pending_broker_receiver_;
   mojo::Receiver<blink::mojom::DedicatedWorkerHost> host_receiver_;
   mojo::Receiver<blink::mojom::BackForwardCacheControllerHost>
       back_forward_cache_controller_host_receiver_{this};
 
   // Indicates if subresource loaders of this worker support file URLs.
   bool file_url_support_ = false;
+
+  // Set to true once `DidStartScriptLoad()` has passed all checks (including
+  // `CheckCOEP()`) and is ready to notify the renderer via
+  // `OnScriptLoadStarted()`.
+  bool script_load_started_ = false;
 
   // For observing Network Service connection errors only.
   mojo::Remote<network::mojom::URLLoaderFactory>
@@ -483,6 +564,13 @@ class CONTENT_EXPORT DedicatedWorkerHost final
   // JavaScript / WebAssembly resources.
   CodeCacheHostImpl::ReceiverSet code_cache_host_receivers_;
 
+  // Background Sync services bound by this worker. Owned here so pipes are
+  // closed when this DedicatedWorkerHost is destroyed.
+  mojo::UniqueReceiverSet<blink::mojom::OneShotBackgroundSyncService>
+      one_shot_background_sync_services_;
+  mojo::UniqueReceiverSet<blink::mojom::PeriodicBackgroundSyncService>
+      periodic_background_sync_services_;
+
   BackForwardCacheBlockingDetails bfcache_blocking_details_;
 
   // This tracks whether the document that created this dedicated worker had
@@ -507,6 +595,17 @@ class CONTENT_EXPORT DedicatedWorkerHost final
   // The policy container host for this worker. Initialized in
   // `DidStartScriptLoad()`.
   scoped_refptr<PolicyContainerHost> policy_container_host_;
+
+  // The permissions policy of the creator context, used to compute
+  // `permissions_policy_` when `SetPermissionsPolicyHeader()` is called.
+  const std::unique_ptr<network::PermissionsPolicy> creator_permissions_policy_;
+
+  // The permissions policy parsed from the `allow` option of WorkerOptions.
+  const network::ParsedPermissionsPolicy allow_parameter_;
+
+  // The permissions policy of this worker. Initialized when
+  // `SetPermissionsPolicyHeader()` is called by the renderer.
+  std::unique_ptr<network::PermissionsPolicy> permissions_policy_;
 
   base::WeakPtrFactory<DedicatedWorkerHost> weak_factory_{this};
 };

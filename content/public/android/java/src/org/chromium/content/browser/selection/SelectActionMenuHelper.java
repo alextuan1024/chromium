@@ -29,12 +29,11 @@ import org.chromium.base.StrictModeContext;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.content.R;
-import org.chromium.content_public.browser.PendingSelectionMenu;
-import org.chromium.content_public.browser.SelectionClient;
-import org.chromium.content_public.browser.SelectionClient.Result;
-import org.chromium.content_public.browser.SelectionMenuItem;
-import org.chromium.content_public.browser.SelectionMenuItem.ItemGroupOffset;
-import org.chromium.content_public.browser.selection.SelectionActionMenuDelegate;
+import org.chromium.content_public.browser.selection.PendingSelectionMenu;
+import org.chromium.content_public.browser.selection.SelectionClient;
+import org.chromium.content_public.browser.selection.SelectionClient.Result;
+import org.chromium.content_public.browser.selection.SelectionMenuItem;
+import org.chromium.content_public.browser.selection.SelectionMenuItem.ItemGroupOffset;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -80,43 +79,16 @@ public class SelectActionMenuHelper {
         boolean canPasteAsPlainText();
     }
 
-    /** Ephemeral class used to customize menu items as they're built and added to the menu. */
-    @VisibleForTesting
-    /* package */ static class ItemBuilder {
-        private final @Nullable SelectionActionMenuDelegate mDelegate;
-        private final @MenuType int mMenuType;
-        private final boolean mIsSelectionReadOnly;
-        private final String mSelectedText;
-
-        /* package */ ItemBuilder(
-                @Nullable SelectionActionMenuDelegate delegate,
-                @MenuType int menuType,
-                boolean isSelectionReadOnly,
-                String selectedText) {
-            mDelegate = delegate;
-            mMenuType = menuType;
-            mIsSelectionReadOnly = isSelectionReadOnly;
-            mSelectedText = selectedText;
-        }
-
-        private @Nullable SelectionMenuItem buildItem(SelectionMenuItem.Builder pendingItem) {
-            if (mDelegate != null) {
-                return mDelegate.buildItem(
-                        mMenuType, mIsSelectionReadOnly, mSelectedText, pendingItem);
-            }
-            return pendingItem.build();
-        }
-    }
-
     // Do not instantiate.
     private SelectActionMenuHelper() {}
 
-    /** Removes all the menu item groups potentially added using {@link #getMenuItems}. */
+    /** Removes all the menu item groups potentially added using {@link #populateMenuItems}. */
     public static void removeAllAddedGroupsFromMenu(Menu menu) {
         // Only remove action mode items we added. See more http://crbug.com/709878.
         menu.removeGroup(R.id.select_action_menu_default_items);
         menu.removeGroup(R.id.select_action_menu_assist_items);
         menu.removeGroup(R.id.select_action_menu_text_processing_items);
+        menu.removeGroup(R.id.select_action_menu_delegate_items);
         menu.removeGroup(android.R.id.textAssist);
     }
 
@@ -127,51 +99,30 @@ public class SelectActionMenuHelper {
      * @param menu the pending menu used to build the context menu. Items should be added via add().
      * @param context the context used by the menu.
      * @param classificationResult the text classification result.
-     * @param menuType whether the menu is a floating action mode menu or a dropdown menu.
-     * @param isSelectionPassword true if the selection is a password.
-     * @param isSelectionReadOnly true if the selection is non-editable.
-     * @param selectedText the text that is currently selected for this menu.
      * @param isTextProcessingAllowed whether to show text processing items in this menu.
-     * @param selectionActionMenuDelegate a delegate which can edit or add additional menu items.
      */
     public static void populateMenuItems(
             TextSelectionCapabilitiesDelegate delegate,
             PendingSelectionMenu menu,
             Context context,
-            SelectionClient.@Nullable Result classificationResult,
-            @MenuType int menuType,
-            boolean isSelectionPassword,
-            boolean isSelectionReadOnly,
-            String selectedText,
-            boolean isTextProcessingAllowed,
-            @Nullable SelectionActionMenuDelegate selectionActionMenuDelegate) {
-
+            @Nullable Result classificationResult,
+            boolean isTextProcessingAllowed) {
         // Add the groups in order. We sort the items on order when we create the menu and the sort
         // is stable so this ensures that the primary assist item will always appear first even if
         // another item has order 0.
         SelectionMenuItem primaryAssistItem =
-                getPrimaryAssistItem(context, selectedText, classificationResult);
+                getPrimaryAssistItem(context, menu.getSelectedText(), classificationResult);
         if (primaryAssistItem != null) menu.addMenuItem(primaryAssistItem);
-        ItemBuilder builder =
-                new ItemBuilder(
-                        selectionActionMenuDelegate, menuType, isSelectionReadOnly, selectedText);
-        addDefaultItems(menu, context, delegate, menuType, builder, selectionActionMenuDelegate);
+        addDefaultItems(menu, context, delegate);
         addSecondaryAssistItems(menu, classificationResult);
-        addTextProcessingItems(
-                menu,
-                context,
-                menuType,
-                isSelectionPassword,
-                isSelectionReadOnly,
-                selectedText,
-                isTextProcessingAllowed,
-                builder,
-                selectionActionMenuDelegate);
-        if (selectionActionMenuDelegate != null) {
-            menu.addAll(
-                    selectionActionMenuDelegate.getAdditionalMenuItems(
-                            menuType, isSelectionPassword, isSelectionReadOnly, selectedText));
-        }
+        addTextProcessingItems(menu, context, isTextProcessingAllowed);
+        menu.addAll(
+                menu.getDelegate()
+                        .getAdditionalMenuItems(
+                                menu.getType(),
+                                menu.isPassword(),
+                                menu.isReadOnly(),
+                                menu.getSelectedText()));
     }
 
     private static @Nullable SelectionMenuItem getPrimaryAssistItem(
@@ -200,41 +151,26 @@ public class SelectActionMenuHelper {
     static void addDefaultItems(
             PendingSelectionMenu menu,
             @Nullable Context context,
-            TextSelectionCapabilitiesDelegate delegate,
-            @MenuType int menuType,
-            ItemBuilder builder,
-            @Nullable SelectionActionMenuDelegate selectionActionMenuDelegate) {
-        // If the delegate is null, use the static default implementation. Otherwise call the method
-        // on the delegate.
-        @DefaultItem
-        int[] itemOrder =
-                selectionActionMenuDelegate == null
-                        ? SelectionActionMenuDelegate.getDefaultMenuItemOrder()
-                        : selectionActionMenuDelegate.getDefaultMenuItemOrder(menuType);
+            TextSelectionCapabilitiesDelegate delegate) {
+        @DefaultItem int[] itemOrder = menu.getDelegate().getDefaultMenuItemOrder(menu.getType());
         for (int pos = 0; pos < itemOrder.length; pos++) {
             @DefaultItem int item = itemOrder[pos];
             switch (item) {
-                case DefaultItem.CUT ->
-                        menu.maybeAddMenuItem(builder.buildItem(cut(pos, delegate.canCut())));
-                case DefaultItem.COPY ->
-                        menu.maybeAddMenuItem(builder.buildItem(copy(pos, delegate.canCopy())));
-                case DefaultItem.PASTE ->
-                        menu.maybeAddMenuItem(builder.buildItem(paste(pos, delegate.canPaste())));
+                case DefaultItem.CUT -> menu.maybeAddMenuItem(cut(pos, delegate.canCut()));
+                case DefaultItem.COPY -> menu.maybeAddMenuItem(copy(pos, delegate.canCopy()));
+                case DefaultItem.PASTE -> menu.maybeAddMenuItem(paste(pos, delegate.canPaste()));
                 case DefaultItem.PASTE_AS_PLAIN_TEXT ->
                         menu.maybeAddMenuItem(
-                                builder.buildItem(
-                                        pasteAsPlainText(
-                                                context, pos, delegate.canPasteAsPlainText())));
+                                pasteAsPlainText(context, pos, delegate.canPasteAsPlainText()));
                 case DefaultItem.SHARE ->
                         menu.maybeAddMenuItem(
-                                builder.buildItem(
-                                        share(context, pos, delegate.canShare(menuType))));
+                                share(context, pos, delegate.canShare(menu.getType())));
                 case DefaultItem.SELECT_ALL ->
                         menu.maybeAddMenuItem(
-                                builder.buildItem(selectAll(pos, delegate.canSelectAll(menuType))));
+                                selectAll(pos, delegate.canSelectAll(menu.getType())));
                 case DefaultItem.WEB_SEARCH ->
                         menu.maybeAddMenuItem(
-                                builder.buildItem(webSearch(pos, delegate.canWebSearch(menuType))));
+                                webSearch(pos, delegate.canWebSearch(menu.getType())));
                 default -> {}
             }
         }
@@ -285,51 +221,41 @@ public class SelectActionMenuHelper {
 
     @VisibleForTesting
     /* package */ static void addTextProcessingItems(
-            PendingSelectionMenu menu,
-            Context context,
-            @MenuType int menuType,
-            boolean isSelectionPassword,
-            boolean isSelectionReadOnly,
-            String selectedText,
-            boolean isTextProcessingAllowed,
-            ItemBuilder builder,
-            @Nullable SelectionActionMenuDelegate selectionActionMenuDelegate) {
-        if (selectedText.isEmpty()) return;
-        if (isSelectionPassword || !isTextProcessingAllowed) {
+            PendingSelectionMenu menu, Context context, boolean isTextProcessingAllowed) {
+        if (menu.getSelectedText().isEmpty()) return;
+        if (menu.isPassword() || !isTextProcessingAllowed) {
             return;
         }
         List<ResolveInfo> supportedActivities =
                 PackageManagerUtils.queryIntentActivities(createProcessTextIntent(), 0);
-        if (selectionActionMenuDelegate != null) {
-            supportedActivities =
-                    selectionActionMenuDelegate.filterTextProcessingActivities(
-                            menuType, supportedActivities);
-        }
+        supportedActivities =
+                menu.getDelegate()
+                        .filterTextProcessingActivities(menu.getType(), supportedActivities);
         if (supportedActivities.isEmpty()) {
             return;
         }
         final PackageManager packageManager = context.getPackageManager();
+        boolean shouldLoadIcon = menu.getDelegate().shouldLoadTextProcessingIcons();
         for (int i = 0; i < supportedActivities.size(); i++) {
             int category = ItemGroupOffset.TEXT_PROCESSING_ITEMS;
-            int order = i;
             ResolveInfo resolveInfo = supportedActivities.get(i);
             if (resolveInfo.activityInfo == null || !resolveInfo.activityInfo.exported) continue;
             CharSequence title = resolveInfo.loadLabel(packageManager);
-            Drawable icon;
-            try (StrictModeContext ignored = StrictModeContext.allowDiskWrites();
-                    StrictModeContext ignored2 = StrictModeContext.allowUnbufferedIo()) {
-                icon = resolveInfo.loadIcon(packageManager);
+            Intent intent = createProcessTextIntentForResolveInfo(resolveInfo, menu.isReadOnly());
+            SelectionMenuItem.Builder item =
+                    new SelectionMenuItem.Builder(title)
+                            .setId(Menu.NONE)
+                            .setGroupId(R.id.select_action_menu_text_processing_items)
+                            .setOrderAndCategory(i, category)
+                            .setShowAsActionFlags(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                            .setIntent(intent);
+            if (shouldLoadIcon) {
+                try (StrictModeContext ignored = StrictModeContext.allowDiskWrites();
+                        StrictModeContext ignored2 = StrictModeContext.allowUnbufferedIo()) {
+                    item.setIcon(resolveInfo.loadIcon(packageManager));
+                }
             }
-            Intent intent = createProcessTextIntentForResolveInfo(resolveInfo, isSelectionReadOnly);
-            menu.maybeAddMenuItem(
-                    builder.buildItem(
-                            new SelectionMenuItem.Builder(title)
-                                    .setId(Menu.NONE)
-                                    .setGroupId(R.id.select_action_menu_text_processing_items)
-                                    .setIcon(icon)
-                                    .setOrderAndCategory(order, category)
-                                    .setShowAsActionFlags(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                                    .setIntent(intent)));
+            menu.maybeAddMenuItem(item);
         }
     }
 

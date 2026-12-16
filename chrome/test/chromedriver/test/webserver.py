@@ -4,6 +4,7 @@
 
 import http.server
 import os
+import socket
 import socketserver
 import ssl
 import sys  # noqa: F401
@@ -127,7 +128,11 @@ class _BaseServer(http.server.HTTPServer):
 class _ThreadingServer(socketserver.ThreadingMixIn, _BaseServer):
   """_BaseServer enhanced to handle multiple requests simultaneously"""
 
-  pass
+  daemon_threads = True
+  # socketserver.TCPServer defaults request_queue_size to 5; on Windows, Winsock
+  # immediately rejects excess concurrent loopback connections with
+  # WSAECONNREFUSED when a page loads many cross-origin iframes at once.
+  request_queue_size = max(socket.SOMAXCONN, 256)
 
 
 class WebServer(object):
@@ -159,22 +164,28 @@ class WebServer(object):
   def _OnRequest(self, request, responder):
     path = request.GetPath().split('?')[0]
 
-    # Serve from path -> callback and data maps.
-    self._path_maps_lock.acquire()
-    try:
+    # Serve from path -> callback and data maps. Release the lock before writing
+    # responses over the socket so concurrent static responses are not
+    # serialized.
+    callback_result = None
+    data = None
+    with self._path_maps_lock:
       if path in self._path_callback_map:
-        headers, body = self._path_callback_map[path](request)
-        if body:
-          responder.SendResponse(headers, body)
-        else:
-          responder.SendError(503)
-        return
+        callback_result = self._path_callback_map[path](request)
+      else:
+        data = self._path_data_map.get(path)
 
-      if path in self._path_data_map:
-        responder.SendResponse({}, self._path_data_map[path])
-        return
-    finally:
-      self._path_maps_lock.release()
+    if callback_result is not None:
+      headers, body = callback_result
+      if body:
+        responder.SendResponse(headers, body)
+      else:
+        responder.SendError(503)
+      return
+
+    if data is not None:
+      responder.SendResponse({}, data)
+      return
 
     # Serve from file.
     path = os.path.normpath(os.path.join(self._root_dir, *path.split('/')))

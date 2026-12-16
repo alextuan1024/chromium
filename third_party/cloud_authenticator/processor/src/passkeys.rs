@@ -29,13 +29,14 @@ use crate::pin::VaultCohortDetails;
 use crate::{pin, MetricsUpdate, CERT_XML_SERIAL_NUMBER_KEY, COHORT_PUBLIC_KEY_KEY};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use base64::Engine;
 use cbor::{MapKey, MapKeyRef, MapLookupKey, Value};
 use chromesync::pb::webauthn_credential_specifics::EncryptedData;
 use chromesync::pb::WebauthnCredentialSpecifics;
 use core::ops::Deref;
-use crypto::EcdsaKeyPair;
+use crypto::{EcdsaCurve, EcdsaKeyPair};
 use prost::Message;
 
 map_keys! {
@@ -46,6 +47,7 @@ map_keys! {
     CMTG_DEVICE_KEY, CMTG_DEVICE_KEY_KEY = "cmtg_device_key",
     CMTG_DEVICE_KEYS, CMTG_DEVICE_KEYS_KEY = "cmtg_device_keys",
     CMTG_KEY, CMTG_KEY_KEY = "cmtgKey",
+    CMTG_KEYS, CMTG_KEYS_KEY = "cmtgKeys",
     COSE_ALGORITHM, COSE_ALGORITHM_KEY = "alg",
     CREDENTIAL_ID, CREDENTIAL_ID_KEY = "credential_id",
     ENCRYPTED, ENCRYPTED_KEY = "encrypted",
@@ -70,6 +72,7 @@ map_keys! {
     RP_ID, RP_ID_KEY = "rpId",
     SECOND, SECOND_KEY = "second",
     SIGNATURE, SIGNATURE_KEY = "signature",
+    SUPPORTED_ALGORITHMS, SUPPORTED_ALGORITHMS_KEY = "supported_algorithms",
     USER_PRESENT, USER_PRESENT_KEY = "up",
     VERSION, VERSION_KEY = "version",
     WEBAUTHN_REQUEST, WEBAUTHN_REQUEST_KEY = "request",
@@ -89,6 +92,7 @@ const FLAG_USER_VERIFIED: u8 = 1 << 2;
 const FLAG_BACKUP_ELIGIBLE: u8 = 1 << 3;
 const FLAG_BACKED_UP: u8 = 1 << 4;
 const FLAG_ATTESTED_CREDENTIAL_DATA_PRESENT: u8 = 1 << 6;
+const FLAG_EXTENSION_DATA_INCLUDED: u8 = 1 << 7;
 
 const GPM_AAGUID: [u8; 16] = [
     0xea, 0x9b, 0x8d, 0x66, 0x4d, 0x01, 0x1d, 0x21, 0x3c, 0xe4, 0xb6, 0xb4, 0x8c, 0xb5, 0x75, 0xd4,
@@ -101,6 +105,7 @@ const ZERO_SIGNATURE_COUNTER: &[u8; 4] = &[0u8; 4];
 
 // https://www.w3.org/TR/webauthn-2/#sctn-alg-identifier
 const COSE_ALGORITHM_ECDSA_P256_SHA256: i64 = -7;
+const COSE_ALGORITHM_ECDSA_P384_SHA384: i64 = -35;
 
 // The number of incorrect PIN attempts before further PIN attempts will be
 // denied.
@@ -180,15 +185,31 @@ pub(crate) fn do_assert(
     let user_verification =
         is_user_verified(*auth_level, pin_verified, secret_source, *one_time_uv);
 
-    let flags = [FLAG_BACKUP_ELIGIBLE
-        | FLAG_BACKED_UP
-        | FLAG_USER_PRESENT
-        | if user_verification {
-            FLAG_USER_VERIFIED
-        } else {
-            0
-        }];
-    let authenticator_data = [rp_id_hash.as_slice(), &flags, ZERO_SIGNATURE_COUNTER].concat();
+    // CMTG is only supported for P-256 passkeys that use the `Encrypted`
+    // protobuf. Resolve the key before building the authenticator data, since
+    // its public key is included in the extensions.
+    let cmtg = match entity_secrets.encrypted {
+        Some(ref mut enc) if entity_secrets.primary_key.curve() == EcdsaCurve::P256 => {
+            resolve_cmtg_key(metrics, &request, ext_ctx, enc)?
+        }
+        _ => None,
+    };
+    let extensions = cmtg.as_ref().map(build_cmtg_extensions);
+
+    let mut flags = FLAG_BACKUP_ELIGIBLE | FLAG_BACKED_UP | FLAG_USER_PRESENT;
+    if user_verification {
+        flags |= FLAG_USER_VERIFIED;
+    }
+    if extensions.is_some() {
+        flags |= FLAG_EXTENSION_DATA_INCLUDED;
+    }
+    let authenticator_data = [
+        rp_id_hash.as_slice(),
+        &[flags],
+        ZERO_SIGNATURE_COUNTER,
+        extensions.as_deref().unwrap_or_default(),
+    ]
+    .concat();
     let signed_data = [&authenticator_data, client_data_json_hash.as_slice()].concat();
     let signature = entity_secrets
         .primary_key
@@ -221,25 +242,16 @@ pub(crate) fn do_assert(
     }
     let mut entity_encrypted_updated = false;
 
-    if let Some(ref mut enc) = entity_secrets.encrypted {
-        // CMTG is only supported for newer passkeys that use the `Encrypted`
-        // protobuf.
-        let cmtg_output = handle_cmtg(
-            metrics,
-            &request,
-            ext_ctx,
-            &authenticator_data,
-            Some(&client_data_json_hash),
-            enc,
-        )?;
-        if let Some((output_map, updated)) = cmtg_output {
-            response.insert(key(CMTG_KEY), output_map);
-            entity_encrypted_updated |= updated;
-        }
+    if let Some(ref cmtg) = cmtg {
+        response.insert(
+            key(CMTG_KEY),
+            sign_cmtg(cmtg, &authenticator_data, &client_data_json_hash)?,
+        );
+        entity_encrypted_updated |= cmtg.created;
     }
 
     // handle_large_blob must be called after other extensions (like
-    // `handle_cmtg`) that mutate the `entity_secrets.encrypted` structure,
+    // `resolve_cmtg_key`) that mutate the `entity_secrets.encrypted` structure,
     // since handle_large_blob includes the `encrypted` structure within the
     // `largeBlob` object for backwards compatibility.
     if let Some(large_blob_out) = handle_large_blob(
@@ -270,21 +282,28 @@ pub(crate) fn do_assert(
         response.insert(key(ENCRYPTED), Value::from(ciphertext));
     }
 
+    if cmtg.as_ref().is_some_and(|cmtg| cmtg.created) {
+        metrics.cmtg_key_created += 1;
+    }
     metrics.passkeys_assert += 1;
     Ok(Value::Map(response))
 }
 
-/// Returns a passkey creation response.
+/// Return a passkey creation response.
 ///
 /// If the request contains an RP ID (inside the `"rp"` map) and user presence
-/// requirement ("up"), this function will construct the `authenticatorData`
-/// (containing the `attestedCredentialData`) and return it in the response map
-/// under `AUTHENTICATOR_DATA_KEY`. Clients must be careful to extract the
-/// credential ID from the attested credential data to fill the
-/// WebAuthnCredentialSpecifics credential_id field.
+/// flag (`"up"`), construct the `authenticatorData` (containing the
+/// `attestedCredentialData`) and return it in the response map under
+/// `AUTHENTICATOR_DATA_KEY`. Clients must extract the credential ID from the
+/// attested credential data to fill `WebauthnCredentialSpecifics.credential_id`.
 ///
-/// Otherwise, it falls back to the old behavior where the `authenticatorData`
-/// is generated by the client.
+/// Clients may also pass a top-level `"supported_algorithms"` array of COSE
+/// algorithm identifiers. When omitted, only ES256 (-7) is enabled for legacy
+/// clients. Non-ES256 algorithms (such as ES384, -35) also require `"rp"` and
+/// `"up"` so that the enclave builds `authenticatorData`.
+///
+/// Otherwise, fall back to the legacy behavior where the client builds
+/// `authenticatorData` for an ES256 passkey.
 pub(crate) fn do_create(
     ext_ctx: &ExternalContext,
     metrics: &mut MetricsUpdate,
@@ -304,7 +323,7 @@ pub(crate) fn do_create(
     else {
         return debug("missing pubKeyCredParams array");
     };
-    let cose_algorithms: Result<Vec<i64>, RequestError> = pub_key_cred_params
+    let cose_algorithms: Vec<i64> = pub_key_cred_params
         .iter()
         .map(|cred_param| match cred_param {
             Value::Map(i) => {
@@ -315,29 +334,24 @@ pub(crate) fn do_create(
             }
             _ => debug("invalid algorithm type"),
         })
-        .collect();
-    // I can't get Rust to accept merging this "?" into the previous line.
-    let cose_algorithms = cose_algorithms?;
+        .collect::<Result<Vec<_>, _>>()?;
 
-    if !cose_algorithms.contains(&COSE_ALGORITHM_ECDSA_P256_SHA256) {
-        return Err(RequestError::NoSupportedAlgorithm);
-    }
-    // Validate the PIN if provided in the request. The result is used to set
-    // the User Verification (UV) flag in the returned `authenticatorData`.
-    // An incorrect PIN will cause the request to fail so the client is informed.
-    let pin_verified =
-        maybe_validate_pin_from_request(&request, state, device_id, &security_domain_secret)?;
+    // Default to ES256-only when legacy clients omit `supported_algorithms`.
+    let client_supported_algorithms: Vec<i64> = match request.get(SUPPORTED_ALGORITHMS_KEY) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|alg| match alg {
+                Value::Int(alg) => Ok(*alg),
+                _ => debug("invalid supported_algorithms element"),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return debug("supported_algorithms must be an array"),
+        None => vec![COSE_ALGORITHM_ECDSA_P256_SHA256],
+    };
 
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8();
-    let key = EcdsaKeyPair::from_pkcs8(pkcs8.as_ref())
-        .map_err(|_| RequestError::Debug("failed to parse private key"))?;
-    let pub_key = key.public_key();
-
-    let mut hmac_secret = [0u8; 32];
-    crypto::rand_bytes(&mut hmac_secret);
-
-    // `rp_id` and `user_present` are optional, but required to generate the
-    // authenticator data.
+    // `rp_id` and `user_present` are optional for legacy ES256 clients, but
+    // required to generate `authenticator_data` (and thus required for any
+    // non-ES256 algorithm).
     let rp_id = webauthn_request
         .get(RP_KEY)
         .and_then(|rp| match rp {
@@ -352,17 +366,73 @@ pub(crate) fn do_create(
         Value::Boolean(up) => Some(up),
         _ => None,
     });
+    let can_build_authenticator_data = rp_id.is_some() && user_present.is_some();
 
+    let Some(selected_curve) = cose_algorithms.iter().find_map(|alg| {
+        if !client_supported_algorithms.contains(alg) {
+            return None;
+        }
+        match *alg {
+            COSE_ALGORITHM_ECDSA_P256_SHA256 => Some(EcdsaCurve::P256),
+            COSE_ALGORITHM_ECDSA_P384_SHA384 if can_build_authenticator_data => {
+                Some(EcdsaCurve::P384)
+            }
+            _ => None,
+        }
+    }) else {
+        return Err(RequestError::NoSupportedAlgorithm);
+    };
+    // Validate the PIN if provided in the request. The result is used to set
+    // the User Verification (UV) flag in the returned `authenticatorData`.
+    // An incorrect PIN will cause the request to fail so the client is informed.
+    let pin_verified =
+        maybe_validate_pin_from_request(&request, state, device_id, &security_domain_secret)?;
+
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(selected_curve);
+    let key = EcdsaKeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| RequestError::Debug("failed to parse private key"))?;
+    let pub_key = key.public_key();
+
+    let mut hmac_secret = [0u8; 32];
+    crypto::rand_bytes(&mut hmac_secret);
+
+    let mut pb = chromesync::pb::webauthn_credential_specifics::Encrypted {
+        private_key: Some(pkcs8.as_ref().to_vec()),
+        hmac_secret: Some(hmac_secret.to_vec()),
+        ..Default::default()
+    };
+
+    let client_data_json_hash: Option<[u8; 32]> = match request.get(CLIENT_DATA_JSON_HASH_KEY) {
+        Some(Value::Bytestring(bs)) => Some(
+            bs.deref()
+                .try_into()
+                .map_err(|_| RequestError::Debug("client_data_json_hash must be 32 bytes"))?,
+        ),
+        Some(_) => return debug("clientDataJsonHash is not a bytestring"),
+        None => None,
+    };
     let mut authenticator_data = None;
+    let mut cmtg_output = None;
+    let mut cmtg_key_created = false;
     if let (Some(rp_id), Some(user_present)) = (rp_id, user_present) {
         // Generate the authenticator data if the client has passed the required inputs.
         let mut credential_id = [0u8; 16];
         crypto::rand_bytes(&mut credential_id);
-        let cose_pub_key = crypto::cose_encode_ecdsa_public_key(pub_key.as_ref());
+        let cose_pub_key = crypto::cose_encode_ecdsa_public_key(selected_curve, pub_key.as_ref());
         let attested_cred_data = build_attested_credential_data(
             &credential_id,
             &cose_pub_key.expect("Unexpected public key format"),
         );
+
+        // Resolve the CMTG key before building the authenticator data, since
+        // its public key is included in the extensions. Skip CMTG for non-P-256
+        // passkeys for now.
+        let cmtg = if selected_curve == EcdsaCurve::P256 {
+            resolve_cmtg_key(metrics, &request, ext_ctx, &mut pb)?
+        } else {
+            None
+        };
+        let extensions = cmtg.as_ref().map(build_cmtg_extensions);
 
         let user_verification =
             is_user_verified(*auth_level, pin_verified, secret_source, *one_time_uv);
@@ -374,36 +444,21 @@ pub(crate) fn do_create(
         if user_verification {
             flags |= FLAG_USER_VERIFIED;
         }
+        if extensions.is_some() {
+            flags |= FLAG_EXTENSION_DATA_INCLUDED;
+        }
 
-        authenticator_data = Some(build_registration_auth_data(
-            rp_id,
-            flags,
-            &attested_cred_data,
-        ));
-    }
-    let mut pb = chromesync::pb::webauthn_credential_specifics::Encrypted {
-        private_key: Some(pkcs8.as_ref().to_vec()),
-        hmac_secret: Some(hmac_secret.to_vec()),
-        ..Default::default()
-    };
-
-    let mut cmtg_output = None;
-    if let Some(ref auth_data) = authenticator_data {
-        let client_data_json_hash =
-            request
-                .get(CLIENT_DATA_JSON_HASH_KEY)
-                .and_then(|val| match val {
-                    Value::Bytestring(bs) => Some(bs.deref()),
-                    _ => None,
-                });
-        cmtg_output = handle_cmtg(
-            metrics,
-            &request,
-            ext_ctx,
-            auth_data,
-            client_data_json_hash,
-            &mut pb,
-        )?;
+        let auth_data =
+            build_registration_auth_data(rp_id, flags, &attested_cred_data, extensions.as_deref());
+        if let Some(cmtg) = cmtg {
+            // Client data JSON hash is mandatory for CMTG keys.
+            let hash = client_data_json_hash.as_ref().ok_or(RequestError::Debug(
+                "client_data_json_hash required for CMTG keys",
+            ))?;
+            cmtg_output = Some(sign_cmtg(&cmtg, &auth_data, hash)?);
+            cmtg_key_created = cmtg.created;
+        }
+        authenticator_data = Some(auth_data);
     }
 
     let ciphertext = encrypt(
@@ -422,7 +477,7 @@ pub(crate) fn do_create(
             Value::from(pub_key.as_ref().to_vec()),
         ),
     ]);
-    if let Some((output_map, _)) = cmtg_output {
+    if let Some(output_map) = cmtg_output {
         result.insert(MapKey::String(String::from(CMTG_KEY)), output_map);
     }
     if let Some(auth_data) = authenticator_data {
@@ -438,6 +493,9 @@ pub(crate) fn do_create(
         MapKey::String(String::from(LARGE_BLOB_SUPPORTED)),
         Value::Boolean(true),
     );
+    if cmtg_key_created {
+        metrics.cmtg_key_created += 1;
+    }
     metrics.passkeys_create += 1;
     Ok(Value::Map(result))
 }
@@ -1024,30 +1082,46 @@ fn build_attested_credential_data(credential_id: &[u8; 16], cose_public_key: &[u
 }
 
 /// Constructs the authenticatorData byte array for registration.
-fn build_registration_auth_data(rp_id: &str, flags: u8, attested_cred_data: &[u8]) -> Vec<u8> {
+/// `extensions`, if present, must be a CBOR-encoded extensions map and the
+/// caller must set `FLAG_EXTENSION_DATA_INCLUDED` in `flags`.
+fn build_registration_auth_data(
+    rp_id: &str,
+    flags: u8,
+    attested_cred_data: &[u8],
+    extensions: Option<&[u8]>,
+) -> Vec<u8> {
     let rp_id_hash = crypto::sha256(rp_id.as_bytes());
     let mut ret = Vec::new();
     ret.extend_from_slice(&rp_id_hash);
     ret.push(flags);
     ret.extend_from_slice(ZERO_SIGNATURE_COUNTER);
     ret.extend_from_slice(attested_cred_data);
+    if let Some(extensions) = extensions {
+        ret.extend_from_slice(extensions);
+    }
     ret
 }
 
-/// Handles CMTG keys for do_create and do_assert.
+/// A CMTG key resolved for a request.
+struct ResolvedCmtgKey {
+    key_pair: EcdsaKeyPair,
+    cose_public_key: Vec<u8>,
+    /// Whether a new key was added to the `Encrypted` model.
+    created: bool,
+}
+
+/// Resolves the CMTG key for do_create and do_assert, creating a new one and
+/// adding it to `encrypted_data` if no existing key can be decrypted.
 ///
-/// Returns a tuple with a CBOR map that has the public key and signature, and a
-/// boolean indicating if the `Encrypted` model was modified.
-/// Returns None if CMTG key was not requested.
+/// Returns None if CMTG keys were not requested, or if the limit of keys was
+/// reached.
 /// Returns a RequestError if an unexpected error occurs.
-fn handle_cmtg(
+fn resolve_cmtg_key(
     metrics: &mut MetricsUpdate,
     request: &BTreeMap<MapKey, Value>,
     ext_ctx: &ExternalContext,
-    auth_data: &[u8],
-    client_data_json_hash: Option<&[u8]>,
     encrypted_data: &mut chromesync::pb::webauthn_credential_specifics::Encrypted,
-) -> Result<Option<(Value, bool)>, RequestError> {
+) -> Result<Option<ResolvedCmtgKey>, RequestError> {
     // Parse device keys.
     let cmtg_device_key = match request.get(CMTG_DEVICE_KEY_KEY) {
         Some(Value::Bytestring(bs)) => Some(bs.deref()),
@@ -1090,21 +1164,6 @@ fn handle_cmtg(
         return Ok(None);
     }
 
-    // Client data JSON hash is mandatory for CMTG keys.
-    let client_data_json_hash = match client_data_json_hash {
-        Some(hash) => hash,
-        None => {
-            return Err(RequestError::Debug(
-                "client_data_json_hash required for CMTG keys",
-            ))
-        }
-    };
-    if client_data_json_hash.len() != 32 {
-        return Err(RequestError::Debug(
-            "client_data_json_hash must be 32 bytes",
-        ));
-    }
-
     // Find the first CMTG key that matches.
     let mut resolved_cmtg_key: Option<Vec<u8>> = None;
     'outer: for stored_key in &encrypted_data.cmtg_keys {
@@ -1118,7 +1177,7 @@ fn handle_cmtg(
         }
     }
 
-    let mut updated = false;
+    let mut created = false;
     if resolved_cmtg_key.is_none() {
         if encrypted_data.cmtg_keys.len() >= MAX_CMTG_KEYS {
             metrics.cmtg_limit_reached += 1;
@@ -1126,7 +1185,7 @@ fn handle_cmtg(
         }
 
         // If we couldn't find a CMTG key, create one instead.
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(EcdsaCurve::P256);
         let pkcs8_vec = pkcs8.as_ref().to_vec();
         let ciphertext =
             encrypt_aes_256_gcm(device_keys.first().unwrap(), &pkcs8_vec, CMTG_KEY_AAD)?;
@@ -1136,31 +1195,49 @@ fn handle_cmtg(
                 creation_time_unix_epoch_millis: Some(ext_ctx.current_time_epoch_millis),
             };
         encrypted_data.cmtg_keys.push(new_cmtg_key_proto);
-        updated = true;
+        created = true;
         resolved_cmtg_key = Some(pkcs8_vec);
     }
 
-    let signed_data = [auth_data, client_data_json_hash].concat();
     let key_pair = EcdsaKeyPair::from_pkcs8(&resolved_cmtg_key.unwrap())
         .map_err(|_| RequestError::Debug("failed to load resolved CMTG key"))?;
-    let signature = key_pair
+    let cose_public_key =
+        crypto::cose_encode_ecdsa_public_key(key_pair.curve(), key_pair.public_key().as_ref())
+            .map_err(|_| RequestError::Debug("failed to COSE encode CMTG public key"))?;
+
+    Ok(Some(ResolvedCmtgKey {
+        key_pair,
+        cose_public_key,
+        created,
+    }))
+}
+
+/// Returns the CBOR-encoded authenticator extensions map containing the CMTG
+/// public key, i.e. `{"cmtgKeys": [bstr .cbor COSE_Key]}`.
+fn build_cmtg_extensions(cmtg: &ResolvedCmtgKey) -> Vec<u8> {
+    Value::Map(BTreeMap::from([(
+        key(CMTG_KEYS),
+        Value::Array(Vec::from([Value::from(cmtg.cose_public_key.clone())])),
+    )]))
+    .to_bytes()
+}
+
+/// Signs `auth_data` and `client_data_json_hash` with the CMTG key. Returns a
+/// CBOR map with the CMTG public key and the signature.
+fn sign_cmtg(
+    cmtg: &ResolvedCmtgKey,
+    auth_data: &[u8],
+    client_data_json_hash: &[u8; 32],
+) -> Result<Value, RequestError> {
+    let signed_data = [auth_data, client_data_json_hash.as_slice()].concat();
+    let signature = cmtg
+        .key_pair
         .sign(&signed_data)
         .map_err(|_| RequestError::Debug("failed to sign with CMTG key"))?;
-
-    let public_key = key_pair.public_key();
-    let cose_pub_key = crypto::cose_encode_ecdsa_public_key(public_key.as_ref())
-        .map_err(|_| RequestError::Debug("failed to COSE encode CMTG public key"))?;
-
-    let output_map = BTreeMap::from([
-        (key(CMTG_KEY), Value::from(cose_pub_key)),
+    Ok(Value::Map(BTreeMap::from([
+        (key(CMTG_KEY), Value::from(cmtg.cose_public_key.clone())),
         (key(SIGNATURE), Value::from(signature.as_ref())),
-    ]);
-
-    if updated {
-        metrics.cmtg_key_created += 1;
-    }
-
-    Ok(Some((Value::Map(output_map), updated)))
+    ])))
 }
 
 fn encrypt_aes_256_gcm(
@@ -1183,7 +1260,6 @@ pub mod tests {
         PROTOBUF2_BYTES, PROTOBUF_BYTES, SAMPLE_SECURITY_DOMAIN_SECRET,
         WEBAUTHN_SECRETS_ENCRYPTION_KEY,
     };
-    use alloc::vec;
     use cbor::cbor;
 
     lazy_static! {
@@ -1819,286 +1895,902 @@ pub mod tests {
     }
 
     #[test]
-    fn test_handle_cmtg_fallback() {
-        let ext_ctx = ExternalContext {
-            current_time_epoch_millis: 123456789,
-            client_device_identifier: vec![],
-            is_reauthenticated: false,
-            device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
-        };
-        let request = BTreeMap::new();
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
-        let auth_data = vec![1, 2, 3];
-
+    fn test_do_create_cmtg_missing_hash() {
         let mut metrics = MetricsUpdate::default();
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            None,
-            &mut encrypted_data,
-        )
-        .unwrap();
-        assert!(result.is_none());
-    }
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
 
-    #[test]
-    fn test_handle_cmtg_create_success() {
-        let ext_ctx = ExternalContext {
-            current_time_epoch_millis: 123456789,
-            client_device_identifier: vec![],
-            is_reauthenticated: false,
-            device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
-        };
-        let device_key = [1u8; 32];
-        let client_data_hash = [2u8; 32];
-
+        let cred_param = cbor!({ "alg": (-7) });
         let mut request = BTreeMap::new();
-        request.insert(key("cmtg_device_key"), Value::from(&device_key[..]));
         request.insert(
-            key("client_data_json_hash"),
-            Value::from(&client_data_hash[..]),
+            key(WEBAUTHN_REQUEST),
+            cbor!({
+                "rp": { "id": "test.example" },
+                "pubKeyCredParams": [ (cred_param) ]
+            }),
         );
-
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
-        let auth_data = vec![3u8; 32];
-
-        let mut metrics = MetricsUpdate::default();
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            Some(&client_data_hash),
-            &mut encrypted_data,
-        )
-        .unwrap();
-        assert!(result.is_some());
-
-        let (output_value, updated) = result.unwrap();
-        assert!(updated);
-        assert_eq!(metrics.cmtg_key_created, 1);
-
-        let Value::Map(output_map) = output_value else {
-            panic!("expected map");
-        };
-        assert!(output_map.contains_key(&key(CMTG_KEY)));
-        assert!(output_map.contains_key(&key(SIGNATURE)));
-
-        assert_eq!(encrypted_data.cmtg_keys.len(), 1);
-        assert!(encrypted_data.cmtg_keys[0].private_key.is_some());
-        assert_eq!(
-            encrypted_data.cmtg_keys[0].creation_time_unix_epoch_millis,
-            Some(123456789)
-        );
-    }
-
-    #[test]
-    fn test_handle_cmtg_assert_match_success() {
-        let ext_ctx = ExternalContext {
-            current_time_epoch_millis: 123456789,
-            client_device_identifier: vec![],
-            is_reauthenticated: false,
-            device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
-        };
-        let device_key = [1u8; 32];
-        let client_data_hash = [2u8; 32];
-
-        // 1. Create a dummy encrypted CMTG key.
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8();
-        let pkcs8_vec = pkcs8.as_ref().to_vec();
-        let encrypted_pk = encrypt_aes_256_gcm(&device_key, &pkcs8_vec, CMTG_KEY_AAD).unwrap();
-
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
-        encrypted_data.cmtg_keys.push(
-            chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
-                private_key: Some(encrypted_pk),
-                creation_time_unix_epoch_millis: Some(1000),
-            },
-        );
-
-        // 2. Form request with matching device key.
-        let mut request = BTreeMap::new();
-        let mut keys_array = Vec::new();
-        keys_array.push(Value::from(&device_key[..]));
-        request.insert(key("cmtg_device_keys"), Value::from(keys_array));
-        request.insert(
-            key("client_data_json_hash"),
-            Value::from(&client_data_hash[..]),
-        );
-
-        let auth_data = vec![3u8; 32];
-
-        let mut metrics = MetricsUpdate::default();
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            Some(&client_data_hash),
-            &mut encrypted_data,
-        )
-        .unwrap();
-        assert!(result.is_some());
-
-        let (output_value, updated) = result.unwrap();
-        assert!(!updated);
-        assert_eq!(metrics.cmtg_key_created, 0); // Should not update as key already existed.
-
-        let Value::Map(output_map) = output_value else {
-            panic!("expected map");
-        };
-        assert!(output_map.contains_key(&key(CMTG_KEY)));
-        assert!(output_map.contains_key(&key(SIGNATURE)));
-    }
-
-    #[test]
-    fn test_handle_cmtg_assert_no_matching_key() {
-        let ext_ctx = ExternalContext {
-            current_time_epoch_millis: 123456789,
-            client_device_identifier: vec![],
-            is_reauthenticated: false,
-            device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
-        };
-        let old_device_key = [1u8; 32];
-        let new_device_key = [2u8; 32];
-        let client_data_hash = [3u8; 32];
-
-        // 1. Create a dummy encrypted CMTG key with old key.
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8();
-        let pkcs8_vec = pkcs8.as_ref().to_vec();
-        let encrypted_pk = encrypt_aes_256_gcm(&old_device_key, &pkcs8_vec, CMTG_KEY_AAD).unwrap();
-
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
-        encrypted_data.cmtg_keys.push(
-            chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
-                private_key: Some(encrypted_pk),
-                creation_time_unix_epoch_millis: Some(1000),
-            },
-        );
-
-        // 2. Form request with new device key only.
-        let mut request = BTreeMap::new();
-        let mut keys_array = Vec::new();
-        keys_array.push(Value::from(&new_device_key[..]));
-        request.insert(key("cmtg_device_keys"), Value::from(keys_array));
-        request.insert(
-            key("client_data_json_hash"),
-            Value::from(&client_data_hash[..]),
-        );
-
-        let auth_data = vec![4u8; 32];
-
-        let mut metrics = MetricsUpdate::default();
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            Some(&client_data_hash),
-            &mut encrypted_data,
-        )
-        .unwrap();
-        assert!(result.is_some());
-
-        let (output_value, updated) = result.unwrap();
-        assert!(updated);
-        assert_eq!(metrics.cmtg_key_created, 1); // Should update as new key was created.
-
-        let Value::Map(output_map) = output_value else {
-            panic!("expected map");
-        };
-        assert!(output_map.contains_key(&key(CMTG_KEY)));
-        assert!(output_map.contains_key(&key(SIGNATURE)));
-
-        assert_eq!(encrypted_data.cmtg_keys.len(), 2); // Now has 2 keys
-        assert_eq!(
-            encrypted_data.cmtg_keys[1].creation_time_unix_epoch_millis,
-            Some(123456789)
-        );
-    }
-
-    #[test]
-    fn test_handle_cmtg_missing_hash() {
-        let ext_ctx = ExternalContext {
-            current_time_epoch_millis: 123456789,
-            client_device_identifier: vec![],
-            is_reauthenticated: false,
-            device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
-        };
-        let device_key = [1u8; 32];
-
-        let mut request = BTreeMap::new();
-        request.insert(key("cmtg_device_key"), Value::from(&device_key[..]));
+        request.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        request.insert(key(USER_PRESENT), Value::from(true));
+        request.insert(key(CMTG_DEVICE_KEY), Value::from(&[1u8; 32]));
         // Do NOT insert client_data_json_hash.
 
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
-        let auth_data = vec![3u8; 32];
-
-        let mut metrics = MetricsUpdate::default();
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            None,
-            &mut encrypted_data,
-        );
+        let result = do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, request);
         assert!(matches!(
             result,
             Err(RequestError::Debug(msg)) if msg.contains("client_data_json_hash required for CMTG keys")
         ));
+        assert_eq!(metrics.cmtg_key_created, 0);
     }
 
     #[test]
-    fn test_handle_cmtg_limit_reached() {
-        let ext_ctx = ExternalContext {
+    fn test_do_create_client_data_json_hash_not_bytestring() {
+        let mut metrics = MetricsUpdate::default();
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+
+        let cred_param = cbor!({ "alg": (-7) });
+        let mut request = BTreeMap::new();
+        request.insert(
+            key(WEBAUTHN_REQUEST),
+            cbor!({
+                "rp": { "id": "test.example" },
+                "pubKeyCredParams": [ (cred_param) ]
+            }),
+        );
+        request.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        request.insert(key(USER_PRESENT), Value::from(true));
+        request.insert(key(CLIENT_DATA_JSON_HASH), Value::from("not a bytestring"));
+
+        let result = do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, request);
+        assert!(matches!(
+            result,
+            Err(RequestError::Debug(msg)) if msg.contains("clientDataJsonHash is not a bytestring")
+        ));
+    }
+
+    fn test_ext_ctx() -> ExternalContext {
+        ExternalContext {
             current_time_epoch_millis: 123456789,
             client_device_identifier: vec![],
             is_reauthenticated: false,
             device_auth_keys_ctx: crate::DeviceAuthorizationKeyContext::None,
+        }
+    }
+
+    const TEST_CLIENT_DATA_JSON_HASH: [u8; 32] = [5u8; 32];
+
+    // Runs do_create on test.example, requesting a CMTG key for
+    // `cmtg_device_key` if present.
+    fn create_with_cmtg(
+        metrics: &mut MetricsUpdate,
+        cmtg_device_key: Option<[u8; 32]>,
+    ) -> BTreeMap<MapKey, Value> {
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+
+        let cred_param = cbor!({ "alg": (-7) });
+        let mut request = BTreeMap::new();
+        request.insert(
+            key(WEBAUTHN_REQUEST),
+            cbor!({
+                "rp": { "id": "test.example" },
+                "pubKeyCredParams": [ (cred_param) ]
+            }),
+        );
+        request.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        request.insert(key(USER_PRESENT), Value::from(true));
+        request.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+        if let Some(device_key) = cmtg_device_key {
+            request.insert(key(CMTG_DEVICE_KEY), Value::from(&device_key));
+        }
+
+        let Value::Map(result) =
+            do_create(&test_ext_ctx(), metrics, &auth, &mut state, request).unwrap()
+        else {
+            panic!("expected map");
         };
-        let device_key = [1u8; 32];
-        let client_data_hash = [2u8; 32];
+        result
+    }
+
+    // Runs do_assert on PROTOBUF2 with `stored_cmtg_keys` in its `Encrypted`
+    // data, requesting a CMTG key for `cmtg_device_key`.
+    fn assert_with_cmtg(
+        metrics: &mut MetricsUpdate,
+        stored_cmtg_keys: Vec<chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey>,
+        cmtg_device_key: [u8; 32],
+    ) -> BTreeMap<MapKey, Value> {
+        let secret: &[u8; 32] = SAMPLE_SECURITY_DOMAIN_SECRET.try_into().unwrap();
+        let mut encrypted = entity_secrets_from_proto(secret, &PROTOBUF2)
+            .unwrap()
+            .encrypted
+            .unwrap();
+        encrypted.cmtg_keys = stored_cmtg_keys;
+        let mut proto = (*PROTOBUF2).clone();
+        proto.encrypted_data = Some(EncryptedData::Encrypted(
+            encrypt(secret, encrypted.encode_to_vec(), ENCRYPTED_FIELD_AAD)
+                .unwrap()
+                .into(),
+        ));
+
+        let auth = Authentication::Device(
+            vec![0; 16],
+            AuthLevel::Software,
+            OneTimeUV::None,
+            Reauth::None,
+        );
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
 
         let mut request = BTreeMap::new();
-        request.insert(key("cmtg_device_key"), Value::from(&device_key[..]));
+        request.insert(key("protobuf"), Value::from(proto.encode_to_vec()));
+        request.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        request.insert(key(WEBAUTHN_REQUEST), cbor!({"rpId": "test.example"}));
+        request.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+        request.insert(
+            key(CMTG_DEVICE_KEYS),
+            Value::Array(vec![Value::from(&cmtg_device_key)]),
+        );
 
-        let mut encrypted_data =
-            chromesync::pb::webauthn_credential_specifics::Encrypted::default();
+        let Value::Map(result) =
+            do_assert(&test_ext_ctx(), metrics, &auth, &mut state, request).unwrap()
+        else {
+            panic!("expected map");
+        };
+        result
+    }
+
+    // Returns the authenticator data from a do_assert result, after checking
+    // that the assertion signature is present.
+    fn assertion_auth_data(result: &BTreeMap<MapKey, Value>) -> Vec<u8> {
+        let Some(Value::Map(response)) = result.get(&key("response")) else {
+            panic!("expected response map");
+        };
+        assert!(matches!(
+            response.get(&key("signature")),
+            Some(Value::Bytestring(_))
+        ));
+        let Some(Value::Bytestring(auth_data)) = response.get(&key("authenticatorData")) else {
+            panic!("expected authenticatorData");
+        };
+        auth_data.to_vec()
+    }
+
+    // Checks that the ED flag is set in `auth_data`, that `extensions` is
+    // `{"cmtgKeys": [key]}` where `key` is the CMTG key in `result`, and that
+    // the CMTG signature in `result` verifies over
+    // `auth_data || TEST_CLIENT_DATA_JSON_HASH`. Returns that key.
+    fn assert_cmtg_extension(
+        result: &BTreeMap<MapKey, Value>,
+        auth_data: &[u8],
+        extensions: &[u8],
+    ) -> Vec<u8> {
+        let Some(Value::Map(cmtg_output)) = result.get(&key(CMTG_KEY)) else {
+            panic!("expected CMTG output");
+        };
+        let Some(Value::Bytestring(cmtg_key)) = cmtg_output.get(&key(CMTG_KEY)) else {
+            panic!("expected CMTG key");
+        };
+        let Some(Value::Bytestring(cmtg_sig)) = cmtg_output.get(&key(SIGNATURE)) else {
+            panic!("expected CMTG signature");
+        };
+        assert_ne!(auth_data[32] & FLAG_EXTENSION_DATA_INCLUDED, 0);
+        assert_eq!(
+            cbor::parse(extensions.to_vec()).unwrap(),
+            Value::Map(BTreeMap::from([(
+                key(CMTG_KEYS),
+                Value::Array(vec![Value::from(cmtg_key.to_vec())]),
+            )]))
+        );
+        let Value::Map(cose_map) = cbor::parse(cmtg_key.to_vec()).unwrap() else {
+            panic!("expected COSE map");
+        };
+        let (Some(Value::Bytestring(x)), Some(Value::Bytestring(y))) = (
+            cose_map.get(&MapKey::from(-2i64)),
+            cose_map.get(&MapKey::from(-3i64)),
+        ) else {
+            panic!("expected EC2 x and y coordinates");
+        };
+        let x962_pub_key = [&[0x04u8][..], x, y].concat();
+        let signed_data = [auth_data, &TEST_CLIENT_DATA_JSON_HASH].concat();
+        assert!(crypto::ecdsa_verify(
+            EcdsaCurve::P256,
+            &x962_pub_key,
+            &signed_data,
+            cmtg_sig
+        ));
+        cmtg_key.to_vec()
+    }
+
+    // Returns the CMTG keys in the updated `Encrypted` data in `result`.
+    fn returned_cmtg_keys(
+        result: &BTreeMap<MapKey, Value>,
+    ) -> Vec<chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey> {
+        let Some(Value::Bytestring(ciphertext)) = result.get(&key(ENCRYPTED)) else {
+            panic!("expected encrypted");
+        };
+        let plaintext = decrypt(
+            ciphertext,
+            SAMPLE_SECURITY_DOMAIN_SECRET.try_into().unwrap(),
+            ENCRYPTED_FIELD_AAD,
+        )
+        .unwrap();
+        chromesync::pb::webauthn_credential_specifics::Encrypted::decode(plaintext.as_slice())
+            .unwrap()
+            .cmtg_keys
+    }
+
+    #[test]
+    fn test_do_create_without_cmtg_device_key() {
+        let mut metrics = MetricsUpdate::default();
+        let result = create_with_cmtg(&mut metrics, None);
+        assert!(!result.contains_key(&key(CMTG_KEY)));
+
+        let Some(Value::Bytestring(auth_data)) = result.get(&key(AUTHENTICATOR_DATA)) else {
+            panic!("expected authenticator data");
+        };
+        let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+            panic!("expected public key");
+        };
+        // rpIdHash, flags, counter, AAGUID, credential ID length, credential ID
+        // and the credential public key, with no extensions after them.
+        let cred_cose_key =
+            crypto::cose_encode_ecdsa_public_key(EcdsaCurve::P256, pub_key).unwrap();
+        assert_eq!(auth_data.len(), 37 + 16 + 2 + 16 + cred_cose_key.len());
+        assert_eq!(auth_data[32] & FLAG_EXTENSION_DATA_INCLUDED, 0);
+    }
+
+    #[test]
+    fn test_do_create_cmtg() {
+        let mut metrics = MetricsUpdate::default();
+        let result = create_with_cmtg(&mut metrics, Some([1u8; 32]));
+        assert_eq!(metrics.cmtg_key_created, 1);
+
+        let Some(Value::Bytestring(auth_data)) = result.get(&key(AUTHENTICATOR_DATA)) else {
+            panic!("expected authenticator data");
+        };
+        let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+            panic!("expected public key");
+        };
+        // rpIdHash, flags, counter, AAGUID, credential ID length, credential ID
+        // and the credential public key precede the extensions.
+        let cred_cose_key =
+            crypto::cose_encode_ecdsa_public_key(EcdsaCurve::P256, pub_key).unwrap();
+        let extensions_offset = 37 + 16 + 2 + 16 + cred_cose_key.len();
+        assert_cmtg_extension(&result, auth_data, &auth_data[extensions_offset..]);
+
+        let stored = returned_cmtg_keys(&result);
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].private_key.is_some());
+        assert_eq!(stored[0].creation_time_unix_epoch_millis, Some(123456789));
+    }
+
+    #[test]
+    fn test_do_assert_cmtg_existing_key() {
+        let device_key = [1u8; 32];
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(EcdsaCurve::P256);
+        let stored_key = chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
+            private_key: Some(
+                encrypt_aes_256_gcm(&device_key, pkcs8.as_ref(), CMTG_KEY_AAD).unwrap(),
+            ),
+            creation_time_unix_epoch_millis: Some(1000),
+        };
+
+        let mut metrics = MetricsUpdate::default();
+        let result = assert_with_cmtg(&mut metrics, vec![stored_key], device_key);
+        assert_eq!(metrics.cmtg_key_created, 0);
+        // The passkey was not modified, so it must not be returned.
+        assert!(!result.contains_key(&key(ENCRYPTED)));
+
+        // The returned key must be the stored one.
+        let auth_data = assertion_auth_data(&result);
+        let cmtg_key = assert_cmtg_extension(&result, &auth_data, &auth_data[37..]);
+        let stored_pub_key = EcdsaKeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        assert_eq!(
+            cmtg_key,
+            crypto::cose_encode_ecdsa_public_key(
+                EcdsaCurve::P256,
+                stored_pub_key.public_key().as_ref()
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_do_assert_cmtg_new_key() {
+        let old_device_key = [1u8; 32];
+        let new_device_key = [2u8; 32];
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(EcdsaCurve::P256);
+        let stored_key = chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
+            private_key: Some(
+                encrypt_aes_256_gcm(&old_device_key, pkcs8.as_ref(), CMTG_KEY_AAD).unwrap(),
+            ),
+            creation_time_unix_epoch_millis: Some(1000),
+        };
+
+        let mut metrics = MetricsUpdate::default();
+        let result = assert_with_cmtg(&mut metrics, vec![stored_key], new_device_key);
+        assert_eq!(metrics.cmtg_key_created, 1);
+
+        let auth_data = assertion_auth_data(&result);
+        assert_cmtg_extension(&result, &auth_data, &auth_data[37..]);
+
+        let stored = returned_cmtg_keys(&result);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1].creation_time_unix_epoch_millis, Some(123456789));
+    }
+
+    #[test]
+    fn test_do_assert_cmtg_limit_reached() {
         // Fill with MAX_CMTG_KEYS dummy keys.
-        for i in 0..MAX_CMTG_KEYS {
-            encrypted_data.cmtg_keys.push(
-                chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
+        let stored_keys = (0..MAX_CMTG_KEYS)
+            .map(
+                |i| chromesync::pb::webauthn_credential_specifics::encrypted::CmtgKey {
                     private_key: Some(vec![i as u8]), // Dummy data
                     creation_time_unix_epoch_millis: Some(1000),
                 },
-            );
-        }
+            )
+            .collect();
 
-        let auth_data = vec![3u8; 32];
         let mut metrics = MetricsUpdate::default();
-
-        let result = handle_cmtg(
-            &mut metrics,
-            &request,
-            &ext_ctx,
-            &auth_data,
-            Some(&client_data_hash),
-            &mut encrypted_data,
-        )
-        .unwrap();
-
-        assert!(result.is_none());
+        let result = assert_with_cmtg(&mut metrics, stored_keys, [1u8; 32]);
+        assert!(!result.contains_key(&key(CMTG_KEY)));
+        assert!(!result.contains_key(&key(ENCRYPTED)));
         assert_eq!(metrics.cmtg_limit_reached, 1);
         assert_eq!(metrics.cmtg_key_created, 0);
-        assert_eq!(encrypted_data.cmtg_keys.len(), MAX_CMTG_KEYS); // Ensure no new key was added
+
+        let auth_data = assertion_auth_data(&result);
+        assert_eq!(auth_data.len(), 37);
+        assert_eq!(auth_data[32] & FLAG_EXTENSION_DATA_INCLUDED, 0);
+    }
+
+    // Build a passkeys/create request with the given RP algorithms, optional
+    // client `supported_algorithms`, and optional `rp` + `up` fields.
+    fn make_create_request(
+        rp_algs: &[i64],
+        supported_algs: Option<&[i64]>,
+        include_rp: bool,
+        include_up: bool,
+    ) -> BTreeMap<MapKey, Value> {
+        let cred_params: Vec<Value> = rp_algs.iter().map(|alg| cbor!({ "alg": (*alg) })).collect();
+        let mut webauthn_req = BTreeMap::from([(key(PUB_KEY_CRED_PARAMS), Value::Array(cred_params))]);
+        if include_rp {
+            webauthn_req.insert(key(RP), cbor!({ "id": "test.example" }));
+        }
+        let mut request = BTreeMap::new();
+        request.insert(key(WEBAUTHN_REQUEST), Value::Map(webauthn_req));
+        request.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        if include_up {
+            request.insert(key(USER_PRESENT), Value::Boolean(true));
+        }
+        if let Some(algs) = supported_algs {
+            request.insert(
+                key(SUPPORTED_ALGORITHMS),
+                Value::Array(algs.iter().map(|alg| Value::Int(*alg)).collect()),
+            );
+        }
+        request
+    }
+
+    // Creating a P-384 passkey with client opt-in and asserting with it should
+    // produce a COSE ES384 public key and a verifiable ECDSA-SHA384 signature.
+    #[test]
+    fn test_do_create_and_assert_p384() {
+        let mut metrics = MetricsUpdate::default();
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+
+        let create_req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P384_SHA384],
+            Some(&[
+                COSE_ALGORITHM_ECDSA_P256_SHA256,
+                COSE_ALGORITHM_ECDSA_P384_SHA384,
+            ]),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        let Value::Map(create_result) =
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, create_req).unwrap()
+        else {
+            panic!("expected map");
+        };
+
+        let Some(Value::Bytestring(pub_key)) = create_result.get(&key(PUB_KEY)) else {
+            panic!("expected pub_key");
+        };
+        assert_eq!(pub_key.len(), crypto::P384_X962_LENGTH);
+
+        let Some(Value::Bytestring(auth_data)) = create_result.get(&key(AUTHENTICATOR_DATA)) else {
+            panic!("expected authenticator_data");
+        };
+        let expected_cose =
+            crypto::cose_encode_ecdsa_public_key(EcdsaCurve::P384, pub_key).unwrap();
+        let cred_id_offset = 37 + 16 + 2;
+        let cred_id = &auth_data[cred_id_offset..cred_id_offset + 16];
+        let cose_offset = cred_id_offset + 16;
+        assert_eq!(&auth_data[cose_offset..], expected_cose.as_slice());
+
+        let Some(Value::Bytestring(encrypted)) = create_result.get(&key(ENCRYPTED)) else {
+            panic!("expected encrypted");
+        };
+        let proto = WebauthnCredentialSpecifics {
+            credential_id: Some(cred_id.to_vec().into()),
+            user_id: Some(vec![1, 2, 3, 4].into()),
+            rp_id: Some(String::from("test.example")),
+            encrypted_data: Some(EncryptedData::Encrypted(encrypted.to_vec().into())),
+            ..Default::default()
+        };
+
+        let mut assert_req = BTreeMap::new();
+        assert_req.insert(key("protobuf"), Value::from(proto.encode_to_vec()));
+        assert_req.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        assert_req.insert(key(WEBAUTHN_REQUEST), cbor!({ "rpId": "test.example" }));
+        assert_req.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+
+        let Value::Map(assert_result) =
+            do_assert(&test_ext_ctx(), &mut metrics, &auth, &mut state, assert_req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        let Some(Value::Map(response)) = assert_result.get(&key("response")) else {
+            panic!("expected response map");
+        };
+        let Some(Value::Bytestring(assert_auth_data)) = response.get(&key("authenticatorData"))
+        else {
+            panic!("expected authenticatorData");
+        };
+        let Some(Value::Bytestring(signature)) = response.get(&key("signature")) else {
+            panic!("expected signature");
+        };
+        let signed_data = [assert_auth_data.as_ref(), &TEST_CLIENT_DATA_JSON_HASH].concat();
+        assert!(crypto::ecdsa_verify(
+            EcdsaCurve::P384,
+            pub_key,
+            &signed_data,
+            signature,
+        ));
+    }
+
+    // Choosing the algorithm during passkey creation should honor RP preference order.
+    #[test]
+    fn test_do_create_algorithm_preference_order() {
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let client_algs = [
+            COSE_ALGORITHM_ECDSA_P256_SHA256,
+            COSE_ALGORITHM_ECDSA_P384_SHA384,
+        ];
+
+        for (rp_algs, expected_curve, expected_len) in [
+            (
+                vec![
+                    COSE_ALGORITHM_ECDSA_P384_SHA384,
+                    COSE_ALGORITHM_ECDSA_P256_SHA256,
+                ],
+                EcdsaCurve::P384,
+                crypto::P384_X962_LENGTH,
+            ),
+            (
+                vec![
+                    COSE_ALGORITHM_ECDSA_P256_SHA256,
+                    COSE_ALGORITHM_ECDSA_P384_SHA384,
+                ],
+                EcdsaCurve::P256,
+                crypto::P256_X962_LENGTH,
+            ),
+            (
+                vec![-257, -8, COSE_ALGORITHM_ECDSA_P384_SHA384],
+                EcdsaCurve::P384,
+                crypto::P384_X962_LENGTH,
+            ),
+        ] {
+            let mut metrics = MetricsUpdate::default();
+            let mut parsed_state = ParsedState::default();
+            let mut state = DirtyFlag::new(&mut parsed_state);
+            let req = make_create_request(
+                &rp_algs,
+                Some(&client_algs),
+                /*include_rp=*/ true,
+                /*include_up=*/ true,
+            );
+            let Value::Map(result) =
+                do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req).unwrap()
+            else {
+                panic!("expected map");
+            };
+            let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+                panic!("expected pub_key");
+            };
+            assert_eq!(pub_key.len(), expected_len);
+            let Some(Value::Bytestring(auth_data)) = result.get(&key(AUTHENTICATOR_DATA)) else {
+                panic!("expected authenticator_data");
+            };
+            let expected_cose =
+                crypto::cose_encode_ecdsa_public_key(expected_curve, pub_key).unwrap();
+            assert_eq!(&auth_data[37 + 16 + 2 + 16..], expected_cose.as_slice());
+        }
+    }
+
+    // Omitting `supported_algorithms` or passing explicit client algorithm sets should restrict creation accordingly.
+    #[test]
+    fn test_do_create_p384_requires_client_opt_in() {
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+
+        // Reject ES384-only when the client omits `supported_algorithms` or only lists ES256.
+        for client_algs in [None, Some(&[COSE_ALGORITHM_ECDSA_P256_SHA256][..])] {
+            let mut metrics = MetricsUpdate::default();
+            let mut parsed_state = ParsedState::default();
+            let mut state = DirtyFlag::new(&mut parsed_state);
+            let req = make_create_request(
+                &[COSE_ALGORITHM_ECDSA_P384_SHA384],
+                client_algs,
+                /*include_rp=*/ true,
+                /*include_up=*/ true,
+            );
+            assert!(matches!(
+                do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req),
+                Err(RequestError::NoSupportedAlgorithm)
+            ));
+
+            // Select ES256 for [ES384, ES256] when client does not opt into ES384.
+            let req = make_create_request(
+                &[
+                    COSE_ALGORITHM_ECDSA_P384_SHA384,
+                    COSE_ALGORITHM_ECDSA_P256_SHA256,
+                ],
+                client_algs,
+                /*include_rp=*/ true,
+                /*include_up=*/ true,
+            );
+            let Value::Map(result) =
+                do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req).unwrap()
+            else {
+                panic!("expected map");
+            };
+            let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+                panic!("expected pub_key");
+            };
+            assert_eq!(pub_key.len(), crypto::P256_X962_LENGTH);
+            let Some(Value::Bytestring(auth_data)) = result.get(&key(AUTHENTICATOR_DATA)) else {
+                panic!("expected authenticator_data");
+            };
+            let expected_cose =
+                crypto::cose_encode_ecdsa_public_key(EcdsaCurve::P256, pub_key).unwrap();
+            assert_eq!(&auth_data[37 + 16 + 2 + 16..], expected_cose.as_slice());
+        }
+
+        // Reject an empty `supported_algorithms` list even when the RP offers ES256.
+        let mut metrics = MetricsUpdate::default();
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+        let empty_req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P256_SHA256],
+            Some(&[]),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        assert!(matches!(
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, empty_req),
+            Err(RequestError::NoSupportedAlgorithm)
+        ));
+
+        // Reject ES256-only when client only advertises ES384, and select ES384 for [ES256, ES384].
+        let es384_only_client = [COSE_ALGORITHM_ECDSA_P384_SHA384];
+        let req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P256_SHA256],
+            Some(&es384_only_client),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        assert!(matches!(
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req),
+            Err(RequestError::NoSupportedAlgorithm)
+        ));
+        let req = make_create_request(
+            &[
+                COSE_ALGORITHM_ECDSA_P256_SHA256,
+                COSE_ALGORITHM_ECDSA_P384_SHA384,
+            ],
+            Some(&es384_only_client),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        let Value::Map(result) =
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+            panic!("expected pub_key");
+        };
+        assert_eq!(pub_key.len(), crypto::P384_X962_LENGTH);
+
+        // Reject unsupported algorithms even if present in both RP and client lists.
+        let unsupported_req = make_create_request(
+            &[-257],
+            Some(&[-257]),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        assert!(matches!(
+            do_create(
+                &test_ext_ctx(),
+                &mut metrics,
+                &auth,
+                &mut state,
+                unsupported_req
+            ),
+            Err(RequestError::NoSupportedAlgorithm)
+        ));
+    }
+
+    // Creating a P-384 passkey with `up: false` should succeed with the UP flag cleared.
+    #[test]
+    fn test_do_create_p384_with_up_false() {
+        let mut metrics = MetricsUpdate::default();
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+        let mut req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P384_SHA384],
+            Some(&[
+                COSE_ALGORITHM_ECDSA_P256_SHA256,
+                COSE_ALGORITHM_ECDSA_P384_SHA384,
+            ]),
+            /*include_rp=*/ true,
+            /*include_up=*/ false,
+        );
+        req.insert(key(USER_PRESENT), Value::Boolean(false));
+        let Value::Map(result) =
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+            panic!("expected pub_key");
+        };
+        assert_eq!(pub_key.len(), crypto::P384_X962_LENGTH);
+        let Some(Value::Bytestring(auth_data)) = result.get(&key(AUTHENTICATOR_DATA)) else {
+            panic!("expected authenticator_data");
+        };
+        assert_eq!(auth_data[32] & FLAG_USER_PRESENT, 0);
+    }
+
+    // Creating a P-384 passkey without `rp` or `up` should not select ES384.
+    #[test]
+    fn test_do_create_p384_requires_rp_and_up() {
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let client_algs = [
+            COSE_ALGORITHM_ECDSA_P256_SHA256,
+            COSE_ALGORITHM_ECDSA_P384_SHA384,
+        ];
+
+        for (include_rp, include_up) in [(false, false), (true, false), (false, true)] {
+            let mut metrics = MetricsUpdate::default();
+            let mut parsed_state = ParsedState::default();
+            let mut state = DirtyFlag::new(&mut parsed_state);
+
+            let req = make_create_request(
+                &[COSE_ALGORITHM_ECDSA_P384_SHA384],
+                Some(&client_algs),
+                include_rp,
+                include_up,
+            );
+            assert!(matches!(
+                do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req),
+                Err(RequestError::NoSupportedAlgorithm)
+            ));
+
+            let fallback_req = make_create_request(
+                &[
+                    COSE_ALGORITHM_ECDSA_P384_SHA384,
+                    COSE_ALGORITHM_ECDSA_P256_SHA256,
+                ],
+                Some(&client_algs),
+                include_rp,
+                include_up,
+            );
+            let Value::Map(result) =
+                do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, fallback_req).unwrap()
+            else {
+                panic!("expected map");
+            };
+            let Some(Value::Bytestring(pub_key)) = result.get(&key(PUB_KEY)) else {
+                panic!("expected pub_key");
+            };
+            assert_eq!(pub_key.len(), crypto::P256_X962_LENGTH);
+            assert!(!result.contains_key(&key(AUTHENTICATOR_DATA)));
+        }
+    }
+
+    // Passing a malformed `supported_algorithms` field should return a debug error.
+    #[test]
+    fn test_do_create_invalid_supported_algorithms() {
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut metrics = MetricsUpdate::default();
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+
+        let mut req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P256_SHA256],
+            None,
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        req.insert(key(SUPPORTED_ALGORITHMS), Value::Int(-7));
+        assert!(matches!(
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req),
+            Err(RequestError::Debug(msg)) if msg.contains("supported_algorithms must be an array")
+        ));
+
+        let mut req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P256_SHA256],
+            None,
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        req.insert(
+            key(SUPPORTED_ALGORITHMS),
+            Value::Array(vec![Value::String(String::from("ES384"))]),
+        );
+        assert!(matches!(
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, req),
+            Err(RequestError::Debug(msg)) if msg.contains("invalid supported_algorithms element")
+        ));
+    }
+
+    // Creating or asserting a P-384 passkey with CMTG device keys should skip CMTG key generation.
+    #[test]
+    fn test_do_create_and_assert_p384_skips_cmtg() {
+        let mut metrics = MetricsUpdate::default();
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+        let device_key = [1u8; 32];
+
+        let mut create_req = make_create_request(
+            &[COSE_ALGORITHM_ECDSA_P384_SHA384],
+            Some(&[
+                COSE_ALGORITHM_ECDSA_P256_SHA256,
+                COSE_ALGORITHM_ECDSA_P384_SHA384,
+            ]),
+            /*include_rp=*/ true,
+            /*include_up=*/ true,
+        );
+        create_req.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+        create_req.insert(key(CMTG_DEVICE_KEY), Value::from(&device_key));
+
+        let Value::Map(create_result) =
+            do_create(&test_ext_ctx(), &mut metrics, &auth, &mut state, create_req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(metrics.cmtg_key_created, 0);
+        assert!(!create_result.contains_key(&key(CMTG_KEY)));
+        assert!(returned_cmtg_keys(&create_result).is_empty());
+        let Some(Value::Bytestring(create_auth_data)) = create_result.get(&key(AUTHENTICATOR_DATA))
+        else {
+            panic!("expected authenticator_data");
+        };
+        assert_eq!(create_auth_data[32] & FLAG_EXTENSION_DATA_INCLUDED, 0);
+
+        let Some(Value::Bytestring(encrypted)) = create_result.get(&key(ENCRYPTED)) else {
+            panic!("expected encrypted");
+        };
+        let proto = WebauthnCredentialSpecifics {
+            credential_id: Some(vec![7u8; 16].into()),
+            user_id: Some(vec![1, 2, 3, 4].into()),
+            rp_id: Some(String::from("test.example")),
+            encrypted_data: Some(EncryptedData::Encrypted(encrypted.to_vec().into())),
+            ..Default::default()
+        };
+
+        let mut assert_req = BTreeMap::new();
+        assert_req.insert(key("protobuf"), Value::from(proto.encode_to_vec()));
+        assert_req.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        assert_req.insert(key(WEBAUTHN_REQUEST), cbor!({ "rpId": "test.example" }));
+        assert_req.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+        assert_req.insert(
+            key(CMTG_DEVICE_KEYS),
+            Value::Array(vec![Value::from(&device_key)]),
+        );
+
+        let Value::Map(assert_result) =
+            do_assert(&test_ext_ctx(), &mut metrics, &auth, &mut state, assert_req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        assert_eq!(metrics.cmtg_key_created, 0);
+        assert!(!assert_result.contains_key(&key(CMTG_KEY)));
+        assert!(!assert_result.contains_key(&key(ENCRYPTED)));
+        let assert_auth_data = assertion_auth_data(&assert_result);
+        assert_eq!(assert_auth_data.len(), 37);
+        assert_eq!(assert_auth_data[32] & FLAG_EXTENSION_DATA_INCLUDED, 0);
+    }
+
+    // Asserting a P-384 passkey stored in the legacy `private_key` field should succeed.
+    // Note: no client should write P-384 keys to `private_key` in practice; accept them
+    // defensively so users are not locked out if one does.
+    #[test]
+    fn test_do_assert_p384_legacy_private_key() {
+        let secret: &[u8; 32] = SAMPLE_SECURITY_DOMAIN_SECRET.try_into().unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(EcdsaCurve::P384);
+        let key_pair = EcdsaKeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_key = key_pair.public_key();
+        let encrypted_private_key =
+            encrypt(secret, pkcs8.as_ref().to_vec(), PRIVATE_KEY_FIELD_AAD).unwrap();
+        let proto = WebauthnCredentialSpecifics {
+            credential_id: Some(vec![8u8; 16].into()),
+            user_id: Some(vec![1, 2, 3, 4].into()),
+            rp_id: Some(String::from("test.example")),
+            encrypted_data: Some(EncryptedData::PrivateKey(encrypted_private_key.into())),
+            ..Default::default()
+        };
+
+        let mut metrics = MetricsUpdate::default();
+        let auth =
+            Authentication::Device(vec![], AuthLevel::Software, OneTimeUV::None, Reauth::None);
+        let mut parsed_state = ParsedState::default();
+        let mut state = DirtyFlag::new(&mut parsed_state);
+
+        let mut assert_req = BTreeMap::new();
+        assert_req.insert(key("protobuf"), Value::from(proto.encode_to_vec()));
+        assert_req.insert(key("secret"), Value::from(SAMPLE_SECURITY_DOMAIN_SECRET));
+        assert_req.insert(key(WEBAUTHN_REQUEST), cbor!({ "rpId": "test.example" }));
+        assert_req.insert(
+            key(CLIENT_DATA_JSON_HASH),
+            Value::from(&TEST_CLIENT_DATA_JSON_HASH),
+        );
+
+        let Value::Map(assert_result) =
+            do_assert(&test_ext_ctx(), &mut metrics, &auth, &mut state, assert_req).unwrap()
+        else {
+            panic!("expected map");
+        };
+        let Some(Value::Map(response)) = assert_result.get(&key("response")) else {
+            panic!("expected response map");
+        };
+        let Some(Value::Bytestring(assert_auth_data)) = response.get(&key("authenticatorData"))
+        else {
+            panic!("expected authenticatorData");
+        };
+        let Some(Value::Bytestring(signature)) = response.get(&key("signature")) else {
+            panic!("expected signature");
+        };
+        let signed_data = [assert_auth_data.as_ref(), &TEST_CLIENT_DATA_JSON_HASH].concat();
+        assert!(crypto::ecdsa_verify(
+            EcdsaCurve::P384,
+            pub_key.as_ref(),
+            &signed_data,
+            signature,
+        ));
     }
 
     // Integration tests of this code are done in Chromium, which builds this

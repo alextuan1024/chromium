@@ -21,7 +21,6 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
-#include "base/scoped_observation.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "build/build_config.h"
@@ -33,6 +32,7 @@
 #include "ui/events/event_constants.h"
 #include "ui/events/platform/platform_event_dispatcher.h"
 #include "ui/gfx/animation/throb_animation.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/button/menu_button_controller.h"
 #include "ui/views/controls/menu/menu_config.h"
 #include "ui/views/controls/menu/menu_delegate.h"
@@ -69,7 +69,6 @@ class MenuPreTargetHandler;
 class SubmenuView;
 class Textfield;
 class View;
-class ViewTracker;
 
 namespace internal {
 class MenuControllerDelegate;
@@ -283,6 +282,8 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // WidgetObserver overrides:
   void OnWidgetDestroying(Widget* widget) override;
   void OnWidgetShowStateChanged(Widget* widget) override;
+  void OnWidgetBoundsChanged(Widget* widget,
+                             const gfx::Rect& new_bounds) override;
 
   // FocusChangeListener overrides, observing each submenu widget's
   // FocusManager:
@@ -310,7 +311,7 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // Returns the separator color ID according to the menu layout type.
   ui::ColorId GetSeparatorColorId() const;
 
-  // Notifies |this| that |menu_item| is being destroyed.
+  // Notifies `this` that `menu_item` and its descendants are being destroyed.
   void OnMenuItemDestroying(MenuItemView* menu_item);
 
   // Returns whether this menu can handle input events right now. This method
@@ -361,6 +362,9 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // unwinds.
   void DeferMenuRunnerDestruction(
       std::unique_ptr<internal::MenuRunnerImpl> runner);
+
+  // Defers destroying non-null `view` until the call stack unwinds.
+  void DeferViewDestruction(std::unique_ptr<View> view);
 
   // Destroys this MenuController, or marks destruction pending if the call
   // stack is currently active.
@@ -493,8 +497,7 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // accessibility state follow in OnWillChangeFocus() and OnDidChangeFocus().
   void FocusTextfield(Textfield* text_input);
 
-  // Clears focus from any focused Textfield inside the menu, after confirming
-  // its IME composition (the composing text stays in the Textfield).
+  // Clears focus from any focused Textfield inside the menu.
   void ClearFocusedTextfield();
 
   // Routes a key press the menu did not handle to the focused `text_input`.
@@ -811,6 +814,9 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // kMenuControllerKey.
   void ClearOwner();
 
+  // Clears references to `view` (not retained) and its descendants.
+  void ClearReferencesToView(const View& view);
+
   // The active instance.
   static MenuController* active_instance_;
 
@@ -851,6 +857,12 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // The event flags when the user selected the menu.
   int accept_event_flags_ = 0;
 
+  // The event timestamp when the user selected the menu. Captured from
+  // `ui::kInputEventTime` in Accept() because `ui::ScopedTime` is stack-scoped
+  // and does not survive macOS's async `MenuClosureAnimationMac`; ExitMenu()
+  // re-binds it before notifying the delegate.
+  base::TimeTicks accept_event_time_;
+
   // If not empty, it means we're nested. When Run is invoked from within
   // Run, the current state (state_) is pushed onto menu_stack_. This allows
   // MenuController to restore the state when the nested run returns.
@@ -888,9 +900,15 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // WARNING: this may be NULL.
   raw_ptr<Widget> owner_ = nullptr;
 
-  // Observes `owner_` while a menu is running. Declared after `owner_` so it
-  // is destroyed first.
-  base::ScopedObservation<Widget, WidgetObserver> owner_observation_{this};
+  // Observes `owner_` and its primary window (e.g. the anchor's top-level
+  // window for a menu shown from a bubble) while a menu is running. Declared
+  // after `owner_` so it is destroyed first.
+  base::ScopedMultiSourceObservation<Widget, WidgetObserver> owner_observation_{
+      this};
+
+  // Bounds of the primary window of `owner_` when the menu was shown. Menus
+  // are closed when it is moved or resized, e.g. tiled by the window manager.
+  gfx::Rect primary_window_bounds_;
 
   // Observes the FocusManager of each submenu widget shown by this controller,
   // so menu-hosted Textfields keep accessibility focus and selection however
@@ -933,7 +951,7 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
 
   // ViewTracker used to store the View mouse drag events are forwarded to. See
   // UpdateActiveMouseView() for details.
-  std::unique_ptr<ViewTracker> active_mouse_view_tracker_;
+  ViewTracker active_mouse_view_tracker_;
 
   // Current hot tracked child button if any.
   raw_ptr<Button> hot_button_ = nullptr;
@@ -1017,6 +1035,11 @@ class VIEWS_EXPORT MenuController final : public gfx::AnimationDelegate,
   // Menu runners whose destruction is deferred until the call stack unwinds.
   std::vector<std::unique_ptr<internal::MenuRunnerImpl>>
       deferred_destroy_runners_;
+
+  // Views whose destruction is deferred until unwind. Declared after
+  // `deferred_destroy_runners_` so they are destroyed before runners.
+  std::vector<std::unique_ptr<View>> deferred_destroy_views_;
+
   base::WeakPtrFactory<MenuController> weak_ptr_factory_{this};
 };
 

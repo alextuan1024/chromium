@@ -38,12 +38,21 @@ class PipeConnectionWin : public SyncWebSocket {
 
   bool Send(const std::string& message) override;
 
+  void PostMessage(std::string message) override;
+
+  PostMessageCallback GetPostMessageCallback() override;
+
   StatusCode ReceiveNextMessage(std::string* message,
                                 const Timeout& timeout) override;
 
   bool HasNextMessage() override;
 
   void SetNotificationCallback(base::RepeatingClosure callback) override;
+
+  void RegisterCdpSessionHandler(std::string cdp_session_id,
+                                 MessageCallback callback) override;
+
+  void UnregisterCdpSessionHandler(const std::string& cdp_session_id) override;
 
   // True if there is no underlying pipe_reader_ and pipe_writer_
   bool IsNull() const;

@@ -47,7 +47,7 @@ import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.blink.mojom.DisplayMode;
 import org.chromium.blink.mojom.ViewportFit;
 import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider;
-import org.chromium.chrome.browser.customtabs.CustomTabActivity;
+import org.chromium.chrome.browser.customtabs.TestCustomTabActivity;
 import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.tab.Tab;
@@ -65,23 +65,6 @@ import java.lang.ref.WeakReference;
 /** Tests for {@link DisplayCutoutController} class. */
 @RunWith(BaseRobolectricTestRunner.class)
 public class DisplayCutoutControllerTest {
-    // getIntentDataProvider() is otherwise only populated during native initialization.
-    private static class TestCustomTabActivity extends CustomTabActivity {
-        private BrowserServicesIntentDataProvider mTestIntentDataProvider;
-
-        @Override
-        public BrowserServicesIntentDataProvider getIntentDataProvider() {
-            return mTestIntentDataProvider;
-        }
-
-        @Override
-        public boolean isInAppMode() {
-            // The coordinator deciding app mode is only wired during real startup; these tests
-            // model a verified web app.
-            return true;
-        }
-    }
-
     private static final Insets INITIAL_STATUS_BAR_INSETS = Insets.of(0, 80, 0, 0);
     private static final Insets INITIAL_NAV_BAR_INSETS = Insets.of(0, 0, 0, 24);
     private static final Insets UPDATED_STATUS_BAR_INSETS = Insets.of(0, 64, 0, 0);
@@ -281,6 +264,45 @@ public class DisplayCutoutControllerTest {
         when(mDelegate.isInteractable()).thenReturn(true);
         controller.maybeUpdateLayout();
         verify(mDelegate).setEdgeToEdgeState(true);
+    }
+
+    @Test
+    public void testStandaloneAutoAndContainMatchCutoutMode() {
+        when(mDelegate.getDisplayMode()).thenReturn(DisplayMode.STANDALONE);
+        when(mDelegate.isShortEdgesCutoutModeEnabled()).thenReturn(true);
+        when(mWebContents.isFullscreenForCurrentTab()).thenReturn(false);
+
+        DisplayCutoutController controller = new DisplayCutoutController(mDelegate);
+
+        controller.setViewportFit(ViewportFit.AUTO);
+        Assert.assertEquals(
+                LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT,
+                controller.computeDisplayCutoutMode());
+
+        controller.setViewportFit(ViewportFit.CONTAIN);
+        Assert.assertEquals(
+                LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT,
+                controller.computeDisplayCutoutMode());
+
+        // HTML fullscreen inside a standalone webapp still honors CONTAIN -> NEVER.
+        when(mWebContents.isFullscreenForCurrentTab()).thenReturn(true);
+        Assert.assertEquals(
+                LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER,
+                controller.computeDisplayCutoutMode());
+    }
+
+    @Test
+    public void testFullscreenWebappContainMapsToNever() {
+        when(mDelegate.getDisplayMode()).thenReturn(DisplayMode.FULLSCREEN);
+        when(mDelegate.isShortEdgesCutoutModeEnabled()).thenReturn(true);
+        when(mWebContents.isFullscreenForCurrentTab()).thenReturn(false);
+
+        DisplayCutoutController controller = new DisplayCutoutController(mDelegate);
+        controller.setViewportFit(ViewportFit.CONTAIN);
+
+        Assert.assertEquals(
+                LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER,
+                controller.computeDisplayCutoutMode());
     }
 
     @Test
@@ -702,7 +724,7 @@ public class DisplayCutoutControllerTest {
 
     @Test
     @SuppressWarnings("DirectInvocationOnMock")
-    public void testGetIsViewportFitCover() {
+    public void testGetViewportFit() {
         // Go through the live creation of DisplayCutoutTabHelper.from(Tab) with our mock Tab.
         UserDataHost tabDataHost = new UserDataHost();
         when(mTab.getUserDataHost()).thenReturn(tabDataHost);
@@ -719,25 +741,51 @@ public class DisplayCutoutControllerTest {
                 tabHelper.getDisplayCutoutController(),
                 liveController);
 
+        DisplayCutoutController.SafeAreaInsetsTracker tracker =
+                DisplayCutoutController.getSafeAreaInsetsTracker(mTab);
+        Assert.assertNotNull(tracker);
+        Assert.assertEquals(
+                "SafeAreaInsetsTracker should default to ViewportFit.AUTO before setViewportFit is"
+                        + " called.",
+                ViewportFit.AUTO,
+                tracker.getViewportFit());
+
         liveController.setViewportFit(ViewportFit.AUTO);
-        Assert.assertFalse(
-                "SafeAreaInsets should have reported isViewportFitCover() false after the"
-                        + " controller's setViewportFit to Auto was called.",
-                DisplayCutoutController.getSafeAreaInsetsTracker(mTab).isViewportFitCover());
+        Assert.assertEquals(ViewportFit.AUTO, tracker.getViewportFit());
+
+        liveController.setViewportFit(ViewportFit.CONTAIN);
+        Assert.assertEquals(ViewportFit.CONTAIN, tracker.getViewportFit());
 
         liveController.setViewportFit(ViewportFit.COVER);
-        Assert.assertTrue(
-                "DisplayCutoutController.setViewportFit(cover) did not update the SafeAreaInsets"
-                        + " isViewportFitCover to true!",
-                DisplayCutoutController.getSafeAreaInsetsTracker(mTab).isViewportFitCover());
+        Assert.assertEquals(ViewportFit.COVER, tracker.getViewportFit());
 
         liveController.setViewportFit(ViewportFit.COVER_FORCED_BY_USER_AGENT);
-        Assert.assertTrue(
-                "DisplayCutoutController.setViewportFit(COVER_FORCED_BY_USER_AGENT) did not update"
-                        + " the SafeAreaInsets isViewportFitCover to true!",
-                DisplayCutoutController.getSafeAreaInsetsTracker(mTab).isViewportFitCover());
+        Assert.assertEquals(ViewportFit.COVER_FORCED_BY_USER_AGENT, tracker.getViewportFit());
+
+        liveController.setViewportFit(ViewportFit.AUTO);
+        Assert.assertEquals(ViewportFit.AUTO, tracker.getViewportFit());
 
         reset(mTab);
+    }
+
+    @Test
+    public void testGetViewportFit_PreservesReportedValueWhenEdgeToEdgeDisabled() {
+        UserDataHost tabDataHost = new UserDataHost();
+        when(mTab.getUserDataHost()).thenReturn(tabDataHost);
+        when(mDelegate.isDrawEdgeToEdgeEnabled()).thenReturn(false);
+        when(mWebContents.isFullscreenForCurrentTab()).thenReturn(false);
+        when(mDelegate.getDisplayMode()).thenReturn(DisplayMode.BROWSER);
+
+        DisplayCutoutController controller = DisplayCutoutController.createForTab(mTab, mDelegate);
+        DisplayCutoutController.SafeAreaInsetsTracker tracker =
+                DisplayCutoutController.getSafeAreaInsetsTracker(mTab);
+        Assert.assertNotNull(tracker);
+
+        // Even though DisplayCutoutController falls back to ViewportFit.AUTO for cutout layout
+        // when edge-to-edge and fullscreen are inactive, SafeAreaInsetsTracker should still
+        // preserve the page's reported ViewportFit value.
+        controller.setViewportFit(ViewportFit.CONTAIN);
+        Assert.assertEquals(ViewportFit.CONTAIN, tracker.getViewportFit());
     }
 
     @Test
@@ -916,7 +964,8 @@ public class DisplayCutoutControllerTest {
         when(mTab.isUserInteractable()).thenReturn(true);
         TestCustomTabActivity customTabActivity =
                 Robolectric.buildActivity(TestCustomTabActivity.class).get();
-        customTabActivity.mTestIntentDataProvider = mIntentDataProvider;
+        customTabActivity.setIntentDataProvider(mIntentDataProvider);
+        customTabActivity.setIsInAppMode(true);
         when(mWindowAndroid.getActivity()).thenReturn(new WeakReference<>(customTabActivity));
         when(mIntentDataProvider.getActivityType()).thenReturn(ActivityType.WEBAPP);
         when(mIntentDataProvider.getResolvedDisplayMode()).thenReturn(mode);

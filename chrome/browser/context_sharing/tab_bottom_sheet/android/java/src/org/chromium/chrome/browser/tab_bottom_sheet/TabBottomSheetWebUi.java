@@ -27,7 +27,7 @@ import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.version_info.VersionInfo;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.glic.GlicEnabling;
 import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelSelectorSupplier;
@@ -40,13 +40,13 @@ import org.chromium.components.thinwebview.ThinWebViewConstraints;
 import org.chromium.components.thinwebview.ThinWebViewFactory;
 import org.chromium.components.thinwebview.internal.ThinWebViewContextMenuItemDelegate;
 import org.chromium.components.thinwebview.internal.ThinWebViewContextMenuItemDelegate.EphemeralTabOpener;
-import org.chromium.content_public.browser.ActionModeCallbackHelper;
 import org.chromium.content_public.browser.ImeAdapter;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.ViewEventSink;
 import org.chromium.content_public.browser.Visibility;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.ActionModeCallbackHelper;
 import org.chromium.content_public.browser.selection.SelectionDropdownMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.base.ViewAndroidDelegate;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.base.WindowAndroid.ActivityStateObserver;
@@ -86,8 +86,8 @@ public class TabBottomSheetWebUi {
     // ThinWebView marks the WebContents visible once on attach and never hides it, so the page
     // would otherwise not get a visibilitychange event when Chrome goes to the background. Mirror
     // the host activity state the same way TabImpl does for tabs, so the page can release the
-    // microphone and other foreground-only resources. Only used for the Glic client while the
-    // GlicVoice feature is enabled.
+    // microphone and other foreground-only resources. Only used for the Glic client while
+    // GlicVoice is enabled on this device.
     private final ActivityStateObserver mActivityStateObserver =
             new ActivityStateObserver() {
                 @Override
@@ -155,7 +155,7 @@ public class TabBottomSheetWebUi {
         }
         if (!mIsObservingActivityState
                 && mClientType == TabBottomSheetClientType.GLIC
-                && ChromeFeatureList.isEnabled(ChromeFeatureList.GLIC_VOICE)) {
+                && GlicEnabling.isVoiceEnabled()) {
             mWindowAndroid.addActivityStateObserver(mActivityStateObserver);
             mIsObservingActivityState = true;
         }

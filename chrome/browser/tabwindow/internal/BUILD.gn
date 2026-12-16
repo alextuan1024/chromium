@@ -6,12 +6,15 @@ import("//build/config/android/rules.gni")
 
 android_library("java") {
   visibility = [
+    ":*",
     "//chrome/android:*",
     "//chrome/android/javatests:*",
     "//chrome/android/junit:*",
   ]
 
   sources = [
+    "android/java/src/org/chromium/chrome/browser/tabwindow/ProfileTabWindowLookupImpl.java",
+
     # This factory needs to stay as a Java file for the
     # //chrome/browser/tabwindow:factory_javafactory target.
     "android/java/src/org/chromium/chrome/browser/tabwindow/TabWindowManagerFactory.java",
@@ -41,10 +44,7 @@ android_library("java") {
 }
 
 robolectric_library("junit") {
-  sources = [
-    "android/java/src/org/chromium/chrome/browser/tabwindow/TabWindowManagerImplUnitTest.java",
-    "android/java/src/org/chromium/chrome/browser/tabwindow/TabWindowManagerUtilsUnitTest.java",
-  ]
+  sources = [ "android/java/src/org/chromium/chrome/browser/tabwindow/TabWindowManagerImplUnitTest.java" ]
 
   deps = [
     ":java",
@@ -54,13 +54,13 @@ robolectric_library("junit") {
     "//base/test:test_support_java",
     "//chrome/browser/flags:java",
     "//chrome/browser/profiles/android:java",
+    "//chrome/browser/profiles/android:test_support_java",
     "//chrome/browser/tab:java",
     "//chrome/browser/tab_group_sync:factory_java",
     "//chrome/browser/tabmodel:factory_java",
     "//chrome/browser/tabmodel:java",
     "//chrome/browser/tabwindow:factory_java",
     "//chrome/browser/tabwindow:java",
-    "//chrome/browser/ui/android/multiwindow:java",
     "//chrome/test/android:chrome_java_unit_test_support",
     "//components/saved_tab_groups/public:java",
     "//components/tab_groups:tab_groups_java",

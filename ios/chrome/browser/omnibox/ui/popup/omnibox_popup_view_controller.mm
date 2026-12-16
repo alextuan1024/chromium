@@ -7,6 +7,7 @@
 #import "base/apple/foundation_util.h"
 #import "base/format_macros.h"
 #import "base/logging.h"
+#import "base/memory/raw_ptr.h"
 #import "components/favicon/core/large_icon_service.h"
 #import "components/omnibox/common/omnibox_features.h"
 #import "ios/chrome/browser/favicon/ui_bundled/favicon_attributes_provider.h"
@@ -20,6 +21,7 @@
 #import "ios/chrome/browser/omnibox/ui/popup/carousel/carousel_item.h"
 #import "ios/chrome/browser/omnibox/ui/popup/carousel/omnibox_popup_carousel_cell.h"
 #import "ios/chrome/browser/omnibox/ui/popup/omnibox_popup_mutator.h"
+#import "ios/chrome/browser/omnibox/ui/popup/omnibox_popup_touch_down_gesture_recognizer.h"
 #import "ios/chrome/browser/omnibox/ui/popup/omnibox_popup_util.h"
 #import "ios/chrome/browser/omnibox/ui/popup/row/actions/omnibox_popup_actions_row_content_configuration.h"
 #import "ios/chrome/browser/omnibox/ui/popup/row/actions/omnibox_popup_actions_row_delegate.h"
@@ -27,7 +29,6 @@
 #import "ios/chrome/browser/omnibox/ui/popup/row/omnibox_popup_row_delegate.h"
 #import "ios/chrome/browser/shared/public/features/system_flags.h"
 #import "ios/chrome/browser/shared/ui/elements/self_sizing_table_view.h"
-#import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/rtl_geometry.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
@@ -54,20 +55,16 @@ const CGFloat kHeaderPaddingBottom = 10.0f;
 const CGFloat kHeaderPadding = 2.0f;
 /// Top padding for table view headers.
 const CGFloat kHeaderTopPadding = 16.0f;
-/// The size for the close button.
-const CGFloat kCloseButtonSize = 30.0f;
-/// The alpha for the close button.
-const CGFloat kCloseButtonAlpha = 0.6f;
-/// The padding for the close button.
-const CGFloat kCloseButtonPadding = 16.0f;
 }  // namespace
 
-@interface OmniboxPopupViewController () <OmniboxPopupActionsRowDelegate,
-                                          OmniboxPopupCarouselCellDelegate,
-                                          OmniboxPopupRowDelegate,
-                                          SelfSizingTableViewDelegate,
-                                          UITableViewDataSource,
-                                          UITableViewDelegate>
+@interface OmniboxPopupViewController () <
+    OmniboxPopupActionsRowDelegate,
+    OmniboxPopupCarouselCellDelegate,
+    OmniboxPopupRowDelegate,
+    OmniboxPopupTouchDownGestureRecognizerDelegate,
+    SelfSizingTableViewDelegate,
+    UITableViewDataSource,
+    UITableViewDelegate>
 
 /// Index path of currently highlighted row. The rows can be highlighted by
 /// tapping and holding on them or by using arrow keys on a hardware keyboard.
@@ -81,9 +78,6 @@ const CGFloat kCloseButtonPadding = 16.0f;
 /// Keyboard frame used to compute the number of visible suggestions above the
 /// keyboard in composebox.
 @property(nonatomic, assign) CGRect keyboardFrame;
-
-/// Table view that displays the results.
-@property(nonatomic, strong) SelfSizingTableView* tableView;
 
 /// Alignment of omnibox text. Popup text should match this alignment.
 @property(nonatomic, assign) NSTextAlignment alignment;
@@ -124,11 +118,6 @@ const CGFloat kCloseButtonPadding = 16.0f;
 /// content inset.
 @property(nonatomic, assign) CGFloat cachedContentHeight;
 
-/// Layout guide that tracks the position of the omnibox in the top toolbar.
-/// This is useful to add constraints to, or to derive manual layout values off
-/// of.
-@property(nonatomic, readonly) UILayoutGuide* omniboxGuide;
-
 /// Whether to show the omnibox in the bottom when the popup is open.
 @property(nonatomic, assign) BOOL useBottomOmniboxInPopup;
 
@@ -137,15 +126,17 @@ const CGFloat kCloseButtonPadding = 16.0f;
 @implementation OmniboxPopupViewController {
   // The context in which the omnibox is presented.
   OmniboxPresentationContext _presentationContext;
-  // Close button.
-  UIButton* _closeButton;
-  // Top constraints for the table view.
-  NSLayoutConstraint* _constraintTableToCloseButton;
+  // Table view that displays the results.
+  SelfSizingTableView* _tableView;
   // The additional vertical insets for the content of the popup.
   UIEdgeInsets _additionalVerticalContentInset;
+  raw_ptr<favicon::LargeIconService> _largeIconService;
+  raw_ptr<LargeIconCache> _largeIconCache;
+  // Passive gesture recognizer that triggers prerendering after a stationary
+  // touch-down on a row. Only created when `kOmniboxPrerenderOnTouchDown` is
+  // enabled.
+  OmniboxPopupTouchDownGestureRecognizer* _touchDownPrerenderRecognizer;
 }
-
-@synthesize omniboxGuide = _omniboxGuide;
 
 - (instancetype)initWithPresentationContext:
     (OmniboxPresentationContext)presentationContext {
@@ -190,12 +181,33 @@ const CGFloat kCloseButtonPadding = 16.0f;
 }
 
 - (void)disconnect {
+  if (_touchDownPrerenderRecognizer) {
+    _touchDownPrerenderRecognizer.prerenderDelegate = nil;
+    [_tableView removeGestureRecognizer:_touchDownPrerenderRecognizer];
+    _touchDownPrerenderRecognizer = nil;
+  }
   self.largeIconService = nullptr;
   self.largeIconCache = nullptr;
   _carouselAttributeProvider = nil;
 }
 
 #pragma mark - Getter/Setter
+
+- (favicon::LargeIconService*)largeIconService {
+  return _largeIconService.get();
+}
+
+- (void)setLargeIconService:(favicon::LargeIconService*)largeIconService {
+  _largeIconService = largeIconService;
+}
+
+- (LargeIconCache*)largeIconCache {
+  return _largeIconCache.get();
+}
+
+- (void)setLargeIconCache:(LargeIconCache*)largeIconCache {
+  _largeIconCache = largeIconCache;
+}
 
 - (void)setHighlightedIndexPath:(NSIndexPath*)highlightedIndexPath {
   // Special case for highlight moving inside a carousel-style section.
@@ -236,8 +248,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
   }
 
   _useBottomOmniboxInPopup = useBottomOmniboxInPopup;
-  [self updateCloseButtonVisibility];
-  [self.tableView reloadData];
+  [_tableView reloadData];
 }
 
 #pragma mark - View lifecycle
@@ -247,30 +258,9 @@ const CGFloat kCloseButtonPadding = 16.0f;
 
   [self configureCarouselAttributeProvider];
   [self setupTableView];
-  [self setupCloseButton];
-  [self.view addSubview:self.tableView];
-  [self.view addSubview:_closeButton];
+  [self.view addSubview:_tableView];
 
-  AddSameConstraintsToSides(self.tableView, self.view,
-                            LayoutSides::kBottom | LayoutSides::kHorizontal);
-  AddSameConstraintsToSidesWithInsets(
-      _closeButton, self.view, LayoutSides::kTop | LayoutSides::kTrailing,
-      NSDirectionalEdgeInsetsMake(kCloseButtonPadding, 0, 0,
-                                  kCloseButtonPadding));
-  AddSizeConstraints(_closeButton,
-                     CGSizeMake(kCloseButtonSize, kCloseButtonSize));
-
-  _constraintTableToCloseButton = [self.tableView.topAnchor
-      constraintEqualToAnchor:_closeButton.bottomAnchor];
-  _constraintTableToCloseButton.priority = UILayoutPriorityRequired;
-
-  [self updateCloseButtonVisibility];
-
-  NSLayoutConstraint* constraintTableToContainerTop =
-      [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor];
-  constraintTableToContainerTop.priority =
-      _constraintTableToCloseButton.priority - 1;
-  [NSLayoutConstraint activateConstraints:@[ constraintTableToContainerTop ]];
+  AddSameConstraints(_tableView, self.view);
 
   // Initialize the same size as the parent view, autoresize will correct this.
   [self.view setFrame:CGRectZero];
@@ -295,14 +285,13 @@ const CGFloat kCloseButtonPadding = 16.0f;
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
   [self adjustMarginsToMatchOmniboxWidth];
-  [self updateCloseButtonVisibility];
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size
        withTransitionCoordinator:
            (id<UIViewControllerTransitionCoordinator>)coordinator {
   [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-  [self.tableView setEditing:NO animated:NO];
+  [_tableView setEditing:NO animated:NO];
   self.shouldUpdateVisibleSuggestionCount = YES;
 
   __weak __typeof__(self) weakSelf = self;
@@ -321,12 +310,10 @@ const CGFloat kCloseButtonPadding = 16.0f;
 - (void)adjustMarginsToMatchOmniboxWidth {
   // Prevent update when the frame is invalid, can happen during animation:
   // crbug.com/479184311.
-  if (!self.omniboxGuide || CGRectIsEmpty(self.tableView.frame) ||
-      CGRectIsInfinite(self.tableView.frame) ||
-      isnan(self.tableView.frame.size.width) ||
-      isnan(self.tableView.frame.size.height) ||
-      isnan(self.tableView.frame.origin.x) ||
-      isnan(self.tableView.frame.origin.y)) {
+  if (CGRectIsEmpty(_tableView.frame) || CGRectIsInfinite(_tableView.frame) ||
+      isnan(_tableView.frame.size.width) ||
+      isnan(_tableView.frame.size.height) || isnan(_tableView.frame.origin.x) ||
+      isnan(_tableView.frame.origin.y)) {
     return;
   }
 
@@ -336,14 +323,14 @@ const CGFloat kCloseButtonPadding = 16.0f;
       UIEdgeInsetsMake(margins.top, 0, margins.bottom, 0);
 
   // Update the headers padding.
-  for (NSInteger i = 0; i < self.tableView.numberOfSections; ++i) {
+  for (NSInteger i = 0; i < _tableView.numberOfSections; ++i) {
     UITableViewHeaderFooterView* headerView =
-        [self.tableView headerViewForSection:i];
+        [_tableView headerViewForSection:i];
     [headerView setNeedsUpdateConfiguration];
   }
 
   // Update cells' configuration to realign the text to the omnibox.
-  for (UITableViewCell* cell in self.tableView.visibleCells) {
+  for (UITableViewCell* cell in _tableView.visibleCells) {
     if ([cell.contentConfiguration
             isKindOfClass:OmniboxPopupRowContentConfiguration.class]) {
       [cell setNeedsUpdateConfiguration];
@@ -356,6 +343,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
 - (void)updateMatches:(NSArray<id<AutocompleteSuggestionGroup>>*)result
     preselectedMatchGroupIndex:(NSInteger)groupIndex {
   DCHECK(groupIndex == 0 || groupIndex < (NSInteger)result.count);
+  [_touchDownPrerenderRecognizer cancelPendingPrerender];
   self.shouldHideCarousel = NO;
   self.forwardsScrollEvents = NO;
   // Reset highlight state.
@@ -364,7 +352,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
   self.preselectedMatchGroupIndex = groupIndex;
   self.currentResult = result;
 
-  [self.tableView reloadData];
+  [_tableView reloadData];
 
   self.forwardsScrollEvents = YES;
   id<AutocompleteSuggestion> firstSuggestionOfPreselectedGroup =
@@ -441,7 +429,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
   DCHECK([self canPerformKeyboardAction:keyboardAction]);
 
   UITableViewCell* cell =
-      [self.tableView cellForRowAtIndexPath:self.highlightedIndexPath];
+      [_tableView cellForRowAtIndexPath:self.highlightedIndexPath];
 
   BOOL isActionsRowCell = [cell.contentConfiguration
       isKindOfClass:OmniboxPopupActionsRowContentConfiguration.class];
@@ -468,7 +456,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
     case kRightArrow:
       if (self.carouselCell.isHighlighted) {
         DCHECK(self.highlightedIndexPath.section ==
-               [self.tableView indexPathForCell:self.carouselCell].section);
+               [_tableView indexPathForCell:self.carouselCell].section);
 
         [self.carouselCell performKeyboardAction:keyboardAction];
         NSInteger highlightedTileIndex = self.carouselCell.highlightedTileIndex;
@@ -520,7 +508,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
     NSInteger previousSection = path.section - 1;
     NSInteger previousSectionCount =
         (previousSection >= 0)
-            ? [self.tableView numberOfRowsInSection:previousSection]
+            ? [_tableView numberOfRowsInSection:previousSection]
             : 0;
     BOOL prevSectionHasItems = previousSectionCount > 0;
     if (prevSectionHasItems) {
@@ -537,9 +525,9 @@ const CGFloat kCloseButtonPadding = 16.0f;
     path = [NSIndexPath indexPathForRow:path.row - 1 inSection:path.section];
   }
 
-  [self.tableView scrollToRowAtIndexPath:path
-                        atScrollPosition:UITableViewScrollPositionNone
-                                animated:NO];
+  [_tableView scrollToRowAtIndexPath:path
+                    atScrollPosition:UITableViewScrollPositionNone
+                            animated:NO];
 
   self.highlightedIndexPath = path;
 }
@@ -560,12 +548,12 @@ const CGFloat kCloseButtonPadding = 16.0f;
       self.currentResult[self.highlightedIndexPath.section];
   BOOL isCurrentHighlightedRowLastInSection =
       suggestionGroup.displayStyle == SuggestionGroupDisplayStyleCarousel ||
-      path.row == [self.tableView numberOfRowsInSection:path.section] - 1;
+      path.row == [_tableView numberOfRowsInSection:path.section] - 1;
   if (isCurrentHighlightedRowLastInSection) {
     NSInteger nextSection = path.section + 1;
     BOOL nextSectionHasItems =
-        [self.tableView numberOfSections] > nextSection &&
-        [self.tableView numberOfRowsInSection:nextSection] > 0;
+        [_tableView numberOfSections] > nextSection &&
+        [_tableView numberOfRowsInSection:nextSection] > 0;
 
     if (nextSectionHasItems) {
       path = [NSIndexPath indexPathForRow:0 inSection:nextSection];
@@ -580,9 +568,9 @@ const CGFloat kCloseButtonPadding = 16.0f;
     path = [NSIndexPath indexPathForRow:path.row + 1 inSection:path.section];
   }
 
-  [self.tableView scrollToRowAtIndexPath:path
-                        atScrollPosition:UITableViewScrollPositionNone
-                                animated:NO];
+  [_tableView scrollToRowAtIndexPath:path
+                    atScrollPosition:UITableViewScrollPositionNone
+                            animated:NO];
 
   // There is a row below, move highlight there.
   self.highlightedIndexPath = path;
@@ -593,7 +581,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
       SuggestionGroupDisplayStyleCarousel) {
     indexPath = [NSIndexPath indexPathForRow:0 inSection:indexPath.section];
   }
-  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  UITableViewCell* cell = [_tableView cellForRowAtIndexPath:indexPath];
   [cell setHighlighted:YES animated:NO];
 }
 
@@ -602,7 +590,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
       SuggestionGroupDisplayStyleCarousel) {
     indexPath = [NSIndexPath indexPathForRow:0 inSection:indexPath.section];
   }
-  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  UITableViewCell* cell = [_tableView cellForRowAtIndexPath:indexPath];
   [cell setHighlighted:NO animated:NO];
 }
 
@@ -657,7 +645,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
   // Actions reference the configuration that created them. When applying a
   // new configuration to the content view, also update the actions to avoid
   // retaining the old configuration.
-  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  UITableViewCell* cell = [_tableView cellForRowAtIndexPath:indexPath];
   cell.accessibilityCustomActions = configuration.accessibilityCustomActions;
 }
 
@@ -689,22 +677,6 @@ const CGFloat kCloseButtonPadding = 16.0f;
 - (BOOL)tableView:(UITableView*)tableView
     shouldHighlightRowAtIndexPath:(NSIndexPath*)indexPath {
   return YES;
-}
-
-- (void)tableView:(UITableView*)tableView
-    didHighlightRowAtIndexPath:(NSIndexPath*)indexPath {
-  if (!IsOmniboxPrerenderOnTouchDownEnabled()) {
-    return;
-  }
-  NSUInteger row = indexPath.row;
-  NSUInteger section = indexPath.section;
-  if (section >= self.currentResult.count ||
-      row >= self.currentResult[section].suggestions.count) {
-    return;
-  }
-  NSInteger absoluteRow = [self absoluteRowIndexForIndexPath:indexPath];
-  [self.mutator prerenderSuggestion:[self suggestionAtIndexPath:indexPath]
-                              inRow:absoluteRow];
 }
 
 - (void)tableView:(UITableView*)tableView
@@ -869,9 +841,11 @@ const CGFloat kCloseButtonPadding = 16.0f;
         // Inset the header to match the omnibox width, similar to
         // `adjustMarginsToMatchOmniboxWidth` method.
         CGFloat leadingPadding = kHeaderPadding;
-        if (ShouldApplyOmniboxPopoutLayout(strongSelf) &&
-            strongSelf.omniboxGuide) {
-          leadingPadding += CGRectGetMinX(strongSelf.omniboxGuide.layoutFrame);
+        if (ShouldApplyOmniboxPopoutLayout(strongSelf)) {
+          CGRect omniboxFrame = [strongSelf.layoutGuideCenter
+              frameOfReferencedViewUnderName:kTopOmniboxGuide
+                             convertedToView:strongSelf.view];
+          leadingPadding += CGRectGetMinX(omniboxFrame);
         }
 
         UIListContentConfiguration* configurationCopy =
@@ -922,13 +896,13 @@ const CGFloat kCloseButtonPadding = 16.0f;
       OmniboxPopupRowContentConfiguration* configuration;
 
       if (suggestion.actionsInSuggest.count > 0) {
-        cell = [self.tableView dequeueReusableCellWithIdentifier:
-                                   OmniboxPopupActionsRowCellReuseIdentifier
-                                                    forIndexPath:indexPath];
+        cell = [_tableView dequeueReusableCellWithIdentifier:
+                               OmniboxPopupActionsRowCellReuseIdentifier
+                                                forIndexPath:indexPath];
         configuration =
             [OmniboxPopupActionsRowContentConfiguration cellConfiguration];
       } else {
-        cell = [self.tableView
+        cell = [_tableView
             dequeueReusableCellWithIdentifier:OmniboxPopupRowCellReuseIdentifier
                                  forIndexPath:indexPath];
         configuration = [OmniboxPopupRowContentConfiguration cellConfiguration];
@@ -970,7 +944,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
 #pragma mark - SelfSizingTableViewDelegate
 
 - (void)tableViewContentSizeDidChange:(CGSize)contentSize {
-  CGFloat height = self.tableView.intrinsicContentSize.height;
+  CGFloat height = _tableView.intrinsicContentSize.height;
   self.preferredContentSize = CGSizeMake(contentSize.width, height);
 }
 
@@ -981,18 +955,17 @@ const CGFloat kCloseButtonPadding = 16.0f;
     // Hide the carousel row.
     self.shouldHideCarousel = YES;
     NSInteger carouselSection =
-        [self.tableView indexPathForCell:self.carouselCell].section;
-    [self.tableView
-        deleteRowsAtIndexPaths:@[ [NSIndexPath
-                                   indexPathForRow:0
-                                         inSection:carouselSection] ]
-              withRowAnimation:UITableViewRowAnimationAutomatic];
+        [_tableView indexPathForCell:self.carouselCell].section;
+    [_tableView deleteRowsAtIndexPaths:@[ [NSIndexPath
+                                           indexPathForRow:0
+                                                 inSection:carouselSection] ]
+                      withRowAnimation:UITableViewRowAnimationAutomatic];
     [self resetHighlighting];
     return;
   }
 
   if (self.highlightedIndexPath.section !=
-      [self.tableView indexPathForCell:self.carouselCell].section) {
+      [_tableView indexPathForCell:self.carouselCell].section) {
     return;
   }
 
@@ -1038,27 +1011,56 @@ const CGFloat kCloseButtonPadding = 16.0f;
     UIColor* primaryBackgroundColor =
         [UIColor colorNamed:kPrimaryBackgroundColor];
     self.view.backgroundColor = primaryBackgroundColor;
-    self.tableView.backgroundColor = primaryBackgroundColor;
+    _tableView.backgroundColor = primaryBackgroundColor;
     return;
   }
 
   self.view.backgroundColor = [UIColor clearColor];
-  self.tableView.backgroundColor = [UIColor clearColor];
+  _tableView.backgroundColor = [UIColor clearColor];
+}
+
+#pragma mark - OmniboxPopupTouchDownGestureRecognizerDelegate
+
+- (void)touchDownGestureRecognizer:
+            (OmniboxPopupTouchDownGestureRecognizer*)recognizer
+    detectedPrerenderGestureAtIndexPath:(NSIndexPath*)indexPath {
+  if (!IsOmniboxPrerenderOnTouchDownEnabled()) {
+    return;
+  }
+  NSUInteger section = indexPath.section;
+  NSUInteger row = indexPath.row;
+  NSArray<id<AutocompleteSuggestionGroup>>* currentResult = self.currentResult;
+  if (section >= currentResult.count) {
+    return;
+  }
+  id<AutocompleteSuggestionGroup> group = currentResult[section];
+  if (group.displayStyle != SuggestionGroupDisplayStyleDefault ||
+      row >= group.suggestions.count) {
+    return;
+  }
+  NSInteger absoluteRow = [self absoluteRowIndexForIndexPath:indexPath];
+  [self.mutator prerenderSuggestion:group.suggestions[row] inRow:absoluteRow];
 }
 
 #pragma mark - UIScrollViewDelegate
+
+- (void)scrollViewWillBeginDragging:(UIScrollView*)scrollView {
+  [_touchDownPrerenderRecognizer cancelPendingPrerender];
+}
 
 - (void)scrollViewDidScroll:(UIScrollView*)scrollView {
   if (!scrollView.dragging) {
     return;
   }
 
+  [_touchDownPrerenderRecognizer cancelPendingPrerender];
+
   if (self.forwardsScrollEvents) {
     [self.mutator onScroll];
   }
 
-  [self.tableView deselectRowAtIndexPath:self.tableView.indexPathForSelectedRow
-                                animated:NO];
+  [_tableView deselectRowAtIndexPath:_tableView.indexPathForSelectedRow
+                            animated:NO];
 }
 
 #pragma mark - Keyboard events
@@ -1079,8 +1081,8 @@ const CGFloat kCloseButtonPadding = 16.0f;
 }
 
 - (BOOL)hasContent {
-  return self.tableView.numberOfSections > 0 &&
-         [self.tableView numberOfRowsInSection:0] > 0;
+  return _tableView.numberOfSections > 0 &&
+         [_tableView numberOfRowsInSection:0] > 0;
 }
 
 #pragma mark - CarouselItemConsumer
@@ -1090,19 +1092,6 @@ const CGFloat kCloseButtonPadding = 16.0f;
 }
 
 #pragma mark - Private Methods
-
-- (BOOL)showCloseButton {
-  BOOL allowedInContext =
-      _presentationContext != OmniboxPresentationContext::kComposebox &&
-      _presentationContext != OmniboxPresentationContext::kLensOverlay;
-  return _useBottomOmniboxInPopup && IsPortrait(self.view.window) &&
-         allowedInContext;
-}
-
-- (void)updateCloseButtonVisibility {
-  _constraintTableToCloseButton.active = [self showCloseButton];
-  _closeButton.hidden = ![self showCloseButton];
-}
 
 - (void)configureCarouselAttributeProvider {
   if (self.largeIconService) {
@@ -1115,72 +1104,53 @@ const CGFloat kCloseButtonPadding = 16.0f;
 }
 
 - (void)setupTableView {
-  self.tableView =
+  _tableView =
       [[SelfSizingTableView alloc] initWithFrame:CGRectZero
                                            style:UITableViewStyleGrouped];
-  self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-  self.tableView.delegate = self;
-  self.tableView.contentSizeDelegate = self;
-  self.tableView.dataSource = self;
+  _tableView.translatesAutoresizingMaskIntoConstraints = NO;
+  _tableView.delegate = self;
+  _tableView.contentSizeDelegate = self;
+  _tableView.dataSource = self;
 
-  self.tableView.accessibilityIdentifier =
+  _tableView.accessibilityIdentifier =
       kOmniboxPopupTableViewAccessibilityIdentifier;
-  self.tableView.insetsContentViewsToSafeArea = YES;
+  _tableView.insetsContentViewsToSafeArea = YES;
 
   // Table configuration.
-  self.tableView.allowsMultipleSelectionDuringEditing = NO;
-  self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
-  self.tableView.separatorInset = UIEdgeInsetsZero;
-  if ([self.tableView respondsToSelector:@selector(setLayoutMargins:)]) {
-    [self.tableView setLayoutMargins:UIEdgeInsetsZero];
+  _tableView.allowsMultipleSelectionDuringEditing = NO;
+  _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+  _tableView.separatorInset = UIEdgeInsetsZero;
+  if ([_tableView respondsToSelector:@selector(setLayoutMargins:)]) {
+    [_tableView setLayoutMargins:UIEdgeInsetsZero];
   }
-  self.tableView.contentInsetAdjustmentBehavior =
+  _tableView.contentInsetAdjustmentBehavior =
       UIScrollViewContentInsetAdjustmentAutomatic;
 
   [self updateTableViewForCurrentSizeClass];
 
-  self.tableView.sectionHeaderHeight = 0.1;
-  self.tableView.estimatedRowHeight = 0;
+  _tableView.sectionHeaderHeight = 0.1;
+  _tableView.estimatedRowHeight = 0;
 
-  self.tableView.rowHeight = UITableViewAutomaticDimension;
-  self.tableView.estimatedRowHeight = kOmniboxPopupCellMinimumHeight;
+  _tableView.rowHeight = UITableViewAutomaticDimension;
+  _tableView.estimatedRowHeight = kOmniboxPopupCellMinimumHeight;
 
-  [self.tableView registerClass:[UITableViewCell class]
-         forCellReuseIdentifier:OmniboxPopupRowCellReuseIdentifier];
-  [self.tableView registerClass:[UITableViewCell class]
-         forCellReuseIdentifier:OmniboxPopupActionsRowCellReuseIdentifier];
-  [self.tableView registerClass:[UITableViewHeaderFooterView class]
+  [_tableView registerClass:[UITableViewCell class]
+      forCellReuseIdentifier:OmniboxPopupRowCellReuseIdentifier];
+  [_tableView registerClass:[UITableViewCell class]
+      forCellReuseIdentifier:OmniboxPopupActionsRowCellReuseIdentifier];
+  [_tableView registerClass:[UITableViewHeaderFooterView class]
       forHeaderFooterViewReuseIdentifier:NSStringFromClass(
                                              [UITableViewHeaderFooterView
                                                  class])];
 
-  self.tableView.sectionHeaderTopPadding = 0;
-}
+  _tableView.sectionHeaderTopPadding = 0;
 
-- (void)setupCloseButton {
-  _closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
-  _closeButton.translatesAutoresizingMaskIntoConstraints = NO;
-  UIImageSymbolConfiguration* symbolConfiguration = [UIImageSymbolConfiguration
-      configurationWithPointSize:kCloseButtonSize
-                          weight:UIImageSymbolWeightRegular
-                           scale:UIImageSymbolScaleMedium];
-  UIImage* buttonImage = SymbolWithPalette(
-      SymbolWithConfiguration(SymbolXMarkCircleFill, symbolConfiguration), @[
-        [[UIColor tertiaryLabelColor]
-            colorWithAlphaComponent:kCloseButtonAlpha],
-        [UIColor tertiarySystemFillColor]
-      ]);
-  [_closeButton setImage:buttonImage forState:UIControlStateNormal];
-
-  [_closeButton addTarget:self
-                   action:@selector(closeButtonTapped)
-         forControlEvents:UIControlEventTouchUpInside];
-  _closeButton.accessibilityIdentifier =
-      kOmniboxPopupCloseButtonAccessibilityIdentifier;
-}
-
-- (void)closeButtonTapped {
-  [self.mutator closeButtonTapped];
+  if (IsOmniboxPrerenderOnTouchDownEnabled()) {
+    _touchDownPrerenderRecognizer =
+        [[OmniboxPopupTouchDownGestureRecognizer alloc] init];
+    _touchDownPrerenderRecognizer.prerenderDelegate = self;
+    [_tableView addGestureRecognizer:_touchDownPrerenderRecognizer];
+  }
 }
 
 /// Returns suggestion at `indexPath` if available.
@@ -1200,7 +1170,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
 /// Returns the UIContentConfiguration at `indexPath` if available.
 - (id<UIContentConfiguration>)contentConfigurationAtIndexPath:
     (NSIndexPath*)indexPath {
-  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  UITableViewCell* cell = [_tableView cellForRowAtIndexPath:indexPath];
   return cell.contentConfiguration;
 }
 
@@ -1214,7 +1184,7 @@ const CGFloat kCloseButtonPadding = 16.0f;
   // For each section above `indexPath` add the number of row used by the
   // section.
   for (NSInteger i = 0; i < indexPath.section; ++i) {
-    rowCount += [self.tableView numberOfRowsInSection:i];
+    rowCount += [_tableView numberOfRowsInSection:i];
   }
   switch (self.currentResult[indexPath.section].displayStyle) {
     case SuggestionGroupDisplayStyleDefault:
@@ -1229,8 +1199,8 @@ const CGFloat kCloseButtonPadding = 16.0f;
 - (void)updateVisibleSuggestionCount {
   // Compute the keyboard overlap with the popup.
   CGRect tableViewFrameInWindow =
-      [self.tableView convertRect:self.tableView.bounds
-                toCoordinateSpace:self.tableView.window.coordinateSpace];
+      [_tableView convertRect:_tableView.bounds
+            toCoordinateSpace:_tableView.window.coordinateSpace];
   CGRect keyboardOverlapRect =
       CGRectIntersection(tableViewFrameInWindow, self.keyboardFrame);
   CGFloat keyboardOverlapHeight =
@@ -1240,16 +1210,16 @@ const CGFloat kCloseButtonPadding = 16.0f;
   // `tableView.contentInset.top` in `setAdditionalVerticalContentInset:`. This
   // is the case with top composebox where suggestions are flowing below the top
   // composebox.
-  CGFloat topOccludedHeight = self.tableView.contentInset.top;
+  CGFloat topOccludedHeight = _tableView.contentInset.top;
   // When something covers the popup at the bottom, its height is added to
   // `tableView.contentInset.bottom` in `setAdditionalVerticalContentInset:`.
   // This is the case with bottom composebox. The height is added as inset so
   // the user can still scroll to suggestions covered by the composebox.
   CGFloat bottomOccludedHeight =
-      keyboardOverlapHeight + self.tableView.contentInset.bottom;
+      keyboardOverlapHeight + _tableView.contentInset.bottom;
 
   // Visible height of the table view.
-  CGFloat visibleTableViewHeight = CGRectGetHeight(self.tableView.bounds) -
+  CGFloat visibleTableViewHeight = CGRectGetHeight(_tableView.bounds) -
                                    topOccludedHeight - bottomOccludedHeight;
 
   // Use font size to estimate the size of a omnibox search suggestion.
@@ -1314,35 +1284,25 @@ const CGFloat kCloseButtonPadding = 16.0f;
                    completion:nil];
 }
 
-- (UILayoutGuide*)omniboxGuide {
-  if (!_omniboxGuide) {
-    _omniboxGuide =
-        [self.layoutGuideCenter makeLayoutGuideNamed:kTopOmniboxGuide];
-    [self.view addLayoutGuide:_omniboxGuide];
-  }
-  return _omniboxGuide;
-}
-
 // Updates table view insets and margins based on the current size class.
 - (void)updateTableViewForCurrentSizeClass {
   CGFloat bottomInset = _additionalVerticalContentInset.bottom;
   if (ShouldApplyOmniboxPopoutLayout(self)) {
     bottomInset += kBottomPadding;
-    self.tableView.tableFooterView =
+    _tableView.tableFooterView =
         [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, FLT_MIN)];
-    [self.tableView setDirectionalLayoutMargins:NSDirectionalEdgeInsetsMake(
-                                                    kOmniboxPopupTopPadding, 0,
-                                                    kBottomPadding, 0)];
+    [_tableView setDirectionalLayoutMargins:NSDirectionalEdgeInsetsMake(
+                                                kOmniboxPopupTopPadding, 0,
+                                                kBottomPadding, 0)];
   } else {
-    [self.tableView setDirectionalLayoutMargins:NSDirectionalEdgeInsetsMake(
-                                                    0, 0, kBottomPadding, 0)];
+    [_tableView setDirectionalLayoutMargins:NSDirectionalEdgeInsetsMake(
+                                                0, 0, kBottomPadding, 0)];
   }
-  self.tableView.contentInset = UIEdgeInsetsMake(
+  _tableView.contentInset = UIEdgeInsetsMake(
       kOmniboxPopupTopPadding + _additionalVerticalContentInset.top, 0,
       bottomInset, 0);
-  [self.tableView
-      setContentOffset:CGPointMake(0, -self.tableView.contentInset.top)
-              animated:YES];
+  [_tableView setContentOffset:CGPointMake(0, -_tableView.contentInset.top)
+                      animated:YES];
   self.shouldUpdateVisibleSuggestionCount = YES;
 }
 
@@ -1357,7 +1317,6 @@ const CGFloat kCloseButtonPadding = 16.0f;
   }
   [self updateBackgroundColor];
   [self updateTableViewForCurrentSizeClass];
-  [self updateCloseButtonVisibility];
   [self adjustMarginsToMatchOmniboxWidth];
   [self.mutator onTraitCollectionChange];
 }

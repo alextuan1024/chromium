@@ -4,9 +4,10 @@
 
 #import "ios/chrome/browser/intelligence/ui/intelligence_header_view.h"
 
+#import "base/apple/bundle_locations.h"
 #import "base/apple/foundation_util.h"
+#import "base/check.h"
 #import "base/notreached.h"
-#import "ios/chrome/browser/intelligence/ui/gradient_activity_indicator_view.h"
 #import "ios/chrome/browser/intelligence/ui/intelligence_header_item.h"
 #import "ios/chrome/browser/intelligence/ui/intelligence_ui_constants.h"
 #import "ios/chrome/browser/shared/ui/buildflags.h"
@@ -15,8 +16,14 @@
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/button_util.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
+#import "ios/public/provider/chrome/browser/lottie/lottie_animation_api.h"
+#import "ios/public/provider/chrome/browser/lottie/lottie_animation_configuration.h"
 
 namespace {
+
+// Name of the Lottie animation displayed around the leading icon while active.
+NSString* const kActivityIndicatorAnimationName =
+    @"intelligence_header_spinner";
 
 // Layout dimensions.
 const CGFloat kInnerContentSize = 32.0;
@@ -194,6 +201,8 @@ UIView* CreateGroupedCapsule(NSArray<IntelligenceHeaderItem*>* items,
   capsule.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(
       0.0, kIntelligenceSpacingTiny, 0.0, kIntelligenceSpacingTiny);
   capsule.layoutMarginsRelativeArrangement = YES;
+  // Keeps the same margins under the status bar.
+  capsule.insetsLayoutMarginsFromSafeArea = NO;
   return capsule;
 }
 
@@ -217,7 +226,8 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
 @implementation IntelligenceHeaderView {
   UIView* _iconContainer;
   UIImageView* _imageView;
-  GradientActivityIndicatorView* _activityIndicator;
+  id<LottieAnimation> _activityIndicator;
+  UIView* _activityIndicatorView;
 
   UILabel* _titleLabel;
   UILabel* _subtitleLabel;
@@ -242,6 +252,17 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
   return self;
 }
 
+- (void)applyConfiguration:(IntelligenceHeaderConfiguration*)configuration {
+  CHECK(configuration);
+  self.leadingIcon = configuration.leadingIcon;
+  self.title = configuration.title;
+  self.subtitle = configuration.subtitle;
+  self.activity = configuration.activity;
+  self.density = configuration.density;
+  self.primaryItem = configuration.primaryItem;
+  self.secondaryItems = configuration.secondaryItems;
+}
+
 - (void)reset {
   self.leadingIcon = nil;
   self.title = nil;
@@ -263,15 +284,13 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
   _title = [title copy];
   _titleLabel.text = _title;
   _titleLabel.hidden = (_title.length == 0);
-  // TODO(crbug.com/552512657): Configure accessibility properties and labels.
+  // TODO(crbug.com/595584390): Configure accessibility properties and labels.
 }
 
 - (void)setSubtitle:(NSString*)subtitle {
   _subtitle = [subtitle copy];
   _subtitleLabel.text = _subtitle;
   _subtitleLabel.hidden = (_subtitle.length == 0);
-  // TODO(crbug.com/552512657): Add support for layout progress and
-  // interpolation of subtitle visibility during detent changes.
 }
 
 - (void)setActivity:(IntelligenceHeaderActivity)activity {
@@ -281,10 +300,12 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
   _activity = activity;
   switch (_activity) {
     case IntelligenceHeaderActivity::kIdle:
-      [_activityIndicator stopAnimating];
+      [_activityIndicator stop];
+      _activityIndicatorView.hidden = YES;
       break;
     case IntelligenceHeaderActivity::kActive:
-      [_activityIndicator startAnimating];
+      _activityIndicatorView.hidden = NO;
+      [_activityIndicator play];
       break;
   }
 }
@@ -363,10 +384,23 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
   _imageView.translatesAutoresizingMaskIntoConstraints = NO;
   [_iconContainer addSubview:_imageView];
 
-  _activityIndicator =
-      [[GradientActivityIndicatorView alloc] initWithFrame:CGRectZero];
-  _activityIndicator.translatesAutoresizingMaskIntoConstraints = NO;
-  [_iconContainer addSubview:_activityIndicator];
+  LottieAnimationConfiguration* animationConfig =
+      [[LottieAnimationConfiguration alloc] init];
+  animationConfig.animationName = kActivityIndicatorAnimationName;
+  animationConfig.bundle = base::apple::FrameworkBundle();
+  animationConfig.shouldLoop = YES;
+  _activityIndicator = ios::provider::GenerateLottieAnimation(animationConfig);
+  _activityIndicatorView = [_activityIndicator animationView];
+  _activityIndicatorView.translatesAutoresizingMaskIntoConstraints = NO;
+  _activityIndicatorView.contentMode = UIViewContentModeScaleAspectFit;
+  _activityIndicatorView.userInteractionEnabled = NO;
+  // TODO(crbug.com/595584390): Revisit VoiceOver exposure when configuring
+  // header accessibility labels.
+  _activityIndicatorView.isAccessibilityElement = NO;
+  _activityIndicatorView.accessibilityIdentifier =
+      kIntelligenceHeaderActivityIndicatorAccessibilityIdentifier;
+  _activityIndicatorView.hidden = YES;
+  [_iconContainer addSubview:_activityIndicatorView];
 
   _titleLabel = [[UILabel alloc] init];
   _titleLabel.font =
@@ -408,6 +442,9 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
   [_contentStackView setCustomSpacing:kIntelligenceSpacingSmall
                             afterView:_textStackView];
   _contentStackView.layoutMarginsRelativeArrangement = YES;
+  // The margins only depend on the density, so that the header keeps the same
+  // height wherever it is laid out, e.g. under the status bar.
+  _contentStackView.insetsLayoutMarginsFromSafeArea = NO;
   _contentStackView.translatesAutoresizingMaskIntoConstraints = NO;
   [self addSubview:_contentStackView];
   [self updateContentMargins];
@@ -423,8 +460,8 @@ bool ShouldGroupItems(NSArray<IntelligenceHeaderItem*>* items) {
       .active = YES;
   AddSameCenterConstraints(_imageView, _iconContainer);
   AddSquareConstraints(_imageView, kLogoSize);
-  AddSameCenterConstraints(_activityIndicator, _imageView);
-  AddSquareConstraints(_activityIndicator, kSpinnerSize);
+  AddSameCenterConstraints(_activityIndicatorView, _imageView);
+  AddSquareConstraints(_activityIndicatorView, kSpinnerSize);
 }
 
 // Applies the content margins matching `density`. The vertical margins are

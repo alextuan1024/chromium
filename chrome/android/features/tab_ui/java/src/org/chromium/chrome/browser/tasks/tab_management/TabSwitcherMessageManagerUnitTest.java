@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.tasks.tab_management;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -38,7 +39,6 @@ import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
-import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.device_reauth.ReauthenticatorBridge;
@@ -52,6 +52,8 @@ import org.chromium.chrome.browser.price_tracking.PriceTrackingFeatures;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.MockTab;
 import org.chromium.chrome.browser.tab.TabArchiveSettings;
+import org.chromium.chrome.browser.tab.TabCreationState;
+import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncServiceFactory;
 import org.chromium.chrome.browser.tab_ui.OnTabSelectingListener;
 import org.chromium.chrome.browser.tab_ui.SuggestionLifecycleObserverHandler;
@@ -59,6 +61,7 @@ import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelObserver;
+import org.chromium.chrome.browser.tabwindow.ProfileTabWindowLookup;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.browser.tasks.tab_management.PriceMessageService.PriceWelcomeMessageReviewActionProvider;
 import org.chromium.chrome.browser.tasks.tab_management.TabProperties.UiType;
@@ -111,10 +114,10 @@ public class TabSwitcherMessageManagerUnitTest {
     @Mock private TabGroupSyncService mTabGroupSyncService;
     @Mock private Supplier<PaneManager> mPaneManagerSupplier;
     @Mock private Supplier<TabGroupUiActionHandler> mTabGroupUiActionHandlerSupplier;
-    @Mock private ArchivedTabModelOrchestrator mArchivedTabModelOrchestrator;
     @Mock private TabArchiveSettings mTabArchiveSettings;
     @Mock private Supplier<LayoutStateProvider> mLayoutStateProviderSupplier;
     @Mock private TabWindowManager mTabWindowManager;
+    @Mock private ProfileTabWindowLookup mProfileTabWindowLookup;
     @Captor private ArgumentCaptor<TabModelObserver> mTabModelObserverCaptor;
 
     @Captor
@@ -138,7 +141,7 @@ public class TabSwitcherMessageManagerUnitTest {
 
         TrackerFactory.setTrackerForTests(mTracker);
         TabGroupSyncServiceFactory.setForTesting(mTabGroupSyncService);
-        ArchivedTabModelOrchestrator.setInstanceForTesting(mArchivedTabModelOrchestrator);
+        TabArchiveSettings.setInstanceForTesting(mTabArchiveSettings);
 
         mTab1 = MockTab.createAndInitialize(TAB1_ID, mProfile);
         mTab2 = MockTab.createAndInitialize(TAB2_ID, mProfile);
@@ -150,10 +153,10 @@ public class TabSwitcherMessageManagerUnitTest {
         doNothing().when(mTabModel).addObserver(any());
         doReturn(mProfile).when(mTabModel).getProfile();
         doReturn(mProfile).when(mProfile).getOriginalProfile();
+        when(mTabWindowManager.forProfile(mProfile)).thenReturn(mProfileTabWindowLookup);
 
         mCurrentTabModelSupplier.set(mTabModel);
         when(mTabArchiveSettings.getArchivedTabCountSupplier()).thenReturn(mTabCountSupplier);
-        when(mArchivedTabModelOrchestrator.getTabArchiveSettings()).thenReturn(mTabArchiveSettings);
 
         ReauthenticatorBridge.setInstanceForTesting(mReauthenticatorBridge);
         mActivityScenarioRule.getScenario().onActivity(this::onActivityReady);
@@ -201,7 +204,6 @@ public class TabSwitcherMessageManagerUnitTest {
         AppHeaderUtils.setAppInDesktopWindowForTesting(false);
         mMessageManager.removeObserver(mMessageUpdateObserver);
         mMessageManager.destroy();
-        ArchivedTabModelOrchestrator.setInstanceForTesting(null);
         assertFalse(mCurrentTabModelSupplier.hasObservers());
     }
 
@@ -332,6 +334,73 @@ public class TabSwitcherMessageManagerUnitTest {
     }
 
     @Test
+    public void restoreMessageItemsWhenDidAddTabFromUndoClosure() {
+        // Mock that mTab1 is not the only tab in the current tab model.
+        doReturn(2).when(mTabModel).getCount();
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_UNDO_CLOSURE,
+                        TabCreationState.LIVE_IN_FOREGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver, never()).onRestoreAllAppendedMessage();
+
+        // Mock that mTab1 is the only tab, but added via a non-undo launch type.
+        doReturn(1).when(mTabModel).getCount();
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_CHROME_UI,
+                        TabCreationState.LIVE_IN_FOREGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver, never()).onRestoreAllAppendedMessage();
+
+        // Mock that mTab1 is the only tab and restored via undo closure.
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_UNDO_CLOSURE,
+                        TabCreationState.LIVE_IN_FOREGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver).onRestoreAllAppendedMessage();
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
+    public void restoreMessageItemsWhenDidAddTabFromSyncBackground_reworkEnabled() {
+        doReturn(2).when(mTabModel).getCount();
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_SYNC_BACKGROUND,
+                        TabCreationState.LIVE_IN_BACKGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver, never()).onRestoreAllAppendedMessage();
+
+        doReturn(1).when(mTabModel).getCount();
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_SYNC_BACKGROUND,
+                        TabCreationState.LIVE_IN_BACKGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver).onRestoreAllAppendedMessage();
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.UNDOABLE_TAB_CLOSURE_REWORK)
+    public void restoreMessageItemsWhenDidAddTabFromSyncBackground_reworkDisabled() {
+        doReturn(1).when(mTabModel).getCount();
+        getTabModelObserver(0)
+                .didAddTab(
+                        mTab1,
+                        TabLaunchType.FROM_SYNC_BACKGROUND,
+                        TabCreationState.LIVE_IN_BACKGROUND,
+                        /* markedForSelection= */ false);
+        verify(mMessageUpdateObserver, never()).onRestoreAllAppendedMessage();
+    }
+
+    @Test
     public void enterMultiWindowMode() {
         mMultiWindowModeObserverCaptor.getValue().onMultiWindowModeChanged(true);
 
@@ -430,6 +499,16 @@ public class TabSwitcherMessageManagerUnitTest {
         verify(mTabListCoordinator, times(2))
                 .removeSpecialListItem(UiType.INCOGNITO_REAUTH_PROMO_MESSAGE, messageType);
         verify(mMessageUpdateObserver).onRemovedMessage();
+    }
+
+    @Test
+    public void testDestroy_clearsPriceWelcomeMessageController() {
+        assertNotNull(mMessageManager.getPriceWelcomeMessageController());
+
+        mMessageManager.destroy();
+
+        assertNull(mMessageManager.getPriceWelcomeMessageController());
+        assertFalse(mCurrentTabModelSupplier.hasObservers());
     }
 
     private TabModelObserver getTabModelObserver(int i) {

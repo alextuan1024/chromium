@@ -4,8 +4,10 @@
 
 #include "content/browser/service_worker/service_worker_context_core.h"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -633,6 +635,25 @@ void ServiceWorkerContextCore::UnregisterServiceWorker(
 void ServiceWorkerContextCore::DeleteForStorageKey(const blink::StorageKey& key,
                                                    StatusCallback callback) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+  if (base::FeatureList::IsEnabled(
+          blink::features::kServiceWorkerSyntheticResponse)) {
+    // Synthetic registrations are not stored in `ServiceWorkerDatabase`, so the
+    // unregistrations below cover neither the response headers held by live
+    // synthetic versions nor the persisted ones. Gate persisted deletion on
+    // `persist_headers_across_sessions` so non-persistence profiles do not pay
+    // an extra Mojo IPC and LevelDB write on every `QuotaManager` deletion.
+    // When enabled, the deletion is queued on the storage sequence ahead of
+    // `GetRegistrationsForStorageKey()`, so it finishes before `callback` runs.
+    for (const auto& [version_id, version] : live_versions_) {
+      if (version->key() == key) {
+        version->ResetResponseHeadForSyntheticResponse();
+      }
+    }
+    if (blink::features::
+            kServiceWorkerSyntheticResponsePersistHeadersAcrossSessions.Get()) {
+      registry_.DeleteSyntheticResponseEntries({key});
+    }
+  }
   registry().GetRegistrationsForStorageKey(
       key,
       base::BindOnce(
@@ -786,11 +807,7 @@ ServiceWorkerContextCore::PopNextWarmUpRequest() {
 
 bool ServiceWorkerContextCore::IsWaitingForWarmUp(
     const blink::StorageKey& key) const {
-  return std::find_if(
-             warm_up_requests_.begin(), warm_up_requests_.end(), [&](auto& it) {
-               const blink::StorageKey& warm_up_request_key = std::get<1>(it);
-               return key == warm_up_request_key;
-             }) != warm_up_requests_.end();
+  return std::ranges::contains(std::views::elements<1>(warm_up_requests_), key);
 }
 
 void ServiceWorkerContextCore::RegistrationComplete(

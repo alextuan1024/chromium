@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "base/check.h"
 #include "base/logging.h"
 #include "base/task/single_thread_task_runner.h"
 #include "components/webrtc/thread_wrapper.h"
@@ -22,6 +23,7 @@
 #include "remoting/protocol/webrtc_audio_sink_adapter.h"
 #include "remoting/protocol/webrtc_transport.h"
 #include "remoting/protocol/webrtc_video_renderer_adapter.h"
+#include "third_party/webrtc/api/video_codecs/video_decoder_factory.h"
 
 namespace remoting::protocol {
 
@@ -36,7 +38,8 @@ void WebrtcConnectionToHost::Connect(
   DCHECK(clipboard_stub_);
 
   transport_ = std::make_unique<WebrtcTransport>(
-      webrtc::ThreadWrapper::current(), transport_context, nullptr, this);
+      webrtc::ThreadWrapper::current(), transport_context, nullptr, this,
+      std::move(video_decoder_factory_for_testing_));
 
   if (audio_decode_task_runner_) {
     transport_->audio_module()->SetAudioTaskRunner(audio_decode_task_runner_);
@@ -153,8 +156,8 @@ void WebrtcConnectionToHost::OnWebrtcTransportIncomingDataChannel(
   } else if (name.starts_with(kVideoStatsChannelNamePrefix)) {
     std::string video_stream_label =
         name.substr(strlen(kVideoStatsChannelNamePrefix));
-    GetOrCreateVideoAdapter(video_stream_label)
-        ->SetVideoStatsChannel(std::move(pipe));
+    GetOrCreateVideoAdapter()->SetVideoStatsChannel(video_stream_label,
+                                                    std::move(pipe));
   } else {
     LOG(WARNING) << "Received unknown incoming data channel " << name;
   }
@@ -163,7 +166,12 @@ void WebrtcConnectionToHost::OnWebrtcTransportIncomingDataChannel(
 void WebrtcConnectionToHost::OnWebrtcTransportMediaStreamAdded(
     webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream) {
   if (stream->GetVideoTracks().size() > 0) {
-    GetOrCreateVideoAdapter(stream->id())->SetMediaStream(stream);
+    if (video_adapter_ && !video_adapter_->label().empty() &&
+        video_adapter_->label() != stream->id()) {
+      LOG(WARNING) << "Received multiple media streams. Ignoring all except "
+                      "the last one.";
+    }
+    GetOrCreateVideoAdapter()->SetMediaStream(stream);
   } else if (stream->GetAudioTracks().size() > 0) {
     audio_adapter_ =
         std::make_unique<WebrtcAudioSinkAdapter>(stream, audio_consumer_);
@@ -198,6 +206,12 @@ ConnectionToHost::State WebrtcConnectionToHost::state() const {
   return state_;
 }
 
+void WebrtcConnectionToHost::SetVideoDecoderFactoryForTesting(
+    std::unique_ptr<webrtc::VideoDecoderFactory> video_decoder_factory) {
+  CHECK(!transport_);
+  video_decoder_factory_for_testing_ = std::move(video_decoder_factory);
+}
+
 void WebrtcConnectionToHost::NotifyIfChannelsReady() {
   if (!control_dispatcher_.get() || !control_dispatcher_->is_connected()) {
     return;
@@ -212,15 +226,10 @@ void WebrtcConnectionToHost::NotifyIfChannelsReady() {
   SetState(CONNECTED, ErrorCode::OK);
 }
 
-WebrtcVideoRendererAdapter* WebrtcConnectionToHost::GetOrCreateVideoAdapter(
-    const std::string& label) {
-  if (!video_adapter_ || video_adapter_->label() != label) {
-    if (video_adapter_) {
-      LOG(WARNING) << "Received multiple media streams. Ignoring all except "
-                      "the last one.";
-    }
-    video_adapter_ =
-        std::make_unique<WebrtcVideoRendererAdapter>(label, video_renderer_);
+WebrtcVideoRendererAdapter* WebrtcConnectionToHost::GetOrCreateVideoAdapter() {
+  if (!video_adapter_) {
+    video_adapter_ = std::make_unique<WebrtcVideoRendererAdapter>(
+        std::string(), video_renderer_);
   }
   return video_adapter_.get();
 }

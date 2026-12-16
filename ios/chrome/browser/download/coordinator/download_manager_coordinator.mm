@@ -44,7 +44,6 @@
 #import "ios/chrome/browser/drive/model/drive_service_factory.h"
 #import "ios/chrome/browser/drive/model/upload_task.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/overlays/model/public/common/confirmation/confirmation_overlay_response.h"
@@ -60,7 +59,6 @@
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list_observer.h"
-#import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
@@ -150,15 +148,9 @@
   _viewController.incognito = isIncognito;
 
   if (_shouldObserveFullscreen) {
-    if (IsFullscreenRefactoringEnabled()) {
-      FullscreenBrowserAgent* fullscreenBrowserAgent =
-          FullscreenBrowserAgent::FromBrowser(self.browser);
-      [_viewController setFullscreenBrowserAgent:fullscreenBrowserAgent];
-    } else {
-      FullscreenController* fullscreenController =
-          FullscreenController::FromBrowser(self.browser);
-      [_viewController setFullscreenController:fullscreenController];
-    }
+    FullscreenBrowserAgent* fullscreenBrowserAgent =
+        FullscreenBrowserAgent::FromBrowser(self.browser);
+    [_viewController setFullscreenBrowserAgent:fullscreenBrowserAgent];
   }
 
   _mediator.SetIsIncognito(isIncognito);
@@ -210,11 +202,7 @@
     [self.presenter dismissAnimated:self.animatesPresentation];
     // Prevent delegate callbacks for stopped coordinator.
     _viewController.delegate = nil;
-    if (IsFullscreenRefactoringEnabled()) {
-      [_viewController setFullscreenBrowserAgent:nullptr];
-    } else {
-      [_viewController setFullscreenController:nullptr];
-    }
+    [_viewController setFullscreenBrowserAgent:nullptr];
     _viewController = nil;
   }
 
@@ -336,21 +324,11 @@
                adaptToFullscreen:(bool)adaptToFullscreen {
   _shouldObserveFullscreen = adaptToFullscreen;
   if (adaptToFullscreen) {
-    if (IsFullscreenRefactoringEnabled()) {
-      FullscreenBrowserAgent* fullscreenBrowserAgent =
-          FullscreenBrowserAgent::FromBrowser(self.browser);
-      [_viewController setFullscreenBrowserAgent:fullscreenBrowserAgent];
-    } else {
-      FullscreenController* fullscreenController =
-          FullscreenController::FromBrowser(self.browser);
-      [_viewController setFullscreenController:fullscreenController];
-    }
+    FullscreenBrowserAgent* fullscreenBrowserAgent =
+        FullscreenBrowserAgent::FromBrowser(self.browser);
+    [_viewController setFullscreenBrowserAgent:fullscreenBrowserAgent];
   } else {
-    if (IsFullscreenRefactoringEnabled()) {
-      [_viewController setFullscreenBrowserAgent:nullptr];
-    } else {
-      [_viewController setFullscreenController:nullptr];
-    }
+    [_viewController setFullscreenBrowserAgent:nullptr];
   }
 }
 
@@ -512,8 +490,8 @@
 
   OpenDownloadsFolderActivity* customActivity =
       [[OpenDownloadsFolderActivity alloc] init];
-  customActivity.browserHandler = HandlerForProtocol(
-      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
+  customActivity.downloadListHandler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), DownloadListCommands);
   activities = @[ customActivity ];
 
   _openInController =
@@ -653,13 +631,14 @@
 // is enabled.
 - (void)maybePresentAutoDeletionActionSheet {
   if (!IsDownloadAutoDeletionFeatureEnabled() || _autoDeletionCoordinator ||
-      !_viewController) {
+      !_viewController || !_downloadTask) {
     return;
   }
 
   _autoDeletionCoordinator = [[AutoDeletionCoordinator alloc]
       initWithBaseViewController:_viewController
-                         browser:self.browser];
+                         browser:self.browser
+                    downloadTask:_downloadTask.get()];
   _autoDeletionCoordinator.delegate = self;
   [_autoDeletionCoordinator start];
 }

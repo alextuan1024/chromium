@@ -68,21 +68,21 @@ import org.chromium.content.browser.WindowEventObserverManager;
 import org.chromium.content.browser.input.ImeAdapterImpl;
 import org.chromium.content.browser.selection.SelectActionMenuHelper.TextSelectionCapabilitiesDelegate;
 import org.chromium.content.browser.webcontents.WebContentsImpl;
-import org.chromium.content_public.browser.ActionModeCallback;
-import org.chromium.content_public.browser.ActionModeCallbackHelper;
 import org.chromium.content_public.browser.ContentFeatureMap;
 import org.chromium.content_public.browser.ImeEventObserver;
-import org.chromium.content_public.browser.PendingSelectionMenu;
 import org.chromium.content_public.browser.RenderFrameHost;
-import org.chromium.content_public.browser.SelectAroundCaretResult;
-import org.chromium.content_public.browser.SelectionClient;
-import org.chromium.content_public.browser.SelectionMenuItem;
-import org.chromium.content_public.browser.SelectionMenuItem.ItemGroupOffset;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContents.UserDataFactory;
+import org.chromium.content_public.browser.selection.ActionModeCallback;
+import org.chromium.content_public.browser.selection.ActionModeCallbackHelper;
+import org.chromium.content_public.browser.selection.PendingSelectionMenu;
+import org.chromium.content_public.browser.selection.SelectAroundCaretResult;
 import org.chromium.content_public.browser.selection.SelectionActionMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionClient;
 import org.chromium.content_public.browser.selection.SelectionDropdownMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionMenuItem;
+import org.chromium.content_public.browser.selection.SelectionMenuItem.ItemGroupOffset;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.content_public.browser.selection.SelectionUtils;
 import org.chromium.content_public.common.ContentFeatures;
 import org.chromium.ui.base.Clipboard;
@@ -129,6 +129,10 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
     private static final int SHOW_DELAY_MS = 300;
 
     private static final String USED_CACHED_MENU_HISTOGRAM = "Android.SelectionMenu.UsedCachedMenu";
+
+    // Shared default implementation of SelectionActionMenuDelegate.
+    private static final SelectionActionMenuDelegate DEFAULT_SELECTION_ACTION_MENU_DELEGATE =
+            new SelectionActionMenuDelegate() {};
 
     // A flag to determine if we should get readback view from WindowAndroid.
     // The readback view could be the ContainerView, which WindowAndroid has no control on that.
@@ -243,7 +247,8 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
     private boolean mPreserveSelectionOnNextLossOfFocus;
 
     // Delegate used by embedders to customize selection menu.
-    private @Nullable SelectionActionMenuDelegate mSelectionActionMenuDelegate;
+    private SelectionActionMenuDelegate mSelectionActionMenuDelegate =
+            DEFAULT_SELECTION_ACTION_MENU_DELEGATE;
 
     private @Nullable MagnifierAnimator mMagnifierAnimator;
 
@@ -468,12 +473,12 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
     }
 
     @Override
-    public void setSelectionActionMenuDelegate(@Nullable SelectionActionMenuDelegate delegate) {
+    public void setSelectionActionMenuDelegate(SelectionActionMenuDelegate delegate) {
         mSelectionActionMenuDelegate = delegate;
     }
 
     @Override
-    public @Nullable SelectionActionMenuDelegate getSelectionActionMenuDelegate() {
+    public SelectionActionMenuDelegate getSelectionActionMenuDelegate() {
         return mSelectionActionMenuDelegate;
     }
 
@@ -658,9 +663,7 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
                                 isSelectionPassword(),
                                 !isFocusedNodeEditable(),
                                 menuType)
-                        && (mSelectionActionMenuDelegate == null
-                                || mSelectionActionMenuDelegate.canReuseCachedSelectionMenu(
-                                        menuType))) {
+                        && mSelectionActionMenuDelegate.canReuseCachedSelectionMenu(menuType)) {
                     mClassificationResult = mSelectionMenuCachedResult.getClassificationResult();
                     showSelectionMenuInternal();
                     return;
@@ -814,6 +817,20 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
 
         // Dismiss any previous menu if showing.
         destroyDropdownMenu();
+
+        if (mCallback != null) {
+            mCallback.onPrepareDropdownMenu();
+        }
+        MVCListAdapter.ModelList items = getDropdownItems();
+        if (mMenuModelBridge != null) {
+            intersperseMenuItems(items, mMenuModelBridge.getListItems());
+        }
+        if (items.isEmpty()) {
+            setTextHandlesHiddenForDropdownMenu(false);
+            mMenuModelBridge = null;
+            return;
+        }
+
         setTextHandlesHiddenForDropdownMenu(true);
 
         // Convert coordinates to pixels and show the dropdown.
@@ -828,14 +845,6 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
                 ((int)
                         ((mYDip * deviceScaleFactor)
                                 + mWebContents.getRenderCoordinates().getContentOffsetTopPix()));
-
-        if (mCallback != null) {
-            mCallback.onPrepareDropdownMenu();
-        }
-        MVCListAdapter.ModelList items = getDropdownItems();
-        if (mMenuModelBridge != null) {
-            intersperseMenuItems(items, mMenuModelBridge.getListItems());
-        }
 
         assumeNonNull(mContext);
 
@@ -1186,13 +1195,7 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
             RecordHistogram.recordBooleanHistogram(USED_CACHED_MENU_HISTOGRAM, false);
             mSelectionMenuCachedResult =
                     new SelectionMenuCachedResult(
-                            mClassificationResult,
-                            isSelectionPassword(),
-                            !isFocusedNodeEditable(),
-                            getSelectedText(),
-                            mLastSelectionOffset,
-                            menuType,
-                            pendingMenu);
+                            mClassificationResult, mLastSelectionOffset, pendingMenu);
         } else {
             RecordHistogram.recordBooleanHistogram(USED_CACHED_MENU_HISTOGRAM, true);
         }
@@ -1260,28 +1263,6 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
 
     // End of TextSelectionCapabilitiesDelegate overrides.
 
-    /** Testing use only. Initialize the menu items for processing text, if there is any. */
-    /* package */ void initializeTextProcessingMenuForTesting(ActionMode mode, Menu menu) {
-        if (!isSelectActionModeAllowed(MENU_ITEM_PROCESS_TEXT)) {
-            return;
-        }
-        assert mContext != null;
-
-        PendingSelectionMenu pendingMenu = new PendingSelectionMenu(mContext);
-        SelectActionMenuHelper.addTextProcessingItems(
-                pendingMenu,
-                mContext,
-                MenuType.FLOATING,
-                false,
-                false,
-                "test",
-                true,
-                new SelectActionMenuHelper.ItemBuilder(
-                        mSelectionActionMenuDelegate, MenuType.FLOATING, false, "test"),
-                mSelectionActionMenuDelegate);
-        pendingMenu.getMenuAsActionMode(menu);
-    }
-
     @Override
     public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
         // Actions should only happen when there is a WindowAndroid so mView should not be null.
@@ -1325,8 +1306,7 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
         } else if (item.groupId == R.id.select_action_menu_text_processing_items) {
             return handleTextProcessingMenuItemClick(item.intent);
         } else if (item.groupId == R.id.select_action_menu_delegate_items) {
-            return mSelectionActionMenuDelegate != null
-                    && mSelectionActionMenuDelegate.handleMenuItemClick(item, mWebContents, mView);
+            return mSelectionActionMenuDelegate.handleMenuItemClick(item, mWebContents, mView);
         } else if (item.groupId == android.R.id.textAssist) {
             return handleAssistMenuItemClick(item.order);
         }
@@ -2106,18 +2086,20 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
     private PendingSelectionMenu populateMenu(
             @MenuType int menuType, SelectionClient.@Nullable Result result) {
         assert mContext != null;
-        PendingSelectionMenu pendingMenu = new PendingSelectionMenu(mContext);
+        PendingSelectionMenu pendingMenu =
+                new PendingSelectionMenu(
+                        mContext,
+                        menuType,
+                        isSelectionPassword(),
+                        !isFocusedNodeEditable(),
+                        getSelectedText(),
+                        mSelectionActionMenuDelegate);
         SelectActionMenuHelper.populateMenuItems(
                 this,
                 pendingMenu,
                 mContext,
                 result,
-                menuType,
-                isSelectionPassword(),
-                !isFocusedNodeEditable(),
-                getSelectedText(),
-                isSelectActionModeAllowed(MENU_ITEM_PROCESS_TEXT),
-                mSelectionActionMenuDelegate);
+                isSelectActionModeAllowed(MENU_ITEM_PROCESS_TEXT));
         return pendingMenu;
     }
 
@@ -2195,17 +2177,9 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
             mClassificationResult = result;
 
             if (!ContentFeatureMap.isEnabled(ContentFeatures.NO_SELECTION_MENU_CACHING)) {
-                @MenuType final int menuType = getMenuTypeForCaching();
-                PendingSelectionMenu pendingMenu = populateMenu(menuType, result);
+                PendingSelectionMenu pendingMenu = populateMenu(getMenuTypeForCaching(), result);
                 mSelectionMenuCachedResult =
-                        new SelectionMenuCachedResult(
-                                result,
-                                isSelectionPassword(),
-                                !isFocusedNodeEditable(),
-                                getSelectedText(),
-                                mLastSelectionOffset,
-                                menuType,
-                                pendingMenu);
+                        new SelectionMenuCachedResult(result, mLastSelectionOffset, pendingMenu);
             }
         }
     }

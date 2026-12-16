@@ -29,8 +29,6 @@
 #import "ios/chrome/browser/bubble/ui_bundled/gesture_iph/gesture_in_product_help_view_delegate.h"
 #import "ios/chrome/browser/bubble/ui_bundled/gesture_iph/toolbar_swipe_gesture_in_product_help_view.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/animated_scoped_fullscreen_disabler.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/fullscreen/ui_bundled/scoped_fullscreen_disabler.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
@@ -61,6 +59,7 @@
 #import "ios/chrome/browser/shared/ui/util/rtl_geometry.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
+#import "ios/chrome/browser/shared/ui/util/vertical_bar_util.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
 #import "ios/chrome/common/ui/util/ui_util.h"
 #import "ios/chrome/grit/ios_branded_strings.h"
@@ -121,12 +120,9 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
   // Whether the presenter is started.
   BOOL _started;
 
-  // The fullscreen controller and disabler to block fullscreen momentarily for
-  // some bubbles while they present.
-  raw_ptr<FullscreenController> _fullscreenController;
+  // The disabler to block fullscreen momentarily for some bubbles while they
+  // present.
   std::unique_ptr<ScopedFullscreenDisabler> _fullscreenDisabler;
-  std::unique_ptr<AnimatedScopedFullscreenDisabler>
-      _legacyAnimatedFullscreenDisabler;
 
   // List of existing bubble view presenters.
   BubbleViewControllerPresenter* _bottomToolbarTipBubblePresenter;
@@ -167,8 +163,6 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
                 engagementTracker:
                     (raw_ptr<feature_engagement::Tracker>)engagementTracker
                      webStateList:(raw_ptr<WebStateList>)webStateList
-             fullscreenController:
-                 (raw_ptr<FullscreenController>)fullscreenController
                       layoutState:(SceneLayoutState*)layoutState
     overlayPresenterForWebContent:
         (raw_ptr<OverlayPresenter>)webContentOverlayPresenter
@@ -181,7 +175,6 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
     _layoutGuideCenter = layoutGuideCenter;
     _engagementTracker = engagementTracker;
     _webStateList = webStateList;
-    _fullscreenController = fullscreenController;
     _layoutState = layoutState;
 
     _overlayPresenterObserver =
@@ -377,16 +370,8 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
     return;
   }
 
-  BubbleArrowDirection arrowDirection;
-  if (IsChromeNextIaEnabled()) {
-    arrowDirection = [self isBottomOmnibox] ? BubbleArrowDirectionDown
-                                            : BubbleArrowDirectionUp;
-
-  } else {
-    arrowDirection = IsSplitToolbarMode(self.rootViewController)
-                         ? BubbleArrowDirectionDown
-                         : BubbleArrowDirectionUp;
-  }
+  BubbleArrowDirection arrowDirection = [self toolsMenuArrowDirection];
+  BubbleAlignment alignment = [self toolsMenuAlignment];
   NSString* text = l10n_util::GetNSString(IDS_IOS_DEFAULT_PAGE_MODE_TIP);
   CGPoint toolsMenuAnchor = [self anchorPointToGuide:kToolsMenuGuide
                                            direction:arrowDirection];
@@ -397,7 +382,7 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
   BubbleViewControllerPresenter* presenter = [self
       presentBubbleForFeature:feature_engagement::kIPHDefaultSiteViewFeature
                     direction:arrowDirection
-                    alignment:BubbleAlignmentBottomOrTrailing
+                    alignment:alignment
                          text:text
         voiceOverAnnouncement:l10n_util::GetNSString(
                                   IDS_IOS_DEFAULT_PAGE_MODE_TIP_VOICE_OVER)
@@ -414,21 +399,8 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
   if (![self canPresentBubble]) {
     return;
   }
-  BubbleArrowDirection arrowDirection;
-  BubbleAlignment alignment;
-  if (IsChromeNextIaEnabled()) {
-    arrowDirection = [self isGuideAtBottom:kToolsMenuGuide]
-                         ? BubbleArrowDirectionDown
-                         : BubbleArrowDirectionUp;
-    alignment = [self isGuideAtLeading:kToolsMenuGuide]
-                    ? BubbleAlignmentTopOrLeading
-                    : BubbleAlignmentBottomOrTrailing;
-  } else {
-    arrowDirection = IsSplitToolbarMode(self.rootViewController)
-                         ? BubbleArrowDirectionDown
-                         : BubbleArrowDirectionUp;
-    alignment = BubbleAlignmentBottomOrTrailing;
-  }
+  BubbleArrowDirection arrowDirection = [self toolsMenuArrowDirection];
+  BubbleAlignment alignment = [self toolsMenuAlignment];
   NSString* text = l10n_util::GetNSString(IDS_IOS_WHATS_NEW_IPH_TEXT);
   CGPoint toolsMenuAnchor = [self anchorPointToGuide:kToolsMenuGuide
                                            direction:arrowDirection];
@@ -454,9 +426,7 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
   if (![self canPresentBubble]) {
     return;
   }
-  BubbleArrowDirection arrowDirection =
-      IsSplitToolbarMode(self.rootViewController) ? BubbleArrowDirectionDown
-                                                  : BubbleArrowDirectionUp;
+  BubbleArrowDirection arrowDirection = [self toolsMenuArrowDirection];
   NSString* text = l10n_util::GetNSString(
       IDS_IOS_PRICE_NOTIFICATIONS_PRICE_TRACK_TOAST_IPH_TEXT);
   CGPoint toolsMenuAnchor = [self anchorPointToGuide:kToolsMenuGuide
@@ -469,7 +439,7 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
       [self presentBubbleForFeature:
                 feature_engagement::kIPHPriceNotificationsWhileBrowsingFeature
                           direction:arrowDirection
-                          alignment:BubbleAlignmentBottomOrTrailing
+                          alignment:[self toolsMenuAlignment]
                                text:text
               voiceOverAnnouncement:text
                         anchorPoint:toolsMenuAnchor];
@@ -556,21 +526,8 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
     return;
   }
 
-  BubbleArrowDirection arrowDirection;
-  BubbleAlignment alignment;
-  if (IsChromeNextIaEnabled()) {
-    arrowDirection = [self isGuideAtBottom:kToolsMenuGuide]
-                         ? BubbleArrowDirectionDown
-                         : BubbleArrowDirectionUp;
-    alignment = [self isGuideAtLeading:kToolsMenuGuide]
-                    ? BubbleAlignmentTopOrLeading
-                    : BubbleAlignmentBottomOrTrailing;
-  } else {
-    arrowDirection = IsSplitToolbarMode(self.rootViewController)
-                         ? BubbleArrowDirectionDown
-                         : BubbleArrowDirectionUp;
-    alignment = BubbleAlignmentBottomOrTrailing;
-  }
+  BubbleArrowDirection arrowDirection = [self toolsMenuArrowDirection];
+  BubbleAlignment alignment = [self toolsMenuAlignment];
   NSString* text =
       l10n_util::GetNSString(IDS_IOS_SETTINGS_IN_OVERFLOW_MENU_IPH_TEXT);
 
@@ -870,12 +827,19 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
         break;
       case AppBarPosition::kBottom:
         arrowDirection = BubbleArrowDirectionDown;
+        alignment = BubbleAlignmentBottomOrTrailing;
         break;
       case AppBarPosition::kNone:
-        // No App Bar position means the app is on iPad, where the Assistant
-        // Button is in the toolbar.
-        arrowDirection = BubbleArrowDirectionUp;
-        alignment = BubbleAlignmentBottomOrTrailing;
+        if ([self isVerticalBarColumnActive]) {
+          // iPhone Duo folded, where the vertical sidebar has the Assistant
+          // button.
+          arrowDirection = [self sidebarAssistantButtonArrowDirection];
+          alignment = [self sidebarAssistantButtonAlignment];
+        } else {
+          // iPad, where the Assistant button is in the toolbar.
+          arrowDirection = BubbleArrowDirectionUp;
+          alignment = BubbleAlignmentBottomOrTrailing;
+        }
         break;
     }
   } else {
@@ -886,6 +850,11 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
   }
 
   UIView* anchorView = [_layoutGuideCenter referencedViewUnderName:anchorGuide];
+  if (!anchorView) {
+    // The button can be missing, e.g. the Assistant button while Gemini isn't
+    // available, or before the App Bar or the vertical sidebar shows it.
+    return;
+  }
   CGRect anchorFrameInWindow = [anchorView convertRect:anchorView.bounds
                                                 toView:nil];
   CGPoint anchorPointInWindow =
@@ -1037,12 +1006,19 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
         break;
       case AppBarPosition::kBottom:
         arrowDirection = BubbleArrowDirectionDown;
+        alignment = BubbleAlignmentBottomOrTrailing;
         break;
       case AppBarPosition::kNone:
-        // No App Bar position means the app is on iPad, where the Assistant
-        // Button is in the toolbar.
-        arrowDirection = BubbleArrowDirectionUp;
-        alignment = BubbleAlignmentBottomOrTrailing;
+        if ([self isVerticalBarColumnActive]) {
+          // iPhone Duo folded, where the vertical sidebar has the Assistant
+          // button.
+          arrowDirection = [self sidebarAssistantButtonArrowDirection];
+          alignment = [self sidebarAssistantButtonAlignment];
+        } else {
+          // iPad, where the Assistant button is in the toolbar.
+          arrowDirection = BubbleArrowDirectionUp;
+          alignment = BubbleAlignmentBottomOrTrailing;
+        }
         break;
     }
   } else {
@@ -1055,6 +1031,11 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
 
   GuideName* anchorGuide = nextIAEnabled ? kAppBarAssistantButtonGuide
                                          : kPageActionMenuEntrypointGuide;
+  if (![_layoutGuideCenter referencedViewUnderName:anchorGuide]) {
+    // The button can be missing, e.g. the Assistant button while Gemini isn't
+    // available, or before the App Bar or the vertical sidebar shows it.
+    return;
+  }
 
   CGPoint pageActionMenuEntrypointAnchor =
       [self anchorPointToGuide:anchorGuide direction:arrowDirection];
@@ -1354,6 +1335,54 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
                : (CGRectGetMidX(frameInView) < viewWidth / 2);
 }
 
+// Returns whether the system vertical bar column is active (iPhone Duo folded),
+// where the vertical sidebar shows the tools menu button at either edge.
+- (BOOL)isVerticalBarColumnActive {
+  return !CGRectIsNull(VerticalBarColumnFrame(self.rootViewController.view));
+}
+
+// Returns whether bubbles pointing at the tools menu button follow where the
+// button is, rather than the Legacy toolbars' layout: in the Next IA, and while
+// the vertical bar column is active, where the vertical sidebar shows the
+// button at either edge.
+- (BOOL)isToolsMenuPositionDynamic {
+  return IsChromeNextIaEnabled() || [self isVerticalBarColumnActive];
+}
+
+// Returns the arrow direction of a bubble pointing at the tools menu button.
+- (BubbleArrowDirection)toolsMenuArrowDirection {
+  BOOL atBottom = [self isToolsMenuPositionDynamic]
+                      ? [self isGuideAtBottom:kToolsMenuGuide]
+                      : IsSplitToolbarMode(self.rootViewController);
+  return atBottom ? BubbleArrowDirectionDown : BubbleArrowDirectionUp;
+}
+
+// Returns the alignment of a bubble pointing at the tools menu button, which
+// extends away from the closer edge so that it fits.
+- (BubbleAlignment)toolsMenuAlignment {
+  return [self isToolsMenuPositionDynamic] &&
+                 [self isGuideAtLeading:kToolsMenuGuide]
+             ? BubbleAlignmentTopOrLeading
+             : BubbleAlignmentBottomOrTrailing;
+}
+
+// Returns the direction of the arrow of a bubble pointing at the vertical
+// sidebar's Assistant button: sideways, at the sidebar's edge.
+- (BubbleArrowDirection)sidebarAssistantButtonArrowDirection {
+  return [self isGuideAtLeading:kAppBarAssistantButtonGuide]
+             ? BubbleArrowDirectionLeading
+             : BubbleArrowDirectionTrailing;
+}
+
+// Returns the alignment of a bubble pointing at the vertical sidebar's
+// Assistant button, which extends away from the closer end of the sidebar so
+// that it fits.
+- (BubbleAlignment)sidebarAssistantButtonAlignment {
+  return [self isGuideAtBottom:kAppBarAssistantButtonGuide]
+             ? BubbleAlignmentBottomOrTrailing
+             : BubbleAlignmentTopOrLeading;
+}
+
 // Returns the anchor point for a bubble with an `arrowDirection` pointing to a
 // `guideName`. The point is in the window coordinates.
 - (CGPoint)anchorPointToGuide:(GuideName*)guideName
@@ -1631,20 +1660,12 @@ constexpr CGFloat kAdditionalBorderMargin = 4;
 // Stops the animated fullscreen disabler.
 - (void)stopAnimatedFullscreenDisabler {
   _fullscreenDisabler = nullptr;
-  _legacyAnimatedFullscreenDisabler = nullptr;
 }
 
 // Creates and starts the animated fullscreen disabler.
 - (void)startAnimatedFullscreenDisabler {
-  if (IsFullscreenRefactoringEnabled()) {
-    _fullscreenDisabler =
-        std::make_unique<ScopedFullscreenDisabler>(self.fullscreenHandler);
-  } else {
-    _legacyAnimatedFullscreenDisabler =
-        std::make_unique<AnimatedScopedFullscreenDisabler>(
-            _fullscreenController);
-    _legacyAnimatedFullscreenDisabler->StartAnimation();
-  }
+  _fullscreenDisabler =
+      std::make_unique<ScopedFullscreenDisabler>(self.fullscreenHandler);
 }
 
 - (void)featureDismissed:(const base::Feature&)feature {

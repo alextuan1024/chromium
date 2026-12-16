@@ -6,7 +6,6 @@
 
 #include "base/functional/bind.h"
 #include "build/build_config.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/tools/observation_delay_controller.h"
 #include "chrome/browser/actor/tools/tool_callbacks.h"
@@ -16,6 +15,7 @@
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/common/actor/action_result.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/sessions/core/session_id.h"
 #include "components/tabs/public/tab_interface.h"
@@ -140,6 +140,13 @@ void WindowManagementTool::Invoke(DeprecatedToolCallback callback) {
           waap::CreateBrowserWindowAndRecordCreationSource(
               std::move(params),
               waap::NewWindowCreationSource::kNewEmptyWindow);
+      if (!browser) {
+        OnInvokeFinished(
+            MakeResult(mojom::ActionResultCode::kNewTabCreationFailed,
+                       /*requires_page_stabilization=*/false,
+                       "Failed to create a new window."));
+        return;
+      }
       content::WebContents* web_contents =
           chrome::AddAndReturnTabAt(browser, GURL(url::kAboutBlankURL),
                                     /*index=*/-1, /*foreground=*/true);
@@ -199,6 +206,12 @@ void WindowManagementTool::Invoke(DeprecatedToolCallback callback) {
         return;
       }
 
+#if !BUILDFLAG(IS_ANDROID)
+      browser_close_cancelled_subscription_ =
+          browser->RegisterBrowserCloseCancelled(base::BindRepeating(
+              &WindowManagementTool::OnBrowserCloseCancelled,
+              base::Unretained(this)));
+#endif
       browser->GetWindow()->Close();
       break;
     }
@@ -348,6 +361,24 @@ void WindowManagementTool::OnBrowserWindowCreated(
 }
 #endif  // BUILDFLAG(IS_ANDROID)
 
+#if !BUILDFLAG(IS_ANDROID)
+void WindowManagementTool::OnBrowserCloseCancelled(
+    BrowserWindowInterface* browser,
+    BrowserWindowInterface::ClosingStatus status) {
+  switch (status) {
+    case BrowserWindowInterface::ClosingStatus::kPermitted:
+    case BrowserWindowInterface::ClosingStatus::kDeniedUnloadHandlersNeedTime:
+      return;
+    case BrowserWindowInterface::ClosingStatus::kDeniedByUser:
+    case BrowserWindowInterface::ClosingStatus::kDeniedByPolicy:
+      OnInvokeFinished(MakeResult(mojom::ActionResultCode::kInvokeCanceled,
+                                  /*requires_page_stabilization=*/false,
+                                  "Window close was cancelled."));
+      return;
+  }
+}
+#endif
+
 void WindowManagementTool::FinishWhenWindowActive(
     BrowserWindowInterface& browser) {
   awaited_active_window_id_ = browser.GetSessionID();
@@ -366,6 +397,9 @@ void WindowManagementTool::OnInvokeFinished(mojom::ActionResultPtr result) {
     PostResponseTask(std::move(callback_), std::move(result));
   }
   browser_did_close_subscription_ = {};
+#if !BUILDFLAG(IS_ANDROID)
+  browser_close_cancelled_subscription_ = {};
+#endif
   browser_collection_observation_.Reset();
   awaited_active_window_id_.reset();
 }

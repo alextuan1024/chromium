@@ -593,6 +593,7 @@ try_.builder(
             # Allows the bot to measure low-end arm32 and high-end arm64 using
             # a single build.
             "android_low_end_secondary_toolchain",
+            "no_v8_builtins_optimization",
         ],
     ),
     builderless = not settings.is_main,
@@ -1174,12 +1175,12 @@ try_.orchestrator_builder(
     branch_selector = branches.selector.ANDROID_BRANCHES,
     mirrors = [
         "ci/android-12l-x64-rel-cq",
-        "ci/android-16-x64-rel",
+        "ci/android-17-x64-rel",
         "ci/android-webview-13-x64-hostside-rel",
     ],
     gn_args = gn_args.config(
         configs = [
-            "ci/android-16-x64-rel",
+            "ci/android-17-x64-rel",
             "release_try_builder",
             "use_clang_coverage",
             "use_java_coverage",
@@ -1286,6 +1287,7 @@ try_.builder(
         android_config = builder_config.android_config(
             config = "base_config",
         ),
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [

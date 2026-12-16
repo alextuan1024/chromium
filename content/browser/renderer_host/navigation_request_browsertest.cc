@@ -4,6 +4,7 @@
 
 #include "content/browser/renderer_host/navigation_request.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,14 +41,17 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_discard_reason.h"
 #include "content/public/browser/navigation_throttle.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_isolation_policy.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/bindings_policy.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/isolated_world_ids.h"
@@ -91,6 +95,7 @@
 #include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_read_context.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom.h"
 #include "third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom.h"
+#include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -1096,28 +1101,21 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   EXPECT_TRUE(NavigateToURL(shell(), start_url));
 
   // Navigate cross-site so that a speculative RenderFrameHost is used. Pause
-  // the navigation when the response is received. Note that the
-  // TestNavigationManager must be created before the throttle installer, so
-  // that its throttle runs (and defers) first.
+  // the navigation at WILL_START_REQUEST. Note that the TestNavigationManager
+  // must be created before the throttle installer, so that its throttle runs
+  // (and defers) first.
   //
-  // In practice, the crash happens when a navigation is canceled during
-  // WILL_START_REQUEST, as OnStartChecksComplete() posts a task to fail the
-  // navigation, leaving it in CANCELING in the meantime. However, with
-  // `kDeferSpeculativeRFHCreation`, the speculative RenderFrameHost might not
-  // exist yet at WILL_START_REQUEST. So instead, cancel the navigation during
-  // WILL_PROCESS_RESPONSE (where the speculative RenderFrameHost always exists)
-  // and use `set_complete_callback_for_testing()` to keep the navigation in
-  // CANCELING (normally it'd move to WILL_FAIL_REQUEST synchronously).
-  // TODO(https://crbug.com/556520606): Test the WILL_START_REQUEST case
-  // directly once `kDeferSpeculativeRFHCreation` is removed.
+  // When the navigation is canceled during WILL_START_REQUEST,
+  // OnStartChecksComplete() posts a task to fail the navigation, leaving it in
+  // CANCELING in the meantime.
   GURL cross_site_url(embedded_test_server()->GetURL("b.com", "/title2.html"));
   TestNavigationManager manager(shell()->web_contents(), cross_site_url);
   auto installer = TestNavigationThrottleInstaller::CreateForMethod(
       shell()->web_contents(),
-      TestNavigationThrottleInstaller::WILL_PROCESS_RESPONSE,
+      TestNavigationThrottleInstaller::WILL_START_REQUEST,
       NavigationThrottle::CANCEL);
   shell()->LoadURL(cross_site_url);
-  ASSERT_TRUE(manager.WaitForResponse());
+  ASSERT_TRUE(manager.WaitForRequestStart());
 
   FrameTreeNode* root = contents()->GetPrimaryFrameTree().root();
   NavigationRequest* request = root->navigation_request();
@@ -1128,17 +1126,10 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   ASSERT_TRUE(speculative_rfh);
   EXPECT_FALSE(speculative_rfh->HasPendingCommitNavigation());
 
-  // Stop the NavigationRequest right after it moved to the CANCELING state
-  // (before it gets failed / deleted).
-  bool reached_canceling = false;
-  request->set_complete_callback_for_testing(base::BindLambdaForTesting(
-      [&](NavigationThrottle::ThrottleCheckResult result) {
-        EXPECT_EQ(NavigationThrottle::CANCEL, result.action());
-        reached_canceling = true;
-        return true;
-      }));
+  // Resume past TestNavigationManager's throttle so the cancel throttle runs
+  // and moves the NavigationRequest to CANCELING (with failure posted
+  // asynchronously).
   manager.ResumeNavigation();
-  ASSERT_TRUE(reached_canceling);
   ASSERT_EQ(request, root->navigation_request());
   EXPECT_EQ(NavigationRequest::CANCELING, request->state());
 
@@ -1149,9 +1140,9 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
       NavigationDiscardReason::kInternalCancellation);
   EXPECT_EQ(speculative_rfh, render_manager->speculative_frame_host());
 
-  // Clean up the stuck navigation. This also discards the speculative
+  // Let the posted failure task finish. This also discards the speculative
   // RenderFrameHost, as nothing uses it anymore.
-  root->ResetNavigationRequest(NavigationDiscardReason::kInternalCancellation);
+  ASSERT_TRUE(manager.WaitForNavigationFinished());
   EXPECT_FALSE(root->navigation_request());
   EXPECT_FALSE(render_manager->speculative_frame_host());
   EXPECT_EQ(start_url, shell()->web_contents()->GetLastCommittedURL());
@@ -2460,12 +2451,12 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
       EXPECT_NE(
           site_instance,
           shell()->web_contents()->GetPrimaryMainFrame()->GetSiteInstance());
-      EXPECT_EQ(kUnreachableWebDataURL, shell()
-                                            ->web_contents()
-                                            ->GetPrimaryMainFrame()
-                                            ->GetSiteInstance()
-                                            ->GetSecurityPrincipal()
-                                            .GetDeprecatedSiteURL());
+      EXPECT_TRUE(shell()
+                      ->web_contents()
+                      ->GetPrimaryMainFrame()
+                      ->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .IsErrorPage());
     } else {
       EXPECT_EQ(
           site_instance,
@@ -2476,11 +2467,8 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   {
     // Reloading the blocked document from the browser process still ends up
     // in the error page process.
-    int process_id = shell()
-                         ->web_contents()
-                         ->GetPrimaryMainFrame()
-                         ->GetProcess()
-                         ->GetDeprecatedID();
+    ChildProcessId process_id =
+        shell()->web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID();
     NavigationHandleObserver observer(shell()->web_contents(), blocked_url);
     TestNavigationObserver navigation_observer(shell()->web_contents(), 1);
 
@@ -2489,17 +2477,17 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
     EXPECT_TRUE(observer.has_committed());
     EXPECT_TRUE(observer.is_error());
     if (SiteIsolationPolicy::IsErrorPageIsolationEnabled(true)) {
-      EXPECT_EQ(kUnreachableWebDataURL, shell()
-                                            ->web_contents()
-                                            ->GetPrimaryMainFrame()
-                                            ->GetSiteInstance()
-                                            ->GetSecurityPrincipal()
-                                            .GetDeprecatedSiteURL());
+      EXPECT_TRUE(shell()
+                      ->web_contents()
+                      ->GetPrimaryMainFrame()
+                      ->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .IsErrorPage());
       EXPECT_EQ(process_id, shell()
                                 ->web_contents()
                                 ->GetPrimaryMainFrame()
                                 ->GetProcess()
-                                ->GetDeprecatedID());
+                                ->GetID());
     } else if (AreAllSitesIsolatedForTesting()) {
       EXPECT_NE(
           site_instance,
@@ -2548,12 +2536,12 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
         site_instance,
         shell()->web_contents()->GetPrimaryMainFrame()->GetSiteInstance());
     if (SiteIsolationPolicy::IsErrorPageIsolationEnabled(true)) {
-      EXPECT_EQ(kUnreachableWebDataURL, shell()
-                                            ->web_contents()
-                                            ->GetPrimaryMainFrame()
-                                            ->GetSiteInstance()
-                                            ->GetSecurityPrincipal()
-                                            .GetDeprecatedSiteURL());
+      EXPECT_TRUE(shell()
+                      ->web_contents()
+                      ->GetPrimaryMainFrame()
+                      ->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .IsErrorPage());
     }
   }
 
@@ -2621,12 +2609,12 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest, ErrorPageNetworkError) {
         site_instance,
         shell()->web_contents()->GetPrimaryMainFrame()->GetSiteInstance());
     if (SiteIsolationPolicy::IsErrorPageIsolationEnabled(true)) {
-      EXPECT_EQ(kUnreachableWebDataURL, shell()
-                                            ->web_contents()
-                                            ->GetPrimaryMainFrame()
-                                            ->GetSiteInstance()
-                                            ->GetSecurityPrincipal()
-                                            .GetDeprecatedSiteURL());
+      EXPECT_TRUE(shell()
+                      ->web_contents()
+                      ->GetPrimaryMainFrame()
+                      ->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .IsErrorPage());
     }
   }
 }
@@ -3464,17 +3452,12 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest_IsolateAllSites,
   }
   {
     base::HistogramTester histograms;
-    int previous_process_id = shell()
-                                  ->web_contents()
-                                  ->GetPrimaryMainFrame()
-                                  ->GetProcess()
-                                  ->GetDeprecatedID();
+    ChildProcessId previous_process_id =
+        shell()->web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID();
     EXPECT_TRUE(NavigateToURL(shell(), GURL(url::kAboutBlankURL)));
-    bool process_changed = (previous_process_id != shell()
-                                                       ->web_contents()
-                                                       ->GetPrimaryMainFrame()
-                                                       ->GetProcess()
-                                                       ->GetDeprecatedID());
+    bool process_changed =
+        (previous_process_id !=
+         shell()->web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID());
     check_navigation(histograms,
                      process_changed ? ProcessType::kCross : ProcessType::kSame,
                      FrameType::kMain, TransitionType::kNew);
@@ -4643,7 +4626,7 @@ class NavigationRequestNonStandardErrorPageBrowserTest
       // Enabled:
       {
           features::kSanitizeFailedSubframeNavigationUrls,
-          features::kSanitizeLocationHeadersDuringNavigation,
+          features::kSanitizeRedirectParamsDuringNavigation,
       },
       // Disabled:
       {
@@ -4666,8 +4649,8 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestNonStandardErrorPageBrowserTest,
   ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
   auto* root = contents()->GetPrimaryFrameTree().root();
   ASSERT_EQ(1u, root->child_count());
-  const int process_id =
-      root->child_at(0)->current_frame_host()->GetProcess()->GetDeprecatedID();
+  const ChildProcessId process_id =
+      root->child_at(0)->current_frame_host()->GetProcess()->GetID();
 
   class ErrorPageCommitObserver : public DidCommitNavigationInterceptor {
    public:
@@ -4708,7 +4691,7 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestNonStandardErrorPageBrowserTest,
 
   RenderFrameHostImpl* error_frame = root->child_at(0)->current_frame_host();
   EXPECT_TRUE(error_frame->IsErrorDocument());
-  EXPECT_EQ(process_id, error_frame->GetProcess()->GetDeprecatedID());
+  EXPECT_EQ(process_id, error_frame->GetProcess()->GetID());
   EXPECT_EQ(kUnreachableWebDataURL, EvalJs(error_frame, "document.URL"));
   EXPECT_EQ("null", EvalJs(error_frame, "self.origin"));
 }
@@ -4799,11 +4782,10 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
     ASSERT_FALSE(NavigateToURL(shell(), url));
     EXPECT_FALSE(observer.last_navigation_succeeded());
     if (SiteIsolationPolicy::IsErrorPageIsolationEnabled(true)) {
-      EXPECT_EQ(GURL(kUnreachableWebDataURL),
-                web_contents->GetPrimaryMainFrame()
-                    ->GetSiteInstance()
-                    ->GetSecurityPrincipal()
-                    .GetDeprecatedSiteURL());
+      EXPECT_TRUE(web_contents->GetPrimaryMainFrame()
+                      ->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .IsErrorPage());
     }
   }
 
@@ -4820,9 +4802,7 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   }
   RenderFrameHostImpl* rfh =
       static_cast<RenderFrameHostImpl*>(web_contents->GetPrimaryMainFrame());
-  EXPECT_NE(
-      GURL(kUnreachableWebDataURL),
-      rfh->GetSiteInstance()->GetSecurityPrincipal().GetDeprecatedSiteURL());
+  EXPECT_FALSE(rfh->GetSiteInstance()->GetSecurityPrincipal().IsErrorPage());
 
   // Note that the error page's origin was opaque with a.com as the precursor.
   // This becomes the initiator origin for the about:blank navigation, and it
@@ -4953,6 +4933,98 @@ IN_PROC_BROWSER_TEST_P(CSPEmbeddedEnforcementConsoleBrowserTest,
 
 INSTANTIATE_TEST_SUITE_P(All,
                          CSPEmbeddedEnforcementConsoleBrowserTest,
+                         ::testing::Bool());
+
+class CSPEmbeddedEnforcementUseCounterBrowserTest
+    : public CSPEmbeddedEnforcementBrowserTest,
+      public ::testing::WithParamInterface<bool> {
+ public:
+  CSPEmbeddedEnforcementUseCounterBrowserTest() {
+    feature_list_.InitWithFeatureState(
+        network::features::kCSPEmbeddedEnforcementTrustedTypes, GetParam());
+  }
+  CSPEmbeddedEnforcementUseCounterBrowserTest(
+      const CSPEmbeddedEnforcementUseCounterBrowserTest&) = delete;
+  CSPEmbeddedEnforcementUseCounterBrowserTest& operator=(
+      const CSPEmbeddedEnforcementUseCounterBrowserTest&) = delete;
+  ~CSPEmbeddedEnforcementUseCounterBrowserTest() override = default;
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_P(CSPEmbeddedEnforcementUseCounterBrowserTest,
+                       CountsEmbedderRequirements) {
+  class UseCounterBrowserClient
+      : public ContentBrowserTestContentBrowserClient {
+   public:
+    MOCK_METHOD(void,
+                LogWebFeatureForCurrentPage,
+                (RenderFrameHost*, blink::mojom::WebFeature),
+                (override));
+  };
+  testing::NiceMock<UseCounterBrowserClient> client;
+  struct TestCase {
+    const char* required_csp;
+    const char* returned_csp;
+    bool allow_blanket_enforcement;
+    bool has_trusted_types_requirement;
+    bool expect_allow;
+  };
+  constexpr auto cases = std::to_array<TestCase>({
+      {"", "", false, false, true},
+      {"img-src 'none'", "img-src 'none'", false, false, true},
+      {"trusted-types foo", "trusted-types foo", false, true, true},
+      {"require-trusted-types-for 'script'",
+       "require-trusted-types-for 'script'", false, true, true},
+      {"require-trusted-types-for 'script'; trusted-types foo",
+       "require-trusted-types-for 'script'; trusted-types foo", false, true,
+       true},
+      {"trusted-types foo", "trusted-types bar", false, true, false},
+      {"require-trusted-types-for 'script'", "", false, true, false},
+      {"trusted-types foo", "", true, true, true},
+  });
+
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.required_csp);
+    SCOPED_TRACE(test.returned_csp);
+    SCOPED_TRACE(test.allow_blanket_enforcement);
+    ASSERT_TRUE(NavigateToURL(
+        shell(), embedded_test_server()->GetURL("a.test", "/empty.html")));
+    RenderFrameHost* embedder = shell()->web_contents()->GetPrimaryMainFrame();
+    constexpr auto feature =
+        blink::mojom::WebFeature::kCSPEmbeddedEnforcementTrustedTypes;
+    EXPECT_CALL(client, LogWebFeatureForCurrentPage(testing::_, testing::_))
+        .Times(testing::AnyNumber());
+    EXPECT_CALL(client, LogWebFeatureForCurrentPage(testing::_, feature))
+        .Times(0);
+    if (GetParam() && test.has_trusted_types_requirement) {
+      EXPECT_CALL(client, LogWebFeatureForCurrentPage(embedder, feature))
+          .Times(1);
+    }
+
+    std::string headers = base::StrCat(
+        {"/set-header?Content-Security-Policy: ", test.returned_csp});
+    if (test.allow_blanket_enforcement) {
+      headers += "&Allow-CSP-From: *";
+    }
+    const GURL frame_url = embedded_test_server()->GetURL("b.test", headers);
+    TestNavigationManager observer(shell()->web_contents(), frame_url);
+    ASSERT_TRUE(ExecJs(shell(), JsReplace(R"(
+      const iframe = document.createElement('iframe');
+      iframe.csp = $1;
+      iframe.src = $2;
+      document.body.appendChild(iframe);
+    )",
+                                          test.required_csp, frame_url)));
+    ASSERT_TRUE(observer.WaitForNavigationFinished());
+    EXPECT_EQ(test.expect_allow || !GetParam(), observer.was_successful());
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&client));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         CSPEmbeddedEnforcementUseCounterBrowserTest,
                          ::testing::Bool());
 
 IN_PROC_BROWSER_TEST_F(CSPEmbeddedEnforcementBrowserTest,
@@ -5747,19 +5819,30 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   {
     base::HistogramTester histograms;
 
-    // Load a page that results in a 204 error.  This should result in an early
-    // RFH swap that leaves the new RFH in a blank state.  The HasCommitted
-    // early swap metric should be logged as false.
+    // Load a page that results in a 204 error.  Unless the early commit is
+    // skipped for crashed frames, this should result in an early RFH swap that
+    // leaves the new RFH in a blank state, and the HasCommitted early swap
+    // metric should be logged as false.
     GURL url_204(embedded_test_server()->GetURL("a.test", "/nocontent"));
     EXPECT_TRUE(NavigateToURLAndExpectNoCommit(shell(), url_204));
 
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwapType",
-        NavigationRequest::EarlyRenderFrameHostSwapType::kCrashedFrame, 1);
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 0, 1);
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 1, 1);
+    if (ShouldSkipEarlyCommitPendingForCrashedFrame()) {
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwapType",
+          NavigationRequest::EarlyRenderFrameHostSwapType::kNone, 1);
+      histograms.ExpectTotalCount(
+          "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 0);
+      histograms.ExpectTotalCount(
+          "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 0);
+    } else {
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwapType",
+          NavigationRequest::EarlyRenderFrameHostSwapType::kCrashedFrame, 1);
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 0, 1);
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 1, 1);
+    }
   }
 }
 
@@ -5787,20 +5870,31 @@ IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
   {
     base::HistogramTester histograms;
 
-    // Navigate the subframe, which should result in an early RFH swap.
+    // Navigate the subframe, which should result in an early RFH swap unless
+    // the early commit is skipped for crashed frames.
     GURL subframe_url(embedded_test_server()->GetURL("c.com", "/title1.html"));
     TestNavigationObserver load_observer(shell()->web_contents());
     EXPECT_TRUE(
         ExecJs(shell(), JsReplace("frames[0].location = $1", subframe_url)));
     load_observer.Wait();
 
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwapType",
-        NavigationRequest::EarlyRenderFrameHostSwapType::kCrashedFrame, 1);
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 1, 1);
-    histograms.ExpectUniqueSample(
-        "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 0, 1);
+    if (ShouldSkipEarlyCommitPendingForCrashedFrame()) {
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwapType",
+          NavigationRequest::EarlyRenderFrameHostSwapType::kNone, 1);
+      histograms.ExpectTotalCount(
+          "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 0);
+      histograms.ExpectTotalCount(
+          "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 0);
+    } else {
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwapType",
+          NavigationRequest::EarlyRenderFrameHostSwapType::kCrashedFrame, 1);
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwap.HasCommitted", 1, 1);
+      histograms.ExpectUniqueSample(
+          "Navigation.EarlyRenderFrameHostSwap.IsInOutermostMainFrame", 0, 1);
+    }
   }
 }
 
@@ -6474,6 +6568,79 @@ IN_PROC_BROWSER_TEST_F(
       TakeEarlyFailureReportsForTesting(default_store, origin);
 
   EXPECT_EQ(1u, default_reports.size());
+}
+
+namespace {
+
+// Runs a custom action in `NavigationStateChanged()` when a pending
+// NavigationEntry is discarded.
+class ActionOnPendingEntryDiscardDelegate : public WebContentsDelegate {
+ public:
+  explicit ActionOnPendingEntryDiscardDelegate(
+      base::OnceCallback<void(WebContents*)> action)
+      : action_(std::move(action)) {}
+
+  bool invoked() const { return invoked_; }
+
+  // WebContentsDelegate:
+  void NavigationStateChanged(WebContents* source,
+                              InvalidateTypes changed_flags) override {
+    if (source->GetController().GetPendingEntry()) {
+      saw_pending_entry_ = true;
+      return;
+    }
+    if (invoked_ || !saw_pending_entry_ ||
+        !(changed_flags & INVALIDATE_TYPE_URL)) {
+      return;
+    }
+    invoked_ = true;
+    std::move(action_).Run(source);
+  }
+
+ private:
+  base::OnceCallback<void(WebContents*)> action_;
+  bool saw_pending_entry_ = false;
+  bool invoked_ = false;
+};
+
+}  // namespace
+
+// Tests that if discarding the pending NavigationEntry of a failing navigation
+// resets the navigation, OnRequestFailedInternal() doesn't use the destroyed
+// NavigationRequest. See https://crbug.com/590071830.
+IN_PROC_BROWSER_TEST_F(NavigationRequestBrowserTest,
+                       ResetWhenDiscardingPendingEntryOfFailedNavigation) {
+  GURL url_a(embedded_test_server()->GetURL("a.com", "/title1.html"));
+  GURL url_b(embedded_test_server()->GetURL("b.com", "/title1.html"));
+  EXPECT_TRUE(NavigateToURL(shell(), url_a));
+
+  auto installer = TestNavigationThrottleInstaller::CreateForMethod(
+      shell()->web_contents(),
+      TestNavigationThrottleInstaller::WILL_START_REQUEST,
+      NavigationThrottle::ThrottleCheckResult(NavigationThrottle::BLOCK_REQUEST,
+                                              net::ERR_BLOCKED_BY_CLIENT));
+
+  // Reset the failing navigation during `pending_entry_ref_.reset()`.
+  ActionOnPendingEntryDiscardDelegate delegate(
+      base::BindOnce([](WebContents* source) {
+        FrameTreeNode* root =
+            static_cast<WebContentsImpl*>(source)->GetPrimaryFrameTree().root();
+        ASSERT_TRUE(root->navigation_request());
+        ASSERT_EQ(NavigationRequest::WILL_FAIL_REQUEST,
+                  root->navigation_request()->state());
+        root->ResetNavigationRequest(
+            NavigationDiscardReason::kInternalCancellation);
+      }));
+  contents()->SetDelegate(&delegate);
+  NavigationHandleObserver handle_observer(shell()->web_contents(), url_b);
+  TestNavigationManager manager(shell()->web_contents(), url_b);
+  shell()->LoadURL(url_b);
+  ASSERT_TRUE(manager.WaitForNavigationFinished());
+  contents()->SetDelegate(shell());
+
+  EXPECT_TRUE(delegate.invoked());
+  EXPECT_FALSE(handle_observer.has_committed());
+  EXPECT_EQ(url_a, contents()->GetLastCommittedURL());
 }
 
 }  // namespace content

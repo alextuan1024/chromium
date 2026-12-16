@@ -38,7 +38,7 @@ static_library("vm") {
     "//chrome/browser/ash/guest_os",
     "//chrome/browser/ash/guest_os/public",
     "//chrome/browser/ash/policy/core",
-    "//chrome/browser/chromeos/policy/dlp",
+    "//chrome/browser/ash/policy/dlp",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/ui:chrome_pages",
     "//chrome/browser/ui/select_file_policy",
@@ -70,7 +70,7 @@ source_set("unit_tests") {
   deps = [
     ":vm",
     "//chrome/browser/ash/guest_os",
-    "//chrome/test:test_support",
+    "//chrome/test/base:testing_profile",
     "//components/enterprise/data_controls/core/browser",
     "//components/prefs:test_support",
     "//content/test:test_support",

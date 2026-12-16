@@ -79,11 +79,11 @@ crbug.com/1209223 [ Linux ] external/wpt/html/browsers/browsing-the-web/navigati
 crbug.com/1209223 [ Linux ] external/wpt/html/browsers/browsing-the-web/navigating-across-documents/javascript-url-security-check-same-origin-domain.sub.html [ Failure ]
 
 # ====== New tests from wpt-importer added here ======
+crbug.com/592724574 external/wpt/content-security-policy/url-hashes/tentative/url-strings.https.window.html?metatag [ Pass Timeout ]
 crbug.com/588508350 external/wpt/editing/other/trailing-linebreak-of-inline-editing-host.tentative.html?linebreak=br [ Pass Timeout ]
 crbug.com/588508350 external/wpt/editing/other/trailing-linebreak-of-inline-editing-host.tentative.html?linebreak=linefeed [ Pass Timeout ]
 crbug.com/582899760 external/wpt/workers/modules/dedicated-worker-blob-url-sandboxed-iframe.html [ Crash Failure Timeout ]
 crbug.com/540322300 external/wpt/service-workers/service-worker/fetch-request-body-cancel.https.html [ Pass Timeout ]
-crbug.com/471016766 external/wpt/webaudio/the-audio-api/the-mediastreamaudiosourcenode-interface/mediastreamaudiosourcenode-from-context-with-different-rate.https.html [ Pass Timeout ]
 crbug.com/448454550 external/wpt/pointerevents/pointerevent_touch-propagates-when-target-is-video_touch.html [ Pass Timeout ]
 crbug.com/435989554 external/wpt/html/cross-origin-opener-policy/iframe-popup-unsafe-none-to-unsafe-none.https.html?1-2 [ Crash Failure Pass ]
 crbug.com/426107053 virtual/close-watcher/external/wpt/close-watcher/iframes/dialog-same-origin-nn.html [ Timeout ]
@@ -102,7 +102,6 @@ crbug.com/388345823 crbug.com/494522724 external/wpt/fetch/api/credentials/cooki
 crbug.com/494522724 virtual/produce-compile-hints/external/wpt/fetch/api/credentials/cookies.any.sharedworker.html [ Failure ]
 crbug.com/386547453 external/wpt/html/cross-origin-opener-policy/iframe-popup-unsafe-none-to-unsafe-none.https.html?3-4 [ Crash ]
 crbug.com/384972937 external/wpt/fedcm/fedcm-multi-idp/fedcm-multi-idp-mediation-silent.https.html [ Timeout ]
-crbug.com/383814062 virtual/disable-raster-inducing-scroll/external/wpt/acid/acid2/reftest.html [ Failure ]
 crbug.com/373924121 external/wpt/html/semantics/interactive-elements/the-dialog-element/toggle-events.tentative.html [ Crash ]
 wpt_internal/webxr/ar/ar_hittestsource_lifetimes.https.html [ Failure Timeout ]
 wpt_internal/html/semantics/forms/the-select-element/customizable-select/native-popup-with-datalist.tentative.html [ Failure ]
@@ -174,3 +173,6 @@ virtual/subapps/* [ Skip ]
 wpt_internal/svg/use-count-svg-filter-nested-iframe.sub.https.html [ Skip ]
 wpt_internal/svg/use-count-svg-filter-remote-iframe.sub.https.html [ Skip ]
 wpt_internal/svg/use-count-svg-filter-will-change.sub.https.html [ Skip ]
+
+# Gardener 2026-12-07
+crbug.com/594123718 virtual/direct-sockets/external/wpt/direct-sockets/window-open-brand-check.https.html [ Failure ]

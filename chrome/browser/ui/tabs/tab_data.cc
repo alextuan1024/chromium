@@ -25,7 +25,48 @@
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/agents/agent.h"
+#include "chrome/browser/agents/agent_tab_controller.h"
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
 namespace tabs {
+
+namespace {
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+AgentActivityState ToAgentActivityState(agents::TabActivityState state) {
+  switch (state) {
+    case agents::TabActivityState::kIdle:
+      return AgentActivityState::kNone;
+    case agents::TabActivityState::kReading:
+      return AgentActivityState::kViewing;
+    case agents::TabActivityState::kWorking:
+      return AgentActivityState::kWorking;
+    case agents::TabActivityState::kPausedByUser:
+    case agents::TabActivityState::kPausedByAgent:
+      return AgentActivityState::kPaused;
+  }
+}
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
+AgentActivityState ComputeAgentActivityState(
+    tabs::TabInterface* tab_interface) {
+  if (!tab_interface) {
+    return AgentActivityState::kNone;
+  }
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (agents::AgentTabController* controller =
+          agents::AgentTabController::From(tab_interface)) {
+    return ToAgentActivityState(controller->activity_state());
+  }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
+  return AgentActivityState::kNone;
+}
+
+}  // namespace
 
 TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
   TabUIHelper* const tab_ui_helper = TabUIHelper::From(tab_interface);
@@ -33,27 +74,32 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
       tabs::TabAlertController::From(tab_interface);
 
   TabData tab_data;
-  tab_data.title = tab_ui_helper->GetTitle();
-  tab_data.should_render_loading_title =
-      tab_ui_helper->ShouldRenderLoadingTitle();
-  tab_data.should_themify_favicon = tab_ui_helper->ShouldThemifyFavicon();
-  tab_data.should_display_favicon =
-      tab_interface->IsPinned() || tab_ui_helper->ShouldDisplayFavicon();
-  tab_data.is_monochrome_favicon = tab_ui_helper->IsMonochromeFavicon();
-  tab_data.favicon = tab_ui_helper->GetFavicon();
-  tab_data.should_hide_throbber = tab_ui_helper->ShouldHideThrobber();
-  tab_data.is_crashed = tab_ui_helper->IsCrashed();
-  tab_data.should_display_url = tab_ui_helper->ShouldDisplayURL();
-  tab_data.visible_url = tab_ui_helper->GetVisibleURL();
-  tab_data.needs_attention = tab_ui_helper->needs_attention();
-  tab_data.should_show_discard_status =
-      tab_ui_helper->ShouldShowDiscardStatus();
-  tab_data.discarded_memory_savings =
-      tab_ui_helper->GetDiscardedMemorySavings();
-  tab_data.network_state = tab_ui_helper->GetTabNetworkState();
-  tab_data.is_tab_discarded = tab_ui_helper->IsDiscarded();
-  tab_data.last_committed_url = tab_ui_helper->GetLastCommittedURL();
-  tab_data.alert_state = tab_alert_controller->GetAlertToShow();
+  if (tab_ui_helper) {
+    tab_data.title = tab_ui_helper->GetTitle();
+    tab_data.should_render_loading_title =
+        tab_ui_helper->ShouldRenderLoadingTitle();
+    tab_data.should_themify_favicon = tab_ui_helper->ShouldThemifyFavicon();
+    tab_data.should_display_favicon =
+        tab_interface->IsPinned() || tab_ui_helper->ShouldDisplayFavicon();
+    tab_data.is_monochrome_favicon = tab_ui_helper->IsMonochromeFavicon();
+    tab_data.favicon = tab_ui_helper->GetFavicon();
+    tab_data.should_hide_throbber = tab_ui_helper->ShouldHideThrobber();
+    tab_data.is_crashed = tab_ui_helper->IsCrashed();
+    tab_data.should_display_url = tab_ui_helper->ShouldDisplayURL();
+    tab_data.visible_url = tab_ui_helper->GetVisibleURL();
+    tab_data.needs_attention = tab_ui_helper->needs_attention();
+    tab_data.should_show_discard_status =
+        tab_ui_helper->ShouldShowDiscardStatus();
+    tab_data.discarded_memory_savings =
+        tab_ui_helper->GetDiscardedMemorySavings();
+    tab_data.network_state = tab_ui_helper->GetTabNetworkState();
+    tab_data.is_tab_discarded = tab_ui_helper->IsDiscarded();
+    tab_data.last_committed_url = tab_ui_helper->GetLastCommittedURL();
+  }
+  if (tab_alert_controller) {
+    tab_data.alert_state = tab_alert_controller->GetAlertToShow();
+  }
+  tab_data.agent_activity_state = ComputeAgentActivityState(tab_interface);
   tab_data.pinned = tab_interface->IsPinned();
   tab_data.blocked = tab_interface->IsBlocked();
 
@@ -64,7 +110,10 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
 
   TabResourceUsageTabHelper* const tab_resource_usage_tab_helper =
       TabResourceUsageTabHelper::From(tab_interface);
-  tab_data.tab_resource_usage = tab_resource_usage_tab_helper->resource_usage();
+  if (tab_resource_usage_tab_helper) {
+    tab_data.tab_resource_usage =
+        tab_resource_usage_tab_helper->resource_usage();
+  }
 
   tab_groups::CollaborationMessagingTabData* collaboration_messaging =
       tab_groups::CollaborationMessagingTabData::From(tab_interface);
@@ -98,8 +147,10 @@ bool TabData::operator==(const TabData& other) const {
          network_state == other.network_state &&
          is_tab_discarded == other.is_tab_discarded &&
          last_committed_url == other.last_committed_url &&
-         alert_state == other.alert_state && pinned == other.pinned &&
-         blocked == other.blocked && thumbnail == other.thumbnail &&
+         alert_state == other.alert_state &&
+         agent_activity_state == other.agent_activity_state &&
+         pinned == other.pinned && blocked == other.blocked &&
+         thumbnail == other.thumbnail &&
          tab_resource_usage == other.tab_resource_usage;
 }
 
@@ -133,6 +184,16 @@ TabDataObserver::TabDataObserver(TabInterface* tab_interface)
       tab_resource_usage_tab_helper->AddResourceUsageChangeCallback(
           base::BindRepeating(&TabDataObserver::OnResourceUsageChanged,
                               base::Unretained(this)));
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (agents::AgentTabController* agent_tab_controller =
+          agents::AgentTabController::From(tab_interface_)) {
+    agent_activity_state_subscription_ =
+        agent_tab_controller->RegisterActivityStateChangedCallback(
+            base::BindRepeating(&TabDataObserver::OnAgentActivityStateChanged,
+                                base::Unretained(this)));
+  }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
   // Initialize the tab data.
   OnTabUIChange();
@@ -205,6 +266,11 @@ void TabDataObserver::OnTabDetached(tabs::TabInterface* tab_interface,
     blocked_state_change_subscription_ = base::CallbackListSubscription();
     tab_detached_subscription_ = base::CallbackListSubscription();
     tab_resource_usage_subscription_ = base::CallbackListSubscription();
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    agent_activity_state_subscription_ = base::CallbackListSubscription();
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
     tab_interface_ = nullptr;
   }
 }
@@ -214,5 +280,17 @@ void TabDataObserver::OnResourceUsageChanged(
   tab_data_.tab_resource_usage = usage;
   NotifyTabDataChanged(TabChangeType::kResourceUsageOnly);
 }
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+void TabDataObserver::OnAgentActivityStateChanged(
+    agents::TabActivityState activity_state) {
+  const AgentActivityState updated_activity_state =
+      ToAgentActivityState(activity_state);
+  if (tab_data_.agent_activity_state != updated_activity_state) {
+    tab_data_.agent_activity_state = updated_activity_state;
+    NotifyTabDataChanged(TabChangeType::kAll);
+  }
+}
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 }  // namespace tabs

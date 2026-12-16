@@ -113,7 +113,7 @@ bool LayoutSVGContainer::UpdateAfterSVGLayout(
   }
   if (needs_transform_update_) {
     const gfx::RectF reference_box =
-        TransformHelper::ComputeReferenceBox(*this);
+        transform_helper::ComputeReferenceBox(*this);
     transform_change =
         std::max(UpdateLocalTransform(reference_box), transform_change);
     needs_transform_update_ = false;
@@ -178,9 +178,9 @@ void LayoutSVGContainer::StyleDidChange(
 
   const bool had_isolation =
       old_style &&
-      SVGLayoutSupport::WillIsolateBlendingDescendantsForStyle(*old_style);
+      svg_layout_support::WillIsolateBlendingDescendantsForStyle(*old_style);
   const bool will_isolate_blending_descendants =
-      SVGLayoutSupport::WillIsolateBlendingDescendantsForStyle(new_style);
+      svg_layout_support::WillIsolateBlendingDescendantsForStyle(new_style);
   const bool isolation_changed =
       had_isolation != will_isolate_blending_descendants;
 
@@ -220,7 +220,7 @@ void LayoutSVGContainer::DescendantIsolationRequirementsChanged(
       break;
   }
   if (!IsSVGHiddenContainer() &&
-      SVGLayoutSupport::WillIsolateBlendingDescendantsForStyle(Style())) {
+      svg_layout_support::WillIsolateBlendingDescendantsForStyle(Style())) {
     SetNeedsPaintPropertyUpdate();
     return;
   }
@@ -242,7 +242,12 @@ bool LayoutSVGContainer::NodeAtPoint(HitTestResult& result,
   TransformedHitTestLocation local_location(hit_test_location, *this);
   if (!local_location)
     return false;
-  if (HasClipPath() && !ClipPathClipper::HitTest(*this, *local_location)) {
+  // Like PaintLayer::HitTestLayer, occlusion tests skip the exact clip-path
+  // test, which can miss painted area for rect-based locations. Unlike HTML,
+  // SVG children have no clip rect from the clip-path bounds, so the whole
+  // unclipped area occludes.
+  if (HasClipPath() && !result.GetHitTestRequest().IsHitTestVisualOverflow() &&
+      !ClipPathClipper::HitTest(*this, *local_location)) {
     return false;
   }
 
@@ -254,7 +259,7 @@ bool LayoutSVGContainer::NodeAtPoint(HitTestResult& result,
     bool is_visual_overflow =
         result.GetHitTestRequest().IsHitTestVisualOverflow();
     gfx::RectF bounds = is_visual_overflow
-                            ? SVGLayoutSupport::ApplyFiltersToRect(
+                            ? svg_layout_support::ApplyFiltersToRect(
                                   *this, DecoratedBoundingBox())
                             : ObjectBoundingBox();
 

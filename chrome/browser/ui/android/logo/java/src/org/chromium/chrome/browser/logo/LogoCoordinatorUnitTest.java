@@ -40,6 +40,7 @@ import org.robolectric.annotation.Config;
 import org.chromium.base.Callback;
 import org.chromium.base.FeatureOverrides;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.logo.LogoBridge.Logo;
 import org.chromium.chrome.browser.logo.LogoUtils.DoodleSize;
@@ -165,8 +166,7 @@ public class LogoCoordinatorUnitTest {
     public void testHomepageStateListener_onBackgroundColorChanged() {
         when(mLogoMediator.isDefaultGoogleLogoShown()).thenReturn(true);
         @NtpThemeColorId int colorInfoId = NtpThemeColorId.NTP_COLORS_BLUE;
-        NtpThemeColorInfo colorInfo =
-                NtpThemeColorUtils.createNtpThemeColorInfo(mContext, colorInfoId);
+        NtpThemeColorInfo colorInfo = NtpThemeColorUtils.createNtpThemeColorInfo(colorInfoId);
         NtpBackgroundDataColor dataColor =
                 new NtpBackgroundDataColor(
                         PlatformType.ANDROID,
@@ -206,7 +206,7 @@ public class LogoCoordinatorUnitTest {
         verify(mLogoMediator, never()).updateDefaultGoogleLogo(any(Drawable.class));
 
         colorInfoId = NtpThemeColorId.NTP_COLORS_VIOLET;
-        colorInfo = NtpThemeColorUtils.createNtpThemeColorInfo(mContext, colorInfoId);
+        colorInfo = NtpThemeColorUtils.createNtpThemeColorInfo(colorInfoId);
         dataColor =
                 new NtpBackgroundDataColor(
                         PlatformType.ANDROID,
@@ -349,6 +349,7 @@ public class LogoCoordinatorUnitTest {
     }
 
     @Test
+    @EnableFeatures(ChromeFeatureList.NTP_AURORA)
     public void testConstructor_auroraPaddingStyleMediumOrLarge_onPhones() {
         verifyLogoTopPadding(PaddingStyle.MEDIUM, /* expectPaddingSet= */ true);
         verifyLogoTopPadding(PaddingStyle.LARGE, /* expectPaddingSet= */ true);

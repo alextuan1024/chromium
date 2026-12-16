@@ -9,15 +9,18 @@ import type {ContextualEntrypointAndMenuElement} from './contextual_entrypoint_a
 
 export function getHtml(this: ContextualEntrypointAndMenuElement) {
   return html`<!--_html_template_start_-->
-${hasAllowedInputs(this.inputState, this.usePecApi) ? html`
+${hasAllowedInputs(this.inputState) ? html`
   <cr-composebox-contextual-entrypoint-button id="entrypointButton"
       exportparts="context-menu-entrypoint-icon, entrypoint-button"
       .inputState="${this.inputState}" .sharedTabs="${this.sharedTabs}"
+      .applyContextButtonBackground="${this.applyContextButtonBackground}"
+      .isOblongShape="${this.isOblongShape}" .menuOpen="${this.menuOpen_}"
       .restoredTabs="${this.aimThreadRestoredTabs}"
       .smartTabSharingActive="${this.smartTabSharingActive}"
       @context-menu-entrypoint-click="${this.onContextMenuEntrypointClick_}"
       @context-menu-entrypoint-hover="${this.onContextMenuEntrypointHover_}"
       ?show-context-menu-description="${this.showContextMenuDescription}"
+      ?has-virtual-focus="${this.hasVirtualFocus}"
       .glifAnimationState="${this.glifAnimationState}"
       .energyEffectAnimationEnabled="${this.energyEffectAnimationEnabled}"
       .disableFallbackGlifAnimation="${this.disableFallbackGlifAnimation}">
@@ -37,7 +40,7 @@ ${hasAllowedInputs(this.inputState, this.usePecApi) ? html`
     .disableAutoReposition="${this.disableAutoReposition}"
     .shareTabsFlyoutOpen="${this.shareTabsFlyoutOpen}"
     .unboundedMenuEnabled="${this.unboundedMenuEnabled}"
-    @close="${this.onMenuClose_}">
+    .keepOpenOnResize="${this.keepOpenOnResize}" @close="${this.onMenuClose_}">
 </cr-composebox-contextual-action-menu>
 <!--_html_template_end_-->`;
 }

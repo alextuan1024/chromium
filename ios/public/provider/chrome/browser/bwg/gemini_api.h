@@ -23,11 +23,16 @@ class AuthenticationService;
 typedef NS_ENUM(NSInteger, GeminiSettingsContext);
 
 using GeminiEligibilityCallback = void (^)(BOOL eligible);
+using GeminiNavigationConfirmationCallback = void (^)(BOOL allowed);
 
 namespace gemini {
 enum class EntryPoint;
 enum class InputType;
 }
+
+namespace url {
+class Origin;
+}  // namespace url
 
 namespace ios::provider {
 
@@ -199,6 +204,15 @@ enum class GeminiFeatureMode {
   kNanoBanana,
 };
 
+// Enum representing the type of discovery banner shown in the Gemini UI.
+// This needs to stay in sync with `GCRGeminiDiscoveryBannerType` internally.
+enum class GeminiDiscoveryBannerType {
+  // Unknown or unsupported discovery banner type.
+  kUnknown,
+  // Personalization notice.
+  kPersonalization,
+};
+
 // Configures Gemini with the given startup configuration.
 void ConfigureWithStartupConfiguration(
     GeminiStartupConfiguration* startup_configuration);
@@ -214,8 +228,22 @@ id<BWGGatewayProtocol> CreateGeminiGateway();
 void CheckGeminiEligibility(AuthenticationService* auth_service,
                             GeminiEligibilityCallback completion);
 
+// Confirms whether an out-of-turn navigation to `destination_origin` is
+// permitted for `conversation_id`. Must be called on the main sequence.
+// Invokes `completion` asynchronously on the calling sequence with YES to
+// allow or NO to block (failing closed on opaque origins, missing inputs, or
+// errors).
+void ConfirmNavigationToOrigin(AuthenticationService* auth_service,
+                               NSString* conversation_id,
+                               const url::Origin& destination_origin,
+                               GeminiNavigationConfirmationCallback completion);
+
 // Resets the Gemini instance by clearing its state.
 void ResetGemini();
+
+// Stops any active Gemini response for `conversation_id`, or unconditionally
+// when `conversation_id` is nil or empty.
+void StopGeminiResponse(NSString* conversation_id);
 
 // Updates the page attachment state of the floaty if it's invoked.
 void UpdatePageAttachmentState(
@@ -296,12 +324,24 @@ bool IsLiveStopButtonHidden();
 void SetLiveCaptionsNumberOfLines(int number_of_lines);
 int GetLiveCaptionsNumberOfLines();
 
+// Returns the Gemini Live voice captions view to embed in Chrome's view
+// hierarchy, or `nil` if Live mode is unavailable.
+UIView* GetLiveVoiceCaptionsView();
+
 // Sets whether the suggestion chips should be shown on the floaty.
 void SetShouldShowSuggestionChips(bool should_show);
 
 // Sets whether the input plate should be shown on the floaty. This is a no-op
 // until a floaty view has been created in this session.
 void SetShouldShowInputPlate(bool should_show);
+
+// Requests keyboard focus for the Gemini input plate if it is visible. This is
+// a no-op until a floaty view has been created in this session.
+void FocusInputPlate();
+
+// Sets whether the built-in header should be shown on the floaty. Defaults to
+// true; this is a no-op until a floaty view has been created in this session.
+void SetShouldShowHeader(bool should_show);
 
 // Sets whether query submission should be blocked while page context is
 // loading.

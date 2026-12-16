@@ -5,6 +5,7 @@
 #ifndef CONTENT_BROWSER_RENDERER_HOST_DOCUMENT_ASSOCIATED_DATA_H_
 #define CONTENT_BROWSER_RENDERER_HOST_DOCUMENT_ASSOCIATED_DATA_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -21,9 +22,11 @@
 #include "base/unguessable_token.h"
 #include "content/browser/loader/keep_alive_url_loader_service.h"
 #include "content/common/content_export.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
 #include "net/cookies/cookie_setting_override.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/confidence_level.mojom.h"
+#include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 #include "url/gurl.h"
 
 namespace content {
@@ -52,8 +55,10 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
       base::PassKey<RenderFrameHostImpl>,
       const blink::DocumentToken& token);
 
-  explicit DocumentAssociatedData(RenderFrameHostImpl& document,
-                                  const blink::DocumentToken& token);
+  DocumentAssociatedData(
+      RenderFrameHostImpl& document,
+      const blink::DocumentToken& token,
+      const base::UnguessableToken& devtools_navigation_token);
   ~DocumentAssociatedData() override;
   DocumentAssociatedData(const DocumentAssociatedData&) = delete;
   DocumentAssociatedData& operator=(const DocumentAssociatedData&) = delete;
@@ -74,6 +79,14 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
   // called for this document or not.
   bool dom_content_loaded() const { return dom_content_loaded_; }
   void MarkDomContentLoaded() { dom_content_loaded_ = true; }
+
+  // Temporary activation history for the SameDocIRP/SameDocINS crash keys.
+  // TODO(crbug.com/40580002): Remove with the DumpWithoutCrashing diagnostics.
+  bool was_bfcache_restored() const { return was_bfcache_restored_; }
+  void set_was_restored_from_bfcache() { was_bfcache_restored_ = true; }
+
+  bool was_prerender_activated() const { return was_prerender_activated_; }
+  void set_was_prerender_activated() { was_prerender_activated_ = true; }
 
   // Indicates whether a discard request has been dispatched for the current
   // document. Note that marking a document as discarded must not clear
@@ -149,13 +162,16 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
 
   // See comments for |RenderFrameHostImpl::GetDevToolsNavigationToken()| for
   // more details.
-  const std::optional<base::UnguessableToken>& devtools_navigation_token()
-      const {
+  const base::UnguessableToken& devtools_navigation_token() const {
     return devtools_navigation_token_;
   }
 
+  // Only for updating a reused speculative or early-swapped RenderFrameHost's
+  // DocumentAssociatedData when a cross-document navigation commits.
   void set_devtools_navigation_token(
+      base::PassKey<RenderFrameHostImpl>,
       const base::UnguessableToken& devtools_navigation_token) {
+    CHECK(!devtools_navigation_token.is_empty());
     devtools_navigation_token_ = devtools_navigation_token;
   }
 
@@ -261,10 +277,28 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
     service_worker_client_ = std::move(service_worker_client);
   }
 
+  bool is_ad_excluded_from_origin_keyed_process() const {
+    return is_ad_excluded_from_origin_keyed_process_;
+  }
+  void set_is_ad_excluded_from_origin_keyed_process(bool excluded) {
+    is_ad_excluded_from_origin_keyed_process_ = excluded;
+  }
+
+  // Context menu client routing, scoped to this committed document and a
+  // per-document monotonically increasing request ID.
+  uint64_t BindContextMenuClient(
+      mojo::PendingAssociatedRemote<blink::mojom::ContextMenuClient> client);
+  void ResetContextMenuClient();
+  void ExecuteCustomContextMenuCommand(uint64_t request_id, uint32_t action);
+  void NotifyContextMenuClosed(uint64_t request_id, const GURL& link_followed);
+
  private:
   const blink::DocumentToken token_;
   std::unique_ptr<PageImpl> owned_page_;
   bool dom_content_loaded_ = false;
+  // Activation history survives same-document navigations and page activations.
+  bool was_bfcache_restored_ = false;
+  bool was_prerender_activated_ = false;
   bool is_discarded_ = false;
   std::optional<GURL> pending_did_finish_load_url_for_prerendering_;
   bool pending_did_stop_loading_for_prerendering_ = false;
@@ -272,7 +306,7 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
   std::vector<raw_ptr<internal::DocumentServiceBase, DanglingUntriaged>>
       services_;
   scoped_refptr<NavigationOrDocumentHandle> navigation_or_document_handle_;
-  std::optional<base::UnguessableToken> devtools_navigation_token_;
+  base::UnguessableToken devtools_navigation_token_;
   // Ref-counted to allow safe sharing between documents (e.g. initial empty
   // documents inherit the creator's id). The nonce is only cleared from the
   // network service when the last document holding a reference is destroyed.
@@ -289,9 +323,8 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
   // `RenderFrameHostImpl::GetCookieSettingOverrides`.
   net::CookieSettingOverrides cookie_setting_overrides_;
   // Shared memory region for crash report storage. The renderer is the sole
-  // writer into the memory, and `this` reads from it in
-  // `RenderFrameHostImpl::MaybeGenerateCrashReport()`, after the renderer
-  // process has crashed.
+  // writer into the memory, and the browser reads from it in
+  // `crash_report::ReadAPIBody()`, after the renderer process has crashed.
   base::UnsafeSharedMemoryRegion crash_report_storage_region_;
 
   // Whether writing to the Renderer-Accessible HTTP Cache is enabled for this
@@ -308,6 +341,15 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
   // The ServiceWorkerClient associated with this committed document. Set upon
   // navigation commit in TakeNewDocumentPropertiesFromNavigation().
   base::WeakPtr<ServiceWorkerClient> service_worker_client_;
+
+  // True when this document bypassed origin-keyed process isolation while
+  // SiteIsolationPolicy::AreAdsExcludedFromOriginKeyedProcesses() was true,
+  // because of an ad host filter match or a same-site ad ancestor.
+  bool is_ad_excluded_from_origin_keyed_process_ = false;
+
+  uint64_t next_context_menu_request_id_ = 0;
+  uint64_t active_context_menu_request_id_ = 0;
+  mojo::AssociatedRemote<blink::mojom::ContextMenuClient> context_menu_client_;
 
   base::WeakPtrFactory<RenderFrameHostImpl> weak_factory_;
 };

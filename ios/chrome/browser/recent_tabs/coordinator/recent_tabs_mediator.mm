@@ -127,12 +127,12 @@ bool UserActionIsRequiredToHaveTabSyncWork(syncer::SyncService* sync_service) {
                    syncService:(syncer::SyncService*)syncService {
   self = [super init];
   if (self) {
-    CHECK(authService, base::NotFatalUntil::M155);
-    CHECK(sessionSyncService, base::NotFatalUntil::M155);
-    CHECK(identityManager, base::NotFatalUntil::M155);
-    CHECK(restoreService, base::NotFatalUntil::M155);
-    CHECK(faviconLoader, base::NotFatalUntil::M155);
-    CHECK(syncService, base::NotFatalUntil::M155);
+    CHECK(authService);
+    CHECK(sessionSyncService);
+    CHECK(identityManager);
+    CHECK(restoreService);
+    CHECK(faviconLoader);
+    CHECK(syncService);
     _sessionSyncService = sessionSyncService;
     _identityManager = identityManager;
     _authService = authService;
@@ -317,13 +317,11 @@ bool UserActionIsRequiredToHaveTabSyncWork(syncer::SyncService* sync_service) {
     return SessionsSyncUserState::USER_SIGNED_IN_SYNC_IN_PROGRESS;
   }
 
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  return delegate->GetAllForeignSessions(&sessions,
-                                         sync_sessions::OpenTabsUIDelegate::
+  return delegate->GetAllForeignSessions(sync_sessions::OpenTabsUIDelegate::
                                              ForeignSessionFilter::kPresentable)
-             ? SessionsSyncUserState::USER_SIGNED_IN_SYNC_ON_WITH_SESSIONS
-             : SessionsSyncUserState::USER_SIGNED_IN_SYNC_ON_NO_SESSIONS;
+                 .empty()
+             ? SessionsSyncUserState::USER_SIGNED_IN_SYNC_ON_NO_SESSIONS
+             : SessionsSyncUserState::USER_SIGNED_IN_SYNC_ON_WITH_SESSIONS;
 }
 
 // Update consumer tabs.

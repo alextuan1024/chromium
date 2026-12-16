@@ -31,7 +31,9 @@
 #include "chrome/browser/extensions/menu_manager.h"
 #include "chrome/browser/extensions/menu_manager_factory.h"
 #include "chrome/browser/extensions/test_extension_environment.h"
+#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/indigo/indigo_metrics.h"
 #include "chrome/browser/indigo/indigo_page_action_controller.h"
 #include "chrome/browser/navigation_predictor/navigation_predictor_keyed_service.h"
@@ -46,10 +48,10 @@
 #include "chrome/browser/reading_list/reading_list_model_factory.h"
 #include "chrome/browser/renderer_context_menu/render_view_context_menu_test_util.h"
 #include "chrome/browser/search_engines/template_url_service_factory.h"
-#include "chrome/browser/sharing_hub/sharing_hub_features.h"
 #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/translate/chrome_translate_client.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
 #include "chrome/browser/ui/chrome_pages.h"
@@ -126,6 +128,7 @@
 #include "content/public/test/web_contents_tester.h"
 #include "extensions/browser/extension_prefs.h"
 #include "extensions/browser/test_extension_prefs.h"
+#include "extensions/buildflags/buildflags.h"
 #include "extensions/common/url_pattern.h"
 #include "media/base/media_switches.h"
 #include "net/base/url_util.h"
@@ -145,11 +148,11 @@
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/ash/policy/dlp/dlp_policy_constants.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_rules_manager_impl.h"
+#include "chrome/browser/ash/policy/dlp/test/dlp_rules_manager_test_utils.h"
 #include "chrome/browser/ash/profiles/profile_helper.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_policy_constants.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_impl.h"
-#include "chrome/browser/chromeos/policy/dlp/test/dlp_rules_manager_test_utils.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile_manager.h"
 #include "components/account_id/account_id.h"
@@ -920,6 +923,21 @@ TEST_F(RenderViewContextMenuPrefsTest, LoadBrokenImage) {
   ASSERT_TRUE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_LOAD_IMAGE));
 }
 
+// "Open video in new tab" must be disabled when the media URL is invalid, e.g.
+// a data: URL too long to be sent over Mojo.
+TEST_F(RenderViewContextMenuPrefsTest, OpenVideoInNewTabInvalidSrcUrl) {
+  content::ContextMenuParams params = CreateParams(MenuItem::VIDEO);
+  params.media_flags |= blink::ContextMenuData::kMediaCanSave;
+  auto menu = std::make_unique<TestRenderViewContextMenu>(
+      *web_contents()->GetPrimaryMainFrame(), params);
+  EXPECT_TRUE(menu->IsCommandIdEnabled(IDC_CONTENT_CONTEXT_OPENAVNEWTAB));
+
+  params.src_url = GURL();
+  menu = std::make_unique<TestRenderViewContextMenu>(
+      *web_contents()->GetPrimaryMainFrame(), params);
+  EXPECT_FALSE(menu->IsCommandIdEnabled(IDC_CONTENT_CONTEXT_OPENAVNEWTAB));
+}
+
 TEST_F(RenderViewContextMenuPrefsTest,
        ContextMenuMenuSimplificationVideoOrderDisabled) {
   base::test::ScopedFeatureList features;
@@ -1055,6 +1073,44 @@ TEST_F(RenderViewContextMenuPrefsTest, OpenLinkNavigationInitiatorSet) {
   EXPECT_EQ(delegate.last_navigation_params()->initiator_origin->GetURL(),
             params.page_url.DeprecatedGetOriginAsURL());
 }
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+TEST_F(RenderViewContextMenuPrefsTest,
+       PdfProcessSanitizesExtensionInitiatorOrigin) {
+  TestNavigationDelegate delegate;
+  web_contents()->SetDelegate(&delegate);
+  content::RenderFrameHost& main_frame = *web_contents()->GetPrimaryMainFrame();
+  static_cast<content::MockRenderProcessHost*>(main_frame.GetProcess())
+      ->SetIsPdf(true);
+
+  const url::Origin ext_opaque_origin =
+      url::Origin::Create(
+          GURL("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/test.pdf"))
+          .DeriveNewOpaqueOrigin();
+  content::ContextMenuParams params = CreateParams(MenuItem::LINK);
+  params.unfiltered_link_url = params.link_url;
+  params.frame_origin = ext_opaque_origin;
+  auto menu = std::make_unique<TestRenderViewContextMenu>(main_frame, params);
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB, 0);
+  ASSERT_TRUE(delegate.last_navigation_params());
+  ASSERT_TRUE(delegate.last_navigation_params()->initiator_origin.has_value());
+  EXPECT_TRUE(delegate.last_navigation_params()->initiator_origin->opaque());
+  EXPECT_FALSE(delegate.last_navigation_params()
+                   ->initiator_origin->GetTupleOrPrecursorTupleIfOpaque()
+                   .IsValid());
+
+  // Non-extension origins in a PDF process must keep their origin/precursor.
+  const url::Origin https_opaque_origin =
+      url::Origin::Create(GURL("https://example.com/doc.pdf"))
+          .DeriveNewOpaqueOrigin();
+  params.frame_origin = https_opaque_origin;
+  menu = std::make_unique<TestRenderViewContextMenu>(main_frame, params);
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB, 0);
+  ASSERT_TRUE(delegate.last_navigation_params());
+  EXPECT_EQ(delegate.last_navigation_params()->initiator_origin,
+            https_opaque_origin);
+}
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 TEST_F(RenderViewContextMenuPrefsTest,
        SearchWebForNewTabAppendsSourceParameter) {
@@ -1308,8 +1364,7 @@ TEST_F(RenderViewContextMenuHideSuggestionsTest, HideSuggestions) {
 // Verify that the Lens Image Search menu item is disabled on non-image content
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchNonImage) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -1326,8 +1381,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchNonImage) {
 // Browser is NULL (b/266624865).
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchNoBrowser) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1344,8 +1398,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchNoBrowser) {
 // Verify that the Lens Image Search menu item is enabled on image content
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchEnabled) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1362,8 +1415,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchEnabled) {
 // Verify that the Lens Image Search menu item has an icon in fallback case
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchFallbackHasIcon) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone,
-                             lens::features::kShowContextualTasksMenuIcon},
+  features.InitWithFeatures({lens::features::kShowContextualTasksMenuIcon},
                             {lens::features::kLensOverlay});
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
@@ -1384,10 +1436,9 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchFallbackHasIcon) {
 // Verify that the Lens Video Search menu item has an icon in fallback case
 TEST_F(RenderViewContextMenuPrefsTest, LensVideoSearchFallbackHasIcon) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures(
-      {lens::features::kLensStandalone, media::kContextMenuSearchForVideoFrame,
-       lens::features::kShowContextualTasksMenuIcon},
-      {lens::features::kLensOverlay});
+  features.InitWithFeatures({media::kContextMenuSearchForVideoFrame,
+                             lens::features::kShowContextualTasksMenuIcon},
+                            {lens::features::kLensOverlay});
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::VIDEO);
@@ -1408,9 +1459,8 @@ TEST_F(RenderViewContextMenuPrefsTest, LensVideoSearchFallbackHasIcon) {
 TEST_F(RenderViewContextMenuPrefsTest,
        LensImageSearchFallbackNoIconWhenFlagDisabled) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay,
-                             lens::features::kShowContextualTasksMenuIcon});
+  features.InitWithFeatures({}, {lens::features::kLensOverlay,
+                                 lens::features::kShowContextualTasksMenuIcon});
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1431,10 +1481,9 @@ TEST_F(RenderViewContextMenuPrefsTest,
 // Verify that the Lens Image Search menu item has an icon in overlay case
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchOverlayHasIcon) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures(
-      {lens::features::kLensStandalone, lens::features::kLensOverlay,
-       lens::features::kShowContextualTasksMenuIcon},
-      {});
+  features.InitWithFeatures({lens::features::kLensOverlay,
+                             lens::features::kShowContextualTasksMenuIcon},
+                            {});
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1465,9 +1514,8 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchOverlayHasIcon) {
 TEST_F(RenderViewContextMenuPrefsTest,
        LensImageSearchOverlayNoIconWhenFlagDisabled) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures(
-      {lens::features::kLensStandalone, lens::features::kLensOverlay},
-      {lens::features::kShowContextualTasksMenuIcon});
+  features.InitWithFeatures({lens::features::kLensOverlay},
+                            {lens::features::kShowContextualTasksMenuIcon});
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1496,8 +1544,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 // Apps
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchForProgressiveWebApp) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1590,8 +1637,8 @@ TEST_F(RenderViewContextMenuPrefsTest, GlicShareImageEligibility) {
   }
 
   {
-    // Case 3: Helper returns eligible -> visible with "Ask Gemini" label,
-    // preceding image search by default.
+    // Case 3: Helper returns eligible -> visible with
+    // "Ask Gemini about this image" label, preceding image search by default.
     EXPECT_CALL(*mock_helper, IsPageContextEligible())
         .WillRepeatedly(testing::Return(
             optimization_guide::PageContextEligibilityStatus::kEligible));
@@ -1605,9 +1652,9 @@ TEST_F(RenderViewContextMenuPrefsTest, GlicShareImageEligibility) {
     auto glic_index =
         menu.GetMenuModelAndItemIndex(IDC_CONTENT_CONTEXT_GLICSHAREIMAGE);
     ASSERT_TRUE(glic_index.has_value());
-    EXPECT_EQ(
-        glic_index->first->GetLabelAt(glic_index->second),
-        l10n_util::GetStringUTF16(IDS_GLIC_BUTTON_ENTRYPOINT_ASK_GEMINI_LABEL));
+    EXPECT_EQ(glic_index->first->GetLabelAt(glic_index->second),
+              l10n_util::GetStringUTF16(
+                  IDS_GLIC_CONTEXT_MENU_ASK_GEMINI_ABOUT_IMAGE));
     auto search_index =
         menu.GetMenuModelAndItemIndex(IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE);
     ASSERT_TRUE(search_index.has_value());
@@ -1864,8 +1911,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 // default search engines that support image search.
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchEnabledFor3pDse) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.bing.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1883,8 +1929,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchEnabledFor3pDse) {
 // default search engines that do not support image search.
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchDisabledFor3pDse) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.yahoo.com",
                                        /*supports_image_search=*/false);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1899,12 +1944,10 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchDisabledFor3pDse) {
 }
 
 #if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
-// Verify that the Lens Region Search menu item is displayed when the feature
-// is enabled.
+// Verify that the Lens Region Search menu item is displayed.
 TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearch) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -1918,8 +1961,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearch) {
 
 TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchPdfEnabled) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::RenderFrameHost* render_frame_host =
@@ -1941,8 +1983,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchPdfEnabled) {
 TEST_F(RenderViewContextMenuPrefsTest,
        LensRegionSearchEnterprisePoicyDisabled) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   // Set enterprise policy to false.
@@ -1960,8 +2001,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 // clicks on an image.
 TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchDisabledOnImage) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -1979,8 +2019,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchDisabledOnImage) {
 // browser.
 TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchPdfDisabledNoBrowser) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::RenderFrameHost* render_frame_host =
@@ -2002,8 +2041,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchPdfDisabledNoBrowser) {
 TEST_F(RenderViewContextMenuPrefsTest,
        LensRegionSearchNonGoogleDefaultSearchEngineSupportsImageSearch) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.search.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2021,8 +2059,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 TEST_F(RenderViewContextMenuPrefsTest,
        LensRegionSearchDefaultSearchEngineDoesNotSupportImageSearch) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.search.com",
                                        /*supports_image_search=*/false);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2039,8 +2076,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 // Chrome UI Scheme.
 TEST_F(RenderViewContextMenuPrefsTest, LensRegionSearchChromeUIScheme) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2088,8 +2124,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
        LensImageSearchIssuesGoogleLensPreconnect) {
   BeginPreresolveListening();
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -2115,8 +2150,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
        LensRegionSearchIssuesGoogleLensPreconnect) {
   BeginPreresolveListening();
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2139,8 +2173,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 
 TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchIssuesProcessPrewarming) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
@@ -2165,8 +2198,7 @@ TEST_F(RenderViewContextMenuPrefsTest, LensImageSearchIssuesProcessPrewarming) {
 TEST_F(RenderViewContextMenuPrefsTest,
        LensRegionSearchIssuesProcessPrewarming) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2200,33 +2232,6 @@ TEST_F(RenderViewContextMenuPrefsTest,
                                  params);
   menu.SetBrowser(GetBrowser());
   menu.Init();
-
-  ASSERT_EQ(initial_num_processes, mock_rph_factory().GetProcesses()->size());
-}
-
-TEST_F(RenderViewContextMenuPrefsTest,
-       LensPrewarmingFlagDisablesProcessPrewarming) {
-  base::test::ScopedFeatureList features;
-  features.InitWithFeaturesAndParameters(
-      {{lens::features::kLensStandalone,
-        {{"lens-issue-process-prewarming", "false"}}}},
-      {lens::features::kLensOverlay});
-  SetUserSelectedDefaultSearchProvider("https://www.google.com",
-                                       /*supports_image_search=*/true);
-  content::ContextMenuParams params = CreateParams(MenuItem::IMAGE);
-  params.has_image_contents = true;
-
-  unsigned int initial_num_processes =
-      mock_rph_factory().GetProcesses()->size();
-
-  TestRenderViewContextMenu menu(*web_contents()->GetPrimaryMainFrame(),
-                                 params);
-  menu.SetBrowser(GetBrowser());
-  menu.Init();
-
-  std::optional<std::pair<ui::MenuModel*, size_t>> model_and_index =
-      menu.GetMenuModelAndItemIndex(IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE);
-  ASSERT_TRUE(model_and_index);
 
   ASSERT_EQ(initial_num_processes, mock_rph_factory().GetProcesses()->size());
 }
@@ -2328,8 +2333,7 @@ TEST_F(RenderViewContextMenuPrefsTest,
 TEST_F(RenderViewContextMenuPrefsTest,
        MAYBE_LensRegionSearchProgressiveWebApp) {
   base::test::ScopedFeatureList features;
-  features.InitWithFeatures({lens::features::kLensStandalone},
-                            {lens::features::kLensOverlay});
+  features.InitAndDisableFeature(lens::features::kLensOverlay);
   SetUserSelectedDefaultSearchProvider("https://www.google.com",
                                        /*supports_image_search=*/true);
   content::ContextMenuParams params = CreateParams(MenuItem::PAGE);
@@ -2637,6 +2641,28 @@ TEST_P(RenderViewContextMenuReadAnythingTest, MAYBE_AppendPageItems) {
     // Read anything is after translate.
     EXPECT_EQ(model.GetItemCount() - 1, read_anything_index.value());
   }
+}
+
+TEST_P(RenderViewContextMenuReadAnythingTest,
+       ReadAnythingItemSetsCujElementId) {
+  content::ContextMenuParams menu_params = CreateParams(MenuItem::PAGE);
+  TestRenderViewContextMenu menu(*web_contents()->GetPrimaryMainFrame(),
+                                 menu_params);
+  ASSERT_TRUE(GetBrowser());
+  menu.SetBrowser(GetBrowser());
+  menu.Init();
+
+  const ui::MenuModel& model = menu.menu_model();
+  std::optional<size_t> read_anything_index;
+  for (size_t i = 0; i < model.GetItemCount(); ++i) {
+    if (model.GetCommandIdAt(i) == IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE) {
+      read_anything_index = i;
+      break;
+    }
+  }
+  ASSERT_TRUE(read_anything_index.has_value());
+  EXPECT_EQ(kReadAnythingEntryPointContextMenuElementId,
+            model.GetElementIdentifierAt(*read_anything_index));
 }
 
 TEST_P(RenderViewContextMenuReadAnythingTest, GlicNotPresentInReadingMode) {
@@ -3302,17 +3328,13 @@ TEST_F(RenderViewContextMenuSendTabToSelfPageTest,
   EXPECT_FALSE(menu->menu_model().GetIconAt(index.value()).IsEmpty());
 }
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 class RenderViewContextMenuSendTabToSelfPageSigninPromosTest
     : public RenderViewContextMenuSendTabToSelfPageTest {
  public:
   RenderViewContextMenuSendTabToSelfPageSigninPromosTest() {
-    feature_list_.InitWithFeatures(
-        {send_tab_to_self::kSendTabToSelfSubmenuSigninPromos,
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-         switches::kCrossDeviceSigninFromDesktopFollowup
-#endif
-        },
-        {});
+    feature_list_.InitAndEnableFeature(
+        switches::kCrossDeviceSigninFromDesktopFollowup);
   }
 
  private:
@@ -3320,7 +3342,7 @@ class RenderViewContextMenuSendTabToSelfPageSigninPromosTest
 };
 
 // Tests that Send Tab to Self is displayed as a submenu for `kOfferSignIn` when
-// `kSendTabToSelfSubmenuSigninPromos` is enabled.
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
        SubmenuPresentWhenOfferSignIn) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3333,7 +3355,7 @@ TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
 }
 
 // Tests that Send Tab to Self is displayed as a submenu for `kOfferReauth` when
-// `kSendTabToSelfSubmenuSigninPromos` is enabled.
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
        SubmenuPresentWhenOfferReauth) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3345,10 +3367,9 @@ TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
             menu->menu_model().GetTypeAt(index.value()));
 }
 
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 // Tests that Send Tab to Self is displayed as a submenu for
-// `kInformNoTargetDevice` when both `kSendTabToSelfSubmenuSigninPromos` and
-// `switches::kCrossDeviceSigninFromDesktopFollowup` are enabled.
+// `kInformNoTargetDevice` when
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
        SubmenuPresentWhenInformNoTargetDevice) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3359,7 +3380,7 @@ TEST_F(RenderViewContextMenuSendTabToSelfPageSigninPromosTest,
   EXPECT_EQ(ui::MenuModel::TYPE_SUBMENU,
             menu->menu_model().GetTypeAt(index.value()));
 }
-#endif
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 
 // Tests that Send Tab to Self is displayed as a submenu when target devices are
 // available.
@@ -3479,17 +3500,14 @@ TEST_F(RenderViewContextMenuSendTabToSelfLinkTest,
             menu->menu_model().GetTypeAt(index.value()));
 }
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 class RenderViewContextMenuSendTabToSelfLinkSigninPromosTest
     : public RenderViewContextMenuSendTabToSelfLinkTest {
  public:
   RenderViewContextMenuSendTabToSelfLinkSigninPromosTest() {
     feature_list_.InitWithFeatures(
         {send_tab_to_self::kSendTabToSelfEnhancedDesktopUIv2,
-         send_tab_to_self::kSendTabToSelfSubmenuSigninPromos,
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-         switches::kCrossDeviceSigninFromDesktopFollowup
-#endif
-        },
+         switches::kCrossDeviceSigninFromDesktopFollowup},
         {});
   }
 
@@ -3499,7 +3517,7 @@ class RenderViewContextMenuSendTabToSelfLinkSigninPromosTest
 
 // Tests that when right-clicking a hyperlink for `kOfferSignIn`, the Send Tab
 // to Self item is appended as a submenu when
-// `kSendTabToSelfSubmenuSigninPromos` is enabled.
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
        SubmenuPresentForLinkWhenOfferSignIn) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3513,7 +3531,7 @@ TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
 
 // Tests that when right-clicking a hyperlink for `kOfferReauth`, the Send Tab
 // to Self item is appended as a submenu when
-// `kSendTabToSelfSubmenuSigninPromos` is enabled.
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
        SubmenuPresentForLinkWhenOfferReauth) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3525,11 +3543,9 @@ TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
             menu->menu_model().GetTypeAt(index.value()));
 }
 
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 // Tests that when right-clicking a hyperlink for `kInformNoTargetDevice`, the
-// Send Tab to Self item is appended as a submenu when both
-// `kSendTabToSelfSubmenuSigninPromos` and
-// `switches::kCrossDeviceSigninFromDesktopFollowup` are enabled.
+// Send Tab to Self item is appended as a submenu when
+// `switches::kCrossDeviceSigninFromDesktopFollowup` is enabled.
 TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
        SubmenuPresentForLinkWhenInformNoTargetDevice) {
   std::unique_ptr<TestRenderViewContextMenu> menu =
@@ -3540,7 +3556,7 @@ TEST_F(RenderViewContextMenuSendTabToSelfLinkSigninPromosTest,
   EXPECT_EQ(ui::MenuModel::TYPE_SUBMENU,
             menu->menu_model().GetTypeAt(index.value()));
 }
-#endif
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 
 // Tests that right-clicking a hyperlink does NOT append the Send Tab to Self
 // item at all when `kSendTabToSelfEnhancedDesktopUIv2` is disabled.
@@ -3766,10 +3782,8 @@ class RenderViewContextMenuOrderTest : public RenderViewContextMenuPrefsTest {
         /*enabled_features=*/{features::kGlic, features::kGlicContextMenu,
                               lens::features::kLensOverlay,
                               media::kContextMenuSearchForVideoFrame},
-        /*disabled_features=*/{lens::features::kLensStandalone,
-                               features::kMenuSimplification,
-                               features::kReadAnythingImprovedUi,
-                               sharing_hub::kDesktopScreenshots});
+        /*disabled_features=*/{features::kMenuSimplification,
+                               features::kReadAnythingImprovedUi});
   }
 
   void SetUp() override {
@@ -3839,15 +3853,18 @@ TEST_F(RenderViewContextMenuOrderTest, PageMenu_Order) {
   params.page_url = GURL("https://www.example.com/");
   std::unique_ptr<TestRenderViewContextMenu> menu = CreateAndInitMenu(params);
 
-  EXPECT_THAT(
-      GetMenuItemsAndSeparators(menu->menu_model()),
-      testing::ElementsAre(
-          IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId,
-          IDC_CONTENT_CONTEXT_GLIC, kSeparatorId, IDC_SAVE_PAGE, IDC_PRINT,
-          IDC_ROUTE_MEDIA, IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
-          kSeparatorId, IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, kSeparatorId,
-          IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
-          IDC_CONTENT_CONTEXT_INSPECTELEMENT));
+  EXPECT_THAT(GetMenuItemsAndSeparators(menu->menu_model()),
+              testing::ElementsAre(
+                  IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId,
+                  IDC_CONTENT_CONTEXT_GLIC, kSeparatorId, IDC_SAVE_PAGE,
+                  IDC_PRINT, IDC_ROUTE_MEDIA,
+#if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
+                  IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH,
+#endif
+                  IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE, kSeparatorId,
+                  IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, kSeparatorId,
+                  IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
+                  IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
 TEST_F(RenderViewContextMenuOrderTest, SubframeMenu_Order) {
@@ -3860,8 +3877,12 @@ TEST_F(RenderViewContextMenuOrderTest, SubframeMenu_Order) {
       testing::ElementsAre(
           IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId,
           IDC_CONTENT_CONTEXT_GLIC, kSeparatorId, IDC_SAVE_PAGE, IDC_PRINT,
-          IDC_ROUTE_MEDIA, IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
-          kSeparatorId, IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, kSeparatorId,
+          IDC_ROUTE_MEDIA,
+#if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
+          IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH,
+#endif
+          IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE, kSeparatorId,
+          IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, kSeparatorId,
           IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
           IDC_CONTENT_CONTEXT_VIEWFRAMESOURCE, IDC_CONTENT_CONTEXT_RELOADFRAME,
           IDC_CONTENT_CONTEXT_INSPECTELEMENT));
@@ -4210,7 +4231,7 @@ TEST_F(RenderViewContextMenuOrderTest, ImageMenu_LoadedImageOrder) {
           IDC_CONTENT_CONTEXT_OPENIMAGENEWTAB, IDC_CONTENT_CONTEXT_SAVEIMAGEAS,
           IDC_CONTENT_CONTEXT_COPYIMAGE, IDC_CONTENT_CONTEXT_COPYIMAGELOCATION,
           IDC_CONTENT_CONTEXT_GENERATE_QR_CODE,
-          IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE, kSeparatorId,
+          IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE, kSeparatorId,
           IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
@@ -4248,7 +4269,7 @@ TEST_F(RenderViewContextMenuOrderTest, LinkedImageMenu_Order) {
           IDC_CONTENT_CONTEXT_COPYLINKLOCATION, kSeparatorId,
           IDC_CONTENT_CONTEXT_OPENIMAGENEWTAB, IDC_CONTENT_CONTEXT_SAVEIMAGEAS,
           IDC_CONTENT_CONTEXT_COPYIMAGE, IDC_CONTENT_CONTEXT_COPYIMAGELOCATION,
-          IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE, kSeparatorId,
+          IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE, kSeparatorId,
           IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
@@ -4339,10 +4360,14 @@ TEST_F(RenderViewContextMenuSimplifiedOrderTest, PageMenu_Order) {
       GetMenuItemsAndSeparators(menu->menu_model()),
       testing::ElementsAre(
           IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId, IDC_SAVE_PAGE,
-          IDC_PRINT, kSeparatorId, IDC_CONTENT_CONTEXT_GLIC, kSeparatorId,
-          IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE, IDC_ROUTE_MEDIA,
-          IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, IDC_CONTENT_CONTEXT_TRANSLATE,
-          kSeparatorId, IDC_VIEW_SOURCE, IDC_CONTENT_CONTEXT_INSPECTELEMENT));
+          IDC_PRINT, kSeparatorId, IDC_CONTENT_CONTEXT_GLIC,
+#if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
+          IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH,
+#endif
+          kSeparatorId, IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
+          IDC_ROUTE_MEDIA, IDC_CONTENT_CONTEXT_GENERATE_QR_CODE,
+          IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
+          IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
 TEST_F(RenderViewContextMenuSimplifiedOrderTest,
@@ -4362,11 +4387,14 @@ TEST_F(RenderViewContextMenuSimplifiedOrderTest,
       GetMenuItemsAndSeparators(menu->menu_model()),
       testing::ElementsAre(
           IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId,
-          IDC_CONTENT_CONTEXT_GLIC, kSeparatorId, IDC_SAVE_PAGE, IDC_PRINT,
-          kSeparatorId, IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
-          IDC_ROUTE_MEDIA, IDC_CONTENT_CONTEXT_GENERATE_QR_CODE,
-          IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
-          IDC_CONTENT_CONTEXT_INSPECTELEMENT));
+          IDC_CONTENT_CONTEXT_GLIC,
+#if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
+          IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH,
+#endif
+          kSeparatorId, IDC_SAVE_PAGE, IDC_PRINT, kSeparatorId,
+          IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE, IDC_ROUTE_MEDIA,
+          IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, IDC_CONTENT_CONTEXT_TRANSLATE,
+          kSeparatorId, IDC_VIEW_SOURCE, IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
 TEST_F(RenderViewContextMenuSimplifiedOrderTest, SubframeMenu_Order) {
@@ -4378,11 +4406,15 @@ TEST_F(RenderViewContextMenuSimplifiedOrderTest, SubframeMenu_Order) {
       GetMenuItemsAndSeparators(menu->menu_model()),
       testing::ElementsAre(
           IDC_BACK, IDC_FORWARD, IDC_RELOAD, kSeparatorId, IDC_SAVE_PAGE,
-          IDC_PRINT, kSeparatorId, IDC_CONTENT_CONTEXT_GLIC, kSeparatorId,
-          IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE, IDC_ROUTE_MEDIA,
-          IDC_CONTENT_CONTEXT_GENERATE_QR_CODE, IDC_CONTENT_CONTEXT_TRANSLATE,
-          kSeparatorId, IDC_VIEW_SOURCE, IDC_CONTENT_CONTEXT_VIEWFRAMESOURCE,
-          IDC_CONTENT_CONTEXT_RELOADFRAME, IDC_CONTENT_CONTEXT_INSPECTELEMENT));
+          IDC_PRINT, kSeparatorId, IDC_CONTENT_CONTEXT_GLIC,
+#if BUILDFLAG(ENABLE_LENS_DESKTOP_GOOGLE_BRANDED_FEATURES)
+          IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH,
+#endif
+          kSeparatorId, IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE,
+          IDC_ROUTE_MEDIA, IDC_CONTENT_CONTEXT_GENERATE_QR_CODE,
+          IDC_CONTENT_CONTEXT_TRANSLATE, kSeparatorId, IDC_VIEW_SOURCE,
+          IDC_CONTENT_CONTEXT_VIEWFRAMESOURCE, IDC_CONTENT_CONTEXT_RELOADFRAME,
+          IDC_CONTENT_CONTEXT_INSPECTELEMENT));
 }
 
 TEST_F(RenderViewContextMenuSimplifiedOrderTest, LinkMenu_Order) {

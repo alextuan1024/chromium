@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "base/check_deref.h"
 #include "base/memory/values_equivalent.h"
 #include "base/no_destructor.h"
 #include "cc/input/scroll_snap_data.h"
@@ -308,6 +309,14 @@ LayoutUnit FileUploadControlIntrinsicInlineSize(const HTMLInputElement& input,
 LayoutUnit SliderIntrinsicInlineSize(const LayoutBox& box) {
   constexpr int kDefaultTrackLength = 129;
   return LayoutUnit(kDefaultTrackLength * box.Style().EffectiveZoom());
+}
+
+LogicalSize SwitchIntrinsicSize(const LayoutBox& box) {
+  constexpr int kDefaultInlineSize = 40;
+  constexpr int kDefaultBlockSize = 20;
+  const float zoom = box.Style().EffectiveZoom();
+  return LogicalSize(LayoutUnit(kDefaultInlineSize * zoom),
+                     LayoutUnit(kDefaultBlockSize * zoom));
 }
 
 LogicalSize ThemePartIntrinsicSize(const LayoutBox& box,
@@ -634,8 +643,6 @@ void LayoutBox::StyleWillChange(StyleDifference diff,
         MarkContainerChainForLayout();
       }
     }
-    style_change_context.did_prevent_spanner_descendants =
-        IsInsideMulticol() && ShouldPreventColumnSpannerDescendants();
   }
 
   LayoutBoxModelObject::StyleWillChange(diff, old_style, new_style,
@@ -705,12 +712,17 @@ void LayoutBox::StyleDidChange(StyleDifference diff,
       }
     }
 
-    // When box-shadow changes while border-shape is active, force a paint
-    // property update to ensure the InnerBorderShapeClip overflow hierarchy is
-    // re-evaluated consistently with the visual overflow recomputation.
-    if (!base::ValuesEquivalent(old_style->BoxShadow(),
-                                new_style.BoxShadow()) &&
-        (new_style.HasBorderShape() || old_style->HasBorderShape())) {
+    // When box-shadow or visual overflow (e.g. border-shape stroke thickness
+    // from border-style/border-width changes) changes while border-shape is
+    // active, force a paint property update to ensure the InnerBorderShapeClip
+    // overflow hierarchy is re-evaluated consistently with the visual overflow
+    // recomputation.
+    if ((new_style.HasBorderShape() || old_style->HasBorderShape()) &&
+        (diff.needs_recompute_visual_overflow ||
+         (RuntimeEnabledFeatures::BorderShapeRenderingAdjustmentsEnabled() &&
+          diff.border_shape_changed) ||
+         !base::ValuesEquivalent(old_style->BoxShadow(),
+                                 new_style.BoxShadow()))) {
       SetNeedsPaintPropertyUpdate();
     }
 
@@ -723,19 +735,6 @@ void LayoutBox::StyleDidChange(StyleDifference diff,
         new_style.BackgroundLayers().Clip() !=
             old_style->BackgroundLayers().Clip()) {
       SetNeedsPaintPropertyUpdate();
-    }
-
-    bool should_prevent_now =
-        IsInsideMulticol() && ShouldPreventColumnSpannerDescendants();
-    if (style_change_context.did_prevent_spanner_descendants !=
-        should_prevent_now) {
-      // Certain styles (transforms, formatting context roots, etc.) prevent
-      // column spanners inside. If such styles have now been set, we need to
-      // turn now-invalid spanners into regular block-level elements that
-      // participate in the fragmentation context. If such styles have now been
-      // removed, we need to turn regular block-level elements into now-valid
-      // spanners. See https://drafts.csswg.org/css-multicol-1/#spanning-columns
-      MarkColumnSpannerCandidatesForLayoutIfNeeded();
     }
 
     // When a fixed-position element changes between top-relative and
@@ -773,6 +772,13 @@ void LayoutBox::StyleDidChange(StyleDifference diff,
   }
 
   if (diff.NeedsFullLayout()) {
+    // Absolute/fixed changes update style in place. SetNeedsLayout() returns
+    // early if already dirty and jumps to ContainingBox(), skipping boxes
+    // between relayout boundaries, so we need to invalidate the parent chain.
+    if (Parent() && new_style.HasOutOfFlowPosition() &&
+        old_style->GetPosition() != new_style.GetPosition()) {
+      MarkParentForSpannerOrOutOfFlowPositionedChange();
+    }
     if (IsValidColumnSpannerInTree(*old_style) !=
         IsValidColumnSpannerInTree(new_style)) {
       MarkParentForSpannerOrOutOfFlowPositionedChange();
@@ -1142,7 +1148,7 @@ void LayoutBox::UpdateAfterLayout() {
       using ClampScope = PaintLayerScrollableArea::DelayScrollOffsetClampScope;
       if (GetFrameView()->IsAutoSizeModeEnabled() &&
           RuntimeEnabledFeatures::AutoSizeUsesScrollWidthForOverflowEnabled() &&
-          ClampScope::ClampingIsDelayed()) {
+          ClampScope::ClampingIsDelayed(CHECK_DEREF(scrollable_area))) {
         ClampScope::SetNeedsClamp(scrollable_area);
       } else {
         scrollable_area->ClampScrollOffsetAfterOverflowChange();
@@ -1278,6 +1284,9 @@ LayoutUnit LayoutBox::DefaultIntrinsicContentInlineSize() const {
       return ThemePartIntrinsicSize(*this, WebThemeEngine::kPartCheckbox)
           .inline_size;
     }
+    if (effective_appearance == AppearanceValue::kSwitch) {
+      return SwitchIntrinsicSize(*this).inline_size;
+    }
     if (effective_appearance == AppearanceValue::kRadio) {
       return ThemePartIntrinsicSize(*this, WebThemeEngine::kPartRadio)
           .inline_size;
@@ -1302,6 +1311,9 @@ LayoutUnit LayoutBox::DefaultIntrinsicContentBlockSize(
   if (effective_appearance == AppearanceValue::kCheckbox) {
     return ThemePartIntrinsicSize(*this, WebThemeEngine::kPartCheckbox)
         .block_size;
+  }
+  if (effective_appearance == AppearanceValue::kSwitch) {
+    return SwitchIntrinsicSize(*this).block_size;
   }
   if (effective_appearance == AppearanceValue::kRadio) {
     return ThemePartIntrinsicSize(*this, WebThemeEngine::kPartRadio).block_size;
@@ -2781,7 +2793,7 @@ bool LayoutBox::IsValidColumnSpannerInTree(const ComputedStyle& style) const {
   // This looks like a spanner, but if we're inside something unbreakable or
   // something that establishes a new formatting context, it's not to be treated
   // as one.
-  return DoesAncestryAllowColumnSpanner(style);
+  return DoesAncestryAllowColumnSpanner();
 }
 
 bool LayoutBox::IsSelfValidColumnSpanner(const ComputedStyle& style) const {
@@ -2801,86 +2813,6 @@ bool LayoutBox::IsSelfValidColumnSpanner(const ComputedStyle& style) const {
   }
 
   return true;
-}
-
-bool LayoutBox::DoesAncestryAllowColumnSpanner(
-    const ComputedStyle& style) const {
-  NOT_DESTROYED();
-  DCHECK(IsInsideMulticol());
-  for (const LayoutBox* ancestor = Parent()->EnclosingBox(); ancestor;
-       ancestor = ancestor->ContainingBox()) {
-    if (ancestor->IsMulticolContainer()) {
-      return true;
-    }
-    if (ancestor->ShouldPreventColumnSpannerDescendants()) {
-      return false;
-    }
-  }
-  return false;
-}
-
-bool LayoutBox::ShouldPreventColumnSpannerDescendants() const {
-  NOT_DESTROYED();
-
-  if (IsSelfValidColumnSpanner()) {
-    // No spanners inside spanners in the same multicol context.
-    return true;
-  }
-
-  const auto* block_flow = DynamicTo<LayoutBlockFlow>(this);
-  if (!block_flow) {
-    // Needs to be in a block-flow container, and not e.g. a table.
-    return true;
-  }
-
-  // Make sure that there's nothing about this ancestor that prevents `this`
-  // from becoming a column spanner. We require the ancestor to participate in
-  // the block formatting context established by the multicol container
-  // (i.e. that there are no formatting contexts in-between). Transforms are
-  // also forbidden, since they insist on being in the containing block chain
-  // for everything inside, which will easily conflict with a spanners's need to
-  // have the multicol container as its direct containing block.
-  if (block_flow->IsMonolithic() || block_flow->CreatesNewFormattingContext() ||
-      block_flow->CanContainFixedPositionObjects()) {
-    return true;
-  }
-  DCHECK(!IsColumnSpanAll());
-  return false;
-}
-
-void LayoutBox::MarkColumnSpannerCandidatesForLayoutIfNeeded() {
-  NOT_DESTROYED();
-
-  // This function examines relevant descendants, and its ancestry, but not
-  // itself. It assumes that it has just changed whether it allows spanners
-  // inside or not.
-  DCHECK(IsInsideMulticol());
-
-  if (IsMulticolContainer() || IsSelfValidColumnSpanner()) {
-    return;
-  }
-
-  // First check if we really are inside multicol, and that nothing on the way
-  // prevents descendants from becoming spanners.
-  if (!DoesAncestryAllowColumnSpanner()) {
-    return;
-  }
-
-  // Look for spanner descendants, and mark them for layout.
-  for (LayoutObject* descendant = NextInPreOrder(this); descendant;) {
-    if (auto* box = DynamicTo<LayoutBox>(descendant)) {
-      if (box->IsSelfValidColumnSpanner()) {
-        box->MarkParentForSpannerOrOutOfFlowPositionedChange();
-        descendant = descendant->NextInPreOrderAfterChildren(this);
-        continue;
-      }
-      if (box->ShouldPreventColumnSpannerDescendants()) {
-        descendant = descendant->NextInPreOrderAfterChildren(this);
-        continue;
-      }
-    }
-    descendant = descendant->NextInPreOrder(this);
-  }
 }
 
 void LayoutBox::RemovePositionedObjects(LayoutObject* stay_within) {

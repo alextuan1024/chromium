@@ -21,9 +21,11 @@
 #include "cc/animation/animation_host.h"
 #include "cc/base/features.h"
 #include "cc/base/math_util.h"
+#include "cc/base/simple_enclosed_region.h"
 #include "cc/layers/append_quads_context.h"
 #include "cc/layers/append_quads_data.h"
 #include "cc/layers/picture_layer.h"
+#include "cc/paint/deferred_value_map.h"
 #include "cc/paint/draw_image.h"
 #include "cc/test/fake_content_layer_client.h"
 #include "cc/test/fake_impl_task_runner_provider.h"
@@ -42,7 +44,9 @@
 #include "cc/tiles/tiling_set_raster_queue_all.h"
 #include "cc/tiles/tiling_set_raster_queue_required.h"
 #include "cc/trees/layer_tree_impl.h"
+#include "cc/trees/occlusion.h"
 #include "components/viz/common/quads/draw_quad.h"
+#include "components/viz/common/quads/picture_draw_quad.h"
 #include "components/viz/common/quads/tile_draw_quad.h"
 #include "components/viz/test/begin_frame_args_test.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -1363,13 +1367,68 @@ TEST_F(LegacySWPictureLayerImplTest, ResourcelessPartialRecording) {
   gfx::Rect quad_visible = gfx::IntersectRects(scaled_visible, scaled_recorded);
 
   ASSERT_EQ(1U, render_pass->quad_list.size());
-  EXPECT_EQ(viz::DrawQuad::Material::kPictureContent,
+  ASSERT_EQ(viz::DrawQuad::Material::kPictureContent,
             render_pass->quad_list.front()->material);
-  const viz::DrawQuad* quad = render_pass->quad_list.front();
+  const viz::PictureDrawQuad* quad =
+      viz::PictureDrawQuad::MaterialCast(render_pass->quad_list.front());
   EXPECT_EQ(quad_visible, quad->rect);
   EXPECT_TRUE(quad->shared_quad_state->are_contents_opaque);
   EXPECT_EQ(quad_visible, quad->visible_rect);
+  EXPECT_EQ(quad_visible, quad->content_rect);
+  EXPECT_EQ(gfx::RectF(gfx::SizeF(quad_visible.size())), quad->tex_coord_rect);
   EXPECT_FALSE(quad->needs_blending);
+}
+
+TEST_F(LegacySWPictureLayerImplTest,
+       ResourcelessPartialRecordingSmallerThanVisibleRect) {
+  auto render_pass = viz::CompositorRenderPass::Create();
+
+  constexpr gfx::Size kLayerBounds(700, 650);
+  constexpr float kDeviceScaleFactor = 2.0f;
+  SetInitialDeviceScaleFactor(kDeviceScaleFactor);
+
+  constexpr gfx::Rect kRecordedViewport(20, 30, 40, 50);
+  scoped_refptr<FakeRasterSource> active_raster_source =
+      FakeRasterSource::CreatePartiallyFilled(kLayerBounds, kRecordedViewport);
+
+  SetupPendingTree(active_raster_source);
+  ActivateTree();
+
+  constexpr gfx::Rect kVisibleRect(10, 15, 200, 300);
+  active_layer()->draw_properties().visible_layer_rect = kVisibleRect;
+  // Occlude the left strip up to x=60 (covering the left quarter of
+  // scaled_recorded_bounds (40, 60, 80, 100)) to verify content_rect and
+  // tex_coord_rect match geometry_rect (quad->rect), not
+  // visible_quad_layer_rect or visible_geometry_rect.
+  active_layer()->draw_properties().occlusion_in_content_space = Occlusion(
+      gfx::Transform(), SimpleEnclosedRegion(gfx::Rect(0, 0, 60, 1000)),
+      SimpleEnclosedRegion());
+
+  AppendQuadsData data;
+  active_layer()->WillDraw(DRAW_MODE_RESOURCELESS_SOFTWARE, nullptr);
+  active_layer()->AppendQuads(
+      AppendQuadsContext{DRAW_MODE_RESOURCELESS_SOFTWARE, {}, false},
+      render_pass.get(), &data);
+  active_layer()->DidDraw(nullptr);
+
+  const gfx::Rect scaled_visible =
+      gfx::ScaleToEnclosingRect(kVisibleRect, kDeviceScaleFactor);
+  const gfx::Rect scaled_recorded =
+      gfx::ScaleToEnclosingRect(kRecordedViewport, kDeviceScaleFactor);
+  const gfx::Rect expected_geometry =
+      gfx::IntersectRects(scaled_visible, scaled_recorded);
+  constexpr gfx::Rect kExpectedVisible(60, 60, 60, 100);
+
+  ASSERT_EQ(1u, render_pass->quad_list.size());
+  ASSERT_EQ(viz::DrawQuad::Material::kPictureContent,
+            render_pass->quad_list.front()->material);
+  const viz::PictureDrawQuad* quad =
+      viz::PictureDrawQuad::MaterialCast(render_pass->quad_list.front());
+  EXPECT_EQ(expected_geometry, quad->rect);
+  EXPECT_EQ(kExpectedVisible, quad->visible_rect);
+  EXPECT_EQ(expected_geometry, quad->content_rect);
+  EXPECT_EQ(gfx::RectF(gfx::SizeF(expected_geometry.size())),
+            quad->tex_coord_rect);
 }
 
 TEST_F(LegacySWPictureLayerImplTest, ResourcelessRecordingNotVisible) {
@@ -2508,6 +2567,109 @@ TEST_F(PictureLayerImplTest, InvalidateRegionForImagesSetsNeedsPushProperties) {
   // Activate and verify that the flag is pushed to the active layer.
   ActivateTree();
   EXPECT_TRUE(active_layer()->has_non_animated_image_update_rect());
+}
+
+DeferredPropertyKey DeferredColorKey(uint64_t element_id) {
+  return {ElementId(element_id), DeferredPropertyType::kBackgroundColor};
+}
+
+// Records a layer with a plain background and a deferred color at `key_rect`.
+scoped_refptr<FakeRasterSource> CreateDeferredColorRasterSource(
+    const gfx::Size& layer_size,
+    DeferredPropertyKey key,
+    const gfx::Rect& key_rect) {
+  FakeRecordingSource recording(layer_size);
+  recording.add_draw_rect(gfx::Rect(layer_size));
+
+  // Paint the deferred color only inside `key_rect`.
+  PaintFlags flags;
+  flags.setPaintColor({SkColors::kBlack, key});
+  recording.add_draw_rect_with_flags(key_rect, flags);
+
+  recording.Rerecord();
+  return FakeRasterSource::CreateFromRecordingSource(recording);
+}
+
+TEST_F(PictureLayerImplTest,
+       InvalidateDeferredValuesInvalidatesOverlappingTile) {
+  const DeferredPropertyKey key = DeferredColorKey(1);
+  const gfx::Rect left_tile_rect(10, 20, 30, 40);
+
+  // Two 100x100 tiles side by side: only (0, 0) overlaps `left_tile_rect`.
+  auto raster_source =
+      CreateDeferredColorRasterSource(gfx::Size(200, 100), key, left_tile_rect);
+  SetupTreesWithFixedTileSize(raster_source, raster_source, gfx::Size(100, 100),
+                              Region());
+
+  // Pending starts with no tiles of its own (it shares active's tiles).
+  ASSERT_EQ(nullptr, pending_layer()->HighResTiling()->TileAt(0, 0));
+
+  // Invalidating creates a new pending tile only for (0, 0).
+  EXPECT_TRUE(pending_layer()->InvalidateDeferredValues({key}));
+  EXPECT_EQ(Region(left_tile_rect), pending_layer()->invalidation());
+  EXPECT_NE(nullptr, pending_layer()->HighResTiling()->TileAt(0, 0));
+  EXPECT_EQ(nullptr, pending_layer()->HighResTiling()->TileAt(1, 0));
+  EXPECT_TRUE(active_layer()->invalidation().IsEmpty());
+
+  // Activation pushes the invalidation to the active layer.
+  ActivateTree();
+  EXPECT_EQ(Region(left_tile_rect), active_layer()->invalidation());
+}
+
+TEST_F(PictureLayerImplTest, InvalidateDeferredValuesIgnoresUnpaintedKey) {
+  const DeferredPropertyKey painted_key = DeferredColorKey(1);
+  const DeferredPropertyKey unpainted_key = DeferredColorKey(2);
+
+  auto raster_source = CreateDeferredColorRasterSource(
+      gfx::Size(100, 100), painted_key, gfx::Rect(10, 20, 30, 40));
+  SetupTrees(raster_source, raster_source);
+  pending_layer()->ResetChangeTracking();
+
+  // Invalidating a key not painted in this layer is a no-op.
+  EXPECT_FALSE(pending_layer()->InvalidateDeferredValues({unpainted_key}));
+  EXPECT_TRUE(pending_layer()->invalidation().IsEmpty());
+  EXPECT_FALSE(pending_layer()->needs_push_properties());
+}
+
+TEST_F(PictureLayerImplTest,
+       InvalidateDeferredValuesMarksNonAnimatedImageDamage) {
+  const DeferredPropertyKey key = DeferredColorKey(1);
+  const gfx::Rect painted_rect(10, 20, 30, 40);
+
+  auto raster_source =
+      CreateDeferredColorRasterSource(gfx::Size(100, 100), key, painted_rect);
+  SetupTrees(raster_source, raster_source);
+  pending_layer()->ResetChangeTracking();
+
+  // Invalidating marks non-animated-image damage and requests a property push.
+  EXPECT_TRUE(pending_layer()->InvalidateDeferredValues({key}));
+  EXPECT_EQ(painted_rect, pending_layer()->update_rect());
+  EXPECT_TRUE(pending_layer()->needs_push_properties());
+  EXPECT_TRUE(
+      pending_layer()->GetChangeFlag(LayerImpl::kChangedGeneralProperty));
+  EXPECT_TRUE(pending_layer()->has_non_animated_image_update_rect());
+
+  // Activation copies the damage flag to the active layer.
+  ActivateTree();
+  EXPECT_TRUE(active_layer()->has_non_animated_image_update_rect());
+}
+
+TEST_F(PictureLayerImplTest, GetRasterInducingValuesFiltersToPaintedKeys) {
+  const DeferredPropertyKey painted_key = DeferredColorKey(1);
+  const DeferredPropertyKey unpainted_key = DeferredColorKey(2);
+
+  auto raster_source = CreateDeferredColorRasterSource(
+      gfx::Size(100, 100), painted_key, gfx::Rect(10, 20, 30, 40));
+  SetupPendingTree(raster_source);
+  ActivateTree();
+
+  host_impl()->active_tree()->SetDeferredValues(DeferredValueMap(
+      {{painted_key, SkColors::kBlue}, {unpainted_key, SkColors::kRed}}));
+
+  // Only the key painted in this layer is included.
+  RasterInducingValues values = active_layer()->GetRasterInducingValues();
+  EXPECT_EQ(DeferredValueMap({{painted_key, SkColors::kBlue}}),
+            values.compositor_animated_values);
 }
 
 TEST_F(PictureLayerImplTest, OnlyHighResTilingWithGpuRasterization) {

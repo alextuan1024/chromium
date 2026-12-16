@@ -25,6 +25,7 @@
 #include "ui/views/view.h"
 
 class BrowserView;
+class ContentsSeparator;
 class ContentsWebView;
 class CustomFloatingCorner;
 class MultiContentsBackgroundView;
@@ -175,8 +176,8 @@ class MultiContentsView
   // views::View:
   void OnThemeChanged() override;
 
-  const std::vector<raw_ptr<ContentsContainerView, DanglingUntriaged>>&
-  contents_container_views() const {
+  const std::vector<raw_ptr<ContentsContainerView>>& contents_container_views()
+      const {
     return contents_container_views_;
   }
 
@@ -184,6 +185,10 @@ class MultiContentsView
 
   bool IsDragAndDropEnabled() const;
   void OnDragAndDropPrefStateChange();
+
+  // Cancels any pending drop target timers and immediately hides the drop
+  // target view.
+  void ResetDropTarget();
 
   void SetShouldShowTopSeparator(bool should_show);
   void SetSplitViewInsets(const gfx::Insets& insets);
@@ -226,12 +231,14 @@ class MultiContentsView
                            LeadingSeparatorLayout);
   FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest,
                            TrailingSeparatorLayout);
+  FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest,
+                           TopSeparatorLayerUsage);
 
   // Encapsulates the views required to draw a separator around contents.
   struct ContentsSeparators {
     void Reset();
 
-    raw_ptr<views::View> top_separator = nullptr;
+    raw_ptr<ContentsSeparator> top_separator = nullptr;
     raw_ptr<views::View> leading_separator = nullptr;
     raw_ptr<views::View> trailing_separator = nullptr;
     raw_ptr<CustomFloatingCorner> corner_separator = nullptr;
@@ -247,6 +254,10 @@ class MultiContentsView
   views::ProposedLayout CalculateProposedLayout(
       const views::SizeBounds& size_bounds) const override;
   void BeforeApplyLayout(const views::ProposedLayout& layout) override;
+
+  // Puts the top separator on its own layer only while `background_view_` is
+  // also visible in `layout`, so that it stays above the background's layer.
+  void UpdateTopSeparatorLayer(const views::ProposedLayout& layout);
 
   // Adds the drop target layout to the given list and return the remaining
   // available space after the layout.
@@ -294,8 +305,7 @@ class MultiContentsView
 
   // Holds ContentsContainerViews, when not in a split view the second
   // ContentsContainerView is not visible.
-  std::vector<raw_ptr<ContentsContainerView, DanglingUntriaged>>
-      contents_container_views_;
+  std::vector<raw_ptr<ContentsContainerView>> contents_container_views_;
 
   ContentsSeparators contents_separators_;
 

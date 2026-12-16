@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,7 +89,7 @@ bool WordMatchesURLContent(
     const std::vector<std::u16string>& terms_prefixed_by_http_or_https,
     const GURL& url) {
   size_t prefix_length =
-      url.GetScheme().length() + strlen(url::kStandardSchemeSeparator);
+      url.scheme().length() + strlen(url::kStandardSchemeSeparator);
   DCHECK_GE(url.spec().length(), prefix_length);
   const std::u16string formatted_url = url_formatter::FormatUrl(
       url, url_formatter::kFormatUrlOmitNothing, base::UnescapeRule::NORMAL,
@@ -551,12 +552,15 @@ const gfx::VectorIcon& AutocompleteMatch::GetVectorIcon(
   if (suggest_template.has_value() && suggest_template->has_type_icon()) {
     // Update this assertion and the switch below whenever values are added.
     static_assert(omnibox::SuggestTemplateInfo::IconType_MAX ==
-                  omnibox::SuggestTemplateInfo::PROMPT_SUGGESTION);
+                  omnibox::SuggestTemplateInfo::SCHEDULE_AUTO);
     switch (suggest_template->type_icon()) {
       case omnibox::SuggestTemplateInfo::ICON_TYPE_UNSPECIFIED:
         // When not specified, fall back on regular match icon logic below.
         break;
       case omnibox::SuggestTemplateInfo::HISTORY:
+      // `SCHEDULE_AUTO` (a history clock with a spark) is only shown on
+      // mobile, so desktop uses the history icon.
+      case omnibox::SuggestTemplateInfo::SCHEDULE_AUTO:
         return features::IsRoundedIconsEnabled()
                    ? vector_icons::kHistoryIcon
                    : vector_icons::kHistoryChromeRefreshOldIcon;
@@ -759,6 +763,11 @@ const gfx::VectorIcon& AutocompleteMatch::GetVectorIcon(
                  ? omnibox::kPublicIcon
                  : omnibox::kPageChromeRefreshOldIcon;
 
+    case Type::kFeaturedAgentExtensionSearch:
+      return features::IsRoundedIconsEnabled()
+                 ? omnibox::kPublicIcon
+                 : omnibox::kPageChromeRefreshOldIcon;
+
     default:
       return features::IsRoundedIconsEnabled()
                  ? omnibox::kPublicIcon
@@ -782,28 +791,12 @@ bool AutocompleteMatch::MoreRelevant(const AutocompleteMatch& match1,
 bool AutocompleteMatch::BetterDuplicate(const AutocompleteMatch& match1,
                                         const AutocompleteMatch& match2) {
   if (kIsDesktop) {
-    // Prefer featured Enterprise site search matches.
-    if (match1.type ==
-            omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch &&
-        match2.type !=
-            omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch) {
-      return true;
-    }
-    if (match1.type !=
-            omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch &&
-        match2.type ==
-            omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch) {
-      return false;
-    }
-
-    // Prefer starter pack matches.
-    if (match1.type == omnibox::AutocompleteMatchType::kStarterPack &&
-        match2.type != omnibox::AutocompleteMatchType::kStarterPack) {
-      return true;
-    }
-    if (match1.type != omnibox::AutocompleteMatchType::kStarterPack &&
-        match2.type == omnibox::AutocompleteMatchType::kStarterPack) {
-      return false;
+    // Prefer featured search matches in priority order.
+    for (Type preferred : {Type::kFeaturedEnterpriseSearch, Type::kStarterPack,
+                           Type::kFeaturedAgentExtensionSearch}) {
+      if ((match1.type == preferred) != (match2.type == preferred)) {
+        return match1.type == preferred;
+      }
     }
   }
 
@@ -939,7 +932,7 @@ void AutocompleteMatch::AddLastClassificationIfNecessary(
 }
 
 // static
-std::u16string AutocompleteMatch::SanitizeString(const std::u16string& text) {
+std::u16string AutocompleteMatch::SanitizeString(std::u16string_view text) {
   return AutocompleteInput::SanitizeString(text);
 }
 
@@ -949,8 +942,14 @@ bool AutocompleteMatch::IsFeaturedEnterpriseSearchType(Type type) {
 }
 
 // static
+bool AutocompleteMatch::IsFeaturedAgentExtensionSearchType(Type type) {
+  return type == omnibox::AutocompleteMatchType::kFeaturedAgentExtensionSearch;
+}
+
+// static
 bool AutocompleteMatch::IsFeaturedSearchType(Type type) {
-  return IsStarterPackType(type) || IsFeaturedEnterpriseSearchType(type);
+  return IsStarterPackType(type) || IsFeaturedEnterpriseSearchType(type) ||
+         IsFeaturedAgentExtensionSearchType(type);
 }
 
 // static
@@ -1042,7 +1041,7 @@ omnibox::GroupId AutocompleteMatch::GetDefaultGroupId(Type type) {
   // TODO(b/309458788): Create a separate group for Featured Enterprise search.
   //                    In the meantime, reusing the same group as starter pack
   //                    is OK, since they are shown together anyway.
-  if (IsStarterPackType(type) || IsFeaturedEnterpriseSearchType(type)) {
+  if (IsFeaturedSearchType(type)) {
     return omnibox::GROUP_STARTER_PACK;
   }
 
@@ -1068,7 +1067,7 @@ omnibox::GroupId AutocompleteMatch::GetDefaultGroupId(Type type) {
 TemplateURL* AutocompleteMatch::GetTemplateURLWithKeyword(
     TemplateURLService* template_url_service,
     const std::u16string& keyword,
-    const std::string& host) {
+    std::string_view host) {
   return const_cast<TemplateURL*>(GetTemplateURLWithKeyword(
       static_cast<const TemplateURLService*>(template_url_service), keyword,
       host));
@@ -1078,7 +1077,7 @@ TemplateURL* AutocompleteMatch::GetTemplateURLWithKeyword(
 const TemplateURL* AutocompleteMatch::GetTemplateURLWithKeyword(
     const TemplateURLService* template_url_service,
     const std::u16string& keyword,
-    const std::string& host) {
+    std::string_view host) {
   if (template_url_service == nullptr)
     return nullptr;
   const TemplateURL* template_url =
@@ -1114,13 +1113,13 @@ GURL AutocompleteMatch::GURLToStrippedGURL(
   // from history that differ only by some obscure query param from each other
   // or from the search/keyword provider matches.
   const TemplateURL* template_url = GetTemplateURLWithKeyword(
-      template_url_service, keyword, stripped_destination_url.GetHost());
+      template_url_service, keyword, stripped_destination_url.host());
   if (template_url && template_url->SupportsReplacement(
                           template_url_service->search_terms_data())) {
     using CacheKey = std::tuple<const TemplateURL*, GURL, bool>;
     static base::NoDestructor<base::LRUCache<CacheKey, GURL>> template_cache(
         30);
-    const CacheKey cache_key = {template_url, url, keep_search_intent_params};
+    CacheKey cache_key = {template_url, url, keep_search_intent_params};
     const auto& cached = template_cache->Get(cache_key);
     if (cached != template_cache->end()) {
       stripped_destination_url = cached->second;
@@ -1131,7 +1130,7 @@ GURL AutocompleteMatch::GURLToStrippedGURL(
                    keep_search_intent_params,
                    /*normalize_search_terms=*/false,
                    &stripped_destination_url)) {
-      template_cache->Put(cache_key, stripped_destination_url);
+      template_cache->Put(std::move(cache_key), stripped_destination_url);
       search_terms_location = template_url->url_ref().GetSearchTermKeyLocation(
           template_url_service->search_terms_data());
     }
@@ -1147,9 +1146,9 @@ GURL AutocompleteMatch::GURLToStrippedGURL(
   // Remove the www. prefix from the host.
   static const char prefix[] = "www.";
   static const size_t prefix_len = std::size(prefix) - 1;
-  std::string host = stripped_destination_url.GetHost();
+  std::string_view host = stripped_destination_url.host();
   if (host.compare(0, prefix_len, prefix) == 0 && host.length() > prefix_len) {
-    replacements.SetHostStr(std::string_view(host).substr(prefix_len));
+    replacements.SetHostStr(host.substr(prefix_len));
     needs_replacement = true;
   }
 
@@ -1247,7 +1246,8 @@ void AutocompleteMatch::LogSearchEngineUsed(
       match.destination_url.is_valid()
           ? search_engine_utils::GetEngineType(match.destination_url)
           : SEARCH_ENGINE_OTHER;
-  // Check for search engines types not present in prepopulated_engines.json.
+  // Check for search engines types not present in
+  // third_party/search_engines_data/resources/definitions/prepopulated_engines.json.
   // TODO(https://issues.chromium.org/405167888): Remove this check once it is
   // no longer necessary to track these additional search engine types.
   if (search_engine_type == SEARCH_ENGINE_OTHER) {
@@ -1373,15 +1373,24 @@ bool AutocompleteMatch::HasInstantKeyword(
   }
   const TemplateURL* turl =
       GetTemplateURLWithKeyword(template_url_service, associated_keyword, "");
-  return turl && (turl->starter_pack_id() !=
-                      template_url_starter_pack_data::StarterPackId::kNone ||
-                  turl->featured_by_policy());
+  return turl &&
+         (turl->starter_pack_id() !=
+              template_url_starter_pack_data::StarterPackId::kNone ||
+          turl->featured_by_policy() ||
+          (type ==
+               omnibox::AutocompleteMatchType::kFeaturedAgentExtensionSearch &&
+           turl->type() == TemplateURL::OMNIBOX_API_EXTENSION &&
+           base::FeatureList::IsEnabled(
+               omnibox::kFeaturedAgentExtensionSearch) &&
+           associated_keyword == keyword && destination_url.is_valid() &&
+           destination_url == GURL(turl->url())));
 }
 
 bool AutocompleteMatch::ShouldHideBasedOnStarterPack(
     const TemplateURLService* template_url_service) const {
-  return StarterPackId(template_url_service) ==
-         template_url_starter_pack_data::StarterPackId::kGemini;
+  return from_keyword &&
+         StarterPackId(template_url_service) ==
+             template_url_starter_pack_data::StarterPackId::kGemini;
 }
 
 void AutocompleteMatch::GetKeywordUiState(
@@ -1427,9 +1436,6 @@ std::u16string AutocompleteMatch::GetKeywordPlaceholder(
   if (!template_url) {
     return std::u16string();
   }
-  if (template_url->CreatedByEnterpriseSearchAggregatorPolicy()) {
-    return l10n_util::GetStringUTF16(IDS_OMNIBOX_GEMINI_SCOPE_PLACEHOLDER_TEXT);
-  }
   int message_id;
   switch (template_url->starter_pack_id()) {
     case template_url_starter_pack_data::StarterPackId::kBookmarks:
@@ -1441,9 +1447,6 @@ std::u16string AutocompleteMatch::GetKeywordPlaceholder(
     case template_url_starter_pack_data::StarterPackId::kTabs:
       message_id = IDS_OMNIBOX_TABS_SCOPE_PLACEHOLDER_TEXT;
       break;
-    case template_url_starter_pack_data::StarterPackId::kGemini:
-      message_id = IDS_OMNIBOX_GEMINI_SCOPE_PLACEHOLDER_TEXT;
-      break;
     case template_url_starter_pack_data::StarterPackId::kPage:
       message_id = IDS_OMNIBOX_PAGE_SCOPE_PLACEHOLDER_TEXT;
       break;
@@ -1451,6 +1454,10 @@ std::u16string AutocompleteMatch::GetKeywordPlaceholder(
       message_id = IDS_OMNIBOX_AI_MODE_SCOPE_PLACEHOLDER_TEXT;
       break;
     default:
+      if (template_url->is_ask_type()) {
+        message_id = IDS_OMNIBOX_GEMINI_SCOPE_PLACEHOLDER_TEXT;
+        break;
+      }
       return std::u16string();
   }
   return l10n_util::GetStringUTF16(message_id);
@@ -1469,9 +1476,6 @@ const TemplateURL* AutocompleteMatch::GetTemplateURL(
 
 template_url_starter_pack_data::StarterPackId AutocompleteMatch::StarterPackId(
     const TemplateURLService* template_url_service) const {
-  if (!from_keyword) {
-    return template_url_starter_pack_data::StarterPackId::kNone;
-  }
   const TemplateURL* turl = GetTemplateURL(template_url_service);
   return turl ? turl->starter_pack_id()
               : template_url_starter_pack_data::StarterPackId::kNone;
@@ -1482,9 +1486,9 @@ GURL AutocompleteMatch::ImageUrl() const {
 }
 
 void AutocompleteMatch::RecordAdditionalInfo(const std::string& property,
-                                             const std::string& value) {
+                                             std::string value) {
   DCHECK(!property.empty());
-  additional_info[property] = value;
+  additional_info[property] = std::move(value);
 }
 
 void AutocompleteMatch::RecordAdditionalInfo(const std::string& property,
@@ -1637,6 +1641,8 @@ AutocompleteMatch::GetOmniboxEventResultType(int action_index) const {
       return OmniboxEventProto::Suggestion::HISTORY_EMBEDDINGS;
     case omnibox::AutocompleteMatchType::kFeaturedEnterpriseSearch:
       return OmniboxEventProto::Suggestion::FEATURED_ENTERPRISE_SEARCH;
+    case omnibox::AutocompleteMatchType::kFeaturedAgentExtensionSearch:
+      return OmniboxEventProto::Suggestion::FEATURED_AGENT_EXTENSION_SEARCH;
     case omnibox::AutocompleteMatchType::kNullResultMessage:
       return OmniboxEventProto::Suggestion::NULL_RESULT_MESSAGE;
     case omnibox::AutocompleteMatchType::kHistoryEmbeddingsAnswer:
@@ -1696,7 +1702,7 @@ int AutocompleteMatch::GetSortingOrder() const {
     return 0;
   }
 
-  if (IsStarterPackType(type)) {
+  if (IsStarterPackType(type) || IsFeaturedAgentExtensionSearchType(type)) {
     return 1;
   }
 
@@ -1891,7 +1897,8 @@ bool AutocompleteMatch::IsSearchAimSuggestion() const {
   return GetSuggestTemplateUdm(suggest_template) == "50";
 }
 
-std::string AutocompleteMatch::GetSuggestTemplateBehaviorKey() const {
+std::string AutocompleteMatch::GetSuggestTemplateBehaviorKey(
+    bool ignore_aim_udm) const {
   if (!suggest_template) {
     return std::string();
   }
@@ -1899,8 +1906,8 @@ std::string AutocompleteMatch::GetSuggestTemplateBehaviorKey() const {
   // The search mode, e.g. AI Mode for udm=50. Other search parameters, e.g.
   // an entity's, don't change what the click does, so they're left out and an
   // entity still dedupes with a plain search for the same query.
-  if (std::string_view udm = GetSuggestTemplateUdm(suggest_template);
-      !udm.empty()) {
+  std::string_view udm = GetSuggestTemplateUdm(suggest_template);
+  if (!udm.empty() && (!ignore_aim_udm || udm != "50")) {
     base::StrAppend(&key, {"udm=", udm, ";"});
   }
   if (!suggest_template->has_fusebox_action()) {
@@ -2189,13 +2196,16 @@ void AutocompleteMatch::MergeScoringSignals(const AutocompleteMatch& other) {
   // Records the ACMatch type of the duplicate match when two or more matches
   // with different ml scoring signals are merged.
   const char kACMatchPropertyScoringSignalsMerged[] = "Scoring signals merged";
-  RecordAdditionalInfo(
-      kACMatchPropertyScoringSignalsMerged,
-      base::StrCat(
-          {GetAdditionalInfoForDebugging(kACMatchPropertyScoringSignalsMerged),
-           omnibox::AutocompleteMatchTypeToString(other.type), ", ",
-           other.GetAdditionalInfoForDebugging(
-               kACMatchPropertyScoringSignalsMerged)}));
+  // Append in place rather than copying the existing values. `other` must not
+  // be `this`, since the appended piece would alias the destination string.
+  DCHECK_NE(this, &other);
+  const auto other_merged =
+      other.additional_info.find(kACMatchPropertyScoringSignalsMerged);
+  base::StrAppend(&additional_info[kACMatchPropertyScoringSignalsMerged],
+                  {omnibox::AutocompleteMatchTypeToString(other.type), ", ",
+                   other_merged != other.additional_info.end()
+                       ? std::string_view(other_merged->second)
+                       : std::string_view()});
 
   if (!scoring_signals.has_value()) {
     scoring_signals = std::make_optional<ScoringSignals>();
@@ -2473,12 +2483,9 @@ bool AutocompleteMatch::TryRichAutocompletion(
     return false;
   }
 
-  const std::u16string secondary_text_lower{
-      base::i18n::ToLower(secondary_text)};
-
   // Try matching the prefix of `secondary_text`.
   if (input.text().size() >= params.autocomplete_titles_min_char &&
-      base::StartsWith(secondary_text_lower, input_text_lower,
+      base::StartsWith(base::i18n::ToLower(secondary_text), input_text_lower,
                        base::CompareCase::SENSITIVE)) {
     rich_autocompletion_triggered = RichAutocompletionType::kTitlePrefix;
     additional_text = primary_text;
@@ -2549,7 +2556,8 @@ AutocompleteMatch AutocompleteMatch::CreateActionMatch(
 
 #if DCHECK_IS_ON()
 void AutocompleteMatch::Validate() const {
-  std::string provider_name = provider ? provider->GetName() : "None";
+  const std::string_view provider_name =
+      provider ? provider->GetName() : "None";
   ValidateClassifications(contents, contents_class, provider_name);
   ValidateClassifications(description, description_class, provider_name);
   ValidateClassifications(description_for_shortcuts,
@@ -2561,37 +2569,37 @@ void AutocompleteMatch::Validate() const {
 void AutocompleteMatch::ValidateClassifications(
     const std::u16string& text,
     const ACMatchClassifications& classifications,
-    const std::string& provider_name) {
+    std::string_view provider_name) {
 #if DCHECK_IS_ON()
-  std::string debug_string = base::StrCat(
-      {" text: ", base::UTF16ToUTF8(text), ", provider: ", provider_name,
-       ", classifications (offset, style): "});
-  for (const auto& classification : classifications) {
-    base::StrAppend(&debug_string,
-                    {" (", base::NumberToString(classification.offset), ", ",
-                     base::NumberToString(classification.style), ")"});
-  }
+  // Only built when a check below fails; the streamed operands of a passing
+  // DCHECK are never evaluated.
+  const auto debug_string = [&] {
+    std::string result = base::StrCat({" text: ", base::UTF16ToUTF8(text),
+                                       ", provider: ", provider_name,
+                                       ", classifications (offset, style): "});
+    for (const auto& classification : classifications) {
+      base::StrAppend(&result,
+                      {" (", base::NumberToString(classification.offset), ", ",
+                       base::NumberToString(classification.style), ")"});
+    }
+    return result;
+  };
 
   if (text.empty()) {
-    DCHECK(classifications.empty()) << debug_string;
+    DCHECK(classifications.empty()) << debug_string();
     return;
   }
 
   // The classifications should always cover the whole string.
-  DCHECK(!classifications.empty()) << " No classification;" << debug_string;
+  DCHECK(!classifications.empty()) << " No classification;" << debug_string();
   DCHECK_EQ(0U, classifications[0].offset)
-      << " Classification misses beginning;" << debug_string;
-  if (classifications.size() == 1)
-    return;
-
+      << " Classification misses beginning;" << debug_string();
   // The classifications should always be sorted.
-  size_t last_offset = classifications[0].offset;
-  for (auto i(classifications.begin() + 1); i != classifications.end(); ++i) {
-    DCHECK_GT(i->offset, last_offset)
-        << " Unsorted classification;" << debug_string;
-    DCHECK_LT(i->offset, text.length())
-        << " Out of bounds classification;" << debug_string;
-    last_offset = i->offset;
+  for (auto [prev, curr] : std::views::pairwise(classifications)) {
+    DCHECK_GT(curr.offset, prev.offset)
+        << " Unsorted classification;" << debug_string();
+    DCHECK_LT(curr.offset, text.length())
+        << " Out of bounds classification;" << debug_string();
   }
 #endif  // DCHECK_IS_ON()
 }

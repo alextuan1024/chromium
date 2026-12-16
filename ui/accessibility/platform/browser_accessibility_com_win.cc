@@ -69,35 +69,11 @@ void BrowserAccessibilityComWin::Destroy() {
   AXPlatformNodeWin::Destroy();
 }
 
-void BrowserAccessibilityComWin::OnReferenced() {
-  TRACE_EVENT_INSTANT("accessibility", "OnReferenced",
-                      perfetto::Flow::FromPointer(this));
-}
-
-void BrowserAccessibilityComWin::OnDereferenced() {
-  TRACE_EVENT_INSTANT("accessibility", "OnDereferenced",
-                      perfetto::Flow::FromPointer(this));
-}
-
 void BrowserAccessibilityComWin::ResetComputedHypertext() {
   AXPlatformNodeWin::ResetComputedHypertext();
   if (win_attributes_) {
     win_attributes_->offset_to_text_attributes.clear();
   }
-}
-
-//
-// IAccessible2 overrides:
-//
-
-IFACEMETHODIMP BrowserAccessibilityComWin::get_attributes(BSTR* attributes) {
-  // This can be removed once ISimpleDOMNode is migrated
-  return AXPlatformNodeWin::get_attributes(attributes);
-}
-
-IFACEMETHODIMP BrowserAccessibilityComWin::scrollTo(IA2ScrollType scroll_type) {
-  // This can be removed once ISimpleDOMNode is migrated
-  return AXPlatformNodeWin::scrollTo(scroll_type);
 }
 
 //
@@ -278,17 +254,6 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_characterExtents(
   *out_height = character_bounds.height();
 
   return S_OK;
-}
-
-IFACEMETHODIMP BrowserAccessibilityComWin::get_nSelections(LONG* n_selections) {
-  return AXPlatformNodeWin::get_nSelections(n_selections);
-}
-
-IFACEMETHODIMP BrowserAccessibilityComWin::get_selection(LONG selection_index,
-                                                         LONG* start_offset,
-                                                         LONG* end_offset) {
-  return AXPlatformNodeWin::get_selection(selection_index, start_offset,
-                                          end_offset);
 }
 
 IFACEMETHODIMP BrowserAccessibilityComWin::get_text(LONG start_offset,
@@ -529,7 +494,8 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_nHyperlinks(
 
   OnExtendedPropertiesUsed(WinApiType::kMsaa);
 
-  *hyperlink_count = hypertext_.hyperlink_offset_to_index.size();
+  *hyperlink_count =
+      hypertext_ ? hypertext_->hyperlink_offset_to_index.size() : 0;
 
   DCHECK(!IsIframe(GetOwner()->GetRole()) || *hyperlink_count <= 1)
       << "iframes should have 1 hyperlink, unless the child document is "
@@ -546,8 +512,8 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_hyperlink(
   if (IsDestroyed()) {
     return E_FAIL;
   }
-  if (!hyperlink || index < 0 ||
-      index >= static_cast<LONG>(hypertext_.hyperlinks.size())) {
+  if (!hyperlink || index < 0 || !hypertext_ ||
+      index >= static_cast<LONG>(hypertext_->hyperlinks.size())) {
     return E_INVALIDARG;
   }
   OnExtendedPropertiesUsed(WinApiType::kMsaa);
@@ -556,7 +522,7 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_hyperlink(
   DCHECK(!IsIframe(GetOwner()->GetRole()) || index == 0)
       << "An iframe cannot have more than 1 hyperlink";
 
-  int32_t id = hypertext_.hyperlinks[index];
+  int32_t id = hypertext_->hyperlinks[index];
   AXPlatformNode* node = AXPlatformNodeWin::GetFromUniqueId(id);
   if (!node) {
     // TODO(https://crbug.com/id=1164043) Fix illegal hyperlink of iframes.
@@ -568,7 +534,7 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_hyperlink(
     // Sample report for iframe issue: go/crash/93d7fce137a15ef0
     AXTreeManager* manager = GetDelegate()->GetTreeManager();
     LOG(FATAL) << "Hyperlink error:\n index=" << index
-               << " nHyperLinks=" << hypertext_.hyperlinks.size()
+               << " nHyperLinks=" << hypertext_->hyperlinks.size()
                << " hyperlink_id=" << id << "\nparent=" << GetDelegate()->node()
                << "\nframe=" << manager->GetRoot()
                << "\nroot=" << manager->GetRootManager()->GetRoot();
@@ -601,8 +567,12 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_hyperlinkIndex(
 
   OnExtendedPropertiesUsed(WinApiType::kMsaa);
 
-  auto it = hypertext_.hyperlink_offset_to_index.find(char_index);
-  if (it == hypertext_.hyperlink_offset_to_index.end()) {
+  if (!hypertext_) {
+    *hyperlink_index = -1;
+    return S_FALSE;
+  }
+  auto it = hypertext_->hyperlink_offset_to_index.find(char_index);
+  if (it == hypertext_->hyperlink_offset_to_index.end()) {
     *hyperlink_index = -1;
     return S_FALSE;
   }
@@ -1193,7 +1163,9 @@ IFACEMETHODIMP BrowserAccessibilityComWin::get_attributes(USHORT max_attribs,
   if (!attrib_names || !name_space_id || !attrib_values || !num_attribs)
     return E_INVALIDARG;
 
-  AXPlatform::GetInstance().OnHTMLAttributesUsed();
+  if (!IsNativeAdaptedWebContents()) {
+    AXPlatform::GetInstance().OnHTMLAttributesUsed();
+  }
 
 #define ADD_ATTRIBUTE(name, value)                       \
   if (index < max_attribs) {                             \
@@ -1748,14 +1720,17 @@ void BrowserAccessibilityComWin::UpdateStep1ComputeWinAttributes(
     update_state->old_hypertext = std::move(update_state_->old_hypertext);
   } else {
     update_state->old_win_attributes = std::move(win_attributes_);
-    update_state->old_hypertext = std::move(hypertext_);
+    update_state->old_hypertext =
+        hypertext_ ? std::move(*hypertext_) : AXLegacyHypertext();
   }
 
   // Hold a pointer to this node's update state (which the caller of this
   // function shall keep valid) until the end of UpdateStep3FireEvents.
   update_state_ = update_state;
 
-  hypertext_ = AXLegacyHypertext();
+  if (hypertext_) {
+    *hypertext_ = AXLegacyHypertext();
+  }
 
   win_attributes_ = std::make_unique<WinAttributes>();
 
@@ -1895,39 +1870,6 @@ BrowserAccessibilityManager* BrowserAccessibilityComWin::Manager() const {
 BrowserAccessibilityComWin* BrowserAccessibilityComWin::NewReference() {
   AddRef();
   return this;
-}
-
-BrowserAccessibilityComWin* BrowserAccessibilityComWin::GetTargetFromChildID(
-    const VARIANT& var_id) {
-  if (IsDestroyed()) {
-    return nullptr;
-  }
-
-  if (var_id.vt != VT_I4)
-    return nullptr;
-
-  LONG child_id = var_id.lVal;
-  if (child_id == CHILDID_SELF)
-    return this;
-
-  BrowserAccessibilityWin* const owner = GetOwner();
-  if (child_id >= 1 &&
-      child_id <= static_cast<LONG>(owner->PlatformChildCount())) {
-    return ToBrowserAccessibilityComWin(owner->PlatformGetChild(child_id - 1));
-  }
-
-  auto* platform_node = AXPlatformNodeWin::GetFromUniqueId(-child_id);
-  if (!platform_node) {
-    return nullptr;
-  }
-  auto* child = ToBrowserAccessibilityComWin(
-      BrowserAccessibility::FromAXPlatformNodeDelegate(
-          platform_node->GetDelegate()));
-  if (child && child->GetOwner()->IsDescendantOf(owner)) {
-    return child;
-  }
-
-  return nullptr;
 }
 
 HRESULT BrowserAccessibilityComWin::GetStringAttributeAsBstr(

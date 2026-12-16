@@ -544,6 +544,9 @@ SearchPrefetchService::TakePrefetchResponseFromDiskCache(
     const GURL& navigation_url) {
   CHECK(!IsNoVarySearchDiskCacheEnabled() ||
         CacheAliasLoaderDryRunModeEnabled());
+  if (ShouldSuppressPrefetchForUnsupportedMode(navigation_url)) {
+    return {};
+  }
   GURL navigation_url_without_ref(net::SimplifyUrlForRequest(navigation_url));
   auto cache_it = prefetch_cache_.find(navigation_url_without_ref);
   if (cache_it == prefetch_cache_.end()) {
@@ -592,8 +595,10 @@ void SearchPrefetchService::ReportFetchResult(bool error) {
   last_error_time_ticks_ = base::TimeTicks::Now();
 }
 
-void SearchPrefetchService::OnResultChanged(content::WebContents* web_contents,
-                                            const AutocompleteResult& result) {
+void SearchPrefetchService::OnResultChanged(
+    content::WebContents* initiator_web_contents,
+    content::WebContents* target_web_contents,
+    const AutocompleteResult& result) {
   auto* template_url_service =
       TemplateURLServiceFactory::GetForProfile(profile_);
   CHECK(template_url_service, base::NotFatalUntil::M163);
@@ -616,8 +621,11 @@ void SearchPrefetchService::OnResultChanged(content::WebContents* web_contents,
   }
 
   // Do not perform preloading if there is no active tab.
-  if (!web_contents)
+  content::WebContents* web_contents =
+      initiator_web_contents ? initiator_web_contents : target_web_contents;
+  if (!web_contents) {
     return;
+  }
 
   for (const auto& match : result) {
     // Return early if neither prefetch nor prerender are enabled for the match.
@@ -677,7 +685,8 @@ bool SearchPrefetchService::OnNavigationLikely(
     size_t index,
     const AutocompleteMatch& match,
     NavigationPredictor navigation_predictor,
-    content::WebContents* web_contents) {
+    content::WebContents* initiator_web_contents,
+    content::WebContents* target_web_contents) {
   if (!IsSearchNavigationPrefetchEnabled())
     return false;
 
@@ -688,6 +697,8 @@ bool SearchPrefetchService::OnNavigationLikely(
       case NavigationPredictor::kUpOrDownArrowButton:
         return IsUpOrDownArrowPrefetchEnabled();
       case NavigationPredictor::kTouchDown:
+      // `kEnterKeyDown` reuses the touch down prefetch path.
+      case NavigationPredictor::kEnterKeyDown:
         return IsTouchDownPrefetchEnabled();
     }
   };
@@ -696,6 +707,8 @@ bool SearchPrefetchService::OnNavigationLikely(
     return false;
   }
 
+  content::WebContents* web_contents =
+      initiator_web_contents ? initiator_web_contents : target_web_contents;
   if (!web_contents) {
     return false;
   }
@@ -765,6 +778,9 @@ bool SearchPrefetchService::OnNavigationLikely(
           case NavigationPredictor::kUpOrDownArrowButton:
             return chrome_preloading_predictor::kOmniboxSearchPredictor;
           case NavigationPredictor::kTouchDown:
+          // See the comment on `kOmniboxTouchDownPredictor` for why
+          // `kEnterKeyDown` shares it.
+          case NavigationPredictor::kEnterKeyDown:
             return chrome_preloading_predictor::kOmniboxTouchDownPredictor;
         }
       };
@@ -788,6 +804,7 @@ bool SearchPrefetchService::OnNavigationLikely(
     switch (navigation_predictor) {
       case NavigationPredictor::kMouseDown:
       case NavigationPredictor::kTouchDown:
+      case NavigationPredictor::kEnterKeyDown:
         return true;
       case NavigationPredictor::kUpOrDownArrowButton:
         return false;
@@ -1071,14 +1088,6 @@ SearchPrefetchService::RetrieveSearchTermsInMemoryCache(
     return prefetches_.end();
   }
 
-  if (ShouldSuppressPrefetchForUnsupportedMode(
-          tentative_resource_request.url)) {
-    // Never intercept requests to unsupported search mode.
-    // TODO(lingqi): Add a new serving reason for this case.
-    recorder.reason_ = SearchPrefetchServingReason::kNotServedOtherReason;
-    return prefetches_.end();
-  }
-
   // TODO(https://crbug.com/417978876): figure out the reason why search_terms
   // can be empty when `HasCanonicalPreloadingOmniboxSearchURL` returns true.
   if (search_terms.empty()) {
@@ -1091,6 +1100,14 @@ SearchPrefetchService::RetrieveSearchTermsInMemoryCache(
   // reasons.
   if (iter == prefetches_.end()) {
     recorder.reason_ = SearchPrefetchServingReason::kNoPrefetch;
+    return prefetches_.end();
+  }
+
+  if (ShouldSuppressPrefetchForUnsupportedMode(
+          tentative_resource_request.url)) {
+    // Never intercept requests to unsupported search mode.
+    // TODO(lingqi): Add a new serving reason for this case.
+    recorder.reason_ = SearchPrefetchServingReason::kNotServedOtherReason;
     return prefetches_.end();
   }
 

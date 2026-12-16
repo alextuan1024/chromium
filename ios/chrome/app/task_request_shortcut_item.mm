@@ -8,6 +8,8 @@
 
 #import "base/check.h"
 #import "base/debug/dump_without_crashing.h"
+#import "base/functional/bind.h"
+#import "base/functional/callback_helpers.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
@@ -161,9 +163,9 @@ bool IsValidShortcutItem(ShortcutItemType shortcut_item_type) {
   }
 
   SceneState* sceneState = self.sceneState;
-  CHECK(sceneState);
+  CHECK(sceneState, base::NotFatalUntil::M170);
   Browser* browser = sceneState.browserProviderInterface.currentBrowser;
-  CHECK(browser);
+  CHECK(browser, base::NotFatalUntil::M170);
 
   PrefService* prefService = browser->GetProfile()->GetPrefs();
 
@@ -181,7 +183,7 @@ bool IsValidShortcutItem(ShortcutItemType shortcut_item_type) {
       targetMode = ApplicationModeForTabOpening::INCOGNITO;
       break;
     case ShortcutItemType::kVoiceSearch:
-      action = START_VOICE_SEARCH;
+      action = START_VOICE_SEARCH_FROM_EXTERNAL;
       break;
     case ShortcutItemType::kQRScanner:
       action = START_QR_CODE_SCANNER;
@@ -215,19 +217,21 @@ bool IsValidShortcutItem(ShortcutItemType shortcut_item_type) {
 
   id<TabOpening> tabOpener = sceneState.controller;
   __weak id<TabOpening> weakTabOpener = tabOpener;
-  ProceduralBlock completion = ^{
-    ProceduralBlock triggerBlock =
-        [weakTabOpener completionBlockForTriggeringAction:action];
-    if (triggerBlock) {
-      triggerBlock();
-    }
-  };
+  base::OnceClosure completion =
+      base::BindOnce(^{
+        ProceduralBlock triggerBlock =
+            [weakTabOpener completionBlockForTriggeringAction:action];
+        if (triggerBlock) {
+          triggerBlock();
+        }
+      }).Then([self deferExecutionCompletion]);
 
   [tabOpener
       dismissModalsAndMaybeOpenSelectedTabInMode:targetMode
                                withUrlLoadParams:params
                                   dismissOmnibox:(action != FOCUS_OMNIBOX)
-                                      completion:completion];
+                                      completion:base::CallbackToBlock(
+                                                     std::move(completion))];
 
   if (isUnexpectedMode) {
     ShowToastWhenOpenInUnexpectedMode(sceneState, targetMode);

@@ -47,7 +47,7 @@ class ActorLoginCredentialFiller {
       IsTaskInFocus is_task_in_focus,
       FrameFillingStartedCallback frame_filling_started_cb,
       LoginStatusResultOrErrorReply callback);
-  virtual ~ActorLoginCredentialFiller();
+  ~ActorLoginCredentialFiller();
 
   ActorLoginCredentialFiller(const ActorLoginCredentialFiller&) = delete;
   ActorLoginCredentialFiller& operator=(const ActorLoginCredentialFiller&) =
@@ -64,21 +64,20 @@ class ActorLoginCredentialFiller {
   // properly populate the actor login MQLS logs.
   void OnPrimaryPageChanged();
 
- protected:
+ private:
   enum class FieldType { kUsername, kPassword };
 
   // Retrieves the full data of a saved credential for the form managed
   // by `reference_form_manager` corresponding to `credential_`.
-  virtual const password_manager::StoredCredential* GetMatchingStoredCredential(
+  const password_manager::StoredCredential* GetMatchingStoredCredential(
       const password_manager::PasswordFormManager& reference_form_manager);
 
-  virtual bool DoesStoredCredentialBelongToManager(
+  bool DoesStoredCredentialBelongToManager(
       const password_manager::PasswordFormManager* manager,
       const password_manager::StoredCredential& stored_credential);
 
-  virtual bool IsReauthBeforeFillingRequired();
+  bool IsReauthBeforeFillingRequired();
 
- private:
   // Called when the affiliations for `credential_.request_origin` have been
   // retrieved. `results` contains facets affiliated with the
   // `credential_.request_origin`.
@@ -213,11 +212,12 @@ class ActorLoginCredentialFiller {
   IsTaskInFocus is_task_in_focus_;
 
   // Callback invoked once credential filling into target frames starts.
-  // When executed, it notifies `ActorOneTimeTokenFillingService` to observe
-  // navigations across the specified `global_frame_ids`.
-  // This navigation state is subsequently used by `AttemptOtpFillingTool`
-  // to verify whether an OTP field observed later belongs to this same login
-  // flow.
+  // When executed, it notifies `ActorOneTimeTokenFillingService` of the login
+  // form origin and of `global_frame_ids` to observe navigations. Several
+  // frames may be filled, but only one origin is sent; see
+  // `FillAllEligibleFields()` for why that is enough.
+  // This context is subsequently used by `AttemptOtpFillingTool` to verify
+  // whether an OTP field observed later belongs to this same login flow.
   FrameFillingStartedCallback on_frame_filling_started_cb_;
 
   // The callback to call with the result of the login attempt.

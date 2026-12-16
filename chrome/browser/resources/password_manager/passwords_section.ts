@@ -7,7 +7,6 @@ import './password_list_item.js';
 import './dialogs/add_password_dialog.js';
 import './dialogs/auth_timed_out_dialog.js';
 import './notification_cards/notification_card.js';
-import './notification_cards/notification_cards_browser_proxy.js';
 
 import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
 import {getInstance as getAnnouncerInstance} from 'chrome://resources/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
@@ -202,11 +201,14 @@ export class PasswordsSectionElement extends PasswordsSectionElementBase {
     // * group name includes term,
     // * any credential's username within a group includes a term,
     // * any credential within a group includes a term in a domain.
-    return group => group.name.toLowerCase().includes(term) ||
-        group.entries.some(
-            credential => credential.username.toLowerCase().includes(term) ||
+    return group => {
+      return group.name.toLowerCase().includes(term) ||
+          group.entries.some(credential => {
+            return credential.username.toLowerCase().includes(term) ||
                 credential.affiliatedDomains?.some(
-                    domain => domain.name.toLowerCase().includes(term)));
+                    domain => domain.name.toLowerCase().includes(term));
+          });
+    };
   }
 
   private async announceSearchResults_() {

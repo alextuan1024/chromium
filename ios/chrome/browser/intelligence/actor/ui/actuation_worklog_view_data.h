@@ -8,6 +8,7 @@
 #import <UIKit/UIKit.h>
 
 @class ActorFormSuggestion;
+@class IntelligenceHeaderItem;
 
 // Supported layout styles for the actuation worklog item.
 enum class ActuationWorklogItemStyle {
@@ -21,6 +22,10 @@ enum class ActuationWorklogItemStyle {
   // Freeform text-only style (e.g. a question or clarification) spanning the
   // full width, without any timeline decoration (no dot, icon or connector).
   kFreeform,
+  // Labeled timeline row (icon and title) followed by the subtitle as
+  // `kFreeform` text, e.g. a clarification question. Links connectors above
+  // but not below, as they would cross the text.
+  kLabeledFreeform,
 };
 
 // View data object describing a nested accessory card inside an actuation
@@ -113,6 +118,12 @@ enum class ActuationWorklogItemStyle {
 // exposed through `title`.
 + (instancetype)freeformItemWithText:(NSString*)text;
 
+// Creates a labeled timeline row with `title` and `icon`, followed by freeform
+// `text`. `text` is exposed through `subtitle` and must be non-empty.
++ (instancetype)labeledFreeformItemWithTitle:(NSString*)title
+                                        text:(NSString*)text
+                                        icon:(UIImage*)icon;
+
 @end
 
 // View data object describing an actor tool chip in the actuation worklog.
@@ -138,7 +149,8 @@ typedef NS_ENUM(NSInteger, ActuationWorklogDisplayMode) {
   ActuationWorklogDisplayModeMinimized,
   // The header and the current step are visible.
   ActuationWorklogDisplayModeCompact,
-  // The header and the full timeline are visible.
+  // Only the header is visible, as the full worklog is shown inline in Gemini
+  // responses.
   ActuationWorklogDisplayModeExpanded,
 };
 
@@ -150,16 +162,24 @@ enum class ActuationInterventionType {
   kRow,
   // Column of one to three action buttons, without `title` or `subtitle`.
   kColumn,
+  // Text input for the user's answer, without `title`, `subtitle` or `actions`.
+  kInput,
 };
 
 // Identifiers of the actions of an `ActuationInterventionData`.
 enum class InterventionActionIdentifier : NSInteger {
   // Continue the current task.
   kContinue,
+  // Decline the proposed action.
+  kDecline,
   // "Allow this suggestion" action.
   kAllow,
   // "Manually enter" or "Manual sign in" action.
   kManuallyEnter,
+  // "Answer" action, revealing the text input of a clarification.
+  kAnswer,
+  // "Take over task" action, unlocking controlled tabs for user takeover.
+  kTakeOver,
 };
 
 // View data object describing an action of an `ActuationInterventionData`.
@@ -171,11 +191,27 @@ enum class InterventionActionIdentifier : NSInteger {
 // Title of the button triggering the action.
 @property(nonatomic, copy, readonly) NSString* title;
 
-// TODO(crbug.com/573964938): Add an optional `icon` for `columnItem`.
+// Shorter `title` for buttons with less room, e.g. in the minimized header.
+// Defaults to `title`.
+@property(nonatomic, copy, readonly) NSString* shortTitle;
+
+// Optional icon leading `title`, only displayed on primary buttons.
+@property(nonatomic, strong, readonly) UIImage* icon;
 
 // Designated initializer.
 - (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
-                             title:(NSString*)title NS_DESIGNATED_INITIALIZER;
+                             title:(NSString*)title
+                        shortTitle:(NSString*)shortTitle
+                              icon:(UIImage*)icon NS_DESIGNATED_INITIALIZER;
+
+// Convenience initializer for an action without `shortTitle`.
+- (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
+                             title:(NSString*)title
+                              icon:(UIImage*)icon;
+
+// Convenience initializer for an action without icon.
+- (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
+                             title:(NSString*)title;
 
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -193,9 +229,14 @@ enum class InterventionActionIdentifier : NSInteger {
 // Optional subtitle text (used if `type == kCard`).
 @property(nonatomic, copy, readonly) NSString* subtitle;
 
-// Actions of the intervention, in display order. Never empty.
+// Actions of the intervention, in display order. Empty only if
+// `type == kInput`.
 @property(nonatomic, copy, readonly)
     NSArray<ActuationInterventionAction*>* actions;
+
+// Optional placeholder text (used if `type == kInput`). Normalizes empty
+// strings to `nil`, in which case the input uses a default placeholder.
+@property(nonatomic, copy, readonly) NSString* placeholder;
 
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -215,17 +256,18 @@ enum class InterventionActionIdentifier : NSInteger {
 + (instancetype)columnItemWithActions:
     (NSArray<ActuationInterventionAction*>*)actions;
 
+// Creates an intervention with a text input for the user's answer, using the
+// default placeholder.
++ (instancetype)inputItem;
+
+// Creates an intervention with a text input for the user's answer and an
+// optional `placeholder`.
++ (instancetype)inputItemWithPlaceholder:(NSString*)placeholder;
+
 @end
 
-// Action of the header's primary button.
-enum class ActuationHeaderPrimaryAction {
-  // Pauses the running task.
-  kPause,
-  // Stops the task.
-  kStop,
-};
-
-// View data object describing the text displayed in the actuation header.
+// View data object describing the content and primary button displayed in the
+// actuation header.
 @interface ActuationHeaderContent : NSObject
 
 // Main title text.
@@ -234,9 +276,36 @@ enum class ActuationHeaderPrimaryAction {
 // Optional subtitle text displayed below `title`.
 @property(nonatomic, copy, readonly) NSString* subtitle;
 
+// Primary button of the header, if any.
+@property(nonatomic, strong, readonly) IntelligenceHeaderItem* primaryItem;
+
+// Buttons displayed before `primaryItem`, in display order, if any.
+@property(nonatomic, copy, readonly)
+    NSArray<IntelligenceHeaderItem*>* secondaryItems;
+
+// Action of the pending intervention triggered by the intervention action item
+// of `secondaryItems`, if any.
+@property(nonatomic, strong, readonly)
+    ActuationInterventionAction* interventionAction;
+
 // Designated initializer.
 - (instancetype)initWithTitle:(NSString*)title
-                     subtitle:(NSString*)subtitle NS_DESIGNATED_INITIALIZER;
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem
+               secondaryItems:(NSArray<IntelligenceHeaderItem*>*)secondaryItems
+           interventionAction:(ActuationInterventionAction*)interventionAction
+    NS_DESIGNATED_INITIALIZER;
+
+// Convenience initializer without `interventionAction`.
+- (instancetype)initWithTitle:(NSString*)title
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem
+               secondaryItems:(NSArray<IntelligenceHeaderItem*>*)secondaryItems;
+
+// Convenience initializer without `secondaryItems`.
+- (instancetype)initWithTitle:(NSString*)title
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem;
 
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -288,9 +357,9 @@ enum class ActuationHeaderPrimaryAction {
 @property(nonatomic, assign, readonly, getter=isActuationActive)
     BOOL actuationActive;
 
-// Action of the header's primary button.
-@property(nonatomic, assign, readonly)
-    ActuationHeaderPrimaryAction headerPrimaryAction;
+// Whether the task has reached a terminal state (finished, failed, or
+// cancelled) and will not produce further updates.
+@property(nonatomic, assign, readonly, getter=isTerminal) BOOL terminal;
 
 // Header content to display in each display mode.
 @property(nonatomic, strong, readonly)
@@ -304,22 +373,30 @@ enum class ActuationHeaderPrimaryAction {
 
 // Suggestions selectable for `suggestionsEntry`, if any.
 // TODO(crbug.com/584701116): Replace `ActorFormSuggestion` with a UI-layer
-// view data type so this header doesn't depend on `actor/tools/model/`.
+// view data type so this header doesn't depend on `actor/tools/model/`. Also
+// consolidate with `selectedSuggestionIndex`.
 @property(nonatomic, copy, readonly) NSArray<ActorFormSuggestion*>* suggestions;
+
+// Index of the currently selected suggestion in `suggestions`, or `NSNotFound`
+// if `suggestions` is `nil`.
+@property(nonatomic, assign, readonly) NSInteger selectedSuggestionIndex;
 
 // Entry for which `suggestions` are selectable. `nil` if `suggestions` is.
 @property(nonatomic, strong, readonly) ActuationWorklogEntry* suggestionsEntry;
 
 // Designated initializer. `headerContent` and `entries` must be set.
-// `suggestions` and `suggestionsEntry` must both be `nil` or both be set, and
-// `suggestions` must not be empty.
+// A terminal state must not have `actuationActive` set. `suggestions` and
+// `suggestionsEntry` must both be `nil` or both be set, `suggestions` must not
+// be empty, and `selectedSuggestionIndex` must be a valid index in
+// `suggestions` when set or `NSNotFound` when `nil`.
 - (instancetype)
     initWithActuationActive:(BOOL)actuationActive
-        headerPrimaryAction:(ActuationHeaderPrimaryAction)headerPrimaryAction
+                   terminal:(BOOL)terminal
               headerContent:(ActuationHeaderContentVariants*)headerContent
                     entries:(NSArray<ActuationWorklogEntry*>*)entries
                intervention:(ActuationInterventionData*)intervention
                 suggestions:(NSArray<ActorFormSuggestion*>*)suggestions
+    selectedSuggestionIndex:(NSInteger)selectedSuggestionIndex
            suggestionsEntry:(ActuationWorklogEntry*)suggestionsEntry
     NS_DESIGNATED_INITIALIZER;
 

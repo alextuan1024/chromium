@@ -5,7 +5,12 @@
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 
 #include <memory>
+#include <utility>
 
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
+#include "base/test/bind.h"
+#include "base/test/gtest_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/with_feature_override.h"
@@ -14,15 +19,24 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/mojom/scroll/scrollbar_mode.mojom-blink.h"
+#include "third_party/blink/public/web/web_plugin_params.h"
+#include "third_party/blink/public/web/web_script_source.h"
+#include "third_party/blink/renderer/core/animation/animation.h"
 #include "third_party/blink/renderer/core/css/css_style_declaration.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/exported/web_plugin_container_impl.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
+#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+#include "third_party/blink/renderer/core/html/forms/html_input_element.h"
 #include "third_party/blink/renderer/core/html/html_anchor_element.h"
 #include "third_party/blink/renderer/core/html/html_div_element.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
 #include "third_party/blink/renderer/core/html/html_iframe_element.h"
+#include "third_party/blink/renderer/core/html/html_object_element.h"
+#include "third_party/blink/renderer/core/html/html_plugin_element.h"
 #include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
@@ -34,9 +48,14 @@
 #include "third_party/blink/renderer/core/paint/timing/paint_timing.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
+#include "third_party/blink/renderer/core/testing/fake_web_plugin.h"
 #include "third_party/blink/renderer/core/testing/scoped_mock_overlay_scrollbars.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/core/view_transition/view_transition.h"
+#include "third_party/blink/renderer/core/view_transition/view_transition_skip_reason.h"
+#include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_artifact.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_controller.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
@@ -986,6 +1005,78 @@ TEST_F(LocalFrameViewSimTest, ForcedLayoutWithIncompleteSVGChildFrame) {
   svg_resource.Finish();
 }
 
+TEST_F(LocalFrameViewSimTest,
+       PostLayoutValidationPreservesEmbeddedSVGAnimations) {
+  SimRequest main_resource("https://example.com/test.html", "text/html");
+  SimRequest svg_resource("https://example.com/file.svg", "image/svg+xml");
+
+  LoadURL("https://example.com/test.html");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      #cq { container-type: inline-size; width: 200px; }
+      #obj { width: 100px; height: 100px; }
+      @container (width > 100px) { #obj.zoomed { zoom: 2; } }
+      #scroller {
+        width: 200px; height: 50px; overflow: auto;
+        scroll-marker-group: after;
+      }
+      #scroller::scroll-marker-group { position: absolute; display: block; }
+      #scroller.flex::scroll-marker-group { display: flex; }
+      #item { height: 200px; }
+      #item::scroll-marker {
+        content: "M"; display: block; content-visibility: hidden;
+        contain-intrinsic-size: 10px 10px;
+      }
+      #item.inline::scroll-marker { display: inline; }
+    </style>
+    <div id="cq"><object id="obj" data="file.svg"></object></div>
+    <div id="scroller"><div id="item"></div></div>
+  )HTML");
+  svg_resource.Complete(R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <style>
+        @keyframes fade { from { opacity: 0.2; } to { opacity: 0.8; } }
+        #r.anim { animation: fade 10s linear; }
+        #t { opacity: 1; transition: opacity 10s linear; }
+        #t.fade { opacity: 0; }
+      </style>
+      <rect id="r" width="50" height="50"></rect>
+      <rect id="t" width="50" height="50"></rect>
+    </svg>
+  )SVG");
+  Compositor().BeginFrame();
+
+  auto* obj =
+      To<HTMLObjectElement>(GetDocument().getElementById(AtomicString("obj")));
+  Document* svg_doc = obj->contentDocument();
+  ASSERT_TRUE(svg_doc && svg_doc->IsSVGDocument());
+
+  svg_doc->getElementById(AtomicString("r"))
+      ->classList()
+      .Add(AtomicString("anim"));
+  svg_doc->getElementById(AtomicString("t"))
+      ->classList()
+      .Add(AtomicString("fade"));
+  obj->classList().Add(AtomicString("zoomed"));
+  GetDocument()
+      .getElementById(AtomicString("cq"))
+      ->SetInlineStyleProperty(CSSPropertyID::kWidth, "250px");
+  GetDocument()
+      .getElementById(AtomicString("scroller"))
+      ->classList()
+      .Add(AtomicString("flex"));
+  GetDocument()
+      .getElementById(AtomicString("item"))
+      ->classList()
+      .Add(AtomicString("inline"));
+
+  GetDocument().UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+  EXPECT_EQ(svg_doc->getAnimations().size(), 2u);
+  Compositor().BeginFrame();
+  EXPECT_EQ(svg_doc->getAnimations().size(), 2u);
+}
+
 TEST_F(LocalFrameViewTest, TogglePaintEligibility) {
   SetBodyInnerHTML("<iframe><p>Hello</p></iframe>");
 
@@ -1744,9 +1835,7 @@ class PaintHoldingSimTest : public SimTest {
  public:
   PaintHoldingSimTest() {
     feature_list_.InitWithFeatures(
-        /*enabled_features=*/{blink::features::kPaintHolding,
-                              blink::features::
-                                  kReleasePaintHoldingWithoutContentfulPaint},
+        /*enabled_features=*/{blink::features::kPaintHolding},
         /*disabled_features=*/{
             ::features::kStopDeferringCommitsInCompositeForTest});
   }
@@ -1910,6 +1999,55 @@ TEST_F(PaintHoldingSimTest, ReleasedByFCPNotFP) {
   EXPECT_FALSE(Compositor().LayerTreeHost()->IsDeferringCommits());
 
   resource.Complete("");
+}
+
+// Tests that paint holding is not engaged by a later BeginLifecycleUpdates()
+// call when a view transition was active at the first one, since the
+// transition owned the first render.
+TEST_F(PaintHoldingSimTest, NotEngagedAfterViewTransitionSkippedFirstRender) {
+  SimRequest resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+
+  // The parser-blocking head script starts a document view transition before
+  // the body is inserted, so the transition is active when
+  // Document::WillInsertBody() begins lifecycle updates for the first time.
+  resource.Write(R"HTML(
+    <!DOCTYPE html>
+    <script>window.vt = document.startViewTransition();</script>
+    <p>Hello World</p>
+  )HTML");
+
+  ASSERT_FALSE(GetDocument().HasFinishedParsing());
+  ASSERT_TRUE(GetDocument().RenderingHasBegun());
+  ViewTransition* transition =
+      ViewTransitionUtils::GetTransition(GetDocument());
+  ASSERT_TRUE(transition);
+  // Paint holding is skipped at first render because of the transition.
+  EXPECT_FALSE(Compositor().LayerTreeHost()->IsDeferringCommits());
+
+  // Finish the transition.
+  transition->SkipTransition(ViewTransition::PromiseResponse::kRejectAbort,
+                             ViewTransitionSkipReason::kUserSkipped);
+  ASSERT_FALSE(ViewTransitionUtils::GetTransition(GetDocument()));
+
+  // Produce a frame so that FCP happens, as it does in the real-world case.
+  Compositor().BeginFrame();
+  PaintTiming& timing = PaintTiming::From(GetDocument());
+  ASSERT_FALSE(
+      timing.FirstContentfulPaintRenderedButNotPresentedAsMonotonicTime()
+          .is_null());
+  EXPECT_FALSE(Compositor().LayerTreeHost()->IsDeferringCommits());
+
+  // Finishing parsing calls BeginLifecycleUpdates() again. This must not
+  // start paint holding now that the transition is gone.
+  resource.Complete("");
+  ASSERT_TRUE(GetDocument().HasFinishedParsing());
+  EXPECT_FALSE(Compositor().LayerTreeHost()->IsDeferringCommits());
+
+  // Neither must a late render-blocking resource unblock, e.g. the
+  // RenderBlockingResourceManager font preload timers.
+  GetDocument().RenderBlockingResourceUnblocked();
+  EXPECT_FALSE(Compositor().LayerTreeHost()->IsDeferringCommits());
 }
 
 class ResizableLocalFrameViewTest : public testing::Test {
@@ -2156,6 +2294,562 @@ TEST_F(LocalFrameViewSimTest, ResizeObserverErrorMutatesScrollOffset) {
   Compositor().BeginFrame();
   EXPECT_FALSE(
       GetDocument().GetLayoutView()->DescendantNeedsPaintPropertyUpdate());
+}
+
+TEST_F(LocalFrameViewSimTest, ResizeObserverDisallowsThrottlingForScriptOnly) {
+  SimRequest main_resource("https://example.com/main.html", "text/html");
+  SimRequest throttled_resource("https://example.com/throttled.html",
+                                "text/html");
+  SimRequest locked_resource("https://example.com/locked.html", "text/html");
+  LoadURL("https://example.com/main.html");
+  main_resource.Complete(R"HTML(
+    <div id="ro_box" style="width: 10px; height: 10px;"></div>
+    <iframe id="throttled_sub" src="https://example.com/throttled.html"></iframe>
+    <div id="box">
+      <iframe id="locked_sub" src="https://example.com/locked.html"></iframe>
+    </div>
+    <div id="measured"></div>
+    <script>
+      window.triggerFromResizeObserver = () => {
+        const throttledWin =
+            document.getElementById('throttled_sub').contentWindow;
+        const lockedWin = document.getElementById('locked_sub').contentWindow;
+        const throttledChild = throttledWin.document.getElementById('child');
+        const lockedChild = lockedWin.document.getElementById('child');
+        const roBox = document.getElementById('ro_box');
+        const ro = new ResizeObserver(() => {
+          ro.disconnect();
+          throttledChild.style.width = '120px';
+          lockedChild.style.width = '140px';
+          document.getElementById('measured').textContent = [
+            throttledWin.getComputedStyle(throttledChild).width,
+            throttledChild.offsetWidth,
+            lockedWin.getComputedStyle(lockedChild).width,
+            lockedChild.offsetWidth,
+          ].join('|');
+        });
+        ro.observe(roBox);
+        roBox.style.width = '20px';
+      };
+    </script>
+  )HTML");
+  throttled_resource.Complete(R"HTML(
+    <div id="child" style="width: 10px; height: 10px;"></div>
+    <script>
+      window.childRoCalls = 0;
+      new ResizeObserver(() => {
+        window.childRoCalls++;
+      }).observe(document.getElementById('child'));
+    </script>
+  )HTML");
+  locked_resource.Complete(R"HTML(
+    <div id="child" style="width: 10px; height: 10px;"></div>
+  )HTML");
+
+  Compositor().BeginFrame();
+  test::RunPendingTasks();
+
+  LocalFrameView* throttled_view =
+      To<HTMLIFrameElement>(GetElementById("throttled_sub"))
+          ->contentDocument()
+          ->View();
+  LocalFrameView* locked_view =
+      To<HTMLIFrameElement>(GetElementById("locked_sub"))
+          ->contentDocument()
+          ->View();
+  ASSERT_TRUE(throttled_view);
+  ASSERT_TRUE(locked_view);
+
+  MainFrame().ExecuteScript(WebScriptSource(
+      "document.getElementById('throttled_sub').contentWindow.childRoCalls = "
+      "0;"));
+  throttled_view->SetLifecycleUpdatesThrottledForTesting(true);
+  GetElementById("box")->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: hidden"));
+  Compositor().BeginFrame();
+  if (Compositor().NeedsBeginFrame()) {
+    Compositor().BeginFrame();
+  }
+  ASSERT_TRUE(throttled_view->ShouldThrottleRenderingForTest());
+  ASSERT_FALSE(throttled_view->IsDisplayLockThrottled());
+  ASSERT_TRUE(locked_view->IsDisplayLockThrottled());
+
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.triggerFromResizeObserver();"));
+  Compositor().BeginFrame();
+  test::RunPendingTasks();
+
+  EXPECT_EQ("120px|120|140px|140", GetElementById("measured")->textContent());
+  EXPECT_TRUE(throttled_view->ShouldThrottleRenderingForTest());
+  EXPECT_TRUE(locked_view->ShouldThrottleRenderingForTest());
+  MainFrame().ExecuteScript(WebScriptSource(
+      "document.getElementById('measured').textContent = String("
+      "document.getElementById('throttled_sub').contentWindow.childRoCalls);"));
+  EXPECT_EQ("0", GetElementById("measured")->textContent());
+
+  // Unthrottling delivers the subframe's pending ResizeObserver notification.
+  throttled_view->SetLifecycleUpdatesThrottledForTesting(false);
+  throttled_view->ScheduleAnimation();
+  Compositor().BeginFrame();
+  test::RunPendingTasks();
+  MainFrame().ExecuteScript(WebScriptSource(
+      "document.getElementById('measured').textContent = String("
+      "document.getElementById('throttled_sub').contentWindow.childRoCalls);"));
+  EXPECT_EQ("1", GetElementById("measured")->textContent());
+}
+
+class CallbackWebPlugin : public FakeWebPlugin {
+ public:
+  explicit CallbackWebPlugin(const WebPluginParams& params)
+      : FakeWebPlugin(params) {}
+
+  void SetOnUpdateAllLifecyclePhases(base::RepeatingClosure callback) {
+    on_update_all_lifecycle_phases_ = std::move(callback);
+  }
+  void SetOnUpdateRenderThrottlingStatus(base::RepeatingClosure callback) {
+    on_update_render_throttling_status_ = std::move(callback);
+  }
+  void SetOnUpdateVisibility(base::RepeatingClosure callback) {
+    on_update_visibility_ = std::move(callback);
+  }
+
+  void UpdateAllLifecyclePhases(DocumentUpdateReason) override {
+    if (on_update_all_lifecycle_phases_) {
+      on_update_all_lifecycle_phases_.Run();
+    }
+  }
+  void UpdateRenderThrottlingStatus(bool, bool, bool) override {
+    if (on_update_render_throttling_status_) {
+      on_update_render_throttling_status_.Run();
+    }
+  }
+  void UpdateVisibility(bool) override {
+    if (on_update_visibility_) {
+      on_update_visibility_.Run();
+    }
+  }
+
+ private:
+  base::RepeatingClosure on_update_all_lifecycle_phases_;
+  base::RepeatingClosure on_update_render_throttling_status_;
+  base::RepeatingClosure on_update_visibility_;
+};
+
+std::pair<CallbackWebPlugin*, WebPluginContainerImpl*> CreateCallbackPlugin(
+    Element* element) {
+  auto* plugin_element = To<HTMLPlugInElement>(element);
+  CHECK(plugin_element);
+  auto* web_plugin = new CallbackWebPlugin(WebPluginParams());
+  auto* container =
+      MakeGarbageCollected<WebPluginContainerImpl>(*plugin_element, web_plugin);
+  CHECK(web_plugin->Initialize(container));
+  return {web_plugin, container};
+}
+
+using LocalFrameViewDeathTest = LocalFrameViewTest;
+
+TEST_F(LocalFrameViewDeathTest,
+       RemovePluginCrashesDuringUpdateAllLifecyclePhases) {
+  SetBodyInnerHTML("<embed id='e'>");
+  auto [web_plugin, container] = CreateCallbackPlugin(GetElementById("e"));
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container);
+  web_plugin->SetOnUpdateAllLifecyclePhases(base::BindLambdaForTesting(
+      [frame_view, container]() { frame_view->RemovePlugin(container); }));
+
+  EXPECT_CHECK_DEATH_WITH(UpdateAllLifecyclePhasesForTest(),
+                          "plugins_iteration_count_");
+
+  web_plugin->SetOnUpdateAllLifecyclePhases(base::NullCallback());
+  frame_view->RemovePlugin(container);
+  container->Dispose();
+}
+
+TEST_F(LocalFrameViewDeathTest,
+       AddPluginCrashesDuringUpdateAllLifecyclePhases) {
+  SetBodyInnerHTML("<embed id='e1'><embed id='e2'>");
+  auto [web_plugin1, container1] = CreateCallbackPlugin(GetElementById("e1"));
+  auto [web_plugin2, container2] = CreateCallbackPlugin(GetElementById("e2"));
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container1);
+  web_plugin1->SetOnUpdateAllLifecyclePhases(base::BindLambdaForTesting(
+      [frame_view, container2]() { frame_view->AddPlugin(container2); }));
+
+  EXPECT_CHECK_DEATH_WITH(UpdateAllLifecyclePhasesForTest(),
+                          "plugins_iteration_count_");
+
+  web_plugin1->SetOnUpdateAllLifecyclePhases(base::NullCallback());
+  frame_view->RemovePlugin(container1);
+  container1->Dispose();
+  container2->Dispose();
+}
+
+TEST_F(LocalFrameViewDeathTest,
+       RemovePluginCrashesDuringUpdateRenderThrottlingStatus) {
+  SetBodyInnerHTML("<embed id='e'>");
+  auto [web_plugin, container] = CreateCallbackPlugin(GetElementById("e"));
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container);
+  web_plugin->SetOnUpdateRenderThrottlingStatus(base::BindLambdaForTesting(
+      [frame_view, container]() { frame_view->RemovePlugin(container); }));
+
+  EXPECT_CHECK_DEATH_WITH(
+      frame_view->UpdateRenderThrottlingStatus(
+          /*hidden_for_throttling=*/true, /*subtree_throttled=*/false,
+          /*display_locked=*/false, /*recurse=*/false),
+      "plugins_iteration_count_");
+
+  web_plugin->SetOnUpdateRenderThrottlingStatus(base::NullCallback());
+  frame_view->RemovePlugin(container);
+  container->Dispose();
+}
+
+TEST_F(LocalFrameViewDeathTest,
+       RemovePluginCrashesDuringForAllChildViewsAndPlugins) {
+  SetBodyInnerHTML("<embed id='e'>");
+  auto [web_plugin, container] = CreateCallbackPlugin(GetElementById("e"));
+  container->Show();
+  container->SetParentVisible(true);
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container);
+  web_plugin->SetOnUpdateVisibility(base::BindLambdaForTesting(
+      [frame_view, container]() { frame_view->RemovePlugin(container); }));
+
+  EXPECT_CHECK_DEATH_WITH(frame_view->Hide(), "plugins_iteration_count_");
+
+  web_plugin->SetOnUpdateVisibility(base::NullCallback());
+  frame_view->RemovePlugin(container);
+  container->Dispose();
+}
+
+TEST_F(LocalFrameViewDeathTest, NestedPluginsIterationKeepsGuardActive) {
+  SetBodyInnerHTML("<embed id='e'>");
+  auto [web_plugin, container] = CreateCallbackPlugin(GetElementById("e"));
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container);
+
+  // Nested non-mutating iteration is allowed.
+  bool nested_called = false;
+  web_plugin->SetOnUpdateRenderThrottlingStatus(
+      base::BindLambdaForTesting([&nested_called]() { nested_called = true; }));
+  web_plugin->SetOnUpdateAllLifecyclePhases(
+      base::BindLambdaForTesting([frame_view]() {
+        frame_view->UpdateRenderThrottlingStatus(
+            /*hidden_for_throttling=*/true, /*subtree_throttled=*/false,
+            /*display_locked=*/false, /*recurse=*/false);
+      }));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(nested_called);
+
+  // After the nested iteration exits, the outer iteration must still reject
+  // mutation.
+  ASSERT_TRUE(frame_view->IsHiddenForThrottling());
+  bool nested_ran_before_remove = false;
+  web_plugin->SetOnUpdateRenderThrottlingStatus(base::BindLambdaForTesting(
+      [&nested_ran_before_remove]() { nested_ran_before_remove = true; }));
+  web_plugin->SetOnUpdateAllLifecyclePhases(base::BindLambdaForTesting(
+      [&nested_ran_before_remove, frame_view, container]() {
+        frame_view->UpdateRenderThrottlingStatus(
+            /*hidden_for_throttling=*/false, /*subtree_throttled=*/false,
+            /*display_locked=*/false, /*recurse=*/false);
+        CHECK(nested_ran_before_remove);
+        frame_view->RemovePlugin(container);
+      }));
+  EXPECT_CHECK_DEATH_WITH(UpdateAllLifecyclePhasesForTest(),
+                          "plugins_iteration_count_");
+
+  // Once iteration finishes, removing the plugin succeeds.
+  web_plugin->SetOnUpdateRenderThrottlingStatus(base::NullCallback());
+  web_plugin->SetOnUpdateAllLifecyclePhases(base::NullCallback());
+  frame_view->RemovePlugin(container);
+  EXPECT_TRUE(frame_view->Plugins().empty());
+  container->Dispose();
+}
+
+TEST_F(LocalFrameViewTest, PluginsMutationUsesSnapshotWhenKillSwitchDisabled) {
+  ScopedLocalFrameViewCheckPluginsIterationForTest disable_check(false);
+
+  SetBodyInnerHTML("<embed id='e1'><embed id='e2'><embed id='e3'>");
+  auto [web_plugin1, container1] = CreateCallbackPlugin(GetElementById("e1"));
+  auto [web_plugin2, container2] = CreateCallbackPlugin(GetElementById("e2"));
+  auto [web_plugin3, container3] = CreateCallbackPlugin(GetElementById("e3"));
+
+  LocalFrameView* frame_view = GetDocument().View();
+  frame_view->AddPlugin(container1);
+  frame_view->AddPlugin(container2);
+
+  int called_count = 0;
+  web_plugin1->SetOnUpdateAllLifecyclePhases(base::BindLambdaForTesting(
+      [&called_count, frame_view, container2, container3]() {
+        ++called_count;
+        frame_view->RemovePlugin(container2);
+        frame_view->AddPlugin(container3);
+      }));
+  web_plugin2->SetOnUpdateAllLifecyclePhases(base::BindLambdaForTesting(
+      [&called_count, frame_view, container1, container3]() {
+        ++called_count;
+        frame_view->RemovePlugin(container1);
+        frame_view->AddPlugin(container3);
+      }));
+
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_EQ(called_count, 1);
+  EXPECT_EQ(frame_view->Plugins().size(), 2u);
+  EXPECT_TRUE(frame_view->Plugins().Contains(container3));
+
+  web_plugin1->SetOnUpdateAllLifecyclePhases(base::NullCallback());
+  web_plugin2->SetOnUpdateAllLifecyclePhases(base::NullCallback());
+  if (frame_view->Plugins().Contains(container1)) {
+    frame_view->RemovePlugin(container1);
+  }
+  if (frame_view->Plugins().Contains(container2)) {
+    frame_view->RemovePlugin(container2);
+  }
+  frame_view->RemovePlugin(container3);
+  EXPECT_TRUE(frame_view->Plugins().empty());
+  container1->Dispose();
+  container2->Dispose();
+  container3->Dispose();
+}
+
+TEST_F(LocalFrameViewSimTest,
+       OuterScriptForbiddenScopePreservedInUpdateStyleAndLayout) {
+  ResizeView(gfx::Size(800, 600));
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+
+    SimRequest main_resource("https://example.com/", "text/html");
+    LoadURL("https://example.com/");
+    main_resource.Complete(R"HTML(
+      <!doctype html>
+      <style>
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+        #target { animation: fade 10s linear; }
+      </style>
+      <div id="target"></div>
+      <script>
+        const anim = document.getElementById('target').getAnimations()[0];
+        anim.finished.catch(() => {
+          document.title = 'rejected';
+        });
+      </script>
+    )HTML");
+    Compositor().BeginFrame();
+    GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+    EXPECT_TRUE(GetDocument().title().empty());
+
+    GetElementById("target")->setAttribute(html_names::kStyleAttr,
+                                           AtomicString("animation: none"));
+    {
+      ScriptForbiddenScope forbid_script;
+      GetDocument().UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+    }
+    GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+
+    if (preserve) {
+      // Outer ScriptForbiddenScope stayed active in UpdateStyleAndLayout(), so
+      // promise rejection was deferred to a DOMManipulation task.
+      EXPECT_TRUE(GetDocument().title().empty());
+      test::RunPendingTasks();
+      EXPECT_EQ(GetDocument().title(), "rejected");
+    } else {
+      // Legacy AllowUserAgentScript overrode the outer ScriptForbiddenScope.
+      EXPECT_EQ(GetDocument().title(), "rejected");
+    }
+  }
+}
+
+TEST_F(LocalFrameViewSimTest,
+       ContainerQueryChangeEventDeferredUnderOuterScriptForbiddenScope) {
+  ScopedElementMatchContainerForTest enable_match_container(true);
+  ResizeView(gfx::Size(800, 600));
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+
+    SimRequest main_resource("https://example.com/", "text/html");
+    LoadURL("https://example.com/");
+    main_resource.Complete(R"HTML(
+      <!doctype html>
+      <div id="c" style="container-type: inline-size; width: 50px; height: 50px">
+        <div id="t"></div>
+      </div>
+      <script>
+        window.changeCount = 0;
+        window.cql = document.getElementById('t').matchContainer('(width > 100px)');
+        window.cql.addEventListener('change', () => {
+          window.changeCount++;
+          document.title = 'changed=' + window.changeCount;
+        });
+      </script>
+    )HTML");
+    Compositor().BeginFrame();
+    EXPECT_TRUE(GetDocument().title().empty());
+    EXPECT_FALSE(Compositor().NeedsBeginFrame());
+
+    // When no container query changed, an outer ScriptForbiddenScope must not
+    // schedule a spurious follow-up frame.
+    GetDocument().View()->ScheduleAnimation();
+    {
+      ScriptForbiddenScope forbid_script;
+      Compositor().BeginFrame();
+    }
+    EXPECT_FALSE(Compositor().NeedsBeginFrame());
+
+    GetElementById("c")->setAttribute(
+        html_names::kStyleAttr,
+        AtomicString(
+            "container-type: inline-size; width: 200px; height: 50px"));
+    {
+      ScriptForbiddenScope forbid_script;
+      Compositor().BeginFrame();
+      if (preserve) {
+        EXPECT_TRUE(GetDocument().title().empty());
+      } else {
+        EXPECT_EQ(GetDocument().title(), "changed=1");
+      }
+    }
+    // With preserve=true, RunContainerQueryListSteps() must schedule a
+    // follow-up frame to deliver the deferred change event.
+    EXPECT_EQ(Compositor().NeedsBeginFrame(), preserve);
+
+    if (preserve) {
+      // On a subsequent clean frame, the deferred change event is delivered.
+      Compositor().BeginFrame();
+      EXPECT_EQ(GetDocument().title(), "changed=1");
+      EXPECT_FALSE(Compositor().NeedsBeginFrame());
+    }
+  }
+}
+
+TEST_F(LocalFrameViewSimTest,
+       CssAnimationCancelReplacesFinishedPromiseSynchronouslyInBeginFrame) {
+  ResizeView(gfx::Size(800, 600));
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+
+    SimRequest main_resource("https://example.com/", "text/html");
+    LoadURL("https://example.com/");
+    main_resource.Complete(R"HTML(
+      <!doctype html>
+      <style>
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+        #target { animation: fade 10s linear; }
+      </style>
+      <div id="target"></div>
+      <div id="box" style="width: 50px; height: 50px"></div>
+      <script>
+        window.anim = document.getElementById('target').getAnimations()[0];
+        window.oldFinished = window.anim.finished;
+        window.oldRejected = false;
+        window.newRejected = false;
+        window.replacedBeforeRO = false;
+        window.oldFinished.catch(() => { window.oldRejected = true; });
+        new ResizeObserver(() => {
+          if (window.checkOnResize) {
+            window.checkOnResize = false;
+            window.replacedBeforeRO = (window.anim.finished !== window.oldFinished);
+            window.anim.play();
+            window.anim.finished.catch(() => { window.newRejected = true; });
+            document.title = 'ro=' + window.replacedBeforeRO;
+          }
+        }).observe(document.getElementById('box'));
+      </script>
+    )HTML");
+    Compositor().BeginFrame();
+    GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+
+    // Cancel the CSS animation and resize #box so ResizeObserver runs in the
+    // same BeginFrame after UpdateStyleAndLayout(), before any queued task.
+    ClassicScript::CreateUnspecifiedScript("window.checkOnResize = true;")
+        ->RunScript(GetDocument().domWindow());
+    GetElementById("target")->setAttribute(html_names::kStyleAttr,
+                                           AtomicString("animation: none"));
+    GetElementById("box")->setAttribute(
+        html_names::kStyleAttr, AtomicString("width: 100px; height: 50px"));
+    Compositor().BeginFrame();
+    GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+
+    // Even when rejection is deferred to a task under WillBeScriptForbidden(),
+    // `anim.finished` must be replaced synchronously before ResizeObserver
+    // runs.
+    EXPECT_EQ(GetDocument().title(), "ro=true");
+
+    test::RunPendingTasks();
+    GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+
+    ClassicScript::CreateUnspecifiedScript(
+        "document.title = 'old=' + window.oldRejected + ',new=' + "
+        "window.newRejected + ',state=' + window.anim.playState;")
+        ->RunScript(GetDocument().domWindow());
+    EXPECT_EQ(GetDocument().title(), "old=true,new=false,state=running");
+  }
+}
+
+TEST_F(LocalFrameViewSimTest,
+       CanvasSensitiveStateClearDeferredUnderOuterScriptForbiddenScope) {
+  ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
+  ResizeView(gfx::Size(800, 600));
+
+  for (bool preserve : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "preserve=" << preserve);
+    ScopedPreserveScriptForbiddenInLifecycleForTest flag(preserve);
+
+    SimRequest main_resource("https://example.com/", "text/html");
+    LoadURL("https://example.com/");
+    main_resource.Complete(R"HTML(
+      <!doctype html>
+      <canvas id="canvas" content="drawable" width="200" height="200">
+        <input id="input_id" drawable>
+      </canvas>
+    )HTML");
+
+    auto* canvas = To<HTMLCanvasElement>(GetElementById("canvas"));
+    auto* input = To<HTMLInputElement>(GetElementById("input_id"));
+    input->SetSuggestedValue("secret_input");
+
+    // Run style/layout first so DidRecalcStyle() schedules sensitive-state
+    // clearing before the BeginFrame() below resets NeedsBeginFrame().
+    GetDocument().View()->UpdateLifecycleToLayoutClean(
+        DocumentUpdateReason::kTest);
+    EXPECT_TRUE(GetDocument().HasScheduledSensitiveStateClearForCanvas());
+
+    {
+      ScriptForbiddenScope forbid_script;
+      Compositor().BeginFrame();
+      if (preserve) {
+        EXPECT_EQ(input->SuggestedValue(), "secret_input");
+        // Must not expose painted sensitive pixels while clear is pending.
+        EXPECT_FALSE(canvas->GetCanvasDrawablePaintRecord(input->GetDomNodeId())
+                         .has_value());
+      } else {
+        EXPECT_TRUE(input->SuggestedValue().IsNull());
+        EXPECT_TRUE(canvas->GetCanvasDrawablePaintRecord(input->GetDomNodeId())
+                        .has_value());
+      }
+    }
+
+    if (preserve) {
+      // ClearScheduledSensitiveStateForCanvas() must schedule a follow-up frame
+      // when deferring under an outer ScriptForbiddenScope.
+      EXPECT_TRUE(Compositor().NeedsBeginFrame());
+      Compositor().BeginFrame();
+      EXPECT_TRUE(input->SuggestedValue().IsNull());
+      EXPECT_EQ(WebAutofillState::kNotFilled, input->GetAutofillState());
+      EXPECT_TRUE(canvas->GetCanvasDrawablePaintRecord(input->GetDomNodeId())
+                      .has_value());
+    }
+  }
 }
 
 }  // namespace

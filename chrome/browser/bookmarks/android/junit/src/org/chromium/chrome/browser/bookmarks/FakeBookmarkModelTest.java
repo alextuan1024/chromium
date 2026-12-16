@@ -300,4 +300,186 @@ public class FakeBookmarkModelTest {
         verify(mDeleteObserver1).onDeleteBookmarks(new String[] {"Bookmark 2"}, true);
         verify(mDeleteObserver2).onDeleteBookmarks(new String[] {"Bookmark 2"}, true);
     }
+
+    @Test
+    public void testIsBookmarked() {
+        BookmarkId folderId =
+                mBookmarkModel.addFolder(
+                        mBookmarkModel.getOtherFolderId(), /* index= */ 0, /* title= */ "Folder");
+        GURL bookmarkedUrl = new GURL("https://google.com");
+
+        assertFalse(mBookmarkModel.isBookmarked(bookmarkedUrl));
+        assertFalse(mBookmarkModel.isBookmarked(/* url= */ null));
+
+        BookmarkId bookmarkId =
+                mBookmarkModel.addBookmark(
+                        folderId, /* index= */ 0, /* title= */ "Bookmark", bookmarkedUrl);
+        assertTrue(mBookmarkModel.isBookmarked(bookmarkedUrl));
+        assertFalse(mBookmarkModel.isBookmarked(new GURL("https://other.com")));
+
+        mBookmarkModel.deleteBookmark(bookmarkId);
+        assertFalse(mBookmarkModel.isBookmarked(bookmarkedUrl));
+    }
+
+    @Test
+    public void testMoveBookmark_updatesAccountBookmarkState() {
+        mBookmarkModel.setAreAccountBookmarkFoldersActive(/* active= */ true);
+        assertFalse(mBookmarkModel.isAccountBookmark(/* id= */ null));
+        assertFalse(mBookmarkModel.isAccountBookmark(mBookmarkModel.getRootFolderId()));
+
+        BookmarkId outerFolder =
+                mBookmarkModel.addFolder(
+                        mBookmarkModel.getOtherFolderId(), /* index= */ 0, /* title= */ "Outer");
+        BookmarkId innerFolder =
+                mBookmarkModel.addFolder(outerFolder, /* index= */ 0, /* title= */ "Inner");
+        BookmarkId childBookmark =
+                mBookmarkModel.addBookmark(
+                        innerFolder,
+                        /* index= */ 0,
+                        /* title= */ "Leaf",
+                        new GURL("https://example.com"));
+
+        assertFalse(mBookmarkModel.isAccountBookmark(outerFolder));
+        assertFalse(mBookmarkModel.isAccountBookmark(innerFolder));
+        assertFalse(mBookmarkModel.isAccountBookmark(childBookmark));
+        assertFalse(mBookmarkModel.getBookmarkById(childBookmark).isAccountBookmark());
+
+        mBookmarkModel.moveBookmark(
+                outerFolder, mBookmarkModel.getAccountOtherFolderId(), /* index= */ 0);
+        assertTrue(mBookmarkModel.isAccountBookmark(outerFolder));
+        assertTrue(mBookmarkModel.isAccountBookmark(innerFolder));
+        assertTrue(mBookmarkModel.isAccountBookmark(childBookmark));
+        assertTrue(mBookmarkModel.getBookmarkById(outerFolder).isAccountBookmark());
+        assertTrue(mBookmarkModel.getBookmarkById(innerFolder).isAccountBookmark());
+        assertTrue(mBookmarkModel.getBookmarkById(childBookmark).isAccountBookmark());
+
+        BookmarkId addedInAccount =
+                mBookmarkModel.addBookmark(
+                        innerFolder,
+                        /* index= */ 1,
+                        /* title= */ "Added",
+                        new GURL("https://added.com"));
+        assertTrue(mBookmarkModel.isAccountBookmark(addedInAccount));
+        assertTrue(mBookmarkModel.getBookmarkById(addedInAccount).isAccountBookmark());
+
+        mBookmarkModel.moveBookmark(
+                outerFolder, mBookmarkModel.getMobileFolderId(), /* index= */ 0);
+        assertFalse(mBookmarkModel.isAccountBookmark(outerFolder));
+        assertFalse(mBookmarkModel.isAccountBookmark(innerFolder));
+        assertFalse(mBookmarkModel.isAccountBookmark(childBookmark));
+        assertFalse(mBookmarkModel.isAccountBookmark(addedInAccount));
+        assertFalse(mBookmarkModel.getBookmarkById(outerFolder).isAccountBookmark());
+        assertFalse(mBookmarkModel.getBookmarkById(innerFolder).isAccountBookmark());
+        assertFalse(mBookmarkModel.getBookmarkById(childBookmark).isAccountBookmark());
+        assertFalse(mBookmarkModel.getBookmarkById(addedInAccount).isAccountBookmark());
+
+        mBookmarkModel.deleteBookmark(addedInAccount);
+        assertFalse(mBookmarkModel.isAccountBookmark(addedInAccount));
+    }
+
+    @Test
+    public void testCutToClipboard() {
+        BookmarkId parentId = mBookmarkModel.getDesktopFolderId();
+        BookmarkItem parent = mBookmarkModel.getBookmarkById(parentId);
+        BookmarkId userBookmarkId =
+                mBookmarkModel.addBookmark(
+                        parentId, /* index= */ 0, "User", new GURL("https://user.example/"));
+        BookmarkItem userBookmark = mBookmarkModel.getBookmarkById(userBookmarkId);
+        BookmarkId managedFolderId = mBookmarkModel.addManagedFolder(parentId, "Managed");
+        BookmarkId readingListParentId = mBookmarkModel.getLocalOrSyncableReadingListFolder();
+        BookmarkId readingListItemId =
+                mBookmarkModel.addToReadingList(
+                        readingListParentId, "Reading", new GURL("https://reading.example/"));
+        clearInvocations(mBookmarkModelObserver);
+
+        // Permanent folders, managed folders, and non-normal bookmarks cannot be cut.
+        mBookmarkModel.cutToClipboard(
+                mBookmarkModel.getRootFolderId(), /* isOffTheRecord= */ false);
+        mBookmarkModel.cutToClipboard(parentId, /* isOffTheRecord= */ false);
+        mBookmarkModel.cutToClipboard(
+                mBookmarkModel.getPartnerFolderId(), /* isOffTheRecord= */ false);
+        mBookmarkModel.cutToClipboard(managedFolderId, /* isOffTheRecord= */ false);
+        mBookmarkModel.cutToClipboard(readingListItemId, /* isOffTheRecord= */ false);
+        verifyNoInteractions(mBookmarkModelObserver);
+        assertNotNull(mBookmarkModel.getBookmarkById(managedFolderId));
+        assertNotNull(mBookmarkModel.getBookmarkById(readingListItemId));
+
+        // Cutting an editable normal bookmark removes it and notifies observers.
+        mBookmarkModel.cutToClipboard(userBookmarkId, /* isOffTheRecord= */ false);
+        verify(mBookmarkModelObserver)
+                .bookmarkNodeRemoved(
+                        parent,
+                        /* oldIndex= */ 0,
+                        userBookmark,
+                        /* isDoingExtensiveChanges= */ false);
+        assertEquals(List.of(managedFolderId), mBookmarkModel.getChildIds(parentId));
+    }
+
+    @Test
+    public void testCopyAndPasteBookmarkAndNestedFolder() {
+        BookmarkId desktopId = mBookmarkModel.getDesktopFolderId();
+        BookmarkId otherId = mBookmarkModel.getOtherFolderId();
+        BookmarkId urlId =
+                mBookmarkModel.addBookmark(desktopId, 0, "A", new GURL("https://a.example/"));
+        assertFalse(canPaste(desktopId));
+
+        mBookmarkModel.copyToClipboard(urlId, /* isOffTheRecord= */ false);
+        assertTrue(canPaste(desktopId));
+        mBookmarkModel.pasteFromClipboard(desktopId, /* index= */ -1);
+        mBookmarkModel.pasteFromClipboard(desktopId, /* index= */ 99);
+        assertEquals(3, mBookmarkModel.getChildCount(desktopId));
+
+        BookmarkId folderId = mBookmarkModel.addFolder(desktopId, 0, "Nested");
+        mBookmarkModel.addBookmark(folderId, 0, "Child", new GURL("https://child.example/"));
+        mBookmarkModel.cutToClipboard(folderId, /* isOffTheRecord= */ false);
+        assertFalse(mBookmarkModel.getChildIds(desktopId).contains(folderId));
+
+        mBookmarkModel.pasteFromClipboard(otherId, /* index= */ 0);
+        BookmarkId pastedFolderId = mBookmarkModel.getChildIds(otherId).get(0);
+        assertEquals("Nested", mBookmarkModel.getBookmarkById(pastedFolderId).getTitle());
+        BookmarkId pastedChildId = mBookmarkModel.getChildIds(pastedFolderId).get(0);
+        assertEquals("Child", mBookmarkModel.getBookmarkById(pastedChildId).getTitle());
+    }
+
+    @Test
+    public void testClipboardGuards_PermanentManagedAndEditDisabled() {
+        BookmarkId desktopId = mBookmarkModel.getDesktopFolderId();
+        BookmarkId managedId = mBookmarkModel.addManagedFolder(desktopId, "Managed");
+        BookmarkId managedChildId =
+                mBookmarkModel.addBookmark(managedId, 0, "MC", new GURL("https://mc.example/"));
+
+        mBookmarkModel.copyToClipboard(desktopId, /* isOffTheRecord= */ false);
+        mBookmarkModel.copyToClipboard(managedId, /* isOffTheRecord= */ false);
+        assertFalse(canPaste(desktopId));
+
+        mBookmarkModel.copyToClipboard(managedChildId, /* isOffTheRecord= */ false);
+        assertTrue(canPaste(desktopId));
+        assertFalse(canPaste(managedId));
+        mBookmarkModel.cutToClipboard(managedChildId, /* isOffTheRecord= */ false);
+        assertNotNull(mBookmarkModel.getBookmarkById(managedChildId));
+
+        mBookmarkModel.setEditBookmarksEnabled(false);
+        assertFalse(canPaste(desktopId));
+        int beforeCount = mBookmarkModel.getChildCount(desktopId);
+        mBookmarkModel.pasteFromClipboard(desktopId, /* index= */ 0);
+        assertEquals(beforeCount, mBookmarkModel.getChildCount(desktopId));
+    }
+
+    @Test
+    public void testDestroyClearsClipboardState() {
+        BookmarkId desktopId = mBookmarkModel.getDesktopFolderId();
+        BookmarkId urlId =
+                mBookmarkModel.addBookmark(desktopId, 0, "A", new GURL("https://a.example/"));
+        mBookmarkModel.copyToClipboard(urlId, /* isOffTheRecord= */ false);
+        assertTrue(canPaste(desktopId));
+
+        BookmarkBridgeJni.get().destroy(/* nativeBookmarkBridge= */ 0);
+        assertFalse(canPaste(mBookmarkModel.getDesktopFolderId()));
+    }
+
+    private boolean canPaste(BookmarkId parentId) {
+        boolean[] result = new boolean[1];
+        mBookmarkModel.canPasteFromClipboard(parentId, value -> result[0] = value);
+        return result[0];
+    }
 }

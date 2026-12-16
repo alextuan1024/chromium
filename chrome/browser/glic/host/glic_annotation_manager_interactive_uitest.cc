@@ -5,16 +5,18 @@
 #include "chrome/browser/glic/host/glic_annotation_manager.h"
 
 #include <memory>
+#include <optional>
 
 #include "base/callback_list.h"
 #include "base/notreached.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
 #include "base/strings/to_string.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
-#include "chrome/browser/glic/glic_metrics.h"
+#include "chrome/browser/glic/host/context/glic_focused_browser_manager_impl.h"
 #include "chrome/browser/glic/host/context/glic_page_context_fetcher.h"
 #include "chrome/browser/glic/host/glic.mojom-shared.h"
 #include "chrome/browser/glic/public/glic_instance_metrics_backwards_compatibility.h"
@@ -35,6 +37,7 @@
 #include "mojo/public/cpp/system/message_pipe.h"
 #include "pdf/buildflags.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
+#include "third_party/blink/public/common/dom/dom_node_id.h"
 #include "third_party/blink/public/mojom/annotation/annotation.mojom-test-utils.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/interaction/element_tracker.h"
@@ -119,7 +122,8 @@ class FakeAnnotationAgentContainer
       mojo::PendingReceiver<blink::mojom::AnnotationAgent> agent_receiver,
       blink::mojom::AnnotationType type,
       const blink::mojom::SelectorPtr selector,
-      std::optional<int> search_range_start_node_id) override {
+      const std::optional<blink::DOMNodeIdType>& search_range_start_node_id)
+      override {
     if (agent_receiver_.is_bound()) {
       agent_disconnected_ = false;
       agent_receiver_.reset();
@@ -241,7 +245,8 @@ class GlicAnnotationManagerUiTestBase : public InteractiveGlicTest {
                 run_loop.Quit();
               }),
           /*progress_listener=*/nullptr,
-          /*is_screenshot_annotated=*/false);
+          /*is_screenshot_annotated=*/false,
+          UrlChangePolicy::kAllowSameDocument);
 
       run_loop.Run();
     }));
@@ -433,44 +438,46 @@ class GlicAnnotationManagerUiTestBase : public InteractiveGlicTest {
   // std::nullopt to wait until no tab is in focus.
   auto WaitUntilGlicFocusedTabIs(
       std::optional<ui::ElementIdentifier> web_contents_id) {
-    return Check([&, web_contents_id]() {
-      content::WebContents* web_contents = nullptr;
-      if (web_contents_id) {
-        auto* tracked_element =
-            ui::ElementTracker::GetElementTracker()->GetElementInAnyContext(
-                web_contents_id.value());
-        web_contents =
-            InteractiveBrowserTest::AsInstrumentedWebContents(tracked_element)
-                ->web_contents();
-      }
-      CHECK(GetHost());
-      GlicSharingManagerInternal* sharing_manager =
-          &GetHost()->GetSharingManagerInternal();
-      FocusedTabData focused_tab_data = sharing_manager->GetFocusedTabData();
-      content::WebContents* focused_web_contents =
-          focused_tab_data.focus() ? focused_tab_data.focus()->GetContents()
-                                   : nullptr;
-      if (focused_web_contents == web_contents) {
-        return true;
-      }
-      base::RunLoop run_loop(base::RunLoop::Type::kNestableTasksAllowed);
-      auto subscription = sharing_manager->AddFocusedTabChangedCallback(
-          base::BindLambdaForTesting([&run_loop, sharing_manager,
-                                      web_contents](const FocusedTabData&) {
-            content::WebContents* focused_web_contents =
-                sharing_manager->GetFocusedTabData().focus()
-                    ? sharing_manager->GetFocusedTabData()
-                          .focus()
-                          ->GetContents()
-                    : nullptr;
-            if (focused_web_contents == web_contents) {
-              run_loop.Quit();
-              return;
+    return WaitUntil(
+        [&, web_contents_id]() -> std::string {
+          content::WebContents* expected_web_contents = nullptr;
+          if (web_contents_id) {
+            auto* tracked_element =
+                ui::ElementTracker::GetElementTracker()->GetElementInAnyContext(
+                    web_contents_id.value());
+            if (!tracked_element) {
+              return "expected web_contents element not found";
             }
-          }));
-      run_loop.Run();
-      return true;
-    });
+            expected_web_contents =
+                InteractiveBrowserTest::AsInstrumentedWebContents(
+                    tracked_element)
+                    ->web_contents();
+          }
+          CHECK(GetHost());
+          GlicSharingManagerInternal* sharing_manager =
+              &GetHost()->GetSharingManagerInternal();
+          FocusedTabData focused_tab_data =
+              sharing_manager->GetFocusedTabData();
+          content::WebContents* focused_web_contents =
+              focused_tab_data.focus() ? focused_tab_data.focus()->GetContents()
+                                       : nullptr;
+          if (focused_web_contents == expected_web_contents) {
+            return "match";
+          }
+          if (focused_web_contents) {
+            return "focused tab mismatch: " +
+                   focused_web_contents->GetURL().spec();
+          }
+          return base::StrCat(
+              {"no focused tab: ", focused_tab_data.GetFocus().error(),
+               " (instance_active=",
+               GetGlicInstanceImpl() && GetGlicInstanceImpl()->IsActive()
+                   ? "true"
+                   : "false",
+               ", browser_active=",
+               browser()->GetWindow()->IsActive() ? "true" : "false", ")"});
+        },
+        "match", "WaitUntilGlicFocusedTabIs");
   }
 
   InteractiveTestApi::MultiStep ExpectErrorRecorded(
@@ -724,13 +731,10 @@ class MAYBE_GlicAnnotationManagerUiTest
   }
   ~MAYBE_GlicAnnotationManagerUiTest() override = default;
 
-  // Mirrors the metrics calls made by GlicWebClientHandler.
+  // Reports submitted user input to the instance metrics.
   void OnUserInputSubmitted(
       mojom::WebClientMode mode,
       mojom::PromptType prompt_type = mojom::PromptType::kUnspecified) {
-    GlicKeyedServiceFactory::GetGlicKeyedService(browser()->GetProfile())
-        ->metrics()
-        ->OnUserInputSubmitted();
     GetGlicInstanceImpl()->instance_metrics().OnUserInputSubmitted(mode,
                                                                    prompt_type);
   }
@@ -757,18 +761,33 @@ class MAYBE_GlicAnnotationManagerWithFloatingWindowInLiveModeUiTest
 
   void SetUpOnMainThread() override {
     MAYBE_GlicAnnotationManagerUiTest::SetUpOnMainThread();
+    // Ignore macOS app-active and IsVisibleOnScreen checks which can be false
+    // on Mac bots even when the Glic widget is active (b/585545082).
+    GlicFocusedBrowserManagerImpl::SetTestingModeForTesting(true);
     TrackFloatingGlicInstance();
+  }
+
+  void TearDownOnMainThread() override {
+    GlicFocusedBrowserManagerImpl::SetTestingModeForTesting(false);
+    MAYBE_GlicAnnotationManagerUiTest::TearDownOnMainThread();
   }
 
   InteractiveGlicTest::MultiStep OpenGlicFloatingWindowInLiveMode(
       std::optional<ui::ElementIdentifier> web_contents_id = kActiveTabId) {
-    return Steps(OpenGlicFloatingWindow(), Do([&]() {
-                   // This is to switch to using GlicFocusedTabManager (which is
-                   // used by default with GlicMultiInstance disabled).
-                   GetGlicInstanceImpl()->OnInteractionModeChange(
-                       mojom::WebClientMode::kAudio);
-                 }),
-                 WaitUntilGlicFocusedTabIs(web_contents_id));
+    return Steps(
+#if BUILDFLAG(IS_MAC)
+        // On Mac, opening a floating window with activation independence does
+        // not activate the app, so activate the browser window first so the app
+        // and browser are active for GlicFocusedBrowserManagerImpl.
+        ActivateSurface(kBrowserViewElementId),
+#endif
+        OpenGlicFloatingWindow(), Do([&]() {
+          // This is to switch to using GlicFocusedTabManager (which is
+          // used by default with GlicMultiInstance disabled).
+          GetGlicInstanceImpl()->OnInteractionModeChange(
+              mojom::WebClientMode::kAudio);
+        }),
+        WaitUntilGlicFocusedTabIs(web_contents_id));
   }
 };
 
@@ -1301,13 +1320,6 @@ IN_PROC_BROWSER_TEST_F(
       CheckResult(
           [&]() {
             content::RenderFrameHost* frame = FindGlicGuestMainFrame();
-            if (!frame && GetHost() && GetHost()->webui_contents() &&
-                !GetHost()->webui_contents()->GetInnerWebContents().empty()) {
-              frame = GetHost()
-                          ->webui_contents()
-                          ->GetInnerWebContents()[0]
-                          ->GetPrimaryMainFrame();
-            }
             CHECK(frame);
             return content::EvalJs(frame,
                                    R"js(
@@ -1644,7 +1656,7 @@ class MAYBE_GlicAnnotationManagerTestForPDF
 
   auto InjectEmbeddedPDF(const GURL& pdf_url) {
     return Do([this, pdf_url = GURL(pdf_url)]() {
-      constexpr char kAddIFrame[] = R"({
+      constexpr char kAddIFrame[] = R"js({
           (()=>{
               return new Promise((resolve) => {
                 const frame = document.createElement('embed');
@@ -1654,7 +1666,7 @@ class MAYBE_GlicAnnotationManagerTestForPDF
                 document.body.appendChild(frame);
               });
           })();
-        })";
+        })js";
       content::WebContents* web_contents =
           browser()->tab_strip_model()->GetActiveWebContents();
       ASSERT_TRUE(web_contents);

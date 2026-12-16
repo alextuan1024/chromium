@@ -583,6 +583,9 @@ inline constexpr int kErrorFailedToDropPrivileges = kUpdaterErrorBase + 85;
 // Failed to create local prefs.
 inline constexpr int kErrorFailedToCreateLocalPrefs = kUpdaterErrorBase + 86;
 
+// An install failed without an error code.
+inline constexpr int kErrorNoErrorCode = kUpdaterErrorBase + 87;
+
 // Policy Management constants.
 // The maximum value allowed for policy AutoUpdateCheckPeriodMinutes.
 inline constexpr int kMaxAutoUpdateCheckPeriodMinutes = 43200;
@@ -660,6 +663,10 @@ inline constexpr base::TimeDelta kInitialDelay = base::Seconds(1);
 inline constexpr base::TimeDelta kServerKeepAliveTime = base::Seconds(10);
 
 inline constexpr base::TimeDelta kCecaConnectionTimeout = base::Seconds(30);
+// Caps the `FetchPolicies` RPC timeout independently of larger
+// launch/connection timeout overrides (e.g. on slow test bots), while staying
+// above CECA's 25s `DMClient` task timeout in production.
+inline constexpr base::TimeDelta kCecaRpcTimeout = base::Seconds(30);
 
 // The maximum number of server starts before the updater uninstalls itself
 // while waiting for the first app registration.
@@ -673,9 +680,11 @@ inline constexpr int kNumAlreadyRunningMaxTries = 4;
 inline constexpr base::TimeDelta kAlreadyRunningRetryInitialDelay =
     base::Seconds(5);
 
-// These are GoogleUpdate error codes, which must be retained by this
-// implementation in order to be backward compatible with the existing update
-// client code in Chrome.
+// The updater keeps these GoogleUpdate error codes for backward compatibility
+// with its callers, such as the update client code in Chrome and the scripts
+// that run installs.
+inline constexpr int GOOPDATE_E_NO_UPDATE_RESPONSE = 0x80040809;
+inline constexpr int GOOPDATE_E_OS_NOT_SUPPORTED = 0x80040811;
 inline constexpr int GOOPDATE_E_APP_INSTALL_DISABLED_BY_POLICY = 0x80040812;
 inline constexpr int GOOPDATE_E_APP_UPDATE_DISABLED_BY_POLICY = 0x80040813;
 inline constexpr int GOOPDATE_E_APP_UPDATE_DISABLED_BY_POLICY_MANUAL =

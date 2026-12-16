@@ -4,10 +4,21 @@
 
 #import "components/autofill/ios/form_util/form_activity_tab_helper.h"
 
+#import <UIKit/UIKit.h>
+
+#import <algorithm>
+#import <cstdint>
 #import <optional>
+#import <ostream>
+#import <string>
+#import <utility>
 #import <vector>
 
+#import "base/apple/foundation_util.h"
 #import "base/feature_list.h"
+#import "base/memory/raw_ptr.h"
+#import "base/scoped_observation.h"
+#import "base/strings/string_number_conversions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/bind.h"
 #import "base/test/ios/wait_util.h"
@@ -24,6 +35,7 @@
 #import "components/autofill/ios/browser/autofill_java_script_feature.h"
 #import "components/autofill/ios/browser/autofill_util.h"
 #import "components/autofill/ios/common/autofill_optimization_features.h"
+#import "components/autofill/ios/common/constants.h"
 #import "components/autofill/ios/common/features.h"
 #import "components/autofill/ios/common/field_data_manager_factory_ios.h"
 #import "components/autofill/ios/common/javascript_feature_util.h"
@@ -45,7 +57,11 @@
 #import "ios/web/public/test/fakes/fake_web_state_observer_util.h"
 #import "ios/web/public/test/js_test_util.h"
 #import "ios/web/public/test/web_test_with_web_state.h"
+#import "ios/web/public/ui/crw_web_view_proxy.h"
+#import "testing/gmock/include/gmock/gmock.h"
+#import "testing/gtest_mac.h"
 #import "testing/platform_test.h"
+#import "url/origin.h"
 
 namespace autofill {
 
@@ -58,6 +74,7 @@ using test::FormDataEq;
 using test::kTrackFormMutationsDelayInMs;
 using test::WithoutUnserializedData;
 using ::testing::_;
+using ::testing::Contains;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Field;
@@ -181,6 +198,7 @@ class FormActivityTabHelperTest : public AutofillTestWithWebState {
   }
 
   void TearDown() override {
+    [web_state()->GetView() removeFromSuperview];
     FormActivityTabHelper* tab_helper =
         FormActivityTabHelper::GetOrCreateForWebState(web_state());
     tab_helper->RemoveObserver(observer_.get());
@@ -188,6 +206,40 @@ class FormActivityTabHelperTest : public AutofillTestWithWebState {
   }
 
  protected:
+  // Attaches the `WebState` view to the key window and makes the web view first
+  // responder so WebKit dispatches trusted `focus` events from
+  // `element.focus()`. Must be called after `LoadHtml()`.
+  [[nodiscard]] bool FocusWebViewInKeyWindow() {
+    bool attached = false;
+    for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
+      UIWindowScene* window_scene = base::apple::ObjCCast<UIWindowScene>(scene);
+      if (!window_scene) {
+        continue;
+      }
+      for (UIWindow* window in window_scene.windows) {
+        if (window.isKeyWindow) {
+          UIView* view = web_state()->GetView();
+          view.frame = window.bounds;
+          [window.rootViewController.view addSubview:view];
+          web_state()->WasShown();
+          attached = true;
+          break;
+        }
+      }
+      if (attached) {
+        break;
+      }
+    }
+    if (!attached) {
+      ADD_FAILURE() << "No key window found for attaching WebState view.";
+      return false;
+    }
+    [web_state()->GetWebViewProxy() becomeFirstResponder];
+    return WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+      return [ExecuteJavaScript(@"document.hasFocus()") isEqual:@YES];
+    });
+  }
+
   WebFrame* WaitForMainFrame(web::ContentWorld content_world) {
     __block WebFrame* main_frame = nullptr;
     EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^bool {
@@ -231,8 +283,6 @@ class FormActivityTabHelperTest : public AutofillTestWithWebState {
 // Tests that a password input element added dynamically is marked as has been
 // password.
 TEST_F(FormActivityTabHelperTest, TestPasswordSymbolSetOnNewElement) {
-  base::test::ScopedFeatureList feature_list(kAutofillTrackPasswordFieldsIos);
-
   // Load an empty page so main_frame exists.
   LoadHtml(@"<div />");
 
@@ -261,8 +311,6 @@ TEST_F(FormActivityTabHelperTest, TestPasswordSymbolSetOnNewElement) {
 // Tests that an input is marked as has been password when the type changes to
 // password.
 TEST_F(FormActivityTabHelperTest, TestPasswordSymbolSetOnTypeChange) {
-  base::test::ScopedFeatureList feature_list(kAutofillTrackPasswordFieldsIos);
-
   LoadHtml(@"<input type='text' id='user'/>"
             "<input type='email' id='email'/>"
             "<input type='password' id='pw'/>");
@@ -292,32 +340,6 @@ TEST_F(FormActivityTabHelperTest, TestPasswordSymbolSetOnTypeChange) {
   // The input still have the attribute set correctly.
   EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^bool {
     return [GetHasBeenPasswordForElement(@"pw") isEqual:@YES];
-  }));
-}
-
-// Tests that a password input is not marked as has been password if the feature
-// is disabled.
-TEST_F(FormActivityTabHelperTest, TestPasswordSymbolFeatureDisabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(kAutofillTrackPasswordFieldsIos);
-
-  LoadHtml(@"<input type='password' id='pw'/>");
-
-  web::WebFramesManager* frames_manager =
-      AutofillJavaScriptFeature::GetInstance()->GetWebFramesManager(
-          web_state());
-  web::WebFrame* main_frame = frames_manager->GetMainWebFrame();
-  ASSERT_TRUE(main_frame);
-
-  FormHandlersJavaScriptFeature::GetInstance()->TrackFormMutations(
-      main_frame, /*mutation_tracking_delay=*/200);
-  ExecuteJavaScript(
-      @"__gCrWeb.getRegisteredApi('autofill').getFunction('extractForms')("
-      @"false);");
-
-  // The Has Been Password symbol is not set since the feature is disabled
-  EXPECT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^bool {
-    return GetHasBeenPasswordForElement(@"pw") == nil;
   }));
 }
 
@@ -444,6 +466,325 @@ TEST_F(FormActivityTabHelperTest, FocusMainFrame) {
   EXPECT_FALSE(info->form_activity.input_missing);
 }
 
+namespace {
+
+// Records `(field_identifier, type, has_user_gesture)` for each observed form
+// activity.
+class FormActivityRecorder : public FormActivityObserver {
+ public:
+  struct ActivityRecord {
+    std::string field_identifier;
+    FormActivityParams::ActivityType type;
+    bool has_user_gesture;
+
+    bool operator==(const ActivityRecord&) const = default;
+  };
+
+  void FormActivityRegistered(web::WebState* web_state,
+                              web::WebFrame* sender_frame,
+                              const FormActivityParams& params) override {
+    records_.push_back(
+        {params.field_identifier, params.type, params.has_user_gesture});
+  }
+
+  const std::vector<ActivityRecord>& records() const { return records_; }
+
+  void Clear() { records_.clear(); }
+
+ private:
+  std::vector<ActivityRecord> records_;
+};
+
+}  // namespace
+
+// Tests that synthetic blur events dispatched after an element has genuinely
+// lost focus are ignored.
+TEST_F(FormActivityTabHelperTest, SyntheticBlurIgnoredAfterElementBlurs) {
+  LoadHtml(@"<form>"
+            "<input type='text' name='username' id='id1'>"
+            "<input type='password' name='password' id='id2'>"
+            "</form>");
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  // Focus `id1`.
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.focus();"
+                    @"el.dispatchEvent(new Event('focus', {bubbles: true}));");
+  TestFormActivityObserver* block_observer = observer_.get();
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->form_activity_info() != nullptr &&
+           block_observer->form_activity_info()->form_activity.type ==
+               FormActivityParams::ActivityType::kFocus;
+  }));
+
+  // Genuinely blur `id1`, delivering the blur once and clearing
+  // `lastFocusedElement`.
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.blur();"
+                    @"el.dispatchEvent(new Event('blur', {bubbles: true}));");
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->form_activity_info()->form_activity.type ==
+           FormActivityParams::ActivityType::kBlur;
+  }));
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Dispatching another synthetic blur on the unfocused `id1` must not produce
+  // a form activity message. Schedule a focus on `id2` on the next macrotask so
+  // FIFO timer ordering guarantees any spurious `blur` message from `id1` is
+  // delivered before `id2`'s focus message reaches the browser.
+  ExecuteJavaScript(@"document.getElementById('id1').dispatchEvent("
+                    @"    new Event('blur', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  var el2 = document.getElementById('id2');"
+                    @"  el2.focus();"
+                    @"  el2.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"}, 0);");
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "id2" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(
+      recorder.records(),
+      Not(Contains(Field(
+          &FormActivityRecorder::ActivityRecord::field_identifier, "id1"))));
+}
+
+// Tests that a pending trusted `focus` event is not downgraded by a same-turn
+// untrusted `focus` and is flushed instead of overwritten when the same field
+// synchronously dispatches a follow-up `keyup` event on the same runloop turn.
+TEST_F(FormActivityTabHelperTest, FocusPreservedBeforeSameTurnKeyUp) {
+  LoadHtml(@"<form>"
+            "<input type='text' name='username' id='id1'>"
+            "</form>");
+  ASSERT_TRUE(FocusWebViewInKeyWindow());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Dispatch a trusted `focus` via `el.focus()`, followed in the same turn by
+  // an untrusted `focus` (which must not downgrade `hasUserGesture`) and a
+  // `keyup` (which must flush the trusted `focus` first).
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.focus();"
+                    @"el.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"el.dispatchEvent("
+                    @"    new KeyboardEvent('keyup', {bubbles: true}));");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "id1" &&
+                 record.type == FormActivityParams::ActivityType::kKeyUp;
+        });
+  }));
+
+  EXPECT_THAT(recorder.records(),
+              ElementsAre(
+                  FormActivityRecorder::ActivityRecord{
+                      "id1", FormActivityParams::ActivityType::kFocus,
+                      /*has_user_gesture=*/true},
+                  FormActivityRecorder::ActivityRecord{
+                      "id1", FormActivityParams::ActivityType::kKeyUp,
+                      /*has_user_gesture=*/false}));
+}
+
+// Tests that a same-turn untrusted `blur` does not overwrite a pending trusted
+// `focus` message.
+TEST_F(FormActivityTabHelperTest,
+       SameTurnUntrustedBlurDoesNotOverwriteTrustedFocus) {
+  LoadHtml(@"<form>"
+            "<input type='text' name='username' id='id1'>"
+            "<input type='text' name='sentinel' id='sentinel'>"
+            "</form>");
+  ASSERT_TRUE(FocusWebViewInKeyWindow());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Dispatch a trusted `focus` via `el.focus()`, followed in the same turn by
+  // a synthetic (untrusted) `blur` while `el` stays focused, then focus
+  // `sentinel` on the next macrotask so any trailing untrusted `blur` would
+  // arrive before `sentinel`'s `focus`.
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.focus();"
+                    @"el.dispatchEvent(new Event('blur', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  document.getElementById('sentinel').focus();"
+                    @"}, 0);");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+
+  EXPECT_THAT(recorder.records(),
+              ElementsAre(
+                  FormActivityRecorder::ActivityRecord{
+                      "id1", FormActivityParams::ActivityType::kFocus,
+                      /*has_user_gesture=*/true},
+                  FormActivityRecorder::ActivityRecord{
+                      "sentinel", FormActivityParams::ActivityType::kFocus,
+                      /*has_user_gesture=*/true}));
+}
+
+// Tests that a same-turn synthetic `reset` event does not overwrite a pending
+// trusted `focus` message.
+TEST_F(FormActivityTabHelperTest,
+       SameTurnSyntheticResetDoesNotOverwriteTrustedFocus) {
+  LoadHtml(@"<form>"
+            "<input type='text' name='username' id='id1'>"
+            "<input type='text' name='sentinel' id='sentinel'>"
+            "</form>");
+  ASSERT_TRUE(FocusWebViewInKeyWindow());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Dispatch a trusted `focus` via `el.focus()`, followed in the same turn by
+  // a synthetic `reset`, then focus `sentinel` on the next macrotask.
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.focus();"
+                    @"el.dispatchEvent(new Event('reset', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  document.getElementById('sentinel').focus();"
+                    @"}, 0);");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+
+  EXPECT_THAT(recorder.records(),
+              ElementsAre(
+                  FormActivityRecorder::ActivityRecord{
+                      "id1", FormActivityParams::ActivityType::kFocus,
+                      /*has_user_gesture=*/true},
+                  FormActivityRecorder::ActivityRecord{
+                      "sentinel", FormActivityParams::ActivityType::kFocus,
+                      /*has_user_gesture=*/true}));
+}
+
+namespace {
+
+// Disables `kAutofillScopeFormActivityToFocusedFieldIos` before
+// `FormActivityTabHelperTest` constructs its `WebState`.
+class DisableFormActivityScopingSetup {
+ public:
+  DisableFormActivityScopingSetup() {
+    scoped_feature_list_.InitAndDisableFeature(
+        kAutofillScopeFormActivityToFocusedFieldIos);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+class FormActivityTabHelperScopingDisabledTest
+    : public DisableFormActivityScopingSetup,
+      public FormActivityTabHelperTest {};
+
+// Tests that disabling `kAutofillScopeFormActivityToFocusedFieldIos` wires the
+// JS feature placeholder to false and restores legacy `sendMessageOnNextLoop`
+// and `blur` behavior.
+TEST_F(FormActivityTabHelperScopingDisabledTest,
+       DisabledScopingFlagRestoresLegacyJsBehavior) {
+  LoadHtml(@"<form>"
+            "<input type='text' name='username' id='id1'>"
+            "<input type='password' name='password' id='id2'>"
+            "</form>");
+  ASSERT_TRUE(FocusWebViewInKeyWindow());
+
+  EXPECT_TRUE([ExecuteJavaScript(
+      @"__gCrWeb.getRegisteredApi('autofill_form_features')."
+      @"getFunction("
+      @"'isAutofillScopeFormActivityToFocusedFieldEnabled')();") isEqual:@NO]);
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Without scoping, a same-turn `keyup` overwrites the pending trusted `focus`
+  // instead of flushing it first.
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.focus();"
+                    @"el.dispatchEvent("
+                    @"    new KeyboardEvent('keyup', {bubbles: true}));");
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return !recorder_ptr->records().empty();
+  }));
+  EXPECT_THAT(recorder.records(),
+              ElementsAre(FormActivityRecorder::ActivityRecord{
+                  "id1", FormActivityParams::ActivityType::kKeyUp,
+                  /*has_user_gesture=*/false}));
+
+  // Without scoping, a genuine `blur` does not clear `lastFocusedElement`, so a
+  // subsequent synthetic `blur` on `id1` is still delivered before `id2` focus.
+  recorder.Clear();
+  ExecuteJavaScript(@"var el = document.getElementById('id1');"
+                    @"el.blur();"
+                    @"el.dispatchEvent(new Event('blur', {bubbles: true}));");
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return !recorder_ptr->records().empty();
+  }));
+
+  recorder.Clear();
+  ExecuteJavaScript(@"document.getElementById('id1').dispatchEvent("
+                    @"    new Event('blur', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  var el2 = document.getElementById('id2');"
+                    @"  el2.focus();"
+                    @"  el2.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"}, 0);");
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "id2" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(recorder.records(),
+              Contains(FormActivityRecorder::ActivityRecord{
+                  "id1", FormActivityParams::ActivityType::kBlur,
+                  /*has_user_gesture=*/false}));
+}
+
+}  // namespace
+
 // Tests using only fakes do not need to create a real WebState.
 using FormActivityTabHelperUnitTest = PlatformTest;
 
@@ -527,6 +868,217 @@ TEST_F(FormActivityTabHelperUnitTest, ReentrantObserverNotification) {
   EXPECT_TRUE(test_observer.form_removal_info());
 }
 
+namespace {
+
+// Observer that removes the sender frame while being notified, emulating a
+// frame destroyed by a nested run loop during observer notifications.
+class FrameRemovingFormActivityObserver : public FormActivityObserver {
+ public:
+  explicit FrameRemovingFormActivityObserver(
+      web::FakeWebFramesManager* frames_manager)
+      : frames_manager_(frames_manager) {}
+
+  void FormActivityRegistered(web::WebState* web_state,
+                              web::WebFrame* sender_frame,
+                              const FormActivityParams& params) override {
+    frames_manager_->RemoveWebFrame(sender_frame->GetFrameId());
+  }
+
+  void FormRemoved(web::WebState* web_state,
+                   web::WebFrame* sender_frame,
+                   const FormRemovalParams& params) override {
+    frames_manager_->RemoveWebFrame(sender_frame->GetFrameId());
+  }
+
+ private:
+  raw_ptr<web::FakeWebFramesManager> frames_manager_;
+};
+
+// Test fixture for notifications where the sender frame is destroyed by an
+// observer before all observers are notified.
+class FormActivityTabHelperFrameDestroyedTest : public PlatformTest {
+ protected:
+  FormActivityTabHelperFrameDestroyedTest() {
+    auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+    frames_manager_ = frames_manager.get();
+    web_state_.SetWebFramesManager(ContentWorldForAutofillJavascriptFeatures(),
+                                   std::move(frames_manager));
+    auto main_frame =
+        web::FakeWebFrame::CreateMainWebFrame(GURL("https://chromium.test/"));
+    frame_id_ = main_frame->GetFrameId();
+    frame_origin_ = main_frame->GetSecurityOrigin();
+    frames_manager_->AddWebFrame(std::move(main_frame));
+
+    tab_helper_ = FormActivityTabHelper::GetOrCreateForWebState(&web_state_);
+    frame_removing_observer_ =
+        std::make_unique<FrameRemovingFormActivityObserver>(frames_manager_);
+    test_observer_ = std::make_unique<TestFormActivityObserver>(&web_state_);
+    // Observers are notified in insertion order, so `test_observer_` is
+    // notified after the frame is removed.
+    tab_helper_->AddObserver(frame_removing_observer_.get());
+    tab_helper_->AddObserver(test_observer_.get());
+  }
+
+  ~FormActivityTabHelperFrameDestroyedTest() override {
+    tab_helper_->RemoveObserver(test_observer_.get());
+    tab_helper_->RemoveObserver(frame_removing_observer_.get());
+  }
+
+  // Sends a form message with `body` from the main frame.
+  void SendMessage(base::DictValue body) {
+    web::ScriptMessage message(std::make_unique<base::Value>(std::move(body)),
+                               /*is_user_interacting=*/true,
+                               /*is_main_frame=*/true,
+                               /*request_url=*/std::nullopt, frame_origin_);
+    tab_helper_->OnFormMessageReceived(&web_state_, message);
+  }
+
+  web::FakeWebState web_state_;
+  raw_ptr<web::FakeWebFramesManager> frames_manager_;
+  std::string frame_id_;
+  url::Origin frame_origin_;
+  raw_ptr<FormActivityTabHelper> tab_helper_;
+  std::unique_ptr<FrameRemovingFormActivityObserver> frame_removing_observer_;
+  std::unique_ptr<TestFormActivityObserver> test_observer_;
+};
+
+}  // namespace
+
+// Tests that observers are no longer notified of form activity once the sender
+// frame is destroyed during notifications.
+TEST_F(FormActivityTabHelperFrameDestroyedTest, FormActivity) {
+  SendMessage(base::DictValue()
+                  .Set("command", "form.activity")
+                  .Set("frameID", frame_id_)
+                  .Set("formName", "form1")
+                  .Set("formRendererID", "1")
+                  .Set("fieldIdentifier", "id1")
+                  .Set("fieldRendererID", "2")
+                  .Set("fieldType", "text")
+                  .Set("type", "focus")
+                  .Set("value", "")
+                  .Set("hasUserGesture", true));
+
+  EXPECT_FALSE(frames_manager_->GetFrameWithId(frame_id_));
+  EXPECT_FALSE(test_observer_->form_activity_info());
+}
+
+// Tests that observers are no longer notified of form removal once the sender
+// frame is destroyed during notifications.
+TEST_F(FormActivityTabHelperFrameDestroyedTest, FormRemoval) {
+  SendMessage(base::DictValue()
+                  .Set("command", "form.removal")
+                  .Set("frameID", frame_id_)
+                  .Set("removedFormIDs", "[\"1\"]")
+                  .Set("removedFieldIDs", "[]"));
+
+  EXPECT_FALSE(frames_manager_->GetFrameWithId(frame_id_));
+  EXPECT_FALSE(test_observer_->form_removal_info());
+}
+
+using FormActivityTabHelperSubmissionCountTest = PlatformTest;
+
+// Tests that malformed `form.submit.count` messages record `kCantParse` and do
+// not crash or hang, while valid messages record the expected histograms.
+TEST_F(FormActivityTabHelperSubmissionCountTest, Validation) {
+  web::FakeWebState web_state;
+  FormActivityTabHelper* tab_helper =
+      FormActivityTabHelper::GetOrCreateForWebState(&web_state);
+  auto send_message = [&](base::DictValue body) {
+    web::ScriptMessage message(std::make_unique<base::Value>(std::move(body)),
+                               /*is_user_interacting=*/true,
+                               /*is_main_frame=*/true,
+                               /*request_url=*/std::nullopt, url::Origin());
+    tab_helper->OnFormMessageReceived(&web_state, message);
+  };
+
+  base::HistogramTester histogram_tester;
+
+  // Missing all fields.
+  send_message(base::DictValue().Set("command", "form.submit.count"));
+  // Invalid source.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 99)
+                   .Set("htmlEvent", 1)
+                   .Set("programmatic", 0));
+  // Fractional source.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0.5)
+                   .Set("htmlEvent", 1)
+                   .Set("programmatic", 0));
+  // Out-of-int-range source.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 1.0e20)
+                   .Set("htmlEvent", 1)
+                   .Set("programmatic", 0));
+  // Missing htmlEvent.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("programmatic", 1));
+  // Missing programmatic.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("htmlEvent", 1));
+  // Negative count.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("htmlEvent", -1)
+                   .Set("programmatic", 0));
+  // Excessive count.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("htmlEvent", 1.0e9)
+                   .Set("programmatic", 0));
+  // Fractional count.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("htmlEvent", 1.5)
+                   .Set("programmatic", 0));
+
+  histogram_tester.ExpectBucketCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.PerType."
+      "FromAll",
+      CountedSubmissionType::kCantParse, 9);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.BatchSize",
+      0);
+
+  // Valid message.
+  send_message(base::DictValue()
+                   .Set("command", "form.submit.count")
+                   .Set("source", 0)
+                   .Set("htmlEvent", 2)
+                   .Set("programmatic", 1));
+
+  histogram_tester.ExpectBucketCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.PerType."
+      "FromInstant",
+      CountedSubmissionType::kHtmlEvent, 2);
+  histogram_tester.ExpectBucketCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.PerType."
+      "FromInstant",
+      CountedSubmissionType::kProgrammatic, 1);
+  histogram_tester.ExpectBucketCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.PerType."
+      "FromAll",
+      CountedSubmissionType::kHtmlEvent, 2);
+  histogram_tester.ExpectBucketCount(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.PerType."
+      "FromAll",
+      CountedSubmissionType::kProgrammatic, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.iOS.FormActivity.SubmissionDetectedBeforeProcessing.BatchSize",
+      3, 1);
+}
+
 // Tests that focus event from same-origin iframe correctly delivered to
 // WebStateObserver.
 TEST_F(FormActivityTabHelperTest, FocusSameOriginIFrame) {
@@ -573,16 +1125,41 @@ TEST_F(FormActivityTabHelperTest, AddCustomElement) {
   }));
 }
 
-// Test fixture verifying the behavior of FormActivityTabHelper when handling
-// form mutation events.
-class FormMutationTest : public base::test::WithFeatureOverride,
-                         public FormActivityTabHelperTest {
- public:
-  FormMutationTest()
-      : base::test::WithFeatureOverride(
-            features::kAutofillTrackFormMutationsOptimizationIos) {}
-  void SetUp() override { FormActivityTabHelperTest::SetUp(); }
+// Parameters for `FormMutationTest` covering all combinations of the form
+// search and form mutation tracking optimization flags.
+struct FormMutationTestParams {
+  const char* name;
+  bool optimize_form_search;
+  bool optimize_track_form_mutations;
+};
 
+void PrintTo(const FormMutationTestParams& params, std::ostream* os) {
+  *os << params.name;
+}
+
+// Initializes feature flags before `FormActivityTabHelperTest` constructs its
+// `WebTaskEnvironment`.
+class FormMutationFeatureSetup
+    : public ::testing::WithParamInterface<FormMutationTestParams> {
+ public:
+  FormMutationFeatureSetup() {
+    scoped_feature_list_.InitWithFeatureStates({
+        {features::kAutofillOptimizationFormSearchIos,
+         GetParam().optimize_form_search},
+        {features::kAutofillTrackFormMutationsOptimizationIos,
+         GetParam().optimize_track_form_mutations},
+    });
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Test fixture verifying the behavior of FormActivityTabHelper when handling
+// form mutation events. `FormMutationFeatureSetup` must stay first for the
+// feature flags to be initialized before the helper.
+class FormMutationTest : public FormMutationFeatureSetup,
+                         public FormActivityTabHelperTest {
  protected:
   // Loads the specified HTML content, prepares for form mutation tracking.
   void LoadHtmlForMutationTest(NSString* html) {
@@ -637,8 +1214,8 @@ class FormMutationTest : public base::test::WithFeatureOverride,
     __block TestFormRemovalInfo* info = nil;
 
     // Wait for form removal message delivery.
-    bool form_removal_info_received = WaitUntilConditionOrTimeout(
-        base::Milliseconds(kTrackFormMutationsDelayInMs * 2), ^{
+    bool form_removal_info_received =
+        WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
           info = block_observer->form_removal_info();
           return info != nil;
         });
@@ -697,40 +1274,69 @@ TEST_P(FormMutationTest, PasswordFormRemovalRegistered) {
               ElementsAre(FormRendererId(1)));
   EXPECT_THAT(form_removal_params.value().removed_unowned_fields, IsEmpty());
 
-  if (IsParamFeatureEnabled()) {
-    // Wait for the second event (form_changed) to be received.
-    ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^bool {
-      return observer_->form_activity_info() != nullptr;
-    }));
-    ValidateParamsAfterFormChangedEvent(
-        observer_->form_activity_info()->form_activity);
+  histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.DropCount",
+                                       /*sample=*/0,
+                                       /*expected_bucket_count=*/1);
+  histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendCount",
+                                       /*sample=*/1,
+                                       /*expected_bucket_count=*/1);
+  histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendRatio",
+                                       /*sample=*/100,
+                                       /*expected_bucket_count=*/1);
 
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.DropCount",
-                                         /*sample=*/0,
-                                         /*expected_bucket_count=*/1);
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendCount",
-                                         /*sample=*/2,
-                                         /*expected_bucket_count=*/1);
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendRatio",
-                                         /*sample=*/100,
-                                         /*expected_bucket_count=*/1);
-  } else {
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.DropCount",
-                                         /*sample=*/0,
-                                         /*expected_bucket_count=*/1);
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendCount",
-                                         /*sample=*/1,
-                                         /*expected_bucket_count=*/1);
-    histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendRatio",
-                                         /*sample=*/100,
-                                         /*expected_bucket_count=*/1);
+  // Validates that only the removal event is received, since `form.removal`
+  // already covers the fields removed with the form.
+  ASSERT_FALSE(WaitUntilConditionOrTimeout(
+      base::Milliseconds(kTrackFormMutationsDelayInMs * 2), ^bool {
+        return observer_->number_of_events_received() > 1;
+      }));
+  EXPECT_FALSE(observer_->form_activity_info());
+}
 
-    // Validate that only one removal event is received.
-    ASSERT_FALSE(WaitUntilConditionOrTimeout(
-        base::Milliseconds(kTrackFormMutationsDelayInMs * 2), ^bool {
-          return observer_->number_of_events_received() > 1;
-        }));
-  }
+// Tests that removing a form whose field was registered before the form
+// sends only `form.removal` and no `form_changed`.
+TEST_P(FormMutationTest, RemoveFormWithFieldRegisteredFirst) {
+  LoadHtml(@"<input id='field'>");
+  ASSERT_TRUE(SetUpUniqueIDs());
+
+  ExecuteJavaScript(@"const form = document.createElement('form');"
+                    @"form.id = 'form1';"
+                    @"form.appendChild(document.getElementById('field'));"
+                    @"document.body.appendChild(form);"
+                    @"true;");
+  ASSERT_TRUE(SetUpUniqueIDs());
+  TrackFormMutations(WaitForMainFrame());
+
+  ASSERT_TRUE(RemoveElement(/*element_id=*/@"form1"));
+  histogram_tester_.ExpectUniqueSample("Autofill.iOS.FormActivity.SendCount",
+                                       /*sample=*/1,
+                                       /*expected_bucket_count=*/1);
+  EXPECT_FALSE(observer_->form_activity_info());
+}
+
+// Tests that removing a registered field into an unregistered detached form
+// falls back to `form_changed` rather than sending `form.removal`.
+TEST_P(FormMutationTest, RemoveFieldIntoUnregisteredForm) {
+  LoadHtmlForMutationTest(@"<input id='field'>");
+
+  ExecuteJavaScript(@"document.createElement('form').appendChild("
+                    @"    document.getElementById('field')); true;");
+
+  ExpectFormChangedEvent();
+  EXPECT_FALSE(observer_->form_removal_info());
+}
+
+// Tests that removing an unowned control that is no longer autofillable
+// triggers `form_changed`, since `form.removal` doesn't report it.
+TEST_P(FormMutationTest, RemoveRegisteredControlTurnedHidden) {
+  LoadHtmlForMutationTest(@"<input id='field' type='text'>");
+
+  ExecuteJavaScript(@"const field = document.getElementById('field');"
+                    @"field.type = 'hidden';"
+                    @"field.remove();");
+
+  ExpectFormChangedEvent();
+  EXPECT_FALSE(observer_->form_removal_info());
 }
 
 // Tests that removing non-password form triggers
@@ -1199,7 +1805,957 @@ TEST_P(FormMutationTest, OptimizedFormMutations_ThrottledAcrossTicks) {
                                        /*expected_bucket_count=*/1);
 }
 
-INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(FormMutationTest);
+INSTANTIATE_TEST_SUITE_P(
+    /* No InstantiationName */,
+    FormMutationTest,
+    ::testing::Values(
+        FormMutationTestParams{
+            .name = "Standard",
+            .optimize_form_search = false,
+            .optimize_track_form_mutations = false,
+        },
+        FormMutationTestParams{
+            .name = "FormSearch",
+            .optimize_form_search = true,
+            .optimize_track_form_mutations = false,
+        },
+        FormMutationTestParams{
+            .name = "TrackFormMutations",
+            .optimize_form_search = false,
+            .optimize_track_form_mutations = true,
+        },
+        FormMutationTestParams{
+            .name = "FormSearchAndTrackFormMutations",
+            .optimize_form_search = true,
+            .optimize_track_form_mutations = true,
+        }),
+    [](const ::testing::TestParamInfo<FormMutationTestParams>& info) {
+      return std::string(info.param.name);
+    });
+
+namespace {
+
+// HTML containing a form with two text fields in a container, and a class
+// hiding the elements.
+constexpr NSString* kHiddenFieldsTestHTML =
+    @"<style>.gone { display: none; }</style>"
+     "<div id='outer'>"
+     "<form id='f'><input id='a'><input id='b'></form>"
+     "</div>";
+
+// Hides the form in `kHiddenFieldsTestHTML`.
+constexpr NSString* kHideFormScript =
+    @"document.getElementById('f').style.display = 'none';";
+
+// Returns the value of the JS feature placeholder wired to
+// `kAutofillReportHiddenFormsIos`.
+constexpr NSString* kIsHiddenFormsFeatureEnabledScript =
+    @"__gCrWeb.getRegisteredApi('autofill_form_features')"
+     ".getFunction('isAutofillReportHiddenFormsEnabled')()";
+
+// Returns true if `form.removal` messages were recorded and all of them report
+// removed forms.
+constexpr NSString* kRemovalMessagesReportRemovedFormsScript =
+    @"window.__gCrRemovalMessages.length > 0 &&"
+     " window.__gCrRemovalMessages.every(m => 'removedFormIDs' in m)";
+
+// Records the `form.removal` messages sent to the browser in
+// `window.__gCrRemovalMessages`, since `TestFormActivityObserver` only keeps
+// the last one. Also records whether the last `input` event was trusted in
+// `window.__gCrLastInputTrusted`.
+constexpr NSString* kRecordFormRemovalMessagesScript =
+    @"(() => {"
+     "  window.__gCrRemovalMessages = [];"
+     "  const proto = Object.getPrototypeOf("
+     "      window.webkit.messageHandlers['FormHandlersMessage']);"
+     "  const postMessage = proto.postMessage;"
+     "  proto.postMessage = function(message) {"
+     "    if (message && message.command === 'form.removal') {"
+     "      window.__gCrRemovalMessages.push(message);"
+     "    }"
+     "    return postMessage.apply(this, arguments);"
+     "  };"
+     "  document.addEventListener('input', (event) => {"
+     "    window.__gCrLastInputTrusted = event.isTrusted;"
+     "  }, true);"
+     "})();"
+     "true;";
+
+}  // namespace
+
+// Test fixture base for the reports of typed-in fields that become hidden.
+// Classes setting up features must be listed before it in the base classes, so
+// that the features are initialized before the helper.
+class FormHiddenFieldsTestBase : public FormActivityTabHelperTest {
+ protected:
+  // Loads `html`, tracks form mutations, focuses the web view so that typing
+  // dispatches trusted events, and records the `form.removal` messages.
+  [[nodiscard]] bool LoadHtmlAndTrack(NSString* html) {
+    LoadHtml(html);
+    WebFrame* main_frame = WaitForMainFrame();
+    if (!main_frame) {
+      return false;
+    }
+    TrackFormMutations(main_frame);
+    if (HasFatalFailure() || !FocusWebViewInKeyWindow()) {
+      return false;
+    }
+    if (![ExecuteJavaScript(kRecordFormRemovalMessagesScript) isEqual:@YES]) {
+      ADD_FAILURE() << "Failed to record the form.removal messages.";
+      return false;
+    }
+    return true;
+  }
+
+  // Focuses the field with `field_id` and types text in it, which must dispatch
+  // a trusted `input` event.
+  [[nodiscard]] bool TypeInto(NSString* field_id) {
+    ExecuteJavaScript([NSString
+        stringWithFormat:@"(() => {"
+                          "  window.__gCrLastInputTrusted = false;"
+                          "  document.getElementById('%@').focus();"
+                          "  document.execCommand('insertText', false, 'abc');"
+                          "})();"
+                          "true;",
+                         field_id]);
+    if (![ExecuteJavaScript(@"window.__gCrLastInputTrusted") isEqual:@YES]) {
+      ADD_FAILURE() << "Typing in '" << base::SysNSStringToUTF8(field_id)
+                    << "' didn't dispatch a trusted input event.";
+      return false;
+    }
+    return true;
+  }
+
+  // Waits until the pending checks for hidden typed-in fields ran. They are
+  // scheduled before the timer used here, and with a shorter delay, which makes
+  // the expectations of no report deterministic.
+  [[nodiscard]] bool FlushChecks() {
+    ExecuteJavaScript([NSString
+        stringWithFormat:@"window.__gCrFlushed = false;"
+                          "setTimeout(() => { window.__gCrFlushed = true; }, "
+                          "%d);"
+                          "true;",
+                         3 * kTrackFormMutationsDelayInMs]);
+    return WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+      return [ExecuteJavaScript(@"window.__gCrFlushed") isEqual:@YES];
+    });
+  }
+
+  // Returns the renderer ID of the element with `element_id`.
+  NSString* RendererId(NSString* element_id) {
+    return ExecuteJavaScript([NSString
+        stringWithFormat:
+            @"document.getElementById('%@').getAttribute('__gCrUniqueID')",
+            element_id]);
+  }
+
+  // Returns the renderer ID of the element with `element_id`, as parsed by the
+  // browser.
+  template <typename IDType>
+  IDType ParsedRendererId(NSString* element_id) {
+    uint32_t renderer_id = 0;
+    EXPECT_TRUE(base::StringToUint(
+        base::SysNSStringToUTF8(RendererId(element_id)), &renderer_id));
+    return IDType(renderer_id);
+  }
+
+  // Waits until the browser passes the params of a `form.removal` message
+  // reporting hidden elements to the observer, and returns a copy of them, or
+  // `std::nullopt` if it doesn't. The copy stays valid when a later message
+  // replaces the observer's params, e.g. while `ExecuteJavaScript()` spins the
+  // run loop.
+  std::optional<FormRemovalParams> WaitForHiddenElementsParams() {
+    TestFormActivityObserver* block_observer = observer_.get();
+    const bool received =
+        WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+          const TestFormRemovalInfo* info = block_observer->form_removal_info();
+          return info &&
+                 (!info->form_removal_params.hidden_forms.empty() ||
+                  !info->form_removal_params.hidden_unowned_fields.empty());
+        });
+    if (!received) {
+      return std::nullopt;
+    }
+    return observer_->form_removal_info()->form_removal_params;
+  }
+
+  // Returns the `HiddenMessages()` entry of a message reporting the form with
+  // `form_id` as hidden.
+  NSString* HiddenFormEntry(NSString* form_id) {
+    return [NSString stringWithFormat:@"[\"%@\"]|[]", RendererId(form_id)];
+  }
+
+  // Returns the `HiddenMessages()` entry of a message reporting the unowned
+  // field with `field_id` as hidden.
+  NSString* HiddenFieldEntry(NSString* field_id) {
+    return [NSString stringWithFormat:@"[]|[\"%@\"]", RendererId(field_id)];
+  }
+
+  // Returns the hidden forms and fields of each recorded `form.removal` message
+  // reporting hidden elements, as "<hiddenFormIDs>|<hiddenFieldIDs>" entries
+  // separated by ";".
+  NSString* HiddenMessages() {
+    return ExecuteJavaScript(
+        @"window.__gCrRemovalMessages"
+        @"    .filter(m => 'hiddenFormIDs' in m || 'hiddenFieldIDs' in m)"
+        @"    .map(m => m.hiddenFormIDs + '|' + m.hiddenFieldIDs)"
+        @"    .join(';')");
+  }
+
+  // Waits until `HiddenMessages()` returns `expected`, and checks that it still
+  // does once the pending checks ran, i.e. that no other message follows.
+  [[nodiscard]] ::testing::AssertionResult WaitForHiddenMessages(
+      NSString* expected) {
+    const bool received =
+        WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+          return [expected isEqual:HiddenMessages()];
+        });
+    if (!FlushChecks()) {
+      return ::testing::AssertionFailure()
+             << "The pending checks for hidden fields didn't run.";
+    }
+    NSString* messages = HiddenMessages();
+    if (!received || ![expected isEqual:messages]) {
+      return ::testing::AssertionFailure()
+             << "Expected the hidden messages \""
+             << base::SysNSStringToUTF8(expected) << "\", got \""
+             << base::SysNSStringToUTF8([messages description]) << "\".";
+    }
+    return ::testing::AssertionSuccess();
+  }
+};
+
+// Enables `kAutofillReportHiddenFormsIos` before `FormActivityTabHelperTest`
+// constructs its `WebTaskEnvironment`, so that the JS feature placeholders are
+// replaced with these values. `kAutofillSubmissionDetectionIframesIos` is
+// disabled, so that only the edits of text and password fields are tracked.
+class EnableHiddenFormsSetup {
+ public:
+  EnableHiddenFormsSetup() {
+    scoped_feature_list_.InitWithFeatures(
+        {kAutofillReportHiddenFormsIos},
+        {kAutofillSubmissionDetectionIframesIos});
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Test fixture verifying that the typed-in fields that become hidden are
+// reported in `form.removal` messages. `EnableHiddenFormsSetup` must stay first
+// for the feature flag to be initialized before the helper.
+class FormHiddenFieldsTest : public EnableHiddenFormsSetup,
+                             public FormHiddenFieldsTestBase {
+ protected:
+  // Types in a field of the form in `kHiddenFieldsTestHTML`, runs
+  // `hide_script`, and expects the form to be reported once as hidden.
+  void ExpectTrackedFormReportedAfter(NSString* hide_script) {
+    ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+    ASSERT_TRUE(TypeInto(@"a"));
+
+    ExecuteJavaScript(hide_script);
+
+    EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+    // The message has no batch metadata, so that the form mutation metrics are
+    // unchanged.
+    EXPECT_NSEQ(@NO, ExecuteJavaScript(@"window.__gCrRemovalMessages.some("
+                                       @"    m => 'metadata' in m)"));
+    // The browser passes the hidden form to the observers.
+    std::optional<FormRemovalParams> params = WaitForHiddenElementsParams();
+    ASSERT_TRUE(params);
+    EXPECT_THAT(params->hidden_forms,
+                ElementsAre(ParsedRendererId<FormRendererId>(@"f")));
+    EXPECT_THAT(params->hidden_unowned_fields, IsEmpty());
+    EXPECT_THAT(params->removed_forms, IsEmpty());
+    EXPECT_THAT(params->removed_unowned_fields, IsEmpty());
+  }
+};
+
+// Tests that `kAutofillReportHiddenFormsIos` is wired to the JS feature
+// placeholder.
+TEST_F(FormHiddenFieldsTest, FeatureWiredToPlaceholder) {
+  LoadHtml(@"<div></div>");
+  ASSERT_TRUE(WaitForMainFrame());
+
+  EXPECT_NSEQ(@YES, ExecuteJavaScript(kIsHiddenFormsFeatureEnabledScript));
+}
+
+// Tests that the tracked form hidden with `display: none` is reported.
+TEST_F(FormHiddenFieldsTest, HidesTrackedFormWithDisplayNone) {
+  ExpectTrackedFormReportedAfter(kHideFormScript);
+}
+
+// Tests that the tracked form hidden with `visibility: hidden` is reported.
+TEST_F(FormHiddenFieldsTest, HidesTrackedFormWithVisibilityHidden) {
+  ExpectTrackedFormReportedAfter(
+      @"document.getElementById('f').style.visibility = 'hidden';");
+}
+
+// Tests that the tracked form hidden with the `hidden` attribute is reported.
+TEST_F(FormHiddenFieldsTest, HidesTrackedFormWithHiddenAttribute) {
+  ExpectTrackedFormReportedAfter(
+      @"document.getElementById('f').hidden = true;");
+}
+
+// Tests that the tracked form hidden by a class added to an ancestor is
+// reported.
+TEST_F(FormHiddenFieldsTest, HidesTrackedFormWithAncestorClass) {
+  ExpectTrackedFormReportedAfter(
+      @"document.getElementById('outer').classList.add('gone');");
+}
+
+// Tests that the tracked form hidden by the inline style of an ancestor is
+// reported.
+TEST_F(FormHiddenFieldsTest, HidesTrackedFormWithAncestorStyle) {
+  ExpectTrackedFormReportedAfter(
+      @"document.getElementById('outer').style.display = 'none';");
+}
+
+// Tests that the tracked form is reported when the `<dialog>` containing it is
+// closed, which removes its `open` attribute.
+TEST_F(FormHiddenFieldsTest, TrackedFormHiddenByClosingDialog) {
+  ASSERT_TRUE(LoadHtmlAndTrack(
+      @"<dialog id='d' open><form id='f'><input id='a'></form></dialog>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('d').close();");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that hiding a form where the user didn't type isn't reported.
+TEST_F(FormHiddenFieldsTest, UntouchedFormNotReported) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f1'><input id='a1'></form>"
+                                "<form id='f2'><input id='a2'></form>"));
+  ASSERT_TRUE(TypeInto(@"a1"));
+
+  ExecuteJavaScript(@"document.getElementById('f2').style.display = 'none';");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('f1').style.display = 'none';");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f1")));
+}
+
+// Tests that hiding a form isn't reported if the user didn't type.
+TEST_F(FormHiddenFieldsTest, NoTypingNoReport) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+
+  ExecuteJavaScript(kHideFormScript);
+
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+}
+
+// Tests that fields edited with untrusted events aren't tracked.
+TEST_F(FormHiddenFieldsTest, UntrustedInputNotTracked) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  ExecuteJavaScript(
+      @"(() => {"
+      @"  const field = document.getElementById('a');"
+      @"  field.focus();"
+      @"  field.value = 'abc';"
+      @"  field.dispatchEvent(new Event('input', {bubbles: true}));"
+      @"})();"
+      @"true;");
+
+  ExecuteJavaScript(kHideFormScript);
+
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+}
+
+// Tests that the tracked form is reported when a container inside the form
+// hides all its fields.
+TEST_F(FormHiddenFieldsTest, ContainerInsideFormHidden) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><div id='inner'>"
+                                "<input id='a'><input id='b'>"
+                                "</div></form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(
+      @"document.getElementById('inner').style.display = 'none';");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that the tracked form isn't reported while one of its fields is
+// visible, and that it is reported once that field is hidden even though the
+// user didn't type in it.
+TEST_F(FormHiddenFieldsTest, FormReportedOnlyWhenAllFieldsHidden) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'>"
+                                "<div id='step1'><input id='a'></div>"
+                                "<div id='step2'><input id='b'></div>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(
+      @"document.getElementById('step1').style.display = 'none';");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(
+      @"document.getElementById('step2').style.display = 'none';");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a visible control that isn't autofillable, e.g. a submit input,
+// doesn't keep the tracked form visible.
+TEST_F(FormHiddenFieldsTest, VisibleNonAutofillableControlIgnored) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'>"
+                                "<div id='inner'><input id='a'></div>"
+                                "<input type='submit'>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(
+      @"document.getElementById('inner').style.display = 'none';");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that the tracked form is reported when its controls are replaced with a
+// confirmation message, since the form itself isn't removed.
+TEST_F(FormHiddenFieldsTest, FormReplacedWithConfirmationReported) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'>"
+                                "<input type='submit'></form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('f').innerHTML ="
+                    @"    '<p>Thank you</p>'; true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a hidden unowned typed-in field is reported.
+TEST_F(FormHiddenFieldsTest, HiddenUnownedFieldReported) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<div id='c'><input id='u'></div>"));
+  ASSERT_TRUE(TypeInto(@"u"));
+
+  ExecuteJavaScript(@"document.getElementById('c').hidden = true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFieldEntry(@"u")));
+  // The browser passes the hidden unowned field to the observers.
+  std::optional<FormRemovalParams> params = WaitForHiddenElementsParams();
+  ASSERT_TRUE(params);
+  EXPECT_THAT(params->hidden_unowned_fields,
+              ElementsAre(ParsedRendererId<FieldRendererId>(@"u")));
+  EXPECT_THAT(params->hidden_forms, IsEmpty());
+  EXPECT_THAT(params->removed_forms, IsEmpty());
+  EXPECT_THAT(params->removed_unowned_fields, IsEmpty());
+}
+
+// Tests that typing in a `<textarea>`, which doesn't update the browser's last
+// interacted form, neither replaces the tracked form nor is reported when it is
+// hidden.
+TEST_F(FormHiddenFieldsTest, TextAreaEditKeepsTrackedForm) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<textarea id='t'></textarea>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ASSERT_TRUE(TypeInto(@"t"));
+
+  ExecuteJavaScript(@"document.getElementById('f').style.display = 'none';"
+                    @"document.getElementById('t').hidden = true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a visible `<textarea>` keeps the tracked form visible until it is
+// hidden too. Unlike the tracked field types (text fields and `<select>`
+// elements), the controls that keep a form visible include every autofillable
+// control.
+TEST_F(FormHiddenFieldsTest, VisibleTextAreaKeepsTrackedFormVisible) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'>"
+                                "<div id='s1'><input id='a'></div>"
+                                "<textarea id='t'></textarea>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('s1').hidden = true;");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('t').hidden = true;");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that each unowned typed-in field is reported once, when it is hidden.
+TEST_F(FormHiddenFieldsTest, EachUnownedFieldReportedOnce) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<div id='c1'><input id='u1'></div>"
+                                "<div id='c2'><input id='u2'></div>"));
+  ASSERT_TRUE(TypeInto(@"u1"));
+  ASSERT_TRUE(TypeInto(@"u2"));
+
+  ExecuteJavaScript(@"document.getElementById('c1').hidden = true;");
+  ASSERT_TRUE(WaitForHiddenMessages(HiddenFieldEntry(@"u1")));
+
+  ExecuteJavaScript(@"document.getElementById('c2').hidden = true;");
+  EXPECT_TRUE(WaitForHiddenMessages(
+      [NSString stringWithFormat:@"%@;%@", HiddenFieldEntry(@"u1"),
+                                 HiddenFieldEntry(@"u2")]));
+}
+
+// Tests that the tracked form is reported once while it stays hidden.
+TEST_F(FormHiddenFieldsTest, ReportedOncePerHide) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  ASSERT_TRUE(TypeInto(@"a"));
+  NSString* hidden_form_entry = HiddenFormEntry(@"f");
+
+  ExecuteJavaScript(kHideFormScript);
+  ASSERT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+
+  ExecuteJavaScript(@"document.getElementById('f').className = 'other';");
+  EXPECT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+}
+
+// Tests that the tracked form isn't reported again when it is shown and hidden
+// again, since its first report submits it, until the user types in it again.
+TEST_F(FormHiddenFieldsTest, ReportedAgainOnlyAfterNewEdit) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  ASSERT_TRUE(TypeInto(@"a"));
+  NSString* hidden_form_entry = HiddenFormEntry(@"f");
+  NSString* show_form_script =
+      @"document.getElementById('f').style.display = '';";
+
+  ExecuteJavaScript(kHideFormScript);
+  ASSERT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+
+  ExecuteJavaScript(show_form_script);
+  ASSERT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+  ExecuteJavaScript(kHideFormScript);
+  ASSERT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+
+  ExecuteJavaScript(show_form_script);
+  ASSERT_TRUE(TypeInto(@"a"));
+  ExecuteJavaScript(kHideFormScript);
+  EXPECT_TRUE(WaitForHiddenMessages([NSString
+      stringWithFormat:@"%@;%@", hidden_form_entry, hidden_form_entry]));
+}
+
+// Tests that the tracked form is reported again once the user types in a field
+// shown after the form was reported hidden, e.g. in the next step of a form,
+// even though the nodes showing that field aren't observed.
+TEST_F(FormHiddenFieldsTest, ReportedAgainAfterTypingInNewlyShownField) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'>"
+                                "<div id='step1'><input id='a'></div>"
+                                "<div id='step2' hidden><input id='b'></div>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  NSString* hidden_form_entry = HiddenFormEntry(@"f");
+
+  ExecuteJavaScript(@"document.getElementById('step1').hidden = true;");
+  ASSERT_TRUE(WaitForHiddenMessages(hidden_form_entry));
+
+  ExecuteJavaScript(@"document.getElementById('step2').hidden = false;");
+  ASSERT_TRUE(TypeInto(@"b"));
+  ExecuteJavaScript(@"document.getElementById('step2').hidden = true;");
+  EXPECT_TRUE(WaitForHiddenMessages([NSString
+      stringWithFormat:@"%@;%@", hidden_form_entry, hidden_form_entry]));
+}
+
+// Tests that the tracked form is replaced by the form of the last typed-in
+// field, like the browser's last interacted form.
+TEST_F(FormHiddenFieldsTest, TrackedScopeFollowsLastTypedForm) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f1'><input id='a1'></form>"
+                                "<form id='f2'><input id='a2'></form>"));
+  ASSERT_TRUE(TypeInto(@"a1"));
+  ASSERT_TRUE(TypeInto(@"a2"));
+
+  ExecuteJavaScript(@"document.getElementById('f1').style.display = 'none';");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('f2').style.display = 'none';");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f2")));
+}
+
+// Tests that a typed-in field moved to another form stops being tracked, and
+// that it keeps the tracked form visible again once the user types in it after
+// it moves back.
+TEST_F(FormHiddenFieldsTest, FieldMovedToOtherFormAndBackTrackedAgain) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><div id='c1'><input id='a'></div>"
+                                "<div id='c2'><input id='b'></div></form>"
+                                "<form id='g'></form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ExecuteJavaScript(@"document.getElementById('g').appendChild("
+                    @"    document.getElementById('a')); true;");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+  ExecuteJavaScript(@"document.getElementById('c1').appendChild("
+                    @"    document.getElementById('a')); true;");
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('c2').hidden = true;");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('c1').hidden = true;");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that the ancestors of a form with a control named `parentElement`,
+// which shadows `HTMLFormElement.parentElement`, are observed.
+TEST_F(FormHiddenFieldsTest, AncestorOfFormWithControlNamedParentElement) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<div id='outer'><form id='f'><input id='a'>"
+                                "<input name='parentElement'></form></div>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('outer').hidden = true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a form with two controls named `parentElement`, for which
+// `HTMLFormElement.parentElement` returns a `RadioNodeList`, is reported.
+TEST_F(FormHiddenFieldsTest, FormWithControlsNamedParentElement) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'>"
+                                "<input name='parentElement'>"
+                                "<input name='parentElement'></form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(kHideFormScript);
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a removed form with a control named `isConnected`, which shadows
+// `HTMLFormElement.isConnected`, stops being tracked like other removed forms,
+// so that hiding it after it is added back isn't reported.
+TEST_F(FormHiddenFieldsTest, RemovedFormWithControlNamedIsConnected) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'>"
+                                "<input name='isConnected'></form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ExecuteJavaScript(@"window.__gCrTestForm = document.getElementById('f');"
+                    @"window.__gCrTestForm.remove(); true;");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.body.appendChild(window.__gCrTestForm);"
+                    @"window.__gCrTestForm.style.display = 'none'; true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+}
+
+// Tests that, without `kAutofillSubmissionDetectionIframesIos`, typing in an
+// email field doesn't replace the tracked form, since the browser's last
+// interacted form only follows text and password fields.
+TEST_F(FormHiddenFieldsTest, OtherTextFieldTypeEditKeepsTrackedForm) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<form id='g'><input id='e' type='email'>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ASSERT_TRUE(TypeInto(@"e"));
+
+  ExecuteJavaScript(@"document.getElementById('f').style.display = 'none';"
+                    @"document.getElementById('g').style.display = 'none';");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that typing in an unowned field after typing in a form replaces the
+// tracked form with the unowned fields, like the browser's last interacted
+// form.
+TEST_F(FormHiddenFieldsTest, TrackedScopeSwitchesFromFormToUnownedFields) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<div id='c'><input id='u'></div>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ASSERT_TRUE(TypeInto(@"u"));
+
+  ExecuteJavaScript(kHideFormScript);
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('c').hidden = true;");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFieldEntry(@"u")));
+}
+
+// Tests that typing in a form after typing in an unowned field replaces the
+// tracked unowned fields with the form.
+TEST_F(FormHiddenFieldsTest, TrackedScopeSwitchesFromUnownedFieldsToForm) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<div id='c'><input id='u'></div>"));
+  ASSERT_TRUE(TypeInto(@"u"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('c').hidden = true;");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(kHideFormScript);
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that typing in a field in a shadow tree, which isn't extracted on iOS,
+// doesn't replace the tracked form.
+TEST_F(FormHiddenFieldsTest, ShadowTreeFieldNotTracked) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<div id='host'></div>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ExecuteJavaScript(
+      @"(() => {"
+      @"  const root ="
+      @"      document.getElementById('host').attachShadow({mode: 'open'});"
+      @"  root.innerHTML = '<input id=\"s\">';"
+      @"  window.__gCrLastInputTrusted = false;"
+      @"  root.getElementById('s').focus();"
+      @"  document.execCommand('insertText', false, 'abc');"
+      @"})();"
+      @"true;");
+  ASSERT_NSEQ(@YES, ExecuteJavaScript(@"window.__gCrLastInputTrusted"));
+
+  ExecuteJavaScript(kHideFormScript);
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that the typed-in fields aren't tracked anymore once form mutations
+// aren't tracked.
+TEST_F(FormHiddenFieldsTest, StopTrackingStopsHiddenChecks) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"__gCrWeb.getRegisteredApi('formHandlers')"
+                    @"    .getFunction('trackFormMutations')(0);"
+                    @"true;");
+  ExecuteJavaScript(kHideFormScript);
+
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+}
+
+// Enables `kAutofillReportHiddenFormsIos` and
+// `kAutofillSubmissionDetectionIframesIos` before `FormActivityTabHelperTest`
+// constructs its `WebTaskEnvironment`.
+class EnableHiddenFormsAndIframesSetup {
+ public:
+  EnableHiddenFormsAndIframesSetup() {
+    scoped_feature_list_.InitWithFeatures(
+        {kAutofillReportHiddenFormsIos, kAutofillSubmissionDetectionIframesIos},
+        {});
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Test fixture for the typed-in fields that are only tracked with
+// `kAutofillSubmissionDetectionIframesIos`.
+class FormHiddenFieldsIframesTest : public EnableHiddenFormsAndIframesSetup,
+                                    public FormHiddenFieldsTestBase {};
+
+// Tests that, with `kAutofillSubmissionDetectionIframesIos`, typing in an email
+// field replaces the tracked form, like the browser's last interacted form.
+TEST_F(FormHiddenFieldsIframesTest, OtherTextFieldTypeEditReplacesTrackedForm) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<form id='f'><input id='a'></form>"
+                                "<form id='g'><input id='e' type='email'>"
+                                "</form>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+  ASSERT_TRUE(TypeInto(@"e"));
+
+  ExecuteJavaScript(@"document.getElementById('f').style.display = 'none';");
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('g').style.display = 'none';");
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"g")));
+}
+
+// Parameters for `FormHiddenFieldsMutationTest` covering both form mutation
+// tracking strategies.
+struct FormHiddenFieldsMutationTestParams {
+  const char* name;
+  bool optimize_track_form_mutations;
+};
+
+void PrintTo(const FormHiddenFieldsMutationTestParams& params,
+             std::ostream* os) {
+  *os << params.name;
+}
+
+// Initializes feature flags before `FormActivityTabHelperTest` constructs its
+// `WebTaskEnvironment`, so that the JS feature placeholders are replaced with
+// these values.
+class FormHiddenFieldsMutationFeatureSetup
+    : public ::testing::WithParamInterface<FormHiddenFieldsMutationTestParams> {
+ public:
+  FormHiddenFieldsMutationFeatureSetup() {
+    scoped_feature_list_.InitWithFeatureStates({
+        {kAutofillReportHiddenFormsIos, true},
+        {features::kAutofillTrackFormMutationsOptimizationIos,
+         GetParam().optimize_track_form_mutations},
+    });
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+// Test fixture verifying the reports of typed-in fields that become hidden
+// together with the form mutations that both form mutation tracking strategies
+// report. `FormHiddenFieldsMutationFeatureSetup` must stay first for the
+// feature flags to be initialized before the helper.
+class FormHiddenFieldsMutationTest
+    : public FormHiddenFieldsMutationFeatureSetup,
+      public FormHiddenFieldsTestBase {};
+
+// Tests that the tracked form moved into a hidden container is reported.
+TEST_P(FormHiddenFieldsMutationTest, FormMovedIntoHiddenContainer) {
+  ASSERT_TRUE(LoadHtmlAndTrack(@"<div id='stash' hidden></div>"
+                                "<div id='modal'>"
+                                "<form id='f'><input id='a'></form>"
+                                "</div>"));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  // The standard form mutation tracking may also report the moved form as
+  // removed, so only the hidden elements are checked.
+  ExecuteJavaScript(@"document.getElementById('stash').appendChild("
+                    @"    document.getElementById('f'));"
+                    @"true;");
+
+  EXPECT_TRUE(WaitForHiddenMessages(HiddenFormEntry(@"f")));
+}
+
+// Tests that a removed tracked form is only reported as removed, without the
+// hidden elements.
+TEST_P(FormHiddenFieldsMutationTest, RemovedFormNotReportedAsHidden) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(@"document.getElementById('f').remove();");
+
+  TestFormActivityObserver* block_observer = observer_.get();
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->form_removal_info() != nullptr;
+  }));
+  EXPECT_THAT(observer_->form_removal_info()->form_removal_params.removed_forms,
+              SizeIs(1));
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+  EXPECT_NSEQ(@YES,
+              ExecuteJavaScript(kRemovalMessagesReportRemovedFormsScript));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    /* No InstantiationName */,
+    FormHiddenFieldsMutationTest,
+    ::testing::Values(
+        FormHiddenFieldsMutationTestParams{
+            .name = "Standard",
+            .optimize_track_form_mutations = false,
+        },
+        FormHiddenFieldsMutationTestParams{
+            .name = "TrackFormMutations",
+            .optimize_track_form_mutations = true,
+        }),
+    [](const ::testing::TestParamInfo<FormHiddenFieldsMutationTestParams>&
+           info) { return std::string(info.param.name); });
+
+namespace {
+
+// Disables `kAutofillReportHiddenFormsIos` before `FormActivityTabHelperTest`
+// constructs its `WebState`, so that the test doesn't depend on the field trial
+// configs.
+class DisableHiddenFormsSetup {
+ public:
+  DisableHiddenFormsSetup() {
+    scoped_feature_list_.InitAndDisableFeature(kAutofillReportHiddenFormsIos);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+class FormHiddenFieldsDisabledTest : public DisableHiddenFormsSetup,
+                                     public FormHiddenFieldsTestBase {};
+
+// Tests that disabling `kAutofillReportHiddenFormsIos` wires the JS feature
+// placeholder to false, and that the typed-in fields that become hidden aren't
+// reported while the `form.removal` messages are unchanged.
+TEST_F(FormHiddenFieldsDisabledTest, NoHiddenMessageWhenDisabled) {
+  ASSERT_TRUE(LoadHtmlAndTrack(kHiddenFieldsTestHTML));
+  EXPECT_NSEQ(@NO, ExecuteJavaScript(kIsHiddenFormsFeatureEnabledScript));
+  ASSERT_TRUE(TypeInto(@"a"));
+
+  ExecuteJavaScript(kHideFormScript);
+  ASSERT_TRUE(WaitForHiddenMessages(@""));
+
+  ExecuteJavaScript(@"document.getElementById('f').remove();");
+  TestFormActivityObserver* block_observer = observer_.get();
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->form_removal_info() != nullptr;
+  }));
+  EXPECT_TRUE(WaitForHiddenMessages(@""));
+  EXPECT_NSEQ(@YES,
+              ExecuteJavaScript(kRemovalMessagesReportRemovedFormsScript));
+}
+
+}  // namespace
+
+namespace {
+
+// Test fixture for the `form.removal` messages that the main frame sends to
+// `FormActivityTabHelper`.
+class FormActivityTabHelperFormRemovalTest : public PlatformTest {
+ protected:
+  FormActivityTabHelperFormRemovalTest() {
+    auto frames_manager = std::make_unique<web::FakeWebFramesManager>();
+    web::FakeWebFramesManager* frames_manager_ptr = frames_manager.get();
+    web_state_.SetWebFramesManager(ContentWorldForAutofillJavascriptFeatures(),
+                                   std::move(frames_manager));
+    auto main_frame =
+        web::FakeWebFrame::CreateMainWebFrame(GURL("https://chromium.test/"));
+    frame_id_ = main_frame->GetFrameId();
+    frame_origin_ = main_frame->GetSecurityOrigin();
+    frames_manager_ptr->AddWebFrame(std::move(main_frame));
+
+    tab_helper_ = FormActivityTabHelper::GetOrCreateForWebState(&web_state_);
+    tab_helper_->AddObserver(&test_observer_);
+  }
+
+  ~FormActivityTabHelperFormRemovalTest() override {
+    tab_helper_->RemoveObserver(&test_observer_);
+  }
+
+  // Sends a `form.removal` message from the main frame, with the ids of the
+  // removed and hidden elements in `ids`.
+  void SendFormRemovalMessage(base::DictValue ids) {
+    web::ScriptMessage message(
+        std::make_unique<base::Value>(std::move(ids)
+                                          .Set("command", "form.removal")
+                                          .Set("frameID", frame_id_)),
+        /*is_user_interacting=*/true,
+        /*is_main_frame=*/true,
+        /*request_url=*/std::nullopt, frame_origin_);
+    tab_helper_->OnFormMessageReceived(&web_state_, message);
+  }
+
+  web::FakeWebState web_state_;
+  TestFormActivityObserver test_observer_{&web_state_};
+  std::string frame_id_;
+  url::Origin frame_origin_;
+  raw_ptr<FormActivityTabHelper> tab_helper_;
+};
+
+}  // namespace
+
+// Tests that the `form.removal` messages only reporting hidden forms and fields
+// are passed to the observers, without recording the form mutation metrics.
+TEST_F(FormActivityTabHelperFormRemovalTest, HiddenOnlyFormRemovalReported) {
+  base::HistogramTester histogram_tester;
+
+  SendFormRemovalMessage(base::DictValue()
+                             .Set("hiddenFormIDs", "[\"1\"]")
+                             .Set("hiddenFieldIDs", "[\"2\"]"));
+
+  ASSERT_TRUE(test_observer_.form_removal_info());
+  EXPECT_EQ(1, test_observer_.number_of_events_received());
+  const FormRemovalParams& params =
+      test_observer_.form_removal_info()->form_removal_params;
+  EXPECT_THAT(params.hidden_forms, ElementsAre(FormRendererId(1)));
+  EXPECT_THAT(params.hidden_unowned_fields, ElementsAre(FieldRendererId(2)));
+  EXPECT_THAT(params.removed_forms, IsEmpty());
+  EXPECT_THAT(params.removed_unowned_fields, IsEmpty());
+  histogram_tester.ExpectTotalCount("Autofill.iOS.FormActivity.SendCount", 0);
+}
+
+// Tests that the `form.removal` messages reporting neither removed nor hidden
+// forms and fields are ignored.
+TEST_F(FormActivityTabHelperFormRemovalTest, EmptyFormRemovalIgnored) {
+  SendFormRemovalMessage(base::DictValue()
+                             .Set("removedFormIDs", "[]")
+                             .Set("removedFieldIDs", "[]")
+                             .Set("hiddenFormIDs", "[]")
+                             .Set("hiddenFieldIDs", "[]"));
+
+  EXPECT_FALSE(test_observer_.form_removal_info());
+  EXPECT_EQ(0, test_observer_.number_of_events_received());
+}
 
 class FormContentEditableTest : public base::test::WithFeatureOverride,
                                 public FormActivityTabHelperTest {
@@ -1227,7 +2783,8 @@ TEST_P(FormContentEditableTest, FocusContentEditable) {
               info->form_activity.type);
     EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
               info->form_activity.field_type);
-    EXPECT_EQ("Hello", info->form_activity.value);
+    EXPECT_EQ("editable", info->form_activity.field_identifier);
+    EXPECT_EQ("", info->form_activity.value);
   } else {
     // Use 50ms to reduce waiting time for expected timeout.
     EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
@@ -1237,8 +2794,8 @@ TEST_P(FormContentEditableTest, FocusContentEditable) {
 }
 
 // Tests that focusing a child element inside a contenteditable container
-// correctly delivers a focus form activity event when enabled, and no event
-// when disabled.
+// normalizes the activity to the outermost editing host when enabled, and
+// delivers no event when disabled.
 TEST_P(FormContentEditableTest, FocusContentEditableChildElement) {
   LoadHtml(@"<div contenteditable='true' id='editable'>"
            @"Hello <b id='child'>world</b></div>");
@@ -1259,13 +2816,232 @@ TEST_P(FormContentEditableTest, FocusContentEditableChildElement) {
               info->form_activity.type);
     EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
               info->form_activity.field_type);
-    EXPECT_EQ("world", info->form_activity.value);
+    EXPECT_EQ("editable", info->form_activity.field_identifier);
+    EXPECT_EQ("", info->form_activity.value);
   } else {
     // Use 50ms to reduce waiting time for expected timeout.
     EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
       return block_observer->form_activity_info() != nullptr;
     }));
   }
+}
+
+// Tests that non-form `contenteditable` hosts with native `.type` or `.value`
+// DOM properties (such as `<button>` or `<ol type='a'>`) still report
+// `kContentEditable` and an empty value rather than leaking `.type`/`.value`.
+TEST_P(FormContentEditableTest,
+       FocusNonFormContentEditableIgnoresNativeTypeAndValue) {
+  LoadHtml(@"<button contenteditable='true' id='btn'>Button text</button>"
+           @"<ol contenteditable='true' id='list' type='a'>List text</ol>");
+  ASSERT_FALSE(observer_->form_activity_info());
+  ExecuteJavaScript(@"var btn = document.getElementById('btn');"
+                    @"btn.focus();"
+                    @"btn.dispatchEvent(new Event('focus', {bubbles: true}));");
+  TestFormActivityObserver* block_observer = observer_.get();
+  if (IsParamFeatureEnabled()) {
+    ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+      return block_observer->form_activity_info() != nullptr;
+    }));
+    TestFormActivityInfo* info = observer_->form_activity_info();
+    ASSERT_TRUE(info);
+    EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
+              info->form_activity.field_type);
+    EXPECT_EQ("btn", info->form_activity.field_identifier);
+    EXPECT_EQ("", info->form_activity.value);
+
+    ExecuteJavaScript(
+        @"var list = document.getElementById('list');"
+        @"list.focus();"
+        @"list.dispatchEvent(new Event('focus', {bubbles: true}));");
+    ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+      return block_observer->form_activity_info() != nullptr &&
+             block_observer->form_activity_info()
+                     ->form_activity.field_identifier == "list";
+    }));
+    info = observer_->form_activity_info();
+    EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
+              info->form_activity.field_type);
+    EXPECT_EQ("", info->form_activity.value);
+  } else {
+    // Use 50ms to reduce waiting time for expected timeout.
+    EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
+      return block_observer->form_activity_info() != nullptr;
+    }));
+  }
+}
+
+// Tests that synthetic events targeting an unfocused `contenteditable` element
+// are ignored when `document.activeElement` is the non-editable
+// `document.body`.
+TEST_P(FormContentEditableTest, UnfocusedContentEditableEventIgnored) {
+  LoadHtml(@"<div contenteditable='true' id='editable'>Hello</div>"
+           @"<input type='text' id='sentinel'/>");
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Dispatch synthetic `focus`, `keyup`, and `input` events on the unfocused
+  // `contenteditable` while `document.activeElement` is `document.body`, then
+  // focus the sentinel input on the next macrotask so FIFO timer ordering
+  // guarantees any spurious event would arrive first.
+  ExecuteJavaScript(
+      @"var el = document.getElementById('editable');"
+      @"el.dispatchEvent(new Event('focus', {bubbles: true}));"
+      @"el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));"
+      @"el.dispatchEvent(new Event('input', {bubbles: true}));"
+      @"setTimeout(function() {"
+      @"  var s = document.getElementById('sentinel');"
+      @"  s.focus();"
+      @"  s.dispatchEvent(new Event('focus', {bubbles: true}));"
+      @"}, 0);");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(recorder.records(),
+              Not(Contains(
+                  Field(&FormActivityRecorder::ActivityRecord::field_identifier,
+                        "editable"))));
+  EXPECT_THAT(recorder.records(),
+              Not(Contains(Field(&FormActivityRecorder::ActivityRecord::type,
+                                 FormActivityParams::ActivityType::kInput))));
+}
+
+// Tests that events on a `contenteditable='false'` boundary, a non-editable
+// descendant inside it, or a nested `contenteditable='true'` island separated
+// by `contenteditable='false'` are ignored rather than leaking onto the outer
+// editing host.
+TEST_P(FormContentEditableTest, ContentEditableFalseBoundaryIgnored) {
+  LoadHtml(@"<div contenteditable='true' id='outer'>Outer"
+           @"  <div contenteditable='false' id='barrier' tabindex='0'>"
+           @"    <span id='non_editable_child'>Static</span>"
+           @"    <div contenteditable='true' id='isolated'>Isolated</div>"
+           @"  </div>"
+           @"</div>"
+           @"<input type='text' id='sentinel'/>");
+  ASSERT_TRUE(FocusWebViewInKeyWindow());
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  // Focus `outer` and dispatch synthetic `input` events on `isolated`,
+  // `barrier`, and `non_editable_child`, followed by focusing `sentinel` on
+  // the next macrotask. `outer.focus()` itself legitimately emits `kFocus` for
+  // `outer`, so assert that no `"isolated"` or `kInput` activity is recorded.
+  ExecuteJavaScript(
+      @"document.getElementById('outer').focus();"
+      @"document.getElementById('isolated').dispatchEvent("
+      @"    new Event('input', {bubbles: true}));"
+      @"document.getElementById('barrier').dispatchEvent("
+      @"    new Event('input', {bubbles: true}));"
+      @"document.getElementById('non_editable_child').dispatchEvent("
+      @"    new Event('input', {bubbles: true}));"
+      @"setTimeout(function() {"
+      @"  var s = document.getElementById('sentinel');"
+      @"  s.focus();"
+      @"  s.dispatchEvent(new Event('focus', {bubbles: true}));"
+      @"}, 0);");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(recorder.records(),
+              Not(Contains(
+                  Field(&FormActivityRecorder::ActivityRecord::field_identifier,
+                        "isolated"))));
+  EXPECT_THAT(recorder.records(),
+              Not(Contains(Field(&FormActivityRecorder::ActivityRecord::type,
+                                 FormActivityParams::ActivityType::kInput))));
+
+  // Starting from `sentinel` (not `outer`), focus the `contenteditable='false'`
+  // `barrier` widget inside `outer` and dispatch a synthetic `focus` on it,
+  // then refocus `sentinel` on the next macrotask. Neither the native nor
+  // synthetic `focus` on `barrier` should leak onto `outer`.
+  recorder.Clear();
+  ExecuteJavaScript(@"var b = document.getElementById('barrier');"
+                    @"b.focus();"
+                    @"b.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  var s = document.getElementById('sentinel');"
+                    @"  s.focus();"
+                    @"  s.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"}, 0);");
+
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(
+      recorder.records(),
+      Not(Contains(Field(
+          &FormActivityRecorder::ActivityRecord::field_identifier, "outer"))));
+}
+
+// Tests that synthetic events on a sibling form control inside a shared
+// `contenteditable` ancestor are ignored while another form control is focused.
+TEST_P(FormContentEditableTest, SiblingFormControlsInContentEditableIgnored) {
+  LoadHtml(@"<div contenteditable='true'>"
+           @"  <input type='text' id='id1'/>"
+           @"  <input type='text' id='id2'/>"
+           @"</div>"
+           @"<input type='text' id='sentinel'/>");
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  FormActivityRecorder recorder;
+  base::ScopedObservation<FormActivityTabHelper, FormActivityObserver>
+      observation(&recorder);
+  observation.Observe(
+      FormActivityTabHelper::GetOrCreateForWebState(web_state()));
+
+  ExecuteJavaScript(@"document.getElementById('id1').focus();"
+                    @"document.getElementById('id2').dispatchEvent("
+                    @"    new Event('input', {bubbles: true}));"
+                    @"setTimeout(function() {"
+                    @"  var s = document.getElementById('sentinel');"
+                    @"  s.focus();"
+                    @"  s.dispatchEvent(new Event('focus', {bubbles: true}));"
+                    @"}, 0);");
+
+  FormActivityRecorder* recorder_ptr = &recorder;
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return std::ranges::any_of(
+        recorder_ptr->records(),
+        [](const FormActivityRecorder::ActivityRecord& record) {
+          return record.field_identifier == "sentinel" &&
+                 record.type == FormActivityParams::ActivityType::kFocus;
+        });
+  }));
+  EXPECT_THAT(
+      recorder.records(),
+      Not(Contains(Field(
+          &FormActivityRecorder::ActivityRecord::field_identifier, "id2"))));
+  EXPECT_THAT(recorder.records(),
+              Not(Contains(Field(&FormActivityRecorder::ActivityRecord::type,
+                                 FormActivityParams::ActivityType::kInput))));
 }
 
 // Tests focusing sibling contenteditable elements when enabled vs disabled.
@@ -1282,7 +3058,11 @@ TEST_P(FormContentEditableTest, FocusContentEditableSiblingElement) {
     ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
       return block_observer->form_activity_info() != nullptr;
     }));
-    EXPECT_EQ("Hello", observer_->form_activity_info()->form_activity.value);
+    FieldRendererId first_renderer_id =
+        observer_->form_activity_info()->form_activity.field_renderer_id;
+    EXPECT_EQ("editable",
+              observer_->form_activity_info()->form_activity.field_identifier);
+    EXPECT_EQ("", observer_->form_activity_info()->form_activity.value);
 
     // Focus the sibling element.
     ExecuteJavaScript(
@@ -1291,8 +3071,8 @@ TEST_P(FormContentEditableTest, FocusContentEditableSiblingElement) {
         @"sibling.dispatchEvent(new Event('focus', {bubbles: true}));");
     ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
       return block_observer->form_activity_info() != nullptr &&
-             block_observer->form_activity_info()->form_activity.value ==
-                 "Other";
+             block_observer->form_activity_info()
+                     ->form_activity.field_identifier == "sibling";
     }));
     TestFormActivityInfo* info = observer_->form_activity_info();
     ASSERT_TRUE(info);
@@ -1300,13 +3080,100 @@ TEST_P(FormContentEditableTest, FocusContentEditableSiblingElement) {
               info->form_activity.type);
     EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
               info->form_activity.field_type);
-    EXPECT_EQ("Other", info->form_activity.value);
+    EXPECT_EQ("sibling", info->form_activity.field_identifier);
+    EXPECT_NE(first_renderer_id, info->form_activity.field_renderer_id);
+    EXPECT_EQ("", info->form_activity.value);
   } else {
     // Use 50ms to reduce waiting time for expected timeout.
     EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
       return block_observer->form_activity_info() != nullptr;
     }));
   }
+}
+
+// Tests that `input`, `keyup`, and `change` events on a focused
+// `contenteditable` element do not emit IPCs, while `blur` still emits with an
+// empty value.
+TEST_P(FormContentEditableTest, DropsKeystrokeIpcsAndEmitsBlurWithEmptyValue) {
+  LoadHtml(@"<div contenteditable='true' id='editable'>Long text</div>");
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  ExecuteJavaScript(@"var el = document.getElementById('editable');"
+                    @"el.focus();"
+                    @"el.dispatchEvent(new Event('focus', {bubbles: true}));");
+
+  TestFormActivityObserver* block_observer = observer_.get();
+  if (!IsParamFeatureEnabled()) {
+    EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
+      return block_observer->form_activity_info() != nullptr;
+    }));
+    return;
+  }
+
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->form_activity_info() != nullptr;
+  }));
+  int count_after_focus = observer_->number_of_events_received();
+  ASSERT_EQ(FormActivityParams::ActivityType::kFocus,
+            observer_->form_activity_info()->form_activity.type);
+
+  // Dispatching input, keyup, and change must not emit additional messages.
+  // Ignore any delayed async `kFocus` event from `el.focus()` on earlier iOS
+  // versions.
+  ExecuteJavaScript(
+      @"var el = document.getElementById('editable');"
+      @"el.dispatchEvent(new Event('input', {bubbles: true}));"
+      @"el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));"
+      @"el.dispatchEvent(new Event('change', {bubbles: true}));");
+  EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
+    return block_observer->number_of_events_received() > count_after_focus &&
+           block_observer->form_activity_info()->form_activity.type !=
+               FormActivityParams::ActivityType::kFocus;
+  }));
+
+  int count_before_blur = observer_->number_of_events_received();
+  // Dispatching blur must still emit a blur event with empty value.
+  ExecuteJavaScript(@"var el = document.getElementById('editable');"
+                    @"el.blur();"
+                    @"el.dispatchEvent(new Event('blur', {bubbles: true}));");
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, ^{
+    return block_observer->number_of_events_received() > count_before_blur &&
+           block_observer->form_activity_info()->form_activity.type ==
+               FormActivityParams::ActivityType::kBlur;
+  }));
+  TestFormActivityInfo* info = observer_->form_activity_info();
+  ASSERT_TRUE(info);
+  EXPECT_EQ(FormActivityParams::ActivityType::kBlur, info->form_activity.type);
+  EXPECT_EQ(FormActivityParams::FieldType::kContentEditable,
+            info->form_activity.field_type);
+  EXPECT_EQ("editable", info->form_activity.field_identifier);
+  EXPECT_EQ("", info->form_activity.value);
+}
+
+// Tests that untrusted synthetic focus events on `<body
+// contenteditable="true">` or `document.designMode = 'on'` do not emit form
+// activity.
+TEST_P(FormContentEditableTest,
+       UntrustedEventOnEditableBodyDoesNotEmitActivity) {
+  LoadHtml(@"<body contenteditable='true' id='body_editable'>Body</body>");
+  ASSERT_FALSE(observer_->form_activity_info());
+
+  ExecuteJavaScript(
+      @"document.body.dispatchEvent(new Event('focus', {bubbles: true}));");
+
+  TestFormActivityObserver* block_observer = observer_.get();
+  EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
+    return block_observer->form_activity_info() != nullptr;
+  }));
+
+  LoadHtml(@"<div id='plain'>Plain</div>");
+  ExecuteJavaScript(
+      @"document.designMode = 'on';"
+      @"document.getElementById('plain')"
+      @"    .dispatchEvent(new Event('focus', {bubbles: true}));");
+  EXPECT_FALSE(WaitUntilConditionOrTimeout(base::Milliseconds(50), ^{
+    return block_observer->form_activity_info() != nullptr;
+  }));
 }
 
 INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(FormContentEditableTest);

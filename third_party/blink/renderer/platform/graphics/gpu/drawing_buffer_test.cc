@@ -169,6 +169,60 @@ TEST_F(DrawingBufferTestMultisample, verifyMultisampleResolve) {
   drawing_buffer_->BeginDestruction();
 }
 
+TEST_F(DrawingBufferTestMultisample,
+       ClearFramebuffersPreservesResolveDrawBuffer) {
+  constexpr GLenum kNone = GL_NONE;
+  constexpr GLenum kColorAttachment0 = GL_COLOR_ATTACHMENT0;
+  GLES2InterfaceForTests* gl = drawing_buffer_->ContextGLForTests();
+  ASSERT_TRUE(drawing_buffer_->ExplicitResolveOfMultisampleData());
+
+  drawing_buffer_->Bind(GL_FRAMEBUFFER);
+  const GLuint default_fbo = gl->BoundDrawFramebuffer();
+  ASSERT_TRUE(drawing_buffer_->ResolveAndBindForReadAndDraw());
+  const GLuint resolve_fbo = gl->BoundDrawFramebuffer();
+  ASSERT_NE(0u, default_fbo);
+  ASSERT_NE(0u, resolve_fbo);
+  ASSERT_NE(default_fbo, resolve_fbo);
+
+  drawing_buffer_->Bind(GL_FRAMEBUFFER);
+  gl->DrawBuffersEXT(1, &kNone);
+  drawing_buffer_->SetDrawBuffer(kNone);
+
+  gl->ClearRecordedColorClears();
+  EXPECT_TRUE(drawing_buffer_->ClearFramebuffers(GL_COLOR_BUFFER_BIT));
+  EXPECT_THAT(gl->ColorClearDrawBuffers(),
+              testing::UnorderedElementsAre(
+                  testing::Pair(resolve_fbo, kColorAttachment0),
+                  testing::Pair(default_fbo, kColorAttachment0)));
+  EXPECT_EQ(kNone, gl->DrawBufferForFramebuffer(default_fbo));
+  EXPECT_EQ(kColorAttachment0, gl->DrawBufferForFramebuffer(resolve_fbo));
+
+  drawing_buffer_->BeginDestruction();
+}
+
+TEST_F(DrawingBufferTest,
+       ClearFramebuffersRestoresDrawBufferWhenNotMultisampled) {
+  constexpr GLenum kNone = GL_NONE;
+  constexpr GLenum kColorAttachment0 = GL_COLOR_ATTACHMENT0;
+  GLES2InterfaceForTests* gl = drawing_buffer_->ContextGLForTests();
+  ASSERT_FALSE(drawing_buffer_->ExplicitResolveOfMultisampleData());
+
+  drawing_buffer_->Bind(GL_FRAMEBUFFER);
+  const GLuint default_fbo = gl->BoundDrawFramebuffer();
+  ASSERT_NE(0u, default_fbo);
+  gl->DrawBuffersEXT(1, &kNone);
+  drawing_buffer_->SetDrawBuffer(kNone);
+
+  gl->ClearRecordedColorClears();
+  EXPECT_TRUE(drawing_buffer_->ClearFramebuffers(GL_COLOR_BUFFER_BIT));
+  EXPECT_THAT(
+      gl->ColorClearDrawBuffers(),
+      testing::ElementsAre(testing::Pair(default_fbo, kColorAttachment0)));
+  EXPECT_EQ(kNone, gl->DrawBufferForFramebuffer(default_fbo));
+
+  drawing_buffer_->BeginDestruction();
+}
+
 TEST_F(DrawingBufferTest, VerifyResizingProperlyAffectsResources) {
   gpu::TestSharedImageInterface* sii =
       drawing_buffer_->SharedImageInterfaceForTests();
@@ -1405,11 +1459,12 @@ TEST_F(DrawingBufferTest, SoftwareCompositorExportCanvasResource) {
   EXPECT_EQ(1u, sw_sii->shared_image_count());
   EXPECT_EQ(0, drawing_buffer_->RecycledSoftwareResourceCount());
 
-  // Software DrawingBuffer SharedImages have bottom-left origin; Bitmap() must
-  // preserve that orientation.
+  // Software DrawingBuffer SharedImages have bottom-left origin; Bitmap()
+  // vertically flips rows during its CPU copy to expose top-left orientation,
+  // matching the accelerated path.
   scoped_refptr<StaticBitmapImage> bitmap = exported1->Bitmap();
   ASSERT_NE(bitmap, nullptr);
-  EXPECT_EQ(ImageOrientationEnum::kOriginBottomLeft,
+  EXPECT_EQ(ImageOrientationEnum::kOriginTopLeft,
             bitmap->Orientation().Orientation());
   bitmap.reset();
 
@@ -1417,9 +1472,12 @@ TEST_F(DrawingBufferTest, SoftwareCompositorExportCanvasResource) {
   EXPECT_EQ(nullptr, drawing_buffer_->ExportCanvasResource());
 
   // Dropping the ExportedCanvasResource recycles the software resource for the
-  // next frame.
+  // next frame without overwriting its creation SyncToken with an empty token.
   const gpu::Mailbox first_mailbox =
       exported1->GetSharedImageForTesting()->mailbox();
+  const gpu::SyncToken first_sync_token =
+      exported1->PrepareTransferableResource().sync_token();
+  ASSERT_TRUE(first_sync_token.HasData());
   exported1.reset();
   EXPECT_EQ(1, drawing_buffer_->RecycledSoftwareResourceCount());
 
@@ -1429,6 +1487,8 @@ TEST_F(DrawingBufferTest, SoftwareCompositorExportCanvasResource) {
   ASSERT_NE(exported2, nullptr);
   EXPECT_EQ(1u, sw_sii->shared_image_count());
   EXPECT_EQ(first_mailbox, exported2->GetSharedImageForTesting()->mailbox());
+  EXPECT_EQ(first_sync_token,
+            exported2->PrepareTransferableResource().sync_token());
   exported2.reset();
 
   drawing_buffer_->BeginDestruction();
@@ -1453,5 +1513,50 @@ TEST_F(DrawingBufferTest, BeginDestructionDetachesCcLayerClient) {
   EXPECT_FALSE(layer->draws_content());
   EXPECT_FALSE(layer->Update());
 }
+
+TEST_F(DrawingBufferTest, ExportCanvasResourceForceExport) {
+  EXPECT_FALSE(drawing_buffer_->MarkContentsChanged());
+  scoped_refptr<ExportedCanvasResource> exported1 =
+      drawing_buffer_->ExportCanvasResource();
+  ASSERT_NE(exported1, nullptr);
+  exported1.reset();
+
+  // Without a new draw, ExportCanvasResource() returns nullptr by default, but
+  // exports the current back buffer when `force_export` is true.
+  EXPECT_EQ(nullptr, drawing_buffer_->ExportCanvasResource());
+  scoped_refptr<ExportedCanvasResource> exported2 =
+      drawing_buffer_->ExportCanvasResource(/*force_export=*/true);
+  ASSERT_NE(exported2, nullptr);
+  exported2.reset();
+
+  drawing_buffer_->BeginDestruction();
+}
+
+class DrawingBufferAsyncTeardownTest
+    : public DrawingBufferTestMultisample,
+      public testing::WithParamInterface<bool> {};
+
+TEST_P(DrawingBufferAsyncTeardownTest, BeginDestructionGLDeletes) {
+  const bool is_async_teardown_enabled = GetParam();
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatureState(
+      ::features::kAsyncWebGLCommandBufferTeardown, is_async_teardown_enabled);
+
+  GLES2InterfaceForTests* gl_ = drawing_buffer_->ContextGLForTests();
+  gl_->ResetDeleteCounts();
+  drawing_buffer_->BeginDestruction();
+
+  if (is_async_teardown_enabled) {
+    // FBO and renderbuffer deletes in BeginDestruction() are skipped; any
+    // DeleteTextures call comes from ColorBuffer's SharedImageTexture teardown.
+    EXPECT_EQ(0, gl_->DeletedFramebuffersCount());
+    EXPECT_EQ(0, gl_->DeletedRenderbuffersCount());
+  } else {
+    EXPECT_GT(gl_->DeletedFramebuffersCount(), 0);
+    EXPECT_GT(gl_->DeletedRenderbuffersCount(), 0);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(All, DrawingBufferAsyncTeardownTest, testing::Bool());
 
 }  // namespace blink

@@ -181,6 +181,17 @@ void SaveWeakPasswordFormToProfileStore() {
   SavePasswordFormToProfileStore(kWeakPassword, kDefaultUsername, kSite3);
 }
 
+// Waits until the Password Checkup Homepage is visible and ready for
+// interaction. Checks `grey_userInteractionEnabled()` because
+// `PasswordCheckupCoordinator` disables interaction on the table view while
+// child pages are pushed and only re-enables it in
+// `navigationController:didShowViewController:animated:` after pop completes.
+void WaitForPasswordCheckupHomepage() {
+  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
+                      grey_allOf(PasswordCheckupTableView(),
+                                 grey_userInteractionEnabled(), nil)];
+}
+
 // Opens the Password Checkup Homepage.
 void OpenPasswordCheckupHomepage(PasswordCheckUIState result_state,
                                  int result_password_count) {
@@ -193,44 +204,57 @@ void OpenPasswordCheckupHomepage(PasswordCheckUIState result_state,
   [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
                       password_checkup_result_cell];
 
-  // Open the Password Checkup Homepage and make sure that it is visible.
+  // Open the Password Checkup Homepage and wait for the push transition to
+  // finish.
   [[EarlGrey selectElementWithMatcher:password_checkup_result_cell]
       performAction:grey_tap()];
-  [[EarlGrey selectElementWithMatcher:PasswordCheckupTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:
+                      chrome_test_util::PasswordsTableViewMatcher()];
+  WaitForPasswordCheckupHomepage();
+}
+
+// Verifies that a password issues page with the given navigation bar `title`
+// is correctly presented.
+void VerifyPasswordIssuesPageIsVisible(id<GREYMatcher> title) {
+  // The title is matched by presence in the navigation bar rather than with
+  // `grey_sufficientlyVisible()`, because EarlGrey's pixel-based visibility
+  // check intermittently reports the navigation bar title as not visible on
+  // iOS 26 even when it is rendered on screen. The ancestor constraint avoids
+  // matching the Password Checkup Homepage item that has the same label.
+  id<GREYMatcher> navigation_bar_title = grey_allOf(
+      title, grey_ancestor(grey_kindOfClass([UINavigationBar class])), nil);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:navigation_bar_title];
+  [ChromeEarlGrey
+      waitForSufficientlyVisibleElementWithMatcher:PasswordIssuesTableView()];
+}
+
+// Taps an insecure password item on the Password Checkup Homepage and waits for
+// the push transition to finish.
+void OpenPasswordIssuesFromHomepage(id<GREYMatcher> item_matcher) {
+  [[EarlGrey selectElementWithMatcher:item_matcher] performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForUIElementToDisappearWithMatcher:PasswordCheckupTableView()];
 }
 
 // Verify that the compromised issues page is correctly presented.
 void VerifyCompromisedPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      CompromisedPasswordIssuesPageTitle(issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(
+      CompromisedPasswordIssuesPageTitle(issue_count));
 }
 
 // Verify that the dismissed warnings page is correctly presented.
 void VerifyDismissedWarningsPageIsVisible() {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      DismissedWarningsPageTitle()];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(DismissedWarningsPageTitle());
 }
 
 // Verify that the reused issues page is correctly presented.
 void VerifyReusedPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      ReusedPasswordIssuesPageTitle(issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(ReusedPasswordIssuesPageTitle(issue_count));
 }
 
 // Verify that the weak issues page is correctly presented.
 void VerifyWeakPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey
-      waitForSufficientlyVisibleElementWithMatcher:WeakPasswordIssuesPageTitle(
-                                                       issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(WeakPasswordIssuesPageTitle(issue_count));
 }
 
 // Taps the "Back" button of the navigation bar.
@@ -238,6 +262,15 @@ void GoBackToPreviousPage() {
   [[EarlGrey
       selectElementWithMatcher:chrome_test_util::SettingsMenuBackButton()]
       performAction:grey_tap()];
+}
+
+// Pops from a Password Issues page back to the Password Checkup Homepage and
+// waits for the transition to complete.
+void GoBackFromPasswordIssuesToHomepage() {
+  GoBackToPreviousPage();
+  [ChromeEarlGrey
+      waitForUIElementToDisappearWithMatcher:PasswordIssuesTableView()];
+  WaitForPasswordCheckupHomepage();
 }
 
 // Edits the credential's password.
@@ -375,27 +408,22 @@ NSString* LeakedPasswordDescription() {
 
   // Verify that tapping the compromised passwords item opens the compromised
   // password issues page.
-  [[EarlGrey selectElementWithMatcher:
-                 PasswordCheckupHomepageCompromisedPasswordsItem()]
-      performAction:grey_tap()];
+  OpenPasswordIssuesFromHomepage(
+      PasswordCheckupHomepageCompromisedPasswordsItem());
   VerifyCompromisedPasswordIssuesPageIsVisible(/*issue_count=*/0);
 
-  GoBackToPreviousPage();
+  GoBackFromPasswordIssuesToHomepage();
 
   // Verify that tapping the reused passwords item opens the reused password
   // issues page.
-  [[EarlGrey
-      selectElementWithMatcher:PasswordCheckupHomepageReusedPasswordsItem()]
-      performAction:grey_tap()];
+  OpenPasswordIssuesFromHomepage(PasswordCheckupHomepageReusedPasswordsItem());
   VerifyReusedPasswordIssuesPageIsVisible(/*issue_count=*/2);
 
-  GoBackToPreviousPage();
+  GoBackFromPasswordIssuesToHomepage();
 
   // Verify that tapping the weak passwords item opens the weak password issues
   // page.
-  [[EarlGrey
-      selectElementWithMatcher:PasswordCheckupHomepageWeakPasswordsItem()]
-      performAction:grey_tap()];
+  OpenPasswordIssuesFromHomepage(PasswordCheckupHomepageWeakPasswordsItem());
   VerifyWeakPasswordIssuesPageIsVisible(/*issue_count=*/1);
 }
 

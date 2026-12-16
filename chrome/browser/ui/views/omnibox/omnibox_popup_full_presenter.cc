@@ -57,6 +57,7 @@
 #include "ui/views/event_monitor.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/view_utils.h"
 
 #if defined(USE_AURA)
@@ -69,14 +70,28 @@
 
 namespace {
 
-// Whether a touch is down. Aura activates a window when a touch on it begins,
-// but a button only acts once the touch is released (e.g. a menu button opens
-// its menu on the tap). Activating the popup in between takes activation from
-// the browser window the touch is on, and the tap is lost
-// (crbug.com/586343035).
-bool IsTouchDown() {
+// Whether a touch or a mouse button is currently down.
+//
+// On Aura, pressing on the browser window activates it right away, but some
+// buttons only act when the press is released: the app menu button opens its
+// menu when a tap ends, and a bookmarks bar folder opens its menu when the
+// mouse button is released. If the popup is activated between the press and
+// the release, the browser window loses activation, and the button's menu
+// either never opens or is closed by the next click
+// (crbug.com/586343035, crbug.com/584759637).
+//
+// The menu closing on the next click was only seen on ChromeOS. There, all
+// windows share Ash's `wm::FocusController`, which activates a window on every
+// mouse press. A click on a menu item activates the menu's transient parent,
+// the browser window, taking activation back from the popup, and
+// `MenuPreTargetHandlerAura` closes the menu on any activation change. On
+// desktop Linux, each top-level widget has its own `wm::FocusController`, and
+// `DesktopFocusRules` doesn't let a press on the menu activate the browser
+// window, so the menu stays open.
+bool IsPointerDown() {
 #if defined(USE_AURA)
-  return aura::Env::GetInstance()->is_touch_down();
+  const aura::Env* const env = aura::Env::GetInstance();
+  return env->is_touch_down() || env->IsMouseButtonDown();
 #else
   return false;
 #endif
@@ -171,8 +186,9 @@ void OmniboxPopupFullPresenter::Show() {
   if (browser_widget && !event_monitor_) {
     event_monitor_ = views::EventMonitor::CreateWindowMonitor(
         this, browser_widget->GetNativeWindow(),
-        {ui::EventType::kMousePressed, ui::EventType::kTouchPressed,
-         ui::EventType::kTouchReleased, ui::EventType::kTouchCancelled});
+        {ui::EventType::kMousePressed, ui::EventType::kMouseReleased,
+         ui::EventType::kTouchPressed, ui::EventType::kTouchReleased,
+         ui::EventType::kTouchCancelled});
   }
 
   if (browser_widget) {
@@ -327,12 +343,13 @@ void OmniboxPopupFullPresenter::RequestFocus() {
         if (views::MenuController::GetActiveInstance()) {
           return;
         }
-        // Don't take activation from the browser window while a touch on it
-        // is down, e.g. a tap on the app menu button that activated the
-        // window and restored focus to the location bar. The menu only opens
-        // on release, so the check above can't catch it. `OnEvent()` requests
-        // focus again once the touch is released.
-        if (!presenter->GetWidget()->IsActive() && IsTouchDown()) {
+        // Don't take activation from the browser window while a press on it
+        // is down, e.g. a tap on the app menu button or a click on a bookmarks
+        // bar folder that activated the window and restored focus to the
+        // location bar. The menu only opens on release, so the check above
+        // can't catch it. `OnEvent()` requests focus again once the press is
+        // released.
+        if (!presenter->GetWidget()->IsActive() && IsPointerDown()) {
           return;
         }
         // The browser window may have been deactivated while this task was
@@ -362,6 +379,16 @@ std::string_view OmniboxPopupFullPresenter::GetPopupMetricPrefix() const {
 
 void OmniboxPopupFullPresenter::DeactivateAndKillFocus() {
   DeactivatePopupAndKillFocus(FocusAfterBlur::kNone);
+}
+
+OmniboxPopupState OmniboxPopupFullPresenter::GetSharedPopupKind() const {
+  // With `kWebUISearchboxWithoutModelController`, `OmniboxPopupUI` builds a
+  // `WebuiOmniboxFullHandler` whose `ChromeOmniboxClient` is permanently bound
+  // to the window that loaded the page (see
+  // `OmniboxPopupUI::DetachFromWindow()`, which CHECKs against it), instead of
+  // the detachable `WebuiOmniboxHandler`.
+  return omnibox::ShouldUseWebUIOmniboxFullHandler() ? OmniboxPopupState::kNone
+                                                     : OmniboxPopupState::kFull;
 }
 
 std::unique_ptr<RoundedOmniboxResultsFrame>
@@ -708,6 +735,11 @@ void OmniboxPopupFullPresenter::OnWidgetWindowModalVisibilityChanged(
 }
 
 void OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactive() {
+#if BUILDFLAG(IS_LINUX)
+  // Set up again below while the omnibox is kept focused. Reset first, as
+  // releasing this presenter's lock below may notify it.
+  deferred_blur_subscriptions_.clear();
+#endif  // BUILDFLAG(IS_LINUX)
   if (IsBrowserOrPopupActive()) {
     return;
   }
@@ -736,6 +768,32 @@ void OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactive() {
     return;
   }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_LINUX)
+  // The popup is inactive here, so this presenter's own lock mustn't keep the
+  // browser window painting as active.
+  ReleaseBrowserPaintAsActiveLockIfPopupInactive();
+  // On Wayland, a compositor grab, such as GNOME Shell's input source switcher
+  // on Super+Space, takes keyboard focus, which deactivates the browser window,
+  // while `xdg_toplevel::activated` keeps it painting as active. Keep the
+  // omnibox focused and refocus the popup once the window is reactivated, and
+  // check again if it stops painting as active, e.g. after switching windows,
+  // or if a widget in its tree, such as a bubble, takes activation. A modal
+  // dialog still closes the popup (see `OnModalDialogShown()`).
+  if (!had_focus_before_modal_dialog_ &&
+      OmniboxPopupViewFullWebUI::ShouldDeferBlurForBrowserPaintAsActive(
+          *controller(), GetBrowserWidget())) {
+    refocus_on_activation_ = true;
+    // Bound to a weak pointer: destroying `browser_paint_as_active_lock_` may
+    // notify while `this` is being destroyed.
+    deferred_blur_subscriptions_ =
+        OmniboxPopupViewFullWebUI::RegisterDeferredBlurCallbacks(
+            *GetBrowserWidget(),
+            base::BindRepeating(
+                &OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactiveSoon,
+                weak_factory_.GetWeakPtr()));
+    return;
+  }
+#endif  // BUILDFLAG(IS_LINUX)
   BlurForWindowDeactivation();
 }
 
@@ -831,6 +889,26 @@ void OmniboxPopupFullPresenter::BlurForWindowDeactivation() {
 #endif  // BUILDFLAG(IS_MAC)
 }
 
+bool OmniboxPopupFullPresenter::ShouldKeepPopupOpenForInactiveWindow() {
+#if BUILDFLAG(IS_MAC)
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!browser_widget || !browser_widget->IsFullscreen() ||
+      had_focus_before_modal_dialog_.has_value() || IsBrowserOrPopupActive()) {
+    return false;
+  }
+  // A widget that the browser window owns, such as a bubble, holds activation
+  // without the user having left the browser window, so the popup closes for
+  // it, as with the Views omnibox. `Widget::ShouldPaintAsActive()` can't tell:
+  // in immersive fullscreen such a widget's parent is the toolbar overlay, so
+  // the browser window doesn't paint as active for it.
+  return std::ranges::none_of(
+      views::Widget::GetAllOwnedWidgets(browser_widget->GetNativeView()),
+      &views::Widget::IsActive);
+#else
+  return false;
+#endif  // BUILDFLAG(IS_MAC)
+}
+
 void OmniboxPopupFullPresenter::AppMenuClosed() {
   // The menu command runs before this is called, and may have activated
   // another window (e.g. "New window"). If so, blur as if the user left the
@@ -865,7 +943,8 @@ void OmniboxPopupFullPresenter::AppMenuClosed() {
 void OmniboxPopupFullPresenter::OnImmersiveRevealEnded() {
   if (IsImmersiveToolbarHidden() && !controller()->edit_model()->has_focus() &&
       controller()->popup_state_manager()->popup_state() ==
-          OmniboxPopupState::kFull) {
+          OmniboxPopupState::kFull &&
+      !ShouldKeepPopupOpenForInactiveWindow()) {
     controller()->popup_state_manager()->SetPopupState(
         OmniboxPopupState::kNone);
   }
@@ -917,16 +996,16 @@ void OmniboxPopupFullPresenter::OnModalDialogShown() {
   // refocused once the dialog closes. A draft keeps the popup open while the
   // omnibox isn't focused; it's reopened, still unfocused, instead.
   had_focus_before_modal_dialog_ = controller()->edit_model()->has_focus();
-  BlurIfBrowserOrPopupInactiveSoon();
-}
-
-void OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactiveSoon() {
   // The dialog normally takes activation from the browser window or the popup,
   // which then calls `BlurIfBrowserOrPopupInactive()`. If another window, such
   // as a bubble, already held activation, neither is deactivated, so check once
   // activation settles. If the dialog never takes activation, e.g. a file
   // dialog blocked by policy, the browser window stays active and this does
   // nothing.
+  BlurIfBrowserOrPopupInactiveSoon();
+}
+
+void OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactiveSoon() {
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&OmniboxPopupFullPresenter::BlurIfBrowserOrPopupInactive,
@@ -1114,8 +1193,11 @@ void OmniboxPopupFullPresenter::DeactivatePopupAndKillFocus(
   pending_focus_task_.Cancel();
   refocus_on_activation_ = false;
   ResetPermissionPromptShowingState();
-  OmniboxPopupViewFullWebUI::BlurOmnibox(*controller(), [&] {
-    if (auto* focus_manager = GetBrowserFocusManager()) {
+  const bool should_keep_popup_open = ShouldKeepPopupOpenForInactiveWindow();
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller(), /*is_window_active=*/IsBrowserOrPopupActive(),
+      should_keep_popup_open, [&] {
+        if (auto* focus_manager = GetBrowserFocusManager()) {
           views::View* restore_view =
               delegate().GetLocationBarFocusRestoreView();
           views::View* stored_view = focus_manager->GetStoredFocusView();
@@ -1146,7 +1228,7 @@ void OmniboxPopupFullPresenter::DeactivatePopupAndKillFocus(
 
 #if BUILDFLAG(IS_MAC)
   // The toolbar may have hidden before the blur finished.
-  if (IsImmersiveToolbarHidden() &&
+  if (!should_keep_popup_open && IsImmersiveToolbarHidden() &&
       controller()->popup_state_manager()->popup_state() ==
           OmniboxPopupState::kFull) {
     controller()->popup_state_manager()->SetPopupState(
@@ -1167,6 +1249,10 @@ OmniboxPopupFullPresenter::CreateWebUIContent(
   return std::make_unique<OmniboxFullPopupWebUIContent>(
       /*content_delegate=*/this, /*sizer=*/this, /*config=*/config(),
       location_bar(), controller(), std::move(contents));
+}
+
+bool OmniboxPopupFullPresenter::NeedsWebUIContentBeforeShow() const {
+  return true;
 }
 
 void OmniboxPopupFullPresenter::OnWebUIContentsAdopted() {
@@ -1221,14 +1307,16 @@ void OmniboxPopupFullPresenter::NotifyPopupHandlerReadyIfBound() {
 }
 
 void OmniboxPopupFullPresenter::OnEvent(const ui::Event& event) {
-  if (event.type() == ui::EventType::kTouchReleased ||
+  if (event.type() == ui::EventType::kMouseReleased ||
+      event.type() == ui::EventType::kTouchReleased ||
       event.type() == ui::EventType::kTouchCancelled) {
-    // `RequestFocus()` doesn't activate the popup while a touch on the browser
-    // window is down. Once the last touch is released, hand focus back to the
-    // popup if the omnibox is still focused. The request is deferred, so a tap
-    // that opens a menu (e.g. the app menu) is dispatched first, and the
-    // request then leaves the menu alone.
-    if (!IsTouchDown() && IsShown() && GetWidget() &&
+    // `RequestFocus()` doesn't activate the popup while a press on the browser
+    // window is down. Once the last touch or mouse button is released, hand
+    // focus back to the popup if the omnibox is still focused. The request is
+    // deferred, so a release that opens a menu (e.g. a tap on the app menu or
+    // a click on a bookmarks bar folder) is dispatched first, and the request
+    // then leaves the menu alone.
+    if (!IsPointerDown() && IsShown() && GetWidget() &&
         !GetWidget()->IsActive() &&
         controller()->popup_state_manager()->popup_state() ==
             OmniboxPopupState::kFull &&

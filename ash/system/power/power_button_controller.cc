@@ -31,10 +31,12 @@
 #include "base/time/time.h"
 #include "chromeos/dbus/power_manager/backlight.pb.h"
 #include "ui/compositor/layer.h"
+#include "ui/display/screen.h"
 #include "ui/display/tablet_state.h"
 #include "ui/display/types/display_snapshot.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
+#include "ui/wm/core/cursor_manager.h"
 
 namespace ash {
 namespace {
@@ -70,7 +72,7 @@ aura::Window* GetPowerMenuContainer() {
 std::unique_ptr<views::Widget> CreateMenuWidget() {
   auto menu_widget = std::make_unique<views::Widget>();
   views::Widget::InitParams params(
-      views::Widget::InitParams::WIDGET_OWNS_NATIVE_WIDGET,
+      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
       views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   params.z_order = ui::ZOrderLevel::kFloatingWindow;
@@ -399,7 +401,7 @@ void PowerButtonController::PowerButtonEventReceived(
 }
 
 void PowerButtonController::SuspendImminent(
-    power_manager::SuspendImminent::Reason reason) {
+    power_manager::SuspendImminent_Reason reason) {
   DismissMenu();
 }
 

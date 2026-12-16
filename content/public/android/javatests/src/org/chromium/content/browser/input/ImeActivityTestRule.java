@@ -21,6 +21,7 @@ import androidx.annotation.RequiresApi;
 import org.hamcrest.Matchers;
 import org.junit.Assert;
 
+import org.chromium.base.ContextUtils;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.Criteria;
@@ -38,6 +39,7 @@ import org.chromium.content_public.browser.test.util.TestInputMethodManagerWrapp
 import org.chromium.content_public.browser.test.util.TestInputMethodManagerWrapper.InputConnectionProvider;
 import org.chromium.content_public.browser.test.util.WebContentsUtils;
 import org.chromium.content_shell_apk.ContentShellActivityTestRule;
+import org.chromium.ui.base.Clipboard;
 import org.chromium.ui.base.ime.TextInputType;
 
 import java.util.ArrayList;
@@ -113,13 +115,7 @@ class ImeActivityTestRule extends ContentShellActivityTestRule {
 
         WebContentsImpl webContents = (WebContentsImpl) getWebContents();
         mCallbackContainer = new TestCallbackHelperContainer(webContents);
-        DOMUtils.waitForNonZeroNodeBounds(webContents, "input_text");
-
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> WebContentsUtils.simulateEndOfPaintHolding(webContents));
-        boolean result = DOMUtils.clickNode(webContents, "input_text");
-
-        Assert.assertEquals("Failed to dispatch touch event.", true, result);
+        clickNode("input_text");
         assertWaitForKeyboardStatus(true);
 
         mConnection = getInputConnection();
@@ -443,14 +439,32 @@ class ImeActivityTestRule extends ContentShellActivityTestRule {
                 });
     }
 
-    void setClip(final CharSequence text) {
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    final ClipboardManager clipboardManager =
-                            (ClipboardManager)
-                                    getActivity().getSystemService(Context.CLIPBOARD_SERVICE);
-                    clipboardManager.setPrimaryClip(ClipData.newPlainText(null, text));
-                });
+    void setClip(final CharSequence text) throws TimeoutException {
+        // Initialize Chromium's Clipboard first so its listener is registered on the application
+        // ClipboardManager before ours, then wait for Android's asynchronous
+        // onPrimaryClipChanged dispatch to complete on the UI thread (the finally
+        // runOnUiThreadBlocking acts as a barrier after all listeners finish) so a delayed
+        // notification cannot bump the native sequence number mid-paste.
+        CallbackHelper clipChangedHelper = new CallbackHelper();
+        ClipboardManager.OnPrimaryClipChangedListener listener = clipChangedHelper::notifyCalled;
+        ClipboardManager clipboardManager =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> {
+                            Clipboard.getInstance();
+                            ClipboardManager manager =
+                                    (ClipboardManager)
+                                            ContextUtils.getApplicationContext()
+                                                    .getSystemService(Context.CLIPBOARD_SERVICE);
+                            manager.addPrimaryClipChangedListener(listener);
+                            manager.setPrimaryClip(ClipData.newPlainText(text, text));
+                            return manager;
+                        });
+        try {
+            clipChangedHelper.waitForNext();
+        } finally {
+            ThreadUtils.runOnUiThreadBlocking(
+                    () -> clipboardManager.removePrimaryClipChangedListener(listener));
+        }
     }
 
     void paste() {
@@ -669,6 +683,7 @@ class ImeActivityTestRule extends ContentShellActivityTestRule {
 
     /**
      * Focus element, wait for a single state update, reset state update list.
+     *
      * @param id ID of the element to focus.
      */
     void focusElementAndWaitForStateUpdate(String id) throws TimeoutException {
@@ -688,6 +703,19 @@ class ImeActivityTestRule extends ContentShellActivityTestRule {
         waitForFocusedElement(id);
         // When we focus another element, the connection may be recreated.
         mConnection = getInputConnection();
+    }
+
+    /**
+     * Waits for layout bounds, simulates the end of paint holding, and clicks the node.
+     *
+     * @param id ID of the element to click.
+     */
+    void clickNode(final String id) throws TimeoutException {
+        WebContentsImpl webContents = (WebContentsImpl) getWebContents();
+        DOMUtils.waitForNonZeroNodeBounds(webContents, id);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> WebContentsUtils.simulateEndOfPaintHolding(webContents));
+        Assert.assertTrue("Failed to dispatch touch event.", DOMUtils.clickNode(webContents, id));
     }
 
     static class TestInputConnectionFactory implements ChromiumBaseInputConnection.Factory {
@@ -791,6 +819,11 @@ class ImeActivityTestRule extends ContentShellActivityTestRule {
         @Override
         public void onViewDetachedFromWindow() {
             mFactory.onViewDetachedFromWindow();
+        }
+
+        @Override
+        public void onUpdateContainerView() {
+            mFactory.onUpdateContainerView();
         }
 
         @Override

@@ -19,12 +19,6 @@ namespace performance_manager::features {
 
 #if !BUILDFLAG(IS_ANDROID)
 
-#if BUILDFLAG(IS_LINUX)
-#define URGENT_DISCARDING_FROM_PERFORMANCE_MANAGER() false
-#else
-#define URGENT_DISCARDING_FROM_PERFORMANCE_MANAGER() true
-#endif
-
 // When enabled removes the rate limit on reporting tab processes to resourced.
 #if BUILDFLAG(IS_CHROMEOS)
 BASE_DECLARE_FEATURE(kUnthrottledTabProcessReporting);
@@ -107,12 +101,12 @@ BASE_DECLARE_FEATURE(kPerformanceInterventionNotificationStringImprovements);
 // The version string that is used on the performance detection dialog.
 BASE_DECLARE_FEATURE_PARAM(int, kNotificationStringVersion);
 
+#endif
+
 // When enabled, activates a MemoryCoordinatorPolicy while Memory Saver Mode is
 // active that scales down stateful MemoryConsumer limits based on the
 // configured MemorySaverModeAggressiveness level.
 BASE_DECLARE_FEATURE(kMemorySaverMemoryCoordinatorPolicy);
-
-#endif
 
 // When enabled, LevelDBSiteDataStore uses BEST_EFFORT priority for its task
 // runner instead of the default USER_BLOCKING, to reduce thread pool contention
@@ -133,6 +127,12 @@ extern const base::FeatureParam<bool> kInheritParentPriority;
 extern const base::FeatureParam<bool> kRenderedOutOfViewIsNotVisible;
 
 extern const base::FeatureParam<bool> kRendererHighInitialPriority;
+
+// When enabled, audible frames vote for kUserVisible process priority instead
+// of kUserBlocking. Unless UserVisibleProcessPriority is enabled, kUserVisible
+// is mapped to kUserBlocking at the OS level, so this only affects
+// renderer-side consumers of the process priority (e.g. isolate priority).
+BASE_DECLARE_FEATURE(kAudibleFrameUserVisiblePriority);
 
 // When enabled, a subframe is not visible if its parent frame is not visible.
 // This covers frames whose viewport intersection is never reported, e.g. frames

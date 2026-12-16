@@ -47,6 +47,13 @@ void GREYAssertErrorNil(NSError* error);
 void GREYAssertErrorNil(NSError* error, NSString* format, ...)
     NS_FORMAT_FUNCTION(2, 3);
 
+// Returns the center of the band of `region` with the greatest clearance
+// outside `excluded` (above, below, left, or right of `excluded`). `excluded`
+// is clipped to `region` so views extending past `region` (e.g., into
+// safe-area insets) still produce an in-bounds point; callers must ensure
+// `excluded` does not cover all of `region`.
+CGPoint PointInRegionOutsideOfRect(CGRect region, CGRect excluded);
+
 }  // namespace chrome_test_util
 
 // Overload of grey_longPressWithDuration() taking a base::TimeDelta.
@@ -139,9 +146,9 @@ id<GREYAction> grey_longPressWithDuration(base::TimeDelta duration);
 // Waits for `matcher` to not return any elements.
 - (void)waitForUIElementToDisappearWithMatcher:(id<GREYMatcher>)matcher;
 
-// Performs a tap on `button` with a timeout, or a GREYAssert is induced.
-// Occasionally EG doesn't sync up properly to the animations of tab switcher,
-// so it is necessary to poll.
+// Waits for `button` to be sufficiently visible and taps it within a timeout,
+// or a GREYAssert is induced. Occasionally EG doesn't sync up properly to the
+// animations of tab switcher, so it is necessary to poll.
 - (void)waitForAndTapButton:(id<GREYMatcher>)button;
 
 // Taps on the Copy Link context menu action and verifies that the `text` has
@@ -259,8 +266,8 @@ id<GREYAction> grey_longPressWithDuration(base::TimeDelta duration);
 // Returns whether the current layout is showing the bottom omnibox.
 - (BOOL)isCurrentLayoutBottomOmnibox;
 
-// Returns whether the Proactive Suggestions Framework feature is enabled.
-- (BOOL)isProactiveSuggestionsFrameworkEnabled;
+// Returns whether the Page Action Menu feature is enabled.
+- (BOOL)isPageActionMenuEnabled;
 
 // Returns the interface orientation of the scene.
 - (UIInterfaceOrientation)interfaceOrientation;
@@ -268,9 +275,19 @@ id<GREYAction> grey_longPressWithDuration(base::TimeDelta duration);
 // Returns YES if running on an iPhone Duo simulator.
 - (BOOL)isDuoSimulator;
 
+// Returns YES if the key window uses the iPhone Duo folded layout, where the
+// vertical sidebar hosts the toolbar buttons.
+- (BOOL)isDuoFoldedLayout;
+
 // Sets the simulated `hingeStatus` posture on an iPhone Duo simulator.
 - (void)setSimulatedDuoHingeStatus:(UIHingeStatus)hingeStatus
     API_AVAILABLE(ios(27.1));
+
+// Unfolds an iPhone Duo simulator to its full inner display so tests that
+// require Regular x Regular size classes can run instead of skipping on the
+// compact cover screen. No-op on other devices or iOS versions earlier than
+// 27.1.
+- (void)unfoldDuoIfNeeded;
 
 // Sets the simulated device `orientation` on an iPhone Duo simulator.
 - (void)setSimulatedDuoOrientation:(UIDeviceOrientation)orientation;
@@ -1034,9 +1051,6 @@ id<GREYAction> grey_longPressWithDuration(base::TimeDelta duration);
 // Returns YES if kTestFeature is enabled.
 - (BOOL)isTestFeatureEnabled;
 
-// Returns YES if kOverflowMenuHomeCustomizationEntrypoint is enabled.
-- (BOOL)isOverflowMenuHomeCustomizationEntrypointEnabled;
-
 // Returns YES if Fullscreen smooth scrolling is supported.
 - (BOOL)isFullscreenSmoothScrollingSupported;
 
@@ -1057,17 +1071,24 @@ id<GREYAction> grey_longPressWithDuration(base::TimeDelta duration);
 // Returns whether the UseLensToSearchForImage feature is enabled;
 - (BOOL)isUseLensToSearchForImageEnabled;
 
+// Returns whether Lens is available for the current device and default search
+// engine, matching the production Lens availability check.
+- (BOOL)isLensAvailable;
+
 // Returns whether the unfocused omnibox is at the bottom.
 - (BOOL)isUnfocusedOmniboxAtBottom;
 
 // Returns whether Chrome Next is enabled.
 - (BOOL)isChromeNextEnabled;
 
-// Returns whether Next Old Design is enabled.
-- (BOOL)isNextOldDesignEnabled;
+// Returns whether the glass toolbar is enabled.
+- (BOOL)isGlassToolbarEnabled;
 
-// Returns whether overflow menu refactoring on the NTP is enabled.
-- (BOOL)isOverflowMenuNTPRefactorEnabled;
+// Returns whether the App Bar hosts the toolbar buttons, including the Tab Grid
+// ones. This is the case with Chrome Next outside Regular x Regular size
+// classes and outside the iPhone Duo folded layout, where the vertical sidebar
+// replaces the App Bar.
+- (BOOL)isAppBarLayout;
 
 // Returns whether Aim Cobrowse Web Selection Search is enabled.
 - (BOOL)isAimCobrowseWebSelectionSearchEnabled;

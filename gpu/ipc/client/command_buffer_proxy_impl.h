@@ -48,10 +48,6 @@
 
 class GURL;
 
-namespace base {
-class HistogramBase;
-}
-
 namespace gfx {
 struct GpuFenceHandle;
 }
@@ -103,6 +99,15 @@ class GPU_IPC_CLIENT_EXPORT CommandBufferProxyImpl
   void OnDisconnect() LOCKS_EXCLUDED(shared_state_lock_);
 
   void ShutdownClientMessageFilter();
+
+  // Marks the command buffer lost, flushes pending deferred requests, and sends
+  // DestroyCommandBuffer asynchronously (waiting asynchronously on
+  // GpuChannel::SignalSyncToken first when a flushed fence sync has not yet
+  // been released on the GPU). `on_destroyed` runs after the GPU process
+  // completes destruction, or is dropped without running if the channel is
+  // null, already disconnected, or torn down before the reply arrives.
+  void DisconnectChannelAsync(base::OnceClosure on_destroyed)
+      LOCKS_EXCLUDED(shared_state_lock_);
 
   // Skips waiting for the synchronous DestroyCommandBuffer reply when the
   // browser is shutting down and about to close the GPU channel.
@@ -260,8 +265,6 @@ class GPU_IPC_CLIENT_EXPORT CommandBufferProxyImpl
   }
   const gpu::CommandBufferSharedState* shared_state() const;
 
-  base::HistogramBase* GetUMAHistogramEnsureWorkVisibleDuration();
-
   // The shared memory region used to update state.
   base::UnsafeSharedMemoryRegion shared_state_shm_;
   base::WritableSharedMemoryMapping shared_state_mapping_;
@@ -333,6 +336,8 @@ class GPU_IPC_CLIENT_EXPORT CommandBufferProxyImpl
 
   // Last generated fence sync.
   uint64_t last_fence_sync_release_ = 0;
+  // Highest fence sync release passed to OrderingBarrier().
+  uint64_t last_flushed_fence_sync_release_ = 0;
 
   // Sync token waits that haven't been flushed yet.
   std::vector<SyncToken> pending_sync_token_fences_;
@@ -343,10 +348,6 @@ class GPU_IPC_CLIENT_EXPORT CommandBufferProxyImpl
 
   gpu::Capabilities capabilities_;
   gpu::GLCapabilities gl_capabilities_;
-
-  // Cache pointer to EnsureWorkVisibleDuration custom UMA histogram.
-  raw_ptr<base::HistogramBase> uma_histogram_ensure_work_visible_duration_ =
-      nullptr;
 
   // Optional shared memory mapper to use when creating transfer buffers.
   // TODO(crbug.com/40837434) remove this member and instead let callers of

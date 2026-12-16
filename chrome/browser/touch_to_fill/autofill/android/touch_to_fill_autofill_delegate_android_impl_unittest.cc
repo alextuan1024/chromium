@@ -13,6 +13,7 @@
 #include "components/autofill/core/browser/foundations/test_browser_autofill_manager.h"
 #include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/mock_autofill_ai_manager.h"
+#include "components/autofill/core/browser/suggestions/suggestion_type.h"
 #include "components/autofill/core/browser/test_utils/entity_data_test_util.h"
 #include "components/autofill/core/browser/webdata/autofill_ai/entity_table.h"
 #include "components/autofill/core/browser/webdata/autofill_webdata_service_test_helper.h"
@@ -21,6 +22,9 @@
 #include "components/autofill/core/common/autofill_test_util.h"
 #include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/form_field_data.h"
+#include "components/personal_context/core/mock_personal_context_eligibility_service.h"
+#include "components/personal_context/core/personal_context_prefs.h"
+#include "components/personal_context/core/personal_context_types.h"
 #include "components/prefs/pref_service.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -45,6 +49,10 @@ class MockAutofillClient : public TestAutofillClient {
               (base::WeakPtr<TouchToFillAutofillDelegate> delegate),
               (override));
   MOCK_METHOD(void, HideTouchToFillAutofillNotice, (), (override));
+  MOCK_METHOD(void,
+              ShowAutofillSettings,
+              (SuggestionType suggestion_type),
+              (override));
 };
 
 class TouchToFillAutofillDelegateAndroidImplTest
@@ -88,7 +96,7 @@ class TouchToFillAutofillDelegateAndroidImplTest
             /*pcontext_manager=*/nullptr,
             /*strike_database=*/nullptr,
             /*variation_country_code=*/GeoIpCountryCode("US")));
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
     delegate_ = std::make_unique<TouchToFillAutofillDelegateAndroidImpl>(
         &autofill_manager());
   }
@@ -99,6 +107,33 @@ class TouchToFillAutofillDelegateAndroidImplTest
   }
 
   TouchToFillAutofillDelegateAndroidImpl& delegate() { return *delegate_; }
+
+  // Makes `ShouldShowPersonalContextAmbientAutofillNotice()` return
+  // `should_show` by making the account eligible, turning the Autofill
+  // settings toggle on and setting the notice pref.
+  void SetShouldShowAmbientAutofillNotice(bool should_show) {
+    ON_CALL(eligibility_service_, GetEligibilityState())
+        .WillByDefault(Return(
+            personal_context::PersonalContextEligibilityState::kEligible));
+    autofill_client().set_personal_context_eligibility_service(
+        &eligibility_service_);
+    autofill_client().GetPrefs()->SetBoolean(
+        personal_context::prefs::kPersonalContextInAutofillSettingsToggleStatus,
+        true);
+    autofill_client().GetPrefs()->SetBoolean(
+        personal_context::prefs::
+            kPersonalContextAmbientAutofillNoticeShouldBeShown,
+        should_show);
+  }
+
+  // Returns whether the Ambient Autofill notice was acknowledged.
+  bool IsAmbientAutofillNoticeAcknowledged() {
+    return !autofill_client()
+                .GetPrefs()
+                ->GetTime(personal_context::prefs::
+                              kAmbientAutofillNoticeAcknowledgedTimestamp)
+                .is_null();
+  }
 
   std::vector<Suggestion> CreatePersonalContextSuggestions() {
     std::vector<EntityInstance> entities = {test::GetPassportEntityInstance(
@@ -131,6 +166,8 @@ class TouchToFillAutofillDelegateAndroidImplTest
   test::AutofillUnitTestEnvironment autofill_test_environment_;
   AutofillWebDataServiceTestHelper webdata_helper_{
       std::make_unique<EntityTable>()};
+  NiceMock<personal_context::MockPersonalContextEligibilityService>
+      eligibility_service_;
   std::unique_ptr<TouchToFillAutofillDelegateAndroidImpl> delegate_;
 };
 
@@ -151,9 +188,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   auto [form_id, field_id] = SeeForm();
   EXPECT_TRUE(delegate().IntendsToShowTouchToFill(form_id, field_id));
 }
@@ -162,9 +197,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
 // client disallows it.
 TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
        DoesNotIntendToShowTouchToFillWhenClientShouldNotShow) {
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   auto [form_id, field_id] = SeeForm();
   EXPECT_FALSE(delegate().IntendsToShowTouchToFill(form_id, field_id));
 }
@@ -177,9 +210,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   FormData form = test::CreateTestPersonalInformationFormData();
@@ -188,9 +219,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
   ASSERT_TRUE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
 
   delegate().OnNoticeAcknowledged();
-  EXPECT_TRUE(autofill_client()
-                  .GetPersonalContextFirstRunService()
-                  ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_TRUE(IsAmbientAutofillNoticeAcknowledged());
 }
 
 // Verifies that opening the settings from the personal context notice counts as
@@ -201,9 +230,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   FormData form = test::CreateTestPersonalInformationFormData();
@@ -211,10 +238,10 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       form, std::vector<FieldType>(form.fields().size(), UNKNOWN_TYPE));
   ASSERT_TRUE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
 
+  EXPECT_CALL(autofill_client(),
+              ShowAutofillSettings(SuggestionType::kManageEnhancedAutofill));
   delegate().OnSettingsLinkClicked();
-  EXPECT_TRUE(autofill_client()
-                  .GetPersonalContextFirstRunService()
-                  ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_TRUE(IsAmbientAutofillNoticeAcknowledged());
   EXPECT_FALSE(delegate().IsShowingTouchToFill());
 }
 
@@ -222,9 +249,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
 TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
        OnNoticeAcknowledgedWithoutShownNoticeDoesNothing) {
   delegate().OnNoticeAcknowledged();
-  EXPECT_FALSE(autofill_client()
-                   .GetPersonalContextFirstRunService()
-                   ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_FALSE(IsAmbientAutofillNoticeAcknowledged());
 }
 
 // Verifies that trying to show TouchToFill successfully triggers the notice on
@@ -235,24 +260,22 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   FormData form = test::CreateTestPersonalInformationFormData();
   autofill_manager().AddSeenForm(
       form, std::vector<FieldType>(form.fields().size(), UNKNOWN_TYPE));
   EXPECT_FALSE(delegate().IsShowingTouchToFill());
-  EXPECT_EQ(autofill_client()
-                .GetPersonalContextFirstRunService()
-                ->ambient_autofill_notice_impressions(),
+  EXPECT_EQ(autofill_client().GetPrefs()->GetInteger(
+                personal_context::prefs::
+                    kPersonalContextAmbientAutofillNoticeImpressionCount),
             0);
   EXPECT_TRUE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
   EXPECT_TRUE(delegate().IsShowingTouchToFill());
-  EXPECT_EQ(autofill_client()
-                .GetPersonalContextFirstRunService()
-                ->ambient_autofill_notice_impressions(),
+  EXPECT_EQ(autofill_client().GetPrefs()->GetInteger(
+                personal_context::prefs::
+                    kPersonalContextAmbientAutofillNoticeImpressionCount),
             1);
 }
 
@@ -264,9 +287,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(false));
   FormData form = test::CreateTestPersonalInformationFormData();
@@ -281,9 +302,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
 // disallows showing it.
 TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
        TryToShowTouchToFillReturnsFalseWhenClientShouldNotShow) {
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice).Times(0);
   FormData form = test::CreateTestPersonalInformationFormData();
   autofill_manager().AddSeenForm(
@@ -298,9 +317,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest, HideTouchToFillHidesNotice) {
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   FormData form = test::CreateTestPersonalInformationFormData();
@@ -323,9 +340,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -344,9 +359,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
   // ignored.
   delegate().OnNoticeAcknowledged();
   delegate().OnSettingsLinkClicked();
-  EXPECT_FALSE(autofill_client()
-                   .GetPersonalContextFirstRunService()
-                   ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_FALSE(IsAmbientAutofillNoticeAcknowledged());
 
   // Because HideTouchToFill transitioned to kInactive before OnDismissed(),
   // the field is not suppressed on the next TryToShowTouchToFill call.
@@ -360,9 +373,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest, OnDismissedResetsState) {
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   FormData form = test::CreateTestPersonalInformationFormData();
@@ -378,9 +389,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest, OnDismissedResetsState) {
   // must be ignored.
   delegate().OnNoticeAcknowledged();
   delegate().OnSettingsLinkClicked();
-  EXPECT_FALSE(autofill_client()
-                   .GetPersonalContextFirstRunService()
-                   ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_FALSE(IsAmbientAutofillNoticeAcknowledged());
 }
 
 // Verifies that OnDismissed triggers standard suggestions and temporarily
@@ -391,9 +400,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -422,9 +429,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -437,9 +442,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
 
   // Acknowledge notice.
   delegate().OnNoticeAcknowledged();
-  EXPECT_TRUE(autofill_client()
-                  .GetPersonalContextFirstRunService()
-                  ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_TRUE(IsAmbientAutofillNoticeAcknowledged());
 
   // State should still be showing (waiting for dismissal callback).
   EXPECT_TRUE(delegate().IsShowingTouchToFill());
@@ -447,6 +450,10 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
   // Simulate sheet closed callback.
   delegate().OnDismissed();
   EXPECT_FALSE(delegate().IsShowingTouchToFill());
+
+  // Acknowledging turned the notice off. Turn it on again so that the checks
+  // below depend only on the suppression and not on the notice state.
+  SetShouldShowAmbientAutofillNotice(true);
 
   // Trying to show again immediately should return false due to suppression.
   EXPECT_FALSE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
@@ -463,9 +470,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -496,9 +501,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -509,10 +512,17 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
   ASSERT_TRUE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
   ASSERT_TRUE(delegate().IsShowingTouchToFill());
 
+  EXPECT_CALL(autofill_client(),
+              ShowAutofillSettings(SuggestionType::kManageEnhancedAutofill));
   delegate().OnSettingsLinkClicked();
   EXPECT_FALSE(delegate().IsShowingTouchToFill());
 
   delegate().OnDismissed();  // Simulate sheet closing
+
+  // Opening the settings acknowledged the notice, which turned it off. Turn it
+  // on again so that the check below depends only on the suppression and not
+  // on the notice state.
+  SetShouldShowAmbientAutofillNotice(true);
 
   // Trying to show again immediately should succeed since suppression was not
   // activated.
@@ -529,9 +539,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
   // Setup mock to return suggestions initially so the sheet can be shown.
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePersonalContextSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillRepeatedly(Return(true));
 
@@ -569,9 +577,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
 // no personal context suggestions available.
 TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
        DoesNotIntendToShowTouchToFillWhenSuggestionsAreMissing) {
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   auto [form_id, field_id] = SeeForm();
   EXPECT_FALSE(delegate().IntendsToShowTouchToFill(form_id, field_id));
 }
@@ -584,9 +590,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePrivateInferenceNoticeSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   EXPECT_CALL(autofill_client(), ShowPrivateInferenceNoticeBottomSheet)
       .Times(0);
 
@@ -602,9 +606,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePrivateInferenceNoticeSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
 
   auto [form_id, field_id] = SeeForm();
   EXPECT_TRUE(delegate().IntendsToShowTouchToFill(form_id, field_id));
@@ -618,9 +620,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePrivateInferenceNoticeSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice).Times(0);
   EXPECT_CALL(autofill_client(), ShowPrivateInferenceNoticeBottomSheet)
       .WillOnce(Return(true));
@@ -647,9 +647,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
   auto* mock_ai_manager = static_cast<MockAutofillAiManager*>(
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions).WillByDefault(Return(suggestions));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(true);
+  SetShouldShowAmbientAutofillNotice(true);
   EXPECT_CALL(autofill_client(), ShowAmbientAutofillNotice)
       .WillOnce(Return(true));
   EXPECT_CALL(autofill_client(), ShowPrivateInferenceNoticeBottomSheet)
@@ -669,9 +667,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePrivateInferenceNoticeSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   EXPECT_CALL(autofill_client(), ShowPrivateInferenceNoticeBottomSheet)
       .WillOnce(Return(true));
 
@@ -687,9 +683,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
           ->GetTime(
               prefs::kAutofillAiPrivateInferenceNoticeAcknowledgedTimestamp)
           .is_null());
-  EXPECT_FALSE(autofill_client()
-                   .GetPersonalContextFirstRunService()
-                   ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_FALSE(IsAmbientAutofillNoticeAcknowledged());
 }
 
 // Verifies that opening the settings from the private inference notice counts
@@ -700,9 +694,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
       autofill_client().GetAutofillAiManager());
   ON_CALL(*mock_ai_manager, GetSuggestions)
       .WillByDefault(Return(CreatePrivateInferenceNoticeSuggestions()));
-  autofill_client()
-      .GetPersonalContextFirstRunService()
-      ->set_should_show_ambient_autofill_notice(false);
+  SetShouldShowAmbientAutofillNotice(false);
   EXPECT_CALL(autofill_client(), ShowPrivateInferenceNoticeBottomSheet)
       .WillOnce(Return(true));
 
@@ -711,6 +703,9 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
       form, std::vector<FieldType>(form.fields().size(), UNKNOWN_TYPE));
   ASSERT_TRUE(delegate().TryToShowTouchToFill(form, form.fields()[0]));
 
+  EXPECT_CALL(
+      autofill_client(),
+      ShowAutofillSettings(SuggestionType::kAutofillAiPrivateInferenceNotice));
   delegate().OnSettingsLinkClicked();
   EXPECT_FALSE(
       autofill_client()
@@ -718,9 +713,7 @@ TEST_F(TouchToFillAutofillDelegateAndroidImplPrivateInferenceTest,
           ->GetTime(
               prefs::kAutofillAiPrivateInferenceNoticeAcknowledgedTimestamp)
           .is_null());
-  EXPECT_FALSE(autofill_client()
-                   .GetPersonalContextFirstRunService()
-                   ->is_ambient_autofill_notice_acknowledged());
+  EXPECT_FALSE(IsAmbientAutofillNoticeAcknowledged());
   EXPECT_FALSE(delegate().IsShowingTouchToFill());
 }
 

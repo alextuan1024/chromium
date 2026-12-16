@@ -15,6 +15,7 @@
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
 #include "ui/color/color_provider.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/layout/box_layout_view.h"
 #include "ui/views/view.h"
 
 namespace views {
@@ -108,6 +109,16 @@ class VIEWS_EXPORT BubbleDialogModelHost : public BubbleDialogDelegate,
                         bool owned_by_widget = true);
 
   ~BubbleDialogModelHost() override;
+
+  // Preferred factory for anchored `ui::DialogModel` bubbles. Constructs a
+  // `BubbleDialogModelHost` with `owned_by_widget = false` and transfers both
+  // the bubble Widget and host to the returned `ScopedWidget`.
+  static ScopedWidget CreateScopedBubble(
+      std::unique_ptr<ui::DialogModel> model,
+      views::BubbleAnchor anchor,
+      BubbleBorder::Arrow arrow,
+      ScopedWidget::OnCloseCallback on_close = base::DoNothing(),
+      bool autosize = true);
 
   // If |owned_by_widget| is true, the client *must* pass ownership of the
   // BubbleDialogModelHost to the Widget; If it is set to false, the client

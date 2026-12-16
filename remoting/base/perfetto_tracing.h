@@ -8,7 +8,23 @@
 #include <cstdint>
 #include <string_view>
 
+#include "third_party/perfetto/include/perfetto/tracing/track.h"
+
 namespace remoting {
+
+// Perfetto TrackEvent categories registered for Chrome Remote Desktop in
+// `base/trace_event/builtin_categories.h`. Declared as `const char[]` so they
+// can be passed directly to `TRACE_EVENT(...)` compile-time category lookups as
+// well as `PerfettoTraceConfig::enabled_categories`.
+inline constexpr char kRemotingTraceCategory[] = "remoting";
+inline constexpr char kRemotingVideoTraceCategory[] = "remoting.video";
+inline constexpr char kRemotingDebugTraceCategory[] = "remoting.debug";
+
+// `PerfettoTraceConfig::enabled_categories` wildcard pattern matching
+// `remoting.*` subcategories (not `"remoting"` itself, and excluding
+// `"remoting.debug"` unless enabled explicitly). Cannot be passed to
+// `TRACE_EVENT(...)`.
+inline constexpr char kRemotingSubcategoriesPattern[] = "remoting.*";
 
 // Initializes the in-process Perfetto SDK backend, registers Chromium
 // `base::TrackEvent` and WebRTC track-event categories, names the current
@@ -28,6 +44,13 @@ void InitPerfettoTracing(std::string_view process_name);
 // example, naming a `ThreadPool` single-thread encoder sequence
 // `"CRD VideoEncoder (screen_0)"`).
 void SetCurrentThreadTrackName(std::string_view thread_name);
+
+// Returns a process-scoped parent `perfetto::Track` for per-screen counters
+// and registers its `TrackDescriptor` (named `"Screen <id>"`) via
+// `base::TrackEvent::SetTrackDescriptor()` once per `screen_id` per tracing
+// session so child `CounterTrack`s resolve to a valid parent track under
+// `ProcessTrack::Current()`.
+perfetto::Track GetPerfettoScreenTrack(int64_t screen_id);
 
 // Returns a non-zero 64-bit trace flow ID seeded with a random per-process
 // upper-32-bit prefix so `perfetto::Flow::Global(id)` links capture and encode

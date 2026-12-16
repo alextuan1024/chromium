@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/config/ui.gni")
+import("//components/safe_browsing/buildflags.gni")
 
 source_set("file_system_access") {
   public = []
@@ -28,6 +29,7 @@ source_set("file_system_access") {
       "//chrome/browser/file_system_access",
       "//chrome/browser/ui/views/location_bar",
       "//ui/base/unowned_user_data",
+      "//ui/gfx/geometry",
     ]
   }
 }
@@ -65,11 +67,16 @@ source_set("impl") {
       "//chrome/browser/ui/actions:actions_headers",
       "//chrome/browser/ui/page_action",
       "//chrome/browser/ui/page_action:icon_type",
+      "//chrome/browser/ui/tabs:tab_strip",
+      "//chrome/browser/ui/views",
       "//chrome/browser/ui/views:bubble_anchor_util_views",
       "//chrome/browser/ui/views:layout_provider",
       "//chrome/browser/ui/views:title_origin_label",
       "//chrome/browser/ui/views/frame:toolbar_button_provider",
       "//chrome/browser/ui/views/page_action",
+      "//components/permissions",
+      "//components/split_tabs",
+      "//components/tabs:public",
     ]
   }
 }
@@ -89,11 +96,16 @@ if (!is_android) {
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui:ui_features",
       "//chrome/browser/ui/tabs",
+      "//chrome/browser/ui/views",
       "//chrome/browser/ui/views/frame:browser_view_header",
       "//chrome/browser/ui/views/frame:contents_container_outline",
       "//chrome/browser/ui/views/frame:contents_container_view",
+      "//components/permissions",
+      "//content/public/browser",
       "//content/test:test_support",
       "//net:test_support",
+      "//third_party/blink/public/common",
+      "//ui/gfx/geometry",
     ]
 
     deps += [
@@ -109,13 +121,19 @@ if (!is_android) {
         "file_system_access_usage_bubble_view_browsertest.cc",
       ]
       deps += [
-        "//chrome/browser/safe_browsing",
         "//chrome/browser/ui/test:dialog",
-        "//chrome/browser/ui/views:file_system_access_test_support",
         "//chrome/browser/ui/views/frame:toolbar_button_provider",
         "//chrome/browser/ui/views/page_action:page_action_test_support",
-        "//components/safe_browsing/content/common/file_type_policies:file_type_policies_test_support",
+        "//components/safe_browsing:buildflags",
+        "//ui/shell_dialogs",
       ]
+
+      if (safe_browsing_mode != 0) {
+        deps += [
+          "//chrome/browser/safe_browsing",
+          "//components/safe_browsing/content/common/file_type_policies:file_type_policies_test_support",
+        ]
+      }
     }
   }
 

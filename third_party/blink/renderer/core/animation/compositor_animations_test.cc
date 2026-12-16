@@ -46,6 +46,7 @@
 #include "cc/layers/picture_layer.h"
 #include "cc/test/animation_test_common.h"
 #include "cc/trees/client_layer_tree_host_impl.h"
+#include "cc/trees/effect_node.h"
 #include "cc/trees/single_thread_proxy.h"
 #include "cc/trees/transform_node.h"
 #include "content/test/test_blink_web_unit_test_support.h"
@@ -82,6 +83,7 @@
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/geometry/dom_rect.h"
+#include "third_party/blink/renderer/core/html/forms/html_text_area_element.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/paint/object_paint_properties.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
@@ -114,6 +116,7 @@
 #include "third_party/blink/renderer/platform/transforms/transform_operations.h"
 #include "third_party/blink/renderer/platform/transforms/translate_transform_operation.h"
 #include "third_party/blink/renderer/platform/wtf/hash_functions.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/gfx/animation/keyframe/animation_curve.h"
 #include "ui/gfx/animation/keyframe/keyframed_animation_curve.h"
@@ -997,6 +1000,129 @@ TEST_P(AnimationCompositorAnimationsTest,
   timing_.start_delay = Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(1e19));
   EXPECT_FALSE(
       ConvertTimingForCompositor(timing_, compositor_timing_, play_forward));
+}
+
+TEST_P(AnimationCompositorAnimationsTest,
+       ConvertTimingForCompositorTimeRangeBounds) {
+  // 2^52 microseconds ~= 4.5036e9 seconds.
+  constexpr double kAboveLimitSeconds = 5e9;
+  constexpr double kHalfOverLimitSeconds = 3e9;
+
+  EXPECT_TRUE(CompositorAnimations::IsSupportedTimeValue(0.0));
+  EXPECT_TRUE(CompositorAnimations::IsSupportedTimeValue(4.5e9));
+  EXPECT_TRUE(CompositorAnimations::IsSupportedTimeValue(-4.5e9));
+  EXPECT_FALSE(CompositorAnimations::IsSupportedTimeValue(kAboveLimitSeconds));
+  EXPECT_FALSE(CompositorAnimations::IsSupportedTimeValue(-kAboveLimitSeconds));
+  EXPECT_FALSE(CompositorAnimations::IsSupportedTimeValue(
+      std::numeric_limits<double>::infinity()));
+  EXPECT_FALSE(CompositorAnimations::IsSupportedTimeValue(
+      std::numeric_limits<double>::quiet_NaN()));
+
+  auto reset_timing = [&]() {
+    timing_ = Timing();
+    timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_SECONDS(10);
+    timing_.iteration_count = 1;
+  };
+
+  // Start delay above 52-bit microsecond limit (even though < INT64_MAX us).
+  reset_timing();
+  timing_.start_delay =
+      Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(kAboveLimitSeconds));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+  timing_.start_delay =
+      Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(-kAboveLimitSeconds));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // Start delay divided by small playback rate exceeds limit.
+  reset_timing();
+  timing_.start_delay = Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(1e7));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1e-3));
+
+  // Iteration duration above 52-bit limit or exceeding limit when scaled.
+  reset_timing();
+  timing_.iteration_duration =
+      ANIMATION_TIME_DELTA_FROM_SECONDS(kAboveLimitSeconds);
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+  timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_SECONDS(1e7);
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1e-3));
+
+  // Finite active duration exceeding limit with positive playback rate.
+  reset_timing();
+  timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_SECONDS(1e6);
+  timing_.iteration_count = 1e4;
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // Infinite iterations with positive playback rate remains supported, while
+  // negative playback rate is rejected.
+  reset_timing();
+  timing_.iteration_count = std::numeric_limits<double>::infinity();
+  EXPECT_TRUE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, -1.0));
+
+  // start_offset = duration * iteration_start exceeding 52-bit limit.
+  reset_timing();
+  timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_SECONDS(1e6);
+  timing_.iteration_start = 1e4;
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // Iteration index exceeding 32-bit int limit even with short duration.
+  reset_timing();
+  timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_MILLISECONDS(1);
+  timing_.iteration_start = 3e9;
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+  reset_timing();
+  timing_.iteration_duration = ANIMATION_TIME_DELTA_FROM_MILLISECONDS(1);
+  timing_.iteration_count = 3e9;
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // active_duration + start_offset exceeding limit when each fits individually.
+  reset_timing();
+  timing_.iteration_duration =
+      ANIMATION_TIME_DELTA_FROM_SECONDS(kHalfOverLimitSeconds);
+  timing_.iteration_count = 1;
+  timing_.iteration_start = 1;
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // end_time = start_delay + active_duration exceeding limit when each fits.
+  reset_timing();
+  timing_.start_delay =
+      Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(kHalfOverLimitSeconds));
+  timing_.iteration_duration =
+      ANIMATION_TIME_DELTA_FROM_SECONDS(kHalfOverLimitSeconds);
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1.0));
+
+  // Hold time above limit, or exceeding limit when divided by playback rate or
+  // offset by start_delay.
+  reset_timing();
+  EXPECT_FALSE(CompositorAnimations::ConvertTimingForCompositor(
+      timing_, NormalizedTiming(timing_), base::Seconds(kAboveLimitSeconds),
+      compositor_timing_, 1.0));
+  EXPECT_FALSE(CompositorAnimations::ConvertTimingForCompositor(
+      timing_, NormalizedTiming(timing_), base::Seconds(1e7),
+      compositor_timing_, 1e-3));
+  timing_.start_delay =
+      Timing::Delay(ANIMATION_TIME_DELTA_FROM_SECONDS(-kHalfOverLimitSeconds));
+  EXPECT_FALSE(CompositorAnimations::ConvertTimingForCompositor(
+      timing_, NormalizedTiming(timing_), base::Seconds(kHalfOverLimitSeconds),
+      compositor_timing_, 1.0));
+
+  // Zero and sub-epsilon playback rates are rejected.
+  reset_timing();
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 0.0));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_, 1e-120));
+
+  // A large playback rate squeezes the timeline range for finite animations,
+  // but is rejected for infinite animations where ticking overflows local_time.
+  reset_timing();
+  EXPECT_TRUE(ConvertTimingForCompositor(timing_, compositor_timing_,
+                                         kAboveLimitSeconds));
+  EXPECT_TRUE(ConvertTimingForCompositor(timing_, compositor_timing_,
+                                         -kAboveLimitSeconds));
+  timing_.iteration_count = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_,
+                                          kAboveLimitSeconds));
+  EXPECT_FALSE(ConvertTimingForCompositor(timing_, compositor_timing_,
+                                          std::numeric_limits<double>::max()));
 }
 
 TEST_P(AnimationCompositorAnimationsTest,
@@ -2838,6 +2964,209 @@ TEST_P(AnimationCompositorAnimationsTest,
 }
 
 TEST_P(AnimationCompositorAnimationsTest,
+       TranslateTransitionUpdatesCompositorKeyframesOnZoomChange) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #target {
+        width: 100px;
+        height: 100px;
+        translate: 10px 0px;
+        transition: translate 10s linear;
+      }
+      #target.moved {
+        translate: 100px 0px;
+      }
+      #target.zoomed {
+        zoom: 2;
+      }
+      #simultaneous {
+        width: 100px;
+        height: 100px;
+        translate: 50px 0px;
+        transition: translate 10s linear;
+      }
+      #simultaneous.moved-and-zoomed {
+        translate: 100px 0px;
+        zoom: 2;
+      }
+    </style>
+    <div id="target"></div>
+    <div id="simultaneous"></div>
+  )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  auto get_translate_curve = [](Animation* animation) {
+    const cc::KeyframeModel* keyframe_model =
+        cc::KeyframeModel::ToCcKeyframeModel(
+            animation->GetCompositorAnimation()
+                ->CcAnimation()
+                ->keyframe_effect()
+                ->GetKeyframeModel(cc::TargetProperty::TRANSLATE));
+    return keyframe_model
+               ? gfx::TransformAnimationCurve::ToTransformAnimationCurve(
+                     keyframe_model->curve())
+               : nullptr;
+  };
+
+  Element* target = GetElementById("target");
+  target->setAttribute(html_names::kClassAttr, AtomicString("moved"));
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_TRUE(target->GetElementAnimations());
+  ASSERT_EQ(1u, target->GetElementAnimations()->Animations().size());
+  Animation* animation =
+      target->GetElementAnimations()->Animations().begin()->key;
+  EXPECT_TRUE(animation->HasActiveAnimationsOnCompositor());
+
+  const gfx::TransformAnimationCurve* curve = get_translate_curve(animation);
+  ASSERT_NE(nullptr, curve);
+  EXPECT_EQ(
+      gfx::Vector2dF(10, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(0),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+  EXPECT_EQ(
+      gfx::Vector2dF(100, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(10),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+
+  // Changing zoom mid-transition must re-snapshot TransitionKeyframe
+  // compositor values and update the compositor curve to match main-thread
+  // zoomed translate geometry.
+  target->setAttribute(html_names::kClassAttr, AtomicString("moved zoomed"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(animation->HasActiveAnimationsOnCompositor());
+
+  curve = get_translate_curve(animation);
+  ASSERT_NE(nullptr, curve);
+  EXPECT_EQ(
+      gfx::Vector2dF(20, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(0),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+  EXPECT_EQ(
+      gfx::Vector2dF(200, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(10),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+
+  // Starting a translate transition in the same style update as a zoom change
+  // must snapshot both start and end keyframes at the new zoom.
+  Element* simultaneous = GetElementById("simultaneous");
+  simultaneous->setAttribute(html_names::kClassAttr,
+                             AtomicString("moved-and-zoomed"));
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_TRUE(simultaneous->GetElementAnimations());
+  ASSERT_EQ(1u, simultaneous->GetElementAnimations()->Animations().size());
+  Animation* simultaneous_animation =
+      simultaneous->GetElementAnimations()->Animations().begin()->key;
+  EXPECT_TRUE(simultaneous_animation->HasActiveAnimationsOnCompositor());
+
+  curve = get_translate_curve(simultaneous_animation);
+  ASSERT_NE(nullptr, curve);
+  EXPECT_EQ(
+      gfx::Vector2dF(100, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(0),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+  EXPECT_EQ(
+      gfx::Vector2dF(200, 0),
+      curve
+          ->GetTransformedValue(base::Seconds(10),
+                                gfx::TimingFunction::LimitDirection::RIGHT)
+          .Apply()
+          .To2dTranslation());
+}
+
+TEST_P(AnimationCompositorAnimationsTest,
+       ZoomedSVGTransformTransitionUpdatesAndCancelsOnZoomChange) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #rect, #foreign {
+        transform: translateX(0px);
+        transition: transform 10s linear;
+      }
+      #rect.moved, #foreign.moved {
+        transform: translateX(100px);
+      }
+      #rect.zoomed, #foreign.zoomed {
+        zoom: 2;
+      }
+    </style>
+    <svg width="200" height="200">
+      <rect id="rect" x="0" y="0" width="40" height="50" fill="green"/>
+      <foreignObject id="foreign" width="40" height="50">
+        <div style="width: 40px; height: 50px"></div>
+      </foreignObject>
+    </svg>
+  )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* rect = GetElementById("rect");
+  Element* foreign = GetElementById("foreign");
+  rect->setAttribute(html_names::kClassAttr, AtomicString("moved"));
+  foreign->setAttribute(html_names::kClassAttr, AtomicString("moved"));
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_TRUE(rect->GetElementAnimations());
+  ASSERT_EQ(1u, rect->GetElementAnimations()->Animations().size());
+  Animation* rect_animation =
+      rect->GetElementAnimations()->Animations().begin()->key;
+  EXPECT_TRUE(rect_animation->HasActiveAnimationsOnCompositor());
+
+  ASSERT_TRUE(foreign->GetElementAnimations());
+  ASSERT_EQ(1u, foreign->GetElementAnimations()->Animations().size());
+  Animation* foreign_animation =
+      foreign->GetElementAnimations()->Animations().begin()->key;
+  EXPECT_TRUE(foreign_animation->HasActiveAnimationsOnCompositor());
+
+  auto get_rect_end_translation = [&]() {
+    const cc::KeyframeModel* keyframe_model =
+        cc::KeyframeModel::ToCcKeyframeModel(
+            rect_animation->GetCompositorAnimation()
+                ->CcAnimation()
+                ->keyframe_effect()
+                ->GetKeyframeModel(cc::TargetProperty::TRANSFORM));
+    EXPECT_NE(nullptr, keyframe_model);
+    const gfx::TransformAnimationCurve* curve =
+        gfx::TransformAnimationCurve::ToTransformAnimationCurve(
+            keyframe_model->curve());
+    EXPECT_NE(nullptr, curve);
+    return curve
+        ->GetTransformedValue(base::Seconds(10),
+                              gfx::TimingFunction::LimitDirection::RIGHT)
+        .Apply()
+        .To2dTranslation();
+  };
+
+  EXPECT_EQ(gfx::Vector2dF(100, 0), get_rect_end_translation());
+
+  // Changing zoom mid-transition must rescale the SVG <rect> compositor curve
+  // into SVG user units and cancel the composited <foreignObject> transition.
+  rect->setAttribute(html_names::kClassAttr, AtomicString("moved zoomed"));
+  foreign->setAttribute(html_names::kClassAttr, AtomicString("moved zoomed"));
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_TRUE(rect_animation->HasActiveAnimationsOnCompositor());
+  EXPECT_EQ(gfx::Vector2dF(50, 0), get_rect_end_translation());
+  EXPECT_FALSE(foreign_animation->HasActiveAnimationsOnCompositor());
+}
+
+TEST_P(AnimationCompositorAnimationsTest,
        CancelIncompatibleSVGTransformCompositorAnimation) {
   SetBodyInnerHTML(R"HTML(
     <style>
@@ -3179,7 +3508,7 @@ TEST_P(AnimationCompositorAnimationsTest,
         width: 10px;
         height: 150px;
         background: green;
-        animation: move 1s 2222222200000;
+        animation: move 1s 2000000000;
       }
     </style>
     <div id="target"></div>
@@ -3191,16 +3520,18 @@ TEST_P(AnimationCompositorAnimationsTest,
             animation->CheckCanStartAnimationOnCompositor(
                 GetDocument().View()->GetPaintArtifactCompositor(),
                 StartOnCompositorReason::kGeneric));
-  // Setting a small negative playback rate has the following effects:
-  // The scaled active duration in microseconds now exceeds the max
-  // for an int64. Since the playback rate is negative we need to jump
-  // to the end and play backwards, which triggers problems with math
-  // involving infinity.
+  // Setting a small negative playback rate scales the active duration beyond
+  // the 52-bit double-mantissa microsecond limit (~4.50e9 s). Since the
+  // playback rate is negative we also need to jump to the end and play
+  // backwards, so this must not be composited.
   animation->setPlaybackRate(-0.01);
-  EXPECT_TRUE(CompositorAnimations::kInvalidAnimationOrEffect &
-              animation->CheckCanStartAnimationOnCompositor(
-                  GetDocument().View()->GetPaintArtifactCompositor(),
-                  StartOnCompositorReason::kGeneric));
+  CompositorAnimations::FailureReasons reasons =
+      animation->CheckCanStartAnimationOnCompositor(
+          GetDocument().View()->GetPaintArtifactCompositor(),
+          StartOnCompositorReason::kGeneric);
+  EXPECT_TRUE(CompositorAnimations::kInvalidAnimationOrEffect & reasons);
+  EXPECT_TRUE(CompositorAnimations::kEffectHasUnsupportedTimingParameters &
+              reasons);
 }
 
 class ScopedBackgroundColorPaintImageGenerator {
@@ -3362,9 +3693,9 @@ TEST_P(AnimationCompositorAnimationsTest, NativePaintWorkletProperties) {
   Animation* animation =
       target->GetElementAnimations()->Animations().begin()->key;
   EXPECT_EQ(
-      Animation::NativePaintWorkletProperties::kBackgroundColorPaintWorklet |
-          Animation::NativePaintWorkletProperties::kClipPathPaintWorklet,
-      animation->GetNativePaintWorkletReasons());
+      Animation::DeferredCompositingProperty::kBackgroundColorPaintWorklet |
+          Animation::DeferredCompositingProperty::kClipPathPaintWorklet,
+      animation->GetDeferredCompositingReasons());
   // Support multiple NPW-based properties on the same animation.
   EXPECT_EQ(CompositorAnimations::kNoFailure,
             animation->CheckCanStartAnimationOnCompositor(
@@ -3378,8 +3709,8 @@ TEST_P(AnimationCompositorAnimationsTest, NativePaintWorkletProperties) {
   target = GetElementById("target2");
   animation = target->GetElementAnimations()->Animations().begin()->key;
   EXPECT_EQ(
-      Animation::NativePaintWorkletProperties::kBackgroundColorPaintWorklet,
-      animation->GetNativePaintWorkletReasons());
+      Animation::DeferredCompositingProperty::kBackgroundColorPaintWorklet,
+      animation->GetDeferredCompositingReasons());
   EXPECT_EQ(CompositorAnimations::kNoFailure,
             animation->CheckCanStartAnimationOnCompositor(
                 GetDocument().View()->GetPaintArtifactCompositor(),
@@ -3391,8 +3722,8 @@ TEST_P(AnimationCompositorAnimationsTest, NativePaintWorkletProperties) {
 
   target = GetElementById("target3");
   animation = target->GetElementAnimations()->Animations().begin()->key;
-  EXPECT_EQ(Animation::NativePaintWorkletProperties::kClipPathPaintWorklet,
-            animation->GetNativePaintWorkletReasons());
+  EXPECT_EQ(Animation::DeferredCompositingProperty::kClipPathPaintWorklet,
+            animation->GetDeferredCompositingReasons());
   EXPECT_EQ(CompositorAnimations::kNoFailure,
             animation->CheckCanStartAnimationOnCompositor(
                 GetDocument().View()->GetPaintArtifactCompositor(),
@@ -3466,8 +3797,8 @@ TEST_P(AnimationCompositorAnimationsTest, NativePaintWorkletForcedColorsMode) {
   Element* target = GetElementById("target");
   Animation* animation =
       target->GetElementAnimations()->Animations().begin()->key;
-  EXPECT_EQ(Animation::NativePaintWorkletProperties::kNoPaintWorklet,
-            animation->GetNativePaintWorkletReasons());
+  EXPECT_EQ(Animation::DeferredCompositingProperty::kNoPaintWorklet,
+            animation->GetDeferredCompositingReasons());
   EXPECT_EQ(CompositorAnimations::kUnsupportedCSSProperty,
             animation->CheckCanStartAnimationOnCompositor(
                 GetDocument().View()->GetPaintArtifactCompositor(),
@@ -3662,12 +3993,12 @@ TEST_P(AnimationCompositorAnimationsTest,
       target3->GetElementAnimations()->Animations().begin()->key;
 
   EXPECT_EQ(
-      Animation::NativePaintWorkletProperties::kBackgroundColorPaintWorklet,
-      animation->GetNativePaintWorkletReasons());
-  EXPECT_EQ(Animation::NativePaintWorkletProperties::kNoPaintWorklet,
-            animation2->GetNativePaintWorkletReasons());
-  EXPECT_EQ(Animation::NativePaintWorkletProperties::kClipPathPaintWorklet,
-            animation3->GetNativePaintWorkletReasons());
+      Animation::DeferredCompositingProperty::kBackgroundColorPaintWorklet,
+      animation->GetDeferredCompositingReasons());
+  EXPECT_EQ(Animation::DeferredCompositingProperty::kNoPaintWorklet,
+            animation2->GetDeferredCompositingReasons());
+  EXPECT_EQ(Animation::DeferredCompositingProperty::kClipPathPaintWorklet,
+            animation3->GetDeferredCompositingReasons());
 
   EXPECT_EQ(CompositorAnimations::kNoFailure,
             animation->CheckCanStartAnimationOnCompositor(
@@ -4153,6 +4484,32 @@ class CompositorAnimationTriggerTest : public SimTest {
 
   Element* GetElement(String id) {
     return GetDocument().getElementById(AtomicString(id));
+  }
+
+  bool HasClipAxisAlignment() {
+    for (const auto& effect_node : GetWebFrameWidget()
+                                       .LayerTreeHostForTesting()
+                                       ->property_trees()
+                                       ->effect_tree()
+                                       .nodes()) {
+      if (effect_node.render_surface_reason ==
+          cc::RenderSurfaceReason::kClipAxisAlignment) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const TransformPaintPropertyNode* GetTransformNode(Element* element) {
+    return element->GetLayoutObject()
+        ->FirstFragment()
+        .PaintProperties()
+        ->Transform();
+  }
+
+  void RunScript(const StringView& script) {
+    ClassicScript::CreateUnspecifiedScript(script.ToString())
+        ->RunScript(&Window());
   }
 
   struct ExpectedValue {
@@ -6445,6 +6802,55 @@ TEST_F(CompositorTimelineTriggerBehaviorTest,
             V8AnimationPlayState::Enum::kIdle);
 }
 
+TEST_F(CompositorTimelineTriggerBehaviorTest,
+       StartTriggeredAnimationOnCompositorRejectsPendingCancel) {
+  Initialize("play", "none");
+  ASSERT_TRUE(blink_animation_->HasActiveAnimationsOnCompositor());
+
+  target_->SetInlineStyleProperty(CSSPropertyID::kTransform, CSSValueID::kNone,
+                                  /*important=*/true);
+  GetDocument().UpdateStyleAndLayoutTree();
+  ASSERT_TRUE(blink_animation_->CompositorPendingCancel());
+  ASSERT_NE(blink_animation_->GetCompositorAnimation(), nullptr);
+
+  EXPECT_FALSE(blink_animation_->StartTriggeredAnimationOnCompositor(
+      GetDocument().View()->GetPaintArtifactCompositor()));
+  EXPECT_TRUE(blink_animation_->CompositorPendingCancel());
+}
+
+// Regression test for crbug.com/593904839: a compositor trigger activation
+// must not overwrite a pending cancel (e.g. from an !important override)
+// queued before the activation notification runs.
+TEST_F(CompositorTimelineTriggerBehaviorTest,
+       PendingCancelNotOverwrittenByCompositorTriggerActivation) {
+  Initialize("play", "none");
+  ASSERT_TRUE(blink_animation_->HasActiveAnimationsOnCompositor());
+
+  // Scroll into the activation range so the impl trigger queues an activation
+  // notification before Blink executes it on the next frame.
+  source_->scrollIntoView(nullptr);
+  DoBeginFrame();
+  ASSERT_EQ(blink_animation_->CalculateAnimationPlayState(),
+            V8AnimationPlayState::Enum::kPaused);
+
+  // Override transform with !important before the notification runs, queuing a
+  // pending cancel of the composited animation.
+  target_->SetInlineStyleProperty(CSSPropertyID::kTransform, CSSValueID::kNone,
+                                  /*important=*/true);
+  GetDocument().UpdateStyleAndLayoutTree();
+  ASSERT_TRUE(blink_animation_->CompositorPendingCancel());
+  ASSERT_FALSE(blink_animation_->HasActiveAnimationsOnCompositor());
+
+  // Next frame executes the trigger notification and PreCommit. The pending
+  // cancel must survive so the cc::Animation is torn down.
+  DoBeginFrame();
+  EXPECT_EQ(blink_animation_->CalculateAnimationPlayState(),
+            V8AnimationPlayState::Enum::kRunning);
+  EXPECT_FALSE(blink_animation_->HasActiveAnimationsOnCompositor());
+  EXPECT_EQ(blink_animation_->GetCompositorAnimation(), nullptr);
+  EXPECT_TRUE(GetMainCcTrigger()->GetAnimationDataForTest().empty());
+}
+
 TEST_F(CompositorAnimationTriggerTest, InactiveTimeline) {
   SimRequest request("https://example.com/test.html", "text/html");
   LoadURL("https://example.com/test.html");
@@ -6544,6 +6950,540 @@ TEST_F(CompositorAnimationTriggerTest,
   // Trigger creation while mismatched.
   GetDocument().GetDocumentAnimations().UpdateAnimations(
       DocumentLifecycle::kLayoutClean, nullptr, false);
+}
+
+// Regression test for https://crbug.com/593915967.
+TEST_F(CompositorAnimationTriggerTest, FinishedTriggeredRotationAxisAlignment) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      @keyframes rot {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(45deg); }
+      }
+      #rotator {
+        position: fixed;
+        top: 50px;
+        left: 50px;
+        width: 200px;
+        height: 200px;
+        animation: rot 10s steps(1, start);
+        animation-trigger: --trig replay;
+      }
+      #clip {
+        width: 200px;
+        height: 200px;
+        overflow: hidden;
+      }
+      #child {
+        width: 400px;
+        height: 400px;
+        background: red;
+        will-change: transform;
+      }
+      #scroller {
+        width: 100px;
+        height: 100px;
+        overflow-y: scroll;
+      }
+      .spacer {
+        height: 400px;
+      }
+      #subject {
+        height: 50px;
+        timeline-trigger: --trig view() contain;
+      }
+    </style>
+    <div id="rotator"><div id="clip"><div id="child"></div></div></div>
+    <div id="scroller">
+      <div class="spacer"></div>
+      <div id="subject"></div>
+      <div class="spacer"></div>
+    </div>
+    <script>
+      document.getElementById('rotator').getAnimations()[0].finish();
+    </script>
+  )HTML");
+  Compositor().BeginFrame();
+  GetAnimationHostImpl()->PromoteScrollTimelinesPendingToActive();
+
+  Element* rotator = GetElement("rotator");
+  ASSERT_TRUE(rotator->GetElementAnimations());
+  ASSERT_EQ(rotator->GetElementAnimations()->Animations().size(), 1u);
+  Animation* anim = rotator->GetElementAnimations()->Animations().begin()->key;
+  EXPECT_EQ(anim->CalculateAnimationPlayState(),
+            V8AnimationPlayState::Enum::kFinished);
+  const auto* transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_TRUE(HasClipAxisAlignment());
+
+  // Scroll the trigger subject into view so the trigger replays the rotation.
+  RunScript("document.getElementById('scroller').scrollTop = 375;");
+  Compositor().BeginFrame(0.016, /*raster=*/true);
+  Compositor().BeginFrame(0.016, /*raster=*/true);
+
+  EXPECT_EQ(anim->CalculateAnimationPlayState(),
+            V8AnimationPlayState::Enum::kRunning);
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_TRUE(HasClipAxisAlignment());
+}
+
+// Regression test for https://crbug.com/593915967.
+TEST_F(CompositorAnimationTriggerTest,
+       UnresolvedTriggerAttachmentAxisAlignment) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      @keyframes rot {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(45deg); }
+      }
+      #rotator {
+        width: 100px;
+        height: 100px;
+        animation: rot 10s steps(1, start);
+        animation-trigger: --missing replay;
+      }
+    </style>
+    <div id="rotator"></div>
+    <script>
+      document.getElementById('rotator').getAnimations()[0].finish();
+    </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* rotator = GetElement("rotator");
+  const auto* transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+}
+
+// Regression test for https://crbug.com/593915967.
+TEST_F(CompositorAnimationTriggerTest,
+       CSSAnimationTriggerAddedAfterFirstPaint) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      @keyframes slide {
+        from { transform: translateX(0px); }
+        to { transform: translateX(10px); }
+      }
+      @keyframes rot {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(45deg); }
+      }
+      #rotator {
+        width: 100px;
+        height: 100px;
+        animation: slide 10s paused, rot 10s steps(1, start);
+      }
+      #clip {
+        width: 100px;
+        height: 100px;
+        overflow: hidden;
+      }
+      #child {
+        width: 200px;
+        height: 200px;
+        background: red;
+        will-change: transform;
+      }
+      #scroller {
+        width: 100px;
+        height: 100px;
+        overflow-y: scroll;
+      }
+      .spacer { height: 400px; }
+      #subject {
+        height: 50px;
+        timeline-trigger: --trig view() contain;
+      }
+    </style>
+    <div id="rotator"><div id="clip"><div id="child"></div></div></div>
+    <div id="scroller">
+      <div class="spacer"></div>
+      <div id="subject"></div>
+      <div class="spacer"></div>
+    </div>
+    <script>
+      rotator.getAnimations()[1].finish();
+    </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* rotator = GetElement("rotator");
+  const auto* transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_FALSE(HasClipAxisAlignment());
+
+  // Attach a CSS animation-trigger to the finished rotation after first paint
+  // while HasCurrentTransformAnimation is already true from `slide`.
+  RunScript("rotator.style.animationTrigger = 'none, --trig replay';");
+  Compositor().BeginFrame();
+
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_TRUE(HasClipAxisAlignment());
+
+  // Removing the CSS trigger restores axis alignment.
+  RunScript("rotator.style.animationTrigger = 'none';");
+  Compositor().BeginFrame();
+
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_FALSE(HasClipAxisAlignment());
+}
+
+// Regression test for https://crbug.com/593915967.
+TEST_F(CompositorAnimationTriggerTest,
+       TriggeredAnimationFlagsOnMultipleAndUpdatedCSSAnimations) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style id="sheet">
+      @keyframes fade {
+        from { opacity: 0.5; }
+        to { opacity: 1; }
+      }
+      @keyframes slide {
+        from { transform: translateX(0px); }
+        to { transform: translateX(10px); }
+      }
+      #target {
+        width: 100px;
+        height: 100px;
+        animation: fade 10s, slide 10s;
+        animation-trigger: none, --trig replay;
+      }
+      #scroller {
+        width: 100px;
+        height: 100px;
+        overflow-y: scroll;
+      }
+      .spacer { height: 400px; }
+      #subject {
+        height: 50px;
+        timeline-trigger: --trig view() contain;
+      }
+    </style>
+    <div id="target"></div>
+    <div id="scroller">
+      <div class="spacer"></div>
+      <div id="subject"></div>
+      <div class="spacer"></div>
+    </div>
+    <script>
+      target.getAnimations()[1].finish();
+    </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* target = GetElement("target");
+  EXPECT_TRUE(target->ComputedStyleRef().HasCurrentTransformAnimation());
+  const auto* transform = GetTransformNode(target);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+
+  // Update the finished triggered animation's keyframes via CSSOM to rotate.
+  RunScript(R"JS(
+    const sheet = document.getElementById('sheet').sheet;
+    sheet.deleteRule(1);
+    sheet.insertRule(
+        '@keyframes slide {' +
+        '  from { transform: rotate(0deg); }' +
+        '  to { transform: rotate(45deg); }' +
+        '}',
+        1);
+  )JS");
+  Compositor().BeginFrame();
+
+  EXPECT_TRUE(target->ComputedStyleRef().HasCurrentTransformAnimation());
+  transform = GetTransformNode(target);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+}
+
+// Regression test for https://crbug.com/593915967.
+TEST_F(CompositorAnimationTriggerTest, RetargetedCSSAnimationTriggerUpdate) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style id="sheet">
+      @keyframes slide {
+        from { transform: translateX(0px); }
+        to { transform: translateX(10px); }
+      }
+      @keyframes rot {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(45deg); }
+      }
+      #owner {
+        width: 100px;
+        height: 100px;
+        animation: rot 10s steps(1, start);
+      }
+      #rotator {
+        width: 100px;
+        height: 100px;
+        animation: slide 10s paused;
+      }
+      #clip {
+        width: 100px;
+        height: 100px;
+        overflow: hidden;
+      }
+      #child {
+        width: 200px;
+        height: 200px;
+        background: red;
+        will-change: transform;
+      }
+      #scroller {
+        width: 100px;
+        height: 100px;
+        overflow-y: scroll;
+      }
+      .spacer { height: 400px; }
+      #subject {
+        height: 50px;
+        timeline-trigger: --trig view() contain;
+      }
+    </style>
+    <div id="owner"></div>
+    <div id="rotator"><div id="clip"><div id="child"></div></div></div>
+    <div id="scroller">
+      <div class="spacer"></div>
+      <div id="subject"></div>
+      <div class="spacer"></div>
+    </div>
+    <script>
+      const anim = owner.getAnimations()[0];
+      anim.effect.target = rotator;
+      anim.finish();
+    </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* owner = GetElement("owner");
+  Element* rotator = GetElement("rotator");
+  EXPECT_FALSE(owner->ComputedStyleRef().HasCurrentTransformAnimation());
+  const auto* transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignment());
+
+  // Adding a CSS trigger on `#owner` must update `#rotator` (not `#owner`).
+  RunScript("owner.style.animationTrigger = '--trig replay';");
+  Compositor().BeginFrame();
+  Compositor().BeginFrame();
+
+  EXPECT_FALSE(owner->ComputedStyleRef().HasCurrentTransformAnimation());
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_TRUE(HasClipAxisAlignment());
+
+  // Updating `@keyframes rot` via CSSOM to axis-aligned updates `#rotator`.
+  RunScript(R"JS(
+    {
+      const sheet = document.getElementById('sheet').sheet;
+      sheet.deleteRule(1);
+      sheet.insertRule(
+          '@keyframes rot {' +
+          '  from { transform: translateX(0px); }' +
+          '  to { transform: translateX(20px); }' +
+          '}',
+          1);
+    }
+  )JS");
+  Compositor().BeginFrame();
+  Compositor().BeginFrame();
+
+  EXPECT_FALSE(owner->ComputedStyleRef().HasCurrentTransformAnimation());
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_FALSE(HasClipAxisAlignment());
+
+  // Updating `@keyframes rot` back to a rotation updates `#rotator` again.
+  RunScript(R"JS(
+    {
+      const sheet = document.getElementById('sheet').sheet;
+      sheet.deleteRule(1);
+      sheet.insertRule(
+          '@keyframes rot {' +
+          '  from { transform: rotate(0deg); }' +
+          '  to { transform: rotate(45deg); }' +
+          '}',
+          1);
+    }
+  )JS");
+  Compositor().BeginFrame();
+  Compositor().BeginFrame();
+
+  EXPECT_FALSE(owner->ComputedStyleRef().HasCurrentTransformAnimation());
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_TRUE(HasClipAxisAlignment());
+
+  // Removing the CSS trigger on `#owner` restores axis alignment on `#rotator`.
+  RunScript("owner.style.animationTrigger = 'none';");
+  Compositor().BeginFrame();
+  Compositor().BeginFrame();
+
+  EXPECT_FALSE(owner->ComputedStyleRef().HasCurrentTransformAnimation());
+  transform = GetTransformNode(rotator);
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(rotator->GetElementAnimations()->IsIdentityOrTranslation());
+  EXPECT_FALSE(HasClipAxisAlignment());
+}
+
+TEST_P(AnimationCompositorAnimationsTest,
+       DisallowedPropertiesNotCompositedOnCapabilityElement) {
+  ScopedUserMediaElementForTest scoped_feature(true);
+  ScopedUserMediaElementLegacyForTest legacy_enabled(true);
+  SetBodyInnerHTML(R"HTML(
+    <usermedia id="target" type="camera"></usermedia>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* target = GetDocument().getElementById(AtomicString("target"));
+  ASSERT_TRUE(target);
+  ASSERT_FALSE(target->GetCascadeFilter().IsEmpty());
+  ASSERT_TRUE(target->GetComputedStyle());
+
+  // Compositor keyframe snapshot must respect CascadeFilter for disallowed
+  // properties (e.g. opacity).
+  const auto* opacity_zero = CSSNumericLiteralValue::Create(
+      0.0, CSSPrimitiveValue::UnitType::kNumber);
+  CompositorKeyframeValue* snapshot =
+      StyleResolver::CreateCompositorKeyframeValueSnapshot(
+          *target, *target->GetComputedStyle(),
+          target->parentElement()->GetComputedStyle(),
+          PropertyHandle(GetCSSPropertyOpacity()), opacity_zero, 1.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->IsDouble());
+  EXPECT_DOUBLE_EQ(1.0, To<CompositorKeyframeDouble>(snapshot)->ToDouble());
+
+  // Starting WAAPI animations for disallowed properties (opacity, transform)
+  // must neither set animation flags nor start on the compositor.
+  StringKeyframeEffectModel* opacity_model = CreateKeyframeEffectModel(
+      CreateReplaceOpKeyframe(CSSPropertyID::kOpacity, "1", 0),
+      CreateReplaceOpKeyframe(CSSPropertyID::kOpacity, "0", 1.0));
+  auto* opacity_effect =
+      MakeGarbageCollected<KeyframeEffect>(target, opacity_model, timing_);
+  Animation* opacity_anim = timeline_->Play(opacity_effect);
+
+  StringKeyframeEffectModel* transform_model = CreateKeyframeEffectModel(
+      CreateReplaceOpKeyframe(CSSPropertyID::kTransform, "translateX(0px)", 0),
+      CreateReplaceOpKeyframe(CSSPropertyID::kTransform, "translateX(100px)",
+                              1.0));
+  auto* transform_effect =
+      MakeGarbageCollected<KeyframeEffect>(target, transform_model, timing_);
+  Animation* transform_anim = timeline_->Play(transform_effect);
+
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(target->GetComputedStyle()->HasCurrentOpacityAnimation());
+  EXPECT_FALSE(target->GetComputedStyle()->HasCurrentTransformAnimation());
+  EXPECT_FALSE(opacity_anim->HasActiveAnimationsOnCompositor());
+  EXPECT_FALSE(transform_anim->HasActiveAnimationsOnCompositor());
+  EXPECT_TRUE(CheckCanStartEffectOnCompositor(timing_, *target, opacity_anim,
+                                              *opacity_model) &
+              CompositorAnimations::kUnsupportedCSSProperty);
+  EXPECT_TRUE(CheckCanStartEffectOnCompositor(timing_, *target, transform_anim,
+                                              *transform_model) &
+              CompositorAnimations::kUnsupportedCSSProperty);
+}
+
+// Regression test for crbug.com/590007257: the compositor samples the live
+// scroll offset, so it must not drive a trigger while the trigger's timeline
+// source shows an autofill preview.
+TEST_F(CompositorAnimationTriggerTest, AutofillPreviewDetachesTrigger) {
+  SimRequest request("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  request.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      @keyframes anim {
+        from { opacity: 0; }
+        to { opacity: 1; }
+      }
+      #textarea {
+        width: 100px;
+        height: 50px;
+        animation: anim 1s both;
+        timeline-trigger: --trigger scroll(self);
+        animation-trigger: --trigger play;
+      }
+    </style>
+    <textarea id='textarea'>one
+two
+three
+four
+five
+six
+seven
+eight</textarea>
+  )HTML");
+
+  Compositor().BeginFrame();
+
+  auto* textarea = To<HTMLTextAreaElement>(GetElement("textarea"));
+  ASSERT_NE(textarea->NamedTriggers(), nullptr);
+  ASSERT_FALSE(textarea->NamedTriggers()->empty());
+  auto* trigger = DynamicTo<TimelineTrigger>(
+      textarea->NamedTriggers()->begin()->value.Get());
+  ASSERT_NE(trigger, nullptr);
+  EXPECT_TRUE(trigger->Timeline()->IsActive());
+  EXPECT_NE(trigger->CompositorTrigger(), nullptr);
+
+  textarea->SetSuggestedValue("a\nmuch\nlonger\nsuggested\nvalue\ngoes\nhere");
+  Compositor().BeginFrame();
+  EXPECT_EQ(trigger->CompositorTrigger(), nullptr);
+
+  // Clearing the preview lets the compositor drive the trigger again.
+  textarea->SetSuggestedValue(String());
+  Compositor().BeginFrame();
+  EXPECT_NE(trigger->CompositorTrigger(), nullptr);
 }
 
 }  // namespace blink

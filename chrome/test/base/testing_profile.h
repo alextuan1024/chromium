@@ -26,6 +26,7 @@
 #include "components/keyed_service/content/refcounted_browser_context_keyed_service_factory.h"
 #include "components/keyed_service/core/simple_dependency_manager.h"
 #include "components/keyed_service/core/simple_factory_key.h"
+#include "components/prefs/pref_change_registrar.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/permission_controller_delegate.h"
 #include "extensions/buildflags/buildflags.h"
@@ -362,7 +363,6 @@ class TestingProfile : public Profile {
   sync_preferences::TestingPrefServiceSyncable* GetTestingPrefService();
 
   // content::BrowserContext
-  base::FilePath GetPath() const override;
   base::Time GetCreationTime() const override;
   std::unique_ptr<content::ZoomLevelDelegate> CreateZoomLevelDelegate(
       const base::FilePath& partition_path) override;
@@ -515,6 +515,10 @@ class TestingProfile : public Profile {
   // Creates a ProfilePolicyConnector.
   void CreateProfilePolicyConnector();
 
+  // Syncs `prefs::kSupervisedUserId` to `ProfileAttributesStorage`, matching
+  // `ProfileImpl::UpdateSupervisedUserIdInStorage()`.
+  void UpdateSupervisedUserIdInStorage();
+
 #if BUILDFLAG(IS_CHROMEOS)
   std::unique_ptr<user_manager::ScopedUserManager> scoped_user_manager_;
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -537,10 +541,6 @@ class TestingProfile : public Profile {
   scoped_refptr<ExtensionSpecialStoragePolicy>
       extension_special_storage_policy_;
 #endif
-
-  // The path to this profile. This will be valid in either of the two above
-  // cases.
-  base::FilePath profile_path_;
 
   base::FilePath extensions_path_;
 
@@ -579,6 +579,8 @@ class TestingProfile : public Profile {
   std::unique_ptr<policy::PolicyService> policy_service_;
 
   scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory_;
+
+  PrefChangeRegistrar pref_change_registrar_;
 
 #if BUILDFLAG(IS_WIN)
   bool profile_load_tracker_enabled_ = false;

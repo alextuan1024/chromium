@@ -55,6 +55,11 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/android_info.h"
+#include "chrome/browser/android/preferences/pref_names.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"  // nogncheck
+#include "components/content_settings/core/browser/host_content_settings_map.h"  // nogncheck
+#include "components/content_settings/core/common/content_settings.h"  // nogncheck
+#include "components/content_settings/core/common/content_settings_types.h"  // nogncheck
 #include "ui/base/device_form_factor.h"
 #endif
 
@@ -98,6 +103,20 @@ class PrerenderBrowserTest : public PlatformBrowserTest {
     ssl_server_.ServeFilesFromDirectory(
         base::PathService::CheckedGet(chrome::DIR_TEST_DATA));
     ASSERT_TRUE(ssl_server_.Start());
+
+#if BUILDFLAG(IS_ANDROID)
+    // Request desktop site is enabled by default for new profiles on large
+    // screens (DesktopSiteUtils.maybeDefaultEnableGlobalSetting()). It makes
+    // browser-initiated navigations override the user agent, which
+    // navigations in a prerendered page don't, so activation fails. Keep it
+    // disabled so that these tests behave the same on all screen sizes.
+    Profile* profile = chrome_test_utils::GetProfile(this);
+    profile->GetPrefs()->SetBoolean(
+        prefs::kDesktopSiteGlobalSettingDefaultEnabled, true);
+    HostContentSettingsMapFactory::GetForProfile(profile)
+        ->SetDefaultContentSetting(ContentSettingsType::REQUEST_DESKTOP_SITE,
+                                   CONTENT_SETTING_BLOCK);
+#endif
   }
 
   void TearDownOnMainThread() override {
@@ -323,13 +342,6 @@ IN_PROC_BROWSER_TEST_F(PrerenderUntilScriptBrowserTest, UseCounter) {
 
 IN_PROC_BROWSER_TEST_F(PrerenderBrowserTest,
                        PrerenderTriggeredByEmbedderAndActivate) {
-#if BUILDFLAG(IS_ANDROID)
-  // TODO(crbug.com/576393693): Prerender activation fails with
-  // kActivationNavigationParameterMismatch on Android tablets.
-  if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
-    GTEST_SKIP() << "Prerender activation fails on Android tablets.";
-  }
-#endif
   base::HistogramTester histogram_tester;
 
   // Navigate to an initial page.
@@ -814,16 +826,8 @@ class PrerenderNewTabPageBrowserTest
       attempt_entry_builder_;
 };
 
-// TODO(crbug.com/585080255): Consistently failing on Android.
-#if BUILDFLAG(IS_ANDROID)
-#define MAYBE_PrerenderTriggeredByNewTabPageAndActivate \
-  DISABLED_PrerenderTriggeredByNewTabPageAndActivate
-#else
-#define MAYBE_PrerenderTriggeredByNewTabPageAndActivate \
-  PrerenderTriggeredByNewTabPageAndActivate
-#endif
 IN_PROC_BROWSER_TEST_F(PrerenderNewTabPageBrowserTest,
-                       MAYBE_PrerenderTriggeredByNewTabPageAndActivate) {
+                       PrerenderTriggeredByNewTabPageAndActivate) {
   base::HistogramTester histogram_tester;
 
   // Navigate to an initial page.

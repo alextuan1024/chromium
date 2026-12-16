@@ -4,14 +4,15 @@
 
 import {assert} from '//resources/js/assert.js';
 
+import {groupOpeningPunctuationWithNextSentence, TextSegmenter} from '../shared/text_segmenter.js';
+import type {Sentence} from '../shared/text_segmenter.js';
 import {getReadingModeTextNodes} from '../shared/tree_traversal.js';
 
 import type {AudioBrowserProxy} from './audio_browser_proxy.js';
 import {AudioBrowserProxyImpl} from './audio_browser_proxy.js';
 import type {ReadAloudModel} from './read_aloud_model.js';
-import type {OffsetByNode, Segment, SegmentedSentence, Sentence} from './read_aloud_types.js';
+import type {OffsetByNode, Segment, SegmentedSentence} from './read_aloud_types.js';
 import {ReadAloudNode} from './read_aloud_types.js';
-import {TextSegmenter} from './text_segmenter.js';
 
 // The number of sentences, starting with the current sentence, that phrase
 // boundaries are requested for at once. Prefetching is meant to be repeated as
@@ -75,10 +76,25 @@ export class ReadAloudModelImpl implements ReadAloudModel {
   }
 
   getAccessibleText(text: string, maxSpeechLength: number): string {
-    return text.slice(
-        0,
-        TextSegmenter.getInstance().getAccessibleBoundary(
-            text, maxSpeechLength));
+    // If there's a viable sentence boundary within maxSpeechLength, use that.
+    const shorterString = text.slice(0, maxSpeechLength);
+    const sentenceEndsShort = this.textSegmenter_.getSentenceEnd(shorterString);
+    const sentenceEndsLong = this.textSegmenter_.getSentenceEnd(text);
+
+    // Compare the index result for the sentence of maximum text length and of
+    // the longer text string. If the two values are the same, the index is
+    // correct. If they are different, the maximum text length may have
+    // incorrectly spliced a word (e.g. returned "this is a sen" instead of
+    // "this is a" or "this is a sentence"), so if this is the case, we'll want
+    // to use the last word boundary instead.
+    if (sentenceEndsShort === sentenceEndsLong) {
+      return text.slice(0, sentenceEndsShort);
+    }
+
+    // Fall back to word boundaries if there's no viable sentence boundary
+    // within maxSpeechLength. This may result in choppy speech but this is
+    // preferable to cutting off speech in the middle of a word.
+    return text.slice(0, this.textSegmenter_.getLastWordStart(shorterString));
   }
 
   resetSpeechToBeginning(): void {
@@ -133,7 +149,8 @@ export class ReadAloudModelImpl implements ReadAloudModel {
     const {fullText, nodeOffsets} = this.buildTextAndOffsets_(textNodes);
 
     // Use TextSegmenter to get the list of sentences making up the text.
-    const sentences = this.textSegmenter_.getSentences(fullText);
+    const sentences = groupOpeningPunctuationWithNextSentence(
+        this.textSegmenter_.getSentences(fullText));
 
     // Now map the list of sentences to an array of an array of text segments.
     // Each list of segments represents a sentence that should be spoken.
@@ -156,7 +173,7 @@ export class ReadAloudModelImpl implements ReadAloudModel {
     // Filter out any segments containing the now deleted node.
     this.sentences_.forEach(sentence => {
       sentence.segments = sentence.segments.filter(
-          segment => !segment.node.domNode().isEqualNode(deletedNode));
+          segment => !segment.node.domNode().isSameNode(deletedNode));
     });
 
     // Before filtering the main sentences list, count how many sentences

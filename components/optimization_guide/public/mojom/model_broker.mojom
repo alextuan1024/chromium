@@ -29,6 +29,8 @@ struct ModelSolutionConfig {
   mojo_base.mojom.ProtoWrapper feature_config;
   mojo_base.mojom.ProtoWrapper model_versions;
   on_device_model.mojom.Capabilities model_capabilities;
+  // Whether the model supports `ModelSolution::CreateDecisionSession()`.
+  bool supports_decision_sessions;
 };
 
 // An interface for creating the models required for a particular
@@ -40,6 +42,13 @@ interface ModelSolution {
   // process.
   CreateSession(pending_receiver<on_device_model.mojom.Session> session,
                 on_device_model.mojom.SessionParams params);
+
+  // Creates a session for the decision model described by the
+  // ModelSolutionConfig. The session receiver will be bound in the ODM
+  // process.
+  CreateDecisionSession(
+      on_device_model.mojom.DecisionQuery query,
+      pending_receiver<on_device_model.mojom.DecisionSession> session);
 
   // Report to the broker that model execution worked correctly.
   ReportHealthyCompletion();
@@ -90,6 +99,16 @@ enum ModelNotSupportedDetailedReason {
   // The device does not have enough disk space to build caches for the
   // on-device model.
   kInsufficientDiskSpaceForCaches = 10,
+  // Required model assets are not downloaded, and downloads are blocked while
+  // the network connection is metered.
+  kMeteredNetwork = 11,
+};
+
+// Details explaining why a model solution is currently unavailable.
+struct ModelUnavailableInfo {
+  ModelUnavailableReason reason;
+  // Additional detail when `reason` is `kNotSupported` or `kTransientError`.
+  ModelNotSupportedDetailedReason? detailed_reason;
 };
 
 // A consumer that needs to the current configs and models for some feature.
@@ -99,10 +118,7 @@ interface ModelSubscriber {
   // Indicates that a model solution is currently unavailable and whether it is
   // expected to become available. A disconnect may be sent shortly if the
   // model will not become available later.
-  // The second argument provides more details when the reason is
-  // `kNotSupported` or `kTransientError`.
-  Unavailable(ModelUnavailableReason reason,
-              ModelNotSupportedDetailedReason? detailed_reason);
+  Unavailable(ModelUnavailableInfo info);
 
   // Indicates that the model solution is available, and provides the config for
   // how to use it. The solution may still become unavailable later or be
@@ -123,6 +139,17 @@ struct ModelSubscriptionOptions {
   string use_case;
 };
 
+// Priority for requesting on-device model assets via
+// ModelBroker::RequestAssetsFor.
+enum AssetRequestPriority {
+  // Registers required assets for passive background download during periodic
+  // component updates without triggering an immediate on-demand fetch.
+  kBestEffort,
+  // Registers required assets and immediately requests a foreground on-demand
+  // download.
+  kUserBlocking,
+};
+
 // Broker for using the on-device models. The remote end may be held by any
 // process, the receiver should be in the browser process.
 interface ModelBroker {
@@ -134,15 +161,28 @@ interface ModelBroker {
   // nullopt if the feature is not found in the manifest.
   GetConfig(OnDeviceFeature feature) => (mojo_base.mojom.ProtoWrapper? config);
 
+  // Checks whether a model solution is available for `use_case` with required
+  // `capabilities` without triggering asset downloads. Returns null
+  // `unavailable_info` when a session can be created immediately.
+  // Note: `on_device_model.mojom.Capabilities` currently only serializes
+  // `image_input` and `audio_input`; `kToolUse` is assumed supported when
+  // enabled in Blink (see crbug.com/422803232).
+  // A valid use case is either the string representation of an OnDeviceFeature
+  // or a use case defined in the on-device model manifest. Invalid use cases
+  // will be rejected via mojo::ReportBadMessage.
+  CheckAvailability(
+      string use_case, on_device_model.mojom.Capabilities capabilities)
+      => (ModelUnavailableInfo? unavailable_info);
+
   // Start listening for download progress updates for models.
   AddModelDownloadProgressObserver(
       string use_case,
       pending_remote<on_device_model.mojom.DownloadObserver> observer);
 
-  // Request model assets of the provided use case. Must be called before a
-  // model solution can be available.
+  // Request model assets of the provided use case at the given priority. Must
+  // be called before a model solution can be available.
   // A valid use case is either the string representation of an OnDeviceFeature
   // or a use case defined in the on-device model manifest. Invalid use cases
   // will be rejected via mojo::ReportBadMessage.
-  RequestAssetsFor(string use_case);
+  RequestAssetsFor(string use_case, AssetRequestPriority priority);
 };

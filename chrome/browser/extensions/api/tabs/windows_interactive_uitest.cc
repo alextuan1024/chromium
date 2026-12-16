@@ -105,15 +105,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionWindowsApiTest, MAYBE_CurrentWindow) {
   ASSERT_TRUE(RunExtensionTest("tabs/current_window")) << message_;
 }
 
-// TODO(crbug.com/40759767): Crashes on Linux-ozone-rel.
-#if BUILDFLAG(IS_OZONE)
-#define MAYBE_GetLastFocusedWindow DISABLED_GetLastFocusedWindow
-#else
-#define MAYBE_GetLastFocusedWindow GetLastFocusedWindow
-#endif
-
 // Tests chrome.windows.getLastFocused.
-IN_PROC_BROWSER_TEST_F(ExtensionWindowsApiTest, MAYBE_GetLastFocusedWindow) {
+IN_PROC_BROWSER_TEST_F(ExtensionWindowsApiTest, GetLastFocusedWindow) {
   ASSERT_TRUE(RunExtensionTest("tabs/last_focused_window")) << message_;
 }
 
@@ -205,7 +198,7 @@ ExtensionWindowLastFocusedTest::CreateBrowserWithEmptyTab(bool as_popup) {
       as_popup ? CreateBrowserWindow(BrowserWindowCreateParams(
                      BrowserWindowInterface::TYPE_POPUP, GetProfile(),
                      /*from_user_gesture=*/true))
-               : CreateBrowserWindow(BrowserWindowCreateParams(
+               : CreateBrowserWindowForTesting(BrowserWindowCreateParams(
                      GetProfile(), /*from_user_gesture=*/true));
   AddBlankTabAndShow(new_browser);
   return new_browser;

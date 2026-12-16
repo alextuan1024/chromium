@@ -48,10 +48,8 @@
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/public/provider/chrome/browser/glow_effect/glow_effect_api.h"
 #import "ios/web/public/web_state.h"
-#import "net/base/apple/url_conversions.h"
 #import "ui/base/device_form_factor.h"
 #import "ui/base/l10n/l10n_util.h"
-#import "url/gurl.h"
 
 namespace {
 
@@ -431,7 +429,7 @@ UIImage* SendButtonImage(BOOL highlighted,
   __weak __typeof(self) weakSelf = self;
   [UIView animateKeyframesWithDuration:kTabAttachmentAnimationDuration
       delay:0.0
-      options:0
+      options:UIViewKeyframeAnimationOptionAllowUserInteraction
       animations:^{
         // Fades out the favicons.
         [UIView addKeyframeWithRelativeStartTime:0.0
@@ -709,7 +707,8 @@ UIImage* SendButtonImage(BOOL highlighted,
 - (void)animateReveal:(void (^)(void))animations {
   [UIView animateWithDuration:0.6 * kCompactModeAnimationDuration
                         delay:0.4 * kCompactModeAnimationDuration
-                      options:UIViewAnimationCurveEaseInOut
+                      options:UIViewAnimationOptionCurveEaseInOut |
+                              UIViewAnimationOptionAllowUserInteraction
                    animations:animations
                    completion:nil];
 }
@@ -775,12 +774,19 @@ UIImage* SendButtonImage(BOOL highlighted,
 
 - (void)setUIInputState:(ComposeboxUIInputState*)state {
   BOOL activeToolChanged = (_state.activeTool != state.activeTool);
+  // Attachments can change without the tool changing, e.g. when an image is
+  // attached in regular search.
+  BOOL hasAttachmentsChanged = (_state.hasAttachments != state.hasAttachments);
+  // A tool's hint depends on where its query goes, which can change without
+  // the tool changing.
+  BOOL fulfillmentChanged = (_state.willFulfillInAIM != state.willFulfillInAIM);
   BOOL uiConfigChanged = (_state.uiConfig != state.uiConfig);
 
   _state = state;
 
   // Trigger updates conditionally
-  if (activeToolChanged || uiConfigChanged) {
+  if (activeToolChanged || hasAttachmentsChanged || fulfillmentChanged ||
+      uiConfigChanged) {
     [self updatePlaceholderText];
   }
 
@@ -1114,14 +1120,23 @@ UIImage* SendButtonImage(BOOL highlighted,
     return;
   }
 
-  if (_state.activeTool == ComposeboxMode::kAIM ||
-      _state.activeTool == ComposeboxMode::kImageGeneration ||
-      _state.activeTool == ComposeboxMode::kCanvas ||
-      _state.activeTool == ComposeboxMode::kPTM) {
+  if ([self shouldStartGlow]) {
     // When turning on, ensure the glow is started. The view's state machine
     // will prevent it from restarting if it's already active.
     [_glowEffectView startGlow];
   }
+}
+
+/// Whether the glow starts for the active tool. With dynamic AIM fulfillment,
+/// it only starts when the query goes to AI Mode.
+- (BOOL)shouldStartGlow {
+  if (IsDynamicAimFulfillmentEnabled(_entrypoint)) {
+    return _state.willFulfillInAIM;
+  }
+  return _state.activeTool == ComposeboxMode::kAIM ||
+         _state.activeTool == ComposeboxMode::kImageGeneration ||
+         _state.activeTool == ComposeboxMode::kCanvas ||
+         _state.activeTool == ComposeboxMode::kPTM;
 }
 
 /// Responds to changes in the user interface style (e.g.: dark/light mode).
@@ -1526,7 +1541,7 @@ UIImage* SendButtonImage(BOOL highlighted,
 - (void)updateToolbarVisibility {
   using enum ComposeboxInputPlateControls;
   ComposeboxInputPlateControls requiredControlsForVisibility =
-      (kPlus | kVoice | kLens | kSend | kAskAboutThisPage);
+      (kPlus | kVoice | kLens | kQRScanner | kSend | kAskAboutThisPage);
   _toolbarView.hidden = !(_visibleControls & requiredControlsForVisibility);
 
   if (!self.compact) {
@@ -1574,7 +1589,7 @@ UIImage* SendButtonImage(BOOL highlighted,
       [[UIStackView alloc] initWithArrangedSubviews:@[
         _plusButtonContainer, _aimButton, _imageGenerationButton, _canvasButton,
         _deepSearchButton, _ptmButton, _askAboutThisPageButton, spacerView,
-        _sendButton, _micButton, _visualSearchButton
+        _micButton, _visualSearchButton, _sendButton
       ]];
   buttonsStackView.translatesAutoresizingMaskIntoConstraints = NO;
   [buttonsStackView setCustomSpacing:kShortcutsSpacing afterView:_micButton];
@@ -1751,8 +1766,6 @@ UIImage* SendButtonImage(BOOL highlighted,
 
   [self updateDepthShadowAppearance];
 
-  // TODO(crbug.com/475834813): Add a glow effect when dragging an item
-  // over the composebox.
   [_inputPlateContainerView
       addInteraction:[[UIDropInteraction alloc] initWithDelegate:self]];
   [self.view addSubview:_inputPlateContainerView];
@@ -1875,7 +1888,8 @@ UIImage* SendButtonImage(BOOL highlighted,
   __weak __typeof(self) weakSelf = self;
   [UIView animateWithDuration:kCompactModeAnimationDuration
       delay:0
-      options:UIViewAnimationCurveEaseInOut
+      options:UIViewAnimationOptionCurveEaseInOut |
+              UIViewAnimationOptionAllowUserInteraction
       animations:^{
         [weakSelf updateInputPlateStackViewLayout];
       }
@@ -2106,7 +2120,7 @@ UIImage* SendButtonImage(BOOL highlighted,
   config.attributedTitle =
       [[NSAttributedString alloc] initWithString:title
                                       attributes:@{NSFontAttributeName : font}];
-  config.image = [_state.uiConfig iconForTool:ComposeboxMode::kPTM];
+  config.image = [_state.uiConfig chipIconForTool:ComposeboxMode::kPTM];
   NSDirectionalEdgeInsets insets = kModeIndicatorButtonInsets;
   if (hasTitle) {
     insets.trailing += kXButtonWidthInButton;
@@ -2375,18 +2389,12 @@ UIImage* SendButtonImage(BOOL highlighted,
 
 /// Performs a drop for a dragged file from a given `itemProvider`.
 - (void)performDropForFile:(NSItemProvider*)itemProvider isPDF:(BOOL)isPDF {
+  CHECK(self.mutator);
   UTType* requiredType = isPDF ? UTTypePDF : UTTypeData;
   CHECK(
       [itemProvider hasItemConformingToTypeIdentifier:requiredType.identifier]);
 
-  __weak __typeof(self) weakSelf = self;
-  [itemProvider
-      loadFileRepresentationForTypeIdentifier:requiredType.identifier
-                            completionHandler:^(NSURL* url, NSError* error) {
-                              [weakSelf handleFileDrop:url
-                                                 isPDF:isPDF
-                                                 error:error];
-                            }];
+  [self.mutator processFileItemProvider:itemProvider isPDF:isPDF];
 }
 
 /// Helper for `-performDropForText`. handles a drop action for dragged text.
@@ -2400,41 +2408,6 @@ UIImage* SendButtonImage(BOOL highlighted,
   __weak __typeof(self) weakSelf = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     [weakSelf.mutator processText:text];
-  });
-}
-
-/// Helper for `-performDropForFile:isPDF:`. Handles a drop action for a file.
-- (void)handleFileDrop:(NSURL*)url isPDF:(BOOL)isPDF error:(NSError*)error {
-  CHECK(self.mutator);
-
-  if (error || !url) {
-    return;
-  }
-
-  NSString* fileName = url.lastPathComponent;
-  NSURL* tempDirectory = [NSFileManager.defaultManager temporaryDirectory];
-  NSURL* destinationURL = [tempDirectory URLByAppendingPathComponent:fileName];
-  NSFileManager* fileManager = [NSFileManager defaultManager];
-
-  // Remove existing file at the destination if it exists, so we can overwrite
-  // it.
-  if ([fileManager fileExistsAtPath:destinationURL.path]) {
-    [fileManager removeItemAtURL:destinationURL error:nil];
-  }
-
-  if (![fileManager copyItemAtURL:url toURL:destinationURL error:nil]) {
-    return;
-  }
-
-  GURL fileURL = net::GURLWithNSURL(destinationURL);
-
-  if (!fileURL.is_valid()) {
-    return;
-  }
-
-  __weak __typeof(self) weakSelf = self;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [weakSelf.mutator processFileURL:fileURL isPDF:isPDF];
   });
 }
 

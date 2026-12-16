@@ -92,6 +92,7 @@
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/service_process_host.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/common/buildflags.h"
 #include "content/public/common/origin_util.h"
 #include "extensions/buildflags/buildflags.h"
@@ -188,6 +189,11 @@
 #endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
 #endif  // BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
 
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) && \
+    BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/enterprise/connectors/reporting/extension_actor_tracker.h"
+#endif
+
 using content::BrowserThread;
 using content::DownloadManager;
 using download::DownloadItem;
@@ -213,9 +219,8 @@ constexpr base::TimeDelta kEphemeralWarningLifetimeBeforeCancel =
     base::Hours(1);
 
 bool IsEphemeralWarningCancellationEnabled() {
-#if BUILDFLAG(IS_ANDROID)
-  return ShouldShowSafeBrowsingAndroidDownloadWarnings();
-#elif BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || \
+    (BUILDFLAG(IS_ANDROID) && !BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION))
   return false;
 #else
   return true;
@@ -339,7 +344,6 @@ void CheckDownloadUrlDone(
   }
   std::move(callback).Run(danger_type);
 }
-#endif  // SAFE_BROWSING_DOWNLOAD_PROTECTION
 
 // Returns true if the danger type is either FORCE_SAVE_TO_ONEDRIVE or
 // FORCE_SAVE_TO_GDrive.
@@ -347,6 +351,8 @@ bool IsForceSaveToCloud(download::DownloadDangerType danger_type) {
   return danger_type == download::DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_ONEDRIVE ||
          danger_type == download::DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_GDRIVE;
 }
+#endif  // SAFE_BROWSING_DOWNLOAD_PROTECTION
+
 // Called asynchronously to determine the MIME type for |path|.
 std::string GetMimeType(const base::FilePath& path) {
 #if BUILDFLAG(IS_ANDROID)
@@ -1126,8 +1132,7 @@ bool ChromeDownloadManagerDelegate::
         download::DownloadItem* item,
         const SafeBrowsingState& state) const {
   // The download of the APK should be complete before a warning is shown.
-  if (!ShouldShowSafeBrowsingAndroidDownloadWarnings() || !IsApkFile(item) ||
-      !state.is_complete()) {
+  if (!IsApkFile(item) || !state.is_complete()) {
     return false;
   }
 
@@ -1238,7 +1243,10 @@ bool ChromeDownloadManagerDelegate::ShouldOpenDownload(
 
 bool ChromeDownloadManagerDelegate::ShouldObfuscateDownload(
     download::DownloadItem* item) {
-#if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+  // Obfuscated downloads are only restored after a deep scan, which needs
+  // download protection.
+#if (BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)) && \
+    BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
   if (!base::FeatureList::IsEnabled(
           enterprise_obfuscation::kEnterpriseFileObfuscation)) {
     return false;
@@ -1395,7 +1403,7 @@ void ChromeDownloadManagerDelegate::ChooseSavePath(
   base::OnceCallback<void(bool)> confirm_callback =
       base::BindOnce(&ChromeDownloadManagerDelegate::
                          RequestIncognitoSavePackageConfirmationDone,
-                     weak_ptr_factory_.GetWeakPtr(), web_contents,
+                     weak_ptr_factory_.GetWeakPtr(), web_contents->GetWeakPtr(),
                      suggested_path, std::move(callback));
   if (profile_->IsOffTheRecord()) {
     RequestIncognitoWarningConfirmation(web_contents,
@@ -2088,9 +2096,7 @@ void ChromeDownloadManagerDelegate::CheckClientDownloadDone(
 #if BUILDFLAG(IS_ANDROID)
         // Only on Android APK files, UNKNOWN verdicts are considered a
         // DANGEROUS_FILE and produce a generic warning.
-        if (base::FeatureList::IsEnabled(
-                safe_browsing::kMaliciousApkDownloadCheck) &&
-            IsApkFile(item)) {
+        if (IsApkFile(item)) {
           danger_type = download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE;
           break;
         }
@@ -2576,6 +2582,14 @@ void ChromeDownloadManagerDelegate::CheckDownloadAllowed(
   }
 #endif
 
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) && \
+    BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  // Save the extension acting on the tab now, for `AttachExtraInfo()`.
+  enterprise_connectors::ExtensionActorTracker::RecordPendingDownload(
+      web_contents, url, content_initiated,
+      from_download_cross_origin_redirect);
+#endif
+
   CanDownloadCallback cb = base::BindOnce(
       &ChromeDownloadManagerDelegate::OnCheckDownloadAllowedComplete,
       weak_ptr_factory_.GetWeakPtr(), std::move(check_download_allowed_cb));
@@ -2699,6 +2713,12 @@ void ChromeDownloadManagerDelegate::AttachExtraInfo(
     DownloadItemWebAppData::CreateAndAttachToItem(
         item, web_app::AppBrowserController::From(browser)->app_id());
   }
+
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) && \
+    BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  // Attach the extension that `CheckDownloadAllowed()` saved for this download.
+  enterprise_connectors::ExtensionActorTracker::TagDownload(item);
+#endif
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -2827,7 +2847,7 @@ void ChromeDownloadManagerDelegate::CancelAllEphemeralWarnings() {
 
 #if BUILDFLAG(IS_ANDROID)
 void ChromeDownloadManagerDelegate::RequestIncognitoSavePackageConfirmationDone(
-    content::WebContents* web_contents,
+    base::WeakPtr<content::WebContents> web_contents,
     const base::FilePath& suggested_path,
     content::SavePackagePathPickedCallback callback,
     bool accept) {
@@ -2839,7 +2859,7 @@ void ChromeDownloadManagerDelegate::RequestIncognitoSavePackageConfirmationDone(
   if (is_save_as_enabled) {
     base::FilePath mhtml_path = suggested_path.ReplaceExtension("mhtml");
     ShowDownloadDialog(
-        web_contents, 0 /* total_bytes */,
+        web_contents.get(), 0 /* total_bytes */,
         DownloadLocationDialogType::FORCE_PROMPT, mhtml_path,
         base::BindOnce(&OnSavePackageDownloadDialogClosed,
                        web_contents->GetURL(), std::move(callback)));
@@ -2850,8 +2870,7 @@ void ChromeDownloadManagerDelegate::RequestIncognitoSavePackageConfirmationDone(
       web_contents->GetURL(), suggested_path,
       base::BindOnce(
           &ChromeDownloadManagerDelegate::OnDetermineSavePackagePathDone,
-          weak_ptr_factory_.GetWeakPtr(), web_contents->GetWeakPtr(),
-          std::move(callback)));
+          weak_ptr_factory_.GetWeakPtr(), web_contents, std::move(callback)));
 }
 
 void ChromeDownloadManagerDelegate::OnDetermineSavePackagePathDone(

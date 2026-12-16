@@ -125,6 +125,10 @@ class MEDIA_EXPORT ChunkDemuxerStream : public DemuxerStream {
                          bool allow_codec_change,
                          MediaLog* media_log);
 
+  // Forces a kConfigChanged boundary before subsequently appended buffers,
+  // even if the decoder config is unchanged.
+  void ForceConfigChange();
+
   void MarkEndOfStream();
   void UnmarkEndOfStream();
 
@@ -419,6 +423,14 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   // a media segment, or false otherwise.
   bool IsParsingMediaSegment(const std::string& id);
 
+  // Returns true if the source buffer associated with |id| has unparsed or
+  // incomplete container units remaining in its StreamParser.
+  bool HasUnparsedData(const std::string& id);
+
+  // Forces a kConfigChanged boundary before subsequently appended buffers for
+  // the source buffer associated with |id|, even if the decoder config matches.
+  void ForceConfigChange(const std::string& id);
+
   // Returns the 'Generate Timestamps Flag', as described in the MSE Byte Stream
   // Format Registry, for the source buffer associated with |id|.
   bool GetGenerateTimestampsFlag(const std::string& id);
@@ -593,7 +605,7 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   // in a shut down state, so reading from them will return EOS.
   std::vector<std::unique_ptr<ChunkDemuxerStream>> removed_streams_;
 
-  std::map<MediaTrack::Id, raw_ptr<ChunkDemuxerStream, CtnExperimental>>
+  std::map<MediaTrack::Id, raw_ptr<ChunkDemuxerStream>>
       track_id_to_demux_stream_map_;
 
   bool supports_change_type_ = true;

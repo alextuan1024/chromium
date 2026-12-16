@@ -10,21 +10,15 @@ import static org.chromium.build.NullUtil.assumeNonNull;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Drawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.UserManager;
 
 import androidx.annotation.LayoutRes;
-import androidx.annotation.VisibleForTesting;
-import androidx.fragment.app.DialogFragment;
-import androidx.fragment.app.FragmentManager;
-import androidx.fragment.app.FragmentTransaction;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceCategory;
 import androidx.preference.PreferenceScreen;
 
 import org.chromium.base.CallbackUtils;
-import org.chromium.base.ContextUtils;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplier;
@@ -43,9 +37,7 @@ import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
 import org.chromium.chrome.browser.signin.services.ProfileDataCache;
 import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.signin.services.SigninManager.SignInStateObserver;
-import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.browser.sync.SyncSettingsUtils;
-import org.chromium.chrome.browser.sync.ui.PassphraseDialogFragment;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.signin.SignOutCoordinator;
 import org.chromium.chrome.browser.ui.signin.SigninUtils;
@@ -62,11 +54,6 @@ import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.base.AccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.signin.metrics.SignoutReason;
-import org.chromium.components.sync.SyncService;
-import org.chromium.components.sync.UserActionableError;
-import org.chromium.components.trusted_vault.SecurityDomainId;
-import org.chromium.components.trusted_vault.TrustedVaultClient;
-import org.chromium.components.trusted_vault.TrustedVaultUserActionTriggerForUMA;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.UiUtils;
 import org.chromium.ui.modaldialog.ModalDialogManagerHolder;
@@ -84,16 +71,7 @@ import java.util.List;
  */
 @NullMarked
 public class AccountManagementFragment extends ChromeBaseSettingsFragment
-        implements SignInStateObserver,
-                ProfileDataCache.Observer,
-                CustomDividerFragment,
-                IdentityErrorCardPreference.Listener,
-                PassphraseDialogFragment.Delegate {
-    private static final int REQUEST_CODE_TRUSTED_VAULT_KEY_RETRIEVAL = 1;
-    private static final int REQUEST_CODE_TRUSTED_VAULT_RECOVERABILITY_DEGRADED = 2;
-
-    @VisibleForTesting public static final String FRAGMENT_ENTER_PASSPHRASE = "enter_passphase";
-
+        implements SignInStateObserver, ProfileDataCache.Observer, CustomDividerFragment {
     /**
      * The key for an integer value in arguments bundle to specify the correct GAIA service that has
      * triggered the dialog. If the argument is not set, GAIA_SERVICE_TYPE_NONE is used as the
@@ -110,15 +88,12 @@ public class AccountManagementFragment extends ChromeBaseSettingsFragment
 
     private @Nullable AccountInfo mPrimaryAccount;
     private ProfileDataCache mProfileDataCache;
-    private SyncService mSyncService;
     private @Nullable OneshotSupplier<SnackbarManager> mSnackbarManagerSupplier;
     private final SettableMonotonicObservableSupplier<String> mPageTitle =
             ObservableSuppliers.createMonotonic();
 
     @Override
     public void onCreatePreferences(@Nullable Bundle savedState, @Nullable String rootKey) {
-        mSyncService = assumeNonNull(SyncServiceFactory.getForProfile(getProfile()));
-
         if (getArguments() != null) {
             mGaiaServiceType =
                     getArguments().getInt(SHOW_GAIA_SERVICE_TYPE_EXTRA, mGaiaServiceType);
@@ -311,7 +286,7 @@ public class AccountManagementFragment extends ChromeBaseSettingsFragment
 
         accountPreference.setOnPreferenceClickListener(
                 SyncSettingsUtils.toOnClickListener(
-                        this, () -> SigninUtils.openSettingsForAllAccounts(getActivity())));
+                        this, () -> SigninUtils.openDeviceSettingsForAllAccounts(getActivity())));
 
         return accountPreference;
     }
@@ -369,8 +344,10 @@ public class AccountManagementFragment extends ChromeBaseSettingsFragment
                                     startActivity(intent);
                                 } else {
                                     // AccountManagerFacade couldn't create intent, use SigninUtils
-                                    // to open settings instead.
-                                    SigninUtils.openSettingsForAllAccounts(getActivity());
+                                    // to open settings instead, unless the device doesn't allow
+                                    // adding accounts.
+                                    SigninUtils.openDeviceSettingsForAllAccountsUnlessBlocked(
+                                            getActivity(), getSigninManager());
                                 }
 
                                 // Return to the last opened tab if triggered from the content area.
@@ -433,113 +410,6 @@ public class AccountManagementFragment extends ChromeBaseSettingsFragment
         update();
     }
 
-    // IdentityErrorCardPreference.Listener implementation.
-    @Override
-    public void onIdentityErrorCardButtonClicked(@UserActionableError int error) {
-        if (mPrimaryAccount == null) {
-            // Can happen in case of a race condition between a sign-out (because the primary
-            // account got removed from the device) and the user tapping the error card.
-            return;
-        }
-        switch (error) {
-            case UserActionableError.SIGN_IN_NEEDS_UPDATE:
-                AccountManagerFacadeProvider.getInstance()
-                        .updateCredentials(mPrimaryAccount.getId(), getActivity(), null);
-                return;
-            case UserActionableError.DEVICE_MANAGEMENT_ERROR:
-                SyncSettingsUtils.openDeviceManagementResolution(getContext(), mSyncService);
-                return;
-            case UserActionableError.NEEDS_CLIENT_UPGRADE:
-                // Opens the client in play store for update.
-                Intent intent = new Intent(Intent.ACTION_VIEW);
-                intent.setData(
-                        Uri.parse(
-                                "market://details?id="
-                                        + ContextUtils.getApplicationContext().getPackageName()));
-                startActivity(intent);
-                return;
-            case UserActionableError.NEEDS_PASSPHRASE:
-                displayPassphraseDialog();
-                return;
-            case UserActionableError.NEEDS_TRUSTED_VAULT_KEY_FOR_EVERYTHING:
-            case UserActionableError.NEEDS_TRUSTED_VAULT_KEY_FOR_PASSWORDS:
-                SyncSettingsUtils.openTrustedVaultKeyRetrievalDialog(
-                        this, mPrimaryAccount, REQUEST_CODE_TRUSTED_VAULT_KEY_RETRIEVAL);
-                return;
-            case UserActionableError.TRUSTED_VAULT_RECOVERABILITY_DEGRADED_FOR_EVERYTHING:
-            case UserActionableError.TRUSTED_VAULT_RECOVERABILITY_DEGRADED_FOR_PASSWORDS:
-                SyncSettingsUtils.openTrustedVaultRecoverabilityDegradedDialog(
-                        this, mPrimaryAccount, REQUEST_CODE_TRUSTED_VAULT_RECOVERABILITY_DEGRADED);
-                return;
-            case UserActionableError.NONE:
-            default:
-                return;
-        }
-    }
-
-    @Override
-    public void onIdentityErrorCardVisibilityChanged() {
-        notifyPreferencesUpdated();
-    }
-
-    /**
-     * Called upon completion of an activity started by a previous call to startActivityForResult()
-     * via SyncSettingsUtils.openTrustedVaultKeyRetrievalDialog() or
-     * SyncSettingsUtils.openTrustedVaultRecoverabilityDegradedDialog().
-     *
-     * @param requestCode Request code of the requested intent.
-     * @param resultCode Result code of the requested intent.
-     * @param data The data returned by the intent.
-     */
-    @Override
-    public void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
-        // Upon key retrieval completion, the keys in TrustedVaultClient could have changed. This is
-        // done even if the user cancelled the flow (i.e. resultCode != RESULT_OK) because it's
-        // harmless to issue a redundant notifyKeysChanged().
-        if (requestCode == REQUEST_CODE_TRUSTED_VAULT_KEY_RETRIEVAL) {
-            TrustedVaultClient.get(SecurityDomainId.CHROME_SYNC)
-                    .notifyKeysChanged(TrustedVaultUserActionTriggerForUMA.SETTINGS);
-        }
-        if (requestCode == REQUEST_CODE_TRUSTED_VAULT_RECOVERABILITY_DEGRADED) {
-            TrustedVaultClient.get(SecurityDomainId.CHROME_SYNC).notifyRecoverabilityChanged();
-        }
-    }
-
-    private void displayPassphraseDialog() {
-        FragmentTransaction ft = assumeNonNull(getFragmentManager()).beginTransaction();
-        PassphraseDialogFragment.newInstance(this).show(ft, FRAGMENT_ENTER_PASSPHRASE);
-    }
-
-    /** Returns whether the passphrase successfully decrypted the pending keys. */
-    private boolean handleDecryption(String passphrase) {
-        if (passphrase.isEmpty() || !mSyncService.setDecryptionPassphrase(passphrase)) {
-            return false;
-        }
-        // PassphraseDialogFragment doesn't handle closing itself, so do it here. This is not done
-        // in updateSyncStateFromAndroidSyncSettings() because that happens onResume and possibly in
-        // other cases where the dialog should stay open.
-        closeDialogIfOpen(FRAGMENT_ENTER_PASSPHRASE);
-        // Update UI.
-        update();
-        return true;
-    }
-
-    /** Callback for PassphraseDialogFragment.Listener */
-    @Override
-    public boolean onPassphraseEntered(String passphrase) {
-        if (!mSyncService.isEngineInitialized()
-                || !mSyncService.isPassphraseRequiredForPreferredDataTypes()) {
-            // If the engine was shut down since the dialog was opened, or the passphrase isn't
-            // required anymore, do nothing.
-            return false;
-        }
-        return handleDecryption(passphrase);
-    }
-
-    /** Callback for PassphraseDialogFragment.Listener */
-    @Override
-    public void onPassphraseCanceled() {}
-
     /**
      * Open the account management UI.
      *
@@ -554,18 +424,6 @@ public class AccountManagementFragment extends ChromeBaseSettingsFragment
                 SettingsNavigationFactory.createSettingsNavigation(context);
         settingsNavigation.startSettings(
                 context, AccountManagementFragment.class, arguments, /* addToBackStack= */ true);
-    }
-
-    private void closeDialogIfOpen(String tag) {
-        FragmentManager manager = getFragmentManager();
-        if (manager == null) {
-            // Do nothing if the manager doesn't exist yet; see http://crbug.com/41170060.
-            return;
-        }
-        DialogFragment df = (DialogFragment) manager.findFragmentByTag(tag);
-        if (df != null) {
-            df.dismiss();
-        }
     }
 
     @Override

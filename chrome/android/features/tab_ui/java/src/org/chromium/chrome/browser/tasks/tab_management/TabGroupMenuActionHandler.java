@@ -8,7 +8,6 @@ import android.content.Context;
 
 import androidx.annotation.VisibleForTesting;
 
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
@@ -25,6 +24,7 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.widget.ActionConfirmationResult;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
 import java.util.List;
@@ -109,7 +109,7 @@ public class TabGroupMenuActionHandler {
         }
         GroupWindowChecker windowChecker =
                 new GroupWindowChecker(mContext, mTabGroupSyncService, mTabModel);
-        Token sharedGroupId = TabGroupUtils.findSingleTabGroupIfPresent(tabs);
+        TabGroupId sharedGroupId = TabGroupUtils.findSingleTabGroupIfPresent(tabs);
         if (!windowChecker.hasOtherGroups(sharedGroupId)) {
             TabGroupUtils.createNewGroupForTabs(
                     tabs, mTabModel, /* tabMovedCallback= */ null, this::onTabGroupCreation);
@@ -136,10 +136,10 @@ public class TabGroupMenuActionHandler {
      * Called after a tab group creation event. Shows the tab group creation dialog and cleans
      * unused classes if required.
      */
-    private void onTabGroupCreation(Token tabGroupId) {
+    private void onTabGroupCreation(TabGroupId tabGroupId) {
         TabGroupCreationDialogManager manager =
                 new TabGroupCreationDialogManager(mContext, mModalDialogManager, null);
-        manager.showDialog(tabGroupId, mTabModel);
+        manager.showDialog(tabGroupId.getToken(), mTabModel);
     }
 
     /**
@@ -151,7 +151,7 @@ public class TabGroupMenuActionHandler {
      * @return Whether the action was handled.
      */
     public boolean handleAddToExistingGroupAction(
-            List<Tab> tabs, @Nullable Token groupId, @Nullable String syncGroupId) {
+            List<Tab> tabs, @Nullable TabGroupId groupId, @Nullable String syncGroupId) {
         if (tabs.isEmpty()) {
             return false;
         }
@@ -160,7 +160,7 @@ public class TabGroupMenuActionHandler {
                 TabGroupUiUtils.getGroupWindowInfo(
                         mContext, mTabModel, mTabGroupSyncService, groupId, syncGroupId);
         if (!TabGroupUiUtils.isValidDestination(
-                destinationGroup, mTabGroupSyncService, mTabGroupUiActionHandler)) {
+                mProfile, destinationGroup, mTabGroupSyncService, mTabGroupUiActionHandler)) {
             return false;
         }
 
@@ -200,7 +200,7 @@ public class TabGroupMenuActionHandler {
      * @return Whether the action was handled.
      */
     public boolean handleOpenGroupInNewWindowAction(
-            @Nullable Token groupId,
+            @Nullable TabGroupId groupId,
             @Nullable String syncGroupId,
             MultiInstanceManager multiInstanceManager) {
         GroupWindowInfo groupInfo =
@@ -225,7 +225,8 @@ public class TabGroupMenuActionHandler {
      * @param syncGroupId The target sync group ID for remote groups.
      * @return Whether the action was handled.
      */
-    public boolean handleDeleteGroupAction(@Nullable Token groupId, @Nullable String syncGroupId) {
+    public boolean handleDeleteGroupAction(
+            @Nullable TabGroupId groupId, @Nullable String syncGroupId) {
         GroupWindowInfo groupInfo =
                 TabGroupUiUtils.getGroupWindowInfo(
                         mContext, mTabModel, mTabGroupSyncService, groupId, syncGroupId);
@@ -253,7 +254,7 @@ public class TabGroupMenuActionHandler {
 
     private void onDeleteGroupConfirmed(
             @ActionConfirmationResult int result,
-            @Nullable Token groupId,
+            @Nullable TabGroupId groupId,
             @Nullable String syncGroupId) {
         if (result == ActionConfirmationResult.CONFIRMATION_NEGATIVE) return;
 

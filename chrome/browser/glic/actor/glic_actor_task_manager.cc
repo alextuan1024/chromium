@@ -4,6 +4,7 @@
 
 #include "chrome/browser/glic/actor/glic_actor_task_manager.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -13,10 +14,12 @@
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/task/task_runner.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
@@ -49,7 +52,9 @@
 #include "chrome/common/actor_webui.mojom.h"
 #include "chrome/common/chrome_features.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/journal_details_builder.h"
+#include "components/actor/core/task_source_info.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/critical_actions/core/browser/critical_action_service.h"
 #include "components/critical_actions/core/browser/features.h"
@@ -65,6 +70,12 @@
 #include "ui/gfx/geometry/point.h"
 
 namespace glic {
+
+// Default-enabled platforms: all (killswitch for rejecting observe-only tool
+// requests that ask to observe a tab neither part of the task nor shared with
+// Glic).
+BASE_FEATURE(kGlicRestrictActorObservedSurfaces,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 namespace {
 BASE_FEATURE(kGlicRequireConversationIdForActorTask,
@@ -267,13 +278,20 @@ void GlicActorClientSession::CreateTask(
   actor::ActorTaskOptions task_options;
   task_options.webui_task_options = std::move(options);
   task_options.delegate = GetWeakPtr();
+  task_options.flow_delegate = manager_->actor_flow_delegate_.GetWeakPtr();
   task_options.glic_initial_invocation_source =
       instance_metrics().initial_invocation_source();
+  actor::TaskSourceInfo source_info =
+      conversation_id && !conversation_id->empty()
+          ? actor::TaskSourceInfo(
+                actor::TaskSourceInfo::Client::kGlic,
+                actor::TaskSourceInfo::Conversation{
+                    actor::TaskSourceInfo::Conversation::Provider::kGemini,
+                    *conversation_id})
+          : actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic);
   current_task_id_ = actor_keyed_service().CreateTaskWithOptions(
-      actor::TaskSourceInfo(actor::TaskSourceInfo::Client::kGlic,
-                            conversation_id),
-      &actor_policy_checker(), actor::ui::ActorUiStateManager::Get(&profile()),
-      std::move(task_options));
+      source_info, &actor_policy_checker(),
+      actor::ui::ActorUiStateManager::Get(&profile()), std::move(task_options));
   CHECK(!current_task_id_.is_null());
 
   // TODO(b/561944228): CriticalActionService needs conversation_id, this is a
@@ -317,7 +335,9 @@ void GlicActorTaskManager::OnConversationRegistered(
     if (base::StringToInt(task_id_str, &task_id_int)) {
       if (actor::ActorTask* task =
               actor_keyed_service_->GetTask(actor::TaskId(task_id_int))) {
-        task->SetSourceId(conversation_id);
+        task->SetConversation(actor::TaskSourceInfo::Conversation{
+            actor::TaskSourceInfo::Conversation::Provider::kGemini,
+            conversation_id});
       }
     }
   }
@@ -587,10 +607,12 @@ void GlicActorClientSession::ResumeActorTask(
   DCHECK_GT(task->GetLastActedActorSurfaces().size(), 0ul);
   DCHECK_LT(task->GetLastActedActorSurfaces().size(), 2ul);
   tabs::TabInterface* tab_of_resumed_task = nullptr;
+  actor::ActorSurfaceHandle surface_of_resumed_task;
   for (actor::ActorSurfaceHandle actor_surface_handle :
        task->GetLastActedActorSurfaces()) {
     if (tabs::TabInterface* tab = actor_surface_handle.GetTabHandle().Get()) {
       tab_of_resumed_task = tab;
+      surface_of_resumed_task = actor_surface_handle;
       break;
     }
   }
@@ -668,8 +690,8 @@ void GlicActorClientSession::ResumeActorTask(
       std::move(callback), CreateTabData(tab_of_resumed_task),
       resume_response_code);
 
-  actor_keyed_service().RequestTabObservation(
-      *tab_of_resumed_task, actor_task_id,
+  actor_keyed_service().RequestActorSurfaceObservation(
+      surface_of_resumed_task, actor_task_id,
       context_options->screenshot_collection_options,
       std::move(observation_callback));
 }
@@ -765,11 +787,7 @@ void GlicActorClientSession::UninterruptActorTask(int32_t task_id) {
                                                .Build());
     return;
   }
-  actor::ActorTask::State next_state = actor::ActorTask::State::kReflecting;
-  if (task->GetExecutionEngine().HasActionSequence()) {
-    next_state = actor::ActorTask::State::kActing;
-  }
-  task->Uninterrupt(next_state);
+  task->Uninterrupt(std::nullopt);
 }
 
 void GlicActorClientSession::UpdateActorTaskStepProgress(
@@ -949,6 +967,27 @@ bool GlicActorClientSession::ValidateTaskIdMatchesCurrent(
   return true;
 }
 
+bool GlicActorClientSession::CanObserveActorSurface(
+    actor::TaskId task_id,
+    actor::ActorSurfaceHandle actor_surface_handle) const {
+  if (!base::FeatureList::IsEnabled(kGlicRestrictActorObservedSurfaces)) {
+    return true;
+  }
+  // Surfaces the task already controls, including tabs it created, are
+  // observed on every turn anyway.
+  if (const actor::ActorTask* task = actor_keyed_service().GetTask(task_id);
+      task && task->HasActorSurface(actor_surface_handle)) {
+    return true;
+  }
+  // Otherwise, only allow tabs the web client could already read with
+  // GetContextFromTab(), i.e. an eligible focused or pinned tab.
+  return manager_->sharing_manager_ &&
+         !manager_->sharing_manager_
+              ->CheckPreliminaryContextSharingEligibility(
+                  actor_surface_handle.GetTabHandle())
+              .has_value();
+}
+
 actor::ActorKeyedService& GlicActorClientSession::actor_keyed_service() const {
   return *manager_->actor_keyed_service_;
 }
@@ -975,6 +1014,7 @@ GlicActorTaskManager::GetClientSessionForTesting() {
 }
 
 void GlicActorTaskManager::NotifyActuatingChangedForTesting(bool is_actuating) {
+  UpdateActuationState(is_actuating);
   actuating_changed_callbacks_.Notify(is_actuating);
 }
 
@@ -993,11 +1033,29 @@ void GlicActorTaskManager::UnbindSession() {
 
 void GlicActorTaskManager::MaybeNotifyActuatingChanged() {
   const bool current_actuating_state = IsActuating();
+  UpdateActuationState(current_actuating_state);
   if (last_notified_actuating_state_ == current_actuating_state) {
     return;
   }
   last_notified_actuating_state_ = current_actuating_state;
   actuating_changed_callbacks_.Notify(current_actuating_state);
+}
+
+void GlicActorTaskManager::OnTaskTabsVisibilityChanged(bool has_visible_tab) {
+  has_visible_task_tab_ = has_visible_tab;
+  UpdateActuationState(IsActuating());
+}
+
+void GlicActorTaskManager::UpdateActuationState(bool is_actuating) {
+  GlicActuationState state = GlicActuationState::kNone;
+  if (is_actuating) {
+    state = has_visible_task_tab_
+                ? GlicActuationState::kActuatingOnVisibleTab
+                : GlicActuationState::kActuatingOnBackgroundTab;
+  } else {
+    has_visible_task_tab_ = false;
+  }
+  actuation_state_.Set(state);
 }
 
 void GlicActorClientSession::OnTabAddedToTask(
@@ -1008,7 +1066,7 @@ void GlicActorClientSession::OnTabAddedToTask(
 
 void GlicActorClientSession::OnTaskTabsVisibilityChanged(actor::TaskId task_id,
                                                          bool has_visible_tab) {
-  manager_->delegate_->OnTaskTabsVisibilityChanged(task_id, has_visible_tab);
+  manager_->OnTaskTabsVisibilityChanged(has_visible_tab);
 }
 
 void GlicActorClientSession::RequestToShowCredentialSelectionDialog(
@@ -1055,7 +1113,16 @@ void GlicActorClientSession::RequestToShowCredentialSelectionDialog(
       /*show_dialog=*/true, std::move(mojo_credentials), std::move(mojo_icons));
 
   actor_client_->RequestToShowCredentialSelectionDialog(
-      std::move(dialog_request), std::move(callback));
+      std::move(dialog_request),
+      base::BindOnce(
+          [](actor::TaskId expected_task_id,
+             actor::ActorTaskDelegate::CredentialSelectedCallback callback,
+             actor::webui::mojom::SelectCredentialDialogResponsePtr response) {
+            CHECK(response);
+            response->task_id = expected_task_id.value();
+            std::move(callback).Run(std::move(response));
+          },
+          task_id, std::move(callback)));
 }
 
 void GlicActorClientSession::RequestToShowGmailOtpOptInDialog(
@@ -1070,9 +1137,10 @@ void GlicActorClientSession::RequestToShowGmailOtpOptInDialog(
 void GlicActorClientSession::RequestToShowGmailOtpConfirmationDialog(
     actor::TaskId task_id,
     const std::string& verification_code,
+    const std::string& sender_address,
     actor::ActorTaskDelegate::GmailOtpConfirmationCallback callback) {
   auto dialog_request = actor::webui::mojom::GmailOtpConfirmationRequest::New(
-      task_id.value(), verification_code);
+      task_id.value(), verification_code, sender_address);
   actor_client_->RequestToShowGmailOtpConfirmationDialog(
       std::move(dialog_request), std::move(callback));
 }
@@ -1137,6 +1205,14 @@ void GlicActorClientSession::RequestToShowAutofillSuggestionsDialog(
 
   actor_client_->RequestToShowAutofillSuggestionsDialog(
       std::move(dialog_request), std::move(on_autofill_suggestions_selected));
+}
+
+void GlicActorClientSession::DidToolValidation(
+    actor::TaskId task_id,
+    const actor::ToolRequest& request,
+    actor::ActorTaskDelegate::ToolValidationCallback callback) {
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(std::move(callback), actor::MakeOkResult()));
 }
 
 void GlicActorClientSession::AutofillSuggestionDialogOnFormPresented(

@@ -7,12 +7,16 @@
 #include <algorithm>
 #include <utility>
 
+#include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/raw_ref.h"
 #include "device/base/features.h"
 #include "device/fido/authenticator_get_assertion_response.h"
 #include "device/fido/ctap2_device_operation.h"
 #include "device/fido/make_credential_task.h"
 #include "device/fido/pin.h"
+#include "device/fido/public/features.h"
 #include "device/fido/u2f_sign_operation.h"
 
 namespace device {
@@ -86,6 +90,23 @@ const PRFInput* GetPRFInputForCredential(const CtapGetAssertionOptions& options,
   return GetDefaultPRFInput(options);
 }
 
+// StringFixupPredicate indicates which fields of a GetAssertion response may
+// contain truncated UTF-8 strings. See `CBORPathPredicate`.
+bool StringFixupPredicate(
+    base::span<const base::raw_ref<const cbor::Value>> path) {
+  // This filters out all elements that are not string-keyed, direct children
+  // of key 0x04, which is the `user` element of a getAssertion response.
+  if (path.size() != 2 || !path[0]->is_unsigned() ||
+      path[0]->GetUnsigned() != 4 || !path[1]->is_string()) {
+    return false;
+  }
+
+  // Of those string-keyed children, only `name` and `displayName` may have
+  // truncated UTF-8 in their values.
+  const std::string& user_key = path[1]->GetString();
+  return user_key == "name" || user_key == "displayName";
+}
+
 }  // namespace
 
 GetAssertionTask::GetAssertionTask(FidoDevice* device,
@@ -119,22 +140,6 @@ void GetAssertionTask::Cancel() {
   }
 }
 
-// static
-bool GetAssertionTask::StringFixupPredicate(
-    const std::vector<const cbor::Value*>& path) {
-  // This filters out all elements that are not string-keyed, direct children
-  // of key 0x04, which is the `user` element of a getAssertion response.
-  if (path.size() != 2 || !path[0]->is_unsigned() ||
-      path[0]->GetUnsigned() != 4 || !path[1]->is_string()) {
-    return false;
-  }
-
-  // Of those string-keyed children, only `name` and `displayName` may have
-  // truncated UTF-8 in their values.
-  const std::string& user_key = path[1]->GetString();
-  return user_key == "name" || user_key == "displayName";
-}
-
 void GetAssertionTask::StartTask() {
   if (device()->supported_protocol() == ProtocolVersion::kCtap2) {
     GetAssertion();
@@ -151,10 +156,26 @@ void GetAssertionTask::StartTask() {
 
 CtapGetAssertionRequest GetAssertionTask::NextSilentRequest() {
   DCHECK(current_allow_list_batch_ < allow_list_batches_.size());
-  CtapGetAssertionRequest request = request_;
+
+  if (!base::FeatureList::IsEnabled(
+          kWebAuthnOmitExtensionsInSilentGetAssertion)) {
+    CtapGetAssertionRequest request = request_;
+    request.allow_list = allow_list_batches_.at(current_allow_list_batch_++);
+    request.user_presence_required = false;
+    request.user_verification = UserVerificationRequirement::kDiscouraged;
+    return request;
+  }
+
+  // Construct a minimal request to avoid sending extensions on silent probes.
+  CtapGetAssertionRequest request(request_.rp_id, /*client_data_json=*/"");
+  request.client_data_hash = request_.client_data_hash;
   request.allow_list = allow_list_batches_.at(current_allow_list_batch_++);
   request.user_presence_required = false;
   request.user_verification = UserVerificationRequirement::kDiscouraged;
+  if (request_.pin_auth) {
+    request.pin_auth = request_.pin_auth;
+    request.pin_protocol = request_.pin_protocol;
+  }
   return request;
 }
 
@@ -338,8 +359,7 @@ void GetAssertionTask::HandleNextResponse(
                        weak_factory_.GetWeakPtr(), num_responses),
         base::BindOnce(&ReadCTAPGetAssertionResponse,
                        device()->DeviceTransport()),
-        GetAssertionTask::StringFixupPredicate,
-        base::BindOnce(RedactCtapGetAssertionResponse));
+        StringFixupPredicate, base::BindOnce(RedactCtapGetAssertionResponse));
     next_assertion_operation_->Start();
     return;
   }

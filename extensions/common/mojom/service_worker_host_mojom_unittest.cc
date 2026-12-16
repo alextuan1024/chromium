@@ -74,7 +74,6 @@ class TestServiceWorkerHostImpl : public mojom::ServiceWorkerHost {
       const blink::ServiceWorkerToken& service_worker_token) override {}
   void RequestWorker(mojom::RequestParamsPtr params,
                      RequestWorkerCallback callback) override {}
-  void WorkerResponseAck(const base::Uuid& request_uuid) override {}
   void OpenChannelToExtension(
       mojom::ExternalConnectionInfoPtr info,
       mojom::ChannelType channel_type,
@@ -102,6 +101,11 @@ class TestServiceWorkerHostImpl : public mojom::ServiceWorkerHost {
                         mojo::PendingAssociatedRemote<mojom::MessagePort> port,
                         mojo::PendingAssociatedReceiver<mojom::MessagePortHost>
                             port_host) override {}
+  void OpenChannelToDriver(
+      const PortId& port_id,
+      mojo::PendingAssociatedRemote<mojom::MessagePort> port,
+      mojo::PendingAssociatedReceiver<mojom::MessagePortHost> port_host)
+      override {}
 
  private:
   mojo::Receiver<mojom::ServiceWorkerHost> receiver_;

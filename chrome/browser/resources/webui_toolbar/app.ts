@@ -2,12 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+// Register every toolbar iconset before any control is defined. Icon names
+// come from icon_table.cc and can be handed to any <icon-from-table>, so a
+// consuming element cannot know in advance which iconset it needs.
+import './icons.js';
+// <if expr="_google_chrome">
+import './internal/icons.js';
+// </if>
+import '/shared/icon_from_table.js';
+import '/shared/icon_table.js';
+import './app_menu_button.js';
+import './avatar_button.js';
 import './back_forward_button.js';
+import './battery_saver_button.js';
+import './extensions.js';
+import './glic_actor_task_icon.js';
+import './glic_button.js';
+import './home_button.js';
+import './location_bar.js';
+import './media_button.js';
+import './overflow_button.js';
+import './performance_intervention_button.js';
+import './pinned_toolbar_actions.js';
 import './reload_button.js';
 import './split_tabs_button.js';
-import './home_button.js';
-import '/shared/icon_table.js';
-import './icons.js';
 import './tab_focus_disabler.js';
 
 import {assert} from '//resources/js/assert.js';
@@ -22,13 +40,13 @@ import type {OverflowMenuItem} from '/shared/toolbar_ui_api.mojom-webui.js';
 import {AppMenuIconType, AppMenuSeverity, AvatarToolbarButtonState, FocusRequestTarget, SplitTabActiveLocation} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 import type {ToolbarState} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 import {COLOR_PROVIDER_CHANGED, ColorChangeUpdater} from 'chrome://resources/cr_components/color_change_listener/colors_css_updater.js';
+import type {HelpBubbleOptions} from 'chrome://resources/cr_components/help_bubble/help_bubble_controller.js';
 import {HelpBubbleMixinLit} from 'chrome://resources/cr_components/help_bubble/help_bubble_mixin_lit.js';
 
 import {getCss} from './app.css.js';
 import {getHtml} from './app.html.js';
 import {BrowserProxyImpl, createDefaultLocationBarState, INVALID_FOCUS_REQUEST_HANDLE, INVALID_TOOLBAR_STATE_LISTENER_HANDLE, ToolbarStateKey} from './browser_proxy.js';
 import type {BoundProfileState, BrowserProxy, FocusRequestHandle, InitialStateReader, ToolbarStateListenerHandle} from './browser_proxy.js';
-import {ensureLazyLoaded} from './ensure_lazy_loaded.js';
 import type {ExtensionsElement} from './extensions.js';
 import type {LocationBarElement} from './location_bar.js';
 import type {OverflowButtonElement} from './overflow_button.js';
@@ -85,31 +103,43 @@ const MARK_LOAD_TIME_DATA_READ = 'LoadTimeDataRead';
 const MARK_JS_COMPOSITION_COMPLETE = 'JsCompositionComplete';
 // LINT.ThenChange(//chrome/browser/page_load_metrics/observers/initial_webui_page_load_metrics_observer.cc:InitialWebUIRendererMilestones)
 
-const TRACKED_ELEMENTS: Array<{selector: string, id: string}> = [
-  {selector: '#back', id: 'kToolbarBackButtonElementId'},
-  {selector: '#forward', id: 'kToolbarForwardButtonElementId'},
-  {selector: '#reload', id: 'kReloadButtonElementId'},
-  {selector: '#split-tabs', id: 'kToolbarSplitTabsToolbarButtonElementId'},
-  {selector: '#location-bar', id: 'kLocationBarElementId'},
-  {selector: '#home', id: 'kToolbarHomeButtonElementId'},
-  {selector: '#overflow', id: 'kToolbarOverflowButtonElementId'},
-  {selector: '#battery-saver', id: 'kToolbarBatterySaverButtonElementId'},
-  {
-    selector: '#performance-intervention',
-    id: 'kToolbarPerformanceInterventionButtonElementId',
-  },
-  {selector: '#media', id: 'kToolbarMediaButtonElementId'},
-  {selector: '#glic-button', id: 'kGlicButtonElementId'},
-  {selector: '#glic-actor-task-icon', id: 'kGlicActorTaskIconElementId'},
-  {selector: '#avatar', id: 'kToolbarAvatarButtonElementId'},
-  {selector: '#app-menu', id: 'kToolbarAppMenuButtonElementId'},
-];
+const TRACKED_ELEMENTS:
+    Array<{selector: string, id: string, highlightable?: boolean}> = [
+      {selector: '#back', id: 'kToolbarBackButtonElementId'},
+      {selector: '#forward', id: 'kToolbarForwardButtonElementId'},
+      {selector: '#reload', id: 'kReloadButtonElementId'},
+      {selector: '#split-tabs', id: 'kToolbarSplitTabsToolbarButtonElementId'},
+      // `#location-bar` is a container rather than a button, matching native
+      // `LocationBarView` (which is not a `views::Button`). Omitting
+      // `onHighlightChanged` keeps `bubble_anchor_util::IsHighlightable()`
+      // false so bubbles anchored to the location bar highlight their page
+      // action icon.
+      {
+        selector: '#location-bar',
+        id: 'kLocationBarElementId',
+        highlightable: false,
+      },
+      {selector: '#home', id: 'kToolbarHomeButtonElementId'},
+      {selector: '#overflow', id: 'kToolbarOverflowButtonElementId'},
+      {selector: '#battery-saver', id: 'kToolbarBatterySaverButtonElementId'},
+      {
+        selector: '#performance-intervention',
+        id: 'kToolbarPerformanceInterventionButtonElementId',
+      },
+      {selector: '#media', id: 'kToolbarMediaButtonElementId'},
+      {selector: '#glic-button', id: 'kGlicButtonElementId'},
+      {selector: '#glic-actor-task-icon', id: 'kGlicActorTaskIconElementId'},
+      {selector: '#avatar', id: 'kToolbarAvatarButtonElementId'},
+      {selector: '#app-menu', id: 'kToolbarAppMenuButtonElementId'},
+    ];
 
-// Resolves once `el` is upgraded and has completed its initial render.
-async function whenUpgraded(el: CrLitElement): Promise<void> {
-  await customElements.whenDefined(el.localName);
-  await el.updateComplete;
-}
+// All top-level tracked controls plus action containers whose children register
+// their own help bubbles.
+const CONTROL_WAIT_SELECTORS: readonly string[] = [
+  ...TRACKED_ELEMENTS.map(({selector}) => selector),
+  '#extensions',
+  '#pinnedToolbarActions',
+];
 
 const AppElementBase = HelpBubbleMixinLit(CrLitElement);
 
@@ -143,45 +173,31 @@ export class ToolbarAppElement extends AppElementBase {
 
   static override get properties() {
     return {
-      isReloadButtonEnabled_: {type: Boolean},
-      isAppMenuButtonEnabled_: {type: Boolean},
-      isSplitTabsButtonEnabled_: {type: Boolean},
-      isHomeButtonEnabled_: {type: Boolean},
-      isBatterySaverButtonEnabled_: {type: Boolean},
-      isLocationBarEnabled_: {type: Boolean},
       toolbarState_: {type: Object},
-      isBackForwardButtonEnabled_: {type: Boolean},
-      isPinnedToolbarActionsEnabled_: {type: Boolean},
-      isExtensionsContainerEnabled_: {type: Boolean},
       isGlicButtonEnabled_: {type: Boolean},
       isAvatarButtonEnabled_: {type: Boolean},
-      isPerformanceInterventionButtonEnabled_: {type: Boolean},
-      // <if expr="is_win or is_macosx or is_linux">
-      isMediaButtonEnabled_: {type: Boolean},
-      // </if>
       isInitialized_: {type: Boolean},
       hasReceivedToolbarState_: {type: Boolean},
-      webUIToolbarFullyEnabled_: {type: Boolean},
     };
   }
 
-  protected accessor isReloadButtonEnabled_: boolean =
+  protected readonly isReloadButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableReloadButton');
-  protected accessor isAppMenuButtonEnabled_: boolean =
+  protected readonly isAppMenuButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableAppMenuButton');
-  protected accessor isSplitTabsButtonEnabled_: boolean =
+  protected readonly isSplitTabsButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableSplitTabsButton');
-  protected accessor isHomeButtonEnabled_: boolean =
+  protected readonly isHomeButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableHomeButton');
-  protected accessor isBatterySaverButtonEnabled_: boolean =
+  protected readonly isBatterySaverButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableBatterySaverButton');
-  protected accessor isLocationBarEnabled_: boolean =
+  protected readonly isLocationBarEnabled_: boolean =
       loadTimeData.getBoolean('enableLocationBar');
-  protected accessor isBackForwardButtonEnabled_: boolean =
+  protected readonly isBackForwardButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableBackForwardButtons');
-  protected accessor isPinnedToolbarActionsEnabled_: boolean =
+  protected readonly isPinnedToolbarActionsEnabled_: boolean =
       loadTimeData.getBoolean('enablePinnedToolbarActions');
-  protected accessor isExtensionsContainerEnabled_: boolean =
+  protected readonly isExtensionsContainerEnabled_: boolean =
       loadTimeData.getBoolean('enableExtensionsContainer');
   private browserProxy_: BrowserProxy = BrowserProxyImpl.getInstance();
   private initialState_: InitialStateReader =
@@ -194,10 +210,10 @@ export class ToolbarAppElement extends AppElementBase {
       loadTimeData.getBoolean('enableAvatarButton') &&
       this.initialState_.getBoolean(
           ToolbarStateKey.CAN_SHOW_AVATAR_FOR_PROFILE);
-  protected accessor isPerformanceInterventionButtonEnabled_: boolean =
+  protected readonly isPerformanceInterventionButtonEnabled_: boolean =
       loadTimeData.getBoolean('enablePerformanceInterventionButton');
   // <if expr="is_win or is_macosx or is_linux">
-  protected accessor isMediaButtonEnabled_: boolean =
+  protected readonly isMediaButtonEnabled_: boolean =
       loadTimeData.getBoolean('enableMediaButton');
   // </if>
   /**
@@ -208,13 +224,7 @@ export class ToolbarAppElement extends AppElementBase {
       !this.initialState_.getBoolean(
           ToolbarStateKey.INITIAL_WEBUI_SURFACE_SYNC_ENABLED) ||
       this.initialState_.hasKey(ToolbarStateKey.IS_NAVIGATION_LOADING);
-  private omniboxResizingPrioritizationEnabled_: boolean =
-      loadTimeData.getBoolean('omniboxResizingPrioritizationEnabled');
-  private toolbarAppMenuLabelResizingEnabled_: boolean =
-      loadTimeData.getBoolean('toolbarAppMenuLabelResizingEnabled');
-  private toolbarGlicButtonResizingEnabled_: boolean =
-      loadTimeData.getBoolean('toolbarGlicButtonResizingEnabled');
-  protected accessor webUIToolbarFullyEnabled_: boolean =
+  protected readonly webUIToolbarFullyEnabled_: boolean =
       loadTimeData.getBoolean('webUIToolbarFullyEnabled');
   protected accessor toolbarState_: ToolbarState = {
     reloadControlState: {
@@ -234,6 +244,7 @@ export class ToolbarAppElement extends AppElementBase {
       location: SplitTabActiveLocation.kStart,
       shouldBeShown: false,
       isContextMenuVisible: false,
+      isActionMenuVisible: false,
       menuOpenToken: 0,
     },
     backForwardControlState: {
@@ -278,6 +289,7 @@ export class ToolbarAppElement extends AppElementBase {
     avatarControlState: {
       state: AvatarToolbarButtonState.kNormal,
       icon: {handleId: 0n},
+      hoveredIcon: {handleId: 0n},
       text: '',
       tooltip: '',
       accessibilityName: '',
@@ -303,12 +315,14 @@ export class ToolbarAppElement extends AppElementBase {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     },
     glicActorTaskIconState: {
       shouldShow: false,
       nudgeLabel: null,
       tooltip: '',
       isPressed: false,
+      icon: {handleId: 0n},
     },
     layoutConstantsVersion: this.initialState_.getInteger(
         ToolbarStateKey.LAYOUT_CONSTANTS_VERSION),
@@ -325,8 +339,13 @@ export class ToolbarAppElement extends AppElementBase {
       INVALID_FOCUS_REQUEST_HANDLE;
   private iconTable_: IconTable;
   private isPageInitialized_: boolean = false;
+  // True once `updated()` has finished rendering the initialized template so
+  // all ResponsiveControls in shadowRoot are connected before layout runs.
+  private hasRenderedInitializedTemplate_: boolean = false;
   private registeredTrackedElements_ = new Map<string, HTMLElement>();
-  private hasStartedRegisteringTrackedElements_ = false;
+  // Incremented when ToolbarState or applyBoundProfile() changes controls so
+  // in-flight stabilization loops wait for the updated controls to render.
+  private controlStateVersion_: number = 0;
   private isColorChangeUpdaterStarted_ = false;
   private isBoundProfileApplied_ = false;
   private hasReadState_ = false;
@@ -338,9 +357,9 @@ export class ToolbarAppElement extends AppElementBase {
   private initializeSessionId_: number = 0;
   private resizeObserver_?: ResizeObserver;
 
-  // Indicates whether there's a pending call to layoutIfNeeded_() on the next
-  // animation frame, so another one will not be queued.
-  private pendingLayoutIfNeeded_: boolean = false;
+  // Request ID for a pending layoutIfNeeded_() call on the next animation
+  // frame, or null if none is queued.
+  private layoutIfNeededRafId_: number|null = null;
   // Indicates whether a layout needs to be done. If set, the next
   // layoutIfNeeded_() call will always do a layout, unless
   // layoutResponsiveControls() is called directly in the meantime. Any code
@@ -358,6 +377,10 @@ export class ToolbarAppElement extends AppElementBase {
       () => void = () => this.layoutResponsiveControls();
 
   private isRtl_: boolean = loadTimeData.getString('textdirection') === 'rtl';
+
+  // Set to something other than -1 if we're in between
+  // onFocusRequest_(kFirstFocusable) and `focusFirst_()`.
+  private focusFirstRequest_: number = -1;
 
   get browserProxyForTesting(): BrowserProxy {
     return this.browserProxy_;
@@ -474,19 +497,21 @@ export class ToolbarAppElement extends AppElementBase {
     }
     // Show the content now that the bound state is applied. Lit renders the
     // changes above in a microtask, before the next frame.
+    const wasAwaitingBind = this.hasAttribute(AWAITING_BIND_ATTRIBUTE);
     this.isBoundProfileApplied_ = true;
     this.removeAttribute(AWAITING_BIND_ATTRIBUTE);
     this.inert = false;
-    if (!controlsChanged) {
+    if (!controlsChanged && !wasAwaitingBind) {
       return;
     }
-    if (this.hasNonNavigationControlsEnabled_() && this.isConnected) {
-      ensureLazyLoaded().then(() => this.scheduleLayoutResponsiveControls_());
+    if (controlsChanged) {
+      this.controlStateVersion_++;
     }
+    // Schedule layout now that `awaiting-bind` is lifted or controls changed,
+    // and flush layout/anchors if initialization and state are complete.
     this.scheduleLayoutResponsiveControls_();
-    if (this.hasStartedRegisteringTrackedElements_) {
-      const sessionId = this.initializeSessionId_;
-      this.updateComplete.then(() => this.registerTrackedElements_(sessionId));
+    if (this.isPageInitialized_ && this.hasReceivedToolbarState_) {
+      this.layoutAndRegisterTrackedElements_(this.initializeSessionId_);
     }
   }
 
@@ -497,7 +522,7 @@ export class ToolbarAppElement extends AppElementBase {
     if (!avatar) {
       return;
     }
-    await whenUpgraded(avatar);
+    await avatar.updateComplete;
     requestAnimationFrame(() => {
       avatar.classList.remove('initial-load');
     });
@@ -513,23 +538,6 @@ export class ToolbarAppElement extends AppElementBase {
     if (this.webUIToolbarFullyEnabled_) {
       this.setAttribute('webui-toolbar-fully-enabled', '');
     }
-    // An unbound spare may enable the Glic or avatar button when a window
-    // adopts it, so it also preloads lazy_load.js for them.
-    const mayEnableBoundControls =
-        this.initialState_.getBoolean(ToolbarStateKey.IS_UNBOUND) &&
-        (loadTimeData.getBoolean('enableGlicButton') ||
-         loadTimeData.getBoolean('enableAvatarButton'));
-    if (this.hasNonNavigationControlsEnabled_() || mayEnableBoundControls) {
-      // Request loading of the lazy loaded module within an idle callback.
-      // Pass a timeout because untimed idle callbacks only run during Blink
-      // idle periods, which never start while the toolbar has a zero-width
-      // viewport (e.g. when only hidden controls are enabled).
-      requestIdleCallback(async () => {
-        await ensureLazyLoaded();
-        this.scheduleLayoutResponsiveControls_();
-      }, {timeout: 500});
-    }
-
     const sessionId = ++this.initializeSessionId_;
 
     this.setAttribute('role', 'toolbar');
@@ -571,6 +579,7 @@ export class ToolbarAppElement extends AppElementBase {
               // so the new icons are available for rendering of child widgets.
               this.iconTable_.applyUpdates(iconUpdates);
               this.toolbarState_ = state;
+              this.controlStateVersion_++;
 
               if (!this.hasReadState_) {
                 this.hasReadState_ = true;
@@ -589,7 +598,7 @@ export class ToolbarAppElement extends AppElementBase {
                     this.clearAvatarInitialLoad_(),
                     (async () => {
                       if (extensions) {
-                        await whenUpgraded(extensions);
+                        await extensions.updateComplete;
                         requestAnimationFrame(() => {
                           extensions.markInitialStateRendered();
                         });
@@ -612,6 +621,10 @@ export class ToolbarAppElement extends AppElementBase {
                       MARK_JS_COMPOSITION_COMPLETE);
                   this.initializePage_(sessionId);
                 });
+              } else if (
+                  isFirstToolbarState && this.isPageInitialized_ &&
+                  !this.hasAttribute(AWAITING_BIND_ATTRIBUTE)) {
+                this.layoutAndRegisterTrackedElements_(sessionId);
               }
 
               // This message may result in microtasks that ultimately end up
@@ -623,13 +636,6 @@ export class ToolbarAppElement extends AppElementBase {
               // layout have been executed.
               this.scheduleLayoutIfNeeded_();
             });
-
-    if (this.isInitialized_) {
-      this.updateComplete.then(() => {
-        MetricsReporterImpl.getInstance().mark(MARK_JS_COMPOSITION_COMPLETE);
-        this.initializePage_(sessionId);
-      });
-    }
 
     if (this.initialState_.getBoolean(ToolbarStateKey.IS_UNBOUND)) {
       // Keep the template profile's state off screen and non-interactive
@@ -665,40 +671,26 @@ export class ToolbarAppElement extends AppElementBase {
         window.__webuiToolbarApplyBoundProfile = () => {};
       }
     }
+
+    // Must run after applying any stashed bound profile above so
+    // `updateComplete` captures those DOM updates before marking composition
+    // complete and initializing the page.
+    if (this.isInitialized_) {
+      this.updateComplete.then(() => {
+        MetricsReporterImpl.getInstance().mark(MARK_JS_COMPOSITION_COMPLETE);
+        this.initializePage_(sessionId);
+      });
+    }
   }
 
-  // Returns whether any control other than the navigation buttons (back,
-  // forward, reload, home and split tabs) is enabled. Only the navigation
-  // buttons are in the main webui_toolbar.js bundle; all other controls are
-  // defined by lazy_load.js, which is only loaded if this returns true.
-  private hasNonNavigationControlsEnabled_(): boolean {
-    return this.webUIToolbarFullyEnabled_ || this.isLocationBarEnabled_ ||
-        this.isExtensionsContainerEnabled_ ||
-        this.isPinnedToolbarActionsEnabled_ ||
-        this.isBatterySaverButtonEnabled_ ||
-        this.isPerformanceInterventionButtonEnabled_ ||
-        this.isGlicButtonEnabled_ || this.isAvatarButtonEnabled_ ||
-        // <if expr="is_win or is_macosx or is_linux">
-        this.isMediaButtonEnabled_ ||
-        // </if>
-        this.isAppMenuButtonEnabled_;
-  }
-
-  private async registerTrackedElements_(sessionId: number): Promise<boolean> {
-    if (sessionId !== this.initializeSessionId_ || !this.isConnected) {
-      return false;
-    }
-    const undefinedElements =
-        this.shadowRoot.querySelectorAll(':not(:defined)');
-    if (undefinedElements.length > 0) {
-      await Promise.all(Array.from(
-          undefinedElements, el => customElements.whenDefined(el.localName)));
-      if (sessionId !== this.initializeSessionId_ || !this.isConnected) {
-        return false;
-      }
+  private registerTrackedElements_(sessionId: number): void {
+    if (sessionId !== this.initializeSessionId_ || !this.isConnected ||
+        !this.hasReceivedToolbarState_ ||
+        this.hasAttribute(AWAITING_BIND_ATTRIBUTE)) {
+      return;
     }
 
-    for (const {selector, id} of TRACKED_ELEMENTS) {
+    for (const {selector, id, highlightable = true} of TRACKED_ELEMENTS) {
       const el =
           this.shadowRoot.querySelector<HTMLElement>(selector) ?? undefined;
       const registeredEl = this.registeredTrackedElements_.get(id);
@@ -712,63 +704,84 @@ export class ToolbarAppElement extends AppElementBase {
       }
       if (el) {
         this.registeredTrackedElements_.set(id, el);
-        const tracker = (el as {highlightTracker?: unknown}).highlightTracker;
-        this.registerHelpBubble(id, el, {
-          onHighlightChanged: (highlighted: boolean) => {
+        const options: HelpBubbleOptions = {
+          onHelpBubbleShown: () => setHasHelpBubble(el, true),
+          onHelpBubbleHidden: () => setHasHelpBubble(el, false),
+        };
+        if (highlightable) {
+          const tracker = (el as {highlightTracker?: unknown}).highlightTracker;
+          options.onHighlightChanged = (highlighted: boolean) => {
             el.classList.toggle('anchor-highlight', highlighted);
             if (tracker instanceof HighlightTracker) {
               tracker.onHighlightChanged(highlighted);
             }
-          },
-          onHelpBubbleShown: () => setHasHelpBubble(el, true),
-          onHelpBubbleHidden: () => setHasHelpBubble(el, false),
-        });
+          };
+        }
+        this.registerHelpBubble(id, el, options);
       }
     }
-    return true;
   }
 
-  private async initializePage_(sessionId: number) {
-    if (sessionId !== this.initializeSessionId_ || !this.isConnected ||
-        this.isPageInitialized_) {
+  // Waits until this element and rendered controls finish updating and no
+  // ToolbarState or applyBoundProfile() update arrived mid-await, then invokes
+  // `onReady` synchronously in the same microtask so no disconnect or state
+  // change can interleave before side effects run.
+  private async runWhenControlsReady_(
+      sessionId: number, onReady: () => void,
+      stopIfPageInitialized: boolean = false) {
+    const isStillValid = () => {
+      return sessionId === this.initializeSessionId_ && this.isConnected &&
+          !(stopIfPageInitialized && this.isPageInitialized_);
+    };
+    if (!isStillValid()) {
       return;
     }
 
-    this.hasStartedRegisteringTrackedElements_ = true;
-    if (!await this.registerTrackedElements_(sessionId) ||
-        this.isPageInitialized_) {
-      return;
-    }
-    this.isPageInitialized_ = true;
+    let stateVersion = this.controlStateVersion_;
+    while (true) {
+      if (this.isUpdatePending) {
+        await this.updateComplete;
+        if (!isStillValid()) {
+          return;
+        }
+        stateVersion = this.controlStateVersion_;
+        continue;
+      }
 
-    const waitSelectors = [
-      '#back',
-      '#forward',
-      '#reload',
-      '#home',
-      '#split-tabs',
-      '#location-bar',
-      '#extensions',
-      '#pinnedToolbarActions',
-      '#battery-saver',
-      '#performance-intervention',
-      '#glic-button',
-      '#glic-actor-task-icon',
-      '#avatar',
-      '#media',
-      '#overflow',
-      '#app-menu',
-    ];
-    const promises =
-        waitSelectors.map(s => this.shadowRoot.querySelector<CrLitElement>(s))
-            .filter(el => !!el)
-            .map(el => el.updateComplete);
-    await Promise.all(promises);
-    if (sessionId !== this.initializeSessionId_ || !this.isConnected) {
-      return;
+      const promises =
+          CONTROL_WAIT_SELECTORS
+              .map(s => this.shadowRoot.querySelector<CrLitElement>(s))
+              .filter(el => !!el)
+              .map(el => el.updateComplete);
+      await Promise.all(promises);
+      if (!isStillValid()) {
+        return;
+      }
+      if (this.controlStateVersion_ === stateVersion && !this.isUpdatePending) {
+        onReady();
+        return;
+      }
+      stateVersion = this.controlStateVersion_;
     }
-    this.layoutIfNeeded_();
-    this.browserProxy_.toolbarUIHandler.onPageInitialized();
+  }
+
+  private layoutAndRegisterTrackedElements_(sessionId: number) {
+    this.runWhenControlsReady_(sessionId, () => {
+      this.layoutIfNeeded_();
+      this.registerTrackedElements_(sessionId);
+    });
+  }
+
+  private initializePage_(sessionId: number) {
+    this.runWhenControlsReady_(
+        sessionId,
+        () => {
+          this.isPageInitialized_ = true;
+          this.layoutIfNeeded_();
+          this.registerTrackedElements_(sessionId);
+          this.browserProxy_.toolbarUIHandler.onPageInitialized();
+        },
+        /*stopIfPageInitialized=*/ true);
   }
 
   /**
@@ -777,6 +790,8 @@ export class ToolbarAppElement extends AppElementBase {
    */
   override disconnectedCallback() {
     super.disconnectedCallback();
+
+    this.cancelAnyFocusFirstRequest_();
 
     delete window.__webuiToolbarApplyBoundProfile;
     clearBoundColorsCss();
@@ -789,11 +804,17 @@ export class ToolbarAppElement extends AppElementBase {
 
     this.resizeObserver_?.disconnect();
     window.removeEventListener('resize', this.windowResizeListener_);
+    if (this.layoutIfNeededRafId_ !== null) {
+      cancelAnimationFrame(this.layoutIfNeededRafId_);
+      this.layoutIfNeededRafId_ = null;
+    }
+    this.pendingLayout_ = false;
 
     this.browserProxy_.removeToolbarStateListener(
         this.toolbarStateListenerHandle_);
     if (this.focusRequestHandle_ !== INVALID_FOCUS_REQUEST_HANDLE) {
       this.browserProxy_.removeFocusRequestListener(this.focusRequestHandle_);
+      this.focusRequestHandle_ = INVALID_FOCUS_REQUEST_HANDLE;
     }
 
     this.initialState_ = this.browserProxy_.getInitialState();
@@ -801,6 +822,12 @@ export class ToolbarAppElement extends AppElementBase {
         !this.initialState_.getBoolean(
             ToolbarStateKey.INITIAL_WEBUI_SURFACE_SYNC_ENABLED) ||
         this.initialState_.hasKey(ToolbarStateKey.IS_NAVIGATION_LOADING);
+    // Keep `hasRenderedInitializedTemplate_` true when `isInitialized_` stays
+    // true so reconnecting without a reactive change does not stall
+    // `layoutResponsiveControls()`.
+    if (!this.isInitialized_) {
+      this.hasRenderedInitializedTemplate_ = false;
+    }
     this.hasReceivedToolbarState_ = false;
     this.initializeSessionId_++;
 
@@ -808,7 +835,6 @@ export class ToolbarAppElement extends AppElementBase {
       this.unregisterHelpBubble(id);
     }
     this.registeredTrackedElements_.clear();
-    this.hasStartedRegisteringTrackedElements_ = false;
     this.isPageInitialized_ = false;
   }
 
@@ -898,8 +924,18 @@ export class ToolbarAppElement extends AppElementBase {
     // Build the array of targets.
     const focusableElements = this.getDeepFocusableElements(this.shadowRoot);
 
-    const currentIndex = focusableElements.indexOf(active);
-    assert(currentIndex !== -1);
+    let currentIndex = focusableElements.indexOf(active);
+    if (currentIndex === -1) {
+      // We ended up inside an element that's not normally focusable, likely
+      // due to elements being currently incorrectly mouse-focusable.
+      // Make arrows do something useful (which probably means focusing
+      // something in the location bar in practice, as it's the only thing
+      // that would be navigable when it's not the entire toolbar that is).
+      if (focusableElements.length === 0) {
+        return;
+      }
+      currentIndex = 0;
+    }
     let nextIndex: number = 0;
 
     const shouldAdvance =
@@ -936,18 +972,29 @@ export class ToolbarAppElement extends AppElementBase {
     }
 
     event.preventDefault();
+    this.cancelAnyFocusFirstRequest_();
     focusableElements[nextIndex]!.focus();
   }
 
+  private cancelAnyFocusFirstRequest_() {
+    if (this.focusFirstRequest_ !== -1) {
+      cancelAnimationFrame(this.focusFirstRequest_);
+      this.focusFirstRequest_ = -1;
+    }
+  }
+
   private onFocusRequest_(target: FocusRequestTarget) {
+    this.cancelAnyFocusFirstRequest_();
+
     if (target === FocusRequestTarget.kFirstFocusable) {
       // updateComplete won't catch the update of tabIndex of
       // location bar chips.
-      requestAnimationFrame(() => this.focusFirst_());
+      this.focusFirstRequest_ = requestAnimationFrame(() => this.focusFirst_());
     }
   }
 
   private focusFirst_() {
+    this.focusFirstRequest_ = -1;
     const focusableElements = this.getDeepFocusableElements(this.shadowRoot);
     if (focusableElements.length) {
       focusableElements[0]!.focus({focusVisible: true});
@@ -969,6 +1016,7 @@ export class ToolbarAppElement extends AppElementBase {
 
   override updated(changedProperties: PropertyValues<this>) {
     super.updated(changedProperties);
+    this.hasRenderedInitializedTemplate_ = this.isInitialized_;
     const changedPrivateProperties =
         changedProperties as Map<PropertyKey, unknown>;
     if (changedPrivateProperties.has('toolbarState_')) {
@@ -991,11 +1039,13 @@ export class ToolbarAppElement extends AppElementBase {
    * scheduleLayoutResponsiveControls_().
    */
   private scheduleLayoutIfNeeded_() {
-    if (!this.webUIToolbarFullyEnabled_ || this.pendingLayoutIfNeeded_) {
+    if (!this.webUIToolbarFullyEnabled_ || this.layoutIfNeededRafId_ !== null) {
       return;
     }
-    this.pendingLayoutIfNeeded_ = true;
-    requestAnimationFrame(() => this.layoutIfNeeded_());
+    this.layoutIfNeededRafId_ = requestAnimationFrame(() => {
+      this.layoutIfNeededRafId_ = null;
+      this.layoutIfNeeded_();
+    });
   }
 
   /**
@@ -1014,7 +1064,7 @@ export class ToolbarAppElement extends AppElementBase {
    * which ResponsiveControls should be displayed.
    */
   private scheduleLayoutResponsiveControls_() {
-    if (!this.webUIToolbarFullyEnabled_ || this.pendingLayout_) {
+    if (!this.webUIToolbarFullyEnabled_) {
       return;
     }
     this.pendingLayout_ = true;
@@ -1022,9 +1072,11 @@ export class ToolbarAppElement extends AppElementBase {
   }
 
   private layoutIfNeeded_() {
-    this.pendingLayoutIfNeeded_ = false;
-    if (!this.isConnected) {
+    if (!this.isConnected || !this.webUIToolbarFullyEnabled_) {
       this.pendingLayout_ = false;
+      return;
+    }
+    if (this.hasAttribute(AWAITING_BIND_ATTRIBUTE)) {
       return;
     }
 
@@ -1132,22 +1184,17 @@ export class ToolbarAppElement extends AppElementBase {
         this.shadowRoot.querySelector<LocationBarElement>('#location-bar')!;
 
     const buttons = [
-      (this.toolbarAppMenuLabelResizingEnabled_ &&
-       this.toolbarState_.appMenuControlState.labelText) ?
+      this.toolbarState_.appMenuControlState.labelText ?
           this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
               '#app-menu') :
           null,
       this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>('#avatar'),
       this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
           '#split-tabs'),
-      this.toolbarGlicButtonResizingEnabled_ ?
-          this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
-              '#glic-button') :
-          null,
-      this.toolbarGlicButtonResizingEnabled_ ?
-          this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
-              '#glic-actor-task-icon') :
-          null,
+      this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
+          '#glic-button'),
+      this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
+          '#glic-actor-task-icon'),
       this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>('#forward'),
       this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>('#home'),
       this.shadowRoot.querySelector<ResponsiveControl&HTMLElement>(
@@ -1162,10 +1209,8 @@ export class ToolbarAppElement extends AppElementBase {
           '#extensions'),
     ];
 
-    return (this.omniboxResizingPrioritizationEnabled_ ?
-                [locationBar, ...buttons, ...groupedControls] :
-                [...buttons, locationBar, ...groupedControls])
-        .filter((el): el is ResponsiveControl&HTMLElement => el !== null);
+    return [locationBar, ...buttons, ...groupedControls].filter(
+        (el): el is ResponsiveControl&HTMLElement => el !== null);
   }
 
   /**
@@ -1194,6 +1239,21 @@ export class ToolbarAppElement extends AppElementBase {
   }
 
   /**
+   * Returns element identifiers of overflowed controls that should be tracked
+   * on the overflow button while they are hidden due to overflow.
+   */
+  private getOverflowedElementIds_(responsiveControls: ResponsiveControl[]):
+      string[] {
+    const elementIds: string[] = [];
+    for (const control of responsiveControls) {
+      if (control.getOverflowedElementIds) {
+        elementIds.push(...control.getOverflowedElementIds());
+      }
+    }
+    return elementIds;
+  }
+
+  /**
    * Resizes / shows / hides responsive controls based on available space in the
    * toolbar.
    *
@@ -1206,18 +1266,28 @@ export class ToolbarAppElement extends AppElementBase {
    * ways to improve performance, at potentially significant complexity cost.
    */
   private layoutResponsiveControls() {
-    this.pendingLayout_ = false;
-
     // If `webUIToolbarFullyEnabled_` is false, the C++ FlexLayout class will
     // handle laying out controls.
     if (!this.webUIToolbarFullyEnabled_) {
+      this.pendingLayout_ = false;
       return;
     }
+    if (this.hasAttribute(AWAITING_BIND_ATTRIBUTE)) {
+      return;
+    }
+    this.pendingLayout_ = false;
 
-    // Wait until the initial template has rendered (#location-bar and
-    // #overflow exist in shadowRoot) and lazy_load.js has upgraded the
-    // ResponsiveControl elements (so methods like shouldBeShown() exist).
-    if (!this.isInitialized_ || !customElements.get('overflow-button')) {
+    // Wait until the initial template has finished rendering and connecting all
+    // ResponsiveControls (#location-bar, #pinnedToolbarActions, #extensions,
+    // #overflow, etc.). A child such as <location-icon> can fire 'layout-now'
+    // synchronously while Lit is still connecting earlier template siblings.
+    if (!this.isInitialized_) {
+      return;
+    }
+    if (!this.hasRenderedInitializedTemplate_) {
+      if (this.isConnected) {
+        this.scheduleLayoutResponsiveControls_();
+      }
       return;
     }
 
@@ -1259,6 +1329,13 @@ export class ToolbarAppElement extends AppElementBase {
       this.runLayoutPass(
           responsiveControls, locationBar, /*failOnOverflow=*/ false);
     }
+    // Passing `[]` when the overflow button is hidden is solely an
+    // optimization: no controls overflowed, so `getOverflowedElementIds_()`
+    // would return `[]` anyway.
+    overflowButton.setOverflowedElementIds(
+        overflowButton.hasAttribute('hidden') ?
+            [] :
+            this.getOverflowedElementIds_(responsiveControls));
   }
 
   private onDragOver_(e: DragEvent) {

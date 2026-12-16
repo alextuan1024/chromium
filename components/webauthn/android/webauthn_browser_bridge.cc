@@ -103,13 +103,10 @@ static jni_zero::JniUniquePtr<WebauthnBrowserBridge>
 JNI_WebauthnBrowserBridge_CreateNativeWebauthnBrowserBridge(
     JNIEnv* env,
     const base::android::JavaRef<jobject>& jbridge) {
-  return jni_zero::MakeUnique<WebauthnBrowserBridge>(env, jbridge);
+  return jni_zero::MakeUnique<WebauthnBrowserBridge>();
 }
 
-WebauthnBrowserBridge::WebauthnBrowserBridge(
-    JNIEnv* env,
-    const base::android::JavaRef<jobject>& jbridge)
-    : owner_(env, jbridge) {}
+WebauthnBrowserBridge::WebauthnBrowserBridge() = default;
 
 WebauthnBrowserBridge::~WebauthnBrowserBridge() = default;
 
@@ -241,6 +238,18 @@ static bool JNI_WebauthnBrowserBridge_ShouldDisallowCredentialRequest(
     return false;
   }
   return client->ShouldDisallowCredentialRequest(render_frame_host);
+}
+
+static bool JNI_WebauthnBrowserBridge_IsPasswordFillingEnabled(
+    content::RenderFrameHost* render_frame_host) {
+  if (!render_frame_host) {
+    return false;
+  }
+  auto* client = WebAuthnClientAndroid::GetClient();
+  if (!client) {
+    return false;
+  }
+  return client->IsPasswordFillingEnabled(render_frame_host);
 }
 
 }  // namespace webauthn

@@ -15,17 +15,22 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/path_service.h"
+#include "base/synchronization/waitable_event.h"
+#include "base/test/bind.h"
 #include "base/test/test_switches.h"
 #include "build/build_config.h"
 #include "cc/base/completion_event.h"
+#include "cc/paint/deferred_property_key.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_image_builder.h"
+#include "cc/paint/raster_inducing_values.h"
 #include "cc/raster/playback_image_provider.h"
 #include "cc/test/fake_paint_image_generator.h"
 #include "cc/test/pixel_comparator.h"
 #include "cc/test/pixel_test_utils.h"
+#include "cc/test/skia_common.h"
 #include "cc/tiles/gpu_image_decode_cache.h"
 #include "components/viz/common/resources/shared_image_format.h"
 #include "components/viz/service/gl/gpu_service_impl.h"
@@ -39,8 +44,10 @@
 #include "gpu/command_buffer/common/shared_image_usage.h"
 #include "gpu/command_buffer/service/gr_shader_cache.h"
 #include "gpu/command_buffer/service/graphite_utils.h"
+#include "gpu/command_buffer/service/service_transfer_cache.h"
 #include "gpu/config/gpu_finch_features.h"
 #include "ipc/common/gpu_client_ids.h"
+#include "skia/buildflags.h"
 #include "skia/ext/font_utils.h"
 #include "skia/ext/legacy_display_globals.h"
 #include "skia/ext/skcolorspace_trfn.h"
@@ -51,6 +58,7 @@
 #include "third_party/skia/include/core/SkColorType.h"
 #include "third_party/skia/include/core/SkGraphics.h"
 #include "third_party/skia/include/core/SkImage.h"
+#include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPictureRecorder.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkSurface.h"
@@ -181,11 +189,15 @@ class GpuRasterPixelTest : public testing::Test,
     RAW_PTR_EXCLUSION ImageDecodeCache* image_cache = nullptr;
     std::vector<scoped_refptr<DisplayItemList>> additional_lists;
     raw_ptr<PaintShader> shader_with_animated_images = nullptr;
+    raw_ptr<const RasterInducingValues> raster_inducing_values = nullptr;
   };
 
-  SkBitmap Raster(scoped_refptr<DisplayItemList> display_item_list,
-                  const gfx::Size& playback_size) {
+  SkBitmap Raster(
+      scoped_refptr<DisplayItemList> display_item_list,
+      const gfx::Size& playback_size,
+      const RasterInducingValues* raster_inducing_values = nullptr) {
     RasterOptions options(playback_size);
+    options.raster_inducing_values = raster_inducing_values;
     return Raster(display_item_list, options);
   }
 
@@ -249,16 +261,16 @@ class GpuRasterPixelTest : public testing::Test,
                        options.content_size, options.full_raster_rect,
                        options.playback_rect, options.post_translate,
                        gfx::Vector2dF(options.post_scale, options.post_scale),
-                       options.requires_clear,
-                       /*raster_inducing_values=*/nullptr, &max_op_size_limit,
+                       options.requires_clear, options.raster_inducing_values,
+                       &max_op_size_limit,
                        base::RepeatingCallback<void(SkCanvas*, uint32_t)>());
     for (const auto& list : options.additional_lists) {
       ri->RasterCHROMIUM(list.get(), &image_provider, options.content_size,
                          options.full_raster_rect, options.playback_rect,
                          options.post_translate,
                          gfx::Vector2dF(options.post_scale, options.post_scale),
-                         options.requires_clear,
-                         /*raster_inducing_values=*/nullptr, &max_op_size_limit,
+                         options.requires_clear, options.raster_inducing_values,
+                         &max_op_size_limit,
                          base::RepeatingCallback<void(SkCanvas*, uint32_t)>());
     }
     ri->EndRasterCHROMIUM();
@@ -2364,9 +2376,10 @@ class GpuRasterTextBlobPixelTest
     } else if (context_state->graphite_shared_context()) {
       success = gpu::GraphiteReadPixelsSync(
           context_state->graphite_shared_context(),
-          context_state->gpu_main_graphite_recorder(), surface.get(),
-          image_info, expected.pixmap().writable_addr(),
-          expected.pixmap().rowBytes(), 0, 0);
+          context_state->gpu_main_graphite_recorder(),
+          /*scoped_access=*/nullptr, surface.get(), image_info,
+          expected.pixmap().writable_addr(), expected.pixmap().rowBytes(), 0,
+          0);
     }
 
     ASSERT_TRUE(success);
@@ -2706,6 +2719,112 @@ TEST_F(GpuRasterPixelTest, DrawTextMultipleRasterCHROMIUM) {
   EXPECT_EQ(SkGraphics::GetFontCacheUsed(), 0u);
 }
 
+// Serialized size grows by about 9 bytes per point (one point, one verb).
+// Uses SkPath::Polygon so large paths allocate once instead of hitting O(N^2)
+// ASAN container-overflow checks on incremental builder appends.
+SkPath BuildPolyline(int num_points) {
+  std::vector<SkPoint> pts(num_points);
+  for (int i = 0; i < num_points; ++i) {
+    pts[i] = SkPoint::Make(i % 7, i % 5);
+  }
+  return SkPath::Polygon(pts, /*isClosed=*/false);
+}
+
+// Wraps `record` in a layer filter so that the whole record is serialized as
+// part of one SaveLayerOp, and is retried with it when that op does not fit.
+scoped_refptr<DisplayItemList> MakeNestedRecordList(PaintRecord record,
+                                                    const gfx::Rect& rect) {
+  PaintFlags layer_flags;
+  layer_flags.setImageFilter(sk_make_sp<RecordPaintFilter>(
+      std::move(record), gfx::RectToSkRect(rect)));
+  auto list = base::MakeRefCounted<DisplayItemList>();
+  list->StartPaint();
+  list->push<SaveLayerOp>(layer_flags);
+  list->push<RestoreOp>();
+  list->EndPaintOfUnpaired(rect);
+  list->Finalize();
+  return list;
+}
+
+// Glyphs that are first seen while an oversized op is retried must still
+// reach the GPU service, or the next raster that uses them misses the strike
+// cache (crbug.com/580955594). The ~3MB path makes the first attempts fail
+// before the text is analyzed; the ~22MB path never fits the 16MB maximum.
+TEST_F(GpuRasterPixelTest, DrawTextAfterOversizedOp) {
+  RasterOptions options;
+  options.resource_size = gfx::Size(100, 100);
+  options.content_size = options.resource_size;
+  options.full_raster_rect = gfx::Rect(options.content_size);
+  options.playback_rect = options.full_raster_rect;
+  options.target_color_params.color_space = gfx::ColorSpace::CreateSRGB();
+
+  PaintFlags flags;
+  flags.setStyle(PaintFlags::kFill_Style);
+  flags.setColor(SkColors::kGreen);
+
+  // Glyph analysis of a nested record runs inside the outer op's Serialize(),
+  // so new glyphs show up while that op is retried with larger buffers.
+  PaintOpBuffer oversized;
+  oversized.push<DrawPathOp>(BuildPolyline(350'000), flags);
+  oversized.push<DrawTextBlobOp>(BuildTextBlob(), 0.0f, kTextBlobY, flags);
+  oversized.push<DrawPathOp>(BuildPolyline(2'500'000), flags);
+  Raster(MakeNestedRecordList(oversized.ReleaseAsRecord(),
+                              options.full_raster_rect),
+         options);
+
+  PaintOpBuffer text_only;
+  text_only.push<DrawTextBlobOp>(BuildTextBlob(), 0.0f, kTextBlobY, flags);
+  SkBitmap actual = Raster(MakeNestedRecordList(text_only.ReleaseAsRecord(),
+                                                options.full_raster_rect),
+                           options);
+
+  int green_pixels = 0;
+  for (int y = 0; y < actual.height(); ++y) {
+    for (int x = 0; x < actual.width(); ++x) {
+      green_pixels += SkColorGetG(actual.getColor(x, y)) > 0;
+    }
+  }
+  EXPECT_GT(green_pixels, 0);
+}
+
+#if BUILDFLAG(SKIA_SUPPORT_SKOTTIE)
+// Transfer cache entries locked while an oversized op is retried must be
+// unlocked when the raster ends, even if the op never fits; otherwise the GPU
+// service can never evict them.
+TEST_F(GpuRasterPixelTest, OversizedOpUnlocksTransferCacheEntries) {
+  RasterOptions options(gfx::Size(100, 100));
+
+  // Sends the skottie entry in its own allocation rather than inlined into the
+  // raster buffer, which the retries discard.
+  static_cast<gpu::raster::RasterImplementation*>(
+      raster_context_provider_->RasterInterface())
+      ->set_max_inlined_entry_size_for_testing(0u);
+
+  PaintFlags flags;
+  PaintOpBuffer oversized;
+  oversized.push<DrawSkottieOp>(
+      CreateSkottie(gfx::Size(10, 10), 1), SkRect::MakeWH(10, 10), 0.0f,
+      SkottieFrameDataMap(), SkottieColorMap(), SkottieTextPropertyValueMap());
+  oversized.push<DrawPathOp>(BuildPolyline(2'500'000), flags);
+  Raster(MakeNestedRecordList(oversized.ReleaseAsRecord(),
+                              options.full_raster_rect),
+         options);
+
+  // A zero size limit evicts every entry that is not locked.
+  size_t entries_left = 0u;
+  base::WaitableEvent done;
+  raster_context_provider_->ExecuteOnGpuThread(base::BindLambdaForTesting([&] {
+    gpu::ServiceTransferCache* cache =
+        raster_context_provider_->GetTransferCacheForTest();
+    cache->SetCacheSizeLimitForTesting(0u);
+    entries_left = cache->entries_count_for_testing();
+    done.Signal();
+  }));
+  done.Wait();
+  EXPECT_EQ(entries_left, 0u);
+}
+#endif  // BUILDFLAG(SKIA_SUPPORT_SKOTTIE)
+
 TEST_F(GpuRasterPixelTest, DrawTextBlobPersistentShaderCache) {
   RasterOptions options;
   options.resource_size = gfx::Size(100, 100);
@@ -2876,12 +2995,12 @@ TEST_P(GpuRasterYUVToRGBPixelTest, CopyI420SharedImage) {
 
   SkImageInfo y_info = SkImageInfo::Make(
       options.resource_size.width(), options.resource_size.height(),
-      kGray_8_SkColorType, kPremul_SkAlphaType,
+      kR8_unorm_SkColorType, kPremul_SkAlphaType,
       options.target_color_params.color_space.ToSkColorSpace());
 
   SkImageInfo uv_info = SkImageInfo::Make(
       uv_options.resource_size.width(), uv_options.resource_size.height(),
-      kGray_8_SkColorType, kPremul_SkAlphaType,
+      kR8_unorm_SkColorType, kPremul_SkAlphaType,
       uv_options.target_color_params.color_space.ToSkColorSpace());
 
   // Create Y+U+V image planes for a solid blue image.
@@ -2963,7 +3082,7 @@ TEST_F(GpuRasterPixelTest, CopyNV12SharedImage) {
 
   SkImageInfo y_info = SkImageInfo::Make(
       options.resource_size.width(), options.resource_size.height(),
-      kGray_8_SkColorType, kPremul_SkAlphaType,
+      kR8_unorm_SkColorType, kPremul_SkAlphaType,
       options.target_color_params.color_space.ToSkColorSpace());
 
   SkImageInfo uv_info = SkImageInfo::Make(
@@ -3174,6 +3293,72 @@ TEST_F(GpuRasterPixelTest, SkSLCommandShader) {
 
   EXPECT_TRUE(MatchesBitmap(actual, expected,
                             ManhattanDistancePixelComparator(/*tolerance=*/5)));
+}
+
+// Swaps a recorded deferred color on each raster without re-recording.
+TEST_F(GpuRasterPixelTest, DeferredColorSwapsWithoutRerecording) {
+  constexpr gfx::Rect kRect(10, 10);
+  constexpr DeferredPropertyKey kKey{ElementId(1),
+                                     DeferredPropertyType::kBackgroundColor};
+  PaintFlags flags;
+  flags.setPaintColor({SkColors::kGreen, kKey});
+
+  auto list = base::MakeRefCounted<DisplayItemList>();
+  list->StartPaint();
+  list->push<DrawRectOp>(gfx::RectToSkRect(kRect), flags);
+  list->EndPaintOfUnpaired(kRect);
+  list->Finalize();
+
+  RasterInducingValues values;
+  values.compositor_animated_values.colors[kKey] = SkColors::kRed;
+  ExpectEquals(Raster(list, kRect.size(), &values),
+               MakeSolidColorBitmap(kRect.size(), SkColors::kRed));
+
+  values.compositor_animated_values.colors[kKey] = SkColors::kBlue;
+  ExpectEquals(Raster(list, kRect.size(), &values),
+               MakeSolidColorBitmap(kRect.size(), SkColors::kBlue));
+}
+
+// Uses the recorded fallback color when no value is mapped for the key.
+TEST_F(GpuRasterPixelTest, DeferredColorFallsBackWhenUnmapped) {
+  constexpr gfx::Rect kRect(10, 10);
+  constexpr DeferredPropertyKey kKey{ElementId(1),
+                                     DeferredPropertyType::kBackgroundColor};
+  PaintFlags flags;
+  flags.setPaintColor({SkColors::kGreen, kKey});
+
+  auto list = base::MakeRefCounted<DisplayItemList>();
+  list->StartPaint();
+  list->push<DrawRectOp>(gfx::RectToSkRect(kRect), flags);
+  list->EndPaintOfUnpaired(kRect);
+  list->Finalize();
+
+  const RasterInducingValues empty_values;
+  ExpectEquals(Raster(list, kRect.size(), &empty_values),
+               MakeSolidColorBitmap(kRect.size(), SkColors::kGreen));
+}
+
+// Swaps deferred colors inside a nested DrawRecordOp.
+TEST_F(GpuRasterPixelTest, DeferredColorInDrawRecord) {
+  constexpr gfx::Rect kRect(10, 10);
+  constexpr DeferredPropertyKey kKey{ElementId(1),
+                                     DeferredPropertyType::kBackgroundColor};
+  PaintFlags flags;
+  flags.setPaintColor({SkColors::kGreen, kKey});
+
+  PaintOpBuffer nested;
+  nested.push<DrawRectOp>(gfx::RectToSkRect(kRect), flags);
+
+  auto list = base::MakeRefCounted<DisplayItemList>();
+  list->StartPaint();
+  list->push<DrawRecordOp>(nested.ReleaseAsRecord());
+  list->EndPaintOfUnpaired(kRect);
+  list->Finalize();
+
+  RasterInducingValues values;
+  values.compositor_animated_values.colors[kKey] = SkColors::kBlue;
+  ExpectEquals(Raster(list, kRect.size(), &values),
+               MakeSolidColorBitmap(kRect.size(), SkColors::kBlue));
 }
 
 }  // namespace

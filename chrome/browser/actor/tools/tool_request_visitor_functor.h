@@ -13,6 +13,7 @@
 #include "chrome/browser/actor/tools/file_upload_tool_request.h"
 #include "chrome/browser/actor/tools/find_and_highlight_tool_request.h"
 #include "chrome/browser/actor/tools/gemini_panel_tool_request.h"
+#include "chrome/browser/actor/tools/get_pointer/get_pointer_tool_request.h"
 #include "chrome/browser/actor/tools/get_screenshot_tool_request.h"
 #include "chrome/browser/actor/tools/history_tool_request.h"
 #include "chrome/browser/actor/tools/load_and_extract_content_tool_request.h"
@@ -32,9 +33,11 @@
 #include "chrome/browser/actor/tools/site_based_search_tool_request.h"
 #include "chrome/browser/actor/tools/switch_tab_tool_request.h"
 #include "chrome/browser/actor/tools/tab_management_tool_request.h"
+#include "chrome/browser/actor/tools/template_url_search_tool_request.h"
 #include "chrome/browser/actor/tools/tool_request.h"
 #include "chrome/browser/actor/tools/translate_page_tool_request.h"
 #include "chrome/browser/actor/tools/type_tool_request.h"
+#include "chrome/browser/actor/tools/undo_close_tab_tool_request.h"
 #include "chrome/browser/actor/tools/wait_tool_request.h"
 #include "chrome/browser/actor/tools/window_management_tool_request.h"
 #include "chrome/common/buildflags.h"
@@ -62,6 +65,7 @@ class ToolRequestVisitorFunctor {
   virtual void Apply(const FileUploadToolRequest&) = 0;
   virtual void Apply(const FindAndHighlightToolRequest&) = 0;
   virtual void Apply(const ExecuteJsToolRequest&) = 0;
+  virtual void Apply(const GetPointerToolRequest&) = 0;
   virtual void Apply(const GetScreenshotToolRequest&) = 0;
   virtual void Apply(const HistoryBackToolRequest&) = 0;
   virtual void Apply(const HistoryForwardToolRequest&) = 0;
@@ -86,8 +90,10 @@ class ToolRequestVisitorFunctor {
   virtual void Apply(const SelectToolRequest&) = 0;
   virtual void Apply(const SiteBasedSearchToolRequest&) = 0;
   virtual void Apply(const SwitchTabToolRequest&) = 0;
+  virtual void Apply(const TemplateUrlSearchToolRequest&) = 0;
   virtual void Apply(const TranslatePageToolRequest&) = 0;
   virtual void Apply(const TypeToolRequest&) = 0;
+  virtual void Apply(const UndoCloseTabToolRequest&) = 0;
   virtual void Apply(const WaitToolRequest&) = 0;
 };
 }  // namespace actor

@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/observer_list.h"
 #include "base/strings/stringprintf.h"
@@ -46,8 +48,6 @@
 #include "services/viz/public/cpp/gpu/command_buffer_metrics.h"
 #include "skia/buildflags.h"
 #include "third_party/skia/include/core/SkTraceMemoryDump.h"
-
-class SkDiscardableMemory;
 
 namespace viz {
 
@@ -119,7 +119,9 @@ ContextProviderCommandBuffer::CreateForWebGL(
     const GURL& active_url,
     WebGLContextType context_type,
     bool prefer_low_power_gpu,
-    bool fail_if_major_performance_caveat) {
+    bool fail_if_major_performance_caveat,
+    int32_t stream_id,
+    gpu::SchedulingPriority stream_priority) {
   auto attributes = gpu::mojom::GLESCreationAttribs::New();
   attributes->gpu_preference = prefer_low_power_gpu
                                    ? gl::GpuPreference::kLowPower
@@ -138,7 +140,7 @@ ContextProviderCommandBuffer::CreateForWebGL(
 
   return base::MakeRefCounted<ContextProviderCommandBuffer>(
       base::PassKey<ContextProviderCommandBuffer>(), std::move(channel),
-      /*stream_id=*/0, gpu::SchedulingPriority::kNormal, active_url,
+      stream_id, stream_priority, active_url,
       /*automatic_flushes=*/true, /*support_locking=*/false,
       gpu::SharedMemoryLimits(),
       gpu::mojom::ContextCreationAttribs::NewGles(std::move(attributes)),
@@ -187,7 +189,8 @@ ContextProviderCommandBuffer::CreateForRaster(
 ContextProviderCommandBuffer::~ContextProviderCommandBuffer() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(context_sequence_checker_);
 
-  if (bind_tried_ && bind_result_ == gpu::ContextResult::kSuccess) {
+  if (!async_destroy_started_ && bind_tried_ &&
+      bind_result_ == gpu::ContextResult::kSuccess) {
     // Stop the IO thread from calling back into us.
     command_buffer_->ShutdownClientMessageFilter();
 
@@ -200,6 +203,28 @@ ContextProviderCommandBuffer::~ContextProviderCommandBuffer() {
     base::trace_event::MemoryDumpManager::GetInstance()->UnregisterDumpProvider(
         this);
   }
+}
+
+void ContextProviderCommandBuffer::BeginAsyncDestruction() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(context_sequence_checker_);
+  CHECK_EQ(context_type_, command_buffer_metrics::ContextType::WEBGL);
+  if (async_destroy_started_ || !bind_tried_ ||
+      bind_result_ != gpu::ContextResult::kSuccess || !gles2_impl_) {
+    return;
+  }
+  async_destroy_started_ = true;
+  cache_controller_.reset();
+  // Push any buffered GL commands and EndAccess() sync tokens into
+  // CommandBufferProxyImpl before DisconnectChannelAsync() snapshots the last
+  // flushed fence sync.
+  gles2_impl_->ShallowFlushCHROMIUM();
+  command_buffer_->ShutdownClientMessageFilter();
+  command_buffer_->SetLock(nullptr);
+  impl_->SetLostContextCallback(base::OnceClosure());
+  base::trace_event::MemoryDumpManager::GetInstance()->UnregisterDumpProvider(
+      this);
+  command_buffer_->DisconnectChannelAsync(
+      base::DoNothingWithBoundArgs(base::WrapRefCounted(this)));
 }
 
 gpu::CommandBufferProxyImpl*
@@ -227,8 +252,9 @@ gpu::ContextResult ContextProviderCommandBuffer::BindToCurrentSequence() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(context_sequence_checker_);
   CHECK(channel_);
 
-  if (bind_tried_)
+  if (bind_tried_) {
     return bind_result_;
+  }
 
   bind_tried_ = true;
 
@@ -446,8 +472,9 @@ gpu::gles2::GLES2Interface* ContextProviderCommandBuffer::ContextGL() {
   DCHECK_EQ(bind_result_, gpu::ContextResult::kSuccess);
   CheckValidSequenceOrLockAcquired();
 
-  if (trace_impl_)
+  if (trace_impl_) {
     return trace_impl_.get();
+  }
   return gles2_impl_.get();
 }
 
@@ -488,8 +515,9 @@ void ContextProviderCommandBuffer::SetReplyTaskRunner(
 }
 
 base::Lock* ContextProviderCommandBuffer::GetLock() {
-  if (!support_locking_)
+  if (!support_locking_) {
     return nullptr;
+  }
   return &context_lock_;
 }
 
@@ -524,8 +552,9 @@ void ContextProviderCommandBuffer::OnLostContext() {
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::DoNothingWithBoundArgs(base::WrapRefCounted(this)));
 
-  for (auto& observer : observers_)
+  for (auto& observer : observers_) {
     observer.OnContextLost();
+  }
 
   gpu::CommandBuffer::State state = GetCommandBufferProxy()->GetLastState();
   command_buffer_metrics::UmaRecordContextLost(context_type_, state.error,

@@ -6,6 +6,7 @@
 
 #import "base/metrics/field_trial_params.h"
 #import "base/time/time.h"
+#import "components/omnibox/common/composebox_features.h"
 #import "components/omnibox/common/omnibox_features.h"
 
 BASE_FEATURE(kComposeboxDevTools, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -61,34 +62,9 @@ bool IsComposeboxAIMNudgeEnabled() {
   return base::FeatureList::IsEnabled(kComposeboxAIMNudge);
 }
 
-BASE_FEATURE(kComposeboxConditionalPlusButton,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
-const char kComposeboxConditionalPlusButtonParam[] =
-    "ComposeboxConditionalPlusButtonParam";
-
-ComposeboxConditionalPlusButtonVariant
-GetComposeboxConditionalPlusButtonVariant() {
-  return static_cast<ComposeboxConditionalPlusButtonVariant>(
-      base::GetFieldTrialParamByFeatureAsInt(
-          kComposeboxConditionalPlusButton,
-          kComposeboxConditionalPlusButtonParam,
-          static_cast<int>(ComposeboxConditionalPlusButtonVariant::kDefault)));
-}
-
-bool IsComposeboxConditionalPlusButtonEnabled() {
-  return base::FeatureList::IsEnabled(kComposeboxConditionalPlusButton);
-}
-
 bool IsComposeboxDriveOptionEnabled() {
   return base::FeatureList::IsEnabled(
       omnibox::kComposeboxDriveContextMenuOption);
-}
-
-BASE_FEATURE(kComposeboxAimRichAPCExtraction, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsComposeboxAimRichAPCExtractionEnabled() {
-  return base::FeatureList::IsEnabled(kComposeboxAimRichAPCExtraction);
 }
 
 BASE_FEATURE(kComposeboxConnectedAppsSetting,
@@ -96,4 +72,9 @@ BASE_FEATURE(kComposeboxConnectedAppsSetting,
 
 bool IsComposeboxConnectedAppsSettingEnabled() {
   return base::FeatureList::IsEnabled(kComposeboxConnectedAppsSetting);
+}
+
+bool IsDynamicAimFulfillmentEnabled(ComposeboxEntrypoint entrypoint) {
+  return entrypoint != ComposeboxEntrypoint::kCobrowse &&
+         base::FeatureList::IsEnabled(omnibox::kDynamicAimFulfillment);
 }

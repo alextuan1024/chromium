@@ -24,10 +24,12 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.Bitmap;
 
 import androidx.annotation.DrawableRes;
 
+import org.jni_zero.JniUniquePtr;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -43,24 +45,31 @@ import org.robolectric.shadow.api.Shadow;
 import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.RobolectricUtil;
 import org.chromium.chrome.browser.locale.LocaleManager;
 import org.chromium.chrome.browser.locale.LocaleManagerDelegate;
+import org.chromium.chrome.browser.omnibox.SearchEngineService.NativeSearchEngineServiceAndroid;
 import org.chromium.chrome.browser.omnibox.SearchEngineService.SearchEngineIconObserver;
 import org.chromium.chrome.browser.omnibox.SearchEngineService.SearchEngineNameObserver;
 import org.chromium.chrome.browser.omnibox.status.StatusProperties.StatusIconResource;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.search_engines.SearchEngineType;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
+import org.chromium.chrome.browser.search_engines.settings.SearchEngineIconUtils;
 import org.chromium.chrome.browser.ui.favicon.FaviconHelper;
 import org.chromium.chrome.browser.ui.favicon.FaviconHelper.FaviconImageCallback;
 import org.chromium.components.image_fetcher.ImageFetcher;
 import org.chromium.components.omnibox.OmniboxCapabilities;
 import org.chromium.components.omnibox.OmniboxFeatures;
 import org.chromium.components.search_engines.AiModeButtonUiConfig;
+import org.chromium.components.search_engines.SearchEngineAssets;
+import org.chromium.components.search_engines.SearchEngineAssets.SearchEngineIcon;
 import org.chromium.components.search_engines.StarterPackId;
 import org.chromium.components.search_engines.TemplateUrl;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.url.GURL;
+
+import java.io.ByteArrayOutputStream;
 
 /** Unit tests for {@link SearchEngineService}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -84,23 +93,32 @@ public class SearchEngineServiceUnitTest {
     @Mock private SearchEngineNameObserver mHintTextObserver;
     @Mock private SearchEngineIconObserver mEngineIconObserver;
     @Mock private SearchEngineService.Natives mSearchEngineServiceNatives;
+    @Mock private JniUniquePtr<NativeSearchEngineServiceAndroid> mNativeSearchEngineServiceAndroid;
+
     private Context mContext;
     private Bitmap mBitmap;
+    private SearchEngineAssets mSearchEngineAssets;
 
     @Before
     public void setUp() {
         mContext = ContextUtils.getApplicationContext();
         mBitmap = Shadow.newInstanceOf(Bitmap.class);
         shadowOf(mBitmap).appendDescription("test");
+        mSearchEngineAssets =
+                new SearchEngineAssets(
+                        SearchEngineIconUtils.createFaviconFetcher(mProfile, mFaviconHelper),
+                        /* useStarterPackVectorIcons= */ true);
 
         lenient().doReturn(true).when(mProfile).isNativeInitialized();
         SearchEngineServiceJni.setInstanceForTesting(mSearchEngineServiceNatives);
-        lenient().doReturn(1L).when(mSearchEngineServiceNatives).init(any(), any());
+        lenient()
+                .doReturn(mNativeSearchEngineServiceAndroid)
+                .when(mSearchEngineServiceNatives)
+                .init(any(), any());
         TemplateUrlServiceFactory.setInstanceForTesting(mTemplateUrlService);
         lenient().doReturn("keyword").when(mTemplateUrl).getKeyword();
         lenient().doReturn(TEMPLATE_URL).when(mTemplateUrl).getURL();
-        GURL faviconUrl = new GURL(LOGO_URL);
-        lenient().doReturn(faviconUrl).when(mTemplateUrl).getFaviconURL();
+        lenient().doReturn(new GURL(LOGO_URL)).when(mTemplateUrl).getFaviconURL();
         lenient()
                 .doReturn(mTemplateUrl)
                 .when(mTemplateUrlService)
@@ -110,10 +128,6 @@ public class SearchEngineServiceUnitTest {
                 .doReturn(SearchEngineType.SEARCH_ENGINE_OTHER)
                 .when(mTemplateUrlService)
                 .getSearchEngineTypeFromTemplateUrl(any());
-        lenient()
-                .doReturn(true)
-                .when(mFaviconHelper)
-                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
         lenient().doReturn(false).when(mLocaleManagerDelegate).needToCheckForSearchEnginePromo();
         LocaleManager.getInstance().setDelegateForTest(mLocaleManagerDelegate);
 
@@ -126,17 +140,18 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void testDefaultEnabledBehavior() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addSearchEngineNameObserver(mHintTextObserver);
 
         // Show DSE logo when using regular profile.
         doReturn(false).when(mProfile).isOffTheRecord();
-        searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        searchEngineService = new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertTrue(searchEngineService.shouldShowSearchEngineLogo());
 
         // Suppress DSE logo when using incognito profile.
         doReturn(true).when(mProfile).isOffTheRecord();
-        searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        searchEngineService = new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertFalse(searchEngineService.shouldShowSearchEngineLogo());
 
         // Verify observer notified.
@@ -145,14 +160,16 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
         clearInvocations(mEngineIconObserver);
 
         // SearchEngineService retrieves logo when it's first created, and whenever the DSE changes.
         verify(mFaviconHelper)
-                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
+                .getLocalFaviconImageForURL(
+                        eq(mProfile), eq(new GURL(LOGO_URL)), anyInt(), eq(true), any());
         mCallbackCaptor.getValue().onFaviconAvailable(mBitmap, new GURL(LOGO_URL));
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(isNotNull());
@@ -160,7 +177,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo_nullTemplateUrlService() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
@@ -168,7 +186,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo_searchEngineGoogle() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
         clearInvocations(mEngineIconObserver);
@@ -181,8 +200,9 @@ public class SearchEngineServiceUnitTest {
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(mStatusIconCaptor.capture());
         assertEquals(
-                mStatusIconCaptor.getValue(),
-                new StatusIconResource(R.drawable.ic_logo_googleg_20dp, 0));
+                new StatusIconResource(R.drawable.ic_logo_googleg_20dp, Resources.ID_NULL),
+                mStatusIconCaptor.getValue());
+        assertEquals(R.drawable.ic_logo_googleg_20dp, mStatusIconCaptor.getValue().getIconRes());
     }
 
     private void configureSearchEngine(String keyword, String shortName) {
@@ -202,7 +222,7 @@ public class SearchEngineServiceUnitTest {
             // Google to Google
             configureSearchEngine("google", "Google");
             var searchEngineService =
-                    new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+                    new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
             searchEngineService.addSearchEngineNameObserver(mHintTextObserver);
 
             // Verify observer notified.
@@ -223,7 +243,7 @@ public class SearchEngineServiceUnitTest {
             // Non-Google to same non-Google.
             configureSearchEngine("engine", "Some Engine");
             var searchEngineService =
-                    new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+                    new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
             searchEngineService.addSearchEngineNameObserver(mHintTextObserver);
             clearInvocations(mHintTextObserver);
 
@@ -241,7 +261,7 @@ public class SearchEngineServiceUnitTest {
             // Non-Google, unnamed engine
             configureSearchEngine("engine", "Some Engine");
             var searchEngineService =
-                    new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+                    new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
             searchEngineService.addSearchEngineNameObserver(mHintTextObserver);
             clearInvocations(mHintTextObserver);
 
@@ -259,7 +279,7 @@ public class SearchEngineServiceUnitTest {
             // Non-Google, unnamed engine
             configureSearchEngine("engine", "Some Engine");
             var searchEngineService =
-                    new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+                    new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
             searchEngineService.addSearchEngineNameObserver(mHintTextObserver);
             clearInvocations(mHintTextObserver);
 
@@ -276,13 +296,15 @@ public class SearchEngineServiceUnitTest {
     public void getSearchEngineLogo_faviconCached() {
         // Expect only one actual fetch, that happens independently from get request.
         // All get requests always supply cached value.
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
         clearInvocations(mEngineIconObserver);
 
         verify(mFaviconHelper)
-                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
+                .getLocalFaviconImageForURL(
+                        eq(mProfile), eq(new GURL(LOGO_URL)), anyInt(), eq(true), any());
         mCallbackCaptor.getValue().onFaviconAvailable(mBitmap, new GURL(LOGO_URL));
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(isNotNull());
@@ -290,7 +312,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo_nullUrl() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
 
         // Simulate DSE change - policy blocking searches
@@ -302,12 +325,12 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo_faviconHelperError() {
-        // Simulate FaviconFetcher failure on the next TemplateUrl change.
+        // Simulate FaviconHelper failure on the next TemplateUrl change.
         doReturn(false)
                 .when(mFaviconHelper)
-                .getLocalFaviconImageForURL(
-                        any(), any(), anyInt(), anyBoolean(), mCallbackCaptor.capture());
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
@@ -315,7 +338,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getSearchEngineLogo_returnedBitmapNull() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.addIconObserver(mEngineIconObserver);
 
         verify(mEngineIconObserver).onSearchEngineIconChanged(null);
@@ -323,7 +347,11 @@ public class SearchEngineServiceUnitTest {
 
         verify(mFaviconHelper)
                 .getLocalFaviconImageForURL(
-                        any(), any(), anyInt(), anyBoolean(), mCallbackCaptor.capture());
+                        eq(mProfile),
+                        eq(new GURL(LOGO_URL)),
+                        anyInt(),
+                        eq(true),
+                        mCallbackCaptor.capture());
         FaviconImageCallback faviconCallback = mCallbackCaptor.getValue();
         faviconCallback.onFaviconAvailable(null, new GURL(LOGO_URL));
 
@@ -333,7 +361,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void needToCheckForSearchEnginePromo_SecurityExceptionThrown() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         doThrow(SecurityException.class)
                 .when(mLocaleManagerDelegate)
                 .needToCheckForSearchEnginePromo();
@@ -347,7 +376,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void needToCheckForSearchEnginePromo_DeadObjectRuntimeExceptionThrown() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         doThrow(RuntimeException.class)
                 .when(mLocaleManagerDelegate)
                 .needToCheckForSearchEnginePromo();
@@ -361,7 +391,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void needToCheckForSearchEnginePromo_resultCached() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         doThrow(RuntimeException.class)
                 .when(mLocaleManagerDelegate)
                 .needToCheckForSearchEnginePromo();
@@ -386,7 +417,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void testIsDefaultSearchEngineGoogle() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
         assertTrue(searchEngineService.isDefaultSearchEngineGoogle());
@@ -415,9 +447,15 @@ public class SearchEngineServiceUnitTest {
         checkStarterPackFavicon(StarterPackId.TABS, R.drawable.switch_to_tab);
     }
 
+    @Test
+    public void testRetrieveFavicon_AiMode() {
+        checkStarterPackFavicon(StarterPackId.AI_MODE, R.drawable.search_spark);
+    }
+
     private void checkStarterPackFavicon(
             @StarterPackId int starterPackId, int expectedDrawableRes) {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         doReturn(starterPackId).when(mTemplateUrl).getStarterPackId();
 
         searchEngineService.retrieveFavicon(mTemplateUrl, mStarterPackCallback);
@@ -425,7 +463,9 @@ public class SearchEngineServiceUnitTest {
         verify(mStarterPackCallback).onResult(mStatusIconCaptor.capture());
         assertEquals(
                 new StatusIconResource(
-                        expectedDrawableRes, R.color.default_icon_color_accent1_tint_list),
+                        SearchEngineIcon.fromDrawableRes(
+                                expectedDrawableRes, /* isMonochrome= */ true),
+                        R.color.default_icon_color_accent1_tint_list),
                 mStatusIconCaptor.getValue());
     }
 
@@ -434,7 +474,8 @@ public class SearchEngineServiceUnitTest {
         OmniboxCapabilities.setIsDesktopPlatformForTesting(true);
         configureSearchEngine("google", "Google");
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         assertEquals("Ask Google", searchEngineService.getNtpHintText(mContext));
     }
@@ -444,7 +485,8 @@ public class SearchEngineServiceUnitTest {
         OmniboxCapabilities.setIsDesktopPlatformForTesting(false);
         configureSearchEngine("google", "Google");
         OmniboxFeatures.sUseAskHintForNtp.setForTesting(false);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         assertEquals("Search Google or type URL", searchEngineService.getNtpHintText(mContext));
     }
@@ -455,7 +497,8 @@ public class SearchEngineServiceUnitTest {
         configureSearchEngine("google", "Google");
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
         OmniboxFeatures.sUseAskHintForNtp.setForTesting(true);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         assertEquals("Ask Google or type URL", searchEngineService.getNtpHintText(mContext));
     }
@@ -463,7 +506,8 @@ public class SearchEngineServiceUnitTest {
     @Test
     public void testGetNtpHintText_UseEmptyHint() {
         configureSearchEngine("engine", "");
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         assertEquals("Search or type URL", searchEngineService.getNtpHintText(mContext));
     }
@@ -473,7 +517,8 @@ public class SearchEngineServiceUnitTest {
         OmniboxCapabilities.setIsDesktopPlatformForTesting(false);
         configureSearchEngine("google", "Google");
         OmniboxFeatures.sUseAskHintForNtp.setForTesting(false);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertEquals(
                 R.string.omnibox_empty_hint_with_dse_name,
                 searchEngineService.getOmniboxHintStringRes());
@@ -485,7 +530,8 @@ public class SearchEngineServiceUnitTest {
         configureSearchEngine("google", "Google");
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
         OmniboxFeatures.sUseAskHintForNtp.setForTesting(true);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertEquals(
                 R.string.omnibox_empty_ask_hint_with_dse_name,
                 searchEngineService.getOmniboxHintStringRes());
@@ -496,7 +542,8 @@ public class SearchEngineServiceUnitTest {
         OmniboxCapabilities.setIsDesktopPlatformForTesting(true);
         configureSearchEngine("google", "Google");
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertEquals(
                 R.string.omnibox_empty_ask_hint_with_dse_name,
                 searchEngineService.getOmniboxHintStringRes());
@@ -506,7 +553,8 @@ public class SearchEngineServiceUnitTest {
     public void testGetOmniboxHintStringRes_NonGoogle() {
         configureSearchEngine("yahoo", "Yahoo");
         OmniboxFeatures.sUseAskHintForNtp.setForTesting(true);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertEquals(
                 R.string.omnibox_empty_hint_with_dse_name,
                 searchEngineService.getOmniboxHintStringRes());
@@ -526,7 +574,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void getAiModeButtonUiConfigSupplier_initialState() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
 
         assertNull(searchEngineService.getAiModeButtonUiConfigSupplier().get());
         assertEquals(
@@ -537,7 +586,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void onAiModeButtonUiConfigChanged_updatesSupplier() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         assertNull(searchEngineService.getAiModeButtonUiConfigSupplier().get());
 
         doReturn(true).when(mTemplateUrlService).isDefaultSearchEngineGoogle();
@@ -555,7 +605,8 @@ public class SearchEngineServiceUnitTest {
     @Test
     public void onAiModeButtonUiConfigChanged_retrievesFaviconAndIgnoresDuplicateConfig() {
         OmniboxCapabilities.setIsDesktopPlatformForTesting(false);
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         var faviconUrl = new GURL(LOGO_URL);
         var config = createTestAiModeButtonUiConfig(faviconUrl);
 
@@ -593,7 +644,8 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void onAiModeButtonUiConfigChanged_keepsLoupeOnNullBitmapAndResetsWhenReplaced() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.onAiModeButtonUiConfigChanged(
                 createTestAiModeButtonUiConfig(new GURL(LOGO_URL)));
         verify(mImageFetcher).fetchImage(any(), mImageFetcherCallbackCaptor.capture());
@@ -633,10 +685,12 @@ public class SearchEngineServiceUnitTest {
 
     @Test
     public void destroy_destroysNativePeer() {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.destroy();
 
-        verify(mSearchEngineServiceNatives).destroy(1L);
+        verify(mNativeSearchEngineServiceAndroid).destroy();
+        verify(mFaviconHelper).destroy();
         verify(mImageFetcher).destroy();
     }
 
@@ -649,7 +703,8 @@ public class SearchEngineServiceUnitTest {
      */
     private void testIgnoresIconOfReplacedConfigImpl(
             boolean isReplacementGoogle, @DrawableRes int expectedIconRes) {
-        var searchEngineService = new SearchEngineService(mProfile, mFaviconHelper, mImageFetcher);
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
         searchEngineService.onAiModeButtonUiConfigChanged(
                 createTestAiModeButtonUiConfig(new GURL(LOGO_URL)));
         verify(mImageFetcher).fetchImage(any(), mImageFetcherCallbackCaptor.capture());
@@ -666,5 +721,92 @@ public class SearchEngineServiceUnitTest {
         assertEquals(
                 new StatusIconResource(expectedIconRes, 0),
                 searchEngineService.getAiModeButtonIconSupplier().get());
+    }
+
+    @Test
+    public void onTemplateUrlServiceChanged_unchangedDseSkipsFaviconRetrieval() {
+        SearchEngineAssets.setIsChromeBrandedForTesting(true);
+        doReturn(createTestPngBytes()).when(mTemplateUrl).getBuiltInSearchEngineIconPngBytes();
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
+        RobolectricUtil.runAllBackgroundAndUi();
+        searchEngineService.addIconObserver(mEngineIconObserver);
+        clearInvocations(mTemplateUrl, mFaviconHelper, mEngineIconObserver);
+
+        searchEngineService.onTemplateURLServiceChanged();
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        verify(mTemplateUrl, never()).getBuiltInSearchEngineIconPngBytes();
+        verify(mFaviconHelper, never())
+                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
+        verify(mEngineIconObserver, never()).onSearchEngineIconChanged(any());
+    }
+
+    @Test
+    public void retrieveFavicon_brandedBuiltInIconDecodedOffUiThreadAndCached() {
+        SearchEngineAssets.setIsChromeBrandedForTesting(true);
+        doReturn(createTestPngBytes()).when(mTemplateUrl).getBuiltInSearchEngineIconPngBytes();
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
+        searchEngineService.addIconObserver(mEngineIconObserver);
+        verify(mEngineIconObserver).onSearchEngineIconChanged(null);
+
+        RobolectricUtil.runAllBackgroundAndUi();
+        verify(mEngineIconObserver).onSearchEngineIconChanged(isNotNull());
+
+        clearInvocations(mTemplateUrl);
+        searchEngineService.retrieveFavicon(mTemplateUrl, mStarterPackCallback);
+        verify(mTemplateUrl, never()).getBuiltInSearchEngineIconPngBytes();
+        verify(mStarterPackCallback).onResult(isNotNull());
+    }
+
+    @Test
+    public void onTemplateUrlServiceChanged_discardsStaleAsyncBrandedIcon() {
+        SearchEngineAssets.setIsChromeBrandedForTesting(true);
+        doReturn(createTestPngBytes()).when(mTemplateUrl).getBuiltInSearchEngineIconPngBytes();
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
+        searchEngineService.addIconObserver(mEngineIconObserver);
+        clearInvocations(mEngineIconObserver);
+
+        configureSearchEngine("google", "Google");
+        doReturn(null).when(mTemplateUrl).getBuiltInSearchEngineIconPngBytes();
+        searchEngineService.onTemplateURLServiceChanged();
+        verify(mEngineIconObserver)
+                .onSearchEngineIconChanged(
+                        new StatusIconResource(R.drawable.ic_logo_googleg_20dp, Resources.ID_NULL));
+
+        clearInvocations(mEngineIconObserver);
+        RobolectricUtil.runAllBackgroundAndUi();
+        verify(mEngineIconObserver, never()).onSearchEngineIconChanged(any());
+    }
+
+    @Test
+    public void onTemplateUrlServiceChanged_retriesWhenFaviconMissing() {
+        var searchEngineService =
+                new SearchEngineService(mProfile, mSearchEngineAssets, mImageFetcher);
+        verify(mFaviconHelper)
+                .getLocalFaviconImageForURL(
+                        eq(mProfile), eq(new GURL(LOGO_URL)), anyInt(), eq(true), any());
+        mCallbackCaptor.getValue().onFaviconAvailable(null, new GURL(LOGO_URL));
+
+        clearInvocations(mFaviconHelper);
+        searchEngineService.onTemplateURLServiceChanged();
+        verify(mFaviconHelper)
+                .getLocalFaviconImageForURL(
+                        eq(mProfile), eq(new GURL(LOGO_URL)), anyInt(), eq(true), any());
+        mCallbackCaptor.getValue().onFaviconAvailable(mBitmap, new GURL(LOGO_URL));
+
+        clearInvocations(mFaviconHelper);
+        searchEngineService.onTemplateURLServiceChanged();
+        verify(mFaviconHelper, never())
+                .getLocalFaviconImageForURL(any(), any(), anyInt(), anyBoolean(), any());
+    }
+
+    private static byte[] createTestPngBytes() {
+        Bitmap bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+        return out.toByteArray();
     }
 }

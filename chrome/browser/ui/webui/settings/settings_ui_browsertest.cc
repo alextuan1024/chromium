@@ -8,6 +8,7 @@
 
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/with_feature_override.h"
 #include "build/build_config.h"
 #include "chrome/browser/glic/glic_enums.h"
 #include "chrome/browser/glic/glic_pref_names.h"
@@ -25,6 +26,7 @@
 #include "chrome/browser/ui/webui/settings/search/mojom/settings_search.mojom.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/url_constants.h"
+#include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
@@ -33,7 +35,6 @@
 #include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/prefs/pref_service.h"
 #include "components/sync/base/command_line_switches.h"
-#include "components/sync/base/features.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "content/public/browser/web_ui_controller.h"
@@ -46,7 +47,7 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "url/gurl.h"
 
-typedef InProcessBrowserTest SettingsUITest;
+using SettingsUITest = InProcessBrowserTest;
 
 using ::testing::_;
 using ui_test_utils::NavigateToURL;
@@ -91,31 +92,27 @@ IN_PROC_BROWSER_TEST_F(SettingsUITest, TriggerHappinessTrackingSurveys) {
 // Test fixture for testing the kDisableSync flag.
 class SettingsUITestDisableSync : public SettingsUITest {
  public:
-  SettingsUITestDisableSync() {
-    std::vector<base::test::FeatureRef> enabled_features;
-#if !BUILDFLAG(IS_CHROMEOS)
-    enabled_features.push_back(syncer::kUnoPhase2FollowUp);
-#endif
-    scoped_feature_list_.InitWithFeatures(enabled_features,
-                                          /*disabled_features=*/{});
-  }
-
   void SetUp() override {
     // Append the switch *before* the profile is built.
     base::CommandLine::ForCurrentProcess()->AppendSwitch(syncer::kDisableSync);
     SettingsUITest::SetUp();
   }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-// Regression test for crbug.com/484893496.
-// This mainly intends to check that `CreateBatchUploadPromoHandler()` does not
-// crash when the sync service is null.
+// Regression test for crbug.com/484893496 and crbug.com/578427565.
+// Checks that opening Settings when SyncService is null does not crash or log
+// console errors (e.g. from an unbound BatchUploadPromoHandler Mojo pipe).
 IN_PROC_BROWSER_TEST_F(
     SettingsUITestDisableSync,
     CreateBatchUploadPromoHandlerWithoutSyncServiceDoesNotCrash) {
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content::WebContentsConsoleObserver console_observer(web_contents);
+  console_observer.SetFilter(base::BindRepeating(
+      [](const content::WebContentsConsoleObserver::Message& message) {
+        return message.log_level == blink::mojom::ConsoleMessageLevel::kError;
+      }));
+
   ASSERT_TRUE(
       NavigateToURL(browser(), GURL(base::StrCat({chrome::kChromeUISettingsURL,
                                                   chrome::kPeopleSubPage}))));
@@ -125,16 +122,37 @@ IN_PROC_BROWSER_TEST_F(
 
   // Wait for sync controls to load which would initialize the batch upload
   // service if the sync service was not null.
+  ASSERT_TRUE(content::ExecJs(web_contents,
+                              R"((async () => {
+                           await customElements.whenDefined(
+                               'settings-sync-controls');
+                           await new Promise(r => setTimeout(r, 0));
+                         })())"));
+
+  EXPECT_FALSE(
+      content::EvalJs(
+          web_contents,
+          "import('chrome://resources/js/load_time_data.js').then(m => "
+          "m.loadTimeData.getBoolean('showBatchUploadPromo'))")
+          .ExtractBool());
+
+  // Also navigate to the account subpage where the batch upload promo is
+  // initialized, and verify no console errors or service creation occur.
   ASSERT_TRUE(
-      content::ExecJs(browser()->GetTabStripModel()->GetActiveWebContents(),
-                      R"((() => {
-                           return customElements.whenDefined(
-                              'settings-sync-controls');
+      NavigateToURL(browser(), GURL(base::StrCat({chrome::kChromeUISettingsURL,
+                                                  chrome::kAccountSubPage}))));
+  ASSERT_TRUE(content::ExecJs(web_contents,
+                              R"((async () => {
+                           await customElements.whenDefined(
+                               'settings-sync-controls');
+                           await new Promise(r => setTimeout(r, 0));
                          })())"));
 
   EXPECT_EQ(nullptr,
             BatchUploadServiceFactory::GetForProfile(browser()->GetProfile(),
                                                      /*create=*/false));
+  EXPECT_TRUE(console_observer.messages().empty())
+      << "Unexpected console error: " << console_observer.GetMessageAt(0);
 }
 
 IN_PROC_BROWSER_TEST_F(SettingsUITest, GoogleSearchAiModeWorkspaceUrl) {
@@ -544,3 +562,36 @@ IN_PROC_BROWSER_TEST_F(SettingsUISearchTest, OneHandlerPerFactoryConnection) {
   EXPECT_EQ("CreateSettingsSearchHandler called more than once.",
             bad_message_observer.WaitForBadMessage());
 }
+
+class SettingsUIAgentsTest : public base::test::WithFeatureOverride,
+                             public SettingsUITest {
+ public:
+  SettingsUIAgentsTest() : base::test::WithFeatureOverride(features::kAgents) {}
+};
+
+IN_PROC_BROWSER_TEST_P(SettingsUIAgentsTest, ShowAgentsSettingsGating) {
+  ASSERT_TRUE(NavigateToURL(browser(), GURL(chrome::kChromeUISettingsURL)));
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  EXPECT_EQ(IsParamFeatureEnabled(),
+            content::EvalJs(
+                web_contents,
+                "import('chrome://resources/js/load_time_data.js').then(m => "
+                "m.loadTimeData.getBoolean('showAgentsSettings'))")
+                .ExtractBool());
+
+#if !BUILDFLAG(IS_CHROMEOS)
+  BrowserWindowInterface* guest_browser = CreateGuestBrowser();
+  ASSERT_TRUE(NavigateToURL(guest_browser, GURL(chrome::kChromeUISettingsURL)));
+  content::WebContents* guest_web_contents =
+      guest_browser->GetTabStripModel()->GetActiveWebContents();
+  EXPECT_FALSE(
+      content::EvalJs(
+          guest_web_contents,
+          "import('chrome://resources/js/load_time_data.js').then(m => "
+          "m.loadTimeData.getBoolean('showAgentsSettings'))")
+          .ExtractBool());
+#endif  // !BUILDFLAG(IS_CHROMEOS)
+}
+
+INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(SettingsUIAgentsTest);

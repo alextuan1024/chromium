@@ -34,8 +34,11 @@ class CORE_EXPORT StyleTraversalRoot {
  public:
   // Update the common ancestor root when dirty_node is marked dirty. The
   // common_ancestor is the closest ancestor of dirty_node which was already
-  // marked as having dirty children.
-  void Update(ContainerNode* common_ancestor, Node* dirty_node);
+  // marked as having dirty children. If fallback_root is provided, fall back to
+  // it instead of the document when a common root cannot be narrowed further.
+  void Update(ContainerNode* common_ancestor,
+              Node* dirty_node,
+              Node* fallback_root = nullptr);
 
   // Update the root node if the current has been removed from the tree.
   // The 'tree' here may refer to the flat tree if marking ancestors happen in
@@ -57,10 +60,10 @@ class CORE_EXPORT StyleTraversalRoot {
   // Return the parent node for type of traversal for which the implementation
   // is a root.
   virtual ContainerNode* Parent(const Node&) const = 0;
-
-  // Return true if the given node is marked dirty or child-dirty.
-  virtual bool IsChildDirty(const Node&) const = 0;
 #endif  // DCHECK_IS_ON()
+
+  // Return true if the given node is marked child-dirty.
+  virtual bool IsChildDirty(const Node&) const = 0;
 
   // Return true if the given node is dirty.
   virtual bool IsDirty(const Node&) const = 0;
@@ -72,6 +75,7 @@ class CORE_EXPORT StyleTraversalRoot {
 
 #if DCHECK_IS_ON()
   bool IsModifyingFlatTree() const;
+  bool IsInclusiveDescendantOf(const Node& node, const Node& ancestor) const;
 #endif
 
   void AssertRootNodeInvariants() {

@@ -16,6 +16,10 @@
 #include "components/android_autofill/browser/android_autofill_provider_bridge.h"
 #include "components/autofill/core/common/mojom/autofill_types.mojom.h"
 
+namespace gfx {
+class RectF;
+}
+
 namespace autofill {
 
 class AndroidAutofillProviderBridgeImpl : public AndroidAutofillProviderBridge {
@@ -33,12 +37,12 @@ class AndroidAutofillProviderBridgeImpl : public AndroidAutofillProviderBridge {
                             bool has_server_predictions) override;
   void OnServerPredictionsAvailable() override;
   void ShowDatalistPopup(base::span<const SelectOption> options,
+                         const gfx::RectF& bounds,
                          bool is_rtl) override;
   void HideDatalistPopup() override;
   void OnFocusChanged(const std::optional<FieldInfo>& field) override;
   void OnFormFieldDidChange(const FieldInfo& field) override;
   void OnFormFieldVisibilitiesDidChange(base::span<const int> indices) override;
-  void OnTextFieldDidScroll(const FieldInfo& field) override;
   void OnFormSubmitted(mojom::SubmissionSource submission_source) override;
   void OnDidAutofillForm() override;
   void CancelSession() override;
@@ -88,6 +92,9 @@ class AndroidAutofillProviderBridgeImpl : public AndroidAutofillProviderBridge {
 
   // Informs the `Delegate` that the user explicitly requested passkeys options.
   void OnTriggerPasskeyRequest(JNIEnv* env);
+
+  // Informs the `Delegate` that the context switch ended the session.
+  void OnSessionEndedByContextSwitch(JNIEnv* env);
 
  private:
   // The delegate of the bridge.

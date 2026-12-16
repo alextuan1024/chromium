@@ -33,6 +33,10 @@ class COMPONENT_EXPORT(PLATFORM_WINDOW) WaylandExtension {
   // `WaylandWindow` for more details.
   virtual void SetLatchImmediately(bool latch_immediately) = 0;
 
+  // Transfers subsurface activation to or from this window within an already
+  // OS-active toplevel hierarchy without requesting compositor activation.
+  virtual void ActivateWithinToplevel() = 0;
+
  protected:
   virtual ~WaylandExtension();
 
@@ -58,6 +62,10 @@ class COMPONENT_EXPORT(PLATFORM_WINDOW) WaylandToplevelExtension {
   // Whether or not the underlying platform supports native pointer locking.
   virtual bool SupportsPointerLock() = 0;
   virtual void LockPointer(bool enabled) = 0;
+
+  // Enables or disables unadjusted (unaccelerated) relative pointer movement.
+  // Should only be called when `SupportsPointerLock()` returns true.
+  virtual void SetUseUnadjustedMovement(bool enabled) = 0;
 
   // Associates a dbus appmenu that has the specified service name and the
   // object path with this toplevel. The dbus appmenu implements the

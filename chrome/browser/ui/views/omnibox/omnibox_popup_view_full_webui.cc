@@ -8,14 +8,20 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/auto_reset.h"
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/notreached.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/location_bar/location_bar.h"
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_edit_model.h"
+#include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/omnibox/omnibox_popup_state_manager.h"
 #include "chrome/browser/ui/omnibox/omnibox_tab_helper.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
@@ -23,6 +29,7 @@
 #include "chrome/browser/ui/views/omnibox/omnibox_full_popup_webui_content.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_host.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.h"
+#include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_base_content.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
 #include "chrome/browser/ui/views/tab_contents/chrome_web_contents_view_focus_helper.h"
 #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_handler.h"
@@ -38,6 +45,11 @@
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "ui/views/controls/menu/menu_controller.h"
+#include "ui/views/widget/widget.h"
+#endif  // BUILDFLAG(IS_LINUX)
 
 namespace {
 
@@ -88,16 +100,28 @@ void OmniboxPopupViewFullWebUI::UpdatePopupAppearance() {
 }
 
 // static
+void OmniboxPopupViewFullWebUI::AcceptDraftForBlur(
+    OmniboxEditModel& edit_model) {
+  // Blurring closes the dropdown, so keep the selected match as the user's
+  // draft.
+  if (edit_model.user_input_in_progress() && edit_model.has_temporary_text()) {
+    edit_model.AcceptTemporaryTextAsUserText();
+  }
+  // Keep the inline autocompletion as part of the draft. The WebUI and
+  // the native view are re-synced from `user_text()` (e.g. when focus is
+  // restored on window reactivation, or the popup closes), which would
+  // otherwise drop it.
+  edit_model.AcceptInlineAutocompletionAsUserText();
+}
+
+// static
 void OmniboxPopupViewFullWebUI::BlurOmnibox(
     OmniboxController& controller,
+    bool is_window_active,
+    bool should_keep_popup_open,
     base::FunctionRef<void()> move_focus) {
   OmniboxEditModel* edit_model = controller.edit_model();
-  // Blurring closes the dropdown, so keep the selected match as the user's
-  // draft, as `OmniboxController::OnResultChanged()` does in Views.
-  if (edit_model->user_input_in_progress() &&
-      edit_model->has_temporary_text()) {
-    edit_model->AcceptTemporaryTextAsUserText();
-  }
+  AcceptDraftForBlur(*edit_model);
 
   // Blur the popup view before reverting, so that it saves the selection the
   // user had, like `OmniboxViewViews::OnBlur()`.
@@ -105,22 +129,58 @@ void OmniboxPopupViewFullWebUI::BlurOmnibox(
     popup_view->OnBlur();
   }
 
-  edit_model->RevertUneditedText();
+  // Only revert unedited text when focus moves within the window, so that
+  // switching to another window and back doesn't change the omnibox (e.g. a
+  // typed prefix of the page's URL that was inline autocompleted to it).
+  if (is_window_active) {
+    edit_model->RevertUneditedText();
+  }
 
   move_focus();
   edit_model->OnKillFocus();
 
-  // Close the popup unless the user has an uncommitted draft. Keyword mode
-  // counts as a draft even if the user text is empty.
+  // Close the popup unless the host keeps it open or the user has an
+  // uncommitted draft. Keyword mode counts as a draft even if the user text is
+  // empty.
   // NOTE: Query values directly from edit model, as they are not guaranteed to
   // remain consistent after calling `Revert()` or `OnKillFocus()`.
-  if (!edit_model->HasDraft()) {
+  if (!should_keep_popup_open && !edit_model->HasDraft()) {
     if (controller.popup_state_manager()->popup_state() ==
         OmniboxPopupState::kFull) {
       controller.popup_state_manager()->SetPopupState(OmniboxPopupState::kNone);
     }
   }
 }
+
+#if BUILDFLAG(IS_LINUX)
+// static
+bool OmniboxPopupViewFullWebUI::ShouldDeferBlurForBrowserPaintAsActive(
+    const OmniboxController& controller,
+    const views::Widget* browser_widget) {
+  // Leave a deactivation while a Views menu runs as is: e.g. the popup widget
+  // can't take focus back then (see
+  // `OmniboxPopupFullPresenter::ShouldReceiveFocus()`).
+  return browser_widget && browser_widget->ShouldPaintAsActive() &&
+         !browser_widget->IsTreeActive() &&
+         !views::MenuController::GetActiveInstance() &&
+         controller.popup_state_manager()->popup_state() ==
+             OmniboxPopupState::kFull &&
+         controller.edit_model()->has_focus();
+}
+
+// static
+std::vector<base::CallbackListSubscription>
+OmniboxPopupViewFullWebUI::RegisterDeferredBlurCallbacks(
+    views::Widget& browser_widget,
+    const base::RepeatingClosure& callback) {
+  std::vector<base::CallbackListSubscription> subscriptions;
+  subscriptions.push_back(
+      browser_widget.RegisterPaintAsActiveChangedCallback(callback));
+  subscriptions.push_back(
+      browser_widget.RegisterTreeActiveChangedCallback(callback));
+  return subscriptions;
+}
+#endif  // BUILDFLAG(IS_LINUX)
 
 void OmniboxPopupViewFullWebUI::SyncNativeStateToWebUI(bool query_zps,
                                                        bool show_full_url) {
@@ -296,14 +356,12 @@ void OmniboxPopupViewFullWebUI::SaveStateToTab(content::WebContents* tab) {
                                    edit_model->user_text().empty() &&
                                    !edit_model->is_keyword_selected();
 
-  const OmniboxEditModel::State default_state =
+  scoped_refptr<OmniboxEditModel::State> state =
       edit_model->GetStateForTabSwitch();
-  std::unique_ptr<OmniboxEditModel::State> state;
 
   const OmniboxFocusState target_focus_state =
       logically_focused ? OMNIBOX_FOCUS_VISIBLE : OMNIBOX_FOCUS_NONE;
 
-  state = std::make_unique<OmniboxEditModel::State>(default_state);
   state->focus_state = target_focus_state;
 
   if (was_cleared_by_user) {
@@ -319,9 +377,10 @@ void OmniboxPopupViewFullWebUI::SaveStateToTab(content::WebContents* tab) {
     state->user_input_in_progress = false;
   }
 
-  tab->SetUserData(OmniboxTabHelper::kOmniboxStateKey,
-                   std::make_unique<OmniboxState>(
-                       *state, selection, saved_selection, show_full_url));
+  tab->SetUserData(
+      OmniboxTabHelper::kOmniboxStateKey,
+      std::make_unique<OmniboxState>(std::move(state), selection,
+                                     saved_selection, show_full_url));
 }
 
 void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
@@ -336,13 +395,24 @@ void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
   // waiting for the WebUI's `stopAutocomplete` IPC.
   controller()->StopAutocomplete(/*clear_result=*/true);
 
-  auto* state = static_cast<OmniboxState*>(
+  // Retain `model_state` by `scoped_refptr` and snapshot the POD fields up
+  // front, as observer notifications during `RestoreState()` or focus updates
+  // may re-entrantly replace or destroy the tab's saved `OmniboxState`.
+  const auto* raw_state = static_cast<OmniboxState*>(
       contents->GetUserData(OmniboxTabHelper::kOmniboxStateKey));
+  const scoped_refptr<const OmniboxEditModel::State> model_state =
+      raw_state ? raw_state->model_state : nullptr;
+  const gfx::Range saved_selection =
+      raw_state ? raw_state->selection : gfx::Range();
+  const gfx::Range saved_selection_for_focus_change =
+      raw_state ? raw_state->saved_selection_for_focus_change
+                : gfx::Range::InvalidRange();
+  const bool saved_show_full_url = raw_state ? raw_state->show_full_url : false;
   bool should_focus_popup = false;
   // `user_input_in_progress` is true only if there's non-empty input in
   // progress.
   bool non_empty_user_input_in_progress =
-      state ? state->model_state.user_input_in_progress : false;
+      model_state ? model_state->user_input_in_progress : false;
 
   const bool is_first_tab_changed = !has_completed_first_tab_changed_;
   has_completed_first_tab_changed_ = true;
@@ -354,27 +424,25 @@ void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
 
   // Restore the selection saved when the tab's omnibox was blurred, like
   // `OmniboxViewViews::OnTabChanged()`.
-  saved_selection_for_focus_change_ =
-      state ? state->saved_selection_for_focus_change
-            : gfx::Range::InvalidRange();
+  saved_selection_for_focus_change_ = saved_selection_for_focus_change;
   saved_show_full_url_for_focus_change_ =
-      saved_selection_for_focus_change_.IsValid() && state->show_full_url;
+      saved_selection_for_focus_change_.IsValid() && saved_show_full_url;
   // `OmniboxViewViews::OnTabChanged()` also applies the tab's selection to the
   // view. If the WebUI can't be sent it yet (e.g. in a new window whose WebUI
   // is still loading), hold onto it so the first sync once the WebUI is ready
   // applies it rather than selecting all.
-  if (state && !IsPopupHandlerReady() &&
+  if (model_state && !IsPopupHandlerReady() &&
       !saved_selection_for_focus_change_.IsValid()) {
-    saved_selection_for_focus_change_ = state->selection;
-    saved_show_full_url_for_focus_change_ = state->show_full_url;
+    saved_selection_for_focus_change_ = saved_selection;
+    saved_show_full_url_for_focus_change_ = saved_show_full_url;
   }
 
-  if (state) {
+  if (model_state) {
     // Restore the saved state for the tab, and only focus the popup if the
     // omnibox was logically focused when the user switched tabs.
-    controller()->edit_model()->RestoreState(&state->model_state);
+    controller()->edit_model()->RestoreState(model_state);
     should_focus_popup =
-        can_show_popup && state->model_state.focus_state != OMNIBOX_FOCUS_NONE;
+        can_show_popup && model_state->focus_state != OMNIBOX_FOCUS_NONE;
   } else {
     // No saved state. Revert the edit model and check if the tab should focus
     // the location bar by default (e.g., New Tab Page).
@@ -389,12 +457,19 @@ void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
   //   it even should.
   //
   // The popup must be visible (`OmniboxPopupState::kFull`) if there is an
-  // active draft or if the omnibox should have visible focus, and the popup is
-  // initialized and ready. Otherwise, keep it closed. If the native omnibox has
-  // focus while the WebUI loads (e.g. on a new NTP),
-  // `LocationBarView::OnFullWebUiOmniboxReady()` opens it once ready.
+  // active draft or if the omnibox should have visible focus. When
+  // `on_ready_callback_` is set (e.g. `LocationBarView`), defer opening until
+  // the handler connects so the native omnibox keeps focus and hands off in
+  // `LocationBarView::OnFullWebUiOmniboxReady()`. Without a ready callback
+  // (e.g. `WebUILocationBar`, which has no editable native omnibox), open the
+  // popup directly while the WebUI loads, matching
+  // `WebUILocationBar::HandleFocusRequestForFullPopup()`, but only in an active
+  // window (not one that is still hidden at startup, or minimized).
+  const bool can_open_popup =
+      IsPopupHandlerReady() ||
+      (!on_ready_callback_ && popup_host()->IsBrowserOrPopupActive());
   const OmniboxPopupState target_popup_state =
-      IsPopupHandlerReady() && can_show_popup &&
+      can_open_popup && can_show_popup &&
               (non_empty_user_input_in_progress || should_focus_popup)
           ? OmniboxPopupState::kFull
           : OmniboxPopupState::kNone;
@@ -466,26 +541,27 @@ void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
   // Push the restored state to the WebUI handler so it can render the
   // correct text and selection range for the newly selected tab.
   if (auto* popup_handler = GetPopupHandler()) {
-    std::u16string user_text = state ? state->model_state.user_text : u"";
     std::u16string permanent_display_text =
         controller()->edit_model()->GetPermanentDisplayText();
-    std::u16string text =
-        non_empty_user_input_in_progress ? user_text : permanent_display_text;
+    const std::u16string& text = non_empty_user_input_in_progress
+                                     ? model_state->user_text
+                                     : permanent_display_text;
     // Only show the unelided URL while focused.
-    bool show_full_url = state && should_focus_popup && state->show_full_url;
+    bool show_full_url =
+        model_state && should_focus_popup && saved_show_full_url;
     const std::u16string full_url =
         controller()->client()->GetFormattedFullURL();
     gfx::Range selection =
-        state ? state->selection : gfx::Range(0, text.length());
+        model_state ? saved_selection : gfx::Range(0, text.length());
     searchbox::mojom::InputKeywordModelPtr keyword_model;
-    if (state) {
+    if (model_state) {
       keyword_model = CreateInputKeywordModel(
-          state->model_state.keyword_state, state->model_state.keyword,
-          state->model_state.keyword_placeholder,
+          model_state->keyword_state, model_state->keyword,
+          model_state->keyword_placeholder,
           controller()->client()->GetTemplateURLService());
     }
-    const bool is_tab_switch =
-        !is_first_tab_changed && (state != nullptr || !should_focus_popup);
+    const bool is_tab_switch = !is_first_tab_changed &&
+                               (model_state != nullptr || !should_focus_popup);
     popup_handler->SetInputState(
         base::UTF16ToUTF8(text), selection, non_empty_user_input_in_progress,
         base::UTF16ToUTF8(full_url), should_focus_popup,
@@ -498,8 +574,9 @@ void OmniboxPopupViewFullWebUI::OnTabChanged(content::WebContents* contents) {
 }
 
 void OmniboxPopupViewFullWebUI::ReshowPopup() {
-  // Only a draft reopens the popup, as only a draft keeps it open when the
-  // omnibox is blurred (see `BlurOmnibox()`).
+  // Only a draft reopens the popup. Without one, a blurred omnibox needs no
+  // popup: `should_keep_popup_open` only avoids closing one that is open
+  // (see `BlurOmnibox()`).
   if (controller()->popup_state_manager()->popup_state() !=
           OmniboxPopupState::kNone ||
       !IsPopupHandlerReady() || !controller()->edit_model()->HasDraft()) {
@@ -614,6 +691,43 @@ void OmniboxPopupViewFullWebUI::ClearSavedSelectionForFocusChange() {
   saved_show_full_url_for_focus_change_ = false;
 }
 
+bool OmniboxPopupViewFullWebUI::HandleCutCopyPasteCommand(int command_id) {
+  if (!IsPopupHandlerReady() || !controller()->edit_model()->has_focus()) {
+    return false;
+  }
+  // Drop the command if the user has left this window.
+  OmniboxPopupHost* host = popup_host();
+  if (!host || !host->IsBrowserOrPopupActive()) {
+    return false;
+  }
+  // The omnibox hosted in the location bar is reached through the browser
+  // window's focus.
+  // TODO(crbug.com/593492701): Remove this method once the omnibox is always
+  // hosted in the location bar.
+  if (omnibox::ShouldHostUnboundedOmniboxInLocationBar()) {
+    return false;
+  }
+  OmniboxPopupWebUIBaseContent* content = host->GetWebUIContent();
+  content::WebContents* web_contents =
+      content ? content->GetWrappedWebContents() : nullptr;
+  if (!web_contents) {
+    return false;
+  }
+  switch (command_id) {
+    case IDC_CUT:
+      web_contents->Cut();
+      return true;
+    case IDC_COPY:
+      web_contents->Copy();
+      return true;
+    case IDC_PASTE:
+      web_contents->Paste();
+      return true;
+    default:
+      NOTREACHED();
+  }
+}
+
 bool OmniboxPopupViewFullWebUI::RequestWebUIContextMenu(
     const gfx::Point& screen_point,
     ui::mojom::MenuSourceType source_type) {
@@ -655,6 +769,13 @@ void OmniboxPopupViewFullWebUI::SetIsReverting(bool reverting) {
   is_reverting_ = reverting;
 }
 
+void OmniboxPopupViewFullWebUI::UpdateAimButtonVisibility() {
+  if (auto* webui_content = popup_host()->GetWebUIContent()) {
+    static_cast<OmniboxFullPopupWebUIContent*>(webui_content)
+        ->UpdateAimButtonVisibility();
+  }
+}
+
 // TODO(crbug.com/582852137): Handle ChromeOS in
 // `OnFullscreenTransitionStarting` too, instead of in
 // `BrowserView::PrepareFullscreen()` (crrev.com/c/8717429).
@@ -681,17 +802,24 @@ void OmniboxPopupViewFullWebUI::DidFinishNavigation(
       !navigation_handle->IsInPrimaryMainFrame()) {
     return;
   }
+  // A same-document navigation that keeps the URL, e.g.
+  // `history.replaceState()` with the current URL, doesn't change the URL the
+  // omnibox shows, so leave the omnibox as is, like `OmniboxViewViews` does.
+  if (navigation_handle->IsSameDocument() &&
+      navigation_handle->GetURL() ==
+          navigation_handle->GetPreviousPrimaryMainFrameURL()) {
+    return;
+  }
   // A selection saved for the previous URL doesn't apply to the new one, even
   // after a same-document navigation, as `OmniboxViewViews::RevertAll()` drops
   // its saved selection whenever the URL changes.
   ClearSavedSelectionForFocusChange();
   // Clicking into the page with a draft in the omnibox leaves the popup open,
   // unfocused, to show the draft (see OmniboxPopupFullPresenter::OnEvent()).
-  // A later cross-document navigation of the page, e.g. clicking a link, ends
-  // that edit session.
-  if (navigation_handle->IsSameDocument()) {
-    return;
-  }
+  // A later navigation of the page to a new URL ends that edit session, e.g.
+  // clicking a link, including one handled in the page by
+  // `history.pushState()`, as in single-page apps.
+  //
   // An unfocused draft is shown in the open popup, or kept in the edit model
   // while the popup is closed because the location bar isn't drawn (see
   // `ReshowPopup()`). Leave the AI Mode popup alone.

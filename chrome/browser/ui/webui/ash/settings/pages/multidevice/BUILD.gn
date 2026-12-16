@@ -17,7 +17,6 @@ static_library("multidevice") {
   public_deps = [
     "//ash/webui/eche_app_ui",
     "//base",
-    "//chrome/browser/ui/webui/settings",
     "//chromeos/ash/components/multidevice",
     "//chromeos/ash/components/phonehub",
     "//chromeos/ash/services/multidevice_setup/public/cpp",
@@ -79,8 +78,8 @@ source_set("unit_tests") {
     "//chrome/browser/nearby_sharing/common",
     "//chrome/browser/ui/webui/ash/settings/search",
     "//chrome/common",
-    "//chrome/test:test_support",
     "//chrome/test/base:testing_browser_process",
+    "//chrome/test/base:testing_profile",
     "//chromeos/ash/components/local_search_service/public/cpp",
     "//chromeos/ash/components/multidevice:test_support",
     "//chromeos/ash/components/multidevice/logging",

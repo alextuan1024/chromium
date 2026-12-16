@@ -9,6 +9,7 @@
 
 #import <memory>
 
+#import "base/callback_list.h"
 #import "base/functional/callback.h"
 #import "base/memory/raw_ptr.h"
 #import "base/memory/weak_ptr.h"
@@ -20,7 +21,6 @@
 #import "components/signin/public/identity_manager/identity_manager.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent_observer.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller_observer.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_mediator_event_handler.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper_observer.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
@@ -31,11 +31,15 @@
 #import "ios/chrome/browser/tabs/model/tabs_dependency_installer.h"
 #import "ios/public/provider/chrome/browser/bwg/gemini_api.h"
 
+class AuthenticationService;
 class Browser;
-class FullscreenController;
+class GeminiCapabilitiesManager;
 class GeminiSharedTabsManager;
 class GeminiSharedTabsManagerImpl;
 class ScopedFullscreenDisabler;
+namespace feature_engagement {
+class Tracker;
+}
 
 @class GeminiConfiguration;
 @class GeminiContainerMediator;
@@ -45,12 +49,12 @@ class ScopedFullscreenDisabler;
 @class GeminiScrollObserver;
 @class GeminiSessionMetricsManager;
 @class TabGridStateObserverBridge;
+@protocol BWGLinkOpeningDelegate;
 
 // A browser agent responsible for presenting the floaty and managing
 // its protocol handlers.
 class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
                            public GeminiTabHelperObserver,
-                           public FullscreenControllerObserver,
                            public FullscreenBrowserAgentObserver,
                            public TabsDependencyInstaller,
                            public BrowserObserver,
@@ -72,6 +76,9 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   GeminiBrowserAgent& operator=(const GeminiBrowserAgent&) = delete;
 
   ~GeminiBrowserAgent() override;
+
+  // Returns a weak pointer to this browser agent.
+  base::WeakPtr<GeminiBrowserAgent> AsWeakPtr();
 
   // Adds/removes an observer.
   void AddObserver(Observer* observer);
@@ -168,6 +175,9 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   // Returns the manager for shared tabs in the Gemini session.
   GeminiSharedTabsManager* GetSharedTabsManager();
 
+  // Returns the handler that opens links shown in Gemini.
+  id<BWGLinkOpeningDelegate> GetLinkOpeningHandler();
+
   // Called when the scene activation level changes.
   void OnSceneActivationLevelChanged(SceneActivationLevel level);
 
@@ -181,9 +191,14 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   gemini::EntryPoint GetEntryPoint() const;
 
  private:
-  explicit GeminiBrowserAgent(Browser* browser);
   friend class BrowserUserData<GeminiBrowserAgent>;
   friend class GeminiBrowserAgentTest;
+
+  GeminiBrowserAgent(Browser* browser,
+                     signin::IdentityManager* identity_manager,
+                     AuthenticationService* authentication_service,
+                     feature_engagement::Tracker* feature_engagement_tracker,
+                     GeminiCapabilitiesManager* gemini_capabilities_manager);
 
   // Configures Gemini with startup parameters.
   void ConfigureGemini();
@@ -194,20 +209,6 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
 
   // Callback for scroll events.
   void OnScrollEvent();
-
-  // FullscreenControllerObserver:
-  void FullscreenProgressUpdated(FullscreenController* controller,
-                                 CGFloat progress) override;
-  void FullscreenWillAnimate(FullscreenController* controller,
-                             FullscreenAnimator* animator) override;
-  void FullscreenDidAnimate(FullscreenController* controller,
-                            FullscreenAnimatorStyle style) override;
-  void FullscreenControllerWillShutDown(
-      FullscreenController* controller) override;
-  void FullscreenViewportInsetRangeChanged(
-      FullscreenController* controller,
-      UIEdgeInsets min_viewport_insets,
-      UIEdgeInsets max_viewport_insets) override;
 
   // FullscreenBrowserAgentObserver:
   void WillUpdateState(FullscreenBrowserAgent* agent) override;
@@ -318,9 +319,6 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   // Called when the application enters the foreground.
   void OnAppWillEnterForeground();
 
-  // Called for the fullscreen update animation.
-  void FullscreenProgressUpdatedForAnimation();
-
   // Called when the microphone preference changes.
   void OnMicrophonePrefChanged();
 
@@ -328,6 +326,22 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   // granted (user consent, intro played, Chrome mic setting, and OS mic
   // permission).
   bool HasGivenAllLivePermissions() const;
+
+  // Records Gemini live session started metrics and initializes session timing.
+  void LogLiveSessionStartedMetrics();
+
+  // Logs Gemini live related metrics and resets values if needed.
+  void LogLiveSessionMetrics(bool floaty_dismissed = false);
+
+  // Updates the Gemini availability and notifies observers if it changed.
+  void UpdateGeminiAvailability();
+
+  // Handles the client transitioning to a dormant status.
+  void HandleDormantStatus(ios::provider::GeminiDormantReason dormant_reason);
+
+  // Logs state transition events for Gemini Live metrics.
+  void LogLiveStatusTransition(ios::provider::GeminiClientMode old_status,
+                               ios::provider::GeminiClientMode new_status);
 
   // Manager for the shared tabs attached to Gemini. Shares the lifecycle of
   // `GeminiBrowserAgent` so multi-tab selection persists across Gemini
@@ -344,13 +358,11 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   // Handler for link opening.
   __strong GeminiLinkOpeningHandler* link_opening_handler_ = nil;
 
-  // Reference to fullscreen controller. Used to observe fullscreen progress
-  // updates related to the Gemini overlay for the legacy fullscreen
-  // implementation.
-  raw_ptr<FullscreenController> fullscreen_controller_ = nullptr;
-
-  // IdentityManager associated with the Browser's profile.
+  // `KeyedService` associated and owned by the `Browser`'s profile that are
+  // used by the `GeminiBrowserAgent`.
   raw_ptr<signin::IdentityManager> identity_manager_ = nullptr;
+  raw_ptr<AuthenticationService> authentication_service_ = nullptr;
+  raw_ptr<feature_engagement::Tracker> feature_engagement_tracker_ = nullptr;
 
   // Observers for keyboard events.
   id keyboard_show_observer_ = nil;
@@ -382,6 +394,7 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
 
   // Whether the Gemini container is currently invoked.
   bool is_gemini_invoked_ = false;
+
   // Presentation deferred until the active page context is generated, so that
   // an auto-submitted prompt is sent with the full page context. Null when no
   // presentation is pending.
@@ -408,6 +421,9 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
 
   // Registrar for pref changes.
   PrefChangeRegistrar pref_change_registrar_;
+
+  // Subscription to actuation eligibility updates on `GeminiService`.
+  base::CallbackListSubscription actuation_policy_subscription_;
 
   // Scoped fullscreen disabler.
   std::unique_ptr<ScopedFullscreenDisabler> fullscreen_disabler_;
@@ -437,28 +453,12 @@ class GeminiBrowserAgent : public BrowserUserData<GeminiBrowserAgent>,
   // overall interaction.
   base::TimeDelta live_session_accumulated_duration_;
 
-  // Records Gemini live session started metrics and initializes session timing.
-  void LogLiveSessionStartedMetrics();
-
-  // Logs Gemini live related metrics and resets values if needed.
-  void LogLiveSessionMetrics(bool floaty_dismissed = false);
-
   // The current processing status of the Gemini client.
   ios::provider::GeminiClientMode processing_status_ =
       ios::provider::GeminiClientMode::kUnknown;
 
   // The last known availability of Gemini for the active web state.
   bool last_known_gemini_availability_ = false;
-
-  // Updates the Gemini availability and notifies observers if it changed.
-  void UpdateGeminiAvailability();
-
-  // Handles the client transitioning to a dormant status.
-  void HandleDormantStatus(ios::provider::GeminiDormantReason dormant_reason);
-
-  // Logs state transition events for Gemini Live metrics.
-  void LogLiveStatusTransition(ios::provider::GeminiClientMode old_status,
-                               ios::provider::GeminiClientMode new_status);
 
   // Whether we are currently displaying the Live session dormant snackbar.
   bool is_showing_live_session_dormant_snackbar_ = false;

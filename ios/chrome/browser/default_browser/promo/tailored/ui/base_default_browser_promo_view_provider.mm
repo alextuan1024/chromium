@@ -27,7 +27,7 @@ using l10n_util::GetNSString;
 
 namespace {
 constexpr CGFloat kHelpSymbolSize = 20;
-}
+}  // namespace
 
 @implementation BaseDefaultBrowserPromoViewProvider {
   // Promo view controller.
@@ -52,18 +52,19 @@ constexpr CGFloat kHelpSymbolSize = 20;
   NOTREACHED();
 }
 
-- (const base::Feature&)featureEngagmentIdentifier {
+- (const base::Feature&)featureEngagementIdentifier {
   NOTREACHED();
 }
 
-- (DefaultPromoType)defaultBrowserPromoType {
+- (IOSDefaultBrowserPromoType)defaultBrowserPromoType {
   NOTREACHED();
 }
 
 #pragma mark - PromoProtocol
 
 - (PromoConfig)config {
-  return PromoConfig([self promoIdentifier], [self featureEngagmentIdentifier]);
+  return PromoConfig([self promoIdentifier],
+                     [self featureEngagementIdentifier]);
 }
 
 - (void)promoWasDisplayed {
@@ -177,9 +178,8 @@ constexpr CGFloat kHelpSymbolSize = 20;
 - (void)recordDefaultBrowserPromoShown {
   RecordAction(
       UserMetricsAction("IOS.DefaultBrowserPromo.TailoredFullscreen.Appear"));
-  base::UmaHistogramEnumeration(
-      "IOS.DefaultBrowserPromo.Shown",
-      DefaultPromoTypeForUMA(self.defaultBrowserPromoType));
+  base::UmaHistogramEnumeration("IOS.DefaultBrowserPromo.Shown",
+                                self.defaultBrowserPromoType);
 }
 
 @end

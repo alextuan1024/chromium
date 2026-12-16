@@ -25,6 +25,25 @@ source_set("logo") {
   ]
 }
 
+source_set("unit_tests") {
+  testonly = true
+  sources = [ "logo_bridge_unittest.cc" ]
+  deps = [
+    ":logo",
+    "//base",
+    "//base/test:test_support",
+    "//chrome/test:test_support",
+    "//content/test:test_support",
+    "//net",
+    "//services/network:test_support",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//url",
+  ]
+}
+
 android_library("java") {
   srcjar_deps = [ ":jni_headers" ]
   sources = [
@@ -44,7 +63,6 @@ android_library("java") {
     "//base:base_java",
     "//build/android:build_java",
     "//chrome/android:new_tab_page_utils_java",
-    "//chrome/browser/flags:java",
     "//chrome/browser/ntp_customization:java",
     "//chrome/browser/profiles/android:java",
     "//chrome/browser/search_engines/android:java",

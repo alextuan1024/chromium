@@ -229,6 +229,11 @@ blink::mojom::DisplayMode MediaValuesDynamic::DisplayMode() const {
   return CalculateDisplayMode(frame_);
 }
 
+mojom::blink::ApplicationContext MediaValuesDynamic::ApplicationContext()
+    const {
+  return CalculateApplicationContext(frame_);
+}
+
 ui::mojom::blink::WindowShowState MediaValuesDynamic::WindowShowState() const {
   return CalculateWindowShowState(frame_);
 }
@@ -265,6 +270,10 @@ bool MediaValuesDynamic::PrefersReducedData() const {
 
 bool MediaValuesDynamic::PrefersReducedTransparency() const {
   return CalculatePrefersReducedTransparency(frame_);
+}
+
+bool MediaValuesDynamic::PrefersBoldText() const {
+  return CalculatePrefersBoldText(frame_);
 }
 
 ForcedColors MediaValuesDynamic::GetForcedColors() const {

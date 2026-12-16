@@ -37,8 +37,6 @@
 #include "chrome/browser/bookmarks/bookmark_model_factory.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/task_manager/providers/web_contents/web_contents_tag.h"
-#include "chrome/browser/task_manager/providers/web_contents/web_contents_tags_manager.h"
 #include "chrome/browser/task_manager/web_contents_tags.h"
 #include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -72,6 +70,8 @@
 #include "components/omnibox/browser/autocomplete_controller.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/core/session_id.h"
+#include "components/task_manager/providers/web_contents/web_contents_tag.h"
+#include "components/task_manager/providers/web_contents/web_contents_tags_manager.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/navigation_controller.h"
@@ -356,11 +356,8 @@ NavigateToURLWithDispositionBlockUntilNavigationsComplete(
     // The latter is important because tests might rely on methods like
     // `GetLastActiveBrowserWindowInterfaceWithAnyProfile()` or
     // `ForEachCurrentBrowserWindowInterfaceOrderedByActivation()` to retrieve
-    // the browser window that is most recently active.
-    // It's possible for a browser to be created but not yet active. For
-    // example, when the `kWebUIReloadButtonDeferBrowserViewShow` feature
-    // parameter is true, the new window defers its initial show (and thus
-    // activation) until some initial WebUI has finished loading.
+    // the browser window that is most recently active, and a newly created
+    // browser may not be active immediately upon creation.
     browser = WaitForBrowserNotInSet(initial_browsers);
     WaitForBrowserSetLastActive(browser);
     tab_strip = browser->GetTabStripModel();

@@ -105,10 +105,14 @@ source_set("chrome_test_utils") {
   ]
   public_deps = [
     ":chrome_test_path_utils",
+    "//base",
     "//components/tabs:public",
     "//content/public/browser",
   ]
-  deps = [ "//content/test:test_support" ]
+  deps = [
+    "//chrome/browser/ui/browser_window:create_browser_window",
+    "//content/test:test_support",
+  ]
   if (is_android) {
     # TODO(crbug.com/353332589): Remove once android_browser_test.cc no longer
     # includes chrome_test_utils.h, or the android_browser_test functions it
@@ -219,6 +223,9 @@ static_library("chrome_test_launcher") {
   }
   if (is_posix && !is_mac) {
     deps += [ "//chrome/app:chrome_crash_reporter_client" ]
+  }
+  if (is_linux || is_chromeos) {
+    deps += [ "//build:branding_buildflags" ]
   }
 
   if (!is_chromeos) {
@@ -334,6 +341,7 @@ source_set("testing_profile") {
     "//components/keyed_service/content",
     "//components/keyed_service/core",
     "//components/policy/core/common",
+    "//components/prefs",
     "//content/public/browser",
     "//extensions/buildflags",
     "//services/network/public/cpp",
@@ -346,20 +354,20 @@ source_set("testing_profile") {
   }
 }
 
-# Full implementation of the testing_profile cluster. Carries the ash and
-# extensions deps that only the .cc files need.
+# Full implementation of the testing_profile cluster (except
+# testing_profile_manager.cc, which lives in :testing_browser_process_impl
+# because it calls TestingBrowserProcess::SetProfileManager(), keeping this
+# target link-complete standalone; its header remains in :testing_profile).
+# Carries the ash and extensions deps that only the .cc files need.
 source_set("testing_profile_impl") {
   testonly = true
   sources = [
     "fake_profile_manager.cc",
     "testing_profile.cc",
     "testing_profile_key.cc",
-    "testing_profile_manager.cc",
   ]
   public_deps = [ ":testing_profile" ]
   deps = [
-    ":testing_browser_process",
-    "//chrome/browser:browser_features",
     "//chrome/browser:chrome_content_browser_client",
     "//chrome/browser/autocomplete",
     "//chrome/browser/autofill",
@@ -374,7 +382,6 @@ source_set("testing_profile_impl") {
     "//chrome/browser/prefs",
     "//chrome/browser/prefs:util",
     "//chrome/browser/profiles:misc",
-    "//chrome/browser/profiles:profile_util",
     "//chrome/browser/profiles:profiles_extra_parts",
     "//chrome/browser/reading_list",
     "//chrome/browser/search_engines",
@@ -418,18 +425,14 @@ source_set("testing_profile_impl") {
   }
   if (is_chromeos) {
     deps += [
-      "//ash/constants",
       "//chrome/browser/ash/arc/session:service_launcher",
       "//chrome/browser/ash/login/users:test_support",
       "//chrome/browser/ash/net",
-      "//chrome/browser/ash/profiles",
       "//chrome/browser/ash/settings:test_support",
       "//chrome/browser/ash/system_web_apps",
       "//chrome/browser/ash/system_web_apps/test_support",
       "//chromeos/ash/components/account_manager",
-      "//chromeos/ash/components/browser_context_helper",
       "//chromeos/ash/components/settings",
-      "//components/user_manager:test_support",
     ]
   }
 }
@@ -449,6 +452,7 @@ source_set("testing_browser_process") {
     "//chrome/browser:browser_process_platform_part",
     "//chrome/browser/upgrade_detector",
     "//chrome/common:buildflags",
+    "//components/safe_browsing:buildflags",
     "//components/signin/core/browser",
     "//extensions/buildflags",
     "//media:media_buildflags",
@@ -463,6 +467,7 @@ source_set("testing_browser_process_impl") {
     "testing_browser_process.cc",
     "testing_browser_process_death_test_mixin.cc",
     "testing_browser_process_platform_part.cc",
+    "testing_profile_manager.cc",
   ]
   public_deps = [
     ":testing_browser_process",
@@ -480,6 +485,7 @@ source_set("testing_browser_process_impl") {
   ]
 
   deps = [
+    "//chrome/browser:browser_features",
     "//chrome/browser:browser_process_impl",
     "//chrome/browser:global_features",
     "//chrome/browser/download",
@@ -492,11 +498,14 @@ source_set("testing_browser_process_impl") {
     "//chrome/browser/policy",
     "//chrome/browser/prefs",
     "//chrome/browser/profiles:profile_manager",
+    "//chrome/browser/profiles:profile_util",
     "//chrome/browser/resource_coordinator",
     "//chrome/browser/safe_browsing",
     "//chrome/browser/serial",
     "//chrome/browser/status_icons",
+    "//chrome/common",
     "//components/application_locale_storage",
+    "//components/component_updater",
     "//components/embedder_support/origin_trials",
     "//components/metrics",
     "//components/network_time",
@@ -506,8 +515,11 @@ source_set("testing_browser_process_impl") {
     "//components/prefs:test_support",
     "//components/subresource_filter/content/browser",
     "//components/supervised_user/core/browser:device_parental_controls",
+    "//components/supervised_user/core/common",
+    "//components/sync_preferences",
     "//services/device/public/cpp/geolocation:buildflags",
     "//services/network:test_support",
+    "//testing/gtest",
   ]
   if (!is_chromeos) {
     deps += [ "//components/activity_reporter" ]
@@ -526,7 +538,6 @@ source_set("testing_browser_process_impl") {
       "//chrome/browser/speech",
       "//chrome/browser/usb",
       "//chrome/browser/web_applications/isolated_web_apps",
-      "//components/component_updater",
       "//components/keep_alive_registry",
     ]
     if (!is_chromeos) {
@@ -547,8 +558,13 @@ source_set("testing_browser_process_impl") {
   }
   if (is_chromeos) {
     deps += [
+      "//ash/constants",
       "//chrome/browser/ash/policy/core",
+      "//chrome/browser/ash/profiles",
       "//chrome/browser/media_galleries",
+      "//chromeos/ash/components/browser_context_helper",
+      "//components/account_id",
+      "//components/user_manager:test_support",
     ]
   }
   if (enable_chrome_notifications) {
@@ -651,7 +667,6 @@ source_set("chrome_render_view_test") {
     "//chrome/renderer",
     "//components/autofill/content/renderer:test_support",
     "//components/input",
-    "//components/record_replay/core/common",
     "//components/spellcheck:buildflags",
     "//components/spellcheck/renderer",
     "//extensions/buildflags",
@@ -672,10 +687,7 @@ source_set("chrome_render_view_test") {
     ]
   }
   if (!is_android) {
-    deps += [
-      "//chrome/renderer:process_state",
-      "//components/record_replay/content/renderer",
-    ]
+    deps += [ "//chrome/renderer:process_state" ]
   }
 }
 
@@ -734,10 +746,12 @@ source_set("chrome_test_suite") {
   public_deps = [
     "//base",
     "//content/test:test_support",
+    "//extensions/buildflags",
   ]
   deps = [
     "//chrome/browser:browser_process",
     "//chrome/browser/signin",
+    "//chrome/browser/themes",
     "//chrome/common",
     "//components/content_settings/core/common",
     "//components/contextual_search/internal",
@@ -910,6 +924,8 @@ if (!is_android) {
       "//chrome/browser/ui/views/frame:browser_view_header",
       "//chrome/browser/ui/views/tabs:tab",
       "//chrome/browser/ui/views/toolbar:test_support",
+      "//chrome/browser/ui/waap:waap_utils",
+      "//chrome/browser/ui/waap:window_creation",
       "//chrome/browser/ui/webui/whats_new",
       "//chrome/common",
       "//chrome/renderer",
@@ -973,6 +989,18 @@ if (!is_android) {
         "//ui/display",
       ]
     }
+  }
+
+  source_set("scoped_browser_test_keep_alive") {
+    testonly = true
+    sources = [
+      "scoped_browser_test_keep_alive.cc",
+      "scoped_browser_test_keep_alive.h",
+    ]
+    public_deps = [
+      "//chrome/browser/profiles/keep_alive",
+      "//components/keep_alive_registry",
+    ]
   }
 
   source_set("ui_test_utils") {
@@ -1354,12 +1382,16 @@ if (!is_android) {
       ":web_ui_mocha_browser_test",
       ":web_ui_test_support",
       "//base",
+      "//base/test:test_support",
       "//chrome/browser:after_startup_task_utils",
       "//chrome/browser/preloading:test_support",
       "//chrome/browser/ui/browser_window",
+      "//chrome/browser/ui/browser_window:create_browser_window",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/views/frame:browser_view_header",
       "//chrome/browser/ui/views/toolbar",
+      "//chrome/browser/ui/waap:waap_utils",
+      "//chrome/browser/ui/waap:window_metrics_manager",
       "//chrome/common",
       "//content/public/browser",
       "//content/test:test_support",
@@ -1374,6 +1406,11 @@ if (!is_android) {
     if (is_chromeos) {
       sources += [ "ash/web_ui_browser_test_browsertest.cc" ]
       deps += [ ":cros_web_ui_browser_test" ]
+      data = [
+        "//chrome/test/data/webui/chromeos/async.js",
+        "//chrome/test/data/webui/chromeos/runtime_error.js",
+        "//chrome/test/data/webui/chromeos/sample_downloads.js",
+      ]
     }
   }
 }
@@ -1403,10 +1440,15 @@ if (is_android) {
     ]
     public_deps = [ "//url" ]
     deps = [
+      "//base",
       "//chrome/browser/android:tabs_public",
       "//chrome/browser/ui/android/tab_model",
+      "//chrome/browser/ui/browser_window",
+      "//chrome/test:test_support_jni_headers",
       "//content/public/browser",
       "//content/test:test_support",
+      "//ui/android",
+      "//ui/base",
     ]
   }
 

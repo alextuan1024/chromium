@@ -14,6 +14,7 @@
 #import "base/functional/bind.h"
 #import "base/functional/callback_helpers.h"
 #import "base/json/string_escape.h"
+#import "base/memory/weak_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/not_fatal_until.h"
 #import "base/strings/sys_string_conversions.h"
@@ -32,7 +33,6 @@
 #import "components/webauthn/ios/ios_webauthn_credentials_delegate_factory.h"
 #import "ios/chrome/browser/autofill/manual_fill/model/form_observer_helper.h"
 #import "ios/chrome/browser/autofill/manual_fill/model/manual_fill_credential.h"
-#import "ios/chrome/browser/autofill/model/features.h"
 #import "ios/chrome/browser/autofill/model/form_input_accessory_view_handler.h"
 #import "ios/chrome/browser/autofill/model/form_suggestion_client.h"
 #import "ios/chrome/browser/autofill/model/manual_fill_virtual_card_cache.h"
@@ -67,11 +67,6 @@ struct AutofillTargetContext {
   autofill::FieldRendererId field_id;
   autofill::FormRendererId form_id;
 };
-
-// Returns true if the FormSuggestionClient is stateless.
-bool IsStateless() {
-  return base::FeatureList::IsEnabled(kStatelessFormSuggestionController);
-}
 
 // Returns true if the `suggestion` is supported by the injection handler.
 bool IsSupportedSuggestion(FormSuggestion* suggestion) {
@@ -140,6 +135,9 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
 
   // The WebStateList with the relevant active web state for the injection.
   base::WeakPtr<WebStateList> _webStateList;
+
+  // The frame that was focused when the user opened manual fill.
+  std::string _recordedFrameID;
 }
 
 - (instancetype)
@@ -160,6 +158,15 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
     _autofillProviderGetter = autofillProviderGetter;
   }
   return self;
+}
+
+- (void)recordFocusedFrame {
+  _recordedFrameID = self.lastFocusedElementFrameIdentifier;
+}
+
+- (BOOL)isFocusInRecordedFrame {
+  return !_recordedFrameID.empty() &&
+         _recordedFrameID == self.lastFocusedElementFrameIdentifier;
 }
 
 #pragma mark - ManualFillContentInjector
@@ -185,7 +192,10 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
              passwordField:(BOOL)passwordField
              requiresHTTPS:(BOOL)requiresHTTPS
            jumpToNextField:(BOOL)jumpToNextField
-                actionType:(autofill::mojom::FieldActionType)actionType {
+         requiresSameFrame:(BOOL)requiresSameFrame {
+  if (requiresSameFrame && ![self isFocusInRecordedFrame]) {
+    return;
+  }
   if (passwordField) {
     UmaHistogramEnumeration("IOS.Reauth.Password.ManualFallback",
                             ReauthenticationEvent::kAttempt);
@@ -202,8 +212,7 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
     if (!passwordField) {
       [self fillLastSelectedFieldWithString:content
                                     context:context
-                            jumpToNextField:jumpToNextField
-                                 actionType:actionType];
+                            jumpToNextField:jumpToNextField];
       return;
     }
 
@@ -216,8 +225,7 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
                                   ReauthenticationEvent::kSuccess);
           [weakSelf fillLastSelectedFieldWithString:content
                                             context:context
-                                    jumpToNextField:jumpToNextField
-                                         actionType:actionType];
+                                    jumpToNextField:jumpToNextField];
         } else {
           UmaHistogramEnumeration("IOS.Reauth.Password.ManualFallback",
                                   ReauthenticationEvent::kFailure);
@@ -233,15 +241,15 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
                               ReauthenticationEvent::kMissingPasscode);
       [self fillLastSelectedFieldWithString:content
                                     context:context
-                            jumpToNextField:jumpToNextField
-                                 actionType:actionType];
+                            jumpToNextField:jumpToNextField];
     }
   }
 }
 
 - (void)autofillFormWithCredential:(ManualFillCredential*)credential
                       shouldReauth:(BOOL)shouldReauth {
-  if (![self canUserInjectInPasswordField:NO requiresHTTPS:YES]) {
+  if (![self isFocusInRecordedFrame] ||
+      ![self canUserInjectInPasswordField:NO requiresHTTPS:YES]) {
     return;
   }
 
@@ -282,27 +290,23 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
 
 - (void)autofillFormWithSuggestion:(FormSuggestion*)formSuggestion
                            atIndex:(NSInteger)index {
-  if (IsStateless()) {
-    // It is really odd to not have params here as getting a suggestion for the
-    // manual fallback should correlate with a form activity. Only
-    // crash when stateless is enabled so we don't perturbate the current flow.
-    CHECK(_lastFocusedElementParams);
-
-    // Do not pass the params yet as the client will wrap its own params around
-    // the suggestion. This is to keep the status quo of how params are handled
-    // when doing a manual fill.
-    FormSuggestion* decoratedSuggestion =
-        [FormSuggestion copy:formSuggestion
-                andSetParams:std::nullopt
-                    provider:[self providerForSuggestion:formSuggestion]];
-    [self.formSuggestionClient didSelectSuggestion:decoratedSuggestion
-                                           atIndex:index
-                                        completion:nil];
-  } else {
-    [self.formSuggestionClient didSelectSuggestion:formSuggestion
-                                           atIndex:index
-                                        completion:nil];
+  // It is really odd to not have params here as getting a suggestion for the
+  // manual fallback should correlate with a form activity.
+  CHECK(_lastFocusedElementParams);
+  if (![self isFocusInRecordedFrame]) {
+    return;
   }
+
+  // Do not pass the params yet as the client will wrap its own params around
+  // the suggestion. This is to keep the status quo of how params are handled
+  // when doing a manual fill.
+  FormSuggestion* decoratedSuggestion =
+      [FormSuggestion copy:formSuggestion
+              andSetParams:std::nullopt
+                  provider:[self providerForSuggestion:formSuggestion]];
+  [self.formSuggestionClient didSelectSuggestion:decoratedSuggestion
+                                         atIndex:index
+                                      completion:nil];
 }
 
 - (BOOL)isActiveFormAPasswordForm {
@@ -378,9 +382,7 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
 // next field.
 - (void)fillLastSelectedFieldWithString:(NSString*)string
                                 context:(const AutofillTargetContext&)context
-                        jumpToNextField:(BOOL)jumpToNextField
-                             actionType:
-                                 (autofill::mojom::FieldActionType)actionType {
+                        jumpToNextField:(BOOL)jumpToNextField {
   if (!_webStateList) {
     return;
   }
@@ -400,9 +402,7 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
   base::DictValue data;
   data.Set("renderer_id", static_cast<int>(context.field_id.value()));
   data.Set("value", base::SysNSStringToUTF16(string));
-  data.Set("should_insert_at_cursor",
-           actionType ==
-               autofill::mojom::FieldActionType::kReplaceSelectionForAtMemory);
+  data.Set("should_insert_at_cursor", false);
   __weak __typeof(self) weakSelf = self;
   NSString* frameID = base::SysUTF8ToNSString(context.frame_id);
   autofill::AutofillJavaScriptFeature::GetInstance()->FillActiveFormField(
@@ -493,7 +493,9 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
 
   password_manager::PasswordManagerDriver* driver =
       IOSPasswordManagerDriverFactory::FromWebStateAndWebFrame(webState, frame);
-  CHECK(driver);
+  if (!driver) {
+    return nullptr;
+  }
 
   return passwordManager->GetParsedObservedForm(driver, context.field_id);
 }
@@ -526,13 +528,15 @@ void RecordPasswordAutofilledStat(web::WebState* webState) {
   }
 
   __weak __typeof(self) weakSelf = self;
+  base::WeakPtr<web::WebState> weakWebState = webState->GetWeakPtr();
   [formHelper fillPasswordFormWithFillData:fillData
                                    inFrame:activeWebFrame
                           triggeredOnField:context.field_id
                          triggerSubmission:NO
                          completionHandler:^(BOOL success) {
-                           if (success) {
-                             RecordPasswordAutofilledStat(webState);
+                           if (success && weakWebState &&
+                               !weakWebState->IsBeingDestroyed()) {
+                             RecordPasswordAutofilledStat(weakWebState.get());
                              [weakSelf announceFormWasFilled];
                            }
                          }];

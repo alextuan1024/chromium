@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/run_loop.h"
@@ -17,7 +18,9 @@
 #include "components/fcm/engine/chrome_build_info.h"
 #include "components/gcm_driver/fake_gcm_app_handler.h"
 #include "components/gcm_driver/fake_gcm_server.h"
+#include "components/gcm_driver/gcm_client.h"
 #include "components/gcm_driver/gcm_client_factory.h"
+#include "components/gcm_driver/gcm_driver.h"
 #include "components/gcm_driver/gcm_driver_desktop.h"
 #include "components/gcm_driver/instance_id/instance_id.h"
 #include "components/gcm_driver/instance_id/instance_id_driver.h"
@@ -29,6 +32,7 @@
 #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
 #include "services/network/test/test_network_connection_tracker.h"
 #include "services/network/test/test_shared_url_loader_factory.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gcm {
@@ -66,23 +70,30 @@ class GCMDriverDesktopIntegrationTest : public testing::Test {
 
   ~GCMDriverDesktopIntegrationTest() override { DestroyClient(); }
 
-  void StartNewServer() {
+  void StartNewServer(const base::FilePath& storage_dir) {
     embedded_test_server_ = std::make_unique<net::EmbeddedTestServer>();
     CHECK(embedded_test_server_->InitializeAndListen());
 
     fake_gcm_server_ = std::make_unique<FakeGCMServer>();
-    fake_gcm_server_->InitializeAndListen();
+    CHECK(fake_gcm_server_->InitializeAndListen());
     fake_gcm_server_->RegisterRequestHandler(*embedded_test_server_);
     fake_gcm_server_->AppendCommandLineSwitches(
         scoped_command_line_.GetProcessCommandLine(), *embedded_test_server_);
-    fake_gcm_server_->Start(server_store_dir_.GetPath());
+    fake_gcm_server_->Start(storage_dir);
 
     embedded_test_server_->StartAcceptingConnections();
   }
 
+  void StartNewServer() { StartNewServer(server_store_dir_.GetPath()); }
+
   void DestroyServer() {
     embedded_test_server_.reset();
     fake_gcm_server_.reset();
+  }
+
+  void ResetClientStore() {
+    CHECK(client_store_dir_.Delete());
+    CHECK(client_store_dir_.CreateUniqueTempDir());
   }
 
   void CreateClient() {
@@ -165,8 +176,12 @@ class GCMDriverDesktopIntegrationTest : public testing::Test {
     return instance_id_driver_.get();
   }
   FakeGCMServer* fake_gcm_server() { return fake_gcm_server_.get(); }
+  GCMDriverDesktop* driver() { return driver_.get(); }
   FakeGCMAppHandler* app_handler1() { return app_handler1_.get(); }
   FakeGCMAppHandler* app_handler2() { return app_handler2_.get(); }
+  const base::FilePath& server_store_dir() const {
+    return server_store_dir_.GetPath();
+  }
 
  private:
   void CreateProxyResolvingSocketFactory(
@@ -406,6 +421,134 @@ TEST_F(GCMDriverDesktopIntegrationTest,
       [&]() { return app_handler1()->received_messages().size() == 1u; }));
   EXPECT_EQ(app_handler1()->received_event(), FakeGCMAppHandler::MESSAGE_EVENT);
   EXPECT_EQ(app_handler1()->message().raw_data, "after_restart");
+}
+
+TEST_F(GCMDriverDesktopIntegrationTest,
+       DelayedStartConnectsWhenPersistedRegistrationExists) {
+  auto [token, result] = GetToken(kTestAppId1, kAuthorizedEntity, kScope);
+  ASSERT_EQ(result, instance_id::InstanceID::SUCCESS);
+  ASSERT_FALSE(token.empty());
+
+  base::test::TestFuture<void> initial_ready_future;
+  driver()->WaitForInitialConnectionReady(initial_ready_future.GetCallback());
+  ASSERT_TRUE(initial_ready_future.Wait());
+
+  DestroyClient();
+  ASSERT_TRUE(fake_gcm_server()->SendMessage(token, "after_delayed_start"));
+
+  // Recreate the client without calling `GetToken()` or
+  // `WaitForInitialConnectionReady()`. Registering app handlers triggers
+  // `DELAYED_START`, which `GCMRegistrationManagerImpl::OnStoreLoaded()`
+  // promotes to `IMMEDIATE_START` when a persisted registration exists.
+  CreateClient();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return app_handler1()->received_messages().size() == 1u; }));
+  EXPECT_EQ(app_handler1()->received_event(), FakeGCMAppHandler::MESSAGE_EVENT);
+  EXPECT_EQ(app_handler1()->app_id(), kTestAppId1);
+  EXPECT_EQ(app_handler1()->message().raw_data, "after_delayed_start");
+}
+
+TEST_F(GCMDriverDesktopIntegrationTest,
+       QueuedMessageDeliveredBeforeInitialConnectionReady) {
+  auto [token, result] = GetToken(kTestAppId1, kAuthorizedEntity, kScope);
+  ASSERT_EQ(result, instance_id::InstanceID::SUCCESS);
+  base::test::TestFuture<void> initial_ready_future;
+  driver()->WaitForInitialConnectionReady(initial_ready_future.GetCallback());
+  ASSERT_TRUE(initial_ready_future.Wait());
+
+  DestroyClient();
+  ASSERT_TRUE(fake_gcm_server()->SendMessage(token, "queued_before_startup"));
+
+  CreateClient();
+  base::test::TestFuture<void> restart_ready_future;
+  driver()->WaitForInitialConnectionReady(restart_ready_future.GetCallback());
+  ASSERT_TRUE(restart_ready_future.Wait());
+
+  ASSERT_EQ(app_handler1()->received_messages().size(), 1u);
+  EXPECT_EQ(app_handler1()->message().raw_data, "queued_before_startup");
+
+  // Stopping GCM via removing all app handlers and re-adding one starts a fresh
+  // `MCSClient` session and waits for its post-login heartbeat ack again.
+  driver()->RemoveAppHandler(kTestAppId1);
+  driver()->RemoveAppHandler(kTestAppId2);
+  ASSERT_TRUE(fake_gcm_server()->SendMessage(token, "queued_while_stopped"));
+
+  driver()->AddAppHandler(kTestAppId1, app_handler1());
+  driver()->AddAppHandler(kTestAppId2, app_handler2());
+  base::test::TestFuture<void> restart_after_stop_future;
+  driver()->WaitForInitialConnectionReady(
+      restart_after_stop_future.GetCallback());
+  ASSERT_TRUE(restart_after_stop_future.Wait());
+
+  ASSERT_EQ(app_handler1()->received_messages().size(), 2u);
+  EXPECT_EQ(app_handler1()->message().raw_data, "queued_while_stopped");
+}
+
+TEST_F(GCMDriverDesktopIntegrationTest,
+       SendMessageWithAppDataAndQueryTokensBySender) {
+  constexpr char kOtherSender[] = "111222333";
+  auto [token1, result1] = GetToken(kTestAppId1, kAuthorizedEntity, kScope);
+  ASSERT_EQ(result1, instance_id::InstanceID::SUCCESS);
+  auto [token2, result2] = GetToken(kTestAppId2, kOtherSender, kScope);
+  ASSERT_EQ(result2, instance_id::InstanceID::SUCCESS);
+
+  EXPECT_THAT(fake_gcm_server()->GetRegistrationTokens(kAuthorizedEntity),
+              testing::UnorderedElementsAre(token1));
+  EXPECT_THAT(fake_gcm_server()->GetRegistrationTokens(kOtherSender),
+              testing::UnorderedElementsAre(token2));
+  EXPECT_TRUE(fake_gcm_server()->GetRegistrationTokens("unknown").empty());
+
+  ASSERT_TRUE(fake_gcm_server()->SendMessage(
+      token1, /*raw_data=*/"",
+      {{"type", "BROWSER_POLICY_FETCH"}, {"payload", "v1"}}));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return app_handler1()->received_messages().size() == 1u; }));
+
+  EXPECT_EQ(app_handler1()->app_id(), kTestAppId1);
+  EXPECT_THAT(app_handler1()->message().data,
+              testing::UnorderedElementsAre(
+                  testing::Pair("type", "BROWSER_POLICY_FETCH"),
+                  testing::Pair("payload", "v1")));
+}
+
+TEST_F(GCMDriverDesktopIntegrationTest, InMemoryStartWithoutStorageDir) {
+  DestroyClient();
+  DestroyServer();
+  ResetClientStore();
+
+  StartNewServer(base::FilePath());
+  CreateClient();
+
+  auto [token, result] = GetToken(kTestAppId1, kAuthorizedEntity, kScope);
+  ASSERT_EQ(result, instance_id::InstanceID::SUCCESS);
+  ASSERT_TRUE(fake_gcm_server()->SendMessage(token, "in_memory_payload"));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return app_handler1()->received_messages().size() == 1u; }));
+  EXPECT_EQ(app_handler1()->message().raw_data, "in_memory_payload");
+  EXPECT_TRUE(base::IsDirectoryEmpty(server_store_dir()));
+}
+
+TEST_F(GCMDriverDesktopIntegrationTest,
+       GetGCMStatisticsReportsRegisteredAppIds) {
+  auto [token, result] = GetToken(kTestAppId1, kAuthorizedEntity, kScope);
+  ASSERT_EQ(result, instance_id::InstanceID::SUCCESS);
+  ASSERT_FALSE(token.empty());
+
+  base::test::TestFuture<const GCMClient::GCMStatistics&> stats_future;
+  driver()->GetGCMStatistics(stats_future.GetCallback(), GCMDriver::KEEP_LOGS);
+  const GCMClient::GCMStatistics& stats = stats_future.Get();
+  EXPECT_TRUE(stats.gcm_client_created);
+  EXPECT_THAT(stats.registered_app_ids, testing::ElementsAre(kTestAppId1));
+
+  ASSERT_EQ(DeleteToken(kTestAppId1, kAuthorizedEntity, kScope),
+            instance_id::InstanceID::SUCCESS);
+
+  base::test::TestFuture<const GCMClient::GCMStatistics&>
+      stats_after_delete_future;
+  driver()->GetGCMStatistics(stats_after_delete_future.GetCallback(),
+                             GCMDriver::KEEP_LOGS);
+  EXPECT_THAT(stats_after_delete_future.Get().registered_app_ids,
+              testing::IsEmpty());
 }
 
 }  // namespace

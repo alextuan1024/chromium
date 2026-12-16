@@ -22,6 +22,7 @@ build_webui("build") {
     "app/read_anything_toolbar.ts",
     "app/visual_browser_proxy.ts",
     "content/block_selection_highlighter.ts",
+    "content/chunk_selector.ts",
     "content/content_browser_proxy.ts",
     "content/content_controller.ts",
     "content/readability_content_processing.ts",
@@ -71,6 +72,10 @@ build_webui("build") {
     "read_aloud/accent_menu.ts",
     "read_aloud/ai_feedback_dialog.html.ts",
     "read_aloud/ai_feedback_dialog.ts",
+    "read_aloud/ai_playback_controller.ts",
+    "read_aloud/ai_playback_header.html.ts",
+    "read_aloud/ai_playback_header.ts",
+    "read_aloud/ai_playback_types.ts",
     "read_aloud/audio_browser_proxy.ts",
     "read_aloud/highlighter.ts",
     "read_aloud/language_display.ts",
@@ -87,7 +92,6 @@ build_webui("build") {
     "read_aloud/speech_controller.ts",
     "read_aloud/speech_model.ts",
     "read_aloud/speech_presentation_rules.ts",
-    "read_aloud/text_segmenter.ts",
     "read_aloud/tts_voice_filtering.ts",
     "read_aloud/tts_client.ts",
     "read_aloud/webspeech_tts_client.ts",
@@ -110,6 +114,7 @@ build_webui("build") {
     "shared/keyboard_util.ts",
     "shared/metrics_browser_proxy.ts",
     "shared/read_anything_logger.ts",
+    "shared/text_segmenter.ts",
   ]
   css_files = [
     "app/app.css",
@@ -120,6 +125,8 @@ build_webui("build") {
     "menus/settings_menu.css",
     "read_aloud/accent_menu.css",
     "read_aloud/ai_feedback_dialog.css",
+    "read_aloud/ai_playback_header.css",
+    "read_aloud/dialog_shared.css",
     "read_aloud/language_menu.css",
     "read_aloud/language_toast.css",
     "read_aloud/voice_selection_dialog.css",
@@ -148,6 +155,10 @@ build_webui("build") {
         rebase_path(
             "$root_gen_dir/chrome/browser/resources/side_panel/shared/tsc/*",
             target_gen_dir) ]
+
+  mojo_files_deps =
+      [ "//chrome/common/read_anything:mojo_webui_enums_ts__generator" ]
+  mojo_files = [ "$root_gen_dir/chrome/common/read_anything/read_anything_webui_enums.mojom-webui.ts" ]
 
   webui_context_type = "untrusted"
   optimize = optimize_webui

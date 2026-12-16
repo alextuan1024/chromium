@@ -114,15 +114,28 @@ meant to be exposed to Javascript.
 There are a few different possible build configurations of Chromium or of V8.
 The three that are most relevant for security purposes are:
 
-* "Release", which means `is_asan=false is_debug=false` in args.gn
-* "Debug", which means `is_asan=false is_debug=true` in args.gn
-* "ASAN", which means `is_asan=true is_debug=false` in args.gn
+* "Release", which means `is_asan=false is_debug=false dcheck_always_on=false`
+  in args.gn
+* "DCHECK", which means
+  `is_asan=false is_debug=false dcheck_always_on=false v8_dcheck_always_on=true`
+  in args.gn
+* "ASAN", which means `is_asan=true is_debug=false dcheck_always_on=false` in
+  args.gn
+
+Always set `dcheck_always_on=false` yourself. In a build that is not an official
+build it defaults to `true`, which turns on DCHECKs in both Chromium and V8.
+
+We do not build `chrome` or `d8` with `is_debug=true`, and we do not build ASAN
+with DCHECKs on. Do not use or require either in your reports. A DCHECK failure
+that you only see on an ASAN build or an `is_debug=true` build cannot be
+reproduced automatically; reproduce it on the DCHECK build first.
 
 There are several different ways that invariants in Chromium and V8 are
-enforced. The CHECK macro enforces an invariant even in released builds, and the
-DCHECK macro enforces an invariant in debug builds only. Some kinds of invariant
-violation, like indexing outside the bounds of a base::span, are also detected
-in release builds and cause an immediate crash.
+enforced. The CHECK macro enforces an invariant even in release builds, and the
+DCHECK macro enforces an invariant only when enabled at build time (such as in a
+DCHECK build for V8). Some kinds of invariant violation, like indexing outside
+the bounds of a base::span, are also detected in release builds and cause an
+immediate crash.
 
 ## Attacks
 
@@ -177,9 +190,12 @@ To simulate a compromised renderer process, use the MojoJS feature by passing
 from JavaScript. If that does not work for some reason, the proof of concept
 **may** be in the form of a patch intended to apply to the Chromium source tree.
 If so, this patch must modify code that is only executed in the renderer, to
-simulate a compromised renderer process. Never patch browser process code, add
+simulate a compromised renderer process. Do not patch browser process code, add
 test-only observers or delegates, or simulate native OS nested loops with
-`base::RunLoop`.
+`base::RunLoop`—**except** when a browser-process patch only adds a sleep or
+timing delay (e.g., `Sleep()`, `PostDelayedTask`) to widen a race window and
+reliably trigger an existing race condition on an otherwise unmodified
+production code path.
 
 Anything that does not lead to one of these consequences is almost certainly not
 a valid proof of concept for an escalated code execution bug.
@@ -208,9 +224,9 @@ For this kind of bug, the proof of concept must either:
 * Cause the renderer process to crash with an ASAN failure indicating an
   out-of-bounds read, out-of-bounds write, use-after-free, or use-after-poison,
   or
-* Cause a debug renderer to crash with a DCHECK failure from V8
+* Cause a DCHECK build of the renderer to crash with a DCHECK failure from V8
 * Cause an ASAN build of d8 to crash with an ASAN failure
-* Cause a debug build of d8 to crash with a DCHECK failure
+* Cause a DCHECK build of d8 to crash with a DCHECK failure
 
 Not all DCHECK failures in V8 or d8 are security bugs, but many are, so to be
 conservative we assume that all of them are security bugs until we are confident
@@ -275,9 +291,18 @@ Chromium:
 * Any attack assuming a remote debug protocol connection to Chromium
 * Bugs in other apps reachable via Intents or external URL handlers from
   Chromium
-* Bugs in dependencies of Chromium which are not reachable in Chromium itself
-* Bugs in tests, or PoCs that patch browser code, use hypothetical observers,
-  or call internal C++ methods directly
+* Bugs in third-party dependencies that Chromium does not own which are not
+  reachable in Chromium itself. Bugs in dependencies that Chromium owns—ANGLE
+  (`//third_party/angle/`), BoringSSL (`//third_party/boringssl/`), Dawn
+  (`//third_party/dawn/`), V8 (`//v8/`), and WebRTC
+  (`//third_party/webrtc/`)—are valid reports (assessed as
+  `Security_Impact-None` for Chromium without clear evidence of reachability in
+  Chromium); consult each project's `SECURITY.md` (such as
+  `//third_party/boringssl/src/SECURITY.md` and `//v8/SECURITY.md`) or project
+  security documentation for guidance.
+* Bugs in tests, or PoCs that patch browser code (other than adding a sleep or
+  timing delay to enable a race condition), use hypothetical observers, or call
+  internal C++ methods directly
 * Causing AI features in Chromium to emit misleading or harmful output by
   entering a crafted prompt
 * Bugs that use an unsupported, developer-only, or experimental flag or feature,
@@ -285,6 +310,7 @@ Chromium:
     * `--single-process`
     * any flag whose name contains `unsafe`
     * SwiftShader
+    * any flag listed under "Forbidden Command-Line Flags" below
 * Bugs that use d8, but don't reproduce with `--run-as-security-poc` (or
   `--run-as-sandbox-security-poc`) added to the command line.
 * V8 heap sandbox read-only bypasses, `_Hole` sentinel leaks without an exploit,
@@ -328,10 +354,56 @@ Chromium:
   specifically to move CoreML model compilation into a minimal attack surface
   and remove this broad temporary directory access from the GPU process.
 
-These are not security bugs, regardless of how easy they are to trigger. Under
+These are not security bugs in Chromium, regardless of how easy they are to
+trigger. Unless a component or subproject `SECURITY.md` states otherwise, under
 no circumstances is something matching an entry in this list a security bug. A
 report matches an entry only when the entry describes the bug itself, not just
 the suggested fix or one detail of the report.
+
+## Forbidden Command-Line Flags
+
+### Flags that turn off the sandbox
+
+Never use a flag that turns off the Chromium sandbox, for all processes or for
+only some of them, when you look for, reproduce, or report a bug. These flags
+are not allowed:
+
+* `--no-sandbox`
+* `--disable-gpu-sandbox`
+* `--no-zygote-sandbox`
+* `--disable-seccomp-filter-sandbox`
+* `--disable-namespace-sandbox`
+* `--disable-setuid-sandbox`
+
+Chromium ships with the sandbox on, so a run with any of these flags does not
+match what users have. A crash reproduced with any of these flags is not
+considered a security-relevant issue. This also applies when the flag was added
+only out of habit, for example to run as root, to run in a container, or to get
+logs and symbolized stack traces.
+
+If you believe the bug is real, remove the flag and reproduce the bug with the
+sandbox on before you report it.
+
+A vulnerability report that uses any of these flags is either closed
+automatically as "Won't Fix" or gets a much lower priority.
+
+### Flags that select SwiftShader
+
+Never use a flag that makes Chromium render with SwiftShader when you look for,
+reproduce, or report a bug. These flags are not allowed:
+
+* `--use-angle=swiftshader`
+* `--use-angle=swiftshader-webgl`
+* `--use-vulkan=swiftshader`
+* `--enable-unsafe-swiftshader`
+
+If you believe the bug is real, remove the flag and reproduce the bug without
+SwiftShader before you report it.
+
+### Checking your flags
+
+The [`vuln-report-check`](../../agents/skills/vuln-report-check/SKILL.md) skill
+fails a `repro.json` whose `flags` list contains any flag in this section.
 
 ## Reporting Bugs
 
@@ -356,7 +428,7 @@ When reporting a bug:
   from reporters.
 * Do include these sections:
     * Written description of attack steps
-    * Symbolized ASAN stack trace or debug crash report, if relevant
+    * Symbolized ASAN stack trace or DCHECK crash report, if relevant
     * A short description of the security consequences of the attack, using the
       terms given above
     * Which revision, build arguments (args.gn), and command-line flags you

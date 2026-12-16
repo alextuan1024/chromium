@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <string>
 
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
@@ -54,6 +55,7 @@ class PLATFORM_EXPORT MultiBufferDataSource
         const GURL& url,
         media::DataSource::CacheMode cache_mode,
         media::DataSource::EncodingMode encoding_mode,
+        media::DataSource::CorsMode cors_mode,
         base::OnceCallback<void(scoped_refptr<UrlData>)>)>;
 
     ~Factory() override;
@@ -69,6 +71,7 @@ class PLATFORM_EXPORT MultiBufferDataSource
         const GURL& uri,
         media::DataSource::CacheMode cache_mode,
         media::DataSource::EncodingMode encoding_mode,
+        media::DataSource::CorsMode cors_mode,
         base::OnceCallback<void(std::unique_ptr<media::CrossOriginDataSource>)>
             cb) override;
 
@@ -108,9 +111,8 @@ class PLATFORM_EXPORT MultiBufferDataSource
   ~MultiBufferDataSource() override;
 
   // CrossOriginDataSource overrides.
-  const std::string& GetMimeType() const override {
-    return url_data_->mime_type();
-  }
+  const std::string& GetMimeType() const override;
+  bool HasNoSniff() const override;
 
   // Method called on the render thread.
   using InitializeCB = base::OnceCallback<void(bool)>;
@@ -147,6 +149,7 @@ class PLATFORM_EXPORT MultiBufferDataSource
 
   GURL GetUrlAfterRedirects() const override;
   GURL GetUrlDataOrigin() const override;
+  bool HasOpaqueServiceWorkerSubstitution() const override;
 
   // media::DataSource implementation.
   // Called from demuxer thread.

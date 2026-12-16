@@ -12,8 +12,6 @@ import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static org.hamcrest.Matchers.is;
 import static org.junit.Assert.assertEquals;
 
-import static org.chromium.chrome.browser.url_constants.UrlConstantResolver.getOriginalNativeNtpUrl;
-
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.content.pm.ActivityInfo;
@@ -59,6 +57,8 @@ import org.chromium.chrome.browser.toolbar.top.ToolbarPhone;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
+import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
 import org.chromium.chrome.test.util.NewTabPageTestUtils;
 import org.chromium.chrome.test.util.browser.suggestions.SuggestionsDependenciesRule;
@@ -71,6 +71,7 @@ import org.chromium.content_public.browser.test.util.TouchCommon;
 import org.chromium.content_public.browser.test.util.WebContentsUtils;
 import org.chromium.net.NetworkChangeNotifier;
 import org.chromium.ui.base.DeviceFormFactor;
+import org.chromium.ui.test.util.DeviceRestriction;
 
 import java.io.IOException;
 import java.util.List;
@@ -83,8 +84,9 @@ import java.util.concurrent.TimeoutException;
  */
 @DoNotBatch(reason = "Complex tests, need to start fresh")
 @RunWith(ChromeJUnit4ClassRunner.class)
-// Restrict to Phones and Tablets because Desktop Android does not show feed in NTP.
-@Restriction({DeviceFormFactor.PHONE_OR_TABLET})
+// Restrict to Phones and Tablets that aren't cars, because Desktop Android and cars (Android
+// Automotive) do not show feed in NTP.
+@Restriction({DeviceFormFactor.PHONE_OR_TABLET, DeviceRestriction.RESTRICTION_TYPE_NON_AUTO})
 @CommandLineFlags.Add({
     // Disable minimum show duration to allow controls to hide immediately on scroll.
     ChromeSwitches.DISABLE_MINIMUM_SHOW_DURATION,
@@ -108,6 +110,7 @@ public class FeedV2NewTabPageTest {
                     .setRevision(5)
                     .build();
 
+    private WebPageStation mPage;
     private Tab mTab;
     private NewTabPage mNtp;
     private List<SiteSuggestion> mSiteSuggestions;
@@ -117,7 +120,7 @@ public class FeedV2NewTabPageTest {
     public void setUp() throws Exception {
         EducationalTipModuleUtils.setEducationalTipActiveForTesting(false);
 
-        mActivityTestRule.startOnBlankPage();
+        mPage = mActivityTestRule.startOnBlankPage();
 
         // EULA must be accepted, and internet connectivity is required, or the Feed will not
         // attempt to load.
@@ -144,12 +147,9 @@ public class FeedV2NewTabPageTest {
     }
 
     private void openNewTabPage() {
-        mActivityTestRule.loadUrlInNewTab(getOriginalNativeNtpUrl());
-        mTab = mActivityTestRule.getActivityTab();
-        NewTabPageTestUtils.waitForNtpLoaded(mTab);
-
-        Assert.assertTrue(mTab.getNativePage() instanceof NewTabPage);
-        mNtp = (NewTabPage) mTab.getNativePage();
+        RegularNewTabPageStation ntp = mPage.openNativeNtpInNewTabFast();
+        mTab = ntp.getTab();
+        mNtp = ntp.nativePageElement.value();
 
         TilesLinearLayout mvTilesLayout = mNtp.getView().findViewById(R.id.mv_tiles_layout);
         Assert.assertEquals(mSiteSuggestions.size(), mvTilesLayout.getTileCount());

@@ -15,7 +15,6 @@ class WebState;
 @class BubblePresenter;
 @protocol NewTabPageComponentFactoryProtocol;
 @protocol NewTabPageControllerDelegate;
-@protocol PromosManagerUIHandler;
 
 @interface NewTabPageCoordinator : ChromeCoordinator
 
@@ -52,10 +51,6 @@ class WebState;
 // focused after the new tab animation completes.
 @property(nonatomic, assign) BOOL willFocusOmniboxAfterNewTabAnimation;
 
-// Animates the NTP fakebox to the focused position and focuses the real
-// omnibox.
-- (void)focusFakebox;
-
 // Called when a snapshot of the content will be taken.
 - (void)willUpdateSnapshot;
 
@@ -70,16 +65,6 @@ class WebState;
 
 // Called when the user navigates away from the NTP.
 - (void)didNavigateAwayFromNTP;
-
-// The location bar will lose focus.
-- (void)locationBarWillResignFirstResponder;
-
-// The location bar has lost focus.
-- (void)locationBarDidResignFirstResponder;
-
-// Tell location bar has taken focus.
-- (void)locationBarDidBecomeFirstResponder;
-
 
 // Called when the feed has completed layout updates of type
 // `updateType`.
@@ -103,20 +88,13 @@ class WebState;
 - (void)presentAIModeBubble;
 
 // Shows the Home Background Customization promo.
-- (void)showHomeBackgroundCustomizationPromoWithUIHandler:
-            (id<PromosManagerUIHandler>)promosUIHandler
-                                shouldAlertFETOfDismissal:
-                                    (BOOL)shouldAlertFETOfDismissal;
+- (void)showHomeBackgroundCustomizationPromo;
 
 // Returns `YES` if the feed is currently visible on the NTP.
 - (BOOL)isFeedVisible;
 
 // Dismisses all presented views owned by the NTP.
 - (void)clearPresentedState;
-
-// Called when the home customization action is tapped in the NTP overflow menu.
-// Presents the  customization menu.
-- (void)customizationMenuWasTapped;
 
 // Controls the visibility of the blue dot on the NTP.
 - (void)setBlueDotVisible:(BOOL)visible;

@@ -76,8 +76,21 @@ CONTENT_EXPORT extern const base::FeatureParam<std::string>
 CONTENT_EXPORT extern const base::FeatureParam<int>
     kPrerender2ReuseInitiatorProcessMaxReuseCount;
 
+// If enabled, a reusable prerender host (see kPrerender2ReuseHost) can only be
+// taken over by a same-origin embedder-triggered prerender. See
+// https://crbug.com/594444108.
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kPrerender2ScopedHostReuse);
+
 CONTENT_EXPORT extern const base::FeatureParam<bool>
     kPrerender2CrossOriginIframesNesting;
+
+// Kill switch for updating the FrameTree and visibility of proxy-only
+// RenderViewHosts (and clearing root pending-deletion RenderFrameHosts before
+// TakePrerenderedPage()) during prerender activation, along with the
+// corresponding checks in FrameTree::Shutdown(). See
+// https://crbug.com/596801153.
+CONTENT_EXPORT BASE_DECLARE_FEATURE(
+    kPrerenderUpdateProxyOnlyRenderViewHostsOnActivation);
 
 }  // namespace features
 

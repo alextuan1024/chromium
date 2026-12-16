@@ -35,13 +35,13 @@
 #include "chrome/browser/printing/print_job_manager.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/resource_coordinator/resource_coordinator_parts.h"
-#include "chrome/browser/safe_browsing/safe_browsing_service.h"
 #include "chrome/browser/serial/serial_policy_allowed_ports.h"
 #include "chrome/browser/status_icons/status_tray.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/test/base/testing_browser_process_platform_part.h"
 #include "chrome/test/base/testing_profile_manager.h"
 #include "components/application_locale_storage/application_locale_storage.h"
+#include "components/component_updater/component_updater_service.h"
 #include "components/embedder_support/origin_trials/origin_trials_settings_storage.h"
 #include "components/metrics/metrics_service.h"
 #include "components/network_time/network_time_tracker.h"
@@ -102,7 +102,6 @@
 #include "chrome/browser/usb/usb_status_icon.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/web_applications/isolated_web_apps/runtime_init.h"
-#include "components/component_updater/component_updater_service.h"
 #include "components/keep_alive_registry/keep_alive_registry.h"
 #if !BUILDFLAG(IS_CHROMEOS)
 #include "components/enterprise/browser/controller/chrome_browser_cloud_management_controller.h"
@@ -121,6 +120,10 @@
 #if BUILDFLAG(IS_ANDROID)
 #include "components/supervised_user/core/browser/android/android_parental_controls.h"
 #endif  // BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "chrome/browser/safe_browsing/safe_browsing_service.h"
+#endif
 
 #if !BUILDFLAG(IS_CHROMEOS)
 #include "components/activity_reporter/activity_reporter.h"
@@ -487,10 +490,12 @@ StatusTray* TestingBrowserProcess::status_tray() {
   return status_tray_.get();
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 safe_browsing::SafeBrowsingService*
 TestingBrowserProcess::safe_browsing_service() {
   return sb_service_.get();
 }
+#endif
 
 WebRtcLogUploader* TestingBrowserProcess::webrtc_log_uploader() {
   return webrtc_log_uploader_.get();
@@ -628,11 +633,7 @@ TestingBrowserProcess::activity_reporter() {
 
 component_updater::ComponentUpdateService*
 TestingBrowserProcess::component_updater() {
-#if !BUILDFLAG(IS_ANDROID)
   return component_updater_.get();
-#else
-  return nullptr;
-#endif
 }
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -791,6 +792,11 @@ void TestingBrowserProcess::SetNotificationUIManager(
 }
 #endif
 
+void TestingBrowserProcess::SetNotificationPlatformBridge(
+    std::unique_ptr<NotificationPlatformBridge> notification_platform_bridge) {
+  notification_platform_bridge_ = std::move(notification_platform_bridge);
+}
+
 void TestingBrowserProcess::SetSystemNotificationHelper(
     std::unique_ptr<SystemNotificationHelper> system_notification_helper) {
   system_notification_helper_ = std::move(system_notification_helper);
@@ -837,10 +843,12 @@ TestingBrowserProcess::GetTestPlatformPart() {
   return platform_part_.get();
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 void TestingBrowserProcess::SetSafeBrowsingService(
     safe_browsing::SafeBrowsingService* sb_service) {
   sb_service_ = sb_service;
 }
+#endif
 
 void TestingBrowserProcess::SetWebRtcLogUploader(
     std::unique_ptr<WebRtcLogUploader> uploader) {
@@ -861,16 +869,16 @@ void TestingBrowserProcess::SetStatusTray(
   status_tray_ = std::move(status_tray);
 }
 
-#if !BUILDFLAG(IS_ANDROID)
-speech::SpeechRecognitionSmallExpertModelInstaller*
-TestingBrowserProcess::speech_recognition_small_expert_model_installer() {
-  return speech_recognition_small_expert_model_installer_.get();
-}
-
 void TestingBrowserProcess::SetComponentUpdater(
     std::unique_ptr<component_updater::ComponentUpdateService>
         component_updater) {
   component_updater_ = std::move(component_updater);
+}
+
+#if !BUILDFLAG(IS_ANDROID)
+speech::SpeechRecognitionSmallExpertModelInstaller*
+TestingBrowserProcess::speech_recognition_small_expert_model_installer() {
+  return speech_recognition_small_expert_model_installer_.get();
 }
 
 void TestingBrowserProcess::SetSpeechRecognitionSmallExpertModelInstaller(

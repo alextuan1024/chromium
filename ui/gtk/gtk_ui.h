@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
 #include "printing/buildflags/buildflags.h"
 #include "ui/base/glib/scoped_gsignal.h"
@@ -66,7 +67,6 @@ class GtkUi : public ui::LinuxUiAndTheme {
   gfx::Image GetIconForContentType(const std::string& content_type,
                                    int size,
                                    float scale) const override;
-  base::flat_map<std::string, std::string> GetKeyboardLayoutMap() override;
 #if BUILDFLAG(ENABLE_PRINTING)
   std::unique_ptr<printing::PrintDialogLinuxInterface> CreatePrintDialog(
       printing::PrintingContextLinux* context) override;
@@ -83,10 +83,6 @@ class GtkUi : public ui::LinuxUiAndTheme {
                                                  int text_flags) override;
   gfx::FontRenderParams GetDefaultFontRenderParams() override;
   bool AnimationsEnabled() const override;
-  void AddWindowButtonOrderObserver(
-      ui::WindowButtonOrderObserver* observer) override;
-  void RemoveWindowButtonOrderObserver(
-      ui::WindowButtonOrderObserver* observer) override;
   WindowFrameAction GetWindowFrameAction(
       WindowFrameActionSource source) override;
   bool PrimaryPasteEnabled() const override;
@@ -107,6 +103,7 @@ class GtkUi : public ui::LinuxUiAndTheme {
   void SetDarkTheme(bool dark) override;
   void SetColorScheme(std::optional<bool> prefer_dark) override;
   void SetAccentColor(std::optional<SkColor> accent_color) override;
+  void SetHighContrast(bool high_contrast) override;
   std::unique_ptr<ui::NavButtonProvider> CreateNavButtonProvider(
       ui::FrameType type) override;
   ui::WindowFrameProvider* GetWindowFrameProvider(ui::FrameType type,
@@ -187,10 +184,6 @@ class GtkUi : public ui::LinuxUiAndTheme {
           2>,
       2>
       frame_providers_;
-
-  // Objects to notify when the window frame button order changes.
-  base::ObserverList<ui::WindowButtonOrderObserver>::Unchecked
-      window_button_order_observer_list_;
 
   std::vector<ScopedGSignal> signals_;
   // Two signals are registered for each monitor, so keep them in a pair.

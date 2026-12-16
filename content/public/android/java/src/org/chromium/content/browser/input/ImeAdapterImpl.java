@@ -32,6 +32,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.DeleteGesture;
@@ -92,6 +93,7 @@ import org.chromium.mojo.system.MojoException;
 import org.chromium.mojo.system.impl.CoreImpl;
 import org.chromium.ui.base.EventForwarder;
 import org.chromium.ui.base.EventForwarder.TouchSequenceObserver;
+import org.chromium.ui.base.ViewAndroidDelegate;
 import org.chromium.ui.base.ViewUtils;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.base.ime.TextInputAction;
@@ -132,6 +134,7 @@ import java.util.Set;
 public class ImeAdapterImpl
         implements ImeAdapter,
                 WindowEventObserver,
+                ViewAndroidDelegate.ContainerViewObserver,
                 UserData,
                 InputMethodManagerWrapper.Delegate,
                 AutocorrectManager.Delegate,
@@ -157,6 +160,8 @@ public class ImeAdapterImpl
     private InputMethodManagerWrapper mInputMethodManagerWrapper;
     private @Nullable ChromiumBaseInputConnection mInputConnection;
     private ChromiumBaseInputConnection.@Nullable Factory mInputConnectionFactory;
+    private @Nullable WeakReference<View> mInputConnectionView;
+    private @Nullable ViewAndroidDelegate mLastViewDelegate;
 
     // NOTE: This object will not be released by Android framework until the matching
     // ResultReceiver in the InputMethodService (IME app) gets gc'ed.
@@ -364,6 +369,7 @@ public class ImeAdapterImpl
         sNativeHelperMap.put(mNativeImeAdapterAndroid, new WeakReference<>(this));
         ImeAdapterImplJni.get().initialize(mNativeImeAdapterAndroid);
         WindowEventObserverManager.from(mWebContents).addObserver(this);
+        ensureViewAndroidDelegate();
         if (ContentFeatureMap.isEnabled(ContentFeatures.ANDROID_PK_AUTOCORRECT_UNDERLINE)
                 || ContentFeatureMap.isEnabled(
                         ContentFeatures.ANDROID_PK_AUTOCORRECT_UNDERLINE_V2)) {
@@ -517,7 +523,23 @@ public class ImeAdapterImpl
         return mTextInputType != TextInputType.NONE && mTextInputMode != WebTextInputMode.NONE;
     }
 
+    private void ensureViewAndroidDelegate() {
+        if (mNativeImeAdapterAndroid == 0) return;
+        ViewAndroidDelegate viewDelegate = mWebContents.getViewAndroidDelegate();
+        if (mLastViewDelegate == viewDelegate) return;
+        if (mLastViewDelegate != null) {
+            mLastViewDelegate.removeObserver(this);
+        }
+        mLastViewDelegate = viewDelegate;
+        if (viewDelegate != null) {
+            viewDelegate.addObserver(this);
+        }
+        resetInputConnectionIfContainerViewChanged(
+                viewDelegate != null ? viewDelegate.getContainerView() : null);
+    }
+
     private View getContainerView() {
+        ensureViewAndroidDelegate();
         var viewDelegate = assumeNonNull(mWebContents.getViewAndroidDelegate());
         if (viewDelegate == null) {
             // This may be null on destruction.
@@ -561,6 +583,7 @@ public class ImeAdapterImpl
         }
         if (mInputConnectionFactory == null) return null;
         View containerView = getContainerView();
+        mInputConnectionView = new WeakReference<>(containerView);
         if (DEBUG_LOGS) Log.i(TAG, "Last text: " + mLastText);
         setInputConnection(
                 mInputConnectionFactory.initializeAndGet(
@@ -837,7 +860,7 @@ public class ImeAdapterImpl
             if (vkPolicy == VirtualKeyboardPolicy.MANUAL) {
                 // policy is manual.
                 if (lastVkVisibilityRequest == VirtualKeyboardVisibilityRequest.SHOW) {
-                    showSoftKeyboard();
+                    showIme();
                 } else if (lastVkVisibilityRequest == VirtualKeyboardVisibilityRequest.HIDE) {
                     hideKeyboard();
                 }
@@ -858,7 +881,7 @@ public class ImeAdapterImpl
                         // There is no API for us to get notified of user's dismissal of keyboard.
                         // Therefore, we should try to show keyboard even when text input type
                         // hasn't changed.
-                        showSoftKeyboard();
+                        showIme();
                     }
                 }
             }
@@ -929,14 +952,20 @@ public class ImeAdapterImpl
         updateInputStateForStylusWriting();
     }
 
-    /** Show soft keyboard only if it is the current keyboard configuration. */
-    private void showSoftKeyboard() {
+    /**
+     * Requests Android's InputMethodManager to show the current IME's input window. This drives
+     * both the virtual (soft) keyboard and hardware-keyboard IME UI (e.g., composition/candidate
+     * bars, Quick Insert, dictation), with the active {@link
+     * android.inputmethodservice.InputMethodService} deciding what to display via {@code
+     * onEvaluateInputViewShown()}.
+     */
+    private void showIme() {
         if (!isValid()) return;
         if (mKeyboardSuppressed) {
-            Log.d(TAG, "showSoftKeyboard: blocked because keyboard is suppressed");
+            Log.d(TAG, "showIme: blocked because keyboard is suppressed");
             return;
         }
-        if (DEBUG_LOGS) Log.i(TAG, "showSoftKeyboard");
+        if (DEBUG_LOGS) Log.i(TAG, "showIme");
         View containerView = getContainerView();
         EventForwarder forwarder = mWebContents.getEventForwarder();
 
@@ -948,7 +977,7 @@ public class ImeAdapterImpl
                         || lastToolType == MotionEvent.TOOL_TYPE_ERASER)
                 && mTextInputType != TextInputType.PASSWORD
                 && !mForceShowKeyboardDuringStylusWriting) {
-            if (DEBUG_LOGS) Log.i(TAG, "showSoftKeyboard: blocked during stylus writing");
+            if (DEBUG_LOGS) Log.i(TAG, "showIme: blocked during stylus writing");
             return;
         }
 
@@ -956,9 +985,7 @@ public class ImeAdapterImpl
                 && isFullscreenOrImmersive(mWebContents, containerView)
                 && forwarder.hasTouchOriginatingInGestureInsets(containerView)) {
             if (DEBUG_LOGS) {
-                Log.i(
-                        TAG,
-                        "showSoftKeyboard: deferred or suppressed due to touch in gesture insets");
+                Log.i(TAG, "showIme: deferred or suppressed due to touch in gesture insets");
             }
             if (!forwarder.hasCurrentTouchExceededTouchSlop()) {
                 setPendingShowKeyboardOnTouchUp(true);
@@ -979,7 +1006,7 @@ public class ImeAdapterImpl
 
         setPendingShowKeyboardOnTouchUp(false);
         if (!hasExceededTouchSlop && focusedNodeAllowsSoftKeyboard()) {
-            showSoftKeyboard();
+            showIme();
         }
     }
 
@@ -1090,6 +1117,27 @@ public class ImeAdapterImpl
         }
     }
 
+    // ViewAndroidDelegate.ContainerViewObserver
+
+    @Override
+    public void onUpdateContainerView(@Nullable ViewGroup view) {
+        resetInputConnectionIfContainerViewChanged(view);
+    }
+
+    private void resetInputConnectionIfContainerViewChanged(@Nullable View view) {
+        if (view != null && mInputConnectionView != null && view == mInputConnectionView.get()) {
+            return;
+        }
+        // The input connection and factory hold the previous container view. Drop them so they
+        // don't keep the old view (and its Activity) alive or reuse a connection bound to it when
+        // the WebContents moves to a new container view.
+        setInputConnection(null);
+        mInputConnectionView = null;
+        if (mInputConnectionFactory != null) {
+            mInputConnectionFactory.onUpdateContainerView();
+        }
+    }
+
     // WindowEventObserver
 
     @Override
@@ -1112,7 +1160,7 @@ public class ImeAdapterImpl
             // By default, we show soft keyboard on keyboard changes. This is useful
             // when the user switches from hardware keyboard to software keyboard.
             // TODO(changwan): check if we can skip this for hardware keyboard configurations.
-            showSoftKeyboard();
+            showIme();
         } else if (focusedNodeEditable()) {
             // The focused node is editable but disllows the virtual keyboard. We may need to
             // show soft keyboard (for IME composition window only) if a hardware keyboard is
@@ -1121,7 +1169,7 @@ public class ImeAdapterImpl
             if (!isHardwareKeyboardAttached()) {
                 hideKeyboard();
             } else {
-                showSoftKeyboard();
+                showIme();
             }
         }
     }
@@ -1130,17 +1178,24 @@ public class ImeAdapterImpl
     public void onWindowFocusChanged(boolean gainFocus) {
         if (DEBUG_LOGS) Log.i(TAG, "onWindowFocusChanged: gainFocus [%b]", gainFocus);
 
-        if (ContentFeatureMap.isEnabled(
-                ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS)) {
-            if (gainFocus) {
-                if (isValid()) {
-                    requestTextInputStateUpdate();
-                }
-            } else {
-                // Due to crbug.com/560321831, we should not hide keyboard when the window loses
-                // focus. This is to prevent issues that the keyboard dialog disappears when users
-                // switch languages.
-                reset();
+        // Preserve editable state on window focus loss so Android keeps the soft keyboard visible
+        // across transient overlays (crbug.com/592235213). On focus regain with a hardware
+        // keyboard, post showIme() to restore IME window visibility (for IME accessory
+        // UI such as Quick Insert / dictation) cleared on focus loss (crbug.com/558115274).
+        if (gainFocus
+                && isValid()
+                && focusedNodeEditable()
+                && isHardwareKeyboardAttached()
+                && ContentFeatureMap.isEnabled(
+                        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS)) {
+            View containerView = getContainerView();
+            if (containerView != null) {
+                containerView.post(
+                        () -> {
+                            if (focusedNodeEditable() && containerView.hasWindowFocus()) {
+                                showIme();
+                            }
+                        });
             }
         }
 
@@ -1151,6 +1206,7 @@ public class ImeAdapterImpl
 
     @Override
     public void onWindowAndroidChanged(@Nullable WindowAndroid windowAndroid) {
+        ensureViewAndroidDelegate();
         if (mInputMethodManagerWrapper != null) {
             mInputMethodManagerWrapper.onWindowAndroidChanged(windowAndroid);
         }
@@ -1259,6 +1315,11 @@ public class ImeAdapterImpl
         assert oldValue != null;
         assert oldValue.get() == this;
         mNativeImeAdapterAndroid = 0;
+        if (mLastViewDelegate != null) {
+            mLastViewDelegate.removeObserver(this);
+            mLastViewDelegate = null;
+        }
+        mInputConnectionView = null;
     }
 
     /**
@@ -1867,7 +1928,7 @@ public class ImeAdapterImpl
                         @Override
                         public void showSoftKeyboard() {
                             mForceShowKeyboardDuringStylusWriting = true;
-                            ImeAdapterImpl.this.showSoftKeyboard();
+                            ImeAdapterImpl.this.showIme();
                             mForceShowKeyboardDuringStylusWriting = false;
                         }
 

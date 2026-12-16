@@ -14,9 +14,10 @@
 #import <vector>
 
 #import "base/apple/foundation_util.h"
-#import "base/functional/callback.h"
 #import "base/functional/callback_helpers.h"
+#import "base/ios/block_types.h"
 #import "base/memory/raw_ptr.h"
+#import "base/run_loop.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "base/test/task_environment.h"
@@ -24,8 +25,10 @@
 #import "base/time/time.h"
 #import "components/password_manager/core/common/browser_assisted_login_type.h"
 #import "components/sync/protocol/webauthn_credential_specifics.pb.h"
+#import "components/trusted_vault/trusted_vault_key_and_version.h"
 #import "components/webauthn/core/browser/passkey_model_utils.h"
 #import "components/webauthn/ios/passkey_types.h"
+#import "device/fido/public/fido_constants.h"
 #import "ios/chrome/common/app_group/app_group_constants.h"
 #import "ios/chrome/common/app_group/app_group_metrics.h"
 #import "ios/chrome/common/credential_provider/ASPasskeyCredentialIdentity+credential.h"
@@ -36,8 +39,8 @@
 #import "ios/chrome/common/credential_provider/archivable_credential_test_util.h"
 #import "ios/chrome/common/credential_provider/constants.h"
 #import "ios/chrome/common/credential_provider/multi_store_credential_store.h"
-#import "ios/chrome/common/credential_provider/passkey_keychain_provider.h"
 #import "ios/chrome/common/credential_provider/passkey_keychain_provider_bridge.h"
+#import "ios/chrome/common/credential_provider/test/fake_passkey_keychain_provider.h"
 #import "ios/chrome/common/credential_provider/ui/passkey_welcome_screen_view_controller.h"
 #import "ios/chrome/common/credential_provider/user_defaults_credential_store.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
@@ -100,6 +103,10 @@
 // is called.
 @property(nonatomic, copy) void (^onPresentViewController)(UIViewController*);
 
+// Optional callback invoked when `presentViewController:animated:completion:`
+// finishes its transition.
+@property(nonatomic, copy) ProceduralBlock onPresentationDidComplete;
+
 // Whether `dismissViewControllerAnimated:completion:` was called.
 @property(nonatomic, assign) BOOL didDismissViewController;
 
@@ -114,9 +121,17 @@
 - (void)presentViewController:(UIViewController*)viewControllerToPresent
                      animated:(BOOL)flag
                    completion:(void (^)(void))completion {
+  ProceduralBlock onPresentationDidComplete = self.onPresentationDidComplete;
   [super presentViewController:viewControllerToPresent
                       animated:NO
-                    completion:completion];
+                    completion:^{
+                      if (completion) {
+                        completion();
+                      }
+                      if (onPresentationDidComplete) {
+                        onPresentationDidComplete();
+                      }
+                    }];
   if (self.onPresentViewController) {
     self.onPresentViewController(viewControllerToPresent);
   }
@@ -140,7 +155,6 @@ using ::base::apple::ObjCCast;
 using ::base::test::TestFuture;
 using ::password_manager::metrics_util::BrowserAssistedLoginType;
 using ::webauthn::PasskeyWelcomeScreenPurpose;
-using ::webauthn::SharedKeyList;
 
 constexpr int kPasskeyBucket = static_cast<int>(
     BrowserAssistedLoginType::kPasskeyStoredInGPMFacilitatedThroughIOSUI);
@@ -181,10 +195,12 @@ NSURL* TestStorageFileURL() {
       URLByAppendingPathComponent:@"credentials"];
 }
 
-// Returns a valid 32-byte trusted vault key for tests.
-webauthn::SharedKey GetTestTrustedVaultKey() {
-  return std::vector<uint8_t>{1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4,
-                              1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4};
+// Returns a valid 32-byte trusted vault key and version for tests.
+trusted_vault::TrustedVaultKeyAndVersion GetTestTrustedVaultKey() {
+  return trusted_vault::TrustedVaultKeyAndVersion(
+      std::vector<uint8_t>{1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4,
+                           1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4},
+      /*version=*/1);
 }
 
 // Creates a passkey `ArchivableCredential` with valid encrypted secrets using
@@ -198,9 +214,9 @@ ArchivableCredential* TestEncryptedPasskeyCredential() {
       webauthn::passkey_model_utils::GeneratePasskeyAndEncryptSecrets(
           SysNSStringToUTF8(kDefaultRpId), user_entity,
           GetTestTrustedVaultKey(),
-          /*trusted_vault_key_version=*/0,
           /*device_authorization_key=*/std::nullopt,
-          /*extension_input_data=*/{}, /*extension_output_data=*/nullptr);
+          /*extension_input_data=*/{}, /*extension_output_data=*/nullptr,
+          device::CoseAlgorithmIdentifier::kEs256);
   return [[ArchivableCredential alloc] initWithFavicon:kDefaultFavicon
                                                   gaia:kDefaultGaia
                                                passkey:generated_passkey.first];
@@ -319,46 +335,6 @@ void CleanStorage() {
       removeObjectForKey:app_group::kCredentialExtensionQuickPasskeyUseCount];
 }
 
-// Fake `PasskeyKeychainProvider` for testing trusted vault key fetches.
-class FakePasskeyKeychainProvider : public PasskeyKeychainProvider {
- public:
-  FakePasskeyKeychainProvider()
-      : PasskeyKeychainProvider(/*metrics_reporting_enabled=*/false),
-        keys_({GetTestTrustedVaultKey()}) {}
-
-  ~FakePasskeyKeychainProvider() override = default;
-
-  void SetKeys(SharedKeyList keys) { keys_ = std::move(keys); }
-  void SetIsEnrolled(bool is_enrolled) { is_enrolled_ = is_enrolled; }
-  void SetHoldCheckEnrolled(bool hold) { hold_check_enrolled_ = hold; }
-
-  // `PasskeyKeychainProvider`:
-  void CheckEnrolled(NSString* gaia, CheckEnrolledCallback callback) override {
-    if (hold_check_enrolled_) {
-      return;
-    }
-    std::move(callback).Run(is_enrolled_, /*error=*/nil);
-  }
-
-  void FetchKeys(NSString* gaia,
-                 webauthn::ReauthenticatePurpose purpose,
-                 webauthn::KeysFetchedCallback callback) override {
-    std::move(callback).Run(keys_, /*error=*/nil);
-  }
-
-  void CheckDegradedRecoverability(
-      NSString* gaia,
-      CheckDegradedRecoverabilityCallback callback) override {
-    std::move(callback).Run(
-        /*in_degraded_recoverability=*/NO, /*error=*/nil);
-  }
-
- private:
-  SharedKeyList keys_;
-  bool is_enrolled_ = true;
-  bool hold_check_enrolled_ = false;
-};
-
 class CredentialProviderViewControllerTest : public PlatformTest {
  protected:
   CredentialProviderViewControllerTest() {
@@ -425,7 +401,9 @@ class CredentialProviderViewControllerTest : public PlatformTest {
     fake_account_verificator_.isValid = YES;
     controller_.accountVerificator = fake_account_verificator_;
 
-    auto fake_provider = std::make_unique<FakePasskeyKeychainProvider>();
+    auto fake_provider = std::make_unique<FakePasskeyKeychainProvider>(
+        std::vector<trusted_vault::TrustedVaultKeyAndVersion>{
+            GetTestTrustedVaultKey()});
     fake_keychain_provider_ = fake_provider.get();
     PasskeyKeychainProviderBridge* bridge =
         [[PasskeyKeychainProviderBridge alloc]
@@ -444,6 +422,7 @@ class CredentialProviderViewControllerTest : public PlatformTest {
     // capture the destroyed fixture's `TestFuture`s.
     [[NSNotificationCenter defaultCenter] removeObserver:controller_];
     controller_.onPresentViewController = nil;
+    controller_.onPresentationDidComplete = nil;
     controller_.mockExtensionContext = nil;
     [mock_extension_context_ stopMocking];
     window_.rootViewController = nil;
@@ -488,7 +467,7 @@ class CredentialProviderViewControllerTest : public PlatformTest {
             initWithFileURL:TestStorageFileURL()];
 
     for (id<Credential> credential : credentials) {
-      [archivable_store addCredential:credential];
+      [archivable_store addOrUpdateCredential:credential];
     }
     TestFuture<NSError*> save_future;
     [archivable_store saveDataWithCompletion:base::CallbackToBlock(
@@ -498,6 +477,82 @@ class CredentialProviderViewControllerTest : public PlatformTest {
     credential_store_ = [[MultiStoreCredentialStore alloc]
         initWithStores:@[ user_defaults_store, archivable_store ]];
     controller_.credentialStore = credential_store_;
+  }
+
+  // Presents `MultiProfilePasskeyCreationViewController` for a passkey
+  // registration request, waits for its presentation transition to complete,
+  // and returns its navigation controller.
+  UINavigationController* PresentMultiProfilePasskeyPrompt(
+      bool require_user_verification = false) {
+    AttachControllerToWindow();
+    base::RunLoop().RunUntilIdle();
+
+    __block BOOL presentation_completed = NO;
+    controller_.onPresentationDidComplete = ^{
+      presentation_completed = YES;
+    };
+    ASAuthorizationPublicKeyCredentialUserVerificationPreference uv_preference =
+        require_user_verification
+            ? ASAuthorizationPublicKeyCredentialUserVerificationPreferenceRequired
+            : ASAuthorizationPublicKeyCredentialUserVerificationPreferenceDiscouraged;
+    [controller_
+        prepareInterfaceForPasskeyRegistration:CreatePasskeyRequest(
+                                                   TestPasskeyCredential(),
+                                                   uv_preference)];
+    bool presented = base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForUIElementTimeout,
+        /*run_message_loop=*/true, ^BOOL {
+          UINavigationController* presented_navigation_controller =
+              ObjCCast<UINavigationController>(
+                  controller_.presentedViewController);
+          return presentation_completed &&
+                 presented_navigation_controller.view.window != nil &&
+                 !presented_navigation_controller.beingPresented &&
+                 !presented_navigation_controller.transitionCoordinator;
+        });
+    controller_.onPresentationDidComplete = nil;
+    if (!presented) {
+      return nil;
+    }
+
+    UINavigationController* navigation_controller =
+        ObjCCast<UINavigationController>(controller_.presentedViewController);
+    MultiProfilePasskeyCreationViewController* prompt_view_controller =
+        ObjCCast<MultiProfilePasskeyCreationViewController>(
+            navigation_controller.topViewController);
+    if (!prompt_view_controller ||
+        navigation_controller.viewControllers.count != 1u) {
+      return nil;
+    }
+    [prompt_view_controller loadViewIfNeeded];
+    return navigation_controller;
+  }
+
+  // Waits for `PasskeyWelcomeScreenViewController` to become the sole settled
+  // view controller on `navigation_controller` and returns it.
+  PasskeyWelcomeScreenViewController* WaitForPasskeyWelcomeScreen(
+      UINavigationController* navigation_controller) {
+    if (!base::test::ios::WaitUntilConditionOrTimeout(
+            base::test::ios::kWaitForUIElementTimeout,
+            /*run_message_loop=*/true, ^BOOL {
+              UIViewController* top_view_controller =
+                  navigation_controller.topViewController;
+              return [top_view_controller
+                         isKindOfClass:[PasskeyWelcomeScreenViewController
+                                           class]] &&
+                     navigation_controller.visibleViewController ==
+                         top_view_controller &&
+                     navigation_controller.viewControllers.count == 1u &&
+                     !navigation_controller.beingPresented &&
+                     !navigation_controller.transitionCoordinator;
+            })) {
+      return nil;
+    }
+    PasskeyWelcomeScreenViewController* welcome_screen_view_controller =
+        ObjCCast<PasskeyWelcomeScreenViewController>(
+            navigation_controller.topViewController);
+    [welcome_screen_view_controller loadViewIfNeeded];
+    return welcome_screen_view_controller;
   }
 
   base::test::SingleThreadTaskEnvironment task_environment_{
@@ -1529,6 +1584,204 @@ TEST_F(
 
   ASSERT_TRUE(cancel_error_future_.Wait());
   EXPECT_EQ(cancel_error_future_.Get().code, ASExtensionErrorCodeUserCanceled);
+}
+
+// Tests that multi-profile passkey enrollment replaces the prompt on the
+// already-presented navigation controller without re-presenting, ignores
+// duplicate welcome-screen requests, and completes registration.
+TEST_F(CredentialProviderViewControllerTest,
+       MultiProfilePasskeyRegistrationEnrollReplacesPromptAndCreatesPasskey) {
+  ConfigureEligiblePasskeyCreationDefaults(
+      /*automatic_passkey_upgrade_enabled=*/YES,
+      /*multi_profile_enabled=*/YES);
+  fake_keychain_provider_->SetIsEnrolled(false);
+
+  UINavigationController* navigation_controller = nil;
+  __weak UIViewController* weak_multi_profile_view_controller = nil;
+
+  @autoreleasepool {
+    navigation_controller = PresentMultiProfilePasskeyPrompt();
+    ASSERT_TRUE(navigation_controller);
+    UIViewController* top_view_controller =
+        navigation_controller.topViewController;
+    weak_multi_profile_view_controller = top_view_controller;
+    [(id<PromoStyleViewControllerDelegate>)
+            top_view_controller didTapPrimaryActionButton];
+  }
+
+  PasskeyWelcomeScreenViewController* welcome_screen_view_controller =
+      WaitForPasskeyWelcomeScreen(navigation_controller);
+  ASSERT_TRUE(welcome_screen_view_controller);
+
+  EXPECT_EQ(controller_.presentedViewController, navigation_controller);
+  EXPECT_FALSE(navigation_controller.presentedViewController);
+  EXPECT_TRUE(WaitForDeallocation(weak_multi_profile_view_controller));
+
+  UINavigationBar* navigation_bar = navigation_controller.navigationBar;
+  UIView* welcome_view = welcome_screen_view_controller.view;
+  UINavigationItem* navigation_item =
+      welcome_screen_view_controller.navigationItem;
+  [navigation_controller.view layoutIfNeeded];
+  [navigation_bar layoutIfNeeded];
+  EXPECT_EQ(welcome_view.window, window_);
+  EXPECT_GT(CGRectGetWidth(welcome_view.bounds), 0.0);
+  EXPECT_GT(CGRectGetHeight(welcome_view.bounds), 0.0);
+  EXPECT_FALSE(navigation_bar.backItem);
+  EXPECT_EQ(navigation_bar.topItem, navigation_item);
+  EXPECT_TRUE(navigation_item.titleView);
+
+  // Duplicate welcome-screen requests remain ignored while visible.
+  [controller_ showWelcomeScreenWithPurpose:PasskeyWelcomeScreenPurpose::kEnroll
+                                 completion:^(UINavigationController*){
+                                 }];
+  EXPECT_EQ(navigation_controller.viewControllers.count, 1u);
+  EXPECT_EQ(navigation_controller.topViewController,
+            welcome_screen_view_controller);
+
+  [(id<PromoStyleViewControllerDelegate>)
+          welcome_screen_view_controller didTapPrimaryActionButton];
+  ASSERT_TRUE(completed_registration_future_.Wait());
+  EXPECT_TRUE(completed_registration_future_.Get());
+  EXPECT_EQ(fake_keychain_provider_->enroll_call_count(), 1);
+  EXPECT_TRUE(controller_.didDismissViewController);
+}
+
+// Tests that multi-profile passkey reauthentication replaces the prompt and
+// tapping Cancel dismisses the navigation controller cleanly.
+TEST_F(CredentialProviderViewControllerTest,
+       MultiProfilePasskeyRegistrationReauthWelcomeScreenCancelExits) {
+  ConfigureEligiblePasskeyCreationDefaults(
+      /*automatic_passkey_upgrade_enabled=*/YES,
+      /*multi_profile_enabled=*/YES);
+  fake_keychain_provider_->SetKeys({});
+
+  UINavigationController* navigation_controller =
+      PresentMultiProfilePasskeyPrompt();
+  ASSERT_TRUE(navigation_controller);
+  [(id<PromoStyleViewControllerDelegate>)
+          navigation_controller.topViewController didTapPrimaryActionButton];
+
+  PasskeyWelcomeScreenViewController* welcome_screen_view_controller =
+      WaitForPasskeyWelcomeScreen(navigation_controller);
+  ASSERT_TRUE(welcome_screen_view_controller);
+  [(id<PromoStyleViewControllerDelegate>)
+          welcome_screen_view_controller didTapSecondaryActionButton];
+
+  ASSERT_TRUE(cancel_error_future_.Wait());
+  EXPECT_EQ(cancel_error_future_.Get().code, ASExtensionErrorCodeUserCanceled);
+  EXPECT_TRUE(controller_.didDismissViewController);
+  EXPECT_EQ(navigation_controller.viewControllers.count, 0u);
+}
+
+// Tests that multi-profile passkey enrollment with no user email presents
+// `GenericErrorViewController` on the already-presented navigation controller.
+TEST_F(CredentialProviderViewControllerTest,
+       MultiProfilePasskeyRegistrationEnrollWithoutEmailShowsGenericError) {
+  ConfigureEligiblePasskeyCreationDefaults(
+      /*automatic_passkey_upgrade_enabled=*/YES,
+      /*multi_profile_enabled=*/YES);
+  [GetGroupUserDefaults()
+      removeObjectForKey:AppGroupUserDefaultsCredentialProviderUserEmail()];
+  fake_keychain_provider_->SetIsEnrolled(false);
+
+  UINavigationController* navigation_controller =
+      PresentMultiProfilePasskeyPrompt();
+  ASSERT_TRUE(navigation_controller);
+  [(id<PromoStyleViewControllerDelegate>)
+          navigation_controller.topViewController didTapPrimaryActionButton];
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, /*run_message_loop=*/true,
+      ^BOOL {
+        UIViewController* presented_view_controller =
+            navigation_controller.presentedViewController;
+        return presented_view_controller != nil &&
+               !presented_view_controller.beingPresented;
+      }));
+  UINavigationController* error_navigation_controller =
+      ObjCCast<UINavigationController>(
+          navigation_controller.presentedViewController);
+  ASSERT_TRUE(error_navigation_controller);
+  EXPECT_TRUE([error_navigation_controller.topViewController
+      isKindOfClass:[GenericErrorViewController class]]);
+}
+
+// Tests that multi-profile passkey registration with required user
+// verification and no device passcode presents the passcode reminder alert on
+// the already-presented navigation controller instead of dropping it on `self`.
+TEST_F(CredentialProviderViewControllerTest,
+       MultiProfilePasskeyRegistrationWithoutPasscodeShowsPasscodeReminder) {
+  ConfigureEligiblePasskeyCreationDefaults(
+      /*automatic_passkey_upgrade_enabled=*/YES,
+      /*multi_profile_enabled=*/YES);
+  fake_reauth_module_.canAttempt = NO;
+  fake_reauth_module_.canAttemptWithBiometrics = NO;
+
+  UINavigationController* navigation_controller =
+      PresentMultiProfilePasskeyPrompt(/*require_user_verification=*/true);
+  ASSERT_TRUE(navigation_controller);
+  [(id<PromoStyleViewControllerDelegate>)
+          navigation_controller.topViewController didTapPrimaryActionButton];
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, /*run_message_loop=*/true,
+      ^BOOL {
+        UIViewController* presented_view_controller =
+            navigation_controller.presentedViewController;
+        return presented_view_controller != nil &&
+               !presented_view_controller.beingPresented;
+      }));
+  UIAlertController* alert_controller = ObjCCast<UIAlertController>(
+      navigation_controller.presentedViewController);
+  ASSERT_TRUE(alert_controller);
+  EXPECT_EQ(alert_controller.actions.count, 2u);
+}
+
+// Tests that when `controller_` has nested presented view controllers (such as
+// a modal presented on top of the credential list),
+// `-topPresentingViewController` walks the full presentation chain so the
+// passcode reminder alert presents on the topmost modal instead of being
+// dropped.
+TEST_F(CredentialProviderViewControllerTest,
+       NestedModalPresentationShowsPasscodeReminderOnTopmostViewController) {
+  AttachControllerToWindow();
+  UIViewController* first_modal = [[UIViewController alloc] init];
+  [controller_ presentViewController:first_modal animated:NO completion:nil];
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, /*run_message_loop=*/true,
+      ^BOOL {
+        return controller_.presentedViewController == first_modal &&
+               !first_modal.beingPresented;
+      }));
+
+  UIViewController* second_modal = [[UIViewController alloc] init];
+  [first_modal presentViewController:second_modal animated:NO completion:nil];
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, /*run_message_loop=*/true,
+      ^BOOL {
+        return first_modal.presentedViewController == second_modal &&
+               !second_modal.beingPresented;
+      }));
+
+  SetUserVerificationRequired();
+  fake_reauth_module_.canAttempt = NO;
+  fake_reauth_module_.canAttemptWithBiometrics = NO;
+
+  [controller_ performUserVerificationIfNeeded:base::CallbackToBlock(
+                                                   uv_future_.GetCallback())];
+
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, /*run_message_loop=*/true,
+      ^BOOL {
+        UIViewController* presented_view_controller =
+            second_modal.presentedViewController;
+        return presented_view_controller != nil &&
+               !presented_view_controller.beingPresented;
+      }));
+  UIAlertController* alert_controller =
+      ObjCCast<UIAlertController>(second_modal.presentedViewController);
+  ASSERT_TRUE(alert_controller);
+  EXPECT_EQ(alert_controller.actions.count, 2u);
 }
 
 // Test that `prepareInterfaceForPasskeyRegistration:` exits with

@@ -259,7 +259,11 @@ bool ExtensionContextMatchesFilter(
 }
 
 // Returns true if `extension` is service worker-based and its worker hasn't
-// run since the extension was last installed or updated.
+// run since the extension was last installed or updated. Installing or
+// updating clears the extension's persisted event listeners (see
+// `ExtensionPrefs::FinishExtensionInfoPrefs()`). Only the worker's next run
+// registers them again, so lifecycle events wait for the worker while this is
+// true.
 bool ServiceWorkerHasNotRunSinceInstallOrUpdate(
     content::BrowserContext* context,
     const Extension& extension) {
@@ -499,14 +503,17 @@ void RuntimeAPI::OnExtensionReloaded(content::BrowserContext* browser_context,
   }
 
   // Dispatch `runtime.onExtensionLoaded` with reason `kReload` when the
-  // extension is reloaded.
+  // extension is reloaded. Wait for the service worker if it hasn't run since
+  // the last install or update.
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&RuntimeEventRouter::DispatchOnExtensionLoadedEvent,
                      base::UnsafeDangling(static_cast<void*>(browser_context_)),
                      extension->id(), api::runtime::OnLoadedReason::kReload,
                      /*previous_version=*/std::nullopt,
-                     /*wait_for_lazy_context=*/false));
+                     /*wait_for_lazy_context=*/
+                     ServiceWorkerHasNotRunSinceInstallOrUpdate(
+                         browser_context_, *extension)));
 }
 
 void RuntimeAPI::OnExtensionUninstalled(
@@ -1036,10 +1043,20 @@ void RuntimeAPI::MaybeDispatchStartupLoadedEvent(
     return;
   }
 
+  // The extension is still enabled, since an unload would have removed it from
+  // `pending_startup_load_extensions_` above.
+  const Extension* extension = ExtensionRegistry::Get(browser_context_)
+                                   ->enabled_extensions()
+                                   .GetByID(extension_id);
+  CHECK(extension);
+
+  // Wait for the service worker if it hasn't run since the last install or
+  // update, for example because Chrome exited before the worker started.
   RuntimeEventRouter::DispatchOnExtensionLoadedEvent(
       browser_context_.get(), extension_id, reason,
       /*previous_version=*/std::nullopt,
-      /*wait_for_lazy_context=*/false);
+      /*wait_for_lazy_context=*/
+      ServiceWorkerHasNotRunSinceInstallOrUpdate(browser_context_, *extension));
 }
 
 ExtensionFunction::ResponseAction RuntimeGetBackgroundPageFunction::Run() {
@@ -1218,14 +1235,14 @@ ExtensionFunction::ResponseAction RuntimeGetContextsFunction::Run() {
 
   auto params = api::runtime::GetContexts::Params::Create(args());
   EXTENSION_FUNCTION_VALIDATE(params);
-  const api::runtime::ContextFilter& filter = params->filter;
+  const std::optional<api::runtime::ContextFilter>& filter = params->filter;
 
   std::vector<api::runtime::ExtensionContext> result;
 
   // Minor optimization: only construct the context if there's a chance it will
   // match the filter.
-  if (!filter.context_types ||
-      std::ranges::contains(*filter.context_types,
+  if (!filter || !filter->context_types ||
+      std::ranges::contains(*filter->context_types,
                             api::runtime::ContextType::kBackground)) {
     if (std::optional<api::runtime::ExtensionContext> worker =
             GetWorkerContext()) {
@@ -1239,10 +1256,12 @@ ExtensionFunction::ResponseAction RuntimeGetContextsFunction::Run() {
                 std::make_move_iterator(frame_contexts.end()));
 
   // Erase any contexts that don't match the specified filter.
-  std::erase_if(result,
-                [&filter](const api::runtime::ExtensionContext& context) {
-                  return !ExtensionContextMatchesFilter(context, filter);
-                });
+  if (filter) {
+    std::erase_if(result,
+                  [&filter](const api::runtime::ExtensionContext& context) {
+                    return !ExtensionContextMatchesFilter(context, *filter);
+                  });
+  }
 
   return RespondNow(
       ArgumentList(api::runtime::GetContexts::Results::Create(result)));

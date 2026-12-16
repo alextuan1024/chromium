@@ -525,6 +525,10 @@ bool AXPlatformNodeDelegate::IsWebContent() const {
   return false;
 }
 
+bool AXPlatformNodeDelegate::IsNativeAdaptedWebContents() const {
+  return false;
+}
+
 bool AXPlatformNodeDelegate::IsTopLevelWebContentRoot() const {
   return false;
 }
@@ -662,9 +666,6 @@ const AXTreeData& AXPlatformNodeDelegate::GetTreeData() const {
 }
 
 ax::mojom::Role AXPlatformNodeDelegate::GetRole() const {
-  // Getting the role is generally the result of an accessibility API call, so
-  // we should reset the auto-disable accessibility code.
-  NotifyAccessibilityApiUsage();
   if (node_)
     return node_->GetRole();
   return GetData().role;
@@ -857,18 +858,6 @@ base::span<const std::string> AXPlatformNodeDelegate::GetStringListAttribute(
   if (node_)
     return node_->GetStringListAttribute(attribute);
   return GetData().GetStringListAttribute(attribute);
-}
-
-bool AXPlatformNodeDelegate::GetStringListAttribute(
-    ax::mojom::StringListAttribute attribute,
-    std::vector<std::string>* value) const {
-  bool found = HasStringListAttribute(attribute);
-  if (found) {
-    base::span<const std::string> string_list =
-        GetStringListAttribute(attribute);
-    value->assign(string_list.begin(), string_list.end());
-  }
-  return found;
 }
 
 const base::StringPairs& AXPlatformNodeDelegate::GetHtmlAttributes() const {

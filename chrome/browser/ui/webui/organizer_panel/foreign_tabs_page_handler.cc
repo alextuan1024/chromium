@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
@@ -34,7 +35,6 @@
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
 #include "chrome/browser/signin/cross_device_signin_promo_manager.h"
 #include "components/signin/public/base/signin_switches.h"
 #endif
@@ -75,10 +75,12 @@ ForeignTabsPageHandler::ForeignTabsPageHandler(
 ForeignTabsPageHandler::~ForeignTabsPageHandler() = default;
 
 void ForeignTabsPageHandler::OpenTab(const std::string& session_tag,
-                                     int32_t session_tab_id) {
+                                     int32_t session_tab_id,
+                                     OpenTabCallback callback) {
+  base::ScopedClosureRunner callback_runner(std::move(callback));
   BrowserWindowInterface* browser =
       webui::GetBrowserWindowInterface(web_contents_);
-  if (!browser) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return;
   }
   content::WebContents* source_web_contents =
@@ -102,9 +104,9 @@ void ForeignTabsPageHandler::OpenTab(const std::string& session_tag,
   if (!open_tabs) {
     return;
   }
-  const sessions::SessionTab* session_tab = nullptr;
-  if (!open_tabs->GetForeignTab(session_tag, tab_id, &session_tab) ||
-      !session_tab || session_tab->navigations.empty()) {
+  const sessions::SessionTab* session_tab =
+      open_tabs->GetForeignTab(session_tag, tab_id);
+  if (!session_tab || session_tab->navigations.empty()) {
     return;
   }
   if (auto* controller = OrganizerPanelController::From(browser)) {
@@ -129,11 +131,12 @@ void ForeignTabsPageHandler::GetForeignTabs(GetForeignTabsCallback callback) {
 
   sync_sessions::OpenTabsUIDelegate* open_tabs =
       session_sync_service->GetOpenTabsUIDelegate();
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  if (!open_tabs || !open_tabs->GetAllForeignSessions(
-                        &sessions, sync_sessions::OpenTabsUIDelegate::
-                                       ForeignSessionFilter::kPresentable)) {
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      open_tabs ? open_tabs->GetAllForeignSessions(
+                      sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
+                          kPresentable)
+                : std::vector<const sync_sessions::SyncedSession*>();
+  if (sessions.empty()) {
     std::move(callback).Run(std::move(result),
                             CanShowCrossDeviceSignInPromo(/*has_tabs=*/false));
     return;
@@ -148,9 +151,9 @@ void ForeignTabsPageHandler::GetForeignTabs(GetForeignTabsCallback callback) {
   std::vector<TabData> all_tabs;
   for (const sync_sessions::SyncedSession* session : sessions) {
     const std::string& session_tag = session->GetSessionTag();
-    std::vector<const sessions::SessionTab*> tabs_in_session;
-    if (!open_tabs->GetForeignSessionTabs(session_tag, &tabs_in_session) ||
-        tabs_in_session.empty()) {
+    std::vector<const sessions::SessionTab*> tabs_in_session =
+        open_tabs->GetForeignSessionTabs(session_tag);
+    if (tabs_in_session.empty()) {
       continue;
     }
 
@@ -202,12 +205,13 @@ void ForeignTabsPageHandler::ShowCrossDeviceSignInPromo() {
   }
   BrowserWindowInterface* browser =
       webui::GetBrowserWindowInterface(web_contents_);
-  if (!browser) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return;
   }
   if (auto* controller = OrganizerPanelController::From(browser)) {
     controller->SetCloseAction(
         OrganizerPanelCloseAction::kOpenCrossDevicePromo);
+    controller->SetOrganizerVisible(false);
   }
   OpenSigninToPhoneQrCodeBubble(browser,
                                 CrossDeviceSigninPromoEntryPoint::kForeignTabs,
@@ -237,7 +241,7 @@ void ForeignTabsPageHandler::OnBrowserWindowInterfaceChanged() {
   OnOrganizerPanelStateChanged(nullptr);
   BrowserWindowInterface* browser =
       webui::GetBrowserWindowInterface(web_contents_);
-  if (!browser) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return;
   }
   if (auto* panel_controller = OrganizerPanelController::From(browser)) {

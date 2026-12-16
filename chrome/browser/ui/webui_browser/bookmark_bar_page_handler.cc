@@ -17,7 +17,6 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/browser/bookmark_node.h"
-#include "components/bookmarks/browser/bookmark_utils.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 
 namespace {
@@ -121,8 +120,8 @@ void WebUIBrowserBookmarkBarPageHandler::GetBookmarkBar(
         bookmark_model_->bookmark_bar_node()->children().size();
     int bookmark_count = std::min(max_bookmarks, bookmark_model_count);
     for (int i = 0; i < bookmark_count; i++) {
-      bookmarks.push_back(GetBookmarkData(
-          bookmark_model_->bookmark_bar_node()->children()[i].get()));
+      bookmarks.push_back(
+          GetBookmarkData(bookmark_model_->bookmark_bar_node()->children()[i]));
     }
   }
 
@@ -130,8 +129,7 @@ void WebUIBrowserBookmarkBarPageHandler::GetBookmarkBar(
 }
 
 void WebUIBrowserBookmarkBarPageHandler::OpenInNewTab(int64_t node_id) {
-  const bookmarks::BookmarkNode* node =
-      bookmarks::GetBookmarkNodeByID(bookmark_model_, node_id);
+  const bookmarks::BookmarkNode* node = bookmark_model_->GetNodeById(node_id);
   bookmarks::OpenAllIfAllowed(
       browser_, {node}, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       bookmarks::OpenAllBookmarksContext::kNone,

@@ -4,12 +4,15 @@
 
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_mediator.h"
 
+#import <CoreLocation/CoreLocation.h>
+
 #import <algorithm>
 #import <memory>
 #import <optional>
 #import <utility>
 
 #import "base/cancelable_callback.h"
+#import "base/check.h"
 #import "base/functional/bind.h"
 #import "base/functional/callback.h"
 #import "base/location.h"
@@ -17,6 +20,7 @@
 #import "base/strings/sys_string_conversions.h"
 #import "base/time/time.h"
 #import "base/timer/timer.h"
+#import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/feature_constants.h"
 #import "components/feature_engagement/public/tracker.h"
 #import "components/prefs/ios/pref_observer_bridge.h"
@@ -30,12 +34,13 @@
 #import "ios/chrome/browser/assistant/ui/assistant_container_view_controller.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
+#import "ios/chrome/browser/geolocation/model/geolocation_manager.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actuation_worklog_view_data.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_actor_task_store.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_actor_task_store_manager.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_mediator_delegate.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_mediator_event_handler.h"
+#import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_snackbar_manager.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_ui_state_manager.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_session_metrics_manager.h"
@@ -70,7 +75,6 @@
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_message.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/identity_manager_factory.h"
@@ -83,6 +87,7 @@ using enum AssistantContainerDetent;
 using ios::provider::GeminiClientMode;
 using ios::provider::GeminiDormantReason;
 using ios::provider::GeminiErrorCode;
+using ios::provider::GeminiLocationPermissionState;
 using ios::provider::GeminiViewMode;
 using ios::provider::GeminiViewState;
 
@@ -128,6 +133,52 @@ bool IsPageContextComputationEligible(
     ios::provider::GeminiPageContextComputationState state) {
   return state == ios::provider::GeminiPageContextComputationState::kSuccess ||
          state == ios::provider::GeminiPageContextComputationState::kPending;
+}
+
+// Returns whether `startup_state` requests auto-submitting a non-empty prompt.
+bool IsAutoSubmitStartupState(GeminiStartupState* startup_state) {
+  return startup_state.shouldAutoSubmit &&
+         startup_state.prepopulatedPrompt.length > 0;
+}
+
+// Returns whether Chrome has OS-level location authorization.
+bool IsOSLocationAuthorized(CLAuthorizationStatus status) {
+  switch (status) {
+    case kCLAuthorizationStatusAuthorizedAlways:
+    case kCLAuthorizationStatusAuthorizedWhenInUse:
+      return true;
+    case kCLAuthorizationStatusNotDetermined:
+    case kCLAuthorizationStatusRestricted:
+    case kCLAuthorizationStatusDenied:
+      return false;
+  }
+  // `CLAuthorizationStatus` is an OS-provided enum (and may also come from a
+  // persisted cache); fail closed for any unrecognized runtime value.
+  return false;
+}
+
+// Resolves the Gemini location permission state from Chrome's OS location
+// authorization and the Gemini precise location preference. `pref_service`
+// must be non-null.
+GeminiLocationPermissionState ResolveLocationPermissionState(
+    PrefService* pref_service) {
+  CHECK(pref_service);
+  if (!IsOSLocationAuthorized(
+          [GeolocationManager sharedInstance].authorizationStatus)) {
+    // There is no dedicated state for the Gemini preference being on while OS
+    // permission is not granted; returning `kBWGAndOSDisabled` prevents the
+    // SDK from prompting for or using device location.
+    return GeminiLocationPermissionState::kBWGAndOSDisabled;
+  }
+
+  // When `IsGeminiPreciseLocationEnabled()` is off, the Gemini-level toggle is
+  // not shown in settings, so follow Chrome's OS location authorization.
+  if (IsGeminiPreciseLocationEnabled() &&
+      !pref_service->GetBoolean(prefs::kIOSBWGPreciseLocationSetting)) {
+    return GeminiLocationPermissionState::kBWGDisabled;
+  }
+
+  return GeminiLocationPermissionState::kFullyGranted;
 }
 
 // Internal C++ observer for `WebStateList` active `WebState` changes.
@@ -214,6 +265,10 @@ class GeminiContainerMediatorTabHelperObserver
   // Badge.
   BOOL _hasTriggeredGeminiLiveIPH;
   BOOL _hasTriggeredGeminiLiveNewBadge;
+  // Whether the "What can Gemini do" suggestion was shown during the current
+  // Gemini session. Its feature engagement trigger event is recorded once when
+  // the session ends, so the suggestion stays visible for the whole session.
+  BOOL _hasShownWhatCanGeminiDoSuggestion;
   // State manager for container UI state transitions.
   GeminiContainerUIStateManager* _stateManager;
   // Observer for `WebStateList` active `WebState` changes.
@@ -318,25 +373,18 @@ class GeminiContainerMediatorTabHelperObserver
 
 - (BOOL)shouldShowSuggestionChipsForEntryPoint:
     (gemini::EntryPoint)entryPoint {
-  if (entryPoint == gemini::EntryPoint::AtMemorySearch) {
+  if ([GeminiContainerUIStateManager
+          shouldSuppressSuggestionChipsForEntryPoint:entryPoint]) {
     return NO;
   }
 
   GeminiTabHelper* geminiTabHelper = [self activeTabHelper];
-  if (!geminiTabHelper) {
-    return NO;
-  }
-
-  bool shouldShow = geminiTabHelper->ShouldShowSuggestionChips();
-  if (IsAppSwitcherAISummarizationEnabled() &&
-      entryPoint == gemini::EntryPoint::AppSwitcherAISummarization) {
-    shouldShow = false;
-  }
-  return shouldShow;
+  return geminiTabHelper && geminiTabHelper->ShouldShowSuggestionChips();
 }
 
-- (void)fetchZeroStateSuggestions:(GeminiStartupState*)startupState {
-  if (!self.zeroStateConsumer || !startupState) {
+- (void)fetchZeroStateSuggestions {
+  if (!self.zeroStateConsumer ||
+      !_stateManager.currentUIState.zeroStateVisible) {
     return;
   }
 
@@ -344,9 +392,10 @@ class GeminiContainerMediatorTabHelperObserver
   BOOL pageContextDetached =
       ios::provider::GetCurrentPageContextAttachmentState() ==
       ios::provider::GeminiPageContextAttachmentState::kDetached;
-  if (!geminiTabHelper || pageContextDetached || _activePageContextIneligible ||
+  if (_stateManager.zeroStateSuggestionChipsSuppressed || !geminiTabHelper ||
+      pageContextDetached || _activePageContextIneligible ||
       ![self isPageContextEligibleForTabHelper:geminiTabHelper] ||
-      ![self shouldShowSuggestionChipsForEntryPoint:startupState.entryPoint]) {
+      !geminiTabHelper->ShouldShowSuggestionChips()) {
     [self setZeroStateSuggestions:@[]];
     return;
   }
@@ -378,7 +427,7 @@ class GeminiContainerMediatorTabHelperObserver
 - (void)prepareForPresentation {
   [self cancelPendingPresentation];
 
-  if (!_startupState.shouldAutoSubmit) {
+  if (!IsAutoSubmitStartupState(self.startupState)) {
     [self notifyReadyForPresentationWithPageContext:nil];
     return;
   }
@@ -415,6 +464,11 @@ class GeminiContainerMediatorTabHelperObserver
   }
   _initialPageContext = nil;
   [self onFloatyInvoked];
+
+  if (IsIOSGeminiBottomSheetMigrationEnabled()) {
+    [self.snackbarManager
+        showSnackbarIfAccountMismatchedForStartupState:_startupState];
+  }
 }
 
 - (void)onFloatyInvoked {
@@ -425,6 +479,7 @@ class GeminiContainerMediatorTabHelperObserver
   if (IsIOSGeminiBottomSheetMigrationEnabled()) {
     [_sessionMetricsManager sessionDismissed];
   }
+  [_gatewayManager.sessionHandler recordSessionDismissed];
 
   feature_engagement::Tracker* tracker =
       _profile ? feature_engagement::TrackerFactory::GetForProfile(_profile)
@@ -438,7 +493,12 @@ class GeminiContainerMediatorTabHelperObserver
       tracker->Dismissed(feature_engagement::kIPHiOSGeminiLiveNewBadgeFeature);
       _hasTriggeredGeminiLiveNewBadge = NO;
     }
+    if (_hasShownWhatCanGeminiDoSuggestion) {
+      tracker->NotifyEvent(
+          feature_engagement::events::kIOSGeminiWhatCanGeminiDoTriggered);
+    }
   }
+  _hasShownWhatCanGeminiDoSuggestion = NO;
 
   [self cancelPageContextGeneration];
   [_stateManager reset];
@@ -473,8 +533,8 @@ class GeminiContainerMediatorTabHelperObserver
   _sharedTabsManager = nullptr;
   _sessionMetricsManager = nil;
   self.fullscreenHandler = nil;
-  _fullscreenController = nullptr;
   self.snackbarHandler = nil;
+  self.snackbarManager = nil;
   _consumer = nil;
   _webStateList = nullptr;
   _prefObserverBridge.reset();
@@ -494,6 +554,12 @@ class GeminiContainerMediatorTabHelperObserver
   }
   _startupState = startupState;
   gemini::EntryPoint entryPoint = startupState.entryPoint;
+
+  // TODO(crbug.com/590866607): Revisit updating entry-point suggestion chip
+  // suppression on `_stateManager` right before fetching zero-state
+  // suggestions.
+  [_stateManager updateSuggestionChipsSuppressionForEntryPoint:entryPoint];
+  [self fetchZeroStateSuggestions];
 
   [self updateSharedTabsForActiveWebState];
 
@@ -519,15 +585,17 @@ class GeminiContainerMediatorTabHelperObserver
       [self shouldShowPageLoadingSnackbarOnOpeningInvocationForEntryPoint:
                 entryPoint]);
 
-  if (startupState.isMismatchedAccount &&
-      IsAppSwitcherAISummarizationEnabled()) {
-    ios::provider::ShowAccountSnackbar();
-  }
-
   if (IsIOSGeminiBottomSheetMigrationEnabled()) {
-    [self exitFullscreen];
-    // Assumes it's minimized.
-    [_containerHandler animateAssistantContainerToDetent:kMedium];
+    if (!IsAutoSubmitStartupState(startupState)) {
+      [self exitFullscreen];
+      // Assumes it's minimized.
+      [_containerHandler animateAssistantContainerToDetent:kMedium];
+    }
+    [self.snackbarManager
+        showSnackbarIfAccountMismatchedForStartupState:startupState];
+  } else if (startupState.isMismatchedAccount &&
+             IsAppSwitcherAISummarizationEnabled()) {
+    ios::provider::ShowAccountSnackbar();
   }
 
   [self requestActivePageContextGeneration];
@@ -745,8 +813,10 @@ class GeminiContainerMediatorTabHelperObserver
     return;
   }
 
-  [self fetchZeroStateSuggestions:_startupState];
+  // Update `_stateManager` before fetching so zero state is visible and
+  // entry-point suggestion chip suppression is cleared first.
   [_stateManager handleNewChat];
+  [self fetchZeroStateSuggestions];
 }
 
 - (void)responseCancelledWithReason:(GeminiCancelType)reason {
@@ -768,6 +838,11 @@ class GeminiContainerMediatorTabHelperObserver
 - (void)didFinishLoadingConversationWithID:(NSString*)conversationID
                                      error:(NSError*)error {
   [_stateManager didFinishLoadingConversationWithID:conversationID error:error];
+  // Loading failures fall back to zero state in `_stateManager`, so fetch
+  // suggestions that were skipped while loading the previous conversation.
+  if (error) {
+    [self fetchZeroStateSuggestions];
+  }
 }
 
 - (void)inputPlateDidChangePageContextAttachment:(BOOL)isAttached {
@@ -776,6 +851,29 @@ class GeminiContainerMediatorTabHelperObserver
 
 - (void)inputPlateDidChangeNanoBananaAttachment:(BOOL)isSelected {
   [self updateZeroStateMediumDetentHeight];
+}
+
+- (void)didPresentDiscoveryBannerWithType:
+            (ios::provider::GeminiDiscoveryBannerType)bannerType
+                           conversationID:(NSString*)conversationID {
+  if (bannerType !=
+      ios::provider::GeminiDiscoveryBannerType::kPersonalization) {
+    return;
+  }
+  [_stateManager handlePersonalizationNoticeVisibilityChanged:YES];
+  [self setZeroStateSuggestions:@[]];
+}
+
+- (void)didDismissDiscoveryBannerWithType:
+            (ios::provider::GeminiDiscoveryBannerType)bannerType
+                           conversationID:(NSString*)conversationID {
+  if (bannerType !=
+          ios::provider::GeminiDiscoveryBannerType::kPersonalization ||
+      !_stateManager.zeroStateSuggestionChipsSuppressed) {
+    return;
+  }
+  [_stateManager handlePersonalizationNoticeVisibilityChanged:NO];
+  [self fetchZeroStateSuggestions];
 }
 
 - (void)didRequestToDetachTabWithID:(NSString*)tabID {
@@ -790,7 +888,7 @@ class GeminiContainerMediatorTabHelperObserver
         tabID, ios::provider::GeminiPageContextAttachmentState::kAttached);
   }
   if ([self isActiveTabID:tabID]) {
-    [self fetchZeroStateSuggestions:_startupState];
+    [self fetchZeroStateSuggestions];
   }
 }
 
@@ -897,10 +995,12 @@ class GeminiContainerMediatorTabHelperObserver
   config.shouldAnimatePresentation = YES;
   config.lastInteractionURLDifferent =
       geminiTabHelper->IsLastInteractionUrlDifferent();
+  const bool isBottomSheetMigrationEnabled =
+      IsIOSGeminiBottomSheetMigrationEnabled();
   config.shouldShowSuggestionChips =
       [self shouldShowSuggestionChipsForEntryPoint:startupState.entryPoint] &&
-      !IsIOSGeminiBottomSheetMigrationEnabled();
-  if (IsAppSwitcherAISummarizationEnabled() &&
+      !isBottomSheetMigrationEnabled;
+  if (!isBottomSheetMigrationEnabled && IsAppSwitcherAISummarizationEnabled() &&
       startupState.isMismatchedAccount) {
     config.shouldShowAccountSnackbar = YES;
   }
@@ -926,20 +1026,23 @@ class GeminiContainerMediatorTabHelperObserver
   // the current user.
   if (tracker && gemini::IsFeatureAvailable(gemini::Feature::kLive, _profile) &&
       !IsGeminiLiveIPHDisabled()) {
-    config.shouldShowGeminiLiveIPH = tracker->ShouldTriggerHelpUI(
+    config.shouldShowGeminiLiveTooltip = tracker->ShouldTriggerHelpUI(
         feature_engagement::kIPHiOSGeminiLiveIPHFeature);
     config.shouldShowGeminiLiveNewBadge = tracker->ShouldTriggerHelpUI(
         feature_engagement::kIPHiOSGeminiLiveNewBadgeFeature);
-    _hasTriggeredGeminiLiveIPH = config.shouldShowGeminiLiveIPH;
+    _hasTriggeredGeminiLiveIPH = config.shouldShowGeminiLiveTooltip;
     _hasTriggeredGeminiLiveNewBadge = config.shouldShowGeminiLiveNewBadge;
   } else {
-    config.shouldShowGeminiLiveIPH = NO;
+    config.shouldShowGeminiLiveTooltip = NO;
     config.shouldShowGeminiLiveNewBadge = NO;
   }
+  // TODO(crbug.com/516087005): Remove once ios_internal migrates to
+  // `shouldShowGeminiLiveTooltip`.
+  config.shouldShowGeminiLiveIPH = config.shouldShowGeminiLiveTooltip;
   config.geminiLiveIPHText = l10n_util::GetNSString(IDS_IOS_GEMINI_LIVE_IPH);
 
   config.geminiLocationPermissionState =
-      ios::provider::GeminiLocationPermissionState::kUnknown;
+      ResolveLocationPermissionState(_profile->GetPrefs());
   config.pageContext = pageContext;
   GeminiService* geminiService = GeminiServiceFactory::GetForProfile(_profile);
   config.needsAccountCapabilityRestriction =
@@ -953,6 +1056,8 @@ class GeminiContainerMediatorTabHelperObserver
 
 - (void)didChangeUIState:(GeminiContainerUIState)containerUIState {
   [self.consumer updateZeroStateVisibility:containerUIState.zeroStateVisible];
+  [self.consumer setHasPadding:(containerUIState.detent !=
+                                AssistantContainerDetent::kMinimized)];
   [self updateWorklogDisplayModeForUIState:containerUIState];
   [self.consumer setActuationActive:containerUIState.actuating];
 
@@ -974,6 +1079,8 @@ class GeminiContainerMediatorTabHelperObserver
   [self.containerHandler
       setAssistantContainerGrabberHidden:!containerUIState.hasGrabber
                                 animated:YES];
+  ios::provider::SetShouldShowInputPlate(containerUIState.InputPlateVisible());
+  ios::provider::SetShouldShowHeader(containerUIState.HeaderVisible());
 }
 
 #pragma mark - GeminiContainerMutator
@@ -984,6 +1091,10 @@ class GeminiContainerMediatorTabHelperObserver
       animateAssistantContainerToDetent:AssistantContainerDetent::kLarge
                                duration:duration
                                   curve:curve];
+}
+
+- (void)keyboardDidHide {
+  [self updateZeroStateMediumDetentHeight];
 }
 
 - (void)containerDidChangeActuationHeight:(CGFloat)height {
@@ -999,6 +1110,14 @@ class GeminiContainerMediatorTabHelperObserver
   if (_stateManager.currentUIState.detent == kMedium) {
     [self.containerHandler animateAssistantContainerToDetent:kMedium];
   }
+}
+
+- (void)containerDidRequestActuationIntervention {
+  if (!_stateManager.currentUIState.actuating) {
+    return;
+  }
+  // The medium detent fits the compact worklog and the intervention.
+  [self.containerHandler animateAssistantContainerToDetent:kMedium];
 }
 
 #pragma mark - TabGridStateObserving
@@ -1027,13 +1146,9 @@ class GeminiContainerMediatorTabHelperObserver
 
 // Exits fullscreen mode.
 - (void)exitFullscreen {
-  if (IsFullscreenRefactoringEnabled()) {
-    [self.fullscreenHandler
-        exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
-                         animated:YES];
-  } else {
-    _fullscreenController->ExitFullscreen();
-  }
+  [self.fullscreenHandler
+      exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                       animated:YES];
 }
 
 // Updates the zero-state consumer with fetched `suggestions` and adapts the
@@ -1057,6 +1172,13 @@ class GeminiContainerMediatorTabHelperObserver
   ++_zeroStateSuggestionsRequestID;
   [self.zeroStateConsumer setZeroStateSuggestions:suggestions];
   [self updateZeroStateMediumDetentHeight];
+
+  for (ZeroStateSuggestion* suggestion in suggestions) {
+    if (suggestion.type == gemini::InputType::kWhatCanGeminiDo) {
+      _hasShownWhatCanGeminiDoSuggestion = YES;
+      break;
+    }
+  }
 }
 
 // Returns whether the page context of `tabHelper` can be attached: the user
@@ -1138,8 +1260,9 @@ class GeminiContainerMediatorTabHelperObserver
 
 // Sets up the initial UI state for the container.
 - (void)setupInitialUIState {
+  GeminiStartupState* startupState = self.startupState;
   GeminiConfiguration* config =
-      [self createGeminiConfigurationForActiveWebState:_startupState
+      [self createGeminiConfigurationForActiveWebState:startupState
                                            pageContext:_initialPageContext];
   if (!config) {
     return;
@@ -1149,15 +1272,33 @@ class GeminiContainerMediatorTabHelperObserver
       ios::provider::GetFloatyViewControllerWithConfiguration(config);
   [self.consumer setGeminiViewController:geminiViewController];
 
-  [self fetchZeroStateSuggestions:_startupState];
+  if (startupState) {
+    [_stateManager
+        updateSuggestionChipsSuppressionForEntryPoint:startupState.entryPoint];
+  }
 
   [self.containerHandler setAssistantContainerLargestUndimmedDetent:
                              AssistantContainerDetent::kMinimized];
-  [_stateManager
-      setupInitialUIStateWithConversation:config.serverID.length > 0];
+  if (IsIOSGeminiBottomSheetMigrationEnabled()) {
+    BOOL isAutoSubmit = IsAutoSubmitStartupState(startupState);
+    [_sessionMetricsManager
+        setInitialDetent:isAutoSubmit ? kMinimized : kMedium];
+    if (isAutoSubmit) {
+      [_stateManager setupInitialUIStateForAutoSubmit];
+    } else {
+      [_stateManager
+          setupInitialUIStateWithConversation:config.serverID.length > 0];
+    }
+  } else {
+    [_stateManager
+        setupInitialUIStateWithConversation:config.serverID.length > 0];
+  }
 
-  // In initial zero state the view shouldn't be focused for input.
-  [self.consumer dismissKeyboard];
+  [self fetchZeroStateSuggestions];
+
+  if (_stateManager.shouldFocusInputPlateOnInitialInvocation) {
+    ios::provider::FocusInputPlate();
+  }
 }
 
 - (GeminiTabHelper*)activeTabHelper {
@@ -1243,8 +1384,8 @@ class GeminiContainerMediatorTabHelperObserver
       pageContext.geminiPageContextComputationState);
   if (_activePageContextIneligible) {
     [self setZeroStateSuggestions:@[]];
-  } else if (wasIneligible && _stateManager.currentUIState.zeroStateVisible) {
-    [self fetchZeroStateSuggestions:_startupState];
+  } else if (wasIneligible) {
+    [self fetchZeroStateSuggestions];
   }
 }
 
@@ -1295,9 +1436,7 @@ class GeminiContainerMediatorTabHelperObserver
       newTabHelper->AddObserver(_tabHelperObserver.get());
       [self onPageContextUpdated:newActive];
     }
-    if (_stateManager.currentUIState.zeroStateVisible) {
-      [self fetchZeroStateSuggestions:_startupState];
-    }
+    [self fetchZeroStateSuggestions];
   }
 }
 
@@ -1336,9 +1475,7 @@ class GeminiContainerMediatorTabHelperObserver
   }
 
   [self updateFloatyWithPartialPageContext];
-  if (_stateManager.currentUIState.zeroStateVisible) {
-    [self fetchZeroStateSuggestions:_startupState];
-  }
+  [self fetchZeroStateSuggestions];
 }
 
 - (void)onWebStateListDestroyed {

@@ -203,6 +203,67 @@ class ParseArgsUnitTest(unittest.TestCase):
 
   @mock.patch('xcode_util.is_local_run', return_value=True)
   @mock.patch('xcode_util.version', return_value=('20.0', '123abc'))
+  @mock.patch('iossim_util.get_simulator_list', return_value={'runtimes': []})
+  def test_parse_args_default_xcode_build_version_ignored_locally(
+    self, *_mocks
+  ):
+    cmd = [
+      '--out-dir',
+      'some/dir',
+      '--default-xcode-build-version',
+      '27A266a',
+    ]
+    runner = run.Runner()
+    runner.parse_args(cmd)
+    self.assertEqual('123abc', runner.args.xcode_build_version)
+    self.assertNotIn('--default-xcode-build-version', runner.test_args)
+
+  @mock.patch('xcode_util.is_local_run', return_value=False)
+  def test_parse_args_default_xcode_build_version_bot(self, _):
+    cmd = [
+      '--out-dir',
+      'some/dir',
+      '--default-xcode-build-version',
+      '27A266a',
+    ]
+    runner = run.Runner()
+    runner.parse_args(cmd)
+    self.assertEqual('27a266a', runner.args.xcode_build_version)
+    self.assertNotIn('--default-xcode-build-version', runner.test_args)
+
+  @mock.patch('xcode_util.is_local_run', return_value=False)
+  def test_parse_args_default_xcode_build_version_bot_override(self, _):
+    cmd = [
+      '--out-dir',
+      'some/dir',
+      '--default-xcode-build-version',
+      '27A266a',
+      '--xcode-build-version',
+      '16e140',
+    ]
+    runner = run.Runner()
+    runner.parse_args(cmd)
+    self.assertEqual('16e140', runner.args.xcode_build_version)
+
+  @mock.patch('xcode_util.is_local_run', return_value=False)
+  def test_parse_args_missing_xcode_build_version_bot(self, _):
+    cmd = [
+      '--out-dir',
+      'some/dir',
+    ]
+    runner = run.Runner()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+      with self.assertRaises(SystemExit) as ctx:
+        runner.parse_args(cmd)
+    self.assertEqual(ctx.exception.code, 2)
+    self.assertRegex(
+      stderr_buf.getvalue(),
+      'must specify --xcode-build-version on bot',
+    )
+
+  @mock.patch('xcode_util.is_local_run', return_value=True)
+  @mock.patch('xcode_util.version', return_value=('20.0', '123abc'))
   @mock.patch('iossim_util.get_simulator_list', side_effect=FileNotFoundError)
   def test_parse_args_xcrun_missing(self, *_mocks):
     cmd = [
@@ -397,6 +458,43 @@ class ParseArgsUnitTest(unittest.TestCase):
     self.assertTrue(runner.args.xcodebuild_sim_runner)
     self.assertTrue(runner.args.restart)
     self.assertEquals(runner.args.clones, 2)
+
+  def test_parse_args_reboot_device_before_test(self):
+    cmd = [
+      '--app',
+      './foo-Runner.app',
+      '--host-app',
+      './bar.app',
+      '--xcodebuild-device-runner',
+      '--xctest',
+      '--reboot-device-before-test',
+      # Required
+      '--xcode-build-version',
+      '123abc',
+      '--out-dir',
+      'some/dir',
+    ]
+    runner = run.Runner()
+    runner.parse_args(cmd)
+    self.assertTrue(runner.args.reboot_device_before_test)
+
+  def test_parse_args_reboot_device_before_test_default(self):
+    cmd = [
+      '--app',
+      './foo-Runner.app',
+      '--host-app',
+      './bar.app',
+      '--xcodebuild-device-runner',
+      '--xctest',
+      # Required
+      '--xcode-build-version',
+      '123abc',
+      '--out-dir',
+      'some/dir',
+    ]
+    runner = run.Runner()
+    runner.parse_args(cmd)
+    self.assertFalse(runner.args.reboot_device_before_test)
 
   def test_parse_args_record_video_without_xcode_parallelization(self):
     """
@@ -1423,6 +1521,61 @@ class RunnerInstallXcodeTest(test_runner_test.TestCase):
       rc = self.runner.run(None)
       self.assertEqual(rc, 1)
       self.assertEqual(mock_tr.call_args[1]['benchmark_name'], 'bling.startup')
+
+  @mock.patch('xcode_util.is_local_run', return_value=False)
+  @mock.patch('test_runner.defaults_delete')
+  @mock.patch('xcode_util.install_xcode', autospec=True, return_value=True)
+  @mock.patch('xcode_util.check_xcode_exists_in_apps', return_value=False)
+  @mock.patch('xcodebuild_runner.DeviceXcodeTestRunner')
+  def test_reboot_device_before_test_passed_to_xcode_device_runner(
+    self, mock_tr, _exists, _install, _defaults, _local
+  ):
+    mock_tr.return_value.launch.return_value = True
+    mock_tr.return_value.logs = {}
+    mock_tr.return_value.test_results = {'version': 3, 'tests': {}}
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cmd = [
+        '--app',
+        './foo-Runner.app',
+        '--host-app',
+        './bar.app',
+        '--xcodebuild-device-runner',
+        '--xctest',
+        '--xcode-build-version',
+        'testXcodeVersion',
+        '--out-dir',
+        tmpdir,
+      ]
+      self.assertEqual(run.Runner().run(cmd), 0)
+      self.assertFalse(mock_tr.call_args[1]['reboot_device_before_test'])
+      self.assertEqual(
+        run.Runner().run(cmd + ['--reboot-device-before-test']), 0
+      )
+      self.assertTrue(mock_tr.call_args[1]['reboot_device_before_test'])
+
+  @mock.patch('xcode_util.is_local_run', return_value=False)
+  @mock.patch('test_runner.defaults_delete')
+  @mock.patch('xcode_util.install_xcode', autospec=True, return_value=True)
+  @mock.patch('xcode_util.check_xcode_exists_in_apps', return_value=False)
+  @mock.patch('test_runner.DeviceTestRunner')
+  def test_reboot_device_before_test_passed_to_device_runner(
+    self, mock_tr, _exists, _install, _defaults, _local
+  ):
+    mock_tr.return_value.launch.return_value = True
+    mock_tr.return_value.logs = {}
+    mock_tr.return_value.test_results = {'version': 3, 'tests': {}}
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cmd = [
+        '--xcode-build-version',
+        'testXcodeVersion',
+        '--out-dir',
+        tmpdir,
+        '--reboot-device-before-test',
+      ]
+      self.assertEqual(run.Runner().run(cmd), 0)
+      self.assertTrue(mock_tr.call_args[1]['reboot_device_before_test'])
 
   @mock.patch('xcode_util.is_local_run', return_value=False)
   @mock.patch('test_runner.defaults_delete')

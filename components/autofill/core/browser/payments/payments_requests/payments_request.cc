@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "base/check.h"
-#include "base/check_op.h"
+#include "base/i18n/language_tag.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
@@ -130,7 +130,7 @@ base::DictValue PaymentsRequest::BuildChromeUserContext(
 
 base::DictValue PaymentsRequest::BuildAddressDictionary(
     const AutofillProfile& profile,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     bool include_non_location_data) {
   base::DictValue postal_address;
 
@@ -174,7 +174,7 @@ base::DictValue PaymentsRequest::BuildAddressDictionary(
 
 base::DictValue PaymentsRequest::BuildCreditCardDictionary(
     const CreditCard& credit_card,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     const std::string& pan_field_name) {
   base::DictValue card;
   card.Set("unique_id", credit_card.guid());
@@ -199,21 +199,23 @@ base::DictValue PaymentsRequest::BuildCreditCardDictionary(
 }
 
 // static
-void PaymentsRequest::AppendStringIfNotEmpty(const AutofillProfile& profile,
-                                             const FieldType& type,
-                                             const std::string& app_locale,
-                                             base::ListValue& list) {
+void PaymentsRequest::AppendStringIfNotEmpty(
+    const AutofillProfile& profile,
+    const FieldType& type,
+    const base::i18n::LanguageTag& app_locale,
+    base::ListValue& list) {
   std::u16string value = profile.GetInfo(type, app_locale);
   if (!value.empty())
     list.Append(value);
 }
 
 // static
-void PaymentsRequest::SetStringIfNotEmpty(const FormGroup& form_group,
-                                          const FieldType& type,
-                                          const std::string& app_locale,
-                                          const std::string& path,
-                                          base::DictValue& dictionary) {
+void PaymentsRequest::SetStringIfNotEmpty(
+    const FormGroup& form_group,
+    const FieldType& type,
+    const base::i18n::LanguageTag& app_locale,
+    const std::string& path,
+    base::DictValue& dictionary) {
   std::u16string value = form_group.GetInfo(type, app_locale);
   if (!value.empty())
     dictionary.Set(path, std::move(value));
@@ -221,26 +223,25 @@ void PaymentsRequest::SetStringIfNotEmpty(const FormGroup& form_group,
 
 std::vector<std::pair<int, int>>
 PaymentsRequest::ParseSupportedCardBinRangesString(
-    const std::string& supported_card_bin_ranges_string) {
+    std::string_view supported_card_bin_ranges_string) {
   std::vector<std::pair<int, int>> supported_card_bin_ranges;
-  std::vector<std::string> range_strings =
-      base::SplitString(supported_card_bin_ranges_string, ",",
-                        base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+  std::vector<std::string_view> range_strings =
+      base::SplitStringPiece(supported_card_bin_ranges_string, ",",
+                             base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
 
-  for (std::string& range_string : range_strings) {
-    std::vector<std::string> range = base::SplitString(
-        range_string, "-", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
-    DCHECK(range.size() <= 2);
-    int start;
-    base::StringToInt(range[0], &start);
-    if (range.size() == 1) {
-      supported_card_bin_ranges.emplace_back(start, start);
-    } else {
-      int end;
-      base::StringToInt(range[1], &end);
-      DCHECK_LE(start, end);
-      supported_card_bin_ranges.emplace_back(start, end);
+  for (std::string_view range_string : range_strings) {
+    std::vector<std::string_view> range = base::SplitStringPiece(
+        range_string, "-", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
+    if (range.empty() || range.size() > 2) {
+      continue;
     }
+    int start = 0;
+    int end = 0;
+    if (!base::StringToInt(range.front(), &start) ||
+        !base::StringToInt(range.back(), &end) || start < 0 || start > end) {
+      continue;
+    }
+    supported_card_bin_ranges.emplace_back(start, end);
   }
   return supported_card_bin_ranges;
 }

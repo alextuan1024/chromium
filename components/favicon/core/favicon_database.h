@@ -149,8 +149,10 @@ class FaviconDatabase {
   bool TouchOnDemandFavicon(const GURL& icon_url, base::Time time);
 
   // Returns the id of the entry in the favicon database with the specified
-  // `icon_url` and `icon_type` that has an existing mapping to `page_origin`
-  // (and 0 if no entry exists). See crbug.com/1300214 for more context.
+  // `icon_url` and `icon_type` that has an existing regular (non-redirect)
+  // mapping to `page_origin` (and 0 if no entry exists). Only `http`, `https`,
+  // and `file` origins are supported; other origins return 0. See
+  // crbug.com/1300214 and crbug.com/575086107 for more context.
   favicon_base::FaviconID GetFaviconIDForFaviconURL(
       const GURL& icon_url,
       favicon_base::IconType icon_type,
@@ -249,32 +251,6 @@ class FaviconDatabase {
   std::vector<favicon_base::FaviconID> GetFaviconsLastUpdatedBefore(
       base::Time time,
       int max_count);
-
-  // The class to enumerate icon mappings. Use InitIconMappingEnumerator to
-  // initialize.
-  class IconMappingEnumerator {
-   public:
-    IconMappingEnumerator();
-
-    IconMappingEnumerator(const IconMappingEnumerator&) = delete;
-    IconMappingEnumerator& operator=(const IconMappingEnumerator&) = delete;
-
-    ~IconMappingEnumerator();
-
-    // Get the next icon mapping, return false if no more are available.
-    bool GetNextIconMapping(IconMapping* icon_mapping);
-
-   private:
-    friend class FaviconDatabase;
-
-    // Used to query database and return the data for filling IconMapping in
-    // each call of GetNextIconMapping().
-    sql::Statement statement_;
-  };
-
-  // Return all icon mappings of the given `icon_type`.
-  bool InitIconMappingEnumerator(favicon_base::IconType type,
-                                 IconMappingEnumerator* enumerator);
 
   // Remove all data except that associated with the passed page urls.
   // Returns false in case of failure.  A nested transaction is used,

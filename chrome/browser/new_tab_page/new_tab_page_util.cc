@@ -4,13 +4,20 @@
 
 #include "chrome/browser/new_tab_page/new_tab_page_util.h"
 
+#include <string>
+#include <string_view>
+
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/hash/hash.h"
+#include "base/i18n/language_tag.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/global_features.h"
+#include "chrome/browser/launchpad/launchpad_service_factory.h"
 #include "chrome/browser/new_tab_page/modules/modules_constants.h"
 #include "chrome/browser/new_tab_page/modules/modules_switches.h"
 #include "chrome/browser/new_tab_page/prefs/ntp_pref_names.h"
@@ -18,6 +25,7 @@
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/common/pref_names.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/ntp_tiles/features.h"
 #include "components/ntp_tiles/most_visited_sites.h"
 #include "components/optimization_guide/core/optimization_guide_logger.h"
@@ -66,7 +74,9 @@ bool IsOsSupportedForDrive() {
 }
 
 bool IsInUS() {
-  return g_browser_process->GetApplicationLocale() == "en-US" &&
+  return g_browser_process->GetFeatures()
+                 ->application_locale_storage()
+                 ->GetTag() == base::i18n::GetKnownLanguageTag("en-US") &&
          GetVariationsServiceCountryCode(
              g_browser_process->variations_service()) == "us";
 }
@@ -139,6 +149,26 @@ bool IsDriveModuleEnabledForProfile(bool is_managed_profile, Profile* profile) {
   return true;
 }
 
+bool IsDriveWidgetEnabled() {
+  if (!IsFeatureEnabled(ntp_features::kNtpWidgetPlatform)) {
+    return false;
+  }
+
+  if (!IsOsSupportedForDrive()) {
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformDriveParam.name, false,
+                        "unsupported os");
+    return false;
+  }
+
+  if (!ntp_features::kNtpWidgetPlatformDriveParam.Get()) {
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformDriveParam.name, false,
+                        "param disabled");
+    return false;
+  }
+
+  return true;
+}
+
 bool IsEnUSLocaleOnlyFeatureEnabled(const base::Feature& ntp_feature) {
   if (base::FeatureList::GetInstance()->IsFeatureOverridden(ntp_feature.name)) {
     return base::FeatureList::IsEnabled(ntp_feature);
@@ -190,16 +220,36 @@ bool IsGoogleCalendarModuleEnabled(bool is_managed_profile, Profile* profile) {
   return IsFeatureEnabled(ntp_features::kNtpCalendarModule);
 }
 
-bool IsLaunchpadWidgetEnabled(Profile* profile) {
+bool IsLaunchpadWidgetEnabled(bool is_managed_profile, Profile* profile) {
   if (!IsProfileSignedIn(profile)) {
-    LogModuleEnablement(ntp_features::kNtpLaunchpadWidget, false,
-                        "not signed in");
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformLaunchpadParam.name,
+                        false, "not signed in");
     return false;
   }
 
-  // TODO(b/586620914): Check for pContext service availability.
+  if (is_managed_profile) {
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformLaunchpadParam.name,
+                        false, "managed account");
+    return false;
+  }
 
-  return IsFeatureEnabled(ntp_features::kNtpLaunchpadWidget);
+  if (!IsFeatureEnabled(ntp_features::kNtpWidgetPlatform)) {
+    return false;
+  }
+
+  if (!ntp_features::kNtpWidgetPlatformLaunchpadParam.Get()) {
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformLaunchpadParam.name,
+                        false, "param disabled");
+    return false;
+  }
+
+  if (!LaunchpadServiceFactory::GetForProfile(profile)) {
+    LogModuleEnablement(ntp_features::kNtpWidgetPlatformLaunchpadParam.name,
+                        false, "launchpad service unavailable");
+    return false;
+  }
+
+  return true;
 }
 
 bool IsMostRelevantTabResumeModuleEnabled(Profile* profile) {
@@ -212,7 +262,10 @@ bool IsMostRelevantTabResumeModuleEnabled(Profile* profile) {
   return g_browser_process &&
          page_content_annotations::features::
              ShouldExecutePageVisibilityModelOnPageContent(
-                 g_browser_process->GetApplicationLocale()) &&
+                 std::string(g_browser_process->GetFeatures()
+                                 ->application_locale_storage()
+                                 ->GetTag()
+                                 .tag_string())) &&
          base::FeatureList::IsEnabled(
              ntp_features::kNtpMostRelevantTabResumptionModule);
 }
@@ -258,10 +311,9 @@ bool IsProfileSignedIn(Profile* profile) {
 }
 
 // Grants `ntp::IsManagedProfile()` access to the private
-// `signin::IdentityManager::FindExtendedPrimaryAccountInfo()`, which, unlike
-// the public `FindExtendedAccountInfo()` when
-// `switches::kSkipRefreshTokenCheckInIdentityManager` is disabled, doesn't
-// require refresh tokens to be loaded.
+// `signin::IdentityManager::FindExtendedPrimaryAccountInfo()`. The public
+// `FindExtendedAccountInfo()` returns the same info now that it doesn't require
+// refresh tokens to be loaded.
 // TODO(crbug.com/40183609): Remove once the private call is gone.
 class NewTabPageIdentityManagerAccess {
  private:
@@ -286,6 +338,12 @@ bool IsManagedProfile(Profile* profile) {
                  .IsManaged() == signin::Tribool::kTrue;
 }
 
+bool IsWidgetPlatformEnabled(const PrefService* pref_service) {
+  return pref_service &&
+         base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+         !pref_service->IsManagedPreference(prefs::kNtpModulesVisible);
+}
+
 }  // namespace ntp
 
 std::string GetVariationsServiceCountryCode(
@@ -302,10 +360,16 @@ std::string GetVariationsServiceCountryCode(
 void LogModuleEnablement(const base::Feature& feature,
                          bool enabled,
                          const std::string& reason) {
+  LogModuleEnablement(feature.name, enabled, reason);
+}
+
+void LogModuleEnablement(std::string_view name,
+                         bool enabled,
+                         const std::string& reason) {
   OPTIMIZATION_GUIDE_LOGGER(
       optimization_guide_common::mojom::LogSource::NTP_MODULE,
       OptimizationGuideLogger::GetInstance())
-      << feature.name << (enabled ? " enabled: " : " disabled: ") << reason;
+      << name << (enabled ? " enabled: " : " disabled: ") << reason;
 }
 
 void LogModuleDismissed(const base::Feature& feature,

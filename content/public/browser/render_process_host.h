@@ -40,7 +40,6 @@
 #include "services/network/public/mojom/url_loader_factory.mojom-forward.h"
 #include "third_party/blink/public/common/oom_intervention/oom_intervention_types.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
-#include "third_party/blink/public/mojom/background_sync/background_sync.mojom.h"
 #include "third_party/blink/public/mojom/buckets/bucket_manager_host.mojom-forward.h"
 #include "third_party/blink/public/mojom/cache_storage/cache_storage.mojom-forward.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_manager.mojom.h"
@@ -178,11 +177,12 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
   // are counted by GetCurrentRenderProcessCountForTesting().
   enum class RenderProcessCountMode {
     // Counts all initialized, non-dead, non-spare RenderProcessHosts, including
-    // processes that only host prerendered frames or currently host no frames.
+    // processes that only host prerendered or idle prewarmed speculative frames
+    // or currently host no frames.
     kIncludePrerenderOnlyOrEmptyProcess,
 
-    // Excludes RenderProcessHosts that only host prerendered frames or
-    // currently host no RenderFrameHosts (i.e., where
+    // Excludes RenderProcessHosts that only host prerendered or idle prewarmed
+    // speculative frames, or currently host no RenderFrameHosts (i.e., where
     // IsOnlyHostingPrerenderedFramesOrEmpty() is true, such as transient
     // speculative/prewarm prerender processes or worker-only processes).
     kExcludePrerenderOnlyOrEmptyProcess,
@@ -273,12 +273,13 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
   virtual void OnImmersiveXrSessionStopped() = 0;
   virtual bool HasImmersiveXrSessionForTesting() const = 0;
 
-  // Returns true if the process is hosting a Top Chrome WebUI, e.g., Tab
-  // Search, Side Panel, Initial WebUI. High-privilege WebUIs that share
-  // processes use this to ensure they don't share with non-Top Chrome WebUIs.
-  //
-  // This function is defined on all platforms, but is expected to always return
-  // false on platforms that do not support Top Chrome WebUIs, e.g., Android.
+  // Returns true if this process was created for a Top Chrome WebUI (a WebUI
+  // that is part of the embedder's browser UI rather than web content, e.g.
+  // Tab Search in Chrome), i.e. for a `SiteInstance` whose site URL satisfies
+  // `ContentBrowserClient::ShouldUseTopChromeWebUIProcess()`. The value is set
+  // once when the process is created. Such a renderer is launched with
+  // `--top-chrome-webui` and gets Top Chrome WebUI-specific behavior, and the
+  // browser process also checks this to treat the process differently.
   virtual bool IsForTopChromeWebUI() const = 0;
 
   // Returns true if the GPU channel should be established early for this
@@ -295,8 +296,13 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
   // Indicates whether the current RenderProcessHost hosts privileged content
   // (a WebContents created with PrivilegedParams). Privileged content always
   // requires a dedicated process, so a process either hosts only privileged
-  // content or none. This is set when the process is created, before the
-  // process lock is applied, so it is reliable during process setup.
+  // content or none. Backed by ProcessLock::is_privileged(): for newly created
+  // processes, SetProcessLock() runs before Init() so this is already true
+  // during RenderProcessWillLaunch() and OnRenderProcessHostCreated(); for warm
+  // spare processes, this is false during spare warmup and becomes true when
+  // SetProcessLock() runs prior to
+  // ContentBrowserClient::OnRendererProcessLockedStateUpdated() (and remains
+  // false in --single-process mode where processes are not locked).
   virtual bool IsPrivileged() = 0;
 
   // Indicates whether the current RenderProcessHost is running with JavaScript
@@ -472,12 +478,6 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
   // The function is exported only for supporting MockRenderProcessHost
   // and should not be called outside of content/.
   virtual void GraduateSpareToNormalRendererPriority() = 0;
-
-  // Returns if the renderer is still of the lowest priority on Android.
-  // Since the spare renderer priority update is asynchronous on Android,
-  // the function will return true until it gets the update complete
-  // callback for GraduateSpareToNormalRendererPriority.
-  virtual bool ShouldThrottleNavigationForSpareRendererGraduation() = 0;
 
   // Return the highest importance of all widgets in this process.
   // It might be boosted by the priority override.
@@ -764,14 +764,6 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
       mojo::PendingReceiver<media::mojom::FuchsiaMediaCodecProvider>
           receiver) = 0;
 #endif
-  virtual void CreateOneShotSyncService(
-      const blink::StorageKey& storage_key,
-      mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
-          receiver) = 0;
-  virtual void CreatePeriodicSyncService(
-      const blink::StorageKey& storage_key,
-      mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
-          receiver) = 0;
   virtual void BindQuotaManagerHost(
       const blink::StorageKey& storage_key,
       mojo::PendingReceiver<blink::mojom::QuotaManagerHost> receiver) = 0;
@@ -838,9 +830,9 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
 
   // Note: The following two methods are exposed here rather than kept
   // internal to RenderProcessHostImpl so that callers like
-  // RenderFrameHostImpl::MaybeGenerateCrashReport() can inspect unresponsive
-  // state without unsafe downcasts, ensuring compatibility with test
-  // environments where GetProcess() returns a MockRenderProcessHost.
+  // crash_report::MaybeGenerate() can inspect unresponsive state without
+  // unsafe downcasts, ensuring compatibility with test environments where
+  // GetProcess() returns a MockRenderProcessHost.
 
   // Returns the JavaScript call stack captured while the renderer process was
   // unresponsive, if any.
@@ -893,15 +885,16 @@ class CONTENT_EXPORT RenderProcessHost : public IPC::Listener,
   // a cost on every call.
   virtual uint64_t GetPrivateMemoryFootprint() = 0;
 
-  // Returns whether the process is only hosting RFHs in prerendered pages
-  // or no RFHs at all. This is for internal use only, and is only exposed here
-  // to support MockRenderProcessHost usage in tests.
+  // Returns whether the process is only hosting RFHs in prerendered pages,
+  // idle prewarmed speculative RFHs, or no RFHs at all. This is for internal
+  // use only, and is only exposed here to support MockRenderProcessHost usage
+  // in tests.
   virtual bool IsOnlyHostingPrerenderedFramesOrEmpty() = 0;
 
   // Returns whether the process is hosting any outermost main frame RFH that
-  // has not yet committed or any RFH that is currently loading. This is for
-  // internal use only, and is only exposed here to support
-  // MockRenderProcessHost usage in tests.
+  // has not yet committed or any RFH that is currently loading, excluding idle
+  // prewarmed speculative RFHs. This is for internal use only, and is only
+  // exposed here to support MockRenderProcessHost usage in tests.
   virtual bool HasLoadingFrames() const = 0;
 
   // Static management functions -----------------------------------------------

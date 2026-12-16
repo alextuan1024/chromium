@@ -4,9 +4,6 @@
 
 package org.chromium.content.browser.input;
 
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.SystemClock;
@@ -85,7 +82,7 @@ public class ImeTest {
         mRule.fullyLoadUrl(UrlUtils.getIsolatedTestFileUrl(ImeActivityTestRule.INPUT_FORM_HTML));
         mRule.assertWaitForKeyboardStatus(false);
 
-        DOMUtils.clickNode(mRule.getWebContents(), "input_text");
+        mRule.clickNode("input_text");
         mRule.assertWaitForKeyboardStatus(true);
 
         // Hide keyboard when navigating.
@@ -688,7 +685,8 @@ public class ImeTest {
         mRule.assertWaitForSelectActionBarStatus(true);
 
         // Long press will first change selection region, and then trigger IME app to show up.
-        // See RenderFrameImpl::didChangeSelection() and RenderWidget::didHandleGestureEvent().
+        // See WebLocalFrameImpl::DidChangeSelection() and
+        // WebFrameWidgetImpl::DidHandleGestureEvent().
         mRule.waitAndVerifyUpdateSelection(1, 0, 24, 0, 29);
 
         // Now IME app wants to finish composing text because an external selection
@@ -848,13 +846,7 @@ public class ImeTest {
     @SmallTest
     @Feature({"TextInput"})
     public void testImePaste() throws Exception {
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    ClipboardManager clipboardManager =
-                            (ClipboardManager)
-                                    mRule.getActivity().getSystemService(Context.CLIPBOARD_SERVICE);
-                    clipboardManager.setPrimaryClip(ClipData.newPlainText("blarg", "blarg"));
-                });
+        mRule.setClip("blarg");
 
         mRule.paste();
         // Paste is a two step process when there is a non-zero selection.
@@ -1007,7 +999,7 @@ public class ImeTest {
     @Test
     @SmallTest
     @Feature({"TextInput", "Main"})
-    @DisabledTest(message = "https://crbug.com/1222342")
+    @DisableIf.Device(DeviceFormFactor.AUTOMOTIVE) // https://crbug.com/580803463
     public void testDeleteMultiCharacterCodepoint() throws Throwable {
         // This smiley is a multi character codepoint.
         final String smiley = "\uD83D\uDE0A";
@@ -1603,6 +1595,9 @@ public class ImeTest {
     @Test
     @MediumTest
     @Feature({"TextInput"})
+    @DisableIf.Build(
+            sdk_is_greater_than = Build.VERSION_CODES.TIRAMISU,
+            message = "https://crbug.com/590803615")
     public void testInputTextEvents_ComposingText() throws Throwable {
         mRule.setComposingText("a", 1);
         mRule.waitAndVerifyUpdateSelection(0, 1, 1, 0, 1);

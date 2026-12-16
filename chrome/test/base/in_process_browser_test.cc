@@ -15,6 +15,7 @@
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/lazy_instance.h"
 #include "base/location.h"
 #include "base/memory/weak_ptr.h"
@@ -72,6 +73,8 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar_controller_util.h"
 #include "chrome/browser/ui/views/toolbar/webui_test_utils.h"
+#include "chrome/browser/ui/waap/waap_utils.h"
+#include "chrome/browser/ui/waap/window_creation.h"
 #include "chrome/common/chrome_constants.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_paths.h"
@@ -113,6 +116,10 @@
 #include "ui/base/page_transition_types.h"
 #include "ui/base/test/ui_controls.h"
 #include "ui/base/ui_base_features.h"
+
+#if BUILDFLAG(IS_POSIX)
+#include "base/base_switches.h"
+#endif
 
 #if BUILDFLAG(IS_MAC)
 #include "base/apple/scoped_nsautorelease_pool.h"
@@ -532,10 +539,25 @@ void InProcessBrowserTest::SetUp() {
   // here.
   command_line->AppendSwitch(switches::kDisableAutoReload);
 
+#if !EXPENSIVE_TEST_LOGIC_IS_ON() && !defined(OFFICIAL_BUILD) && \
+    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC))
+  // Skip spawning crashpad_handler processes and initializing Crash Reports
+  // databases in fast non-official test builds. Tests verifying Crashpad
+  // behavior can remove this switch in SetUpCommandLine() or append
+  // --enable-crash-reporter-for-testing.
+  command_line->AppendSwitch(switches::kDisableCrashpadForTesting);
+#endif
+
   // Allow subclasses to change the command line before running any tests.
   SetUpCommandLine(command_line);
   // Add command line arguments that are used by all InProcessBrowserTests.
   SetUpDefaultCommandLine(command_line);
+
+#if BUILDFLAG(IS_POSIX)
+  if (command_line->HasSwitch(switches::kEnableCrashReporterForTesting)) {
+    command_line->RemoveSwitch(switches::kDisableCrashpadForTesting);
+  }
+#endif
 
   // PoissonAllocationSampler's TLS slots need to be set up before
   // MainThreadStackSamplingProfiler, which can allocate TLS slots of its own.
@@ -747,6 +769,22 @@ size_t InProcessBrowserTest::GetTestPreCount() {
   return count;
 }
 
+// static
+BrowserWindowInterface* InProcessBrowserTest::CreateBrowserWindowForTesting(
+    BrowserWindowCreateParams create_params) {
+  return waap::CreateBrowserWindowAndRecordCreationSource(
+      std::move(create_params), waap::NewWindowCreationSource::kTest);
+}
+
+// static
+void InProcessBrowserTest::CreateBrowserWindowForTesting(
+    BrowserWindowCreateParams create_params,
+    base::OnceCallback<void(BrowserWindowInterface*)> callback) {
+  waap::CreateBrowserWindowAndRecordCreationSource(
+      std::move(create_params), waap::NewWindowCreationSource::kTest,
+      std::move(callback));
+}
+
 void InProcessBrowserTest::CreatedBrowserMainParts(
     content::BrowserMainParts* parts) {
   BrowserTestBase::CreatedBrowserMainParts(parts);
@@ -913,7 +951,7 @@ BrowserWindowInterface* InProcessBrowserTest::OpenURLOffTheRecord(
 // Creates a browser with a single tab (about:blank), waits for the tab to
 // finish loading and shows the browser.
 BrowserWindowInterface* InProcessBrowserTest::CreateBrowser(Profile* profile) {
-  BrowserWindowInterface* browser = CreateBrowserWindow(
+  BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(profile, /*from_user_gesture=*/true));
   AddBlankTabAndShow(browser);
   return browser;
@@ -926,17 +964,17 @@ BrowserWindowInterface* InProcessBrowserTest::CreateIncognitoBrowser(
     profile = browser()->GetProfile();
   }
   // Create a new browser with using the incognito profile.
-  BrowserWindowInterface* incognito = CreateBrowserWindow(
-      BrowserWindowCreateParams(profile->GetPrimaryOTRProfile(
-                                    /*create_if_needed=*/true),
-                                /*from_user_gesture=*/true));
+  BrowserWindowInterface* incognito =
+      CreateBrowserWindowForTesting(BrowserWindowCreateParams(
+          profile->GetPrimaryOTRProfile(/*create_if_needed=*/true),
+          /*from_user_gesture=*/true));
   AddBlankTabAndShow(incognito);
   return incognito;
 }
 
 BrowserWindowInterface* InProcessBrowserTest::CreateBrowserForPopup(
     Profile* profile) {
-  BrowserWindowInterface* browser = CreateBrowserWindow(
+  BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(BrowserWindowInterface::TYPE_POPUP, profile,
                                 /*from_user_gesture=*/true));
   AddBlankTabAndShow(browser);
@@ -947,7 +985,7 @@ BrowserWindowInterface* InProcessBrowserTest::CreateBrowserForApp(
     const std::string& app_name,
     Profile* profile) {
   BrowserWindowInterface* browser =
-      CreateBrowserWindow(BrowserWindowCreateParams::CreateForApp(
+      CreateBrowserWindowForTesting(BrowserWindowCreateParams::CreateForApp(
           app_name, /*trusted_source=*/false, gfx::Rect(), profile,
           /*user_gesture=*/true));
   AddBlankTabAndShow(browser);
@@ -967,7 +1005,7 @@ BrowserWindowInterface* InProcessBrowserTest::CreateGuestBrowser() {
       guest_profile.GetPrimaryOTRProfile(/*create_if_needed=*/true);
 
   // Create browser and add tab.
-  BrowserWindowInterface* browser = CreateBrowserWindow(
+  BrowserWindowInterface* browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(guest_profile_otr,
                                 /*from_user_gesture=*/true));
   AddBlankTabAndShow(browser);

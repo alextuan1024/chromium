@@ -271,6 +271,8 @@ class CONTENT_EXPORT RenderViewHostImpl
   void OnBackForwardCacheTimeout();
   void MaybeEvictFromBackForwardCache();
   void EnforceBackForwardCacheSizeLimit();
+  // RenderWidgetHostOwnerDelegate:
+  bool EvictIfInBackForwardCache(uint64_t reason) override;
 
   PageLifecycleStateManager* GetPageLifecycleStateManager() {
     return page_lifecycle_state_manager_.get();
@@ -404,6 +406,12 @@ class CONTENT_EXPORT RenderViewHostImpl
   // Whether the renderer-side `blink::WebView` is created. Becomes false when
   // the renderer crashes.
   bool renderer_view_created_ = false;
+
+  // Whether a renderer process exit has been reported to `delegate_` since the
+  // renderer-side `blink::WebView` was last created. Used to avoid reporting
+  // the exit again when the browser later ends the process because nothing
+  // live is left in it.
+  bool reported_renderer_exit_ = false;
 
   // Routing ID for the main frame's RenderFrameHost.
   int main_frame_routing_id_;

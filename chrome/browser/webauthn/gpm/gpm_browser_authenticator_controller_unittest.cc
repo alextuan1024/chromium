@@ -16,6 +16,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/run_loop.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
@@ -24,6 +25,7 @@
 #include "chrome/browser/trusted_vault/trusted_vault_service_factory.h"
 #include "chrome/browser/webauthn/authenticator_request_dialog_model.h"
 #include "chrome/browser/webauthn/gpm/gpm_browser_authenticator.h"
+#include "chrome/browser/webauthn/gpm/local_user_verification.h"
 #include "chrome/browser/webauthn/gpm_enclave_controller.h"
 #include "chrome/browser/webauthn/passkey_model_factory.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
@@ -37,6 +39,7 @@
 #include "components/trusted_vault/test/fake_trusted_vault_client.h"
 #include "components/trusted_vault/test/mock_trusted_vault_throttling_connection.h"
 #include "components/trusted_vault/trusted_vault_connection.h"
+#include "components/trusted_vault/trusted_vault_key_and_version.h"
 #include "components/trusted_vault/trusted_vault_server_constants.h"
 #include "components/trusted_vault/trusted_vault_service.h"
 #include "components/webauthn/core/browser/passkey_model.h"
@@ -62,11 +65,11 @@ using Step = AuthenticatorRequestDialogModel::Step;
 constexpr char kRpId[] = "example.com";
 constexpr char kOrigin[] = "https://example.com";
 constexpr char kUserEmail[] = "user@example.com";
-constexpr int32_t kKeyVersion = 7;
 
-const std::vector<uint8_t> kTrustedVaultKey = {
-    1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
-    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+const trusted_vault::TrustedVaultKeyAndVersion kTrustedVaultKey(
+    {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+    /*version=*/7);
 
 class GpmBrowserAuthenticatorControllerTest
     : public ChromeRenderViewHostTestHarness {
@@ -126,7 +129,7 @@ class GpmBrowserAuthenticatorControllerTest
 
   void SetRegistrationStateResult(
       AuthenticationFactorsResult::State state,
-      std::optional<int32_t> key_version = kKeyVersion) {
+      std::optional<int32_t> key_version = kTrustedVaultKey.version) {
     AuthenticationFactorsResult result;
     result.state = state;
     result.key_version = key_version;
@@ -158,10 +161,11 @@ class GpmBrowserAuthenticatorControllerTest
             kRpId,
             webauthn::PasskeyModel::UserEntity(std::move(user_id), "user",
                                                "User"),
-            kTrustedVaultKey, kKeyVersion,
+            kTrustedVaultKey,
             /*device_authorization_key=*/std::nullopt,
             webauthn::passkey_model_utils::ExtensionInputData(),
-            /*extension_output_data=*/nullptr);
+            /*extension_output_data=*/nullptr,
+            device::CoseAlgorithmIdentifier::kEs256);
     passkey.set_hidden(hidden);
     PasskeyModelFactory::GetForProfile(profile())->CreatePasskey(passkey);
     return passkey;
@@ -169,6 +173,8 @@ class GpmBrowserAuthenticatorControllerTest
 
  protected:
   base::test::ScopedFeatureList feature_list_;
+  webauthn::ScopedLocalUserVerificationOverride local_uv_override_{
+      /*supported=*/true};
   CoreAccountInfo account_info_;
   raw_ptr<trusted_vault::FakeTrustedVaultClient> passkeys_vault_client_ =
       nullptr;
@@ -177,8 +183,8 @@ class GpmBrowserAuthenticatorControllerTest
 TEST_F(GpmBrowserAuthenticatorControllerTest, MakeCredentialReady) {
   sync_pb::WebauthnCredentialSpecifics existing = AddTestPasskey();
   auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
-  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey},
-                                    kKeyVersion, std::nullopt);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
   SetRegistrationStateResult(AuthenticationFactorsResult::State::kRecoverable);
 
   base::test::TestFuture<GpmBrowserAuthenticatorRequest> request_future;
@@ -189,20 +195,21 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, MakeCredentialReady) {
   ASSERT_TRUE(base::test::RunUntil([&] {
     return controller.account_state_for_testing() == AccountState::kReady;
   }));
+  EXPECT_EQ(controller.GetUserVerificationMethod(),
+            EnclaveUserVerificationMethod::kUVKeyWithSystemUI);
 
   controller.OnGPMCreationSelected();
   EXPECT_EQ(model->step(), Step::kGPMCreatePasskey);
 
   controller.OnGPMCreationConfirmed();
+  EXPECT_EQ(local_uv_override_.verify_call_count(), 1);
   GpmBrowserAuthenticatorRequest request = request_future.Take();
-  EXPECT_FALSE(request.user_verified);
+  EXPECT_TRUE(request.user_verified);
   const auto* make_data =
       std::get_if<GpmBrowserAuthenticatorRequest::MakeCredential>(
           &request.data);
   ASSERT_TRUE(make_data);
-  EXPECT_EQ(
-      make_data->trusted_vault_key,
-      trusted_vault::TrustedVaultKeyAndVersion(kTrustedVaultKey, kKeyVersion));
+  EXPECT_EQ(make_data->trusted_vault_key, kTrustedVaultKey);
   EXPECT_THAT(make_data->existing_cred_ids,
               testing::ElementsAre(base::ToVector(
                   base::as_byte_span(existing.credential_id()))));
@@ -212,10 +219,11 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, MakeCredentialReady) {
           kRpId,
           webauthn::PasskeyModel::UserEntity(std::vector<uint8_t>{5, 6, 7, 8},
                                              "user2", "User 2"),
-          kTrustedVaultKey, kKeyVersion,
+          kTrustedVaultKey,
           /*device_authorization_key=*/std::nullopt,
           webauthn::passkey_model_utils::ExtensionInputData(),
-          /*extension_output_data=*/nullptr);
+          /*extension_output_data=*/nullptr,
+          device::CoseAlgorithmIdentifier::kEs256);
   request.save_passkey_callback.Run(new_passkey);
 
   std::vector<sync_pb::WebauthnCredentialSpecifics> saved =
@@ -224,11 +232,13 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, MakeCredentialReady) {
   EXPECT_EQ(saved.size(), 2u);
 }
 
+// `kGetAssertion` becomes ready immediately from cached local keys without
+// querying `TrustedVaultConnection` for registration state.
 TEST_F(GpmBrowserAuthenticatorControllerTest, GetAssertionReady) {
   sync_pb::WebauthnCredentialSpecifics passkey = AddTestPasskey();
   auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
-  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey},
-                                    kKeyVersion, std::nullopt);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
 
   base::test::TestFuture<GpmBrowserAuthenticatorRequest> request_future;
   GpmBrowserAuthenticatorController controller(
@@ -241,12 +251,14 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, GetAssertionReady) {
 
   controller.OnGPMPasskeySelected(
       base::ToVector(base::as_byte_span(passkey.credential_id())));
+  EXPECT_EQ(local_uv_override_.verify_call_count(), 1);
   GpmBrowserAuthenticatorRequest request = request_future.Take();
+  EXPECT_TRUE(request.user_verified);
   const auto* get_data =
       std::get_if<GpmBrowserAuthenticatorRequest::GetAssertion>(&request.data);
   ASSERT_TRUE(get_data);
   EXPECT_EQ(get_data->trusted_vault_keys,
-            std::vector<std::vector<uint8_t>>{kTrustedVaultKey});
+            std::vector<std::vector<uint8_t>>{kTrustedVaultKey.key});
   EXPECT_EQ(get_data->entity.credential_id(), passkey.credential_id());
 }
 
@@ -283,14 +295,19 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, RecoveryFlow) {
   controller.OnGPMTrustThisComputer();
   EXPECT_EQ(model->step(), Step::kGPMRecoverSecurityDomain);
 
-  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey},
-                                    kKeyVersion, std::nullopt);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
   GpmBrowserAuthenticatorRequest request = request_future.Take();
+  EXPECT_EQ(controller.account_state_for_testing(), AccountState::kReady);
+  EXPECT_EQ(controller.GetUserVerificationMethod(),
+            EnclaveUserVerificationMethod::kImplicit);
+  EXPECT_EQ(local_uv_override_.verify_call_count(), 0);
+  EXPECT_TRUE(request.user_verified);
   const auto* get_data =
       std::get_if<GpmBrowserAuthenticatorRequest::GetAssertion>(&request.data);
   ASSERT_TRUE(get_data);
   EXPECT_EQ(get_data->trusted_vault_keys,
-            std::vector<std::vector<uint8_t>>{kTrustedVaultKey});
+            std::vector<std::vector<uint8_t>>{kTrustedVaultKey.key});
 }
 
 TEST_F(GpmBrowserAuthenticatorControllerTest, LoadingTimeout) {
@@ -330,11 +347,138 @@ TEST_F(GpmBrowserAuthenticatorControllerTest, LoadingTimeout) {
   EXPECT_EQ(model->step(), Step::kMechanismSelection);
 }
 
+// Destroying the controller during UV failure cancellation should not crash.
+TEST_F(GpmBrowserAuthenticatorControllerTest,
+       SystemUvFailedDestroyingController) {
+  class CancelDestroyingObserver
+      : public AuthenticatorRequestDialogModel::Observer {
+   public:
+    explicit CancelDestroyingObserver(
+        std::unique_ptr<GpmBrowserAuthenticatorController>* controller)
+        : controller_(controller) {}
+    void CancelAuthenticatorRequest() override {
+      cancelled_ = true;
+      controller_->reset();
+    }
+    bool cancelled() const { return cancelled_; }
+
+   private:
+    raw_ptr<std::unique_ptr<GpmBrowserAuthenticatorController>> controller_;
+    bool cancelled_ = false;
+  };
+
+  webauthn::ScopedLocalUserVerificationOverride failed_uv(
+      /*supported=*/true, /*verify_result=*/false);
+  sync_pb::WebauthnCredentialSpecifics passkey = AddTestPasskey();
+  auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
+
+  std::unique_ptr<GpmBrowserAuthenticatorController> controller;
+  CancelDestroyingObserver observer(&controller);
+  model->observers.AddObserver(&observer);
+
+  bool request_called = false;
+  controller = std::make_unique<GpmBrowserAuthenticatorController>(
+      *main_rfh(), *model, kRpId, device::FidoRequestType::kGetAssertion,
+      device::UserVerificationRequirement::kRequired,
+      base::BindOnce(
+          [](bool* called, GpmBrowserAuthenticatorRequest) { *called = true; },
+          &request_called));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return controller->account_state_for_testing() == AccountState::kReady;
+  }));
+
+  controller->OnGPMPasskeySelected(
+      base::ToVector(base::as_byte_span(passkey.credential_id())));
+  EXPECT_EQ(failed_uv.verify_call_count(), 1);
+  ASSERT_TRUE(base::test::RunUntil([&] { return observer.cancelled(); }));
+  EXPECT_EQ(controller, nullptr);
+  EXPECT_FALSE(request_called);
+  model->observers.RemoveObserver(&observer);
+}
+
+// Destroying the controller mid-UV should cancel the pending verification.
+TEST_F(GpmBrowserAuthenticatorControllerTest,
+       DestroyingControllerMidSystemUvCancelsRequest) {
+  base::OnceCallback<void(bool)> pending_uv_callback;
+  webauthn::ScopedLocalUserVerificationOverride async_uv(
+      /*supported=*/true,
+      base::BindRepeating(
+          [](base::OnceCallback<void(bool)>* out,
+             base::OnceCallback<void(bool)> cb) { *out = std::move(cb); },
+          &pending_uv_callback));
+  sync_pb::WebauthnCredentialSpecifics passkey = AddTestPasskey();
+  auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
+
+  bool request_called = false;
+  auto controller = std::make_unique<GpmBrowserAuthenticatorController>(
+      *main_rfh(), *model, kRpId, device::FidoRequestType::kGetAssertion,
+      device::UserVerificationRequirement::kRequired,
+      base::BindOnce(
+          [](bool* called, GpmBrowserAuthenticatorRequest) { *called = true; },
+          &request_called));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return controller->account_state_for_testing() == AccountState::kReady;
+  }));
+
+  controller->OnGPMPasskeySelected(
+      base::ToVector(base::as_byte_span(passkey.credential_id())));
+  ASSERT_FALSE(pending_uv_callback.is_null());
+  EXPECT_FALSE(pending_uv_callback.IsCancelled());
+
+  controller.reset();
+  EXPECT_TRUE(pending_uv_callback.IsCancelled());
+
+  std::move(pending_uv_callback).Run(true);
+  EXPECT_FALSE(request_called);
+}
+
+// Cancelling the dialog model mid-UV should cancel the pending verification.
+TEST_F(GpmBrowserAuthenticatorControllerTest,
+       CancelingModelMidSystemUvCancelsRequest) {
+  base::OnceCallback<void(bool)> pending_uv_callback;
+  webauthn::ScopedLocalUserVerificationOverride async_uv(
+      /*supported=*/true,
+      base::BindRepeating(
+          [](base::OnceCallback<void(bool)>* out,
+             base::OnceCallback<void(bool)> cb) { *out = std::move(cb); },
+          &pending_uv_callback));
+  sync_pb::WebauthnCredentialSpecifics passkey = AddTestPasskey();
+  auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
+
+  bool request_called = false;
+  GpmBrowserAuthenticatorController controller(
+      *main_rfh(), *model, kRpId, device::FidoRequestType::kGetAssertion,
+      device::UserVerificationRequirement::kRequired,
+      base::BindOnce(
+          [](bool* called, GpmBrowserAuthenticatorRequest) { *called = true; },
+          &request_called));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return controller.account_state_for_testing() == AccountState::kReady;
+  }));
+
+  controller.OnGPMPasskeySelected(
+      base::ToVector(base::as_byte_span(passkey.credential_id())));
+  ASSERT_FALSE(pending_uv_callback.is_null());
+  EXPECT_FALSE(pending_uv_callback.IsCancelled());
+
+  model->CancelAuthenticatorRequest();
+  EXPECT_TRUE(pending_uv_callback.IsCancelled());
+
+  std::move(pending_uv_callback).Run(true);
+  EXPECT_FALSE(request_called);
+}
+
 TEST_F(GpmBrowserAuthenticatorControllerTest,
        DuplicateStartTransactionIgnored) {
   auto model = base::MakeRefCounted<AuthenticatorRequestDialogModel>(nullptr);
-  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey},
-                                    kKeyVersion, std::nullopt);
+  passkeys_vault_client_->StoreKeys(account_info_.gaia, {kTrustedVaultKey.key},
+                                    kTrustedVaultKey.version, std::nullopt);
   SetRegistrationStateResult(AuthenticationFactorsResult::State::kRecoverable);
 
   auto discovery = std::make_unique<GpmBrowserAuthenticatorDiscovery>();
@@ -351,14 +495,17 @@ TEST_F(GpmBrowserAuthenticatorControllerTest,
     return controller.account_state_for_testing() == AccountState::kReady;
   }));
 
+  base::RunLoop run_loop;
   EXPECT_CALL(observer, AuthenticatorAdded(discovery.get(), testing::_))
-      .Times(1);
+      .WillOnce([&] { run_loop.Quit(); });
 
   controller.OnGPMCreationSelected();
   EXPECT_EQ(model->step(), Step::kGPMCreatePasskey);
 
   controller.OnGPMCreationConfirmed();
   controller.OnGPMCreationConfirmed();
+  run_loop.Run();
+  EXPECT_EQ(local_uv_override_.verify_call_count(), 1);
 }
 
 }  // namespace

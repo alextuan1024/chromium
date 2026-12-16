@@ -146,13 +146,16 @@ WallpaperSearchHandler::WallpaperSearchHandler(
     image_fetcher::ImageDecoder* image_decoder,
     WallpaperSearchBackgroundManager* wallpaper_search_background_manager,
     int64_t session_id,
-    WallpaperSearchStringMap* string_map)
+    WallpaperSearchStringMap* string_map,
+    base::RepeatingClosure on_customization_applied_callback)
     : profile_(profile),
       image_decoder_(*image_decoder),
       wallpaper_search_background_manager_(
           *wallpaper_search_background_manager),
       session_id_(session_id),
       string_map_(*string_map),
+      on_customization_applied_callback_(
+          std::move(on_customization_applied_callback)),
       client_(std::move(pending_client)),
       receiver_(this, std::move(pending_handler)) {
   wallpaper_search_background_manager_observation_.Observe(
@@ -445,6 +448,9 @@ void WallpaperSearchHandler::SetBackgroundToWallpaperSearchResult(
   }
   wallpaper_search_background_manager_->SelectLocalBackgroundImage(
       result_id, bitmap, /*is_inspiration_image=*/false, base::ElapsedTimer());
+  // Notify before disabling the extension, which can synchronously close the
+  // active extension tab and destroy `this`.
+  on_customization_applied_callback_.Run();
   customize_chrome::MaybeDisableExtensionOverridingNtp(profile_);
 }
 
@@ -804,6 +810,9 @@ void WallpaperSearchHandler::OnInspirationImageDecoded(
   inspiration_token_ = id;
   wallpaper_search_background_manager_->SelectLocalBackgroundImage(
       id, image.AsBitmap(), /*is_inspiration_image=*/true, std::move(timer));
+  // Notify before disabling the extension, which can synchronously close the
+  // active extension tab and destroy `this`.
+  on_customization_applied_callback_.Run();
   customize_chrome::MaybeDisableExtensionOverridingNtp(profile_);
 }
 
@@ -945,6 +954,9 @@ void WallpaperSearchHandler::SelectHistoryImage(
   }
   wallpaper_search_background_manager_->SelectHistoryImage(id, image,
                                                            std::move(timer));
+  // Notify before disabling the extension, which can synchronously close the
+  // active extension tab and destroy `this`.
+  on_customization_applied_callback_.Run();
   customize_chrome::MaybeDisableExtensionOverridingNtp(profile_);
 }
 

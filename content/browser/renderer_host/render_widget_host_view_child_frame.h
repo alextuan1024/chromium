@@ -201,6 +201,7 @@ class CONTENT_EXPORT RenderWidgetHostViewChildFrame
   std::unique_ptr<SyntheticGestureTarget> CreateSyntheticGestureTarget()
       override;
   bool IsRenderWidgetHostViewChildFrame() const override;
+  bool EvictIfInBackForwardCache(uint64_t reason) override;
   void InvalidateLocalSurfaceIdAndAllocationGroup() override;
 
 #if BUILDFLAG(IS_MAC)
@@ -262,11 +263,11 @@ class CONTENT_EXPORT RenderWidgetHostViewChildFrame
 
   void UpdateRenderThrottlingStatus();
 
-  ui::TextInputType GetTextInputType() const;
+  ui::TextInputType GetTextInputType();
 
   // Retrieves the UTF-16 code unit range containing accessible text in the
   // view. Returns false if the information cannot be retrieved right now.
-  bool GetTextRange(gfx::Range* range) const;
+  bool GetTextRange(gfx::Range* range);
 
   RenderWidgetHostViewBase* GetRootRenderWidgetHostView() const;
 

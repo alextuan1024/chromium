@@ -11,12 +11,14 @@
 #import <vector>
 
 #import "base/json/values_util.h"
+#import "base/test/bind.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/simple_test_clock.h"
 #import "base/values.h"
 #import "components/feature_engagement/public/tracker.h"
 #import "components/feature_engagement/test/mock_tracker.h"
+#import "components/prefs/pref_change_registrar.h"
 #import "components/prefs/pref_registry_simple.h"
 #import "components/prefs/testing_pref_service.h"
 #import "ios/chrome/browser/promos_manager/model/constants.h"
@@ -60,6 +62,10 @@ class PromosManagerImplTest : public PlatformTest {
   // Create pref registry for tests.
   void CreatePrefs();
 
+  // Initializes the promo configs with `Promo::Test`, associated with
+  // `kTestFeatureOne`.
+  void InitializeTestPromoConfig();
+
   base::SimpleTestClock test_clock_;
 
   std::unique_ptr<TestingPrefServiceSimple> pref_service_;
@@ -91,6 +97,12 @@ void PromosManagerImplTest::CreatePrefs() {
       prefs::kIosPromosManagerSingleDisplayActivePromos);
   pref_service_->registry()->RegisterDictionaryPref(
       prefs::kIosPromosManagerSingleDisplayPendingPromos);
+}
+
+void PromosManagerImplTest::InitializeTestPromoConfig() {
+  PromoConfigsSet promo_configs;
+  promo_configs.emplace(promos_manager::Promo::Test, kTestFeatureOne);
+  promos_manager_->InitializePromoConfigs(std::move(promo_configs));
 }
 
 // Tests the initializer correctly creates a PromosManagerImpl* with the
@@ -556,10 +568,10 @@ TEST_F(PromosManagerImplTest,
       promos_manager::NameForPromo(promos_manager::Promo::DefaultBrowser));
 }
 
-// Tests PromosManager::RegisterPromoForContinuousDisplay() correctly registers
-// an already-registered promo for continuous display by first erasing, and then
-// re-writing, the promo's name to the pref `kIosPromosManagerActivePromos`;
-// tests no duplicate entries are created.
+// Tests `PromosManager::RegisterPromoForContinuousDisplay()` leaves the pref
+// `kIosPromosManagerActivePromos` untouched when re-registering an
+// already-registered promo, so no duplicate entries are created and no pref
+// update is reported.
 TEST_F(PromosManagerImplTest,
        RegistersAlreadyRegisteredPromoForContinuousDisplay) {
   CreatePromosManager();
@@ -574,24 +586,30 @@ TEST_F(PromosManagerImplTest,
   EXPECT_EQ(pref_service_->GetList(prefs::kIosPromosManagerActivePromos).size(),
             (size_t)2);
 
+  int pref_change_count = 0;
+  PrefChangeRegistrar registrar;
+  registrar.Init(pref_service_.get());
+  registrar.Add(prefs::kIosPromosManagerActivePromos,
+                base::BindLambdaForTesting([&] { ++pref_change_count; }));
+
   // Register existing promo.
   promos_manager_->RegisterPromoForContinuousDisplay(
       promos_manager::Promo::CredentialProviderExtension);
 
+  EXPECT_EQ(0, pref_change_count);
   EXPECT_EQ(pref_service_->GetList(prefs::kIosPromosManagerActivePromos).size(),
             (size_t)2);
-  EXPECT_EQ(
-      pref_service_->GetList(prefs::kIosPromosManagerActivePromos)[0],
-      promos_manager::NameForPromo(promos_manager::Promo::AppStoreRating));
-  EXPECT_EQ(pref_service_->GetList(prefs::kIosPromosManagerActivePromos)[1],
+  EXPECT_EQ(pref_service_->GetList(prefs::kIosPromosManagerActivePromos)[0],
             promos_manager::NameForPromo(
                 promos_manager::Promo::CredentialProviderExtension));
+  EXPECT_EQ(
+      pref_service_->GetList(prefs::kIosPromosManagerActivePromos)[1],
+      promos_manager::NameForPromo(promos_manager::Promo::AppStoreRating));
 }
 
-// Tests PromosManager::RegisterPromoForContinuousDisplay() correctly registers
-// an already-registered promo for continuous display—for the very first time—by
-// first erasing, and then re-writing, the promo's name to the pref
-// `kIosPromosManagerActivePromos`; tests no duplicate entries are created.
+// Tests `PromosManager::RegisterPromoForContinuousDisplay()` does not create a
+// duplicate entry in the pref `kIosPromosManagerActivePromos` when a promo is
+// registered twice in a row.
 TEST_F(
     PromosManagerImplTest,
     RegistersAlreadyRegisteredPromoForContinuousDisplayForEmptyActivePromos) {
@@ -780,11 +798,10 @@ TEST_F(PromosManagerImplTest,
       promos_manager::NameForPromo(promos_manager::Promo::DefaultBrowser));
 }
 
-// Tests PromosManager::RegisterPromoForSingleDisplay() correctly registers
-// an already-registered promo for single display by first erasing, and then
-// re-writing, the promo's name to the pref
-// `kIosPromosManagerSingleDisplayActivePromos`; tests no duplicate entries are
-// created.
+// Tests `PromosManager::RegisterPromoForSingleDisplay()` leaves the pref
+// `kIosPromosManagerSingleDisplayActivePromos` untouched when re-registering an
+// already-registered promo, so no duplicate entries are created and no pref
+// update is reported.
 TEST_F(PromosManagerImplTest, RegistersAlreadyRegisteredPromoForSingleDisplay) {
   CreatePromosManager();
   EXPECT_TRUE(
@@ -801,29 +818,34 @@ TEST_F(PromosManagerImplTest, RegistersAlreadyRegisteredPromoForSingleDisplay) {
           .size(),
       (size_t)2);
 
+  int pref_change_count = 0;
+  PrefChangeRegistrar registrar;
+  registrar.Init(pref_service_.get());
+  registrar.Add(prefs::kIosPromosManagerSingleDisplayActivePromos,
+                base::BindLambdaForTesting([&] { ++pref_change_count; }));
+
   // Register existing promo.
   promos_manager_->RegisterPromoForSingleDisplay(
       promos_manager::Promo::CredentialProviderExtension);
 
+  EXPECT_EQ(0, pref_change_count);
   EXPECT_EQ(
       pref_service_->GetList(prefs::kIosPromosManagerSingleDisplayActivePromos)
           .size(),
       (size_t)2);
-  EXPECT_EQ(
-      pref_service_->GetList(
-          prefs::kIosPromosManagerSingleDisplayActivePromos)[0],
-      promos_manager::NameForPromo(promos_manager::Promo::AppStoreRating));
   EXPECT_EQ(pref_service_->GetList(
-                prefs::kIosPromosManagerSingleDisplayActivePromos)[1],
+                prefs::kIosPromosManagerSingleDisplayActivePromos)[0],
             promos_manager::NameForPromo(
                 promos_manager::Promo::CredentialProviderExtension));
+  EXPECT_EQ(
+      pref_service_->GetList(
+          prefs::kIosPromosManagerSingleDisplayActivePromos)[1],
+      promos_manager::NameForPromo(promos_manager::Promo::AppStoreRating));
 }
 
-// Tests PromosManager::RegisterPromoForSingleDisplay() correctly registers
-// an already-registered promo for single display—for the very first time—by
-// first erasing, and then re-writing, the promo's name to the pref
-// `kIosPromosManagerSingleDisplayActivePromos`; tests no duplicate entries are
-// created.
+// Tests `PromosManager::RegisterPromoForSingleDisplay()` does not create a
+// duplicate entry in the pref `kIosPromosManagerSingleDisplayActivePromos` when
+// a promo is registered twice in a row.
 TEST_F(PromosManagerImplTest,
        RegistersAlreadyRegisteredPromoForSingleDisplayForEmptyActivePromos) {
   CreatePromosManager();
@@ -1011,6 +1033,36 @@ TEST_F(PromosManagerImplTest, DeregistersNonExistentPromo) {
       pref_service_->GetList(prefs::kIosPromosManagerSingleDisplayActivePromos)
           .size(),
       (size_t)0);
+}
+
+// Tests that deregistering a promo that is not registered anywhere leaves all
+// promos manager prefs untouched and reports no pref update.
+TEST_F(PromosManagerImplTest,
+       DeregisteringUnregisteredPromoDoesNotUpdatePrefs) {
+  CreatePromosManager();
+  promos_manager_->RegisterPromoForContinuousDisplay(
+      promos_manager::Promo::AppStoreRating);
+
+  int pref_change_count = 0;
+  PrefChangeRegistrar registrar;
+  registrar.Init(pref_service_.get());
+  for (const char* pref :
+       {prefs::kIosPromosManagerActivePromos,
+        prefs::kIosPromosManagerSingleDisplayActivePromos,
+        prefs::kIosPromosManagerSingleDisplayPendingPromos}) {
+    registrar.Add(pref,
+                  base::BindLambdaForTesting([&] { ++pref_change_count; }));
+  }
+
+  promos_manager_->DeregisterPromo(
+      promos_manager::Promo::CredentialProviderExtension);
+
+  EXPECT_EQ(0, pref_change_count);
+  ASSERT_EQ(
+      1u, pref_service_->GetList(prefs::kIosPromosManagerActivePromos).size());
+  EXPECT_EQ(
+      pref_service_->GetList(prefs::kIosPromosManagerActivePromos)[0],
+      promos_manager::NameForPromo(promos_manager::Promo::AppStoreRating));
 }
 
 // Tests a given single-display promo is automatically deregistered correctly.
@@ -1213,4 +1265,121 @@ TEST_F(PromosManagerImplTest, NextPromoForDisplayReturnsEmpty) {
   EXPECT_FALSE(promo.has_value());
   histogram_tester.ExpectTotalCount(
       "IOS.PromosManager.EligiblePromosInQueueCount", 0);
+}
+
+// Tests that a promo returned by `NextPromoForDisplay` is recorded as the
+// current promo until it is dismissed, and that its dismissal is reported to
+// the Feature Engagement Tracker.
+TEST_F(PromosManagerImplTest, PromoWasDismissedNotifiesTracker) {
+  CreatePromosManager();
+  InitializeTestPromoConfig();
+  promos_manager_->RegisterPromoForSingleDisplay(promos_manager::Promo::Test);
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+
+  EXPECT_CALL(mock_tracker_, WouldTriggerHelpUI(testing::Ref(kTestFeatureOne)))
+      .WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(mock_tracker_, ShouldTriggerHelpUI(testing::Ref(kTestFeatureOne)))
+      .WillOnce(testing::Return(true));
+  EXPECT_EQ(promos_manager_->NextPromoForDisplay(PromoDisplayContext{}),
+            promos_manager::Promo::Test);
+  EXPECT_EQ(promos_manager_->CurrentPromo(), promos_manager::Promo::Test);
+
+  EXPECT_CALL(mock_tracker_, Dismissed(testing::Ref(kTestFeatureOne)));
+  promos_manager_->PromoWasDismissed();
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+}
+
+// Tests that `NextPromoForDisplay` returns empty while another promo is
+// already displayed.
+TEST_F(PromosManagerImplTest,
+       NextPromoForDisplayReturnsEmptyWhenPromoAlreadyDisplayed) {
+  CreatePromosManager();
+  InitializeTestPromoConfig();
+  promos_manager_->RegisterPromoForSingleDisplay(promos_manager::Promo::Test);
+  promos_manager_->ForcedPromoWillBeDisplayed(
+      promos_manager::Promo::DefaultBrowser);
+
+  EXPECT_CALL(mock_tracker_, ShouldTriggerHelpUI(testing::_)).Times(0);
+  EXPECT_FALSE(
+      promos_manager_->NextPromoForDisplay(PromoDisplayContext{}).has_value());
+  EXPECT_EQ(promos_manager_->CurrentPromo(),
+            promos_manager::Promo::DefaultBrowser);
+}
+
+// Tests that the dismissal of a forced promo is not reported to the Feature
+// Engagement Tracker.
+TEST_F(PromosManagerImplTest, PromoWasDismissedSkipsTrackerForForcedPromo) {
+  CreatePromosManager();
+  InitializeTestPromoConfig();
+
+  promos_manager_->ForcedPromoWillBeDisplayed(promos_manager::Promo::Test);
+  EXPECT_EQ(promos_manager_->CurrentPromo(), promos_manager::Promo::Test);
+
+  EXPECT_CALL(mock_tracker_, Dismissed(testing::_)).Times(0);
+  promos_manager_->PromoWasDismissed();
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+}
+
+// Tests that the dismissal of a promo is reported to the Feature Engagement
+// Tracker even if the promo configs were replaced while the promo was
+// displayed, which happens each time a window initializes them.
+TEST_F(PromosManagerImplTest,
+       PromoWasDismissedNotifiesTrackerAfterPromoConfigsReplaced) {
+  CreatePromosManager();
+  InitializeTestPromoConfig();
+  promos_manager_->RegisterPromoForSingleDisplay(promos_manager::Promo::Test);
+
+  EXPECT_CALL(mock_tracker_, WouldTriggerHelpUI(testing::Ref(kTestFeatureOne)))
+      .WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(mock_tracker_, ShouldTriggerHelpUI(testing::Ref(kTestFeatureOne)))
+      .WillOnce(testing::Return(true));
+  ASSERT_EQ(promos_manager_->NextPromoForDisplay(PromoDisplayContext{}),
+            promos_manager::Promo::Test);
+  promos_manager_->InitializePromoConfigs(PromoConfigsSet());
+
+  EXPECT_CALL(mock_tracker_, Dismissed(testing::Ref(kTestFeatureOne)));
+  promos_manager_->PromoWasDismissed();
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+}
+
+// Tests that a forced promo without config is cleared on dismissal without
+// notifying the Feature Engagement Tracker.
+TEST_F(PromosManagerImplTest,
+       PromoWasDismissedClearsForcedPromoWithoutPromoConfig) {
+  CreatePromosManager();
+
+  promos_manager_->ForcedPromoWillBeDisplayed(promos_manager::Promo::Test);
+
+  EXPECT_CALL(mock_tracker_, Dismissed(testing::_)).Times(0);
+  promos_manager_->PromoWasDismissed();
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+}
+
+// Tests that `PromoWasDismissed` does nothing when no promo is displayed.
+TEST_F(PromosManagerImplTest, PromoWasDismissedDoesNothingWithoutCurrentPromo) {
+  CreatePromosManager();
+  InitializeTestPromoConfig();
+
+  EXPECT_CALL(mock_tracker_, Dismissed(testing::_)).Times(0);
+  promos_manager_->PromoWasDismissed();
+
+  EXPECT_FALSE(promos_manager_->CurrentPromo().has_value());
+}
+
+// Tests that `AsWeakPtr()` returns a valid pointer that is invalidated when
+// `Shutdown()` runs.
+TEST_F(PromosManagerImplTest, ShutdownInvalidatesWeakPtr) {
+  CreatePromosManager();
+
+  base::WeakPtr<PromosManager> weak_promos_manager =
+      promos_manager_->AsWeakPtr();
+  EXPECT_TRUE(weak_promos_manager);
+
+  promos_manager_->Shutdown();
+  EXPECT_FALSE(weak_promos_manager);
 }

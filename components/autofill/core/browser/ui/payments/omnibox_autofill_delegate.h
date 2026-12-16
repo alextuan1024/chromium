@@ -37,10 +37,10 @@ class OmniboxAutofillDelegate : public AutofillManager::Observer,
   ~OmniboxAutofillDelegate() override;
 
   // AutofillManager::Observer:
-  void OnFieldTypesDetermined(AutofillManager& manager,
-                              FormGlobalId form,
-                              AutofillManager::Observer::FieldTypeSource source,
-                              bool small_forms_were_parsed) override;
+  void OnFieldTypesDetermined(
+      AutofillManager& manager,
+      FormGlobalId form,
+      AutofillManager::Observer::FieldTypeSource source) override;
   void OnAutofillManagerStateChanged(
       AutofillManager& manager,
       AutofillDriver::LifecycleState previous,
@@ -54,7 +54,6 @@ class OmniboxAutofillDelegate : public AutofillManager::Observer,
   // AutofillSuggestionDelegate:
   bool OnFilterChanged(const std::u16string& filter) override;
   bool OnSearchSubmitted(const std::u16string& filter) override;
-  bool IsSearching() const override;
   void OnSuggestionsShown(base::span<const Suggestion> suggestions,
                           const SuggestionUiMetadata& metadata) override;
   void OnSuggestionsHidden(SuggestionHidingReason reason) override;
@@ -78,8 +77,8 @@ class OmniboxAutofillDelegate : public AutofillManager::Observer,
   void OnChipShown();
 
  private:
-  // Returns `true` if `manager`'s AutofillDriver is active, has no parent, and
-  // is not embedded. Returns `false` otherwise. Most OmniboxAutofillDelegate
+  // Returns `true` if `manager`'s AutofillDriver is active, in a main frame,
+  // and not embedded. Returns `false` otherwise. Most OmniboxAutofillDelegate
   // functionality only wants to run on the outermost, main frame, active BAM.
   bool IsOutermostMainFrameActiveAutofillManager(AutofillManager& manager);
 

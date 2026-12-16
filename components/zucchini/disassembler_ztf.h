@@ -5,8 +5,8 @@
 #ifndef COMPONENTS_ZUCCHINI_DISASSEMBLER_ZTF_H_
 #define COMPONENTS_ZUCCHINI_DISASSEMBLER_ZTF_H_
 
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 #include <memory>
 #include <optional>
@@ -73,7 +73,7 @@ namespace zucchini {
 //   If a reference is to be written that would overwrite a '\n' character it is
 //   ignored as this would break all other line values.
 
-enum : size_t { kMaxDigitCount = 3 };
+inline constexpr size_t kMaxDigitCount = 3;
 
 // Helper class for translating among offset_t, ztf::LineCol and
 // ztf::DeltaLineCol.
@@ -81,7 +81,7 @@ class ZtfTranslator {
  public:
   ZtfTranslator();
   ZtfTranslator(const ZtfTranslator&) = delete;
-  const ZtfTranslator& operator=(const ZtfTranslator&) = delete;
+  ZtfTranslator& operator=(const ZtfTranslator&) = delete;
   ~ZtfTranslator();
 
   // Initializes |line_starts_| with the contents of |image|.
@@ -123,6 +123,7 @@ class ZtfTranslator {
 // Disassembler for Zucchini Text Format (ZTF).
 class DisassemblerZtf : public Disassembler {
  public:
+  static constexpr char kExeTypeString[] = "Zucchini Text Format";
   static constexpr uint16_t kVersion = 1;
 
   // Target Pools
@@ -165,7 +166,7 @@ class DisassemblerZtf : public Disassembler {
 
   DisassemblerZtf();
   DisassemblerZtf(const DisassemblerZtf&) = delete;
-  const DisassemblerZtf& operator=(const DisassemblerZtf&) = delete;
+  DisassemblerZtf& operator=(const DisassemblerZtf&) = delete;
   ~DisassemblerZtf() override;
 
   // Applies quick checks to determine if |image| *may* point to the start of a

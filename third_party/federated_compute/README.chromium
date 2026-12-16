@@ -1,7 +1,7 @@
 Name: federated-compute
 URL: https://github.com/google-parfait/federated-compute/
 Version: N/A
-Revision: b72c315ebd3227c0c1e0581c8d6c4e95bdcfc66b
+Revision: 292322fcb04d3f9d3f7f5f03bd58d33cbd0ce57f
 Update Mechanism: Autoroll
 License: Apache-2.0
 License File: src/LICENSE
@@ -18,6 +18,11 @@ Local Modifications:
 
   These files wire up //components/cbor (which Chromium uses) instead of
   libcppbor.
+
+  The exception is SymmetricKey::Encode(), which is kept identical to
+  upstream's hand-written encoder. Routing it through //components/cbor
+  would copy the key material into intermediate buffers that are freed
+  without being cleansed.
 
 - fcp/client/cache/file_backed_resource_cache.h
   fcp/client/secagg_runner.cc

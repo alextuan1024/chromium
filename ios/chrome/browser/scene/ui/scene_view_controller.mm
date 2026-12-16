@@ -7,30 +7,19 @@
 #import <QuartzCore/QuartzCore.h>
 
 #import "base/check.h"
-#import "base/functional/bind.h"
-#import "base/location.h"
-#import "base/task/sequenced_task_runner.h"
-#import "base/time/time.h"
 #import "base/trace_event/trace_event.h"
-#import "components/strings/grit/components_strings.h"
-#import "ios/chrome/browser/app_bar/ui/app_bar_constants.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_container_view_controller.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_layout_utils.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_presentation_context.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_view_controller.h"
-#import "ios/chrome/browser/bubble/ui_bundled/bubble_view_controller.h"
-#import "ios/chrome/browser/bubble/ui_bundled/bubble_view_controller_presenter.h"
 #import "ios/chrome/browser/scene/ui/app_container_view.h"
-#import "ios/chrome/browser/scene/ui/scene_mutator.h"
 #import "ios/chrome/browser/scene/ui/scene_ui_constants.h"
 #import "ios/chrome/browser/scene/ui/scene_view.h"
 #import "ios/chrome/browser/scene/ui/scene_view_controller_delegate.h"
 #import "ios/chrome/browser/scene/ui/scene_view_delegate.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/layout_state_passkey.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/scene_layout_state.h"
-#import "ios/chrome/browser/shared/public/commands/app_bar_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/chrome_overlay_window/chrome_overlay_container_view.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
@@ -38,10 +27,6 @@
 #import "ios/chrome/browser/shared/ui/util/vertical_bar_util.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
-#import "ios/chrome/grit/ios_branded_strings.h"
-#import "ios/chrome/grit/ios_strings.h"
-#import "ui/base/device_form_factor.h"
-#import "ui/base/l10n/l10n_util.h"
 
 namespace layout_state {
 class SceneViewControllerPassKeyFactory {
@@ -53,9 +38,6 @@ class SceneViewControllerPassKeyFactory {
 }  // namespace layout_state
 
 namespace {
-
-// Transition delay between IPH presentations.
-constexpr NSTimeInterval kIPHTransitionDelay = 0.5;
 
 // Helper function to return the domain passkey used to mutate the layout state.
 inline LayoutStateScenePassKey PassKey() {
@@ -73,12 +55,6 @@ inline LayoutStateScenePassKey PassKey() {
   UIViewController* _tabGridViewController;
   // The assistant container view controller.
   AssistantContainerViewController* _assistantContainerViewController;
-
-  // Presenter for the current IA promo.
-  BubbleViewControllerPresenter* _IAPromoPresenter;
-
-  // Constraints making app content fill the screen for Chrome Next IA.
-  NSArray<NSLayoutConstraint*>* _chromeNextIaFillConstraints;
 
   // Container for App Content view to handle shadow for Side Panel floating
   // card effect.
@@ -101,9 +77,6 @@ inline LayoutStateScenePassKey PassKey() {
   NSLayoutConstraint* _sideAppContentTopConstraint;
   NSLayoutConstraint* _sideAppContentTrailingConstraint;
   NSLayoutConstraint* _sideAppContentBottomConstraint;
-
-  // The last fullscreen progress value received.
-  CGFloat _fullscreenProgress;
 }
 
 - (instancetype)init {
@@ -116,12 +89,7 @@ inline LayoutStateScenePassKey PassKey() {
 - (void)loadView {
   SceneView* view = [[SceneView alloc] init];
   view.delegate = self;
-  if (!IsFullscreenRefactoringEnabled()) {
-    view.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  }
   self.view = view;
-  _fullscreenProgress = 1;
 }
 
 - (void)viewDidLoad {
@@ -133,15 +101,8 @@ inline LayoutStateScenePassKey PassKey() {
   _appContentView.clipsToBounds = YES;
   _appContentView.accessibilityIdentifier = kAppContentAccessibilityIdentifier;
 
-  if (IsFullscreenRefactoringEnabled()) {
-    _appContentContainerView.translatesAutoresizingMaskIntoConstraints = NO;
-    _appContentView.translatesAutoresizingMaskIntoConstraints = NO;
-  } else {
-    _appContentContainerView.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _appContentView.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  }
+  _appContentContainerView.translatesAutoresizingMaskIntoConstraints = NO;
+  _appContentView.translatesAutoresizingMaskIntoConstraints = NO;
 
   [view addSubview:_appContentContainerView];
   _appContentContainerView.frame = view.bounds;
@@ -149,29 +110,12 @@ inline LayoutStateScenePassKey PassKey() {
   [_appContentContainerView addSubview:_appContentView];
   _appContentView.frame = _appContentContainerView.bounds;
 
-  if (IsFullscreenRefactoringEnabled()) {
-    AddSameConstraints(_appContentView, _appContentContainerView);
-    if (IsChromeNextIaEnabled()) {
-      _chromeNextIaFillConstraints = @[
-        [_appContentContainerView.leadingAnchor
-            constraintEqualToAnchor:view.leadingAnchor],
-        [_appContentContainerView.trailingAnchor
-            constraintEqualToAnchor:view.trailingAnchor],
-        [_appContentContainerView.topAnchor
-            constraintEqualToAnchor:view.topAnchor],
-        [_appContentContainerView.bottomAnchor
-            constraintEqualToAnchor:view.bottomAnchor],
-      ];
-      [NSLayoutConstraint activateConstraints:_chromeNextIaFillConstraints];
-    }
-  }
+  AddSameConstraints(_appContentView, _appContentContainerView);
+  [self setupDefaultConstraints];
+  [self setActiveAssistantConstraints:_baseAssistantConstraints];
 
   [self.layoutGuideCenter referenceView:_appContentView
                               underName:kAppContentGuide];
-
-  if (!IsChromeNextIaEnabled() && !IsUseSceneViewControllerEnabled()) {
-    AddSameConstraints(_appContentContainerView, view);
-  }
 
   view.backgroundColor = [UIColor colorNamed:kSecondaryBackgroundColor];
 
@@ -180,6 +124,9 @@ inline LayoutStateScenePassKey PassKey() {
           @[ UITraitHorizontalSizeClass.class, UITraitVerticalSizeClass.class ]
                    withTarget:self
                        action:@selector(viewTraitDidChange)];
+  [view registerForTraitChanges:@[ [UITraitUserInterfaceStyle class] ]
+                     withTarget:self
+                         action:@selector(userInterfaceStyleDidChange)];
   [self viewTraitDidChange];
 }
 
@@ -188,19 +135,13 @@ inline LayoutStateScenePassKey PassKey() {
            (id<UIViewControllerTransitionCoordinator>)coordinator {
   [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 
-  if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_PHONE) {
-    [_IAPromoPresenter dismissAnimated:NO];
-  }
-
   __weak __typeof(self) weakSelf = self;
   [coordinator
       animateAlongsideTransition:^(
           id<UIViewControllerTransitionCoordinatorContext> context) {
-        if (IsChromeNextIaEnabled()) {
-          [weakSelf.layoutState updateAppBarPositionWithView:weakSelf.view
-                                                 coordinator:coordinator
-                                                     passKey:PassKey()];
-        }
+        [weakSelf.layoutState updateAppBarPositionWithView:weakSelf.view
+                                               coordinator:coordinator
+                                                   passKey:PassKey()];
       }
                       completion:nil];
 }
@@ -210,9 +151,6 @@ inline LayoutStateScenePassKey PassKey() {
   [self.layoutState setWindowedMode:IsWindowedMode(self.view.window)
                             passKey:PassKey()];
   [self updateAssistantTopConstraints:self.layoutState.containedLayoutActive];
-  if (!IsFullscreenRefactoringEnabled()) {
-    [self applyFrameForLayout];
-  }
   // This is necessary as the app bar container doesn't get all the refreshes
   // when resizing the window.
   [_appBar.view setNeedsLayout];
@@ -227,6 +165,13 @@ inline LayoutStateScenePassKey PassKey() {
   TRACE_EVENT("ui", "-[SceneViewController viewSafeAreaInsetsDidChange]");
   [super viewSafeAreaInsetsDidChange];
   [self updateAssistantTopConstraints:self.layoutState.containedLayoutActive];
+}
+
+// The visible content decides whether the status bar shows: the tab grid, which
+// forwards to the browser layout while browsing, so that unfolded fullscreen on
+// iPhone Duo can hide it.
+- (UIViewController*)childViewControllerForStatusBarHidden {
+  return _tabGridViewController;
 }
 
 #if defined(__IPHONE_27_1) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_27_1
@@ -288,14 +233,8 @@ inline LayoutStateScenePassKey PassKey() {
 
   UIView* tabGrid = tabGridViewController.view;
   [self addChildViewController:tabGridViewController];
-  if (IsChromeNextIaEnabled() && !IsFullscreenRefactoringEnabled()) {
-    [self.view addSubview:tabGrid];
-    [tabGrid addSubview:_appContentView];
-    tabGrid.frame = self.view.bounds;
-  } else {
-    [_appContentView addSubview:tabGrid];
-    tabGrid.frame = _appContentView.bounds;
-  }
+  [_appContentView addSubview:tabGrid];
+  tabGrid.frame = _appContentView.bounds;
   [tabGridViewController didMoveToParentViewController:self];
 }
 #pragma mark - SceneViewDelegate
@@ -303,16 +242,6 @@ inline LayoutStateScenePassKey PassKey() {
 - (void)sceneViewDidMoveToWindow:(SceneView*)sceneView {
   [self updateLayoutForViews];
   [self updateAssistantLayout];
-}
-
-#pragma mark - FullscreenUIElement
-
-- (void)updateForFullscreenProgress:(CGFloat)progress {
-  if (progress == _fullscreenProgress) {
-    return;
-  }
-  _fullscreenProgress = progress;
-  [self updateLayoutForViews];
 }
 
 #pragma mark - UIViewController
@@ -365,7 +294,7 @@ inline LayoutStateScenePassKey PassKey() {
                      _assistantShadowView);
 
   [self updateAssistantLayoutConstraints];
-  [self updateAssistantVisualStyling:self.layoutState.containedLayoutSupported];
+  [self updateAssistantVisualStyling:self.layoutState.containedLayoutActive];
 }
 
 - (void)removeAssistantContainerViewController {
@@ -376,10 +305,7 @@ inline LayoutStateScenePassKey PassKey() {
   [_assistantShadowView removeFromSuperview];
   _assistantShadowView = nil;
 
-  if (_activeAssistantConstraints) {
-    [NSLayoutConstraint deactivateConstraints:_activeAssistantConstraints];
-    _activeAssistantConstraints = nil;
-  }
+  [self setActiveAssistantConstraints:nil];
   _assistantSheetConstraints = nil;
   _assistantPanelConstraints = nil;
 
@@ -411,18 +337,12 @@ inline LayoutStateScenePassKey PassKey() {
 
   [self.view layoutIfNeeded];
 
-  if (IsFullscreenRefactoringEnabled()) {
-    [self updateLayoutForViews];
-  } else {
-    [self applyFrameForAppContentLayout];
-  }
+  [self updateLayoutForViews];
 }
 
 - (void)setAssistantPanelActive:(BOOL)active {
   [self updateAssistantVisualStyling:active];
-  if (IsFullscreenRefactoringEnabled()) {
-    [self updateAppContentConstraintsForPanel:active];
-  }
+  [self updateAppContentConstraintsForPanel:active];
 }
 
 #pragma mark - Accessors
@@ -474,11 +394,6 @@ inline LayoutStateScenePassKey PassKey() {
   [self updateLayoutForViews];
 }
 
-- (void)layoutState:(SceneLayoutState*)layoutState
-    didChangeGeminiFloatyInvoked:(BOOL)geminiFloatyInvoked {
-  [self updateLayoutForViews];
-}
-
 #pragma mark - Private
 
 // Ensures the Assistant container view remains properly layered below the App
@@ -516,17 +431,23 @@ inline LayoutStateScenePassKey PassKey() {
 
 // Called when the view's trait collection changes.
 - (void)viewTraitDidChange {
-  if (IsChromeNextIaEnabled()) {
-    [self.layoutState updateAppBarPositionWithView:self.view
-                                       coordinator:nil
-                                           passKey:PassKey()];
-  }
+  [self.layoutState updateAppBarPositionWithView:self.view
+                                     coordinator:nil
+                                         passKey:PassKey()];
   [self.layoutState
       setContainedLayoutSupported:IsSidePanelLayout(self.view.traitCollection)
                           passKey:PassKey()];
   [self.layoutState setWindowedMode:IsWindowedMode(self.view.window)
                             passKey:PassKey()];
   UpdateVerticalBarConfiguration(self);
+}
+
+// Updates side panel aesthetics when the view's user interface style changes.
+- (void)userInterfaceStyleDidChange {
+  if (!self.layoutState.containedLayoutActive) {
+    return;
+  }
+  [self updateAssistantVisualStyling:YES];
 }
 
 // Helper to update app content constraints for panel layout.
@@ -563,26 +484,19 @@ inline LayoutStateScenePassKey PassKey() {
 // Updates both constraints and visual styling for the Assistant container.
 - (void)updateAssistantLayout {
   [self updateAssistantLayoutConstraints];
-  [self updateAssistantVisualStyling:self.layoutState.containedLayoutSupported];
+  [self updateAssistantVisualStyling:self.layoutState.containedLayoutActive];
 }
 
 // Updates the active assistant constraints for the current active layout.
 - (void)updateAssistantLayoutConstraints {
-  if (!IsUseSceneViewControllerEnabled() || !self.view.window) {
+  if (!self.view.window) {
     return;
   }
-
-  [NSLayoutConstraint deactivateConstraints:_activeAssistantConstraints];
-  _activeAssistantConstraints = nil;
 
   if (!_assistantContainerViewController) {
     _assistantLeadingConstraint = nil;
     [self setupDefaultConstraints];
-    _activeAssistantConstraints = _baseAssistantConstraints;
-    [NSLayoutConstraint activateConstraints:_activeAssistantConstraints];
-    if (IsChromeNextIaEnabled()) {
-      [NSLayoutConstraint activateConstraints:_chromeNextIaFillConstraints];
-    }
+    [self setActiveAssistantConstraints:_baseAssistantConstraints];
     return;
   }
 
@@ -597,38 +511,43 @@ inline LayoutStateScenePassKey PassKey() {
   if (self.layoutState.containedLayoutSupported) {
     _assistantContainerViewController.presentationContext =
         AssistantPresentationContext::kPanel;
-    _activeAssistantConstraints = _assistantPanelConstraints;
+    [self setActiveAssistantConstraints:_assistantPanelConstraints];
     [self updateAssistantTopConstraints:self.layoutState.containedLayoutActive];
-    if (IsChromeNextIaEnabled()) {
-      [NSLayoutConstraint deactivateConstraints:_chromeNextIaFillConstraints];
-    }
   } else {
     _assistantContainerViewController.presentationContext =
         AssistantPresentationContext::kSheet;
-    _activeAssistantConstraints = _assistantSheetConstraints;
-    if (IsChromeNextIaEnabled()) {
-      [NSLayoutConstraint activateConstraints:_chromeNextIaFillConstraints];
-    }
+    [self setActiveAssistantConstraints:_assistantSheetConstraints];
   }
+}
 
+// Replaces the active assistant constraints with `constraints`. Skips the swap
+// when `constraints` are already active to avoid redundant solver churn.
+- (void)setActiveAssistantConstraints:
+    (NSArray<NSLayoutConstraint*>*)constraints {
+  if (_activeAssistantConstraints == constraints) {
+    return;
+  }
+  [NSLayoutConstraint deactivateConstraints:_activeAssistantConstraints];
+  _activeAssistantConstraints = constraints;
   [NSLayoutConstraint activateConstraints:_activeAssistantConstraints];
 }
 
 // Applies visual aesthetics depending on whether the side panel layout is
 // active.
 - (void)updateAssistantVisualStyling:(BOOL)active {
-  if (!IsUseSceneViewControllerEnabled() || !self.view.window) {
+  if (!self.view.window) {
     return;
   }
 
+  UITraitCollection* traitCollection = self.view.traitCollection;
   if (_assistantContainerViewController) {
     UIView* assistantView = _assistantContainerViewController.view;
     ApplyAssistantSidePanelAesthetics(assistantView, _assistantShadowView,
-                                      active);
+                                      traitCollection, active);
   }
 
   ApplyAssistantSidePanelAesthetics(_appContentView, _appContentContainerView,
-                                    active);
+                                    traitCollection, active);
 }
 
 // Updates the layout of the scene views depending on the active layout strategy
@@ -639,11 +558,7 @@ inline LayoutStateScenePassKey PassKey() {
   }
   AppBarPosition position = self.layoutState.appBarPosition;
   _appBar.view.hidden = (position == AppBarPosition::kNone);
-  if (IsFullscreenRefactoringEnabled()) {
-    [self applyConstraintsForLayoutWithPosition:position];
-  } else {
-    [self applyFrameForLayout];
-  }
+  [self applyConstraintsForLayoutWithPosition:position];
 }
 
 // Applies Auto Layout constraints to views.
@@ -653,64 +568,9 @@ inline LayoutStateScenePassKey PassKey() {
   if (position == AppBarPosition::kNone || !_appBar) {
     if (!_assistantContainerViewController) {
       [self setupDefaultConstraints];
-      [NSLayoutConstraint activateConstraints:_baseAssistantConstraints];
+      [self setActiveAssistantConstraints:_baseAssistantConstraints];
     }
   }
-}
-
-// Applies manual frames to views by combining insets from App Bar and Side
-// Panel features.
-- (void)applyFrameForAppContentLayout {
-  CGRect frame = self.view.bounds;
-  UIEdgeInsets insets = [self appBarInsets];
-
-  CGRect contentFrame = UIEdgeInsetsInsetRect(frame, insets);
-  _appContentContainerView.frame = contentFrame;
-
-  _appContentView.frame = _appContentContainerView.frame;
-}
-
-// Applies manual frames to views. This is the fallback layout path when
-// fullscreen refactoring is disabled.
-- (void)applyFrameForLayout {
-  [self applyFrameForAppContentLayout];
-}
-
-// Calculates insets for the App Bar.
-- (UIEdgeInsets)appBarInsets {
-  if (!_appBar) {
-    return UIEdgeInsetsZero;
-  }
-  AppBarPosition position = self.layoutState.appBarPosition;
-  if (position == AppBarPosition::kNone) {
-    return UIEdgeInsetsZero;
-  }
-
-  UIEdgeInsets insets = UIEdgeInsetsZero;
-  switch (position) {
-    case AppBarPosition::kLeft:
-      insets.left += AppBarHeightLandscape();
-      break;
-
-    case AppBarPosition::kRight:
-      insets.right += AppBarHeightLandscape();
-      break;
-
-    case AppBarPosition::kBottom: {
-      CGFloat minHeight = 0;
-      CGFloat portraitHeight = CurrentAppBarHeightPortrait(
-          self.layoutState.geminiFloatyInvoked,
-          self.layoutState.assistantContainerInvoked);
-      CGFloat appBarHeight =
-          minHeight - _fullscreenProgress * (minHeight - portraitHeight);
-      insets.bottom += appBarHeight;
-      break;
-    }
-
-    default:
-      break;
-  }
-  return insets;
 }
 
 // Helper method for presentation when attempting to hide the Gemini floaty
@@ -733,25 +593,21 @@ inline LayoutStateScenePassKey PassKey() {
   [self.delegate sceneViewControllerShowGeminiFloatyIfInvoked:self];
 }
 
-// Sets up default constraints when no assistant is present.
+// Sets up the default constraints making the app content fill the view.
 - (void)setupDefaultConstraints {
   if (_baseAssistantConstraints) {
     return;
   }
-  _baseAssistantConstraints = @[];
-  if (IsFullscreenRefactoringEnabled()) {
-    UIView* view = self.view;
-    _baseAssistantConstraints = @[
-      [_appContentContainerView.leadingAnchor
-          constraintEqualToAnchor:view.leadingAnchor],
-      [_appContentContainerView.trailingAnchor
-          constraintEqualToAnchor:view.trailingAnchor],
-      [_appContentContainerView.topAnchor
-          constraintEqualToAnchor:view.topAnchor],
-      [_appContentContainerView.bottomAnchor
-          constraintEqualToAnchor:view.bottomAnchor],
-    ];
-  }
+  UIView* view = self.view;
+  _baseAssistantConstraints = @[
+    [_appContentContainerView.leadingAnchor
+        constraintEqualToAnchor:view.leadingAnchor],
+    [_appContentContainerView.trailingAnchor
+        constraintEqualToAnchor:view.trailingAnchor],
+    [_appContentContainerView.topAnchor constraintEqualToAnchor:view.topAnchor],
+    [_appContentContainerView.bottomAnchor
+        constraintEqualToAnchor:view.bottomAnchor],
+  ];
 }
 
 // Sets up panel constraints for iPad side panel layout.
@@ -837,154 +693,12 @@ inline LayoutStateScenePassKey PassKey() {
   ];
 
   _assistantSheetConstraints = sheetConstraints;
-  // With fullscreen refactoring, the app content container is only positioned
-  // by constraints. The default constraints are deactivated while the
-  // Assistant is presented, and without Chrome Next IA no fill constraints
-  // replace them, so the app content must be kept filling the view here.
-  if (IsFullscreenRefactoringEnabled() && !IsChromeNextIaEnabled()) {
-    [self setupDefaultConstraints];
-    _assistantSheetConstraints = [sheetConstraints
-        arrayByAddingObjectsFromArray:_baseAssistantConstraints];
-  }
-}
-
-// Dismissal callback method for the first IA promo IPH.
-- (void)newIAPromoDismissedWithReason:(IPHDismissalReasonType)reason
-                    geminiEligibility:(BOOL)geminiEligible {
-  [self.appBarHandler hideIPHBackground];
-  if (reason == IPHDismissalReasonType::kTappedNext && geminiEligible) {
-    __weak __typeof(self) weakSelf = self;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE, base::BindOnce(^{
-          [weakSelf showSecondIAPromo];
-        }),
-        base::Seconds(kIPHTransitionDelay));
-  } else {
-    [self.mutator newIAPromoIPHDismissed];
-  }
-  _IAPromoPresenter = nil;
-}
-
-// Dismissal callback method for the second IA promo IPH.
-- (void)secondIAPromoDismissedWithReason:(IPHDismissalReasonType)reason {
-  [self.appBarHandler hideIPHBackground];
-  [self.mutator newIAPromoIPHDismissed];
-  _IAPromoPresenter = nil;
-}
-
-#pragma mark - SceneConsumer
-
-- (void)showNewIAPromoWithGeminiEligibility:(BOOL)geminiEligible {
-  [_IAPromoPresenter dismissAnimated:NO];
-  [self.appBarHandler showIPHBackgroundWithCentering:YES];
-  BubbleArrowDirection arrowDirection = BubbleArrowDirectionDown;
-  AppBarPosition position = self.layoutState.appBarPosition;
-  if (position == AppBarPosition::kLeft) {
-    arrowDirection = BubbleArrowDirectionLeading;
-  } else if (position == AppBarPosition::kRight) {
-    arrowDirection = BubbleArrowDirectionTrailing;
-  }
-
-  __weak __typeof(self) weakSelf = self;
-  CallbackWithIPHDismissalReasonType callback =
-      ^(IPHDismissalReasonType reason) {
-        [weakSelf newIAPromoDismissedWithReason:reason
-                              geminiEligibility:geminiEligible];
-      };
-
-  NSString* title = l10n_util::GetNSString(IDS_IOS_NEW_IA_PROMO_IPH_TITLE);
-  NSString* subtitle = l10n_util::GetNSString(IDS_IOS_NEW_IA_PROMO_IPH_TEXT);
-
-  BubbleViewType bubbleType =
-      geminiEligible ? BubbleViewTypeRichWithNext : BubbleViewTypeRich;
-
-  _IAPromoPresenter = [[BubbleViewControllerPresenter alloc]
-               initWithText:subtitle
-                      title:title
-             arrowDirection:arrowDirection
-                  alignment:BubbleAlignmentCenter
-                 bubbleType:bubbleType
-            pageControlPage:BubblePageControlPageNone
-      customNextButtonTitle:l10n_util::GetNSString(IDS_CONTINUE)
-          dismissalCallback:callback];
-  _IAPromoPresenter.dismissalTimerDisabled = geminiEligible;
-
-  UIView* anchorView =
-      [self.layoutGuideCenter referencedViewUnderName:kAppBarGuide];
-  if (!anchorView) {
-    anchorView = self.view;
-  }
-
-  // `convertPoint:toView:` is taking into account the transform. In all cases,
-  // the closest side to the content is the top side.
-  CGPoint anchorPoint = CGPointMake(anchorView.bounds.size.width / 2.0, 0);
-  CGPoint windowAnchorPoint = [anchorView convertPoint:anchorPoint toView:nil];
-
-  [_IAPromoPresenter presentInViewController:self
-                                 anchorPoint:windowAnchorPoint];
-}
-
-// Shows the second step of the IPH promo, promoting Gemini.
-- (void)showSecondIAPromo {
-  [_IAPromoPresenter dismissAnimated:NO];
-  [self.appBarHandler showIPHBackgroundWithCentering:NO];
-  BubbleArrowDirection arrowDirection = BubbleArrowDirectionDown;
-  AppBarPosition position = self.layoutState.appBarPosition;
-  if (position == AppBarPosition::kLeft) {
-    arrowDirection = BubbleArrowDirectionLeading;
-  } else if (position == AppBarPosition::kRight) {
-    arrowDirection = BubbleArrowDirectionTrailing;
-  }
-
-  __weak __typeof(self) weakSelf = self;
-  CallbackWithIPHDismissalReasonType callback =
-      ^(IPHDismissalReasonType reason) {
-        [weakSelf secondIAPromoDismissedWithReason:reason];
-      };
-
-  NSString* title =
-      l10n_util::GetNSString(IDS_IOS_NEW_IA_PROMO_IPH_GEMINI_TITLE);
-  NSString* subtitle =
-      l10n_util::GetNSString(IDS_IOS_NEW_IA_PROMO_IPH_GEMINI_TEXT);
-
-  _IAPromoPresenter = [[BubbleViewControllerPresenter alloc]
-               initWithText:subtitle
-                      title:title
-             arrowDirection:arrowDirection
-                  alignment:BubbleAlignmentTopOrLeading
-                 bubbleType:BubbleViewTypeRichWithNext
-            pageControlPage:BubblePageControlPageNone
-      customNextButtonTitle:l10n_util::GetNSString(IDS_DONE)
-          dismissalCallback:callback];
-  _IAPromoPresenter.dismissalTimerDisabled = YES;
-
-  UIView* anchorView = [self.layoutGuideCenter
-      referencedViewUnderName:kAppBarAssistantButtonGuide];
-  if (!anchorView) {
-    anchorView = self.view;
-  }
-
-  CGPoint anchorPoint = CGPointZero;
-  switch (arrowDirection) {
-    case BubbleArrowDirectionDown:
-      anchorPoint = CGPointMake(anchorView.bounds.size.width / 2.0, 0);
-      break;
-    case BubbleArrowDirectionUp:
-      anchorPoint = CGPointMake(anchorView.bounds.size.width / 2.0,
-                                anchorView.bounds.size.height);
-      break;
-    case BubbleArrowDirectionLeading:
-      anchorPoint = CGPointMake(anchorView.bounds.size.width,
-                                anchorView.bounds.size.height / 2.0);
-      break;
-    case BubbleArrowDirectionTrailing:
-      anchorPoint = CGPointMake(0, anchorView.bounds.size.height / 2.0);
-      break;
-  }
-  CGPoint windowAnchorPoint = [anchorView convertPoint:anchorPoint toView:nil];
-
-  [_IAPromoPresenter presentInViewController:self
-                                 anchorPoint:windowAnchorPoint];
+  // The app content container is only positioned by constraints. Default
+  // constraints are deactivated while the Assistant is presented, so keep the
+  // app content filling the view in sheet mode.
+  [self setupDefaultConstraints];
+  _assistantSheetConstraints = [sheetConstraints
+      arrayByAddingObjectsFromArray:_baseAssistantConstraints];
 }
 
 @end

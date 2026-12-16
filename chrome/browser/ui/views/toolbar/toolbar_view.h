@@ -47,6 +47,10 @@
 #include "chromeos/ash/experiences/arc/mojom/intent_helper.mojom-forward.h"  // nogncheck https://crbug.com/784179
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
+namespace agents {
+class AgentToolbarButtonsContainer;
+}  // namespace agents
+
 namespace glic {
 class GlicActivityListBubble;
 }
@@ -201,6 +205,10 @@ class ToolbarView : public views::AccessiblePaneView,
   ExtensionsToolbarButton* GetExtensionsButton() const;
   ReloadButton* reload_button() const { return reload_; }
   LocationBarView* location_bar_view() const { return location_bar_view_; }
+  agents::AgentToolbarButtonsContainer* agent_buttons_container_for_testing()
+      const {
+    return agent_buttons_container_;
+  }
   LocationBar* location_bar() const { return location_bar_; }
   CustomTabBarView* custom_tab_bar() { return custom_tab_bar_; }
   BatterySaverButton* battery_saver_button() const {
@@ -283,12 +291,23 @@ class ToolbarView : public views::AccessiblePaneView,
   void SetGlicSecondaryButtonPressedState(bool pressed) override;
   void UpdateGlicSplitButtonUi(
       const glic::GlicSplitButtonUiState& state) override;
+  bool CanPlayGlicWayfindingCue() const override;
+  void SetHoldingGlicWayfindingOpenLook(bool hold) override;
+  void PlayGlicWayfindingCue() override;
   void ShowActivityListBubble() override;
+  // Updates the currently showing activity list bubble in place, or closes it
+  // if the anchor icon can no longer host it or no rows remain. Does nothing
+  // when the bubble is not showing.
+  void UpdateActivityListBubble() override;
   void CloseActivityListBubble() override;
   bool IsActivityListBubbleShowing() override;
 
   // Updates glic button parenting after hiding glic secondary button.
   void FinalizeHideGlicSecondaryButton();
+
+  // Keeps the toolbar and horizontal tab strip agent button containers mutually
+  // exclusive and transfers active side-panel state when their location flips.
+  void UpdateAgentButtonsVisibility();
 
  protected:
   // This controls Toolbar, LocationBar and CustomTabBar visibility.
@@ -321,6 +340,8 @@ class ToolbarView : public views::AccessiblePaneView,
   // ToolbarButtonProvider:
   ExtensionsContainerViews* GetExtensionsContainerViews() override;
   PinnedToolbarActions* GetPinnedToolbarActions() override;
+  agents::AgentToolbarButtonsContainer* GetAgentToolbarButtonsContainer()
+      override;
   gfx::Size GetToolbarButtonSize() const override;
   views::BubbleAnchor GetDefaultExtensionDialogAnchor() override;
   page_actions::PageActionViewInterface* GetPageActionViewInterface(
@@ -384,6 +405,7 @@ class ToolbarView : public views::AccessiblePaneView,
   // icon.
   void ShowActivityListBubbleAt(views::BubbleAnchor anchor);
   void UpdateGlicButtonVisibility();
+  bool IsGlicShownInTabStrip() const;
   void SetGlicSecondaryButtonShowState(bool show);
   void UpdateGlicActorButtonContainerBorders();
 
@@ -410,6 +432,8 @@ class ToolbarView : public views::AccessiblePaneView,
   raw_ptr<WebUIToolbarWebView> toolbar_webview_ = nullptr;
   raw_ptr<HomeButton> home_ = nullptr;
   raw_ptr<SplitTabsToolbarButton> split_tabs_ = nullptr;
+  raw_ptr<agents::AgentToolbarButtonsContainer> agent_buttons_container_ =
+      nullptr;
   raw_ptr<CustomTabBarView> custom_tab_bar_ = nullptr;
   raw_ptr<LocationBarView> location_bar_view_ = nullptr;
   std::unique_ptr<views::ActionViewController> action_view_controller_;
@@ -438,7 +462,8 @@ class ToolbarView : public views::AccessiblePaneView,
   // An alias for `glic_button_view_` or `toolbar_webview_->GetGlicControl()`.
   raw_ptr<glic::ToolbarGlicButtonInterface> glic_button_ = nullptr;
   raw_ptr<glic::ToolbarGlicActorTaskIcon> glic_secondary_button_view_ = nullptr;
-  // An alias for `glic_secondary_button_view_`.
+  // An alias for `glic_secondary_button_view_` or
+  // `toolbar_webview_->GetGlicActorTaskIconControl()`.
   raw_ptr<glic::ToolbarGlicActorTaskIconInterface> glic_secondary_button_ =
       nullptr;
   raw_ptr<ToolbarDivider> glic_button_divider_ = nullptr;
@@ -505,7 +530,10 @@ class ToolbarView : public views::AccessiblePaneView,
 
   bool was_mouse_down_ = false;
 
-  base::WeakPtrFactory<ToolbarView> weak_ptr_factory_{this};
+  // Bound to the activity list bubble's request for its anchor. Invalidated to
+  // drop a request that is still waiting when the bubble is closed.
+  base::WeakPtrFactory<ToolbarView>
+      activity_list_bubble_anchor_weak_ptr_factory_{this};
 };
 
 extern const ui::ClassProperty<bool>* const kActionItemUnderlineIndicatorKey;

@@ -6,6 +6,8 @@
 
 #import <UIKit/UIKit.h>
 
+#import "base/functional/bind.h"
+#import "base/functional/callback_helpers.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/histogram_macros.h"
 #import "base/metrics/user_metrics.h"
@@ -126,9 +128,6 @@ std::optional<WidgetKitExtensionAction> ActionForWidgetURL(NSURL* url) {
   }
 
   WidgetKitExtensionAction action = actionOpt.value();
-  default_browser::NotifyStartWithWidget(
-      feature_engagement::TrackerFactory::GetForProfile(
-          sceneState.profileState.profile));
 
   GURL externalGURL;
   TabOpeningPostOpeningAction postOpeningAction =
@@ -155,7 +154,8 @@ std::optional<WidgetKitExtensionAction> ActionForWidgetURL(NSURL* url) {
     case WidgetKitExtensionAction::ACTION_QUICK_ACTIONS_VOICE_SEARCH:
     case WidgetKitExtensionAction::ACTION_LOCKSCREEN_LAUNCHER_VOICE_SEARCH:
       externalGURL = GURL(kChromeUINewTabURL);
-      postOpeningAction = TabOpeningPostOpeningAction::START_VOICE_SEARCH;
+      postOpeningAction =
+          TabOpeningPostOpeningAction::START_VOICE_SEARCH_FROM_WIDGET;
       break;
 
     case WidgetKitExtensionAction::ACTION_QUICK_ACTIONS_QR_READER:
@@ -171,9 +171,13 @@ std::optional<WidgetKitExtensionAction> ActionForWidgetURL(NSURL* url) {
 
     case WidgetKitExtensionAction::ACTION_SHORTCUTS_OPEN: {
       std::string URLQueryParam;
-      if (net::GetValueForKeyInQuery(net::GURLWithNSURL(url), "url",
-                                     &URLQueryParam)) {
-        externalGURL = GURL(URLQueryParam);
+      if (!net::GetValueForKeyInQuery(net::GURLWithNSURL(url), "url",
+                                      &URLQueryParam)) {
+        return;
+      }
+      externalGURL = GURL(URLQueryParam);
+      if (!externalGURL.is_valid() || !externalGURL.SchemeIsHTTPOrHTTPS()) {
+        return;
       }
       targetMode = ApplicationModeForTabOpening::UNDETERMINED;
       break;
@@ -192,6 +196,10 @@ std::optional<WidgetKitExtensionAction> ActionForWidgetURL(NSURL* url) {
       break;
   }
 
+  default_browser::NotifyStartWithWidget(
+      feature_engagement::TrackerFactory::GetForProfile(
+          sceneState.profileState.profile));
+
   UrlLoadParams urlLoadParams = UrlLoadParams::InNewTab(externalGURL);
   urlLoadParams.from_widget_or_siri = YES;
 
@@ -200,18 +208,21 @@ std::optional<WidgetKitExtensionAction> ActionForWidgetURL(NSURL* url) {
 
   id<TabOpening> tabOpener = sceneState.controller;
   __weak id<TabOpening> weakTabOpener = tabOpener;
-  ProceduralBlock completion = ^{
-    ProceduralBlock triggerBlock =
-        [weakTabOpener completionBlockForTriggeringAction:postOpeningAction];
-    if (triggerBlock) {
-      triggerBlock();
-    }
-  };
+  base::OnceClosure completion =
+      base::BindOnce(^{
+        ProceduralBlock triggerBlock = [weakTabOpener
+            completionBlockForTriggeringAction:postOpeningAction];
+        if (triggerBlock) {
+          triggerBlock();
+        }
+      }).Then([self deferExecutionCompletion]);
 
-  [tabOpener dismissModalsAndMaybeOpenSelectedTabInMode:targetMode
-                                      withUrlLoadParams:urlLoadParams
-                                         dismissOmnibox:dismissOmnibox
-                                             completion:completion];
+  [tabOpener
+      dismissModalsAndMaybeOpenSelectedTabInMode:targetMode
+                               withUrlLoadParams:urlLoadParams
+                                  dismissOmnibox:dismissOmnibox
+                                      completion:base::CallbackToBlock(
+                                                     std::move(completion))];
 }
 
 @end

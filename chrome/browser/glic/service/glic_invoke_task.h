@@ -17,6 +17,7 @@
 #include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "chrome/browser/enterprise/data_protection/data_protection_clipboard_utils.h"
+#include "chrome/browser/glic/glic_enums.h"
 #include "chrome/browser/glic/host/context/glic_page_context_fetcher.h"
 #include "chrome/browser/glic/host/glic.mojom.h"
 #include "chrome/browser/glic/host/host.h"
@@ -33,6 +34,8 @@
 class Profile;
 
 namespace glic {
+
+struct ClientLoadError;
 
 // LINT.IfChange(GlicTaskType)
 enum class GlicTaskType : int {
@@ -232,23 +235,37 @@ class WaitForClientConnectedTask : public GlicInvokeTask,
   base::OnceClosure done_callback_;
 };
 
-// What WaitForClientReadyTask does when the client stops on a visible gate
-// panel (`Host::instance().IsShowing()`, `Host::client_load_state()` is
-// `kError` with an eligibility-gate `client_load_error_reason()`: sign-in,
-// ineligible account, location mismatch or disabled by admin). The panel is
-// showing what it should, so it is not a client failure.
-// When the panel is hidden, no gate UI is visible to the user, so every gate
-// fails immediately with `GlicInvokeError::kClientLoadError`.
-enum class GatePanelBehavior {
-  // The task completes. An invocation with nothing to send the client is done
-  // once the panel shows what it should, and a gate panel is that.
-  kCompletes,
-  // The invocation needs the client. On the sign-in panel the task keeps
-  // waiting: the client reloads and becomes ready once the user signs in, and
-  // if the user never does the invocation times out (GlicInvokeHandler reports
-  // that as kSignInRequired). The other gates cannot clear while the
-  // invocation waits, so they fail with `GlicInvokeError::kClientLoadError`.
-  kWaits,
+// Whether `reason` is a panel that waits for the user rather than a failed
+// load: the sign-in panel (`kSignIn`), the provider switch notice
+// (`kProviderSwitchNotice`), and the assistant choice prompt
+// (`kAssistantChoicePrompt`). The client loads and becomes ready once the user
+// signs in, continues from the notice, or picks the latched provider.
+bool IsUserActionPanel(ClientLoadErrorReason reason);
+
+// Whether the invocation only needs the panel shown or requires a ready web
+// client. Determines what WaitForClientReadyTask does when the client stops on
+// a visible user action panel (`Host::instance().IsShowing()`,
+// `Host::client_load_state()` is `kError` with an `IsUserActionPanel()`
+// `client_load_error_reason()`) or a visible relaunch panel for a pending
+// provider change (`kPendingProviderChange`). Unlike load failures, the panel
+// is showing what it should. A visible user action panel has not given up and
+// reloads once the user acts, whereas a pending provider change requires a
+// relaunch and cannot clear in place. When the panel is hidden, no such UI is
+// visible to the user, so these reasons fail immediately with
+// `GlicInvokeError::kClientLoadError`.
+enum class ClientReadyRequirement {
+  // The invocation only shows the panel. The task completes once the panel
+  // shows what it should, including a visible user action or relaunch panel.
+  kShowOnly,
+  // The invocation needs a ready client. On a user action panel the task keeps
+  // waiting for the user to act; if the user never does, the invocation times
+  // out (GlicInvokeHandler reports a sign-in panel as kSignInRequired). No
+  // client connects behind a provider switch notice or assistant choice prompt,
+  // so the task waits until the user responds and the client loads. A pending
+  // provider change cannot clear without a relaunch, so it fails fast with
+  // `GlicInvokeError::kClientLoadError`, including when the user's assistant
+  // choice needs one.
+  kClientRequired,
 };
 
 // Task that waits for the client load state to reach kReady.
@@ -258,25 +275,23 @@ class WaitForClientReadyTask : public GlicInvokeTask, public Host::Observer {
 
   WaitForClientReadyTask(
       Host& host,
-      GatePanelBehavior gate_panel_behavior,
+      ClientReadyRequirement client_ready_requirement,
       base::OnceCallback<void(GlicInvokeError)> error_callback);
   ~WaitForClientReadyTask() override;
   void Start(base::OnceClosure done_callback) override;
 
   // Host::Observer:
+  void ClientLoadErrorOccurred(const ClientLoadError& error) override;
   void ClientLoadStateChanged(ClientLoadState state) override;
 
  private:
-  void OnWaitForLoadComplete(bool failed);
   void CheckState(ClientLoadState state);
 
   const base::raw_ref<Host> host_;
-  const GatePanelBehavior gate_panel_behavior_;
+  const ClientReadyRequirement client_ready_requirement_;
   base::OnceCallback<void(GlicInvokeError)> error_callback_;
   base::ScopedObservation<Host, Host::Observer> observation_{this};
   base::OnceClosure done_callback_;
-  bool wait_for_load_complete_ = false;
-  base::WeakPtrFactory<WaitForClientReadyTask> weak_ptr_factory_{this};
 };
 
 // Task that posts a callback asynchronously.

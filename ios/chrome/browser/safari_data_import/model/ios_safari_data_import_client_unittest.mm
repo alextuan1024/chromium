@@ -45,26 +45,46 @@ class IOSSafariDataImportClientTest : public PlatformTest {
   /// Returns the last populated item
   ImportDataItem* last_populated_item() { return consumer_.lastPopulatedItem; }
 
-  /// Whether the import has failed.
-  BOOL failed() { return failed_; }
+  /// Returns the number of times the import failure callback was invoked.
+  int failure_count() { return failure_count_; }
 
-  /// Mark import as failed.
-  void set_failed() { failed_ = true; }
+  /// Records an invocation of the import failure callback.
+  void OnImportFailure() { ++failure_count_; }
 
  private:
   IOSSafariDataImportClient client_;
   MockImportDataItemConsumer* consumer_;
-  BOOL failed_;
+  int failure_count_ = 0;
 };
 
-/// Tests that OnBookmarksReady() populates the consumer.
+/// Tests that OnBookmarksReady() and OnReadingListReady() populate the
+/// consumer with a single item, which counts Reading List entries with the
+/// bookmarks.
 TEST_F(IOSSafariDataImportClientTest, OnBookmarksReady) {
   client()->OnBookmarksReady(10);
+  // The item is populated once the Reading List entries are counted too.
+  EXPECT_FALSE(last_populated_item());
+
+  client()->OnReadingListReady(5);
   ImportDataItem* item = last_populated_item();
   ASSERT_TRUE(item);
   EXPECT_EQ(item.type, ImportDataItemType::kBookmarks);
-  EXPECT_EQ(item.count, 10);
+  EXPECT_EQ(item.count, 15);
   EXPECT_EQ(item.status, ImportDataItemImportStatus::kReady);
+}
+
+/// Tests that the consumer is populated with a blocked item when the import
+/// of bookmarks and of Reading List entries is blocked by policy.
+TEST_F(IOSSafariDataImportClientTest, OnBookmarksReadyBlockedByPolicy) {
+  client()->OnBookmarksReady(base::unexpected(
+      user_data_importer::ImportPreparationError::kBlockedByPolicy));
+  client()->OnReadingListReady(base::unexpected(
+      user_data_importer::ImportPreparationError::kBlockedByPolicy));
+  ImportDataItem* item = last_populated_item();
+  ASSERT_TRUE(item);
+  EXPECT_EQ(item.type, ImportDataItemType::kBookmarks);
+  EXPECT_EQ(item.count, 0);
+  EXPECT_EQ(item.status, ImportDataItemImportStatus::kBlockedByPolicy);
 }
 
 /// Tests that OnHistoryReady() populates the consumer.
@@ -111,13 +131,19 @@ TEST_F(IOSSafariDataImportClientTest, OnPaymentCardsReady) {
   EXPECT_EQ(item.status, ImportDataItemImportStatus::kReady);
 }
 
-/// Tests that OnBookmarksImported() populates the consumer.
+/// Tests that OnBookmarksImported() and OnReadingListImported() populate the
+/// consumer with a single item, which counts Reading List entries with the
+/// bookmarks.
 TEST_F(IOSSafariDataImportClientTest, OnBookmarksImported) {
   client()->OnBookmarksImported(10);
+  // The item is populated once the Reading List entries are imported too.
+  EXPECT_FALSE(last_populated_item());
+
+  client()->OnReadingListImported(5);
   ImportDataItem* item = last_populated_item();
   ASSERT_TRUE(item);
   EXPECT_EQ(item.type, ImportDataItemType::kBookmarks);
-  EXPECT_EQ(item.count, 10);
+  EXPECT_EQ(item.count, 15);
   EXPECT_EQ(item.invalidCount, 0);
   EXPECT_EQ(item.status, ImportDataItemImportStatus::kImported);
 }
@@ -170,9 +196,19 @@ TEST_F(IOSSafariDataImportClientTest, OnPaymentCardsImported) {
 
 /// Tests that OnTotalFailure() triggers the failure callback.
 TEST_F(IOSSafariDataImportClientTest, OnTotalFailure) {
-  client()->RegisterCallbackOnImportFailure(base::BindOnce(
-      &IOSSafariDataImportClientTest::set_failed, base::Unretained(this)));
+  client()->RegisterCallbackOnImportFailure(base::BindRepeating(
+      &IOSSafariDataImportClientTest::OnImportFailure, base::Unretained(this)));
   client()->OnTotalFailure();
-  ASSERT_TRUE(failed());
+  ASSERT_EQ(failure_count(), 1);
   ASSERT_TRUE(!last_populated_item());
+}
+
+/// Tests that the failure callback stays registered after being invoked, so
+/// that every file that fails to load is reported.
+TEST_F(IOSSafariDataImportClientTest, OnTotalFailureRepeated) {
+  client()->RegisterCallbackOnImportFailure(base::BindRepeating(
+      &IOSSafariDataImportClientTest::OnImportFailure, base::Unretained(this)));
+  client()->OnTotalFailure();
+  client()->OnTotalFailure();
+  EXPECT_EQ(failure_count(), 2);
 }

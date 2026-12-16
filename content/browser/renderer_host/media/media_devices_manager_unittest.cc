@@ -27,7 +27,6 @@
 #include "content/browser/media/media_devices_permission_checker.h"
 #include "content/browser/renderer_host/media/mock_video_capture_provider.h"
 #include "content/browser/renderer_host/media/video_capture_manager.h"
-#include "content/public/common/buildflags.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/test/test_web_contents.h"
@@ -256,8 +255,10 @@ class MockMediaDevicesListener : public blink::mojom::MediaDevicesListener {
  public:
   MockMediaDevicesListener() = default;
 
-  MOCK_METHOD2(OnDevicesChanged,
-               void(MediaDeviceType, const blink::WebMediaDeviceInfoArray&));
+  MOCK_METHOD3(OnDevicesChanged,
+               void(MediaDeviceType,
+                    const blink::WebMediaDeviceInfoArray&,
+                    bool));
 
   mojo::PendingRemote<blink::mojom::MediaDevicesListener>
   CreateInterfacePtrAndBind() {
@@ -337,14 +338,11 @@ class MockMediaDevicesDispatcherHost
               SetPreferredSinkId,
               (const std::string& sink_id,
                SetPreferredSinkIdCallback callback));
-
-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
   MOCK_METHOD(void, CloseFocusWindowOfOpportunity, (const std::string& label));
   MOCK_METHOD(void,
               ProduceSubCaptureTargetId,
               (SubCaptureTargetType type,
                ProduceSubCaptureTargetIdCallback callback));
-#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE)
 };
 
 class MockBrowserClient : public ContentBrowserClient {
@@ -495,7 +493,9 @@ class MediaDevicesManagerTest : public ::testing::Test {
         base::BindRepeating(&GetSaltAndOrigin));
     media_devices_manager_->SetPermissionChecker(
         std::make_unique<MediaDevicesPermissionChecker>(true));
-    media_devices_manager_->StartMonitoringAndPopulateCache();
+    media_devices_manager_->StartMonitoringAndPopulateCache(
+        /*request_id=*/0,
+        MediaDevicesManager::DeviceStartMonitoringMode::kStartAudioAndVideo);
   }
 
   void TearDown() override {
@@ -1221,7 +1221,8 @@ TEST_F(MediaDevicesManagerWinEnumerateWithoutActivationFeatureEnabledTest,
       kRenderFrameHostId, device_types_to_subscribe,
       listener.CreateInterfacePtrAndBind());
   // A PTZ-only update must not notify this listener.
-  EXPECT_CALL(listener, OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+  EXPECT_CALL(listener,
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .Times(0);
 
   // A capability-only upgrade must not notify media observers of a device-list
@@ -1287,13 +1288,15 @@ TEST_F(MediaDevicesManagerWinEnumerateWithoutActivationFeatureEnabledTest,
   EXPECT_CALL(media_devices_manager_client_,
               InputDevicesChangedUI(MediaDeviceType::kMediaVideoInput, _));
   base::RunLoop device_change_run_loop;
-  EXPECT_CALL(listener, OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+  EXPECT_CALL(listener,
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .Times(1)
-      .WillOnce(
-          [&](MediaDeviceType, const blink::WebMediaDeviceInfoArray& devices) {
-            EXPECT_EQ(devices.size(), 2u);
-            device_change_run_loop.Quit();
-          });
+      .WillOnce([&](MediaDeviceType,
+                    const blink::WebMediaDeviceInfoArray& devices,
+                    bool /*has_permission*/) {
+        EXPECT_EQ(devices.size(), 2u);
+        device_change_run_loop.Quit();
+      });
   media_devices_manager_->OnDevicesChanged(
       base::SystemMonitor::DEVTYPE_VIDEO_CAPTURE);
   device_change_run_loop.Run();
@@ -1874,27 +1877,27 @@ TEST_F(MediaDevicesManagerTest, SubscribeDeviceChanges) {
   blink::WebMediaDeviceInfoArray notification_all_video_input;
   blink::WebMediaDeviceInfoArray notification_all_audio_output;
   EXPECT_CALL(listener_audio_input,
-              OnDevicesChanged(MediaDeviceType::kMediaAudioInput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaAudioInput, _, _))
       .Times(1)
       .WillOnce(SaveArg<1>(&notification_audio_input));
   EXPECT_CALL(listener_video_input,
-              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .Times(1)
       .WillOnce(SaveArg<1>(&notification_video_input));
   EXPECT_CALL(listener_audio_output,
-              OnDevicesChanged(MediaDeviceType::kMediaAudioOutput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaAudioOutput, _, _))
       .Times(1)
       .WillOnce(SaveArg<1>(&notification_audio_output));
   EXPECT_CALL(listener_all,
-              OnDevicesChanged(MediaDeviceType::kMediaAudioInput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaAudioInput, _, _))
       .Times(2)
       .WillRepeatedly(SaveArg<1>(&notification_all_audio_input));
   EXPECT_CALL(listener_all,
-              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .Times(2)
       .WillRepeatedly(SaveArg<1>(&notification_all_video_input));
   EXPECT_CALL(listener_all,
-              OnDevicesChanged(MediaDeviceType::kMediaAudioOutput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaAudioOutput, _, _))
       .Times(2)
       .WillRepeatedly(SaveArg<1>(&notification_all_audio_output));
 
@@ -2264,7 +2267,7 @@ TEST_F(MediaDevicesManagerTest, DeviceIdSaltReset) {
   // Expect an OnDevicesChanged event.
   blink::WebMediaDeviceInfoArray notification_video_input;
   EXPECT_CALL(listener_video_input,
-              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .Times(1)
       .WillOnce(SaveArg<1>(&notification_video_input));
 
@@ -2456,7 +2459,8 @@ TEST_F(MediaDevicesManagerTest, DevicePropertyChanges) {
   EXPECT_CALL(media_devices_manager_client_, InputDevicesChangedUI(_, _));
   EXPECT_CALL(*video_capture_device_factory_, MockGetDevicesInfo());
   blink::WebMediaDeviceInfoArray notification_video_input;
-  EXPECT_CALL(listener, OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+  EXPECT_CALL(listener,
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .WillOnce(SaveArg<1>(&notification_video_input));
 
   device_config[0].availability =
@@ -2471,7 +2475,8 @@ TEST_F(MediaDevicesManagerTest, DevicePropertyChanges) {
   // Change device ID
   EXPECT_CALL(media_devices_manager_client_, InputDevicesChangedUI(_, _));
   EXPECT_CALL(*video_capture_device_factory_, MockGetDevicesInfo());
-  EXPECT_CALL(listener, OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _))
+  EXPECT_CALL(listener,
+              OnDevicesChanged(MediaDeviceType::kMediaVideoInput, _, _))
       .WillOnce(SaveArg<1>(&notification_video_input));
 
   device_config[0].device_id = "new_device_id";
@@ -2483,7 +2488,7 @@ TEST_F(MediaDevicesManagerTest, DevicePropertyChanges) {
 
   // Change supported formats. Expect no notification.
   EXPECT_CALL(*video_capture_device_factory_, MockGetDevicesInfo());
-  EXPECT_CALL(listener, OnDevicesChanged(_, _)).Times(0);
+  EXPECT_CALL(listener, OnDevicesChanged(_, _, _)).Times(0);
   device_config[0].supported_formats.emplace_back(gfx::Size(100, 100), 10.0f,
                                                   media::PIXEL_FORMAT_I420);
   video_capture_device_factory_->SetToCustomDevicesConfig(device_config);

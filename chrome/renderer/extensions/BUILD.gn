@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//components/bidi_mapper/buildflags.gni")
 import("//extensions/buildflags/buildflags.gni")
 import("//pdf/features.gni")
 import("//printing/buildflags/buildflags.gni")
@@ -29,8 +30,6 @@ source_set("extensions") {
     "api/identity_hooks_delegate.cc",
     "api/notifications_native_handler.cc",
     "api/notifications_native_handler.h",
-    "api/page_capture_custom_bindings.cc",
-    "api/page_capture_custom_bindings.h",
     "api/tabs_hooks_delegate.cc",
     "chrome_extensions_renderer_client.cc",
     "chrome_policy_activity_log_filter_delegate.cc",
@@ -51,6 +50,7 @@ source_set("extensions") {
     "//chrome/common/extensions",
     "//chrome/renderer:process_state",
     "//chrome/renderer/resources:resources_grit",
+    "//components/bidi_mapper:buildflags",
     "//components/guest_view/buildflags",
     "//content/public/renderer",
     "//extensions/common:common_constants",
@@ -82,6 +82,11 @@ source_set("extensions") {
       "api/app_hooks_delegate.cc",
       "api/app_hooks_delegate.h",
     ]
+
+    if (enable_bidi_mapper) {
+      public += [ "api/driver_hooks_delegate.h" ]
+      sources += [ "api/driver_hooks_delegate.cc" ]
+    }
 
     public_deps += [ "//v8:v8_headers" ]
     deps += [
@@ -156,6 +161,11 @@ source_set("unit_tests") {
 
   if (is_chromeos) {
     sources += [ "api/accessibility_private_hooks_delegate_unittest.cc" ]
+  }
+
+  if (enable_extensions && enable_bidi_mapper) {
+    sources += [ "api/driver_hooks_delegate_unittest.cc" ]
+    deps += [ "//components/bidi_mapper:features" ]
   }
 }
 

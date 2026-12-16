@@ -5,7 +5,6 @@
 #ifndef CHROME_BROWSER_GLIC_SUGGESTIONS_GLIC_CUE_TARGET_H_
 #define CHROME_BROWSER_GLIC_SUGGESTIONS_GLIC_CUE_TARGET_H_
 
-#include <optional>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
@@ -28,6 +27,10 @@ class GlicCueTarget : public contextual_cueing::CueTarget {
  public:
   static void Register(tabs::TabInterface& tab);
 
+  // Returns whether at least one Glic contextual cue vertical (Shopping, Edu,
+  // or Travel) is enabled.
+  static bool IsAnyVerticalEnabled();
+
   explicit GlicCueTarget(
       GlicKeyedService& glic_keyed_service,
       OptimizationGuideKeyedService* optimization_guide_keyed_service,
@@ -41,9 +44,6 @@ class GlicCueTarget : public contextual_cueing::CueTarget {
   void CheckEligibility(base::WeakPtr<content::WebContents> web_contents,
                         contextual_cueing::CueIntrusiveness intrusiveness,
                         EligibilityCallback callback) override;
-  bool IsPageEligible(
-      const page_content_annotations::PageContentAnnotationsResult& result,
-      content::WebContents* active_web_contents) const override;
   void OnAnchoredMessageClicked(contextual_cueing::CueActionData data) override;
   bool SupportsEditPrompt() const override;
   void OnEditPrompt(contextual_cueing::CueActionData data) override;
@@ -54,6 +54,17 @@ class GlicCueTarget : public contextual_cueing::CueTarget {
       std::vector<tabs::TabHandle> tabs_to_show) const override;
   optimization_guide::proto::ContextualCueingSurface GetSurface()
       const override;
+
+  // Returns all eligible Glic vertical UCB target keys matched by `result`,
+  // ordered by descending classifier score (preserving vertical precedence on
+  // ties). Returns an empty vector if the page is ineligible.
+  std::vector<contextual_cueing::UcbTargetKey> GetMatchedUcbTargetKeys(
+      const page_content_annotations::PageContentAnnotationsResult& result,
+      content::WebContents* active_web_contents) const;
+
+  // Returns whether cached active-tab WebMCP script tools should be included
+  // in ContextualCueingRequest when this target is selected.
+  bool ShouldIncludeActiveTabScriptTools() const;
 
   base::WeakPtr<GlicCueTarget> GetWeakPtr() {
     return weak_ptr_factory_.GetWeakPtr();

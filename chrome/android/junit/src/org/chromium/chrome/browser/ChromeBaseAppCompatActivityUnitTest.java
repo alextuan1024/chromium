@@ -21,20 +21,22 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
-import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.Robolectric;
 
 import org.chromium.base.ContextUtils;
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.HistogramWatcher;
+import org.chromium.chrome.R;
 import org.chromium.chrome.browser.PointerDownProvenanceRecorder.PointerDownProvenance;
+import org.chromium.chrome.browser.ntp_customization.theme.NtpThemeStateProvider;
 import org.chromium.chrome.test.OverrideContextWrapperTestRule;
 import org.chromium.ui.display.DisplayUtil;
 
@@ -46,7 +48,8 @@ public class ChromeBaseAppCompatActivityUnitTest {
     private static final int MOCK_REAL_DISPLAY_WIDTH_PIXELS = 600;
     private static final int MOCK_REAL_DISPLAY_HEIGHT_PIXELS = 300;
 
-    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     @Rule
     public OverrideContextWrapperTestRule mAutomotiveContextWrapperTestRule =
@@ -58,8 +61,7 @@ public class ChromeBaseAppCompatActivityUnitTest {
     @Mock private WindowMetrics mWindowMetrics;
     @Mock private WindowInsets mWindowInsets;
 
-    @Before
-    public void setUp() {
+    private void setUpDisplayMetrics() {
         when(mContext.getSystemService(eq(Context.WINDOW_SERVICE))).thenReturn(mWindowManager);
         when(mContext.getResources())
                 .thenReturn(ContextUtils.getApplicationContext().getResources());
@@ -85,6 +87,7 @@ public class ChromeBaseAppCompatActivityUnitTest {
     // Verifies that Clank's internal scaling works.
     @Test
     public void testApplyOverridesForAutomotive_onAutomotiveDevice_scaleUpUi() {
+        setUpDisplayMetrics();
         DisplayUtil.setCarmaPhase1Version2ComplianceForTesting(true);
         DisplayUtil.setIsDisplayCompatAppForTesting(false);
 
@@ -150,6 +153,7 @@ public class ChromeBaseAppCompatActivityUnitTest {
 
     @Test
     public void testApplyOverridesForXr_onXrDevice_uiScalesUp() {
+        setUpDisplayMetrics();
         Configuration config = new Configuration();
         config.densityDpi = MOCK_REAL_DISPLAY_DENSITY_DPI;
         config.screenWidthDp = MOCK_REAL_DISPLAY_WIDTH_PIXELS;
@@ -235,5 +239,46 @@ public class ChromeBaseAppCompatActivityUnitTest {
                         /* metaState= */ 0));
 
         watcher.assertExpected();
+    }
+
+    @Test
+    public void testNtpThemeObserver_respectsDynamicColorAndNtpCustomizationPredicates() {
+        for (boolean applyDynamic : new boolean[] {false, true}) {
+            for (boolean applyNtp : new boolean[] {false, true}) {
+                var controller = Robolectric.buildActivity(TestNtpThemeActivity.class);
+                TestNtpThemeActivity activity = controller.get();
+                activity.setTheme(R.style.Theme_BrowserUI_DayNight);
+                activity.mShouldApplyDynamicColors = applyDynamic;
+                activity.mShouldApplyNtpThemeCustomization = applyNtp;
+                controller.create().start();
+
+                NtpThemeStateProvider.getInstance().notifyApplyThemeChanges();
+                assertEquals(applyDynamic && applyNtp ? 1 : 0, activity.mRecreateCount);
+
+                controller.stop().destroy();
+            }
+        }
+    }
+
+    /** Test activity exposing theme predicates and counting {@link #recreateActivity()} calls. */
+    public static class TestNtpThemeActivity extends ChromeBaseAppCompatActivity {
+        boolean mShouldApplyDynamicColors = true;
+        boolean mShouldApplyNtpThemeCustomization = true;
+        int mRecreateCount;
+
+        @Override
+        protected boolean shouldApplyDynamicColors() {
+            return mShouldApplyDynamicColors;
+        }
+
+        @Override
+        protected boolean shouldApplyNtpThemeCustomization() {
+            return mShouldApplyNtpThemeCustomization;
+        }
+
+        @Override
+        protected void recreateActivity() {
+            mRecreateCount++;
+        }
     }
 }

@@ -6,13 +6,14 @@
 
 #include "base/metrics/histogram_functions.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/glic/public/features.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/ui/webui/drive_picker_host/untrusted/drive_picker_host_untrusted_ui.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/drive_picker_host_resources.h"
 #include "chrome/grit/drive_picker_host_resources_map.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/contextual_search/consent_kit/consent_kit_result_parser.h"
 #include "components/contextual_search/consent_kit/consent_kit_url_builder.h"
 #include "components/contextual_search/consent_kit/proto/iframe_interface.pb.h"
@@ -34,6 +35,7 @@
 #include "content/public/browser/web_ui_data_source.h"
 #include "google_apis/google_api_keys.h"
 #include "mojo/public/cpp/base/proto_wrapper.h"
+#include "mojo/public/cpp/bindings/message.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_response_headers.h"
 #include "services/network/public/mojom/content_security_policy.mojom.h"
@@ -91,15 +93,15 @@ DrivePickerHostUIConfig::DrivePickerHostUIConfig()
                                   ProcessModel::kDedicatedProcess) {}
 
 // static
-bool DrivePickerHostUIConfig::IsEnabled() {
-  return base::FeatureList::IsEnabled(
-             omnibox::kComposeboxDriveContextMenuOption) ||
-         base::FeatureList::IsEnabled(features::kGlicDrivePicker);
+bool DrivePickerHostUIConfig::IsEnabled(
+    content::BrowserContext* browser_context) {
+  // Shared with the untrusted WebUI, which can't depend on this target.
+  return DrivePickerUntrustedHostUIConfig::IsEnabled(browser_context);
 }
 
 bool DrivePickerHostUIConfig::IsWebUIEnabled(
     content::BrowserContext* browser_context) {
-  return IsEnabled();
+  return IsEnabled(browser_context);
 }
 
 DrivePickerHostUI::DrivePickerHostUI(content::WebUI* web_ui)
@@ -332,6 +334,11 @@ void DrivePickerHostUI::OnAccessTokenFetched(
 void DrivePickerHostUI::BindInterface(
     mojo::PendingReceiver<drive_picker_host::mojom::DrivePickerHostHandler>
         receiver) {
+  if (!DrivePickerHostUIConfig::IsEnabled(
+          web_ui()->GetWebContents()->GetBrowserContext())) {
+    mojo::ReportBadMessage("The Drive picker host is disabled.");
+    return;
+  }
   receiver_.reset();
   receiver_.Bind(std::move(receiver));
 }
@@ -528,7 +535,8 @@ void DrivePickerHostUI::ShowConsentKitDialog(
   if (identity_manager) {
     builder.SetSessionIndex(GetSessionIndexForPrimaryAccount(identity_manager));
   }
-  builder.SetLocale(g_browser_process->GetApplicationLocale());
+  builder.SetLocale(
+      g_browser_process->GetFeatures()->application_locale_storage()->GetTag());
   builder.SetHostOrigins(
       {url::Origin::Create(GURL(chrome::kChromeUIDrivePickerHostUntrustedURL))
            .Serialize(),

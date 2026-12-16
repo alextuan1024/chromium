@@ -4,6 +4,8 @@
 
 #include "components/zucchini/equivalence_map.h"
 
+#include <stdint.h>
+
 #include <algorithm>
 #include <deque>
 #include <tuple>
@@ -13,6 +15,7 @@
 #include "base/logging.h"
 #include "base/numerics/safe_conversions.h"
 #include "components/zucchini/encoded_view.h"
+#include "components/zucchini/image_utils.h"
 #include "components/zucchini/patch_reader.h"
 #include "components/zucchini/suffix_array.h"
 
@@ -50,8 +53,9 @@ double GetTokenSimilarity(
 
   TypeTag old_type = old_image_index.LookupType(src);
   TypeTag new_type = new_image_index.LookupType(dst);
-  if (old_type != new_type)
+  if (old_type != new_type) {
     return kMismatchFatal;
+  }
 
   // Raw comparison.
   if (!old_image_index.IsReference(src) && !new_image_index.IsReference(dst)) {
@@ -71,8 +75,9 @@ double GetTokenSimilarity(
       new_ref_set.target_pool().KeyForOffset(new_reference.target));
 
   // Both targets are not associated, which implies a weak match.
-  if (affinity == 0.0)
+  if (affinity == 0.0) {
     return 0.5 * old_ref_set.width();
+  }
 
   // At least one target is associated, so values are compared.
   return affinity > 0.0 ? old_ref_set.width() : -2.0;
@@ -87,14 +92,16 @@ double GetEquivalenceSimilarity(
   for (offset_t k = 0; k < equivalence.length; ++k) {
     // Non-tokens are joined with the nearest previous token: skip until we
     // cover the unit.
-    if (!new_image_index.IsToken(equivalence.dst_offset + k))
+    if (!new_image_index.IsToken(equivalence.dst_offset + k)) {
       continue;
+    }
 
     similarity += GetTokenSimilarity(
         old_image_index, new_image_index, targets_affinities,
         equivalence.src_offset + k, equivalence.dst_offset + k);
-    if (similarity == kMismatchFatal)
+    if (similarity == kMismatchFatal) {
       return kMismatchFatal;
+    }
   }
   return similarity;
 }
@@ -123,8 +130,9 @@ EquivalenceCandidate ExtendEquivalenceForward(
     if (!new_image_index.IsToken(equivalence.dst_offset + k)) {
       // Non-tokens are joined with the nearest previous token: skip until we
       // cover the unit, and extend |best_k| if applicable.
-      if (best_k == k)
+      if (best_k == k) {
         best_k = k + 1;
+      }
       continue;
     }
 
@@ -134,8 +142,9 @@ EquivalenceCandidate ExtendEquivalenceForward(
     current_similarity += similarity;
     current_penalty = std::max(0.0, current_penalty) - similarity;
 
-    if (current_similarity < 0.0 || current_penalty >= min_similarity)
+    if (current_similarity < 0.0 || current_penalty >= min_similarity) {
       break;
+    }
     if (current_similarity >= best_similarity) {
       best_similarity = current_similarity;
       best_k = k + 1;
@@ -167,8 +176,9 @@ EquivalenceCandidate ExtendEquivalenceBackward(
 
     // Non-tokens are joined with the nearest previous token: skip until we
     // reach the next token.
-    if (!new_image_index.IsToken(equivalence.dst_offset - k))
+    if (!new_image_index.IsToken(equivalence.dst_offset - k)) {
       continue;
+    }
 
     DCHECK_EQ(old_image_index.LookupType(equivalence.src_offset - k),
               new_image_index.LookupType(equivalence.dst_offset -
@@ -180,8 +190,9 @@ EquivalenceCandidate ExtendEquivalenceBackward(
     current_similarity += similarity;
     current_penalty = std::max(0.0, current_penalty) - similarity;
 
-    if (current_similarity < 0.0 || current_penalty >= min_similarity)
+    if (current_similarity < 0.0 || current_penalty >= min_similarity) {
       break;
+    }
     if (current_similarity >= best_similarity) {
       best_similarity = current_similarity;
       best_k = k;
@@ -202,13 +213,15 @@ EquivalenceCandidate VisitEquivalenceSeed(
     offset_t dst,
     double min_similarity) {
   EquivalenceCandidate candidate{{src, dst, 0}, 0.0};  // Empty.
-  if (!old_image_index.IsToken(src))
+  if (!old_image_index.IsToken(src)) {
     return candidate;
+  }
   candidate =
       ExtendEquivalenceForward(old_image_index, new_image_index,
                                targets_affinities, candidate, min_similarity);
-  if (candidate.similarity < min_similarity)
+  if (candidate.similarity < min_similarity) {
     return candidate;  // Not worth exploring any more.
+  }
   return ExtendEquivalenceBackward(old_image_index, new_image_index,
                                    targets_affinities, candidate,
                                    min_similarity);
@@ -216,7 +229,7 @@ EquivalenceCandidate VisitEquivalenceSeed(
 
 /******** OffsetMapper ********/
 
-OffsetMapper::OffsetMapper(std::deque<Equivalence>&& equivalences,
+OffsetMapper::OffsetMapper(std::deque<Equivalence> equivalences,
                            offset_t old_image_size,
                            offset_t new_image_size)
     : equivalences_(std::move(equivalences)),
@@ -230,7 +243,7 @@ OffsetMapper::OffsetMapper(std::deque<Equivalence>&& equivalences,
   // This is for testing. Assume pruned.
 }
 
-OffsetMapper::OffsetMapper(EquivalenceSource&& equivalence_source,
+OffsetMapper::OffsetMapper(EquivalenceSource equivalence_source,
                            offset_t old_image_size,
                            offset_t new_image_size)
     : old_image_size_(old_image_size), new_image_size_(new_image_size) {
@@ -264,7 +277,7 @@ offset_t OffsetMapper::NaiveExtendedForwardProject(const Equivalence& unit,
   int64_t src_offset64 = unit.src_offset;
   int64_t dst_offset64 = unit.dst_offset;
   uint64_t new_offset64 = std::min<uint64_t>(
-      std::max<int64_t>(0LL, old_offset64 - src_offset64 + dst_offset64),
+      std::max<int64_t>(0, old_offset64 - src_offset64 + dst_offset64),
       new_image_size_ - 1);
   return base::checked_cast<offset_t>(new_offset64);
 }
@@ -359,8 +372,9 @@ void OffsetMapper::PruneEquivalencesAndSortBySource(
 
     if (next_is_reaper) {
       // Discard all equivalences strictly between |cur| and |next|.
-      for (auto reduced = current + 1; reduced != next; ++reduced)
+      for (auto reduced = current + 1; reduced != next; ++reduced) {
         reduced->length = 0;
+      }
       current = next - 1;
     } else {
       // Shrink all equivalences that overlap with |current|. These are all
@@ -393,12 +407,13 @@ void OffsetMapper::PruneEquivalencesAndSortBySource(
 
 EquivalenceMap::EquivalenceMap() = default;
 
-EquivalenceMap::EquivalenceMap(std::vector<EquivalenceCandidate>&& equivalences)
-    : candidates_(std::move(equivalences)) {
+EquivalenceMap::EquivalenceMap(std::vector<EquivalenceCandidate> candidates)
+    : candidates_(std::move(candidates)) {
   SortByDestination();
 }
 
-EquivalenceMap::EquivalenceMap(EquivalenceMap&&) = default;
+EquivalenceMap::EquivalenceMap(EquivalenceMap&&) noexcept = default;
+EquivalenceMap& EquivalenceMap::operator=(EquivalenceMap&&) noexcept = default;
 
 EquivalenceMap::~EquivalenceMap() = default;
 
@@ -511,8 +526,9 @@ void EquivalenceMap::Prune(
   // OffsetMapper::PruneEquivalencesAndSortBySource().
   for (auto current = candidates_.begin(); current != candidates_.end();
        ++current) {
-    if (current->similarity < min_similarity)
+    if (current->similarity < min_similarity) {
       continue;  // This candidate will be discarded anyways.
+    }
 
     bool next_is_reaper = false;
 
@@ -520,8 +536,9 @@ void EquivalenceMap::Prune(
     auto next = current + 1;
     for (; next != candidates_.end(); ++next) {
       DCHECK_GE(next->eq.dst_offset, current->eq.dst_offset);
-      if (next->eq.dst_offset >= current->eq.dst_offset + current->eq.length)
+      if (next->eq.dst_offset >= current->eq.dst_offset + current->eq.length) {
         break;  // No more overlap.
+      }
 
       if (current->similarity < next->similarity) {
         // |next| is better: So it is a reaper that shrinks |current|.

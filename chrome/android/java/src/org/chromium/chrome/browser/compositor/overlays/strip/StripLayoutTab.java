@@ -35,10 +35,12 @@ import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutTabDeleg
 import org.chromium.chrome.browser.compositor.overlays.strip.TabLoadTracker.TabLoadTrackerCallback;
 import org.chromium.chrome.browser.layouts.animation.CompositorAnimator;
 import org.chromium.chrome.browser.layouts.components.VirtualView;
+import org.chromium.chrome.browser.tab.SplitViewPosition;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabUtils;
 import org.chromium.chrome.browser.tasks.tab_management.TabUiThemeUtil;
 import org.chromium.components.browser_ui.styles.ChromeColors;
+import org.chromium.components.split_tabs.SplitTabId;
 import org.chromium.components.tabs.TabAlert;
 import org.chromium.ui.accessibility.AccessibilityState;
 import org.chromium.ui.base.LocalizationUtils;
@@ -146,9 +148,6 @@ public class StripLayoutTab extends StripLayoutView {
     private static final int CLOSE_BUTTON_PADDING_DESKTOP_DP = 5;
     private static final int CLOSE_BUTTON_PADDING_DP = 7;
     private static final int CLOSE_BUTTON_EXTRA_OFFSET_DESKTOP_DP = 3;
-    // 16dp(Folio foot) + 10dp(Close end offset) - 5dp(Close icon padding) + 3dp(desktop close
-    // button extra offset) = 24dp.
-    private static final int CLOSE_BUTTON_OFFSET_X_DESKTOP_DP = 24;
     // 7dp(ContentOffsetY) - (20dp(Close button height) - 20dp(Divider height)) / 2 + 2dp(TabDrawY)
     // = 9dp.
     private static final int CLOSE_BUTTON_OFFSET_Y_DESKTOP_DP = 9;
@@ -157,10 +156,16 @@ public class StripLayoutTab extends StripLayoutView {
     protected static final float TOP_MARGIN_DP = 2.f;
     private static final float FOLIO_CONTENT_OFFSET_Y = 8.f;
     private static final int TAB_TOUCH_TARGET_END_OFFSET_X_DP = 12;
+    // Adjacent tabs overlap by TAB_OVERLAP_WIDTH_DP (28dp). Splitting that overlap evenly (matching
+    // WML's GetTabOverlap() / 2) places the inner seam at the overlap midpoint so START and END
+    // touch targets, containers, and anchor rects meet with zero gap in both LTR and RTL.
+    public static final float SPLIT_SEAM_INSET_DP = StripLayoutUtils.TAB_OVERLAP_WIDTH_DP / 2.f;
+    public static final float SPLIT_SEAM_DIVIDER_WIDTH_DP = 1.f;
 
     // Visibility Constants.
     public static final float FAVICON_WIDTH = 16.f;
-    private static final float CONTENT_PADDING_X = 26.f;
+    private static final float CONTENT_PADDING_MARGIN_DP = 10.f;
+    private static final float CONTENT_PADDING_X = FOLIO_FOOT_LENGTH_DP + CONTENT_PADDING_MARGIN_DP;
     protected static final float MIN_WIDTH = FAVICON_WIDTH + (FOLIO_FOOT_LENGTH_DP * 2);
     private static final float WIDTH_TO_HIDE_ICON = 86.f;
 
@@ -193,6 +198,8 @@ public class StripLayoutTab extends StripLayoutView {
     // Divider Constants
     private static final int DIVIDER_OFFSET_X = 13;
 
+    private static final int UNINITIALIZED_VISUAL_STATE = -1;
+
     // Tab's ID this view refers to.
     private int mTabId;
 
@@ -205,6 +212,8 @@ public class StripLayoutTab extends StripLayoutView {
     private boolean mIsPinned;
     private boolean mIsHovered;
     private boolean mIsMultiSelected;
+    private @Nullable SplitTabId mSplitTabId;
+    private @SplitViewPosition int mSplitViewPosition = SplitViewPosition.NONE;
     private boolean mCanShowCloseButton = true;
     private boolean mFolioAttached = true;
     private boolean mStartDividerVisible;
@@ -241,6 +250,11 @@ public class StripLayoutTab extends StripLayoutView {
     private @Nullable ObserverList<Observer> mObservers;
 
     private @VisualState int mVisualState = VisualState.NORMAL;
+
+    private int mCachedTintVisualState = UNINITIALIZED_VISUAL_STATE;
+    private @ColorInt int mCachedTint;
+    private boolean mHasCachedDividerTint;
+    private @ColorInt int mCachedDividerTint;
 
     /**
      * Create a {@link StripLayoutTab} that represents the {@link Tab} with an id of {@code id}.
@@ -316,6 +330,7 @@ public class StripLayoutTab extends StripLayoutView {
 
         mCloseButtonSize = getCloseButtonSize();
         resetCloseRect();
+        updateTouchTargetInsetsX();
     }
 
     /**
@@ -424,7 +439,9 @@ public class StripLayoutTab extends StripLayoutView {
             // the tab strip.
             return false;
         }
-        boolean hasSpace = mCloseButton.getOpacity() == 0.f || getWidth() > WIDTH_TO_HIDE_ICON;
+        boolean hasSpace =
+                mCloseButton.getOpacity() == 0.f
+                        || getWidth() > WIDTH_TO_HIDE_ICON - getHorizontalPaddingReduction();
         return TabUtils.getTabAlertDrawable(mAlertState) != Resources.ID_NULL && hasSpace;
     }
 
@@ -681,33 +698,52 @@ public class StripLayoutTab extends StripLayoutView {
      * @return The tint color resource that represents the tab background.
      */
     public @ColorInt int getTint() {
+        if (mCachedTintVisualState == mVisualState) {
+            return mCachedTint;
+        }
+        boolean isIncognito = isIncognito();
+        @ColorInt int tint;
         switch (mVisualState) {
             case VisualState.ACTIVATED_HOVERED:
-                return TabUiThemeUtil.getTabStripSelectedTabColor(mContext, isIncognito());
             case VisualState.ACTIVATED:
-                return TabUiThemeUtil.getTabStripSelectedTabColor(mContext, isIncognito());
+                tint = TabUiThemeUtil.getTabStripSelectedTabColor(mContext, isIncognito);
+                break;
             case VisualState.NON_DRAG_REORDERING:
-                return TabUiThemeUtil.getTabStripBackgroundColor(mContext, isIncognito());
+                tint = TabUiThemeUtil.getTabStripBackgroundColor(mContext, isIncognito);
+                break;
             case VisualState.MULTISELECT_HOVERED:
-                return TabUiThemeUtil.getTabStripMultiSelectedHoveredTabColor(
-                        mContext, isIncognito());
+                tint =
+                        TabUiThemeUtil.getTabStripMultiSelectedHoveredTabColor(
+                                mContext, isIncognito);
+                break;
             case VisualState.MULTISELECT:
-                return TabUiThemeUtil.getTabStripMultiSelectedTabColor(mContext, isIncognito());
+                tint = TabUiThemeUtil.getTabStripMultiSelectedTabColor(mContext, isIncognito);
+                break;
             case VisualState.HOVERED:
-                return TabUiThemeUtil.getHoveredTabContainerColor(mContext, isIncognito());
+                tint = TabUiThemeUtil.getHoveredTabContainerColor(mContext, isIncognito);
+                break;
             case VisualState.PLACEHOLDER:
-                return TabUiThemeUtil.getTabStripStartupContainerColor(mContext);
+                tint = TabUiThemeUtil.getTabStripStartupContainerColor(mContext);
+                break;
             case VisualState.NORMAL:
-                return ChromeColors.getDefaultBgColor(mContext, isIncognito());
+                tint = ChromeColors.getDefaultBgColor(mContext, isIncognito);
+                break;
             default:
                 assert false : "Invalid Visual State";
                 return -1;
         }
+        mCachedTint = tint;
+        mCachedTintVisualState = mVisualState;
+        return mCachedTint;
     }
 
     /** Returns the tint color resource for the tab divider. */
     public @ColorInt int getDividerTint() {
-        return TabUiThemeUtil.getDividerTint(mContext, isIncognito());
+        if (!mHasCachedDividerTint) {
+            mCachedDividerTint = TabUiThemeUtil.getDividerTint(mContext, isIncognito());
+            mHasCachedDividerTint = true;
+        }
+        return mCachedDividerTint;
     }
 
     /**
@@ -792,6 +828,37 @@ public class StripLayoutTab extends StripLayoutView {
         mLoadTracker.loadingFinished();
     }
 
+    /** Sets the Split View ID associated with this tab, or {@code null} if not split. */
+    public void setSplitTabId(@Nullable SplitTabId splitTabId) {
+        mSplitTabId = splitTabId;
+        if (splitTabId == null && mSplitViewPosition != SplitViewPosition.NONE) {
+            setSplitViewPosition(SplitViewPosition.NONE);
+        }
+    }
+
+    /** Returns the Split View ID associated with this tab, or {@code null} if not split. */
+    public @Nullable SplitTabId getSplitTabId() {
+        return mSplitTabId;
+    }
+
+    /** Returns whether this tab belongs to a Split View. */
+    public boolean isSplit() {
+        return mSplitTabId != null;
+    }
+
+    /** Sets the {@link SplitViewPosition} of this tab within a Split View. */
+    public void setSplitViewPosition(@SplitViewPosition int splitViewPosition) {
+        if (mSplitViewPosition == splitViewPosition) return;
+        mSplitViewPosition = splitViewPosition;
+        resetCloseRect();
+        updateTouchTargetInsetsX();
+    }
+
+    /** Returns the {@link SplitViewPosition} of this tab within a Split View. */
+    public @SplitViewPosition int getSplitViewPosition() {
+        return mSplitViewPosition;
+    }
+
     /** Returns {@code true} if the tab should be visible. */
     public boolean shouldBeVisible() {
         return mIsActivated || mIsPlaceholder || mIsMultiSelected || getIsNonDragReordering();
@@ -836,9 +903,36 @@ public class StripLayoutTab extends StripLayoutView {
         return TOP_MARGIN_DP;
     }
 
-    /** Returns the horizontal padding between the edges of a tab and its contents. */
-    public float getContentPaddingX() {
-        return CONTENT_PADDING_X;
+    /** Returns the leading horizontal padding between the start edge of a tab and its contents. */
+    public float getContentPaddingStart() {
+        return getContainerStartInset() + CONTENT_PADDING_MARGIN_DP;
+    }
+
+    /** Returns the trailing horizontal padding between the end edge of a tab and its contents. */
+    public float getContentPaddingEnd() {
+        return getContainerEndInset() + CONTENT_PADDING_MARGIN_DP;
+    }
+
+    /**
+     * Returns how much less total horizontal padding this tab uses compared to a normal tab's
+     * symmetric padding.
+     */
+    public float getHorizontalPaddingReduction() {
+        return (CONTENT_PADDING_X * 2) - getContentPaddingStart() - getContentPaddingEnd();
+    }
+
+    /** Returns the leading horizontal inset for this tab's container bounds in DP. */
+    float getContainerStartInset() {
+        return mSplitViewPosition == SplitViewPosition.END
+                ? SPLIT_SEAM_INSET_DP
+                : FOLIO_FOOT_LENGTH_DP;
+    }
+
+    /** Returns the trailing horizontal inset for this tab's container bounds in DP. */
+    float getContainerEndInset() {
+        return mSplitViewPosition == SplitViewPosition.START
+                ? SPLIT_SEAM_INSET_DP
+                : FOLIO_FOOT_LENGTH_DP;
     }
 
     /** Returns the size of the tab favicon. */
@@ -865,8 +959,6 @@ public class StripLayoutTab extends StripLayoutView {
     public void setDrawX(float x) {
         mCloseButton.setDrawX(mCloseButton.getDrawX() + (x - getDrawX()));
         super.setDrawX(x);
-        float[] insetsX = getTouchTargetInsetsX();
-        super.setTouchTargetInsets(insetsX[0], null, insetsX[1], null);
     }
 
     @Override
@@ -879,8 +971,6 @@ public class StripLayoutTab extends StripLayoutView {
     public void setWidth(float width) {
         super.setWidth(width);
         resetCloseRect();
-        float[] insetsX = getTouchTargetInsetsX();
-        super.setTouchTargetInsets(null, null, insetsX[1], null);
     }
 
     @Override
@@ -1036,8 +1126,15 @@ public class StripLayoutTab extends StripLayoutView {
     }
 
     public int getCloseButtonOffsetX() {
-        return StyleUtils.shouldApplyDesktopDensity()
-                ? CLOSE_BUTTON_OFFSET_X_DESKTOP_DP
+        if (StyleUtils.shouldApplyDesktopDensity()) {
+            // (16dp folio foot or 14dp inner seam) + 10dp content margin - 5dp close icon padding
+            // + 3dp desktop extra offset = 24dp outer / 22dp inner.
+            return Math.round(getContentPaddingEnd())
+                    - CLOSE_BUTTON_PADDING_DESKTOP_DP
+                    + CLOSE_BUTTON_EXTRA_OFFSET_DESKTOP_DP;
+        }
+        return mSplitViewPosition == SplitViewPosition.START
+                ? Math.round(SPLIT_SEAM_INSET_DP)
                 : getTabTouchTargetEndOffsetX();
     }
 
@@ -1046,16 +1143,18 @@ public class StripLayoutTab extends StripLayoutView {
 
         final float width = getWidth();
         final boolean closeButtonVisible = mCloseButton.getOpacity() > 0.f;
+        final float paddingReduction = getHorizontalPaddingReduction();
 
         if (alertIndicatorIsPresent) {
             float widthThreshold =
-                    closeButtonVisible
-                            ? WIDTH_TO_HIDE_FAVICON_FOR_ALERT_INDICATOR
-                            : WIDTH_TO_HIDE_ICON;
+                    (closeButtonVisible
+                                    ? WIDTH_TO_HIDE_FAVICON_FOR_ALERT_INDICATOR
+                                    : WIDTH_TO_HIDE_ICON)
+                            - paddingReduction;
             return width <= widthThreshold;
         }
 
-        return closeButtonVisible && width <= WIDTH_TO_HIDE_ICON;
+        return closeButtonVisible && width <= WIDTH_TO_HIDE_ICON - paddingReduction;
     }
 
     /** Returns the width of the alert indicator. */
@@ -1081,21 +1180,27 @@ public class StripLayoutTab extends StripLayoutView {
     @Override
     public void getAnchorRect(Rect out) {
         float dpToPx = getDpToPx();
+        boolean isRtl = LocalizationUtils.isLayoutRtl();
+        float leftInset = isRtl ? getContainerEndInset() : getContainerStartInset();
+        float rightInset = isRtl ? getContainerStartInset() : getContainerEndInset();
         out.set(
-                Math.round((getDrawX() + FOLIO_FOOT_LENGTH_DP) * dpToPx),
+                Math.round((getDrawX() + leftInset) * dpToPx),
                 Math.round(getDrawY() * dpToPx),
-                Math.round((getDrawX() + getWidth() - FOLIO_FOOT_LENGTH_DP) * dpToPx),
+                Math.round((getDrawX() + getWidth() - rightInset) * dpToPx),
                 Math.round((getDrawY() + getHeight()) * dpToPx));
     }
 
-    /** Returns the keyboard focus ring's offset (how far it is inside the tab outline) in DP. */
-    public int getKeyboardFocusRingOffset() {
-        return TabUiThemeUtil.getFocusRingOffset(mContext);
-    }
-
-    /** Returns the width of the keyboard focus ring stroke and tab group color line in px. */
-    public int getLineWidth() {
-        return TabUiThemeUtil.getLineWidth(mContext);
+    private void updateTouchTargetInsetsX() {
+        float startInset = getContainerStartInset();
+        float endInset =
+                mSplitViewPosition == SplitViewPosition.START
+                        ? SPLIT_SEAM_INSET_DP
+                        : getTabTouchTargetEndOffsetX();
+        if (LocalizationUtils.isLayoutRtl()) {
+            super.setTouchTargetInsets(endInset, null, startInset, null);
+        } else {
+            super.setTouchTargetInsets(startInset, null, endInset, null);
+        }
     }
 
     void finishAnimations() {
@@ -1133,18 +1238,5 @@ public class StripLayoutTab extends StripLayoutView {
             mShowingCloseButton = shouldShow;
             if (!mShowingCloseButton) mCloseButton.setPressed(false);
         }
-    }
-
-    private float[] getTouchTargetInsetsX() {
-        float leftInset;
-        float rightInset;
-        if (LocalizationUtils.isLayoutRtl()) {
-            leftInset = getTabTouchTargetEndOffsetX();
-            rightInset = FOLIO_FOOT_LENGTH_DP;
-        } else {
-            leftInset = FOLIO_FOOT_LENGTH_DP;
-            rightInset = getTabTouchTargetEndOffsetX();
-        }
-        return new float[] {leftInset, rightInset};
     }
 }

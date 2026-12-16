@@ -33,6 +33,7 @@
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/signin/public/identity_manager/account_managed_status_finder.h"
+#include "google_apis/gcm/engine/gservices_switches.h"
 
 namespace policy {
 
@@ -42,6 +43,11 @@ const char kDefaultFakeDmserverUrl[] =
     "http://127.0.0.1:6112/device_management";
 constexpr char kDefaultFakeDmserverRealtimeReportingUrl[] =
     "http://127.0.0.1:6112/realtime_reporting";
+const char kDefaultFakeDmserverGcmMcsEndpointUrl[] = "http://127.0.0.1:6113";
+const char kDefaultFakeDmserverGcmCheckinUrl[] =
+    "http://127.0.0.1:6112/gcm/checkin";
+const char kDefaultFakeDmserverGcmRegistrationUrl[] =
+    "http://127.0.0.1:6112/gcm/register";
 
 // The URL for the device management server.
 const char kDefaultDeviceManagementServerUrl[] =
@@ -64,7 +70,23 @@ DeviceManagementService* g_device_management_service_for_testing = nullptr;
 
 BrowserPolicyConnector::BrowserPolicyConnector(
     const HandlerListFactory& handler_list_factory)
-    : BrowserPolicyConnectorBase(handler_list_factory) {}
+    : BrowserPolicyConnectorBase(handler_list_factory) {
+  if (IsFakeDmserverEnabled()) {
+    base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+    if (!command_line->HasSwitch(::switches::kGCMMCSEndpoint)) {
+      command_line->AppendSwitchASCII(::switches::kGCMMCSEndpoint,
+                                      kDefaultFakeDmserverGcmMcsEndpointUrl);
+    }
+    if (!command_line->HasSwitch(::switches::kGCMCheckinURL)) {
+      command_line->AppendSwitchASCII(::switches::kGCMCheckinURL,
+                                      kDefaultFakeDmserverGcmCheckinUrl);
+    }
+    if (!command_line->HasSwitch(::switches::kGCMRegistrationURL)) {
+      command_line->AppendSwitchASCII(::switches::kGCMRegistrationURL,
+                                      kDefaultFakeDmserverGcmRegistrationUrl);
+    }
+  }
+}
 
 BrowserPolicyConnector::~BrowserPolicyConnector() = default;
 
@@ -101,6 +123,10 @@ void BrowserPolicyConnector::Shutdown() {
   BrowserPolicyConnectorBase::Shutdown();
   device_management_service_.reset();
   policy_statistics_collector_.reset();
+  // Drop `g_device_management_service_for_testing` so tests executed with
+  // `--single-process-tests` cannot retain a dangling pointer. It is owned by
+  // the test.
+  g_device_management_service_for_testing = nullptr;
 }
 
 void BrowserPolicyConnector::ScheduleServiceInitialization(
@@ -169,14 +195,18 @@ std::string BrowserPolicyConnector::GetUrlOverride(
   return std::string(default_value);
 }
 
-DeviceManagementService*
-BrowserPolicyConnector::GetTestDeviceManagementService() {
-  return g_device_management_service_for_testing;
+DeviceManagementService* BrowserPolicyConnector::device_management_service() {
+  if (g_device_management_service_for_testing) {
+    CHECK_IS_TEST();
+    return g_device_management_service_for_testing;
+  }
+  return device_management_service_.get();
 }
 
 // static
 void BrowserPolicyConnector::SetDeviceManagementServiceForTesting(
     DeviceManagementService* device_management_service) {
+  CHECK_IS_TEST();
   g_device_management_service_for_testing = device_management_service;
 }
 
@@ -187,6 +217,14 @@ void BrowserPolicyConnector::RegisterPrefs(PrefRegistrySimple* registry) {
       CloudPolicyRefreshScheduler::kDefaultRefreshDelayMs);
   registry->RegisterBooleanPref(
       policy_prefs::kCloudManagementEnrollmentMandatory, false);
+}
+
+// static
+void BrowserPolicyConnector::RegisterProfilePrefs(
+    PrefRegistrySimple* registry) {
+  registry->RegisterIntegerPref(
+      policy_prefs::kUserPolicyRefreshRate,
+      CloudPolicyRefreshScheduler::kDefaultRefreshDelayMs);
 }
 
 }  // namespace policy

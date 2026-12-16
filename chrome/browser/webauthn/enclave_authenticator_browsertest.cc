@@ -15,8 +15,10 @@
 
 #include "base/base64.h"
 #include "base/base64url.h"
+#include "base/callback_list.h"
 #include "base/check.h"
 #include "base/check_op.h"
+#include "base/containers/extend.h"
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
 #include "base/functional/bind.h"
@@ -43,7 +45,9 @@
 #include "base/thread_annotations.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
+#include "base/values.h"
 #include "build/build_config.h"
+#include "chrome/browser/affiliations/affiliation_service_factory.h"
 #include "chrome/browser/password_manager/factories/account_password_store_factory.h"
 #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
@@ -52,7 +56,6 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "chrome/browser/ui/webauthn/passkey_upgrade_request_controller.h"
 #include "chrome/browser/webauthn/authenticator_request_dialog_controller.h"
 #include "chrome/browser/webauthn/authenticator_request_dialog_model.h"
 #include "chrome/browser/webauthn/change_pin_controller_impl.h"
@@ -73,7 +76,11 @@
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/affiliations/core/browser/affiliation_utils.h"
+#include "components/affiliations/core/browser/fake_affiliation_service.h"
 #include "components/device_event_log/device_event_log.h"
+#include "components/keyed_service/content/browser_context_dependency_manager.h"
+#include "components/keyed_service/core/keyed_service.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/password_store_interface.h"
@@ -89,21 +96,29 @@
 #include "components/trusted_vault/securebox.h"
 #include "components/trusted_vault/test/mock_trusted_vault_throttling_connection.h"
 #include "components/trusted_vault/trusted_vault_connection.h"
+#include "components/trusted_vault/trusted_vault_key_and_version.h"
 #include "components/trusted_vault/trusted_vault_server_constants.h"
 #include "components/webauthn/core/browser/cryptauth_cmtg_device_key_provider.h"
 #include "components/webauthn/core/browser/fake_cmtg_device_key_provider.h"
 #include "components/webauthn/core/browser/passkey_model.h"
 #include "components/webauthn/core/browser/passkey_model_change.h"
+#include "components/webauthn/core/browser/passkey_model_utils.h"
+#include "components/webauthn/core/browser/webauthn_metrics_util.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "crypto/hash.h"
+#include "crypto/keypair.h"
 #include "crypto/scoped_fake_user_verifying_key_provider.h"
 #include "crypto/sign.h"
+#include "crypto/test_support.h"
 #include "crypto/unexportable_key.h"
 #include "crypto/user_verifying_key.h"
 #include "device/fido/fido_request_handler_base.h"
 #include "device/fido/public/features.h"
+#include "device/fido/public/fido_constants.h"
 #include "device/fido/public/fido_transport_protocol.h"
 #include "device/fido/public/fido_types.h"
 #include "google_apis/gaia/gaia_id.h"
@@ -387,18 +402,20 @@ static constexpr char kMakeCredentialWithCmtg[] = R"(
             userVerification: 'discouraged',
           },
           extensions: {
-            cmtgKey: true,
+            cmtgKeys: true,
           },
         }
       });
       const ext = c.getClientExtensionResults();
-      if (ext?.cmtgKey?.cmtgKey) {
-        const hex = Array.from(new Uint8Array(ext.cmtgKey.cmtgKey))
+      if (!ext?.cmtgKeys) {
+        resolve('cmtg NONE');
+      } else if (ext.cmtgKeys.length !== 1) {
+        resolve('cmtg COUNT: ' + ext.cmtgKeys.length);
+      } else {
+        const hex = Array.from(new Uint8Array(ext.cmtgKeys[0].cmtgKey))
                         .map(b => b.toString(16).padStart(2, '0'))
                         .join('');
         resolve('cmtg OK: ' + hex);
-      } else {
-        resolve('cmtg NONE');
       }
     } catch (e) {
       resolve('error ' + e.toString());
@@ -415,16 +432,18 @@ static constexpr char kGetAssertionWithCmtg[] = R"(
         timeout: 10000,
         userVerification: "discouraged",
         allowCredentials: [],
-        extensions: { cmtgKey: true },
+        extensions: { cmtgKeys: true },
       }});
       const ext = c.getClientExtensionResults();
-      if (ext?.cmtgKey?.cmtgKey) {
-        const hex = Array.from(new Uint8Array(ext.cmtgKey.cmtgKey))
+      if (!ext?.cmtgKeys) {
+        resolve('cmtg NONE');
+      } else if (ext.cmtgKeys.length !== 1) {
+        resolve('cmtg COUNT: ' + ext.cmtgKeys.length);
+      } else {
+        const hex = Array.from(new Uint8Array(ext.cmtgKeys[0].cmtgKey))
                         .map(b => b.toString(16).padStart(2, '0'))
                         .join('');
         resolve('cmtg OK: ' + hex);
-      } else {
-        resolve('cmtg NONE');
       }
     } catch (e) {
       resolve('error ' + e);
@@ -631,18 +650,20 @@ static constexpr char kMakeCredentialConditionalCreateWithCmtg[] = R"(
           pubKeyCredParams: [{type: "public-key", alg: -7}],
           challenge: new Uint8Array([0]),
           extensions: {
-            cmtgKey: true,
+            cmtgKeys: true,
           },
         }
       });
       const ext = c.getClientExtensionResults();
-      if (ext?.cmtgKey?.cmtgKey) {
-        const hex = Array.from(new Uint8Array(ext.cmtgKey.cmtgKey))
+      if (!ext?.cmtgKeys) {
+        resolve('cmtg NONE');
+      } else if (ext.cmtgKeys.length !== 1) {
+        resolve('cmtg COUNT: ' + ext.cmtgKeys.length);
+      } else {
+        const hex = Array.from(new Uint8Array(ext.cmtgKeys[0].cmtgKey))
                         .map(b => b.toString(16).padStart(2, '0'))
                         .join('');
         resolve('cmtg OK: ' + hex);
-      } else {
-        resolve('cmtg NONE');
       }
     } catch (e) {
       resolve('error ' + e.toString());
@@ -946,12 +967,7 @@ class EnclaveAuthenticatorBrowserTest : public EnclaveAuthenticatorTestBase {
     std::unique_ptr<base::RunLoop> run_loop_;
   };
 
-  EnclaveAuthenticatorBrowserTest() {
-    scoped_feature_list_.InitWithFeatures(
-        {device::kWebAuthnCreatePinWhenSystemUvDisabled,
-         device::kWebAuthnEnclaveUseAuthDataFromEnclave},
-        {});
-  }
+  EnclaveAuthenticatorBrowserTest() = default;
   ~EnclaveAuthenticatorBrowserTest() override = default;
 
   EnclaveAuthenticatorBrowserTest(const EnclaveAuthenticatorBrowserTest&) =
@@ -994,6 +1010,10 @@ class EnclaveAuthenticatorBrowserTest : public EnclaveAuthenticatorTestBase {
   }
 
   ModelObserver* model_observer() { return model_observer_.get(); }
+
+  content::WebContents* active_web_contents() {
+    return browser()->tab_strip_model()->GetActiveWebContents();
+  }
 
   void SetVaultConnectionToTimeout() {
     auto connection = std::make_unique<
@@ -1046,7 +1066,8 @@ class EnclaveAuthenticatorBrowserTest : public EnclaveAuthenticatorTestBase {
   std::unique_ptr<ModelObserver> model_observer_;
   raw_ptr<ChromeAuthenticatorRequestDelegate> request_delegate_;
   base::HistogramTester histogram_tester_;
-  base::test::ScopedFeatureList scoped_feature_list_;
+  base::test::ScopedFeatureList scoped_feature_list_{
+      device::kWebAuthnEnclaveUseAuthDataFromEnclave};
 };
 
 // Parses the string resulting from the Javascript snippets that exercise the
@@ -1448,10 +1469,10 @@ IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
       AuthenticationFactorsResult::State::kRecoverable;
   registration_state_result.key_version = kSecretVersion;
   registration_state_result.gpm_pin_metadata = trusted_vault::GpmPinMetadata(
-      "public key", trusted_vault::UsableRecoveryPinMetadata(
-                        webauthn::MakeWrappedPINForTesting(
-                            kSecurityDomainSecret, "123456"),
-                        /*expiry=*/base::Time::Now() + base::Seconds(10000)));
+      "public key",
+      trusted_vault::UsableRecoveryPinMetadata(
+          webauthn::MakeWrappedPINForTesting(kSecurityDomainSecret, "123456"),
+          /*expiry=*/base::Time::Now() + base::Seconds(10000)));
   SetMockVaultConnectionOnRequestDelegate(std::move(registration_state_result));
 
   // Try to get an assertion with the credential. The UI should go to the
@@ -1673,10 +1694,10 @@ IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
       AuthenticationFactorsResult::State::kRecoverable;
   registration_state_result.key_version = kSecretVersion;
   registration_state_result.gpm_pin_metadata = trusted_vault::GpmPinMetadata(
-      "public key", trusted_vault::UsableRecoveryPinMetadata(
-                        webauthn::MakeWrappedPINForTesting(
-                            kSecurityDomainSecret, "123456"),
-                        /*expiry=*/base::Time::Now() + base::Seconds(10000)));
+      "public key",
+      trusted_vault::UsableRecoveryPinMetadata(
+          webauthn::MakeWrappedPINForTesting(kSecurityDomainSecret, "123456"),
+          /*expiry=*/base::Time::Now() + base::Seconds(10000)));
   SetMockVaultConnectionOnRequestDelegate(std::move(registration_state_result));
 
   security_domain_service_->pretend_there_are_members();
@@ -1751,17 +1772,10 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_EQ(script_result, "\"webauthn: OK\"");
 }
 
-class OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest
-    : public EnclaveAuthenticatorBrowserTest {
- private:
-  base::test::ScopedFeatureList scoped_feature_list_{
-      device::kWebAuthnDoNotAlwaysTerminateStateMachineDuringIdentityChange};
-};
-
 // Regression test for https://crbug.com/465139934 ("Chrome crashes after
 // unlocking passkeys in a different browser tab").
 IN_PROC_BROWSER_TEST_F(
-    OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+    EnclaveAuthenticatorBrowserTest,
     MakeCredential_WhenPasskeysUnlockedViaOpportunisticFlowInOtherTab) {
   // Starting from the passkey locked state.
   SetTrustedVaultRecoverable();
@@ -1805,7 +1819,7 @@ IN_PROC_BROWSER_TEST_F(
 // unlocking passkeys and creating a GPM PIN, with concurrent unlocking of
 // passkeys during the PIN creation.
 IN_PROC_BROWSER_TEST_F(
-    OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+    EnclaveAuthenticatorBrowserTest,
     MakeCredential_AndCreateGpmPin_WhenPasskeysUnlockedViaOpportunisticFlowInOtherTab) {
   // Starting from the passkey locked state and empty security domain (for
   // ensuring that we will be prompted to create a PIN).
@@ -1853,7 +1867,7 @@ IN_PROC_BROWSER_TEST_F(
 // Tests that Chrome doesn't crash when recovering from another source during a
 // WebAuthn request if GPMEnclaveController advances a step after keys have been
 // stored but before the enclave is ready.
-IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
                        MakeCredentialStoreKeysFromAnotherSource) {
   // First, make sure we can recover from a PIN.
   const std::string pin = "123456";
@@ -1923,7 +1937,7 @@ IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
 #define MAYBE_MakeCredential_WhenPasskeysBecomingUnregistered \
   MakeCredential_WhenPasskeysBecomingUnregistered
 #endif
-IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
                        MAYBE_MakeCredential_WhenPasskeysBecomingUnregistered) {
   // Starting from the passkeys unlocked state.
   EnableUVKeySupport();
@@ -1971,7 +1985,7 @@ IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
 
 // Regression test for crbug.com/485281824.
 // Tests that after recovering via the opportunistic flow, the GPM PIN works.
-IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
                        UnlockedViaOpportunisticFlowWithGpmPin) {
   // First, register the device with a GPM PIN.
   SetTrustedVaultEmpty();
@@ -2030,7 +2044,7 @@ IN_PROC_BROWSER_TEST_F(OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
 // Tests that concurrent change of Sync consent shouldn't impact the
 // opportunistic key retrieval.
 IN_PROC_BROWSER_TEST_F(
-    OpportunisticKeyRetrievalEnclaveAuthenticatorBrowserTest,
+    EnclaveAuthenticatorBrowserTest,
     UnlockedViaOpportunisticFlowWithConcurrentSyncConsentChange) {
   auto* const identity_manager =
       IdentityManagerFactory::GetForProfile(browser()->GetProfile());
@@ -4019,10 +4033,10 @@ IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
       AuthenticationFactorsResult::State::kRecoverable;
   registration_state_result.key_version = kSecretVersion;
   registration_state_result.gpm_pin_metadata = trusted_vault::GpmPinMetadata(
-      "public key", trusted_vault::UsableRecoveryPinMetadata(
-                        webauthn::MakeWrappedPINForTesting(
-                            *security_domain_secret, newpin),
-                        /*expiry=*/base::Time::Now() + base::Seconds(10000)));
+      "public key",
+      trusted_vault::UsableRecoveryPinMetadata(
+          webauthn::MakeWrappedPINForTesting(*security_domain_secret, newpin),
+          /*expiry=*/base::Time::Now() + base::Seconds(10000)));
   SetMockVaultConnectionOnRequestDelegate(std::move(registration_state_result));
 
   content::ExecuteScriptAsync(web_contents, kGetAssertionUvRequired);
@@ -4578,6 +4592,36 @@ class EnclaveAuthenticatorConditionalCreateBrowserTest
     sync_feature_enabled_ = GetParam();
   }
 
+  void SetUpInProcessBrowserTestFixture() override {
+    EnclaveAuthenticatorBrowserTest::SetUpInProcessBrowserTestFixture();
+    affiliation_services_subscription_ =
+        BrowserContextDependencyManager::GetInstance()
+            ->RegisterCreateServicesCallbackForTesting(
+                base::BindRepeating([](content::BrowserContext* context) {
+                  if (context->IsOffTheRecord()) {
+                    return;
+                  }
+                  AffiliationServiceFactory::GetInstance()->SetTestingFactory(
+                      context,
+                      base::BindRepeating([](content::BrowserContext*)
+                                              -> std::unique_ptr<KeyedService> {
+                        return std::make_unique<
+                            affiliations::FakeAffiliationService>();
+                      }));
+                }));
+  }
+
+  affiliations::FakeAffiliationService* fake_affiliation_service() {
+    return static_cast<affiliations::FakeAffiliationService*>(
+        AffiliationServiceFactory::GetForProfile(browser()->GetProfile()));
+  }
+
+  affiliations::Facet MakeFacetForHost(std::string_view host) const {
+    return affiliations::Facet(
+        affiliations::FacetURI::FromPotentiallyInvalidSpec(
+            https_server_.GetURL(host, "/").spec()));
+  }
+
   bool use_account_password_store() { return !sync_feature_enabled_; }
 
   password_manager::PasswordStoreInterface* password_store() {
@@ -4620,11 +4664,12 @@ class EnclaveAuthenticatorConditionalCreateBrowserTest
     EXPECT_EQ(script_result, "\"webauthn: uv=true\"");
   }
 
-  void InjectPassword(base::Time last_used) {
+  void InjectPassword(base::Time last_used,
+                      std::string_view host = "example.com") {
     password_manager::PasswordForm saved_form;
-    saved_form.signon_realm = https_server_.GetURL("example.com", "/").spec();
-    saved_form.url = https_server_.GetURL("example.com",
-                                          "/password/prefilled_username.html");
+    saved_form.signon_realm = https_server_.GetURL(host, "/").spec();
+    saved_form.url =
+        https_server_.GetURL(host, "/password/prefilled_username.html");
     saved_form.username_value = base::UTF8ToUTF16(std::string(kSyncEmail));
     saved_form.password_value = password_manager::PasswordString(u"hunter1");
     saved_form.date_last_used = last_used;
@@ -4643,6 +4688,9 @@ class EnclaveAuthenticatorConditionalCreateBrowserTest
     passkey_model().AddNewPasskeyForTesting(passkey);
     return passkey;
   }
+
+ private:
+  base::CallbackListSubscription affiliation_services_subscription_;
 };
 
 INSTANTIATE_TEST_SUITE_P(WithSyncFeatureEnabled,
@@ -4672,7 +4720,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kSuccess,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kSuccess,
       /*expected_bucket_count=*/1);
 
   // The request should not have instantiated non-enclave discoveries.
@@ -4700,7 +4748,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kSuccess,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kSuccess,
       /*expected_bucket_count=*/1);
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.CmtgDeviceKeys.Result",
@@ -4731,7 +4779,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kSuccess,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kSuccess,
       /*expected_bucket_count=*/1);
 
   // The request should not have instantiated non-enclave discoveries.
@@ -4762,7 +4810,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kOptOut,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kOptOut,
       /*expected_bucket_count=*/1);
 }
 
@@ -4790,7 +4838,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kGpmDisabled,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kGpmDisabled,
       /*expected_bucket_count=*/1);
 }
 
@@ -4813,7 +4861,8 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kEnclaveNotInitialized,
+      /*sample=*/
+      webauthn::metrics::PasskeyUpgradeResult::kEnclaveNotInitialized,
       /*expected_bucket_count=*/1);
 }
 
@@ -4836,7 +4885,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kNoMatchingPassword,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kNoMatchingPassword,
       /*expected_bucket_count=*/1);
 }
 
@@ -4868,7 +4917,7 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kNoMatchingPassword,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kNoMatchingPassword,
       /*expected_bucket_count=*/1);
 
   // With an upgrade eligible password, we signal the exclude list match with an
@@ -4907,7 +4956,8 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kSecurityDomainStateStale,
+      /*sample=*/
+      webauthn::metrics::PasskeyUpgradeResult::kSecurityDomainStateStale,
       /*expected_bucket_count=*/1);
 }
 
@@ -4933,8 +4983,48 @@ IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
 
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.AutomaticPasskeyUpgrade.Result",
-      /*sample=*/PasskeyUpgradeResult::kOffTheRecord,
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kOffTheRecord,
       /*expected_bucket_count=*/1);
+}
+
+// Upgrading from a grouped password should fail with NotAllowedError.
+IN_PROC_BROWSER_TEST_P(EnclaveAuthenticatorConditionalCreateBrowserTest,
+                       ConditionalCreate_FailsWithGroupedCredential) {
+  BootstrapEnclave();
+  affiliations::GroupedFacets grouped_facets;
+  grouped_facets.facets = {MakeFacetForHost("www.example.com"),
+                           MakeFacetForHost("grouped.example.org")};
+  fake_affiliation_service()->AddGroupedFacets(grouped_facets);
+  InjectPassword(base::Time::Now(), "grouped.example.org");
+
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), https_server_.GetURL("www.example.com", "/title1.html")));
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  content::DOMMessageQueue message_queue(web_contents);
+  content::ExecuteScriptAsyncWithoutUserGesture(
+      web_contents, kMakeCredentialConditionalCreate);
+  delegate_observer()->WaitForUI();
+
+  std::string script_result;
+  ASSERT_TRUE(message_queue.WaitForMessage(&script_result));
+  EXPECT_THAT(script_result, testing::HasSubstr("NotAllowedError"));
+
+  sync_pb::WebauthnCredentialSpecifics passkey = InjectPasskey();
+  std::string exclude_script = base::ReplaceStringPlaceholders(
+      kMakeCredentialConditionalCreateWithExcludeList,
+      {base::Base64Encode(passkey.credential_id())},
+      /*offsets=*/nullptr);
+  content::ExecuteScriptAsyncWithoutUserGesture(web_contents, exclude_script);
+  delegate_observer()->WaitForUI();
+
+  ASSERT_TRUE(message_queue.WaitForMessage(&script_result));
+  EXPECT_THAT(script_result, testing::HasSubstr("NotAllowedError"));
+
+  histogram_tester_.ExpectUniqueSample(
+      "WebAuthentication.AutomaticPasskeyUpgrade.Result",
+      /*sample=*/webauthn::metrics::PasskeyUpgradeResult::kNoMatchingPassword,
+      /*expected_bucket_count=*/2);
 }
 
 using EnclaveAuthenticatorImmediateMediationBrowserTest =
@@ -5452,6 +5542,339 @@ IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorBrowserTest,
   histogram_tester_.ExpectUniqueSample(
       "WebAuthentication.CmtgDeviceKeys.Result",
       webauthn::CmtgDeviceKeysResult::kSuccess, 3);
+}
+
+class EnclaveAuthenticatorP384BrowserTestBase
+    : public EnclaveAuthenticatorBrowserTest {
+ protected:
+  // Decode the base64 SPKI in `result["spkiB64"]`.
+  static std::optional<crypto::keypair::PublicKey> ParseResultPublicKey(
+      const base::DictValue& result) {
+    std::optional<std::string_view> spki_b64 = result.FindStr("spkiB64");
+    if (!spki_b64) {
+      return std::nullopt;
+    }
+    std::optional<std::vector<uint8_t>> spki = base::Base64Decode(*spki_b64);
+    if (!spki) {
+      return std::nullopt;
+    }
+    return crypto::keypair::PublicKey::FromSubjectPublicKeyInfo(*spki);
+  }
+
+  // Verify the WebAuthn assertion signature in `assertion_dict`.
+  static bool VerifyAssertionSignature(
+      const base::DictValue& assertion_dict,
+      const crypto::keypair::PublicKey& public_key,
+      crypto::sign::SignatureKind signature_kind) {
+    std::optional<std::string_view> auth_data_b64 =
+        assertion_dict.FindStr("authenticatorDataB64");
+    std::optional<std::string_view> client_data_b64 =
+        assertion_dict.FindStr("clientDataJsonB64");
+    std::optional<std::string_view> signature_b64 =
+        assertion_dict.FindStr("signatureB64");
+    if (!auth_data_b64 || !client_data_b64 || !signature_b64) {
+      return false;
+    }
+    std::optional<std::vector<uint8_t>> auth_data =
+        base::Base64Decode(*auth_data_b64);
+    std::optional<std::vector<uint8_t>> client_data =
+        base::Base64Decode(*client_data_b64);
+    std::optional<std::vector<uint8_t>> signature =
+        base::Base64Decode(*signature_b64);
+    if (!auth_data || !client_data || !signature) {
+      return false;
+    }
+    std::vector<uint8_t> signed_data = std::move(*auth_data);
+    base::Extend(signed_data, crypto::hash::Sha256(*client_data));
+    return crypto::sign::Verify(signature_kind, public_key, signed_data,
+                                *signature);
+  }
+
+  // Start MakeCredential with `pub_key_cred_params` and confirm GPM creation.
+  void CreateGpmPasskey(std::string_view pub_key_cred_params,
+                        std::string_view user_id = "0",
+                        std::string_view extensions = "{}") {
+    ASSERT_TRUE(
+        content::ExecJs(active_web_contents(),
+                        base::ReplaceStringPlaceholders(
+                            kMakeCredentialWithParamsReturnKeyInfo,
+                            {std::string(pub_key_cred_params),
+                             std::string(user_id), std::string(extensions)},
+                            /*offsets=*/nullptr)));
+    delegate_observer()->WaitForUI();
+    model_observer()->SetStepToObserve(
+        AuthenticatorRequestDialogModel::Step::kGPMCreatePasskey);
+    model_observer()->WaitForStep();
+    dialog_model()->OnGPMCreationConfirmed();
+  }
+
+  // Create a GPM passkey and resolve `window.webauthnPromise`.
+  base::DictValue CreateGpmPasskeyAndEvalResult(
+      std::string_view pub_key_cred_params,
+      std::string_view user_id = "0",
+      bool enter_pin = true,
+      std::string_view extensions = "{}") {
+    CreateGpmPasskey(pub_key_cred_params, user_id, extensions);
+    if (enter_pin) {
+      EXPECT_EQ(dialog_model()->step(),
+                AuthenticatorRequestDialogModel::Step::kGPMCreatePin);
+      dialog_model()->OnGPMPinEntered(u"123456");
+    }
+    return EvalWebAuthnResult();
+  }
+
+  // Resolve `window.webauthnPromise` as a dictionary.
+  base::DictValue EvalWebAuthnResult() {
+    content::EvalJsResult eval =
+        content::EvalJs(active_web_contents(), "window.webauthnPromise");
+    EXPECT_TRUE(eval.is_dict());
+    return eval.is_dict() ? eval.ExtractDict().Clone() : base::DictValue();
+  }
+
+  // Run GetAssertion with GPM, optionally recovering the security domain and
+  // creating a PIN, and resolve `window.webauthnPromise`.
+  base::DictValue GetGpmAssertionAndEvalResult(
+      bool recover_security_domain = false,
+      std::string_view extensions = "{}") {
+    EXPECT_TRUE(content::ExecJs(
+        active_web_contents(),
+        base::ReplaceStringPlaceholders(kGetAssertionReturnSignature,
+                                        {std::string(extensions)},
+                                        /*offsets=*/nullptr)));
+    delegate_observer()->WaitForUI();
+    model_observer()->SetStepToObserve(
+        AuthenticatorRequestDialogModel::Step::kSelectPriorityMechanism);
+    model_observer()->WaitForStep();
+    if (recover_security_domain) {
+      model_observer()->SetStepToObserve(AuthenticatorRequestDialogModel::Step::
+                                             kGPMTrustThisComputerAssertion);
+      dialog_model()->OnUserConfirmedPriorityMechanism();
+      model_observer()->WaitForStep();
+      model_observer()->SetStepToObserve(
+          AuthenticatorRequestDialogModel::Step::kGPMRecoverSecurityDomain);
+      dialog_model()->OnGPMTrustThisComputer();
+      model_observer()->WaitForStep();
+      model_observer()->SetStepToObserve(
+          AuthenticatorRequestDialogModel::Step::kGPMCreatePin);
+      SimulateTrustedVaultKeyRetrieval(/*with_store_keys_lock=*/true);
+      model_observer()->WaitForStep();
+      dialog_model()->OnGPMPinEntered(u"123456");
+    } else {
+      dialog_model()->OnUserConfirmedPriorityMechanism();
+    }
+    return EvalWebAuthnResult();
+  }
+
+ private:
+  static constexpr char kMakeCredentialWithParamsReturnKeyInfo[] = R"(
+    window.webauthnPromise = new Promise(async (resolve) => {
+      try {
+        const c = await navigator.credentials.create({ publicKey: {
+          rp: { name: "www.example.com" },
+          user: { id: new Uint8Array([$2]), name: "foo", displayName: "" },
+          pubKeyCredParams: $1,
+          challenge: new Uint8Array([0]),
+          timeout: 10000,
+          authenticatorSelection: {
+            userVerification: 'discouraged',
+            requireResidentKey: true,
+          },
+          extensions: $3,
+        }});
+        const spki = c.response.getPublicKey();
+        const spkiB64 = spki
+            ? btoa(String.fromCharCode(...new Uint8Array(spki)))
+            : '';
+        const ext = c.getClientExtensionResults();
+        resolve({
+          ok: true,
+          alg: c.response.getPublicKeyAlgorithm(),
+          spkiB64,
+          hasCmtg: Boolean(ext?.cmtgKeys?.length),
+        });
+      } catch (e) {
+        resolve({ ok: false, error: e.toString() });
+      }
+    });
+    "promise set";
+  )";
+
+  static constexpr char kGetAssertionReturnSignature[] = R"(
+    window.webauthnPromise = new Promise(async (resolve) => {
+      try {
+        const c = await navigator.credentials.get({ publicKey: {
+          challenge: new Uint8Array([1, 2, 3, 4]),
+          timeout: 10000,
+          userVerification: 'discouraged',
+          allowCredentials: [],
+          extensions: $1,
+        }});
+        const toB64 = (buf) =>
+            btoa(String.fromCharCode(...new Uint8Array(buf)));
+        const ext = c.getClientExtensionResults();
+        resolve({
+          ok: true,
+          authenticatorDataB64: toB64(c.response.authenticatorData),
+          clientDataJsonB64: toB64(c.response.clientDataJSON),
+          signatureB64: toB64(c.response.signature),
+          hasCmtg: Boolean(ext?.cmtgKeys?.length),
+        });
+      } catch (e) {
+        resolve({ ok: false, error: e.toString() });
+      }
+    });
+    "promise set";
+  )";
+};
+
+class EnclaveAuthenticatorP384DisabledBrowserTest
+    : public EnclaveAuthenticatorP384BrowserTestBase {
+ public:
+  EnclaveAuthenticatorP384DisabledBrowserTest() {
+    p384_feature_list_.InitAndDisableFeature(
+        device::kWebAuthnGpmPasskeysP384Create);
+  }
+
+ private:
+  base::test::ScopedFeatureList p384_feature_list_;
+};
+
+// Creating an ES384-only passkey with P-384 creation disabled should fail with
+// NotAllowedError.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384DisabledBrowserTest,
+                       MakeCredentialP384OnlyFailsWhenDisabled) {
+  SetTrustedVaultEmpty();
+  CreateGpmPasskey("[{type: 'public-key', alg: -35}]");
+  ASSERT_EQ(dialog_model()->step(),
+            AuthenticatorRequestDialogModel::Step::kGPMCreatePin);
+
+  model_observer()->SetStepToObserve(
+      AuthenticatorRequestDialogModel::Step::kMissingCapability);
+  dialog_model()->OnGPMPinEntered(u"123456");
+  model_observer()->WaitForStep();
+  dialog_model()->CancelAuthenticatorRequest();
+
+  base::DictValue result = EvalWebAuthnResult();
+  EXPECT_EQ(result.FindBool("ok"), false);
+  EXPECT_THAT(result.FindStr("error"),
+              testing::Optional(testing::HasSubstr("NotAllowedError")));
+}
+
+// Creating a passkey with [-35, -7] while P-384 creation is disabled should
+// fall back to ES256.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384DisabledBrowserTest,
+                       MakeCredentialP384FallbackToP256WhenDisabled) {
+  SetTrustedVaultEmpty();
+  base::DictValue result = CreateGpmPasskeyAndEvalResult(
+      "[{type: 'public-key', alg: -35}, {type: 'public-key', alg: -7}]");
+  ASSERT_EQ(result.FindBool("ok"), true) << result.DebugString();
+  EXPECT_EQ(result.FindInt("alg"),
+            static_cast<int>(device::CoseAlgorithmIdentifier::kEs256));
+  std::optional<crypto::keypair::PublicKey> pubkey =
+      ParseResultPublicKey(result);
+  ASSERT_TRUE(pubkey);
+  EXPECT_TRUE(pubkey->IsEcP256());
+}
+
+// Asserting a pre-existing synced P-384 passkey should succeed even with P-384
+// creation disabled.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384DisabledBrowserTest,
+                       GetAssertionP384PasskeyWhenCreateDisabled) {
+  SetTrustedVaultRecoverable();
+
+  sync_pb::WebauthnCredentialSpecifics passkey;
+  passkey.set_sync_id(std::string(16, 's'));
+  passkey.set_credential_id(std::string(16, 'c'));
+  passkey.set_rp_id("www.example.com");
+  passkey.set_user_id(std::string(1, '\0'));
+  passkey.set_user_name("foo");
+  passkey.set_creation_time(1);
+  sync_pb::WebauthnCredentialSpecifics_Encrypted encrypted_data;
+  const std::vector<uint8_t> p384_pkcs8 =
+      crypto::test::FixedEcP384PrivateKeyForTesting().ToPrivateKeyInfo();
+  encrypted_data.set_private_key(p384_pkcs8.data(), p384_pkcs8.size());
+  ASSERT_TRUE(
+      webauthn::passkey_model_utils::EncryptWebauthnCredentialSpecificsData(
+          trusted_vault::TrustedVaultKeyAndVersion(
+              base::ToVector(kSecurityDomainSecret), kSecretVersion),
+          /*device_authorization_key=*/std::nullopt, encrypted_data, &passkey));
+  passkey_model().AddNewPasskeyForTesting(passkey);
+
+  base::DictValue result =
+      GetGpmAssertionAndEvalResult(/*recover_security_domain=*/true);
+  ASSERT_EQ(result.FindBool("ok"), true) << result.DebugString();
+  EXPECT_TRUE(VerifyAssertionSignature(
+      result, crypto::test::FixedEcP384PublicKeyForTesting(),
+      crypto::sign::ECDSA_SHA384));
+}
+
+class EnclaveAuthenticatorP384BrowserTest
+    : public EnclaveAuthenticatorP384BrowserTestBase {
+ private:
+  base::test::ScopedFeatureList p384_feature_list_{
+      device::kWebAuthnGpmPasskeysP384Create};
+};
+
+// Creating and asserting an ES384-only passkey should return a P-384 SPKI
+// public key and a valid ECDSA-SHA384 signature.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384BrowserTest,
+                       MakeCredentialAndGetAssertionP384) {
+  SetTrustedVaultEmpty();
+  base::DictValue make_result =
+      CreateGpmPasskeyAndEvalResult("[{type: 'public-key', alg: -35}]");
+  ASSERT_EQ(make_result.FindBool("ok"), true) << make_result.DebugString();
+  EXPECT_EQ(make_result.FindInt("alg"),
+            static_cast<int>(device::CoseAlgorithmIdentifier::kEs384));
+  std::optional<crypto::keypair::PublicKey> pubkey =
+      ParseResultPublicKey(make_result);
+  ASSERT_TRUE(pubkey);
+  EXPECT_TRUE(pubkey->IsEcP384());
+
+  base::DictValue get_result = GetGpmAssertionAndEvalResult();
+  ASSERT_EQ(get_result.FindBool("ok"), true) << get_result.DebugString();
+  EXPECT_TRUE(VerifyAssertionSignature(get_result, *pubkey,
+                                       crypto::sign::ECDSA_SHA384));
+}
+
+// Creating passkeys with [-35, -7] and [-7, -35] should respect the RP's
+// algorithm preference order.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384BrowserTest,
+                       MakeCredentialPreferenceOrder) {
+  SetTrustedVaultEmpty();
+
+  base::DictValue first_result = CreateGpmPasskeyAndEvalResult(
+      "[{type: 'public-key', alg: -35}, {type: 'public-key', alg: -7}]",
+      /*user_id=*/"0", /*enter_pin=*/true);
+  ASSERT_EQ(first_result.FindBool("ok"), true) << first_result.DebugString();
+  EXPECT_EQ(first_result.FindInt("alg"),
+            static_cast<int>(device::CoseAlgorithmIdentifier::kEs384));
+
+  base::DictValue second_result = CreateGpmPasskeyAndEvalResult(
+      "[{type: 'public-key', alg: -7}, {type: 'public-key', alg: -35}]",
+      /*user_id=*/"1", /*enter_pin=*/false);
+  ASSERT_EQ(second_result.FindBool("ok"), true) << second_result.DebugString();
+  EXPECT_EQ(second_result.FindInt("alg"),
+            static_cast<int>(device::CoseAlgorithmIdentifier::kEs256));
+}
+
+// Creating and asserting a P-384 passkey with the CMTG extension should
+// succeed without returning a CMTG key.
+IN_PROC_BROWSER_TEST_F(EnclaveAuthenticatorP384BrowserTest,
+                       MakeCredentialAndGetAssertionP384SkipsCmtg) {
+  SetTrustedVaultEmpty();
+  base::DictValue make_result = CreateGpmPasskeyAndEvalResult(
+      "[{type: 'public-key', alg: -35}]", /*user_id=*/"0",
+      /*enter_pin=*/true, /*extensions=*/"{cmtgKeys: true}");
+  ASSERT_EQ(make_result.FindBool("ok"), true) << make_result.DebugString();
+  EXPECT_EQ(make_result.FindBool("hasCmtg"), false);
+
+  base::DictValue get_result = GetGpmAssertionAndEvalResult(
+      /*recover_security_domain=*/false, /*extensions=*/"{cmtgKeys: true}");
+  ASSERT_EQ(get_result.FindBool("ok"), true) << get_result.DebugString();
+  EXPECT_EQ(get_result.FindBool("hasCmtg"), false);
+  histogram_tester_.ExpectUniqueSample(
+      "WebAuthentication.CmtgDeviceKeys.Result",
+      webauthn::CmtgDeviceKeysResult::kSuccess, 2);
 }
 
 }  // namespace

@@ -6,6 +6,9 @@
 
 #include "base/lazy_instance.h"
 #include "base/memory/scoped_refptr.h"
+#include "extensions/browser/browser_context_lifetime_tracker.h"
+#include "extensions/browser/extension_util.h"
+#include "extensions/browser/extensions_browser_client.h"
 #include "extensions/browser/pref_names.h"
 #include "extensions/common/api/types.h"
 #include "extensions/common/extension.h"
@@ -16,11 +19,23 @@ using extensions::api::types::ChromeSettingScope;
 namespace extensions {
 
 ContentSettingsService::ContentSettingsService(content::BrowserContext* context)
-    : content_settings_store_(base::MakeRefCounted<ContentSettingsStore>()) {
+    : content_settings_store_(base::MakeRefCounted<ContentSettingsStore>()),
+      browser_context_lifetime_tracker_(
+          ExtensionsBrowserClient::Get()->GetBrowserContextLifetimeTracker()) {
   extension_registry_observation_.Observe(ExtensionRegistry::Get(context));
+  // `GetBrowserContextLifetimeTracker()` returns null in unit tests using
+  // `TestExtensionsBrowserClient` and in embedders without off-the-record
+  // lifetime tracking. Chrome always provides a tracker.
+  if (browser_context_lifetime_tracker_) {
+    browser_context_lifetime_tracker_->StartObserving(*context, *this);
+  }
 }
 
-ContentSettingsService::~ContentSettingsService() = default;
+ContentSettingsService::~ContentSettingsService() {
+  if (browser_context_lifetime_tracker_) {
+    browser_context_lifetime_tracker_->StopObserving(*this);
+  }
+}
 
 // static
 ContentSettingsService* ContentSettingsService::Get(
@@ -41,6 +56,10 @@ ContentSettingsService::GetFactoryInstance() {
 void ContentSettingsService::OnExtensionLoaded(
     content::BrowserContext* browser_context,
     const Extension* extension) {
+  // Sync incognito access before enabling so rules are not exposed with stale
+  // incognito state (`util::SetIsIncognitoEnabled()` reloads the extension).
+  content_settings_store_->SetExtensionIncognitoState(
+      extension->id(), util::IsIncognitoEnabled(extension, browser_context));
   content_settings_store_->SetExtensionState(extension->id(), true);
 }
 
@@ -49,6 +68,9 @@ void ContentSettingsService::OnExtensionUnloaded(
     const Extension* extension,
     UnloadedExtensionReason reason) {
   content_settings_store_->SetExtensionState(extension->id(), false);
+  // Reset incognito access so reloading or re-enabling does not briefly expose
+  // stale incognito state before `OnExtensionLoaded()` runs.
+  content_settings_store_->SetExtensionIncognitoState(extension->id(), false);
 }
 
 void ContentSettingsService::OnShutdown(ExtensionRegistry* registry) {
@@ -102,6 +124,11 @@ void ContentSettingsService::OnExtensionPrefsWillBeDestroyed(
 
 void ContentSettingsService::OnExtensionPrefsAvailable(ExtensionPrefs* prefs) {
   extension_prefs_observation_.Observe(prefs);
+}
+
+void ContentSettingsService::OnRelatedOffTheRecordBrowserContextDestroyed(
+    content::BrowserContext& off_the_record_context) {
+  content_settings_store_->ClearAllIncognitoSessionOnlySettings();
 }
 
 }  // namespace extensions

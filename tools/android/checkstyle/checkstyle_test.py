@@ -827,6 +827,149 @@ class A {
         self._check()
 
     @java("""
+import org.robolectric.shadows.ShadowMimeTypeMap;
+class A {
+    ShadowMimeTypeMap mShadow;
+}
+""")
+    def test_RobolectricShadowMimeTypeMap(self):
+        self._check('ShadowMimeTypeMap is deprecated.')
+
+    @java("""
+import android.webkit.MimeTypeMap;
+import org.robolectric.Shadows;
+class A {
+    void f() {
+        Shadows.shadowOf(MimeTypeMap.getSingleton())
+                .addExtensionMimeTypeMapping("jpg", "image/jpeg");
+    }
+}
+""")
+    def test_RobolectricShadowMimeTypeMap_shadowOf(self):
+        self._check('ShadowMimeTypeMap is deprecated.')
+
+    @java("""
+import android.webkit.MimeTypeMap;
+class A {
+    // ShadowMimeTypeMap is mentioned in a comment only.
+    String mType = MimeTypeMap.getSingleton().getMimeTypeFromExtension("jpg");
+}
+""")
+    def test_RobolectricShadowMimeTypeMap_good(self):
+        self._check()
+
+    @java("""
+import org.robolectric.shadows.ShadowLooper;
+class A {
+    void f() {
+        ShadowLooper.shadowMainLooper().idle();
+    }
+}
+""")
+    def test_RobolectricShadowMainLooper(self):
+        self._check(
+            'ShadowLooper.shadowMainLooper() and getShadowMainLooper() are '
+            'deprecated.'
+        )
+
+    @java("""
+import org.robolectric.shadows.ShadowLooper;
+class A {
+    void f() {
+        ShadowLooper.getShadowMainLooper().idle();
+    }
+}
+""")
+    def test_RobolectricShadowMainLooper_legacyGetter(self):
+        self._check(
+            'ShadowLooper.shadowMainLooper() and getShadowMainLooper() are '
+            'deprecated.'
+        )
+
+    @java("""
+import android.os.Looper;
+import org.robolectric.Shadows;
+class A {
+    // ShadowLooper.shadowMainLooper() is mentioned in a comment only.
+    void f() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+}
+""")
+    def test_RobolectricShadowMainLooper_good(self):
+        self._check()
+
+    @java("""
+import org.robolectric.shadows.ShadowLooper;
+class A {
+    void f() {
+        ShadowLooper.idleMainLooper(100);
+    }
+}
+""")
+    def test_RobolectricIdleMainLooper(self):
+        self._check('1-arg ShadowLooper.idleMainLooper(long) is deprecated.')
+
+    @java("""
+import java.util.concurrent.TimeUnit;
+import org.robolectric.shadows.ShadowLooper;
+class A {
+    long getDelay() {
+        return 100;
+    }
+    void f() {
+        ShadowLooper.idleMainLooper();
+        ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+        ShadowLooper.idleMainLooper(getDelay(), TimeUnit.MILLISECONDS);
+    }
+}
+""")
+    def test_RobolectricIdleMainLooper_good(self):
+        self._check()
+
+    @java("""
+import org.robolectric.shadows.ShadowPowerManager;
+class A {
+    void f(ShadowPowerManager shadowPowerManager) {
+        shadowPowerManager.setIsInteractive(true);
+    }
+}
+""")
+    def test_RobolectricShadowPowerManager_setIsInteractive(self):
+        self._check(
+            'ShadowPowerManager.setIsInteractive() and setIsScreenOn() '
+            'are deprecated.'
+        )
+
+    @java("""
+import org.robolectric.shadows.ShadowPowerManager;
+class A {
+    void f(ShadowPowerManager shadowPowerManager) {
+        shadowPowerManager.setIsScreenOn(true);
+    }
+}
+""")
+    def test_RobolectricShadowPowerManager_setIsScreenOn(self):
+        self._check(
+            'ShadowPowerManager.setIsInteractive() and setIsScreenOn() '
+            'are deprecated.'
+        )
+
+    @java("""
+import org.robolectric.shadows.ShadowPowerManager;
+class A {
+    // shadowPowerManager.setIsInteractive(true) is mentioned in a comment.
+    void setIsInteractive(boolean interactive) {}
+    void f(ShadowPowerManager shadowPowerManager) {
+        shadowPowerManager.turnScreenOn(true);
+        setIsInteractive(true);
+    }
+}
+""")
+    def test_RobolectricShadowPowerManager_good(self):
+        self._check()
+
+    @java("""
 import androidx.annotation.Nullable;
 import org.chromium.build.annotations.NullMarked;
 @NullMarked class MarkImportsAsUsed<T extends @Nullable Object> {}

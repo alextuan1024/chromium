@@ -32,6 +32,7 @@
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/drag_controller.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/view_targeter.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/views_features.h"
@@ -943,16 +944,20 @@ void RootView::HandleMouseEnteredOrMoved(const ui::MouseEvent& event) {
       }
     }
 
+    if (!mouse_move_handler_) {
+      return;
+    }
+
+    ui::MouseEvent target_event(event, static_cast<View*>(this),
+                                mouse_move_handler_.get());
     if (event.type() == ui::EventType::kMouseMoved) {
-      ui::MouseEvent moved_event(event, static_cast<View*>(this),
-                                 mouse_move_handler_.get());
-      mouse_move_handler_->OnMouseMoved(moved_event);
-      // TODO(tdanderson): It may be possible to avoid setting the cursor twice
-      //                   (once here and once from CompoundEventFilter) on a
-      //                   mousemove. See crbug.com/351469.
-      if (!(moved_event.flags() & ui::EF_IS_NON_CLIENT)) {
-        widget_->SetCursor(mouse_move_handler_->GetCursor(moved_event));
-      }
+      mouse_move_handler_->OnMouseMoved(target_event);
+    }
+    // TODO(tdanderson): It may be possible to avoid setting the cursor twice
+    //                   (once here and once from CompoundEventFilter) on a
+    //                   mousemove. See crbug.com/351469.
+    if (mouse_move_handler_ && !(target_event.flags() & ui::EF_IS_NON_CLIENT)) {
+      widget_->SetCursor(mouse_move_handler_->GetCursor(target_event));
     }
   } else if (mouse_move_handler_ != nullptr) {
     MouseEnterExitEvent exited(event, ui::EventType::kMouseExited);

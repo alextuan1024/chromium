@@ -4,9 +4,9 @@
 
 #import "ios/chrome/browser/whats_new/coordinator/whats_new_detail_coordinator.h"
 
-#import "base/apple/foundation_util.h"
 #import "base/check_op.h"
 #import "base/metrics/histogram_functions.h"
+#import "base/notreached.h"
 #import "base/strings/strcat.h"
 #import "base/time/time.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
@@ -15,10 +15,10 @@
 #import "ios/chrome/browser/whats_new/coordinator/whats_new_util.h"
 #import "ios/chrome/browser/whats_new/ui/whats_new_detail_view_action_handler.h"
 #import "ios/chrome/browser/whats_new/ui/whats_new_screenshot_view_controller.h"
-#import "url/gurl.h"
+#import "ios/chrome/common/ui/button_stack/button_stack_action_delegate.h"
 
 @interface WhatsNewDetailCoordinator () <
-    ConfirmationAlertActionHandler,
+    ButtonStackActionDelegate,
     UIAdaptivePresentationControllerDelegate>
 
 // The view controller used to display a screenshot of a feature or chrome tip.
@@ -41,7 +41,6 @@
 @implementation WhatsNewDetailCoordinator
 
 @synthesize baseNavigationController = _baseNavigationController;
-@synthesize browser = _browser;
 
 - (instancetype)
     initWithBaseNavigationController:
@@ -54,7 +53,6 @@
   self = [super initWithBaseViewController:navigationController
                                    browser:browser];
   if (self) {
-    _browser = browser;
     _baseNavigationController = navigationController;
     self.item = item;
     self.actionHandler = actionHandler;
@@ -63,7 +61,7 @@
         [[WhatsNewScreenshotViewController alloc]
             initWithWhatsNewItem:item
                  whatsNewHandler:whatsNewHandler];
-    self.whatsNewScreenshotViewController.actionHandler = self;
+    self.whatsNewScreenshotViewController.actionDelegate = self;
   }
   return self;
 }
@@ -107,9 +105,9 @@
   self.whatsNewInstructionsCoordinator = nil;
 }
 
-#pragma mark - ConfirmationAlertActionHandler
+#pragma mark - ButtonStackActionDelegate
 
-- (void)confirmationAlertPrimaryAction {
+- (void)didTapPrimaryActionButton {
   // When no primary action is defined, the "show instructions" button acts as
   // the primary button. In this case, the primary action handler should invoke
   // the "show instructions" action handler.
@@ -123,9 +121,19 @@
                       baseViewController:self.whatsNewScreenshotViewController];
 }
 
-- (void)confirmationAlertSecondaryAction {
+- (void)didTapSecondaryActionButton {
   [self.actionHandler didTapInstructions:self.item.type];
   [self showInstructions];
+}
+
+- (void)didTapTertiaryActionButton {
+  // No-op.
+}
+
+- (void)didDismissButtonStackViewController {
+  // No-op.
+  // Avoid calling `[self.whatsNewHandler dismissWhatsNew]` here as it closes
+  // the entire navigation stack.
 }
 
 #pragma mark - UIAdaptivePresentationControllerDelegate

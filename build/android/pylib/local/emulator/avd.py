@@ -1033,6 +1033,11 @@ class AvdConfig:
 
     def _UpdateAvdConfigFile(self, config_file_path, avd_settings):
         config_contents = {
+            # Necessary for API <= 23 where avdmanager otherwise defaults to a
+            # tiny userdata partition (~200-550 MB), and when resizing a
+            # pre-built userdata.img on boot. For API >= 24, the emulator
+            # enforces a 6 GiB minimum during first-time setup and overrides
+            # smaller values to 6g.
             'disk.dataPartition.size': '4G',
             'hw.keyboard': 'yes',
             'hw.mainKeys': 'no',  # Show nav buttons on screen
@@ -1543,6 +1548,17 @@ class _AvdInstance:
                     )
             else:
                 emulator_cmd.append('-no-window')
+
+            # Process the QEMU options.
+            qemu_options = []
+            qemu_settings = self._avd_config.avd_launch_settings.qemu
+            if qemu_settings.cpu_model:
+                qemu_options.extend(['-cpu', qemu_settings.cpu_model])
+
+            # Note that "-qemu" must be passed only once, and the QEMU options
+            # must be put at the end of the emulator command.
+            if qemu_options:
+                emulator_cmd.extend(['-qemu'] + qemu_options)
 
             # Need this for the qt config file to take effect.
             xdg_config_dirs = [self._avd_config.xdg_config_dir]

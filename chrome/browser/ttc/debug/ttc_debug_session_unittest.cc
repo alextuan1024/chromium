@@ -5,16 +5,20 @@
 #include "chrome/browser/ttc/debug/ttc_debug_session.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/containers/span.h"
+#include "base/notreached.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
+#include "chrome/browser/ttc/core/features.h"
 #include "components/actor/public/mojom/actor_types.mojom-shared.h"
 #include "components/page_content_annotations/content/page_context_fetcher.h"
 #include "components/ttc/app/public/debug_sink.h"
@@ -50,6 +54,11 @@ class RecordingJournal : public SessionJournal {
   void HandleServerJournalEvent(const ServerJournalEvent& event) override {}
   void LogAudio(std::string_view mime_type,
                 base::span<const uint8_t> data) override {}
+  std::unique_ptr<PendingAsyncEvent> BeginAsyncEvent(
+      std::string_view event_name,
+      std::vector<actor::mojom::JournalDetailsPtr> details) override {
+    NOTREACHED();
+  }
 
   std::vector<std::string> names;
 };
@@ -86,12 +95,12 @@ class TtcDebugSessionTest : public testing::Test {
         &journal_, 1 << 20, task_environment_.GetMockTickClock());
   }
 
-  // Feeds `count` 100 ms mic chunks at `level`, as the pipeline would: the
+  // Feeds `count` 40 ms mic chunks at `level`, as the pipeline would: the
   // level, then the audio sent to the server.
   void Speak(int count, float level) {
-    const std::vector<int16_t> pcm(1600, level > 0.01f ? 2000 : 0);
+    const std::vector<int16_t> pcm(640, level > 0.01f ? 2000 : 0);
     for (int i = 0; i < count; ++i) {
-      task_environment_.FastForwardBy(base::Milliseconds(100));
+      task_environment_.FastForwardBy(base::Milliseconds(40));
       session_->OnMicLevel(level);
       session_->OnClientFrame(DebugSink::AudioInput{.pcm = pcm});
     }
@@ -150,6 +159,18 @@ class TtcDebugSessionTest : public testing::Test {
     return nullptr;
   }
 
+  // Bytes of detail and evidence kept by all issues.
+  size_t IssueTextBytes() const {
+    size_t bytes = 0;
+    for (const TtcDebugSession::Issue& issue : session_->issues()) {
+      bytes += issue.detail.size();
+      for (const auto& [name, value] : issue.evidence) {
+        bytes += name.size() + value.size();
+      }
+    }
+    return bytes;
+  }
+
   static TtcDebugSession::TabSnapshot ForegroundTab() {
     return {.tab_id = 7,
             .url = "https://example.com/",
@@ -163,6 +184,33 @@ class TtcDebugSessionTest : public testing::Test {
     tab.visible = false;
     tab.active_in_window = false;
     return tab;
+  }
+
+  // Records tool calls until the tool call text budget is spent exactly. The
+  // last call is running, has all its text, and is being verified if
+  // `verifying`.
+  void FillToolCallTextBudget(bool verifying) {
+    const std::string text(TtcDebugSession::kMaxTextLength, 'a');
+    TtcDebugSession::TabSnapshot tab = ForegroundTab();
+    tab.url = text;
+    tab.title = text;
+    // Each of these calls keeps three fields of text: arguments, URL, title.
+    const size_t full_calls =
+        TtcDebugSession::kMaxToolCallTextBytes / (3 * text.size());
+    for (size_t i = 0; i < full_calls; ++i) {
+      const std::string call_id = base::NumberToString(i);
+      session_->OnToolDispatched(call_id, "click", text);
+      session_->OnToolTarget(call_id, tab, /*verifying=*/false);
+    }
+    // What is left fits exactly the last call's arguments and URL.
+    ASSERT_EQ(
+        TtcDebugSession::kMaxToolCallTextBytes - full_calls * 3 * text.size(),
+        2 * text.size());
+    tab.title.clear();
+    session_->OnToolDispatched("last", "navigate", text);
+    session_->OnToolTarget("last", tab, verifying);
+    ASSERT_FALSE(session_->tool_calls().back().text_dropped);
+    ASSERT_EQ(CountEvents(EventKind::kItemsTruncated), 0);
   }
 
   // Runs a navigate tool call from the server through to a successful actor
@@ -188,10 +236,10 @@ class TtcDebugSessionTest : public testing::Test {
 
 TEST_F(TtcDebugSessionTest, DetectsSpeechAndOpensTurn) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
+  Speak(10, 0.1f);
   EXPECT_TRUE(session_->GetSnapshot().speaking);
   EXPECT_TRUE(HasEvent(EventKind::kSpeechStart));
-  Speak(10, 0.0f);
+  Speak(22, 0.0f);
   EXPECT_FALSE(session_->GetSnapshot().speaking);
   EXPECT_TRUE(HasEvent(EventKind::kSpeechEnd));
   ASSERT_EQ(session_->turns().size(), 1u);
@@ -201,8 +249,8 @@ TEST_F(TtcDebugSessionTest, DetectsSpeechAndOpensTurn) {
 
 TEST_F(TtcDebugSessionTest, SuccessfulTurnRecordsLatencies) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   task_environment_.FastForwardBy(base::Milliseconds(300));
   session_->OnServerFrame(
       DebugSink::Transcript{.is_input = true, .text = "open my calendar"});
@@ -230,14 +278,14 @@ TEST_F(TtcDebugSessionTest, SuccessfulTurnRecordsLatencies) {
 
 TEST_F(TtcDebugSessionTest, WatchdogFlagsMissingResponse) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   task_environment_.FastForwardBy(TtcDebugSession::kNoResponseTimeout);
 
   TtcDebugSession::Snapshot snapshot = session_->GetSnapshot();
   EXPECT_TRUE(snapshot.no_response_suspected);
   EXPECT_THAT(snapshot.no_response_detail,
-              testing::HasSubstr("Chunks sent: 15"));
+              testing::HasSubstr("Chunks sent: 32"));
   EXPECT_TRUE(HasEvent(EventKind::kNoResponseSuspected));
   EXPECT_EQ(session_->turns()[0].status, TurnStatus::kNoResponse);
   EXPECT_EQ(StageHealth(Stage::kServer), Health::kWarning);
@@ -246,8 +294,8 @@ TEST_F(TtcDebugSessionTest, WatchdogFlagsMissingResponse) {
 
 TEST_F(TtcDebugSessionTest, ServerActivityCancelsWatchdog) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   task_environment_.FastForwardBy(base::Seconds(1));
   session_->OnServerFrame(
       DebugSink::Transcript{.is_input = true, .text = "hi"});
@@ -256,8 +304,8 @@ TEST_F(TtcDebugSessionTest, ServerActivityCancelsWatchdog) {
 }
 
 TEST_F(TtcDebugSessionTest, TurnCompleteWithoutAudio) {
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   session_->OnServerFrame(
       DebugSink::Transcript{.is_input = true, .text = "hi"});
   session_->OnServerFrame(DebugSink::TurnComplete());
@@ -265,8 +313,8 @@ TEST_F(TtcDebugSessionTest, TurnCompleteWithoutAudio) {
 }
 
 TEST_F(TtcDebugSessionTest, InterruptionClosesTurn) {
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   ReceiveAudio(1);
   session_->OnServerFrame(DebugSink::Interrupted());
   EXPECT_EQ(session_->turns()[0].status, TurnStatus::kInterrupted);
@@ -274,8 +322,8 @@ TEST_F(TtcDebugSessionTest, InterruptionClosesTurn) {
 
 // The turn's reply only covers what played before the interruption.
 TEST_F(TtcDebugSessionTest, InterruptionClipsTheTurnsReply) {
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   // 300 ms of reply audio, placed from 100 ms before it arrived.
   ReceiveAudio(3);
   const double arrived = session_->GetSnapshot().now_ms;
@@ -295,13 +343,13 @@ TEST_F(TtcDebugSessionTest, StageHealth) {
 
   session_->OnCaptureFormat({.sample_rate = 48000, .channels = 2});
   session_->OnTransportStateChanged(true);
-  Speak(3, 0.1f);
+  Speak(8, 0.1f);
   EXPECT_EQ(StageHealth(Stage::kMic), Health::kOk);
   EXPECT_EQ(StageHealth(Stage::kSend), Health::kOk);
   EXPECT_EQ(StageHealth(Stage::kServer), Health::kOk);
 
   // Digital silence for 3 s.
-  Speak(30, 0.0f);
+  Speak(75, 0.0f);
   EXPECT_EQ(StageHealth(Stage::kMic), Health::kWarning);
 
   // Dropped frames.
@@ -340,6 +388,27 @@ TEST_F(TtcDebugSessionTest, StageDetailsDescribeTheCapture) {
   session_->OnClientFrame(DebugSink::PlaybackStatus{
       .playback_progress = base::Milliseconds(200), .generation_id = 1});
   EXPECT_EQ(StageHealth(Stage::kSpeaker), Health::kOk);
+}
+
+TEST_F(TtcDebugSessionTest, SpeakerStageWarnsWhenMuted) {
+  ReceiveAudio(1);
+  session_->OnClientFrame(DebugSink::PlaybackStatus{
+      .playback_progress = base::Milliseconds(200), .generation_id = 1});
+  EXPECT_EQ(StageHealth(Stage::kSpeaker), Health::kOk);
+
+  session_->OnOutputVolume(/*muted=*/true, /*level=*/0.5f);
+  EXPECT_EQ(StageHealth(Stage::kSpeaker), Health::kWarning);
+  EXPECT_THAT(session_->GetSnapshot()
+                  .stages[static_cast<size_t>(Stage::kSpeaker)]
+                  .detail,
+              HasSubstr("muted"));
+
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.5f);
+  EXPECT_EQ(StageHealth(Stage::kSpeaker), Health::kOk);
+  EXPECT_THAT(session_->GetSnapshot()
+                  .stages[static_cast<size_t>(Stage::kSpeaker)]
+                  .detail,
+              testing::Not(HasSubstr("muted")));
 }
 
 TEST_F(TtcDebugSessionTest, RecordsExactAudio) {
@@ -382,7 +451,7 @@ TEST_F(TtcDebugSessionTest, CountsClientFrames) {
 
   const TtcDebugSession::Snapshot snapshot = session_->GetSnapshot();
   EXPECT_EQ(snapshot.chunks_sent, 2);
-  EXPECT_EQ(snapshot.bytes_sent, 2 * 1600 * 2);
+  EXPECT_EQ(snapshot.bytes_sent, 2 * 640 * 2);
   EXPECT_EQ(snapshot.audio_chunks_played, 1);
 }
 
@@ -394,6 +463,15 @@ TEST_F(TtcDebugSessionTest, ServerErrorsAreTheLastError) {
   session_->OnServerFrame(
       DebugSink::ServerError{.code = "UnparsableServerFrame"});
   EXPECT_EQ(session_->GetSnapshot().last_error, "UnparsableServerFrame");
+}
+
+TEST_F(TtcDebugSessionTest, WarningsAreTimelineEvents) {
+  session_->OnWarning("SpeakerMuted");
+  session_->OnWarning("SpeakerMuted");
+  EXPECT_THAT(EventLabels(EventKind::kSessionWarning),
+              ElementsAre("SpeakerMuted", "SpeakerMuted"));
+  EXPECT_TRUE(session_->issues().empty());
+  EXPECT_TRUE(session_->GetSnapshot().last_error.empty());
 }
 
 TEST_F(TtcDebugSessionTest, ObserversGetBatchedUpdates) {
@@ -417,8 +495,8 @@ TEST_F(TtcDebugSessionTest, ObserversGetBatchedUpdates) {
 }
 
 TEST_F(TtcDebugSessionTest, EndClosesOpenTurnAndDetachesJournal) {
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   ReceiveAudio(1);
   session_->End();
   EXPECT_TRUE(session_->ended());
@@ -451,7 +529,7 @@ TEST_F(TtcDebugSessionTest, EndInterruptsToolCallsInFlight) {
 }
 
 TEST_F(TtcDebugSessionTest, ExportOmitsVerboseEvents) {
-  Speak(5, 0.1f);
+  Speak(10, 0.1f);
   session_->OnServerFrame(
       DebugSink::Transcript{.is_input = true, .text = "hello"});
   ReceiveAudio(1);
@@ -462,7 +540,7 @@ TEST_F(TtcDebugSessionTest, ExportOmitsVerboseEvents) {
   base::DictValue value = session_->ToValue();
   const base::DictValue* snapshot = value.FindDict("snapshot");
   ASSERT_TRUE(snapshot);
-  EXPECT_EQ(snapshot->FindDouble("bytes_sent"), 5 * 1600 * 2);
+  EXPECT_EQ(snapshot->FindDouble("bytes_sent"), 10 * 640 * 2);
   EXPECT_TRUE(snapshot->FindDouble("audio_bytes"));
   EXPECT_TRUE(snapshot->FindInt("open_errors"));
   EXPECT_TRUE(snapshot->FindDouble("dropped_items"));
@@ -569,6 +647,26 @@ TEST_F(TtcDebugSessionTest, ToolErrorExplainsMissingEffect) {
             TtcDebugSession::ToolEffect::kNotChecked);
 }
 
+// A tool call's times count from the start of the session. The export has them
+// in milliseconds.
+TEST_F(TtcDebugSessionTest, ToolCallTimesCountFromTheSessionStart) {
+  task_environment_.FastForwardBy(base::Seconds(2));
+  session_->OnServerFrame(DebugSink::ToolCall{
+      .call_id = "c1", .name = "navigate", .arguments_json = "{}"});
+  task_environment_.FastForwardBy(base::Milliseconds(300));
+  session_->OnToolDispatched("c1", "navigate", "{}");
+
+  const TtcDebugSession::ToolCall& tool_call = session_->tool_calls()[0];
+  EXPECT_EQ(tool_call.received_time, base::Seconds(2));
+  EXPECT_EQ(tool_call.dispatched_time, base::Milliseconds(2300));
+  const base::DictValue value = session_->ToValue();
+  const base::ListValue* exported = value.FindList("tool_calls");
+  ASSERT_TRUE(exported);
+  const base::DictValue& call = exported->front().GetDict();
+  EXPECT_THAT(call.FindDouble("received_ms"), testing::Optional(2000.0));
+  EXPECT_THAT(call.FindDouble("dispatched_ms"), testing::Optional(2300.0));
+}
+
 // A call the browser never ran (e.g. rejected as busy) is recorded as rejected
 // with the error from its response, rather than left pending.
 TEST_F(TtcDebugSessionTest, ResponseToCallThatNeverRanIsARejection) {
@@ -584,7 +682,7 @@ TEST_F(TtcDebugSessionTest, ResponseToCallThatNeverRanIsARejection) {
   const TtcDebugSession::ToolCall& tool_call = session_->tool_calls()[0];
   EXPECT_EQ(tool_call.status, ToolStatus::kRejected);
   EXPECT_EQ(tool_call.result_code, "kExecutorBusy");
-  EXPECT_TRUE(tool_call.finished_ms.has_value());
+  EXPECT_TRUE(tool_call.finished_time.has_value());
   const TtcDebugSession::Issue* issue = OpenIssue("tool_rejected:1");
   ASSERT_TRUE(issue);
   EXPECT_THAT(issue->detail, HasSubstr("kExecutorBusy"));
@@ -699,6 +797,58 @@ TEST_F(TtcDebugSessionTest, MutedMicRaisedAndResolved) {
   EXPECT_FALSE(OpenIssue("mic_muted"));
 }
 
+TEST_F(TtcDebugSessionTest, MutedSpeakerRaisedAndResolved) {
+  session_->OnOutputVolume(/*muted=*/true, /*level=*/0.15f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  const TtcDebugSession::Issue* issue = OpenIssue("speaker_muted");
+  ASSERT_TRUE(issue);
+  EXPECT_EQ(issue->severity, IssueSeverity::kWarning);
+  EXPECT_EQ(session_->GetSnapshot().open_warnings, 1);
+  // Muting has its own issue, whatever the level.
+  EXPECT_FALSE(OpenIssue("speaker_low"));
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.5f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  EXPECT_FALSE(OpenIssue("speaker_muted"));
+  EXPECT_EQ(session_->GetSnapshot().open_warnings, 0);
+}
+
+TEST_F(TtcDebugSessionTest, LowSpeakerRaisedAndResolved) {
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.15f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  const TtcDebugSession::Issue* issue = OpenIssue("speaker_low");
+  ASSERT_TRUE(issue);
+  EXPECT_EQ(issue->severity, IssueSeverity::kInfo);
+  EXPECT_EQ(session_->GetSnapshot().open_warnings, 0);
+  EXPECT_THAT(issue->evidence,
+              testing::Contains(testing::Pair("output_level", "15%")));
+  EXPECT_FALSE(OpenIssue("speaker_muted"));
+
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.2f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  EXPECT_TRUE(OpenIssue("speaker_low"));
+
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.21f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  EXPECT_FALSE(OpenIssue("speaker_low"));
+
+  // A device without volume control is never low.
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.15f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  ASSERT_TRUE(OpenIssue("speaker_low"));
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/std::nullopt);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  EXPECT_FALSE(OpenIssue("speaker_low"));
+}
+
+TEST_F(TtcDebugSessionTest, LowSpeakerDisabledWhenMinPercentZero) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kTtcSpeakerVolumeWarning, {{"min_volume_percent", "0"}});
+  session_->OnOutputVolume(/*muted=*/false, /*level=*/0.0f);
+  task_environment_.FastForwardBy(TtcDebugSession::kDetectorInterval);
+  EXPECT_FALSE(OpenIssue("speaker_low"));
+}
+
 TEST_F(TtcDebugSessionTest, UnplayedAudioIsFlagged) {
   session_->OnTransportStateChanged(true);
   ReceiveAudio(2);
@@ -808,6 +958,7 @@ TEST_F(TtcDebugSessionTest, EndedSessionIgnoresFurtherInput) {
   session_->OnServerFrame(
       DebugSink::ServerError{.code = "INTERNAL", .message = "boom"});
   session_->OnCaptureMuted(true);
+  session_->OnWarning("SpeakerMuted");
   task_environment_.FastForwardBy(base::Seconds(5));
   EXPECT_EQ(session_->events().size(), events);
   EXPECT_EQ(session_->recorder().bytes(), 0u);
@@ -871,6 +1022,8 @@ TEST_F(TtcDebugSessionTest, EventsAreCapped) {
   EXPECT_EQ(session_->events().size(), TtcDebugSession::kMaxOtherEvents);
   EXPECT_THAT(session_->ToValue().FindBool("events_truncated"),
               testing::Optional(true));
+  EXPECT_TRUE(session_->GetSnapshot().events_truncated);
+  EXPECT_FALSE(session_->GetSnapshot().frequent_events_truncated);
 
   // The end of the session is still recorded.
   session_->End();
@@ -893,6 +1046,18 @@ TEST_F(TtcDebugSessionTest, FrequentEventsDontCrowdOutOthers) {
   EXPECT_THAT(value.FindBool("frequent_events_truncated"),
               testing::Optional(true));
   EXPECT_THAT(value.FindBool("events_truncated"), testing::Optional(false));
+  EXPECT_TRUE(session_->GetSnapshot().frequent_events_truncated);
+  EXPECT_FALSE(session_->GetSnapshot().events_truncated);
+}
+
+// The record is kept after the session ends, and keeps showing how long it
+// lasted.
+TEST_F(TtcDebugSessionTest, TimeStopsAtTheEnd) {
+  task_environment_.FastForwardBy(base::Seconds(5));
+  EXPECT_DOUBLE_EQ(session_->GetSnapshot().now_ms, 5000);
+  session_->End();
+  task_environment_.FastForwardBy(base::Minutes(10));
+  EXPECT_DOUBLE_EQ(session_->GetSnapshot().now_ms, 5000);
 }
 
 TEST_F(TtcDebugSessionTest, LateObserverOnlyGetsNewChanges) {
@@ -964,8 +1129,8 @@ TEST_F(TtcDebugSessionTest, ObserverAddedAfterEndGetsOneUpdate) {
 
 TEST_F(TtcDebugSessionTest, LateReplyResolvesNoResponse) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   task_environment_.FastForwardBy(TtcDebugSession::kNoResponseTimeout);
   ASSERT_TRUE(OpenIssue("no_response:1"));
   EXPECT_EQ(session_->GetSnapshot().open_errors, 1);
@@ -990,12 +1155,12 @@ TEST_F(TtcDebugSessionTest, LateReplyResolvesNoResponse) {
 
 TEST_F(TtcDebugSessionTest, LateReplyAfterNewSpeechStartsNewTurn) {
   session_->OnTransportStateChanged(true);
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   task_environment_.FastForwardBy(TtcDebugSession::kNoResponseTimeout);
   // The user tries again before anything comes back.
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   session_->OnServerFrame(
       DebugSink::Transcript{.is_input = true, .text = "hello"});
   EXPECT_FALSE(OpenIssue("no_response:1"));
@@ -1034,8 +1199,8 @@ TEST_F(TtcDebugSessionTest, GoAwayRaisesWarning) {
 }
 
 TEST_F(TtcDebugSessionTest, PlaybackAfterTurnClosedIsRecorded) {
-  Speak(5, 0.1f);
-  Speak(10, 0.0f);
+  Speak(10, 0.1f);
+  Speak(22, 0.0f);
   ReceiveAudio(2);
   session_->OnServerFrame(DebugSink::TurnComplete());
   ASSERT_EQ(session_->turns()[0].status, TurnStatus::kOk);
@@ -1107,12 +1272,34 @@ TEST_F(TtcDebugSessionTest, LongTextIsTruncated) {
   const TtcDebugSession::Issue& issue = session_->issues()[0];
   EXPECT_EQ(issue.count, 2);
   EXPECT_LE(issue.key.size(), TtcDebugSession::kMaxIssueKeyLength);
-  EXPECT_LE(issue.title.size(), TtcDebugSession::kMaxTextLength);
+  EXPECT_LE(issue.title.size(), TtcDebugSession::kMaxNameLength);
   for (const auto& entry : issue.evidence) {
     EXPECT_LE(entry.second.size(), TtcDebugSession::kMaxTextLength);
   }
   EXPECT_LE(session_->GetSnapshot().last_error.size(),
             TtcDebugSession::kMaxTextLength);
+}
+
+TEST_F(TtcDebugSessionTest, NamesAndActorStepsAreTruncated) {
+  const std::string long_text(TtcDebugSession::kMaxTextLength, 'a');
+  session_->OnServerFrame(DebugSink::ToolCall{
+      .call_id = long_text, .name = long_text, .arguments_json = "{}"});
+  // The call is still found by its full id.
+  session_->OnToolDispatched(long_text, long_text, "{}");
+  session_->OnActorJournalEntry("Click", 'B', long_text, /*has_error=*/false);
+  session_->OnToolFailed(long_text, long_text, /*message=*/"", std::nullopt);
+
+  ASSERT_EQ(session_->tool_calls().size(), 1u);
+  const TtcDebugSession::ToolCall& tool_call = session_->tool_calls()[0];
+  EXPECT_EQ(tool_call.status, ToolStatus::kError);
+  EXPECT_LE(tool_call.call_id.size(), TtcDebugSession::kMaxNameLength);
+  EXPECT_TRUE(tool_call.call_id.ends_with(kEllipsis));
+  EXPECT_LE(tool_call.name.size(), TtcDebugSession::kMaxNameLength);
+  EXPECT_LE(tool_call.result_code.size(), TtcDebugSession::kMaxNameLength);
+  ASSERT_EQ(tool_call.actor_steps.size(), 1u);
+  EXPECT_LE(tool_call.actor_steps[0].size(),
+            TtcDebugSession::kMaxActorStepLength);
+  EXPECT_TRUE(tool_call.actor_steps[0].ends_with(kEllipsis));
 }
 
 TEST_F(TtcDebugSessionTest, TranscriptsAreCapped) {
@@ -1197,6 +1384,200 @@ TEST_F(TtcDebugSessionTest, TurnsAreCapped) {
   EXPECT_EQ(session_->turns().size(), TtcDebugSession::kMaxTurns);
   EXPECT_EQ(session_->GetSnapshot().dropped_items, 2);
   EXPECT_EQ(CountEvents(EventKind::kItemsTruncated), 1);
+}
+
+TEST_F(TtcDebugSessionTest, ToolCallTextHasABudget) {
+  // Arguments, URLs and titles as long as they can be: more text than the
+  // budget covers, in fewer calls than kMaxToolCalls.
+  const std::string text(TtcDebugSession::kMaxTextLength, 'a');
+  TtcDebugSession::TabSnapshot tab = ForegroundTab();
+  tab.url = text;
+  tab.title = text;
+  for (size_t i = 0; i < TtcDebugSession::kMaxToolCalls; ++i) {
+    const std::string call_id = base::NumberToString(i);
+    session_->OnToolDispatched(call_id, "click", text);
+    session_->OnToolTarget(call_id, tab, /*verifying=*/false);
+  }
+
+  // Every call is recorded, the later ones without the text that didn't fit.
+  ASSERT_EQ(session_->tool_calls().size(), TtcDebugSession::kMaxToolCalls);
+  size_t text_bytes = 0;
+  int64_t calls_without_text = 0;
+  for (const TtcDebugSession::ToolCall& tool_call : session_->tool_calls()) {
+    text_bytes += tool_call.arguments_json.size() +
+                  tool_call.target_before->url.size() +
+                  tool_call.target_before->title.size();
+    calls_without_text += tool_call.text_dropped;
+  }
+  EXPECT_LE(text_bytes, TtcDebugSession::kMaxToolCallTextBytes);
+  EXPECT_GT(text_bytes, TtcDebugSession::kMaxToolCallTextBytes - text.size());
+  EXPECT_GT(calls_without_text, 0);
+  EXPECT_EQ(session_->GetSnapshot().dropped_items, calls_without_text);
+  EXPECT_EQ(CountEvents(EventKind::kItemsTruncated), 1);
+
+  EXPECT_FALSE(session_->tool_calls().front().text_dropped);
+  EXPECT_EQ(session_->tool_calls().front().arguments_json, text);
+  const TtcDebugSession::ToolCall& last = session_->tool_calls().back();
+  EXPECT_TRUE(last.text_dropped);
+  EXPECT_EQ(last.name, "click");
+  EXPECT_EQ(last.status, ToolStatus::kRunning);
+  EXPECT_EQ(last.target_before->tab_id, tab.tab_id);
+  EXPECT_TRUE(last.arguments_json.empty());
+  EXPECT_TRUE(last.target_before->url.empty());
+  // The export says which ones lost their text.
+  const base::DictValue value = session_->ToValue();
+  const base::ListValue* exported = value.FindList("tool_calls");
+  ASSERT_TRUE(exported);
+  EXPECT_THAT(exported->front().GetDict().FindBool("text_dropped"),
+              testing::Optional(false));
+  EXPECT_THAT(exported->back().GetDict().FindBool("text_dropped"),
+              testing::Optional(true));
+}
+
+// The end of the session stays the last event, even if ending it is what
+// spends a text budget.
+TEST_F(TtcDebugSessionTest, SessionEndStaysLastWhenEndingSpendsABudget) {
+  ASSERT_NO_FATAL_FAILURE(FillToolCallTextBudget(/*verifying=*/true));
+
+  // Ending notes on the call being verified that its effect wasn't seen,
+  // which no longer fits.
+  session_->End();
+  EXPECT_TRUE(session_->tool_calls().back().text_dropped);
+  EXPECT_EQ(CountEvents(EventKind::kItemsTruncated), 1);
+  EXPECT_EQ(session_->events().back().kind, EventKind::kSessionEnded);
+}
+
+// A page that is open learns that a call lost text even when only an actor
+// step was dropped.
+TEST_F(TtcDebugSessionTest, DroppedActorStepUpdatesTheToolCall) {
+  ASSERT_NO_FATAL_FAILURE(FillToolCallTextBudget(/*verifying=*/false));
+  RecordingObserver observer;
+  session_->AddObserver(&observer);
+  task_environment_.FastForwardBy(TtcDebugSession::kFlushInterval);
+  observer.tool_calls.clear();
+
+  session_->OnActorJournalEntry("Click", 'B', "details", /*has_error=*/false);
+  task_environment_.FastForwardBy(TtcDebugSession::kFlushInterval);
+  ASSERT_EQ(observer.tool_calls.size(), 1u);
+  EXPECT_EQ(observer.tool_calls[0].call_id, "last");
+  EXPECT_TRUE(observer.tool_calls[0].text_dropped);
+  EXPECT_TRUE(observer.tool_calls[0].actor_steps.empty());
+  session_->RemoveObserver(&observer);
+}
+
+TEST_F(TtcDebugSessionTest, IssueTextHasABudget) {
+  // Each issue keeps the message twice, as its detail and as evidence.
+  const std::string message(TtcDebugSession::kMaxTextLength, 'a');
+  for (size_t i = 0; i < TtcDebugSession::kMaxIssues; ++i) {
+    session_->OnServerFrame(DebugSink::ServerError{
+        .code = base::NumberToString(i), .message = message});
+  }
+
+  // Every issue is recorded, the later ones without detail and evidence.
+  ASSERT_EQ(session_->issues().size(), TtcDebugSession::kMaxIssues);
+  int64_t issues_without_text = 0;
+  for (const TtcDebugSession::Issue& issue : session_->issues()) {
+    issues_without_text += issue.text_dropped;
+  }
+  EXPECT_LE(IssueTextBytes(), TtcDebugSession::kMaxIssueTextBytes);
+  EXPECT_GT(issues_without_text, 0);
+  EXPECT_EQ(session_->GetSnapshot().dropped_items, issues_without_text);
+  EXPECT_EQ(CountEvents(EventKind::kItemsTruncated), 1);
+
+  EXPECT_FALSE(session_->issues().front().text_dropped);
+  EXPECT_EQ(session_->issues().front().detail, message);
+  const TtcDebugSession::Issue& last = session_->issues().back();
+  EXPECT_TRUE(last.text_dropped);
+  EXPECT_EQ(last.title, "Server error: 999");
+  EXPECT_TRUE(last.detail.empty());
+  EXPECT_TRUE(last.evidence.empty());
+  // The export says which ones lost their text.
+  const base::DictValue value = session_->ToValue();
+  const base::ListValue* exported = value.FindList("issues");
+  ASSERT_TRUE(exported);
+  EXPECT_THAT(exported->front().GetDict().FindBool("text_dropped"),
+              testing::Optional(false));
+  EXPECT_THAT(exported->back().GetDict().FindBool("text_dropped"),
+              testing::Optional(true));
+}
+
+TEST_F(TtcDebugSessionTest, TranscriptsHaveABudget) {
+  const std::string text(TtcDebugSession::kMaxTranscriptLength, 'a');
+  for (size_t i = 0; i < TtcDebugSession::kMaxTurns; ++i) {
+    session_->OnServerFrame(
+        DebugSink::Transcript{.is_input = true, .text = text});
+    session_->OnServerFrame(
+        DebugSink::Transcript{.is_input = false, .text = text});
+    session_->OnServerFrame(DebugSink::TurnComplete());
+  }
+
+  // Every turn is recorded, the later ones without their transcripts.
+  ASSERT_EQ(session_->turns().size(), TtcDebugSession::kMaxTurns);
+  size_t text_bytes = 0;
+  int64_t turns_without_text = 0;
+  for (const TtcDebugSession::Turn& turn : session_->turns()) {
+    text_bytes += turn.input_transcript.size() + turn.output_transcript.size();
+    turns_without_text += turn.text_dropped;
+  }
+  EXPECT_LE(text_bytes, TtcDebugSession::kMaxTranscriptBytes);
+  EXPECT_GT(turns_without_text, 0);
+  EXPECT_EQ(session_->GetSnapshot().dropped_items, turns_without_text);
+  EXPECT_EQ(CountEvents(EventKind::kItemsTruncated), 1);
+
+  EXPECT_FALSE(session_->turns().front().text_dropped);
+  EXPECT_FALSE(session_->turns().front().input_transcript.empty());
+  const TtcDebugSession::Turn& last = session_->turns().back();
+  EXPECT_TRUE(last.text_dropped);
+  EXPECT_TRUE(last.first_transcript_ms.has_value());
+  EXPECT_TRUE(last.input_transcript.empty());
+  EXPECT_TRUE(last.output_transcript.empty());
+  // The export says which ones lost their text.
+  const base::DictValue value = session_->ToValue();
+  const base::ListValue* exported = value.FindList("turns");
+  ASSERT_TRUE(exported);
+  EXPECT_THAT(exported->front().GetDict().FindBool("text_dropped"),
+              testing::Optional(false));
+  EXPECT_THAT(exported->back().GetDict().FindBool("text_dropped"),
+              testing::Optional(true));
+}
+
+TEST_F(TtcDebugSessionTest, ReplacedTextReturnsToItsBudget) {
+  const std::string text(TtcDebugSession::kMaxTextLength, 'a');
+
+  // A repeated issue replaces its detail and evidence. Repeat it more often
+  // than the budget would cover if every repeat kept its text.
+  const size_t issue_repeats =
+      2 * TtcDebugSession::kMaxIssueTextBytes / text.size();
+  for (size_t i = 0; i < issue_repeats; ++i) {
+    session_->OnServerFrame(
+        DebugSink::ServerError{.code = "same", .message = text});
+  }
+  ASSERT_EQ(session_->issues().size(), 1u);
+  EXPECT_EQ(session_->issues()[0].count, static_cast<int>(issue_repeats));
+  EXPECT_EQ(session_->issues()[0].detail, text);
+  EXPECT_FALSE(session_->issues()[0].text_dropped);
+
+  // The same for the effect detail of a tool call.
+  session_->OnToolDispatched("c1", "click", "{}");
+  const size_t effect_repeats =
+      2 * TtcDebugSession::kMaxToolCallTextBytes / text.size();
+  for (size_t i = 0; i < effect_repeats; ++i) {
+    session_->OnToolEffect("c1", /*verified=*/true, text);
+  }
+  EXPECT_EQ(session_->tool_calls()[0].effect_detail, text);
+  EXPECT_FALSE(session_->tool_calls()[0].text_dropped);
+
+  EXPECT_EQ(session_->GetSnapshot().dropped_items, 0);
+  EXPECT_FALSE(HasEvent(EventKind::kItemsTruncated));
+
+  // Replaced text gave back only what it had taken: the budget still holds
+  // once other issues fill it.
+  for (size_t i = 1; i < TtcDebugSession::kMaxIssues; ++i) {
+    session_->OnServerFrame(DebugSink::ServerError{
+        .code = base::NumberToString(i), .message = text});
+  }
+  EXPECT_GT(session_->GetSnapshot().dropped_items, 0);
+  EXPECT_LE(IssueTextBytes(), TtcDebugSession::kMaxIssueTextBytes);
 }
 
 }  // namespace

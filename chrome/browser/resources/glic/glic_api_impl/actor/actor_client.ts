@@ -6,7 +6,6 @@
 
 import {assert} from '//resources/js/assert.js';
 
-import type * as actorWebUiMojom from '../../actor_webui.mojom-webui.js';
 import {                                           //
   GmailOtpErrorReason as GmailOtpErrorReasonMojo,  //
   SelectAutofillSuggestionsDialogErrorReason as SelectAutofillSuggestionsDialogErrorReasonMojo,  //
@@ -23,22 +22,18 @@ import type {                                                                //
              SelectAutofillSuggestionsDialogResponse as SelectAutofillSuggestionsDialogResponseMojo, //
              SelectCredentialDialogRequest as SelectCredentialDialogRequestMojo, //
              SelectCredentialDialogResponse as SelectCredentialDialogResponseMojo, //
-             TaskOptions as TaskOptionsMojo, //
              UserConfirmationDialogRequest as UserConfirmationDialogRequestMojo, //
              UserConfirmationDialogResponse as UserConfirmationDialogResponseMojo, //
-             UserGrantedPermissionDuration as UserGrantedPermissionDurationMojo, //
 } from '../../actor_webui.mojom-webui.js';
 import {enumFromClient, enumToClient} from '../../enum_conversions.js';
 import {ActorClientReceiver, ActorHandlerRemote} from '../../glic.mojom-webui.js';
-import type {                                                    //
-             ActorClientInterface,                               //
-             ActorTaskState as ActorTaskStateMojo,               //
-             PerformActionsOptions as PerformActionsOptionsMojo, //
-             TabContextResult as TabContextMojo,                 //
-             WebClientHandlerRemote,                             //
-             WebClientInitialState,                              //
+import type {                                      //
+             ActorClientInterface,                 //
+             ActorTaskState as ActorTaskStateMojo, //
+             TabContextResult as TabContextMojo,   //
+             WebClientHandlerRemote,               //
+             WebClientInitialState,                //
 } from '../../glic.mojom-webui.js';
-import type * as glicApi from '../../glic_api/glic_api.js';
 import type {                                        //
              ActorTaskInterruptReason,               //
              CancelActionsResult,                    //
@@ -68,27 +63,37 @@ import {                      //
   ActorTaskState,             //
   ActorTaskStopReason,        //
   CreateTaskErrorReason,      //
-  FeatureMode,                //
   PerformActionsErrorReason,  //
 } from '../../glic_api/glic_api.js';
 import {ObservableValue as ObservableValueImpl, Subject} from '../../observable.js';
-import {                        //
-  bitmapN32ToRGBAImage,         //
-  byteArrayFromClient,          //
-  getArrayBufferFromBigBuffer,  //
-  idFromClient,                 //
-  idToClient,                   //
-  optionalFromClient,           //
-  optionalToClient,             //
-  originToClient,               //
-  tabContextOptionsFromClient,  //
-  tabContextToClient,           //
-  urlToClient,                  //
+import {                                         //
+  autofillSuggestionToClientBase,                //
+  bitmapN32ToRGBAImage,                          //
+  byteArrayFromClient,                           //
+  clampPdfSizeLimit,                             //
+  createActorTabOptionsFromClient,               //
+  credentialToClientBase,                        //
+  formFillingRequestToClientBase,                //
+  getArrayBufferFromBigBuffer,                   //
+  gmailOtpConfirmationRequestToClientBase,       //
+  gmailOtpConfirmationResponseFromClient,        //
+  gmailOtpOptInRequestToClientBase,              //
+  gmailOtpOptInResponseFromClient,               //
+  idFromClient,                                  //
+  idToClient,                                    //
+  optionalToClient,                              //
+  originToClient,                                //
+  performActionsOptionsFromClient,               //
+  selectCredentialDialogRequestToClientBase,     //
+  selectCredentialDialogResponseFromClientBase,  //
+  tabContextOptionsFromClient,                   //
+  tabContextToClient,                            //
+  taskOptionsFromClient,                         //
+  urlToClient,                                   //
 } from '../conversions.js';
-import {assertNever, ErrorWithReasonImpl} from '../glic_client_common.js';
+import {ErrorWithReasonImpl} from '../glic_client_common.js';
 import {rgbaImageToBlob} from '../image_utils.js';
-import type {CheckEnumCompatibility} from '../legacy_enum_check.js';
-import {maybeWrapWithLogging} from '../mojo_logging.js';
+import {wrapMojoRemote} from '../mojo_remote.js';
 
 // Implements actor-specific methods on GlicBrowserHost.
 export class GlicBrowserHostActor implements ActorClientInterface,
@@ -124,6 +129,8 @@ export class GlicBrowserHostActor implements ActorClientInterface,
       this.selectCredentialDialogRequestHandler = undefined;
       this.selectNavigationConfirmationRequestHandler = undefined;
       this.selectAutofillSuggestionsDialogRequestHandler = undefined;
+      this.selectGmailOtpOptInRequestHandler = undefined;
+      this.selectGmailOtpConfirmationRequestHandler = undefined;
       this.getContextForActorFromTab = undefined;
       this.createTask = undefined;
       this.performActions = undefined;
@@ -142,8 +149,9 @@ export class GlicBrowserHostActor implements ActorClientInterface,
       return;
     }
 
-    this.actorHandler = maybeWrapWithLogging(
-        new ActorHandlerRemote(), {prefix: 'ActorHandler'});
+    this.actorHandler = wrapMojoRemote(
+        new ActorHandlerRemote(),
+        {prefix: 'ActorHandler', hangOnDisconnect: true});
     this.actorClientReceiver = new ActorClientReceiver(this);
     handler.createActorHandler(
         this.actorHandler.$.bindNewPipeAndPassReceiver(),
@@ -159,17 +167,6 @@ export class GlicBrowserHostActor implements ActorClientInterface,
     if (!initialState.enableGetContextActor) {
       // MOJO_RUNTIME_FEATURE_GATED GetContextForActorFromTab
       this.getContextForActorFromTab = undefined;
-    }
-  }
-
-  destroyActor(): void {
-    if (this.actorHandler) {
-      this.actorHandler.$.close();
-      this.actorHandler = undefined;
-    }
-    if (this.actorClientReceiver) {
-      this.actorClientReceiver.$.close();
-      this.actorClientReceiver = undefined;
     }
   }
 
@@ -241,7 +238,8 @@ export class GlicBrowserHostActor implements ActorClientInterface,
     assert(this.actorHandler);
     const {result: {errorReason, tabContext}} =
         await this.actorHandler.getContextForActorFromTab(
-            idFromClient(tabId), tabContextOptionsFromClient(options));
+            idFromClient(tabId),
+            tabContextOptionsFromClient(clampPdfSizeLimit(options)));
     if (!tabContext) {
       throw new Error(`tabContext failed: ${errorReason}`);
     }
@@ -251,7 +249,8 @@ export class GlicBrowserHostActor implements ActorClientInterface,
   async createTask?(taskOptions?: TaskOptions): Promise<number> {
     assert(this.actorHandler);
     try {
-      return await this.actorHandler.createTask(taskOptionsToMojo(taskOptions));
+      return await this.actorHandler.createTask(
+          taskOptionsFromClient(taskOptions));
     } catch (errorReason) {
       throw new ErrorWithReasonImpl(
           'createTask',
@@ -265,7 +264,8 @@ export class GlicBrowserHostActor implements ActorClientInterface,
     assert(this.actorHandler);
     try {
       const resultProto = await this.actorHandler.performActions(
-          byteArrayFromClient(actions), performActionsOptionsToMojo(options));
+          byteArrayFromClient(actions),
+          performActionsOptionsFromClient(options));
       const buffer = getArrayBufferFromBigBuffer(resultProto.smuggled);
       if (!buffer) {
         throw PerformActionsErrorReason.UNKNOWN;
@@ -310,7 +310,8 @@ export class GlicBrowserHostActor implements ActorClientInterface,
       },
     } =
         await this.actorHandler.resumeActorTask(
-            taskId, tabContextOptionsFromClient(tabContextOptions));
+            taskId,
+            tabContextOptionsFromClient(clampPdfSizeLimit(tabContextOptions)));
     if (!getContextResult.tabContext || actionResult === null) {
       throw new Error(
           `resumeActorTask failed: ${getContextResult.errorReason}`);
@@ -350,13 +351,12 @@ export class GlicBrowserHostActor implements ActorClientInterface,
   async createActorTab?
       (taskId: number, options: CreateActorTabOptions): Promise<TabData> {
     assert(this.actorHandler);
-    const response = await this.actorHandler.createActorTab(taskId, {
-      initiatorTabId: idFromClient(options.initiatorTabId),
-      initiatorWindowId: idFromClient(options.initiatorWindowId),
-      openInBackground: options.openInBackground === true,
-    });
+    const response = await this.actorHandler.createActorTab(
+        taskId, createActorTabOptionsFromClient(options));
     const tabData = response.tabData;
     if (tabData) {
+      // TODO: Replace with tabDataToClient once callers accept the full
+      // TabData fields (or keep subset if intentional).
       return {
         tabId: idToClient(tabData.tabId),
         windowId: idToClient(tabData.windowId),
@@ -429,31 +429,20 @@ export class GlicBrowserHostActor implements ActorClientInterface,
             () => Promise.resolve(rgbaImageToBlob(accountPicture)) :
             undefined;
         return {
-          id: credential.id,
-          username: credential.username,
-          sourceSiteOrApp: credential.sourceSiteOrApp,
-          requestOrigin: originToClient(credential.requestOrigin),
-          type: enumToClient(credential.type),
+          ...credentialToClientBase(credential),
           getIcon,
           getAccountPicture,
         };
       });
 
       const requestWithCallback: SelectCredentialDialogRequest = {
-        taskId: request.taskId,
-        showDialog: request.showDialog,
+        ...selectCredentialDialogRequestToClientBase(request),
         credentials,
         onDialogClosed: (result) => {
           resolve({
             response: {
-              taskId: request.taskId,
+              ...selectCredentialDialogResponseFromClientBase(result.response),
               errorReason: null,
-              permissionDuration:
-                  optionalFromClient(result.response.permissionDuration) as
-                      UserGrantedPermissionDurationMojo |
-                  null,
-              selectedCredentialId:
-                  result.response.selectedCredentialId ?? null,
             },
           });
         },
@@ -549,27 +538,24 @@ export class GlicBrowserHostActor implements ActorClientInterface,
         return;
       }
       const requestWithCallback: SelectAutofillSuggestionsDialogRequest = {
-        formFillingRequests: request.formFillingRequests.map(
-            formFillingRequest => ({
-              requestedData: Number(formFillingRequest.requestedData),
-              formattedRequestOrigin:
-                  formFillingRequest.formattedRequestOrigin ?? undefined,
-              sectionLabel: formFillingRequest.sectionLabel ?? undefined,
-              suggestions: formFillingRequest.suggestions.map(suggestion => {
-                const icon = suggestion.icon ?
-                    bitmapN32ToRGBAImage(suggestion.icon) :
-                    undefined;
-                const getIcon = icon ?
-                    () => Promise.resolve(rgbaImageToBlob(icon)) :
-                    undefined;
-                return {
-                  id: suggestion.id,
-                  title: suggestion.title,
-                  details: suggestion.details,
-                  getIcon,
-                };
-              }),
-            })),
+        formFillingRequests:
+            request.formFillingRequests.map(formFillingRequest => {
+              return {
+                ...formFillingRequestToClientBase(formFillingRequest),
+                suggestions: formFillingRequest.suggestions.map(suggestion => {
+                  const icon = suggestion.icon ?
+                      bitmapN32ToRGBAImage(suggestion.icon) :
+                      undefined;
+                  const getIcon = icon ?
+                      () => Promise.resolve(rgbaImageToBlob(icon)) :
+                      undefined;
+                  return {
+                    ...autofillSuggestionToClientBase(suggestion),
+                    getIcon,
+                  };
+                }),
+              };
+            }),
         onDialogClosed: (result) => {
           resolve({
             response: {
@@ -611,13 +597,11 @@ export class GlicBrowserHostActor implements ActorClientInterface,
         return;
       }
       const requestWithCallback: GmailOtpOptInRequest = {
-        taskId: request.taskId,
+        ...gmailOtpOptInRequestToClientBase(request),
         onDialogClosed: (response) => {
           resolve({
             result: {
-              response: {
-                permissionGranted: response.permissionGranted,
-              },
+              response: gmailOtpOptInResponseFromClient(response),
             },
           });
         },
@@ -643,14 +627,11 @@ export class GlicBrowserHostActor implements ActorClientInterface,
         return;
       }
       const requestWithCallback: GmailOtpConfirmationRequest = {
-        taskId: request.taskId,
-        verificationCode: request.verificationCode,
+        ...gmailOtpConfirmationRequestToClientBase(request),
         onDialogClosed: (response) => {
           resolve({
             result: {
-              response: {
-                permissionGranted: response.permissionGranted,
-              },
+              response: gmailOtpConfirmationResponseFromClient(response),
             },
           });
         },
@@ -684,6 +665,8 @@ export class GlicBrowserHostJournalImpl implements GlicBrowserHostJournal {
 
   async snapshot(clear: boolean): Promise<Journal> {
     const result = await this.actorHandler.journalSnapshot(clear);
+    // TODO: Replace with generated journalToClient once Journal is annotated
+    // with `@generate glic_api` in glic.mojom.
     const journalArray = new Uint8Array(result.journal.data);
     return {
       data: journalArray.buffer,
@@ -701,35 +684,6 @@ export class GlicBrowserHostJournalImpl implements GlicBrowserHostJournal {
   recordFeedback(positive: boolean, reason: string): void {
     this.actorHandler.journalRecordFeedback(positive, reason);
   }
-}
-
-assertNever<CheckEnumCompatibility<
-    typeof actorWebUiMojom.UserGrantedPermissionDuration,
-    typeof glicApi.UserGrantedPermissionDuration>>();
-
-function taskOptionsToMojo(taskOptions?: TaskOptions): TaskOptionsMojo|null {
-  if (taskOptions) {
-    return {
-      title: taskOptions.title ?? null,
-      duration: enumFromClient(taskOptions.duration),
-      featureMode:
-          enumFromClient(taskOptions.featureMode ?? FeatureMode.UNSPECIFIED),
-      actuationTabId: taskOptions.actuationTabId ?
-          idFromClient(taskOptions.actuationTabId) :
-          null,
-    };
-  }
-  return null;
-}
-
-function performActionsOptionsToMojo(options?: PerformActionsOptions):
-    PerformActionsOptionsMojo|null {
-  if (options) {
-    return {
-      turnId: options.turnId ?? '',
-    };
-  }
-  return null;
 }
 
 function resumeActorTaskResultToClient(

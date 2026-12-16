@@ -10,6 +10,8 @@
 #import "components/search_engines/util.h"
 #import "ios/chrome/browser/cobrowse/model/assistant_aim_tab_helper.h"
 #import "ios/web/public/js_messaging/script_message.h"
+#import "ios/web/public/js_messaging/script_message_dict_value.h"
+#import "ios/web/public/js_messaging/script_message_value.h"
 #import "ios/web/public/js_messaging/web_frame.h"
 #import "ios/web/public/js_messaging/web_frames_manager.h"
 #import "ios/web/public/web_state.h"
@@ -92,15 +94,15 @@ void AimCobrowseJavaScriptFeature::ScriptMessageReceived(
     return;
   }
   std::optional<GURL> request_url = message.request_url();
-  if (!request_url ||
-      (!IsAimURL(*request_url) && !IsAimZeroStateURL(*request_url))) {
+  if (!request_url || !IsAimOrZeroStateURL(*request_url)) {
     return;
   }
-  if (!message.legacy_body() || !message.legacy_body()->is_dict()) {
+  const web::ScriptMessageValue& body = message.body();
+  const web::ScriptMessageDictValue* dict = body.GetIfDict();
+  if (!dict) {
     return;
   }
-  const base::DictValue& dict = message.legacy_body()->GetDict();
-  const std::string* base64_message = dict.FindString("message");
+  std::optional<std::string> base64_message = dict->FindString("message");
   if (!base64_message) {
     return;
   }

@@ -15,36 +15,39 @@ covering C++ tests, WebUI tests, Android Java tests, and `.filter` files.
 ### Step 1: Verify Failures at HEAD and Confirm Disabling Scope
 
 Before disabling a test (including adding entries to `.filter` files), use the
-`luci-test-results` skill
-(`third_party/depot_tools/agents/skills/luci-test-results`) to confirm that it
-is actively failing or flaking at `HEAD` on the target branch and to determine
-the scope:
+`luci` skill (`third_party/depot_tools/agents/skills/luci/SKILL.md`) to confirm
+that it is actively failing or flaking at `HEAD` on the target branch and to
+determine the scope:
 
-1. **Check CI test history (`--bucket ci`):**
+1. **Check CI test history (`-subrealm=ci`):**
    ```sh
-   vpython3 third_party/depot_tools/agents/skills/luci-test-results/scripts/test_history.py \
-     --test-id '<Class#method_or_FULL_ID>' --bucket ci [--builder <BUILDER>] [--project <chromium|chrome>]
+   luci analysis test-history -project=chromium -subrealm=ci \
+     -test-substring='<Class#method_or_MethodName>' [-variant="builder:<BUILDER>"]
    ```
-   (ResultDB structured IDs use `#` between fixture/class and method for both
-   C++ GTests and Java JUnit tests, e.g. `MyTestFixture#MyTestCase`; or pass
-   `--test-substring '<MethodName>'`.) Confirm the test has recent
-   failures/flakes on `ci` at `HEAD` on the target builder — not an issue
-   already fixed, failing only on a different branch or builder configuration,
-   or tryjob noise from CLs under test. (Pass `--raw` if you need a failing
-   `<BUILD_ID>` from `"invocationId": "build-<BUILD_ID>"`.)
-2. **Fetch a failure log and check for batch/fixture state bleed:**
+   (Use `-testid='<FULL_RESULTDB_TEST_ID>'` in single quotes when you already
+   have the canonical ID, or `-project=chrome` for internal Chrome builds.
+   ResultDB structured IDs use `#` between fixture/class and method for both C++
+   GTests and Java JUnit tests, e.g. `MyTestFixture#MyTestCase`.) Confirm the
+   test has recent failures/flakes on `ci` at `HEAD` on the target builder — not
+   an issue already fixed, failing only on a different branch or builder
+   configuration, or tryjob noise from CLs under test. Note a recent failing
+   `build-<BUILD_ID>` and the canonical `<FULL_RESULTDB_TEST_ID>` from the
+   output.
+2. **Inspect the failure verdict and logs for batch/fixture state bleed:**
    ```sh
-   vpython3 third_party/depot_tools/agents/skills/luci-test-results/scripts/check_test.py \
-     --build-id <BUILD_ID> --test-regex '<TEST_REGEX>'
-   vpython3 third_party/depot_tools/agents/skills/luci-test-results/scripts/fetch_log.py \
-     --res '<RES_NAME>'
+   luci verdict get -invocationid=build-<BUILD_ID> -testid='<FULL_RESULTDB_TEST_ID>'
+   # For a specific run attempt's stack trace and tags:
+   luci test-result get -invocationid=build-<BUILD_ID> \
+     -testid='<FULL_RESULTDB_TEST_ID>' -resultid=<RESULT_ID>
    ```
-   Confirm the failure mode matches the bug and is not caused by an earlier test
-   in the same `@Batch` class or fixture — either an explicit
-   `CascadingFailureException` or silent state bleed from a prior passing test
-   (e.g., an unclosed dialog, snackbar, tab, or singleton override; see the
-   `android-test-batching` skill). Disabling a victim of state bleed merely
-   shifts the failure onto the next test in the batch.
+   (Non-passing `verdict get` and `test-result get` inline top failure artifacts
+   automatically; use `luci artifact list` / `head` / `tail` if you need
+   additional artifacts.) Confirm the failure mode matches the bug and is not
+   caused by an earlier test in the same `@Batch` class or fixture — either an
+   explicit `CascadingFailureException` or silent state bleed from a prior
+   passing test (e.g., an unclosed dialog, snackbar, tab, or singleton override;
+   see the `android-test-batching` skill). Disabling a victim of state bleed
+   merely shifts the failure onto the next test in the batch.
 3. **Determine the disabling scope** from the affected builders:
    - **All Platforms:** The test fails everywhere.
    - **Platform Specific:** The test fails only on specific platforms (e.g.,
@@ -106,36 +109,12 @@ Common BUILDFLAGs:
 
 #### WebUI Tests (Mocha)
 
-WebUI tests should preferably be disabled at the Mocha (TypeScript) level. If it
-can't be disabled at the Mocha level because the entire suite is flaky or
-failing then the C++ suite can be disabled.
-
-Use `test.skip()` or `suite.skip()`.
-
-##### All Platforms
-
-```ts
-// TODO(crbug.com/123456): Flaky on all platforms.
-test.skip('MyTestcase', function() {
-  ...
-});
-```
-
-##### Platform Specific
-
-Use `<if expr>` in the `.ts` file.
-
-```ts
-// TODO(crbug.com/123456): Flaky on Mac.
-// <if expr="not is_macosx">
-test('MyTestCase', async () => {
-  ...
-});
-// </if>
-```
-
-Common expressions: `is_linux`, `is_win`, `is_macosx`, `is_chromeos`,
-`is_android`, `is_ios`.
+Follow the "Disabling tests" section in `docs/webui/testing_webui.md`
+(https://chromium.googlesource.com/chromium/src/+/main/docs/webui/testing_webui.md#disabling-tests).
+Prefer disabling individual Mocha test cases with `test.skip()` (or
+`suite.skip()`) rather than disabling the C++ GTest suite, and for
+platform-specific skips use `<if expr>` to choose between `test.skip()` and
+`test()` on a shared function so the test stays type-checked on all platforms.
 
 ### Step 4: Documentation Requirement
 

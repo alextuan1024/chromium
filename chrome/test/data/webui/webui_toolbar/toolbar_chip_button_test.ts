@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {assertEquals, assertFalse, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
-import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import type {ToolbarChipButtonElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import {hasStyle, microtasksFinished} from 'chrome://webui-test/test_util.js';
+import type {ToolbarChipButtonElement} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 suite('ToolbarChipButtonTest', function() {
   let element: ToolbarChipButtonElement;
@@ -49,6 +49,52 @@ suite('ToolbarChipButtonTest', function() {
     element.ariaLabel = 'new-aria-label';
     await microtasksFinished();
     assertEquals('new-aria-label', button.getAttribute('aria-label'));
+  });
+
+  test('ForwardAriaDescription', async function() {
+    const button = element.$.button;
+
+    // Default is null (attribute omitted so Blink can fall back to `title`).
+    assertFalse(button.hasAttribute('aria-description'));
+
+    // Set non-empty description.
+    element.ariaDescription = 'new-aria-description';
+    await microtasksFinished();
+    assertEquals(
+        'new-aria-description', button.getAttribute('aria-description'));
+
+    // Explicitly empty string renders `aria-description=""` to suppress
+    // `title` fallback.
+    element.ariaDescription = '';
+    await microtasksFinished();
+    assertTrue(button.hasAttribute('aria-description'));
+    assertEquals('', button.getAttribute('aria-description'));
+
+    // Reset to null removes the attribute.
+    element.ariaDescription = null;
+    await microtasksFinished();
+    assertFalse(button.hasAttribute('aria-description'));
+
+    // When `ariaDescription` is null and `tooltip` matches `ariaLabel`,
+    // `aria-description=""` is rendered to suppress Blink's `title` fallback
+    // and avoid duplicate screen-reader announcements.
+    element.ariaLabel = 'Same text';
+    element.tooltip = 'Same text';
+    await microtasksFinished();
+    assertTrue(button.hasAttribute('aria-description'));
+    assertEquals('', button.getAttribute('aria-description'));
+
+    // When `tooltip` differs from `ariaLabel`, the attribute is omitted so
+    // Blink falls back to `title`.
+    element.tooltip = 'Different tooltip';
+    await microtasksFinished();
+    assertFalse(button.hasAttribute('aria-description'));
+
+    // Explicit `ariaDescription` overrides the duplicate-tooltip suppression.
+    element.tooltip = 'Same text';
+    element.ariaDescription = 'Custom description';
+    await microtasksFinished();
+    assertEquals('Custom description', button.getAttribute('aria-description'));
   });
 
   test('ForwardAriaHasPopup', async function() {
@@ -169,6 +215,51 @@ suite('ToolbarChipButtonTest', function() {
     assertEquals('none', window.getComputedStyle(content).maxWidth);
   });
 
+  // Like native ToolbarButton, a chip taller than the location bar (toolbar
+  // buttons in touch mode) keeps its full height as the hit target, but paints
+  // its background, highlights and focus ring at the location bar height,
+  // inset evenly on all sides.
+  test('PaintsAtLocationBarHeight', async function() {
+    // Only the inset layer paints; #button (a real <button>) must not show its
+    // UA background, with or without a label.
+    const transparent = 'rgba(0, 0, 0, 0)';
+    assertTrue(hasStyle(element.$.button, 'background-color', transparent));
+
+    const label = document.createElement('span');
+    label.textContent = 'label';
+    element.appendChild(label);
+    element.toggleAttribute('has-label', true);
+    // The painted layer is also the IPH visual target.
+    const painted = element.$.background;
+    assertTrue(painted.classList.contains('iph-visual-target'));
+
+    async function assertPaintInset(
+        buttonHeight: number, locationBarHeight: number, inset: number) {
+      element.style.setProperty('--toolbar-button-height', `${buttonHeight}px`);
+      element.style.setProperty(
+          '--location-bar-height', `${locationBarHeight}px`);
+      await microtasksFinished();
+
+      assertTrue(hasStyle(element.$.button, 'background-color', transparent));
+      const buttonRect = element.$.button.getBoundingClientRect();
+      assertEquals(buttonHeight, buttonRect.height);
+      const paintedRect = painted.getBoundingClientRect();
+      assertEquals(buttonRect.top + inset, paintedRect.top);
+      assertEquals(buttonRect.bottom - inset, paintedRect.bottom);
+      assertEquals(buttonRect.left + inset, paintedRect.left);
+      assertEquals(buttonRect.right - inset, paintedRect.right);
+      assertTrue(hasStyle(
+          painted, 'border-top-left-radius', `${paintedRect.height / 2}px`));
+    }
+
+    // Touch mode.
+    await assertPaintInset(48, 36, 6);
+    // Non-touch mode, where both heights match.
+    await assertPaintInset(34, 34, 0);
+    // Chips shorter than the location bar (location bar chips) aren't inset.
+    await assertPaintInset(24, 36, 0);
+  });
+
   function getCornerRadii(el: Element, pseudo?: string) {
     const style = window.getComputedStyle(el, pseudo);
     return {
@@ -184,7 +275,7 @@ suite('ToolbarChipButtonTest', function() {
     await microtasksFinished();
 
     assertFalse(element.hasAttribute('flat-edge'));
-    const radii = getCornerRadii(element.$.button);
+    const radii = getCornerRadii(element.$.background);
     assertEquals('14px', radii.topLeft);
     assertEquals('14px', radii.topRight);
     assertEquals('14px', radii.bottomLeft);
@@ -197,7 +288,7 @@ suite('ToolbarChipButtonTest', function() {
     element.flatEdge = 'end';
     await microtasksFinished();
 
-    let radii = getCornerRadii(element.$.button);
+    let radii = getCornerRadii(element.$.background);
     assertEquals('14px', radii.topLeft);
     assertEquals('14px', radii.bottomLeft);
     assertEquals('2px', radii.topRight);
@@ -206,7 +297,7 @@ suite('ToolbarChipButtonTest', function() {
     element.flatEdge = null;
     await microtasksFinished();
 
-    radii = getCornerRadii(element.$.button);
+    radii = getCornerRadii(element.$.background);
     assertEquals('14px', radii.topLeft);
     assertEquals('14px', radii.bottomLeft);
     assertEquals('14px', radii.topRight);
@@ -218,7 +309,7 @@ suite('ToolbarChipButtonTest', function() {
     element.flatEdge = 'start';
     await microtasksFinished();
 
-    const radii = getCornerRadii(element.$.button);
+    const radii = getCornerRadii(element.$.background);
     assertEquals('2px', radii.topLeft);
     assertEquals('2px', radii.bottomLeft);
     assertEquals('14px', radii.topRight);
@@ -231,7 +322,7 @@ suite('ToolbarChipButtonTest', function() {
     element.flatEdge = 'end';
     await microtasksFinished();
 
-    const radii = getCornerRadii(element.$.button);
+    const radii = getCornerRadii(element.$.background);
     assertEquals('2px', radii.topLeft);
     assertEquals('2px', radii.bottomLeft);
     assertEquals('14px', radii.topRight);
@@ -245,24 +336,24 @@ suite('ToolbarChipButtonTest', function() {
     element.flatEdge = 'end';
     await microtasksFinished();
 
-    const buttonRadii = getCornerRadii(element.$.button);
+    const layerRadii = getCornerRadii(element.$.background);
     for (const pseudo of ['::before', '::after']) {
-      const radii = getCornerRadii(element.$.button, pseudo);
-      assertEquals(buttonRadii.topLeft, radii.topLeft, pseudo);
-      assertEquals(buttonRadii.topRight, radii.topRight, pseudo);
-      assertEquals(buttonRadii.bottomLeft, radii.bottomLeft, pseudo);
-      assertEquals(buttonRadii.bottomRight, radii.bottomRight, pseudo);
+      const radii = getCornerRadii(element.$.background, pseudo);
+      assertEquals(layerRadii.topLeft, radii.topLeft, pseudo);
+      assertEquals(layerRadii.topRight, radii.topRight, pseudo);
+      assertEquals(layerRadii.bottomLeft, radii.bottomLeft, pseudo);
+      assertEquals(layerRadii.bottomRight, radii.bottomRight, pseudo);
     }
   });
 
   test('PreservesForcedColorsBehavior', async function() {
-    assertEquals('none', window.getComputedStyle(element).forcedColorAdjust);
-    assertEquals(
-        'none', window.getComputedStyle(element.$.button).forcedColorAdjust);
+    assertTrue(hasStyle(element, 'forced-color-adjust', 'none'));
+    assertTrue(hasStyle(element.$.button, 'forced-color-adjust', 'none'));
+    assertTrue(hasStyle(element.$.background, 'forced-color-adjust', 'none'));
 
     element.toggleAttribute('disabled', true);
     await microtasksFinished();
-    assertEquals('none', window.getComputedStyle(element).forcedColorAdjust);
+    assertTrue(hasStyle(element, 'forced-color-adjust', 'none'));
   });
 
   test('PreservesCustomForegroundColorOnMenuOpen', async function() {
@@ -314,6 +405,53 @@ suite('ToolbarChipButtonTest', function() {
     assertEquals('rgb(13, 14, 15)', window.getComputedStyle(element).color);
   });
 
+  test('IsMenuOpenReflectsAttribute', async function() {
+    assertFalse(element.isMenuOpen);
+    element.toggleAttribute('is-menu-open', true);
+    await microtasksFinished();
+    assertTrue(element.isMenuOpen);
+
+    element.isMenuOpen = false;
+    await microtasksFinished();
+    assertFalse(element.hasAttribute('is-menu-open'));
+  });
+
+  test('SuppressesStaleHoverAfterMenuCloses', async function() {
+    element.toggleAttribute('is-menu-open', true);
+    await microtasksFinished();
+    assertFalse(element.hasAttribute('suppress-stale-hover'));
+
+    element.toggleAttribute('is-menu-open', false);
+    await microtasksFinished();
+    // Only Windows and ChromeOS lose mouse exit events while a menu is open.
+    // <if expr="not is_win and not is_chromeos">
+    assertFalse(element.hasAttribute('suppress-stale-hover'));
+    // </if>
+    // <if expr="is_win or is_chromeos">
+    assertTrue(element.hasAttribute('suppress-stale-hover'));
+
+    // Pointer input reaching the button clears the suppression.
+    element.dispatchEvent(new PointerEvent('pointermove'));
+    assertFalse(element.hasAttribute('suppress-stale-hover'));
+
+    // Further pointer events don't re-add it.
+    element.dispatchEvent(new PointerEvent('pointerleave'));
+    assertFalse(element.hasAttribute('suppress-stale-hover'));
+
+    // Each close re-applies the suppression, and any of the clearing events
+    // removes it.
+    for (const type of ['pointerenter', 'pointerleave', 'pointerdown']) {
+      element.isMenuOpen = true;
+      await microtasksFinished();
+      element.isMenuOpen = false;
+      await microtasksFinished();
+      assertTrue(element.hasAttribute('suppress-stale-hover'), type);
+      element.dispatchEvent(new PointerEvent(type));
+      assertFalse(element.hasAttribute('suppress-stale-hover'), type);
+    }
+    // </if>
+  });
+
   test('FocusRingRemainsVisibleInForcedColors', async function() {
     const forcedColors = window.matchMedia('(forced-colors: active)').matches;
     element.style.setProperty('--cr-focus-outline-color', 'rgb(0, 100, 200)');
@@ -327,7 +465,7 @@ suite('ToolbarChipButtonTest', function() {
     const buttonTextColor = window.getComputedStyle(probe).color;
     probe.remove();
 
-    let style = window.getComputedStyle(element.$.button);
+    let style = window.getComputedStyle(element.$.background);
     if (forcedColors) {
       assertEquals('none', style.boxShadow);
       assertEquals('solid', style.outlineStyle);
@@ -341,7 +479,7 @@ suite('ToolbarChipButtonTest', function() {
       await microtasksFinished();
       assertEquals(
           'rgb(12, 34, 56)',
-          window.getComputedStyle(element.$.button).outlineColor);
+          window.getComputedStyle(element.$.background).outlineColor);
       element.style.removeProperty('--color-toolbar-focus-ring');
       await microtasksFinished();
     } else {
@@ -351,7 +489,7 @@ suite('ToolbarChipButtonTest', function() {
       element.style.setProperty(
           '--color-toolbar-focus-ring', 'rgb(12, 34, 56)');
       await microtasksFinished();
-      assertTrue(window.getComputedStyle(element.$.button)
+      assertTrue(window.getComputedStyle(element.$.background)
                      .boxShadow.includes('rgb(12, 34, 56)'));
       element.style.removeProperty('--color-toolbar-focus-ring');
       await microtasksFinished();
@@ -360,7 +498,7 @@ suite('ToolbarChipButtonTest', function() {
     element.toggleAttribute('outset-focus-ring', true);
     await microtasksFinished();
 
-    style = window.getComputedStyle(element.$.button);
+    style = window.getComputedStyle(element.$.background);
     assertEquals('none', style.boxShadow);
     assertEquals('solid', style.outlineStyle);
     assertEquals('2px', style.outlineWidth);
@@ -373,6 +511,6 @@ suite('ToolbarChipButtonTest', function() {
     await microtasksFinished();
     assertEquals(
         'rgb(12, 34, 56)',
-        window.getComputedStyle(element.$.button).outlineColor);
+        window.getComputedStyle(element.$.background).outlineColor);
   });
 });

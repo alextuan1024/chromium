@@ -5,6 +5,7 @@
 #include "chrome/browser/glic/suggestions/glic_cue_tab_state.h"
 
 #include <utility>
+#include <vector>
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
@@ -48,16 +49,13 @@ GlicCueTabState::GlicCueTabState(tabs::TabInterface& tab)
       Profile::FromBrowserContext(web_contents->GetBrowserContext());
   optimization_guide_keyed_service_ =
       OptimizationGuideKeyedServiceFactory::GetForProfile(profile);
-  if (base::FeatureList::IsEnabled(
-          contextual_cueing::kContextualCueingV2MultiSource)) {
-    annotation_service_ =
-        PageContentAnnotationsServiceFactory::GetForProfile(profile);
-    sync_service_ = SyncServiceFactory::GetForProfile(profile);
-    if (sync_service_) {
-      sync_service_observation_.Observe(sync_service_);
-    }
-    UpdateCategoryClassifierObservation();
+  annotation_service_ =
+      PageContentAnnotationsServiceFactory::GetForProfile(profile);
+  sync_service_ = SyncServiceFactory::GetForProfile(profile);
+  if (sync_service_) {
+    sync_service_observation_.Observe(sync_service_);
   }
+  UpdateCategoryClassifierObservation();
   last_committed_url_ = web_contents->GetLastCommittedURL();
 }
 
@@ -131,10 +129,7 @@ void GlicCueTabState::UpdateCategoryClassifierObservation() {
   if (!annotation_service_) {
     return;
   }
-  const bool should_observe =
-      base::FeatureList::IsEnabled(
-          contextual_cueing::kContextualCueingV2MultiSource) &&
-      IsHistorySyncEnabled();
+  const bool should_observe = IsHistorySyncEnabled();
   if (should_observe == is_observing_category_classifier_) {
     return;
   }
@@ -166,20 +161,15 @@ void GlicCueTabState::CheckEligibility(
         "not observing category classifier.");
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
-        base::BindOnce(std::move(callback), false,
-                       contextual_cueing::CueTarget::ContentGenerator()));
+        base::BindOnce(std::move(callback),
+                       contextual_cueing::CueTarget::EligibilityCheckResult{
+                           .eligible = false}));
     return;
   }
 
   if (cached_result_.has_value()) {
-    bool eligible = target->IsPageEligible(*cached_result_, web_contents());
-    CUEING_LOG(base::StringPrintf(
-        "GlicCueTabState::CheckEligibility using cached result: eligible=%d",
-        eligible));
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(std::move(callback), eligible,
-                       contextual_cueing::CueTarget::ContentGenerator()));
+    PostEligibilityResult(std::move(callback), target,
+                          "CheckEligibility using cached result");
     return;
   }
 
@@ -203,8 +193,9 @@ void GlicCueTabState::CancelPendingCheck() {
     annotation_timeout_timer_.Stop();
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
-        base::BindOnce(std::move(pending_check_->callback), false,
-                       contextual_cueing::CueTarget::ContentGenerator()));
+        base::BindOnce(std::move(pending_check_->callback),
+                       contextual_cueing::CueTarget::EligibilityCheckResult{
+                           .eligible = false}));
     pending_check_.reset();
   }
 }
@@ -223,17 +214,32 @@ void GlicCueTabState::ResolvePendingCheck() {
   base::WeakPtr<GlicCueTarget> target = pending_check_->target;
   pending_check_.reset();
 
-  const bool eligible =
-      target && target->IsPageEligible(*cached_result_, web_contents());
-  CUEING_LOG(base::StringPrintf(
-      "GlicCueTabState::ResolvePendingCheck resolved pending check: "
-      "eligible=%d",
-      eligible));
+  PostEligibilityResult(std::move(callback), target.get(),
+                        "ResolvePendingCheck resolved pending check");
+}
+
+void GlicCueTabState::PostEligibilityResult(
+    contextual_cueing::CueTarget::EligibilityCallback callback,
+    GlicCueTarget* target,
+    const char* source) {
+  std::vector<contextual_cueing::UcbTargetKey> matched_keys =
+      target ? target->GetMatchedUcbTargetKeys(*cached_result_, web_contents())
+             : std::vector<contextual_cueing::UcbTargetKey>();
+  const bool eligible = !matched_keys.empty();
+  const bool include_active_tab_script_tools =
+      eligible && target && target->ShouldIncludeActiveTabScriptTools();
+  CUEING_LOG(base::StringPrintf("GlicCueTabState::%s: eligible=%d", source,
+                                eligible));
 
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
-      base::BindOnce(std::move(callback), eligible,
-                     contextual_cueing::CueTarget::ContentGenerator()));
+      base::BindOnce(
+          std::move(callback),
+          contextual_cueing::CueTarget::EligibilityCheckResult{
+              .eligible = eligible,
+              .ucb_keys = std::move(matched_keys),
+              .include_active_tab_script_tools =
+                  include_active_tab_script_tools}));
 }
 
 void GlicCueTabState::OnAnnotationTimeout() {

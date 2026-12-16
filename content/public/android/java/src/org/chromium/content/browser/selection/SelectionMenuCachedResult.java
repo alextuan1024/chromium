@@ -7,9 +7,9 @@ package org.chromium.content.browser.selection;
 import org.chromium.base.SelectionActionMenuClientWrapper.MenuType;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.content_public.browser.PendingSelectionMenu;
-import org.chromium.content_public.browser.SelectionClient;
+import org.chromium.content_public.browser.selection.PendingSelectionMenu;
 import org.chromium.content_public.browser.selection.SelectionActionMenuDelegate;
+import org.chromium.content_public.browser.selection.SelectionClient;
 import org.chromium.ui.base.Clipboard;
 
 import java.util.Objects;
@@ -29,28 +29,16 @@ import java.util.Objects;
 @NullMarked
 public class SelectionMenuCachedResult {
     private final SelectionClient.@Nullable Result mClassificationResult;
-    private final boolean mIsSelectionPassword;
-    private final boolean mIsSelectionReadOnly;
-    private final String mSelectedText;
     private final int mSelectionOffset;
-    private final @MenuType int mMenuType;
     private final PendingSelectionMenu mLastSelectionMenu;
     private final boolean mHasClipboardItemToPaste;
 
     public SelectionMenuCachedResult(
             SelectionClient.@Nullable Result classificationResult,
-            boolean isSelectionPassword,
-            boolean isSelectionReadOnly,
-            String selectedText,
             int selectionOffset,
-            @MenuType int menuType,
             PendingSelectionMenu lastSelectionMenu) {
         mClassificationResult = classificationResult;
-        mIsSelectionPassword = isSelectionPassword;
-        mIsSelectionReadOnly = isSelectionReadOnly;
-        mSelectedText = selectedText;
         mSelectionOffset = selectionOffset;
-        mMenuType = menuType;
         mLastSelectionMenu = lastSelectionMenu;
         mHasClipboardItemToPaste = Clipboard.getInstance().canPaste();
     }
@@ -66,10 +54,10 @@ public class SelectionMenuCachedResult {
             boolean isSelectionReadOnly,
             @MenuType int menuType) {
         return mSelectionOffset == selectionOffset
-                && mIsSelectionPassword == isSelectionPassword
-                && mIsSelectionReadOnly == isSelectionReadOnly
-                && Objects.equals(mSelectedText, selectedText)
-                && mMenuType == menuType;
+                && mLastSelectionMenu.isPassword() == isSelectionPassword
+                && mLastSelectionMenu.isReadOnly() == isSelectionReadOnly
+                && Objects.equals(mLastSelectionMenu.getSelectedText(), selectedText)
+                && mLastSelectionMenu.getType() == menuType;
     }
 
     SelectionClient.@Nullable Result getClassificationResult() {
@@ -94,15 +82,17 @@ public class SelectionMenuCachedResult {
             boolean isSelectionReadOnly,
             String selectedText,
             @MenuType int menuType,
-            @Nullable SelectionActionMenuDelegate selectionActionMenuDelegate) {
-        if (selectionActionMenuDelegate != null
-                && !selectionActionMenuDelegate.canReuseCachedSelectionMenu(menuType)) {
+            SelectionActionMenuDelegate selectionActionMenuDelegate) {
+        if (selectionActionMenuDelegate != mLastSelectionMenu.getDelegate()) {
             return false;
         }
-        if (mIsSelectionPassword != isSelectionPassword
-                || mIsSelectionReadOnly != isSelectionReadOnly
-                || !Objects.equals(mSelectedText, selectedText)
-                || mMenuType != menuType) {
+        if (!selectionActionMenuDelegate.canReuseCachedSelectionMenu(menuType)) {
+            return false;
+        }
+        if (mLastSelectionMenu.isPassword() != isSelectionPassword
+                || mLastSelectionMenu.isReadOnly() != isSelectionReadOnly
+                || !Objects.equals(mLastSelectionMenu.getSelectedText(), selectedText)
+                || mLastSelectionMenu.getType() != menuType) {
             return false;
         }
         if (Clipboard.getInstance().canPaste() != mHasClipboardItemToPaste) {

@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_UI_SIDE_PANEL_SIDE_PANEL_UI_BASE_H_
 #define CHROME_BROWSER_UI_SIDE_PANEL_SIDE_PANEL_UI_BASE_H_
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 
@@ -65,7 +66,9 @@ class SidePanelUIBase : public SidePanelUI {
   void Show(SidePanelEntry::Key entry_key,
             std::optional<SidePanelOpenTrigger> open_trigger,
             bool suppress_animations) override;
+  void ResetLoadingEntry(const SidePanelEntry::Key& key) override;
   std::optional<SidePanelEntry::Id> GetCurrentEntryId() const override;
+  std::optional<SidePanelEntry::Key> GetCurrentEntryKey() const override;
   int GetCurrentEntryDefaultContentWidth() const override;
   bool CanShow() const override;
   bool IsSidePanelShowing() const override;
@@ -84,6 +87,20 @@ class SidePanelUIBase : public SidePanelUI {
 
  protected:
   friend class SidePanelEntryWaiter;
+
+  class [[nodiscard]] ScopedDisallowReentrancy {
+   public:
+    explicit ScopedDisallowReentrancy(SidePanelUIBase* side_panel_ui);
+    ScopedDisallowReentrancy(const ScopedDisallowReentrancy&) = delete;
+    ScopedDisallowReentrancy& operator=(const ScopedDisallowReentrancy&) =
+        delete;
+    ~ScopedDisallowReentrancy();
+
+   private:
+    raw_ptr<SidePanelUIBase> side_panel_ui_;
+  };
+
+  void AssertReentrancyAllowed() const;
 
   struct PanelData {
     PanelData();
@@ -115,7 +132,7 @@ class SidePanelUIBase : public SidePanelUI {
   // This method does not show the side panel. Instead, it queues the side panel
   // to be shown once the contents have been loaded. This process may be either
   // synchronous or asynchronous.
-  virtual void Show(const UniqueKey& entry,
+  virtual void Show(UniqueKey entry,
                     std::optional<SidePanelOpenTrigger> open_trigger,
                     bool suppress_animations) = 0;
 
@@ -169,6 +186,8 @@ class SidePanelUIBase : public SidePanelUI {
   const raw_ptr<BrowserWindowInterface> browser_;
   std::unique_ptr<PanelData> panel_data_;
   ui::ScopedUnownedUserData<SidePanelUI> scoped_unowned_user_data_;
+
+  size_t disallow_reentrancy_count_ = 0;
 };
 
 #endif  // CHROME_BROWSER_UI_SIDE_PANEL_SIDE_PANEL_UI_BASE_H_

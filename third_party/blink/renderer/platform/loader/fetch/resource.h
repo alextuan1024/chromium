@@ -31,6 +31,7 @@
 #include "base/auto_reset.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
+#include "base/functional/function_ref.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory_coordinator/memory_consumer.h"
 #include "base/task/single_thread_task_runner.h"
@@ -81,6 +82,8 @@ PLATFORM_EXPORT BASE_DECLARE_FEATURE(kPreventAllCrossWorldForCspReuse);
 PLATFORM_EXPORT BASE_DECLARE_FEATURE(kPreventAllCrossTargetWorldReuse);
 PLATFORM_EXPORT BASE_DECLARE_FEATURE(
     kPreventDifferentSkipServiceWorkerResourceReuse);
+PLATFORM_EXPORT BASE_DECLARE_FEATURE(
+    kPreventDifferentSiteForCookiesResourceReuse);
 
 class BackgroundResponseProcessorFactory;
 class BlobDataHandle;
@@ -188,6 +191,9 @@ class PLATFORM_EXPORT Resource : public GarbageCollected<Resource>,
 
     // Match fails because cross-`TargetWorld()` reuse is prevented.
     kPreventAllCrossTargetWorldReuse,
+
+    // Match fails due to different site-for-cookies values.
+    kSiteForCookiesDoesNotMatch,
   };
 
   Resource(const Resource&) = delete;
@@ -370,7 +376,14 @@ class PLATFORM_EXPORT Resource : public GarbageCollected<Resource>,
     return revalidation_status_ == RevalidationStatus::kRevalidated;
   }
   bool HasCacheControlNoStoreHeader() const;
-  bool MustReloadDueToVaryHeader(const ResourceRequest& new_request) const;
+  // Returns true if the response cannot be reused for `new_request` because
+  // a header named in its Vary header differs. With the
+  // AllowUserAgentHeaderFromScript feature, a request's User-Agent may come
+  // from its fetch context rather than a header; `context_user_agent`
+  // supplies the context's User-Agent for a `new_request` that has none yet.
+  bool MustReloadDueToVaryHeader(const ResourceRequest& new_request,
+                                 std::optional<base::FunctionRef<String()>>
+                                     context_user_agent = std::nullopt) const;
 
   // Returns true if any response returned from the upstream in the redirect
   // chain is stale and requires triggering async stale revalidation. Once

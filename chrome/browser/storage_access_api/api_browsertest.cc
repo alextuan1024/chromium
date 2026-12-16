@@ -49,7 +49,7 @@
 #include "components/content_settings/core/common/content_settings_utils.h"
 #include "components/content_settings/core/common/features.h"
 #include "components/content_settings/core/common/pref_names.h"
-#include "components/metrics/content/subprocess_metrics_provider.h"
+#include "components/page_load_metrics/browser/page_load_metrics_test_waiter.h"
 #include "components/permissions/features.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/permissions/request_type.h"
@@ -58,6 +58,7 @@
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
@@ -661,7 +662,12 @@ class StorageAccessAPIBaseBrowserTest : public policy::PolicyTest {
 
 // Test fixture for core Storage Access API functionality, guaranteed by spec.
 // This fixture should use the minimal set of features/params.
-class StorageAccessAPIBrowserTest : public StorageAccessAPIBaseBrowserTest {};
+class StorageAccessAPIBrowserTest : public StorageAccessAPIBaseBrowserTest {
+ protected:
+  std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures() override {
+    return {{network::features::kEnforceStorageAccessApiRestrictions, {}}};
+  }
+};
 
 // Test fixture for tests whose behavior could be affected by Origin Isolation
 // (kOriginKeyedProcessesByDefault). This is a parameterised version of
@@ -1017,6 +1023,30 @@ IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest,
   EXPECT_EQ(ReadCookies(GetFrame(), kHostB), CookieBundle("cross-site=b.test"));
 }
 
+// Regression test verifying that lazily binding RestrictedCookieManager (e.g.
+// via `window.cookieStore`) after a frame has obtained Storage Access does not
+// crash.
+IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest,
+                       CookieStoreAfterRequestStorageAccess) {
+  SetBlockThirdPartyCookies(true);
+
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(EchoCookiesURL(kHostB));
+  ASSERT_EQ(ReadCookiesAndContent(GetFrame(), kHostB), kNoCookiesWithContent);
+
+  prompt_factory()->set_response_type(
+      permissions::PermissionRequestManager::ACCEPT_ALL);
+  ASSERT_TRUE(storage::test::RequestAndCheckStorageAccessForFrame(GetFrame()));
+
+  EXPECT_EQ(content::EvalJs(GetFrame(), R"(
+              (async () => {
+                const cookies = await cookieStore.getAll();
+                return cookies.map(c => `${c.name}=${c.value}`).join('; ');
+              })()
+            )"),
+            "cross-site=b.test");
+}
+
 // Validate that a cross-partition iframe can bypass blob URL partitioning via
 // the Storage Access API. For an equivalent content browser test see
 // BlobUrlBrowserTest.BlobUrlPartitioningNotAlwaysBypassedWithThirdPartyCookieEnabled.
@@ -1116,6 +1146,12 @@ IN_PROC_BROWSER_TEST_F(
     ThirdPartyCookiesIFrameRequestsAccess_CrossSiteIframe_UnrelatedSites) {
   SetBlockThirdPartyCookies(true);
   base::HistogramTester histogram_tester;
+  page_load_metrics::PageLoadMetricsTestWaiter metrics_waiter(
+      browser()->GetTabStripModel()->GetActiveWebContents());
+  metrics_waiter.AddWebFeatureExpectation(
+      blink::mojom::WebFeature::kStorageAccessAPI_HasStorageAccess_Method);
+  metrics_waiter.AddWebFeatureExpectation(
+      blink::mojom::WebFeature::kStorageAccessAPI_requestStorageAccess_Method);
 
   NavigateToPageWithFrame(kHostA);
   NavigateFrameTo(EchoCookiesURL(kHostB));
@@ -1127,7 +1163,7 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_EQ(ReadCookiesAndContent(GetFrame(), kHostC), kNoCookiesWithContent);
   EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
 
-  metrics::SubprocessMetricsProvider::MergeHistogramDeltasForTesting();
+  metrics_waiter.Wait();
 
   EXPECT_THAT(
       histogram_tester.GetBucketCount(
@@ -1672,6 +1708,35 @@ IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest,
   EXPECT_TRUE(storage::test::HasStorageAccessForFrame(GetFrame()));
   EXPECT_EQ(ReadCookiesAndContent(GetFrame(), kHostB),
             CookieBundleWithContent("cross-site=b.test"));
+}
+
+IN_PROC_BROWSER_TEST_F(
+    StorageAccessAPIBrowserTest,
+    Navigation_SelfInitiated_SameOriginDestination_BlockedByResponseHeaderPermissionsPolicy) {
+  SetBlockThirdPartyCookies(true);
+
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(EchoCookiesURL(kHostB));
+  ASSERT_EQ(ReadCookiesAndContent(GetFrame(), kHostB), kNoCookiesWithContent);
+
+  prompt_factory()->set_response_type(
+      permissions::PermissionRequestManager::ACCEPT_ALL);
+  ASSERT_TRUE(storage::test::RequestAndCheckStorageAccessForFrame(GetFrame()));
+
+  ASSERT_TRUE(content::NavigateToURLFromRenderer(
+      GetFrame(),
+      GetURL(kHostB, "/set-header?Permissions-Policy: storage-access%3D()")));
+
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookies(GetFrame(), kHostB), kNoCookies);
+
+  // A subsequent self-initiated same-origin navigation without the blocking
+  // header must also not inherit storage access, since the intermediate
+  // document did not have storage access.
+  ASSERT_TRUE(
+      content::NavigateToURLFromRenderer(GetFrame(), EchoCookiesURL(kHostB)));
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookiesAndContent(GetFrame(), kHostB), kNoCookiesWithContent);
 }
 
 // Validate that if an iframe is navigated (by a cross-site initiator) to a
@@ -2692,7 +2757,7 @@ IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest,
   // Even though there was previous interaction in the regular profile, requests
   // made by incognito profiles should be denied, due to the top-level user
   // interaction requirement.
-  BrowserWindowInterface* incognito_browser = CreateBrowserWindow(
+  BrowserWindowInterface* incognito_browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(browser()->GetProfile()->GetPrimaryOTRProfile(
                                     /*create_if_needed=*/true),
                                 /*from_user_gesture=*/true));
@@ -2708,7 +2773,7 @@ IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_F(StorageAccessAPIBrowserTest, IncognitoCanUseAPI) {
-  BrowserWindowInterface* incognito_browser = CreateBrowserWindow(
+  BrowserWindowInterface* incognito_browser = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(browser()->GetProfile()->GetPrimaryOTRProfile(
                                     /*create_if_needed=*/true),
                                 /*from_user_gesture=*/true));
@@ -3135,16 +3200,18 @@ class StorageAccessHeadersBrowserTest
       public testing::WithParamInterface<bool> {
  public:
   std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures() override {
+    std::vector<base::test::FeatureRefAndParams> enabled =
+        StorageAccessAPIBrowserTest::GetEnabledFeatures();
     if (enable_experimental_features()) {
-      return {
-          // TODO(crbug.com/382291442): Remove below two once permissions
-          // policies are launched.
-          {{network::features::kPopulatePermissionsPolicyOnRequest}, {}},
-          {{network::features::kStorageAccessHeadersRespectPermissionsPolicy},
-           {}},
-      };
+      // TODO(crbug.com/382291442): Remove below two once permissions
+      // policies are launched.
+      enabled.push_back(
+          {network::features::kPopulatePermissionsPolicyOnRequest, {}});
+      enabled.push_back(
+          {network::features::kStorageAccessHeadersRespectPermissionsPolicy,
+           {}});
     }
-    return {};
+    return enabled;
   }
 
   bool enable_experimental_features() const { return GetParam(); }
@@ -3359,8 +3426,92 @@ IN_PROC_BROWSER_TEST_P(StorageAccessHeadersBrowserTest,
   NavigateFrameTo(GetURL(kHostB, "/set-header?Activate-Storage-Access: load"),
                   nullptr, "child-0");
   // No storage access was activated because permissions policy blocked it.
-  EXPECT_NE(storage::test::HasStorageAccessForFrame(GetFrame()),
-            enable_experimental_features());
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookies(GetFrame(), kHostB), kNoCookies);
+
+  // A subsequent self-initiated same-origin navigation must also not inherit
+  // storage access from the blocked document.
+  ASSERT_TRUE(
+      content::NavigateToURLFromRenderer(GetFrame(), EchoCookiesURL(kHostB)));
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookiesAndContent(GetFrame(), kHostB), kNoCookiesWithContent);
+}
+
+IN_PROC_BROWSER_TEST_P(StorageAccessHeadersBrowserTest,
+                       LoadHeader_WithBlockingPermissionsPolicyResponseHeader) {
+  SetBlockThirdPartyCookies(true);
+
+  // Pre-seed with a <A, B> permission grant.
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(EchoCookiesURL(kHostB));
+  prompt_factory()->set_response_type(
+      permissions::PermissionRequestManager::ACCEPT_ALL);
+  ASSERT_TRUE(storage::test::RequestAndCheckStorageAccessForFrame(GetFrame()));
+
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(GetURL(kHostB,
+                         "/set-header?Activate-Storage-Access: load&"
+                         "Permissions-Policy: storage-access%3D()"));
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookies(GetFrame(), kHostB), kNoCookies);
+
+  // A subsequent self-initiated same-origin navigation without the blocking
+  // header must also not inherit storage access.
+  ASSERT_TRUE(
+      content::NavigateToURLFromRenderer(GetFrame(), EchoCookiesURL(kHostB)));
+  EXPECT_FALSE(storage::test::HasStorageAccessForFrame(GetFrame()));
+  EXPECT_EQ(ReadCookiesAndContent(GetFrame(), kHostB), kNoCookiesWithContent);
+}
+
+IN_PROC_BROWSER_TEST_P(
+    StorageAccessHeadersBrowserTest,
+    LoadHeader_ReusedRFH_PersistsAcrossSameOriginNavigation) {
+  SetBlockThirdPartyCookies(true);
+
+  // Pre-seed with a <A, B> permission grant.
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(EchoCookiesURL(kHostB));
+  prompt_factory()->set_response_type(
+      permissions::PermissionRequestManager::ACCEPT_ALL);
+  ASSERT_TRUE(storage::test::RequestAndCheckStorageAccessForFrame(GetFrame()));
+
+  // Load B in the outer iframe and create a nested iframe whose initial
+  // navigation goes straight to a same-origin B document with
+  // `Activate-Storage-Access: load`. Because the nested iframe commits its
+  // first same-origin navigation on its initial empty document, the browser
+  // reuses the RenderFrameHost and resets `document_associated_data_` during
+  // `DidCommitNavigationInternal()`.
+  NavigateToPageWithFrame(kHostA);
+  NavigateFrameTo(kHostB, "/empty.html");
+  const GURL load_url =
+      GetURL(kHostB, "/set-header?Activate-Storage-Access: load");
+  content::TestNavigationManager nav_manager(
+      browser()->tab_strip_model()->GetActiveWebContents(), load_url);
+  content::ExecuteScriptAsync(GetFrame(), content::JsReplace(R"(
+        const f = document.createElement('iframe');
+        f.src = $1;
+        document.body.appendChild(f);
+      )",
+                                                             load_url));
+  ASSERT_TRUE(nav_manager.WaitForRequestStart());
+  ASSERT_NE(GetNestedFrame(), nullptr);
+  const content::GlobalRenderFrameHostId initial_rfh_id =
+      GetNestedFrame()->GetGlobalId();
+  ASSERT_TRUE(nav_manager.WaitForNavigationFinished());
+  ASSERT_TRUE(nav_manager.was_committed());
+  ASSERT_EQ(GetNestedFrame()->GetGlobalId(), initial_rfh_id);
+  ASSERT_TRUE(storage::test::HasStorageAccessForFrame(GetNestedFrame()));
+  EXPECT_EQ(ReadCookies(GetNestedFrame(), kHostB),
+            CookieBundle("cross-site=b.test"));
+
+  // A subsequent self-initiated same-origin navigation relies on the browser
+  // having preserved `kStorageAccessGrantEligible` on the new document's
+  // `document_associated_data_`.
+  ASSERT_TRUE(content::NavigateToURLFromRenderer(GetNestedFrame(),
+                                                 EchoCookiesURL(kHostB)));
+  EXPECT_TRUE(storage::test::HasStorageAccessForFrame(GetNestedFrame()));
+  EXPECT_EQ(ReadCookiesAndContent(GetNestedFrame(), kHostB),
+            CookieBundleWithContent("cross-site=b.test"));
 }
 
 IN_PROC_BROWSER_TEST_P(StorageAccessHeadersBrowserTest,

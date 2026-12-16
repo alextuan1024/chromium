@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,7 +17,7 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
-#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
@@ -28,12 +30,16 @@
 #include "components/update_client/url_fetcher_downloader.h"
 #include "components/update_client/utils.h"
 #include "net/base/net_errors.h"
+#include "net/http/http_status_code.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "services/network/test/test_url_loader_factory.h"
+#include "services/network/test/test_utils.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 using base::ContentsEqual;
 using ::testing::ElementsAre;
@@ -58,9 +64,9 @@ class FailingSuccessorDownloader : public CrxDownloader {
 
   CancelCallback DoStartDownload(const GURL& url) override {
     ADD_FAILURE() << "Successor started after cancellation: " << url;
-    DownloadMetrics metrics;
-    metrics.url = url;
-    metrics.error = std::to_underlying(CrxDownloaderError::GENERIC_ERROR);
+    const DownloadMetrics metrics = {
+        .url = url,
+        .error = std::to_underlying(CrxDownloaderError::GENERIC_ERROR)};
     OnDownloadComplete(/*is_handled=*/true, {.error = metrics.error}, metrics);
     return base::DoNothing();
   }
@@ -88,17 +94,13 @@ class ControlledDownloader : public CrxDownloader {
   // Fails the attempt in progress with `error`. The URL is not handled, so
   // the download may go on with the next URL or the successor downloader.
   void FailAttempt(int error) {
-    DownloadMetrics metrics;
-    metrics.url = url();
-    metrics.error = error;
-    OnDownloadComplete(/*is_handled=*/false, {.error = error}, metrics);
+    OnDownloadComplete(/*is_handled=*/false, {.error = error},
+                       {.url = url(), .error = error});
   }
 
   // Completes the attempt in progress with the downloaded file at `path`.
   void SucceedAttempt(const base::FilePath& path) {
-    DownloadMetrics metrics;
-    metrics.url = url();
-    OnDownloadComplete(/*is_handled=*/true, {.response = path}, metrics);
+    OnDownloadComplete(/*is_handled=*/true, {.response = path}, {.url = url()});
   }
 
   // Sets a callback to run when the next attempt starts.
@@ -128,9 +130,9 @@ class ControlledDownloader : public CrxDownloader {
     if (!completes_on_cancel_) {
       return;
     }
-    DownloadMetrics metrics;
-    metrics.url = url();
-    metrics.error = std::to_underlying(CrxDownloaderError::CANCELLED);
+    const DownloadMetrics metrics = {
+        .url = url(),
+        .error = std::to_underlying(CrxDownloaderError::CANCELLED)};
     OnDownloadComplete(/*is_handled=*/true, {.error = metrics.error}, metrics);
   }
 
@@ -238,8 +240,9 @@ void CrxDownloaderTest::SetUp() {
       MakeCrxDownloaderFactory(
           base::MakeRefCounted<NetworkFetcherChromiumFactory>(
               test_shared_url_loader_factory_,
-              base::BindRepeating([](const GURL& url) { return false; })))
-          ->MakeCrxDownloader("CrxDownloaderTest", false);
+              base::BindRepeating([](const GURL& url) { return false; })),
+          /*download_cache_root=*/std::nullopt)
+          ->MakeCrxDownloader("app_id", "CrxDownloaderTest", false);
 
   test_url_loader_factory_.SetInterceptor(base::BindLambdaForTesting(
       [&](const network::ResourceRequest& request) { interceptor_count_++; }));
@@ -540,6 +543,46 @@ TEST_F(CrxDownloaderTest, TwoUrls_BothInvalid) {
   EXPECT_EQ(-1, download_metrics[1].total_bytes);
 }
 
+// Tests that per-attempt state resets when falling back from an HTTP error on
+// the first URL to a network error without a response on the second URL.
+TEST_F(CrxDownloaderTest, TwoUrlsHttpErrorThenNetError) {
+  const GURL first_url(
+      "http://localhost/download/jebgalgnebhfojomionfpkfelancnnkf.crx");
+  const GURL second_url(
+      "http://localhost/download/ihfokbkgjpifnbbojhneepfflplebdkc.crx");
+
+  const std::string not_found_body = "not found";
+  auto head = network::CreateURLResponseHead(net::HTTP_NOT_FOUND);
+  head->content_length = not_found_body.size();
+  test_url_loader_factory_.AddResponse(first_url, std::move(head),
+                                       not_found_body,
+                                       network::URLLoaderCompletionStatus());
+  AddResponse(second_url, base::FilePath(), net::ERR_CONNECTION_RESET);
+
+  crx_downloader_->StartDownload({first_url, second_url},
+                                 std::string(hash_jebg), progress_callback_,
+                                 std::move(callback_));
+  RunThreads();
+
+  EXPECT_EQ(2, GetInterceptorCount());
+  EXPECT_EQ(1, num_download_complete_calls_);
+  EXPECT_EQ(net::ERR_CONNECTION_RESET, download_complete_result_.error);
+  EXPECT_EQ(0, download_complete_result_.extra_code1);
+  EXPECT_TRUE(download_complete_result_.response.empty());
+
+  const std::vector<CrxDownloader::DownloadMetrics> download_metrics =
+      crx_downloader_->download_metrics();
+  ASSERT_EQ(2u, download_metrics.size());
+  EXPECT_EQ(first_url, download_metrics[0].url);
+  EXPECT_EQ(net::HTTP_NOT_FOUND, download_metrics[0].error);
+  EXPECT_EQ(static_cast<int64_t>(not_found_body.size()),
+            download_metrics[0].total_bytes);
+  EXPECT_EQ(second_url, download_metrics[1].url);
+  EXPECT_EQ(net::ERR_CONNECTION_RESET, download_metrics[1].error);
+  EXPECT_EQ(0, download_metrics[1].extra_code1);
+  EXPECT_EQ(-1, download_metrics[1].total_bytes);
+}
+
 // A download cancelled while its fetch is in flight reports CANCELLED once
 // and is not retried through the successor downloader.
 TEST_F(CrxDownloaderTest, CancelDoesNotFallBackToSuccessor) {
@@ -549,7 +592,7 @@ TEST_F(CrxDownloaderTest, CancelDoesNotFallBackToSuccessor) {
           base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
               &test_url_loader_factory_),
           base::BindRepeating([](const GURL& url) { return false; })),
-      "CrxDownloaderTest");
+      "app_id", "CrxDownloaderTest", std::nullopt);
 
   // Wait for the request to reach the network; the response is never
   // provided.
@@ -835,8 +878,9 @@ TEST_F(CrxDownloaderTest, FallbackToSuccessor) {
           base::BindRepeating([](const GURL& url) { return false; }));
   auto downloader = base::MakeRefCounted<UrlFetcherDownloader>(
       base::MakeRefCounted<UrlFetcherDownloader>(
-          nullptr, network_fetcher_factory, "CrxDownloaderTest"),
-      network_fetcher_factory, "CrxDownloaderTest");
+          nullptr, network_fetcher_factory, "app_id", "CrxDownloaderTest",
+          std::nullopt),
+      network_fetcher_factory, "app_id", "CrxDownloaderTest", std::nullopt);
 
   test_url_loader_factory_.SetInterceptor(
       base::BindLambdaForTesting([&](const network::ResourceRequest& request) {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/containers/to_vector.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
@@ -49,12 +50,11 @@ using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::IsEmpty;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::Pair;
 using ::testing::Pointee;
 using ::testing::Truly;
 using ::testing::UnorderedElementsAre;
-
-constexpr char kLocale[] = "en_US";
 
 // Define values for various default address profiles.
 constexpr char kDefaultFullName[] = "Thomas Neo Anderson";
@@ -176,9 +176,11 @@ std::unique_ptr<FormStructure> ConstructDefaultEmailFormStructure() {
 
 // Same as `ConstructDefaultFormData()` but split into two parts to test multi-
 // step imports (see `GetSplitDefaultProfileTypeValuePairs()`).
-FormData ConstructSplitDefaultFormData(int part) {
+FormData ConstructSplitDefaultFormData(
+    int part,
+    std::string_view url = "https://www.foo.com") {
   return ConstructFormDataFromTypeValuePairs(
-      GetSplitDefaultProfileTypeValuePairs(part));
+      GetSplitDefaultProfileTypeValuePairs(part), url);
 }
 
 // Matches an AddressProfile pointer according to Compare(). Takes `expected`
@@ -232,31 +234,18 @@ class AddressFormDataImporterTest
         ->GetAddressFormDataImporter();
   }
 
-  // Helper methods that simply forward the call to the private member (to avoid
-  // having to friend every test that needs to access the private
-  // PersonalDataManager::ImportAddressProfile).
-  void ExtractAddressProfiles(bool extraction_successful,
-                              const FormStructure& form,
-                              bool allow_save_prompts = true) {
-    std::vector<FormDataImporterTestApi::ExtractedAddressProfile>
-        extracted_address_profiles =
-            test_api(GetAddressFormDataImporter()).ExtractAddressProfiles(form);
+  // Helper methods that forward calls to `AddressFormDataImporter`.
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+  ExtractAddressProfiles(const FormStructure& form) {
+    return GetAddressFormDataImporter().ExtractAddressProfiles(form);
+  }
 
-    EXPECT_EQ(extraction_successful, !extracted_address_profiles.empty());
-
-    if (!extraction_successful) {
-      EXPECT_FALSE(test_api(GetAddressFormDataImporter())
-                       .ProcessExtractedAddressProfiles(
-                           extracted_address_profiles, allow_save_prompts,
-                           ukm_source_id()));
-      return;
-    }
-
-    EXPECT_EQ(test_api(GetAddressFormDataImporter())
-                  .ProcessExtractedAddressProfiles(extracted_address_profiles,
-                                                   allow_save_prompts,
-                                                   ukm_source_id()),
-              allow_save_prompts);
+  bool ProcessExtractedAddressProfiles(
+      const std::vector<AddressFormDataImporter::ExtractedAddressProfile>&
+          extracted_address_profiles,
+      bool allow_prompt = true) {
+    return GetAddressFormDataImporter().ProcessExtractedAddressProfiles(
+        extracted_address_profiles, allow_prompt, ukm_source_id());
   }
 
   // Verifies that the stored profiles in the PersonalDataManager equal
@@ -294,10 +283,7 @@ class AddressFormDataImporterTest
         test_api(form_data_importer())
             .ExtractFormData(form, profile_autofill_enabled,
                              payment_methods_autofill_enabled);
-    test_api(form_data_importer().GetAddressFormDataImporter())
-        .ProcessExtractedAddressProfiles(
-            extracted_data.extracted_address_profiles,
-            /*allow_prompt=*/true, ukm_source_id());
+    ProcessExtractedAddressProfiles(extracted_data.extracted_address_profiles);
     return extracted_data;
   }
 
@@ -311,20 +297,13 @@ class AddressFormDataImporterTest
   void ExtractAddressProfilesAndVerifyExpectation(
       const FormStructure& form,
       const std::vector<AutofillProfile>& expected_profiles) {
-    ExtractAddressProfiles(
-        /*extraction_successful=*/!expected_profiles.empty(), form);
+    std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+        extracted_address_profiles = ExtractAddressProfiles(form);
+    const bool expect_import = !expected_profiles.empty();
+    EXPECT_EQ(!extracted_address_profiles.empty(), expect_import);
+    EXPECT_EQ(ProcessExtractedAddressProfiles(extracted_address_profiles),
+              expect_import);
     VerifyExpectationForExtractedAddressProfiles(expected_profiles);
-  }
-
-  void ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(
-      const FormStructure& form) {
-    ExtractAddressProfilesAndVerifyExpectation(form,
-                                               {ConstructDefaultProfile()});
-  }
-
-  void ImportAddressProfileAndVerifyImportOfNoProfile(
-      const FormStructure& form) {
-    ExtractAddressProfilesAndVerifyExpectation(form, {});
   }
 
   TestAddressDataManager& address_data_manager() {
@@ -502,7 +481,8 @@ TEST_F(AddressFormDataImporterTest, ComplementCountry_PhoneNumberParsing) {
   // The `expected_profile` can successfully parse the number, as the
   // profile's country is "DE".
   EXPECT_TRUE(expected_profile.SetInfo(
-      PHONE_HOME_WHOLE_NUMBER, base::UTF8ToUTF16(kNationalNumber), kLocale));
+      PHONE_HOME_WHOLE_NUMBER, base::UTF8ToUTF16(kNationalNumber),
+      base::i18n::GetKnownLanguageTag("en-US")));
   ExtractAddressProfilesAndVerifyExpectation(*form_structure,
                                              {expected_profile});
   histogram_tester.ExpectUniqueSample(kHistogramName, true, 1);
@@ -548,9 +528,9 @@ TEST_F(AddressFormDataImporterTest, ParseI18nPhoneNumberInCityAndNumberField) {
 
   AutofillProfile expected_profile = ConstructDefaultProfile();
   // Despite the US default profile, we expect the international number.
-  ASSERT_TRUE(expected_profile.SetInfo(PHONE_HOME_WHOLE_NUMBER,
-                                       base::UTF8ToUTF16(kInternationalNumber),
-                                       kLocale));
+  ASSERT_TRUE(expected_profile.SetInfo(
+      PHONE_HOME_WHOLE_NUMBER, base::UTF8ToUTF16(kInternationalNumber),
+      base::i18n::GetKnownLanguageTag("en-US")));
 
   // Create an address form with `kInternationalNumber`.
   TypeValuePairs type_value_pairs =
@@ -589,8 +569,9 @@ TEST_F(AddressFormDataImporterTest, InvalidCountry) {
       GetDefaultProfileTypeValuePairsWithOverriddenCountry("USAA");
   SetValueForType(form_structure_pairs, PHONE_HOME_WHOLE_NUMBER, kDefaultPhone);
 
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(
-      *ConstructFormStructureFromTypeValuePairs(form_structure_pairs));
+  ExtractAddressProfilesAndVerifyExpectation(
+      *ConstructFormStructureFromTypeValuePairs(form_structure_pairs),
+      {ConstructDefaultProfile()});
 }
 
 // Tests that invalid phone numbers are removed and importing continues.
@@ -629,7 +610,10 @@ TEST_F(AddressFormDataImporterTest, ImportStructuredNameProfile) {
                            FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -673,7 +657,10 @@ TEST_F(AddressFormDataImporterTest,
                            FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -720,7 +707,10 @@ TEST_F(
                            FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form, GeoIpCountryCode("MX"));
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -762,7 +752,10 @@ TEST_F(AddressFormDataImporterTest,
                            FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -901,7 +894,10 @@ TEST_F(AddressFormDataImporterTest, ImportStructuredNameAddressProfile) {
                           FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -919,7 +915,8 @@ TEST_F(AddressFormDataImporterTest, ImportStructuredNameAddressProfile) {
 TEST_F(AddressFormDataImporterTest, ImportAddressProfiles) {
   std::unique_ptr<FormStructure> form_structure =
       ConstructDefaultProfileFormStructure();
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 TEST_F(AddressFormDataImporterTest, ImportSecondAddressProfiles) {
@@ -955,8 +952,11 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_DependentLocality) {
 TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_DontAllowPrompt) {
   std::unique_ptr<FormStructure> form_structure =
       ConstructDefaultProfileFormStructure();
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure,
-                         /*allow_save_prompts=*/false);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_FALSE(ProcessExtractedAddressProfiles(extracted_profiles,
+                                               /*allow_prompt=*/false));
   VerifyExpectationForExtractedAddressProfiles({});
 }
 
@@ -968,7 +968,8 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfileFromUnifiedSection) {
   form_structure->field(4)->set_section(
       Section::FromAutocomplete({.section = "another_section"}));
 
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_BadEmail) {
@@ -981,7 +982,7 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_BadEmail) {
   form_structure->field(2)->set_value(u"bogus");
 
   // Verify that there was no import.
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that a 'confirm email' field does not block profile import.
@@ -999,7 +1000,8 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_TwoEmails) {
            {ADDRESS_HOME_STATE, kDefaultState},
            {ADDRESS_HOME_ZIP, kDefaultZip}});
 
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 // Tests two email fields containing different values blocks profile import.
@@ -1017,7 +1019,7 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_TwoDifferentEmails) {
            {ADDRESS_HOME_STATE, kDefaultState},
            {ADDRESS_HOME_ZIP, kDefaultZip}});
 
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that multiple phone numbers do not block profile extraction and the
@@ -1041,7 +1043,8 @@ TEST_F(AddressFormDataImporterTest,
            {ADDRESS_HOME_STATE, kDefaultState},
            {ADDRESS_HOME_ZIP, kDefaultZip}});
 
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 // Tests that multiple phone numbers do not block profile import and the first
@@ -1103,7 +1106,7 @@ TEST_F(AddressFormDataImporterTest,
            {NAME_LAST, kDefaultLastName},
            {CREDIT_CARD_NUMBER, kDefaultCreditCardNumber}});
 
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
   // Also verify that there was no import of a credit card.
   ASSERT_EQ(0U, payments_data_manager().GetCreditCards().size());
 }
@@ -1201,7 +1204,8 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_UnfocusableFields) {
       ConstructDefaultProfileFormStructure();
   // Set the Address line field as unfocusable.
   form_structure->field(4)->set_is_focusable(false);
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_MultilineAddress) {
@@ -1266,7 +1270,8 @@ TEST_F(AddressFormDataImporterTest,
 
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form_data);
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_MissingInfoInOld) {
@@ -1335,12 +1340,16 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_MissingInfoInNew) {
   ExtractAddressProfilesAndVerifyExpectation(*superset_form_structure,
                                              {superset_profile});
 
-  // Than extract the subset profile and verify that the stored profile is still
+  // Then extract the subset profile and verify that the stored profile is still
   // the superset.
   std::unique_ptr<FormStructure> subset_form_structure =
       ConstructFormStructureFromTypeValuePairs(subset_type_value_pairs);
-  ExtractAddressProfiles(/*extraction_successful=*/true,
-                         *superset_form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*subset_form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  // The subset profile is a duplicate of the stored superset, so no UI prompt
+  // is offered.
+  EXPECT_FALSE(ProcessExtractedAddressProfiles(extracted_profiles));
   VerifyExpectationForExtractedAddressProfiles({superset_profile});
 }
 
@@ -1357,7 +1366,7 @@ TEST_F(AddressFormDataImporterTest, ImportAddressProfiles_InsufficientAddress) {
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromTypeValuePairs(type_value_pairs);
   // Verify that no profile is imported.
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that an address can be imported from an Indian address form without
@@ -1443,7 +1452,7 @@ TEST_F(AddressFormDataImporterTest,
       AutofillType(ADDRESS_HOME_DEPENDENT_LOCALITY_AND_LANDMARK),
       AutofillPredictionSource::kHeuristics);
   // Verify that no profile is imported.
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that a profile is created for countries with composed names.
@@ -1467,7 +1476,10 @@ TEST_F(AddressFormDataImporterTest,
                            FormControlType::kInputText)});
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   AutofillProfile expected(i18n_model_definition::kLegacyHierarchyCountryCode);
   test::SetProfileInfo(&expected,
@@ -1493,8 +1505,9 @@ TEST_F(AddressFormDataImporterTest,
       GetDefaultProfileTypeValuePairsWithOverriddenCountry(
           "Myanmar");  // Missing the [Burma] part
   SetValueForType(form_structure_pairs, PHONE_HOME_WHOLE_NUMBER, kDefaultPhone);
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(
-      *ConstructFormStructureFromTypeValuePairs(form_structure_pairs));
+  ExtractAddressProfilesAndVerifyExpectation(
+      *ConstructFormStructureFromTypeValuePairs(form_structure_pairs),
+      {ConstructDefaultProfile()});
 }
 
 // Tests a 2-page multi-step extraction.
@@ -1504,7 +1517,8 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport) {
   ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 
   form_structure = ConstructSplitDefaultProfileFormStructure(/*part=*/2);
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 // Tests that when multi-step complements are enabled, complete profiles those
@@ -1517,8 +1531,8 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport_Complement) {
   SetValueForType(type_value_pairs, EMAIL_ADDRESS, "");
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromTypeValuePairs(type_value_pairs);
-  // Using `ExtractAddressProfileAndVerifyExtractionOfDefaultProfile()` doesn't
-  // suffice, as the multi-step complement candidate is only added in the
+  // Using `ExtractAddressProfilesAndVerifyExpectation()` doesn't suffice, as
+  // the multi-step complement candidate is only added in the
   // "ProcessAddressCandidates" step.
   ExtractFormDataAndProcessAddressCandidates(*form_structure);
   VerifyExpectationForExtractedAddressProfiles(
@@ -1528,7 +1542,8 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport_Complement) {
   // this information cannot be associated to a profile. The resulting profile
   // is the default one.
   form_structure = ConstructDefaultEmailFormStructure();
-  ExtractAddressProfileAndVerifyExtractionOfDefaultProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure,
+                                             {ConstructDefaultProfile()});
 }
 
 // Tests that when an imported profile is modified through external means (e.g.
@@ -1547,15 +1562,17 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport_Complement_ExternalUpdate) {
 
   // Update the profile's ZIP through external means.
   AutofillProfile profile = *address_data_manager().GetProfiles()[0];
-  profile.SetInfoWithVerificationStatus(ADDRESS_HOME_ZIP, u"12345", kLocale,
-                                        VerificationStatus::kObserved);
+  profile.SetInfoWithVerificationStatus(
+      ADDRESS_HOME_ZIP, u"12345", base::i18n::GetKnownLanguageTag("en-US"),
+      VerificationStatus::kObserved);
   address_data_manager().UpdateProfile(profile);
 
   // Expect that the updated profile is complemented with an email address.
   form_structure = ConstructDefaultEmailFormStructure();
   AutofillProfile expected_profile = ConstructDefaultProfile();
   expected_profile.SetInfoWithVerificationStatus(
-      ADDRESS_HOME_ZIP, u"12345", kLocale, VerificationStatus::kObserved);
+      ADDRESS_HOME_ZIP, u"12345", base::i18n::GetKnownLanguageTag("en-US"),
+      VerificationStatus::kObserved);
   ExtractAddressProfilesAndVerifyExpectation(*form_structure,
                                              {expected_profile});
 }
@@ -1580,22 +1597,21 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport_Complement_ExternalRemove) {
 
   // Expect that the removed profile cannot be updated with an email address.
   form_structure = ConstructDefaultEmailFormStructure();
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that multi-step candidate profiles from different origins are not
 // merged.
 TEST_F(AddressFormDataImporterTest, MultiStepImport_DifferentOrigin) {
-  FormData form = ConstructSplitDefaultFormData(/*part=*/1);
-  form.set_url(GURL("https://www.foo.com"));
+  FormData form =
+      ConstructSplitDefaultFormData(/*part=*/1, "https://www.foo.com");
   std::unique_ptr<FormStructure> form_structure =
       ConstructFormStructureFromFormData(form);
   ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 
-  form = ConstructSplitDefaultFormData(/*part=*/2);
-  form.set_url(GURL("https://wwww.bar.com"));
+  form = ConstructSplitDefaultFormData(/*part=*/2, "https://www.bar.com");
   form_structure = ConstructFormStructureFromFormData(form);
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 // Tests that multi-step candidates profiles are invalidated after some TTL.
@@ -1607,7 +1623,7 @@ TEST_F(AddressFormDataImporterTest, MultiStepImport_TTL) {
   task_environment().FastForwardBy(kMultiStepImportTTL + base::Minutes(1));
 
   form_structure = ConstructSplitDefaultProfileFormStructure(/*part=*/2);
-  ImportAddressProfileAndVerifyImportOfNoProfile(*form_structure);
+  ExtractAddressProfilesAndVerifyExpectation(*form_structure, {});
 }
 
 TEST_F(AddressFormDataImporterTest, ExtractGUIDsOfProfilesWithoutManualEdits) {
@@ -1666,7 +1682,10 @@ TEST_F(AddressFormDataImporterTest,
   test_api(*form_structure->field(4)).set_initial_value(u"California");
   test_api(*form_structure->field(6)).set_initial_value(u"United States");
 
-  ExtractAddressProfiles(/*extraction_successful=*/true, *form_structure);
+  std::vector<AddressFormDataImporter::ExtractedAddressProfile>
+      extracted_profiles = ExtractAddressProfiles(*form_structure);
+  ASSERT_THAT(extracted_profiles, Not(IsEmpty()));
+  EXPECT_TRUE(ProcessExtractedAddressProfiles(extracted_profiles));
 
   const std::vector<const AutofillProfile*>& results =
       address_data_manager().GetProfiles();
@@ -1775,9 +1794,7 @@ TEST_F(AddressFormDataImporterTest,
       AutofillClient::AutofillPolicyDataCategory::kContactInfo,
       /*blocked=*/true);
 
-  EXPECT_TRUE(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(*form_structure)
-                  .empty());
+  EXPECT_THAT(ExtractAddressProfiles(*form_structure), IsEmpty());
 }
 
 // Tests that the country source of the profile's country is set correctly for
@@ -1793,10 +1810,8 @@ TEST_F(AddressFormDataImporterTest,
   {
     base::HistogramTester tester;
     const std::vector<AddressFormDataImporter::ExtractedAddressProfile>
-        profiles = test_api(GetAddressFormDataImporter())
-                       .ExtractAddressProfiles(
-                           *ConstructFormStructureFromTypeValuePairs(
-                               form_structure_pairs));
+        profiles = ExtractAddressProfiles(
+            *ConstructFormStructureFromTypeValuePairs(form_structure_pairs));
 
     ASSERT_EQ(profiles.size(), 1UL);
     EXPECT_EQ(profiles[0].import_metadata.country_source,
@@ -1822,10 +1837,8 @@ TEST_F(AddressFormDataImporterTest,
   {
     base::HistogramTester tester;
     const std::vector<AddressFormDataImporter::ExtractedAddressProfile>
-        profiles = test_api(GetAddressFormDataImporter())
-                       .ExtractAddressProfiles(
-                           *ConstructFormStructureFromTypeValuePairs(
-                               form_structure_pairs));
+        profiles = ExtractAddressProfiles(
+            *ConstructFormStructureFromTypeValuePairs(form_structure_pairs));
 
     ASSERT_EQ(profiles.size(), 1UL);
     EXPECT_EQ(profiles[0].import_metadata.country_source,
@@ -1853,10 +1866,8 @@ TEST_F(AddressFormDataImporterTest,
   {
     base::HistogramTester tester;
     const std::vector<AddressFormDataImporter::ExtractedAddressProfile>
-        profiles = test_api(GetAddressFormDataImporter())
-                       .ExtractAddressProfiles(
-                           *ConstructFormStructureFromTypeValuePairs(
-                               form_structure_pairs));
+        profiles = ExtractAddressProfiles(
+            *ConstructFormStructureFromTypeValuePairs(form_structure_pairs));
 
     ASSERT_EQ(profiles.size(), 1UL);
     EXPECT_EQ(profiles[0].import_metadata.country_source,
@@ -1876,9 +1887,8 @@ TEST_F(AddressFormDataImporterTest,
   address_data_manager().SetDefaultCountryCode(AddressCountryCode(""));
 
   const std::vector<AddressFormDataImporter::ExtractedAddressProfile> profiles =
-      test_api(GetAddressFormDataImporter())
-          .ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(
-              GetDefaultProfileTypeValuePairsWithOverriddenCountry("")));
+      ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(
+          GetDefaultProfileTypeValuePairsWithOverriddenCountry("")));
   EXPECT_TRUE(profiles.empty());
 }
 
@@ -1899,11 +1909,10 @@ TEST_F(AddressFormDataImporterTest,
     base::HistogramTester tester;
     TypeValuePairs pairs =
         GetDefaultProfileTypeValuePairsWithOverriddenCountry("MX");
-    ASSERT_EQ(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(
-                      *ConstructFormStructureFromTypeValuePairs(pairs))
-                  .size(),
-              1u);
+    ASSERT_EQ(
+        ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(pairs))
+            .size(),
+        1u);
     tester.ExpectUniqueSample(kPhoneHistogram, true, 1);
     tester.ExpectUniqueSample(kVariationsHistogram, false, 1);
   }
@@ -1915,11 +1924,10 @@ TEST_F(AddressFormDataImporterTest,
     TypeValuePairs pairs =
         GetDefaultProfileTypeValuePairsWithOverriddenCountry("DE");
     SetValueForType(pairs, PHONE_HOME_WHOLE_NUMBER, kDefaultPhoneMexico);
-    ASSERT_EQ(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(
-                      *ConstructFormStructureFromTypeValuePairs(pairs))
-                  .size(),
-              1u);
+    ASSERT_EQ(
+        ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(pairs))
+            .size(),
+        1u);
     tester.ExpectUniqueSample(kPhoneHistogram, false, 1);
     tester.ExpectUniqueSample(kVariationsHistogram, true, 1);
   }
@@ -1944,11 +1952,10 @@ TEST_F(AddressFormDataImporterTest,
     TypeValuePairs pairs =
         GetDefaultProfileTypeValuePairsWithOverriddenCountry("DE");
     SetValueForType(pairs, PHONE_HOME_WHOLE_NUMBER, "01578 7912345");
-    ASSERT_EQ(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(
-                      *ConstructFormStructureFromTypeValuePairs(pairs))
-                  .size(),
-              1u);
+    ASSERT_EQ(
+        ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(pairs))
+            .size(),
+        1u);
     tester.ExpectTotalCount(kPhoneHistogram, 0);
     tester.ExpectTotalCount(kVariationsHistogram, 0);
   }
@@ -1959,11 +1966,10 @@ TEST_F(AddressFormDataImporterTest,
     TypeValuePairs pairs =
         GetDefaultProfileTypeValuePairsWithOverriddenCountry("");
     SetValueForType(pairs, PHONE_HOME_WHOLE_NUMBER, kDefaultPhoneMexico);
-    ASSERT_EQ(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(
-                      *ConstructFormStructureFromTypeValuePairs(pairs))
-                  .size(),
-              1u);
+    ASSERT_EQ(
+        ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(pairs))
+            .size(),
+        1u);
     tester.ExpectTotalCount(kPhoneHistogram, 0);
     tester.ExpectTotalCount(kVariationsHistogram, 0);
   }
@@ -1974,11 +1980,10 @@ TEST_F(AddressFormDataImporterTest,
     base::HistogramTester tester;
     TypeValuePairs pairs =
         GetDefaultProfileTypeValuePairsWithOverriddenCountry("DE");
-    ASSERT_EQ(test_api(GetAddressFormDataImporter())
-                  .ExtractAddressProfiles(
-                      *ConstructFormStructureFromTypeValuePairs(pairs))
-                  .size(),
-              1u);
+    ASSERT_EQ(
+        ExtractAddressProfiles(*ConstructFormStructureFromTypeValuePairs(pairs))
+            .size(),
+        1u);
     tester.ExpectTotalCount(kPhoneHistogram, 0);
     tester.ExpectTotalCount(kVariationsHistogram, 0);
   }

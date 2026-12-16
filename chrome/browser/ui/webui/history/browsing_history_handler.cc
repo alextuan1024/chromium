@@ -8,6 +8,7 @@
 
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 
 #include "base/check_deref.h"
@@ -17,6 +18,8 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/icubridge/date_time_formatter.h"
+#include "base/i18n/icubridge/icu_bridge.h"
 #include "base/i18n/rtl.h"
 #include "base/i18n/time_formatting.h"
 #include "base/metrics/histogram_functions.h"
@@ -29,10 +32,10 @@
 #include "base/time/default_clock.h"
 #include "base/time/time.h"
 #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/critical_actions/critical_action_factory.h"
 #include "chrome/browser/critical_actions/critical_action_ui_utils.h"
-#include "chrome/browser/critical_actions/glic_linkout_handler.h"
 #include "chrome/browser/favicon/large_icon_service_factory.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/history/history_utils.h"
@@ -45,29 +48,30 @@
 #include "chrome/browser/sync/device_info_sync_service_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/profiles/profile_view_utils.h"
+#include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/url_identity.h"
 #include "chrome/browser/ui/webui/favicon_source.h"
 #include "chrome/browser/ui/webui/history/history_identity_state_watcher.h"
 #include "chrome/common/buildflags.h"
 #include "chrome/common/chrome_features.h"
-#include "chrome/common/glic_enums.mojom.h"
 #include "chrome/common/pref_names.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/browser/bookmark_utils.h"
 #include "components/critical_actions/core/browser/critical_action_service.h"
 #include "components/critical_actions/core/browser/critical_action_types.h"
-#include "components/critical_actions/core/browser/features.h"
 #include "components/favicon/core/fallback_url_util.h"
 #include "components/favicon/core/large_icon_service.h"
 #include "components/favicon_base/favicon_url_parser.h"
 #include "components/history/core/browser/features.h"
 #include "components/history/core/browser/time_period_filter_utils.h"
+#include "components/history/core/browser/url_row.h"
 #include "components/history_clusters/core/config.h"
 #include "components/history_clusters/core/features.h"
 #include "components/history_clusters/core/history_clusters_prefs.h"
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/prefs/pref_service.h"
 #include "components/query_parser/snippet.h"
+#include "components/signin/core/browser/account_list_utils.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "components/signin/public/base/signin_pref_names.h"
 #include "components/signin/public/base/signin_prefs.h"
@@ -103,12 +107,18 @@
 #include "chrome/browser/ui/hats/hats_service.h"
 #include "chrome/browser/ui/hats/hats_service_factory.h"
 #include "chrome/browser/ui/hats/survey_config.h"
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
 #include "chrome/browser/ui/webui/signin/signin_utils.h"
-#include "chrome/browser/ui/webui/top_chrome/top_chrome_web_ui_controller.h"  // nogncheck
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/jni_android.h"
+#include "chrome/browser/password_manager/android/password_manager_launcher_android.h"
+#include "chrome/browser/signin/android/signin_bridge.h"
+#include "chrome/browser/signin/android/signin_bridge_factory.h"
+#include "components/password_manager/content/common/web_ui_constants.h"  // nogncheck
+#include "components/password_manager/core/browser/manage_passwords_referrer.h"  // nogncheck
+#include "content/public/common/url_constants.h"
 #include "ui/android/window_android.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
@@ -137,59 +147,28 @@ history::mojom::AccountInfoPtr CreateAccountInfoDataMojo(
 }
 #endif
 
-// LINT.IfChange(OpenConversationSourceToHistogramSuffix)
-std::string_view OpenConversationSourceToHistogramSuffix(
+critical_actions::OpenConversationSource OpenConversationSourceFromMojom(
     history::mojom::OpenConversationSource source) {
   switch (source) {
     case history::mojom::OpenConversationSource::kEntryMenu:
-      return "EntryMenu";
+      return critical_actions::OpenConversationSource::kEntryMenu;
     case history::mojom::OpenConversationSource::kCriticalActionRow:
-      return "CriticalActionRow";
-  }
-  NOTREACHED();
-}
-// LINT.ThenChange(//tools/metrics/histograms/metadata/critical_actions/histograms.xml:OpenConversationSource)
-
-// Returns the Glic invocation source to open a conversation with for a request
-// from `source`. `GlicLinkoutHandler` derives from it whether the conversation
-// is opened at the entry's anchored turn: only
-// `kHistoryPageCriticalActionChatLinkout` targets the turn, while the entry
-// menu's visit-level `kHistoryPageChatLinkout` opens the conversation at its
-// default position.
-glic::mojom::InvocationSource GetGlicInvocationSource(
-    history::mojom::OpenConversationSource source) {
-  switch (source) {
-    case history::mojom::OpenConversationSource::kEntryMenu:
-      return glic::mojom::InvocationSource::kHistoryPageChatLinkout;
-    case history::mojom::OpenConversationSource::kCriticalActionRow:
-      // `kCriticalActionRow` is meant for a per-row entry point that is only
-      // offered when action-level chat linkouts are enabled, but the renderer
-      // is not trusted to enforce that. When the flag is off, fall back to the
-      // entry-menu behavior: still open the conversation (like "Go to Gemini
-      // chat", which is also only gated in the UI), but without targeting the
-      // anchored turn and without the new invocation source, so neither leaks
-      // out from behind the flag.
-      if (!critical_actions::features::IsActionLevelChatLinkoutsEnabled()) {
-        return glic::mojom::InvocationSource::kHistoryPageChatLinkout;
-      }
-      return glic::mojom::InvocationSource::
-          kHistoryPageCriticalActionChatLinkout;
+      return critical_actions::OpenConversationSource::kCriticalActionRow;
   }
   NOTREACHED();
 }
 
-void RecordOpenConversationResult(
-    history::mojom::OpenConversationSource source,
+history::mojom::OpenConversationResult OpenConversationResultToMojom(
     critical_actions::OpenConversationResult result) {
-  base::UmaHistogramEnumeration(
-      base::StrCat({"CriticalActions.OpenConversationResult.",
-                    OpenConversationSourceToHistogramSuffix(source)}),
-      result);
-}
-
-void RecordOpenConversationHasAnchor(bool has_anchor) {
-  base::UmaHistogramBoolean(
-      "CriticalActions.OpenConversation.HasConversationAnchor", has_anchor);
+  switch (result) {
+    case critical_actions::OpenConversationResult::kSuccess:
+      return history::mojom::OpenConversationResult::kSuccess;
+    case critical_actions::OpenConversationResult::kErrorInvalidActionEntry:
+      return history::mojom::OpenConversationResult::kErrorInvalidActionEntry;
+    case critical_actions::OpenConversationResult::kErrorInternal:
+      return history::mojom::OpenConversationResult::kErrorInternal;
+  }
+  NOTREACHED();
 }
 
 // Identifiers for the type of device from which a history entry originated.
@@ -206,7 +185,9 @@ void GetDeviceNameAndType(const syncer::DeviceInfoTracker* tracker,
   // DeviceInfoTracker must be syncing in order for remote history entries to
   // be available.
   CHECK(tracker, base::NotFatalUntil::M162);
-  CHECK(tracker->IsSyncing(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/588706732): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(tracker->IsSyncing());
 
   const syncer::DeviceInfo* device_info =
       tracker->GetChromeDeviceInfo(client_id);
@@ -320,6 +301,33 @@ history::mojom::FilteringBehavior FilteringBehaviorToMojom(
   }
 }
 
+// Extracts the year from `time` in the local time zone.
+int LocalYear(base::Time time) {
+  base::Time::Exploded exploded;
+  time.LocalExplode(&exploded);
+  return exploded.year;
+}
+
+// Extracts the weekday from `time` in the local time zone.
+std::u16string TimeFormatWeekday(base::Time time) {
+  return base::i18n::IcuBridge::GetInstance().date_time_formatter().Format(
+      time, base::i18n::datetime_options::E::Long());
+}
+
+// Formats the date with the full month name but without the year,
+// e.g. "November 8".
+std::u16string TimeFormatDateWithoutYear(base::Time time) {
+  return base::i18n::IcuBridge::GetInstance().date_time_formatter().Format(
+      time, base::i18n::datetime_options::MD::Long());
+}
+
+// Formats the date with the full month name and the year,
+// e.g. "January 15, 2025".
+std::u16string TimeFormatDateWithYear(base::Time time) {
+  return base::i18n::IcuBridge::GetInstance().date_time_formatter().Format(
+      time, base::i18n::datetime_options::YMD::Long());
+}
+
 // Converts `entry` to a history::mojom::QueryResult to be owned by the caller.
 history::mojom::HistoryEntryPtr HistoryEntryToMojom(
     const BrowsingHistoryService::HistoryEntry& entry,
@@ -385,14 +393,27 @@ history::mojom::HistoryEntryPtr HistoryEntryToMojom(
   if (entry.is_search_result) {
     snippet_string = entry.snippet;
   } else {
+    const base::Time now = clock->Now();
+    const bool is_refresh_enabled = features::IsHistoryPageRefreshEnabled();
+
     std::u16string date_str =
-        ui::TimeFormat::RelativeDate(entry.time, clock->Now().LocalMidnight());
-    if (date_str.empty()) {
-      date_str = base::TimeFormatFriendlyDate(entry.time);
+        ui::TimeFormat::RelativeDate(entry.time, now.LocalMidnight());
+    if (is_refresh_enabled) {
+      if (date_str.empty()) {
+        date_str = l10n_util::GetStringFUTF16(
+            IDS_HISTORY_WEEKDAY_WITH_DATE, TimeFormatWeekday(entry.time),
+            LocalYear(entry.time) == LocalYear(now)
+                ? TimeFormatDateWithoutYear(entry.time)
+                : TimeFormatDateWithYear(entry.time));
+      }
     } else {
-      date_str = l10n_util::GetStringFUTF16(
-          IDS_HISTORY_DATE_WITH_RELATIVE_TIME, date_str,
-          base::TimeFormatFriendlyDate(entry.time));
+      if (date_str.empty()) {
+        date_str = base::TimeFormatFriendlyDate(entry.time);
+      } else {
+        date_str = l10n_util::GetStringFUTF16(
+            IDS_HISTORY_DATE_WITH_RELATIVE_TIME, date_str,
+            base::TimeFormatFriendlyDate(entry.time));
+      }
     }
     date_relative_day = date_str;
     date_time_of_day = base::TimeFormatTimeOfDay(entry.time);
@@ -441,17 +462,31 @@ history::mojom::HistoryEntryPtr HistoryEntryToMojom(
   }
 
   result_mojom->critical_actions.reserve(entry.critical_actions.size());
+  // TODO(crbug.com/595528329): Remove `visit_time` and `is_first_in_visit`
+  // once separate visits are no longer merged into one entry.
+  std::optional<history::VisitID> previous_action_visit_id;
   for (const critical_actions::CriticalActionEntry& action :
        entry.critical_actions) {
     auto action_mojom = history::mojom::CriticalAction::New();
     action_mojom->id = action.critical_action_id;
-    action_mojom->linkout_url = critical_actions::GetCriticalActionLinkoutUrl(
-        action.action_type, entry.url);
+    action_mojom->service_linkout_url =
+        critical_actions::GetCriticalActionServiceLinkoutUrl(action.action_type,
+                                                             entry.url);
     action_mojom->label = action.GetLabel();
     action_mojom->tooltip = action.GetTooltip();
     action_mojom->action_type =
         static_cast<history::mojom::CriticalActionType>(action.action_type);
     action_mojom->can_open_chat = !action.conversation_id.empty();
+    // `entry.critical_actions` lists each visit's actions next to each other,
+    // so a new visit starts whenever the visit ID changes.
+    const bool is_first_in_visit = !previous_action_visit_id.has_value() ||
+                                   *previous_action_visit_id != action.visit_id;
+    // Use the visit's time, not the action's, as the action can be logged
+    // minutes after its visit started, or after midnight, so its own timestamp
+    // wouldn't match the entry's time.
+    action_mojom->visit_time = entry.visit_times.at(action.visit_id);
+    action_mojom->is_first_in_visit = is_first_in_visit;
+    previous_action_visit_id = action.visit_id;
     result_mojom->critical_actions.push_back(std::move(action_mojom));
   }
 
@@ -499,13 +534,6 @@ BrowsingHistoryHandler::~BrowsingHistoryHandler() {
   page_handler_.reset();
 }
 
-#if !BUILDFLAG(IS_ANDROID)
-void BrowsingHistoryHandler::SetSidePanelUIEmbedder(
-    base::WeakPtr<TopChromeWebUIController::Embedder> side_panel_embedder) {
-  side_panel_embedder_ = side_panel_embedder;
-}
-#endif
-
 void BrowsingHistoryHandler::SetPage(
     mojo::PendingRemote<history::mojom::Page> pending_page) {
   page_.Bind(std::move(pending_page));
@@ -551,14 +579,6 @@ void BrowsingHistoryHandler::SetPage(
         features::kHappinessTrackingSurveysForDesktopHistoryPageControlTime
             .Get()
             .InMilliseconds());
-  }
-#endif
-}
-
-void BrowsingHistoryHandler::ShowSidePanelUI() {
-#if !BUILDFLAG(IS_ANDROID)
-  if (side_panel_embedder_) {
-    side_panel_embedder_->ShowUI();
   }
 #endif
 }
@@ -656,6 +676,10 @@ void BrowsingHistoryHandler::QueryHistoryContinuation(
   }
 }
 
+void BrowsingHistoryHandler::RetryPendingWebHistoryNow() {
+  browsing_history_service_->RetryPendingWebHistoryNow();
+}
+
 void BrowsingHistoryHandler::RemoveVisits(
     const std::vector<history::mojom::RemovalItemPtr> items,
     RemoveVisitsCallback callback) {
@@ -708,25 +732,40 @@ void BrowsingHistoryHandler::OpenClearBrowsingDataDialog() {
 
 void BrowsingHistoryHandler::TurnOnHistorySync(
     history::mojom::AccessPoint access_point) {
-#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
+#if !BUILDFLAG(IS_CHROMEOS)
+  signin_metrics::AccessPoint signin_access_point;
+  switch (access_point) {
+    case history::mojom::AccessPoint::kRecentTabs:
+      signin_access_point = signin_metrics::AccessPoint::kRecentTabs;
+      break;
+    case history::mojom::AccessPoint::kHistoryPage:
+      signin_access_point = signin_metrics::AccessPoint::kHistoryPage;
+      break;
+  }
+#if BUILDFLAG(IS_ANDROID)
+  ui::WindowAndroid* window =
+      web_contents_ ? web_contents_->GetTopLevelNativeWindow() : nullptr;
+  if (!window) {
+    DLOG(WARNING)
+        << "Cannot turn on history sync: TopLevelNativeWindow is null";
+    return;
+  }
+  if (SigninBridge* signin_bridge =
+          SigninBridgeFactory::GetForProfile(profile_)) {
+    signin_bridge->StartSigninAndHistorySyncFlow(window, profile_,
+                                                 signin_access_point);
+  }
+#else
   BrowserWindowInterface* browser =
       GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(web_contents_);
   if (browser) {
-    signin_metrics::AccessPoint signin_access_point;
-    switch (access_point) {
-      case history::mojom::AccessPoint::kRecentTabs:
-        signin_access_point = signin_metrics::AccessPoint::kRecentTabs;
-        break;
-      case history::mojom::AccessPoint::kHistoryPage:
-        signin_access_point = signin_metrics::AccessPoint::kHistoryPage;
-        break;
-    }
     signin_ui_util::SignInAndEnableHistorySync(browser, profile_,
                                                signin_access_point);
   }
+#endif
 #else
-  // This is not expected to be called on Android or ChromeOS as history sync
-  // promos are disabled on those platforms.
+  // This is not expected to be called on ChromeOS as history sync promos are
+  // disabled on that platform.
   NOTREACHED();
 #endif
 }
@@ -758,6 +797,15 @@ void BrowsingHistoryHandler::NavigateToUrl(
     mojo::ReportBadMessage("Invalid URL for NavigateToUrl.");
     return;
   }
+#if BUILDFLAG(IS_ANDROID)
+  // Password Manager has no WebUI or NativePage on Android; open its native
+  // settings UI instead of opening a tab that fails with ERR_INVALID_URL.
+  if (url.SchemeIs(content::kChromeUIScheme) &&
+      url.host() == password_manager::kChromeUIPasswordManagerHost) {
+    ShowPasswordSettings();
+    return;
+  }
+#endif
   ui::mojom::WindowOpenDisposition disposition = ui::DispositionFromClick(
       modifiers->middle_button, modifiers->alt_key, modifiers->ctrl_key,
       modifiers->meta_key, modifiers->shift_key,
@@ -767,6 +815,40 @@ void BrowsingHistoryHandler::NavigateToUrl(
                              url, disposition, ui::PAGE_TRANSITION_LINK),
                          /*navigation_handle_callback=*/{});
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void BrowsingHistoryHandler::ShowPasswordSettings() {
+  if (!web_contents_) {
+    return;
+  }
+  // TODO(crbug.com/579834304): Use a referrer for history once Password
+  // Manager has one.
+  password_manager_launcher::ShowPasswordSettings(
+      web_contents_, password_manager::ManagePasswordsReferrer::kChromeSettings,
+      /*manage_passkeys=*/false);
+}
+#endif
+
+#if !BUILDFLAG(IS_ANDROID)
+void BrowsingHistoryHandler::OpenHistoryEntry(
+    const GURL& url,
+    ui::mojom::ClickModifiersPtr modifiers) {
+  if (!url.is_valid() || url.SchemeIs(url::kJavaScriptScheme)) {
+    mojo::ReportBadMessage("Invalid URL for OpenHistoryEntry.");
+    return;
+  }
+  ui::mojom::WindowOpenDisposition disposition = ui::DispositionFromClick(
+      modifiers->middle_button, modifiers->alt_key, modifiers->ctrl_key,
+      modifiers->meta_key, modifiers->shift_key,
+      ui::mojom::WindowOpenDisposition::kCurrentTab);
+  content::WebContents* const navigated_contents =
+      web_contents_->OpenURL(content::OpenURLParams::CreateBrowserInitiated(
+                                 url, disposition, ui::PAGE_TRANSITION_LINK),
+                             /*navigation_handle_callback=*/{});
+  PickUpCujController::NotifyRevisit(PickUpCujController::EntryPoint::kHistory,
+                                     navigated_contents);
+}
+#endif
 
 history::mojom::HistoryIdentityStatePtr
 BrowsingHistoryHandler::GetHistoryIdentityStateMojo() const {
@@ -852,9 +934,10 @@ void BrowsingHistoryHandler::IncrementHistoryPageHistorySyncPromoShownCount() {
 }
 
 int BrowsingHistoryHandler::GetHistoryPageHistorySyncPromoShownCount() const {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     return profile_->GetPrefs()->GetInteger(
         prefs::kHistoryPageHistorySyncPromoShownCountPerProfile);
@@ -867,9 +950,10 @@ int BrowsingHistoryHandler::GetHistoryPageHistorySyncPromoShownCount() const {
 base::Time
 BrowsingHistoryHandler::GetHistoryPageHistorySyncPromoLastDismissedTimestamp()
     const {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     return profile_->GetPrefs()->GetTime(
         prefs::kHistoryPageHistorySyncPromoLastDismissedTimestampPerProfile);
@@ -882,9 +966,10 @@ BrowsingHistoryHandler::GetHistoryPageHistorySyncPromoLastDismissedTimestamp()
 
 bool BrowsingHistoryHandler::IsHistoryPageHistorySyncPromoShownAfterDismissal()
     const {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     return profile_->GetPrefs()->GetBoolean(
         prefs::kHistoryPageHistorySyncPromoShownAfterDismissalPerProfile);
@@ -896,9 +981,10 @@ bool BrowsingHistoryHandler::IsHistoryPageHistorySyncPromoShownAfterDismissal()
 
 void BrowsingHistoryHandler::
     SetHistoryPageHistorySyncPromoLastDismissedTimestamp(base::Time time) {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     profile_->GetPrefs()->SetTime(
         prefs::kHistoryPageHistorySyncPromoLastDismissedTimestampPerProfile,
@@ -912,9 +998,10 @@ void BrowsingHistoryHandler::
 
 void BrowsingHistoryHandler::
     IncrementHistoryPageHistorySyncPromoShownCountPref() {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     const int promo_shown_count = profile_->GetPrefs()->GetInteger(
         prefs::kHistoryPageHistorySyncPromoShownCountPerProfile);
@@ -929,9 +1016,10 @@ void BrowsingHistoryHandler::
 
 void BrowsingHistoryHandler::
     SetHistoryPageHistorySyncPromoShownAfterDismissal() {
-  const AccountInfo account = signin_ui_util::GetSingleAccountForPromos(
+  const AccountInfo account = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   if (account.GetGaiaId().empty()) {
     profile_->GetPrefs()->SetBoolean(
         prefs::kHistoryPageHistorySyncPromoShownAfterDismissalPerProfile, true);
@@ -1055,9 +1143,10 @@ void BrowsingHistoryHandler::RequestAccountInfo(
   // an empty AccountInfo without observing IdentityManager for promo updates.
   std::move(callback).Run(history::mojom::AccountInfo::New());
 #elif !BUILDFLAG(IS_CHROMEOS)
-  AccountInfo account_info = signin_ui_util::GetSingleAccountForPromos(
+  AccountInfo account_info = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
   std::move(callback).Run(CreateAccountInfoDataMojo(account_info));
 
   if (!identity_manager_observation_.IsObserving()) {
@@ -1077,9 +1166,10 @@ void BrowsingHistoryHandler::OnExtendedAccountInfoUpdated(
   // ignored.
   return;
 #elif !BUILDFLAG(IS_CHROMEOS)
-  AccountInfo account_to_display = signin_ui_util::GetSingleAccountForPromos(
+  AccountInfo account_to_display = signin::GetSingleAccountForPromos(
       &identity_manager_.get(),
-      AccountPreviewDataServiceFactory::GetForProfile(profile_));
+      AccountPreviewDataServiceFactory::GetForProfile(profile_),
+      g_browser_process->local_state());
 
   if (info.IsEmpty() || !info.IsValid() ||
       info.GetAccountId() != account_to_display.GetAccountId()) {
@@ -1097,30 +1187,10 @@ void BrowsingHistoryHandler::OpenCriticalActionConversation(
     const std::string& critical_action_id,
     history::mojom::OpenConversationSource source,
     OpenCriticalActionConversationCallback callback) {
-  if (critical_action_id.empty()) {
-    RecordOpenConversationResult(
-        source,
-        critical_actions::OpenConversationResult::kErrorInvalidActionEntry);
-    std::move(callback).Run(
-        history::mojom::OpenConversationResult::kErrorInvalidActionEntry);
-    return;
-  }
-
-  critical_actions::CriticalActionService* critical_action_service =
-      critical_actions::CriticalActionFactory::GetForProfile(profile_);
-  if (!critical_action_service) {
-    RecordOpenConversationResult(
-        source, critical_actions::OpenConversationResult::kErrorInternal);
-    std::move(callback).Run(
-        history::mojom::OpenConversationResult::kErrorInternal);
-    return;
-  }
-
-  critical_action_service->GetCriticalAction(
-      critical_action_id,
-      base::BindOnce(
-          &BrowsingHistoryHandler::OnCriticalActionRetrievedForLinkout,
-          weak_factory_.GetWeakPtr(), source, std::move(callback)));
+  critical_actions::OpenCriticalActionConversation(
+      profile_, web_contents_, critical_action_id,
+      OpenConversationSourceFromMojom(source),
+      base::BindOnce(&OpenConversationResultToMojom).Then(std::move(callback)));
 }
 
 void BrowsingHistoryHandler::GetTimePeriodOptions(
@@ -1141,41 +1211,6 @@ void BrowsingHistoryHandler::GetTimePeriodOptions(
     options_mojom.push_back(std::move(option_mojom));
   }
   std::move(callback).Run(std::move(options_mojom));
-}
-
-void BrowsingHistoryHandler::OnCriticalActionRetrievedForLinkout(
-    history::mojom::OpenConversationSource source,
-    OpenCriticalActionConversationCallback callback,
-    std::optional<critical_actions::CriticalActionEntry> entry) {
-  if (!entry) {
-    RecordOpenConversationResult(
-        source,
-        critical_actions::OpenConversationResult::kErrorInvalidActionEntry);
-    std::move(callback).Run(
-        history::mojom::OpenConversationResult::kErrorInvalidActionEntry);
-    return;
-  }
-
-  // Anchors are only stored while action-level chat linkouts are enabled, and
-  // only the per-row "Open chat" button opens the conversation at the anchored
-  // turn, so only record whether one exists for that source while the flag is
-  // on.
-  if (source == history::mojom::OpenConversationSource::kCriticalActionRow &&
-      critical_actions::features::IsActionLevelChatLinkoutsEnabled()) {
-    RecordOpenConversationHasAnchor(!entry->conversation_anchor_id.empty());
-  }
-
-  critical_actions::GlicLinkoutHandler::GetInstance()->OpenConversation(
-      web_contents_, *entry, GetGlicInvocationSource(source),
-      base::BindOnce(
-          [](history::mojom::OpenConversationSource source,
-             OpenCriticalActionConversationCallback cb,
-             critical_actions::OpenConversationResult result) {
-            RecordOpenConversationResult(source, result);
-            std::move(cb).Run(
-                static_cast<history::mojom::OpenConversationResult>(result));
-          },
-          source, std::move(callback)));
 }
 
 void BrowsingHistoryHandler::GetSyncedDevicesForFiltering(

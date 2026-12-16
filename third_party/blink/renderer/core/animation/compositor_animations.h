@@ -54,6 +54,7 @@ class Element;
 class KeyframeEffectModelBase;
 class Node;
 class PaintArtifactCompositor;
+enum class SpecificCompositingDecision : uint32_t;
 class SVGElement;
 
 // Enum indicating why we're calling StartAnimationOnCompositor.
@@ -148,6 +149,9 @@ class CORE_EXPORT CompositorAnimations {
     kUnchecked = 1 << kFailureReasonCount,
   };
 
+  static FailureReasons FromSpecificCompositingDecision(
+      SpecificCompositingDecision);
+
   static FailureReasons CheckCanStartAnimationOnCompositor(
       const Timing&,
       const Timing::NormalizedTiming&,
@@ -168,7 +172,7 @@ class CORE_EXPORT CompositorAnimations {
   static void StartAnimationOnCompositor(
       const Element&,
       int group,
-      std::optional<double> start_time,
+      std::optional<base::TimeDelta> start_time,
       std::optional<base::TimeDelta> hold_time,
       const Timing&,
       const Timing::NormalizedTiming&,
@@ -199,6 +203,12 @@ class CORE_EXPORT CompositorAnimations {
     base::TimeDelta start_delay;
   };
 
+  // Returns true if |time_in_seconds| can be converted between
+  // AnimationTimeDelta (double seconds) and base::TimeDelta / base::TimeTicks
+  // (int64_t microseconds) without quantization, so round-trip conversion
+  // preserves strict equality.
+  static bool IsSupportedTimeValue(double time_in_seconds);
+
   static bool ConvertTimingForCompositor(
       const Timing&,
       const Timing::NormalizedTiming&,
@@ -213,7 +223,7 @@ class CORE_EXPORT CompositorAnimations {
       const Timing&,
       const Timing::NormalizedTiming&,
       int group,
-      std::optional<double> start_time,
+      std::optional<base::TimeDelta> start_time,
       std::optional<base::TimeDelta> hold_time,
       const KeyframeEffectModelBase&,
       Vector<std::unique_ptr<cc::KeyframeModel>>& animations,

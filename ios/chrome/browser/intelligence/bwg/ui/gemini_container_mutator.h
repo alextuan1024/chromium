@@ -15,8 +15,14 @@
 - (void)containerKeyboardDidShowWithDuration:(NSTimeInterval)duration
                                        curve:(UIViewAnimationCurve)curve;
 
+// Called after any keyboard dismissal, regardless of which view had focus.
+- (void)keyboardDidHide;
+
 // Called when the dynamic actuation height changes.
 - (void)containerDidChangeActuationHeight:(CGFloat)height;
+
+// Called when the user asks to see the pending actuation intervention.
+- (void)containerDidRequestActuationIntervention;
 
 @end
 

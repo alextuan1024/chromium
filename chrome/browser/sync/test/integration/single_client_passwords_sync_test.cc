@@ -27,8 +27,10 @@
 #include "components/sync/base/data_type.h"
 #include "components/sync/engine/cycle/entity_change_metric_recording.h"
 #include "components/sync/nigori/cryptographer_impl.h"
+#include "components/sync/protocol/nigori_specifics.pb.h"
 #include "components/sync/service/sync_service_impl.h"
 #include "components/sync/test/fake_server_nigori_helper.h"
+#include "components/sync/test/nigori_test_utils.h"
 #include "components/sync/test/test_matchers.h"
 #include "components/version_info/version_info.h"
 #include "content/public/test/browser_test.h"
@@ -145,7 +147,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest, Sanity) {
       password_manager::FromPasswordForm(form));
   ASSERT_EQ(1, GetPasswordCount());
 
-  EXPECT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  EXPECT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
   EXPECT_EQ(1, GetPasswordCount());
 }
 
@@ -160,7 +164,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
   GetPasswordStoreInterface()->AddLogin(
       password_manager::FromPasswordForm(form));
   ASSERT_EQ(1, GetPasswordCount());
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
 
   const std::vector<sync_pb::SyncEntity> entities =
       fake_server_->GetSyncEntitiesByDataType(syncer::PASSWORDS);
@@ -190,7 +196,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
   GetPasswordStoreInterface()->AddLogin(
       password_manager::FromPasswordForm(form));
   ASSERT_EQ(1, GetPasswordCount());
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
 
   const std::vector<sync_pb::SyncEntity> entities =
       fake_server_->GetSyncEntitiesByDataType(syncer::PASSWORDS);
@@ -207,15 +215,17 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
 IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
                        ReencryptsDataWhenPassphraseIsSet) {
   ASSERT_TRUE(SetupSync());
-  ASSERT_TRUE(
-      ServerPassphraseTypeChecker(syncer::PassphraseType::kKeystorePassphrase)
-          .Wait());
+  ASSERT_TRUE(ServerPassphraseTypeChecker(
+                  GetFakeServer(), syncer::PassphraseType::kKeystorePassphrase)
+                  .Wait());
 
   PasswordForm form = CreateTestPasswordForm(0, GetStoreType());
   GetPasswordStoreInterface()->AddLogin(
       password_manager::FromPasswordForm(form));
   ASSERT_EQ(1, GetPasswordCount());
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
 
   std::string prior_encryption_key_name;
   {
@@ -234,9 +244,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
   ASSERT_FALSE(prior_encryption_key_name.empty());
 
   GetSyncService(0)->GetUserSettings()->SetEncryptionPassphrase("hunter2");
-  ASSERT_TRUE(
-      ServerPassphraseTypeChecker(syncer::PassphraseType::kCustomPassphrase)
-          .Wait());
+  ASSERT_TRUE(ServerPassphraseTypeChecker(
+                  GetFakeServer(), syncer::PassphraseType::kCustomPassphrase)
+                  .Wait());
   ASSERT_TRUE(CommittedAllNudgedChangesChecker(GetSyncService(0)).Wait());
 
   const std::vector<sync_pb::SyncEntity> entities =
@@ -528,14 +538,18 @@ IN_PROC_BROWSER_TEST_F(SingleClientPasswordsWithAccountStorageSyncTest,
   passwords_helper::GetProfilePasswordStoreInterface(0)->AddLogin(
       password_manager::FromPasswordForm(form0));
   ASSERT_TRUE(SetupSyncWithMode(SetupSyncMode::kSyncTheFeature));
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
   std::vector<sync_pb::SyncEntity> server_passwords =
       GetFakeServer()->GetSyncEntitiesByDataType(syncer::PASSWORDS);
   ASSERT_EQ(1ul, server_passwords.size());
   sync_pb::SyncEntity entity0 = server_passwords[0];
   passwords_helper::GetProfilePasswordStoreInterface(0)->AddLogin(
       password_manager::FromPasswordForm(form1));
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 2).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 2)
+          .Wait());
   server_passwords =
       GetFakeServer()->GetSyncEntitiesByDataType(syncer::PASSWORDS);
   ASSERT_EQ(2ul, server_passwords.size());
@@ -573,7 +587,7 @@ IN_PROC_BROWSER_TEST_F(SingleClientPasswordsWithAccountStorageSyncTest,
 
   // `form1` was updated on the server.
   EXPECT_TRUE(ServerPasswordsEqualityChecker(
-                  {form1},
+                  GetFakeServer(), {form1},
                   base::Base64Encode(GetFakeServer()->GetKeystoreKeys().back()),
                   syncer::KeyDerivationParams::CreateForPbkdf2())
                   .Wait());
@@ -648,14 +662,18 @@ IN_PROC_BROWSER_TEST_F(SingleClientPasswordsWithAccountStorageSyncTest,
       PasswordFormsChecker(0, {form1, form2},
                            password_manager::PasswordForm::Store::kProfileStore)
           .Wait());
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 0).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 0)
+          .Wait());
 
   GetSyncService(0)->TriggerLocalDataMigration({syncer::PASSWORDS});
 
   ASSERT_TRUE(PasswordFormsChecker(
                   0, {}, password_manager::PasswordForm::Store::kProfileStore)
                   .Wait());
-  EXPECT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 2).Wait());
+  EXPECT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 2)
+          .Wait());
 
   EXPECT_THAT(
       fake_server_->GetSyncEntitiesByDataType(syncer::PASSWORDS),
@@ -707,7 +725,9 @@ IN_PROC_BROWSER_TEST_F(SingleClientPasswordsWithAccountStorageSyncTest,
       PasswordFormsChecker(0, {form1, form2},
                            password_manager::PasswordForm::Store::kProfileStore)
           .Wait());
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 0).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 0)
+          .Wait());
 
   GetSyncService(0)->TriggerLocalDataMigrationForItems(
       {{syncer::PASSWORDS, {PasswordFormUniqueKey(form1)}}});
@@ -716,7 +736,9 @@ IN_PROC_BROWSER_TEST_F(SingleClientPasswordsWithAccountStorageSyncTest,
       PasswordFormsChecker(0, {form2},
                            password_manager::PasswordForm::Store::kProfileStore)
           .Wait());
-  EXPECT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 1).Wait());
+  EXPECT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 1)
+          .Wait());
 
   EXPECT_THAT(fake_server_->GetSyncEntitiesByDataType(syncer::PASSWORDS),
               ElementsAre(HasPasswordValue(fake_server_.get(), "password1")));
@@ -771,7 +793,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
   // server).
   GetPasswordStoreInterface()->AddLogin(password_manager::FromPasswordForm(
       CreateTestPasswordForm(2, GetStoreType())));
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 2).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 2)
+          .Wait());
 
   // Check that the password was updated and the commit preserved the data for
   // an unsupported field.
@@ -840,7 +864,9 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
   // server).
   GetPasswordStoreInterface()->AddLogin(password_manager::FromPasswordForm(
       CreateTestPasswordForm(2, GetStoreType())));
-  ASSERT_TRUE(ServerCountMatchStatusChecker(syncer::PASSWORDS, 2).Wait());
+  ASSERT_TRUE(
+      ServerCountMatchStatusChecker(GetFakeServer(), syncer::PASSWORDS, 2)
+          .Wait());
 
   // Check that the password note was updated and the commit preserved the data
   // for an unsupported field.
@@ -925,8 +951,120 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
                   Field(&PasswordForm::notes,
                         Contains(Field(&password_manager::PasswordNote::value,
                                        u"some important note")))))));
-  histogram_tester.ExpectUniqueSample("Sync.PasswordNotesStateInUpdate",
-                                      /*kSetOnlyInBackup*/ 2, 1);
+  histogram_tester.ExpectUniqueSample("Sync.PasswordNotesStateInUpdate2",
+                                      /*kSetOnlyInBackupNonEmpty*/ 6, 1);
+}
+
+IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest,
+                       ClientIgnoresNotesBackupEncryptedWithDifferentKey) {
+  ASSERT_TRUE(SetupSync());
+  ASSERT_TRUE(ServerPassphraseTypeChecker(
+                  GetFakeServer(), syncer::PassphraseType::kKeystorePassphrase)
+                  .Wait());
+
+  // Switch to a custom passphrase so both the prior keystore key and the new
+  // custom passphrase key exist in the client's key bag.
+  const std::string kCustomPassphrase = "custom_passphrase";
+  GetSyncService(0)->GetUserSettings()->SetEncryptionPassphrase(
+      kCustomPassphrase);
+  ASSERT_TRUE(ServerPassphraseTypeChecker(
+                  GetFakeServer(), syncer::PassphraseType::kCustomPassphrase)
+                  .Wait());
+  ASSERT_TRUE(CommittedAllNudgedChangesChecker(GetSyncService(0)).Wait());
+
+  sync_pb::NigoriSpecifics nigori;
+  ASSERT_TRUE(fake_server::GetServerNigori(GetFakeServer(), &nigori));
+  const syncer::KeyDerivationParams custom_key_derivation_params =
+      syncer::InitCustomPassphraseKeyDerivationParamsFromNigori(nigori);
+  std::unique_ptr<syncer::CryptographerImpl> custom_cryptographer =
+      syncer::CryptographerImpl::FromSingleKeyForTesting(
+          kCustomPassphrase, custom_key_derivation_params);
+
+  // Encrypt a non-empty notes backup blob under the custom passphrase key.
+  sync_pb::PasswordSpecificsData_Notes backup_notes;
+  backup_notes.add_note()->set_value("custom_passphrase_note");
+  sync_pb::EncryptedData custom_encrypted_notes_backup;
+  ASSERT_TRUE(custom_cryptographer->Encrypt(backup_notes,
+                                            &custom_encrypted_notes_backup));
+
+  // Inject entity 1: `encrypted` uses the keystore key (without `notes`), while
+  // `encrypted_notes_backup` uses the custom passphrase key.
+  sync_pb::PasswordSpecificsData mismatched_key_data;
+  mismatched_key_data.set_origin("https://mismatched-key.example/");
+  mismatched_key_data.set_signon_realm("https://mismatched-key.example/");
+  mismatched_key_data.set_username_value("user1");
+  mismatched_key_data.set_password_value("pass1");
+  passwords_helper::InjectKeystoreEncryptedServerPassword(mismatched_key_data,
+                                                          GetFakeServer());
+  {
+    std::vector<sync_pb::SyncEntity> server_passwords =
+        GetFakeServer()->GetSyncEntitiesByDataType(syncer::PASSWORDS);
+    ASSERT_EQ(1ul, server_passwords.size());
+    sync_pb::EntitySpecifics specifics = server_passwords[0].specifics();
+    ASSERT_NE(specifics.password().encrypted().key_name(),
+              custom_encrypted_notes_backup.key_name());
+    *specifics.mutable_password()->mutable_encrypted_notes_backup() =
+        custom_encrypted_notes_backup;
+    ASSERT_TRUE(GetFakeServer()->ModifyEntitySpecifics(
+        server_passwords[0].id_string(), specifics));
+  }
+
+  // Inject entity 2: both blobs use the custom passphrase key, with `notes`
+  // omitted from `encrypted`.
+  sync_pb::PasswordSpecificsData same_key_data;
+  same_key_data.set_origin("https://same-key.example/");
+  same_key_data.set_signon_realm("https://same-key.example/");
+  same_key_data.set_username_value("user2");
+  same_key_data.set_password_value("pass2");
+  passwords_helper::InjectEncryptedServerPassword(
+      same_key_data, kCustomPassphrase, custom_key_derivation_params,
+      GetFakeServer());
+  {
+    std::vector<sync_pb::SyncEntity> server_passwords =
+        GetFakeServer()->GetSyncEntitiesByDataType(syncer::PASSWORDS);
+    ASSERT_EQ(2ul, server_passwords.size());
+    bool updated = false;
+    for (const sync_pb::SyncEntity& entity : server_passwords) {
+      if (entity.specifics().password().encrypted().key_name() ==
+          custom_encrypted_notes_backup.key_name()) {
+        sync_pb::EntitySpecifics specifics = entity.specifics();
+        *specifics.mutable_password()->mutable_encrypted_notes_backup() =
+            custom_encrypted_notes_backup;
+        ASSERT_TRUE(GetFakeServer()->ModifyEntitySpecifics(entity.id_string(),
+                                                           specifics));
+        updated = true;
+      }
+    }
+    ASSERT_TRUE(updated);
+  }
+
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(GetClient(0)->TriggerRefreshAndWait({syncer::PASSWORDS}));
+
+  // Entity 1 must sync its password without adopting the mismatched-key backup;
+  // entity 2 uses the same key for both blobs and still adopts the backup note.
+  EXPECT_THAT(
+      passwords_helper::GetAllLogins(GetPasswordStoreInterface()),
+      UnorderedElementsAre(
+          Pointee(AllOf(Field(&PasswordForm::signon_realm,
+                              "https://mismatched-key.example/"),
+                        Field(&PasswordForm::username_value, u"user1"),
+                        Field(&PasswordForm::password_value,
+                              Property(&PasswordString::value, u"pass1")),
+                        Field(&PasswordForm::notes, IsEmpty()))),
+          Pointee(AllOf(
+              Field(&PasswordForm::signon_realm, "https://same-key.example/"),
+              Field(&PasswordForm::username_value, u"user2"),
+              Field(&PasswordForm::password_value,
+                    Property(&PasswordString::value, u"pass2")),
+              Field(&PasswordForm::notes,
+                    Contains(Field(&password_manager::PasswordNote::value,
+                                   u"custom_passphrase_note")))))));
+
+  histogram_tester.ExpectBucketCount("Sync.PasswordNotesStateInUpdate2",
+                                     /*kSetOnlyInBackupNonEmpty*/ 6, 1);
+  histogram_tester.ExpectBucketCount("Sync.PasswordNotesStateInUpdate2",
+                                     /*kSetOnlyInBackupWithDifferentKey*/ 4, 1);
 }
 
 IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest, Delete) {
@@ -947,7 +1085,8 @@ IN_PROC_BROWSER_TEST_P(SingleClientPasswordsSyncTest, Delete) {
 
   // Wait until there are no passwords in the FakeServer.
   EXPECT_TRUE(ServerPasswordsEqualityChecker(
-                  {}, "", syncer::KeyDerivationParams::CreateForPbkdf2())
+                  GetFakeServer(), {}, "",
+                  syncer::KeyDerivationParams::CreateForPbkdf2())
                   .Wait());
 
   EXPECT_THAT(

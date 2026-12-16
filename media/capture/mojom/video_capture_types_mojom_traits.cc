@@ -230,16 +230,10 @@ EnumTraits<media::mojom::VideoCapturePixelFormat, media::VideoPixelFormat>::
       return media::PIXEL_FORMAT_RGB24;
     case media::mojom::VideoCapturePixelFormat::MJPEG:
       return media::PIXEL_FORMAT_MJPEG;
-    case media::mojom::VideoCapturePixelFormat::YUV420P9_DEPRECATED:
-      NOTREACHED();
     case media::mojom::VideoCapturePixelFormat::YUV420P10:
       return media::PIXEL_FORMAT_YUV420P10;
-    case media::mojom::VideoCapturePixelFormat::YUV422P9_DEPRECATED:
-      NOTREACHED();
     case media::mojom::VideoCapturePixelFormat::YUV422P10:
       return media::PIXEL_FORMAT_YUV422P10;
-    case media::mojom::VideoCapturePixelFormat::YUV444P9_DEPRECATED:
-      NOTREACHED();
     case media::mojom::VideoCapturePixelFormat::YUV444P10:
       return media::PIXEL_FORMAT_YUV444P10;
     case media::mojom::VideoCapturePixelFormat::YUV420P12:
@@ -804,6 +798,8 @@ EnumTraits<media::mojom::VideoCaptureError, media::VideoCaptureError>::ToMojom(
     case media::VideoCaptureError::kVideoCaptureHostDuplicateDeviceId:
       return media::mojom::VideoCaptureError::
           kVideoCaptureHostDuplicateDeviceId;
+    case media::VideoCaptureError::kWebRtcCaptureStopped:
+      return media::mojom::VideoCaptureError::kWebRtcCaptureStopped;
   }
   // TODO(crbug.com/40929600): Remove media::VideoCaptureError in favor of the
   // mojo one, or define it as an alias.
@@ -1297,6 +1293,8 @@ EnumTraits<media::mojom::VideoCaptureError, media::VideoCaptureError>::
       return media::VideoCaptureError::kDesktopCaptureDeviceGpuAdapterChanged;
     case media::mojom::VideoCaptureError::kVideoCaptureHostDuplicateDeviceId:
       return media::VideoCaptureError::kVideoCaptureHostDuplicateDeviceId;
+    case media::mojom::VideoCaptureError::kWebRtcCaptureStopped:
+      return media::VideoCaptureError::kWebRtcCaptureStopped;
   }
   NOTREACHED();
 }

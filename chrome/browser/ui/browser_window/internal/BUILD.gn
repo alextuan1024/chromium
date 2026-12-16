@@ -80,9 +80,12 @@ source_set("internal") {
       "//chrome/browser/glic",
       "//chrome/browser/glic/browser_ui",
       "//chrome/browser/glic/browser_ui/activity_list_bubble:controller",
+      "//chrome/browser/glic/selection",
       "//chrome/browser/lens/region_search",
       "//chrome/browser/media/router:media_router_feature",
+      "//chrome/browser/metrics/critical_user_journeys",
       "//chrome/browser/prefs",
+      "//chrome/browser/profiles",
       "//chrome/browser/signin",
       "//chrome/browser/skills:public",
       "//chrome/browser/tab_group_sync:factories",
@@ -116,10 +119,10 @@ source_set("internal") {
       "//chrome/browser/ui/performance_controls",
       "//chrome/browser/ui/send_tab_to_self",
       "//chrome/browser/ui/sessions",
-      "//chrome/browser/ui/sharing_hub",
       "//chrome/browser/ui/signin",
       "//chrome/browser/ui/sync",
       "//chrome/browser/ui/tabs",
+      "//chrome/browser/ui/tabs:pick_up_cuj_controller",
       "//chrome/browser/ui/tabs:tab_list_bridge",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/tabs/organizer:impl",
@@ -182,10 +185,6 @@ source_set("internal") {
         "//chrome/browser/ui/pdf/infobar",
         "//chrome/browser/ui/startup/default_browser_prompt/pin_infobar",
       ]
-
-      if (enable_extensions_core) {
-        deps += [ "//chrome/browser/ui/search_engines" ]
-      }
     }
 
     if (is_win || is_mac || is_linux) {
@@ -204,6 +203,7 @@ source_set("internal") {
       deps += [
         "//chrome/browser/ash/boca/on_task",
         "//chrome/browser/ui/chromeos/locked_state",
+        "//chrome/browser/ui/views/frame:browser_view_tab_scrubber_target",
         "//components/session_manager/core",
       ]
     } else {
@@ -251,7 +251,10 @@ source_set("internal") {
 
 source_set("unit_tests") {
   testonly = true
-  sources = [ "browser_collection_unittest.cc" ]
+  sources = [
+    "browser_collection_unittest.cc",
+    "global_browser_collection_unittest.cc",
+  ]
   deps = [
     ":internal",
     "//chrome/browser/ui:test_support",
@@ -260,6 +263,7 @@ source_set("unit_tests") {
     "//chrome/test/base:testing_browser_process",
     "//testing/gmock",
     "//testing/gtest",
+    "//ui/base:test_support",
   ]
 
   if (is_android) {
@@ -308,23 +312,25 @@ if (is_android) {
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/IdSequencer.java",
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/PendingActionManager.java",
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/PendingTaskInfo.java",
+      "android/java/src/org/chromium/chrome/browser/ui/browser_window/TopActivityFocusAndTopResumedMonitorCollection.java",
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/WindowStateManager.java",
     ]
     deps = [
       "//base:base_java",
       "//base:log_java",
+      "//base:metrics_java",
       "//base:tasks_java",
       "//base:time_utils_java",
       "//build/android:build_java",
       "//chrome/browser/android/customtabs:java",
       "//chrome/browser/android/lifecycle:java",
-      "//chrome/browser/flags:java",
       "//chrome/browser/incognito:incognito_utils_java",
       "//chrome/browser/profiles/android:java",
       "//chrome/browser/tab:java",
       "//chrome/browser/tabmodel:java",
       "//chrome/browser/ui/android/desktop_windowing:java",
       "//chrome/browser/ui/android/multiwindow:java",
+      "//chrome/browser/ui/browser_window/public/android:browser_window_interface_java",
       "//chrome/browser/ui/browser_window/public/android:java",
       "//chrome/browser/util:java",
       "//components/browser_ui/desktop_windowing/android:java",
@@ -360,6 +366,7 @@ if (is_android) {
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/ChromeAndroidTaskTrackerImplUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/GlobalBrowserCollectionPlatformDelegateUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/ui/browser_window/PendingActionManagerUnitTest.java",
+      "android/java/src/org/chromium/chrome/browser/ui/browser_window/TopActivityFocusAndTopResumedMonitorCollectionUnitTest.java",
     ]
     deps = [
       ":java",
@@ -371,7 +378,6 @@ if (is_android) {
       "//base:tasks_java",
       "//base:time_utils_java",
       "//build/android:build_java",
-      "//chrome/browser/android/browserservices/intents:java",
       "//chrome/browser/android/customtabs:java",
       "//chrome/browser/android/lifecycle:java",
       "//chrome/browser/profiles/android:java",
@@ -379,6 +385,7 @@ if (is_android) {
       "//chrome/browser/tabmodel:java",
       "//chrome/browser/ui/android/desktop_windowing:java",
       "//chrome/browser/ui/android/multiwindow:java",
+      "//chrome/browser/ui/browser_window/public/android:browser_window_interface_java",
       "//chrome/browser/ui/browser_window/public/android:java",
       "//chrome/browser/ui/browser_window/test:junit_test_support",
       "//chrome/browser/util:java",
@@ -442,6 +449,7 @@ if (is_android) {
       "//base",
       "//chrome/browser",
       "//chrome/browser/flags:flags_android",
+      "//chrome/browser/prefs",
       "//chrome/browser/preloading",
       "//chrome/browser/profiles",
       "//chrome/browser/tab_list",

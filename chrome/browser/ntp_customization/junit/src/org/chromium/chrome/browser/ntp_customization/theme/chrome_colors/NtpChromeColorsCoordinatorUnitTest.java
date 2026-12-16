@@ -64,6 +64,7 @@ import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgrou
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataThemeCollection;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataUploadImage;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.PlatformType;
+import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.url.JUnitTestGURLs;
 
@@ -78,6 +79,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
     @Mock private TextWatcher mTextWatcher;
 
     private static final String FILE_ID_HASH = "fileIdHash";
+    private static final String TURN_ON_DAILY_REFRESH_HISTOGRAM =
+            "NewTabPage.Customization.Theme.ChromeColor.TurnOnDailyRefresh";
 
     private NtpChromeColorsCoordinator mCoordinator;
     private NtpCustomizationConfigManager mNtpCustomizationConfigManager;
@@ -178,7 +181,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         NtpThemeColorInfo blueColor =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
         mCoordinator.onItemClicked(blueColor);
 
         HistogramWatcher watcher =
@@ -194,17 +197,17 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         NtpThemeColorInfo blueColor =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
         mCoordinator.onItemClicked(blueColor);
 
         NtpThemeColorInfo aquaColor =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_AQUA);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_AQUA);
         mCoordinator.onItemClicked(aquaColor);
 
         NtpThemeColorInfo greenColor =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_GREEN);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_GREEN);
         mCoordinator.onItemClicked(greenColor);
 
         HistogramWatcher watcher =
@@ -224,9 +227,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         dailyRefreshSwitchChangeListener.onCheckedChanged(null, true);
 
-        String histogramName = "NewTabPage.Customization.Theme.ChromeColor.TurnOnDailyRefresh";
         HistogramWatcher histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(histogramName, true);
+                HistogramWatcher.newSingleRecordWatcher(TURN_ON_DAILY_REFRESH_HISTOGRAM, true);
         mCoordinator.destroy();
         histogramWatcher.assertExpected();
     }
@@ -243,9 +245,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         dailyRefreshSwitchChangeListener.onCheckedChanged(null, false);
 
-        String histogramName = "NewTabPage.Customization.Theme.ChromeColor.TurnOnDailyRefresh";
         HistogramWatcher histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(histogramName, false);
+                HistogramWatcher.newSingleRecordWatcher(TURN_ON_DAILY_REFRESH_HISTOGRAM, false);
         mCoordinator.destroy();
         histogramWatcher.assertExpected();
     }
@@ -263,9 +264,23 @@ public class NtpChromeColorsCoordinatorUnitTest {
         dailyRefreshSwitchChangeListener.onCheckedChanged(null, false);
         dailyRefreshSwitchChangeListener.onCheckedChanged(null, true);
 
-        String histogramName = "NewTabPage.Customization.Theme.ChromeColor.TurnOnDailyRefresh";
         HistogramWatcher histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(histogramName, true);
+                HistogramWatcher.newSingleRecordWatcher(TURN_ON_DAILY_REFRESH_HISTOGRAM, true);
+        mCoordinator.destroy();
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testDestroy_dailyRefreshAlreadyOn_doesNotRecordTurnOnDailyRefresh() {
+        applyBlueChromeColor(/* isDailyRefreshEnabled= */ true);
+        createCoordinator();
+        assertTrue(mPropertyModel.get(NtpChromeColorsProperties.IS_DAILY_REFRESH_SWITCH_CHECKED));
+        assertFalse(mCoordinator.getIsDailyRefreshToggledForTesting());
+
+        HistogramWatcher histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords(TURN_ON_DAILY_REFRESH_HISTOGRAM)
+                        .build();
         mCoordinator.destroy();
         histogramWatcher.assertExpected();
     }
@@ -340,7 +355,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
         assertNull(primaryColorInfo);
         NtpThemeColorInfo colorInfo =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
         mCoordinator.onItemClicked(colorInfo);
 
         verify(mBottomSheetDelegate).onNewColorSelected(eq(true));
@@ -351,9 +366,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
     public void testOnItemClicked_ntpThemeColorInfo_withPrimaryColorSelected() {
         @NtpThemeColorId int colorId = NtpThemeColorId.NTP_COLORS_BLUE;
         @NtpThemeColorId int colorId1 = NtpThemeColorId.NTP_COLORS_AQUA;
-        NtpThemeColorInfo colorInfo = NtpThemeColorUtils.createNtpThemeColorInfo(mContext, colorId);
-        NtpThemeColorInfo colorInfo1 =
-                NtpThemeColorUtils.createNtpThemeColorInfo(mContext, colorId1);
+        NtpThemeColorInfo colorInfo = NtpThemeColorUtils.createNtpThemeColorInfo(colorId);
+        NtpThemeColorInfo colorInfo1 = NtpThemeColorUtils.createNtpThemeColorInfo(colorId1);
 
         NtpBackgroundDataColor backgroundData =
                 new NtpBackgroundDataColor(
@@ -388,8 +402,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         @ColorInt int backgroundColor = Color.RED;
         @ColorInt int primaryColor = Color.BLUE;
-        NtpThemeColorInfo colorInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+        NtpThemeColorInfo colorInfo = new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
         mCoordinator.onItemClicked(colorInfo);
 
         verify(mBottomSheetDelegate).onNewColorSelected(eq(true));
@@ -479,7 +492,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
         // Sets the current theme as Chrome color.
         NtpThemeColorInfo colorInfo =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
         NtpBackgroundDataColor backgroundData =
                 new NtpBackgroundDataColor(
                         PlatformType.ANDROID,
@@ -494,7 +507,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         NtpThemeColorInfo colorInfo1 =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_AQUA);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_AQUA);
         clearInvocations(mBottomSheetDelegate);
         // Verifies to notify the mBottomSheetDelegate a different color is selected.
         mCoordinator.onItemClicked(colorInfo1);
@@ -510,7 +523,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
                         backgroundImageInfo,
                         bitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(mContext, uploadImageData);
 
         // Reshows the chrome color bottom sheet and chooses the original color info.
@@ -552,7 +566,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
                         backgroundImageInfo,
                         bitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(mContext, uploadImageData);
 
         // Verifies that if the background type is no longer Chrome color before prepareToShow() is
@@ -588,7 +603,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
                         backgroundImageInfo,
                         bitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(mContext, uploadImageData);
 
         mCoordinator.onBackgroundTypeChanged();
@@ -629,7 +645,8 @@ public class NtpChromeColorsCoordinatorUnitTest {
                         backgroundImageInfo,
                         bitmap,
                         /* primaryColor= */ null,
-                        /* fileIdHash= */ null);
+                        /* fileIdHash= */ null,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(mContext, backgroundData);
 
         mCoordinator.onBackgroundTypeChanged();
@@ -663,11 +680,11 @@ public class NtpChromeColorsCoordinatorUnitTest {
 
         NtpBackgroundDataColor expectedColor =
                 new NtpBackgroundDataColor(
-                        mContext, PlatformType.ANDROID, NtpThemeColorId.NTP_COLORS_BLUE, isChecked);
+                        PlatformType.ANDROID, NtpThemeColorId.NTP_COLORS_BLUE, isChecked);
         verify(mNtpCustomizationConfigManager)
                 .onBackgroundDataChanged(eq(mContext), argThat(expectedColor::isIdentical));
         verify(mNtpCustomizationConfigManager)
-                .maybeSaveUserSelectedBackgroundTypeToSharedPreference(mContext);
+                .maybeSaveUserSelectedBackgroundTypeToSharedPreference();
     }
 
     /**
@@ -681,11 +698,10 @@ public class NtpChromeColorsCoordinatorUnitTest {
         applyBlueChromeColor(isCurrentColorDailyRefreshEnabled);
         NtpBackgroundDataColor syncedColor =
                 new NtpBackgroundDataColor(
-                        mContext,
                         PlatformType.ANDROID,
                         NtpThemeColorId.NTP_COLORS_AQUA,
                         !isCurrentColorDailyRefreshEnabled);
-        mNtpCustomizationConfigManager.onSyncedChromeColorChanged(mContext, syncedColor);
+        mNtpCustomizationConfigManager.onSyncedChromeColorChanged(syncedColor);
         clearInvocations(mNtpCustomizationConfigManager);
 
         createCoordinator();
@@ -732,7 +748,7 @@ public class NtpChromeColorsCoordinatorUnitTest {
     private void applyBlueChromeColor(boolean isDailyRefreshEnabled) {
         NtpThemeColorInfo colorInfo =
                 NtpThemeColorUtils.createNtpThemeColorInfo(
-                        mContext, NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
+                        NtpThemeColorInfo.NtpThemeColorId.NTP_COLORS_BLUE);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(
                 mContext,
                 new NtpBackgroundDataColor(PlatformType.ANDROID, isDailyRefreshEnabled, colorInfo));

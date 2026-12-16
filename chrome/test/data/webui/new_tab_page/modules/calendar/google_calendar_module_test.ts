@@ -31,14 +31,14 @@ suite('NewTabPageModulesGoogleCalendarModuleTest', () => {
 
   setup(() => {
     loadTimeData.overrideValues({
+      widgetPlatformEnabled: false,
       modulesGoogleCalendarTitle: title,
       modulesGoogleCalendarDisableToastMessage: disableToast,
     });
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
-    handler = installMock(
-        GoogleCalendarPageHandlerRemote,
-        mock => GoogleCalendarProxyImpl.setInstance(
-            new GoogleCalendarProxyImpl(mock)));
+    handler = installMock(GoogleCalendarPageHandlerRemote, mock => {
+      GoogleCalendarProxyImpl.setInstance(new GoogleCalendarProxyImpl(mock));
+    });
   });
 
   test('creates module', async () => {
@@ -56,6 +56,25 @@ suite('NewTabPageModulesGoogleCalendarModuleTest', () => {
     // Assert.
     assertEquals(module, null);
   });
+
+  test(
+      'creates module with zero state if no data when widget platform enabled',
+      async () => {
+        loadTimeData.overrideValues({
+          widgetPlatformEnabled: true,
+          modulesCalendarZeroStateTitle:
+              'Meetings for today and tomorrow show up here',
+          modulesCalendarZeroStateText:
+              'Meetings for the next 7 days show up here',
+        });
+        await initializeModule(0);
+        await microtasksFinished();
+
+        assertTrue(!!module);
+        assertEquals(0, module.$.calendar.events.length);
+        assertTrue(isVisible(
+            module.$.calendar.shadowRoot.querySelector('#zeroState')));
+      });
 
   test(
       'clicking the disable button sets the correct toast message',

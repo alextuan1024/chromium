@@ -4,12 +4,16 @@
 
 #include "components/device_signals/test/signals_contract.h"
 
+#include <optional>
+#include <string_view>
+
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/test/bind.h"
 #include "build/build_config.h"
 #include "components/device_signals/core/browser/signals_types.h"
 #include "components/device_signals/core/common/signals_constants.h"
+#include "components/device_signals/core/common/signals_features.h"
 
 namespace device_signals::test {
 
@@ -22,12 +26,12 @@ bool VerifyOptionalString(const std::string& signal_name,
     return true;
   }
 
-  return signals.FindString(signal_name);
+  return signals.FindStr(signal_name).has_value();
 }
 
 bool VerifyIsString(const std::string& signal_name,
                     const base::DictValue& signals) {
-  return signals.FindString(signal_name);
+  return signals.FindStr(signal_name).has_value();
 }
 
 bool VerifyIsBoolean(const std::string& signal_name,
@@ -170,6 +174,17 @@ GetSignalsContract() {
   contract[names::kScreenLockSecured] =
       base::BindRepeating(VerifyIsSettingInteger, names::kScreenLockSecured);
 
+#if BUILDFLAG(IS_ANDROID)
+  // Android has no OS firewall whose state Chrome can evaluate.
+  contract[names::kOsFirewall] =
+      base::BindRepeating(VerifyUnset, names::kOsFirewall);
+  // Android doesn't expose a serial number or a host name to apps.
+  contract[names::kSerialNumber] =
+      base::BindRepeating(VerifyUnset, names::kSerialNumber);
+  contract[names::kDeviceHostName] =
+      base::BindRepeating(VerifyUnset, names::kDeviceHostName);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 #if BUILDFLAG(IS_WIN)
     contract[names::kAntivirusState] =
         base::BindRepeating(VerifyIsSettingInteger, names::kAntivirusState);
@@ -179,6 +194,16 @@ GetSignalsContract() {
       base::BindRepeating(VerifyOptionalString, names::kWindowsUserDomain);
   contract[names::kSecureBootEnabled] =
       base::BindRepeating(VerifyIsSettingInteger, names::kSecureBootEnabled);
+  if (enterprise_signals::features::
+          IsDeviceTrustAppBoundEncryptionStateSignalEnabled()) {
+    contract[names::kAppBoundEncryptionState] = base::BindRepeating(
+        VerifyIsIntegerWithRange, names::kAppBoundEncryptionState,
+        static_cast<int>(AppBoundEncryptionState::kEnabled),
+        static_cast<int>(AppBoundEncryptionState::kMaxValue));
+  } else {
+    contract[names::kAppBoundEncryptionState] =
+        base::BindRepeating(VerifyUnset, names::kAppBoundEncryptionState);
+  }
 
   contract[names::kCrowdStrike] =
       base::BindLambdaForTesting([](const base::DictValue& signals) {
@@ -194,9 +219,10 @@ GetSignalsContract() {
         }
 
         const auto& cs_dict = cs_value->GetDict();
-        auto* customer_id =
-            cs_dict.FindString(device_signals::names::kCustomerId);
-        auto* agent_id = cs_dict.FindString(device_signals::names::kAgentId);
+        std::optional<std::string_view> customer_id =
+            cs_dict.FindStr(device_signals::names::kCustomerId);
+        std::optional<std::string_view> agent_id =
+            cs_dict.FindStr(device_signals::names::kAgentId);
 
         return (customer_id && !customer_id->empty()) ||
                (agent_id && !agent_id->empty());
@@ -212,11 +238,14 @@ GetSignalsContract() {
       base::BindRepeating(VerifyUnset, names::kWindowsUserDomain);
   contract[names::kSecureBootEnabled] =
       base::BindRepeating(VerifyUnset, names::kSecureBootEnabled);
+  contract[names::kAppBoundEncryptionState] =
+      base::BindRepeating(VerifyUnset, names::kAppBoundEncryptionState);
   contract[names::kCrowdStrike] =
       base::BindRepeating(VerifyUnset, names::kCrowdStrike);
 #endif
 
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_ANDROID)
   contract[names::kAllowScreenLock] =
       base::BindRepeating(VerifyUnset, names::kAllowScreenLock);
   contract[names::kImei] = base::BindRepeating(VerifyUnset, names::kImei);
@@ -236,7 +265,8 @@ GetSignalsContract() {
       VerifyIsStringArray, names::kMeid, /*enforce_value=*/false);
   contract[names::kTrigger] =
       base::BindRepeating(VerifyIsIntegerWithRange, names::kTrigger, 0, 2);
-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_ANDROID)
 
   return contract;
 }

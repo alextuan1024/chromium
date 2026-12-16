@@ -14,6 +14,7 @@
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/environment.h"
+#include "base/feature_list.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -76,6 +77,7 @@
 #include "chrome/browser/prefs/chrome_pref_service_factory.h"
 #include "chrome/browser/prefs/pref_service_syncable_util.h"
 #include "chrome/browser/prefs/profile_pref_store_manager.h"
+#include "chrome/browser/prefs/session_startup_pref.h"
 #include "chrome/browser/privacy/privacy_metrics_service_factory.h"
 #include "chrome/browser/privacy_sandbox/privacy_sandbox_service_factory.h"
 #include "chrome/browser/profiles/bookmark_model_loaded_observer.h"
@@ -223,15 +225,14 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/android/profile_key_startup_accessor.h"
+#include "chrome/browser/flags/android/chrome_feature_list.h"
 #include "chrome/browser/password_manager/factories/password_manager_settings_service_factory.h"
 #include "components/leveldb_proto/public/proto_database_provider.h"
 #include "components/password_manager/core/common/password_manager_features.h"
 #else
-#include "chrome/browser/accessibility/ax_main_node_annotator_controller_factory.h"
 #include "chrome/browser/first_run/first_run.h"
 #include "chrome/browser/ui/startup/features.h"
 #include "content/public/common/page_zoom.h"
-#include "ui/accessibility/accessibility_features.h"
 #endif
 
 #if BUILDFLAG(ENABLE_BACKGROUND_MODE)
@@ -459,8 +460,6 @@ void ProfileImpl::RegisterProfilePrefs(
   registry->RegisterBooleanPref(prefs::kPdfAnnotationsEnabled, true);
 #endif
   registry->RegisterIntegerPref(prefs::kEnterpriseBadgingTemporarySetting, 0);
-
-  registry->RegisterUint64Pref(prefs::kLomProfileId, 0u);
 }
 
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -477,8 +476,7 @@ ProfileImpl::ProfileImpl(
     CreateMode create_mode,
     base::Time path_creation_time,
     scoped_refptr<base::SequencedTaskRunner> io_task_runner)
-    : Profile(nullptr),
-      path_(path),
+    : Profile(path, /*otr_profile_id=*/nullptr),
       path_creation_time_(path_creation_time),
       io_task_runner_(std::move(io_task_runner)),
       start_time_(base::Time::Now()),
@@ -491,9 +489,10 @@ ProfileImpl::ProfileImpl(
   // In ChromeOS Guest Mode, there can be only three profiles, main guest
   // profile, otr guest profile and sign in profile, and only main and otr ,
   // which are 'user profile', should be the guest
-  bool is_guest_session = base::CommandLine::ForCurrentProcess()->HasSwitch(
-                              ash::switches::kGuestSession) &&
-                          ash::IsUserBrowserContextBaseName(path_.BaseName());
+  bool is_guest_session =
+      base::CommandLine::ForCurrentProcess()->HasSwitch(
+          ash::switches::kGuestSession) &&
+      ash::IsUserBrowserContextBaseName(GetPath().BaseName());
 #else
   bool is_guest_session = path == ProfileManager::GetGuestProfilePath();
 #endif
@@ -526,7 +525,7 @@ ProfileImpl::ProfileImpl(
 
 #if BUILDFLAG(IS_ANDROID)
   auto* startup_data = g_browser_process->startup_data();
-  if (profiles::IsAndroidMultiprofileStartupDataEnabled() && startup_data &&
+  if (profiles::IsMultipleProfilesEnabled() && startup_data &&
       !startup_data->GetProfileKey()) {
     // StartupData pre-creates objects only for the first profile, which has
     // already taken them over.
@@ -563,11 +562,11 @@ ProfileImpl::ProfileImpl(
     // Consider removing this initialization and fixing failing tests.
     // See https://crbug.com/40635309 for reference.
     ash::InitializeAccountManager(
-        std::move(shared_url_loader_factory), path_,
+        std::move(shared_url_loader_factory), GetPath(),
         base::DoNothing() /* initialization_callback */);
 
     auto* account_manager =
-        ash::AccountManagerFactory::Get()->GetAccountManager(path_.value());
+        ash::AccountManagerFactory::Get()->GetAccountManager(GetPath().value());
     account_manager->SetPrefService(GetPrefs());
   }
 #endif
@@ -597,7 +596,7 @@ ProfileImpl::ProfileImpl(
 #if BUILDFLAG(IS_ANDROID)
 void ProfileImpl::TakePrefsFromStartupData() {
   auto* startup_data = g_browser_process->startup_data();
-  if (profiles::IsAndroidMultiprofileStartupDataEnabled()) {
+  if (profiles::IsMultipleProfilesEnabled()) {
     // StartupData's prefs, policy cache and proto databases live in its
     // profile directory, so only the profile at that path may take them over.
     // The first profile created must therefore be the startup profile.
@@ -627,8 +626,8 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
   key_ = std::make_unique<ProfileKey>(GetPath());
 #if BUILDFLAG(IS_ANDROID)
   // On Android this is only called when
-  // profiles::IsAndroidMultiprofileStartupDataEnabled() is true (see the
-  // constructor), so the flag doesn't need to be checked again here.
+  // `profiles::IsMultipleProfilesEnabled()` is true (see the constructor), so
+  // the flag doesn't need to be checked again here.
   //
   // Some SimpleKeyedServices created with the browser context services (e.g.
   // the image fetcher) need the key's ProtoDatabaseProvider before the default
@@ -755,8 +754,8 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
       pref_registry_, CreateExtensionPrefStore(this, false),
       profile_policy_connector_->policy_service(),
       g_browser_process->browser_policy_connector(),
-      std::move(pref_validation_delegate), GetIOTaskRunner(), key_.get(), path_,
-      async_prefs, g_browser_process->os_crypt_async(),
+      std::move(pref_validation_delegate), GetIOTaskRunner(), key_.get(),
+      GetPath(), async_prefs, g_browser_process->os_crypt_async(),
       g_browser_process->device_parental_controls());
   key_->SetPrefs(prefs_.get());
 }
@@ -818,7 +817,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
   // It would be nice to use PathService for fetching this directory, but
   // the cache directory depends on the profile directory, which isn't available
   // to PathService.
-  chrome::GetUserCacheDirectory(path_, &base_cache_path);
+  chrome::GetUserCacheDirectory(GetPath(), &base_cache_path);
   // Always create the cache directory asynchronously.
   CreateProfileDirectory(io_task_runner_.get(), base_cache_path, false);
 
@@ -952,11 +951,6 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
   // The password settings service needs to start listening to settings
   // changes from Google Mobile Services, as early as possible.
   PasswordManagerSettingsServiceFactory::GetForProfile(this);
-#else
-
-  if (features::IsMainNodeAnnotationsEnabled()) {
-    screen_ai::AXMainNodeAnnotatorControllerFactory::GetForProfile(this);
-  }
 #endif  // BUILDFLAG(IS_ANDROID)
 
   // The announcement notification  service might not be available for some
@@ -1048,6 +1042,8 @@ ProfileImpl::~ProfileImpl() {
   SimpleKeyMap::GetInstance()->Dissociate(this);
 
   profile_policy_connector_->Shutdown();
+  // Shut down before `prefs_` is destroyed because connected cloud policy
+  // managers observe `prefs_` for the policy refresh delay.
   if (configuration_policy_provider())
     configuration_policy_provider()->Shutdown();
 
@@ -1081,10 +1077,6 @@ ProfileImpl::CreateZoomLevelDelegate(const base::FilePath& partition_path) {
   return std::make_unique<ChromeZoomLevelPrefs>(
       GetPrefs(), GetPath(), partition_path,
       zoom::ZoomEventManager::GetForBrowserContext(this)->GetWeakPtr());
-}
-
-base::FilePath ProfileImpl::GetPath() const {
-  return path_;
 }
 
 base::Time ProfileImpl::GetCreationTime() const {
@@ -1308,6 +1300,19 @@ bool ProfileImpl::WasCreatedByVersionOrLater(const std::string& version) {
 
 bool ProfileImpl::ShouldRestoreOldSessionCookies() {
 #if BUILDFLAG(IS_ANDROID)
+  // Honor RestoreOnStartup when its value comes from policy, so session-only
+  // cookies follow the policy-configured startup behavior as on other
+  // platforms.
+  if (base::FeatureList::IsEnabled(
+          chrome::android::kAndroidRestoreOnStartupPolicy)) {
+    const PrefService::Preference* restore_on_startup =
+        GetPrefs()->FindPreference(prefs::kRestoreOnStartup);
+    if (restore_on_startup && (restore_on_startup->IsManaged() ||
+                               restore_on_startup->IsRecommended())) {
+      return SessionStartupPref::GetStartupPref(this)
+          .ShouldRestoreLastSession();
+    }
+  }
   SessionStartupPref startup_pref(SessionStartupPref::GetDefaultStartupType());
   return startup_pref.ShouldRestoreLastSession();
 #else

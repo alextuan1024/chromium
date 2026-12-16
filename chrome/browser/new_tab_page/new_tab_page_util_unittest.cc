@@ -11,16 +11,24 @@
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
+#include "base/values.h"
+#include "chrome/browser/launchpad/features.h"
+#include "chrome/browser/launchpad/launchpad_service_factory.h"
 #include "chrome/browser/new_tab_page/prefs/ntp_pref_names.h"
+#include "chrome/browser/personal_context/personal_context_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/chrome_signin_client_factory.h"
 #include "chrome/browser/signin/chrome_signin_client_test_util.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
+#include "chrome/common/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
+#include "components/keyed_service/core/keyed_service.h"
+#include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
+#include "components/prefs/testing_pref_service.h"
+#include "components/search/ntp_features.h"
 #include "components/signin/public/base/consent_level.h"
-#include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
@@ -44,6 +52,9 @@ class NewTabPageUtilTest : public testing::Test {
         ChromeSigninClientFactory::GetInstance(),
         base::BindRepeating(&BuildChromeSigninClientWithURLLoader,
                             &test_url_loader_factory_));
+    builder.AddTestingFactory(
+        PersonalContextServiceFactory::GetInstance(),
+        PersonalContextServiceFactory::GetDefaultFactory());
     profile_ = IdentityTestEnvironmentProfileAdaptor::
         CreateProfileForIdentityTestEnvironment(builder);
     identity_test_env_adaptor_ =
@@ -128,10 +139,6 @@ TEST_F(NewTabPageUtilTest, IsManagedProfileWithConsumerAccount) {
 }
 
 TEST_F(NewTabPageUtilTest, IsManagedProfileWithManagedAccount) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(
-      switches::kSkipRefreshTokenCheckInIdentityManager);
-
   AccountInfo account_info = identity_test_env()->MakePrimaryAccountAvailable(
       "user@example.com", signin::ConsentLevel::kSignin);
   identity_test_env()->UpdateAccountInfoForAccount(
@@ -141,21 +148,13 @@ TEST_F(NewTabPageUtilTest, IsManagedProfileWithManagedAccount) {
 
   EXPECT_TRUE(ntp::IsManagedProfile(profile()));
 
-  // `ntp::IsManagedProfile()` uses `FindExtendedPrimaryAccountInfo()`, so it
-  // still sees the hosted domain when no refresh token is loaded (whereas the
-  // public `FindExtendedAccountInfo()` returns empty info).
+  // `ntp::IsManagedProfile()` still sees the hosted domain when no refresh
+  // token is loaded.
   identity_test_env()->RemoveRefreshTokenForPrimaryAccount();
   ASSERT_FALSE(
       identity_test_env()
           ->identity_manager()
           ->HasPrimaryAccountWithRefreshToken(signin::ConsentLevel::kSignin));
-  ASSERT_TRUE(
-      identity_test_env()
-          ->identity_manager()
-          ->FindExtendedAccountInfo(
-              identity_test_env()->identity_manager()->GetPrimaryAccountInfo(
-                  signin::ConsentLevel::kSignin))
-          .IsEmpty());
   EXPECT_TRUE(ntp::IsManagedProfile(profile()));
 }
 
@@ -171,6 +170,128 @@ TEST_F(NewTabPageUtilTest, NullIdentityManagerHandledSafely) {
   histogram_tester_.ExpectUniqueSample("NewTabPage.HasCredentials", false, 1);
   EXPECT_EQ(
       now, otr_profile->GetPrefs()->GetTime(ntp_prefs::kNtpPrevNavigationTime));
+}
+
+TEST_F(NewTabPageUtilTest, IsLaunchpadWidgetEnabled_EligibleConsumerAccount) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures(
+      {ntp_features::kNtpWidgetPlatform, launchpad::features::kLaunchpad}, {});
+  identity_test_env()->SetCookieAccounts(
+      {{"user@gmail.com", signin::GetTestGaiaIdForEmail("user@gmail.com")}});
+
+  EXPECT_TRUE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/false, profile()));
+}
+
+TEST_F(NewTabPageUtilTest,
+       IsLaunchpadWidgetEnabled_FalseWhenLaunchpadParamDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeaturesAndParameters(
+      {{ntp_features::kNtpWidgetPlatform,
+        {{ntp_features::kNtpWidgetPlatformLaunchpadParam.name, "false"}}},
+       {launchpad::features::kLaunchpad, {}}},
+      {});
+  identity_test_env()->SetCookieAccounts(
+      {{"user@gmail.com", signin::GetTestGaiaIdForEmail("user@gmail.com")}});
+
+  EXPECT_FALSE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/false, profile()));
+}
+
+TEST_F(NewTabPageUtilTest,
+       IsLaunchpadWidgetEnabled_FalseWhenLaunchpadServiceUnavailable) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({ntp_features::kNtpWidgetPlatform},
+                            {launchpad::features::kLaunchpad});
+  identity_test_env()->SetCookieAccounts(
+      {{"user@gmail.com", signin::GetTestGaiaIdForEmail("user@gmail.com")}});
+
+  EXPECT_FALSE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/false, profile()));
+}
+
+TEST_F(NewTabPageUtilTest,
+       IsLaunchpadWidgetEnabled_FalseWhenPersonalContextServiceUnavailable) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures(
+      {ntp_features::kNtpWidgetPlatform, launchpad::features::kLaunchpad}, {});
+  PersonalContextServiceFactory::GetInstance()->SetTestingFactory(
+      profile(), PersonalContextServiceFactory::TestingFactory());
+  identity_test_env()->SetCookieAccounts(
+      {{"user@gmail.com", signin::GetTestGaiaIdForEmail("user@gmail.com")}});
+
+  EXPECT_FALSE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/false, profile()));
+}
+
+TEST_F(NewTabPageUtilTest, IsLaunchpadWidgetEnabled_FalseForManagedAccount) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures(
+      {ntp_features::kNtpWidgetPlatform, launchpad::features::kLaunchpad}, {});
+  identity_test_env()->SetCookieAccounts(
+      {{"user@example.com",
+        signin::GetTestGaiaIdForEmail("user@example.com")}});
+
+  EXPECT_FALSE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/true, profile()));
+}
+
+TEST_F(
+    NewTabPageUtilTest,
+    IsLaunchpadWidgetEnabled_DoesNotInstantiateLaunchpadServiceWhenWidgetFlagDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatures({launchpad::features::kLaunchpad},
+                            {ntp_features::kNtpWidgetPlatform});
+  identity_test_env()->SetCookieAccounts(
+      {{"user@gmail.com", signin::GetTestGaiaIdForEmail("user@gmail.com")}});
+
+  bool factory_invoked = false;
+  LaunchpadServiceFactory::GetInstance()->SetTestingFactory(
+      profile(),
+      base::BindRepeating(
+          [](bool* invoked,
+             content::BrowserContext*) -> std::unique_ptr<KeyedService> {
+            *invoked = true;
+            return nullptr;
+          },
+          &factory_invoked));
+
+  EXPECT_FALSE(
+      IsLaunchpadWidgetEnabled(/*is_managed_profile=*/false, profile()));
+  EXPECT_FALSE(factory_invoked);
+}
+
+TEST_F(NewTabPageUtilTest, IsWidgetPlatformEnabled_NullPrefService) {
+  base::test::ScopedFeatureList features(ntp_features::kNtpWidgetPlatform);
+  EXPECT_FALSE(ntp::IsWidgetPlatformEnabled(nullptr));
+}
+
+TEST_F(NewTabPageUtilTest, IsWidgetPlatformEnabled_FeatureDisabled) {
+  base::test::ScopedFeatureList features;
+  features.InitAndDisableFeature(ntp_features::kNtpWidgetPlatform);
+  EXPECT_FALSE(ntp::IsWidgetPlatformEnabled(prefs()));
+}
+
+TEST_F(NewTabPageUtilTest, IsWidgetPlatformEnabled_FeatureEnabledAndUnmanaged) {
+  base::test::ScopedFeatureList features(ntp_features::kNtpWidgetPlatform);
+  EXPECT_TRUE(ntp::IsWidgetPlatformEnabled(prefs()));
+}
+
+TEST_F(NewTabPageUtilTest, IsWidgetPlatformEnabled_FalseWhenPolicyManaged) {
+  base::test::ScopedFeatureList features(ntp_features::kNtpWidgetPlatform);
+  TestingPrefServiceSimple pref_service;
+  pref_service.registry()->RegisterBooleanPref(prefs::kNtpModulesVisible, true);
+
+  EXPECT_TRUE(ntp::IsWidgetPlatformEnabled(&pref_service));
+
+  pref_service.SetManagedPref(prefs::kNtpModulesVisible, base::Value(false));
+  EXPECT_FALSE(ntp::IsWidgetPlatformEnabled(&pref_service));
+
+  pref_service.SetManagedPref(prefs::kNtpModulesVisible, base::Value(true));
+  EXPECT_FALSE(ntp::IsWidgetPlatformEnabled(&pref_service));
+
+  pref_service.RemoveManagedPref(prefs::kNtpModulesVisible);
+  EXPECT_TRUE(ntp::IsWidgetPlatformEnabled(&pref_service));
 }
 
 }  // namespace

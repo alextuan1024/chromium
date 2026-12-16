@@ -11,10 +11,10 @@
 #import "ios/chrome/browser/authentication/test/signin_earl_grey_ui_test_util.h"
 #import "ios/chrome/browser/share_kit/model/test_constants.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_group_app_interface.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_groups_constants.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_groups/tab_groups_eg_utils.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/test/query_title_server_util.h"
 #import "ios/chrome/browser/toolbar/tab_group/ui/tab_group_indicator_constants.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -62,28 +62,33 @@ id<GREYMatcher> TabGroupIndicatorViewMatcher() {
 // Matcher for the Tab Grid button in its kNormal style with the given tab
 // count text.
 id<GREYMatcher> TabGridButtonInNormalStyle(NSString* tabCountText) {
-  if ([ChromeEarlGrey isChromeNextEnabled]) {
+  if ([ChromeEarlGrey isAppBarLayout]) {
     return grey_allOf(grey_accessibilityID(kAppBarTabGridButtonIdentifier),
                       ButtonWithAccessibilityLabelId(IDS_IOS_APP_BAR_ALL_TABS),
                       grey_accessibilityValue(tabCountText), nil);
   } else {
+    // `grey_sufficientlyVisible()` disambiguates the vertical sidebar's button
+    // from the hidden toolbar one in the iPhone Duo folded layout.
     return grey_allOf(ButtonWithAccessibilityLabelId(IDS_IOS_TOOLBAR_SHOW_TABS),
-                      grey_accessibilityValue(tabCountText), nil);
+                      grey_accessibilityValue(tabCountText),
+                      grey_sufficientlyVisible(), nil);
   }
 }
 
 // Matcher for the Tab Grid button in its kTabGroup style with the given tab
 // count text.
 id<GREYMatcher> TabGridButtonInTabGroupStyle(NSString* tabCountText) {
-  if ([ChromeEarlGrey isChromeNextEnabled]) {
+  if ([ChromeEarlGrey isAppBarLayout]) {
     return grey_allOf(
         grey_accessibilityID(kAppBarTabGridButtonIdentifier),
         ButtonWithAccessibilityLabelId(IDS_IOS_TOOLBAR_SHOW_TAB_GROUP),
         grey_accessibilityValue(tabCountText), nil);
   } else {
+    // `grey_sufficientlyVisible()` disambiguates the vertical sidebar's button
+    // from the hidden toolbar one in the iPhone Duo folded layout.
     return grey_allOf(
         ButtonWithAccessibilityLabelId(IDS_IOS_TOOLBAR_SHOW_TAB_GROUP),
-        grey_accessibilityValue(tabCountText), nil);
+        grey_accessibilityValue(tabCountText), grey_sufficientlyVisible(), nil);
   }
 }
 
@@ -439,56 +444,6 @@ void CreateSharedGroupAndOpenMenu(
       assertWithMatcher:grey_nil()];
 }
 
-// Tests that the tab group indicator is correctly displayed on the NTP.
-- (void)testTabGroupIndicatorNTP {
-  if ([ChromeEarlGrey isIPadIdiom] || [ChromeEarlGrey isChromeNextEnabled]) {
-    EARL_GREY_TEST_SKIPPED(@"On iPad, the tab indicator is not displayed if "
-                           @"the tab strip is visible. Indicator is also "
-                           @"visible in the NTP when Next IA is enabled.");
-  }
-
-  // Check that the indicator is not visible.
-  [[EarlGrey selectElementWithMatcher:TabGroupIndicatorViewMatcher()]
-      assertWithMatcher:grey_nil()];
-
-  CreateDefaultTabGroupAndOpenMenu(self.testServer);
-
-  // Tap on the "New tab in group" button.
-  [[EarlGrey
-      selectElementWithMatcher:MenuButtonMatcher(
-                                   IDS_IOS_CONTENT_CONTEXT_NEWTABINGROUP)]
-      performAction:grey_tap()];
-
-  // Check that there are now two tabs and the current tab has changed.
-  GREYAssertEqual(2UL, [ChromeEarlGrey mainTabCount],
-                  @"Expected 2 tabs to be present.");
-  NSString* newTabTitle = [ChromeEarlGrey currentTabTitle];
-  GREYAssertNotEqual(kTab1Title, newTabTitle,
-                     @"New current tab should have a different title");
-
-  // Check that the indicator is visible.
-  [[EarlGrey
-      selectElementWithMatcher:TabGroupIndicatorViewMatcherWithGroupTitle(
-                                   l10n_util::GetPluralNSStringF(
-                                       IDS_IOS_TAB_GROUP_TABS_NUMBER, 2))]
-      assertWithMatcher:grey_sufficientlyVisible()];
-
-  // Scroll down the NTP and check that the indicator is not visible.
-  [[EarlGrey selectElementWithMatcher:chrome_test_util::NTPCollectionView()]
-      performAction:grey_scrollToContentEdge(kGREYContentEdgeBottom)];
-  [[EarlGrey selectElementWithMatcher:TabGroupIndicatorViewMatcher()]
-      assertWithMatcher:grey_nil()];
-
-  // Scroll up the NTP and check that the indicator is visible.
-  [[EarlGrey selectElementWithMatcher:chrome_test_util::NTPCollectionView()]
-      performAction:grey_scrollToContentEdge(kGREYContentEdgeTop)];
-  [[EarlGrey
-      selectElementWithMatcher:TabGroupIndicatorViewMatcherWithGroupTitle(
-                                   l10n_util::GetPluralNSStringF(
-                                       IDS_IOS_TAB_GROUP_TABS_NUMBER, 2))]
-      assertWithMatcher:grey_sufficientlyVisible()];
-}
-
 // Tests that the Tab Grid button indicator is correctly updated whether a tab
 // is grouped or not.
 - (void)testTabGridButtonUpdatesWhenTabIsGroupedUngrouped {
@@ -593,6 +548,49 @@ void CreateSharedGroupAndOpenMenu(
                                  }];
   bool groupsLeaved = [groupsLeavedCheck waitWithTimeout:10];
   GREYAssertTrue(groupsLeaved, @"Failed to leave the shared group");
+}
+
+// Tests that the tab group indicator menu is dismissed when the active tab
+// group changes.
+- (void)testTabGroupIndicatorMenuDismissedWhenActiveGroupChanges {
+  if ([ChromeEarlGrey isIPadIdiom]) {
+    EARL_GREY_TEST_SKIPPED(@"On iPad, the tab group indicator is not displayed "
+                           @"if the tab strip is visible.");
+  }
+
+  // Create two tabs.
+  [ChromeEarlGrey loadURL:GetQueryTitleURL(self.testServer, kTab1Title)];
+  [ChromeEarlGrey openNewTab];
+  [ChromeEarlGrey loadURL:GetQueryTitleURL(self.testServer, kTab2Title)];
+
+  // Create two separate tab groups in the Tab Grid.
+  [ChromeEarlGreyUI openTabGrid];
+  chrome_test_util::CreateTabGroupAtIndex(0, @"Group 1", /*first_group=*/true);
+  chrome_test_util::CreateTabGroupAtIndex(1, @"Group 2", /*first_group=*/false);
+
+  // Close the Tab Grid; tab at index 1 ("Group 2") is active.
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::TabGridDoneButton()]
+      performAction:grey_tap()];
+
+  // Open the tab group indicator menu for "Group 2".
+  [[EarlGrey
+      selectElementWithMatcher:TabGroupIndicatorViewMatcherWithGroupTitle(
+                                   @"Group 2")] performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:MenuButtonMatcher(
+                                              IDS_IOS_CONTENT_CONTEXT_UNGROUP)];
+
+  // Programmatically switch to the tab in "Group 1" without tapping the UI so
+  // menu dismissal must be triggered by the active-group change.
+  [ChromeEarlGrey selectTabAtIndex:0];
+
+  // Verify the indicator updated to "Group 1" and the menu was dismissed.
+  [[EarlGrey
+      selectElementWithMatcher:TabGroupIndicatorViewMatcherWithGroupTitle(
+                                   @"Group 1")]
+      assertWithMatcher:grey_sufficientlyVisible()];
+  [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:
+                      MenuButtonMatcher(IDS_IOS_CONTENT_CONTEXT_UNGROUP)];
 }
 
 @end

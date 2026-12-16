@@ -4,18 +4,24 @@
 
 #include "ui/aura/window_targeter.h"
 
+#include <tuple>
 #include <utility>
 
 #include "base/memory/raw_ptr.h"
+#include "base/scoped_observation.h"
 #include "ui/aura/scoped_window_targeter.h"
 #include "ui/aura/test/aura_test_base.h"
 #include "ui/aura/test/test_window_delegate.h"
 #include "ui/aura/window.h"
+#include "ui/aura/window_event_dispatcher.h"
+#include "ui/aura/window_tree_host.h"
 #include "ui/compositor/layer.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/events/event_target.h"
 #include "ui/events/event_utils.h"
 #include "ui/events/test/test_event_handler.h"
+#include "ui/platform_window/platform_window_init_properties.h"
 
 namespace aura {
 
@@ -405,6 +411,190 @@ TEST_F(WindowTargeterTest, LayerClipRect) {
                                ui::EF_NONE, ui::EF_NONE);
   EXPECT_EQ(root_window(),
             targeter->FindTargetForEvent(root_target, &mouse_outside));
+}
+
+// Verifies that touch proximity targeting in GestureRecognizer only considers
+// consumers in the dispatching root window, so touches at matching root-local
+// coordinates on different roots do not steal targets from each other.
+TEST_F(WindowTargeterTest, TouchProximityIgnoresOtherRootWindow) {
+  host()->SetBoundsInPixels(gfx::Rect(0, 0, 200, 200));
+  test::TestWindowDelegate delegate1;
+  std::unique_ptr<Window> window1(
+      CreateNormalWindow(1, root_window(), &delegate1));
+  window1->SetBounds(gfx::Rect(0, 0, 100, 100));
+  root_window()->Show();
+
+  std::unique_ptr<WindowTreeHost> second_host = WindowTreeHost::Create(
+      ui::PlatformWindowInitProperties{gfx::Rect(300, 0, 100, 100)});
+  second_host->InitHost();
+  second_host->window()->Show();
+  test::TestWindowDelegate delegate2;
+  std::unique_ptr<Window> window2(
+      CreateNormalWindow(2, second_host->window(), &delegate2));
+  window2->SetBounds(gfx::Rect(40, 0, 60, 100));
+
+  ui::test::TestEventHandler handler1;
+  ui::test::TestEventHandler handler2;
+  base::ScopedObservation<ui::EventTarget, ui::EventHandler> observation1(
+      &handler1);
+  observation1.Observe(window1.get());
+  base::ScopedObservation<ui::EventTarget, ui::EventHandler> observation2(
+      &handler2);
+  observation2.Observe(window2.get());
+
+  // Active touch on root 1 at root-local (20, 20).
+  ui::TouchEvent press1(ui::EventType::kTouchPressed, gfx::Point(20, 20),
+                        ui::EventTimeForNow(),
+                        ui::PointerDetails(ui::EventPointerType::kTouch, 0));
+  DispatchEventUsingWindowDispatcher(&press1);
+  ASSERT_EQ(1, handler1.num_touch_events());
+
+  // Touch on root 2 at (50, 20) hits window2 rather than snapping to window1.
+  ui::TouchEvent press2(ui::EventType::kTouchPressed, gfx::Point(50, 20),
+                        ui::EventTimeForNow(),
+                        ui::PointerDetails(ui::EventPointerType::kTouch, 1));
+  std::ignore = second_host->dispatcher()->OnEventFromSource(&press2);
+  EXPECT_EQ(1, handler1.num_touch_events());
+  EXPECT_EQ(1, handler2.num_touch_events());
+
+  // A second touch on root 2 at (20, 20) is outside window2 and at distance 0
+  // from window1's root-local touch, yet snaps to window2 (same root).
+  ui::TouchEvent press3(ui::EventType::kTouchPressed, gfx::Point(20, 20),
+                        ui::EventTimeForNow(),
+                        ui::PointerDetails(ui::EventPointerType::kTouch, 2));
+  std::ignore = second_host->dispatcher()->OnEventFromSource(&press3);
+  EXPECT_EQ(1, handler1.num_touch_events());
+  EXPECT_EQ(2, handler2.num_touch_events());
+}
+
+namespace {
+
+class FixedShapeWindowTargeter : public WindowTargeter {
+ public:
+  FixedShapeWindowTargeter(const Window* shaped_window, HitTestRects rects)
+      : shaped_window_(shaped_window), rects_(std::move(rects)) {}
+  FixedShapeWindowTargeter(const FixedShapeWindowTargeter&) = delete;
+  FixedShapeWindowTargeter& operator=(const FixedShapeWindowTargeter&) = delete;
+  ~FixedShapeWindowTargeter() override = default;
+
+ private:
+  // WindowTargeter:
+  std::unique_ptr<HitTestRects> GetExtraHitTestShapeRects(
+      Window* target) const override {
+    if (target != shaped_window_) {
+      return nullptr;
+    }
+    return std::make_unique<HitTestRects>(rects_);
+  }
+
+  const raw_ptr<const Window> shaped_window_;
+  const HitTestRects rects_;
+};
+
+}  // namespace
+
+// Verifies that GetExtraHitTestShapeRects() is consulted per target in the
+// subtree: returning nullptr for descendants avoids applying the parent's shape
+// in child-local coordinates, while returning shape rects for a descendant
+// applies them in that descendant's coordinates.
+TEST_F(WindowTargeterTest, ExtraHitTestShapeRectsAppliedPerTarget) {
+  test::TestWindowDelegate delegate;
+  std::unique_ptr<Window> parent(
+      CreateNormalWindow(1, root_window(), &delegate));
+  std::unique_ptr<Window> child(CreateNormalWindow(2, parent.get(), &delegate));
+
+  parent->SetBounds(gfx::Rect(0, 0, 200, 200));
+  child->SetBounds(gfx::Rect(50, 50, 100, 100));
+
+  // Shape covering a 200x200 area minus a hole at (10, 10, 20, 20). Those hole
+  // coordinates match (60, 60, 20, 20) in `parent` space when interpreted in
+  // `child`-local coordinates.
+  const WindowTargeter::HitTestRects shape_rects = {
+      gfx::Rect(0, 0, 200, 10),
+      gfx::Rect(0, 30, 200, 170),
+      gfx::Rect(0, 10, 10, 20),
+      gfx::Rect(30, 10, 170, 20),
+  };
+
+  ui::EventTarget* root_target = root_window();
+  ui::EventTargeter* targeter = root_target->GetEventTargeter();
+
+  // When the targeter returns shape rects only for `parent` (and nullptr for
+  // `child`), `parent`'s hole falls through while `child` is unaffected.
+  {
+    ScopedWindowTargeter scoped_targeter(
+        parent.get(),
+        std::make_unique<FixedShapeWindowTargeter>(parent.get(), shape_rects));
+
+    // An event inside the hole in `parent` space falls through to
+    // `root_window`.
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(15, 15),
+                           gfx::Point(15, 15), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(root_window(),
+                targeter->FindTargetForEvent(root_target, &mouse));
+    }
+
+    // An event at `parent`-local (65, 65) = `child`-local (15, 15) is inside
+    // `parent`'s shape and inside `child`; it must target `child` rather than
+    // failing `parent`'s shape test in `child`-local coordinates.
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(65, 65),
+                           gfx::Point(65, 65), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(child.get(), targeter->FindTargetForEvent(root_target, &mouse));
+    }
+
+    // A child extending outside `parent`'s bounds must also not be filtered by
+    // `parent`'s shape rects in `child`-local coordinates.
+    child->SetBounds(gfx::Rect(50, 50, 200, 200));
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(220, 220),
+                           gfx::Point(220, 220), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(child.get(), targeter->FindTargetForEvent(root_target, &mouse));
+    }
+  }
+
+  // When the targeter installed on `parent` returns shape rects for `child`
+  // (and nullptr for `parent`), the shape applies to `child` in `child`-local
+  // coordinates.
+  child->SetBounds(gfx::Rect(50, 50, 100, 100));
+  {
+    ScopedWindowTargeter scoped_targeter(
+        parent.get(),
+        std::make_unique<FixedShapeWindowTargeter>(child.get(), shape_rects));
+
+    // Inside `parent` (and matching the hole coordinates in `parent` space),
+    // `parent` has no shape so it is targeted.
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(15, 15),
+                           gfx::Point(15, 15), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(parent.get(),
+                targeter->FindTargetForEvent(root_target, &mouse));
+    }
+
+    // Inside `child`'s hole at `child`-local (15, 15) = `parent`-local
+    // (65, 65), the event falls through `child` to `parent`.
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(65, 65),
+                           gfx::Point(65, 65), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(parent.get(),
+                targeter->FindTargetForEvent(root_target, &mouse));
+    }
+
+    // Outside `child`'s hole at `child`-local (5, 5) = `parent`-local (55, 55),
+    // the event targets `child`.
+    {
+      ui::MouseEvent mouse(ui::EventType::kMouseMoved, gfx::Point(55, 55),
+                           gfx::Point(55, 55), ui::EventTimeForNow(),
+                           ui::EF_NONE, ui::EF_NONE);
+      EXPECT_EQ(child.get(), targeter->FindTargetForEvent(root_target, &mouse));
+    }
+  }
 }
 
 }  // namespace aura

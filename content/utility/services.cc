@@ -16,6 +16,7 @@
 #include "components/services/storage/public/mojom/storage_service.mojom.h"
 #include "components/services/storage/storage_service_impl.h"
 #include "content/child/child_process.h"
+#include "content/child/child_thread_impl.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/utility/content_utility_client.h"
@@ -32,12 +33,15 @@
 #include "mojo/public/cpp/bindings/interface_endpoint_client.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "mojo/public/cpp/bindings/service_factory.h"
+#include "sandbox/policy/switches.h"
 #include "services/audio/service_factory.h"
 #include "services/data_decoder/data_decoder_service.h"
 #include "services/network/network_service.h"
 #include "services/on_device_model/on_device_model_service.h"
 #include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
+#include "services/tracing/public/mojom/trace_json_exporter.mojom.h"
 #include "services/tracing/public/mojom/tracing_service.mojom.h"
+#include "services/tracing/trace_json_exporter_service.h"
 #include "services/tracing/tracing_service.h"
 #include "services/video_capture/public/mojom/video_capture_service.mojom.h"
 #include "services/video_capture/video_capture_service_impl.h"
@@ -51,7 +55,6 @@
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
 #include "sandbox/policy/features.h"
 #include "sandbox/policy/linux/sandbox_linux.h"
-#include "sandbox/policy/switches.h"
 #endif
 
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
@@ -93,7 +96,7 @@ extern sandbox::TargetServices* g_utility_target_services;
 
 #if BUILDFLAG(IS_WIN)
 #include "media/mojo/mojom/media_foundation_service.mojom.h"  // nogncheck
-#include "media/mojo/services/media_foundation_service_broker.h"  // nogncheck
+#include "media/mojo/services/win/media_foundation_service_broker.h"  // nogncheck
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
@@ -329,6 +332,12 @@ auto RunTracing(
   return std::make_unique<tracing::TracingService>(std::move(receiver));
 }
 
+auto RunTraceJsonExporter(
+    mojo::PendingReceiver<tracing::mojom::TraceJsonExporter> receiver) {
+  return std::make_unique<tracing::TraceJsonExporterService>(
+      std::move(receiver));
+}
+
 auto RunVideoCapture(
     mojo::PendingReceiver<video_capture::mojom::VideoCaptureService> receiver) {
 #if BUILDFLAG(IS_CHROMEOS)
@@ -355,11 +364,14 @@ auto RunVideoCapture(
 auto RunOnDeviceModel(
     mojo::PendingReceiver<on_device_model::mojom::OnDeviceModelService>
         receiver) {
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
-  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
+  // When running in-process (e.g. `--single-process`) or with `--no-sandbox`,
+  // pre-sandbox initialization and sandbox engagement may not run.
+  if (!ChildThreadImpl::current()->IsInBrowserProcess() &&
+      !base::CommandLine::ForCurrentProcess()->HasSwitch(
           sandbox::policy::switches::kNoSandbox)) {
     CHECK(on_device_model::WasPreSandboxInitCalled());
 
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
     // Sandbox must have been properly initialized (see crbug.com/499278708).
     auto* sandbox_linux = sandbox::policy::SandboxLinux::GetInstance();
     if (sandbox_linux->seccomp_bpf_supported() &&
@@ -368,10 +380,8 @@ auto RunOnDeviceModel(
                 kOnDeviceModelExecutionMultiThreadedSandbox)) {
       CHECK(sandbox_linux->seccomp_bpf_started());
     }
-  }
-#else
-  CHECK(on_device_model::WasPreSandboxInitCalled());
 #endif
+  }
   return on_device_model::OnDeviceModelService::Create(std::move(receiver));
 }
 
@@ -437,6 +447,7 @@ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
   }
   services.Add(RunStorageService);
   services.Add(RunTracing);
+  services.Add(RunTraceJsonExporter);
   services.Add(RunVideoCapture);
 
 #if BUILDFLAG(ENABLE_OOP_VIDEO_DECODER)

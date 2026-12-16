@@ -12,6 +12,7 @@ if (is_android) {
 source_set("page_load_metrics") {
   public = [
     "chrome_navigation_initiator.h",
+    "observers/agent_context_page_load_metrics_observer.h",
     "observers/bookmark_bar_page_load_metrics_observer.h",
     "observers/captcha_metrics_observer.h",
     "observers/captcha_provider_manager.h",
@@ -91,6 +92,7 @@ source_set("page_load_metrics") {
 source_set("impl") {
   sources = [
     "chrome_navigation_initiator.cc",
+    "observers/agent_context_page_load_metrics_observer.cc",
     "observers/bookmark_bar_page_load_metrics_observer.cc",
     "observers/captcha_metrics_observer.cc",
     "observers/captcha_provider_manager.cc",
@@ -139,9 +141,11 @@ source_set("impl") {
     "//chrome/browser/heavy_ad_intervention",
     "//chrome/browser/history",
     "//chrome/browser/history_clusters",
+    "//chrome/browser/media/webrtc",
     "//chrome/browser/optimization_guide",
     "//chrome/browser/predictors",
     "//chrome/browser/preloading/prefetch/no_state_prefetch",
+    "//chrome/browser/renderer_host",
     "//chrome/browser/search",
     "//chrome/browser/search_engines",
     "//chrome/browser/signin",
@@ -154,6 +158,7 @@ source_set("impl") {
     "//components/security_state/content",
     "//components/site_engagement/content",
     "//components/ukm",
+    "//content/public/common",
     "//services/metrics/public/cpp:metrics_cpp",
     "//third_party/blink/public/common",
     "//ui/events/blink:blink_features",
@@ -180,8 +185,8 @@ source_set("impl") {
     deps += [
       "//chrome/browser/performance_manager/public/user_tuning",
       "//chrome/browser/ui/read_anything",
+      "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/waap",
-      "//chrome/browser/ui/waap:waap_utils",
       "//chrome/browser/ui/waap:window_metrics_manager",
       "//chrome/browser/ui/webui:webui_util",
       "//chrome/browser/ui/webui/metrics_reporter",
@@ -193,7 +198,10 @@ source_set("impl") {
 
   if (is_chromeos) {
     sources += [ "observers/ash_session_restore_page_load_metrics_observer.cc" ]
-    deps += [ "//ash" ]
+    deps += [
+      "//ash",
+      "//chrome/browser/sessions",
+    ]
   }
 
   if (enable_extensions_core) {
@@ -204,14 +212,22 @@ source_set("impl") {
 
 if (is_android) {
   android_library("java") {
-    srcjar_deps = [ ":jni_headers" ]
+    srcjar_deps = [
+      ":chrome_navigation_initiator_java_enum",
+      ":jni_headers",
+    ]
     sources = [ "java/src/org/chromium/chrome/browser/page_load_metrics/PageLoadMetrics.java" ]
 
     deps = [
       "//base:base_java",
       "//content/public/android:content_java",
+      "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/jni_zero:jni_zero_java",
     ]
+  }
+
+  java_cpp_enum("chrome_navigation_initiator_java_enum") {
+    sources = [ "chrome_navigation_initiator.h" ]
   }
 
   generate_jni("jni_headers") {
@@ -223,12 +239,15 @@ source_set("unit_tests") {
   testonly = true
 
   sources = [
+    "chrome_navigation_initiator_unittest.cc",
     "metrics_web_contents_observer_unittest.cc",
+    "observers/agent_context_page_load_metrics_observer_unittest.cc",
     "observers/captcha_metrics_observer_unittest.cc",
     "observers/captcha_provider_manager_unittest.cc",
     "observers/core/amp_page_load_metrics_observer_unittest.cc",
     "observers/core/ukm_page_load_metrics_observer_unittest.cc",
     "observers/document_write_page_load_metrics_observer_unittest.cc",
+    "observers/foreground_duration_ukm_observer_unittest.cc",
     "observers/from_gws_page_load_metrics_observer_unittest.cc",
     "observers/gws_page_load_metrics_observer_unittest.cc",
     "observers/gws_prewarm_page_load_metrics_observer_unittest.cc",
@@ -248,10 +267,12 @@ source_set("unit_tests") {
   deps = [
     ":page_load_metrics",
     "//base",
+    "//base/i18n:language_tag",
     "//base/test:test_support",
     "//chrome/browser:after_startup_task_utils",
     "//chrome/browser/actor:test_support",
     "//chrome/browser/history_clusters",
+    "//chrome/browser/media/webrtc",
     "//chrome/browser/predictors",
     "//chrome/browser/search_engines",
     "//chrome/test:test_support",
@@ -264,7 +285,9 @@ source_set("unit_tests") {
     "//components/page_load_metrics/common:test_support",
     "//components/tabs:test_support",
     "//components/translate/core/browser:test_support",
+    "//content/public/common",
     "//content/test:test_support",
+    "//net",
     "//testing/gmock",
     "//testing/gtest",
 
@@ -281,6 +304,7 @@ source_set("unit_tests") {
       "page_load_metrics_initialize_unittest.cc",
     ]
     deps += [
+      "//chrome/browser/renderer_host",
       "//chrome/browser/ui:test_support",
       "//chrome/browser/ui/browser_window/test:test_support",
       "//chrome/browser/ui/tabs:test_support",
@@ -297,6 +321,7 @@ source_set("unit_tests") {
       "//chrome/browser/actor",
       "//chrome/browser/bookmarks",
       "//chrome/browser/content_settings:content_settings_factory",
+      "//chrome/browser/flags:flags_android",
       "//chrome/browser/history_clusters",
       "//chrome/browser/navigation_predictor",
       "//components/ukm:test_support",

@@ -13,15 +13,17 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.chrome.browser.enterprise.util.DataProtectionBridge;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.omnibox.geo.GeolocationHeader;
+import org.chromium.chrome.browser.page_load_metrics.ChromeNavigationInitiator;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.renderer_host.ChromeNavigationUiData;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.components.feature_engagement.EventConstants;
 import org.chromium.components.search_engines.TemplateUrlService;
-import org.chromium.content_public.browser.ActionModeCallbackHelper;
 import org.chromium.content_public.browser.LoadUrlParams;
+import org.chromium.content_public.browser.selection.ActionModeCallbackHelper;
 import org.chromium.ui.base.PageTransition;
 
 /** Delegate to execute a web search based on a query. */
@@ -79,6 +81,8 @@ public class WebSearchDelegate {
         loadUrlParams.setVerbatimHeaders(headers);
         loadUrlParams.setRemoveExtraHeadersOnCrossOriginRedirect(true);
         loadUrlParams.setTransitionType(PageTransition.GENERATED);
+        ChromeNavigationUiData.getOrCreate(loadUrlParams)
+                .setNavigationInitiator(ChromeNavigationInitiator.CONTEXT_MENU_SEARCH);
         return loadUrlParams;
     }
 }

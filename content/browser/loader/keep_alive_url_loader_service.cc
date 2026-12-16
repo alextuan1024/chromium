@@ -4,6 +4,7 @@
 
 #include "content/browser/loader/keep_alive_url_loader_service.h"
 
+#include <iterator>
 #include <map>
 
 #include "base/feature_list.h"
@@ -11,6 +12,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/trace_event/typed_macros.h"
+#include "base/unguessable_token.h"
 #include "content/browser/loader/keep_alive_url_loader.h"
 #include "content/browser/renderer_host/document_associated_data.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
@@ -22,6 +24,7 @@
 #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
 #include "content/public/browser/url_loader_throttles.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/content_client.h"
 #include "mojo/public/cpp/bindings/associated_receiver_set.h"
 #include "mojo/public/cpp/bindings/message.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
@@ -141,10 +144,8 @@ bool KeepAliveURLLoaderService::FactoryContext::IsFetchRetryEnabled() const {
 // The lifetime of an instance of a subclass must be the same as the owning
 // KeepAliveURLLoaderService.
 template <typename Interface,
-          template <typename>
-          class PendingReceiverType,
-          template <typename, typename>
-          class ReceiverSetType>
+          template <typename> class PendingReceiverType,
+          template <typename, typename> class ReceiverSetType>
 class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
  public:
   explicit KeepAliveURLLoaderFactoriesBase(KeepAliveURLLoaderService* service)
@@ -163,19 +164,41 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
   // Called when the BrowserContext that owns `service_` is shutting down.
   void Shutdown() {
     // Notifies every loader synchronously which may not have chance to start
-    // loading before shutting down.
+    // loading before shutting down. Snapshot WeakPtrs first because
+    // `Shutdown()` may start a deferred loader and synchronously remove it if
+    // cancelled by a throttle.
+    std::vector<base::WeakPtr<KeepAliveURLLoader>> loaders;
+    loaders.reserve(weak_ptr_loaders_.size());
     for (const auto& [_, weak_ptr_loader] : weak_ptr_loaders_) {
+      loaders.push_back(weak_ptr_loader);
+    }
+    for (const auto& weak_ptr_loader : loaders) {
       if (weak_ptr_loader) {
         weak_ptr_loader->Shutdown();
       }
     }
   }
 
-  void ClearKeepAliveURLLoadersAttemptingRetry() {
+  void ClearKeepAliveURLLoaders(
+      const StoragePartition::StorageKeyMatcherFunction& storage_key_matcher,
+      bool clear_active_loaders,
+      bool clear_inactive_loaders,
+      std::vector<base::UnguessableToken>& cancelled_active_tokens) {
     std::vector<mojo::ReceiverId> loader_ids_to_remove;
     for (const auto& [loader_id, weak_ptr_loader] : weak_ptr_loaders_) {
-      if (weak_ptr_loader &&
-          weak_ptr_loader->IsAttemptingRetry(/*include_failed_retry=*/true)) {
+      if (!weak_ptr_loader) {
+        continue;
+      }
+      const bool has_active_loader = weak_ptr_loader->HasActiveURLLoader();
+      if ((has_active_loader && !clear_active_loaders) ||
+          (!has_active_loader && !clear_inactive_loaders)) {
+        continue;
+      }
+      if (weak_ptr_loader->MatchesStorageKeyFilter(storage_key_matcher)) {
+        if (has_active_loader) {
+          cancelled_active_tokens.push_back(
+              weak_ptr_loader->GetKeepAliveToken());
+        }
         loader_ids_to_remove.push_back(loader_id);
       }
     }
@@ -231,7 +254,7 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
   // may have already be gone, e.g. a keepalive request initiated from an
   // unload handler. But as long as `context` exists, the necessary data for a
   // loader is ensured to exist.
-  raw_ptr<KeepAliveURLLoader> CreateKeepAliveURLLoader(
+  KeepAliveURLLoader* CreateKeepAliveURLLoader(
       PendingReceiverType<Interface> receiver,
       const scoped_refptr<FactoryContext>& context,
       int32_t request_id,
@@ -289,7 +312,7 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
         context->network_isolation_key, context->ukm_source_id,
         service_->storage_partition_,
         base::BindRepeating(&KeepAliveURLLoaderFactoriesBase::CreateThrottles,
-                            base::Unretained(this)),
+                            base::Unretained(this), context->throttle_factory),
         base::PassKey<KeepAliveURLLoaderService>());
     // Adds a new loader receiver to the set held by `this`, binding the pending
     // `receiver` from a renderer to `raw_loader` with `loader` as its context.
@@ -317,10 +340,17 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
   }
 
  private:
-  std::vector<std::unique_ptr<blink::URLLoaderThrottle>> CreateThrottles() {
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>> CreateThrottles(
+      const ContentBrowserClient::FetchLaterURLLoaderThrottleFactory&
+          throttle_factory) {
     if (service_->url_loader_throttles_getter_for_testing_) {
       return service_->url_loader_throttles_getter_for_testing_
           .Run();  // IN-TEST
+    }
+
+    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
+    if (throttle_factory) {
+      throttles = throttle_factory.Run();
     }
 
     // These throttles are also run by `blink::ThrottlingURLLoader`. However,
@@ -329,26 +359,31 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactoriesBase {
     // in `SearchPrefetchRequest::StartPrefetchRequest()`. The review discussion
     // in https://crrev.com/c/2552723/3 suggests that running them again in
     // browser is fine.
-    return CreateContentBrowserURLLoaderThrottlesForKeepAlive(
+    auto browser_throttles = CreateContentBrowserURLLoaderThrottlesForKeepAlive(
         service_->storage_partition_->browser_context(), FrameTreeNodeId());
+    throttles.insert(throttles.end(),
+                     std::make_move_iterator(browser_throttles.begin()),
+                     std::make_move_iterator(browser_throttles.end()));
+    return throttles;
   }
 
   void OnLoaderDisconnected() {
     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
     auto disconnected_loader_receiver_id = loader_receivers_.current_receiver();
 
-    // The context of `disconnected_loader_receiver_id`, an KeepAliveURLLoader
+    // The context of `disconnected_loader_receiver_id`, a KeepAliveURLLoader
     // object, has been removed from `loader_receivers_`, but it has to stay
-    // alive to handle subsequent updates from network service.
+    // alive to handle subsequent updates from network service. Move it into
+    // `disconnected_loaders_` before calling `OnURLLoaderDisconnected()`,
+    // because starting a deferred loader may synchronously cancel and remove
+    // it.
+    auto it = disconnected_loaders_
+                  .emplace(disconnected_loader_receiver_id,
+                           std::move(loader_receivers_.current_context()))
+                  .first;
 
     // Let the KeepAliveURLLoader object itself aware of being disconnected.
-    loader_receivers_.current_context()->OnURLLoaderDisconnected();
-
-    // Move all KeepAliveURLLoader objects into a different loader set to keep
-    // them alive until finish or being dropped.
-    disconnected_loaders_.emplace(
-        disconnected_loader_receiver_id,
-        std::move(loader_receivers_.current_context()));
+    it->second->OnURLLoaderDisconnected();
   }
 
   void RemoveLoader(mojo::ReceiverId loader_receiver_id) {
@@ -481,7 +516,7 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactories final
       return;
     }
 
-    auto raw_loader = CreateKeepAliveURLLoader(
+    auto* raw_loader = CreateKeepAliveURLLoader(
         std::move(receiver), loader_factory_receivers_.current_context(),
         request_id, options, resource_request, std::move(client),
         traffic_annotation);
@@ -491,6 +526,8 @@ class KeepAliveURLLoaderService::KeepAliveURLLoaderFactories final
 
     // `raw_loader` must only be started after the above setup.
     // For non-FetchLater requests, they should be started immediately.
+    // WARNING: `Start()` may synchronously delete `raw_loader`, so do not
+    // access `raw_loader` after this call.
     raw_loader->Start();
   }
   void Clone(mojo::PendingReceiver<network::mojom::URLLoaderFactory> receiver)
@@ -536,7 +573,8 @@ class KeepAliveURLLoaderService::FetchLaterLoaderFactories final
       mojo::PendingAssociatedReceiver<blink::mojom::FetchLaterLoaderFactory>
           receiver,
       scoped_refptr<network::SharedURLLoaderFactory> shared_url_loader_factory,
-      scoped_refptr<PolicyContainerHost> policy_container_host) {
+      scoped_refptr<PolicyContainerHost> policy_container_host,
+      WebContents* web_contents) {
     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
     CHECK(policy_container_host);
     TRACE_EVENT("loading", "FetchLaterLoaderFactories::BindFactory");
@@ -546,6 +584,12 @@ class KeepAliveURLLoaderService::FetchLaterLoaderFactories final
     // reference to `shared_url_loader_factory`.
     auto context = base::MakeRefCounted<FactoryContext>(
         std::move(shared_url_loader_factory), std::move(policy_container_host));
+    if (web_contents) {
+      context->throttle_factory =
+          GetContentClient()
+              ->browser()
+              ->CreateFetchLaterURLLoaderThrottleFactory(web_contents);
+    }
     auto weak_context = context->weak_ptr_factory.GetWeakPtr();
     loader_factory_receivers_.Add(this, std::move(receiver),
                                   std::move(context));
@@ -637,14 +681,15 @@ KeepAliveURLLoaderService::BindFetchLaterLoaderFactory(
         receiver,
     scoped_refptr<network::SharedURLLoaderFactory>
         subresource_proxying_factory_bundle,
-    scoped_refptr<PolicyContainerHost> policy_container_host) {
+    scoped_refptr<PolicyContainerHost> policy_container_host,
+    WebContents* web_contents) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   CHECK(subresource_proxying_factory_bundle);
   CHECK(policy_container_host);
 
   return fetch_later_loader_factories_->BindFactory(
       std::move(receiver), std::move(subresource_proxying_factory_bundle),
-      std::move(policy_container_host));
+      std::move(policy_container_host), web_contents);
 }
 
 void KeepAliveURLLoaderService::Shutdown() {
@@ -692,9 +737,19 @@ KeepAliveURLLoaderService::GetLoaderWithRequestIdForTesting(
       request_id);  // IN-TEST
 }
 
-void KeepAliveURLLoaderService::ClearKeepAliveURLLoadersAttemptingRetry() {
-  url_loader_factories_->ClearKeepAliveURLLoadersAttemptingRetry();
-  fetch_later_loader_factories_->ClearKeepAliveURLLoadersAttemptingRetry();
+std::vector<base::UnguessableToken>
+KeepAliveURLLoaderService::ClearKeepAliveURLLoaders(
+    const StoragePartition::StorageKeyMatcherFunction& storage_key_matcher,
+    bool clear_active_loaders,
+    bool clear_inactive_loaders) {
+  std::vector<base::UnguessableToken> cancelled_active_tokens;
+  url_loader_factories_->ClearKeepAliveURLLoaders(
+      storage_key_matcher, clear_active_loaders, clear_inactive_loaders,
+      cancelled_active_tokens);
+  fetch_later_loader_factories_->ClearKeepAliveURLLoaders(
+      storage_key_matcher, clear_active_loaders, clear_inactive_loaders,
+      cancelled_active_tokens);
+  return cancelled_active_tokens;
 }
 
 size_t KeepAliveURLLoaderService::NumLoadersForTesting() const {

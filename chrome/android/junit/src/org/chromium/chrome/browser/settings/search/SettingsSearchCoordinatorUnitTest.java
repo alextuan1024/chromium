@@ -7,7 +7,9 @@ package org.chromium.chrome.browser.settings.search;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -17,6 +19,7 @@ import static org.mockito.Mockito.when;
 
 import android.os.Bundle;
 import android.provider.Settings;
+import android.transition.Transition;
 import android.transition.TransitionManager;
 import android.view.Gravity;
 import android.view.Menu;
@@ -29,6 +32,7 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import androidx.appcompat.widget.ActionMenuView;
+import androidx.appcompat.widget.SearchView;
 import androidx.appcompat.widget.Toolbar;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentActivity;
@@ -52,7 +56,10 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.util.ReflectionHelpers;
 
 import org.chromium.base.ContextUtils;
 import org.chromium.base.Promise;
@@ -92,7 +99,6 @@ import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.identitymanager.IdentityManager;
 import org.chromium.components.sync.SyncService;
 import org.chromium.components.user_prefs.UserPrefs;
-import org.chromium.components.user_prefs.UserPrefsJni;
 import org.chromium.ui.accessibility.AccessibilityState;
 import org.chromium.ui.base.ActivityResultTracker;
 import org.chromium.ui.base.LocalizationUtils;
@@ -105,8 +111,18 @@ import java.util.concurrent.TimeUnit;
 public class SettingsSearchCoordinatorUnitTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
-    private ActivityController<FragmentActivity> mActivityController;
-    private FragmentActivity mActivity;
+    public static class TestFragmentActivity extends FragmentActivity {
+        int mInvalidateOptionsMenuCount;
+
+        @Override
+        public void invalidateOptionsMenu() {
+            mInvalidateOptionsMenuCount++;
+            super.invalidateOptionsMenu();
+        }
+    }
+
+    private ActivityController<TestFragmentActivity> mActivityController;
+    private TestFragmentActivity mActivity;
     private Toolbar mToolbar;
     @Mock private MultiColumnSettings mMultiColumnSettings;
     @Mock private SettingsContainmentHelper mContainmentHelper;
@@ -119,8 +135,6 @@ public class SettingsSearchCoordinatorUnitTest {
     private @Mock SyncService mSyncService;
     private @Mock Tracker mTracker;
     private @Mock DefaultBrowserPromoUtils mDefaultBrowserPromoUtils;
-    private @Mock UserPrefs.Natives mUserPrefsJni;
-    private @Mock PrefService mPrefService;
     private @Mock ActivityResultTracker mActivityResultTracker;
     private boolean mActivityStarted;
     @Mock private ModalDialogManager mModalDialogManager;
@@ -131,7 +145,9 @@ public class SettingsSearchCoordinatorUnitTest {
 
     @Before
     public void setUp() {
-        mActivityController = Robolectric.buildActivity(FragmentActivity.class).create();
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
+        UserPrefs.setPrefServiceForTesting(mProfile, PrefService.createForTesting());
+        mActivityController = Robolectric.buildActivity(TestFragmentActivity.class).create();
         mActivity = mActivityController.get();
         mActivity.setTheme(R.style.Theme_Chromium_Settings);
 
@@ -163,6 +179,7 @@ public class SettingsSearchCoordinatorUnitTest {
         rootView.addView(detailPane);
 
         mActivity.setContentView(rootView);
+        when(mProfile.getOriginalProfile()).thenReturn(mProfile);
 
         mCoordinator = createCoordinator(/* shownInTab= */ false);
     }
@@ -204,8 +221,8 @@ public class SettingsSearchCoordinatorUnitTest {
                 1f);
         AccessibilityState.setDelegateForTesting(null);
         LocalizationUtils.setRtlForTesting(false);
-        SettingsIndexData.reset();
-        RecentSearchQueue.getInstance().clear();
+        SettingsIndexDataHolder.resetForTesting();
+        RecentSearchQueue.getInstance(mProfile).clear();
         if (mActivityStarted) {
             mActivityController.pause().stop().destroy();
         }
@@ -268,6 +285,42 @@ public class SettingsSearchCoordinatorUnitTest {
 
         // This call should not crash.
         mCoordinator.onAccessibilityStateChanged(state, state);
+    }
+
+    @Test
+    public void testAccessibilityStateChanged_whenNotIndexed_skipsReindexing() {
+        FragmentManager childFragmentManager = mock(FragmentManager.class);
+        when(mMultiColumnSettings.getChildFragmentManagerOrNull()).thenReturn(childFragmentManager);
+        when(childFragmentManager.isStateSaved()).thenReturn(false);
+
+        var oldState =
+                new AccessibilityState.State(
+                        /* isComplexUserInteractionServiceEnabled= */ false,
+                        /* isTouchExplorationEnabled= */ false,
+                        /* isPerformGesturesEnabled= */ false,
+                        /* isAnyAccessibilityServiceEnabled= */ false,
+                        /* isAccessibilityToolPresent= */ false,
+                        /* isTextShowPasswordEnabled= */ false,
+                        /* isOnlyAutofillRunning= */ false,
+                        /* isOnlyPasswordManagersEnabled= */ false,
+                        /* isKnownScreenReaderEnabled= */ false,
+                        /* isSamsungTalkBackEnabled= */ false);
+        var newState =
+                new AccessibilityState.State(
+                        /* isComplexUserInteractionServiceEnabled= */ false,
+                        /* isTouchExplorationEnabled= */ true,
+                        /* isPerformGesturesEnabled= */ false,
+                        /* isAnyAccessibilityServiceEnabled= */ true,
+                        /* isAccessibilityToolPresent= */ false,
+                        /* isTextShowPasswordEnabled= */ false,
+                        /* isOnlyAutofillRunning= */ false,
+                        /* isOnlyPasswordManagersEnabled= */ false,
+                        /* isKnownScreenReaderEnabled= */ false,
+                        /* isSamsungTalkBackEnabled= */ false);
+
+        // Index has not been built yet, so accessibility changes must not trigger indexing.
+        mCoordinator.onAccessibilityStateChanged(oldState, newState);
+        assertTrue(SettingsIndexDataHolder.getForProfile(mProfile).needsIndexing());
     }
 
     @Test
@@ -494,7 +547,6 @@ public class SettingsSearchCoordinatorUnitTest {
     }
 
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     @Config(qualifiers = "w800dp-h1280dp")
     public void testSingleColumnSearchUiWidth_withoutSettingsInTab_accountsForToolbarPadding() {
         setUpMultiColumnSettings();
@@ -549,7 +601,6 @@ public class SettingsSearchCoordinatorUnitTest {
     }
 
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     @Config(qualifiers = "w800dp-h1280dp")
     public void testSingleColumnSearchUiWidth_inRtl_withMenuIcon_adjustsEndMargin() {
         // Enable RTL layout direction.
@@ -626,10 +677,10 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     @Config(qualifiers = "w800dp-h1280dp")
-    public void testUpdateHelpMenuVisibility_withSettingsInTab_withMenuItems_showsMenu() {
+    public void testUpdateOptionsMenuVisibility_withSettingsInTab_withMenuItems_showsMenu() {
         mCoordinator = createCoordinator(/* shownInTab= */ true);
         mToolbar.getMenu().add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
-        mCoordinator.updateHelpMenuVisibility();
+        mCoordinator.updateOptionsMenuVisibility();
         ShadowLooper.idleMainLooper();
 
         assertEquals(View.VISIBLE, getActionMenuView().getVisibility());
@@ -638,10 +689,10 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     @Config(qualifiers = "w800dp-h1280dp")
-    public void testUpdateHelpMenuVisibility_withSettingsInTab_withoutMenuItems_hidesMenu() {
+    public void testUpdateOptionsMenuVisibility_withSettingsInTab_withoutMenuItems_hidesMenu() {
         mCoordinator = createCoordinator(/* shownInTab= */ true);
         mToolbar.getMenu().clear();
-        mCoordinator.updateHelpMenuVisibility();
+        mCoordinator.updateOptionsMenuVisibility();
         ShadowLooper.idleMainLooper();
 
         assertEquals(View.GONE, getActionMenuView().getVisibility());
@@ -650,32 +701,125 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
     @Config(qualifiers = "w800dp-h1280dp")
-    public void testUpdateHelpMenuVisibility_withSettingsInTab_inSearchState_hidesMenu() {
+    public void testUpdateOptionsMenuVisibility_withSettingsInTab_inSearchState_hidesMenu() {
         mCoordinator = createCoordinator(/* shownInTab= */ true);
         mToolbar.getMenu().add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
         mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_SEARCH);
-        mCoordinator.updateHelpMenuVisibility();
+        mCoordinator.updateOptionsMenuVisibility();
         ShadowLooper.idleMainLooper();
 
         assertEquals(View.GONE, getActionMenuView().getVisibility());
     }
 
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
-    public void testUpdateHelpMenuVisibility_withoutSettingsInTab_showsMenu() {
-        mToolbar.getMenu().clear();
-        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_SETTINGS);
-        mCoordinator.updateHelpMenuVisibility();
+    @EnableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
+    @Config(qualifiers = "w800dp-h1280dp")
+    public void testUpdateOptionsMenuVisibility_withSettingsInTab_inResultsState_showsDeleteMenu() {
+        mCoordinator = createCoordinator(/* shownInTab= */ true);
+        mToolbar.getMenu().add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_RESULTS);
+        mCoordinator.updateOptionsMenuVisibility();
         ShadowLooper.idleMainLooper();
 
         assertEquals(View.VISIBLE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    @EnableFeatures({ChromeFeatureList.SETTINGS_IN_TAB})
+    @Config(qualifiers = "w800dp-h1280dp")
+    public void
+            testUpdateOptionsMenuVisibility_withSettingsInTab_inResultsState_withoutMenuItems_hidesMenu() {
+        mCoordinator = createCoordinator(/* shownInTab= */ true);
+        mToolbar.getMenu().clear();
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_RESULTS);
+        mCoordinator.updateOptionsMenuVisibility();
+        ShadowLooper.idleMainLooper();
+
+        assertEquals(View.GONE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    public void testUpdateOptionsMenuVisibility_withoutSettingsInTab_showsMenu() {
+        mToolbar.getMenu().clear();
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_SETTINGS);
+        mCoordinator.updateOptionsMenuVisibility();
+        ShadowLooper.idleMainLooper();
+
+        assertEquals(View.VISIBLE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    public void
+            testUpdateOptionsMenuVisibility_withoutSettingsInTab_inResultsState_withMenuItems_showsMenu() {
+        mToolbar.getMenu().clear();
+        mToolbar.getMenu().add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_RESULTS);
+        mCoordinator.updateOptionsMenuVisibility();
+        ShadowLooper.idleMainLooper();
+
+        assertEquals(View.VISIBLE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    public void
+            testUpdateOptionsMenuVisibility_withoutSettingsInTab_inResultsState_withoutMenuItems_hidesMenu() {
+        mToolbar.getMenu().clear();
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_RESULTS);
+        mCoordinator.updateOptionsMenuVisibility();
+        ShadowLooper.idleMainLooper();
+
+        assertEquals(View.GONE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    public void
+            testUpdateOptionsMenuVisibility_withoutSettingsInTab_inSearchState_withMenuItems_hidesMenu() {
+        mToolbar.getMenu().clear();
+        mToolbar.getMenu().add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
+        getActionMenuView().addView(new SearchView(mActivity));
+        mCoordinator.setFragmentState(SettingsSearchCoordinator.FS_SEARCH);
+        mCoordinator.updateOptionsMenuVisibility();
+        ShadowLooper.idleMainLooper();
+
+        assertEquals(View.GONE, getActionMenuView().getVisibility());
+    }
+
+    @Test
+    public void testEnterAndExitSearchState_notShownInTab_invalidatesOptionsMenu() {
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
+        setUpMultiColumnSettings();
+        mCoordinator.initializeSearchUi(null);
+        ShadowLooper.idleMainLooper();
+
+        mActivity.mInvalidateOptionsMenuCount = 0;
+        mCoordinator.enterSearchState(/* isRestored= */ false);
+        assertEquals(1, mActivity.mInvalidateOptionsMenuCount);
+
+        mCoordinator.exitSearchState();
+        assertEquals(2, mActivity.mInvalidateOptionsMenuCount);
+    }
+
+    @Test
+    public void testEnterAndExitSearchState_shownInTab_doesNotInvalidateOptionsMenu() {
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
+        setUpMultiColumnSettings();
+        mCoordinator = createCoordinator(/* shownInTab= */ true);
+        mCoordinator.initializeSearchUi(null);
+        ShadowLooper.idleMainLooper();
+
+        mActivity.mInvalidateOptionsMenuCount = 0;
+        mCoordinator.enterSearchState(/* isRestored= */ false);
+        assertEquals(0, mActivity.mInvalidateOptionsMenuCount);
+
+        mCoordinator.exitSearchState();
+        assertEquals(0, mActivity.mInvalidateOptionsMenuCount);
     }
 
     /** Regression test for https://crbug.com/545872336. */
     @Test
-    public void testUpdateHelpMenuVisibility_whenDestroyed_doesNotCrash() {
+    public void testUpdateOptionsMenuVisibility_whenDestroyed_doesNotCrash() {
         mUseMultiColumn = false;
-        mCoordinator.updateHelpMenuVisibility();
+        mCoordinator.updateOptionsMenuVisibility();
 
         // Destroy the coordinator before the posted Runnable executes on the Looper (e.g. during
         // theme change / Activity recreation).
@@ -919,7 +1063,7 @@ public class SettingsSearchCoordinatorUnitTest {
 
     @Test
     public void testExitSearchIfOpen_whenBrowsingResults_leavesSearch() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
 
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
@@ -1007,7 +1151,7 @@ public class SettingsSearchCoordinatorUnitTest {
     /** Regression test for https://crbug.com/572594190. */
     @Test
     public void testStaleIndexWhileBrowsingResults_rebuildsAndRefreshesResultsOnReturn() {
-        SettingsIndexData indexData = SettingsIndexData.createInstance();
+        SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(mProfile);
         indexData.resetNeedsIndexing();
         var entry =
                 new SettingsIndexData.Entry.Builder(
@@ -1065,7 +1209,7 @@ public class SettingsSearchCoordinatorUnitTest {
     /** Regression test for https://crbug.com/572594190. */
     @Test
     public void testRecentSearches_omitEntriesNoLongerInIndex() {
-        SettingsIndexData indexData = SettingsIndexData.createInstance();
+        SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(mProfile);
         indexData.resetNeedsIndexing();
         var themeEntry =
                 new SettingsIndexData.Entry.Builder(
@@ -1082,8 +1226,8 @@ public class SettingsSearchCoordinatorUnitTest {
                                 "ManageSyncSettings")
                         .build();
         indexData.addEntry(themeEntry.id, themeEntry);
-        RecentSearchQueue.getInstance().add(themeEntry);
-        RecentSearchQueue.getInstance().add(signOutEntry);
+        RecentSearchQueue.getInstance(mProfile).add(themeEntry);
+        RecentSearchQueue.getInstance(mProfile).add(signOutEntry);
 
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
@@ -1113,7 +1257,7 @@ public class SettingsSearchCoordinatorUnitTest {
         // enterSearchState() from attempting to build the real search index across all
         // registered settings fragments in SearchIndexProviderRegistry (which requires
         // native/feature flag configuration in unit tests).
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
 
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
@@ -1136,8 +1280,8 @@ public class SettingsSearchCoordinatorUnitTest {
         assertNotNull(queryContainer);
         assertEquals(View.VISIBLE, searchBox.getVisibility());
         assertEquals(View.GONE, queryContainer.getVisibility());
-        assertNotNull(SettingsIndexData.getInstance());
-        assertFalse(SettingsIndexData.getInstance().needsIndexing());
+        assertNotNull(SettingsIndexDataHolder.getForProfile(mProfile));
+        assertFalse(SettingsIndexDataHolder.getForProfile(mProfile).needsIndexing());
 
         // 1. Click search box to enter search state in multi-column mode.
         searchBox.performClick();
@@ -1219,7 +1363,7 @@ public class SettingsSearchCoordinatorUnitTest {
 
     @Test
     public void testClickSearchIcon_entersSearchState() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
 
@@ -1244,7 +1388,7 @@ public class SettingsSearchCoordinatorUnitTest {
 
     @Test
     public void testTouchSearchBox_whenUnfocused_entersSearchState() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
         mCoordinator = createCoordinator(/* shownInTab= */ true);
@@ -1279,7 +1423,7 @@ public class SettingsSearchCoordinatorUnitTest {
 
     @Test
     public void testTouchSearchBox_whenUnfocused_dragDoesNotEnterSearchState() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = true;
         mCoordinator = createCoordinator(/* shownInTab= */ true);
@@ -1327,7 +1471,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
     public void testClickSearchLensButton_onlyEntersSearchStateWhenIntendedVisible() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         when(mMultiColumnSettings.isLayoutOpen()).thenReturn(false);
@@ -1416,7 +1560,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
     public void testSetSearchLensButtonVisible_reverseDuringFadeOut_endsVisible() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         // Attach the activity window so laid-out views have a valid WindowId (required by
         // android.transition.Transition#pause and #forceToEnd when matching running animators).
         View decor = mActivity.getWindow().getDecorView();
@@ -1534,7 +1678,7 @@ public class SettingsSearchCoordinatorUnitTest {
      */
     @Test
     public void testOnTitleUpdated_duringFragmentTransaction_doesNotCrash() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         mActivityController.start().resume();
@@ -1604,7 +1748,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     public void
             testResultFragmentFinishesItself_inSingleColumnMode_returnsToSearchAndExitsCleanly() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         mActivityController.start().resume();
@@ -1686,20 +1830,38 @@ public class SettingsSearchCoordinatorUnitTest {
     /**
      * Regression test for crbug.com/574207996: When SettingsIndexData is created statically (e.g.
      * via ensureIndexBuilt() during breadcrumb computation in SettingsActivity.onCreate()) without
-     * the user ever entering search mode, destroying the coordinator must still reset the static
-     * SettingsIndexData singleton so stale entries do not leak into subsequent Settings sessions.
+     * the user ever entering search mode, destroying the coordinator must still reset that
+     * profile's SettingsIndexData so stale entries do not leak into subsequent Settings sessions.
      */
     @Test
     public void testDestroy_resetsIndexDataWhenBuiltStaticallyWithoutEnteringSearch() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         SettingsIndexData indexData =
                 SettingsSearchCoordinator.ensureIndexBuilt(mActivity, mProfile);
         assertNotNull(indexData);
-        assertNotNull(SettingsIndexData.getInstance());
+        assertFalse(indexData.needsIndexing());
 
         mCoordinator.destroy();
 
-        assertNull(SettingsIndexData.getInstance());
+        SettingsIndexData newIndexData = SettingsIndexDataHolder.getForProfile(mProfile);
+        assertNotSame(indexData, newIndexData);
+        assertTrue(newIndexData.needsIndexing());
+    }
+
+    @Test
+    public void testDestroy_doesNotResetOtherProfilesIndexData() {
+        Profile otherProfile = mock(Profile.class);
+        when(otherProfile.getOriginalProfile()).thenReturn(otherProfile);
+        SettingsIndexData indexData = SettingsIndexDataHolder.getForProfile(mProfile);
+        indexData.resetNeedsIndexing();
+        SettingsIndexData otherIndexData = SettingsIndexDataHolder.getForProfile(otherProfile);
+        otherIndexData.resetNeedsIndexing();
+
+        mCoordinator.destroy();
+
+        assertNotSame(indexData, SettingsIndexDataHolder.getForProfile(mProfile));
+        assertSame(otherIndexData, SettingsIndexDataHolder.getForProfile(otherProfile));
+        assertFalse(otherIndexData.needsIndexing());
     }
 
     /**
@@ -1762,8 +1924,6 @@ public class SettingsSearchCoordinatorUnitTest {
 
     private MainSettings attachRealMainSettings() {
         setUpMainSettingsDependencies();
-        UserPrefsJni.setInstanceForTesting(mUserPrefsJni);
-        when(mUserPrefsJni.get(any())).thenReturn(mPrefService);
         when(mIdentityServicesProvider.getIdentityManager(any())).thenReturn(mIdentityManager);
         AccountManagerFacadeProvider.setInstanceForTests(mAccountManagerFacade);
         when(mAccountManagerFacade.getAccounts()).thenReturn(new Promise<>());
@@ -1805,9 +1965,11 @@ public class SettingsSearchCoordinatorUnitTest {
     @DisableFeatures({
         ChromeFeatureList.AUTOFILL_AI_WITH_DATA_SCHEMA,
         ChromeFeatureList.SETTINGS_IA_REORGANIZATION,
+        ChromeFeatureList.TTC,
         SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT,
         SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING,
-        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS
+        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS,
+        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS_PART2
     })
     public void
             testRealMainSettingsCreatePreferences_whenFlagOn_addsHiddenHeaderUntilListenerSet() {
@@ -1867,9 +2029,11 @@ public class SettingsSearchCoordinatorUnitTest {
         ChromeFeatureList.AUTOFILL_AI_WITH_DATA_SCHEMA,
         ChromeFeatureList.SETTINGS_IA_REORGANIZATION,
         ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX,
+        ChromeFeatureList.TTC,
         SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT,
         SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING,
-        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS
+        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS,
+        SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS_PART2
     })
     public void testRealMainSettingsCreatePreferences_whenFlagOff_doesNotAddSearchHeader() {
         MainSettings mainSettings = attachRealMainSettings();
@@ -1880,7 +2044,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
     public void testSingleColumnFlagOn_showsHeaderHidesAppBarSearchBoxAndClickEntersSearch() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         when(mMultiColumnSettings.isLayoutOpen()).thenReturn(false);
@@ -2110,7 +2274,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
     public void testSetSearchBoxCollapsed_updatesLensButtonAndResetsOnEnterSearch() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         when(mMultiColumnSettings.isLayoutOpen()).thenReturn(false);
@@ -2351,7 +2515,7 @@ public class SettingsSearchCoordinatorUnitTest {
     @Test
     @EnableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
     public void testEnterSearchFromLens_resetsLensAndResyncsOnPanelClosed() {
-        SettingsIndexData.createInstance().resetNeedsIndexing();
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
         setUpMultiColumnSettings();
         mUseMultiColumn = false;
         when(mMultiColumnSettings.isLayoutOpen()).thenReturn(false);
@@ -2534,5 +2698,232 @@ public class SettingsSearchCoordinatorUnitTest {
         assertTrue(lensFocused[0]);
         assertFalse(headerRowFocused[0]);
         assertFalse(searchBoxFocused[0]);
+    }
+
+    /** Captures the transition passed to {@link TransitionManager#beginDelayedTransition}. */
+    @Implements(TransitionManager.class)
+    public static class ShadowTransitionManagerForCancel {
+        private static @Nullable Transition sLastTransition;
+
+        @Implementation
+        protected static void beginDelayedTransition(ViewGroup sceneRoot, Transition transition) {
+            sLastTransition = transition;
+        }
+
+        static void cancelLastTransition() {
+            assertNotNull(sLastTransition);
+            ReflectionHelpers.callInstanceMethod(sLastTransition, "cancel");
+        }
+
+        static void reset() {
+            sLastTransition = null;
+        }
+    }
+
+    private SlidingPaneLayout.PanelSlideListener setUpSingleColumnWithSlideListener(
+            boolean layOutRootView) {
+        SettingsIndexDataHolder.getForProfile(mProfile).resetNeedsIndexing();
+        FragmentManager childFragmentManager = mActivity.getSupportFragmentManager();
+        when(mMultiColumnSettings.getChildFragmentManagerOrNull()).thenReturn(childFragmentManager);
+        mUseMultiColumn = false;
+        when(mMultiColumnSettings.isLayoutOpen()).thenReturn(false);
+
+        SlidingPaneLayout.PanelSlideListener[] capturedListener =
+                new SlidingPaneLayout.PanelSlideListener[1];
+        SlidingPaneLayout slidingPane =
+                new SlidingPaneLayout(mActivity) {
+                    @Override
+                    public void addPanelSlideListener(PanelSlideListener listener) {
+                        capturedListener[0] = listener;
+                        super.addPanelSlideListener(listener);
+                    }
+                };
+        when(mMultiColumnSettings.getView()).thenReturn(slidingPane);
+        when(mMultiColumnSettings.requireView()).thenReturn(slidingPane);
+        when(mMultiColumnSettings.getSlidingPaneLayout()).thenReturn(slidingPane);
+        when(mMultiColumnSettings.getSlidingPaneLayoutOrNull()).thenReturn(slidingPane);
+
+        mCoordinator.initializeSearchUi(null);
+        ShadowLooper.idleMainLooper();
+        if (layOutRootView) {
+            layoutRootView();
+            ShadowLooper.idleMainLooper();
+        }
+        assertNotNull(capturedListener[0]);
+        return capturedListener[0];
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
+    public void testShowUiInSingleColumn_animatedTransition_guardsClickAndRestoresOnEnd() {
+        View decor = mActivity.getWindow().getDecorView();
+        mActivity.getWindowManager().addView(decor, mActivity.getWindow().getAttributes());
+        ViewGroup rootView = mActivity.findViewById(R.id.settings_activity);
+        try {
+            SlidingPaneLayout.PanelSlideListener slideListener =
+                    setUpSingleColumnWithSlideListener(/* layOutRootView= */ true);
+            View searchBox = mActivity.findViewById(R.id.search_box);
+            View detailPane = mActivity.findViewById(R.id.preferences_detail);
+
+            // Hide search box and let the hide transition settle.
+            slideListener.onPanelOpened(detailPane);
+            rootView.getViewTreeObserver().dispatchOnPreDraw();
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            assertEquals(View.GONE, searchBox.getVisibility());
+
+            // Show search box: transitioning guard blocks readiness and clicks until transition
+            // end.
+            slideListener.onPanelClosed(detailPane);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertFalse(mCoordinator.isSearchOpen());
+
+            rootView.getViewTreeObserver().dispatchOnPreDraw();
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertFalse(mCoordinator.isSearchOpen());
+
+            // Completing the transition clears the flag and restores the click listener.
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertTrue(mCoordinator.isSearchOpen());
+        } finally {
+            TransitionManager.endTransitions(rootView);
+            mActivity.getWindowManager().removeViewImmediate(decor);
+        }
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
+    public void
+            testShowUiInSingleColumn_reentrantWhileTransitioning_endsTransitionAndRestoresClick() {
+        View decor = mActivity.getWindow().getDecorView();
+        mActivity.getWindowManager().addView(decor, mActivity.getWindow().getAttributes());
+        ViewGroup rootView = mActivity.findViewById(R.id.settings_activity);
+        try {
+            SlidingPaneLayout.PanelSlideListener slideListener =
+                    setUpSingleColumnWithSlideListener(/* layOutRootView= */ true);
+            View searchBox = mActivity.findViewById(R.id.search_box);
+            View detailPane = mActivity.findViewById(R.id.preferences_detail);
+
+            // 1. Re-entrant show mid-animation ends the running hide transition and keeps the box
+            // visible after the looper advances.
+            slideListener.onPanelOpened(detailPane);
+            rootView.getViewTreeObserver().dispatchOnPreDraw();
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+
+            slideListener.onPanelClosed(detailPane);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+
+            // 2. Re-entrant show before pre-draw cancels the pending hide transition (where
+            // onTransitionEnd never fires), clears the flag, and restores the click listener.
+            slideListener.onPanelOpened(detailPane);
+            slideListener.onPanelClosed(detailPane);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+
+            // Subsequent pre-draw and looper idle must not re-wedge the flag or hide the box.
+            rootView.getViewTreeObserver().dispatchOnPreDraw();
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertTrue(mCoordinator.isSearchOpen());
+        } finally {
+            TransitionManager.endTransitions(rootView);
+            mActivity.getWindowManager().removeViewImmediate(decor);
+        }
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
+    public void testShowUiInSingleColumn_beforeParentLaidOut_skipsTransitionAndRestoresClick() {
+        SlidingPaneLayout.PanelSlideListener slideListener =
+                setUpSingleColumnWithSlideListener(/* layOutRootView= */ false);
+        ViewGroup rootView = mActivity.findViewById(R.id.settings_activity);
+        View appBar = mActivity.findViewById(R.id.app_bar_layout);
+        // Lay out only app_bar_layout so width is initialized while parentView is not laid out.
+        appBar.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY));
+        appBar.layout(0, 0, 1000, 100);
+        mCoordinator.updateSingleColumnSearchUiWidth();
+        assertFalse(rootView.isLaidOut());
+
+        View searchBox = mActivity.findViewById(R.id.search_box);
+        View detailPane = mActivity.findViewById(R.id.preferences_detail);
+
+        // Hide directly (leaving mIsSearchBoxTransitioning false) and clear the click listener so
+        // only !parentView.isLaidOut() routes onPanelClosed() into the non-animated else path.
+        searchBox.setVisibility(View.GONE);
+        searchBox.setOnClickListener(null);
+        slideListener.onPanelClosed(detailPane);
+        assertEquals(View.VISIBLE, searchBox.getVisibility());
+        searchBox.performClick();
+        assertTrue(mCoordinator.isSearchOpen());
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
+    @Config(shadows = {ShadowTransitionManagerForCancel.class})
+    public void testShowUiInSingleColumn_onTransitionCancel_clearsFlagAndRestoresClick() {
+        View decor = mActivity.getWindow().getDecorView();
+        mActivity.getWindowManager().addView(decor, mActivity.getWindow().getAttributes());
+        try {
+            SlidingPaneLayout.PanelSlideListener slideListener =
+                    setUpSingleColumnWithSlideListener(/* layOutRootView= */ true);
+            View searchBox = mActivity.findViewById(R.id.search_box);
+            View detailPane = mActivity.findViewById(R.id.preferences_detail);
+
+            searchBox.setVisibility(View.GONE);
+            slideListener.onPanelClosed(detailPane);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertFalse(mCoordinator.isSearchOpen());
+
+            ShadowTransitionManagerForCancel.cancelLastTransition();
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+            searchBox.performClick();
+            assertTrue(mCoordinator.isSearchOpen());
+        } finally {
+            ShadowTransitionManagerForCancel.reset();
+            mActivity.getWindowManager().removeViewImmediate(decor);
+        }
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.SETTINGS_SEARCH_COLLAPSIBLE_SEARCH_BOX)
+    public void testIsSearchBoxReadyForTesting_falseWhileSlidingInSingleColumn() {
+        View decor = mActivity.getWindow().getDecorView();
+        mActivity.getWindowManager().addView(decor, mActivity.getWindow().getAttributes());
+        try {
+            setUpSingleColumnWithSlideListener(/* layOutRootView= */ true);
+            View searchBox = mActivity.findViewById(R.id.search_box);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+
+            mCoordinator.onSlideStateUpdated(MultiColumnSettings.SlideState.CLOSING);
+            assertEquals(View.VISIBLE, searchBox.getVisibility());
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+
+            mCoordinator.onSlideStateUpdated(MultiColumnSettings.SlideState.OPENING);
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+
+            mCoordinator.onSlideStateUpdated(MultiColumnSettings.SlideState.OPENED);
+            assertFalse(mCoordinator.isSearchBoxReadyForTesting());
+
+            mCoordinator.onSlideStateUpdated(MultiColumnSettings.SlideState.CLOSED);
+            assertTrue(mCoordinator.isSearchBoxReadyForTesting());
+        } finally {
+            mActivity.getWindowManager().removeViewImmediate(decor);
+        }
     }
 }

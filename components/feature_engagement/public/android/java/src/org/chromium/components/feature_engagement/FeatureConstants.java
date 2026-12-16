@@ -18,6 +18,7 @@ import java.lang.annotation.RetentionPolicy;
 @StringDef({
     // FEATURE_CONSTANTS_JAVA_STRING_DEF_START
     // keep-sorted start
+    FeatureConstants.ACCOUNT_SETTINGS_AVATAR_CUSTOMIZATION,
     FeatureConstants.ACCOUNT_SETTINGS_HISTORY_SYNC,
     FeatureConstants.ADAPTIVE_BUTTON_IN_TOP_TOOLBAR_CUSTOMIZATION_ADD_TO_BOOKMARKS_FEATURE,
     FeatureConstants.ADAPTIVE_BUTTON_IN_TOP_TOOLBAR_CUSTOMIZATION_NEW_TAB_FEATURE,
@@ -31,6 +32,7 @@ import java.lang.annotation.RetentionPolicy;
     FeatureConstants.ANDROID_BOTTOM_BAR_ADDRESS_BAR,
     FeatureConstants.ANDROID_BOTTOM_BAR_EDUCATION,
     FeatureConstants.ANDROID_BOTTOM_BAR_EDUCATION_TOOLTIPS,
+    FeatureConstants.ANDROID_BOTTOM_BAR_GLIC_STANDALONE,
     FeatureConstants.ANDROID_TAB_DECLUTTER_FEATURE,
     FeatureConstants.ANDROID_TIPS_OPT_IN_PROMO_FEATURE,
     FeatureConstants.ANDROID_VERTICAL_TABS_NEW_LABEL,
@@ -76,10 +78,10 @@ import java.lang.annotation.RetentionPolicy;
     FeatureConstants.GENERIC_ALWAYS_TRIGGER_HELP_UI_FEATURE,
     FeatureConstants.GESTURE_USER_EDUCATION,
     FeatureConstants.GLIC_PROMO_ANDROID_FEATURE,
-    FeatureConstants.IDENTITY_DISC_FEATURE,
     FeatureConstants.INSTANCE_SWITCHER,
     FeatureConstants.INTERRUPTIVE_IPH_COOLDOWN_GROUP,
     FeatureConstants.IPH_EXTENSIONS_MANAGE_APP_MENU_FEATURE,
+    FeatureConstants.IPH_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL,
     FeatureConstants.IPH_EXTENSIONS_MANAGE_TOOLBAR_FEATURE,
     FeatureConstants.IPH_EXTENSIONS_PINNED_BY_DEFAULT_FEATURE,
     FeatureConstants.IPH_INCOGNITO_INDICATOR_CLOSE_ALL_WINDOWS,
@@ -90,7 +92,6 @@ import java.lang.annotation.RetentionPolicy;
     FeatureConstants.IPH_TAB_TEARING_XR,
     FeatureConstants.IPH_TOUCH_TO_SEARCH_CALLOUT,
     FeatureConstants.KEYBOARD_ACCESSORY_ACCOUNT_NAME_EMAIL_SUGGESTION_FEATURE,
-    FeatureConstants.KEYBOARD_ACCESSORY_AT_MEMORY_FEATURE,
     FeatureConstants.KEYBOARD_ACCESSORY_AUTOFILL_AI_SPII_DISCLAIMER_FEATURE,
     FeatureConstants.KEYBOARD_ACCESSORY_AUTOFILL_AI_VALUABLES_FEATURE,
     FeatureConstants.KEYBOARD_ACCESSORY_ENABLE_LOYALTY_CARDS_FEATURE,
@@ -141,6 +142,7 @@ import java.lang.annotation.RetentionPolicy;
     FeatureConstants.TAB_GROUP_SHARE_NOTIFICATION_BUBBLE_ON_STRIP_FEATURE,
     FeatureConstants.TAB_GROUP_SHARE_UPDATE_FEATURE,
     FeatureConstants.TAB_GROUP_SHARE_VERSION_UPDATE_FEATURE,
+    FeatureConstants.TAB_GROUP_SYNC_APP_MENU_FEATURE,
     FeatureConstants.TAB_GROUP_SYNC_ON_STRIP_FEATURE,
     FeatureConstants.TAB_PICKER_SELECT_TABS_FEATURE,
     FeatureConstants.TAB_SWITCHER_ADD_TO_GROUP,
@@ -155,6 +157,12 @@ import java.lang.annotation.RetentionPolicy;
 @NullMarked
 public @interface FeatureConstants {
     // FEATURE_CONSTANTS_JAVA_INTERFACE_START
+    /**
+     * Shows the user that tapping the avatar of the Account settings opens the Google Account
+     * profile picture picker.
+     */
+    String ACCOUNT_SETTINGS_AVATAR_CUSTOMIZATION = "IPH_AccountSettingsAvatarCustomization";
+
     String ACCOUNT_SETTINGS_HISTORY_SYNC = "IPH_AccountSettingsHistorySync";
 
     String ADAPTIVE_BUTTON_IN_TOP_TOOLBAR_CUSTOMIZATION_ADD_TO_BOOKMARKS_FEATURE =
@@ -194,6 +202,9 @@ public @interface FeatureConstants {
 
     /** Bottom bar education tooltip tour shown after the user opts in. */
     String ANDROID_BOTTOM_BAR_EDUCATION_TOOLTIPS = "IPH_AndroidBottomBarEducationTooltips";
+
+    /** Standalone tooltip pointing at the Gemini button when it appears after onboarding. */
+    String ANDROID_BOTTOM_BAR_GLIC_STANDALONE = "IPH_AndroidBottomBarGlicStandalone";
 
     String ANDROID_TAB_DECLUTTER_FEATURE = "IPH_AndroidTabDeclutter";
     String ANDROID_TIPS_OPT_IN_PROMO_FEATURE = "IPH_AndroidTipsOptInPromo";
@@ -305,12 +316,6 @@ public @interface FeatureConstants {
     String GLIC_PROMO_ANDROID_FEATURE = "IPH_GlicPromoAndroid";
 
     /**
-     * An IPH feature prompting user to tap on identity disc to navigate to "Sync and Google
-     * services" preferences.
-     */
-    String IDENTITY_DISC_FEATURE = "IPH_IdentityDisc";
-
-    /**
      * An IPH feature prompting user that app menu has a menu for managing multiple Chrome windows
      * with instance switcher.
      */
@@ -324,6 +329,12 @@ public @interface FeatureConstants {
      * their extensions in the app menu.
      */
     String IPH_EXTENSIONS_MANAGE_APP_MENU_FEATURE = "IPH_ExtensionsManageAppMenu";
+
+    /**
+     * An IPH feature that informs users how to manage site access for a newly installed extension
+     * whose permissions are withheld on click.
+     */
+    String IPH_EXTENSIONS_MANAGE_SITE_ACCESS_TUTORIAL = "IPH_ExtensionsManageSiteAccessTutorial";
 
     /**
      * An IPH feature that shows after the first extension is installed to inform users to manage
@@ -360,8 +371,6 @@ public @interface FeatureConstants {
 
     String KEYBOARD_ACCESSORY_ACCOUNT_NAME_EMAIL_SUGGESTION_FEATURE =
             "IPH_AutofillAccountNameEmailSuggestion";
-
-    String KEYBOARD_ACCESSORY_AT_MEMORY_FEATURE = "IPH_AutofillAtMemory";
 
     String KEYBOARD_ACCESSORY_AUTOFILL_AI_SPII_DISCLAIMER_FEATURE =
             "IPH_AutofillAmbientAutofillSpiiDisclaimer";
@@ -523,6 +532,12 @@ public @interface FeatureConstants {
      * the user updates their version of Chrome and regains access to shared tab groups.
      */
     String TAB_GROUP_SHARE_VERSION_UPDATE_FEATURE = "IPH_TabGroupShareVersionUpdate";
+
+    /**
+     * An IPH feature prompting users that all their tab groups can be found in the 'Tab groups' app
+     * menu entry.
+     */
+    String TAB_GROUP_SYNC_APP_MENU_FEATURE = "IPH_TabGroupSyncAppMenu";
 
     /** An IPH feature to show when tab group is synced across devices. */
     String TAB_GROUP_SYNC_ON_STRIP_FEATURE = "IPH_TabGroupSyncOnStrip";

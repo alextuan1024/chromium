@@ -82,6 +82,9 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
   registry->RegisterBooleanPref(kOmniboxEverywhereEphemeralModel, false);
 #endif
   registry->RegisterFilePathPref(kLastTargetProfileDir, base::FilePath());
+  registry->RegisterIntegerPref(kTaskbarPinNudgeQueryCount, 0);
+  registry->RegisterBooleanPref(kTaskbarPinNudgeDismissed, false);
+  registry->RegisterIntegerPref(kTaskbarPinNudgeIgnoreCount, 0);
 }
 
 void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
@@ -93,6 +96,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterIntegerPref(kFreImpressionCount, 0);
   registry->RegisterBooleanPref(kFreIntroDismissed, false);
   registry->RegisterIntegerPref(kFreIntroImpressionCount, 0);
+  registry->RegisterBooleanPref(kFreSeenWithNonGoogleDse, false);
   registry->RegisterBooleanPref(kFreShortcutSetupDismissed, false);
   registry->RegisterIntegerPref(kFreShortcutSetupImpressionCount, 0);
   registry->RegisterBooleanPref(kFreShortcutReminderDismissed, false);
@@ -304,6 +308,7 @@ void ResetProfilePrefs(Profile* profile) {
       kFreImpressionCount,
       kFreIntroDismissed,
       kFreIntroImpressionCount,
+      kFreSeenWithNonGoogleDse,
       kFreShortcutSetupDismissed,
       kFreShortcutSetupImpressionCount,
       kFreShortcutReminderDismissed,
@@ -330,6 +335,9 @@ void ResetLocalStatePrefs(PrefService* local_state) {
       kOmniboxEverywhereLaunchOnStartup,
       kOmniboxEverywhereEphemeralModel,
       kLastTargetProfileDir,
+      kTaskbarPinNudgeQueryCount,
+      kTaskbarPinNudgeDismissed,
+      kTaskbarPinNudgeIgnoreCount,
   };
   for (std::string_view pref_name : kLocalStatePrefsToClear) {
     if (local_state->FindPreference(pref_name)) {

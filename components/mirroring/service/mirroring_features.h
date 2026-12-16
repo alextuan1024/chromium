@@ -11,10 +11,6 @@
 #include "build/build_config.h"
 
 namespace mirroring::features {
-// TODO(crbug.com/40255351): Should be removed once working properly.
-COMPONENT_EXPORT(MIRRORING_SERVICE)
-BASE_DECLARE_FEATURE(kCastEnableStreamingWithHiDPI);
-
 COMPONENT_EXPORT(MIRRORING_SERVICE)
 BASE_DECLARE_FEATURE(kCastStreaming60fps);
 
@@ -33,6 +29,13 @@ BASE_DECLARE_FEATURE(kCastMirroringNativeNV12);
 // video frames are dropped. crbug.com/572902679
 COMPONENT_EXPORT(MIRRORING_SERVICE)
 BASE_DECLARE_FEATURE(kCastStreamingGradualBandwidthBackoff);
+
+// Negotiates Differentiated Services Code Point (DSCP) marking with the
+// receiver, so that routers that honor DSCP can prioritize Cast Streaming
+// packets. Marking is best effort and is skipped where the platform does not
+// support it.
+COMPONENT_EXPORT(MIRRORING_SERVICE)
+BASE_DECLARE_FEATURE(kCastStreamingDscp);
 
 // Which video frame drops count as a congestion signal.
 enum class CongestionSignal {

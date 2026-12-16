@@ -20,14 +20,15 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
   registry->RegisterBooleanPref(
       prefs::kIOSGeminiLiveConsent, false,
       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+  registry->RegisterBooleanPref(prefs::kIOSGeminiActorConsent, false);
   registry->RegisterBooleanPref(
       prefs::kIOSGeminiLiveIntroPlayed, false,
       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
   registry->RegisterBooleanPref(prefs::kIOSBWGPreciseLocationSetting, false);
   registry->RegisterBooleanPref(prefs::kIOSBWGPageContentSetting, true);
-  registry->RegisterIntegerPref(prefs::kIOSBWGPromoImpressionCount, 0);
   registry->RegisterBooleanPref(prefs::kIOSGeminiCameraSetting, false);
   registry->RegisterBooleanPref(prefs::kIOSGeminiSuggestionsSetting, true);
+  registry->RegisterBooleanPref(prefs::kIOSGeminiAutoBrowseSetting, true);
   registry->RegisterDictionaryPref(prefs::kIOSContextualCueingVerticalUiState);
   registry->RegisterBooleanPref(prefs::kIOSGeminiLiveClosedCaptioningSetting,
                                 false);
@@ -51,17 +52,23 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
 }
 
 bool GeminiAllowedByPolicy(PrefService* prefs) {
-  return GenAiAllowedByEnterprise(prefs) && GeminiAllowedByEnterprise(prefs);
-}
-
-bool GenAiAllowedByEnterprise(PrefService* prefs) {
-  return prefs->GetInteger(::prefs::kGenAiEnabledByPolicy) !=
-         static_cast<int>(gemini::GenAiDefaultSettingsPolicy::kNotAllowed);
-}
-
-bool GeminiAllowedByEnterprise(PrefService* prefs) {
   return prefs->GetInteger(::prefs::kGeminiEnabledByPolicy) !=
          static_cast<int>(gemini::SettingsPolicy::kNotAllowed);
+}
+
+bool GeminiModelQualityLoggingAllowedByPolicy(PrefService* prefs,
+                                              bool is_enterprise_managed) {
+  if (!GeminiAllowedByPolicy(prefs) ||
+      prefs->GetInteger(::prefs::kGenAiEnabledByPolicy) !=
+          static_cast<int>(
+              gemini::GenAiDefaultSettingsPolicy::kAllowedImprovingModels)) {
+    return false;
+  }
+  // `kGenAiEnabledByPolicy` is registered with a static default of
+  // `kAllowedImprovingModels`, but `GenAiDefaultSettings` defaults to
+  // `kAllowedWithoutImprovingModels` for enterprise users.
+  return !is_enterprise_managed ||
+         prefs->IsManagedPreference(::prefs::kGenAiEnabledByPolicy);
 }
 
 void ResetGeminiConsent(PrefService* prefs) {
@@ -69,14 +76,8 @@ void ResetGeminiConsent(PrefService* prefs) {
 }
 
 FirstRunState CurrentFirstRunState(const PrefService* prefs) {
-  // Check consent first as converged FRE flows skip the separate promo step.
-  if (DidUserConsentToGemini(prefs)) {
-    return FirstRunState::kCompleted;
-  }
-  if (DidUserSeeGeminiPromo(prefs)) {
-    return FirstRunState::kStarted;
-  }
-  return FirstRunState::kPending;
+  return DidUserConsentToGemini(prefs) ? FirstRunState::kCompleted
+                                       : FirstRunState::kPending;
 }
 
 bool DidUserConsentToGemini(const PrefService* prefs) {
@@ -87,8 +88,8 @@ bool DidUserConsentToGeminiLive(const PrefService* prefs) {
   return prefs->GetBoolean(::prefs::kIOSGeminiLiveConsent);
 }
 
-bool DidUserSeeGeminiPromo(const PrefService* prefs) {
-  return prefs->GetInteger(prefs::kIOSBWGPromoImpressionCount) > 0;
+bool DidUserConsentToGeminiActor(const PrefService* prefs) {
+  return prefs->GetBoolean(::prefs::kIOSGeminiActorConsent);
 }
 
 bool DidGeminiLiveIntroPlay(const PrefService* prefs) {
@@ -105,6 +106,10 @@ void UpdateUserConsentPrefs(bool consent, PrefService* prefs) {
 
 void UpdateUserConsentToLivePrefs(bool consent, PrefService* prefs) {
   prefs->SetBoolean(::prefs::kIOSGeminiLiveConsent, consent);
+}
+
+void UpdateUserConsentToActorPrefs(bool consent, PrefService* prefs) {
+  prefs->SetBoolean(::prefs::kIOSGeminiActorConsent, consent);
 }
 
 void CreateOrUpdateConversationIdPrefs(const std::string& conversation_id,

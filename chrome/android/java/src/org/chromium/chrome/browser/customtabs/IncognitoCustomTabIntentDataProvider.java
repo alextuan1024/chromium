@@ -18,6 +18,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 
 import androidx.browser.customtabs.CustomTabsIntent;
 
@@ -35,6 +36,7 @@ import org.chromium.chrome.browser.customtabs.CustomTabsFeatureUsage.CustomTabsF
 import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.CustomTabProfileType;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.util.WindowFeatures;
 import org.chromium.components.browser_ui.widget.TintedDrawable;
 
@@ -109,7 +111,15 @@ public class IncognitoCustomTabIntentDataProvider extends BrowserServicesIntentD
                                 IntentHandler.EXTRA_INCOGNITO_CCT_CALLER_ID,
                                 IncognitoCctCallerId.OTHER_CHROME_FEATURES));
             }
+            if (isIntentFromChrome(intent)) {
+                int fedCmId = IntentUtils.safeGetIntExtra(intent, IntentHandler.EXTRA_FEDCM_ID, -1);
+                if (fedCmId != -1) {
+                    builder.setFedCmId(fedCmId);
+                }
+            }
             CustomTabIntentDataProvider.populateColorSchemeAndTimeoutExtras(builder, intent);
+            builder.setInternalExtras(
+                    CustomTabsConnection.getInstance().extractInternalExtras(intent));
 
             mDataHolder = builder.build();
         }
@@ -132,7 +142,7 @@ public class IncognitoCustomTabIntentDataProvider extends BrowserServicesIntentD
 
     private static boolean isIncognitoRequested(Intent intent) {
         return IntentUtils.safeGetBooleanExtra(
-                intent, IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, false);
+                intent, BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, false);
     }
 
     private static boolean isForPopup(Intent intent) {
@@ -183,7 +193,7 @@ public class IncognitoCustomTabIntentDataProvider extends BrowserServicesIntentD
 
     public static void addIncognitoExtrasForChromeFeatures(
             Intent intent, @IncognitoCctCallerId int chromeCallerId) {
-        intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
+        intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
         intent.putExtra(IntentHandler.EXTRA_INCOGNITO_CCT_CALLER_ID, chromeCallerId);
     }
 
@@ -368,5 +378,15 @@ public class IncognitoCustomTabIntentDataProvider extends BrowserServicesIntentD
     @Override
     public @Nullable PendingIntent getTimeoutPendingIntent() {
         return mDataHolder.mTimeoutPendingIntent;
+    }
+
+    @Override
+    public @Nullable Integer getFedCmId() {
+        return mDataHolder.mFedCmId;
+    }
+
+    @Override
+    public @Nullable Bundle getInternalExtras() {
+        return mDataHolder.mInternalExtras;
     }
 }

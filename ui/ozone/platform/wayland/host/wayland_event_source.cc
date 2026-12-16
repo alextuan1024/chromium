@@ -5,17 +5,20 @@
 #include "ui/ozone/platform/wayland/host/wayland_event_source.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <utility>
 
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/notreached.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
 #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
@@ -42,6 +45,7 @@
 #include "ui/ozone/platform/wayland/host/wayland_cursor_position.h"
 #include "ui/ozone/platform/wayland/host/wayland_keyboard.h"
 #include "ui/ozone/platform/wayland/host/wayland_tablet_tool.h"
+#include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
 #include "ui/ozone/platform/wayland/host/wayland_window.h"
 #include "ui/ozone/platform/wayland/host/wayland_window_drag_controller.h"
 #include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
@@ -204,17 +208,27 @@ WaylandEventSource::WaylandEventSource(wl_display* display,
                                        bool use_threaded_polling)
     : window_manager_(window_manager),
       connection_(connection),
+      old_synthesize_click_count_enabled_(
+          MouseEvent::IsSynthesizeClickCountEnabled()),
       event_watcher_(WaylandEventWatcher::CreateWaylandEventWatcher(
           display,
           event_queue,
           use_threaded_polling)) {
   CHECK(window_manager_, base::NotFatalUntil::M163);
 
+  // Disable click-count synthesizing in MouseEvent::InitializeNative(). On
+  // Wayland, pointer coordinates are surface-local, so WaylandEventSource
+  // computes repeat-click counts per window in UpdateMouseButtonRepeatCount().
+  MouseEvent::SetSynthesizeClickCountEnabled(false);
+
   // Observes remove changes to know when touch points can be removed.
   window_manager_->AddObserver(this);
 }
 
-WaylandEventSource::~WaylandEventSource() = default;
+WaylandEventSource::~WaylandEventSource() {
+  MouseEvent::SetSynthesizeClickCountEnabled(
+      old_synthesize_click_count_enabled_);
+}
 
 void WaylandEventSource::SetShutdownCb(base::OnceCallback<void()> shutdown_cb) {
   event_watcher_->SetShutdownCb(std::move(shutdown_cb));
@@ -339,9 +353,14 @@ void WaylandEventSource::OnPointerFocusChanged(
     pointer_location_ = location;
     window_manager_->SetPointerFocusedWindow(window);
     pending_focus_loss_release_ = false;
+    pending_focus_loss_window_ = nullptr;
   } else {
     if (!connection_->IsDragInProgress() && pointer_flags_) {
       pending_focus_loss_release_ = true;
+      if (auto* focused_window =
+              window_manager_->GetCurrentPointerFocusedWindow()) {
+        pending_focus_loss_window_ = focused_window->AsWeakPtr();
+      }
     }
   }
 
@@ -393,17 +412,22 @@ void WaylandEventSource::OnPointerButtonEvent(
   }
 
   // Dispatching the event may delete the previously focused window.
+  WaylandWindow* current_focused_window =
+      window_manager_->GetCurrentPointerFocusedWindow();
   base::WeakPtr<WaylandWindow> prev_focused_window =
-      window_manager_->GetCurrentPointerFocusedWindow()
-          ? window_manager_->GetCurrentPointerFocusedWindow()->AsWeakPtr()
-          : nullptr;
-  if (window) {
+      current_focused_window ? current_focused_window->AsWeakPtr() : nullptr;
+  base::OnceClosure closure;
+  if (window && window != current_focused_window) {
     window_manager_->SetPointerFocusedWindow(window);
+    closure = base::BindOnce(
+        [](WaylandWindowManager* wwm, base::WeakPtr<WaylandWindow> temp_focused,
+           base::WeakPtr<WaylandWindow> prev_focused) {
+          if (wwm->GetCurrentPointerFocusedWindow() == temp_focused.get()) {
+            wwm->SetPointerFocusedWindow(prev_focused.get());
+          }
+        },
+        window_manager_, window->AsWeakPtr(), prev_focused_window);
   }
-
-  auto closure = base::BindOnce(
-      &WaylandEventSource::OnPointerButtonEventInternal, base::Unretained(this),
-      (window ? prev_focused_window : nullptr), type);
 
   pointer_flags_ = type == EventType::kMousePressed
                        ? (pointer_flags_ | changed_button)
@@ -434,19 +458,21 @@ void WaylandEventSource::OnPointerButtonEvent(
   }
 }
 
-void WaylandEventSource::OnPointerButtonEventInternal(
-    base::WeakPtr<WaylandWindow> window,
-    EventType type) {
-  if (window) {
-    window_manager_->SetPointerFocusedWindow(window.get());
-  }
-}
-
 void WaylandEventSource::OnPointerMotionEvent(
     const gfx::PointF& location,
     base::TimeTicks timestamp,
     wl::EventDispatchPolicy dispatch_policy,
     bool is_synthesized) {
+  DispatchPointerMotionEvent(location, timestamp, dispatch_policy,
+                             is_synthesized, std::nullopt);
+}
+
+void WaylandEventSource::DispatchPointerMotionEvent(
+    const gfx::PointF& location,
+    base::TimeTicks timestamp,
+    wl::EventDispatchPolicy dispatch_policy,
+    bool is_synthesized,
+    std::optional<gfx::Vector2dF> unadjusted_movement) {
   pointer_location_ = location;
 
   // Non-synthesized motion events deliberately exclude `tablet_tool_buttons_`.
@@ -464,6 +490,9 @@ void WaylandEventSource::OnPointerMotionEvent(
   }
   MouseEvent event(EventType::kMouseMoved, pointer_location_, pointer_location_,
                    timestamp, flags, 0);
+  if (unadjusted_movement) {
+    MouseEvent::DispatcherApi(&event).set_movement(*unadjusted_movement);
+  }
   auto* target = window_manager_->GetCurrentPointerFocusedWindow();
 
   // A window may be deleted when the event arrived from the server.
@@ -546,12 +575,17 @@ void WaylandEventSource::OnPointerFrameEvent() {
   base::TimeTicks now = EventTimeForNow();
 
   // Some compositors don't send a release when a window loses pointer focus
-  // (e.g. right-clicking the titlebar buttons on GNOME to open the window
-  // menu) Synthesize one if none of our windows is capturing the pointer.
+  // (e.g. opening the GNOME titlebar menu or entering GNOME Overview while a
+  // button is held). Synthesize one unless a popup (such as a menu) holds
+  // capture, because compositors like Mutter send wl_pointer.leave and enter
+  // in separate frames when moving between surfaces in an active menu.
   if (pending_focus_loss_release_) {
     pending_focus_loss_release_ = false;
-    if (!window_manager_->located_events_grabber()) {
-      ReleasePressedPointerButtons(nullptr, now);
+    base::WeakPtr<WaylandWindow> focus_loss_window =
+        std::exchange(pending_focus_loss_window_, nullptr);
+    WaylandWindow* grabber = window_manager_->located_events_grabber();
+    if (!grabber || !grabber->AsWaylandPopup()) {
+      ReleasePressedPointerButtons(focus_loss_window.get(), now);
     }
   }
 
@@ -765,6 +799,9 @@ void WaylandEventSource::OnTouchReleaseInternal(PointerId id) {
   TouchPoint* touch_point = it->second.get();
   HandleTouchFocusChange(touch_point->window, false, id);
   touch_points_.erase(it);
+  if (touch_points_.empty()) {
+    ResetTouchCursorPosition();
+  }
 }
 
 void WaylandEventSource::SetTargetAndDispatchEvent(Event* event,
@@ -775,21 +812,75 @@ void WaylandEventSource::SetTargetAndDispatchEvent(Event* event,
     auto* located_event = event->AsLocatedEvent();
     SetRootLocation(located_event);
     auto* cursor_position = connection_->wayland_cursor_position();
-    // TODO(crbug.com/40934709): Touch event should not update the cursor
-    // position.
-    if (cursor_position) {
+    // Touch cancel events carry no meaningful location.
+    if (cursor_position && event->type() != EventType::kTouchCancelled) {
       auto* root_window = static_cast<WaylandWindow*>(GetRootTarget(target));
       // GetBoundsInDIP's origin is in UI DIP coordinates, cursor position
       // tracker stores Wayland DIP coordinates, so it must be ui-scaled.
       auto root_origin_wl_dip =
           gfx::ScaleToRoundedPoint(root_window->GetBoundsInDIP().origin(),
                                    root_window->applied_state().ui_scale);
-      cursor_position->OnCursorPositionChanged(
-          located_event->root_location() +
-          root_origin_wl_dip.OffsetFromOrigin());
+      const gfx::Point location = located_event->root_location() +
+                                  root_origin_wl_dip.OffsetFromOrigin();
+      // Touch only overrides the cursor position while a touch point is down,
+      // see OnTouchReleased().
+      if (event->IsTouchEvent()) {
+        cursor_position->OnTouchPositionChanged(location);
+      } else {
+        cursor_position->OnCursorPositionChanged(location);
+      }
     }
   }
+  if (event->IsMouseEvent()) {
+    UpdateMouseButtonRepeatCount(static_cast<WaylandWindow*>(target),
+                                 event->AsMouseEvent());
+  }
   DispatchEvent(event);
+}
+
+void WaylandEventSource::UpdateMouseButtonRepeatCount(
+    const WaylandWindow* window,
+    MouseEvent* event) {
+  CHECK(window);
+  CHECK(event);
+  if (event->type() != EventType::kMousePressed &&
+      event->type() != EventType::kMouseReleased) {
+    return;
+  }
+
+  const gfx::AcceleratedWidget widget = window->GetWidget();
+  if (widget != last_mouse_click_widget_) {
+    last_mouse_click_widget_ = gfx::kNullAcceleratedWidget;
+    last_mouse_click_event_.reset();
+  }
+
+  switch (event->type()) {
+    case EventType::kMousePressed: {
+      int click_count = 1;
+      if (last_mouse_click_event_ &&
+          MouseEvent::IsRepeatedClickEvent(*last_mouse_click_event_, *event)) {
+        click_count = std::min(3, last_mouse_click_event_->GetClickCount() + 1);
+      }
+
+      last_mouse_click_widget_ = widget;
+      last_mouse_click_event_ = std::make_unique<MouseEvent>(*event);
+      last_mouse_click_event_->SetClickCount(click_count);
+      event->SetClickCount(click_count);
+      break;
+    }
+    case EventType::kMouseReleased: {
+      int click_count = 1;
+      if (last_mouse_click_event_ &&
+          event->changed_button_flags() ==
+              last_mouse_click_event_->changed_button_flags()) {
+        click_count = last_mouse_click_event_->GetClickCount();
+      }
+      event->SetClickCount(click_count);
+      break;
+    }
+    default:
+      NOTREACHED();
+  }
 }
 
 void WaylandEventSource::SetTouchTargetAndDispatchTouchEvent(
@@ -865,6 +956,13 @@ void WaylandEventSource::CancelActiveTouches(base::TimeTicks timestamp) {
     }
   }
   touch_points_.clear();
+  ResetTouchCursorPosition();
+}
+
+void WaylandEventSource::ResetTouchCursorPosition() {
+  if (auto* cursor_position = connection_->wayland_cursor_position()) {
+    cursor_position->OnTouchReleased();
+  }
 }
 
 void WaylandEventSource::OnTouchFrame() {
@@ -980,15 +1078,43 @@ void WaylandEventSource::SetRelativePointerMotionEnabled(bool enabled) {
   } else {
     relative_pointer_location_.reset();
   }
+  unadjusted_movement_widget_ = gfx::kNullAcceleratedWidget;
+  unadjusted_movement_remainder_ = gfx::Vector2dF();
 }
 
-void WaylandEventSource::OnRelativePointerMotion(const gfx::Vector2dF& delta,
-                                                 base::TimeTicks timestamp) {
+void WaylandEventSource::OnRelativePointerMotion(
+    const gfx::Vector2dF& delta,
+    const gfx::Vector2dF& delta_unaccel,
+    base::TimeTicks timestamp) {
   CHECK(relative_pointer_location_.has_value(), base::NotFatalUntil::M163);
+  auto* target = window_manager_->GetCurrentPointerFocusedWindow();
+  auto* toplevel =
+      target ? target->GetRootParentWindow()->AsWaylandToplevelWindow()
+             : nullptr;
+  if (toplevel && toplevel->use_unadjusted_movement()) {
+    if (unadjusted_movement_widget_ != toplevel->GetWidget()) {
+      unadjusted_movement_widget_ = toplevel->GetWidget();
+      unadjusted_movement_remainder_ = gfx::Vector2dF();
+    }
+    unadjusted_movement_remainder_ += delta_unaccel;
+    const float dx = std::trunc(unadjusted_movement_remainder_.x());
+    const float dy = std::trunc(unadjusted_movement_remainder_.y());
+    unadjusted_movement_remainder_.Subtract({dx, dy});
+    if (dx == 0.0f && dy == 0.0f) {
+      return;
+    }
+    DispatchPointerMotionEvent(*relative_pointer_location_, timestamp,
+                               wl::EventDispatchPolicy::kImmediate,
+                               /*is_synthesized=*/false,
+                               gfx::Vector2dF(dx, dy));
+    return;
+  }
+  unadjusted_movement_widget_ = gfx::kNullAcceleratedWidget;
+  unadjusted_movement_remainder_ = gfx::Vector2dF();
   relative_pointer_location_ = *relative_pointer_location_ + delta;
   OnPointerMotionEvent(*relative_pointer_location_, timestamp,
                        wl::EventDispatchPolicy::kImmediate,
-                       /*is_sythesized=*/false);
+                       /*is_synthesized=*/false);
 }
 
 bool WaylandEventSource::IsPointerButtonPressed(EventFlags button) const {
@@ -999,6 +1125,9 @@ bool WaylandEventSource::IsPointerButtonPressed(EventFlags button) const {
 void WaylandEventSource::ReleasePressedPointerButtons(
     WaylandWindow* window,
     base::TimeTicks timestamp) {
+  pending_focus_loss_release_ = false;
+  pending_focus_loss_window_ = nullptr;
+
   // Dispatching the event may delete the window.
   base::WeakPtr<WaylandWindow> window_weak =
       window ? window->AsWeakPtr() : nullptr;
@@ -1050,6 +1179,15 @@ void WaylandEventSource::OnDispatcherListChanged() {
 }
 
 void WaylandEventSource::OnWindowRemoved(WaylandWindow* window) {
+  if (window->GetWidget() == last_mouse_click_widget_) {
+    last_mouse_click_widget_ = gfx::kNullAcceleratedWidget;
+    last_mouse_click_event_.reset();
+  }
+  if (window->GetWidget() == unadjusted_movement_widget_) {
+    unadjusted_movement_widget_ = gfx::kNullAcceleratedWidget;
+    unadjusted_movement_remainder_ = gfx::Vector2dF();
+  }
+
   // A window can be `swallowed` by another window during tab-dragging, which
   // results in OnWindowRemoved() being called.
   //
@@ -1069,6 +1207,9 @@ void WaylandEventSource::OnWindowRemoved(WaylandWindow* window) {
   base::EraseIf(touch_points_, [window](const auto& point) {
     return point.second->window == window;
   });
+  if (touch_points_.empty()) {
+    ResetTouchCursorPosition();
+  }
 }
 
 void WaylandEventSource::HandleTouchFocusChange(WaylandWindow* window,
@@ -1113,7 +1254,10 @@ gfx::Vector2dF WaylandEventSource::ComputeFlingVelocity() {
     const auto& pointer_frame = pointer_scroll_data_set_.front();
     const float dt =
         pointer_frame.dt.InSecondsF() + pointer_scroll_data_->dt.InSecondsF();
-    return gfx::Vector2dF(pointer_frame.dx * dt, pointer_frame.dy * dt);
+    if (!dt) {
+      return gfx::Vector2dF();
+    }
+    return gfx::Vector2dF(pointer_frame.dx / dt, pointer_frame.dy / dt);
   }
 
   RegressionSums sums = {0, 0, 0, 0, 0, 0};
@@ -1140,7 +1284,6 @@ gfx::Vector2dF WaylandEventSource::ComputeFlingVelocity() {
     sums.x_ += x_coord;
     sums.y_ += y_coord;
   }
-  pointer_scroll_data_set_.clear();
 
   // Note the regression determinant only depends on the values of t, and should
   // never be zero so long as (1) count > 1, and (2) dt[0] != d[1]. The
@@ -1193,17 +1336,23 @@ void WaylandEventSource::ProcessPointerScrollData() {
   // pointer.axis events meets the criteria to start fling scroll.
   if (pointer_scroll_data_->dx == 0 && pointer_scroll_data_->dy == 0 &&
       pointer_scroll_data_->is_axis_stop) {
-    gfx::Vector2dF initial_velocity = ComputeFlingVelocity();
-    float vx = initial_velocity.x();
-    float vy = initial_velocity.y();
-    // In Linux there is no axis event with 0 delta when start scrolling.
-    // A fling is therefore always started at this point.
-    ScrollEvent event(EventType::kScrollFlingStart, pointer_location_,
-                      pointer_location_, timestamp, flags, vx, vy, vx, vy,
-                      kGestureScrollFingerCount);
-    is_fling_active_ = true;
-    pointer_frames_.push_back(
-        std::make_unique<FrameData>(event, base::NullCallback()));
+    // Some compositors (e.g. KWin 5.27) send the axis_stop events of the two
+    // axes in separate frames. Only the first one ends the scroll sequence; a
+    // second, zero-velocity fling start would cancel the fling just started.
+    if (!is_fling_active_) {
+      gfx::Vector2dF initial_velocity = ComputeFlingVelocity();
+      float vx = initial_velocity.x();
+      float vy = initial_velocity.y();
+      // In Linux there is no axis event with 0 delta when start scrolling.
+      // A fling is therefore always started at this point.
+      ScrollEvent event(EventType::kScrollFlingStart, pointer_location_,
+                        pointer_location_, timestamp, flags, vx, vy, vx, vy,
+                        kGestureScrollFingerCount);
+      is_fling_active_ = true;
+      pointer_frames_.push_back(
+          std::make_unique<FrameData>(event, base::NullCallback()));
+    }
+    pointer_scroll_data_set_.clear();
   } else if (pointer_scroll_data_->axis_source) {
     if (*pointer_scroll_data_->axis_source == WL_POINTER_AXIS_SOURCE_WHEEL ||
         *pointer_scroll_data_->axis_source ==
@@ -1257,6 +1406,11 @@ void WaylandEventSource::ProcessPointerScrollData() {
           std::make_unique<FrameData>(event, base::NullCallback()));
     }
 
+    // A pause longer than kFlingStartTimeoutMs means the fingers rested on the
+    // touchpad, so earlier frames must not contribute to the fling velocity.
+    if (pointer_scroll_data_->dt > base::Milliseconds(kFlingStartTimeoutMs)) {
+      pointer_scroll_data_set_.clear();
+    }
     if (pointer_scroll_data_set_.size() + 1 > kPointerScrollDataSetMaxSize) {
       pointer_scroll_data_set_.pop_back();
     }

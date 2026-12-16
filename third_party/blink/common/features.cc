@@ -47,6 +47,12 @@ BASE_FEATURE(kAIPageContentMissingSubframesFailSilently,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kAndroidCharacterFallbackCache, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(int,
+                   kAndroidCharacterFallbackCacheMaxEntries,
+                   &kAndroidCharacterFallbackCache,
+                   256);
+
 // If enabled, then use desktop page webprefs for Android devices that have
 // large displays, specifically tablets and desktops.
 BASE_FEATURE(kAndroidDesktopWebPrefsLargeDisplays,
@@ -83,6 +89,9 @@ BASE_FEATURE(kAndroidHandlePdfInIframe, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAndroidKeyboardContextMenu, base::FEATURE_ENABLED_BY_DEFAULT);
 #endif
 
+BASE_FEATURE(kAsyncDetachInputDelegateOnDelayedRelease,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Avoids copying ResourceRequest::TrustedParams when possible.
 BASE_FEATURE(kAvoidTrustedParamsCopies, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -107,6 +116,14 @@ BASE_FEATURE_ENUM_PARAM(
     "policy",
     AsyncTouchMoveThrottlingPolicy::kUnthrottledWhenGsuUnconsumed,
     &async_touch_move_throttling_policies);
+
+BASE_FEATURE(kConfigurableAsyncTouchMoveInterval,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kConfigurableAsyncTouchMoveIntervalParam,
+                   &kConfigurableAsyncTouchMoveInterval,
+                   "interval",
+                   base::Milliseconds(25));
 
 // Exports this feature so that Rust code can use it.
 extern "C" {
@@ -194,6 +211,9 @@ BASE_FEATURE_PARAM(std::string,
                    &kBackForwardCacheCCNSAllowlist,
                    "");
 
+BASE_FEATURE(kBackForwardCacheCCNSExemptEmptyOpaqueFetch,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Enable background resource fetch in Blink. See https://crbug.com/1379780 for
 // more details.
 BASE_FEATURE(kBackgroundResourceFetch, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -239,6 +259,10 @@ BASE_FEATURE_PARAM(std::string,
                    "allow_list",
                    "");
 
+// Enables storing incoming large 16-bit strings in Blink using 1 byte per
+// character when all characters fit in 8 bits.
+BASE_FEATURE(kBigString16Use8BitIfPossible, base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Boost the priority of certain loading tasks (https://crbug.com/1470003).
 BASE_FEATURE(kBoostImageSetLoadingTaskPriority,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -248,47 +272,6 @@ BASE_FEATURE(kBoostRenderBlockingStyleLoadingTaskPriority,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kBoostNonRenderBlockingStyleLoadingTaskPriority,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-// When enabled allows the header name used in the blink
-// CacheStorageCodeCacheHint runtime feature to be modified.  This runtime
-// feature disables generating full code cache for responses stored in
-// cache_storage during a service worker install event.  The runtime feature
-// must be enabled via the blink runtime feature mechanism, however.
-BASE_FEATURE(kCacheStorageCodeCacheHintHeader,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE_PARAM(std::string,
-                   kCacheStorageCodeCacheHintHeaderName,
-                   &kCacheStorageCodeCacheHintHeader,
-                   "name",
-                   "x-CacheStorageCodeCacheHint");
-
-// Flushes canvas if the recording limit has been exceeded. This is a heuristic
-// based on memory and GPU performance:
-// - High memory usage causes discarded resources in low-end devices.
-// - PaintOpBuffers that grow indefinitely. The OOPR-related jank is caused by
-// long-running RasterCHROMIUM calls that monopolize the main thread
-// of the GPU process. By flushing periodically, we allow the rasterization
-// of canvas contents to be interleaved with other compositing and UI work.
-//
-// The default values for these parameters were initially determined
-// empirically. They were selected to maximize the MotionMark score on
-// desktop computers. Field trials may be used to tune these parameters
-// further by using metrics data from the field.
-BASE_FEATURE(kCanvas2DAutoFlushParams, base::FEATURE_DISABLED_BY_DEFAULT);
-
-const base::FeatureParam<int> kMaxRecordedOpKB(&kCanvas2DAutoFlushParams,
-                                               "max_recorded_op_kb",
-                                               2 * 1024);
-
-const base::FeatureParam<int> kMaxPinnedImageKB(&kCanvas2DAutoFlushParams,
-                                                "max_pinned_image_kb",
-                                                32 * 1024);
-
-// Graphite can generally handle more ops, increase the size accordingly.
-const base::FeatureParam<int> kMaxRecordedOpGraphiteKB(
-    &kCanvas2DAutoFlushParams,
-    "max_recorded_op_graphite_kb",
-    6 * 1024);
 
 // Temporarily disabled due to issues:
 // - PDF blank previews
@@ -601,6 +584,9 @@ BASE_FEATURE(kDevToolsImprovedNetworkError, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kDevToolsAdsPanel, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kDevToolsBrowserAuthoritativePageEvents,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kDisableArrayBufferSizeLimitsForTesting,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -817,6 +803,11 @@ BASE_FEATURE(kGMSCoreEmoji, base::FEATURE_ENABLED_BY_DEFAULT);
 // so GMS Core can serve the plain 3D system emoji font when available.
 BASE_FEATURE(kGMSCoreEmojiCompatNone, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kHTMLParserOptimizeRenderBlockingParsingBudget,
+                   &kHTMLParserOptimizeRenderBlockingParsing,
+                   base::Milliseconds(50));
+
 BASE_FEATURE_PARAM(std::string,
                    kHTMLParserYieldEventNameForPause,
                    &kHTMLParserYieldByUserTiming,
@@ -834,6 +825,38 @@ BASE_FEATURE_PARAM(size_t,
                    &kHTMLParserYieldByUserTiming,
                    "timeout_ms",
                    20);
+
+BASE_FEATURE(kHTMLTokenizerSimdScan, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE_PARAM(bool,
+                   kHTMLTokenizerSimdScanScriptData,
+                   &kHTMLTokenizerSimdScan,
+                   "script_data",
+                   true);
+
+BASE_FEATURE_PARAM(bool,
+                   kHTMLTokenizerSimdScanRawtext,
+                   &kHTMLTokenizerSimdScan,
+                   "rawtext",
+                   true);
+
+BASE_FEATURE_PARAM(bool,
+                   kHTMLTokenizerSimdScanAttributeValue,
+                   &kHTMLTokenizerSimdScan,
+                   "attribute_value",
+                   true);
+
+BASE_FEATURE_PARAM(size_t,
+                   kHTMLTokenizerSimdScanMinRemainingLength,
+                   &kHTMLTokenizerSimdScan,
+                   "min_remaining_length",
+                   64);
+
+BASE_FEATURE_PARAM(size_t,
+                   kHTMLTokenizerSimdScanMinBufferedLength,
+                   &kHTMLTokenizerSimdScan,
+                   "min_buffered_length",
+                   64);
 
 BASE_FEATURE(kHeapVectorPromptlyFree, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -1669,6 +1692,8 @@ BASE_FEATURE_PARAM(bool,
 // out of process.  Has no effect when kCanvasOopRasterization is disabled.
 BASE_FEATURE(kPath2DPaintCache, base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kPointerLockWheelScrollTarget, base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kDedicatedWorkerAblationStudyEnabled,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -1763,6 +1788,8 @@ const char kPrerender2MemoryAcceptablePercentOfSystemMemoryParamName[] =
 BASE_FEATURE(kPrerender2EarlyDocumentLifecycleUpdate,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+BASE_FEATURE(kPrimarySelectionIgnoresScript, base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kProcessHtmlDataImmediately, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE_PARAM(bool,
@@ -1824,9 +1851,6 @@ BASE_FEATURE(kReleaseResourceDecodedDataOnMemoryPressure,
 // array of URLs in the renderer process.
 BASE_FEATURE(kRemoveCommitRedirectUrlsArray, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kRequiresLoadIgnoreLimitsForDomWindowsOnly,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Allows same-document available-image reuse for no-store images.
 BASE_FEATURE(kReuseNoStoreImageOnSameSrcReassignment,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1834,8 +1858,6 @@ BASE_FEATURE(kReuseNoStoreImageOnSameSrcReassignment,
 
 BASE_FEATURE(kRenderSizeInScoreAdBrowserSignals,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kResamplingInputEvents, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kResamplingScrollEvents, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE_PARAM(base::TimeDelta,
@@ -1933,6 +1955,12 @@ BASE_FEATURE(kSetSelectionForAccessibilityHandlingInputEvent,
 // Enables single-allocation SIMD UTF-8 decoding in TextCodecUtf8::Decode via
 // simdutf.
 BASE_FEATURE(kSimdutfTextCodecUtf8Decode, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Skips pointer hit-testing for canceled non-hovering active touches when
+// pointer dispatch is suppressed and the hit-test target is not needed.
+// Tracking bug: b/594642804.
+BASE_FEATURE(kSkipHitTestForCanceledNonHoveringPointers,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Skips redundant RemoteFrameHost::CheckCompleted() IPCs from
 // RemoteFrame::DidStopLoading() when the parent frame in the current renderer
@@ -2091,6 +2119,28 @@ BASE_FEATURE_PARAM(bool,
                    "capture_intercepted_headers",
                    false);
 
+// Maximum age of a persisted synthetic response header since capture. Older
+// entries are deleted on read and the navigation falls back to a normal
+// network load. Persisted headers excluded from the consistency check
+// (`network::features::kServiceWorkerSyntheticResponseIgnoredHeaders`) are
+// served without being compared with the network response, so this bounds how
+// long a server-side change to them can go unnoticed across browser sessions.
+// The default keeps a captured header usable for a return visit within a week.
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kServiceWorkerSyntheticResponseMaxStoredHeaderAge,
+                   &kServiceWorkerSyntheticResponse,
+                   "max_stored_header_age",
+                   base::Days(7));
+
+// If true, captured synthetic response headers are stored in
+// `ServiceWorkerDatabase` and hydrated when a synthetic `ServiceWorkerVersion`
+// is created in later navigations or browser sessions.
+BASE_FEATURE_PARAM(bool,
+                   kServiceWorkerSyntheticResponsePersistHeadersAcrossSessions,
+                   &kServiceWorkerSyntheticResponse,
+                   "persist_headers_across_sessions",
+                   false);
+
 // If enabled, force renderer process foregrounded from CommitNavigation to
 // DOMContentLoad (crbug/351953350).
 BASE_FEATURE(
@@ -2159,9 +2209,6 @@ BASE_FEATURE(kStreamlineRendererInit, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kSubSampleWindowProxyUsageMetrics,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kTaskAttributionTraceMicrotaskTaskState,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kThreadedBodyLoader, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kThreadedPreloadScanner, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -2222,8 +2269,8 @@ BASE_FEATURE(kEmulateLoadStartedForInspectorOncePerResource,
 // Whether force-showing interest is enabled.
 BASE_FEATURE(kDevToolsAllowInterestForcing, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Enable the 'unframed' display override for IWAs. go/unframed-explainer-doc.
-BASE_FEATURE(kUnframedIwa, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kUnifiedOpaqueOriginTrustworthiness,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // If enabled, the usage of unload handlers causes a blocklisted reason for
 // BFCache. The purpose is to capture their source location.
@@ -2249,6 +2296,12 @@ BASE_FEATURE(kUrgentMainFrameForInput,
 BASE_FEATURE(kURLPatternDummyURLCanonicalization,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+#if BUILDFLAG(IS_ANDROID)
+// If set, the PerformanceHelper determines when to boost CPU performance
+// via affinity hints.
+BASE_FEATURE(kUsePerformanceHelper, base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Use PersistentCache on either side of blink.mojom.CodeCacheHost. This feature
 // is dependent on net::HttpCache::IsSplitCacheEnabled() being true. Always use
 // IsPersistentCacheForCodeCacheEnabled() rather than querying this feature
@@ -2272,6 +2325,8 @@ BASE_FEATURE_PARAM(int,
                    &features::kUseZstdForParkableStrings,
                    "compression_level",
                    1);
+
+BASE_FEATURE(kV8IdleCodeCacheProduction, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kVSyncDecoding, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE_PARAM(base::TimeDelta,
@@ -2310,17 +2365,6 @@ BASE_FEATURE(kWebRtcPqcForDtls, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kWebRtcSuppressDtlsStateChangeOnClose,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kWebRtcUseMediaThreadTypes, base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kRendererMainIsDefaultThreadTypeForWebRTC,
-             "RendererMainIsNormalThreadTypeForWebRTC",
-#if BUILDFLAG(IS_ANDROID)
-             base::FEATURE_DISABLED_BY_DEFAULT
-#else   // BUILDFLAG(IS_ANDROID)
-             base::FEATURE_ENABLED_BY_DEFAULT
-#endif  // BUILDFLAG(IS_ANDROID)
-);
-
 
 // Controls scope extensions feature in web apps. Enables parsing of "site"
 // entries in "scope_extensions" field in web app manifests. See explainer for
@@ -2336,13 +2380,6 @@ BASE_FEATURE(kWebAppEnableScopeExtensionsBySite,
 // navigations without scope extensions.
 BASE_FEATURE(kWebAppEnableScopeExtensionsForIsolatedWebApps,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-// Controls parsing of the "lock_screen" dictionary field and its "start_url"
-// entry in web app manifests.  See explainer for more information:
-// https://github.com/WICG/lock-screen/
-// Note: the lock screen API and OS integration is separately controlled by
-// the content feature `kWebLockScreenApi`.
-BASE_FEATURE(kWebAppManifestLockScreen, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Use deferred pull status update instead of updating the status directly
 // on audio thread. See https://crbug.com/40249972.

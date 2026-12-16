@@ -192,6 +192,7 @@ void Clean(UpdaterScope scope) {
 
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(UninstallEnterpriseCompanionApp());
+    DMCleanup(scope);
   }
 }
 
@@ -240,6 +241,7 @@ void ExpectClean(UpdaterScope scope) {
   }
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(ExpectEnterpriseCompanionAppNotInstalled());
+    ExpectDMClean(scope);
   }
 }
 
@@ -357,8 +359,8 @@ std::vector<TestUpdaterVersion> GetRealUpdaterLowerVersions(
       updater_bundle_path.Append("Contents")
           .Append("MacOS")
           .Append(PRODUCT_FULLNAME_STRING "_test");
-  return {{updater_setup_path,
-           base::Version(base::UTF16ToUTF8(
+  return {{.updater_setup_path = updater_setup_path,
+           .version = base::Version(base::UTF16ToUTF8(
                FileVersionInfo::CreateFileVersionInfo(updater_bundle_path)
                    ->file_version()))}};
 }

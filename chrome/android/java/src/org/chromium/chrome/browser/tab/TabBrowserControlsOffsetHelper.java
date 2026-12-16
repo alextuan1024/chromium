@@ -10,10 +10,15 @@ import org.chromium.base.ResettersForTesting;
 import org.chromium.base.UserData;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.cc.input.BrowserControlsSnapHintAction;
 import org.chromium.ui.base.WindowAndroid;
 
 /**
  * Helper that coordinates the browser controls offsets from the perspective of a particular Tab.
+ *
+ * <p>The offsets come from the renderer, which positions the browser controls. With CIB, the
+ * browser positions the controls instead, so the offsets come from BrowserControlsManager and
+ * reflect the position of the Android controls.
  */
 @NullMarked
 public class TabBrowserControlsOffsetHelper implements TabObserver, UserData {
@@ -66,18 +71,18 @@ public class TabBrowserControlsOffsetHelper implements TabObserver, UserData {
     }
 
     /**
-     * Sets new top control, content, and min-height offset from renderer.
+     * Sets new top control, content, and min-height offset, from the renderer, or with CIB from
+     * BrowserControlsManager.
      *
      * @param topControlsOffset Top control offset.
      * @param contentOffset Content offset.
      * @param topControlsMinHeightOffset Current min-height offset for the top controls that may be
-     *     changing as a result of an in-progress min-height change animation in the renderer.
+     *     changing as a result of an in-progress min-height change animation.
      * @param bottomControlsOffset Bottom control offset.
      * @param bottomControlsMinHeightOffset Current min-height offset for the bottom controls that
-     *     may be changing as a result of an in-progress min-height change animation in the
-     *     renderer.
+     *     may be changing as a result of an in-progress min-height change animation.
      */
-    void setOffsets(
+    public void setOffsets(
             int topControlsOffset,
             int contentOffset,
             int topControlsMinHeightOffset,
@@ -97,6 +102,24 @@ public class TabBrowserControlsOffsetHelper implements TabObserver, UserData {
         mBottomControlsOffset = bottomControlsOffset;
         mBottomControlsMinHeightOffset = bottomControlsMinHeightOffset;
         notifyControlsOffsetChanged();
+    }
+
+    /**
+     * Forwards a browser controls snap hint from the renderer to the tab observers.
+     *
+     * @param action Whether the controls must show, can show, or can hide.
+     * @param slowness How long animating the controls would take at the current scroll velocity,
+     *     relative to the maximum animation duration, in [0, 1].
+     * @param isScrollEndOrInertial Whether the user has lifted their finger.
+     */
+    void notifyControlsSnapHintChanged(
+            @BrowserControlsSnapHintAction int action,
+            float slowness,
+            boolean isScrollEndOrInertial) {
+        for (TabObserver observer : mTab.getTabObservers()) {
+            observer.onBrowserControlsSnapHintChanged(
+                    mTab, action, slowness, isScrollEndOrInertial);
+        }
     }
 
     private void notifyControlsOffsetChanged() {

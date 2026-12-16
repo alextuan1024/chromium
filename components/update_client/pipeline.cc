@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+#include <memory>
 #include <optional>
 #include <queue>
 #include <ranges>
@@ -13,22 +15,27 @@
 #include <utility>
 #include <vector>
 
+#include "base/byte_size.h"
 #include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ref_counted.h"
 #include "base/sequence_checker.h"
+#include "base/system/sys_info.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/types/expected.h"
 #include "base/values.h"
+#include "components/crx_file/crx_verifier.h"
 #include "components/update_client/action_runner.h"
 #include "components/update_client/cancellation.h"
 #include "components/update_client/component.h"
 #include "components/update_client/configurator.h"
 #include "components/update_client/crx_cache.h"
+#include "components/update_client/crx_downloader.h"
 #include "components/update_client/op_download.h"
 #include "components/update_client/op_install.h"
 #include "components/update_client/op_puffin.h"
@@ -38,7 +45,7 @@
 #include "components/update_client/pipeline_util.h"
 #include "components/update_client/protocol_definition.h"
 #include "components/update_client/protocol_parser.h"
-#include "components/update_client/unzipper.h"
+#include "components/update_client/update_client.h"
 #include "components/update_client/update_client_errors.h"
 #include "components/update_client/update_engine.h"
 
@@ -242,6 +249,22 @@ std::queue<Operation> MakeErrorOperations(
   return error_ops;
 }
 
+// Compares total volume size rather than OS device IDs so subvolumes or
+// volumes sharing a storage pool (e.g. btrfs, APFS) are treated as the same
+// volume; `op_space_check.cc` also vetoes false positives using post-delete
+// readings.
+std::optional<bool> ArePathsOnSameVolume(const base::FilePath& path1,
+                                         const base::FilePath& path2) {
+  const std::optional<base::SysInfo::DiskSpaceInfo> info1 =
+      base::SysInfo::AmountOfDiskSpace(path1);
+  const std::optional<base::SysInfo::DiskSpaceInfo> info2 =
+      base::SysInfo::AmountOfDiskSpace(path2);
+  if (!info1 || !info2) {
+    return std::nullopt;
+  }
+  return info1->total == info2->total;
+}
+
 std::queue<Operation> MakeOperations(
     scoped_refptr<Configurator> config,
     base::RepeatingCallback<int64_t(const base::FilePath&)> get_available_space,
@@ -264,11 +287,18 @@ std::queue<Operation> MakeOperations(
     base::RepeatingCallback<
         void(base::OnceCallback<
              void(base::expected<base::FilePath, UnpackerError>)>)> cache_check,
-    const std::string& install_data) {
+    const std::string& install_data,
+    const std::vector<std::string>& protected_download_hashes) {
   std::queue<Operation> ops;
-  ops.push(SkipIfCached(cache_check, IgnoreCancelMode(base::BindOnce(
-                                         &SpaceCheckOperation, pipeline,
-                                         get_available_space, event_adder))));
+  ops.push(SkipIfCached(
+      cache_check,
+      IgnoreCancelMode(base::BindOnce(
+          &SpaceCheckOperation, pipeline, get_available_space,
+          base::BindRepeating(&ArePathsOnSameVolume), event_adder, id,
+          config->GetDownloadCacheRoot(), protected_download_hashes))));
+  // Operations query `config` for downloader, patcher, and unzipper factories
+  // only when they run, not here: some embedders disable updates and leave
+  // those factories unimplemented (e.g. `ActivityReporterConfigurator`).
   for (const ProtocolParser::Operation& operation : pipeline.operations) {
     if (operation.type == "download") {
       // expects: `urls` (list of url objects), `size`, and `out` (hash object)
@@ -291,18 +321,16 @@ std::queue<Operation> MakeOperations(
                                    kInvalidOperationAttributesError,
                                    protocol_request::kEventPuff);
       }
-      ops.push(SkipIfCached(
-          cache_check,
-          IgnoreCancelMode(base::BindOnce(
-              &PuffOperation, crx_cache, config->GetPatcherFactory()->Create(),
-              event_adder, state_tracker, operation.sha256_previous,
-              operation.sha256_out, is_foreground))));
+      ops.push(SkipIfCached(cache_check,
+                            IgnoreCancelMode(base::BindOnce(
+                                &PuffOperation, config, crx_cache, event_adder,
+                                state_tracker, operation.sha256_previous,
+                                operation.sha256_out, is_foreground))));
     } else if (operation.type == "xz") {
       // expects no extra fields.
-      ops.push(SkipIfCached(
-          cache_check, IgnoreCancelMode(base::BindOnce(
-                           &XzOperation, config->GetUnzipperFactory()->Create(),
-                           event_adder, state_tracker, is_foreground))));
+      ops.push(SkipIfCached(cache_check, IgnoreCancelMode(base::BindOnce(
+                                             &XzOperation, config, event_adder,
+                                             state_tracker, is_foreground))));
     } else if (operation.type == "zucc") {
       // expects: `previous` (hash object) and `out` (hash object)
       if (operation.sha256_previous.empty() || operation.sha256_out.empty()) {
@@ -312,8 +340,7 @@ std::queue<Operation> MakeOperations(
       }
       ops.push(SkipIfCached(
           cache_check, IgnoreCancelMode(base::BindOnce(
-                           &ZucchiniOperation, crx_cache,
-                           config->GetPatcherFactory()->Create(), event_adder,
+                           &ZucchiniOperation, config, crx_cache, event_adder,
                            state_tracker, operation.sha256_previous,
                            operation.sha256_out, is_foreground))));
     } else if (operation.type == "crx3") {
@@ -325,9 +352,8 @@ std::queue<Operation> MakeOperations(
                                    protocol_request::kEventCrx3);
       }
       ops.push(IgnoreCancelMode(base::BindOnce(
-          &InstallOperation, crx_cache, config->GetUnzipperFactory()->Create(),
-          crx_format, id, config->GetProdId(), operation.sha256_in, pk_hash,
-          installer,
+          &InstallOperation, config, crx_cache, crx_format, id,
+          operation.sha256_in, pk_hash, installer,
           operation.path.empty()
               ? nullptr
               : std::make_unique<CrxInstaller::InstallParams>(
@@ -412,7 +438,11 @@ void MakePipeline(
     return it != std::end(result.data) ? it->text : "";
   }();
 
-  // Assemble the pipelines from last to first.
+  // Accumulate downstream fallback pipelines' download hashes as pipelines are
+  // assembled from last to first, so earlier space checks preserve fallback
+  // partials while fallback pipelines can reclaim partials from earlier failed
+  // pipelines.
+  std::vector<std::string> protected_download_hashes;
   scoped_refptr<Pipeline> fallback = nullptr;
   for (const ProtocolParser::Pipeline& pipeline :
        std::views::reverse(result.pipelines)) {
@@ -451,8 +481,13 @@ void MakePipeline(
                 event_adder, pipeline.pipeline_id),
             download_progress_callback, install_progress_callback,
             install_complete_callback, action_handler, pipeline, cache_check,
-            install_data),
+            install_data, protected_download_hashes),
         fallback);
+    for (const ProtocolParser::Operation& operation : pipeline.operations) {
+      if (operation.type == "download" && !operation.sha256_out.empty()) {
+        protected_download_hashes.push_back(operation.sha256_out);
+      }
+    }
   }
 
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(

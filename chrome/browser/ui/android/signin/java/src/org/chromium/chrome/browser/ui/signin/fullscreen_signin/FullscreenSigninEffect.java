@@ -5,29 +5,51 @@
 package org.chromium.chrome.browser.ui.signin.fullscreen_signin;
 
 import org.chromium.build.annotations.NullMarked;
+import org.chromium.components.signin.metrics.SigninFunnelEvent;
 
 /**
- * Side effects returned by {@link FullscreenSigninReducer} for the mediator to run.
+ * Side effects returned by {@link FullscreenSigninStateMachine} for the mediator to run.
  *
- * <p>Effects without data are singletons ({@code INSTANCE}), so they compare by identity. Effects
- * with data implement {@code equals()} and {@code hashCode()}.
+ * <p>Effects without data are singletons ({@code INSTANCE}), so they compare by identity.
  */
 @NullMarked
 sealed interface FullscreenSigninEffect {
-    /** Calls {@code Delegate.recordNativeInitializedHistogram()}. */
-    final class RecordNativeInitialized implements FullscreenSigninEffect {
-        static final RecordNativeInitialized INSTANCE = new RecordNativeInitialized();
+    /** Subscribes to native initialization, the policies and the child account status. */
+    final class SubscribeToLoadInputs implements FullscreenSigninEffect {
+        static final SubscribeToLoadInputs INSTANCE = new SubscribeToLoadInputs();
 
-        private RecordNativeInitialized() {}
+        private SubscribeToLoadInputs() {}
     }
 
-    /**
-     * Creates the {@link org.chromium.chrome.browser.signin.services.ProfileDataCache}, then
-     * dispatches {@link FullscreenSigninEvent.ProfileDataCacheCreated}.
-     */
-    final class CreateProfileDataCache implements FullscreenSigninEffect {
-        static final CreateProfileDataCache INSTANCE = new CreateProfileDataCache();
+    /** Calls {@code ForcedSigninStatusProvider.showForcedSigninScreen()}. */
+    final class NotifyForcedSigninScreenShown implements FullscreenSigninEffect {
+        static final NotifyForcedSigninScreenShown INSTANCE = new NotifyForcedSigninScreenShown();
 
-        private CreateProfileDataCache() {}
+        private NotifyForcedSigninScreenShown() {}
+    }
+
+    /** Calls {@code SigninMetricsUtils.logSigninFunnelEvent(accessPoint, funnelEvent)}. */
+    final class RecordSigninFunnelEvent implements FullscreenSigninEffect {
+        public final @SigninFunnelEvent int funnelEvent;
+
+        RecordSigninFunnelEvent(@SigninFunnelEvent int funnelEvent) {
+            this.funnelEvent = funnelEvent;
+        }
+    }
+
+    /** Calls {@code Delegate.onInitialLoadCompleted()}. */
+    final class NotifyInitialLoadCompleted implements FullscreenSigninEffect {
+        static final NotifyInitialLoadCompleted INSTANCE = new NotifyInitialLoadCompleted();
+
+        private NotifyInitialLoadCompleted() {}
+    }
+
+    /** Calls {@code Delegate.recordLoadCompletedHistograms(slowestLoadPoint)}. */
+    final class RecordLoadCompleted implements FullscreenSigninEffect {
+        public final @FullscreenSigninLoadPoint int slowestLoadPoint;
+
+        RecordLoadCompleted(@FullscreenSigninLoadPoint int slowestLoadPoint) {
+            this.slowestLoadPoint = slowestLoadPoint;
+        }
     }
 }

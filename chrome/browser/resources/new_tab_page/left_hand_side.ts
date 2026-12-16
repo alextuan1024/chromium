@@ -3,12 +3,14 @@
 // found in the LICENSE file.
 
 import 'chrome://resources/cr_components/composebox/threads_rail.js';
+import './lhs_brandmark.js';
+import './lhs_error_view.js';
 import './lhs_ghost_loader.js';
 
 import {COLOR_PROVIDER_CHANGED, ColorChangeUpdater} from 'chrome://resources/cr_components/color_change_listener/colors_css_updater.js';
 import type {ThreadsRailElement} from 'chrome://resources/cr_components/composebox/threads_rail.js';
 import {LhsClientAction} from 'chrome://resources/cr_components/composebox/threads_rail.js';
-import {assert} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {EventTracker} from 'chrome://resources/js/event_tracker.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
@@ -17,11 +19,27 @@ import {loadTimeData} from './i18n_setup.js';
 import type {IframeElement} from './iframe.js';
 import {getCss} from './left_hand_side.css.js';
 import {getHtml} from './left_hand_side.html.js';
-import {recordBoolean, recordDuration, recordThreadsRailExpandedAction, ThreadsRailExpandedAction} from './metrics_utils.js';
+import {recordBoolean, recordDuration, recordEnumeration, recordThreadsRailExpandedAction, ThreadsRailExpandedAction} from './metrics_utils.js';
+import type {Doodle} from './new_tab_page.mojom-webui.js';
 import {WindowProxy} from './window_proxy.js';
 
 const DEFAULT_EXPANDED_LHS_WIDTH_PX = 261;
 
+// LINT.IfChange(NTPThreadsRailLoadError)
+/**
+ * Why the expanded LHS error view was shown. This enum must match the
+ * numbering for NTPThreadsRailLoadError in enums.xml. These values are
+ * persisted to logs. Entries should not be renumbered, removed or reused.
+ */
+export enum ThreadsRailLoadError {
+  // The browser was offline when the rail was expanded.
+  OFFLINE = 0,
+  // The expanded iframe did not post NTP_LHS_READY within
+  // threadsRailLoadTimeoutMs_ of the ghost loader being shown.
+  TIMEOUT = 1,
+  MAX_VALUE = TIMEOUT,
+}
+// LINT.ThenChange(//tools/metrics/histograms/metadata/new_tab_page/enums.xml:NTPThreadsRailLoadError)
 type NtpLhsThemeKey = keyof NtpLhsThemePalette;
 
 interface NtpLhsSetThemeMessage {
@@ -128,6 +146,8 @@ export enum LhsView {
   FOLDED = 'folded',
   // The ghost loader shown while the expanded iframe loads.
   GHOST_LOADER = 'ghostLoader',
+  // The error view shown when the expanded iframe failed to load.
+  ERROR = 'error',
   // The expanded LHS iframe.
   EXPANDED = 'expanded',
 }
@@ -153,6 +173,7 @@ export class LeftHandSideElement extends CrLitElement {
 
   static override get properties() {
     return {
+      doodle: {type: Object},
       expandedLhsUrl_: {type: String},
       expandedWidth_: {type: Number},
       isDark: {
@@ -164,7 +185,12 @@ export class LeftHandSideElement extends CrLitElement {
         reflect: true,
       },
       isExpandedReady_: {type: Boolean},
+      loadError_: {type: Boolean},
       preloadStartTime_: {type: Number},
+      suppressFoldedPointerHover_: {
+        type: Boolean,
+        reflect: true,
+      },
       threadsRailPreloadDebounceMs_: {type: Number},
       view_: {
         type: String,
@@ -173,16 +199,22 @@ export class LeftHandSideElement extends CrLitElement {
     };
   }
 
+  accessor doodle: Doodle|null = null;
   accessor isDark: boolean|undefined = undefined;
   protected accessor expandedLhsUrl_: string =
       loadTimeData.getString('expandedLhsUrl');
   protected accessor expandedWidth_: number = DEFAULT_EXPANDED_LHS_WIDTH_PX;
   protected accessor isExpanded_: boolean = false;
   protected accessor isExpandedReady_: boolean = false;
+  // Whether the expanded iframe failed to load (see ThreadsRailLoadError), in
+  // which case the error view replaces the ghost loader until the user retries
+  // or closes the error view.
+  protected accessor loadError_: boolean = false;
   // Time at which <ntp-iframe id="expanded"> was stamped into the DOM so that
   // it starts loading expandedLhsUrl_, or null while it is not stamped. Set
   // once ensureLazyLoaded() resolves on hover, focus, or expand.
   protected accessor preloadStartTime_: number|null = null;
+  protected accessor suppressFoldedPointerHover_: boolean = false;
   private accessor threadsRailPreloadDebounceMs_: number =
       loadTimeData.valueExists('threadsRailPreloadDebounceMs') ?
       loadTimeData.getInteger('threadsRailPreloadDebounceMs') :
@@ -190,14 +222,28 @@ export class LeftHandSideElement extends CrLitElement {
   // The primary view, reflected as the `view_` attribute so that
   // left_hand_side.css can style each view. Derived in willUpdate().
   protected accessor view_: LhsView = LhsView.FOLDED;
+  protected readonly enableThreadsRailBrandmarkOverlay_: boolean =
+      loadTimeData.valueExists('enableThreadsRailBrandmarkOverlay') ?
+      loadTimeData.getBoolean('enableThreadsRailBrandmarkOverlay') :
+      false;
   // Accessible name shared by the ghost loader region and the expanded LHS
   // iframe.
   protected readonly lhsLabel_: string =
       loadTimeData.getString('aimThreadsHistoryLabel');
+  // Timeout in milliseconds after which the ghost loader shows an error view if
+  // the expanded iframe has not posted NTP_LHS_READY. Disabled when <= 0; tuned
+  // via NewTabPage.ThreadsRail.GhostLoaderShownDuration.
+  private readonly threadsRailLoadTimeoutMs_: number =
+      loadTimeData.valueExists('threadsRailLoadTimeoutMs') ?
+      loadTimeData.getInteger('threadsRailLoadTimeoutMs') :
+      0;
   private eventTracker_: EventTracker = new EventTracker();
   // Width of the folded rail, measured once it has rendered.
   private collapsedWidth_: number = 0;
   private preloadTimerId_: number|null = null;
+  // Times out the ghost loader after threadsRailLoadTimeoutMs_ when > 0.
+  // Running only while the ghost loader is the primary view.
+  private loadTimeoutId_: number|null = null;
   private isFoldedHovered_: boolean = false;
   private isFoldedFocused_: boolean = false;
   private hoverStartTime_: number|null = null;
@@ -229,12 +275,41 @@ export class LeftHandSideElement extends CrLitElement {
   override disconnectedCallback() {
     super.disconnectedCallback();
     this.eventTracker_.removeAll();
+    this.suppressFoldedPointerHover_ = false;
     this.cancelPreloadTimer_();
+    this.cancelLoadTimeout_();
   }
 
   override willUpdate(changedProperties: PropertyValues<this>) {
     super.willUpdate(changedProperties);
+    const changedPrivateProperties =
+        changedProperties as Map<PropertyKey, unknown>;
+    if (changedPrivateProperties.has('isExpanded_')) {
+      this.unsuppressFoldedPointerHover_();
+      if (this.isExpanded_) {
+        this.endHoverInterval_();
+      } else if (changedPrivateProperties.get('isExpanded_') === true) {
+        // Suppress pointer hit-testing on the folded rail / brandmark when
+        // collapsing out of the expanded OOPIF until the next real pointer
+        // event, so Blink's post-layout hover recomputation at a stale
+        // pre-OOPIF mouse coordinate does not trigger :hover or native
+        // tooltips.
+        this.suppressFoldedPointerHover_ = true;
+        this.eventTracker_.add(
+            window, 'pointermove', this.unsuppressFoldedPointerHover_);
+        this.eventTracker_.add(
+            window, 'pointerdown', this.unsuppressFoldedPointerHover_);
+      }
+    }
     this.view_ = this.getVisibleView_();
+    if (changedPrivateProperties.get('view_') === LhsView.ERROR &&
+        this.view_ !== LhsView.ERROR) {
+      this.loadError_ = false;
+      if (!this.isExpandedReady_) {
+        // Discard the failed iframe so that the next load starts fresh.
+        this.preloadStartTime_ = null;
+      }
+    }
     this.hadFocusBeforeUpdate_ = this.shadowRoot.activeElement !== null;
   }
 
@@ -253,13 +328,20 @@ export class LeftHandSideElement extends CrLitElement {
       }
       if (this.view_ === LhsView.GHOST_LOADER) {
         this.ghostLoaderShownTime_ = WindowProxy.getInstance().now();
-      } else if (this.ghostLoaderShownTime_ !== null) {
-        // Record how long the ghost loader was shown, until the expanded
-        // iframe replaced it or the LHS was collapsed.
-        this.recordLatency_(
-            'NewTabPage.ThreadsRail.GhostLoaderShownDuration',
-            this.ghostLoaderShownTime_, WindowProxy.getInstance().now());
-        this.ghostLoaderShownTime_ = null;
+        if (this.threadsRailLoadTimeoutMs_ > 0) {
+          this.startLoadTimeout_();
+        }
+        this.preloadExpanded_();
+      } else {
+        this.cancelLoadTimeout_();
+        if (this.ghostLoaderShownTime_ !== null) {
+          // Record how long the ghost loader was shown, until the expanded
+          // iframe or the error view replaced it or the LHS was collapsed.
+          this.recordLatency_(
+              'NewTabPage.ThreadsRail.GhostLoaderShownDuration',
+              this.ghostLoaderShownTime_, WindowProxy.getInstance().now());
+          this.ghostLoaderShownTime_ = null;
+        }
       }
     }
     if (changedPrivateProperties.has('isExpanded_') ||
@@ -282,6 +364,9 @@ export class LeftHandSideElement extends CrLitElement {
   private getVisibleView_(): LhsView {
     if (!this.isExpanded_) {
       return LhsView.FOLDED;
+    }
+    if (this.loadError_) {
+      return LhsView.ERROR;
     }
     return this.isExpandedReady_ ? LhsView.EXPANDED : LhsView.GHOST_LOADER;
   }
@@ -310,6 +395,9 @@ export class LeftHandSideElement extends CrLitElement {
         this.shadowRoot.querySelector<HTMLElement>(selector)?.focus();
         break;
       }
+      case LhsView.ERROR:
+        this.shadowRoot.querySelector<HTMLElement>('#errorView')?.focus();
+        break;
       case LhsView.EXPANDED: {
         const expanded = this.getExpandedIframe_();
         expanded?.focus();
@@ -322,35 +410,56 @@ export class LeftHandSideElement extends CrLitElement {
         break;
       }
       default:
-        break;
+        assertNotReachedCase(this.view_);
     }
   }
 
   protected onFoldedPointerenter_() {
+    if (this.isExpanded_) {
+      return;
+    }
     this.isFoldedHovered_ = true;
     this.onFoldedInteractionStart_();
   }
 
-  protected onFoldedPointerleave_() {
+  protected onFoldedPointerleave_(e: PointerEvent) {
+    if (this.isWithinFoldedRail_(e.relatedTarget)) {
+      return;
+    }
     this.isFoldedHovered_ = false;
     this.onFoldedInteractionEnd_();
   }
 
   protected onFoldedFocusin_() {
+    if (this.isExpanded_) {
+      return;
+    }
     this.isFoldedFocused_ = true;
     this.onFoldedInteractionStart_();
   }
 
   protected onFoldedFocusout_(e: FocusEvent) {
-    // focusout bubbles from the rail's children, so moving focus between them
-    // fires focusout then focusin. Ignore it so that the hover/focus interval
-    // and preload timer are not interrupted while focus stays in the rail.
-    const folded = e.currentTarget as HTMLElement;
-    if (e.relatedTarget instanceof Node && folded.contains(e.relatedTarget)) {
+    // focusout bubbles from the rail's children, and moving focus between
+    // #brandmark and #folded fires focusout then focusin. Ignore it so that the
+    // hover/focus interval and preload timer are not interrupted while focus
+    // stays in the rail.
+    if (this.isWithinFoldedRail_(e.relatedTarget)) {
       return;
     }
     this.isFoldedFocused_ = false;
     this.onFoldedInteractionEnd_();
+  }
+
+  // Returns whether `target` is inside the folded rail or its brandmark
+  // overlay, so transitions between them do not interrupt an active hover/focus
+  // interval or pending preload timer.
+  private isWithinFoldedRail_(target: EventTarget|null): boolean {
+    if (!(target instanceof Node)) {
+      return false;
+    }
+    const brandmark = this.shadowRoot.querySelector('#brandmark');
+    return this.$.folded.contains(target) ||
+        (!!brandmark && brandmark.contains(target));
   }
 
   // Starts a hover/focus interval on the folded rail, unless one is already
@@ -373,8 +482,10 @@ export class LeftHandSideElement extends CrLitElement {
   }
 
   // Folds the active hover/focus interval, if any, into
-  // longestHoverDurationMs_.
+  // longestHoverDurationMs_ and clears the folded hover/focus flags.
   private endHoverInterval_() {
+    this.isFoldedHovered_ = false;
+    this.isFoldedFocused_ = false;
     this.longestHoverDurationMs_ = this.getLongestHoverDurationMs_();
     this.hoverStartTime_ = null;
   }
@@ -391,20 +502,62 @@ export class LeftHandSideElement extends CrLitElement {
         WindowProxy.getInstance().now() - this.hoverStartTime_);
   }
 
-  protected async onFoldedClick_() {
-    await this.expand_(false);
+  protected onFoldedClick_() {
+    this.expand_(false);
   }
 
-  protected async onExpandRail_(e: CustomEvent<MouseEvent>) {
+  protected onExpandRail_(e: CustomEvent<MouseEvent>) {
     // Check `sourceCapabilities` rather than `detail === 0` since Blink sets
     // `detail = 1` on accessibility actions (`kFromAccessibility`).
-    await this.expand_(e.detail.sourceCapabilities === null);
+    this.expand_(e.detail.sourceCapabilities === null);
   }
 
   // Lets the user close the rail from the ghost loader, e.g. when the expanded
   // LHS iframe does not load.
-  protected onGhostLoaderCloseRail_() {
+  protected onCloseRail_() {
     this.isExpanded_ = false;
+  }
+
+  // Shows the expanded LHS iframe if it finished loading while the error view
+  // was up; otherwise reloads it when the user clicks "Try again" while online.
+  protected onRetryLoad_() {
+    recordBoolean('NewTabPage.ThreadsRail.LoadErrorRetried', true);
+    this.updateLoadError_();
+  }
+
+  // Updates `loadError_` based on connectivity: shows the error view instead
+  // of the ghost loader when the expanded iframe is not ready and the browser
+  // is offline, and clears it otherwise.
+  private updateLoadError_() {
+    const isOfflineError =
+        !this.isExpandedReady_ && !WindowProxy.getInstance().onLine;
+    if (isOfflineError && !this.loadError_) {
+      this.recordLoadError_(ThreadsRailLoadError.OFFLINE);
+    }
+    this.loadError_ = isOfflineError;
+  }
+
+  private recordLoadError_(reason: ThreadsRailLoadError) {
+    recordEnumeration(
+        'NewTabPage.ThreadsRail.LoadError', reason,
+        ThreadsRailLoadError.MAX_VALUE + 1);
+  }
+
+  private startLoadTimeout_() {
+    this.cancelLoadTimeout_();
+    this.loadTimeoutId_ = WindowProxy.getInstance().setTimeout(() => {
+      // Any in-flight iframe stays mounted so it can finish loading in the
+      // background and appear immediately when the user retries.
+      this.recordLoadError_(ThreadsRailLoadError.TIMEOUT);
+      this.loadError_ = true;
+    }, this.threadsRailLoadTimeoutMs_);
+  }
+
+  private cancelLoadTimeout_() {
+    if (this.loadTimeoutId_ !== null) {
+      WindowProxy.getInstance().clearTimeout(this.loadTimeoutId_);
+      this.loadTimeoutId_ = null;
+    }
   }
 
   private schedulePreloadExpanded_() {
@@ -412,6 +565,9 @@ export class LeftHandSideElement extends CrLitElement {
       return;
     }
     if (this.preloadTimerId_ !== null) {
+      return;
+    }
+    if (!WindowProxy.getInstance().onLine) {
       return;
     }
     if (this.threadsRailPreloadDebounceMs_ <= 0) {
@@ -431,8 +587,14 @@ export class LeftHandSideElement extends CrLitElement {
     }
   }
 
+  private unsuppressFoldedPointerHover_ = () => {
+    this.eventTracker_.remove(window, 'pointermove');
+    this.eventTracker_.remove(window, 'pointerdown');
+    this.suppressFoldedPointerHover_ = false;
+  };
+
   private async preloadExpanded_() {
-    if (this.preloadStartTime_ !== null) {
+    if (this.preloadStartTime_ !== null || !WindowProxy.getInstance().onLine) {
       return;
     }
     // <ntp-iframe> is defined in the lazily loaded bundle, which may not have
@@ -446,7 +608,7 @@ export class LeftHandSideElement extends CrLitElement {
     }
   }
 
-  private async expand_(focusCloseButton: boolean) {
+  private expand_(focusCloseButton: boolean) {
     if (!this.hasExpanded_) {
       this.hasExpanded_ = true;
       // Record whether the expanded iframe was already preloaded and ready at
@@ -464,7 +626,7 @@ export class LeftHandSideElement extends CrLitElement {
       }
     }
     this.cancelPreloadTimer_();
-    await this.preloadExpanded_();
+    this.updateLoadError_();
     this.focusCloseOnExpand_ = focusCloseButton;
     this.isExpanded_ = true;
   }
@@ -549,9 +711,8 @@ export class LeftHandSideElement extends CrLitElement {
   private onVisibilityChange_ = () => {
     if (document.visibilityState === 'hidden') {
       this.lastHiddenTime_ = WindowProxy.getInstance().now();
-      this.isFoldedHovered_ = false;
-      this.isFoldedFocused_ = false;
-      this.onFoldedInteractionEnd_();
+      this.endHoverInterval_();
+      this.cancelPreloadTimer_();
     }
   };
 

@@ -35,6 +35,10 @@ import org.chromium.chrome.browser.lifecycle.PauseResumeWithNativeObserver;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.preferences.Pref;
+import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.modelutil.SimpleRecyclerViewAdapter;
 
 import java.util.Arrays;
@@ -55,6 +59,8 @@ public class ModuleRegistryUnitTest {
     @Mock private SimpleRecyclerViewAdapter mAdapter;
     @Mock private ModuleRegistry.OnViewCreatedCallback mOnViewCreatedCallback;
     @Mock private ActivityLifecycleDispatcherImpl mActivityLifecycleDispatcher;
+    @Mock private Profile mProfile;
+    @Mock private PrefService mPrefService;
     @Captor private ArgumentCaptor<PauseResumeWithNativeObserver> mLifecycleObserverArgumentCaptor;
 
     private ModuleRegistry mModuleRegistry;
@@ -62,10 +68,9 @@ public class ModuleRegistryUnitTest {
 
     @Before
     public void setUp() {
-        mHomeModulesConfigManager = new HomeModulesConfigManager();
-        HomeModulesConfigManager.setInstanceForTesting(mHomeModulesConfigManager);
-        mModuleRegistry =
-                new ModuleRegistry(mHomeModulesConfigManager, mActivityLifecycleDispatcher);
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
+        mHomeModulesConfigManager = new HomeModulesConfigManager(mProfile);
+        mModuleRegistry = new ModuleRegistry(mActivityLifecycleDispatcher);
         verify(mActivityLifecycleDispatcher).register(mLifecycleObserverArgumentCaptor.capture());
     }
 
@@ -117,17 +122,21 @@ public class ModuleRegistryUnitTest {
         mModuleRegistry.registerModule(REGISTERED_MODULE_TYPE, mModuleProviderBuilder);
 
         // Verifies that a module is enabled if it is eligible to build and is enabled in settings.
-        when(mModuleProviderBuilder.isEligible()).thenReturn(false);
+        when(mModuleProviderBuilder.isEligible(mProfile)).thenReturn(false);
         mHomeModulesConfigManager.setPrefModuleTypeEnabled(REGISTERED_MODULE_TYPE, true);
-        assertTrue(mModuleRegistry.getEnabledModuleSet().isEmpty());
+        assertTrue(
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager).isEmpty());
 
-        when(mModuleProviderBuilder.isEligible()).thenReturn(true);
+        when(mModuleProviderBuilder.isEligible(mProfile)).thenReturn(true);
         Set<Integer> expectedSet = Set.of(REGISTERED_MODULE_TYPE);
-        assertEquals(expectedSet, mModuleRegistry.getEnabledModuleSet());
+        assertEquals(
+                expectedSet,
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager));
 
         mHomeModulesConfigManager.setPrefModuleTypeEnabled(REGISTERED_MODULE_TYPE, false);
         assertFalse(mHomeModulesConfigManager.getPrefModuleTypeEnabled(REGISTERED_MODULE_TYPE));
-        assertTrue(mModuleRegistry.getEnabledModuleSet().isEmpty());
+        assertTrue(
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager).isEmpty());
     }
 
     @Test
@@ -139,19 +148,60 @@ public class ModuleRegistryUnitTest {
         mHomeModulesConfigManager.setPrefModuleTypeEnabled(ModuleType.PRICE_CHANGE, false);
 
         Set<Integer> enabledModulesBeforeToggleOff = Set.of(ModuleType.SINGLE_TAB);
-        assertEquals(enabledModulesBeforeToggleOff, mModuleRegistry.getEnabledModuleSet());
+        assertEquals(
+                enabledModulesBeforeToggleOff,
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager));
 
         ChromeSharedPreferences.getInstance()
                 .writeBoolean(ChromePreferenceKeys.HOME_MODULE_CARDS_ENABLED, false);
 
-        Set<Integer> enabledModulesAfterToggleOff = mModuleRegistry.getEnabledModuleSet();
+        Set<Integer> enabledModulesAfterToggleOff =
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager);
         assertTrue(enabledModulesAfterToggleOff.isEmpty());
 
         ChromeSharedPreferences.getInstance()
                 .writeBoolean(ChromePreferenceKeys.HOME_MODULE_CARDS_ENABLED, true);
-        Set<Integer> enabledModulesAfterToggleOn = mModuleRegistry.getEnabledModuleSet();
+        Set<Integer> enabledModulesAfterToggleOn =
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager);
 
         assertEquals(enabledModulesBeforeToggleOff, enabledModulesAfterToggleOn);
+    }
+
+    @Test
+    public void testGetEnabledModuleSet_cardsTurnedOffByUser() {
+        registerModuleWithEligibility(ModuleType.SINGLE_TAB, true);
+        // The policy is unset, and the pref has its default value.
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+
+        mHomeModulesConfigManager.setPrefAllCardsEnabled(false);
+        assertTrue(
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager).isEmpty());
+    }
+
+    @Test
+    public void testGetEnabledModuleSet_cardsEnabledByPolicy() {
+        registerModuleWithEligibility(ModuleType.SINGLE_TAB, true);
+        registerModuleWithEligibility(ModuleType.PRICE_CHANGE, false);
+        when(mPrefService.isManagedPreference(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+
+        // All the eligible modules are enabled, even though the user turned off the cards.
+        mHomeModulesConfigManager.setPrefAllCardsEnabled(false);
+        mHomeModulesConfigManager.setPrefModuleTypeEnabled(ModuleType.SINGLE_TAB, false);
+        assertEquals(
+                Set.of(ModuleType.SINGLE_TAB),
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager));
+    }
+
+    @Test
+    public void testGetEnabledModuleSet_cardsDisabledByPolicy() {
+        registerModuleWithEligibility(ModuleType.SINGLE_TAB, true);
+        when(mPrefService.isManagedPreference(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(false);
+
+        assertTrue(mHomeModulesConfigManager.getPrefAllCardsEnabled());
+        assertTrue(
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager).isEmpty());
     }
 
     @Test
@@ -163,14 +213,14 @@ public class ModuleRegistryUnitTest {
         mModuleRegistry.registerModule(REGISTERED_MODULE_TYPE, mModuleProviderBuilder);
 
         // Verifies that there isn't any module shown in the settings.
-        when(mModuleProviderBuilder.isEligible()).thenReturn(false);
-        assertTrue(mModuleRegistry.getModuleListShownInSettings().isEmpty());
+        when(mModuleProviderBuilder.isEligible(mProfile)).thenReturn(false);
+        assertTrue(mModuleRegistry.getModuleListShownInSettings(mProfile).isEmpty());
 
         // Verifies the list contains the module which eligible to build.
-        when(mModuleProviderBuilder.isEligible()).thenReturn(true);
+        when(mModuleProviderBuilder.isEligible(mProfile)).thenReturn(true);
 
         List<Integer> expectedList = List.of(REGISTERED_MODULE_TYPE);
-        assertEquals(expectedList, mModuleRegistry.getModuleListShownInSettings());
+        assertEquals(expectedList, mModuleRegistry.getModuleListShownInSettings(mProfile));
     }
 
     @Test
@@ -181,7 +231,7 @@ public class ModuleRegistryUnitTest {
 
         // Verifies that the return list of getModuleListShownInSettings() contains only one of
         // educational tip modules.
-        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings();
+        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings(mProfile);
         assertEquals(1, moduleList.size());
         assertTrue(HomeModulesUtils.belongsToEducationalTipModule(moduleList.get(0)));
     }
@@ -199,7 +249,7 @@ public class ModuleRegistryUnitTest {
             registerModuleWithEligibility(moduleType, true);
         }
 
-        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings();
+        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings(mProfile);
 
         for (Integer moduleType : moduleTypeList) {
             assertTrue(moduleList.contains(moduleType));
@@ -223,7 +273,7 @@ public class ModuleRegistryUnitTest {
             registerModuleWithEligibility(moduleType, false);
         }
 
-        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings();
+        List<Integer> moduleList = mModuleRegistry.getModuleListShownInSettings(mProfile);
 
         // Verifies the return list of getModuleListShownInSettings() only contains eligible module
         // types.
@@ -234,7 +284,7 @@ public class ModuleRegistryUnitTest {
 
     private void registerModuleWithEligibility(@ModuleType int moduleType, boolean eligibility) {
         ModuleProviderBuilder builder = mock(ModuleProviderBuilder.class);
-        when(builder.isEligible()).thenReturn(eligibility);
+        when(builder.isEligible(mProfile)).thenReturn(eligibility);
         mModuleRegistry.registerModule(moduleType, builder);
     }
 }

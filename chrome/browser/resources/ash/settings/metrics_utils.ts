@@ -6,7 +6,7 @@
  * @fileoverview Utility functions for settings metrics
  */
 
-import {assert} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 
 import {Setting} from './mojom-webui/setting.mojom-webui.js';
 import type {SettingChangeValue} from './mojom-webui/user_action_recorder.mojom-webui.js';
@@ -228,10 +228,6 @@ const PREF_TO_SETTING_MAP: Record<string, SettingAndType> = {
     type: PrefType.BOOLEAN,
   },
   // os_a11y_page/text_to_speech_subpage.ts
-  'settings.a11y.enable_main_node_annotation': {
-    setting: Setting.kMainNodeAnnotationsEnabled,
-    type: PrefType.BOOLEAN,
-  },
   'settings.a11y.select_to_speak': {
     setting: Setting.kSelectToSpeak,
     type: PrefType.BOOLEAN,
@@ -293,7 +289,13 @@ export function convertPrefToSettingMetric(
       return {setting, value: {intValue: prefValue}};
 
     // pref to setting metric not implemented.
-    default:
+    case PrefType.STRING:
+    case PrefType.URL:
+    case PrefType.LIST:
+    case PrefType.DICTIONARY:
       return null;
+
+    default:
+      assertNotReachedCase(type);
   }
 }

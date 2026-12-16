@@ -492,11 +492,15 @@ RTCTransportStats* ToV8Stat(ScriptState* script_state,
   SET_STAT(webrtc_stat.local_certificate_id, v8_stat->setLocalCertificateId);
   SET_STAT(webrtc_stat.remote_certificate_id, v8_stat->setRemoteCertificateId);
   SET_STAT(webrtc_stat.tls_version, v8_stat->setTlsVersion);
+  if (webrtc_stat.tls_group) {
+    v8_stat->setTlsGroup(*webrtc_stat.tls_group & 0xFFFF);
+  }
   SET_STAT(webrtc_stat.dtls_cipher, v8_stat->setDtlsCipher);
   SET_STAT_ENUM(webrtc_stat.dtls_role, v8_stat->setDtlsRole, V8RTCDtlsRole);
   SET_STAT(webrtc_stat.srtp_cipher, v8_stat->setSrtpCipher);
   SET_STAT(webrtc_stat.selected_candidate_pair_changes,
            v8_stat->setSelectedCandidatePairChanges);
+  SET_STAT(webrtc_stat.ccfb_messages_sent, v8_stat->setCcfbMessagesSent);
   SET_STAT(webrtc_stat.ccfb_messages_received,
            v8_stat->setCcfbMessagesReceived);
   // https://w3c.github.io/webrtc-provisional-stats/#dom-rtctransportstats-rtcptransportstatsid

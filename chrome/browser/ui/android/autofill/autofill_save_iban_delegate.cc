@@ -5,6 +5,8 @@
 #include "chrome/browser/ui/android/autofill/autofill_save_iban_delegate.h"
 
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/notreached.h"
 #include "components/browser_ui/device_lock/android/device_lock_bridge.h"
@@ -28,7 +30,8 @@ void AutofillSaveIbanDelegate::OnUiAccepted(
   device_lock_bridge_->LaunchDeviceLockUiIfNeededBeforeRunningCallback(
       web_contents_->GetNativeView()->GetWindowAndroid(),
       base::BindOnce(&AutofillSaveIbanDelegate::OnAfterDeviceLockUi,
-                     weak_ptr_factory_.GetWeakPtr(), user_provided_nickname));
+                     weak_ptr_factory_.GetWeakPtr(),
+                     std::u16string(user_provided_nickname)));
 }
 
 void AutofillSaveIbanDelegate::OnUiCanceled() {
@@ -53,13 +56,20 @@ void AutofillSaveIbanDelegate::SetDeviceLockBridgeForTesting(
 void AutofillSaveIbanDelegate::OnAfterDeviceLockUi(
     std::u16string_view user_provided_nickname,
     bool user_decision) {
-  std::move(save_iban_callback_)
+  // Move both callbacks out first: running `save_iban_callback` may re-enter
+  // the owning bridge (e.g. AutofillSaveIbanBottomSheetBridge::Hide()) and
+  // destroy `this`, so no member may be touched after it has run.
+  payments::PaymentsAutofillClient::SaveIbanPromptCallback save_iban_callback =
+      std::move(save_iban_callback_);
+  base::OnceClosure on_finished_gathering_consent_callback =
+      std::move(on_finished_gathering_consent_callback_);
+  std::move(save_iban_callback)
       .Run(user_decision ? payments::PaymentsAutofillClient::
                                SaveIbanOfferUserDecision::kAccepted
                          : payments::PaymentsAutofillClient::
                                SaveIbanOfferUserDecision::kDeclined,
            user_decision ? user_provided_nickname : u"");
-  std::move(on_finished_gathering_consent_callback_).Run();
+  std::move(on_finished_gathering_consent_callback).Run();
 }
 
 }  // namespace autofill

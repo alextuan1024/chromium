@@ -201,6 +201,13 @@ InitialWebUIProfileService::TakeToolbarContents(Profile& window_profile) {
   return std::move(outcome.contents);
 }
 
+void InitialWebUIProfileService::ObserveToolbarForRefill(
+    content::WebContents* toolbar_contents) {
+  if (toolbar_prerenderer_) {
+    toolbar_prerenderer_->ObservePendingRefill(toolbar_contents);
+  }
+}
+
 void InitialWebUIProfileService::OnBrowserClosed(
     BrowserWindowInterface* browser) {
   if (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
@@ -253,20 +260,27 @@ InitialWebUIProfileService::CreateSpare() {
   // A window may take the toolbar long after it navigates, so
   // `IsSpareCurrent()` checks that these have not changed.
   spare_inputs_ = GetToolbarInputs();
+  // Startup spares are built right before the first window opens, so keep them
+  // initially visible. Background refills start hidden while no window owns
+  // them.
+  const bool initially_hidden = !startup_template_profile_;
   if (is_unbound()) {
     Profile& template_profile = startup_template_profile_
                                     ? *startup_template_profile_
                                     : GetTemplateProfile();
     return waap::PrewarmHelper::PrewarmUnboundWebUIContents(
-        template_profile, [&](content::WebContents& contents) {
+        template_profile,
+        [&](content::WebContents& contents) {
           WebUIToolbarUnboundSeedUserData::CreateForWebContents(
               &contents, template_profile);
-        });
+        },
+        initially_hidden);
   }
   return waap::PrewarmHelper::PrewarmWebUiContents(
       profile_, GURL(chrome::kChromeUIWebUIToolbarURL),
       IDS_TASK_MANAGER_WEBUI_TOOLBAR,
-      features::kWebUIReloadButtonPrewarmWebUIPreNavigate.Get());
+      features::kWebUIReloadButtonPrewarmWebUIPreNavigate.Get(),
+      initially_hidden);
 }
 
 bool InitialWebUIProfileService::IsSpareCurrent(content::WebContents& spare) {
@@ -305,9 +319,9 @@ InitialWebUIProfileService::GetToolbarInputs() const {
 WebUIContentsPrerenderer::Params
 InitialWebUIProfileService::GetPrerenderParams() {
   return {
-      // Upper bound on how long a refill waits for the taken toolbar to paint.
-      // A window that never shows, closes early, or built its own toolbar
-      // still gets a prewarmed toolbar ready for the next window after this.
+      // Upper bound on how long a refill waits for the window's toolbar to
+      // paint. Caps the wait when a toolbar paints slowly, never paints, or no
+      // toolbar WebContents is created.
       .paint_deadline =
           features::kTopChromeWebUIPrerenderingPaintDeadline.Get(),
       .delay = features::kTopChromeWebUIPrerenderingDelay.Get(),

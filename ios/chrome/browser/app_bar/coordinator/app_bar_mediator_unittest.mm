@@ -6,10 +6,12 @@
 
 #import <memory>
 #import <string_view>
+#import <utility>
 #import <vector>
 
 #import "base/apple/foundation_util.h"
 #import "base/base64.h"
+#import "base/feature_list.h"
 #import "base/i18n/language_tag.h"
 #import "base/run_loop.h"
 #import "base/strings/sys_string_conversions.h"
@@ -41,11 +43,11 @@
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent_observer_bridge.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/test/test_fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_control_state.h"
 #import "ios/chrome/browser/intelligence/bwg/model/fake_gemini_service.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_browser_agent.h"
+#import "ios/chrome/browser/intelligence/bwg/model/gemini_capabilities_manager_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
@@ -84,6 +86,7 @@
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_grid_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_groups_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
@@ -115,9 +118,7 @@
 #import "third_party/ocmock/gtest_support.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 
-@protocol TestAppBarConsumer <AppBarConsumer,
-                              FullscreenUIElement,
-                              FullscreenBrowserAgentObserving>
+@protocol TestAppBarConsumer <AppBarConsumer, FullscreenBrowserAgentObserving>
 @end
 
 @interface AppBarMediator (Testing)
@@ -194,6 +195,14 @@ void ExpectAssistantButtonMenuUserActionCounts(
             tester.GetActionCount(kAssistantButtonMenuAccountUserAction));
 }
 
+// Creates a `FakeWebState` with a `FakeNavigationManager` attached.
+std::unique_ptr<web::FakeWebState> CreateFakeWebState() {
+  auto web_state = std::make_unique<web::FakeWebState>();
+  web_state->SetNavigationManager(
+      std::make_unique<web::FakeNavigationManager>());
+  return web_state;
+}
+
 // A FakeNavigationManager that records calls to `GoToIndex`.
 class TestNavigationManager : public web::FakeNavigationManager {
  public:
@@ -220,8 +229,10 @@ class AppBarMediatorTest : public PlatformTest,
                            public testing::WithParamInterface<bool> {
  protected:
   AppBarMediatorTest() {
-    scoped_feature_list_.InitWithFeatures(
-        {kChromeNextIa, kFullscreenRefactoring}, {});
+    auto feature_list = std::make_unique<base::FeatureList>();
+    feature_list->SetVariationCountry("us");
+    variation_country_feature_list_.InitWithFeatureList(
+        std::move(feature_list));
     TestProfileIOS::Builder builder;
     builder.AddTestingFactory(
         IdentityManagerFactory::GetInstance(),
@@ -290,6 +301,15 @@ class AppBarMediatorTest : public PlatformTest,
         startDispatchingToTarget:mock_browser_coordinator_handler_
                      forProtocol:@protocol(BrowserCoordinatorCommands)];
 
+    mock_voice_search_handler_ =
+        OCMProtocolMock(@protocol(VoiceSearchCommands));
+    [regular_browser_->GetCommandDispatcher()
+        startDispatchingToTarget:mock_voice_search_handler_
+                     forProtocol:@protocol(VoiceSearchCommands)];
+    [incognito_browser_->GetCommandDispatcher()
+        startDispatchingToTarget:mock_voice_search_handler_
+                     forProtocol:@protocol(VoiceSearchCommands)];
+
     mock_qr_scanner_handler_ = OCMProtocolMock(@protocol(QRScannerCommands));
     [regular_browser_->GetCommandDispatcher()
         startDispatchingToTarget:mock_qr_scanner_handler_
@@ -328,9 +348,6 @@ class AppBarMediatorTest : public PlatformTest,
     regular_web_state_list_ = regular_browser_->GetWebStateList();
     incognito_web_state_list_ = incognito_browser_->GetWebStateList();
 
-    TestFullscreenController::CreateForBrowser(regular_browser_.get());
-    TestFullscreenController::CreateForBrowser(incognito_browser_.get());
-
     BrowserActionFactory* regular_action_factory_ =
         [[BrowserActionFactory alloc] initWithBrowser:regular_browser_.get()
                                              scenario:kTestMenuScenario];
@@ -341,7 +358,14 @@ class AppBarMediatorTest : public PlatformTest,
     ClipboardRecentContent::SetInstance(
         std::make_unique<FakeClipboardRecentContent>());
 
-    GeminiBrowserAgent::CreateForBrowser(regular_browser_.get());
+    GeminiBrowserAgent::CreateForBrowser(
+        regular_browser_.get(),
+        IdentityManagerFactory::GetForProfile(regular_profile_.get()),
+        AuthenticationServiceFactory::GetForProfile(regular_profile_.get()),
+        feature_engagement::TrackerFactory::GetForProfile(
+            regular_profile_.get()),
+        GeminiCapabilitiesManagerFactory::GetForProfile(
+            regular_profile_.get()));
 
     aim_eligibility_service_ = CreateMockAimEligibilityService();
     ON_CALL(*aim_eligibility_service_, IsAimEligible())
@@ -367,10 +391,6 @@ class AppBarMediatorTest : public PlatformTest,
     mediator_ = [[AppBarMediator alloc]
                initWithRegularWebStateList:regular_web_state_list_.get()
                      incognitoWebStateList:incognito_web_state_list_.get()
-               regularFullscreenController:
-                   TestFullscreenController::FromBrowser(regular_browser_.get())
-             incognitoFullscreenController:
-                 TestFullscreenController::FromBrowser(incognito_browser_.get())
              regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                                regular_browser_.get())
            incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -433,6 +453,7 @@ class AppBarMediatorTest : public PlatformTest,
     regular_web_state_list_ = nullptr;
     incognito_web_state_list_ = nullptr;
     url_loader_ = nullptr;
+    tab_grid_state_.visibleTabGroup = nullptr;
     regular_browser_.reset();
     incognito_browser_.reset();
     regular_profile_ = nullptr;
@@ -565,10 +586,6 @@ class AppBarMediatorTest : public PlatformTest,
     AppBarMediator* mediator = [[AppBarMediator alloc]
                initWithRegularWebStateList:regular_web_state_list_.get()
                      incognitoWebStateList:incognito_web_state_list_.get()
-               regularFullscreenController:
-                   TestFullscreenController::FromBrowser(regular_browser_.get())
-             incognitoFullscreenController:
-                 TestFullscreenController::FromBrowser(incognito_browser_.get())
              regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                                regular_browser_.get())
            incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -620,8 +637,8 @@ class AppBarMediatorTest : public PlatformTest,
         IdentityManagerFactory::GetForProfile(regular_profile_.get()));
   }
 
+  base::test::ScopedFeatureList variation_country_feature_list_;
   web::WebTaskEnvironment task_environment_;
-  base::test::ScopedFeatureList scoped_feature_list_;
   IOSChromeScopedTestingLocalState scoped_testing_local_state_;
   TestProfileManagerIOS profile_manager_;
   IOSChromeScopedTestingVariationsService scoped_variations_service_;
@@ -646,6 +663,7 @@ class AppBarMediatorTest : public PlatformTest,
   id mock_fullscreen_handler_;
   id mock_scene_handler_;
   id mock_browser_coordinator_handler_;
+  id mock_voice_search_handler_;
   id mock_qr_scanner_handler_;
   id mock_help_handler_;
   id mock_page_side_swipe_handler_;
@@ -659,14 +677,14 @@ class AppBarMediatorTest : public PlatformTest,
 // Tests that the consumer is updated when a web state is added.
 TEST_F(AppBarMediatorTest, TestDidAddWebState) {
   OCMExpect([consumer_ updateTabCount:1]);
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
   EXPECT_OCMOCK_VERIFY(consumer_);
 }
 
 // Tests that the consumer is updated when a web state is detached.
 TEST_F(AppBarMediatorTest, TestDidDetachWebState) {
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
 
   OCMExpect([consumer_ updateTabCount:0]);
@@ -680,7 +698,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToIncognitoNonTabGrid) {
   incognito_state_.incognitoContentVisible = NO;
 
   // Add a web state to incognito.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   incognito_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito.
@@ -696,7 +714,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToRegularNonTabGrid) {
   incognito_state_.incognitoContentVisible = NO;
 
   // Add a web state to regular.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito (empty).
@@ -718,7 +736,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToIncognitoTabGrid) {
   tab_grid_state_.currentPage = TabGridPageRegularTabs;
 
   // Add a web state to incognito.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   incognito_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito.
@@ -734,7 +752,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToRegularTabGrid) {
   tab_grid_state_.currentPage = TabGridPageRegularTabs;
 
   // Add a web state to regular.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito (empty).
@@ -758,12 +776,12 @@ TEST_F(AppBarMediatorTest, TestEnterTabGridCrossModeFromIncognitoToRegular) {
   incognito_state_.incognitoContentVisible = YES;
 
   // 1 tab in incognito, 2 tabs in regular.
-  auto incognito_web_state = std::make_unique<web::FakeWebState>();
+  auto incognito_web_state = CreateFakeWebState();
   incognito_web_state_list_->InsertWebState(std::move(incognito_web_state));
 
-  auto regular_web_state1 = std::make_unique<web::FakeWebState>();
+  auto regular_web_state1 = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(regular_web_state1));
-  auto regular_web_state2 = std::make_unique<web::FakeWebState>();
+  auto regular_web_state2 = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(regular_web_state2));
 
   // The active page transitions to regular before tabGridVisible becomes YES.
@@ -815,7 +833,7 @@ TEST_F(AppBarMediatorTest, TestCreateNewTabTabGridInGroup) {
   tab_grid_state_.currentPage = TabGridPageRegularTabs;
 
   // Create a group.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
   const TabGroup* group = regular_web_state_list_->CreateGroup(
       {0},
@@ -853,7 +871,7 @@ TEST_F(AppBarMediatorTest, TestAddNewTabInCurrentTabGroup) {
   tab_grid_state_.currentPage = TabGridPageRegularTabs;
 
   // Create a group.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
   const TabGroup* group = regular_web_state_list_->CreateGroup(
       {0},
@@ -887,7 +905,7 @@ TEST_F(AppBarMediatorTest, TestCreateNewTabTabGridInGroupDisabledByPolicy) {
   tab_grid_state_.currentPage = TabGridPageRegularTabs;
 
   // Create a group.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
   const TabGroup* group = regular_web_state_list_->CreateGroup(
       {0},
@@ -922,7 +940,7 @@ TEST_F(AppBarMediatorTest, TestLaunchInRegularTabNonTabGrid) {
   incognito_state_.lockState = IncognitoLockState::kReauth;
 
   // Add a web state to regular.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
 
   id consumer = OCMProtocolMock(@protocol(AppBarConsumer));
@@ -939,7 +957,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToIncognitoNonTabGridWithAuthentication) {
   incognito_state_.lockState = IncognitoLockState::kReauth;
 
   // Add a web state to incognito.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   incognito_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito.
@@ -957,7 +975,7 @@ TEST_F(AppBarMediatorTest, TestSwitchToRegularNonTabGridWithAuthentication) {
   incognito_state_.lockState = IncognitoLockState::kReauth;
 
   // Add a web state to regular.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
 
   // Switch to incognito (empty).
@@ -986,9 +1004,50 @@ TEST_F(AppBarMediatorTest, TestSetButtonsDisabledOnAuthenticationRequired) {
   EXPECT_OCMOCK_VERIFY(consumer_);
 }
 
+// Tests that buttons are not disabled for Incognito lock while viewing the Tab
+// Groups page, even when the Tab Grid was opened from locked Incognito.
+TEST_F(AppBarMediatorTest,
+       TestSetButtonsEnabledOnTabGroupsPageWhenIncognitoLocked) {
+  incognito_state_.incognitoContentVisible = YES;
+  incognito_state_.lockState = IncognitoLockState::kReauth;
+
+  // Enter the Tab Grid on the locked Incognito page.
+  tab_grid_state_.originPage = TabGridPageIncognitoTabs;
+  tab_grid_state_.currentPage = TabGridPageIncognitoTabs;
+  OCMExpect([consumer_ setButtonsEnabled:NO]);
+  OCMExpect([consumer_ setIncognito:YES]);
+  tab_grid_state_.tabGridVisible = YES;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  // Scrolling to the Tab Groups page should enable the buttons while still
+  // reflecting the active Incognito origin state.
+  OCMExpect([consumer_ setButtonsEnabled:YES]);
+  OCMExpect([consumer_ setIncognito:YES]);
+  OCMExpect([consumer_ setTabGroupsPageVisible:YES]);
+  tab_grid_state_.currentPage = TabGridPageTabGroups;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  // Lock state changes while viewing Tab Groups should keep buttons enabled.
+  OCMExpect([consumer_ setButtonsEnabled:YES]);
+  OCMExpect([consumer_ setIncognito:YES]);
+  incognito_state_.lockState = IncognitoLockState::kNone;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  OCMExpect([consumer_ setButtonsEnabled:YES]);
+  OCMExpect([consumer_ setIncognito:YES]);
+  incognito_state_.lockState = IncognitoLockState::kReauth;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  // Returning to the locked Incognito page should disable the buttons again.
+  OCMExpect([consumer_ setButtonsEnabled:NO]);
+  OCMExpect([consumer_ setIncognito:YES]);
+  tab_grid_state_.currentPage = TabGridPageIncognitoTabs;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+}
+
 // Tests that the consumer is updated when the active web state is in a group.
 TEST_F(AppBarMediatorTest, TestInTabGroup) {
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_web_state_list_->InsertWebState(std::move(web_state));
   regular_web_state_list_->ActivateWebStateAt(0);
 
@@ -1082,7 +1141,7 @@ TEST_P(AppBarMediatorTest, TestAssistantButtonHighlighted_GeminiAvailable) {
   ASSERT_TRUE(agent);
 
   // Add active WebState with GeminiTabHelper.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   web_state->SetBrowserState(regular_profile_.get());
   web_state->SetContentsMimeType("text/html");
   GeminiTabHelper::CreateForWebState(web_state.get());
@@ -1150,7 +1209,7 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateAsk_GeminiAvailable) {
   SignInAndSetCapability(true);
 
   // Add active WebState with GeminiTabHelper.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   web_state->SetBrowserState(regular_profile_.get());
   web_state->SetContentsMimeType("text/html");
   GeminiTabHelper::CreateForWebState(web_state.get());
@@ -1257,8 +1316,8 @@ TEST_F(AppBarMediatorTest, TestNoFallback_WhenLocalEnterprisePolicyDisabled) {
   SignInWithTriboolCapability(signin::Tribool::kUnknown);
 
   regular_profile_->GetPrefs()->SetInteger(
-      prefs::kGenAiEnabledByPolicy,
-      static_cast<int>(gemini::GenAiDefaultSettingsPolicy::kNotAllowed));
+      prefs::kGeminiEnabledByPolicy,
+      static_cast<int>(gemini::SettingsPolicy::kNotAllowed));
 
   OCMExpect([consumer_
       setAssistantButtonState:AppBarAssistantButtonState::kAccount
@@ -1714,7 +1773,12 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateLensWhenIneligibleSignedIn) {
   SignInAndSetCapability(false);
 
   // Recreate agent and mediator with the new location eligibility.
-  GeminiBrowserAgent::CreateForBrowser(regular_browser_.get());
+  GeminiBrowserAgent::CreateForBrowser(
+      regular_browser_.get(),
+      IdentityManagerFactory::GetForProfile(regular_profile_.get()),
+      AuthenticationServiceFactory::GetForProfile(regular_profile_.get()),
+      feature_engagement::TrackerFactory::GetForProfile(regular_profile_.get()),
+      GeminiCapabilitiesManagerFactory::GetForProfile(regular_profile_.get()));
 
   BrowserActionFactory* regular_action_factory =
       [[BrowserActionFactory alloc] initWithBrowser:regular_browser_.get()
@@ -1726,10 +1790,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateLensWhenIneligibleSignedIn) {
   mediator_ = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -1921,30 +1981,10 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateAccountWhenPolicyDisabled) {
   EXPECT_OCMOCK_VERIFY(consumer_);
 }
 
-// Tests that the assistant button state is kAccount when GenAi is
-// disabled by enterprise policy, even if location is eligible.
-TEST_F(AppBarMediatorTest, TestAssistantButtonStateAccountGenAiPolicy) {
-  SetLocationEligible(true);
-
-  // Disable GenAi using the GenAiDefaultSettings enterprise policy.
-  regular_profile_->GetPrefs()->SetInteger(
-      prefs::kGenAiEnabledByPolicy,
-      static_cast<int>(gemini::GenAiDefaultSettingsPolicy::kNotAllowed));
-
-  OCMExpect([consumer_
-      setAssistantButtonState:AppBarAssistantButtonState::kAccount
-                  highlighted:NO
-                      enabled:YES
-                       avatar:nil
-                     signedIn:NO]);
-  [mediator_ updateAssistantButton];
-  EXPECT_OCMOCK_VERIFY(consumer_);
-}
-
 // Tests that selecting a NTP web state updates the consumer with NTP visible
 // and isStartSurface status.
 TEST_F(AppBarMediatorTest, TestWebStateSelectionNTPUpdatesConsumer) {
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   web_state->SetVisibleURL(GURL("chrome://newtab"));
   NewTabPageTabHelper::CreateForWebState(web_state.get());
   NewTabPageTabHelper::FromWebState(web_state.get())
@@ -1959,7 +1999,7 @@ TEST_F(AppBarMediatorTest, TestWebStateSelectionNTPUpdatesConsumer) {
   EXPECT_OCMOCK_VERIFY(consumer_);
 
   // Test Start Surface NTP
-  auto start_web_state = std::make_unique<web::FakeWebState>();
+  auto start_web_state = CreateFakeWebState();
   start_web_state->SetVisibleURL(GURL("chrome://newtab"));
   NewTabPageTabHelper::CreateForWebState(start_web_state.get());
   NewTabPageTabHelper::FromWebState(start_web_state.get())
@@ -1993,10 +2033,6 @@ TEST_F(AppBarMediatorTest, TestGeminiEligibilityChangeUpdatesAssistantButton) {
   AppBarMediator* mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_
                    incognitoWebStateList:incognito_web_state_list_
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2075,10 +2111,6 @@ TEST_F(AppBarMediatorTest, TestAimEligibilityChangeUpdatesAssistantButton) {
   AppBarMediator* mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2156,7 +2188,7 @@ TEST_F(AppBarMediatorTest, TestSetButtonsEnabledByPolicy) {
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonStateAsk_EnabledByPolicyWhenSignedOut) {
   // Add active WebState with GeminiTabHelper.
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   web_state->SetBrowserState(regular_profile_.get());
   web_state->SetContentsMimeType("text/html");
   GeminiTabHelper::CreateForWebState(web_state.get());
@@ -2206,31 +2238,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonState_HiddenWhenPolicyDisabled) {
   EXPECT_OCMOCK_VERIFY(consumer_);
 }
 
-// Tests that the Gemini button is not shown when the GenAiDefaultSettings
-// enterprise policy explicitly disables Gemini.
-TEST_F(AppBarMediatorTest,
-       TestAssistantButtonState_HiddenWhenGenAiPolicyDisabled) {
-  SetLocationEligible(true);
-
-  // Disable GenAi using the GenAiDefaultSettings enterprise policy.
-  regular_profile_->GetPrefs()->SetInteger(
-      prefs::kGenAiEnabledByPolicy,
-      static_cast<int>(gemini::GenAiDefaultSettingsPolicy::kNotAllowed));
-
-  // Force Lens to deterministically check the state.
-  mediator_.overrideLensAvailabilityForTesting = YES;
-  SignInAndSetCapability(true);
-
-  OCMExpect([consumer_ setAssistantButtonState:AppBarAssistantButtonState::kLens
-                                   highlighted:NO
-                                       enabled:YES
-                                        avatar:nil
-                                      signedIn:YES]);
-
-  [mediator_ updateAssistantButton];
-  EXPECT_OCMOCK_VERIFY(consumer_);
-}
-
 // Tests that the assistant button state is kAIM when Gemini is disabled
 // by GeminiSettings policy, but AIM features are allowed.
 TEST_F(AppBarMediatorTest,
@@ -2247,33 +2254,6 @@ TEST_F(AppBarMediatorTest,
   regular_profile_->GetPrefs()->SetInteger(
       prefs::kGeminiEnabledByPolicy,
       static_cast<int>(gemini::SettingsPolicy::kNotAllowed));
-
-  OCMExpect([consumer_ setAssistantButtonState:AppBarAssistantButtonState::kAIM
-                                   highlighted:NO
-                                       enabled:YES
-                                        avatar:nil
-                                      signedIn:NO]);
-
-  [mediator_ updateAssistantButton];
-  EXPECT_OCMOCK_VERIFY(consumer_);
-}
-
-// Tests that the assistant button state is kAIM when Gemini is disabled
-// by GenAiDefaultSettings policy, but AIM features are allowed.
-TEST_F(AppBarMediatorTest,
-       TestAssistantButtonStateAIM_WhenGenAiDisabledByPolicy) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitWithFeatures({kPageActionMenu}, {kGeminiKillSwitch});
-
-  EXPECT_CALL(*aim_eligibility_service_, IsAimEligible())
-      .WillRepeatedly(testing::Return(true));
-
-  SetLocationEligible(true);
-
-  // Disable GenAi using the GenAiDefaultSettings enterprise policy.
-  regular_profile_->GetPrefs()->SetInteger(
-      prefs::kGenAiEnabledByPolicy,
-      static_cast<int>(gemini::GenAiDefaultSettingsPolicy::kNotAllowed));
 
   OCMExpect([consumer_ setAssistantButtonState:AppBarAssistantButtonState::kAIM
                                    highlighted:NO
@@ -2312,10 +2292,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateOnLoadMetric_Lens) {
   AppBarMediator* local_mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2386,10 +2362,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateOnLoadMetric_Account) {
   AppBarMediator* local_mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2467,10 +2439,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateOnLoadMetric_AIM) {
   AppBarMediator* local_mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2528,7 +2496,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStateOnLoadMetric_AIM) {
 // executes.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonStateOnLoadMetric_AIM_DeferredUntilCallback) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   // Disable Gemini via policy.
   regular_profile_->GetPrefs()->SetInteger(
       prefs::kGeminiEnabledByPolicy,
@@ -2562,10 +2529,6 @@ TEST_F(AppBarMediatorTest,
   AppBarMediator* local_mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2688,10 +2651,6 @@ TEST_F(AppBarMediatorTest,
   AppBarMediator* local_mediator = [[AppBarMediator alloc]
              initWithRegularWebStateList:regular_web_state_list_.get()
                    incognitoWebStateList:incognito_web_state_list_.get()
-             regularFullscreenController:TestFullscreenController::FromBrowser(
-                                             regular_browser_.get())
-           incognitoFullscreenController:TestFullscreenController::FromBrowser(
-                                             incognito_browser_.get())
            regularFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
                                              regular_browser_.get())
          incognitoFullscreenBrowserAgent:FullscreenBrowserAgent::FromBrowser(
@@ -2816,7 +2775,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonStatePriority_LensOverAccount) {
 // Tests that the assistant button shows Lens when the user chose it, even if
 // Gemini is eligible.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_PreferredLens) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
   SetPreferredAssistantButtonState(AppBarAssistantButtonPreferredState::kLens);
@@ -2834,7 +2792,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_PreferredLens) {
 // assistant button shows it again once it becomes eligible.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_UnavailableChoiceIsKept) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = NO;
   SetPreferredAssistantButtonState(AppBarAssistantButtonPreferredState::kLens);
@@ -2863,7 +2820,6 @@ TEST_F(AppBarMediatorTest,
 // assistant button shows AI Mode when Gemini isn't eligible.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_PreferredAskShowsAimWhenNoGemini) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
@@ -2882,7 +2838,6 @@ TEST_F(AppBarMediatorTest,
 // button shows the same entry point as in regular mode, and that there is no
 // assistant button menu in incognito.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_Incognito) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
   SetPreferredAssistantButtonState(
@@ -2903,7 +2858,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_Incognito) {
 // signed in, the account avatar is shown in regular mode and omitted in
 // incognito mode so the generic symbol is displayed.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_IncognitoSignedIn) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   SignInAndSetCapability(true);
   SetPreferredAssistantButtonState(
@@ -2933,7 +2887,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_IncognitoSignedIn) {
 // `incognitoContentVisible` becomes YES.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_OpenNewTabFromEmptyIncognitoGrid) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   SignInAndSetCapability(true);
   SetPreferredAssistantButtonState(
@@ -2945,7 +2898,7 @@ TEST_F(AppBarMediatorTest,
   ASSERT_FALSE(incognito_state_.incognitoContentVisible);
 
   // Insert an incognito tab while `incognitoContentVisible` is still NO.
-  auto incognito_web_state = std::make_unique<web::FakeWebState>();
+  auto incognito_web_state = CreateFakeWebState();
   incognito_web_state_list_->InsertWebState(
       std::move(incognito_web_state),
       WebStateList::InsertionParams::AtIndex(0).Activate());
@@ -2974,7 +2927,6 @@ TEST_F(AppBarMediatorTest,
 // chose Lens and there is no tab, so that the entry point is the same in
 // regular and incognito mode.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_LensWithoutTab) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = NO;
   regular_profile_->GetPrefs()->SetInteger(
@@ -3006,7 +2958,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_LensWithoutTab) {
 // available and the user didn't choose any. When Gemini is available, AI Mode
 // is not present in the menu even if it is eligible.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_Menu) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   SetAimEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
@@ -3024,7 +2975,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_Menu) {
 // Mode is available.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_MenuHidesUnavailableEntries) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(false);
   mediator_.overrideLensAvailabilityForTesting = YES;
@@ -3040,7 +2990,6 @@ TEST_F(AppBarMediatorTest,
 // displays.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_MenuShowsAimWhenGeminiUnavailable) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
@@ -3061,7 +3010,6 @@ TEST_F(AppBarMediatorTest,
 // are available, so that the user can switch between them.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_MenuWithAimAndAccountOnly) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(true);
   mediator_.overrideLensAvailabilityForTesting = NO;
@@ -3079,7 +3027,6 @@ TEST_F(AppBarMediatorTest,
 // isn't available.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_MenuChecksDisplayedEntry) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = NO;
   SetPreferredAssistantButtonState(AppBarAssistantButtonPreferredState::kLens);
@@ -3094,7 +3041,6 @@ TEST_F(AppBarMediatorTest,
 // Lens is available, as Account would be the only choice.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_NoMenuWhenOnlyAccountAvailable) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(false);
   mediator_.overrideLensAvailabilityForTesting = NO;
@@ -3108,7 +3054,6 @@ TEST_F(AppBarMediatorTest,
 // sign-in is disabled, so the button shows AI Mode.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_PreferredAccountSigninDisabled) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   SetAimEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
@@ -3134,7 +3079,6 @@ TEST_F(AppBarMediatorTest,
 TEST_F(
     AppBarMediatorTest,
     TestAssistantButtonCustomization_PreferredAccountSignedInSigninDisabled) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SignInAndSetCapability(true);
   SetLocationEligible(false);
   SetAimEligible(false);
@@ -3153,7 +3097,6 @@ TEST_F(
 // Tests that selecting an entry of the assistant button menu stores the user
 // choice and updates the assistant button.
 TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_SelectMenuEntry) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
   UIMenu* menu = UpdateAssistantButtonAndGetMenu();
@@ -3178,7 +3121,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonCustomization_SelectMenuEntry) {
 // the user didn't choose any entry, to verify that it is recorded anyway.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonCustomization_SelectionRecordsUserActions) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   mediator_.overrideLensAvailabilityForTesting = YES;
   base::UserActionTester user_action_tester;
@@ -3208,7 +3150,6 @@ TEST_F(AppBarMediatorTest,
 // Tests that the preferred state on-load metric records "Default" when the user
 // didn't choose any state.
 TEST_F(AppBarMediatorTest, TestAssistantButtonPreferredStateOnLoadMetric) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   base::HistogramTester histogram_tester;
 
   RecreateMediator();
@@ -3220,7 +3161,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonPreferredStateOnLoadMetric) {
 // Tests that the preferred state on-load metric records "Ask Gemini" when the
 // user chose it, distinctly from the absence of choice.
 TEST_F(AppBarMediatorTest, TestAssistantButtonPreferredStateOnLoadMetric_Ask) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetPreferredAssistantButtonState(AppBarAssistantButtonPreferredState::kAsk);
   base::HistogramTester histogram_tester;
 
@@ -3234,7 +3174,6 @@ TEST_F(AppBarMediatorTest, TestAssistantButtonPreferredStateOnLoadMetric_Ask) {
 // stored state is outside of the enum range, as it is treated as no choice.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonPreferredStateOnLoadMetric_InvalidPreference) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   regular_profile_->GetPrefs()->SetInteger(
       prefs::kAppBarAssistantButtonPreferredState,
       kInvalidAssistantButtonState);
@@ -3250,7 +3189,6 @@ TEST_F(AppBarMediatorTest,
 // didn't choose any state.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonDefaultStateOnLoadMetric_NoChoice) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   base::HistogramTester histogram_tester;
 
   RecreateMediator();
@@ -3265,7 +3203,6 @@ TEST_F(AppBarMediatorTest,
 // assistant button shows Account.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonDefaultStateOnLoadMetric_ChosenAccount) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(true);
   SetPreferredAssistantButtonState(
       AppBarAssistantButtonPreferredState::kAccount);
@@ -3284,7 +3221,6 @@ TEST_F(AppBarMediatorTest,
 // records AI Mode when the user chose Account and Gemini isn't eligible.
 TEST_F(AppBarMediatorTest,
        TestAssistantButtonDefaultStateOnLoadMetric_PriorityOrder) {
-  base::test::ScopedFeatureList feature_list(kAppBarAssistantCustomization);
   SetLocationEligible(false);
   SetAimEligible(true);
   SetPreferredAssistantButtonState(
@@ -3367,7 +3303,7 @@ TEST_F(AppBarMediatorTest, TestWebStateListBatchOperation) {
     WebStateList::ScopedBatchOperation batch =
         web_state_list->StartBatchOperation();
     for (int i = 0; i < 3; ++i) {
-      auto web_state = std::make_unique<web::FakeWebState>();
+      auto web_state = CreateFakeWebState();
       web_state_list->InsertWebState(std::move(web_state));
     }
   }
@@ -3387,7 +3323,7 @@ TEST_F(AppBarMediatorTest, TestConsumerUpdatesDeferredUntilSceneUIEnabled) {
   id deferred_consumer = OCMStrictProtocolMock(@protocol(TestAppBarConsumer));
   mediator_.consumer = deferred_consumer;
 
-  auto web_state = std::make_unique<web::FakeWebState>();
+  auto web_state = CreateFakeWebState();
   regular_browser_->GetWebStateList()->InsertWebState(std::move(web_state));
   [mediator_ updateAssistantButton];
   EXPECT_OCMOCK_VERIFY(deferred_consumer);
@@ -3404,11 +3340,7 @@ TEST_F(AppBarMediatorTest, TestConsumerUpdatesDeferredUntilSceneUIEnabled) {
 // are not created or pushed to the consumer while browsing, whereas the New Tab
 // primary-action menu is still provided on the Tab Groups page.
 TEST_F(AppBarMediatorTest, TestDisableLongPress_FlagEnabled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      {kAppBarDisableLongPress, kFiveButtonAppBarLayout,
-       kAppBarAssistantCustomization},
-      {});
+  base::test::ScopedFeatureList scoped_feature_list(kAppBarDisableLongPress);
 
   OCMReject([consumer_ setMenu:[OCMArg any]
                  forButtonType:AppBarButtonTypeAssistant]);
@@ -3447,16 +3379,10 @@ TEST_F(AppBarMediatorTest, TestDisableLongPress_FlagEnabled) {
   EXPECT_OCMOCK_VERIFY(tab_groups_consumer);
 }
 
-// Tests that when `kFiveButtonAppBarLayout` is enabled and there is no active
-// WebState, updating the consumer does not crash trying to access the
-// navigation manager on a null WebState (crbug.com/574867690).
-TEST_F(AppBarMediatorTest,
-       TestFiveButtonAppBarLayout_NoActiveWebState_DoesNotCrash) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      {kNextOldDesign, kFiveButtonAppBarLayout}, {});
-  RecreateMediator();
-
+// Tests that when there is no active WebState, updating the consumer does not
+// crash trying to access the navigation manager on a null WebState
+// (crbug.com/574867690).
+TEST_F(AppBarMediatorTest, TestNoActiveWebState_DoesNotCrash) {
   // Initially there is no active WebState in the WebStateList.
   ASSERT_EQ(nullptr, regular_browser_->GetWebStateList()->GetActiveWebState());
 
@@ -3511,16 +3437,57 @@ TEST_F(AppBarMediatorTest,
   EXPECT_OCMOCK_VERIFY(closed_consumer);
 }
 
-// Tests that when `kFiveButtonAppBarLayout` is enabled and there is an active
-// WebState, `navigateToPageForItem:` navigates to the selected item rather than
-// hitting `NOTREACHED()`.
-TEST_F(AppBarMediatorTest, TestNavigateToPageForItem_NavigatesToItemIndex) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      {kNextOldDesign, kFiveButtonAppBarLayout}, {});
-  RecreateMediator();
-
+// Tests that when the active WebState is unrealized, updating the consumer does
+// not crash, does not read its NavigationManager or force realization, and
+// refreshes navigation state and menus once the WebState is realized.
+TEST_F(AppBarMediatorTest, TestUnrealizedWebState_DoesNotCrashOrRealize) {
   auto web_state = std::make_unique<web::FakeWebState>();
+  auto nav_manager = std::make_unique<TestNavigationManager>();
+  nav_manager->AddItem(GURL("https://example.com/1"), ui::PAGE_TRANSITION_LINK);
+  nav_manager->AddItem(GURL("https://example.com/2"), ui::PAGE_TRANSITION_LINK);
+  nav_manager->SetLastCommittedItemIndex(1);
+  web_state->SetNavigationManager(std::move(nav_manager));
+  web_state->SetIsRealized(false);
+  web::FakeWebState* raw_web_state = web_state.get();
+
+  id unrealized_consumer = OCMProtocolMock(@protocol(TestAppBarConsumer));
+  // Attach the consumer before setting expectations so `-setConsumer:` with no
+  // active WebState does not prematurely satisfy the unrealized-tab check.
+  mediator_.consumer = unrealized_consumer;
+
+  OCMExpect([unrealized_consumer setCanNavigateBack:NO forward:NO]);
+  OCMReject([unrealized_consumer setMenu:[OCMArg any]
+                           forButtonType:AppBarButtonTypeBack]);
+  OCMReject([unrealized_consumer setMenu:[OCMArg any]
+                           forButtonType:AppBarButtonTypeForward]);
+
+  regular_browser_->GetWebStateList()->InsertWebState(
+      std::move(web_state),
+      WebStateList::InsertionParams::AtIndex(0).Activate());
+
+  EXPECT_FALSE(raw_web_state->IsRealized());
+  EXPECT_OCMOCK_VERIFY(unrealized_consumer);
+
+  // Realizing the active WebState should refresh navigation availability and
+  // back/forward menus via `-webStateRealized:`.
+  id realized_consumer = OCMProtocolMock(@protocol(TestAppBarConsumer));
+  mediator_.consumer = realized_consumer;
+  OCMExpect([realized_consumer setCanNavigateBack:YES forward:NO]);
+  OCMExpect([realized_consumer setMenu:[OCMArg isNotNil]
+                         forButtonType:AppBarButtonTypeBack]);
+  OCMExpect([realized_consumer setMenu:[OCMArg isNotNil]
+                         forButtonType:AppBarButtonTypeForward]);
+
+  raw_web_state->ForceRealized();
+
+  EXPECT_TRUE(raw_web_state->IsRealized());
+  EXPECT_OCMOCK_VERIFY(realized_consumer);
+}
+
+// Tests that when there is an active WebState, `navigateToPageForItem:`
+// navigates to the selected item rather than hitting `NOTREACHED()`.
+TEST_F(AppBarMediatorTest, TestNavigateToPageForItem_NavigatesToItemIndex) {
+  auto web_state = CreateFakeWebState();
   auto nav_manager = std::make_unique<TestNavigationManager>();
   TestNavigationManager* raw_nav_manager = nav_manager.get();
 
@@ -3548,59 +3515,19 @@ TEST_F(AppBarMediatorTest, TestNavigateToPageForItem_NavigatesToItemIndex) {
 }
 
 // Tests that `navigateToPageForItem:` safely handles the absence of an active
-// WebState or the feature flag being disabled without crashing.
-TEST_F(AppBarMediatorTest,
-       TestNavigateToPageForItem_SafeWhenNoActiveWebStateOrDisabled) {
-  // Verify that calling `navigateToPageForItem:` when `kFiveButtonAppBarLayout`
-  // is enabled but there is no active WebState does not crash.
-  {
-    base::test::ScopedFeatureList scoped_feature_list;
-    scoped_feature_list.InitWithFeatures(
-        {kNextOldDesign, kFiveButtonAppBarLayout}, {});
-    RecreateMediator();
-    ASSERT_EQ(nullptr,
-              regular_browser_->GetWebStateList()->GetActiveWebState());
+// WebState without crashing.
+TEST_F(AppBarMediatorTest, TestNavigateToPageForItem_SafeWhenNoActiveWebState) {
+  ASSERT_EQ(nullptr, regular_browser_->GetWebStateList()->GetActiveWebState());
 
-    std::unique_ptr<web::NavigationItem> item = web::NavigationItem::Create();
-    [mediator_ navigateToPageForItem:item.get()];
-  }
-
-  // Verify that calling `navigateToPageForItem:` when `kFiveButtonAppBarLayout`
-  // is disabled safely returns without navigating or hitting `NOTREACHED()`.
-  {
-    base::test::ScopedFeatureList scoped_feature_list;
-    scoped_feature_list.InitAndDisableFeature(kFiveButtonAppBarLayout);
-    RecreateMediator();
-
-    auto web_state = std::make_unique<web::FakeWebState>();
-    auto nav_manager = std::make_unique<TestNavigationManager>();
-    TestNavigationManager* raw_nav_manager = nav_manager.get();
-    constexpr char kTestURL[] = "https://example.com/0";
-    nav_manager->AddItem(GURL(kTestURL), ui::PAGE_TRANSITION_LINK);
-    constexpr int kIndex = 0;
-    web::NavigationItem* item = raw_nav_manager->GetItemAtIndex(kIndex);
-    web_state->SetNavigationManager(std::move(nav_manager));
-    regular_browser_->GetWebStateList()->InsertWebState(
-        std::move(web_state),
-        WebStateList::InsertionParams::AtIndex(0).Activate());
-
-    [mediator_ navigateToPageForItem:item];
-    constexpr int kInvalidIndex = -1;
-    EXPECT_EQ(kInvalidIndex, raw_nav_manager->last_navigated_index());
-  }
+  std::unique_ptr<web::NavigationItem> item = web::NavigationItem::Create();
+  [mediator_ navigateToPageForItem:item.get()];
 }
 
-// Tests that under `kFiveButtonAppBarLayout`, back and forward buttons are
-// disabled on the consumer and back, forward, and history-menu navigations are
-// blocked while the active tab is `kActorControlled`, then restored when
-// returning to `kInactive`.
+// Tests that back and forward buttons are disabled on the consumer and back,
+// forward, and history-menu navigations are blocked while the active tab is
+// `kActorControlled`, then restored when returning to `kInactive`.
 TEST_F(AppBarMediatorTest,
        TestBackForwardDisabledAndBlockedWhenActorControlled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures(
-      {kNextOldDesign, kFiveButtonAppBarLayout}, {});
-  RecreateMediator();
-
   constexpr char kTestURL0[] = "https://example.com/0";
   constexpr char kTestURL1[] = "https://example.com/1";
   constexpr char kTestURL2[] = "https://example.com/2";
@@ -3677,6 +3604,52 @@ TEST_F(AppBarMediatorTest,
 
   OCMReject([consumer_ setCanNavigateBack:NO forward:NO]);
   actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  EXPECT_OCMOCK_VERIFY(consumer_);
+}
+
+// Tests that `AppBarMediator` pushes `setActorControlled:` to the consumer
+// based on the active tab's actor control state, resetting to `NO` while the
+// Tab Grid or Incognito is visible.
+TEST_F(AppBarMediatorTest, TestActorControlledUpdatesConsumer) {
+  auto web_state = std::make_unique<web::FakeWebState>();
+  web_state->SetBrowserState(regular_profile_);
+  web_state->SetNavigationManager(std::make_unique<TestNavigationManager>());
+  ActorTabHelper::CreateForWebState(web_state.get());
+  ActorTabHelper* actor_tab_helper =
+      ActorTabHelper::FromWebState(web_state.get());
+  ASSERT_NE(nullptr, actor_tab_helper);
+
+  OCMExpect([consumer_ setActorControlled:NO]);
+  regular_browser_->GetWebStateList()->InsertWebState(
+      std::move(web_state),
+      WebStateList::InsertionParams::AtIndex(0).Activate());
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  OCMExpect([consumer_ setActorControlled:YES]);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kActorControlled);
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  // Entering Tab Grid clears `actorControlled` on the consumer; exiting
+  // restores it.
+  OCMExpect([consumer_ setActorControlled:NO]);
+  tab_grid_state_.tabGridVisible = YES;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  OCMExpect([consumer_ setActorControlled:YES]);
+  tab_grid_state_.tabGridVisible = NO;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  // Switching to Incognito clears `actorControlled`; returning restores it.
+  OCMExpect([consumer_ setActorControlled:NO]);
+  incognito_state_.incognitoContentVisible = YES;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  OCMExpect([consumer_ setActorControlled:YES]);
+  incognito_state_.incognitoContentVisible = NO;
+  EXPECT_OCMOCK_VERIFY(consumer_);
+
+  OCMExpect([consumer_ setActorControlled:NO]);
+  actor_tab_helper->SetControlState(actor::ActorControlState::kInactive);
   EXPECT_OCMOCK_VERIFY(consumer_);
 }
 

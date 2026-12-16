@@ -11,11 +11,8 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 
-import androidx.activity.BackEventCompat;
 import androidx.test.filters.SmallTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
-import org.hamcrest.Matchers;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -27,7 +24,6 @@ import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Batch;
-import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DisabledTest;
@@ -45,6 +41,10 @@ import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
+import org.chromium.chrome.test.transit.page.BasePageStation;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
+import org.chromium.chrome.test.transit.page.RecentTabsPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.util.ChromeTabUtils;
 import org.chromium.components.embedder_support.util.UrlConstants;
@@ -66,10 +66,6 @@ import java.util.concurrent.TimeoutException;
 public class NavigationHandlerTest {
     private static final String RENDERED_PAGE = "/chrome/test/data/android/navigate/simple.html";
     private static final String TEST_PAGE = "/chrome/test/data/android/test.html";
-    private static final String INCORRECT_EDGE_SWIPE_HISTOGRAM =
-            "Android.BackPress.IncorrectEdgeSwipe";
-    private static final String INCORRECT_EDGE_SWIPE_COUNT_CHAINED_HISTOGRAM =
-            "Android.BackPress.IncorrectEdgeSwipe.CountChained";
 
     private static final boolean LEFT_EDGE = true;
     private static final boolean RIGHT_EDGE = false;
@@ -83,7 +79,7 @@ public class NavigationHandlerTest {
             ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
     private GestureNavigationTestUtils mNavUtils;
-    private WebPageStation mPage;
+    private CtaPageStation mPage;
 
     @Before
     public void setUp() throws InterruptedException {
@@ -108,21 +104,18 @@ public class NavigationHandlerTest {
     }
 
     private void loadNewTabPage() {
-        ChromeTabUtils.newTabFromMenu(
-                InstrumentationRegistry.getInstrumentation(),
-                mActivityTestRule.getActivity(),
-                false,
-                true);
+        mPage = mPage.openNewTabFast();
     }
 
     private void assertNavigateOnSwipeFrom(boolean edge, String toUrl) {
-        ChromeTabUtils.waitForTabPageLoaded(
-                currentTab(), toUrl, () -> mNavUtils.swipeFromEdge(edge), 10);
-        CriteriaHelper.pollUiThread(
-                () ->
-                        Criteria.checkThat(
-                                ChromeTabUtils.getUrlStringOnUiThread(currentTab()),
-                                Matchers.is(toUrl)));
+        assertNavigateOnSwipeFrom(edge, toUrl, WebPageStation.newBuilder());
+    }
+
+    private void assertNavigateOnSwipeFrom(
+            boolean edge, String toUrl, BasePageStation.Builder<? extends CtaPageStation> builder) {
+        mPage =
+                mPage.runTo(() -> mNavUtils.swipeFromEdge(edge))
+                        .reach(builder.withExpectedUrlSubstring(toUrl).inSameTab(mPage));
         Assert.assertEquals(
                 "Didn't navigate back", toUrl, ChromeTabUtils.getUrlStringOnUiThread(currentTab()));
         Assert.assertEquals(
@@ -207,48 +200,6 @@ public class NavigationHandlerTest {
 
     @Test
     @SmallTest
-    @DisableIf.Device(DeviceFormFactor.ONLY_TABLET)
-    public void testIncorrectEdgeSwipes() {
-        // Swipe incorrectly 3 times and correctly once.
-        HistogramWatcher histogramWatcher =
-                HistogramWatcher.newBuilder()
-                        .expectIntRecordTimes(
-                                INCORRECT_EDGE_SWIPE_HISTOGRAM, BackEventCompat.EDGE_RIGHT, 3)
-                        .expectIntRecord(INCORRECT_EDGE_SWIPE_COUNT_CHAINED_HISTOGRAM, 3)
-                        .build();
-
-        mActivityTestRule.loadUrl(getOriginalNativeNtpUrl());
-        ChromeTabUtils.waitForTabPageLoaded(currentTab(), getOriginalNativeNtpUrl());
-        mNavUtils.swipeFromEdge(RIGHT_EDGE);
-        mNavUtils.swipeFromEdge(RIGHT_EDGE);
-        mNavUtils.swipeFromEdge(RIGHT_EDGE);
-        assertNavigateOnSwipeFrom(LEFT_EDGE, mTestServer.getURL(TEST_PAGE));
-        histogramWatcher.assertExpected("Wrong histogram recording");
-    }
-
-    @Test
-    @SmallTest
-    @DisabledTest(message = "https://crbug.com/338972492")
-    public void testNoIncorrectEdgeSwipes() {
-        // Perform only correct swipes, should not see any incorrect edge swipe histograms.
-        HistogramWatcher histogramWatcher =
-                HistogramWatcher.newBuilder()
-                        .expectNoRecords(INCORRECT_EDGE_SWIPE_HISTOGRAM)
-                        .expectNoRecords(INCORRECT_EDGE_SWIPE_COUNT_CHAINED_HISTOGRAM)
-                        .build();
-
-        mActivityTestRule.loadUrl(getOriginalNativeNtpUrl());
-        ChromeTabUtils.waitForTabPageLoaded(currentTab(), getOriginalNativeNtpUrl());
-        mActivityTestRule.loadUrl(UrlConstants.RECENT_TABS_URL);
-        ChromeTabUtils.waitForTabPageLoaded(currentTab(), UrlConstants.RECENT_TABS_URL);
-        mNavUtils.swipeFromEdge(LEFT_EDGE);
-        mNavUtils.swipeFromEdge(LEFT_EDGE);
-
-        histogramWatcher.assertExpected("Wrong histogram recording");
-    }
-
-    @Test
-    @SmallTest
     @DisabledTest(message = "https://crbug.com/338972492")
     public void testSwipeNavigateOnNativePage() {
         HistogramWatcher histogramWatcher =
@@ -263,10 +214,18 @@ public class NavigationHandlerTest {
                                 false,
                                 2)
                         .build();
-        mActivityTestRule.loadUrl(getOriginalNativeNtpUrl());
-        mActivityTestRule.loadUrl(UrlConstants.RECENT_TABS_URL);
-        assertNavigateOnSwipeFrom(LEFT_EDGE, getOriginalNativeNtpUrl());
-        assertNavigateOnSwipeFrom(RIGHT_EDGE, UrlConstants.RECENT_TABS_URL);
+        mPage =
+                mPage.loadPageProgrammatically(
+                        getOriginalNativeNtpUrl(), RegularNewTabPageStation.newNativeNtpBuilder());
+        mPage =
+                mPage.loadPageProgrammatically(
+                        UrlConstants.RECENT_TABS_URL, RecentTabsPageStation.newBuilder());
+        assertNavigateOnSwipeFrom(
+                LEFT_EDGE,
+                getOriginalNativeNtpUrl(),
+                RegularNewTabPageStation.newNativeNtpBuilder());
+        assertNavigateOnSwipeFrom(
+                RIGHT_EDGE, UrlConstants.RECENT_TABS_URL, RecentTabsPageStation.newBuilder());
         histogramWatcher.assertExpected("Wrong histogram recording");
 
         histogramWatcher =
@@ -289,8 +248,8 @@ public class NavigationHandlerTest {
     @Test
     @SmallTest
     public void testSwipeNavigateOnRenderedPage() {
-        mActivityTestRule.loadUrl(mTestServer.getURL(RENDERED_PAGE));
-        mActivityTestRule.loadUrl(ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
+        mPage = mPage.loadWebPageProgrammatically(mTestServer.getURL(RENDERED_PAGE));
+        mPage = mPage.loadWebPageProgrammatically(ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
 
         assertNavigateOnSwipeFrom(LEFT_EDGE, mTestServer.getURL(RENDERED_PAGE));
         assertNavigateOnSwipeFrom(RIGHT_EDGE, ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
@@ -427,8 +386,8 @@ public class NavigationHandlerTest {
     @Test
     @SmallTest
     public void testRtlUiMirrorsDirectionsWithFlagEnabled() {
-        mActivityTestRule.loadUrl(mTestServer.getURL(RENDERED_PAGE));
-        mActivityTestRule.loadUrl(ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
+        mPage = mPage.loadWebPageProgrammatically(mTestServer.getURL(RENDERED_PAGE));
+        mPage = mPage.loadWebPageProgrammatically(ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
 
         setRtlForTesting(true);
         assertNavigateOnSwipeFrom(RIGHT_EDGE, mTestServer.getURL(RENDERED_PAGE));

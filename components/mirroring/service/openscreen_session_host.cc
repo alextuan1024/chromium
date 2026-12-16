@@ -62,7 +62,6 @@
 #include "media/cast/sender/audio_sender.h"
 #include "media/cast/sender/video_sender.h"
 #include "media/gpu/gpu_video_accelerator_util.h"
-#include "media/mojo/clients/mojo_video_encode_accelerator.h"
 #include "media/mojo/clients/mojo_video_encoder_metrics_provider.h"
 #include "media/video/video_encode_accelerator.h"
 #include "mojo/public/cpp/system/platform_handle.h"
@@ -102,6 +101,19 @@ constexpr std::array kSupportedVideoCodecs{
     media::VideoCodec::kHEVC, media::VideoCodec::kAV1, media::VideoCodec::kVP9,
     media::VideoCodec::kH264, media::VideoCodec::kVP8,
 };
+
+OpenscreenSessionHost::DscpOutcome GetDscpOutcome(
+    const openscreen::cast::SenderSession::ConfiguredSenders& senders) {
+  if (!base::FeatureList::IsEnabled(features::kCastStreamingDscp)) {
+    return OpenscreenSessionHost::DscpOutcome::kDisabled;
+  }
+  if (!senders.dscp_mode) {
+    return OpenscreenSessionHost::DscpOutcome::kNotMarked;
+  }
+  return senders.receiver_supports_dscp
+             ? OpenscreenSessionHost::DscpOutcome::kMarkedWithReceiverSupport
+             : OpenscreenSessionHost::DscpOutcome::kMarkedSansReceiverSupport;
+}
 
 int NumberOfEncodeThreads() {
   // Do not saturate CPU utilization just for encoding. On a lower-end system
@@ -241,7 +253,7 @@ OpenscreenSessionHost::OpenscreenSessionHost(
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   CHECK(resource_provider_);
 
-  openscreen_platform::EventTraceLoggingPlatform::EnsureInstance();
+  openscreen_platform::EventTraceLoggingPlatform::GetInstance();
 
   mirror_settings_.SetMaxResolutionConstraints(max_resolution);
   resource_provider_->GetSocketFactory(
@@ -285,7 +297,13 @@ OpenscreenSessionHost::OpenscreenSessionHost(
           .environment = openscreen_environment_.get(),
           .message_port = &message_port_,
           .message_source_id = session_params_.source_id,
-          .message_destination_id = session_params_.destination_id});
+          .message_destination_id = session_params_.destination_id,
+          .enable_dscp =
+              base::FeatureList::IsEnabled(features::kCastStreamingDscp),
+          // The receiver's confirmation only covers its own RTCP packets, and
+          // most receivers never send it, so mark our packets regardless.
+          .dscp_marking =
+              openscreen::cast::SenderSession::DscpMarking::kAlways});
 
   if (session_params_.enable_rtcp_reporting) {
     stats_client_ = std::make_unique<OpenscreenStatsClient>();
@@ -358,6 +376,9 @@ void OpenscreenSessionHost::OnNegotiated(
     NegotiateMirroring();
     return;
   }
+
+  base::UmaHistogramEnumeration("CastStreaming.Sender.Dscp.Outcome",
+                                GetDscpOutcome(senders));
 
   const media::AudioCodec audio_codec =
       media::cast::ToAudioCodec(senders.audio_config.codec);
@@ -467,11 +488,7 @@ void OpenscreenSessionHost::OnNegotiated(
           base::BindPostTask(
               base::SingleThreadTaskRunner::GetCurrentDefault(),
               base::BindOnce(&OpenscreenSessionHost::OnGpuFactoryContextLost,
-                             weak_factory_.GetWeakPtr(), *video_config)),
-          base::BindPostTask(
-              base::SingleThreadTaskRunner::GetCurrentDefault(),
-              base::BindOnce(&OpenscreenSessionHost::OnGpuFactoriesConfigured,
-                             weak_factory_.GetWeakPtr())));
+                             weak_factory_.GetWeakPtr(), *video_config)));
       if (gpu_factories_factory_.has_value()) {
         gpu_factories = &(gpu_factories_factory_.value()->GetInstance());
       } else {
@@ -489,9 +506,6 @@ void OpenscreenSessionHost::OnNegotiated(
             ->CreateVideoEncoderMetricsProvider(),
         base::BindRepeating(&OpenscreenSessionHost::OnVideoEncoderStatus,
                             weak_factory_.GetWeakPtr(), *video_config),
-        base::BindRepeating(
-            &OpenscreenSessionHost::CreateVideoEncodeAccelerator,
-            weak_factory_.GetWeakPtr()),
         gpu_factories);
 
     auto video_sender = std::make_unique<media::cast::VideoSender>(
@@ -688,64 +702,6 @@ void OpenscreenSessionHost::OnRefreshTimerFired() {
   RequestRefreshFrame();
 }
 
-void OpenscreenSessionHost::CreateVideoEncodeAccelerator(
-    media::cast::ReceiveVideoEncodeAcceleratorCallback callback) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_NE(state_, State::kInitializing);
-  if (callback.is_null()) {
-    return;
-  }
-
-  std::unique_ptr<media::VideoEncodeAccelerator> mojo_vea;
-  if (gpu_ && !supported_profiles_.empty()) {
-    if (route_id_ == 0) {
-      // The GPU channel token and route ID are not yet available. Queue the
-      // request until OnGpuFactoriesConfigured() is called.
-      pending_vea_requests_.push_back(std::move(callback));
-      return;
-    }
-
-    if (!vea_provider_) {
-      gpu_->CreateVideoEncodeAcceleratorProvider(
-          vea_provider_.BindNewPipeAndPassReceiver());
-    }
-    mojo::PendingRemote<media::mojom::VideoEncodeAccelerator> vea;
-    media::mojom::EncodeCommandBufferIdPtr command_buffer_id =
-        media::mojom::EncodeCommandBufferId::New();
-    command_buffer_id->channel_token = channel_token_;
-    command_buffer_id->route_id = route_id_;
-
-    vea_provider_->CreateVideoEncodeAccelerator(
-        std::move(command_buffer_id), vea.InitWithNewPipeAndPassReceiver());
-
-    // This is a highly unusual statement due to the fact that
-    // `MojoVideoEncodeAccelerator` must be destroyed using `Destroy()` and has
-    // a private destructor.
-    mojo_vea = base::WrapUnique<media::VideoEncodeAccelerator>(
-        new media::MojoVideoEncodeAccelerator(std::move(vea)));
-  }
-  std::move(callback).Run(base::SingleThreadTaskRunner::GetCurrentDefault(),
-                          std::move(mojo_vea));
-}
-
-void OpenscreenSessionHost::OnGpuFactoriesConfigured(
-    const base::UnguessableToken& channel_token,
-    int32_t route_id) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  channel_token_ = channel_token;
-  route_id_ = route_id;
-
-  // Move the pending requests to a local vector before iterating. This is to
-  // prevent iterator invalidation if `CreateVideoEncodeAccelerator()` re-queues
-  // a request (e.g., if `route_id_` is still 0), and to ensure that all
-  // requests are processed before `pending_vea_requests_` is cleared.
-  auto requests = std::move(pending_vea_requests_);
-  pending_vea_requests_.clear();
-  for (auto& callback : requests) {
-    CreateVideoEncodeAccelerator(std::move(callback));
-  }
-}
-
 // MediaRemoter::Client overrides.
 void OpenscreenSessionHost::ConnectToRemotingSource(
     mojo::PendingRemote<media::mojom::Remoter> remoter,
@@ -814,6 +770,12 @@ OpenscreenSessionHost::CreateRemotingDataStreamSender(
 
 void OpenscreenSessionHost::SwitchSourceTab() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  // The session can stop on its own (e.g. on a capture error) before the
+  // browser's switch request arrives. There is nothing to switch in that case.
+  if (state_ == State::kStopped) {
+    return;
+  }
+
   if (observer_) {
     observer_->OnSourceChanged();
   }
@@ -828,7 +790,10 @@ void OpenscreenSessionHost::SwitchSourceTab() {
     return;
   }
 
-  CHECK_EQ(state_, State::kMirroring);
+  if (state_ != State::kMirroring) {
+    // Still negotiating; capture will start with the new source.
+    return;
+  }
 
   // Switch video source tab.
   if (video_capture_client_) {
@@ -838,10 +803,13 @@ void OpenscreenSessionHost::SwitchSourceTab() {
     video_capture_client_->SwitchVideoCaptureHost(std::move(video_host));
   }
 
-  // Switch audio source tab.
+  // Switch audio source tab. The browser closes the old tab's audio stream
+  // when it switches the source, so the old capturer may already have queued a
+  // capture error. Replace the capturer; StopCapturingAudio() drops any such
+  // stale error.
   if (audio_input_device_) {
-    audio_input_device_->Stop();
-    audio_input_device_->Start();
+    StopCapturingAudio();
+    StartCapturingAudio();
   }
 
   if (media_remoter_) {
@@ -899,21 +867,7 @@ void OpenscreenSessionHost::StopStreaming() {
       base::StrCat({"stopped streaming. state=",
                     base::NumberToString(static_cast<int>(state_))}));
 
-  // This cleanup must happen even when there is no active `session_`, since
-  // callers awaiting a VEA need an explicit failure rather than a dropped
-  // callback.
   gpu_factories_factory_.reset();
-  channel_token_ = base::UnguessableToken();
-  route_id_ = 0;
-
-  // Fail all pending VEA requests as the GPU factory is gone. This explicitly
-  // signals failure to callers, so they won't get an invalid token/ID. They'll
-  // simply know VEA creation failed.
-  for (auto& callback : pending_vea_requests_) {
-    std::move(callback).Run(base::SingleThreadTaskRunner::GetCurrentDefault(),
-                            nullptr);
-  }
-  pending_vea_requests_.clear();
 
   if (!session_) {
     return;
@@ -999,9 +953,25 @@ void OpenscreenSessionHost::SetConstraints(
     video_config->min_playout_delay =
         std::min(video_config->max_playout_delay,
                  base::Milliseconds(video.max_delay.count()));
-    video_config->max_frame_rate =
-        std::min(video_config->max_frame_rate,
-                 static_cast<double>(video.maximum.frame_rate));
+    // Most Cast receivers (including Android TV and CastLite) omit both
+    // `display` and `constraints` in `ANSWER`, leaving `recommendations.video`
+    // at Open Screen's 30 FPS default even after accepting a 60 FPS stream
+    // offer. Only clamp when the receiver reported non-default video
+    // recommendations with a positive frame rate (ignoring omitted
+    // `display.dimensions.frameRate`, which defaults to 0).
+    const bool has_video_recommendations =
+        video != openscreen::cast::capture_recommendations::Video{};
+    const double recommended_frame_rate =
+        static_cast<double>(video.maximum.frame_rate);
+    if (has_video_recommendations && recommended_frame_rate > 0.0) {
+      video_config->max_frame_rate =
+          std::min(video_config->max_frame_rate, recommended_frame_rate);
+      // Prioritize the stricter of the sender's and receiver's frame rate
+      // constraints so video capture matches the negotiated sender and encoder
+      // frame rate.
+      mirror_settings_.set_max_frame_rate(std::min(
+          mirror_settings_.max_frame_rate(), video_config->max_frame_rate));
+    }
 
     // TODO(crbug.com/1363512): Remove support for sender side letterboxing.
     if (session_params_.force_letterboxing) {
@@ -1076,10 +1046,14 @@ void OpenscreenSessionHost::OnVideoEncoderStatus(
     }
 
     default:
-      // If we used a hardware encoder and it failed, denylist it for the rest
-      // of the browsing session and try renegotiating.
+      // If we used a hardware encoder and it failed, try falling back to the
+      // default 30 FPS before denylisting the codec. Hardware encoding at
+      // 30 FPS is preferred over falling back to software at 60 FPS.
       if (config.use_hardware_encoder) {
         CHECK_EQ(state_, State::kMirroring);
+        if (MaybeFallbackHardwareFrameRate(config, status)) {
+          return;
+        }
         MaybeDenylistHardwareCodecAndRenegotiate(config.video_codec());
         return;
       }
@@ -1368,7 +1342,7 @@ void OpenscreenSessionHost::NegotiateMirroring() {
       double frame_rate = config.max_frame_rate;
 
       if (media::cast::encoding_support::IsHardwareEnabled(
-              codec, supported_profiles_, resolution, frame_rate)) {
+              codec, supported_profiles_, resolution)) {
         config.use_hardware_encoder = true;
         config.video_codec_params.value().codec_parameter =
             media::cast::encoding_support::GetCodecParameterString(
@@ -1391,7 +1365,7 @@ void OpenscreenSessionHost::NegotiateMirroring() {
         double frame_rate = config.max_frame_rate;
 
         if (!media::cast::encoding_support::IsHardwareEnabled(
-                codec, supported_profiles_, resolution, frame_rate) &&
+                codec, supported_profiles_, resolution) &&
             media::cast::encoding_support::IsSoftwareEnabled(codec)) {
           config.video_codec_params.value().codec_parameter =
               media::cast::encoding_support::GetCodecParameterString(
@@ -1499,9 +1473,10 @@ void OpenscreenSessionHost::StartCapturingAudio() {
 
   audio_capturing_callback_ = std::make_unique<AudioCapturingCallback>(
       std::move(encode_callback),
-      base::BindPostTaskToCurrentDefault(base::BindOnce(
-          &OpenscreenSessionHost::ReportAndLogError, weak_factory_.GetWeakPtr(),
-          SessionError::AUDIO_CAPTURE_ERROR)),
+      base::BindPostTaskToCurrentDefault(
+          base::BindOnce(&OpenscreenSessionHost::ReportAndLogError,
+                         audio_capture_weak_factory_.GetWeakPtr(),
+                         SessionError::AUDIO_CAPTURE_ERROR)),
       observer_);
 
   audio_input_device_ = base::MakeRefCounted<media::AudioInputDevice>(
@@ -1524,6 +1499,25 @@ void OpenscreenSessionHost::StopCapturingAudio() {
     audio_input_device_.reset();
   }
   audio_capturing_callback_.reset();
+  // Drop any capture error already queued by the stopped capturer. Its stream
+  // may have been closed by the browser (e.g. when it revokes capture of the
+  // old source on a tab switch), which must not tear down the session.
+  audio_capture_weak_factory_.InvalidateWeakPtrs();
+}
+
+media::VideoCaptureParams OpenscreenSessionHost::GetVideoCaptureParams() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  media::VideoCaptureParams capture_params =
+      mirror_settings_.GetVideoCaptureParams();
+  if (video_sender_) {
+    const double sender_max_frame_rate = video_sender_->GetMaxFrameRate();
+    if (sender_max_frame_rate > 0.0) {
+      capture_params.requested_format.frame_rate =
+          std::min(capture_params.requested_format.frame_rate,
+                   static_cast<float>(sender_max_frame_rate));
+    }
+  }
+  return capture_params;
 }
 
 void OpenscreenSessionHost::StartCapturingVideo() {
@@ -1531,8 +1525,7 @@ void OpenscreenSessionHost::StartCapturingVideo() {
   mojo::PendingRemote<media::mojom::VideoCaptureHost> video_host;
   resource_provider_->GetVideoCaptureHost(
       video_host.InitWithNewPipeAndPassReceiver());
-  const media::VideoCaptureParams& capture_params =
-      mirror_settings_.GetVideoCaptureParams();
+  const media::VideoCaptureParams capture_params = GetVideoCaptureParams();
   video_capture_client_ = std::make_unique<VideoCaptureClient>(
       capture_params, std::move(video_host));
   logger_.LogInfo(base::StrCat(
@@ -1556,14 +1549,14 @@ void OpenscreenSessionHost::PauseCapturingVideo() {
 
 bool OpenscreenSessionHost::TryResumeCapturingVideo() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!video_capture_client_ || !video_sender_) {
+  if (!video_capture_client_ || !video_sender_ ||
+      !video_capture_client_->CanResume()) {
     return false;
   }
 
   // We may be able to reuse the existing client if it has the exact same
   // capture params.
-  const media::VideoCaptureParams& capture_params =
-      mirror_settings_.GetVideoCaptureParams();
+  const media::VideoCaptureParams capture_params = GetVideoCaptureParams();
   if (video_capture_client_->params() == capture_params) {
     logger_.LogInfo(
         base::StrCat({"Reusing existing VideoCaptureHost with params ",
@@ -1610,6 +1603,38 @@ void OpenscreenSessionHost::SetSenderStatsForTest(
     const openscreen::cast::SenderStats& test_stats) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   stats_client_->OnStatisticsUpdated(test_stats);
+}
+
+bool OpenscreenSessionHost::MaybeFallbackHardwareFrameRate(
+    const FrameSenderConfig& config,
+    OperationalStatus status) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  constexpr double kDefaultMaxFrameRate =
+      static_cast<double>(media::cast::kDefaultMaxFrameRate);
+  if (!video_sender_ ||
+      video_sender_->GetMaxFrameRate() <= kDefaultMaxFrameRate) {
+    return false;
+  }
+
+  const char* error_message = AsErrorMessage(status);
+  CHECK(error_message);
+  logger_.LogInfo(base::StringPrintf(
+      "Hardware %s encoder failed at %.0f FPS (%s). Lowering to %d FPS "
+      "hardware encoding in-place.",
+      media::GetCodecName(config.video_codec()).c_str(),
+      video_sender_->GetMaxFrameRate(), error_message,
+      static_cast<int>(media::cast::kDefaultMaxFrameRate)));
+  video_sender_->SetMaxFrameRate(kDefaultMaxFrameRate);
+  if (video_capture_client_) {
+    video_capture_client_->RestartWithParams(
+        GetVideoCaptureParams(),
+        base::BindRepeating(&OpenscreenSessionHost::InsertVideoFrame,
+                            weak_factory_.GetWeakPtr()));
+  }
+  base::UmaHistogramEnumeration(
+      "MediaRouter.MirroringService.LoweredHardwareFrameRate",
+      config.video_codec());
+  return true;
 }
 
 void OpenscreenSessionHost::MaybeDenylistHardwareCodecAndRenegotiate(

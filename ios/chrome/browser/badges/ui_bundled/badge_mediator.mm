@@ -7,6 +7,7 @@
 #import <map>
 
 #import "base/apple/foundation_util.h"
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/user_metrics.h"
 #import "ios/chrome/browser/badges/ui_bundled/badge_button.h"
 #import "ios/chrome/browser/badges/ui_bundled/badge_button_factory.h"
@@ -75,7 +76,7 @@ bool IsInfobarTypeSupportedInReaderMode(InfobarType infobarType) {
     case InfobarType::kInfobarTypeCollaborationOutOfDate:
     case InfobarType::kInfobarTypeSaveCvc:
     case InfobarType::kInfobarTypeContextualCue:
-      return IsProactiveSuggestionsFrameworkEnabled();
+      return IsPageActionMenuEnabled();
     case InfobarType::kInfobarTypeAutofillAiSaveEntity:
       // This infobar is not supported in reader mode since forms are not shown
       // in reader mode, so the user shouldn't be able to submit a form.
@@ -150,6 +151,10 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
   // Factory for badge buttons. Used to send badge updates to Location Bar
   // Badge.
   BadgeButtonFactory* _badgeButtonFactory;
+
+  raw_ptr<WebStateList> _webStateList;
+  raw_ptr<web::WebState> _webState;
+  raw_ptr<OverlayPresenter> _overlayPresenter;
 }
 
 - (instancetype)initWithWebStateList:(WebStateList*)webStateList
@@ -232,6 +237,14 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
 
 #pragma mark - Accessors
 
+- (WebStateList*)webStateList {
+  return _webStateList.get();
+}
+
+- (OverlayPresenter*)overlayPresenter {
+  return _overlayPresenter.get();
+}
+
 - (void)setActive:(BOOL)active {
   if (_active == active) {
     return;
@@ -274,7 +287,7 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
         BadgeTypeForInfobarType(infobarTypeBadgeStatePair.first);
     // TODO(crbug.com/569998074): Remove this translate badge filtering logic
     // when migrating to LocationBarBadgeViewController.
-    if (IsProactiveSuggestionsFrameworkEnabled()) {
+    if (IsPageActionMenuEnabled()) {
       BadgeState badgeState = infobarTypeBadgeStatePair.second;
       if (badgeType == kBadgeTypeTranslate &&
           !(badgeState & BadgeStateAccepted)) {
@@ -286,7 +299,7 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
     if (infobarTypeBadgeStatePair.first ==
         InfobarType::kInfobarTypePermissions) {
       // TODO(crbug.com/584804875): Migrate to `LocationBarBadge`.
-      if (IsProactiveSuggestionsFrameworkEnabled() && self.webState) {
+      if (self.webState && IsPageActionMenuEnabled()) {
         // Check camera permission.
         if (self.webState->GetStateForPermission(web::PermissionCamera) ==
             web::PermissionStateAllowed) {
@@ -307,7 +320,7 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
 
         continue;
       } else {
-        // Fallback to original behavior when framework is disabled.
+        // Fallback to original behavior when the Page Action Menu is disabled.
         badgeType = self.permissionsBadgeType;
       }
     }
@@ -335,6 +348,10 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
   }
   _consumer = consumer;
   [self updateConsumer];
+}
+
+- (web::WebState*)webState {
+  return _webState.get();
 }
 
 - (void)setWebState:(web::WebState*)webState {
@@ -475,7 +492,7 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
 
   NSArray<id<BadgeItem>>* badges = self.badges;
 
-  if (IsProactiveSuggestionsFrameworkEnabled() && self.webState) {
+  if (self.webState && IsPageActionMenuEnabled()) {
     [self handleMultiBadgeDisplay:badges];
   } else {
     [self handleSingleBadgeDisplay:badges];
@@ -484,7 +501,7 @@ LocationBarBadgeType LocationBarBadgeTypeFromBadgeType(BadgeType badgeType) {
   [self updateConsumerReadStatus];
 }
 
-// Handles the multi badge state for proactive suggestions framework.
+// Handles the multi badge state when the Page Action Menu is enabled.
 - (void)handleMultiBadgeDisplay:(NSArray<id<BadgeItem>>*)badges {
   NSMutableArray<id<BadgeItem>>* badgesToDisplay =
       [[NSMutableArray alloc] init];

@@ -62,13 +62,6 @@ NodeRareData::~NodeRareData() {
   DCHECK(!GetField(FieldId::kPseudoElementData));
 }
 
-NodeRareDataField* NodeRareData::GetField(FieldId field_id) const {
-  if (HasField(field_id)) {
-    return ArraySlot(field_id);
-  }
-  return nullptr;
-}
-
 NodeRareData* NodeRareData::SetField(FieldId field_id,
                                      NodeRareDataField* field) {
   NodeRareData* vec = this;
@@ -145,8 +138,8 @@ void NodeRareData::ClearPseudoElements() {
   PseudoElementData* data =
       static_cast<PseudoElementData*>(GetField(FieldId::kPseudoElementData));
   if (data) {
-    data->ClearPseudoElements();
     SetFieldToNullIfExists(FieldId::kPseudoElementData);
+    data->ClearPseudoElements();
   }
 }
 RareDataUpdate<void> NodeRareData::SetPseudoElement(
@@ -187,6 +180,12 @@ bool NodeRareData::HasScrollButtonOrMarkerGroupPseudos() const {
   return data && data->HasScrollButtonOrMarkerGroupPseudos();
 }
 
+bool NodeRareData::HasAXIncludedPseudos() const {
+  PseudoElementData* data =
+      static_cast<PseudoElementData*>(GetField(FieldId::kPseudoElementData));
+  return data && data->HasAXIncludedPseudos();
+}
+
 PseudoElementData::PseudoElementVector NodeRareData::GetPseudoElements() const {
   PseudoElementData* data =
       static_cast<PseudoElementData*>(GetField(FieldId::kPseudoElementData));
@@ -195,6 +194,7 @@ PseudoElementData::PseudoElementVector NodeRareData::GetPseudoElements() const {
   }
   return data->GetPseudoElements();
 }
+
 RareDataUpdate<void> NodeRareData::AddColumnPseudoElement(
     ColumnPseudoElement& column_pseudo_element) {
   auto update = EnsureField<PseudoElementData>(FieldId::kPseudoElementData);

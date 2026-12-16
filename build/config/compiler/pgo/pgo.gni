@@ -34,6 +34,11 @@ declare_args() {
   # When using chrome_pgo_phase = 2, read profile data from this path.
   pgo_data_path = ""
 
+  # Whether to apply Chrome PGO instrumentation and optimization flags to Rust
+  # targets when chrome_pgo_phase is 1 or 2.
+  # TODO(crbug.com/593610928): Enable by default once verified.
+  enable_rust_pgo = false
+
   # Whether to enable temporal pgo or not (experimental).
   temporal_pgo_profile = false
 
@@ -62,3 +67,6 @@ declare_args() {
 # longer crashes with PGO enabled for a debug build.
 assert(!is_debug || chrome_pgo_phase == 0,
        "Cannot have a debug build optimized with PGO")
+assert(chrome_pgo_phase != 1 || !is_component_build,
+       "__llvm_profile_* functions would only affect a single component in " +
+           "component builds, so chrome_pgo_phase=1 is unsupported")

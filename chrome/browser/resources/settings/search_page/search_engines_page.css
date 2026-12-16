@@ -7,9 +7,77 @@
  * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
  * #import=chrome://resources/cr_elements/cr_shared_vars.css.js
  * #import=../settings_shared_lit.css.js
+ * #import=../settings_vars.css.js
  * #include=cr-shared-style-lit settings-shared-lit
  * #css_wrapper_metadata_end */
 
 settings-omnibox-extension-entry {
   border-top: var(--cr-separator-line);
+}
+
+:host-context([settings-refresh-2026]) {
+  settings-subpage {
+    --cr-input-font-size: var(--settings-body-font-size);
+  }
+
+  /* Avoid inheriting the subpage's --cr-input-font-size into the dialog. */
+  settings-search-engine-edit-dialog {
+    --cr-input-font-size: initial;
+  }
+
+  settings-subpage.multi-card {
+    gap: 24px;
+  }
+
+  #pageExplanation {
+    background-color: transparent;
+    min-height: 0;
+    padding: 0 var(--cr-section-padding);
+  }
+
+  #keyboardShortcutsCard .cr-row {
+    border-radius: 0;
+  }
+
+  .section-header-row {
+    padding-bottom: 24px;
+  }
+
+  .section-header-row > .cr-padded-text,
+  .section-header-row > .section-header {
+    padding: 0 var(--cr-section-padding);
+  }
+
+  .section-header-row .cr-padded-text .section-header {
+    padding: 0;
+  }
+
+  .section-header-row .secondary {
+    padding-top: 16px;
+  }
+
+  #noActiveEngines:not([hidden]),
+  #noOtherEngines:not([hidden]),
+  .no-search-results:not([hidden]) {
+    align-items: center;
+    border-radius: var(--cr-card-border-radius);
+    display: flex;
+    min-height: var(--cr-section-min-height);
+    padding: 0 var(--cr-section-padding);
+  }
+
+  #keyboardShortcutsCard,
+  #extensions {
+    background-color: var(--color-settings-section-background);
+    row-gap: 0;
+  }
+
+  #extensions {
+    padding: 0;
+  }
+
+  settings-omnibox-extension-entry {
+    box-sizing: border-box;
+    padding: 0 var(--cr-section-padding);
+  }
 }

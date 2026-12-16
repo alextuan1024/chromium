@@ -86,7 +86,7 @@ void DedicatedWorkerMessagingProxy::StartWorkerGlobalScope(
     const KURL& script_url,
     const FetchClientSettingsObjectSnapshot& outside_settings_object,
     const v8_inspector::V8StackTraceId& stack_id,
-    const blink::DedicatedWorkerToken& token,
+    const DevToolsWorkerToken& devtools_worker_token,
     mojo::PendingRemote<mojom::blink::DedicatedWorkerHost>
         dedicated_worker_host,
     mojo::PendingRemote<mojom::blink::BackForwardCacheControllerHost>
@@ -107,7 +107,7 @@ void DedicatedWorkerMessagingProxy::StartWorkerGlobalScope(
   bool initialized = InitializeWorkerThread(
       std::move(creation_params),
       CreateBackingThreadStartupData(GetExecutionContext()->GetIsolate()),
-      token);
+      devtools_worker_token.value());
   if (base::FeatureList::IsEnabled(
           blink::features::kWorkerThreadRespectTermRequest) &&
       !initialized) {
@@ -341,11 +341,24 @@ void DedicatedWorkerMessagingProxy::PostMessageToWorkerObject(
 void DedicatedWorkerMessagingProxy::DispatchErrorEvent(
     const String& error_message,
     const CrossThreadSourceLocation& cross_location,
-    int exception_id,
+    uint64_t exception_id,
     SanitizeScriptErrors sanitize_script_errors) {
   DCHECK(IsParentContextThread());
-  if (!worker_object_)
+  auto notify_handled = [&]() {
+    if (GetWorkerThread() && !AskedToTerminate()) {
+      PostCrossThreadTask(
+          *GetWorkerThread()->GetTaskRunner(TaskType::kDOMManipulation),
+          FROM_HERE,
+          CrossThreadBindOnce(
+              &DedicatedWorkerObjectProxy::ProcessHandledException,
+              CrossThreadUnretained(worker_object_proxy_.get()), exception_id,
+              CrossThreadUnretained(GetWorkerThread())));
+    }
+  };
+  if (!worker_object_) {
+    notify_handled();
     return;
+  }
 
   SourceLocation* location = cross_location.ToSourceLocation();
 
@@ -369,6 +382,7 @@ void DedicatedWorkerMessagingProxy::DispatchErrorEvent(
           : event;
   if (worker_object_->DispatchEvent(*event_for_worker_object) !=
       DispatchEventResult::kNotCanceled) {
+    notify_handled();
     return;
   }
 

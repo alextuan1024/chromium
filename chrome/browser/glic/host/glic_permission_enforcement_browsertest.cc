@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "base/test/scoped_feature_list.h"
+#include "build/android_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/public/features.h"
@@ -19,15 +20,14 @@
 #include "base/location.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/glic/android/glic_helper_android.h"
+#include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
 #endif
 
 namespace glic {
 
-class GlicPermissionEnforcementBrowserTest
-    : public GlicApiBrowserTest,
-      public testing::WithParamInterface<bool> {
+class GlicPermissionEnforcementBrowserTest : public GlicApiBrowserTest {
  public:
   GlicPermissionEnforcementBrowserTest()
       : GlicApiBrowserTest(
@@ -35,15 +35,7 @@ class GlicPermissionEnforcementBrowserTest
     geolocation_overrider_ =
         std::make_unique<device::ScopedGeolocationOverrider>(fake_latitude_,
                                                              fake_longitude_);
-    if (IsNoWebview()) {
-      scoped_feature_list_.InitWithFeatures(
-          /*enabled_features=*/{features::kGlicNoWebview, features::kGlicVoice},
-          /*disabled_features=*/{});
-    } else {
-      scoped_feature_list_.InitWithFeatures(
-          /*enabled_features=*/{features::kGlicVoice},
-          /*disabled_features=*/{features::kGlicNoWebview});
-    }
+    scoped_feature_list_.InitAndEnableFeature(features::kGlicVoice);
   }
   ~GlicPermissionEnforcementBrowserTest() override = default;
 
@@ -76,9 +68,6 @@ class GlicPermissionEnforcementBrowserTest
   }
 #endif
 
-  bool IsNoWebview() const { return GetParam(); }
-  bool IsWebview() const { return !IsNoWebview(); }
-
  protected:
   double fake_latitude_ = 1.23;
   double fake_longitude_ = 4.56;
@@ -86,28 +75,34 @@ class GlicPermissionEnforcementBrowserTest
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-#if !BUILDFLAG(IS_ANDROID)
-// TODO(b/568819844): Enable once the microphone setting gates mic access.
+#if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_DESKTOP_ANDROID)
+// TODO(b/568819844): Enable once the microphone setting gates mic access. On
+// desktop Android, GlicVoice is off, so the setting does not gate the mic.
 #define MAYBE_testMicrophonePermissionTestDeny \
   DISABLED_testMicrophonePermissionTestDeny
 #else
 #define MAYBE_testMicrophonePermissionTestDeny testMicrophonePermissionTestDeny
 #endif
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        MAYBE_testMicrophonePermissionTestDeny) {
+#if BUILDFLAG(IS_ANDROID)
+  if (!GlicGlobalEnabling::IsGlicVoiceEnabled()) {
+    GTEST_SKIP() << "GlicVoice is only enabled on Android phones and tablets.";
+  }
+#endif
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicMicrophoneEnabled, false);
   ASSERT_OK(OpenGlicForActiveTab());
   ExecuteJsTest();
 }
 
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        testMicrophonePermissionTestAllow) {
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicMicrophoneEnabled, true);
   ASSERT_OK(OpenGlicForActiveTab());
   ExecuteJsTest();
 }
 
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        testTabContextPermissionTestDeny) {
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicTabContextEnabled, false);
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicDefaultTabContextEnabled,
@@ -116,7 +111,7 @@ IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
   ExecuteJsTest();
 }
 
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        testTabContextPermissionTestAllow) {
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicTabContextEnabled, true);
   ASSERT_OK(OpenGlicForActiveTab());
@@ -130,7 +125,7 @@ IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
 #else
 #define MAYBE_testLocationPermissionTestDeny testLocationPermissionTestDeny
 #endif
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        MAYBE_testLocationPermissionTestDeny) {
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicGeolocationEnabled, false);
   ASSERT_OK(OpenGlicForActiveTab());
@@ -144,19 +139,11 @@ IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
 #else
 #define MAYBE_testLocationPermissionTestAllow testLocationPermissionTestAllow
 #endif
-IN_PROC_BROWSER_TEST_P(GlicPermissionEnforcementBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicPermissionEnforcementBrowserTest,
                        MAYBE_testLocationPermissionTestAllow) {
   GetProfile()->GetPrefs()->SetBoolean(prefs::kGlicGeolocationEnabled, true);
   ASSERT_OK(OpenGlicForActiveTab());
   ExecuteJsTest();
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    /* no prefix */,
-    GlicPermissionEnforcementBrowserTest,
-    ::testing::Bool(),
-    [](const testing::TestParamInfo<bool>& info) {
-      return info.param ? "NoWebview" : "Webview";
-    });
 
 }  // namespace glic

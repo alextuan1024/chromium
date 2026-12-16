@@ -104,6 +104,9 @@ class ChromeDevToolsManagerDelegate : public content::DevToolsManagerDelegate,
       content::DevToolsAgentHostClientChannel* channel) override;
   void ClientDetached(
       content::DevToolsAgentHostClientChannel* channel) override;
+  void TargetCreatedFromHttpRequest(
+      content::DevToolsAgentHost* agent_host,
+      const net::IPEndPoint& remote_endpoint) override;
   scoped_refptr<content::DevToolsAgentHost> CreateNewTarget(
       const GURL& url,
       TargetType target_type,
@@ -113,6 +116,7 @@ class ChromeDevToolsManagerDelegate : public content::DevToolsManagerDelegate,
       content::WebContents* web_contents,
       BrowserWindowCaptureDeviceCallback callback) override;
   void AcceptDebugging(AcceptCallback) override;
+  bool ShouldIssueDebuggingAuthTokens() const override;
   void SetActiveWebSocketConnections(size_t count) override;
 
   void DevicesAvailable(

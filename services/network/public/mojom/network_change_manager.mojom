@@ -73,6 +73,18 @@ enum IPAddressChangeType {
   IP_ADDRESS_CHANGE_LAST = IP_ADDRESS_CHANGE_IPV6_TEMPADDR
 };
 
+// Represents the cost attribute of the default network connection.
+// Mirrors net::NetworkChangeNotifier::ConnectionCost.
+enum ConnectionCost {
+  // The connection cost is unknown (falls back to connection-type heuristics).
+  kUnknown = 0,
+  // The connection is unmetered.
+  kUnmetered = 1,
+  // The connection is metered (e.g. cellular, mobile hotspot, or marked
+  // metered by the OS or user).
+  kMetered = 2,
+};
+
 // A client interface that subscribes to network change events from
 // NetworkChangeManager.
 interface NetworkChangeManagerClient {
@@ -111,6 +123,12 @@ interface NetworkChangeManager {
   // service. Similarly for Android and Lacros: only the browser process can
   // listen for network changes due to platform-specific issues. And on Linux,
   // listening for network changes can't run sandboxed.
+  //
+  // If `new_connection_cost` is non-null, updates the explicit connection cost
+  // (`ConnectionCost.kUnknown` clears any explicit override and falls back to
+  // the connection-type heuristic). If null, leaves the existing connection
+  // cost unchanged. When `connection_type_changed` is true and
+  // `new_connection_cost` is non-null, both are applied atomically.
   [EnableIf=network_change_notifier_in_browser]
   OnNetworkChanged(
       bool dns_changed,
@@ -118,7 +136,8 @@ interface NetworkChangeManager {
       bool connection_type_changed,
       ConnectionType new_connection_type,
       bool connection_subtype_changed,
-      ConnectionSubtype new_connection_subtype);
+      ConnectionSubtype new_connection_subtype,
+      ConnectionCost? new_connection_cost);
 
   // Informs the network service to bind a NetworkInterfaceChangeListener, which
   // will be informed of changes to the set of network interfaces.

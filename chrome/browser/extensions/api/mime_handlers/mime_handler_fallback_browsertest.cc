@@ -23,6 +23,9 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/javascript_dialogs/app_modal_dialog_controller.h"
+#include "components/javascript_dialogs/app_modal_dialog_queue.h"
+#include "components/javascript_dialogs/app_modal_dialog_view.h"
 #include "components/version_info/channel.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -31,12 +34,14 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/test_navigation_observer.h"
+#include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/mime_handler/mime_handler_body_cache.h"
 #include "extensions/browser/mime_handler/mime_handler_stream_manager.h"
 #include "extensions/common/constants.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/extension_features.h"
 #include "extensions/common/features/feature_channel.h"
+#include "extensions/test/result_catcher.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/http_request.h"
@@ -48,11 +53,15 @@ namespace extensions {
 namespace {
 
 constexpr char kFallbackSubDir[] = "fallback";
-// Served from `chrome/test/data/pdf/test.pdf` via the second source
-// directory mounted in `SetUpOnMainThread()`.
+// Served from `chrome/test/data/extensions/api_test/generic_mime_handler/`,
+// the first source directory mounted in `SetUpOnMainThread()`.
 constexpr char kFallbackPdfPath[] = "/test.pdf";
+// Served from `chrome/test/data/pdf/test-csp-sandbox.pdf`, the same bytes as
+// `kFallbackPdfPath`, with `Content-Security-Policy: sandbox`.
+constexpr char kCspSandboxPdfPath[] = "/test-csp-sandbox.pdf";
 constexpr char kEmbedHostPath[] = "/embed_host.html";
 constexpr char kIframeHostPath[] = "/iframe_host.html";
+constexpr char kObjectHostPath[] = "/object_host.html";
 constexpr char kTwoIframesSameUrlPath[] = "/two_iframes_same_url.html";
 constexpr char kServiceWorkerFetchHeader[] = "X-Fallback-Service-Worker";
 
@@ -130,6 +139,28 @@ class MimeHandlerFallbackBrowserTest : public ExtensionApiTest {
     return Extension::GetBaseURLFromExtensionId(handler_extension_id_).spec();
   }
 
+  // Loads `path` at top level with the auto-aborting 3p handler and checks
+  // that the built-in PDF viewer takes over without fetching the document
+  // again.
+  void ExpectAbortAndFallbackToPdfViewer(const char* path) {
+    ASSERT_NO_FATAL_FAILURE(LoadThirdPartyHandler());
+    content::WebContents* web_contents =
+        browser()->GetTabStripModel()->GetActiveWebContents();
+    const GURL pdf_url = embedded_test_server()->GetURL(path);
+
+    auto pdf_extension_observer = MakePdfExtensionObserver();
+
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), pdf_url));
+    ASSERT_FALSE(web_contents->GetPrimaryMainFrame()->IsErrorDocument());
+    pdf_extension_observer->WaitForNavigationFinished();
+
+    EXPECT_TRUE(pdf_extension_test_util::GetOnlyPdfExtensionHost(web_contents))
+        << "Generic handler aborted but built-in PDF viewer never loaded.";
+
+    EXPECT_EQ(1, pdf_request_count());
+    EXPECT_EQ(pdf_url, web_contents->GetLastCommittedURL());
+  }
+
   // Builds a `TestNavigationObserver` waiting for the built-in PDF
   // extension's index document to commit.
   std::unique_ptr<content::TestNavigationObserver> MakePdfExtensionObserver() {
@@ -139,10 +170,100 @@ class MimeHandlerFallbackBrowserTest : public ExtensionApiTest {
     return observer;
   }
 
+  // Loads the generic MIME handler and opens `host_path` in the active tab.
+  // Returns once the page's `viewer_count` embedded viewers are done with their
+  // streams.
+  void OpenEmbeddedViewers(const char* host_path, size_t viewer_count) {
+    const Extension* handler =
+        LoadExtension(test_data_dir_.AppendASCII("generic_mime_handler"));
+    ASSERT_TRUE(handler);
+    handler_extension_id_ = handler->id();
+    // Each viewer's handler.js calls chrome.test.succeed() once it is done
+    // with the stream.
+    ResultCatcher catcher;
+    ASSERT_TRUE(content::NavigateToURL(
+        browser()->GetTabStripModel()->GetActiveWebContents(),
+        embedded_test_server()->GetURL(host_path)));
+    for (size_t i = 0; i < viewer_count; ++i) {
+      ASSERT_TRUE(catcher.GetNextResult()) << catcher.message();
+    }
+  }
+
+  // Uninstalls the handler and waits until the `viewer_count` embedded viewers
+  // in the active tab show the document again with the next handler. Each
+  // viewer is expected to reload in its own frame: the host page keeps its URL,
+  // its document and its history. No beforeunload prompt is expected.
+  void UninstallAndExpectEmbeddedViewersReloaded(size_t viewer_count) {
+    content::WebContents* web_contents =
+        browser()->GetTabStripModel()->GetActiveWebContents();
+    const GURL host_url = web_contents->GetLastCommittedURL();
+    // If the main frame is reloaded, this value is lost.
+    ASSERT_TRUE(content::ExecJs(web_contents->GetPrimaryMainFrame(),
+                                "window.mainFrameSentinel = 'set_before';"));
+    const int entry_count = web_contents->GetController().GetEntryCount();
+    auto* dialog_queue = javascript_dialogs::AppModalDialogQueue::GetInstance();
+
+    UninstallExtension(handler_extension_id_);
+
+    const auto viewers_reloaded = [&] {
+      return pdf_extension_test_util::GetPdfPluginFrames(web_contents).size() ==
+             viewer_count;
+    };
+    ASSERT_TRUE(base::test::RunUntil(
+        [&] { return dialog_queue->HasActiveDialog() || viewers_reloaded(); }));
+    EXPECT_FALSE(dialog_queue->HasActiveDialog());
+    if (dialog_queue->HasActiveDialog()) {
+      dialog_queue->active_dialog()->view()->AcceptAppModalDialog();
+      ASSERT_TRUE(base::test::RunUntil(viewers_reloaded));
+    }
+    EXPECT_EQ(host_url, web_contents->GetLastCommittedURL());
+    EXPECT_EQ("set_before", content::EvalJs(web_contents->GetPrimaryMainFrame(),
+                                            "window.mainFrameSentinel"));
+    pdf_extension_test_util::EnsurePDFHasLoadedOptions options;
+    options.wait_for_hit_test_data = false;
+    for (size_t i = 0; i < viewer_count; ++i) {
+      content::RenderFrameHost* embedder_frame =
+          content::ChildFrameAt(web_contents->GetPrimaryMainFrame(), i);
+      ASSERT_TRUE(embedder_frame);
+      EXPECT_TRUE(pdf_extension_test_util::EnsurePDFHasLoadedWithOptions(
+          embedder_frame, options));
+    }
+    EXPECT_EQ(entry_count, web_contents->GetController().GetEntryCount());
+  }
+
+  // Opens one embedded viewer with a beforeunload handler, which then gives
+  // its document up. The user cancels the "Reload site?" prompt of the native
+  // fallback, so the viewer stays.
+  void OpenViewerAndCancelNativeFallback() {
+    ASSERT_NO_FATAL_FAILURE(
+        OpenEmbeddedViewers(kIframeHostPath, /*viewer_count=*/1));
+    content::WebContents* web_contents = GetActiveWebContents();
+    content::RenderFrameHost* viewer_frame = content::FrameMatchingPredicate(
+        web_contents->GetPrimaryPage(),
+        base::BindRepeating(
+            &content::FrameHasSourceUrl,
+            Extension::GetResourceURL(
+                Extension::GetBaseURLFromExtensionId(handler_extension_id()),
+                "handler.html")));
+    ASSERT_TRUE(content::ExecJs(
+        viewer_frame, "window.onbeforeunload = e => e.preventDefault();"));
+    content::PrepContentsForBeforeUnloadTest(web_contents);
+    auto* dialog_queue = javascript_dialogs::AppModalDialogQueue::GetInstance();
+    ASSERT_TRUE(content::ExecJs(
+        viewer_frame, "chrome.mimeHandler.abortAndFallbackToNativeHandler();"));
+    ASSERT_TRUE(
+        base::test::RunUntil([&] { return dialog_queue->HasActiveDialog(); }));
+    dialog_queue->active_dialog()->view()->CancelAppModalDialog();
+    ASSERT_TRUE(
+        base::test::RunUntil([&] { return !dialog_queue->HasActiveDialog(); }));
+    ASSERT_TRUE(content::ExecJs(viewer_frame, "true;"));
+  }
+
  private:
   // Runs on the test server's IO thread.
   void CountPdfRequest(const net::test_server::HttpRequest& request) {
-    if (request.GetURL().path() == kFallbackPdfPath) {
+    const std::string path(request.GetURL().path());
+    if (path == kFallbackPdfPath || path == kCspSandboxPdfPath) {
       base::AutoLock lock(pdf_request_count_lock_);
       ++pdf_request_count_;
       pdf_requests_.emplace_back(request.method_string, request.content);
@@ -169,21 +290,14 @@ class MimeHandlerFallbackBrowserTest : public ExtensionApiTest {
 // initial load and none for the fallback.
 IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
                        AbortAndFallbackSwapsToPdfViewerForTopLevelEmbedder) {
-  ASSERT_NO_FATAL_FAILURE(LoadThirdPartyHandler());
-  content::WebContents* web_contents =
-      browser()->GetTabStripModel()->GetActiveWebContents();
-  const GURL pdf_url = embedded_test_server()->GetURL(kFallbackPdfPath);
+  ExpectAbortAndFallbackToPdfViewer(kFallbackPdfPath);
+}
 
-  auto pdf_extension_observer = MakePdfExtensionObserver();
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), pdf_url));
-  pdf_extension_observer->WaitForNavigationFinished();
-
-  EXPECT_TRUE(pdf_extension_test_util::GetOnlyPdfExtensionHost(web_contents))
-      << "Generic handler aborted but built-in PDF viewer never loaded.";
-
-  EXPECT_EQ(1, pdf_request_count());
-  EXPECT_EQ(pdf_url, web_contents->GetLastCommittedURL());
+// A response CSP `sandbox` blocks neither the handler nor the built-in viewer
+// that loads from the cached response.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       AbortAndFallbackSwapsToPdfViewerUnderCspSandbox) {
+  ExpectAbortAndFallbackToPdfViewer(kCspSandboxPdfPath);
 }
 
 // `MimeHandlerStreamManager` calls `LoadURLWithParams()` with
@@ -587,6 +701,136 @@ IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
                                    testing::Pair("GET", "")));
   EXPECT_FALSE(
       web_contents->GetController().GetLastCommittedEntry()->GetHasPostData());
+}
+
+// Uninstalling the handler of a viewer in an iframe should reload the viewer
+// in its own frame, so that the next handler can show the document, without
+// touching the host page.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       UninstallingHandlerReloadsIframeViewer) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kIframeHostPath, /*viewer_count=*/1));
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/1);
+}
+
+// Same as above for a viewer in an <embed> element.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       UninstallingHandlerReloadsEmbedViewer) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kEmbedHostPath, /*viewer_count=*/1));
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/1);
+}
+
+// Same as above for a viewer in an <object> element.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       UninstallingHandlerReloadsObjectViewer) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kObjectHostPath, /*viewer_count=*/1));
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/1);
+}
+
+// Two viewers of the same document in sibling iframes should each reload in
+// its own frame.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       UninstallingHandlerReloadsTwoIframeViewers) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kTwoIframesSameUrlPath, /*viewer_count=*/2));
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/2);
+}
+
+// An iframe viewer with a beforeunload handler is expected to reload for the
+// next handler without a prompt when its MIME handler extension is uninstalled.
+IN_PROC_BROWSER_TEST_F(
+    MimeHandlerFallbackBrowserTest,
+    UninstallingHandlerSkipsUnsavedEditsPromptOfIframeViewer) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kIframeHostPath, /*viewer_count=*/1));
+  content::WebContents* web_contents = GetActiveWebContents();
+  content::RenderFrameHost* viewer_frame = content::FrameMatchingPredicate(
+      web_contents->GetPrimaryPage(),
+      base::BindRepeating(
+          &content::FrameHasSourceUrl,
+          Extension::GetResourceURL(
+              Extension::GetBaseURLFromExtensionId(handler_extension_id()),
+              "handler.html")));
+  ASSERT_TRUE(content::ExecJs(
+      viewer_frame,
+      "window.addEventListener('beforeunload', e => e.preventDefault());"));
+  content::PrepContentsForBeforeUnloadTest(web_contents);
+
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/1);
+}
+
+// By canceling the "Reload site?" prompt of the native fallback, the user may
+// keep a viewer that gave its document up. Uninstalling the handler later is
+// expected to reload that viewer all the same.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       UninstallingHandlerReloadsViewerAfterCanceledFallback) {
+  ASSERT_NO_FATAL_FAILURE(OpenViewerAndCancelNativeFallback());
+
+  UninstallAndExpectEmbeddedViewersReloaded(/*viewer_count=*/1);
+}
+
+// Once the stream of a viewer whose native fallback was canceled goes, the
+// manager has nothing left to track and is expected to go too. Here the
+// handler extension is terminated, which erases the stream and keeps the
+// viewer's frames.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       CanceledFallbackGoesWithStream) {
+  ASSERT_NO_FATAL_FAILURE(OpenViewerAndCancelNativeFallback());
+  content::WebContents* web_contents = GetActiveWebContents();
+  ASSERT_TRUE(
+      mime_handler::MimeHandlerStreamManager::FromWebContents(web_contents));
+  // Let the browser close at teardown.
+  ASSERT_TRUE(content::ExecJs(
+      content::ChildFrameAt(
+          content::ChildFrameAt(web_contents->GetPrimaryMainFrame(), 0), 0),
+      "window.onbeforeunload = null;"));
+
+  extension_registrar()->TerminateExtension(handler_extension_id());
+
+  EXPECT_FALSE(
+      mime_handler::MimeHandlerStreamManager::FromWebContents(web_contents));
+}
+
+// While an embedded viewer reloads because its handler was uninstalled, the
+// host page is expected to keep its own beforeunload prompt.
+IN_PROC_BROWSER_TEST_F(MimeHandlerFallbackBrowserTest,
+                       HostPagePromptStaysDuringEmbeddedViewerReload) {
+  ASSERT_NO_FATAL_FAILURE(
+      OpenEmbeddedViewers(kIframeHostPath, /*viewer_count=*/1));
+  content::WebContents* web_contents = GetActiveWebContents();
+  const GURL host_url = web_contents->GetLastCommittedURL();
+  content::TestNavigationManager reload_manager(
+      web_contents, embedded_test_server()->GetURL(kFallbackPdfPath));
+
+  UninstallExtension(handler_extension_id());
+
+  ASSERT_TRUE(reload_manager.WaitForRequestStart());
+  ASSERT_TRUE(
+      content::ExecJs(web_contents->GetPrimaryMainFrame(),
+                      "window.onbeforeunload = e => e.preventDefault();"));
+  content::PrepContentsForBeforeUnloadTest(web_contents);
+  auto* dialog_queue = javascript_dialogs::AppModalDialogQueue::GetInstance();
+  const GURL away_url = embedded_test_server()->GetURL("/empty.html");
+  web_contents->GetController().LoadURLWithParams(
+      content::NavigationController::LoadURLParams(away_url));
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return dialog_queue->HasActiveDialog() ||
+           web_contents->GetLastCommittedURL() == away_url;
+  }));
+  ASSERT_TRUE(dialog_queue->HasActiveDialog());
+  EXPECT_EQ(host_url, web_contents->GetLastCommittedURL());
+  dialog_queue->active_dialog()->view()->CancelAppModalDialog();
+  ASSERT_TRUE(reload_manager.WaitForNavigationFinished());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return pdf_extension_test_util::GetPdfExtensionHosts(web_contents).size() ==
+           1u;
+  }));
+  EXPECT_EQ(host_url, web_contents->GetLastCommittedURL());
+  // Let the browser close at teardown.
+  ASSERT_TRUE(content::ExecJs(web_contents->GetPrimaryMainFrame(),
+                              "window.onbeforeunload = null;"));
 }
 
 }  // namespace extensions

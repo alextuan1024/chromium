@@ -29,8 +29,6 @@ class Widget;
 
 namespace ash {
 
-class NotificationMenuController;
-
 class APP_MENU_EXPORT AppMenuModelAdapter : public views::MenuModelAdapter {
  public:
   AppMenuModelAdapter(const std::string& app_id,
@@ -88,15 +86,11 @@ class APP_MENU_EXPORT AppMenuModelAdapter : public views::MenuModelAdapter {
   virtual void RecordHistogramOnMenuClosed() = 0;
 
  private:
-  // The application identifier used to fetch active notifications to display.
+  // The application identifier associated with the menu, if any.
   const std::string app_id_;
 
   // The list of items which will be shown in the menu.
   std::unique_ptr<ui::SimpleMenuModel> model_;
-
-  // Responsible for adding the container MenuItemView to the parent
-  // MenuItemView, and adding NOTIFICATION_CONTAINER to the model.
-  std::unique_ptr<NotificationMenuController> notification_menu_controller_;
 
   // The parent widget of the context menu.
   raw_ptr<views::Widget> widget_owner_;

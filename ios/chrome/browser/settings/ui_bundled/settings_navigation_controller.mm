@@ -42,6 +42,7 @@
 #import "ios/chrome/browser/settings/ui_bundled/autofill/autofill_profile_table_view_controller.h"
 #import "ios/chrome/browser/settings/ui_bundled/bwg/coordinator/gemini_settings_coordinator.h"
 #import "ios/chrome/browser/settings/ui_bundled/bwg/coordinator/gemini_suggestions_coordinator.h"
+#import "ios/chrome/browser/settings/ui_bundled/bwg/utils/gemini_settings_metrics.h"
 #import "ios/chrome/browser/settings/ui_bundled/content_settings/content_settings_coordinator.h"
 #import "ios/chrome/browser/settings/ui_bundled/content_settings/content_settings_table_view_controller.h"
 #import "ios/chrome/browser/settings/ui_bundled/default_browser/default_browser_settings_table_view_controller.h"
@@ -257,16 +258,12 @@ NSString* const kSettingsDoneButtonId = @"kSettingsDoneButtonId";
 }
 
 + (instancetype)
-           accountsControllerForBrowser:(Browser*)browser
-                     baseViewController:(UIViewController*)baseViewController
-                               delegate:
-                                   (id<SettingsNavigationControllerDelegate>)
-                                       delegate
-              closeSettingsOnAddAccount:(BOOL)closeSettingsOnAddAccount
-                      showSignoutButton:(BOOL)showSignoutButton
-                         showDoneButton:(BOOL)showDoneButton
-    signoutDismissalByParentCoordinator:
-        (BOOL)signoutDismissalByParentCoordinator {
+    accountsControllerForBrowser:(Browser*)browser
+                        delegate:
+                            (id<SettingsNavigationControllerDelegate>)delegate
+       closeSettingsOnAddAccount:(BOOL)closeSettingsOnAddAccount
+               showSignoutButton:(BOOL)showSignoutButton
+                  showDoneButton:(BOOL)showDoneButton {
   SettingsNavigationController* navigationController =
       [[SettingsNavigationController alloc]
           initWithRootViewController:nil
@@ -283,9 +280,6 @@ NSString* const kSettingsDoneButtonId = @"kSettingsDoneButtonId";
   navigationController.manageAccountsCoordinator.showSignoutButton =
       showSignoutButton;
   [navigationController.manageAccountsCoordinator start];
-  [baseViewController presentViewController:navigationController
-                                   animated:YES
-                                 completion:nil];
   return navigationController;
 }
 
@@ -1033,11 +1027,11 @@ NSString* const kSettingsDoneButtonId = @"kSettingsDoneButtonId";
     // No need to open it.
     return;
   }
-  CHECK(!self.manageSyncSettingsCoordinator, base::NotFatalUntil::M155);
+  CHECK(!self.manageSyncSettingsCoordinator);
   AuthenticationService* authService =
       AuthenticationServiceFactory::GetForProfile(_browser->GetProfile());
-  CHECK(authService->HasPrimaryIdentity(), base::NotFatalUntil::M155);
-  CHECK(authService->SigninEnabled(), base::NotFatalUntil::M155);
+  CHECK(authService->HasPrimaryIdentity());
+  CHECK(authService->SigninEnabled());
   self.manageSyncSettingsCoordinator = [[ManageSyncSettingsCoordinator alloc]
       initWithBaseNavigationController:self
                                browser:self.browser];
@@ -1537,7 +1531,9 @@ NSString* const kSettingsDoneButtonId = @"kSettingsDoneButtonId";
   [self stopGeminiSuggestionsCoordinator];
   self.geminiSuggestionsCoordinator = [[GeminiSuggestionsCoordinator alloc]
       initWithBaseNavigationController:self
-                               browser:self.browser];
+                               browser:self.browser
+                            entryPoint:IOSGeminiSuggestionsSettingsEntryPoint::
+                                           kContextualCueSheet];
   self.geminiSuggestionsCoordinator.delegate = self;
   [self.geminiSuggestionsCoordinator start];
 }

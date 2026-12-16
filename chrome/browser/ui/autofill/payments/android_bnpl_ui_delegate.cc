@@ -8,13 +8,13 @@
 
 #include "base/check_deref.h"
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ref.h"
 #include "components/autofill/core/browser/data_model/payments/bnpl_issuer.h"
 #include "components/autofill/core/browser/payments/autofill_error_dialog_context.h"
 #include "components/autofill/core/browser/payments/bnpl_util.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
 #include "components/autofill/core/browser/ui/payments/autofill_progress_ui_type.h"
-#include "components/grit/components_scaled_resources.h"
 
 namespace autofill::payments {
 
@@ -51,7 +51,7 @@ AndroidBnplUiDelegate::~AndroidBnplUiDelegate() = default;
 
 void AndroidBnplUiDelegate::ShowSelectBnplIssuerUi(
     std::vector<BnplIssuerContext> bnpl_issuer_context,
-    std::string app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::RepeatingCallback<void(BnplIssuer)> selected_issuer_callback,
     base::OnceClosure cancel_callback,
     bool has_seen_ai_terms) {
@@ -66,7 +66,7 @@ void AndroidBnplUiDelegate::UpdateBnplIssuerUi(
     std::vector<BnplIssuerContext> issuer_contexts,
     std::optional<int64_t> extracted_amount,
     bool is_amount_supported_by_any_issuer,
-    const std::optional<std::string>& app_locale,
+    const std::optional<base::i18n::LanguageTag>& app_locale,
     base::OnceCallback<void(BnplIssuer)> selected_issuer_callback,
     base::OnceClosure cancel_callback) {
   client_->OnPurchaseAmountExtracted(
@@ -100,8 +100,8 @@ void AndroidBnplUiDelegate::ShowProgressUi(
 }
 
 void AndroidBnplUiDelegate::CloseProgressUi(
-    bool credit_card_fetched_successfully) {
-  client_->HideTouchToFillPaymentMethod();
+    bool /*credit_card_fetched_successfully*/) {
+  client_->CloseTouchToFillProgress();
 }
 
 void AndroidBnplUiDelegate::ShowAutofillErrorUi(

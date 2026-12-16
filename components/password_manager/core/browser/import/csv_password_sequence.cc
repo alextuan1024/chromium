@@ -29,6 +29,7 @@ enum class Label {
   kPassword,
 };
 
+// LINT.IfChange(UnescapeField)
 // Unescapes a CSV field |str|. |str| is assumed to exclude the outer pair of
 // quotation marks, if originally present.
 std::string UnescapeCSVField(std::string_view str) {
@@ -36,6 +37,7 @@ std::string UnescapeCSVField(std::string_view str) {
   base::ReplaceSubstringsAfterOffset(&str_copy, 0, "\"\"", "\"");
   return str_copy;
 }
+// LINT.ThenChange(//components/password_manager/core/browser/import/rust/field_parser.rs:UnescapeField)
 
 // Given a CSV column |name|, returns a pointer to the matching Label or nullptr
 // if the column name is not recognised.
@@ -83,6 +85,7 @@ std::optional<size_t> GetNoteHeaderPriority(std::string_view name) {
                                          : std::nullopt;
 }
 
+// LINT.IfChange(ConsumeCsvLine)
 // Returns all the characters from the start of |input| until the first '\n',
 // "\r\n" (exclusive) or the end of |input|. Cuts the returned part (inclusive
 // of the line breaks) from |input|. Skips blocks of matching quotes. Examples:
@@ -118,6 +121,7 @@ std::string_view ConsumeCSVLine(std::string_view& input) {
   // The whole |input| is one line.
   return std::exchange(input, std::string_view());
 }
+// LINT.ThenChange(//components/password_manager/core/browser/import/rust/lib.rs:ConsumeCsvLine)
 
 }  // namespace
 
@@ -202,11 +206,13 @@ CSVPasswordSequence::~CSVPasswordSequence() = default;
 
 std::optional<CSVPassword> CSVPasswordSequence::NextPassword() {
   while (!remaining_rows_.empty()) {
+    // LINT.IfChange(SkipEmptyRows)
     std::string_view row = base::TrimString(ConsumeCSVLine(remaining_rows_),
                                             "\r \t", base::TRIM_LEADING);
     if (row.empty()) {
       continue;
     }
+    // LINT.ThenChange(//components/password_manager/core/browser/import/rust/lib.rs:SkipEmptyRows)
 
     base::expected<GURL, std::string> url = base::unexpected("");
     std::string username;

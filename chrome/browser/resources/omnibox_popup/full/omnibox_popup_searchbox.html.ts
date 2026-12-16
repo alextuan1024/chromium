@@ -10,7 +10,6 @@ export function getHtml(this: OmniboxPopupSearchboxElement) {
   return html`
 <div id="inputWrapper" @focusout="${this.onInputWrapperFocusout}"
     @keydown="${this.onInputWrapperKeydown}"
-    @keyup="${this.onInputWrapperKeyup_}"
     ?unbounded="${this.unboundedSupported_}"
     @beforetoggle="${this.onInputWrapperBeforetoggle_}">
   <cr-searchbox-input id="input" exportparts="searchbox-input, mirror"
@@ -84,15 +83,12 @@ export function getHtml(this: OmniboxPopupSearchboxElement) {
   <div class="dropdownContainer">
     <cr-searchbox-dropdown id="matches" part="searchbox-dropdown"
         exportparts="dropdown-content" role="listbox" .result="${this.result}"
-        .selectedMatchIndex="${this.selectedMatchIndex}"
         .virtualFocusEnabled="${this.isVirtualFocusEnabled_()}"
         .selection="${this.selection}"
         ?can-show-secondary-side="${this.canShowSecondarySide}"
         ?has-secondary-side="${this.hasSecondarySide}"
         @has-secondary-side-changed="${this.onHasSecondarySideChanged_}"
         @selection-changed="${this.onSelectionChanged}"
-        @selected-match-index-changed="${this.onSelectedMatchIndexChanged}"
-        @match-focusin="${this.onMatchFocusin}"
         @match-click="${this.onMatchClick}"
         @keyword-click="${this.onKeywordClick}"
         ?hidden="${!this.dropdownIsVisible}">

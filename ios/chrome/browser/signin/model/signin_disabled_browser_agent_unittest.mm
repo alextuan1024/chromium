@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/signin/model/signin_disabled_browser_agent.h"
 
+#import <utility>
+
 #import "base/functional/bind.h"
 #import "components/pref_registry/pref_registry_syncable.h"
 #import "components/prefs/pref_service.h"
@@ -20,7 +22,6 @@
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/browser/browser_provider_interface.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_manager_ios.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
@@ -35,36 +36,18 @@
 #import "ios/web/public/test/web_task_environment.h"
 #import "testing/platform_test.h"
 
-namespace {
-
-std::unique_ptr<sync_preferences::PrefServiceSyncable> CreatePrefService() {
-  sync_preferences::PrefServiceMockFactory factory;
-  scoped_refptr<user_prefs::PrefRegistrySyncable> registry(
-      new user_prefs::PrefRegistrySyncable);
-  std::unique_ptr<sync_preferences::PrefServiceSyncable> prefs =
-      factory.CreateSyncable(registry.get());
-  RegisterProfilePrefs(registry.get());
-  return prefs;
-}
-
-TestProfileIOS::Builder CreateProfileBuilder() {
-  TestProfileIOS::Builder builder;
-  builder.SetPrefService(CreatePrefService());
-  builder.AddTestingFactory(AuthenticationServiceFactory::GetInstance(),
-                            AuthenticationServiceFactory::GetDefaultFactory());
-  builder.AddTestingFactory(SyncServiceFactory::GetInstance(),
-                            base::BindOnce(&CreateTestSyncService));
-  return builder;
-}
-
-}  // namespace
-
 class SigninDisabledBrowserAgentTest : public PlatformTest {
  protected:
   void SetUp() override {
     PlatformTest::SetUp();
+    TestProfileIOS::Builder builder;
+    builder.AddTestingFactory(
+        AuthenticationServiceFactory::GetInstance(),
+        AuthenticationServiceFactory::GetDefaultFactory());
+    builder.AddTestingFactory(SyncServiceFactory::GetInstance(),
+                              base::BindOnce(&CreateTestSyncService));
     personal_profile_ =
-        profile_manager_.AddProfileWithBuilder(CreateProfileBuilder());
+        profile_manager_.AddProfileWithBuilder(std::move(builder));
 
     app_state_ = [[AppState alloc] initWithStartupInformation:nil];
     profile_state_ = [[ProfileState alloc] initWithAppState:app_state_];
@@ -143,8 +126,7 @@ TEST_F(SigninDisabledBrowserAgentTest, SignOutOnCreationWhenPrefAlreadyFalse) {
 TEST_F(SigninDisabledBrowserAgentTest,
        SwitchToPersonalProfileOnManagedProfile) {
   TestProfileIOS* managed_profile = AddManagedProfileWithBuilder(
-      profile_manager_, [FakeSystemIdentity fakeManagedIdentity],
-      CreateProfileBuilder());
+      profile_manager_, [FakeSystemIdentity fakeManagedIdentity]);
 
   FakeSceneState* managed_scene_state =
       [[FakeSceneState alloc] initWithProfile:managed_profile];

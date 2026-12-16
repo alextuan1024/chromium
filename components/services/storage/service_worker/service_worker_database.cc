@@ -9,9 +9,11 @@
 #include <string_view>
 
 #include "base/byte_size.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/debug/crash_logging.h"
+#include "base/feature_list.h"
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
@@ -25,10 +27,15 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/types/expected.h"
+#include "base/types/expected_macros.h"
 #include "components/services/storage/filesystem_proxy_factory.h"
 #include "components/services/storage/public/mojom/service_worker_database.mojom-forward.h"
 #include "components/services/storage/service_worker/service_worker_database.pb.h"
+#include "components/services/storage/service_worker/service_worker_features.h"
 #include "components/services/storage/service_worker/service_worker_resource_ops.h"
+#include "components/url_pattern/simple_url_pattern_matcher.h"
+#include "services/network/public/cpp/connection_allowlist.h"
 #include "services/network/public/cpp/web_sandbox_flags.h"
 #include "services/network/public/mojom/fetch_api.mojom-shared.h"
 #include "services/network/public/mojom/ip_address_space.mojom-shared.h"
@@ -44,6 +51,7 @@
 #include "third_party/leveldatabase/leveldb_chrome.h"
 #include "third_party/leveldatabase/src/include/leveldb/db.h"
 #include "third_party/leveldatabase/src/include/leveldb/write_batch.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 // LevelDB database schema
@@ -354,29 +362,24 @@ bool ReadSyntheticResponseCapturedTime(base::PickleIterator& iter,
   return true;
 }
 
-// Returns the response head held by the synthetic response entry `value` if it
-// was captured for `scope` no more than `max_age` ago. Returns null otherwise,
-// including when `value` is in an unknown format.
-network::mojom::URLResponseHeadPtr ParseSyntheticResponseEntry(
-    std::string_view value,
-    const GURL& scope,
-    base::TimeDelta max_age) {
+// Decodes a persisted synthetic response entry `value`. Returns null when
+// `value` is in an unknown format or contains invalid fields.
+mojom::ServiceWorkerSyntheticResponseEntryPtr ParseSyntheticResponseEntry(
+    std::string_view value) {
   auto iter = base::PickleIterator::WithData(base::as_byte_span(value));
   base::Time captured_time;
   std::string_view stored_scope;
   int response_type = 0;
   bool timing_allow_passed = false;
-  // Reject entries in an unknown pickle version, expired entries (`magnitude()`
-  // also expires an entry whose capture time is far in the future, e.g. after
-  // the clock was set back), entries captured for another scope, or entries
-  // with an unknown `FetchResponseType` enum value.
   if (!ReadSyntheticResponseCapturedTime(iter, &captured_time) ||
-      (base::Time::Now() - captured_time).magnitude() > max_age ||
-      !iter.ReadStringPiece(&stored_scope) || stored_scope != scope.spec() ||
-      !iter.ReadInt(&response_type) ||
+      !iter.ReadStringPiece(&stored_scope) || !iter.ReadInt(&response_type) ||
       !network::mojom::IsKnownEnumValue(
           static_cast<network::mojom::FetchResponseType>(response_type)) ||
       !iter.ReadBool(&timing_allow_passed)) {
+    return nullptr;
+  }
+  GURL scope(stored_scope);
+  if (!scope.is_valid()) {
     return nullptr;
   }
   std::optional<base::span<const uint8_t>> http_info_bytes = iter.ReadData();
@@ -391,7 +394,8 @@ network::mojom::URLResponseHeadPtr ParseSyntheticResponseEntry(
   response_head->response_type =
       static_cast<network::mojom::FetchResponseType>(response_type);
   response_head->timing_allow_passed = timing_allow_passed;
-  return response_head;
+  return mojom::ServiceWorkerSyntheticResponseEntry::New(
+      std::move(scope), captured_time, std::move(response_head));
 }
 
 base::ByteSize AccumulateResourceSizeInBytes(
@@ -1214,6 +1218,138 @@ void WriteConditionToProto(
     ServiceWorkerRegistrationData::RouterRules::RuleV1* out) {
   AddConditionHelper helper(out);
   WriteConditionToProtoWithHelper(condition, helper);
+}
+
+base::expected<network::ConnectionAllowlist, ServiceWorkerDatabase::Status>
+ParseConnectionAllowlistFromProtocolBuffer(
+    const ServiceWorkerRegistrationData::PolicyContainerPolicies::
+        ConnectionAllowlist& proto) {
+  using ProtoAllowlist = ServiceWorkerRegistrationData::
+      PolicyContainerPolicies::ConnectionAllowlist;
+  network::ConnectionAllowlist parsed;
+  parsed.allowlist.reserve(proto.allowlist_size());
+  for (const std::string& pattern : proto.allowlist()) {
+    if (!url_pattern::SimpleUrlPatternMatcher::Create(pattern,
+                                                      /*base_url=*/nullptr)
+             .has_value()) {
+      DLOG(ERROR) << "URL pattern in connection allowlist '" << pattern
+                  << "' is not valid.";
+      return base::unexpected(ServiceWorkerDatabase::Status::kErrorCorrupted);
+    }
+    parsed.allowlist.push_back(pattern);
+  }
+  if (proto.has_reporting_endpoint()) {
+    parsed.reporting_endpoint = proto.reporting_endpoint();
+  }
+  if (proto.has_redirect_behavior()) {
+    if (!ProtoAllowlist::RedirectBehavior_IsValid(proto.redirect_behavior())) {
+      DLOG(ERROR) << "Redirect behavior in connection allowlist '"
+                  << proto.redirect_behavior() << "' is not valid.";
+      return base::unexpected(ServiceWorkerDatabase::Status::kErrorCorrupted);
+    }
+    switch (proto.redirect_behavior()) {
+      case ProtoAllowlist::REDIRECT_ALLOW:
+        parsed.redirect_behavior =
+            network::ConnectionAllowlist::RedirectBehavior::kAllow;
+        break;
+      case ProtoAllowlist::REDIRECT_BLOCK:
+        parsed.redirect_behavior =
+            network::ConnectionAllowlist::RedirectBehavior::kBlock;
+        break;
+    }
+  }
+  if (proto.has_webrtc_behavior()) {
+    if (!ProtoAllowlist::WebRtcBehavior_IsValid(proto.webrtc_behavior())) {
+      DLOG(ERROR) << "WebRTC behavior in connection allowlist '"
+                  << proto.webrtc_behavior() << "' is not valid.";
+      return base::unexpected(ServiceWorkerDatabase::Status::kErrorCorrupted);
+    }
+    switch (proto.webrtc_behavior()) {
+      case ProtoAllowlist::WEBRTC_ALLOW:
+        parsed.webrtc_behavior =
+            network::ConnectionAllowlist::WebRtcBehavior::kAllow;
+        break;
+      case ProtoAllowlist::WEBRTC_BLOCK:
+        parsed.webrtc_behavior =
+            network::ConnectionAllowlist::WebRtcBehavior::kBlock;
+        break;
+    }
+  }
+  return parsed;
+}
+
+base::expected<network::ConnectionAllowlists, ServiceWorkerDatabase::Status>
+ParseConnectionAllowlistsFromProtocolBuffer(
+    const ServiceWorkerRegistrationData::PolicyContainerPolicies::
+        ConnectionAllowlists& proto) {
+  network::ConnectionAllowlists parsed;
+  if (proto.has_response_url()) {
+    GURL response_url(proto.response_url());
+    if (!response_url.is_valid()) {
+      DLOG(ERROR) << "Response URL in connection allowlists '"
+                  << proto.response_url() << "' is not valid.";
+      return base::unexpected(ServiceWorkerDatabase::Status::kErrorCorrupted);
+    }
+    parsed.response_url = std::move(response_url);
+  }
+  if (proto.has_enforced()) {
+    ASSIGN_OR_RETURN(
+        parsed.enforced,
+        ParseConnectionAllowlistFromProtocolBuffer(proto.enforced()));
+  }
+  if (proto.has_report_only()) {
+    ASSIGN_OR_RETURN(
+        parsed.report_only,
+        ParseConnectionAllowlistFromProtocolBuffer(proto.report_only()));
+  }
+  return parsed;
+}
+
+void WriteConnectionAllowlistToProtocolBuffer(
+    const network::ConnectionAllowlist& allowlist,
+    ServiceWorkerRegistrationData::PolicyContainerPolicies::ConnectionAllowlist&
+        proto) {
+  using ProtoAllowlist = ServiceWorkerRegistrationData::
+      PolicyContainerPolicies::ConnectionAllowlist;
+  for (const std::string& pattern : allowlist.allowlist) {
+    proto.add_allowlist(pattern);
+  }
+  if (allowlist.reporting_endpoint.has_value()) {
+    proto.set_reporting_endpoint(*allowlist.reporting_endpoint);
+  }
+  switch (allowlist.redirect_behavior) {
+    case network::ConnectionAllowlist::RedirectBehavior::kAllow:
+      proto.set_redirect_behavior(ProtoAllowlist::REDIRECT_ALLOW);
+      break;
+    case network::ConnectionAllowlist::RedirectBehavior::kBlock:
+      proto.set_redirect_behavior(ProtoAllowlist::REDIRECT_BLOCK);
+      break;
+  }
+  switch (allowlist.webrtc_behavior) {
+    case network::ConnectionAllowlist::WebRtcBehavior::kAllow:
+      proto.set_webrtc_behavior(ProtoAllowlist::WEBRTC_ALLOW);
+      break;
+    case network::ConnectionAllowlist::WebRtcBehavior::kBlock:
+      proto.set_webrtc_behavior(ProtoAllowlist::WEBRTC_BLOCK);
+      break;
+  }
+}
+
+void WriteConnectionAllowlistsToProtocolBuffer(
+    const network::ConnectionAllowlists& allowlists,
+    ServiceWorkerRegistrationData::PolicyContainerPolicies::
+        ConnectionAllowlists& proto) {
+  if (allowlists.response_url.is_valid()) {
+    proto.set_response_url(allowlists.response_url.spec());
+  }
+  if (allowlists.enforced.has_value()) {
+    WriteConnectionAllowlistToProtocolBuffer(*allowlists.enforced,
+                                             *proto.mutable_enforced());
+  }
+  if (allowlists.report_only.has_value()) {
+    WriteConnectionAllowlistToProtocolBuffer(*allowlists.report_only,
+                                             *proto.mutable_report_only());
+  }
 }
 
 }  // namespace
@@ -2588,12 +2724,10 @@ ServiceWorkerDatabase::WriteSyntheticResponseEntry(
 
 ServiceWorkerDatabase::Status ServiceWorkerDatabase::ReadSyntheticResponseEntry(
     const blink::StorageKey& key,
-    const GURL& scope,
-    base::TimeDelta max_age,
-    network::mojom::URLResponseHeadPtr* response_head) {
+    mojom::ServiceWorkerSyntheticResponseEntryPtr* entry) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  DCHECK(response_head);
-  *response_head = nullptr;
+  DCHECK(entry);
+  *entry = nullptr;
 
   Status status = LazyOpen(/*create_if_missing=*/false);
   if (IsNewOrNonexistentDatabase(status)) {
@@ -2613,16 +2747,8 @@ ServiceWorkerDatabase::Status ServiceWorkerDatabase::ReadSyntheticResponseEntry(
     return status;
   }
 
-  *response_head = ParseSyntheticResponseEntry(value, scope, max_age);
-  if (*response_head) {
-    return Status::kOk;
-  }
-  // The entry is too old, was captured for another scope or is in an unknown
-  // format, so it can no longer be used.
-  leveldb::WriteBatch batch;
-  batch.Delete(entry_key);
-  status = WriteBatch(&batch);
-  return status == Status::kOk ? Status::kErrorNotFound : status;
+  *entry = ParseSyntheticResponseEntry(value);
+  return *entry ? Status::kOk : Status::kErrorNotFound;
 }
 
 ServiceWorkerDatabase::Status
@@ -2651,6 +2777,54 @@ ServiceWorkerDatabase::GetSyntheticResponseStorageKeys(
   if (status != Status::kOk) {
     keys->clear();
   }
+  return status;
+}
+
+ServiceWorkerDatabase::Status
+ServiceWorkerDatabase::GetAllSyntheticResponseEntries(
+    base::flat_map<blink::StorageKey,
+                   mojom::ServiceWorkerSyntheticResponseEntryPtr>* entries) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(entries);
+  entries->clear();
+
+  Status status = LazyOpen(/*create_if_missing=*/false);
+  if (IsNewOrNonexistentDatabase(status)) {
+    return Status::kOk;
+  }
+  if (status != Status::kOk) {
+    return status;
+  }
+
+  std::vector<std::pair<blink::StorageKey,
+                        mojom::ServiceWorkerSyntheticResponseEntryPtr>>
+      parsed_entries;
+  parsed_entries.reserve(kMaxSyntheticResponseEntries);
+  status = ForEachSyntheticResponseEntry(
+      db_.get(), [&](leveldb::Slice db_key, leveldb::Slice value) {
+        // Enforce the documented entry cap even if extra keys exist on disk.
+        if (parsed_entries.size() >= kMaxSyntheticResponseEntries) {
+          return;
+        }
+        std::optional<blink::StorageKey> key =
+            ParseSyntheticResponseHeaderKey(db_key);
+        if (!key) {
+          return;
+        }
+        mojom::ServiceWorkerSyntheticResponseEntryPtr entry =
+            ParseSyntheticResponseEntry(
+                std::string_view(value.data(), value.size()));
+        if (entry) {
+          parsed_entries.emplace_back(std::move(*key), std::move(entry));
+        }
+      });
+  HandleReadResult(FROM_HERE, status);
+  if (status != Status::kOk) {
+    return status;
+  }
+  *entries = base::flat_map<blink::StorageKey,
+                            mojom::ServiceWorkerSyntheticResponseEntryPtr>(
+      std::move(parsed_entries));
   return status;
 }
 
@@ -3111,6 +3285,15 @@ ServiceWorkerDatabase::Status ServiceWorkerDatabase::ParseRegistrationData(
             ConvertIPAddressSpaceFromProtocolBufferToMojom(
                 policies.ip_address_space());
       }
+      if (policies.has_connection_allowlists() &&
+          base::FeatureList::IsEnabled(
+              kServiceWorkerPersistConnectionAllowlists)) {
+        ASSIGN_OR_RETURN(network::ConnectionAllowlists parsed,
+                         ParseConnectionAllowlistsFromProtocolBuffer(
+                             policies.connection_allowlists()));
+        (*out)->policy_container_policies->connection_allowlists =
+            std::move(parsed);
+      }
     }
     if (is_chrome_extension_scope) {
       if ((*out)->policy_container_policies->ip_address_space !=
@@ -3398,6 +3581,16 @@ void ServiceWorkerDatabase::WriteRegistrationDataInBatch(
     policies->set_ip_address_space(
         ConvertIPAddressSpaceFromMojomToProtocolBuffer(
             registration.policy_container_policies->ip_address_space));
+    const network::ConnectionAllowlists& allowlists =
+        registration.policy_container_policies->connection_allowlists;
+    if ((allowlists.enforced.has_value() ||
+         allowlists.report_only.has_value() ||
+         allowlists.response_url.is_valid()) &&
+        base::FeatureList::IsEnabled(
+            kServiceWorkerPersistConnectionAllowlists)) {
+      WriteConnectionAllowlistsToProtocolBuffer(
+          allowlists, *policies->mutable_connection_allowlists());
+    }
   }
 
   if (registration.router_rules) {

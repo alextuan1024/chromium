@@ -6,7 +6,6 @@
 #define CHROME_BROWSER_UI_AUTOFILL_AUTOFILL_POPUP_CONTROLLER_IMPL_H_
 
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
@@ -69,8 +68,7 @@ class AutofillPopupControllerImpl : public AutofillPopupController {
             std::vector<Suggestion> suggestions,
             AutofillSuggestionTriggerSource trigger_source,
             AutoselectFirstSuggestion autoselect_first_suggestion,
-            AutofillSuggestionsIgnoreFocusLoss ignore_focus_loss,
-            std::u16string search_bar_initial_value) override;
+            AutofillSuggestionsIgnoreFocusLoss ignore_focus_loss) override;
   std::optional<UiSessionId> GetUiSessionId() const override;
   void SetKeepPopupOpenForTesting(bool keep_popup_open_for_testing) override;
   void UpdateDataListValues(base::span<const SelectOption> options) override;
@@ -83,7 +81,6 @@ class AutofillPopupControllerImpl : public AutofillPopupController {
   void Recycle(PopupControllerCommon controller_common,
                int32_t form_control_ax_id) override;
   bool IsViewVisibilityAcceptingThresholdEnabled() const override;
-  bool IsSearching() const override;
 
   // AutofillPopupController:
   void SelectSuggestion(int index) override;
@@ -124,8 +121,7 @@ class AutofillPopupControllerImpl : public AutofillPopupController {
   base::i18n::TextDirection GetElementTextDirection() const override;
 
   // Returns true if the popup only contains trivial suggestions (e.g.,
-  // separators). This is always `false` for AtMemory because the search bar
-  // itself counts as non-trivial.
+  // separators).
   bool HasEmptySuggestionContent() const;
 
   // Set the Autofill entry values. Exposed to allow tests to set these values
@@ -186,7 +182,8 @@ class AutofillPopupControllerImpl : public AutofillPopupController {
   // Notifies the view that the suggestions provided by the controller changed.
   // If `prefer_prev_arrow_side` is `true`, the view takes prev arrow side as
   // the first preferred when recalculating the popup position.
-  void OnSuggestionsChanged(bool prefer_prev_arrow_side);
+  // Returns whether the popup remains shown.
+  bool OnSuggestionsChanged(bool prefer_prev_arrow_side);
 
   void UpdateFilteredSuggestions();
 
@@ -265,6 +262,13 @@ class AutofillPopupControllerImpl : public AutofillPopupController {
 
   // Tracks whether the active popup view in `view_` is tabbed.
   bool is_tabbed_popup_ = false;
+
+  // Whether the popup was successfully shown at least once, so `Hide()` only
+  // notifies the delegate (`ClearPreviewedForm()` and `OnSuggestionsHidden()`)
+  // after the popup has been shown (see crbug.com/593756215). Not reset in
+  // `ClearState()`/`Recycle()` because a recycled controller was already shown
+  // and may still have an active preview.
+  bool was_shown_ = false;
 
   // AutofillPopupControllerImpl deletes itself. To simplify memory management,
   // we delete the object asynchronously.

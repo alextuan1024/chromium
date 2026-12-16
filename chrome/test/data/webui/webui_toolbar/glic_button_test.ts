@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {assert} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import type {GlicButtonElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
 import {BrowserProxyImpl, ContextMenuType, TrackedElementManager} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {GlicButtonElement} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {TestToolbarBrowserProxy} from './test_toolbar_browser_proxy.js';
 
@@ -77,6 +77,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertTrue(element.state.open);
@@ -99,6 +100,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -123,6 +125,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -150,6 +153,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -167,6 +171,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -212,6 +217,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: 'Summarize this page',
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -235,6 +241,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: 'Summarize this page',
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -249,6 +256,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -319,6 +327,49 @@ suite('GlicButtonTest', function() {
     assertEquals(ContextMenuType.kGlic, menuType);
   });
 
+  test('SkipsReopeningContextMenuWhenRightClickDismissedIt', async function() {
+    const rightClick = (pointerType: string = 'mouse') => {
+      element.$.button.dispatchEvent(new PointerEvent(
+          'pointerdown', {button: 2, pointerType: 'mouse', bubbles: true}));
+      element.$.button.dispatchEvent(new PointerEvent('contextmenu', {
+        button: 2,
+        pointerType,
+        bubbles: true,
+        cancelable: true,
+      }));
+    };
+    const setContextMenuVisible = async (isContextMenuVisible: boolean) => {
+      element.state = {...element.state, isContextMenuVisible};
+      await element.updateComplete;
+    };
+    const showContextMenuCalls = () =>
+        browserProxy.toolbarUIHandler.getCallCount('showContextMenu');
+
+    // When the context menu isn't showing, a right-click opens it.
+    rightClick();
+    assertEquals(1, showContextMenuCalls());
+
+    // A right-click while the context menu is showing doesn't reopen it.
+    await setContextMenuVisible(true);
+    rightClick();
+    assertEquals(1, showContextMenuCalls());
+
+    // Nor does a right-click arriving just after the menu closed.
+    await setContextMenuVisible(false);
+    rightClick();
+    assertEquals(1, showContextMenuCalls());
+
+    // A right-click well after the menu closed opens it again.
+    element.contextMenuTracker.lastUnhighlightedTime = performance.now() - 200;
+    rightClick();
+    assertEquals(2, showContextMenuCalls());
+
+    // Keyboard-initiated context menus are never skipped.
+    await setContextMenuVisible(true);
+    rightClick(/*pointerType=*/ '');
+    assertEquals(3, showContextMenuCalls());
+  });
+
   test('StateUpdatesShouldShow', async function() {
     assertFalse(element.state.shouldShow);
     assertFalse(element.shouldBeShown());
@@ -331,6 +382,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertTrue(element.state.shouldShow);
@@ -344,6 +396,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertFalse(element.state.shouldShow);
@@ -398,6 +451,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await element.$.button.updateComplete;
@@ -424,6 +478,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: 'Summarize this page',
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await element.$.button.updateComplete;
@@ -448,6 +503,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await element.$.button.updateComplete;
@@ -474,12 +530,12 @@ suite('GlicButtonTest', function() {
   test('ClickSuppressionAndTrackedElementActivation', function() {
     const activatedElements: HTMLElement[] = [];
     const originalGetInstance = TrackedElementManager.getInstance;
-    const mockManager = {
+    const mockManager: Partial<TrackedElementManager> = {
       notifyElementActivated: (el: HTMLElement) => {
         activatedElements.push(el);
       },
     };
-    TrackedElementManager.setInstance(mockManager as any);
+    TrackedElementManager.setInstance(mockManager as TrackedElementManager);
 
     try {
       const dispatchMouseClick = () => {
@@ -539,6 +595,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertEquals(1, requestLayoutCount);
@@ -552,6 +609,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertEquals(1, requestLayoutCount);
@@ -565,6 +623,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: 'Summarize',
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     assertEquals(2, requestLayoutCount);
@@ -585,9 +644,11 @@ suite('GlicButtonTest', function() {
     element.style.setProperty('--color-toolbar', toolbarColor);
 
     const chip = element.$.button;
-    const bgColor = () => getComputedStyle(chip)
-                              .getPropertyValue('--toolbar-chip-bg-color')
-                              .trim();
+    const bgColor = () => {
+      return getComputedStyle(chip)
+          .getPropertyValue('--toolbar-chip-bg-color')
+          .trim();
+    };
     assertFalse(chip.hasAttribute('match-toolbar-style'));
     assertEquals(glicBgColor, bgColor());
 
@@ -646,7 +707,7 @@ suite('GlicButtonTest', function() {
     assertEquals('', chipVar('--toolbar-chip-fg-color'));
   });
 
-  test('SplitStateFlattensTrailingEdgeAndHidesDefaultLabel', async function() {
+  test('CollapsedSplitFlattensEdgeAndHidesDefaultLabel', async function() {
     const chip = element.$.button;
     element.label = 'Ask Gemini';
     element.state = {
@@ -657,6 +718,7 @@ suite('GlicButtonTest', function() {
       useCustomThemeFallback: false,
       nudgeLabel: null,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -675,11 +737,12 @@ suite('GlicButtonTest', function() {
       requestLayoutCount++;
     });
 
-    // Entering split mode sets flatEdge='end', hides default label, preserves
-    // ariaLabel 'Ask Gemini', and fires request-layout.
+    // Entering split and collapsed mode sets flatEdge='end', hides the default
+    // label, preserves ariaLabel 'Ask Gemini', and fires request-layout.
     element.state = {
       ...element.state,
       isSplit: true,
+      isCollapsed: true,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -697,10 +760,12 @@ suite('GlicButtonTest', function() {
     assertEquals('39px', window.getComputedStyle(chip.$.button).minWidth);
     assertEquals('2px', window.getComputedStyle(chip).paddingInlineEnd);
 
-    // Exiting split mode clears flatEdge and restores the default label.
+    // Leaving split and collapsed mode clears flatEdge and restores the default
+    // label.
     element.state = {
       ...element.state,
       isSplit: false,
+      isCollapsed: false,
     };
     await element.updateComplete;
     await chip.updateComplete;
@@ -714,5 +779,56 @@ suite('GlicButtonTest', function() {
         'Ask Gemini',
         element.shadowRoot.querySelector('#text')?.textContent?.trim());
     assertEquals('Ask Gemini', chip.ariaLabel);
+  });
+
+  test('SplitWithoutCollapseKeepsDefaultLabel', async function() {
+    const chip = element.$.button;
+    element.label = 'Ask Gemini';
+    element.state = {
+      open: false,
+      shouldShow: true,
+      isContextMenuVisible: false,
+      shouldMatchToolbarStyle: false,
+      useCustomThemeFallback: false,
+      nudgeLabel: null,
+      isSplit: true,
+      isCollapsed: false,
+    };
+    await element.updateComplete;
+    await chip.updateComplete;
+    await microtasksFinished();
+
+    assertEquals('end', chip.flatEdge);
+    assertTrue(chip.hasAttribute('has-label'));
+    assertEquals(
+        'Ask Gemini',
+        element.shadowRoot.querySelector('#text')?.textContent?.trim());
+
+    let requestLayoutCount = 0;
+    element.addEventListener('request-layout', () => {
+      requestLayoutCount++;
+    });
+
+    // Collapsing hides the default label and fires request-layout.
+    element.state = {...element.state, isCollapsed: true};
+    await element.updateComplete;
+    await chip.updateComplete;
+    await microtasksFinished();
+
+    assertEquals(1, requestLayoutCount);
+    assertEquals('end', chip.flatEdge);
+    assertFalse(chip.hasAttribute('has-label'));
+    assertEquals(null, element.shadowRoot.querySelector('#text'));
+
+    // A nudge label still shows while collapsed.
+    element.state = {...element.state, nudgeLabel: 'Summarize'};
+    await element.updateComplete;
+    await chip.updateComplete;
+    await microtasksFinished();
+
+    assertTrue(chip.hasAttribute('has-label'));
+    assertEquals(
+        'Summarize',
+        element.shadowRoot.querySelector('#text')?.textContent?.trim());
   });
 });

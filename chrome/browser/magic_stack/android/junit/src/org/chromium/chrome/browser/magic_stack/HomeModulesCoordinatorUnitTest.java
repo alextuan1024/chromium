@@ -26,11 +26,8 @@ import android.app.Activity;
 import android.graphics.Color;
 import android.view.View;
 import android.view.View.OnCreateContextMenuListener;
-import android.view.ViewGroup;
 import android.view.ViewGroup.MarginLayoutParams;
 import android.widget.FrameLayout;
-
-import androidx.recyclerview.widget.RecyclerView;
 
 import org.junit.After;
 import org.junit.Before;
@@ -48,25 +45,29 @@ import org.robolectric.annotation.Config;
 import org.chromium.base.Callback;
 import org.chromium.base.CallbackUtils;
 import org.chromium.base.FeatureOverrides;
-import org.chromium.base.supplier.ObservableSuppliers;
-import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
 import org.chromium.chrome.browser.ntp.NewTabPageUtils.PaddingStyle;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.segmentation_platform.client_util.HomeModulesRankingHelper;
 import org.chromium.chrome.browser.segmentation_platform.client_util.HomeModulesRankingHelperJni;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
+import org.chromium.components.browser_ui.widget.TestRecyclerViewAdapter;
 import org.chromium.components.browser_ui.widget.displaystyle.DisplayStyleObserver;
 import org.chromium.components.browser_ui.widget.displaystyle.HorizontalDisplayStyle;
 import org.chromium.components.browser_ui.widget.displaystyle.UiConfig;
 import org.chromium.components.browser_ui.widget.displaystyle.UiConfig.DisplayStyle;
 import org.chromium.components.browser_ui.widget.displaystyle.VerticalDisplayStyle;
+import org.chromium.components.prefs.PrefChangeRegistrar;
+import org.chromium.components.prefs.PrefService;
 import org.chromium.components.segmentation_platform.ClassificationResult;
 import org.chromium.components.segmentation_platform.prediction_status.PredictionStatus;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.test.util.MockitoHelper;
@@ -76,32 +77,6 @@ import java.util.Set;
 
 @RunWith(BaseRobolectricTestRunner.class)
 public class HomeModulesCoordinatorUnitTest {
-    /** An adapter with a fixed number of plain items of the given width. */
-    private static class FixedItemsAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
-        private final int mItemCount;
-        private final int mItemWidth;
-
-        FixedItemsAdapter(int itemCount, int itemWidth) {
-            mItemCount = itemCount;
-            mItemWidth = itemWidth;
-        }
-
-        @Override
-        public int getItemCount() {
-            return mItemCount;
-        }
-
-        @Override
-        public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
-            View view = new View(parent.getContext());
-            view.setLayoutParams(new RecyclerView.LayoutParams(mItemWidth, MATCH_PARENT));
-            return new RecyclerView.ViewHolder(view) {};
-        }
-
-        @Override
-        public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {}
-    }
-
     // Sentinel value that differs from any real top margin.
     private static final int INITIAL_TOP_MARGIN = 1234;
 
@@ -116,6 +91,8 @@ public class HomeModulesCoordinatorUnitTest {
     @Mock private ModelList mModel;
     @Mock private ModuleProvider mModuleProvider;
     @Mock private HomeModulesRankingHelper.Natives mHomeModulesRankingHelperJniMock;
+    @Mock private PrefService mPrefService;
+    @Mock private PrefChangeRegistrar mPrefChangeRegistrar;
 
     @Captor private ArgumentCaptor<DisplayStyleObserver> mDisplayStyleObserver;
     @Captor private ArgumentCaptor<Callback<ClassificationResult>> mClassificationResultCaptor;
@@ -124,8 +101,6 @@ public class HomeModulesCoordinatorUnitTest {
     private ArgumentCaptor<HomeModulesConfigManager.HomeModulesStateListener>
             mHomeModulesStateListener;
 
-    private final SettableMonotonicObservableSupplier<Profile> mProfileSupplier =
-            ObservableSuppliers.createMonotonic();
     private Activity mActivity;
     private FrameLayout mView;
     private HomeModulesRecyclerView mRecyclerView;
@@ -141,7 +116,8 @@ public class HomeModulesCoordinatorUnitTest {
         mActivity.getLayoutInflater().inflate(R.layout.home_modules_recycler_view_layout, mView);
         mRecyclerView = mView.findViewById(R.id.home_modules_recycler_view);
         Set<Integer> enabledModules = Set.of(ModuleType.PRICE_CHANGE, ModuleType.SINGLE_TAB);
-        when(mModuleRegistry.getEnabledModuleSet()).thenReturn(new HashSet<>(enabledModules));
+        when(mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager))
+                .thenReturn(new HashSet<>(enabledModules));
 
         // Register mock builders for enabled modules to prevent NPE in mediator.
         for (int type : enabledModules) {
@@ -152,6 +128,8 @@ public class HomeModulesCoordinatorUnitTest {
 
         ProfileManager.setLastUsedProfileForTesting(mProfile);
         HomeModulesRankingHelperJni.setInstanceForTesting(mHomeModulesRankingHelperJniMock);
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
+        when(mPrefService.createPrefChangeRegistrar()).thenReturn(mPrefChangeRegistrar);
 
         FeatureOverrides.newBuilder()
                 .enable(ChromeFeatureList.SEGMENTATION_PLATFORM_EPHEMERAL_CARD_RANKER)
@@ -168,7 +146,7 @@ public class HomeModulesCoordinatorUnitTest {
     @Test
     public void testCreate_phones() {
         assertFalse(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         // Verifies that there isn't an observer of UiConfig registered.
         assertTrue(mCoordinator.getIsSnapHelperAttachedForTesting());
@@ -184,7 +162,7 @@ public class HomeModulesCoordinatorUnitTest {
                 new DisplayStyle(HorizontalDisplayStyle.WIDE, VerticalDisplayStyle.REGULAR);
         when(mUiConfig.getCurrentDisplayStyle()).thenReturn(displayStyle);
 
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
         // Verifies that an observer is registered to the mUiConfig on tablets.
         verify(mUiConfig).addObserver(mDisplayStyleObserver.capture());
 
@@ -205,7 +183,7 @@ public class HomeModulesCoordinatorUnitTest {
 
     @Test
     public void testHide() {
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
         assertNotNull(mRecyclerView.getAdapter());
 
         mCoordinator.hide();
@@ -213,6 +191,29 @@ public class HomeModulesCoordinatorUnitTest {
 
         showWithSegmentation((isVisible) -> {});
         assertNotNull(mRecyclerView.getAdapter());
+    }
+
+    @Test
+    public void testOnCardsPolicyChanged() {
+        mCoordinator = createCoordinator();
+        mCoordinator.setMediatorForTesting(mMediator);
+        verify(mPrefChangeRegistrar).addObserver(eq(Pref.NTP_MODULES_VISIBLE), any());
+
+        // Verifies that the modules aren't hidden when the policy enables the cards.
+        when(mPrefService.isManagedPreference(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        mCoordinator.onCardsPolicyChanged();
+        verify(mMediator, never()).hide();
+
+        // Verifies that the modules are hidden when the policy disables the cards, while the
+        // magic stack keeps its adapter so that it can be shown again.
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(false);
+        mCoordinator.onCardsPolicyChanged();
+        verify(mMediator).hide();
+        assertNotNull(mRecyclerView.getAdapter());
+
+        mCoordinator.destroy();
+        verify(mPrefChangeRegistrar).destroy();
     }
 
     @Test
@@ -224,7 +225,7 @@ public class HomeModulesCoordinatorUnitTest {
                 new DisplayStyle(HorizontalDisplayStyle.REGULAR, VerticalDisplayStyle.REGULAR);
         when(mUiConfig.getCurrentDisplayStyle()).thenReturn(displayStyle);
 
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
         // Verifies that an observer is registered to the mUiConfig on tablets.
         verify(mUiConfig).addObserver(mDisplayStyleObserver.capture());
         assertTrue(mCoordinator.getIsSnapHelperAttachedForTesting());
@@ -239,7 +240,7 @@ public class HomeModulesCoordinatorUnitTest {
     public void testOnModuleConfigChanged() {
         assertFalse(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         verify(mHomeModulesConfigManager).addListener(mHomeModulesStateListener.capture());
         Set<Integer> expectedModuleListBeforeHidingModule =
@@ -264,6 +265,36 @@ public class HomeModulesCoordinatorUnitTest {
     }
 
     @Test
+    public void testIgnoreUserPrefChangesWhenCardsEnabledByPolicy() {
+        testIgnoreUserPrefChangesWhenCardsManagedByPolicyImpl(/* areCardsEnabledByPolicy= */ true);
+    }
+
+    @Test
+    public void testIgnoreUserPrefChangesWhenCardsDisabledByPolicy() {
+        testIgnoreUserPrefChangesWhenCardsManagedByPolicyImpl(/* areCardsEnabledByPolicy= */ false);
+    }
+
+    private void testIgnoreUserPrefChangesWhenCardsManagedByPolicyImpl(
+            boolean areCardsEnabledByPolicy) {
+        when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
+        mCoordinator = createCoordinator();
+        verify(mHomeModulesConfigManager).addListener(mHomeModulesStateListener.capture());
+        Set<Integer> expectedModuleSet = Set.of(ModuleType.PRICE_CHANGE, ModuleType.SINGLE_TAB);
+        assertEquals(expectedModuleSet, mCoordinator.getFilteredEnabledModuleSetForTesting());
+
+        when(mPrefService.isManagedPreference(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(areCardsEnabledByPolicy);
+        mHomeModulesStateListener.getValue().onModuleConfigChanged(ModuleType.PRICE_CHANGE, false);
+        assertEquals(expectedModuleSet, mCoordinator.getFilteredEnabledModuleSetForTesting());
+
+        // Turning all cards off or on shouldn't override the policy.
+        int policyVisibility = areCardsEnabledByPolicy ? View.VISIBLE : View.GONE;
+        mRecyclerView.setVisibility(policyVisibility);
+        mHomeModulesStateListener.getValue().allCardsConfigChanged(!areCardsEnabledByPolicy);
+        assertEquals(policyVisibility, mRecyclerView.getVisibility());
+    }
+
+    @Test
     @EnableFeatures({ChromeFeatureList.SEGMENTATION_PLATFORM_EPHEMERAL_CARD_RANKER})
     public void testOnModuleConfigChangedForEducationalTipModules() {
         assertFalse(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
@@ -283,8 +314,9 @@ public class HomeModulesCoordinatorUnitTest {
                         ModuleType.SETUP_LIST_TWO_CELL_CONTAINER,
                         ModuleType.SETUP_LIST_CELEBRATORY_PROMO,
                         ModuleType.NTP_THEME_PROMO,
-                        ModuleType.TIPS_NOTIFICATIONS_PROMO);
-        when(mModuleRegistry.getEnabledModuleSet())
+                        ModuleType.TIPS_NOTIFICATIONS_PROMO,
+                        ModuleType.FUSEBOX_PROMO);
+        when(mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager))
                 .thenReturn(new HashSet<>(expectedModuleListBeforeHidingModule));
 
         // Register mock builders for all modules in this test.
@@ -294,7 +326,7 @@ public class HomeModulesCoordinatorUnitTest {
             when(mModuleRegistry.getModuleProviderBuilder(type)).thenReturn(builder);
         }
 
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         verify(mHomeModulesConfigManager).addListener(mHomeModulesStateListener.capture());
         assertEquals(
@@ -366,7 +398,7 @@ public class HomeModulesCoordinatorUnitTest {
     @Test
     public void testRemoveModuleAndDisable() {
         assertFalse(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         mCoordinator.removeModuleAndDisable(ModuleType.PRICE_CHANGE);
         verify(mHomeModulesConfigManager)
@@ -374,27 +406,18 @@ public class HomeModulesCoordinatorUnitTest {
     }
 
     @Test
-    public void testProfileNotReady() {
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
-        Callback<Boolean> callback = MockitoHelper.mockCallback();
-        mCoordinator.show(callback);
-
-        assertTrue(mProfileSupplier.hasObservers());
-        mProfileSupplier.set(mProfile);
-        assertFalse(mProfileSupplier.hasObservers());
-    }
-
-    @Test
     public void testRecordMagicStackScroll_Scrolled() {
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
+        mCoordinator = createCoordinator();
         mCoordinator.setMediatorForTesting(mMediator);
 
         mCoordinator.prepareBuildAndShow();
 
         // Populate the RecyclerView with items wider than itself so that it can actually scroll.
         mRecyclerView.setVisibility(View.VISIBLE);
-        mRecyclerView.setAdapter(new FixedItemsAdapter(/* itemCount= */ 2, /* itemWidth= */ 200));
-        layoutRecyclerView(/* width= */ 100);
+        mRecyclerView.setAdapter(
+                TestRecyclerViewAdapter.withFixedSizeItems(
+                        /* itemCount= */ 2, /* itemWidth= */ 200, MATCH_PARENT));
+        RobolectricUtil.measureAndLayout(mRecyclerView, /* width= */ 100, /* height= */ 100);
         mRecyclerView.scrollBy(1, 0);
 
         verify(mMediator).recordMagicStackScroll(/* hasHomeModulesBeenScrolled= */ true);
@@ -403,7 +426,7 @@ public class HomeModulesCoordinatorUnitTest {
     @Test
     public void testRecordMagicStackScroll_NotScrolled() {
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
         mCoordinator.setMediatorForTesting(mMediator);
         mCoordinator.show(CallbackUtils.emptyCallback());
 
@@ -415,14 +438,14 @@ public class HomeModulesCoordinatorUnitTest {
     @Test
     public void testOnModuleChangedCallback() {
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
+        mCoordinator = createCoordinator();
         Callback<Boolean> onHomeModulesShownCallback = MockitoHelper.mockCallback();
         mCoordinator.setMediatorForTesting(mMediator);
         mCoordinator.setModelForTesting(mModel);
 
         Runnable onHomeModulesChangedCallback =
                 mCoordinator.createOnModuleChangedCallback(onHomeModulesShownCallback);
-        layoutRecyclerView(/* width= */ 100);
+        RobolectricUtil.measureAndLayout(mRecyclerView, /* width= */ 100, /* height= */ 100);
         assertFalse(mRecyclerView.isLayoutRequested());
 
         when(mModel.size()).thenReturn(2);
@@ -441,7 +464,7 @@ public class HomeModulesCoordinatorUnitTest {
 
     @Test
     public void testOnViewCreated() {
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
+        mCoordinator = createCoordinator();
         mCoordinator.setMediatorForTesting(mMediator);
         when(mMediator.getModuleProvider(ModuleType.SINGLE_TAB)).thenReturn(mModuleProvider);
         FrameLayout moduleView = new FrameLayout(mActivity);
@@ -455,7 +478,7 @@ public class HomeModulesCoordinatorUnitTest {
 
     @Test
     public void testOnModuleClicked() {
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
+        mCoordinator = createCoordinator();
         mCoordinator.setMediatorForTesting(mMediator);
 
         when(mMediator.getModuleRank(eq(ModuleType.SINGLE_TAB))).thenReturn(0);
@@ -466,7 +489,7 @@ public class HomeModulesCoordinatorUnitTest {
     @Test
     public void testOnLongClick() {
         HomeModulesContextMenuManager homeModulesContextMenuManager = mock();
-        mCoordinator = createCoordinator(/* skipInitProfile= */ true);
+        mCoordinator = createCoordinator();
         mCoordinator.setMediatorForTesting(mMediator);
         mCoordinator.setHomeModulesContextMenuManagerForTesting(homeModulesContextMenuManager);
         when(mMediator.getModuleProvider(ModuleType.SINGLE_TAB)).thenReturn(mModuleProvider);
@@ -488,7 +511,7 @@ public class HomeModulesCoordinatorUnitTest {
     public void testAllCardsConfigChanged() {
         assertFalse(DeviceFormFactor.isNonMultiDisplayContextOnTablet(mActivity));
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         verify(mHomeModulesConfigManager).addListener(mHomeModulesStateListener.capture());
 
@@ -506,6 +529,7 @@ public class HomeModulesCoordinatorUnitTest {
     }
 
     @Test
+    @EnableFeatures(ChromeFeatureList.NTP_AURORA)
     public void testAuroraPaddingStyle_NonDefault() {
         testAuroraPaddingStyleImpl(
                 PaddingStyle.SMALL,
@@ -521,31 +545,21 @@ public class HomeModulesCoordinatorUnitTest {
 
         FeatureOverrides.overrideParam(ChromeFeatureList.NTP_AURORA, "padding_style", paddingStyle);
 
-        mCoordinator = createCoordinator(/* skipInitProfile= */ false);
+        mCoordinator = createCoordinator();
 
         assertEquals(
                 expectedTopMargin,
                 ((MarginLayoutParams) mRecyclerView.getLayoutParams()).topMargin);
     }
 
-    private void layoutRecyclerView(int width) {
-        mRecyclerView.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY));
-        mRecyclerView.layout(0, 0, width, 100);
-    }
-
-    private HomeModulesCoordinator createCoordinator(boolean skipInitProfile) {
-        if (!skipInitProfile) {
-            mProfileSupplier.set(mProfile);
-        }
+    private HomeModulesCoordinator createCoordinator() {
         HomeModulesCoordinator homeModulesCoordinator =
                 new HomeModulesCoordinator(
                         mActivity,
                         mModuleDelegateHost,
                         mView,
                         mHomeModulesConfigManager,
-                        mProfileSupplier,
+                        mProfile,
                         mModuleRegistry);
         return homeModulesCoordinator;
     }
@@ -555,7 +569,7 @@ public class HomeModulesCoordinatorUnitTest {
         // TODO(ssid): Move this to a utility of Helper instead of tests mocking the jni.
         verify(mHomeModulesRankingHelperJniMock)
                 .getClassificationResult(
-                        any(), any(), any(), mClassificationResultCaptor.capture());
+                        eq(mProfile), any(), any(), mClassificationResultCaptor.capture());
         String[] orderedLabels = {"SingleTab", "PriceChange"};
         ClassificationResult result =
                 new ClassificationResult(

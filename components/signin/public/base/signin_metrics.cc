@@ -43,6 +43,23 @@ std::string_view GetPromoActionHistogramSuffix(PromoAction promo_action) {
   }
 }
 
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+std::string_view WebSigninLoadingDurationResultToHistogramSuffix(
+    WebSigninLoadingDurationResult result) {
+  switch (result) {
+    case WebSigninLoadingDurationResult::kSuccess:
+      return "Success";
+    case WebSigninLoadingDurationResult::kAuthError:
+      return "AuthError";
+    case WebSigninLoadingDurationResult::kOtherError:
+      return "OtherError";
+    case WebSigninLoadingDurationResult::kAborted:
+      return "Aborted";
+  }
+  NOTREACHED();
+}
+#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+
 #if BUILDFLAG(IS_IOS)
 std::string_view ReauthFlowEventToHistogramSuffix(ReauthFlowEvent event) {
   switch (event) {
@@ -118,6 +135,10 @@ std::string_view GetSigninFunnelAccessPointName(AccessPoint access_point) {
       return "HistoryPage";
     case AccessPoint::kTipsNotification:
       return "TipsNotification";
+    case AccessPoint::kEnterpriseProxy:
+      return "EnterpriseProxy";
+    case AccessPoint::kTtcEntryPoint:
+      return "TtcEntryPoint";
     default:
       return std::string_view();
   }
@@ -225,6 +246,8 @@ std::optional<AccessPoint> AccessPointFromInt(int value) {
     case AccessPoint::kOtherDeviceTabsMenu:
     case AccessPoint::kAccountSwitchingPromo:
     case AccessPoint::kProfileMenuSwitchAccount:
+    case AccessPoint::kGeminiMagicStackTip:
+    case AccessPoint::kTtcEntryPoint:
       return access_point;
   }
 
@@ -497,21 +520,6 @@ void RecordRefreshTokenRevokedFromSource(
 }
 
 #if BUILDFLAG(IS_IOS)
-void RecordSignoutConfirmationFromDataLossAlert(
-    SignoutDataLossAlertReason reason,
-    bool signout_confirmed) {
-  const char* histogram;
-  switch (reason) {
-    case SignoutDataLossAlertReason::kSignoutWithUnsyncedData:
-      histogram = "Sync.SignoutWithUnsyncedData";
-      break;
-    case SignoutDataLossAlertReason::kSignoutWithClearDataForManagedUser:
-      histogram = "Signin.SignoutAndClearDataFromManagedAccount";
-      break;
-  }
-  base::UmaHistogramBoolean(histogram, signout_confirmed);
-}
-
 void RecordReauthFlowEventInSigninFlow(signin_metrics::AccessPoint access_point,
                                        ReauthFlowEvent event) {
   base::UmaHistogramEnumeration(
@@ -538,19 +546,12 @@ void RecordOpenTabCountOnSignin(signin::ConsentLevel consent_level,
 }
 
 void RecordHistoryOptInStateOnSignin(signin_metrics::AccessPoint access_point,
-                                     signin::ConsentLevel consent_level,
                                      bool opted_in) {
-  std::string_view consent_level_token =
-      consent_level == signin::ConsentLevel::kSignin ? ".OnSignin" : ".OnSync";
-  base::UmaHistogramBoolean(
-      base::StrCat({"Signin.HistoryOptInState", consent_level_token}),
-      opted_in);
+  base::UmaHistogramBoolean("Signin.HistoryOptInState.OnSignin", opted_in);
 
   if (opted_in) {
     base::UmaHistogramEnumeration(
-        base::StrCat(
-            {"Signin.HistoryAlreadyOptedInAccessPoint", consent_level_token}),
-        access_point);
+        "Signin.HistoryAlreadyOptedInAccessPoint.OnSignin", access_point);
   }
 }
 
@@ -661,6 +662,7 @@ void RecordSigninUserActionForAccessPoint(AccessPoint access_point) {
     case AccessPoint::kAppSwitcherAISummarization:
     case AccessPoint::kGeminiExternalAppStoreEvent:
     case AccessPoint::kEnterpriseProxy:
+    case AccessPoint::kTtcEntryPoint:
       NOTREACHED() << "Access point " << static_cast<int>(access_point)
                    << " is not supposed to log signin user actions.";
     case AccessPoint::kCollaborationShareTabGroup:
@@ -859,6 +861,10 @@ void RecordSigninUserActionForAccessPoint(AccessPoint access_point) {
     case AccessPoint::kProfileMenuSwitchAccount:
       base::RecordAction(base::UserMetricsAction(
           "Signin_Signin_FromProfileMenuSwitchAccount"));
+      break;
+    case AccessPoint::kGeminiMagicStackTip:
+      base::RecordAction(
+          base::UserMetricsAction("Signin_Signin_FromGeminiMagicStackTip"));
       break;
   }
 }
@@ -1068,6 +1074,8 @@ void RecordSigninImpressionUserActionForAccessPoint(AccessPoint access_point) {
     case AccessPoint::kOtherDeviceTabsMenu:
     case AccessPoint::kAccountSwitchingPromo:
     case AccessPoint::kProfileMenuSwitchAccount:
+    case AccessPoint::kGeminiMagicStackTip:
+    case AccessPoint::kTtcEntryPoint:
       NOTREACHED() << "Signin_Impression_From* user actions are not recorded "
                       "for access point "
                    << static_cast<int>(access_point);
@@ -1186,6 +1194,24 @@ void RecordConsistencyPromoUserAction(AccountConsistencyPromoAction action,
   }
 
   base::UmaHistogramEnumeration(histogram, access_point);
+}
+
+void RecordWebSigninLoadingDialogStatus(WebSigninLoadingDialogStatus status) {
+  base::UmaHistogramEnumeration(
+      "Signin.ProcessMirrorHeaders.LoadingDialog.Status", status);
+}
+
+void RecordWebSigninWaitOutcome(WebSigninWaitOutcome outcome) {
+  base::UmaHistogramEnumeration("Signin.ProcessMirrorHeaders.WaitOutcome",
+                                outcome);
+}
+
+void RecordWebSigninLoadingDuration(WebSigninLoadingDurationResult result,
+                                    base::TimeDelta duration) {
+  base::UmaHistogramTimes(
+      base::StrCat({"Signin.ProcessMirrorHeaders.LoadingDuration.",
+                    WebSigninLoadingDurationResultToHistogramSuffix(result)}),
+      duration);
 }
 #endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 

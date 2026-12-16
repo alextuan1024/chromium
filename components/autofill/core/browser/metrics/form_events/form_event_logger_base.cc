@@ -61,14 +61,13 @@ const char* AblationGroupToString(AblationGroup ablation_group) {
   return nullptr;
 }
 
-bool DetermineHeuristicOnlyEmailFormStatus(const FormStructure& form,
-                                           bool ignore_small_forms) {
+bool DetermineHeuristicOnlyEmailFormStatus(const FormStructure& form) {
   // First, check the prerequisites. The forms for which this classification is
   // applicable  must not run heuristics normally (i.e., their field count is
   // below `kMinRequiredFieldsForHeuristics`), but must be eligible for single
   // field form heuristics.
   const DenseSet<FormParsingPermission> permissions =
-      GetFormParsingPermissions(form, ignore_small_forms);
+      GetFormParsingPermissions(form);
   if (permissions.contains(FormParsingPermission::kHeuristics) ||
       !permissions.contains(FormParsingPermission::kSingleFieldHeuristics)) {
     return false;
@@ -115,8 +114,7 @@ void FormEventLoggerBase::OnDidInteractWithAutofillableForm(
 void FormEventLoggerBase::OnDidIdentifyForm(
     const FormStructure& form,
     FormIdentificationTime identification_time) {
-  DenseSet<FormTypeNameForLogging> form_types =
-      GetFormTypesForLogging(form, GetAcUnrecognizedBehavior(owner_->client()));
+  DenseSet<FormTypeNameForLogging> form_types = GetFormTypesForLogging(form);
   CHECK(!form_types.empty());
   switch (identification_time) {
     case FormIdentificationTime::kAfterLocalHeuristics:
@@ -191,14 +189,11 @@ void FormEventLoggerBase::OnWillSubmitForm(const FormStructure& form) {
   if (has_logged_will_submit_)
     return;
   has_logged_will_submit_ = true;
-  submitted_form_types_ =
-      GetFormTypesForLogging(form, GetAcUnrecognizedBehavior(owner_->client()));
+  submitted_form_types_ = GetFormTypesForLogging(form);
 
   // Determine whether logging of email-heuristic only metrics is required.
-  is_heuristic_only_email_form_ =
-      (is_heuristic_only_email_form_ ||
-       DetermineHeuristicOnlyEmailFormStatus(
-           form, /*ignore_small_forms=*/!owner_->client().IsTabInActorMode()));
+  is_heuristic_only_email_form_ = (is_heuristic_only_email_form_ ||
+                                   DetermineHeuristicOnlyEmailFormStatus(form));
 
   LogWillSubmitForm(form);
 
@@ -262,8 +257,7 @@ void FormEventLoggerBase::
 void FormEventLoggerBase::Log(FormEvent event, const FormStructure& form) {
   DCHECK_LT(event, NUM_FORM_EVENTS);
   form_events_set_[form.global_id()].insert(event);
-  for (FormTypeNameForLogging form_type : GetFormTypesForLogging(
-           form, GetAcUnrecognizedBehavior(owner_->client()))) {
+  for (FormTypeNameForLogging form_type : GetFormTypesForLogging(form)) {
     std::string name(
         base::StrCat({"Autofill.FormEvents.",
                       FormTypeNameForLoggingToStringView(form_type)}));
@@ -277,9 +271,7 @@ void FormEventLoggerBase::Log(FormEvent event, const FormStructure& form) {
   // Log UKM metrics for only autofillable form events.
   if (IsAutofillable(form)) {
     client().GetFormInteractionsUkmLogger().LogFormEvent(
-        driver().GetPageUkmSourceId(), event,
-        GetFormTypesForLogging(form,
-                               GetAcUnrecognizedBehavior(owner_->client())),
+        driver().GetPageUkmSourceId(), event, GetFormTypesForLogging(form),
         form.form_parsed_timestamp());
   }
 }

@@ -5,6 +5,7 @@
 #include <xdg-decoration-unstable-v1-server-protocol.h>
 #include <xdg-shell-server-protocol.h>
 
+#include <optional>
 #include <vector>
 
 #include "testing/gmock/include/gmock/gmock.h"
@@ -89,6 +90,42 @@ TEST_F(XdgToplevelDecorationTest, RequestsModeAlreadyForcedByCompositor) {
             std::vector<uint32_t>({kClientSide, kClientSide, kServerSide}));
 }
 
+// The client must follow the decoration mode configured by the compositor,
+// even if it differs from the requested one (crbug.com/349089078).
+TEST_F(XdgToplevelDecorationTest, FollowsModeEnforcedByCompositor) {
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    server->zxdg_decoration_manager_v1()->set_forced_mode(kServerSide);
+  });
+  ::testing::NiceMock<MockWaylandPlatformWindowDelegate> delegate(
+      connection_.get());
+  EXPECT_CALL(delegate, OnCompositorEnforcedNativeFrameChanged());
+  auto window = CreateWaylandWindowWithParams(
+      PlatformWindowType::kWindow, gfx::Rect(0, 0, 800, 600), &delegate);
+  ASSERT_TRUE(window);
+  SyncDisplay();
+  ::testing::Mock::VerifyAndClearExpectations(&delegate);
+
+  // The configured mode is adopted without requesting it.
+  EXPECT_TRUE(window->ShouldUseNativeFrame());
+  EXPECT_EQ(window->GetCompositorEnforcedNativeFrame(), true);
+  EXPECT_EQ(GetRequestedModes(),
+            std::vector<uint32_t>({kClientSide, kClientSide}));
+
+  // Once the compositor honors the requests, the client's preference applies
+  // again, even after configures answering earlier requests.
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    server->zxdg_decoration_manager_v1()->set_forced_mode(0);
+  });
+  window->SetUseNativeFrame(true);
+  window->SetUseNativeFrame(false);
+  SyncDisplay();
+  EXPECT_FALSE(window->ShouldUseNativeFrame());
+  EXPECT_EQ(window->GetCompositorEnforcedNativeFrame(), std::nullopt);
+  EXPECT_EQ(GetRequestedModes(),
+            std::vector<uint32_t>(
+                {kClientSide, kClientSide, kServerSide, kClientSide}));
+}
+
 // The compositor answers set_mode with an xdg_surface.configure, which must
 // drop the client-side shadow insets from the bounds and window geometry when
 // the window switches to the native frame, even if the compositor already
@@ -148,5 +185,35 @@ TEST_P(XdgToplevelDecorationShadowTest, NativeFrameDropsShadowInsets) {
 INSTANTIATE_TEST_SUITE_P(All,
                          XdgToplevelDecorationShadowTest,
                          ::testing::Values(gfx::Size(800, 600), gfx::Size()));
+
+// The client-side decoration insets may change without a frame type change,
+// e.g. when a browser window leaves unframed mode. The window geometry size
+// must be kept and the bounds grow by the new insets (crbug.com/40276143).
+TEST_F(XdgToplevelDecorationTest, DecorationInsetsChangeKeepsGeometrySize) {
+  constexpr gfx::Size kGeometrySize(800, 600);
+  ::testing::NiceMock<MockWaylandPlatformWindowDelegate> delegate(
+      connection_.get());
+  gfx::Insets insets(4);
+  ON_CALL(delegate, CalculateInsetsInDIP(::testing::_))
+      .WillByDefault(::testing::ReturnPointee(&insets));
+  gfx::Size bounds_size = kGeometrySize;
+  bounds_size.Enlarge(insets.width(), insets.height());
+  auto window = CreateWaylandWindowWithParams(
+      PlatformWindowType::kWindow, gfx::Rect(bounds_size), &delegate);
+  ASSERT_TRUE(window);
+  const uint32_t surface_id = window->root_surface()->get_surface_id();
+  SendConfigureEvent(surface_id, kGeometrySize,
+                     wl::ScopedWlArray({XDG_TOPLEVEL_STATE_ACTIVATED}));
+  AdvanceFrameToCurrent(window.get(), delegate);
+  ASSERT_EQ(window->GetBoundsInDIP().size(), bounds_size);
+
+  insets = gfx::Insets(10);
+  window->OnDecorationInsetsChanged();
+  AdvanceFrameToCurrent(window.get(), delegate);
+  bounds_size = kGeometrySize;
+  bounds_size.Enlarge(insets.width(), insets.height());
+  EXPECT_EQ(window->GetBoundsInDIP().size(), bounds_size);
+  EXPECT_EQ(window->applied_state().geometry_size_dip, kGeometrySize);
+}
 
 }  // namespace ui

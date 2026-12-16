@@ -139,24 +139,42 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
   const AtomicString& type() const { return type_; }
   void SetType(const AtomicString& type) { type_ = type; }
 
-  // Web exposed target of the event. Can't be a pseudo-element.
+  // Target of the event. Never returns a PseudoElement (maps a connected
+  // PseudoElement to its ultimate originating element, or returns null if
+  // disconnected). While default event handlers run, this is the raw dispatch
+  // node, which internal handlers rely on; script must use targetForBindings().
   EventTarget* target() const;
+
+  // Web-exposed target, for bindings (e.g. `target`, `srcElement`). Same as
+  // target(), except while EventDispatcher::DispatchEventPostProcess() runs;
+  // see the definition.
+  EventTarget* targetForBindings() const;
   void SetTarget(EventTarget*);
 
-
-  // This is the target that the event was dispatched to, without any
-  // retargeting. Can be a pseudo-element. Shouldn't we web exposed.
+  // Returns `target_` directly without `target()`'s PseudoElement sanitization,
+  // so it can return a PseudoElement (e.g. during DefaultEventHandler() for
+  // pseudo-elements with activation behavior). `target_` is still updated via
+  // SetTarget() throughout dispatch: retargeted across shadow boundaries while
+  // invoking listeners, set to EventTargetRespectingTargetRules() before
+  // dispatch and during post-processing, and retargeted to the outermost scope
+  // or cleared to null after dispatch.
   EventTarget* RawTarget() const { return target_.Get(); }
 
   // Converts |pseudo_element_target| to its CSSPseudoElement wrapper via
   // CSSPseudoElement::From() and stores it. Called while the pseudo is still
   // connected (during event path construction), so From() won't crash.
   void SetPseudoElementTarget(PseudoElement* pseudo_element_target);
+  void ClearPseudoElementTarget() { pseudo_element_target_ = nullptr; }
 
   EventTarget* currentTarget() const;
   void SetCurrentTarget(EventTarget* current_target) {
     current_target_ = current_target;
   }
+  bool IsInDispatchPostProcess() const { return is_in_dispatch_post_process_; }
+  void SetIsInDispatchPostProcess(bool value) {
+    is_in_dispatch_post_process_ = value;
+  }
+
   void SetInvocationTargetInShadowTree(bool is_in_shadow_tree) {
     invocation_target_in_shadow_tree_ = is_in_shadow_tree;
   }
@@ -219,7 +237,7 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
 
   // IE Extensions
   EventTarget* srcElement() const {
-    return target();
+    return targetForBindings();
   }  // MSIE extension - "the object that fired the event"
 
   bool legacyReturnValue(ScriptState*) const;
@@ -286,14 +304,16 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
 
   bool IsBeingDispatched() const { return eventPhase() != PhaseType::kNone; }
 
-  // Events that must not leak across isolated world, similar to how
+  // Events that must not leak across isolated worlds, similar to how
   // ErrorEvent behaves, can override this method.
   //
-  // Every path that surfaces an `Event` to script must consult this. Ordinary
-  // event listeners do so in `JSBasedEventListener::Invoke()`, but
-  // `EventTarget::FireEventListeners()` itself does not, so a
-  // `NativeEventListener` that forwards the raw `Event` on to script (e.g. the
-  // one backing `EventTarget#when()`) is responsible for checking it directly.
+  // Every path that surfaces an `Event` to script must consult this.
+  // `RegisteredEventListener::ShouldFire()` checks
+  // `EventListener::GetWorldIfAny()` before firing or removing `{once: true}`
+  // listeners (with defense-in-depth guards in `JSBasedEventListener::Invoke()`
+  // and `ObservableEventListener::Invoke()`). Any `NativeEventListener` without
+  // `GetWorldIfAny()` that forwards the raw `Event` to script must check this
+  // directly.
   virtual bool CanBeDispatchedInWorld(const DOMWrapperWorld&) const {
     return true;
   }
@@ -350,6 +370,18 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
   void Trace(Visitor*) const override;
 
  protected:
+  // Returns `target` unchanged unless it is a PseudoElement, in which case
+  // returns its ultimate originating element if connected or nullptr if
+  // disposed. Used so internal PseudoElement nodes are never exposed where an
+  // EventTarget is expected (script-facing pseudo-element access uses
+  // CSSPseudoElement instead).
+  static EventTarget* ResolvePseudoElementTarget(EventTarget* target);
+
+  // Asserts that `target` is not an internal PseudoElement node. Used by
+  // script-facing EventTarget accessors whose backing field resolves
+  // pseudo-elements at write time.
+  static void CheckNotPseudoElement(EventTarget* target);
+
   virtual void ReceivedTarget();
 
   // Returns the CSSPseudoElement that this event originated from, if any.
@@ -371,6 +403,24 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
 
  private:
   AtomicString type_;
+  probe::AsyncTaskContext async_task_context_;
+  // The monotonic platform time in seconds, for input events it is the
+  // event timestamp provided by the host OS and reported in the original
+  // WebInputEvent instance.
+  base::TimeTicks platform_time_stamp_;
+
+  Member<EventTarget> current_target_;
+  Member<EventTarget> target_;
+  // Set eagerly in SetPseudoElementTarget() while the pseudo is connected.
+  // Storing CSSPseudoElement directly avoids calling From() on a possibly
+  // disconnected pseudo later during dispatch.
+  Member<CSSPseudoElement> pseudo_element_target_;
+  Member<const Event> underlying_event_;
+  Member<EventPath> event_path_;
+
+  PassiveMode handling_passive_;
+  PhaseType event_phase_;
+
   bool bubbles_ : 1;
   bool cancelable_ : 1;
   bool composed_ : 1;
@@ -398,22 +448,10 @@ class CORE_EXPORT Event : public ScriptWrappable, public DOMOriginUtils {
 
   bool invocation_target_in_shadow_tree_ : 1;
 
-  PassiveMode handling_passive_;
-  PhaseType event_phase_;
-  probe::AsyncTaskContext async_task_context_;
-
-  Member<EventTarget> current_target_;
-  Member<EventTarget> target_;
-  // Set eagerly in SetPseudoElementTarget() while the pseudo is connected.
-  // Storing CSSPseudoElement directly avoids calling From() on a possibly
-  // disconnected pseudo later during dispatch.
-  Member<CSSPseudoElement> pseudo_element_target_;
-  Member<const Event> underlying_event_;
-  Member<EventPath> event_path_;
-  // The monotonic platform time in seconds, for input events it is the
-  // event timestamp provided by the host OS and reported in the original
-  // WebInputEvent instance.
-  base::TimeTicks platform_time_stamp_;
+  // True while EventDispatcher::DispatchEventPostProcess() runs, during which
+  // default event handlers and activation behavior run with `target_` not yet
+  // retargeted.
+  bool is_in_dispatch_post_process_ : 1;
 };
 
 }  // namespace blink

@@ -19,8 +19,7 @@
 
     _type = CWVAutofillFormTypeUnknown;
     autofill::DenseSet<autofill::FormType> formTypes =
-        formStructure.GetFormTypes(
-            autofill::AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed);
+        formStructure.GetFormTypes();
     if (formTypes.contains(autofill::FormType::kAddressForm)) {
       _type |= CWVAutofillFormTypeAddresses;
     }
@@ -48,8 +47,8 @@
   NSString* description = [super debugDescription];
   NSMutableArray<NSString*>* descriptionStrings =
       [NSMutableArray arrayWithObject:description];
-  if (_name) {
-    [descriptionStrings addObject:_name];
+  if (NSString* name = _name) {
+    [descriptionStrings addObject:name];
   }
   if (_type == CWVAutofillFormTypeUnknown) {
     [descriptionStrings addObject:@"Unknown"];

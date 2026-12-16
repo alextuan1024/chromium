@@ -12,6 +12,7 @@
 #include "third_party/blink/renderer/core/frame/dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/performance_entry_names.h"
+#include "third_party/blink/renderer/core/timing/coarsened_interval_helpers.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
 #include "third_party/blink/renderer/core/timing/performance.h"
 #include "third_party/blink/renderer/core/timing/performance_mark_conditional.h"
@@ -33,8 +34,9 @@ PerformanceLongAnimationFrameTiming::Create(
     ExecutionContext* execution_context,
     const std::optional<DOMPaintTimingInfo>& paint_timing_info,
     uint64_t navigation_id) {
-  // Worker contexts have no window, so `source` is nullptr there. The observer
-  // security origin filters which scripts may expose their source attribution.
+  // Worker contexts have no window, so `source` is nullptr there. All
+  // origin-sensitive reads from `info` take `observer_security_origin` and
+  // fail closed if it is null.
   DOMWindow* source = DynamicTo<LocalDOMWindow>(execution_context);
   const SecurityOrigin* observer_security_origin =
       execution_context ? execution_context->GetSecurityOrigin() : nullptr;
@@ -43,11 +45,16 @@ PerformanceLongAnimationFrameTiming::Create(
       Performance::MonotonicTimeToDOMHighResTimeStamp(
           time_origin, info->FrameStartTime(),
           /*allow_negative_value=*/false, cross_origin_isolated_capability);
-  double duration =
-      paint_timing_info
-          ? (paint_timing_info->paint_time - startTime)
-          : Performance::ClampTimeResolution(info->Duration(),
-                                             cross_origin_isolated_capability);
+  // Compute duration as the difference of individually coarsened
+  // timestamps. `paint_time` is already coarsened via
+  // MonotonicTimeToDOMHighResTimeStamp in PaintTiming.
+  DOMHighResTimeStamp endTime =
+      paint_timing_info ? paint_timing_info->paint_time
+                        : Performance::MonotonicTimeToDOMHighResTimeStamp(
+                              time_origin, info->RenderEndTime(),
+                              /*allow_negative_value=*/false,
+                              cross_origin_isolated_capability);
+  double duration = endTime - startTime;
   PerformanceLongAnimationFrameTiming* entry =
       MakeGarbageCollected<PerformanceLongAnimationFrameTiming>(
           duration, startTime, info, time_origin,
@@ -73,7 +80,7 @@ PerformanceLongAnimationFrameTiming::PerformanceLongAnimationFrameTiming(
                        startTime,
                        source,
                        navigation_id),
-      script_count_(info->ScriptCount()),
+      script_count_(info->ScriptCount(observer_security_origin)),
       render_start_(Performance::MonotonicTimeToDOMHighResTimeStamp(
           time_origin,
           info->RenderStartTime(),
@@ -86,53 +93,42 @@ PerformanceLongAnimationFrameTiming::PerformanceLongAnimationFrameTiming(
           cross_origin_isolated_capability)),
       first_ui_event_timestamp_(Performance::MonotonicTimeToDOMHighResTimeStamp(
           time_origin,
-          info->FirstUIEventTime(),
+          info->FirstUIEventTime(observer_security_origin),
           /*allow_negative_value=*/false,
           cross_origin_isolated_capability)),
       blocking_duration_(
-          Performance::ClampTimeResolution(info->TotalBlockingDuration(),
-                                           cross_origin_isolated_capability)),
-      style_duration_(
-          Performance::ClampTimeResolution(info->StyleDuration(),
-                                           cross_origin_isolated_capability)),
-      layout_duration_(
-          Performance::ClampTimeResolution(info->LayoutDuration(),
-                                           cross_origin_isolated_capability)) {
-  for (ScriptTimingInfo* script : info->Scripts()) {
-    if (!observer_security_origin ||
-        observer_security_origin->CanAccess(script->GetSecurityOrigin())) {
-      scripts_.push_back(MakeGarbageCollected<PerformanceScriptTiming>(
-          script, time_origin, cross_origin_isolated_capability, source,
-          navigation_id));
-    }
+          CoarsenedBlockingDuration(info->TaskIntervals(),
+                                    info->RenderStartTime(),
+                                    info->RenderEndTime(),
+                                    info->BlockingDurationThreshold(),
+                                    cross_origin_isolated_capability)
+              .InMillisecondsF()),
+      style_duration_(info->StyleDuration().InMillisecondsF()),
+      layout_duration_(info->LayoutDuration().InMillisecondsF()) {
+  for (ScriptTimingInfo* script : info->Scripts(observer_security_origin)) {
+    scripts_.push_back(MakeGarbageCollected<PerformanceScriptTiming>(
+        script, time_origin, cross_origin_isolated_capability, source,
+        navigation_id));
   }
 
   if (RuntimeEnabledFeatures::ConditionalTracingLoAFEnabled()) {
     // Build mark entries (already sorted by start_time).
     PerformanceEntryVector mark_entries;
     for (const ConditionalMarkInfo* conditional_mark :
-         info->ConditionalMarks()) {
-      if (!observer_security_origin ||
-          observer_security_origin->CanAccess(
-              conditional_mark->GetSecurityOrigin())) {
-        mark_entries.push_back(MakeGarbageCollected<PerformanceMarkConditional>(
-            conditional_mark->Name(), conditional_mark->StartTime(),
-            conditional_mark->Window(), source, navigation_id));
-      }
+         info->ConditionalMarks(observer_security_origin)) {
+      mark_entries.push_back(MakeGarbageCollected<PerformanceMarkConditional>(
+          conditional_mark->Name(), conditional_mark->StartTime(),
+          conditional_mark->Window(), source, navigation_id));
     }
 
     // Build measure entries and sort them by start_time.
     PerformanceEntryVector measure_entries;
     for (const ConditionalMeasureInfo* conditional_measure :
-         info->ConditionalMeasures()) {
-      if (!observer_security_origin ||
-          observer_security_origin->CanAccess(
-              conditional_measure->GetSecurityOrigin())) {
-        measure_entries.push_back(PerformanceMeasureConditional::Create(
-            conditional_measure->Name(), conditional_measure->StartTime(),
-            conditional_measure->EndTime(), conditional_measure->Window(),
-            source, navigation_id));
-      }
+         info->ConditionalMeasures(observer_security_origin)) {
+      measure_entries.push_back(PerformanceMeasureConditional::Create(
+          conditional_measure->Name(), conditional_measure->StartTime(),
+          conditional_measure->EndTime(), conditional_measure->Window(), source,
+          navigation_id));
     }
     std::sort(measure_entries.begin(), measure_entries.end(),
               PerformanceEntry::StartTimeCompareLessThan);
@@ -141,8 +137,7 @@ PerformanceLongAnimationFrameTiming::PerformanceLongAnimationFrameTiming(
     user_timing_entries_ = MergePerformanceEntryVectors(
         mark_entries, measure_entries, AtomicString());
   } else {
-    CHECK(info->ConditionalMarks().empty());
-    CHECK(info->ConditionalMeasures().empty());
+    info->CheckNoConditionalUserTiming();
   }
 }
 

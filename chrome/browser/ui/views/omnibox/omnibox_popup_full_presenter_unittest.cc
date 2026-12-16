@@ -367,5 +367,348 @@ TEST_F(OmniboxPopupFullPresenterReshowTest,
   // Still observed, to reopen the popup once the dialog closes.
   EXPECT_TRUE(IsObservingBrowserWidget());
 }
+
+// Opens the popup over an active browser window, with the omnibox focused and
+// no draft, then blurs the omnibox as the presenter does once another window
+// has taken activation.
+class OmniboxPopupFullPresenterWindowBlurTest
+    : public OmniboxPopupFullPresenterTest {
+ public:
+  void SetUp() override {
+    OmniboxPopupFullPresenterTest::SetUp();
+    browser_widget_ =
+        CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+    dummy_delegate_.set_location_bar_widget(browser_widget_.get());
+    browser_widget_->Show();
+    browser_widget_->Activate();
+    widget_ptr_->ShowInactive();
+    controller_->popup_state_manager()->SetPopupState(OmniboxPopupState::kFull);
+    controller_->edit_model()->OnSetFocus(/*control_down=*/false);
+    ASSERT_TRUE(controller_->edit_model()->has_focus());
+    ASSERT_FALSE(controller_->edit_model()->HasDraft());
+  }
+
+  void TearDown() override {
+    widget_ptr_ = nullptr;
+    presenter_.reset();
+    dummy_delegate_.set_location_bar_widget(nullptr);
+    owned_widget_.reset();
+    other_widget_.reset();
+    browser_widget_.reset();
+    OmniboxPopupFullPresenterTest::TearDown();
+  }
+
+ protected:
+  void EnterFullscreen() {
+    browser_widget_->SetFullscreen(true);
+    // Let the transition finish.
+    RunPendingMessages();
+    ASSERT_TRUE(browser_widget_->IsFullscreen());
+  }
+
+  // Activates a window that the browser window doesn't own, as when the user
+  // clicks into another browser window.
+  void ActivateOtherWindow() {
+    other_widget_ =
+        CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+    other_widget_->Show();
+    other_widget_->Activate();
+    ASSERT_TRUE(other_widget_->IsActive());
+    ASSERT_FALSE(presenter_->IsBrowserOrPopupActive());
+  }
+
+  // Activates a widget that the browser window owns, as a bubble anchored to
+  // it is.
+  void ActivateOwnedWidget() {
+    views::Widget::InitParams params =
+        CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                     views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+    params.parent = browser_widget_->GetNativeView();
+    owned_widget_ = CreateTestWidget(std::move(params));
+    owned_widget_->Show();
+    owned_widget_->Activate();
+    ASSERT_TRUE(owned_widget_->IsActive());
+    ASSERT_FALSE(presenter_->IsBrowserOrPopupActive());
+  }
+
+  void BlurThroughPresenter() {
+    presenter_->DeactivatePopupAndKillFocus(
+        OmniboxPopupFullPresenter::FocusAfterBlur::kNone);
+    ASSERT_FALSE(controller_->edit_model()->has_focus());
+  }
+
+  OmniboxPopupState popup_state() const {
+    return controller_->popup_state_manager()->popup_state();
+  }
+
+  std::unique_ptr<views::Widget> browser_widget_;
+  std::unique_ptr<views::Widget> other_widget_;
+  std::unique_ptr<views::Widget> owned_widget_;
+};
+
+// In fullscreen, closing the popup after another window took activation would
+// order its window out, and AppKit would then make the browser window key
+// again. So the blur leaves the popup open, unfocused.
+TEST_F(OmniboxPopupFullPresenterWindowBlurTest,
+       KeepsPopupOpenWhenOtherWindowActivatesInFullscreen) {
+  EnterFullscreen();
+  ActivateOtherWindow();
+
+  BlurThroughPresenter();
+
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kFull);
+}
+
+TEST_F(OmniboxPopupFullPresenterWindowBlurTest,
+       ClosesPopupWhenOtherWindowActivatesWhileWindowed) {
+  ASSERT_FALSE(browser_widget_->IsFullscreen());
+  ActivateOtherWindow();
+
+  BlurThroughPresenter();
+
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// The user hasn't left the browser window when a widget that it owns, such as
+// a bubble, takes activation.
+TEST_F(OmniboxPopupFullPresenterWindowBlurTest,
+       ClosesPopupWhenOwnedWidgetActivatesInFullscreen) {
+  EnterFullscreen();
+  ActivateOwnedWidget();
+
+  BlurThroughPresenter();
+
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// A blur while the browser window is active, e.g. after a click on the page.
+TEST_F(OmniboxPopupFullPresenterWindowBlurTest,
+       ClosesPopupWhenBlurredInActiveFullscreenWindow) {
+  EnterFullscreen();
+  ASSERT_TRUE(presenter_->IsBrowserOrPopupActive());
+
+  BlurThroughPresenter();
+
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// A modal dialog closes the popup so that it can't be used under the dialog.
+TEST_F(OmniboxPopupFullPresenterWindowBlurTest,
+       ClosesPopupForModalDialogInFullscreen) {
+  EnterFullscreen();
+  presenter_->OnFileDialogOpened();
+  // Stands in for the dialog taking activation.
+  ActivateOtherWindow();
+
+  BlurThroughPresenter();
+
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
 #endif  // BUILDFLAG(IS_MAC)
+
+#if BUILDFLAG(IS_LINUX)
+// Simulates Wayland compositor grabs (e.g. GNOME Shell's input source switcher
+// on Super+Space / Ctrl+Space) that deactivate the window
+// (`wl_keyboard::leave`) while keeping `xdg_toplevel::activated` set
+// (`PaintAsActiveLock` held on the browser widget by
+// `DesktopWindowTreeHostPlatform`).
+class OmniboxPopupFullPresenterLinuxPaintAsActiveTest
+    : public OmniboxPopupFullPresenterTest {
+ public:
+  void SetUp() override {
+    OmniboxPopupFullPresenterTest::SetUp();
+    browser_widget_ =
+        CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+    dummy_delegate_.set_location_bar_widget(browser_widget_.get());
+
+    // Recreate the popup widget parented to `browser_widget_`, as in a real
+    // browser window, and observe both widgets like `Show()` does.
+    widget_ptr_ = nullptr;
+    views::Widget::InitParams params =
+        CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                     views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+    params.parent = browser_widget_->GetNativeView();
+    auto popup_widget = CreateTestWidget(std::move(params));
+    widget_ptr_ = popup_widget.get();
+    presenter_->set_widget_for_testing(std::move(popup_widget));
+
+    browser_widget_->AddObserver(presenter_.get());
+    widget_ptr_->AddObserver(presenter_.get());
+
+    browser_widget_->Show();
+    widget_ptr_->Show();
+    widget_ptr_->Activate();
+    ASSERT_TRUE(widget_ptr_->IsActive());
+
+    controller_->popup_state_manager()->SetPopupState(OmniboxPopupState::kFull);
+    controller_->edit_model()->OnSetFocus(/*control_down=*/false);
+    ASSERT_TRUE(controller_->edit_model()->has_focus());
+    ASSERT_EQ(popup_state(), OmniboxPopupState::kFull);
+  }
+
+  void TearDown() override {
+    if (widget_ptr_ && presenter_) {
+      widget_ptr_->RemoveObserver(presenter_.get());
+    }
+    if (browser_widget_ && presenter_) {
+      browser_widget_->RemoveObserver(presenter_.get());
+    }
+    widget_ptr_ = nullptr;
+    presenter_.reset();
+    dummy_delegate_.set_location_bar_widget(nullptr);
+    owned_widget_.reset();
+    other_widget_.reset();
+    browser_widget_.reset();
+    OmniboxPopupFullPresenterTest::TearDown();
+  }
+
+ protected:
+  void ActivateOtherWindow() {
+    other_widget_ =
+        CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+    other_widget_->Show();
+    other_widget_->Activate();
+    ASSERT_TRUE(other_widget_->IsActive());
+    ASSERT_FALSE(presenter_->IsBrowserOrPopupActive());
+  }
+
+  void ActivateOwnedWidget() {
+    views::Widget::InitParams params =
+        CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                     views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+    params.parent = browser_widget_->GetNativeView();
+    owned_widget_ = CreateTestWidget(std::move(params));
+    owned_widget_->Show();
+    owned_widget_->Activate();
+    ASSERT_TRUE(owned_widget_->IsActive());
+    ASSERT_FALSE(presenter_->IsBrowserOrPopupActive());
+  }
+
+  void FlushPostedTasks() {
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+
+  OmniboxPopupState popup_state() const {
+    return controller_->popup_state_manager()->popup_state();
+  }
+
+  std::unique_ptr<views::Widget> browser_widget_;
+  std::unique_ptr<views::Widget> other_widget_;
+  std::unique_ptr<views::Widget> owned_widget_;
+};
+
+// A transient Wayland compositor grab revokes keyboard focus while keeping the
+// browser window painting as active. The omnibox must stay focused and reopen
+// focus on the popup once activation returns.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       KeepsFocusAcrossTransientGrabWhileBrowserPaintsAsActive) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+
+  ActivateOtherWindow();
+  FlushPostedTasks();
+
+  EXPECT_TRUE(controller_->edit_model()->has_focus());
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kFull);
+
+  // Reactivating the browser window hands focus back to the popup widget.
+  browser_widget_->Activate();
+  EXPECT_TRUE(base::test::RunUntil([&] { return widget_ptr_->IsActive(); }));
+
+  EXPECT_TRUE(controller_->edit_model()->has_focus());
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kFull);
+}
+
+// If the browser window later stops painting as active (e.g. Alt+Tab completes
+// to another window), the deferred blur must run and dismiss the popup.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       BlursWhenBrowserStopsPaintingAsActive) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+
+  ActivateOtherWindow();
+  FlushPostedTasks();
+  ASSERT_TRUE(controller_->edit_model()->has_focus());
+  ASSERT_EQ(popup_state(), OmniboxPopupState::kFull);
+
+  wayland_paint_as_active_lock.reset();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// An owned widget (such as a bubble) taking activation also keeps the browser
+// window painting as active, and must still blur and close the popup.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       BlursWhenOwnedWidgetActivatesWhileBrowserPaintsAsActive) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+
+  ActivateOwnedWidget();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// An owned widget taking activation after the blur was deferred, e.g. a
+// tab-modal dialog shown during a compositor grab, must still blur and close
+// the popup.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       BlursWhenOwnedWidgetActivatesAfterDeferral) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+  ActivateOtherWindow();
+  FlushPostedTasks();
+  ASSERT_TRUE(controller_->edit_model()->has_focus());
+
+  ActivateOwnedWidget();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// Every deactivation sets the deferral up again, so another grab after the
+// browser window was reactivated still keeps the omnibox focused until the
+// window stops painting as active.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       KeepsFocusAcrossRepeatedTransientGrabs) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+  ActivateOtherWindow();
+  FlushPostedTasks();
+  browser_widget_->Activate();
+  ASSERT_TRUE(base::test::RunUntil([&] { return widget_ptr_->IsActive(); }));
+
+  other_widget_->Activate();
+  FlushPostedTasks();
+  EXPECT_TRUE(controller_->edit_model()->has_focus());
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kFull);
+
+  wayland_paint_as_active_lock.reset();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// A modal dialog opening while the browser window still paints as active must
+// still blur and close the popup.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       BlursWhenModalDialogOpensWhileBrowserPaintsAsActive) {
+  auto wayland_paint_as_active_lock = browser_widget_->LockPaintAsActive();
+
+  presenter_->OnFileDialogOpened();
+  ActivateOtherWindow();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+
+// Without an external paint-as-active lock (e.g. X11 or normal deactivation),
+// the presenter's own handoff lock must not prevent blurring.
+TEST_F(OmniboxPopupFullPresenterLinuxPaintAsActiveTest,
+       BlursWhenDeactivatedWithoutExternalPaintAsActiveLock) {
+  ActivateOtherWindow();
+  EXPECT_TRUE(base::test::RunUntil(
+      [&] { return !controller_->edit_model()->has_focus(); }));
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kNone);
+}
+#endif  // BUILDFLAG(IS_LINUX)
 }  // namespace

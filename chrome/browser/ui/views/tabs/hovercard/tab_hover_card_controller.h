@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "base/auto_reset.h"
 #include "base/callback_list.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
@@ -28,8 +29,8 @@ class ImageSkia;
 
 class HoverCardAnchorTarget;
 class TabHoverCardBubbleView;
+class TabHoverCardHost;
 class TabHoverCardThumbnailObserver;
-class TabStripRegionView;
 class BrowserWindowInterface;
 
 // Controls how hover cards are shown and hidden for tabs.
@@ -47,7 +48,7 @@ class TabHoverCardController : public views::ViewObserver,
     raw_ptr<TabHoverCardController> controller_;
   };
 
-  TabHoverCardController(TabStripRegionView* tab_strip,
+  TabHoverCardController(TabHoverCardHost* host,
                          BrowserWindowInterface* browser_window_interface);
   ~TabHoverCardController() override;
 
@@ -59,11 +60,12 @@ class TabHoverCardController : public views::ViewObserver,
 
   std::unique_ptr<ScopedHideHoverCardLock> GetHoverCardHideLock();
 
-  const HoverCardAnchorTarget* target_tab() const { return target_tab_.get(); }
+  // Returns a scoped guard that prevents new hover cards from showing or
+  // retargeting without hiding any currently showing hover card or stopping a
+  // pending show timer.
+  [[nodiscard]] base::AutoReset<bool> ScopedSuppressHoverCardShow();
 
-  bool hover_card_memory_usage_enabled() const {
-    return hover_card_memory_usage_enabled_;
-  }
+  const HoverCardAnchorTarget* target_tab() const { return target_tab_.get(); }
 
   TabHoverCardBubbleView* hover_card_for_testing() { return hover_card_.get(); }
 
@@ -184,13 +186,14 @@ class TabHoverCardController : public views::ViewObserver,
   base::TimeTicks last_mouse_exit_timestamp_;
 
   raw_ptr<HoverCardAnchorTarget> target_tab_ = nullptr;
-  const raw_ptr<TabStripRegionView> tab_strip_;
+  const raw_ptr<TabHoverCardHost> host_;
   raw_ptr<BrowserWindowInterface> browser_window_interface_;
   raw_ptr<TabHoverCardBubbleView> hover_card_ = nullptr;
   base::ScopedObservation<views::View, views::ViewObserver>
       hover_card_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       target_tab_observation_{this};
+  base::CallbackListSubscription target_tab_destroying_subscription_;
   std::unique_ptr<EventSniffer> event_sniffer_;
 
   // These are used to track when a hover card is shown on a new tab for
@@ -230,6 +233,7 @@ class TabHoverCardController : public views::ViewObserver,
   bool hover_card_memory_usage_enabled_ = false;
 
   int hide_hover_card_lock_count_ = 0;
+  bool suppress_hover_card_show_ = false;
 
   // Ensure that this timer is destroyed before anything else is cleaned up.
   base::OneShotTimer delayed_show_timer_;

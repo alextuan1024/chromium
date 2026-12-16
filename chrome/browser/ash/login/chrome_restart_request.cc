@@ -52,7 +52,6 @@
 #include "sandbox/policy/switches.h"
 #include "third_party/blink/public/common/switches.h"
 #include "third_party/cros_system_api/switches/chrome_switches.h"
-#include "ui/accessibility/accessibility_features.h"
 #include "ui/base/ui_base_switches.h"
 #include "ui/display/display_features.h"
 #include "ui/display/display_switches.h"
@@ -238,7 +237,7 @@ void DeriveCommandLine(const GURL& start_url,
 
   for (auto new_switch : new_switches) {
     command_line->AppendSwitchASCII(new_switch.first,
-                                    new_switch.second.GetString());
+                                    new_switch.second.GetStr());
   }
 }
 
@@ -246,7 +245,6 @@ void DeriveCommandLine(const GURL& start_url,
 // current session.
 void DeriveFeatures(base::CommandLine* out_command_line) {
   auto kForwardFeatures = {
-      &::features::kAccessibilityManifestV3GoogleTts,
       &features::kAutoNightLight,
       &chromeos::features::kFeatureManagementRoundedWindows,
       &ash::features::kSeamlessRefreshRateSwitching,

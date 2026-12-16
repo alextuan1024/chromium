@@ -8,7 +8,6 @@
 #import <UIKit/UIKit.h>
 
 #import "ios/chrome/browser/toolbar/ui/buttons/toolbar_button_visibility.h"
-#import "ios/chrome/browser/toolbar/ui/buttons/toolbar_element_with_background.h"
 #import "ios/chrome/common/ui/elements/highlight_button.h"
 
 @protocol GeminiCommands;
@@ -16,7 +15,7 @@
 using ToolbarButtonImageLoader = UIImage* (^)(void);
 
 // Button displayed in the toolbar.
-@interface ToolbarButton : HighlightButton <ToolbarElementWithBackground>
+@interface ToolbarButton : HighlightButton
 
 // Handler for Gemini commands.
 @property(nonatomic, weak) id<GeminiCommands> geminiHandler;
@@ -29,6 +28,9 @@ using ToolbarButtonImageLoader = UIImage* (^)(void);
 
 // When true, the button has a blue gradient background.
 @property(nonatomic, assign) BOOL iphHighlighted;
+
+// When true, the button shows an active background highlight. Default NO.
+@property(nonatomic, assign) BOOL showsActiveHighlight;
 
 // When true, the button has a blue dot in the top right corner.
 @property(nonatomic, assign) BOOL hasBlueDot;
@@ -43,6 +45,9 @@ using ToolbarButtonImageLoader = UIImage* (^)(void);
 // Initializer for this button in `incognito` with an `imageLoader`.
 - (instancetype)initWithImageLoader:(ToolbarButtonImageLoader)imageLoader
                           incognito:(BOOL)incognito;
+
+// Sets the alpha for the background color.
+- (void)setBackgroundAlpha:(CGFloat)backgroundAlpha;
 
 @end
 

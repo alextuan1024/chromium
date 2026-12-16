@@ -43,22 +43,10 @@ import java.util.List;
 @NullMarked
 public final class ChromePreferenceKeys {
 
-    /** Whether the current adaptive toolbar customization is enabled. */
-    public static final String ADAPTIVE_TOOLBAR_CUSTOMIZATION_ENABLED =
-            "Chrome.AdaptiveToolbarCustomization.Enabled";
-
-    /** The current adaptive toolbar customization setting in the preferences. */
-    public static final String ADAPTIVE_TOOLBAR_CUSTOMIZATION_SETTINGS =
-            "Chrome.AdaptiveToolbarCustomization.Settings";
-
-    /** Timestamp of last time ai feature availability was checked. */
-    public static final String AI_ASSISTANT_ANALYZE_ATTACHMENT_AVAILABILITY =
-            "Chrome.AiAssistant.AnalyzeAttachmentAvailability";
-
-    public static final String AI_ASSISTANT_AVAILABILITY_CHECK_TIMESTAMP_MS =
-            "Chrome.AiAssistant.AvailabilityCheckTimestampMs";
-    public static final String AI_ASSISTANT_WEB_SUMMARIZATION_AVAILABILITY =
-            "Chrome.AiAssistant.WebSummarizationAvailability";
+    public static final String ACTOR_NOTIFICATION_OPT_IN_MESSAGE_IMPRESSION_COUNT =
+            "Chrome.Actor.NotificationOptInMessageImpressionCount";
+    public static final String ACTOR_NOTIFICATION_OPT_IN_MESSAGE_LAST_SHOWN_TIME_MS =
+            "Chrome.Actor.NotificationOptInMessageLastShownTimeMs";
 
     /** The language code to override application language with. */
     public static final String APPLICATION_OVERRIDE_LANGUAGE =
@@ -83,22 +71,6 @@ public final class ChromePreferenceKeys {
             "Chrome.AppLaunch.SearchEngineHadLogo";
 
     public static final String APP_LOCALE = "locale";
-
-    /** Autofill assistant keys. */
-    /** Whether Autofill Assistant is enabled */
-    public static final String AUTOFILL_ASSISTANT_ENABLED = "autofill_assistant_switch";
-
-    /** Whether the user has seen a lite-script before or is a first-time user. */
-    public static final String AUTOFILL_ASSISTANT_FIRST_TIME_LITE_SCRIPT_USER =
-            "Chrome.AutofillAssistant.LiteScriptFirstTimeUser";
-
-    /** Whether the Autofill Assistant onboarding has been accepted. */
-    public static final String AUTOFILL_ASSISTANT_ONBOARDING_ACCEPTED =
-            "AUTOFILL_ASSISTANT_ONBOARDING_ACCEPTED";
-
-    /** Whether proactive help is enabled. */
-    public static final String AUTOFILL_ASSISTANT_PROACTIVE_HELP_ENABLED =
-            "Chrome.AutofillAssistant.ProactiveHelp";
 
     /** Whether the Tabs sharing schema has been set. */
     public static final String AUXILIARY_SEARCH_IS_SCHEMA_SET =
@@ -125,13 +97,9 @@ public final class ChromePreferenceKeys {
             "Chrome.BackgroundTabPool.LastProfileToken";
 
     public static final String BACKUP_FIRST_BACKUP_DONE = "first_backup_done";
-
-    public static final String BOOKMARKS_LAST_MODIFIED_FOLDER_ID = "last_bookmark_folder_id";
-    public static final String BOOKMARKS_LAST_USED_URL = "enhanced_bookmark_last_used_url";
-    public static final String BOOKMARKS_LAST_USED_PARENT =
-            "enhanced_bookmark_last_used_parent_folder";
-    public static final String BOOKMARKS_SORT_ORDER = "Chrome.Bookmarks.BookmarkRowSortOrder";
-    public static final String BOOKMARKS_VISUALS_PREF = "Chrome.Bookmarks.BookmarkRowDisplay";
+    public static final String BACKUP_FAILURE_COUNT = "android_backup_failure_count";
+    public static final String BACKUP_RESTORE_STATUS = "android_restore_status";
+    public static final String BACKUP_RESTORE_STATUS_RECORDED = "android_restore_status_recorded";
 
     /**
      * Saved {@code BottomBarConfigUtils.DefaultPinState} for AndroidBottomBar experiment users
@@ -143,10 +111,6 @@ public final class ChromePreferenceKeys {
 
     /** Whether the bottom bar is enabled by the user. Default value is true. */
     public static final String BOTTOM_BAR_ENABLED = "Chrome.BottomBar.Enabled";
-
-    /** Whether the GLIC button is enabled by the user in the bottom bar. */
-    public static final String BOTTOM_BAR_GLIC_BUTTON_ENABLED =
-            "Chrome.BottomBar.GlicButtonEnabled";
 
     /** Whether Chrome is set as the default browser. Default value is false. */
     public static final String CHROME_DEFAULT_BROWSER = "applink.chrome_default_browser";
@@ -163,44 +127,11 @@ public final class ChromePreferenceKeys {
      */
     public static final String CLOUD_MANAGEMENT_DM_TOKEN = "Chrome.Policy.CloudManagementDMToken";
 
-    /**
-     * Save the timestamp of the last time that chrome-managed commerce subscriptions are
-     * initialized.
-     */
-    public static final String COMMERCE_SUBSCRIPTIONS_CHROME_MANAGED_TIMESTAMP =
-            "Chrome.CommerceSubscriptions.ChromeManagedTimestamp";
-
-    /**
-     * Marks that the content suggestions surface has been shown.
-     * Default value is false.
-     */
-    public static final String CONTENT_SUGGESTIONS_SHOWN = "content_suggestions_shown";
-
-    /**
-     * The number of times a tap gesture caused a Contextual Search Quick Answer to be shown since
-     * the last time the panel was opened.  Note legacy string value without "open".
-     */
-    public static final String CONTEXTUAL_SEARCH_TAP_SINCE_OPEN_QUICK_ANSWER_COUNT =
-            "contextual_search_tap_quick_answer_count";
-
-    public static final String CONTEXTUAL_SEARCH_TAP_TRIGGERED_PROMO_COUNT =
-            "contextual_search_tap_triggered_promo_count";
-
-    public static final String CONTEXT_MENU_SEARCH_TAB_WITH_GOOGLE_LENS_CLICKED =
-            "Chrome.ContextMenu.SearchTabWithGoogleLensClicked";
-
-    @Deprecated
-    public static final String CROSS_DEVICE_IMPORTED_BOTTOM_OMNIBOX =
-            "Chrome.CrossDeviceImport.FinishedBottomOmnibox";
-
-    public static final String CROSS_DEVICE_IMPORTED_ALL_SETTINGS =
-            "Chrome.CrossDeviceImport.FinishedAllSettings";
-
-    public static final String CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS =
-            "Chrome.CrossDeviceImport.FinishedNonNtpSettings";
-
     public static final String NTP_CUSTOMIZATION_BACKGROUND_ENABLED =
             "Chrome.Policy.NtpCustomBackgroundEnabled";
+
+    public static final String NTP_CUSTOMIZATION_POLICY_THEME_COLOR =
+            "Chrome.Policy.BrowserThemeColor";
 
     /** The Uri of the NTP's background image. */
     public static final String NTP_CUSTOMIZATION_BACKGROUND_TYPE =
@@ -242,17 +173,13 @@ public final class ChromePreferenceKeys {
     public static final String NTP_CUSTOMIZATION_CHROME_COLOR_DAILY_REFRESH_ENABLED =
             "Chrome.NtpCustomization.ChromeColorDailyRefreshEnabled";
 
-    /** The timestamp of when the theme tip bottom sheet has been shown. */
-    public static final String NTP_CUSTOMIZATION_THEME_TIP_BOTTOM_SHEET_SHOWN_TIMESTAMP_MS =
-            "Chrome.NtpCustomization.ThemeTipBottomSheetShownTimestampMs";
+    /** Whether to skip applying OS dynamic theme colors when no custom NTP theme is active. */
+    public static final String NTP_CUSTOMIZATION_SKIP_OS_THEME_COLOR =
+            "Chrome.NtpCustomization.SkipOsThemeColor";
 
     /** The file path of the customized NTP background image. */
     public static final String NTP_CUSTOMIZATION_BACKGROUND_IMAGE_FILE_PATH =
             "Chrome.NtpCustomization.BackgroundImageFilePath";
-
-    /** Whether the customized NTP theme snackbar has been shown. */
-    public static final String NTP_CUSTOMIZATION_THEME_IS_SNACKBAR_SHOWN =
-            "Chrome.NtpCustomization.ThemeIsSnackbarShown";
 
     /** The timestamp of when a customized theme is last applied. */
     public static final String NTP_CUSTOMIZATION_LAST_APPLY_THEME_TIMESTAMP_MS =
@@ -289,12 +216,6 @@ public final class ChromePreferenceKeys {
     public static final String NTP_CUSTOMIZATION_BACKGROUND_INFO_FOR_DAILY_REFRESH =
             "Chrome.NtpCustomization.BackgroundInfoForDailyRefresh";
 
-    /**
-     * The position index of the NTP AI Mode tile. Holds 0 for slot 0 by default, N (> 0) after user
-     * reorder among custom shortcuts, or -1 when removed.
-     */
-    public static final String NTP_MVT_AI_MODE_TILE_INDEX = "Chrome.NtpAurora.AiModeTileIndex";
-
     public static final String CRASH_UPLOAD_FAILURE_BROWSER = "browser_crash_failure_upload";
     public static final String CRASH_UPLOAD_FAILURE_GPU = "gpu_crash_failure_upload";
     public static final String CRASH_UPLOAD_FAILURE_OTHER = "other_crash_failure_upload";
@@ -303,9 +224,6 @@ public final class ChromePreferenceKeys {
     public static final String CRASH_UPLOAD_SUCCESS_GPU = "gpu_crash_success_upload";
     public static final String CRASH_UPLOAD_SUCCESS_OTHER = "other_crash_success_upload";
     public static final String CRASH_UPLOAD_SUCCESS_RENDERER = "renderer_crash_success_upload";
-
-    public static final KeyPrefix CUSTOM_TABS_DEX_LAST_UPDATE_TIME_PREF_PREFIX =
-            new KeyPrefix("pref_local_custom_tabs_module_dex_last_update_time_*");
 
     public static final String CUSTOM_TABS_ALWAYS_OPEN_IN_BROWSER =
             "Chrome.CustomTabs.AlwaysOpenInBrowser";
@@ -337,14 +255,10 @@ public final class ChromePreferenceKeys {
 
     public static final String DEFAULT_BROWSER_PROMO_PROMOED_COUNT =
             "Chrome.DefaultBrowserPromo.PromoedCount";
-    public static final String DEFAULT_BROWSER_PROMO_LAST_DEFAULT_STATE =
-            "Chrome.DefaultBrowserPromo.LastDefaultState";
     public static final String DEFAULT_BROWSER_PROMO_LAST_SESSION_COUNT =
             "Chrome.DefaultBrowserPromo.LastPromoSessionCount";
     public static final String DEFAULT_BROWSER_PROMO_LAST_PROMO_TIME =
             "Chrome.DefaultBrowserPromo.LastPromoTime";
-    public static final String DEFAULT_BROWSER_PROMO_PROMOED_BY_SYSTEM_SETTINGS =
-            "Chrome.DefaultBrowserPromo.PromoedBySystemSettings";
 
     /**
      * Indicates whether we should check the default browser state on the next Activity's onResume
@@ -352,10 +266,6 @@ public final class ChromePreferenceKeys {
      */
     public static final String DEFAULT_BROWSER_PROMO_DEEP_LINK_COMPARE_OUTCOME_SOURCE =
             "Chrome.DefaultBrowserPromo.DeepLinkCompareOutcomeSource";
-
-    /** Indicates whether the desktop site global setting was enabled by default for a device. */
-    public static final String DEFAULT_ENABLED_DESKTOP_SITE_GLOBAL_SETTING =
-            "Chrome.RequestDesktopSiteGlobalSetting.DefaultEnabled";
 
     /**
      * Indicates the state of the Android-OS-provided advanced-protection setting when Chrome was
@@ -379,18 +289,16 @@ public final class ChromePreferenceKeys {
     public static final String DEVICE_LOCK_SHOW_ALERT_IF_REMOVED =
             "Chrome.DeviceLock.ShowAlertIfRemoved";
 
-    public static final String DOWNLOAD_AUTO_RESUMPTION_ATTEMPT_LEFT = "ResumptionAttemptLeft";
+    // LINT.IfChange(DeviceLockPageHasBeenPassed)
+    public static final String DEVICE_LOCK_PAGE_HAS_BEEN_PASSED =
+            "Chrome.DeviceLockPage.HasBeenPassed";
+    // LINT.ThenChange(//components/browser_ui/device_lock/android/java/src/org/chromium/components/browser_ui/device_lock/DeviceLockBridge.java:DeviceLockPageHasBeenPassed)
+
     public static final String DOWNLOAD_FOREGROUND_SERVICE_OBSERVERS = "ForegroundServiceObservers";
-    public static final String DOWNLOAD_IS_DOWNLOAD_HOME_ENABLED =
-            "org.chromium.chrome.browser.download.IS_DOWNLOAD_HOME_ENABLED";
-    public static final String DOWNLOAD_INTERSTITIAL_DOWNLOAD_PENDING_REMOVAL =
-            "Chrome.DownloadInterstitial.PendingRemoval";
     public static final String DOWNLOAD_NEXT_DOWNLOAD_NOTIFICATION_ID =
             "NextDownloadNotificationId";
     public static final String DOWNLOAD_PENDING_DOWNLOAD_NOTIFICATIONS =
             "PendingDownloadNotifications";
-    public static final String DOWNLOAD_PENDING_OMA_DOWNLOADS = "PendingOMADownloads";
-    public static final String DOWNLOAD_UMA_ENTRY = "DownloadUmaEntry";
 
     /**
      * Stores the timestamp of the last time any Default Browser Promo was shown to the user across
@@ -411,19 +319,11 @@ public final class ChromePreferenceKeys {
     public static final KeyPrefix EXTENSIONS_CHROME_PAGE_URL_OVERRIDE_ENABLED =
             new KeyPrefix("Chrome.ExtensionsUrlOverrides.Page.*");
 
-    /** Indicates the previous widescreen state of the feed. */
-    public static final String FEED_PREVIOUS_WIDESCREEN_STATE =
-            "Chrome.Feed.PreviousWidescreenState";
-
     public static final String FIRST_RUN_FLOW_COMPLETE = "first_run_flow";
-    // BACKUP_FLOW_SIGNIN_ACCOUNT_NAME used to be employed for the FRE too, thus the "first_run_"
-    // prefix. The string should NOT be changed without some sort of migration.
-    public static final String BACKUP_FLOW_SIGNIN_ACCOUNT_NAME = "first_run_signin_account_name";
 
     /** Timestamp for when the user opened a ChromeTabbedActivity for the first time. */
     public static final String FIRST_CTA_START_TIMESTAMP = "Chrome.FirstCtaStart.Timestamp";
 
-    public static final String FIRST_RUN_FLOW_SIGNIN_SETUP = "first_run_signin_setup";
     // Needed by ChromeBackupAgent
     public static final String FIRST_RUN_LIGHTWEIGHT_FLOW_COMPLETE = "lightweight_first_run_flow";
     public static final String FIRST_RUN_SKIP_WELCOME_PAGE = "skip_welcome_page";
@@ -435,34 +335,16 @@ public final class ChromePreferenceKeys {
      */
     public static final String FIRST_RUN_RESUME_PAGE = "Chrome.FirstRun.ResumePage";
 
+    /**
+     * The key of the Safety promo carousel card the user was on, used together with {@link
+     * #FIRST_RUN_RESUME_PAGE} to resume the carousel on that card.
+     */
+    public static final String FIRST_RUN_RESUME_SAFETY_PROMO_ITEM_KEY =
+            "Chrome.FirstRun.ResumeSafetyPromoItemKey";
+
     /** See CachedFeatureFlags.getLastCachedMinimalBrowserFlagsTimeMillis(). */
     public static final String FLAGS_LAST_CACHED_MINIMAL_BROWSER_FLAGS_TIME_MILLIS =
             "Chrome.Flags.LastCachedMinimalBrowserFlagsTimeMillis";
-
-    /** Whether the precise location setting is enabled for Glic */
-    public static final String GLIC_PRECISE_LOCATION_SETTING_ENABLED =
-            "Chrome.Glic.PreciseLocationSettingEnabled";
-
-    /** Whether the microphone setting is enabled for Glic */
-    public static final String GLIC_MICROPHONE_SETTING_ENABLED =
-            "Chrome.Glic.MicrophoneSettingEnabled";
-
-    /** Whether the share current tab default access is enabled for Glic */
-    public static final String GLIC_SHARE_CURRENT_TAB_DEFAULT_ACCESS_ENABLED =
-            "Chrome.Glic.ShareCurrentTabDefaultAccessEnabled";
-
-    /** Whether the auto-browse setting is enabled for Glic */
-    public static final String GLIC_AUTO_BROWSE_SETTING_ENABLED =
-            "Chrome.Glic.AutoBrowseSettingEnabled";
-
-    /** Whether the Glic button should be shown. */
-    public static final String GLIC_PROMO_ACCEPTED = "Chrome.Glic.PromoAccepted";
-
-    public static final String HISTORY_SHOW_HISTORY_INFO = "history_home_show_info";
-
-    /** Whether the app-specific history info text was already seen by users. */
-    public static final String HISTORY_APP_SPECIFIC_INFO_SEEN =
-            "Chrome.History.AppSpecificInfoSeen";
 
     /** Keys used to save settings related to homepage. */
     public static final String DEPRECATED_HOMEPAGE_CUSTOM_URI = "homepage_custom_uri";
@@ -497,27 +379,9 @@ public final class ChromePreferenceKeys {
     public static final String HOMEPAGE_SELECTION_POLICY_STATE =
             "Chrome.Policy.HomepageSelectionPolicyState";
 
-    /** Used for get image descriptions feature, track "Just once"/"Don't ask again" choice. */
-    public static final String IMAGE_DESCRIPTIONS_JUST_ONCE_COUNT =
-            "Chrome.ImageDescriptions.JustOnceCount";
-
-    public static final String IMAGE_DESCRIPTIONS_DONT_ASK_AGAIN =
-            "Chrome.ImageDescriptions.DontAskAgain";
-
     // DYNAMIC_SHORTCUTS_ADDED used to only track the incognito launcher shortcut, thus the
     // "incognito-" prefix. The string should NOT be changed without some sort of migration.
     public static final String DYNAMIC_SHORTCUTS_ADDED = "incognito-shortcut-added";
-
-    /** Indicates how many times the Incognito re-auth promo card was shown in the tab switcher. */
-    public static final String INCOGNITO_REAUTH_PROMO_SHOW_COUNT =
-            "Chrome.IncognitoReauth.PromoShowCount";
-
-    /**
-     * Indicates whether the re-auth promo card is enabled. This gets disabled if either the re-auth
-     * feature is disabled or the INCONGITO_REAUTH_PROMO_SHOW_COUNT exceeds the limit.
-     */
-    public static final String INCOGNITO_REAUTH_PROMO_CARD_ENABLED =
-            "Chrome.IncognitoReauth.PromoCardEnabled";
 
     /** Timestamp when the user last declined an in-app update download. */
     public static final String IN_APP_UPDATE_DISCOVERY_BACKOFF_TIMESTAMP =
@@ -583,6 +447,10 @@ public final class ChromePreferenceKeys {
     public static final String LOCALE_MANAGER_WAS_IN_SPECIAL_LOCALE =
             "LocaleManager_WAS_IN_SPECIAL_LOCALE";
 
+    /**
+     * App-wide: IDs of active WebRTC media capture notifications (derived from globally unique tab
+     * IDs), used to cancel stale system-tray notifications across all profiles after a crash.
+     */
     public static final String MEDIA_WEBRTC_NOTIFICATION_IDS = "WebRTCNotificationIds";
 
     public static final String METRICS_MAIN_INTENT_LAUNCH_COUNT = "MainIntent.LaunchCount";
@@ -613,8 +481,6 @@ public final class ChromePreferenceKeys {
     public static final String NTP_LOCATION_POLICY_ENABLED =
             "Chrome.PolicyUrlOverrides.NewTabPageLocation";
 
-    public static final String NTP_SNIPPETS_IS_SCHEDULED = "ntp_snippets.is_scheduled";
-
     // Name of an application preference variable used to track whether or not the in-progress
     // notification is being shown. This is an alternative to
     // NotificationManager.getActiveNotifications, which isn't available prior to API level 23.
@@ -625,54 +491,9 @@ public final class ChromePreferenceKeys {
     public static final String OFFLINE_AUTO_FETCH_USER_CANCEL_ACTION_IN_PROGRESS =
             "offline_auto_fetch_user_cancel_action_in_progress";
 
-    /** Key to cache whether offline indicator v2 (persistent offline indicator) is enabled. */
-    public static final String OFFLINE_INDICATOR_V2_ENABLED = "offline_indicator_v2_enabled";
-
     /** The wall time of when the offline indicator was shown in milliseconds. */
     public static final String OFFLINE_INDICATOR_V2_WALL_TIME_SHOWN_MS =
             "Chrome.OfflineIndicatorV2.WallTimeShownMs";
-
-    /**
-     * Used to divide the duration that the offline indicator is shown between when Chrome is in the
-     * foreground and the background.
-     */
-    public static final String OFFLINE_INDICATOR_V2_LAST_UPDATE_WALL_TIME_MS =
-            "Chrome.OfflineIndicatorV2.LastUpdateWallTimeMs";
-
-    public static final String OFFLINE_INDICATOR_V2_TIME_IN_FOREGROUND_MS =
-            "Chrome.OfflineIndicatorV2.TimeInForegroundMs";
-    public static final String OFFLINE_INDICATOR_V2_TIME_IN_BACKGROUND_MS =
-            "Chrome.OfflineIndicatorV2.TimeInBackgroundMs";
-    public static final String OFFLINE_INDICATOR_V2_FIRST_TIME_IN_FOREGROUND_MS =
-            "Chrome.OfflineIndicatorV2.FirstTimeInForegroundMs";
-    public static final String OFFLINE_INDICATOR_V2_NUM_TIMES_BACKGROUNDED =
-            "Chrome.OfflineIndicatorV2.NumTimesBackgrounded";
-
-    /**
-     * Keys used to store data for the OfflineMeasurementsBackgroundTask. The background task has
-     * been removed, and these keys are just used to clear any persisted data.
-     */
-    public static final String OFFLINE_MEASUREMENTS_CURRENT_TASK_MEASUREMENT_INTERVAL_IN_MINUTES =
-            "Chrome.OfflineMeasurements.CurrentTaskMeasurementIntervalInMinutes";
-
-    public static final String OFFLINE_MEASUREMENTS_LAST_CHECK_MILLIS =
-            "Chrome.OfflineMeasurements.LastCheckMillis";
-    public static final String OFFLINE_MEASUREMENTS_USER_AGENT_STRING =
-            "Chrome.OfflineMeasurements.UserAgentString";
-    public static final String OFFLINE_MEASUREMENTS_HTTP_PROBE_URL =
-            "Chrome.OfflineMeasurements.HttpProbeUrl";
-    public static final String OFFLINE_MEASUREMENTS_HTTP_PROBE_TIMEOUT_MS =
-            "Chrome.OfflineMeasurements.HttpProbeTimeoutMs";
-    public static final String OFFLINE_MEASUREMENTS_HTTP_PROBE_METHOD =
-            "Chrome.OfflineMeasurements.HttpProbeMethod";
-
-    /**
-     * Serialized SystemStateList of aggregated SystemStates collected from the
-     * OfflineMeasurementsBackgroundTask. When possible, these values will be recorded to UMA and
-     * UKM then cleared.
-     */
-    public static final String OFFLINE_MEASUREMENTS_SYSTEM_STATE_LIST =
-            "Chrome.OfflineMeasurements.SystemStateList";
 
     /**
      * Prefix of the preferences to persist pushed notifications when native is not initialized.
@@ -684,20 +505,6 @@ public final class ChromePreferenceKeys {
 
     /** The accounts Password Protection should protect. */
     public static final String PASSWORD_PROTECTION_ACCOUNTS = "Chrome.PasswordProtection.Accounts";
-
-    /** The shared preference for the 'save card to device' checkbox status. */
-    public static final String PAYMENTS_CHECK_SAVE_CARD_TO_DEVICE = "check_save_card_to_device";
-
-    /** Prefix of the preferences to persist use count of the payment instruments. */
-    public static final KeyPrefix PAYMENTS_PAYMENT_INSTRUMENT_USE_COUNT =
-            new KeyPrefix("payment_instrument_use_count_*");
-
-    /** Prefix of the preferences to persist last use date of the payment instruments. */
-    public static final KeyPrefix PAYMENTS_PAYMENT_INSTRUMENT_USE_DATE =
-            new KeyPrefix("payment_instrument_use_date_*");
-
-    /** Preference to indicate whether payment request has been completed successfully once. */
-    public static final String PAYMENTS_PAYMENT_COMPLETE_ONCE = "payment_complete_once";
 
     /** Represents the current authoritative store type for a given window. */
     public static final KeyPrefix TAB_PERSISTENCE_CURRENT_AUTHORITATIVE_STORE =
@@ -743,61 +550,10 @@ public final class ChromePreferenceKeys {
      * The number at the end should be consistent with {@link
      * org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType}
      */
-    public static final KeyPrefix HOME_MODULES_FRESHNESS_COUNT =
-            new KeyPrefix("Chrome.HomeModules.FreshnessCount.*");
-
-    /**
-     * The timestamp of the last time when a freshness store was logged for the module type. The
-     * number at the end should be consistent with {@link
-     * org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType}
-     */
-    public static final KeyPrefix HOME_MODULES_FRESHNESS_TIMESTAMP_MS =
-            new KeyPrefix("Chrome.HomeModules.FreshnessScoreTimeStamp.*");
-
-    /**
-     * The number at the end should be consistent with {@link
-     * org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType}
-     */
     public static final KeyPrefix HOME_MODULES_IMPRESSION_COUNT_BEFORE_INTERACTION =
             new KeyPrefix("Chrome.HomeModules.ImpressionCountBeforeInteraction.*");
 
     public static final String POLICY_USER_FEEDBACK_ALLOWED = "Chrome.Policy.UserFeedbackAllowed";
-
-    /**
-     * Save the timestamp of the last time that we record metrics on whether user enables the price
-     * tracking annotations.
-     */
-    public static final String PRICE_TRACKING_ANNOTATIONS_ENABLED_METRICS_TIMESTAMP =
-            "Chrome.PriceTracking.AnnotationsEnabledMetricsTimestamp";
-
-    /**
-     * Save the serialized timestamps of the previously shown chrome-managed price drop
-     * notifications.
-     */
-    public static final String PRICE_TRACKING_CHROME_MANAGED_NOTIFICATIONS_TIMESTAMPS =
-            "Chrome.PriceTracking.ChromeManagedNotificationsTimestamps";
-
-    /** Save the tab IDs of tabs that might have price drops now. */
-    public static final String PRICE_TRACKING_IDS_FOR_TABS_WITH_PRICE_DROP =
-            "Chrome.PriceTracking.IDsForTabsWithPriceDrop";
-
-    /** Whether the PriceWelcomeMessageCard is enabled. */
-    public static final String PRICE_TRACKING_PRICE_WELCOME_MESSAGE_CARD =
-            "Chrome.PriceTracking.PriceWelcome";
-
-    /** Indicates how many times the PriceWelcomeMessageCard has shown in the tab switcher. */
-    public static final String PRICE_TRACKING_PRICE_WELCOME_MESSAGE_CARD_SHOW_COUNT =
-            "Chrome.PriceTracking.PriceWelcomeShowCount";
-
-    /** Whether users turn on the feature track prices on tabs. */
-    public static final String PRICE_TRACKING_TRACK_PRICES_ON_TABS =
-            "Chrome.PriceTracking.TrackPricesOnTabs";
-
-    /**
-     * Save the serialized timestamps of the previously shown user-managed price drop notifications.
-     */
-    public static final String PRICE_TRACKING_USER_MANAGED_NOTIFICATIONS_TIMESTAMPS =
-            "Chrome.PriceTracking.UserManagedNotificationsTimestamps";
 
     /** Is this client in a metrics reporting group. */
     public static final String PRIVACY_IN_SAMPLE_FOR_METRICS = "in_metrics_sample";
@@ -827,62 +583,10 @@ public final class ChromePreferenceKeys {
     public static final String PROFILES_LAST_USED_PROFILE_BASE_NAME =
             "Chrome.Profiles.LastUsedProfileBaseName";
 
-    /**
-     * Key prefix for base promo component. Used in {@link
-     * org.chromium.components.browser_ui.widget.promo.PromoCardCoordinator} to store related state
-     * or statistics.
-     */
-    public static final KeyPrefix PROMO_IS_DISMISSED =
-            new KeyPrefix("Chrome.PromoCard.IsDismissed.*");
-
-    public static final KeyPrefix PROMO_TIMES_SEEN = new KeyPrefix("Chrome.PromoCard.TimesSeen.*");
-
-    /**
-     * Whether the promotions were skipped on first invocation.
-     * Default value is false.
-     */
+    /** Whether the promotions were skipped on first invocation. Default value is false. */
     public static final String PROMOS_SKIPPED_ON_FIRST_START = "promos_skipped_on_first_start";
 
-    /**
-     * Key for the PWA Restore feature. Used to indicate to the promo code that the PWA Restore
-     * backend has determined that apps are available for restoring (boolean flag).
-     */
-    public static final String PWA_RESTORE_APPS_AVAILABLE = "Chrome.PwaRestore.AppsAvailable";
-
-    /**
-     * Key for the PWA Restore feature. Used in {@link
-     * org.chromium.chrome.browser.webapps.PwaRestorePromoUtils} to figure out when to show the
-     * promo.
-     */
-    public static final String PWA_RESTORE_PROMO_STAGE = "Chrome.PwaRestore.PromoStage";
-
-    /**
-     * The number of times the reader mode contextual page action has been shown in the current
-     * tracking window.
-     */
-    public static final String READER_MODE_ACTION_SHOW_COUNT = "Chrome.ReaderMode.ActionShowCount";
-
-    /**
-     * The timestamp of the first time the reader mode contextual page action was shown in the
-     * current tracking window.
-     */
-    public static final String READER_MODE_ACTION_FIRST_SHOWN_TIMESTAMP =
-            "Chrome.ReaderMode.ActionFirstShownTimestamp";
-
-    /**
-     * The number of times the reader mode contextual page action has been temporarily suppressed.
-     * Only causes permanent suppression when ReaderModeCpaReentry is disabled.
-     */
-    public static final String READER_MODE_ACTION_SUPPRESSION_COUNT =
-            "Chrome.ReaderMode.ActionSuppressionCount";
-
-    /** The timestamp until which the reader mode contextual page action should be suppressed. */
-    public static final String READER_MODE_ACTION_SUPPRESSION_END_TIMESTAMP =
-            "Chrome.ReaderMode.ActionSuppressionEndTimestamp";
-
     public static final String IS_MVT_VISIBLE = "Chrome.NtpCustomization.IsMvtVisible";
-
-    public static final String IS_LAST_VISITED_TAB_SRP = "Chrome.StartSurface.IsLastVisitedTabSRP";
 
     public static final String RLZ_NOTIFIED = "rlz_first_search_notified";
 
@@ -939,9 +643,6 @@ public final class ChromePreferenceKeys {
     public static final String SEARCH_WIDGET_IS_AI_MODE_AVAILABLE =
             "Chrome.Widget.IsAiModeAvailable";
 
-    // Segmentation platform related prefs.
-    public static final String SEGMENTATION_FEED_ACTIVE_USER = "Chrome.Segmentation.FeedActiveUser";
-
     /**
      * Key prefix for boolean preferences indicating whether a specific Setup List item has been
      * completed by the user. The ModuleType integer is appended to this prefix to form the unique
@@ -961,36 +662,11 @@ public final class ChromePreferenceKeys {
     public static final String SETTINGS_DEVELOPER_TRACING_CATEGORIES = "tracing_categories";
     public static final String SETTINGS_DEVELOPER_TRACING_MODE = "tracing_mode";
 
-    public static final String SETTINGS_PRIVACY_OTHER_FORMS_OF_HISTORY_DIALOG_SHOWN =
-            "org.chromium.chrome.browser.settings.privacy."
-                    + "PREF_OTHER_FORMS_OF_HISTORY_DIALOG_SHOWN";
-
-    /** Stores the timestamp of the last performed Safety check. */
-    public static final String SETTINGS_SAFETY_CHECK_LAST_RUN_TIMESTAMP =
-            "Chrome.SafetyCheck.LastRunTimestamp";
-
     public static final String SETTINGS_WEBSITE_FAILED_BUILD_VERSION =
             "ManagedSpace.FailedBuildVersion";
 
-    public static final String SETTINGS_RECENT_SEARCH_ENTRIES =
-            "Chrome.Settings.RecentSearchEntries";
-
-    public static final String SHARING_LAST_SHARED_COMPONENT_NAME =
-            "Chrome.Sharing.LastSharedComponentName";
-
     /** Stores whether opened tabs can be shared with OS. */
     public static final String SHARING_TABS_WITH_OS = "Chrome.Tab.ShareTabsWithOs";
-
-    public static final String SIGNIN_ACCOUNTS_CHANGED = "prefs_sync_accounts_changed";
-
-    /** Holds the new account's name if the currently signed in account has been renamed. */
-    public static final String SIGNIN_ACCOUNT_RENAMED = "prefs_sync_account_renamed";
-
-    /**
-     * Holds the last read index of all the account changed events of the current signed in account.
-     */
-    public static final String SIGNIN_ACCOUNT_RENAME_EVENT_INDEX =
-            "prefs_sync_account_rename_event_index";
 
     public static final String SIGNIN_PROMO_LAST_SHOWN_ACCOUNT_NAMES =
             "signin_promo_last_shown_account_names";
@@ -1040,14 +716,6 @@ public final class ChromePreferenceKeys {
     public static final String SIGNIN_LEGACY_PRIMARY_ACCOUNT_EMAIL = "google.services.username";
 
     public static final String SNAPSHOT_DATABASE_REMOVED = "snapshot_database_removed";
-
-    // sWAA (Supplemental Web and App Activity) user setting.
-    public static final String SWAA_TIMESTAMP = "Chrome.Swaa.Timestamp";
-    public static final String SWAA_STATUS = "Chrome.Swaa.Status";
-
-    // The UI used to be an infobar in the past.
-    public static final String SYNC_ERROR_MESSAGE_SHOWN_AT_TIME =
-            "sync_error_infobar_shown_shown_at_time";
 
     public static final String TABBED_ACTIVITY_LAST_BACKGROUNDED_TIME_MS_PREF =
             "ChromeTabbedActivity.BackgroundTimeMs";
@@ -1109,7 +777,9 @@ public final class ChromePreferenceKeys {
     // If the toolbar should be shown on top.
     public static final String TOOLBAR_TOP_ANCHORED = "Chrome.Toolbar.TopAnchored";
 
-    public static final String TOS_ACKED_ACCOUNTS = "ToS acknowledged accounts";
+    /** Whether the unused most visited tiles cache directory was deleted. */
+    public static final String TOP_SITES_CACHE_REMOVED =
+            "Chrome.MostVisitedTiles.TopSitesCacheRemoved";
 
     public static final String TWA_DISCLOSURE_ACCEPTED_PACKAGES =
             "trusted_web_activity_disclosure_accepted_packages";
@@ -1157,9 +827,6 @@ public final class ChromePreferenceKeys {
     /** Key for deferred recording of list of uninstalled WebAPK packages. */
     public static final String WEBAPK_UNINSTALLED_PACKAGES = "webapk_uninstalled_packages";
 
-    public static final String WEB_SIGNIN_ACCOUNT_PICKER_ACTIVE_DISMISSAL_COUNT =
-            "Chrome.AccountPickerBottomSheet.ConsecutiveActiveDismissalCount";
-
     /**
      * Key used to track the names of client packages that requested the Window Controls Overlay
      * windowing mode and had the user enable it.
@@ -1180,13 +847,12 @@ public final class ChromePreferenceKeys {
     @CheckDiscard("Validation is performed in tests and in debug builds.")
     static List<String> getKeysInUse() {
         return Arrays.asList(
-                ADAPTIVE_TOOLBAR_CUSTOMIZATION_ENABLED,
-                ADAPTIVE_TOOLBAR_CUSTOMIZATION_SETTINGS,
-                AI_ASSISTANT_ANALYZE_ATTACHMENT_AVAILABILITY,
-                AI_ASSISTANT_AVAILABILITY_CHECK_TIMESTAMP_MS,
-                AI_ASSISTANT_WEB_SUMMARIZATION_AVAILABILITY,
-                AUTOFILL_ASSISTANT_FIRST_TIME_LITE_SCRIPT_USER,
-                AUTOFILL_ASSISTANT_PROACTIVE_HELP_ENABLED,
+                ACTOR_NOTIFICATION_OPT_IN_MESSAGE_IMPRESSION_COUNT,
+                ACTOR_NOTIFICATION_OPT_IN_MESSAGE_LAST_SHOWN_TIME_MS,
+                // Migrated 12/2026 to prefs::kAdaptiveToolbarCustomizationEnabled.
+                "Chrome.AdaptiveToolbarCustomization.Enabled",
+                // Migrated 12/2026 to prefs::kAdaptiveToolbarCustomizationSetting.
+                "Chrome.AdaptiveToolbarCustomization.Settings",
                 AUTOFILL_THIRD_PARTY_MODE_STATE,
                 AUXILIARY_SEARCH_CONSUMER_SCHEMA_FOUND,
                 AUXILIARY_SEARCH_IS_SCHEMA_SET,
@@ -1196,21 +862,34 @@ public final class ChromePreferenceKeys {
                 APPLICATION_OVERRIDE_LANGUAGE,
                 BACKGROUND_TAB_POOL_LAST_PROFILE_TOKEN,
                 BLUETOOTH_NOTIFICATION_IDS,
-                BOOKMARKS_SORT_ORDER,
-                BOOKMARKS_VISUALS_PREF,
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarkBarDeviceVisibilityState.
+                "Chrome.BookmarkBar.BookmarkBarVisibilityState",
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarkBarDeviceShowBookmarkBar.
+                "Chrome.BookmarkBar.ShowBookmarkBar",
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarksRowSortOrder.
+                "Chrome.Bookmarks.BookmarkRowSortOrder",
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarksRowDisplay.
+                "Chrome.Bookmarks.BookmarkRowDisplay",
                 BOTTOM_BAR_DEFAULT_PIN_STATE,
                 BOTTOM_BAR_ENABLED,
-                BOTTOM_BAR_GLIC_BUTTON_ENABLED,
+                // Migrated 12/2026 to prefs::kBottomBarGlicButtonEnabled.
+                "Chrome.BottomBar.GlicButtonEnabled",
                 CLIPBOARD_SHARED_URI,
                 CLIPBOARD_SHARED_URI_TIMESTAMP,
                 CLOUD_MANAGEMENT_CLIENT_ID,
                 CLOUD_MANAGEMENT_DM_TOKEN,
-                COMMERCE_SUBSCRIPTIONS_CHROME_MANAGED_TIMESTAMP,
-                CONTEXT_MENU_SEARCH_TAB_WITH_GOOGLE_LENS_CLICKED,
-                CROSS_DEVICE_IMPORTED_BOTTOM_OMNIBOX,
-                CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS,
-                CROSS_DEVICE_IMPORTED_ALL_SETTINGS,
+                // Migrated 12/2026 to prefs::kCommerceSubscriptionsChromeManagedTimestamp.
+                "Chrome.CommerceSubscriptions.ChromeManagedTimestamp",
+                // Migrated 12/2026 to prefs::kContextMenuSearchTabWithGoogleLensClicked.
+                "Chrome.ContextMenu.SearchTabWithGoogleLensClicked",
+                // Migrated 12/2026 to prefs::kCrossDeviceImportFinishedNonNtpSettings.
+                "Chrome.CrossDeviceImport.FinishedBottomOmnibox",
+                // Migrated 12/2026 to prefs::kCrossDeviceImportFinishedNonNtpSettings.
+                "Chrome.CrossDeviceImport.FinishedNonNtpSettings",
+                // Migrated 12/2026 to prefs::kCrossDeviceImportFinishedAllSettings.
+                "Chrome.CrossDeviceImport.FinishedAllSettings",
                 NTP_CUSTOMIZATION_BACKGROUND_ENABLED,
+                NTP_CUSTOMIZATION_POLICY_THEME_COLOR,
                 NTP_CUSTOMIZATION_BACKGROUND_TYPE,
                 NTP_CUSTOMIZATION_THEME_COLOR_ID,
                 NTP_CUSTOMIZATION_BACKGROUND_COLOR,
@@ -1221,16 +900,21 @@ public final class ChromePreferenceKeys {
                 NTP_BACKGROUND_IMAGE_LANDSCAPE_INFO,
                 NTP_CUSTOMIZATION_BACKGROUND_INFO,
                 NTP_CUSTOMIZATION_CHROME_COLOR_DAILY_REFRESH_ENABLED,
-                NTP_CUSTOMIZATION_THEME_TIP_BOTTOM_SHEET_SHOWN_TIMESTAMP_MS,
+                NTP_CUSTOMIZATION_SKIP_OS_THEME_COLOR,
+                // Migrated 12/2026 to
+                // ntp_prefs::kNtpCustomizationThemeTipBottomSheetShownTimestamp.
+                "Chrome.NtpCustomization.ThemeTipBottomSheetShownTimestampMs",
                 NTP_CUSTOMIZATION_BACKGROUND_IMAGE_FILE_PATH,
-                NTP_CUSTOMIZATION_THEME_IS_SNACKBAR_SHOWN,
+                // Migrated 12/2026 to ntp_prefs::kNtpCustomizationThemeSnackbarShown.
+                "Chrome.NtpCustomization.ThemeIsSnackbarShown",
                 NTP_CUSTOMIZATION_LAST_APPLY_THEME_TIMESTAMP_MS,
                 NTP_CUSTOMIZATION_LAST_DAILY_REFRESH_TIMESTAMP,
                 NTP_CUSTOMIZATION_PRIMARY_COLOR_FOR_DAILY_REFRESH,
                 NTP_BACKGROUND_IMAGE_PORTRAIT_INFO_FOR_DAILY_REFRESH,
                 NTP_BACKGROUND_IMAGE_LANDSCAPE_INFO_FOR_DAILY_REFRESH,
                 NTP_CUSTOMIZATION_BACKGROUND_INFO_FOR_DAILY_REFRESH,
-                NTP_MVT_AI_MODE_TILE_INDEX,
+                // Migrated 12/2026 to ntp_prefs::kNtpMvtAiModeTileIndex.
+                "Chrome.NtpAurora.AiModeTileIndex",
                 CUSTOM_TABS_ALWAYS_OPEN_IN_BROWSER,
                 CUSTOM_TABS_LAST_CLIENT_PACKAGE,
                 CUSTOM_TABS_LAST_CLOSE_TAB_INTERACTION,
@@ -1238,55 +922,55 @@ public final class ChromePreferenceKeys {
                 CUSTOM_TABS_LAST_REFERRER,
                 CUSTOM_TABS_LAST_TASK_ID,
                 CUSTOM_TABS_MISMATCH_NOTICE_SUPPRESSION_PERIOD_START,
-                DEFAULT_BROWSER_PROMO_LAST_DEFAULT_STATE,
                 DEFAULT_BROWSER_PROMO_LAST_SESSION_COUNT,
                 DEFAULT_BROWSER_PROMO_LAST_PROMO_TIME,
-                DEFAULT_BROWSER_PROMO_PROMOED_BY_SYSTEM_SETTINGS,
                 DEFAULT_BROWSER_PROMO_DEEP_LINK_COMPARE_OUTCOME_SOURCE,
                 DEFAULT_BROWSER_PROMO_PROMOED_COUNT,
                 DEFAULT_BROWSER_PROMO_SESSION_COUNT,
-                DEFAULT_ENABLED_DESKTOP_SITE_GLOBAL_SETTING,
+                // Migrated 12/2026 to prefs::kDesktopSiteGlobalSettingDefaultEnabled.
+                "Chrome.RequestDesktopSiteGlobalSetting.DefaultEnabled",
                 DEPRECATED_HOMEPAGE_LOCATION_POLICY,
                 DEPRECATED_HOMEPAGE_PARTNER_CUSTOMIZED_DEFAULT_URI,
                 DEVICE_LOCK_SHOW_ALERT_IF_REMOVED,
-                DOWNLOAD_INTERSTITIAL_DOWNLOAD_PENDING_REMOVAL,
+                DEVICE_LOCK_PAGE_HAS_BEEN_PASSED,
                 DSE_NEW_TAB_URL,
                 HOME_MODULES_IMPRESSION_COUNT_BEFORE_INTERACTION.pattern(),
                 EDUCATIONAL_TIP_LAST_DEFAULT_BROWSER_PROMO_TIMESTAMP,
                 EXPLORE_OFFLINE_CONTENT_AVAILABILITY_STATUS,
                 EXTENSIONS_CHROME_PAGE_URL_OVERRIDE_ENABLED.pattern(),
-                FEED_PREVIOUS_WIDESCREEN_STATE,
+                // Migrated 12/2026 to prefs::kFeedPreviousWidescreenState.
+                "Chrome.Feed.PreviousWidescreenState",
                 FIRST_RUN_RESUME_PAGE,
+                FIRST_RUN_RESUME_SAFETY_PROMO_ITEM_KEY,
                 FIRST_RUN_SKIPPED_BY_POLICY,
                 FIRST_CTA_START_TIMESTAMP,
                 FLAGS_LAST_CACHED_MINIMAL_BROWSER_FLAGS_TIME_MILLIS,
-                GLIC_PRECISE_LOCATION_SETTING_ENABLED,
-                GLIC_MICROPHONE_SETTING_ENABLED,
-                GLIC_SHARE_CURRENT_TAB_DEFAULT_ACCESS_ENABLED,
-                GLIC_AUTO_BROWSE_SETTING_ENABLED,
-                GLIC_PROMO_ACCEPTED,
-                HISTORY_APP_SPECIFIC_INFO_SEEN,
+                // Migrated 12/2026 to prefs::kGlicPromoAccepted.
+                "Chrome.Glic.PromoAccepted",
+                // Migrated 12/2026 to prefs::kHistoryAppSpecificInfoSeen.
+                "Chrome.History.AppSpecificInfoSeen",
                 HOME_MODULE_CARDS_ENABLED,
                 HOME_MODULES_MODULE_TYPE.pattern(),
                 NTP_CUSTOMIZATION_SYNC_HISTORY_DATA.pattern(),
-                HOME_MODULES_FRESHNESS_COUNT.pattern(),
-                HOME_MODULES_FRESHNESS_TIMESTAMP_MS.pattern(),
                 HOMEPAGE_CUSTOM_GURL,
                 HOMEPAGE_LOCATION_POLICY_GURL,
                 HOMEPAGE_USE_CHROME_NTP,
                 HOMEPAGE_PARTNER_CUSTOMIZED_DEFAULT_GURL,
                 HOMEPAGE_SELECTION_POLICY_STATE,
-                IMAGE_DESCRIPTIONS_JUST_ONCE_COUNT,
-                IMAGE_DESCRIPTIONS_DONT_ASK_AGAIN,
-                INCOGNITO_REAUTH_PROMO_CARD_ENABLED,
-                INCOGNITO_REAUTH_PROMO_SHOW_COUNT,
+                // Migrated 12/2026 to prefs::kImageDescriptionsJustOnceCount.
+                "Chrome.ImageDescriptions.JustOnceCount",
+                // Migrated 12/2026 to prefs::kImageDescriptionsDontAskAgain.
+                "Chrome.ImageDescriptions.DontAskAgain",
+                // Migrated 12/2026 to prefs::kIncognitoReauthPromoCardEnabled.
+                "Chrome.IncognitoReauth.PromoCardEnabled",
+                // Migrated 12/2026 to prefs::kIncognitoReauthPromoShowCount.
+                "Chrome.IncognitoReauth.PromoShowCount",
                 IN_APP_UPDATE_DISCOVERY_BACKOFF_TIMESTAMP,
                 IN_APP_UPDATE_DOWNLOADED,
                 IN_APP_UPDATE_FAILURE_BACKOFF_TIMESTAMP,
                 IN_APP_UPDATE_RESTART_BACKOFF_TIMESTAMP,
                 IN_APP_UPDATE_RESTART_TASK_SCHEDULED,
                 IS_CHROME_DEFAULT_SEARCH_ENGINE_GOOGLE,
-                IS_LAST_VISITED_TAB_SRP,
                 IS_DSE_GOOGLE,
                 IS_MVT_VISIBLE,
                 LAST_SESSION_BROWSER_EXIT_REASON,
@@ -1297,44 +981,38 @@ public final class ChromePreferenceKeys {
                 NOTIFICATION_PERMISSION_REQUEST_COUNT,
                 NTP_LOCATION_POLICY_ENABLED,
                 OFFLINE_INDICATOR_V2_WALL_TIME_SHOWN_MS,
-                OFFLINE_INDICATOR_V2_LAST_UPDATE_WALL_TIME_MS,
-                OFFLINE_INDICATOR_V2_TIME_IN_FOREGROUND_MS,
-                OFFLINE_INDICATOR_V2_TIME_IN_BACKGROUND_MS,
-                OFFLINE_INDICATOR_V2_FIRST_TIME_IN_FOREGROUND_MS,
-                OFFLINE_INDICATOR_V2_NUM_TIMES_BACKGROUNDED,
-                OFFLINE_MEASUREMENTS_CURRENT_TASK_MEASUREMENT_INTERVAL_IN_MINUTES,
-                OFFLINE_MEASUREMENTS_HTTP_PROBE_METHOD,
-                OFFLINE_MEASUREMENTS_HTTP_PROBE_TIMEOUT_MS,
-                OFFLINE_MEASUREMENTS_HTTP_PROBE_URL,
-                OFFLINE_MEASUREMENTS_LAST_CHECK_MILLIS,
-                OFFLINE_MEASUREMENTS_SYSTEM_STATE_LIST,
-                OFFLINE_MEASUREMENTS_USER_AGENT_STRING,
                 OPTIMIZATION_GUIDE_PUSH_NOTIFICATION_CACHE.pattern(),
                 OS_ADVANCED_PROTECTION_SETTING,
                 OS_ADVANCED_PROTECTION_SETTING_UPDATED_TIME,
                 PASSWORD_PROTECTION_ACCOUNTS,
                 PERSISTENT_OFFLINE_CONTENT_AVAILABILITY_STATUS,
                 POLICY_USER_FEEDBACK_ALLOWED,
-                PRICE_TRACKING_ANNOTATIONS_ENABLED_METRICS_TIMESTAMP,
-                PRICE_TRACKING_CHROME_MANAGED_NOTIFICATIONS_TIMESTAMPS,
-                PRICE_TRACKING_IDS_FOR_TABS_WITH_PRICE_DROP,
-                PRICE_TRACKING_PRICE_WELCOME_MESSAGE_CARD,
-                PRICE_TRACKING_PRICE_WELCOME_MESSAGE_CARD_SHOW_COUNT,
-                PRICE_TRACKING_TRACK_PRICES_ON_TABS,
-                PRICE_TRACKING_USER_MANAGED_NOTIFICATIONS_TIMESTAMPS,
+                // Migrated 12/2026 to
+                // commerce::kPriceTrackingAnnotationsEnabledMetricsTimestamp.
+                "Chrome.PriceTracking.AnnotationsEnabledMetricsTimestamp",
+                // Migrated 12/2026 to prefs::kPriceTrackingChromeManagedNotificationsTimestamps.
+                "Chrome.PriceTracking.ChromeManagedNotificationsTimestamps",
+                // Migrated 12/2026 to prefs::kPriceTrackingPriceWelcomeMessageCardEnabled.
+                "Chrome.PriceTracking.PriceWelcome",
+                // Migrated 12/2026 to prefs::kPriceTrackingPriceWelcomeMessageCardShowCount.
+                "Chrome.PriceTracking.PriceWelcomeShowCount",
+                // Migrated 12/2026 to prefs::kPriceTrackingTrackPricesOnTabs.
+                "Chrome.PriceTracking.TrackPricesOnTabs",
+                // Migrated 12/2026 to prefs::kPriceTrackingUserManagedNotificationsTimestamps.
+                "Chrome.PriceTracking.UserManagedNotificationsTimestamps",
                 PRIVACY_IN_SAMPLE_FOR_CRASHES,
                 PRIVACY_METRICS_REPORTING_PERMITTED_BY_USER,
                 PRIVACY_METRICS_REPORTING_PERMITTED_BY_POLICY,
                 PRIVACY_SHOULD_USE_METRICS_CHOICE_RESTRUCTURE,
                 PROFILES_LAST_USED_PROFILE_BASE_NAME,
-                PROMO_IS_DISMISSED.pattern(),
-                PROMO_TIMES_SEEN.pattern(),
-                PWA_RESTORE_APPS_AVAILABLE,
-                PWA_RESTORE_PROMO_STAGE,
-                READER_MODE_ACTION_FIRST_SHOWN_TIMESTAMP,
-                READER_MODE_ACTION_SHOW_COUNT,
-                READER_MODE_ACTION_SUPPRESSION_COUNT,
-                READER_MODE_ACTION_SUPPRESSION_END_TIMESTAMP,
+                // Migrated 12/2026 to prefs::kReaderModeActionFirstShownTimestamp.
+                "Chrome.ReaderMode.ActionFirstShownTimestamp",
+                // Migrated 12/2026 to prefs::kReaderModeActionShowCount.
+                "Chrome.ReaderMode.ActionShowCount",
+                // Migrated 12/2026 to prefs::kReaderModeActionSuppressionCount.
+                "Chrome.ReaderMode.ActionSuppressionCount",
+                // Migrated 12/2026 to prefs::kReaderModeActionSuppressionEndTimestamp.
+                "Chrome.ReaderMode.ActionSuppressionEndTimestamp",
                 SEARCH_ENGINE_CHOICE_OS_CHOICE_APPLIED_TIMESTAMP,
                 SEARCH_ENGINE_CHOICE_PENDING_OS_CHOICE_DIALOG_SHOWN_ATTEMPTS,
                 SEARCH_WIDGET_ACCOUNT_EMAIL,
@@ -1344,12 +1022,14 @@ public final class ChromePreferenceKeys {
                 SEARCH_WIDGET_IS_VOICE_SEARCH_AVAILABLE,
                 SEARCH_WIDGET_SEARCH_ENGINE_SHORTNAME,
                 SEARCH_WIDGET_SEARCH_ENGINE_URL,
-                SEGMENTATION_FEED_ACTIVE_USER,
                 SERIAL_NOTIFICATION_IDS,
                 SETUP_LIST_COMPLETED_KEY_PREFIX.pattern(),
-                SETTINGS_RECENT_SEARCH_ENTRIES,
-                SETTINGS_SAFETY_CHECK_LAST_RUN_TIMESTAMP,
-                SHARING_LAST_SHARED_COMPONENT_NAME,
+                // Migrated 12/2026 to prefs::kSettingsSearchRecentEntries.
+                "Chrome.Settings.RecentSearchEntries",
+                // Migrated 12/2026 to safety_check::prefs::kSafetyCheckLastRunTimestamp.
+                "Chrome.SafetyCheck.LastRunTimestamp",
+                // Migrated 11/2026 to prefs::kSharingLastSharedComponentName.
+                "Chrome.Sharing.LastSharedComponentName",
                 SHARING_TABS_WITH_OS,
                 SHOW_HOME_BUTTON_POLICY_STATE,
                 SYNC_PROMO_SHOW_COUNT.pattern(),
@@ -1360,8 +1040,6 @@ public final class ChromePreferenceKeys {
                 SIGNIN_PROMO_NTP_FIRST_SHOWN_TIME,
                 SIGNIN_PROMO_NTP_LAST_SHOWN_TIME,
                 SYNC_PROMO_TOTAL_SHOW_COUNT,
-                SWAA_TIMESTAMP,
-                SWAA_STATUS,
                 TABBED_ACTIVITY_LAST_VISIBLE_TIME_MS,
                 TAB_DECLUTTER_ARCHIVE_DUPLICATE_TABS_ENABLED,
                 TAB_DECLUTTER_ARCHIVE_ENABLED,
@@ -1382,6 +1060,7 @@ public final class ChromePreferenceKeys {
                 TIPS_NOTIFICATIONS_OPT_IN_PROMO_SHOW_COUNT,
                 TIPS_NOTIFICATIONS_OPT_IN_PROMO_LAST_SHOWN_TIMESTAMP,
                 TOOLBAR_TOP_ANCHORED,
+                TOP_SITES_CACHE_REMOVED,
                 TWA_DISCLOSURE_SEEN_PACKAGES,
                 UMA_ON_POSTCREATE_COUNTER,
                 UMA_ON_RESUME_COUNTER,
@@ -1392,7 +1071,8 @@ public final class ChromePreferenceKeys {
                 VERTICAL_TABS_ENABLED_TIMESTAMP,
                 VERTICAL_TABS_EXPAND_ON_HOVER,
                 VERTICAL_TABS_USER_RESIZED_WIDTH_DP,
-                WEB_SIGNIN_ACCOUNT_PICKER_ACTIVE_DISMISSAL_COUNT,
+                // Migrated 12/2026 to prefs::kWebSigninAccountPickerActiveDismissalCount.
+                "Chrome.AccountPickerBottomSheet.ConsecutiveActiveDismissalCount",
                 WINDOW_CONTROLS_OVERLAY_ENABLED_PACKAGES);
     }
 
@@ -1408,17 +1088,19 @@ public final class ChromePreferenceKeys {
     static List<String> getLegacyKeysInUse() {
         return Arrays.asList(
                 APP_LOCALE,
-                AUTOFILL_ASSISTANT_ENABLED,
-                AUTOFILL_ASSISTANT_ONBOARDING_ACCEPTED,
+                BACKUP_FAILURE_COUNT,
                 BACKUP_FIRST_BACKUP_DONE,
-                BACKUP_FLOW_SIGNIN_ACCOUNT_NAME,
-                BOOKMARKS_LAST_MODIFIED_FOLDER_ID,
-                BOOKMARKS_LAST_USED_URL,
-                BOOKMARKS_LAST_USED_PARENT,
+                BACKUP_RESTORE_STATUS,
+                BACKUP_RESTORE_STATUS_RECORDED,
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarksLastUsedUrl.
+                "enhanced_bookmark_last_used_url",
+                // Migrated 12/2026 to bookmarks::prefs::kBookmarksLastUsedParentFolder.
+                "enhanced_bookmark_last_used_parent_folder",
                 CHROME_DEFAULT_BROWSER,
-                CONTENT_SUGGESTIONS_SHOWN,
-                CONTEXTUAL_SEARCH_TAP_SINCE_OPEN_QUICK_ANSWER_COUNT,
-                CONTEXTUAL_SEARCH_TAP_TRIGGERED_PROMO_COUNT,
+                // Migrated 12/2026 to ntp_prefs::kContentSuggestionsShown.
+                "content_suggestions_shown",
+                // Migrated 12/2026 to prefs::kContextualSearchTapTriggeredPromoCount.
+                "contextual_search_tap_triggered_promo_count",
                 CRASH_UPLOAD_FAILURE_BROWSER,
                 CRASH_UPLOAD_FAILURE_GPU,
                 CRASH_UPLOAD_FAILURE_OTHER,
@@ -1429,18 +1111,14 @@ public final class ChromePreferenceKeys {
                 CRASH_UPLOAD_SUCCESS_RENDERER,
                 CUSTOM_TABS_LAST_URL,
                 DEPRECATED_HOMEPAGE_CUSTOM_URI,
-                DOWNLOAD_AUTO_RESUMPTION_ATTEMPT_LEFT,
                 DOWNLOAD_FOREGROUND_SERVICE_OBSERVERS,
-                DOWNLOAD_IS_DOWNLOAD_HOME_ENABLED,
                 DOWNLOAD_NEXT_DOWNLOAD_NOTIFICATION_ID,
                 DOWNLOAD_PENDING_DOWNLOAD_NOTIFICATIONS,
-                DOWNLOAD_PENDING_OMA_DOWNLOADS,
-                DOWNLOAD_UMA_ENTRY,
                 FIRST_RUN_FLOW_COMPLETE,
-                FIRST_RUN_FLOW_SIGNIN_SETUP,
                 FIRST_RUN_LIGHTWEIGHT_FLOW_COMPLETE,
                 FIRST_RUN_SKIP_WELCOME_PAGE,
-                HISTORY_SHOW_HISTORY_INFO,
+                // Migrated 12/2026 to prefs::kHistoryHomeShowInfo.
+                "history_home_show_info",
                 HOMEPAGE_ENABLED,
                 HOMEPAGE_USE_DEFAULT_URI,
                 DYNAMIC_SHORTCUTS_ADDED,
@@ -1460,12 +1138,10 @@ public final class ChromePreferenceKeys {
                 NOTIFICATIONS_CHANNELS_VERSION,
                 NOTIFICATIONS_LAST_SHOWN_NOTIFICATION_TYPE,
                 NOTIFICATIONS_NEXT_TRIGGER,
-                NTP_SNIPPETS_IS_SCHEDULED,
                 OFFLINE_AUTO_FETCH_SHOWING_IN_PROGRESS,
                 OFFLINE_AUTO_FETCH_USER_CANCEL_ACTION_IN_PROGRESS,
-                OFFLINE_INDICATOR_V2_ENABLED,
-                PAYMENTS_CHECK_SAVE_CARD_TO_DEVICE,
-                PAYMENTS_PAYMENT_COMPLETE_ONCE,
+                // Migrated 12/2026 to payments::kPaymentsFirstTransactionCompleted.
+                "payment_complete_once",
                 PRIVACY_IN_SAMPLE_FOR_METRICS,
                 PROFILES_BOOT_TIMESTAMP,
                 PROMOS_SKIPPED_ON_FIRST_START,
@@ -1480,7 +1156,8 @@ public final class ChromePreferenceKeys {
                 SETTINGS_DEVELOPER_ENABLED,
                 SETTINGS_DEVELOPER_TRACING_CATEGORIES,
                 SETTINGS_DEVELOPER_TRACING_MODE,
-                SETTINGS_PRIVACY_OTHER_FORMS_OF_HISTORY_DIALOG_SHOWN,
+                // Migrated 12/2026 to prefs::kClearBrowsingDataOtherFormsOfHistoryDialogShown.
+                "org.chromium.chrome.browser.settings.privacy.PREF_OTHER_FORMS_OF_HISTORY_DIALOG_SHOWN",
                 SETTINGS_WEBSITE_FAILED_BUILD_VERSION,
                 SIGNIN_PROMO_LAST_SHOWN_ACCOUNT_NAMES,
                 SIGNIN_PROMO_LAST_SHOWN_MAJOR_VERSION,
@@ -1489,14 +1166,14 @@ public final class ChromePreferenceKeys {
                 SIGNIN_PROMO_BOOKMARKS_DECLINED,
                 SIGNIN_LEGACY_PRIMARY_ACCOUNT_EMAIL,
                 SNAPSHOT_DATABASE_REMOVED,
-                SYNC_ERROR_MESSAGE_SHOWN_AT_TIME,
+                // Migrated 12/2026 to prefs::kSyncErrorMessageShownAtTime.
+                "sync_error_infobar_shown_shown_at_time",
                 TABBED_ACTIVITY_LAST_BACKGROUNDED_TIME_MS_PREF,
                 TABMODEL_ACTIVE_TAB_ID,
                 TABMODEL_HAS_COMPUTED_MAX_ID,
                 TABMODEL_HAS_RUN_FILE_MIGRATION,
                 TABMODEL_HAS_RUN_MULTI_INSTANCE_FILE_MIGRATION,
                 TAB_ID_MANAGER_NEXT_ID,
-                TOS_ACKED_ACCOUNTS,
                 TWA_DISCLOSURE_ACCEPTED_PACKAGES,
                 UI_THEME_SETTING,
                 VERIFIED_DIGITAL_ASSET_LINKS,
@@ -1513,9 +1190,10 @@ public final class ChromePreferenceKeys {
     @CheckDiscard("Validation is performed in tests and in debug builds.")
     static List<KeyPrefix> getLegacyPrefixesInUse() {
         return Arrays.asList(
-                CUSTOM_TABS_DEX_LAST_UPDATE_TIME_PREF_PREFIX,
-                PAYMENTS_PAYMENT_INSTRUMENT_USE_COUNT,
-                PAYMENTS_PAYMENT_INSTRUMENT_USE_DATE);
+                // Migrated 12/2026 to payments::kPaymentsAppUseCounts.
+                new KeyPrefix("payment_instrument_use_count_*"),
+                // Migrated 12/2026 to payments::kPaymentsAppUseDates.
+                new KeyPrefix("payment_instrument_use_date_*"));
     }
 
     private ChromePreferenceKeys() {}

@@ -5,6 +5,7 @@
 #ifndef IOS_CHROME_BROWSER_SIGNIN_MODEL_AUTHENTICATION_SERVICE_H_
 #define IOS_CHROME_BROWSER_SIGNIN_MODEL_AUTHENTICATION_SERVICE_H_
 
+#import <set>
 #import <string>
 #import <vector>
 
@@ -105,6 +106,9 @@ class AuthenticationService : public KeyedService,
   // Returns true if the user is signed in.
   // While the AuthenticationService is in background, this will reload the
   // credentials to ensure the value is up to date.
+  // Prefer
+  // `signin::IdentityManager::HasPrimaryAccount(
+  // signin::ConsentLevel::kSignin)` over this method.
   bool HasPrimaryIdentity() const;
 
   // Returns true if the user is signed in and the identity is considered
@@ -115,6 +119,14 @@ class AuthenticationService : public KeyedService,
   // Retrieves the identity of the currently authenticated user or `nil` if
   // the user is not authenticated.
   // Virtual for testing.
+  // For use with `SSOService` mainly. Otherwise, prefer
+  // `signin::IdentityManager::GetPrimaryAccountInfo(
+  // signin::ConsentLevel::kSignin)`, potentially with
+  // `signin::IdentityManager::FindExtendedAccountInfo()`. While the use of
+  // `AccountInfo` is preferred over `id<SystemIdentity>`, if you actually need
+  // a SystemIdentity, prefer the use of
+  // `GetPrimarySystemIdentity(signin::IdentityManager*,
+  // ChromeAccountManagerService*)`.
   virtual id<SystemIdentity> GetPrimaryIdentity() const;
 
   // Signs in `identity` and records the signin at `access_point`. Virtual for
@@ -226,18 +238,6 @@ class AuthenticationService : public KeyedService,
   // authenticated identity is still present.
   void ReloadCredentialsFromIdentities();
 
-  // signin::IdentityManager::Observer implementation.
-  void OnPrimaryAccountChanged(
-      const signin::PrimaryAccountChangeEvent& event_details) override;
-  void OnExtendedAccountInfoUpdated(const AccountInfo& info) override;
-
-  // ChromeAccountManagerService::Observer implementation.
-  void OnIdentitiesInProfileChanged() override;
-  void OnRefreshTokenUpdated(id<SystemIdentity> identity) override;
-  void OnAccessTokenRefreshFailed(id<SystemIdentity> identity,
-                                  id<RefreshAccessTokenError> error,
-                                  const std::set<std::string>& scopes) override;
-
   // Fires `OnPrimaryAccountRestricted` on all observers.
   void FirePrimaryAccountRestricted();
 
@@ -266,6 +266,19 @@ class AuthenticationService : public KeyedService,
 
   // Returns the active identities for MDM.
   NSArray<id<SystemIdentity>>* ActiveIdentities();
+
+  // signin::IdentityManager::Observer:
+  void OnPrimaryAccountChanged(
+      const signin::PrimaryAccountChangeEvent& event_details) override;
+  void OnExtendedAccountInfoUpdated(const AccountInfo& info) override;
+
+  // ChromeAccountManagerService::Observer:
+  void OnIdentitiesInProfileChanged() override;
+  void OnRefreshTokenUpdated(id<SystemIdentity> identity) override;
+  void OnAccessTokenRefreshFailed(id<SystemIdentity> identity,
+                                  id<RefreshAccessTokenError> error,
+                                  const std::set<std::string>& scopes) override;
+  void OnAccountRestrictionChanged() override;
 
   // The profile associated to this service.
   raw_ptr<ProfileIOS> profile_;

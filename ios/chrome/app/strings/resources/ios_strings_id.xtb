@@ -22,7 +22,6 @@
 <translation id="1049743911850919806">Samaran</translation>
 <translation id="1053651653201045802">Telah Logout. Login kembali untuk menggunakan bookmark, sandi, dan lainnya di akun Anda.</translation>
 <translation id="1054745118061919935">Dengan melanjutkan, Anda menyetujui <ph name="BEGIN_LINK" />Persyaratan Layanan<ph name="END_LINK" />.</translation>
-<translation id="1056818261333183659">Mana yang harus saya beli?</translation>
 <translation id="10614374240317010">Jangan pernah disimpan</translation>
 <translation id="1062138828266376352">PIN Anda tidak diubah. Periksa koneksi internet Anda, lalu coba lagi</translation>
 <translation id="1063070031224282617">Pilih tempat untuk menyimpan "<ph name="BEGIN_BOLD" /><ph name="FILENAME" /><ph name="END_BOLD" />" (<ph name="FILE_SIZE" />)</translation>
@@ -58,7 +57,6 @@
 <translation id="1147031633655575115">Login sebagai <ph name="USER" /></translation>
 <translation id="1149401351239820326">Bulan akhir masa berlaku</translation>
 <translation id="1150989369772528668">Kalender</translation>
-<translation id="1158134713295836892">Gemini di Chrome</translation>
 <translation id="1159484622358475170">{count,plural, =1{Anda telah memeriksa 1 sandi}other{Anda telah memeriksa # sandi}}</translation>
 <translation id="1161444134753003495">Login</translation>
 <translation id="1161663161838091892">Sinkronkan tab dan histori untuk melanjutkan</translation>
@@ -79,7 +77,6 @@
 <translation id="1217294226280635614">Tampilan terpisah</translation>
 <translation id="1218730690561976633">Aktifkan/nonaktifkan verifikasi pengguna untuk isi otomatis yang ditingkatkan</translation>
 <translation id="1219674500290482172">Tidak dapat terhubung ke internet.</translation>
-<translation id="1223498995510244364">Ringkas</translation>
 <translation id="1227113644794103810">Tab tidak aktif</translation>
 <translation id="1231733316453485619">Aktifkan sinkronisasi?</translation>
 <translation id="1238794841176717085">Bagikan Halaman Ini</translation>
@@ -111,7 +108,6 @@
 <translation id="1312168552565502328">Cookie, data situs</translation>
 <translation id="1312721752506309252">Perlindungan yang ditingkatkan aktif</translation>
 <translation id="1321993286294231467">Error saat menyimpan gambar.</translation>
-<translation id="1322683976135389755">Perintah: Ringkas artikel ini, 1 dari 3</translation>
 <translation id="1322735045095424339">Organisasi Anda mengharuskan mode Samaran</translation>
 <translation id="1323735185997015385">Hapus</translation>
 <translation id="132683371494960526">Ketuk dua kali untuk mengubah folder induk.</translation>
@@ -150,6 +146,7 @@
 <translation id="1408847409015257906">Ketuk “Privasi &amp; Keamanan”.</translation>
 <translation id="1411386976162024013">Penelusuran visual Lens</translation>
 <translation id="1414315029670184034">Jangan izinkan situs menggunakan kamera Anda</translation>
+<translation id="141484693809490782"><ph name="WEBSITE" /> ingin mendownload file dan membukanya di Wallet Anda.</translation>
 <translation id="1426410128494586442">Ya</translation>
 <translation id="1430915738399379752">Cetak</translation>
 <translation id="1433478348197382180">Mode Baca</translation>
@@ -168,7 +165,6 @@
 <ph name="BEGIN_LINK" />Pelajari lebih lanjut<ph name="END_LINK" /></translation>
 <translation id="147259385261660284">sejak menyelesaikan "Buat grup tab"</translation>
 <translation id="147982357559798527">Berubah</translation>
-<translation id="1481450969185702334">Temukan dan isi</translation>
 <translation id="1483493594462132177">Kirim</translation>
 <translation id="1486096554574027028">Telusuri sandi</translation>
 <translation id="1491277525950327607">Ketuk dua kali untuk beralih setelan</translation>
@@ -186,7 +182,6 @@
 <translation id="1513858653616922153">Hapus sandi</translation>
 <translation id="1517166097004694782">Sembunyikan "Lanjutkan dengan tab ini"</translation>
 <translation id="1520027731907768768">Dapatkan notifikasi penurunan harga untuk produk yang Anda pantau.</translation>
-<translation id="1521366073263497277">Buka petak tab</translation>
 <translation id="1523567067736644845">Buka kunci untuk menampilkan sandi</translation>
 <translation id="1524563461097350801">Lain Kali</translation>
 <translation id="1531038290222364269">Tampilkan tab</translation>
@@ -200,10 +195,12 @@
 <translation id="1547610699249301703">Berbagi sandi</translation>
 <translation id="1554043146674176775">Nonaktifkan Mode AI</translation>
 <translation id="1554477036522844996">Jendela Baru</translation>
+<translation id="1555014818414775661">Tambahkan gambar</translation>
 <translation id="1557806604681757705">komputer Anda</translation>
 <translation id="1558391695376153246">Tutup tab Samaran</translation>
 <translation id="1560153516220021659">Tombol toolbar sekunder yang diciutkan</translation>
 <translation id="1562601408588733317">Kelola cara menemukan dan mengisi info dengan Gemini</translation>
+<translation id="156345786953026804">URL dan konten halaman yang digunakan Gemini selama melakukan tugas akan dibagikan kepada Google.</translation>
 <translation id="1565371473877914088">Tab Samaran Baru</translation>
 <translation id="1567960978791353852">Tampilkan Mode Baca</translation>
 <translation id="1571780780926010134">Tab Samaran</translation>
@@ -226,6 +223,7 @@
 <translation id="1621729191093924223">Fitur yang memerlukan mikrofon tidak akan berfungsi</translation>
 <translation id="1622717322707146952">Pilih “Tambahkan ke Google Kalender“ atau “Tambahkan ke Apple Calendar“.</translation>
 <translation id="1629162218487290695">Verifikasi diri Anda…</translation>
+<translation id="1633084385573994059">Jangan gunakan situs ini</translation>
 <translation id="1634520742547161889">BB/TT</translation>
 <translation id="1636234353664774105">Dapatkan rute ke tujuan dengan panduan belokan demi belokan menggunakan fitur navigasi</translation>
 <translation id="1641113438599504367">Safe Browsing</translation>
@@ -250,6 +248,7 @@
 <translation id="1689333818294560261">Nama panggilan</translation>
 <translation id="169048873465870056">Hapus tab dan grup?</translation>
 <translation id="1692115862433274081">Gunakan akun lain</translation>
+<translation id="1692775886887472370">Tinjau rencana penjelajahan otomatis</translation>
 <translation id="1698090540708020240">Impor sandi…</translation>
 <translation id="1700629756560807968"><ph name="NUMBER_OF_SELECTED_BOOKMARKS" /> dipilih</translation>
 <translation id="1702583479431863204">Pin situs dilepas</translation>
@@ -384,8 +383,8 @@
 <translation id="2096716221239095980">Hapus semua data</translation>
 <translation id="2097502812000646256">Izin <ph name="SITE_DOMAIN" /> akan direset ke nonaktif saat Anda keluar dari situs ini</translation>
 <translation id="2102396546234652240">Jangan izinkan situs menggunakan mikrofon Anda</translation>
-<translation id="2104436223719117661">Penelusuran trending</translation>
 <translation id="21133533946938348">Sematkan Tab</translation>
+<translation id="2113761902638026426">Izinkan Gemini membuka <ph name="SITE_DOMAIN" />?</translation>
 <translation id="2117650889962717098">Jaga privasi penjelajahan Anda dengan beralih ke mode Samaran</translation>
 <translation id="2119636449201577317">Buka di…</translation>
 <translation id="2119962645034852864">Beberapa layanan tidak tersedia untuk akun Anda</translation>
@@ -393,13 +392,13 @@
 <translation id="2122754583996902531">Browser Anda dikelola. <ph name="BEGIN_LINK" />Pelajari Lebih Lanjut<ph name="END_LINK" /></translation>
 <translation id="2139867232736819575">Telusuri Teks yang Anda Salin</translation>
 <translation id="2140913838150159519">Sematkan tab</translation>
-<translation id="2147127444698817042">Hanya tersedia di iPhone</translation>
 <translation id="2148799636999124959">Login dengan cepat ke situs dan aplikasi menggunakan sandi tersimpan.</translation>
 <translation id="2149968176347646218">Koneksi tidak aman</translation>
 <translation id="2149973817440762519">Edit Bookmark</translation>
 <translation id="2155663190508912427">Hapus dalam 1 Bulan</translation>
 <translation id="2161446265348023004">Alihkan ke jendela yang terbuka</translation>
 <translation id="2164946989711475905">Login…</translation>
+<translation id="2169879829959363619">Gemini memilih situs yang akan digunakan untuk menyelesaikan tugas, dan mungkin membagikan info pribadi Anda. Anda bertanggung jawab atas segala tindakan Gemini selama menjalankan tugas.</translation>
 <translation id="2175927920773552910">Kode QR</translation>
 <translation id="2180338296831857171">Hapus alamat</translation>
 <translation id="218350106843433823">Isi otomatis sandi &amp; kunci sandi</translation>
@@ -420,9 +419,7 @@
 <translation id="222798989929574238">Anda telah menggunakan 20+ foto untuk menelusuri</translation>
 <translation id="2230173723195178503">Halaman web dimuat</translation>
 <translation id="2236949375853147973">Aktivitas Saya</translation>
-<translation id="2237869114829007407">Dapatkan ringkasan dan insight utama untuk halaman atau topik apa pun</translation>
 <translation id="2240256190924001613">Profil konfigurasi tersedia</translation>
-<translation id="2244080985779413662">Situs ini ingin mendownload file dan membukanya di Wallet Anda.</translation>
 <translation id="2245007488813216650">Menerjemahkan…</translation>
 <translation id="2246445006133863463">Izin ini memungkinkan Anda melakukan percakapan dengan Gemini menggunakan suara</translation>
 <translation id="2249119578464404734">Di bagian atas layar, ketuk ikon Penelusuran</translation>
@@ -442,7 +439,6 @@
 <translation id="2273327106802955778">Menu lainnya</translation>
 <translation id="2274179746480077483">Isi otomatis info dari aplikasi seperti Gmail dan Foto. Didukung oleh Kecerdasan Personal.</translation>
 <translation id="2287614783861766820">{count,plural, =1{Alamat ini akan dihapus dari perangkat ini.}other{Alamat ini akan dihapus dari perangkat ini.}}</translation>
-<translation id="2295236662082735391">Tekan lama gambar di web untuk mengeditnya dengan Gemini</translation>
 <translation id="2297989278479054870">Setelah Anda logout, bookmark, sandi, dan data lainnya di Akun Google Anda akan dihapus dari perangkat ini.</translation>
 <translation id="2299218006564889602">Sandi Anda dienkripsi di perangkat sebelum disimpan ke Pengelola Sandi Google.</translation>
 <translation id="2306265833370324042">Tampilkan detail <ph name="SEARCH_ENGINE_NAME" /></translation>
@@ -470,7 +466,6 @@
 <translation id="2362083820973145409">Login sebagai <ph name="USER_NAME" />. <ph name="USER_EMAIL" />. Membuka setelan.</translation>
 <translation id="2367025302166767427">Terjadi masalah saat mengisi info Anda</translation>
 <translation id="2371084566192454134">Tab dan grup tab</translation>
-<translation id="2371303771137626249">Baru</translation>
 <translation id="2375947780110007467">Google menggunakan konten dan URL tab yang dibagikan. Tab Anda saat ini dibagikan di percakapan baru. Anda dapat mengubah setelan ini kapan saja.</translation>
 <translation id="2381405137052800939">Dasar</translation>
 <translation id="2384692388811649784">Sembunyikan tab Samaran</translation>
@@ -651,6 +646,7 @@
 <translation id="2965594942405840553">Tindakan ini tidak dapat diurungkan</translation>
 <translation id="2969979262385602596">Gagal masuk. Coba lagi nanti.</translation>
 <translation id="2975761176769946178">URL wajib diisi</translation>
+<translation id="2976021065742004496">Belanja, buat rencana, dan tanyakan apa pun di halaman Anda</translation>
 <translation id="297667759942911166">Berkolaborasi dalam grup tab</translation>
 <translation id="2986080119218811913">Kembali ke <ph name="ACTOR_NAME" /></translation>
 <translation id="298696743524648170">Untuk menggunakan Gemini di Chrome, login ke Chrome dengan Akun Google Anda</translation>
@@ -741,6 +737,7 @@
 <translation id="3254806613790954367">Tab yang terakhir dibuka di semua perangkat Anda</translation>
 <translation id="325717987950204592">Ketuk "Privasi dan Keamanan"</translation>
 <translation id="3259451381796379533">Akun ini tidak akan berfungsi dengan Gemini. Login dengan Akun Google lain.</translation>
+<translation id="3265340268770723962">Setujui rencana</translation>
 <translation id="3265736395246760288">Login lebih cepat dari perangkat Anda yang disinkronkan.</translation>
 <translation id="3268166994745151153">Artinya, progres Anda saat ini akan hilang</translation>
 <translation id="3272527697863656322">Batal</translation>
@@ -767,12 +764,12 @@
 <translation id="3350976670663926380">Hasil edit disimpan</translation>
 <translation id="3353037916374303415"><ph name="EMAIL" />. Akun ini dikelola.</translation>
 <translation id="3365529507898144230">Simpan di Foto</translation>
+<translation id="3371168305258344914">Gemini akan melakukan tindakan di situs yang mungkin memiliki info sensitif Anda</translation>
 <translation id="3371831930909698441">Terjemahan tersedia. Opsi tersedia di dekat bagian bawah layar.</translation>
 <translation id="3377063233124932127">Kini bookmark, sandi, dan data tersimpan lainnya ada di bagian atas.</translation>
 <translation id="3378214228000661758">Buat kunci sandi untuk</translation>
 <translation id="3380352560400387991">Situs ini mencoba membuka aplikasi. Tindakan ini akan membuat Anda keluar dari mode Samaran.</translation>
 <translation id="3391765987934722383">Jangan lewatkan penurunan harga</translation>
-<translation id="3392923070107623576">Tetap teratur dengan membuat grup tab</translation>
 <translation id="3404232721752787413">Simpan di Google Foto</translation>
 <translation id="3406506285180498376">Bagikan halaman…</translation>
 <translation id="340669334496430859">Terakhir Diubah</translation>
@@ -787,7 +784,6 @@
 <translation id="3441673211568148613">Jaga privasi penjelajahan Anda</translation>
 <translation id="3445288400492335833"><ph name="MINUTES" /> menit</translation>
 <translation id="344589138074534176">Pelajari lebih lanjut Google Lens</translation>
-<translation id="3449029510150690417">Buat grup tab baru dengan memberinya nama dan warna</translation>
 <translation id="345348365500626747">Alamat ditemukan</translation>
 <translation id="3453878468834191501">Tab saat ini dibagikan kepada Gemini saat Anda memulai percakapan baru. <ph name="BEGIN_LINK" />Pelajari lebih lanjut AI dan privasi<ph name="END_LINK" /></translation>
 <translation id="3459644598174926977">Gunakan fitur Live dengan Gemini untuk bertanya tentang halaman, bertukar pikiran secara lisan, dan melakukan percakapan dua arah.</translation>
@@ -830,6 +826,7 @@
 <translation id="3565012355885596568">Tidak dapat memuat gambar</translation>
 <translation id="3565930036634619844">Tab. <ph name="TAB_INDEX" /> dari <ph name="NUMBER_OF_TABS" />.</translation>
 <translation id="3567168891086460374">Simpan dengan cara lain</translation>
+<translation id="3570112771874223231">Konten halaman dan URL yang digunakan Gemini saat melakukan tugas akan dibagikan ke Google dan mungkin ditinjau demi keamanan.</translation>
 <translation id="3572607909481582402">Di Akun Google Anda</translation>
 <translation id="3575234738189584619">Telusuri dengan Lens</translation>
 <translation id="3575426792457739946">Daftar ini berisi semua profil yang dimuat.</translation>
@@ -847,6 +844,7 @@
 <translation id="3610866916973186448">Ya, hapus</translation>
 <translation id="3616161326314492065">Ambil foto dan bagikan ke Gemini untuk membuat dan meremix gambar.</translation>
 <translation id="3622175633937495219">Histori Penelusuran (<ph name="COUNT" /> ditemukan)</translation>
+<translation id="3622367523017909177">Gemini memerlukan bantuan Anda untuk langkah ini</translation>
 <translation id="3625008969091706597">Anda dapat menggeser tepi untuk kembali.</translation>
 <translation id="362709345066740529">Sesuaikan kartu, feed, dan lainnya di sini</translation>
 <translation id="3630104167004786843">Jangan kirimkan info terbaru</translation>
@@ -913,7 +911,6 @@
 <translation id="3857113360369572832">Buka <ph name="BEGIN_BOLD" />Setelan Safari<ph name="END_BOLD" /></translation>
 <translation id="3858860766373142691">Nama</translation>
 <translation id="386224966259596343">Anda akan memiliki kesempatan untuk menyimpan info ini ke Wallet saat Anda mengisi formulir terkait lagi.</translation>
-<translation id="3868495844258915202">Tampilkan URL lengkap</translation>
 <translation id="3870931306085184145">Tidak ada sandi yang tersimpan untuk <ph name="DOMAIN" /></translation>
 <translation id="3875783148670536197">Lihat Caranya</translation>
 <translation id="3878657761594430423">Pengambil sheet</translation>
@@ -951,7 +948,6 @@
 <translation id="395377504920307820">Gunakan tanpa akun</translation>
 <translation id="3955740319737378355">Selesai</translation>
 <translation id="3955822496205734389">Anda memiliki sandi lemah.</translation>
-<translation id="3957016963627617921">Lakukan lebih banyak hal dengan Gemini di Chrome</translation>
 <translation id="3957737662589242353"><ph name="NAME" />, <ph name="EMAIL" />, langganan Google.</translation>
 <translation id="3958312024468322930">Tarik ikon aplikasi ke dock di bagian bawah Layar Utama</translation>
 <translation id="3962326069546168954">Simpan</translation>
@@ -972,7 +968,6 @@
 <translation id="4004204301268239848">Sandi disimpan di Akun Google Anda agar Anda dapat menggunakannya di perangkat mana pun.</translation>
 <translation id="4007463141047732631">Edit Grup</translation>
 <translation id="4011489366247192265">Dari</translation>
-<translation id="4014099645251211155">Tanyakan apa pun tentang halaman Anda dengan Gemini di Chrome</translation>
 <translation id="4017599800655151880">Thumbnail</translation>
 <translation id="4018440314314549819">Isi Otomatis Sandi Tersimpan</translation>
 <translation id="4021447724486050609">Update Browser Anda</translation>
@@ -1003,12 +998,10 @@
 <translation id="4133265950310064865">Perlindungan yang Disempurnakan</translation>
 <translation id="4145507240503767005"><ph name="SEARCH_ENGINE_NAME" />, <ph name="SEARCH_ENGINE_DOMAIN" /></translation>
 <translation id="4147897805161313378">Google Foto</translation>
-<translation id="4148023517926189160">Situs ini ingin mendownload file dan menambahkannya ke kalender Anda.</translation>
 <translation id="4152011295694446843">Bookmark Anda akan ditampilkan di sini</translation>
 <translation id="4154753961803534698">Telusuri dengan kamera</translation>
 <translation id="4158491215857439601">Pengelola Sandi</translation>
 <translation id="4159430626587776301">Lihat ulasan untuk produk yang baru-baru ini Anda jelajahi</translation>
-<translation id="4161488339191275792">Buat grup tab untuk mengatur tab yang terbuka</translation>
 <translation id="4163699139741158298">{count,plural, =1{Bookmark disimpan ke "{title}". Bookmark hanya disimpan ke perangkat ini.}other{{count} bookmark disimpan ke "{title}". Bookmark hanya disimpan ke perangkat ini.}}</translation>
 <translation id="4164514562270305824">Hapus Otomatis Download</translation>
 <translation id="4165986682804962316">Setelan situs</translation>
@@ -1017,8 +1010,10 @@
 <translation id="417138788035229076">Kelola grup</translation>
 <translation id="4172051516777682613">Selalu tampilkan</translation>
 <translation id="417273154673973994">{count,plural, =1{1 grup tab ditutup dan disimpan}other{{count} grup tab ditutup dan disimpan}}</translation>
+<translation id="4173129130568053653">Gemini dapat membantu Anda membuat janji temu, keranjang belanja, atau melakukan tugas lain yang Anda berikan.</translation>
 <translation id="4180726336228139707">Hanya di perangkat ini</translation>
 <translation id="4181841719683918333">Bahasa</translation>
+<translation id="4182186201916145900">Jika tab ini ditutup, tugas Anda akan berakhir. Agar tugas ini tetap berjalan saat Anda mengunjungi situs lain, buka tab baru.</translation>
 <translation id="4183350924949589798">Keamanan yang lebih baik?</translation>
 <translation id="4184063163998877398">{count,plural, =1{{count} sandi lemah}other{{count} sandi lemah}}</translation>
 <translation id="4196758674971560031">Grup tab yang Anda buat disimpan di bagian grup tab dan diperbarui di semua perangkat Anda.</translation>
@@ -1030,6 +1025,7 @@
 <translation id="422477017457571619">Perlindungan berteknologi AI secara real-time terhadap situs, download, dan ekstensi berbahaya yang didasarkan pada data penjelajahan yang dikirim ke Google</translation>
 <translation id="4231395118547300571">Notifikasi Pemeriksaan Keamanan diaktifkan</translation>
 <translation id="4232817129213135694">Siapkan kunci sandi untuk perangkat ini</translation>
+<translation id="4235373062340853035">Tanyakan tentang apa pun di halaman Anda</translation>
 <translation id="4237377247299956313">Ketuk <ph name="BEGIN_BOLD" />Aplikasi Browser Default<ph name="END_BOLD" /></translation>
 <translation id="424063167283213501">Simpan Known Traveler Number</translation>
 <translation id="4241893428331130998">Tidak ada sandi atau kunci sandi tersimpan</translation>
@@ -1074,6 +1070,7 @@
 <translation id="4338258232580025606">Tidak dapat login</translation>
 <translation id="4338650699862464074">Mengirimkan URL halaman yang Anda buka ke Google.</translation>
 <translation id="4342946437867096381">Anda sudah menyimpan sandi untuk situs ini di Akun Google Anda. Google dapat memilih sandi terbaru untuk Anda.</translation>
+<translation id="4352287748243729941">Gunakan sandi <ph name="PROVIDER" /> Anda?</translation>
 <translation id="4355702523442402731">Penjelajahan lintas aplikasi yang lancar</translation>
 <translation id="4365121137632832185">Grup tab. Diluaskan.</translation>
 <translation id="4365685757967464989">Izinkan Gemini menggunakan kamera untuk mengambil foto</translation>
@@ -1100,9 +1097,7 @@
 <translation id="4431928532022419942">Hapus dari Chrome?</translation>
 <translation id="4432122368769493392">Setelan…</translation>
 <translation id="443295142249850475">Judul halaman dan URL tab yang terbuka digunakan untuk memberikan saran yang relevan.</translation>
-<translation id="4439968635693513370">Buat rencana akhir pekan dengan</translation>
 <translation id="4442550905108052454">Buka <ph name="BEGIN_BOLD" />Setelan<ph name="END_BOLD" /></translation>
-<translation id="4444574452810111637">{count,plural, =1{{count} hasil tersedia.}other{{count} hasil tersedia.}}</translation>
 <translation id="4445840280797509738">Opsi lainnya untuk <ph name="CELL_ACCESSIBILITY_LABEL" /></translation>
 <translation id="4455710003856931944">Anda dapat menggeser tepi untuk kembali atau maju.</translation>
 <translation id="4460014764210899310">Pisahkan</translation>
@@ -1124,13 +1119,11 @@
 <translation id="4509345063551561634">Lokasi:</translation>
 <translation id="4517684186578051919">Informasi Perangkat</translation>
 <translation id="4520798012560649652">Pelajari lebih lanjut mode Samaran</translation>
-<translation id="4524737913322680818">Belanja, buat rencana, dan lebih produktif dengan Gemini di Chrome</translation>
 <translation id="452503091941773389">{count,plural, =1{{count} bookmark}other{{count} bookmark}}</translation>
 <translation id="4525629404718770519">Tampilkan pratinjau link</translation>
 <translation id="452750746583162491">Tinjau data Anda yang disinkronkan</translation>
 <translation id="4532845899244822526">Pilih folder</translation>
 <translation id="454217142158335225">Anda dapat membuka kembali item yang ditutup dari bagian tab terbaru atau grup tab. Tab yang disematkan tidak akan ditutup.</translation>
-<translation id="4547181496285029457">Kembali ke tab terbaru</translation>
 <translation id="4552042254369397518">Menyalin…</translation>
 <translation id="4552089082226364758">Flash</translation>
 <translation id="4553044860350038560">Kunci sandi lainnya</translation>
@@ -1143,6 +1136,7 @@
 <translation id="4580716718466706433">Buka "Pengelola Sandi"</translation>
 <translation id="4585751637295612750">Buka tab baru untuk menambahkannya ke pertanyaan Anda</translation>
 <translation id="4587589328781138893">Situs</translation>
+<translation id="4589197033939192905"><ph name="PASSWORD_DOMAIN" /> dan <ph name="DOMAIN" /> tampaknya berkaitan. Pastikan Anda memercayai <ph name="DOMAIN" /> sebelum menggunakan sandi Anda.</translation>
 <translation id="4592672037257622855">{count,plural, =1{Halaman ditambahkan ke daftar bacaan Anda}other{{count} halaman ditambahkan ke daftar bacaan Anda}}</translation>
 <translation id="459644946100970322">Aktifkan notifikasi harga?</translation>
 <translation id="4597892826846980979">Dapatkan Notifikasi Tab</translation>
@@ -1175,7 +1169,6 @@
 <translation id="4668929960204016307">,</translation>
 <translation id="4669618761237477717">Organisasi mengharuskan Anda menjelajah secara pribadi. Grup tab tidak disinkronkan dalam mode Samaran.
 <ph name="BEGIN_LINK" />Pelajari lebih lanjut<ph name="END_LINK" /></translation>
-<translation id="4670422040696550256">Belanja nyaman dengan</translation>
 <translation id="467189612236587057">Terhubung dengan bisnis melalui panggilan telepon</translation>
 <translation id="4673565891421389203">Login dengan akun terkelola Anda akan membantu penjelajahan yang terkait dengan organisasi Anda (termasuk tab, histori, dan sandi) terpisah dari penjelajahan lainnya.
 
@@ -1233,7 +1226,6 @@
 <translation id="4840495572919996524">Bookmark, histori, sandi, dan informasi Anda lainnya tidak akan lagi disinkronkan ke Akun Google Anda.</translation>
 <translation id="484280513275854557">Anda telah logout; data penjelajahan dihapus</translation>
 <translation id="484462545196658690">Otomatis</translation>
-<translation id="4846662396507502151">Menjelajah lebih cepat dengan toolbar baru</translation>
 <translation id="4850669014075537160">Scroll</translation>
 <translation id="4850886885716139402">Lihat</translation>
 <translation id="4854068532375923088">Izinkan “Gemini” menggunakan kamera</translation>
@@ -1286,7 +1278,6 @@
 <translation id="4985921635659180565">Setelah dijadwalkan untuk dihapus, penghapusan file tidak dapat dibatalkan.</translation>
 <translation id="4985969760619279130">{COUNT,plural, =1{1 tab bersama}other{{COUNT} tab bersama}}</translation>
 <translation id="498624032394115435">Siapa saja yang memiliki link ini dapat mengedit semua tab.</translation>
-<translation id="4986428648020277392">Perintah: Mana yang harus saya beli? 2 dari 3</translation>
 <translation id="498768198683310172">Mulai gunakan Gemini</translation>
 <translation id="4989163558385430922">Lihat semua</translation>
 <translation id="499122600724363620"><ph name="NAME" />, <ph name="EMAIL" />, dikelola oleh organisasi Anda.</translation>
@@ -1359,7 +1350,6 @@
 <translation id="518997337573684769">Mengirim laporan error…</translation>
 <translation id="519528950056409240">Izinkan Wallet berbagi data</translation>
 <translation id="519530786644929958">Download gagal dan tidak dapat dicoba lagi.</translation>
-<translation id="519620255540220054">Sesuaikan halaman beranda</translation>
 <translation id="5197255632782567636">Internet</translation>
 <translation id="519726997675893421">Atur tab Anda ke dalam grup</translation>
 <translation id="5200894869889836319">Opsi untuk menyetel izin</translation>
@@ -1395,11 +1385,9 @@
 <translation id="5282340693022193851">Untuk mendapatkan notifikasi pemantauan harga, aktifkan notifikasi di Setelan iOS.</translation>
 <translation id="528857768909044842">Grup tab disimpan di sini</translation>
 <translation id="5294624619177114121">Notifikasi seluler</translation>
-<translation id="5295239312320826323">Hapus akun <ph name="USER_EMAIL" />?</translation>
 <translation id="5300589172476337783">Tampilkan</translation>
 <translation id="5311061401280561833">Akses kamera dan mikrofon diizinkan</translation>
 <translation id="5313967007315987356">Tambahkan situs</translation>
-<translation id="5315029634103634221">Gemini adalah AI dan dapat membuat kesalahan. <ph name="BEGIN_LINK" />Selengkapnya tentang data relevan yang dikirim ke Google<ph name="END_LINK" /></translation>
 <translation id="5315870524563628285">Tidak ada yang diimpor</translation>
 <translation id="5316356981864168850"><ph name="INDEX" /> dari <ph name="NUM_SUGGESTIONS" /></translation>
 <translation id="5316823130598991834">Login ke <ph name="SITE_DOMAIN" /></translation>
@@ -1415,6 +1403,7 @@
 <translation id="5355191726083956201">Perlindungan yang Ditingkatkan aktif</translation>
 <translation id="5359436665022446585">Cara lebih baik membuka link</translation>
 <translation id="536067926684072644">Tampilkan Bookmark</translation>
+<translation id="5363863932842622610">Menyertakan situs yang mungkin memiliki info sensitif</translation>
 <translation id="5364647308446127983">{count,plural, =1{Tidak dapat mengimpor {count} kunci sandi}other{Tidak dapat mengimpor {count} kunci sandi}}</translation>
 <translation id="5371112366564891538">Perbesar ukuran teks</translation>
 <translation id="5376135254804080693">Batalkan Semua Pilihan</translation>
@@ -1452,7 +1441,6 @@
 <translation id="5501346139932663133">Aplikasi Google</translation>
 <translation id="5506763544823940561">Simpan gambar di…</translation>
 <translation id="5511959326926949696">Perlindungan opsional yang ekstrem untuk browser. Peringatan ini hanya boleh digunakan jika Anda yakin bahwa Anda mungkin menjadi target serangan cyber yang sangat canggih.</translation>
-<translation id="5513681519188741830"><ph name="TIME" /> j lalu</translation>
 <translation id="5520668942302483373">Keluar dari Grup</translation>
 <translation id="5524590039848017563">Tombol toolbar utama yang diciutkan</translation>
 <translation id="553151287733286479">{COUNT,plural, =1{{COUNT} sandi lemah}other{{COUNT} sandi lemah}}</translation>
@@ -1487,6 +1475,7 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="5613297089029360427">Urutkan menurut yang terbaru</translation>
 <translation id="561349411957324076">Selesai</translation>
 <translation id="5614553682702429503">Simpan sandi?</translation>
+<translation id="5614666236296939157">Penelusuran otomatis</translation>
 <translation id="5617769621178348890">Buka di Aplikasi Files</translation>
 <translation id="5619871095170816857">Kartu ini menampilkan tab terbuka yang terakhir digunakan di semua perangkat yang disinkronkan dalam 24 jam terakhir.</translation>
 <translation id="5624120631404540903">Kelola sandi</translation>
@@ -1512,8 +1501,10 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="5669528293118408608">www</translation>
 <translation id="5676124785522323481">Kelola Aplikasi Terhubung</translation>
 <translation id="567881659373499783">Versi <ph name="PRODUCT_VERSION" /></translation>
+<translation id="5681317534997853121">Gunakan Gemini dengan hati-hati dan <ph name="BEGIN_LINK" />aman<ph name="END_LINK" />. Anda bertanggung jawab atas segala tindakan Gemini saat menjalankan tugas, termasuk jika terjadi kesalahan dan <ph name="BEGIN_LINK" />hasil yang tidak terduga<ph name="END_LINK" /> seperti pembelian.</translation>
 <translation id="5683499062697987550">Untuk menggunakan dan menyimpan sandi di Akun Google Anda, verifikasi diri Anda.</translation>
 <translation id="5684761169742812828">Sandi ini terekspos dalam pelanggaran data di internet. Jika Anda tidak memiliki waktu untuk mengubahnya sekarang, Google merekomendasikan untuk menyimpan peringatan ini sebagai pengingat untuk Anda.</translation>
+<translation id="5691020463738411542">Sinkronkan preferensi Safe Browsing di seluruh perangkat</translation>
 <translation id="5694848685995373177">Disimpan di Drive untuk <ph name="USER_EMAIL" />.</translation>
 <translation id="570209299585559496">Anda dapat mengubah tampilan situs default ke mode desktop di setelan, lalu setelan konten</translation>
 <translation id="5702108177581350218">Jika Anda membagikan salinan nama pengguna dan sandi, anggota keluarga Anda dapat mengisinya menggunakan Pengelola Sandi Google.</translation>
@@ -1560,7 +1551,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="583281660410589416">Tidak dikenal</translation>
 <translation id="5838430324585198889">Dapatkan lebih banyak fitur untuk iPad Anda dengan aplikasi Google</translation>
 <translation id="583923961930319521">Gunakan sandi di semua perangkat Anda</translation>
-<translation id="5841763734702350465">Perintah: Tambahkan ini ke kalender saya, 3 dari 3</translation>
 <translation id="5843013299019689749">Warna latar belakang hitam</translation>
 <translation id="5844284118433003733">Jika Anda login, data ini akan ditautkan ke Akun Google Anda untuk melindungi Anda di berbagai layanan Google, misalnya, meningkatkan perlindungan di Gmail setelah insiden keamanan.</translation>
 <translation id="5854790677617711513">Lebih dari 30 hari</translation>
@@ -1568,7 +1558,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="5859715514067755465">Maju</translation>
 <translation id="5860491529813859533">Aktifkan</translation>
 <translation id="5868644772996939262">Isi otomatis sandi dan kunci sandi</translation>
-<translation id="5873179562631407582">Sentuh lama tab yang terbuka</translation>
 <translation id="5887400589839399685">Kartu disimpan</translation>
 <translation id="5888889603768021126">Login dengan</translation>
 <translation id="5889333064153755823">Hapus Data Penjelajahan</translation>
@@ -1577,7 +1566,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="5898848375214731122">Massa</translation>
 <translation id="5899314093904173337">Untuk berbagi dengan orang-orang di sekitar, izinkan mereka memindai kode QR ini dengan kamera atau aplikasi pemindai QR</translation>
 <translation id="5902752768726620872">{count,plural, =1{{count} tab baru}other{{count} tab baru}}</translation>
-<translation id="5906163261248594192">Hari Ulang Tahun Dan</translation>
 <translation id="5911030830365207728">Google Terjemahan</translation>
 <translation id="5912796581727968237">Buka Google Wallet</translation>
 <translation id="5922999516621365983">Tarik tab ke sini untuk menyematkannya.</translation>
@@ -1592,6 +1580,7 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="5948605885471592910">Lihat dan kelola semua tab dan grup yang terbuka</translation>
 <translation id="5952641243319721872">Yakin ingin menghapus pilihan?</translation>
 <translation id="5956112131836209882">Tab dari grup tab. <ph name="TAB_INDEX_IN_GROUP" /> dari <ph name="NUMBER_OF_TABS_IN_GROUP" />.</translation>
+<translation id="595662449352471176">Mulai tugas</translation>
 <translation id="595769230373966252">Telusuri dengan <ph name="SEARCH_PROVIDER" /></translation>
 <translation id="5963694076845073027">Buka link di sini lain kali</translation>
 <translation id="5963939892571022323">Link ke sorotan tidak dapat dibuat.</translation>
@@ -1624,7 +1613,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6052269326659653305">Ganti profil</translation>
 <translation id="605721222689873409">YY</translation>
 <translation id="6059830886158432458">Kontrol artikel dan aktivitas Anda di sini</translation>
-<translation id="6063802271331271857">Remix gambar</translation>
 <translation id="6066301408025741299">Ketuk untuk membatalkan.</translation>
 <translation id="6074656473835429958">Dapatkan notifikasi</translation>
 <translation id="607620096698446287"><ph name="FILENAME" /> (<ph name="FILESIZE" />) tidak dapat diupload</translation>
@@ -1640,7 +1628,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6099466082815574659">iPad ini disiapkan untuk anak</translation>
 <translation id="6100617279104942061">Login sebagai <ph name="USER_EMAIL" />. Membuka setelan.</translation>
 <translation id="6100676328067737810">Data Anda akan disimpan ke Akun Google Anda, <ph name="USER_EMAIL" /></translation>
-<translation id="610083648014322104">Dapatkan jawaban yang relevan berdasarkan konten halaman yang sedang Anda buka</translation>
 <translation id="6103540626693881831">Enkripsi di Perangkat</translation>
 <translation id="611361228753138223">Situs yang Anda buka baru-baru ini di perangkat ini</translation>
 <translation id="611705554202268369">Tekan lama untuk menambahkan ke grup tab</translation>
@@ -1670,7 +1657,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6187302354554850004">Sinkron terakhir: <ph name="LAST_USED_TIME" /></translation>
 <translation id="6188737759358894319">Dibuat pada <ph name="DATE" /></translation>
 <translation id="6189413832092199491">Belum dibaca</translation>
-<translation id="6192388920090306326">Perjalanan ke Tokyo</translation>
 <translation id="6193448654517602979">Pilih tab</translation>
 <translation id="6196207969502475924">Penelusuran Suara</translation>
 <translation id="6198252989419008588">Ubah PIN</translation>
@@ -1739,11 +1725,11 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6355820205320395730">Sandi yang lemah mudah ditebak. Pastikan Anda menggunakan sandi yang kuat. <ph name="BEGIN_LINK" />Lihat tips keamanan lainnya<ph name="END_LINK" />.</translation>
 <translation id="6357455205205567365">Login untuk mendapatkan semua data Anda seperti sandi, bookmark, dan lainnya.</translation>
 <translation id="6364268785720100355">Login untuk mendapatkan sandi dan lainnya di semua perangkat Anda.</translation>
+<translation id="6367853307713830174">Gemini menunjukkan langkah-langkahnya dan mencoba mengonfirmasi sebelum melakukan tindakan sensitif. Anda dapat menghentikan tugas atau mengambil alih kendali kapan saja.</translation>
 <translation id="6368038301482806847">Pilih mesin telusur dari daftar.</translation>
 <translation id="6368102751067608420">Untuk menghapus semua data pengelola sandi</translation>
 <translation id="6372558618707314581">Buka halaman apa pun yang Anda inginkan</translation>
 <translation id="6374469231428023295">Coba Lagi</translation>
-<translation id="6374514103145916800">Tanya</translation>
 <translation id="6381241974485088375">Sesuaikan halaman tab baru Anda kapan saja dari sini</translation>
 <translation id="6383719166112032471">Buka Lokasi …</translation>
 <translation id="6387994324662817823">Sandi hanya disimpan ke Pengelola Sandi Google di perangkat ini.</translation>
@@ -1788,6 +1774,7 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6504541289630702018">Akses grup tab desktop dengan mudah</translation>
 <translation id="6505334220040167806">Ciutkan grup tab.</translation>
 <translation id="6506996418997555004">Bagikan Grup Tab "<ph name="GROUP_NAME" />"</translation>
+<translation id="650770261448122895">Telusuri konten yang Anda lihat dengan Lens</translation>
 <translation id="6507973708545996744">Login untuk mendapatkan daftar bacaan di semua perangkat Anda.</translation>
 <translation id="6518133107902771759">Verifikasi</translation>
 <translation id="6523575793810663688">Lihat caranya</translation>
@@ -1811,6 +1798,7 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="656065428026159829">Lihat lebih banyak</translation>
 <translation id="6565899972286925956">Buat apa saja</translation>
 <translation id="6571070086367343653">Edit kartu kredit</translation>
+<translation id="6571502147204686607">Lindungi diri Anda dari situs yang tidak aman</translation>
 <translation id="6574092468346088891">Aktifkan notifikasi untuk Pemeriksaan Keamanan</translation>
 <translation id="6579867704846662339">Anda dapat memilih untuk membuka URL masuk dari aplikasi lain dalam mode Samaran.</translation>
 <translation id="6585618849026997638">Anda dapat kembali ke halaman yang penting bagi Anda dengan menambahkan bookmark</translation>
@@ -1856,13 +1844,11 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="667999046851023355">Dokumen</translation>
 <translation id="6681791404926413601">{count,plural, =1{{count} opsi metode pembayaran tersedia di atas keyboard Anda.}other{{count} opsi metode pembayaran tersedia di atas keyboard Anda.}}</translation>
 <translation id="6682680306647339111">Pengingat dihapus</translation>
-<translation id="6683022854667115063">Headphone</translation>
 <translation id="6684262542644248484">Login ke situs</translation>
 <translation id="668475086425500258">setelan situs</translation>
 <translation id="6685259053455152195">Pintasan untuk mengubah setelan dan menggunakan fitur dari kolom URL dengan cepat.</translation>
 <translation id="6689342293888598653">Warna latar belakang putih</translation>
 <translation id="6689685206615181381">Hanya mode Samaran yang tersedia</translation>
-<translation id="6705491067826837934">Kontrol Anda, selalu siap saat dibutuhkan</translation>
 <translation id="6708501134077648845">Opsi Sandi</translation>
 <translation id="6709964700841491574">Mode kunci total</translation>
 <translation id="6710079714193676716">Dikelola oleh organisasi Anda. Beberapa fitur mungkin tidak tersedia. <ph name="BEGIN_LINK" />Pelajari lebih lanjut<ph name="END_LINK" /></translation>
@@ -1890,7 +1876,6 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6782311720357312958">Tanya Google</translation>
 <translation id="6782531425936234573">Ekspor data</translation>
 <translation id="6789665473250283877">Hapus <ph name="TOOL_NAME" /></translation>
-<translation id="6791425686608802741">Ketuk "Tambahkan Tab ke Grup Baru"</translation>
 <translation id="6794476726485507147">Pilih tanggal dan waktu untuk menerima notifikasi pengingat guna membuka kembali halaman ini</translation>
 <translation id="6797543908718012274">Aktifkan Mode Baca</translation>
 <translation id="6806550742467879742">Alat halaman</translation>
@@ -1899,6 +1884,7 @@ Handoff juga harus diaktifkan pada bagian General di Settings, dan perangkat And
 <translation id="6815692190508268848">Preferensi tampilan Anda diterapkan</translation>
 <translation id="681631578600400068">Simpan surat izin mengemudi</translation>
 <translation id="6825078212112407882">{count,plural, =1{Bookmark disimpan di Akun Google Anda, {email}}other{{count} bookmark disimpan di Akun Google Anda, {email}}}</translation>
+<translation id="6825385364789506352">Gemini tidak dapat menyelesaikan tugas Anda saat ini. Coba lagi nanti.</translation>
 <translation id="6830728435402077660">Tidak aman</translation>
 <translation id="6831043979455480757">Terjemahkan</translation>
 <translation id="6842136130964845393">Untuk memastikan Anda selalu dapat mengakses sandi tersimpan, verifikasi diri Anda</translation>
@@ -1932,7 +1918,6 @@ Untuk melanjutkan dari komputer, beralihlah ke <ph name="OTHER_EMAIL" />. Anda a
 <translation id="6903282483217634857">Pindah ke Kanan</translation>
 <translation id="6903907808598579934">Aktifkan sinkronisasi</translation>
 <translation id="6906448540340261898">Pastikan Anda selalu dapat menggunakan sandi yang tersimpan di Akun Google Anda</translation>
-<translation id="6906978870282539723">Dapatkan bantuan terkait tab dan tugas Anda</translation>
 <translation id="6908734251759299256">Update browser Anda</translation>
 <translation id="6913136913033237761"><ph name="FOLDER_NAME" />. Hanya di perangkat ini.</translation>
 <translation id="6914583639806229067">Telusuri Gambar yang Anda Salin</translation>
@@ -1958,7 +1943,6 @@ Untuk melanjutkan dari komputer, beralihlah ke <ph name="OTHER_EMAIL" />. Anda a
 <translation id="6979737339423435258">Semua</translation>
 <translation id="6980507581230208647">Tema merah mawar</translation>
 <translation id="6983306615164277634">Anda juga dapat menyentuh lama kolom URL untuk mengubah posisi.</translation>
-<translation id="6989636517316575338">Tanya tentang halaman apa pun</translation>
 <translation id="6990519590575500580">Facetime</translation>
 <translation id="6998236305642926573">Semua Tugas</translation>
 <translation id="7004032350256606903">Organisasi mengharuskan Anda menjelajah secara pribadi.
@@ -2004,6 +1988,7 @@ Untuk melanjutkan dari komputer, beralihlah ke <ph name="OTHER_EMAIL" />. Anda a
 <translation id="7154417656353909837">Hapus alamat</translation>
 <translation id="715826717368497238">Better together</translation>
 <translation id="7161230316646448869">Sinkronkan bookmark, histori, &amp; lainnya di semua perangkat</translation>
+<translation id="7164359352230417740">Bandingkan dan ringkas di beberapa tab</translation>
 <translation id="7165323152084385463">VIN</translation>
 <translation id="7171738306460065883"><ph name="SITE_DOMAIN" /> diizinkan menggunakan kamera Anda setiap kali Anda mengunjungi situs ini</translation>
 <translation id="7173114856073700355">Buka Setelan</translation>
@@ -2077,6 +2062,7 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="741204030948306876">Ya, saya setuju</translation>
 <translation id="7419565702166471774">Selalu gunakan koneksi aman</translation>
 <translation id="7423098979219808738">Tanyakan dulu</translation>
+<translation id="7424722281312397605">Akhiri tugas ini</translation>
 <translation id="7425053386765766120">Tambahkan metode pembayaran…</translation>
 <translation id="7425346204213733349">Perubahan pada bookmark, histori, sandi, dan setelan lainnya tidak akan disinkronkan lagi dengan Akun Google. Namun, data yang sudah ada akan tetap disimpan di Akun Google Anda.</translation>
 <translation id="742664698522525515">Simpan grup?</translation>
@@ -2115,7 +2101,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="7506817096924591340"><ph name="FILENAME" /> (<ph name="FILESIZE" />).</translation>
 <translation id="7508728395076009983">Untuk mengunci tab Samaran, siapkan Touch ID, Face ID, atau Kode Sandi.</translation>
 <translation id="750886945254958667">Simpan grup ini untuk menambahkan tab nanti, atau keluar dari grup jika Anda tidak ingin lagi mengaksesnya</translation>
-<translation id="7511099437872594216">Tab</translation>
 <translation id="7511727374778217603">{COUNT,plural, =1{Tambahkan maksimal 1 tab}other{Tambahkan maksimal {COUNT} tab}}</translation>
 <translation id="7512909159512473473">Masukkan frasa sandi…</translation>
 <translation id="7514365320538308">Download</translation>
@@ -2129,7 +2114,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="754655535278952384">Diperiksa <ph name="TIME" /></translation>
 <translation id="7554645225856321710">Tutup Semua</translation>
 <translation id="7557508262441527045">Telah logout</translation>
-<translation id="7561196759112975576">Selalu</translation>
 <translation id="7561982940498449837">Tutup menu</translation>
 <translation id="7562347727679121642">Tambahkan gambar ke penelusuran Anda</translation>
 <translation id="7566349809380613217">Buka <ph name="GROUP_TITLE" />, grup bersama dari <ph name="NUMBER_OF_TABS" />, <ph name="CREATION_TEXT" /></translation>
@@ -2147,7 +2131,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="7603852183842204213">Pop-up diblokir (<ph name="NUMBER_OF_BLOCKED_POPUPS" />)</translation>
 <translation id="7605594153474022051">Sinkronisasi tidak berfungsi</translation>
 <translation id="760667371114328991">Nonaktifkan Notifikasi untuk Pemeriksaan Keamanan</translation>
-<translation id="7612619742409846846">Login ke Google sebagai</translation>
 <translation id="7612849887607288481">Buka Menu Pembuatan Prototipe AI</translation>
 <translation id="7618220760967055820">Pilih tombol yang akan ditampilkan di toolbar</translation>
 <translation id="7620522820075868385">Batal</translation>
@@ -2217,7 +2200,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="7812377703891978671">Anda dapat mengakses semua histori penjelajahan dengan memilih <ph name="HISTORY_BUTTON_ACCESSIBILITY_LABEL" />.</translation>
 <translation id="78146569776629510">Download</translation>
 <translation id="7815852444315004084">Sembunyikan untuk Saat Ini</translation>
-<translation id="7825973332242257878">Grup tab</translation>
 <translation id="7828344837949522075">Tampilkan saran</translation>
 <translation id="7839994177130598711">Anggota keluarga Anda kini dapat menggunakan nama pengguna dan sandi Anda saat mereka menggunakan Pengelola Sandi Google untuk login ke <ph name="BEGIN_BOLD" /><ph name="WEBSITE" /><ph name="END_BOLD" />.</translation>
 <translation id="7841180087127694526">Telusuri teks yang disalin</translation>
@@ -2227,6 +2209,7 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="7846161022626028328">Terjadi error. Coba lagi.</translation>
 <translation id="784623644169604270">Tidak ada aktivitas terbaru</translation>
 <translation id="7846296061357476882">Layanan Google</translation>
+<translation id="7848926355794727168">Penjelajahan otomatis</translation>
 <translation id="784934925303690534">Rentang waktu</translation>
 <translation id="7851858861565204677">Perangkat lain</translation>
 <translation id="7853202427316060426">Aktivitas</translation>
@@ -2252,6 +2235,7 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="7921559948846049514">Pilih tema, warna, atau hal lainnya untuk latar belakang Anda</translation>
 <translation id="792357691529995513">Tidak ditemukan masalah</translation>
 <translation id="7925108652071887026">Mengisi otomatis data</translation>
+<translation id="7926290435065552539">Jaga keamanan sandi Anda</translation>
 <translation id="7926975587469166629">Nama panggilan kartu</translation>
 <translation id="792762900715361006">Ambil Foto atau Video</translation>
 <translation id="7927711904086083099">Tidak dipilih</translation>
@@ -2360,8 +2344,8 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="8232956427053453090">Pertahankan data</translation>
 <translation id="8233237502828137700">Tutup banner promo</translation>
 <translation id="823339794112333264">Aktifkan mikrofon</translation>
-<translation id="8240217649914883113">Tambahkan ini ke kalender saya</translation>
 <translation id="8244387390464017490">Sesuaikan halaman tab baru</translation>
+<translation id="824542549449245880">Tutup Gemini</translation>
 <translation id="8250920743982581267">Dokumen</translation>
 <translation id="8258734532103758067">Saya telah mengekspor data saya</translation>
 <translation id="8258999165172757081">Ditambahkan</translation>
@@ -2430,6 +2414,7 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="8439758443371991593">Sembunyikan Tambahkan ke Daftar Bacaan</translation>
 <translation id="8443986842926457191">URL berisi lebih dari 2048 karakter</translation>
 <translation id="8449869326050867919">Sandi dibagikan</translation>
+<translation id="8473367210869452063">Untuk berinteraksi dengan situs ini, hentikan tugas yang sedang berjalan atau tunggu hingga Gemini menyelesaikan tugas</translation>
 <translation id="8473815223723723001">Edit Gambar dengan Gemini</translation>
 <translation id="8473863474539038330">Alamat dan lainnya</translation>
 <translation id="8474378002946546633">Izinkan pemberitahuan</translation>
@@ -2496,7 +2481,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="8639963783467694461">Setelan Isi-otomatis</translation>
 <translation id="8642417828095157370">Tab dibagikan untuk menghasilkan jawaban yang lebih relevan</translation>
 <translation id="8643403533759285912">Hapus Grup</translation>
-<translation id="8646357898207744479">Lens</translation>
 <translation id="8654802032646794042">Batal</translation>
 <translation id="8655861111558401309">Pilih Hapus Data Penjelajahan</translation>
 <translation id="8659875081143553823">Tunggu sebentar</translation>
@@ -2589,11 +2573,13 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="8900845556227858314">Aplikasi Browser</translation>
 <translation id="8903042868629070803">Jika Anda berusia 18 tahun ke atas, Google juga menggunakan histori Anda untuk <ph name="BEGIN_LINK" />melatih model AI generatif<ph name="END_LINK" />. Anda dapat <ph name="BEGIN_LINK" />menonaktifkannya<ph name="END_LINK" /> kapan saja untuk percakapan mendatang.</translation>
 <translation id="890565330728586731">Kembali</translation>
+<translation id="8907218563710492903">Selalu</translation>
 <translation id="8907722425137681851">Cari di halaman…</translation>
 <translation id="8909135823018751308">Bagikan...</translation>
 <translation id="8909459547399237818">Pilih Pengelola Sandi, lalu ketuk Tambahkan Widget</translation>
 <translation id="891282356902782456">Sandi ini hanya disimpan ke perangkat ini. Untuk menggunakannya di perangkat lain, simpan sandi di Akun Google Anda, <ph name="EMAIL" />.</translation>
 <translation id="8915916167043355778">Tutup semua</translation>
+<translation id="8917404568798356367"><ph name="WEBSITE" /> ingin mendownload file dan menambahkannya ke kalender Anda.</translation>
 <translation id="892185197271200809">Semua orang akan langsung kehilangan akses ke grup tab “<ph name="GROUP_NAME" />", dan grup tersebut akan dihapus dari semua perangkat</translation>
 <translation id="8923178205567790913">Sandi</translation>
 <translation id="8926498511977337209">Menjelajah dalam mode Samaran</translation>
@@ -2628,7 +2614,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="9029650858822697271">Anda telah logout</translation>
 <translation id="9030785788945687215">Gmail</translation>
 <translation id="9032405509996909363">Konfirmasi penghapusan data penjelajahan</translation>
-<translation id="9038526468059454274">Buat ringkasan dengan</translation>
 <translation id="9039373489628511875">Bandwidth</translation>
 <translation id="9042363670218758847">Beralih ke tata letak yang dirancang untuk penelusuran cepat</translation>
 <translation id="9042893549633094279">Privasi dan keamanan</translation>
@@ -2650,12 +2635,10 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="9090979472668095374">Ucapkan jawaban</translation>
 <translation id="9094033019050270033">Perbarui sandi</translation>
 <translation id="9098541895599151034">Hapus <ph name="NUMBER_OF_ACCOUNTS" /> Sandi?</translation>
-<translation id="909874878420399003">Kirim otomatis</translation>
 <translation id="9099233023029360602">Selalu tanyakan akun yang akan digunakan</translation>
 <translation id="9099821309562615674">Pastikan teks yang ingin Anda terjemahkan terlihat jelas dan berada dalam bingkai.</translation>
 <translation id="9100610230175265781">Frasa sandi diwajibkan</translation>
 <translation id="91023216973987714">Metode pembayaran</translation>
-<translation id="9106655997975673326">Dari "<ph name="SOURCE_DEVICE" />"</translation>
 <translation id="9107664647686727385">Periksa sandi yang telah dibobol</translation>
 <translation id="9115035712231910133">Gambar terlampir {title}</translation>
 <translation id="9119764377203471454">Tidak dapat menambahkan lampiran</translation>
@@ -2680,7 +2663,6 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="9183733013282108610">Penelusuran Samaran</translation>
 <translation id="9186762474139509529">Mulai logging</translation>
 <translation id="9191031968346938109">Tambahkan ke…</translation>
-<translation id="9200875785104711666"><ph name="TIME" /> h lalu</translation>
 <translation id="9203093465376646297">Tugas berlanjut</translation>
 <translation id="9203116392574189331">Handoff</translation>
 <translation id="9203951165704618409">Pindahkan kolom URL dari atas ke bawah untuk mendapatkan pengalaman penjelajahan yang disesuaikan.</translation>
@@ -2719,6 +2701,7 @@ Anda dapat memulai ulang kapan saja.</translation>
 <translation id="973788791897303708">Grup tab ini penuh</translation>
 <translation id="981498610235328462">Organisasi mengizinkan Anda login hanya dengan akun tertentu. Akun yang tidak diizinkan akan disembunyikan.</translation>
 <translation id="984275831282074731">Metode pembayaran</translation>
+<translation id="98469283110283864">Tutup tab dan akhiri tugas?</translation>
 <translation id="985379595344853742">Tutup semua tab Samaran</translation>
 <translation id="988141524645182168">Perangkat Lainnya</translation>
 <translation id="994184244350700431">Di Google Wallet untuk <ph name="USER_EMAIL" /></translation>

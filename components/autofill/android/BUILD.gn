@@ -178,7 +178,6 @@ android_resources("autofill_browser_resources") {
     "browser/java/res/drawable/autofill_sad_tab.xml",
     "browser/java/res/drawable/car_spark.xml",
     "browser/java/res/drawable/card_generic_spark.xml",
-    "browser/java/res/drawable/card_generic_vector.xml",
     "browser/java/res/drawable/chrome_product.xml",
     "browser/java/res/drawable/directions_car.xml",
     "browser/java/res/drawable/flight.xml",
@@ -264,7 +263,6 @@ android_library("main_autofill_java") {
   ]
   sources = [
     "java/src/org/chromium/components/autofill/AddressNormalizer.java",
-    "java/src/org/chromium/components/autofill/AtMemoryPayload.java",
     "java/src/org/chromium/components/autofill/AutofillAddressEditorUiInfo.java",
     "java/src/org/chromium/components/autofill/AutofillAddressUiComponent.java",
     "java/src/org/chromium/components/autofill/AutofillAiPayload.java",
@@ -299,7 +297,6 @@ android_library("main_autofill_java") {
 generate_jni("main_autofill_jni_headers") {
   sources = [
     "java/src/org/chromium/components/autofill/AddressNormalizer.java",
-    "java/src/org/chromium/components/autofill/AtMemoryPayload.java",
     "java/src/org/chromium/components/autofill/AutofillAddressEditorUiInfo.java",
     "java/src/org/chromium/components/autofill/AutofillAddressUiComponent.java",
     "java/src/org/chromium/components/autofill/AutofillAiPayload.java",
@@ -358,7 +355,6 @@ android_library("payments_autofill_java") {
     "java/src/org/chromium/components/autofill/payments/TouchToFillDisplayOptions.java",
   ]
   deps = [
-    "//components/autofill/core/browser/data_model/payments:mojo_bindings_java",
     "//third_party/android_deps:guava_android_java",
     "//third_party/androidx:androidx_annotation_annotation_java",
     "//third_party/jni_zero:jni_zero_java",

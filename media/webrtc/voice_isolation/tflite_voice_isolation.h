@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/component_export.h"
@@ -17,7 +18,7 @@
 #include "base/time/time.h"
 #include "base/types/expected.h"
 #include "media/webrtc/voice_isolation/spectral_voice_isolation_component.h"
-#include "media/webrtc/voice_isolation/speech_mask_estimator.h"
+#include "media/webrtc/voice_isolation/speech_mask_and_noise_estimator.h"
 #include "media/webrtc/voice_isolation/voice_isolation_component.h"
 #include "third_party/tflite/src/tensorflow/lite/interpreter.h"
 #include "third_party/tflite/src/tensorflow/lite/model_builder.h"
@@ -32,29 +33,22 @@ namespace media {
 // remove all noise in the input signal preserving only human speech. The model
 // has two outputs: the dereverberated output (noise and reverberation removed)
 // and the denoising-only output (noise removed, reverberation kept).
-// ProcessAudio() returns a mix of both that is mostly the dereverberated output
-// and keeps a little of the room reverberation. The speech mask that
-// SpeechMask() returns is estimated from the denoising-only output alone.
+// ProcessAudio() writes a mix of both into `output_dfts` that is mostly the
+// dereverberated output and keeps a little of the room reverberation. Both the
+// speech mask returned by SpeechMask() and the removed-noise power returned by
+// ProcessAudio() are estimated from the denoising-only output alone.
 class COMPONENT_EXPORT(MEDIA_WEBRTC) TfLiteVoiceIsolation
     : public SpectralVoiceIsolationComponent {
  public:
   ~TfLiteVoiceIsolation() override;
 
-  // This method takes a stack of two complex DFT coefficients of 20ms each with
-  // a 50% overlap.
-  void ProcessAudio(base::span<const float> input_dfts,
-                    base::span<float> output_dfts) override;
+  std::optional<double> ProcessAudio(base::span<const float> input_dfts,
+                                     base::span<float> output_dfts) override;
 
   size_t FrameSize() const override;
   size_t FramesPerSecond() const override;
   void ClearBuffers() override;
   base::TimeDelta AlgorithmicDelay() const override;
-
-  // 161 values, one per bin of the 16kHz DFTs, from DC to Nyquist. Estimated
-  // over the window of the first input DFT of the call (so it lags the second
-  // DFT by 10 ms); see SpectralVoiceIsolationComponent::SpeechMask() for the
-  // boundary limitations at DC (bin 0), Nyquist (bin 160), and the top bins
-  // near 8 kHz (bins 158..160).
   base::span<const float> SpeechMask() const override;
 
   // Creates a TfLiteVoiceIsolation running `model`, which needs to outlive the
@@ -64,8 +58,9 @@ class COMPONENT_EXPORT(MEDIA_WEBRTC) TfLiteVoiceIsolation
   // them, and the audio service then stops using the model:
   // - All ops are supported by optimization_guide::TFLiteOpResolver
   //   (kInterpreterCreationFailed).
-  // - One float32 input with 640 elements (two 16 kHz DFTs, see
-  //   ProcessAudio()) and one float32 output with 1280 elements (per bin:
+  // - One float32 input with 640 elements (two 20 ms 16 kHz DFTs with 50%
+  //   overlap, see tflite_voice_isolation.cc) and one float32 output with
+  //   1280 elements (per bin:
   //   dereverberated re, im, then denoising-only re, im). Both live in the
   //   interpreter arena: they are neither constant model data nor resized
   //   during Invoke() (kIncompatibleModel).
@@ -119,9 +114,10 @@ class COMPONENT_EXPORT(MEDIA_WEBRTC) TfLiteVoiceIsolation
   std::vector<float> temp_output_;
 
   // Denoising-only output of the last model call, unpacked into two 16-byte
-  // aligned DFTs for SpeechMaskEstimator::Estimate() and the output mix.
+  // aligned DFTs for SpeechMaskAndNoiseEstimator::Estimate() and the output
+  // mix.
   base::AlignedHeapArray<float> denoising_only_dfts_;
-  SpeechMaskEstimator speech_mask_estimator_;
+  SpeechMaskAndNoiseEstimator speech_mask_and_noise_estimator_;
   // Declared after `interpreter_`, which owns the resource variables.
   std::vector<ResourceVariableState> resource_variables_;
 

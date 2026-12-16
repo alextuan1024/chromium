@@ -113,6 +113,23 @@ source_set("file_security_util") {
   public_deps = [ "//base" ]
 }
 
+source_set("config_dir_security") {
+  sources = [
+    "config_dir_entry_security.cc",
+    "config_dir_entry_security.h",
+    "config_dir_security.cc",
+    "config_dir_security.h",
+    "secure_delete.cc",
+    "secure_delete.h",
+  ]
+  public_deps = [ "//base" ]
+  deps = [
+    ":file_security_util",
+    ":security_descriptor",
+    "//remoting/base:os_utils",
+  ]
+}
+
 component("rdp_window") {
   sources = [
     "com_imported_mstscax.h",
@@ -164,8 +181,6 @@ source_set("win") {
     "host_window_win_util.h",
     "input_extra_info.cc",
     "input_extra_info.h",
-    "io_completion_port_drainer.cc",
-    "io_completion_port_drainer.h",
     "launch_process_with_token.cc",
     "launch_process_with_token.h",
     "mouse_cursor_monitor_win.cc",
@@ -252,6 +267,8 @@ source_set("unit_tests") {
 
   sources = [
     "chromoting_module_unittest.cc",
+    "config_dir_entry_security_unittest.cc",
+    "config_dir_security_unittest.cc",
     "default_audio_device_change_detector_unittest.cc",
     "desktop_event_handler_unittest.cc",
     "evaluate_d3d_unittest.cc",
@@ -262,10 +279,10 @@ source_set("unit_tests") {
     "hang_watchdog_unittest.cc",
     "host_window_win_util_unittest.cc",
     "input_extra_info_unittest.cc",
-    "io_completion_port_drainer_unittest.cc",
     "launch_process_with_token_unittest.cc",
     "mouse_cursor_monitor_win_unittest.cc",
     "rdp_client_unittest.cc",
+    "secure_delete_unittest.cc",
     "unprivileged_process_delegate_unittest.cc",
     "wts_session_process_delegate_unittest.cc",
     "wts_terminal_monitor_unittest.cc",
@@ -273,6 +290,7 @@ source_set("unit_tests") {
 
   deps = [
     ":chromoting_module",
+    ":config_dir_security",
     ":file_security_util",
     ":win",
     "//base/test:test_support",
@@ -386,7 +404,6 @@ template("remoting_me2me_host_executable") {
       ":dpi_aware_exe_manifest",
       ":remoting_core",
       ":remoting_windows_resources",
-      "//base:clang_profiling_buildflags",
       "//remoting/host:host_main_headers",
     ]
 
@@ -395,12 +412,9 @@ template("remoting_me2me_host_executable") {
       "entry_point.cc",
     ]
 
-    if (!is_asan && !use_clang_profiling) {
+    if (remoting_use_host_entry_point) {
       no_default_deps = true
-      ldflags = [
-        "/ENTRY:HostEntryPoint",
-        # "/NODEFAULTLIB",
-      ]
+      ldflags = [ "/ENTRY:HostEntryPoint" ]
     }
   }
 }
@@ -550,7 +564,6 @@ executable("remoting_desktop") {
   deps = [
     ":remoting_core",
     ":remoting_windows_resources",
-    "//base:clang_profiling_buildflags",
     "//remoting/host:host_main_headers",
   ]
 
@@ -565,12 +578,9 @@ executable("remoting_desktop") {
     "entry_point.cc",
   ]
 
-  if (!is_asan && !use_clang_profiling) {
+  if (remoting_use_host_entry_point) {
     no_default_deps = true
-    ldflags = [
-      "/ENTRY:HostEntryPoint",
-      # "/NODEFAULTLIB",
-    ]
+    ldflags = [ "/ENTRY:HostEntryPoint" ]
   }
 }
 
@@ -589,6 +599,11 @@ executable("remoting_native_messaging_host") {
     "$root_gen_dir/remoting/version.rc",
     "../setup/me2me_native_messaging_host_entry_point.cc",
   ]
+
+  if (remoting_use_host_entry_point) {
+    no_default_deps = true
+    ldflags = [ "/ENTRY:HostEntryPoint" ]
+  }
 }
 
 remoting_localize("remoting_windows_resources") {

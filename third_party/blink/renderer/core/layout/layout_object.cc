@@ -57,6 +57,7 @@
 #include "third_party/blink/renderer/core/dom/column_pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/element_traversal.h"
 #include "third_party/blink/renderer/core/dom/first_letter_pseudo_element.h"
+#include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/scroll_marker_pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
@@ -136,6 +137,7 @@
 #include "third_party/blink/renderer/core/layout/table/layout_table_section.h"
 #include "third_party/blink/renderer/core/layout/unpositioned_float.h"
 #include "third_party/blink/renderer/core/overscroll/overscroll_area_tracker.h"
+#include "third_party/blink/renderer/core/overscroll/overscroll_utils.h"
 #include "third_party/blink/renderer/core/page/autoscroll_controller.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/clip_path_clipper.h"
@@ -146,6 +148,7 @@
 #include "third_party/blink/renderer/core/paint/paint_property_tree_builder.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_detector.h"
 #include "third_party/blink/renderer/core/scroll/scroll_into_view_util.h"
+#include "third_party/blink/renderer/core/style/animated_color.h"
 #include "third_party/blink/renderer/core/style/computed_style_base_constants.h"
 #include "third_party/blink/renderer/core/style/computed_style_constants.h"
 #include "third_party/blink/renderer/core/style/content_data.h"
@@ -247,13 +250,13 @@ bool MaybeHasNativeBackgroundPainter(Node* node) {
     return false;
   }
 
-  NativePaintWorkletData* npw_data =
-      element_animations->GetBackgroundColorNpwData();
-  if (!npw_data) {
+  DeferredCompositingData* deferred_compositing_data =
+      element_animations->GetBackgroundColorDeferredCompositingData();
+  if (!deferred_compositing_data) {
     return false;
   }
 
-  switch (npw_data->GetCompositedPaintStatus()) {
+  switch (deferred_compositing_data->GetCompositedPaintStatus()) {
     case ElementAnimations::CompositedPaintStatus::kComposited:
     case ElementAnimations::CompositedPaintStatus::kNeedsRepaint:
       return true;
@@ -269,21 +272,21 @@ bool NeedsForcedUpdateForBackgroundPainter(Node* node,
   Element* element = To<Element>(node);
   ElementAnimations* element_animations = element->GetElementAnimations();
   CHECK(element_animations);
-  NativePaintWorkletData* npw_data =
-      element_animations->GetBackgroundColorNpwData();
-  CHECK(npw_data);
-  if (npw_data->NeedsKeyframeSnapshotUpdate()) {
+  DeferredCompositingData* deferred_compositing_data =
+      element_animations->GetBackgroundColorDeferredCompositingData();
+  CHECK(deferred_compositing_data);
+  if (deferred_compositing_data->NeedsKeyframeSnapshotUpdate()) {
     return true;
   }
 
-  if (npw_data->GetCompositedPaintStatus() ==
+  if (deferred_compositing_data->GetCompositedPaintStatus() ==
       ElementAnimations::CompositedPaintStatus::kNeedsRepaint) {
     // Requires a fresh compositing decision.
     return true;
   }
 
   if (background_color_changed) {
-    const Animation* animation = npw_data->GetAnimation();
+    const Animation* animation = deferred_compositing_data->GetAnimation();
     CHECK(animation);
     if (!animation->effect()->Progress().has_value()) {
       // Color change due to a style update while the animation is not in
@@ -414,7 +417,12 @@ struct SameSizeAsLayoutObject : public GarbageCollected<SameSizeAsLayoutObject>,
   Member<void*> members[6];
 };
 
+// TODO(layout-dev): Re-enable when we find a way of matching the structure size
+// across all platforms. This got disabled in crrev.com/c/8887050 (check
+// individual patch sets to see what *didn't* work).
+#if 0
 ASSERT_SIZE(LayoutObject, SameSizeAsLayoutObject);
+#endif
 
 LayoutObject* LayoutObject::CreateObject(Element* element,
                                          const ComputedStyle& style) {
@@ -1655,6 +1663,15 @@ bool HasPropagatedLayoutObjects(const LayoutObject* object) {
   return false;
 }
 
+// Returns true if |object| is display-locked and clean itself, so layout
+// invalidation from its subtree should stop here without scheduling layout or
+// marking ancestors.
+bool ShouldBlockLayoutInvalidation(const LayoutObject* object) {
+  return !object->SelfNeedsFullLayout() &&
+         object->ChildLayoutBlockedByDisplayLock() &&
+         !HasPropagatedLayoutObjects(object);
+}
+
 }  // namespace
 
 void LayoutObject::MarkContainerChainForLayout(bool schedule_relayout) {
@@ -1675,6 +1692,9 @@ void LayoutObject::MarkContainerChainForLayout(bool schedule_relayout) {
 
   LayoutObject* object = Container();
   LayoutObject* last = this;
+  if (ShouldBlockLayoutInvalidation(last)) {
+    return;
+  }
 
   bool simplified_normal_flow_layout = NeedsSimplifiedLayoutOnly();
   while (object) {
@@ -1682,25 +1702,7 @@ void LayoutObject::MarkContainerChainForLayout(bool schedule_relayout) {
       return;
     }
 
-    // Note that if the last element we processed was blocked by a display lock,
-    // and the reason we're propagating a change is that a subtree needed layout
-    // (ie |last| doesn't need either self layout or positioned movement
-    // layout), then we can return and stop the dirty bit propagation. Note that
-    // it's not enough to check |object|, since the element that is actually
-    // locked needs its child bits set properly, we need to go one more
-    // iteration after that.
-    if (!last->SelfNeedsFullLayout() &&
-        last->ChildLayoutBlockedByDisplayLock() &&
-        !HasPropagatedLayoutObjects(last)) {
-      return;
-    }
-
-    // Don't mark the outermost object of an unrooted subtree. That object will
-    // be marked when the subtree is added to the document.
     LayoutObject* container = object->Container();
-    if (!container && !IsA<LayoutView>(object))
-      return;
-
     if (!last->IsTextOrSVGChild() && last->Style().HasOutOfFlowPosition()) {
       object = last->ContainingBox();
       container = object->Container();
@@ -1708,7 +1710,10 @@ void LayoutObject::MarkContainerChainForLayout(bool schedule_relayout) {
     }
 
     if (simplified_normal_flow_layout) {
-      if (object->NeedsSimplifiedLayout()) {
+      // Full child layout subsumes simplified layout; stopping here also avoids
+      // walking past subtree layout roots already marked with
+      // ChildNeedsFullLayout() during PerformLayout().
+      if (object->NeedsSimplifiedLayout() || object->ChildNeedsFullLayout()) {
         return;
       }
       object->SetNeedsSimplifiedLayout(true);
@@ -1734,6 +1739,9 @@ void LayoutObject::MarkContainerChainForLayout(bool schedule_relayout) {
     object->MarkSelfPaintingLayerForVisualOverflowRecalc();
 
     last = object;
+    if (ShouldBlockLayoutInvalidation(last)) {
+      return;
+    }
     if (allow_subtree_layout_root && ObjectIsRelayoutBoundary(last)) {
       GetFrameView()->ScheduleRelayoutOfSubtree(*last);
       return;
@@ -1867,24 +1875,16 @@ static inline bool ShouldInvalidateBeyond(LayoutObject* o) {
 
 inline void LayoutObject::InvalidateContainerIntrinsicLogicalWidths() {
   NOT_DESTROYED();
-
-  LayoutObject* o = Container();
-  while (o &&
-         (!o->IntrinsicLogicalWidthsDirty() || ShouldInvalidateBeyond(o))) {
-    LayoutObject* container = o->Container();
-
-    // Don't invalidate the outermost object of an unrooted subtree. That object
-    // will be invalidated when the subtree is added to the document.
-    if (!container && !IsA<LayoutView>(o))
-      break;
-
-    o->intrinsic_logical_widths_dirty_ = true;
+  LayoutObject* object = Container();
+  while (object && (!object->IntrinsicLogicalWidthsDirty() ||
+                    ShouldInvalidateBeyond(object))) {
+    object->intrinsic_logical_widths_dirty_ = true;
     // A positioned object has no effect on the min/max width of its containing
     // block ever. We can optimize this case and not go up any further.
-    if (o->Style().HasOutOfFlowPosition()) {
+    if (object->Style().HasOutOfFlowPosition()) {
       break;
     }
-    o = container;
+    object = object->Container();
   }
 }
 
@@ -2033,9 +2033,12 @@ bool LayoutObject::ComputeIsFixedContainer(const ComputedStyle& style) const {
     return true;
   }
   // https://github.com/WICG/html-in-canvas
-  const auto* element = DynamicTo<Element>(GetNode());
-  if (element && element->CanvasForDrawing()) {
-    return true;
+  if (style.IsInCanvasSubtree()) {
+    if (const auto* element = DynamicTo<Element>(GetNode())) {
+      if (element->CanvasForDrawing()) {
+        return true;
+      }
+    }
   }
   // Direct children of `<canvas content=drawable>` also contain fixed/absolute
   // positioned descendants so they cannot escape the canvas subtree.
@@ -2603,7 +2606,7 @@ String LayoutObject::DecoratedName() const {
 
   // If we don't have a style yet our "attributes" are meaningless.
   if (!style_) {
-    return name.ToString();
+    return name.ReleaseString();
   }
 
   Vector<const char*> attributes;
@@ -2655,7 +2658,7 @@ String LayoutObject::DecoratedName() const {
     name.Append(")");
   }
 
-  return name.ToString();
+  return name.ReleaseString();
 }
 
 String LayoutObject::ToString() const {
@@ -2666,7 +2669,7 @@ String LayoutObject::ToString() const {
     builder.Append(' ');
     builder.Append(node->ToString());
   }
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 String LayoutObject::DebugName() const {
@@ -2678,7 +2681,7 @@ String LayoutObject::DebugName() const {
     name.Append(' ');
     name.Append(node->DebugName());
   }
-  return name.ToString();
+  return name.ReleaseString();
 }
 
 DOMNodeId LayoutObject::OwnerNodeId(bool is_internal_content) const {
@@ -3016,7 +3019,7 @@ HitTestResult LayoutObject::HitTestForOcclusion(
   LocalFrame* frame = GetDocument().GetFrame();
   DCHECK(!frame->View()->NeedsLayout());
   HitTestRequest::HitTestRequestType hit_type =
-      HitTestRequest::kIgnorePointerEventsNone | HitTestRequest::kReadOnly |
+      HitTestRequest::kIgnorePointerEvents | HitTestRequest::kReadOnly |
       HitTestRequest::kIgnoreClipping |
       HitTestRequest::kIgnoreZeroOpacityObjects |
       HitTestRequest::kHitTestVisualOverflow;
@@ -3751,8 +3754,10 @@ void LayoutObject::StyleDidChange(
 
   if (diff.NeedsNormalPaintInvalidation() && old_style &&
       !InvisibleBeforeAndAfterStyleChange(*this, old_style, new_style)) {
-    if (ResolveColor(*old_style, GetCSSPropertyBackgroundColor()) !=
-            ResolveColor(new_style, GetCSSPropertyBackgroundColor()) ||
+    if (old_style->VisitedDependentAnimatedColor(
+            GetCSSPropertyBackgroundColor()) !=
+            new_style.VisitedDependentAnimatedColor(
+                GetCSSPropertyBackgroundColor()) ||
         old_style->BackgroundLayers() != new_style.BackgroundLayers()) {
       SetBackgroundNeedsFullPaintInvalidation();
     }
@@ -4044,15 +4049,42 @@ gfx::QuadF LayoutObject::AncestorToLocalQuad(
 LayoutHTMLCanvas* LayoutObject::CanvasForDrawingLayoutObject() const {
   NOT_DESTROYED();
   // TODO(crbug.com/532229486): Support element canvas transform for SVG.
-  if (!IsBoxModelObject() || IsSVGChild()) {
+  if (!IsBoxModelObject() || IsSVGChild() || !Style().IsInCanvasSubtree()) {
     return nullptr;
   }
-  if (const auto* element = DynamicTo<Element>(GetNode())) {
-    if (HTMLCanvasElement* canvas = element->CanvasForDrawing()) {
-      return DynamicTo<LayoutHTMLCanvas>(canvas->GetLayoutObject());
+  const auto* element = DynamicTo<Element>(GetNode());
+  if (!element) {
+    return nullptr;
+  }
+  HTMLCanvasElement* canvas = element->CanvasForDrawing();
+  if (!canvas) {
+    return nullptr;
+  }
+  auto* canvas_layout = DynamicTo<LayoutHTMLCanvas>(canvas->GetLayoutObject());
+  if (!canvas_layout) {
+    return nullptr;
+  }
+  // `CanvasForDrawing()` only matches a <canvas> in the same document, so if
+  // this document has no active top-layer elements, this object cannot have
+  // escaped its canvas into the top layer.
+  if (GetDocument().TopLayerElements().empty()) {
+    return canvas_layout;
+  }
+  // Check whether this element or any flat-tree ancestor up to `canvas` is
+  // rendered in the top layer. Checking `ComputedStyle` rather than layout
+  // ancestry works before `AddChild()` during `SetStyle()`.
+  if (Style().IsRenderedInTopLayer(*element)) {
+    return nullptr;
+  }
+  for (const Element* ancestor = FlatTreeTraversal::ParentElement(*element);
+       ancestor && ancestor != canvas;
+       ancestor = FlatTreeTraversal::ParentElement(*ancestor)) {
+    if (const ComputedStyle* ancestor_style = ancestor->GetComputedStyle();
+        ancestor_style && ancestor_style->IsRenderedInTopLayer(*ancestor)) {
+      return nullptr;
     }
   }
-  return nullptr;
+  return canvas_layout;
 }
 
 void LayoutObject::MapLocalToAncestor(const LayoutBoxModelObject* ancestor,
@@ -4505,31 +4537,21 @@ PhysicalOffset LayoutObject::OffsetFromOverscrollContainer(
     return PhysicalOffset();
   }
 
-  OverscrollAreaTracker* tracker =
-      To<Element>(container->GetNode())->GetOverscrollAreaTracker();
-  if (!tracker) {
-    return PhysicalOffset();
-  }
-  const VectorOf<Element>& overscroll_areas = tracker->DOMSortedElements();
   // If we have a non-overlay overscroll area, the content is shifted by the
   // scroll of all overscroll areas, and each individual overscroll area is
   // shifted by each one before it.
-  wtf_size_t affecting_overscroll_areas =
+  const Element* stop_before =
       IsOverscrollAreaParent()
-          ? overscroll_areas.Find(
-                &To<PseudoElement>(GetNode())->UltimateOriginatingElement())
-          : overscroll_areas.size();
-  CHECK_LE(affecting_overscroll_areas, overscroll_areas.size());
+          ? &To<PseudoElement>(GetNode())->UltimateOriginatingElement()
+          : nullptr;
 
   PhysicalOffset offset;
-  for (wtf_size_t i = 0; i < affecting_overscroll_areas; ++i) {
-    auto* area_parent =
-        overscroll_areas[i]->GetPseudoElement(kPseudoIdOverscrollAreaParent);
-    if (auto* area_parent_object =
-            area_parent ? area_parent->GetLayoutObject() : nullptr) {
-      offset += OffsetFromScrollableContainer(area_parent_object, mode);
-    }
-  }
+  OverscrollUtils::ForEachPushAreaParent(
+      *To<Element>(container->GetNode()),
+      [&](const LayoutBox& area_parent_box) {
+        offset += OffsetFromScrollableContainer(&area_parent_box, mode);
+      },
+      stop_before);
   return offset;
 }
 
@@ -4761,17 +4783,23 @@ void LayoutObject::SetNeedsPaintPropertyUpdate() {
                       kPseudoIdOverscrollAreaParent)) {
             if (auto* object = overscroll_area_parent->GetLayoutObject()) {
               object->needs_paint_property_update_ = true;
-              object->SetDescendantNeedsPaintPropertyUpdate();
+              if (LayoutObject* parent = object->Parent()) {
+                parent->SetDescendantNeedsPaintPropertyUpdate();
+              }
             }
           }
         }
 
         container->needs_paint_property_update_ = true;
-        // Note that we mark descendants needing property update starting from
-        // container, as opposed to container's parent, since we invalidated the
-        // direct children of the container
-        // (::-internal-overscroll-area-parent).
-        container->SetDescendantNeedsPaintPropertyUpdate();
+        // Mark container's descendants needing property update (for its
+        // ::-internal-overscroll-area-parent children), and start ancestor
+        // propagation at container's parent so it isn't stopped if container
+        // already preserved descendant_needs_paint_property_update_ across a
+        // display lock.
+        container->descendant_needs_paint_property_update_ = true;
+        if (LayoutObject* parent = container->Parent()) {
+          parent->SetDescendantNeedsPaintPropertyUpdate();
+        }
 
         // The ::-internal-overscroll-area-parent objects of the primary <body>
         // element may reparent the LayoutView's nodes instead (or may have just
@@ -5221,7 +5249,10 @@ void LayoutObject::ImageNotifyFinished(ImageResourceContent* image) {
                  (frame && frame->IsAdFrame());
 
     if (is_ad) {
-      if (Image* img = image->GetImage()) {
+      // Only bitmap images can have HDR headroom; calling
+      // PaintImageForCurrentFrame() on an SVGImage synchronously updates its
+      // lifecycle and can re-enter layout.
+      if (Image* img = image->GetImage(); img && img->IsBitmapImage()) {
         // Headroom is on a log2 scale. 0.5f corresponds to 2^0.5 ~= 1.41x SDR
         // white.
         if (img->PaintImageForCurrentFrame().GetMaximumRenderedHdrHeadroom() >=
@@ -5681,7 +5712,9 @@ void LayoutObject::ClearPaintInvalidationFlags() {
   subtree_should_do_full_paint_invalidation_ = false;
   may_need_paint_invalidation_animated_background_image_ = false;
   should_check_layout_for_paint_invalidation_ = false;
-  descendant_should_check_layout_for_paint_invalidation_ = false;
+  if (!ChildPrePaintBlockedByDisplayLock()) {
+    descendant_should_check_layout_for_paint_invalidation_ = false;
+  }
   should_invalidate_selection_ = false;
 }
 
@@ -5819,14 +5852,6 @@ void LayoutObject::SetNeedsPrePaintSubtreeWalk(
   DCHECK(!GetDocument().InvalidationDisallowed());
   CHECK(!reasons.empty());
   pre_paint_subtree_walk_reasons_ |= reasons.ToEnumBitmask();
-  // If we're locked, mark our descendants as needing pre-paint subtree walk.
-  // This is used a signal to ensure we mark the element as needing pre-paint
-  // subtree walk when the element becomes unlocked.
-  if (ChildPrePaintBlockedByDisplayLock()) {
-    descendant_pre_paint_subtree_walk_reasons_ |= reasons.ToEnumBitmask();
-    return;
-  }
-
   if (Parent()) {
     Parent()->SetDescendantNeedsPrePaintSubtreeWalk(reasons);
   }
@@ -6090,26 +6115,6 @@ bool LayoutObject::IsBackdropForOverscrollAreaParent() const {
           kPseudoIdOverscrollAreaParent);
   return parent && overscroll_parent &&
          overscroll_parent->GetLayoutObject() == parent;
-}
-
-bool LayoutObject::IsCanvasOrInCanvasSubtree() const {
-  if (auto* element = DynamicTo<Element>(GetNode())) {
-    return element->IsCanvasOrInCanvasSubtree();
-  }
-  return IsInCanvasSubtree();
-}
-
-bool LayoutObject::IsInCanvasSubtree() const {
-  if (auto* node = GetNode()) {
-    if (auto* element = DynamicTo<Element>(node)) {
-      return element->IsInCanvasSubtree();
-    }
-    if (auto* document = DynamicTo<Document>(node)) {
-      auto* owner = document->LocalOwner();
-      return owner && owner->IsInCanvasSubtree();
-    }
-  }
-  return Parent() && Parent()->IsCanvasOrInCanvasSubtree();
 }
 
 }  // namespace blink

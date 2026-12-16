@@ -19,12 +19,20 @@ import android.graphics.drawable.shapes.PathShape;
 import android.text.TextUtils;
 
 import androidx.annotation.IntDef;
+import androidx.annotation.Px;
 import androidx.appcompat.content.res.AppCompatResources;
 
 import org.chromium.base.Callback;
-import org.chromium.base.MemoryPressureLevel;
-import org.chromium.base.MemoryPressureListener;
-import org.chromium.base.memory.MemoryPressureCallback;
+import org.chromium.base.memory_coordinator.EstimatedMemoryUsage;
+import org.chromium.base.memory_coordinator.ExecutionType;
+import org.chromium.base.memory_coordinator.InformationRetention;
+import org.chromium.base.memory_coordinator.IsStateful;
+import org.chromium.base.memory_coordinator.MemoryConsumer;
+import org.chromium.base.memory_coordinator.MemoryConsumerRegistration;
+import org.chromium.base.memory_coordinator.MemoryConsumerTraits;
+import org.chromium.base.memory_coordinator.MemoryLimit;
+import org.chromium.base.memory_coordinator.ReleaseMemoryDataAccess;
+import org.chromium.base.memory_coordinator.SupportsMemoryLimit;
 import org.chromium.base.task.PostTask;
 import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.NullMarked;
@@ -82,7 +90,6 @@ public class OmniboxImageSupplier {
                     }
                     """);
 
-    private static final String TAG = "OmniboxImageSupplier";
     private static final int MAX_IMAGE_CACHE_SIZE = 500 * ConversionUtils.BYTES_PER_KILOBYTE;
 
     /** Format keeping vector icon entries in {@link #mDrawableCache} apart from letter shapes. */
@@ -98,13 +105,18 @@ public class OmniboxImageSupplier {
     private final Context mContext;
     private final Map<GURL, List<Callback<Drawable>>> mPendingImageRequests;
     private final Map<String, Drawable.ConstantState> mDrawableCache;
-    private final MemoryPressureCallback mMemoryPressureCallback =
-            pressure -> {
-                if (pressure == MemoryPressureLevel.MODERATE
-                        || pressure == MemoryPressureLevel.CRITICAL) {
+    private final MemoryConsumer mMemoryConsumer =
+            new MemoryConsumer() {
+                @Override
+                public void onUpdateMemoryLimit(MemoryLimit memoryLimit) {}
+
+                @Override
+                public void onReleaseMemory() {
                     resetCache();
                 }
             };
+    // Spans the lifetime of this object, so try-with-resources can't be used. Closed in destroy().
+    private final MemoryConsumerRegistration mMemoryConsumerRegistration;
     private Drawable.@Nullable ConstantState mBackgroundDrawableState;
     private final int mDesiredFaviconWidthPx;
     private final int mFallbackIconSize;
@@ -132,12 +144,30 @@ public class OmniboxImageSupplier {
                 context.getResources().getDimensionPixelSize(R.dimen.tile_view_icon_text_size);
         mPendingImageRequests = new HashMap<>();
         mDrawableCache = new HashMap<>();
-        MemoryPressureListener.addCallback(mMemoryPressureCallback);
+
+        MemoryConsumerTraits traits =
+                new MemoryConsumerTraits.Builder(
+                                // LargeIconBridge cache (MAX_IMAGE_CACHE_SIZE) and ImageFetcher
+                                // in-memory cache.
+                                EstimatedMemoryUsage.SMALL,
+                                // Only drops references; the cached images are not read.
+                                ReleaseMemoryDataAccess.NONE,
+                                // Images are fetched again when needed.
+                                InformationRetention.LOSSLESS,
+                                // resetCache() completes before onReleaseMemory() returns.
+                                ExecutionType.SYNCHRONOUS)
+                        // A memory limit is not supported; the caches are only cleared on release.
+                        .setSupportsMemoryLimit(SupportsMemoryLimit.NO)
+                        // No limit is kept between calls; each release is a one-time clear.
+                        .setIsStateful(IsStateful.NO)
+                        .build();
+        mMemoryConsumerRegistration =
+                MemoryConsumerRegistration.create("OmniboxImageSupplier", traits, mMemoryConsumer);
     }
 
     /** Release any resources and deregister any callbacks created by this class. */
     public void destroy() {
-        MemoryPressureListener.removeCallback(mMemoryPressureCallback);
+        mMemoryConsumerRegistration.close();
 
         if (mIconBridge != null) {
             mIconBridge.destroy();
@@ -394,29 +424,26 @@ public class OmniboxImageSupplier {
     /**
      * Returns the native vector icon associated with the supplied match, rasterized at the
      * requested size, or {@code null} if native is not ready or the match has no vector icon.
-     * Rasterized icons are cached per icon name and size for the lifetime of this supplier, so
-     * repeated requests for the same icon are served without a native round trip.
+     * Rasterized icons are cached per icon name and pixel size for the lifetime of this supplier,
+     * so repeated requests for the same icon are served without a native round trip.
      *
      * @param match The match to retrieve the vector icon for.
      * @param isBookmark Whether the match destination is bookmarked.
-     * @param sizeDp Requested edge length of the (square) icon, in dp.
+     * @param sizePx Requested edge length of the (square) icon, in physical pixels.
      */
     public @Nullable Drawable getVectorIcon(
-            AutocompleteMatch match, boolean isBookmark, int sizeDp) {
-        if (!mNativeInitialized || sizeDp <= 0) return null;
+            AutocompleteMatch match, boolean isBookmark, @Px int sizePx) {
+        if (!mNativeInitialized || sizePx <= 0) return null;
 
         String iconName = match.getVectorIconName(isBookmark);
         if (TextUtils.isEmpty(iconName)) return null;
 
         Resources resources = mContext.getResources();
-        String cacheKey = String.format(Locale.US, VECTOR_ICON_CACHE_KEY_FORMAT, iconName, sizeDp);
+        String cacheKey = String.format(Locale.US, VECTOR_ICON_CACHE_KEY_FORMAT, iconName, sizePx);
         Drawable.ConstantState cachedState = mDrawableCache.get(cacheKey);
         if (cachedState != null) return cachedState.newDrawable(resources);
 
-        Bitmap bitmap =
-                match.getVectorIconBitmap(
-                        isBookmark, sizeDp, resources.getDisplayMetrics().density);
-        return cacheVectorIcon(cacheKey, bitmap);
+        return cacheVectorIcon(cacheKey, match.getVectorIconBitmap(isBookmark, sizePx));
     }
 
     /**
@@ -430,11 +457,11 @@ public class OmniboxImageSupplier {
     private @Nullable Drawable cacheVectorIcon(String cacheKey, @Nullable Bitmap bitmap) {
         if (bitmap == null) return null;
 
-        Resources resources = mContext.getResources();
-        // The bitmap is rasterized at the display density; mark it as such so the drawable
-        // reports an intrinsic size equal to the requested dp.
-        bitmap.setDensity(resources.getDisplayMetrics().densityDpi);
-        Drawable drawable = new BitmapDrawable(resources, bitmap);
+        // The bitmap is rasterized at an exact pixel size. Opt out of density scaling so the
+        // drawable reports that size as its intrinsic size at any display density, which keeps
+        // cached entries valid when the density changes.
+        bitmap.setDensity(Bitmap.DENSITY_NONE);
+        Drawable drawable = new BitmapDrawable(mContext.getResources(), bitmap);
         Drawable.ConstantState state = drawable.getConstantState();
         if (state != null) mDrawableCache.put(cacheKey, state);
         return drawable;

@@ -16,16 +16,19 @@
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/run_loop.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "components/mirroring/service/audio_capturing_callback.h"
 #include "components/mirroring/service/fake_socket_factory.h"
 #include "components/mirroring/service/fake_video_capture_host.h"
 #include "components/mirroring/service/mirror_settings.h"
 #include "components/mirroring/service/mirroring_features.h"
+#include "media/base/audio_capturer_source.h"
 #include "media/base/audio_codecs.h"
 #include "media/base/media_switches.h"
 #include "media/base/video_codecs.h"
@@ -43,6 +46,7 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/ip_address.h"
+#include "net/base/net_errors.h"
 #include "services/network/public/mojom/clear_data_filter.mojom.h"
 #include "services/viz/public/cpp/gpu/gpu.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -184,6 +188,10 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
                                   public ::testing::Test {
  public:
   OpenscreenSessionHostTest() = default;
+  OpenscreenSessionHostTest(
+      const std::vector<base::test::FeatureRef>& enabled_features,
+      const std::vector<base::test::FeatureRef>& disabled_features)
+      : scoped_feature_list_(enabled_features, disabled_features) {}
 
   OpenscreenSessionHostTest(const OpenscreenSessionHostTest&) = delete;
   OpenscreenSessionHostTest& operator=(const OpenscreenSessionHostTest&) =
@@ -320,7 +328,10 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
     ASSERT_TRUE(last_sent_offer_);
 
     const Offer& offer = std::get<Offer>(last_sent_offer_->body);
-    openscreen::cast::Answer answer{.udp_port = 1234};
+    openscreen::cast::Answer answer =
+        answer_ ? *answer_ : openscreen::cast::Answer{.udp_port = 1234};
+    answer.send_indexes.clear();
+    answer.ssrcs.clear();
 
     if (!offer.audio_streams.empty()) {
       answer.send_indexes.push_back(offer.audio_streams[0].stream.index);
@@ -330,6 +341,10 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
     if (!offer.video_streams.empty()) {
       answer.send_indexes.push_back(offer.video_streams[0].stream.index);
       answer.ssrcs.push_back(next_receiver_ssrc_++);
+    }
+
+    if (confirm_dscp_in_answer_) {
+      answer.receiver_rtcp_dscp = answer.send_indexes;
     }
 
     openscreen::cast::ReceiverMessage receiver_message{
@@ -756,6 +771,51 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
     ASSERT_NE(session_host_->state_, OpenscreenSessionHost::State::kStopped);
   }
 
+  // Simulates the old source's audio stream failing right before a source
+  // switch, as happens when the browser closes it as part of the switch, then
+  // switches the source tab. The stale error must not stop the session.
+  void SwitchSourceTabAfterOldAudioStreamFails() {
+    ASSERT_TRUE(session_host_->audio_capturing_callback_);
+    static_cast<media::AudioCapturerSource::CaptureCallback*>(
+        session_host_->audio_capturing_callback_.get())
+        ->OnCaptureError(media::AudioCapturerSource::ErrorCode::kSocketError,
+                         "Socket closed unexpectedly");
+    EXPECT_CALL(*this, OnError(_)).Times(0);
+    SwitchSourceTab();
+    ASSERT_NE(session_host_->state_, OpenscreenSessionHost::State::kStopped);
+    ASSERT_TRUE(session_host_->audio_capturing_callback_);
+  }
+
+  // Queues an audio capture error and then stops audio capture, as happens on
+  // any audio teardown path while the browser closes the stream. The queued
+  // error must be dropped rather than stop the session.
+  void StopCapturingAudioWithQueuedError() {
+    ASSERT_TRUE(session_host_->audio_capturing_callback_);
+    static_cast<media::AudioCapturerSource::CaptureCallback*>(
+        session_host_->audio_capturing_callback_.get())
+        ->OnCaptureError(media::AudioCapturerSource::ErrorCode::kSocketError,
+                         "Socket closed unexpectedly");
+    session_host_->StopCapturingAudio();
+
+    // Run the queued error task, if any, which was posted before this one.
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+    ASSERT_NE(session_host_->state_, OpenscreenSessionHost::State::kStopped);
+  }
+
+  // Switches the source tab after the session stopped. The switch must be
+  // ignored rather than crash or notify the observer.
+  void SwitchSourceTabAfterSessionStopped() {
+    ASSERT_EQ(session_host_->state_, OpenscreenSessionHost::State::kStopped);
+    EXPECT_CALL(*this, OnSourceChanged()).Times(0);
+    session_host_->SwitchSourceTab();
+    // Flush the observer pipe so that an unexpected OnSourceChanged() is seen.
+    session_observer_receiver_.FlushForTesting();
+    ASSERT_EQ(session_host_->state_, OpenscreenSessionHost::State::kStopped);
+  }
+
   void PushFatalAudioCaptureError() {
     ASSERT_TRUE(session_host_->state_ !=
                 OpenscreenSessionHost::State::kStopped);
@@ -806,6 +866,12 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
     answer_ = std::move(answer);
   }
 
+  void SetConfirmDscpInAnswer(bool confirm) {
+    confirm_dscp_in_answer_ = confirm;
+  }
+
+  MockUdpSocket* udp_socket() const { return socket_factory_->udp_socket(); }
+
   OpenscreenSessionHost& session_host() { return *session_host_; }
 
   bool IsRefreshTimerRunning() const {
@@ -834,6 +900,12 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
     return session_host_->audio_sender_
                ? session_host_->audio_sender_->GetTargetPlayoutDelay()
                : base::TimeDelta();
+  }
+
+  double GetVideoSenderMaxFrameRate() const {
+    return session_host_->video_sender_
+               ? session_host_->video_sender_->GetMaxFrameRate()
+               : 0.0;
   }
 
   void UpdateBandwidthEstimate(int bandwidth_estimate) {
@@ -911,6 +983,9 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
   }
 
  protected:
+  // Must be declared before `task_environment_` so feature overrides are
+  // installed before ThreadPool workers start and torn down after they join.
+  base::test::ScopedFeatureList scoped_feature_list_;
   std::unique_ptr<FakeVideoCaptureHost> video_host_;
 
   base::test::TaskEnvironment task_environment_{
@@ -934,6 +1009,7 @@ class OpenscreenSessionHostTest : public mojom::ResourceProvider,
   base::OnceClosure session_host_deletion_cb_;
   std::unique_ptr<MockSocketFactory> socket_factory_;
   std::unique_ptr<openscreen::cast::Answer> answer_;
+  bool confirm_dscp_in_answer_ = false;
 
   // Start above 100000 so receiver SSRCs never collide with sender SSRCs
   // generated by openscreen::cast::GenerateSsrc(), which selects in [1,
@@ -969,7 +1045,7 @@ TEST_F(OpenscreenSessionHostTest, AnswerWithConstraints) {
   SetAnswer(std::make_unique<openscreen::cast::Answer>(kAnswerWithConstraints));
   media::VideoCaptureParams::SuggestedConstraints expected_constraints = {
       .min_frame_size = gfx::Size(320, 180),
-      .max_frame_size = gfx::Size(1920, 1080),
+      .max_frame_size = gfx::Size(1280, 720),
       .fixed_aspect_ratio = true};
   CreateSession(SessionType::AUDIO_AND_VIDEO);
   StartSession();
@@ -984,13 +1060,121 @@ TEST_F(OpenscreenSessionHostTest, AnswerWithConstraintsLetterboxForced) {
   SetAnswer(std::make_unique<openscreen::cast::Answer>(kAnswerWithConstraints));
   media::VideoCaptureParams::SuggestedConstraints expected_constraints = {
       .min_frame_size = gfx::Size(320, 180),
-      .max_frame_size = gfx::Size(1920, 1080),
+      .max_frame_size = gfx::Size(1280, 720),
       .fixed_aspect_ratio = true};
   CreateSession(SessionType::AUDIO_AND_VIDEO);
   StartSession();
   StopSession();
   EXPECT_EQ(video_host_->GetVideoCaptureParams().SuggestConstraints(),
             expected_constraints);
+}
+
+class OpenscreenSessionHost60FpsTest : public OpenscreenSessionHostTest {
+ public:
+  OpenscreenSessionHost60FpsTest()
+      : OpenscreenSessionHostTest({features::kCastStreaming60fps}, {}) {}
+};
+
+class OpenscreenSessionHost30FpsTest : public OpenscreenSessionHostTest {
+ public:
+  OpenscreenSessionHost30FpsTest()
+      : OpenscreenSessionHostTest({}, {features::kCastStreaming60fps}) {}
+};
+
+TEST_F(OpenscreenSessionHost60FpsTest,
+       Preserves60FpsWhenAnswerOmitsDisplayAndConstraints) {
+  CreateSession(SessionType::VIDEO_ONLY);
+  StartSession();
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            60.0f);
+  EXPECT_EQ(mirror_settings()->max_frame_rate(), 60.0);
+  EXPECT_EQ(GetVideoSenderMaxFrameRate(), 60.0);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHost60FpsTest,
+       Keeps60FpsVideoCaptureWhenAnswerSupports60Fps) {
+  openscreen::cast::Answer answer_1080p60 = kAnswerWithConstraints;
+  answer_1080p60.display = openscreen::cast::DisplayDescription{
+      openscreen::cast::Dimensions{1920, 1080, {60, 1}},
+      openscreen::cast::AspectRatio{16, 9},
+      openscreen::cast::AspectRatioConstraint::kFixed,
+  };
+  SetAnswer(std::make_unique<openscreen::cast::Answer>(answer_1080p60));
+
+  CreateSession(SessionType::VIDEO_ONLY);
+  StartSession();
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            60.0f);
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_size,
+            gfx::Size(1920, 1080));
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHost30FpsTest,
+       DoesNotExceedSenderFrameRateWhenAnswerSupportsHigherFrameRate) {
+  SetAnswer(std::make_unique<openscreen::cast::Answer>(kAnswerWithConstraints));
+
+  CreateSession(SessionType::VIDEO_ONLY);
+  StartSession();
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            30.0f);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHost60FpsTest,
+       ClampsVideoCaptureFrameRateToReceiverDisplayLimit) {
+  openscreen::cast::Answer answer_24fps{.udp_port = 1234};
+  answer_24fps.display = openscreen::cast::DisplayDescription{
+      openscreen::cast::Dimensions{1280, 720, {24, 1}},
+      openscreen::cast::AspectRatio{16, 9},
+      openscreen::cast::AspectRatioConstraint::kFixed,
+  };
+  SetAnswer(std::make_unique<openscreen::cast::Answer>(answer_24fps));
+
+  CreateSession(SessionType::VIDEO_ONLY);
+  StartSession();
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            24.0f);
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_size,
+            gfx::Size(1280, 720));
+  EXPECT_EQ(mirror_settings()->max_frame_rate(), 24.0);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHost60FpsTest, IgnoresNonPositiveRecommendedFrameRate) {
+  CreateSession(SessionType::VIDEO_ONLY);
+
+  openscreen::cast::SessionConfig config(
+      1, 2, 90000, 1, std::chrono::milliseconds(400), {}, {});
+  openscreen::cast::SenderSession::ConfiguredSenders senders;
+  senders.video_sender = std::make_unique<NiceMock<MockSender>>(config);
+  senders.video_config.codec = openscreen::cast::VideoCodec::kVp8;
+
+  openscreen::cast::capture_recommendations::Recommendations recommendations;
+  recommendations.video.maximum =
+      openscreen::cast::Dimensions{1280, 720, {0, 1}};
+
+  base::RunLoop capture_started_loop;
+  base::RunLoop did_start_loop;
+  EXPECT_CALL(*this, OnGetVideoCaptureHost()).WillOnce([&]() {
+    video_host_->set_on_started_callback(capture_started_loop.QuitClosure());
+  });
+  EXPECT_CALL(*this, OnCreateAudioStream()).Times(0);
+  EXPECT_CALL(*this, OnError(_)).Times(0);
+  EXPECT_CALL(*this, OnOutboundMessage(SenderMessage::Type::kGetCapabilities));
+  EXPECT_CALL(*this, DidStart())
+      .WillOnce(InvokeWithoutArgs(&did_start_loop, &base::RunLoop::Quit));
+  session_host().OnNegotiated(nullptr, std::move(senders), recommendations);
+  capture_started_loop.Run();
+  did_start_loop.Run();
+
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            60.0f);
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_size,
+            gfx::Size(1280, 720));
+  EXPECT_EQ(mirror_settings()->max_frame_rate(), 60.0);
+  StopSession();
 }
 
 TEST_F(OpenscreenSessionHostTest, AnswerTimeout) {
@@ -1190,6 +1374,40 @@ TEST_F(OpenscreenSessionHostTest, SwitchSourceTabFromMirroring) {
   SwitchSourceTab();
   StartRemoting();
   RemotingStarted();
+  StopSession();
+}
+
+// The browser can't tell whether the session already stopped (e.g. on an audio
+// capture error) when it asks to switch the source tab, so a switch request for
+// a stopped session must be ignored. Regression test for
+// https://crbug.com/581979270.
+TEST_F(OpenscreenSessionHostTest, SwitchSourceTabAfterSessionStoppedIsIgnored) {
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  StartSession();
+  PushFatalAudioCaptureError();
+  SwitchSourceTabAfterSessionStopped();
+}
+
+// The browser closes the old tab's audio stream when it switches the source
+// tab, so an audio capture error from the old stream may be queued when the
+// switch arrives. It must not stop the session. Regression test for
+// https://crbug.com/581979270.
+TEST_F(OpenscreenSessionHostTest, SwitchSourceTabIgnoresOldAudioStreamError) {
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  StartSession();
+  SendRemotingCapabilities();
+  SwitchSourceTabAfterOldAudioStreamFails();
+  StopSession();
+}
+
+// Any audio teardown path must drop a capture error queued by the stopped
+// capturer, since the browser may have closed its stream. Regression test for
+// https://crbug.com/581979270.
+TEST_F(OpenscreenSessionHostTest, StopCapturingAudioDropsQueuedError) {
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  StartSession();
+  EXPECT_CALL(*this, OnError(_)).Times(0);
+  StopCapturingAudioWithQueuedError();
   StopSession();
 }
 
@@ -1629,6 +1847,141 @@ TEST_F(OpenscreenSessionHostTest, Vp9CodecEnabledInOffer) {
   base::test::ScopedFeatureList feature_list(media::kCastStreamingVp9);
   CreateSession(SessionType::VIDEO_ONLY);
   AssertCodecWasOffered(media::VideoCodec::kVP9);
+}
+
+TEST_F(OpenscreenSessionHostTest, DscpNotOfferedOrSetByDefault) {
+  base::HistogramTester histogram_tester;
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  const auto& offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_FALSE(offer.audio_streams.empty());
+  ASSERT_FALSE(offer.video_streams.empty());
+  for (const auto& stream : offer.audio_streams) {
+    EXPECT_FALSE(stream.stream.receiver_rtcp_dscp.has_value());
+  }
+  for (const auto& stream : offer.video_streams) {
+    EXPECT_FALSE(stream.stream.receiver_rtcp_dscp.has_value());
+  }
+
+  ASSERT_TRUE(udp_socket());
+  SetConfirmDscpInAnswer(true);
+  EXPECT_CALL(*udp_socket(), OnSetDiffServCodePoint(_)).Times(0);
+  StartSession();
+  Mock::VerifyAndClearExpectations(udp_socket());
+  histogram_tester.ExpectUniqueSample(
+      "CastStreaming.Sender.Dscp.Outcome",
+      OpenscreenSessionHost::DscpOutcome::kDisabled, 1);
+  histogram_tester.ExpectTotalCount("CastStreaming.Sender.Dscp.SetResult", 0);
+  StopSession();
+}
+
+class OpenscreenSessionHostDscpTest : public OpenscreenSessionHostTest {
+ public:
+  OpenscreenSessionHostDscpTest()
+      : OpenscreenSessionHostTest({features::kCastStreamingDscp}, {}) {}
+};
+
+TEST_F(OpenscreenSessionHostDscpTest, DscpOfferedAndSetWhenReceiverConfirms) {
+  base::HistogramTester histogram_tester;
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  const auto& offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_FALSE(offer.audio_streams.empty());
+  ASSERT_FALSE(offer.video_streams.empty());
+
+  // Sessions with video use AF41 (34) for every stream, per RFC 8837.
+  constexpr uint8_t kAf41 = 34;
+  for (const auto& stream : offer.audio_streams) {
+    EXPECT_EQ(stream.stream.receiver_rtcp_dscp, kAf41);
+  }
+  for (const auto& stream : offer.video_streams) {
+    EXPECT_EQ(stream.stream.receiver_rtcp_dscp, kAf41);
+  }
+
+  ASSERT_TRUE(udp_socket());
+  SetConfirmDscpInAnswer(true);
+  EXPECT_CALL(*udp_socket(), OnSetDiffServCodePoint(kAf41)).Times(1);
+  StartSession();
+  Mock::VerifyAndClearExpectations(udp_socket());
+  histogram_tester.ExpectUniqueSample(
+      "CastStreaming.Sender.Dscp.Outcome",
+      OpenscreenSessionHost::DscpOutcome::kMarkedWithReceiverSupport, 1);
+  histogram_tester.ExpectUniqueSample("CastStreaming.Sender.Dscp.SetResult",
+                                      net::OK, 1);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHostDscpTest, DscpMarksEvenWhenReceiverDoesNotConfirm) {
+  base::HistogramTester histogram_tester;
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  const auto& offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_FALSE(offer.audio_streams.empty());
+  ASSERT_FALSE(offer.video_streams.empty());
+
+  constexpr uint8_t kAf41 = 34;
+  for (const auto& stream : offer.audio_streams) {
+    EXPECT_EQ(stream.stream.receiver_rtcp_dscp, kAf41);
+  }
+  for (const auto& stream : offer.video_streams) {
+    EXPECT_EQ(stream.stream.receiver_rtcp_dscp, kAf41);
+  }
+
+  ASSERT_TRUE(udp_socket());
+  EXPECT_CALL(*udp_socket(), OnSetDiffServCodePoint(kAf41)).Times(1);
+  StartSession();
+  Mock::VerifyAndClearExpectations(udp_socket());
+  histogram_tester.ExpectUniqueSample(
+      "CastStreaming.Sender.Dscp.Outcome",
+      OpenscreenSessionHost::DscpOutcome::kMarkedSansReceiverSupport, 1);
+  histogram_tester.ExpectUniqueSample("CastStreaming.Sender.Dscp.SetResult",
+                                      net::OK, 1);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHostDscpTest,
+       DscpMarksEvenWhenReceiverConfirmsOnlySubset) {
+  base::HistogramTester histogram_tester;
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  const auto& offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_FALSE(offer.audio_streams.empty());
+  ASSERT_FALSE(offer.video_streams.empty());
+
+  auto partial_answer = std::make_unique<openscreen::cast::Answer>();
+  partial_answer->udp_port = 1234;
+  partial_answer->receiver_rtcp_dscp = {offer.audio_streams[0].stream.index};
+  SetAnswer(std::move(partial_answer));
+
+  constexpr uint8_t kAf41 = 34;
+  ASSERT_TRUE(udp_socket());
+  EXPECT_CALL(*udp_socket(), OnSetDiffServCodePoint(kAf41)).Times(1);
+  StartSession();
+  Mock::VerifyAndClearExpectations(udp_socket());
+  histogram_tester.ExpectUniqueSample(
+      "CastStreaming.Sender.Dscp.Outcome",
+      OpenscreenSessionHost::DscpOutcome::kMarkedSansReceiverSupport, 1);
+  histogram_tester.ExpectUniqueSample("CastStreaming.Sender.Dscp.SetResult",
+                                      net::OK, 1);
+  StopSession();
+}
+
+TEST_F(OpenscreenSessionHostDscpTest, DscpSetErrorDoesNotFailSession) {
+  base::HistogramTester histogram_tester;
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+  ASSERT_TRUE(udp_socket());
+  SetConfirmDscpInAnswer(true);
+  udp_socket()->set_dscp_result(net::ERR_NOT_IMPLEMENTED);
+
+  constexpr uint8_t kAf41 = 34;
+  EXPECT_CALL(*udp_socket(), OnSetDiffServCodePoint(kAf41)).Times(1);
+  StartSession();
+  Mock::VerifyAndClearExpectations(udp_socket());
+  histogram_tester.ExpectUniqueSample(
+      "CastStreaming.Sender.Dscp.Outcome",
+      OpenscreenSessionHost::DscpOutcome::kMarkedWithReceiverSupport, 1);
+  histogram_tester.ExpectUniqueSample("CastStreaming.Sender.Dscp.SetResult",
+                                      -net::ERR_NOT_IMPLEMENTED, 1);
+
+  // Streaming must continue normally even when setting DSCP fails.
+  CaptureOneVideoFrame();
+  StopSession();
 }
 
 TEST_F(OpenscreenSessionHostTest, Av1CodecEnabledInOffer) {
@@ -2081,6 +2434,186 @@ TEST_F(OpenscreenSessionHostTest, RemotingNegotiationMismatchedCodec) {
       openscreen::cast::capture_recommendations::Recommendations{});
   task_environment_.RunUntilIdle();
 
+  StopSession();
+}
+
+class OpenscreenSessionHostHardwareH264Only60FpsTest
+    : public OpenscreenSessionHostTest {
+ public:
+  OpenscreenSessionHostHardwareH264Only60FpsTest()
+      : OpenscreenSessionHostTest(
+            {
+                features::kCastStreaming60fps,
+#if BUILDFLAG(IS_MAC)
+                media::kCastStreamingMacHardwareH264,
+#elif BUILDFLAG(IS_WIN)
+                media::kCastStreamingWinHardwareH264,
+#endif
+            },
+            {media::kCastStreamingVp8, media::kCastStreamingVp9,
+             media::kCastStreamingAv1}) {
+  }
+};
+
+TEST_F(OpenscreenSessionHostHardwareH264Only60FpsTest,
+       OffersHardwareH264At60FpsWhenProfileReports30Fps) {
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+
+  // VA-API, V4L2, and D3D12 report 30 FPS as a placeholder. Hardware H.264
+  // must still be offered at 60 FPS rather than producing an audio-only offer.
+  SetSupportedProfiles({media::VideoEncodeAccelerator::SupportedProfile(
+      media::VideoCodecProfile::H264PROFILE_MAIN, gfx::Size{1920, 1080},
+      /*max_framerate_numerator=*/30, /*max_framerate_denominator=*/1)});
+
+  base::RunLoop run_loop;
+  EXPECT_CALL(*this, OnOutboundMessage(SenderMessage::Type::kOffer))
+      .WillOnce(InvokeWithoutArgs(&run_loop, &base::RunLoop::Quit));
+  NegotiateMirroring();
+  run_loop.Run();
+
+  AssertCodecWasOffered(media::VideoCodec::kH264,
+                        /*use_hardware_encoder=*/true);
+
+  const auto& offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_EQ(offer.video_streams.size(), 1u);
+  const auto& stream = offer.video_streams[0];
+  EXPECT_EQ(stream.max_frame_rate, (openscreen::SimpleFraction{60, 1}));
+#if BUILDFLAG(IS_MAC)
+  EXPECT_EQ(stream.stream.codec_parameter,
+            base::FeatureList::IsEnabled(media::kCastMacForceBaselineProfile)
+                ? "avc1.42002a"
+                : "avc1.4d002a");
+#else
+  EXPECT_EQ(stream.stream.codec_parameter, "avc1.4d002a");
+#endif
+  StopSession();
+}
+
+class OpenscreenSessionHostHardwareH264AndVp860FpsTest
+    : public OpenscreenSessionHostTest {
+ public:
+  OpenscreenSessionHostHardwareH264AndVp860FpsTest()
+      : OpenscreenSessionHostTest(
+            {
+                features::kCastStreaming60fps,
+                media::kCastStreamingVp8,
+#if BUILDFLAG(IS_MAC)
+                media::kCastStreamingMacHardwareH264,
+#elif BUILDFLAG(IS_WIN)
+                media::kCastStreamingWinHardwareH264,
+#endif
+            },
+            {}) {
+  }
+};
+
+TEST_F(OpenscreenSessionHostHardwareH264AndVp860FpsTest,
+       FallsBackTo30FpsHardwareBeforeDenylistingCodec) {
+  base::HistogramTester histogram_tester;
+
+  openscreen::cast::Answer answer_1080p60 = kAnswerWithConstraints;
+  answer_1080p60.display = openscreen::cast::DisplayDescription{
+      openscreen::cast::Dimensions{1920, 1080, {60, 1}},
+      openscreen::cast::AspectRatio{16, 9},
+      openscreen::cast::AspectRatioConstraint::kFixed,
+  };
+  SetAnswer(std::make_unique<openscreen::cast::Answer>(answer_1080p60));
+  CreateSession(SessionType::AUDIO_AND_VIDEO);
+
+  SetSupportedProfiles({media::VideoEncodeAccelerator::SupportedProfile(
+      media::VideoCodecProfile::H264PROFILE_MAIN, gfx::Size{1920, 1080},
+      /*max_framerate_numerator=*/30, /*max_framerate_denominator=*/1)});
+
+  base::RunLoop initial_offer_loop;
+  EXPECT_CALL(*this, OnOutboundMessage(SenderMessage::Type::kOffer))
+      .WillOnce(InvokeWithoutArgs(&initial_offer_loop, &base::RunLoop::Quit));
+  NegotiateMirroring();
+  initial_offer_loop.Run();
+  AssertCodecWasOffered(media::VideoCodec::kH264,
+                        /*use_hardware_encoder=*/true);
+  StartSession();
+
+  EXPECT_EQ(mirror_settings()->max_frame_rate(), 60.0);
+  ASSERT_TRUE(video_host_);
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            60.0f);
+
+  // First hardware failure at 60 FPS must lower to 30 FPS hardware in-place
+  // without sending a new OFFER or restarting audio capture.
+  FrameSenderConfig hw_60fps_config;
+  hw_60fps_config.use_hardware_encoder = true;
+  hw_60fps_config.max_frame_rate = 60.0;
+  hw_60fps_config.video_codec_params =
+      media::cast::VideoCodecParams{media::VideoCodec::kH264};
+
+  base::RunLoop capture_restart_loop;
+  EXPECT_CALL(*this, OnOutboundMessage(SenderMessage::Type::kOffer)).Times(0);
+  EXPECT_CALL(*this, OnGetVideoCaptureHost()).Times(0);
+  EXPECT_CALL(*this, OnCreateAudioStream()).Times(0);
+  EXPECT_CALL(*video_host_, OnStopped());
+  video_host_->set_on_started_callback(capture_restart_loop.QuitClosure());
+  PushVideoEncoderStatus(
+      hw_60fps_config,
+      media::cast::OperationalStatus::STATUS_CODEC_INIT_FAILED);
+  capture_restart_loop.Run();
+  Mock::VerifyAndClearExpectations(this);
+  Mock::VerifyAndClearExpectations(video_host_.get());
+
+  EXPECT_FALSE(media::cast::encoding_support::IsHardwareDenyListed(
+      media::VideoCodec::kH264));
+  EXPECT_EQ(mirror_settings()->max_frame_rate(), 60.0);
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            30.0f);
+  EXPECT_CALL(*video_host_, OnPaused());
+  EXPECT_CALL(*video_host_, OnResumed());
+  PauseCapturingVideo();
+  EXPECT_TRUE(TryResumeCapturingVideo());
+  video_host_->FlushForTesting();
+  Mock::VerifyAndClearExpectations(video_host_.get());
+  histogram_tester.ExpectUniqueSample(
+      "MediaRouter.MirroringService.LoweredHardwareFrameRate",
+      media::VideoCodec::kH264, 1);
+  histogram_tester.ExpectTotalCount(
+      "MediaRouter.MirroringService.DisabledHardwareCodecAndRenegotiated", 0);
+
+  // A subsequent hardware failure (still carrying the original bound 60 FPS
+  // config from OnNegotiated) must see the video sender is already at 30 FPS,
+  // denylist H.264, and renegotiate software codecs at 60 FPS.
+  base::RunLoop denylist_loop;
+  EXPECT_CALL(*this, OnOutboundMessage(SenderMessage::Type::kOffer))
+      .WillOnce(InvokeWithoutArgs(&denylist_loop, &base::RunLoop::Quit));
+  PushVideoEncoderStatus(
+      hw_60fps_config,
+      media::cast::OperationalStatus::STATUS_CODEC_INIT_FAILED);
+  denylist_loop.Run();
+
+  EXPECT_TRUE(media::cast::encoding_support::IsHardwareDenyListed(
+      media::VideoCodec::kH264));
+  histogram_tester.ExpectUniqueSample(
+      "MediaRouter.MirroringService.LoweredHardwareFrameRate",
+      media::VideoCodec::kH264, 1);
+  histogram_tester.ExpectUniqueSample(
+      "MediaRouter.MirroringService.DisabledHardwareCodecAndRenegotiated",
+      media::VideoCodec::kH264, 1);
+  AssertCodecWasNotOffered(media::VideoCodec::kH264);
+  AssertCodecWasOffered(media::VideoCodec::kVP8,
+                        /*use_hardware_encoder=*/false);
+  const auto& fallback_offer = std::get<Offer>(last_sent_offer().body);
+  ASSERT_FALSE(fallback_offer.video_streams.empty());
+  for (const auto& stream : fallback_offer.video_streams) {
+    EXPECT_EQ(stream.max_frame_rate, (openscreen::SimpleFraction{60, 1}));
+  }
+
+  base::RunLoop fallback_capture_loop;
+  EXPECT_CALL(*this, OnGetVideoCaptureHost())
+      .WillOnce([this, &fallback_capture_loop]() {
+        video_host_->set_on_started_callback(
+            fallback_capture_loop.QuitClosure());
+      });
+  GenerateAndReplyWithAnswer();
+  fallback_capture_loop.Run();
+  EXPECT_EQ(video_host_->GetVideoCaptureParams().requested_format.frame_rate,
+            60.0f);
   StopSession();
 }
 

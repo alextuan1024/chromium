@@ -46,6 +46,14 @@ class CORE_EXPORT GridGapGeometry final : public GapGeometry {
     return true;
   }
 
+  std::optional<wtf_size_t> StitchedRowGapCount(
+      const PhysicalBoxFragment& box_fragment) const override;
+
+  wtf_size_t StitchedRowGapIndex(
+      const PhysicalBoxFragment& box_fragment,
+      wtf_size_t paint_order_gap_index,
+      std::optional<wtf_size_t> cross_gap_owner_index) const override;
+
   // Fills `intersections` for a grid main gap. Grid tracks align, so every main
   // gap intersects every cross gap, and `gap_index` is not used.
   void GenerateMainIntersectionList(
@@ -54,8 +62,7 @@ class CORE_EXPORT GridGapGeometry final : public GapGeometry {
       RuleVisibilityItems rule_visibility,
       GapSegmentStateCursor& cursor,
       Vector<GapIntersection>& intersections) const override {
-    GenerateMainIntersectionListForGridAndMulticol(direction, cursor,
-                                                   intersections);
+    GenerateMainIntersectionListForGridAndMulticol(cursor, intersections);
   }
 
   // Fills `intersections` for a grid cross gap, which includes:

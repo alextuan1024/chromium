@@ -42,15 +42,6 @@ TEST_F(InfoBarFeaturesDefaultsTest, LaunchedInfoBarsAreMigratedByDefault) {
       InfoBarDelegate::KNOWN_INTERCEPTION_DISCLOSURE_INFOBAR_DELEGATE,
       InfoBarDelegate::OBSOLETE_SYSTEM_INFOBAR_DELEGATE,
       InfoBarDelegate::PIN_INFOBAR_DELEGATE,
-  };
-  for (InfoBarDelegate::InfoBarIdentifier id : kLaunched) {
-    EXPECT_TRUE(IsInfoBarMigrated(id)) << "InfoBarIdentifier " << id;
-  }
-}
-
-// Unlaunched infobars stay on the legacy path, controlled only by Finch.
-TEST_F(InfoBarFeaturesDefaultsTest, UnlaunchedInfoBarsAreNotMigratedByDefault) {
-  constexpr InfoBarDelegate::InfoBarIdentifier kUnlaunched[] = {
       InfoBarDelegate::ALTERNATE_NAV_INFOBAR_DELEGATE,
       InfoBarDelegate::AUTOMATION_INFOBAR_DELEGATE,
       InfoBarDelegate::BAD_FLAGS_INFOBAR_DELEGATE,
@@ -65,7 +56,6 @@ TEST_F(InfoBarFeaturesDefaultsTest, UnlaunchedInfoBarsAreNotMigratedByDefault) {
       InfoBarDelegate::ENABLE_LINK_CAPTURING_INFOBAR_DELEGATE,
       InfoBarDelegate::OSCRYPTASYNC_AVAILABILITY_INFOBAR_DELEGATE,
       InfoBarDelegate::LOCAL_TEST_POLICIES_APPLIED_INFOBAR,
-      InfoBarDelegate::THEME_INSTALLED_INFOBAR_DELEGATE,
       InfoBarDelegate::EXTENSION_DEV_TOOLS_INFOBAR_DELEGATE,
       InfoBarDelegate::SESSION_RESTORE_INFOBAR_DELEGATE,
       InfoBarDelegate::STARTUP_LAUNCH_INFOBAR_DELEGATE,
@@ -73,9 +63,10 @@ TEST_F(InfoBarFeaturesDefaultsTest, UnlaunchedInfoBarsAreNotMigratedByDefault) {
       InfoBarDelegate::INSTALLATION_ERROR_INFOBAR_DELEGATE,
       InfoBarDelegate::WEB_APP_BLOCKED_MIGRATION_INFOBAR_DELEGATE,
       InfoBarDelegate::EXTENSIONS_WEB_AUTH_FLOW_INFOBAR_DELEGATE,
+      InfoBarDelegate::THEME_INSTALLED_INFOBAR_DELEGATE,
   };
-  for (InfoBarDelegate::InfoBarIdentifier id : kUnlaunched) {
-    EXPECT_FALSE(IsInfoBarMigrated(id)) << "InfoBarIdentifier " << id;
+  for (InfoBarDelegate::InfoBarIdentifier id : kLaunched) {
+    EXPECT_TRUE(IsInfoBarMigrated(id)) << "InfoBarIdentifier " << id;
   }
 }
 // LINT.ThenChange(//chrome/browser/infobars/infobar_features.cc:InfoBarMigrationParams)

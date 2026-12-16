@@ -146,6 +146,7 @@ source_set("unit_tests") {
     "age_mismatch_capabilities_fetcher_unittest.mm",
     "authentication_flow_in_profile_performer_unittest.mm",
     "authentication_flow_in_profile_unittest.mm",
+    "authentication_flow_performer_unittest.mm",
     "authentication_flow_unittest.mm",
   ]
   deps = [
@@ -167,6 +168,7 @@ source_set("unit_tests") {
     "//components/sync_preferences",
     "//components/sync_preferences:test_support",
     "//components/test/ios",
+    "//google_apis",
     "//ios/chrome/app:change_profile_commands",
     "//ios/chrome/app:change_profile_continuation",
     "//ios/chrome/browser/authentication/enterprise/public:constants",
@@ -176,7 +178,6 @@ source_set("unit_tests") {
     "//ios/chrome/browser/policy/model:test_support",
     "//ios/chrome/browser/shared/model/application_context",
     "//ios/chrome/browser/shared/model/browser/test:test_support",
-    "//ios/chrome/browser/shared/model/prefs:browser_prefs",
     "//ios/chrome/browser/shared/model/profile/test",
     "//ios/chrome/browser/shared/public/commands",
     "//ios/chrome/browser/shared/public/features",
@@ -187,7 +188,6 @@ source_set("unit_tests") {
     "//ios/chrome/browser/signin/model:fake_system_identity",
     "//ios/chrome/browser/signin/model:fake_system_identity_manager",
     "//ios/chrome/browser/signin/model:system_identity",
-    "//ios/chrome/browser/signin/model:test_support",
     "//ios/chrome/browser/sync/model",
     "//ios/chrome/browser/sync/model:test_support",
     "//ios/chrome/test:test_support",

@@ -11,7 +11,6 @@ import android.os.SystemClock;
 
 import androidx.annotation.VisibleForTesting;
 
-import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
@@ -19,6 +18,7 @@ import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.segmentation_platform.client_util.HomeModulesRankingHelper;
 import org.chromium.components.segmentation_platform.InputContext;
 import org.chromium.components.segmentation_platform.PredictionOptions;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.modelutil.MVCListAdapter;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -29,7 +29,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 
 /** The mediator which implements the logic to add, update and remove modules. */
 @NullMarked
@@ -39,10 +38,7 @@ public class HomeModulesMediator {
     /** Time to wait before rejecting any module response in milliseconds. */
     public static final long MODULE_FETCHING_TIMEOUT_MS = 5000L;
 
-    // Freshness score was logged older than 24h are considered stale, and rejected.
-    static final long FRESHNESS_THRESHOLD_MS = TimeUnit.HOURS.toMillis(24);
-
-    private final MonotonicObservableSupplier<Profile> mProfileSupplier;
+    private final Profile mProfile;
     private final ModelList mModel;
     private final ModuleRegistry mModuleRegistry;
     private final ModuleDelegateHost mModuleDelegateHost;
@@ -85,15 +81,20 @@ public class HomeModulesMediator {
     private @Nullable List<String> mLatestOrderedLabels;
 
     /**
+     * @param profile The profile of the magic stack.
      * @param model The instance of {@link ModelList} of the RecyclerView.
+     * @param moduleRegistry The instance of {@link ModuleRegistry}.
+     * @param moduleDelegateHost The home surface which owns the magic stack.
+     * @param homeModulesConfigManager The manager class which handles the enabling states of
+     *     modules.
      */
     public HomeModulesMediator(
-            MonotonicObservableSupplier<Profile> profileSupplier,
+            Profile profile,
             ModelList model,
             ModuleRegistry moduleRegistry,
             ModuleDelegateHost moduleDelegateHost,
             HomeModulesConfigManager homeModulesConfigManager) {
-        mProfileSupplier = profileSupplier;
+        mProfile = profile;
         mModel = model;
         mModuleRegistry = moduleRegistry;
         mModuleDelegateHost = moduleDelegateHost;
@@ -101,7 +102,7 @@ public class HomeModulesMediator {
     }
 
     /**
-     * Shows the magic stack with profile ready.
+     * Shows the magic stack.
      *
      * @param onHomeModulesChangedCallback The callback to notify when the magic stack's visibility
      *     changes.
@@ -116,9 +117,6 @@ public class HomeModulesMediator {
             ModuleDelegate moduleDelegate,
             boolean useCachedSegmentationRanking) {
         long segmentationServiceCallTimeMs = SystemClock.elapsedRealtime();
-        Profile profile = mProfileSupplier.get();
-        assert profile != null;
-
         mOnHomeModulesChangedCallback = onHomeModulesChangedCallback;
         mModuleDelegate = moduleDelegate;
 
@@ -146,7 +144,7 @@ public class HomeModulesMediator {
         InputContext inputContext = createInputContextForSegmentation();
 
         HomeModulesRankingHelper.fetchModulesRank(
-                profile,
+                mProfile,
                 inputContext,
                 (orderedLabels) -> {
                     // It is possible that the result is received after the magic stack has been
@@ -154,6 +152,14 @@ public class HomeModulesMediator {
                     if (mHomeModulesConfigManager == null) {
                         return;
                     }
+
+                    // The NTPCardsVisible policy may disable the cards while the ranking is
+                    // fetched.
+                    if (HomeModulesUtils.areCardsDisabledByPolicy(UserPrefs.get(mProfile))) {
+                        onHomeModulesChangedCallback.run();
+                        return;
+                    }
+
                     mLatestOrderedLabels = orderedLabels;
                     long durationMs = SystemClock.elapsedRealtime() - segmentationServiceCallTimeMs;
                     List<Integer> modulesToShow =
@@ -209,7 +215,7 @@ public class HomeModulesMediator {
         for (@ModuleType int moduleType : mModuleRegistry.getAllRegisteredModuleTypes()) {
             ModuleProviderBuilder builder = mModuleRegistry.getModuleProviderBuilder(moduleType);
             if (builder.getManualRank() == null) {
-                inputContext.mergeFrom(builder.createInputContext());
+                inputContext.mergeFrom(builder.createInputContext(mProfile));
             }
         }
         return inputContext;
@@ -217,15 +223,13 @@ public class HomeModulesMediator {
 
     /** Called to notify that a module view is created. */
     void onModuleViewCreated(@ModuleType int moduleType) {
-        Profile profile = mProfileSupplier.get();
-        assert profile != null;
         ModuleProviderBuilder builder = mModuleRegistry.getModuleProviderBuilder(moduleType);
         if (builder.getManualRank() != null) {
             return;
         }
 
         HomeModulesRankingHelper.notifyCardShown(
-                profile, HomeModulesMetricsUtils.getModuleName(moduleType));
+                mProfile, HomeModulesMetricsUtils.getModuleName(moduleType));
 
         if (HomeModulesUtils.belongsToEducationalTipModule(moduleType)) {
             HomeModulesUtils.increaseImpressionCountBeforeInteraction(moduleType);
@@ -234,15 +238,13 @@ public class HomeModulesMediator {
 
     /** Called to notify that a module was clicked. */
     void onModuleClicked(@ModuleType int moduleType) {
-        Profile profile = mProfileSupplier.get();
-        assert profile != null;
         ModuleProviderBuilder builder = mModuleRegistry.getModuleProviderBuilder(moduleType);
         if (builder.getManualRank() != null) {
             return;
         }
 
         HomeModulesRankingHelper.notifyCardInteracted(
-                profile, HomeModulesMetricsUtils.getModuleName(moduleType));
+                mProfile, HomeModulesMetricsUtils.getModuleName(moduleType));
 
         if (HomeModulesUtils.belongsToEducationalTipModule(moduleType)) {
             HomeModulesMetricsUtils.recordEducationalTipModuleImpressionCountBeforeInteraction(
@@ -820,7 +822,8 @@ public class HomeModulesMediator {
             return;
         }
 
-        mEnabledModuleSet = mModuleRegistry.getEnabledModuleSet();
+        mEnabledModuleSet =
+                mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager);
     }
 
     void setModuleListToShowForTesting(List<Integer> moduleList) {

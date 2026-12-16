@@ -63,6 +63,7 @@ const char kProfileManagementId[] = "profile_management_id";
 const char kProfileManagementOidcState[] = "profile_management_oidc_state";
 const char kUserAcceptedAccountManagement[] =
     "user_accepted_account_management";
+constexpr char kAccountSwitchingTagKey[] = "account_switching_tag";
 
 // Avatar info.
 const char kLastDownloadedGAIAPictureUrlWithSizeKey[] =
@@ -395,18 +396,6 @@ ProfileAttributesEntry::GetAvatarIconWithType(
 #endif
 
   const int icon_index = GetAvatarIconIndex();
-#if BUILDFLAG(IS_WIN)
-  if (!profiles::IsModernAvatarIconIndex(icon_index)) {
-    // Return the 2x version of the old avatar, defined specifically for
-    // Windows. No special treatment is needed for modern avatars as they
-    // already have high enough resolution.
-    const int win_resource_id =
-        profiles::GetOldDefaultAvatar2xIconResourceIDAtIndex(icon_index);
-    return {ui::ResourceBundle::GetSharedInstance().GetNativeImageNamed(
-                win_resource_id),
-            AvatarIconType::kNonPlaceholder};
-  }
-#endif
   int resource_id = profiles::GetDefaultAvatarIconResourceIDAtIndex(icon_index);
   return {
       ui::ResourceBundle::GetSharedInstance().GetNativeImageNamed(resource_id),
@@ -525,8 +514,10 @@ bool ProfileAttributesEntry::IsDasherlessManagement() const {
 size_t ProfileAttributesEntry::GetAvatarIconIndex() const {
   std::string icon_url = GetString(kAvatarIconKey);
   size_t icon_index = 0;
-  if (!profiles::IsDefaultAvatarIconUrl(icon_url, &icon_index))
+  if (!profiles::IsDefaultAvatarIconUrl(icon_url, &icon_index)) {
     DLOG(WARNING) << "Unknown avatar icon: " << icon_url;
+    return profiles::GetPlaceholderAvatarIndex();
+  }
 
   return icon_index;
 }
@@ -650,6 +641,16 @@ int ProfileAttributesEntry::GetAiSubscriptionTier() const {
   return GetInteger(kAiSubscriptionKey);
 }
 
+SigninPrefs::AccountSwitchingTag
+ProfileAttributesEntry::GetAccountSwitchingTag() const {
+  int value = GetInteger(kAccountSwitchingTagKey);
+  if (value < 0 ||
+      value > std::to_underlying(SigninPrefs::AccountSwitchingTag::kMaxValue)) {
+    return SigninPrefs::AccountSwitchingTag::kNone;
+  }
+  return static_cast<SigninPrefs::AccountSwitchingTag>(value);
+}
+
 void ProfileAttributesEntry::SetIsGlicEligible(bool value) {
   if (SetBool(kIsGlicEligible, value)) {
     profile_attributes_storage_->NotifyProfileIsGlicEligibleChanged(
@@ -663,6 +664,15 @@ void ProfileAttributesEntry::SetAiSubscriptionTier(int tier) {
   if (old_value != tier) {
     profile_attributes_storage_->NotifyProfileAiSubscriptionTierUpdated(
         profile_path_, tier);
+  }
+}
+
+void ProfileAttributesEntry::SetAccountSwitchingTag(
+    SigninPrefs::AccountSwitchingTag tag) {
+  if (tag == SigninPrefs::AccountSwitchingTag::kNone) {
+    ClearValue(kAccountSwitchingTagKey);
+  } else {
+    SetInteger(kAccountSwitchingTagKey, std::to_underlying(tag));
   }
 }
 

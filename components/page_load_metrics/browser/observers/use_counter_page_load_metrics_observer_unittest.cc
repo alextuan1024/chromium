@@ -83,7 +83,7 @@ class UseCounterMetricsRecorderTest
   void HistogramBasicTest(
       const std::vector<blink::UseCounterFeature>& first_features,
       const std::vector<blink::UseCounterFeature>& second_features = {}) {
-    UseCounterMetricsRecorder recorder(/*is_in_fenced_frames_page=*/false);
+    UseCounterMetricsRecorder recorder;
     ukm::SourceId ukm_source_id = ukm::AssignNewSourceId();
 
     // Get a valid RenderFrameHost*.
@@ -368,24 +368,23 @@ TEST_F(UseCounterPageLoadMetricsObserverTest, CountDuplicatedFeatures) {
 }
 
 TEST_F(UseCounterPageLoadMetricsObserverTest, ModelContextUkmFeaturesAllowed) {
-  const auto& allowed_features =
-      UseCounterMetricsRecorder::GetAllowedUkmFeaturesForTesting();
-  EXPECT_TRUE(allowed_features.contains(WebFeature::kModelContextRegisterTool));
-  EXPECT_TRUE(allowed_features.contains(
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
+      WebFeature::kModelContextRegisterTool));
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
       WebFeature::kModelContextRegisterDeclarativeTool));
-  EXPECT_TRUE(allowed_features.contains(WebFeature::kModelContextExecuteTool));
-  EXPECT_TRUE(allowed_features.contains(
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
+      WebFeature::kModelContextExecuteTool));
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
       WebFeature::kModelContextExecuteDeclarativeTool));
-  EXPECT_TRUE(allowed_features.contains(
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
       WebFeature::kModelContextExecuteDeclarativeAutosubmit));
-  EXPECT_TRUE(allowed_features.contains(WebFeature::kModelContextGetTools));
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
+      WebFeature::kModelContextGetTools));
 }
 
 TEST_F(UseCounterPageLoadMetricsObserverTest,
        GeolocationAccuracyModeApproximateUkmFeatureAllowed) {
-  const auto& allowed_features =
-      UseCounterMetricsRecorder::GetAllowedUkmFeaturesForTesting();
-  EXPECT_TRUE(allowed_features.contains(
+  EXPECT_TRUE(UseCounterMetricsRecorder::IsAllowedUkmFeatureForTesting(
       WebFeature::kGeolocationAccuracyModeApproximate));
 
   EXPECT_EQ(blink::MapWebFeatureToWebDXFeature(

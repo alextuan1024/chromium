@@ -93,6 +93,7 @@ Naujų žymių negalima išsaugoti paskyroje, kol ištrinsite kai kurias žymes.
 <translation id="2640367368802736659">„Chromium“ patarimas: ieškokite to, ką matote, naudodami „Google Lens“</translation>
 <translation id="2650312721222849884">Kad matytumėte skirtukus iš visų įrenginių, kuriuose naudojate „Chromium“, įjunkite sinchronizavimą</translation>
 <translation id="2684230048001240293">Nustatykite „Chromium“ kaip numatytąjį nustatymą, kad būtų sinchronizuojami skirtukai, slaptažodžiai ir mokėjimo informacija visuose įrenginiuose</translation>
+<translation id="2718579559592158649">Atlikite užduotis naudodami „Chromium“ automatinį naršymą</translation>
 <translation id="2730884209570016437">„Chromium“ negali naudoti fotoaparato, nes jį naudoja kita programa</translation>
 <translation id="2798503587425057129">Atidaromas „Chromium“ skaitymo sąrašas.</translation>
 <translation id="28276745681323897">Galite <ph name="BEGIN_LINK" />tvarkyti, kokie „Chromium“ duomenys išsaugomi<ph name="END_LINK" /> „Google“ paskyroje.
@@ -121,6 +122,7 @@ Jei reikia daugiau nustatymų, pagal kuriuos duomenys naudojami „Chromium“ f
 Pabandykite palaukti kelias minutes prieš perjungdami paskyras. Jei dabar perjungsite paskyras, šie duomenys bus ištrinti.</translation>
 <translation id="3440830787838130530">„Google“ slaptažodžių tvarkyklėje lengva ir saugu slaptažodžio kopiją bendrinti su šeimos grupe</translation>
 <translation id="3445351634096573377">Atidarykite nuorodas iš pranešimų ir dokumentų tiesiogiai naršyklėje „Chromium“.</translation>
+<translation id="3452692166512968448">„Gemini“ naršyklėje „Chromium“ naudoja automatinį naršymą, kad veiktų jūsų skirtukuose ir atliktų jūsų pateiktas užduotis. <ph name="BEGIN_LINK" />Sužinokite daugiau<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Nepalaikoma versijoje „Chromium Canary“</translation>
 <translation id="347967311580159871">Jei reikia daugiau nustatymų, pagal kuriuos duomenys naudojami „Chromium“ funkcijoms tobulinti, eikite į <ph name="BEGIN_LINK" />„Google“ paslaugas<ph name="END_LINK" />.</translation>
 <translation id="3512168799938877162">Slaptažodis nebuvo bendrintas. Patikrinkite interneto ryšį ir įsitikinkite, kad esate prisijungę prie „Chromium“. Tada bandykite dar kartą.</translation>
@@ -286,11 +288,11 @@ Jei norite pakeisti šį nustatymą, <ph name="BEGIN_LINK" />ištrinkite „Chro
 <translation id="6680609900732453726">Užtikrinkite privatų naršymą naudodami įrenginio autentifikavimą uždarę „Chromium“</translation>
 <translation id="6696512128741076907">Nustatykite „Chromium“ kaip numatytąją naršyklę, kad galėtumėte akimirksniu atidaryti nuorodas iš kitų programų.</translation>
 <translation id="6752854822223394465">Jūsų organizacija konfigūruoja „Chromium“...</translation>
-<translation id="6777348401413221846">Vaizdo įrašas, kaip nustatyti „Chromium“ kaip numatytąją naršyklę, viso ekrano režimu: atidarykite „Chromium“ nustatymus sistemoje „iOS“, palieskite „Numatytosios naršyklės programa“ ir pasirinkite „Chromium“.</translation>
 <translation id="6794054469102824109">Atidaromas „Chromium“ dinozauro žaidimas.</translation>
 <translation id="6820823224820483452">„Chromium“ nepavyko patikrinti visų slaptažodžių. Rytoj bandykite dar kartą.</translation>
 <translation id="6830782797004194206">Prisijunkite greičiau naudodami „Chromium“ automatinį pildymą</translation>
 <translation id="6831043979455480757">Vertėjas</translation>
+<translation id="6832746847700888936">Išbandyti naudojant „Gemini“ naršyklėje „Chromium“</translation>
 <translation id="6852419005633611413">Greičiau pasiekite „Chromium“ naudodami pagrindinio ekrano doką</translation>
 <translation id="6852799557929001644">Pasiekite „Chromium“ slaptažodžius ir kitas programas kitose šio įrenginio programose.</translation>
 <translation id="6911341667534646387">Toliau naudokite „Chromium“ duomenis „Google“ paskyroje</translation>
@@ -321,6 +323,7 @@ Tik jūsų slaptafrazę turintis asmuo galės perskaityti šifruotus duomenis. S
 <translation id="7531461704633548377">Jei naudojate „Chromium“</translation>
 <translation id="7554983317097061001">„Chromium“ patarimas: perkelkite „Chromium“ į doką</translation>
 <translation id="7576863740961052505">„Chromium“ nustatymų tvarkymas</translation>
+<translation id="7656340475565475526">Leiskite „Chromium“ naršyti už jus</translation>
 <translation id="7674213385180944843">Atidarykite „Nustatymai“ &gt; „Privatumas“ &gt; „Fotoaparatas“ &gt; „Chromium“ ir įjunkite fotoaparatą.</translation>
 <translation id="7733418656985455268">„Chromium“ patarimas: ieškokite naudodami „Lens“</translation>
 <translation id="7747820849741499258">Paieška naršyklėje „Chromium“</translation>
@@ -364,6 +367,7 @@ Tik jūsų slaptafrazę turintis asmuo galės perskaityti šifruotus duomenis. S
 <translation id="8663480472502753423">Atnaujinkite „Chromium“</translation>
 <translation id="8671588626059602995">Užtikrinkite, kad visos nuorodos visada būtų atidaromos naršyklėje „Chromium“.</translation>
 <translation id="8685813584220679697">Prisijunkite prie šios svetainės ir „Chromium“.</translation>
+<translation id="86879825373524322">„Gemini“ naršyklėje „Chromium“ naudoja automatinį naršymą, kad veiktų jūsų skirtukuose ir padėtų atlikti užduotis, pvz., rezervuoti susitikimus, kurti pirkinių krepšelius ir kt. Jis rodo atliekamus veiksmus ir bando gauti patvirtinimą prieš atlikdamas neskelbtinus veiksmus. Galite bet kada sustabdyti arba perimti atliekamus veiksmus.</translation>
 <translation id="8697693743327341604">Jei pasirinksite pasiūlymą arba jo nepaisysite, „Chromium“ prisitaikys, kad ateityje galėtų rodyti daugiau jums aktualių pasiūlymų.</translation>
 <translation id="869832267508702259">Nustatykite „Chromium“ kaip numatytąją naršyklę, kad gautumėte „Gemini“ įžvalgų naršydami bet kur</translation>
 <translation id="8698780336333802489">Importuoti į „Chromium“</translation>

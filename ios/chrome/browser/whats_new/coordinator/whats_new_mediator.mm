@@ -4,12 +4,15 @@
 
 #import "ios/chrome/browser/whats_new/coordinator/whats_new_mediator.h"
 
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/user_metrics.h"
 #import "base/notreached.h"
 #import "base/strings/strcat.h"
 #import "ios/chrome/browser/default_browser/model/utils.h"
 #import "ios/chrome/browser/lens/ui_bundled/lens_entrypoint.h"
+#import "ios/chrome/browser/promos_manager/model/constants.h"
+#import "ios/chrome/browser/promos_manager/model/promos_manager.h"
 #import "ios/chrome/browser/shared/coordinator/utils/credential_provider_settings_utils.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/public/commands/lens_commands.h"
@@ -24,11 +27,43 @@
 #import "ios/chrome/browser/whats_new/ui/whats_new_mediator_consumer.h"
 #import "url/gurl.h"
 
+namespace {
+
+// Opens a new tab with the given URL and transition type using
+// `url_loading_agent`.
+void OpenNewTabWithUrl(UrlLoadingBrowserAgent* url_loading_agent,
+                       const GURL& url,
+                       ui::PageTransition transition_type) {
+  UrlLoadParams params = UrlLoadParams::InNewTab(url);
+  params.web_params.transition_type = transition_type;
+  url_loading_agent->Load(params);
+}
+
+}  // namespace
+
 @interface WhatsNewMediator ()
 @end
 
 // The mediator to display What's New data.
-@implementation WhatsNewMediator
+@implementation WhatsNewMediator {
+  raw_ptr<UrlLoadingBrowserAgent> _urlLoadingAgent;
+  raw_ptr<PromosManager> _promosManager;
+}
+
+#pragma mark - Public
+
+- (void)disconnect {
+  PromosManager* promosManager = self.promosManager;
+  // `promosManager` is only set when What's New is displayed as a promo by the
+  // Promos Manager. Guard against `CurrentPromo()` in case the promo was
+  // already released and another window displayed a promo since.
+  if (promosManager &&
+      promosManager->CurrentPromo() == promos_manager::Promo::WhatsNew) {
+    promosManager->PromoWasDismissed();
+  }
+  self.promosManager = nullptr;
+  self.urlLoadingAgent = nullptr;
+}
 
 #pragma mark - WhatsNewDetailViewActionHandler
 
@@ -70,13 +105,17 @@
       // Handles actions that open Chrome Password Manager.
       [self.settingsHandler showSavedPasswordsSettingsFromViewController:nil];
       break;
-    case WhatsNewPrimaryAction::kNewTab:
+    case WhatsNewPrimaryAction::kNewTab: {
+      // Capture `urlLoadingAgent` before dismissing, as `-dismissWhatsNew`
+      // synchronously disconnects the mediator and clears `urlLoadingAgent`.
+      UrlLoadingBrowserAgent* urlLoadingAgent = self.urlLoadingAgent;
       // Dismiss the What's New before opening a new tab.
       [self.whatsNewHandler dismissWhatsNew];
       // Handles actions that open a new tab.
-      [self openNewTabWithUrl:GURL(kChromeUINewTabURL)
-               transitionType:ui::PAGE_TRANSITION_TYPED];
+      OpenNewTabWithUrl(urlLoadingAgent, GURL(kChromeUINewTabURL),
+                        ui::PAGE_TRANSITION_TYPED);
       break;
+    }
     case WhatsNewPrimaryAction::kNoAction:
     case WhatsNewPrimaryAction::kError:
       NOTREACHED();
@@ -85,8 +124,8 @@
 
 - (void)didTapLearnMoreButton:(const GURL&)learnMoreURL
                          type:(WhatsNewType)type {
-  [self openNewTabWithUrl:learnMoreURL
-           transitionType:ui::PAGE_TRANSITION_AUTO_BOOKMARK];
+  OpenNewTabWithUrl(self.urlLoadingAgent, learnMoreURL,
+                    ui::PAGE_TRANSITION_AUTO_BOOKMARK);
   base::UmaHistogramEnumeration("IOS.WhatsNew.LearnMoreTapped", type);
 }
 
@@ -101,6 +140,22 @@
 }
 
 #pragma mark - Properties
+
+- (UrlLoadingBrowserAgent*)urlLoadingAgent {
+  return _urlLoadingAgent.get();
+}
+
+- (void)setUrlLoadingAgent:(UrlLoadingBrowserAgent*)urlLoadingAgent {
+  _urlLoadingAgent = urlLoadingAgent;
+}
+
+- (PromosManager*)promosManager {
+  return _promosManager.get();
+}
+
+- (void)setPromosManager:(PromosManager*)promosManager {
+  _promosManager = promosManager;
+}
 
 - (void)setConsumer:(id<WhatsNewMediatorConsumer>)consumer {
   _consumer = consumer;
@@ -145,14 +200,6 @@
 - (void)updateConsumer {
   [self.consumer setWhatsNewProperties:[self whatsNewChromeTipItems]
                           featureItems:[self whatsNewFeatureItems]];
-}
-
-// Opens a new tab with the given URL and transition type.
-- (void)openNewTabWithUrl:(const GURL&)url
-           transitionType:(ui::PageTransition)transitionType {
-  UrlLoadParams params = UrlLoadParams::InNewTab(url);
-  params.web_params.transition_type = transitionType;
-  self.urlLoadingAgent->Load(params);
 }
 
 @end

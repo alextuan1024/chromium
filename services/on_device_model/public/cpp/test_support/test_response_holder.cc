@@ -32,7 +32,9 @@ void TestResponseHolder::OnComplete(mojom::ResponseSummaryPtr summary) {
 
 void TestResponseHolder::OnToolCalls(
     std::vector<mojom::ToolCallPtr> tool_calls) {
-  tool_calls_ = std::move(tool_calls);
+  for (auto& tool_call : tool_calls) {
+    tool_calls_.push_back(std::move(tool_call));
+  }
 }
 
 void TestResponseHolder::DisconnectOnMessage() {
@@ -51,6 +53,27 @@ void TestAsrResponseHolder::OnResponse(
     wait_for_response_ = false;
     OnCompleted();
   }
+}
+
+void TestAsrResponseHolder::OnComplete() {}
+
+TestContextClient::TestContextClient() = default;
+TestContextClient::~TestContextClient() = default;
+
+mojo::PendingRemote<mojom::ContextClient> TestContextClient::BindRemote() {
+  return receiver_.BindNewPipeAndPassRemote();
+}
+
+int TestContextClient::WaitForCompletion() {
+  run_loop_.Run();
+  return tokens_processed_;
+}
+
+void TestContextClient::OnComplete(
+    uint32_t tokens_processed,
+    std::optional<base::TimeDelta> execution_duration) {
+  tokens_processed_ = tokens_processed;
+  run_loop_.Quit();
 }
 
 }  // namespace on_device_model

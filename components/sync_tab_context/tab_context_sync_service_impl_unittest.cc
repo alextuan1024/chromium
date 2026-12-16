@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/check.h"
 #include "base/containers/flat_map.h"
 #include "base/containers/map_util.h"
 #include "base/files/file_path.h"
@@ -21,6 +20,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
@@ -29,15 +29,13 @@
 #include "base/test/test_future.h"
 #include "base/uuid.h"
 #include "components/sync/base/data_type.h"
+#include "components/sync/base/sync_stop_metadata_fate.h"
 #include "components/sync/engine/commit_and_get_updates_types.h"
 #include "components/sync/engine/data_type_activation_response.h"
-#include "components/sync/model/crypto/agile_symmetric_key.h"
-#include "components/sync/model/crypto/agile_symmetric_key_set.h"
 #include "components/sync/model/data_type_activation_request.h"
 #include "components/sync/model/data_type_controller_delegate.h"
 #include "components/sync/model/data_type_store.h"
 #include "components/sync/model/metadata_change_list.h"
-#include "components/sync/protocol/agile_encryption_keys.pb.h"
 #include "components/sync/protocol/data_type_state.pb.h"
 #include "components/sync/protocol/encrypted_tab_context_container_specifics.pb.h"
 #include "components/sync/protocol/encrypted_tab_context_item_specifics.pb.h"
@@ -53,31 +51,46 @@
 #include "google_apis/gaia/gaia_id_literal.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/tink/src/tink/aead.h"
+#include "third_party/tink/src/tink/aead/aead_key_templates.h"
+#include "third_party/tink/src/tink/aead/config_2026.h"
+#include "third_party/tink/src/tink/aead/key_gen_config_2026.h"
+#include "third_party/tink/src/tink/insecure_secret_key_access.h"
+#include "third_party/tink/src/tink/keyset_handle.h"
+#include "third_party/tink/src/tink/proto_keyset_format.h"
 #include "third_party/zlib/google/compression_utils.h"
 
 namespace sync_tab_context {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::NotNull;
 
 constexpr GaiaIdLiteral kTestGaiaId("test_obfuscated_gaia_id");
+constexpr GaiaIdLiteral kOtherGaiaId("other_obfuscated_gaia_id");
 
 // Fake implementation of `EphemeralKeyFetcher` for testing. Generates a random
-// `AgileSymmetricKeySet` and an auto-incremented server token ID for each
-// fetch, storing the generated key set proto in a map for test verification. As
-// opposed to the real implementation, this class implements synchronous
-// behavior, meaning that the completion callbacks are triggered immediately,
-// before returning from the function.
+// Tink AEAD key and an auto-incremented server token ID for each fetch, storing
+// a corresponding AEAD primitive in a map for test verification. As opposed to
+// the real implementation, this class implements synchronous behavior, meaning
+// that the completion callbacks are triggered immediately, before returning
+// from the function.
 class FakeEphemeralKeyFetcher : public EphemeralKeyFetcher {
  public:
   FakeEphemeralKeyFetcher() = default;
 
-  void FetchEphemeralKey(FetchCallback callback) override {
+  void FetchEphemeralKey(const GaiaId& gaia_id,
+                         FetchCallback callback) override {
+    requested_gaia_ids_.push_back(gaia_id);
     if (defer_callbacks_) {
       deferred_callbacks_.push_back(std::move(callback));
       return;
     }
     RunFetchCallback(std::move(callback));
+  }
+
+  const std::vector<GaiaId>& requested_gaia_ids() const {
+    return requested_gaia_ids_;
   }
 
   // Configures whether `FetchEphemeralKey()` should simulate a fetch failure.
@@ -103,28 +116,20 @@ class FakeEphemeralKeyFetcher : public EphemeralKeyFetcher {
     if (!token_proto.ParseFromString(serialized_access_token)) {
       return std::nullopt;
     }
-    const sync_pb::AgileSymmetricKeySet* issued_key_set =
-        base::FindOrNull(issued_key_sets_, token_proto.name());
-    if (!issued_key_set) {
+    const crypto::tink::Aead* issued_aead =
+        base::FindPtrOrNull(issued_aeads_, token_proto.name());
+    if (!issued_aead) {
       return std::nullopt;
     }
-    std::unique_ptr<syncer::AgileSymmetricKeySet> ephemeral_key_set =
-        syncer::AgileSymmetricKeySet::FromProto(*issued_key_set);
-    if (!ephemeral_key_set) {
-      return std::nullopt;
-    }
-    sync_pb::EncryptedData encrypted_payload;
-    if (!encrypted_payload.ParseFromString(token_proto.encrypted_payload())) {
-      return std::nullopt;
-    }
-    std::optional<std::vector<uint8_t>> decrypted_payload_bytes =
-        ephemeral_key_set->Decrypt(encrypted_payload);
-    if (!decrypted_payload_bytes.has_value()) {
+    // `auto` avoids naming StatusOr, which is banned by Chromium presubmit.
+    auto decrypted_payload_bytes =
+        issued_aead->Decrypt(token_proto.encrypted_payload(),
+                             /*associated_data=*/"");
+    if (!decrypted_payload_bytes.ok()) {
       return std::nullopt;
     }
     sync_pb::TabContextContainerAccessToken::Payload payload;
-    if (!payload.ParseFromArray(decrypted_payload_bytes->data(),
-                                decrypted_payload_bytes->size())) {
+    if (!payload.ParseFromString(*decrypted_payload_bytes)) {
       return std::nullopt;
     }
     return payload;
@@ -133,28 +138,48 @@ class FakeEphemeralKeyFetcher : public EphemeralKeyFetcher {
   // Decrypts the container key set from `serialized_access_token` using the
   // previously issued ephemeral key set corresponding to the token's name.
   // Returns nullptr on failure.
-  std::unique_ptr<syncer::AgileSymmetricKeySet> DecryptContainerKeySet(
+  std::unique_ptr<crypto::tink::KeysetHandle> DecryptContainerKeySet(
       std::string_view serialized_access_token) const {
     const std::optional<sync_pb::TabContextContainerAccessToken::Payload>
         payload = DecryptPayload(serialized_access_token);
-    if (!payload.has_value()) {
+    if (!payload.has_value() || payload->container_key().empty()) {
       return nullptr;
     }
-    return syncer::AgileSymmetricKeySet::FromProto(payload->container_key());
+    // `auto` avoids naming StatusOr, which is banned by Chromium presubmit.
+    auto keyset_handle = crypto::tink::ParseKeysetFromProtoKeysetFormat(
+        payload->container_key(), crypto::tink::InsecureSecretKeyAccess::Get());
+    if (!keyset_handle.ok() ||
+        !keyset_handle
+             ->GetPrimitive<crypto::tink::Aead>(crypto::tink::ConfigAead2026())
+             .ok()) {
+      return nullptr;
+    }
+    return std::make_unique<crypto::tink::KeysetHandle>(
+        *std::move(keyset_handle));
   }
 
   // Simulates server-side decryption: extracts the container key set from
   // `serialized_access_token` using the issued ephemeral key, and then decrypts
-  // `encrypted_data` using that container key set.
-  std::optional<std::vector<uint8_t>> DecryptWithAccessToken(
+  // `encrypted_data` using that container key set and `associated_data`.
+  std::optional<std::string> DecryptWithAccessToken(
       std::string_view serialized_access_token,
-      const sync_pb::EncryptedData& encrypted_data) const {
-    std::unique_ptr<syncer::AgileSymmetricKeySet> container_key_set =
+      std::string_view encrypted_data,
+      std::string_view associated_data) const {
+    std::unique_ptr<crypto::tink::KeysetHandle> container_key_set =
         DecryptContainerKeySet(serialized_access_token);
-    if (!container_key_set) {
+    if (!container_key_set || encrypted_data.empty()) {
       return std::nullopt;
     }
-    return container_key_set->Decrypt(encrypted_data);
+    std::unique_ptr<crypto::tink::Aead> aead =
+        container_key_set
+            ->GetPrimitive<crypto::tink::Aead>(crypto::tink::ConfigAead2026())
+            .value();
+    // `auto` avoids naming StatusOr, which is banned by Chromium presubmit.
+    auto plaintext = aead->Decrypt(encrypted_data, associated_data);
+    if (!plaintext.ok()) {
+      return std::nullopt;
+    }
+    return std::move(*plaintext);
   }
 
  private:
@@ -164,22 +189,31 @@ class FakeEphemeralKeyFetcher : public EphemeralKeyFetcher {
       return;
     }
     const std::string name = base::NumberToString(++next_server_token_id_);
-    auto key_set = syncer::AgileSymmetricKeySet::CreateEmpty();
-    key_set->RotatePrimaryToNewlyGeneratedRandomKey();
-    issued_key_sets_[name] = key_set->ToProto();
+    std::unique_ptr<crypto::tink::KeysetHandle> key_set =
+        crypto::tink::KeysetHandle::GenerateNew(
+            crypto::tink::AeadKeyTemplates::Aes256GcmNoPrefix(),
+            crypto::tink::KeyGenConfigAead2026())
+            .value();
+    issued_aeads_[name] =
+        key_set
+            ->GetPrimitive<crypto::tink::Aead>(crypto::tink::ConfigAead2026())
+            .value();
 
-    EphemeralKeyFetcher::Result result{
-        .ephemeral_key = std::move(key_set),
-        .name = name,
-        .expire_time = base::Time::FromSecondsSinceUnixEpoch(1234567890)};
+    EphemeralKeyFetcher::Result result(
+        key_set
+            ->GetPrimitive<crypto::tink::Aead>(crypto::tink::ConfigAead2026())
+            .value(),
+        name, base::Time::FromSecondsSinceUnixEpoch(1234567890));
     std::move(callback).Run(std::move(result));
   }
 
+  std::vector<GaiaId> requested_gaia_ids_;
   bool should_fail_ = false;
   bool defer_callbacks_ = false;
   std::vector<FetchCallback> deferred_callbacks_;
   uint64_t next_server_token_id_ = 0;
-  base::flat_map<std::string, sync_pb::AgileSymmetricKeySet> issued_key_sets_;
+  base::flat_map<std::string, std::unique_ptr<crypto::tink::Aead>>
+      issued_aeads_;
 };
 
 class FakeTabContextSyncClient : public TabContextSyncClient {
@@ -276,6 +310,42 @@ class TabContextSyncServiceImplTest : public ::testing::Test {
     return future.Take();
   }
 
+  void ActivateItemSyncForAccount(const GaiaId& gaia_id,
+                                  const std::string& cache_guid) {
+    syncer::DataTypeActivationRequest request;
+    request.error_handler = base::DoNothing();
+    request.cache_guid = cache_guid;
+    request.authenticated_gaia_id = gaia_id;
+
+    base::test::TestFuture<std::unique_ptr<syncer::DataTypeActivationResponse>>
+        item_future;
+    service_->GetSyncControllerDelegateForItem()->OnSyncStarting(
+        request, item_future.GetCallback());
+    item_worker_ = syncer::MockDataTypeWorker::CreateWorkerAndConnectSync(
+        item_future.Take());
+    item_worker_->UpdateFromServer();
+  }
+
+  void SwitchAccount(const GaiaId& gaia_id, const std::string& cache_guid) {
+    container_worker_.reset();
+    item_worker_.reset();
+    service_->GetSyncControllerDelegateForContainer()->OnSyncStopping(
+        syncer::CLEAR_METADATA);
+    service_->GetSyncControllerDelegateForItem()->OnSyncStopping(
+        syncer::CLEAR_METADATA);
+
+    container_future_.Clear();
+    syncer::DataTypeActivationRequest request;
+    request.error_handler = base::DoNothing();
+    request.cache_guid = cache_guid;
+    request.authenticated_gaia_id = gaia_id;
+
+    service_->GetSyncControllerDelegateForContainer()->OnSyncStarting(
+        request, container_future_.GetCallback());
+    container_worker()->UpdateFromServer();
+    ActivateItemSyncForAccount(gaia_id, cache_guid);
+  }
+
   base::test::TaskEnvironment task_environment_;
   std::unique_ptr<syncer::DataTypeStore> store_;
   raw_ptr<FakeTabContextSyncClient> fake_client_;
@@ -289,7 +359,7 @@ class TabContextSyncServiceImplTest : public ::testing::Test {
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldNotCreateContainerWhenNotTrackingMetadata) {
-  ASSERT_FALSE(service_->IsActiveForTesting());
+  ASSERT_TRUE(service_->GetTrackedGaiaId().empty());
   EXPECT_EQ(service_->CreateContainer(), std::nullopt);
   fake_client_->set_passphrase_type(
       syncer::PassphraseType::kKeystorePassphrase);
@@ -298,9 +368,70 @@ TEST_F(TabContextSyncServiceImplTest,
 }
 
 TEST_F(TabContextSyncServiceImplTest,
+       ShouldExposeTrackedGaiaIdFromContainerBridge) {
+  ASSERT_TRUE(service_->GetTrackedGaiaId().empty());
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+  EXPECT_EQ(service_->GetTrackedGaiaId(), kTestGaiaId);
+
+  // Stopping the item bridge should leave `GetTrackedGaiaId()`,
+  // `CreateContainer()`, and `GetContainerAccessToken()` working (as during
+  // deferred Sync startup), while item uploads fail and ephemeral containers
+  // fail upon key fetch completion without being persisted.
+  service_->GetSyncControllerDelegateForItem()->OnSyncStopping(
+      syncer::CLEAR_METADATA);
+  item_worker_.reset();
+  EXPECT_EQ(service_->GetTrackedGaiaId(), kTestGaiaId);
+
+  const std::optional<ContainerId> container_id = service_->CreateContainer();
+  ASSERT_TRUE(container_id.has_value());
+  EXPECT_TRUE(GetContainerAccessToken(*container_id).has_value());
+
+  fake_client_->set_passphrase_type(
+      syncer::PassphraseType::kKeystorePassphrase);
+  const std::optional<ContainerId> ephemeral_container_id =
+      service_->CreateContainerPossiblyUnencryptedEphemeral();
+  ASSERT_TRUE(ephemeral_container_id.has_value());
+  EXPECT_EQ(GetContainerAccessToken(*ephemeral_container_id), std::nullopt);
+
+  {
+    base::test::TestFuture<UploadOutcome> upload_future;
+    service_->UploadPageContext(*container_id, "entry_1", "payload",
+                                upload_future.GetCallback());
+    EXPECT_EQ(upload_future.Get(), UploadOutcome::kFailed);
+  }
+
+  // Even if the item bridge tracks a different account, ephemeral containers
+  // fail on completion and item uploads fail without committing to the wrong
+  // account.
+  ActivateItemSyncForAccount(kOtherGaiaId, "other_cache_guid");
+  EXPECT_EQ(service_->GetTrackedGaiaId(), kTestGaiaId);
+  const std::optional<ContainerId> mismatched_ephemeral_id =
+      service_->CreateContainerPossiblyUnencryptedEphemeral();
+  ASSERT_TRUE(mismatched_ephemeral_id.has_value());
+  EXPECT_EQ(GetContainerAccessToken(*mismatched_ephemeral_id), std::nullopt);
+  {
+    base::test::TestFuture<UploadOutcome> upload_future;
+    service_->UploadPageContext(*container_id, "entry_2", "payload",
+                                upload_future.GetCallback());
+    EXPECT_EQ(upload_future.Get(), UploadOutcome::kFailed);
+    EXPECT_EQ(item_worker_->GetNumPendingCommits(), 0u);
+  }
+
+  // Stopping the container bridge clears `GetTrackedGaiaId()`.
+  container_worker_.reset();
+  service_->GetSyncControllerDelegateForContainer()->OnSyncStopping(
+      syncer::CLEAR_METADATA);
+  EXPECT_TRUE(service_->GetTrackedGaiaId().empty());
+  fake_client_->set_passphrase_type(
+      syncer::PassphraseType::kTrustedVaultPassphrase);
+  EXPECT_EQ(service_->CreateContainer(), std::nullopt);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
        ShouldNotCreateContainerWhenPassphraseIsNotTrustedVault) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   fake_client_->set_passphrase_type(
       syncer::PassphraseType::kKeystorePassphrase);
@@ -321,8 +452,8 @@ TEST_F(TabContextSyncServiceImplTest, ShouldReturnNulloptWhenFetcherFails) {
   fake_fetcher_->set_should_fail(true);
 
   // Wait for the store to finish loading so ModelReadyToSync is called.
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   std::optional<ContainerId> container_id = service_->CreateContainer();
   ASSERT_TRUE(container_id.has_value());
@@ -333,8 +464,8 @@ TEST_F(TabContextSyncServiceImplTest, ShouldReturnNulloptWhenFetcherFails) {
 TEST_F(TabContextSyncServiceImplTest,
        ShouldReturnAccessTokenWhenContainerExists) {
   // Wait for the store to finish loading so ModelReadyToSync is called.
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   std::optional<ContainerId> container_id = service_->CreateContainer();
   ASSERT_TRUE(container_id.has_value());
@@ -361,8 +492,8 @@ TEST_F(TabContextSyncServiceImplTest,
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldCompressAndEncryptPageContextOnUpload) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   std::optional<ContainerId> container_id = service_->CreateContainer();
   ASSERT_TRUE(container_id.has_value());
@@ -392,14 +523,15 @@ TEST_F(TabContextSyncServiceImplTest,
       GetContainerAccessToken(*container_id);
   ASSERT_TRUE(token_string.has_value());
 
-  std::optional<std::vector<uint8_t>> decrypted_bytes =
-      fake_fetcher_->DecryptWithAccessToken(*token_string,
-                                            item_specifics.encrypted_content());
+  std::optional<std::string> decrypted_bytes =
+      fake_fetcher_->DecryptWithAccessToken(
+          *token_string, item_specifics.encrypted_content(),
+          base::StrCat(
+              {item_specifics.container_id(), ":", item_specifics.item_id()}));
   ASSERT_TRUE(decrypted_bytes.has_value());
 
   sync_pb::TabContextItemContent item_content;
-  ASSERT_TRUE(item_content.ParseFromArray(decrypted_bytes->data(),
-                                          decrypted_bytes->size()));
+  ASSERT_TRUE(item_content.ParseFromString(*decrypted_bytes));
   EXPECT_FALSE(item_content.has_raw_data());
   ASSERT_TRUE(item_content.has_gzip_compressed_data());
 
@@ -413,22 +545,94 @@ TEST_F(TabContextSyncServiceImplTest,
 }
 
 TEST_F(TabContextSyncServiceImplTest,
+       ShouldBindContainerAndItemIdInAssociatedData) {
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+
+  const std::optional<ContainerId> container_id = service_->CreateContainer();
+  ASSERT_TRUE(container_id.has_value());
+
+  base::test::TestFuture<UploadOutcome> upload_future;
+  service_->UploadPageContext(*container_id, "entry_1", "page_context",
+                              upload_future.GetCallback());
+
+  const std::vector<const syncer::CommitRequestData*> commit_batch =
+      item_worker_->WaitForPendingCommits();
+  ASSERT_EQ(commit_batch.size(), 1u);
+  const sync_pb::EncryptedTabContextItemSpecifics& item_specifics =
+      commit_batch[0]->entity->specifics.encrypted_tab_context_item();
+
+  const std::optional<std::string> token_string =
+      GetContainerAccessToken(*container_id);
+  ASSERT_TRUE(token_string.has_value());
+
+  const std::string valid_aad =
+      base::StrCat({container_id->value().AsLowercaseString(), ":entry_1"});
+  EXPECT_TRUE(fake_fetcher_
+                  ->DecryptWithAccessToken(*token_string,
+                                           item_specifics.encrypted_content(),
+                                           valid_aad)
+                  .has_value());
+  EXPECT_EQ(fake_fetcher_->DecryptWithAccessToken(
+                *token_string, item_specifics.encrypted_content(), ""),
+            std::nullopt);
+  EXPECT_EQ(fake_fetcher_->DecryptWithAccessToken(
+                *token_string, item_specifics.encrypted_content(),
+                base::StrCat(
+                    {container_id->value().AsLowercaseString(), ":entry_2"})),
+            std::nullopt);
+  EXPECT_EQ(
+      fake_fetcher_->DecryptWithAccessToken(
+          *token_string, item_specifics.encrypted_content(),
+          base::StrCat({base::Uuid::GenerateRandomV4().AsLowercaseString(),
+                        ":entry_1"})),
+      std::nullopt);
+
+  item_worker_->AckOnePendingCommit();
+  EXPECT_EQ(upload_future.Get(), UploadOutcome::kSucceeded);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
        ShouldFailUploadPageContextWhenContainerDoesNotExist) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   base::test::TestFuture<UploadOutcome> upload_future;
   service_->UploadPageContext(ContainerId(base::Uuid::GenerateRandomV4()),
                               "entry_1", "page_context",
                               upload_future.GetCallback());
+  EXPECT_FALSE(upload_future.IsReady());
   EXPECT_EQ(upload_future.Get(), UploadOutcome::kFailed);
   EXPECT_EQ(item_worker_->GetNumPendingCommits(), 0u);
 }
 
 TEST_F(TabContextSyncServiceImplTest,
+       ShouldFailUploadPageContextAsynchronouslyOnInvalidInput) {
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+
+  const std::optional<ContainerId> container_id = service_->CreateContainer();
+  ASSERT_TRUE(container_id.has_value());
+
+  base::test::TestFuture<UploadOutcome> invalid_container_future;
+  service_->UploadPageContext(ContainerId(), "entry_1", "page_context",
+                              invalid_container_future.GetCallback());
+  EXPECT_FALSE(invalid_container_future.IsReady());
+
+  base::test::TestFuture<UploadOutcome> empty_entry_future;
+  service_->UploadPageContext(*container_id, "", "page_context",
+                              empty_entry_future.GetCallback());
+  EXPECT_FALSE(empty_entry_future.IsReady());
+
+  EXPECT_EQ(invalid_container_future.Get(), UploadOutcome::kFailed);
+  EXPECT_EQ(empty_entry_future.Get(), UploadOutcome::kFailed);
+  EXPECT_EQ(item_worker_->GetNumPendingCommits(), 0u);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
        ShouldRetryUploadPageContextAfterTransientCommitError) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   std::optional<ContainerId> container_id = service_->CreateContainer();
   ASSERT_TRUE(container_id.has_value());
@@ -453,8 +657,8 @@ TEST_F(TabContextSyncServiceImplTest,
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldFailUploadPageContextWhenCommitFails) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
 
   std::optional<ContainerId> container_id = service_->CreateContainer();
   ASSERT_TRUE(container_id.has_value());
@@ -470,8 +674,8 @@ TEST_F(TabContextSyncServiceImplTest,
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldCreateEphemeralContainerAndUploadPageContextWithoutTrustedVault) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
   fake_client_->set_passphrase_type(
       syncer::PassphraseType::kKeystorePassphrase);
 
@@ -520,14 +724,15 @@ TEST_F(TabContextSyncServiceImplTest,
   const sync_pb::EncryptedTabContextItemSpecifics& item_specifics =
       item_commit_batch[0]->entity->specifics.encrypted_tab_context_item();
 
-  const std::optional<std::vector<uint8_t>> decrypted_bytes =
-      fake_fetcher_->DecryptWithAccessToken(*token_string,
-                                            item_specifics.encrypted_content());
+  const std::optional<std::string> decrypted_bytes =
+      fake_fetcher_->DecryptWithAccessToken(
+          *token_string, item_specifics.encrypted_content(),
+          base::StrCat(
+              {item_specifics.container_id(), ":", item_specifics.item_id()}));
   ASSERT_TRUE(decrypted_bytes.has_value());
 
   sync_pb::TabContextItemContent item_content;
-  ASSERT_TRUE(item_content.ParseFromArray(decrypted_bytes->data(),
-                                          decrypted_bytes->size()));
+  ASSERT_TRUE(item_content.ParseFromString(*decrypted_bytes));
   std::string uncompressed_page_context;
   ASSERT_TRUE(compression::GzipUncompress(item_content.gzip_compressed_data(),
                                           &uncompressed_page_context));
@@ -539,8 +744,8 @@ TEST_F(TabContextSyncServiceImplTest,
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldQueueOperationsWhilePendingEphemeralContainerKeyFetchIsInFlight) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
   fake_client_->set_passphrase_type(
       syncer::PassphraseType::kKeystorePassphrase);
   fake_fetcher_->set_defer_callbacks(true);
@@ -583,8 +788,10 @@ TEST_F(TabContextSyncServiceImplTest,
   const sync_pb::EncryptedTabContextItemSpecifics& item_specifics =
       item_commit_batch[0]->entity->specifics.encrypted_tab_context_item();
   EXPECT_TRUE(fake_fetcher_
-                  ->DecryptWithAccessToken(*token_string,
-                                           item_specifics.encrypted_content())
+                  ->DecryptWithAccessToken(
+                      *token_string, item_specifics.encrypted_content(),
+                      base::StrCat({item_specifics.container_id(), ":",
+                                    item_specifics.item_id()}))
                   .has_value());
 
   item_worker_->AckOnePendingCommit();
@@ -593,8 +800,8 @@ TEST_F(TabContextSyncServiceImplTest,
 
 TEST_F(TabContextSyncServiceImplTest,
        ShouldDelegateToCreateContainerWhenPassphraseIsTrustedVault) {
-  ASSERT_TRUE(
-      base::test::RunUntil([&]() { return service_->IsActiveForTesting(); }));
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
   fake_client_->set_passphrase_type(
       syncer::PassphraseType::kTrustedVaultPassphrase);
 
@@ -622,6 +829,95 @@ TEST_F(
   fake_client_->set_passphrase_type(std::nullopt);
   EXPECT_EQ(service_->CreateContainerPossiblyUnencryptedEphemeral(),
             std::nullopt);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
+       ShouldFailPendingEphemeralContainerWhenAccountSwitchesDuringFetch) {
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+  fake_client_->set_passphrase_type(
+      syncer::PassphraseType::kKeystorePassphrase);
+  fake_fetcher_->set_defer_callbacks(true);
+
+  const std::optional<ContainerId> container_id =
+      service_->CreateContainerPossiblyUnencryptedEphemeral();
+  ASSERT_TRUE(container_id.has_value());
+  EXPECT_THAT(fake_fetcher_->requested_gaia_ids(), ElementsAre(kTestGaiaId));
+
+  base::test::TestFuture<UploadOutcome> upload_future;
+  service_->UploadPageContext(*container_id, "entry_queued", "payload",
+                              upload_future.GetCallback());
+
+  base::test::TestFuture<std::optional<std::string>> token_future;
+  service_->GetContainerAccessToken(*container_id, token_future.GetCallback());
+
+  // Wait for background compression/encryption to enqueue the item on
+  // `PendingEphemeralContainer` before switching accounts.
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(upload_future.IsReady());
+  EXPECT_FALSE(token_future.IsReady());
+
+  // Switching accounts makes the stale pending container invisible to lookups
+  // under the new account immediately, and completing the stale fetch fails
+  // queued operations without persisting the container or committing items.
+  SwitchAccount(kOtherGaiaId, "other_cache_guid");
+  ASSERT_EQ(service_->GetTrackedGaiaId(), kOtherGaiaId);
+  EXPECT_EQ(GetContainerAccessToken(*container_id), std::nullopt);
+  {
+    base::test::TestFuture<UploadOutcome> other_account_upload_future;
+    service_->UploadPageContext(*container_id, "entry_other", "payload",
+                                other_account_upload_future.GetCallback());
+    EXPECT_EQ(other_account_upload_future.Get(), UploadOutcome::kFailed);
+  }
+
+  fake_fetcher_->RunDeferredCallbacks();
+  EXPECT_EQ(upload_future.Get(), UploadOutcome::kFailed);
+  EXPECT_EQ(token_future.Get(), std::nullopt);
+  EXPECT_EQ(container_worker()->GetNumPendingCommits(), 0u);
+  EXPECT_EQ(item_worker_->GetNumPendingCommits(), 0u);
+  EXPECT_EQ(GetContainerAccessToken(*container_id), std::nullopt);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
+       ShouldFailUploadPageContextWhenAccountSwitchesDuringEncryption) {
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+
+  const std::optional<ContainerId> container_id = service_->CreateContainer();
+  ASSERT_TRUE(container_id.has_value());
+
+  base::test::TestFuture<UploadOutcome> upload_future;
+  service_->UploadPageContext(*container_id, "entry_1", "payload",
+                              upload_future.GetCallback());
+  EXPECT_FALSE(upload_future.IsReady());
+
+  // Switch accounts before the background compression/encryption reply runs.
+  SwitchAccount(kOtherGaiaId, "other_cache_guid");
+  ASSERT_EQ(service_->GetTrackedGaiaId(), kOtherGaiaId);
+
+  EXPECT_EQ(upload_future.Get(), UploadOutcome::kFailed);
+  EXPECT_EQ(item_worker_->GetNumPendingCommits(), 0u);
+}
+
+TEST_F(TabContextSyncServiceImplTest,
+       ShouldFailGetContainerAccessTokenWhenAccountSwitchesDuringFetch) {
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return !service_->GetTrackedGaiaId().empty(); }));
+
+  const std::optional<ContainerId> container_id = service_->CreateContainer();
+  ASSERT_TRUE(container_id.has_value());
+
+  fake_fetcher_->set_defer_callbacks(true);
+  base::test::TestFuture<std::optional<std::string>> token_future;
+  service_->GetContainerAccessToken(*container_id, token_future.GetCallback());
+  EXPECT_THAT(fake_fetcher_->requested_gaia_ids(), ElementsAre(kTestGaiaId));
+  EXPECT_FALSE(token_future.IsReady());
+
+  SwitchAccount(kOtherGaiaId, "other_cache_guid");
+  ASSERT_EQ(service_->GetTrackedGaiaId(), kOtherGaiaId);
+
+  fake_fetcher_->RunDeferredCallbacks();
+  EXPECT_EQ(token_future.Get(), std::nullopt);
 }
 
 TEST_F(TabContextSyncServiceImplTest,
@@ -656,14 +952,15 @@ TEST_F(TabContextSyncServiceImplTest,
   const std::optional<std::string> token_string =
       GetContainerAccessToken(container_id);
   ASSERT_TRUE(token_string.has_value());
-  const std::optional<std::vector<uint8_t>> decrypted_bytes =
-      fake_fetcher_->DecryptWithAccessToken(*token_string,
-                                            item_specifics.encrypted_content());
+  const std::optional<std::string> decrypted_bytes =
+      fake_fetcher_->DecryptWithAccessToken(
+          *token_string, item_specifics.encrypted_content(),
+          base::StrCat(
+              {item_specifics.container_id(), ":", item_specifics.item_id()}));
   ASSERT_TRUE(decrypted_bytes.has_value());
 
   sync_pb::TabContextItemContent item_content;
-  ASSERT_TRUE(item_content.ParseFromArray(decrypted_bytes->data(),
-                                          decrypted_bytes->size()));
+  ASSERT_TRUE(item_content.ParseFromString(*decrypted_bytes));
   std::string uncompressed_page_context;
   ASSERT_TRUE(compression::GzipUncompress(item_content.gzip_compressed_data(),
                                           &uncompressed_page_context));
@@ -709,14 +1006,15 @@ TEST_F(TabContextSyncServiceImplTest,
   const std::optional<std::string> token_string =
       GetContainerAccessToken(container_id);
   ASSERT_TRUE(token_string.has_value());
-  const std::optional<std::vector<uint8_t>> decrypted_bytes =
-      fake_fetcher_->DecryptWithAccessToken(*token_string,
-                                            item_specifics.encrypted_content());
+  const std::optional<std::string> decrypted_bytes =
+      fake_fetcher_->DecryptWithAccessToken(
+          *token_string, item_specifics.encrypted_content(),
+          base::StrCat(
+              {item_specifics.container_id(), ":", item_specifics.item_id()}));
   ASSERT_TRUE(decrypted_bytes.has_value());
 
   sync_pb::TabContextItemContent item_content;
-  ASSERT_TRUE(item_content.ParseFromArray(decrypted_bytes->data(),
-                                          decrypted_bytes->size()));
+  ASSERT_TRUE(item_content.ParseFromString(*decrypted_bytes));
   std::string uncompressed_page_context;
   ASSERT_TRUE(compression::GzipUncompress(item_content.gzip_compressed_data(),
                                           &uncompressed_page_context));

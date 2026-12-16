@@ -105,19 +105,6 @@ BASE_FEATURE_PARAM(bool,
                    /*name=*/"SplitMaskedDomainList",
                    /*default_value=*/false);
 
-// If this feature is enabled, the mDNS responder service responds to queries
-// for TXT records associated with
-// "Generated-Names._mdns_name_generator._udp.local" with a list of generated
-// mDNS names (random UUIDs) in the TXT record data.
-BASE_FEATURE(kMdnsResponderGeneratedNameListing,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Treat ORB blocked responses to script-initiated fetches as errors too.
-// Complements ORB v0.2, which exempts script-initiated fetches.
-// Implementing ORB in Chromium is tracked in https://crbug.com/1178928
-BASE_FEATURE(kOpaqueResponseBlockingErrorsForAllFetches,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Controls whether ORB content sniffers use the Rust implementation.
 BASE_FEATURE(kOrbSniffersInRust, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -175,12 +162,6 @@ BASE_FEATURE_PARAM(bool,
 // https://fetch.spec.whatwg.org/#cors-non-wildcard-request-header-name
 BASE_FEATURE(kCorsNonWildcardRequestHeadersSupport,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-// When enabled, CORS preflight cache keys take the tainted origin flag into
-// account (using an opaque / null origin), preventing tainted preflight
-// results from satisfying untainted requests.
-BASE_FEATURE(kCorsPreflightCacheKeyTaintedOrigin,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // When enabled, the network service will disallow treating 'Intervention' as a
 // CORS-safelisted header, aligning with the WHATWG Fetch specification.
@@ -381,6 +362,9 @@ BASE_FEATURE(kFrameAncestorsHeader, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kUpdateRequestForCorsRedirect, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kStripAuthorizationOnCrossOriginRedirect,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 BASE_FEATURE(kAvoidCorsURLLoaderRestartOnRedirect,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -417,6 +401,8 @@ BASE_FEATURE(kCSPEmbeddedEnforcementTrustedTypes,
 BASE_FEATURE(kCacheSharingForPervasiveResources,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kLazyPervasiveResourcePatterns, base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kPervasiveSharedDictionaries, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSendSameSiteLaxForFedCM, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -448,15 +434,10 @@ BASE_FEATURE_PARAM(bool,
                    "url_loader",
                    true);
 
-// TODO(crbug.com/549684526): Enable this universally across all platforms as
-// there is no reason to keep the disabled behavior.
+// TODO(crbug.com/549684526): Remove this feature once it is safe to drop the
+// kill switch.
 BASE_FEATURE(kUseUnexportableKeyServiceInBrowserProcess,
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-             base::FEATURE_ENABLED_BY_DEFAULT
-#else
-             base::FEATURE_DISABLED_BY_DEFAULT
-#endif
-);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kBypassRequestForbiddenHeadersCheck,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -529,8 +510,6 @@ BASE_FEATURE(kDirectSocketsUdpSendRequireMulticastPermissionPolicy,
 BASE_FEATURE(kBrowserInitiatedFileUploadValidation,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kSafeRevalidation, base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kBindURLLoaderFactoryToHighPriorityTaskRunner,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -565,5 +544,39 @@ BASE_FEATURE(kClearPartitionedCookiesOnExitByTopLevelSite,
 
 BASE_FEATURE(kEnforceStorageAccessApiRestrictions,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kStageNetToMojoBuffer, base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kMole, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kMoleLockInDuration,
+                   &kMole,
+                   /*name=*/"lock_in_duration",
+                   /*default_value=*/base::Days(60));
+
+BASE_FEATURE_PARAM(int,
+                   kMoleMaxModeratorsPerSite,
+                   &kMole,
+                   /*name=*/"max_moderators_per_site",
+                   /*default_value=*/1);
+
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kMolePresentationCooldownWindow,
+                   &kMole,
+                   /*name=*/"presentation_cooldown_window",
+                   /*default_value=*/base::Hours(48));
+
+BASE_FEATURE_PARAM(int,
+                   kMoleMaxPresentationsPerSiteWindow,
+                   &kMole,
+                   /*name=*/"max_presentations_per_site_window",
+                   /*default_value=*/2);
+
+BASE_FEATURE(kDevToolsNetworkEventsInBrowser,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kFastPathUniformLegacyCookieSettings,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 }  // namespace network::features

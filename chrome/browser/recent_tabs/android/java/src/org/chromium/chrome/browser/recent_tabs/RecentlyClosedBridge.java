@@ -15,7 +15,6 @@ import org.jni_zero.JniUniquePtr;
 import org.jni_zero.NativeMethods;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -66,7 +65,7 @@ public class RecentlyClosedBridge implements RecentlyClosedTabManager {
             List<RecentlyClosedEntry> entries,
             int id,
             long eventTimestamp,
-            @JniType("std::vector<std::optional<base::Token>>") Token[] tabGroupIds,
+            @JniType("std::vector<tab_groups::TabGroupId>") TabGroupId[] tabGroupIds,
             @JniType("std::vector<const std::u16string*>") String[] groupTitles,
             @JniType("std::vector") List<RecentlyClosedTab> tabs) {
         RecentlyClosedBulkEvent event = new RecentlyClosedBulkEvent(id, eventTimestamp);
@@ -111,13 +110,13 @@ public class RecentlyClosedBridge implements RecentlyClosedTabManager {
                     tabsToMerge, tab, TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP);
         }
 
-        Token tabGroupId = tab.getTabGroupId();
+        TabGroupId tabGroupId = tab.getTabGroupId();
         assert tabGroupId != null;
-        tabModel.setTabGroupColor(TabGroupId.fromRawToken(tabGroupId), color);
+        tabModel.setTabGroupColor(tabGroupId, color);
 
         if (title == null || title.isEmpty()) return;
 
-        tabModel.setTabGroupTitle(TabGroupId.fromRawToken(tabGroupId), title);
+        tabModel.setTabGroupTitle(tabGroupId, title);
     }
 
     /**

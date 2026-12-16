@@ -69,13 +69,14 @@ class SVGStringListBase : public SVGPropertyBase {
   void Replace(uint32_t, const String&);
 
   virtual SVGParsingError SetValueAsString(const String&) = 0;
+  void SetInitial() { Clear(); }
 
   // SVGPropertyBase:
   bool Add(const SVGPropertyBase*, const SVGElement*) override;
   void CalculateAnimatedValue(
       const SMILAnimationEffectParameters&,
       float percentage,
-      unsigned repeat_count,
+      wtf_size_t repeat_count,
       const SVGPropertyBase* from_value,
       const SVGPropertyBase* to_value,
       const SVGPropertyBase* to_at_end_of_duration_value,

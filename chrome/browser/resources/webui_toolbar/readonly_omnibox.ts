@@ -52,6 +52,9 @@ interface OmniboxInputDelegate {
   handleDropFile(
       element: ReadonlyOmniboxElement, dragFile: OmniboxActionDropFile): void;
   handleDragStart(element: ReadonlyOmniboxElement): void;
+  handleTabSwitchRendered(version: number): void;
+  handleCopyOrCutAll(element: ReadonlyOmniboxElement, browserVersion: number):
+      void;
 }
 
 // Implementation of input handling that works by forwarding the relevant
@@ -195,6 +198,18 @@ class MojoOmniboxInputDelegate implements OmniboxInputDelegate {
       dragStart: {},
     });
   }
+
+  handleTabSwitchRendered(version: number): void {
+    this.browserProxy_.toolbarUIHandler.onOmniboxAction({
+      tabSwitchPainted: version,
+    });
+  }
+
+  handleCopyOrCutAll(_: ReadonlyOmniboxElement, browserVersion: number): void {
+    this.browserProxy_.toolbarUIHandler.onOmniboxAction({
+      copyOrCutAll: browserVersion,
+    });
+  }
 }
 
 enum UnelisionGesture {
@@ -266,6 +281,7 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   accessor browserOmniboxState: OmniboxViewState = {
     browserVersion: 0,
     uiVersion: 0,
+    tabSwitchVersion: 0,
     formattedFullUrl: '',
     textPieces: [],
     placeholder: null,
@@ -339,6 +355,9 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   // single-tap select-all.
   private wasMultiTouch_: boolean = false;
   private isHandlingFocusRequest_: boolean = false;
+  // Last selection synced with the browser, used to detect local selection
+  // changes in `checkForSelectionChange_()`.
+  private syncedSelection_: MojomRange = {start: 0, end: 0};
 
   private inputDelegate_: OmniboxInputDelegate = new MojoOmniboxInputDelegate();
 
@@ -352,6 +371,11 @@ export class ReadonlyOmniboxElement extends CrLitElement {
     this.focusRequestHandle_ = this.browserProxy_.addFocusRequestListener(
         this.onFocusRequest.bind(this));
     document.addEventListener('selectionchange', this.onSelectionChangeBound_);
+    // super.connectedCallback() ensures the initial render has completed, so
+    // `this.$.textInput` is ready to track on both initial connect and
+    // reconnect.
+    this.trackedElementManager_.startTracking(
+        this.$.textInput, 'kOmniboxElementId');
   }
 
   override disconnectedCallback() {
@@ -373,10 +397,10 @@ export class ReadonlyOmniboxElement extends CrLitElement {
            this.omniboxViewState.uiVersion)) {
         this.omniboxViewState = {
           ...this.browserOmniboxState,
-          // Don't pay attention to browser selection beyond initial state.
-          // This deep-copies to avoid aliasing issues. Not changing should
-          // be done by null, not by reusing OmniboxViewState.selection,
-          // since it's basically impossible to keep that fully up-to-date.
+          // `selection` is only the browser-pushed selection to apply: ignore
+          // it when `uiVersion !== 0` (null keeps the input's selection), and
+          // deep-copy otherwise to avoid aliasing. The last synced selection
+          // is tracked in `syncedSelection_`.
           selection: this.browserOmniboxState.uiVersion === 0 ?
               copyMaybeSelection(this.browserOmniboxState.selection) :
               null,
@@ -414,8 +438,6 @@ export class ReadonlyOmniboxElement extends CrLitElement {
     textInput.addEventListener(
         'compositionend', this.onInputCompositionend_.bind(this));
 
-    this.trackedElementManager_.startTracking(
-        this.$.textInput, 'kOmniboxElementId');
     textInput.role = 'textbox';
     textInput.ariaLabel = this.getAriaLabel_();
     textInput.ariaAutoComplete = 'both';
@@ -451,10 +473,15 @@ export class ReadonlyOmniboxElement extends CrLitElement {
         };
       }
 
+      const lastInput = this.$.textInput.lastInput();
+      const inline =
+          this.isComposing ? '' : this.omniboxViewState.inlineAutocompletion;
+      const textOrInlineChanged =
+          lastInput.text !== this.userText || lastInput.inline !== inline;
+
       this.$.textInput.setInput({
         text: this.userText,
-        inline: this.isComposing ? '' :
-                                   this.omniboxViewState.inlineAutocompletion,
+        inline,
         moveCursorToEnd: false,  // we will set selection separately.
       });
 
@@ -465,11 +492,13 @@ export class ReadonlyOmniboxElement extends CrLitElement {
           selectionDirection = 'backward';
         }
 
-        this.setSelection(selection.start, selection.end, selectionDirection);
-      } else {
-        // If we're not changing selection, save what the input element
-        // tells us so we can check it when seeing if we unelide.
-        this.omniboxViewState.selection = this.getMojoSelection();
+        this.$.textInput.setSelectionRange(
+            selection.start, selection.end, selectionDirection);
+        this.syncedSelection_ = this.getMojoSelection();
+      } else if (textOrInlineChanged) {
+        // `setInput()` resets the input's selection when text or inline
+        // autocompletion changes.
+        this.syncedSelection_ = this.getMojoSelection();
       }
 
       // Make sure we set the right view visible. Normally we want the <input>
@@ -498,6 +527,14 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       } else {
         this.maybeClearAccessibilityPseudoFocus_();
       }
+
+      const currentTabVersion = this.omniboxViewState.tabSwitchVersion;
+      const oldViewState = changedProperties.get('omniboxViewState');
+      if (oldViewState && currentTabVersion !== oldViewState.tabSwitchVersion) {
+        this.updateComplete.then(() => {
+          this.inputDelegate_.handleTabSwitchRendered(currentTabVersion);
+        });
+      }
     } else if (
         changedProperties.has('isComposing') && !this.isComposing &&
         this.omniboxViewState.inlineAutocompletion.length > 0) {
@@ -506,11 +543,12 @@ export class ReadonlyOmniboxElement extends CrLitElement {
         inline: this.omniboxViewState.inlineAutocompletion,
         moveCursorToEnd: false,
       });
-      this.setSelection(
+      this.$.textInput.setSelectionRange(
           this.userText.length,
           this.userText.length +
               this.omniboxViewState.inlineAutocompletion.length,
           'forward');
+      this.syncedSelection_ = this.getMojoSelection();
     }
   }
 
@@ -544,9 +582,16 @@ export class ReadonlyOmniboxElement extends CrLitElement {
           activateDefaultSearch = true;
           break;
 
-        default:
+        case FocusRequestTarget.kUnspecified:
+        case FocusRequestTarget.kFirstFocusable:
+        case FocusRequestTarget.kAppMenu:
+        case FocusRequestTarget.kPermissionRequestChip:
+        case FocusRequestTarget.kPermissionIndicatorChip:
           // Not relevant here.
           return;
+
+        default:
+          assertNotReachedCase(target);
       }
 
       const wasAlreadyFocused = this.hasFocus();
@@ -612,6 +657,16 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   private onInputBlur(): void {
     this.switchView_(/*hasFocus=*/ false);
     this.lastFocusAcquisition_ = null;
+
+    // If the document lost focus while `#textInput` remains this shadow root's
+    // active element, the blur came from the hosting WebView losing focus
+    // rather than an intra-toolbar focus move. `WebUIToolbarInternalWebView`
+    // already blurred the omnibox synchronously, so skip the async Mojo blur
+    // that could otherwise arrive after restored focus on rapid tab switches.
+    if (!document.hasFocus() &&
+        this.shadowRoot.activeElement === this.$.textInput) {
+      return;
+    }
 
     this.inputDelegate_.handleFocusChange(this, {
       browserVersion: this.omniboxViewState.browserVersion,
@@ -898,7 +953,7 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   private updateStateFromTextInput(): boolean {
     let changed = false;
     const inputState = this.$.textInput.lastInput();
-    const newUserText = inputState ? inputState.text : '';
+    const newUserText = inputState.text;
     const oldValue = this.userText;
     const oldInline = this.omniboxViewState.inlineAutocompletion;
     const oldAll = oldValue + oldInline;
@@ -908,7 +963,7 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       this.omniboxViewState.inlineAutocompletion =
           oldAll.substring(newUserText.length);
     } else {
-      const newInlineAutocompletion = inputState ? inputState.inline : '';
+      const newInlineAutocompletion = inputState.inline;
       if (this.userText !== newUserText ||
           this.omniboxViewState.inlineAutocompletion !==
               newInlineAutocompletion) {
@@ -922,7 +977,6 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       this.omniboxViewState.userInputInProgress = true;
       ++this.omniboxViewState.uiVersion;
       this.userText = newUserText;
-      this.omniboxViewState.selection = this.getMojoSelection();
       this.updateTextPiecesFromUserText();
     }
     return changed;
@@ -945,14 +999,14 @@ export class ReadonlyOmniboxElement extends CrLitElement {
           const input = this.$.textInput.inputElement;
           // Shift-home should select from old selection's start to 0.
           // Note that start here depends on the direction.
-          this.setSelection(
+          this.$.textInput.setSelectionRange(
               0,
               input.selectionDirection! === 'backward' ? input.selectionEnd! :
                                                          input.selectionStart!,
               'backward');
         } else {
           // Otherwise just set caret.
-          this.setSelection(0, 0);
+          this.$.textInput.setSelectionRange(0, 0);
         }
         this.sendInputToBrowser(/*unelision=*/ true, /*paste=*/ false);
         event.preventDefault();
@@ -1001,9 +1055,8 @@ export class ReadonlyOmniboxElement extends CrLitElement {
     }
 
     const currentSelection = this.getMojoSelection();
-    if (currentSelection.start !== this.omniboxViewState.selection?.start ||
-        currentSelection.end !== this.omniboxViewState.selection?.end) {
-      this.omniboxViewState.selection = currentSelection;
+    if (currentSelection.start !== this.syncedSelection_.start ||
+        currentSelection.end !== this.syncedSelection_.end) {
       const unelided = this.unelideAndUpdateSelection(UnelisionGesture.OTHER);
       ++this.omniboxViewState.uiVersion;  // may be taking control of selection.
       this.sendInputToBrowser(unelided, /*paste=*/ false);
@@ -1099,7 +1152,16 @@ export class ReadonlyOmniboxElement extends CrLitElement {
     }
   }
 
+  private notifyCopyOrCut_(): void {
+    if (this.$.textInput.inputElement.value.length > 0 &&
+        this.isAllSelected()) {
+      this.inputDelegate_.handleCopyOrCutAll(
+          this, this.omniboxViewState.browserVersion);
+    }
+  }
+
   private onInputCopy_(e: ClipboardEvent): void {
+    this.notifyCopyOrCut_();
     if (e.clipboardData &&
         this.populateDataTransfer_(e.clipboardData, /*forClipboard=*/ true)) {
       e.preventDefault();
@@ -1107,6 +1169,7 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   }
 
   private onInputCut_(e: ClipboardEvent): void {
+    this.notifyCopyOrCut_();
     if (e.clipboardData &&
         this.populateDataTransfer_(e.clipboardData, /*forClipboard=*/ true)) {
       e.preventDefault();
@@ -1138,7 +1201,6 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       let unelided = false;
       if (!this.updateStateFromTextInput()) {
         // In case paste changed only selection.
-        this.omniboxViewState.selection = this.getMojoSelection();
         unelided = this.unelideAndUpdateSelection(UnelisionGesture.OTHER);
         ++this.omniboxViewState.uiVersion;
       }
@@ -1199,10 +1261,9 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       // after dispatching the drop and input events.
       const input = this.$.textInput.inputElement;
       input.setSelectionRange(input.selectionEnd, input.selectionEnd);
-      // Send the caret to the browser right away, rather than on the
-      // asynchronous selectionchange event: a browser update arriving in
-      // between makes updated() store the input's selection as the synced
-      // one, so the event would see no change and never send it.
+      // Send the caret to the browser right away rather than relying on the
+      // asynchronous selectionchange event, which skips syncing if focus is
+      // lost.
       this.checkForSelectionChange_();
     }
   }
@@ -1297,11 +1358,11 @@ export class ReadonlyOmniboxElement extends CrLitElement {
   }
 
   private selectAllBackwards(): void {
-    this.setSelection(0, this.userText.length, 'backward');
+    this.$.textInput.setSelectionRange(0, this.userText.length, 'backward');
   }
 
   private selectAllForward(): void {
-    this.setSelection(0, this.userText.length);
+    this.$.textInput.setSelectionRange(0, this.userText.length, 'forward');
   }
 
   private onWrapFocus(): void {
@@ -1379,7 +1440,8 @@ export class ReadonlyOmniboxElement extends CrLitElement {
         selectionEnd = selectionEnd + offset;
       }
 
-      this.setSelection(selectionStart, selectionEnd, selectionDirection);
+      this.$.textInput.setSelectionRange(
+          selectionStart, selectionEnd, selectionDirection);
     }
 
     return true;
@@ -1417,31 +1479,25 @@ export class ReadonlyOmniboxElement extends CrLitElement {
       const segmentEnd = (segment.index + segment.segment.length);
       if ((segment.index <= offset && offset < segmentEnd) ||
           (offset === this.userText.length && offset === segmentEnd)) {
-        this.setSelection(segment.index, segmentEnd);
+        this.$.textInput.setSelectionRange(
+            segment.index, segmentEnd, 'forward');
         return;
       }
     }
   }
 
   private sendInputToBrowser(unelision: boolean, paste: boolean): void {
+    const selection = this.getMojoSelection();
+    this.syncedSelection_ = selection;
     this.inputDelegate_.handleTextInput(this, {
       uiVersion: this.omniboxViewState.uiVersion,
       browserVersion: this.omniboxViewState.browserVersion,
       text: this.userText,
       inlineAutocompletion: this.omniboxViewState.inlineAutocompletion,
-      selection: this.getMojoSelection(),
+      selection,
       unelision,
       paste,
     });
-  }
-
-  // Updates all the copies of selection state. The input has semantics
-  // for HTMLInputElement selection --- `start` <= `end`, with direction
-  // specified separately.
-  private setSelection(
-      start: number, end: number, dir: SelectionDirection = 'forward') {
-    this.$.textInput.setSelectionRange(start, end, dir);
-    this.omniboxViewState.selection = this.getMojoSelection();
   }
 
   // Selects the proper view (<input> or our syntax highlighting one

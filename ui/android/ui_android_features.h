@@ -13,6 +13,10 @@ namespace ui {
 
 // Keep sorted!
 
+// When disabled, drop targets outside bookmark surfaces (e.g. web contents,
+// the omnibox, the tab strip) don't receive bookmark item and folder drags.
+UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kAndroidBookmarkDragExternalTargets);
+
 // Feature controlling whether or not HDR is enabled on Android.
 // TODO(crbug.com/40263227): Leave this as a kill switch until Android U
 // ships.
@@ -64,6 +68,9 @@ UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kCheckIntentCallerPermission);
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(
     kCheckLocalNetworkPermissionRevokedCompat);
 
+// Enables Clank startup optimizations in //ui/android.
+UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kClankStartupOptimizationsUiAndroid);
+
 // Controls defense against Confused Deputy clipboard URI exfiltration.
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kClipboardConfusedDeputyDefenseText);
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kClipboardConfusedDeputyDefenseImages);
@@ -82,6 +89,10 @@ UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kDisablePhotoPickerForVideoCapture);
 // Ignores content URIs from external apps in drops unless the drop granted
 // URI permissions, so the browser does not read them using its own permissions.
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kDragDropRequiresUriPermissions);
+
+// Verifies that the DropDataProvider ContentProvider authority belongs to the
+// current app's UID before calling it and validates returned URIs.
+UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kDropDataProviderOwnershipCheck);
 
 // Whether to read ClipDescription.hasContentUri().
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kHasContentUri);
@@ -134,10 +145,6 @@ UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kCheckHitEligibility);
 // Enables touchpad overscroll for history navigation.
 UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(
     kAndroidTouchpadOverscrollHistoryNavigation);
-
-// Avoids allocating unique ColorProviders per Activity context in Android
-// embedders that do not supply a ColorProviderBridge.
-UI_ANDROID_EXPORT BASE_DECLARE_FEATURE(kAvoidPerContextColorProviders);
 
 }  // namespace ui
 

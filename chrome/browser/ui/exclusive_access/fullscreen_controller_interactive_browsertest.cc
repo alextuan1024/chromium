@@ -2160,7 +2160,8 @@ IN_PROC_BROWSER_TEST_F(MAYBE_MultiScreenFullscreenControllerInteractiveTest,
 // window server's async handling of the fullscreen window state may transition
 // the window into fullscreen on the actual (non-mocked) display bounds before
 // or after the window bounds checks, yielding flaky results.
-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC)
+// TODO(crbug.com/589859481): Disabled on Mac.
+#if BUILDFLAG(IS_CHROMEOS)
 #define MAYBE_SeparateDisplayAndSwap SeparateDisplayAndSwap
 #else
 #define MAYBE_SeparateDisplayAndSwap DISABLED_SeparateDisplayAndSwap
@@ -2460,7 +2461,8 @@ IN_PROC_BROWSER_TEST_F(StartFullscreenInteractiveTest,
   BrowserWindowCreateParams params(browser()->GetProfile(),
                                    /*from_user_gesture=*/true);
   params.initial_show_state = ui::mojom::WindowShowState::kFullscreen;
-  BrowserWindowInterface* new_browser = CreateBrowserWindow(std::move(params));
+  BrowserWindowInterface* new_browser =
+      CreateBrowserWindowForTesting(std::move(params));
 
   // Show the browser and wait for it to become fully initialized.
   AddBlankTabAndShow(new_browser);
@@ -2502,6 +2504,28 @@ class FullscreenControllerKeyboardLockPromptTest
         content::ExecJs(browser()->GetTabStripModel()->GetActiveWebContents(),
                         "document.exitFullscreen()"));
     waiter.Wait();
+  }
+
+  // Waits until the page has seen a fullscreen exit that the browser started,
+  // e.g. with Esc. The browser leaves tab fullscreen before the renderer
+  // learns of it from the resize, and a requestFullscreen() call made in
+  // between resolves in the renderer without reaching the browser.
+  void WaitForPageFullscreenExit() {
+    ASSERT_EQ(true, content::EvalJs(
+                        browser()->GetTabStripModel()->GetActiveWebContents(),
+                        R"(new Promise(resolve => {
+                             // The event for entering fullscreen may still be
+                             // pending, so check again on every event.
+                             const check = () => {
+                               if (!document.fullscreenElement) {
+                                 resolve(true);
+                                 return;
+                               }
+                               document.addEventListener(
+                                   'fullscreenchange', check, {once: true});
+                             };
+                             check();
+                           }))"));
   }
 
   // Returns a RequestPermissionsFromCurrentDocument() action that answers
@@ -2586,6 +2610,7 @@ IN_PROC_BROWSER_TEST_F(FullscreenControllerKeyboardLockPromptTest,
   ASSERT_TRUE(RequestKeyboardLock(/*esc_key_locked=*/false));
   ASSERT_TRUE(SendEscapeToExclusiveAccessManager());
   WaitForTabFullscreenExit();
+  WaitForPageFullscreenExit();
   EXPECT_FALSE(IsKeyboardLockActive());
 
   base::RunLoop run_loop;

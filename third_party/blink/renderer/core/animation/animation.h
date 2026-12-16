@@ -59,6 +59,8 @@
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/prefinalizer.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
+#include "third_party/blink/renderer/platform/wtf/hash_set.h"
+#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 
 namespace blink {
 
@@ -126,6 +128,10 @@ class CORE_EXPORT Animation : public EventTarget,
   // Only expect timing accuracy to within 1 microsecond.
   // https://w3.org/TR/web-animations-1/#precision-of-time-values.
   static constexpr double kTimeToleranceMs = 0.001;
+
+  static constexpr const char* AnimationTraceCategories() {
+    return "blink.animations,devtools.timeline,benchmark,rail";
+  }
 
   static Animation* Create(AnimationEffect*,
                            AnimationTimeline*,
@@ -423,8 +429,13 @@ class CORE_EXPORT Animation : public EventTarget,
   bool EffectSuppressed() const override { return effect_suppressed_; }
   void SetEffectSuppressed(bool);
 
-  void InvalidateKeyframeEffect(const TreeScope&,
-                                const StyleChangeReasonForTracing&);
+  // If `changed_keyframes_names` is non-null, only CSS animations whose
+  // animation-name is in the set are invalidated. Otherwise, all animations
+  // which may be affected by @keyframes rules from the TreeScope are.
+  void InvalidateKeyframeEffect(
+      const TreeScope&,
+      const StyleChangeReasonForTracing&,
+      const HashSet<AtomicString>* changed_keyframes_names);
   void InvalidateEffectTargetStyle();
   void InvalidateNormalizedTiming();
   void InvalidateEffect() { effect()->Invalidate(); }
@@ -456,6 +467,7 @@ class CORE_EXPORT Animation : public EventTarget,
 
   bool IsInDisplayLockedSubtree();
 
+  std::optional<base::TimeDelta> ComputeCompositorStartTime() const;
   std::optional<base::TimeDelta> ComputeCompositorHoldTime() const;
 
   // Updates |animation_missing_compositor_elements_| and marks the
@@ -484,14 +496,14 @@ class CORE_EXPORT Animation : public EventTarget,
     start_time_ = start_time;
   }
 
-  enum NativePaintWorkletProperties {
+  enum DeferredCompositingProperty {
     kNoPaintWorklet = 0,
     kBackgroundColorPaintWorklet = 1,
     kClipPathPaintWorklet = 2
   };
 
-  using NativePaintWorkletReasons = uint32_t;
-  NativePaintWorkletReasons GetNativePaintWorkletReasons() const;
+  using DeferredCompositingReasons = uint32_t;
+  DeferredCompositingReasons GetDeferredCompositingReasons() const;
 
   static RangeBoundary* ToRangeBoundary(std::optional<TimelineOffset> offset,
                                         float zoom);
@@ -532,6 +544,7 @@ class CORE_EXPORT Animation : public EventTarget,
   void AddTrigger(AnimationTrigger* trigger);
   void RemoveTrigger(AnimationTrigger* trigger);
   const HeapHashSet<WeakMember<AnimationTrigger>>& GetTriggers();
+  virtual bool HasTrigger() const;
 
   // Playback rate that will take effect once any pending tasks are resolved.
   // If there are no pending tasks, then the effective playback rate equals the
@@ -575,6 +588,17 @@ class CORE_EXPORT Animation : public EventTarget,
   // no-visible-change result remains valid.
   bool CalculateAnimationHasNoEffect(const KeyframeEffect*) const;
 
+  // Returns true if the animation should be started on the compositor with an
+  // explicit start time rather than a hold time. An explicit start time is used
+  // for synchronous updates where the compositor start time must align
+  // precisely with the specified time (e.g. after calling setStartTime).
+  // Scroll-driven animations always use this mode even if it causes a
+  // discontinuity in the current time calculation. Asynchronous updates (such
+  // as updating the playback rate) have an associated pending play or pending
+  // pause task and instead preserve the current time via a hold time, even if
+  // start_time_ is set.
+  bool ShouldSetCompositorStartTime() const;
+
   void CheckCanStartAnimationOnCompositorInternal();
   void CreateCompositorAnimation(std::optional<int> replaced_cc_animation_id);
   void DestroyCompositorAnimation();
@@ -591,9 +615,11 @@ class CORE_EXPORT Animation : public EventTarget,
                               int group) override {}
 
   using AnimationPromise = ScriptPromiseProperty<Animation, DOMException>;
+  bool IsFinishedPromiseResolved() const;
+  void ResetFinishedPromise();
   void ResolvePromiseMaybeAsync(AnimationPromise*);
-  void RejectAndResetPromise(AnimationPromise*);
-  void RejectAndResetPromiseMaybeAsync(AnimationPromise*);
+  static void RejectPromise(AnimationPromise*);
+  void RejectPromiseMaybeAsync(AnimationPromise*);
 
   // Updates the finished state of the animation. If the update is the result of
   // a discontinuous time change then the value for current time is not bound by
@@ -717,6 +743,10 @@ class CORE_EXPORT Animation : public EventTarget,
 
   // Indicates finish notification has been handled.
   bool committed_finish_notification_;
+  // Indicates `finished_promise_` has a queued task to resolve it, so its
+  // ScriptPromiseProperty state is still kPending even though resolution was
+  // committed.
+  bool is_finished_promise_resolve_pending_ = false;
   // Holds a 'finished' event queued for asynchronous dispatch via the
   // ScriptedAnimationController. This object remains active until the
   // event is actually dispatched.
@@ -730,11 +760,11 @@ class CORE_EXPORT Animation : public EventTarget,
   // In the event of the keyframes changing, we need a new evaluation, of
   // the composited status for native paint worklet eligible properties.
   // A change in the playState can also necessitate a composited style update.
-  mutable std::optional<NativePaintWorkletReasons>
-      native_paint_worklet_reasons_;
-  mutable std::optional<NativePaintWorkletReasons>
-      prior_native_paint_worklet_reasons_;
-  Member<Element> prior_native_paint_worklet_target_;
+  mutable std::optional<DeferredCompositingReasons>
+      deferred_compositing_reasons_;
+  mutable std::optional<DeferredCompositingReasons>
+      prior_deferred_compositing_reasons_;
+  Member<Element> prior_deferred_compositing_target_;
 
   // TODO(crbug.com/960944): Consider reintroducing kPause and cleanup use of
   // mutually exclusive pending_play_ and pending_pause_ flags.

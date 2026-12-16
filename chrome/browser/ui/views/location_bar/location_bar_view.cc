@@ -68,6 +68,7 @@
 #include "chrome/browser/ui/views/location_bar/omnibox_popup_file_selector.h"
 #include "chrome/browser/ui/views/location_bar/selected_keyword_view.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_context_menu.h"
+#include "chrome/browser/ui/views/omnibox/omnibox_latency_tracker.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_closer.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.h"
@@ -87,6 +88,7 @@
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_chip_view.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_dashboard_view.h"
+#include "chrome/browser/ui/views/tab_contents/chrome_web_contents_view_focus_helper.h"
 #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/views/user_education/browser_help_bubble.h"
@@ -168,11 +170,6 @@
 #include "ui/views/view_class_properties.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
-
-#if BUILDFLAG(IS_MAC)
-#include "chrome/browser/web_applications/os_integration/mac/app_shim_registry.h"
-#include "chrome/browser/web_applications/web_app_tab_helper.h"
-#endif
 
 namespace {
 
@@ -280,11 +277,6 @@ LocationBarView::LocationBarView(BrowserWindowInterface* browser,
     }
 #endif  // BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
   }
-#if BUILDFLAG(IS_MAC)
-  app_shim_observation_ =
-      AppShimRegistry::Get()->RegisterAppChangedCallback(base::BindRepeating(
-          &LocationBarView::OnAppShimChanged, base::Unretained(this)));
-#endif
   GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
   SetProperty(views::kElementIdentifierKey, kLocationBarElementId);
 }
@@ -815,9 +807,7 @@ gfx::Size LocationBarView::CalculatePreferredSize(
   if (trailing_width > 0) {
     preferred_width += trailing_width + padding;
   }
-  if (base::FeatureList::IsEnabled(features::kOmniboxResizingPrioritization)) {
-    preferred_width = std::max(preferred_width, min_width + omnibox_min_width);
-  }
+  preferred_width = std::max(preferred_width, min_width + omnibox_min_width);
 
   return gfx::Size(preferred_width, height);
 }
@@ -1158,6 +1148,11 @@ ChipController* LocationBarView::GetChipController() {
   return permission_dashboard_controller_->request_chip_controller();
 }
 
+bool LocationBarView::IsPermissionPromptChipVisible() const {
+  return permission_dashboard_controller_ &&
+         permission_dashboard_controller_->IsPermissionPromptChipVisible();
+}
+
 PermissionDashboardController*
 LocationBarView::GetPermissionDashboardController() {
   return permission_dashboard_controller_.get();
@@ -1351,8 +1346,10 @@ void LocationBarView::SetPermissionPromptShowing(bool showing) {
 
 void LocationBarView::OnTabDraggingStatusChanged(bool is_dragging) {
   // The Views omnibox is blurred and refocused by `TabDragController`, which
-  // clears and restores this window's Views focus. The Full WebUI omnibox
-  // holds focus in its popup widget instead, so mirror that here.
+  // clears and restores this window's Views focus. That doesn't work for the
+  // Full WebUI omnibox: its popup widget holds focus outside this window, and
+  // the location bar host's content is hidden by the time focus is restored.
+  // So blur and refocus it here.
   if (is_dragging) {
     tab_drag_focused_web_contents_ = nullptr;
     content::WebContents* web_contents = GetWebContents();
@@ -1388,6 +1385,21 @@ void LocationBarView::RestoreFocusAfterTabDrag(
       !GetWidget() || GetWidget()->IsMinimized() ||
       GetOmniboxController()->edit_model()->has_focus()) {
     return;
+  }
+  // If the window is inactive, e.g. as the window the tab was dragged out into
+  // closes, focusing this view only stores it in the `FocusManager`, and
+  // `BrowserView` then restores the tab's stored focus on activation, which
+  // would focus the page. Store this view as the tab's focus too when the
+  // omnibox is hosted in the location bar. Check the top-level widget: in
+  // macOS fullscreen, this view lives in a non-activatable overlay widget.
+  // TODO(crbug.com/567944511): Consider this for the popup widget too, which
+  // reactivation doesn't refocus on Aura yet either.
+  if (omnibox::ShouldHostUnboundedOmniboxInLocationBar() &&
+      !GetWidget()->GetTopLevelWidget()->IsActive()) {
+    if (auto* focus_helper = ChromeWebContentsViewFocusHelper::FromWebContents(
+            web_contents.get())) {
+      focus_helper->SetStoredFocusView(this);
+    }
   }
   if (auto* focus_manager = GetFocusManager()) {
     focus_manager->SetFocusedViewWithReason(
@@ -1628,6 +1640,10 @@ void LocationBarView::RefreshAiModePageAction() {
   if (aim_page_action_controller) {
     aim_page_action_controller->UpdatePageAction();
   }
+  // Keep the popup's AI Mode button in sync with the page action.
+  if (omnibox_popup_view_) {
+    omnibox_popup_view_->UpdateAimButtonVisibility();
+  }
 
   if (omnibox::kShowRhsAimHint.Get()) {
     if (omnibox_controller_->popup_state_manager()->popup_state() ==
@@ -1844,9 +1860,14 @@ void LocationBarView::VisibilityChanged(views::View* starting_from,
       OmniboxPopupState::kNone) {
     return;
   }
+  // `OmniboxPopupViewFullWebUI::ReshowPopup()` only restores the edit model's
+  // user text, which doesn't include an inline autocompletion yet. Accept it
+  // into the user text now so the reopened popup still shows it.
+  OmniboxPopupViewFullWebUI::AcceptDraftForBlur(
+      *GetOmniboxController()->edit_model());
   // Close the popup, which also blurs the omnibox (see `OnPopupStateChanged()`)
-  // but keeps any draft in the edit model. `ReshowPopup()` reopens it for that
-  // draft.
+  // but keeps any draft in the edit model.
+  // `OmniboxPopupViewFullWebUI::ReshowPopup()` reopens it for that draft.
   const bool had_focus = GetOmniboxController()->edit_model()->has_focus();
   GetOmniboxController()->popup_state_manager()->SetPopupState(
       OmniboxPopupState::kNone);
@@ -2071,6 +2092,11 @@ void LocationBarView::OnFullWebUiOmniboxReady() {
   // `omnibox_view_` no longer has active focus, so setting its behavior to
   // `FocusBehavior::NEVER` will not trigger ` View::AdvanceFocusIfNecessary()`.
   UpdateFocusBehavior(is_toolbar_visible_);
+
+  // After any handoff above, which ends the omnibox latency journey if it shows
+  // the Full WebUI omnibox focused. A journey still held for the handoff is
+  // dropped.
+  OmniboxLatencyTracker::OnFullWebUIOmniboxReady(browser_);
 }
 
 void LocationBarView::OnPopupStateChanged(OmniboxPopupState old_state,
@@ -2161,6 +2187,20 @@ void LocationBarView::OnPopupStateChanged(OmniboxPopupState old_state,
           }
         }
         GetOmniboxController()->edit_model()->OnKillFocus();
+      } else if (old_state == OmniboxPopupState::kAim &&
+                 GetOmniboxController()->edit_model()->has_focus()) {
+        // When the AIM popup closes without returning focus (or stored focus)
+        // to `omnibox_view_`, run the full logical blur so the edit model and
+        // view do not stay in a focused state.
+        auto* focus_manager = GetFocusManager();
+        const bool omnibox_will_hold_focus =
+            omnibox_view_->HasFocus() ||
+            (focus_manager &&
+             (focus_manager->GetFocusedView() == omnibox_view_.get() ||
+              focus_manager->GetStoredFocusView() == omnibox_view_.get()));
+        if (!omnibox_will_hold_focus) {
+          omnibox_view_->HandleLogicalBlur();
+        }
       }
       break;
   }
@@ -2450,13 +2490,6 @@ bool LocationBarView::HasAllowedInputs() {
     return false;
   }
 
-  if (!base::FeatureList::IsEnabled(omnibox::kAimUsePecApi)) {
-    return omnibox::IsContentSharingEnabled(
-               profile_, popup_ui->GetOrCreateContextualSessionHandle()) ||
-           omnibox::IsCreateImagesEnabled(profile_) ||
-           omnibox::IsDeepSearchEnabled(profile_);
-  }
-
   ComposeboxHandler* handler = popup_ui->composebox_handler();
   if (!handler) {
     return false;
@@ -2662,23 +2695,6 @@ page_actions::PageActionController* LocationBarView::GetPageActionController() {
 
   return page_actions::PageActionController::From(active_tab);
 }
-
-#if BUILDFLAG(IS_MAC)
-void LocationBarView::OnAppShimChanged(const webapps::AppId& app_id) {
-  WebContents* web_contents = GetWebContents();
-  // During window creation and teardown it is possible for web_contents to be
-  // null.
-  if (!web_contents) {
-    return;
-  }
-  if (const webapps::AppId* id =
-          web_app::WebAppTabHelper::GetAppId(web_contents);
-      id && *id == app_id) {
-    UpdateContentSettingsIcons();
-  }
-}
-#endif
-
 
 BEGIN_METADATA(LocationBarView)
 ADD_READONLY_PROPERTY_METADATA(int, BorderRadius)

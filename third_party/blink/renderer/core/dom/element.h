@@ -215,15 +215,14 @@ enum SpellcheckAttributeState {
 enum class ElementFlags {
   kTabIndexWasSetExplicitly = 1 << 0,
   kStyleAffectedByEmpty = 1 << 1,
-  kIsInCanvasSubtree = 1 << 2,
-  kContainsFullScreenElement = 1 << 3,
-  kIsInTopLayer = 1 << 4,
-  kContainsPersistentVideo = 1 << 5,
-  kIsEligibleForElementCapture = 1 << 6,
-  kHasCheckedElementCaptureEligibility = 1 << 7,
-  kIsUnboundedElementActive = 1 << 8,
+  kContainsFullScreenElement = 1 << 2,
+  kIsInTopLayer = 1 << 3,
+  kContainsPersistentVideo = 1 << 4,
+  kIsEligibleForElementCapture = 1 << 5,
+  kHasCheckedElementCaptureEligibility = 1 << 6,
+  kIsUnboundedElementActive = 1 << 7,
 
-  kNumberOfElementFlags = 9,  // Size of bitfield used to store the flags.
+  kNumberOfElementFlags = 8,  // Size of bitfield used to store the flags.
 };
 
 enum class ShadowRootMode;
@@ -999,7 +998,7 @@ class CORE_EXPORT Element : public ContainerNode {
 
   // Step 5 of https://dom.spec.whatwg.org/#concept-node-clone
   virtual void CloneNonAttributePropertiesFrom(const Element&,
-                                               NodeCloningData&) {}
+                                               NodeCloningData&);
 
   const ComputedStyle* GetComputedStyle() const {
     return computed_style_.Get();
@@ -1015,7 +1014,7 @@ class CORE_EXPORT Element : public ContainerNode {
 
   using Node::DetachLayoutTree;
   void AttachLayoutTree(AttachContext&) override;
-  void DetachLayoutTree(bool performing_reattach) override;
+  void DetachLayoutTree(DetachReason reason) override;
 
   virtual LayoutObject* CreateLayoutObject(const ComputedStyle&);
   virtual bool LayoutObjectIsNeeded(const DisplayStyle&) const;
@@ -1186,65 +1185,53 @@ class CORE_EXPORT Element : public ContainerNode {
     SetElementFlag(ElementFlags::kStyleAffectedByEmpty);
   }
 
-  enum class CanvasSubtreePropagation { kOnlyIfChanged, kAlways };
+  // Returns true if this element has a `ComputedStyle` with
+  // `ComputedStyle::IsInCanvasSubtree()` set.
+  // Warning: This reads the current `ComputedStyle`, which reflects the value
+  // from the last style recalc, and also can be true for elements that do not
+  // draw into a canvas (e.g., elements in a <canvas> that doesn't have
+  // `content=drawable`, elements outside a `[drawable]` subtree, or top-layer
+  // elements). See also `LayoutObject::IsInCanvasSubtree()`,
+  // `Element::CanvasForDrawing()`, and
+  // `EffectPaintPropertyNode::IsInDrawableCanvasSubtree()`.
+  bool HasInCanvasSubtreeStyle() const;
 
-  // Recursively sets the IsInCanvasSubtree bit for the element and its subtree.
-  // If propagation_behavior is kOnlyIfChanged, the recursion stops when it
-  // reaches a Node where `value` is the same as the Node's current state. If
-  // the behavior is kAlways, the recursion forcibly continues all the way down
-  // the tree regardless of the previous value.
-  void SetIsInCanvasSubtree(bool value,
-                            CanvasSubtreePropagation propagation_behavior =
-                                CanvasSubtreePropagation::kOnlyIfChanged);
-  // True if this element has a flat-tree DOM ancestor <canvas> (including
-  // across local frame boundaries).
-  // Warning: This is a pure DOM check; it is true regardless of
-  // `content=drawable` or `drawable`, and remains true for elements that
-  // escape their canvas into the top layer (e.g., modal <dialog> or popover).
-  // See also `EffectPaintPropertyNode::IsInDrawableCanvasSubtree()`.
-  bool IsInCanvasSubtree() const {
-    return HasElementFlag(ElementFlags::kIsInCanvasSubtree);
-  }
-  // Like `IsInCanvasSubtree()`, but includes <canvas> elements.
-  bool IsCanvasOrInCanvasSubtree() const;
-  // Called when `IsInCanvasSubtree()` changes, or when content should be
-  // invalidated *as if* `IsInCanvasSubtree()` changed (e.g., when showing
-  // or hiding a popover).
-  // This is reachable from slot assignment recalc (via FlatTreeParentChanged()
-  // and RemovedFromFlatTree()), so overrides must follow "Recalc hooks" in
-  // slot_assignment.h: no script, no DOM mutation, no focus change. Post a
-  // task for anything else.
-  virtual void DidChangeIsInCanvasSubtree(CanvasSubtreePropagation);
-#if DCHECK_IS_ON()
-  void VerifySubtreeIsInCanvas(bool value);
-#endif
+  // Clears privacy-sensitive state (e.g., autofill previews on form controls or
+  // installed state on `<install>` elements). Can mutate the DOM and run
+  // script. Returns true if any state changed. Called from the document
+  // lifecycle before paint when the element is in a canvas subtree; see
+  // `Document::ScheduleClearSensitiveStateForCanvas()`.
+  virtual bool ClearSensitiveStateForCanvas() { return false; }
 
   // If this is a connected, non-pseudo element with the `drawable` attribute,
-  // returns the nearest flat-tree DOM ancestor <canvas> (in the same document)
-  // if that <canvas> has `content=drawable`; returns nullptr otherwise.
-  // Warning: This is a DOM check and does not check whether the element has a
-  // drawable LayoutObject or escapes its canvas into the top layer. See also
+  // returns the nearest flat-tree ancestor <canvas> in the same document if it
+  // has `content=drawable`, and nullptr otherwise.
+  // Warning: Traverses the flat tree (which can trigger slot assignment recalc)
+  // and does not check whether the element is actually drawn (e.g., it may be
+  // display: none or have escaped into the top layer). Style and layout callers
+  // should guard with `ComputedStyle::IsInCanvasSubtree()` first. See also
   // `LayoutObject::CanvasForDrawingLayoutObject()` and
   // `EffectPaintPropertyNode::IsInDrawableCanvasSubtree()`.
   HTMLCanvasElement* CanvasForDrawing() const;
   void RequestCanvasPaintOnDrawableRemoved();
 
   // Returns the transform that should be used for mapping the border-box,
-  // before CSS transforms, to the canvas coordinate space. When the element
-  // has a CanvasForDrawing, this affects the geometry of the element (e.g.,
-  // for hit-testing, `getBoundingClientRect()`) and can be used to make the
-  // element's geometry match its drawn position in a canvas. Returns nullptr
-  // if the element does not have a CanvasForDrawing.
+  // before CSS transforms, to the canvas coordinate space. When the element's
+  // LayoutObject has a CanvasForDrawingLayoutObject, this affects the geometry
+  // of the element (e.g., for hit-testing, `getBoundingClientRect()`) and can
+  // be used to make the element's geometry match its drawn position in a
+  // canvas. Returns nullptr if the element does not have a
+  // CanvasForDrawingLayoutObject.
   const gfx::Transform* GetUsedCanvasTransform() const;
   const gfx::Transform* GetCanvasTransform() const;
   void SetCanvasTransform(const gfx::Transform& transform);
   void ClearCanvasTransform();
 
   // Returns the clip that should be used for hit-testing in the coordinate
-  // space of the element's canvas transform. When the element has a
-  // CanvasForDrawing, this affects hit-testing of the element and its
-  // descendants. Returns an infinite clip rect if the element does not have a
-  // CanvasForDrawing.
+  // space of the element's canvas transform. When the element's LayoutObject
+  // has a CanvasForDrawingLayoutObject, this affects hit-testing of the element
+  // and its descendants. Returns an infinite clip rect if the element does not
+  // have a CanvasForDrawingLayoutObject.
   FloatClipRect GetUsedCanvasClip() const;
   FloatClipRect GetCanvasClip() const;
   void SetCanvasClip(const FloatClipRect& clip);
@@ -1478,6 +1465,8 @@ class CORE_EXPORT Element : public ContainerNode {
   // a target, it isn't a popover, or the popover isn't open as the result of
   // this triggering element. (E.g. if the popover is just open on its own and
   // wasn't triggered by this invoker, this will return nullptr.)
+  // With PopoverInvokerDocumentConfinement enabled, both elements must be
+  // connected and in the same document; otherwise this returns nullptr.
   HTMLElement* GetOpenPopoverTarget() const;
   // Represents the current state of an interest invoker.
   enum class InterestState {
@@ -1681,6 +1670,11 @@ class CORE_EXPORT Element : public ContainerNode {
   // Returns true if this element contains any ::scroll-button or
   // ::scroll-marker-group pseudos.
   bool HasScrollButtonOrMarkerGroupPseudos() const;
+  // Returns true if this element contains any pseudo-elements whose originating
+  // element must be included in the accessibility tree.
+  bool HasAXIncludedPseudos() const {
+    return RareData() && HasAXIncludedPseudosInternal();
+  }
   // Returns true if this element contains an ::interest-button pseudo.
   bool HasInterestButtonPseudo() const;
 
@@ -1889,6 +1883,9 @@ class CORE_EXPORT Element : public ContainerNode {
 
   ElementAnimations* GetElementAnimations() const;
   ElementAnimations& EnsureElementAnimations();
+  void SetPseudoElement(PseudoId,
+                        PseudoElement*,
+                        const AtomicString& pseudo_argument = g_null_atom);
   bool HasAnimations() const;
 
   void SynchronizeAttribute(const AtomicString& local_name) const {
@@ -2407,9 +2404,7 @@ class CORE_EXPORT Element : public ContainerNode {
   std::optional<TextDirection> ResolveAutoDirectionality() const;
 
   void AttachPseudoElement(PseudoId, AttachContext&);
-  void DetachPseudoElement(PseudoId, bool performing_reattach);
-
-  void ProcessElementRenderBlocking(const AtomicString& id_or_name);
+  void DetachPseudoElement(PseudoId, DetachReason reason);
 
   virtual bool SupportsBaseAppearanceInternal(BaseAppearanceValue) const {
     return false;
@@ -2440,7 +2435,12 @@ class CORE_EXPORT Element : public ContainerNode {
   friend class AXObject;
   friend class KeyboardEventManager;
   struct AffectedByPseudoStateChange;
-  void DetachDescendantsNeedingReattachDuringSkip();
+
+  // Notify descendants of a content-visibility hidden element that the style
+  // recalc is being skipped.
+  // Detaches parts of the subtree necessary to keep the skipped subtree in a
+  // valid state.
+  void SkipStyleRecalcForDisplayLock();
 
   ShadowRoot* GetShadowRootInternal() const;
 
@@ -2626,16 +2626,16 @@ class CORE_EXPORT Element : public ContainerNode {
   // These pseudo-elements are added as siblings of the contents of this
   // element's layout children.
   void AttachOverscrollPseudoElements(AttachContext& context);
-  void DetachOverscrollPseudoElements(bool performing_reattach);
+  void DetachOverscrollPseudoElements(DetachReason reason);
 
   void AttachColumnPseudoElements(AttachContext& context);
   void AttachTransitionPseudoElements(AttachContext& context);
 
-  void DetachPrecedingPseudoElements(bool performing_reattach);
-  void DetachSucceedingPseudoElements(bool performing_reattach);
+  void DetachPrecedingPseudoElements(DetachReason reason);
+  void DetachSucceedingPseudoElements(DetachReason reason);
 
-  void DetachColumnPseudoElements(bool performing_reattach);
-  void DetachTransitionPseudoElements(bool performing_reattach);
+  void DetachColumnPseudoElements(DetachReason reason);
+  void DetachTransitionPseudoElements(DetachReason reason);
 
   void RecomputeDirectionFromParent();
 
@@ -2731,6 +2731,7 @@ class CORE_EXPORT Element : public ContainerNode {
   virtual int DefaultTabIndex() const;
 
   bool WasLastFocusFromUserGestureInternal() const;
+  bool HasAXIncludedPseudosInternal() const;
 
   inline void UpdateCallbackSelectors(const ComputedStyle* old_style,
                                       const ComputedStyle* new_style);

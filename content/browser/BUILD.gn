@@ -24,6 +24,7 @@ import("//net/features.gni")
 import("//printing/buildflags/buildflags.gni")
 import("//services/device/public/cpp/compute_pressure/buildflags.gni")
 import("//services/network/public/cpp/features.gni")
+import("//services/screen_ai/buildflags/features.gni")
 import("//testing/libfuzzer/fuzzer_test.gni")
 import("//third_party/blink/public/public_features.gni")
 import("//tools/ipc_fuzzer/ipc_fuzzer.gni")
@@ -44,7 +45,6 @@ if (is_android) {
       "//content/test:*",
     ]
     deps = [
-      "//components/vrp_flags:buildflags",
       "//third_party/rust/font_types/v0_12:lib",
       "//third_party/rust/read_fonts/v0_47:lib",
       "//third_party/rust/skrifa/v0_50:lib",
@@ -94,6 +94,7 @@ rust_static_library("child_process_security_policy_impl") {
     ":browser_id_types",
     "//base:feature",
     "//base:file_path",
+    "//base:safe_conversions",
     "//base:unguessable_token",
     "//content/common:common_id_types",
     "//storage/common:storage_common_rust",
@@ -215,6 +216,7 @@ source_set("browser") {
     "//components/webauthn/core/browser",
     "//components/webauthn/core/browser:client_data",
     "//components/webauthn/core/browser:common_utils",
+    "//components/webauthn/core/browser:metrics",
     "//content:content_resources",
     "//content/browser/background_fetch:background_fetch_proto",
     "//content/browser/background_sync:background_sync_proto",
@@ -398,6 +400,7 @@ source_set("browser") {
 
   public_deps = [
     "//base",
+    "//base/i18n:language_tag",
     "//components/memory_pressure",
     "//components/vrp_flags:buildflags",
     "//content/browser/devtools:protocol_sources",
@@ -664,6 +667,7 @@ source_set("browser") {
     "browsing_data/clear_site_data_handler.cc",
     "browsing_data/clear_site_data_handler.h",
     "browsing_data/clear_site_data_utils.cc",
+    "browsing_data/clear_site_data_utils_internal.h",
     "browsing_data/conditional_cache_deletion_helper.cc",
     "browsing_data/conditional_cache_deletion_helper.h",
     "browsing_data/storage_partition_code_cache_data_remover.cc",
@@ -830,6 +834,8 @@ source_set("browser") {
     "devtools/devtools_preload_storage.h",
     "devtools/devtools_renderer_channel.cc",
     "devtools/devtools_renderer_channel.h",
+    "devtools/devtools_response_store.cc",
+    "devtools/devtools_response_store.h",
     "devtools/devtools_session.cc",
     "devtools/devtools_session.h",
     "devtools/devtools_stream_blob.cc",
@@ -868,6 +874,8 @@ source_set("browser") {
     "devtools/protocol/devtools_domain_handler.h",
     "devtools/protocol/devtools_download_manager_delegate.cc",
     "devtools/protocol/devtools_download_manager_delegate.h",
+    "devtools/protocol/devtools_file_chooser_helper.cc",
+    "devtools/protocol/devtools_file_chooser_helper.h",
     "devtools/protocol/devtools_mhtml_helper.cc",
     "devtools/protocol/devtools_mhtml_helper.h",
     "devtools/protocol/devtools_network_resource_loader.cc",
@@ -903,12 +911,16 @@ source_set("browser") {
     "devtools/protocol/memory_handler.cc",
     "devtools/protocol/memory_handler.h",
     "devtools/protocol/native_input_event_builder.h",
+    "devtools/protocol/network_event_builders.cc",
+    "devtools/protocol/network_event_builders.h",
     "devtools/protocol/network_handler.cc",
     "devtools/protocol/network_handler.h",
     "devtools/protocol/overlay_handler.cc",
     "devtools/protocol/overlay_handler.h",
     "devtools/protocol/page_handler.cc",
     "devtools/protocol/page_handler.h",
+    "devtools/protocol/pending_file_chooser.cc",
+    "devtools/protocol/pending_file_chooser.h",
     "devtools/protocol/preload_handler.cc",
     "devtools/protocol/preload_handler.h",
     "devtools/protocol/schema_handler.cc",
@@ -1219,6 +1231,9 @@ source_set("browser") {
     "media/capture/desktop_capture_device_uma_types.h",
     "media/capture/desktop_streams_registry_impl.cc",
     "media/capture/desktop_streams_registry_impl.h",
+    "media/capture/pip_screen_capture_coordinator.cc",
+    "media/capture/pip_screen_capture_coordinator.h",
+    "media/capture/pip_screen_capture_coordinator_proxy.h",
     "permissions/permission_descriptor_util.cc",
     "renderer_preferences_util.cc",
     "renderer_preferences_util.h",
@@ -1460,6 +1475,10 @@ source_set("browser") {
     "preloading/prefetch/pre_prefetch_container.h",
     "preloading/prefetch/pre_prefetch_handle_impl.cc",
     "preloading/prefetch/pre_prefetch_handle_impl.h",
+    "preloading/prefetch/pre_prefetch_headers_cache.cc",
+    "preloading/prefetch/pre_prefetch_headers_cache.h",
+    "preloading/prefetch/pre_prefetch_service_core.cc",
+    "preloading/prefetch/pre_prefetch_service_core.h",
     "preloading/prefetch/pre_prefetch_service_impl.cc",
     "preloading/prefetch/pre_prefetch_service_impl.h",
     "preloading/prefetch/prefetch_canary_checker.cc",
@@ -1655,6 +1674,8 @@ source_set("browser") {
     "renderer_host/cookie_access_observers.h",
     "renderer_host/cookie_utils.cc",
     "renderer_host/cookie_utils.h",
+    "renderer_host/crash_report_utils.cc",
+    "renderer_host/crash_report_utils.h",
     "renderer_host/cross_process_frame_connector.cc",
     "renderer_host/cross_process_frame_connector.h",
     "renderer_host/data_transfer_util.cc",
@@ -1729,6 +1750,8 @@ source_set("browser") {
     "renderer_host/media/audio_output_stream_observer_impl.h",
     "renderer_host/media/audio_service_listener.cc",
     "renderer_host/media/audio_service_listener.h",
+    "renderer_host/media/document_media_stream_host_tracker.cc",
+    "renderer_host/media/document_media_stream_host_tracker.h",
     "renderer_host/media/in_process_launched_video_capture_device.cc",
     "renderer_host/media/in_process_launched_video_capture_device.h",
     "renderer_host/media/in_process_video_capture_device_launcher.cc",
@@ -1807,6 +1830,8 @@ source_set("browser") {
     "renderer_host/navigation_metrics_utils.h",
     "renderer_host/navigation_policy_container_builder.cc",
     "renderer_host/navigation_policy_container_builder.h",
+    "renderer_host/navigation_redirect_sanitizer.cc",
+    "renderer_host/navigation_redirect_sanitizer.h",
     "renderer_host/navigation_request.cc",
     "renderer_host/navigation_request.h",
     "renderer_host/navigation_request_info.cc",
@@ -1905,8 +1930,14 @@ source_set("browser") {
     "renderer_host/renderer_sandboxed_process_launcher_delegate.h",
     "renderer_host/scoped_view_transition_resources.cc",
     "renderer_host/scoped_view_transition_resources.h",
-    "renderer_host/script_tools/script_tool_user_data.cc",
-    "renderer_host/script_tools/script_tool_user_data.h",
+    "renderer_host/script_tools/script_tool_continuation_manager.cc",
+    "renderer_host/script_tools/script_tool_continuation_manager.h",
+    "renderer_host/script_tools/script_tool_document_user_data.cc",
+    "renderer_host/script_tools/script_tool_document_user_data.h",
+    "renderer_host/script_tools/script_tool_page_user_data.cc",
+    "renderer_host/script_tools/script_tool_page_user_data.h",
+    "renderer_host/script_tools/utils.cc",
+    "renderer_host/script_tools/utils.h",
     "renderer_host/should_swap_browsing_instance.h",
     "renderer_host/spare_render_process_host_manager_impl.cc",
     "renderer_host/spare_render_process_host_manager_impl.h",
@@ -2075,6 +2106,7 @@ source_set("browser") {
     "service_worker/service_worker_registration_status.h",
     "service_worker/service_worker_registry.cc",
     "service_worker/service_worker_registry.h",
+    "service_worker/service_worker_request_id.h",
     "service_worker/service_worker_script_cache_map.cc",
     "service_worker/service_worker_script_cache_map.h",
     "service_worker/service_worker_script_loader_factory.cc",
@@ -2190,6 +2222,8 @@ source_set("browser") {
     "wake_lock/wake_lock_service_impl.h",
     "web_contents/aura/gesture_nav_simple.cc",
     "web_contents/aura/gesture_nav_simple.h",
+    "web_contents/background_execution_booster.cc",
+    "web_contents/background_execution_booster.h",
     "web_contents/file_chooser_impl.cc",
     "web_contents/file_chooser_impl.h",
     "web_contents/java_script_dialog_commit_deferring_condition.cc",
@@ -2270,6 +2304,8 @@ source_set("browser") {
     "webid/delegation/evt_verifier.h",
     "webid/delegation/federated_sd_jwt_handler.cc",
     "webid/delegation/federated_sd_jwt_handler.h",
+    "webid/delegation/http_message_signature.cc",
+    "webid/delegation/http_message_signature.h",
     "webid/delegation/jwt_signer.cc",
     "webid/delegation/jwt_signer.h",
     "webid/delegation/sd_jwt.cc",
@@ -2278,8 +2314,8 @@ source_set("browser") {
     "webid/disconnect_request.h",
     "webid/document_metadata.cc",
     "webid/document_metadata.h",
-    "webid/fake_identity_request_dialog_controller.cc",
-    "webid/fake_identity_request_dialog_controller.h",
+    "webid/fake_dialog_controller.cc",
+    "webid/fake_dialog_controller.h",
     "webid/federated_embedder_login_request.cc",
     "webid/flags.cc",
     "webid/flags.h",
@@ -2788,6 +2824,7 @@ source_set("browser") {
       "//services/webnn/public/cpp",
       "//ui/accelerated_widget_mac",
       "//ui/events:dom_keyboard_layout",
+      "//ui/gfx:native_ui_types",
     ]
     frameworks += [
       "AppKit.framework",
@@ -2856,6 +2893,7 @@ source_set("browser") {
       "//build:ios_buildflags",
       "//components/strings",
       "//ui/accelerated_widget_mac",
+      "//ui/gfx:native_ui_types",
     ]
   } else {
     # Not Mac.
@@ -2879,9 +2917,6 @@ source_set("browser") {
     sources += [
       "media/capture/frame_sink_video_capture_device.cc",
       "media/capture/frame_sink_video_capture_device.h",
-      "media/capture/pip_screen_capture_coordinator.cc",
-      "media/capture/pip_screen_capture_coordinator.h",
-      "media/capture/pip_screen_capture_coordinator_proxy.h",
       "media/capture/sub_capture_target_id_web_contents_helper.cc",
       "media/capture/sub_capture_target_id_web_contents_helper.h",
       "media/capture/web_contents_auto_scaler.cc",
@@ -2960,6 +2995,7 @@ source_set("browser") {
       deps += [
         "//sandbox/mac:seatbelt",
         "//sandbox/mac:seatbelt_extension",
+        "//ui/gfx:native_ui_types",
       ]
       frameworks += [
         "CoreMedia.framework",
@@ -2994,6 +3030,8 @@ source_set("browser") {
       "device_posture/device_posture_platform_provider_win.h",
       "device_posture/device_posture_registry_watcher_win.cc",
       "device_posture/device_posture_registry_watcher_win.h",
+      "download/save_file_manager_win.cc",
+      "download/save_file_manager_win.h",
       "file_system_access/file_path_watcher/file_path_watcher_change_tracker.cc",
       "file_system_access/file_path_watcher/file_path_watcher_change_tracker.h",
       "file_system_access/file_path_watcher/file_path_watcher_win.cc",
@@ -3245,7 +3283,6 @@ source_set("browser") {
       "android/selection/selection_popup_controller.h",
       "android/selection/smart_selection_client.cc",
       "android/selection/smart_selection_client.h",
-      "android/spare_renderer_priority.h",
       "android/synchronous_compositor_host.cc",
       "android/synchronous_compositor_host.h",
       "android/synchronous_compositor_sync_call_bridge.cc",
@@ -3291,8 +3328,6 @@ source_set("browser") {
       "navigation_transitions/physics_model.h",
       "navigation_transitions/progress_bar.cc",
       "navigation_transitions/progress_bar.h",
-      "renderer_host/android_spare_renderer_navigation_throttle.cc",
-      "renderer_host/android_spare_renderer_navigation_throttle.h",
       "renderer_host/compositor_dependencies_android.cc",
       "renderer_host/compositor_dependencies_android.h",
       "renderer_host/compositor_impl_android.cc",
@@ -3415,6 +3450,7 @@ source_set("browser") {
       "webauth/authenticator_environment.h",
       "webauth/authenticator_impl.cc",
       "webauth/authenticator_impl.h",
+      "webauth/client_capabilities.h",
       "webauth/default_authenticator_request_client_delegate.cc",
       "webauth/default_authenticator_request_client_delegate.h",
       "webauth/is_uvpaa.cc",
@@ -3648,6 +3684,10 @@ source_set("browser") {
     ]
     deps += [ "//components/vrp_flags" ]
     public_deps += [ "//components/vrp_flags:mojom" ]
+  }
+
+  if (enable_screen_ai_service) {
+    deps += [ "//services/screen_ai/public/mojom" ]
   }
 }
 

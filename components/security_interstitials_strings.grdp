@@ -213,6 +213,9 @@
   <message name="IDS_SSL_NONOVERRIDABLE_REVOKED" desc="A sentence to explain why the user can't proceed, plus a link to a help page about certificate revocation.">
     You cannot visit <ph name="SITE">$1<ex>google.com</ex></ph> right now because its certificate has been revoked. Network errors and attacks are usually temporary, so this page will probably work later.
   </message>
+  <message name="IDS_SSL_NONOVERRIDABLE_WEAK_KEY" desc="A sentence to explain why the user can't proceed when a website's certificate uses a weak cryptographic key.">
+    You cannot visit <ph name="SITE">$1<ex>google.com</ex></ph> right now because its certificate uses a weak key. Network errors and attacks are usually temporary, so this page will probably work later.
+  </message>
   <if expr="_google_chrome">
     <message name="IDS_SSL_NONOVERRIDABLE_MORE" desc="Body text for the explanation shown if user clicks on the Details button.">
       <ph name="SITE">$1<ex>google.com</ex></ph> normally uses encryption to protect your information. When Chrome tried to connect to <ph name="SITE">$1<ex>google.com</ex></ph> this time, the website sent back unusual and incorrect credentials. This may happen when an attacker is trying to pretend to be <ph name="SITE">$1<ex>google.com</ex></ph>, or a Wi-Fi sign-in screen has interrupted the connection. Your information is still secure because Chrome stopped the connection before any data was exchanged.
@@ -248,12 +251,14 @@
   </message>
 
   <!-- Malware interstitial -->
+  <!-- LINT.IfChange(MalwareChromeStrings) -->
   <message name="IDS_MALWARE_V3_PRIMARY_PARAGRAPH" desc="Mac: The primary explanatory paragraph for the malware interstitial.">
     Attackers on the site you tried visiting might install harmful software that steals or deletes things like your passwords, photos, messages, or credit card numbers. Chrome strongly recommends going back to safety. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
   </message>
   <message name="IDS_MALWARE_V3_EXPLANATION_PARAGRAPH" desc="The explanation of why Safe Browsing has blocked the page.">
     Chrome has built-in safety features to protect you while you browse — like Google Safe Browsing, which <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>recently found malware<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting.
   </message>
+  <!-- LINT.ThenChange(:MalwareWebViewStrings) -->
   <message name="IDS_MALWARE_V3_PROCEED_PARAGRAPH" desc="The paragraph that lets the user skip the warning.">
     Even sites that are normally safe are sometimes compromised by attackers. Only visit <ph name="BEGIN_LINK">&lt;a href="#" id="proceed-link"&gt;</ph>this unsafe site<ph name="END_LINK">&lt;/a&gt;</ph> if you're sure you understand the risks.
   </message>
@@ -265,6 +270,7 @@
   </message>
 
   <!-- Harmful download interstitial -->
+  <!-- LINT.IfChange(HarmfulChromeStrings) -->
   <message name="IDS_HARMFUL_V3_PRIMARY_PARAGRAPH" desc="The primary explanatory paragraph for the unwanted software interstitial.">
     Attackers on the site you tried visiting might trick you into installing harmful software that affects the way you browse — for example, by changing your homepage or showing you extra ads on sites you visit. Chrome strongly recommends going back to safety to avoid harm. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
   </message>
@@ -272,21 +278,52 @@
   <message name="IDS_HARMFUL_V3_EXPLANATION_PARAGRAPH" desc="The explanation of why Safe Browsing has blocked the page.">
     Chrome has built-in safety features to protect you while you browse —  like Google Safe Browsing, which recently <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>found harmful software<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting.
   </message>
+  <!-- LINT.ThenChange(:HarmfulWebViewStrings) -->
 
   <message name="IDS_HARMFUL_V3_PROCEED_PARAGRAPH" desc="The paragraph that lets the user skip the warning.">
     Even sites that are normally safe are sometimes compromised by attackers. Only visit <ph name="BEGIN_LINK">&lt;a href="#" id="proceed-link"&gt;</ph>this unsafe site<ph name="END_LINK">&lt;/a&gt;</ph> if you're sure you understand the risks.
   </message>
 
   <!-- Phishing interstitial -->
+  <!-- LINT.IfChange(PhishingChromeStrings) -->
   <message name="IDS_PHISHING_V4_PRIMARY_PARAGRAPH" desc="The primary explanatory paragraph for the phishing interstitial.">
     Attackers on the site you tried visiting might trick you into installing software or revealing things like your passwords, phone, or credit card numbers. Chrome strongly recommends going back to safety. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
   </message>
   <message name="IDS_PHISHING_V4_EXPLANATION_PARAGRAPH" desc="The explanation of why Safe Browsing has blocked the page.">
     Chrome has built-in safety features to protect you while you browse — like Google Safe Browsing, which <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>recently found phishing<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting. Phishing sites pretend to be other sites to trick you.<ph name="NEW_LINE">&lt;br/&gt;&lt;br/&gt;</ph>Even sites that are normally safe are sometimes compromised by attackers. <ph name="BEGIN_ERROR_LINK">&lt;a href="#" id="report-error-link"&gt;</ph>Let us know<ph name="END_ERROR_LINK">&lt;/a&gt;</ph> if you think there's been a mistake and that this site doesn't pose a danger.
   </message>
+  <!-- LINT.ThenChange(:PhishingWebViewStrings) -->
   <message name="IDS_PHISHING_V4_PROCEED_PARAGRAPH" desc="The paragraph that lets the user skip the warning.">
     Only visit <ph name="BEGIN_LINK">&lt;a href="#" id="proceed-link"&gt;</ph>this unsafe site<ph name="END_LINK">&lt;/a&gt;</ph> if you're sure you understand the risks.
   </message>
+
+  <!-- WebView Safe Browsing loud interstitials -->
+  <if expr="is_android">
+    <!-- LINT.IfChange(MalwareWebViewStrings) -->
+    <message name="IDS_MALWARE_V3_PRIMARY_PARAGRAPH_WEBVIEW" desc="The primary explanatory paragraph for the malware interstitial shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_MALWARE_V3_PRIMARY_PARAGRAPH.">
+      Attackers on the site you tried visiting might install harmful software that steals or deletes things like your passwords, photos, messages, or credit card numbers. Android strongly recommends going back to safety. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
+    </message>
+    <message name="IDS_MALWARE_V3_EXPLANATION_PARAGRAPH_WEBVIEW" desc="The explanation of why Safe Browsing has blocked the page, shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_MALWARE_V3_EXPLANATION_PARAGRAPH.">
+      Android has built-in safety features to protect you while you browse — like Google Safe Browsing, which <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>recently found malware<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting.
+    </message>
+    <!-- LINT.ThenChange(:MalwareChromeStrings) -->
+    <!-- LINT.IfChange(HarmfulWebViewStrings) -->
+    <message name="IDS_HARMFUL_V3_PRIMARY_PARAGRAPH_WEBVIEW" desc="The primary explanatory paragraph for the unwanted software interstitial shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_HARMFUL_V3_PRIMARY_PARAGRAPH.">
+      Attackers on the site you tried visiting might trick you into installing harmful software that affects the way you browse — for example, by changing your homepage or showing you extra ads on sites you visit. Android strongly recommends going back to safety to avoid harm. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
+    </message>
+    <message name="IDS_HARMFUL_V3_EXPLANATION_PARAGRAPH_WEBVIEW" desc="The explanation of why Safe Browsing has blocked the page, shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_HARMFUL_V3_EXPLANATION_PARAGRAPH.">
+      Android has built-in safety features to protect you while you browse — like Google Safe Browsing, which recently <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>found harmful software<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting.
+    </message>
+    <!-- LINT.ThenChange(:HarmfulChromeStrings) -->
+    <!-- LINT.IfChange(PhishingWebViewStrings) -->
+    <message name="IDS_PHISHING_V4_PRIMARY_PARAGRAPH_WEBVIEW" desc="The primary explanatory paragraph for the phishing interstitial shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_PHISHING_V4_PRIMARY_PARAGRAPH.">
+      Attackers on the site you tried visiting might trick you into installing software or revealing things like your passwords, phone, or credit card numbers. Android strongly recommends going back to safety. <ph name="BEGIN_LEARN_MORE_LINK">&lt;a href="#" id="learn-more-link"&gt;</ph>Learn more about this warning<ph name="END_LEARN_MORE_LINK">&lt;/a&gt;</ph>
+    </message>
+    <message name="IDS_PHISHING_V4_EXPLANATION_PARAGRAPH_WEBVIEW" desc="The explanation of why Safe Browsing has blocked the page, shown in Android apps that use WebView (not Chrome). 'Android' is the platform name. WebView counterpart of IDS_PHISHING_V4_EXPLANATION_PARAGRAPH.">
+      Android has built-in safety features to protect you while you browse — like Google Safe Browsing, which <ph name="BEGIN_LINK">&lt;a href="#" id="diagnostic-link"&gt;</ph>recently found phishing<ph name="END_LINK">&lt;/a&gt;</ph> on the site you tried visiting. Phishing sites pretend to be other sites to trick you.<ph name="NEW_LINE">&lt;br/&gt;&lt;br/&gt;</ph>Even sites that are normally safe are sometimes compromised by attackers. <ph name="BEGIN_ERROR_LINK">&lt;a href="#" id="report-error-link"&gt;</ph>Let us know<ph name="END_ERROR_LINK">&lt;/a&gt;</ph> if you think there's been a mistake and that this site doesn't pose a danger.
+    </message>
+    <!-- LINT.ThenChange(:PhishingChromeStrings) -->
+  </if>
 
   <!-- WebView Safe Browsing quiet interstitials medium sized -->
   <message name="IDS_MALWARE_WEBVIEW_HEADING" desc="The heading of the malware interstitial on medium sized Webview.">

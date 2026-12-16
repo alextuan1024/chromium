@@ -534,7 +534,7 @@ TEST_F(ReadAnythingNodeUtilsTest, IsSuperscript) {
   ui::AXNodeData data = test::TextNode(2, sentence);
   ui::AXTree tree;
   ui::AXNode node(&tree, nullptr, 2, 0);
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_FALSE(a11y::IsSuperscript(&node));
 
   data.SetTextPosition(ax::mojom::TextPosition::kSuperscript);
@@ -576,7 +576,7 @@ TEST_F(ReadAnythingNodeUtilsTest, GetHtmlTag_ReturnsHeadingTag) {
 
   ui::AXTree tree;
   ui::AXNode node(&tree, nullptr, 2, 0);
-  node.SetData(std::move(heading_data));
+  node.SetData(heading_data);
   EXPECT_EQ(a11y::GetHtmlTag(&node, false, false), "h1");
 
   heading_data.AddIntAttribute(ax::mojom::IntAttribute::kHierarchicalLevel, 2);
@@ -604,7 +604,7 @@ TEST_F(ReadAnythingNodeUtilsTest, GetHtmlTag_ReturnsHtmlTagForDocs) {
 
   ui::AXTree tree;
   ui::AXNode node(&tree, nullptr, 2, 0);
-  node.SetData(std::move(data));
+  node.SetData(data);
 
   // SVG elements should be changed to div tags for Docs.
   EXPECT_EQ(a11y::GetHtmlTag(&node, /* is_pdf= */ false, /* is_docs= */ true),
@@ -626,15 +626,15 @@ TEST_F(ReadAnythingNodeUtilsTest, GetHtmlTag_ReturnsExpectedTag) {
 
   ui::AXTree tree;
   ui::AXNode node(&tree, nullptr, 2, 0);
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTag(&node, false, false), "p");
 
   data.AddStringAttribute(ax::mojom::StringAttribute::kHtmlTag, "b");
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTag(&node, false, false), "b");
 
   data.AddStringAttribute(ax::mojom::StringAttribute::kHtmlTag, "head");
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTag(&node, false, false), "head");
 
   data.AddStringAttribute(ax::mojom::StringAttribute::kHtmlTag, "img");
@@ -657,15 +657,15 @@ TEST_F(ReadAnythingNodeUtilsTest, GetHtmlTagForPdf_SpanTagReturned) {
 
   ui::AXTree tree;
   ui::AXNode node(&tree, nullptr, 2, 0);
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "p"), "span");
 
   data.role = ax::mojom::Role::kRegion;
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "p"), "span");
 
   data.role = ax::mojom::Role::kPdfRoot;
-  node.SetData(std::move(data));
+  node.SetData(data);
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "p"), "span");
 
   data.role = ax::mojom::Role::kRootWebArea;
@@ -693,6 +693,42 @@ TEST_F(ReadAnythingNodeUtilsTest, GetHtmlTagForPdf_LinkTagReturned) {
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, ""), "a");
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "a"), "a");
   EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "p"), "a");
+}
+
+TEST_F(ReadAnythingNodeUtilsTest,
+       GetHtmlTagForPdf_ImageRoleReturnsImgWhenHeuristicsEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      features::kPdfAccessibilityHeuristicEnhancements);
+
+  ui::AXNodeData data;
+  data.id = 2;
+  data.role = ax::mojom::Role::kImage;
+
+  ui::AXTree tree;
+  ui::AXNode node(&tree, nullptr, 2, 0);
+  node.SetData(std::move(data));
+  EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, ""), "img");
+  EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "span"), "img");
+  EXPECT_EQ(a11y::GetHtmlTag(&node, /*is_pdf=*/true, /*is_docs=*/false), "img");
+}
+
+TEST_F(ReadAnythingNodeUtilsTest,
+       GetHtmlTagForPdf_ImageRoleUsesDefaultWhenHeuristicsDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kPdfAccessibilityHeuristicEnhancements);
+
+  ui::AXNodeData data;
+  data.id = 2;
+  data.role = ax::mojom::Role::kImage;
+
+  ui::AXTree tree;
+  ui::AXNode node(&tree, nullptr, 2, 0);
+  node.SetData(std::move(data));
+  EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, ""), "span");
+  EXPECT_EQ(a11y::GetHtmlTagForPDF(&node, "p"), "p");
+  EXPECT_EQ(a11y::GetHtmlTag(&node, /*is_pdf=*/true, /*is_docs=*/false),
+            "span");
 }
 
 TEST_F(ReadAnythingNodeUtilsTest,

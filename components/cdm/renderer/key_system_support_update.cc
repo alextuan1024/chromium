@@ -19,11 +19,13 @@
 #include "components/cdm/common/buildflags.h"
 #include "components/cdm/renderer/external_clear_key_key_system_info.h"
 #include "content/public/renderer/key_system_support.h"
+#include "content/public/renderer/key_system_support_client.h"
 #include "content/public/renderer/render_frame.h"
 #include "media/base/audio_codecs.h"
 #include "media/base/cdm_capability.h"
 #include "media/base/content_decryption_module.h"
 #include "media/base/eme_constants.h"
+#include "media/base/encryption_scheme.h"
 #include "media/base/key_system_capability.h"
 #include "media/base/key_system_info.h"
 #include "media/base/media_switches.h"
@@ -163,7 +165,8 @@ SupportedCodecs GetDolbyVisionCodecs(
 }
 #endif  // BUILDFLAG(ENABLE_PLATFORM_DOLBY_VISION)
 
-SupportedCodecs GetSupportedCodecs(const media::CdmCapability& capability) {
+SupportedCodecs GetSupportedCodecs(const media::CdmCapability& capability,
+                                   bool is_vp8_enabled = true) {
   SupportedCodecs supported_codecs = media::EME_CODEC_NONE;
 
   for (const auto& codec : capability.audio_codecs) {
@@ -216,7 +219,9 @@ SupportedCodecs GetSupportedCodecs(const media::CdmCapability& capability) {
     }
     switch (codec) {
       case media::VideoCodec::kVP8:
-        supported_codecs |= media::EME_CODEC_VP8;
+        if (is_vp8_enabled) {
+          supported_codecs |= media::EME_CODEC_VP8;
+        }
         break;
       case media::VideoCodec::kVP9:
         supported_codecs |= GetVP9Codecs(video_codec_info.supported_profiles);
@@ -316,15 +321,19 @@ void AddWidevine(const media::KeySystemCapability& capability,
   // Codecs and encryption schemes.
   SupportedCodecs codecs = media::EME_CODEC_NONE;
   SupportedCodecs hw_secure_codecs = media::EME_CODEC_NONE;
-  base::flat_set<::media::EncryptionScheme> encryption_schemes;
-  base::flat_set<::media::EncryptionScheme> hw_secure_encryption_schemes;
+  ::media::EncryptionSchemeSet encryption_schemes;
+  ::media::EncryptionSchemeSet hw_secure_encryption_schemes;
   base::flat_set<CdmSessionType> session_types;
   base::flat_set<CdmSessionType> hw_secure_session_types;
 
   if (capability.sw_cdm_capability_or_status.has_value()) {
     const auto& sw_secure_capability =
         capability.sw_cdm_capability_or_status.value();
-    codecs = GetSupportedCodecs(sw_secure_capability);
+    // TODO(crbug.com/580550100): Keep until it can be safely removed; see bug
+    // for details.
+    codecs =
+        GetSupportedCodecs(sw_secure_capability,
+                           base::FeatureList::IsEnabled(media::kCdmVp8Support));
     encryption_schemes = sw_secure_capability.encryption_schemes;
     session_types = UpdatePersistentLicenseSupport(
         can_persist_data, sw_secure_capability.session_types);
@@ -440,7 +449,7 @@ void AddPlayReady(const media::KeySystemCapability& capability,
 
   // Codecs and encryption schemes.
   SupportedCodecs hw_secure_codecs = media::EME_CODEC_NONE;
-  base::flat_set<::media::EncryptionScheme> hw_secure_encryption_schemes;
+  ::media::EncryptionSchemeSet hw_secure_encryption_schemes;
   if (!capability.hw_cdm_capability_or_status.has_value()) {
     DVLOG(2) << __func__ << ": Hardware secure PlayReady NOT supported";
     return;
@@ -518,8 +527,8 @@ void AddAndroidPlatformKeySystem(const std::string& key_system,
   // Codecs and encryption schemes.
   SupportedCodecs sw_secure_codecs = media::EME_CODEC_NONE;
   SupportedCodecs hw_secure_codecs = media::EME_CODEC_NONE;
-  base::flat_set<::media::EncryptionScheme> sw_secure_encryption_schemes;
-  base::flat_set<::media::EncryptionScheme> hw_secure_encryption_schemes;
+  ::media::EncryptionSchemeSet sw_secure_encryption_schemes;
+  ::media::EncryptionSchemeSet hw_secure_encryption_schemes;
 
   if (capability.sw_cdm_capability_or_status.has_value()) {
     const auto sw_secure_capability =
@@ -594,10 +603,10 @@ void OnKeySystemSupportUpdated(
 
 }  // namespace
 
-std::unique_ptr<media::KeySystemSupportRegistration>
-GetSupportedKeySystemsUpdates(content::RenderFrame* render_frame,
-                              bool can_persist_data,
-                              media::GetSupportedKeySystemsCB cb) {
+std::unique_ptr<content::KeySystemSupportClient> GetSupportedKeySystemsUpdates(
+    content::RenderFrame* render_frame,
+    bool can_persist_data,
+    media::GetSupportedKeySystemsCB cb) {
   return content::ObserveKeySystemSupportUpdate(
       render_frame, base::BindRepeating(&OnKeySystemSupportUpdated,
                                         can_persist_data, std::move(cb)));

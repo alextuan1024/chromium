@@ -4,10 +4,13 @@
 
 #include "components/trusted_vault/physical_device_recovery_factor.h"
 
+#include "base/feature_list.h"
 #include "base/task/bind_post_task.h"
+#include "components/trusted_vault/features.h"
 #include "components/trusted_vault/proto_string_bytes_conversion.h"
 #include "components/trusted_vault/securebox.h"
 #include "components/trusted_vault/trusted_vault_connection.h"
+#include "components/trusted_vault/trusted_vault_key_and_version.h"
 
 namespace trusted_vault {
 
@@ -146,7 +149,7 @@ void PhysicalDeviceRecoveryFactor::AttemptRecovery(
   std::unique_ptr<TrustedVaultConnection::Request> request =
       connection_->DownloadNewKeys(
           primary_account_, security_domain_id,
-          TrustedVaultKeyAndVersion(vault_keys.back(), last_vault_key_version),
+          GetTrustedVaultKeysWithVersions(vault_keys, last_vault_key_version),
           std::move(key_pair),
           // `this` outlives `ongoing_recoveries_`.
           base::BindOnce(&PhysicalDeviceRecoveryFactor::OnKeysDownloaded,
@@ -239,12 +242,8 @@ PhysicalDeviceRecoveryFactor::MaybeRegister(SecurityDomainId security_domain_id,
         });
   }
 
-  if (ongoing_registrations_.contains(security_domain_id)) {
-    // Cancel ongoing request before starting a new one.
-    FulfillOngoingRegistrationWithFailure(
-        security_domain_id,
-        TrustedVaultRegistrationStatus::kRegistrationCancelled);
-  }
+  // Cancel ongoing request before starting a new one.
+  CancelOngoingRegistrations(security_domain_id);
 
   std::vector<std::vector<uint8_t>> vault_keys =
       key_storage_->GetVaultKeys(primary_account_.gaia, security_domain_id);
@@ -278,6 +277,15 @@ PhysicalDeviceRecoveryFactor::MaybeRegister(SecurityDomainId security_domain_id,
                    kAttemptingRegistrationWithExistingKeyPair
              : TrustedVaultRecoveryFactorRegistrationStateForUMA::
                    kAttemptingRegistrationWithNewKeyPair;
+}
+
+void PhysicalDeviceRecoveryFactor::CancelOngoingRegistrations(
+    SecurityDomainId security_domain_id) {
+  if (ongoing_registrations_.contains(security_domain_id)) {
+    FulfillOngoingRegistrationWithFailure(
+        security_domain_id,
+        TrustedVaultRegistrationStatus::kRegistrationCancelled);
+  }
 }
 
 void PhysicalDeviceRecoveryFactor::OnKeysDownloaded(
@@ -318,12 +326,20 @@ void PhysicalDeviceRecoveryFactor::OnKeysDownloaded(
       break;
     }
     case TrustedVaultDownloadKeysStatus::kNoNewKeys: {
-      // The registration itself exists, but there's no additional keys to
-      // download. This is bad because key download attempts are triggered for
-      // the case where local keys have been marked as stale, which means the
-      // user is likely in an unrecoverable state.
-      connection_->RecordFailedRequestForThrottling(primary_account_,
-                                                    security_domain_id);
+      // Behind `kTrustedVaultClearLocalStateOnReset`, do not throttle
+      // `kNoNewKeys` (matching mobile platforms): confirming current keys is
+      // expected during user-initiated freshness checks (e.g. passkeys) and
+      // reset verification, and callers are expected not to loop
+      // `MarkLocalKeysAsStale()` + `FetchKeys()` or poll `FetchKeys()` when no
+      // keys are cached.
+      if (!base::FeatureList::IsEnabled(kTrustedVaultClearLocalStateOnReset)) {
+        // The registration itself exists, but there's no additional keys to
+        // download. This is bad because key download attempts are triggered for
+        // the case where local keys have been marked as stale, which means the
+        // user is likely in an unrecoverable state.
+        connection_->RecordFailedRequestForThrottling(primary_account_,
+                                                      security_domain_id);
+      }
       recovery_status = RecoveryStatus::kNoNewKeys;
       break;
     }

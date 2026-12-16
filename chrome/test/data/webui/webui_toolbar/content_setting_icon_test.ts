@@ -2,16 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import type {CrIconElement} from 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+import {isMac} from 'chrome://resources/js/platform.js';
 import {assertEquals, assertFalse, assertGT, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {MockTimer} from 'chrome://webui-test/mock_timer.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import type {ContentSettingIconElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
 import {BrowserProxyImpl, ContentSettingImageType, TrackedElementManager} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {ContentSettingIconElement} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
-import {TestToolbarUiHandler} from './test_toolbar_browser_proxy.js';
+import {TestToolbarBrowserProxy} from './test_toolbar_browser_proxy.js';
+import type {TestToolbarUiHandler} from './test_toolbar_browser_proxy.js';
 
 const COLLAPSE_HOLD_DURATION_MS = 1800;
 const AUTO_COLLAPSE_DELAY_MS = 2400;
@@ -27,8 +29,9 @@ suite('ContentSettingIcon', function() {
   let stopTrackingCalls: HTMLElement[] = [];
 
   setup(async () => {
-    handler = new TestToolbarUiHandler();
-    BrowserProxyImpl.setInstance({toolbarUIHandler: handler} as any);
+    const browserProxy = new TestToolbarBrowserProxy();
+    handler = browserProxy.toolbarUIHandler;
+    BrowserProxyImpl.setInstance(browserProxy);
 
     const trustedTypes = window.trustedTypes!;
     document.body.innerHTML = trustedTypes.emptyHTML;
@@ -53,6 +56,7 @@ suite('ContentSettingIcon', function() {
       tooltip: 'Tooltip',
       accessibilityString: 'Accessible Name',
       shouldRunAnimation: false,
+      shouldKeepLabelExpanded: false,
       explanatoryString: '',
       identifier: {
         nativeIdentifier: '',
@@ -231,6 +235,100 @@ suite('ContentSettingIcon', function() {
       assertTrue(icon.hasAttribute('should-show-label'));
 
       mockTimer.tick(1);
+      await icon.updateComplete;
+      assertFalse(icon.hasAttribute('should-show-label'));
+    } finally {
+      mockTimer.uninstall();
+    }
+  });
+
+  test('KeepLabelExpandedUntilBubbleClosed', async () => {
+    const mockTimer = new MockTimer();
+    mockTimer.install();
+    try {
+      assertFalse(icon.hasAttribute('should-show-label'));
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: true,
+        shouldKeepLabelExpanded: true,
+        explanatoryString: 'Blocked',
+      };
+      await icon.updateComplete;
+      mockTimer.tick(0);
+      await icon.updateComplete;
+      assertTrue(icon.hasAttribute('should-show-label'));
+
+      // The label should not automatically collapse.
+      mockTimer.tick(REDUCED_MOTION_AUTO_COLLAPSE_DELAY_MS + 1000);
+      await icon.updateComplete;
+      assertTrue(icon.hasAttribute('should-show-label'));
+
+      // Spurious updates from C++ should not collapse the label either.
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: false,
+      };
+      await icon.updateComplete;
+      assertTrue(icon.hasAttribute('should-show-label'));
+
+      // Opening the bubble keeps the label expanded.
+      icon.trackedHighlighted = true;
+      await icon.updateComplete;
+      mockTimer.tick(REDUCED_MOTION_AUTO_COLLAPSE_DELAY_MS + 1000);
+      await icon.updateComplete;
+      assertTrue(icon.hasAttribute('should-show-label'));
+
+      // Closing the bubble collapses the label right away.
+      icon.trackedHighlighted = false;
+      await icon.updateComplete;
+      assertFalse(icon.hasAttribute('should-show-label'));
+    } finally {
+      mockTimer.uninstall();
+    }
+  });
+
+  test('KeepLabelExpandedCollapsesWhenNoLongerRequested', async () => {
+    const mockTimer = new MockTimer();
+    mockTimer.install();
+    try {
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: true,
+        shouldKeepLabelExpanded: true,
+        explanatoryString: 'Blocked',
+      };
+      await icon.updateComplete;
+      mockTimer.tick(0);
+      await icon.updateComplete;
+      assertTrue(icon.hasAttribute('should-show-label'));
+
+      // C++ no longer requests the label to be kept expanded (e.g. because the
+      // permission was granted), so collapse it immediately.
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: false,
+        shouldKeepLabelExpanded: false,
+      };
+      await icon.updateComplete;
+      assertFalse(icon.hasAttribute('should-show-label'));
+      assertEquals(0, icon.$.label.getAnimations().length);
+
+      // If `shouldKeepLabelExpanded` becomes false before the async expand
+      // timer fires, the pending expand timer is cancelled.
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: true,
+        shouldKeepLabelExpanded: true,
+        explanatoryString: 'Blocked',
+      };
+      await icon.updateComplete;
+      icon.state = {
+        ...icon.state,
+        shouldRunAnimation: false,
+        shouldKeepLabelExpanded: false,
+      };
+      await icon.updateComplete;
+      mockTimer.tick(0);
       await icon.updateComplete;
       assertFalse(icon.hasAttribute('should-show-label'));
     } finally {
@@ -441,6 +539,7 @@ suite('ContentSettingIcon', function() {
       tooltip: 'Cookies',
       accessibilityString: 'Cookies',
       shouldRunAnimation: false,
+      shouldKeepLabelExpanded: false,
       explanatoryString: '',
       identifier: {
         nativeIdentifier: '',
@@ -453,6 +552,7 @@ suite('ContentSettingIcon', function() {
       tooltip: 'Popups',
       accessibilityString: 'Popups',
       shouldRunAnimation: true,
+      shouldKeepLabelExpanded: false,
       explanatoryString: 'Popups blocked',
       identifier: {
         nativeIdentifier: '',
@@ -508,6 +608,37 @@ suite('ContentSettingIcon', function() {
     // auxclick should open the bubble.
     button.dispatchEvent(new PointerEvent('auxclick', {button: 2}));
     assertEquals(1, handler.getCallCount('showContentSettingsBubble'));
+  });
+
+  test('CtrlLeftClick', () => {
+    const button = icon.$.chip;
+    const ctrlMouse = {
+      button: 0,
+      ctrlKey: true,
+      pointerType: 'mouse',
+    };
+
+    // contextmenu should prevent default and NOT open the bubble on mousedown.
+    const contextMenuEvent = new PointerEvent('contextmenu', {
+      ...ctrlMouse,
+      cancelable: true,
+    });
+    button.dispatchEvent(contextMenuEvent);
+    assertTrue(contextMenuEvent.defaultPrevented);
+    assertEquals(0, handler.getCallCount('showContentSettingsBubble'));
+
+    // On Mac, Ctrl+LeftClick opens the bubble on pointerup because Blink
+    // suppresses both 'click' and 'auxclick'. On other platforms, pointerup
+    // does not open the bubble (handled by 'click').
+    button.dispatchEvent(new PointerEvent('pointerup', ctrlMouse));
+    assertEquals(
+        isMac ? 1 : 0, handler.getCallCount('showContentSettingsBubble'));
+    if (isMac) {
+      assertEquals(
+          ContentSettingImageType.kCookies,
+          handler.getArgs('showContentSettingsBubble')[0][0]);
+      assertTrue(handler.getArgs('showContentSettingsBubble')[0][1]);
+    }
   });
 
   test('Start tracking when identifier is set', async () => {

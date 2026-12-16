@@ -34,7 +34,7 @@ class LockScreenMediaViewTest : public LoginTestBase {
   void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
     LoginTestBase::SetUpInitParams(init_params);
     ASSERT_TRUE(init_params.users.empty());
-    init_params.users.push_back(LoginInfo{});
+    init_params.users = AshTestHelper::InitParams::DefaultUsers();
   }
 
   void SetUp() override {
@@ -125,14 +125,14 @@ TEST_F(LockScreenMediaViewTest, DoNotUpdateMetadataBetweenSessions) {
 }
 
 TEST_F(LockScreenMediaViewTest, DoNotUpdateActionsBetweenSessions) {
-  std::set<MediaSessionAction> actions;
-  actions.insert(MediaSessionAction::kPlay);
-  actions.insert(MediaSessionAction::kPause);
-  actions.insert(MediaSessionAction::kEnterPictureInPicture);
-  actions.insert(MediaSessionAction::kExitPictureInPicture);
+  std::vector<MediaSessionAction> actions = {
+      MediaSessionAction::kPlay,
+      MediaSessionAction::kPause,
+      MediaSessionAction::kEnterPictureInPicture,
+      MediaSessionAction::kExitPictureInPicture,
+  };
   SimulateMediaSessionChanged();
-  media_view()->MediaSessionActionsChanged(
-      std::vector<MediaSessionAction>(actions.begin(), actions.end()));
+  media_view()->MediaSessionActionsChanged(actions);
 
   EXPECT_TRUE(IsActionButtonVisible(MediaSessionAction::kPause));
   EXPECT_FALSE(
@@ -141,10 +141,9 @@ TEST_F(LockScreenMediaViewTest, DoNotUpdateActionsBetweenSessions) {
       IsActionButtonVisible(MediaSessionAction::kExitPictureInPicture));
   EXPECT_FALSE(IsActionButtonVisible(MediaSessionAction::kPreviousTrack));
 
-  actions.insert(MediaSessionAction::kPreviousTrack);
+  actions.push_back(MediaSessionAction::kPreviousTrack);
   SimulateMediaSessionChanged();
-  media_view()->MediaSessionActionsChanged(
-      std::vector<MediaSessionAction>(actions.begin(), actions.end()));
+  media_view()->MediaSessionActionsChanged(actions);
   EXPECT_FALSE(IsActionButtonVisible(MediaSessionAction::kPreviousTrack));
 }
 

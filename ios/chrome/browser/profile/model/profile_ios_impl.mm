@@ -10,7 +10,6 @@
 
 #import "base/apple/backup_util.h"
 #import "base/check.h"
-#import "base/feature_list.h"
 #import "base/files/file_path.h"
 #import "base/files/file_util.h"
 #import "base/strings/sys_string_conversions.h"
@@ -45,9 +44,8 @@
 #import "ios/chrome/browser/profile/model/off_the_record_profile_ios_impl.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/paths/paths_internal.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
+#import "ios/chrome/browser/shared/model/prefs/profile_prefs.h"
 #import "ios/chrome/browser/shared/model/profile/internal/profile_dependency_manager_ios.h"
 #import "ios/chrome/browser/supervised_user/model/family_link_settings_service_factory.h"
 #import "ios/web/public/thread/web_thread.h"
@@ -315,29 +313,27 @@ ProfileIOSImpl::ProfileIOSImpl(
 
 ProfileIOSImpl::~ProfileIOSImpl() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  // Notify the callback of the profile destruction before destroying anything.
-  NotifyProfileDestroyed();
-
-  if (base::FeatureList::IsEnabled(kDestroyOTRProfileEarly)) {
-    // Destroy OTR profile first.
-    DestroyOffTheRecordProfile();
-  }
-
-  ProfileDependencyManagerIOS::GetInstance()->DestroyProfileServices(this);
   // Warning: the order for shutting down the Profile's objects is important
   // because of interdependencies. Ideally the order for shutting down the
   // objects should be backward of their declaration in class attributes.
+
+  // Notify the callback of the profile destruction before destroying anything.
+  NotifyProfileDestroyed();
+
+  // Destroy OTR profile first.
+  DestroyOffTheRecordProfile();
+
+  // Destroy the profile's KeyedService.
+  ProfileDependencyManagerIOS::GetInstance()->DestroyProfileServices(this);
 
   if (pref_proxy_config_tracker_) {
     pref_proxy_config_tracker_->DetachFromPrefService();
   }
 
+  // Shut down before `prefs_` is destroyed because a connected manager observes
+  // `prefs_` for the policy refresh delay.
   if (user_cloud_policy_manager_) {
     user_cloud_policy_manager_->Shutdown();
-  }
-
-  if (!base::FeatureList::IsEnabled(kDestroyOTRProfileEarly)) {
-    DestroyOffTheRecordProfile();
   }
 }
 

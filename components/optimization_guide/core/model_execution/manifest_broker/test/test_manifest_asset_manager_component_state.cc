@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "base/byte_size.h"
 #include "base/callback_list.h"
@@ -146,10 +147,36 @@ class TestManifestAssetManagerComponentState::DelegateImpl final
 
   void GetFreeDiskSpace(base::OnceCallback<void(std::optional<base::ByteSize>)>
                             callback) const override {
+    if (state_) {
+      state_->free_disk_space_call_count_++;
+    }
+    if (state_ && state_->defer_disk_space_callbacks_) {
+      state_->pending_disk_space_callbacks_.push_back(std::move(callback));
+      return;
+    }
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
-        base::BindOnce(std::move(callback),
-                       state_ ? state_->free_disk_space_ : base::ByteSize(0)));
+        base::BindOnce(
+            [](base::WeakPtr<TestManifestAssetManagerComponentState> state,
+               base::OnceCallback<void(std::optional<base::ByteSize>)> callback,
+               std::optional<base::ByteSize> free_space) {
+              std::move(callback).Run(free_space);
+              if (state && state->on_free_disk_space_delivered_) {
+                std::move(state->on_free_disk_space_delivered_).Run();
+              }
+            },
+            state_, std::move(callback),
+            state_ ? state_->free_disk_space_ : base::ByteSize(0)));
+  }
+
+  void GetStagingFreeDiskSpace(
+      base::OnceCallback<void(std::optional<base::ByteSize>)> callback)
+      const override {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback),
+                                  state_ ? std::make_optional(
+                                               state_->staging_free_disk_space_)
+                                         : std::nullopt));
   }
 
   void SetAssetManager(base::WeakPtr<AssetManager> manager) override {
@@ -160,6 +187,12 @@ class TestManifestAssetManagerComponentState::DelegateImpl final
 
   bool IsConnectionMetered() const override {
     return state_ && state_->is_connection_metered_;
+  }
+
+  void UpdateDiskSpaceCheckPriority(bool user_visible) override {
+    if (state_) {
+      state_->disk_space_priority_changes_.push_back(user_visible);
+    }
   }
 
   void GetInstalledAssets(base::OnceCallback<void(std::vector<InstalledAsset>)>
@@ -181,6 +214,15 @@ class TestManifestAssetManagerComponentState::DelegateImpl final
  private:
   base::WeakPtr<TestManifestAssetManagerComponentState> state_;
 };
+
+void TestManifestAssetManagerComponentState::RunPendingDiskSpaceCallbacks() {
+  for (auto& callback : std::exchange(pending_disk_space_callbacks_, {})) {
+    std::move(callback).Run(free_disk_space_);
+    if (on_free_disk_space_delivered_) {
+      std::move(on_free_disk_space_delivered_).Run();
+    }
+  }
+}
 
 TestManifestAssetManagerComponentState::InstallableComponent::
     InstallableComponent() = default;

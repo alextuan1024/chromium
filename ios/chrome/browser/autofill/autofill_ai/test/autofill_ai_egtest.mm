@@ -173,6 +173,12 @@ void VerifySaveNewEntityFlow() {
     // Also need to enable the feature flag for wallet private passes.
     config.features_enabled.push_back(
         autofill::features::kAutofillAiWalletPrivatePasses);
+
+    // CI devices and simulators have no passcode configured, so disable the
+    // reauth requirement that would otherwise delete the seeded private Wallet
+    // passport on EntityDataManager reload.
+    config.features_enabled.push_back(
+        autofill::features::debug::kAutofillAiDisableReauthRequirement);
   }
 
   return config;
@@ -187,7 +193,13 @@ void VerifySaveNewEntityFlow() {
 
   if (![self isPrivatePassCapabilityTest]) {
     // Enhanced Autofill only works for signed in users.
-    [SigninEarlGrey signinWithFakeIdentity:[FakeSystemIdentity fakeIdentity1]];
+    FakeSystemIdentity* fakeIdentity = [FakeSystemIdentity fakeIdentity1];
+    [SigninEarlGrey signinWithFakeIdentity:fakeIdentity];
+    [SigninEarlGrey setCapabilities:@{
+      @(kMustShowEquallyWeightedButtonsForPrivatePassesInAutofillCapabilityName) :
+          @NO,
+    }
+                        forIdentity:fakeIdentity];
   }
 }
 

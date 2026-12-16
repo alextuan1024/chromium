@@ -18,6 +18,7 @@ import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelObserver;
 import org.chromium.components.autofill.SaveIbanPromptOffer;
 import org.chromium.components.autofill.SaveIbanPromptResult;
+import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.ShowContentResult;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.StateChangeReason;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
 
@@ -85,13 +86,24 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
 
     /** Requests to show the bottom sheet content. */
     void requestShowContent() {
-        if (mAutofillSheetUiController.requestShowContent(
-                mBottomSheetContent, /* animate= */ true)) {
+        @ShowContentResult
+        int showResult =
+                mAutofillSheetUiController.requestShowContentWithResult(
+                        mBottomSheetContent, /* animate= */ true);
+        if (showResult == ShowContentResult.SHOWN) {
             logSaveIbanPromptOffer(SaveIbanPromptOffer.SHOWN, mIsServerSave);
-        } else {
-            mDelegate.onUiIgnored();
-            logSaveIbanPromptResult(SaveIbanPromptResult.UNKNOWN, mIsServerSave);
+            return;
         }
+        mFinished = true;
+        if (showResult == ShowContentResult.QUEUED) {
+            // Retract the queued sheet so it does not remain in the controller's queue after
+            // native is notified that the UI was ignored.
+            mAutofillSheetUiController.hideContent(
+                    mBottomSheetContent, /* animate= */ false, StateChangeReason.NONE);
+        }
+        removeObservers();
+        mDelegate.onUiIgnored();
+        logSaveIbanPromptResult(SaveIbanPromptResult.UNKNOWN, mIsServerSave);
     }
 
     public void onAccepted(String userProvidedNickname) {
@@ -121,6 +133,10 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
     void hide(@StateChangeReason int hideReason) {
         mAutofillSheetUiController.hideContent(
                 mBottomSheetContent, /* animate= */ true, hideReason);
+        removeObservers();
+    }
+
+    private void removeObservers() {
         mAutofillSheetUiController.removeObserver(this);
         mLayoutStateProvider.removeObserver(this);
         mTabModel.removeObserver(this);
@@ -152,9 +168,11 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
         // While the bottom sheet scrim covers the omnibox UI, a new tab can be created in other
         // ways such as by opening a link from another app. In this case we want to hide the bottom
         // sheet rather than keeping the bottom sheet open while this tab loads behind the scrim.
+        // Going through finish() also reports the prompt as ignored to native: the bottom sheet
+        // controller only notifies onSheetClosed() for the content currently being shown, so a
+        // sheet that was still queued would otherwise leave native waiting for a decision forever.
         if (lastId != tab.getId()) {
-            mAutofillSheetUiController.hideContent(
-                    mBottomSheetContent, /* animate= */ false, StateChangeReason.NONE);
+            finish(this::onIgnored);
         }
     }
 
@@ -164,8 +182,7 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetObserver;
         // When the browser layout changes away from browsing to say the tab switcher, then the
         // bottom sheet must be hidden.
         if (layoutType != LayoutType.BROWSING) {
-            mAutofillSheetUiController.hideContent(
-                    mBottomSheetContent, /* animate= */ true, StateChangeReason.NONE);
+            finish(this::onIgnored);
         }
     }
 

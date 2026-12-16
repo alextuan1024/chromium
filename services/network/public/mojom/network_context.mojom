@@ -634,6 +634,13 @@ struct NetworkContextParams {
   // gets applied while constructing NetworkContext by updating the quic_params.
   int64? quic_idle_connection_timeout_seconds;
 
+  // Modifies the default value of the QUIC ping timeout, which controls how
+  // long a connection can remain idle before sending a PING frame to keep it
+  // alive. If null, the default timeout is used. This value is applied while
+  // constructing NetworkContext by updating `quic_params`. Added here as an
+  // embedder hook, not actually required by Chrome.
+  mojo_base.mojom.TimeDelta? quic_ping_timeout;
+
   // If true, the HTTP cache will be encrypted on disk.
   bool enable_encrypted_http_cache = false;
 
@@ -1034,6 +1041,14 @@ struct URLLoaderFactoryParams {
   // context). When false, requests with a non-kNone `storage_access_api_status`
   // are rejected and Storage Access Headers are disabled.
   bool is_storage_access_potentially_allowed = true;
+
+  // If set, the DevTools network conditions of this throttling profile apply
+  // to all requests of this factory, and
+  // `ResourceRequest::throttling_profile_id` is ignored. The browser sets this
+  // for contexts whose DevTools target owns the network conditions of their
+  // requests (e.g. dedicated workers), so that the conditions don't depend on
+  // a token that the renderer sets.
+  mojo_base.mojom.UnguessableToken? devtools_throttling_profile_id;
 };
 
 struct IdAndAllowlistedPatterns {
@@ -1078,7 +1093,8 @@ interface NetworkContext {
   // Binds a `receiver` for the restricted `SocketFactory` interface. This
   // allows clients that only require socket creation capabilities (such as the
   // Mirroring Service) to create TCP/UDP sockets without exposing the full
-  // `NetworkContext`.
+  // `NetworkContext`. Each call binds a new factory; closing the pipe destroys
+  // the factory and every socket it created.
   CreateSocketFactory(pending_receiver<SocketFactory> receiver);
 
   // Creates a new URLLoaderFactory with the given |params|.
@@ -1088,6 +1104,11 @@ interface NetworkContext {
 
   // Destroys all URLLoaderFactory bindings, which should then be regenerated.
   ResetURLLoaderFactories();
+
+  // Cancels any in-flight keepalive URLLoaders whose `keepalive_token` matches
+  // one of `tokens`, invoking the callback once cancellation has been
+  // processed in the network service.
+  CancelKeepaliveRequests(array<mojo_base.mojom.UnguessableToken> tokens) => ();
 
   // Uses Oblivious HTTP to indirectly perform the request. Specification at
   // https://ietf-wg-ohai.github.io/oblivious-http/draft-ietf-ohai-ohttp.html
@@ -1483,7 +1504,8 @@ interface NetworkContext {
   // P2P sockets apply all of the conditions either way.
   SetNetworkConditions(mojo_base.mojom.UnguessableToken throttling_profile_id,
                        mojo_base.mojom.UnguessableToken throttling_client_id,
-                       array<MatchedNetworkConditions> conditions);
+                       array<MatchedNetworkConditions> conditions,
+                       bool block_p2p);
 
   // Applies network delay at the socket layer, for the
   // SocketLayerNetworkThrottling feature (see SetNetworkConditions). Unlike
@@ -1800,6 +1822,7 @@ interface NetworkContext {
   [EnableIf=is_p2p_enabled]
   CreateP2PSocketManager(
       NetworkAnonymizationKey network_anonymization_key,
+      mojo_base.mojom.UnguessableToken? devtools_token,
       pending_remote<P2PTrustedSocketManagerClient> client,
       pending_receiver<P2PTrustedSocketManager> trusted_socket_manager,
       pending_receiver<P2PSocketManager> socket_manager);
@@ -2023,6 +2046,22 @@ interface NetworkContext {
   // Flushes all cached client certificate decisions. Used when client cert
   // selection policy changes (e.g., AutoSelectCertificateForUrls).
   FlushClientCertCache();
+
+  // Clears cached client certificate decisions, including decisions to send no
+  // certificate, that were made between `start_time` (inclusive) and
+  // `end_time` (exclusive) for servers matching `filter`. Servers are matched
+  // as https://host:port URLs. If `filter` is null, decisions for all servers
+  // are cleared. Used when clearing browsing data, so that the selected time
+  // range and sites (e.g. for Clear-Site-Data) are honored, like
+  // `ClearHttpAuthCache()`.
+  //
+  // Like `FlushClientCertCache()`, this also flushes the TLS sessions of the
+  // affected servers and refreshes their connection pools; with an unbounded
+  // time range and a null `filter`, it has the same effect. Unlike
+  // `FlushClientCertCache()`, it replies once the decisions are cleared.
+  ClearClientCertCache(mojo_base.mojom.Time start_time,
+                       mojo_base.mojom.Time end_time,
+                       ClearDataFilter? filter) => ();
 
   // Clients should restrict network access for IDs using
   // `StoragePartitionImpl::RestrictNetworkForIdsInNetworkContext` instead of

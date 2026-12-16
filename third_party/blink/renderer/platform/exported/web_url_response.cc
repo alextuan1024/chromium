@@ -444,6 +444,10 @@ void WebURLResponse::SetHasMajorCertificateErrors(bool value) {
   resource_response_->SetHasMajorCertificateErrors(value);
 }
 
+bool WebURLResponse::HasRangeRequested() const {
+  return resource_response_->HasRangeRequested();
+}
+
 void WebURLResponse::SetHasRangeRequested(bool value) {
   resource_response_->SetHasRangeRequested(value);
 }
@@ -555,6 +559,12 @@ bool WebURLResponse::HasUrlListViaServiceWorker() const {
   DCHECK(resource_response_->UrlListViaServiceWorker().size() == 0 ||
          WasFetchedViaServiceWorker());
   return resource_response_->UrlListViaServiceWorker().size() > 0;
+}
+
+WebURL WebURLResponse::InitialUrlViaServiceWorker() const {
+  const auto& url_list = resource_response_->UrlListViaServiceWorker();
+  DCHECK(url_list.empty() || WasFetchedViaServiceWorker());
+  return url_list.empty() ? WebURL() : WebURL(url_list.front());
 }
 
 WebString WebURLResponse::CacheStorageCacheName() const {

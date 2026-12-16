@@ -5,6 +5,7 @@
 // cc_file_path: chrome/browser/glic/host/glic_api_browsertest.cc
 
 import {                             //
+  ActuationLocality,                 //
   ActuationTarget,                   //
   CancelActionsResult,               //
   ClientCapabilities,                //
@@ -22,12 +23,15 @@ import {                             //
   ResponseStopCause,                 //
   SbThreatType,                      //
   ScreenshotEncryptionScheme,        //
+  ScriptToolRejectionReason,         //
   ScrollToErrorReason,               //
+  SendTabToSelfErrorReason,          //
   TooltipImpressionType,             //
   WebClientMode,                     //
   WebUseCounter,                     //
 } from '/glic/glic_api/glic_api.js';
 import type {                                  //
+             ActuationLocalityState,           //
              AdditionalContext,                //
              CounterAbuseVerdict,              //
              DataTransferActionsBlockedNotice, //
@@ -43,7 +47,10 @@ import type {                                  //
              PageMetadata,                     //
              PanelOpeningData,                 //
              PanelState,                       //
+             ScriptToolRejection,              //
+             ScriptToolRejectionDocument,      //
              ScrollToError,                    //
+             SendTabToSelfError,               //
              TabContextResult,                 //
              TabData,                          //
              UserConfirmationDialogRequest,    //
@@ -111,6 +118,135 @@ class ApiTests extends ApiTestFixtureBase {
     assertEquals(devices.length, 0);
   }
 
+  async testSendTabToSelfFeatureDisabled() {
+    assertDefined(this.host.getHostCapabilities);
+    const capabilities: Set<HostCapability> =
+        await this.host.getHostCapabilities();
+    assertFalse(capabilities.has(HostCapability.SEND_TAB_TO_SELF));
+    assertUndefined(this.host.sendTabToSelf);
+  }
+
+  async testSendTabToSelfCustomUrl() {
+    assertDefined(this.host.sendTabToSelf);
+    await this.host.sendTabToSelf({
+      targetDeviceGuid: 'device_guid_1',
+      url: 'https://www.example.com/article',
+      title: 'Example Article',
+    });
+    await this.host.sendTabToSelf({
+      targetDeviceGuid: 'device_guid_1',
+      url: 'https://www.example.com/untitled',
+    });
+  }
+
+  async testSendTabToSelfExplicitTabId() {
+    assertDefined(this.host.sendTabToSelf);
+    const tabId = (this.testParams as {tabId: string}).tabId;
+    await this.host.sendTabToSelf({
+      targetDeviceGuid: 'device_guid_1',
+      tabId,
+    });
+  }
+
+  private async assertSendTabToSelfError(
+      promise: Promise<void>,
+      expectedReason: SendTabToSelfErrorReason): Promise<void> {
+    let actualReason: SendTabToSelfErrorReason|undefined;
+    try {
+      await promise;
+    } catch (e) {
+      assertEquals((e as SendTabToSelfError).reasonType, 'sendTabToSelf');
+      actualReason = (e as SendTabToSelfError).reason;
+    }
+    assertEquals(actualReason, expectedReason);
+  }
+
+  async testSendTabToSelfRejectsErrors() {
+    assertDefined(this.host.sendTabToSelf);
+    const params = this.testParams as {
+      invalidUrlTabId: string,
+      otherProfileTabId?: string,
+    };
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'unknown_guid',
+          url: 'https://www.example.com/',
+        }),
+        SendTabToSelfErrorReason.TARGET_DEVICE_NOT_FOUND);
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          url: 'chrome://flags',
+        }),
+        SendTabToSelfErrorReason.INVALID_URL);
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          url: '',
+        }),
+        SendTabToSelfErrorReason.INVALID_URL);
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          url: 'not-a-url',
+        }),
+        SendTabToSelfErrorReason.INVALID_URL);
+
+    // Sending a tab navigated to an internal page (chrome://version) should
+    // reject with INVALID_URL.
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          tabId: params.invalidUrlTabId,
+        }),
+        SendTabToSelfErrorReason.INVALID_URL);
+
+    // Omitting both url and tabId should reject with INVALID_REQUEST.
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+        }),
+        SendTabToSelfErrorReason.INVALID_REQUEST);
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          url: 'https://www.example.com/',
+          tabId: '1',
+        }),
+        SendTabToSelfErrorReason.INVALID_REQUEST);
+
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          tabId: '999999',
+        }),
+        SendTabToSelfErrorReason.TAB_NOT_FOUND);
+
+    if (params.otherProfileTabId) {
+      await this.assertSendTabToSelfError(
+          this.host.sendTabToSelf({
+            targetDeviceGuid: 'device_guid_1',
+            tabId: params.otherProfileTabId,
+          }),
+          SendTabToSelfErrorReason.TAB_NOT_FOUND);
+    }
+  }
+
+  async testSendTabToSelfModelNotReady() {
+    assertDefined(this.host.sendTabToSelf);
+    await this.assertSendTabToSelfError(
+        this.host.sendTabToSelf({
+          targetDeviceGuid: 'device_guid_1',
+          url: 'https://www.example.com/',
+        }),
+        SendTabToSelfErrorReason.MODEL_NOT_READY);
+  }
+
   async testRecordUseCounter() {
     assertDefined(this.host.getMetrics);
     const metrics = this.host.getMetrics();
@@ -155,34 +291,6 @@ class ApiTests extends ApiTestFixtureBase {
     assertEquals(url.searchParams.get('foobar'), '1');
   }
 
-  async testNavigateToBadPage() {
-    const params = this.testParams as {step: string};
-    const url = new URL(window.location.href);
-
-    if (params.step === 'trigger_navigation') {
-      // A regular web page with no client.
-      url.pathname = '/test_data/page.html';
-      (async () => {
-        await sleep(100);
-        location.href = url.toString();
-      })();
-      return;
-    }
-
-    if (params.step === 'verify_fallback') {
-      assertEquals(url.pathname, '/glic/browser_tests/test.html');
-    }
-  }
-
-  async testNavigateToAboutBlank() {
-    // Navigation to about:blank will destroy this test client, so the code
-    // below will first allow this test function to return, and then navigate.
-    (async () => {
-      await sleep(100);
-      location.href = 'about:blank';
-    })();
-  }
-
   async testPanelWillOpenBeforeClientReady() {
     const openData = await observeSequence(this.client.panelOpenData).next();
     assertEquals('test_conversation_id', openData.conversationId);
@@ -191,6 +299,27 @@ class ApiTests extends ApiTestFixtureBase {
         openData.conversationInfo?.conversationTitle);
     assertEquals(
         'test_client_data_from_cc', openData.conversationInfo?.clientData);
+  }
+
+  async testConversationRestoredAfterHibernation() {
+    if (this.testParams === 'register') {
+      assertDefined(this.host.registerConversation);
+      await this.host.registerConversation({
+        conversationId: 'hibernation_conversation',
+        conversationTitle: 'Hibernation Title',
+      });
+    } else if (this.testParams === 'verify') {
+      // This is a new client, loaded when the instance was awakened.
+      const openData = await observeSequence(this.client.panelOpenData).next();
+      assertEquals('hibernation_conversation', openData.conversationId);
+      assertEquals(
+          'hibernation_conversation',
+          openData.conversationInfo?.conversationId);
+      assertEquals(
+          'Hibernation Title', openData.conversationInfo?.conversationTitle);
+    } else {
+      throw new Error(`Unexpected step: ${this.testParams}`);
+    }
   }
 
   async testMaybeRefreshUserStatus() {
@@ -1470,23 +1599,24 @@ class ApiTests extends ApiTestFixtureBase {
     assertDefined(this.host.getPanelState);
     assertDefined(this.host.detachPanel);
     assertDefined(this.host.canAttachPanel);
-    const isGeic = Boolean((this.initData as any)?.isGeic);
+    const pinOnBindEnabled = Boolean(this.initData?.pinOnBindEnabled);
     const link = document.createElement('a');
     link.setAttribute('href', 'https://www.chromium.org');
     link.setAttribute('target', '_blank');
     document.body.appendChild(link);
     link.click();
-    if (isGeic) {
-      // In GEiC, the opened tab is daisy-chained (bound) but not auto-pinned.
-      await observeSequence(this.host.getFocusedTabStateV2())
-          .waitFor(
-              state => state.hasNoFocus?.tabFocusCandidateData?.url ===
-                  'https://www.chromium.org/');
-      assertEquals(1, this.host.getPinnedTabs().getCurrentValue()?.length);
-    } else {
+    if (pinOnBindEnabled) {
       // The opened tab should be pinned.
       await observeSequence(this.host.getPinnedTabs())
           .waitFor(tabs => tabs.length === 2);
+    } else {
+      // When pin-on-bind is disabled, the opened tab is daisy-chained (bound)
+      // but not auto-pinned.
+      await observeSequence(this.host.getFocusedTabStateV2()).waitFor(state => {
+        return state.hasNoFocus?.tabFocusCandidateData?.url ===
+            'https://www.chromium.org/';
+      });
+      assertEquals(1, this.host.getPinnedTabs().getCurrentValue()?.length);
     }
 
     // Detach panel
@@ -1649,6 +1779,37 @@ class ApiTests extends ApiTestFixtureBase {
     assertEquals(data.url, url);
   }
 
+  // Hands off to a new tab, then closes the panel, as the GE web app does when
+  // opening a conversation in the full web app.
+  private async createTabThenClosePanel() {
+    assertDefined(this.host.createTab);
+    assertDefined(this.host.closePanel);
+    const url = location.href + '#handoff';
+    const data = await this.host.createTab(url, {openInBackground: false});
+    assertEquals(data.url, url);
+
+    const closedPromise = Promise.withResolvers<void>();
+    this.client.onNotifyPanelWasClosed = closedPromise.resolve;
+    await this.host.closePanel();
+    await waitFor(closedPromise.promise);
+  }
+
+  async testCreateTabThenClosePanel() {
+    await this.createTabThenClosePanel();
+  }
+
+  async testCreateTabThenClosePanelDetached() {
+    assertDefined(this.host.getPanelState);
+    assertDefined(this.host.detachPanel);
+    const panelStates = observeSequence(this.host.getPanelState());
+    await panelStates.waitFor(state => state.kind === PanelStateKind.ATTACHED);
+    this.host.detachPanel();
+    await panelStates.waitFor(state => state.kind === PanelStateKind.DETACHED);
+
+    await this.createTabThenClosePanel();
+    await panelStates.waitFor(state => state.kind === PanelStateKind.HIDDEN);
+  }
+
   async testActivateTabWithUrl() {
     assertDefined(this.host.createTab);
     assertDefined(this.host.activateTabWithUrl);
@@ -1745,23 +1906,24 @@ class ApiTests extends ApiTestFixtureBase {
   async testCreateTabByClickingOnLinkDaisyChains() {
     assertDefined(this.host.getFocusedTabStateV2);
     assertDefined(this.host.getPinnedTabs);
-    const isGeic = Boolean((this.initData as any)?.isGeic);
+    const pinOnBindEnabled = Boolean(this.initData?.pinOnBindEnabled);
     const link = document.createElement('a');
     link.setAttribute('href', 'https://www.chromium.org');
     link.setAttribute('target', '_blank');
     document.body.appendChild(link);
     link.click();
-    if (isGeic) {
-      // In GEiC, the opened tab is daisy-chained (bound) but not auto-pinned.
-      await observeSequence(this.host.getFocusedTabStateV2())
-          .waitFor(
-              state => state.hasNoFocus?.tabFocusCandidateData?.url ===
-                  'https://www.chromium.org/');
-      assertEquals(1, this.host.getPinnedTabs().getCurrentValue()?.length);
-    } else {
+    if (pinOnBindEnabled) {
       // The opened tab should be pinned.
       await observeSequence(this.host.getPinnedTabs())
           .waitFor(tabs => tabs.length === 2);
+    } else {
+      // When pin-on-bind is disabled, the opened tab is daisy-chained (bound)
+      // but not auto-pinned.
+      await observeSequence(this.host.getFocusedTabStateV2()).waitFor(state => {
+        return state.hasNoFocus?.tabFocusCandidateData?.url ===
+            'https://www.chromium.org/';
+      });
+      assertEquals(1, this.host.getPinnedTabs().getCurrentValue()?.length);
     }
   }
 
@@ -1775,8 +1937,6 @@ class ApiTests extends ApiTestFixtureBase {
   async testLoadWhileWindowClosed() {
     await observeSequence(this.host.panelActive()).waitForValue(false);
   }
-
-  async testNoWebUiLoader() {}
 
   async testGetPageMetadata() {
     assertDefined(this.host.getPageMetadata);
@@ -1930,6 +2090,55 @@ class ApiTests extends ApiTestFixtureBase {
     assertDefined(metadata);
     assertEquals(1, metadata.frameMetadata.length);
     assertEquals(0, metadata.frameMetadata[0]!.metaTags.length);
+  }
+
+  /**
+   * Verifies that unsubscribing from getPageMetadata clears the cached metadata
+   * so re-subscribing after a navigation does not replay stale metadata from
+   * the previous page.
+   */
+  async testGetPageMetadataResubscribeAfterNavigation() {
+    assertDefined(this.host.getPageMetadata);
+    assertDefined(this.host.getFocusedTabStateV2);
+
+    const focus =
+        await observeSequence(this.host.getFocusedTabStateV2()).next();
+    const tabId = checkDefined(focus.hasFocus?.tabData.tabId);
+
+    const metadataObservable =
+        this.host.getPageMetadata(tabId, ['author', 'description']);
+    assertDefined(metadataObservable);
+    const metadataSequence1 = observeSequence(metadataObservable);
+
+    // Initial page has author="George".
+    const metadata1: PageMetadata = await metadataSequence1.next();
+    assertEquals(1, metadata1.frameMetadata.length);
+    const authorTag =
+        metadata1.frameMetadata[0]!.metaTags.find(tag => tag.name === 'author');
+    assertDefined(authorTag);
+    assertEquals('George', authorTag.content);
+
+    // Unsubscribe and verify the stored value is cleared immediately.
+    metadataSequence1.unsubscribe();
+    assertTrue(metadataObservable.getCurrentValue() === undefined);
+
+    // Navigate while unsubscribed to a page with no meta tags.
+    assertTrue(
+        await this.browser.navigateTab(tabId, this.getUrl('/title1.html')));
+
+    // Re-requesting the observable for the same tab returns the cached
+    // instance without a stale stored value, and subscribing emits the new
+    // page's metadata first rather than replaying 'George'.
+    const metadataObservable2 =
+        this.host.getPageMetadata(tabId, ['author', 'description']);
+    assertTrue(metadataObservable === metadataObservable2);
+    assertTrue(metadataObservable2.getCurrentValue() === undefined);
+
+    const metadataSequence2 = observeSequence(metadataObservable2);
+    const metadata2: PageMetadata = await metadataSequence2.next();
+    assertEquals(1, metadata2.frameMetadata.length);
+    assertEquals(0, metadata2.frameMetadata[0]!.metaTags.length);
+    metadataSequence2.unsubscribe();
   }
 
   /**
@@ -2237,6 +2446,76 @@ class ApiTests extends ApiTestFixtureBase {
     assertTrue(this.host.processCounterAbuseVerdict === undefined);
   }
 
+  async testReportScriptToolRejections() {
+    assertDefined(this.host.reportScriptToolRejections);
+    const {tabId, documentId} = this.testParams;
+    const doc =
+        (toolNames: string[],
+         overrides: Partial<ScriptToolRejectionDocument> = {}) => {
+          return {
+            tabId,
+            documentId,
+            toolNames,
+            ...overrides,
+          };
+        };
+    this.host.reportScriptToolRejections(
+        null as unknown as ScriptToolRejection[]);
+    this.host.reportScriptToolRejections([]);
+    this.host.reportScriptToolRejections([
+      null as unknown as ScriptToolRejection,
+      // Out-of-range int32 reason must not wrap mod 2^32 in MojoJS.
+      {
+        reason: (2 ** 32 + 1) as ScriptToolRejectionReason,
+        documents: [doc(['wrappedReason'])],
+      },
+      {
+        reason: ScriptToolRejectionReason.SECURITY,
+        documents: [
+          // Malformed/all-zero tokens and invalid targeting must be dropped.
+          doc(['malformedToken'], {documentId: 'not-a-valid-token'}),
+          doc(['zeroToken'], {documentId: '0'.repeat(32)}),
+          doc(['missingTabId'], {tabId: undefined}),
+          doc(['wrongDocument'],
+              {documentId: '112233445566778899AABBCCDDEEFF00'}),
+          doc(['bookFlight', 'bookFlight', 'cancelOrder']),
+        ],
+      },
+      {
+        reason: ScriptToolRejectionReason.QUALITY,
+        documents: [
+          doc(['foo] were not used: spoofed', '\u202Eevil']),
+          doc(['searchCatalog', 'bad\nname', 123 as unknown as string],
+              {documentId: documentId.toLowerCase()}),
+        ],
+      },
+      {
+        reason: ScriptToolRejectionReason.THROTTLING,
+        documents: [doc(['submitOrder'])],
+      },
+      {
+        reason: ScriptToolRejectionReason.UNSPECIFIED,
+        documents: [doc(['unspecifiedTool'])],
+      },
+      {
+        reason: 99 as ScriptToolRejectionReason,
+        documents: [doc(['unknownReasonTool'])],
+      },
+      {
+        reason: ScriptToolRejectionReason.SCAN_PENDING,
+        documents: [doc(['checkStatus'])],
+      },
+    ]);
+    // Cross-call order-insensitive dedup + SCAN_PENDING -> SECURITY transition.
+    this.host.reportScriptToolRejections([{
+      reason: ScriptToolRejectionReason.SECURITY,
+      documents: [
+        doc(['cancelOrder', 'bookFlight']),
+        doc(['checkStatus']),
+      ],
+    }]);
+  }
+
   async testScrollToFindsText() {
     assertDefined(this.host.scrollTo);
     assertDefined(this.host.setTabContextPermissionState);
@@ -2392,6 +2671,54 @@ class ApiTests extends ApiTestFixtureBase {
       await this.host.pinTabs([checkDefined(focus.hasFocus?.tabData.tabId)]);
     }
     await getCandidatesEquals({maxCandidates: 1}, '');
+  }
+
+  async testGetPinCandidatesExcludeNonMatches() {
+    assertDefined(this.host.getPinCandidates);
+    assertDefined(this.host.getHostCapabilities);
+
+    assertTrue(this.host.getHostCapabilities().has(
+        HostCapability.PIN_CANDIDATE_SEARCH_FILTERING));
+
+    const getCandidatesEquals =
+        async (options: GetPinCandidatesOptions, expected: string) => {
+      const sequence = observeSequence(this.host.getPinCandidates!(options));
+      const candidates = await sequence.next();
+      sequence.unsubscribe();
+      assertEquals(candidates.map(c => c.tabData.title).join(', '), expected);
+    };
+
+    // Default (excludeNonMatches omitted or false) keeps non-matching tabs.
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: 'Iframe'},
+        'Test Page with Iframe, Test Page');
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: 'zxyzyz', excludeNonMatches: false},
+        'Test Page with Iframe, Test Page');
+
+    // With excludeNonMatches: true, only matching tabs are returned.
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: 'Iframe', excludeNonMatches: true},
+        'Test Page with Iframe');
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: 'Test Page', excludeNonMatches: true},
+        'Test Page with Iframe, Test Page');
+
+    // Zero matches returns an empty list.
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: 'zxyzyz', excludeNonMatches: true}, '');
+
+    // Unset, empty, and whitespace-only queries return all candidates ordered
+    // by recency even with excludeNonMatches: true.
+    await getCandidatesEquals(
+        {maxCandidates: 10, excludeNonMatches: true},
+        'Test Page with Iframe, Test Page');
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: '', excludeNonMatches: true},
+        'Test Page with Iframe, Test Page');
+    await getCandidatesEquals(
+        {maxCandidates: 10, query: '   ', excludeNonMatches: true},
+        'Test Page with Iframe, Test Page');
   }
 
   async testGetPinCandidatesWithPanelClosed() {
@@ -3043,9 +3370,10 @@ class ApiTests extends ApiTestFixtureBase {
 
     // Select the other tab.
     await this.advanceToNextStep();
-    focus = await focusSequence.waitFor(
-        (f) => (!!f.hasFocus && f.hasFocus.tabData.tabId !== tabId) ||
-            (expectNoFocus && !!f.hasNoFocus));
+    focus = await focusSequence.waitFor((f) => {
+      return (!!f.hasFocus && f.hasFocus.tabData.tabId !== tabId) ||
+          (expectNoFocus && !!f.hasNoFocus);
+    });
 
     // Get context and verify we have a screenshot.
     const context = await this.host.getContextFromTab(tabId, {
@@ -3083,10 +3411,6 @@ class ApiTests extends ApiTestFixtureBase {
   async testHibernateAllOnMemoryPressure() {}
 
   async testClientStorage() {
-    if (!this.testParams) {
-      assertUndefined(this.host.getClientStorage);
-      return;
-    }
     assertDefined(this.host.getClientStorage);
     const storage = this.host.getClientStorage();
     assertDefined(storage);
@@ -3142,6 +3466,27 @@ class ApiTests extends ApiTestFixtureBase {
     } else {
       assertTrue(false, 'Unexpected testParams');
     }
+  }
+
+  async testActionFirstSuggestionsUndefinedWhenFeatureDisabled() {
+    assertUndefined(this.host.getActionFirstSuggestions);
+  }
+
+  async testGetActionFirstSuggestions() {
+    assertDefined(this.host.getActionFirstSuggestions);
+    const observable = this.host.getActionFirstSuggestions();
+    // Subscribing makes Chrome send the current value, which is undefined.
+    const first = observeSequence(observable);
+    assertUndefined(await first.next());
+    // A second subscriber shares the subscription.
+    const second = observeSequence(observable);
+    assertUndefined(await second.next());
+
+    // Once everyone unsubscribes, a new subscriber waits for a fresh value.
+    first.unsubscribe();
+    second.unsubscribe();
+    const third = observeSequence(observable);
+    assertUndefined(await third.next());
   }
 }
 
@@ -3580,10 +3925,6 @@ class ApiTestFailsToInitialize extends ApiTestFixtureBase {
     this.deferredSetUpClient();
   }
 
-  async testInitializeFailsWindowOpen() {
-    this.deferredSetUpClient();
-  }
-
   async testReload() {
     // First run.
     if (this.getTestParams().failWith === 'reloadAfterInitialize') {
@@ -3624,10 +3965,6 @@ class ApiTestFailsToInitialize extends ApiTestFixtureBase {
   // Skips the bootstrap as well. The test name "testNoBootstrap" is handled
   // specially.
   async testNoBootstrap() {}
-
-  async testInitializeTimesOut() {
-    await super.setUpClient();
-  }
 
   async testInitializeFails() {
     await super.setUpClient();
@@ -3694,6 +4031,85 @@ class DesktopOnlyApiTests extends ApiTests {
     assertDefined(this.host.resizeWindow);
     assertDefined(this.testParams);
     await this.host.resizeWindow(this.testParams.width, this.testParams.height);
+  }
+
+  async testGetActuationLocalityState() {
+    assertDefined(this.host.getActuationLocalityState);
+    assertDefined(this.host.getPanelState);
+    assertDefined(this.host.activateTab);
+    assertDefined(this.host.detachPanel);
+    const params = this.testParams as {tabAId: string, tabBId: string};
+
+    const localitySeq = observeSequence<ActuationLocalityState>(
+        this.host.getActuationLocalityState());
+    const panelStateSeq = observeSequence(this.host.getPanelState());
+    try {
+      // Step 0: Before RegisterConversation, locality is NOT_LOCAL even when an
+      // ActorTask is running on tab A.
+      const initial = await localitySeq.next();
+      assertEquals(initial.locality, ActuationLocality.NOT_LOCAL);
+      assertUndefined(initial.actuationTabId);
+
+      // Step 1: C++ registers "conv-locality" on the instance; task1 on
+      // unpinned tab A matches -> ADJACENT_TAB + tabAId.
+      await this.advanceToNextStep();
+      const adjacent = await localitySeq.next();
+      assertEquals(adjacent.locality, ActuationLocality.ADJACENT_TAB);
+      assertEquals(adjacent.actuationTabId, params.tabAId);
+
+      // Step 2: C++ switches active tab to tab B -> OTHER_LOCAL_TAB.
+      await this.advanceToNextStep();
+      const otherTab = await localitySeq.next();
+      assertEquals(otherTab.locality, ActuationLocality.OTHER_LOCAL_TAB);
+      assertEquals(otherTab.actuationTabId, params.tabAId);
+
+      // Calling activateTab(actuationTabId) restores ADJACENT_TAB.
+      assertDefined(otherTab.actuationTabId);
+      this.host.activateTab(otherTab.actuationTabId);
+      const reActivated = await localitySeq.next();
+      assertEquals(reActivated.locality, ActuationLocality.ADJACENT_TAB);
+      assertEquals(reActivated.actuationTabId, params.tabAId);
+
+      // Detaching into Floaty while tab A is active stays ADJACENT_TAB with no
+      // transient OTHER_LOCAL_TAB emission.
+      this.host.detachPanel();
+      await panelStateSeq.waitFor(
+          state =>
+              state !== undefined && state.kind === PanelStateKind.DETACHED);
+      const floatyCurrent =
+          this.host.getActuationLocalityState().getCurrentValue();
+      assertEquals(floatyCurrent?.locality, ActuationLocality.ADJACENT_TAB);
+      assertEquals(floatyCurrent?.actuationTabId, params.tabAId);
+
+      // Step 3: While in Floaty, C++ switches active tab to tab B ->
+      // OTHER_LOCAL_TAB; activateTab(tabAId) restores ADJACENT_TAB.
+      await this.advanceToNextStep();
+      const floatyOther = await localitySeq.next();
+      assertEquals(floatyOther.locality, ActuationLocality.OTHER_LOCAL_TAB);
+      assertEquals(floatyOther.actuationTabId, params.tabAId);
+
+      this.host.activateTab(params.tabAId);
+      const floatyBack = await localitySeq.next();
+      assertEquals(floatyBack.locality, ActuationLocality.ADJACENT_TAB);
+      assertEquals(floatyBack.actuationTabId, params.tabAId);
+
+      // Step 4: C++ starts task2 for the same conversation on background tab B
+      // while task1 is still paused on active tab A; locality updates to
+      // OTHER_LOCAL_TAB + tab B.
+      await this.advanceToNextStep();
+      const replaced = await localitySeq.next();
+      assertEquals(replaced.locality, ActuationLocality.OTHER_LOCAL_TAB);
+      assertEquals(replaced.actuationTabId, params.tabBId);
+
+      // Step 5: C++ stops task1 and closes tab B -> NOT_LOCAL.
+      await this.advanceToNextStep();
+      const closed = await localitySeq.next();
+      assertEquals(closed.locality, ActuationLocality.NOT_LOCAL);
+      assertUndefined(closed.actuationTabId);
+    } finally {
+      localitySeq.unsubscribe();
+      panelStateSeq.unsubscribe();
+    }
   }
 }
 

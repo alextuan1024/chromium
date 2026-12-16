@@ -4,10 +4,16 @@
 
 import {html, nothing} from '//resources/lit/v3_0/lit.rollup.js';
 
+import type {SelectableLazyListElement} from './selectable_lazy_list.js';
 import type {SplitViewData, TabData, TabGroupData} from './tab_data.js';
 import {tokenToString} from './tab_data.js';
 import type {TabSearchPageElement} from './tab_search_page.js';
 import type {TitleItem} from './title_item.js';
+
+export interface TemplatizedDomNodes {
+  tabsList:
+      SelectableLazyListElement<TitleItem|TabData|TabGroupData|SplitViewData>;
+}
 
 export function getHtml(this: TabSearchPageElement) {
   return html`<!--_html_template_start_-->
@@ -53,8 +59,6 @@ export function getHtml(this: TabSearchPageElement) {
                 <cr-expand-button
                     aria-label="$i18n{recentlyClosedExpandA11yLabel}"
                     data-title="${item.title}" data-index="${index}"
-                    expand-icon="cr:keyboard-arrow-down"
-                    collapse-icon="cr:keyboard-arrow-up"
                     ?expanded="${item.expanded}"
                     expand-title="$i18n{expandRecentlyClosed}"
                     collapse-title="$i18n{collapseRecentlyClosed}"

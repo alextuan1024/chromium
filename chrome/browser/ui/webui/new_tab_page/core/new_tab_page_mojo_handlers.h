@@ -12,6 +12,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "build/build_config.h"
+#include "chrome/browser/new_tab_page/modules/chrome_shortcuts/chrome_shortcuts.mojom.h"
 #include "chrome/browser/new_tab_page/modules/file_suggestion/drive_suggestion.mojom.h"
 #include "chrome/browser/new_tab_page/modules/file_suggestion/microsoft_files.mojom.h"
 #include "chrome/browser/new_tab_page/modules/new_tab_page_modules.h"
@@ -19,6 +20,8 @@
 #include "chrome/browser/new_tab_page/modules/v2/calendar/outlook_calendar.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/most_relevant_tab_resumption/most_relevant_tab_resumption.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/tab_groups/tab_groups.mojom.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widget_platform.mojom.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widgets/recently_closed/recently_closed.mojom.h"
 #include "chrome/browser/ui/webui/customize_buttons/customize_buttons.mojom.h"
 #include "chrome/browser/ui/webui/new_tab_page/action_chips/action_chips.mojom.h"
 #include "chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom.h"
@@ -34,6 +37,7 @@
 #include "ui/webui/resources/js/browser_command/browser_command.mojom.h"
 
 #if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/launchpad/mojom/launchpad.mojom.h"  // nogncheck
 #include "chrome/browser/ui/webui/new_tab_page/ntp_promo/ntp_promo.mojom.h"  // nogncheck
 #endif
 
@@ -53,7 +57,11 @@ class MostVisitedPrefObserver;
 class NewTabPageHandler;
 class Profile;
 class RealboxHandler;
+class RecentlyClosedPageHandler;
+class WidgetPlatformPageHandler;
 #if !BUILDFLAG(IS_ANDROID)
+class ChromeShortcutsPageHandler;
+class LaunchpadPageHandler;
 class MicrosoftFilesPageHandler;
 class NtpPromoHandler;
 class OutlookCalendarPageHandler;
@@ -94,7 +102,10 @@ class NewTabPageMojoHandlers
       public most_visited::mojom::MostVisitedPageHandlerFactory,
       public customize_buttons::mojom::CustomizeButtonsHandlerFactory,
       public help_bubble::mojom::HelpBubbleHandlerFactory,
+      public ntp::widget_platform::mojom::PageHandlerFactory,
+      public ntp::recently_closed::mojom::PageHandlerFactory,
 #if !BUILDFLAG(IS_ANDROID)
+      public launchpad::mojom::PageHandlerFactory,
       public ntp_promo::mojom::NtpPromoHandlerFactory,
 #endif
       public browser_command::mojom::CommandHandlerFactory {
@@ -139,6 +150,12 @@ class NewTabPageMojoHandlers
                 pending_receiver);
   void Bind(mojo::PendingReceiver<browser_command::mojom::CommandHandlerFactory>
                 pending_receiver);
+  void Bind(
+      mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandlerFactory>
+          pending_receiver);
+  void Bind(
+      mojo::PendingReceiver<ntp::recently_closed::mojom::PageHandlerFactory>
+          pending_receiver);
 
   // Handlers bound directly.
   void Bind(
@@ -156,7 +173,11 @@ class NewTabPageMojoHandlers
       mojo::PendingReceiver<page_image_service::mojom::PageImageServiceHandler>
           pending_receiver);
 #if !BUILDFLAG(IS_ANDROID)
+  void Bind(mojo::PendingReceiver<ntp::chrome_shortcuts::mojom::PageHandler>
+                pending_receiver);
   void Bind(mojo::PendingReceiver<ntp_promo::mojom::NtpPromoHandlerFactory>
+                pending_receiver);
+  void Bind(mojo::PendingReceiver<launchpad::mojom::PageHandlerFactory>
                 pending_receiver);
   void Bind(mojo::PendingReceiver<ntp::tab_groups::mojom::PageHandler>
                 pending_receiver);
@@ -228,6 +249,12 @@ class NewTabPageMojoHandlers
       override;
 
 #if !BUILDFLAG(IS_ANDROID)
+  // launchpad::mojom::PageHandlerFactory:
+  void CreatePageHandler(
+      mojo::PendingRemote<launchpad::mojom::Page> pending_page,
+      mojo::PendingReceiver<launchpad::mojom::PageHandler> pending_page_handler)
+      override;
+
   // ntp_promo::mojom::NtpPromoHandlerFactory:
   void CreateNtpPromoHandler(
       mojo::PendingRemote<ntp_promo::mojom::NtpPromoClient> client,
@@ -239,6 +266,18 @@ class NewTabPageMojoHandlers
   void CreateBrowserCommandHandler(
       mojo::PendingReceiver<browser_command::mojom::CommandHandler>
           pending_handler) override;
+
+  // ntp::widget_platform::mojom::PageHandlerFactory:
+  void CreatePageHandler(
+      mojo::PendingRemote<ntp::widget_platform::mojom::Page> pending_page,
+      mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandler>
+          pending_page_handler) override;
+
+  // ntp::recently_closed::mojom::PageHandlerFactory:
+  void CreatePageHandler(
+      mojo::PendingRemote<ntp::recently_closed::mojom::Page> pending_page,
+      mojo::PendingReceiver<ntp::recently_closed::mojom::PageHandler>
+          pending_page_handler) override;
 
   void ClearContextualSessionHandle();
 
@@ -276,9 +315,13 @@ class NewTabPageMojoHandlers
   std::unique_ptr<NtpPromoHandler> ntp_promo_handler_;
   mojo::Receiver<ntp_promo::mojom::NtpPromoHandlerFactory>
       ntp_promo_handler_factory_receiver_{this};
+  std::unique_ptr<LaunchpadPageHandler> launchpad_handler_;
+  mojo::Receiver<launchpad::mojom::PageHandlerFactory>
+      launchpad_page_factory_receiver_{this};
   std::unique_ptr<MicrosoftFilesPageHandler> microsoft_files_handler_;
   std::unique_ptr<OutlookCalendarPageHandler> outlook_calendar_handler_;
   std::unique_ptr<TabGroupsPageHandler> tab_groups_handler_;
+  std::unique_ptr<ChromeShortcutsPageHandler> chrome_shortcuts_handler_;
 #endif  // !BUILDFLAG(IS_ANDROID)
   std::unique_ptr<ActionChipsHandler> action_chips_handler_;
   mojo::Receiver<action_chips::mojom::ActionChipsHandlerFactory>
@@ -303,6 +346,12 @@ class NewTabPageMojoHandlers
   // Mojo implementations for modules:
   std::unique_ptr<DriveSuggestionHandler> drive_handler_;
   std::unique_ptr<GoogleCalendarPageHandler> google_calendar_handler_;
+  std::unique_ptr<RecentlyClosedPageHandler> recently_closed_handler_;
+  mojo::Receiver<ntp::recently_closed::mojom::PageHandlerFactory>
+      recently_closed_page_factory_receiver_{this};
+  std::unique_ptr<WidgetPlatformPageHandler> widget_platform_page_handler_;
+  mojo::Receiver<ntp::widget_platform::mojom::PageHandlerFactory>
+      widget_platform_page_factory_receiver_{this};
 };
 
 #endif  // CHROME_BROWSER_UI_WEBUI_NEW_TAB_PAGE_CORE_NEW_TAB_PAGE_MOJO_HANDLERS_H_

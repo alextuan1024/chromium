@@ -6,12 +6,16 @@
 
 #include <algorithm>
 #include <memory>
+#include <string_view>
 #include <utility>
 
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/notreached.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/supports_user_data.h"
 #include "build/build_config.h"
@@ -568,6 +572,42 @@ void ProcessMirrorResponseHeaderIfExists(ResponseAdapter* response,
 #endif
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+// Returns the histogram suffix for a valid `DiceAction` (`DiceAction::NONE` is
+// filtered out by `DiceResponseParams::IsValid()`).
+std::string_view GetDiceActionHistogramSuffix(DiceAction action) {
+  // LINT.IfChange(GetDiceActionHistogramSuffix)
+  switch (action) {
+    case DiceAction::SIGNIN:
+      return ".Signin";
+    case DiceAction::SIGNOUT:
+      return ".Signout";
+    case DiceAction::ENABLE_SYNC:
+      return ".EnableSync";
+    case DiceAction::NONE:
+      NOTREACHED();
+  }
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/signin/histograms.xml:DiceResponseHeaderAction)
+}
+
+// Returns true if `action` should be ignored when not received for an outermost
+// main frame. `DiceAction::NONE` is filtered out by
+// `DiceResponseParams::IsValid()`.
+bool ShouldIgnoreDiceActionInNonOutermostMainFrame(DiceAction action) {
+  switch (action) {
+    case DiceAction::SIGNOUT:
+      return base::FeatureList::IsEnabled(
+          switches::kDiceSignoutResponseHeaderOutermostMainFrameOnly);
+    case DiceAction::ENABLE_SYNC:
+      return base::FeatureList::IsEnabled(
+          switches::kDiceEnableSyncResponseHeaderOutermostMainFrameOnly);
+    case DiceAction::SIGNIN:
+      // Sign-in headers are intentionally still allowed in subframes.
+      return false;
+    case DiceAction::NONE:
+      NOTREACHED();
+  }
+}
+
 void ProcessDiceResponseHeaderIfExists(ResponseAdapter* response,
                                        bool is_off_the_record) {
   CHECK(gaia::HasGaiaSchemeHostPort(response->GetUrl()));
@@ -582,11 +622,24 @@ void ProcessDiceResponseHeaderIfExists(ResponseAdapter* response,
   DiceResponseParams params =
       DiceHeaderHelper::CreateDiceResponseParams(response_headers);
 
+  // Strip the Dice response header before returning, even if the action is
+  // invalid or ignored below.
   if (response_headers->HasHeader(kDiceResponseHeader)) {
     response->RemoveHeader(kDiceResponseHeader);
   }
 
   if (!params.IsValid()) {
+    return;
+  }
+
+  const bool is_outermost_main_frame = response->IsOutermostMainFrame();
+  base::UmaHistogramBoolean(
+      base::StrCat({"Signin.DiceResponseHeader.IsOutermostMainFrame",
+                    GetDiceActionHistogramSuffix(params.user_intention())}),
+      is_outermost_main_frame);
+
+  if (!is_outermost_main_frame &&
+      ShouldIgnoreDiceActionInNonOutermostMainFrame(params.user_intention())) {
     return;
   }
 
@@ -728,8 +781,8 @@ void FixAccountConsistencyRequestHeader(
       account_consistency, signin_scoped_device_id);
 
   // Block the AccountReconcilor while the Dice requests are in flight. This
-  // allows the DiceReponseHandler to process the response before the reconcilor
-  // starts.
+  // allows the `DiceResponseHandler` to process the response before the
+  // reconcilor starts.
   if (dice_header_added && ShouldBlockReconcilorForRequest(request)) {
     auto lock_wrapper = base::MakeRefCounted<AccountReconcilorLockWrapper>(
         request->GetWebContentsGetter());

@@ -6,8 +6,11 @@
 #define CHROME_BROWSER_UI_VIEWS_AUTOFILL_POPUP_POPUP_BASE_VIEW_H_
 
 #include <array>
+#include <memory>
+#include <optional>
 #include <vector>
 
+#include "base/cancelable_callback.h"
 #include "base/containers/span.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -17,6 +20,7 @@
 #include "chrome/browser/ui/autofill/autofill_popup_view_delegate.h"
 #include "chrome/browser/ui/views/autofill/popup/custom_cursor_suppressor.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_row_view.h"
+#include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/gfx/geometry/rect.h"
@@ -34,6 +38,10 @@ class DeleteHelper;
 class BrowserWindowInterface;
 
 namespace autofill {
+
+#if defined(USE_AURA)
+class HtmlFormPopupObserver;
+#endif
 
 // Class that deals with the event handling for Autofill-style popups. This
 // class should only be instantiated by sub-classes.
@@ -77,12 +85,16 @@ class PopupBaseView : public PopupRowView::AccessibilitySelectionDelegate,
                 bool show_arrow_pointer = true);
   ~PopupBaseView() override;
 
-  // Show this popup. Idempotent. Returns |true| if popup is shown, |false|
-  // otherwise.
-  bool DoShow();
+  // Show this popup. Idempotent. If `show_inactive` is `true`, show it without
+  // taking native activation. Returns `true` if shown, `false` otherwise.
+  bool DoShow(bool show_inactive = false);
 
   // Hide the widget and delete |this|.
   void DoHide();
+
+  // Hide the controller of this view. This assumes that doing so will
+  // eventually hide this view in the process.
+  void HideController(SuggestionHidingReason reason);
 
   // Ensure the child views are not rendered beyond the popup border
   // boundaries.
@@ -107,9 +119,11 @@ class PopupBaseView : public PopupRowView::AccessibilitySelectionDelegate,
   // testing).
   [[nodiscard]] virtual bool DoUpdateBoundsAndRedrawPopup();
 
-  // Checks whether the popup at `popup_bounds` overlaps with any open prompts,
-  // permission bubbles, or HTML form popups.
-  bool OverlapsWithAnotherPrompt(const gfx::Rect& popup_bounds) const;
+  // Checks whether showing the popup at `popup_bounds` would overlap with any
+  // open prompts, permission bubbles, HTML form popups, or picture-in-picture
+  // windows, and returns the corresponding `SuggestionHidingReason` if so.
+  std::optional<SuggestionHidingReason> GetOverlappingPromptHidingReason(
+      const gfx::Rect& popup_bounds) const;
 
   // Returns the optimal bounds to place the popup with `preferred_size` and
   // places an arrow on the popup border to point towards `element_bounds`
@@ -131,16 +145,26 @@ class PopupBaseView : public PopupRowView::AccessibilitySelectionDelegate,
   void OnNativeFocusChanged(gfx::NativeView focused_now) override;
 
   // views::WidgetObserver implementation.
+  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetBoundsChanged(views::Widget* widget,
                              const gfx::Rect& new_bounds) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
+#if defined(USE_AURA)
+  // Called when a renderer-owned HTML form popup is attached inside the same
+  // outermost `WebContents` tree.
+  void OnHtmlFormPopupShown();
+#endif
+
   // Stop observing the widget.
   void RemoveWidgetObservers();
 
-  // Hide the controller of this view. This assumes that doing so will
-  // eventually hide this view in the process.
-  void HideController(SuggestionHidingReason reason);
+  // Schedules `HideIfInactive()` if not already pending.
+  void ScheduleHideIfInactive();
+
+  // Hides the popup if its widget is still inactive after a native blur or
+  // parent deactivation event.
+  void HideIfInactive();
 
   // Return the web contents related to this.
   content::WebContents* GetWebContents() const;
@@ -161,6 +185,9 @@ class PopupBaseView : public PopupRowView::AccessibilitySelectionDelegate,
 
   const bool show_arrow_pointer_;
 
+  // Whether `DoShow()` showed this popup without taking native activation.
+  bool shown_inactive_ = false;
+
   // Ensures that the menu start event is not fired redundantly.
   bool is_ax_menu_start_event_fired_ = false;
 
@@ -170,6 +197,18 @@ class PopupBaseView : public PopupRowView::AccessibilitySelectionDelegate,
   // Responsible for blocking (and re-enabling) custom cursors across all
   // browser windows.
   CustomCursorSuppressor custom_cursor_suppressor_;
+#if defined(USE_AURA)
+  // Observes Aura transient window additions to hide this popup if a
+  // renderer-owned HTML form popup is opened in the same outermost
+  // `WebContents` tree.
+  std::unique_ptr<HtmlFormPopupObserver> html_form_popup_observer_;
+#endif
+
+  // Defers focus-loss dismissal by one task for inactive activatable popups so
+  // activation can settle. Popup activation and `DoHide()` cancel this closure.
+  // Keep this member last so pending `base::Unretained(this)` callbacks cancel
+  // before other members are destroyed.
+  base::CancelableOnceClosure hide_if_inactive_closure_;
 };
 
 }  // namespace autofill

@@ -18,6 +18,7 @@
 #include "base/callback_list.h"
 #include "base/check.h"
 #include "base/containers/flat_set.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_forward.h"
 #include "base/gtest_prod_util.h"
@@ -83,7 +84,6 @@
 #include "services/viz/public/mojom/compositing/compositing_mode_watcher.mojom.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/associated_interfaces/associated_interfaces.mojom-forward.h"
-#include "third_party/blink/public/mojom/background_sync/background_sync.mojom-forward.h"
 #include "third_party/blink/public/mojom/blob/file_backed_blob_factory.mojom.h"
 #include "third_party/blink/public/mojom/buckets/bucket_manager_host.mojom-forward.h"
 #include "third_party/blink/public/mojom/call_stack_generator/call_stack_generator.mojom.h"
@@ -100,7 +100,6 @@
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
 #if BUILDFLAG(IS_ANDROID)
-#include "content/browser/renderer_host/android_spare_renderer_navigation_throttle.h"
 #include "content/public/browser/android/child_process_importance.h"
 #endif
 
@@ -178,6 +177,7 @@ class SiteInfo;
 class SiteInstance;
 class SiteInstanceImpl;
 enum class ProcessReusePolicy;
+enum class SiteShard;
 struct ChildProcessTerminationInfo;
 struct GlobalRenderFrameHostId;
 
@@ -185,6 +185,9 @@ typedef base::Thread* (*RendererMainThreadFactoryFunction)(
     const InProcessChildThreadParams& params,
     int32_t renderer_client_id,
     base::ReadOnlySharedMemoryRegion renderer_process_security_state);
+
+CONTENT_EXPORT BASE_DECLARE_FEATURE(
+    kPostFastShutdownForNonLiveRenderFrameHosts);
 
 // Implements a concrete RenderProcessHost for the browser process for talking
 // to actual renderer processes (as opposed to mocks).
@@ -296,7 +299,6 @@ class CONTENT_EXPORT RenderProcessHostImpl
   void ClearPriorityOverride() override;
 #if BUILDFLAG(IS_ANDROID)
   void GraduateSpareToNormalRendererPriority() override;
-  bool ShouldThrottleNavigationForSpareRendererGraduation() override;
   ChildProcessImportance GetEffectiveImportance() override;
   base::android::ChildBindingState GetEffectiveChildBindingState() override;
   void DumpProcessStack() override;
@@ -403,7 +405,6 @@ class CONTENT_EXPORT RenderProcessHostImpl
   void OnProcessLaunchFailed(int error_code) override;
 #if BUILDFLAG(IS_ANDROID)
   bool HasSpareRendererPriority() override;
-  void OnSpareRendererPriorityGraduated(bool is_alive) override;
   bool IsForOutermostMainFrame() override;
 #endif
 
@@ -444,7 +445,13 @@ class CONTENT_EXPORT RenderProcessHostImpl
       int32_t& new_routing_id,
       base::UnguessableToken& devtools_frame_token,
       blink::DocumentToken& document_token,
+      base::UnguessableToken& devtools_navigation_token,
       std::unique_ptr<base::UnguessableToken>& sandbox_origin_token);
+
+  // Returns true if the stored data of a frame token has
+  // `devtools_frame_token`. See TakeStoredDataForFrameToken().
+  bool HasStoredDevToolsFrameToken(
+      const base::UnguessableToken& devtools_frame_token) const;
 
   void AddInternalObserver(RenderProcessHostInternalObserver* observer);
   void RemoveInternalObserver(RenderProcessHostInternalObserver* observer);
@@ -515,6 +522,24 @@ class CONTENT_EXPORT RenderProcessHostImpl
   // wants to ignore via ContentBrowserClient::GetProcessCountToIgnoreForLimit.
   static size_t GetProcessCountForLimit();
 
+  // Returns the per-shard renderer process limit for `browser_context`, or 0 if
+  // there is none.
+  static size_t GetMaxRendererProcessCountPerShard(
+      BrowserContext* browser_context);
+
+  // Returns true if `shard` of `browser_context` has reached the per-shard
+  // renderer process limit. A process counts towards the limit of the shard it
+  // is used for. An unused process counts towards the limit of every shard, as
+  // it can still be used for any of them. Spares and processes that are locked
+  // to a site are not counted.
+  static bool IsPerShardProcessLimitReached(BrowserContext* browser_context,
+                                            SiteShard shard);
+
+  // Returns true if all shards of `browser_context` have reached the per-shard
+  // renderer process limit (see IsPerShardProcessLimitReached()). No spare
+  // should be created for `browser_context` then.
+  static bool AreAllShardsAtProcessLimit(BrowserContext* browser_context);
+
   // Returns true if |host| is suitable for rendering a page in the given
   // |isolation_context|, where the page would utilize |site_info.site_url()| as
   // its SiteInstance site URL, and its process would be locked to
@@ -536,12 +561,21 @@ class CONTENT_EXPORT RenderProcessHostImpl
                                     SiteInstanceImpl* site_instance);
 
   // Returns true if there is at least one "warm" (pending, committed, or
-  // delayed shutdown) process that is locked to `site_info` and suitable
-  // for reuse in `isolation_context`.
+  // delayed shutdown) process that is locked to `site_info` and eligible for
+  // reuse in `isolation_context` under `process_reuse_policy`.
   static bool HasWarmLockedProcess(BrowserContext* browser_context,
                                    const IsolationContext& isolation_context,
                                    const SiteInfo& site_info,
                                    ProcessReusePolicy process_reuse_policy);
+
+  // Returns true if `host` is a tracked "warm" (pending, committed, or delayed
+  // shutdown) process that is locked to `site_info` and eligible for reuse in
+  // `isolation_context` under `process_reuse_policy`.
+  static bool IsReusableWarmLockedProcess(
+      RenderProcessHost* host,
+      const IsolationContext& isolation_context,
+      const SiteInfo& site_info,
+      ProcessReusePolicy process_reuse_policy);
 
   // Returns true if RenderProcessHost shutdown should be delayed by a few
   // seconds to allow the subframe's process to be potentially reused. This aims
@@ -611,9 +645,9 @@ class CONTENT_EXPORT RenderProcessHostImpl
     kRefusedForPdfContent = 6,
     kRefusedForJitMismatch = 7,
     kRefusedForV8OptimizationMismatch = 8,
-    kRefusedNonNavigation = 9,
-    kCannotAddThrottle = 10,
-    kMaxValue = kCannotAddThrottle
+    // Obsolete: kRefusedNonNavigation = 9,
+    // Obsolete: kCannotAddThrottle = 10,
+    kMaxValue = kRefusedForV8OptimizationMismatch
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/browser/histograms.xml:SpareProcessMaybeTakeAction)
 
@@ -835,6 +869,7 @@ class CONTENT_EXPORT RenderProcessHostImpl
   // Binds `receiver` to the `PushMessagingManager` instance owned by the
   // render process host, and is used by workers via `BrowserInterfaceBroker`.
   void BindPushMessaging(
+      const blink::StorageKey& storage_key,
       mojo::PendingReceiver<blink::mojom::PushMessaging> receiver);
 
 #if BUILDFLAG(IS_FUCHSIA)
@@ -844,22 +879,6 @@ class CONTENT_EXPORT RenderProcessHostImpl
       mojo::PendingReceiver<media::mojom::FuchsiaMediaCodecProvider> receiver)
       override;
 #endif
-
-  // Binds |receiver| to a OneShotBackgroundSyncService instance owned by the
-  // StoragePartition associated with the render process host, and is used by
-  // frames and service workers via BrowserInterfaceBroker.
-  void CreateOneShotSyncService(
-      const blink::StorageKey& storage_key,
-      mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
-          receiver) override;
-
-  // Binds |receiver| to a PeriodicBackgroundSyncService instance owned by the
-  // StoragePartition associated with the render process host, and is used by
-  // frames and service workers via BrowserInterfaceBroker.
-  void CreatePeriodicSyncService(
-      const blink::StorageKey& storage_key,
-      mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
-          receiver) override;
 
   // Binds |receiver| to a QuotaManagerHost instance indirectly owned by the
   // StoragePartition associated with the render process host. Used by workers
@@ -1004,22 +1023,7 @@ class CONTENT_EXPORT RenderProcessHostImpl
     // Indicates that this RenderProcessHost is hosting a Top Chrome WebUI.
     // Only used on desktop.
     kForTopChromeWebUI = 1 << 5,
-
-    // Indicates that this RenderProcessHost is exclusively hosting privileged
-    // contents (a WebContents created with PrivilegedParams). This flag is set
-    // at process creation, before the process lock is applied, so that code
-    // running during process setup (e.g. delivery of extension content scripts)
-    // can already tell that the process is privileged.
-    kPrivileged = 1 << 6,
   };
-
-#if BUILDFLAG(IS_ANDROID)
-  enum class SpareRendererPriorityStatus {
-    kNormal = 0,
-    kSpare = 1,
-    kGraduating = 2,
-  };
-#endif  // BUILDFLAG(IS_ANDROID)
 
   // A RenderProcessHostImpl's IO thread implementation of the
   // |mojom::ChildProcessHost| interface. This exists to allow the process host
@@ -1096,8 +1100,9 @@ class CONTENT_EXPORT RenderProcessHostImpl
   void InitializeChannelProxy();
 
   // Initializes shared memory regions between this host and its renderer.
-  // Called at the end of each call to InitializeChannelProxy() so the shared
-  // memory regions can be sent to the (new) renderer.
+  // Called from each call to Init(), after the channel is set up, so the shared
+  // memory regions can be sent to the (new) renderer. Not called for hosts that
+  // are never launched, so they don't hold the regions' file descriptors.
   void InitializeSharedMemoryRegionsOnceChannelIsUp();
 
   // Resets |channel_|, removing it from the attachment broker if necessary.
@@ -1242,6 +1247,10 @@ class CONTENT_EXPORT RenderProcessHostImpl
   // before initiating fast shutdown.
   void FastShutdown();
 
+  // Re-checks cleanup preconditions and calls `FastShutdown()`. Posted from
+  // `Cleanup()` when only non-live `RenderFrameHost`s remain.
+  void MaybeFastShutdownForNonLiveRenderFrameHosts();
+
   // Destroy all objects that can cause methods to be invoked on this object or
   // any other that hang off it.
   void ResetIPC();
@@ -1364,6 +1373,13 @@ class CONTENT_EXPORT RenderProcessHostImpl
       const GlobalRenderFrameHostId& render_frame_host_id,
       bool is_prerendering);
 
+  // The callback for handling the prewarmed speculative state change of each
+  // RFH in the process. Tracked so `IsOnlyHostingPrerenderedFramesOrEmpty()`
+  // and `HasLoadingFrames()` treat idle prewarmed speculative RFHs explicitly.
+  void OnRenderFrameHostPrewarmedSpeculativeStateChanged(
+      const GlobalRenderFrameHostId& render_frame_host_id,
+      bool is_prewarmed_speculative);
+
   bool ShouldPauseChannelUntilProcessLaunched();
 
   mojo::OutgoingInvitation mojo_invitation_;
@@ -1426,8 +1442,7 @@ class CONTENT_EXPORT RenderProcessHostImpl
 #endif
 
   // Clients that contribute priority to this process.
-  base::flat_set<raw_ptr<RenderProcessHostPriorityClient, CtnExperimental>>
-      priority_clients_;
+  base::flat_set<raw_ptr<RenderProcessHostPriorityClient>> priority_clients_;
 
   // The calculated priority of this process, which is exposed through
   // GetPriority() and to observers.
@@ -1492,6 +1507,8 @@ class CONTENT_EXPORT RenderProcessHostImpl
 
   std::set<GlobalRenderFrameHostId> prerendering_frame_host_id_set_;
 
+  std::set<GlobalRenderFrameHostId> prewarmed_speculative_frame_host_id_set_;
+
   // The observers watching our lifetime.
   base::ObserverList<RenderProcessHostObserver> observers_;
 
@@ -1538,6 +1555,10 @@ class CONTENT_EXPORT RenderProcessHostImpl
   // Indicates whether RenderProcessHostImpl::ProcessDied is currently iterating
   // and calling through RenderProcessHostObserver::RenderProcessExited.
   bool within_process_died_observer_ = false;
+
+  // True while a `MaybeFastShutdownForNonLiveRenderFrameHosts()` task is
+  // queued.
+  bool pending_fast_shutdown_for_non_live_rfhs_ = false;
 
   // Indicates whether OnRendererProcessLockedStateUpdated() has been called for
   // the renderer process.
@@ -1654,7 +1675,8 @@ class CONTENT_EXPORT RenderProcessHostImpl
   // A shared memory mapping of a std::atomic<TimeTicks> used to atomically
   // communicate the last time the hosted renderer was foregrounded. This is
   // preferable to IPC as it ensures the timing is visible immediately after
-  // recovering from a jank (e.g. important for metrics).
+  // recovering from a jank (e.g. important for metrics). Empty until the first
+  // Init(), or if creating the region failed.
   // TODO(pmonette): Update this to support all process priority levels.
   std::optional<base::AtomicSharedMemory<base::TimeTicks>>
       last_foreground_time_region_;
@@ -1731,14 +1753,10 @@ class CONTENT_EXPORT RenderProcessHostImpl
   size_t max_outermost_main_frames_ = 0;
 
 #if BUILDFLAG(IS_ANDROID)
-  // The spare renderer priority status of the process.
-  // The attribute starts out as kNormal and is set to kSpare if this renderer
-  // process is launched as a spare process. When the process is taken for
-  // navigation, the value be set to kGraduating when
-  // GraduateSpareToNormalRendererPriority is called. The value will be further
-  // updated to kNormal when we receive the OnSpareRendererPriorityGraduated
-  // callback.
-  SpareRendererPriorityStatus spare_renderer_priority_status_;
+  // True if this renderer process was launched as a spare process and has not
+  // yet graduated to normal renderer priority via
+  // `GraduateSpareToNormalRendererPriority()`.
+  bool has_spare_renderer_priority_;
   bool next_launch_for_initial_outermost_main_frame_ = false;
 #endif  // BUILDFLAG(IS_ANDROID)
 

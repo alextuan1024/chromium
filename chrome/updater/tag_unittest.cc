@@ -87,10 +87,6 @@ class TagArgsBuilder {
     this->inner_.runtime_mode = runtime_mode;
     return *this;
   }
-  TagArgsBuilder& WithEnrollmentToken(const std::string& enrollment_token) {
-    this->inner_.enrollment_token = enrollment_token;
-    return *this;
-  }
 
  private:
   TagArgs inner_;
@@ -1113,7 +1109,6 @@ TEST(TagParserTestMultipleEntries, TestNotStartingWithAppId) {
 // that is saved.
 TEST(TagParserTestMultipleEntries, ThreeApplications) {
   VerifyTagParseSuccess(
-      "etoken=5d086552-4514-4dfb-8a3e-337024ec35ac&"
       "appguid=8617EE50-F91C-4DC1-B937-0969EEF59B0B&"
       "appname=TestApp&"
       "needsadmin=false&"
@@ -1145,7 +1140,6 @@ TEST(TagParserTestMultipleEntries, ThreeApplications) {
        "appguid=8617EE50-F91C-4DC1-B937-0969EEF59B0B&"
        "installerdata=installerdata_app1"},
       TagArgsBuilder()
-          .WithEnrollmentToken("5d086552-4514-4dfb-8a3e-337024ec35ac")
           .WithBundleName("TestApp")
           .WithInstallationId("98CEC468-9429-4984-AEDE-4F53C6A14869")
           .WithBrandCode("g00g")
@@ -1225,48 +1219,11 @@ TEST(TagParserTest, RuntimeModeValidUser) {
           .Build());
 }
 
-TEST(TagParserTest, EnrollmentTokenBeforeApp) {
-  VerifyTagParseSuccess(
-      "etoken=5d086552-4514-4dfb-8a3e-337024ec35ac&"
-      "appguid=D0324988-DA8A-49e5-BCE5-925FCD04EAB7&"
-      "appname=Hello",
-      std::nullopt,
-      TagArgsBuilder()
-          .WithEnrollmentToken("5d086552-4514-4dfb-8a3e-337024ec35ac")
-          .WithBundleName("Hello")
-          .WithApp(AppArgsBuilder("D0324988-DA8A-49e5-BCE5-925FCD04EAB7")
-                       .WithAppName("Hello")
-                       .Build())
-          .Build());
-}
-
-TEST(TagParserTest, EnrollmentTokenAfterApp) {
-  VerifyTagParseSuccess(
-      "appguid=D0324988-DA8A-49e5-BCE5-925FCD04EAB7&"
-      "appname=Hello&"
-      "etoken=5d086552-4514-4dfb-8a3e-337024ec35ac",
-      std::nullopt,
-      TagArgsBuilder()
-          .WithEnrollmentToken("5d086552-4514-4dfb-8a3e-337024ec35ac")
-          .WithBundleName("Hello")
-          .WithApp(AppArgsBuilder("D0324988-DA8A-49e5-BCE5-925FCD04EAB7")
-                       .WithAppName("Hello")
-                       .Build())
-          .Build());
-}
-
-TEST(TagParserTest, EnrollmentTokenInvalidValue) {
-  VerifyTagParseFail("etoken=5d086552-4514-____-8a3e-337024ec35ac",
-                     std::nullopt,
-                     ErrorCode::kGlobal_EnrollmentTokenValueIsInvalid);
-}
-
-TEST(TagParserTest, EnrollmentTokenValid) {
-  VerifyTagParseSuccess(
-      "etoken=5d086552-4514-4dfb-8a3e-337024ec35ac", std::nullopt,
-      TagArgsBuilder()
-          .WithEnrollmentToken("5d086552-4514-4dfb-8a3e-337024ec35ac")
-          .Build());
+// "etoken" must stay unsupported: a tagged enrollment token can enroll the
+// device in an organization the user didn't choose.
+TEST(TagParserTest, EnrollmentTokenIsUnrecognized) {
+  VerifyTagParseFail("etoken=5d086552-4514-4dfb-8a3e-337024ec35ac",
+                     std::nullopt, ErrorCode::kUnrecognizedName);
 }
 
 TEST(TagExtractorTest, AdvanceIt) {
@@ -1338,40 +1295,54 @@ INSTANTIATE_TEST_SUITE_P(
     ExeTagTestExeWriteTagTest,
     ::testing::ValuesIn(std::vector<ExeTagTestExeWriteTagTestCase>{
         // single tag parameter.
-        {"signed.exe", "brand=QAQA", true},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "brand=QAQA",
+         .expected_success = true},
 
         // single tag parameter ending in an ampersand.
-        {"signed.exe", "brand=QAQA&", true},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "brand=QAQA&",
+         .expected_success = true},
 
         // multiple tag parameters.
-        {"signed.exe",
-         "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-8D3A-"
-         "4EFC-"
-         "6D61-AE23E3530EA2}&lang=en&browser=4&usagestats=0&appname=Google%"
-         "20Chrome&needsadmin=prefers&brand=CHMB&installdataindex="
-         "defaultbrowser",
-         true},
+        {.exe_file_name = "signed.exe",
+         .tag_string =
+             "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-"
+             "8D3A-"
+             "4EFC-"
+             "6D61-AE23E3530EA2}&lang=en&browser=4&usagestats=0&appname=Google%"
+             "20Chrome&needsadmin=prefers&brand=CHMB&installdataindex="
+             "defaultbrowser",
+         .expected_success = true},
 
         // already tagged.
-        {"tagged_encode_utf8.exe", "brand=QAQA", true},
+        {.exe_file_name = "tagged_encode_utf8.exe",
+         .tag_string = "brand=QAQA",
+         .expected_success = true},
 
         // empty tag string.
-        {"signed.exe", "", true},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "",
+         .expected_success = true},
 
         // unknown tag argument `unknowntagarg`.
-        {"signed.exe",
-         "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-8D3A-"
-         "4EFC-"
-         "6D61-AE23E3530EA2}&unknowntagarg=foo",
-         false},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={"
+                       "2D8C18E9-8D3A-"
+                       "4EFC-"
+                       "6D61-AE23E3530EA2}&unknowntagarg=foo",
+         .expected_success = false},
 
         // tag string of exactly `kMaxTagStringBytes`.
-        {"signed.exe",
-         "brand=" + std::string(tagging::kMaxTagStringBytes - 6, 'A'), true},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "brand=" +
+                       std::string(tagging::kMaxTagStringBytes - 6, 'A'),
+         .expected_success = true},
 
         // tag string longer than `kMaxTagStringBytes`.
-        {"signed.exe", "brand=" + std::string(tagging::kMaxTagStringBytes, 'A'),
-         false},
+        {.exe_file_name = "signed.exe",
+         .tag_string = "brand=" + std::string(tagging::kMaxTagStringBytes, 'A'),
+         .expected_success = false},
     }));
 
 TEST_P(ExeTagTestExeWriteTagTest, TestCases) {
@@ -1496,32 +1467,43 @@ INSTANTIATE_TEST_SUITE_P(
     MsiTagTestMsiWriteTagTest,
     ::testing::ValuesIn(std::vector<MsiTagTestMsiWriteTagTestCase>{
         // single tag parameter.
-        {"GUH-untagged.msi", "brand=QAQA", true},
+        {.msi_file_name = "GUH-untagged.msi",
+         .tag_string = "brand=QAQA",
+         .expected_success = true},
 
         // single tag parameter ending in an ampersand.
-        {"GUH-untagged.msi", "brand=QAQA&", true},
+        {.msi_file_name = "GUH-untagged.msi",
+         .tag_string = "brand=QAQA&",
+         .expected_success = true},
 
         // multiple tag parameters.
-        {"GUH-untagged.msi",
-         "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-8D3A-"
-         "4EFC-"
-         "6D61-AE23E3530EA2}&lang=en&browser=4&usagestats=0&appname=Google%"
-         "20Chrome&needsadmin=prefers&brand=CHMB&installdataindex="
-         "defaultbrowser",
-         true},
+        {.msi_file_name = "GUH-untagged.msi",
+         .tag_string =
+             "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-"
+             "8D3A-"
+             "4EFC-"
+             "6D61-AE23E3530EA2}&lang=en&browser=4&usagestats=0&appname=Google%"
+             "20Chrome&needsadmin=prefers&brand=CHMB&installdataindex="
+             "defaultbrowser",
+         .expected_success = true},
 
         // empty tag string.
-        {"GUH-untagged.msi", "", true},
+        {.msi_file_name = "GUH-untagged.msi",
+         .tag_string = "",
+         .expected_success = true},
 
         // already tagged.
-        {"GUH-brand-only.msi", "brand=QAQA", true},
+        {.msi_file_name = "GUH-brand-only.msi",
+         .tag_string = "brand=QAQA",
+         .expected_success = true},
 
         // unknown tag argument `unknowntagarg`.
-        {"GUH-untagged.msi",
-         "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={2D8C18E9-8D3A-"
-         "4EFC-"
-         "6D61-AE23E3530EA2}&unknowntagarg=foo",
-         false},
+        {.msi_file_name = "GUH-untagged.msi",
+         .tag_string = "appguid={8A69D345-D564-463C-AFF1-A69D9E530F96}&iid={"
+                       "2D8C18E9-8D3A-"
+                       "4EFC-"
+                       "6D61-AE23E3530EA2}&unknowntagarg=foo",
+         .expected_success = false},
     }));
 
 TEST_P(MsiTagTestMsiWriteTagTest, TestCases) {
@@ -2016,14 +1998,18 @@ INSTANTIATE_TEST_SUITE_P(
     PkgTagTestCases,
     PkgTagTest,
     ::testing::Values(
-        PkgTagTestCase{"NoNotarizationTrailer",
-                       "sample_no_notarization_trailer_untagged.pkg",
-                       "sample_no_notarization_trailer_empty_tag.pkg",
-                       "sample_no_notarization_trailer_brand_tagged.pkg"},
-        PkgTagTestCase{"WithNotarizationTrailer",
-                       "sample_with_notarization_trailer_untagged.pkg",
-                       "sample_with_notarization_trailer_empty_tag.pkg",
-                       "sample_with_notarization_trailer_brand_tagged.pkg"}),
+        PkgTagTestCase{
+            .test_name = "NoNotarizationTrailer",
+            .untagged_file = "sample_no_notarization_trailer_untagged.pkg",
+            .empty_tag_file = "sample_no_notarization_trailer_empty_tag.pkg",
+            .brand_tagged_file =
+                "sample_no_notarization_trailer_brand_tagged.pkg"},
+        PkgTagTestCase{
+            .test_name = "WithNotarizationTrailer",
+            .untagged_file = "sample_with_notarization_trailer_untagged.pkg",
+            .empty_tag_file = "sample_with_notarization_trailer_empty_tag.pkg",
+            .brand_tagged_file =
+                "sample_with_notarization_trailer_brand_tagged.pkg"}),
     [](const ::testing::TestParamInfo<PkgTagTestCase>& info) {
       return info.param.test_name;
     });

@@ -4,8 +4,10 @@
 
 #include "services/network/public/cpp/header_util.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/metrics/histogram_functions.h"
@@ -226,6 +228,14 @@ bool ValidateRemovedHeaders(const std::vector<std::string>& removed_headers,
   }
 
   return true;
+}
+
+bool ContainsHeaderName(base::span<const std::string> header_names,
+                        std::string_view header_name) {
+  return std::ranges::any_of(
+      header_names, [header_name](const std::string& name) {
+        return base::EqualsCaseInsensitiveASCII(name, header_name);
+      });
 }
 
 mojom::ReferrerPolicy ParseReferrerPolicy(

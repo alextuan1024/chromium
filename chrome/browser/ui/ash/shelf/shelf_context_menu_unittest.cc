@@ -65,6 +65,7 @@
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/testing_pref_service.h"
+#include "components/services/app_service/public/cpp/app_service_registry.h"
 #include "components/session_manager/test/user_session_test_environment.h"
 #include "components/user_manager/user_manager.h"
 #include "components/viz/test/test_gpu_service_holder.h"
@@ -286,7 +287,8 @@ class ShelfContextMenuTest : public ChromeAshTestBase {
   void LaunchApp(const std::string& app_id,
                  const arc::mojom::AppInfo& info,
                  int32_t task_id) {
-    arc::LaunchApp(profile(), app_id, ui::EF_LEFT_MOUSE_BUTTON,
+    arc::LaunchApp(TestingBrowserProcess::GetGlobal()->local_state(), profile(),
+                   app_id, ui::EF_LEFT_MOUSE_BUTTON,
                    arc::UserInteractionType::NOT_USER_INITIATED);
 
     // AppService checks the task id to decide whether the app is running, so
@@ -299,6 +301,8 @@ class ShelfContextMenuTest : public ChromeAshTestBase {
   viz::TestGpuServiceHolder::ScopedAllowRacyFeatureListOverrides
       gpu_thread_allow_racy_overrides_;
   base::test::ScopedCommandLine scoped_command_line_;
+  // Must outlive the profiles, which are destroyed in TearDown().
+  apps::AppServiceRegistry app_service_registry_;
   std::unique_ptr<ash::test::UserSessionTestEnvironment>
       user_session_test_environment_;
   std::unique_ptr<TestingProfileManager> profile_manager_;
@@ -596,7 +600,6 @@ TEST_F(ShelfContextMenuTest, CommandIdsMatchEnumsForHistograms) {
   // Tests that CommandId enums are not changed as the values are used in
   // histograms.
   EXPECT_EQ(1, ash::MENU_CLOSE);
-  EXPECT_EQ(9, ash::NOTIFICATION_CONTAINER);
   EXPECT_EQ(100, ash::LAUNCH_NEW);
   EXPECT_EQ(101, ash::TOGGLE_PIN);
   EXPECT_EQ(106, ash::APP_CONTEXT_MENU_NEW_WINDOW);

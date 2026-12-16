@@ -17,6 +17,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "build/build_config.h"
 #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
 #include "chrome/browser/bookmarks/bookmark_model_factory.h"
 #include "chrome/browser/profiles/profile.h"
@@ -39,6 +40,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_bubble_view.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.h"
+#include "chrome/browser/ui/views/bubble_anchor_util_views.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/page_action/test_support/page_action_test_accessor.h"
 #include "chrome/browser/ui/views/page_action/webui_page_action_control.h"
@@ -79,8 +81,25 @@
 #include "ui/color/color_provider_manager.h"
 #include "ui/color/color_recipe.h"
 #include "ui/gfx/color_utils.h"
+#include "ui/views/bubble/bubble_anchor.h"
 #include "ui/webui/tracked_element/tracked_element_web_ui.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "base/test/bind.h"
+#include "chrome/browser/apps/app_shim/app_shim_host_mac.h"
+#include "chrome/browser/apps/app_shim/app_shim_manager_mac.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/ui/content_settings/content_setting_image_model.h"
+#include "chrome/browser/ui/views/location_bar/webui_content_setting_image_control.h"
+#include "chrome/browser/web_applications/test/os_integration_test_override_impl.h"
+#include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
+#include "chrome/services/mac_notifications/public/mojom/mac_notifications.mojom.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
+#include "components/webapps/common/web_app_id.h"
+#endif
 
 namespace {
 
@@ -162,6 +181,8 @@ IN_PROC_BROWSER_TEST_F(WebUILocationBarBrowserTest, GetAnchor) {
   ui::TrackedElement* anchor = location_bar->GetAnchorOrNull();
   ASSERT_TRUE(anchor);
   ASSERT_TRUE(anchor->IsA<ui::TrackedElementWebUI>());
+  EXPECT_FALSE(
+      bubble_anchor_util::IsHighlightable(views::BubbleAnchor(anchor)));
   gfx::Rect location_bar_rect = anchor->GetScreenBounds();
   // Check that the anchor is the expected height, and closely to the right of
   // the reload button, with the expected margin.
@@ -171,6 +192,8 @@ IN_PROC_BROWSER_TEST_F(WebUILocationBarBrowserTest, GetAnchor) {
 
   ui::TrackedElement* reload =
       BrowserElements::From(browser())->GetElement(kReloadButtonElementId);
+  ASSERT_TRUE(reload);
+  EXPECT_TRUE(bubble_anchor_util::IsHighlightable(views::BubbleAnchor(reload)));
   gfx::Rect reload_rect = reload->GetScreenBounds();
   EXPECT_EQ(location_bar_rect.x() - reload_rect.right(),
             GetLayoutConstant(LayoutConstant::kLocationBarMargin))
@@ -1368,5 +1391,109 @@ IN_PROC_BROWSER_TEST_F(WebUILocationBarBrowserTest,
   verify_icon_geometry(/*expected_width=*/24, /*expected_height=*/24,
                        /*expected_gap=*/8);
 }
+
+#if BUILDFLAG(IS_MAC)
+class WebUILocationBarAppShimBrowserTest : public WebUILocationBarBrowserTest {
+ public:
+  WebUILocationBarAppShimBrowserTest() {
+    app_shim_feature_list_.InitAndEnableFeature(
+        features::kAppShimNotificationAttribution);
+  }
+
+  void SetSystemNotificationPermissionStatus(
+      const webapps::AppId& app_id,
+      mac_notifications::mojom::PermissionStatus status) {
+    AppShimHost* app_shim_host =
+        apps::AppShimManager::Get()->FindOrCreateHostForTesting(
+            browser()->GetProfile(), app_id);
+    ASSERT_TRUE(app_shim_host);
+    app_shim_host->SetNotificationPermissionStatusForTesting(status);
+  }
+
+ private:
+  base::test::ScopedFeatureList app_shim_feature_list_;
+  web_app::OsIntegrationTestOverrideBlockingRegistration faked_os_integration_;
+};
+
+IN_PROC_BROWSER_TEST_F(WebUILocationBarAppShimBrowserTest,
+                       RefreshesContentSettingIconsOnAppShimChanged) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  const GURL app_url = embedded_test_server()->GetURL("/title1.html");
+  const webapps::AppId app_id = web_app::test::InstallDummyWebApp(
+      browser()->GetProfile(), "Test App", app_url);
+  HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
+      ->SetContentSettingDefaultScope(app_url, app_url,
+                                      ContentSettingsType::NOTIFICATIONS,
+                                      CONTENT_SETTING_ALLOW);
+  SetSystemNotificationPermissionStatus(
+      app_id, mac_notifications::mojom::PermissionStatus::kGranted);
+
+  WaitForInitialWebUIToolbar(browser());
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return GetLocationBar()->GetAnchorOrNull(); }));
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), app_url));
+
+  content::WebContents* web_contents =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  content_settings::PageSpecificContentSettings::GetForFrame(
+      web_contents->GetPrimaryMainFrame())
+      ->OnContentAllowed(ContentSettingsType::NOTIFICATIONS);
+
+  WebUIContentSettingImageControl& control =
+      GetWebUIToolbarWebView()
+          ->GetLocationBar()
+          ->content_setting_image_control();
+  ContentSettingImageModel* notification_model =
+      control.GetModel(ContentSettingImageModel::ImageType::kNotifications);
+  ASSERT_TRUE(notification_model);
+  EXPECT_FALSE(notification_model->is_visible());
+
+  // Changes to an unrelated app should not show the notification icon.
+  SetSystemNotificationPermissionStatus(
+      "unrelated-app-id", mac_notifications::mojom::PermissionStatus::kDenied);
+  EXPECT_FALSE(notification_model->is_visible());
+
+  // Denying OS notification permission for the active tab's app should refresh
+  // the WebUI location bar automatically without a manual Update().
+  SetSystemNotificationPermissionStatus(
+      app_id, mac_notifications::mojom::PermissionStatus::kDenied);
+  EXPECT_TRUE(notification_model->is_visible());
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return content::EvalJs(GetWebUIToolbarWebContents(),
+                           kCheckHasContentSettingIconScript)
+        .ExtractBool();
+  }));
+
+  // Open the notification bubble and verify that restoring OS permission both
+  // hides the icon and closes the bubble automatically.
+  {
+    base::RunLoop run_loop;
+    control.ShowContentSettingsBubble(
+        ContentSettingImageModel::ImageType::kNotifications,
+        /*is_pointer_interaction=*/false,
+        base::BindLambdaForTesting(
+            [&](base::expected<std::monostate, mojo_base::mojom::ErrorPtr>
+                    result) {
+              EXPECT_TRUE(result.has_value());
+              run_loop.Quit();
+            }));
+    run_loop.Run();
+  }
+  EXPECT_TRUE(control.IsBubbleShowing());
+
+  SetSystemNotificationPermissionStatus(
+      app_id, mac_notifications::mojom::PermissionStatus::kGranted);
+  EXPECT_FALSE(notification_model->is_visible());
+  EXPECT_TRUE(
+      base::test::RunUntil([&]() { return !control.IsBubbleShowing(); }));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return !content::EvalJs(GetWebUIToolbarWebContents(),
+                            kCheckHasContentSettingIconScript)
+                .ExtractBool();
+  }));
+
+  web_app::test::UninstallWebApp(browser()->GetProfile(), app_id);
+}
+#endif  // BUILDFLAG(IS_MAC)
 
 }  // namespace

@@ -4,16 +4,23 @@
 
 #include "ui/views/win/hwnd_message_handler.h"
 
+#include <shobjidl.h>
 #include <windows.h>
+
+#include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 
 #include "base/functional/callback.h"
 #include "base/location.h"
 #include "base/logging.h"
+#include "base/memory/weak_ptr.h"
 #include "base/process/process_handle.h"
 #include "base/run_loop.h"
 #include "base/task/single_thread_task_runner.h"
@@ -26,11 +33,14 @@
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/win/foreground_helper.h"
 #include "ui/base/win/window_event_target.h"
+#include "ui/display/types/display_constants.h"
 #include "ui/events/event_constants.h"
+#include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/win/hwnd_util.h"
 #include "ui/views/test/widget_test.h"
 #include "ui/views/views_features.h"
+#include "ui/views/win/fullscreen_handler.h"
 #include "ui/views/win/hwnd_message_handler_delegate.h"
 
 namespace views {
@@ -93,7 +103,8 @@ class TestHWNDMessageHandlerDelegate : public HWNDMessageHandlerDelegate {
   bool HandleAppCommand(int command) override { return false; }
   void HandleCancelMode() override {}
   void HandleCaptureLost() override {}
-  void HandleClose() override {}
+  void HandleClose() override { ++close_count_; }
+  int close_count() const { return close_count_; }
   bool HandleCommand(int command) override { return false; }
   void HandleAccelerator(const ui::Accelerator& accelerator) override {
     accelerator_handled_count_++;
@@ -178,6 +189,7 @@ class TestHWNDMessageHandlerDelegate : public HWNDMessageHandlerDelegate {
   ui::Accelerator last_accelerator_;
   int key_event_count_ = 0;
   int gesture_event_count_ = 0;
+  int close_count_ = 0;
   base::OnceClosure mouse_event_callback_;
   base::OnceClosure gesture_event_callback_;
 };
@@ -187,6 +199,36 @@ class ActivatableHWNDMessageHandlerDelegate
  public:
   // TestHWNDMessageHandlerDelegate:
   bool CanActivate() const override { return true; }
+};
+
+class FakeTaskbarList2
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          ITaskbarList2> {
+ public:
+  FakeTaskbarList2() = default;
+
+  void set_mark_fullscreen_callback(base::OnceClosure callback) {
+    mark_fullscreen_callback_ = std::move(callback);
+  }
+
+  // ITaskbarList:
+  IFACEMETHODIMP HrInit() override { return S_OK; }
+  IFACEMETHODIMP AddTab(HWND hwnd) override { return E_NOTIMPL; }
+  IFACEMETHODIMP DeleteTab(HWND hwnd) override { return E_NOTIMPL; }
+  IFACEMETHODIMP ActivateTab(HWND hwnd) override { return E_NOTIMPL; }
+  IFACEMETHODIMP SetActiveAlt(HWND hwnd) override { return E_NOTIMPL; }
+
+  // ITaskbarList2:
+  IFACEMETHODIMP MarkFullscreenWindow(HWND hwnd, BOOL fullscreen) override {
+    if (mark_fullscreen_callback_) {
+      std::move(mark_fullscreen_callback_).Run();
+    }
+    return S_OK;
+  }
+
+ private:
+  base::OnceClosure mark_fullscreen_callback_;
 };
 
 // Brings `hwnd` to the foreground. ::SetForegroundWindow() fails if a window of
@@ -239,14 +281,31 @@ bool IsWindowAbove(HWND above, HWND below) {
   return false;
 }
 
+// Closes the window if still open and schedules deferred destruction via
+// `DestroyHandler()`, matching `DesktopWindowTreeHostWin` teardown.
+struct HWNDMessageHandlerDeleter {
+  void operator()(HWNDMessageHandler* handler) const {
+    handler->CloseNow();
+    handler->DestroyHandler();
+  }
+};
+
+using ScopedHWNDMessageHandler =
+    std::unique_ptr<HWNDMessageHandler, HWNDMessageHandlerDeleter>;
+
+ScopedHWNDMessageHandler CreateTestHandler(HWNDMessageHandlerDelegate* delegate,
+                                           const std::string& debugging_id) {
+  return ScopedHWNDMessageHandler(
+      HWNDMessageHandler::Create(delegate, debugging_id).release());
+}
+
 }  // namespace
 
 using HWNDMessageHandlerTest = test::DesktopWidgetTestInteractive;
 
 TEST_F(HWNDMessageHandlerTest, Init) {
   TestHWNDMessageHandlerDelegate delegate;
-  std::unique_ptr<HWNDMessageHandler> handler(
-      HWNDMessageHandler::Create(&delegate, "test"));
+  ScopedHWNDMessageHandler handler = CreateTestHandler(&delegate, "test");
   ASSERT_TRUE(handler);
   handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ASSERT_TRUE(handler->hwnd());
@@ -254,15 +313,15 @@ TEST_F(HWNDMessageHandlerTest, Init) {
 
 TEST_F(HWNDMessageHandlerTest, GetOwnedWindows) {
   TestHWNDMessageHandlerDelegate parent_delegate;
-  std::unique_ptr<HWNDMessageHandler> parent_handler(
-      HWNDMessageHandler::Create(&parent_delegate, "parent"));
+  ScopedHWNDMessageHandler parent_handler =
+      CreateTestHandler(&parent_delegate, "parent");
   ASSERT_TRUE(parent_handler);
   parent_handler->Init(nullptr, gfx::Rect(0, 0, 200, 200));
   ASSERT_TRUE(parent_handler->hwnd());
 
   TestHWNDMessageHandlerDelegate child_delegate;
-  std::unique_ptr<HWNDMessageHandler> child_handler(
-      HWNDMessageHandler::Create(&child_delegate, "child"));
+  ScopedHWNDMessageHandler child_handler =
+      CreateTestHandler(&child_delegate, "child");
   ASSERT_TRUE(child_handler);
   child_handler->set_window_style(WS_POPUP);
   child_handler->Init(parent_handler->hwnd(), gfx::Rect(0, 0, 100, 100));
@@ -278,31 +337,31 @@ TEST_F(HWNDMessageHandlerTest, GetOwnedWindows) {
 
 TEST_F(HWNDMessageHandlerTest, GetOwnedWindows_Depth3) {
   TestHWNDMessageHandlerDelegate grandparent_delegate;
-  std::unique_ptr<HWNDMessageHandler> grandparent_handler(
-      HWNDMessageHandler::Create(&grandparent_delegate, "grandparent"));
+  ScopedHWNDMessageHandler grandparent_handler =
+      CreateTestHandler(&grandparent_delegate, "grandparent");
   ASSERT_TRUE(grandparent_handler);
   grandparent_handler->Init(nullptr, gfx::Rect(0, 0, 300, 300));
   ASSERT_TRUE(grandparent_handler->hwnd());
 
   TestHWNDMessageHandlerDelegate parent1_delegate;
-  std::unique_ptr<HWNDMessageHandler> parent1_handler(
-      HWNDMessageHandler::Create(&parent1_delegate, "parent1"));
+  ScopedHWNDMessageHandler parent1_handler =
+      CreateTestHandler(&parent1_delegate, "parent1");
   ASSERT_TRUE(parent1_handler);
   parent1_handler->set_window_style(WS_POPUP);
   parent1_handler->Init(grandparent_handler->hwnd(), gfx::Rect(0, 0, 200, 200));
   ASSERT_TRUE(parent1_handler->hwnd());
 
   TestHWNDMessageHandlerDelegate parent2_delegate;
-  std::unique_ptr<HWNDMessageHandler> parent2_handler(
-      HWNDMessageHandler::Create(&parent2_delegate, "parent2"));
+  ScopedHWNDMessageHandler parent2_handler =
+      CreateTestHandler(&parent2_delegate, "parent2");
   ASSERT_TRUE(parent2_handler);
   parent2_handler->set_window_style(WS_POPUP);
   parent2_handler->Init(grandparent_handler->hwnd(), gfx::Rect(0, 0, 50, 50));
   ASSERT_TRUE(parent2_handler->hwnd());
 
   TestHWNDMessageHandlerDelegate child_delegate;
-  std::unique_ptr<HWNDMessageHandler> child_handler(
-      HWNDMessageHandler::Create(&child_delegate, "child"));
+  ScopedHWNDMessageHandler child_handler =
+      CreateTestHandler(&child_delegate, "child");
   ASSERT_TRUE(child_handler);
   child_handler->set_window_style(WS_POPUP);
   child_handler->Init(parent1_handler->hwnd(), gfx::Rect(0, 0, 100, 100));
@@ -324,8 +383,7 @@ TEST_F(HWNDMessageHandlerTest, GetOwnedWindows_Depth3) {
 // (pointer lock is active).
 TEST_F(HWNDMessageHandlerTest, AltKeySuppressedWhenMouseLocked) {
   TestHWNDMessageHandlerDelegate delegate;
-  std::unique_ptr<HWNDMessageHandler> handler(
-      HWNDMessageHandler::Create(&delegate, "test"));
+  ScopedHWNDMessageHandler handler = CreateTestHandler(&delegate, "test");
   ASSERT_TRUE(handler);
   handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ASSERT_TRUE(handler->hwnd());
@@ -357,8 +415,7 @@ TEST_F(HWNDMessageHandlerTest, AltKeySuppressedWhenMouseLocked) {
 // button state to avoid stale state when pointer lock is toggled.
 TEST_F(HWNDMessageHandlerTest, RawInputButtonStateResetOnDisable) {
   TestHWNDMessageHandlerDelegate delegate;
-  std::unique_ptr<HWNDMessageHandler> handler(
-      HWNDMessageHandler::Create(&delegate, "test"));
+  ScopedHWNDMessageHandler handler = CreateTestHandler(&delegate, "test");
   ASSERT_TRUE(handler);
   handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ASSERT_TRUE(handler->hwnd());
@@ -397,8 +454,7 @@ TEST_F(HWNDMessageHandlerTest, UsesNativeSystemMenuControlsCapture) {
   };
 
   MockDelegate delegate;
-  std::unique_ptr<HWNDMessageHandler> handler(
-      HWNDMessageHandler::Create(&delegate, "test"));
+  ScopedHWNDMessageHandler handler = CreateTestHandler(&delegate, "test");
   ASSERT_TRUE(handler);
   handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ASSERT_TRUE(handler->hwnd());
@@ -545,6 +601,170 @@ TEST_F(HWNDMessageHandlerTest, DeferredDestructionInWindowEventTargetGesture) {
   EXPECT_FALSE(weak_handler);
 }
 
+TEST_F(HWNDMessageHandlerTest, DeferredOnClose) {
+  TestHWNDMessageHandlerDelegate delegate;
+  std::unique_ptr<HWNDMessageHandler> handler(
+      HWNDMessageHandler::Create(&delegate, "test"));
+  ASSERT_TRUE(handler);
+  handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+  ASSERT_TRUE(handler->hwnd());
+
+  // Sending WM_CLOSE must not invoke HandleClose() synchronously, and
+  // back-to-back WM_CLOSE messages before the posted task runs must coalesce.
+  ::SendMessage(handler->hwnd(), WM_CLOSE, 0, 0);
+  ::SendMessage(handler->hwnd(), WM_CLOSE, 0, 0);
+  EXPECT_EQ(0, delegate.close_count());
+
+  {
+    base::RunLoop run_loop;
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+  EXPECT_EQ(1, delegate.close_count());
+
+  // After the first HandleCloseAsync() runs (for example, if close was
+  // cancelled), a subsequent WM_CLOSE must still be dispatched asynchronously.
+  ::SendMessage(handler->hwnd(), WM_CLOSE, 0, 0);
+  EXPECT_EQ(1, delegate.close_count());
+
+  {
+    base::RunLoop run_loop;
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+  EXPECT_EQ(2, delegate.close_count());
+
+  handler->CloseNow();
+}
+
+TEST_F(HWNDMessageHandlerTest, DeferredOnCloseAfterDestroyHandler) {
+  TestHWNDMessageHandlerDelegate delegate;
+  HWNDMessageHandler* handler =
+      HWNDMessageHandler::Create(&delegate, "test").release();
+  ASSERT_TRUE(handler);
+  handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+  ASSERT_TRUE(handler->hwnd());
+
+  base::WeakPtr<HWNDMessageHandler> weak_handler = handler->GetWeakPtr();
+  ASSERT_TRUE(weak_handler);
+
+  // Enqueue HandleCloseAsync(), then mark the handler for deferred destruction
+  // before the posted task runs. HandleCloseAsync() must safely no-op.
+  ::SendMessage(handler->hwnd(), WM_CLOSE, 0, 0);
+  handler->DestroyHandler();
+  EXPECT_TRUE(weak_handler);
+  EXPECT_TRUE(weak_handler->delete_pending_);
+
+  EXPECT_TRUE(base::test::RunUntil([&]() { return !weak_handler; }));
+  EXPECT_EQ(0, delegate.close_count());
+  EXPECT_FALSE(weak_handler);
+}
+
+TEST_F(HWNDMessageHandlerTest, DeferredDestructionDuringSetFullscreen) {
+  TestHWNDMessageHandlerDelegate delegate;
+  HWNDMessageHandler* handler =
+      HWNDMessageHandler::Create(&delegate, "test").release();
+  ASSERT_TRUE(handler);
+  handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+  ASSERT_TRUE(handler->hwnd());
+
+  base::WeakPtr<HWNDMessageHandler> weak_handler = handler->GetWeakPtr();
+  ASSERT_TRUE(weak_handler);
+
+  bool mark_fullscreen_called = false;
+  auto fake_taskbar_list = Microsoft::WRL::Make<FakeTaskbarList2>();
+  fake_taskbar_list->set_mark_fullscreen_callback(
+      base::BindLambdaForTesting([&]() {
+        mark_fullscreen_called = true;
+        handler->CloseNow();
+        handler->DestroyHandler();
+        // Pump posted tasks as a native modal loop during MarkFullscreenWindow
+        // can, causing DeleteIfStackUnwound() to delete `handler` while
+        // SetFullscreen() is still on the stack.
+        base::RunLoop run_loop(base::RunLoop::Type::kNestableTasksAllowed);
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, run_loop.QuitClosure());
+        run_loop.Run();
+        EXPECT_FALSE(weak_handler);
+      }));
+  handler->fullscreen_handler()->set_task_bar_list_for_testing(
+      fake_taskbar_list);
+
+  handler->SetFullscreen(true, display::kInvalidDisplayId);
+  EXPECT_TRUE(mark_fullscreen_called);
+  EXPECT_FALSE(weak_handler);
+}
+
+TEST_F(HWNDMessageHandlerTest, DeferredDestructionDuringShowFullscreen) {
+  TestHWNDMessageHandlerDelegate delegate;
+  HWNDMessageHandler* handler =
+      HWNDMessageHandler::Create(&delegate, "test").release();
+  ASSERT_TRUE(handler);
+  handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+  ASSERT_TRUE(handler->hwnd());
+
+  base::WeakPtr<HWNDMessageHandler> weak_handler = handler->GetWeakPtr();
+  ASSERT_TRUE(weak_handler);
+
+  bool mark_fullscreen_called = false;
+  auto fake_taskbar_list = Microsoft::WRL::Make<FakeTaskbarList2>();
+  fake_taskbar_list->set_mark_fullscreen_callback(
+      base::BindLambdaForTesting([&]() {
+        mark_fullscreen_called = true;
+        handler->CloseNow();
+        handler->DestroyHandler();
+        base::RunLoop run_loop(base::RunLoop::Type::kNestableTasksAllowed);
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, run_loop.QuitClosure());
+        run_loop.Run();
+        EXPECT_FALSE(weak_handler);
+      }));
+  handler->fullscreen_handler()->set_task_bar_list_for_testing(
+      fake_taskbar_list);
+
+  handler->Show(ui::mojom::WindowShowState::kFullscreen, gfx::Rect());
+  EXPECT_TRUE(mark_fullscreen_called);
+  EXPECT_FALSE(weak_handler);
+}
+
+TEST_F(HWNDMessageHandlerTest,
+       DeferredDestructionDuringMaximizeFromFullscreen) {
+  TestHWNDMessageHandlerDelegate delegate;
+  HWNDMessageHandler* handler =
+      HWNDMessageHandler::Create(&delegate, "test").release();
+  ASSERT_TRUE(handler);
+  handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+  ASSERT_TRUE(handler->hwnd());
+
+  base::WeakPtr<HWNDMessageHandler> weak_handler = handler->GetWeakPtr();
+  ASSERT_TRUE(weak_handler);
+
+  auto fake_taskbar_list = Microsoft::WRL::Make<FakeTaskbarList2>();
+  handler->fullscreen_handler()->set_task_bar_list_for_testing(
+      fake_taskbar_list);
+  handler->SetFullscreen(true, display::kInvalidDisplayId);
+  ASSERT_TRUE(handler->IsFullscreen());
+
+  bool mark_fullscreen_called = false;
+  fake_taskbar_list->set_mark_fullscreen_callback(
+      base::BindLambdaForTesting([&]() {
+        mark_fullscreen_called = true;
+        handler->CloseNow();
+        handler->DestroyHandler();
+        base::RunLoop run_loop(base::RunLoop::Type::kNestableTasksAllowed);
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, run_loop.QuitClosure());
+        run_loop.Run();
+        EXPECT_FALSE(weak_handler);
+      }));
+
+  handler->Maximize();
+  EXPECT_TRUE(mark_fullscreen_called);
+  EXPECT_FALSE(weak_handler);
+}
+
 class HWNDMessageHandlerSkipRedundantWindowActivationTest
     : public HWNDMessageHandlerTest,
       public testing::WithParamInterface<bool> {
@@ -572,14 +792,12 @@ INSTANTIATE_TEST_SUITE_P(,
 TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
        ActivateOwnedWindowRaisesOwner) {
   ActivatableHWNDMessageHandlerDelegate owner_delegate;
-  std::unique_ptr<HWNDMessageHandler> owner(
-      HWNDMessageHandler::Create(&owner_delegate, "owner"));
+  ScopedHWNDMessageHandler owner = CreateTestHandler(&owner_delegate, "owner");
   owner->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   owner->Show(ui::mojom::WindowShowState::kNormal, gfx::Rect());
 
   ActivatableHWNDMessageHandlerDelegate owned_delegate;
-  std::unique_ptr<HWNDMessageHandler> owned(
-      HWNDMessageHandler::Create(&owned_delegate, "owned"));
+  ScopedHWNDMessageHandler owned = CreateTestHandler(&owned_delegate, "owned");
   owned->set_window_style(WS_POPUP);
   owned->Init(owner->hwnd(), gfx::Rect(0, 0, 50, 50));
   owned->Show(ui::mojom::WindowShowState::kNormal, gfx::Rect());
@@ -589,8 +807,7 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
 
   // Insert an unrelated window between the owned window and its owner.
   ActivatableHWNDMessageHandlerDelegate other_delegate;
-  std::unique_ptr<HWNDMessageHandler> other(
-      HWNDMessageHandler::Create(&other_delegate, "other"));
+  ScopedHWNDMessageHandler other = CreateTestHandler(&other_delegate, "other");
   other->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ::ShowWindow(other->hwnd(), SW_SHOWNOACTIVATE);
   ::SetWindowPos(other->hwnd(), owned->hwnd(), 0, 0, 0, 0,
@@ -640,8 +857,7 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
 
   // Create and show `handler` as the active foreground window.
   WindowPosChangingCountingDelegate delegate;
-  std::unique_ptr<HWNDMessageHandler> handler(
-      HWNDMessageHandler::Create(&delegate, "test"));
+  ScopedHWNDMessageHandler handler = CreateTestHandler(&delegate, "test");
   ASSERT_TRUE(handler);
   handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ASSERT_TRUE(handler->hwnd());
@@ -661,8 +877,8 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
 
   // Create and activate `other_handler` in the foreground.
   ActivatableHWNDMessageHandlerDelegate other_delegate;
-  std::unique_ptr<HWNDMessageHandler> other_handler(
-      HWNDMessageHandler::Create(&other_delegate, "other"));
+  ScopedHWNDMessageHandler other_handler =
+      CreateTestHandler(&other_delegate, "other");
   ASSERT_TRUE(other_handler);
   other_handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   other_handler->Show(ui::mojom::WindowShowState::kNormal, gfx::Rect());
@@ -681,8 +897,8 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
 
   // Raise `inactive_handler` above `handler` without taking activation.
   ActivatableHWNDMessageHandlerDelegate inactive_delegate;
-  std::unique_ptr<HWNDMessageHandler> inactive_handler(
-      HWNDMessageHandler::Create(&inactive_delegate, "inactive"));
+  ScopedHWNDMessageHandler inactive_handler =
+      CreateTestHandler(&inactive_delegate, "inactive");
   ASSERT_TRUE(inactive_handler);
   inactive_handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
   ::ShowWindow(inactive_handler->hwnd(), SW_SHOWNOACTIVATE);
@@ -702,8 +918,8 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
 
   // Show a popup owned by `handler` above it without taking activation.
   TestHWNDMessageHandlerDelegate owned_delegate;
-  std::unique_ptr<HWNDMessageHandler> owned_handler(
-      HWNDMessageHandler::Create(&owned_delegate, "owned"));
+  ScopedHWNDMessageHandler owned_handler =
+      CreateTestHandler(&owned_delegate, "owned");
   ASSERT_TRUE(owned_handler);
   owned_handler->set_window_style(WS_POPUP);
   owned_handler->Init(handler->hwnd(), gfx::Rect(0, 0, 50, 50));
@@ -729,6 +945,62 @@ TEST_P(HWNDMessageHandlerSkipRedundantWindowActivationTest,
   EXPECT_TRUE(handler->IsActive());
 
   handler->CloseNow();
+}
+
+TEST_F(HWNDMessageHandlerTest, SeedsInitialDwmFrameInsets) {
+  class FramedDelegate : public TestHWNDMessageHandlerDelegate {
+   public:
+    bool HasFrame() const override { return true; }
+    bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override {
+      *insets = dwm_insets;
+      return true;
+    }
+    gfx::Insets dwm_insets;
+  };
+  auto init = [](HWNDMessageHandlerDelegate* delegate,
+                 bool translucent = false) {
+    ScopedHWNDMessageHandler handler = CreateTestHandler(delegate, "test");
+    handler->set_is_translucent(translucent);
+    handler->Init(nullptr, gfx::Rect(0, 0, 100, 100));
+    return handler;
+  };
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled ? "Enabled" : "Disabled");
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitWithFeatureState(
+        features::kSkipRedundantInitialDwmFrameExtension, enabled);
+
+    // Framed non-translucent windows requesting empty insets during Init()
+    // (matching BrowserDesktopWindowTreeHostWin) skip the initial DWM call when
+    // enabled, while still applying subsequent non-empty updates.
+    FramedDelegate framed_delegate;
+    ScopedHWNDMessageHandler framed = init(&framed_delegate);
+    const size_t expected_initial_calls = enabled ? 0u : 1u;
+    EXPECT_EQ(framed->dwm_extend_frame_call_count_for_testing(),
+              expected_initial_calls);
+    EXPECT_EQ(framed->last_dwm_frame_insets_for_testing(), gfx::Insets());
+    framed->SendFrameChanged();
+    EXPECT_EQ(framed->dwm_extend_frame_call_count_for_testing(),
+              expected_initial_calls);
+    framed_delegate.dwm_insets = gfx::Insets::TLBR(10, 0, 0, 0);
+    framed->SendFrameChanged();
+    EXPECT_EQ(framed->dwm_extend_frame_call_count_for_testing(),
+              expected_initial_calls + 1u);
+    EXPECT_EQ(framed->last_dwm_frame_insets_for_testing(),
+              framed_delegate.dwm_insets);
+    framed->CloseNow();
+
+    // Frameless and translucent windows retain their existing DWM calls.
+    TestHWNDMessageHandlerDelegate delegate;
+    for (bool translucent : {true, false}) {
+      ScopedHWNDMessageHandler handler = init(&delegate, translucent);
+      EXPECT_EQ(handler->dwm_extend_frame_call_count_for_testing(), 1u);
+      EXPECT_EQ(handler->last_dwm_frame_insets_for_testing(),
+                translucent ? std::nullopt
+                            : std::optional(gfx::Insets::TLBR(1, 0, 0, 0)));
+      handler->CloseNow();
+    }
+  }
 }
 
 }  // namespace views

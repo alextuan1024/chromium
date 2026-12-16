@@ -4,6 +4,7 @@
 
 #include "third_party/blink/renderer/core/ad_tracker/overlay_interstitial_ad_detector.h"
 
+#include "third_party/blink/public/common/dom/dom_node_id.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
@@ -68,8 +69,7 @@ bool IsOverlayCandidate(Element* element) {
 // Returns whether an overlay ad appearing now qualifies as a prestitial ad:
 // it's within `kPrestitialWindow` of the first contentful paint, the page
 // hasn't been hidden since navigation, and the user hasn't interacted with the
-// page yet, i.e. there's no sticky user activation and the user hasn't
-// scrolled.
+// page yet, i.e. there's no sticky user activation.
 bool IsPrestitialAd(LocalFrame* outermost_main_frame) {
   Document* document = outermost_main_frame->GetDocument();
 
@@ -83,18 +83,12 @@ bool IsPrestitialAd(LocalFrame* outermost_main_frame) {
 
   // Rendering is throttled while the page is hidden, so the paint timings of a
   // page that has been hidden no longer reflect what the user saw.
-  InteractiveDetector* interactive_detector =
-      InteractiveDetector::From(*document);
-  if (interactive_detector->PageWasBackgroundedSinceEvent(
+  if (InteractiveDetector::From(*document)->PageWasBackgroundedSinceEvent(
           document->Loader()->GetTiming().NavigationStart())) {
     return false;
   }
 
-  if (outermost_main_frame->HasStickyUserActivation()) {
-    return false;
-  }
-
-  return !interactive_detector->GetFirstScrollTimestamp().has_value();
+  return !outermost_main_frame->HasStickyUserActivation();
 }
 
 }  // namespace
@@ -145,7 +139,7 @@ void OverlayInterstitialAdDetector::MaybeFireDetection(
     // into believing that an element appeared and was dismissed, but what
     // could have happened is that the element no longer covers the center,
     // but still exists (e.g. a sticky ad at the top).
-    candidate_id_ = kInvalidDOMNodeId;
+    candidate_id_ = DOMNodeIdType();
 
     // Also mark the element now at the viewport center unqualified. We don't
     // want to consider an overlay as a popup if it wasn't counted before and
@@ -179,7 +173,7 @@ void OverlayInterstitialAdDetector::MaybeFireDetection(
     return;
   }
 
-  DOMNodeId element_id = element->GetDomNodeId();
+  const DOMNodeIdType element_id(element->GetDomNodeId());
 
   if (viewport_size_changed_) {
     viewport_size_changed_ = false;
@@ -190,7 +184,7 @@ void OverlayInterstitialAdDetector::MaybeFireDetection(
   bool is_new_element = (element_id != candidate_id_);
 
   // The popup candidate has just been dismissed.
-  if (is_new_element && candidate_id_ != kInvalidDOMNodeId) {
+  if (is_new_element && candidate_id_) {
     // If the main frame scrolling position hasn't changed since the candidate's
     // appearance, we consider it to be a overlay interstitial; otherwise, we
     // skip that candidate because it could be a parallax/scroller ad.
@@ -199,7 +193,7 @@ void OverlayInterstitialAdDetector::MaybeFireDetection(
       OnPopupDetected(
           outermost_main_frame, candidate_is_ad_, candidate_is_prestitial_,
           candidate_is_ad_
-              ? DynamicTo<Element>(DOMNodeIds::NodeForId(candidate_id_))
+              ? DynamicTo<Element>(DOMNodeIds::NodeForId(candidate_id_.value()))
               : nullptr);
     }
 
@@ -208,7 +202,7 @@ void OverlayInterstitialAdDetector::MaybeFireDetection(
     }
 
     last_unqualified_element_id_ = candidate_id_;
-    candidate_id_ = kInvalidDOMNodeId;
+    candidate_id_ = DOMNodeIdType();
     candidate_is_ad_ = false;
     candidate_is_prestitial_ = false;
   }

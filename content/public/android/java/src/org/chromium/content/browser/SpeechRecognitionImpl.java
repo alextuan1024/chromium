@@ -107,6 +107,22 @@ public class SpeechRecognitionImpl {
     // EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS.
     private static final int SINGLE_UTTERANCE_COMPLETE_SILENCE_LENGTH_MS = 5000;
 
+    // Acoustic SNR metering constants for in-process 16-bit PCM capture:
+    // When RecognizerIntent.EXTRA_AUDIO_SOURCE is supplied, Android's on-device RecognitionService
+    // reports speech-detection likelihood rather than acoustic RMS via
+    // RecognitionListener.onRmsChanged(), saturating near max volume even on soft speech. Compute
+    // true acoustic SNR (20 * log10(rms / noiseFloor), mapping [0 dB, 36 dB] onto the [-2.0, 10.0]
+    // meter scale with 0.0 representing the ambient noise floor) directly from the 20 ms PCM chunks
+    // read on the audio thread.
+    private static final float MIN_PCM_NOISE_RMS = 32.0f;
+    private static final float MAX_INITIAL_PCM_NOISE_RMS = 1500.0f;
+    private static final float PCM_NOISE_DECREASE_SMOOTHING = 0.05f;
+    private static final float PCM_NOISE_INCREASE_SMOOTHING = 0.001f;
+    private static final float PCM_MAX_SNR_DB = 36.0f;
+    private static final float METER_MIN_DB = -2.0f;
+    private static final float METER_MAX_DB = 10.0f;
+    private static final float PCM_RMS_CHANGE_EPSILON_DB = 0.2f;
+
     /**
      * Seam over {@link AudioRecord} so Robolectric unit tests can inject fake 16-bit mono 16 kHz
      * PCM bytes without real microphone hardware. Only used on the audio thread.
@@ -174,18 +190,24 @@ public class SpeechRecognitionImpl {
     private static final class AudioPipeSession {
         private final ParcelFileDescriptor mReadFd;
         private final ParcelFileDescriptor mWriteFd;
+        private final boolean mAudioLevelsEnabled;
         private final AtomicBoolean mReadFdClosed = new AtomicBoolean();
+        private final AtomicBoolean mForwardLevels = new AtomicBoolean();
         private final AtomicBoolean mClosed = new AtomicBoolean();
 
-        private AudioPipeSession(ParcelFileDescriptor readFd, ParcelFileDescriptor writeFd) {
+        private AudioPipeSession(
+                ParcelFileDescriptor readFd,
+                ParcelFileDescriptor writeFd,
+                boolean audioLevelsEnabled) {
             mReadFd = readFd;
             mWriteFd = writeFd;
+            mAudioLevelsEnabled = audioLevelsEnabled;
         }
 
-        static @Nullable AudioPipeSession create() {
+        static @Nullable AudioPipeSession create(boolean audioLevelsEnabled) {
             try {
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-                return new AudioPipeSession(pipe[0], pipe[1]);
+                return new AudioPipeSession(pipe[0], pipe[1], audioLevelsEnabled);
             } catch (IOException e) {
                 Log.w(TAG, "Failed to create speech audio pipe", e);
                 return null;
@@ -196,18 +218,25 @@ public class SpeechRecognitionImpl {
             return mReadFd;
         }
 
+        void enableLevelForwarding() {
+            if (mAudioLevelsEnabled) {
+                mForwardLevels.set(true);
+            }
+        }
+
         /**
          * Starts the audio thread, which opens a {@link PcmAudioInput} from {@code factory},
          * reports whether it opened to {@code onOpened} via {@code uiThreadExecutor}, and then
-         * streams PCM into the pipe until the session closes or the pipe breaks.
+         * streams PCM into the pipe while reporting acoustic SNR levels to {@code onRmsChanged}.
          */
         void start(
                 PcmAudioInputFactory factory,
                 Executor uiThreadExecutor,
-                Callback<Boolean> onOpened) {
+                Callback<Boolean> onOpened,
+                Callback<Float> onRmsChanged) {
             Thread audioThread =
                     new Thread(
-                            () -> runAudioThread(factory, uiThreadExecutor, onOpened),
+                            () -> runAudioThread(factory, uiThreadExecutor, onOpened, onRmsChanged),
                             "SpeechRecognitionAudio");
             audioThread.setDaemon(true);
             audioThread.start();
@@ -216,7 +245,8 @@ public class SpeechRecognitionImpl {
         private void runAudioThread(
                 PcmAudioInputFactory factory,
                 Executor uiThreadExecutor,
-                Callback<Boolean> onOpened) {
+                Callback<Boolean> onOpened,
+                Callback<Float> onRmsChanged) {
             try (OutputStream writeStream =
                     new ParcelFileDescriptor.AutoCloseOutputStream(mWriteFd)) {
                 PcmAudioInput audioInput = factory.open();
@@ -226,9 +256,52 @@ public class SpeechRecognitionImpl {
 
                 try {
                     byte[] buffer = new byte[AUDIO_READ_BUFFER_BYTES];
+                    float noiseRms = -1.0f;
+                    float lastReportedDb = Float.NaN;
+                    int chunksSinceLastReport = 0;
                     while (!mClosed.get()) {
                         int bytesRead = audioInput.read(buffer, 0, buffer.length);
                         if (bytesRead <= 0) break;
+                        if (mAudioLevelsEnabled && bytesRead >= 2) {
+                            float rms = calculatePcmRms(buffer, 0, bytesRead);
+                            if (noiseRms < 0.0f) {
+                                noiseRms =
+                                        Math.max(
+                                                MIN_PCM_NOISE_RMS,
+                                                Math.min(rms, MAX_INITIAL_PCM_NOISE_RMS));
+                            } else if (rms <= noiseRms) {
+                                noiseRms += (rms - noiseRms) * PCM_NOISE_DECREASE_SMOOTHING;
+                            } else {
+                                noiseRms += (rms - noiseRms) * PCM_NOISE_INCREASE_SMOOTHING;
+                            }
+                            noiseRms = Math.max(noiseRms, MIN_PCM_NOISE_RMS);
+
+                            if (mForwardLevels.get() && !mClosed.get()) {
+                                float snrDb =
+                                        rms > 0.0f
+                                                ? (float) (20.0 * Math.log10(rms / noiseRms))
+                                                : -60.0f;
+                                float meterDb =
+                                        Math.max(
+                                                METER_MIN_DB,
+                                                Math.min(
+                                                        METER_MAX_DB,
+                                                        snrDb * (METER_MAX_DB / PCM_MAX_SNR_DB)));
+                                chunksSinceLastReport++;
+                                boolean silenceTransition =
+                                        (meterDb <= 0.0f && lastReportedDb > 0.0f)
+                                                || (meterDb > 0.0f && lastReportedDb <= 0.0f);
+                                if (Float.isNaN(lastReportedDb)
+                                        || silenceTransition
+                                        || (chunksSinceLastReport >= 2
+                                                && Math.abs(meterDb - lastReportedDb)
+                                                        >= PCM_RMS_CHANGE_EPSILON_DB)) {
+                                    lastReportedDb = meterDb;
+                                    chunksSinceLastReport = 0;
+                                    uiThreadExecutor.execute(onRmsChanged.bind(meterDb));
+                                }
+                            }
+                        }
                         writeStream.write(buffer, 0, bytesRead);
                     }
                 } finally {
@@ -254,6 +327,7 @@ public class SpeechRecognitionImpl {
          * end.
          */
         void close() {
+            mForwardLevels.set(false);
             mClosed.set(true);
             closeReadFd();
         }
@@ -406,6 +480,7 @@ public class SpeechRecognitionImpl {
                 // EXTRA_AUDIO_SOURCE over Binder. Release Chrome's local read descriptor so pipe
                 // writes fail fast with EPIPE if the remote recognizer closes its end early.
                 mAudioPipeSession.closeReadFd();
+                mAudioPipeSession.enableLevelForwarding();
             }
             mState = STATE_AWAITING_SPEECH;
             SpeechRecognitionImplJni.get().onAudioStart(mNativeSpeechRecognizerImplAndroid);
@@ -437,7 +512,18 @@ public class SpeechRecognitionImpl {
         }
 
         @Override
-        public void onRmsChanged(float rms) {}
+        public void onRmsChanged(float rms) {
+            // When streaming in-process PCM via EXTRA_AUDIO_SOURCE, AudioPipeSession reports true
+            // acoustic SNR levels directly; ignore the recognition service's speech-likelihood
+            // callbacks, which saturate near max even on soft speech.
+            if (mUsingExternalAudioSource) return;
+            if (mNativeSpeechRecognizerImplAndroid == null) return;
+            if (mState != STATE_AWAITING_SPEECH && mState != STATE_CAPTURING_SPEECH) return;
+            if (!Float.isFinite(rms)) return;
+            if (!ContentFeatureList.sAndroidSpeechRecognitionAudioLevels.isEnabled()) return;
+
+            SpeechRecognitionImplJni.get().onRmsChanged(mNativeSpeechRecognizerImplAndroid, rms);
+        }
 
         private boolean handleResults(Bundle bundle, boolean provisional) {
             if (mNativeSpeechRecognizerImplAndroid == null) return false;
@@ -547,6 +633,23 @@ public class SpeechRecognitionImpl {
             if (score > 0.0f) hasPositiveScore = true;
         }
         return hasPositiveScore;
+    }
+
+    @VisibleForTesting
+    static float calculatePcmRms(byte[] buffer, int offset, int byteCount) {
+        int sampleCount = byteCount / 2;
+        if (sampleCount <= 0) return 0.0f;
+        long sum = 0;
+        long sumSquares = 0;
+        int end = offset + sampleCount * 2;
+        for (int i = offset; i < end; i += 2) {
+            short sample = (short) ((buffer[i + 1] << 8) | (buffer[i] & 0xFF));
+            sum += sample;
+            sumSquares += (long) sample * sample;
+        }
+        double mean = (double) sum / sampleCount;
+        double variance = Math.max(0.0, ((double) sumSquares / sampleCount) - (mean * mean));
+        return (float) Math.sqrt(variance);
     }
 
     private static boolean hasRecordAudioPermission() {
@@ -746,13 +849,16 @@ public class SpeechRecognitionImpl {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && ContentFeatureList.isAndroidSpeechRecognitionInProcessAudioEnabled()
                 && hasRecordAudioPermission()) {
-            AudioPipeSession session = AudioPipeSession.create();
+            AudioPipeSession session =
+                    AudioPipeSession.create(
+                            ContentFeatureList.sAndroidSpeechRecognitionAudioLevels.isEnabled());
             if (session != null) {
                 mAudioPipeSession = session;
                 session.start(
                         mPcmAudioInputFactory,
                         mUiThreadExecutor,
-                        opened -> onAudioSourceOpened(session, opened));
+                        opened -> onAudioSourceOpened(session, opened),
+                        rmsDb -> onPcmRmsChanged(session, rmsDb));
                 return;
             }
         }
@@ -789,6 +895,16 @@ public class SpeechRecognitionImpl {
                     RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS);
         }
         startListening();
+    }
+
+    private void onPcmRmsChanged(AudioPipeSession session, float rmsDb) {
+        if (session != mAudioPipeSession || !mUsingExternalAudioSource) return;
+        if (mNativeSpeechRecognizerImplAndroid == null) return;
+        if (mState != STATE_AWAITING_SPEECH && mState != STATE_CAPTURING_SPEECH) return;
+        if (!Float.isFinite(rmsDb)) return;
+        if (!ContentFeatureList.sAndroidSpeechRecognitionAudioLevels.isEnabled()) return;
+
+        SpeechRecognitionImplJni.get().onRmsChanged(mNativeSpeechRecognizerImplAndroid, rmsDb);
     }
 
     private void startListening() {
@@ -887,5 +1003,7 @@ public class SpeechRecognitionImpl {
         void onRecognitionError(JniPtr<NativeUiPeer> self, int error);
 
         void onRecognitionEnd(JniPtr<NativeUiPeer> self);
+
+        void onRmsChanged(JniPtr<NativeUiPeer> self, float rms);
     }
 }

@@ -97,6 +97,9 @@ ContextualSearchAttachmentButtonTypeFromFuseboxButtonType(
     case FuseboxAttachmentButtonType::kRecentTab:
       return contextual_search::ContextualSearchAttachmentButtonType::
           kRecentTab;
+    case FuseboxAttachmentButtonType::kContextualAskShortcut:
+    case FuseboxAttachmentButtonType::kContextualSuggestion:
+      NOTREACHED();
   }
 }
 
@@ -148,6 +151,8 @@ std::string GetStringForEntrypoint(ComposeboxEntrypoint entrypoint) {
       return ".NTPPlusButton";
     case ComposeboxEntrypoint::kCobrowse:
       return ".Cobrowse";
+    case ComposeboxEntrypoint::kVoiceSearch:
+      return ".VoiceSearch";
     case ComposeboxEntrypoint::kOther:
       return ".Other";
   }
@@ -368,7 +373,6 @@ std::string GetStringForPickerAttachmentType(
 
 - (void)recordAttachmentsMenuOpenedWithVisibleButtons:
     (std::vector<FuseboxAttachmentButtonType>)visibleButtons {
-  [self recordAttachmentsMenuShown:YES];
   for (FuseboxAttachmentButtonType buttonType : visibleButtons) {
     [self recordAttachmentButtonShown:buttonType];
   }

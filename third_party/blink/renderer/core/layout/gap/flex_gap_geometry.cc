@@ -7,6 +7,10 @@
 #include <algorithm>
 
 #include "base/memory/values_equivalent.h"
+#include "third_party/blink/renderer/core/layout/block_break_token.h"
+#include "third_party/blink/renderer/core/layout/flex/flex_break_token_data.h"
+#include "third_party/blink/renderer/core/layout/fragmentation_utils.h"
+#include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
 
 namespace blink {
 
@@ -15,6 +19,50 @@ bool FlexGapGeometry::HasEqualSubclassFields(const GapGeometry& other) const {
   return cross_gap_sizes_ == other_flex.cross_gap_sizes_ &&
          base::ValuesEquivalent(stored_cross_gap_decoration_values_,
                                 other_flex.stored_cross_gap_decoration_values_);
+}
+
+std::optional<wtf_size_t> FlexGapGeometry::StitchedRowGapCount(
+    const PhysicalBoxFragment& box_fragment) const {
+  return To<FlexBreakTokenData>(GetFirstFragmentBreakTokenData(box_fragment))
+      .GetTotalRowGapCount();
+}
+
+wtf_size_t FlexGapGeometry::StitchedRowGapIndex(
+    const PhysicalBoxFragment& box_fragment,
+    wtf_size_t paint_order_gap_index,
+    std::optional<wtf_size_t> cross_gap_owner_index) const {
+  // Row flex has one row-gap sequence per fragment. Column flex has a separate
+  // cross-gap sequence per flex line, and every fragmented column-flex fragment
+  // populates `main_gaps_` for all flex lines so `cross_gap_owner_index`
+  // indexes both `main_gaps_` and `gap_data_for_rows`.
+  if (cross_gap_owner_index) {
+    CHECK(IsMainDirection(kForColumns));
+    const GapIndexRange owner_range =
+        CrossGapRangeForOwner(*cross_gap_owner_index);
+    CHECK_GE(paint_order_gap_index, owner_range.start);
+    paint_order_gap_index -= owner_range.start;
+    CHECK_LT(paint_order_gap_index, owner_range.count);
+  }
+
+  if (const auto* outgoing_break_token = box_fragment.GetBreakToken()) {
+    return To<FlexBreakTokenData>(outgoing_break_token->TokenData())
+               ->GetFirstUnprocessedRowGapIndex(cross_gap_owner_index) +
+           paint_order_gap_index;
+  }
+
+  // The last fragment's starting index follows the previous fragment's gaps.
+  const auto* previous_break_token = FindPreviousBreakToken(box_fragment);
+  CHECK(previous_break_token);
+  const Vector<FlexRowGapBreakTokenData>& row_gap_break_token_data =
+      To<FlexBreakTokenData>(previous_break_token->TokenData())
+          ->gap_data.gap_data_for_rows;
+  const wtf_size_t line = cross_gap_owner_index.value_or(0u);
+  if (line < row_gap_break_token_data.size()) {
+    return row_gap_break_token_data[line].NextRowGapIndex() +
+           paint_order_gap_index;
+  }
+
+  return paint_order_gap_index;
 }
 
 std::optional<LayoutUnit> FlexGapGeometry::MaxCrossGapSize() const {

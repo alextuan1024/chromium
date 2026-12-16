@@ -28,6 +28,7 @@
 #include "base/command_line.h"
 #include "base/containers/fixed_flat_set.h"
 #include "base/functional/bind.h"
+#include "base/i18n/language_tag.h"
 #include "base/logging.h"
 #include "base/notreached.h"
 #include "base/system/sys_info.h"
@@ -199,8 +200,6 @@ constexpr char kOobeCustomVarsCssJs[] =
     "components/oobe_vars/oobe_custom_vars.css.js";
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-constexpr char kLogo24PX1XSvgPath[] = "logo_24px-1x.svg";
-constexpr char kLogo24PX2XSvgPath[] = "logo_24px-2x.svg";
 constexpr char kSyncConsentIcons[] = "sync-consent-icons.html";
 constexpr char kSyncConsentIconsJs[] = "sync-consent-icons.m.js";
 constexpr char kWelcomeBackdrop[] = "internal_assets/welcome_backdrop.svg";
@@ -208,11 +207,6 @@ constexpr char kWelcomeBackdrop[] = "internal_assets/welcome_backdrop.svg";
 
 // Adds various product logo resources.
 void AddProductLogoResources(content::WebUIDataSource* source) {
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-  source->AddResourcePath(kLogo24PX1XSvgPath, IDR_PRODUCT_LOGO_24PX_1X);
-  source->AddResourcePath(kLogo24PX2XSvgPath, IDR_PRODUCT_LOGO_24PX_2X);
-#endif
-
   // Required in encryption migration screen.
   source->AddResourcePath(kProductLogoPath, IDR_PRODUCT_LOGO_64);
 }
@@ -848,10 +842,10 @@ base::DictValue OobeUI::GetLocalizedStrings() {
     handler->GetLocalizedStrings(&localized_strings);
   }
 
-  std::string_view app_locale =
-      application_locale_storage_->GetTag().tag_string();
-  webui::SetLoadTimeDataDefaults(std::string(app_locale), &localized_strings);
-  localized_strings.Set("app_locale", app_locale);
+  const base::i18n::LanguageTag app_locale =
+      application_locale_storage_->GetTag();
+  webui::SetLoadTimeDataDefaults(app_locale, &localized_strings);
+  localized_strings.Set("app_locale", app_locale.tag_string());
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
   localized_strings.Set("buildType", "chrome");

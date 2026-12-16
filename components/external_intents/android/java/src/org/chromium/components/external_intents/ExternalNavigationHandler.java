@@ -51,17 +51,11 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.external_intents.ExternalNavigationParams.AsyncActionTakenParams;
-import org.chromium.components.messages.DismissReason;
-import org.chromium.components.messages.MessageBannerProperties;
-import org.chromium.components.messages.MessageDispatcher;
-import org.chromium.components.messages.MessageDispatcherProvider;
-import org.chromium.components.messages.MessageIdentifier;
-import org.chromium.components.messages.MessageScopeType;
-import org.chromium.components.messages.PrimaryActionClickBehavior;
 import org.chromium.components.url_formatter.SchemeDisplay;
 import org.chromium.components.url_formatter.UrlFormatter;
 import org.chromium.components.webapk.lib.client.ChromeWebApkHostSignature;
 import org.chromium.components.webapk.lib.client.WebApkValidator;
+import org.chromium.components.webapk.lib.common.WebApkConstants;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.common.ContentUrlConstants;
 import org.chromium.ui.UiUtils;
@@ -227,6 +221,8 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
      * dismissal due to user action or navigation events.
      */
     abstract class InterstitialDialogDelegate implements ModalDialogProperties.Controller {
+        private final ModalDialogManager mModalDialogManager =
+                assumeNonNull(ExternalNavigationHandler.this.mModalDialogManager);
         protected final Context mContext;
         protected final long mNavigationId;
         protected final Intent mIntent;
@@ -715,7 +711,7 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
 
     public static boolean sAllowIntentsToSelfForTesting;
     private final ExternalNavigationDelegate mDelegate;
-    private final ModalDialogManager mModalDialogManager;
+    private final @Nullable ModalDialogManager mModalDialogManager;
     @VisibleForTesting protected @Nullable IncognitoDialogDelegate mIncognitoDialogDelegate;
 
     @VisibleForTesting
@@ -729,7 +725,7 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
     public ExternalNavigationHandler(ExternalNavigationDelegate delegate) {
         mDelegate = delegate;
         WindowAndroid windowAndroid = assumeNonNull(mDelegate.getWindowAndroid());
-        mModalDialogManager = assumeNonNull(windowAndroid.getModalDialogManager());
+        mModalDialogManager = windowAndroid.getModalDialogManager();
         mDelegate.setExternalNavigationHelper(this);
     }
 
@@ -1914,11 +1910,7 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
         // Don't allow external fallback URLs by default.
         canLaunchExternalFallbackResult.set(false);
 
-        if (ExternalIntentFilter.shouldBlockOrSanitize(targetIntent)) {
-            if (debug()) Log.i(TAG, "Blocked by ExternalIntentFilter.");
-            isHiddenCrossFrameRenavigation(params);
-            return OverrideUrlLoadingResult.forNoOverride();
-        }
+        ServerControlledIntentFilter.stripBlockedExtras(targetIntent);
 
         sanitizeQueryIntentActivitiesIntent(targetIntent);
 
@@ -2044,8 +2036,10 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
                         params, resolvingInfos, isExternalProtocol, shouldReturnAsResult);
 
         // Short-circuit expensive queryIntentActivities calls below since we won't prompt anyways
-        // for protocols the browser can handle.
-        if (navigationChainResult == NavigationChainResult.REQUIRES_PROMPT && !isExternalProtocol) {
+        // for protocols the browser can handle. Subframes should also not trigger the prompt or it
+        // might appear as though the main frame was requesting the navigation.
+        if (navigationChainResult == NavigationChainResult.REQUIRES_PROMPT
+                && (!isExternalProtocol || !params.isMainFrame())) {
             return OverrideUrlLoadingResult.forNoOverride();
         }
 
@@ -2118,17 +2112,22 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
             targetIntent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         }
 
+        if (isDigitalCredentialsIntent(params.getUrl(), targetIntent)) {
+            if (isBlockedByServerControlledIntentFilter(
+                    targetIntent, resolvingInfos, resolveActivity)) {
+                return OverrideUrlLoadingResult.forNoOverride();
+            }
+            return handleDigitalCredentialsIntent(params, targetIntent);
+        }
+
         if (params.isIncognito()) {
             return handleIncognitoIntent(
                     params,
                     targetIntent,
                     intentTargetUrl,
-                    resolvingInfos.get(),
+                    resolvingInfos,
+                    resolveActivity,
                     browserFallbackUrl);
-        }
-
-        if (isDigitalCredentialsIntent(params.getUrl(), targetIntent)) {
-            return handleDigitalCredentialsIntent(params, targetIntent);
         }
 
         if (launchWebApkIfSoleIntentHandler(
@@ -2136,10 +2135,16 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
             return OverrideUrlLoadingResult.forExternalIntent();
         }
 
-        boolean requiresIntentChooser = false;
         if (navigationChainResult == NavigationChainResult.FOR_TRUSTED_CALLER) {
             mDelegate.setPackageForTrustedCallingApp(targetIntent);
-        } else {
+        }
+        if (isBlockedByServerControlledIntentFilter(
+                targetIntent, resolvingInfos, resolveActivity)) {
+            return OverrideUrlLoadingResult.forNoOverride();
+        }
+
+        boolean requiresIntentChooser = false;
+        if (navigationChainResult != NavigationChainResult.FOR_TRUSTED_CALLER) {
             requiresIntentChooser =
                     isInsecureIntentToOtherBrowser(
                             targetIntent, resolvingInfos, resolveActivity, intentHasExtras);
@@ -2215,6 +2220,41 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
         return false;
     }
 
+    private boolean isBlockedByServerControlledIntentFilter(
+            Intent targetIntent,
+            QueryIntentActivitiesSupplier resolvingInfos,
+            ResolveActivitySupplier resolveActivity) {
+        if (!shouldBlockForServerControlledIntentFilter(
+                targetIntent, resolvingInfos, resolveActivity)) {
+            return false;
+        }
+        if (debug()) Log.i(TAG, "Blocked by ServerControlledIntentFilter.");
+        return true;
+    }
+
+    private boolean shouldBlockForServerControlledIntentFilter(
+            Intent targetIntent,
+            QueryIntentActivitiesSupplier resolvingInfos,
+            ResolveActivitySupplier resolveActivity) {
+        String targetPackage = targetIntent.getPackage();
+        if (targetPackage != null) {
+            return ServerControlledIntentFilter.isPackageBlocked(targetPackage);
+        }
+
+        List<ResolveInfo> infos = resolvingInfos.get();
+        if (!ServerControlledIntentFilter.containsBlockedPackage(infos)) return false;
+
+        ResolveInfo intentResolveInfo = resolveActivity.get();
+        if (intentResolveInfo == null || intentResolveInfo.activityInfo == null) return true;
+
+        // A blocked package among the candidates is only reachable if the intent resolves to it
+        // directly or to the system disambiguation dialog (where the user could pick it).
+        String resolvedPackage = intentResolveInfo.activityInfo.packageName;
+        return resolvedPackage == null
+                || ServerControlledIntentFilter.isPackageBlocked(resolvedPackage)
+                || resolvesToChooser(intentResolveInfo, infos);
+    }
+
     private boolean shouldAvoidShowingDisambiguationPrompt(
             boolean isExternalProtocol,
             GURL intentTargetUrl,
@@ -2241,14 +2281,15 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
             ExternalNavigationParams params,
             Intent targetIntent,
             GURL intentTargetUrl,
-            List<ResolveInfo> resolvingInfos,
+            QueryIntentActivitiesSupplier resolvingInfos,
+            ResolveActivitySupplier resolveActivity,
             GURL browserFallbackUrl) {
         boolean intentTargetedToApp = mDelegate.willAppHandleIntent(targetIntent);
 
         GURL fallbackUrl = browserFallbackUrl;
         // If we can handle the intent, then fall back to handling the target URL instead of
         // the fallbackUrl if the user decides not to leave incognito.
-        if (resolveInfoContainsSelf(resolvingInfos)) {
+        if (resolveInfoContainsSelf(resolvingInfos.get())) {
             GURL targetUrl =
                     UrlUtilities.hasIntentScheme(params.getUrl())
                             ? intentTargetUrl
@@ -2261,6 +2302,10 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
         // The user is about to potentially leave the app, so we should ask whether they want to
         // leave incognito or not.
         if (!intentTargetedToApp) {
+            if (isBlockedByServerControlledIntentFilter(
+                    targetIntent, resolvingInfos, resolveActivity)) {
+                return OverrideUrlLoadingResult.forNoOverride();
+            }
             return handleExternalIncognitoIntent(targetIntent, params, fallbackUrl);
         }
 
@@ -2285,6 +2330,11 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
         Origin origin = params.getInitiatorOrigin();
         if (origin != null && origin.isOpaque()) {
             if (debug()) Log.i(TAG, "Blocking Digital Credentials intent due to opaque origin");
+            return OverrideUrlLoadingResult.forNoOverride();
+        }
+
+        if (mModalDialogManager == null) {
+            if (debug()) Log.i(TAG, "No ModalDialogManager for the Digital Credentials warning");
             return OverrideUrlLoadingResult.forNoOverride();
         }
 
@@ -2319,6 +2369,10 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
         // Intent Selectors allow intents to bypass the intent filter and potentially send apps URIs
         // they were not expecting to handle. https://crbug.com/1254422
         intent.setSelector(null);
+
+        // Clear WebAPK share target metadata so it is not forwarded from navigation intents.
+        IntentUtils.safeRemoveExtra(
+                intent, WebApkConstants.EXTRA_WEBAPK_SELECTED_SHARE_TARGET_ACTIVITY_CLASS_NAME);
     }
 
     /**
@@ -2373,9 +2427,8 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
             if (debug()) Log.i(TAG, "Incognito intent to Play Store.");
             return OverrideUrlLoadingResult.forAsyncAction();
         } else {
-            startActivity(intent, params);
             if (debug()) Log.i(TAG, "Intent to Play Store.");
-            return OverrideUrlLoadingResult.forExternalIntent();
+            return startActivity(intent, params);
         }
     }
 
@@ -2936,64 +2989,27 @@ public class ExternalNavigationHandler implements ExternalNavigationHelper {
             return OverrideUrlLoadingResult.forNoOverride();
         }
 
-        MessageDispatcher messageDispatcher =
-                MessageDispatcherProvider.from(mDelegate.getWindowAndroid());
-        WebContents webContents = mDelegate.getWebContents();
-        if (messageDispatcher == null || webContents == null) {
-            if (debug()) Log.i(TAG, "No WebContents to show Message for.");
+        String packageName = intentResolveInfo.activityInfo.packageName;
+        boolean isAskingUser =
+                mDelegate.askToLaunchApp(
+                        packageName,
+                        (shouldLaunch) -> {
+                            var callback = params.getRequiredAsyncActionTakenCallback();
+                            if (shouldLaunch) {
+                                startActivity(targetIntent, params);
+                                if (callback != null) {
+                                    callback.onResult(
+                                            AsyncActionTakenParams.forExternalIntentLaunched(
+                                                    true, params));
+                                }
+                            } else if (callback != null) {
+                                callback.onResult(AsyncActionTakenParams.forNoAction());
+                            }
+                        });
+        if (!isAskingUser) {
+            if (debug()) Log.i(TAG, "Can't ask the user to launch the app.");
             return OverrideUrlLoadingResult.forNoOverride();
         }
-
-        String packageName = intentResolveInfo.activityInfo.packageName;
-        PackageManager pm = assumeNonNull(mDelegate.getContext()).getPackageManager();
-
-        var iconAndLabel = getApplicationIconAndLabel(pm, packageName);
-        if (iconAndLabel == null) return OverrideUrlLoadingResult.forNoOverride();
-
-        Drawable icon = iconAndLabel.first;
-        CharSequence label = iconAndLabel.second;
-
-        Resources res = mDelegate.getContext().getResources();
-        String title = res.getString(R.string.external_navigation_continue_to_title, label);
-        String description =
-                res.getString(R.string.external_navigation_continue_to_description, label);
-        String action = res.getString(R.string.external_navigation_continue_to_action);
-
-        PropertyModel message =
-                new PropertyModel.Builder(MessageBannerProperties.ALL_KEYS)
-                        .with(
-                                MessageBannerProperties.MESSAGE_IDENTIFIER,
-                                MessageIdentifier.EXTERNAL_NAVIGATION)
-                        .with(MessageBannerProperties.TITLE, title)
-                        .with(MessageBannerProperties.DESCRIPTION, description)
-                        .with(MessageBannerProperties.ICON, icon)
-                        .with(MessageBannerProperties.PRIMARY_BUTTON_TEXT, action)
-                        .with(
-                                MessageBannerProperties.ICON_TINT_COLOR,
-                                MessageBannerProperties.TINT_NONE)
-                        .with(
-                                MessageBannerProperties.ON_PRIMARY_ACTION,
-                                () -> {
-                                    startActivity(targetIntent, params);
-                                    var callback = params.getRequiredAsyncActionTakenCallback();
-                                    if (callback != null) {
-                                        callback.onResult(
-                                                AsyncActionTakenParams.forExternalIntentLaunched(
-                                                        true, params));
-                                    }
-                                    return PrimaryActionClickBehavior.DISMISS_IMMEDIATELY;
-                                })
-                        .with(
-                                MessageBannerProperties.ON_DISMISSED,
-                                (dismissReason) -> {
-                                    if (dismissReason == DismissReason.PRIMARY_ACTION) return;
-                                    if (params.getRequiredAsyncActionTakenCallback() != null) {
-                                        params.getRequiredAsyncActionTakenCallback()
-                                                .onResult(AsyncActionTakenParams.forNoAction());
-                                    }
-                                })
-                        .build();
-        messageDispatcher.enqueueMessage(message, webContents, MessageScopeType.NAVIGATION, false);
         return OverrideUrlLoadingResult.forAsyncAction();
     }
 

@@ -12,9 +12,6 @@
 #import "ios/chrome/browser/contextual_panel/entrypoint/ui/contextual_panel_entrypoint_view_controller.h"
 #import "ios/chrome/browser/contextual_panel/entrypoint/ui/contextual_panel_entrypoint_visibility_delegate.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/animated_scoped_fullscreen_disabler.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_ui_updater.h"
 #import "ios/chrome/browser/fullscreen/ui_bundled/scoped_fullscreen_disabler.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
@@ -28,16 +25,9 @@
 
 @interface ContextualPanelEntrypointCoordinator () <
     ContextualPanelEntrypointMediatorDelegate> {
-  // Observer that updates ContextualPanelEntrypointViewController for
-  // fullscreen events.
-  std::unique_ptr<FullscreenUIUpdater>
-      _contextualPanelEntrypointFullscreenUIUpdater;
-
-  // The AnimatedFullscreenDisabler to disable fullscreen momentarily as the
-  // large entrypoint is shown.
+  // The disabler to disable fullscreen momentarily as the large entrypoint is
+  // shown.
   std::unique_ptr<ScopedFullscreenDisabler> _fullscreenDisabler;
-  std::unique_ptr<AnimatedScopedFullscreenDisabler>
-      _legacyAnimatedFullscreenDisabler;
 }
 
 // The mediator for this coordinator.
@@ -83,10 +73,6 @@
 
   _mediator.consumer = _viewController;
   _viewController.mutator = _mediator;
-
-  _contextualPanelEntrypointFullscreenUIUpdater =
-      std::make_unique<FullscreenUIUpdater>(
-          FullscreenController::FromBrowser(self.browser), self.viewController);
 }
 
 - (void)stop {
@@ -99,7 +85,6 @@
   [dispatcher stopDispatchingToTarget:self];
 
   _fullscreenDisabler = nullptr;
-  _legacyAnimatedFullscreenDisabler = nullptr;
 
   [_mediator disconnect];
   _mediator.consumer = nil;
@@ -108,7 +93,6 @@
 
   _viewController.mutator = nil;
   _viewController = nil;
-  _contextualPanelEntrypointFullscreenUIUpdater = nullptr;
 }
 
 #pragma mark ContextualPanelEntrypointMediatorDelegate
@@ -127,20 +111,12 @@
 
 - (void)enableFullscreen {
   _fullscreenDisabler = nullptr;
-  _legacyAnimatedFullscreenDisabler = nullptr;
 }
 
 - (void)disableFullscreen {
-  if (IsFullscreenRefactoringEnabled()) {
-    id<FullscreenCommands> handler = HandlerForProtocol(
-        self.browser->GetCommandDispatcher(), FullscreenCommands);
-    _fullscreenDisabler = std::make_unique<ScopedFullscreenDisabler>(handler);
-  } else {
-    _legacyAnimatedFullscreenDisabler =
-        std::make_unique<AnimatedScopedFullscreenDisabler>(
-            FullscreenController::FromBrowser(self.browser));
-    _legacyAnimatedFullscreenDisabler->StartAnimation();
-  }
+  id<FullscreenCommands> handler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), FullscreenCommands);
+  _fullscreenDisabler = std::make_unique<ScopedFullscreenDisabler>(handler);
 }
 
 - (BOOL)isBottomOmniboxActive {

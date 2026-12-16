@@ -75,14 +75,32 @@ class CORE_EXPORT CSSSelectorList : public GarbageCollected<CSSSelectorList> {
   // the object it points to.
   static CSSSelectorList* Empty();
 
-  // Do not call; for Empty() and AdoptSelectorVector() only.
-  explicit CSSSelectorList(base::PassKey<CSSSelectorList>) {}
-
-  CSSSelectorList(CSSSelectorList&& o) {
-    UNSAFE_BUFFERS(
-        memcpy(this, o.first_selector_, ComputeLength() * sizeof(CSSSelector)));
+  // Do not call; for Empty() only.
+  explicit CSSSelectorList(base::PassKey<CSSSelectorList>) {
+    first_selector_[0].SetMatch(CSSSelector::kInvalidList);
+    first_selector_[0].SetLastInSelectorList(true);
   }
-  ~CSSSelectorList() = default;
+
+  // Do not call; for AdoptSelectorVector() and Copy() only. These populate
+  // the trailing selector array inside the constructor: concurrent marking
+  // may only trace an object once it is flagged as fully constructed, and
+  // that flag is what orders the writes below before a marker's Trace().
+  CSSSelectorList(base::PassKey<CSSSelectorList>,
+                  base::span<CSSSelector> selector_vector) {
+    AdoptSelectorVector(selector_vector, first_selector_);
+  }
+  CSSSelectorList(base::PassKey<CSSSelectorList>,
+                  const CSSSelectorList& other,
+                  unsigned length)
+      : first_selector_{other.first_selector_[0]} {
+    DCHECK_GT(length, 0u);
+    for (unsigned i = 1; i < length; ++i) {
+      UNSAFE_BUFFERS(new (&first_selector_[i])
+                         CSSSelector(other.first_selector_[i]));
+    }
+  }
+
+  ~CSSSelectorList();
 
   static CSSSelectorList* AdoptSelectorVector(
       base::span<CSSSelector> selector_vector);
@@ -167,6 +185,8 @@ class CORE_EXPORT CSSSelectorList : public GarbageCollected<CSSSelectorList> {
 
   CSSSelectorList(const CSSSelectorList&) = delete;
   CSSSelectorList& operator=(const CSSSelectorList&) = delete;
+  CSSSelectorList(CSSSelectorList&&) = delete;
+  CSSSelectorList& operator=(CSSSelectorList&&) = delete;
 
   void Trace(Visitor* visitor) const;
 

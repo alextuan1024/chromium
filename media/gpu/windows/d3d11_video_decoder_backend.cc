@@ -100,24 +100,7 @@ D3D11VideoDecoderBackend::GetSupportedVideoDecoderConfigs(
         GetSupportedD3D11VideoDecoderResolutions(d3d11_device, gpu_workarounds);
   }
 
-  std::vector<SupportedVideoDecoderConfig> configs;
-  for (const auto& [profile, resolution_range] : supported_resolutions) {
-    DCHECK(!resolution_range.min_resolution.IsEmpty());
-    DCHECK(!resolution_range.max_landscape_resolution.IsEmpty());
-
-    configs.emplace_back(profile, profile, resolution_range.min_resolution,
-                         resolution_range.max_landscape_resolution,
-                         /*allow_encrypted=*/false,
-                         /*require_encrypted=*/false);
-    if (resolution_range.max_portrait_resolution) {
-      configs.emplace_back(profile, profile, resolution_range.min_resolution,
-                           *resolution_range.max_portrait_resolution,
-                           /*allow_encrypted=*/false,
-                           /*require_encrypted=*/false);
-    }
-  }
-
-  return configs;
+  return BuildSupportedVideoDecoderConfigs(supported_resolutions);
 }
 
 D3DStatus D3D11VideoDecoderBackend::AcquireDeviceResources(
@@ -178,14 +161,11 @@ D3D11VideoDecoderBackend::CreateDecoderConfigurator(
     uint8_t bit_depth,
     const VideoDecoderConfig& config,
     VideoChromaSampling chroma_sampling,
-    const gpu::GpuPreferences& gpu_preferences,
-    const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
     MediaLog* media_log) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  auto decoder_configurator = D3DDecoderConfigurator::Create(
-      gpu_preferences, gpu_workarounds, config, bit_depth, chroma_sampling,
-      media_log, device_);
+  auto decoder_configurator = D3DDecoderConfigurator::CreateForD3D11(
+      config, bit_depth, chroma_sampling, media_log, device_);
   if (!decoder_configurator) {
     return base::unexpected(D3DStatus::Codes::kDecoderUnsupportedProfile);
   }

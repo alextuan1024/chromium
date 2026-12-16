@@ -449,6 +449,7 @@ source_set("browser_sources") {
     "install_tracker.h",
     "install_verifier.cc",
     "install_verifier.h",
+    "isolated_mode_extension_settings.cc",
     "isolated_mode_extension_settings.h",
     "json_file_sanitizer.cc",
     "json_file_sanitizer.h",
@@ -666,6 +667,7 @@ source_set("browser_sources") {
     "//content/public/browser",
     "//content/public/common",
     "//content/public/common:buildflags",
+    "//crypto",
     "//extensions:extensions_browser_resources",
     "//extensions/browser:keepalive",
     "//extensions/browser/api:extensions_api_client",
@@ -970,6 +972,8 @@ source_set("test_support") {
     "extension_host_test_helper.h",
     "extension_registry_test_helper.cc",
     "extension_registry_test_helper.h",
+    "fake_safe_browsing_database_manager.cc",
+    "fake_safe_browsing_database_manager.h",
     "mock_display_info_provider.cc",
     "mock_display_info_provider.h",
     "mock_screen.cc",
@@ -1007,6 +1011,7 @@ source_set("test_support") {
     "//components/safe_browsing/core/browser/db:database_manager",
     "//components/safe_browsing/core/browser/db:sb_protocol_manager_util",
     "//components/safe_browsing/core/browser/db:sb_test_util",
+    "//components/safe_browsing/core/browser/db:test_database_manager",
     "//components/safe_browsing/core/browser/db:util",
     "//components/safe_browsing/core/common/proto:crx_info_proto_gen",
     "//components/sync/model",
@@ -1040,17 +1045,6 @@ source_set("test_support") {
       "//net:test_support",
     ]
   }
-
-  if (safe_browsing_mode == 1 || safe_browsing_mode == 2) {
-    sources += [
-      "fake_safe_browsing_database_manager.cc",
-      "fake_safe_browsing_database_manager.h",
-    ]
-    deps += [
-      "//components/safe_browsing/core/browser/db:sb_test_util",
-      "//components/safe_browsing/core/browser/db:test_database_manager",
-    ]
-  }
 }
 
 # The set of sources that are needed for both browser and unit tests.
@@ -1063,6 +1057,7 @@ source_set("unit_tests") {
   sources = [
     "api/alarms/alarms_api_unittest.cc",
     "api/api_resource_manager_unittest.cc",
+    "api/content_settings/content_settings_service_unittest.cc",
     "api/content_settings/content_settings_store_unittest.cc",
     "api/content_settings/content_settings_unittest.cc",
     "api/cookies/cookies_helpers_unittest.cc",
@@ -1084,13 +1079,13 @@ source_set("unit_tests") {
     "api/file_handlers/mime_util_unittest.cc",
     "api/idle/idle_api_unittest.cc",
     "api/messaging/message_service_unittest.cc",
+    "api/metrics_private/metrics_private_api_unittest.cc",
     "api/permissions/permissions_api_helpers_unittest.cc",
     "api/power/power_api_unittest.cc",
     "api/proxy/proxy_api_helpers_unittest.cc",
     "api/runtime/restart_after_delay_api_unittest.cc",
     "api/runtime/runtime_api_unittest.cc",
     "api/storage/session_storage_manager_unittest.cc",
-    "api/storage/settings_quota_unittest.cc",
     "api/storage/storage_api_unittest.cc",
     "api/storage/storage_frontend_unittest.cc",
     "api/system_network/system_network_api_unittest.cc",
@@ -1098,6 +1093,7 @@ source_set("unit_tests") {
     "api/web_request/extension_web_request_event_router_unittest.cc",
     "api/web_request/form_data_parser_unittest.cc",
     "api/web_request/upload_data_presenter_unittest.cc",
+    "api/web_request/web_request_api_unittest.cc",
     "api/web_request/web_request_info_unittest.cc",
     "api/web_request/web_request_permissions_unittest.cc",
     "api/web_request/web_request_time_tracker_unittest.cc",
@@ -1141,6 +1137,7 @@ source_set("unit_tests") {
     "image_sanitizer_unittest.cc",
     "install_prompt_permissions_unittest.cc",
     "install_tracker_unittest.cc",
+    "isolated_mode_extension_settings_unittest.cc",
     "json_file_sanitizer_unittest.cc",
     "lazy_background_task_queue_unittest.cc",
     "management_policy_unittest.cc",
@@ -1159,6 +1156,7 @@ source_set("unit_tests") {
     "requirements_checker_unittest.cc",
     "sandboxed_unpacker_unittest.cc",
     "service_worker/service_worker_host_unittest.cc",
+    "service_worker/service_worker_task_queue_unittest.cc",
     "service_worker/worker_id_set_unittest.cc",
     "updater/extension_downloader_unittest.cc",
     "updater/extension_installer_unittest.cc",
@@ -1218,6 +1216,7 @@ source_set("unit_tests") {
     "//extensions/common:test_support",
     "//extensions/common/api",
     "//extensions/strings",
+    "//mojo/public/cpp/test_support:test_utils",
     "//net:test_support",
     "//services/data_decoder/public/cpp:test_support",
     "//services/device/public/mojom",

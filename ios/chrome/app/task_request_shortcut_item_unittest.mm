@@ -9,6 +9,7 @@
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/metrics/user_action_tester.h"
 #import "base/test/scoped_feature_list.h"
+#import "base/test/test_future.h"
 #import "components/policy/core/common/policy_pref_names.h"
 #import "components/prefs/pref_service.h"
 #import "components/sync_preferences/testing_pref_service_syncable.h"
@@ -260,7 +261,7 @@ TEST_F(TaskRequestForShortcutItemTest, TestExecuteVoiceSearchShortcut) {
   EXPECT_TRUE(tab_opener_.dismissModalsCalled);
   EXPECT_EQ(ApplicationModeForTabOpening::NORMAL, tab_opener_.applicationMode);
   ExecuteCompletionBlock();
-  EXPECT_EQ(START_VOICE_SEARCH, tab_opener_.action);
+  EXPECT_EQ(START_VOICE_SEARCH_FROM_EXTERNAL, tab_opener_.action);
   EXPECT_TRUE(tab_opener_.dismissOmnibox);
   EXPECT_TRUE(handler_called);
 }
@@ -344,7 +345,31 @@ TEST_F(TaskRequestForShortcutItemTest, TestTriggeringActionTiming) {
   ExecuteCompletionBlock();
 
   // Now the action should be set.
-  EXPECT_EQ(START_VOICE_SEARCH, tab_opener_.action);
+  EXPECT_EQ(START_VOICE_SEARCH_FROM_EXTERNAL, tab_opener_.action);
+}
+
+// Tests that the execution completes once the tab is opened and the
+// post-opening action is triggered.
+TEST_F(TaskRequestForShortcutItemTest, TestExecutionCompletesOnceTabOpened) {
+  UIApplicationShortcutItem* shortcut =
+      [[UIApplicationShortcutItem alloc] initWithType:kShortcutVoiceSearch
+                                       localizedTitle:@"Voice Search"];
+  TaskRequestForShortcutItem* task = [[TaskRequestForShortcutItem alloc]
+      initWithShortcutItem:shortcut
+                sceneState:fake_scene_state_
+                   handler:^(BOOL succeeded) {
+                   }
+               isColdStart:NO];
+  base::test::TestFuture<void> future;
+
+  [task executeWithCompletion:future.GetCallback()];
+
+  EXPECT_TRUE(tab_opener_.dismissModalsCalled);
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(tab_opener_.completionBlock);
+  tab_opener_.completionBlock();
+  EXPECT_EQ(START_VOICE_SEARCH_FROM_EXTERNAL, tab_opener_.action);
+  EXPECT_TRUE(future.IsReady());
 }
 
 // Tests that execute fails for an unknown shortcut.

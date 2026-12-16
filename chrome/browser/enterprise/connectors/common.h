@@ -38,6 +38,15 @@ class BrowserPolicyConnector;
 
 namespace enterprise_connectors {
 
+// Plaintext metadata for a file stored encrypted on disk with
+// `enterprise_obfuscation::DownloadObfuscator` (cloud analysis only), so
+// `FileAnalysisRequestBase` can report accurate metadata without decrypting
+// back to disk.
+struct ObfuscatedFileMetadata {
+  std::string mime_type;   // Sniffed from plaintext.
+  std::string sha256_hex;  // Uppercase hex SHA-256 of plaintext.
+};
+
 // User data to persist a save package's final callback allowing/denying
 // completion. This is used since the callback can be called either when
 // scanning completes on a block/allow verdict, when the user cancels the scan,
@@ -79,6 +88,12 @@ google::protobuf::RepeatedPtrField<std::string> CollectFrameUrls(
     content::WebContents* web_contents,
     DeepScanAccessPoint access_point,
     std::optional<content::GlobalRenderFrameHostId> initiating_frame_id);
+
+// Returns the top-level `WebContents` for `web_contents`, unwrapping both
+// inner/guest WebContents and responsible WebContents. Mirrors
+// `constrained_window::GetTopLevelWebContents()`, which is Views-only.
+content::WebContents* GetTopLevelWebContents(
+    content::WebContents* web_contents);
 
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 

@@ -4,15 +4,16 @@
 
 #include "components/sync/model/processor_entity_metadata.h"
 
+#include <string_view>
 #include <utility>
 
 #include "base/base64.h"
 #include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/hash/hash.h"
-#include "base/hash/sha1.h"
 #include "base/memory/ptr_util.h"
 #include "base/trace_event/memory_usage_estimator.h"
+#include "components/sync/base/attachment_id.h"
 #include "components/sync/base/deletion_origin.h"
 #include "components/sync/base/time.h"
 #include "components/sync/engine/commit_and_get_updates_types.h"
@@ -23,16 +24,20 @@
 #include "components/sync/protocol/proto_memory_estimations.h"
 #include "components/sync/protocol/unique_position.pb.h"
 #include "components/version_info/version_info.h"
+#include "crypto/obsolete/sha1.h"
 #include "url/gurl.h"
 
 namespace syncer {
+
+std::string Sha1AsBase64ForEntitySpecificsHash(std::string_view data) {
+  return base::Base64Encode(crypto::obsolete::Sha1::Hash(data));
+}
 
 namespace {
 
 std::string HashSpecifics(const sync_pb::EntitySpecifics& specifics) {
   DCHECK_GT(specifics.ByteSizeLong(), 0u);
-  return base::Base64Encode(
-      base::SHA1HashString(specifics.SerializeAsString()));
+  return Sha1AsBase64ForEntitySpecificsHash(specifics.SerializeAsString());
 }
 
 bool IsValidPendingUpload(
@@ -249,19 +254,27 @@ void ProcessorEntityMetadata::RecordCommitResponse(
   metadata_.set_server_id(data.id);
   metadata_.set_acked_sequence_number(data.sequence_number);
   metadata_.set_server_version(data.response_version);
-  if (metadata_.has_attachment_metadata() &&
-      data.attachment_modification_time.has_value()) {
-    metadata_.mutable_attachment_metadata()
-        ->mutable_attachment()
-        ->set_modification_time_unix_epoch_millis(
-            TimeToProtoTime(*data.attachment_modification_time));
-  }
   if (!IsUnsynced()) {
+    CHECK(!HasPendingAttachmentUpload());
     metadata_.clear_base_specifics_hash();
     if (metadata_.has_attachment_metadata()) {
-      metadata_.mutable_attachment_metadata()
-          ->mutable_attachment()
-          ->clear_temporary_blob_id();
+      // TODO(crbug.com/568634932): Also handle `data.attachment_id` while
+      // `IsUnsynced()` is true (e.g. a specifics-only local update racing with
+      // an in-flight attachment commit) once commit responses can be matched
+      // against the current attachment without clobbering a newer upload or
+      // `temporary_blob_id`, and clear `attachment_metadata` instead of leaving
+      // an empty `attachment` submessage when an upload ack omits
+      // `attachment_id`.
+      if (data.attachment_id.has_value()) {
+        CHECK(!data.attachment_id->value().empty());
+        metadata_.mutable_attachment_metadata()
+            ->mutable_attachment()
+            ->set_attachment_id(data.attachment_id->value());
+      } else {
+        metadata_.mutable_attachment_metadata()
+            ->mutable_attachment()
+            ->clear_temporary_blob_id();
+      }
     }
   } else {
     metadata_.set_base_specifics_hash(data.specifics_hash);

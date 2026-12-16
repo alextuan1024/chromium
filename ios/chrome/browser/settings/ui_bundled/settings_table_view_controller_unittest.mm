@@ -4,15 +4,19 @@
 
 #import "ios/chrome/browser/settings/ui_bundled/settings_table_view_controller.h"
 
+#import <UIKit/UIKit.h>
+
 #import "base/apple/foundation_util.h"
 #import "base/memory/raw_ptr.h"
 #import "base/strings/sys_string_conversions.h"
+#import "base/test/ios/wait_util.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/task_environment.h"
 #import "components/feature_engagement/public/feature_constants.h"
 #import "components/feature_engagement/test/mock_tracker.h"
 #import "components/keyed_service/core/service_access_type.h"
+#import "components/omnibox/browser/omnibox_pref_names.h"
 #import "components/password_manager/core/browser/password_manager_test_utils.h"
 #import "components/password_manager/core/browser/password_store/test_password_store.h"
 #import "components/policy/core/common/policy_loader_ios_constants.h"
@@ -33,6 +37,7 @@
 #import "ios/chrome/browser/photos/model/photos_service_factory.h"
 #import "ios/chrome/browser/policy/model/policy_util.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
+#import "ios/chrome/browser/settings/ui_bundled/settings_controller_protocol.h"
 #import "ios/chrome/browser/settings/ui_bundled/settings_navigation_controller.h"
 #import "ios/chrome/browser/settings/ui_bundled/settings_table_view_controller_constants.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
@@ -47,10 +52,14 @@
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
+#import "ios/chrome/browser/shared/ui/list_model/list_model.h"
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_detail_icon_item.h"
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_image_item.h"
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_info_button_item.h"
+#import "ios/chrome/browser/shared/ui/table_view/cells/table_view_switch_item.h"
 #import "ios/chrome/browser/shared/ui/table_view/legacy_chrome_table_view_controller_test.h"
+#import "ios/chrome/browser/shared/ui/table_view/table_view_model.h"
+#import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
@@ -64,7 +73,9 @@
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_variations_service.h"
+#import "ios/chrome/test/scoped_key_window.h"
 #import "ios/web/public/test/web_task_environment.h"
+#import "testing/gmock/include/gmock/gmock.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
@@ -229,6 +240,19 @@ class SettingsTableViewControllerTest
       if ([item.accessibilityIdentifier
               isEqualToString:kSettingsPrivacyCellId]) {
         return base::apple::ObjCCast<TableViewDetailIconItem>(item);
+      }
+    }
+    return nil;
+  }
+
+  TableViewDetailIconItem* GetAddressBarDetailItem() {
+    NSArray<TableViewItem*>* default_items = [controller().tableViewModel
+        itemsInSectionWithIdentifier:SettingsSectionIdentifier::
+                                         SettingsSectionIdentifierDefaults];
+    for (TableViewItem* item in default_items) {
+      if ([item.accessibilityIdentifier
+              isEqualToString:kSettingsAddressBarCellId]) {
+        return base::apple::ObjCCastStrict<TableViewDetailIconItem>(item);
       }
     }
     return nil;
@@ -780,8 +804,8 @@ TEST_F(SettingsTableViewControllerTest, BasicsSection) {
 // Test that the account item displays the AI tier ring when the user is
 // eligible and has no authentication error, and updates when the tier changes.
 TEST_F(SettingsTableViewControllerTest, ShowsAITierRingWhenEligibleAndNoError) {
-  base::test::ScopedFeatureList feature_list{
-      kAiSubscriptionAvatarRingFollowupIOS};
+  base::test::ScopedFeatureList feature_list(
+      {kAiSubscriptionAvatarRingFollowupIOS, kAiSubscriptionAvatarRingIOS});
   profile_->GetPrefs()->SetInteger(
       subscription_eligibility::prefs::kAiSubscriptionTier, 1);
 
@@ -809,8 +833,8 @@ TEST_F(SettingsTableViewControllerTest, ShowsAITierRingWhenEligibleAndNoError) {
 // Test that the account item hides the AI tier ring when an account error
 // exists and shows it once the error is resolved.
 TEST_F(SettingsTableViewControllerTest, HidesAITierRingWhenAccountErrorExists) {
-  base::test::ScopedFeatureList feature_list{
-      kAiSubscriptionAvatarRingFollowupIOS};
+  base::test::ScopedFeatureList feature_list(
+      {kAiSubscriptionAvatarRingFollowupIOS, kAiSubscriptionAvatarRingIOS});
   profile_->GetPrefs()->SetInteger(
       subscription_eligibility::prefs::kAiSubscriptionTier, 1);
 
@@ -899,28 +923,231 @@ TEST_F(SettingsTableViewControllerTest,
   EXPECT_TRUE(privacy_item.badgeType == BadgeType::kNone);
 }
 
-// Tests that the privacy detail item does not display a warning badge when the
-// extension service is in silent mode even if it reports a load error.
-TEST_F(SettingsTableViewControllerTest, TestPrivacyItemSilentModeNoErrorBadge) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitWithFeatures(
-      /*enabled_features=*/
-      {universal_optout::features::kUniversalOptOutExtensionSilent},
-      /*disabled_features=*/
-      {universal_optout::features::kUniversalOptOutSettings});
+// Tests that presenting the sign-in IPH bubble on `-viewDidAppear:` and then
+// calling `-settingsWillBeDismissed` invokes `Dismissed()` once (even if
+// `-viewDidAppear:` is called again while the bubble is active).
+TEST_F(SettingsTableViewControllerTest,
+       SigninIPHDismissedWhenSettingsDismissed) {
+  auto* mock_tracker = static_cast<feature_engagement::test::MockTracker*>(
+      feature_engagement::TrackerFactory::GetForProfile(profile_.get()));
 
   CreateController();
   CheckController();
 
-  FakeExtensionService* fake_service = static_cast<FakeExtensionService*>(
-      ExtensionServiceFactory::GetForProfile(profile_.get()));
-  ASSERT_TRUE(fake_service != nullptr);
+  SettingsTableViewController* settings_controller =
+      base::apple::ObjCCastStrict<SettingsTableViewController>(controller());
+  NSIndexPath* account_index_path = [settings_controller.tableViewModel
+      indexPathForItemType:SettingsItemTypeAccount
+         sectionIdentifier:SettingsSectionIdentifierAccount];
+  ASSERT_NE(nil, account_index_path);
 
-  TableViewDetailIconItem* privacy_item = GetPrivacyDetailItem();
-  ASSERT_TRUE(privacy_item != nil);
-  EXPECT_TRUE(privacy_item.badgeType == BadgeType::kNone);
+  EXPECT_CALL(
+      *mock_tracker,
+      ShouldTriggerHelpUI(testing::Ref(
+          feature_engagement::kIPHiOSReplaceSyncPromosWithSignInPromos)))
+      .WillOnce(testing::Return(true));
 
-  // Simulate extension load error while in silent mode.
-  fake_service->SetHasGPCLoadError(true);
-  EXPECT_TRUE(privacy_item.badgeType == BadgeType::kNone);
+  // Show settings in a key window until the account row is visible.
+  navigation_controller_.navigationBarHidden = YES;
+  ScopedKeyWindow scoped_window;
+  UIViewController* host_view_controller = [[UIViewController alloc] init];
+  scoped_window.Get().rootViewController = host_view_controller;
+  [host_view_controller addChildViewController:navigation_controller_];
+  UIView* navigation_view = navigation_controller_.view;
+  navigation_view.autoresizingMask = UIViewAutoresizingNone;
+  navigation_view.frame = CGRectMake(0.0, 0.0, 430.0, 800.0);
+  [host_view_controller.view addSubview:navigation_view];
+  [navigation_controller_ didMoveToParentViewController:host_view_controller];
+  UITableView* table_view = settings_controller.tableView;
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, ^bool {
+        [navigation_view layoutIfNeeded];
+        [table_view layoutIfNeeded];
+        return [table_view.indexPathsForVisibleRows
+            containsObject:account_index_path];
+      }));
+
+  // Simulate settings appearing, which presents the sign-in IPH.
+  [settings_controller viewDidAppear:NO];
+  // A subsequent `-viewDidAppear:` while the bubble is active should neither
+  // re-query `ShouldTriggerHelpUI()` nor lose the active bubble presenter.
+  [settings_controller viewDidAppear:NO];
+
+  EXPECT_CALL(
+      *mock_tracker,
+      Dismissed(testing::Ref(
+          feature_engagement::kIPHiOSReplaceSyncPromosWithSignInPromos)))
+      .Times(1);
+
+  // Simulate settings being dismissed.
+  [settings_controller settingsWillBeDismissed];
+  scoped_window.Get().rootViewController = nil;
+}
+
+// Tests that when `shouldShowLevelUpPaymentMethodsWalkthroughIPH` is `YES`
+// alongside an eligible sign-in IPH, the walkthrough bubble takes priority,
+// sign-in IPH is not triggered, and a repeated `-viewDidAppear:` keeps the
+// active walkthrough bubble without re-presenting it.
+TEST_F(SettingsTableViewControllerTest,
+       LevelUpWalkthroughIPHTakesPriorityOverSigninIPH) {
+  auto* mock_tracker = static_cast<feature_engagement::test::MockTracker*>(
+      feature_engagement::TrackerFactory::GetForProfile(profile_.get()));
+
+  CreateController();
+  CheckController();
+
+  SettingsTableViewController* settings_controller =
+      base::apple::ObjCCastStrict<SettingsTableViewController>(controller());
+  settings_controller.shouldShowLevelUpPaymentMethodsWalkthroughIPH = YES;
+
+  NSIndexPath* account_index_path = [settings_controller.tableViewModel
+      indexPathForItemType:SettingsItemTypeAccount
+         sectionIdentifier:SettingsSectionIdentifierAccount];
+  ASSERT_NE(nil, account_index_path);
+  NSIndexPath* autofill_index_path = [settings_controller.tableViewModel
+      indexPathForItemType:SettingsItemTypeAutofillAndPasswords
+         sectionIdentifier:SettingsSectionIdentifierBasics];
+  ASSERT_NE(nil, autofill_index_path);
+
+  EXPECT_CALL(
+      *mock_tracker,
+      ShouldTriggerHelpUI(testing::Ref(
+          feature_engagement::kIPHiOSReplaceSyncPromosWithSignInPromos)))
+      .Times(0);
+  EXPECT_CALL(
+      *mock_tracker,
+      Dismissed(testing::Ref(
+          feature_engagement::kIPHiOSReplaceSyncPromosWithSignInPromos)))
+      .Times(0);
+
+  // Show settings in a key window until the account row is visible.
+  navigation_controller_.navigationBarHidden = YES;
+  ScopedKeyWindow scoped_window;
+  UIViewController* host_view_controller = [[UIViewController alloc] init];
+  scoped_window.Get().rootViewController = host_view_controller;
+  [host_view_controller addChildViewController:navigation_controller_];
+  UIView* navigation_view = navigation_controller_.view;
+  navigation_view.autoresizingMask = UIViewAutoresizingNone;
+  navigation_view.frame = CGRectMake(0.0, 0.0, 430.0, 800.0);
+  [host_view_controller.view addSubview:navigation_view];
+  [navigation_controller_ didMoveToParentViewController:host_view_controller];
+  UITableView* table_view = settings_controller.tableView;
+  ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForUIElementTimeout, ^bool {
+        [navigation_view layoutIfNeeded];
+        [table_view layoutIfNeeded];
+        return [table_view.indexPathsForVisibleRows
+            containsObject:account_index_path];
+      }));
+
+  // Simulate settings appearing, which presents the walkthrough bubble instead
+  // of the sign-in IPH.
+  [settings_controller viewDidAppear:NO];
+  ASSERT_EQ(1u, settings_controller.childViewControllers.count);
+  UIViewController* walkthrough_bubble =
+      settings_controller.childViewControllers.firstObject;
+
+  // A subsequent `-viewDidAppear:` while the walkthrough bubble is active
+  // should keep the same bubble without dismissing and re-presenting it.
+  [settings_controller viewDidAppear:NO];
+  EXPECT_EQ(1u, settings_controller.childViewControllers.count);
+  EXPECT_EQ(walkthrough_bubble,
+            settings_controller.childViewControllers.firstObject);
+
+  // Simulate settings being dismissed.
+  [settings_controller settingsWillBeDismissed];
+  scoped_window.Get().rootViewController = nil;
+}
+
+// Tests that updating observed boolean preferences before the table view model
+// is loaded does not crash, and that loading the view afterwards succeeds.
+TEST_F(SettingsTableViewControllerTest,
+       TestBooleanPrefsChangedBeforeModelLoaded) {
+  CreateControllerWithoutView();
+  EXPECT_EQ(nil, controller().tableViewModel);
+
+  GetLocalState()->SetBoolean(omnibox::kIsOmniboxInBottomPosition, true);
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, true);
+  profile_->GetPrefs()->SetBoolean(prefs::kSigninAllowed, false);
+
+  CheckController();
+}
+
+// Tests that updating the bottom omnibox and memory debugging preferences after
+// the model is loaded updates the corresponding items when present (the address
+// bar item on iPhone, and the memory debugging item on unbranded builds where
+// `IOS_ENABLE_MEMORY_DEBUGGING` is enabled) and does not crash when omitted
+// (the address bar item on iPad, and the memory debugging item on branded
+// builds).
+TEST_F(SettingsTableViewControllerTest,
+       TestBottomOmniboxPrefChangedAfterModelLoaded) {
+  GetLocalState()->SetBoolean(omnibox::kIsOmniboxInBottomPosition, false);
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, false);
+
+  CreateController();
+  CheckController();
+
+  TableViewDetailIconItem* address_bar_item = GetAddressBarDetailItem();
+  if (IsBottomOmniboxAvailable()) {
+    ASSERT_NE(nil, address_bar_item);
+    EXPECT_NSEQ(l10n_util::GetNSString(IDS_IOS_TOP_ADDRESS_BAR_OPTION),
+                address_bar_item.detailText);
+  } else {
+    EXPECT_EQ(nil, address_bar_item);
+  }
+
+  TableViewSwitchItem* memory_debug_item = nil;
+  if ([controller().tableViewModel
+          hasSectionForSectionIdentifier:SettingsSectionIdentifierDebug] &&
+      [controller().tableViewModel
+          hasItemForItemType:SettingsItemTypeMemoryDebugging
+           sectionIdentifier:SettingsSectionIdentifierDebug]) {
+    NSIndexPath* index_path = [controller().tableViewModel
+        indexPathForItemType:SettingsItemTypeMemoryDebugging
+           sectionIdentifier:SettingsSectionIdentifierDebug];
+    memory_debug_item = base::apple::ObjCCastStrict<TableViewSwitchItem>(
+        [controller().tableViewModel itemAtIndexPath:index_path]);
+    EXPECT_FALSE(memory_debug_item.on);
+  }
+
+  GetLocalState()->SetBoolean(omnibox::kIsOmniboxInBottomPosition, true);
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, true);
+
+  if (IsBottomOmniboxAvailable()) {
+    EXPECT_NSEQ(l10n_util::GetNSString(IDS_IOS_BOTTOM_ADDRESS_BAR_OPTION),
+                address_bar_item.detailText);
+  }
+  if (memory_debug_item) {
+    EXPECT_TRUE(memory_debug_item.on);
+  }
+
+  GetLocalState()->SetBoolean(omnibox::kIsOmniboxInBottomPosition, false);
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, false);
+
+  if (IsBottomOmniboxAvailable()) {
+    EXPECT_NSEQ(l10n_util::GetNSString(IDS_IOS_TOP_ADDRESS_BAR_OPTION),
+                address_bar_item.detailText);
+  }
+  if (memory_debug_item) {
+    EXPECT_FALSE(memory_debug_item.on);
+  }
+}
+
+// Tests that updating `kShowMemoryDebuggingTools` after the model loads does
+// not crash if `EnableMemoryDebugging` in `NSUserDefaults` was enabled during
+// initialization and cleared before `-loadModel` (leaving
+// `_showMemoryDebugToolsItem` nil on branded builds while
+// `_showMemoryDebugToolsEnabled` is observing).
+TEST_F(SettingsTableViewControllerTest,
+       TestMemoryDebuggingPrefChangedAfterUserDefaultsDisabled) {
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, false);
+  [[NSUserDefaults standardUserDefaults] setBool:YES
+                                          forKey:@"EnableMemoryDebugging"];
+  CreateControllerWithoutView();
+  [[NSUserDefaults standardUserDefaults]
+      removeObjectForKey:@"EnableMemoryDebugging"];
+
+  CheckController();
+
+  GetLocalState()->SetBoolean(prefs::kShowMemoryDebuggingTools, true);
 }

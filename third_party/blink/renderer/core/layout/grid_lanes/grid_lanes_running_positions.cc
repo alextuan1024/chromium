@@ -6,6 +6,7 @@
 
 #include "third_party/blink/renderer/core/layout/grid/layout_grid.h"
 #include "third_party/blink/renderer/core/style/grid_area.h"
+#include "third_party/blink/renderer/platform/wtf/deque.h"
 #include "third_party/blink/renderer/platform/wtf/hash_set.h"
 
 namespace blink {
@@ -19,34 +20,15 @@ namespace {
 class RunningPositionsIterator {
  public:
   // This uses `auto_placement_cursor` and `span_size` to determine which index
-  // to begin iteration through a vector for an eligible line that an item with
-  // `span_size` could be placed. `is_reverse_direction` is used to determine
-  // the direction in which we iterate through the vector. This can iterate over
-  // a 1D vector. We use this in the case where we need access to the values
-  // within the vector, such as when we are working with `max_running_positions`
-  // in `GetFirstEligibleLine`.
+  // to begin iteration for an eligible line that an item with `span_size`
+  // could be placed across `track_count` tracks. `is_reverse_direction` is used
+  // to determine the direction of iteration.
   RunningPositionsIterator(bool is_reverse_direction,
                            wtf_size_t auto_placement_cursor,
                            wtf_size_t span_size,
-                           Vector<LayoutUnit>& running_positions)
+                           wtf_size_t track_count)
       : is_reverse_track_direction_(is_reverse_direction),
-        max_index_(running_positions.size() - span_size),
-        running_positions_(running_positions) {
-    InitializeIterator(auto_placement_cursor, span_size);
-  }
-
-  // Constructor for 2D vector, which allows `RunningPositionsIterator` to
-  // iterate over the first dimension of a 2D vector without accessing values
-  // within the vector. We currently use this in the case where we are iterating
-  // through `track_collection_openings_` in both forward and reverse
-  // directions.
-  RunningPositionsIterator(
-      bool is_reverse_direction,
-      wtf_size_t auto_placement_cursor,
-      wtf_size_t span_size,
-      HeapVector<HeapVector<TrackOpening>>& track_collection_openings)
-      : is_reverse_track_direction_(is_reverse_direction),
-        max_index_(track_collection_openings.size() - span_size) {
+        max_index_(track_count - span_size) {
     InitializeIterator(auto_placement_cursor, span_size);
   }
 
@@ -81,11 +63,6 @@ class RunningPositionsIterator {
 
   wtf_size_t CurrentIndex() { return current_index_; }
 
-  LayoutUnit CurrentRunningPosition() {
-    CHECK(!running_positions_.empty());
-    return running_positions_[current_index_];
-  }
-
  private:
   void Decrement() {
     if (current_index_ == 0) {
@@ -108,10 +85,8 @@ class RunningPositionsIterator {
   // to the starting index we accessed.
   wtf_size_t end_index_;
   wtf_size_t current_index_;
-  // `max_index` is the last index in `running_positions` that we can access
-  // safely.
+  // `max_index` is the last index the iterator visits.
   wtf_size_t max_index_;
-  Vector<LayoutUnit> running_positions_;
 };
 
 ItemIndexPath NewItemIndexPath(const ItemIndexPath& item_below_index_path,
@@ -148,16 +123,12 @@ GridSpan GridLanesRunningPositions::GetFirstEligibleLine(
   DCHECK_LE(span_size, track_collection_openings_.size());
   DCHECK_LE(auto_placement_cursor_, track_collection_openings_.size());
 
-  // TODO(celestepan): Possibly add optimization here which directly iterates
-  // through `track_collection_openings_` instead of calling
-  // `GetMaxPositionsForAllTracks` for single-spanning items.
-  //
   // Find the minimum max-position and calculate the largest max-position that's
   // within the tie threshold of that minimum. Lines that span running positions
   // less than or equal to `largest_max_running_position_allowed` are possible
   // lines as defined in
   // https://drafts.csswg.org/css-grid-3/#masonry-layout-algorithm.
-  auto max_running_positions = GetMaxPositionsForAllTracks(span_size);
+  const auto max_running_positions = ComputeMaxPositionsForAllSpans(span_size);
   const auto largest_max_running_position_allowed =
       *(std::min_element(max_running_positions.begin(),
                          max_running_positions.end())) +
@@ -170,9 +141,9 @@ GridSpan GridLanesRunningPositions::GetFirstEligibleLine(
   wtf_size_t first_eligible_line = kNotFound;
   RunningPositionsIterator iterator(is_reverse_track_direction_,
                                     auto_placement_cursor_, span_size,
-                                    max_running_positions);
+                                    track_collection_openings_.size());
   do {
-    if (iterator.CurrentRunningPosition() <=
+    if (max_running_positions[iterator.CurrentIndex()] <=
         largest_max_running_position_allowed) {
       first_eligible_line = iterator.CurrentIndex();
       break;
@@ -199,47 +170,58 @@ void GridLanesRunningPositions::UpdateRunningPositionsForSpan(
   CHECK_LE(end_line, track_collection_openings_.size());
   CHECK(!grid_lanes || end_line <= grid_lanes->size());
 
-  // When item placement data is collected for gap decorations or
-  // fragmentation, it is stored in a tree for each lane. Alignment candidates
-  // are created before the item is added to the tree. Calculate its future
-  // start-lane path so that an alignment candidate can later find its
-  // corresponding item.
-  ItemIndexPath item_index_path_in_start_lane;
-  if (grid_lanes && is_stacking_axis_alignment_set_) {
-    // Densely packed items are children of the item below their opening, while
-    // normally placed items are roots. This method handles normal placement,
-    // which is why we use an empty `item_below_index_path`.
-    item_index_path_in_start_lane =
-        NewItemIndexPath(/*item_below_index_path=*/ItemIndexPath(),
-                         span.StartLine(), *grid_lanes);
+  if (!IsTrackingOpenings()) {
+    for (auto track_idx = span.StartLine(); track_idx < end_line; ++track_idx) {
+      TrackOpening& last_track_opening = GetLastTrackOpening(track_idx);
+      CHECK_EQ(last_track_opening.coordinates.end_position, LayoutUnit::Max());
+      last_track_opening.coordinates.start_position = new_running_position;
+    }
+    return;
   }
 
-  // Share one alignment space object across all lanes spanned by this item.
-  AlignmentSpace* item_alignment_space =
-      IsTrackingAlignmentCandidates() ? MakeGarbageCollected<AlignmentSpace>()
-                                      : nullptr;
+  ItemIndexPath item_index_path_in_start_lane;
+  AlignmentSpace* item_alignment_space = nullptr;
+  if (is_stacking_axis_alignment_set_) {
+    // When item placement data is collected for gap decorations or
+    // fragmentation, it is stored in a tree for each lane. Alignment candidates
+    // are created before the item is added to the tree. Calculate its future
+    // start-lane path so that an alignment candidate can later find its
+    // corresponding item.
+    if (grid_lanes) {
+      // Densely packed items are children of the item below their opening,
+      // while normally placed items are roots. This method handles normal
+      // placement, which is why we use an empty `item_below_index_path`.
+      item_index_path_in_start_lane =
+          NewItemIndexPath(/*item_below_index_path=*/ItemIndexPath(),
+                           span.StartLine(), *grid_lanes);
+    }
+    // Share one alignment space object across all lanes spanned by this item.
+    item_alignment_space = MakeGarbageCollected<AlignmentSpace>();
+  }
 
   for (auto track_idx = span.StartLine(); track_idx < end_line; ++track_idx) {
     TrackOpening& last_track_opening = GetLastTrackOpening(track_idx);
     CHECK_EQ(last_track_opening.coordinates.end_position, LayoutUnit::Max());
     const LayoutUnit current_running_position =
-        GetRunningPositionForTrack(track_idx);
-    // If the current running position is less than the new running position,
-    // account for a new opening after placement. We should only be creating new
-    // track openings when openings are tracked.
-    if (IsTrackingOpenings() &&
-        current_running_position < max_running_position_for_span) {
-      CHECK_LT(track_idx, track_collection_openings_.size());
-      last_track_opening.coordinates.start_position = current_running_position;
+        last_track_opening.coordinates.start_position;
+    const bool has_opening_above =
+        current_running_position < max_running_position_for_span;
+
+    // Record the opening formed above this item in the previous item's
+    // alignment space. If there is no opening between them, record zero so the
+    // previous item has no available alignment space in any track it spans.
+    if (is_stacking_axis_alignment_set_ &&
+        last_track_opening.alignment_candidate.IsValid()) {
+      last_track_opening.alignment_candidate.alignment_space
+          ->AccommodateNewOpeningSize(has_opening_above
+                                          ? max_running_position_for_span -
+                                                current_running_position
+                                          : LayoutUnit());
+    }
+
+    if (has_opening_above) {
       last_track_opening.coordinates.end_position =
           max_running_position_for_span;
-
-      // The opening now has its size, so set up the initial available alignment
-      // space in the stacking axis for the item above the opening.
-      if (last_track_opening.alignment_candidate.IsValid()) {
-        last_track_opening.alignment_candidate.alignment_space
-            ->AccommodateNewOpeningSize(last_track_opening.Size());
-      }
 
       // This opening is directly above the current item. Record where the item
       // will be stored so a later densely packed item can refer to it. Only
@@ -257,24 +239,18 @@ void GridLanesRunningPositions::UpdateRunningPositionsForSpan(
       track_collection_openings_[track_idx].emplace_back(
           TrackOpening(new_running_position, LayoutUnit::Max()));
     } else {
-      // The previous item is now directly above the placed item, with no
-      // opening between them. This means that the previous alignment
-      // candidate has no further available alignment space in any track it
-      // spans.
-      if (last_track_opening.alignment_candidate.IsValid()) {
-        last_track_opening.alignment_candidate.alignment_space
-            ->AccommodateNewOpeningSize(LayoutUnit());
-      }
       last_track_opening.coordinates.start_position = new_running_position;
     }
 
     // The placed item is now directly above the last unbounded opening in this
     // track. That is either the opening created above, or the existing one
     // whose start moved below the item.
-    SetItemAboveOpening(track_collection_openings_[track_idx].back(),
-                        grid_lanes_item, item_alignment_space,
-                        original_stacking_size, item_index, layout_subtree,
-                        grid_lanes ? &item_index_path_in_start_lane : nullptr);
+    if (is_stacking_axis_alignment_set_) {
+      GetLastTrackOpening(track_idx).alignment_candidate = AlignmentCandidate(
+          &grid_lanes_item, item_alignment_space, original_stacking_size,
+          item_index, layout_subtree,
+          grid_lanes ? &item_index_path_in_start_lane : nullptr);
+    }
   }
 }
 
@@ -287,35 +263,18 @@ void GridLanesRunningPositions::UpdateAutoPlacementCursor(
           : resolved_position.EndLine(grid_axis_direction);
 }
 
-void GridLanesRunningPositions::SetItemAboveOpening(
-    TrackOpening& opening,
-    GridItemData& item,
-    AlignmentSpace* alignment_space,
-    LayoutUnit original_stacking_size,
-    wtf_size_t item_index,
-    GridLayoutSubtree* layout_subtree,
-    const ItemIndexPath* item_index_path) {
-  if (is_stacking_axis_alignment_set_) {
-    opening.alignment_candidate =
-        AlignmentCandidate(&item, alignment_space, original_stacking_size,
-                           item_index, layout_subtree, item_index_path);
-  } else if (has_main_gap_decorations_) {
-    // Gap decorations only read the item and its alignment space. With a lane
-    // graph there is no item index or path to build a full candidate from.
-    opening.alignment_candidate.item = &item;
-    opening.alignment_candidate.alignment_space = alignment_space;
-  }
-}
-
 void GridLanesRunningPositions::FinalizeTrackOpenings(
     LayoutUnit stacking_axis_size,
     LayoutUnit stacking_axis_gap) {
-  DCHECK(IsTrackingAlignmentCandidates());
+  DCHECK(is_stacking_axis_alignment_set_);
+  // Keep trailing-opening and alignment-space rules in sync with
+  // `GridLanesGapAccumulator::ComputeItemAlignmentSpaces`.
   for (auto& track_openings : track_collection_openings_) {
     TrackOpening& last_opening = track_openings.back();
     DCHECK_EQ(last_opening.coordinates.end_position, LayoutUnit::Max());
-    last_opening.coordinates.start_position -= stacking_axis_gap;
-    last_opening.coordinates.end_position = stacking_axis_size;
+    last_opening.coordinates =
+        TrailingTrackOpeningCoordinates(last_opening.coordinates.start_position,
+                                        stacking_axis_size, stacking_axis_gap);
     if (last_opening.alignment_candidate.IsValid()) {
       last_opening.alignment_candidate.alignment_space
           ->AccommodateNewOpeningSize(last_opening.Size());
@@ -552,7 +511,7 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
       is_reverse_track_direction_,
       /*auto_placement_cursor=*/
       is_reverse_track_direction_ ? track_collection_openings_.size() : 0,
-      span_size, track_collection_openings_);
+      span_size, track_collection_openings_.size());
   do {
     GridSpan item_span =
         grid_lanes_item.is_auto_placed
@@ -607,7 +566,7 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
 
   // Share one alignment space object across all lanes spanned by this item.
   AlignmentSpace* item_alignment_space =
-      IsTrackingAlignmentCandidates() ? MakeGarbageCollected<AlignmentSpace>()
+      is_stacking_axis_alignment_set_ ? MakeGarbageCollected<AlignmentSpace>()
                                       : nullptr;
 
   ItemIndexPath item_index_path_in_start_lane;
@@ -676,18 +635,20 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
                            current_track_index, *grid_lanes);
     }
 
-    // The alignment space of the item that was directly above the opening
-    // before this placement.
-    AlignmentSpace* previous_item_alignment_space =
-        current_track_opening.alignment_candidate.alignment_space.Get();
-
-    // If there is no space above the densely packed item, the previous item is
-    // directly above it. If there is no space below the densely packed item,
-    // it is directly above the next item. In both cases, the upper of the two
-    // items has no available alignment space in this lane.
-    if (IsTrackingAlignmentCandidates()) {
-      if (previous_item_alignment_space && !has_opening_above) {
-        previous_item_alignment_space->AccommodateNewOpeningSize(LayoutUnit());
+    // Constrain the alignment space of the item above the opening to any space
+    // left above the densely packed item. If there is no space above the
+    // densely packed item, the previous item is directly above it. If there is
+    // no space below the densely packed item, it is directly above the next
+    // item. In both cases, the upper of the two items has no available
+    // alignment space in this lane.
+    if (is_stacking_axis_alignment_set_) {
+      if (AlignmentSpace* previous_item_alignment_space =
+              current_track_opening.alignment_candidate.alignment_space.Get()) {
+        previous_item_alignment_space->AccommodateNewOpeningSize(
+            has_opening_above
+                ? dense_packing_start_position -
+                      current_track_opening.coordinates.start_position
+                : LayoutUnit());
       }
       if (!has_opening_below) {
         item_alignment_space->AccommodateNewOpeningSize(LayoutUnit());
@@ -710,13 +671,9 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
         }
         // The upper opening should take the alignment candidate of the original
         // opening.
-        if (IsTrackingAlignmentCandidates()) {
+        if (is_stacking_axis_alignment_set_) {
           new_opening_above_item.alignment_candidate =
               current_track_opening.alignment_candidate;
-          if (previous_item_alignment_space) {
-            previous_item_alignment_space->AccommodateNewOpeningSize(
-                new_opening_above_item.Size());
-          }
         }
         track_collection_openings_[current_track_index].insert(
             track_opening_index, new_opening_above_item);
@@ -733,11 +690,6 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
         if (parent_item_index_path_per_lane) {
           opening_above_item.item_below_index_path = current_item_index_path;
         }
-
-        if (IsTrackingAlignmentCandidates() && previous_item_alignment_space) {
-          previous_item_alignment_space->AccommodateNewOpeningSize(
-              opening_above_item.Size());
-        }
         continue;
       }
     } else if (!has_opening_below) {
@@ -752,16 +704,17 @@ GridLanesRunningPositions::GetEligibleTrackOpeningAndUpdateGridLanesItemSpan(
     lower_opening.coordinates.start_position = dense_packing_end_position;
 
     // The dense item is directly above the lower remainder.
-    SetItemAboveOpening(lower_opening, grid_lanes_item, item_alignment_space,
-                        original_stacking_size, item_index, layout_subtree,
-                        parent_item_index_path_per_lane
-                            ? &item_index_path_in_start_lane
-                            : nullptr);
-    // If the lower opening is still unbounded, its size is recorded when the
-    // track openings are finalized.
-    if (item_alignment_space &&
-        lower_opening.coordinates.end_position != LayoutUnit::Max()) {
-      item_alignment_space->AccommodateNewOpeningSize(lower_opening.Size());
+    if (is_stacking_axis_alignment_set_) {
+      lower_opening.alignment_candidate = AlignmentCandidate(
+          &grid_lanes_item, item_alignment_space, original_stacking_size,
+          item_index, layout_subtree,
+          parent_item_index_path_per_lane ? &item_index_path_in_start_lane
+                                          : nullptr);
+      // If the lower opening is still unbounded, its size is recorded when the
+      // track openings are finalized.
+      if (lower_opening.coordinates.end_position != LayoutUnit::Max()) {
+        item_alignment_space->AccommodateNewOpeningSize(lower_opening.Size());
+      }
     }
   }
 
@@ -798,29 +751,49 @@ void GridLanesRunningPositions::CalculateAndCacheTrackSizes(
   }
 }
 
-Vector<LayoutUnit> GridLanesRunningPositions::GetMaxPositionsForAllTracks(
+Vector<LayoutUnit, GridLanesRunningPositions::kInlineTrackCapacity>
+GridLanesRunningPositions::ComputeMaxPositionsForAllSpans(
     wtf_size_t span_size) const {
-  // For each track, if the item fits into the grid axis' span starting at that
-  // track, calculate and store the max-position for that track span.
-  const wtf_size_t first_non_fit_start_line =
-      (track_collection_openings_.size() - span_size) + 1;
-  Vector<LayoutUnit> max_running_positions;
-  max_running_positions.ReserveInitialCapacity(
-      track_collection_openings_.size() - span_size);
+  const wtf_size_t track_count = track_collection_openings_.size();
+  DCHECK_GT(span_size, 0u);
+  DCHECK_LE(span_size, track_count);
+  Vector<LayoutUnit, kInlineTrackCapacity> max_running_positions;
+  max_running_positions.ReserveInitialCapacity(track_count - span_size + 1);
 
-  for (auto span = GridSpan::TranslatedDefiniteGridSpan(0, span_size);
-       span.StartLine() < first_non_fit_start_line; ++span) {
-    max_running_positions.emplace_back(GetMaxPositionForSpan(span));
+  // Fast path for the common single-track span case: each window is a single
+  // track, so we can copy running positions directly without the monotonic
+  // queue.
+  if (span_size == 1) {
+    for (wtf_size_t track = 0; track < track_count; ++track) {
+      max_running_positions.push_back(GetRunningPositionForTrack(track));
+    }
+    return max_running_positions;
   }
 
-  // The last `span_size` tracks will all have the same max-position.
-  LayoutUnit max_running_position_for_last_span =
-      max_running_positions[first_non_fit_start_line - 1];
-  for (wtf_size_t idx = first_non_fit_start_line;
-       idx < track_collection_openings_.size(); idx++) {
-    max_running_positions.emplace_back(max_running_position_for_last_span);
-  }
+  // Compute the maximum of each window of `span_size` tracks with a monotonic
+  // queue of `(track, running_position)` pairs whose running positions are
+  // decreasing. The front of the queue is the maximum of the current window.
+  struct TrackPosition {
+    wtf_size_t track;
+    LayoutUnit running_position;
+  };
+  Deque<TrackPosition, kInlineTrackCapacity> queue;
+  for (wtf_size_t track = 0; track < track_count; ++track) {
+    const LayoutUnit running_position = GetRunningPositionForTrack(track);
+    while (!queue.empty() &&
+           queue.back().running_position <= running_position) {
+      queue.pop_back();
+    }
+    queue.push_back(TrackPosition{track, running_position});
 
+    // Drop the maximum once it falls out of the window ending at `track`.
+    if (queue.front().track + span_size <= track) {
+      queue.pop_front();
+    }
+    if (track + 1 >= span_size) {
+      max_running_positions.push_back(queue.front().running_position);
+    }
+  }
   return max_running_positions;
 }
 

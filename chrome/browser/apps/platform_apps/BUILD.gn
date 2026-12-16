@@ -125,19 +125,21 @@ source_set("browser_test_support") {
   public_deps = [
     ":platform_apps",
     "//chrome/browser/extensions:test_support",
-    "//chrome/test:test_support",
     "//content/test:test_support",
   ]
 
   deps = [
     "//chrome/browser/apps/app_service",
+    "//chrome/browser/lifetime",
     "//chrome/browser/ui/apps",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/extensions",
     "//chrome/browser/web_applications",
+    "//chrome/test/base:interactive_test_utils",
     "//components/media_router/browser",
     "//components/media_router/browser:test_support",
     "//components/services/app_service",
+    "//extensions:test_support",
     "//extensions/browser:test_support",
   ]
 
@@ -158,6 +160,7 @@ source_set("browser_tests") {
     "app_window_browsertest.cc",
     "app_window_frame_browsertest.cc",
     "audio_focus_web_contents_observer_browsertest.cc",
+    "chrome_app_delegate_browsertest.cc",
     "event_page_browsertest.cc",
     "service_worker_browsertest.cc",
   ]
@@ -168,13 +171,13 @@ source_set("browser_tests") {
     "//chrome/browser/devtools",
     "//chrome/browser/devtools:test_support",
     "//chrome/browser/extensions:test_support",
+    "//chrome/browser/external_protocol",
     "//chrome/browser/sync_file_system",
     "//chrome/browser/sync_file_system:test_support",
     "//chrome/browser/ui/apps",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/extensions",
     "//chrome/browser/ui/zoom",
-    "//chrome/test:test_support",
     "//chrome/test/base:test_switches",
     "//components/drive:test_support",
     "//components/media_router/browser",
@@ -184,6 +187,9 @@ source_set("browser_tests") {
     "//testing/gmock",
     "//testing/gtest",
   ]
+  if (is_win || is_mac || is_linux) {
+    sources += [ "chrome_app_deprecation_browsertest.cc" ]
+  }
   if (is_chromeos) {
     sources += [
       "api/arc_apps_private/arc_apps_private_apitest.cc",
@@ -196,6 +202,7 @@ source_set("browser_tests") {
     deps += [
       "//ash/app_list",
       "//ash/app_list/model:app_list_model",
+      "//base/test:test_support",
       "//chrome/browser/ash/app_list",
       "//chrome/browser/ash/app_list/arc:test_support",
       "//chrome/browser/ash/arc:arc_util",
@@ -204,12 +211,15 @@ source_set("browser_tests") {
       "//chrome/browser/ash/remote_apps",
       "//chrome/browser/ash/test:test_support",
       "//chrome/browser/media_galleries",
+      "//chrome/browser/policy",
       "//chrome/browser/ui/ash/cast_config",
       "//chrome/browser/ui/ash/shelf",
       "//chromeos/ash/components/system",
       "//chromeos/ash/experiences/arc:arc_test_support",
       "//chromeos/ash/experiences/arc:notification_test_support",
       "//components/embedder_support",
+      "//components/policy/core/browser",
+      "//components/prefs",
       "//media:test_support",
     ]
   }
@@ -229,10 +239,12 @@ source_set("interactive_ui_tests") {
     ":browser_test_support",
     ":platform_apps",
     "//chrome/browser/extensions:test_support",
+    "//chrome/browser/lifetime",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/extensions",
-    "//chrome/test:test_support",
+    "//chrome/test/base:interactive_test_utils",
     "//content/test:test_support",
+    "//extensions:test_support",
     "//extensions/browser:test_support",
     "//testing/gmock",
     "//testing/gtest",

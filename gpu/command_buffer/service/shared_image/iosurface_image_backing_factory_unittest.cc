@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/apple/scoped_cftyperef.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/callback_helpers.h"
@@ -57,12 +56,6 @@ using testing::AtLeast;
 namespace gpu {
 
 namespace {
-
-struct IOSurfacePlaneInfo {
-  int width;
-  int height;
-  int bytes_per_row = 0;
-};
 
 // Mirrors GetSkiaWritableYUVFormats() in SharedImageFactory. Ganesh rejects
 // kR16_unorm and kR16G16_unorm, i.e. the 10-bit planes, on every backend, so
@@ -133,60 +126,6 @@ void Verify10BitYUVAData(IOSurfaceRef io_surface) {
 
   EXPECT_EQ(IOSurfaceUnlock(io_surface, kIOSurfaceLockReadOnly, nullptr),
             KERN_SUCCESS);
-}
-
-gfx::ScopedIOSurface CreateIOSurfaceWithPlanes(
-    gfx::Size size,
-    uint32_t format,
-    const std::vector<IOSurfacePlaneInfo>& planes) {
-  base::apple::ScopedCFTypeRef<CFMutableDictionaryRef> properties(
-      CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                &kCFTypeDictionaryKeyCallBacks,
-                                &kCFTypeDictionaryValueCallBacks));
-  int32_t width = size.width();
-  int32_t height = size.height();
-  int32_t pixel_format = format;
-  base::apple::ScopedCFTypeRef<CFNumberRef> width_num(
-      CFNumberCreate(nullptr, kCFNumberSInt32Type, &width));
-  base::apple::ScopedCFTypeRef<CFNumberRef> height_num(
-      CFNumberCreate(nullptr, kCFNumberSInt32Type, &height));
-  base::apple::ScopedCFTypeRef<CFNumberRef> pixel_format_num(
-      CFNumberCreate(nullptr, kCFNumberSInt32Type, &pixel_format));
-  CFDictionaryAddValue(properties.get(), kIOSurfaceWidth, width_num.get());
-  CFDictionaryAddValue(properties.get(), kIOSurfaceHeight, height_num.get());
-  CFDictionaryAddValue(properties.get(), kIOSurfacePixelFormat,
-                       pixel_format_num.get());
-
-  if (!planes.empty()) {
-    base::apple::ScopedCFTypeRef<CFMutableArrayRef> planes_array(
-        CFArrayCreateMutable(kCFAllocatorDefault, planes.size(),
-                             &kCFTypeArrayCallBacks));
-    for (const auto& plane : planes) {
-      base::apple::ScopedCFTypeRef<CFMutableDictionaryRef> plane_dict(
-          CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                    &kCFTypeDictionaryKeyCallBacks,
-                                    &kCFTypeDictionaryValueCallBacks));
-      base::apple::ScopedCFTypeRef<CFNumberRef> plane_width_num(
-          CFNumberCreate(nullptr, kCFNumberSInt32Type, &plane.width));
-      base::apple::ScopedCFTypeRef<CFNumberRef> plane_height_num(
-          CFNumberCreate(nullptr, kCFNumberSInt32Type, &plane.height));
-      CFDictionaryAddValue(plane_dict.get(), kIOSurfacePlaneWidth,
-                           plane_width_num.get());
-      CFDictionaryAddValue(plane_dict.get(), kIOSurfacePlaneHeight,
-                           plane_height_num.get());
-      if (plane.bytes_per_row > 0) {
-        base::apple::ScopedCFTypeRef<CFNumberRef> plane_bytes_per_row_num(
-            CFNumberCreate(nullptr, kCFNumberSInt32Type, &plane.bytes_per_row));
-        CFDictionaryAddValue(plane_dict.get(), kIOSurfacePlaneBytesPerRow,
-                             plane_bytes_per_row_num.get());
-      }
-      CFArrayAppendValue(planes_array.get(), plane_dict.get());
-    }
-    CFDictionaryAddValue(properties.get(), kIOSurfacePlaneInfo,
-                         planes_array.get());
-  }
-
-  return gfx::ScopedIOSurface(IOSurfaceCreate(properties.get()));
 }
 
 class IOSurfaceImageBackingFactoryTest : public SharedImageTestBase {
@@ -930,9 +869,10 @@ class IOSurfaceImageBackingFactoryVideoTest
       public testing::WithParamInterface<VideoUsageParam> {};
 
 // Test that the video representation exposes the backing IOSurface for a
-// MACOS_VIDEO_TOOLBOX-only image (e.g. a 2D OffscreenCanvas handed to the
-// VideoToolbox encoder) and for a SCANOUT | MACOS_VIDEO_TOOLBOX image (e.g.
-// camera capture or video decoder output).
+// VIDEO_ENCODE_ACCELERATOR-only image (e.g. a 2D OffscreenCanvas handed to the
+// VideoToolbox encoder), for a SCANOUT | VIDEO_ENCODE_ACCELERATOR image (e.g.
+// camera capture) and for a SCANOUT | VIDEO_DECODE image (video decoder
+// output).
 TEST_P(IOSurfaceImageBackingFactoryVideoTest, ProduceVideo) {
   const SharedImageUsageSet usage = GetParam().usage;
   auto mailbox = Mailbox::Generate();
@@ -981,16 +921,72 @@ TEST_P(IOSurfaceImageBackingFactoryVideoTest, ProduceVideo) {
 INSTANTIATE_TEST_SUITE_P(
     ,
     IOSurfaceImageBackingFactoryVideoTest,
-    testing::Values(VideoUsageParam{"VideoToolbox",
-                                    {SHARED_IMAGE_USAGE_DISPLAY_READ,
-                                     SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX}},
-                    VideoUsageParam{"ScanoutVideoToolbox",
-                                    {SHARED_IMAGE_USAGE_DISPLAY_READ,
-                                     SHARED_IMAGE_USAGE_SCANOUT,
-                                     SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX}}),
+    testing::Values(
+        VideoUsageParam{"VideoEncodeAccelerator",
+                        {SHARED_IMAGE_USAGE_DISPLAY_READ,
+                         SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR}},
+        VideoUsageParam{
+            "ScanoutVideoEncodeAccelerator",
+            {SHARED_IMAGE_USAGE_DISPLAY_READ, SHARED_IMAGE_USAGE_SCANOUT,
+             SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR}},
+        VideoUsageParam{
+            "ScanoutVideoDecode",
+            {SHARED_IMAGE_USAGE_DISPLAY_READ, SHARED_IMAGE_USAGE_SCANOUT,
+             SHARED_IMAGE_USAGE_VIDEO_DECODE}}),
     [](const testing::TestParamInfo<VideoUsageParam>& info) {
       return std::string(info.param.name);
     });
+
+// Test that the overlay representation honors IOSurfaceIsInUse() for a plain
+// scanout image, and ignores it for video decode and video encode images.
+// IOSurfaces of the latter are reported as in use for reasons unrelated to the
+// WindowServer (e.g. because they are wrapped in a CVPixelBuffer).
+TEST_F(IOSurfaceImageBackingFactoryTest, OverlayIsInUseByWindowServer) {
+  const struct {
+    SharedImageUsageSet usage;
+    bool expect_in_use;
+  } kTestCases[] = {
+      {{SHARED_IMAGE_USAGE_DISPLAY_READ, SHARED_IMAGE_USAGE_SCANOUT}, true},
+      {{SHARED_IMAGE_USAGE_DISPLAY_READ, SHARED_IMAGE_USAGE_SCANOUT,
+        SHARED_IMAGE_USAGE_VIDEO_DECODE},
+       false},
+      {{SHARED_IMAGE_USAGE_DISPLAY_READ, SHARED_IMAGE_USAGE_SCANOUT,
+        SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR},
+       false},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.usage.ToString());
+    auto mailbox = Mailbox::Generate();
+    const auto format = viz::SinglePlaneFormat::kBGRA_8888;
+    const gfx::Size size(4, 4);
+    auto backing = backing_factory_->CreateSharedImage(
+        mailbox,
+        {format, size, gfx::ColorSpace::CreateSRGB(), kTopLeft_GrSurfaceOrigin,
+         kOpaque_SkAlphaType, test_case.usage, "TestLabel"},
+        gpu::kNullSurfaceHandle, /*is_thread_safe=*/false);
+    ASSERT_NE(backing, nullptr);
+    backing->SetCleared();
+
+    // Mark the IOSurface as in use for the rest of this iteration.
+    const gfx::ScopedInUseIOSurface in_use_io_surface(
+        backing->GetGpuMemoryBufferHandle().io_surface().get(),
+        base::scoped_policy::RETAIN);
+    ASSERT_TRUE(IOSurfaceIsInUse(in_use_io_surface.get()));
+
+    std::unique_ptr<SharedImageRepresentationFactoryRef> factory_ref =
+        shared_image_manager_.Register(std::move(backing),
+                                       &memory_type_tracker_);
+
+    auto overlay_representation =
+        shared_image_manager_.ProduceOverlay(mailbox, &memory_type_tracker_);
+    ASSERT_NE(overlay_representation, nullptr);
+    auto scoped_read_access = overlay_representation->BeginScopedReadAccess();
+    ASSERT_NE(scoped_read_access, nullptr);
+    EXPECT_EQ(scoped_read_access->IsInUseByWindowServer(),
+              test_case.expect_in_use);
+  }
+}
 
 class MockProgressReporter : public gl::ProgressReporter {
  public:
@@ -1675,69 +1671,6 @@ class IOSurfaceImageBackingFactoryGMBTest
                                           &memory_type_tracker_);
   }
 };
-
-// Tests that CreateSharedImage rejects an IOSurface if its plane dimensions
-// do not match the expected dimensions for the requested SharedImageFormat.
-TEST_P(IOSurfaceImageBackingFactoryGMBTest, InconsistentPlaneSize) {
-  auto mailbox = Mailbox::Generate();
-  auto format = viz::MultiPlaneFormat::kNV12;
-  gfx::Size size(256, 256);
-  auto color_space = gfx::ColorSpace::CreateSRGB();
-  GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
-  SkAlphaType alpha_type = GetAlphaType(format);
-  SharedImageUsageSet usage = {SHARED_IMAGE_USAGE_GLES2_READ};
-
-  // Create an IOSurface with inconsistent plane height. For NV12, the UV plane
-  // (Plane 1) must be half the height of the Y plane (Plane 0).
-  std::vector<IOSurfacePlaneInfo> planes = {{.width = 256, .height = 256},
-                                            {.width = 128, .height = 1}};
-  gfx::ScopedIOSurface io_surface =
-      CreateIOSurfaceWithPlanes(size, '420v', planes);
-  ASSERT_TRUE(io_surface);
-
-  gfx::GpuMemoryBufferHandle handle(io_surface);
-
-  auto backing = backing_factory_->CreateSharedImage(
-      mailbox,
-      {format, size, color_space, surface_origin, alpha_type, usage,
-       "TestLabel"},
-      /*is_thread_safe=*/false, std::move(handle));
-
-  // Should fail because Plane 1 height is incorrect.
-  EXPECT_FALSE(backing);
-}
-
-// Tests that CreateSharedImage rejects an IOSurface if its plane stride
-// (bytes per row) is smaller than the minimum required for the plane.
-TEST_P(IOSurfaceImageBackingFactoryGMBTest, InconsistentPlaneStride) {
-  auto mailbox = Mailbox::Generate();
-  auto format = viz::MultiPlaneFormat::kNV12;
-  gfx::Size size(256, 256);
-  auto color_space = gfx::ColorSpace::CreateSRGB();
-  GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
-  SkAlphaType alpha_type = GetAlphaType(format);
-  SharedImageUsageSet usage = {SHARED_IMAGE_USAGE_GLES2_READ};
-
-  // Create an IOSurface with correct plane dimensions but an explicitly
-  // small bytes per row for one of the planes.
-  std::vector<IOSurfacePlaneInfo> planes = {
-      {.width = 256, .height = 256, .bytes_per_row = 256},
-      {.width = 128, .height = 128, .bytes_per_row = 128}};
-  gfx::ScopedIOSurface io_surface =
-      CreateIOSurfaceWithPlanes(size, '420v', planes);
-  ASSERT_TRUE(io_surface);
-
-  gfx::GpuMemoryBufferHandle handle(io_surface);
-
-  auto backing = backing_factory_->CreateSharedImage(
-      mailbox,
-      {format, size, color_space, surface_origin, alpha_type, usage,
-       "TestLabel"},
-      /*is_thread_safe=*/false, std::move(handle));
-
-  // Should fail because Plane 1 stride is too small.
-  EXPECT_FALSE(backing);
-}
 
 TEST_P(IOSurfaceImageBackingFactoryGMBTest, Basic) {
   auto format = get_format();

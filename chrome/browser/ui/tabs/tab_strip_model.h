@@ -760,16 +760,22 @@ class TabStripModel {
   // returns nullopt.
   std::optional<tab_groups::TabGroupId> GetFocusedGroup() const;
 
-  // Enters focus mode for `group`.
-  void EnterFocusMode(const tab_groups::TabGroupId& group);
+  // Enters focus mode for `group`, recording `entry_point` (if provided) in
+  // TabGroups.Focus.EntryPoint.
+  void EnterFocusMode(
+      const tab_groups::TabGroupId& group,
+      std::optional<TabGroupFocusEntryPoint> entry_point = std::nullopt);
 
   // Non-group focus: creates an ephemeral group from the tabs at `indices` or
   // `tabs` and enters focus mode for it. Ephemeral groups only exist to back
   // focus mode and cannot be created any other way. `indices` must be sorted
   // in ascending order. Returns the new group.
-  tab_groups::TabGroupId EnterFocusMode(const std::vector<int>& indices);
   tab_groups::TabGroupId EnterFocusMode(
-      const std::vector<tabs::TabHandle>& tabs);
+      const std::vector<int>& indices,
+      std::optional<TabGroupFocusEntryPoint> entry_point = std::nullopt);
+  tab_groups::TabGroupId EnterFocusMode(
+      const std::vector<tabs::TabHandle>& tabs,
+      std::optional<TabGroupFocusEntryPoint> entry_point = std::nullopt);
 
   // Exits focus mode, recording `reason` (if provided) in
   // TabGroups.Focus.ExitReason. If an ephemeral (non-group focus) group was
@@ -912,10 +918,14 @@ class TabStripModel {
                                          int browser_index);
 
   // Returns true if 'CommandToggleSiteMuted' will mute. `context_tab` is the
-  // tab supplied to `ExecuteContextMenuCommand`.
+  // tab supplied to `ExecuteContextMenuCommand`. Considers per-tab mute
+  // overrides (e.g. from extensions, AppleScript, or the tab audio indicator)
+  // in addition to site-level sound settings.
   bool WillContextMenuMuteSites(tabs::TabHandle context_tab);
 
-  // Sets the sound content setting for each site for `tabs`.
+  // Applies `mute` to `tabs`: updates each tab's site sound content setting
+  // when it differs from `mute`, and clears any per-tab mute override on `tabs`
+  // so they follow site-level rules again.
   void SetSitesMuted(const std::vector<tabs::TabHandle>& tabs, bool mute) const;
 
   // Returns true if 'CommandTogglePinned' will pin. `context_tab` is the tab
@@ -980,6 +990,11 @@ class TabStripModel {
   // consistency with the user's intended action (to get rid of the group).
   void GroupCloseStopped(const tab_groups::TabGroupId& group);
 
+  // Notifies observers that closing `tab` was cancelled for `reason`.
+  void NotifyTabCloseCancelled(
+      tabs::TabHandle tab,
+      TabStripModelObserver::TabCloseCancelReason reason);
+
   // Serialise this object into a trace.
   void WriteIntoTrace(perfetto::TracedValue context) const;
 
@@ -1040,6 +1055,14 @@ class TabStripModel {
       const std::optional<tab_groups::TabGroupId>& old_focused_group,
       const std::optional<tab_groups::TabGroupId>& new_focused_group);
 
+  // Tracks continuous user-initiated Focus Mode sessions across group switches
+  // and ephemeral promotions.
+  void StartOrContinueFocusCujSession(
+      std::optional<TabGroupFocusEntryPoint> entry_point);
+  void FinishFocusCujSession(std::optional<TabGroupFocusExitReason> reason);
+  void AbortFocusCujSession();
+  void OnFocusCujGroupPromoted(const tab_groups::TabGroupId& group_id);
+
   // Notify observers that a `group` was created.
   void NotifyTabGroupVisualsChanged(const tab_groups::TabGroupId& group_id,
                                     TabGroupChange::VisualsChange visuals);
@@ -1057,8 +1080,7 @@ class TabStripModel {
   // split related observations within the group.
   void NotifyTabGroupDetached(
       tabs::TabGroupTabCollection* group_collection,
-      std::map<split_tabs::SplitTabId,
-               std::vector<std::pair<tabs::TabInterface*, int>>>
+      std::map<split_tabs::SplitTabId, std::vector<tabs::TabHandle>>
           splits_in_group);
 
   // Notify observers that `group` is attached to the model. This also sends
@@ -1075,7 +1097,7 @@ class TabStripModel {
   // Notify observers that split with `split_id` has been created.
   void NotifySplitTabCreated(
       split_tabs::SplitTabId split_id,
-      const std::vector<std::pair<tabs::TabInterface*, int>>& tabs_with_indices,
+      const std::vector<tabs::TabHandle>& tab_handles,
       SplitTabChange::SplitTabAddReason reason,
       const split_tabs::SplitTabVisualData& visual_data,
       std::optional<split_tabs::SplitTabCreatedSource> source = std::nullopt);
@@ -1091,20 +1113,19 @@ class TabStripModel {
   // Notify observers that contents of a split has been reordered.
   void NotifySplitTabContentsUpdated(
       split_tabs::SplitTabId split_id,
-      const std::vector<std::pair<tabs::TabInterface*, int>>& prev_tabs,
-      const std::vector<std::pair<tabs::TabInterface*, int>>& new_tabs);
+      const std::vector<tabs::TabHandle>& prev_tabs,
+      const std::vector<tabs::TabHandle>& new_tabs);
 
   // Notify observers that split with `split_id` has been removed.
-  void NotifySplitTabRemoved(
-      split_tabs::SplitTabId split_id,
-      const std::vector<std::pair<tabs::TabInterface*, int>>& tabs_with_indices,
-      SplitTabChange::SplitTabRemoveReason reason);
+  void NotifySplitTabRemoved(split_tabs::SplitTabId split_id,
+                             const std::vector<tabs::TabHandle>& tab_handles,
+                             SplitTabChange::SplitTabRemoveReason reason);
 
   // Notify observers that a split was detached from this tabstrip model.
   // This also sends any group related notification.
   void NotifySplitTabDetached(
       tabs::SplitTabCollection* split_collection,
-      std::vector<std::pair<tabs::TabInterface*, int>> tabs_in_split,
+      std::vector<tabs::TabHandle> tabs_in_split,
       std::optional<tab_groups::TabGroupId> previous_group_state);
 
   // Notify observers that a split was attached to this tabstrip model.
@@ -1328,7 +1349,9 @@ class TabStripModel {
 
   // Enters / exits focus mode. Used by `EnterFocusMode()` / `ExitFocusMode()`
   // and by other mutations that change focus as a side effect.
-  void EnterFocusModeImpl(const tab_groups::TabGroupId& group);
+  void EnterFocusModeImpl(
+      const tab_groups::TabGroupId& group,
+      std::optional<TabGroupFocusEntryPoint> entry_point = std::nullopt);
   void ExitFocusModeImpl(std::optional<TabGroupFocusExitReason> reason);
 
   // Runs when the runner returned by `TakeEphemeralGroupRemovalLock()` runs or
@@ -1510,12 +1533,10 @@ class TabStripModel {
 
   // Determine where to shift selection after a tab or collection is closed.
   std::optional<int> DetermineNewSelectedIndex(
-      std::variant<tabs::DanglingUntriagedTabInterface,
-                   tabs::DanglingUntriagedTabCollection> tab_or_collection)
-      const;
+      tabs::ChildPtr tab_or_collection) const;
 
-  std::vector<std::pair<tabs::TabInterface*, int>> GetTabsAndIndicesInSplit(
-      split_tabs::SplitTabId split_id);
+  std::vector<tabs::TabHandle> GetTabHandlesInSplit(
+      split_tabs::SplitTabId split_id) const;
 
   // Returns [start, end) where the leftmost tab in the split has index start
   // and the rightmost tab in the split has index end - 1.
@@ -1572,6 +1593,18 @@ class TabStripModel {
   tabs::TabStripModelSelectionState GetSelectionStateFrom(
       const ui::ListSelectionModel&);
 
+  // Creates a `TabStripSelectionChange` initialized with `old_selection_state`
+  // as both the old and new selection state so that `active_tab_changed()` and
+  // `selection_changed()` are initially false.
+  TabStripSelectionChange CreateSelectionChange(
+      const tabs::TabStripModelSelectionState& old_selection_state) const;
+
+  // Updates the `new_*` fields of `selection` from `new_selection_state` after
+  // a model or selection mutation completes.
+  void UpdateNewSelectionState(
+      TabStripSelectionChange& selection,
+      const tabs::TabStripModelSelectionState& new_selection_state) const;
+
   // The WebContents data currently hosted within this TabStripModel. This must
   // be kept in sync with `selection_model_`.
   std::unique_ptr<tabs::TabStripCollection> contents_data_;
@@ -1591,7 +1624,7 @@ class TabStripModel {
       UncheckedAndDanglingUntriaged observers_;
 
   // A profile associated with this TabStripModel.
-  raw_ptr<Profile, AcrossTasksDanglingUntriaged> profile_;
+  raw_ptr<Profile> profile_;
 
   // True if all tabs are currently being closed via CloseAllTabs.
   bool closing_all_ = false;
@@ -1627,6 +1660,21 @@ class TabStripModel {
   // The ephemeral group kept in the model by an outstanding removal lock (see
   // `TakeEphemeralGroupRemovalLock()`).
   std::optional<tab_groups::TabGroupId> locked_ephemeral_group_;
+
+  // Tracks a continuous user-initiated Focus Mode session on a regular profile
+  // across group switches and ephemeral promotions (unlike
+  // `focus_mode_session_start_time_`, which resets per focus slice).
+  struct FocusCujSession {
+    bool is_group_session = false;
+    base::TimeTicks start_time;
+    int group_switches = 0;
+    bool promoted = false;
+
+    bool is_persistent_group_session() const {
+      return is_group_session || promoted;
+    }
+  };
+  std::optional<FocusCujSession> focus_cuj_session_;
 
   base::WeakPtrFactory<TabStripModel> weak_factory_{this};
 };

@@ -12,10 +12,10 @@
 
 #include "base/types/expected.h"
 #include "base/types/pass_key.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/tools/observation_delay_controller.h"
 #include "chrome/browser/actor/tools/registry/tool_definition.h"
 #include "chrome/common/actor.mojom.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/task_id.h"
 #include "ui/gfx/geometry/point.h"
 #include "url/gurl.h"
@@ -23,10 +23,11 @@
 
 namespace actor {
 
+class ExecutionEngine;
+class ExecutionEngineDispatcher;
+class PageToolRequest;
 class Tool;
 class ToolDelegate;
-class ExecutionEngine;
-class PageToolRequest;
 class ToolRequestVisitorFunctor;
 
 // Base class for all tool requests. For tools scoped to a tab (e.g. History
@@ -49,9 +50,6 @@ class ToolRequest {
   static std::optional<ToolDefinition> GetToolDefinition();
 
   bool IsTabScoped() const;
-
-  // Returns true if this action will add a tab to the set of observed tasks.
-  virtual bool AddsTabToObservationSet() const;
 
   // Returns the URL to record in the journal when recording entries for this
   // request. This may be empty for requests that aren't tied to a frame/tab or
@@ -89,6 +87,11 @@ class ToolRequest {
   // ToolRequest is added.
   virtual std::string_view Name() const = 0;
 
+  // Returns true if this tool request should skip side effects such as
+  // recording UMA metrics, observation policy voting, and dispatching UI
+  // events.
+  virtual bool SkipsSideEffects() const;
+
   // Used by ConvertToVariantFn to convert a polymorphic ToolRequest object into
   // the proper ToolRequestVariant type.
   virtual void Apply(ToolRequestVisitorFunctor&) const = 0;
@@ -109,6 +112,12 @@ class ToolRequest {
   // Instantiates the tool requested by this object.
   virtual CreateToolResult CreateTool(TaskId task_id,
                                       ToolDelegate& tool_delegate) const = 0;
+
+  // Returns a dispatcher if this request is a composite tool implemented in
+  // terms of other ToolRequests, or nullptr for tool instantiating requests.
+  // Dispatcher and Tool are mutually exclusive in a ToolRequest: if a request
+  // generates a dispatcher, ExecutionEngine will not call CreateTool().
+  virtual std::unique_ptr<ExecutionEngineDispatcher> CreateDispatcher() const;
 
   // Gets origin associated with the tool request, if one exists. Right now only
   // navigate requests have this origin. When origin gating is enabled, these

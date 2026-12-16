@@ -38,6 +38,7 @@
 #import "components/infobars/core/infobar.h"
 #import "components/infobars/core/infobar_manager.h"
 #import "components/optimization_guide/core/delivery/test_optimization_guide_model_provider.h"
+#import "components/optimization_guide/core/feature_registry/feature_registration.h"
 #import "components/optimization_guide/core/model_execution/remote_model_executor.h"
 #import "components/optimization_guide/core/model_quality/model_quality_log_entry.h"
 #import "components/optimization_guide/core/optimization_guide_proto_util.h"
@@ -61,6 +62,7 @@
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/contextual_cueing/contextual_cueing_cap_tracker_service_factory.h"
+#import "ios/chrome/browser/intelligence/contextual_cueing/contextual_cueing_prefs.h"
 #import "ios/chrome/browser/intelligence/contextual_cueing/features.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/intelligence/on_device_category_classifier/in_process_category_classification_service.h"
@@ -471,6 +473,14 @@ class ContextualCueingTabHelperTest : public PlatformTest {
     tab_helper->CancelClassification();
   }
 
+  void SetCueState(
+      ContextualCueingTabHelper* tab_helper,
+      ContextualCueUiType ui_type,
+      std::optional<page_content_annotations::CategoryType> category) {
+    tab_helper->cue_ui_type_ = ui_type;
+    tab_helper->active_category_type_ = category;
+  }
+
   // Simulates the model execution request issued for `url` completing with
   // `response`, bypassing the fake service so the test can interleave state
   // changes between the request and its response.
@@ -833,7 +843,7 @@ TEST_F(ContextualCueingTabHelperTest, AgeRestrictionBlocksMES) {
   tab_helper->AddObserver(&observer);
 
   std::vector<page_content_annotations::Category> categories = {
-      {page_content_annotations::CategoryType::kEducation, 0.85f}};
+      {page_content_annotations::CategoryType::kShopping, 0.85f}};
 
   OnPageClassified(tab_helper, test_url, categories);
 
@@ -882,7 +892,7 @@ TEST_F(ContextualCueingTabHelperTest, RecordCueInteractions) {
               ShouldTriggerHelpUI(testing::Ref(
                   feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillOnce(testing::Return(true));
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
 
   EXPECT_CALL(*mock_tracker_,
               Dismissed(testing::Ref(
@@ -894,7 +904,7 @@ TEST_F(ContextualCueingTabHelperTest, RecordCueInteractions) {
               ShouldTriggerHelpUI(testing::Ref(
                   feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillOnce(testing::Return(true));
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
 
   EXPECT_CALL(
       *mock_tracker_,
@@ -1496,6 +1506,87 @@ TEST_F(ContextualCueingTabHelperTest,
                                      1);
 }
 
+// Tests that an otherwise eligible user is not shown cues when the
+// `ChromeSuggestionsSettings` enterprise policy disables suggestions.
+TEST_F(ContextualCueingTabHelperTest,
+       ChromeSuggestionsPolicyDisabledBlocksClassification) {
+  base::HistogramTester histogram_tester;
+  web_state_->SetCurrentURL(GURL("https://example.com/store/item123"));
+  profile_->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->PageLoaded(web_state_.get(),
+                         web::PageLoadCompletionStatus::SUCCESS);
+
+  EXPECT_FALSE(
+      fake_page_classification_service_->last_classified_web_state_id_.valid());
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueingDecisionHistogram,
+      ContextualCueingDecision::kDisabledByEnterprisePolicy, 1);
+}
+
+// Tests that the `ChromeSuggestionsSettings` enterprise policy is still
+// enforced when thresholds are ignored for testing.
+TEST_F(ContextualCueingTabHelperTest,
+       ChromeSuggestionsPolicyEnforcedWhenThresholdsIgnored) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeaturesAndParameters(
+      {{kGeminiContextualSuggestionsCues,
+        {{kGeminiContextualSuggestionsCuesIgnoreThresholdsParam, "true"}}}},
+      {});
+  base::HistogramTester histogram_tester;
+  web_state_->SetCurrentURL(GURL("https://example.com/store/item123"));
+  profile_->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->PageLoaded(web_state_.get(),
+                         web::PageLoadCompletionStatus::SUCCESS);
+
+  EXPECT_FALSE(tab_helper->GetCategories().has_value());
+  EXPECT_FALSE(
+      fake_page_classification_service_->last_classified_web_state_id_.valid());
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueingDecisionHistogram,
+      ContextualCueingDecision::kDisabledByEnterprisePolicy, 1);
+}
+
+// Tests that disabling suggestions through the `ChromeSuggestionsSettings`
+// enterprise policy while the browser is running cancels in-flight
+// classification.
+TEST_F(ContextualCueingTabHelperTest,
+       ChromeSuggestionsPolicyDisabledCancelsClassification) {
+  fake_page_classification_service_->set_auto_respond(false);
+  web_state_->SetCurrentURL(GURL("https://example.com/store/item123"));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->PageLoaded(web_state_.get(),
+                         web::PageLoadCompletionStatus::SUCCESS);
+  ASSERT_EQ(fake_page_classification_service_->last_classified_web_state_id_,
+            web_state_->GetUniqueIdentifier());
+  ASSERT_TRUE(
+      fake_page_classification_service_->cancelled_web_state_ids_.empty());
+
+  profile_->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  EXPECT_FALSE(tab_helper->GetCategories().has_value());
+  ASSERT_EQ(fake_page_classification_service_->cancelled_web_state_ids_.size(),
+            1u);
+  EXPECT_EQ(fake_page_classification_service_->cancelled_web_state_ids_[0],
+            web_state_->GetUniqueIdentifier());
+}
+
 // Tests that clearing the Gemini consent (e.g. on sign-out) cancels in-flight
 // classification for a user who was only eligible through the consented tier.
 TEST_F(ContextualCueingTabHelperTest, ConsentClearedCancelsClassification) {
@@ -1666,7 +1757,7 @@ TEST_F(ContextualCueingTabHelperTest, FETDismissedOnTabHideOrInvalidation) {
               ShouldTriggerHelpUI(testing::Ref(
                   feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillOnce(testing::Return(true));
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
 
   EXPECT_CALL(*mock_tracker_,
               Dismissed(testing::Ref(
@@ -1675,10 +1766,10 @@ TEST_F(ContextualCueingTabHelperTest, FETDismissedOnTabHideOrInvalidation) {
   tab_helper->WasHidden(web_state_.get());
 }
 
-// Tests that when FET rejects ShouldTriggerHelpUI during RecordCueShown, the
-// decision kTargetFeatureNotEligible is recorded, CapTracker is not updated,
-// and the cue is invalidated so callers stop showing the chip.
-TEST_F(ContextualCueingTabHelperTest, RecordCueShownBlockedByFET) {
+// Tests that when FET rejects ShouldTriggerHelpUI during BeginCuePresentation,
+// the decision kTargetFeatureNotEligible is recorded, CapTracker is not
+// updated, and the cue is invalidated so callers stop showing the chip.
+TEST_F(ContextualCueingTabHelperTest, BeginCuePresentationBlockedByFET) {
   base::HistogramTester histogram_tester;
   const GURL test_url("https://example.com/store/item1");
   web_state_->SetCurrentURL(test_url);
@@ -1707,7 +1798,7 @@ TEST_F(ContextualCueingTabHelperTest, RecordCueShownBlockedByFET) {
                   feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillOnce(testing::Return(false));
 
-  EXPECT_FALSE(tab_helper->RecordCueShown());
+  EXPECT_FALSE(tab_helper->BeginCuePresentation());
 
   // The cue is dropped and observers are told to tear down the chip.
   EXPECT_FALSE(tab_helper->GetContextualCue().has_value());
@@ -1737,7 +1828,7 @@ TEST_F(ContextualCueingTabHelperTest, FETDismissedOnDestruction) {
               ShouldTriggerHelpUI(testing::Ref(
                   feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillOnce(testing::Return(true));
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
 
   EXPECT_CALL(*mock_tracker_,
               Dismissed(testing::Ref(
@@ -1755,7 +1846,8 @@ TEST_F(ContextualCueingTabHelperTest,
       {{kPageClassification,
         {{kPageClassificationModeParam, "verticals_only"}}},
        {kGeminiContextualSuggestionsCues,
-        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"}}},
+        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"},
+         {kEducationClassifierThreshold.name, "0.5"}}},
        {kPageActionMenu, {}}},
       {});
 
@@ -1906,7 +1998,8 @@ TEST_F(ContextualCueingTabHelperTest,
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeaturesAndParameters(
       {{kGeminiContextualSuggestionsCues,
-        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"}}},
+        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"},
+         {kEducationClassifierThreshold.name, "0.5"}}},
        {kPageClassification,
         {{kPageClassificationModeParam, "on_device_with_fallback"}}},
        {kPageActionMenu, {}}},
@@ -1966,7 +2059,8 @@ TEST_F(ContextualCueingTabHelperTest, TestMode_VerticalsOnly) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeaturesAndParameters(
       {{kGeminiContextualSuggestionsCues,
-        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"}}},
+        {{kGeminiContextualSuggestionsCuesServerModelExecutionParam, "true"},
+         {kEducationClassifierThreshold.name, "0.5"}}},
        {kPageClassification,
         {{kPageClassificationModeParam, "verticals_only"}}},
        {kPageActionMenu, {}}},
@@ -2017,7 +2111,7 @@ TEST_F(ContextualCueingTabHelperTest, TestMode_VerticalsOnly) {
   EXPECT_EQ(observer.cue_call_count_, 1);
 
   // Dismissing the cue switches Education to Omnibox Chip UI permanently.
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
   tab_helper->RecordCueDismissed();
   EXPECT_EQ(
       ContextualCueingCapTrackerServiceFactory::GetForProfile(profile_.get())
@@ -2096,11 +2190,11 @@ TEST_F(ContextualCueingTabHelperTest,
   EXPECT_EQ(fake_page_classification_service_->last_classified_web_state_id_,
             web_state_->GetUniqueIdentifier());
 
-  // Cue was received with Message UI and RecordCueShown succeeds despite FET
-  // returning false.
+  // Cue was received with Message UI and BeginCuePresentation succeeds despite
+  // FET returning false.
   EXPECT_EQ(tab_helper->GetContextualCueUiType(),
             ContextualCueUiType::kMessage);
-  EXPECT_TRUE(tab_helper->RecordCueShown());
+  EXPECT_TRUE(tab_helper->BeginCuePresentation());
   tab_helper->RecordCueDismissed();
 
   // After dismissal in default UI mode, the vertical transitions to
@@ -2478,13 +2572,42 @@ TEST_F(ContextualCueingTabHelperTest, TestShowContextualCueChip_Success) {
       updateBadgeConfig:[OCMArg checkWithBlock:^BOOL(
                                     LocationBarBadgeConfiguration* config) {
         return config.badgeType ==
-                   LocationBarBadgeType::kGeminiContextualCueChip &&
+                   LocationBarBadgeType::kGeminiServerContextualCueChip &&
                [config.badgeText isEqualToString:@"Summarize"] &&
                config.shouldHideBadgeAfterChipCollapse;
       }]]);
 
   EXPECT_TRUE(tab_helper->ShowContextualCueChip(mock_badge_handler));
   EXPECT_NSEQ(tab_helper->GetContextualCuePrompt(), @"Summarize this article");
+  EXPECT_OCMOCK_VERIFY(mock_badge_handler);
+}
+
+// Tests that `ShowContextualCueChip()` fails and does not show the badge if the
+// Feature Engagement Tracker rejects the cue.
+TEST_F(ContextualCueingTabHelperTest,
+       TestShowContextualCueChip_RejectedByFeatureEngagement) {
+  web_state_->SetCurrentURL(GURL("https://example.com/article"));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+
+  optimization_guide::proto::ContextualCue cue;
+  cue.mutable_gemini_in_chrome_surface()->set_prompt("Summarize this article");
+  cue.mutable_anchored_message_cue()->set_action_text("Summarize");
+  NotifyContextualCueReceived(tab_helper, cue);
+  ASSERT_TRUE(tab_helper->GetContextualCue().has_value());
+
+  EXPECT_CALL(*mock_tracker_,
+              ShouldTriggerHelpUI(testing::Ref(
+                  feature_engagement::kIPHiOSGeminiContextualCueChip)))
+      .WillOnce(testing::Return(false));
+  id mock_badge_handler =
+      OCMStrictProtocolMock(@protocol(LocationBarBadgeCommands));
+  OCMReject([mock_badge_handler updateBadgeConfig:[OCMArg any]]);
+
+  EXPECT_FALSE(tab_helper->ShowContextualCueChip(mock_badge_handler));
+
+  EXPECT_FALSE(tab_helper->GetContextualCue().has_value());
   EXPECT_OCMOCK_VERIFY(mock_badge_handler);
 }
 
@@ -2887,7 +3010,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   ContextualCueLogEvent clicked_event;
   ExpectShownThenClicked(&shown_event, &clicked_event);
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   // Invoking Gemini invalidates the cue in a posted task.
   tab_helper_->SetGeminiInvoked(true);
   ASSERT_TRUE(base::test::RunUntil(
@@ -2923,9 +3046,9 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest, EachShowHasFreshCueId) {
         events.push_back(std::move(event));
       });
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueDismissed();
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
 
   ASSERT_THAT(events,
@@ -2943,7 +3066,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest, SecondClickLogsNothing) {
   ContextualCueLogEvent clicked_event;
   ExpectShownThenClicked(&shown_event, &clicked_event);
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
   tab_helper_->RecordCueClicked();
 }
@@ -2954,7 +3077,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest, DismissLogsNothing) {
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
   ExpectOnlyShown();
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueDismissed();
   tab_helper_->RecordCueClicked();
 }
@@ -2965,7 +3088,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
        RejectedShowEndsPreviousPresentation) {
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
   ExpectOnlyShown();
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   // Hiding the tab drops the cue and ends the Feature Engagement Tracker
   // session, but keeps the presentation.
   web_state_->WasHidden();
@@ -2975,18 +3098,18 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
               testing::Ref(feature_engagement::kIPHiOSGeminiContextualCueChip)))
       .WillByDefault(testing::Return(false));
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
-  ASSERT_FALSE(tab_helper_->RecordCueShown());
+  ASSERT_FALSE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
 }
 
 // Tests that a navigation to a new page ends the presentation, as it tears the
-// cue down, so that a later click (e.g. on the legacy chip) logs nothing.
+// cue down, so that a later click logs nothing.
 TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
        ClickAfterNavigationLogsNothing) {
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
   ExpectOnlyShown();
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   SimulateNavigation(GURL("https://example.com/store/item2"),
                      /*is_same_document=*/false);
   tab_helper_->RecordCueClicked();
@@ -3001,7 +3124,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   ContextualCueLogEvent clicked_event;
   ExpectShownThenClicked(&shown_event, &clicked_event);
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   SimulateNavigation(GURL(std::string(kCuePageUrl) + "#reviews"),
                      /*is_same_document=*/true);
   ASSERT_TRUE(tab_helper_->GetContextualCue().has_value());
@@ -3019,7 +3142,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   ContextualCueLogEvent clicked_event;
   ExpectShownThenClicked(&shown_event, &clicked_event);
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   web_state_->WasHidden();
   ASSERT_FALSE(tab_helper_->GetContextualCue().has_value());
   tab_helper_->RecordCueClicked();
@@ -3034,7 +3157,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
   ExpectOnlyShown();
 
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   profile_->GetPrefs()->SetBoolean(prefs::kIOSGeminiSuggestionsSetting, false);
   tab_helper_->RecordCueClicked();
 }
@@ -3052,7 +3175,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
 
   EXPECT_CALL(*mock_service_, LogContextualCueEvent).Times(0);
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
 }
 
@@ -3067,7 +3190,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
 
   EXPECT_CALL(*mock_service_, LogContextualCueEvent).Times(0);
-  EXPECT_FALSE(tab_helper_->RecordCueShown());
+  EXPECT_FALSE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
 }
 
@@ -3088,7 +3211,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   otr_tab_helper->SetContextualCueForTesting(CreatePresentableCue());
 
   EXPECT_CALL(*mock_service_, LogContextualCueEvent).Times(0);
-  ASSERT_TRUE(otr_tab_helper->RecordCueShown());
+  ASSERT_TRUE(otr_tab_helper->BeginCuePresentation());
   otr_tab_helper->RecordCueClicked();
 }
 
@@ -3097,7 +3220,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest, NoEventsWithoutCue) {
   ASSERT_FALSE(tab_helper_->GetContextualCue().has_value());
 
   EXPECT_CALL(*mock_service_, LogContextualCueEvent).Times(0);
-  EXPECT_TRUE(tab_helper_->RecordCueShown());
+  EXPECT_TRUE(tab_helper_->BeginCuePresentation());
   tab_helper_->RecordCueClicked();
 }
 
@@ -3117,7 +3240,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   EXPECT_CALL(*mock_service_,
               LogContextualCueEvent(IsCueEvent(ContextualCueLogEvent::SHOWN)))
       .WillOnce(testing::SaveArg<0>(&shown_event));
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
 
   EXPECT_THAT(
       shown_event.cue_context().recent_pages(),
@@ -3141,7 +3264,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
       .WillRepeatedly(testing::SaveArg<0>(&shown_event));
 
   ASSERT_NO_FATAL_FAILURE(ReceiveCueFromServer());
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
   ASSERT_THAT(shown_event.cue_context().recent_pages(),
               base::test::IsJson(base::ListValue().Append(
                   CreateRecentPage(kBackgroundTabUrl1, kBackgroundTabTitle1))));
@@ -3150,7 +3273,7 @@ TEST_F(ContextualCueingTabHelperPrivateInsightsTest,
   // session, so that another cue can be shown.
   web_state_->WasHidden();
   tab_helper_->SetContextualCueForTesting(CreatePresentableCue());
-  ASSERT_TRUE(tab_helper_->RecordCueShown());
+  ASSERT_TRUE(tab_helper_->BeginCuePresentation());
 
   EXPECT_THAT(shown_event.cue_context().recent_pages(),
               base::test::IsJson(base::ListValue()));
@@ -3266,6 +3389,58 @@ TEST_F(ContextualCueingTabHelperTest,
       profile.get()));
 }
 
+// Tests that `InProcessCategoryClassificationService` is not warmed up on
+// creation when the `ChromeSuggestionsSettings` enterprise policy disables
+// suggestions, even for an otherwise eligible user.
+TEST_F(ContextualCueingTabHelperTest,
+       DoesNotWarmUpOnDeviceClassifierWhenChromeSuggestionsDisabledByPolicy) {
+  std::unique_ptr<TestProfileIOS> profile = BuildLazyClassifierTestProfile(
+      /*consented=*/true, /*history_sync_enabled=*/true);
+  profile->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  web::FakeWebState web_state;
+  web_state.SetBrowserState(profile.get());
+  web_state.SetCurrentURL(GURL("chrome://newtab/"));
+  ContextualCueingTabHelper::CreateForWebState(&web_state);
+
+  EXPECT_FALSE(
+      InProcessCategoryClassificationServiceFactory::GetForProfileIfExists(
+          profile.get()));
+}
+
+// Tests that `InProcessCategoryClassificationService` warms up when the
+// `ChromeSuggestionsSettings` enterprise policy is changed back to enabled
+// while the browser is running.
+TEST_F(ContextualCueingTabHelperTest,
+       WarmsUpOnDeviceClassifierWhenChromeSuggestionsReenabledByPolicy) {
+  std::unique_ptr<TestProfileIOS> profile = BuildLazyClassifierTestProfile(
+      /*consented=*/true, /*history_sync_enabled=*/true);
+  profile->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  web::FakeWebState web_state;
+  web_state.SetBrowserState(profile.get());
+  web_state.SetCurrentURL(GURL("chrome://newtab/"));
+  ContextualCueingTabHelper::CreateForWebState(&web_state);
+  ASSERT_FALSE(
+      InProcessCategoryClassificationServiceFactory::GetForProfileIfExists(
+          profile.get()));
+
+  profile->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kEnabled));
+
+  EXPECT_TRUE(
+      InProcessCategoryClassificationServiceFactory::GetForProfileIfExists(
+          profile.get()));
+}
+
 // Tests that `InProcessCategoryClassificationService` is not instantiated for
 // unconsented users, and warms up immediately when the user grants Helios
 // consent (`prefs::kIOSBwgConsent`) and enables History Sync.
@@ -3320,6 +3495,39 @@ TEST_F(ContextualCueingTabHelperTest,
   EXPECT_TRUE(
       InProcessCategoryClassificationServiceFactory::GetForProfileIfExists(
           profile.get()));
+}
+
+// Tests that disabling suggestions through the `ChromeSuggestionsSettings`
+// enterprise policy mid-session invalidates a presented cue and removes its
+// infobar.
+TEST_F(ContextualCueingTabHelperTest,
+       ChromeSuggestionsPolicyDisabledDismissesPresentedCue) {
+  web_state_->SetCurrentURL(GURL("https://example.com/store/item123"));
+  web_state_->SetNavigationManager(
+      std::make_unique<web::FakeNavigationManager>());
+  InfoBarManagerImpl::CreateForWebState(web_state_.get());
+  infobars::InfoBarManager* infobar_manager =
+      InfoBarManagerImpl::FromWebState(web_state_.get());
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  TestCueingObserver observer;
+  tab_helper->AddObserver(&observer);
+
+  NotifyContextualCueReceived(tab_helper, CreatePresentableCue());
+  ASSERT_EQ(infobar_manager->infobars().size(), 1u);
+  ASSERT_EQ(observer.invalidated_call_count_, 0);
+
+  profile_->GetPrefs()->SetInteger(
+      optimization_guide::prefs::kChromeSuggestionsSettings,
+      static_cast<int>(optimization_guide::prefs::
+                           ChromeSuggestionsSettingsPolicyState::kDisabled));
+
+  EXPECT_FALSE(tab_helper->GetContextualCue().has_value());
+  EXPECT_EQ(infobar_manager->infobars().size(), 0u);
+  EXPECT_EQ(observer.invalidated_call_count_, 1);
+
+  tab_helper->RemoveObserver(&observer);
 }
 
 // Tests that disabling History Sync mid-session invalidates an active cue and
@@ -3381,6 +3589,467 @@ TEST_F(ContextualCueingTabHelperTest,
   EXPECT_FALSE(
       InProcessCategoryClassificationServiceFactory::GetForProfileIfExists(
           profile.get()));
+}
+
+// Tests that showing a cue after visible-tab classification records form
+// factor, category, and latency, and that a terminal click interaction is
+// recorded once even if the cue is invalidated before clicking or clicked
+// twice.
+TEST_F(ContextualCueingTabHelperTest,
+       BeginCuePresentationAndClickedRecordsCoreMetricsOnce) {
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/product");
+  web_state_->SetCurrentURL(url);
+  web_state_->SetNavigationManager(
+      std::make_unique<web::FakeNavigationManager>());
+  InfoBarManagerImpl::CreateForWebState(web_state_.get());
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+
+  fake_opt_guide_service_->SetResponse(
+      optimization_guide::ModelBasedCapabilityKey::kContextualCueing,
+      CreateTestCueResponse("Buy now", "Explore deals"),
+      "optimization_guide.proto.ContextualCueingResponse");
+  std::vector<page_content_annotations::Category> categories = {
+      {page_content_annotations::CategoryType::kShopping, 0.85f}};
+  OnPageClassified(tab_helper, url, categories);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return tab_helper->GetContextualCue().has_value(); }));
+
+  histogram_tester.ExpectUniqueSample(kContextualCueFormFactorShownHistogram,
+                                      CueFormFactor::kAnchoredMessage, 1);
+  histogram_tester.ExpectUniqueSample(kContextualCueShownCategoryHistogram,
+                                      IOSContextualCueCategory::kShopping, 1);
+  histogram_tester.ExpectTotalCount(kContextualCueShownLatencyHistogram, 1);
+
+  // Clicking after the cue is invalidated still attributes form factor and
+  // category from the shown snapshot, and only records once per presentation.
+  web_state_->WasHidden();
+  ASSERT_FALSE(tab_helper->GetContextualCue().has_value());
+
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectUniqueSample(kContextualCueInteractionHistogram,
+                                      ContextualCueingInteraction::kCueClicked,
+                                      1);
+  histogram_tester.ExpectUniqueSample(kContextualCueInteractionInfobarHistogram,
+                                      ContextualCueingInteraction::kCueClicked,
+                                      1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionShoppingHistogram,
+      ContextualCueingInteraction::kCueClicked, 1);
+}
+
+// Tests that an eligible Travel classification flows through
+// ContextualCueingEvaluator to present a cue and record Travel shown and
+// interaction metrics.
+TEST_F(ContextualCueingTabHelperTest,
+       TravelClassificationTriggersCueAndRecordsTravelMetrics) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  InitFeatureListWithExtraParams(scoped_feature_list,
+                                 {{kTravelClassifierThreshold.name, "0.5"}});
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/flights/sfo-jfk");
+  web_state_->SetCurrentURL(url);
+  web_state_->SetNavigationManager(
+      std::make_unique<web::FakeNavigationManager>());
+  InfoBarManagerImpl::CreateForWebState(web_state_.get());
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+
+  fake_opt_guide_service_->SetResponse(
+      optimization_guide::ModelBasedCapabilityKey::kContextualCueing,
+      CreateTestCueResponse("Plan your trip", "Compare flights"),
+      "optimization_guide.proto.ContextualCueingResponse");
+  std::vector<page_content_annotations::Category> categories = {
+      {page_content_annotations::CategoryType::kTravel, 0.85f}};
+  OnPageClassified(tab_helper, url, categories);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return tab_helper->GetContextualCue().has_value(); }));
+
+  EXPECT_EQ(tab_helper->GetActiveCategoryType(),
+            page_content_annotations::CategoryType::kTravel);
+  histogram_tester.ExpectUniqueSample(kContextualCueShownCategoryHistogram,
+                                      IOSContextualCueCategory::kTravel, 1);
+
+  tab_helper->RecordCueClicked();
+  histogram_tester.ExpectUniqueSample(kContextualCueInteractionTravelHistogram,
+                                      ContextualCueingInteraction::kCueClicked,
+                                      1);
+}
+
+// Tests that a dismissal notification received after the cue was invalidated
+// programmatically records neither a dismissal interaction nor a dismissal with
+// the cap tracker.
+TEST_F(ContextualCueingTabHelperTest, DismissalAfterInvalidationIsNotRecorded) {
+  base::HistogramTester histogram_tester;
+  web_state_->SetCurrentURL(GURL("https://example.com/product"));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+
+  // Hiding the tab invalidates the cue and tears down its UI.
+  web_state_->WasHidden();
+  ASSERT_FALSE(tab_helper->GetContextualCue().has_value());
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
+  ContextualCueingCapTrackerService* cap_service =
+      ContextualCueingCapTrackerServiceFactory::GetForProfile(profile_.get());
+  EXPECT_EQ(cap_service->GetCueUiTypeForCategory(
+                page_content_annotations::CategoryType::kShopping),
+            ContextualCueUiType::kMessage);
+}
+
+// Tests that a cue that timed out counts as a dismissal for the cap tracker but
+// is not recorded as a dismissal interaction, and ends the presentation.
+TEST_F(ContextualCueingTabHelperTest, TimedOutCueIsNotRecordedAsDismissed) {
+  base::HistogramTester histogram_tester;
+  web_state_->SetCurrentURL(GURL("https://example.com/product"));
+
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+
+  tab_helper->RecordCueTimedOut();
+  // The presentation ended, so a later dismissal is not recorded either.
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
+  ContextualCueingCapTrackerService* cap_service =
+      ContextualCueingCapTrackerServiceFactory::GetForProfile(profile_.get());
+  EXPECT_EQ(cap_service->GetCueUiTypeForCategory(
+                page_content_annotations::CategoryType::kShopping),
+            ContextualCueUiType::kOmniboxChip);
+}
+
+// Tests that swiping away a banner that is still shown after a navigation
+// started but did not commit is recorded as a dismissal, both as an interaction
+// and with the cap tracker.
+TEST_F(ContextualCueingTabHelperTest,
+       BannerDismissalAfterUncommittedNavigationIsRecorded) {
+  base::HistogramTester histogram_tester;
+  web_state_->SetCurrentURL(GURL("https://example.com/product"));
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+
+  web::FakeNavigationContext uncommitted_context;
+  uncommitted_context.SetIsSameDocument(false);
+  uncommitted_context.SetHasCommitted(false);
+  web::WebStateObserver* observer = tab_helper;
+  observer->DidStartNavigation(web_state_.get(), &uncommitted_context);
+  observer->DidFinishNavigation(web_state_.get(), &uncommitted_context);
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionInfobarHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  ContextualCueingCapTrackerService* cap_service =
+      ContextualCueingCapTrackerServiceFactory::GetForProfile(profile_.get());
+  EXPECT_EQ(cap_service->GetCueUiTypeForCategory(
+                page_content_annotations::CategoryType::kShopping),
+            ContextualCueUiType::kOmniboxChip);
+}
+
+// Tests that showing a cue after the tab was backgrounded during classification
+// omits end-to-end latency so background dwell time is not counted.
+TEST_F(ContextualCueingTabHelperTest,
+       BackgroundTabCueShownDoesNotRecordLatency) {
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/article");
+  web_state_->SetCurrentURL(url);
+  web_state_->SetNavigationManager(
+      std::make_unique<web::FakeNavigationManager>());
+  InfoBarManagerImpl::CreateForWebState(web_state_.get());
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+
+  // Run classification and receive the cue while the tab is hidden, then show
+  // the tab to trigger presentation.
+  web_state_->WasHidden();
+  fake_opt_guide_service_->SetResponse(
+      optimization_guide::ModelBasedCapabilityKey::kContextualCueing,
+      CreateTestCueResponse("Buy now", "Explore deals"),
+      "optimization_guide.proto.ContextualCueingResponse");
+  std::vector<page_content_annotations::Category> categories = {
+      {page_content_annotations::CategoryType::kShopping, 0.85f}};
+  OnPageClassified(tab_helper, url, categories);
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return tab_helper->GetContextualCue().has_value(); }));
+  histogram_tester.ExpectTotalCount(kContextualCueFormFactorShownHistogram, 0);
+
+  web_state_->WasShown();
+
+  histogram_tester.ExpectUniqueSample(kContextualCueFormFactorShownHistogram,
+                                      CueFormFactor::kAnchoredMessage, 1);
+  histogram_tester.ExpectUniqueSample(kContextualCueShownCategoryHistogram,
+                                      IOSContextualCueCategory::kShopping, 1);
+  histogram_tester.ExpectTotalCount(kContextualCueShownLatencyHistogram, 0);
+}
+
+// Tests that terminal interactions are logged at most once per presentation
+// even while `cue_` remains populated (repeated click, click after dismiss, or
+// dismiss after click).
+TEST_F(ContextualCueingTabHelperTest,
+       TerminalInteractionLoggedAtMostOnceWhileCuePopulated) {
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/product");
+  web_state_->SetCurrentURL(url);
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+
+  // Click twice while `cue_` is still populated.
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  ASSERT_TRUE(tab_helper->GetContextualCue().has_value());
+
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectUniqueSample(kContextualCueInteractionHistogram,
+                                      ContextualCueingInteraction::kCueClicked,
+                                      1);
+  histogram_tester.ExpectUniqueSample(kContextualCueInteractionInfobarHistogram,
+                                      ContextualCueingInteraction::kCueClicked,
+                                      1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionShoppingHistogram,
+      ContextualCueingInteraction::kCueClicked, 1);
+
+  // Start a new presentation, dismiss it, then click while `cue_` is still set.
+  base::HistogramTester dismiss_histogram_tester;
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  ASSERT_TRUE(tab_helper->GetContextualCue().has_value());
+
+  tab_helper->RecordCueDismissed();
+  tab_helper->RecordCueClicked();
+
+  dismiss_histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  dismiss_histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionInfobarHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  dismiss_histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionShoppingHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+}
+
+// Tests that navigating to a new page or opting out of Gemini suggestions
+// clears active presentation metrics state so later interactions emit nothing.
+TEST_F(ContextualCueingTabHelperTest,
+       NavigationAndOptOutClearShownCueMetricsState) {
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/page1");
+  web_state_->SetCurrentURL(url);
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kEducation);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+
+  // Navigate to a new page; subsequent click/dismiss must not log.
+  const GURL next_url("https://example.com/page2");
+  web_state_->SetCurrentURL(next_url);
+  web::FakeNavigationContext nav_context;
+  nav_context.SetUrl(next_url);
+  nav_context.SetHasCommitted(true);
+  web_state_->OnNavigationFinished(&nav_context);
+
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueDismissed();
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
+
+  // Show another cue, opt out via pref, then click/dismiss must not log.
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kEducation);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  profile_->GetPrefs()->SetBoolean(prefs::kIOSGeminiSuggestionsSetting, false);
+
+  tab_helper->RecordCueClicked();
+  tab_helper->RecordCueDismissed();
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
+}
+
+// Tests that omnibox chip cues record chip form factor on show and chip
+// interaction metrics (without infobar user actions) on dismissal.
+TEST_F(ContextualCueingTabHelperTest,
+       OmniboxChipCueShownAndDismissedRecordsChipMetrics) {
+  base::HistogramTester histogram_tester;
+
+  const GURL url("https://example.com/study");
+  web_state_->SetCurrentURL(url);
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kOmniboxChip,
+              page_content_annotations::CategoryType::kEducation);
+
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  histogram_tester.ExpectUniqueSample(kContextualCueFormFactorShownHistogram,
+                                      CueFormFactor::kChip, 1);
+  histogram_tester.ExpectUniqueSample(kContextualCueShownCategoryHistogram,
+                                      IOSContextualCueCategory::kEducation, 1);
+
+  tab_helper->RecordCueDismissed();
+  tab_helper->RecordCueDismissed();
+
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionOmniboxChipHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionEducationHistogram,
+      ContextualCueingInteraction::kCueDismissed, 1);
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionInfobarHistogram,
+                                    0);
+}
+
+// Tests that opening the settings sheet from a banner ends the cue
+// presentation as a cap dismissal without recording an interaction, and that
+// "Edit prompt" is then recorded once as the interaction of that presentation,
+// without counting as a click.
+TEST_F(ContextualCueingTabHelperTest,
+       SettingsSheetEditPromptRecordsInteractionOnly) {
+  base::HistogramTester histogram_tester;
+
+  web_state_->SetCurrentURL(GURL("https://example.com/study"));
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kEducation);
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+
+  EXPECT_CALL(
+      *mock_tracker_,
+      NotifyEvent(feature_engagement::events::kIOSGeminiContextualCueChipUsed))
+      .Times(0);
+  EXPECT_CALL(*mock_tracker_,
+              Dismissed(testing::Ref(
+                  feature_engagement::kIPHiOSGeminiContextualCueChip)))
+      .Times(1);
+
+  tab_helper->RecordCueSettingsSheetOpened();
+
+  EXPECT_FALSE(tab_helper->HasActiveCuePresentationForTesting());
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
+  ContextualCueingCapTrackerService* cap_service =
+      ContextualCueingCapTrackerServiceFactory::GetForProfile(profile_.get());
+  EXPECT_EQ(cap_service->GetCueUiTypeForCategory(
+                page_content_annotations::CategoryType::kEducation),
+            ContextualCueUiType::kOmniboxChip);
+
+  // Only the first action taken in the sheet is recorded.
+  tab_helper->RecordCueEditPrompt();
+  tab_helper->RecordCueEditPrompt();
+  tab_helper->RecordCueSettingsSheetDismissed();
+
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionHistogram,
+      ContextualCueingInteraction::kCueEditPrompt, 1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionInfobarHistogram,
+      ContextualCueingInteraction::kCueEditPrompt, 1);
+  histogram_tester.ExpectUniqueSample(
+      kContextualCueInteractionEducationHistogram,
+      ContextualCueingInteraction::kCueEditPrompt, 1);
+}
+
+// Tests that "Manage suggestions" and dismissing the settings sheet are
+// recorded as the interaction of the cue presentation the sheet was opened
+// from.
+TEST_F(ContextualCueingTabHelperTest,
+       SettingsSheetOutcomeRecordsInteractionForOpeningCue) {
+  web_state_->SetCurrentURL(GURL("https://example.com/product"));
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+
+  {
+    base::HistogramTester histogram_tester;
+    ASSERT_TRUE(tab_helper->BeginCuePresentation());
+    tab_helper->RecordCueSettingsSheetOpened();
+    tab_helper->RecordCueSuggestionsSettings();
+
+    histogram_tester.ExpectUniqueSample(
+        kContextualCueInteractionInfobarHistogram,
+        ContextualCueingInteraction::kCueSuggestionsSettings, 1);
+    histogram_tester.ExpectUniqueSample(
+        kContextualCueInteractionShoppingHistogram,
+        ContextualCueingInteraction::kCueSuggestionsSettings, 1);
+  }
+
+  {
+    base::HistogramTester histogram_tester;
+    ASSERT_TRUE(tab_helper->BeginCuePresentation());
+    tab_helper->RecordCueSettingsSheetOpened();
+    tab_helper->RecordCueSettingsSheetDismissed();
+
+    histogram_tester.ExpectUniqueSample(
+        kContextualCueInteractionInfobarHistogram,
+        ContextualCueingInteraction::kCueDismissed, 1);
+  }
+}
+
+// Tests that settings sheet outcomes record nothing when the sheet was not
+// opened from an active cue presentation, when a new cue was shown since, or
+// when the sheet went away without the user acting on it.
+TEST_F(ContextualCueingTabHelperTest,
+       SettingsSheetOutcomeWithoutOpeningCueIsNotRecorded) {
+  base::HistogramTester histogram_tester;
+
+  web_state_->SetCurrentURL(GURL("https://example.com/product"));
+  ContextualCueingTabHelper::CreateForWebState(web_state_.get());
+  auto* tab_helper = ContextualCueingTabHelper::FromWebState(web_state_.get());
+  tab_helper->SetContextualCueForTesting(CreatePresentableCue());
+  SetCueState(tab_helper, ContextualCueUiType::kMessage,
+              page_content_annotations::CategoryType::kShopping);
+
+  tab_helper->RecordCueSettingsSheetOpened();
+  tab_helper->RecordCueSuggestionsSettings();
+
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  tab_helper->RecordCueSettingsSheetOpened();
+  ASSERT_TRUE(tab_helper->BeginCuePresentation());
+  tab_helper->RecordCueEditPrompt();
+  tab_helper->RecordCueSettingsSheetDismissed();
+
+  // The sheet went away without the user acting on it.
+  tab_helper->RecordCueSettingsSheetOpened();
+  tab_helper->ResetCueSettingsSheetState();
+  tab_helper->RecordCueSettingsSheetDismissed();
+
+  histogram_tester.ExpectTotalCount(kContextualCueInteractionHistogram, 0);
 }
 
 }  // namespace contextual_cueing

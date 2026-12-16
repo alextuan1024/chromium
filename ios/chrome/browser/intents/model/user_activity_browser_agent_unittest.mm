@@ -300,10 +300,9 @@ TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityForeground) {
   [user_activity setWebpageURL:net::NSURLWithGURL(gurl)];
 
   AppStartupParameters* startup_params = [[AppStartupParameters alloc]
-       initWithExternalURL:gurl
-               completeURL:gurl
-           applicationMode:ApplicationModeForTabOpening::NORMAL
-      forceApplicationMode:NO];
+      initWithExternalURL:gurl
+              completeURL:gurl
+          applicationMode:ApplicationModeForTabOpening::NORMAL];
   [connection_information_ setStartupParameters:startup_params];
 
   // Action.
@@ -328,10 +327,9 @@ TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityBrowsingWeb) {
 
   GURL startGurl("http://www.google.com");
   AppStartupParameters* startup_params = [[AppStartupParameters alloc]
-       initWithExternalURL:startGurl
-               completeURL:startGurl
-           applicationMode:ApplicationModeForTabOpening::NORMAL
-      forceApplicationMode:NO];
+      initWithExternalURL:startGurl
+              completeURL:startGurl
+          applicationMode:ApplicationModeForTabOpening::NORMAL];
 
   [connection_information_ setStartupParameters:startup_params];
 
@@ -359,7 +357,10 @@ TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityShortcutActions) {
   NSArray* parametersToTest = @[
     @[ spotlight::kSpotlightActionNewTab, @(NO_ACTION) ],
     @[ spotlight::kSpotlightActionNewIncognitoTab, @(NO_ACTION) ],
-    @[ spotlight::kSpotlightActionVoiceSearch, @(START_VOICE_SEARCH) ],
+    @[
+      spotlight::kSpotlightActionVoiceSearch,
+      @(START_VOICE_SEARCH_FROM_EXTERNAL)
+    ],
     @[ spotlight::kSpotlightActionQRScanner, @(START_QR_CODE_SCANNER) ]
   ];
 
@@ -444,6 +445,46 @@ TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityIntentBackground) {
   EXPECT_TRUE([intent.url containsObject:external_url]);
 }
 
+// Tests that Chrome opens an https URL when the intent `url` is an NSURL.
+TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityLegacyIntentHTTPS) {
+  NSUserActivity* user_activity =
+      [[NSUserActivity alloc] initWithActivityType:kSiriShortcutOpenInChrome];
+  OpenInChromeIntent* intent = [[OpenInChromeIntent alloc] init];
+  NSURL* url = [[NSURL alloc] initWithString:@"https://www.google.com/"];
+  intent.url = static_cast<id>(url);
+  // INInteraction copies (and validates) the intent, so mock it to pass the
+  // legacy intent through unchanged.
+  id interaction = OCMClassMock([INInteraction class]);
+  OCMStub([(INInteraction*)interaction intent]).andReturn(intent);
+  id mock_user_activity = CreateMockNSUserActivity(user_activity, interaction);
+
+  EXPECT_TRUE(user_activity_browser_agent_->ContinueUserActivity(
+      mock_user_activity, NO));
+  EXPECT_EQ(GURL("https://www.google.com/"),
+            [connection_information_ startupParameters].externalURL);
+}
+
+// Tests that Chrome opens the NTP instead of a chrome:// URL when the intent
+// `url` is an NSURL.
+TEST_F(UserActivityBrowserAgentTest,
+       ContinueUserActivityLegacyIntentChromeURL) {
+  NSUserActivity* user_activity =
+      [[NSUserActivity alloc] initWithActivityType:kSiriShortcutOpenInChrome];
+  OpenInChromeIntent* intent = [[OpenInChromeIntent alloc] init];
+  NSURL* url = [[NSURL alloc] initWithString:@"chrome://version"];
+  intent.url = static_cast<id>(url);
+  // INInteraction copies (and validates) the intent, so mock it to pass the
+  // legacy intent through unchanged.
+  id interaction = OCMClassMock([INInteraction class]);
+  OCMStub([(INInteraction*)interaction intent]).andReturn(intent);
+  id mock_user_activity = CreateMockNSUserActivity(user_activity, interaction);
+
+  EXPECT_TRUE(user_activity_browser_agent_->ContinueUserActivity(
+      mock_user_activity, NO));
+  EXPECT_EQ(GURL(kChromeUINewTabURL),
+            [connection_information_ startupParameters].externalURL);
+}
+
 // Tests that Chrome respond to open in incognito intent in the foreground.
 TEST_F(UserActivityBrowserAgentTest,
        ContinueUserActivityIntentIncognitoForeground) {
@@ -498,9 +539,8 @@ TEST_F(UserActivityBrowserAgentTest, ContinueUserActivityIntentForeground) {
   }
 
   AppStartupParameters* startup_params = [[AppStartupParameters alloc]
-              initWithURLs:URLs
-           applicationMode:ApplicationModeForTabOpening::NORMAL
-      forceApplicationMode:NO];
+         initWithURLs:URLs
+      applicationMode:ApplicationModeForTabOpening::NORMAL];
   [connection_information_ setStartupParameters:startup_params];
 
   // Action.
@@ -523,10 +563,9 @@ TEST_F(UserActivityBrowserAgentTest, HandleStartupParamsWithExternalFile) {
   GURL complete_url("file://test.pdf");
 
   AppStartupParameters* startup_params = [[AppStartupParameters alloc]
-       initWithExternalURL:external_url
-               completeURL:complete_url
-           applicationMode:ApplicationModeForTabOpening::INCOGNITO
-      forceApplicationMode:NO];
+      initWithExternalURL:external_url
+              completeURL:complete_url
+          applicationMode:ApplicationModeForTabOpening::INCOGNITO];
   [connection_information_ setStartupParameters:startup_params];
 
   // Action.
@@ -565,7 +604,7 @@ TEST_F(UserActivityBrowserAgentTest,
   NSArray* parameters_to_test = @[
     @[ kShortcutNewSearch, @YES, @NO, @(FOCUS_OMNIBOX) ],
     @[ kShortcutNewIncognitoSearch, @YES, @YES, @(FOCUS_OMNIBOX) ],
-    @[ kShortcutVoiceSearch, @YES, @NO, @(START_VOICE_SEARCH) ],
+    @[ kShortcutVoiceSearch, @YES, @NO, @(START_VOICE_SEARCH_FROM_EXTERNAL) ],
     @[ kShortcutQRScanner, @YES, @NO, @(START_QR_CODE_SCANNER) ],
     @[
       kShortcutLensFromAppIconLongPress, @NO, @NO,
@@ -878,7 +917,7 @@ TEST_F(UserActivityBrowserAgentTest,
 
   user_activity_browser_agent_->ContinueUserActivity(mock_user_activity, YES);
 
-  EXPECT_EQ(START_VOICE_SEARCH,
+  EXPECT_EQ(START_VOICE_SEARCH_FROM_EXTERNAL,
             [connection_information_ startupParameters].postOpeningAction);
 }
 

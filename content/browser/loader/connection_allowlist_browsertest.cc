@@ -10,34 +10,50 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "base/unguessable_token.h"
+#include "base/values.h"
 #include "content/browser/devtools/protocol/audits.h"
 #include "content/browser/preloading/prefetch/prefetch_key.h"
 #include "content/browser/preloading/prefetch/prefetch_service.h"
 #include "content/browser/preloading/prefetch/prefetch_status.h"
 #include "content/browser/preloading/prerender/prerender_features.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
+#include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
+#include "content/browser/service_worker/service_worker_context_core.h"
+#include "content/browser/service_worker/service_worker_context_wrapper.h"
+#include "content/browser/service_worker/service_worker_version.h"
 #include "content/browser/storage_partition_impl.h"
-#include "content/browser/webid/fake_identity_request_dialog_controller.h"
+#include "content/browser/webid/fake_dialog_controller.h"
 #include "content/browser/webid/request_service.h"
 #include "content/browser/webid/test/webid_test_content_browser_client.h"
 #include "content/browser/webid/webid_utils.h"
 #include "content/common/features.h"
+#include "content/public/browser/back_forward_cache.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/navigation_throttle.h"
+#include "content/public/browser/navigation_throttle_registry.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/webid/email_verifier.h"
 #include "content/public/browser/webid/federated_identity_permission_context_delegate.h"
 #include "content/public/common/content_features.h"
@@ -51,18 +67,22 @@
 #include "content/public/test/navigation_handle_observer.h"
 #include "content/public/test/prerender_test_util.h"
 #include "content/public/test/service_worker_test_helpers.h"
+#include "content/public/test/simple_url_loader_test_helper.h"
 #include "content/public/test/test_devtools_protocol_client.h"
 #include "content/public/test/test_navigation_observer.h"
+#include "content/public/test/test_navigation_throttle_inserter.h"
+#include "content/public/test/test_utils.h"
 #include "content/public/test/url_loader_monitor.h"
 #include "content/shell/browser/shell.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/net_buildflags.h"
-#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #if BUILDFLAG(ENABLE_REPORTING)
+#include "base/test/values_test_util.h"
 #include "net/reporting/reporting_endpoint.h"
 #include "net/reporting/reporting_report.h"
 #include "services/network/public/mojom/reporting_service.mojom.h"
@@ -74,10 +94,15 @@
 #include "net/test/embedded_test_server/http_request.h"
 #include "net/test/embedded_test_server/http_response.h"
 #include "net/test/embedded_test_server/install_default_websocket_handlers.h"
+#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/network/public/cpp/connection_allowlist_metrics.h"
+#include "services/network/public/cpp/constants.h"
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/network_switches.h"
+#include "services/network/public/cpp/originating_process_id.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/simple_url_loader.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "services/network/test/test_url_loader_client.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -86,6 +111,8 @@
 #include "third_party/abseil-cpp/absl/strings/str_format.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/notifications/platform_notification_data.h"
+#include "third_party/blink/public/common/service_worker/service_worker_status_code.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 #include "third_party/blink/public/mojom/webid/email_verification_request.mojom.h"
@@ -182,6 +209,17 @@ Matcher<WebContentsConsoleObserver::Message> HasConsoleMessage(
       ResultOf([](const std::u16string& s) { return base::UTF16ToUTF8(s); },
                HasSubstr(expected_substr)));
 }
+
+#if BUILDFLAG(ENABLE_REPORTING)
+Matcher<const base::DictValue&> HasConnectionAllowlistReport(
+    std::string_view expected_connection,
+    std::string_view expected_disposition) {
+  return base::test::DictionaryHasValues(
+      base::DictValue()
+          .Set("connection", expected_connection)
+          .Set("disposition", expected_disposition));
+}
+#endif  // BUILDFLAG(ENABLE_REPORTING)
 
 bool IsPrerender2FallbackPrefetchSpecRulesEnabled() {
   return base::FeatureList::IsEnabled(
@@ -1832,11 +1870,13 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistTest,
       target_url.spec() + "\r\n\r\n");
   controllable_response.Done();
 
-  // The redirect is blocked by the network service, so the prefetch fails with
-  // a net error.
+  // For an ineligible redirect, the prefetch status is set to
+  // `PrefetchStatus::kPrefetchFailedIneligibleRedirect` ignoring the specific
+  // `PreloadingEligibility` reason.
   EXPECT_TRUE(WaitForSpeculationRulesPrefetch(
-      redirect_url, PrefetchContainer::LoadState::kFailed,
-      PrefetchStatus::kPrefetchFailedNetError));
+      redirect_url, PrefetchContainer::LoadState::kFailedDeterminedHead,
+      PrefetchStatus::kPrefetchFailedIneligibleRedirect));
+  EXPECT_EQ(prerender_helper().GetRequestCount(target_url), 0);
 }
 
 // Verifies that if a document is controlled by a Service Worker, and the
@@ -3191,8 +3231,8 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistTest,
   // because redirect is not allowed.
   if (IsPrerender2FallbackPrefetchSpecRulesEnabled()) {
     EXPECT_TRUE(WaitForSpeculationRulesPrefetch(
-        redirect_url, PrefetchContainer::LoadState::kFailed,
-        PrefetchStatus::kPrefetchFailedNetError));
+        redirect_url, PrefetchContainer::LoadState::kFailedDeterminedHead,
+        PrefetchStatus::kPrefetchFailedIneligibleRedirect));
   }
 
   // If feature `Prerender2FallbackPrefetchSpecRules` is enabled, the prefetch
@@ -3910,7 +3950,7 @@ class ConnectionAllowlistFedCmTest : public ConnectionAllowlistDevToolsTest {
   void SetTestIdentityRequestDialogController(
       std::optional<std::string> dialog_selected_account,
       WebContents* web_contents = nullptr) {
-    auto controller = std::make_unique<FakeIdentityRequestDialogController>(
+    auto controller = std::make_unique<webid::FakeDialogController>(
         std::move(dialog_selected_account), web_contents);
     test_browser_client_->SetIdentityRequestDialogController(
         std::move(controller));
@@ -5716,7 +5756,8 @@ class ConnectionAllowlistEmailVerificationTest
         future;
     webid::EmailVerifier::GetOrCreateForFrame(
         shell()->web_contents()->GetPrimaryMainFrame())
-        ->CheckIfVerifiable(email, base::DoNothing(), future.GetCallback());
+        ->CheckIfVerifiable(email, /*relying_party_accepted_algs=*/std::nullopt,
+                            base::DoNothing(), future.GetCallback());
     return future.Get<0>();
   }
 
@@ -5884,8 +5925,9 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistEmailVerificationTest,
       future;
   webid::EmailVerifier::GetOrCreateForFrame(
       shell()->web_contents()->GetPrimaryMainFrame())
-      ->CheckIfVerifiable("jane@example.com", base::DoNothing(),
-                          future.GetCallback());
+      ->CheckIfVerifiable("jane@example.com",
+                          /*relying_party_accepted_algs=*/std::nullopt,
+                          base::DoNothing(), future.GetCallback());
 
   // Redirect the request from `kDnsPath` to "/another/dns".
   controllable_response.WaitForRequest();
@@ -5951,8 +5993,9 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistEmailVerificationTest,
   base::HistogramTester histogram_tester;
   webid::EmailVerifier::GetOrCreateForFrame(
       shell()->web_contents()->GetPrimaryMainFrame())
-      ->CheckIfVerifiable("jane@example.com", base::DoNothing(),
-                          future.GetCallback());
+      ->CheckIfVerifiable("jane@example.com",
+                          /*relying_party_accepted_algs=*/std::nullopt,
+                          base::DoNothing(), future.GetCallback());
 
   // Redirect the request from `kDnsPath` to "/another/dns".
   controllable_response.WaitForRequest();
@@ -6408,6 +6451,110 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistEmbeddedEnforcementTest,
       grandchild_impl->required_connection_allowlist()->allowlist,
       std::vector<std::string>({url::Origin::Create(child_url).Serialize()}));
 }
+
+class ConnectionAllowlistInitialEmptyDocumentTest
+    : public ConnectionAllowlistEmbeddedEnforcementTest,
+      public testing::WithParamInterface<bool>,
+      public WebContentsObserver {
+ public:
+  void RenderFrameCreated(RenderFrameHost* render_frame_host) override {
+    auto* frame = static_cast<RenderFrameHostImpl*>(render_frame_host);
+    ASSERT_TRUE(frame->GetParent());
+    EXPECT_EQ(frame->GetParent()->required_connection_allowlist(),
+              frame->required_connection_allowlist());
+    observed_frame_creation_ = true;
+  }
+
+ protected:
+  bool observed_frame_creation_ = false;
+};
+
+IN_PROC_BROWSER_TEST_P(ConnectionAllowlistInitialEmptyDocumentTest,
+                       InheritedRequirement) {
+  const bool opts_in = GetParam();
+  RegisterResponse("/embedder.html",
+                   ResponseEntry("<html><body></body></html>", {}));
+  RegisterResponse("/child.html",
+                   ResponseEntry("<html><body>child</body></html>",
+                                 {{"Allow-Connection-Allowlist-From", "*"}}));
+  ResponseEntry descendant_response("<html><body>descendant</body></html>", {});
+  if (opts_in) {
+    descendant_response.headers["Allow-Connection-Allowlist-From"] = "*";
+  }
+  RegisterResponse("/descendant.html", std::move(descendant_response));
+  RegisterResponse("/fetch", ResponseEntry("ok", {}));
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  const GURL embedder_url =
+      embedded_https_test_server().GetURL("a.test", "/embedder.html");
+  const GURL child_url =
+      embedded_https_test_server().GetURL("a.test", "/child.html");
+  const GURL descendant_url =
+      embedded_https_test_server().GetURL("a.test", "/descendant.html");
+  ASSERT_TRUE(NavigateToURL(shell(), embedder_url));
+  ASSERT_TRUE(NavigateFramedDocument("(response-origin)", child_url));
+  ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
+
+  auto* child = static_cast<RenderFrameHostImpl*>(
+      ChildFrameAt(shell()->web_contents()->GetPrimaryMainFrame(), 0));
+  ASSERT_TRUE(child);
+  ASSERT_TRUE(child->required_connection_allowlist());
+
+  // Do not navigate this iframe: both its initial empty document and its
+  // synchronous about:blank commit must inherit the parent's requirement.
+  Observe(shell()->web_contents());
+  ASSERT_TRUE(ExecJs(child, R"(
+    document.body.appendChild(document.createElement('iframe'));
+  )"));
+  ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
+  Observe(nullptr);
+  EXPECT_TRUE(observed_frame_creation_);
+  auto* blank = static_cast<RenderFrameHostImpl*>(ChildFrameAt(child, 0));
+  ASSERT_TRUE(blank);
+  EXPECT_EQ(child->required_connection_allowlist(),
+            blank->required_connection_allowlist());
+
+  URLLoaderMonitor monitor;
+  NavigationHandleObserver handle_observer(shell()->web_contents(),
+                                           descendant_url);
+  TestNavigationManager manager(shell()->web_contents(), descendant_url);
+  ASSERT_TRUE(ExecJs(blank, JsReplace(R"(
+    const f = document.createElement('iframe');
+    f.src = $1;
+    document.body.appendChild(f);
+  )",
+                                      descendant_url)));
+  ASSERT_TRUE(manager.WaitForNavigationFinished());
+  EXPECT_EQ(opts_in, manager.was_successful());
+  EXPECT_EQ(opts_in ? net::OK : net::ERR_BLOCKED_BY_RESPONSE,
+            handle_observer.net_error_code());
+  const auto request = monitor.GetRequestInfo(descendant_url);
+  ASSERT_TRUE(request);
+  EXPECT_EQ("(response-origin)",
+            request->headers.GetHeader("Sec-Required-Connection-Allowlist"));
+  if (!opts_in) {
+    return;
+  }
+
+  ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
+  auto* descendant = static_cast<RenderFrameHostImpl*>(ChildFrameAt(blank, 0));
+  ASSERT_TRUE(descendant);
+  EXPECT_EQ(child->required_connection_allowlist(),
+            descendant->required_connection_allowlist());
+  const GURL allowed_url =
+      embedded_https_test_server().GetURL("a.test", "/fetch");
+  const GURL denied_url =
+      embedded_https_test_server().GetURL("b.test", "/fetch");
+  constexpr char kFetch[] = R"(
+    fetch($1).then(() => 'allowed', () => 'blocked');
+  )";
+  EXPECT_EQ("allowed", EvalJs(descendant, JsReplace(kFetch, allowed_url)));
+  EXPECT_EQ("blocked", EvalJs(descendant, JsReplace(kFetch, denied_url)));
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         ConnectionAllowlistInitialEmptyDocumentTest,
+                         testing::Bool());
 
 // A descendant frame whose `connectionallowlist` attribute would loosen the
 // inherited requirement (it additionally lists https://extra.test/) has its
@@ -7038,6 +7185,854 @@ IN_PROC_BROWSER_TEST_F(ConnectionAllowlistTest,
   EXPECT_EQ(*connection, other_url.spec());
 }
 #endif  // BUILDFLAG(ENABLE_REPORTING)
+
+class ResponseTestThrottle : public NavigationThrottle {
+ public:
+  ResponseTestThrottle(NavigationThrottleRegistry& registry,
+                       const GURL& target_url,
+                       ThrottleAction action,
+                       base::OnceCallback<void(const base::UnguessableToken&)>
+                           on_will_process_response)
+      : NavigationThrottle(registry),
+        target_url_(target_url),
+        action_(action),
+        on_will_process_response_(std::move(on_will_process_response)) {}
+  ~ResponseTestThrottle() override = default;
+
+  ThrottleCheckResult WillProcessResponse() override {
+    if (navigation_handle()->GetURL() != target_url_) {
+      return PROCEED;
+    }
+    if (on_will_process_response_) {
+      std::move(on_will_process_response_)
+          .Run(NavigationRequest::From(navigation_handle())
+                   ->network_restrictions_id());
+    }
+    return action_;
+  }
+
+  const char* GetNameForLogging() override { return "ResponseTestThrottle"; }
+
+ private:
+  const GURL target_url_;
+  const ThrottleAction action_;
+  base::OnceCallback<void(const base::UnguessableToken&)>
+      on_will_process_response_;
+};
+
+int FetchWithNetworkRestrictionsId(
+    StoragePartitionImpl* storage_partition,
+    const base::UnguessableToken& network_restrictions_id,
+    const GURL& url) {
+  storage_partition->FlushNetworkInterfaceForTesting();
+
+  auto params = network::mojom::URLLoaderFactoryParams::New();
+  params->process_id = network::OriginatingProcessId::browser();
+  params->is_orb_enabled = false;
+  params->network_restrictions_id = network_restrictions_id;
+  params->isolation_info = net::IsolationInfo::CreateTransient(std::nullopt);
+
+  mojo::Remote<network::mojom::URLLoaderFactory> factory;
+  storage_partition->GetNetworkContext()->CreateURLLoaderFactory(
+      factory.BindNewPipeAndPassReceiver(), std::move(params));
+
+  auto request = std::make_unique<network::ResourceRequest>();
+  request->url = url;
+
+  SimpleURLLoaderTestHelper loader_helper;
+  std::unique_ptr<network::SimpleURLLoader> loader =
+      network::SimpleURLLoader::Create(std::move(request),
+                                       TRAFFIC_ANNOTATION_FOR_TESTS);
+  loader->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
+      factory.get(), loader_helper.GetCallback());
+  loader_helper.WaitForCallback();
+  return loader->NetError();
+}
+
+void WaitUntilNetworkRestrictionsCount(StoragePartitionImpl* storage_partition,
+                                       size_t expected_count) {
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return storage_partition->GetNetworkRestrictionsCountForTesting() ==
+           expected_count;
+  }));
+}
+
+// Regression test: navigations that register a `network_restrictions_id` and
+// then either (a) are aborted before commit or (b) fail in
+// `WillProcessResponse` and commit an error page must clear the registered
+// restrictions from both `StoragePartitionImpl` and `NetworkContext`, and
+// commit the error page with the NoOp `network_restrictions_id`.
+IN_PROC_BROWSER_TEST_F(ConnectionAllowlistTest,
+                       AbortedNavigationBeforeCommitClearsNetworkRestrictions) {
+  RegisterResponse("/unrestricted.html",
+                   ResponseEntry("<html><body>Unrestricted</body></html>", {}));
+  RegisterResponse(
+      kSameOriginAllowlistedPage,
+      ResponseEntry("<html><body>Restricted</body></html>",
+                    {{"Connection-Allowlist", "(response-origin)"}}));
+  RegisterResponse("/resource.txt",
+                   ResponseEntry("ok", {{"Access-Control-Allow-Origin", "*"}}));
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  GURL unrestricted_url =
+      embedded_https_test_server().GetURL("a.test", "/unrestricted.html");
+  GURL restricted_url =
+      embedded_https_test_server().GetURL("a.test", kSameOriginAllowlistedPage);
+  GURL cross_origin_resource_url =
+      embedded_https_test_server().GetURL("b.test", "/resource.txt");
+
+  ASSERT_TRUE(NavigateToURL(shell(), unrestricted_url));
+
+  auto* storage_partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  storage_partition->SetClearNetworkRestrictionsParamsForTesting(
+      base::TimeDelta(), base::DoNothing());
+  EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+
+  // (a) Cancel/stop the navigation while deferred at `WillProcessResponse`,
+  // exercising `!HasCommitted()` in `~NavigationRequest()`.
+  {
+    base::UnguessableToken aborted_id;
+    bool was_registered_at_response = false;
+    base::RunLoop response_loop;
+
+    TestNavigationThrottleInserter throttle_inserter(
+        shell()->web_contents(),
+        base::BindLambdaForTesting([&](NavigationThrottleRegistry& registry) {
+          registry.AddThrottle(std::make_unique<ResponseTestThrottle>(
+              registry, restricted_url, NavigationThrottle::DEFER,
+              base::BindLambdaForTesting([&](const base::UnguessableToken& id) {
+                aborted_id = id;
+                was_registered_at_response =
+                    storage_partition->HasNetworkRestrictions(id);
+                response_loop.Quit();
+              })));
+        }));
+
+    shell()->LoadURL(restricted_url);
+    response_loop.Run();
+
+    ASSERT_FALSE(aborted_id.is_empty());
+    EXPECT_TRUE(was_registered_at_response);
+    EXPECT_TRUE(storage_partition->HasNetworkRestrictions(aborted_id));
+    EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+    EXPECT_EQ(net::ERR_NETWORK_ACCESS_REVOKED,
+              FetchWithNetworkRestrictionsId(storage_partition, aborted_id,
+                                             cross_origin_resource_url));
+
+    shell()->Stop();
+    WaitUntilNetworkRestrictionsCount(storage_partition, 0u);
+
+    EXPECT_FALSE(storage_partition->HasNetworkRestrictions(aborted_id));
+    EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+    EXPECT_EQ(net::OK,
+              FetchWithNetworkRestrictionsId(storage_partition, aborted_id,
+                                             cross_origin_resource_url));
+  }
+
+  // (b) Return `NavigationThrottle::BLOCK_RESPONSE` in `WillProcessResponse` so
+  // an error page commits via `OnRequestFailedInternal`.
+  {
+    base::UnguessableToken blocked_id;
+    bool was_registered_at_response = false;
+
+    TestNavigationThrottleInserter throttle_inserter(
+        shell()->web_contents(),
+        base::BindLambdaForTesting([&](NavigationThrottleRegistry& registry) {
+          registry.AddThrottle(std::make_unique<ResponseTestThrottle>(
+              registry, restricted_url, NavigationThrottle::BLOCK_RESPONSE,
+              base::BindLambdaForTesting([&](const base::UnguessableToken& id) {
+                blocked_id = id;
+                was_registered_at_response =
+                    storage_partition->HasNetworkRestrictions(id);
+              })));
+        }));
+
+    EXPECT_FALSE(NavigateToURL(shell(), restricted_url));
+    ASSERT_TRUE(
+        shell()->web_contents()->GetController().GetLastCommittedEntry());
+    EXPECT_EQ(PAGE_TYPE_ERROR, shell()
+                                   ->web_contents()
+                                   ->GetController()
+                                   .GetLastCommittedEntry()
+                                   ->GetPageType());
+    EXPECT_EQ(network::GetNoOpNetworkRestrictionsId(),
+              shell()
+                  ->web_contents()
+                  ->GetPrimaryMainFrame()
+                  ->GetNetworkRestrictionsID());
+
+    WaitUntilNetworkRestrictionsCount(storage_partition, 0u);
+
+    ASSERT_FALSE(blocked_id.is_empty());
+    ASSERT_NE(blocked_id, network::GetNoOpNetworkRestrictionsId());
+    EXPECT_TRUE(was_registered_at_response);
+    EXPECT_FALSE(storage_partition->HasNetworkRestrictions(blocked_id));
+    EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+    EXPECT_EQ(net::OK,
+              FetchWithNetworkRestrictionsId(storage_partition, blocked_id,
+                                             cross_origin_resource_url));
+  }
+}
+
+// Regression test:
+// 1. An identical Service Worker update check (`reg.update()` -> `kIdentical`)
+//    must not register or leak a candidate `network_restrictions_id`.
+// 2. Stopping and restarting an in-memory `ServiceWorkerVersion` preserves its
+//    single `network_restrictions_id_` registration, and stopping the worker
+//    once no live `ServiceWorkerRegistration` / `ServiceWorkerVersion`
+//    references remain clears its `network_restrictions_id_`.
+IN_PROC_BROWSER_TEST_F(
+    ConnectionAllowlistTest,
+    ServiceWorkerStopAndIdenticalUpdateCheckClearNetworkRestrictions) {
+  RegisterResponse("/imported.js",
+                   ResponseEntry("// imported script\n",
+                                 {{"Content-Type", "text/javascript"},
+                                  {"Connection-Allowlist", "()"}}));
+  RegisterResponse(
+      "/sw.js",
+      ResponseEntry(
+          "importScripts('/imported.js');\n"
+          "self.addEventListener('install', e => self.skipWaiting());\n"
+          "self.addEventListener('activate', e => "
+          "e.waitUntil(self.clients.claim()));\n"
+          "self.addEventListener('fetch', event => {\n"
+          "  if (event.request.url.includes('/sw-fetch-resource')) {\n"
+          "    event.respondWith(fetch(event.request));\n"
+          "  }\n"
+          "});\n",
+          {{"Content-Type", "text/javascript"},
+           {"Connection-Allowlist", "(response-origin)"}}));
+  RegisterResponse("/page.html",
+                   ResponseEntry("<html><body>Unrestricted</body></html>", {}));
+  RegisterResponse("/sw-fetch-resource", ResponseEntry("ok", {}));
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  GURL page_a_url = embedded_https_test_server().GetURL("a.test", "/page.html");
+  GURL page_b_url = embedded_https_test_server().GetURL("b.test", "/page.html");
+  GURL scope_url = embedded_https_test_server().GetURL("a.test", "/");
+  GURL same_origin_resource_url =
+      embedded_https_test_server().GetURL("a.test", "/sw-fetch-resource");
+  GURL cross_origin_resource_url =
+      embedded_https_test_server().GetURL("b.test", "/sw-fetch-resource");
+
+  auto* storage_partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  storage_partition->SetClearNetworkRestrictionsParamsForTesting(
+      base::TimeDelta(), base::DoNothing());
+
+  URLLoaderMonitor monitor;
+  ASSERT_TRUE(NavigateToURL(shell(), page_a_url));
+  EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+
+  // Register and activate `/sw.js` with `{updateViaCache: 'none'}`.
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         R"(
+            (async () => {
+              const reg = await navigator.serviceWorker.register(
+                  '/sw.js', {updateViaCache: 'none'});
+              await new Promise(resolve => {
+                const worker = reg.installing || reg.waiting || reg.active;
+                if (worker.state === 'activated') {
+                  resolve();
+                } else {
+                  worker.addEventListener('statechange', () => {
+                    if (worker.state === 'activated') {
+                      resolve();
+                    }
+                  });
+                }
+              });
+              window.swReg = reg;
+              return !!navigator.serviceWorker.controller;
+            })();
+          )"));
+
+  EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+
+  // Verify same-origin subresource fetch from SW succeeds while cross-origin
+  // fetch from SW fails with `ERR_NETWORK_ACCESS_REVOKED`.
+  EXPECT_EQ("ok", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         JsReplace("fetch($1).then(r => r.text())",
+                                   same_origin_resource_url)));
+  EXPECT_EQ("blocked", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                              JsReplace(R"(
+            fetch($1).then(() => 'allowed').catch(() => 'blocked');
+          )",
+                                        cross_origin_resource_url)));
+  EXPECT_EQ(
+      net::ERR_NETWORK_ACCESS_REVOKED,
+      monitor.WaitForRequestCompletion(cross_origin_resource_url).error_code);
+
+  // Trigger `reg.update()` with unchanged scripts (`kIdentical`).
+  // `ServiceWorkerRegisterJob` (`UPDATE_JOB`) temporarily registers a
+  // `creator_network_restrictions_id_` cloned from the incumbent worker's
+  // policies and clears it via `ClearNetworkRestrictionsAfterDelay` in
+  // `~ServiceWorkerRegisterJob()`, so wait for the posted zero-delay clear task
+  // before checking.
+  EXPECT_TRUE(ExecJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                     R"(
+            (async () => {
+              await window.swReg.update();
+              delete window.swReg;
+            })();
+          )"));
+  WaitUntilNetworkRestrictionsCount(storage_partition, 1u);
+  EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  EXPECT_EQ("ok", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         JsReplace("fetch($1).then(r => r.text())",
+                                   same_origin_resource_url)));
+
+  scoped_refptr<ServiceWorkerContextWrapper> wrapper =
+      static_cast<ServiceWorkerContextWrapper*>(
+          storage_partition->GetServiceWorkerContext());
+
+  // Stopping and restarting the Service Worker while `page_a_url` still holds
+  // the registration alive in memory preserves its single network restrictions
+  // entry without leaking or duplicating IDs.
+  {
+    base::RunLoop stop_loop;
+    wrapper->StopAllServiceWorkers(stop_loop.QuitClosure());
+    stop_loop.Run();
+  }
+  EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+
+  {
+    base::RunLoop start_loop;
+    wrapper->StartActiveServiceWorker(
+        scope_url,
+        blink::StorageKey::CreateFirstParty(url::Origin::Create(scope_url)),
+        base::BindOnce(
+            [](base::OnceClosure quit, blink::ServiceWorkerStatusCode status) {
+              EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status);
+              std::move(quit).Run();
+            },
+            start_loop.QuitClosure()));
+    start_loop.Run();
+  }
+  EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  EXPECT_EQ("ok", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         JsReplace("fetch($1).then(r => r.text())",
+                                   same_origin_resource_url)));
+
+  // Navigate away to cross-origin `b.test`, flush BFCache so `a.test` client is
+  // destroyed, and stop service workers so no live `ServiceWorkerRegistration`
+  // or `ServiceWorkerVersion` references remain.
+  ASSERT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  RenderFrameDeletedObserver rfh_a_deleted(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(NavigateToURL(shell(), page_b_url));
+  shell()->web_contents()->GetController().GetBackForwardCache().Flush();
+  rfh_a_deleted.WaitUntilDeleted();
+
+  {
+    base::RunLoop stop_loop;
+    wrapper->StopAllServiceWorkers(stop_loop.QuitClosure());
+    stop_loop.Run();
+  }
+
+  WaitUntilNetworkRestrictionsCount(storage_partition, 0u);
+  EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+}
+
+// Regression test for `kDifferent` Service Worker updates:
+// 1. When `/dynamic-sw.js` omits `Connection-Allowlist` while an imported
+//    script serves `Connection-Allowlist: ()` and changes during
+//    `reg.update()`, the new `ServiceWorkerVersion` must remain unrestricted
+//    rather than adopting the imported script's `Connection-Allowlist`.
+// 2. When `/dynamic-sw.js` subsequently updates to serve
+//    `Connection-Allowlist: (response-origin)`, the updated
+//    `ServiceWorkerVersion` registers and enforces its new allowlist via
+//    `OnReceiveResponse()` -> `PrepareForUpdate()` -> `StartWorker()`.
+IN_PROC_BROWSER_TEST_F(
+    ConnectionAllowlistTest,
+    ServiceWorkerUpdatedImportedScriptDoesNotApplyConnectionAllowlist) {
+  net::test_server::ControllableHttpResponse sw_response_1(
+      &embedded_https_test_server(), "/dynamic-sw.js");
+  net::test_server::ControllableHttpResponse sw_response_2(
+      &embedded_https_test_server(), "/dynamic-sw.js");
+  net::test_server::ControllableHttpResponse sw_response_3(
+      &embedded_https_test_server(), "/dynamic-sw.js");
+  net::test_server::ControllableHttpResponse imported_response_1(
+      &embedded_https_test_server(), "/dynamic-imported.js");
+  net::test_server::ControllableHttpResponse imported_response_2(
+      &embedded_https_test_server(), "/dynamic-imported.js");
+  net::test_server::ControllableHttpResponse imported_response_3(
+      &embedded_https_test_server(), "/dynamic-imported.js");
+
+  RegisterResponse("/page.html",
+                   ResponseEntry("<html><body>Unrestricted</body></html>", {}));
+  RegisterResponse("/sw-fetch-resource", ResponseEntry("ok", {}));
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  auto serve_sw_script =
+      [](net::test_server::ControllableHttpResponse& response, int sw_version,
+         std::optional<std::string> extra_header = std::nullopt) {
+        std::vector<std::string> extra_headers;
+        if (extra_header.has_value()) {
+          extra_headers.push_back(*std::move(extra_header));
+        }
+        response.WaitForRequest();
+        response.Send(
+            net::HTTP_OK, "text/javascript",
+            absl::StrFormat(
+                "self.swVersion = %d;\n"
+                "importScripts('/dynamic-imported.js');\n"
+                "self.addEventListener('install', e => self.skipWaiting());\n"
+                "self.addEventListener('activate', e => "
+                "e.waitUntil(self.clients.claim()));\n"
+                "self.addEventListener('fetch', event => {\n"
+                "  if (event.request.url.includes('/sw-fetch-resource')) {\n"
+                "    event.respondWith(\n"
+                "        fetch(event.request).then(r => r.text()).then(\n"
+                "            t => new Response(\n"
+                "                t + '-sw' + self.swVersion + '-v' +\n"
+                "                self.importedVersion)));\n"
+                "  }\n"
+                "});\n",
+                sw_version),
+            /*cookies=*/{}, extra_headers);
+        response.Done();
+      };
+  auto serve_imported_script =
+      [](net::test_server::ControllableHttpResponse& response,
+         int imported_version) {
+        response.WaitForRequest();
+        response.Send(
+            net::HTTP_OK, "text/javascript",
+            absl::StrFormat("self.importedVersion = %d;\n", imported_version),
+            /*cookies=*/{},
+            std::vector<std::string>{"Connection-Allowlist: ()"});
+        response.Done();
+      };
+
+  GURL page_url = embedded_https_test_server().GetURL("a.test", "/page.html");
+  GURL same_origin_resource_url =
+      embedded_https_test_server().GetURL("a.test", "/sw-fetch-resource");
+  GURL cross_origin_resource_url =
+      embedded_https_test_server().GetURL("b.test", "/sw-fetch-resource");
+
+  auto* storage_partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  storage_partition->SetClearNetworkRestrictionsParamsForTesting(
+      base::TimeDelta(), base::DoNothing());
+
+  URLLoaderMonitor monitor;
+  ASSERT_TRUE(NavigateToURL(shell(), page_url));
+
+  // Wait for both `controllerchange` and the new controller reaching
+  // `'activated'`. `OnSkippedWaiting()` fires `controllerchange` while the new
+  // version is still `ACTIVATING` and `ContinueActivation()` is queued on a 1s
+  // delay; starting the next `update()` before `ACTIVATE` completes can overlap
+  // `TriggerIdleTerminationAsap()` (`kStopping`) with `ContinueActivation()`,
+  // restarting the incumbent worker with a fresh 30s idle timer so the waiting
+  // worker's 30s idle timer expires first.
+  ExecuteScriptAsync(shell()->web_contents(), R"(
+    window.waitForActivatedWorker = worker => {
+      if (worker.state === 'activated') {
+        return Promise.resolve();
+      }
+      return new Promise(resolve => {
+        worker.addEventListener('statechange', () => {
+          if (worker.state === 'activated') {
+            resolve();
+          }
+        });
+      });
+    };
+    window.waitForActivatedUpdate = async () => {
+      const controllerChanged = new Promise(resolve => {
+        navigator.serviceWorker.addEventListener(
+            'controllerchange', resolve, {once: true});
+      });
+      await window.swReg.update();
+      await controllerChanged;
+      await window.waitForActivatedWorker(navigator.serviceWorker.controller);
+      return true;
+    };
+    window.regPromise = (async () => {
+      const reg = await navigator.serviceWorker.register(
+          '/dynamic-sw.js', {updateViaCache: 'none'});
+      await window.waitForActivatedWorker(
+          reg.installing || reg.waiting || reg.active);
+      window.swReg = reg;
+      return !!navigator.serviceWorker.controller;
+    })();
+  )");
+  serve_sw_script(sw_response_1, /*sw_version=*/1);
+  serve_imported_script(imported_response_1, /*imported_version=*/1);
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "window.regPromise"));
+
+  EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  EXPECT_EQ("ok-sw1-v1", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                                JsReplace("fetch($1).then(r => r.text())",
+                                          same_origin_resource_url)));
+
+  // 1. Change `/dynamic-imported.js` while `/dynamic-sw.js` remains unchanged
+  // and without `Connection-Allowlist`. The `kDifferent` update must activate
+  // the new version without registering any network restrictions.
+  ExecuteScriptAsync(shell()->web_contents(), R"(
+    window.update1Promise = window.waitForActivatedUpdate();
+  )");
+  serve_sw_script(sw_response_2, /*sw_version=*/1);
+  serve_imported_script(imported_response_2, /*imported_version=*/2);
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "window.update1Promise"));
+
+  EXPECT_EQ(0u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  EXPECT_EQ("ok-sw1-v2", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                                JsReplace("fetch($1).then(r => r.text())",
+                                          same_origin_resource_url)));
+  EXPECT_EQ("ok-sw1-v2", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                                JsReplace("fetch($1).then(r => r.text())",
+                                          cross_origin_resource_url)));
+
+  // 2. Update `/dynamic-sw.js` (`kDifferent`) to serve
+  // `Connection-Allowlist: (response-origin)`. The updated version must
+  // register and enforce its new allowlist via `StartWorker()`.
+  ExecuteScriptAsync(shell()->web_contents(), R"(
+    window.update2Promise = (async () => {
+      await window.waitForActivatedUpdate();
+      delete window.swReg;
+      return true;
+    })();
+  )");
+  serve_sw_script(sw_response_3, /*sw_version=*/2,
+                  "Connection-Allowlist: (response-origin)");
+  serve_imported_script(imported_response_3, /*imported_version=*/2);
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "window.update2Promise"));
+
+  EXPECT_EQ(1u, storage_partition->GetNetworkRestrictionsCountForTesting());
+  EXPECT_EQ("ok-sw2-v2", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                                JsReplace("fetch($1).then(r => r.text())",
+                                          same_origin_resource_url)));
+  monitor.ClearRequests();
+  EXPECT_EQ("blocked", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                              JsReplace(R"(
+            fetch($1).then(() => 'allowed').catch(() => 'blocked');
+          )",
+                                        cross_origin_resource_url)));
+  EXPECT_EQ(
+      net::ERR_NETWORK_ACCESS_REVOKED,
+      monitor.WaitForRequestCompletion(cross_origin_resource_url).error_code);
+}
+
+// Verifies that a Service Worker's enforced and report-only
+// Connection-Allowlist policies are persisted to `ServiceWorkerDatabase` and
+// remain enforced (without blocking allowlisted origins or dropping
+// report-only reports) after the worker is stopped, evicted from memory, and
+// restored from storage.
+IN_PROC_BROWSER_TEST_F(ConnectionAllowlistTest,
+                       ServiceWorkerConnectionAllowlistPersistedAcrossRestart) {
+  RegisterResponse(
+      "/sw.js",
+      ResponseEntry(
+          "self.addEventListener('install', e => self.skipWaiting());\n"
+          "self.addEventListener('activate', e => "
+          "e.waitUntil(self.clients.claim()));\n"
+          "self.addEventListener('fetch', event => {\n"
+          "  if (event.request.url.includes('cross-origin-resource')) {\n"
+          "    event.respondWith(fetch(event.request));\n"
+          "  }\n"
+          "});",
+          {{"Content-Type", "text/javascript"},
+           {"Connection-Allowlist",
+            "(response-origin \"https://c.test:*/*\"); "
+            "report-to=default"},
+           {"Connection-Allowlist-Report-Only",
+            "(response-origin); report-to=default"}}));
+
+  RegisterResponse(kSameOriginAllowlistedPage,
+                   ResponseEntry("<html><body>Hello</body></html>", {}));
+  RegisterResponse("/cross-origin-resource",
+                   ResponseEntry("allowed-content", {}));
+
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  const GURL main_url =
+      embedded_https_test_server().GetURL("a.test", kSameOriginAllowlistedPage);
+  const GURL allowed_cross_origin_url =
+      embedded_https_test_server().GetURL("c.test", "/cross-origin-resource");
+  const GURL blocked_cross_origin_url =
+      embedded_https_test_server().GetURL("b.test", "/cross-origin-resource");
+
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+  // Register and activate the Service Worker.
+  ASSERT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         R"(
+            (async () => {
+              const reg = await navigator.serviceWorker.register('/sw.js');
+              await new Promise(resolve => {
+                const worker = reg.installing || reg.waiting || reg.active;
+                if (worker.state === 'activated') {
+                  resolve();
+                } else {
+                  worker.addEventListener('statechange', () => {
+                    if (worker.state === 'activated') {
+                      resolve();
+                    }
+                  });
+                }
+              });
+              return !!navigator.serviceWorker.controller;
+            })();
+          )"));
+
+  auto* partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  scoped_refptr<ServiceWorkerContextWrapper> wrapper =
+      partition->GetServiceWorkerContext();
+  ASSERT_TRUE(wrapper);
+  ASSERT_TRUE(wrapper->context());
+  ASSERT_EQ(wrapper->context()->GetLiveVersions().size(), 1u);
+  const base::UnguessableToken initial_restrictions_id =
+      wrapper->context()
+          ->GetLiveVersions()
+          .begin()
+          ->second->network_restrictions_id();
+
+  // Navigate away, flush `BackForwardCache`, stop all Service Workers, and wait
+  // until all live `ServiceWorkerRegistration` and `ServiceWorkerVersion`
+  // objects are evicted from memory so subsequent navigation must deserialize
+  // the registration from `ServiceWorkerDatabase`.
+  ASSERT_TRUE(NavigateToURL(shell(), GURL(url::kAboutBlankURL)));
+  shell()->web_contents()->GetController().GetBackForwardCache().Flush();
+  {
+    base::RunLoop stop_loop;
+    wrapper->StopAllServiceWorkers(stop_loop.QuitClosure());
+    stop_loop.Run();
+  }
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return wrapper->context()->GetLiveRegistrations().empty() &&
+           wrapper->context()->GetLiveVersions().empty();
+  }));
+
+#if BUILDFLAG(ENABLE_REPORTING)
+  TestReportingApiObserver reporting_observer(partition->GetNetworkContext());
+#endif  // BUILDFLAG(ENABLE_REPORTING)
+  URLLoaderMonitor monitor;
+
+  // Navigate back to the controlled page, restoring the Service Worker from
+  // `ServiceWorkerDatabase` with a newly minted `network_restrictions_id`.
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+  ASSERT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "!!navigator.serviceWorker.controller"));
+  ASSERT_EQ(wrapper->context()->GetLiveVersions().size(), 1u);
+  EXPECT_NE(initial_restrictions_id, wrapper->context()
+                                         ->GetLiveVersions()
+                                         .begin()
+                                         ->second->network_restrictions_id());
+
+  // Positive check: allowlisted cross-origin fetch routed through the restored
+  // Service Worker succeeds (and queues a report-only violation because
+  // Connection-Allowlist-Report-Only only permits response-origin).
+  EXPECT_EQ("allowed-content",
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   JsReplace("fetch($1).then(r => r.text())",
+                             allowed_cross_origin_url)));
+
+  // Negative check: non-allowlisted cross-origin fetch routed through the
+  // restored Service Worker is blocked by the persisted Connection-Allowlist.
+  EXPECT_EQ("error",
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   JsReplace("fetch($1).then(() => 'success', () => 'error')",
+                             blocked_cross_origin_url)));
+  EXPECT_EQ(
+      monitor.WaitForRequestCompletion(blocked_cross_origin_url).error_code,
+      net::ERR_NETWORK_ACCESS_REVOKED);
+
+#if BUILDFLAG(ENABLE_REPORTING)
+  // Expect 3 reports: 1 report-only for `allowed_cross_origin_url`, plus
+  // 1 report-only and 1 enforce for `blocked_cross_origin_url`.
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return reporting_observer.report_bodies().size() >= 3u; }));
+  EXPECT_THAT(reporting_observer.report_bodies(),
+              ::testing::UnorderedElementsAre(
+                  HasConnectionAllowlistReport(allowed_cross_origin_url.spec(),
+                                               "report"),
+                  HasConnectionAllowlistReport(blocked_cross_origin_url.spec(),
+                                               "report"),
+                  HasConnectionAllowlistReport(blocked_cross_origin_url.spec(),
+                                               "enforce")));
+#endif  // BUILDFLAG(ENABLE_REPORTING)
+}
+
+// Verifies that Navigation Preload:
+// - Delivers `preloadResponse` without premature abort when a warm worker calls
+//   `respondWith()` immediately while `waitUntil()` awaits
+//   `event.preloadResponse`.
+// - On an evicted Service Worker restored cold from `ServiceWorkerDatabase`,
+//   waits for the restored Connection-Allowlist restrictions to be registered
+//   with the Network Service before starting the preload request, blocking
+//   disallowed preload URLs while permitting allowlisted preload URLs.
+IN_PROC_BROWSER_TEST_F(
+    ConnectionAllowlistTest,
+    ServiceWorkerNavigationPreloadAllowlistPersistedAcrossRestart) {
+  RegisterResponse(
+      "/sw.js",
+      ResponseEntry(
+          "let lastImmediatePreloadPromise = null;\n"
+          "self.addEventListener('install', e => self.skipWaiting());\n"
+          "self.addEventListener('activate', e => {\n"
+          "  e.waitUntil(Promise.all([\n"
+          "    self.registration.navigationPreload.enable(),\n"
+          "    self.clients.claim()\n"
+          "  ]));\n"
+          "});\n"
+          "self.addEventListener('message', async event => {\n"
+          "  if (event.data === 'get-immediate-preload') {\n"
+          "    event.source.postMessage(await lastImmediatePreloadPromise);\n"
+          "  }\n"
+          "});\n"
+          "self.addEventListener('fetch', event => {\n"
+          "  if (event.request.url.includes('immediate-page')) {\n"
+          "    lastImmediatePreloadPromise = event.preloadResponse\n"
+          "        .then(r => r ? r.text() : 'null-preload',\n"
+          "              err => 'preload-error:' + err.name);\n"
+          "    event.waitUntil(lastImmediatePreloadPromise);\n"
+          "    event.respondWith(new Response('immediate-content',\n"
+          "        {headers: {'Content-Type': 'text/html'}}));\n"
+          "  } else if (event.request.url.includes('controlled-page')) {\n"
+          "    event.respondWith((async () => {\n"
+          "      const response = await event.preloadResponse;\n"
+          "      if (response) {\n"
+          "        return response;\n"
+          "      }\n"
+          "      return new Response('no-preload-response');\n"
+          "    })());\n"
+          "  }\n"
+          "});",
+          {{"Content-Type", "text/javascript"},
+           {"Connection-Allowlist",
+            "(\"https://a.test:*/allowed-controlled-page\" "
+            "\"https://a.test:*/immediate-page\")"}}));
+
+  RegisterResponse("/main.html",
+                   ResponseEntry("<html><body>Hello</body></html>", {}));
+  RegisterResponse(
+      "/immediate-page",
+      ResponseEntry("immediate-preload-body", {{"Content-Type", "text/html"}}));
+  RegisterResponse("/allowed-controlled-page",
+                   ResponseEntry("preload-response-content",
+                                 {{"Content-Type", "text/html"}}));
+  RegisterResponse("/blocked-controlled-page",
+                   ResponseEntry("unexpected-preload-content",
+                                 {{"Content-Type", "text/html"}}));
+
+  ASSERT_TRUE(embedded_https_test_server().Start());
+
+  const GURL main_url =
+      embedded_https_test_server().GetURL("a.test", "/main.html");
+  const GURL immediate_url =
+      embedded_https_test_server().GetURL("a.test", "/immediate-page");
+  const GURL allowed_controlled_url =
+      embedded_https_test_server().GetURL("a.test", "/allowed-controlled-page");
+  const GURL blocked_controlled_url =
+      embedded_https_test_server().GetURL("a.test", "/blocked-controlled-page");
+
+  ASSERT_TRUE(NavigateToURL(shell(), main_url));
+
+  ASSERT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         R"(
+            (async () => {
+              const reg = await navigator.serviceWorker.register('/sw.js');
+              await new Promise(resolve => {
+                const worker = reg.installing || reg.waiting || reg.active;
+                if (worker.state === 'activated') {
+                  resolve();
+                } else {
+                  worker.addEventListener('statechange', () => {
+                    if (worker.state === 'activated') {
+                      resolve();
+                    }
+                  });
+                }
+              });
+              return !!navigator.serviceWorker.controller;
+            })();
+          )"));
+
+  // Warm worker responds immediately via `respondWith()` while `waitUntil()`
+  // consumes `event.preloadResponse`; preload must complete without
+  // `ERR_ABORTED`.
+  ASSERT_TRUE(NavigateToURL(shell(), immediate_url));
+  EXPECT_EQ("immediate-content",
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   "document.body.innerText"));
+  EXPECT_EQ("immediate-preload-body",
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   R"(
+            new Promise(resolve => {
+              navigator.serviceWorker.addEventListener(
+                  'message', e => resolve(e.data), {once: true});
+              navigator.serviceWorker.controller.postMessage(
+                  'get-immediate-preload');
+            })
+          )"));
+
+  auto* partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  scoped_refptr<ServiceWorkerContextWrapper> wrapper =
+      partition->GetServiceWorkerContext();
+  ASSERT_TRUE(wrapper);
+  ASSERT_TRUE(wrapper->context());
+
+  auto evict_service_worker_from_memory = [&]() {
+    ASSERT_TRUE(NavigateToURL(shell(), GURL(url::kAboutBlankURL)));
+    shell()->web_contents()->GetController().GetBackForwardCache().Flush();
+    base::RunLoop stop_loop;
+    wrapper->StopAllServiceWorkers(stop_loop.QuitClosure());
+    stop_loop.Run();
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return wrapper->context()->GetLiveRegistrations().empty() &&
+             wrapper->context()->GetLiveVersions().empty();
+    }));
+  };
+
+  // Evict the Service Worker completely from memory and navigate directly to
+  // the disallowed controlled URL so Navigation Preload runs on a cold restored
+  // `ServiceWorkerVersion`.
+  ASSERT_NO_FATAL_FAILURE(evict_service_worker_from_memory());
+  {
+    URLLoaderMonitor monitor;
+    TestNavigationObserver nav_observer(shell()->web_contents());
+    EXPECT_TRUE(
+        ExecJs(shell()->web_contents(),
+               JsReplace("window.location.href = $1", blocked_controlled_url)));
+    nav_observer.Wait();
+    EXPECT_FALSE(nav_observer.last_navigation_succeeded());
+    EXPECT_EQ(net::ERR_FAILED, nav_observer.last_net_error_code());
+    EXPECT_EQ(
+        monitor.WaitForRequestCompletion(blocked_controlled_url).error_code,
+        net::ERR_NETWORK_ACCESS_REVOKED);
+  }
+
+  // Evict again and navigate directly to the allowlisted controlled URL on a
+  // cold restored `ServiceWorkerVersion`; Navigation Preload must succeed.
+  ASSERT_NO_FATAL_FAILURE(evict_service_worker_from_memory());
+  ASSERT_TRUE(NavigateToURL(shell(), allowed_controlled_url));
+  EXPECT_EQ("preload-response-content",
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   "document.body.innerText"));
+}
 
 }  // namespace
 

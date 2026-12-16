@@ -8,13 +8,12 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "third_party/metrics_proto/system_profile.pb.h"
 
 class PrefService;
 class PrefRegistrySimple;
 
 namespace metrics {
-
-class SystemProfileProto;
 
 // Stores system profile information to prefs for creating stability logs
 // in the next launch of chrome, and reads data from previous launches.
@@ -28,10 +27,16 @@ class EnvironmentRecorder {
   ~EnvironmentRecorder();
 
   // Serializes the system profile and records it in prefs for the next
-  // session.  Returns the uncompressed serialized proto for passing to crash
-  // reports, or the empty string if the proto can't be serialized.
+  // session. Returns the uncompressed serialized proto, or the empty string if
+  // the proto can't be serialized.
   std::string SerializeAndRecordEnvironmentToPrefs(
       const SystemProfileProto& system_profile);
+
+  // Updates the GPU submessage of an already-saved system profile in prefs
+  // when it lacks initialized GPU info and `gpu_info` is initialized.
+  // Returns true if the saved profile was updated.
+  bool RecordGpuInfoToPrefsIfNeeded(
+      const SystemProfileProto::Hardware::Graphics& gpu_info);
 
   // Loads the system_profile data stored in a previous chrome session, and
   // stores it in the |system_profile| object.

@@ -23,8 +23,10 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window_state.h"
+#include "chrome/browser/ui/browser_window_theme_observer/browser_window_theme_observer.h"
 #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
 #include "chrome/browser/ui/sessions/session_service_browser_helper.h"
+#include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_frame_view.h"
 #include "chrome/browser/ui/views/frame/browser_native_widget.h"
@@ -37,10 +39,14 @@
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/common/chrome_switches.h"
 #include "ui/base/hit_test.h"
+#include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/mojom/menu_source_type.mojom-shared.h"
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/color/color_provider_key.h"
+#include "ui/color/color_provider_manager.h"
+#include "ui/color/color_provider_utils.h"
+#include "ui/native_theme/native_theme.h"
 #include "ui/views/controls/menu/menu_runner.h"
 #include "ui/views/input_protection/widget_stationarity_monitor.h"
 #include "ui/views/widget/native_widget.h"
@@ -263,6 +269,8 @@ void BrowserWidget::InitBrowserWidget() {
     CHECK(non_client_view(), base::NotFatalUntil::M162);
     non_client_view()->set_context_menu_controller(this);
   }
+
+  web_contents_color_provider_source_.StartObserving();
 }
 
 BrowserFrameView* BrowserWidget::GetFrameView() const {
@@ -296,14 +304,25 @@ bool BrowserWidget::HandleKeyboardEvent(
 }
 
 void BrowserWidget::UserChangedTheme(BrowserThemeChangeType theme_change_type) {
-  if (base::FeatureList::IsEnabled(features::kThemeChangeOptimization) &&
-      theme_change_type != BrowserThemeChangeType::kNativeTheme) {
-    // Force ThemeChanged() to run for browser/webapp theme updates because
-    // custom ThemeProvider image/tint assets may change without changing
-    // ColorProviderKey.
-    ResetLastColorProviderKey();
-    for (views::Widget* widget : GetAllOwnedWidgets(GetNativeView())) {
-      widget->ResetLastColorProviderKey();
+  if (theme_change_type != BrowserThemeChangeType::kNativeTheme ||
+      !base::FeatureList::IsEnabled(features::kThemeChangeOptimization)) {
+    web_contents_color_provider_source_.ResetLastColorProviderKey();
+  }
+  if (base::FeatureList::IsEnabled(features::kThemeChangeOptimization)) {
+    if (theme_change_type != BrowserThemeChangeType::kNativeTheme) {
+      // Force ThemeChanged() to run for browser/webapp theme updates because
+      // custom ThemeProvider image/tint assets may change without changing
+      // ColorProviderKey.
+      ResetLastColorProviderKey();
+      for (views::Widget* widget : GetAllOwnedWidgets(GetNativeView())) {
+        widget->ResetLastColorProviderKey();
+      }
+    } else if (user_color_override().has_value() &&
+               web_contents_color_provider_source_.HasPendingKeyChange()) {
+      // Ensure NativeTheme updates whose changes are masked by
+      // `user_color_override()` still reach WebContentsColorProviderSource and
+      // ContentsWebView without relying on NativeTheme's system_color_version.
+      ResetLastColorProviderKey();
     }
   }
 
@@ -422,11 +441,16 @@ const ui::ThemeProvider* BrowserWidget::GetBaseThemeProvider() const {
 
 ui::ColorProviderKey::ThemeInitializerSupplier* BrowserWidget::GetCustomTheme()
     const {
+  return GetCustomTheme(/*include_user_color_override=*/true);
+}
+
+ui::ColorProviderKey::ThemeInitializerSupplier* BrowserWidget::GetCustomTheme(
+    bool include_user_color_override) const {
   // Do not return any custom theme if this is an incognito browser, an
-  // enterprise isolated mode browser, or if there is a user color override
-  // (e.g. Focus Mode).
+  // enterprise isolated mode browser, or (when requested) if there is a user
+  // color override (e.g. Focus Mode).
   if (IsIncognitoBrowser() || IsEnterpriseIsolatedModeBrowser() ||
-      user_color_override().has_value()) {
+      (include_user_color_override && user_color_override().has_value())) {
     return nullptr;
   }
 
@@ -450,6 +474,10 @@ ui::ColorProviderKey::ThemeInitializerSupplier* BrowserWidget::GetCustomTheme()
       ThemeServiceFactory::GetForProfile(browser->GetProfile());
   return theme_service->UsingDeviceTheme() ? nullptr
                                            : theme_service->GetThemeSupplier();
+}
+
+ui::ColorProviderSource& BrowserWidget::GetWebContentsColorProviderSource() {
+  return web_contents_color_provider_source_;
 }
 
 void BrowserWidget::OnNativeWidgetWorkspaceChanged() {
@@ -564,45 +592,65 @@ base::CallbackListSubscription BrowserWidget::RegisterTabDraggingStatusChanged(
 }
 
 void BrowserWidget::OnNativeThemeUpdated(ui::NativeTheme* observed_theme) {
+  if (features::IsBrowserWindowListenerObservationEnabled() && browser_view_) {
+    if (auto* theme_observer =
+            BrowserWindowThemeObserver::From(browser_view_->browser());
+        theme_observer &&
+        theme_observer->IsObservingNativeTheme(observed_theme)) {
+      // Already delivered via `BrowserWindowThemeObserver` ->
+      // `BrowserView::UserChangedTheme()`.
+      return;
+    }
+  }
   UserChangedTheme(BrowserThemeChangeType::kNativeTheme);
 }
 
 ui::ColorProviderKey BrowserWidget::GetColorProviderKey() const {
+  return GetColorProviderKey(/*include_user_color_override=*/true);
+}
+
+ui::ColorProviderKey BrowserWidget::GetColorProviderKey(
+    bool include_user_color_override) const {
   // Pass nullptr for `custom_theme` since `key.custom_theme` is populated
   // below via `GetCustomTheme()`.
   ui::ColorProviderKey key = GetNativeTheme()->GetColorProviderKey(nullptr);
 
   BrowserWindowInterface* const browser = browser_view_->browser();
-  Profile* const profile = browser->GetProfile();
-  const auto* theme_service = ThemeServiceFactory::GetForProfile(profile);
-  CHECK(theme_service);
-
-  key = theme_service->GetColorProviderKey(key, profile);
-  key.custom_theme = GetCustomTheme();
-
-  // Re-apply Widget overrides because GetColorProviderKey might have
-  // overwritten them.
-  if (color_mode_override().has_value()) {
-    key.color_mode = color_mode_override().value();
-  }
-  if (user_color_override().has_value()) {
-    key.user_color = user_color_override().value();
-    key.user_color_source = ui::ColorProviderKey::UserColorSource::kAccent;
-  }
-
-  // Apply BrowserWidget overrides:
   auto* app_controller = web_app::AppBrowserController::From(browser);
   if (app_controller) {
     key.app_controller = app_controller;
     key.app_background_color = app_controller->GetBackgroundColor();
   }
 
+  auto apply_widget_overrides = [&]() {
+    if (color_mode_override().has_value()) {
+      key.color_mode = color_mode_override().value();
+    }
+    if (include_user_color_override && user_color_override().has_value()) {
+      key.user_color = user_color_override().value();
+      key.user_color_source = ui::ColorProviderKey::UserColorSource::kAccent;
+    }
+  };
+
 #if BUILDFLAG(IS_CHROMEOS)
   // ChromeOS SystemWebApps use the OS theme all the time.
   if (app_controller && app_controller->system_app()) {
+    key.custom_theme = GetCustomTheme(include_user_color_override);
+    apply_widget_overrides();
     return key;
   }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+  Profile* const profile = browser->GetProfile();
+  const auto* theme_service = ThemeServiceFactory::GetForProfile(profile);
+  CHECK(theme_service);
+
+  key = theme_service->GetColorProviderKey(key, profile);
+  key.custom_theme = GetCustomTheme(include_user_color_override);
+
+  // Apply Widget overrides after `ThemeService::GetColorProviderKey()` so
+  // per-widget overrides take precedence.
+  apply_widget_overrides();
 
   // frame_type.
   const bool use_custom_frame =
@@ -618,6 +666,67 @@ ui::ColorProviderKey BrowserWidget::GetColorProviderKey() const {
   return key;
 }
 
+BrowserWidget::WebContentsColorProviderSource::WebContentsColorProviderSource(
+    BrowserWidget* browser_widget)
+    : browser_widget_(raw_ref<BrowserWidget>::from_ptr(browser_widget)) {}
+
+BrowserWidget::WebContentsColorProviderSource::
+    ~WebContentsColorProviderSource() = default;
+
+void BrowserWidget::WebContentsColorProviderSource::StartObserving() {
+  Observe(&browser_widget_.get());
+}
+
+void BrowserWidget::WebContentsColorProviderSource::
+    ResetLastColorProviderKey() {
+  last_color_provider_key_.reset();
+}
+
+bool BrowserWidget::WebContentsColorProviderSource::HasPendingKeyChange()
+    const {
+  return last_color_provider_key_ != GetColorProviderKey();
+}
+
+const ui::ColorProvider*
+BrowserWidget::WebContentsColorProviderSource::GetColorProvider() const {
+  return ui::ColorProviderManager::Get().GetColorProviderFor(
+      GetColorProviderKey());
+}
+
+ui::RendererColorMap
+BrowserWidget::WebContentsColorProviderSource::GetRendererColorMap(
+    ui::ColorProviderKey::ColorMode color_mode,
+    ui::ColorProviderKey::ForcedColors forced_colors) const {
+  auto key = GetColorProviderKey();
+  key.color_mode = color_mode;
+  key.forced_colors = forced_colors;
+  ui::ColorProvider* color_provider =
+      ui::ColorProviderManager::Get().GetColorProviderFor(key);
+  CHECK(color_provider);
+  return ui::CreateRendererColorMap(*color_provider);
+}
+
+void BrowserWidget::WebContentsColorProviderSource::OnColorProviderChanged() {
+  if (!GetColorProviderSource() || browser_widget_->IsClosed()) {
+    return;
+  }
+  const ui::ColorProviderKey current_key = GetColorProviderKey();
+  if (last_color_provider_key_ == current_key) {
+    return;
+  }
+  last_color_provider_key_ = current_key;
+  NotifyColorProviderChanged();
+}
+
+ui::ColorProviderKey
+BrowserWidget::WebContentsColorProviderSource::GetColorProviderKey() const {
+  return browser_widget_->GetColorProviderKey(
+      /*include_user_color_override=*/false);
+}
+
+BEGIN_METADATA(BrowserWidget)
+END_METADATA
+
 void BrowserWidget::OnMenuClosed() {
   menu_runner_.reset();
 }
@@ -627,21 +736,27 @@ void BrowserWidget::SelectNativeTheme() {
   // Use the regular NativeTheme instance if running incognito mode or
   // enterprise isolated mode, regardless of system theme (gtk, qt etc).
   ui::NativeTheme* native_theme = ui::NativeTheme::GetInstanceForNativeUi();
-  if (IsIncognitoBrowser() || IsEnterpriseIsolatedModeBrowser()) {
-    SetNativeTheme(native_theme);
-    return;
+  if (!IsIncognitoBrowser() && !IsEnterpriseIsolatedModeBrowser()) {
+    // Ignore the system theme for web apps with window-controls-overlay as the
+    // display_override so the web contents can blend with the overlay by using
+    // the developer-provided theme color for a better experience. Context:
+    // https://crbug.com/40771982.
+    const auto* linux_ui_theme =
+        ThemeServiceAuraLinux::GetLinuxUiThemeForProfile(
+            browser_view_->GetProfile());
+    if (linux_ui_theme && !browser_view_->AppUsesWindowControlsOverlay()) {
+      native_theme = linux_ui_theme->GetNativeTheme();
+    }
   }
-
-  // Ignore the system theme for web apps with window-controls-overlay as the
-  // display_override so the web contents can blend with the overlay by using
-  // the developer-provided theme color for a better experience. Context:
-  // https://crbug.com/40771982.
-  const auto* linux_ui_theme = ThemeServiceAuraLinux::GetLinuxUiThemeForProfile(
-      browser_view_->GetProfile());
-  SetNativeTheme(linux_ui_theme &&
-                         !browser_view_->AppUsesWindowControlsOverlay()
-                     ? linux_ui_theme->GetNativeTheme()
-                     : native_theme);
+  // Sync before `SetNativeTheme()` so any synchronous `OnNativeThemeUpdated()`
+  // fired during a Linux Classic <-> GTK/Qt theme swap (while
+  // `UserChangedTheme(kBrowserTheme)` is already in progress) is suppressed
+  // instead of re-entering `UserChangedTheme(kNativeTheme)`.
+  if (auto* theme_observer =
+          BrowserWindowThemeObserver::From(browser_view_->browser())) {
+    theme_observer->SetNativeTheme(native_theme);
+  }
+  SetNativeTheme(native_theme);
 #endif
 }
 

@@ -9,7 +9,7 @@
 #include <string>
 
 #include "third_party/blink/public/mojom/payments/payment_request.mojom-forward.h"
-#include "third_party/skia/include/core/SkColor.h"
+#include "ui/color/color_variant.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/text_constants.h"
@@ -17,6 +17,10 @@
 namespace autofill {
 class AutofillProfile;
 }
+
+namespace base::i18n {
+class LanguageTag;
+}  // namespace base::i18n
 
 namespace views {
 class Border;
@@ -44,7 +48,9 @@ inline constexpr int kDialogHeight = 450;
 
 // Preferred dimensions of the payment handler dialog in pixels.
 inline constexpr int kPreferredPaymentHandlerDialogWidth = 608;
+// LINT.IfChange(PreferredPaymentHandlerDialogHeight)
 inline constexpr int kPreferredPaymentHandlerDialogHeight = 600;
+// LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/payments/handler/PaymentHandlerCoordinator.java:PreferredPaymentHandlerDialogHeight)
 
 // Min/max dimensions of the payment handler dialog in pixels, used when the
 // payment app requests a size through PaymentRequestEvent.openWindow(). The
@@ -89,7 +95,7 @@ enum class AddressStyleType { SUMMARY, DETAILED };
 // screen reader string representing this section.
 std::unique_ptr<views::View> GetShippingAddressLabelWithMissingInfo(
     AddressStyleType type,
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     const autofill::AutofillProfile& profile,
     const PaymentsProfileComparator& comp,
     std::u16string* accessible_content,
@@ -102,7 +108,7 @@ std::unique_ptr<views::View> GetShippingAddressLabelWithMissingInfo(
 // representing this section.
 std::unique_ptr<views::View> GetContactInfoLabel(
     AddressStyleType type,
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     const autofill::AutofillProfile& profile,
     bool request_payer_name,
     bool request_payer_email,
@@ -114,7 +120,7 @@ std::unique_ptr<views::View> GetContactInfoLabel(
 // horizontal ruler used as a separator between items in the Payment Request
 // dialog.
 std::unique_ptr<views::Border> CreatePaymentRequestRowBorder(
-    SkColor color,
+    ui::ColorVariant color,
     const gfx::Insets& insets);
 
 // Creates a label with a bold font.

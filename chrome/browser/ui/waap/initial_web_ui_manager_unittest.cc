@@ -7,10 +7,12 @@
 #include <vector>
 
 #include "base/functional/callback_helpers.h"
+#include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
 #include "chrome/browser/ui/waap/initial_webui_profile_service.h"
 #include "chrome/browser/ui/waap/initial_webui_profile_service_factory.h"
+#include "chrome/browser/ui/webui/top_chrome/webui_contents_prerenderer.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "content/public/browser/web_contents.h"
@@ -36,37 +38,38 @@ class InitialWebUIManagerTest : public ChromeRenderViewHostTestHarness {
   ui::UnownedUserDataHost unowned_user_data_host_;
 };
 
-TEST_F(InitialWebUIManagerTest, RequestDeferShow_ReloadButtonEnabledWithoutDeferral) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeaturesAndParameters(
-      {{features::kInitialWebUI, {}},
-       {features::kWebUIReloadButton,
-        {{"WebUIReloadButtonDeferBrowserViewShow", "false"}}}},
-      {});
-
-  InitialWebUIManager manager(&browser_window_);
-  EXPECT_EQ(manager.RequestDeferShow(base::DoNothing()), false);
-}
-
-TEST_F(InitialWebUIManagerTest, RequestDeferShow_ReloadButtonEnabledWithDeferral) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeaturesAndParameters(
-      {{features::kInitialWebUI, {}},
-       {features::kWebUIReloadButton,
-        {{"WebUIReloadButtonDeferBrowserViewShow", "true"}}}},
-      {});
-
-  InitialWebUIManager manager(&browser_window_);
-  EXPECT_EQ(manager.RequestDeferShow(base::DoNothing()), true);
-}
-
-TEST_F(InitialWebUIManagerTest, RequestDeferShow_ReloadButtonDisabled) {
+TEST_F(InitialWebUIManagerTest, IsInitialWebUIPending_ReloadButtonDisabled) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeatures({features::kInitialWebUI},
                                        {features::kWebUIReloadButton});
 
   InitialWebUIManager manager(&browser_window_);
-  EXPECT_EQ(manager.RequestDeferShow(base::DoNothing()), false);
+  EXPECT_FALSE(manager.IsInitialWebUIPending());
+
+  bool callback_called = false;
+  EXPECT_FALSE(manager.RegisterWebUIReadyCallback(
+      base::BindLambdaForTesting([&] { callback_called = true; })));
+  EXPECT_FALSE(callback_called);
+}
+
+TEST_F(InitialWebUIManagerTest,
+       RegisterWebUIReadyCallback_InvokesOnToolbarLoaded) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {features::kInitialWebUI, features::kWebUIReloadButton}, {});
+
+  InitialWebUIManager manager(&browser_window_);
+  EXPECT_TRUE(manager.IsInitialWebUIPending());
+
+  bool callback_called = false;
+  EXPECT_TRUE(manager.RegisterWebUIReadyCallback(
+      base::BindLambdaForTesting([&] { callback_called = true; })));
+  EXPECT_FALSE(callback_called);
+
+  manager.OnWebUIToolbarLoaded();
+  EXPECT_TRUE(callback_called);
+  EXPECT_FALSE(manager.IsInitialWebUIPending());
+  EXPECT_FALSE(manager.RegisterWebUIReadyCallback(base::DoNothing()));
 }
 
 void InitFeaturesForRefill(base::test::ScopedFeatureList& feature_list,
@@ -120,6 +123,24 @@ TEST_F(InitialWebUIManagerRefillOnTest,
   EXPECT_FALSE(manager.TakeToolbarContents());
 }
 
+TEST_F(InitialWebUIManagerRefillOnTest,
+       ObserveToolbarForRefillForwardsToPrerenderer) {
+  auto* profile_service =
+      InitialWebUIProfileServiceFactory::GetForProfile(profile());
+  ASSERT_TRUE(profile_service);
+  auto* prerenderer = profile_service->toolbar_prerenderer_for_testing();
+  ASSERT_TRUE(prerenderer);
+
+  InitialWebUIManager manager(&browser_window_);
+  ASSERT_TRUE(prerenderer->is_refill_pending_for_testing());
+  EXPECT_EQ(nullptr, prerenderer->web_contents());
+
+  std::unique_ptr<content::WebContents> inline_contents =
+      CreateTestWebContents();
+  manager.ObserveToolbarForRefill(inline_contents.get());
+  EXPECT_EQ(inline_contents.get(), prerenderer->web_contents());
+}
+
 TEST_F(InitialWebUIManagerRefillOffTest,
        RefillOffNoSpare_PerWindowPrewarmPrecreates) {
   auto* profile_service =
@@ -134,6 +155,8 @@ TEST_F(InitialWebUIManagerRefillOffTest,
   std::unique_ptr<content::WebContents> contents =
       manager.TakeToolbarContents();
   EXPECT_TRUE(contents);
+  // No-op when prerendering is disabled.
+  manager.ObserveToolbarForRefill(contents.get());
 }
 
 }  // namespace

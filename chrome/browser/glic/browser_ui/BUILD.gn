@@ -29,6 +29,7 @@ source_set("modal") {
   if (!is_android) {
     sources += [ "glic_modal_desktop.cc" ]
     deps += [
+      "//chrome/browser/glic/common",
       "//chrome/browser/ui/tabs:tabs_public",
       "//chrome/browser/ui/webui:chrome_web_contents_handler",
       "//skia",
@@ -84,6 +85,7 @@ source_set("browser_ui") {
       "glic_iph_controller.h",
       "glic_selection_widget.h",
       "glic_selection_widget_controller.h",
+      "glic_split_button_ui_helpers.h",
       "glic_vector_icon_manager.h",
     ]
 
@@ -113,6 +115,7 @@ source_set("impl") {
       "glic_iph_controller.cc",
       "glic_selection_widget.cc",
       "glic_selection_widget_controller.cc",
+      "glic_split_button_ui_helpers.cc",
       "glic_toast_impl.cc",
       "glic_vector_icon_manager.cc",
     ]
@@ -127,7 +130,6 @@ source_set("impl") {
     ":browser_ui",
     ":modal",
     "//chrome/browser/contextual_tasks",
-    "//chrome/browser/glic:selection_context",
     "//chrome/browser/glic/browser_ui/activity_list_bubble:controller",
     "//chrome/browser/glic/common",
     "//chrome/browser/tab_list",
@@ -139,6 +141,7 @@ source_set("impl") {
 
   if (!is_android) {
     deps += [
+      "//chrome/app:generated_resources",
       "//chrome/app/vector_icons",
       "//chrome/browser:primitives",
       "//chrome/browser/actor",
@@ -167,6 +170,7 @@ source_set("impl") {
       "//components/content_settings/core/common",
       "//components/prefs",
       "//components/signin/public/identity_manager",
+      "//components/vector_icons",
       "//content/public/browser",
       "//ui/base",
       "//ui/strings",
@@ -296,10 +300,10 @@ source_set("unit_tests") {
     "//chrome/browser/glic/public:features",
     "//chrome/browser/glic/test_support",
     "//chrome/browser/profiles:profile",
+    "//chrome/browser/signin:identity_test_support",
     "//chrome/browser/ui:ui_features",
     "//chrome/common:chrome_features",
     "//chrome/common:constants",
-    "//chrome/test:test_support",
     "//chrome/test/base:testing_browser_process",
     "//components/prefs",
     "//components/signin/public/identity_manager:test_support",
@@ -317,16 +321,22 @@ source_set("unit_tests") {
       "//chrome/browser/contextual_tasks",
       "//chrome/browser/dictation",
       "//chrome/browser/dictation:test_support",
+      "//chrome/browser/glic:selection_context",
+      "//chrome/browser/glic/browser_ui/activity_list_bubble:controller",
+      "//chrome/browser/glic/public:provider_features",
       "//chrome/browser/glic/suggestions",
       "//chrome/browser/tab_list:test_support",
       "//chrome/browser/ui/browser_window/test:test_support",
       "//chrome/browser/ui/toasts/api:toasts",
       "//chrome/test/base:chrome_render_view_host_test_harness",
+      "//chrome/test/views",
       "//components/content_settings/core/browser",
       "//components/content_settings/core/common",
       "//components/contextual_tasks/public:feature_list",
       "//components/tabs:test_support",
       "//ui/base",
+      "//ui/compositor",
+      "//ui/views:test_support",
     ]
   }
 
@@ -342,7 +352,6 @@ if (!is_android) {
     sources = [
       "context_sharing_border_view_interactive_uitest.cc",
       "glic_iph_controller_interactive_uitest.cc",
-      "glic_nudge_controller_interactive_uitest.cc",
       "glic_tab_indicator_helper_interactive_uitest.cc",
     ]
     deps = [
@@ -363,15 +372,20 @@ if (!is_android) {
       "//chrome/browser/ui/tabs/alert:tab_alert",
       "//chrome/browser/ui/views/frame",
       "//chrome/browser/ui/views/frame:browser_view_header",
+      "//chrome/browser/ui/views/interaction",
       "//chrome/browser/ui/views/tabs:tab_strip",
       "//chrome/browser/ui/views/tabs/common",
+      "//chrome/browser/ui/views/tabs/common:impl",
       "//chrome/browser/ui/views/tabs/glic",
       "//chrome/browser/ui/views/tabs/tab",
       "//chrome/common:chrome_features",
       "//chrome/common:non_code_constants",
+      "//chrome/test/base:interactive_test_utils",
+      "//chrome/test/base:ui_test_utils",
       "//chrome/test/user_education:impl",
       "//components/user_education/views",
       "//content/test:test_support",
+      "//net:test_support",
       "//testing/gmock",
       "//testing/gtest",
       "//ui/base:ozone_buildflags",
@@ -393,6 +407,7 @@ if (!is_android) {
     defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
     sources = [
       "glic_modal_browsertest.cc",
+      "glic_nudge_controller_browsertest.cc",
       "glic_toast_browsertest.cc",
       "tab_underline_view_browsertest.cc",
     ]
@@ -412,10 +427,13 @@ if (!is_android) {
       "//chrome/browser/ui/toasts/api:toasts",
       "//chrome/browser/ui/views/frame",
       "//chrome/browser/ui/views/frame:browser_view_header",
+      "//chrome/browser/ui/views/interaction",
+      "//chrome/browser/ui/views/tabs:tab_strip",
       "//chrome/browser/ui/views/tabs/tab",
       "//chrome/common:chrome_features",
       "//chrome/common:non_code_constants",
-      "//chrome/test:test_support",
+      "//chrome/test/base:ui_test_utils",
+      "//components/prefs",
       "//components/tabs:public",
       "//components/zoom",
       "//content/test:test_support",
@@ -426,6 +444,7 @@ if (!is_android) {
       "//ui/gfx:gfx_switches",
       "//ui/gfx/animation",
       "//ui/views",
+      "//ui/views:test_support",
       "//ui/views/controls/webview",
       "//url",
     ]

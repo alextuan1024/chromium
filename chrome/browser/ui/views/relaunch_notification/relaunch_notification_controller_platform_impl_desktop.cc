@@ -57,7 +57,9 @@ void RelaunchNotificationControllerPlatformImpl::NotifyRelaunchRecommended(
   }
 
   widget_ = RelaunchRecommendedBubbleView::ShowBubble(
-      browser, detection_time, base::BindRepeating(&chrome::AttemptRelaunch));
+      browser, detection_time,
+      base::BindRepeating(&chrome::AttemptRelaunch,
+                          chrome::RestartReason::kAdminPrompt));
 
   // Monitor the widget so that |widget_| can be cleared on close.
   widget_->AddObserver(this);
@@ -135,7 +137,9 @@ bool RelaunchNotificationControllerPlatformImpl::IsRequiredNotificationShown()
 
 void RelaunchNotificationControllerPlatformImpl::OnWidgetDestroying(
     views::Widget* widget) {
-  CHECK_EQ(widget, widget_, base::NotFatalUntil::M162);
+  // TODO(crbug.com/591375349): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_EQ(widget, widget_);
   widget->RemoveObserver(this);
   widget_ = nullptr;
 }
@@ -166,7 +170,11 @@ void RelaunchNotificationControllerPlatformImpl::ShowRequiredNotification(
     bool is_notification_style_ap_required) {
   widget_ = RelaunchRequiredDialogView::Show(
       browser, deadline, is_notification_style_ap_required,
-      base::BindRepeating(&chrome::AttemptRelaunch));
+      base::BindRepeating(
+          &chrome::AttemptRelaunch,
+          is_notification_style_ap_required
+              ? chrome::RestartReason::kAdvancedProtectionRequired
+              : chrome::RestartReason::kAdminPrompt));
   has_shown_ = true;
 
   // Monitor the widget so that |widget_| can be cleared on close/destruction.

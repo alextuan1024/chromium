@@ -13,6 +13,7 @@ import android.os.SystemClock;
 import androidx.annotation.IntDef;
 import androidx.annotation.VisibleForTesting;
 
+import org.chromium.base.BaseSwitches;
 import org.chromium.base.Callback;
 import org.chromium.base.CommandLine;
 import org.chromium.base.metrics.RecordHistogram;
@@ -86,8 +87,14 @@ public class OfflineIndicatorControllerV2 {
     private long mLastActionTime;
     private boolean mIsOffline;
     private boolean mIsOfflineStateInitialized;
-    private boolean mIsForeground;
     private final OfflineIndicatorMetricsDelegate mMetricsDelegate;
+
+    /** Returns whether the offline indicator is disabled via command-line switches. */
+    public static boolean isDisabledByCommandLine() {
+        CommandLine commandLine = CommandLine.getInstance();
+        return commandLine.hasSwitch(ContentSwitches.FORCE_ONLINE_CONNECTION_STATE_FOR_INDICATOR)
+                || commandLine.hasSwitch(BaseSwitches.ENABLE_BENCHMARKING);
+    }
 
     /**
      * Constructs the offline indicator.
@@ -106,10 +113,8 @@ public class OfflineIndicatorControllerV2 {
             StatusIndicatorCoordinator statusIndicator,
             NonNullObservableSupplier<Boolean> isUrlBarFocusedSupplier,
             Supplier<Boolean> canAnimateNativeBrowserControls) {
-        // If "force online connection state" switch is set, the offline indicator should never
-        // show.
-        assert !CommandLine.getInstance()
-                .hasSwitch(ContentSwitches.FORCE_ONLINE_CONNECTION_STATE_FOR_INDICATOR);
+        // If disabled via command-line switches, the offline indicator should never show.
+        assert !isDisabledByCommandLine();
 
         mContext = context;
         mStatusIndicator = statusIndicator;
@@ -129,13 +134,8 @@ public class OfflineIndicatorControllerV2 {
         } else {
             mOfflineDetector =
                     new OfflineDetector(
-                            (Boolean offline) -> onConnectionStateChanged(offline),
-                            (Boolean isForeground) -> onApplicationStateChanged(isForeground),
-                            mContext);
+                            (Boolean offline) -> onConnectionStateChanged(offline), mContext);
         }
-
-        // Initializes the application state.
-        onApplicationStateChanged(mOfflineDetector.isApplicationForeground());
 
         mShowRunnable =
                 () -> {
@@ -226,17 +226,6 @@ public class OfflineIndicatorControllerV2 {
         }
 
         updateStatusIndicator(offline);
-    }
-
-    public void onApplicationStateChanged(boolean isForeground) {
-        if (mIsForeground == isForeground) return;
-
-        if (isForeground) {
-            mMetricsDelegate.onAppForegrounded();
-        } else {
-            mMetricsDelegate.onAppBackgrounded();
-        }
-        mIsForeground = isForeground;
     }
 
     @NullUnmarked

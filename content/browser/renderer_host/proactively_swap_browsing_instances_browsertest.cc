@@ -12,6 +12,7 @@
 #include "content/browser/renderer_host/render_process_host_impl.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/common/content_navigation_policy.h"
+#include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_instance_process_assignment.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/test/back_forward_cache_util.h"
@@ -69,9 +70,8 @@ bool IsMainFrameOriginOpaqueAndCompatibleWithURL(Shell* shell,
       url);
 }
 
-bool HasErrorPageSiteInfo(SiteInstance* site_instance) {
-  auto* site_instance_impl = static_cast<SiteInstanceImpl*>(site_instance);
-  return site_instance_impl->GetSiteInfo().is_error_page();
+bool HasErrorPageSecurityPrincipal(SiteInstance* site_instance) {
+  return site_instance->GetSecurityPrincipal().IsErrorPage();
 }
 
 class BrowsingContextGroupSwapObserver : public WebContentsObserver {
@@ -157,7 +157,7 @@ IN_PROC_BROWSER_TEST_P(
 
   scoped_refptr<SiteInstance> initial_instance =
       shell()->web_contents()->GetPrimaryMainFrame()->GetSiteInstance();
-  EXPECT_TRUE(HasErrorPageSiteInfo(initial_instance.get()));
+  EXPECT_TRUE(HasErrorPageSecurityPrincipal(initial_instance.get()));
   EXPECT_TRUE(IsMainFrameOriginOpaqueAndCompatibleWithURL(shell(), error_url));
   EXPECT_TRUE(success_site_instance->IsRelatedSiteInstance(
       shell()->web_contents()->GetPrimaryMainFrame()->GetSiteInstance()));
@@ -1171,8 +1171,9 @@ IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesTest,
   ASSERT_TRUE(controller.NeedsReload());
 
   // Set the controller as active, triggering the requested reload.
+  TestNavigationObserver lazy_reload_observer(web_contents);
   controller.SetActive(true);
-  EXPECT_TRUE(WaitForLoadStop(web_contents));
+  lazy_reload_observer.Wait();
   ASSERT_FALSE(controller.NeedsReload());
   scoped_refptr<SiteInstanceImpl> site_instance_2 =
       static_cast<SiteInstanceImpl*>(
@@ -1264,30 +1265,15 @@ IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesTest,
   ASSERT_TRUE(controller.NeedsReload());
 
   // Set the controller as active, triggering the requested reload.
+  TestNavigationObserver lazy_reload_observer(shell()->web_contents());
   controller.SetActive(true);
-  EXPECT_TRUE(WaitForLoadStop(shell()->web_contents()));
+  lazy_reload_observer.Wait();
   // The reload should not crash.
   ASSERT_FALSE(controller.NeedsReload());
 }
 
-class ProactivelySwapBrowsingInstancesTestWithoutSpeculativeRFHDelay
-    : public ProactivelySwapBrowsingInstancesTest {
- public:
-  ProactivelySwapBrowsingInstancesTestWithoutSpeculativeRFHDelay() {
-    feature_list_for_defer_speculative_rfh_.InitAndEnableFeatureWithParameters(
-        features::kDeferSpeculativeRFHCreation,
-        {{"create_speculative_rfh_delay_ms", "0"}});
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_for_defer_speculative_rfh_;
-};
-
-// The test disables delaying the speculative RFH creation when navigation
-// starts since it checks the behavior of speculative RFH during redirection.
-IN_PROC_BROWSER_TEST_P(
-    ProactivelySwapBrowsingInstancesTestWithoutSpeculativeRFHDelay,
-    SwapOnNavigationToPageThatRedirects) {
+IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesTest,
+                       SwapOnNavigationToPageThatRedirects) {
   ASSERT_TRUE(embedded_test_server()->Start());
   GURL url_1(embedded_test_server()->GetURL("/title1.html"));
   GURL url_2(embedded_test_server()->GetURL("/title2.html"));
@@ -2385,9 +2371,5 @@ INSTANTIATE_TEST_SUITE_P(All,
 INSTANTIATE_TEST_SUITE_P(
     All,
     ProactivelySwapBrowsingInstancesSameSiteClearWindowNameTest,
-    testing::ValuesIn(RenderDocumentFeatureLevelValues()));
-INSTANTIATE_TEST_SUITE_P(
-    All,
-    ProactivelySwapBrowsingInstancesTestWithoutSpeculativeRFHDelay,
     testing::ValuesIn(RenderDocumentFeatureLevelValues()));
 }  // namespace content

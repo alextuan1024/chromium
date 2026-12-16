@@ -31,14 +31,18 @@ class MEDIA_EXPORT AudioLatency {
     kMaxValue = kUnknown,
   };
 
+  AudioLatency() = delete;
+  AudioLatency(const AudioLatency&) = delete;
+  AudioLatency& operator=(const AudioLatency&) = delete;
+
   // Indicates if the OS does not require resampling for playback.
   static bool IsResamplingPassthroughSupported(Type type);
 
-  // |preferred_buffer_size| should be set to 0 if a client has no preference.
+  // `preferred_buffer_size` should be set to 0 if a client has no preference.
   static int GetHighLatencyBufferSize(int sample_rate,
                                       int preferred_buffer_size);
 
-  // |hardware_buffer_size| should be set to 0 if unknown/invalid/not preferred.
+  // `hardware_buffer_size` should be set to 0 if unknown/invalid/not preferred.
   static int GetRtcBufferSize(int sample_rate, int hardware_buffer_size);
 
   static int GetInteractiveBufferSize(int hardware_buffer_size);
@@ -47,10 +51,9 @@ class MEDIA_EXPORT AudioLatency {
   // latency not less than `duration` for the given `sample_rate`.
   //
   // Requirements:
-  // - `hardware_buffer_size > 0` and `max_allowed_buffer_size > 0`.
-  // - If `min_hardware_buffer_size` and `max_hardware_buffer_size` are > 0 then
-  //   the following must be true: `min_hardware_buffer_size <=
-  //   hardware_buffer_size <= max_hardware_buffer_size`
+  // - `sample_rate > 0`
+  // - `0 < min_hardware_buffer_size <= hardware_buffer_size <=
+  //   max_hardware_buffer_size`
   // - `hardware_buffer_size <= max_allowed_buffer_size`
   //
   // The returned buffer size is guaranteed to be between
@@ -59,12 +62,6 @@ class MEDIA_EXPORT AudioLatency {
   // won't cause the caller and the hardware to run at unsynchronized buffer
   // sizes (e.g. hardware running at 4096 and caller running at 4224).
   // `hardware_buffer_size` is the platform's preferred buffer size.
-  //
-  // TODO(crbug.com/40248990) Ensure that all callers validate conditions listed
-  // above.
-  //
-  // It is valid for both the min and max to be zero in which case only
-  // `hardware_buffer_size` and multiples of it will be used.
   static int GetExactBufferSize(base::TimeDelta duration,
                                 int sample_rate,
                                 int hardware_buffer_size,

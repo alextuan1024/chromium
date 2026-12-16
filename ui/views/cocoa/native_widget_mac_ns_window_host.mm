@@ -337,7 +337,9 @@ NativeWidgetMacNSWindowHost::NativeWidgetMacNSWindowHost(NativeWidgetMac* owner)
 }
 
 NativeWidgetMacNSWindowHost::~NativeWidgetMacNSWindowHost() {
-  CHECK(children_.empty(), base::NotFatalUntil::M163);
+  // TODO(crbug.com/596839570): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(children_.empty());
   native_window_mapping_.reset();
   if (application_host_) {
     remote_ns_window_remote_.reset();
@@ -732,7 +734,7 @@ void NativeWidgetMacNSWindowHost::CreateCompositor(
   // as a callback to CreateWindow) so that we can associate the CGWindowID with
   // the (now existing) compositor.
   auto lambda = [](NativeWidgetMacNSWindowHost* host, uint32_t cg_window_id) {
-    if (!host->compositor_) {
+    if (!host->compositor_ || cg_window_id == kCGNullWindowID) {
       return;
     }
     host->scoped_cg_window_id_ =
@@ -768,6 +770,7 @@ void NativeWidgetMacNSWindowHost::DestroyCompositor() {
     layer()->CompleteAllAnimations();
   }
   DestroyLayer();
+  scoped_cg_window_id_.reset();
   if (!compositor_) {
     return;
   }
@@ -1162,7 +1165,9 @@ void NativeWidgetMacNSWindowHost::SetLayerAndCompositorOpaque(bool opaque) {
 // NativeWidgetMacNSWindowHost, remote_cocoa::ApplicationHost::Observer:
 void NativeWidgetMacNSWindowHost::OnApplicationHostDestroying(
     remote_cocoa::ApplicationHost* host) {
-  CHECK_EQ(host, application_host_, base::NotFatalUntil::M163);
+  // TODO(crbug.com/593238755): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_EQ(host, application_host_);
   application_host_->RemoveObserver(this);
   application_host_ = nullptr;
 

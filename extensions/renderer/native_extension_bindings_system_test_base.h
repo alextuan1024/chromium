@@ -53,8 +53,6 @@ class TestIPCMessageSender : public IPCMessageSender {
   // IPCMessageSender:
   void SendRequestIPC(ScriptContext* context,
                       mojom::RequestParamsPtr params) override;
-  MOCK_METHOD2(SendResponseAckIPC,
-               void(ScriptContext* context, const base::Uuid& uuid));
   // The event listener methods are less of a pain to mock (since they don't
   // have complex parameters like mojom::RequestParams).
   MOCK_METHOD2(SendAddUnfilteredEventListenerIPC,
@@ -167,7 +165,7 @@ class NativeExtensionBindingsSystemUnittest
   ExtensionIdSet extension_ids_;
   std::unique_ptr<content::MockRenderThread> render_thread_;
   std::unique_ptr<ScriptContextSet> script_context_set_;
-  std::vector<raw_ptr<ScriptContext, VectorExperimental>> raw_script_contexts_;
+  std::vector<raw_ptr<ScriptContext>> raw_script_contexts_;
   std::unique_ptr<NativeExtensionBindingsSystem> bindings_system_;
   // The TestIPCMessageSender; owned by the bindings system.
   raw_ptr<TestIPCMessageSender, DanglingUntriaged> ipc_message_sender_ =

@@ -22,7 +22,13 @@
  */
 
 import * as z from 'zod';
-import {BrowsingContext, Script} from './webdriver-bidi.js';
+import {
+  Browser,
+  BrowsingContext,
+  Network,
+  Script,
+  Storage,
+} from './webdriver-bidi.js';
 
 export const GoogCommandSchema: z.ZodLazy<
   z.ZodUnion<
@@ -31,7 +37,11 @@ export const GoogCommandSchema: z.ZodLazy<
       typeof GoogCdp.GetSessionSchema,
       typeof GoogCdp.ResolveRealmSchema,
       typeof GoogCdp.SendCommandSchema,
-      typeof GoogSession.SetAclSchema,
+      typeof GoogSession.RequestAccessSchema,
+      typeof GoogSession.RevokeAccessSchema,
+      typeof GoogWebmcp.CancelInvocationSchema,
+      typeof GoogWebmcp.GetToolsSchema,
+      typeof GoogWebmcp.InvokeToolSchema,
     ]
   >
 > = z.lazy(() =>
@@ -40,7 +50,11 @@ export const GoogCommandSchema: z.ZodLazy<
     GoogCdp.GetSessionSchema,
     GoogCdp.ResolveRealmSchema,
     GoogCdp.SendCommandSchema,
-    GoogSession.SetAclSchema,
+    GoogSession.RequestAccessSchema,
+    GoogSession.RevokeAccessSchema,
+    GoogWebmcp.CancelInvocationSchema,
+    GoogWebmcp.GetToolsSchema,
+    GoogWebmcp.InvokeToolSchema,
   ]),
 );
 export const GoogResultSchema: z.ZodLazy<
@@ -50,7 +64,9 @@ export const GoogResultSchema: z.ZodLazy<
       typeof GoogCdp.GetSessionResultSchema,
       typeof GoogCdp.ResolveRealmResultSchema,
       typeof GoogCdp.SendCommandResultSchema,
-      typeof GoogSession.SetAclResultSchema,
+      typeof GoogSession.RequestAccessResultSchema,
+      typeof GoogWebmcp.GetToolsResultSchema,
+      typeof GoogWebmcp.InvokeToolResultSchema,
     ]
   >
 > = z.lazy(() =>
@@ -59,12 +75,50 @@ export const GoogResultSchema: z.ZodLazy<
     GoogCdp.GetSessionResultSchema,
     GoogCdp.ResolveRealmResultSchema,
     GoogCdp.SendCommandResultSchema,
-    GoogSession.SetAclResultSchema,
+    GoogSession.RequestAccessResultSchema,
+    GoogWebmcp.GetToolsResultSchema,
+    GoogWebmcp.InvokeToolResultSchema,
   ]),
 );
-export const GoogEventSchema: z.ZodLazy<typeof GoogCdp.EventSchema> = z.lazy(
-  () => GoogCdp.EventSchema,
+export const GoogEventSchema: z.ZodLazy<
+  z.ZodUnion<
+    readonly [
+      typeof GoogCdp.EventSchema,
+      typeof GoogSession.ChangedSchema,
+      typeof GoogWebmcp.ToolInvokedSchema,
+      typeof GoogWebmcp.ToolRespondedSchema,
+      typeof GoogWebmcp.ToolsAddedSchema,
+      typeof GoogWebmcp.ToolsRemovedSchema,
+    ]
+  >
+> = z.lazy(() =>
+  z.union([
+    GoogCdp.EventSchema,
+    GoogSession.ChangedSchema,
+    GoogWebmcp.ToolInvokedSchema,
+    GoogWebmcp.ToolRespondedSchema,
+    GoogWebmcp.ToolsAddedSchema,
+    GoogWebmcp.ToolsRemovedSchema,
+  ]),
 );
+export namespace GoogBrowser {
+  export const CreateUserContextParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Browser.CreateUserContextParametersSchema,
+      z.ZodObject<{
+        'goog:proxyServer': z.ZodOptional<z.ZodString>;
+        'goog:proxyBypassList': z.ZodOptional<z.ZodArray<z.ZodString>>;
+      }>
+    >
+  > = z.lazy(() =>
+    Browser.CreateUserContextParametersSchema.and(
+      z.object({
+        'goog:proxyServer': z.string().optional(),
+        'goog:proxyBypassList': z.array(z.string()).optional(),
+      }),
+    ),
+  );
+}
 export namespace GoogBrowsingContext {
   export const AccessibilityNodeSchema: z.ZodType = z.lazy(() =>
     z.object({
@@ -256,88 +310,732 @@ export namespace GoogCdp {
     }),
   );
 }
-export namespace GoogSession {
-  export const AclEntrySchema: z.ZodLazy<
+export namespace GoogNetwork {
+  export const CookiePrioritySchema: z.ZodLazy<
+    z.ZodEnum<{Low: 'Low'; Medium: 'Medium'; High: 'High'}>
+  > = z.lazy(() => z.enum(['Low', 'Medium', 'High']));
+}
+export namespace GoogNetwork {
+  export const CookieSourceSchemeSchema: z.ZodLazy<
+    z.ZodEnum<{Unset: 'Unset'; NonSecure: 'NonSecure'; Secure: 'Secure'}>
+  > = z.lazy(() => z.enum(['Unset', 'NonSecure', 'Secure']));
+}
+export namespace GoogNetwork {
+  export const CookiePartitionKeySchema: z.ZodLazy<
     z.ZodObject<{
-      commands: z.ZodOptional<z.ZodArray<z.ZodString>>;
-      events: z.ZodOptional<z.ZodArray<z.ZodString>>;
+      topLevelSite: z.ZodString;
+      hasCrossSiteAncestor: z.ZodBoolean;
     }>
   > = z.lazy(() =>
     z.object({
-      commands: z.array(z.string()).optional(),
-      events: z.array(z.string()).optional(),
+      topLevelSite: z.string(),
+      hasCrossSiteAncestor: z.boolean(),
+    }),
+  );
+}
+export namespace GoogNetwork {
+  export const CookieSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Network.CookieSchema,
+      z.ZodObject<{
+        'goog:session': z.ZodOptional<z.ZodBoolean>;
+        'goog:priority': z.ZodOptional<typeof GoogNetwork.CookiePrioritySchema>;
+        'goog:sourceScheme': z.ZodOptional<
+          typeof GoogNetwork.CookieSourceSchemeSchema
+        >;
+        'goog:sourcePort': z.ZodOptional<z.ZodNumber>;
+        'goog:partitionKey': z.ZodOptional<
+          typeof GoogNetwork.CookiePartitionKeySchema
+        >;
+        'goog:partitionKeyOpaque': z.ZodOptional<z.ZodBoolean>;
+      }>
+    >
+  > = z.lazy(() =>
+    Network.CookieSchema.and(
+      z.object({
+        'goog:session': z.boolean().optional(),
+        'goog:priority': GoogNetwork.CookiePrioritySchema.optional(),
+        'goog:sourceScheme': GoogNetwork.CookieSourceSchemeSchema.optional(),
+        'goog:sourcePort': z.number().int().optional(),
+        'goog:partitionKey': GoogNetwork.CookiePartitionKeySchema.optional(),
+        'goog:partitionKeyOpaque': z.boolean().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogNetwork {
+  export const RequestDataSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Network.RequestDataSchema,
+      z.ZodObject<{
+        cookies: z.ZodArray<typeof GoogNetwork.CookieSchema>;
+        'goog:postData': z.ZodOptional<z.ZodString>;
+        'goog:hasPostData': z.ZodOptional<z.ZodBoolean>;
+        'goog:resourceType': z.ZodOptional<z.ZodString>;
+        'goog:resourceInitiator': z.ZodOptional<z.ZodAny>;
+      }>
+    >
+  > = z.lazy(() =>
+    Network.RequestDataSchema.and(
+      z.object({
+        cookies: z.array(GoogNetwork.CookieSchema),
+        'goog:postData': z.string().optional(),
+        'goog:hasPostData': z.boolean().optional(),
+        'goog:resourceType': z.string().optional(),
+        'goog:resourceInitiator': z.any().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogNetwork {
+  export const ResponseDataSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Network.ResponseDataSchema,
+      z.ZodObject<{
+        'goog:securityDetails': z.ZodOptional<z.ZodAny>;
+      }>
+    >
+  > = z.lazy(() =>
+    Network.ResponseDataSchema.and(
+      z.object({
+        'goog:securityDetails': z.any().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogScript {
+  export const CallFunctionParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Script.CallFunctionParametersSchema,
+      z.ZodObject<{
+        'goog:useSandboxWorld': z.ZodOptional<z.ZodBoolean>;
+      }>
+    >
+  > = z.lazy(() =>
+    Script.CallFunctionParametersSchema.and(
+      z.object({
+        'goog:useSandboxWorld': z.boolean().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogScript {
+  export const EvaluateParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Script.EvaluateParametersSchema,
+      z.ZodObject<{
+        'goog:useSandboxWorld': z.ZodOptional<z.ZodBoolean>;
+      }>
+    >
+  > = z.lazy(() =>
+    Script.EvaluateParametersSchema.and(
+      z.object({
+        'goog:useSandboxWorld': z.boolean().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogSession {
+  export const GrantIdSchema: z.ZodLazy<z.ZodString> = z.lazy(() => z.string());
+}
+export namespace GoogSession {
+  export const GrantSourceSchema: z.ZodLazy<
+    z.ZodEnum<{agent: 'agent'; user: 'user'; userAgent: 'userAgent'}>
+  > = z.lazy(() => z.enum(['agent', 'user', 'userAgent']));
+}
+export namespace GoogSession {
+  export const AccessGrantSchema: z.ZodLazy<
+    z.ZodObject<{
+      grant: typeof GoogSession.GrantIdSchema;
+      source: typeof GoogSession.GrantSourceSchema;
+      reason: z.ZodUnion<readonly [z.ZodString, z.ZodNull]>;
+      commands: z.ZodArray<z.ZodString>;
+      events: z.ZodArray<z.ZodString>;
+      context: z.ZodUnion<
+        readonly [typeof BrowsingContext.BrowsingContextSchema, z.ZodNull]
+      >;
+      active: z.ZodBoolean;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      grant: GoogSession.GrantIdSchema,
+      source: GoogSession.GrantSourceSchema,
+      reason: z.union([z.string(), z.null()]),
+      commands: z.array(z.string()),
+      events: z.array(z.string()),
+      context: z.union([BrowsingContext.BrowsingContextSchema, z.null()]),
+      active: z.boolean(),
     }),
   );
 }
 export namespace GoogSession {
-  export const AclSchema: z.ZodLazy<
+  export const AccessGrantRequestSchema: z.ZodLazy<
     z.ZodObject<{
-      default: z.ZodOptional<typeof GoogSession.AclEntrySchema>;
-      perNavigable: z.ZodOptional<
-        z.ZodRecord<
-          typeof BrowsingContext.BrowsingContextSchema,
-          typeof GoogSession.AclEntrySchema
+      commands: z.ZodArray<z.ZodString>;
+      events: z.ZodArray<z.ZodString>;
+      context: z.ZodOptional<
+        z.ZodUnion<
+          readonly [typeof BrowsingContext.BrowsingContextSchema, z.ZodNull]
         >
       >;
     }>
   > = z.lazy(() =>
     z.object({
-      default: GoogSession.AclEntrySchema.optional(),
-      perNavigable: z
-        .record(
-          BrowsingContext.BrowsingContextSchema,
-          GoogSession.AclEntrySchema,
-        )
+      commands: z.array(z.string()),
+      events: z.array(z.string()),
+      context: z
+        .union([BrowsingContext.BrowsingContextSchema, z.null()])
         .optional(),
     }),
   );
 }
 export namespace GoogSession {
-  export const SetAclSchema: z.ZodLazy<
+  export const RequestAccessSchema: z.ZodLazy<
     z.ZodObject<{
-      method: z.ZodLiteral<'goog:session.setAcl'>;
-      params: typeof GoogSession.SetAclParametersSchema;
+      method: z.ZodLiteral<'goog:session.requestAccess'>;
+      params: typeof GoogSession.RequestAccessParametersSchema;
     }>
   > = z.lazy(() =>
     z.object({
-      method: z.literal('goog:session.setAcl'),
-      params: GoogSession.SetAclParametersSchema,
+      method: z.literal('goog:session.requestAccess'),
+      params: GoogSession.RequestAccessParametersSchema,
     }),
   );
 }
 export namespace GoogSession {
-  export const SetAclParametersSchema: z.ZodLazy<
+  export const RequestAccessParametersSchema: z.ZodLazy<
     z.ZodObject<{
-      acl: typeof GoogSession.AclSchema;
+      grants: z.ZodArray<typeof GoogSession.AccessGrantRequestSchema>;
       reason: z.ZodOptional<z.ZodString>;
     }>
   > = z.lazy(() =>
     z.object({
-      acl: GoogSession.AclSchema,
+      grants: z.array(GoogSession.AccessGrantRequestSchema).nonempty(),
       reason: z.string().optional(),
     }),
   );
 }
 export namespace GoogSession {
-  export const SetAclResultSchema: z.ZodLazy<
+  export const RequestAccessResultSchema: z.ZodLazy<
     z.ZodObject<{
-      acl: typeof GoogSession.AclSchema;
-      denied: z.ZodOptional<
-        z.ZodObject<{
-          acl: typeof GoogSession.AclSchema;
-          reason: z.ZodOptional<z.ZodString>;
-        }>
-      >;
+      grants: z.ZodArray<typeof GoogSession.AccessGrantSchema>;
     }>
   > = z.lazy(() =>
     z.object({
-      acl: GoogSession.AclSchema,
-      denied: z
-        .object({
-          acl: GoogSession.AclSchema,
-          reason: z.string().optional(),
-        })
-        .optional(),
+      grants: z.array(GoogSession.AccessGrantSchema).nonempty(),
+    }),
+  );
+}
+export namespace GoogSession {
+  export const RevokeAccessSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:session.revokeAccess'>;
+      params: typeof GoogSession.RevokeAccessParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:session.revokeAccess'),
+      params: GoogSession.RevokeAccessParametersSchema,
+    }),
+  );
+}
+export namespace GoogSession {
+  export const RevokeAccessParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      grants: z.ZodArray<typeof GoogSession.GrantIdSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      grants: z.array(GoogSession.GrantIdSchema).nonempty(),
+    }),
+  );
+}
+export namespace GoogSession {
+  export const ChangedSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:session.changed'>;
+      params: typeof GoogSession.ChangedParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:session.changed'),
+      params: GoogSession.ChangedParametersSchema,
+    }),
+  );
+}
+export namespace GoogSession {
+  export const ChangedParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      grants: z.ZodArray<typeof GoogSession.AccessGrantSchema>;
+      reason: z.ZodOptional<z.ZodString>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      grants: z.array(GoogSession.AccessGrantSchema),
+      reason: z.string().optional(),
+    }),
+  );
+}
+export namespace GoogStorage {
+  export const PartitionKeySchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.PartitionKeySchema,
+      z.ZodObject<{
+        'goog:hasCrossSiteAncestor': z.ZodOptional<z.ZodBoolean>;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.PartitionKeySchema.and(
+      z.object({
+        'goog:hasCrossSiteAncestor': z.boolean().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const StorageKeyPartitionDescriptorSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.StorageKeyPartitionDescriptorSchema,
+      z.ZodObject<{
+        'goog:hasCrossSiteAncestor': z.ZodOptional<z.ZodBoolean>;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.StorageKeyPartitionDescriptorSchema.and(
+      z.object({
+        'goog:hasCrossSiteAncestor': z.boolean().optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const PartitionDescriptorSchema: z.ZodLazy<
+    z.ZodUnion<
+      readonly [
+        typeof Storage.BrowsingContextPartitionDescriptorSchema,
+        typeof GoogStorage.StorageKeyPartitionDescriptorSchema,
+      ]
+    >
+  > = z.lazy(() =>
+    z.union([
+      Storage.BrowsingContextPartitionDescriptorSchema,
+      GoogStorage.StorageKeyPartitionDescriptorSchema,
+    ]),
+  );
+}
+export namespace GoogStorage {
+  export const PartialCookieSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.PartialCookieSchema,
+      z.ZodObject<{
+        'goog:url': z.ZodOptional<z.ZodString>;
+        'goog:priority': z.ZodOptional<typeof GoogNetwork.CookiePrioritySchema>;
+        'goog:sourceScheme': z.ZodOptional<
+          typeof GoogNetwork.CookieSourceSchemeSchema
+        >;
+        'goog:sourcePort': z.ZodOptional<z.ZodNumber>;
+        'goog:partitionKey': z.ZodOptional<
+          typeof GoogNetwork.CookiePartitionKeySchema
+        >;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.PartialCookieSchema.and(
+      z.object({
+        'goog:url': z.string().optional(),
+        'goog:priority': GoogNetwork.CookiePrioritySchema.optional(),
+        'goog:sourceScheme': GoogNetwork.CookieSourceSchemeSchema.optional(),
+        'goog:sourcePort': z.number().int().optional(),
+        'goog:partitionKey': GoogNetwork.CookiePartitionKeySchema.optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const DeleteCookiesParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.DeleteCookiesParametersSchema,
+      z.ZodObject<{
+        partition: z.ZodOptional<typeof GoogStorage.PartitionDescriptorSchema>;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.DeleteCookiesParametersSchema.and(
+      z.object({
+        partition: GoogStorage.PartitionDescriptorSchema.optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const DeleteCookiesResultSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.DeleteCookiesResultSchema,
+      z.ZodObject<{
+        partitionKey: typeof GoogStorage.PartitionKeySchema;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.DeleteCookiesResultSchema.and(
+      z.object({
+        partitionKey: GoogStorage.PartitionKeySchema,
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const GetCookiesParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.GetCookiesParametersSchema,
+      z.ZodObject<{
+        partition: z.ZodOptional<typeof GoogStorage.PartitionDescriptorSchema>;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.GetCookiesParametersSchema.and(
+      z.object({
+        partition: GoogStorage.PartitionDescriptorSchema.optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const GetCookiesResultSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.GetCookiesResultSchema,
+      z.ZodObject<{
+        cookies: z.ZodArray<typeof GoogNetwork.CookieSchema>;
+        partitionKey: typeof GoogStorage.PartitionKeySchema;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.GetCookiesResultSchema.and(
+      z.object({
+        cookies: z.array(GoogNetwork.CookieSchema),
+        partitionKey: GoogStorage.PartitionKeySchema,
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const SetCookieParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.SetCookieParametersSchema,
+      z.ZodObject<{
+        cookie: typeof GoogStorage.PartialCookieSchema;
+        partition: z.ZodOptional<typeof GoogStorage.PartitionDescriptorSchema>;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.SetCookieParametersSchema.and(
+      z.object({
+        cookie: GoogStorage.PartialCookieSchema,
+        partition: GoogStorage.PartitionDescriptorSchema.optional(),
+      }),
+    ),
+  );
+}
+export namespace GoogStorage {
+  export const SetCookieResultSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof Storage.SetCookieResultSchema,
+      z.ZodObject<{
+        partitionKey: typeof GoogStorage.PartitionKeySchema;
+      }>
+    >
+  > = z.lazy(() =>
+    Storage.SetCookieResultSchema.and(
+      z.object({
+        partitionKey: GoogStorage.PartitionKeySchema,
+      }),
+    ),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolIdSchema: z.ZodLazy<z.ZodString> = z.lazy(() => z.string());
+}
+export namespace GoogWebmcp {
+  export const InvocationIdSchema: z.ZodLazy<z.ZodString> = z.lazy(() =>
+    z.string(),
+  );
+}
+export namespace GoogWebmcp {
+  export const InvocationStatusSchema: z.ZodLazy<
+    z.ZodEnum<{completed: 'completed'; canceled: 'canceled'; error: 'error'}>
+  > = z.lazy(() => z.enum(['completed', 'canceled', 'error']));
+}
+export namespace GoogWebmcp {
+  export const AnnotationsSchema: z.ZodLazy<
+    z.ZodObject<{
+      readOnly: z.ZodOptional<z.ZodBoolean>;
+      untrustedContent: z.ZodOptional<z.ZodBoolean>;
+      consequential: z.ZodOptional<z.ZodBoolean>;
+      debugging: z.ZodOptional<z.ZodBoolean>;
+      autosubmit: z.ZodOptional<z.ZodBoolean>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      readOnly: z.boolean().optional(),
+      untrustedContent: z.boolean().optional(),
+      consequential: z.boolean().optional(),
+      debugging: z.boolean().optional(),
+      autosubmit: z.boolean().optional(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolInfoSchema: z.ZodLazy<
+    z.ZodObject<{
+      tool: typeof GoogWebmcp.ToolIdSchema;
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      name: z.ZodString;
+      description: z.ZodString;
+      inputSchema: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodAny>>;
+      outputSchema: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodAny>>;
+      annotations: z.ZodOptional<typeof GoogWebmcp.AnnotationsSchema>;
+      stackTrace: z.ZodOptional<typeof Script.StackTraceSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      tool: GoogWebmcp.ToolIdSchema,
+      context: BrowsingContext.BrowsingContextSchema,
+      name: z.string(),
+      description: z.string(),
+      inputSchema: z.record(z.string(), z.any()).optional(),
+      outputSchema: z.record(z.string(), z.any()).optional(),
+      annotations: GoogWebmcp.AnnotationsSchema.optional(),
+      stackTrace: Script.StackTraceSchema.optional(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const RemovedToolInfoSchema: z.ZodLazy<
+    z.ZodObject<{
+      tool: typeof GoogWebmcp.ToolIdSchema;
+      name: z.ZodString;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      tool: GoogWebmcp.ToolIdSchema,
+      name: z.string(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const GetToolsSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.getTools'>;
+      params: typeof GoogWebmcp.GetToolsParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.getTools'),
+      params: GoogWebmcp.GetToolsParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const GetToolsParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const GetToolsResultSchema: z.ZodLazy<
+    z.ZodObject<{
+      tools: z.ZodArray<typeof GoogWebmcp.ToolInfoSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      tools: z.array(GoogWebmcp.ToolInfoSchema),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const InvokeToolSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.invokeTool'>;
+      params: typeof GoogWebmcp.InvokeToolParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.invokeTool'),
+      params: GoogWebmcp.InvokeToolParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const InvokeToolParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      tool: typeof GoogWebmcp.ToolIdSchema;
+      input: z.ZodRecord<z.ZodString, z.ZodAny>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      tool: GoogWebmcp.ToolIdSchema,
+      input: z.record(z.string(), z.any()),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const InvokeToolResultSchema: z.ZodLazy<
+    z.ZodObject<{
+      invocation: typeof GoogWebmcp.InvocationIdSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      invocation: GoogWebmcp.InvocationIdSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const CancelInvocationSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.cancelInvocation'>;
+      params: typeof GoogWebmcp.CancelInvocationParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.cancelInvocation'),
+      params: GoogWebmcp.CancelInvocationParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const CancelInvocationParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      invocation: typeof GoogWebmcp.InvocationIdSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      invocation: GoogWebmcp.InvocationIdSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolsAddedSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.toolsAdded'>;
+      params: typeof GoogWebmcp.ToolsAddedParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.toolsAdded'),
+      params: GoogWebmcp.ToolsAddedParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolsAddedParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      tools: z.ZodArray<typeof GoogWebmcp.ToolInfoSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      tools: z.array(GoogWebmcp.ToolInfoSchema).nonempty(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolsRemovedSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.toolsRemoved'>;
+      params: typeof GoogWebmcp.ToolsRemovedParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.toolsRemoved'),
+      params: GoogWebmcp.ToolsRemovedParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolsRemovedParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      tools: z.ZodArray<typeof GoogWebmcp.RemovedToolInfoSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      tools: z.array(GoogWebmcp.RemovedToolInfoSchema).nonempty(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolInvokedSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.toolInvoked'>;
+      params: typeof GoogWebmcp.ToolInvokedParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.toolInvoked'),
+      params: GoogWebmcp.ToolInvokedParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolInvokedParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      invocation: typeof GoogWebmcp.InvocationIdSchema;
+      tool: typeof GoogWebmcp.ToolIdSchema;
+      name: z.ZodString;
+      input: z.ZodAny;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      invocation: GoogWebmcp.InvocationIdSchema,
+      tool: GoogWebmcp.ToolIdSchema,
+      name: z.string(),
+      input: z.any(),
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolRespondedSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'goog:webmcp.toolResponded'>;
+      params: typeof GoogWebmcp.ToolRespondedParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('goog:webmcp.toolResponded'),
+      params: GoogWebmcp.ToolRespondedParametersSchema,
+    }),
+  );
+}
+export namespace GoogWebmcp {
+  export const ToolRespondedParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      context: typeof BrowsingContext.BrowsingContextSchema;
+      invocation: typeof GoogWebmcp.InvocationIdSchema;
+      status: typeof GoogWebmcp.InvocationStatusSchema;
+      output: z.ZodOptional<z.ZodAny>;
+      errorText: z.ZodOptional<z.ZodString>;
+      exception: z.ZodOptional<typeof Script.RemoteValueSchema>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      context: BrowsingContext.BrowsingContextSchema,
+      invocation: GoogWebmcp.InvocationIdSchema,
+      status: GoogWebmcp.InvocationStatusSchema,
+      output: z.any().optional(),
+      errorText: z.string().optional(),
+      exception: Script.RemoteValueSchema.optional(),
     }),
   );
 }

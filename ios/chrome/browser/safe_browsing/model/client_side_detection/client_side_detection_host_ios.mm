@@ -175,7 +175,11 @@ bool ClientSideDetectionHostIOS::IsErrorDocument() {
   return is_error_page_ || web_state_->IsCrashed();
 }
 
-void ClientSideDetectionHostIOS::GetInnerText(HostInnerTextCallback callback) {
+void ClientSideDetectionHostIOS::GetInnerText(HostInnerTextCallback callback,
+                                              InnerTextPurpose purpose) {
+  // TODO(crbug.com/595941785): Delayed second FORCE_REQUEST pings are only
+  // enabled on Desktop and Android.
+  CHECK(purpose == InnerTextPurpose::kIntelligentScan);
   intelligent_scan_tab_screenshot_.reset();
   intelligent_scan_screenshot_capture_status_.reset();
   if (!web_state_) {
@@ -384,6 +388,7 @@ void ClientSideDetectionHostIOS::CancelPendingRequests() {
 void ClientSideDetectionHostIOS::ShowBlockingPage(
     GURL phishing_url,
     safe_browsing::ClientSideDetectionType request_type,
+    std::optional<safe_browsing::ClientSideDetectionType> cached_request_type,
     std::optional<safe_browsing::IntelligentScanVerdict>
         intelligent_scan_verdict,
     bool is_phishing,
@@ -401,6 +406,9 @@ void ClientSideDetectionHostIOS::ShowBlockingPage(
   resource.original_url = phishing_url;
   resource.navigation_url = phishing_url;
   resource.threat_source = safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION;
+  resource.is_from_notification_permission_prompt =
+      cached_request_type.value_or(request_type) ==
+      safe_browsing::ClientSideDetectionType::NOTIFICATION_PERMISSION_PROMPT;
   resource.weak_web_state = web_state_->GetWeakPtr();
   // When we present a scam warning, we want to add separate interstitial
   // metrics to track specifics.
@@ -962,16 +970,18 @@ void ClientSideDetectionHostIOS::ContinueClassificationAfterAllowlistChecks(
 
   // Cache Guard Check.
   bool is_phishing = false;
+  std::optional<ClientSideDetectionType> cached_request_type;
   if (last_request_type() == ClientSideDetectionType::TRIGGER_MODELS &&
-      service_ && service_->GetValidCachedResult(url, &is_phishing)) {
+      service_ &&
+      service_->GetValidCachedResult(url, &is_phishing, &cached_request_type)) {
     RecordPreClassificationCheckResult(
         url, PreClassificationCheckResult::NO_CLASSIFY_RESULT_FROM_CACHE);
 
     // Directly invoke warning reload if cached as phishy
     MaybeShowPhishingWarning(
         /*is_from_cache=*/true, ClientSideDetectionType::TRIGGER_MODELS,
-        did_match_high_confidence_allowlist_, url, is_phishing,
-        /*response_code=*/std::nullopt,
+        cached_request_type, did_match_high_confidence_allowlist_, url,
+        is_phishing, /*response_code=*/std::nullopt,
         /*intelligent_scan_verdict=*/std::nullopt);
     return;
   }

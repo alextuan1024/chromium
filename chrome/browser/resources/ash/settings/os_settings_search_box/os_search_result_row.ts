@@ -15,7 +15,7 @@ import '../settings_shared.css.js';
 import {getInstance as getAnnouncerInstance} from 'chrome://resources/ash/common/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
 import {FocusRowMixin} from 'chrome://resources/ash/common/cr_elements/focus_row_mixin.js';
 import {I18nMixin} from 'chrome://resources/ash/common/cr_elements/i18n_mixin.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReached, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
 import {sanitizeInnerHtml} from 'chrome://resources/js/parse_html_subset.js';
@@ -282,9 +282,10 @@ export class OsSearchResultRowElement extends OsSearchResultRowElementBase {
           innerHtmlTokenNoAccents.match(new RegExp(regExpStr, 'g')) || [];
 
       // Return matches with original accents restored.
-      return matchesNoAccents.map(
-          match => innerHtmlToken.toLocaleLowerCase().substr(
-              innerHtmlTokenNoAccents.indexOf(match), match.length));
+      return matchesNoAccents.map(match => {
+        return innerHtmlToken.toLocaleLowerCase().substr(
+            innerHtmlTokenNoAccents.indexOf(match), match.length);
+      });
     };
 
     // Contains lowercase segments of the innerHtmlToken that may or may not
@@ -493,9 +494,11 @@ export class OsSearchResultRowElement extends OsSearchResultRowElementBase {
     const queryTokens = this.generateQueryTokens_(normalizedQuery);
 
     // Get innerHtmlTokens with bold tags around matching segments.
-    const innerHtmlTokensWithBoldTags = this.resultText_.split(/\s/).map(
-        innerHtmlToken => this.getModifiedInnerHtmlToken_(
-            innerHtmlToken, normalizedQuery, queryTokens));
+    const innerHtmlTokensWithBoldTags =
+        this.resultText_.split(/\s/).map(innerHtmlToken => {
+          return this.getModifiedInnerHtmlToken_(
+              innerHtmlToken, normalizedQuery, queryTokens);
+        });
 
     // Get all blankspace types.
     const blankspaces = this.resultText_.match(/\s/g);
@@ -644,7 +647,7 @@ export class OsSearchResultRowElement extends OsSearchResultRowElementBase {
             pathAndOptParams[0]);
 
     const paramsString = `search=${encodeURIComponent(this.searchQuery)}` +
-        (pathAndOptParams.length === 2 ? `&${pathAndOptParams[1]}` : ``);
+        (pathAndOptParams.length === 2 ? `&${pathAndOptParams[1]}` : '');
     const params = new URLSearchParams(paramsString);
     Router.getInstance().navigateTo(route, params);
 
@@ -831,7 +834,7 @@ export class OsSearchResultRowElement extends OsSearchResultRowElementBase {
       case SearchResultIcon.kZoomIn:
         return 'os-settings:zoom-in';
       default:
-        return 'os-settings:settings-general';
+        assertNotReachedCase(settingsSearchResult.icon);
     }
   }
 

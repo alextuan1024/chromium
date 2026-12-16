@@ -280,6 +280,7 @@ class HTMLTreeBuilder final : public GarbageCollected<HTMLTreeBuilder> {
 
   inline HTMLStackItem* AdjustedCurrentStackItem() const;
   inline bool ShouldProcessTokenInForeignContent(AtomicHTMLToken*);
+  bool ShouldIgnoreForeignContentBreakout() const;
   void ProcessTokenInForeignContent(AtomicHTMLToken*);
 
   void CallTheAdoptionAgency(AtomicHTMLToken*);
@@ -297,7 +298,7 @@ class HTMLTreeBuilder final : public GarbageCollected<HTMLTreeBuilder> {
   void ResetInsertionModeAppropriately();
 
   void ProcessTemplateStartTag(AtomicHTMLToken*);
-  bool ProcessTemplateEndTag(AtomicHTMLToken*);
+  bool ProcessTemplateEndTag(AtomicHTMLToken*, bool is_eof = false);
   bool ProcessEndOfFileForInTemplateContents(AtomicHTMLToken*);
 
   class FragmentParsingContext {

@@ -7,9 +7,12 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/functional/function_ref.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/omnibox/omnibox_popup_view.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_host.h"
 #include "chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.h"
@@ -21,6 +24,12 @@ namespace content {
 class NavigationHandle;
 }
 
+#if BUILDFLAG(IS_LINUX)
+namespace views {
+class Widget;
+}
+#endif  // BUILDFLAG(IS_LINUX)
+
 class LocationBar;
 class OmniboxController;
 class OmniboxView;
@@ -29,7 +38,11 @@ class OmniboxPopupHandler;
 class OmniboxPopupViewFullWebUI : public OmniboxPopupViewWebUI,
                                   public content::WebContentsObserver {
  public:
-  // `on_ready_callback` runs when the WebUI's page handler first connects.
+  // `on_ready_callback` runs when the WebUI's page handler first connects (or
+  // when a loaded page is adopted). When provided, `OnTabChanged()` defers
+  // opening the popup until the handler is ready so the callback can hand focus
+  // off from a native omnibox; when absent, `OnTabChanged()` opens the popup
+  // directly while the WebUI loads if the window is active.
   OmniboxPopupViewFullWebUI(
       OmniboxView* omnibox_view,
       OmniboxController* controller,
@@ -71,11 +84,13 @@ class OmniboxPopupViewFullWebUI : public OmniboxPopupViewWebUI,
   void ClearSavedSelectionForFocusChange() override;
   bool RequestWebUIContextMenu(const gfx::Point& screen_point,
                                ui::mojom::MenuSourceType source_type) override;
+  bool HandleCutCopyPasteCommand(int command_id) override;
   // Called when the WebUI page handler establishes its Mojo connection.
   void OnPopupHandlerReady() override;
   bool IsPopupHandlerReady() const override;
   bool IsReverting() const override;
   void SetIsReverting(bool reverting) override;
+  void UpdateAimButtonVisibility() override;
   void OnFullscreenTransitionStarting() override;
 
   // content::WebContentsObserver:
@@ -88,17 +103,53 @@ class OmniboxPopupViewFullWebUI : public OmniboxPopupViewWebUI,
   // messy.
   bool is_focused() const { return focused_; }
 
-  // The Full popup's blur sequence: accepts any temporary text while user
-  // input is in progress as the user's draft, tells the WebUI it lost focus
+  // Keeps the text the user sees as their draft before the omnibox is blurred
+  // or closed: accepts any temporary text and inline autocompletion while user
+  // input is in progress as the user text. Otherwise the WebUI and the native
+  // view, which are re-synced from `OmniboxEditModel::user_text()` (e.g. when
+  // the omnibox is refocused), would drop them.
+  static void AcceptDraftForBlur(OmniboxEditModel& edit_model);
+
+  // The Full popup's blur sequence: keeps the user's draft (see
+  // `AcceptDraftForBlur()`), tells the WebUI it lost focus
   // (`edit_model->popup_view()->OnBlur()`, when the popup view is still
   // registered), which saves its selection, reverts unedited text (see
-  // `OmniboxEditModel::RevertUneditedText()`), runs `move_focus` (the host's
-  // own focus change, e.g. clearing views focus or focusing the page), blurs
-  // the edit model, and closes the popup unless the edit model holds a draft.
-  // Static so a host can still run the rest of the sequence while the popup
-  // view is tearing down.
+  // `OmniboxEditModel::RevertUneditedText()`) unless `is_window_active` is
+  // false, runs `move_focus` (the host's own focus change, e.g. clearing views
+  // focus or focusing the page), blurs the edit model, and closes the popup
+  // unless the edit model holds a draft (user text or keyword mode) or
+  // `should_keep_popup_open` is true, which leaves it open, unfocused, as for a
+  // draft. `is_window_active` is false when the omnibox is blurred because the
+  // browser window was deactivated, so that switching to another window and
+  // back doesn't change the omnibox. Static so a host can still run the rest of
+  // the sequence while the popup view is tearing down.
   static void BlurOmnibox(OmniboxController& controller,
+                          bool is_window_active,
+                          bool should_keep_popup_open,
                           base::FunctionRef<void()> move_focus);
+
+#if BUILDFLAG(IS_LINUX)
+  // Returns whether to keep the omnibox focused, rather than blur it, after the
+  // browser window was deactivated: the full popup is open with the omnibox
+  // focused, no Views menu runs, and `browser_widget` still paints as active
+  // although no widget in its tree, such as a bubble, is active. On Wayland,
+  // that's the case while a compositor grab, such as GNOME Shell's input source
+  // switcher on Super+Space, holds keyboard focus without clearing
+  // `xdg_toplevel::activated`. Some compositors, such as Niri, also keep that
+  // state for windows on unfocused workspaces. Returns false if
+  // `browser_widget` is null. Call only once activation has settled, as
+  // `views::Widget` updates its activation state after notifying observers.
+  static bool ShouldDeferBlurForBrowserPaintAsActive(
+      const OmniboxController& controller,
+      const views::Widget* browser_widget);
+  // Runs `callback` whenever `browser_widget`'s state that
+  // `ShouldDeferBlurForBrowserPaintAsActive()` checks changes, i.e. whether it
+  // paints as active or any widget in its tree is active, for as long as the
+  // returned subscriptions live.
+  static std::vector<base::CallbackListSubscription>
+  RegisterDeferredBlurCallbacks(views::Widget& browser_widget,
+                                const base::RepeatingClosure& callback);
+#endif  // BUILDFLAG(IS_LINUX)
 
   const OmniboxPopupHandler* popup_handler_for_testing() {
     return GetPopupHandler();

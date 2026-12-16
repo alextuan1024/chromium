@@ -28,6 +28,8 @@ try_.defaults.set(
     execution_timeout = try_constants.DEFAULT_EXECUTION_TIMEOUT,
     experiments = {
         "chromium_tests.resultdb_module": 100,
+        "luci.buildbucket.run_in_turboci": 50,
+        "luci.buildbucket.run_in_turboci.grpc_client": 100,
     },
     service_account = gpu.try_.SERVICE_ACCOUNT,
     siso_keep_going = siso.KEEP_GOING,
@@ -197,7 +199,6 @@ shared_gpu.try_.win_optional_builder(
     branch_selector = branches.selector.WINDOWS_BRANCHES,
     mirrors = [
         "ci/Dawn Win10 x86 DEPS Builder",
-        "ci/Dawn Win10 x86 DEPS Release (Intel)",
         "ci/Dawn Win10 x86 DEPS Release (NVIDIA)",
         "ci/Dawn Win x86 DEPS Release (Software)",
     ],
@@ -208,6 +209,23 @@ shared_gpu.try_.win_optional_builder(
     ),
     main_list_view = "try",
     max_concurrent_builds = 5,
+    test_presentation = resultdb.test_presentation(
+        grouping_keys = ["status", "v.test_suite", "v.gpu"],
+    ),
+)
+
+# Not part of dawn-try-win10-x86-rel due to capacity issues and relatively
+# low value provided by this configuration. See crbug.com/590504070.
+shared_gpu.try_.win_manual_builder(
+    name = "dawn-win-x86-intel-deps-rel",
+    branch_selector = branches.selector.WINDOWS_BRANCHES,
+    mirrors = [
+        "ci/Dawn Win10 x86 DEPS Builder",
+        "ci/Dawn Win10 x86 DEPS Release (Intel)",
+    ],
+    gn_args = "ci/Dawn Win10 x86 DEPS Builder",
+    check_for_flakiness = False,
+    main_list_view = "try",
     test_presentation = resultdb.test_presentation(
         grouping_keys = ["status", "v.test_suite", "v.gpu"],
     ),
@@ -385,6 +403,21 @@ shared_gpu.try_.linux_manual_builder(
     ),
 )
 
+# Exposed as a manual trybot despite being part of dawn-linux-x64-deps-rel so
+# certain autorollers can test rolls without wasting hardware capacity. See
+# crbug.com/559526702#comment14.
+shared_gpu.try_.linux_manual_builder(
+    name = "dawn-try-linux-x64-sw-deps-rel",
+    mirrors = [
+        "ci/Dawn Linux x64 DEPS Builder",
+        "ci/Dawn Linux x64 DEPS Release (Software)",
+    ],
+    gn_args = "ci/Dawn Linux x64 DEPS Builder",
+    test_presentation = resultdb.test_presentation(
+        grouping_keys = ["status", "v.test_suite", "v.gpu"],
+    ),
+)
+
 shared_gpu.try_.mac_manual_builder(
     name = "dawn-try-mac-amd-555x-rel",
     mirrors = [
@@ -520,6 +553,21 @@ shared_gpu.try_.win_manual_builder(
         "ci/Dawn Win10 x64 Experimental Release (NVIDIA)",
     ],
     gn_args = "ci/Dawn Win10 x64 Builder",
+    test_presentation = resultdb.test_presentation(
+        grouping_keys = ["status", "v.test_suite", "v.gpu"],
+    ),
+)
+
+# Exposed as a manual trybot despite being part of dawn-win-x64-deps-rel so
+# certain autorollers can test rolls without wasting hardware capacity. See
+# crbug.com/559526702#comment14.
+shared_gpu.try_.win_manual_builder(
+    name = "dawn-try-win-x64-sw-deps-rel",
+    mirrors = [
+        "ci/Dawn Win10 x64 DEPS Builder",
+        "ci/Dawn Win x64 DEPS Release (Software)",
+    ],
+    gn_args = "ci/Dawn Win10 x64 DEPS Builder",
     test_presentation = resultdb.test_presentation(
         grouping_keys = ["status", "v.test_suite", "v.gpu"],
     ),

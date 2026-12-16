@@ -14,6 +14,7 @@
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/enterprise/reporting/browser_histogram/browser_histogram_reporting_coordinator.h"
 #include "chrome/browser/glic/glic_profile_manager.h"
 #include "chrome/browser/glic/host/glic_synthetic_trial_manager.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
@@ -29,6 +30,7 @@
 #include "chrome/browser/ui/views/frame/glass_frame_service.h"
 #include "components/application_locale_storage/application_locale_storage.h"
 #include "components/browser_apis/tab_drag/sessions/tab_drag_session_manager.h"
+#include "components/enterprise/browser/reporting/reporting_features.h"
 #include "components/on_device_translation/buildflags/buildflags.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "media/base/media_switches.h"
@@ -45,7 +47,14 @@
 #include "components/autofill/core/browser/integrators/custom_form_controls/custom_form_control_script_index.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_switches.h"
+#include "components/webapps/isolated_web_apps/key_distribution/iwa_key_distribution_info_provider.h"
 #endif
+
+#if BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/signin/android/account_manager_facade_android.h"
+#include "chrome/browser/signin/android/account_manager_facade_android_impl.h"
+#include "components/signin/public/base/signin_switches.h"
+#endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 #include "chrome/browser/child_module/child_module_manager.h"
@@ -59,6 +68,10 @@
 #include "chrome/browser/metrics/chrome_metrics_service_accessor.h"
 #include "chrome/browser/win/installer_downloader/installer_downloader_controller.h"
 #include "chrome/browser/win/installer_downloader/installer_downloader_infobar_delegate.h"
+#endif
+
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/browser_actuator/local_actuation/local_actuation_service.h"
 #endif
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
@@ -278,6 +291,11 @@ void GlobalFeatures::PostBrowserProcessInitCore() {
 
 void GlobalFeatures::Init() {
   global_browser_collection_ = CreateGlobalBrowserCollection();
+
+#if !BUILDFLAG(IS_ANDROID)
+  iwa_key_distribution_info_provider_ =
+      std::make_unique<web_app::IwaKeyDistributionInfoProvider>();
+#endif  // !BUILDFLAG(IS_ANDROID)
 }
 
 void GlobalFeatures::PreMainMessageLoopRun() {
@@ -312,10 +330,32 @@ void GlobalFeatures::PreMainMessageLoopRun() {
         GetUserDataFactory().CreateInstance<GlassFrameService>(
             *g_browser_process, *g_browser_process);
   }
+  // This runs after the process singleton is acquired, so a browser process
+  // that hands off to a running one and exits never registers the service.
+  // Unlike the profile registry, the service also starts for a non-default
+  // user data directory, under that directory's own name.
+  local_actuation_service_ =
+      browser_actuator::LocalActuationService::MaybeCreate();
 #endif
+
+  if (base::FeatureList::IsEnabled(
+          enterprise_reporting::kChromeEnterpriseUMAMetricsCollection) &&
+      g_browser_process->local_state()) {
+    browser_histogram_reporting_coordinator_ = std::make_unique<
+        enterprise_reporting::BrowserHistogramReportingCoordinator>(
+        g_browser_process->local_state(), g_browser_process->profile_manager());
+  }
+
+#if BUILDFLAG(IS_ANDROID)
+  if (base::FeatureList::IsEnabled(switches::kAndroidAccountProfileMapper)) {
+    account_manager_facade_android_ = CreateAccountManagerFacadeAndroid();
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
 }
 
 void GlobalFeatures::PostMainMessageLoopRun() {
+  browser_histogram_reporting_coordinator_.reset();
+
 #if !BUILDFLAG(IS_ANDROID)
   smart_restart_manager_.reset();
   smart_restart_metrics_observer_.reset();
@@ -347,6 +387,9 @@ void GlobalFeatures::PostMainMessageLoopRun() {
   tab_drag_session_manager_.reset();
 
   glass_frame_service_.reset();
+#if BUILDFLAG(IS_MAC)
+  local_actuation_service_.reset();
+#endif
 
 #if BUILDFLAG(ENABLE_REQUEST_HEADER_INTEGRITY)
   chrome_companero_host_.reset();
@@ -363,6 +406,9 @@ void GlobalFeatures::PostMainMessageLoopRun() {
 }
 
 void GlobalFeatures::PostDestroyThreads() {
+#if BUILDFLAG(IS_ANDROID)
+  account_manager_facade_android_.reset();
+#endif  // BUILDFLAG(IS_ANDROID)
 #if !BUILDFLAG(IS_ANDROID)
   // BrowserInfoBarManager should be destroyed before GlobalBrowserCollection
   // since it observes GlobalBrowserCollection.
@@ -373,6 +419,16 @@ void GlobalFeatures::PostDestroyThreads() {
   // since its infobar manager observes GlobalBrowserCollection.
   startup_launch_manager_.reset();
 #endif  // BUILDFLAG(IS_WIN)
+#if BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION)
+  // Shut down the installer before Local State and ComponentUpdateService tear
+  // down so its component manager, pref registrar, and download progress
+  // trackers drop raw_ptrs, while keeping the installer and observer list alive
+  // until `~GlobalFeatures()` so late profile teardown can still call
+  // `RemoveObserver()`.
+  if (on_device_translation_installer_) {
+    on_device_translation_installer_->Shutdown();
+  }
+#endif  // BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION)
 }
 
 std::unique_ptr<system_permission_settings::PlatformHandle>
@@ -391,6 +447,13 @@ std::unique_ptr<GlobalBrowserCollection>
 GlobalFeatures::CreateGlobalBrowserCollection() {
   return std::make_unique<GlobalBrowserCollection>();
 }
+
+#if BUILDFLAG(IS_ANDROID)
+std::unique_ptr<AccountManagerFacadeAndroid>
+GlobalFeatures::CreateAccountManagerFacadeAndroid() {
+  return std::make_unique<AccountManagerFacadeAndroidImpl>();
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 std::unique_ptr<scheduled_restart::ScheduledRestartManager>

@@ -34,7 +34,9 @@ void ExclusiveAccessContextAndroid::SetBubbleForTesting(  // IN-TEST
 }
 
 void ExclusiveAccessContextAndroid::Destroy(JNIEnv* env) {
-  Java_ExclusiveAccessContext_destroy(env, java_context_);
+  if (java_context_) {
+    Java_ExclusiveAccessContext_destroy(env, java_context_);
+  }
 }
 
 Profile* ExclusiveAccessContextAndroid::GetProfile() {
@@ -58,6 +60,10 @@ void ExclusiveAccessContextAndroid::EnterFullscreen(
       env, java_context_, fullscreen_tab_params.display_id,
       fullscreen_tab_params.prefers_navigation_bar,
       fullscreen_tab_params.prefers_status_bar);
+
+  if (suppress_bubble_updates_) {
+    return;
+  }
 
   auto params = ExclusiveAccessBubbleParams{origin, bubble_type};
   if (!exclusive_access_bubble_) {
@@ -109,6 +115,14 @@ void ExclusiveAccessContextAndroid::UpdateExclusiveAccessBubble(
     return;
   }
 
+  if (suppress_bubble_updates_) {
+    if (first_hide_callback) {
+      std::move(first_hide_callback)
+          .Run(ExclusiveAccessBubbleHideReason::kNotShown);
+    }
+    return;
+  }
+
   if (exclusive_access_bubble_) {
     if (exclusive_access_bubble_destruction_task_id_) {
       // We previously posted a destruction task, but now we want to reuse the
@@ -133,6 +147,12 @@ void ExclusiveAccessContextAndroid::DestroyAnyExclusiveAccessBubble() {
 
 bool ExclusiveAccessContextAndroid::IsExclusiveAccessBubbleDisplayed() const {
   return exclusive_access_bubble_ && exclusive_access_bubble_->IsVisible();
+}
+
+void ExclusiveAccessContextAndroid::HideExclusiveAccessBubble() {
+  if (exclusive_access_bubble_) {
+    exclusive_access_bubble_->HideImmediately();
+  }
 }
 
 void ExclusiveAccessContextAndroid::OnExclusiveAccessUserInput() {
@@ -183,6 +203,10 @@ void ExclusiveAccessContextAndroid::ForceActiveTab(
     JNIEnv* env,
     const jni_zero::JavaRef<jobject>& j_tab) {
   Java_ExclusiveAccessContext_forceActiveTab(env, java_context_, j_tab);
+}
+
+base::AutoReset<bool> ExclusiveAccessContextAndroid::SuppressBubbleUpdates() {
+  return base::AutoReset<bool>(&suppress_bubble_updates_, true);
 }
 
 DEFINE_JNI(ExclusiveAccessContext)

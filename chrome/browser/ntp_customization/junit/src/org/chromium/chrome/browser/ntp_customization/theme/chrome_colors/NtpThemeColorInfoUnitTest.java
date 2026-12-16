@@ -38,42 +38,36 @@ public class NtpThemeColorInfoUnitTest {
 
     @Test
     public void testNtpThemeColorInfo() {
-        NtpThemeColorInfo info = new NtpThemeColorInfo(mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+        NtpThemeColorInfo info = new NtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
 
         assertEquals(NtpThemeColorId.NTP_COLORS_AQUA, info.id);
         assertEquals(R.color.ntp_color_aqua_primary, info.primaryColorResId);
         assertEquals(R.string.accessibility_ntp_aqua_color_theme, info.colorStringResId);
         assertEquals(
-                mContext.getString(R.string.accessibility_ntp_aqua_color_theme), info.colorName);
-        assertNotNull(info.iconDrawable);
-
-        int primaryColor = ContextCompat.getColor(mContext, R.color.ntp_color_aqua_primary);
-        assertEquals(
-                ColorUtils.setAlphaComponentWithFloat(primaryColor, 0.3f), info.highlightColor);
+                mContext.getString(R.string.accessibility_ntp_aqua_color_theme),
+                info.getColorName(mContext));
+        assertNotNull(info.createIconDrawable(mContext));
     }
 
     @Test
     public void testNtpThemeColorInfo_default() {
-        NtpThemeColorInfo info = new NtpThemeColorInfo(mContext, NtpThemeColorId.DEFAULT);
+        NtpThemeColorInfo info = new NtpThemeColorInfo(NtpThemeColorId.DEFAULT);
 
         assertEquals(NtpThemeColorId.DEFAULT, info.id);
-        assertNull(info.colorName);
-        assertNotNull(info.iconDrawable);
+        assertNull(info.getColorName(mContext));
+        assertNotNull(info.createIconDrawable(mContext));
     }
 
     @Test
     public void testNtpThemeColorFromHexInfo() {
         @ColorInt int backgroundColor = ContextCompat.getColor(mContext, R.color.default_red);
         @ColorInt int primaryColor = ContextCompat.getColor(mContext, R.color.default_green);
-        NtpThemeColorFromHexInfo info =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+        NtpThemeColorFromHexInfo info = new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
 
         assertEquals(backgroundColor, info.backgroundColorLight);
         assertEquals(primaryColor, info.primaryColorLight);
-        assertNull(info.colorName);
-        assertNotNull(info.iconDrawable);
-        assertEquals(
-                ColorUtils.setAlphaComponentWithFloat(primaryColor, 0.3f), info.highlightColor);
+        assertNull(info.getColorName(mContext));
+        assertNotNull(info.createIconDrawable(mContext));
     }
 
     @Test
@@ -84,7 +78,6 @@ public class NtpThemeColorInfoUnitTest {
         @ColorInt int primaryColorDark = Color.YELLOW;
         NtpThemeColorFromHexInfo info =
                 new NtpThemeColorFromHexInfo(
-                        mContext,
                         backgroundColorLight,
                         backgroundColorDark,
                         primaryColorLight,
@@ -94,22 +87,16 @@ public class NtpThemeColorInfoUnitTest {
         assertEquals(backgroundColorDark, info.backgroundColorDark);
         assertEquals(primaryColorLight, info.primaryColorLight);
         assertEquals(primaryColorDark, info.primaryColorDark);
-        assertNotNull(info.iconDrawable);
-        assertEquals(
-                ColorUtils.setAlphaComponentWithFloat(primaryColorLight, 0.3f),
-                info.highlightColor);
+        assertNotNull(info.createIconDrawable(mContext));
     }
 
     @Test
     public void testEquals() {
-        NtpThemeColorInfo aquaInfo =
-                new NtpThemeColorInfo(mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+        NtpThemeColorInfo aquaInfo = new NtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
 
-        NtpThemeColorInfo aquaInfo2 =
-                new NtpThemeColorInfo(mContext, NtpThemeColorId.NTP_COLORS_AQUA);
+        NtpThemeColorInfo aquaInfo2 = new NtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_AQUA);
 
-        NtpThemeColorInfo blueInfo =
-                new NtpThemeColorInfo(mContext, NtpThemeColorId.NTP_COLORS_BLUE);
+        NtpThemeColorInfo blueInfo = new NtpThemeColorInfo(NtpThemeColorId.NTP_COLORS_BLUE);
 
         assertEquals(aquaInfo, aquaInfo2);
         assertNotEquals(aquaInfo, blueInfo);
@@ -118,9 +105,9 @@ public class NtpThemeColorInfoUnitTest {
         int backgroundColor = ContextCompat.getColor(mContext, R.color.default_red);
         int primaryColor = ContextCompat.getColor(mContext, R.color.default_green);
         NtpThemeColorFromHexInfo hexInfo =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+                new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
         NtpThemeColorFromHexInfo hexInfo1 =
-                new NtpThemeColorFromHexInfo(mContext, backgroundColor, primaryColor);
+                new NtpThemeColorFromHexInfo(backgroundColor, primaryColor);
         assertNotEquals(aquaInfo, hexInfo);
         assertEquals(hexInfo, hexInfo1);
     }

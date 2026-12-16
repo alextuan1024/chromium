@@ -10,6 +10,7 @@
 #include <xdg-shell-client-protocol.h>
 
 #include <cstdint>
+#include <string_view>
 
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
@@ -33,6 +34,7 @@
 #include "ui/ozone/platform/wayland/common/wayland_util.h"
 #include "ui/ozone/platform/wayland/host/fractional_scale_manager.h"
 #include "ui/ozone/platform/wayland/host/gtk_primary_selection_device_manager.h"
+#include "ui/ozone/platform/wayland/host/gtk_shell1.h"
 #include "ui/ozone/platform/wayland/host/org_kde_kwin_appmenu.h"
 #include "ui/ozone/platform/wayland/host/org_kde_kwin_idle.h"
 #include "ui/ozone/platform/wayland/host/overlay_prioritizer.h"
@@ -97,6 +99,7 @@ constexpr uint32_t kMaxXdgOutputManagerVersion = 3;
 constexpr uint32_t kMaxKeyboardShortcutsInhibitManagerVersion = 1;
 constexpr uint32_t kMaxWpContentTypeVersion = 1;
 constexpr uint32_t kMaxFixesVersion = 2;
+constexpr uint32_t kMaxXdgWmDialogVersion = 1;
 
 int64_t ConvertTimespecToMicros(const struct timespec& ts) {
   // On 32-bit systems, the calculation cannot overflow int64_t.
@@ -158,6 +161,8 @@ bool WaylandConnection::Initialize(bool use_threaded_polling) {
                               &FractionalScaleManager::Instantiate);
   RegisterGlobalObjectFactory(GtkPrimarySelectionDeviceManager::kInterfaceName,
                               &GtkPrimarySelectionDeviceManager::Instantiate);
+  RegisterGlobalObjectFactory(GtkShell1::kInterfaceName,
+                              &GtkShell1::Instantiate);
   RegisterGlobalObjectFactory(OrgKdeKwinAppmenuManager::kInterfaceName,
                               &OrgKdeKwinAppmenuManager::Instantiate);
   RegisterGlobalObjectFactory(OrgKdeKwinIdle::kInterfaceName,
@@ -199,6 +204,8 @@ bool WaylandConnection::Initialize(bool use_threaded_polling) {
   RegisterGlobalObjectFactory(XdgForeignWrapper::kInterfaceNameV2,
                               &XdgForeignWrapper::Instantiate);
   RegisterGlobalObjectFactory(XdgSessionManager::kInterfaceName,
+                              &XdgSessionManager::Instantiate);
+  RegisterGlobalObjectFactory(XdgSessionManager::kInterfaceNameXx,
                               &XdgSessionManager::Instantiate);
   RegisterGlobalObjectFactory(ZwpIdleInhibitManager::kInterfaceName,
                               &ZwpIdleInhibitManager::Instantiate);
@@ -799,6 +806,14 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
         wl::Bind<wl_fixes>(registry, name, std::min(version, kMaxFixesVersion));
     if (!fixes_) {
       LOG(ERROR) << "Failed to bind to wl_fixes global";
+      return;
+    }
+  } else if (!xdg_wm_dialog_v1_ &&
+             std::string_view(interface) == "xdg_wm_dialog_v1") {
+    xdg_wm_dialog_v1_ = wl::Bind<xdg_wm_dialog_v1>(
+        registry, name, std::min(version, kMaxXdgWmDialogVersion));
+    if (!xdg_wm_dialog_v1_) {
+      LOG(ERROR) << "Failed to bind to xdg_wm_dialog_v1 global";
       return;
     }
   }

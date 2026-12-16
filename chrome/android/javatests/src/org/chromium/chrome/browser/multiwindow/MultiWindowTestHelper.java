@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.net.Uri;
 
 import androidx.annotation.Nullable;
-import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.hamcrest.Matchers;
 import org.junit.Assert;
@@ -20,6 +19,7 @@ import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.transit.Outcome;
 import org.chromium.base.test.transit.Triggers;
 import org.chromium.base.test.transit.TripBuilder;
 import org.chromium.base.test.util.Criteria;
@@ -30,8 +30,9 @@ import org.chromium.chrome.browser.ChromeTabbedActivity2;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowAppSource;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tabmodel.TabList;
+import org.chromium.chrome.test.transit.ChromeTriggers;
+import org.chromium.chrome.test.transit.page.BasePageStation;
 import org.chromium.chrome.test.transit.page.CtaPageStation;
-import org.chromium.chrome.test.util.MenuUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
 
 import java.util.List;
@@ -44,6 +45,7 @@ public class MultiWindowTestHelper {
      * @param activity A current running activity that will handle the intent to start another
      *     activity.
      * @return The new {@link ChromeTabbedActivity2}.
+     * @see #createSecondChromeTabbedActivityWindow(Activity)
      */
     public static ChromeTabbedActivity2 createSecondChromeTabbedActivity(Activity activity) {
         return createSecondChromeTabbedActivity(activity, null);
@@ -59,8 +61,20 @@ public class MultiWindowTestHelper {
      * @param params {@link LoadUrlParams} used to create the launch intent. May be null if no
      *     params should be used when creating the activity.
      * @return The new {@link ChromeTabbedActivity2}.
+     * @see #createSecondChromeTabbedActivityWindow(Activity)
      */
     public static ChromeTabbedActivity2 createSecondChromeTabbedActivity(
+            Activity activity, @Nullable LoadUrlParams params) {
+        return (ChromeTabbedActivity2)
+                createSecondChromeTabbedActivityWindow(activity, params).getActivity();
+    }
+
+    /** Creates a {@link ChromeTabbedActivity2} and returns its active {@link CtaPageStation}. */
+    public static CtaPageStation createSecondChromeTabbedActivityWindow(Activity activity) {
+        return createSecondChromeTabbedActivityWindow(activity, null);
+    }
+
+    private static CtaPageStation createSecondChromeTabbedActivityWindow(
             Activity activity, @Nullable LoadUrlParams params) {
         // TODO(twellington): after there is test support for putting an activity into multi-window
         // mode, this should be changed to use the menu item for opening a new window.
@@ -86,16 +100,13 @@ public class MultiWindowTestHelper {
         }
 
         MultiWindowUtils.setOpenInOtherWindowIntentExtras(intent, activity, secondActivityClass);
-        return (ChromeTabbedActivity2)
-                arriveInNewWindow(
-                                Triggers.runTo(
-                                        () -> {
-                                            MultiInstanceManager.onMultiInstanceModeStarted();
-                                            activity.startActivity(intent);
-                                        }),
-                                /* isIncognito= */ false,
-                                /* allowSubclasses= */ true)
-                        .getActivity();
+        return newWindow(/* isIncognito= */ false, /* allowSubclasses= */ true)
+                .after(
+                        Triggers.runTo(
+                                () -> {
+                                    MultiInstanceManager.onMultiInstanceModeStarted();
+                                    activity.startActivity(intent);
+                                }));
     }
 
     /**
@@ -118,8 +129,7 @@ public class MultiWindowTestHelper {
      */
     public static ChromeTabbedActivity2 waitForSecondChromeTabbedActivity(boolean isIncognito) {
         return (ChromeTabbedActivity2)
-                arriveInNewWindow(Triggers.noopTo(), isIncognito, /* allowSubclasses= */ true)
-                        .getActivity();
+                newWindow(isIncognito, /* allowSubclasses= */ true).await().getActivity();
     }
 
     private static void waitUntilActivityResumed(final Activity activity) {
@@ -187,12 +197,8 @@ public class MultiWindowTestHelper {
                         + " window",
                 tab,
                 currentTab);
-        return Triggers.runTo(
-                () ->
-                        MenuUtils.invokeCustomMenuActionSync(
-                                InstrumentationRegistry.getInstrumentation(),
-                                sourceActivity,
-                                R.id.move_to_other_window_menu_id));
+        return ChromeTriggers.invokeCustomMenuActionTo(
+                R.id.move_to_other_window_menu_id, sourceActivity);
     }
 
     /**
@@ -246,18 +252,25 @@ public class MultiWindowTestHelper {
      *     state is initialized.
      */
     public static CtaPageStation createNewChromeTabbedActivityWindow(Context context) {
-        Intent intent =
-                MultiWindowUtils.createNewWindowIntent(
-                        context,
-                        /* windowId= */ -1,
-                        /* preferNew= */ true,
-                        /* openAdjacently= */ false,
-                        NewWindowAppSource.MENU);
-        return arriveInNewWindow(
-                Triggers.runOnUiThreadTo(
-                        () -> ContextUtils.getApplicationContext().startActivity(intent)),
-                /* isIncognito= */ false,
-                /* allowSubclasses= */ false);
+        return Triggers.startActivityTo(createNewWindowIntent(context))
+                .reach(newWindow(/* isIncognito= */ false, /* allowSubclasses= */ false));
+    }
+
+    /**
+     * Creates an Intent that opens a new ChromeTabbedActivity window (API 31 only).
+     *
+     * <p>From an active Station, start it with {@code startActivityTo()} and arrive at the new
+     * window's Station in a new task, rather than calling {@link
+     * #createNewChromeTabbedActivity(Context)} inside a Trip's Trigger, which would run a second
+     * Transition into the same window.
+     */
+    public static Intent createNewWindowIntent(Context context) {
+        return MultiWindowUtils.createNewWindowIntent(
+                context,
+                /* windowId= */ -1,
+                /* preferNew= */ true,
+                /* openAdjacently= */ false,
+                NewWindowAppSource.MENU);
     }
 
     /**
@@ -269,30 +282,24 @@ public class MultiWindowTestHelper {
      * were already open are told apart by their active Stations.
      *
      * <p>From an active Station, prefer transitioning to the new window's Station with {@code
-     * TripBuilder#inNewTask()}.
+     * BasePageStation.Builder#inNewWindow()}.
      *
      * @param trigger Runnable that initiates creation of the new window.
      * @return The newly created {@link ChromeTabbedActivity}.
      */
     public static ChromeTabbedActivity waitForNewChromeTabbedActivity(Runnable trigger) {
-        return arriveInNewWindow(
-                        Triggers.runOnUiThreadTo(trigger),
-                        /* isIncognito= */ false,
-                        /* allowSubclasses= */ false)
+        return Triggers.runOnUiThreadTo(trigger)
+                .reach(newWindow(/* isIncognito= */ false, /* allowSubclasses= */ false))
                 .getActivity();
     }
 
-    /** Enters a {@link CtaPageStation} in the window that {@code trip} opens, in a new task. */
-    private static CtaPageStation arriveInNewWindow(
-            TripBuilder trip, boolean isIncognito, boolean allowSubclasses) {
-        CtaPageStation station =
-                CtaPageStation.newGenericBuilder()
-                        .withEntryPoint()
-                        .withIncognito(isIncognito)
-                        .build();
+    /** Outcome: a {@link CtaPageStation} is entered in a new window, in a new task. */
+    private static Outcome<CtaPageStation> newWindow(boolean isIncognito, boolean allowSubclasses) {
+        BasePageStation.Builder<CtaPageStation> builder =
+                CtaPageStation.newGenericBuilder().withIncognito(isIncognito);
         if (allowSubclasses) {
-            station.getActivityElement().allowSubclasses();
+            builder.withActivitySubclassesAllowed();
         }
-        return trip.inNewTask().arriveAt(station);
+        return builder.inNewWindow();
     }
 }

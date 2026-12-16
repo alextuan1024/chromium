@@ -27,7 +27,7 @@ TestCase& TestCase::TabletMode() {
   return *this;
 }
 
-TestCase& TestCase::SetLocale(const std::string& locale) {
+TestCase& TestCase::SetLocale(const base::i18n::LanguageTag& locale) {
   options.locale = locale;
   return *this;
 }
@@ -66,11 +66,6 @@ TestCase& TestCase::EnableArc() {
 
 TestCase& TestCase::Offline() {
   options.offline = true;
-  return *this;
-}
-
-TestCase& TestCase::EnableConflictDialog() {
-  options.enable_conflict_dialog = true;
   return *this;
 }
 
@@ -125,11 +120,6 @@ TestCase& TestCase::EnableFileTransferConnector() {
   return *this;
 }
 
-TestCase& TestCase::EnableFileTransferConnectorNewUX() {
-  options.enable_file_transfer_connector_new_ux = true;
-  return *this;
-}
-
 TestCase& TestCase::FileTransferConnectorReportOnlyMode() {
   options.file_transfer_connector_report_only = true;
   return *this;
@@ -162,11 +152,6 @@ TestCase& TestCase::FeatureIds(const std::vector<std::string>& ids) {
 
 TestCase& TestCase::EnableBulkPinning() {
   options.enable_drive_bulk_pinning = true;
-  return *this;
-}
-
-TestCase& TestCase::EnableDriveShortcuts() {
-  options.enable_drive_shortcuts = true;
   return *this;
 }
 
@@ -205,10 +190,11 @@ std::string TestCase::GetFullName() const {
     full_name += "_TabletMode";
   }
 
-  if (!options.locale.empty()) {
+  if (options.locale) {
     // You cannot use `-` in a test case name.
     std::string locale_for_name;
-    base::ReplaceChars(options.locale, "-", "_", &locale_for_name);
+    base::ReplaceChars(options.locale->tag_string(), "-", "_",
+                       &locale_for_name);
     full_name += "_" + locale_for_name;
   }
 
@@ -218,10 +204,6 @@ std::string TestCase::GetFullName() const {
 
   if (options.offline) {
     full_name += "_Offline";
-  }
-
-  if (options.enable_conflict_dialog) {
-    full_name += "_ConflictDialog";
   }
 
   if (!options.native_smb) {
@@ -260,10 +242,6 @@ std::string TestCase::GetFullName() const {
 
   if (options.enable_drive_bulk_pinning) {
     full_name += "_DriveBulkPinning";
-  }
-
-  if (options.enable_drive_shortcuts) {
-    full_name += "_DriveShortcuts";
   }
 
   if (options.enable_cros_components) {

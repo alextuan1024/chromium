@@ -14,6 +14,7 @@
 
 #include "absl/base/attributes.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -73,6 +74,29 @@ TEST(Attributes, UnsafeBuffers) {
   ABSL_UNSAFE_BUFFERS(int* p3 = buffer + offset; p3[0] = 1;)
   EXPECT_EQ(buffer[1], 1);
 }
+
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::unsafe_buffer_usage_in_container)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage-in-container"
+#endif
+
+TEST(Attributes, UnsafeContainerConstructor) {
+  struct IntSpan {
+    ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
+    IntSpan(int* p, size_t n) : ptr(p), size(n) {}
+
+    int* ptr;
+    size_t size;
+  };
+  int buffer[3] = {0};
+  IntSpan span(buffer, 3);
+  EXPECT_EQ(span.ptr, buffer);
+  EXPECT_EQ(span.size, 3u);
+}
+
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::unsafe_buffer_usage_in_container)
+#pragma clang diagnostic pop
+#endif
 
 ABSL_ATTRIBUTE_NOINLINE void MustTailVoidCallee(int* out, int x) { *out = x; }
 
@@ -140,6 +164,75 @@ TEST(Attributes, StackedNoSanitizeMemberFunctions) {
   EXPECT_EQ(target.AddressAndNoInline(20), 22);
   EXPECT_EQ(target.ColdAddressAndNoInline(30), 33);
 #endif
+}
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE void
+PreserveMostVoidCallee(int* out, int x) {
+  *out = x + 2;
+}
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE void
+PreserveMostVoidCaller(int* out, int x) {
+  ABSL_INTERNAL_MUSTTAIL return PreserveMostVoidCallee(out, x);
+}
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_PURE_FUNCTION ABSL_ATTRIBUTE_NOINLINE
+    int
+    PreserveMostCallee(int a, int b) {
+  // Bitwise operations prevent folding into a single load-effective-address
+  // instruction so the callee must preserve incoming parameter registers.
+  return (a ^ 0x55aa) + (b ^ 0xaa55);
+}
+
+}  // namespace
+
+namespace absl {
+ABSL_NAMESPACE_BEGIN
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE int
+PreserveMostExternalCallee(int a, int b);
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_INTERNAL_VISIBILITY_PROTECTED
+    ABSL_ATTRIBUTE_NOINLINE int
+    PreserveMostExternalCallee(int a, int b) {
+  return (a ^ 0x33cc) + (b ^ 0xcc33);
+}
+
+ABSL_INTERNAL_VISIBILITY_HIDDEN int VisibilityHiddenTestFn(int x);
+ABSL_INTERNAL_VISIBILITY_HIDDEN int VisibilityHiddenTestFn(int x) {
+  return x + 2;
+}
+
+int VisibilityProtectedTestFn(int x);
+ABSL_INTERNAL_VISIBILITY_PROTECTED int VisibilityProtectedTestFn(int x) {
+  return x + 3;
+}
+
+struct ABSL_INTERNAL_VISIBILITY_HIDDEN VisibilityHiddenTestStruct {
+  static int Value() { return 4; }
+};
+
+ABSL_NAMESPACE_END
+}  // namespace absl
+
+namespace {
+
+TEST(Attributes, PreserveMost) {
+  volatile int init = 20;
+  int a = init;
+  int b = a + 2;
+  int out = 0;
+  PreserveMostVoidCaller(&out, a);
+  EXPECT_EQ(PreserveMostCallee(a, b) + a + b + out,
+            (20 ^ 0x55aa) + (22 ^ 0xaa55) + 20 + 22 + 22);
+  EXPECT_EQ(absl::PreserveMostExternalCallee(a, b) + a + b,
+            (20 ^ 0x33cc) + (22 ^ 0xcc33) + 20 + 22);
+}
+
+TEST(Attributes, InternalVisibility) {
+  EXPECT_EQ(absl::VisibilityHiddenTestFn(10), 12);
+  EXPECT_EQ(absl::VisibilityProtectedTestFn(10), 13);
+  EXPECT_EQ(absl::VisibilityHiddenTestStruct::Value(), 4);
 }
 
 }  // namespace

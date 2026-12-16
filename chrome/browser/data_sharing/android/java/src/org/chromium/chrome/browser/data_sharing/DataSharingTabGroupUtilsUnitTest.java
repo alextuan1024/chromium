@@ -21,7 +21,6 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.browser.data_sharing.DataSharingTabGroupUtils.GroupsPendingDestroy;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -38,6 +37,7 @@ import org.chromium.components.tab_group_sync.LocalTabGroupId;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.SavedTabGroupTab;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_groups.TabGroupId;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -56,11 +56,11 @@ public class DataSharingTabGroupUtilsUnitTest {
     private static final int TAB_ID_3 = 789;
     private static final int TAB_ID_4 = 433289;
     private static final LocalTabGroupId LOCAL_TAB_GROUP_ID_1 =
-            new LocalTabGroupId(new Token(1L, 1L));
+            new LocalTabGroupId(TabGroupId.generateNew());
     private static final LocalTabGroupId LOCAL_TAB_GROUP_ID_2 =
-            new LocalTabGroupId(new Token(2L, 2L));
+            new LocalTabGroupId(TabGroupId.generateNew());
     private static final LocalTabGroupId LOCAL_TAB_GROUP_ID_3 =
-            new LocalTabGroupId(new Token(3L, 3L));
+            new LocalTabGroupId(TabGroupId.generateNew());
 
     @Mock private Profile mRegularProfile;
     @Mock private Profile mOtrProfile;

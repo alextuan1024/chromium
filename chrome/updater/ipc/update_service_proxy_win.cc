@@ -10,7 +10,6 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
-#include <ios>
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,6 +41,7 @@
 #include "chrome/updater/util/win_util.h"
 #include "chrome/updater/win/win_constants.h"
 #include "components/policy/core/common/policy_types.h"
+#include "third_party/abseil-cpp/absl/strings/str_format.h"
 
 namespace updater {
 namespace {
@@ -218,7 +218,7 @@ class UpdaterObserver : public DYNAMICIIDSIMPL(IUpdaterObserver) {
     base::win::ScopedBstr message;
     HRESULT hr = complete_status->get_statusCode(&code);
     VLOG(2) << "ICompleteStatus::OnComplete: code=" << code
-            << ", hr=" << std::hex << hr;
+            << ", hr=" << absl::StreamFormat("%#x", hr);
     return SUCCEEDED(hr) ? static_cast<UpdateService::Result>(code)
                          : UpdateService::Result::kIPCConnectionFailed;
   }
@@ -231,7 +231,9 @@ class UpdaterObserver : public DYNAMICIIDSIMPL(IUpdaterObserver) {
   base::OnceCallback<void(base::expected<UpdateService::Result, RpcError>)>
       callback_;
 
-  UpdateService::Result result_ = UpdateService::Result::kSuccess;
+  // If the server dies before calling `OnComplete()`, COM rundown destroys
+  // this observer and delivers `result_`, which must not report success.
+  UpdateService::Result result_ = UpdateService::Result::kIPCConnectionFailed;
 };
 
 class UpdaterCallback : public DYNAMICIIDSIMPL(IUpdaterCallback) {
@@ -590,7 +592,8 @@ class UpdateServiceProxyImplImpl
                                     ? __uuidof(IUpdater2System)
                                     : __uuidof(IUpdater2User),
                                 IID_PPV_ARGS_Helper(&interface2_));
-    VLOG_IF(1, FAILED(hr)) << "Failed to query IUpdater2: " << std::hex << hr;
+    VLOG_IF(1, FAILED(hr)) << "Failed to query IUpdater2: "
+                           << absl::StreamFormat("%#x", hr);
     // If CopyTo fails, interface2_ will be unset and but we can still use
     // IUpdater from get_interface().
     return S_OK;
@@ -607,7 +610,8 @@ class UpdateServiceProxyImplImpl
     base::win::ScopedBstr version;
     if (HRESULT hr = get_interface()->GetVersion(version.Receive());
         FAILED(hr)) {
-      VLOG(2) << "IUpdater::GetVersion failed: " << std::hex << hr;
+      VLOG(2) << "IUpdater::GetVersion failed: "
+              << absl::StreamFormat("%#x", hr);
       std::move(callback).Run(base::unexpected(hr));
       return;
     }
@@ -625,7 +629,8 @@ class UpdateServiceProxyImplImpl
         MakeComObjectOrCrash<UpdaterCallback>(scope(), std::move(callback));
     if (HRESULT hr = get_interface()->FetchPolicies(callback_wrapper.Get());
         FAILED(hr)) {
-      VLOG(2) << "Failed to call IUpdater::FetchPolicies: " << std::hex << hr;
+      VLOG(2) << "Failed to call IUpdater::FetchPolicies: "
+              << absl::StreamFormat("%#x", hr);
       callback_wrapper->Disconnect().Run(base::unexpected(hr));
       return;
     }
@@ -647,27 +652,23 @@ class UpdateServiceProxyImplImpl
     std::wstring existence_checker_path_w;
     std::wstring install_id_w;
     if (![&] {
-          if (!base::UTF8ToWide(request.app_id.c_str(), request.app_id.size(),
-                                &app_id_w)) {
+          if (!base::UTF8ToWide(request.app_id, &app_id_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(request.brand_code.c_str(),
-                                request.brand_code.size(), &brand_code_w)) {
+          if (!base::UTF8ToWide(request.brand_code, &brand_code_w)) {
             return false;
           }
           brand_path_w = request.brand_path.value();
-          if (!base::UTF8ToWide(request.ap.c_str(), request.ap.size(), &ap_w)) {
+          if (!base::UTF8ToWide(request.ap, &ap_w)) {
             return false;
           }
           std::string version_str = request.version;
-          if (!base::UTF8ToWide(version_str.c_str(), version_str.size(),
-                                &version_w)) {
+          if (!base::UTF8ToWide(version_str, &version_w)) {
             return false;
           }
           existence_checker_path_w = request.existence_checker_path.value();
           if (request.install_id) {
-            if (!base::UTF8ToWide(request.install_id->c_str(),
-                                  request.install_id->size(), &install_id_w)) {
+            if (!base::UTF8ToWide(*request.install_id, &install_id_w)) {
               return false;
             }
           }
@@ -685,7 +686,8 @@ class UpdateServiceProxyImplImpl
               ap_w.c_str(), version_w.c_str(), existence_checker_path_w.c_str(),
               install_id_w.c_str(), callback_wrapper.Get());
           FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater2::RegisterApp2: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater2::RegisterApp2: "
+                << absl::StreamFormat("%#x", hr);
         callback_wrapper->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -695,7 +697,8 @@ class UpdateServiceProxyImplImpl
               ap_w.c_str(), version_w.c_str(), existence_checker_path_w.c_str(),
               callback_wrapper.Get());
           FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater::RegisterApp: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater::RegisterApp: "
+                << absl::StreamFormat("%#x", hr);
         callback_wrapper->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -715,7 +718,8 @@ class UpdateServiceProxyImplImpl
         scope(), std::move(callback));
     if (HRESULT hr = get_interface()->GetAppStates(callback_wrapper.Get());
         FAILED(hr)) {
-      VLOG(2) << "Failed to call IUpdater::GetAppStates: " << std::hex << hr;
+      VLOG(2) << "Failed to call IUpdater::GetAppStates: "
+              << absl::StreamFormat("%#x", hr);
       callback_wrapper->Disconnect().Run(base::unexpected(hr));
       return;
     }
@@ -732,7 +736,8 @@ class UpdateServiceProxyImplImpl
         MakeComObjectOrCrash<UpdaterCallback>(scope(), std::move(callback));
     if (HRESULT hr = get_interface()->RunPeriodicTasks(callback_wrapper.Get());
         FAILED(hr)) {
-      VLOG(2) << "Failed to call IUpdater::RunPeriodicTasks " << std::hex << hr;
+      VLOG(2) << "Failed to call IUpdater::RunPeriodicTasks: "
+              << absl::StreamFormat("%#x", hr);
       callback_wrapper->Disconnect().Run(base::unexpected(hr));
       return;
     }
@@ -753,13 +758,13 @@ class UpdateServiceProxyImplImpl
       return;
     }
     std::wstring app_id_w;
-    if (!base::UTF8ToWide(app_id.c_str(), app_id.size(), &app_id_w)) {
+    if (!base::UTF8ToWide(app_id, &app_id_w)) {
       std::move(callback).Run(UpdateService::Result::kServiceFailed);
       return;
     }
 
     std::wstring language_w;
-    if (!base::UTF8ToWide(language.c_str(), language.size(), &language_w)) {
+    if (!base::UTF8ToWide(language, &language_w)) {
       std::move(callback).Run(UpdateService::Result::kServiceFailed);
       return;
     }
@@ -773,8 +778,8 @@ class UpdateServiceProxyImplImpl
               UpdateService::PolicySameVersionUpdate::kAllowed,
           language_w.c_str(), observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater2::CheckForUpdate2: " << std::hex
-                << hr;
+        VLOG(2) << "Failed to call IUpdater2::CheckForUpdate2: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -785,8 +790,8 @@ class UpdateServiceProxyImplImpl
               UpdateService::PolicySameVersionUpdate::kAllowed,
           observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater::CheckForUpdate: " << std::hex
-                << hr;
+        VLOG(2) << "Failed to call IUpdater::CheckForUpdate: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -812,16 +817,13 @@ class UpdateServiceProxyImplImpl
     std::wstring install_data_index_w;
     std::wstring language_w;
     if (![&] {
-          if (!base::UTF8ToWide(app_id.c_str(), app_id.size(), &app_id_w)) {
+          if (!base::UTF8ToWide(app_id, &app_id_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(install_data_index.c_str(),
-                                install_data_index.size(),
-                                &install_data_index_w)) {
+          if (!base::UTF8ToWide(install_data_index, &install_data_index_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(language.c_str(), language.size(),
-                                &language_w)) {
+          if (!base::UTF8ToWide(language, &language_w)) {
             return false;
           }
 
@@ -841,7 +843,8 @@ class UpdateServiceProxyImplImpl
               UpdateService::PolicySameVersionUpdate::kAllowed,
           language_w.c_str(), observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater2::Update2: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater2::Update2: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -853,7 +856,8 @@ class UpdateServiceProxyImplImpl
               UpdateService::PolicySameVersionUpdate::kAllowed,
           observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater::Update: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater::Update: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -873,7 +877,8 @@ class UpdateServiceProxyImplImpl
     auto observer = MakeComObjectOrCrash<UpdaterObserver>(scope(), state_update,
                                                           std::move(callback));
     if (HRESULT hr = get_interface()->UpdateAll(observer.Get()); FAILED(hr)) {
-      VLOG(2) << "Failed to call IUpdater::UpdateAll: " << std::hex << hr;
+      VLOG(2) << "Failed to call IUpdater::UpdateAll: "
+              << absl::StreamFormat("%#x", hr);
       observer->Disconnect().Run(base::unexpected(hr));
       return;
     }
@@ -905,42 +910,33 @@ class UpdateServiceProxyImplImpl
     std::wstring install_id_w;
     std::wstring language_w;
     if (![&] {
-          if (!base::UTF8ToWide(request.app_id.c_str(), request.app_id.size(),
-                                &app_id_w)) {
+          if (!base::UTF8ToWide(request.app_id, &app_id_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(request.brand_code.c_str(),
-                                request.brand_code.size(), &brand_code_w)) {
+          if (!base::UTF8ToWide(request.brand_code, &brand_code_w)) {
             return false;
           }
           brand_path_w = request.brand_path.value();
-          if (!base::UTF8ToWide(request.ap.c_str(), request.ap.size(), &ap_w)) {
+          if (!base::UTF8ToWide(request.ap, &ap_w)) {
             return false;
           }
           std::string version_str = request.version;
-          if (!base::UTF8ToWide(version_str.c_str(), version_str.size(),
-                                &version_w)) {
+          if (!base::UTF8ToWide(version_str, &version_w)) {
             return false;
           }
           existence_checker_path_w = request.existence_checker_path.value();
-          if (!base::UTF8ToWide(client_install_data.c_str(),
-                                client_install_data.size(),
-                                &client_install_data_w)) {
+          if (!base::UTF8ToWide(client_install_data, &client_install_data_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(install_data_index.c_str(),
-                                install_data_index.size(),
-                                &install_data_index_w)) {
+          if (!base::UTF8ToWide(install_data_index, &install_data_index_w)) {
             return false;
           }
           if (request.install_id) {
-            if (!base::UTF8ToWide(request.install_id->c_str(),
-                                  request.install_id->size(), &install_id_w)) {
+            if (!base::UTF8ToWide(*request.install_id, &install_id_w)) {
               return false;
             }
           }
-          if (!base::UTF8ToWide(language.c_str(), language.size(),
-                                &language_w)) {
+          if (!base::UTF8ToWide(language, &language_w)) {
             return false;
           }
           return true;
@@ -958,7 +954,8 @@ class UpdateServiceProxyImplImpl
           install_id_w.c_str(), std::to_underlying(priority),
           language_w.c_str(), observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater2::Install2: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater2::Install2: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -969,7 +966,8 @@ class UpdateServiceProxyImplImpl
           client_install_data_w.c_str(), install_data_index_w.c_str(),
           std::to_underlying(priority), observer.Get());
       if (FAILED(hr)) {
-        VLOG(2) << "Failed to call IUpdater::Install: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater::Install: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
         return;
       }
@@ -984,7 +982,8 @@ class UpdateServiceProxyImplImpl
     if (HRESULT hr =
             get_interface()->CancelInstalls(base::UTF8ToWide(app_id).c_str());
         FAILED(hr)) {
-      VLOG(2) << "Failed to call IUpdater::CancelInstalls: " << std::hex << hr;
+      VLOG(2) << "Failed to call IUpdater::CancelInstalls: "
+              << absl::StreamFormat("%#x", hr);
     }
   }
 
@@ -1011,23 +1010,19 @@ class UpdateServiceProxyImplImpl
     std::wstring install_settings_w;
     std::wstring language_w;
     if (![&] {
-          if (!base::UTF8ToWide(app_id.c_str(), app_id.size(), &app_id_w)) {
+          if (!base::UTF8ToWide(app_id, &app_id_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(install_args.c_str(), install_args.size(),
-                                &install_args_w)) {
+          if (!base::UTF8ToWide(install_args, &install_args_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(install_data.c_str(), install_data.size(),
-                                &install_data_w)) {
+          if (!base::UTF8ToWide(install_data, &install_data_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(install_settings.c_str(),
-                                install_settings.size(), &install_settings_w)) {
+          if (!base::UTF8ToWide(install_settings, &install_settings_w)) {
             return false;
           }
-          if (!base::UTF8ToWide(language.c_str(), language.size(),
-                                &language_w)) {
+          if (!base::UTF8ToWide(language, &language_w)) {
             return false;
           }
           return true;
@@ -1046,8 +1041,8 @@ class UpdateServiceProxyImplImpl
       if (SUCCEEDED(hr)) {
         VLOG(2) << "IUpdater2 offline install completed successfully.";
       } else {
-        VLOG(2) << "Failed to call IUpdater2::RunInstaller2: " << std::hex
-                << hr;
+        VLOG(2) << "Failed to call IUpdater2::RunInstaller2: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
       }
     } else {
@@ -1058,7 +1053,8 @@ class UpdateServiceProxyImplImpl
       if (SUCCEEDED(hr)) {
         VLOG(2) << "IUpdater offline install completed successfully.";
       } else {
-        VLOG(2) << "Failed to call IUpdater::RunInstaller: " << std::hex << hr;
+        VLOG(2) << "Failed to call IUpdater::RunInstaller: "
+                << absl::StreamFormat("%#x", hr);
         observer->Disconnect().Run(base::unexpected(hr));
       }
     }

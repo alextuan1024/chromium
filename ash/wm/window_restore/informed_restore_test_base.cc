@@ -5,6 +5,7 @@
 #include "ash/wm/window_restore/informed_restore_test_base.h"
 
 #include "ash/constants/ash_pref_names.h"
+#include "ash/session/test_pref_service_provider.h"
 #include "ash/session/test_session_controller_client.h"
 #include "components/account_id/account_id.h"
 
@@ -23,6 +24,14 @@ InformedRestoreTestBase::~InformedRestoreTestBase() = default;
 PrefService* InformedRestoreTestBase::GetTestPrefService() {
   return GetSessionControllerClient()->GetUserPrefService(
       AccountId::FromUserEmail(kTestUserEmail));
+}
+
+void InformedRestoreTestBase::SetUpInitParams(
+    AshTestHelper::InitParams& init_params) {
+  AshTestBase::SetUpInitParams(init_params);
+  // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). The tests
+  // use ClearLogin(), which is not supported with LogIn().
+  init_params.use_legacy_login = true;
 }
 
 void InformedRestoreTestBase::SetUp() {

@@ -19,6 +19,7 @@ static_library("sync_tab_context") {
     "build_container_access_token.cc",
     "build_container_access_token.h",
     "container_id.h",
+    "ephemeral_key_fetcher.cc",
     "ephemeral_key_fetcher.h",
     "http_rpc_based_ephemeral_key_fetcher.cc",
     "http_rpc_based_ephemeral_key_fetcher.h",
@@ -42,18 +43,18 @@ static_library("sync_tab_context") {
     "//components/keyed_service/core",
     "//components/sync/base",
     "//components/sync_tab_context/proto",
+    "//google_apis",
     "//url",
   ]
 
   deps = [
     "//components/signin/public/identity_manager",
     "//components/sync/model",
-    "//components/sync/model/crypto",
     "//components/sync/protocol",
     "//components/sync/service",
-    "//google_apis",
     "//net",
     "//services/network/public/cpp",
+    "//third_party/tink:aead",
     "//third_party/zlib/google:compression_utils",
   ]
 }
@@ -77,6 +78,7 @@ static_library("test_support") {
     "//components/sync/base",
     "//components/sync/model",
     "//components/sync/protocol",
+    "//google_apis",
     "//net",
     "//net:test_support",
     "//testing/gmock",
@@ -84,8 +86,7 @@ static_library("test_support") {
   ]
 
   deps = [
-    "//components/sync/model/crypto",
-    "//google_apis",
+    "//third_party/tink:aead",
     "//third_party/zlib/google:compression_utils",
   ]
 }
@@ -119,6 +120,7 @@ source_set("unit_tests") {
     "//services/network/public/cpp",
     "//testing/gmock",
     "//testing/gtest",
+    "//third_party/tink:aead",
     "//third_party/zlib/google:compression_utils",
   ]
 }

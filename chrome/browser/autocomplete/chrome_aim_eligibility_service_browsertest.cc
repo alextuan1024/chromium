@@ -282,7 +282,6 @@ class ChromeAimEligibilityServiceBrowserTest
     enabled_features.push_back(
         {omnibox::kAimServerEligibilityForPrimaryAccountEnabled, {}});
     enabled_features.push_back({omnibox::kAimUrlNavigationFetchEnabled, {}});
-    enabled_features.push_back({omnibox::kAimUsePecApi, {}});
     enabled_features.push_back(
         {omnibox::kAimServerRequestOnStartupEnabled, {}});
     enabled_features.push_back(
@@ -328,32 +327,25 @@ class ChromeAimEligibilityServiceBrowserTest
     AimEligibilityTestBase::TearDownOnMainThread();
   }
 
-
-
   base::test::ScopedFeatureList feature_list_;
   std::unique_ptr<ScopedBrowserLocale> scoped_browser_locale_;
 };
 
-INSTANTIATE_TEST_SUITE_P(,
-                         ChromeAimEligibilityServiceBrowserTest,
-                         ::testing::Combine(
-                             // Values for the locale.
-                             ::testing::Values("en-US", "es-MX"),
-                             // Values for the country.
-                             ::testing::Values("us", "ca"),
-                             // Values for server eligibility enabled.
-                             ::testing::Values(true, false),
-                             // Values for allowed by policy.
-                             ::testing::Values(true, false),
-                             // Values for Google DSE.
-                             ::testing::Values(true, false),
-                             // Values for server response eligibility.
-                             ::testing::Values(true, false),
-                             // Values for Pdf server response eligibility.
-                             ::testing::Values(true, false)));
+// Full 128-case eligibility matrix is covered by
+// `ChromeAimEligibilityServiceTest.ComprehensiveEligibilityTest` in
+// `chrome_aim_eligibility_service_unittest.cc`. Keep a representative browser
+// smoke subset here to verify end-to-end profile/factory/browser-process
+// wiring.
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    ChromeAimEligibilityServiceBrowserTest,
+    ::testing::Values(
+        // Eligible Google DSE with en-US / us, policy allowed, server enabled.
+        std::make_tuple("en-US", "us", true, true, true, true, true),
+        // Non-Google DSE with es-MX / ca, policy disallowed, server disabled.
+        std::make_tuple("es-MX", "ca", false, false, false, false, false)));
 
-#if BUILDFLAG(IS_CHROMEOS) || \
-    (BUILDFLAG(IS_WIN) && defined(ADDRESS_SANITIZER))
+#if BUILDFLAG(IS_CHROMEOS) || (BUILDFLAG(IS_WIN) && defined(ADDRESS_SANITIZER))
 // TODO(crbug.com/488467253): Fix and re-enable this test on CrOS and win-asan.
 #define MAYBE_ComprehensiveEligibilityTest DISABLED_ComprehensiveEligibilityTest
 #else
@@ -706,8 +698,7 @@ class ChromeAimEligibilityServiceStartupRequestBrowserTest
   void SetUp() override {
     feature_list_.InitWithFeatures(
         // Enabled features.
-        {omnibox::kAimEnabled,
-         omnibox::kAimServerEligibilityEnabled,
+        {omnibox::kAimEnabled, omnibox::kAimServerEligibilityEnabled,
          omnibox::kAimServerRequestOnStartupEnabled,
          omnibox::kAimStartupRequestDelayedUntilNetworkAvailableEnabled},
         // Disabled features.
@@ -902,33 +893,9 @@ IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceStartupRequestBrowserTest,
       "Omnibox.AimEligibility.EligibilityRequestStatus.NetworkChange", 2);
 }
 
-class ChromeAimEligibilityServicePecApiEnabledBrowserTest
-    : public AimEligibilityTestBase {
- public:
-  ChromeAimEligibilityServicePecApiEnabledBrowserTest() = default;
-  ~ChromeAimEligibilityServicePecApiEnabledBrowserTest() override = default;
-
- protected:
-  void SetUp() override {
-    feature_list_.InitWithFeatures(
-        {omnibox::kAimEnabled, omnibox::kAimServerEligibilityEnabled,
-         omnibox::kAimServerRequestOnStartupEnabled, omnibox::kAimUsePecApi},
-        {contextual_tasks::kContextualTasks});
-    InProcessBrowserTest::SetUp();
-  }
-
-  void SetUpOnMainThread() override {
-    AimEligibilityTestBase::SetUpOnMainThread();
-    SetUpDefaultSearchEngine(GetProfile(), /*is_google_dse=*/true);
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
 // Test that `GetSearchboxConfig` correctly retrieves and parses the config when
 // provided by the server.
-IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServicePecApiEnabledBrowserTest,
+IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceStartupRequestBrowserTest,
                        GetSearchboxConfig_ReturnsConfigWhenPresent) {
   // Prepare a response containing a `SearchboxConfig`.
   omnibox::AimEligibilityResponse response;
@@ -961,7 +928,7 @@ IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServicePecApiEnabledBrowserTest,
   EXPECT_EQ(actual_config->hint_text(), "test_hint_text");
 }
 
-IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServicePecApiEnabledBrowserTest,
+IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceStartupRequestBrowserTest,
                        RespectsAllowedToolsConfig) {
   omnibox::AimEligibilityResponse response;
   response.set_is_eligible(true);
@@ -994,7 +961,7 @@ IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServicePecApiEnabledBrowserTest,
   EXPECT_FALSE(service->IsCreateImagesEligible());
 }
 
-IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServicePecApiEnabledBrowserTest,
+IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceStartupRequestBrowserTest,
                        RespectsPdfUploadConfig) {
   // Prepare a response that explicitly allows PDF uploads via
   // `SearchboxConfig`. This verifies that the service checks the
@@ -1034,8 +1001,7 @@ class ChromeAimEligibilityServiceRetryRequestBrowserTest
   void SetUp() override {
     feature_list_.InitWithFeatures(
         // Enabled features.
-        {omnibox::kAimEnabled,
-         omnibox::kAimServerEligibilityEnabled,
+        {omnibox::kAimEnabled, omnibox::kAimServerEligibilityEnabled,
          omnibox::kAimServerRequestOnStartupEnabled,
          omnibox::kAimServerEligibilityCustomRetryPolicyEnabled},
         // Disabled features.
@@ -1156,8 +1122,7 @@ class ChromeAimEligibilityServiceCacheBrowserTest
   void SetUp() override {
     feature_list_.InitWithFeatures(
         // Enabled features.
-        {omnibox::kAimEnabled,
-         omnibox::kAimServerEligibilityEnabled,
+        {omnibox::kAimEnabled, omnibox::kAimServerEligibilityEnabled,
          omnibox::kAimServerRequestOnStartupEnabled},
         // Disabled features.
         {contextual_tasks::kContextualTasks});
@@ -1279,14 +1244,8 @@ class ChromeAimEligibilityServiceOAuthBrowserTest
   base::test::ScopedFeatureList feature_list_;
 };
 
-// TODO(crbug.com/541665465): Test is flaky on ChromeOS.
-#if BUILDFLAG(IS_CHROMEOS)
-#define MAYBE_RequestIncludesOAuthToken DISABLED_RequestIncludesOAuthToken
-#else
-#define MAYBE_RequestIncludesOAuthToken RequestIncludesOAuthToken
-#endif
 IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceOAuthBrowserTest,
-                       MAYBE_RequestIncludesOAuthToken) {
+                       RequestIncludesOAuthToken) {
   // Setup: Make a primary account available with a refresh token.
   auto* identity_manager = identity_test_env()->identity_manager();
   AccountInfo primary_account_info = signin::MakeAccountAvailable(
@@ -1574,14 +1533,8 @@ IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceOAuthBrowserTest,
 }
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
-#if BUILDFLAG(IS_CHROMEOS)
-// TODO(crbug.com/488467253): Fix and re-enable this test for CrOS.
-#define MAYBE_RefreshesOnPersistentError DISABLED_RefreshesOnPersistentError
-#else
-#define MAYBE_RefreshesOnPersistentError RefreshesOnPersistentError
-#endif
 IN_PROC_BROWSER_TEST_F(ChromeAimEligibilityServiceOAuthBrowserTest,
-                       MAYBE_RefreshesOnPersistentError) {
+                       RefreshesOnPersistentError) {
   base::HistogramTester histogram_tester;
 
   omnibox::AimEligibilityResponse response;

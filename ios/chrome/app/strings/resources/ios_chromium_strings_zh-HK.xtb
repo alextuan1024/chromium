@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">Chromium 提示：使用「Google 智能鏡頭」搜尋眼前事物</translation>
 <translation id="2650312721222849884">如要在任何使用 Chromium 的裝置上查看分頁，請開啟同步處理功能</translation>
 <translation id="2684230048001240293">將 Chromium 設定為預設瀏覽器，即可在所有裝置上同步分頁、密碼和付款資料</translation>
+<translation id="2718579559592158649">透過 Chromium 自動瀏覽功能處理大小事務</translation>
 <translation id="2730884209570016437">由於另一個應用程式正在使用相機，因此 Chromium 暫時無法使用</translation>
 <translation id="2798503587425057129">開啟 Chromium 閱讀清單。</translation>
 <translation id="28276745681323897">你可前往 Google 帳戶<ph name="BEGIN_LINK" />管理要儲存哪些 Chromium 資料<ph name="END_LINK" />。
@@ -121,6 +122,7 @@
 請等待幾分鐘後再嘗試切換帳戶。如果現在切換帳戶，系統將刪除有關資料。</translation>
 <translation id="3440830787838130530">「Google 密碼管理工具」讓你輕鬆又安全地與家庭群組分享密碼副本</translation>
 <translation id="3445351634096573377">直接用 Chromium 開啟訊息和文件中的連結。</translation>
+<translation id="3452692166512968448">Chromium 版 Gemini 會使用自動瀏覽功能在分頁中運作，完成你指派的任務。<ph name="BEGIN_LINK" />瞭解詳情<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">Chromium Canary 上不支援此功能</translation>
 <translation id="347967311580159871">如需其他會運用資料提升 Chromium 體驗的設定，請前往 <ph name="BEGIN_LINK" />Google 服務<ph name="END_LINK" />。</translation>
 <translation id="3512168799938877162">系統沒有分享你的密碼。請檢查互聯網連線，並確保你已登入 Chromium，然後再試一次。</translation>
@@ -286,11 +288,11 @@
 <translation id="6680609900732453726">裝置驗證功能讓你在關閉 Chromium 時確保瀏覽資料保密</translation>
 <translation id="6696512128741076907">將 Chromium 設定為預設瀏覽器，即時開啟其他應用程式中的連結。</translation>
 <translation id="6752854822223394465">您的機構正在設定 Chromium…</translation>
-<translation id="6777348401413221846">全螢幕影片說明點樣將 Chromium 設定做預設瀏覽器：喺 iOS 度打開 Chromium 設定，㩒 [預設瀏覽器應用程式]，然後揀 [Chromium]。</translation>
 <translation id="6794054469102824109">開啟 Chromium 恐龍遊戲。</translation>
 <translation id="6820823224820483452">Chromium 無法檢查所有密碼。請明天再試。</translation>
 <translation id="6830782797004194206">使用 Chromium 自動填入功能快速登入</translation>
 <translation id="6831043979455480757">翻譯</translation>
+<translation id="6832746847700888936">試用 Chromium 版 Gemini</translation>
 <translation id="6852419005633611413">從主畫面 Dock 更快存取 Chromium</translation>
 <translation id="6852799557929001644">在此裝置的其他應用程式中使用你的 Chromium 密碼和其他資料。</translation>
 <translation id="6911341667534646387">繼續使用 Google 帳戶中的 Chromium 資料</translation>
@@ -321,6 +323,7 @@
 <translation id="7531461704633548377">來自 Chromium</translation>
 <translation id="7554983317097061001">Chromium 提示：將 Chromium 移至捷徑列</translation>
 <translation id="7576863740961052505">管理 Chromium 設定</translation>
+<translation id="7656340475565475526">讓 Chromium 為你瀏覽</translation>
 <translation id="7674213385180944843">開啟 [設定] &gt; [私隱權] &gt; [相機] &gt; [Chromium]，然後開啟相機。</translation>
 <translation id="7733418656985455268">Chromium 提示：使用「智能鏡頭」搜尋</translation>
 <translation id="7747820849741499258">在 Chromium 中搜尋</translation>
@@ -364,6 +367,7 @@
 <translation id="8663480472502753423">取得 Chromium 最新更新</translation>
 <translation id="8671588626059602995">確保所有連結一律用 Chromium 開啟。</translation>
 <translation id="8685813584220679697">登入此網站和 Chromium。</translation>
+<translation id="86879825373524322">「Chromium 版 Gemini」會使用自動瀏覽功能在分頁中運作，助你處理大小事務，例如預約、建立購物車等。系統會顯示正在執行的步驟，並在採取敏感操作前請你確認。你可隨時停止操作或接手。</translation>
 <translation id="8697693743327341604">如果你選取或忽略建議，Chromium 會作出調整，日後向你顯示更相關的建議。</translation>
 <translation id="869832267508702259">將 Chromium 設定為預設瀏覽器，即可在瀏覽任何網站時取得 Gemini 分析</translation>
 <translation id="8698780336333802489">匯入至 Chromium</translation>

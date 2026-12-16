@@ -49,6 +49,17 @@ enum class GlicHotkeyScopeChange {
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicHotkeyScopeChange)
 
+// Records whether the user pressed the default or a custom hotkey.
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(HotkeyUsage)
+enum class HotkeyUsage {
+  kDefault = 0,
+  kCustom = 1,
+  kMaxValue = kCustom,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicHotkeyUsage)
+
 // Error types for when attempting to extract context from a tab.
 // LINT.IfChange(GlicGetContextFromTabError)
 enum class GlicGetContextFromTabError {
@@ -79,19 +90,6 @@ enum class GlicFilteringResult {
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicFilteringResult)
 
-// LINT.IfChange(GeminiNavigationCaptureResult)
-enum class GeminiNavigationCaptureResult {
-  kSuccess = 0,
-  kInvalidUrl = 1,
-  kNonHttpsScheme = 2,
-  kCIDTooLong = 3,
-  kTargetUrlTooLong = 4,
-  kNoTargetUrl = 5,
-  kTurnIdTooLong = 6,
-  kMaxValue = kTurnIdTooLong,
-};
-// LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GeminiNavigationCaptureResult)
-
 // LINT.IfChange(CannotActReason)
 enum class CannotActReason {
   // Browser can actuate.
@@ -108,7 +106,10 @@ enum class CannotActReason {
   // the policy. Actuation is disabled because the policy pref default value
   // is disabled.
   kEnterpriseWithoutManagement = 4,
-  kMaxValue = kEnterpriseWithoutManagement,
+  // The profile's Glic provider doesn't support actuation (see
+  // `GlicProviderSpec::IsActuationSupported()`).
+  kProviderUnsupported = 5,
+  kMaxValue = kProviderUnsupported,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/actor/enums.xml:ActorTaskCreateFailedReason)
 
@@ -147,12 +148,11 @@ enum class EmbedderType {
 //
 // This is derived by `Host` rather than reported to it. The client is ready
 // exactly when `mojom::WebClientState` says it has come up, so `kReady` and
-// the web client state machine cannot disagree in either direction. Whoever
-// hosts the client -- chrome://glic, or the GlicNoWebview overlay -- supplies
-// only the one bit the browser cannot see for itself: whether a client that is
-// not up yet is still loading or has failed. This lets browser-side code wait
-// on the client without knowing which host is in use, or anything about its
-// internal state machine.
+// the web client state machine cannot disagree in either direction.
+// `GlicWebContentsManagerImpl` supplies only the one bit the browser cannot see
+// for itself: whether a client that is not up yet is still loading or has
+// failed. This lets browser-side code wait on the client without knowing
+// anything about its internal state machine.
 //
 // Responsiveness is a separate axis: a client that is up but unresponsive
 // (`WebClientState::kUnresponsive`) is still `kReady` here, because it can
@@ -172,18 +172,30 @@ enum class ClientLoadState {
 
 std::ostream& operator<<(std::ostream& os, ClientLoadState state);
 
+// What the guest WebContents is showing.
+// LINT.IfChange(GuestState)
+enum class GuestState {
+  // Navigation in progress or waiting for the Glic web client to connect. Also
+  // the state while an error panel replaces the guest.
+  kLoading,
+  // The Glic web client has connected (`WebClientCreated()`), so the guest can
+  // be displayed. The client may still be initializing; see
+  // `mojom::WebClientState`.
+  kReady,
+  // Guest is displaying a web login or proxy authentication page.
+  kLogin,
+  // Guest is displaying an in-page error page (e.g. /sorry/ or CAPTCHA).
+  kGuestError,
+  // Guest is displaying a security interstitial (e.g. enterprise warning).
+  kSecurityInterstitial,
+};
+// LINT.ThenChange(//tools/metrics/structured/sync/structured.xml,//chrome/browser/glic/service/metrics/glic_invoke_metrics.cc:ToStructuredGuestState)
+
 // Why the Glic client failed to load, i.e. failed to become usable. Scoped to
 // failures that prevent the client from reaching a usable state; errors raised
 // by a client that is already running are a separate concept.
 //
-// This describes the *cause* of a failure, not the panel that was shown. The
-// same causes exist whether the client is hosted in a <webview> by
-// chrome://glic or rendered directly by the GlicNoWebview overlay, so the
-// browser can be the single source of truth for recording them in both worlds.
-// The host page reports its cause over mojo as mojom::ClientLoadErrorReason
-// and GlicPageHandler translates it into this enum; the overlay reports this
-// enum directly. A cause with no webview analogue therefore needs no mojom
-// change.
+// This describes the *cause* of a failure, not the panel that was shown.
 //
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
@@ -238,14 +250,12 @@ enum class ClientLoadErrorReason {
   // The web client loaded but reported a fatal error.
   kClientError = 10,
 
-  // Timeouts when waiting for the web client to connect or become ready.
-  // In the webview world, these are owned by the chrome://glic host page.
-  // In the no-webview world, GlicNoWebviewContentsManager owns the load
-  // timeout.
+  // Timeouts when waiting for the web client to connect or become ready, owned
+  // by `GlicWebContentsManagerImpl`.
 
-  // The host page or manager gave up waiting for the web client to connect
-  // before a guest navigation started (or when no more specific timeout stage
-  // applies). Before M160, also covered all guest load timeouts.
+  // Timed out while waiting for the web client to connect before a guest
+  // navigation started (or when no more specific timeout stage applies). Before
+  // M160, also covered all guest load timeouts.
   kClientLoadTimeout = 11,
 
   // A warmed client never became ready after the panel was shown.
@@ -255,7 +265,8 @@ enum class ClientLoadErrorReason {
   // kGuestLoadFailed before M158.
 
   // The guest navigation was cancelled because its origin is not an allowed
-  // guest origin, e.g. a redirect to a host that is not on the list.
+  // guest origin, e.g. a redirect to a host that is not on the list. Before
+  // M160, also covered the kGuestOriginBlocked* values below.
   kGuestOriginBlocked = 13,
 
   // The guest navigation committed a regular page, but on an origin that is
@@ -293,9 +304,8 @@ enum class ClientLoadErrorReason {
   // The guest renderer process was terminated due to a code integrity failure.
   kGuestProcessIntegrityFailure = 22,
 
-  // More specific client load timeout stages in NoWebview mode (see
-  // kClientLoadTimeout), reported as kClientLoadTimeout before M160 (and in
-  // legacy webview mode).
+  // More specific client load timeout stages (see kClientLoadTimeout), reported
+  // as kClientLoadTimeout before M160.
 
   // Timed out while a guest primary-main-frame navigation was still in
   // progress (started, not yet committed or finished).
@@ -318,9 +328,37 @@ enum class ClientLoadErrorReason {
   // notice telling them about it is shown instead of the client.
   kProviderSwitchNotice = 27,
 
-  kMaxValue = kProviderSwitchNotice,
+  // More specific blocked guest navigation targets (see kGuestOriginBlocked),
+  // reported as kGuestOriginBlocked before M160. kGuestOriginBlocked itself now
+  // only covers blocked HTTP(S) navigations to third-party origins.
+
+  // The blocked navigation targeted the configured guest origin itself, which
+  // the PrivilegedWebContents policy rejected (for example a non-HTTPS guest
+  // URL without --glic-dev), so the client can never load.
+  kGuestOriginBlockedGuestOrigin = 28,
+
+  // The blocked navigation targeted a non-HTTP(S) URL such as about:blank or a
+  // chrome:// page (for example "Go back" from a security interstitial).
+  kGuestOriginBlockedNonHttp = 29,
+
+  // The blocked navigation targeted a Google-associated domain that is not an
+  // allowed guest origin (for example a sign-in redirect hop or a help link
+  // followed from an inline login page).
+  kGuestOriginBlockedGoogleDomain = 30,
+
+  // The guest committed the provider's own in-page error document
+  // (GuestState::kGuestError, e.g. the /sorry/ abuse or CAPTCHA challenge),
+  // which is shown directly so the user can resolve it. No web client can
+  // connect from such a page. Reported as kUnknown before M161.
+  kGuestErrorPage = 31,
+
+  // The user can choose whether to switch to Gemini Enterprise, and the prompt
+  // asking them is shown instead of the client.
+  kAssistantChoicePrompt = 32,
+
+  kMaxValue = kAssistantChoicePrompt,
 };
-// LINT.ThenChange(//tools/metrics/structured/sync/structured.xml,//chrome/browser/glic/host/glic_page_handler.cc:ToClientLoadErrorReason,//chrome/browser/glic/service/glic_invoke_task.cc:IsGatePanelReason,//chrome/browser/glic/service/metrics/glic_structured_metrics_conversions.cc:ToStructuredClientLoadErrorReason,//chrome/browser/glic/service/glic_invoke_handler.cc:ClientLoadErrorReasonToDiagnosticString)
+// LINT.ThenChange(//tools/metrics/structured/sync/structured.xml,//chrome/browser/glic/service/metrics/glic_structured_metrics_conversions.cc:ToStructuredClientLoadErrorReason,//chrome/browser/glic/service/glic_invoke_handler.cc:ClientLoadErrorReasonToDiagnosticString)
 
 // Why a Glic instance was removed. Invocations still running on the instance
 // fail with the matching GlicInvokeError::kInstanceDestroyed* value.

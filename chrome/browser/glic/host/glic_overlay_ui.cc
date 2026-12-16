@@ -7,10 +7,14 @@
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "build/build_config.h"
 #include "chrome/browser/glic/glic_pref_names.h"
-#include "chrome/browser/glic/host/auth_controller.h"
+#include "chrome/browser/glic/host/glic_assistant_switcher.h"
+#include "chrome/browser/glic/host/glic_cookie_synchronizer.h"
 #include "chrome/browser/glic/public/features.h"
+#include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/resources/glic_resources.h"
 #include "chrome/browser/glic/resources/grit/glic_browser_resources.h"
 #include "chrome/browser/profiles/profile.h"
@@ -34,6 +38,9 @@
 
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/webui/theme_source.h"  // nogncheck
+#else
+#include "chrome/browser/glic/host/guest_util.h"
+#include "ui/base/device_form_factor.h"
 #endif
 
 namespace glic {
@@ -82,6 +89,7 @@ GlicOverlayUI::GlicOverlayUI(content::WebUI* web_ui)
       {"signInNotice", IDS_GLIC_SIGN_IN_NOTICE},
       {"signInNoticeActionButton", IDS_GLIC_SIGN_IN_NOTICE_ACTION_BUTTON},
       {"signInNoticeHeader", IDS_GLIC_SIGN_IN_NOTICE_HEADER},
+      {"geicSignInNoticeActionButton", IDS_GEIC_SIGN_IN_NOTICE_ACTION_BUTTON},
       {"unresponsiveMessage", IDS_GLIC_UNRESPONSIVE_MESSAGE},
       {"locationMismatchNoticeHeader",
        IDS_GLIC_LOCATION_MISMATCH_NOTICE_HEADER},
@@ -95,29 +103,53 @@ GlicOverlayUI::GlicOverlayUI(content::WebUI* web_ui)
       {"relaunchRequiredGeicToGeminiNotice1",
        IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_GEMINI_BODY_1},
       {"relaunchRequiredGeicToGeminiNotice2",
-       IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_GEMINI_BODY_2},
+       IDS_GLIC_RELAUNCH_REQUIRED_PROVIDER_SWITCH_GEIC_TO_GEMINI_BODY_2},
       {"relaunchRequiredGeicToGeminiNotice3",
-       IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_GEMINI_BODY_3},
+       IDS_GLIC_RELAUNCH_REQUIRED_PROVIDER_SWITCH_GEIC_TO_GEMINI_BODY_3},
+      {"relaunchRequiredGeminiToGeicPriorUserNotice",
+       IDS_GLIC_RELAUNCH_REQUIRED_PROVIDER_SWITCH_GEMINI_TO_GEIC_BODY_3},
       {"relaunchRequiredGeicToOtherGeicNoticeHeader",
        IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_OTHER_GEIC_HEADER},
       {"relaunchRequiredGeicToOtherGeicNotice",
        IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_OTHER_GEIC_BODY},
+      {"relaunchRequiredGeicToOtherGeicNotice2",
+       IDS_GLIC_RELAUNCH_REQUIRED_GEIC_TO_OTHER_GEIC_BODY_2},
       {"relaunchRequiredNoticeActionButton",
        IDS_GLIC_RELAUNCH_REQUIRED_ACTION_BUTTON},
       {"providerSwitchNoticeGeminiToGeicHeader",
        IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEMINI_TO_GEIC_HEADER},
-      {"providerSwitchNoticeGeminiToGeic",
-       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEMINI_TO_GEIC_BODY},
+      {"providerSwitchNoticeGeminiToGeic1",
+       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEMINI_TO_GEIC_BODY_1},
+      {"providerSwitchNoticeGeminiToGeic2",
+       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEMINI_TO_GEIC_BODY_2},
       {"providerSwitchNoticeGeicToGeminiHeader",
        IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_GEMINI_HEADER},
-      {"providerSwitchNoticeGeicToGemini",
-       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_GEMINI_BODY},
+      {"providerSwitchNoticeGeicToGemini1",
+       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_GEMINI_BODY_1},
+      {"providerSwitchNoticeGeicToGemini2",
+       IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_GEMINI_BODY_2},
       {"providerSwitchNoticeGeicToOtherGeicHeader",
        IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_OTHER_GEIC_HEADER},
       {"providerSwitchNoticeGeicToOtherGeic",
        IDS_GLIC_PROVIDER_SWITCH_NOTICE_GEIC_TO_OTHER_GEIC_BODY},
       {"providerSwitchNoticeActionButton",
        IDS_GLIC_PROVIDER_SWITCH_NOTICE_ACTION_BUTTON},
+      {"assistantChoiceHeader",
+       IDS_GLIC_PROVIDER_SWITCH_CHOICE_GEIC_AVAILABLE_HEADER},
+      {"assistantChoice2",
+       IDS_GLIC_PROVIDER_SWITCH_CHOICE_GEIC_AVAILABLE_BODY_2},
+      {"assistantChoiceAcceptButton",
+       IDS_GLIC_PROVIDER_SWITCH_CHOICE_ACCEPT_BUTTON},
+      {"assistantChoiceDeclineButton",
+       IDS_GLIC_PROVIDER_SWITCH_CHOICE_DISMISS_BUTTON},
+      {"relaunchRequiredGeminiToGeicUserInitiatedHeader",
+       IDS_GLIC_RELAUNCH_REQUIRED_SWITCH_TO_GEIC_HEADER},
+      {"relaunchRequiredGeminiToGeicUserInitiated",
+       IDS_GLIC_RELAUNCH_REQUIRED_SWITCH_TO_GEIC_BODY},
+      {"relaunchRequiredGeicToGeminiUserInitiatedHeader",
+       IDS_GLIC_RELAUNCH_REQUIRED_KEEP_GEMINI_HEADER},
+      {"relaunchRequiredGeicToGeminiUserInitiated",
+       IDS_GLIC_RELAUNCH_REQUIRED_KEEP_GEMINI_BODY},
       {"getHelp", IDS_GLIC_GET_HELP},
   };
 
@@ -133,13 +165,34 @@ GlicOverlayUI::GlicOverlayUI(content::WebUI* web_ui)
                               IDR_GLIC_GLIC_OVERLAY_HTML);
   source->AddResourcePath("overlay", IDR_GLIC_GLIC_OVERLAY_HTML);
   source->AddResourcePath("overlay/", IDR_GLIC_GLIC_OVERLAY_HTML);
+  source->AddResourcePath("glic_logo.svg", GetResourceID(IDR_GLIC_LOGO));
   source->AddResourcePath("geic_spark.png",
                           GetResourceID(IDR_GEIC_BUTTON_ICON));
   source->AddLocalizedStrings(kStrings);
 
-  source->AddBoolean("isNoWebview", true);
+#if BUILDFLAG(IS_ANDROID)
+  const bool is_android_mobile =
+      GetGlicFormFactor(ui::GetDeviceFormFactor()) == mojom::FormFactor::kPhone;
+  source->AddBoolean("isAndroidMobile", is_android_mobile);
+#else
   source->AddBoolean("isAndroidMobile", false);
+#endif
   source->AddBoolean("showErrorAllowed", IsShowErrorAllowed(profile));
+  source->AddBoolean("usesGeicSignIn",
+                     GetGlicProviderSpec(profile).UsesGeicSignIn());
+
+  std::string geic_product_name;
+  base::TrimWhitespaceASCII(features::kGeicProductName.Get(), base::TRIM_ALL,
+                            &geic_product_name);
+  if (geic_product_name.empty()) {
+    geic_product_name = features::kGeicProductName.default_value;
+  }
+  source->AddString(
+      "geicSignInNoticeHeader",
+      l10n_util::GetStringFUTF16(IDS_GEIC_SIGN_IN_NOTICE_HEADER,
+                                 base::UTF8ToUTF16(geic_product_name)));
+
+  source->AddString("assistantChoice1", GetAssistantChoiceDescription());
 
   source->AddString("disabledByAdminNoticeWithLink",
                     l10n_util::GetStringFUTF16(

@@ -14,6 +14,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import static org.chromium.build.NullUtil.assertNonNull;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -24,8 +26,11 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.chrome.browser.profiles.OtrProfileId;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
-import org.chromium.content_public.browser.WebContents;
+
+import java.util.List;
 
 /** Unit tests for {@link AsyncTabParamsManagerImpl}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -136,7 +141,8 @@ public class AsyncTabParamsManagerImplUnitTest {
                         mRegularTab,
                         sourceSelector,
                         /* shouldReload= */ false,
-                        /* finalizeCallback= */ null);
+                        /* finalizeCallback= */ null,
+                        /* recreationToken= */ AsyncTabParams.NO_RECREATION_TOKEN);
 
         mManager.add(/* tabId= */ 1, params1);
         mManager.add(/* tabId= */ 1, params1);
@@ -147,37 +153,44 @@ public class AsyncTabParamsManagerImplUnitTest {
     }
 
     @Test
-    public void testCloseAllIncognitoTabs_IncognitoWebContents() {
-        AsyncTabParams incognitoWebContentsParams =
-                createMockAsyncTabParamsWithWebContents(/* isIncognito= */ true);
-        AsyncTabParams regularParams = mRegularParams;
+    public void testRemoveParamsForRecreation_removesOnlyMatchingToken() {
+        AsyncTabParams matching1 = mock(AsyncTabParams.class);
+        AsyncTabParams matching2 = mock(AsyncTabParams.class);
+        AsyncTabParams otherToken = mock(AsyncTabParams.class);
+        when(matching1.getRecreationToken()).thenReturn(42L);
+        when(matching2.getRecreationToken()).thenReturn(42L);
+        when(otherToken.getRecreationToken()).thenReturn(7L);
+        mManager.add(/* tabId= */ 1, matching1);
+        mManager.add(/* tabId= */ 2, otherToken);
+        mManager.add(/* tabId= */ 3, matching2);
+        mManager.add(/* tabId= */ 4, mRegularParams);
 
-        mManager.add(/* tabId= */ 1, incognitoWebContentsParams);
-        mManager.add(/* tabId= */ 2, regularParams);
+        List<AsyncTabParams> removed = mManager.removeParamsForRecreation(42L);
 
-        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExist());
-        IncognitoTabHostUtils.closeAllIncognitoTabs();
-
-        assertFalse(IncognitoTabHostUtils.doIncognitoTabsExist());
-        verify(incognitoWebContentsParams).destroy();
-        verify(regularParams, never()).destroy();
-
-        assertNull(mManager.remove(/* tabId= */ 1));
-        assertNotNull(mManager.remove(/* tabId= */ 2));
+        assertEquals(2, removed.size());
+        assertTrue(removed.contains(matching1));
+        assertTrue(removed.contains(matching2));
+        // The caller owns the removed params and destroys them.
+        verify(matching1, never()).destroy();
+        verify(matching2, never()).destroy();
+        verify(otherToken, never()).destroy();
+        verify(mRegularParams, never()).destroy();
+        assertFalse(mManager.hasParamsForTabId(/* tabId= */ 1));
+        assertTrue(mManager.hasParamsForTabId(/* tabId= */ 2));
+        assertFalse(mManager.hasParamsForTabId(/* tabId= */ 3));
+        assertTrue(mManager.hasParamsForTabId(/* tabId= */ 4));
     }
 
     @Test
-    public void testCloseAllIncognitoTabs_RegularWebContents() {
-        AsyncTabParams regularWebContentsParams =
-                createMockAsyncTabParamsWithWebContents(/* isIncognito= */ false);
+    public void testRemoveParamsForRecreation_noTokenIsNoOp() {
+        // mRegularParams reports NO_RECREATION_TOKEN, like every non-recreation params.
+        mManager.add(/* tabId= */ 1, mRegularParams);
 
-        mManager.add(/* tabId= */ 1, regularWebContentsParams);
+        assertTrue(
+                mManager.removeParamsForRecreation(AsyncTabParams.NO_RECREATION_TOKEN).isEmpty());
 
-        assertFalse(IncognitoTabHostUtils.doIncognitoTabsExist());
-        IncognitoTabHostUtils.closeAllIncognitoTabs();
-
-        verify(regularWebContentsParams, never()).destroy();
-        assertNotNull(mManager.remove(/* tabId= */ 1));
+        verify(mRegularParams, never()).destroy();
+        assertTrue(mManager.hasParamsForTabId(/* tabId= */ 1));
     }
 
     @Test
@@ -191,14 +204,10 @@ public class AsyncTabParamsManagerImplUnitTest {
         AsyncTabParams regularParams1 =
                 createMockAsyncTabParams(
                         /* isIncognitoBranded= */ false, /* isOffTheRecord= */ false);
-        AsyncTabParams incognitoWebContentsParams =
-                createMockAsyncTabParamsWithWebContents(/* isIncognito= */ true);
         AsyncTabParams incognitoParams3 =
                 createMockAsyncTabParams(
                         /* isIncognitoBranded= */ false, /* isOffTheRecord= */ true);
         AsyncTabParams nullTabParams = createMockAsyncTabParamsWithNullTab();
-        AsyncTabParams regularWebContentsParams =
-                createMockAsyncTabParamsWithWebContents(/* isIncognito= */ false);
         AsyncTabParams incognitoParams4 =
                 createMockAsyncTabParams(
                         /* isIncognitoBranded= */ true, /* isOffTheRecord= */ true);
@@ -209,12 +218,10 @@ public class AsyncTabParamsManagerImplUnitTest {
         mManager.add(/* tabId= */ 1, incognitoParams1);
         mManager.add(/* tabId= */ 2, incognitoParams2);
         mManager.add(/* tabId= */ 3, regularParams1);
-        mManager.add(/* tabId= */ 4, incognitoWebContentsParams);
-        mManager.add(/* tabId= */ 5, incognitoParams3);
-        mManager.add(/* tabId= */ 6, nullTabParams);
-        mManager.add(/* tabId= */ 7, regularWebContentsParams);
-        mManager.add(/* tabId= */ 8, incognitoParams4);
-        mManager.add(/* tabId= */ 9, regularParams2);
+        mManager.add(/* tabId= */ 4, incognitoParams3);
+        mManager.add(/* tabId= */ 5, nullTabParams);
+        mManager.add(/* tabId= */ 6, incognitoParams4);
+        mManager.add(/* tabId= */ 7, regularParams2);
 
         assertTrue(IncognitoTabHostUtils.doIncognitoTabsExist());
         IncognitoTabHostUtils.closeAllIncognitoTabs();
@@ -222,23 +229,19 @@ public class AsyncTabParamsManagerImplUnitTest {
         assertFalse(IncognitoTabHostUtils.doIncognitoTabsExist());
         verify(incognitoParams1).destroy();
         verify(incognitoParams2).destroy();
-        verify(incognitoWebContentsParams).destroy();
         verify(incognitoParams3).destroy();
         verify(incognitoParams4).destroy();
         verify(regularParams1, never()).destroy();
         verify(nullTabParams, never()).destroy();
-        verify(regularWebContentsParams, never()).destroy();
         verify(regularParams2, never()).destroy();
 
         assertNull(mManager.remove(/* tabId= */ 1));
         assertNull(mManager.remove(/* tabId= */ 2));
         assertNotNull(mManager.remove(/* tabId= */ 3));
         assertNull(mManager.remove(/* tabId= */ 4));
-        assertNull(mManager.remove(/* tabId= */ 5));
-        assertNotNull(mManager.remove(/* tabId= */ 6));
+        assertNotNull(mManager.remove(/* tabId= */ 5));
+        assertNull(mManager.remove(/* tabId= */ 6));
         assertNotNull(mManager.remove(/* tabId= */ 7));
-        assertNull(mManager.remove(/* tabId= */ 8));
-        assertNotNull(mManager.remove(/* tabId= */ 9));
     }
 
     @Test
@@ -249,8 +252,6 @@ public class AsyncTabParamsManagerImplUnitTest {
         AsyncTabParams regularParams1 =
                 createMockAsyncTabParams(
                         /* isIncognitoBranded= */ false, /* isOffTheRecord= */ false);
-        AsyncTabParams incognitoWebContentsParams =
-                createMockAsyncTabParamsWithWebContents(/* isIncognito= */ true);
         AsyncTabParams regularParams2 =
                 createMockAsyncTabParams(
                         /* isIncognitoBranded= */ false, /* isOffTheRecord= */ false);
@@ -260,29 +261,120 @@ public class AsyncTabParamsManagerImplUnitTest {
 
         mManager.add(/* tabId= */ 10, incognitoParams1);
         mManager.add(/* tabId= */ 20, regularParams1);
-        mManager.add(/* tabId= */ 30, incognitoWebContentsParams);
         mManager.add(/* tabId= */ 40, regularParams2);
         mManager.add(/* tabId= */ 50, incognitoParams3);
 
-        // Remove elements prior to closeAllIncognitoTabs to leave deleted markers in SparseArray.
+        // Remove an element prior to closeAllIncognitoTabs to leave a deleted marker in
+        // SparseArray.
         assertEquals(/* expected= */ regularParams1, mManager.remove(/* tabId= */ 20));
-        assertEquals(/* expected= */ incognitoWebContentsParams, mManager.remove(/* tabId= */ 30));
 
         assertTrue(IncognitoTabHostUtils.doIncognitoTabsExist());
         IncognitoTabHostUtils.closeAllIncognitoTabs();
 
         assertFalse(IncognitoTabHostUtils.doIncognitoTabsExist());
         verify(incognitoParams1).destroy();
-        verify(incognitoWebContentsParams, never()).destroy();
         verify(incognitoParams3).destroy();
         verify(regularParams1, never()).destroy();
         verify(regularParams2, never()).destroy();
 
         assertNull(mManager.remove(/* tabId= */ 10));
         assertNull(mManager.remove(/* tabId= */ 20));
-        assertNull(mManager.remove(/* tabId= */ 30));
         assertNotNull(mManager.remove(/* tabId= */ 40));
         assertNull(mManager.remove(/* tabId= */ 50));
+    }
+
+    @Test
+    public void testMultiProfileIncognitoTabScoping() {
+        Profile profileAOtr = mock(Profile.class);
+        when(profileAOtr.isOffTheRecord()).thenReturn(true);
+        Profile profileANonPrimaryOtr = mock(Profile.class);
+        when(profileANonPrimaryOtr.isOffTheRecord()).thenReturn(true);
+        Profile profileBOtr = mock(Profile.class);
+        when(profileBOtr.isOffTheRecord()).thenReturn(true);
+        Profile otherOtr = mock(Profile.class);
+        when(otherOtr.isOffTheRecord()).thenReturn(true);
+
+        AsyncTabParams profileAOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileAOtr);
+        AsyncTabParams profileBOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileBOtr);
+        AsyncTabParams profileANonPrimaryOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileANonPrimaryOtr);
+
+        mManager.add(/* tabId= */ 1, profileAOtrTabParams);
+        mManager.add(/* tabId= */ 2, mRegularParams);
+        mManager.add(/* tabId= */ 4, profileBOtrTabParams);
+        mManager.add(/* tabId= */ 5, profileANonPrimaryOtrTabParams);
+
+        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileAOtr));
+        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileANonPrimaryOtr));
+        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileBOtr));
+        assertFalse(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(otherOtr));
+        assertFalse(IncognitoTabHostUtils.isIncognitoTabModelActive(profileAOtr));
+
+        mManager.remove(/* tabId= */ 1);
+        assertFalse(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileAOtr));
+        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileANonPrimaryOtr));
+        assertTrue(IncognitoTabHostUtils.doIncognitoTabsExistForProfile(profileBOtr));
+    }
+
+    @Test
+    public void testCloseAllIncognitoTabsForProfile_scopingAndSiblingOtrPreservation() {
+        Profile profileARegular = mock(Profile.class);
+        Profile profileAOtr = mock(Profile.class);
+        when(profileAOtr.isOffTheRecord()).thenReturn(true);
+        when(profileAOtr.getOtrProfileId()).thenReturn(OtrProfileId.getPrimaryOtrProfileId());
+        when(profileAOtr.getOriginalProfile()).thenReturn(profileARegular);
+
+        Profile profileANonPrimaryOtr = mock(Profile.class);
+        when(profileANonPrimaryOtr.isOffTheRecord()).thenReturn(true);
+        when(profileANonPrimaryOtr.getOtrProfileId()).thenReturn(new OtrProfileId("cct::unique_1"));
+        when(profileANonPrimaryOtr.getOriginalProfile()).thenReturn(profileARegular);
+
+        Profile profileBRegular = mock(Profile.class);
+        Profile profileBOtr = mock(Profile.class);
+        when(profileBOtr.isOffTheRecord()).thenReturn(true);
+        when(profileBOtr.getOtrProfileId()).thenReturn(OtrProfileId.getPrimaryOtrProfileId());
+        when(profileBOtr.getOriginalProfile()).thenReturn(profileBRegular);
+
+        AsyncTabParams profileAOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileAOtr);
+        AsyncTabParams profileARegularTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ false, profileARegular);
+        AsyncTabParams profileBOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileBOtr);
+        AsyncTabParams profileANonPrimaryOtrTabParams =
+                createMockAsyncTabParamsForProfile(/* isIncognito= */ true, profileANonPrimaryOtr);
+
+        mManager.add(/* tabId= */ 1, profileAOtrTabParams);
+        mManager.add(/* tabId= */ 2, profileARegularTabParams);
+        mManager.add(/* tabId= */ 4, profileBOtrTabParams);
+        mManager.add(/* tabId= */ 5, profileANonPrimaryOtrTabParams);
+
+        // Closing primary OTR closes only primary OTR entries for Profile A, preserving sibling
+        // non-primary OTR entries under Profile A, Profile B, and regular entries.
+        IncognitoTabHostUtils.closeAllIncognitoTabsForProfile(profileAOtr);
+
+        verify(profileAOtrTabParams).destroy();
+        verify(profileANonPrimaryOtrTabParams, never()).destroy();
+        verify(profileARegularTabParams, never()).destroy();
+        verify(profileBOtrTabParams, never()).destroy();
+
+        // Closing the regular profile closes remaining OTR entries under Profile A only.
+        IncognitoTabHostUtils.closeAllIncognitoTabsOnInitForProfile(profileARegular);
+
+        verify(profileANonPrimaryOtrTabParams).destroy();
+        verify(profileARegularTabParams, never()).destroy();
+        verify(profileBOtrTabParams, never()).destroy();
+    }
+
+    private AsyncTabParams createMockAsyncTabParamsForProfile(
+            boolean isIncognito, Profile profile) {
+        AsyncTabParams params =
+                createMockAsyncTabParams(
+                        /* isIncognitoBranded= */ isIncognito, /* isOffTheRecord= */ isIncognito);
+        when(assertNonNull(params.getTabToReparent()).getProfile()).thenReturn(profile);
+        return params;
     }
 
     private AsyncTabParams createMockAsyncTabParams(
@@ -295,19 +387,9 @@ public class AsyncTabParamsManagerImplUnitTest {
         return params;
     }
 
-    private AsyncTabParams createMockAsyncTabParamsWithWebContents(boolean isIncognito) {
-        AsyncTabParams params = mock(AsyncTabParams.class);
-        WebContents webContents = mock(WebContents.class);
-        when(params.getTabToReparent()).thenReturn(null);
-        when(params.getWebContents()).thenReturn(webContents);
-        when(webContents.isIncognito()).thenReturn(isIncognito);
-        return params;
-    }
-
     private AsyncTabParams createMockAsyncTabParamsWithNullTab() {
         AsyncTabParams params = mock(AsyncTabParams.class);
         when(params.getTabToReparent()).thenReturn(null);
-        when(params.getWebContents()).thenReturn(null);
         return params;
     }
 }

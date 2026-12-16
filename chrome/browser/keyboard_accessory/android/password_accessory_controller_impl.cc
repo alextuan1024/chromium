@@ -67,6 +67,7 @@
 #include "components/url_formatter/elide_url.h"
 #include "components/webauthn/android/webauthn_cred_man_delegate.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/l10n/l10n_util.h"
 
@@ -198,6 +199,9 @@ base::span<const UiCredential>::iterator GetUiCredentialForSelection(
 }  // namespace
 
 PasswordAccessoryControllerImpl::~PasswordAccessoryControllerImpl() {
+  // Invalidate weak pointers before canceling because `Cancel()` may
+  // synchronously invoke the authentication callback.
+  weak_ptr_factory_.InvalidateWeakPtrs();
   if (authenticator_) {
     authenticator_->Cancel();
   }
@@ -411,7 +415,11 @@ void PasswordAccessoryControllerImpl::OnOptionSelected(
                 WebAuthnCredentialsDelegate* credentials_delegate =
                     password_client_->GetWebAuthnCredentialsDelegateForDriver(
                         driver)) {
-          CHECK(credentials_delegate->IsSecurityKeyOrHybridFlowAvailable());
+          // The option was built for the frame focused at that time. The frame
+          // that is focused now may not offer the flow.
+          if (!credentials_delegate->IsSecurityKeyOrHybridFlowAvailable()) {
+            return;
+          }
           credentials_delegate->LaunchSecurityKeyOrHybridFlow();
         }
       }
@@ -431,7 +439,6 @@ void PasswordAccessoryControllerImpl::OnOptionSelected(
     case autofill::AccessoryAction::MANAGE_LOYALTY_CARDS:
     case autofill::AccessoryAction::AUTOFILL_SUGGESTION_FROM_ACCESSORY_SHEET:
     case autofill::AccessoryAction::DISMISS:
-    case autofill::AccessoryAction::SHOW_AT_MEMORY_BOTTOMSHEET:
     case autofill::AccessoryAction::COUNT:
       NOTREACHED() << "Unhandled selected action: "
                    << std::to_underlying(selected_action);
@@ -581,9 +588,10 @@ PasswordAccessoryControllerImpl::CreateManagePasswordsFooter() const {
   }
 
   if (all_passwords_helper_.available_credentials().has_value() &&
-      IsSecureSite() &&
-      GetFocusedFrameOrigin().GetURL().SchemeIsCryptographic() &&
-      all_passwords_helper_.available_credentials().value() > 0) {
+      all_passwords_helper_.available_credentials().value() > 0 &&
+      AllPasswordsBottomSheetController::CanFillTargetFrame(
+          driver_supplier_.Run(&GetWebContents()), *password_client_,
+          GetFocusedFrameOrigin(), IsSecureSite())) {
     footer_commands_to_add.emplace_back(
         l10n_util::GetStringUTF16(
             IDS_PASSWORD_MANAGER_ACCESSORY_SELECT_PASSWORD),
@@ -708,26 +716,31 @@ void PasswordAccessoryControllerImpl::ShowAllPasswords() {
   if (all_passords_bottom_sheet_controller_ || !last_focus_info_) {
     return;
   }
-
-  // AllPasswordsBottomSheetController assumes that the focused frame has a live
-  // RenderFrame so that it can use the password manager driver.
+  // Avoid opening the sheet UI when the tab is hidden or backgrounded.
+  if (GetWebContents().GetVisibility() != content::Visibility::VISIBLE) {
+    return;
+  }
+  // `AllPasswordsBottomSheetController` `CHECK`s that the focused frame is live
+  // and has a `ContentPasswordManagerDriver`, which is absent in PDF processes.
   // TODO(crbug.com/40815830): Investigate if focused frame really needs
   // to return RenderFrameHosts with non-live RenderFrames.
-  if (!GetWebContents().GetFocusedFrame()->IsRenderFrameLive()) {
+  content::RenderFrameHost* focused_frame = GetWebContents().GetFocusedFrame();
+  if (!focused_frame || !focused_frame->IsRenderFrameLive()) {
+    return;
+  }
+  if (!AllPasswordsBottomSheetController::CanFillTargetFrame(
+          driver_supplier_.Run(&GetWebContents()), *password_client_,
+          last_focus_info_->origin, IsSecureSite())) {
     return;
   }
 
-  // We can use |base::Unretained| safely because at the time of calling
-  // |AllPasswordsSheetDismissed| we are sure that this controller is alive as
-  // it owns |AllPasswordsBottomSheetController| from which the method is
-  // called.
   all_passords_bottom_sheet_controller_ =
       std::make_unique<AllPasswordsBottomSheetController>(
           &GetWebContents(), password_client_->GetProfilePasswordStore(),
           password_client_->GetAccountPasswordStore(),
           base::BindOnce(
               &PasswordAccessoryControllerImpl::AllPasswordsSheetDismissed,
-              base::Unretained(this)),
+              weak_ptr_factory_.GetWeakPtr()),
           last_focus_info_->focused_field_type);
 
   all_passords_bottom_sheet_controller_->Show();
@@ -906,12 +919,10 @@ void PasswordAccessoryControllerImpl::ReauthenticateAndFill(
   }
 
   CHECK(authenticator_);
-  // |this| cancels the authentication when it is destroyed if one is ongoing,
-  // which resets the callback, so it's safe to use base::Unretained(this) here.
   authenticator_->AuthenticateWithMessage(
-      u"",
-      base::BindOnce(&PasswordAccessoryControllerImpl::OnReauthCompleted,
-                     base::Unretained(this), selection, origin_to_fill_on));
+      u"", base::BindOnce(&PasswordAccessoryControllerImpl::OnReauthCompleted,
+                          weak_ptr_factory_.GetWeakPtr(), selection,
+                          origin_to_fill_on));
 }
 
 bool PasswordAccessoryControllerImpl::IsSecureSite() const {
@@ -919,7 +930,7 @@ bool PasswordAccessoryControllerImpl::IsSecureSite() const {
     return security_level_for_testing_ == security_state::SECURE;
   }
 
-  return chrome_security_state::GetSecurityLevel(&GetWebContents()) ==
+  return chrome_security_state::GetCommittedSecurityLevel(&GetWebContents()) ==
          security_state::SECURE;
 }
 

@@ -8,8 +8,10 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/test/scoped_feature_list.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_edit_model.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
@@ -22,6 +24,10 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/views/test/views_test_base.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "ui/views/widget/widget.h"
+#endif  // BUILDFLAG(IS_LINUX)
 
 namespace {
 
@@ -47,7 +53,7 @@ class RecordingPopupHost : public OmniboxPopupHost {
   }
   void RequestFocus() override { calls_->push_back("RequestFocus"); }
   bool IsShown() const override { return shown_; }
-  bool IsBrowserOrPopupActive() override { return true; }
+  bool IsBrowserOrPopupActive() override { return active_; }
   OmniboxPopupWebUIBaseContent* GetWebUIContent() override { return nullptr; }
   void OnOmniboxFocused() override {}
   void SetPermissionPromptShowing(bool showing) override {}
@@ -70,11 +76,13 @@ class RecordingPopupHost : public OmniboxPopupHost {
 
   void set_shown(bool shown) { shown_ = shown; }
   void set_defer_reshow(bool defer_reshow) { defer_reshow_ = defer_reshow; }
+  void set_active(bool active) { active_ = active; }
 
  private:
   raw_ptr<std::vector<std::string>> calls_;
   bool shown_ = false;
   bool defer_reshow_ = false;
+  bool active_ = true;
 };
 
 // Reports a connected WebUI page handler, which `ReshowPopup()` requires.
@@ -178,14 +186,16 @@ TEST_F(OmniboxPopupViewFullWebUITest, BlurOmniboxBlursInOrderAndCloses) {
             OmniboxPopupState::kFull);
 
   bool moved_focus = false;
-  OmniboxPopupViewFullWebUI::BlurOmnibox(*controller_, [&] {
-    // Unedited text is reverted and the WebUI is told before the host moves
-    // focus, and the edit model is blurred after.
-    EXPECT_FALSE(edit_model->user_input_in_progress());
-    EXPECT_FALSE(popup_view_->is_focused());
-    EXPECT_TRUE(edit_model->has_focus());
-    moved_focus = true;
-  });
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/true,
+      /*should_keep_popup_open=*/false, [&] {
+        // Unedited text is reverted and the WebUI is told before the host
+        // moves focus, and the edit model is blurred after.
+        EXPECT_FALSE(edit_model->user_input_in_progress());
+        EXPECT_FALSE(popup_view_->is_focused());
+        EXPECT_TRUE(edit_model->has_focus());
+        moved_focus = true;
+      });
 
   EXPECT_TRUE(moved_focus);
   EXPECT_FALSE(edit_model->has_focus());
@@ -199,11 +209,33 @@ TEST_F(OmniboxPopupViewFullWebUITest, BlurOmniboxKeepsPopupOpenForDraft) {
                        /*show_full_url=*/false);
   controller_->edit_model()->SetUserText(u"draft");
 
-  OmniboxPopupViewFullWebUI::BlurOmnibox(*controller_, [] {});
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/true,
+      /*should_keep_popup_open=*/false, [] {});
 
   EXPECT_FALSE(controller_->edit_model()->has_focus());
   EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
             OmniboxPopupState::kFull);
+}
+
+// A host can keep the popup open, unfocused, without a draft. Without that,
+// the same blur closes it: see `BlurOmniboxBlursInOrderAndCloses`.
+TEST_F(OmniboxPopupViewFullWebUITest, BlurOmniboxKeepsPopupOpenWhenAsked) {
+  CreatePopupView();
+  popup_view_->OnFocus(/*query_zps=*/false, /*select_all=*/false,
+                       /*show_full_url=*/false);
+  OmniboxEditModel* edit_model = controller_->edit_model();
+  ASSERT_TRUE(edit_model->has_focus());
+  ASSERT_FALSE(edit_model->HasDraft());
+  ASSERT_EQ(popup_state(), OmniboxPopupState::kFull);
+
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/false,
+      /*should_keep_popup_open=*/true, [] {});
+
+  EXPECT_FALSE(edit_model->has_focus());
+  EXPECT_FALSE(popup_view_->is_focused());
+  EXPECT_EQ(popup_state(), OmniboxPopupState::kFull);
 }
 
 TEST_F(OmniboxPopupViewFullWebUITest,
@@ -221,7 +253,9 @@ TEST_F(OmniboxPopupViewFullWebUITest,
                                  KeywordState::kNone, std::u16string(), {});
   ASSERT_TRUE(edit_model->has_temporary_text());
 
-  OmniboxPopupViewFullWebUI::BlurOmnibox(*controller_, [] {});
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/true,
+      /*should_keep_popup_open=*/false, [] {});
 
   EXPECT_FALSE(edit_model->has_temporary_text());
   EXPECT_TRUE(edit_model->user_input_in_progress());
@@ -232,6 +266,55 @@ TEST_F(OmniboxPopupViewFullWebUITest,
 }
 
 TEST_F(OmniboxPopupViewFullWebUITest,
+       BlurOmniboxAcceptsInlineAutocompletionWhenInputInProgress) {
+  TestOmniboxView view(controller_.get());
+  controller_->edit_model()->set_view(&view);
+  CreatePopupView();
+  popup_view_->OnFocus(/*query_zps=*/false, /*select_all=*/false,
+                       /*show_full_url=*/false);
+  OmniboxEditModel* edit_model = controller_->edit_model();
+  edit_model->SetUserText(u"exa");
+  edit_model->OnPopupDataChanged(std::u16string(), /*is_temporary_text=*/false,
+                                 u"mple.com", std::u16string(),
+                                 std::u16string(), KeywordState::kNone,
+                                 std::u16string(), {});
+  ASSERT_EQ(edit_model->user_text(), u"exa");
+
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/true,
+      /*should_keep_popup_open=*/false, [] {});
+
+  EXPECT_TRUE(edit_model->user_input_in_progress());
+  EXPECT_EQ(edit_model->user_text(), u"example.com");
+  EXPECT_EQ(view.GetText(), u"example.com");
+  EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
+            OmniboxPopupState::kFull);
+  edit_model->set_view(nullptr);
+}
+
+// Like `OmniboxViewViews::OnBlur()`, deactivating the window doesn't revert
+// unedited text, so that switching to another window and back doesn't change
+// the omnibox.
+TEST_F(OmniboxPopupViewFullWebUITest,
+       BlurOmniboxDoesNotRevertUneditedTextWhenWindowInactive) {
+  CreatePopupView();
+  popup_view_->OnFocus(/*query_zps=*/false, /*select_all=*/false,
+                       /*show_full_url=*/false);
+  OmniboxEditModel* edit_model = controller_->edit_model();
+  // The edited text equals the permanent text, which a blur within the window
+  // reverts (see `BlurOmniboxBlursInOrderAndCloses`).
+  edit_model->SetUserText(u"");
+  ASSERT_TRUE(edit_model->user_input_in_progress());
+
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/false,
+      /*should_keep_popup_open=*/false, [] {});
+
+  EXPECT_TRUE(edit_model->user_input_in_progress());
+  EXPECT_FALSE(edit_model->has_focus());
+}
+
+TEST_F(OmniboxPopupViewFullWebUITest,
        BlurOmniboxWithoutPopupViewStillBlursAndCloses) {
   CreatePopupView();
   popup_view_->OnFocus(/*query_zps=*/false, /*select_all=*/false,
@@ -239,7 +322,9 @@ TEST_F(OmniboxPopupViewFullWebUITest,
   popup_host_ = nullptr;
   popup_view_.reset();
 
-  OmniboxPopupViewFullWebUI::BlurOmnibox(*controller_, [] {});
+  OmniboxPopupViewFullWebUI::BlurOmnibox(
+      *controller_, /*is_window_active=*/true,
+      /*should_keep_popup_open=*/false, [] {});
 
   EXPECT_FALSE(controller_->edit_model()->has_focus());
   EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
@@ -283,6 +368,56 @@ TEST_F(OmniboxPopupViewFullWebUITest, ReshowPopupWithoutDraftDoesNotAskHost) {
   EXPECT_THAT(calls_, IsEmpty());
 }
 
+#if BUILDFLAG(IS_LINUX)
+TEST_F(OmniboxPopupViewFullWebUITest,
+       ShouldDeferBlurForBrowserPaintAsActiveChecksStateAndTreeActivation) {
+  CreatePopupView();
+  std::unique_ptr<views::Widget> browser_widget =
+      CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  browser_widget->ShowInactive();
+  auto paint_as_active_lock = browser_widget->LockPaintAsActive();
+  ASSERT_TRUE(browser_widget->ShouldPaintAsActive());
+  ASSERT_FALSE(browser_widget->IsTreeActive());
+  const auto should_defer = [&](const views::Widget* widget) {
+    return OmniboxPopupViewFullWebUI::ShouldDeferBlurForBrowserPaintAsActive(
+        *controller_, widget);
+  };
+
+  // Requires the omnibox to be focused with the full popup open.
+  EXPECT_FALSE(should_defer(browser_widget.get()));
+  popup_view_->OnFocus(/*query_zps=*/false, /*select_all=*/false,
+                       /*show_full_url=*/false);
+  EXPECT_TRUE(should_defer(browser_widget.get()));
+  EXPECT_FALSE(should_defer(/*widget=*/nullptr));
+
+  // Requires the browser window to paint as active.
+  paint_as_active_lock.reset();
+  EXPECT_FALSE(should_defer(browser_widget.get()));
+  paint_as_active_lock = browser_widget->LockPaintAsActive();
+  EXPECT_TRUE(should_defer(browser_widget.get()));
+
+  // Requires no widget in the browser window's tree to be active, such as a
+  // bubble...
+  views::Widget::InitParams owned_params =
+      CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                   views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+  owned_params.parent = browser_widget->GetNativeView();
+  std::unique_ptr<views::Widget> owned_widget =
+      CreateTestWidget(std::move(owned_params));
+  owned_widget->Show();
+  owned_widget->Activate();
+  ASSERT_TRUE(owned_widget->IsActive());
+  ASSERT_FALSE(browser_widget->IsActive());
+  EXPECT_FALSE(should_defer(browser_widget.get()));
+
+  // ...or the browser window itself.
+  owned_widget.reset();
+  browser_widget->Activate();
+  ASSERT_TRUE(browser_widget->IsActive());
+  EXPECT_FALSE(should_defer(browser_widget.get()));
+}
+#endif  // BUILDFLAG(IS_LINUX)
+
 // Uses a test WebContents for `OnTabChanged()`.
 class OmniboxPopupViewFullWebUITabTest
     : public ChromeRenderViewHostTestHarness {
@@ -305,9 +440,8 @@ class OmniboxPopupViewFullWebUITabTest
   std::unique_ptr<OmniboxPopupViewFullWebUI> popup_view_;
 };
 
-// The reset hook runs only on a tab switch that shows the popup, which needs a
-// connected WebUI page handler; see `OmniboxPopupPresenterBaseTest` for the
-// presenter's implementation.
+// The reset hook runs only on a tab switch that shows the popup; see
+// `OmniboxPopupPresenterBaseTest` for the presenter's implementation.
 TEST_F(OmniboxPopupViewFullWebUITabTest,
        OnTabChangedDoesNotResetContentHeightWhenNotShowing) {
   popup_view_ = std::make_unique<OmniboxPopupViewFullWebUI>(
@@ -316,7 +450,78 @@ TEST_F(OmniboxPopupViewFullWebUITabTest,
 
   popup_view_->OnTabChanged(web_contents());
 
-  // The tab has no saved state and the WebUI isn't ready, so the popup hides.
+  // The tab has no saved state and does not focus the location bar by default,
+  // so the popup hides.
+  EXPECT_THAT(calls_, ElementsAre("Hide"));
+}
+
+// Without an `on_ready_callback` (e.g. `WebUILocationBar`, which has no
+// editable native omnibox fallback), switching back to a tab with a focused
+// omnibox must open the popup even before the WebUI page handler connects.
+TEST_F(OmniboxPopupViewFullWebUITabTest,
+       OnTabChangedOpensPopupBeforeHandlerReadyWithoutReadyCallback) {
+  popup_view_ = std::make_unique<OmniboxPopupViewFullWebUI>(
+      /*omnibox_view=*/nullptr, controller_.get(), /*location_bar=*/nullptr,
+      std::make_unique<RecordingPopupHost>(&calls_));
+  ASSERT_FALSE(popup_view_->IsPopupHandlerReady());
+
+  controller_->edit_model()->OnSetFocus(/*control_down=*/false);
+  popup_view_->SaveStateToTab(web_contents());
+  controller_->edit_model()->OnKillFocus();
+  calls_.clear();
+
+  popup_view_->OnTabChanged(web_contents());
+
+  EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
+            OmniboxPopupState::kFull);
+  EXPECT_TRUE(controller_->edit_model()->has_focus());
+  EXPECT_THAT(calls_, ElementsAre("ResetContentHeightForTabSwitch", "Show",
+                                  "RequestFocus"));
+}
+
+// With an `on_ready_callback` (e.g. `LocationBarView`), switching to a tab
+// before the WebUI page handler connects keeps the popup closed until the
+// callback hands off from the native omnibox.
+TEST_F(OmniboxPopupViewFullWebUITabTest,
+       OnTabChangedDefersPopupBeforeHandlerReadyWithReadyCallback) {
+  popup_view_ = std::make_unique<OmniboxPopupViewFullWebUI>(
+      /*omnibox_view=*/nullptr, controller_.get(), /*location_bar=*/nullptr,
+      std::make_unique<RecordingPopupHost>(&calls_), base::DoNothing());
+  ASSERT_FALSE(popup_view_->IsPopupHandlerReady());
+
+  controller_->edit_model()->OnSetFocus(/*control_down=*/false);
+  popup_view_->SaveStateToTab(web_contents());
+  controller_->edit_model()->OnKillFocus();
+  calls_.clear();
+
+  popup_view_->OnTabChanged(web_contents());
+
+  EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
+            OmniboxPopupState::kNone);
+  EXPECT_TRUE(controller_->edit_model()->has_focus());
+  EXPECT_THAT(calls_, ElementsAre("Hide"));
+}
+
+// Without an `on_ready_callback`, a tab change in an inactive window (e.g. one
+// not shown yet at startup, or minimized) keeps the popup closed until the
+// handler connects.
+TEST_F(OmniboxPopupViewFullWebUITabTest,
+       OnTabChangedDefersPopupBeforeHandlerReadyInInactiveWindow) {
+  auto popup_host = std::make_unique<RecordingPopupHost>(&calls_);
+  popup_host->set_active(false);
+  popup_view_ = std::make_unique<OmniboxPopupViewFullWebUI>(
+      /*omnibox_view=*/nullptr, controller_.get(), /*location_bar=*/nullptr,
+      std::move(popup_host));
+
+  controller_->edit_model()->OnSetFocus(/*control_down=*/false);
+  popup_view_->SaveStateToTab(web_contents());
+  controller_->edit_model()->OnKillFocus();
+  calls_.clear();
+
+  popup_view_->OnTabChanged(web_contents());
+
+  EXPECT_EQ(controller_->popup_state_manager()->popup_state(),
+            OmniboxPopupState::kNone);
   EXPECT_THAT(calls_, ElementsAre("Hide"));
 }
 

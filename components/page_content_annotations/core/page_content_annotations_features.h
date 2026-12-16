@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "base/component_export.h"
+#include "base/feature.h"
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/time/time.h"
@@ -50,6 +51,13 @@ COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
 extern const base::FeatureParam<bool>
     kAnnotatedPageContentExcludeAdRelatedParam;
 
+// When enabled, serializes and gzip-compresses the in-memory cached
+// `AnnotatedPageContent` held by `AnnotatedPageContentRequest` on the thread
+// pool, inflating and re-parsing it on demand. Distinct from the persistent
+// SQLite `PageContentCache`.
+COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
+BASE_DECLARE_FEATURE(kPageContentExtractionCompressCache);
+
 // Enables the PageContentCache to store AnnotatedPageContent.
 COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
 BASE_DECLARE_FEATURE(kPageContentCache);
@@ -69,6 +77,17 @@ extern const base::FeatureParam<bool> kPageContentCacheEnableScreenshot;
 // Whether to consider user engagement when enabling page content cache.
 COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
 extern const base::FeatureParam<bool> kPageContentCacheUseUserEngagement;
+
+// Caps `PageContentStore`'s SQLite in-memory page cache instead of using
+// SQLite's default ~2 MB.
+COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
+BASE_DECLARE_FEATURE(kPageContentStoreLimitSqliteCacheSize);
+
+// Maximum number of 4 KiB pages kept in `PageContentStore`'s SQLite page cache
+// when `kPageContentStoreLimitSqliteCacheSize` is enabled. 0 uses SQLite's
+// default cache size.
+COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
+extern const base::FeatureParam<int> kPageContentStoreSqliteCacheSizePages;
 
 // Enables the shared component for monitoring page stability to determine when
 // a page has settled enough for observations to take place.
@@ -145,6 +164,12 @@ BASE_DECLARE_FEATURE(
 
 COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
 BASE_DECLARE_FEATURE(kOnDeviceCategoryClassifier);
+
+// Enables registering the on-device travel category classifier optimization
+// target with the optimization guide model provider when
+// `OnDeviceCategoryClassifier` is instantiated.
+COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)
+BASE_DECLARE_FEATURE(kOnDeviceTravelClassifier);
 
 // Returns whether page content annotations should be enabled.
 COMPONENT_EXPORT(PAGE_CONTENT_ANNOTATIONS_FEATURES)

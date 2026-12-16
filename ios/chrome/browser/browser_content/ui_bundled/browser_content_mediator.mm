@@ -5,6 +5,7 @@
 #import "ios/chrome/browser/browser_content/ui_bundled/browser_content_mediator.h"
 
 #import "base/check_op.h"
+#import "base/memory/raw_ptr.h"
 #import "base/scoped_observation.h"
 #import "ios/chrome/browser/browser_content/ui_bundled/browser_content_consumer.h"
 #import "ios/chrome/browser/browser_content/ui_bundled/browser_content_view_controller.h"
@@ -16,12 +17,12 @@
 #import "ios/chrome/browser/overlays/model/public/web_content_area/http_auth_overlay.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/web/public/web_state.h"
-#import "url/gurl.h"
+#import "url/origin.h"
 
 namespace {
-// Checks whether an HTTP authentication dialog is being shown by
-// `overlay_presenter` for a page whose host does not match `web_state_list`'s
-// active WebState's last committed URL.
+// Checks whether an HTTP authentication dialog is being shown for a page whose
+// origin does not match `web_state_list`'s active WebState's last committed
+// URL (including when either URL has an opaque or invalid origin).
 bool IsActiveOverlayRequestForNonCommittedHttpAuthentication(
     WebStateList* web_state_list) {
   DCHECK(web_state_list);
@@ -44,7 +45,8 @@ bool IsActiveOverlayRequestForNonCommittedHttpAuthentication(
     return false;
   }
 
-  return config->url().GetHost() != web_state->GetLastCommittedURL().GetHost();
+  return !url::IsSameOriginWith(config->url(),
+                                web_state->GetLastCommittedURL());
 }
 }  // namespace
 
@@ -57,13 +59,15 @@ bool IsActiveOverlayRequestForNonCommittedHttpAuthentication(
 }
 // The Browser's WebStateList.
 @property(nonatomic, readonly) WebStateList* webStateList;
-// Whether an HTTP authentication dialog is displayed for a page whose host does
-// not match the active WebState's last committed URL.
+// Whether an HTTP authentication dialog is displayed for a page whose origin
+// does not match the active WebState's last committed URL.
 @property(nonatomic, readonly, getter=isShowingAuthDialogForNonCommittedURL)
     BOOL showingAuthDialogForNonCommittedURL;
 @end
 
-@implementation BrowserContentMediator
+@implementation BrowserContentMediator {
+  raw_ptr<WebStateList> _webStateList;
+}
 
 - (instancetype)initWithWebStateList:(WebStateList*)webStateList
       webContentAreaOverlayPresenter:(OverlayPresenter*)overlayPresenter {
@@ -88,7 +92,17 @@ bool IsActiveOverlayRequestForNonCommittedHttpAuthentication(
   return self;
 }
 
+- (void)disconnect {
+  _scopedOverlayPresenterObservation.reset();
+  _overlayPresenterObserver.reset();
+  _webStateList = nullptr;
+}
+
 #pragma mark - Accessors
+
+- (WebStateList*)webStateList {
+  return _webStateList.get();
+}
 
 - (void)setConsumer:(id<BrowserContentConsumer>)consumer {
   if (_consumer == consumer) {
@@ -124,8 +138,7 @@ bool IsActiveOverlayRequestForNonCommittedHttpAuthentication(
 }
 
 - (void)overlayPresenterDestroyed:(OverlayPresenter*)presenter {
-  _scopedOverlayPresenterObservation = nullptr;
-  _overlayPresenterObserver = nullptr;
+  [self disconnect];
 }
 
 #pragma mark - Private

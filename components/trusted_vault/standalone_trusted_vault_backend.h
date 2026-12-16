@@ -34,6 +34,7 @@ class AccountsInCookieJarInfo;
 namespace trusted_vault {
 
 class EnrollmentHandler;
+struct TrustedVaultKeyAndVersion;
 
 // Provides interfaces to store/remove keys to/from file storage.
 // This class performs expensive operations and expected to be run from
@@ -43,7 +44,7 @@ class StandaloneTrustedVaultBackend
     : public TrustedVaultDegradedRecoverabilityHandler::Observer {
  public:
   using FetchKeysCallback = base::OnceCallback<void(
-      const std::vector<std::vector<uint8_t>>& vault_keys)>;
+      const std::vector<TrustedVaultKeyAndVersion>& vault_keys)>;
   using EnrollCallback =
       base::OnceCallback<void(const std::vector<uint8_t>& new_shared_key,
                               int new_key_version)>;
@@ -194,13 +195,12 @@ class StandaloneTrustedVaultBackend
               SecurityDomainId security_domain,
               EnrollCallback cb);
 
-  void ClearLocalDataForAccount(const CoreAccountInfo& account_info);
+  void ClearLocalDataForAccount(const CoreAccountInfo& account_info,
+                                SecurityDomainId security_domain);
 
   std::optional<CoreAccountInfo> GetPrimaryAccountForTesting() const;
 
   std::vector<uint8_t> GetLastAddedRecoveryMethodPublicKeyForTesting() const;
-  int GetLastKeyVersionForTesting(const GaiaId& gaia_id,
-                                  SecurityDomainId security_domain);
 
   bool HasPendingTrustedRecoveryMethodForTesting() const;
 
@@ -230,6 +230,38 @@ class StandaloneTrustedVaultBackend
   static TrustedVaultDownloadKeysStatusForUMA
   GetDownloadKeysStatusForUMAFromResponse(
       TrustedVaultDownloadKeysStatus response_status);
+
+  enum class KeyUpdateOrigin {
+    // Keys provided externally (e.g. via web retrieval or enrollment). When
+    // `kTrustedVaultClearLocalStateOnReset` is enabled, resets per-domain
+    // recovery state on disjoint non-constant key replacement.
+    kExternal,
+    // Keys obtained from a verified recovery factor during `FetchKeys()`.
+    // Preserves recovery state even if the server pruned older keys.
+    kRecovery,
+  };
+
+  // Stores `keys` (with `last_key_version`) for `gaia_id` and
+  // `security_domain`, notifies observers if the keys changed, and triggers
+  // local recovery factor registration. When `key_update_origin` is `kExternal`
+  // and `kTrustedVaultClearLocalStateOnReset` is enabled, clears stored domain
+  // data, cancels ongoing registrations, and resets degraded recoverability if
+  // `keys` do not overlap existing non-constant keys.
+  void StoreKeysInternal(
+      const GaiaId& gaia_id,
+      SecurityDomainId security_domain,
+      const std::vector<std::vector<uint8_t>>& keys,
+      int last_key_version,
+      std::optional<TrustedVaultUserActionTriggerForUMA> trigger,
+      KeyUpdateOrigin key_update_origin);
+
+  // Cancels any ongoing registration attempts for `security_domain` across all
+  // local recovery factors for the current primary account.
+  void CancelOngoingRegistrations(SecurityDomainId security_domain);
+
+  // Resets the degraded recoverability handler for `security_domain` on the
+  // current primary account, if one exists.
+  void ResetDegradedRecoverabilityHandler(SecurityDomainId security_domain);
 
   // Attempts to register local recovery factors in case they're not yet
   // registered and currently available local data is sufficient to do it. Also

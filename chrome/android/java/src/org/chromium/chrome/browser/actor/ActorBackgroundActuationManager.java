@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.actor;
 
 import android.text.TextUtils;
 import android.util.ArrayMap;
+import android.util.SparseBooleanArray;
 
 import org.chromium.base.Callback;
 import org.chromium.base.Log;
@@ -14,10 +15,9 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.actor.background_tabs.ActorTabStateHelper;
 import org.chromium.chrome.browser.actor.background_tabs.BackgroundSession;
-import org.chromium.chrome.browser.actor.background_tabs.OffscreenRenderingManager;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabDelegateFactory;
 import org.chromium.chrome.browser.tab.TabObserver;
@@ -50,6 +50,7 @@ public class ActorBackgroundActuationManager {
     private final OffscreenTabProvisioner mTabProvisioner = new OffscreenTabProvisioner();
     // Set of tab IDs originally provisioned via FCM background triggering.
     private final Set<Integer> mFcmInitiatedTabIds = new HashSet<>();
+    private boolean mIsDestroyed;
 
     /** Returns the list of currently active background sessions. */
     public List<BackgroundSession> getBackgroundSessions() {
@@ -163,6 +164,19 @@ public class ActorBackgroundActuationManager {
                         callback.onResult(null);
                         return;
                     }
+                    if (mIsDestroyed) {
+                        OffscreenRenderingManager.getInstance().stopOffscreenRendering(preparedTab);
+                        preparedTab.destroy();
+                        callback.onResult(null);
+                        return;
+                    }
+                    ActorTask task = ActorUtils.getTask(profile, taskId);
+                    if (task == null || !task.isUnderActorControl()) {
+                        OffscreenRenderingManager.getInstance().stopOffscreenRendering(preparedTab);
+                        preparedTab.destroy();
+                        callback.onResult(null);
+                        return;
+                    }
                     BackgroundSession session =
                             BackgroundSession.getSessionForTask(mBackgroundSessions, taskId);
                     if (session == null) {
@@ -178,6 +192,49 @@ public class ActorBackgroundActuationManager {
                                     .TASK_INIT_BY_CHROME_SUCCESS);
                     callback.onResult(preparedTab);
                 });
+    }
+
+    /**
+     * Explicitly tears down an unattached offscreen tab provisioned for {@code taskId}, removing it
+     * from any background session and the {@link BackgroundTabPool}, stopping offscreen rendering,
+     * and destroying the tab.
+     */
+    public void discardBackgroundTabForTask(Profile profile, int taskId, Tab tab) {
+        ThreadUtils.assertOnUiThread();
+        if (tab == null || tab.isDestroyed() || tab.hasParentCollection()) return;
+
+        BackgroundSession session =
+                BackgroundSession.getSessionForTask(mBackgroundSessions, taskId);
+        if (session != null && session.removeTab(tab)) {
+            if (session.getTabDataList().isEmpty()) {
+                mBackgroundSessions.remove(session);
+            }
+        } else {
+            for (int i = mBackgroundSessions.size() - 1; i >= 0; i--) {
+                BackgroundSession candidate = mBackgroundSessions.get(i);
+                if (candidate.removeTab(tab)) {
+                    if (candidate.getTabDataList().isEmpty()) {
+                        mBackgroundSessions.remove(i);
+                    }
+                    break;
+                }
+            }
+        }
+
+        mFcmInitiatedTabIds.remove(tab.getId());
+        BackgroundTabPool pool = BackgroundTabPoolManager.acquire(profile);
+        try {
+            pool.removeTabById(tab.getId());
+            // Stop offscreen rendering and destroy the tab while still holding the pool lease so
+            // any TabObserver registered by LiveBackgroundTab observes a live pool on onDestroyed.
+            OffscreenRenderingManager.getInstance().stopOffscreenRendering(tab);
+            if (!tab.isDestroyed()) {
+                tab.destroy();
+            }
+        } finally {
+            BackgroundTabPoolManager.release(pool);
+        }
+        ActorMetrics.getInstance().refreshActiveTaskModes();
     }
 
     /**
@@ -200,17 +257,18 @@ public class ActorBackgroundActuationManager {
             return;
         }
 
-        Set<Integer> fcmTaskIds = new HashSet<>();
+        SparseBooleanArray fcmTaskIds = new SparseBooleanArray();
         for (BackgroundSession session : detachedSessions) {
-            if (session.getTaskId() != null && isFcmInitiatedSession(session)) {
-                fcmTaskIds.add(session.getTaskId());
+            Integer taskId = session.getTaskId();
+            if (taskId != null && isFcmInitiatedSession(session)) {
+                fcmTaskIds.put(taskId, true);
             }
         }
 
         for (BackgroundSession session : detachedSessions) {
             Integer taskId = session.getTaskId();
             if (taskId != null) {
-                if (fcmTaskIds.contains(taskId)) {
+                if (fcmTaskIds.get(taskId)) {
                     ActorMetrics.markBackgroundActuationTriggerRecorded(taskId);
                     for (Tab tab : session.getTabs()) {
                         if (tab != null) {
@@ -335,8 +393,7 @@ public class ActorBackgroundActuationManager {
     }
 
     private static @Nullable Set<Integer> getTaskTabIdsForProfile(Profile profile, int taskId) {
-        ActorKeyedService service = ActorKeyedServiceFactory.getForProfile(profile);
-        ActorTask task = service != null ? service.getTask(taskId) : null;
+        ActorTask task = ActorUtils.getTask(profile, taskId);
         if (task == null) {
             return null;
         }
@@ -352,22 +409,17 @@ public class ActorBackgroundActuationManager {
      * Handles task completion by restoring any warm background sessions for the task and stopping
      * offscreen rendering.
      *
+     * @param service The {@link ActorKeyedService} that owns the completed task.
      * @param taskId The ID of the task that completed.
      */
-    public void onTaskCompleted(int taskId) {
+    public void onTaskCompleted(ActorKeyedService service, int taskId) {
         ThreadUtils.assertOnUiThread();
-        if (ProfileManager.isInitialized()) {
-            Profile profile = ProfileManager.getLastUsedRegularProfile();
-            ActorKeyedService service = ActorKeyedServiceFactory.getForProfile(profile);
-            if (service != null) {
-                ActorTask task = service.getTask(taskId);
-                if (task != null) {
-                    mFcmInitiatedTabIds.removeAll(task.getTabs());
-                    int lastActuatedTabId = task.getLastActuatedTabId();
-                    if (lastActuatedTabId != Tab.INVALID_TAB_ID) {
-                        mFcmInitiatedTabIds.remove(lastActuatedTabId);
-                    }
-                }
+        ActorTask task = service.getTask(taskId);
+        if (task != null) {
+            mFcmInitiatedTabIds.removeAll(task.getTabs());
+            int lastActuatedTabId = task.getLastActuatedTabId();
+            if (lastActuatedTabId != Tab.INVALID_TAB_ID) {
+                mFcmInitiatedTabIds.remove(lastActuatedTabId);
             }
         }
 
@@ -398,6 +450,7 @@ public class ActorBackgroundActuationManager {
     /** Destroys all active background sessions. */
     public void destroy() {
         ThreadUtils.assertOnUiThread();
+        mIsDestroyed = true;
         mTabProvisioner.destroyPendingTabs();
         mFcmInitiatedTabIds.clear();
 

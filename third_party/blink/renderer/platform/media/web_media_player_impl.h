@@ -322,6 +322,8 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   // media::MediaObserverClient implementation.
   void SwitchToRemoteRenderer(
       const std::string& remote_device_friendly_name) override;
+  void SetMediaRedirectionTargetId(
+      const base::Token& tracked_element_id) override;
   void SwitchToLocalRenderer(
       media::MediaObserverClient::ReasonToSwitchToLocal reason) override;
   void UpdateRemotePlaybackCompatibility(bool is_compatible) override;
@@ -444,6 +446,7 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   void OnVideoAverageKeyframeDistanceUpdate() override;
   void OnAudioPipelineInfoChange(const media::AudioPipelineInfo& info) override;
   void OnVideoPipelineInfoChange(const media::VideoPipelineInfo& info) override;
+  void OnRendererSwitchRequired() override;
 
   // media::DemuxerManager::Client overrides.
   void OnChunkDemuxerOpened(media::ChunkDemuxer* demuxer) override;
@@ -454,7 +457,6 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   bool CouldPlayIfEnoughData() override;
   void StopForDemuxerReset() override;
   void RestartForDemuxerChange(bool is_hls) override;
-  void UpdateLoadedUrl(const GURL& url) override;
   void DemuxerRequestsSeek(base::TimeDelta seek_time) override;
   void AddTrack(const media::MediaTrack&) override;
   void RemoveTrack(const media::MediaTrack&) override;
@@ -465,6 +467,7 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   void GetUrlData(const GURL& gurl,
                   media::DataSource::CacheMode cache_mode,
                   media::DataSource::EncodingMode encoding_mode,
+                  media::DataSource::CorsMode request_cors_mode,
                   base::OnceCallback<void(scoped_refptr<UrlData>)> cb);
   base::SequenceBound<media::HlsDataSourceProvider> GetHlsDataSourceProvider()
       override;

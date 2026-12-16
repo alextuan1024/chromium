@@ -33,7 +33,7 @@ String ToString(InlineItemResults line, InlineNode node) {
     builder.Append(
         StringView(text, item_result.StartOffset(), item_result.Length()));
   }
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 class LineBreakerTest : public RenderingTest {
@@ -47,7 +47,7 @@ class LineBreakerTest : public RenderingTest {
   }
 
   // Break lines using the specified available width.
-  Vector<std::pair<String, unsigned>> BreakLines(
+  Vector<std::pair<String, wtf_size_t>> BreakLines(
       InlineNode node,
       LayoutUnit available_width,
       void (*callback)(const LineBreaker&, const LineInfo&) = nullptr,
@@ -56,7 +56,7 @@ class LineBreakerTest : public RenderingTest {
     node.PrepareLayoutIfNeeded();
     ConstraintSpace space = ConstraintSpaceForAvailableSize(available_width);
     const InlineBreakToken* break_token = nullptr;
-    Vector<std::pair<String, unsigned>> lines;
+    Vector<std::pair<String, wtf_size_t>> lines;
     trailing_whitespaces_.resize(0);
     ExclusionSpace exclusion_space;
     LeadingFloats leading_floats;
@@ -176,7 +176,7 @@ class LineBreakerTest : public RenderingTest {
             StringView(text, item_result.StartOffset(), item_result.Length()));
       }
     }
-    return builder.ToString();
+    return builder.ReleaseString();
   }
 
   Vector<LineBreaker::WhitespaceState> trailing_whitespaces_;
@@ -224,7 +224,7 @@ TEST_F(LineBreakerTest, SingleNode) {
     <div id=container>123 456 789</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(80));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("123 456", lines[0].first);
@@ -250,7 +250,7 @@ TEST_F(LineBreakerTest, TextCombineCloseTag) {
       "<div id=container>"
       "abc<tcy style='white-space:pre'>XYZ</tcy>def");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(30));
   EXPECT_EQ(1u, lines.size());
   // |LineBreaker::auto_wrap_| doesn't care about CSS "white-space" property
@@ -274,7 +274,7 @@ TEST_F(LineBreakerTest, TextCombineBreak) {
       "tcy { text-combine-upright: all }");
   InlineNode node = CreateInlineNode("<div id=container>abc<tcy>-</tcy>def");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(30));
   EXPECT_EQ(2u, lines.size());
   // LineBreaker attempts to break line for "abc-def".
@@ -292,7 +292,7 @@ TEST_F(LineBreakerTest, TextCombineNoBreak) {
       "tcy { text-combine-upright: all }");
   InlineNode node = CreateInlineNode("<div id=container>abc<tcy>XYZ</tcy>def");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(30));
   EXPECT_EQ(1u, lines.size());
   // LineBreaker attempts to break line for "abcXYZdef".
@@ -309,7 +309,7 @@ TEST_F(LineBreakerTest, TextCombineNoBreakWithSpace) {
       "tcy { text-combine-upright: all }");
   InlineNode node = CreateInlineNode("<div id=container>abc<tcy>X Z</tcy>def");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(30));
   EXPECT_EQ(1u, lines.size());
   // LineBreaker checks whether can break after "Z" in "abcX Zdef".
@@ -329,7 +329,7 @@ TEST_F(LineBreakerTest, OverflowWord) {
   )HTML");
 
   // The first line overflows, but the last line does not.
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(40));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("12345", lines[0].first);
@@ -357,7 +357,7 @@ TEST_F(LineBreakerTest, OverflowTab) {
     <div id=container>12345&#9;&#9;678</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("12345\t\t", lines[0].first);
@@ -380,7 +380,7 @@ TEST_F(LineBreakerTest, OverflowTabBreakWord) {
     <div id=container>12345&#9;&#9;678</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("12345\t\t", lines[0].first);
@@ -404,7 +404,7 @@ TEST_F(LineBreakerTest, OverflowAtomicInline) {
     <div id=container>12345<span></span>678</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(80));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ(String(u"12345\uFFFC"), lines[0].first);
@@ -447,7 +447,7 @@ TEST_F(LineBreakerTest, OverflowMargin) {
   // While "123 456" can fit in a line, "456" has a right margin that cannot
   // fit. Since "456" and its right margin is not breakable, "456" should be on
   // the next line.
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(80));
   EXPECT_EQ(3u, lines.size());
   EXPECT_EQ("123", lines[0].first);
@@ -479,7 +479,7 @@ TEST_F(LineBreakerTest, OverflowAfterSpacesAcrossElements) {
     <div id=container><span>12345 </span> 1234567890123</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(3u, lines.size());
   EXPECT_EQ("12345  ", lines[0].first);
@@ -500,7 +500,7 @@ TEST_F(LineBreakerTest, WrapLastWord) {
     <div id=container>AAA AAA AAA <span>BB</span> CC</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("AAA AAA", lines[0].first);
@@ -520,7 +520,7 @@ TEST_F(LineBreakerTest, WrapLetterSpacing) {
     <div id=container>Star Wars</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("Star", lines[0].first);
@@ -541,7 +541,7 @@ TEST_F(LineBreakerTest, BoundaryInWord) {
 
   // The element boundary within "456789" should not cause a break.
   // Since "789" does not fit, it should go to the next line along with "456".
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(80));
   EXPECT_EQ(3u, lines.size());
   EXPECT_EQ("123", lines[0].first);
@@ -569,7 +569,7 @@ TEST_F(LineBreakerTest, BoundaryInFirstWord) {
     <div id=container><span>123</span>456 789</div>
   )HTML");
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(80));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("123456", lines[0].first);
@@ -605,7 +605,7 @@ TEST_F(LineBreakerTest, IdeographicTrailingSpaces) {
 
   // The ideographic spaces overflows the line at 60px but fully fits at 90px.
   for (LayoutUnit width : {LayoutUnit(60), LayoutUnit(90)}) {
-    Vector<std::pair<String, unsigned>> lines = BreakLines(node, width);
+    Vector<std::pair<String, wtf_size_t>> lines = BreakLines(node, width);
     EXPECT_EQ(2u, lines.size());
     EXPECT_EQ(expectedLine, lines[0].first);
     EXPECT_EQ(expectedLine, lines[1].first);
@@ -689,7 +689,7 @@ TEST_P(WhitespaceStateTest, WhitespaceState) {
 struct TrailingSpaceWidthTestData {
   const char* html;
   const char* white_space;
-  unsigned hanging_space_width;
+  wtf_size_t hanging_space_width;
 } trailing_space_width_test_data[] = {{" ", "pre", 0},
                                       {"   ", "pre", 0},
                                       {"1 ", "pre", 0},
@@ -823,7 +823,7 @@ TEST_F(LineBreakerTest, SplitTextZero) {
       ->splitText(0, ASSERT_NO_EXCEPTION);
   UpdateAllLifecyclePhasesForTest();
 
-  Vector<std::pair<String, unsigned>> lines;
+  Vector<std::pair<String, wtf_size_t>> lines;
   lines = BreakLines(node, LayoutUnit(100));
   EXPECT_EQ(2u, lines.size());
   EXPECT_EQ("0123456789", lines[0].first);
@@ -963,8 +963,8 @@ TEST_F(LineBreakerTest, SplitTextIntoSegementsCrash) {
   BreakLines(
       node, LayoutUnit::Max(),
       [](const LineBreaker& line_breaker, const LineInfo& line_info) {
-        Vector<unsigned> text_results_indices;
-        for (unsigned i = 0; i < line_info.Results().size(); ++i) {
+        Vector<wtf_size_t> text_results_indices;
+        for (wtf_size_t i = 0; i < line_info.Results().size(); ++i) {
           if (line_info.Results()[i].item->Type() == InlineItem::kText) {
             text_results_indices.push_back(i);
           }
@@ -1639,6 +1639,213 @@ TEST_F(LineBreakerTest, RubyKinsoku) {
     const wtf_size_t num_lines = BreakLines(node, LayoutUnit(1), line_infos);
     EXPECT_EQ(num_lines, 2u) << String(html);
   }
+}
+
+TEST_F(LineBreakerTest, FirstLineTextTransformExpansionDoesNotSkipItems) {
+  LoadAhem();
+  const struct TestCase {
+    const char* html;
+    LayoutUnit width;
+    InlineItem::InlineItemType expected_second_line_item_type;
+  } kCases[] = {
+      {"&#xfb03;<div style='display:inline-block;width:20px'></div>",
+       LayoutUnit(50), InlineItem::kAtomicInline},
+      {"&#xfb03;<div style='display:inline-block;width:20px'></div>xy",
+       LayoutUnit(50), InlineItem::kAtomicInline},
+      {"&#xfb03;<div style='position:absolute'></div>xy", LayoutUnit(50),
+       InlineItem::kOutOfFlowPositioned},
+      {"&#xfb03;<div style='float:left;width:20px'></div>xy", LayoutUnit(50),
+       InlineItem::kFloating},
+      {"&#xdf;&#xfb04;<div style='display:inline-block;width:20px'></div>",
+       LayoutUnit(90), InlineItem::kAtomicInline},
+      {"<span>&#xfb03;</span>"
+       "<div style='display:inline-block;width:20px'></div>",
+       LayoutUnit(50), InlineItem::kCloseTag},
+      // Control cases: break after "F" (30px), after "FFI" (70px), and
+      // same-length ASCII "ffi" (50px).
+      {"&#xfb03;<div style='display:inline-block;width:20px'></div>",
+       LayoutUnit(30), InlineItem::kAtomicInline},
+      {"&#xfb03;<div style='display:inline-block;width:20px'></div>",
+       LayoutUnit(70), InlineItem::kAtomicInline},
+      {"ffi<div style='display:inline-block;width:20px'></div>", LayoutUnit(50),
+       InlineItem::kAtomicInline},
+  };
+
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.html);
+    InlineNode node = CreateInlineNode(StrCat({R"HTML(
+      <style>
+        #container {
+          font: 20px/1 Ahem;
+          word-break: break-all;
+        }
+        #container::first-line {
+          text-transform: uppercase;
+        }
+      </style>
+      <div id="container">)HTML",
+                                               test_case.html, "</div>"}));
+    std::array<LineInfo, 4> line_infos;
+    const wtf_size_t num_lines = BreakLines(node, test_case.width, line_infos);
+    ASSERT_GE(num_lines, 2u);
+    const InlineBreakToken* first_break = line_infos[0].GetBreakToken();
+    ASSERT_NE(first_break, nullptr);
+    EXPECT_TRUE(node.ItemsData(false).IsValidOffset(first_break->Start()));
+
+    bool found_expected_item = false;
+    for (wtf_size_t line_idx = 1; line_idx < num_lines; ++line_idx) {
+      for (const InlineItemResult& result : line_infos[line_idx].Results()) {
+        if (result.item->Type() == test_case.expected_second_line_item_type) {
+          found_expected_item = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(found_expected_item);
+  }
+
+  // Intra-item trailing text after an expanded character must resume at 'x'.
+  {
+    InlineNode node = CreateInlineNode(R"HTML(
+      <style>
+        #container { font: 20px/1 Ahem; word-break: break-all; }
+        #container::first-line { text-transform: uppercase; }
+      </style>
+      <div id="container">&#xfb03;xy</div>
+    )HTML");
+    std::array<LineInfo, 4> line_infos;
+    const wtf_size_t num_lines = BreakLines(node, LayoutUnit(50), line_infos);
+    ASSERT_EQ(num_lines, 2u);
+    const InlineBreakToken* first_break = line_infos[0].GetBreakToken();
+    ASSERT_NE(first_break, nullptr);
+    EXPECT_EQ(first_break->Start(), InlineItemTextIndex({0, 1}));
+    EXPECT_EQ(ToString(line_infos[1].Results(), node), "xy");
+  }
+
+  // Terminal expanded item with no following items must return no break token.
+  {
+    InlineNode node = CreateInlineNode(R"HTML(
+      <style>
+        #container { font: 20px/1 Ahem; word-break: break-all; }
+        #container::first-line { text-transform: uppercase; }
+      </style>
+      <div id="container">&#xfb03;</div>
+    )HTML");
+    std::array<LineInfo, 4> line_infos;
+    const wtf_size_t num_lines = BreakLines(node, LayoutUnit(50), line_infos);
+    EXPECT_EQ(num_lines, 1u);
+    EXPECT_EQ(line_infos[0].GetBreakToken(), nullptr);
+  }
+}
+
+TEST_F(LineBreakerTest, FirstLineTextTransformContractionDoesNotSkipOpaque) {
+  LoadAhem();
+  // In Lithuanian, "i\u0307" uppercases to "I" (2 -> 1 contraction). When a
+  // zero-length item sits between "i" and "\u0307", breaking after "I" must not
+  // skip that item on line 2.
+  const struct TestCase {
+    const char* html;
+    LayoutUnit width;
+    InlineItem::InlineItemType expected_start_type;
+    InlineItem::InlineItemType expected_second_line_type;
+  } kCases[] = {
+      {"i<div style='position:absolute'></div>&#x0307;", LayoutUnit(10),
+       InlineItem::kOutOfFlowPositioned, InlineItem::kOutOfFlowPositioned},
+      {"i<div style='position:absolute'></div>&#x0307;x", LayoutUnit(10),
+       InlineItem::kOutOfFlowPositioned, InlineItem::kOutOfFlowPositioned},
+      {"i<span style='padding-left:5px'>&#x0307;abc</span>", LayoutUnit(20),
+       InlineItem::kOpenTag, InlineItem::kOpenTag},
+      {"i<span style='padding-left:5px'>"
+       "<div style='float:left;width:20px'></div>&#x0307;abc</span>",
+       LayoutUnit(20), InlineItem::kOpenTag, InlineItem::kFloating},
+  };
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.html);
+    InlineNode node = CreateInlineNode(StrCat({R"HTML(
+      <style>
+        #container { font: 20px/1 Ahem; word-break: break-all; }
+        #container::first-line { text-transform: uppercase; }
+      </style>
+      <div id="container" lang="lt">)HTML",
+                                               test_case.html, "</div>"}));
+    std::array<LineInfo, 6> line_infos;
+    const wtf_size_t num_lines = BreakLines(node, test_case.width, line_infos);
+    ASSERT_GE(num_lines, 2u);
+    const InlineBreakToken* first_break = line_infos[0].GetBreakToken();
+    ASSERT_NE(first_break, nullptr);
+    EXPECT_EQ(first_break->Start(), InlineItemTextIndex({1, 1}));
+    EXPECT_TRUE(node.ItemsData(false).IsValidOffset(first_break->Start()));
+    EXPECT_EQ(
+        node.ItemsData(false).items[first_break->StartItemIndex()]->Type(),
+        test_case.expected_start_type);
+
+    bool found_expected = false;
+    for (wtf_size_t line_idx = 1; line_idx < num_lines; ++line_idx) {
+      for (const InlineItemResult& result : line_infos[line_idx].Results()) {
+        if (result.item->Type() == test_case.expected_second_line_type) {
+          found_expected = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(found_expected);
+  }
+}
+
+TEST_F(LineBreakerTest, FirstLineTextTransformEmptyFirstLine) {
+  LoadAhem();
+  InlineNode node = CreateInlineNode(R"HTML(
+    <style>
+      #container {
+        font: 20px/1 Ahem;
+        word-break: break-all;
+      }
+      #container::first-line {
+        text-transform: uppercase;
+      }
+    </style>
+    <div id="container"><span><div></div></span>&#xfb03;xy</div>
+  )HTML");
+  std::array<LineInfo, 6> line_infos;
+  const wtf_size_t num_lines = BreakLines(node, LayoutUnit(50), line_infos);
+  ASSERT_EQ(num_lines, 4u);
+  for (wtf_size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(line_infos[i].IsEmptyLine());
+    const InlineBreakToken* token = line_infos[i].GetBreakToken();
+    ASSERT_NE(token, nullptr);
+    EXPECT_FALSE(token->IsPastFirstFormattedLine());
+    EXPECT_TRUE(node.ItemsData(true).IsValidOffset(token->Start()));
+  }
+  EXPECT_TRUE(line_infos[2].UseFirstLineStyle());
+  ASSERT_NE(line_infos[2].GetBreakToken(), nullptr);
+  EXPECT_TRUE(line_infos[2].GetBreakToken()->IsPastFirstFormattedLine());
+  EXPECT_TRUE(node.ItemsData(false).IsValidOffset(
+      line_infos[2].GetBreakToken()->Start()));
+  EXPECT_FALSE(line_infos[3].UseFirstLineStyle());
+  EXPECT_EQ(ToString(line_infos[3].Results(), node), "xy");
+}
+
+TEST_F(LineBreakerTest, FirstLineTextTransformKillSwitchDisabled) {
+  ScopedFirstLineBreakTokenOffsetMappingForTest disabled(false);
+  LoadAhem();
+  // Verify the disabled kill switch genuinely executes the legacy fallback
+  // branch: under a Lithuanian contraction spanning an opaque OOF item, the
+  // legacy loop skips item 1 to {2, 2} ("x"), whereas the enabled path stops
+  // at {1, 1} (the OOF item).
+  InlineNode node = CreateInlineNode(R"HTML(
+    <style>
+      #container { font: 20px/1 Ahem; word-break: break-all; }
+      #container::first-line { text-transform: uppercase; }
+    </style>
+    <div id="container" lang="lt">i<div style="position:absolute"></div>&#x0307;x</div>
+  )HTML");
+  std::array<LineInfo, 4> line_infos;
+  const wtf_size_t num_lines = BreakLines(node, LayoutUnit(10), line_infos);
+  ASSERT_EQ(num_lines, 2u);
+  const InlineBreakToken* first_break = line_infos[0].GetBreakToken();
+  ASSERT_NE(first_break, nullptr);
+  EXPECT_EQ(first_break->Start(), InlineItemTextIndex({2, 2}));
+  EXPECT_TRUE(node.ItemsData(false).IsValidOffset(first_break->Start()));
 }
 
 }  // namespace

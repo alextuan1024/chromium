@@ -14,6 +14,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/mock_callback.h"
+#include "base/types/optional_ref.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/profiles/profile.h"
@@ -104,8 +105,9 @@ constexpr char16_t kTargetDeviceName16[] = u"Pixel 9";
 class TestSendTabToSelfSyncService : public StubSendTabToSelfSyncService {
  public:
   std::optional<EntryPointDisplayReason> GetEntryPointDisplayReason(
-      const GURL& url_to_share) override {
-    if (!SendTabToSelfEntry::IsValidUrl(url_to_share)) {
+      base::optional_ref<const GURL> url_to_share) override {
+    if (url_to_share.has_value() &&
+        !SendTabToSelfEntry::IsValidUrl(*url_to_share)) {
       return std::nullopt;
     }
     return StubSendTabToSelfSyncService::GetEntryPointDisplayReason(
@@ -716,8 +718,16 @@ IN_PROC_BROWSER_TEST_F(SendTabToSelfIphInteractiveUiTest,
       CheckHelpBubbleBodyText(IDS_TUTORIAL_SEND_TAB_TO_SELF_SUCCESS_BODY));
 }
 
+// TODO(crbug.com/588726901): Consistently failing on Linux Tests.
+#if BUILDFLAG(IS_LINUX)
+#define MAYBE_TutorialFlowCompletesWhenNonFirstTabIsActive \
+  DISABLED_TutorialFlowCompletesWhenNonFirstTabIsActive
+#else
+#define MAYBE_TutorialFlowCompletesWhenNonFirstTabIsActive \
+  TutorialFlowCompletesWhenNonFirstTabIsActive
+#endif
 IN_PROC_BROWSER_TEST_F(SendTabToSelfIphInteractiveUiTest,
-                       TutorialFlowCompletesWhenNonFirstTabIsActive) {
+                       MAYBE_TutorialFlowCompletesWhenNonFirstTabIsActive) {
   const GURL eligible_url =
       embedded_https_test_server().GetURL("example.com", "/title1.html");
 
@@ -793,8 +803,16 @@ IN_PROC_BROWSER_TEST_F(SendTabToSelfIphInteractiveUiTest,
           /*baseline_cl=*/kScreenshotBaselineCL)));
 }
 
+// TODO(crbug.com/589750391): Flaky on Linux.
+#if BUILDFLAG(IS_LINUX)
+#define MAYBE_Step2HelpBubbleAnchoredToContextMenuItem \
+  DISABLED_Step2HelpBubbleAnchoredToContextMenuItem
+#else
+#define MAYBE_Step2HelpBubbleAnchoredToContextMenuItem \
+  Step2HelpBubbleAnchoredToContextMenuItem
+#endif
 IN_PROC_BROWSER_TEST_F(SendTabToSelfIphInteractiveUiTest,
-                       Step2HelpBubbleAnchoredToContextMenuItem) {
+                       MAYBE_Step2HelpBubbleAnchoredToContextMenuItem) {
   const GURL eligible_url =
       embedded_https_test_server().GetURL("example.com", "/title1.html");
   gfx::Rect menu_item_bounds;

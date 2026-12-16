@@ -5,14 +5,19 @@
 #include "chrome/browser/glic/widget/glic_view.h"
 
 #include <memory>
+#include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/i18n/rtl.h"
+#include "base/memory/raw_ptr.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/test/icu_test_util.h"
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
+#include "build/build_config.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/widget/glic_loading_placeholder_view.h"
 #include "chrome/browser/glic/widget/glic_widget.h"
@@ -35,6 +40,7 @@
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/drop_data.h"
 #include "content/public/test/test_renderer_host.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/page/drag_operation.h"
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
@@ -47,7 +53,15 @@
 #include "ui/compositor/compositor_switches.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/test/draw_waiter_for_test.h"
+#include "ui/events/event.h"
+#include "ui/events/event_constants.h"
+#include "ui/events/gesture_event_details.h"
+#include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/events/types/event_type.h"
 #include "ui/gfx/animation/animation_test_api.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/point_f.h"
+#include "ui/gfx/geometry/vector2d.h"
 #include "ui/gfx/image/image.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/scoped_animation_duration_scale_mode.h"
@@ -240,13 +254,12 @@ class TestEmbedderDelegate
   ~TestEmbedderDelegate() override = default;
 };
 
-class GlicViewNoWebviewTest : public ChromeViewsTestBase {
+class GlicViewPwcTest : public ChromeViewsTestBase {
  public:
-  GlicViewNoWebviewTest() {
-    feature_list_.InitWithFeatures(
-        {features::kGlicNoWebview, features::kGlicDragAndDropFileUpload}, {});
+  GlicViewPwcTest() {
+    feature_list_.InitAndEnableFeature(features::kGlicDragAndDropFileUpload);
   }
-  ~GlicViewNoWebviewTest() override = default;
+  ~GlicViewPwcTest() override = default;
 
   void SetUp() override {
     ChromeViewsTestBase::SetUp();
@@ -293,7 +306,7 @@ class GlicViewNoWebviewTest : public ChromeViewsTestBase {
   std::unique_ptr<GlicView> glic_view_;
 };
 
-TEST_F(GlicViewNoWebviewTest, SetWebContents_ClearsOldDelegate) {
+TEST_F(GlicViewPwcTest, SetWebContents_ClearsOldDelegate) {
   auto fresh_pwc = CreatePwc();
   EXPECT_EQ(fresh_pwc->embedder_delegate(), nullptr);
 
@@ -306,7 +319,7 @@ TEST_F(GlicViewNoWebviewTest, SetWebContents_ClearsOldDelegate) {
   EXPECT_EQ(fresh_pwc->embedder_delegate(), nullptr);
 }
 
-TEST_F(GlicViewNoWebviewTest, SetWebContents_DoesNotClearIfOverwritten) {
+TEST_F(GlicViewPwcTest, SetWebContents_DoesNotClearIfOverwritten) {
   TestEmbedderDelegate other_delegate;
   EXPECT_EQ(pwc()->embedder_delegate(), glic_view());
 
@@ -334,7 +347,7 @@ TEST_F(GlicViewTest, CheckMediaAccessPermission_RoutesToDispatcher) {
       blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE));
 }
 
-TEST_F(GlicViewNoWebviewTest, CheckMediaAccessPermission_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, CheckMediaAccessPermission_ForwardsFromPwc) {
   EXPECT_FALSE(pwc()->web_contents()->GetDelegate()->CheckMediaAccessPermission(
       pwc()->web_contents()->GetPrimaryMainFrame(), test_origin(),
       blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE));
@@ -385,7 +398,7 @@ TEST_F(GlicViewTest, RequestMediaAccessPermission_RoutesToDispatcher) {
             blink::mojom::MediaStreamRequestResult::INVALID_SECURITY_ORIGIN);
 }
 
-TEST_F(GlicViewNoWebviewTest, RequestMediaAccessPermission_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, RequestMediaAccessPermission_ForwardsFromPwc) {
   content::MediaStreamRequest request(
       /*render_process_id=*/pwc()
           ->web_contents()
@@ -454,7 +467,7 @@ class TestGlicViewForFileChooser : public GlicView {
   bool file_chooser_called_ = false;
 };
 
-TEST_F(GlicViewNoWebviewTest, RunFileChooser_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, RunFileChooser_ForwardsFromPwc) {
   auto test_view = std::make_unique<TestGlicViewForFileChooser>(
       profile(), gfx::Size(800, 600), nullptr);
 
@@ -472,7 +485,7 @@ TEST_F(GlicViewNoWebviewTest, RunFileChooser_ForwardsFromPwc) {
   EXPECT_TRUE(listener->canceled());
 }
 
-TEST_F(GlicViewNoWebviewTest, CanDragEnter_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, CanDragEnter_ForwardsFromPwc) {
   content::DropData drop_data;
   drop_data.filenames.emplace_back(
       base::FilePath(FILE_PATH_LITERAL("test.txt")),
@@ -489,7 +502,7 @@ TEST_F(GlicViewNoWebviewTest, CanDragEnter_ForwardsFromPwc) {
       pwc()->web_contents(), empty_drop_data, ops));
 }
 
-TEST_F(GlicViewNoWebviewTest, CanDragEnter_RejectedBeforeFreCompleted) {
+TEST_F(GlicViewPwcTest, CanDragEnter_RejectedBeforeFreCompleted) {
   content::DropData drop_data;
   drop_data.filenames.emplace_back(
       base::FilePath(FILE_PATH_LITERAL("test.txt")),
@@ -504,7 +517,7 @@ TEST_F(GlicViewNoWebviewTest, CanDragEnter_RejectedBeforeFreCompleted) {
   EXPECT_TRUE(glic_view()->CanDragEnter(pwc()->web_contents(), drop_data, ops));
 }
 
-TEST_F(GlicViewNoWebviewTest, DraggableRegionsChanged_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, DraggableRegionsChanged_ForwardsFromPwc) {
   std::vector<blink::mojom::DraggableRegionPtr> regions;
   auto region = blink::mojom::DraggableRegion::New();
   region->bounds = gfx::Rect(0, 0, 800, 50);
@@ -525,14 +538,17 @@ class TestGlicViewForWindowCreation : public GlicView {
  public:
   using GlicView::GlicView;
 
-  bool HandleWindowCreation(
-      content::RenderFrameHost* opener,
-      const GURL& target_url,
-      ui::mojom::WindowOpenDisposition disposition,
-      const blink::mojom::WindowFeatures& features) override {
+  bool HandleWindowCreation(content::RenderFrameHost* opener,
+                            const GURL& target_url,
+                            ui::mojom::WindowOpenDisposition disposition,
+                            const blink::mojom::WindowFeatures& features,
+                            bool user_gesture,
+                            const url::Origin& initiator_origin) override {
     last_opener_ = opener;
     last_url_ = target_url;
     last_disposition_ = disposition;
+    last_user_gesture_ = user_gesture;
+    last_initiator_origin_ = initiator_origin;
     window_creation_called_ = true;
     return true;
   }
@@ -541,10 +557,12 @@ class TestGlicViewForWindowCreation : public GlicView {
   GURL last_url_;
   ui::mojom::WindowOpenDisposition last_disposition_ =
       ui::mojom::WindowOpenDisposition::kUnknown;
+  bool last_user_gesture_ = false;
+  url::Origin last_initiator_origin_;
   bool window_creation_called_ = false;
 };
 
-TEST_F(GlicViewNoWebviewTest, HandleWindowCreation_ForwardsFromPwc) {
+TEST_F(GlicViewPwcTest, HandleWindowCreation_ForwardsFromPwc) {
   auto test_view = std::make_unique<TestGlicViewForWindowCreation>(
       profile(), gfx::Size(800, 600), nullptr);
 
@@ -552,20 +570,27 @@ TEST_F(GlicViewNoWebviewTest, HandleWindowCreation_ForwardsFromPwc) {
   ASSERT_EQ(pwc()->embedder_delegate(), test_view.get());
 
   content::RenderFrameHost* rfh = pwc()->web_contents()->GetPrimaryMainFrame();
+  content::RenderFrameHostTester::For(rfh)->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
   GURL target_url("https://example.com");
+  const url::Origin initiator_origin =
+      url::Origin::Create(GURL("https://initiator.example"));
   blink::mojom::WindowFeatures features;
 
   EXPECT_TRUE(pwc()->HandleWindowCreation(
       rfh, target_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      features));
+      features, /*user_gesture=*/true, initiator_origin));
   EXPECT_TRUE(test_view->window_creation_called_);
   EXPECT_EQ(test_view->last_opener_, rfh);
   EXPECT_EQ(test_view->last_url_, target_url);
   EXPECT_EQ(test_view->last_disposition_,
             ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+  EXPECT_TRUE(test_view->last_user_gesture_);
+  EXPECT_EQ(test_view->last_initiator_origin_, initiator_origin);
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
 }
 
-TEST_F(GlicViewNoWebviewTest, SetWebContents_InformsSize) {
+TEST_F(GlicViewPwcTest, SetWebContents_InformsSize) {
   auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   widget->SetBounds(gfx::Rect(0, 0, 500, 700));
   auto* view = widget->SetContentsView(
@@ -583,7 +608,7 @@ TEST_F(GlicViewNoWebviewTest, SetWebContents_InformsSize) {
             view->GetContentsBounds().size());
 }
 
-TEST_F(GlicViewNoWebviewTest, RenderFrameCreated_InformsSize) {
+TEST_F(GlicViewPwcTest, RenderFrameCreated_InformsSize) {
   auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   widget->SetBounds(gfx::Rect(0, 0, 500, 700));
   auto* view = widget->SetContentsView(
@@ -610,7 +635,7 @@ TEST_F(GlicViewNoWebviewTest, RenderFrameCreated_InformsSize) {
             view->GetContentsBounds().size());
 }
 
-TEST_F(GlicViewNoWebviewTest, RenderFrameHostChanged_InformsSize) {
+TEST_F(GlicViewPwcTest, RenderFrameHostChanged_InformsSize) {
   auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   widget->SetBounds(gfx::Rect(0, 0, 500, 700));
   auto* view = widget->SetContentsView(
@@ -634,7 +659,7 @@ TEST_F(GlicViewNoWebviewTest, RenderFrameHostChanged_InformsSize) {
             view->GetContentsBounds().size());
 }
 
-TEST_F(GlicViewNoWebviewTest, OnBoundsChanged_InformsSize) {
+TEST_F(GlicViewPwcTest, OnBoundsChanged_InformsSize) {
   auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   widget->SetBounds(gfx::Rect(0, 0, 200, 300));
   auto* view = widget->SetContentsView(
@@ -658,7 +683,7 @@ TEST_F(GlicViewNoWebviewTest, OnBoundsChanged_InformsSize) {
   EXPECT_EQ(view->GetContentsBounds().size(), gfx::Size(300, 400));
 }
 
-TEST_F(GlicViewNoWebviewTest, EmptyInitialSize_InformsSizeAfterLayout) {
+TEST_F(GlicViewPwcTest, EmptyInitialSize_InformsSizeAfterLayout) {
   auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
   widget->SetBounds(gfx::Rect(0, 0, 200, 300));
 
@@ -704,7 +729,8 @@ TEST_F(GlicViewTest, LoadingPlaceholder_SidePanelLayoutAndCloseCallback) {
   auto* placeholder =
       widget->SetContentsView(std::make_unique<GlicLoadingPlaceholderView>(
           GlicLoadingPlaceholderView::Mode::kSidePanel,
-          base::BindRepeating([](int* count) { ++(*count); }, &close_count)));
+          base::BindRepeating([](int* count) { ++(*count); }, &close_count),
+          base::DoNothing()));
   widget->LayoutRootViewIfNecessary();
 
   EXPECT_EQ(placeholder->mode_for_testing(),
@@ -748,7 +774,8 @@ TEST_F(GlicViewTest, LoadingPlaceholder_FloatingLayoutAndDraggableRegion) {
   auto* placeholder =
       widget->SetContentsView(std::make_unique<GlicLoadingPlaceholderView>(
           GlicLoadingPlaceholderView::Mode::kFloating,
-          base::BindRepeating([](int* count) { ++(*count); }, &close_count)));
+          base::BindRepeating([](int* count) { ++(*count); }, &close_count),
+          base::DoNothing()));
   widget->LayoutRootViewIfNecessary();
 
   EXPECT_EQ(placeholder->mode_for_testing(),
@@ -790,7 +817,8 @@ TEST_F(GlicViewTest, LoadingPlaceholder_PulseAnimationStaggerAndReset) {
   widget->SetBounds(gfx::Rect(0, 0, 400, 700));
   auto* placeholder =
       widget->SetContentsView(std::make_unique<GlicLoadingPlaceholderView>(
-          GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing()));
+          GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing(),
+          base::DoNothing()));
   widget->Show();
   widget->LayoutRootViewIfNecessary();
 
@@ -834,7 +862,8 @@ TEST_F(GlicViewTest, SetShowingLoadingPlaceholder_TogglesHolderAndForwards) {
   int close_count = 0;
   view->ConfigureLoadingPlaceholder(
       GlicLoadingPlaceholderView::Mode::kFloating,
-      base::BindRepeating([](int* count) { ++(*count); }, &close_count));
+      base::BindRepeating([](int* count) { ++(*count); }, &close_count),
+      base::DoNothing());
   view->SetBackgroundRoundedCorners(gfx::RoundedCornersF(16.0f));
 
   EXPECT_FALSE(view->IsShowingLoadingPlaceholder());
@@ -940,7 +969,7 @@ TEST_F(GlicViewPixelTest,
       std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr);
   GlicView* view = detached_view.get();
   view->ConfigureLoadingPlaceholder(GlicLoadingPlaceholderView::Mode::kFloating,
-                                    base::DoNothing());
+                                    base::DoNothing(), base::DoNothing());
   view->SetShowingLoadingPlaceholder(false);
   EXPECT_EQ(view->loading_placeholder_view_for_testing(), nullptr);
 
@@ -950,9 +979,8 @@ TEST_F(GlicViewPixelTest,
 
   auto delegate =
       GlicWidget::CreateWidgetDelegate(std::move(detached_view), false);
-  auto widget =
-      GlicWidget::Create(delegate.get(), profile(), gfx::Rect(10, 10, 400, 500),
-                         false, GetContext());
+  auto widget = GlicWidget::Create(delegate.get(), profile(),
+                                   gfx::Rect(10, 10, 400, 500), GetContext());
   widget->Show();
   view->UpdateBackgroundColor();
   widget->SetColorModeOverride(ui::ColorProviderKey::ColorMode::kLight);
@@ -1056,14 +1084,14 @@ TEST_F(
           std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr);
       GlicView* view = detached_view.get();
       view->ConfigureLoadingPlaceholder(
-          GlicLoadingPlaceholderView::Mode::kFloating, base::DoNothing());
+          GlicLoadingPlaceholderView::Mode::kFloating, base::DoNothing(),
+          base::DoNothing());
       view->SetShowingLoadingPlaceholder(true);
 
       auto delegate =
           GlicWidget::CreateWidgetDelegate(std::move(detached_view), false);
-      auto widget =
-          GlicWidget::Create(delegate.get(), profile(),
-                             gfx::Rect(10, 10, 400, 500), false, GetContext());
+      auto widget = GlicWidget::Create(
+          delegate.get(), profile(), gfx::Rect(10, 10, 400, 500), GetContext());
       widget->Show();
       widget->Activate();
 
@@ -1141,7 +1169,8 @@ TEST_F(GlicViewTest,
     widget->SetBounds(gfx::Rect(0, 0, 400, 700));
     auto* placeholder =
         widget->SetContentsView(std::make_unique<GlicLoadingPlaceholderView>(
-            GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing()));
+            GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing(),
+            base::DoNothing()));
     widget->LayoutRootViewIfNecessary();
 
     views::ImageButton* close_button = placeholder->close_button_for_testing();
@@ -1164,7 +1193,8 @@ TEST_F(GlicViewTest,
     auto* placeholder =
         widget->SetContentsView(std::make_unique<GlicLoadingPlaceholderView>(
             GlicLoadingPlaceholderView::Mode::kFloating,
-            base::BindRepeating([](int* count) { ++(*count); }, &close_count)));
+            base::BindRepeating([](int* count) { ++(*count); }, &close_count),
+            base::DoNothing()));
     widget->LayoutRootViewIfNecessary();
 
     views::ImageButton* close_button = placeholder->close_button_for_testing();
@@ -1189,7 +1219,8 @@ TEST_F(GlicViewTest,
       std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr);
   GlicView* view = detached_view.get();
   view->ConfigureLoadingPlaceholder(
-      GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing());
+      GlicLoadingPlaceholderView::Mode::kSidePanel, base::DoNothing(),
+      base::DoNothing());
   view->SetShowingLoadingPlaceholder(true);
 
   auto web_contents = content::WebContents::Create(
@@ -1198,13 +1229,12 @@ TEST_F(GlicViewTest,
 
   auto delegate =
       GlicWidget::CreateWidgetDelegate(std::move(detached_view), false);
-  auto widget =
-      GlicWidget::Create(delegate.get(), profile(), gfx::Rect(10, 10, 400, 500),
-                         false, GetContext());
+  auto widget = GlicWidget::Create(delegate.get(), profile(),
+                                   gfx::Rect(10, 10, 400, 500), GetContext());
   widget->Show();
   widget->Activate();
 
-  // Even when a WebContents is attached (<webview> mode), GlicView itself is
+  // Even when a WebContents is attached, GlicView itself is
   // unfocusable while covered by the native loading placeholder so keyboard Tab
   // traversal does not visit the hidden WebContents.
   EXPECT_EQ(view->GetFocusBehavior(), views::View::FocusBehavior::NEVER);
@@ -1219,7 +1249,7 @@ TEST_F(GlicViewTest,
   // Reconfiguring the placeholder mode while focused preserves focus inside the
   // replacement placeholder without painting a focus ring on the Close button.
   view->ConfigureLoadingPlaceholder(GlicLoadingPlaceholderView::Mode::kFloating,
-                                    base::DoNothing());
+                                    base::DoNothing(), base::DoNothing());
   auto* placeholder = view->loading_placeholder_view_for_testing();
   ASSERT_NE(placeholder, nullptr);
   EXPECT_EQ(focus_manager->GetFocusedView(), placeholder);
@@ -1237,6 +1267,141 @@ TEST_F(GlicViewTest,
   EXPECT_NE(view->GetFocusBehavior(), views::View::FocusBehavior::NEVER);
   EXPECT_TRUE(view->GetViewAccessibility().IsAccessibilityFocusable());
   EXPECT_EQ(focus_manager->GetStoredFocusView(), view);
+
+  view->SetWebContents(nullptr);
+}
+
+// When the placeholder hides before the guest WebContents attaches, focus is
+// handed to the contents on attach, but only if the Glic widget is still
+// active. Otherwise focusing would pull focus back from the window the user
+// switched to.
+TEST_F(GlicViewTest,
+       LoadingPlaceholder_DeferredFocusRestoreOnlyWhenWidgetActive) {
+  content::RenderViewHostTestEnabler rvh_test_enabler;
+
+  for (const bool glic_still_active : {true, false}) {
+    SCOPED_TRACE(testing::Message()
+                 << "glic_still_active=" << glic_still_active);
+    auto detached_view =
+        std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr);
+    GlicView* view = detached_view.get();
+    view->ConfigureLoadingPlaceholder(
+        GlicLoadingPlaceholderView::Mode::kFloating, base::DoNothing(),
+        base::DoNothing());
+    view->SetShowingLoadingPlaceholder(true);
+
+    auto delegate =
+        GlicWidget::CreateWidgetDelegate(std::move(detached_view), false);
+    auto widget = GlicWidget::Create(delegate.get(), profile(),
+                                     gfx::Rect(10, 10, 400, 500), GetContext());
+    widget->Show();
+    widget->Activate();
+    views::FocusManager* focus_manager = widget->GetFocusManager();
+    ASSERT_NE(focus_manager, nullptr);
+
+    view->RequestFocus();
+    ASSERT_EQ(focus_manager->GetFocusedView(),
+              view->loading_placeholder_view_for_testing());
+
+    // Loading ends while the placeholder has focus, but the guest WebContents
+    // isn't attached yet, so the focus handoff is deferred.
+    view->SetShowingLoadingPlaceholder(false);
+
+    // The user switches to another window before the contents attach.
+    std::unique_ptr<views::Widget> other_widget;
+    if (!glic_still_active) {
+      other_widget =
+          CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+      other_widget->Show();
+      other_widget->Activate();
+      ASSERT_FALSE(widget->IsActive());
+    }
+
+    auto web_contents = content::WebContents::Create(
+        content::WebContents::CreateParams(profile()));
+    view->SetWebContents(web_contents.get());
+
+    if (glic_still_active) {
+      EXPECT_TRUE(view->HasFocus());
+    } else {
+      // Glic doesn't take focus back; it focuses the contents when the user
+      // returns to it.
+      EXPECT_FALSE(view->HasFocus());
+      EXPECT_FALSE(widget->IsActive());
+      EXPECT_TRUE(other_widget->IsActive());
+      EXPECT_EQ(focus_manager->GetStoredFocusView(), view);
+    }
+
+    view->SetWebContents(nullptr);
+  }
+}
+
+namespace {
+
+// Records the FocusManager's focus change reason for each focus change.
+class FocusChangeReasonRecorder : public views::FocusChangeListener {
+ public:
+  explicit FocusChangeReasonRecorder(views::FocusManager* focus_manager)
+      : focus_manager_(focus_manager) {
+    focus_manager_->AddFocusChangeListener(this);
+  }
+  ~FocusChangeReasonRecorder() override {
+    focus_manager_->RemoveFocusChangeListener(this);
+  }
+
+  void OnWillChangeFocus(views::View* focused_before,
+                         views::View* focused_now) override {
+    reasons_.push_back(focus_manager_->focus_change_reason());
+  }
+
+  const std::vector<views::FocusManager::FocusChangeReason>& reasons() const {
+    return reasons_;
+  }
+
+ private:
+  raw_ptr<views::FocusManager> focus_manager_;
+  std::vector<views::FocusManager::FocusChangeReason> reasons_;
+};
+
+}  // namespace
+
+// Hiding a focused placeholder must hand focus to the contents directly rather
+// than by tab traversal, which would ask the page for its initial focus. If the
+// page has nothing focusable, the renderer then replies with TakeFocus, which
+// can re-activate Glic after the user has switched away.
+TEST_F(GlicViewTest, LoadingPlaceholder_HideWithFocusDoesNotTraverseFocus) {
+  content::RenderViewHostTestEnabler rvh_test_enabler;
+
+  auto detached_view =
+      std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr);
+  GlicView* view = detached_view.get();
+  view->ConfigureLoadingPlaceholder(GlicLoadingPlaceholderView::Mode::kFloating,
+                                    base::DoNothing(), base::DoNothing());
+  view->SetShowingLoadingPlaceholder(true);
+  auto web_contents = content::WebContents::Create(
+      content::WebContents::CreateParams(profile()));
+  view->SetWebContents(web_contents.get());
+
+  auto delegate =
+      GlicWidget::CreateWidgetDelegate(std::move(detached_view), false);
+  auto widget = GlicWidget::Create(delegate.get(), profile(),
+                                   gfx::Rect(10, 10, 400, 500), GetContext());
+  widget->Show();
+  widget->Activate();
+  views::FocusManager* focus_manager = widget->GetFocusManager();
+  ASSERT_NE(focus_manager, nullptr);
+
+  view->RequestFocus();
+  ASSERT_EQ(focus_manager->GetFocusedView(),
+            view->loading_placeholder_view_for_testing());
+
+  FocusChangeReasonRecorder recorder(focus_manager);
+  view->SetShowingLoadingPlaceholder(false);
+
+  EXPECT_EQ(focus_manager->GetFocusedView(), view);
+  EXPECT_THAT(recorder.reasons(),
+              testing::Not(testing::Contains(
+                  views::FocusManager::FocusChangeReason::kFocusTraversal)));
 
   view->SetWebContents(nullptr);
 }
@@ -1419,6 +1584,154 @@ TEST_F(
   ASSERT_TRUE(image_view->IsDrawn());
   EXPECT_EQ(image_view->GetImage().size(), gfx::Size(300, 400));
   EXPECT_FALSE(image_view->GetImage().BackedBySameObjectAs(initial_image));
+}
+
+TEST_F(GlicViewTest,
+       LoadingPlaceholderInteractionCallbackFiltersInputAndIgnoresCloseButton) {
+  int close_count = 0;
+  int interaction_count = 0;
+  auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  widget->SetBounds(gfx::Rect(0, 0, 400, 500));
+
+  auto* view = widget->SetContentsView(
+      std::make_unique<GlicView>(profile(), gfx::Size(400, 500), nullptr));
+  view->ConfigureLoadingPlaceholder(
+      GlicLoadingPlaceholderView::Mode::kSidePanel,
+      base::BindRepeating([](int* count) { ++(*count); }, &close_count),
+      base::BindRepeating([](int* count) { ++(*count); }, &interaction_count));
+  view->SetShowingLoadingPlaceholder(true);
+  widget->Show();
+  widget->Activate();
+  widget->LayoutRootViewIfNecessary();
+
+  auto* placeholder = view->loading_placeholder_view_for_testing();
+  ASSERT_NE(placeholder, nullptr);
+  views::ImageButton* close_button = placeholder->close_button_for_testing();
+  ASSERT_NE(close_button, nullptr);
+  views::View* block = placeholder->block_for_testing(0);
+  ASSERT_NE(block, nullptr);
+
+  auto widget_center = [](const views::View* target) {
+    gfx::Point point = target->GetLocalBounds().CenterPoint();
+    views::View::ConvertPointToWidget(target, &point);
+    return point;
+  };
+
+  // Clicking or tapping the close button invokes close_callback without
+  // triggering interaction_callback.
+  const gfx::Point close_pt = widget_center(close_button);
+  ui::MouseEvent close_press(ui::EventType::kMousePressed,
+                             gfx::PointF(close_pt), gfx::PointF(close_pt),
+                             base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON,
+                             ui::EF_LEFT_MOUSE_BUTTON);
+  ui::MouseEvent close_release(ui::EventType::kMouseReleased,
+                               gfx::PointF(close_pt), gfx::PointF(close_pt),
+                               base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON,
+                               ui::EF_LEFT_MOUSE_BUTTON);
+  widget->OnMouseEvent(&close_press);
+  widget->OnMouseEvent(&close_release);
+  EXPECT_EQ(close_count, 1);
+  EXPECT_EQ(interaction_count, 0);
+
+  ui::GestureEvent close_tap(
+      close_pt.x(), close_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureTap));
+  ui::GestureEvent close_end(
+      close_pt.x(), close_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureEnd));
+  widget->OnGestureEvent(&close_tap);
+  widget->OnGestureEvent(&close_end);
+  EXPECT_EQ(close_count, 2);
+  EXPECT_EQ(interaction_count, 0);
+
+  // Clicking a placeholder skeleton block bubbles up to the placeholder view.
+  const gfx::Point block_pt = widget_center(block);
+  ui::MouseEvent block_press(ui::EventType::kMousePressed,
+                             gfx::PointF(block_pt), gfx::PointF(block_pt),
+                             base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON,
+                             ui::EF_LEFT_MOUSE_BUTTON);
+  widget->OnMouseEvent(&block_press);
+  EXPECT_EQ(interaction_count, 1);
+
+  // Scrolling with the mouse wheel over the placeholder counts as interaction.
+  ui::MouseWheelEvent wheel_event(gfx::Vector2d(0, -120), gfx::PointF(block_pt),
+                                  gfx::PointF(block_pt), base::TimeTicks::Now(),
+                                  ui::EF_NONE, ui::EF_NONE);
+  widget->OnMouseEvent(&wheel_event);
+  EXPECT_EQ(interaction_count, 2);
+
+  // Touch tap and scroll begin count, whereas tap down / gesture end do not.
+  ui::GestureEvent surface_tap_down(
+      block_pt.x(), block_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureTapDown));
+  widget->OnGestureEvent(&surface_tap_down);
+  EXPECT_EQ(interaction_count, 2);
+
+  ui::GestureEvent surface_tap(
+      block_pt.x(), block_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureTap));
+  widget->OnGestureEvent(&surface_tap);
+  EXPECT_EQ(interaction_count, 3);
+
+  ui::GestureEvent surface_end(
+      block_pt.x(), block_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureEnd));
+  widget->OnGestureEvent(&surface_end);
+  EXPECT_EQ(interaction_count, 3);
+
+  ui::GestureEvent surface_scroll(
+      block_pt.x(), block_pt.y(), ui::EF_NONE, base::TimeTicks::Now(),
+      ui::GestureEventDetails(ui::EventType::kGestureScrollBegin, 0.f, 10.f));
+  widget->OnGestureEvent(&surface_scroll);
+  EXPECT_EQ(interaction_count, 4);
+
+  auto send_key = [&](ui::KeyboardCode key_code, int flags) {
+    placeholder->RequestFocus();
+    ASSERT_EQ(widget->GetFocusManager()->GetFocusedView(), placeholder);
+    ui::KeyEvent key_event(ui::EventType::kKeyPressed, key_code, flags,
+                           base::TimeTicks::Now());
+    widget->OnKeyEvent(&key_event);
+  };
+
+  // Bare modifiers, focus/dismissal keys, and non-paste shortcut chords are
+  // ignored.
+  send_key(ui::VKEY_CONTROL, ui::EF_CONTROL_DOWN);
+  send_key(ui::VKEY_MENU, ui::EF_ALT_DOWN);
+  send_key(ui::VKEY_SHIFT, ui::EF_SHIFT_DOWN);
+  send_key(ui::VKEY_ESCAPE, ui::EF_NONE);
+  send_key(ui::VKEY_TAB, ui::EF_NONE);
+  send_key(ui::VKEY_F6, ui::EF_NONE);
+  send_key(ui::VKEY_T, ui::EF_CONTROL_DOWN);
+  send_key(ui::VKEY_T, ui::EF_COMMAND_DOWN);
+#if !BUILDFLAG(IS_MAC)
+  send_key(ui::VKEY_A, ui::EF_ALT_DOWN);
+#endif
+  EXPECT_EQ(interaction_count, 4);
+
+  // Regular keys, macOS Option-composed keys, and platform paste shortcuts
+  // count as direct interaction.
+  send_key(ui::VKEY_A, ui::EF_NONE);
+  EXPECT_EQ(interaction_count, 5);
+
+  int expected_count = 5;
+#if BUILDFLAG(IS_MAC)
+  send_key(ui::VKEY_3, ui::EF_ALT_DOWN);
+  EXPECT_EQ(interaction_count, ++expected_count);
+#endif
+
+#if BUILDFLAG(IS_MAC)
+  constexpr int kPasteFlag = ui::EF_COMMAND_DOWN;
+#else
+  constexpr int kPasteFlag = ui::EF_CONTROL_DOWN;
+#endif
+  send_key(ui::VKEY_V, kPasteFlag);
+  EXPECT_EQ(interaction_count, ++expected_count);
+
+  send_key(ui::VKEY_V, kPasteFlag | ui::EF_SHIFT_DOWN);
+  EXPECT_EQ(interaction_count, ++expected_count);
+
+  send_key(ui::VKEY_PASTE, ui::EF_NONE);
+  EXPECT_EQ(interaction_count, ++expected_count);
 }
 
 }  // namespace glic

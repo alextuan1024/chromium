@@ -198,7 +198,7 @@ chromium-metrics-reviews@google.com.
   <int value="52" label="Remove Tab from Group"/>
   <int value="53" label="Open Link In New Group"/>
   <int value="54" label="Show Details"/>
-  <int value="55" label="Show Full URL"/>
+  <int value="55" label="Show Full URL (Obsolete)"/>
   <int value="56" label="Sort Drive Items By Name"/>
   <int value="57" label="Sort Drive Items By Modification Time"/>
   <int value="58" label="Sort Drive Items By Opening Time"/>
@@ -374,11 +374,14 @@ chromium-metrics-reviews@google.com.
       label="The user clicked on the |No thanks| button to decline history
              sync"/>
   <int value="15" label="Default browser promo shown"/>
-  <int value="16" label="The user accepted the default browser promo"/>
-  <int value="17" label="The user rejected the default browser promo"/>
+  <int value="16"
+      label="The user accepted the default browser promo (Deprecated 12/2026)"/>
+  <int value="17"
+      label="The user rejected the default browser promo (Deprecated 12/2026)"/>
   <int value="18" label="Safety promo shown"/>
   <int value="19"
       label="The user clicked the start browsing button on safety promo"/>
+  <int value="20" label="Safety promo carousel shown"/>
 </enum>
 
 <!-- LINT.ThenChange(/chrome/browser/first_run/android/java/src/org/chromium/chrome/browser/firstrun/MobileFreProgress.java:MobileFreProgress) -->

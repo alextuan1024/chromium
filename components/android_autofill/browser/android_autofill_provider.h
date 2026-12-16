@@ -65,6 +65,8 @@ class AndroidAutofillProvider : public AutofillProvider,
 
   static constexpr char kPrefillRequestStateUma[] =
       "Autofill.WebView.PrefillRequestState";
+  static constexpr char kCertificateErrorOnSessionStartUma[] =
+      "Autofill.AndroidAutofill.CertificateErrorOnSessionStart";
 
   static void CreateForWebContents(content::WebContents* web_contents);
 
@@ -90,9 +92,6 @@ class AndroidAutofillProvider : public AutofillProvider,
                                const FormData& form,
                                const FormFieldData& field,
                                const base::TimeTicks timestamp) override;
-  void OnTextFieldDidScroll(AndroidAutofillManager* manager,
-                            const FormData& form,
-                            const FormFieldData& field) override;
   void OnSelectControlSelectionChanged(AndroidAutofillManager* manager,
                                        const FormData& form,
                                        const FormFieldData& field) override;
@@ -132,6 +131,7 @@ class AndroidAutofillProvider : public AutofillProvider,
   void OnDidShowSuggestions() override;
   bool HasPasskeyRequest() override;
   void OnTriggerPasskeyRequest() override;
+  void OnSessionEndedByContextSwitch() override;
 
   // content::WebContentsObserver:
   void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
@@ -150,10 +150,13 @@ class AndroidAutofillProvider : public AutofillProvider,
   // once in OnAfterAskForValuesToFill to determine whether it should continue
   // to suppress the keyboard. Ideally, this would return whether the bottom
   // sheet is currently showing, but Android does not expose that information.
+  // If `kAndroidAutofillDisablePrefillKeyboardSuppression` is enabled, this
+  // only reports the CredMan sheet.
   bool WasBottomSheetJustShown(AutofillManager& manager);
 
   // Returns true if there's possibility for the bottom sheet to show, false
-  // otherwise.
+  // otherwise. If `kAndroidAutofillDisablePrefillKeyboardSuppression` is
+  // enabled, this only considers the CredMan sheet.
   bool IntendsToShowBottomSheet(AutofillManager& manager,
                                 FormGlobalId form,
                                 FieldGlobalId field,
@@ -393,6 +396,11 @@ class AndroidAutofillProvider : public AutofillProvider,
   static constexpr SessionId kMaximumSessionId = SessionId(0xffff);
   // The last assigned session id.
   std::optional<SessionId> last_session_id_;
+
+  // The last form for which `StartNewSession()` was called. Used to record
+  // `kCertificateErrorOnSessionStartUma` once per form. Form ids are unique
+  // across documents, so this does not need to be reset on navigation.
+  std::optional<FormGlobalId> last_form_with_session_start_attempt_;
 
   // The bridge for C++ <-> Java communication.
   std::unique_ptr<AndroidAutofillProviderBridge> bridge_;

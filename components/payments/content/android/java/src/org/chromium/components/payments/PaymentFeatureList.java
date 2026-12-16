@@ -43,6 +43,8 @@ public abstract class PaymentFeatureList {
     public static final String WEB_PAYMENTS_SINGLE_APP_UI_SKIP = "WebPaymentsSingleAppUiSkip";
     public static final String PAYMENT_REQUEST_ENFORCE_LNA_WITH_CLIENT_SECURITY_STATE =
             "PaymentRequestEnforceLNAWithClientSecurityState";
+    public static final String PAYMENT_REQUEST_REJECT_OPAQUE_ORIGINS =
+            "PaymentRequestRejectOpaqueOrigins";
     public static final String PAYMENT_HANDLER_DIALOG_USE_FRAME_ORIGIN_AS_INITIATOR =
             "PaymentHandlerDialogUseFrameOriginAsInitiator";
     public static final String PAYMENT_HANDLER_DIALOG_USE_INITIATOR_IN_URL_LOAD =
@@ -52,6 +54,8 @@ public abstract class PaymentFeatureList {
     public static final String SECURE_PAYMENT_CONFIRMATION = "SecurePaymentConfirmationBrowser";
     public static final String SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE =
             "SecurePaymentConfirmationBbksAllowTeeStorage";
+    public static final String SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE_PRE_S =
+            "SecurePaymentConfirmationBbksAllowTeeStoragePreS";
     public static final String THREE_D_SECURE_TELEMETRY = "ThreeDSecureTelemetry";
 
     /**

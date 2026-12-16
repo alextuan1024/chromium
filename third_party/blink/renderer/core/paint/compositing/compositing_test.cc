@@ -2,34 +2,51 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
+
 #include "base/containers/span.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "cc/base/features.h"
 #include "cc/layers/picture_layer.h"
 #include "cc/layers/recording_source.h"
 #include "cc/layers/surface_layer.h"
+#include "cc/paint/filter_operations.h"
+#include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_op_buffer_iterator.h"
 #include "cc/trees/compositor_commit_data.h"
 #include "cc/trees/effect_node.h"
 #include "cc/trees/layer_tree_host.h"
 #include "cc/trees/scroll_node.h"
 #include "cc/trees/transform_node.h"
+#include "content/test/test_blink_web_unit_test_support.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/web/web_script_source.h"
+#include "third_party/blink/renderer/core/animation/animation.h"
+#include "third_party/blink/renderer/core/animation/compositor_animations.h"
+#include "third_party/blink/renderer/core/animation/element_animations.h"
+#include "third_party/blink/renderer/core/animation/keyframe_effect.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
 #include "third_party/blink/renderer/core/editing/selection_template.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context.h"
+#include "third_party/blink/renderer/core/execution_context/security_context.h"
+#include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+#include "third_party/blink/renderer/core/html/canvas/canvas_performance_monitor.h"
+#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
 #include "third_party/blink/renderer/core/html/html_iframe_element.h"
 #include "third_party/blink/renderer/core/layout/layout_box.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/page/focus_controller.h"
+#include "third_party/blink/renderer/core/paint/frame_paint_security_origin.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
 #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
@@ -38,14 +55,17 @@
 #include "third_party/blink/renderer/core/testing/scoped_mock_overlay_scrollbars.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.h"
 #include "third_party/blink/renderer/platform/graphics/compositor_element_id.h"
+#include "third_party/blink/renderer/platform/graphics/paint/paint_frame_security_origin.h"
 #include "third_party/blink/renderer/platform/testing/find_cc_layer.h"
 #include "third_party/blink/renderer/platform/testing/paint_test_configurations.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/web_test_support.h"
+#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/text/base64.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkCanvas.h"
@@ -146,19 +166,6 @@ class CompositingTest : public PaintTestConfigurations, public testing::Test {
 };
 
 INSTANTIATE_PAINT_TEST_SUITE_P(CompositingTest);
-
-TEST_P(CompositingTest, DisableAndEnableAcceleratedCompositing) {
-  UpdateAllLifecyclePhases();
-  auto* settings = GetLocalFrameView()->GetFrame().GetSettings();
-  size_t num_layers = RootCcLayer()->children().size();
-  EXPECT_GT(num_layers, 1u);
-  settings->SetAcceleratedCompositingEnabled(false);
-  UpdateAllLifecyclePhases();
-  EXPECT_FALSE(paint_artifact_compositor());
-  settings->SetAcceleratedCompositingEnabled(true);
-  UpdateAllLifecyclePhases();
-  EXPECT_EQ(num_layers, RootCcLayer()->children().size());
-}
 
 TEST_P(CompositingTest, DidScrollCallbackAfterScrollableAreaChanges) {
   InitializeWithHTML(*WebView()->MainFrameImpl()->GetFrame(),
@@ -1676,6 +1683,30 @@ class CompositingSimTest : public PaintTestConfigurations, public SimTest {
     return MainFrame().GetFrameView()->GetPaintArtifactCompositor();
   }
 
+  bool HasClipAxisAlignmentRenderSurface() {
+    return std::ranges::any_of(
+        GetPropertyTrees()->effect_tree().nodes(), [](const auto& node) {
+          return node.render_surface_reason ==
+                 cc::RenderSurfaceReason::kClipAxisAlignment;
+        });
+  }
+
+  wtf_size_t CountCompositedAnimations(const char* element_id) {
+    auto* element = GetElementById(element_id);
+    auto* element_animations =
+        element ? element->GetElementAnimations() : nullptr;
+    if (!element_animations) {
+      return 0;
+    }
+    wtf_size_t count = 0;
+    for (const auto& entry : element_animations->Animations()) {
+      if (entry.key->HasActiveAnimationsOnCompositor()) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
   size_t GetPictureLayerTotalOpCount(const cc::Layer* layer) const {
     return static_cast<const cc::PictureLayer*>(layer)
         ->GetRecordingSourceForTesting()
@@ -2938,6 +2969,614 @@ TEST_P(CompositingSimTest, NoRenderSurfaceWithAxisAlignedTransformAnimation) {
     EXPECT_NE(cc::RenderSurfaceReason::kClipAxisAlignment,
               effect_node.render_surface_reason);
   }
+}
+
+namespace {
+
+class ScopedThreadedAnimationEnabled {
+  STACK_ALLOCATED();
+
+ public:
+  ScopedThreadedAnimationEnabled()
+      : was_enabled_(
+            content::TestBlinkWebUnitTestSupport::SetThreadedAnimationEnabled(
+                true)) {}
+  ~ScopedThreadedAnimationEnabled() {
+    content::TestBlinkWebUnitTestSupport::SetThreadedAnimationEnabled(
+        was_enabled_);
+  }
+
+ private:
+  bool was_enabled_;
+};
+
+}  // namespace
+
+TEST_P(CompositingSimTest,
+       RenderSurfaceCreatedAfterSetKeyframesChangesToRotation) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        window.anim = document.getElementById('target').animate(
+            [{ transform: 'translateX(0px)' }, { transform: 'translateX(20px)' }],
+            { duration: 1000000 });
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  auto* target_object = GetElementById("target")->GetLayoutObject();
+  const auto* transform =
+      target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Swap keyframes to a rotating curve whose initial value is still
+  // axis-aligned (rotate(0deg)) so the swap frame has no matrix axis-alignment
+  // change.
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    window.anim.effect.setKeyframes([
+      { transform: 'rotate(0deg)', offset: 0 },
+      { transform: 'rotate(0deg)', offset: 0.25 },
+      { transform: 'rotate(45deg)', offset: 0.5 },
+      { transform: 'rotate(45deg)', offset: 1 },
+    ]);
+  )JS"));
+  Compositor().BeginFrame();
+
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Swapping back to axis-aligned keyframes drops the render surface.
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    window.anim.effect.setKeyframes([
+      { transform: 'translateX(0px)' },
+      { transform: 'translateX(10px)' },
+    ]);
+  )JS"));
+  Compositor().BeginFrame();
+
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+}
+
+TEST_P(CompositingSimTest,
+       RenderSurfaceCreatedAfterAnimationUpdatesToRotation) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  struct Case {
+    const char* name;
+    const char* script;
+    wtf_size_t expected_composited;
+  };
+  const Case kCases[] = {
+      {
+          "cssom_keyframes_mutation",
+          R"JS(
+            const rule = document.getElementById('sheet').sheet.cssRules[0];
+            rule.deleteRule('0%');
+            rule.deleteRule('100%');
+            rule.appendRule('0% { transform: rotate(0deg); }');
+            rule.appendRule('100% { transform: rotate(45deg); }');
+          )JS",
+          1u,
+      },
+      {
+          "animation_name_swap",
+          "document.getElementById('target').style.animationName = 'spin';",
+          1u,
+      },
+      {
+          "custom_property_keyframe_update",
+          R"JS(
+            const target = document.getElementById('target');
+            target.style.setProperty('--start', 'rotate(0deg)');
+            target.style.setProperty('--end', 'rotate(45deg)');
+          )JS",
+          1u,
+      },
+      {
+          "concurrent_waapi_animate",
+          R"JS(
+            document.getElementById('target').animate(
+                [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+                { duration: 1000000 });
+          )JS",
+          // Two simultaneous animations on `transform` are incompatible on cc.
+          0u,
+      },
+      {
+          "concurrent_individual_rotate",
+          R"JS(
+            document.getElementById('target').animate(
+                [{ rotate: '0deg' }, { rotate: '45deg' }],
+                { duration: 1000000 });
+          )JS",
+          2u,
+      },
+      {
+          "animation_effect_swap",
+          R"JS(
+            const target = document.getElementById('target');
+            const anim = target.getAnimations()[0];
+            anim.effect = new KeyframeEffect(
+                target,
+                [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+                { duration: 1000000 });
+          )JS",
+          1u,
+      },
+      {
+          "keyframe_effect_retarget",
+          R"JS(
+            const target = document.getElementById('target');
+            const other = document.getElementById('other');
+            const anim = other.animate(
+                [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+                { duration: 1000000 });
+            anim.effect.target = target;
+          )JS",
+          0u,
+      },
+  };
+
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.name);
+    InitializeWithHTML(R"HTML(
+        <!DOCTYPE html>
+        <style id="sheet">
+          @keyframes slide {
+            0% { transform: var(--start, translateX(0px)); }
+            100% { transform: var(--end, translateX(20px)); }
+          }
+          @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(45deg); }
+          }
+          #target { animation: slide 1000s linear;
+                    width: 100px; height: 100px; overflow: hidden; }
+          #compchild { width: 10px; height: 200px; background: lightblue;
+                       will-change: transform; }
+        </style>
+        <div id="target"><div id="compchild"></div></div>
+        <div id="other"></div>
+    )HTML");
+    Compositor().BeginFrame();
+
+    auto* target_object = GetElementById("target")->GetLayoutObject();
+    const auto* transform =
+        target_object->FirstFragment().PaintProperties()->Transform();
+    ASSERT_TRUE(transform);
+    EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+    EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+    EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+    MainFrame().ExecuteScript(
+        WebScriptSource(WebString::FromUtf8(test_case.script)));
+    Compositor().BeginFrame();
+
+    const auto* paint_properties =
+        target_object->FirstFragment().PaintProperties();
+    transform = paint_properties->Transform();
+    ASSERT_TRUE(transform);
+    EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+    if (const auto* rotate = paint_properties->Rotate()) {
+      EXPECT_FALSE(rotate->TransformAnimationIsAxisAligned());
+    }
+    EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+    EXPECT_EQ(test_case.expected_composited,
+              CountCompositedAnimations("target"));
+  }
+}
+
+TEST_P(CompositingSimTest,
+       RenderSurfacePreservedWhenCSSAnimationHasAPIOverrides) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  // Case 1: setKeyframes() + updateTiming() detach keyframes and timing from
+  // CSS updates; mutating @keyframes + duration to expired axis-aligned must
+  // preserve the rotating render surface and composited animation.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style id="sheet">
+        @keyframes anim {
+          0% { transform: translateX(0px); }
+          100% { transform: translateX(20px); }
+        }
+        #target { animation: anim 1000s linear;
+                  width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+  )HTML");
+  Compositor().BeginFrame();
+
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    const target = document.getElementById('target');
+    const anim = target.getAnimations()[0];
+    anim.effect.setKeyframes([
+      { transform: 'rotate(0deg)' },
+      { transform: 'rotate(45deg)' },
+    ]);
+    anim.effect.updateTiming({ duration: 1000000 });
+    const rule = document.getElementById('sheet').sheet.cssRules[0];
+    rule.deleteRule('100%');
+    rule.appendRule('100% { transform: translateX(30px); }');
+    target.style.animationDuration = '0s';
+  )JS"));
+  Compositor().BeginFrame();
+
+  auto* target_object = GetElementById("target")->GetLayoutObject();
+  const auto* transform =
+      target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Case 2: updateTiming() alone preserves the active duration while CSS
+  // mutates @keyframes to rotate and sets animation-duration: 0s.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style id="sheet">
+        @keyframes anim {
+          0% { transform: translateX(0px); }
+          100% { transform: translateX(20px); }
+        }
+        #target { animation: anim 1000s linear;
+                  width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+  )HTML");
+  Compositor().BeginFrame();
+
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    const target = document.getElementById('target');
+    const anim = target.getAnimations()[0];
+    anim.effect.updateTiming({ duration: 1000000 });
+    const rule = document.getElementById('sheet').sheet.cssRules[0];
+    rule.deleteRule('0%');
+    rule.deleteRule('100%');
+    rule.appendRule('0% { transform: rotate(0deg); }');
+    rule.appendRule('100% { transform: rotate(45deg); }');
+    target.style.animationDuration = '0s';
+  )JS"));
+  Compositor().BeginFrame();
+
+  target_object = GetElementById("target")->GetLayoutObject();
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+}
+
+TEST_P(CompositingSimTest,
+       RenderSurfaceCreatedAfterBeforePhaseAnimationUpdatesToRotation) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  // Case 1: setKeyframes() during the before phase (fill: none, no sampled
+  // effect) updates axis alignment before the active phase starts.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        window.anim = document.getElementById('target').animate(
+            [{ transform: 'translateX(0px)' }, { transform: 'translateX(20px)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' });
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  auto* target_object = GetElementById("target")->GetLayoutObject();
+  const auto* transform =
+      target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    window.anim.effect.setKeyframes([
+      { transform: 'rotate(0deg)' },
+      { transform: 'rotate(45deg)' },
+    ]);
+  )JS"));
+  Compositor().BeginFrame();
+
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Case 2: canceling a before-phase axis-aligned animation and playing a
+  // pre-snapshotted idle rotating before-phase animation without triggering a
+  // style recalc must defer compositing until the render surface exists.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        const target = document.getElementById('target');
+        window.a1 = target.animate(
+            [{ transform: 'translateX(0px)' }, { transform: 'translateX(20px)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' });
+        window.a2 = new Animation(new KeyframeEffect(
+            target,
+            [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' }));
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  target_object = GetElementById("target")->GetLayoutObject();
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.a1.cancel(); window.a2.play();"));
+  // Entering current state in the before phase invalidates target style so
+  // PrePaint allocates kClipAxisAlignment before a2 starts on the compositor
+  // in the same frame.
+  Compositor().BeginFrame();
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Case 3: two simultaneous before-phase rotating animations on a
+  // `will-change: transform, rotate` target with no prior animation both
+  // composite with kClipAxisAlignment in the same frame.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden;
+                  will-change: transform, rotate; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        const target = document.getElementById('target');
+        window.a1 = new Animation(new KeyframeEffect(
+            target,
+            [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' }));
+        window.a2 = new Animation(new KeyframeEffect(
+            target,
+            [{ rotate: '0deg' }, { rotate: '45deg' }],
+            { duration: 1000000, delay: 500000, fill: 'none' }));
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.a1.play(); window.a2.play();"));
+  Compositor().BeginFrame();
+  target_object = GetElementById("target")->GetLayoutObject();
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->HasActiveTransformAnimation());
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(2u, CountCompositedAnimations("target"));
+}
+
+TEST_P(CompositingSimTest,
+       NonCurrentDisplayLockedOrStaleRotationDoesNotBypassAxisAlignment) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  // Case 1: a non-current rotating animation (in endDelay or playbackRate=0)
+  // alongside an axis-aligned animation must not dirty paint properties or
+  // block its ready promise.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        const target = document.getElementById('target');
+        window.a1 = target.animate(
+            [{ translate: '0px' }, { translate: '20px' }],
+            { duration: 1000000 });
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    {
+      let readyCount = 0;
+      const a2 = target.animate(
+          [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+          { duration: 1000, endDelay: 500000, fill: 'none' });
+      a2.currentTime = 2000;
+      a2.ready.then(() => { document.body.dataset.readyCount = ++readyCount; });
+      const a3 = target.animate(
+          [{ rotate: '0deg' }, { rotate: '45deg' }],
+          { duration: 1000000, delay: 500000, fill: 'none' });
+      a3.playbackRate = 0;
+      a3.ready.then(() => { document.body.dataset.readyCount = ++readyCount; });
+    }
+  )JS"));
+  Compositor().BeginFrame();
+  test::RunPendingTasks();
+  GetDocument().GetAgent().PerformMicrotaskCheckpoint();
+  EXPECT_FALSE(
+      GetElementById("target")->GetLayoutObject()->NeedsPaintPropertyUpdate());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+  EXPECT_EQ("2", GetDocument().body()->getAttribute(
+                     AtomicString("data-ready-count")));
+
+  // Case 2: a display-locked ancestor skips PrePaint; the pending rotating
+  // animation must fail closed instead of compositing on a stale node.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="lock"><div id="target"><div id="compchild"></div></div></div>
+      <script>
+        const target = document.getElementById('target');
+        window.a1 = target.animate(
+            [{ transform: 'translateX(0px)' }, { transform: 'translateX(20px)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' });
+        window.a2 = new Animation(new KeyframeEffect(
+            target,
+            [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' }));
+      </script>
+  )HTML");
+  Compositor().BeginFrame();
+
+  MainFrame().ExecuteScript(WebScriptSource(R"JS(
+    document.getElementById('lock').style.contentVisibility = 'hidden';
+    window.a1.cancel();
+    window.a2.play();
+  )JS"));
+  Compositor().BeginFrame();
+  if (Compositor().NeedsBeginFrame()) {
+    Compositor().BeginFrame();
+  }
+  EXPECT_EQ(0u, CountCompositedAnimations("target"));
+
+  // Case 3: CheckCanStartElementOnCompositor fails closed if a non-axis-aligned
+  // animation targets a stale TransformPaintPropertyNode before PrePaint runs,
+  // then succeeds once style recalc and PrePaint allocate kClipAxisAlignment.
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden;
+                  will-change: transform, rotate; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+      <script>
+        const target = document.getElementById('target');
+        window.a1 = target.animate(
+            [{ transform: 'rotate(0deg)' }, { transform: 'rotate(45deg)' }],
+            { duration: 1000000, delay: 500000, fill: 'none' });
+        window.a2 = target.animate(
+            [{ rotate: '0deg' }, { rotate: '45deg' }],
+            { duration: 1000000, delay: 500000, fill: 'none' });
+      </script>
+  )HTML");
+  // Frame 1 snapshots keyframes on a1 and a2 and composites both.
+  Compositor().BeginFrame();
+  ASSERT_EQ(2u, CountCompositedAnimations("target"));
+
+  // Cancel both so TransformPaintPropertyNodes return to clean axis-aligned
+  // state (!HasActiveTransformAnimation()) while retaining snapshots.
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.a1.cancel(); window.a2.cancel();"));
+  Compositor().BeginFrame();
+  ASSERT_EQ(0u, CountCompositedAnimations("target"));
+  ASSERT_FALSE(HasClipAxisAlignmentRenderSurface());
+
+  Element* target = GetElementById("target");
+  ElementAnimations* element_animations = target->GetElementAnimations();
+  ASSERT_TRUE(element_animations);
+  wtf_size_t checked = 0;
+  for (const auto& entry : element_animations->Animations()) {
+    auto* effect = DynamicTo<KeyframeEffect>(entry.key->effect());
+    ASSERT_TRUE(effect);
+    AnimationCompositingDecisionState state;
+    state.disposition = CompositorAnimations::kNoFailure;
+    EXPECT_EQ(
+        CompositorAnimations::kTargetHasInvalidCompositingState,
+        CompositorAnimations::CheckCanStartAnimationOnCompositor(
+            effect->SpecifiedTiming(), effect->NormalizedTiming(), *target,
+            entry.key, state, *effect->Model(), paint_artifact_compositor(),
+            /*animation_playback_rate=*/1.0));
+    ++checked;
+  }
+  EXPECT_EQ(2u, checked);
+
+  // Playing triggers style recalc + PrePaint, allocates kClipAxisAlignment,
+  // and composites both animations.
+  MainFrame().ExecuteScript(
+      WebScriptSource("window.a1.play(); window.a2.play();"));
+  Compositor().BeginFrame();
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(2u, CountCompositedAnimations("target"));
+}
+
+TEST_P(CompositingSimTest,
+       RenderSurfaceCreatedAfterTransitionRetargetedToRotation) {
+  ScopedThreadedAnimationEnabled threaded_animations;
+  InitializeWithHTML(R"HTML(
+      <!DOCTYPE html>
+      <style>
+        #target { width: 100px; height: 100px; overflow: hidden;
+                  transform: matrix(1, 0, 0, 1, 0, 0);
+                  transition: transform 1000s linear; }
+        #compchild { width: 10px; height: 200px; background: lightblue;
+                     will-change: transform; }
+      </style>
+      <div id="target"><div id="compchild"></div></div>
+  )HTML");
+  Compositor().BeginFrame();
+
+  MainFrame().ExecuteScript(
+      WebScriptSource("document.getElementById('target').style.transform = "
+                      "'matrix(1, 0, 0, 1, 20, 0)';"));
+  Compositor().BeginFrame();
+
+  auto* target_object = GetElementById("target")->GetLayoutObject();
+  const auto* transform =
+      target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_TRUE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_FALSE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
+
+  // Retarget the running axis-aligned matrix() transition to a 2D rotation
+  // matrix() so interpolation stays 2D without forcing a 3D compositing change.
+  MainFrame().ExecuteScript(
+      WebScriptSource("document.getElementById('target').style.transform = "
+                      "'matrix(0.7, 0.7, -0.7, 0.7, 0, 0)';"));
+  Compositor().BeginFrame();
+
+  transform = target_object->FirstFragment().PaintProperties()->Transform();
+  ASSERT_TRUE(transform);
+  EXPECT_FALSE(transform->TransformAnimationIsAxisAligned());
+  EXPECT_TRUE(HasClipAxisAlignmentRenderSurface());
+  EXPECT_EQ(1u, CountCompositedAnimations("target"));
 }
 
 TEST_P(CompositingSimTest, PromoteCrossOriginIframe) {
@@ -5118,19 +5757,31 @@ TEST_P(CompositingSimTest, CanvasDrawElementDocumentDomainIsolation) {
   SkBitmap initial = playback_target();
   EXPECT_EQ(initial.getColor(10, 10), SkColorSetRGB(255, 0, 0));
   EXPECT_EQ(initial.getColor(10, 60), SkColorSetRGB(0, 0, 255));
+  EXPECT_TRUE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*same_doc->GetFrame())));
+  EXPECT_FALSE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*cross_doc->GetFrame())));
 
-  // Relaxing `document.domain` only on the parent makes `same` cross-origin to
-  // its parent, dynamically invalidating descendant PaintLayer subsequences and
-  // omitting `same`.
+  // Relaxing `document.domain` only on the parent does not affect strict
+  // HTML same-origin readback: `same` stays painted red (and is not spuriously
+  // composited out of the drawable record), while `cross` stays omitted.
   ClassicScript::CreateUnspecifiedScript("document.domain = 'example.com';")
       ->RunScript(GetDocument().domWindow());
   Compositor().BeginFrame();
   SkBitmap asymmetric = playback_target();
-  EXPECT_EQ(asymmetric.getColor(10, 10), SkColorSetRGB(0, 0, 255));
+  EXPECT_EQ(asymmetric.getColor(10, 10), SkColorSetRGB(255, 0, 0));
   EXPECT_EQ(asymmetric.getColor(10, 60), SkColorSetRGB(0, 0, 255));
+  EXPECT_TRUE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*same_doc->GetFrame())));
+  EXPECT_FALSE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*cross_doc->GetFrame())));
 
-  // Relaxing `document.domain` on both subframes restores `same`, while `cross`
-  // (`b.example.com`) remains omitted despite `document.domain` access.
+  // Relaxing `document.domain` on both subframes leaves `same` painted, while
+  // `cross` (`b.example.com`) remains omitted despite `document.domain` access.
   ClassicScript::CreateUnspecifiedScript("document.domain = 'example.com';")
       ->RunScript(same_doc->domWindow());
   ClassicScript::CreateUnspecifiedScript("document.domain = 'example.com';")
@@ -5139,6 +5790,393 @@ TEST_P(CompositingSimTest, CanvasDrawElementDocumentDomainIsolation) {
   SkBitmap both_relaxed = playback_target();
   EXPECT_EQ(both_relaxed.getColor(10, 10), SkColorSetRGB(255, 0, 0));
   EXPECT_EQ(both_relaxed.getColor(10, 60), SkColorSetRGB(0, 0, 255));
+  EXPECT_TRUE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*same_doc->GetFrame())));
+  EXPECT_FALSE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*cross_doc->GetFrame())));
+}
+
+TEST_P(CompositingSimTest, CanvasDrawElementSubframeAgentClusterIsolation) {
+  ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
+
+  SimRequest main_resource("https://a.example.com/test.html", "text/html");
+  SimRequest same_origin_sub("https://a.example.com/same.html", "text/html");
+  LoadURL("https://a.example.com/test.html");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; }</style>
+    <canvas id="canvas" width="100" height="100" content=drawable>
+      <div id="target" drawable
+           style="width: 100px; height: 100px; background: rgb(0, 0, 255);">
+        <iframe id="same" src="https://a.example.com/same.html"
+                style="display: block; width: 50px; height: 50px; border: none;"></iframe>
+      </div>
+    </canvas>
+  )HTML");
+  same_origin_sub.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; background: rgb(255, 0, 0); }</style>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* target = GetElementById("target");
+  Document* same_doc =
+      To<HTMLIFrameElement>(GetElementById("same"))->contentDocument();
+  auto target_color = [&]() {
+    auto record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+        target->GetDomNodeId());
+    EXPECT_TRUE(record);
+    return PlaybackToBitmap(record->record, 100, 100).getColor(10, 10);
+  };
+
+  EXPECT_EQ(target_color(), SkColorSetRGB(255, 0, 0));
+  EXPECT_TRUE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*same_doc->GetFrame())));
+
+  // A same-origin subframe in a different agent cluster is omitted.
+  same_doc->domWindow()->GetSecurityContext().SetSecurityOriginForTesting(
+      same_doc->domWindow()
+          ->GetMutableSecurityOrigin()
+          ->GetOriginForAgentCluster(base::UnguessableToken::Create()));
+  EXPECT_FALSE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      PaintFrameSecurityOriginForFrame(*same_doc->GetFrame())));
+  same_doc->GetLayoutView()->InvalidatePaintForViewAndDescendants();
+  To<LayoutBoxModelObject>(target->GetLayoutObject())
+      ->Layer()
+      ->SetNeedsRepaint();
+  UpdateAllLifecyclePhases();
+  EXPECT_EQ(target_color(), SkColorSetRGB(0, 0, 255));
+}
+
+TEST_P(CompositingSimTest, CanvasDrawElementCrossOrigin) {
+  ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
+
+  SimRequest main_resource("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; }</style>
+    <canvas id="canvas" width="100" height="100" content=drawable>
+      <div id="target" drawable
+           style="width: 100px; height: 100px; background: rgb(0, 255, 0);
+                  filter: invert(0);">
+        <canvas id="nested_canvas" width="20" height="20"
+                style="display: block;"></canvas>
+        <div style="width: 20px; height: 20px; backdrop-filter: invert(1);"></div>
+      </div>
+    </canvas>
+    <script>
+      const ctx = document.getElementById('nested_canvas').getContext('2d');
+      ctx.fillStyle = 'rgb(255, 0, 0)';
+      ctx.fillRect(0, 0, 20, 20);
+    </script>
+  )HTML");
+  CanvasRenderingContext::GetCanvasPerformanceMonitor().ResetForTesting();
+  Compositor().BeginFrame();
+
+  auto* canvas = To<HTMLCanvasElement>(GetElementById("canvas"));
+  Element* target = GetElementById("target");
+  {
+    auto record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+        target->GetDomNodeId());
+    ASSERT_TRUE(record);
+    SkBitmap bitmap = PlaybackToBitmap(record->record, 100, 100);
+    EXPECT_EQ(bitmap.getColor(10, 10), SkColorSetRGB(255, 0, 0));
+    EXPECT_EQ(bitmap.getColor(60, 60), SkColorSetRGB(0, 255, 0));
+  }
+
+  // Flip the document's SecurityOrigin and update `target`'s drawable origin
+  // without repainting its chunks (simulating stale cross-origin chunks,
+  // nested canvas placeholders, filters, and backdrop-filters remaining in the
+  // drawable's layer): all mismatched chunks are omitted.
+  GetDocument()
+      .GetExecutionContext()
+      ->GetSecurityContext()
+      .SetSecurityOriginForTesting(SecurityOrigin::CreateUniqueOpaque());
+  target->GetLayoutBox()->SetNeedsPaintPropertyUpdate();
+  UpdateAllLifecyclePhasesExceptPaint();
+  MainFrame()
+      .GetFrameView()
+      ->GetLayoutView()
+      ->Layer()
+      ->ClearNeedsRepaintRecursively();
+  UpdateAllLifecyclePhases();
+  {
+    auto record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+        target->GetDomNodeId());
+    ASSERT_TRUE(record);
+    SkBitmap bitmap = PlaybackToBitmap(record->record, 100, 100);
+    EXPECT_EQ(bitmap.getColor(10, 10), SK_ColorTRANSPARENT);
+    EXPECT_EQ(bitmap.getColor(10, 30), SK_ColorTRANSPARENT);
+    EXPECT_EQ(bitmap.getColor(60, 60), SK_ColorTRANSPARENT);
+
+    DummyExceptionStateForTesting exception_state;
+    EXPECT_TRUE(canvas->captureElementImage(target, exception_state));
+    EXPECT_FALSE(exception_state.HadException());
+  }
+}
+
+TEST_P(CompositingSimTest,
+       CanvasDrawElementNestedSameOriginInCrossOriginFrame) {
+  ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
+
+  SimRequest main_a1("https://example.com/a1.html", "text/html");
+  SimRequest in_canvas_b("https://crossorigin.example.org/in_canvas_b.html",
+                         "text/html");
+  SimRequest in_canvas_a2("https://example.com/in_canvas_a2.html", "text/html");
+  SimRequest cross_b("https://crossorigin.example.org/b.html", "text/html");
+  SimRequest nested_a2("https://example.com/a2.html", "text/html");
+  SimRequest nested_a3("https://example.com/a3.html", "text/html");
+
+  LoadURL("https://example.com/a1.html");
+  main_a1.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; }</style>
+    <iframe id="iframe_b" src="https://crossorigin.example.org/b.html"
+            style="display: block; width: 100px; height: 100px; border: none;"></iframe>
+    <canvas width="100" height="100" content=drawable>
+      <div id="a1_drawable" drawable
+           style="width: 100px; height: 100px; background: rgb(0, 255, 0);">
+        <iframe src="https://crossorigin.example.org/in_canvas_b.html"
+                style="display: block; width: 50px; height: 50px; border: none;"></iframe>
+      </div>
+    </canvas>
+  )HTML");
+  in_canvas_b.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; background: rgb(255, 0, 0); }</style>
+    <iframe src="https://example.com/in_canvas_a2.html"
+            style="display: block; width: 50px; height: 50px; border: none;"></iframe>
+  )HTML");
+  in_canvas_a2.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; background: rgb(255, 0, 0); }</style>
+  )HTML");
+  cross_b.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; background: rgb(255, 0, 0); }</style>
+    <iframe id="iframe_a2" src="https://example.com/a2.html"
+            style="display: block; width: 50px; height: 50px; border: none;"></iframe>
+  )HTML");
+  nested_a2.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; }</style>
+    <canvas width="50" height="50" content=drawable>
+      <div id="a2_drawable" drawable
+           style="width: 50px; height: 50px; background: rgb(255, 0, 255);">
+        <iframe src="https://example.com/a3.html"
+                style="display: block; width: 20px; height: 20px; border: none;"></iframe>
+      </div>
+    </canvas>
+  )HTML");
+  nested_a3.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; background: rgb(0, 0, 255); }</style>
+  )HTML");
+  Compositor().BeginFrame();
+
+  Element* a1_drawable = GetElementById("a1_drawable");
+  Document* b_doc =
+      To<HTMLIFrameElement>(GetElementById("iframe_b"))->contentDocument();
+  Document* a2_doc =
+      To<HTMLIFrameElement>(b_doc->getElementById(AtomicString("iframe_a2")))
+          ->contentDocument();
+  Element* a2_drawable = a2_doc->getElementById(AtomicString("a2_drawable"));
+
+  // `in_canvas_b` / `in_canvas_a2` (at 0,0..50,50) are omitted from `A1`.
+  {
+    auto a1_record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+        a1_drawable->GetDomNodeId());
+    ASSERT_TRUE(a1_record);
+    SkBitmap a1_bitmap = PlaybackToBitmap(a1_record->record, 100, 100);
+    EXPECT_EQ(a1_bitmap.getColor(10, 10), SkColorSetRGB(0, 255, 0));
+    EXPECT_EQ(a1_bitmap.getColor(60, 60), SkColorSetRGB(0, 255, 0));
+  }
+
+  // Painted chunks in `A2` are isolated from `A1` via
+  // `same_origin_root_frame_token_` despite sharing `https://example.com`.
+  PaintLayer* a2_drawable_layer = a2_drawable->GetLayoutBox()->Layer();
+  const PaintFrameSecurityOrigin* a2_chunk_origin = nullptr;
+  for (const auto& chunk :
+       GetDocument().View()->GetPaintArtifact().GetPaintChunks()) {
+    if (chunk.id.client_id == a2_drawable_layer->Id()) {
+      a2_chunk_origin = chunk.frame_origin.Get();
+      break;
+    }
+  }
+  ASSERT_TRUE(a2_chunk_origin);
+  EXPECT_FALSE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*GetDocument().GetFrame()),
+      a2_chunk_origin));
+  EXPECT_TRUE(PaintFrameSecurityOrigin::CanReadBack(
+      PaintFrameSecurityOriginForFrame(*a2_doc->GetFrame()), a2_chunk_origin));
+
+  // Meanwhile, `A2`'s own drawable succeeds and includes same-origin child
+  // `A3`.
+  {
+    auto a2_record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+        a2_drawable->GetDomNodeId());
+    ASSERT_TRUE(a2_record);
+    SkBitmap a2_bitmap = PlaybackToBitmap(a2_record->record, 50, 50);
+    EXPECT_EQ(a2_bitmap.getColor(10, 10), SkColorSetRGB(0, 0, 255));
+    EXPECT_EQ(a2_bitmap.getColor(40, 40), SkColorSetRGB(255, 0, 255));
+  }
+}
+
+TEST_P(CompositingSimTest, CanvasDrawElementLocalFeImage) {
+  ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
+
+  SimRequest main_resource("https://example.com/test.html", "text/html");
+  LoadURL("https://example.com/test.html");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>body { margin: 0; }</style>
+    <svg width="0" height="0" style="position: absolute;">
+      <defs>
+        <filter id="f" x="0" y="0" width="1" height="1">
+          <feImage href="#src"/>
+        </filter>
+        <rect id="src" width="50" height="50" fill="rgb(255, 0, 0)"/>
+      </defs>
+    </svg>
+    <div id="normal"
+         style="width: 50px; height: 50px; background: rgb(0, 255, 0);
+                filter: url(#f);"></div>
+    <canvas width="50" height="50" content=drawable>
+      <div id="target" drawable
+           style="width: 50px; height: 50px; background: rgb(0, 255, 0);
+                  filter: url(#f);"></div>
+    </canvas>
+  )HTML");
+  Compositor().BeginFrame();
+
+  // Normal rendering preserves the local-element <feImage> filter (displaying
+  // the red <rect>) while marking its PaintFilter read-back disallowed.
+  const auto* filter_effect = GetElementById("normal")
+                                  ->GetLayoutBox()
+                                  ->FirstFragment()
+                                  .PaintProperties()
+                                  ->Filter();
+  ASSERT_TRUE(filter_effect && filter_effect->Filter());
+  const cc::FilterOperations& cc_filters =
+      filter_effect->Filter()->AsCcFilterOperations();
+  ASSERT_EQ(cc_filters.size(), 1u);
+  ASSERT_TRUE(cc_filters.at(0).image_filter());
+  EXPECT_TRUE(
+      cc_filters.at(0).image_filter()->has_read_back_disallowed_content());
+
+  SkBitmap normal_bitmap =
+      PlaybackToBitmap(GetDocument().View()->GetPaintArtifact().GetPaintRecord(
+                           PropertyTreeState::Root()),
+                       50, 50);
+  EXPECT_EQ(normal_bitmap.getColor(10, 10), SkColorSetRGB(255, 0, 0));
+
+  // Read-back for the canvas drawable strips the local-element <feImage>
+  // filter, leaving only the drawable's own green background.
+  auto record = paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+      GetElementById("target")->GetDomNodeId());
+  ASSERT_TRUE(record);
+  SkBitmap drawable_bitmap = PlaybackToBitmap(record->record, 50, 50);
+  EXPECT_EQ(drawable_bitmap.getColor(10, 10), SkColorSetRGB(0, 255, 0));
+}
+
+TEST_P(CompositingSimTest, TopLayerDrawableInNestedCanvasNotMerged) {
+  InitializeWithHTML(R"HTML(
+    <!DOCTYPE html>
+    <canvas id="parent_canvas" width="200" height="200" content=drawable>
+      <div id="parent_child" drawable style="width: 100px; height: 100px;">
+        <canvas id="nested_canvas" width="100" height="100" content=drawable>
+          <div id="popover_child" drawable popover="manual" style="width: 50px; height: 50px; background: green; will-change: opacity;"></div>
+        </canvas>
+      </div>
+    </canvas>
+    <canvas id="top_canvas" width="100" height="100" content=drawable popover="manual">
+      <div id="top_canvas_drawable" drawable style="width: 50px; height: 50px;">
+        <div id="top_canvas_descendant" style="width: 10px; height: 10px; will-change: opacity;"></div>
+      </div>
+    </canvas>
+  )HTML");
+
+  auto* popover = To<HTMLElement>(GetElementById("popover_child"));
+  popover->showPopover(ASSERT_NO_EXCEPTION);
+  auto* top_canvas = To<HTMLElement>(GetElementById("top_canvas"));
+  top_canvas->showPopover(ASSERT_NO_EXCEPTION);
+  Compositor().BeginFrame();
+
+  EXPECT_TRUE(CcLayerByDOMElementId("parent_child"));
+  EXPECT_TRUE(CcLayerByDOMElementId("top_canvas_drawable"));
+  EXPECT_FALSE(CcLayerByDOMElementId("top_canvas_descendant"));
+  auto* popover_layer = CcLayerByDOMElementId("popover_child");
+  ASSERT_TRUE(popover_layer);
+  EXPECT_FALSE(popover_layer->canvas_drawable_id());
+  EXPECT_FALSE(paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+      popover->GetDomNodeId()));
+
+  auto parent_child_record =
+      paint_artifact_compositor()->GetCanvasDrawablePaintRecord(
+          GetElementById("parent_child")->GetDomNodeId());
+  ASSERT_TRUE(parent_child_record);
+  SkBitmap bitmap = PlaybackToBitmap(parent_child_record->record, 100, 100);
+  EXPECT_EQ(bitmap.getColor(25, 25), SK_ColorTRANSPARENT);
+}
+
+TEST_P(CompositingSimTest, TopLayerIframeInCanvasCompositing) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  SimRequest escaped_frame("https://example.com/escaped.html", "text/html");
+  SimRequest contained_frame("https://example.com/contained.html", "text/html");
+  LoadURL("https://example.com/");
+
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <canvas id="outer_canvas" width="200" height="200" content=drawable>
+      <div id="escaped_popover" popover="manual" style="width: 100px; height: 100px;">
+        <iframe id="escaped_iframe" src="https://example.com/escaped.html"
+                style="display: block; width: 100px; height: 100px; border: none;"></iframe>
+      </div>
+    </canvas>
+    <canvas id="top_canvas" width="200" height="200" content=drawable popover="manual">
+      <div id="top_drawable" drawable style="width: 100px; height: 100px;">
+        <iframe id="contained_iframe" src="https://example.com/contained.html"
+                style="display: block; width: 100px; height: 100px; border: none;"></iframe>
+      </div>
+    </canvas>
+  )HTML");
+  escaped_frame.Complete(R"HTML(
+    <!DOCTYPE html>
+    <div id="escaped_target" style="width: 20px; height: 20px; will-change: opacity;"></div>
+  )HTML");
+  contained_frame.Complete(R"HTML(
+    <!DOCTYPE html>
+    <div id="contained_target" style="width: 20px; height: 20px; will-change: opacity;"></div>
+  )HTML");
+
+  auto* escaped_popover = To<HTMLElement>(GetElementById("escaped_popover"));
+  escaped_popover->showPopover(ASSERT_NO_EXCEPTION);
+  auto* top_canvas = To<HTMLElement>(GetElementById("top_canvas"));
+  top_canvas->showPopover(ASSERT_NO_EXCEPTION);
+  Compositor().BeginFrame();
+
+  auto* escaped_iframe =
+      To<HTMLIFrameElement>(GetElementById("escaped_iframe"));
+  Document* escaped_doc = escaped_iframe->contentDocument();
+  ASSERT_TRUE(escaped_doc);
+  Element* escaped_target =
+      escaped_doc->getElementById(AtomicString("escaped_target"));
+  EXPECT_TRUE(escaped_target);
+  EXPECT_TRUE(CcLayerByDOMElementId("escaped_target"));
+
+  auto* contained_iframe =
+      To<HTMLIFrameElement>(GetElementById("contained_iframe"));
+  Document* contained_doc = contained_iframe->contentDocument();
+  ASSERT_TRUE(contained_doc);
+  Element* contained_target =
+      contained_doc->getElementById(AtomicString("contained_target"));
+  EXPECT_TRUE(contained_target);
+  EXPECT_FALSE(CcLayerByDOMElementId("contained_target"));
 }
 
 }  // namespace blink

@@ -23,10 +23,14 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.layouts.LayoutManager;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider.LayoutStateObserver;
 import org.chromium.chrome.browser.layouts.LayoutType;
+import org.chromium.chrome.browser.omnibox.FuseboxSessionState;
+import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.toolbar.ToolbarManager;
 import org.chromium.chrome.browser.ui.ExclusiveAccessManager;
 import org.chromium.components.omnibox.AutocompleteInput;
+import org.chromium.components.omnibox.AutocompleteInput.DisplayState;
 import org.chromium.components.omnibox.OmniboxFocusReason;
 import org.chromium.components.omnibox.TextSelection;
 import org.chromium.ui.KeyboardVisibilityDelegate;
@@ -40,10 +44,11 @@ import java.util.function.Supplier;
 @NullMarked
 public class ActivityRecreationController {
     public static final String TAG_PERSIST_ACROSS_REBOOTS = "PersistAcrossReboots";
-    public static final String URL_BAR_EDIT_TEXT = "URL_BAR_EDIT_TEXT";
-    public static final String IS_TAB_SWITCHER_SHOWN = "IS_TAB_SWITCHER_SHOWN";
 
+    static final String URL_BAR_EDIT_TEXT = "URL_BAR_EDIT_TEXT";
+    static final String IS_TAB_SWITCHER_SHOWN = "IS_TAB_SWITCHER_SHOWN";
     static final String ACTIVITY_RECREATION_UI_STATE = "activity_recreation_ui_state";
+
     private final OneshotSupplier<ToolbarManager> mToolbarManagerSupplier;
     private final MonotonicObservableSupplier<LayoutManager> mLayoutManagerSupplier;
     private final ActivityTabProvider mActivityTabProvider;
@@ -97,10 +102,8 @@ public class ActivityRecreationController {
         }
 
         var layoutManager = mLayoutManagerSupplier.get();
-        if (layoutManager != null) {
-            if (layoutManager.isLayoutVisible(LayoutType.HUB)) {
-                mRetainedUiState.mIsTabSwitcherShown = true;
-            }
+        if (layoutManager != null && layoutManager.isLayoutVisible(LayoutType.HUB)) {
+            mRetainedUiState.mIsTabSwitcherShown = true;
         }
 
         if (mExclusiveAccessManager != null) {
@@ -128,6 +131,49 @@ public class ActivityRecreationController {
     }
 
     /**
+     * Saves the relevant UI state to {@link PersistableBundle} when the activity state is persisted
+     * across reboots or app updates. Expected to be invoked during {@code
+     * Activity#onSaveInstanceState(Bundle, PersistableBundle)}.
+     *
+     * @param outPersistentState The {@link PersistableBundle} where the UI state will be saved.
+     */
+    public void savePersistentState(PersistableBundle outPersistentState) {
+        var toolbarManager = mToolbarManagerSupplier.get();
+        if (toolbarManager != null && toolbarManager.isUrlBarFocused()) {
+            outPersistentState.putString(
+                    URL_BAR_EDIT_TEXT, toolbarManager.getUrlBarTextWithoutAutocomplete());
+        }
+        var layoutManager = mLayoutManagerSupplier.get();
+        if (layoutManager != null) {
+            outPersistentState.putBoolean(
+                    IS_TAB_SWITCHER_SHOWN, layoutManager.isLayoutVisible(LayoutType.HUB));
+        }
+    }
+
+    /**
+     * Clears any saved tab switcher state from the recreation bundles so the Hub is not restored
+     * over a newly created initial tab.
+     *
+     * @param savedInstanceState The {@link Bundle} used for activity recreation, or {@code null}.
+     * @param persistentState The {@link PersistableBundle} persisted across reboots/updates, or
+     *     {@code null}.
+     */
+    public static void clearSavedTabSwitcherState(
+            @Nullable Bundle savedInstanceState, @Nullable PersistableBundle persistentState) {
+        if (savedInstanceState != null) {
+            ActivityRecreationUiState uiState =
+                    IntentUtils.safeGetParcelable(savedInstanceState, ACTIVITY_RECREATION_UI_STATE);
+            if (uiState != null) {
+                uiState.mIsTabSwitcherShown = false;
+                savedInstanceState.putParcelable(ACTIVITY_RECREATION_UI_STATE, uiState);
+            }
+        }
+        if (persistentState != null) {
+            persistentState.remove(IS_TAB_SWITCHER_SHOWN);
+        }
+    }
+
+    /**
      * Restores the relevant UI state when the activity is recreated on a device fold transition,
      * density change or UI mode type change.
      *
@@ -147,7 +193,11 @@ public class ActivityRecreationController {
         ToolbarManager toolbarManager = assertNonNull(mToolbarManagerSupplier.get());
         if (uiState.mIsUrlBarFocused && toolbarManager != null) {
             restoreOmniboxState(
-                    toolbarManager, layoutManager, mLayoutStateHandler, uiState.mUrlBarEditText);
+                    toolbarManager,
+                    mActivityTabProvider,
+                    layoutManager,
+                    mLayoutStateHandler,
+                    uiState.mUrlBarEditText);
         }
         restoreKeyboardState(uiState, mActivityTabProvider, layoutManager, mLayoutStateHandler);
         restoreTabSwitcherState(uiState.mIsTabSwitcherShown, layoutManager);
@@ -179,7 +229,12 @@ public class ActivityRecreationController {
         String urlBarEditText = outPersistentState.getString(URL_BAR_EDIT_TEXT, "");
         ToolbarManager toolbarManager = assertNonNull(mToolbarManagerSupplier.get());
         if (!urlBarEditText.isEmpty() && toolbarManager != null) {
-            restoreOmniboxState(toolbarManager, layoutManager, mLayoutStateHandler, urlBarEditText);
+            restoreOmniboxState(
+                    toolbarManager,
+                    mActivityTabProvider,
+                    layoutManager,
+                    mLayoutStateHandler,
+                    urlBarEditText);
             if (ChromeFeatureList.sPersistAcrossRebootsDebugLogs.isEnabled()) {
                 Log.i(TAG_PERSIST_ACROSS_REBOOTS, "Restored persistent url text.");
             }
@@ -274,13 +329,14 @@ public class ActivityRecreationController {
 
     private static void restoreOmniboxState(
             ToolbarManager toolbarManager,
+            ActivityTabProvider activityTabProvider,
             LayoutManager layoutManager,
             Handler layoutStateHandler,
             @Nullable String urlBarEditText) {
         restoreUiStateOnLayoutDoneShowing(
                 layoutManager,
                 layoutStateHandler,
-                () -> setUrlBarFocusAndText(toolbarManager, urlBarEditText));
+                () -> setUrlBarFocusAndText(toolbarManager, activityTabProvider, urlBarEditText));
     }
 
     private static void restoreKeyboardState(
@@ -300,7 +356,8 @@ public class ActivityRecreationController {
     private static void restoreTabSwitcherState(
             boolean isTabSwitcherShown, LayoutManager layoutManager) {
         if (!isTabSwitcherShown || TabSwitcherUtils.isGridTabSwitcherDisabled()) return;
-        layoutManager.showLayout(LayoutType.HUB, false);
+        TabSwitcherUtils.showHubLayout(
+                layoutManager, /* animate= */ false, HubShowReason.ACTIVITY_RECREATION);
     }
 
     private static void restoreSidePanelFocus(
@@ -350,11 +407,28 @@ public class ActivityRecreationController {
     }
 
     private static void setUrlBarFocusAndText(
-            ToolbarManager toolbarManager, @Nullable String urlBarText) {
+            ToolbarManager toolbarManager,
+            ActivityTabProvider activityTabProvider,
+            @Nullable String urlBarText) {
+        Tab tab = activityTabProvider.get();
+        FuseboxSessionState state =
+                tab != null && !tab.isDestroyed()
+                        ? tab.getUserDataHost().getUserData(FuseboxSessionState.class)
+                        : null;
         AutocompleteInput input =
-                new AutocompleteInput(OmniboxFocusReason.ACTIVITY_RECREATION_RESTORATION)
-                        .setUserText(urlBarText)
-                        .setSelection(TextSelection.SELECT_ALL);
+                new AutocompleteInput(OmniboxFocusReason.ACTIVITY_RECREATION_RESTORATION);
+        if (state != null && state.isSessionActive()) {
+            // Copy rather than mutating the session's AutocompleteInput in place so
+            // LocationBarMediator.beginInput() observes the prior display state before applying
+            // changes.
+            input.copyFrom(state.getAutocompleteInput());
+            input.setFocusReason(OmniboxFocusReason.ACTIVITY_RECREATION_RESTORATION);
+            if (input.getDisplayState() == DisplayState.DRAFTING_NO_FOCUS) {
+                input.setDisplayState(DisplayState.DRAFTING);
+            }
+        } else {
+            input.setUserText(urlBarText).setSelection(TextSelection.SELECT_ALL);
+        }
         // TODO(b/509988739): use proper session suspend/resume once we have this available.
         toolbarManager.beginFuseboxInput(input);
     }

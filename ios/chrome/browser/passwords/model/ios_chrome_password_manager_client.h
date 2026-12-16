@@ -62,10 +62,6 @@ class PasskeyTabHelper;
 
 @property(readonly, nonatomic) ProfileIOS* profile;
 
-// Shows UI to notify the user about auto sign in.
-- (void)showAutosigninNotification:
-    (std::unique_ptr<password_manager::PasswordForm>)formSignedIn;
-
 @end
 
 // Histogram names for Touch to Fill submission metrics.
@@ -153,7 +149,8 @@ class IOSChromePasswordManagerClient
       const std::u16string& filled_username) override;
   void ResetSubmissionTrackingAfterTouchToFill() override;
   bool IsPasswordChangeOngoing() override;
-  bool IsActorTaskActive() override;
+  bool IsActorTaskActive() const override;
+  bool HasActorTaskOnTab() const override;
   void MaybeReportEnterpriseLoginEvent(
       const GURL& url,
       bool is_federated,

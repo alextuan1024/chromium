@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/containers/flat_set.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -29,8 +31,8 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/renderer_preferences_util.h"
 #include "chrome/browser/ui/prefs/pref_watcher.h"
+#include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
 #include "chrome/common/chrome_features.h"
-#include "chrome/common/pref_font_webkit_names.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/pref_names_util.h"
 #include "chrome/grit/platform_locale_settings.h"
@@ -56,7 +58,6 @@
 #include "components/browser_ui/accessibility/android/font_size_prefs_android.h"
 #include "ui/base/device_form_factor.h"
 #else  // !BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
 #include "chrome/browser/ui/zoom/chrome_zoom_level_prefs.h"
 #endif
 
@@ -67,6 +68,11 @@
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
+#endif
+
+#if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(ENABLE_DESKTOP_ANDROID_EXTENSIONS)
+#include "base/containers/span.h"
+#include "base/strings/string_view_util.h"
 #endif
 
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
@@ -90,16 +96,24 @@ namespace features {
 // `chrome.fontSettings` extension API resolve comma-separated font lists on
 // demand when a script is actually rendered or queried.
 BASE_FEATURE(kDeferScriptFontPrefResolution, base::FEATURE_ENABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_ANDROID)
+// Defers resolving `USCRIPT_COMMON` comma-separated font lists during
+// synchronous profile preference registration on Android. Android has no font
+// settings UI and ignores `WebPreferences` font maps; desktop Android's
+// `chrome.fontSettings` API and Blink resolve comma lists on demand.
+BASE_FEATURE(kDeferCommonFontPrefResolutionOnAndroid,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif
 }  // namespace features
 
 namespace {
 
 #if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(ENABLE_DESKTOP_ANDROID_EXTENSIONS)
-// Registers a preference under the path |pref_name| for each script used for
-// per-script font prefs.
-// For example, for WEBKIT_WEBPREFS_FONTS_SERIF ("fonts.serif"):
-// "fonts.serif.Arab", "fonts.serif.Hang", etc. are registered.
-// |fonts_with_defaults| contains all |pref_names| already registered since they
+// Registers preferences for each script under the per-script font pref maps.
+// For example, for prefs::kWebKitSerifFontFamilyMap
+// ("webkit.webprefs.fonts.serif"): "webkit.webprefs.fonts.serif.Arab",
+// "webkit.webprefs.fonts.serif.Hang", etc. are registered.
+// |fonts_with_defaults| contains all pref names already registered since they
 // have a specified default value.
 // On non-desktop Android there are no default values for these properties and
 // there is no way to set them (because extensions are not supported so the
@@ -107,32 +121,42 @@ namespace {
 void RegisterFontFamilyPrefs(
     user_prefs::PrefRegistrySyncable* registry,
     const base::flat_set<std::string_view>& fonts_with_defaults) {
-  // Expand the font concatenated with script name so this stays at RO memory
-  // rather than allocated in heap.
-  // clang-format off
-  static const auto kFontFamilyMap = std::to_array<const char *>({
-#define EXPAND_SCRIPT_FONT(map_name, script_name) map_name "." script_name,
+  // Enough for "webkit.webprefs.fonts.<family>.<script>"; checked below.
+  constexpr size_t kBufSize = 64;
+  constexpr size_t kMaxScriptLen =
+      prefs::kWebKitScriptsForFontFamilyMaps[0].size() - 1;
+  auto register_family_impl = [&](std::string_view prefix) {
+    std::array<char, kBufSize> buf;
+    base::span<char> remaining(buf);
+    remaining.take_first(prefix.size()).copy_from(prefix);
+    remaining.take_first<1u>()[0] = '.';
 
-#include "chrome/common/pref_font_script_names-inl.h"
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_CURSIVE)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_FANTASY)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_FIXED)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_MATH)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_SANSERIF)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_SERIF)
-ALL_FONT_SCRIPTS(WEBKIT_WEBPREFS_FONTS_STANDARD)
-
-#undef EXPAND_SCRIPT_FONT
-  });
-  // clang-format on
-
-  for (const char* const pref_name : kFontFamilyMap) {
-    if (fonts_with_defaults.find(pref_name) == fonts_with_defaults.end()) {
-      // We haven't already set a default value for this font preference, so set
-      // an empty string as the default.
-      registry->RegisterStringPref(pref_name, std::string());
+    for (const prefs::FontScriptCode& script_arr :
+         prefs::kWebKitScriptsForFontFamilyMaps) {
+      std::string_view script(script_arr.data());
+      remaining.copy_prefix_from(script);
+      std::string_view pref_name = base::as_string_view(
+          base::span(buf).first(prefix.size() + 1 + script.size()));
+      if (!fonts_with_defaults.contains(pref_name)) {
+        // We haven't already set a default value for this font preference, so
+        // set an empty string as the default.
+        registry->RegisterStringPref(pref_name, "");
+      }
     }
-  }
+  };
+  auto register_family =
+      [&]<size_t kPrefixSize>(const char (&prefix)[kPrefixSize]) -> void {
+    static_assert((kPrefixSize - 1) + 1 + kMaxScriptLen <= kBufSize);
+    register_family_impl(prefix);
+  };
+
+  register_family(prefs::kWebKitCursiveFontFamilyMap);
+  register_family(prefs::kWebKitFantasyFontFamilyMap);
+  register_family(prefs::kWebKitFixedFontFamilyMap);
+  register_family(prefs::kWebKitMathFontFamilyMap);
+  register_family(prefs::kWebKitSansSerifFontFamilyMap);
+  register_family(prefs::kWebKitSerifFontFamilyMap);
+  register_family(prefs::kWebKitStandardFontFamilyMap);
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -336,13 +360,9 @@ void RegisterLocalizedFontPref(user_prefs::PrefRegistrySyncable* registry,
 // Returns the profile whose prefs `contents` uses. For a WebContents in
 // TopChromeWebUIProfile, which has no user prefs, this is its user profile.
 Profile* GetProfileForPrefs(WebContents* contents) {
-#if BUILDFLAG(IS_ANDROID)
-  return Profile::FromBrowserContext(contents->GetBrowserContext());
-#else
   Profile* profile = webui::GetUserProfile(contents);
   CHECK(profile);
   return profile;
-#endif
 }
 
 }  // namespace
@@ -454,8 +474,22 @@ void PrefsTabHelper::RegisterProfilePrefs(
 #if PREFS_FONT_LIST
   const bool defer_script_font_resolution =
       base::FeatureList::IsEnabled(features::kDeferScriptFontPrefResolution);
+#if BUILDFLAG(IS_ANDROID)
+  // Android has no font settings UI and ignores `WebPreferences` font maps,
+  // while desktop Android's `chrome.fontSettings` API and Blink resolve comma
+  // lists on demand. Deferring `USCRIPT_COMMON` resolution avoids eagerly
+  // initializing the font manager and scanning system fonts on startup.
+  const bool defer_common_font_resolution = base::FeatureList::IsEnabled(
+      features::kDeferCommonFontPrefResolutionOnAndroid);
+#else
+  constexpr bool defer_common_font_resolution = false;
 #endif
-  UScriptCode browser_script = GetScriptOfBrowserLocale(locale);
+#endif
+  // Looking up the script of the UI locale loads ICU locale data, which takes
+  // milliseconds, so it is done only once a pref for a specific script needs
+  // it. GetScriptOfBrowserLocale() never returns USCRIPT_COMMON (it returns
+  // USCRIPT_INVALID_CODE on failure), so prefs for it are never suppressed.
+  std::optional<UScriptCode> browser_script;
   for (FontDefault pref : kFontDefaults) {
 #if BUILDFLAG(IS_WIN)
     if (pref.pref_name == prefs::kWebKitFixedFontFamily) {
@@ -467,6 +501,13 @@ void PrefsTabHelper::RegisterProfilePrefs(
 #endif
 
     UScriptCode pref_script = GetScriptOfFontPref(pref.pref_name);
+    bool is_browser_script = false;
+    if (pref_script != USCRIPT_COMMON) {
+      if (!browser_script) {
+        browser_script = GetScriptOfBrowserLocale(locale);
+      }
+      is_browser_script = pref_script == *browser_script;
+    }
 
     // Suppress this default font pref value if it is for the primary script of
     // the browser's UI locale.  For example, if the pref is for the sans-serif
@@ -480,11 +521,13 @@ void PrefsTabHelper::RegisterProfilePrefs(
     // can possibly be removed later if users can easily access per-script font
     // prefs (e.g., via the extensions workflow), or the problem turns out to
     // not be really critical after all.
-    if (browser_script != pref_script) {
+    if (!is_browser_script) {
       std::string value = l10n_util::GetStringUTF8(pref.resource_id);
 #if PREFS_FONT_LIST
-      if (value.starts_with(',') &&
-          (pref_script == USCRIPT_COMMON || !defer_script_font_resolution)) {
+      const bool defer_resolution = pref_script == USCRIPT_COMMON
+                                        ? defer_common_font_resolution
+                                        : defer_script_font_resolution;
+      if (value.starts_with(',') && !defer_resolution) {
         value = gfx::FontList::FirstAvailableOrFirst(value);
       }
 #else   // !PREFS_FONT_LIST

@@ -25,6 +25,8 @@
 #include "components/autofill/core/common/unique_ids.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace autofill {
 namespace {
@@ -41,10 +43,8 @@ class OtpTargetFieldIdentifierTest
  protected:
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
-    CreateAutofillDriver();
-    autofill_driver(0).set_frame_token(test::MakeLocalFrameToken());
-    autofill_driver(1).set_frame_token(test::MakeLocalFrameToken());
+    CreateAndActivateAutofillDriver();
+    CreateAndActivateAutofillDriver({.parent = &autofill_driver(0)});
   }
 
   FormData AddForm(
@@ -61,6 +61,12 @@ class OtpTargetFieldIdentifierTest
                                          .host_frame = host_frame,
                                          .value = user_typed ? u"123" : u""});
     }
+    return AddForm(manager, form_description, user_typed);
+  }
+
+  FormData AddForm(TestBrowserAutofillManager& manager,
+                   const test::FormDescription& form_description,
+                   bool user_typed = false) {
     FormData form = test::GetFormData(form_description);
     auto form_structure = std::make_unique<FormStructure>(form);
     test_api(*form_structure)
@@ -70,7 +76,7 @@ class OtpTargetFieldIdentifierTest
       form_structure->field(0)->AddFieldModifier(FieldModifier::kUser);
     }
     test_api(manager).AddSeenFormStructure(std::move(form_structure));
-    test_api(manager).OnFormsParsed({form});
+    test_api(manager).OnFieldTypesDeterminedImpl({form.global_id()});
     return form;
   }
 
@@ -148,29 +154,28 @@ TEST_F(OtpTargetFieldIdentifierTest, CrossFrameFocus) {
   EXPECT_EQ(target->field, otp_field_id);
 }
 
-// Verifies that inactive, embedded, and unregistered frames (including inactive
-// child frames hosting fields in flattened forms) are excluded from OTP target
-// resolution and user-typed input checks, and that deactivating either the
-// form-owning frame or the field-hosting child frame clears its focus state.
-TEST_F(OtpTargetFieldIdentifierTest, FrameLifecycleAndRegistration) {
+// Verifies that a frame that becomes inactive is excluded from OTP target
+// resolution and user-typed input checks, that its focus state is cleared, and
+// that target resolution falls back to the remaining active frame.
+TEST_F(OtpTargetFieldIdentifierTest, InactiveFrameIsIgnored) {
   OtpTargetFieldIdentifier identifier;
   identifier.RegisterManager(autofill_manager(0));
   identifier.RegisterManager(autofill_manager(1));
 
-  FormData otp_form_0 = AddForm(autofill_manager(0), {ONE_TIME_CODE},
+  FormData otp_form_0 = AddForm(autofill_manager(0), {ONE_TIME_CODE});
+  FormData otp_form_1 = AddForm(autofill_manager(1), {ONE_TIME_CODE},
                                 /*user_typed=*/true);
-  FormData otp_form_1 = AddForm(autofill_manager(1), {ONE_TIME_CODE});
 
   EXPECT_TRUE(identifier.AnyOtpFieldContainsTypedInput());
   // Clearing the OTP field's value makes `AnyOtpFieldContainsTypedInput()`
   // return false even though `FieldModifier::kUser` remains set.
-  test_api(autofill_manager(0))
-      .FindCachedFormById(otp_form_0.global_id())
+  test_api(autofill_manager(1))
+      .FindCachedFormById(otp_form_1.global_id())
       ->field(0)
       ->set_value(u"");
   EXPECT_FALSE(identifier.AnyOtpFieldContainsTypedInput());
-  test_api(autofill_manager(0))
-      .FindCachedFormById(otp_form_0.global_id())
+  test_api(autofill_manager(1))
+      .FindCachedFormById(otp_form_1.global_id())
       ->field(0)
       ->set_value(u"123");
   EXPECT_TRUE(identifier.AnyOtpFieldContainsTypedInput());
@@ -180,38 +185,59 @@ TEST_F(OtpTargetFieldIdentifierTest, FrameLifecycleAndRegistration) {
           Field(&OtpTarget::field, otp_form_0.fields()[0].global_id()),
           Field(&OtpTarget::field, otp_form_1.fields()[0].global_id())));
 
-  // Focusing frame 0 and then marking frame 0 inactive suppresses focused
-  // target resolution immediately and falls back to active frame 1 once
+  // Focusing frame 1 and then marking frame 1 inactive suppresses focused
+  // target resolution immediately and falls back to active frame 0 once
   // `OnFrameBecameInactive()` clears focus.
-  identifier.OnFocusChanged(autofill_driver(0).GetFrameToken(),
-                            otp_form_0.global_id(),
-                            otp_form_0.fields()[0].global_id());
-  autofill_driver(0).SetIsActive(false);
+  identifier.OnFocusChanged(autofill_driver(1).GetFrameToken(),
+                            otp_form_1.global_id(),
+                            otp_form_1.fields()[0].global_id());
+  DeactivateAutofillDriver(autofill_driver(1));
   EXPECT_FALSE(identifier.GetTarget().has_value());
-  identifier.OnFrameBecameInactive(autofill_driver(0).GetFrameToken());
+  identifier.OnFrameBecameInactive(autofill_driver(1).GetFrameToken());
 
-  EXPECT_FALSE(identifier.IsFieldFocused(otp_form_0.fields()[0].global_id()));
+  EXPECT_FALSE(identifier.IsFieldFocused(otp_form_1.fields()[0].global_id()));
   EXPECT_FALSE(identifier.AnyOtpFieldContainsTypedInput());
   std::optional<OtpTarget> target = identifier.GetTarget();
   ASSERT_TRUE(target.has_value());
-  EXPECT_EQ(target->field, otp_form_1.fields()[0].global_id());
+  EXPECT_EQ(target->field, otp_form_0.fields()[0].global_id());
   EXPECT_THAT(identifier.GetEligibleTargets(),
               ElementsAre(Field(&OtpTarget::field,
-                                otp_form_1.fields()[0].global_id())));
+                                otp_form_0.fields()[0].global_id())));
+}
 
-  // Embedded frames (e.g. fenced frames) are also ignored.
-  autofill_driver(1).SetIsEmbedded(true);
+// Verifies that frames in embedded frame trees (e.g. fenced frames) are
+// excluded from OTP target resolution and user-typed input checks.
+TEST_F(OtpTargetFieldIdentifierTest, EmbeddedFrameIsIgnored) {
+  // An embedded frame tree exists alongside the primary main frame.
+  CreateAndActivateAutofillDriver({.is_embedded = true});
+
+  OtpTargetFieldIdentifier identifier;
+  identifier.RegisterManager(autofill_manager(0));
+  identifier.RegisterManager(autofill_manager(2));
+
+  AddForm(autofill_manager(2), {ONE_TIME_CODE}, /*user_typed=*/true);
+  EXPECT_FALSE(identifier.AnyOtpFieldContainsTypedInput());
   EXPECT_FALSE(identifier.GetTarget().has_value());
   EXPECT_THAT(identifier.GetEligibleTargets(), IsEmpty());
-  autofill_driver(1).SetIsEmbedded(false);
-  EXPECT_TRUE(identifier.GetTarget().has_value());
 
-  // If an active parent frame (frame 0) owns a flattened form whose OTP field
-  // is hosted in an inactive child frame (frame 1), that field is excluded from
-  // target resolution and typed-input checks, and deactivating the child frame
-  // clears focus.
-  autofill_driver(0).SetIsActive(true);
-  test_api(autofill_manager(0)).Reset();
+  // Only the form in the primary main frame is eligible.
+  FormData otp_form_0 = AddForm(autofill_manager(0), {ONE_TIME_CODE});
+  EXPECT_THAT(identifier.GetEligibleTargets(),
+              ElementsAre(Field(&OtpTarget::field,
+                                otp_form_0.fields()[0].global_id())));
+}
+
+// Verifies that a field of a flattened form is excluded from OTP target
+// resolution and user-typed input checks while the child frame that hosts it is
+// inactive or unregistered, that deactivating the child frame clears its focus
+// state, and that unregistering the form-owning frame excludes its forms.
+TEST_F(OtpTargetFieldIdentifierTest, ChildFrameLifecycleAndRegistration) {
+  OtpTargetFieldIdentifier identifier;
+  identifier.RegisterManager(autofill_manager(0));
+  identifier.RegisterManager(autofill_manager(1));
+
+  // The active parent frame (frame 0) owns a flattened form whose OTP field is
+  // hosted in the child frame (frame 1).
   FormData flattened_in_frame_0 =
       AddForm(autofill_manager(0), {ONE_TIME_CODE}, /*user_typed=*/true,
               autofill_driver(1).GetFrameToken());
@@ -222,7 +248,10 @@ TEST_F(OtpTargetFieldIdentifierTest, FrameLifecycleAndRegistration) {
   EXPECT_TRUE(identifier.IsFieldFocused(child_otp_field));
   EXPECT_TRUE(identifier.AnyOtpFieldContainsTypedInput());
 
-  autofill_driver(1).SetIsActive(false);
+  // While the child frame is inactive, the field is excluded from target
+  // resolution and typed-input checks, and `OnFrameBecameInactive()` clears
+  // focus.
+  DeactivateAutofillDriver(autofill_driver(1));
   EXPECT_FALSE(identifier.GetTarget().has_value());
   identifier.OnFrameBecameInactive(autofill_driver(1).GetFrameToken());
   EXPECT_FALSE(identifier.IsFieldFocused(child_otp_field));
@@ -233,9 +262,9 @@ TEST_F(OtpTargetFieldIdentifierTest, FrameLifecycleAndRegistration) {
   // Reactivating frame 1 makes the flattened field eligible again; destroying
   // and unregistering child frame 1 excludes fields hosted in frame 1 even if
   // parent frame 0 still caches the form.
-  autofill_driver(1).SetIsActive(true);
+  ActivateAutofillDriver(autofill_driver(1));
   EXPECT_TRUE(identifier.AnyOtpFieldContainsTypedInput());
-  target = identifier.GetTarget();
+  std::optional<OtpTarget> target = identifier.GetTarget();
   ASSERT_TRUE(target.has_value());
   EXPECT_EQ(target->field, child_otp_field);
   identifier.UnregisterManager(autofill_manager(1));
@@ -252,6 +281,56 @@ TEST_F(OtpTargetFieldIdentifierTest, FrameLifecycleAndRegistration) {
   EXPECT_FALSE(identifier.AnyOtpFieldContainsTypedInput());
   EXPECT_FALSE(identifier.GetTarget().has_value());
   EXPECT_THAT(identifier.GetEligibleTargets(), IsEmpty());
+}
+
+// Verifies that in a stitched form containing both a cross-site `ONE_TIME_CODE`
+// field and a same-site `ONE_TIME_CODE` field, `GetEligibleTargets()` and
+// `GetTarget()` include only the same-site field and treat focus on the
+// cross-site field as non-OTP focus.
+TEST_F(OtpTargetFieldIdentifierTest,
+       StitchedFormWithCrossSiteAndSameSiteOtpFields) {
+  OtpTargetFieldIdentifier identifier;
+  identifier.RegisterManager(autofill_manager(0));
+  identifier.RegisterManager(autofill_manager(1));
+
+  const FormData form = AddForm(
+      autofill_manager(0),
+      test::FormDescription{
+          .fields =
+              {
+                  {.server_type = ONE_TIME_CODE,
+                   .host_frame = autofill_driver(1).GetFrameToken(),
+                   .origin =
+                       url::Origin::Create(GURL("https://attacker.test"))},
+                  {.server_type = ONE_TIME_CODE,
+                   .host_frame = autofill_driver(0).GetFrameToken(),
+                   .origin =
+                       url::Origin::Create(GURL("https://sub.example.test"))},
+              },
+          .host_frame = autofill_driver(0).GetFrameToken(),
+          .main_frame_origin =
+              url::Origin::Create(GURL("https://example.test")),
+      });
+  const FieldGlobalId cross_site_field_id = form.fields()[0].global_id();
+  const FieldGlobalId same_site_field_id = form.fields()[1].global_id();
+
+  EXPECT_THAT(identifier.GetEligibleTargets(),
+              ElementsAre(Field(&OtpTarget::field, same_site_field_id)));
+  ASSERT_TRUE(identifier.GetTarget().has_value());
+  EXPECT_EQ(identifier.GetTarget()->field, same_site_field_id);
+
+  // Focus on the cross-site `ONE_TIME_CODE` field counts as non-OTP focus.
+  identifier.OnFocusChanged(autofill_driver(0).GetFrameToken(),
+                            form.global_id(), cross_site_field_id);
+  EXPECT_FALSE(identifier.GetTarget().has_value());
+  EXPECT_TRUE(identifier.HasNonOtpFocusAnywhere());
+
+  // Focus on the same-site `ONE_TIME_CODE` field resolves to that field.
+  identifier.OnFocusChanged(autofill_driver(0).GetFrameToken(),
+                            form.global_id(), same_site_field_id);
+  ASSERT_TRUE(identifier.GetTarget().has_value());
+  EXPECT_EQ(identifier.GetTarget()->field, same_site_field_id);
+  EXPECT_FALSE(identifier.HasNonOtpFocusAnywhere());
 }
 
 }  // namespace

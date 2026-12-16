@@ -217,6 +217,13 @@ ContentSecurityPolicy* WorkerFetchContext::GetContentSecurityPolicy() const {
   return content_security_policy_.Get();
 }
 
+String WorkerFetchContext::UserAgent() const {
+  String user_agent = global_scope_->UserAgent();
+  probe::ApplyUserAgentOverride(Probe(), &user_agent);
+  DCHECK(!user_agent.IsNull());
+  return user_agent;
+}
+
 void WorkerFetchContext::PrepareRequest(
     ResourceRequest& request,
     ResourceLoaderOptions& options,
@@ -226,10 +233,7 @@ void WorkerFetchContext::PrepareRequest(
       request.Url());
   request.SetUkmSourceId(GetExecutionContext()->UkmSourceID());
 
-  String user_agent = global_scope_->UserAgent();
-  probe::ApplyUserAgentOverride(Probe(), &user_agent);
-  DCHECK(!user_agent.IsNull());
-  request.SetHTTPUserAgent(AtomicString(user_agent));
+  SetUserAgentOnRequest(request);
   request.SetSharedDictionaryWriterEnabled(
       RuntimeEnabledFeatures::CompressionDictionaryTransportEnabled(
           GetExecutionContext()));
@@ -322,6 +326,7 @@ void WorkerFetchContext::PopulateResourceRequestBeforeCacheAccess(
     const ResourceLoaderOptions& options,
     ResourceRequest& request) {
   ModifyRequestForMixedContentUpgrade(request);
+  SetFirstPartyCookie(request);
   request.SetTopFrameOrigin(GetTopFrameOrigin());
 }
 
@@ -341,7 +346,6 @@ void WorkerFetchContext::UpgradeResourceRequestForLoader(
   if (!GetResourceFetcherProperties().IsDetached()) {
     probe::SetDevToolsIds(Probe(), out_request, options.initiator_info);
   }
-  SetFirstPartyCookie(out_request);
 }
 
 const FeatureContext* WorkerFetchContext::GetFeatureContext() const {

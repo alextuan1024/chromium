@@ -281,9 +281,7 @@ std::vector<const AutofillProfile*> AddressDataManager::GetProfilesForSettings()
 const AutofillProfile* AddressDataManager::GetProfileByGUID(
     const std::string& guid) const {
   std::vector<const AutofillProfile*> profiles = GetProfiles();
-  auto it = std::ranges::find(
-      profiles, guid,
-      [](const AutofillProfile* profile) { return profile->guid(); });
+  auto it = std::ranges::find(profiles, guid, &AutofillProfile::guid);
   return it != profiles.end() ? *it : nullptr;
 }
 
@@ -291,7 +289,7 @@ void AddressDataManager::AddProfile(const AutofillProfile& profile) {
   if (!webdata_service_ || !IsAutofillProfileEnabled()) {
     return;
   }
-  if (profile.IsEmpty(app_locale_.tag_string())) {
+  if (profile.IsEmpty(app_locale_)) {
     // TODO(crbug.com/40100455): This call is only used to notify tests to stop
     // waiting. Since no profile is added, this case shouldn't trigger
     // `OnAddressDataChanged()`.
@@ -386,7 +384,7 @@ void AddressDataManager::RecordUseOf(const AutofillProfile& profile) {
 AddressCountryCode AddressDataManager::GetDefaultCountryCodeForNewAddress()
     const {
   return AutofillCountry::GetDefaultCountryCodeForNewAddress(
-      variation_country_code_, app_locale_.tag_string());
+      variation_country_code_, app_locale_);
 }
 
 bool AddressDataManager::IsProfileMigrationBlocked(
@@ -787,6 +785,9 @@ void AddressDataManager::OnProfileChangeDone() {
 }
 
 void AddressDataManager::LogStoredDataMetrics() const {
+  // TODO(crbug.com/588383630): Consider moving all stored profile metrics
+  // below onto a single background task together with
+  // `LogStoredProfileScriptTypeMetrics()`.
   const std::vector<const AutofillProfile*> profile_pointers = GetProfiles();
   autofill_metrics::LogStoredProfileMetrics(profile_pointers);
   autofill_metrics::LogStoredProfileTokenQualityMetrics(profile_pointers);

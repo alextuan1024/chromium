@@ -198,8 +198,17 @@ TEST_F(AXPlatformNodeTest, GetTextContentIgnoresInvisibleAndIgnored) {
   update.nodes = {root_data, item1, item2, group1, item3, item4};
 
   AXTree* tree = Init(update);
-  auto* root = static_cast<AXPlatformNodeBase*>(
-      TestAXNodeWrapper::GetOrCreate(tree, tree->root())->ax_platform_node());
+  auto* root_wrapper = TestAXNodeWrapper::GetOrCreate(tree, tree->root());
+  // Exercise the non-AXNode (Views) GetTextContentUTF16() fallback path.
+  // AXPlatformNodeDelegate::node_ and TestAXNodeWrapper::node_ are separate
+  // private fields, so reset_node() clears only AXPlatformNodeDelegate::node_
+  // while TestAXNodeWrapper::node_ stays set for GetData(), GetChildCount(),
+  // ChildAtIndex(), and GetOrCreate().
+  for (AXNodeID id = 1; id <= 6; ++id) {
+    TestAXNodeWrapper::GetOrCreate(tree, tree->GetFromId(id))->reset_node();
+  }
+  auto* root =
+      static_cast<AXPlatformNodeBase*>(root_wrapper->ax_platform_node());
 
   // Set an AXMode on the AXPlatformNode as some platforms (auralinux) use it to
   // determine if it should enable accessibility.
@@ -491,12 +500,12 @@ TEST_F(AXPlatformNodeTest, CompareTo) {
 
   AXNodeData node2;
   node2.id = 2;
-  node2.role = ax::mojom::Role::kStaticText;
+  node2.role = ax::mojom::Role::kGenericContainer;
   node2.child_ids = {3, 8, 9};
 
   AXNodeData node3;
   node3.id = 3;
-  node3.role = ax::mojom::Role::kStaticText;
+  node3.role = ax::mojom::Role::kGenericContainer;
   node3.child_ids = {4, 5, 6};
 
   AXNodeData node4;
@@ -509,7 +518,7 @@ TEST_F(AXPlatformNodeTest, CompareTo) {
 
   AXNodeData node6;
   node6.id = 6;
-  node6.role = ax::mojom::Role::kStaticText;
+  node6.role = ax::mojom::Role::kGenericContainer;
   node6.child_ids = {7};
 
   AXNodeData node7;
@@ -522,7 +531,7 @@ TEST_F(AXPlatformNodeTest, CompareTo) {
 
   AXNodeData node9;
   node9.id = 9;
-  node9.role = ax::mojom::Role::kStaticText;
+  node9.role = ax::mojom::Role::kGenericContainer;
   node9.child_ids = {10};
 
   AXNodeData node10;
@@ -863,6 +872,33 @@ TEST_F(AXPlatformNodeTest, CanvasAnnotationName) {
   AXPlatformNodeBase* canvas_with_name = static_cast<AXPlatformNodeBase*>(
       AXPlatformNode::FromNativeViewAccessible(root->ChildAtIndex(1)));
   EXPECT_EQ(canvas_with_name->GetName(), "author_name. captured_text");
+}
+
+TEST_F(AXPlatformNodeTest, LazyHypertextAllocation) {
+  AXNodeData root_data;
+  root_data.id = 1;
+  root_data.role = ax::mojom::Role::kRootWebArea;
+  root_data.child_ids = {2};
+
+  AXNodeData text_data;
+  text_data.id = 2;
+  text_data.role = ax::mojom::Role::kStaticText;
+  text_data.SetName("hello");
+
+  AXTreeUpdate update;
+  update.root_id = 1;
+  update.nodes = {root_data, text_data};
+
+  AXTree* tree = Init(update);
+  ScopedAXModeSetter ax_mode_setter(kAXModeComplete);
+  auto* root = static_cast<AXPlatformNodeBase*>(
+      TestAXNodeWrapper::GetOrCreate(tree, tree->root())->ax_platform_node());
+
+  EXPECT_EQ(root->hypertext_, nullptr);
+  EXPECT_EQ(root->GetHypertext(), u"hello");
+  EXPECT_NE(root->hypertext_, nullptr);
+  root->ResetComputedHypertext();
+  EXPECT_EQ(root->hypertext_, nullptr);
 }
 
 }  // namespace ui

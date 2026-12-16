@@ -35,6 +35,7 @@
 #include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_manager.h"
 #include "components/autofill/core/browser/integrators/identity_credential/identity_credential_delegate.h"
 #include "components/autofill/core/browser/integrators/password_form_classification.h"
+#include "components/autofill/core/browser/integrators/personal_context/personal_context_notice_tracker.h"
 #include "components/autofill/core/browser/logging/log_manager.h"
 #include "components/autofill/core/browser/metrics/form_interactions_ukm_logger.h"
 #include "components/autofill/core/browser/single_field_fillers/single_field_fill_router.h"
@@ -57,6 +58,10 @@
 
 class ToastController;
 
+namespace content {
+class NavigationHandle;
+}
+
 namespace device_reauth {
 class DeviceAuthAvailabilityChecker;
 }
@@ -78,6 +83,7 @@ namespace autofill {
 #if BUILDFLAG(IS_ANDROID)
 // TODO(crbug.com/364089352): When //c/b/ui/android/autofill gets modularized,
 // //c/b/ui/autofill/ can depend directly on it.
+class AutofillAiAttributionVerificationSheetBridge;
 class AutofillAiSaveUpdateEntityFlowManager;
 class AutofillSnackbarControllerImpl;
 class SaveUpdateAddressProfileFlowManager;
@@ -153,10 +159,9 @@ class ChromeAutofillClient : public ContentAutofillClient {
   affiliations::AffiliationService* GetAffiliationService() final;
   personal_context::PersonalContextFirstRunService*
   GetPersonalContextFirstRunService() override;
+  PersonalContextNoticeTracker* GetPersonalContextNoticeTracker() final;
   AutocompleteHistoryManager* GetAutocompleteHistoryManager() final;
   AutofillComposeDelegate* GetComposeDelegate() final;
-  AtMemoryQueryService* GetAtMemoryQueryService() override;
-  AtMemoryManager* GetAtMemoryManager() override;
   personal_context::PersonalContextEligibilityState
   GetPersonalContextEligibilityState() const override;
   personal_context::PersonalContextEligibilityService*
@@ -217,16 +222,11 @@ class ChromeAutofillClient : public ContentAutofillClient {
   void HideSuggestions(SuggestionHidingReason reason,
                        std::optional<FillingProduct> product) final;
   void OpenGmailForOtps() final;
-  void OpenGeminiInSidebar(const std::u16string& prompt) final;
-  bool IsGlicEnabled() const final;
   bool IsGlicConsented() const final;
   void TriggerDeclinedSaveAddressReasonSurvey() final;
   void TriggerPersonalizationAndTrustSurveys(
       FillingProduct filling_product,
       const HatsSurveyStringData& field_filling_stats_data) final;
-  void TriggerAtMemoryPersonalizationAndTrustSurvey(
-      bool is_dismissed,
-      const HatsSurveyStringData& product_specific_data) final;
   void TriggerOneTimePasswordDismissalPersonalizationAndTrustSurvey(
       const HatsSurveyStringData& product_specific_data) final;
   bool IsTabInActorMode() const final;
@@ -266,6 +266,8 @@ class ChromeAutofillClient : public ContentAutofillClient {
   void ShowTapjackingProtector(
       AutofillTapjackingProtector::AuthorizationType authorization_type,
       AutofillTapjackingProtector::AuthorizationCallback callback) final;
+
+  bool IsSoftKeyboardVisible() const final;
 
   bool ShowAmbientAutofillNotice(
       base::WeakPtr<TouchToFillAutofillDelegate> delegate) override;
@@ -307,8 +309,6 @@ class ChromeAutofillClient : public ContentAutofillClient {
   void ShowAutofillAiLocalSaveNotification() final;
   void ShowAutofillAiSaveToWalletFailureNotification() final;
   void ShowAutofillAiFetchEntityFailureNotification() final;
-  void ShowAtMemoryFetchFailureNotification(
-      std::optional<std::u16string> message_override) final;
   void ShowAutofillAiPreFetchFailureNotification() final;
   void ShowAutofillAiPrivateInferenceNotice() final;
 #if !BUILDFLAG(IS_ANDROID)
@@ -319,6 +319,11 @@ class ChromeAutofillClient : public ContentAutofillClient {
   void ShowAutofillAiSuggestionRemovedNotification(
       const EntityInstance& entity,
       base::OnceClosure on_undo_clicked) final;
+  void ShowAutofillAiAttributionVerification(
+      const EntityInstance& entity,
+      const GURL& source_url,
+      const gfx::RectF& field_bounds,
+      AutofillAiVerificationDecisionCallback decision_cb) final;
   void ShowEmailVerifiedToast(const GURL& issuer) final;
   void ShowEmailVerificationPopup(
       const gfx::RectF& element_bounds,
@@ -365,19 +370,16 @@ class ChromeAutofillClient : public ContentAutofillClient {
       base::RepeatingCallback<
           std::unique_ptr<device_reauth::DeviceAuthAvailabilityChecker>()>;
 
-  class AtMemoryCopyPasteObserver : public content::WebContentsObserver {
+  class CrossTabCopyPasteObserver final : public content::WebContentsObserver {
    public:
-    explicit AtMemoryCopyPasteObserver(ChromeAutofillClient* client);
-    ~AtMemoryCopyPasteObserver() override = default;
+    explicit CrossTabCopyPasteObserver(content::WebContents* web_contents);
+    ~CrossTabCopyPasteObserver() override = default;
 
     // content::WebContentsObserver:
     void OnTextCopiedToClipboard(content::RenderFrameHost* render_frame_host,
                                  const std::u16string& copied_text) override;
     void OnPaste() override;
     void DidGetUserInteraction(const blink::WebInputEvent& event) override;
-
-   private:
-    const base::raw_ref<ChromeAutofillClient> client_;
   };
 
   Profile* GetProfile() const;
@@ -412,7 +414,7 @@ class ChromeAutofillClient : public ContentAutofillClient {
       this};
 
   std::unique_ptr<AutofillAiManager> autofill_ai_manager_;
-  std::unique_ptr<AtMemoryManager> at_memory_manager_;
+  PersonalContextNoticeTracker personal_context_notice_tracker_;
 
   // These members are initialized lazily in their respective getters.
   // Therefore, do not access the members directly.
@@ -438,6 +440,8 @@ class ChromeAutofillClient : public ContentAutofillClient {
 #if BUILDFLAG(IS_ANDROID)
   std::unique_ptr<AutofillMessageController> autofill_message_controller_;
   std::unique_ptr<AutofillDialogController> autofill_dialog_controller_impl_;
+  std::unique_ptr<AutofillAiAttributionVerificationSheetBridge>
+      autofill_ai_attribution_verification_sheet_bridge_;
   std::unique_ptr<AutofillAiSaveUpdateEntityFlowManager>
       autofill_ai_save_update_entity_flow_manager_;
   std::unique_ptr<SaveUpdateAddressProfileFlowManager>
@@ -477,7 +481,7 @@ class ChromeAutofillClient : public ContentAutofillClient {
   std::unique_ptr<FormPredictionsTracker> form_predictions_tracker_;
   std::unique_ptr<ActorAutofillManager> actor_autofill_manager_;
 
-  AtMemoryCopyPasteObserver at_memory_copy_paste_observer_{this};
+  CrossTabCopyPasteObserver cross_tab_copy_paste_observer_{web_contents()};
 
   class OtpTabActivityObserver : public content::WebContentsObserver {
    public:
@@ -485,6 +489,9 @@ class ChromeAutofillClient : public ContentAutofillClient {
     ~OtpTabActivityObserver() override = default;
 
     // content::WebContentsObserver:
+    void DidFinishNavigation(
+        content::NavigationHandle* navigation_handle) override;
+    void DidChangeVisibleSecurityState() override;
     void OnVisibilityChanged(content::Visibility visibility) override;
     void OnWebContentsFocused(
         content::RenderWidgetHost* render_widget_host) override;
@@ -495,6 +502,18 @@ class ChromeAutofillClient : public ContentAutofillClient {
     const base::raw_ref<ChromeAutofillClient> client_;
   };
   OtpTabActivityObserver otp_tab_activity_observer_{this};
+
+  // Observes WebOTP API usage and forwards it to the frame's AutofillManager.
+  class WebOtpObserver final : public content::WebContentsObserver {
+   public:
+    explicit WebOtpObserver(content::WebContents* web_contents);
+    ~WebOtpObserver() override;
+
+    // content::WebContentsObserver:
+    void OnDocumentUsedWebOtp(
+        content::RenderFrameHost* render_frame_host) override;
+  };
+  WebOtpObserver web_otp_observer_{web_contents()};
 
   SEQUENCE_CHECKER(sequence_checker_);
 

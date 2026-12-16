@@ -4,25 +4,40 @@
 
 #include "net/device_bound_sessions/session_binding_utils.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/base64url.h"
+#include "base/containers/span.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_split.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/gmock_expected_support.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
 #include "base/value_iterators.h"
 #include "base/values.h"
+#include "crypto/ecdsa_utils.h"
+#include "crypto/keypair.h"
 #include "crypto/sign.h"
+#include "crypto/subtle_passkey.h"
+#include "crypto/test_support.h"
 #include "net/base/features.h"
 #include "net/device_bound_sessions/test_support.h"
+#include "net/http/structured_headers.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/abseil-cpp/absl/strings/str_format.h"
+#include "third_party/boringssl/src/include/openssl/evp.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -30,8 +45,10 @@ namespace net::device_bound_sessions {
 
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Pointee;
+using ::testing::SizeIs;
 
 using enum crypto::AttestationStatement::Format;
 using enum crypto::sign::SignatureKind;
@@ -61,6 +78,40 @@ base::Value Base64UrlEncodedJsonToValue(std::string_view input) {
       base::JSONReader::Read(json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   EXPECT_TRUE(result.has_value());
   return std::move(*result);
+}
+
+// Signs with `private_key` and expects `AppendSignatureToHeaderAndPayload()` to
+// turn the DER signature into `r || s`, each `coordinate_size` bytes long.
+void ExpectEcdsaSignatureIsAppendedAsRaw(
+    crypto::sign::SignatureKind kind,
+    const crypto::keypair::PrivateKey& private_key,
+    size_t coordinate_size) {
+  static constexpr std::string_view kHeaderAndPayload = "abc.efg";
+  const crypto::keypair::PublicKey public_key =
+      crypto::keypair::PublicKey::FromPrivateKey(private_key);
+  const std::vector<uint8_t> der_signature = crypto::sign::Sign(
+      kind, private_key, base::as_byte_span(kHeaderAndPayload));
+
+  ASSERT_OK_AND_ASSIGN(std::string result,
+                       AppendSignatureToHeaderAndPayload(
+                           kHeaderAndPayload, kind,
+                           public_key.ToSubjectPublicKeyInfo(), der_signature));
+  ASSERT_OK_AND_ASSIGN(
+      std::string_view encoded_signature,
+      base::RemovePrefix(result, base::StrCat({kHeaderAndPayload, "."})));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<uint8_t> raw_signature,
+      base::Base64UrlDecode(encoded_signature,
+                            base::Base64UrlDecodePolicy::DISALLOW_PADDING));
+
+  // The raw signature still verifies once converted back to DER.
+  EXPECT_THAT(raw_signature, SizeIs(2 * coordinate_size));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<uint8_t> round_tripped_signature,
+      crypto::ConvertEcdsaRawSignatureToDer(public_key, raw_signature));
+  EXPECT_TRUE(crypto::sign::Verify(kind, public_key,
+                                   base::as_byte_span(kHeaderAndPayload),
+                                   round_tripped_signature));
 }
 
 }  // namespace
@@ -252,6 +303,18 @@ TEST_P(SessionBindingUtilsTest,
                 "test_challenge", RSA_PKCS1_SHA256, kValidP256Spki,
                 GURL("https://example.com/register"), "authorization"),
             std::nullopt);
+
+  // An EC key on the wrong curve for the algorithm is a mismatch too.
+  EXPECT_EQ(CreateKeyRegistrationHeaderAndPayload(
+                "test_challenge", ECDSA_SHA256,
+                crypto::test::FixedEcP384PublicKeyForTesting()
+                    .ToSubjectPublicKeyInfo(),
+                GURL("https://example.com/register"), "authorization"),
+            std::nullopt);
+  EXPECT_EQ(CreateKeyRegistrationHeaderAndPayload(
+                "test_challenge", ECDSA_SHA384, kValidP256Spki,
+                GURL("https://example.com/register"), "authorization"),
+            std::nullopt);
 }
 
 TEST_P(SessionBindingUtilsTest, CreateKeyRefreshHeaderAndPayload) {
@@ -339,10 +402,28 @@ TEST_P(
 }
 
 TEST_P(SessionBindingUtilsTest, AppendSignatureToHeaderAndPayload) {
-  std::optional<std::string> result = AppendSignatureToHeaderAndPayload(
-      "abc.efg", RSA_PKCS1_SHA256,
-      /*pubkey_spki=*/{}, std::vector<uint8_t>({1, 2, 3}));
-  EXPECT_EQ(result, "abc.efg.AQID");
+  // Only ECDSA signatures are re-encoded. All other kinds are appended as is.
+  for (const crypto::sign::SignatureKind kind :
+       {RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512, RSA_PSS_SHA256,
+        RSA_PSS_SHA384, RSA_PSS_SHA512, ED25519, MLDSA_44, MLDSA_65,
+        MLDSA_87}) {
+    SCOPED_TRACE(std::to_underlying(kind));
+    EXPECT_EQ(AppendSignatureToHeaderAndPayload(
+                  "abc.efg", kind,
+                  /*pubkey_spki=*/{}, std::vector<uint8_t>({1, 2, 3})),
+              "abc.efg.AQID");
+  }
+}
+
+TEST_P(SessionBindingUtilsTest,
+       AppendSignatureToHeaderAndPayloadNoJoseAlgorithm) {
+  EXPECT_EQ(AppendSignatureToHeaderAndPayload("abc.efg", RSA_PKCS1_SHA1,
+                                              /*pubkey_spki=*/{},
+                                              std::vector<uint8_t>({1, 2, 3})),
+            std::nullopt);
+  EXPECT_EQ(AppendSignatureToHeaderAndPayload(
+                "abc.efg", ECDSA_SHA1, kValidP256Spki, kValidDerSignature),
+            std::nullopt);
 }
 
 TEST_P(SessionBindingUtilsTest,
@@ -354,6 +435,26 @@ TEST_P(SessionBindingUtilsTest,
   std::optional<std::string> result = AppendSignatureToHeaderAndPayload(
       "abc.efg", ECDSA_SHA256, kValidP256Spki, kValidDerSignature);
   EXPECT_EQ(result, base::StrCat({"abc.efg.", kRawSignatureBase64UrlEncoded}));
+}
+
+TEST_P(SessionBindingUtilsTest,
+       AppendSignatureToHeaderAndPayloadValidEs384Signature) {
+  ExpectEcdsaSignatureIsAppendedAsRaw(
+      ECDSA_SHA384, crypto::test::FixedEcP384PrivateKeyForTesting(),
+      /*coordinate_size=*/48);
+}
+
+TEST_P(SessionBindingUtilsTest,
+       AppendSignatureToHeaderAndPayloadValidEs512Signature) {
+  // `crypto::keypair` has no P-521 key generation.
+  bssl::UniquePtr<EVP_PKEY> pkey(
+      EVP_PKEY_generate_from_alg(EVP_pkey_ec_p521()));
+  ASSERT_TRUE(pkey);
+  ExpectEcdsaSignatureIsAppendedAsRaw(
+      ECDSA_SHA512,
+      crypto::keypair::PrivateKey(std::move(pkey),
+                                  crypto::SubtlePassKey::ForTesting()),
+      /*coordinate_size=*/66);
 }
 
 TEST_P(SessionBindingUtilsTest,
@@ -548,6 +649,18 @@ TEST_P(SessionBindingUtilsTest,
                 "inner_jws", RSA_PKCS1_SHA256, kValidP256Spki,
                 GURL("https://example.com/register"), statement),
             std::nullopt);
+
+  // An EC key on the wrong curve for the algorithm is a mismatch too.
+  EXPECT_EQ(CreateOuterRegistrationHeaderAndPayload(
+                "inner_jws", ECDSA_SHA256,
+                crypto::test::FixedEcP384PublicKeyForTesting()
+                    .ToSubjectPublicKeyInfo(),
+                GURL("https://example.com/register"), statement),
+            std::nullopt);
+  EXPECT_EQ(CreateOuterRegistrationHeaderAndPayload(
+                "inner_jws", ECDSA_SHA384, kValidP256Spki,
+                GURL("https://example.com/register"), statement),
+            std::nullopt);
 }
 
 TEST_P(SessionBindingUtilsTest, SecFetchSiteForReferringOrigin) {
@@ -560,26 +673,49 @@ TEST_P(SessionBindingUtilsTest, SecFetchSiteForReferringOrigin) {
   // 1. Same-Origin: Matching cryptographic scheme, eTLD+1, and subdomain.
   EXPECT_EQ(
       SecFetchSiteForReferringOrigin(
-          referring_origin, GURL("https://www.example.com/path/to/resource")),
+          referring_origin, GURL("https://www.example.com/path/to/resource"),
+          /*url_chain=*/{}),
       "same-origin");
 
   // 2. Same-Site: Matching cryptographic scheme and eTLD+1, but differing
   // subdomain boundaries.
   EXPECT_EQ(
       SecFetchSiteForReferringOrigin(
-          referring_origin, GURL("https://subdomain.example.com/endpoint")),
+          referring_origin, GURL("https://subdomain.example.com/endpoint"),
+          /*url_chain=*/{}),
       "same-site");
 
   // 3. Cross-Site: Disjoint registrable domain (eTLD+1).
   EXPECT_EQ(SecFetchSiteForReferringOrigin(
-                referring_origin, GURL("https://www.other-origin.org/")),
+                referring_origin, GURL("https://www.other-origin.org/"),
+                /*url_chain=*/{}),
             "cross-site");
 
   // 4. Cryptographic Protocol Mismatch: HTTPS referrer targeting an unencrypted
   // HTTP endpoint yields a cross-site classification due to SchemefulSite
   // isolation.
   EXPECT_EQ(SecFetchSiteForReferringOrigin(
-                referring_origin, GURL("http://www.example.com/insecure")),
+                referring_origin, GURL("http://www.example.com/insecure"),
+                /*url_chain=*/{}),
+            "cross-site");
+
+  // 5. Redirects: the loosest relation across the URL chain wins, so a chain
+  // that stays within the referring origin is same-origin, and returning to the
+  // referring origin doesn't undo a same-site or cross-site hop.
+  EXPECT_EQ(SecFetchSiteForReferringOrigin(
+                referring_origin, GURL("https://www.example.com/final"),
+                {GURL("https://www.example.com/start"),
+                 GURL("https://www.example.com/hop")}),
+            "same-origin");
+  EXPECT_EQ(SecFetchSiteForReferringOrigin(
+                referring_origin, GURL("https://www.example.com/final"),
+                {GURL("https://www.example.com/start"),
+                 GURL("https://subdomain.example.com/hop")}),
+            "same-site");
+  EXPECT_EQ(SecFetchSiteForReferringOrigin(
+                referring_origin, GURL("https://www.example.com/final"),
+                {GURL("https://www.example.com/start"),
+                 GURL("https://www.other-origin.org/hop")}),
             "cross-site");
 }
 
@@ -607,26 +743,92 @@ TEST(SessionBindingUtilsTest, CreateWellKnownUrl) {
   EXPECT_TRUE(CreateWellKnownUrl(url::Origin()).is_empty());
 }
 
-TEST(SessionBindingUtilsTest, ToAndFromJoseAlgorithm) {
-  EXPECT_EQ(ToJoseAlgorithm(ECDSA_SHA256), "ES256");
-  EXPECT_EQ(ToJoseAlgorithm(RSA_PKCS1_SHA256), "RS256");
+TEST(SessionBindingUtilsTest, GetAudienceUrl) {
+  // The query and fragment are removed, and everything else is kept.
+  EXPECT_EQ(GetAudienceUrl(GURL("https://example.com:8443/a/refresh?q=1#f")),
+            GURL("https://example.com:8443/a/refresh"));
+  EXPECT_EQ(GetAudienceUrl(GURL("https://example.com/refresh")),
+            GURL("https://example.com/refresh"));
+}
 
-  for (crypto::sign::SignatureKind kind : {ECDSA_SHA256, RSA_PKCS1_SHA256}) {
-    ASSERT_OK_AND_ASSIGN(std::string_view jose, ToJoseAlgorithm(kind));
+TEST(SessionBindingUtilsTest, ToAndFromJoseAlgorithm) {
+  for (const auto [kind, jose] :
+       std::to_array<std::pair<crypto::sign::SignatureKind, std::string_view>>({
+           {ECDSA_SHA256, "ES256"},
+           {ECDSA_SHA384, "ES384"},
+           {ECDSA_SHA512, "ES512"},
+           {RSA_PKCS1_SHA256, "RS256"},
+           {RSA_PKCS1_SHA384, "RS384"},
+           {RSA_PKCS1_SHA512, "RS512"},
+           {RSA_PSS_SHA256, "PS256"},
+           {RSA_PSS_SHA384, "PS384"},
+           {RSA_PSS_SHA512, "PS512"},
+           {ED25519, "Ed25519"},
+           {MLDSA_44, "ML-DSA-44"},
+           {MLDSA_65, "ML-DSA-65"},
+           {MLDSA_87, "ML-DSA-87"},
+       })) {
+    SCOPED_TRACE(jose);
+    EXPECT_EQ(ToJoseAlgorithm(kind), jose);
     EXPECT_EQ(FromJoseAlgorithm(jose), kind);
   }
 
   EXPECT_EQ(ToJoseAlgorithm(ECDSA_SHA1), std::nullopt);
-  EXPECT_EQ(ToJoseAlgorithm(RSA_PSS_SHA256), std::nullopt);
-  EXPECT_EQ(ToJoseAlgorithm(ECDSA_SHA384), std::nullopt);
-  EXPECT_EQ(ToJoseAlgorithm(ED25519), std::nullopt);
-  EXPECT_EQ(ToJoseAlgorithm(MLDSA_65), std::nullopt);
+  EXPECT_EQ(ToJoseAlgorithm(RSA_PKCS1_SHA1), std::nullopt);
 
-  EXPECT_EQ(FromJoseAlgorithm("ES256"), ECDSA_SHA256);
-  EXPECT_EQ(FromJoseAlgorithm("RS256"), RSA_PKCS1_SHA256);
   EXPECT_EQ(FromJoseAlgorithm("es256"), std::nullopt);
+  EXPECT_EQ(FromJoseAlgorithm("RS1"), std::nullopt);
+  EXPECT_EQ(FromJoseAlgorithm("EdDSA"), std::nullopt);
+  EXPECT_EQ(FromJoseAlgorithm("HS256"), std::nullopt);
   EXPECT_EQ(FromJoseAlgorithm("UNSUPPORTED"), std::nullopt);
   EXPECT_EQ(FromJoseAlgorithm(""), std::nullopt);
+}
+
+// `CreateKeyRefreshHeaderAndPayload()` doesn't enforce DBSC's algorithm
+// allowlist, which is `ParseSupportedAlgorithms()`'s job. It only needs a JOSE
+// name for the "alg" header.
+TEST(SessionBindingUtilsTest, CreateKeyRefreshRequiresJoseAlgorithm) {
+  const GURL url("https://example.com/refresh");
+  for (const crypto::sign::SignatureKind kind :
+       {ECDSA_SHA256, ECDSA_SHA384, RSA_PKCS1_SHA256, RSA_PSS_SHA256, ED25519,
+        MLDSA_65}) {
+    SCOPED_TRACE(std::to_underlying(kind));
+    EXPECT_OK(CreateKeyRefreshHeaderAndPayload("challenge", kind, url));
+  }
+  for (const crypto::sign::SignatureKind kind : {RSA_PKCS1_SHA1, ECDSA_SHA1}) {
+    SCOPED_TRACE(std::to_underlying(kind));
+    EXPECT_EQ(CreateKeyRefreshHeaderAndPayload("challenge", kind, url),
+              std::nullopt);
+  }
+}
+
+TEST(SessionBindingUtilsTest, ParseSupportedAlgorithms) {
+  const auto expect_parsed = [](std::string_view list, const auto& matcher) {
+    SCOPED_TRACE(list);
+    ASSERT_OK_AND_ASSIGN(
+        structured_headers::List parsed,
+        structured_headers::ParseList(absl::StrFormat("(%s)", list)));
+    ASSERT_THAT(parsed, SizeIs(1));
+    const structured_headers::InnerList* inner_list =
+        parsed.front().GetIfInnerList();
+    ASSERT_TRUE(inner_list);
+    EXPECT_THAT(ParseSupportedAlgorithms(inner_list->items), matcher);
+  };
+
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeature(features::kDeviceBoundSessionsEs384);
+    // Algorithms that `FromJoseAlgorithm()` knows but DBSC doesn't accept are
+    // dropped.
+    expect_parsed("PS256 RS256 ES512 ES384 Ed25519 ES256 ML-DSA-65 RS384 WAT",
+                  ElementsAre(RSA_PKCS1_SHA256, ECDSA_SHA384, ECDSA_SHA256));
+  }
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(features::kDeviceBoundSessionsEs384);
+    expect_parsed("RS256 ES384 ES256",
+                  ElementsAre(RSA_PKCS1_SHA256, ECDSA_SHA256));
+  }
 }
 
 }  // namespace net::device_bound_sessions

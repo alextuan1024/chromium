@@ -12,6 +12,7 @@
 #include "base/test/bind.h"
 #include "base/test/gtest_util.h"
 #include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
@@ -44,6 +45,7 @@
 #include "extensions/browser/unloaded_extension_reason.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/extension_builder.h"
+#include "extensions/common/extension_features.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/system/data_pipe.h"
 #include "mojo/public/cpp/system/data_pipe_drainer.h"
@@ -58,6 +60,8 @@
 #include "third_party/blink/public/mojom/loader/transferrable_url_loader.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace extensions::mime_handler {
 
@@ -157,16 +161,39 @@ class MimeHandlerStreamManagerTest : public content::RenderViewHostTestHarness {
         ->GetNavigationId();
   }
 
-  // With `body_complete` false the body producer stays open, so the cache
-  // keeps caching until `CloseBodyProducer()`.
-  void SetUpStreamWithCachedBody(content::RenderFrameHost* embedder_host,
-                                 bool body_complete,
-                                 bool embedded = true) {
+  [[nodiscard]] content::RenderFrameHost*
+  LoadStreamWithFinishedExtensionGetEmbedderHost(
+      content::RenderFrameHost* embedder_host,
+      std::unique_ptr<StreamContainer> stream) {
+    content::RenderFrameHost* committed_host =
+        LoadAndClaimStreamGetEmbedderHost(
+            embedder_host, std::move(stream),
+            std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>());
+    if (!committed_host) {
+      return nullptr;
+    }
+    mime_handler_stream_manager()
+        ->GetClaimedStreamInfoForTesting(committed_host)
+        ->SetDidExtensionFinishNavigation();
+    return committed_host;
+  }
+
+  // Loads container 1 with a mock delegate and marks the extension frame
+  // finished. With `body_complete` false the body producer stays open, so the
+  // cache keeps caching until `CloseBodyProducer()`. Returns null if any setup
+  // step fails.
+  [[nodiscard]] content::RenderFrameHost*
+  LoadStreamWithCachedBodyGetEmbedderHost(
+      content::RenderFrameHost* embedder_host,
+      bool body_complete,
+      bool embedded) {
     mojo::ScopedDataPipeProducerHandle producer;
     mojo::ScopedDataPipeConsumerHandle consumer;
-    ASSERT_EQ(MOJO_RESULT_OK, mojo::CreateDataPipe(64u, producer, consumer));
-    ASSERT_EQ(MOJO_RESULT_OK, producer->WriteAllData(base::as_byte_span(
-                                  std::string("cached-body-bytes"))));
+    if (mojo::CreateDataPipe(64u, producer, consumer) != MOJO_RESULT_OK ||
+        producer->WriteAllData(base::as_byte_span(
+            std::string("cached-body-bytes"))) != MOJO_RESULT_OK) {
+      return nullptr;
+    }
     if (body_complete) {
       producer.reset();
     } else {
@@ -174,65 +201,101 @@ class MimeHandlerStreamManagerTest : public content::RenderViewHostTestHarness {
     }
     scoped_refptr<MimeHandlerBodyCache> cache =
         MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
-    ASSERT_TRUE(cache);
-    if (body_complete) {
-      ASSERT_TRUE(base::test::RunUntil([&] { return cache->is_complete(); }));
+    if (!cache || (body_complete && !base::test::RunUntil([&] {
+                     return cache->is_complete();
+                   }))) {
+      return nullptr;
     }
 
     auto stream = GenerateSampleStreamContainer(1, embedded);
     stream->SetBodyCache(std::move(cache));
-    MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-    manager->AddStreamContainer(
-        embedder_host->GetFrameTreeNodeId(), "internal_id", std::move(stream),
-        std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-        kFakeNavigationId);
-    manager->ClaimStreamInfoForTesting(embedder_host);
-    manager->GetClaimedStreamInfoForTesting(embedder_host)
-        ->SetDidExtensionFinishNavigation();
+    return LoadStreamWithFinishedExtensionGetEmbedderHost(embedder_host,
+                                                          std::move(stream));
+  }
+
+  content::RenderFrameHost* CreateChildRenderFrameHostWithName(
+      content::RenderFrameHost* parent_host,
+      const std::string& frame_name) {
+    auto* parent_host_tester = content::RenderFrameHostTester::For(parent_host);
+    parent_host_tester->InitializeRenderFrameIfNeeded();
+    return parent_host_tester->AppendChild(frame_name);
   }
 
   content::RenderFrameHost* CreateChildRenderFrameHost(
       content::RenderFrameHost* parent_host) {
-    auto* parent_host_tester = content::RenderFrameHostTester::For(parent_host);
-    parent_host_tester->InitializeRenderFrameIfNeeded();
-    return parent_host_tester->AppendChild("");
+    return CreateChildRenderFrameHostWithName(parent_host, "");
+  }
+
+  content::RenderFrameHost* CreateAndNavigateChildWithName(
+      content::RenderFrameHost* parent,
+      const GURL& url,
+      const std::string& frame_name) {
+    auto* child = CreateChildRenderFrameHostWithName(parent, frame_name);
+    return NavigateAndCommit(child, url);
   }
 
   content::RenderFrameHost* CreateAndNavigateChild(
       content::RenderFrameHost* parent,
       const GURL& url) {
-    auto* child = CreateChildRenderFrameHost(parent);
-    return NavigateAndCommit(child, url);
+    return CreateAndNavigateChildWithName(parent, url, "");
   }
 
-  void SetUpSimpleStream(content::RenderFrameHost* embedder_host,
-                         int container_number,
-                         bool embedded) {
-    MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-    CHECK(manager);
-    manager->AddStreamContainer(
-        embedder_host->GetFrameTreeNodeId(), "internal_id",
-        GenerateSampleStreamContainer(container_number, embedded),
-        std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-        kFakeNavigationId);
-    manager->ClaimStreamInfoForTesting(embedder_host);
+  [[nodiscard]] content::RenderFrameHost* LoadStreamGetEmbedderHost(
+      content::RenderFrameHost* embedder_host,
+      std::unique_ptr<StreamContainer> stream) {
+    return LoadAndClaimStreamGetEmbedderHost(
+        embedder_host, std::move(stream),
+        std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>());
   }
 
-  // Stream container number defaults to 1.
-  void SetUpStreamWithExtension(content::RenderFrameHost* embedder_host,
-                                content::RenderFrameHost* extension_host,
-                                bool embedded) {
-    SetUpSimpleStream(embedder_host, /*container_number=*/1, embedded);
+  [[nodiscard]] content::RenderFrameHost* LoadTopLevelStreamGetEmbedderHost() {
+    return LoadStreamGetEmbedderHost(
+        main_rfh(), GenerateSampleStreamContainer(/*container_number=*/1,
+                                                  /*embedded=*/false));
+  }
+
+  // Loads stream `container_number` in a new embedded child of `parent`.
+  // Returns the child's committed host, or null if the load failed.
+  [[nodiscard]] content::RenderFrameHost* LoadChildStreamGetEmbedderHost(
+      content::RenderFrameHost* parent,
+      int container_number) {
+    return LoadStreamGetEmbedderHost(
+        CreateChildRenderFrameHost(parent),
+        GenerateSampleStreamContainer(container_number, /*embedded=*/true));
+  }
+
+  // Moves `host` to another path of `host`'s current URL without a new
+  // document.
+  void CommitSameDocumentToOtherPath(content::RenderFrameHost* host) {
+    content::NavigationSimulator::CreateRendererInitiated(
+        host->GetLastCommittedURL().Resolve("/other.pdf"), host)
+        ->CommitSameDocument();
+  }
+
+  std::unique_ptr<StreamContainer> MakeStreamForUrl(const GURL& document_url,
+                                                    bool embedded) {
+    auto transferrable_loader = blink::mojom::TransferrableURLLoader::New();
+    transferrable_loader->url = GURL(kStreamUrl1);
+    transferrable_loader->head = network::mojom::URLResponseHead::New();
+    transferrable_loader->head->mime_type = kPdfMimeType;
+    return std::make_unique<StreamContainer>(
+        /*tab_id=*/1, embedded, GURL(kHandlerUrl1), kExtensionId1,
+        std::move(transferrable_loader), document_url);
+  }
+
+  // Records the extension frame on the stream claimed by `embedder_host`.
+  void SetExtensionFrame(content::RenderFrameHost* embedder_host,
+                         content::RenderFrameHost* extension_host) {
     mime_handler_stream_manager()->SetExtensionFrameTreeNodeIdForTesting(
         embedder_host, extension_host->GetFrameTreeNodeId());
   }
 
-  void SetUpStreamWithExtensionAndContent(
+  // Records both frames on the stream claimed by `embedder_host`.
+  void SetExtensionAndContentFrames(
       content::RenderFrameHost* embedder_host,
       content::RenderFrameHost* extension_host,
-      content::FrameTreeNodeId content_frame_tree_node_id,
-      bool embedded) {
-    SetUpStreamWithExtension(embedder_host, extension_host, embedded);
+      content::FrameTreeNodeId content_frame_tree_node_id) {
+    SetExtensionFrame(embedder_host, extension_host);
     mime_handler_stream_manager()->SetContentFrameTreeNodeIdForTesting(
         embedder_host, content_frame_tree_node_id);
   }
@@ -264,14 +327,6 @@ class MimeHandlerStreamManagerTest : public content::RenderViewHostTestHarness {
 
   void CloseBodyProducer() { body_producer_.reset(); }
 
-  content::RenderFrameHost* SetUpTopLevelStream() {
-    content::RenderFrameHost* embedder_host =
-        NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-    SetUpSimpleStream(embedder_host, /*container_number=*/1,
-                      /*embedded=*/false);
-    return embedder_host;
-  }
-
  private:
   std::unique_ptr<TestExtensionsBrowserClient> extensions_browser_client_;
   mojo::ScopedDataPipeProducerHandle body_producer_;
@@ -279,21 +334,22 @@ class MimeHandlerStreamManagerTest : public content::RenderViewHostTestHarness {
 
 // Verify adding and getting a `StreamContainer`.
 TEST_F(MimeHandlerStreamManagerTest, AddAndGetStreamContainer) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  content::FrameTreeNodeId frame_tree_node_id =
-      embedder_host->GetFrameTreeNodeId();
-
+  auto navigation = content::NavigationSimulator::CreateRendererInitiated(
+      GURL(kOriginalUrl1), main_rfh());
+  navigation->Start();
+  MimeHandlerStreamManager::Create(web_contents());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  content::FrameTreeNodeId frame_tree_node_id =
+      main_rfh()->GetFrameTreeNodeId();
   manager->AddStreamContainer(
       frame_tree_node_id, "internal_id", GenerateSampleStreamContainer(1),
       std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
+      navigation->GetNavigationHandle()->GetNavigationId());
   EXPECT_TRUE(manager->ContainsUnclaimedStreamInfo(frame_tree_node_id));
-  manager->ClaimStreamInfoForTesting(embedder_host);
+  navigation->Commit();
 
   base::WeakPtr<StreamContainer> result =
-      manager->GetStreamContainer(embedder_host);
+      manager->GetStreamContainer(navigation->GetFinalRenderFrameHost());
 
   ASSERT_TRUE(result);
   blink::mojom::TransferrableURLLoaderPtr transferrable_loader =
@@ -311,42 +367,36 @@ TEST_F(MimeHandlerStreamManagerTest, AddAndGetStreamContainer) {
 TEST_F(MimeHandlerStreamManagerTest, ShouldFilterResponseHeadersForHandler) {
   for (const bool should_filter : {false, true}) {
     SCOPED_TRACE(should_filter);
-    content::RenderFrameHost* embedder_host =
-        NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
     auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
     ON_CALL(*delegate, ShouldFilterResponseHeadersForHandler())
         .WillByDefault(Return(should_filter));
+    auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+        main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+    ASSERT_TRUE(embedder_host);
 
-    MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-    manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                                "internal_id", GenerateSampleStreamContainer(1),
-                                std::move(delegate), kFakeNavigationId);
-    manager->ClaimStreamInfoForTesting(embedder_host);
-
-    EXPECT_EQ(should_filter,
-              manager->ShouldFilterResponseHeadersForHandler(embedder_host));
+    EXPECT_EQ(
+        should_filter,
+        mime_handler_stream_manager()->ShouldFilterResponseHeadersForHandler(
+            embedder_host));
   }
 }
 
 // A third-party handler's loader carries only explicitly allowed headers. The
 // browser's stored head keeps every header.
 TEST_F(MimeHandlerStreamManagerTest, ExtensionFrameGetsFilteredResponseHead) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), MakeStreamContainerWithAuthTokenHeader(),
+      std::make_unique<GenericMimeHandlerStreamDelegate>());
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   content::RenderFrameHost* extension_host =
       CreateChildRenderFrameHost(embedder_host);
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_host->GetFrameTreeNodeId(), "internal_id",
-      MakeStreamContainerWithAuthTokenHeader(),
-      std::make_unique<GenericMimeHandlerStreamDelegate>(), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
   manager->SetExtensionFrameTreeNodeIdForTesting(
       embedder_host, extension_host->GetFrameTreeNodeId());
 
   NiceMock<content::MockNavigationHandle> navigation_handle(
       GURL("https://handler_url1"), extension_host);
+  navigation_handle.set_is_renderer_initiated(false);
   blink::mojom::TransferrableURLLoaderPtr registered_loader;
   EXPECT_CALL(navigation_handle, RegisterSubresourceOverride)
       .WillOnce(
@@ -378,25 +428,21 @@ TEST_F(MimeHandlerStreamManagerTest, ExtensionFrameGetsFilteredResponseHead) {
 // The built-in viewer's content frame gets unfiltered headers, so a
 // third-party handler's stream must never reach it.
 TEST_F(MimeHandlerStreamManagerTest, FilteredStreamNeverReachesContentFrame) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), MakeStreamContainerWithAuthTokenHeader(),
+      std::make_unique<GenericMimeHandlerStreamDelegate>());
+  ASSERT_TRUE(embedder_host);
   content::RenderFrameHost* extension_host =
       CreateChildRenderFrameHost(embedder_host);
   content::RenderFrameHost* content_host =
       CreateChildRenderFrameHost(extension_host);
 
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_host->GetFrameTreeNodeId(), "internal_id",
-      MakeStreamContainerWithAuthTokenHeader(),
-      std::make_unique<GenericMimeHandlerStreamDelegate>(), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-
   NiceMock<content::MockNavigationHandle> navigation_handle(GURL(kOriginalUrl1),
                                                             content_host);
   ON_CALL(navigation_handle, IsPdf).WillByDefault(Return(true));
 
-  EXPECT_CHECK_DEATH(manager->ReadyToCommitNavigation(&navigation_handle));
+  EXPECT_CHECK_DEATH(mime_handler_stream_manager()->ReadyToCommitNavigation(
+      &navigation_handle));
 }
 
 // Verify that a failed navigation removes its unclaimed stream without
@@ -482,28 +528,125 @@ TEST_F(MimeHandlerStreamManagerTest,
   EXPECT_EQ(survivor_iter->second->navigation_id(), kFakeNavigationId);
 }
 
+// Only the navigation whose response was intercepted gets the handler as owner.
+TEST_F(MimeHandlerStreamManagerTest,
+       PendingCommitOriginRequiresMatchingNavigation) {
+  base::test::ScopedFeatureList feature_list(
+      extensions_features::kRestrictScriptInjectionInMimeHandlerHostDocument);
+  content::RenderFrameHost* embedder_host =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  ON_CALL(*delegate, ShouldReportOwnerForPendingCommit())
+      .WillByDefault(Return(true));
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
+                              "internal_id", GenerateSampleStreamContainer(1),
+                              std::move(delegate), kFakeNavigationId);
+  content::FrameTreeNodeId frame_tree_node_id =
+      embedder_host->GetFrameTreeNodeId();
+  ASSERT_TRUE(manager->ContainsUnclaimedStreamInfo(frame_tree_node_id));
+
+  EXPECT_EQ(Extension::CreateOriginFromExtensionId(
+                GenerateSampleStreamContainer(1)->extension_id()),
+            manager->GetHandlerOriginForPendingCommit(frame_tree_node_id,
+                                                      kFakeNavigationId));
+  EXPECT_EQ(std::nullopt, manager->GetHandlerOriginForPendingCommit(
+                              frame_tree_node_id, kFakeNavigationId - 1));
+}
+
+TEST_F(MimeHandlerStreamManagerTest,
+       PendingCommitOriginRequiresOwnerReportingDelegate) {
+  base::test::ScopedFeatureList feature_list(
+      extensions_features::kRestrictScriptInjectionInMimeHandlerHostDocument);
+  content::RenderFrameHost* embedder_host =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  ON_CALL(*delegate, ShouldReportOwnerForPendingCommit())
+      .WillByDefault(Return(false));
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
+                              "internal_id", GenerateSampleStreamContainer(1),
+                              std::move(delegate), kFakeNavigationId);
+  content::FrameTreeNodeId frame_tree_node_id =
+      embedder_host->GetFrameTreeNodeId();
+  ASSERT_TRUE(manager->ContainsUnclaimedStreamInfo(frame_tree_node_id));
+
+  EXPECT_EQ(std::nullopt, manager->GetHandlerOriginForPendingCommit(
+                              frame_tree_node_id, kFakeNavigationId));
+}
+
+TEST_F(MimeHandlerStreamManagerTest,
+       PendingCommitOriginNotAnsweredFromClaimedStream) {
+  base::test::ScopedFeatureList feature_list(
+      extensions_features::kRestrictScriptInjectionInMimeHandlerHostDocument);
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  ON_CALL(*delegate, ShouldReportOwnerForPendingCommit())
+      .WillByDefault(Return(true));
+  auto navigation = content::NavigationSimulator::CreateRendererInitiated(
+      GURL(kOriginalUrl1), main_rfh());
+  navigation->Start();
+  const int64_t navigation_id =
+      navigation->GetNavigationHandle()->GetNavigationId();
+  MimeHandlerStreamManager::Create(web_contents());
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  content::FrameTreeNodeId frame_tree_node_id =
+      main_rfh()->GetFrameTreeNodeId();
+  manager->AddStreamContainer(frame_tree_node_id, "internal_id",
+                              GenerateSampleStreamContainer(1),
+                              std::move(delegate), navigation_id);
+
+  // Unclaimed, the interception answers for its own pending commit.
+  ASSERT_TRUE(
+      manager
+          ->GetHandlerOriginForPendingCommit(frame_tree_node_id, navigation_id)
+          .has_value());
+
+  // Claimed, the same node and URL get nothing.
+  navigation->Commit();
+  ASSERT_TRUE(mime_handler_stream_manager());
+  ASSERT_TRUE(
+      manager->GetStreamContainer(navigation->GetFinalRenderFrameHost()));
+  EXPECT_EQ(std::nullopt, manager->GetHandlerOriginForPendingCommit(
+                              frame_tree_node_id, navigation_id));
+}
+
+TEST_F(MimeHandlerStreamManagerTest, PendingCommitOriginRequiresFeature) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      extensions_features::kRestrictScriptInjectionInMimeHandlerHostDocument);
+  content::RenderFrameHost* embedder_host =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  ON_CALL(*delegate, ShouldReportOwnerForPendingCommit())
+      .WillByDefault(Return(true));
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
+                              "internal_id", GenerateSampleStreamContainer(1),
+                              std::move(delegate), kFakeNavigationId);
+
+  EXPECT_EQ(std::nullopt,
+            manager->GetHandlerOriginForPendingCommit(
+                embedder_host->GetFrameTreeNodeId(), kFakeNavigationId));
+}
+
 // Verify adding a `StreamContainer` under the same frame tree node ID replaces
 // the original unclaimed `StreamContainer`.
 TEST_F(MimeHandlerStreamManagerTest,
        AddStreamContainerSameFrameTreeNodeIdUnclaimed) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
-  content::FrameTreeNodeId frame_tree_node_id =
-      embedder_host->GetFrameTreeNodeId();
-
+  MimeHandlerStreamManager::Create(web_contents());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   manager->AddStreamContainer(
-      frame_tree_node_id, "internal_id1", GenerateSampleStreamContainer(1),
+      main_rfh()->GetFrameTreeNodeId(), "internal_id1",
+      GenerateSampleStreamContainer(1),
       std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
       kFakeNavigationId);
-  manager->AddStreamContainer(
-      frame_tree_node_id, "internal_id2", GenerateSampleStreamContainer(2),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
+  auto* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/2, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
 
   base::WeakPtr<StreamContainer> result =
-      manager->GetStreamContainer(main_rfh());
+      manager->GetStreamContainer(embedder_host);
 
   ASSERT_TRUE(result);
   blink::mojom::TransferrableURLLoaderPtr transferrable_loader =
@@ -520,10 +663,12 @@ TEST_F(MimeHandlerStreamManagerTest,
 
 // Verify getting a `StreamContainer` with a non-matching URL returns nullptr;
 TEST_F(MimeHandlerStreamManagerTest, AddAndGetStreamInvalidURL) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL("https://nonmatching_url"));
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
+  CommitSameDocumentToOtherPath(embedder_host);
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
   EXPECT_FALSE(
       mime_handler_stream_manager()->GetStreamContainer(embedder_host));
   EXPECT_TRUE(mime_handler_stream_manager());
@@ -532,11 +677,14 @@ TEST_F(MimeHandlerStreamManagerTest, AddAndGetStreamInvalidURL) {
 // Verify adding multiple `StreamContainer`s for different FrameTreeNodes
 // at once.
 TEST_F(MimeHandlerStreamManagerTest, AddMultipleStreamContainers) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* child_host = CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
+  auto* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
+  auto* child_host =
+      LoadChildStreamGetEmbedderHost(embedder_host, /*container_number=*/2);
+  ASSERT_TRUE(child_host);
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
-  SetUpSimpleStream(child_host, /*container_number=*/2, /*embedded=*/true);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   base::WeakPtr<StreamContainer> result =
       manager->GetStreamContainer(embedder_host);
@@ -569,7 +717,9 @@ TEST_F(MimeHandlerStreamManagerTest, AddMultipleStreamContainers) {
 // `MimeHandlerStreamManager::IsExtensionHost()` should correctly identify
 // the extension hosts.
 TEST_F(MimeHandlerStreamManagerTest, IsExtensionHost) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
 
   // During a load, there's an RFH for the extension frame for the initial
   // about:blank navigation. This RFH will always be replaced by
@@ -584,8 +734,7 @@ TEST_F(MimeHandlerStreamManagerTest, IsExtensionHost) {
   // separate FrameTreeNodes. To simulate the navigation, the stream's
   // extension frame tree node ID is initialized with `about_blank_host`'s
   // FrameTreeNodeId.
-  SetUpStreamWithExtension(embedder_host, about_blank_host,
-                           /*embedded=*/true);
+  SetExtensionFrame(embedder_host, about_blank_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -605,53 +754,61 @@ TEST_F(MimeHandlerStreamManagerTest, IsExtensionHost) {
   EXPECT_FALSE(manager->IsExtensionHost(other_host));
 }
 
-// `MimeHandlerStreamManager::IsExtensionHostForUrl()` additionally requires
-// the destination URL to belong to the registered handler extension, so a
-// same-FTN navigation to a different extension -- which `IsExtensionHost()`
-// alone accepts because it keys only on `FrameTreeNodeId` -- is rejected.
-TEST_F(MimeHandlerStreamManagerTest, IsExtensionHostForUrl) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+// `MimeHandlerStreamManager::IsExtensionFrameTreeNodeIdForUrl()` additionally
+// requires the destination URL to belong to the registered handler extension,
+// so a same-FTN navigation to a different extension -- which
+// `IsExtensionFrameTreeNodeId()` alone accepts because it keys only on
+// `FrameTreeNodeId` -- is rejected.
+TEST_F(MimeHandlerStreamManagerTest, IsExtensionFrameTreeNodeIdForUrl) {
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
 
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
 
-  SetUpStreamWithExtension(embedder_host, extension_host,
-                           /*embedded=*/true);
+  SetExtensionFrame(embedder_host, extension_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   base::WeakPtr<StreamContainer> stream =
       manager->GetStreamContainer(embedder_host);
   ASSERT_TRUE(stream);
   const ExtensionId& handler_id = stream->extension_id();
+  const content::FrameTreeNodeId extension_ftn_id =
+      extension_host->GetFrameTreeNodeId();
 
   // The structural check alone accepts the extension host.
-  ASSERT_TRUE(manager->IsExtensionHost(extension_host));
+  ASSERT_TRUE(
+      manager->IsExtensionFrameTreeNodeId(embedder_host, extension_ftn_id));
 
   // A URL owned by the registered handler extension is accepted.
-  EXPECT_TRUE(manager->IsExtensionHostForUrl(
-      extension_host, Extension::GetBaseURLFromExtensionId(handler_id)));
+  EXPECT_TRUE(manager->IsExtensionFrameTreeNodeIdForUrl(
+      embedder_host, extension_ftn_id,
+      Extension::GetBaseURLFromExtensionId(handler_id)));
 
   // A same-FTN navigation to a different extension is rejected.
-  EXPECT_FALSE(manager->IsExtensionHostForUrl(
-      extension_host,
+  EXPECT_FALSE(manager->IsExtensionFrameTreeNodeIdForUrl(
+      embedder_host, extension_ftn_id,
       Extension::GetBaseURLFromExtensionId(handler_id + "other")));
 
   // A non-extension destination is rejected.
-  EXPECT_FALSE(manager->IsExtensionHostForUrl(
-      extension_host, GURL("https://example.test/index.html")));
+  EXPECT_FALSE(manager->IsExtensionFrameTreeNodeIdForUrl(
+      embedder_host, extension_ftn_id,
+      GURL("https://" + handler_id + "/index.html")));
 }
 
 // Only the extension host directly under the embedder is a secure-context
 // root; a same-origin child nested inside it is not.
 TEST_F(MimeHandlerStreamManagerTest, SameOriginChildOfExtensionHostIsNotRoot) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
 
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   // A same-origin child frame nested inside the extension host (grandchild of
   // the embedder), e.g. an about:blank or another same-extension URL frame.
   auto* same_origin_child = CreateChildRenderFrameHost(extension_host);
 
-  SetUpStreamWithExtension(embedder_host, extension_host,
-                           /*embedded=*/true);
+  SetExtensionFrame(embedder_host, extension_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   base::WeakPtr<StreamContainer> stream =
@@ -665,28 +822,30 @@ TEST_F(MimeHandlerStreamManagerTest, SameOriginChildOfExtensionHostIsNotRoot) {
   ASSERT_EQ(extension_host, same_origin_child->GetParent());
 
   // The parent (the extension host under the embedder) is a root.
-  EXPECT_TRUE(manager->IsExtensionHostForUrl(extension_host, extension_url));
+  EXPECT_TRUE(manager->IsExtensionFrameTreeNodeIdForUrl(
+      embedder_host, extension_host->GetFrameTreeNodeId(), extension_url));
 
   // The same-origin child is not -- its parent (the extension host) is not an
   // embedder key.
   EXPECT_FALSE(manager->IsExtensionHost(same_origin_child));
-  EXPECT_FALSE(
-      manager->IsExtensionHostForUrl(same_origin_child, extension_url));
+  EXPECT_FALSE(manager->IsExtensionFrameTreeNodeIdForUrl(
+      extension_host, same_origin_child->GetFrameTreeNodeId(), extension_url));
 }
 
 // `MimeHandlerStreamManager::IsContentHost()` should correctly identify the
 // content hosts.
 TEST_F(MimeHandlerStreamManagerTest, IsContentHost) {
-  const GURL pdf_url = GURL(kOriginalUrl1);
-
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), pdf_url);
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
 
   // During a load, there's an RFH for the content frame for the initial
   // stream URL navigation. This RFH will always be replaced by
   // `content_host`.
   auto* stream_url_host = CreateChildRenderFrameHost(extension_host);
-  auto* content_host = CreateAndNavigateChild(extension_host, pdf_url);
+  auto* content_host =
+      CreateAndNavigateChild(extension_host, GURL(kOriginalUrl1));
   auto* other_host = CreateChildRenderFrameHost(extension_host);
 
   // In a real navigation, `stream_url_host` and `content_host` would be
@@ -694,9 +853,8 @@ TEST_F(MimeHandlerStreamManagerTest, IsContentHost) {
   // FrameTreeNodeId). However, the test infrastructure creates them as
   // separate FrameTreeNodes. To simulate the navigation, the stream's content
   // frame tree node ID is set to `stream_url_host`'s FrameTreeNodeId.
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     stream_url_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               stream_url_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -718,12 +876,14 @@ TEST_F(MimeHandlerStreamManagerTest, IsContentHost) {
 // If multiple `StreamContainer`s exist, then deleting one stream shouldn't
 // delete the other stream.
 TEST_F(MimeHandlerStreamManagerTest, DeleteWithMultipleStreamContainers) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* child_host = CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
+  auto* child_host =
+      LoadChildStreamGetEmbedderHost(embedder_host, /*container_number=*/2);
+  ASSERT_TRUE(child_host);
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
-  SetUpSimpleStream(child_host, /*container_number=*/2, /*embedded=*/true);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
   ASSERT_TRUE(manager->GetStreamContainer(child_host));
@@ -760,9 +920,10 @@ TEST_F(MimeHandlerStreamManagerTest, DeleteUnclaimedStreamInfo) {
 
 // If the embedder render frame is deleted, the stream should be deleted.
 TEST_F(MimeHandlerStreamManagerTest, RenderFrameDeletedWithClaimedStream) {
-  auto* actual_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* actual_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(actual_host);
 
-  SetUpSimpleStream(actual_host, /*container_number=*/1, /*embedded=*/true);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(actual_host));
 
@@ -808,11 +969,12 @@ TEST_F(MimeHandlerStreamManagerTest, RenderFrameDeletedWithUnclaimedStream) {
 // If the `content::RenderFrameHost` for the stream changes, then the stream
 // should be deleted.
 TEST_F(MimeHandlerStreamManagerTest, EmbedderRenderFrameHostChanged) {
-  content::RenderFrameHost* old_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  content::RenderFrameHost* old_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(old_host);
   auto* new_host = CreateChildRenderFrameHost(old_host);
 
-  SetUpSimpleStream(old_host, /*container_number=*/1, /*embedded=*/true);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(old_host));
 
@@ -834,7 +996,9 @@ TEST_F(MimeHandlerStreamManagerTest, EmbedderRenderFrameHostChanged) {
 // If the extension host changes to a different host, the stream should be
 // deleted.
 TEST_F(MimeHandlerStreamManagerTest, ExtensionRenderFrameHostChanged) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
 
   // During a load, there's an RFH for the extension frame for the initial
   // about:blank navigation. This RFH will always be replaced by
@@ -851,8 +1015,7 @@ TEST_F(MimeHandlerStreamManagerTest, ExtensionRenderFrameHostChanged) {
   // separate FrameTreeNodes. To simulate the navigation, the stream's
   // extension frame tree node ID is initialized with `about_blank_host`'s
   // FrameTreeNodeId.
-  SetUpStreamWithExtension(embedder_host, about_blank_host,
-                           /*embedded=*/true);
+  SetExtensionFrame(embedder_host, about_blank_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -880,16 +1043,17 @@ TEST_F(MimeHandlerStreamManagerTest, ExtensionRenderFrameHostChanged) {
 // If the content host changes to a different host, the stream should be
 // deleted.
 TEST_F(MimeHandlerStreamManagerTest, ContentRenderFrameHostChanged) {
-  const GURL pdf_url = GURL(kOriginalUrl1);
-
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), pdf_url);
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
 
   // During a load, there's an RFH for the content frame for the initial
   // stream URL navigation. This RFH will always be replaced by
   // `content_host` and shouldn't trigger stream deletion.
   auto* stream_url_host = CreateChildRenderFrameHost(extension_host);
-  auto* content_host = CreateAndNavigateChild(extension_host, pdf_url);
+  auto* content_host =
+      CreateAndNavigateChild(extension_host, GURL(kOriginalUrl1));
   auto* new_host = CreateChildRenderFrameHost(extension_host);
 
   // In a real navigation, `stream_url_host` and `content_host` would be
@@ -897,9 +1061,8 @@ TEST_F(MimeHandlerStreamManagerTest, ContentRenderFrameHostChanged) {
   // FrameTreeNodeId). However, the test infrastructure creates them as
   // separate FrameTreeNodes. To simulate the navigation, the stream's content
   // frame tree node ID is set to `stream_url_host`'s FrameTreeNodeId.
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     stream_url_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               stream_url_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -924,18 +1087,18 @@ TEST_F(MimeHandlerStreamManagerTest, ContentRenderFrameHostChanged) {
 
 TEST_F(MimeHandlerStreamManagerTest,
        ContentRenderFrameHostChangedAllowsFragment) {
-  const GURL pdf_url(kOriginalUrl1);
-  const GURL pdf_url_with_fragment = pdf_url.Resolve("#fragment");
+  const GURL pdf_url_with_fragment = GURL(kOriginalUrl1).Resolve("#fragment");
 
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), pdf_url);
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   auto* content_host =
       CreateAndNavigateChild(extension_host, pdf_url_with_fragment);
   auto* new_host = CreateChildRenderFrameHost(extension_host);
 
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     content_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               content_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -949,18 +1112,15 @@ TEST_F(MimeHandlerStreamManagerTest,
 
 TEST_F(MimeHandlerStreamManagerTest,
        ContentHostChangedCallsValidateContentFrameHost) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  auto* delegate_ptr = delegate.get();
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   auto* content_host = CreateChildRenderFrameHost(extension_host);
   auto* new_host = CreateChildRenderFrameHost(extension_host);
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
-  auto* delegate_ptr = delegate.get();
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
   manager->SetExtensionFrameTreeNodeIdForTesting(
       embedder_host, extension_host->GetFrameTreeNodeId());
   manager->SetContentFrameTreeNodeIdForTesting(
@@ -983,12 +1143,13 @@ TEST_F(MimeHandlerStreamManagerTest,
 // If the `content::RenderFrameHost` for the stream is deleted, then the stream
 // should be deleted.
 TEST_F(MimeHandlerStreamManagerTest, EmbedderFrameDeleted) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   content::FrameTreeNodeId frame_tree_node_id =
       embedder_host->GetFrameTreeNodeId();
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -1000,12 +1161,14 @@ TEST_F(MimeHandlerStreamManagerTest, EmbedderFrameDeleted) {
 
 // If the extension frame is deleted, the stream should be deleted.
 TEST_F(MimeHandlerStreamManagerTest, ExtensionFrameDeleted) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   content::FrameTreeNodeId frame_tree_node_id =
       extension_host->GetFrameTreeNodeId();
 
-  SetUpStreamWithExtension(embedder_host, extension_host, /*embedded=*/true);
+  SetExtensionFrame(embedder_host, extension_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -1019,16 +1182,17 @@ TEST_F(MimeHandlerStreamManagerTest, ExtensionFrameDeleted) {
 
 // If the content frame is deleted, the stream should be deleted.
 TEST_F(MimeHandlerStreamManagerTest, ContentFrameDeleted) {
-  auto* embedder_host = CreateAndNavigateChild(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host =
+      LoadChildStreamGetEmbedderHost(main_rfh(), /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
 
   auto* content_host = CreateChildRenderFrameHost(extension_host);
   content::FrameTreeNodeId frame_tree_node_id =
       content_host->GetFrameTreeNodeId();
 
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     content_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               content_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
 
@@ -1183,28 +1347,41 @@ TEST_F(MimeHandlerStreamManagerTest, ReadyToCommitNavigationClaimAndReplace) {
 
 TEST_F(MimeHandlerStreamManagerTest,
        DidFinishNavigationDelegateExtensionFinished) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* extension_host = CreateChildRenderFrameHost(embedder_host);
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   auto* delegate_ptr = delegate.get();
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   manager->SetExtensionFrameTreeNodeIdForTesting(
       embedder_host, extension_host->GetFrameTreeNodeId());
 
   auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
   ASSERT_TRUE(stream_info);
 
+  // A renderer-initiated navigation to the handler URL must be ignored so it
+  // cannot mark the extension frame as finished.
+  NiceMock<content::MockNavigationHandle> renderer_initiated_handle(
+      stream_info->stream()->handler_url(), extension_host);
+  renderer_initiated_handle.set_has_committed(true);
+  renderer_initiated_handle.set_is_renderer_initiated(true);
+  EXPECT_CALL(*delegate_ptr, OnExtensionFrameFinished(_, _)).Times(0);
+  manager->DidFinishNavigation(&renderer_initiated_handle);
+  EXPECT_FALSE(stream_info->did_extension_finish_navigation());
+  testing::Mock::VerifyAndClearExpectations(delegate_ptr);
+
   NiceMock<content::MockNavigationHandle> navigation_handle(
       stream_info->stream()->handler_url(), extension_host);
   navigation_handle.set_has_committed(true);
+  navigation_handle.set_is_renderer_initiated(false);
 
   EXPECT_CALL(*delegate_ptr,
               OnExtensionFrameFinished(&navigation_handle, stream_info));
+  manager->DidFinishNavigation(&navigation_handle);
+
+  // Subsequent navigations to the handler URL after the extension frame has
+  // already finished must neither crash nor re-dispatch.
   manager->DidFinishNavigation(&navigation_handle);
 }
 
@@ -1216,17 +1393,14 @@ TEST_P(MimeHandlerStreamManagerPostMessageTest,
        OnPostMessageSetUpFiresWhenDelegateOptsIn) {
   const bool should_set_up_post_message = GetParam();
 
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* extension_host = CreateChildRenderFrameHost(embedder_host);
-  auto* content_host = CreateChildRenderFrameHost(extension_host);
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   auto* delegate_ptr = delegate.get();
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  auto* extension_host = CreateChildRenderFrameHost(embedder_host);
+  auto* content_host = CreateChildRenderFrameHost(extension_host);
   manager->SetContentFrameTreeNodeIdForTesting(
       embedder_host, content_host->GetFrameTreeNodeId());
 
@@ -1252,15 +1426,19 @@ INSTANTIATE_TEST_SUITE_P(ShouldSetUpPostMessage,
 
 TEST_F(MimeHandlerStreamManagerTest,
        DidFinishNavigationDelegateExtensionFinishedIgnoresNonMatchingUrl) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  auto* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
 
-  SetUpStreamWithExtension(embedder_host, extension_host, /*embedded=*/true);
+  SetExtensionFrame(embedder_host, extension_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   NiceMock<content::MockNavigationHandle> navigation_handle(GURL(kOriginalUrl2),
                                                             extension_host);
   navigation_handle.set_has_committed(true);
+  navigation_handle.set_is_renderer_initiated(false);
   manager->DidFinishNavigation(&navigation_handle);
 
   EXPECT_FALSE(manager->DidExtensionFrameFinishNavigation(embedder_host));
@@ -1274,17 +1452,19 @@ TEST_F(MimeHandlerStreamManagerTest,
 TEST_F(MimeHandlerStreamManagerTest,
        DidFinishNavigationIgnoresUncommittedAboutBlankChildNavigation) {
   content::IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* initiator_host =
-      CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
-  auto* child_host = CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl3));
-  ASSERT_NE(embedder_host->GetProcess(), initiator_host->GetProcess());
-  ASSERT_NE(initiator_host->GetProcess(), child_host->GetProcess());
-
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
+  auto* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
   ASSERT_TRUE(stream_info);
+  auto* initiator_host =
+      CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
+  auto* child_host = CreateAndNavigateChildWithName(
+      embedder_host, GURL(kOriginalUrl3), stream_info->internal_id());
+  ASSERT_NE(embedder_host->GetProcess(), initiator_host->GetProcess());
+  ASSERT_NE(initiator_host->GetProcess(), child_host->GetProcess());
 
   // Start a cross-process about:blank navigation in `child_host` with
   // `initiator_host`'s SiteInstance and origin. Because about:blank does not
@@ -1310,12 +1490,37 @@ TEST_F(MimeHandlerStreamManagerTest,
   EXPECT_FALSE(web_contents()->GetController().GetPendingEntry());
 }
 
+// `DidFinishNavigation()` must only bind the extension host to the placeholder
+// `<iframe>` whose frame name matches the stream's `internal_id`.
+TEST_F(MimeHandlerStreamManagerTest,
+       DidFinishNavigationRequiresMatchingPlaceholderIframe) {
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
+
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
+  ASSERT_TRUE(stream_info);
+
+  // An about:blank child iframe with a non-matching name must be ignored.
+  CreateAndNavigateChildWithName(embedder_host, GURL(url::kAboutBlankURL),
+                                 "other_name");
+  EXPECT_FALSE(stream_info->DidExtensionStartNavigation());
+  EXPECT_FALSE(stream_info->extension_host_frame_tree_node_id());
+
+  // The placeholder about:blank iframe whose name matches `internal_id` is
+  // registered as the extension host.
+  content::RenderFrameHost* matching_child = CreateAndNavigateChildWithName(
+      embedder_host, GURL(url::kAboutBlankURL), stream_info->internal_id());
+  EXPECT_TRUE(stream_info->DidExtensionStartNavigation());
+  EXPECT_EQ(stream_info->extension_host_frame_tree_node_id(),
+            matching_child->GetFrameTreeNodeId());
+}
+
 // Verify `MimeHandlerStreamManager::PluginCanSave()` defaults to false
 // and `MimeHandlerStreamManager::SetPluginCanSave()` updates the value.
 TEST_F(MimeHandlerStreamManagerTest, PluginCanSave) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   bool plugin_can_save = false;
   ON_CALL(*delegate, PluginCanSave).WillByDefault([&]() {
@@ -1324,11 +1529,10 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSave) {
   ON_CALL(*delegate, SetPluginCanSave).WillByDefault([&](bool can_save) {
     plugin_can_save = can_save;
   });
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   // `MimeHandlerStreamManager::PluginCanSave()` defaults to false.
   EXPECT_FALSE(manager->PluginCanSave(embedder_host));
@@ -1346,10 +1550,6 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSave) {
 // unknown embedder host, and `MimeHandlerStreamManager::SetPluginCanSave()` on
 // an unknown host is a no-op.
 TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveUnknownHost) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  auto* other_host = CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   bool plugin_can_save = false;
   ON_CALL(*delegate, PluginCanSave).WillByDefault([&]() {
@@ -1358,11 +1558,11 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveUnknownHost) {
   ON_CALL(*delegate, SetPluginCanSave).WillByDefault([&](bool can_save) {
     plugin_can_save = can_save;
   });
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  auto* other_host = CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2));
 
   // Unknown host should return false (no claimed stream info).
   EXPECT_FALSE(manager->PluginCanSave(other_host));
@@ -1376,9 +1576,6 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveUnknownHost) {
 
 // Verify PluginCanSave / SetPluginCanSave work through the delegate.
 TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveViaDelegate) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   bool plugin_can_save = false;
   ON_CALL(*delegate, PluginCanSave).WillByDefault([&]() {
@@ -1387,11 +1584,10 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveViaDelegate) {
   ON_CALL(*delegate, SetPluginCanSave).WillByDefault([&](bool can_save) {
     plugin_can_save = can_save;
   });
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(manager->GetStreamContainer(embedder_host));
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   EXPECT_FALSE(manager->PluginCanSave(embedder_host));
 
@@ -1404,17 +1600,15 @@ TEST_F(MimeHandlerStreamManagerTest, PluginCanSaveViaDelegate) {
 
 // Verify that AddStreamContainer stores the delegate on the stream info.
 TEST_F(MimeHandlerStreamManagerTest, AddStreamContainerWithDelegate) {
-  auto* embedder_host = NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
   auto* delegate_ptr = delegate.get();
-  manager->AddStreamContainer(embedder_host->GetFrameTreeNodeId(),
-                              "internal_id", GenerateSampleStreamContainer(1),
-                              std::move(delegate), kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
+  auto* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
 
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
+  auto* stream_info =
+      mime_handler_stream_manager()->GetClaimedStreamInfoForTesting(
+          embedder_host);
   ASSERT_TRUE(stream_info);
   EXPECT_EQ(stream_info->delegate(), delegate_ptr);
 }
@@ -1467,38 +1661,84 @@ TEST_F(MimeHandlerStreamManagerTest,
   content::RenderFrameHost* sibling_host =
       CreateChildRenderFrameHost(embedder_host);
   EXPECT_CALL(*delegate_ptr, OnExtensionFrameReadyToCommit(_, _)).Times(0);
-  NiceMock<content::MockNavigationHandle> sibling_handle;
-  sibling_handle.set_render_frame_host(sibling_host);
-  sibling_handle.set_is_in_primary_main_frame(false);
+  NiceMock<content::MockNavigationHandle> sibling_handle(GURL(kHandlerUrl1),
+                                                         sibling_host);
+  sibling_handle.set_is_renderer_initiated(false);
   manager->ReadyToCommitNavigation(&sibling_handle);
   testing::Mock::VerifyAndClearExpectations(delegate_ptr);
 
   // The extension frame's commit satisfies all gating conditions and
   // must dispatch exactly once.
   EXPECT_CALL(*delegate_ptr, OnExtensionFrameReadyToCommit(_, _));
-  NiceMock<content::MockNavigationHandle> extension_handle;
-  extension_handle.set_render_frame_host(extension_host);
-  extension_handle.set_is_in_primary_main_frame(false);
+  NiceMock<content::MockNavigationHandle> extension_handle(GURL(kHandlerUrl1),
+                                                           extension_host);
+  extension_handle.set_is_renderer_initiated(false);
   manager->ReadyToCommitNavigation(&extension_handle);
+}
+
+// `ReadyToCommitNavigation()` must not dispatch
+// `OnExtensionFrameReadyToCommit()` for a non-handler URL, an error page, a
+// renderer-initiated navigation, or a navigation after the extension frame has
+// already finished navigating.
+TEST_F(MimeHandlerStreamManagerTest,
+       ExtensionFrameReadyToCommitIgnoresInvalidNavigations) {
+  auto delegate = std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>();
+  auto* delegate_ptr = delegate.get();
+  content::RenderFrameHost* embedder_host = LoadAndClaimStreamGetEmbedderHost(
+      main_rfh(), GenerateSampleStreamContainer(1), std::move(delegate));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+
+  content::RenderFrameHost* extension_host =
+      CreateChildRenderFrameHost(embedder_host);
+  manager->SetExtensionFrameTreeNodeIdForTesting(
+      embedder_host, extension_host->GetFrameTreeNodeId());
+
+  EXPECT_CALL(*delegate_ptr, OnExtensionFrameReadyToCommit(_, _)).Times(0);
+
+  // Wrong URL (e.g. a raced about:blank commit) in the extension frame.
+  NiceMock<content::MockNavigationHandle> about_blank_handle(
+      GURL(url::kAboutBlankURL), extension_host);
+  about_blank_handle.set_is_renderer_initiated(false);
+  manager->ReadyToCommitNavigation(&about_blank_handle);
+
+  // Error page commit for the handler URL in the extension frame.
+  NiceMock<content::MockNavigationHandle> error_handle(GURL(kHandlerUrl1),
+                                                       extension_host);
+  error_handle.set_is_renderer_initiated(false);
+  error_handle.set_net_error_code(net::ERR_FAILED);
+  manager->ReadyToCommitNavigation(&error_handle);
+
+  // Renderer-initiated commit for the handler URL in the extension frame.
+  NiceMock<content::MockNavigationHandle> renderer_initiated_handle(
+      GURL(kHandlerUrl1), extension_host);
+  renderer_initiated_handle.set_is_renderer_initiated(true);
+  manager->ReadyToCommitNavigation(&renderer_initiated_handle);
+
+  // Reload of the handler URL after the extension frame already finished.
+  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
+  ASSERT_TRUE(stream_info);
+  stream_info->SetDidExtensionFinishNavigation();
+  NiceMock<content::MockNavigationHandle> reload_handle(GURL(kHandlerUrl1),
+                                                        extension_host);
+  reload_handle.set_is_renderer_initiated(false);
+  manager->ReadyToCommitNavigation(&reload_handle);
 }
 
 TEST_F(MimeHandlerStreamManagerTest,
        AbortAndFallbackToNativeHandler_MarksEmbedderFrame) {
   const GURL pdf_url(kOriginalUrl1);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
-
   // Satisfy the CHECKs in `AbortAndFallbackToNativeHandler`: the
   // extension frame must have finished navigating, and the content
   // frame must not yet be bound.
+  content::RenderFrameHost* embedder_host =
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1));
+  ASSERT_TRUE(embedder_host);
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
   auto* manager = mime_handler_stream_manager();
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
 
   EXPECT_FALSE(manager->IsPendingNativeFallback(embedder_ftn, pdf_url));
   manager->AbortAndFallbackToNativeHandler(embedder_host);
@@ -1523,11 +1763,12 @@ TEST_F(MimeHandlerStreamManagerTest,
   content::RenderFrameHost* host_page =
       NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
   content::RenderFrameHost* embedder_host =
-      CreateAndNavigateChild(host_page, pdf_url);
+      LoadStreamWithCachedBodyGetEmbedderHost(
+          CreateChildRenderFrameHost(host_page),
+          /*body_complete=*/false, /*embedded=*/true);
+  ASSERT_TRUE(embedder_host);
   const content::FrameTreeNodeId embedder_ftn =
       embedder_host->GetFrameTreeNodeId();
-  ASSERT_NO_FATAL_FAILURE(
-      SetUpStreamWithCachedBody(embedder_host, /*body_complete=*/false));
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(manager->IsPendingNativeFallback(embedder_ftn, pdf_url));
@@ -1548,22 +1789,19 @@ TEST_F(MimeHandlerStreamManagerTest,
 
 TEST_F(MimeHandlerStreamManagerTest,
        AbortAndFallbackToNativeHandler_DidFinishNavigationClearsMark) {
-  const GURL pdf_url(kOriginalUrl1);
-
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1));
+  ASSERT_TRUE(embedder_host);
   const content::FrameTreeNodeId embedder_ftn =
       embedder_host->GetFrameTreeNodeId();
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
   auto* manager = mime_handler_stream_manager();
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(base::test::RunUntil(
       [&] { return web_contents()->GetController().GetPendingEntry(); }));
-  ASSERT_TRUE(manager->IsPendingNativeFallback(embedder_ftn, pdf_url));
+  ASSERT_TRUE(
+      manager->IsPendingNativeFallback(embedder_ftn, GURL(kOriginalUrl1)));
 
   // `DidFinishNavigation` on the embedder FTN clears the registration --
   // committed or errored, the re-fetch is over.
@@ -1581,14 +1819,12 @@ TEST_F(MimeHandlerStreamManagerTest,
   // is nothing to serve, so the interceptor declines and the document is
   // fetched again.
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1));
+  ASSERT_TRUE(embedder_host);
   const content::FrameTreeNodeId embedder_ftn =
       embedder_host->GetFrameTreeNodeId();
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/true);
   auto* manager = mime_handler_stream_manager();
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(base::test::RunUntil(
@@ -1618,21 +1854,14 @@ TEST_F(MimeHandlerStreamManagerTest,
   auto cache = MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
   ASSERT_TRUE(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
 
   // Wait for bytes to land rather than for the cache to be ready: the
   // registration has to be observable while the body is still buffering.
@@ -1685,21 +1914,14 @@ TEST_F(MimeHandlerStreamManagerTest,
   auto cache = MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
   ASSERT_TRUE(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   manager->AbortAndFallbackToNativeHandler(embedder_host);
@@ -1744,27 +1966,18 @@ TEST_F(MimeHandlerStreamManagerTest,
   auto cache = MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
   ASSERT_TRUE(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
-
-  // Add a stream from another extension to prevent the manager from deleting
-  // itself once the stream under test is erased.
-  SetUpSimpleStream(CreateAndNavigateChild(embedder_host, GURL(kOriginalUrl2)),
-                    /*container_number=*/2, /*embedded=*/true);
-
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
+  // Add a stream from another extension to prevent the manager from deleting
+  // itself once the stream under test is erased.
+  ASSERT_TRUE(
+      LoadChildStreamGetEmbedderHost(embedder_host, /*container_number=*/2));
 
   // Requests queued on the same cache run back to back, so an earlier one can
   // erase the stream a later one was queued for.
@@ -1812,21 +2025,14 @@ TEST_F(MimeHandlerStreamManagerTest,
   auto cache = MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
   ASSERT_TRUE(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(manager->IsPendingNativeFallback(embedder_ftn, pdf_url));
@@ -1869,21 +2075,14 @@ TEST_F(MimeHandlerStreamManagerTest,
   ASSERT_TRUE(cache);
   ASSERT_TRUE(base::test::RunUntil([&] { return cache->is_complete(); }));
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
 
@@ -1964,22 +2163,12 @@ TEST_F(MimeHandlerStreamManagerTest,
       std::move(transferrable_loader), GURL(kOriginalUrl1));
   stream->SetBodyCache(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   const content::FrameTreeNodeId embedder_ftn =
       embedder_host->GetFrameTreeNodeId();
-
-  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-  ASSERT_TRUE(manager);
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  extensions::StreamInfo* stream_info =
-      manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(manager->IsPendingNativeFallback(embedder_ftn, pdf_url));
@@ -2045,21 +2234,14 @@ TEST_F(MimeHandlerStreamManagerTest,
   auto cache = MimeHandlerBodyCache::Create(std::move(consumer), nullptr);
   ASSERT_TRUE(cache);
 
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  const content::FrameTreeNodeId embedder_ftn =
-      embedder_host->GetFrameTreeNodeId();
   auto stream = GenerateSampleStreamContainer(1);
   stream->SetBodyCache(cache);
+  auto* embedder_host = LoadStreamWithFinishedExtensionGetEmbedderHost(
+      main_rfh(), std::move(stream));
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_ftn, "internal_id", std::move(stream),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
-  auto* stream_info = manager->GetClaimedStreamInfoForTesting(embedder_host);
-  ASSERT_TRUE(stream_info);
-  stream_info->SetDidExtensionFinishNavigation();
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
 
@@ -2085,9 +2267,9 @@ TEST_F(MimeHandlerStreamManagerTest,
        AbortAndFallbackToNativeHandler_SameDocumentNavigationKeepsBody) {
   const GURL pdf_url(kOriginalUrl1);
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  ASSERT_NO_FATAL_FAILURE(
-      SetUpStreamWithCachedBody(embedder_host, /*body_complete=*/true));
+      LoadStreamWithCachedBodyGetEmbedderHost(
+          main_rfh(), /*body_complete=*/true, /*embedded=*/true);
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
 
   manager->AbortAndFallbackToNativeHandler(embedder_host);
@@ -2111,9 +2293,9 @@ TEST_F(MimeHandlerStreamManagerTest,
        AbortAndFallbackToNativeHandler_CanceledNavigationKeepsRegistration) {
   const GURL pdf_url(kOriginalUrl1);
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  ASSERT_NO_FATAL_FAILURE(
-      SetUpStreamWithCachedBody(embedder_host, /*body_complete=*/true));
+      LoadStreamWithCachedBodyGetEmbedderHost(
+          main_rfh(), /*body_complete=*/true, /*embedded=*/true);
+  ASSERT_TRUE(embedder_host);
   auto* manager = mime_handler_stream_manager();
 
   auto canceled_navigation =
@@ -2166,10 +2348,8 @@ TEST_F(MimeHandlerStreamManagerTest,
 // after the claimed stream has been deleted.
 TEST_F(MimeHandlerStreamManagerTest,
        GetTopLevelHandlerExtensionIdEmptyAfterStreamDeleted) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/false);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   EXPECT_THAT(manager->GetTopLevelHandlerExtensionId(),
               testing::Optional(std::string("extension_id1")));
@@ -2187,13 +2367,11 @@ TEST_F(MimeHandlerStreamManagerTest,
 // frame's last committed URL -- the URL-spoof guard.
 TEST_F(MimeHandlerStreamManagerTest,
        GetTopLevelHandlerExtensionIdEmptyOnUrlMismatch) {
-  // Install a stream whose `original_url()` is `kOriginalUrl1`
-  // ("https://original_url1") but commit the main frame to a different
-  // URL.
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
+  // The same-document navigation moves the embedder off the stream's URL.
+  CommitSameDocumentToOtherPath(embedder_host);
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/false);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   EXPECT_FALSE(manager->GetTopLevelHandlerExtensionId().has_value());
@@ -2204,22 +2382,19 @@ TEST_F(MimeHandlerStreamManagerTest,
 // because any other unload reason reloads the document, and the pending reload
 // keeps the manager alive.
 TEST_F(MimeHandlerStreamManagerTest, UnloadErasesClaimedStream) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/false);
   ASSERT_TRUE(mime_handler_stream_manager()
                   ->GetTopLevelHandlerExtensionId()
                   .has_value());
 
-  TriggerOnExtensionUnloaded("extension_id1",
-                             UnloadedExtensionReason::TERMINATE);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::TERMINATE);
 
   EXPECT_FALSE(mime_handler_stream_manager());
 }
 
-// Unloading the handler extension erases its unclaimed stream too. TERMINATE
-// (extension crash) erases streams like any other unload reason.
+// An unclaimed stream has no embedder frame yet. Disabling its handler should
+// erase the stream without a reload, so the manager deletes itself.
 TEST_F(MimeHandlerStreamManagerTest, UnloadErasesUnclaimedStream) {
   auto stream_container = GenerateSampleStreamContainer(/*container_number=*/1);
   const ExtensionId extension_id = stream_container->extension_id();
@@ -2235,8 +2410,9 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadErasesUnclaimedStream) {
       kFakeNavigationId);
   ASSERT_TRUE(manager->ContainsUnclaimedStreamInfo(frame_tree_node_id));
 
-  TriggerOnExtensionUnloaded(extension_id, UnloadedExtensionReason::TERMINATE);
-
+  EXPECT_THAT(UnloadAndGetReloadedFrames(extension_id,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::IsEmpty());
   EXPECT_FALSE(mime_handler_stream_manager());
 }
 
@@ -2245,16 +2421,13 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadErasesUnclaimedStream) {
 // because any other unload reason reloads the document, and the pending reload
 // would keep the manager alive.
 TEST_F(MimeHandlerStreamManagerTest, UnloadErasesOnlyUnloadedExtensionStream) {
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  content::RenderFrameHost* child_host = NavigateAndCommit(
-      CreateChildRenderFrameHost(embedder_host), GURL(kOriginalUrl2));
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
+  content::RenderFrameHost* child_host =
+      LoadChildStreamGetEmbedderHost(embedder_host, /*container_number=*/2);
+  ASSERT_TRUE(child_host);
 
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/false);
-  SetUpSimpleStream(child_host, /*container_number=*/2, /*embedded=*/true);
-
-  TriggerOnExtensionUnloaded("extension_id1",
-                             UnloadedExtensionReason::TERMINATE);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::TERMINATE);
 
   ASSERT_TRUE(mime_handler_stream_manager());
   EXPECT_FALSE(
@@ -2266,9 +2439,10 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadErasesOnlyUnloadedExtensionStream) {
 // the tab's main frame, so that the next handler can show it. The stream
 // should not outlive the handler while the reload keeps the manager alive.
 TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnDisable) {
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::DISABLE),
               testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
@@ -2279,9 +2453,10 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnDisable) {
 // Uninstalling the handler of a top-level stream should reload the main frame
 // as disabling does.
 TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnUninstall) {
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::UNINSTALL),
               testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
@@ -2292,9 +2467,10 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnUninstall) {
 // Updating the handler of a top-level stream should reload the main frame as
 // disabling does, so that the new version can show the document.
 TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnUpdate) {
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::UPDATE),
               testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
@@ -2306,9 +2482,9 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadReloadsMainFrameOnUpdate) {
 // pages of a crashed extension.
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadDoesNotReloadMainFrameOfCrashedHandler) {
-  SetUpTopLevelStream();
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::TERMINATE),
               testing::IsEmpty());
 }
@@ -2317,11 +2493,102 @@ TEST_F(MimeHandlerStreamManagerTest,
 // expected to reload the main frame.
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadOfOtherExtensionDoesNotReloadMainFrame) {
-  SetUpTopLevelStream();
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
 
   EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id2",
                                          UnloadedExtensionReason::DISABLE),
               testing::IsEmpty());
+}
+
+// Unloading the handler should reload the embedder frame of each of its
+// embedded streams, not the host page. The streams should not outlive the
+// handler while the reloads keep the manager alive.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadReloadsEmbedderFramesOfEmbeddedStreams) {
+  content::RenderFrameHost* host_page =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
+  content::RenderFrameHost* first_embedder =
+      LoadChildStreamGetEmbedderHost(host_page, /*container_number=*/1);
+  ASSERT_TRUE(first_embedder);
+  content::RenderFrameHost* second_embedder =
+      LoadChildStreamGetEmbedderHost(host_page, /*container_number=*/1);
+  ASSERT_TRUE(second_embedder);
+
+  content::RenderFrameHost* other_embedder =
+      LoadChildStreamGetEmbedderHost(host_page, /*container_number=*/2);
+  ASSERT_TRUE(other_embedder);
+
+  ASSERT_TRUE(
+      mime_handler_stream_manager()->GetStreamContainer(other_embedder));
+
+  EXPECT_THAT(
+      UnloadAndGetReloadedFrames(kExtensionId1,
+                                 UnloadedExtensionReason::DISABLE),
+      testing::UnorderedElementsAre(first_embedder->GetFrameTreeNodeId(),
+                                    second_embedder->GetFrameTreeNodeId()));
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  ASSERT_TRUE(manager);
+  EXPECT_FALSE(manager->GetStreamContainer(first_embedder));
+  EXPECT_FALSE(manager->GetStreamContainer(second_embedder));
+  EXPECT_TRUE(manager->GetStreamContainer(other_embedder));
+}
+
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadKeepsActiveFrameReloadWithPendingCommitStream) {
+  content::IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
+  const content::FrameTreeNodeId embedder_ftn =
+      embedder_host->GetFrameTreeNodeId();
+  auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
+      GURL(kOriginalUrl2), web_contents());
+  navigation->Start();
+  auto* handle = navigation->GetNavigationHandle();
+  auto* manager = mime_handler_stream_manager();
+  manager->AddStreamContainer(
+      embedder_ftn, "internal_id",
+      MakeStreamForUrl(GURL(kOriginalUrl2), /*embedded=*/false),
+      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
+      handle->GetNavigationId());
+  navigation->ReadyToCommit();
+  content::RenderFrameHost* pending_host = handle->GetRenderFrameHost();
+  ASSERT_NE(embedder_host, pending_host);
+  ASSERT_FALSE(pending_host->IsActive());
+  ASSERT_EQ(embedder_ftn, pending_host->GetFrameTreeNodeId());
+  ASSERT_TRUE(manager->GetClaimedStreamInfoForTesting(pending_host));
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::ElementsAre(embedder_ftn));
+  ASSERT_TRUE(mime_handler_stream_manager());
+  content::NavigationSimulator::CreateFromPending(
+      web_contents()->GetController())
+      ->Fail(net::ERR_ABORTED);
+  EXPECT_FALSE(mime_handler_stream_manager());
+}
+
+// The claimed stream of an embedded handler outlives its host page while the
+// page's frames run unload handlers. Unloading the handler then is not
+// expected to reload the embedder frame: the page has left.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadDoesNotReloadEmbedderOfLeftHostPage) {
+  content::RenderFrameHost* host_page =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
+  content::RenderFrameHost* embedder_host =
+      LoadChildStreamGetEmbedderHost(host_page, /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
+
+  content::LeaveInPendingDeletionState(host_page);
+  content::LeaveInPendingDeletionState(embedder_host);
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL(kOriginalUrl3));
+  ASSERT_FALSE(embedder_host->IsActive());
+  ASSERT_TRUE(mime_handler_stream_manager()->GetStreamContainer(embedder_host));
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::IsEmpty());
+  EXPECT_FALSE(mime_handler_stream_manager());
 }
 
 // The handler of a top-level stream may change the tab's URL fragment, for
@@ -2330,9 +2597,10 @@ TEST_F(MimeHandlerStreamManagerTest,
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadReloadsMainFrameAfterFragmentChange) {
   const GURL pdf_url("https://original_url1#page=2");
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
-  SetUpSimpleStream(embedder_host, /*container_number=*/1, /*embedded=*/false);
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(), MakeStreamForUrl(pdf_url, /*embedded=*/false));
+  ASSERT_TRUE(embedder_host);
+
   content::NavigationSimulator::CreateRendererInitiated(
       pdf_url.Resolve("#page=3"), embedder_host)
       ->CommitSameDocument();
@@ -2343,9 +2611,24 @@ TEST_F(MimeHandlerStreamManagerTest,
       base::BindLambdaForTesting([&](content::NavigationHandle* handle) {
         reloaded_urls.push_back(handle->GetURL());
       }));
-  TriggerOnExtensionUnloaded("extension_id1", UnloadedExtensionReason::DISABLE);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::DISABLE);
 
   EXPECT_THAT(reloaded_urls, testing::ElementsAre(pdf_url.Resolve("#page=3")));
+}
+
+// After a page moves the main frame of a top-level stream to another path with
+// a same-document navigation, the frame no longer shows the document.
+// Unloading the handler is not expected to reload the frame.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadDoesNotReloadMainFrameMovedToOtherPath) {
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
+  CommitSameDocumentToOtherPath(embedder_host);
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::IsEmpty());
+  EXPECT_FALSE(mime_handler_stream_manager());
 }
 
 // A document of the handler extension itself, such as
@@ -2354,21 +2637,10 @@ TEST_F(MimeHandlerStreamManagerTest,
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadDoesNotReloadDocumentOfUnloadedExtension) {
   const GURL document_url("chrome-extension://extension_id1/file.pdf");
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), document_url);
-  auto transferrable_loader = blink::mojom::TransferrableURLLoader::New();
-  transferrable_loader->url = GURL(kStreamUrl1);
-  transferrable_loader->head = network::mojom::URLResponseHead::New();
-  transferrable_loader->head->mime_type = kPdfMimeType;
+  ASSERT_TRUE(LoadStreamGetEmbedderHost(
+      main_rfh(), MakeStreamForUrl(document_url, /*embedded=*/false)));
+
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
-  manager->AddStreamContainer(
-      embedder_host->GetFrameTreeNodeId(), "internal_id",
-      std::make_unique<StreamContainer>(
-          /*tab_id=*/1, /*embedded=*/false, GURL(kHandlerUrl1), kExtensionId1,
-          std::move(transferrable_loader), document_url),
-      std::make_unique<NiceMock<MockMimeHandlerStreamDelegate>>(),
-      kFakeNavigationId);
-  manager->ClaimStreamInfoForTesting(embedder_host);
   ASSERT_EQ(manager->GetTopLevelHandlerExtensionId(), kExtensionId1);
 
   EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
@@ -2376,26 +2648,85 @@ TEST_F(MimeHandlerStreamManagerTest,
               testing::IsEmpty());
 }
 
+// A page of the handler extension, such as `chrome-extension://<id>/page.html`,
+// may embed a document that the handler shows. Once the extension is gone, the
+// page no longer works, so unloading the handler is not expected to reload the
+// frame inside it.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadDoesNotReloadFrameInsidePageOfUnloadedExtension) {
+  content::RenderFrameHost* extension_page = NavigateAndCommit(
+      main_rfh(),
+      Extension::GetResourceURL(
+          Extension::GetBaseURLFromExtensionId(kExtensionId1), "page.html"));
+  ASSERT_TRUE(LoadStreamGetEmbedderHost(
+      CreateChildRenderFrameHost(extension_page),
+      MakeStreamForUrl(GURL(kOriginalUrl1), /*embedded=*/true)));
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::IsEmpty());
+}
+
+// A page of another extension keeps working when the handler unloads, so the
+// frame inside it is expected to reload with the next handler.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadReloadsFrameInsidePageOfOtherExtension) {
+  content::RenderFrameHost* extension_page = NavigateAndCommit(
+      main_rfh(),
+      Extension::GetResourceURL(
+          Extension::GetBaseURLFromExtensionId("extension_id2"), "page.html"));
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      CreateChildRenderFrameHost(extension_page),
+      MakeStreamForUrl(GURL(kOriginalUrl1), /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
+}
+
+// The viewer of the handler extension may embed another document that the same
+// handler shows. Only the embedder frame of the outer stream is expected to
+// reload, because its reload replaces the embedder frame of the inner stream as
+// well.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadReloadsOnlyEmbedderFrameOfOuterStream) {
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(), MakeStreamForUrl(GURL(kOriginalUrl1), /*embedded=*/false));
+  ASSERT_TRUE(embedder_host);
+
+  content::RenderFrameHost* extension_host = CreateAndNavigateChild(
+      embedder_host,
+      Extension::GetResourceURL(
+          Extension::GetBaseURLFromExtensionId(kExtensionId1), "handler.html"));
+  ASSERT_TRUE(LoadStreamGetEmbedderHost(
+      CreateChildRenderFrameHost(extension_host),
+      MakeStreamForUrl(GURL(kOriginalUrl2), /*embedded=*/true)));
+
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
+                                         UnloadedExtensionReason::DISABLE),
+              testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
+}
+
 // After the handler calls AbortAndFallbackToNativeHandler() and the fallback
 // navigation has started, unloading the handler is not expected to reload: the
 // document should still go to the native handler.
 TEST_F(MimeHandlerStreamManagerTest, UnloadKeepsStartedNativeFallback) {
-  const GURL pdf_url(kOriginalUrl1);
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
-  mime_handler_stream_manager()
-      ->GetClaimedStreamInfoForTesting(embedder_host)
-      ->SetDidExtensionFinishNavigation();
+  content::RenderFrameHost* embedder_host =
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1, /*embedded=*/false));
+  ASSERT_TRUE(embedder_host);
   mime_handler_stream_manager()->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_TRUE(base::test::RunUntil(
       [&] { return web_contents()->GetController().GetPendingEntry(); }));
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::DISABLE),
               testing::IsEmpty());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
   ASSERT_TRUE(manager);
   EXPECT_TRUE(manager->IsPendingNativeFallback(
-      embedder_host->GetFrameTreeNodeId(), pdf_url));
+      embedder_host->GetFrameTreeNodeId(), GURL(kOriginalUrl1)));
 }
 
 // Unloading the handler while its native fallback waits for the body, before
@@ -2404,17 +2735,17 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadKeepsStartedNativeFallback) {
 // the reload should stay after that.
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadReplacesNativeFallbackWithoutBodyCache) {
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
-  mime_handler_stream_manager()
-      ->GetClaimedStreamInfoForTesting(embedder_host)
-      ->SetDidExtensionFinishNavigation();
+  content::RenderFrameHost* embedder_host =
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1, /*embedded=*/false));
+  ASSERT_TRUE(embedder_host);
   base::test::TestFuture<void> body_ready;
   mime_handler_stream_manager()->SetOnFallbackDataPipeForTesting(
       body_ready.GetCallback());
   mime_handler_stream_manager()->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_FALSE(web_contents()->GetController().GetPendingEntry());
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::DISABLE),
               testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
   ASSERT_TRUE(body_ready.Wait());
@@ -2436,13 +2767,14 @@ TEST_F(MimeHandlerStreamManagerTest,
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadReplacesNativeFallbackWaitingForBody) {
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  SetUpStreamWithCachedBody(embedder_host, /*body_complete=*/false,
-                            /*embedded=*/false);
+      LoadStreamWithCachedBodyGetEmbedderHost(main_rfh(),
+                                              /*body_complete=*/false,
+                                              /*embedded=*/false);
+  ASSERT_TRUE(embedder_host);
   mime_handler_stream_manager()->AbortAndFallbackToNativeHandler(embedder_host);
   ASSERT_FALSE(web_contents()->GetController().GetPendingEntry());
 
-  EXPECT_THAT(UnloadAndGetReloadedFrames("extension_id1",
+  EXPECT_THAT(UnloadAndGetReloadedFrames(kExtensionId1,
                                          UnloadedExtensionReason::DISABLE),
               testing::ElementsAre(embedder_host->GetFrameTreeNodeId()));
 
@@ -2464,14 +2796,13 @@ TEST_F(MimeHandlerStreamManagerTest,
 // erased without a reload.
 TEST_F(MimeHandlerStreamManagerTest,
        ErasedStreamDropsNativeFallbackWithoutBodyCache) {
-  content::RenderFrameHost* embedder_host = SetUpTopLevelStream();
-  mime_handler_stream_manager()
-      ->GetClaimedStreamInfoForTesting(embedder_host)
-      ->SetDidExtensionFinishNavigation();
+  content::RenderFrameHost* embedder_host =
+      LoadStreamWithFinishedExtensionGetEmbedderHost(
+          main_rfh(), GenerateSampleStreamContainer(1, /*embedded=*/false));
+  ASSERT_TRUE(embedder_host);
   mime_handler_stream_manager()->AbortAndFallbackToNativeHandler(embedder_host);
 
-  TriggerOnExtensionUnloaded("extension_id1",
-                             UnloadedExtensionReason::TERMINATE);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::TERMINATE);
 
   EXPECT_FALSE(mime_handler_stream_manager());
 }
@@ -2480,13 +2811,13 @@ TEST_F(MimeHandlerStreamManagerTest,
 TEST_F(MimeHandlerStreamManagerTest,
        ErasedStreamDropsNativeFallbackWaitingForBody) {
   content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl1));
-  SetUpStreamWithCachedBody(embedder_host, /*body_complete=*/false,
-                            /*embedded=*/false);
+      LoadStreamWithCachedBodyGetEmbedderHost(main_rfh(),
+                                              /*body_complete=*/false,
+                                              /*embedded=*/false);
+  ASSERT_TRUE(embedder_host);
   mime_handler_stream_manager()->AbortAndFallbackToNativeHandler(embedder_host);
 
-  TriggerOnExtensionUnloaded("extension_id1",
-                             UnloadedExtensionReason::TERMINATE);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::TERMINATE);
 
   EXPECT_FALSE(mime_handler_stream_manager());
 }
@@ -2495,8 +2826,8 @@ TEST_F(MimeHandlerStreamManagerTest,
 // reload ends. A reload that commits without a new stream leaves nothing for
 // the manager to track.
 TEST_F(MimeHandlerStreamManagerTest, UnloadReloadCommitDeletesManager) {
-  SetUpTopLevelStream();
-  TriggerOnExtensionUnloaded("extension_id1", UnloadedExtensionReason::DISABLE);
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::DISABLE);
   ASSERT_TRUE(mime_handler_stream_manager());
 
   content::NavigationSimulator::CreateFromPending(
@@ -2508,8 +2839,8 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadReloadCommitDeletesManager) {
 
 // A reload that fails leaves nothing for the manager to track.
 TEST_F(MimeHandlerStreamManagerTest, UnloadReloadAbortDeletesManager) {
-  SetUpTopLevelStream();
-  TriggerOnExtensionUnloaded("extension_id1", UnloadedExtensionReason::DISABLE);
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::DISABLE);
   ASSERT_TRUE(mime_handler_stream_manager());
 
   content::NavigationSimulator::CreateFromPending(
@@ -2519,12 +2850,41 @@ TEST_F(MimeHandlerStreamManagerTest, UnloadReloadAbortDeletesManager) {
   EXPECT_FALSE(mime_handler_stream_manager());
 }
 
+// A page with credentials in its URL may embed documents with the same
+// credentials, then drop them from its own URL with a same-document
+// navigation. The reload of each embedder frame then fails before the
+// navigation controller returns, and leaves nothing for the manager to track.
+// Unloading the handler is expected to start the reload of every embedder
+// frame, then delete the manager.
+TEST_F(MimeHandlerStreamManagerTest, UnloadReloadFailingOnStartDeletesManager) {
+  const GURL document_url("https://user:pass@original_url1/file.pdf");
+  content::RenderFrameHost* host_page = NavigateAndCommit(
+      main_rfh(), GURL("https://user:pass@original_url1/page.html"));
+  std::vector<content::FrameTreeNodeId> embedder_ftns;
+  for (int i = 0; i < 2; ++i) {
+    content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+        CreateChildRenderFrameHost(host_page),
+        MakeStreamForUrl(document_url, /*embedded=*/true));
+    ASSERT_TRUE(embedder_host);
+    embedder_ftns.push_back(embedder_host->GetFrameTreeNodeId());
+  }
+  content::NavigationSimulator::CreateRendererInitiated(
+      GURL("https://original_url1/page.html"), host_page)
+      ->CommitSameDocument();
+
+  EXPECT_THAT(
+      UnloadAndGetReloadedFrames(kExtensionId1,
+                                 UnloadedExtensionReason::DISABLE),
+      testing::UnorderedElementsAre(embedder_ftns[0], embedder_ftns[1]));
+  EXPECT_FALSE(mime_handler_stream_manager());
+}
+
 // A reload that another navigation replaces leaves nothing for the manager to
 // track.
 TEST_F(MimeHandlerStreamManagerTest,
        UnloadReloadReplacedByOtherNavigationDeletesManager) {
-  SetUpTopLevelStream();
-  TriggerOnExtensionUnloaded("extension_id1", UnloadedExtensionReason::DISABLE);
+  ASSERT_TRUE(LoadTopLevelStreamGetEmbedderHost());
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::DISABLE);
   ASSERT_TRUE(mime_handler_stream_manager());
 
   content::NavigationSimulator::CreateBrowserInitiated(
@@ -2534,19 +2894,67 @@ TEST_F(MimeHandlerStreamManagerTest,
   EXPECT_FALSE(mime_handler_stream_manager());
 }
 
+// The beforeunload prompt should be skipped only in an embedder frame that
+// reloads for an unloaded handler and in the frames inside it, and only until
+// that reload finishes.
+TEST_F(MimeHandlerStreamManagerTest,
+       UnloadSkipsBeforeUnloadUntilReloadFinishes) {
+  content::RenderFrameHost* host_page =
+      NavigateAndCommit(main_rfh(), GURL(kOriginalUrl2));
+  content::RenderFrameHost* embedder_host =
+      LoadChildStreamGetEmbedderHost(host_page, /*container_number=*/1);
+  ASSERT_TRUE(embedder_host);
+  content::RenderFrameHost* extension_host =
+      CreateChildRenderFrameHost(embedder_host);
+  SetExtensionFrame(embedder_host, extension_host);
+  TriggerOnExtensionUnloaded(kExtensionId1, UnloadedExtensionReason::DISABLE);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+  ASSERT_TRUE(manager);
+  ASSERT_TRUE(manager->IsReloadingForUnloadedHandler(embedder_host));
+  EXPECT_TRUE(manager->IsReloadingForUnloadedHandler(extension_host));
+  EXPECT_FALSE(manager->IsReloadingForUnloadedHandler(host_page));
+
+  auto reload = content::NavigationSimulator::CreateFromPending(
+      web_contents()->GetController());
+  reload->Commit();
+
+  // Nothing is left for the manager to track, so it is gone and no frame skips
+  // the prompt.
+  EXPECT_FALSE(mime_handler_stream_manager());
+}
+
+// The native fallback of a handler that gave its document up is not a reload
+// for an unloaded handler, so the frame keeps its beforeunload prompt.
+TEST_F(MimeHandlerStreamManagerTest, NativeFallbackKeepsBeforeUnload) {
+  content::RenderFrameHost* embedder_host =
+      LoadStreamWithCachedBodyGetEmbedderHost(main_rfh(),
+                                              /*body_complete=*/true,
+                                              /*embedded=*/false);
+  ASSERT_TRUE(embedder_host);
+  MimeHandlerStreamManager* manager = mime_handler_stream_manager();
+
+  base::test::TestFuture<void> body_ready;
+  manager->SetOnFallbackDataPipeForTesting(body_ready.GetCallback());
+  manager->AbortAndFallbackToNativeHandler(embedder_host);
+  ASSERT_TRUE(body_ready.Wait());
+  ASSERT_TRUE(web_contents()->GetController().GetPendingEntry());
+
+  EXPECT_FALSE(manager->IsReloadingForUnloadedHandler(embedder_host));
+}
+
 // MimeHandlerStreamManager host privilege status should be correctly revoked
 // during a pushState URL path spoofing same-document navigation.
 TEST_F(MimeHandlerStreamManagerTest, HostPrivilegeBypassWithPushState) {
-  const GURL pdf_url(kOriginalUrl1);
-
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
-  auto* content_host = CreateAndNavigateChild(extension_host, pdf_url);
+  auto* content_host =
+      CreateAndNavigateChild(extension_host, GURL(kOriginalUrl1));
 
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     content_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               content_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   content::OverrideLastCommittedOrigin(
@@ -2572,16 +2980,14 @@ TEST_F(MimeHandlerStreamManagerTest, HostPrivilegeBypassWithPushState) {
 // content frames during same-document fragment/hash navigations on the
 // embedder host (e.g., scrolling).
 TEST_F(MimeHandlerStreamManagerTest, AllowsFragmentNavigation) {
-  const GURL pdf_url(kOriginalUrl1);
-
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+  content::RenderFrameHost* embedder_host = LoadTopLevelStreamGetEmbedderHost();
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
-  auto* content_host = CreateAndNavigateChild(extension_host, pdf_url);
+  auto* content_host =
+      CreateAndNavigateChild(extension_host, GURL(kOriginalUrl1));
 
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     content_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/false);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               content_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   content::OverrideLastCommittedOrigin(
@@ -2611,15 +3017,14 @@ TEST_F(MimeHandlerStreamManagerTest, AllowsFragmentNavigation) {
 // still be deleted.
 TEST_F(MimeHandlerStreamManagerTest,
        ExtensionRenderFrameHostChangedAfterPushState) {
-  const GURL pdf_url(kOriginalUrl1);
-
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
   auto* new_host = CreateChildRenderFrameHost(embedder_host);
 
-  SetUpStreamWithExtension(embedder_host, extension_host,
-                           /*embedded=*/true);
+  SetExtensionFrame(embedder_host, extension_host);
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   // Simulate pushState URL spoofing on the embedder host.
@@ -2641,17 +3046,17 @@ TEST_F(MimeHandlerStreamManagerTest,
 // still be deleted.
 TEST_F(MimeHandlerStreamManagerTest,
        ContentRenderFrameHostChangedAfterPushState) {
-  const GURL pdf_url(kOriginalUrl1);
-
-  content::RenderFrameHost* embedder_host =
-      NavigateAndCommit(main_rfh(), pdf_url);
+  content::RenderFrameHost* embedder_host = LoadStreamGetEmbedderHost(
+      main_rfh(),
+      GenerateSampleStreamContainer(/*container_number=*/1, /*embedded=*/true));
+  ASSERT_TRUE(embedder_host);
   auto* extension_host = CreateChildRenderFrameHost(embedder_host);
-  auto* content_host = CreateAndNavigateChild(extension_host, pdf_url);
+  auto* content_host =
+      CreateAndNavigateChild(extension_host, GURL(kOriginalUrl1));
   auto* new_host = CreateChildRenderFrameHost(extension_host);
 
-  SetUpStreamWithExtensionAndContent(embedder_host, extension_host,
-                                     content_host->GetFrameTreeNodeId(),
-                                     /*embedded=*/true);
+  SetExtensionAndContentFrames(embedder_host, extension_host,
+                               content_host->GetFrameTreeNodeId());
   MimeHandlerStreamManager* manager = mime_handler_stream_manager();
 
   // Simulate pushState URL spoofing on the embedder host.

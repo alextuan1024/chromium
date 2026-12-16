@@ -4,10 +4,12 @@
 
 #include "net/android/network_library.h"
 
+#include <android/multinetwork.h>
 #include <dlfcn.h>
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/android/android_info.h"
@@ -19,16 +21,26 @@
 #include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/native_library.h"
+#include "base/notreached.h"
+#include "base/scoped_clear_last_error.h"
 #include "base/strings/string_split.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/threading/scoped_blocking_call.h"
 #include "base/time/time.h"
 #include "base/timer/elapsed_timer.h"
+#include "base/types/expected.h"
 #include "net/base/cronet_buildflags.h"
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
 #include "net/base/network_handle.h"
 #include "net/dns/public/dns_protocol.h"
+
+#if BUILDFLAG(CRONET_FOR_AOSP_BUILD)
+#include <android/net/address_sorter.h>
+
+#include "base/containers/to_vector.h"
+#include "base/metrics/histogram_macros.h"
+#endif  // BUILDFLAG(CRONET_FOR_AOSP_BUILD)
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "net/net_jni_headers/AndroidNetworkLibrary_jni.h"
@@ -37,9 +49,7 @@
 using base::android::AttachCurrentThread;
 using base::android::ConvertJavaStringToUTF8;
 using base::android::ConvertUTF8ToJavaString;
-using base::android::JavaArrayOfByteArrayToStringVector;
 using base::android::ScopedJavaLocalRef;
-using base::android::ToJavaArrayOfByteArray;
 using base::android::ToJavaByteArray;
 
 namespace net::android {
@@ -53,13 +63,8 @@ BASE_FEATURE(kPropagateStrictEchMode,
 );
 
 std::vector<std::string> GetUserAddedRoots() {
-  std::vector<std::string> roots;
   JNIEnv* env = AttachCurrentThread();
-
-  ScopedJavaLocalRef<jobjectArray> roots_byte_array =
-      Java_AndroidNetworkLibrary_getUserAddedRoots(env);
-  JavaArrayOfByteArrayToStringVector(env, roots_byte_array, &roots);
-  return roots;
+  return Java_AndroidNetworkLibrary_getUserAddedRoots(env);
 }
 
 void VerifyX509CertChain(const std::vector<std::string>& cert_chain,
@@ -71,10 +76,6 @@ void VerifyX509CertChain(const std::vector<std::string>& cert_chain,
                          bool* is_issued_by_known_root,
                          std::vector<std::string>* verified_chain) {
   JNIEnv* env = AttachCurrentThread();
-
-  ScopedJavaLocalRef<jobjectArray> chain_byte_array =
-      ToJavaArrayOfByteArray(env, cert_chain);
-  DCHECK(!chain_byte_array.is_null());
 
   ScopedJavaLocalRef<jstring> auth_string =
       ConvertUTF8ToJavaString(env, auth_type);
@@ -101,7 +102,7 @@ void VerifyX509CertChain(const std::vector<std::string>& cert_chain,
 
   ScopedJavaLocalRef<jobject> result =
       Java_AndroidNetworkLibrary_verifyServerCertificates(
-          env, chain_byte_array, auth_string, host_string, ocsp_response_byte,
+          env, cert_chain, auth_string, host_string, ocsp_response_byte,
           sct_list_byte);
 
   ExtractCertVerifyResult(result, status, is_issued_by_known_root,
@@ -214,9 +215,8 @@ bool GetDnsServersInternal(JNIEnv* env,
                            std::string* dns_over_tls_hostname,
                            std::vector<std::string>* search_suffixes) {
   // Parse the DNS servers.
-  std::vector<std::vector<uint8_t>> dns_servers_data;
-  base::android::JavaArrayOfByteArrayToBytesVector(
-      env, Java_DnsStatus_getDnsServers(env, dns_status), &dns_servers_data);
+  std::vector<std::vector<uint8_t>> dns_servers_data =
+      Java_DnsStatus_getDnsServers(env, dns_status);
   for (const std::vector<uint8_t>& dns_address_data : dns_servers_data) {
     IPAddress dns_address(dns_address_data);
     IPEndPoint dns_server(dns_address, dns_protocol::kDefaultPort);
@@ -391,6 +391,50 @@ void UnregisterQuicConnectionClosePayload(int fd) {
   Java_AndroidNetworkLibrary_unregisterQuicConnectionClosePayload(env, fd);
 }
 
+#if BUILDFLAG(CRONET_FOR_AOSP_BUILD)
+namespace {
+
+net_handle_t MapNetworkHandle(handles::NetworkHandle network) {
+  if (network == handles::kInvalidNetworkHandle) {
+    return NETWORK_UNSPECIFIED;
+  }
+  return static_cast<net_handle_t>(network);
+}
+
+}  // namespace
+#endif  // BUILDFLAG(CRONET_FOR_AOSP_BUILD)
+
+base::expected<std::vector<IPAddress>, Error> SortAddresses(
+    handles::NetworkHandle network,
+    const std::vector<IPAddress>& addresses) {
+#if BUILDFLAG(CRONET_FOR_AOSP_BUILD)
+  std::vector<std::string> str_addresses =
+      base::ToVector(addresses, &IPAddress::ToString);
+
+  auto sorted_str_addresses = [&] {
+    SCOPED_UMA_HISTOGRAM_TIMER_MICROS("Net.Android.SortAddressesDuration");
+    return ::android::net::sortAddresses(MapNetworkHandle(network),
+                                         str_addresses);
+  }();
+  if (!sorted_str_addresses.has_value()) {
+    return base::unexpected(MapSystemError(sorted_str_addresses.error()));
+  }
+
+  std::vector<IPAddress> result;
+  result.reserve(sorted_str_addresses->size());
+  for (const auto& str_addr : *sorted_str_addresses) {
+    auto parsed_addr = IPAddress::FromIPLiteral(str_addr);
+    if (!parsed_addr) {
+      return base::unexpected(ERR_FAILED);
+    }
+    result.push_back(std::move(*parsed_addr));
+  }
+  return result;
+#else
+  NOTREACHED() << "SortAddresses is only supported in Cronet for AOSP builds.";
+#endif  // BUILDFLAG(CRONET_FOR_AOSP_BUILD)
+}
+
 namespace {
 
 using AndroidGetNetworkBlockedReason = int (*)(int fd);
@@ -405,9 +449,41 @@ AndroidGetNetworkBlockedReason GetAndroidGetNetworkBlockedReason() {
       dlsym(dl, "android_getnetworkblockedreason"));
 }
 
+NetworkBlockedReason GetNetworkBlockedReasonWithWeakSymbol(int fd) {
+  if (__builtin_available(android 37, *)) {
+    if (!base::FeatureList::IsEnabled(features::kLocalNetworkPermissionCheck)) {
+      return NetworkBlockedReason::kNone;
+    }
+#if __ANDROID_API__ < 37
+    // Preview/canary OS images (`codename != "REL"`) make
+    // `__builtin_available()` return true even before `libandroid.so` exports
+    // this symbol. Guarded by `__ANDROID_API__ < 37` because on API 37+
+    // (e.g., `riscv64`) the symbol is strongly linked and a null check fails
+    // `-Waddress`.
+    if (&android_getnetworkblockedreason == nullptr) {
+      return NetworkBlockedReason::kNone;
+    }
+#endif
+    if (android_getnetworkblockedreason(fd) ==
+        ANDROID_NETWORK_BLOCKED_REASON_LNP) {
+      return NetworkBlockedReason::kLnp;
+    }
+  }
+  return NetworkBlockedReason::kNone;
+}
+
 }  // namespace
 
 NetworkBlockedReason GetNetworkBlockedReason(int fd) {
+  // Callers (such as `TCPSocketPosix`) inspect `errno` after
+  // `MapConnectError()` returns, so preserve `errno` across
+  // `base::FeatureList::IsEnabled()` (which may invoke trial observers),
+  // `__builtin_available()`, and the NDK / `dlopen()` calls.
+  base::ScopedClearLastError scoped_clear_last_error;
+  if (base::FeatureList::IsEnabled(
+          features::kAvoidDlopenForNetworkBlockedReason)) {
+    return GetNetworkBlockedReasonWithWeakSymbol(fd);
+  }
   static AndroidGetNetworkBlockedReason get_network_blocked_reason =
       GetAndroidGetNetworkBlockedReason();
   if (!base::FeatureList::IsEnabled(features::kLocalNetworkPermissionCheck)) {

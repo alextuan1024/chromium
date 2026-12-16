@@ -9,6 +9,12 @@ import {setUniqueIDIfNeeded} from '//components/autofill/ios/form_util/resources
 import {gCrWeb} from '//ios/web/public/js_messaging/resources/gcrweb.js';
 import {generateRandomId, isTextField, removeQueryAndReferenceFromURL, trim} from '//ios/web/public/js_messaging/resources/utils.js';
 
+const parentElementGetter =
+    Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')?.get;
+const isContentEditableGetter =
+    Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')
+        ?.get;
+
 /**
  * Helper to check if an autofill form feature is enabled.
  */
@@ -124,7 +130,8 @@ function getLowerCaseAttribute(
  * @param element An element to check if it can be autocompleted.
  * @return true if element can be autocompleted.
  */
-function autoComplete(element: fillConstants.FormControlElement|null): boolean {
+export function shouldAutocomplete(
+    element: fillConstants.FormControlElement|null): boolean {
   if (!element) {
     return false;
   }
@@ -132,27 +139,6 @@ function autoComplete(element: fillConstants.FormControlElement|null): boolean {
     return false;
   }
   if (getLowerCaseAttribute(element.form, 'autocomplete') === 'off') {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Returns true if an element should suggest autocomplete dropdown.
- *
- * @param element An element to check if it can be autocompleted.
- * @return true if autocomplete dropdown should be suggested.
- */
-export function shouldAutocomplete(
-    element: fillConstants.FormControlElement|null): boolean {
-  if (!autoComplete(element)) {
-    return false;
-  }
-  if (getLowerCaseAttribute(element!, 'autocomplete') === 'one-time-code') {
-    return false;
-  }
-  if (getLowerCaseAttribute(
-    element!.form, 'autocomplete') === 'one-time-code') {
     return false;
   }
   return true;
@@ -294,16 +280,46 @@ export function isAutofillSupportContentEditableEnabled(): boolean {
 }
 
 /**
- * Checks if an element is contenteditable.
+ * Checks if an element is contenteditable. Reads `isContentEditable` via the
+ * `HTMLElement` prototype getter to protect against DOM clobbering (e.g.
+ * `<form><input name="isContentEditable">`).
  *
  * @param element The element to check.
  * @return True if the element is contenteditable.
  */
 export function isContentEditable(element: Element|null|undefined): boolean {
-  if (!isAutofillSupportContentEditableEnabled()) {
+  if (!isAutofillSupportContentEditableEnabled() || !element) {
     return false;
   }
-  return Boolean((element as HTMLElement)?.isContentEditable);
+  try {
+    return Boolean(
+        isContentEditableGetter ? isContentEditableGetter.call(element) :
+                                  (element as HTMLElement).isContentEditable);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns the outermost `contenteditable` ancestor of `element` (stopping at
+ * `document.body`), or `null` if `element` is not `contenteditable`. Reads
+ * `parentElement` via the `Node` prototype getter to protect against
+ * `HTMLFormElement` DOM clobbering.
+ */
+export function getRootEditableElement(element: Element|null|undefined):
+    Element|null {
+  if (!isContentEditable(element)) {
+    return null;
+  }
+  let root = element!;
+  let parent: Element|null =
+      parentElementGetter ? parentElementGetter.call(root) : root.parentElement;
+  while (root !== document.body && parent && isContentEditable(parent)) {
+    root = parent;
+    parent = parentElementGetter ? parentElementGetter.call(root) :
+                                   root.parentElement;
+  }
+  return root;
 }
 
 /**
@@ -323,13 +339,12 @@ export function setContentEditableValue(
     // `document.execCommand('insertText')` is used intentionally (despite
     // standards deprecation) to preserve browser undo/redo history and trigger
     // native input events for contenteditable elements in WebKit.
-    // Avoid calling `.focus` for now and simply fail the filling when the
-    // element isn't the active element.
+    // Avoid calling `.focus` for now and simply fail the filling when
+    // `element` and `document.activeElement` don't share the same root editing
+    // host.
     try {
-      if (element === document.activeElement ||
-          element.contains(document.activeElement) ||
-          (document.activeElement &&
-           document.activeElement.contains(element))) {
+      const activeRoot = getRootEditableElement(document.activeElement);
+      if (activeRoot && activeRoot === getRootEditableElement(element)) {
         filled = document.execCommand('insertText', false, value);
       }
     } catch (e) {

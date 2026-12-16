@@ -31,6 +31,10 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_ABSTRACT_WORKER_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_ABSTRACT_WORKER_H_
 
+#include <optional>
+
+#include "base/memory/scoped_refptr.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/dom/events/event_listener.h"
 #include "third_party/blink/renderer/core/dom/events/event_target.h"
@@ -41,8 +45,9 @@
 namespace blink {
 
 class ExceptionState;
-class KURL;
 class ExecutionContext;
+class KURL;
+class SecurityOrigin;
 
 // Implementation of the AbstractWorker interface defined in the WebWorker HTML
 // spec: https://html.spec.whatwg.org/C/#abstractworker
@@ -87,6 +92,24 @@ class CORE_EXPORT AbstractWorker
   // and returns false otherwise. Callers are responsible for aborting worker
   // startup and scheduling an error event.
   bool CheckCanReadScriptURLForNoThrow(const KURL& script_url);
+
+  // Returns the origin to use for the worker with `script_url`. Must only be
+  // called after verifying that the creating context can read `script_url`
+  // (e.g., via `ResolveURL()` and `CheckCanReadScriptURLForNoThrow()`).
+  // Per HTML, a worker's origin is a unique opaque origin for `data:` URLs and
+  // the creating context's origin otherwise (including `blob:` URLs, whose
+  // origin cannot always be recovered via `SecurityOrigin::Create()` across
+  // threads when the creating context has an opaque origin).
+  scoped_refptr<const SecurityOrigin> ComputeWorkerOrigin(
+      const KURL& script_url) const;
+
+  // Parses the `allow` parameter as a `network::ParsedPermissionsPolicy` and
+  // validates it against the parent context Permissions Policy for
+  // `worker_origin`. Logs a console error and returns `std::nullopt` if
+  // validation failed.
+  std::optional<network::ParsedPermissionsPolicy> ParsePermissionsPolicy(
+      const SecurityOrigin& worker_origin,
+      const String& allow);
 
   void DispatchErrorEvent();
 };

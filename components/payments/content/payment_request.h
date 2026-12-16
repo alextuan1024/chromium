@@ -6,10 +6,15 @@
 #define COMPONENTS_PAYMENTS_CONTENT_PAYMENT_REQUEST_H_
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
+#include "base/types/expected.h"
+#include "base/types/strong_alias.h"
 #include "components/payments/content/developer_console_logger.h"
 #include "components/payments/content/initialization_task.h"
 #include "components/payments/content/payment_handler_host.h"
@@ -47,7 +52,8 @@ enum class SPCTransactionMode;
 // been used to track the lifetime of the RenderFrameHost, which is now done by
 // DocumentService. Instead, the WebContentsObserver is used to watch for
 // navigations that would destroy this object's document _in the future_ in
-// order to record metrics.
+// order to record metrics, and for WebContents discard (which under
+// kWebContentsDiscard preserves the RenderFrameHost until reload).
 class PaymentRequest : public content::DocumentService<mojom::PaymentRequest>,
                        public PaymentHandlerHost::Delegate,
                        public PaymentRequestSpec::Observer,
@@ -111,6 +117,7 @@ class PaymentRequest : public content::DocumentService<mojom::PaymentRequest>,
   // WebContentsObserver:
   void ReadyToCommitNavigation(
       content::NavigationHandle* navigation_handle) override;
+  void WasDiscarded() override;
 
   // PaymentRequestState::Delegate:
   void OnPaymentResponseAvailable(mojom::PaymentResponsePtr response) override;
@@ -152,11 +159,16 @@ class PaymentRequest : public content::DocumentService<mojom::PaymentRequest>,
   // window.
   void OnPaymentHandlerOpenWindowCalled();
 
-  // Sets the reason why the browser window size check failed.
+  // Records the result of the browser window size check, including
+  // kNotRejected when the check passed. See
+  // JourneyLogger::SetWindowSizeCheckRejectionReason().
   void SetWindowSizeCheckRejectionReason(
       JourneyLogger::WindowSizeCheckRejectionReason reason);
 
-  bool skipped_payment_request_ui() { return skipped_payment_request_ui_; }
+  bool skipped_payment_request_ui() const {
+    const auto* legacy_phase = std::get_if<LegacyPhase>(&phase_);
+    return legacy_phase && legacy_phase->skipped_payment_request_ui;
+  }
   SPCTransactionMode spc_transaction_mode() const {
     return spc_transaction_mode_;
   }
@@ -182,7 +194,67 @@ class PaymentRequest : public content::DocumentService<mojom::PaymentRequest>,
   }
 
  private:
+  using IsCrossSiteIframe = base::StrongAlias<class IsCrossSiteIframeTag, bool>;
+  using IsActivationlessShow =
+      base::StrongAlias<class IsActivationlessShowTag, bool>;
+
+  struct InitError;
+  struct ShowError;
+
+  struct Uninitialized {};
+
+  struct Initialized {
+    // Timestamp for checkout duration tracking.
+    base::TimeTicks init_time;
+  };
+
+  // Temporary catch-all phase holding pre-refactor state while post-Show phases
+  // are extracted in follow-up CLs.
+  struct LegacyPhase {
+    // Timestamps for checkout duration tracking.
+    base::TimeTicks init_time;
+    base::TimeTicks show_time;
+
+    // Whether PaymentRequestState::AreRequestedMethodsSupported callback has
+    // been invoked. This is distinct from state_->IsInitialized(), because the
+    // callback is asynchronous.
+    bool is_requested_methods_supported_invoked = false;
+
+    // Whether PaymentRequest.show() was invoked by skipping payment request UI.
+    bool skipped_payment_request_ui = false;
+
+    // Whether the PaymentRequest.show() was successfully invoked without a user
+    // activation. Used to record the activationless show JourneyLogger event
+    // only if UI was shown.
+    bool is_activationless_show = false;
+
+    // If not empty, use this error reason when rejecting PaymentRequest.show().
+    // Will be mapped to a DOMException on the renderer side.
+    std::optional<mojom::PaymentErrorReason> reject_show_error_reason;
+
+    // If not empty, use this error message for rejecting
+    // PaymentRequest.show().
+    std::string reject_show_error_message;
+  };
+
   ~PaymentRequest() override;
+
+  [[nodiscard]] base::expected<IsCrossSiteIframe, InitError> PrepareInit(
+      const std::vector<mojom::PaymentMethodDataPtr>& method_data,
+      const mojom::PaymentDetailsPtr& details,
+      const mojom::PaymentOptionsPtr& options) const;
+  void RecordInitiated(IsCrossSiteIframe is_cross_site_iframe);
+  [[nodiscard]] base::expected<IsActivationlessShow, ShowError> PrepareShow(
+      bool has_display_handle,
+      bool had_user_activation) const;
+  void RecordShowCalled(IsActivationlessShow is_activationless_show);
+  void RejectInit(const InitError& error,
+                  mojo::PendingRemote<mojom::PaymentRequestClient> client);
+  void RejectShow(const ShowError& error);
+  // Takes const std::string& rather than std::string_view because
+  // ErrorLogger::Error() and RenderFrameHost::AddMessageToConsole() take
+  // const std::string&, avoiding an extra copy for std::string callers.
+  void RejectWithLog(const std::string& error_message);
 
   // CSPChecker.
   void AllowConnectToSource(
@@ -292,37 +364,7 @@ class PaymentRequest : public content::DocumentService<mojom::PaymentRequest>,
   // Whether a completion was already recorded for this Payment Request.
   bool has_recorded_completion_ = false;
 
-  // Whether PaymentRequest.show() was invoked by skipping payment request UI.
-  bool skipped_payment_request_ui_ = false;
-
-  // Whether PaymentRequest mojo connection has been initialized from the
-  // renderer.
-  bool is_initialized_ = false;
-
-  // Timestamps for checkout duration tracking.
-  base::TimeTicks init_time_;
-  base::TimeTicks show_time_;
-
-  // Whether PaymentRequest.show() has been called.
-  bool is_show_called_ = false;
-
-  // Whether PaymentRequestState::AreRequestedMethodsSupported callback has been
-  // invoked. This is distinct from state_->IsInitialized(), because the
-  // callback is asynchronous.
-  bool is_requested_methods_supported_invoked_ = false;
-
-  // If not empty, use this error reason when rejecting PaymentRequest.show().
-  // Will be mapped to a DOMException on the renderer side.
-  std::optional<mojom::PaymentErrorReason> reject_show_error_reason_;
-
-  // If not empty, use this error message for rejecting
-  // PaymentRequest.show().
-  std::string reject_show_error_message_;
-
-  // Whether the PaymentRequest.show() was successfully invoked without a user
-  // activation. Used to record the activationless show JourneyLogger event only
-  // if UI was shown.
-  bool is_activationless_show_ = false;
+  std::variant<Uninitialized, Initialized, LegacyPhase> phase_;
 
   // Whether the PaymentRequest.show() call should check the containing window
   // size and reject if it is too small before or during the call. Should always

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
@@ -11,7 +11,7 @@ import {BrowserProxyImpl} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.
 import {TestToolbarBrowserProxy} from './test_toolbar_browser_proxy.js';
 
 suite('PerformanceInterventionButton', function() {
-  let button: any;
+  let button: HTMLElementTagNameMap['performance-intervention-button'];
   let browserProxy: TestToolbarBrowserProxy;
 
   setup(async () => {
@@ -32,11 +32,10 @@ suite('PerformanceInterventionButton', function() {
             'onPerformanceInterventionButtonClicked'));
 
     assertTrue(!!button.shadowRoot, 'shadowRoot should not be null');
-    const crIconButton = button.shadowRoot?.querySelector('cr-icon-button');
-    assertTrue(!!crIconButton, 'cr-icon-button should not be null');
+    const chip = button.$.button;
 
     // Simulate click
-    crIconButton.click();
+    chip.click();
 
     await browserProxy.toolbarUIHandler.whenCalled(
         'onPerformanceInterventionButtonClicked');
@@ -47,22 +46,22 @@ suite('PerformanceInterventionButton', function() {
   });
 
   test('ShowsTooltip', () => {
-    const crIconButton = button.shadowRoot?.querySelector('cr-icon-button');
-    assertTrue(!!crIconButton);
+    const chip = button.$.button;
+    const innerButton = chip.$.button;
     // Tooltip and aria-label strings should be set.
-    assertEquals('Performance issue alert', crIconButton.title);
+    assertEquals('Performance issue alert', innerButton.title);
     assertEquals(
-        'Performance issue alert', crIconButton.getAttribute('aria-label'));
+        'Performance issue alert', innerButton.getAttribute('aria-label'));
   });
 
   test('ClickSuppression', async () => {
-    const crIconButton = button.shadowRoot!.querySelector('cr-icon-button')!;
+    const chip = button.$.button;
     const handler = browserProxy.toolbarUIHandler;
 
     const dispatchMouseClick = () => {
-      crIconButton.dispatchEvent(new PointerEvent(
+      chip.dispatchEvent(new PointerEvent(
           'pointerdown', {bubbles: true, button: 0, pointerType: 'mouse'}));
-      crIconButton.dispatchEvent(new PointerEvent(
+      chip.dispatchEvent(new PointerEvent(
           'click', {bubbles: true, button: 0, pointerType: 'mouse'}));
     };
 
@@ -85,9 +84,9 @@ suite('PerformanceInterventionButton', function() {
 
     // 4. Keyboard activation is not suppressed even after a pointerdown
     // that armed click skipping.
-    crIconButton.dispatchEvent(new PointerEvent(
+    chip.dispatchEvent(new PointerEvent(
         'pointerdown', {bubbles: true, button: 0, pointerType: 'mouse'}));
-    crIconButton.dispatchEvent(
+    chip.dispatchEvent(
         new PointerEvent('click', {bubbles: true, button: 0, pointerType: ''}));
     assertEquals(
         2, handler.getCallCount('onPerformanceInterventionButtonClicked'));
@@ -118,8 +117,8 @@ suite('PerformanceInterventionButton', function() {
     assertTrue(button.hasAttribute('is-active'));
 
     // 3. Clicking the button deactivates it.
-    const crIconButton = button.shadowRoot!.querySelector('cr-icon-button')!;
-    crIconButton.click();
+    const chip = button.$.button;
+    chip.click();
     await button.updateComplete;
     assertFalse(button.hasAttribute('is-active'));
 

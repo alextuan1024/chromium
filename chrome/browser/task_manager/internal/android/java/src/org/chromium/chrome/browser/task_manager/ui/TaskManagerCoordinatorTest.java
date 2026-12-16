@@ -12,6 +12,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
+import static org.robolectric.Shadows.shadowOf;
 
 import static org.chromium.chrome.browser.task_manager.ui.TaskManagerProperties.ALL_COLUMN_KEYS;
 import static org.chromium.chrome.browser.task_manager.ui.TaskManagerProperties.COLUMNS;
@@ -33,11 +34,13 @@ import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 
 import androidx.annotation.Px;
+import androidx.core.view.ViewCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.junit.Before;
@@ -58,6 +61,8 @@ import org.chromium.chrome.browser.task_manager.ui.TaskManagerProperties.RowType
 import org.chromium.chrome.browser.task_manager.ui.TaskManagerProperties.SortDescriptor;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
 import org.chromium.components.browser_ui.widget.chips.ChipView;
+import org.chromium.ui.base.BytesFormatting;
+import org.chromium.ui.base.BytesFormattingJni;
 import org.chromium.ui.listmenu.ListItemType;
 import org.chromium.ui.listmenu.ListMenuCheckItemProperties;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
@@ -73,6 +78,7 @@ import java.util.List;
 @EnableFeatures(ChromeFeatureList.TASK_MANAGER_TOOLBAR)
 public class TaskManagerCoordinatorTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Mock private BytesFormatting.Natives mBytesFormattingJni;
     @Mock private TaskManagerMediator mMediator;
 
     Activity mActivity;
@@ -89,6 +95,8 @@ public class TaskManagerCoordinatorTest {
 
     @Before
     public void setUp() {
+        BytesFormattingJni.setInstanceForTesting(mBytesFormattingJni);
+
         mActivity = Robolectric.buildActivity(Activity.class).setup().visible().get();
         mActivity.setTheme(R.style.Theme_Chromium_Activity);
 
@@ -120,6 +128,8 @@ public class TaskManagerCoordinatorTest {
 
     @Test
     public void testTaskProperties() {
+        doReturn("100 MB").when(mBytesFormattingJni).formatBytes(100L * 1024L * 1024L);
+
         PropertyModel task =
                 new PropertyModel.Builder(mTaskModelKeys)
                         .with(TASK_ID, 1)
@@ -146,7 +156,7 @@ public class TaskManagerCoordinatorTest {
 
         assertEquals("foo", taskName.getText().toString());
         assertEquals("100 MB", memoryFootprint.getText().toString());
-        assertEquals("10.0%", cpu.getText().toString());
+        assertEquals("10.0", cpu.getText().toString());
         assertEquals("0", networkUsage.getText().toString());
         assertEquals("1234", processId.getText().toString());
 
@@ -200,13 +210,42 @@ public class TaskManagerCoordinatorTest {
 
     @Test
     public void testSortIndicator() {
-        TextView taskNameHeader = mHeaderView.findViewById(R.id.task_name);
+        ViewGroup taskNameColumn = mHeaderView.findViewById(R.id.task_name);
+        TextView taskNameHeader = (TextView) taskNameColumn.getChildAt(0);
         String defaultText = taskNameHeader.getText().toString();
 
+        assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, taskNameHeader.getLayoutParams().width);
         assertNotEquals("", defaultText);
+        assertNull(taskNameHeader.getCompoundDrawablesRelative()[2]);
+        assertFalse(taskNameColumn.isSelected());
+        assertNull(ViewCompat.getStateDescription(taskNameColumn));
 
         mHeaderModel.set(SORT_DESCRIPTOR, new SortDescriptor(TASK_NAME, false));
-        assertNotEquals(defaultText, taskNameHeader.getText().toString());
+        assertTrue(taskNameColumn.isSelected());
+        assertEquals(
+                mActivity.getString(R.string.task_manager_sorted_descending),
+                ViewCompat.getStateDescription(taskNameColumn));
+        assertEquals(defaultText, taskNameHeader.getText().toString());
+        Drawable downArrow = taskNameHeader.getCompoundDrawablesRelative()[2];
+        assertNotNull(downArrow);
+        assertEquals(R.drawable.ic_sort_arrow_down, shadowOf(downArrow).getCreatedFromResId());
+
+        mHeaderModel.set(SORT_DESCRIPTOR, new SortDescriptor(TASK_NAME, true));
+        assertTrue(taskNameColumn.isSelected());
+        assertEquals(
+                mActivity.getString(R.string.task_manager_sorted_ascending),
+                ViewCompat.getStateDescription(taskNameColumn));
+        assertEquals(defaultText, taskNameHeader.getText().toString());
+        Drawable upArrow = taskNameHeader.getCompoundDrawablesRelative()[2];
+        assertNotNull(upArrow);
+        assertEquals(R.drawable.ic_sort_arrow_up, shadowOf(upArrow).getCreatedFromResId());
+        assertEquals(downArrow.getIntrinsicWidth(), upArrow.getIntrinsicWidth());
+        assertEquals(downArrow.getIntrinsicHeight(), upArrow.getIntrinsicHeight());
+
+        mHeaderModel.set(SORT_DESCRIPTOR, null);
+        assertFalse(taskNameColumn.isSelected());
+        assertNull(ViewCompat.getStateDescription(taskNameColumn));
+        assertNull(taskNameHeader.getCompoundDrawablesRelative()[2]);
     }
 
     @Test

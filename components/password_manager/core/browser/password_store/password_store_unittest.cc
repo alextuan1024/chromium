@@ -11,14 +11,20 @@
 #include <tuple>
 #include <utility>
 
+#include "base/callback_list.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/waitable_event.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/gmock_expected_support.h"
@@ -29,6 +35,7 @@
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
+#include "base/types/expected.h"
 #include "build/build_config.h"
 #include "components/affiliations/core/browser/fake_affiliation_service.h"
 #include "components/autofill/core/common/signatures.h"
@@ -38,12 +45,14 @@
 #include "components/password_manager/core/browser/form_parsing/form_data_parser.h"
 #include "components/password_manager/core/browser/password_manager_test_utils.h"
 #include "components/password_manager/core/browser/password_store/fake_password_store_backend.h"
+#include "components/password_manager/core/browser/password_store/mock_password_store_backend.h"
 #include "components/password_manager/core/browser/password_store/mock_password_store_consumer.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/password_store_backend.h"
 #include "components/password_manager/core/browser/password_store/password_store_change.h"
 #include "components/password_manager/core/browser/password_store/password_store_consumer.h"
 #include "components/password_manager/core/browser/password_store/stored_credential.h"
+#include "components/password_manager/core/browser/password_store/test_password_store.h"
 #include "components/password_manager/core/common/password_manager_pref_names.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/testing_pref_service.h"
@@ -186,6 +195,31 @@ auto EqAddition(const StoredCredential& cred) {
 auto EqUpdate(const StoredCredential& cred) {
   return EqChange(PasswordStoreChange::UPDATE, cred);
 }
+
+// Runs `on_destroyed` when it is destroyed.
+class DestructionObservingPasswordStore : public PasswordStore {
+ public:
+  DestructionObservingPasswordStore(
+      std::unique_ptr<PasswordStoreBackend> backend,
+      base::OnceClosure on_destroyed)
+      : PasswordStore(std::move(backend)),
+        on_destroyed_(std::move(on_destroyed)) {}
+
+ private:
+  ~DestructionObservingPasswordStore() override = default;
+
+  base::ScopedClosureRunner on_destroyed_;
+};
+
+// Mirrors production backends (e.g. Android and built-in) whose `Shutdown()`
+// runs `shutdown_completed` synchronously and destroys the backend inside
+// `PasswordStore::ShutdownOnUIThread()`.
+class SyncShutdownFakePasswordStoreBackend : public FakePasswordStoreBackend {
+ public:
+  void Shutdown(base::OnceClosure shutdown_completed) override {
+    std::move(shutdown_completed).Run();
+  }
+};
 
 }  // namespace
 
@@ -992,6 +1026,72 @@ TEST_F(PasswordStoreTest,
 }
 #endif
 
+TEST_F(PasswordStoreTest, NotifiesObserverOnShutdownAndAllowsRemoval) {
+  scoped_refptr<PasswordStore> store = CreatePasswordStore();
+  store->Init();
+  MockPasswordStoreObserver mock_observer;
+  store->AddObserver(&mock_observer);
+
+  EXPECT_CALL(mock_observer, OnPasswordStoreShutdown(store.get()))
+      .WillOnce([&](PasswordStoreInterface* shutting_down_store) {
+        shutting_down_store->RemoveObserver(&mock_observer);
+      });
+  store->ShutdownOnUIThread();
+  WaitForPasswordStore();
+  store.reset();
+}
+
+TEST_F(PasswordStoreTest, NotifiesObserverOnlyOnFirstShutdown) {
+  scoped_refptr<PasswordStore> store = CreatePasswordStore();
+  store->Init();
+  MockPasswordStoreObserver mock_observer;
+  store->AddObserver(&mock_observer);
+
+  EXPECT_CALL(mock_observer, OnPasswordStoreShutdown(store.get()));
+  store->ShutdownOnUIThread();
+  store->ShutdownOnUIThread();
+
+  store->RemoveObserver(&mock_observer);
+  WaitForPasswordStore();
+}
+
+TEST_F(PasswordStoreTest, NotifiesAllObserversWhenOneReleasesLastReference) {
+  auto backend =
+      std::make_unique<testing::NiceMock<MockPasswordStoreBackend>>();
+  // Complete the initialization synchronously and don't retain the callbacks
+  // bound to the store, so that `store` holds the only reference to it.
+  EXPECT_CALL(*backend, InitBackend)
+      .WillOnce(base::test::RunOnceCallback<2>(/*success=*/true));
+  EXPECT_CALL(*backend, Shutdown)
+      .WillOnce([](base::OnceClosure shutdown_completed) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, std::move(shutdown_completed));
+      });
+  scoped_refptr<PasswordStore> store =
+      base::MakeRefCounted<PasswordStore>(std::move(backend));
+  store->Init();
+  // Let `BindPostTask()` destroy the wrapped callback bound to the store.
+  WaitForPasswordStore();
+  ASSERT_TRUE(store->HasOneRef());
+  testing::StrictMock<MockPasswordStoreObserver> first_observer;
+  testing::StrictMock<MockPasswordStoreObserver> second_observer;
+  store->AddObserver(&first_observer);
+  store->AddObserver(&second_observer);
+  PasswordStore* raw_store = store.get();
+
+  EXPECT_CALL(first_observer, OnPasswordStoreShutdown(raw_store))
+      .WillOnce([&](PasswordStoreInterface* shutting_down_store) {
+        shutting_down_store->RemoveObserver(&first_observer);
+        store.reset();
+      });
+  EXPECT_CALL(second_observer, OnPasswordStoreShutdown(raw_store))
+      .WillOnce([&](PasswordStoreInterface* shutting_down_store) {
+        shutting_down_store->RemoveObserver(&second_observer);
+      });
+  raw_store->ShutdownOnUIThread();
+  WaitForPasswordStore();
+}
+
 // Collection of origin-related testcases common to all platform-specific
 // stores.
 class PasswordStoreOriginTest : public PasswordStoreTest {
@@ -1123,6 +1223,291 @@ TEST_F(PasswordStoreDelayedInitTest, GetAutofillableLogins) {
   EXPECT_CALL(mock_consumer, OnGetPasswordStoreResultsOrErrorFrom);
   backend()->CompleteInit(true);
   RunUntilIdle();
+}
+
+TEST_F(PasswordStoreTest, RecordsRemainingObserversOnContextDestroyed) {
+  base::HistogramTester histogram_tester;
+  scoped_refptr<PasswordStore> store = CreatePasswordStore();
+  store->Init();
+  MockPasswordStoreObserver observer;
+  store->AddObserver(&observer);
+  store->ShutdownOnUIThread();
+
+  store->OnContextDestroyed();
+
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.HasObserversOnContextDestroyed", true, 1);
+  store->RemoveObserver(&observer);
+}
+
+TEST_F(PasswordStoreTest, ReportsUseAfterContextDestroyed) {
+  base::HistogramTester histogram_tester;
+  scoped_refptr<PasswordStore> store = CreatePasswordStore();
+  store->Init();
+  MockPasswordStoreObserver observer;
+  store->ShutdownOnUIThread();
+
+  // Calls between shutdown and context destruction are expected, e.g. from
+  // dependent services destroyed earlier in the second shutdown phase.
+  store->AddObserver(&observer);
+  store->RemoveObserver(&observer);
+  histogram_tester.ExpectTotalCount(
+      "PasswordManager.PasswordStore.UsedAfterContextDestroyed", 0);
+
+  store->OnContextDestroyed();
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.HasObserversOnContextDestroyed", false, 1);
+
+  store->AddObserver(&observer);
+  store->RemoveObserver(&observer);
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.UsedAfterContextDestroyed", true, 2);
+}
+
+TEST_F(PasswordStoreTest, StaysAliveUntilBackendIsDestroyedByDefault) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  bool destroyed = false;
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<FakePasswordStoreBackend>(IsAccountStore(false)),
+      base::BindLambdaForTesting([&destroyed] { destroyed = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+
+  store.reset();
+  // The backend still holds callbacks referencing the store until it's
+  // destroyed once its shutdown completes.
+  EXPECT_FALSE(destroyed);
+
+  WaitForPasswordStore();
+  EXPECT_TRUE(destroyed);
+}
+
+TEST_F(PasswordStoreTest, IsDestroyedWithLastReferenceWhenFeatureIsEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  bool destroyed = false;
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<FakePasswordStoreBackend>(IsAccountStore(false)),
+      base::BindLambdaForTesting([&destroyed] { destroyed = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+
+  store.reset();
+
+  EXPECT_TRUE(destroyed);
+  WaitForPasswordStore();
+}
+
+// With the feature enabled, nothing but the caller keeps the store alive, so
+// the store must keep itself alive while notifying observers about shutdown.
+TEST_F(PasswordStoreTest,
+       NotifiesAllObserversWhenOneReleasesLastReferenceWithFeature) {
+  base::test::ScopedFeatureList feature_list(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  bool destroyed = false;
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<FakePasswordStoreBackend>(IsAccountStore(false)),
+      base::BindLambdaForTesting([&destroyed] { destroyed = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  testing::StrictMock<MockPasswordStoreObserver> first_observer;
+  testing::StrictMock<MockPasswordStoreObserver> second_observer;
+  store->AddObserver(&first_observer);
+  store->AddObserver(&second_observer);
+  PasswordStore* raw_store = store.get();
+
+  EXPECT_CALL(first_observer, OnPasswordStoreShutdown(raw_store))
+      .WillOnce([&](PasswordStoreInterface* shutting_down_store) {
+        shutting_down_store->RemoveObserver(&first_observer);
+        store.reset();
+        EXPECT_FALSE(destroyed);
+      });
+  EXPECT_CALL(second_observer, OnPasswordStoreShutdown(raw_store))
+      .WillOnce([&](PasswordStoreInterface* shutting_down_store) {
+        shutting_down_store->RemoveObserver(&second_observer);
+      });
+  raw_store->ShutdownOnUIThread();
+
+  EXPECT_TRUE(destroyed);
+  WaitForPasswordStore();
+}
+
+TEST_F(PasswordStoreTest,
+       StaysAliveAfterContextDestroyedWhenFeatureIsDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  auto destroyed = base::MakeRefCounted<base::RefCountedData<bool>>(false);
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<SyncShutdownFakePasswordStoreBackend>(),
+      base::BindLambdaForTesting([destroyed] { destroyed->data = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+  ASSERT_TRUE(store->HasOneRef());
+
+  store->OnContextDestroyed();
+  store.reset();
+  WaitForPasswordStore();
+
+  EXPECT_FALSE(destroyed->data);
+}
+
+TEST_F(
+    PasswordStoreTest,
+    RetainedStoreSafelyReportsCallsAfterContextDestroyedWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  base::HistogramTester histogram_tester;
+  auto store = base::MakeRefCounted<PasswordStore>(
+      std::make_unique<SyncShutdownFakePasswordStoreBackend>());
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+  ASSERT_TRUE(store->HasOneRef());
+  PasswordStore* raw_store = store.get();
+  store->OnContextDestroyed();
+  store.reset();
+
+  ActionableError error = raw_store->GetError();
+  base::CallbackListSubscription subscription =
+      raw_store->AddSyncEnabledOrDisabledCallback(base::DoNothing());
+  raw_store->RemoveLoginsCreatedBetween(FROM_HERE, base::Time(), base::Time());
+
+  EXPECT_EQ(error, ActionableError::kInactionable);
+  EXPECT_FALSE(subscription);
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.UsedAfterContextDestroyed", true, 3);
+}
+
+TEST_F(PasswordStoreTest,
+       SurvivesRemainingObserverAfterContextDestroyedWhenFeatureIsDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  base::HistogramTester histogram_tester;
+  auto destroyed = base::MakeRefCounted<base::RefCountedData<bool>>(false);
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<SyncShutdownFakePasswordStoreBackend>(),
+      base::BindLambdaForTesting([destroyed] { destroyed->data = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  testing::NiceMock<MockPasswordStoreObserver> observer;
+  store->AddObserver(&observer);
+  store->ShutdownOnUIThread();
+  ASSERT_TRUE(store->HasOneRef());
+  PasswordStore* raw_store = store.get();
+
+  store->OnContextDestroyed();
+  store.reset();
+  raw_store->RemoveObserver(&observer);
+
+  EXPECT_FALSE(destroyed->data);
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.HasObserversOnContextDestroyed", true, 1);
+  histogram_tester.ExpectUniqueSample(
+      "PasswordManager.PasswordStore.UsedAfterContextDestroyed", true, 1);
+}
+
+TEST_F(PasswordStoreTest,
+       IsDestroyedAfterContextDestroyedWhenFeatureIsEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  auto destroyed = base::MakeRefCounted<base::RefCountedData<bool>>(false);
+  auto store = base::MakeRefCounted<DestructionObservingPasswordStore>(
+      std::make_unique<SyncShutdownFakePasswordStoreBackend>(),
+      base::BindLambdaForTesting([destroyed] { destroyed->data = true; }));
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+  ASSERT_TRUE(store->HasOneRef());
+
+  store->OnContextDestroyed();
+  store.reset();
+
+  EXPECT_TRUE(destroyed->data);
+}
+
+TEST_F(PasswordStoreTest, TestPasswordStoreIsNotRetainedAfterContextDestroyed) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  auto store = base::MakeRefCounted<TestPasswordStore>();
+  store->Init();
+  WaitForPasswordStore();
+  store->ShutdownOnUIThread();
+  WaitForPasswordStore();
+  ASSERT_TRUE(store->HasOneRef());
+
+  store->OnContextDestroyed();
+
+  EXPECT_TRUE(store->HasOneRef());
+}
+
+TEST_F(PasswordStoreTest,
+       ForwardsInFlightReadToConsumerWithoutNotifyingObserversAfterShutdown) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  auto backend =
+      std::make_unique<testing::NiceMock<MockPasswordStoreBackend>>();
+  LoginsOrErrorReply pending_reply;
+  EXPECT_CALL(*backend, InitBackend)
+      .WillOnce(base::test::RunOnceCallback<2>(/*success=*/true));
+  EXPECT_CALL(*backend, GetAllLoginsAsync).WillOnce(MoveArg<0>(&pending_reply));
+  EXPECT_CALL(*backend, Shutdown).WillOnce(base::test::RunOnceClosure<0>());
+  auto store = base::MakeRefCounted<PasswordStore>(std::move(backend));
+  store->Init();
+  WaitForPasswordStore();
+  testing::NiceMock<MockPasswordStoreObserver> observer;
+  store->AddObserver(&observer);
+  MockPasswordStoreConsumer consumer;
+  PasswordStore* raw_store = store.get();
+  EXPECT_CALL(observer, OnErrorStateChanged).Times(0);
+  EXPECT_CALL(consumer, OnGetPasswordStoreResultsOrErrorFrom(
+                            raw_store, ErrorIs(kBackendError)));
+  store->GetAllLogins(consumer.GetWeakPtr());
+  ASSERT_TRUE(pending_reply);
+  store->ShutdownOnUIThread();
+  store->OnContextDestroyed();
+  store.reset();
+
+  std::move(pending_reply).Run(base::unexpected(kBackendError));
+
+  raw_store->RemoveObserver(&observer);
+}
+
+TEST_F(PasswordStoreTest, DropsInFlightReadAfterShutdownWhenFeatureIsEnabled) {
+  base::test::ScopedFeatureList feature_list(
+      features::kDestroyPasswordStoreOnProfileShutdown);
+  auto backend =
+      std::make_unique<testing::NiceMock<MockPasswordStoreBackend>>();
+  LoginsOrErrorReply pending_reply;
+  EXPECT_CALL(*backend, InitBackend)
+      .WillOnce(base::test::RunOnceCallback<2>(/*success=*/true));
+  EXPECT_CALL(*backend, GetAllLoginsAsync).WillOnce(MoveArg<0>(&pending_reply));
+  EXPECT_CALL(*backend, Shutdown).WillOnce(base::test::RunOnceClosure<0>());
+  auto store = base::MakeRefCounted<PasswordStore>(std::move(backend));
+  store->Init();
+  WaitForPasswordStore();
+  testing::NiceMock<MockPasswordStoreObserver> observer;
+  store->AddObserver(&observer);
+  MockPasswordStoreConsumer consumer;
+  EXPECT_CALL(observer, OnErrorStateChanged).Times(0);
+  EXPECT_CALL(consumer, OnGetPasswordStoreResultsOrErrorFrom).Times(0);
+  store->GetAllLogins(consumer.GetWeakPtr());
+  ASSERT_TRUE(pending_reply);
+  store->ShutdownOnUIThread();
+  store->OnContextDestroyed();
+
+  std::move(pending_reply).Run(base::unexpected(kBackendError));
+
+  store->RemoveObserver(&observer);
 }
 
 }  // namespace password_manager

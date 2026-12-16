@@ -14,6 +14,7 @@
 #import <set>
 #import <vector>
 
+#import "base/check.h"
 #import "base/feature_list.h"
 #import "base/json/values_util.h"
 #import "base/metrics/histogram_functions.h"
@@ -40,14 +41,15 @@ void ConditionallyAppendPromoToPrefList(promos_manager::Promo promo,
                                         PrefService* pref_service) {
   DCHECK(pref_service);
 
-  ScopedListPrefUpdate update(pref_service, pref_path);
-
   std::string promo_name = promos_manager::NameForPromo(promo);
+  // Opening a `ScopedListPrefUpdate` notifies observers and schedules a prefs
+  // file write even if the list is unchanged, so skip it when `promo` is
+  // already registered.
+  if (pref_service->GetList(pref_path).contains(promo_name)) {
+    return;
+  }
 
-  // Erase `promo_name` if it already exists in `active_promos`; avoid polluting
-  // `active_promos` with duplicate `promo_name` entries.
-  update->EraseValue(base::Value(promo_name));
-
+  ScopedListPrefUpdate update(pref_service, pref_path);
   update->Append(promo_name);
 }
 
@@ -76,6 +78,12 @@ PromosManagerImpl::PromosManagerImpl(PrefService* pref_service,
 }
 
 PromosManagerImpl::~PromosManagerImpl() = default;
+
+#pragma mark - KeyedService
+
+void PromosManagerImpl::Shutdown() {
+  weak_ptr_factory_.InvalidateWeakPtrs();
+}
 
 #pragma mark - Public
 
@@ -182,20 +190,28 @@ void PromosManagerImpl::DeregisterPromo(promos_manager::Promo promo) {
 void PromosManagerImpl::DeregisterPromoInternal(promos_manager::Promo promo) {
   DCHECK(pref_service_);
 
-  ScopedListPrefUpdate active_promos_update(
-      pref_service_, prefs::kIosPromosManagerActivePromos);
-  ScopedListPrefUpdate single_display_promos_update(
-      pref_service_, prefs::kIosPromosManagerSingleDisplayActivePromos);
-  ScopedDictPrefUpdate pending_promos_update(
-      pref_service_, prefs::kIosPromosManagerSingleDisplayPendingPromos);
-
   std::string promo_name = promos_manager::NameForPromo(promo);
 
-  // Erase `promo_name` from the single-display and continuous-display active
-  // promos lists.
-  active_promos_update->EraseValue(base::Value(promo_name));
-  single_display_promos_update->EraseValue(base::Value(promo_name));
-  pending_promos_update->Remove(promo_name);
+  // Only open pref updates for prefs that contain `promo_name`, since each
+  // update notifies observers and schedules a prefs file write even if nothing
+  // changes.
+  if (pref_service_->GetList(prefs::kIosPromosManagerActivePromos)
+          .contains(promo_name)) {
+    ScopedListPrefUpdate(pref_service_, prefs::kIosPromosManagerActivePromos)
+        ->EraseValue(base::Value(promo_name));
+  }
+  if (pref_service_->GetList(prefs::kIosPromosManagerSingleDisplayActivePromos)
+          .contains(promo_name)) {
+    ScopedListPrefUpdate(pref_service_,
+                         prefs::kIosPromosManagerSingleDisplayActivePromos)
+        ->EraseValue(base::Value(promo_name));
+  }
+  if (pref_service_->GetDict(prefs::kIosPromosManagerSingleDisplayPendingPromos)
+          .contains(promo_name)) {
+    ScopedDictPrefUpdate(pref_service_,
+                         prefs::kIosPromosManagerSingleDisplayPendingPromos)
+        ->Remove(promo_name);
+  }
 
   active_promos_ = ActivePromos(
       pref_service_->GetList(prefs::kIosPromosManagerActivePromos));
@@ -214,6 +230,10 @@ void PromosManagerImpl::InitializePromoConfigs(PromoConfigsSet promo_configs) {
 // functions to rank and validate the candidates.
 std::optional<promos_manager::Promo> PromosManagerImpl::NextPromoForDisplay(
     const PromoDisplayContext& display_context) {
+  if (current_promo_.has_value()) {
+    return std::nullopt;
+  }
+
   // Construct a map with the promo from (1) single-display and
   // (2) continuous-display promo campaigns, and (3) single-display pending
   // promos that have become active, as keys. The value is the context that will
@@ -291,8 +311,35 @@ std::optional<promos_manager::Promo> PromosManagerImpl::NextPromoForDisplay(
                                 valid_promo_count,
                                 static_cast<int>(Promo::kMaxValue) + 1);
 
+  PromoWillBeDisplayed(first_promo_opt.value(), /*was_forced=*/false);
 
   return first_promo_opt;
+}
+
+void PromosManagerImpl::ForcedPromoWillBeDisplayed(
+    promos_manager::Promo promo) {
+  PromoWillBeDisplayed(promo, /*was_forced=*/true);
+}
+
+std::optional<promos_manager::Promo> PromosManagerImpl::CurrentPromo() const {
+  return current_promo_;
+}
+
+void PromosManagerImpl::PromoWasDismissed() {
+  if (!current_promo_.has_value()) {
+    return;
+  }
+
+  if (current_promo_feature_ && tracker_) {
+    tracker_->Dismissed(*current_promo_feature_);
+  }
+
+  current_promo_ = std::nullopt;
+  current_promo_feature_ = nullptr;
+}
+
+base::WeakPtr<PromosManager> PromosManagerImpl::AsWeakPtr() {
+  return weak_ptr_factory_.GetWeakPtr();
 }
 
 std::set<promos_manager::Promo> PromosManagerImpl::ActivePromos(
@@ -472,4 +519,13 @@ int PromosManagerImpl::GetEligiblePromoCount(
     }
   }
   return count;
+}
+
+#pragma mark - Private
+
+void PromosManagerImpl::PromoWillBeDisplayed(promos_manager::Promo promo,
+                                             bool was_forced) {
+  CHECK(!current_promo_.has_value());
+  current_promo_ = promo;
+  current_promo_feature_ = was_forced ? nullptr : FeatureForPromo(promo);
 }

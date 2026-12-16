@@ -68,10 +68,10 @@ MATCHER_P(MatchesIndividualFileTransferStatuses, matcher, "") {
   for (const auto& status : arg) {
     const auto& statusDict = status.GetDict();
     statuses.push_back(
-        {.file_path = *statusDict.FindStringByDottedPath("entry.fileFullPath"),
+        {.file_path = *statusDict.FindStrByDottedPath("entry.fileFullPath"),
          .transfer_state =
              extensions::api::file_manager_private::ParseTransferState(
-                 *statusDict.FindString("transferState")),
+                 *statusDict.FindStr("transferState")),
          .processed = statusDict.FindDouble("processed").value(),
          .total = statusDict.FindDouble("total").value()});
   }
@@ -87,8 +87,7 @@ testing::Matcher<const base::Value&> MatchFileWatchEvent(
 class TestDriveFsEventRouter : public DriveFsEventRouter {
  public:
   TestDriveFsEventRouter()
-      : DriveFsEventRouter(/*profile=*/nullptr,
-                           /*notification_manager=*/nullptr) {
+      : DriveFsEventRouter(/*notification_manager=*/nullptr) {
     ON_CALL(*this, IsPathWatched).WillByDefault(testing::Return(true));
     ON_CALL(*this, GetEventListenerURLs)
         .WillByDefault(testing::Return(std::set<GURL>{

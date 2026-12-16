@@ -10,6 +10,7 @@
 
 #include "base/notreached.h"
 #include "base/test/scoped_feature_list.h"
+#include "net/cookies/site_for_cookies.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/platform/platform.h"
@@ -22,10 +23,15 @@
 #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
 #include "third_party/blink/renderer/platform/loader/testing/mock_resource.h"
 #include "third_party/blink/renderer/platform/loader/testing/mock_resource_client.h"
+#include "third_party/blink/renderer/platform/network/http_names.h"
 #include "third_party/blink/renderer/platform/scheduler/test/task_environment.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/testing_platform_support.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
+#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+#include "url/gurl.h"
 
 namespace blink {
 
@@ -112,6 +118,117 @@ TEST_F(ResourceTest, Vary) {
   new_request.SetHttpHeaderField(http_names::kReferer,
                                  AtomicString("http://foo.com"));
   EXPECT_FALSE(resource->MustReloadDueToVaryHeader(new_request));
+}
+
+namespace {
+
+// Returns a `context_user_agent` callback for
+// Resource::MustReloadDueToVaryHeader() that returns `user_agent`.
+auto ContextUserAgent(const char* user_agent) {
+  return [user_agent] { return String(user_agent); };
+}
+
+// Returns a `context_user_agent` callback that must not be called.
+auto UnusedContextUserAgent() {
+  return [] {
+    ADD_FAILURE() << "The context User-Agent was computed";
+    return String();
+  };
+}
+
+}  // namespace
+
+// Tests that `Vary: User-Agent` compares the User-Agent each request is sent
+// with: its header if present, else its context User-Agent, using the fetch
+// context's value for a request that is not prepared yet.
+TEST_F(ResourceTest, VaryUserAgentWithContentUserAgent) {
+  ScopedAllowUserAgentHeaderFromScriptForTest allow_user_agent(true);
+  const KURL url("http://example.com/foo.html");
+  ResourceResponse response(url);
+  response.SetHttpStatusCode(200);
+  response.SetHttpHeaderField(http_names::kVary, http_names::kUserAgent);
+
+  ResourceRequest old_request(url);
+  old_request.SetContentUserAgent(AtomicString("AgentA/1.0"));
+  auto* resource = MakeGarbageCollected<MockResource>(old_request);
+  resource->ResponseReceived(response);
+  resource->FinishForTest();
+
+  {
+    SCOPED_TRACE("Not prepared yet, same context User-Agent");
+    EXPECT_FALSE(resource->MustReloadDueToVaryHeader(
+        ResourceRequest(url), ContextUserAgent("AgentA/1.0")));
+  }
+  {
+    SCOPED_TRACE("Not prepared yet, different context User-Agent");
+    EXPECT_TRUE(resource->MustReloadDueToVaryHeader(
+        ResourceRequest(url), ContextUserAgent("AgentB/1.0")));
+  }
+  {
+    SCOPED_TRACE("Prepared, its own context User-Agent wins");
+    ResourceRequest new_request(url);
+    new_request.SetContentUserAgent(AtomicString("AgentB/1.0"));
+    EXPECT_TRUE(resource->MustReloadDueToVaryHeader(new_request,
+                                                    UnusedContextUserAgent()));
+  }
+  {
+    SCOPED_TRACE("A header with the same value");
+    ResourceRequest new_request(url);
+    new_request.SetHttpHeaderField(http_names::kUserAgent,
+                                   AtomicString("AgentA/1.0"));
+    EXPECT_FALSE(resource->MustReloadDueToVaryHeader(new_request,
+                                                     UnusedContextUserAgent()));
+  }
+  {
+    SCOPED_TRACE("A header with another value wins over the context");
+    ResourceRequest new_request(url);
+    new_request.SetHttpHeaderField(http_names::kUserAgent,
+                                   AtomicString("ScriptAgent/1.0"));
+    EXPECT_TRUE(resource->MustReloadDueToVaryHeader(new_request,
+                                                    UnusedContextUserAgent()));
+  }
+  {
+    SCOPED_TRACE("Header names are compared case-insensitively");
+    response.SetHttpHeaderField(http_names::kVary,
+                                AtomicString("user-agent, Referer"));
+    resource->SetResponse(response);
+    // Neither request has a User-Agent header, so only the context
+    // User-Agent can make the two differ.
+    EXPECT_FALSE(resource->MustReloadDueToVaryHeader(
+        ResourceRequest(url), ContextUserAgent("AgentA/1.0")));
+    EXPECT_TRUE(resource->MustReloadDueToVaryHeader(
+        ResourceRequest(url), ContextUserAgent("AgentB/1.0")));
+  }
+  {
+    SCOPED_TRACE("Not computed without Vary: User-Agent");
+    response.SetHttpHeaderField(http_names::kVary, http_names::kReferer);
+    resource->SetResponse(response);
+    EXPECT_FALSE(resource->MustReloadDueToVaryHeader(ResourceRequest(url),
+                                                     UnusedContextUserAgent()));
+  }
+}
+
+TEST_F(ResourceTest, VaryUserAgentWithoutContentUserAgent) {
+  ScopedAllowUserAgentHeaderFromScriptForTest allow_user_agent(false);
+  const KURL url("http://example.com/foo.html");
+  ResourceResponse response(url);
+  response.SetHttpStatusCode(200);
+  response.SetHttpHeaderField(http_names::kVary, http_names::kUserAgent);
+
+  ResourceRequest old_request(url);
+  old_request.SetHttpHeaderField(http_names::kUserAgent,
+                                 AtomicString("AgentA/1.0"));
+  auto* resource = MakeGarbageCollected<MockResource>(old_request);
+  resource->ResponseReceived(response);
+  resource->FinishForTest();
+
+  EXPECT_TRUE(resource->MustReloadDueToVaryHeader(ResourceRequest(url),
+                                                  UnusedContextUserAgent()));
+  ResourceRequest new_request(url);
+  new_request.SetHttpHeaderField(http_names::kUserAgent,
+                                 AtomicString("AgentA/1.0"));
+  EXPECT_FALSE(resource->MustReloadDueToVaryHeader(new_request,
+                                                   UnusedContextUserAgent()));
 }
 
 TEST_F(ResourceTest, RevalidationFailed) {
@@ -865,6 +982,52 @@ TEST_F(ResourceTest, CanReuseSkipServiceWorker) {
     request.SetSkipServiceWorker(true);
     FetchParameters params = FetchParameters::CreateForTest(std::move(request));
     EXPECT_EQ(Resource::MatchStatus::kSkipServiceWorkerDoesNotMatch,
+              resource->CanReuse(params));
+  }
+}
+
+TEST_F(ResourceTest, CanReuseSiteForCookies) {
+  const KURL url("https://example.test/script.js");
+  scoped_refptr<const SecurityOrigin> origin = SecurityOrigin::Create(url);
+  const net::SiteForCookies first_party_site =
+      net::SiteForCookies::FromUrl(GURL("https://example.test/page"));
+
+  ResourceRequest cache_request(url);
+  cache_request.SetRequestorOrigin(origin);
+  cache_request.SetSiteForCookies(first_party_site);
+
+  auto* resource = MakeGarbageCollected<MockResource>(cache_request);
+  resource->FinishForTest();
+
+  // Equivalent site_for_cookies should match.
+  {
+    ResourceRequest request(url);
+    request.SetRequestorOrigin(origin);
+    request.SetSiteForCookies(
+        net::SiteForCookies::FromUrl(GURL("https://sub.example.test/other")));
+    FetchParameters params = FetchParameters::CreateForTest(std::move(request));
+    EXPECT_EQ(Resource::MatchStatus::kOk, resource->CanReuse(params));
+  }
+
+  // Null site_for_cookies (e.g. cross-site subframe) should not match a
+  // first-party cached resource.
+  {
+    ResourceRequest request(url);
+    request.SetRequestorOrigin(origin);
+    request.SetSiteForCookies(net::SiteForCookies());
+    FetchParameters params = FetchParameters::CreateForTest(std::move(request));
+    EXPECT_EQ(Resource::MatchStatus::kSiteForCookiesDoesNotMatch,
+              resource->CanReuse(params));
+  }
+
+  // Different non-null site_for_cookies should not match.
+  {
+    ResourceRequest request(url);
+    request.SetRequestorOrigin(origin);
+    request.SetSiteForCookies(
+        net::SiteForCookies::FromUrl(GURL("https://other.test/page")));
+    FetchParameters params = FetchParameters::CreateForTest(std::move(request));
+    EXPECT_EQ(Resource::MatchStatus::kSiteForCookiesDoesNotMatch,
               resource->CanReuse(params));
   }
 }

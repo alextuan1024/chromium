@@ -69,6 +69,7 @@ class CORE_EXPORT ResizeObserver final
   // Returns depth of shallowest observed node, kDepthLimit if none.
   size_t GatherObservations(size_t deeper_than);
   bool SkippedObservations() { return skipped_observations_; }
+  bool HasPendingScriptObservations() const;
   void DeliverObservations();
   void ClearObservations();
 
@@ -101,7 +102,9 @@ class CORE_EXPORT ResizeObserver final
   // List of elements that have changes
   HeapVector<Member<ResizeObservation>> active_observations_;
   // True if observations were skipped gatherObservations
-  bool skipped_observations_;
+  bool skipped_observations_ = false;
+  // True while we are gathering active observations; used to detect reentry.
+  bool gathering_observations_ = false;
 
   WeakMember<ResizeObserverController> controller_;
 };

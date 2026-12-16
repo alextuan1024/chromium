@@ -9,7 +9,6 @@
 #import "components/metrics/test/test_enabled_state_provider.h"
 #import "components/password_manager/core/browser/password_manager_util.h"
 #import "components/password_manager/core/common/password_manager_pref_names.h"
-#import "components/sync_preferences/testing_pref_service_syncable.h"
 #import "components/variations/service/variations_service.h"
 #import "components/variations/service/variations_service_client.h"
 #import "ios/chrome/app/application_delegate/app_state.h"
@@ -22,7 +21,6 @@
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/browser/browser_provider_interface.h"
-#import "ios/chrome/browser/shared/model/prefs/browser_prefs.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
@@ -135,6 +133,7 @@ class AppStoreRatingSceneAgentTest : public PlatformTest {
   ~AppStoreRatingSceneAgentTest() override {
     ClearDefaultBrowserPromoData();
     local_state()->ClearPref(prefs::kAppStoreRatingPolicyEnabled);
+    test_scene_agent_ = nil;
     [fake_scene_state_ shutdown];
     fake_scene_state_ = nil;
   }
@@ -147,8 +146,8 @@ class AppStoreRatingSceneAgentTest : public PlatformTest {
   IOSChromeScopedTestingLocalState scoped_testing_local_state_;
   web::WebTaskEnvironment task_environment_;
   std::unique_ptr<TestProfileIOS> profile_;
-  AppStoreRatingSceneAgent* test_scene_agent_;
   std::unique_ptr<MockPromosManager> promos_manager_;
+  AppStoreRatingSceneAgent* test_scene_agent_;
   FakeSceneState* fake_scene_state_;
 
   // Create a MockPromosManager.

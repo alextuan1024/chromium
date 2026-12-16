@@ -76,8 +76,15 @@ def _update_dep_file(in_folder, args, out_file_path, manifest):
 # external_paths: Path mappings for import paths that are outside of
 #                 |in_path|. For example:
 #                 chrome://resources/|gen/ui/webui/resources/tsc
+# entry_points: Relative paths of bundle entry points (js_module_in_files).
 def _generate_rollup_config(
-  out_dir, in_path, bundle_dir_path, host_url, excludes, external_paths
+  out_dir,
+  in_path,
+  bundle_dir_path,
+  host_url,
+  excludes,
+  external_paths,
+  entry_points,
 ):
   rollup_config_file = os.path.join(out_dir, 'rollup.config.mjs')
   path_to_plugin = os.path.join(
@@ -95,7 +102,7 @@ def _generate_rollup_config(
     export default ({{
       plugins: [
         plugin(in_path_abs, '{bundle_dir_path}', '{host_url}', {exclude_list},
-               {external_path_list}) ]
+               {external_path_list}, {entry_point_list}) ]
     }});
     '''.format(
     plugin_path=path_to_plugin.replace('\\', '/'),
@@ -104,6 +111,7 @@ def _generate_rollup_config(
     host_url=host_url,
     exclude_list=json.dumps(excludes),
     external_path_list=json.dumps(external_paths),
+    entry_point_list=json.dumps([p.replace('\\', '/') for p in entry_points]),
   )
   with open(rollup_config_file, 'w', newline='', encoding='utf-8') as f:
     f.write(config_content)
@@ -238,12 +246,43 @@ def _optimize(in_folder, args):
       + ' Only .js files can appear in |excludes|.'
     )
 
-  external_paths = args.external_paths or []
-
   if args.rollup_config:
+    assert not args.external_paths_manifests, (
+      '--external_paths_manifests cannot be used with --rollup_config.'
+    )
     # Use configuration provided from the caller.
     rollup_config_file = args.rollup_config
   else:
+    external_paths = list(args.external_paths)
+    seen_manifest_paths = {}
+    for m in args.external_paths_manifests:
+      with open(os.path.normpath(os.path.join(_CWD, m)), encoding='utf-8') as f:
+        manifest_data = json.load(f)
+        for entry in manifest_data['entries']:
+          base_dir = entry['base_dir'].replace('\\', '/').rstrip('/')
+          # `import_path_prefix` is omitted in manifests whose file entries
+          # already include their full import path (e.g. mojo_manifest.json).
+          import_path_prefix = (
+            entry.get('import_path_prefix', '').replace('\\', '/').strip('/')
+          )
+          for file_name in entry['files']:
+            file_name = file_name.replace('\\', '/').lstrip('/')
+            import_path = (
+              f'{import_path_prefix}/{file_name}'
+              if import_path_prefix
+              else file_name
+            )
+            target_path = f'{base_dir}/{file_name}'
+            if import_path in seen_manifest_paths:
+              assert seen_manifest_paths[import_path] == target_path, (
+                f'Conflicting external_paths_manifests entries for '
+                f'{import_path}: {seen_manifest_paths[import_path]} vs '
+                f'{target_path}'
+              )
+              continue
+            seen_manifest_paths[import_path] = target_path
+            external_paths.append(f'{import_path}|{target_path}')
+
     # Use default configuration.
     bundle_dir_path = os.path.dirname(args.js_module_in_files[0])
     rollup_config_file = _generate_rollup_config(
@@ -253,6 +292,7 @@ def _optimize(in_folder, args):
       args.host_url,
       excludes,
       external_paths,
+      args.js_module_in_files,
     )
 
   js_module_out_files = _bundle(
@@ -273,12 +313,13 @@ def main(argv):
   parser.add_argument('--depfile', required=True)
   parser.add_argument('--target_name', required=True)
   parser.add_argument('--exclude', nargs='*')
-  parser.add_argument('--external_paths', nargs='*')
+  parser.add_argument('--external_paths', nargs='*', default=[])
   parser.add_argument('--host', required=True)
   parser.add_argument('--input', required=True)
   parser.add_argument('--out_folder', required=True)
   parser.add_argument('--js_module_in_files', nargs='*', required=True)
   parser.add_argument('--out-manifest')
+  parser.add_argument('--external_paths_manifests', nargs='*', default=[])
   parser.add_argument('--rollup_config')
   args = parser.parse_args(argv)
 

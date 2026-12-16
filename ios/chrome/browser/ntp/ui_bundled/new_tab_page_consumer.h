@@ -65,22 +65,6 @@
 // Handles scroll-view and omnibox math specific to NewTabPageViewController.
 @protocol NewTabPageScrollConsumer
 
-// When the omnibox is focused, this value represents the scroll distance needed
-// to pin the omnibox to the top. It is 0 if no scrolling was done in order pin
-// the omnibox to the top (i.e. the NTP ScrollView was already scrolled far
-// enough down that the omnibo was already pinned to the top).
-@property(nonatomic, assign, readonly) CGFloat collectionShiftingOffset;
-
-// Indicates that the omnibox has become the first responder to the keyboard.
-- (void)omniboxDidBecomeFirstResponder;
-
-// Indicates that the omnibox will stop being the first responder to the
-// keyboard.
-- (void)omniboxWillResignFirstResponder;
-
-// Indicates that the omnibox stopped being the first responder to the keyboard.
-- (void)omniboxDidEndEditing;
-
 // Restores a given scroll position if applicable.
 - (void)restoreScrollPosition:(CGFloat)scrollPosition;
 
@@ -95,10 +79,6 @@
 
 // Returns the y content offset of the NTP collection view.
 - (CGFloat)scrollPosition;
-
-// Returns the Y value to use for the scroll view's contentOffset when scrolling
-// the omnibox to the top of the screen.
-- (CGFloat)pinnedOffsetY;
 
 // Sets the bottom inset for the feed to avoid overlap with bottom toolbars.
 - (void)setFeedBottomInset:(CGFloat)bottomInset;

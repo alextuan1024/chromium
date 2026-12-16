@@ -70,7 +70,7 @@ class BrowserActuatorInternalsUIMojoImplTest : public testing::Test {
     profile_ = builder.Build();
     mojo_impl_ = std::make_unique<BrowserActuatorInternalsUIMojoImpl>(
         ui_remote_.BindNewPipeAndPassReceiver(), page_mock_.BindAndPassRemote(),
-        profile_.get());
+        profile_.get(), /*web_contents=*/nullptr);
   }
   ~BrowserActuatorInternalsUIMojoImplTest() override = default;
 
@@ -92,8 +92,8 @@ class BrowserActuatorInternalsUIMojoImplTest : public testing::Test {
 
     ControlCommand command;
     command.mutable_start_session();
-    session->OnMessage(stream_transport::PayloadType::kControl,
-                       command.SerializeAsString());
+    session->OnWakeMessage(stream_transport::PayloadType::kControl,
+                           command.SerializeAsString());
   }
 
  protected:
@@ -109,6 +109,14 @@ class BrowserActuatorInternalsUIMojoImplTest : public testing::Test {
 
 TEST_F(BrowserActuatorInternalsUIMojoImplTest, BindsMojoEndpoints) {
   EXPECT_TRUE(ui_remote_.is_bound());
+  ui_remote_.FlushForTesting();
+  EXPECT_TRUE(ui_remote_.is_connected());
+}
+
+TEST_F(BrowserActuatorInternalsUIMojoImplTest,
+       ActorTaskUiCallsWithoutWebContentsDoNothing) {
+  ui_remote_->ShowActorTaskUi();
+  ui_remote_->HideActorTaskUi();
   ui_remote_.FlushForTesting();
   EXPECT_TRUE(ui_remote_.is_connected());
 }
@@ -135,7 +143,7 @@ TEST_F(BrowserActuatorInternalsUIMojoImplTest,
   MockBrowserActuatorInternalsPage page;
   auto impl = std::make_unique<BrowserActuatorInternalsUIMojoImpl>(
       remote.BindNewPipeAndPassReceiver(), page.BindAndPassRemote(),
-      profile.get());
+      profile.get(), /*web_contents=*/nullptr);
 
   base::test::TestFuture<std::vector<stream_transport::SessionSnapshot>> future;
   remote->GetSessionHistory(
@@ -194,7 +202,7 @@ TEST_F(BrowserActuatorInternalsUIMojoImplTest,
   MockBrowserActuatorInternalsPage page;
   auto impl = std::make_unique<BrowserActuatorInternalsUIMojoImpl>(
       remote.BindNewPipeAndPassReceiver(), page.BindAndPassRemote(),
-      /*profile=*/nullptr);
+      /*profile=*/nullptr, /*web_contents=*/nullptr);
 
   base::test::TestFuture<std::vector<stream_transport::SessionSnapshot>> future;
   remote->GetSessionHistory(
@@ -243,7 +251,7 @@ TEST_F(BrowserActuatorInternalsUIMojoImplTest,
   MockBrowserActuatorInternalsPage page;
   auto impl = std::make_unique<BrowserActuatorInternalsUIMojoImpl>(
       remote.BindNewPipeAndPassReceiver(), page.BindAndPassRemote(),
-      profile.get());
+      profile.get(), /*web_contents=*/nullptr);
 
   base::test::TestFuture<std::string> future;
   remote->ExportSessionHistory({"test_session_1"},
@@ -258,7 +266,7 @@ TEST_F(BrowserActuatorInternalsUIMojoImplTest,
   MockBrowserActuatorInternalsPage page;
   auto impl = std::make_unique<BrowserActuatorInternalsUIMojoImpl>(
       remote.BindNewPipeAndPassReceiver(), page.BindAndPassRemote(),
-      /*profile=*/nullptr);
+      /*profile=*/nullptr, /*web_contents=*/nullptr);
 
   base::test::TestFuture<std::string> future;
   remote->ExportSessionHistory({"test_session_1"},

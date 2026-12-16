@@ -61,6 +61,11 @@ const char kAccountPreviewSelectionHeuristicScoresLastRecordedPref[] =
 const char kAccountPreviewSwitchingHeuristicLastRecordedPref[] =
     "signin.account_preview.switching_heuristic_last_recorded";
 
+// Time pref that tracks the last time daily blessed account state metrics were
+// recorded.
+const char kAccountPreviewDailyStateLastRecordedPref[] =
+    "signin.account_preview.daily_state_last_recorded";
+
 #if BUILDFLAG(IS_ANDROID)
 // Dictionary pref that contains the external app account GaiaId and timestamp.
 const char kAccountPreviewExternalAppAccount[] =
@@ -80,8 +85,8 @@ const char kGaiaCookieHash[] = "gaia_cookie.hash";
 // should be converted into base::Time.
 const char kGaiaCookieChangedTime[] = "gaia_cookie.changed_time";
 
-// The last time that periodic reporting occured, to allow us to report as close
-// to once per intended interval as possible, through restarts.
+// The last time that periodic reporting occurred, to allow us to report as
+// close to once per intended interval as possible, through restarts.
 const char kGaiaCookiePeriodicReportTime[] =
     "gaia_cookie.periodic_report_time_2";
 
@@ -143,6 +148,16 @@ const char kGoogleServicesSyncingUserMigrationType[] =
 const char kGoogleServicesUsernamePattern[] =
     "google.services.username_pattern";
 
+// Integer pref storing a 28-bit rolling active-day bitmask for unparameterized
+// non-Search Google domain URLs (used to measure signal coverage).
+const char kGoogleWebUnparameterizedActiveDaysBitmask[] =
+    "signin.google_web_account_alignment.unparameterized_active_days_bitmask";
+
+// Time pref storing the UTC midnight of the most recent active day for
+// unparameterized non-Search Google domain URLs.
+const char kGoogleWebUnparameterizedLastActiveDay[] =
+    "signin.google_web_account_alignment.unparameterized_last_active_day";
+
 // Boolean indicating if this profile was signed in with information from a
 // credential provider.
 const char kSignedInWithCredentialProvider[] =
@@ -171,6 +186,15 @@ const char kHistorySyncLastDeclinedTimestamp[] =
 // pref to this one.
 const char kHistorySyncSuccessiveDeclineCount[] =
     "signin.history_sync.successive_decline_count";
+
+#if BUILDFLAG(IS_ANDROID)
+// Integer number of consecutive times the web sign-in account picker bottom
+// sheet has been actively dismissed by the user. Reset when the user signs in
+// from it. Migrated from the Android SharedPreferences key
+// "Chrome.AccountPickerBottomSheet.ConsecutiveActiveDismissalCount".
+const char kWebSigninAccountPickerActiveDismissalCount[] =
+    "web_signin.account_picker_active_dismissal_count";
+#endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_IOS)
 // List of patterns to determine the account visibility, according to the

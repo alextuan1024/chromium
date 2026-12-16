@@ -4,7 +4,8 @@
 
 import {html} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
-import {PolicyLevel, PolicyScope, PolicySource, Presets} from './policy_test_browser_proxy.js';
+import {PolicyLevel, PolicyScope, PolicyValueType} from './../policy.mojom-webui.js';
+import {PolicySource, Presets} from './policy_test_browser_proxy.js';
 import type {PolicyTestRowElement} from './policy_test_row.js';
 
 export function getHtml(this: PolicyTestRowElement) {
@@ -14,26 +15,44 @@ export function getHtml(this: PolicyTestRowElement) {
   <select class="namespace ${this.namespaceError ? 'error' : ''}"
       .value="${this.policyNamespace}" @change="${this.onNamespaceChange}"
       @focus="${this.onFocus}">
-    ${this.namespaces.map(ns => html`
-      <option value="${ns}">${ns === 'chrome' ? 'Chrome' : ns}</option>
+    ${this.namespaces.map(item => html`
+      <option value="${item}">${item === 'chrome' ? 'Chrome' : item}</option>
     `)}
   </select>
 </div>
 <div role="cell" class="name-cell">
   <label>$i18n{testTableName}</label>
-  <input class="name ${this.nameError ? 'error' : ''}" list="policy-name-list"
-      autocomplete="off" .value="${this.policyName}"
-      placeholder="$i18n{testNameSelect}" @change="${this.onNameChange}"
-      @focus="${this.onFocus}">
-  <datalist id="policy-name-list">
-    ${this.policyNames.map(name => html`
-      <option value="${name}">${name}</option>
-    `)}
-  </datalist>
+  <div class="name-combobox">
+    <input class="name ${this.nameError ? 'error' : ''}" list="policy-name-list"
+        autocomplete="off" .value="${this.policyName}"
+        placeholder="$i18n{testNameSelect}" @change="${this.onNameChange}"
+        @input="${this.onNameInput}" @focus="${this.onFocus}">
+    <button type="button" class="name-dropdown-btn"
+        aria-label="$i18n{testNameSelect}"
+        aria-expanded="${this.nameDropdownOpen ? 'true' : 'false'}"
+        @click="${this.onNameDropdownClick}">
+      &#x25be;
+    </button>
+    <datalist id="policy-name-list">
+      ${this.policyNames.map(item => html`
+        <option value="${item}">${item}</option>
+      `)}
+    </datalist>
+    ${this.nameDropdownOpen ? html`
+      <ul class="name-dropdown-list" role="listbox">
+        ${this.getFilteredPolicyNames().map(item => html`
+          <li role="option" data-name="${item}"
+              @click="${this.onNameOptionClick}">
+            ${item}
+          </li>
+        `)}
+      </ul>
+    ` : ''}
+  </div>
 </div>
 <div role="cell">
   <label>$i18n{testTableValue}</label>
-  ${this.valueType === 'boolean' ? html`
+  ${this.valueType === PolicyValueType.kBoolean ? html`
     <select class="value ${this.valueError ? 'error' : ''}"
         .value="${this.policyValue}" @change="${this.onValueChange}"
         @focus="${this.onFocus}">
@@ -41,12 +60,12 @@ export function getHtml(this: PolicyTestRowElement) {
       <option value="false">${this.getBoolOptions()[1]}</option>
     </select>
   ` : html`
-    ${this.valueType === 'integer' ? html`
+    ${this.valueType === PolicyValueType.kInteger ? html`
       <input type="number" class="value ${this.valueError ? 'error' : ''}"
           .value="${this.policyValue}" @input="${this.onValueInput}"
           @focus="${this.onFocus}">
     ` : html`
-      ${this.valueType === 'number' ? html`
+      ${this.valueType === PolicyValueType.kNumber ? html`
         <input type="number" step="any"
             class="value ${this.valueError ? 'error' : ''}"
             .value="${this.policyValue}" @input="${this.onValueInput}"
@@ -127,11 +146,11 @@ export function getHtml(this: PolicyTestRowElement) {
   <label>$i18n{testTableScope}</label>
   <select class="scope" ?disabled="${this.presetDisabled}"
       .value="${String(this.policyScope)}" @change="${this.onScopeChange}">
-    <option id="scopeUser" value="${PolicyScope.SCOPE_USER_VAL}"
+    <option id="scopeUser" value="${PolicyScope.kUser}"
         title="POLICY_SCOPE_USER">
       $i18n{scopeUser}
     </option>
-    <option id="scopeDevice" value="${PolicyScope.SCOPE_DEVICE_VAL}"
+    <option id="scopeDevice" value="${PolicyScope.kMachine}"
         title="POLICY_SCOPE_DEVICE">
       $i18n{scopeDevice}
     </option>
@@ -141,18 +160,18 @@ export function getHtml(this: PolicyTestRowElement) {
   <label>$i18n{testTableLevel}</label>
   <select class="level" ?disabled="${this.presetDisabled}"
       .value="${String(this.policyLevel)}" @change="${this.onLevelChange}">
-    <option id="levelMandatory" value="${PolicyLevel.LEVEL_MANDATORY_VAL}"
+    <option id="levelMandatory" value="${PolicyLevel.kMandatory}"
         title="POLICY_LEVEL_MANDATORY">
       $i18n{levelMandatory}
     </option>
-    <option id="levelRecommended" value="${PolicyLevel.LEVEL_RECOMMENDED_VAL}"
+    <option id="levelRecommended" value="${PolicyLevel.kRecommended}"
         title="POLICY_LEVEL_RECOMMENDED">
       $i18n{levelRecommended}
     </option>
   </select>
 </div>
 <div role="cell" class="row-remove-btn-cell">
-  <button class="remove-btn" @click="${this.onRemoveClick}">–</button>
+  <button class="remove-btn" @click="${this.onRemoveClick}">&#x2013;</button>
 </div>
 <!--_html_template_end_-->`;
 }

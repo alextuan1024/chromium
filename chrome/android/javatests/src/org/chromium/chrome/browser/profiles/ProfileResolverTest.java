@@ -52,21 +52,18 @@ public class ProfileResolverTest {
         mProfileResolver = new ProfileResolver();
     }
 
-    private Profile getLastUsedRegularProfileOnUiThread() throws ExecutionException {
-        return ThreadUtils.runOnUiThreadBlocking(() -> ProfileManager.getLastUsedRegularProfile());
-    }
-
     private Profile getPrimaryOtrProfileOnUiThread() throws ExecutionException {
         return ThreadUtils.runOnUiThreadBlocking(
                 () ->
-                        ProfileManager.getLastUsedRegularProfile()
+                        mActivityTestRule
+                                .getProfile(/* incognito= */ false)
                                 .getPrimaryOtrProfile(/* createIfNeeded= */ true));
     }
 
     private Profile newOtrProfileOnUiThread(String profileIdPrefix) throws ExecutionException {
         return ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    Profile regularProfile = ProfileManager.getLastUsedRegularProfile();
+                    Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
                     OtrProfileId otrProfileId = OtrProfileId.createUnique(profileIdPrefix);
                     return regularProfile.getOffTheRecordProfile(
                             otrProfileId, /* createIfNeeded= */ true);
@@ -104,7 +101,7 @@ public class ProfileResolverTest {
     @Test
     @SmallTest
     public void testResolveProfile() throws ExecutionException {
-        Profile profile = getLastUsedRegularProfileOnUiThread();
+        Profile profile = mActivityTestRule.getProfile(/* incognito= */ false);
 
         String firstToken = tokenizeOnUiThread(profile);
         Assert.assertEquals(
@@ -123,7 +120,7 @@ public class ProfileResolverTest {
     @Test
     @SmallTest
     public void testResolveOtrProfile() throws ExecutionException {
-        Profile profile = getLastUsedRegularProfileOnUiThread();
+        Profile profile = mActivityTestRule.getProfile(/* incognito= */ false);
         Profile primaryOtrProfile = getPrimaryOtrProfileOnUiThread();
         Profile newOtrProfile = newOtrProfileOnUiThread("foo");
 
@@ -177,8 +174,8 @@ public class ProfileResolverTest {
 
     @Test
     @SmallTest
-    public void testProfileTokenUtils_RegularProfileAndNotificationTag() throws ExecutionException {
-        Profile profile = getLastUsedRegularProfileOnUiThread();
+    public void testProfileTokenUtils_RegularProfileAndNotificationTag() {
+        Profile profile = mActivityTestRule.getProfile(/* incognito= */ false);
 
         Intent intent =
                 ThreadUtils.runOnUiThreadBlocking(
@@ -205,7 +202,7 @@ public class ProfileResolverTest {
     @Test
     @SmallTest
     public void testProfileTokenUtils_OtrProfiles() throws ExecutionException {
-        Profile regularProfile = getLastUsedRegularProfileOnUiThread();
+        Profile regularProfile = mActivityTestRule.getProfile(/* incognito= */ false);
         Profile primaryOtrProfile = getPrimaryOtrProfileOnUiThread();
         Profile uniqueOtrProfile = newOtrProfileOnUiThread("foo");
 
@@ -246,11 +243,12 @@ public class ProfileResolverTest {
         Assert.assertNotEquals(regularProfile, resolvedUniqueOtr);
         Assert.assertNotEquals(primaryOtrProfile, resolvedUniqueOtr);
 
-        String regularToken = regularIntent.getStringExtra(ProfileTokenUtils.PROFILE_TOKEN_EXTRA);
+        String regularToken =
+                regularIntent.getStringExtra(ProfileTokenUtils.Constants.PROFILE_TOKEN_EXTRA);
         String primaryOtrToken =
-                primaryOtrIntent.getStringExtra(ProfileTokenUtils.PROFILE_TOKEN_EXTRA);
+                primaryOtrIntent.getStringExtra(ProfileTokenUtils.Constants.PROFILE_TOKEN_EXTRA);
         String uniqueOtrToken =
-                uniqueOtrIntent.getStringExtra(ProfileTokenUtils.PROFILE_TOKEN_EXTRA);
+                uniqueOtrIntent.getStringExtra(ProfileTokenUtils.Constants.PROFILE_TOKEN_EXTRA);
         Assert.assertNotNull(regularToken);
         Assert.assertNotNull(primaryOtrToken);
         Assert.assertNotNull(uniqueOtrToken);
@@ -262,11 +260,12 @@ public class ProfileResolverTest {
     @Test
     @SmallTest
     public void testProfileTokenUtils_LegacyIntent() throws ExecutionException {
-        Profile profile = getLastUsedRegularProfileOnUiThread();
+        Profile profile = mActivityTestRule.getProfile(/* incognito= */ false);
 
         String legacyRawToken = tokenizeOnUiThread(profile);
         Intent legacyIntent = createSelfTargetedIntent();
-        legacyIntent.putExtra(ProfileTokenUtils.LEGACY_PROFILE_TOKEN_EXTRA, legacyRawToken);
+        legacyIntent.putExtra(
+                ProfileTokenUtils.Constants.LEGACY_PROFILE_TOKEN_EXTRA, legacyRawToken);
         IntentUtils.addTrustedIntentExtras(legacyIntent);
 
         Assert.assertTrue(ProfileTokenUtils.hasProfileToken(legacyIntent));

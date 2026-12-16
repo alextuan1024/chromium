@@ -17,6 +17,7 @@
 #include "base/time/tick_clock.h"
 #include "chrome/browser/ash/app_list/search/essential_search/essential_search_manager.h"
 #include "chrome/browser/ash/boot_times_recorder/boot_times_recorder.h"
+#include "chrome/browser/ash/login/device_disabling_enforcer.h"
 #include "chrome/browser/ash/login/saml/in_session_password_change_manager.h"
 #include "chrome/browser/ash/login/session/chrome_session_manager.h"
 #include "chrome/browser/ash/login/session/session_manager_delegate_impl.h"
@@ -33,8 +34,7 @@
 #include "chrome/browser/ash/profiles/profile_helper.h"
 #include "chrome/browser/ash/settings/cros_settings_holder.h"
 #include "chrome/browser/ash/system/automatic_reboot_manager.h"
-#include "chrome/browser/ash/system/device_disabling_manager.h"
-#include "chrome/browser/ash/system/device_disabling_manager_default_delegate.h"
+#include "chrome/browser/ash/system/device_disabled_state_tracker.h"
 #include "chrome/browser/ash/system/system_clock.h"
 #include "chrome/browser/ash/system/timezone_resolver_manager.h"
 #include "chrome/browser/ash/system/timezone_util.h"
@@ -45,6 +45,7 @@
 #include "chrome/browser/prefs/session_startup_pref.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_io_data.h"
+#include "chrome/browser/screen_ai/screen_ai_dlc_installer.h"
 #include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/sessions/session_service_utils.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
@@ -203,32 +204,39 @@ void BrowserProcessPlatformPart::DestroyUserManager() {
 
 void BrowserProcessPlatformPart::
     InitializeDeviceRestrictionScheduleController() {
+  CHECK(!device_restriction_schedule_controller_);
   device_restriction_schedule_controller_ =
-      policy::DeviceRestrictionScheduleController::Create(
-          CHECK_DEREF(g_browser_process->local_state()));
+      std::make_unique<policy::DeviceRestrictionScheduleController>(
+          g_browser_process->local_state());
 }
 
 void BrowserProcessPlatformPart::ShutdownDeviceRestrictionScheduleController() {
+  CHECK(!device_disabled_state_tracker_);
   device_restriction_schedule_controller_.reset();
 }
 
-void BrowserProcessPlatformPart::InitializeDeviceDisablingManager() {
-  CHECK(!device_disabling_manager_, base::NotFatalUntil::M163);
+void BrowserProcessPlatformPart::InitializeDeviceDisabledStateTracker() {
+  CHECK(!device_disabled_state_tracker_);
+  CHECK(!device_disabling_enforcer_);
+  CHECK(device_restriction_schedule_controller_);
 
-  device_disabling_manager_delegate_ =
-      std::make_unique<ash::system::DeviceDisablingManagerDefaultDelegate>();
-  device_disabling_manager_ =
-      std::make_unique<ash::system::DeviceDisablingManager>(
-          g_browser_process->local_state(), browser_policy_connector_ash(),
+  device_disabled_state_tracker_ =
+      std::make_unique<ash::system::DeviceDisabledStateTracker>(
+          g_browser_process->local_state(),
           device_restriction_schedule_controller_.get(),
-          device_disabling_manager_delegate_.get(), ash::CrosSettings::Get(),
-          session_manager::SessionManager::Get());
-  device_disabling_manager_->Init();
+          ash::CrosSettings::Get());
+  // Use `SessionManager::Get()` rather than `session_manager_.get()` because
+  // some unit tests (e.g., `WizardControllerTest`) create their own
+  // `SessionManager` instead of calling `InitializeSessionManager()`.
+  device_disabling_enforcer_ = std::make_unique<ash::DeviceDisablingEnforcer>(
+      session_manager::SessionManager::Get(),
+      device_disabled_state_tracker_.get());
+  device_disabling_enforcer_->Start();
 }
 
-void BrowserProcessPlatformPart::ShutdownDeviceDisablingManager() {
-  device_disabling_manager_.reset();
-  device_disabling_manager_delegate_.reset();
+void BrowserProcessPlatformPart::ShutdownDeviceDisabledStateTracker() {
+  device_disabling_enforcer_.reset();
+  device_disabled_state_tracker_.reset();
 }
 
 void BrowserProcessPlatformPart::InitializeSessionManager() {
@@ -357,6 +365,12 @@ void BrowserProcessPlatformPart::InitializePrimaryProfileServices(
         DeviceInfoSyncServiceFactory::GetForProfile(primary_profile),
         session_manager_.get(), prefs);
   }
+
+  // Installs the Screen AI DLC when the library was used recently. Otherwise
+  // uninstalls it after a delay, if nothing asks for it until then. This has to
+  // run in every session, also in sessions that do not use Screen AI.
+  screen_ai::dlc_installer::ManageInstallation(
+      g_browser_process->local_state());
 }
 
 void BrowserProcessPlatformPart::ShutdownPrimaryProfileServices() {

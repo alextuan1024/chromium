@@ -5,15 +5,15 @@
 #ifndef IOS_CHROME_BROWSER_DOWNLOAD_MODEL_DOWNLOAD_MANAGER_TAB_HELPER_H_
 #define IOS_CHROME_BROWSER_DOWNLOAD_MODEL_DOWNLOAD_MANAGER_TAB_HELPER_H_
 
-#include <memory>
+#import <memory>
 
-#include "base/files/file_path.h"
-#include "base/memory/raw_ptr.h"
-#include "base/memory/weak_ptr.h"
-#include "ios/chrome/browser/download/model/download_manager_tab_helper_delegate.h"
-#include "ios/web/public/download/download_task_observer.h"
-#include "ios/web/public/web_state_observer.h"
-#include "ios/web/public/web_state_user_data.h"
+#import "base/files/file_path.h"
+#import "base/memory/raw_ptr.h"
+#import "base/memory/weak_ptr.h"
+#import "ios/chrome/browser/download/model/download_manager_tab_helper_delegate.h"
+#import "ios/web/public/download/download_task_observer.h"
+#import "ios/web/public/web_state_observer.h"
+#import "ios/web/public/web_state_user_data.h"
 
 @protocol SnackbarCommands;
 
@@ -25,6 +25,7 @@ struct FileDownloadScanningResources;
 
 namespace web {
 class DownloadTask;
+class NavigationContext;
 class WebState;
 }  // namespace web
 
@@ -42,7 +43,9 @@ class DownloadManagerTabHelper
   // Set the current download task for this tab.
   virtual void SetCurrentDownload(std::unique_ptr<web::DownloadTask> task);
 
-  // Returns the final file path for the current download if stored locally.
+  // Returns the confirmed final file path for the current download after it has
+  // been moved to the user's Downloads directory, or an empty path if the move
+  // has not completed or the download is not stored locally.
   const base::FilePath& GetDownloadTaskFinalFilePath() const;
 
   // Returns `true` after Download() was called, `false` after the task was
@@ -89,6 +92,8 @@ class DownloadManagerTabHelper
   friend class web::WebStateUserData<DownloadManagerTabHelper>;
 
   // web::WebStateObserver overrides:
+  void DidFinishNavigation(web::WebState* web_state,
+                           web::NavigationContext* navigation_context) override;
   void WasShown(web::WebState* web_state) override;
   void WasHidden(web::WebState* web_state) override;
   void WebStateDestroyed(web::WebState* web_state) override;
@@ -106,15 +111,22 @@ class DownloadManagerTabHelper
   void OnDownloadPolicyDecision(std::unique_ptr<web::DownloadTask> task,
                                 NewDownloadPolicy policy);
 
-  // Use `user_documents_path` as the download file destination.
-  void UseAvailableUserDocumentsPath(base::FilePath user_documents_path);
+  // Use `user_documents_path` as the download file destination. Ignored if
+  // `task` no longer matches the current download.
+  void UseAvailableUserDocumentsPath(base::WeakPtr<web::DownloadTask> task,
+                                     base::FilePath user_documents_path);
 
-  // Moves the downloaded file to user's Documents if it exists.
-  void MoveToUserDocumentsIfFileExists(base::FilePath task_path,
+  // Moves the downloaded file to `user_documents_path` if it exists. Ignored if
+  // `task` no longer matches the current download.
+  void MoveToUserDocumentsIfFileExists(base::WeakPtr<web::DownloadTask> task,
+                                       base::FilePath task_path,
+                                       base::FilePath user_documents_path,
                                        bool file_exists);
 
-  // Called when the file move operation completes.
-  void MoveComplete(bool move_completed,
+  // Called when the file move operation completes. Ignored if `task` no longer
+  // matches the current download.
+  void MoveComplete(base::WeakPtr<web::DownloadTask> task,
+                    bool move_completed,
                     const std::string& download_id,
                     const base::FilePath& source_path,
                     const base::FilePath& final_path);
@@ -122,8 +134,9 @@ class DownloadManagerTabHelper
   // Begins the Auto-deletion enrollment process for the given task if enabled.
   void MaybeEnrollFileForAutoDeletion(web::DownloadTask* task);
 
-  // Sets the download path for Auto-deletion if enabled.
-  void MaybeSetDownloadPathForAutoDeletion();
+  // Sets the download path for Auto-deletion for `task` if enabled.
+  void MaybeSetDownloadPathForAutoDeletion(const web::DownloadTask* task,
+                                           const base::FilePath& path);
 
   // Move the download to user selected location if `shouldProceed` is set as
   // true, otherwise clean up the current download task. The result is ignored
@@ -146,6 +159,7 @@ class DownloadManagerTabHelper
   std::unique_ptr<web::DownloadTask> task_;
   std::unique_ptr<enterprise_connectors::FileDownloadScanningResources>
       scanning_resources_;
+  // Confirmed destination path for `task_` after `MoveComplete()` succeeds.
   base::FilePath task_final_file_path_;
   bool delegate_started_ = false;
   bool is_processing_for_testing_ = false;

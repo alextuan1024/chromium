@@ -91,6 +91,7 @@
 <translation id="2640367368802736659">Dica do Chromium: pesquise o que você vê com o Google Lens</translation>
 <translation id="2650312721222849884">Para acessar suas guias em qualquer lugar onde você usar o Chromium, ative a sincronização</translation>
 <translation id="2684230048001240293">Defina o Chromium como padrão para sincronizar guias, senhas e informações de pagamento em todos os seus dispositivos</translation>
+<translation id="2718579559592158649">Use a navegação automática do Chromium para ter mais produtividade</translation>
 <translation id="2730884209570016437">O Chromium não pode usar a câmera porque ela está sendo usada por outro app</translation>
 <translation id="2798503587425057129">Abre a Lista de leitura do Chromium.</translation>
 <translation id="28276745681323897">Você pode <ph name="BEGIN_LINK" />gerenciar quais dados do Chromium são salvos<ph name="END_LINK" /> na sua Conta do Google.
@@ -284,11 +285,11 @@ Considerações:
 <translation id="6680609900732453726">Mantenha sua navegação particular com a autenticação do dispositivo ao fechar o Chromium</translation>
 <translation id="6696512128741076907">Torne o Chromium seu navegador padrão para abrir instantaneamente links de outros apps.</translation>
 <translation id="6752854822223394465">Sua organização está configurando o Chromium…</translation>
-<translation id="6777348401413221846">Vídeo em tela cheia sobre como definir o Chromium como navegador padrão: abra as configurações do Chromium no iOS, toque em "App de navegador padrão" e selecione o Chromium.</translation>
 <translation id="6794054469102824109">Abre o jogo do dinossauro do Chromium.</translation>
 <translation id="6820823224820483452">Não foi possível verificar todas as senhas com o Chromium. Tente novamente amanhã.</translation>
 <translation id="6830782797004194206">Faça login mais rápido com o preenchimento automático do Chromium</translation>
 <translation id="6831043979455480757">Traduzir</translation>
+<translation id="6832746847700888936">Teste o Gemini no Chromium</translation>
 <translation id="6852419005633611413">Acesse o Chromium com mais rapidez no Dock da tela inicial</translation>
 <translation id="6852799557929001644">Acesse suas senhas do Chromium e muito mais em outros apps neste dispositivo.</translation>
 <translation id="6911341667534646387">Continue usando os dados do Chromium na sua Conta do Google</translation>
@@ -319,6 +320,7 @@ Só uma pessoa com sua senha longa pode ler seus dados criptografados. Essa senh
 <translation id="7531461704633548377">Do Chromium</translation>
 <translation id="7554983317097061001">Dica do Chromium: mova o Chromium para o Dock</translation>
 <translation id="7576863740961052505">Gerenciar configurações do Chromium</translation>
+<translation id="7656340475565475526">Deixe o Chromium navegar por você</translation>
 <translation id="7674213385180944843">Abra Ajustes &gt; Privacidade &gt; Câmera &gt; Chromium e ative a câmera.</translation>
 <translation id="7733418656985455268">Dica do Chromium: pesquise com o Lens</translation>
 <translation id="7747820849741499258">Pesquisar no Chromium</translation>
@@ -362,6 +364,7 @@ Só uma pessoa com sua senha longa pode ler seus dados criptografados. Essa senh
 <translation id="8663480472502753423">Manter o Chromium atualizado</translation>
 <translation id="8671588626059602995">Abra todos os links sempre no Chromium.</translation>
 <translation id="8685813584220679697">Faça login neste site e no Chromium.</translation>
+<translation id="86879825373524322">O Gemini no Chromium usa a navegação automática para acessar suas guias e ajudar no dia a dia, agendando compromissos, criando carrinhos de compras e muito mais. Ele mostra as etapas e pede sua confirmação antes de realizar ações sensíveis. Você pode parar ou assumir o controle a qualquer momento.</translation>
 <translation id="8697693743327341604">Se você selecionar ou ignorar uma sugestão, o Chromium vai se adaptar para mostrar sugestões mais relevantes no futuro.</translation>
 <translation id="869832267508702259">Defina o Chromium como padrão para receber insights do Gemini em qualquer lugar que você navegar</translation>
 <translation id="8698780336333802489">Importar para o Chromium</translation>

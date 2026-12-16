@@ -71,6 +71,11 @@ if (!defined(partition_alloc_enable_system_free_fallback_default)) {
   partition_alloc_enable_system_free_fallback_default = false
 }
 
+# Enables fast Bionic TLS slot access on Android.
+if (!defined(can_use_android_fast_tls_default)) {
+  can_use_android_fast_tls_default = is_android && current_cpu != "riscv64"
+}
+
 # Allows embedders to optionally disable PartitionAlloc.
 if (!defined(use_partition_alloc_default)) {
   use_partition_alloc_default = true
@@ -115,8 +120,27 @@ if (current_cpu == "x64" || current_cpu == "arm64" || current_cpu == "arm64e" ||
 # TODO(crbug.com/329199197): Clean this up when experiments are complete.
 use_large_empty_slot_span_ring = true
 
-has_memory_tagging = current_cpu == "arm64" && is_clang && !is_asan &&
-                     !is_hwasan && (is_linux || is_android)
+declare_args() {
+  # Use full MTE protection available by changing the feature flag default
+  # values (sync mode on all processes, with permissive mode disabled).
+  #
+  # This is meant to be used primarily on bots. It is much easier to override
+  # the feature flags using a binary flag instead of updating multiple bots'
+  # scripts to pass command line arguments.
+  use_full_mte = false
+}
+
+declare_args() {
+  # Build PartitionAlloc with support for the Arm Memory Tagging Extension on
+  # Apple platforms. Tagging is used at runtime only if XNU enabled MTE for the
+  # process (via the com.apple.security.hardened-process.checked-allocations
+  # entitlement) and the PartitionAllocMemoryTagging feature is enabled.
+  enable_apple_mte = use_full_mte
+}
+
+has_memory_tagging =
+    current_cpu == "arm64" && is_clang && !is_asan && !is_hwasan &&
+    (is_linux || is_android || ((is_ios || is_mac) && enable_apple_mte))
 
 declare_args() {
   # Whether PartitionAlloc is built in official mode.
@@ -406,13 +430,47 @@ assert(!enable_move_metadata_outside_gigacage_trial ||
            "without move_metadata_outside_gigacage=true.")
 
 declare_args() {
-  # Use full MTE protection available by changing the feature flag default
-  # values. So sync mode on all processes. Also disables permissive MTE.
+  # Enables the zero segment in user-space in PartitionAlloc. This segment is
+  # similar to Mach-O's __PAGEZERO segment in that it ensures that a certain
+  # range of virtual address space can never be allocated as writable.
   #
-  # This is meant to be used primarily on bots. It is much easier to override
-  # the feature flags using a binary flag instead of updating multiple bots's
-  # scripts to pass command line arguments.
-  use_full_mte = false
+  # This is a feature required by the V8 Sandbox.
+  #
+  # We can only enable this on 64-bit builds when either:
+  # - PA is used as malloc (to get hooks early enough to reserve the segment),
+  #   or
+  # - ASan is enabled on Linux-kernel platforms (where an early constructor
+  #   reserves LowMem and write-protects LowShadow).
+  #
+  # On Android, reserving the segment only succeeds in processes spawned from
+  # the Native Zygote (Android 17+); in other processes the first 4GB are
+  # occupied by ART and reservation fails gracefully.
+  enable_user_space_zero_segment =
+      has_64_bit_pointers && use_partition_alloc &&
+      ((use_partition_alloc_as_malloc &&
+        (is_mac || is_win || is_chromeos || is_linux || is_android)) ||
+       (is_asan && (is_chromeos || is_linux || is_android)))
+
+  # Size of the zero segment in MB. The total size will be at least this value.
+  # This is 4GB + 1MB. The 1MB protects from using certain kinds of objects
+  # at the 4G boundary.
+  user_space_zero_segment_size_mb = 4097
+}
+
+declare_args() {
+  # Set to true to let the allocator fast path keep its per-thread state in
+  # Bionic's TLS_SLOT_APP instead of a pthread key on Android. The slot exists
+  # on Android Q+ (API 29+) for arm, arm64, x86, and x64 (riscv64 uses a
+  # different slot offset). `PA_CONFIG_CAN_USE_ANDROID_FAST_TLS()` already
+  # checks `__ANDROID_API__ >= 29`; this GN arg additionally provides an
+  # explicit build-time opt-out (e.g., for embedders such as Cronet running
+  # inside host apps on API 29+ or targeting riscv64). The slot is only used at
+  # runtime once `partition_alloc::EnableAndroidFastTls()` has been called,
+  # which Chrome does for Chrome-owned processes (including WebView renderer
+  # processes, but not WebView host/browser processes).
+  can_use_android_fast_tls = can_use_android_fast_tls_default && is_android &&
+                             (current_cpu == "arm" || current_cpu == "arm64" ||
+                              current_cpu == "x86" || current_cpu == "x64")
 }
 
 # We want to provide assertions that guard against inconsistent build
@@ -453,12 +511,20 @@ if (!use_partition_alloc ||
   use_full_mte = false
   shim_supports_alloc_token = false
   enable_auto_partitioning = false
+  enable_user_space_zero_segment = false
+  can_use_android_fast_tls = false
 }
 
 # Disable |use_full_mte| if memory tagging is not available. This is for targets
 # that run as part the build process.
 if (!has_memory_tagging) {
   use_full_mte = false
+}
+
+# Disable |enable_user_space_zero_segment| on 32-bit toolchains (e.g., secondary
+# toolchains in multi-arch builds).
+if (!has_64_bit_pointers) {
+  enable_user_space_zero_segment = false
 }
 
 # use_raw_ptr_backup_ref_impl can only be used if
@@ -468,6 +534,12 @@ assert(enable_backup_ref_ptr_support || !use_raw_ptr_backup_ref_impl,
 
 assert(!partition_alloc_enable_system_free_fallback || is_android,
        "System free fallback is only supported on Android")
+
+assert(!can_use_android_fast_tls ||
+           (is_android && (current_cpu == "arm" || current_cpu == "arm64" ||
+                               current_cpu == "x86" || current_cpu == "x64")),
+       "can_use_android_fast_tls is only supported on Android arm, arm64, " +
+           "x86, and x64.")
 
 # enable_backup_ref_ptr_slow_checks can only be used if
 # enable_backup_ref_ptr_support is true.
@@ -600,29 +672,6 @@ declare_args() {
   # https://cs.android.com/android/platform/superproject/+/android14-qpr3-release:bionic/libc/bionic/pthread_mutex.cpp;drc=9108f258adad329a537e10461fbd526d5b9ad8bf;l=242
   enable_partition_lock_priority_inheritance =
       is_android && (current_cpu == "x64" || current_cpu == "arm64")
-}
-
-declare_args() {
-  # Enables the zero segment in user-space in PartitionAlloc. This segment is
-  # similar to Mach-O's __PAGEZERO segment in that it ensures that a certain
-  # range of virtual address space can never be allocated as writable.
-  #
-  # This is a feature required by the V8 Sandbox.
-  #
-  # We can only enable this on 64-bit builds and when PA is used as malloc to
-  # get hooks early enough to reserve the segment.
-  #
-  # On Android, reserving the segment only succeeds in processes spawned from
-  # the Native Zygote (Android 17+); in other processes the first 4GB are
-  # occupied by ART and reservation fails gracefully.
-  enable_user_space_zero_segment =
-      has_64_bit_pointers && use_partition_alloc_as_malloc &&
-      (is_mac || is_win || is_chromeos || is_linux || is_android)
-
-  # Size of the zero segment in MB. The total size will be at least this value.
-  # This is 4GB + 1MB. The 1MB protects from using certain kinds of objects
-  # at the 4G boundary.
-  user_space_zero_segment_size_mb = 4097
 }
 
 # Activates bounds checks for two-arg constructor of `base::span`.

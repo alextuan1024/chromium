@@ -11,13 +11,17 @@ import static androidx.test.espresso.matcher.RootMatchers.isDialog;
 import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import static org.chromium.base.test.transit.ViewElement.rootSpecOption;
+import static org.chromium.base.test.transit.ViewFinder.waitForView;
 
 import androidx.test.espresso.Espresso;
 import androidx.test.filters.LargeTest;
 import androidx.test.filters.MediumTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.runner.lifecycle.Stage;
 
 import org.junit.After;
@@ -39,6 +43,7 @@ import org.chromium.base.test.params.ParameterAnnotations.ClassParameter;
 import org.chromium.base.test.params.ParameterAnnotations.UseRunnerDelegate;
 import org.chromium.base.test.params.ParameterSet;
 import org.chromium.base.test.params.ParameterizedRunner;
+import org.chromium.base.test.transit.RootSpec;
 import org.chromium.base.test.util.ApplicationTestUtils;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CommandLineFlags;
@@ -46,6 +51,7 @@ import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
+import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.ui.signin.R;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
@@ -95,6 +101,7 @@ public class AccountPickerDialogTest {
 
     @Mock private AccountPickerCoordinator.Listener mListenerMock;
     @Mock private Runnable mOnDismissedWithoutSelectionMock;
+    @Mock private SigninManager mSigninManagerMock;
 
     private AccountPickerDialogCoordinator mCoordinator;
     private final boolean mIsIdentityManagerSourceOfAccounts;
@@ -118,16 +125,6 @@ public class AccountPickerDialogTest {
         CriteriaHelper.pollUiThread(activity::hasWindowFocus);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT2);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    mCoordinator =
-                            new AccountPickerDialogCoordinator(
-                                    activity,
-                                    mListenerMock,
-                                    mOnDismissedWithoutSelectionMock,
-                                    activity.getModalDialogManager(),
-                                    mAccountManagerTestRule.getIdentityManager());
-                });
     }
 
     @After
@@ -140,6 +137,8 @@ public class AccountPickerDialogTest {
     @Test
     @MediumTest
     public void testTitle() {
+        showDialog();
+
         onView(withText(R.string.signin_account_picker_dialog_title))
                 .inRoot(isDialog())
                 .check(matches(isDisplayed()));
@@ -148,6 +147,9 @@ public class AccountPickerDialogTest {
     @Test
     @MediumTest
     public void testAddAccount() {
+        when(mSigninManagerMock.canAddAccount()).thenReturn(true);
+        showDialog();
+
         verifyOptionsDisplayed();
         onView(withText(R.string.signin_add_account_to_device)).inRoot(isDialog()).perform(click());
         verify(mListenerMock, timeout(CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL)).addAccount();
@@ -155,7 +157,27 @@ public class AccountPickerDialogTest {
 
     @Test
     @MediumTest
+    public void testAddAccountShowsToastWhenAddingBlocked() {
+        when(mSigninManagerMock.canAddAccount()).thenReturn(false);
+        showDialog();
+
+        verifyOptionsDisplayed();
+        onView(withText(R.string.signin_add_account_to_device)).inRoot(isDialog()).perform(click());
+
+        // This is a Toast, so need to use RootSpec.anyRoot().
+        waitForView(
+                withText(R.string.signin_cant_add_account_toast_message),
+                rootSpecOption(RootSpec.anyRoot()));
+        verify(mListenerMock, never()).addAccount();
+        // The dialog stays open, so that the user can still select an account.
+        verifyOptionsDisplayed();
+    }
+
+    @Test
+    @MediumTest
     public void testSelectDefaultAccount() {
+        showDialog();
+
         verifyOptionsDisplayed();
         onView(withText(TestAccounts.ACCOUNT1.getFullName())).inRoot(isDialog()).perform(click());
         verify(mListenerMock, timeout(CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL))
@@ -165,6 +187,8 @@ public class AccountPickerDialogTest {
     @Test
     @MediumTest
     public void testSelectNonDefaultAccount() {
+        showDialog();
+
         verifyOptionsDisplayed();
         onView(withText(TestAccounts.ACCOUNT2.getFullName())).inRoot(isDialog()).perform(click());
         verify(mListenerMock, timeout(CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL))
@@ -174,6 +198,8 @@ public class AccountPickerDialogTest {
     @Test
     @MediumTest
     public void testDismissDialog() {
+        showDialog();
+
         verifyOptionsDisplayed();
         Espresso.pressBack();
         verify(mOnDismissedWithoutSelectionMock, timeout(CriteriaHelper.DEFAULT_MAX_TIME_TO_POLL))
@@ -184,9 +210,26 @@ public class AccountPickerDialogTest {
     @LargeTest
     @Feature("RenderTest")
     public void testAccountPickerDialogView() throws IOException {
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        showDialog();
+
+        verifyOptionsDisplayed();
         mRenderTestRule.render(
                 mCoordinator.getAccountPickerViewForTests(), "account_picker_dialog");
+    }
+
+    private void showDialog() {
+        final BlankUiTestActivity activity = sActivityTestRule.getActivity();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    mCoordinator =
+                            new AccountPickerDialogCoordinator(
+                                    activity,
+                                    mListenerMock,
+                                    mOnDismissedWithoutSelectionMock,
+                                    activity.getModalDialogManager(),
+                                    mAccountManagerTestRule.getIdentityManager(),
+                                    mSigninManagerMock);
+                });
     }
 
     private void verifyOptionsDisplayed() {

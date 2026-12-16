@@ -11,6 +11,8 @@
 
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/mock_callback.h"
 #include "chrome/browser/touch_to_fill/autofill/android/touch_to_fill_payment_method_delegate_android_impl.h"
 #include "chrome/browser/touch_to_fill/autofill/android/touch_to_fill_payment_method_view.h"
@@ -50,6 +52,7 @@ using ::testing::ElementsAreArray;
 using ::testing::Field;
 using ::testing::FieldsAre;
 using ::testing::Matcher;
+using ::testing::Mock;
 using ::testing::Ref;
 using ::testing::Return;
 
@@ -97,7 +100,7 @@ class MockTouchToFillPaymentMethodViewImpl
       (base::span<const payments::BnplIssuerContext> bnpl_issuer_contexts,
        std::optional<int64_t> extracted_amount,
        bool is_amount_supported_by_any_issuer,
-       const std::optional<std::string>& app_locale));
+       const std::optional<base::i18n::LanguageTag>& app_locale));
   MOCK_METHOD(bool,
               ShowProgressScreen,
               (TouchToFillPaymentMethodViewController * controller));
@@ -105,7 +108,7 @@ class MockTouchToFillPaymentMethodViewImpl
       bool,
       ShowBnplIssuers,
       (base::span<const payments::BnplIssuerContext> bnpl_issuer_contexts,
-       const std::string& app_locale));
+       const base::i18n::LanguageTag& app_locale));
   MOCK_METHOD(bool,
               ShowErrorScreen,
               (TouchToFillPaymentMethodViewController * controller,
@@ -322,6 +325,21 @@ class TouchToFillPaymentMethodControllerImplTest
                     .is_suppressing());
   }
 
+  void ForwardDelegateBnplCallbacks() {
+    ON_CALL(ttf_delegate(), SetCancelCallback)
+        .WillByDefault([this](base::OnceClosure cancel_callback) {
+          ttf_delegate()
+              .TouchToFillPaymentMethodDelegateAndroidImpl::SetCancelCallback(
+                  std::move(cancel_callback));
+        });
+    ON_CALL(ttf_delegate(), OnDismissed)
+        .WillByDefault([this](bool dismissed_by_user, bool should_reshow) {
+          ttf_delegate()
+              .TouchToFillPaymentMethodDelegateAndroidImpl::OnDismissed(
+                  dismissed_by_user, should_reshow);
+        });
+  }
+
  private:
   test::AutofillUnitTestEnvironment autofill_test_environment_;
   TestAutofillClientInjector<
@@ -467,7 +485,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
 TEST_F(TouchToFillPaymentMethodControllerImplTest,
        OnPurchaseAmountExtractedOnPreexistingView) {
   std::optional<int64_t> extracted_amount = 12345;
-  std::optional<std::string> app_locale = "en-US";
+  std::optional<base::i18n::LanguageTag> app_locale =
+      base::i18n::GetKnownLanguageTag("en-US");
   EXPECT_CALL(*mock_view_,
               ShowPaymentMethods(
                   &payment_method_controller(), ElementsAreArray(suggestions_),
@@ -501,7 +520,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
   payment_method_controller().OnPurchaseAmountExtracted(
       bnpl_issuer_contexts_, /*extracted_amount=*/12345,
       /*is_amount_supported_by_any_issuer=*/true,
-      /*app_locale=*/"en-US", /*selected_issuer_callback=*/base::DoNothing(),
+      /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
+      /*selected_issuer_callback=*/base::DoNothing(),
       /*cancel_callback=*/base::DoNothing());
   OnAfterAskForValuesToFill();
 }
@@ -577,13 +597,14 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
                           EqualBnplIssuerContext(bnpl_issuer_contexts_[0]),
                           EqualBnplIssuerContext(bnpl_issuer_contexts_[1]),
                           EqualBnplIssuerContext(bnpl_issuer_contexts_[2])),
-                      "en-US"));
+                      base::i18n::GetKnownLanguageTag("en-US")));
 
   OnBeforeAskForValuesToFill();
   payment_method_controller().ShowPaymentMethods(
       std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
   payment_method_controller().ShowBnplIssuers(
-      bnpl_issuer_contexts_, /*app_locale=*/"en-US",
+      bnpl_issuer_contexts_,
+      /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
       /*selected_issuer_callback=*/base::DoNothing(),
       /*cancel_callback=*/base::DoNothing());
   OnAfterAskForValuesToFill();
@@ -599,7 +620,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
                   payments::TouchToFillDisplayOptions{
                       .show_scan_credit_card = true, .show_gpay_logo = true}));
   EXPECT_CALL(*mock_view_,
-              ShowBnplIssuers(ElementsAreArray(bnpl_issuer_contexts_), "en-US"))
+              ShowBnplIssuers(ElementsAreArray(bnpl_issuer_contexts_),
+                              base::i18n::GetKnownLanguageTag("en-US")))
       .WillOnce(Return(true));
   EXPECT_CALL(ttf_delegate(), SetCancelCallback);
   EXPECT_CALL(ttf_delegate(), SetSelectedIssuerCallback);
@@ -608,7 +630,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
   payment_method_controller().ShowPaymentMethods(
       std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
   payment_method_controller().ShowBnplIssuers(
-      bnpl_issuer_contexts_, /*app_locale=*/"en-US",
+      bnpl_issuer_contexts_,
+      /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
       mock_selected_issuer_callback.Get(), mock_cancel_callback.Get());
   OnAfterAskForValuesToFill();
 }
@@ -623,7 +646,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
 
   OnBeforeAskForValuesToFill();
   payment_method_controller().ShowBnplIssuers(
-      bnpl_issuer_contexts_, /*app_locale=*/"en-US",
+      bnpl_issuer_contexts_,
+      /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
       mock_selected_issuer_callback.Get(), mock_cancel_callback.Get());
   OnAfterAskForValuesToFill();
 }
@@ -851,7 +875,8 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
 TEST_F(TouchToFillPaymentMethodControllerImplTest,
        OnBnplIssuerSuggestionSelected_ForwardsCallToDelegate) {
   EXPECT_CALL(*mock_view_,
-              ShowBnplIssuers(ElementsAreArray(bnpl_issuer_contexts_), "en-US"))
+              ShowBnplIssuers(ElementsAreArray(bnpl_issuer_contexts_),
+                              base::i18n::GetKnownLanguageTag("en-US")))
       .WillOnce(Return(true));
   EXPECT_CALL(ttf_delegate(),
               OnBnplIssuerSuggestionSelected(/*issuer_id=*/"affirm"));
@@ -861,7 +886,7 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest,
       std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
   payment_method_controller().ShowBnplIssuers(
       bnpl_issuer_contexts_,
-      /*app_locale=*/"en-US",
+      /*app_locale=*/base::i18n::GetKnownLanguageTag("en-US"),
       /*selected_issuer_callback=*/base::DoNothing(),
       /*cancel_callback=*/base::DoNothing());
   OnAfterAskForValuesToFill();
@@ -913,6 +938,121 @@ TEST_F(TouchToFillPaymentMethodControllerImplTest, SetVisibleShowsSheet) {
   OnAfterAskForValuesToFill();
 
   payment_method_controller().SetVisible(true);
+}
+
+TEST_F(TouchToFillPaymentMethodControllerImplTest,
+       HideHelperTriggersCancelCallbackWhenSheetIsVisible) {
+  ForwardDelegateBnplCallbacks();
+  EXPECT_CALL(*mock_view_, ShowProgressScreen(&payment_method_controller()))
+      .WillOnce(Return(true));
+  EXPECT_CALL(*mock_view_, Hide()).WillOnce([this] {
+    payment_method_controller().OnDismissed(nullptr,
+                                            /*dismissed_by_user=*/false,
+                                            /*should_reshow=*/false);
+  });
+
+  base::MockOnceClosure cancel_callback;
+  EXPECT_CALL(cancel_callback, Run());
+
+  OnBeforeAskForValuesToFill();
+  payment_method_controller().ShowPaymentMethods(
+      std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
+  payment_method_controller().ShowProgressScreen(/*view=*/nullptr,
+                                                 cancel_callback.Get());
+  OnAfterAskForValuesToFill();
+
+  EXPECT_CALL(ttf_delegate(), IsShowingTouchToFill).WillOnce(Return(true));
+  // Simulate backgrounding Chrome while the TouchToFill sheet is visible.
+  web_contents()->WasHidden();
+}
+
+TEST_F(TouchToFillPaymentMethodControllerImplTest,
+       HideHelperDoesNotCancelOrHideWhenHiddenViaSetVisibleFalse) {
+  ForwardDelegateBnplCallbacks();
+  MockTouchToFillPaymentMethodViewImpl* raw_view = mock_view_.get();
+  EXPECT_CALL(*raw_view, ShowProgressScreen(&payment_method_controller()))
+      .WillOnce(Return(true));
+  EXPECT_CALL(*raw_view, SetVisible(false));
+  EXPECT_CALL(*raw_view, Hide()).Times(0);
+
+  base::MockOnceClosure cancel_callback;
+  EXPECT_CALL(cancel_callback, Run()).Times(0);
+
+  OnBeforeAskForValuesToFill();
+  payment_method_controller().ShowPaymentMethods(
+      std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
+  payment_method_controller().ShowProgressScreen(/*view=*/nullptr,
+                                                 cancel_callback.Get());
+  OnAfterAskForValuesToFill();
+
+  // Hide the sheet temporarily (e.g. while an Ephemeral Tab is open) and then
+  // background Chrome (e.g. switching to a 2FA app).
+  payment_method_controller().SetVisible(false);
+  web_contents()->WasHidden();
+
+  // Verify Hide() and cancel_callback were not invoked during WasHidden(),
+  // before TearDown() destroys WebContents (which is allowed to call Hide()).
+  Mock::VerifyAndClearExpectations(raw_view);
+  Mock::VerifyAndClearExpectations(&cancel_callback);
+}
+
+TEST_F(TouchToFillPaymentMethodControllerImplTest,
+       ShowProgressScreenAfterSetVisibleFalseReenablesHideHelper) {
+  ForwardDelegateBnplCallbacks();
+  EXPECT_CALL(*mock_view_, ShowProgressScreen(&payment_method_controller()))
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*mock_view_, SetVisible(false));
+  EXPECT_CALL(*mock_view_, Hide()).WillOnce([this] {
+    payment_method_controller().OnDismissed(nullptr,
+                                            /*dismissed_by_user=*/false,
+                                            /*should_reshow=*/false);
+  });
+
+  base::MockOnceClosure cancel_callback;
+  EXPECT_CALL(cancel_callback, Run());
+
+  OnBeforeAskForValuesToFill();
+  payment_method_controller().ShowPaymentMethods(
+      std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
+  payment_method_controller().ShowProgressScreen(/*view=*/nullptr,
+                                                 base::DoNothing());
+  OnAfterAskForValuesToFill();
+
+  // Hide via SetVisible(false) for Ephemeral Tab, then re-show progress screen
+  // after Ephemeral Tab finishes.
+  payment_method_controller().SetVisible(false);
+  payment_method_controller().ShowProgressScreen(/*view=*/nullptr,
+                                                 cancel_callback.Get());
+
+  EXPECT_CALL(ttf_delegate(), IsShowingTouchToFill).WillOnce(Return(true));
+  // Now that the sheet is visible again, backgrounding Chrome should hide and
+  // cancel the flow.
+  web_contents()->WasHidden();
+}
+
+TEST_F(TouchToFillPaymentMethodControllerImplTest,
+       CloseProgressScreenClearsCancelCallbackAndHidesSheet) {
+  ForwardDelegateBnplCallbacks();
+  EXPECT_CALL(*mock_view_, ShowProgressScreen(&payment_method_controller()))
+      .WillOnce(Return(true));
+  EXPECT_CALL(*mock_view_, Hide()).WillOnce([this] {
+    payment_method_controller().OnDismissed(nullptr,
+                                            /*dismissed_by_user=*/false,
+                                            /*should_reshow=*/false);
+  });
+
+  base::MockOnceClosure cancel_callback;
+  EXPECT_CALL(cancel_callback, Run()).Times(0);
+
+  OnBeforeAskForValuesToFill();
+  payment_method_controller().ShowPaymentMethods(
+      std::move(mock_view_), ttf_delegate().GetWeakPointer(), suggestions_);
+  payment_method_controller().ShowProgressScreen(/*view=*/nullptr,
+                                                 cancel_callback.Get());
+  OnAfterAskForValuesToFill();
+
+  EXPECT_CALL(ttf_delegate(), IsShowingTouchToFill).WillOnce(Return(true));
+  payment_method_controller().CloseProgressScreen();
 }
 
 }  // namespace

@@ -183,7 +183,12 @@ class MockClientSideDetectionService
                const std::string& access_token),
               (override));
   MOCK_METHOD(bool, IsModelAvailable, (), (const, override));
-  MOCK_METHOD(bool, GetValidCachedResult, (const GURL&, bool*), (override));
+  MOCK_METHOD(bool,
+              GetValidCachedResult,
+              (const GURL&,
+               bool*,
+               std::optional<safe_browsing::ClientSideDetectionType>*),
+              (override));
   MOCK_METHOD(bool,
               IsPrivateIPAddress,
               (const net::IPAddress&),
@@ -1069,9 +1074,15 @@ TEST_F(ClientSideDetectionHostIOSTest, CacheHitPreventsClassification) {
       .WillRepeatedly(testing::Return(true));
 
   EXPECT_CALL(mock_service_,
-              GetValidCachedResult(GURL(kExampleUrl), testing::_))
-      .WillOnce([](const GURL& url, bool* is_phishing) {
+              GetValidCachedResult(GURL(kExampleUrl), testing::_, testing::_))
+      .WillOnce([](const GURL& url, bool* is_phishing,
+                   std::optional<safe_browsing::ClientSideDetectionType>*
+                       request_type) {
         *is_phishing = true;
+        if (request_type) {
+          *request_type =
+              safe_browsing::ClientSideDetectionType::TRIGGER_MODELS;
+        }
         return true;
       });
 
@@ -1196,7 +1207,8 @@ TEST_F(ClientSideDetectionHostIOSTest, ReportLimitPreventsClassification) {
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
 
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
 
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
@@ -1369,7 +1381,8 @@ TEST_F(ClientSideDetectionHostIOSTest, CsdAllowlistSkippedWhenFlagPresent) {
   database_manager_->SetMatchCsdAllowlist(true);
   database_manager_->SetMatchHcAllowlist(false);
 
-  ON_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  ON_CALL(mock_service_,
+          GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillByDefault(testing::Return(false));
   ON_CALL(mock_service_, AtPhishingReportLimit())
       .WillByDefault(testing::Return(false));
@@ -1515,7 +1528,8 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
       .WillRepeatedly(testing::Return(false));
@@ -1601,7 +1615,8 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
       .WillRepeatedly(testing::Return(false));
@@ -1805,6 +1820,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   GURL phishing_url(kPhishingUrl);
   host->ShowBlockingPage(phishing_url,
                          safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
+                         /*cached_request_type=*/std::nullopt,
                          /*intelligent_scan_verdict=*/std::nullopt,
                          /*is_phishing=*/true,
                          /*should_show_scam_warning=*/false);
@@ -1836,6 +1852,7 @@ TEST_F(ClientSideDetectionHostIOSTest, ShowBlockingPageEnforcementEnabled) {
   GURL phishing_url(kPhishingUrl);
   host->ShowBlockingPage(phishing_url,
                          safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
+                         /*cached_request_type=*/std::nullopt,
                          /*intelligent_scan_verdict=*/std::nullopt,
                          /*is_phishing=*/true,
                          /*should_show_scam_warning=*/false);
@@ -1854,6 +1871,7 @@ TEST_F(ClientSideDetectionHostIOSTest, ShowBlockingPageEnforcementEnabled) {
       safe_browsing::SBThreatType::SB_THREAT_TYPE_URL_CLIENT_SIDE_PHISHING);
   EXPECT_EQ(resource->threat_source,
             safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION);
+  EXPECT_EQ(resource->is_from_notification_permission_prompt, false);
 
   web::FakeNavigationManager* nav_manager =
       static_cast<web::FakeNavigationManager*>(
@@ -2119,9 +2137,15 @@ TEST_F(ClientSideDetectionHostIOSTest,
       .WillRepeatedly(testing::Return(true));
 
   EXPECT_CALL(mock_service_,
-              GetValidCachedResult(GURL(kExampleUrl), testing::_))
-      .WillRepeatedly([](const GURL& url, bool* is_phishing) {
+              GetValidCachedResult(GURL(kExampleUrl), testing::_, testing::_))
+      .WillRepeatedly([](const GURL& url, bool* is_phishing,
+                         std::optional<safe_browsing::ClientSideDetectionType>*
+                             request_type) {
         *is_phishing = true;
+        if (request_type) {
+          *request_type =
+              safe_browsing::ClientSideDetectionType::TRIGGER_MODELS;
+        }
         return true;
       });
 
@@ -2326,7 +2350,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   host->ShowBlockingPage(phishing_url,
                          safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
-                         scan_verdict,
+                         /*cached_request_type=*/std::nullopt, scan_verdict,
                          /*is_phishing=*/false,
                          /*should_show_scam_warning=*/true);
 
@@ -2357,6 +2381,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   GURL phishing_url(kPhishingUrl);
   host->ShowBlockingPage(
       phishing_url, safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
+      /*cached_request_type=*/std::nullopt,
       safe_browsing::IntelligentScanVerdict::SCAM_EXPERIMENT_VERDICT_BILLING,
       /*is_phishing=*/false,
       /*should_show_scam_warning=*/true);
@@ -2390,6 +2415,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   GURL phishing_url(kPhishingUrl);
   host->ShowBlockingPage(
       phishing_url, safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
+      /*cached_request_type=*/std::nullopt,
       safe_browsing::IntelligentScanVerdict::SCAM_EXPERIMENT_VERDICT_BILLING,
       /*is_phishing=*/true,
       /*should_show_scam_warning=*/true);
@@ -2499,7 +2525,8 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
       .WillRepeatedly(testing::Return(false));
@@ -2549,7 +2576,8 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
       .WillRepeatedly(testing::Return(false));
@@ -2595,7 +2623,8 @@ TEST_F(ClientSideDetectionHostIOSTest,
       safe_browsing::SafeBrowsingState::ENHANCED_PROTECTION);
   EXPECT_CALL(mock_service_, IsModelAvailable())
       .WillRepeatedly(testing::Return(true));
-  EXPECT_CALL(mock_service_, GetValidCachedResult(testing::_, testing::_))
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(false));
   EXPECT_CALL(mock_service_, AtPhishingReportLimit())
       .WillRepeatedly(testing::Return(false));
@@ -3035,6 +3064,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   GURL phishing_url(kPhishingUrl);
   host->ShowBlockingPage(phishing_url,
                          safe_browsing::ClientSideDetectionType::TRIGGER_MODELS,
+                         /*cached_request_type=*/std::nullopt,
                          /*intelligent_scan_verdict=*/std::nullopt,
                          /*is_phishing=*/false,
                          /*should_show_scam_warning=*/true);
@@ -3053,6 +3083,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
       safe_browsing::SBThreatType::SB_THREAT_TYPE_URL_CLIENT_SIDE_PHISHING);
   EXPECT_EQ(resource->threat_source,
             safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION);
+  EXPECT_EQ(resource->is_from_notification_permission_prompt, false);
   // Threat subtype defaults to UNKNOWN because intelligent_scan_verdict is
   // nullopt.
   EXPECT_EQ(resource->threat_subtype, safe_browsing::ThreatSubtype::UNKNOWN);
@@ -3869,7 +3900,7 @@ TEST_F(ClientSideDetectionHostIOSTest, GetInnerTextSuccess) {
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -3897,7 +3928,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -3917,7 +3948,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -3939,7 +3970,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future1;
-  host->GetInnerText(future1.GetCallback());
+  host->GetInnerText(future1.GetCallback(), InnerTextPurpose::kIntelligentScan);
   FakePageContextWrapper* fake_wrapper1 =
       fake_page_context_wrapper_factory_.last_wrapper();
   ASSERT_NE(fake_wrapper1, nil);
@@ -3948,7 +3979,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   // Start a second request, superseding the first request.
   base::test::TestFuture<std::string> future2;
-  host->GetInnerText(future2.GetCallback());
+  host->GetInnerText(future2.GetCallback(), InnerTextPurpose::kIntelligentScan);
   FakePageContextWrapper* fake_wrapper2 =
       fake_page_context_wrapper_factory_.last_wrapper();
   ASSERT_NE(fake_wrapper2, nil);
@@ -3980,7 +4011,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future1;
-  host->GetInnerText(future1.GetCallback());
+  host->GetInnerText(future1.GetCallback(), InnerTextPurpose::kIntelligentScan);
   FakePageContextWrapper* fake_wrapper1 =
       fake_page_context_wrapper_factory_.last_wrapper();
   ASSERT_NE(fake_wrapper1, nil);
@@ -3991,7 +4022,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   // Start a new request after cancellation.
   base::test::TestFuture<std::string> future2;
-  host->GetInnerText(future2.GetCallback());
+  host->GetInnerText(future2.GetCallback(), InnerTextPurpose::kIntelligentScan);
   FakePageContextWrapper* fake_wrapper2 =
       fake_page_context_wrapper_factory_.last_wrapper();
   ASSERT_NE(fake_wrapper2, nil);
@@ -4023,7 +4054,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   host->WebStateDestroyed(&web_state_);
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   EXPECT_EQ(future.Get(), "");
   EXPECT_FALSE(
@@ -4041,7 +4072,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -4104,7 +4135,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -4126,7 +4157,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -4306,7 +4337,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -4344,7 +4375,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
 
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   EXPECT_TRUE(fake_page_context_wrapper_factory_.last_wrapper().populateCalled);
@@ -4737,7 +4768,7 @@ TEST_F(ClientSideDetectionHostIOSTest,
   std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
 
   base::test::TestFuture<std::string> future;
-  host->GetInnerText(future.GetCallback());
+  host->GetInnerText(future.GetCallback(), InnerTextPurpose::kIntelligentScan);
   ASSERT_NE(fake_page_context_wrapper_factory_.last_wrapper(), nil);
   CompleteWithInnerTextAndTabScreenshot(
       fake_page_context_wrapper_factory_.last_wrapper(), kTestInnerText,
@@ -4851,6 +4882,98 @@ TEST_F(ClientSideDetectionHostIOSTest,
 
   item->SetTitle(u"Test Title");
   EXPECT_EQ("Test Title", host->GetPageTitle());
+}
+
+TEST_F(ClientSideDetectionHostIOSTest,
+       ShowBlockingPageSetsNotificationPermissionPromptFlag) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      safe_browsing::kClientSideDetectionEnabledIos,
+      {{"CsdEnforceIos", "true"}});
+
+  std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
+
+  GURL phishing_url(kPhishingUrl);
+  host->ShowBlockingPage(
+      phishing_url,
+      safe_browsing::ClientSideDetectionType::NOTIFICATION_PERMISSION_PROMPT,
+      /*cached_request_type=*/std::nullopt,
+      /*intelligent_scan_verdict=*/std::nullopt,
+      /*is_phishing=*/true,
+      /*should_show_scam_warning=*/false);
+
+  SafeBrowsingUnsafeResourceContainer* container =
+      SafeBrowsingUnsafeResourceContainer::FromWebState(&web_state_);
+  ASSERT_TRUE(container);
+  const security_interstitials::UnsafeResource* resource =
+      container->GetMainFrameUnsafeResource();
+  ASSERT_TRUE(resource);
+  EXPECT_EQ(resource->threat_source,
+            safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION);
+  EXPECT_EQ(resource->is_from_notification_permission_prompt, true);
+
+  histogram_tester_.ExpectUniqueSample(
+      "SBClientPhishing.ClientSideDetectionEvent.NotificationPermissionPrompt",
+      ClientSideDetectionEvent::kWarningShown, 1);
+}
+
+TEST_F(
+    ClientSideDetectionHostIOSTest,
+    CachedNotificationPermissionPromptWarningPreservesFlagAndTriggerModelEvent) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      safe_browsing::kClientSideDetectionEnabledIos,
+      {{"CsdEnforceIos", "true"}});
+
+  safe_browsing::SetSafeBrowsingState(
+      profile_->GetPrefs(),
+      safe_browsing::SafeBrowsingState::ENHANCED_PROTECTION);
+
+  EXPECT_CALL(mock_service_, IsModelAvailable())
+      .WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(mock_service_,
+              GetValidCachedResult(GURL(kExampleUrl), testing::_, testing::_))
+      .WillOnce([](const GURL& url, bool* is_phishing,
+                   std::optional<safe_browsing::ClientSideDetectionType>*
+                       request_type) {
+        *is_phishing = true;
+        if (request_type) {
+          *request_type = safe_browsing::ClientSideDetectionType::
+              NOTIFICATION_PERMISSION_PROMPT;
+        }
+        return true;
+      });
+
+  std::unique_ptr<ClientSideDetectionHostIOS> host = CreateHost();
+  SnapshotTabHelper::CreateForWebState(&web_state_);
+  web_state_.SetContentsMimeType("text/html");
+
+  web::FakeNavigationContext context;
+  context.SetUrl(GURL(kExampleUrl));
+  context.SetHasCommitted(true);
+  context.SetIsSameDocument(false);
+  web_state_.SetCurrentURL(GURL(kExampleUrl));
+  web_state_.OnNavigationFinished(&context);
+
+  host->MaybeStartPreClassification(
+      safe_browsing::ClientSideDetectionType::TRIGGER_MODELS);
+
+  SafeBrowsingUnsafeResourceContainer* container =
+      SafeBrowsingUnsafeResourceContainer::FromWebState(&web_state_);
+  ASSERT_TRUE(container);
+  const security_interstitials::UnsafeResource* resource =
+      container->GetMainFrameUnsafeResource();
+  ASSERT_TRUE(resource);
+  EXPECT_EQ(resource->threat_source,
+            safe_browsing::ThreatSource::CLIENT_SIDE_DETECTION);
+  EXPECT_EQ(resource->is_from_notification_permission_prompt, true);
+
+  histogram_tester_.ExpectBucketCount(
+      "SBClientPhishing.ClientSideDetectionEvent.TriggerModel",
+      ClientSideDetectionEvent::kWarningShown, 1);
+  histogram_tester_.ExpectTotalCount(
+      "SBClientPhishing.ClientSideDetectionEvent.NotificationPermissionPrompt",
+      0);
 }
 
 }  // namespace safe_browsing

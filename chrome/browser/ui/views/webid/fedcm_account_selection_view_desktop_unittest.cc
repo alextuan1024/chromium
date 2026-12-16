@@ -21,6 +21,7 @@
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_occlusion_observer.h"
 #include "chrome/browser/ui/tabs/inactive_window_mouse_event_controller.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/chrome_constrained_window_views_client.h"
@@ -31,15 +32,20 @@
 #include "chrome/browser/ui/webauthn/ambient/ambient_login_permission_request.h"
 #include "chrome/browser/ui/webid/account_selection_view.h"
 #include "chrome/browser/ui/webid/identity_ui_utils.h"
+#include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/test/views/chrome_views_test_base.h"
+#include "components/autofill/content/browser/test_autofill_client_injector.h"
+#include "components/autofill/content/browser/test_content_autofill_client.h"
+#include "components/autofill/core/browser/filling/filling_product.h"
+#include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "components/constrained_window/constrained_window_views.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/permissions/request_type.h"
 #include "components/permissions/test/mock_permission_prompt_factory.h"
 #include "components/tabs/public/mock_tab_interface.h"
 #include "components/tabs/public/tab_interface.h"
-#include "content/public/browser/webid/identity_request_dialog_controller.h"
+#include "content/public/browser/webid/dialog_controller.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
@@ -47,11 +53,14 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/image/image_unittest_util.h"
+#include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/input_event_activation_protector.h"
 #include "ui/views/metrics.h"
 #include "ui/views/test/mock_input_event_activation_protector.h"
 #include "ui/views/view_utils.h"
@@ -64,7 +73,7 @@ namespace webid {
 using LoginState = content::IdentityRequestAccount::LoginState;
 using SignInMode = content::IdentityRequestAccount::SignInMode;
 using TokenError = content::IdentityCredentialTokenError;
-using DismissReason = content::IdentityRequestDialogController::DismissReason;
+using DismissReason = content::webid::DialogController::DismissReason;
 class FedCmAccountSelectionViewDesktopTest;
 class TestAccountSelectionView;
 
@@ -340,6 +349,11 @@ class TestFedCmAccountSelectionView : public FedCmAccountSelectionView {
     return static_cast<MockFedCmModalDialogView*>(GetPopupWindowForTesting());
   }
 
+  // Returns the params passed to the most recent `ShowDialog()` call, if any.
+  const tabs::TabDialogManager::Params* dialog_params() const {
+    return params_.get();
+  }
+
  protected:
   AccountSelectionViewBase* CreateDialogView(
       bool has_modal_support,
@@ -463,10 +477,9 @@ class StubAccountSelectionViewDelegate : public AccountSelectionView::Delegate {
   gfx::NativeView GetNativeView() override { return gfx::NativeView(); }
 
   content::WebContents* GetWebContents() override { return web_contents_; }
-  content::IdentityRequestDialogController::PassiveDialogVolume
-  GetPassiveDialogVolume() const override {
-    return content::IdentityRequestDialogController::PassiveDialogVolume::
-        kDefault;
+  content::webid::DialogController::PassiveDialogVolume GetPassiveDialogVolume()
+      const override {
+    return content::webid::DialogController::PassiveDialogVolume::kDefault;
   }
   std::optional<DismissReason> GetDismissReason() { return dismiss_reason_; }
   std::optional<std::string> GetSelectedAccountId() {
@@ -501,6 +514,24 @@ content::RelyingPartyData GetRpData() {
   return content::RelyingPartyData(kTopFrameEtldPlusOne,
                                    /*iframe_for_display=*/u"");
 }
+
+// Counts the calls to `HideSuggestions()`.
+class HideCountingAutofillClient : public autofill::TestContentAutofillClient {
+ public:
+  using autofill::TestContentAutofillClient::TestContentAutofillClient;
+
+  void HideSuggestions(
+      autofill::SuggestionHidingReason reason,
+      std::optional<autofill::FillingProduct> product) override {
+    ++hide_count_;
+    autofill::TestContentAutofillClient::HideSuggestions(reason, product);
+  }
+
+  int hide_count() const { return hide_count_; }
+
+ private:
+  int hide_count_ = 0;
+};
 
 }  // namespace
 
@@ -756,11 +787,19 @@ class FedCmAccountSelectionViewDesktopTest : public ChromeViewsTestBase {
 
   content::WebContents* test_web_contents() { return test_web_contents_.get(); }
 
+  HideCountingAutofillClient* autofill_client() {
+    return autofill_client_injector_[test_web_contents()];
+  }
+
  protected:
   TestingProfile profile_;
 
   // This enables uses of TestWebContents.
   content::RenderViewHostTestEnabler test_render_host_factories_;
+
+  // Installs an Autofill client in `test_web_contents_`.
+  autofill::TestAutofillClientInjector<HideCountingAutofillClient>
+      autofill_client_injector_;
 
   std::unique_ptr<content::WebContents> test_web_contents_;
   std::unique_ptr<FakeTabInterface> tab_interface_;
@@ -816,6 +855,75 @@ TEST_F(FedCmAccountSelectionViewDesktopTest, SingleAccountFlow) {
             controller->GetTestView()->sheet_type_);
   EXPECT_THAT(controller->GetTestView()->account_ids_,
               testing::ElementsAre(kAccountId1));
+}
+
+// Tests that the passive mode bubble is shown without taking focus, and that it
+// tells screen reader users how to focus it.
+TEST_F(FedCmAccountSelectionViewDesktopTest, BubbleIsShownInactive) {
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_, blink::mojom::RpMode::kPassive);
+  ASSERT_EQ(FedCmAccountSelectionView::DialogType::BUBBLE,
+            controller->created_dialog_type_);
+
+  ASSERT_TRUE(controller->dialog_params());
+  EXPECT_TRUE(controller->dialog_params()->should_show_inactive);
+  EXPECT_EQ(controller->GetDialogWidget()
+                ->GetRootView()
+                ->GetViewAccessibility()
+                .GetCachedDescription(),
+            l10n_util::GetStringUTF16(IDS_SHOW_BUBBLE_INACTIVE_DESCRIPTION));
+}
+
+// Tests that the active mode modal still takes focus when it is shown.
+TEST_F(FedCmAccountSelectionViewDesktopTest, ModalIsShownActive) {
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_, blink::mojom::RpMode::kActive);
+  ASSERT_EQ(FedCmAccountSelectionView::DialogType::MODAL,
+            controller->created_dialog_type_);
+
+  ASSERT_TRUE(controller->dialog_params());
+  EXPECT_FALSE(controller->dialog_params()->should_show_inactive);
+  EXPECT_TRUE(controller->GetDialogWidget()
+                  ->GetRootView()
+                  ->GetViewAccessibility()
+                  .GetCachedDescription()
+                  .empty());
+}
+
+// Tests that the bubble hides Autofill suggestions whenever it is shown, since
+// they render above it.
+TEST_F(FedCmAccountSelectionViewDesktopTest, BubbleHidesAutofillSuggestions) {
+  ASSERT_TRUE(autofill_client());
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_, blink::mojom::RpMode::kPassive);
+  ASSERT_EQ(FedCmAccountSelectionView::DialogType::BUBBLE,
+            controller->created_dialog_type_);
+  EXPECT_EQ(1, autofill_client()->hide_count());
+  EXPECT_EQ(autofill::SuggestionHidingReason::kOverlappingWithAnotherPrompt,
+            autofill_client()->popup_hiding_reason());
+
+  // Hide the bubble because it no longer fits, and show it again.
+  controller->can_fit_in_web_contents_ = false;
+  controller->PrimaryMainFrameWasResized(/*width_changed=*/true);
+  ASSERT_FALSE(controller->IsDialogWidgetVisible());
+  EXPECT_EQ(1, autofill_client()->hide_count());
+
+  controller->can_fit_in_web_contents_ = true;
+  controller->PrimaryMainFrameWasResized(/*width_changed=*/true);
+  ASSERT_TRUE(controller->IsDialogWidgetVisible());
+  EXPECT_EQ(2, autofill_client()->hide_count());
+}
+
+// Tests that the modal doesn't hide Autofill suggestions itself. It takes
+// focus, which hides them.
+TEST_F(FedCmAccountSelectionViewDesktopTest,
+       ModalDoesNotHideAutofillSuggestions) {
+  ASSERT_TRUE(autofill_client());
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_, blink::mojom::RpMode::kActive);
+  ASSERT_EQ(FedCmAccountSelectionView::DialogType::MODAL,
+            controller->created_dialog_type_);
+  EXPECT_EQ(0, autofill_client()->hide_count());
 }
 
 TEST_F(FedCmAccountSelectionViewDesktopTest, MultipleAccountFlowReturning) {
@@ -3364,6 +3472,49 @@ TEST_P(FedCmAccountSelectionViewDesktopClickProtectionTest,
   EXPECT_TRUE(controller->OnAccountSelected(accounts_[0], delayed_event));
 }
 
+// Tests that a picture-in-picture window that stops occluding the dialog
+// re-arms the input event activation protector for both bubble (passive mode)
+// and modal (active mode) dialogs, so that immediate clicks on the uncovered
+// dialog are rejected while delayed clicks after the cooldown period are
+// accepted.
+TEST_P(FedCmAccountSelectionViewDesktopClickProtectionTest,
+       ClickProtectionAfterPictureInPictureUnocclusion) {
+  auto controller = std::make_unique<TestFedCmAccountSelectionView>(
+      delegate_.get(), tab_interface_.get(), this);
+  // Use a real `InputEventActivationProtector`. Set it before showing the
+  // dialog, so that showing the dialog starts the protection as in
+  // production.
+  controller->SetInputEventActivationProtectorForTesting(
+      std::make_unique<views::InputEventActivationProtector>());
+  Show(*controller, accounts_, GetParam());
+
+  // Advance time past the initial 500ms protection window.
+  task_environment()->FastForwardBy(base::Milliseconds(600));
+
+  // A picture-in-picture window occludes the dialog, so clicks are ignored.
+  PictureInPictureOcclusionObserver* occlusion_observer = controller.get();
+  occlusion_observer->OnOcclusionStateChanged(/*occluded=*/true);
+  EXPECT_FALSE(controller->OnAccountSelected(
+      accounts_[0], CreateMouseEvent(base::TimeTicks::Now())));
+
+  // Advance time so that the next click does not count as a repeated click.
+  task_environment()->FastForwardBy(base::Milliseconds(600));
+
+  // The picture-in-picture window stops occluding the dialog.
+  occlusion_observer->OnOcclusionStateChanged(/*occluded=*/false);
+
+  // Immediate click after the dialog is uncovered should be rejected.
+  EXPECT_FALSE(controller->OnAccountSelected(
+      accounts_[0], CreateMouseEvent(base::TimeTicks::Now())));
+
+  // Advance past the 500ms protection window.
+  task_environment()->FastForwardBy(base::Milliseconds(600));
+
+  // Click after delay should be accepted.
+  EXPECT_TRUE(controller->OnAccountSelected(
+      accounts_[0], CreateMouseEvent(base::TimeTicks::Now())));
+}
+
 // Tests that when a bubble dialog is hidden because it cannot fit in the web
 // contents during a window resize, re-showing it upon resizing back re-arms the
 // input event activation protector. (Note: Modal dialogs are tab-modal and
@@ -3597,6 +3748,34 @@ TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
   ASSERT_TRUE(request);
   ASSERT_EQ(request->federated_credentials().size(), 1u);
   EXPECT_TRUE(request->federated_credentials()[0].badge.IsEmpty());
+}
+
+TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
+       AmbientBubbleShowsIframeOriginThatFedCmUiShows) {
+  auto controller = std::make_unique<TestFedCmAccountSelectionView>(
+      delegate_.get(), tab_interface_.get(), this);
+  controller->Show(
+      content::RelyingPartyData(kTopFrameEtldPlusOne,
+                                /*iframe_for_display=*/u"iframe.example"),
+      {idp_data_}, accounts_, blink::mojom::RpMode::kPassive,
+      /*new_accounts=*/{});
+
+  ambient_signin::AmbientLoginPermissionRequest* request =
+      WaitForAmbientBubble();
+  ASSERT_TRUE(request);
+  // The bubble's title asks the user to sign in to the iframe's origin.
+  EXPECT_EQ(request->title_origin_for_display(), u"iframe.example");
+}
+
+TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
+       AmbientBubbleDoesNotShowIframeOriginThatFedCmUiDoesNotShow) {
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_);
+
+  ambient_signin::AmbientLoginPermissionRequest* request =
+      WaitForAmbientBubble();
+  ASSERT_TRUE(request);
+  EXPECT_FALSE(request->title_origin_for_display().has_value());
 }
 
 TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
@@ -3968,11 +4147,15 @@ TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
   std::unique_ptr<TestFedCmAccountSelectionView> controller =
       CreateAndShow(accounts_);
 
-  // Only the chip is shown, and the bubble opens when the user clicks it.
+  // Only the chip is shown, and the bubble opens when the user clicks it. Its
+  // button says "Continue".
   ambient_signin::AmbientLoginPermissionRequest* request =
       WaitForAmbientBubble();
   ASSERT_TRUE(request);
   EXPECT_FALSE(request->ShouldBubbleStartOpen());
+  EXPECT_EQ(
+      request->button_label(),
+      ambient_signin::AmbientLoginPermissionRequest::ButtonLabel::kContinue);
 }
 
 TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
@@ -3983,11 +4166,33 @@ TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
   std::unique_ptr<TestFedCmAccountSelectionView> controller =
       CreateAndShow(accounts_);
 
-  // The bubble opens along with the chip.
+  // The bubble opens along with the chip, and its button says "Sign in".
   ambient_signin::AmbientLoginPermissionRequest* request =
       WaitForAmbientBubble();
   ASSERT_TRUE(request);
   EXPECT_TRUE(request->ShouldBubbleStartOpen());
+  EXPECT_EQ(
+      request->button_label(),
+      ambient_signin::AmbientLoginPermissionRequest::ButtonLabel::kSignIn);
+}
+
+TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,
+       SignUpAccountWithoutDisclosureShowsContinue) {
+  accounts_ = CreateAccounts({{kAccountId1, LoginState::kSignUp}}, idp_data_);
+  // No fields are shared, so choosing the account signs up right away.
+  accounts_[0]->fields.clear();
+  std::unique_ptr<TestFedCmAccountSelectionView> controller =
+      CreateAndShow(accounts_);
+
+  // The button still says "Continue", since the account signs up.
+  ambient_signin::AmbientLoginPermissionRequest* request =
+      WaitForAmbientBubble();
+  ASSERT_TRUE(request);
+  ASSERT_EQ(request->federated_credentials().size(), 1u);
+  EXPECT_TRUE(request->federated_credentials()[0].signs_in_directly);
+  EXPECT_EQ(
+      request->button_label(),
+      ambient_signin::AmbientLoginPermissionRequest::ButtonLabel::kContinue);
 }
 
 TEST_F(FedCmAccountSelectionViewAmbientBubbleTest,

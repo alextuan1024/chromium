@@ -125,6 +125,18 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
       accessoryItem:nil];
 }
 
++ (instancetype)labeledFreeformItemWithTitle:(NSString*)title
+                                        text:(NSString*)text
+                                        icon:(UIImage*)icon {
+  CHECK(text.length);
+  return [[ActuationWorklogItem alloc]
+      initWithTitle:title
+           subtitle:text
+               icon:icon
+              style:ActuationWorklogItemStyle::kLabeledFreeform
+      accessoryItem:nil];
+}
+
 @end
 
 @implementation ActuationWorklogChip
@@ -145,15 +157,33 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
 @implementation ActuationInterventionAction
 
 - (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
-                             title:(NSString*)title {
+                             title:(NSString*)title
+                        shortTitle:(NSString*)shortTitle
+                              icon:(UIImage*)icon {
   CHECK(title);
 
   self = [super init];
   if (self) {
     _identifier = identifier;
     _title = [title copy];
+    _shortTitle = shortTitle ? [shortTitle copy] : _title;
+    _icon = icon;
   }
   return self;
+}
+
+- (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
+                             title:(NSString*)title
+                              icon:(UIImage*)icon {
+  return [self initWithIdentifier:identifier
+                            title:title
+                       shortTitle:nil
+                             icon:icon];
+}
+
+- (instancetype)initWithIdentifier:(InterventionActionIdentifier)identifier
+                             title:(NSString*)title {
+  return [self initWithIdentifier:identifier title:title icon:nil];
 }
 
 @end
@@ -165,7 +195,7 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
                        title:(NSString*)title
                     subtitle:(NSString*)subtitle
                      actions:(NSArray<ActuationInterventionAction*>*)actions
-    NS_DESIGNATED_INITIALIZER;
+                 placeholder:(NSString*)placeholder NS_DESIGNATED_INITIALIZER;
 
 @end
 
@@ -174,18 +204,26 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
 - (instancetype)initWithType:(ActuationInterventionType)type
                        title:(NSString*)title
                     subtitle:(NSString*)subtitle
-                     actions:(NSArray<ActuationInterventionAction*>*)actions {
-  CHECK_GT(actions.count, 0u);
+                     actions:(NSArray<ActuationInterventionAction*>*)actions
+                 placeholder:(NSString*)placeholder {
   switch (type) {
     case ActuationInterventionType::kCard:
       CHECK(title);
       CHECK_EQ(actions.count, 1u);
+      CHECK(!placeholder);
       break;
     case ActuationInterventionType::kRow:
+      CHECK_GT(actions.count, 0u);
       CHECK_LE(actions.count, kMaxRowActionCount);
+      CHECK(!placeholder);
       break;
     case ActuationInterventionType::kColumn:
+      CHECK_GT(actions.count, 0u);
       CHECK_LE(actions.count, kMaxColumnActionCount);
+      CHECK(!placeholder);
+      break;
+    case ActuationInterventionType::kInput:
+      CHECK_EQ(actions.count, 0u);
       break;
   }
 
@@ -195,6 +233,7 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
     _title = [title copy];
     _subtitle = [subtitle copy];
     _actions = [actions copy];
+    _placeholder = placeholder.length > 0 ? [placeholder copy] : nil;
   }
   return self;
 }
@@ -209,7 +248,8 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
       initWithType:ActuationInterventionType::kCard
              title:title
           subtitle:subtitle
-           actions:@[ action ]];
+           actions:@[ action ]
+       placeholder:nil];
 }
 
 + (instancetype)rowItemWithActions:
@@ -218,7 +258,8 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
       initWithType:ActuationInterventionType::kRow
              title:nil
           subtitle:nil
-           actions:actions];
+           actions:actions
+       placeholder:nil];
 }
 
 + (instancetype)columnItemWithActions:
@@ -227,20 +268,62 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
       initWithType:ActuationInterventionType::kColumn
              title:nil
           subtitle:nil
-           actions:actions];
+           actions:actions
+       placeholder:nil];
+}
+
++ (instancetype)inputItem {
+  return [self inputItemWithPlaceholder:nil];
+}
+
++ (instancetype)inputItemWithPlaceholder:(NSString*)placeholder {
+  return [[ActuationInterventionData alloc]
+      initWithType:ActuationInterventionType::kInput
+             title:nil
+          subtitle:nil
+           actions:@[]
+       placeholder:placeholder];
 }
 
 @end
 
 @implementation ActuationHeaderContent
 
-- (instancetype)initWithTitle:(NSString*)title subtitle:(NSString*)subtitle {
+- (instancetype)initWithTitle:(NSString*)title
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem
+               secondaryItems:(NSArray<IntelligenceHeaderItem*>*)secondaryItems
+           interventionAction:(ActuationInterventionAction*)interventionAction {
   self = [super init];
   if (self) {
     _title = [title copy];
     _subtitle = [subtitle copy];
+    _primaryItem = primaryItem;
+    _secondaryItems = [secondaryItems copy];
+    _interventionAction = interventionAction;
   }
   return self;
+}
+
+- (instancetype)initWithTitle:(NSString*)title
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem
+               secondaryItems:
+                   (NSArray<IntelligenceHeaderItem*>*)secondaryItems {
+  return [self initWithTitle:title
+                    subtitle:subtitle
+                 primaryItem:primaryItem
+              secondaryItems:secondaryItems
+          interventionAction:nil];
+}
+
+- (instancetype)initWithTitle:(NSString*)title
+                     subtitle:(NSString*)subtitle
+                  primaryItem:(IntelligenceHeaderItem*)primaryItem {
+  return [self initWithTitle:title
+                    subtitle:subtitle
+                 primaryItem:primaryItem
+              secondaryItems:nil];
 }
 
 @end
@@ -296,24 +379,34 @@ constexpr NSUInteger kMaxColumnActionCount = 3;
 
 - (instancetype)
     initWithActuationActive:(BOOL)actuationActive
-        headerPrimaryAction:(ActuationHeaderPrimaryAction)headerPrimaryAction
+                   terminal:(BOOL)terminal
               headerContent:(ActuationHeaderContentVariants*)headerContent
                     entries:(NSArray<ActuationWorklogEntry*>*)entries
                intervention:(ActuationInterventionData*)intervention
                 suggestions:(NSArray<ActorFormSuggestion*>*)suggestions
+    selectedSuggestionIndex:(NSInteger)selectedSuggestionIndex
            suggestionsEntry:(ActuationWorklogEntry*)suggestionsEntry {
+  CHECK(!(actuationActive && terminal));
   CHECK(headerContent);
   CHECK(entries);
   CHECK_EQ(!suggestions, !suggestionsEntry);
-  CHECK(!suggestions || suggestions.count > 0);
+  if (suggestions) {
+    CHECK_GT(suggestions.count, 0u);
+    CHECK_GE(selectedSuggestionIndex, 0);
+    CHECK_LT(static_cast<NSUInteger>(selectedSuggestionIndex),
+             suggestions.count);
+  } else {
+    CHECK_EQ(selectedSuggestionIndex, NSNotFound);
+  }
   self = [super init];
   if (self) {
     _actuationActive = actuationActive;
-    _headerPrimaryAction = headerPrimaryAction;
+    _terminal = terminal;
     _headerContent = headerContent;
     _entries = [entries copy];
     _intervention = intervention;
     _suggestions = [suggestions copy];
+    _selectedSuggestionIndex = selectedSuggestionIndex;
     _suggestionsEntry = suggestionsEntry;
   }
   return self;

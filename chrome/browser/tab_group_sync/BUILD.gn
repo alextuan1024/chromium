@@ -154,6 +154,7 @@ if (is_android) {
     deps = [
       ":delegate_jni_headers",
       "//base",
+      "//chrome/browser/profiles:profile",
       "//components/saved_tab_groups/delegate",
       "//components/saved_tab_groups/public",
       "//components/saved_tab_groups/public:conversion_utils",
@@ -168,14 +169,11 @@ if (is_android) {
     deps = [
       "//base:base_java",
       "//build/android:build_java",
-      "//chrome/browser/flags:java",
       "//chrome/browser/profiles/android:java",
-      "//components/saved_tab_groups/internal:java",
       "//components/saved_tab_groups/public:java",
       "//content/public/android:content_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/jni_zero:jni_zero_java",
-      "//url:url_java",
     ]
   }
 
@@ -192,6 +190,7 @@ if (is_android) {
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/RemoteTabGroupMutationHelper.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/StartupHelper.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabCreationDelegateImpl.java",
+      "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupRestoreMatcher.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncControllerImpl.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncDelegate.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncLocalObserver.java",
@@ -201,10 +200,8 @@ if (is_android) {
     ]
 
     deps = [
-      ":features_java",
       "//base:base_java",
       "//build/android:build_java",
-      "//chrome/browser/flags:java",
       "//chrome/browser/preferences:java",
       "//chrome/browser/profiles/android:java",
       "//chrome/browser/tab:java",
@@ -232,7 +229,6 @@ if (is_android) {
 
     deps = [
       "//base:base_java",
-      "//chrome/browser/flags:java",
       "//chrome/browser/profiles/android:java",
       "//third_party/jni_zero:jni_zero_java",
     ]
@@ -259,6 +255,7 @@ if (is_android) {
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/RemoteTabGroupMutationHelperUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/StartupHelperUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabCreationDelegateImplUnitTest.java",
+      "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupRestoreMatcherUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncControllerImplUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncDelegateUnitTest.java",
       "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncLocalObserverUnitTest.java",
@@ -273,7 +270,6 @@ if (is_android) {
       "//base:base_java",
       "//base:base_java_test_support",
       "//base:base_junit_test_support",
-      "//chrome/browser/feature_engagement:java",
       "//chrome/browser/flags:java",
       "//chrome/browser/preferences:java",
       "//chrome/browser/profiles/android:java",
@@ -282,10 +278,8 @@ if (is_android) {
       "//chrome/browser/tabmodel:java",
       "//chrome/browser/tabwindow:java",
       "//chrome/browser/url_constants/android:java",
-      "//chrome/browser/user_education:java",
       "//chrome/test/android:chrome_java_unit_test_support",
       "//components/embedder_support/android:util_java",
-      "//components/feature_engagement:feature_engagement_java",
       "//components/prefs/android:java",
       "//components/saved_tab_groups/public:java",
       "//components/saved_tab_groups/public:test_support_java",
@@ -294,6 +288,7 @@ if (is_android) {
       "//third_party/android_deps:robolectric_all_java",
       "//third_party/androidx:androidx_annotation_annotation_java",
       "//third_party/jni_zero:gendeps_java",
+      "//third_party/jni_zero:jni_zero_java",
       "//third_party/junit",
       "//third_party/mockito:mockito_java",
       "//ui/android:ui_java",
@@ -329,6 +324,7 @@ if (is_android) {
 
   generate_jni("jni_headers") {
     sources = [ "android/java/src/org/chromium/chrome/browser/tab_group_sync/TabGroupSyncUtils.java" ]
+    deps = [ "//content/public/android:content_jni_headers" ]
   }
 
   generate_jni("delegate_jni_headers") {

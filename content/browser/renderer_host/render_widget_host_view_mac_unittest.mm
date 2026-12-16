@@ -17,12 +17,19 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
+#include "base/apple/foundation_util.h"
 #include "base/apple/scoped_cftyperef.h"
 #include "base/apple/scoped_nsautorelease_pool.h"
+#import "base/apple/scoped_objc_class_swizzler.h"
+#include "base/auto_reset.h"
 #include "base/command_line.h"
+#include "base/containers/flat_set.h"
 #include "base/containers/queue.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
@@ -32,16 +39,26 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
+#include "cc/trees/commit_state.h"
+#include "cc/trees/layer_tree_host.h"
+#include "components/viz/client/frame_eviction_manager.h"
+#include "components/viz/common/features.h"
 #include "components/viz/common/surfaces/child_local_surface_id_allocator.h"
+#include "components/viz/common/surfaces/surface_id.h"
+#include "components/viz/common/surfaces/surface_range.h"
 #import "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.h"
+#import "content/app_shim_remote_cocoa/web_menu_runner_mac.h"
 #include "content/browser/compositor/image_transport_factory.h"
 #include "content/browser/gpu/compositor_util.h"
+#include "content/browser/renderer_host/browser_compositor_view_mac.h"
+#include "content/browser/renderer_host/delegated_frame_host.h"
 #include "content/browser/renderer_host/frame_token_message_queue.h"
 #include "content/browser/renderer_host/frame_tree.h"
 #include "content/browser/renderer_host/input/motion_event_web.h"
@@ -50,8 +67,10 @@
 #include "content/browser/renderer_host/text_input_manager.h"
 #include "content/browser/site_instance_group.h"
 #include "content/common/features.h"
+#include "content/common/render_widget_host_ns_view.mojom.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/render_widget_host_observer.h"
 #include "content/public/browser/render_widget_host_view_mac_delegate.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/page_visibility_state.h"
@@ -67,12 +86,14 @@
 #include "content/test/test_web_contents.h"
 #include "gpu/ipc/service/image_transport_surface.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "testing/gtest_mac.h"
 #include "third_party/blink/public/common/input/synthetic_web_input_event_builders.h"
 #import "third_party/ocmock/OCMock/OCMock.h"
 #import "third_party/ocmock/ocmock_extensions.h"
+#include "ui/base/cocoa/drag_coordinator.h"
 #include "ui/base/cocoa/secure_password_input.h"
 #include "ui/base/ime/mojom/text_input_state.mojom.h"
 #include "ui/base/ime/text_input_flags.h"
@@ -80,6 +101,7 @@
 #import "ui/base/test/cocoa_helper.h"
 #import "ui/base/test/scoped_fake_nswindow_focus.h"
 #include "ui/base/ui_base_features.h"
+#include "ui/compositor/compositor.h"
 #include "ui/compositor/layer_solid_color.h"
 #include "ui/compositor/recyclable_compositor_mac.h"
 #include "ui/events/base_event_utils.h"
@@ -145,15 +167,18 @@ using testing::Bool;
 @interface MockRenderWidgetHostViewMacDelegate
     : NSObject<RenderWidgetHostViewMacDelegate> {
   BOOL _unhandledWheelEventReceived;
+  AcceptTooltipEvents _acceptsTooltipEvents;
 }
 
 @property(nonatomic) BOOL unhandledWheelEventReceived;
+@property(nonatomic) AcceptTooltipEvents acceptsTooltipEvents;
 
 @end
 
 @implementation MockRenderWidgetHostViewMacDelegate
 
 @synthesize unhandledWheelEventReceived = _unhandledWheelEventReceived;
+@synthesize acceptsTooltipEvents = _acceptsTooltipEvents;
 
 - (void)rendererHandledGestureScrollEvent:(const blink::WebGestureEvent&)event
                                  consumed:(BOOL)consumed {
@@ -240,6 +265,43 @@ using SpellCheckerCompletionHandlerType = void (
 }
 
 - (void)dismissCorrectionIndicatorForView:(NSView*)view {
+}
+
+@end
+
+namespace {
+
+struct TouchBarCharacterPickerTestState {
+  int order_front_character_palette_count = 0;
+  int show_popover_count = 0;
+  NSTextInputContext* __weak fake_input_context = nil;
+};
+
+TouchBarCharacterPickerTestState* g_character_picker_test_state = nullptr;
+
+}  // namespace
+
+@interface TouchBarCharacterPickerTestDonor : NSObject
+@end
+
+@implementation TouchBarCharacterPickerTestDonor
+
+- (void)orderFrontCharacterPalette:(id)sender {
+  if (g_character_picker_test_state) {
+    ++g_character_picker_test_state->order_front_character_palette_count;
+  }
+}
+
+- (void)showPopover:(id)sender {
+  if (g_character_picker_test_state) {
+    ++g_character_picker_test_state->show_popover_count;
+  }
+}
+
++ (NSTextInputContext*)currentInputContext {
+  return g_character_picker_test_state
+             ? g_character_picker_test_state->fake_input_context
+             : nil;
 }
 
 @end
@@ -460,10 +522,11 @@ class MockRenderWidgetHostImpl : public RenderWidgetHostImpl {
                            base::SafeRef<SiteInstanceGroup> site_instance_group,
                            int32_t routing_id,
                            bool for_frame_widget,
-                           FrameTree* frame_tree = nullptr)
+                           FrameTree* frame_tree = nullptr,
+                           bool self_owned = false)
       : RenderWidgetHostImpl(
             frame_tree,
-            /*self_owned=*/false,
+            self_owned,
             DefaultFrameSinkId(*site_instance_group, routing_id),
             delegate,
             std::move(site_instance_group),
@@ -622,6 +685,15 @@ class RenderWidgetHostViewMacTest : public RenderViewHostImplTestHarness {
  protected:
   std::string selected_text() const {
     return base::UTF16ToUTF8(rwhv_mac_->GetTextSelection()->selected_text());
+  }
+
+  // Queries the active tooltip on `rwhv_cocoa_`. Relies on ToolTipBaseView
+  // being its own NSViewToolTipOwner (same pattern as NativeWidgetMacTest).
+  NSString* CurrentToolTip() const {
+    return [rwhv_cocoa_ view:rwhv_cocoa_
+            stringForToolTip:0
+                       point:NSZeroPoint
+                    userData:nullptr];
   }
 
   // Waits until at least one input event is sent to the renderer, and returns
@@ -844,7 +916,8 @@ TEST_F(RenderWidgetHostViewMacTest, MouseExitAfterMouseDownWithoutMouseUp) {
 TEST_F(RenderWidgetHostViewMacTest, NSTextInputClientConformance) {
   EXPECT_NSEQ(NSMakeRange(0, 0), rwhv_cocoa_.selectedRange);
 
-  rwhv_mac_->SelectionChanged(u"llo, world!", 2, gfx::Range(5, 10));
+  rwhv_mac_->SelectionChanged(u"llo, world!", 2, gfx::Range(5, 10),
+                              /*set_by_script=*/false);
   EXPECT_NSEQ(NSMakeRange(5, 5), rwhv_cocoa_.selectedRange);
 
   NSRange actualRange = NSMakeRange(1u, 2u);
@@ -1055,7 +1128,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest,
   gfx::Rect caret_rect(10, 11, 0, 10);
   gfx::Range caret_range(0, 0);
 
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -1075,7 +1149,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest,
   // Caret moved.
   caret_rect = gfx::Rect(20, 11, 0, 10);
   caret_range = gfx::Range(1, 1);
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -1090,7 +1165,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest,
 
   // Caret outside selection bounds.
   caret_range = gfx::Range(1, 2);
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(
       caret_rect, base::i18n::LEFT_TO_RIGHT, gfx::Rect(30, 11, 0, 10),
       base::i18n::LEFT_TO_RIGHT, gfx::Rect(), false);
@@ -1128,7 +1204,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest, UpdateCompositionNotSent) {
   gfx::Rect focus_rect(10, 11, 20, 10);
   gfx::Range caret_range(1, 2);
 
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     focus_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -1167,7 +1244,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest,
   gfx::Rect focus_rect(10, 11, 50, 10);
   gfx::Range caret_range(2, 5);
 
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     focus_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -1214,7 +1292,8 @@ TEST_P(RenderWidgetHostViewMacCachedFirstRectTest,
   gfx::Rect focus_rect(10, 11, 50, 10);
   gfx::Range caret_range(1, 2);
 
-  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range);
+  rwhv_mac_->SelectionChanged(kDummyString, kDummyOffset, caret_range,
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     focus_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -1564,6 +1643,193 @@ TEST_F(RenderWidgetHostViewMacTest, LostFocusAndGotFocusOnSetActive) {
   EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus()).Times(0);
   rwhv_mac_->SetActive(true);
   testing::Mock::VerifyAndClearExpectations(host_.get());
+}
+
+TEST_F(RenderWidgetHostViewMacTest, DestroyDuringGotFocusOnSetActive) {
+  EXPECT_CALL(*host_, Focus()).Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus());
+  [window_ makeFirstResponder:rwhv_mac_->GetInProcessNSView()];
+  testing::Mock::VerifyAndClearExpectations(host_.get());
+
+  EXPECT_CALL(*host_, Focus());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus()).WillOnce([&]() {
+    rwhv_mac_.ExtractAsDangling()->DestroyOrDefer();
+  });
+  rwhv_mac_->SetActive(true);
+}
+
+TEST_F(RenderWidgetHostViewMacTest, DestroyDuringLostFocusOnSetActive) {
+  EXPECT_CALL(*host_, Blur());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetLostFocus()).WillOnce([&]() {
+    rwhv_mac_.ExtractAsDangling()->DestroyOrDefer();
+  });
+  rwhv_mac_->SetActive(false);
+}
+
+TEST_F(RenderWidgetHostViewMacTest,
+       DestroyDuringGotFocusOnFirstResponderChanged) {
+  EXPECT_CALL(*host_, Focus());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus()).WillOnce([&]() {
+    rwhv_mac_.ExtractAsDangling()->DestroyOrDefer();
+  });
+  [window_ makeFirstResponder:rwhv_mac_->GetInProcessNSView()];
+}
+
+TEST_F(RenderWidgetHostViewMacTest, RequestShutdownDuringGotFocusOnSetActive) {
+  auto* self_owned_host = new MockRenderWidgetHostImpl(
+      &delegate_, site_instance_group_->GetSafeRef(),
+      process_host_->GetNextRoutingID(), /*for_frame_widget=*/true,
+      &contents()->GetPrimaryFrameTree(), /*self_owned=*/true);
+  self_owned_host->set_owner_delegate(&mock_owner_delegate_);
+  auto* view = new RenderWidgetHostViewMac(self_owned_host);
+  [window_.contentView addSubview:view->GetInProcessNSView()];
+
+  class DestructionObserver : public RenderWidgetHostObserver {
+   public:
+    DestructionObserver(RenderWidgetHost* host,
+                        base::RunLoop* run_loop,
+                        bool* destroyed)
+        : host_(host), run_loop_(run_loop), destroyed_(destroyed) {
+      host_->AddObserver(this);
+    }
+    ~DestructionObserver() override {
+      if (host_) {
+        host_->RemoveObserver(this);
+      }
+    }
+    void RenderWidgetHostDestroyed(RenderWidgetHost* widget_host) override {
+      host_->RemoveObserver(this);
+      host_ = nullptr;
+      *destroyed_ = true;
+      run_loop_->Quit();
+    }
+
+   private:
+    raw_ptr<RenderWidgetHost> host_;
+    raw_ptr<base::RunLoop> run_loop_;
+    raw_ptr<bool> destroyed_;
+  };
+
+  base::RunLoop run_loop;
+  bool destroyed = false;
+  DestructionObserver observer(self_owned_host, &run_loop, &destroyed);
+
+  EXPECT_CALL(*self_owned_host, Focus()).Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus());
+  [window_ makeFirstResponder:view->GetInProcessNSView()];
+  testing::Mock::VerifyAndClearExpectations(self_owned_host);
+
+  EXPECT_CALL(*self_owned_host, Focus());
+  EXPECT_CALL(mock_owner_delegate_, RenderWidgetGotFocus()).WillOnce([&]() {
+    view->RequestShutdown();
+  });
+  view->SetActive(true);
+  run_loop.Run();
+  EXPECT_TRUE(destroyed);
+}
+
+// Verify that resigning key window clears an active tooltip (whether or not the
+// view is first responder), that non-empty tooltips remain suppressed while
+// non-key, and that the bridge cache is reset so a subsequent update with the
+// same text works once the window becomes key again.
+TEST_F(RenderWidgetHostViewMacTest, TooltipClearedWhenWindowResignsKey) {
+  EXPECT_CALL(*host_, Focus()).Times(::testing::AnyNumber());
+  EXPECT_CALL(*host_, Blur()).Times(::testing::AnyNumber());
+
+  // Case 1: View is first responder when the window resigns key.
+  [window_ makeFirstResponder:rwhv_cocoa_];
+  rwhv_mac_->UpdateTooltip(u"Tooltip text");
+  EXPECT_NSEQ(@"Tooltip text", CurrentToolTip());
+
+  // AppKit flips -isKeyWindow to NO before notifying windowDidResignKey:.
+  window_.pretendIsKeyWindow = NO;
+  rwhv_mac_->OnWindowIsKeyChanged(false);
+  EXPECT_NSEQ(nil, CurrentToolTip());
+
+  // Non-empty tooltip updates must still be suppressed while non-key.
+  rwhv_mac_->UpdateTooltip(u"Background tooltip");
+  EXPECT_NSEQ(nil, CurrentToolTip());
+
+  // Becoming key again must allow a subsequent update with the same text to
+  // apply, verifying the bridge's cached tooltip text was cleared as well.
+  window_.pretendIsKeyWindow = YES;
+  rwhv_mac_->OnWindowIsKeyChanged(true);
+  rwhv_mac_->UpdateTooltip(u"Tooltip text");
+  EXPECT_NSEQ(@"Tooltip text", CurrentToolTip());
+
+  // Case 2: View is not first responder (e.g. focus is outside web contents)
+  // when the window resigns key.
+  [window_ makeFirstResponder:nil];
+  rwhv_mac_->UpdateTooltip(u"Hover tooltip");
+  EXPECT_NSEQ(@"Hover tooltip", CurrentToolTip());
+
+  window_.pretendIsKeyWindow = NO;
+  rwhv_mac_->OnWindowIsKeyChanged(false);
+  EXPECT_NSEQ(nil, CurrentToolTip());
+}
+
+// Verify that mouse-leave paths arriving after the window is no longer key
+// (both an ignored mouse move synthesized into kMouseLeave and a direct
+// NSEventTypeMouseExited) still clear an active tooltip.
+TEST_F(RenderWidgetHostViewMacTest,
+       TooltipClearedOnMouseLeaveAfterWindowResignsKey) {
+  // Path 1: MouseMoved on a non-key window is ignored by
+  // -shouldIgnoreMouseEvent: and forwarded as kMouseLeave.
+  rwhv_mac_->UpdateTooltip(u"Tooltip text");
+  EXPECT_NSEQ(@"Tooltip text", CurrentToolTip());
+
+  window_.pretendIsKeyWindow = NO;
+  [rwhv_cocoa_
+      mouseEvent:cocoa_test_event_utils::MouseEventAtPointInWindow(
+                     NSMakePoint(10, 10), NSEventTypeMouseMoved, window_, 0)];
+  EXPECT_NSEQ(nil, CurrentToolTip());
+
+  // Path 2: Direct NSEventTypeMouseExited on a non-key window.
+  window_.pretendIsKeyWindow = YES;
+  [rwhv_cocoa_
+      mouseEvent:cocoa_test_event_utils::MouseEventAtPointInWindow(
+                     NSMakePoint(10, 10), NSEventTypeMouseMoved, window_, 0)];
+  rwhv_mac_->UpdateTooltip(u"Hover tooltip");
+  EXPECT_NSEQ(@"Hover tooltip", CurrentToolTip());
+
+  window_.pretendIsKeyWindow = NO;
+  [rwhv_cocoa_ mouseEvent:cocoa_test_event_utils::ExitEvent(NSMakePoint(10, 10),
+                                                            window_)];
+  EXPECT_NSEQ(nil, CurrentToolTip());
+}
+
+// Verify that empty tooltip clear requests succeed even when the window is not
+// key (kWhenInKeyWindow) or the application is inactive (kWhenInActiveApp),
+// while non-empty updates remain suppressed.
+TEST_F(RenderWidgetHostViewMacTest,
+       TooltipClearedWhenNonKeyOrInactiveAppReceivesEmptyUpdate) {
+  // Default kWhenInKeyWindow policy.
+  rwhv_mac_->UpdateTooltip(u"Tooltip text");
+  EXPECT_NSEQ(@"Tooltip text", CurrentToolTip());
+
+  window_.pretendIsKeyWindow = NO;
+  rwhv_mac_->UpdateTooltip(std::u16string());
+  EXPECT_NSEQ(nil, CurrentToolTip());
+
+  // kWhenInActiveApp policy with an inactive app.
+  ASSERT_FALSE(NSApp.active);
+  MockRenderWidgetHostViewMacDelegate* view_delegate =
+      [[MockRenderWidgetHostViewMacDelegate alloc] init];
+  rwhv_mac_->SetDelegate(view_delegate);
+
+  window_.pretendIsKeyWindow = YES;
+  rwhv_mac_->UpdateTooltip(u"Active tooltip");
+  EXPECT_NSEQ(@"Active tooltip", CurrentToolTip());
+
+  view_delegate.acceptsTooltipEvents = AcceptTooltipEvents::kWhenInActiveApp;
+  rwhv_mac_->UpdateTooltip(u"Inactive app tooltip");
+  EXPECT_NSEQ(@"Active tooltip", CurrentToolTip());
+
+  rwhv_mac_->UpdateTooltip(std::u16string());
+  EXPECT_NSEQ(nil, CurrentToolTip());
+
+  rwhv_mac_->UpdateTooltip(u"Still inactive");
+  EXPECT_NSEQ(nil, CurrentToolTip());
 }
 
 TEST_F(RenderWidgetHostViewMacTest, LastWheelEventLatencyInfoExists) {
@@ -2192,17 +2458,17 @@ TEST_F(RenderWidgetHostViewMacTest, SelectedText) {
   gfx::Range range(6, 11);
 
   // Send a valid selection for the word 'World'.
-  rwhv_mac_->SelectionChanged(sample_text, 0U, range);
+  rwhv_mac_->SelectionChanged(sample_text, 0U, range, /*set_by_script=*/false);
   EXPECT_EQ("world", selected_text());
 
   // Make the range cover some of the text and extend more.
   range.set_end(100);
-  rwhv_mac_->SelectionChanged(sample_text, 0U, range);
+  rwhv_mac_->SelectionChanged(sample_text, 0U, range, /*set_by_script=*/false);
   EXPECT_EQ("world!", selected_text());
 
   // Finally, send an empty range. This should clear the selected text.
   range.set_start(100);
-  rwhv_mac_->SelectionChanged(sample_text, 0U, range);
+  rwhv_mac_->SelectionChanged(sample_text, 0U, range, /*set_by_script=*/false);
   EXPECT_EQ("", selected_text());
 }
 
@@ -2631,6 +2897,56 @@ TEST_F(InputMethodMacTest, SecureHasBeenAPasswordInput) {
   EXPECT_FALSE(ui::ScopedPasswordInputEnabler::IsPasswordInputEnabled());
 }
 
+TEST_F(InputMethodMacTest, MaskedPasswordSelectionNotExposedToCocoa) {
+  RenderWidgetHostViewCocoa* cocoa_view = tab_GetInProcessNSView();
+  NSArray* types = @[ NSPasteboardTypeString ];
+  auto write_to_pasteboard = [&]() {
+    NSPasteboard* pboard = [NSPasteboard pasteboardWithUniqueName];
+    return [cocoa_view writeSelectionToPasteboard:pboard types:types];
+  };
+
+  // Positive control: normal selection is exposed to Cocoa and Services.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT);
+  tab_view()->SelectionChanged(u"public", 0, gfx::Range(0, 6),
+                               /*set_by_script=*/false);
+  EXPECT_EQ(u"public", [cocoa_view selectedText]);
+  EXPECT_NSEQ(cocoa_view,
+              [cocoa_view validRequestorForSendType:NSPasteboardTypeString
+                                         returnType:nil]);
+  EXPECT_TRUE(write_to_pasteboard());
+
+  // Focused password field: range is preserved, text and Services are blocked.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_PASSWORD);
+  tab_view()->SelectionChanged(u"secret", 0, gfx::Range(0, 6),
+                               /*set_by_script=*/false);
+  EXPECT_TRUE([cocoa_view selectedText].empty());
+  EXPECT_NSEQ(NSMakeRange(0, 6), cocoa_view.selectedRange);
+  EXPECT_NSEQ(nil, [cocoa_view validRequestorForSendType:NSPasteboardTypeString
+                                              returnType:nil]);
+  EXPECT_FALSE(write_to_pasteboard());
+
+  // Blurred password field (TEXT_INPUT_TYPE_NONE): remains blocked.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_NONE);
+  EXPECT_TRUE([cocoa_view selectedText].empty());
+  EXPECT_NSEQ(nil, [cocoa_view validRequestorForSendType:NSPasteboardTypeString
+                                              returnType:nil]);
+  EXPECT_FALSE(write_to_pasteboard());
+
+  // Non-active OOPIF masked selection while tab_view() holds active_view_ with
+  // TEXT_INPUT_TYPE_TEXT (so cocoa_view is not password-like).
+  SetTextInputType(child_view_, ui::TEXT_INPUT_TYPE_PASSWORD);
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT);
+  delegate_.set_focused_widget(child_widget_.get());
+  child_view_->SelectionChanged(u"secret", 0, gfx::Range(0, 6),
+                                /*set_by_script=*/false);
+  EXPECT_EQ(ui::TEXT_INPUT_TYPE_TEXT, cocoa_view.textInputType);
+  EXPECT_TRUE([cocoa_view selectedText].empty());
+  EXPECT_NSEQ(NSMakeRange(0, 6), cocoa_view.selectedRange);
+  EXPECT_NSEQ(nil, [cocoa_view validRequestorForSendType:NSPasteboardTypeString
+                                              returnType:nil]);
+  EXPECT_FALSE(write_to_pasteboard());
+}
+
 // This test creates a test view to mimic a child frame's view and verifies that
 // calling ImeCancelComposition on either the child view or the tab's view will
 // always lead to a call to cancelComposition on the cocoa view.
@@ -2751,6 +3067,125 @@ TEST_F(InputMethodMacTest, TouchBarTextSuggestionsPresence) {
   EXPECT_NSNE(nil, candidate_list_item());
 }
 
+TEST_F(InputMethodMacTest, TouchBarCharacterPickerExcludedForRevealedPassword) {
+  auto has_character_picker = [&]() {
+    return [tab_GetInProcessNSView().touchBar.defaultItemIdentifiers
+        containsObject:NSTouchBarItemIdentifierCharacterPicker];
+  };
+
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT);
+  EXPECT_TRUE(has_character_picker());
+
+  // Password field excludes the character picker.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_PASSWORD);
+  EXPECT_FALSE(has_character_picker());
+
+  // Revealed password field (TEXT + HAS_BEEN_PASSWORD) also excludes it even
+  // when transitioning directly from PASSWORD.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT,
+                   ui::TEXT_INPUT_FLAG_HAS_BEEN_PASSWORD);
+  EXPECT_FALSE(has_character_picker());
+
+  // Returning to a normal text field restores it.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT);
+  EXPECT_TRUE(has_character_picker());
+
+  // Switching from normal text to a revealed password field keeps the same
+  // TextInputType; setTextInputFlags: must still invalidate the Touch Bar.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT,
+                   ui::TEXT_INPUT_FLAG_HAS_BEEN_PASSWORD);
+  EXPECT_FALSE(has_character_picker());
+}
+
+TEST_F(InputMethodMacTest, TouchBarCharacterPickerShowPopoverGuard) {
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_TEXT);
+
+  // Retain the Touch Bar and item to mirror AppKit hosting it while an
+  // in-flight tap is delivered during teardown.
+  NSTouchBar* touch_bar = tab_GetInProcessNSView().touchBar;
+  ASSERT_NE(touch_bar, nil);
+  NSPopoverTouchBarItem* item = base::apple::ObjCCast<NSPopoverTouchBarItem>(
+      [touch_bar itemForIdentifier:NSTouchBarItemIdentifierCharacterPicker]);
+  ASSERT_NE(item, nil);
+  NSControl* button =
+      base::apple::ObjCCast<NSControl>(item.collapsedRepresentation);
+  ASSERT_NE(button, nil);
+
+  TouchBarCharacterPickerTestState state;
+  base::AutoReset<TouchBarCharacterPickerTestState*> reset_state(
+      &g_character_picker_test_state, &state);
+
+  NSTextView* text_view =
+      [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 100, 30)];
+  NSTextInputContext* input_context =
+      [[NSTextInputContext alloc] initWithClient:text_view];
+  ASSERT_NE(input_context, nil);
+  base::ScopedClosureRunner deactivate_on_exit(base::BindOnce(^{
+    [input_context deactivate];
+  }));
+
+  base::apple::ScopedObjCClassSwizzler palette_swizzler(
+      [NSApplication class], [TouchBarCharacterPickerTestDonor class],
+      @selector(orderFrontCharacterPalette:));
+
+  // 1. No active TSM document or NSTextInputContext. Leaving -showPopover:
+  //    unswizzled ensures HIToolbox would crash if the guard were absent.
+  [window_ makeFirstResponder:nil];
+  [[NSApp keyWindow] makeFirstResponder:nil];
+  [[NSTextInputContext currentInputContext] deactivate];
+  [input_context activate];
+  [input_context deactivate];
+  ASSERT_EQ([NSTextInputContext currentInputContext], nil);
+  ASSERT_EQ(TSMGetActiveDocument(), nullptr);
+
+  [button performClick:nil];
+  EXPECT_EQ(state.order_front_character_palette_count, 1);
+
+  // 2. In-flight tap arriving after blur / invalidateTouchBar is still guarded.
+  SetTextInputType(tab_view(), ui::TEXT_INPUT_TYPE_NONE);
+  [button performClick:nil];
+  EXPECT_EQ(state.order_front_character_palette_count, 2);
+
+  // 3. No active TSM document with a non-nil NSTextInputContext still
+  //    redirects without crashing HIToolbox.
+  ASSERT_EQ(TSMGetActiveDocument(), nullptr);
+  {
+    state.fake_input_context = input_context;
+    base::apple::ScopedObjCClassSwizzler input_context_swizzler(
+        [NSTextInputContext class], [TouchBarCharacterPickerTestDonor class],
+        @selector(currentInputContext));
+
+    [button performClick:nil];
+    state.fake_input_context = nil;
+  }
+  EXPECT_EQ(state.order_front_character_palette_count, 3);
+
+  // 4. Active TSM document with a nil NSTextInputContext still redirects.
+  [input_context activate];
+  ASSERT_NE(TSMGetActiveDocument(), nullptr);
+  {
+    base::apple::ScopedObjCClassSwizzler input_context_swizzler(
+        [NSTextInputContext class], [TouchBarCharacterPickerTestDonor class],
+        @selector(currentInputContext));
+    base::apple::ScopedObjCClassSwizzler show_popover_swizzler(
+        [item class], [TouchBarCharacterPickerTestDonor class],
+        @selector(showPopover:));
+
+    [button performClick:nil];
+    EXPECT_EQ(state.show_popover_count, 0);
+    EXPECT_EQ(state.order_front_character_palette_count, 4);
+
+    // 5. Both active TSM document and NSTextInputContext preserve normal
+    //    inline Touch Bar emoji popover dispatch.
+    state.fake_input_context = input_context;
+    [button performClick:nil];
+    state.fake_input_context = nil;
+  }
+
+  EXPECT_EQ(state.show_popover_count, 1);
+  EXPECT_EQ(state.order_front_character_palette_count, 4);
+}
+
 TEST_F(InputMethodMacTest, TouchBarTextSuggestionsReplacement) {
   base::test::ScopedFeatureList feature_list;
   FakeSpellChecker* spellChecker = [[FakeSpellChecker alloc] init];
@@ -2768,7 +3203,8 @@ TEST_F(InputMethodMacTest, TouchBarTextSuggestionsReplacement) {
   const std::u16string kOriginalString = u"abcxxxghi";
 
   // Change the selection once; requests completions from the spell checker.
-  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(3, 3));
+  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(3, 3),
+                               /*set_by_script=*/false);
 
   NSInteger firstSequenceNumber = spellChecker.lastAssignedSequenceNumber;
   SpellCheckerCompletionHandlerType firstCompletionHandler =
@@ -2778,7 +3214,8 @@ TEST_F(InputMethodMacTest, TouchBarTextSuggestionsReplacement) {
   EXPECT_EQ(0U, candidate_list_item().candidates.count);
 
   // Instead of replying right away, change the selection again!
-  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(5, 5));
+  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(5, 5),
+                               /*set_by_script=*/false);
 
   NSInteger secondSequenceNumber = spellChecker.lastAssignedSequenceNumber;
   SpellCheckerCompletionHandlerType secondCompletionHandler =
@@ -2824,7 +3261,8 @@ TEST_F(InputMethodMacTest, TouchBarTextSuggestionsNotRequestedForPasswords) {
   const std::u16string kOriginalString = u"abcxxxghi";
 
   // Change the selection once; completions should *not* be requested.
-  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(3, 3));
+  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range(3, 3),
+                               /*set_by_script=*/false);
 
   EXPECT_EQ(0U, spellChecker.lastAssignedSequenceNumber);
 }
@@ -2851,7 +3289,8 @@ TEST_F(InputMethodMacTest, TouchBarTextSuggestionsInvalidSelection) {
 
   const std::u16string kOriginalString = u"abcxxxghi";
 
-  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range::InvalidRange());
+  tab_view()->SelectionChanged(kOriginalString, 3, gfx::Range::InvalidRange(),
+                               /*set_by_script=*/false);
 
   NSInteger secondSequenceNumber = spellChecker.lastAssignedSequenceNumber;
   // If the selection changed to a bogus value, expect the machinery to have
@@ -3089,7 +3528,8 @@ TEST_F(RenderWidgetHostViewMacTest, GetFirstRectForRangeAsksRenderer) {
 
   // With the caret after "omw", the cached bounds for "omw" are the caret's.
   const gfx::Rect caret_rect(40, 10, 1, 20);
-  rwhv_mac_->SelectionChanged(u"omw", 0, gfx::Range(3, 3));
+  rwhv_mac_->SelectionChanged(u"omw", 0, gfx::Range(3, 3),
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -3126,7 +3566,8 @@ TEST_F(RenderWidgetHostViewMacTest, GetFirstRectForRangeFallsBackToCachedRect) {
   rwhv_mac_->SetBounds(gfx::Rect(0, 0, 800, 600));
 
   const gfx::Rect caret_rect(40, 10, 1, 20);
-  rwhv_mac_->SelectionChanged(u"omw", 0, gfx::Range(3, 3));
+  rwhv_mac_->SelectionChanged(u"omw", 0, gfx::Range(3, 3),
+                              /*set_by_script=*/false);
   rwhv_mac_->SelectionBoundsChanged(caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     caret_rect, base::i18n::LEFT_TO_RIGHT,
                                     gfx::Rect(), false);
@@ -3167,6 +3608,631 @@ TEST_F(RenderWidgetHostViewMacTest, GetFirstRectForRangeClamped) {
 
   // Restore default delegate.
   TextInputClientMac::GetInstance()->SetAsyncRequestDelegateForTesting(nullptr);
+}
+
+TEST_F(RenderWidgetHostViewMacTest, DisplayPopupMenuCancelsPendingMenuOnHide) {
+  int menu_run_count = 0;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner1;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner2;
+  base::test::TestFuture<std::optional<uint32_t>> menu1_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu2_future;
+
+  base::ScopedClosureRunner unregister_callback(base::BindOnce(
+      [](NSView* view) {
+        [WebMenuRunner unregisterForTestingMenuRunCallbackForView:view];
+      },
+      rwhv_cocoa_));
+  [WebMenuRunner
+      registerForTestingMenuRunCallback:
+          base::BindLambdaForTesting([&](NSView* view, NSRect bounds,
+                                         int index) {
+            ++menu_run_count;
+            if (menu_run_count == 1) {
+              // Queue a second popup menu while the first is running, then hide
+              // it before the first menu finishes.
+              rwhv_mac_->GetNSView()->DisplayPopupMenu(
+                  remote_cocoa::mojom::PopupMenu::New(
+                      std::vector<blink::mojom::MenuItemPtr>(),
+                      gfx::Rect(0, 0, 10, 10), 12.0, /*right_aligned=*/false,
+                      /*selected_item=*/0,
+                      runner2.BindNewPipeAndPassReceiver()),
+                  menu2_future.GetCallback());
+              runner2->Hide();
+            }
+          })
+                                forView:rwhv_cocoa_];
+
+  rwhv_mac_->GetNSView()->DisplayPopupMenu(
+      remote_cocoa::mojom::PopupMenu::New(
+          std::vector<blink::mojom::MenuItemPtr>(), gfx::Rect(0, 0, 10, 10),
+          12.0, /*right_aligned=*/false, /*selected_item=*/0,
+          runner1.BindNewPipeAndPassReceiver()),
+      menu1_future.GetCallback());
+
+  EXPECT_EQ(menu1_future.Get(), std::nullopt);
+  EXPECT_EQ(menu2_future.Get(), std::nullopt);
+
+  // Flush the posted DisplayPendingPopupMenu task to ensure menu 2 never runs.
+  base::RunLoop barrier;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, barrier.QuitClosure());
+  barrier.Run();
+
+  EXPECT_EQ(menu_run_count, 1);
+}
+
+TEST_F(RenderWidgetHostViewMacTest,
+       DisplayPopupMenuCancelsPendingMenuOnDisconnect) {
+  int menu_run_count = 0;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner1;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner2;
+  base::test::TestFuture<std::optional<uint32_t>> menu1_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu2_future;
+
+  base::ScopedClosureRunner unregister_callback(base::BindOnce(
+      [](NSView* view) {
+        [WebMenuRunner unregisterForTestingMenuRunCallbackForView:view];
+      },
+      rwhv_cocoa_));
+  [WebMenuRunner
+      registerForTestingMenuRunCallback:
+          base::BindLambdaForTesting([&](NSView* view, NSRect bounds,
+                                         int index) {
+            ++menu_run_count;
+            if (menu_run_count == 1) {
+              // Queue a second popup menu while the first is running, then
+              // disconnect its PopupMenuRunner remote before the first ends.
+              rwhv_mac_->GetNSView()->DisplayPopupMenu(
+                  remote_cocoa::mojom::PopupMenu::New(
+                      std::vector<blink::mojom::MenuItemPtr>(),
+                      gfx::Rect(0, 0, 10, 10), 12.0, /*right_aligned=*/false,
+                      /*selected_item=*/0,
+                      runner2.BindNewPipeAndPassReceiver()),
+                  menu2_future.GetCallback());
+              runner2.reset();
+            }
+          })
+                                forView:rwhv_cocoa_];
+
+  rwhv_mac_->GetNSView()->DisplayPopupMenu(
+      remote_cocoa::mojom::PopupMenu::New(
+          std::vector<blink::mojom::MenuItemPtr>(), gfx::Rect(0, 0, 10, 10),
+          12.0, /*right_aligned=*/false, /*selected_item=*/0,
+          runner1.BindNewPipeAndPassReceiver()),
+      menu1_future.GetCallback());
+
+  EXPECT_EQ(menu1_future.Get(), std::nullopt);
+  EXPECT_EQ(menu2_future.Get(), std::nullopt);
+
+  base::RunLoop barrier;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, barrier.QuitClosure());
+  barrier.Run();
+
+  EXPECT_EQ(menu_run_count, 1);
+}
+
+TEST_F(RenderWidgetHostViewMacTest,
+       DisplayPopupMenuDisplaysUncancelledPendingMenu) {
+  int menu_run_count = 0;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner1;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner2;
+  base::test::TestFuture<std::optional<uint32_t>> menu1_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu2_future;
+
+  base::ScopedClosureRunner unregister_callback(base::BindOnce(
+      [](NSView* view) {
+        [WebMenuRunner unregisterForTestingMenuRunCallbackForView:view];
+      },
+      rwhv_cocoa_));
+  [WebMenuRunner
+      registerForTestingMenuRunCallback:
+          base::BindLambdaForTesting([&](NSView* view, NSRect bounds,
+                                         int index) {
+            ++menu_run_count;
+            if (menu_run_count == 1) {
+              rwhv_mac_->GetNSView()->DisplayPopupMenu(
+                  remote_cocoa::mojom::PopupMenu::New(
+                      std::vector<blink::mojom::MenuItemPtr>(),
+                      gfx::Rect(0, 0, 10, 10), 12.0, /*right_aligned=*/false,
+                      /*selected_item=*/0,
+                      runner2.BindNewPipeAndPassReceiver()),
+                  menu2_future.GetCallback());
+            }
+          })
+                                forView:rwhv_cocoa_];
+
+  rwhv_mac_->GetNSView()->DisplayPopupMenu(
+      remote_cocoa::mojom::PopupMenu::New(
+          std::vector<blink::mojom::MenuItemPtr>(), gfx::Rect(0, 0, 10, 10),
+          12.0, /*right_aligned=*/false, /*selected_item=*/0,
+          runner1.BindNewPipeAndPassReceiver()),
+      menu1_future.GetCallback());
+
+  EXPECT_EQ(menu1_future.Get(), std::nullopt);
+  EXPECT_EQ(menu2_future.Get(), std::nullopt);
+  EXPECT_EQ(menu_run_count, 2);
+}
+
+TEST_F(RenderWidgetHostViewMacTest,
+       DisplayPopupMenuStalePendingTaskDoesNotDisplayHiddenLaterMenu) {
+  int menu_run_count = 0;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner1;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner2;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner3;
+  mojo::Remote<remote_cocoa::mojom::PopupMenuRunner> runner4;
+  base::test::TestFuture<std::optional<uint32_t>> menu1_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu2_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu3_future;
+  base::test::TestFuture<std::optional<uint32_t>> menu4_future;
+
+  base::ScopedClosureRunner unregister_callback(base::BindOnce(
+      [](NSView* view) {
+        [WebMenuRunner unregisterForTestingMenuRunCallbackForView:view];
+      },
+      rwhv_cocoa_));
+  [WebMenuRunner
+      registerForTestingMenuRunCallback:
+          base::BindLambdaForTesting([&](NSView* view, NSRect bounds,
+                                         int index) {
+            ++menu_run_count;
+            if (menu_run_count == 1) {
+              // Queue menu 2 so exiting menu 1 posts DisplayPendingPopupMenu
+              // for menu 2 (task A).
+              rwhv_mac_->GetNSView()->DisplayPopupMenu(
+                  remote_cocoa::mojom::PopupMenu::New(
+                      std::vector<blink::mojom::MenuItemPtr>(),
+                      gfx::Rect(0, 0, 10, 10), 12.0, /*right_aligned=*/false,
+                      /*selected_item=*/0,
+                      runner2.BindNewPipeAndPassReceiver()),
+                  menu2_future.GetCallback());
+            } else if (menu_run_count == 2) {
+              // While menu 3 is running (ahead of task A), queue menu 4 and
+              // hide it so its Hide() sits behind task A in the task queue.
+              rwhv_mac_->GetNSView()->DisplayPopupMenu(
+                  remote_cocoa::mojom::PopupMenu::New(
+                      std::vector<blink::mojom::MenuItemPtr>(),
+                      gfx::Rect(0, 0, 10, 10), 12.0, /*right_aligned=*/false,
+                      /*selected_item=*/0,
+                      runner4.BindNewPipeAndPassReceiver()),
+                  menu4_future.GetCallback());
+              runner4->Hide();
+            }
+          })
+                                forView:rwhv_cocoa_];
+
+  // Step 1: Run menu 1, which queues menu 2 and posts task A on exit.
+  rwhv_mac_->GetNSView()->DisplayPopupMenu(
+      remote_cocoa::mojom::PopupMenu::New(
+          std::vector<blink::mojom::MenuItemPtr>(), gfx::Rect(0, 0, 10, 10),
+          12.0, /*right_aligned=*/false, /*selected_item=*/0,
+          runner1.BindNewPipeAndPassReceiver()),
+      menu1_future.GetCallback());
+
+  // Step 2: Before task A runs, synchronously start menu 3 (superseding menu 2)
+  // which queues menu 4 and hides it.
+  rwhv_mac_->GetNSView()->DisplayPopupMenu(
+      remote_cocoa::mojom::PopupMenu::New(
+          std::vector<blink::mojom::MenuItemPtr>(), gfx::Rect(0, 0, 10, 10),
+          12.0, /*right_aligned=*/false, /*selected_item=*/0,
+          runner3.BindNewPipeAndPassReceiver()),
+      menu3_future.GetCallback());
+
+  EXPECT_EQ(menu1_future.Get(), std::nullopt);
+  EXPECT_EQ(menu2_future.Get(), std::nullopt);
+  EXPECT_EQ(menu3_future.Get(), std::nullopt);
+  EXPECT_EQ(menu4_future.Get(), std::nullopt);
+
+  // Flush task A, menu 4's Hide(), and menu 4's posted DisplayPendingPopupMenu.
+  base::RunLoop barrier;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, barrier.QuitClosure());
+  barrier.Run();
+
+  // Only menu 1 and menu 3 should have run; stale task A must not run menu 4.
+  EXPECT_EQ(menu_run_count, 2);
+}
+
+class RenderWidgetHostViewMacFrameEvictionTest
+    : public RenderWidgetHostViewMacTest {
+ public:
+  RenderWidgetHostViewMacFrameEvictionTest()
+      : RenderWidgetHostViewMacFrameEvictionTest(
+            {::features::kHideDelegatedFrameHostMac,
+             kBrowserCompositorMacRespectHiddenState},
+            {}) {}
+
+  RenderWidgetHostViewMacFrameEvictionTest(
+      const std::vector<base::test::FeatureRef>& enabled_features,
+      const std::vector<base::test::FeatureRef>& disabled_features) {
+    feature_list_.InitWithFeatures(enabled_features, disabled_features);
+  }
+
+  void SetUp() override {
+    RenderWidgetHostViewMacTest::SetUp();
+
+    compositor_ = std::make_unique<ui::RecyclableCompositorMac>(
+        ImageTransportFactory::GetInstance()->GetContextFactory());
+    root_layer_ = std::make_unique<ui::LayerSolidColor>();
+    parent_layer_ = std::make_unique<ui::LayerSolidColor>();
+    compositor_->compositor()->SetRootLayer(root_layer_.get());
+    root_layer_->Add(parent_layer_.get());
+
+    rwhv_mac_->SetParentUiLayer(parent_layer_.get());
+    rwhv_mac_->SetBounds(gfx::Rect(0, 0, 400, 300));
+    ASSERT_TRUE(rwhv_mac_->HasSavedCompositorFrame());
+  }
+
+  void TearDown() override {
+    if (rwhv_mac_) {
+      rwhv_mac_->SetParentUiLayer(nullptr);
+    }
+    parent_layer_.reset();
+    root_layer_.reset();
+    compositor_.reset();
+    RenderWidgetHostViewMacTest::TearDown();
+  }
+
+ protected:
+  base::flat_set<viz::SurfaceRange> GetPendingSurfaceRanges() const {
+    return compositor_->compositor()
+        ->host_for_testing()
+        ->pending_commit_state()
+        ->SurfaceRanges();
+  }
+
+  void PurgeUnlockedFrames() {
+    // `mock_owner_delegate_` is a StubRenderWidgetHostOwnerDelegate, not a
+    // RenderViewHostImpl, so clear it while FrameEvictionManager queries
+    // RenderWidgetHostImpl::CollectSurfaceIdsForEviction().
+    host_->set_owner_delegate(nullptr);
+    viz::FrameEvictionManager::GetInstance()->PurgeAllUnlockedFrames();
+    host_->set_owner_delegate(&mock_owner_delegate_);
+  }
+
+  base::test::ScopedFeatureList feature_list_;
+  std::unique_ptr<ui::RecyclableCompositorMac> compositor_;
+  std::unique_ptr<ui::LayerSolidColor> root_layer_;
+  std::unique_ptr<ui::LayerSolidColor> parent_layer_;
+};
+
+TEST_F(RenderWidgetHostViewMacFrameEvictionTest,
+       HiddenViewStaysUnlockedOnParentLayerReattach) {
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+  const size_t locked_before =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_before =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+  ASSERT_GE(locked_before, 1u);
+
+  rwhv_mac_->Hide();
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+
+  // Detaching and reattaching the parent layer (as happens to hidden BFCache
+  // views on tab switch away and back) must not re-lock the frame.
+  rwhv_mac_->SetParentUiLayer(nullptr);
+  rwhv_mac_->SetParentUiLayer(parent_layer_.get());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+
+  rwhv_mac_->ShowWithVisibility(PageVisibilityState::kVisible);
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(), locked_before);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before);
+}
+
+TEST_F(RenderWidgetHostViewMacFrameEvictionTest,
+       EvictedHiddenViewNotResurrectedOnParentLayerReattach) {
+  auto* dfh = rwhv_mac_->BrowserCompositor()->GetDelegatedFrameHost();
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+
+  rwhv_mac_->Hide();
+  rwhv_mac_->SetParentUiLayer(nullptr);
+  PurgeUnlockedFrames();
+  ASSERT_FALSE(rwhv_mac_->HasSavedCompositorFrame());
+  ASSERT_FALSE(dfh->HasPrimarySurface());
+
+  const size_t locked_after_evict =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_after_evict =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+
+  rwhv_mac_->SetParentUiLayer(parent_layer_.get());
+  EXPECT_FALSE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_FALSE(dfh->HasPrimarySurface());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_after_evict);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_after_evict);
+
+  // Showing the view re-embeds and locks a new frame.
+  rwhv_mac_->ShowWithVisibility(PageVisibilityState::kVisible);
+  EXPECT_TRUE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_TRUE(dfh->HasPrimarySurface());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_after_evict + 1);
+}
+
+TEST_F(RenderWidgetHostViewMacFrameEvictionTest,
+       ResizeWhileHiddenDoesNotResurrectEvictedFrame) {
+  auto* dfh = rwhv_mac_->BrowserCompositor()->GetDelegatedFrameHost();
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+
+  rwhv_mac_->Hide();
+  PurgeUnlockedFrames();
+  ASSERT_FALSE(rwhv_mac_->HasSavedCompositorFrame());
+  ASSERT_FALSE(dfh->HasPrimarySurface());
+
+  const size_t locked_after_evict =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_after_evict =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+
+  rwhv_mac_->SetBounds(gfx::Rect(0, 0, 500, 400));
+  ASSERT_EQ(rwhv_mac_->BrowserCompositor()->GetRendererSize(),
+            gfx::Size(500, 400));
+  EXPECT_FALSE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_FALSE(dfh->HasPrimarySurface());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_after_evict);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_after_evict);
+
+  // Showing the view after a hidden resize re-embeds at the new size.
+  rwhv_mac_->ShowWithVisibility(PageVisibilityState::kVisible);
+  EXPECT_TRUE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_TRUE(dfh->HasPrimarySurface());
+  EXPECT_EQ(rwhv_mac_->BrowserCompositor()->GetRendererSize(),
+            gfx::Size(500, 400));
+}
+
+TEST_F(RenderWidgetHostViewMacFrameEvictionTest,
+       ResizeWhileHiddenAdvancesFallbackAndStaysUnlocked) {
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+  auto* layer = rwhv_mac_->BrowserCompositor()->GetDelegatedFrameHostLayer();
+  const size_t locked_before =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_before =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+  ASSERT_GE(locked_before, 1u);
+
+  rwhv_mac_->Hide();
+  const viz::LocalSurfaceId lsi_before =
+      rwhv_mac_->BrowserCompositor()->GetRendererLocalSurfaceId();
+
+  // Resizing an un-evicted hidden view takes EmbedSurface()'s hidden-resize
+  // branch: advancing oldest_acceptable_fallback while keeping it unlocked.
+  rwhv_mac_->SetBounds(gfx::Rect(0, 0, 500, 400));
+  ASSERT_EQ(rwhv_mac_->BrowserCompositor()->GetRendererSize(),
+            gfx::Size(500, 400));
+  const viz::SurfaceId* fallback = layer->GetOldestAcceptableFallback();
+  ASSERT_TRUE(fallback);
+  EXPECT_TRUE(fallback->local_surface_id().IsNewerThan(lsi_before));
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+}
+
+TEST_F(RenderWidgetHostViewMacFrameEvictionTest,
+       OccludedThenHiddenStaysUnlockedOnReattach) {
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+  const size_t locked_before =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_before =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+  ASSERT_GE(locked_before, 1u);
+
+  // Occlusion keeps the frame locked.
+  rwhv_mac_->WasOccluded();
+  EXPECT_TRUE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(), locked_before);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before);
+
+  // Hiding an already-occluded view unlocks it, and reattaching keeps it
+  // unlocked.
+  rwhv_mac_->Hide();
+  rwhv_mac_->SetParentUiLayer(nullptr);
+  rwhv_mac_->SetParentUiLayer(parent_layer_.get());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+}
+
+class RenderWidgetHostViewMacBFCacheTest
+    : public RenderWidgetHostViewMacFrameEvictionTest {
+ public:
+  RenderWidgetHostViewMacBFCacheTest()
+      : RenderWidgetHostViewMacFrameEvictionTest(
+            {::features::kHideDelegatedFrameHostMac,
+             kBrowserCompositorMacRespectHiddenState,
+             ::features::kClearSurfaceOnEnterBackForwardCache},
+            {}) {}
+};
+
+TEST_F(RenderWidgetHostViewMacBFCacheTest,
+       BFCacheViewRemainsClearedAcrossTabSwitchAndResize) {
+  auto* dfh = rwhv_mac_->BrowserCompositor()->GetDelegatedFrameHost();
+  auto* eviction_manager = viz::FrameEvictionManager::GetInstance();
+  const viz::SurfaceId id_before_cached = dfh->GetCurrentSurfaceId();
+  const size_t locked_before =
+      eviction_manager->GetLockedFramesCountForTesting();
+  const size_t unlocked_before =
+      eviction_manager->GetUnlockedFramesCountForTesting();
+  ASSERT_TRUE(id_before_cached.is_valid());
+  ASSERT_GE(locked_before, 1u);
+  ASSERT_FALSE(GetPendingSurfaceRanges().empty());
+
+  rwhv_mac_->OnOldViewDidNavigatePreCommit();
+  rwhv_mac_->Hide();
+  rwhv_mac_->DidEnterBackForwardCache();
+  EXPECT_FALSE(dfh->HasPrimarySurface());
+  EXPECT_TRUE(GetPendingSurfaceRanges().empty());
+  EXPECT_TRUE(rwhv_mac_->HasSavedCompositorFrame());
+  EXPECT_EQ(dfh->GetCurrentSurfaceId(), id_before_cached);
+  EXPECT_EQ(dfh->GetBFCacheFallbackSurfaceIdForTesting(), id_before_cached);
+
+  // Tab switch away and back (detaching/reattaching parent_ui_layer_) and
+  // resizing while in BFCache must keep the primary surface cleared and the
+  // frame unlocked.
+  rwhv_mac_->SetParentUiLayer(nullptr);
+  rwhv_mac_->SetParentUiLayer(parent_layer_.get());
+  EXPECT_FALSE(dfh->HasPrimarySurface());
+  EXPECT_TRUE(GetPendingSurfaceRanges().empty());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+
+  rwhv_mac_->SetBounds(gfx::Rect(0, 0, 500, 400));
+  EXPECT_FALSE(dfh->HasPrimarySurface());
+  EXPECT_TRUE(GetPendingSurfaceRanges().empty());
+  EXPECT_FALSE(dfh->GetBFCacheFallbackSurfaceIdForTesting().is_valid());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(),
+            locked_before - 1);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before + 1);
+
+  // Showing the view re-embeds and re-locks the frame.
+  rwhv_mac_->ShowWithVisibility(PageVisibilityState::kVisible);
+  EXPECT_TRUE(dfh->HasPrimarySurface());
+  EXPECT_FALSE(GetPendingSurfaceRanges().empty());
+  EXPECT_EQ(eviction_manager->GetLockedFramesCountForTesting(), locked_before);
+  EXPECT_EQ(eviction_manager->GetUnlockedFramesCountForTesting(),
+            unlocked_before);
+}
+
+class RenderWidgetHostViewMacBFCacheWithoutRespectHiddenStateTest
+    : public RenderWidgetHostViewMacFrameEvictionTest {
+ public:
+  RenderWidgetHostViewMacBFCacheWithoutRespectHiddenStateTest()
+      : RenderWidgetHostViewMacFrameEvictionTest(
+            {::features::kHideDelegatedFrameHostMac,
+             ::features::kClearSurfaceOnEnterBackForwardCache},
+            {kBrowserCompositorMacRespectHiddenState}) {}
+};
+
+TEST_F(RenderWidgetHostViewMacBFCacheWithoutRespectHiddenStateTest,
+       BFCacheEntryNoOpsWithoutRespectHiddenState) {
+  auto* dfh = rwhv_mac_->BrowserCompositor()->GetDelegatedFrameHost();
+  ASSERT_TRUE(dfh->HasPrimarySurface());
+
+  // Without kBrowserCompositorMacRespectHiddenState, an attached view still
+  // reports DelegatedFrameHostIsVisible() == true, so DidEnterBackForwardCache
+  // must leave the primary surface intact rather than entering a mixed state.
+  rwhv_mac_->OnOldViewDidNavigatePreCommit();
+  rwhv_mac_->Hide();
+  rwhv_mac_->DidEnterBackForwardCache();
+
+  EXPECT_TRUE(dfh->HasPrimarySurface());
+  EXPECT_FALSE(GetPendingSurfaceRanges().empty());
+}
+
+class RenderWidgetHostViewMacDragPressTest
+    : public RenderWidgetHostViewMacTest {
+ public:
+  void SetUp() override {
+    RenderWidgetHostViewMacTest::SetUp();
+    [window_ orderBack:nil];
+    other_view_ = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+    [window_.contentView addSubview:other_view_];
+    ui::SetPressedMouseButtonsForTesting(/*buttons=*/1u << 0);
+    ui::SetMouseEventCountersForTesting(std::pair{1u, 1u});
+    ui::ClearLeftMousePressForDrag();
+  }
+
+  void TearDown() override {
+    ui::SetMouseEventCountersForTesting(/*counters=*/std::nullopt);
+    ui::SetPressedMouseButtonsForTesting(/*buttons=*/std::nullopt);
+    ui::ClearLeftMousePressForDrag();
+    [other_view_ removeFromSuperview];
+    [window_ close];
+    RenderWidgetHostViewMacTest::TearDown();
+  }
+
+ protected:
+  NSPoint CenterPoint() const {
+    const NSRect bounds = window_.contentView.bounds;
+    return NSMakePoint(NSMidX(bounds), NSMidY(bounds));
+  }
+
+  void PressLeftMouseAt(NSPoint point) {
+    [rwhv_cocoa_ mouseDown:cocoa_test_event_utils::LeftMouseDownAtPointInWindow(
+                               point, window_)];
+  }
+
+  NSView* __strong other_view_;
+};
+
+TEST_F(RenderWidgetHostViewMacDragPressTest, ArmsOnDownAndClearsOnUp) {
+  PressLeftMouseAt(CenterPoint());
+  EXPECT_TRUE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+
+  PressLeftMouseAt(CenterPoint());
+  [rwhv_cocoa_ mouseEvent:cocoa_test_event_utils::MouseEventAtPointInWindow(
+                              CenterPoint(), NSEventTypeLeftMouseUp, window_,
+                              /*clickCount=*/1)];
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+}
+
+TEST_F(RenderWidgetHostViewMacDragPressTest, ClearsOnMouseMoved) {
+  PressLeftMouseAt(CenterPoint());
+  [rwhv_cocoa_ mouseMoved:cocoa_test_event_utils::MouseEventAtPointInWindow(
+                              CenterPoint(), NSEventTypeMouseMoved, window_,
+                              /*clickCount=*/0)];
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+}
+
+TEST_F(RenderWidgetHostViewMacDragPressTest, ClearedOnHostDisconnected) {
+  PressLeftMouseAt(CenterPoint());
+  rwhv_mac_.ExtractAsDangling()->DestroyOrDefer();
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+
+  PressLeftMouseAt(CenterPoint());
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+}
+
+TEST_F(RenderWidgetHostViewMacDragPressTest,
+       IgnoredClickUnderOverlappingViewClearsPriorPress) {
+  const NSRect bounds = window_.contentView.bounds;
+  NSView* overlapping = [[NSView alloc]
+      initWithFrame:NSMakeRect(NSMidX(bounds), NSMinY(bounds),
+                               NSWidth(bounds) / 2, NSHeight(bounds))];
+  [window_.contentView addSubview:overlapping];
+  ui::RecordLeftMousePressForDrag(other_view_);
+  PressLeftMouseAt(
+      NSMakePoint(NSMaxX(bounds) - NSWidth(bounds) / 4, NSMidY(bounds)));
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+}
+
+TEST_F(RenderWidgetHostViewMacDragPressTest,
+       DelegateHandledClickClearsPriorPress) {
+  id mock_delegate = [OCMockObject
+      niceMockForProtocol:@protocol(RenderWidgetHostViewMacDelegate)];
+  [[[mock_delegate stub] andReturnValue:@YES] handleEvent:[OCMArg any]];
+  [rwhv_cocoa_ setResponderDelegate:mock_delegate];
+  ui::RecordLeftMousePressForDrag(other_view_);
+  PressLeftMouseAt(CenterPoint());
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+}
+
+TEST_F(RenderWidgetHostViewMacDragPressTest, ClearedWhenRemovedFromWindow) {
+  PressLeftMouseAt(CenterPoint());
+  [rwhv_cocoa_ removeFromSuperview];
+  [window_.contentView addSubview:rwhv_cocoa_];
+  EXPECT_FALSE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
+
+  ui::RecordLeftMousePressForDrag(other_view_);
+  [rwhv_cocoa_ removeFromSuperview];
+  [window_.contentView addSubview:rwhv_cocoa_];
+  EXPECT_TRUE(ui::ConsumeLeftMousePressForDrag(window_.contentView));
 }
 
 }  // namespace content

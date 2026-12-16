@@ -7,7 +7,7 @@ import 'chrome://settings/settings.js';
 // <if expr="_google_chrome">
 import {OnDeviceAiBrowserProxyImpl} from 'chrome://settings/lazy_load.js';
 // </if>
-import type {SettingsAiPageElement} from 'chrome://settings/settings.js';
+import type {CrLinkRowElement, SettingsAiPageElement} from 'chrome://settings/settings.js';
 import {AiPageInteractions, loadTimeData, MetricsBrowserProxyImpl, OpenWindowProxyImpl, PrefsBrowserProxy, PrefService, resetRouterForTesting, Router, routes} from 'chrome://settings/settings.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {TestOpenWindowProxy} from 'chrome://webui-test/test_open_window_proxy.js';
@@ -106,6 +106,7 @@ suite('AiPage', function() {
       showSkillsSettingPage: true,
       showIndigoControl: false,
       showGoogleSearchAiModeWorkspaceControl: true,
+      showAgentsSettings: true,
     });
     resetRouterForTesting();
     createPage();
@@ -125,6 +126,7 @@ suite('AiPage', function() {
         'Settings.AiPage.ElementVisibility.AiSuggestions', false);
 
     assertTrue(isChildVisible(page, '#skillsRow'));
+    assertTrue(isChildVisible(page, '#agentsRow'));
     assertTrue(isChildVisible(page, '#googleSearchAiModeWorkspaceRow'));
     await verifyFeatureVisibilityMetrics(
         'Settings.AiPage.ElementVisibility.GoogleSearchAiModeWorkspace', true);
@@ -147,6 +149,7 @@ suite('AiPage', function() {
       showSkillsSettingPage: false,
       showIndigoControl: true,
       showGoogleSearchAiModeWorkspaceControl: false,
+      showAgentsSettings: false,
     });
     resetRouterForTesting();
     createPage();
@@ -165,6 +168,7 @@ suite('AiPage', function() {
         'Settings.AiPage.ElementVisibility.AiSuggestions', true);
 
     assertFalse(isChildVisible(page, '#skillsRow'));
+    assertFalse(isChildVisible(page, '#agentsRow'));
     assertFalse(isChildVisible(page, '#googleSearchAiModeWorkspaceRow'));
     await verifyFeatureVisibilityMetrics(
         'Settings.AiPage.ElementVisibility.GoogleSearchAiModeWorkspace', false);
@@ -189,10 +193,11 @@ suite('AiPage', function() {
     createPage();
 
     const composeRow =
-        page.shadowRoot.querySelector<HTMLElement>('#composeRowV2');
+        page.shadowRoot.querySelector<CrLinkRowElement>('#composeRowV2');
 
     assertTrue(!!composeRow);
     assertTrue(isVisible(composeRow));
+    assertEquals('settings20:pen-spark', composeRow.startIcon);
     composeRow.click();
     await verifyFeatureInteractionMetrics(
         AiPageInteractions.COMPOSE_CLICK,
@@ -275,10 +280,11 @@ suite('AiPage', function() {
     createPage();
 
     const aiSuggestionsRow =
-        page.shadowRoot.querySelector<HTMLElement>('#aiSuggestionsRow');
+        page.shadowRoot.querySelector<CrLinkRowElement>('#aiSuggestionsRow');
 
     assertTrue(!!aiSuggestionsRow);
     assertTrue(isVisible(aiSuggestionsRow));
+    assertEquals('settings20:button-auto', aiSuggestionsRow.startIcon);
     aiSuggestionsRow.click();
     await verifyFeatureInteractionMetrics(
         AiPageInteractions.AI_SUGGESTIONS_CLICK,
@@ -298,10 +304,11 @@ suite('AiPage', function() {
     createPage();
 
     const inlineCueMenuRow =
-        page.shadowRoot.querySelector<HTMLElement>('#inlineCueMenuRow');
+        page.shadowRoot.querySelector<CrLinkRowElement>('#inlineCueMenuRow');
 
     assertTrue(!!inlineCueMenuRow);
     assertTrue(isVisible(inlineCueMenuRow));
+    assertEquals('settings20:text-select-end', inlineCueMenuRow.startIcon);
     inlineCueMenuRow.click();
     await verifyFeatureInteractionMetrics(
         AiPageInteractions.INLINE_CUE_MENU_CLICK,
@@ -320,14 +327,37 @@ suite('AiPage', function() {
     resetRouterForTesting();
     createPage();
 
-    const skillsRow = page.shadowRoot.querySelector<HTMLElement>('#skillsRow');
+    const skillsRow =
+        page.shadowRoot.querySelector<CrLinkRowElement>('#skillsRow');
 
     assertTrue(!!skillsRow);
     assertTrue(isVisible(skillsRow));
+    assertEquals('settings20:flash-on-filled', skillsRow.startIcon);
     skillsRow.click();
 
     const currentRoute = Router.getInstance().getCurrentRoute();
     assertEquals(routes.SKILLS, currentRoute);
+    assertEquals(routes.AI, currentRoute.parent);
+  });
+
+  test('dictationRow', () => {
+    loadTimeData.overrideValues({
+      showAiPage: true,
+      showDictationControl: true,
+    });
+    resetRouterForTesting();
+    createPage();
+
+    const dictationRow =
+        page.shadowRoot.querySelector<CrLinkRowElement>('#dictationRow');
+
+    assertTrue(!!dictationRow);
+    assertTrue(isVisible(dictationRow));
+    assertEquals('privacy:mic', dictationRow.startIcon);
+    dictationRow.click();
+
+    const currentRoute = Router.getInstance().getCurrentRoute();
+    assertEquals(routes.DICTATION, currentRoute);
     assertEquals(routes.AI, currentRoute.parent);
   });
 
@@ -341,10 +371,11 @@ suite('AiPage', function() {
     createPage();
 
     const onDeviceAiRow =
-        page.shadowRoot.querySelector<HTMLElement>('#onDeviceAiRow');
+        page.shadowRoot.querySelector<CrLinkRowElement>('#onDeviceAiRow');
 
     assertTrue(!!onDeviceAiRow);
     assertTrue(isVisible(onDeviceAiRow));
+    assertEquals('settings20:screensaver-auto', onDeviceAiRow.startIcon);
     onDeviceAiRow.click();
 
     const currentRoute = Router.getInstance().getCurrentRoute();
@@ -406,5 +437,25 @@ suite('AiPage', function() {
         '#googleSearchAiModeWorkspaceRow');
     assertTrue(!!row);
     assertFalse(isVisible(row));
+  });
+
+  test('agentsRow', () => {
+    loadTimeData.overrideValues({
+      showAiPage: true,
+      showAgentsSettings: true,
+    });
+    resetRouterForTesting();
+    createPage();
+
+    const agentsRow =
+        page.shadowRoot.querySelector<CrLinkRowElement>('#agentsRow');
+    assertTrue(!!agentsRow);
+    assertTrue(isVisible(agentsRow));
+    assertEquals('settings20:button-magic', agentsRow.startIcon);
+    agentsRow.click();
+
+    const currentRoute = Router.getInstance().getCurrentRoute();
+    assertEquals(routes.AI_AGENTS, currentRoute);
+    assertEquals(routes.AI, currentRoute.parent);
   });
 });

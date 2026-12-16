@@ -318,6 +318,7 @@ if (toolkit_views) {
       "//components/permissions",
       "//content/test:test_support",
       "//net:test_support",
+      "//testing/gtest",
       "//ui/base",
       "//ui/views",
     ]
@@ -371,6 +372,7 @@ if (toolkit_views) {
       "//ui/base:ozone_buildflags",
       "//ui/base:test_support",
       "//ui/events:test_support",
+      "//ui/platform_window",
       "//ui/views",
       "//ui/views:test_support",
     ]

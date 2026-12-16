@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <memory>
+#include <optional>
 
 #include "base/atomic_ref_count.h"
 #include "base/containers/circular_deque.h"
@@ -24,6 +25,7 @@
 #include "base/threading/thread.h"
 #include "base/win/shlwapi.h"
 #include "base/win/windows_types.h"
+#include "gpu/command_buffer/service/sequence_id.h"
 #include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
 #include "gpu/config/gpu_driver_bug_workarounds.h"
 #include "gpu/config/gpu_preferences.h"
@@ -41,6 +43,11 @@
 #include "media/gpu/windows/mf_video_encoder_util.h"
 #include "media/gpu/windows/mf_video_processor_accelerator.h"
 #include "media/video/video_encode_accelerator.h"
+#include "ui/gfx/color_space.h"
+
+namespace gpu {
+class Scheduler;
+}  // namespace gpu
 
 namespace media {
 
@@ -66,7 +73,8 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   explicit MediaFoundationVideoEncodeAccelerator(
       const gpu::GpuPreferences& gpu_preferences,
       const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
-      CHROME_LUID luid);
+      CHROME_LUID luid,
+      gpu::Scheduler* gpu_scheduler = nullptr);
 
   MediaFoundationVideoEncodeAccelerator(
       const MediaFoundationVideoEncodeAccelerator&) = delete;
@@ -121,6 +129,27 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
     dxgi_resource_mapping_required_ = required;
   }
 
+  void SetEncoderForTesting(ComMFTransform encoder,
+                            ComMFMediaEventGenerator event_generator,
+                            ComMFMediaType input_media_type,
+                            ComMFMediaType output_media_type,
+                            DriverVendor vendor = DriverVendor::kOther,
+                            int num_temporal_layers = 1,
+                            VideoCodecProfile profile = H264PROFILE_BASELINE);
+
+  bool ConfigureEncoderModesAndParametersForTesting(
+      const Bitrate& bitrate,
+      uint32_t framerate,
+      VideoCodecProfile output_profile = H264PROFILE_BASELINE,
+      bool is_constrained_h264 = false);
+
+  void TriggerMediaEventForTesting(MediaEventType event_type,
+                                   HRESULT status = S_OK);
+
+  void set_gop_length_for_testing(uint32_t gop_length) {
+    gop_length_ = gop_length;
+  }
+
  private:
   // Holds output buffers coming from the client ready to be filled.
   struct BitstreamBufferRef;
@@ -138,11 +167,13 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   struct OutOfBandMetadata {
     gfx::ColorSpace color_space;
     bool discard_output = false;
+    bool dropped_frame = false;
     std::optional<int> qp;
     uint32_t frame_id;
     base::TimeDelta timestamp;
     base::TimeTicks frame_encode_start_time;
     bool keyframe_request = false;
+    bool implicit_first_frame = false;
   };
 
   // Encoder state.
@@ -159,6 +190,9 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
     // We issued a drain message to the MF encoder want wait for the drain
     // to complete.
     kFlushing,
+    // We issued a drain message to the MF encoder before updating its input and
+    // output color space media types.
+    kDrainingForColorSpaceChange,
     // We wait to return all encoded outputs from `encoder_output_queue_`
     // before signaling that Flush() has finished.
     kPostFlushing,
@@ -190,6 +224,15 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   // Initializes encoder parameters for real-time use.
   bool SetEncoderModes();
 
+  // Returns true when encoding CBR via AMD's HMFT without SW BRC, where
+  // excessive CBR bitrates must be clamped.
+  bool ShouldClampAmdCbrBitrate() const;
+
+  // Computes the effective bitrate to configure on the HMFT after scaling for
+  // dynamic framerate changes and applying any AMD CBR limits.
+  uint32_t GetAdjustedBitrate(uint32_t bitrate_bps,
+                              uint32_t configured_framerate) const;
+
   // Helper function to notify the client of an error status. This also sets
   // the state to kError.
   void NotifyErrorStatus(EncoderStatus status);
@@ -200,6 +243,7 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   void SendOutputBuffer(const BitstreamBufferMetadata& metadata,
                         base::span<uint8_t> output_buffer_span);
 
+  void MaybeSendDroppedFrames();
   void DropFrame(base::TimeDelta timestamp);
 
   // Processes the input video frame for the encoder.
@@ -208,6 +252,10 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   // Feed as many frames from |pending_input_queue_| to ProcessInput()
   // as possible.
   void FeedInputs();
+
+  // Feeds pending inputs and drains the encoder if pre-flushing and none
+  // remain.
+  void FeedInputsAndMaybeDrain();
 
   // Populates input sample buffer with contents of a video frame
   HRESULT PopulateInputSampleBuffer(PendingInput& input,
@@ -228,6 +276,29 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
   // Sends MFT_MESSAGE_COMMAND_DRAIN to the encoder to make it
   // process all inputs, produce all outputs and tell us when it's done.
   void DrainEncoder();
+
+  // Stops streaming (flushing first on Intel/Qualcomm) and clears input and
+  // output media types on `encoder_` so they can be reconfigured. Returns an
+  // error message on failure, or std::nullopt on success.
+  std::optional<std::string> StopStreamingAndClearMediaTypes();
+
+  // Notifies `encoder_` to begin streaming and start a new stream after
+  // reconfiguring media types. Returns an error message on failure, or
+  // std::nullopt on success.
+  std::optional<std::string> StartStreaming();
+
+  // Reports a fatal error during a color space drain/update and fails any
+  // pending client Flush() callback.
+  void FailColorSpaceChange(std::string message);
+
+  // Sends MFT_MESSAGE_COMMAND_DRAIN before updating the MFT's color space to
+  // `color_space` once all in-flight frames have been emitted.
+  void DrainForColorSpaceChange(const gfx::ColorSpace& color_space);
+
+  // Updates `imf_output_media_type_` and `imf_input_media_type_` with
+  // `color_space` and restarts streaming on `encoder_`. Must only be called
+  // when no frames are in flight in `encoder_`.
+  bool SetEncoderColorSpace(const gfx::ColorSpace& color_space);
 
   // Check if |size| is supported.
   bool IsFrameSizeAllowed(gfx::Size size);
@@ -275,6 +346,8 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
 
   // Helper for accessing shared textures
   scoped_refptr<CommandBufferHelper> command_buffer_helper_;
+  const raw_ptr<gpu::Scheduler> gpu_scheduler_;
+  gpu::SequenceId wait_sequence_id_;
 
   // Bitstream buffers ready to be used to return encoded output as a FIFO.
   base::circular_deque<std::unique_ptr<BitstreamBufferRef>>
@@ -395,14 +468,53 @@ class MEDIA_GPU_EXPORT MediaFoundationVideoEncodeAccelerator
 
   // Queue of metadata whose meaning should be carried over from input to
   // output. Every input pushes back a new entry, and outputs consumes entries
-  // from the front.
+  // from the front. Dropped frames are also included in the queue.
   base::circular_deque<OutOfBandMetadata> sample_metadata_queue_;
   gpu::GpuPreferences gpu_preferences_;
   gpu::GpuDriverBugWorkarounds workarounds_;
 
   // This counter starts from 0, used for managing the METransformNeedInput
   // events sent by MFT encoder.
-  uint32_t encoder_needs_input_counter_;
+  uint32_t encoder_needs_input_counter_ = 0;
+
+  struct MediaTypeColorValues {
+    static MediaTypeColorValues FromColorSpace(
+        const gfx::ColorSpace& color_space);
+
+    MFVideoPrimaries primaries = MFVideoPrimaries_Unknown;
+    MFVideoTransferFunction transfer = MFVideoTransFunc_Unknown;
+    MFVideoTransferMatrix matrix = MFVideoTransferMatrix_Unknown;
+    MFNominalRange range = MFNominalRange_Unknown;
+
+    bool operator==(const MediaTypeColorValues&) const = default;
+  };
+
+  // Last Media Foundation color space values attempted on the MFT's input and
+  // output media types (including rejected values, to avoid retrying on
+  // consecutive frames with the same mapping).
+  std::optional<MediaTypeColorValues> encoder_color_values_;
+
+  // Color space waiting to be applied once the MFT finishes draining.
+  std::optional<gfx::ColorSpace> pending_color_space_;
+
+  // True once at least one input frame has been submitted to `encoder_` since
+  // the last stream start or drain.
+  bool has_encoded_frames_ = false;
+
+  // True immediately after SetEncoderColorSpace() restarts the MFT so
+  // FeedInputs() skips stale `discard_output` padding frames queued before the
+  // restart and forces a keyframe on the first real frame.
+  bool force_keyframe_after_color_space_restart_ = false;
+
+  // True until the first non-dropped frame is accepted by `encoder_` after
+  // initialization or resize. Used strictly for read-only telemetry to exclude
+  // implicit initial keyframes.
+  bool expect_implicit_keyframe_ = true;
+
+  // Per-session telemetry for Intel VP9 unsolicited keyframes (outputs with
+  // MFSampleExtension_CleanPoint set when no keyframe was expected).
+  bool has_intel_vp9_non_keyframe_output_ = false;
+  int intel_vp9_unsolicited_keyframe_count_ = 0;
 
   // Max supported framerate and resolution combinations.
   std::vector<FramerateAndResolution> max_framerate_and_resolutions_;
